@@ -2,8 +2,18 @@
 //!
 //! 遵循「按需重繪（On-Demand Rendering）」與「單一共享 GPU 裝置」原則。
 
+pub mod device;
+pub mod layout;
+pub mod painter;
+pub mod theme;
+
 use deskkit_common::{ThemeMode, UiNode};
 use thiserror::Error;
+
+pub use device::SharedGpuDevice;
+pub use layout::{DrawPrimitive, FrameDiffCache, PrimitiveKind, compute_layout};
+pub use painter::WidgetSurface;
+pub use theme::ThemePalette;
 
 /// 渲染引擎錯誤。
 #[derive(Debug, Error)]
@@ -16,7 +26,7 @@ pub enum RenderError {
     Layout(String),
 }
 
-/// 單幀渲染描述（供 Phase 0 Direct2D/DirectComposition 管線串接）。
+/// 單幀渲染描述（供 Direct2D/DirectComposition 管線繪製）。
 #[derive(Debug, Clone)]
 pub struct RenderPacket {
     /// 目標寬度 (DIP)

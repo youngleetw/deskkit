@@ -37,11 +37,18 @@ dbg_macro = "deny"
 [workspace.dependencies]
 # Serialization & Schema
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
 
 # Error handling & Logging
 thiserror = "2.0"
+anyhow = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Layout & Graphics
+taffy = "0.7"
+windows-numerics = "0.2"
 
 # Windows Native API (Direct2D / DirectWrite / DirectComposition / Win32 / Shell / PDH / IPHelper)
 windows = { version = "0.61", features = [
@@ -60,6 +67,7 @@ windows = { version = "0.61", features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WiFi",
     "Win32_System_Com",
+    "Win32_System_LibraryLoader",
     "Win32_System_Performance",
     "Win32_System_Power",
     "Win32_System_RemoteDesktop",
@@ -71,9 +79,18 @@ windows = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# WASM Runtime (Route A Sandbox)
+wasmtime = { version = "31.0", default-features = false, features = ["cranelift", "runtime", "wat"] }
+
 # Internal workspace crates
 deskkit-common = { path = "crates/deskkit-common" }
+deskkit-desktop = { path = "crates/deskkit-desktop" }
+deskkit-render = { path = "crates/deskkit-render" }
+deskkit-telemetry = { path = "crates/deskkit-telemetry" }
+deskkit-runtime = { path = "crates/deskkit-runtime" }
 deskkit-sdk = { path = "crates/deskkit-sdk" }
+widget-system-usage = { path = "widgets/widget-system-usage" }
+widget-network-status = { path = "widgets/widget-network-status" }
 
 [profile.release]
 opt-level = 3

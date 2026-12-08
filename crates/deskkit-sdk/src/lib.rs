@@ -5,7 +5,9 @@
 
 #![forbid(unsafe_code)]
 
-pub use deskkit_common::{ThemeMode, UiNode, WidgetManifest, WidgetSize};
+pub use deskkit_common::{
+    ColorRgba, TelemetrySnapshot, ThemeMode, UiNode, WidgetManifest, WidgetSize,
+};
 
 /// 渲染幀上下文。
 #[derive(Debug, Clone, Copy)]
@@ -22,13 +24,36 @@ pub struct FrameContext {
     pub theme: ThemeMode,
 }
 
+impl FrameContext {
+    /// 依標準網格尺寸建立預設測試或渲染上下文。
+    #[must_use]
+    pub const fn for_size(size: WidgetSize, theme: ThemeMode, dpi_scale: f32) -> Self {
+        let (width_dip, height_dip) = size.dip_dimensions();
+        Self {
+            size,
+            width_dip,
+            height_dip,
+            dpi_scale,
+            theme,
+        }
+    }
+}
+
 /// 所有 DeskKit 小工具皆須實作的標準生命週期介面。
 pub trait Widget {
+    /// 回傳此小工具之唯一識別碼。
+    fn id(&self) -> &'static str;
+
     /// 初始化小工具並套用設定。
     ///
     /// # Errors
     /// 設定解析失敗或初始化異常時回傳錯誤訊息。
     fn on_init(&mut self, config_json: &str) -> Result<(), String>;
+
+    /// 接收宿主推送的最新系統遙測快照；回傳 `true` 表示狀態有顯著變動需觸發重繪。
+    fn on_telemetry(&mut self, _snapshot: &TelemetrySnapshot) -> bool {
+        false
+    }
 
     /// 根據目前狀態與渲染上下文產出宣告式 UI 樹。
     fn on_render(&self, ctx: &FrameContext) -> UiNode;

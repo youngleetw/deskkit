@@ -3,7 +3,20 @@
 //! 本 crate 是少數允許使用 `unsafe` 呼叫 Win32 API 的邊界模組；
 //! 所有 `unsafe` 區塊必須撰寫 `// SAFETY:` 註解並以安全型別對外封裝。
 
+pub mod grid;
+pub mod host;
+pub mod occlusion;
+pub mod window;
+
 use thiserror::Error;
+
+pub use grid::{GridConfig, RectI32};
+pub use host::{
+    DesktopShellHandles, enable_per_monitor_dpi_v2, locate_desktop_shell,
+    query_windows_build_number,
+};
+pub use occlusion::{PauseReason, query_fullscreen_pause_state};
+pub use window::{WidgetWindow, WidgetWindowConfig};
 
 /// 偵測到的 Windows 桌面宿主架構類型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

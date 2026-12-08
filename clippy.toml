@@ -1,9 +1,15 @@
+# 僅於 #[cfg(test)] 單元測試中允許 unwrap/expect，正式程式碼嚴禁使用
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
 # 允許於 Rustdoc 註解中直接使用之專有名詞與技術縮寫（免強加反引號）
 doc-valid-idents = [
   "DeskKit",
   "Direct2D",
+  "Direct3D",
   "DirectWrite",
   "DirectComposition",
+  "SwapChain",
   "IPHelper",
   "Win32",
   "macOS",

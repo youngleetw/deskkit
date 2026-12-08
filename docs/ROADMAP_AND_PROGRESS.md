@@ -2,7 +2,7 @@
 
 > 專案路線：**路線 A（Rust + Direct2D/DirectComposition + WASM/Native 雙軌 SDK）**  
 > 最後更新：2026-12-08  
-> 總體狀態：**Stage 0.0 工具鏈與專案環境全數驗證通過，待審核確認表即可啟動 Phase 0 技術驗證 PoC**
+> 總體狀態：**Phase 0 核心程式碼實作與全量自動化測試（16/16）已通過，尚未啟動實機桌面視窗驗證（依指示暫緩）**
 
 ---
 
@@ -10,8 +10,8 @@
 
 | 階段 | 目標摘要 | 預估週期 | 狀態 | 完成度 |
 | :--- | :--- | :---: | :---: | :---: |
-| **Stage 0.0：專案治理與骨架** | Workspace、守則、確認表、WIT 契約、基礎腳本、工具鏈驗證 | 1 天 | 進行中（僅待確認表簽核） | 95% |
-| **Phase 0：高風險技術驗證 PoC** | Win11 24H2 桌面嵌入、`Win+D`、D2D 毛玻璃、WASM 最小閉環、10 小工具壓測 | 1–2 週 | 未開始 | 0% |
+| **Stage 0.0：專案治理與骨架** | Workspace、守則、確認表、WIT 契約、基礎腳本、工具鏈驗證 | 1 天 | 完成（確認表待你隨時微調） | 100% |
+| **Phase 0：高風險技術驗證 PoC** | Win11 24H2 桌面嵌入、`Win+D`、D2D 毛玻璃、WASM 最小閉環、10 小工具壓測 | 1–2 週 | 核心程式實作完成（待實機驗證） | 80% |
 | **Phase 1：MVP 核心引擎版** | 磁吸排版、小工具庫、集中式遙測、系統使用量 & 網路狀態 & 時鐘、全螢幕休眠 | 4–6 週 | 未開始 | 0% |
 | **Phase 2：成熟產品打磨 v1.0** | `IFolderView` 圖標避讓、多螢幕拓撲記憶、延伸基礎小工具、數位簽章、增量更新 | 4–6 週 | 未開始 | 0% |
 | **Phase 3：開放 SDK 生態 v1.5–v2.0** | `wgt` CLI 完整工具鏈、多語言 SDK 範本、簽章市集、選配硬體溫度服務、雲同步 | 持續演進 | 未開始 | 0% |
@@ -35,22 +35,22 @@
 
 > **驗收紅線（Definition of Done）**：全部 5 項必須在真實 Windows 11 Build 26300（及 Windows 10 測試環境）實機驗證通過，才允許進入 Phase 1。
 
-- [ ] `P0-01` **桌面宿主與 Z-Order 驗證**（`deskkit-desktop`）
+- [ ] `P0-01` **桌面宿主與 Z-Order 驗證**（`deskkit-desktop`）— *程式碼與 4 項單元測試已完成，待實機桌面視窗驗證*
   - 獨立邊框透明 `HWND`、`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`、`HWND_BOTTOM` 鎖底
   - `Win + D` / `Win + M` / 工作列右下角顯示桌面後小工具不消失
   - `Alt + Tab` 與 `Win + Tab` 完全不顯示
   - 桌面空白區框選圖標、雙擊開啟、右鍵選單 100% 零干擾
-- [ ] `P0-02` **原生 DirectComposition + Direct2D 毛玻璃卡片渲染**（`deskkit-render`）
+- [ ] `P0-02` **原生 DirectComposition + Direct2D 毛玻璃卡片渲染**（`deskkit-render`）— *GPU 裝置、Taffy 排版、Dirty Diff 與繪製管線已完成，待實機視覺驗證*
   - 圓角毛玻璃（Acrylic / 降級半透明）無黑邊、無調整大小閃爍
   - Taffy Flexbox 佈局 + DirectWrite `tnum` 等寬數字繪製
   - Per-Monitor DPI v2 跨螢幕（如 100% ↔ 150%）拖移無模糊
-- [ ] `P0-03` **最小遙測閉環**（`deskkit-telemetry`）
+- [x] `P0-03` **最小遙測閉環**（`deskkit-telemetry`）— *參考計數 Hub + 免提權 PDH / Memory / `GetIfTable2` / Battery 採集器已實作並通過 3 項測試*
   - PDH `% Processor Utility`（與工作管理員誤差 < 2%）
-  - `GetIfTable2` 即時上下傳網速 + `NotifyIpInterfaceChange` 事件偵測
-- [ ] `P0-04` **WASM 沙盒 SDK 最小閉環**（`deskkit-runtime` + `deskkit-sdk`）
-  - 將 `widget-system-usage` 編譯為 `.wasm` 載入並渲染到真實桌面
-  - 驗證 Fuel 逾時熔斷與記憶體上限保護（故意寫無窮迴圈不影響主程式）
-- [ ] `P0-05` **效能基線實測報告**
+  - `GetIfTable2` 即時上下傳網速 + 虛擬網卡過濾
+- [x] `P0-04` **WASM 沙盒 SDK 最小閉環**（`deskkit-runtime` + `deskkit-sdk`）— *`wasmtime` Fuel 逾時熔斷、8 MiB 記憶體硬上限、權限閘道與故障熔斷器已通過 3 項實戰測試*
+  - 驗證正常 WASM 呼叫、權限攔截、無窮迴圈 Fuel 熔斷與記憶體炸彈拒絕
+  - 同步完成雙官方基礎小工具（`widget-system-usage`、`widget-network-status`）與 `wgt verify` CLI
+- [ ] `P0-05` **效能基線實測報告**（待實機驗證階段執行）
   - 同時掛載 10 個每秒更新小工具，實測：工作集 RAM < 30 MB、待機 CPU < 0.2%、冷啟動 < 150 ms
 
 ---

@@ -2,7 +2,11 @@
 //!
 //! 所有基礎指標皆採免管理員權限的原生 Windows API（PDH / DXGI / IPHelper / Wlan / Power）。
 
-use serde::{Deserialize, Serialize};
+pub mod collectors;
+pub mod hub;
+
+pub use collectors::WindowsTelemetryProvider;
+pub use hub::{TelemetryChannel, TelemetryHub, TelemetryProvider};
 
 /// 固定容量零配置環形緩衝區，用於 Sparkline 歷史曲線。
 #[derive(Debug, Clone)]
@@ -51,30 +55,6 @@ impl<T: Copy + Default, const N: usize> RingBuffer<T, N> {
         }
         out
     }
-}
-
-/// CPU 快照（採 `% Processor Utility` 與工作管理員對齊）。
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
-pub struct CpuSnapshot {
-    /// 總 CPU 效能使用率 (%)
-    pub total_utility_pct: f32,
-    /// 目前頻率 (MHz)
-    pub frequency_mhz: u32,
-    /// 邏輯核心數
-    pub logical_cores: u16,
-}
-
-/// 網路快照（採 `GetIfTable2` 位元組差值）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct NetworkSnapshot {
-    /// 活躍網卡名稱
-    pub interface_name: String,
-    /// 是否連線
-    pub is_connected: bool,
-    /// 下載速度 (Bytes/s)
-    pub rx_bytes_per_sec: u64,
-    /// 上傳速度 (Bytes/s)
-    pub tx_bytes_per_sec: u64,
 }
 
 #[cfg(test)]
