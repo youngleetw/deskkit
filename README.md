@@ -24,11 +24,11 @@
 ## 快速開始（開發環境設定）
 1. 檢查並安裝 Rust 與 MSVC C++ Build Tools：
    ```powershell
-   .\scripts\setup-env.ps1
+   powershell -ExecutionPolicy Bypass -File .\scripts\setup-env.ps1
    ```
 2. 執行全套格式、Lint、測試與 WASM 相容性檢查：
    ```powershell
-   .\scripts\check-all.ps1
+   powershell -ExecutionPolicy Bypass -File .\scripts\check-all.ps1
    ```
 
 ## 核心文件導覽

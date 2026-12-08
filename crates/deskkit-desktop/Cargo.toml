@@ -10,7 +10,5 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-deskkit-common.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 windows.workspace = true

@@ -37,17 +37,11 @@ dbg_macro = "deny"
 [workspace.dependencies]
 # Serialization & Schema
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-toml = "0.8"
 
 # Error handling & Logging
 thiserror = "2.0"
-anyhow = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-
-# Layout & Graphics
-taffy = "0.7"
 
 # Windows Native API (Direct2D / DirectWrite / DirectComposition / Win32 / Shell / PDH / IPHelper)
 windows = { version = "0.61", features = [
@@ -77,15 +71,8 @@ windows = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# WASM Runtime (Route A Sandbox)
-wasmtime = "31.0"
-
 # Internal workspace crates
 deskkit-common = { path = "crates/deskkit-common" }
-deskkit-desktop = { path = "crates/deskkit-desktop" }
-deskkit-render = { path = "crates/deskkit-render" }
-deskkit-telemetry = { path = "crates/deskkit-telemetry" }
-deskkit-runtime = { path = "crates/deskkit-runtime" }
 deskkit-sdk = { path = "crates/deskkit-sdk" }
 
 [profile.release]

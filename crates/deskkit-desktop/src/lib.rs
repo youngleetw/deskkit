@@ -1,4 +1,4 @@
-//! Windows 桌面宿主層（Win32 / DWM / 多螢幕 / DPI v2 / IFolderView）。
+//! Windows 桌面宿主層（Win32 / DWM / 多螢幕 / DPI v2 / `IFolderView`）。
 //!
 //! 本 crate 是少數允許使用 `unsafe` 呼叫 Win32 API 的邊界模組；
 //! 所有 `unsafe` 區塊必須撰寫 `// SAFETY:` 註解並以安全型別對外封裝。

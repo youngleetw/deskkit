@@ -2,7 +2,7 @@
 
 > 專案路線：**路線 A（Rust + Direct2D/DirectComposition + WASM/Native 雙軌 SDK）**  
 > 最後更新：2026-12-08  
-> 總體狀態：**Phase 0 環境初始化已完成，待安裝本機 Rust/MSVC 工具鏈並審核確認表後啟動 P0 實作**
+> 總體狀態：**Stage 0.0 工具鏈與專案環境全數驗證通過，待審核確認表即可啟動 Phase 0 技術驗證 PoC**
 
 ---
 
@@ -10,7 +10,7 @@
 
 | 階段 | 目標摘要 | 預估週期 | 狀態 | 完成度 |
 | :--- | :--- | :---: | :---: | :---: |
-| **Stage 0.0：專案治理與骨架** | Workspace、守則、確認表、WIT 契約、基礎腳本 | 1 天 | 進行中（待本機安裝工具鏈驗收） | 90% |
+| **Stage 0.0：專案治理與骨架** | Workspace、守則、確認表、WIT 契約、基礎腳本、工具鏈驗證 | 1 天 | 進行中（僅待確認表簽核） | 95% |
 | **Phase 0：高風險技術驗證 PoC** | Win11 24H2 桌面嵌入、`Win+D`、D2D 毛玻璃、WASM 最小閉環、10 小工具壓測 | 1–2 週 | 未開始 | 0% |
 | **Phase 1：MVP 核心引擎版** | 磁吸排版、小工具庫、集中式遙測、系統使用量 & 網路狀態 & 時鐘、全螢幕休眠 | 4–6 週 | 未開始 | 0% |
 | **Phase 2：成熟產品打磨 v1.0** | `IFolderView` 圖標避讓、多螢幕拓撲記憶、延伸基礎小工具、數位簽章、增量更新 | 4–6 週 | 未開始 | 0% |
@@ -26,7 +26,7 @@
 - [x] `S0-04` 撰寫開發內容確認表（[SCOPE_CHECKLIST.md](./SCOPE_CHECKLIST.md)）
 - [x] `S0-05` 撰寫基礎小工具確認表（[BASE_WIDGETS_CHECKLIST.md](./BASE_WIDGETS_CHECKLIST.md)）
 - [x] `S0-06` 定義 `wit/widget.wit` 原生 WASM SDK v0.1.0 介面契約與官方小工具骨架
-- [ ] `S0-07` 本機安裝 Rust (`rustup`) + Visual Studio C++ Build Tools (MSVC) 並通過 `.\scripts\check-all.ps1`
+- [x] `S0-07` 本機安裝 Rust (`rustup` 1.100.1) + Visual Studio 2022 C++ Build Tools (MSVC) 並通過 `.\scripts\check-all.ps1`（四關全綠、零警告）
 - [ ] `S0-08` 專案負責人審核並簽核「開發內容確認表」與「基礎小工具確認表」
 
 ---
