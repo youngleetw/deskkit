@@ -1,0 +1,16 @@
+[widget]
+id = "com.deskkit.network-status"
+name = "網路狀態"
+version = "0.1.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2", "medium_4x2"]
+default_size = "medium_4x2"
+
+[permissions]
+telemetry = ["network.throughput", "network.interfaces", "network.wifi", "network.latency"]
+network_http = []
+filesystem = "none"
+
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 1000

@@ -1,0 +1,103 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/deskkit-common",
+    "crates/deskkit-desktop",
+    "crates/deskkit-render",
+    "crates/deskkit-telemetry",
+    "crates/deskkit-runtime",
+    "crates/deskkit-sdk",
+    "crates/deskkit-cli",
+    "crates/deskkit-app",
+    "widgets/widget-system-usage",
+    "widgets/widget-network-status",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+authors = ["DeskKit Contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+missing_docs = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "deny"
+todo = "warn"
+dbg_macro = "deny"
+
+[workspace.dependencies]
+# Serialization & Schema
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+
+# Error handling & Logging
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Layout & Graphics
+taffy = "0.7"
+
+# Windows Native API (Direct2D / DirectWrite / DirectComposition / Win32 / Shell / PDH / IPHelper)
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_System_Com",
+    "Win32_System_Performance",
+    "Win32_System_Power",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# WASM Runtime (Route A Sandbox)
+wasmtime = "31.0"
+
+# Internal workspace crates
+deskkit-common = { path = "crates/deskkit-common" }
+deskkit-desktop = { path = "crates/deskkit-desktop" }
+deskkit-render = { path = "crates/deskkit-render" }
+deskkit-telemetry = { path = "crates/deskkit-telemetry" }
+deskkit-runtime = { path = "crates/deskkit-runtime" }
+deskkit-sdk = { path = "crates/deskkit-sdk" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.release-wasm]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

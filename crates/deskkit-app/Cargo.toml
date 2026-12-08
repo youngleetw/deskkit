@@ -1,0 +1,20 @@
+[package]
+name = "deskkit-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+deskkit-common.workspace = true
+deskkit-desktop.workspace = true
+deskkit-render.workspace = true
+deskkit-runtime.workspace = true
+deskkit-telemetry.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

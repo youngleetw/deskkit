@@ -1,0 +1,96 @@
+package deskkit:widget@0.1.0;
+
+/// 基礎幾何、尺寸與主題型別
+interface types {
+    enum widget-size {
+        small-2x2,
+        medium-4x2,
+        large-4x4,
+        xlarge-6x4,
+    }
+
+    enum theme-mode {
+        light,
+        dark,
+        tinted,
+    }
+
+    record frame-context {
+        size: widget-size,
+        width-dip: f32,
+        height-dip: f32,
+        dpi-scale: f32,
+        theme: theme-mode,
+        accent-rgba: u32,
+        timestamp-ms: u64,
+    }
+
+    record action-event {
+        action-id: string,
+        payload-json: option<string>,
+    }
+
+    /// 宣告式 UI 樹序列化格式（MVP 階段以緊湊 JSON/Binary 表示，後續演進為強型別扁平陣列）
+    record ui-frame {
+        tree-json: string,
+        dirty: bool,
+    }
+}
+
+/// 宿主提供的受權限控管遙測能力
+interface telemetry {
+    record cpu-snapshot {
+        /// Windows % Processor Utility (0.0 ~ 100.0+)
+        total-utility-pct: f32,
+        frequency-mhz: u32,
+        logical-cores: u16,
+    }
+
+    record memory-snapshot {
+        used-bytes: u64,
+        total-bytes: u64,
+        available-bytes: u64,
+        used-pct: f32,
+    }
+
+    record network-snapshot {
+        interface-name: string,
+        is-connected: bool,
+        rx-bytes-per-sec: u64,
+        tx-bytes-per-sec: u64,
+        wifi-ssid: option<string>,
+        wifi-signal-pct: option<u8>,
+        latency-ms: option<f32>,
+        local-ipv4: option<string>,
+    }
+
+    subscribe: func(channels: list<string>) -> result<_, string>;
+    get-cpu: func() -> option<cpu-snapshot>;
+    get-memory: func() -> option<memory-snapshot>;
+    get-network: func() -> option<network-snapshot>;
+}
+
+/// 宿主提供的隔離儲存與受限系統能力
+interface host-api {
+    kv-get: func(key: string) -> option<string>;
+    kv-set: func(key: string, value: string) -> result<_, string>;
+    log-info: func(message: string);
+    log-warn: func(message: string);
+}
+
+/// 小工具必須匯出的標準生命週期介面
+world widget {
+    import types;
+    import telemetry;
+    import host-api;
+
+    use types.{frame-context, action-event, ui-frame};
+
+    export on-init: func(config-json: string) -> result<_, string>;
+    export on-config-changed: func(config-json: string) -> result<_, string>;
+    export on-telemetry-tick: func(timestamp-ms: u64) -> bool;
+    export on-action: func(event: action-event) -> bool;
+    export on-render: func(ctx: frame-context) -> ui-frame;
+    export on-suspend: func();
+    export on-resume: func();
+}
