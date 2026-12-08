@@ -1,6 +1,6 @@
-package deskkit:widget@0.1.0;
+package deskkit:widget@0.2.0;
 
-/// 基礎幾何、尺寸與主題型別
+/// 基礎幾何、尺寸、主題與宣告式扁平 UI 樹型別（WIT 唯一真相來源）
 interface types {
     enum widget-size {
         small-2x2,
@@ -13,6 +13,103 @@ interface types {
         light,
         dark,
         tinted,
+        high-contrast,
+    }
+
+    enum semantic-color {
+        primary,
+        secondary,
+        accent,
+        success,
+        warning,
+        danger,
+    }
+
+    enum align-mode {
+        start,
+        center,
+        end,
+        stretch,
+    }
+
+    enum justify-mode {
+        start,
+        center,
+        end,
+        space-between,
+    }
+
+    record style-props {
+        gap: f32,
+        padding: f32,
+        flex-grow: f32,
+        align: align-mode,
+        justify: justify-mode,
+    }
+
+    record text-props {
+        content: string,
+        size: f32,
+        weight: u16,
+        color: semantic-color,
+        tabular-nums: bool,
+        ellipsis: bool,
+    }
+
+    record ring-props {
+        label: string,
+        ratio: f32,
+        value-text: string,
+        color: semantic-color,
+    }
+
+    record progress-props {
+        label: string,
+        ratio: f32,
+        value-text: string,
+        color: semantic-color,
+    }
+
+    record sparkline-props {
+        primary: list<f32>,
+        secondary: option<list<f32>>,
+        auto-scale: bool,
+        color: semantic-color,
+    }
+
+    record button-props {
+        action-id: string,
+        label: string,
+        icon: option<string>,
+    }
+
+    record image-props {
+        asset-id: string,
+        corner-radius: f32,
+    }
+
+    /// 扁平化 UI 節點類型（消除小工具內嵌 JSON 序列化器，並支援宿主索引增量 Diff）
+    variant node-kind {
+        vstack,
+        hstack,
+        grid(u8),
+        spacer,
+        text(text-props),
+        ring-gauge(ring-props),
+        arc-gauge(ring-props),
+        progress-bar(progress-props),
+        sparkline(sparkline-props),
+        button(button-props),
+        image(image-props),
+    }
+
+    record ui-node {
+        id: u32,
+        parent: option<u32>,
+        kind: node-kind,
+        style: style-props,
+        /// 供 Windows UI Automation 螢幕閱讀器朗讀之無障礙標籤
+        accessible-label: option<string>,
     }
 
     record frame-context {
@@ -27,20 +124,14 @@ interface types {
 
     record action-event {
         action-id: string,
-        payload-json: option<string>,
-    }
-
-    /// 宣告式 UI 樹序列化格式（MVP 階段以緊湊 JSON/Binary 表示，後續演進為強型別扁平陣列）
-    record ui-frame {
-        tree-json: string,
-        dirty: bool,
+        payload: option<string>,
     }
 }
 
-/// 宿主提供的受權限控管遙測能力
+/// 分段式系統遙測契約（宿主依 manifest 權限遮罩後主動推送，未授權欄位一律為 none）
 interface telemetry {
     record cpu-snapshot {
-        /// Windows % Processor Utility (0.0 ~ 100.0+)
+        /// Windows % Processor Utility (0.0 ~ 100.0)
         total-utility-pct: f32,
         frequency-mhz: u32,
         logical-cores: u16,
@@ -64,33 +155,77 @@ interface telemetry {
         local-ipv4: option<string>,
     }
 
-    subscribe: func(channels: list<string>) -> result<_, string>;
-    get-cpu: func() -> option<cpu-snapshot>;
-    get-memory: func() -> option<memory-snapshot>;
-    get-network: func() -> option<network-snapshot>;
+    record battery-snapshot {
+        percent: option<u8>,
+        ac-powered: bool,
+        battery-saver: bool,
+    }
+
+    /// 宿主推送給單一小工具之已遮罩快照
+    record masked-telemetry-batch {
+        timestamp-ms: u64,
+        cpu: option<cpu-snapshot>,
+        memory: option<memory-snapshot>,
+        network: option<network-snapshot>,
+        battery: option<battery-snapshot>,
+    }
 }
 
-/// 宿主提供的隔離儲存與受限系統能力
+/// 宿主提供的隔離儲存、排程與受權限控管系統能力
 interface host-api {
+    record http-request {
+        method: string,
+        url: string,
+        headers: list<tuple<string, string>>,
+    }
+
+    record http-response {
+        status: u16,
+        body: list<u8>,
+    }
+
     kv-get: func(key: string) -> option<string>;
     kv-set: func(key: string, value: string) -> result<_, string>;
+
+    /// 預約於指定時間點（UNIX ms）喚醒小工具（適用時鐘、番茄鐘、倒數計時）
+    request-wakeup: func(at-ms: u64) -> result<_, string>;
+
+    /// 白名單網域 HTTP 代理（由宿主統一快取與流量限額）
+    http-fetch: func(req: http-request) -> result<http-response, string>;
+
+    /// 複製文字至系統剪貼簿（需宣告對應權限）
+    clipboard-write-text: func(text: string) -> result<_, string>;
+
+    /// 經宿主安全檢查後開啟 URI 或資料夾路徑（需宣告對應權限）
+    open-uri: func(uri: string) -> result<_, string>;
+
+    /// 取得目前介面語系（如 "zh-TW"）與多語系查表
+    locale: func() -> string;
+    i18n-get: func(key: string) -> option<string>;
+
     log-info: func(message: string);
     log-warn: func(message: string);
 }
 
-/// 小工具必須匯出的標準生命週期介面
+/// 小工具必須匯出的標準生命週期介面（由 deskkit-sdk::export_widget! 巨集自動生成）
 world widget {
     import types;
     import telemetry;
     import host-api;
 
-    use types.{frame-context, action-event, ui-frame};
+    use types.{frame-context, action-event, ui-node};
+    use telemetry.{masked-telemetry-batch};
 
-    export on-init: func(config-json: string) -> result<_, string>;
-    export on-config-changed: func(config-json: string) -> result<_, string>;
-    export on-telemetry-tick: func(timestamp-ms: u64) -> bool;
+    export on-init: func(config-toml: string) -> result<_, string>;
+    export on-config-changed: func(config-toml: string) -> result<_, string>;
+    /// 接收已遮罩遙測批次；回傳 true 表示需觸發重繪
+    export on-telemetry: func(batch: masked-telemetry-batch) -> bool;
+    /// 預約喚醒回呼；回傳 true 表示需觸發重繪
+    export on-wakeup: func(timestamp-ms: u64) -> bool;
+    /// 使用者互動回呼；回傳 true 表示需觸發重繪
     export on-action: func(event: action-event) -> bool;
-    export on-render: func(ctx: frame-context) -> ui-frame;
+    /// 產出扁平化宣告式 UI 節點陣列
+    export on-render: func(ctx: frame-context) -> list<ui-node>;
     export on-suspend: func();
     export on-resume: func();
 }

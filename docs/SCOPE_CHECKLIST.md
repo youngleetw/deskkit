@@ -1,85 +1,94 @@
-# DeskKit 開發內容確認表（Development Scope Checklist）
+# DeskKit 開發內容確認表（Development Scope Checklist — v2.0 審核修訂版）
 
-> 用途：於進入 Phase 0 / Phase 1 實作前，逐項核對所有產品功能、系統相容性與工程規格。  
-> 標記說明：`[x]` 已確認納入範圍 ｜ `[ ]` 待你確認或調整 ｜ 優先級：`P0`（MVP 必做）、`P1`（v1.0 正式版必做）、`P2`（v1.5+ 迭代）
+> 用途：於進入下一階段實作前，逐項核對產品功能、系統相容性與工程規格（已整合架構審核報告全部調整與新增建議）。  
+> 標記說明：`[x]` 已確認納入範圍 ｜ `[ ]` 待你確認或調整 ｜ 優先級：`P0`（PoC / MVP 必做）、`P1`（v1.0 正式版必做）、`P2`（v1.5+ 迭代）
 
 ---
 
-## 1. Windows 桌面底層與防干擾引擎（`deskkit-desktop`）
+## 1. Windows 11 桌面底層與防干擾引擎（`deskkit-desktop`）
 
-| 編號 | 項目內容 | 優先級 | 目標階段 | 確認狀態 | 備註 / 決策說明 |
+| 編號 | 項目內容 | 優先級 | 目標階段 | 確認狀態 | 備註 / 審核調整說明 |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| `SC-01` | 獨立小工具視窗（非全螢幕透明覆蓋層），桌面空白處框選、拖放、右鍵零干擾 | P0 | Phase 0 | `[ ]` | 核心不可妥協原則 |
-| `SC-02` | Z-Order 永駐底層（點擊小工具不浮至一般視窗上、不搶奪前景焦點） | P0 | Phase 0 | `[ ]` | `WM_WINDOWPOSCHANGING` + `WS_EX_NOACTIVATE` |
-| `SC-03` | `Win + D` / `Win + M` / Aero Peek 顯示桌面免疫（小工具維持顯示） | P0 | Phase 0 | `[ ]` | 雙軌適配 Win10 與 Win11 24H2+ |
+| `SC-01` | 獨立小工具視窗（非全螢幕覆蓋層）+ **圓角外透明區 `WM_NCHITTEST` 回傳 `HTTRANSPARENT`** | P0 | Phase 0 | `[ ]` | 確保圓角外透明角落 100% 透傳桌面點擊與框選 |
+| `SC-02` | Z-Order 永駐底層（`WM_WINDOWPOSCHANGING` 檢查 `SWP_NOZORDER`、`WS_EX_NOACTIVATE`） | P0 | Phase 0 | `[ ]` | 不搶前景焦點、不覆蓋一般視窗 |
+| `SC-03` | `Win + D` / `Win + M` / Aero Peek 顯示桌面免疫（以實際視窗階層偵測為準） | P0 | Phase 0 | `[ ]` | Build 號僅供日誌，抗 Insider 改版 |
 | `SC-04` | 完全隱藏於工作列、`Alt + Tab` 與 `Win + Tab` 任務檢視 | P0 | Phase 0 | `[ ]` | `WS_EX_TOOLWINDOW` |
-| `SC-05` | 系統支援範圍：Windows 11 (21H2–24H2+/26300+) + Windows 10 (1904x+) | P0 | Phase 0 | `[ ]` | 請確認是否需包含 Win10 |
+| `SC-05` | **系統支援範圍：Windows 11 22H2+（正式放棄 Windows 10）** | P0 | Phase 0 | `[ ]` | Win10 與 ESU 均已 EOS，主力驗證 Win11 24H2+/26300+ |
 | `SC-06` | `explorer.exe` 崩潰/重啟自動恢復桌面宿主綁定與系統匣 | P0 | Phase 1 | `[ ]` | 監聽 `TaskbarCreated` |
 | `SC-07` | 桌面圖標座標感知與自動避讓（新增小工具自動尋找空白處放置） | P1 | Phase 2 | `[ ]` | 採合法 `IFolderView` COM 介面 |
 | `SC-08` | 虛擬桌面支援（預設顯示於所有虛擬桌面，可單獨釘選於特定桌面） | P1 | Phase 2 | `[ ]` | `IVirtualDesktopManager` |
-| `SC-09` | 快速偷看模式（Peek 快捷鍵暫時將所有小工具浮現於視窗最上層） | P1 | Phase 2 | `[ ]` | 鬆開即自動退回底層 |
+| `SC-09` | 快速偷看模式（Peek 快捷鍵暫時將小工具浮現於最上層，鬆開退回底層） | P1 | Phase 2 | `[ ]` | |
+| `SC-09a` | **全域「暫時隱藏所有小工具」快捷鍵（直播、錄影、截圖專用）** | P1 | Phase 1 | `[ ]` | 審核新增：高頻剛需 |
 
 ---
 
-## 2. 互動、排版與視覺體驗（`deskkit-render` / `deskkit-app`）
+## 2. 渲染管線、互動排版與視覺體驗（`deskkit-render` / `deskkit-app`）
 
-| 編號 | 項目內容 | 優先級 | 目標階段 | 確認狀態 | 備註 / 決策說明 |
+| 編號 | 項目內容 | 優先級 | 目標階段 | 確認狀態 | 備註 / 審核調整說明 |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| `SC-10` | macOS 網格規範：`2×2`、`4×2`、`4×4`（選配 `6×4`）統一圓角與留白 | P0 | Phase 0 | `[ ]` | 標準化設計系統 |
-| `SC-11` | 原生 Direct2D / DirectWrite / DirectComposition GPU 渲染與毛玻璃（Acrylic） | P0 | Phase 0 | `[ ]` | Win10 或關閉透明效果時自動優雅降級 |
-| `SC-12` | 自由拖移、磁吸對齊輔助線、落點半透明預覽與工作列安全區避讓 | P0 | Phase 1 | `[ ]` | 拖移時僅動合成層 Transform 確保 120Hz+ |
-| `SC-13` | 鎖定佈局 / 編輯模式切換（避免日常誤拖移小工具） | P0 | Phase 1 | `[ ]` | 可選「按住 Alt 拖移」或「解鎖自由拖移」 |
-| `SC-14` | 原生「小工具庫（Widget Gallery）」面板（分類搜尋、即時預覽、拖出放置） | P0 | Phase 1 | `[ ]` | 系統匣 / 快捷鍵 / 桌面右鍵喚出 |
-| `SC-15` | 即時數字強制等寬字體（`tnum` Tabular Numerals）防止跳動 | P0 | Phase 0 | `[ ]` | DirectWrite OpenType 特性 |
-| `SC-16` | 淺色 / 深色 / 跟隨系統 / 單色桌布取色（Tinted）四種主題模式 | P1 | Phase 2 | `[ ]` | 監聽 `WM_SETTINGCHANGE` 即時切換 |
+| `SC-10` | macOS 網格規範：`2×2`、`4×2`、`4×4`（選配 `6×4`），**單一 DIP 真相來源於 `deskkit-common`** | P0 | Phase 0 | `[ ]` | 消除兩處尺寸常數衝突 |
+| `SC-11` | **統一 GPU 管線改採 `IDCompositionDevice3` + `IDCompositionSurface` + 自模糊桌布主方案** | P0 | Phase 0 | `[ ]` | 單次全域 `Commit()` 免 VSync 阻塞；P0-02 實機對照 DWM Backdrop 後定案 |
+| `SC-11a` | Taffy 結合 DirectWrite `GetMetrics` 真實文字量測 + 筆刷/字型快取 + `DeviceLost` 自癒 + WARP 離屏測試 | P0 | Phase 0 | `[ ]` | 解決 HStack 文字塌為 0 與驅動重設問題 |
+| `SC-12` | 自由拖移（DComp Transform 零重繪）、磁吸輔助線、落點預覽與工作列安全區避讓 | P0 | Phase 1 | `[ ]` | 確保 120Hz/240Hz 流暢度 |
+| `SC-13` | 鎖定佈局 / 編輯模式切換 + **首次啟動引導（預設擺好 3 個小工具並提示編輯模式）** | P0 | Phase 1 | `[ ]` | 審核新增引導體驗 |
+| `SC-14` | **非常駐互動 UI（小工具庫、設定面板、便條文字輸入）改用標準控制項，用完即關** | P0 | Phase 1 | `[ ]` | 審核調整：原生支援 IME/TSF/游標/選取/螢幕閱讀器且不佔常駐記憶體 |
+| `SC-14a` | **小工具堆疊（Smart Stack）**：同一網格疊放多個小工具，以滑鼠滾輪切換 | P1 | Phase 1 | `[ ]` | 審核新增：節省桌面空間且高度還原 macOS 體驗 |
+| `SC-15` | 即時數字強制等寬字體（`DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES`）防止跳動 | P0 | Phase 0 | `[ ]` | |
+| `SC-16` | 淺色 / 深色 / 跟隨系統 / **單色桌布取色（Tinted，重用桌布管線）** / **`HighContrast` 高對比主題** | P1 | Phase 1–2 | `[ ]` | 監聽 `WM_SETTINGCHANGE` 與 `SPI_GETHIGHCONTRAST` |
+| `SC-16a` | 選配「開啟前景視窗時小工具自動淡出/單色化，回到桌面恢復」（macOS Sonoma 行為） | P2 | Phase 2 | `[ ]` | 審核新增：進一步降低視覺干擾 |
 
 ---
 
-## 3. 多螢幕、高 DPI 與電力/效能保護
+## 3. 執行緒模型、多螢幕、DPI 與效能電力保護
 
-| 編號 | 項目內容 | 優先級 | 目標階段 | 確認狀態 | 備註 / 決策說明 |
+| 編號 | 項目內容 | 優先級 | 目標階段 | 確認狀態 | 備註 / 審核調整說明 |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| `SC-17` | Per-Monitor DPI v2（跨不同縮放比螢幕拖移即時重算清晰度） | P0 | Phase 0 | `[ ]` | 監聽 `WM_DPICHANGED` |
-| `SC-18` | 全螢幕遊戲 / 簡報 / 鎖屏自動休眠（CPU 與 GPU 佔用趨近 `0.0%`） | P0 | Phase 1 | `[ ]` | `SHQueryUserNotificationState` + 鎖屏事件 |
-| `SC-19` | 視窗完全遮擋降載（被最大化視窗蓋住時暫停 GPU 重繪） | P1 | Phase 1 | `[ ]` | 僅保留輕量背景歷史快取 |
-| `SC-20` | 筆電省電模式 / 純電池自適應降頻（例如 1s → 3s） | P1 | Phase 2 | `[ ]` | 可由使用者開關覆寫 |
-| `SC-21` | 多螢幕拓撲指紋記憶（拔掉外接螢幕暫隱，插回自動還原原本位置） | P1 | Phase 2 | `[ ]` | 防止筆電帶出門弄亂雙螢幕排版 |
+| `SC-17` | Per-Monitor DPI v2（`WM_DPICHANGED` 套用建議 `RECT` 並同步 Resize Surface） | P0 | Phase 0 | `[ ]` | 跨不同縮放比螢幕拖移零模糊 |
+| `SC-17a` | **明確執行緒模型：UI 執行緒 + 遙測工作執行緒 + 單一合併計時器（`CreateWaitableTimerEx`）** | P0 | Phase 0 | `[ ]` | 阻塞 I/O 不進 UI 執行緒，待機 CPU 壓至 `< 0.3%` |
+| `SC-18` | **單螢幕獨立全螢幕遊戲/簡報休眠**（`SetWinEventHook` + `MonitorFromWindow`）與鎖屏休眠 | P0 | Phase 0 | `[ ]` | 審核修正：主螢幕玩遊戲時副螢幕小工具不無謂停擺 |
+| `SC-19` | 視窗完全遮擋降載（被最大化視窗蓋住時暫停 GPU 重繪） | P1 | Phase 1 | `[ ]` | |
+| `SC-20` | 筆電省電模式 / 純電池自適應降頻（例如 1s → 3s） | P1 | Phase 2 | `[ ]` | |
+| `SC-21` | 多螢幕拓撲指紋記憶（EDID 指紋 + DIP 網格座標持久化；外接螢幕拔插自動還原） | P1 | Phase 1–2 | `[ ]` | Phase 1 起即定型持久化格式免遷移 |
 | `SC-22` | 睡眠 / 休眠 / 快速啟動喚醒後自動重建遙測與網路控制代碼 | P0 | Phase 1 | `[ ]` | 監聽 `WM_POWERBROADCAST` |
 
 ---
 
-## 4. 集中式遙測與權限模型（`deskkit-telemetry`）
+## 4. 集中式遙測與權限強制實施（`deskkit-telemetry`）
 
-| 編號 | 項目內容 | 優先級 | 目標階段 | 確認狀態 | 備註 / 決策說明 |
+| 編號 | 項目內容 | 優先級 | 目標階段 | 確認狀態 | 備註 / 審核調整說明 |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| `SC-23` | 參考計數按需採集（無訂閱即 0 輪詢；多訂閱共用單一快照） | P0 | Phase 0 | `[ ]` | 固定容量 `RingBuffer` 零配置熱路徑 |
-| `SC-24` | 主程式 100% 標準使用者（Non-Admin）執行，開機自啟免 UAC 彈窗 | P0 | Phase 1 | `[ ]` | 安全且確保拖放（UIPI）正常 |
-| `SC-25` | 選配獨立簽章硬體感測服務（CPU/主機板溫度與風扇轉速） | P2 | Phase 3 | `[ ]` | 絕不使用已被 Defender 封鎖之 WinRing0 |
+| `SC-23` | 參考計數按需採集 + 依頻道獨立最小間隔 + **分段快照權限遮罩推送** | P0 | Phase 0 | `[ ]` | 杜絕未授權小工具拿到全量系統數據 |
+| `SC-23a` | 精準網速採集：過濾 NDIS LWF 篩選介面、`InterfaceLuid` 逐介面差值、`GetBestRoute2` 主網卡 | P0 | Phase 0 | `[ ]` | 修正重複計算與網卡切換尖峰 |
+| `SC-24` | 主程式 100% 標準使用者（Non-Admin）執行，開機自啟免 UAC 彈窗 | P0 | Phase 1 | `[ ]` | |
+| `SC-25` | 選配獨立簽章硬體感測服務（CPU/主機板溫度與風扇轉速） | P2 | Phase 3 | `[ ]` | 嚴禁使用 `WinRing0x64.sys` |
 
 ---
 
-## 5. 原生小工具開發 SDK 與工具鏈（`deskkit-sdk` / `deskkit-runtime` / `deskkit-cli`）
+## 5. 原生小工具開發 SDK（WIT 0.2）、AOT 沙盒與工具鏈
 
-| 編號 | 項目內容 | 優先級 | 目標階段 | 確認狀態 | 備註 / 決策說明 |
+| 編號 | 項目內容 | 優先級 | 目標階段 | 確認狀態 | 備註 / 審核調整說明 |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| `SC-26` | 標準 `wit/widget.wit` WASM Component Model 契約與 `deskkit-sdk` (Rust) | P0 | Phase 0 | `[ ]` | 官方小工具全面 Dogfooding |
-| `SC-27` | WASM 安全沙盒（8 MiB 記憶體上限 + CPU Fuel 限額 + 權限白名單 + 異常熔斷） | P0 | Phase 0 | `[ ]` | 第三方小工具崩潰不拖垮主程式 |
-| `SC-28` | 宣告式 `manifest.toml` 自動生成 macOS 風格「編輯小工具」設定面板 | P0 | Phase 1 | `[ ]` | 降低小工具開發成本並統一視覺 |
-| `SC-29` | 內建高效能 UI 原語：`VStack`/`HStack`/`Text`/`RingGauge`/`ArcGauge`/`Sparkline`/`Button` | P0 | Phase 1 | `[ ]` | 全部由宿主 Direct2D 統一繪製 |
-| `SC-30` | `VectorCanvas` 向量繪圖逃生艙（支援指針時鐘、雷達、客製化圖表） | P1 | Phase 2 | `[ ]` | 兼顧自由度與原生 120Hz 效能 |
-| `SC-31` | `wgt` CLI 工具（`init` / `dev` 熱重載效能監控 / `pack` / `sign` / `verify`） | P1 | Phase 2–3 | `[ ]` | 讓開發者 5 分鐘跑通第一個小工具 |
-| `SC-32` | 可信官方 Native C-ABI 動態外掛通道（給進階系統整合模組用） | P2 | Phase 3 | `[ ]` | 須經數位簽章驗證方可載入 |
-| `SC-33` | 多語言編譯至 WASM 範本（C++ / AssemblyScript / C#）與公開開發者文件 | P2 | Phase 3 | `[ ]` | 擴大社群生態 |
+| `SC-26` | **真正的 WASM Component Model Dogfooding**：`wit/widget.wit` v0.2（扁平 `list<ui-node>`）+ `export_widget!` + `wasm32-wasip2` | P0 | Phase 0 | `[ ]` | 官方小工具預設走 WASM 載入；原生僅保留 `--trusted-native` 除錯 |
+| `SC-26a` | **AOT 預編譯（`.cwasm`）無常駐 Cranelift JIT 正式版** | P0 | Phase 0 | `[ ]` | 達成 Private Bytes `< 18 MB` 與冷啟動 `< 200 ms` 關鍵 |
+| `SC-27` | 強化 WASM 安全沙盒：8 MiB 記憶體上限 + `memory_reservation` + Fuel + **`epoch_interruption` 牆鐘上限** + **熔斷器半開重試與手動啟用** | P0 | Phase 0 | `[ ]` | 兼顧防當機與偶發錯誤自癒 |
+| `SC-27a` | **Manifest 強型別與合法遙測頻道註冊表驗證** + 第三方資料夾隔離、KV 配額與單小工具流量上限 | P0–P1 | Phase 0–1 | `[ ]` | 拒絕未知權限與資源濫用 |
+| `SC-28` | 宣告式 `manifest.toml` `config-schema` 自動生成設定表單 + **小工具權限安裝確認對話框** | P0–P1 | Phase 1 | `[ ]` | 審核新增：類手機 App 權限知情同意 |
+| `SC-29` | 完整原生 UI 原語：`VStack`/`HStack`/`Grid`/`Spacer`/`Text`/`Button(action-id)`/`Image`/`RingGauge`/`ArcGauge`/`ProgressBar`/雙線 `Sparkline`（自動縮放）/語意色/Hover 與 `accessible-label` | P0 | Phase 0 | `[ ]` | 讓互動按鈕與所有規劃小工具真正可實作 |
+| `SC-29a` | 完整 Host API：`request-wakeup(at-ms)`、`http-fetch`（白名單）、`clipboard-write-text`、`open-uri`/`open-path`、`locale/i18n` | P0 | Phase 0 | `[ ]` | 全部受 Manifest 權限控管 |
+| `SC-30` | `VectorCanvas` 向量繪圖逃生艙（指針時鐘、雷達、客製化圖表） | P1 | Phase 3 | `[ ]` | |
+| `SC-31` | `wgt` CLI 完整工具鏈：`init` / `dev`（**獨立多尺寸 `2×2`/`4×2`/`4×4` + 深淺色預覽視窗**）/ `pack`（AOT `.cwasm`）/ `verify` / **WARP PNG 快照測試** | P1 | Phase 2–3 | `[ ]` | 審核強化 DX 與自動化視覺回歸 |
+| `SC-32` | 可信官方 Native C-ABI 外掛通道（經數位簽章驗證）與多語言 WASM 範本（C++ / AssemblyScript / C#） | P2 | Phase 3 | `[ ]` | |
 
 ---
 
-## 6. 穩定性、安全、發布與商業運維
+## 6. 無障礙、穩定性、CI 與發布運維
 
-| 編號 | 項目內容 | 優先級 | 目標階段 | 確認狀態 | 備註 / 決策說明 |
+| 編號 | 項目內容 | 優先級 | 目標階段 | 確認狀態 | 備註 / 審核調整說明 |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| `SC-34` | 設定檔原子化寫入 + 自動備份 + Schema 版本遷移 | P0 | Phase 1 | `[ ]` | 杜絕斷電清空佈局 |
-| `SC-35` | 連續崩潰安全模式（Safe Mode 自動隔離故障小工具）與滾動本地日誌 | P1 | Phase 2 | `[ ]` | 成熟產品必備自癒能力 |
-| `SC-36` | 多語系（繁體中文優先、英、簡中、日）與鍵盤無障礙支援 | P1 | Phase 2 | `[ ]` | Day-1 預留 i18n 鍵值結構 |
-| `SC-37` | 數位簽章（Azure Trusted Signing）消除 Windows SmartScreen 警告 | P1 | Phase 2 | `[ ]` | 商業正式版必備 |
-| `SC-38` | 雙軌發布：獨立安裝包（增量自動更新）+ Microsoft Store (MSIX) | P1 | Phase 2 | `[ ]` | 請確認是否同步上架 Store |
-| `SC-39` | 佈局設定檔匯出/匯入（`.widgetlayout`）與多情境模式切換 | P2 | Phase 3 | `[ ]` | 工作 / 遊戲 / 極簡模式一鍵切換 |
+| `SC-34` | 設定與佈局檔原子化寫入（EDID + DIP 格式）+ 自動備份 + Schema 版本遷移 | P0 | Phase 1 | `[ ]` | |
+| `SC-35` | **本機 `MiniDumpWriteDump` 當機轉儲（預設不上傳、可手動匯出）+ Handle/GDI/USER 物件數量自我監控** + 安全模式 | P1 | Phase 1–2 | `[ ]` | 審核新增：成熟產品必備診斷力 |
+| `SC-36` | **多語系（繁中/英/簡中/日）+ UI Automation Provider（`WM_GETOBJECT` → `IRawElementProviderSimple` 螢幕閱讀器完整支援）+ 鍵盤無障礙** | P1 | Phase 1–2 | `[ ]` | 審核修正：D2D 自繪不能只做鍵盤支援，必須讓螢幕閱讀器讀得到 |
+| `SC-37` | 數位簽章（Azure Trusted Signing）消除 Windows SmartScreen 警告 | P1 | Phase 2 | `[ ]` | |
+| `SC-38` | **Phase 1 提早導入 Package Identity（MSIX / Sparse Package）**，並支援雙軌發布（Microsoft Store + 官網增量更新） | P0–P1 | Phase 1–2 | `[ ]` | 審核調整：StartupTask、Toast 與 WinRT API 均需套件身分 |
+| `SC-39` | **GitHub Actions (`windows-latest`) CI + `cargo-deny` + `cargo-machete` + Dependabot/Renovate** | P0–P1 | Stage 0–Phase 1 | `[ ]` | 審核新增：自動化品質與依賴更新守門 |
+| `SC-40` | 佈局設定檔匯出/匯入（`.widgetlayout`）與多情境模式切換（工作/遊戲/極簡） | P2 | Phase 3 | `[ ]` | |

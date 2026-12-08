@@ -1,50 +1,37 @@
-# DeskKit 通用開發準則（General Development Guidelines）
+# DeskKit 通用開發準則（General Development Guidelines — v2.0）
 
-> 本準則定義團隊（含人類開發者與 AI 協作代理）在專案日常開發、版控、測試、文件與發布中的標準作業流程。
+> 本準則定義團隊（含人類開發者與 AI 協作代理）在專案日常開發、版控、CI 驗證、依賴維護與發布中的標準作業流程。
 
 ---
 
 ## 1. 程式碼倉庫與模組邊界規範
 
 - 嚴格遵守單向依賴分層，禁止循環相依：
-  - `deskkit-common`：零底層系統依賴，純資料結構與契約（同時支援 Windows 與 `wasm32` 編譯）。
-  - `deskkit-sdk`：僅依賴 `deskkit-common`，供所有官方與第三方小工具使用。
+  - `deskkit-common`：純資料結構、單一網格 DIP 常數、共用 `RingBuffer`、強型別 Manifest 與頻道註冊表（無 Win32 依賴，支援 `wasm32-wasip2`）。
+  - `deskkit-sdk`：基於 `wit/widget.wit` 提供 `Widget` trait 與 `export_widget!` 巨集（WASM Component 為主、原生 Adapter 供測試/除錯）。
   - `deskkit-desktop` / `deskkit-render` / `deskkit-telemetry` / `deskkit-runtime`：各自封裝單一領域，僅依賴 `deskkit-common` 與系統庫。
-  - `deskkit-app`：組裝層（Composition Root），負責串接所有模組、系統匣與主事件迴圈。
+  - `deskkit-app`：組裝層（Composition Root），預設透過 `deskkit-runtime` 載入編譯好的 `.wasm` / `.cwasm` 官方與第三方小工具（`--trusted-native` 僅供開發除錯）。
   - `widgets/*`：僅能依賴 `deskkit-sdk`，嚴禁直接依賴宿主內部 crate。
 
 ---
 
 ## 2. Git 分支模型與提交規範
 
-### 分支策略
-- `main`：隨時保持可建置、測試全綠的穩定主線。
-- `feat/<scope>-<topic>`：新功能開發（例：`feat/desktop-win11-24h2-host`）。
-- `fix/<scope>-<topic>`：缺陷修復（例：`fix/render-dpi-blur-edge`）。
-- `perf/<scope>-<topic>`：效能最佳化（須附前後基準數據）。
-- `docs/<topic>`：文件、架構與確認表更新。
-
-### Conventional Commits 格式
-所有 Commit Message 遵循 `<type>(<scope>): <subject>`：
-- `feat` / `fix` / `perf` / `refactor` / `test` / `docs` / `build` / `ci` / `chore`
-- 常用 Scope：`desktop`、`render`、`telemetry`、`runtime`、`sdk`、`cli`、`app`、`widget-usage`、`widget-net`、`docs`
+- **分支**：`main`（隨時可建置且 CI 全綠）、`feat/<scope>-<topic>`、`fix/<scope>-<topic>`、`perf/<scope>-<topic>`（須附前後數據）、`docs/<topic>`。
+- **Conventional Commits**：`<type>(<scope>): <subject>`（常用 Scope：`desktop`、`render`、`telemetry`、`runtime`、`sdk`、`wit`、`cli`、`app`、`widget-usage`、`widget-net`、`ci`、`docs`）。
 
 ---
 
-## 3. 開發前、中、後標準檢核（Workflow）
+## 3. 提交前與 GitHub Actions CI 驗證關卡
 
-1. **開發前（Design & Scope Check）**：
-   - 核對 [ROADMAP_AND_PROGRESS.md](./ROADMAP_AND_PROGRESS.md) 與 [SCOPE_CHECKLIST.md](./SCOPE_CHECKLIST.md)，確認任務屬於已核准範圍。
-   - 若涉及 Win32/DWM 行為、SDK 介面（`wit/widget.wit`）或權限模型變更，必須先更新規格文件再動工。
-2. **開發中（Clean Code & Guardrails）**：
-   - 所有新增公開型別與函式必須附帶 Rustdoc（`///`）註解。
-   - 每個任務只解決單一明確目標，避免將重構與新功能混在同一個巨大 PR 中。
-3. **提交前必跑驗證（Pre-Commit / Pre-PR Gate）**：
-   - 執行 `.\scripts\check-all.ps1`，確保以下四關全數通過：
-     1. `cargo fmt --all -- --check`（格式 100% 一致）
-     2. `cargo clippy --workspace --all-targets -- -D warnings`（零警告）
-     3. `cargo test --workspace`（單元與整合測試全綠）
-     4. SDK 與小工具 `wasm32-unknown-unknown` 目標編譯檢查通過
+所有提交與 PR 必須通過本地 `powershell -ExecutionPolicy Bypass -File .\scripts\check-all.ps1` 與 GitHub Actions（`windows-latest`）以下關卡：
+
+1. **格式檢查**：`cargo fmt --all -- --check`
+2. **嚴格靜態分析**：`cargo clippy --workspace --all-targets -- -D warnings`
+3. **單元與整合測試**：`cargo test --workspace`（含 WARP 離屏渲染測試、WASM 沙盒 Fuel/Epoch/記憶體熔斷測試、官方小工具 `.wasm` 端對端元件測試）
+4. **WASM Component 驗證**：建置 `wasm32-wasip2` 目標並執行 `wasm-tools validate`
+5. **冒煙測試**：執行 `deskkit-app --dry-run` 與 `wgt verify` 驗證全部官方 Manifest
+6. **供應鏈與依賴衛生（Phase 1 導入 CI）**：`cargo-deny`（授權與安全漏洞檢查）、`cargo-machete`（未使用依賴檢查），並啟用 Dependabot / Renovate 定期跟進 `wasmtime`、`windows`、`taffy` 新版。
 
 ---
 
@@ -52,26 +39,22 @@
 
 | 層級 | 範圍 | 頻率 |
 | :--- | :--- | :--- |
-| **單元測試（Unit）** | `RingBuffer`、網格磁吸與防重疊算法、Build 版本分流、Manifest 校驗、UI Diff | 每次提交自動執行 |
-| **整合測試（Integration）** | 遙測訂閱參考計數、WASM 沙盒權限攔截與 Fuel 熔斷、設定檔原子寫入/損毀回復 | 每次 PR 自動執行 |
-| **桌面相容性手動/半自動矩陣** | Win10 22H2 / Win11 23H2 / Win11 24H2+：`Win+D`、框選圖標、多螢幕拔插、100%+150% DPI、`explorer.exe` 重啟 | 每個 Milestone 必測 |
-| **效能與耐久壓測（Soak Test）** | 10 個小工具連續運行 24h / 7d 檢查記憶體增長曲線、Handle 洩漏與全螢幕遊戲 FPS 影響 | 每次 Release Candidate 必測 |
+| **單元測試（Unit）** | 網格計算、Manifest 強型別與頻道註冊表、UI 扁平樹 Diff、Taffy 文字量測、LUID 網速差值、熔斷器半開恢復 | 每次提交 |
+| **離屏渲染與快照測試（WARP）** | 以 D3D11 WARP 軟體裝置離屏繪製 `UiNode` → PNG Golden Image 比對（確保無真實螢幕的 CI 也能測 GPU 管線） | 每次 PR |
+| **WASM Component 端對端測試** | 編譯官方小工具為 `wasm32-wasip2` / `.cwasm`，在宿主驗證 `init → telemetry(權限遮罩) → render → action` | 每次 PR |
+| **實機桌面相容性矩陣** | Win11 22H2 / 23H2 / 24H2+ (26300+)：`Win+D`、圓角透明點擊透傳、框選圖標、自模糊桌布、100%+150% DPI、`explorer.exe` 重啟、單螢幕全螢幕遊戲 | 每個 Milestone |
+| **7×24 耐久與基準壓測** | 10 個指定組合小工具（WASM AOT 模式）連續運行 24h/7d，監控 Private Bytes、Working Set、Handle/GDI/USER 物件曲線與全螢幕遊戲 FPS | 每個 RC |
 
 ---
 
-## 5. 文件同步原則（Docs-as-Code）
+## 5. 文件誠實度與同步原則（Docs-as-Code）
 
-- 程式碼與文件同倉管理；每完成一個里程碑子任務，必須在同一次提交或同日內更新 `docs/ROADMAP_AND_PROGRESS.md` 的完成勾選與實測紀錄。
-- 禁止出現「程式已改但文件還停留在舊規格」的技術債。
+- **DoD 未完全達成絕不打勾**：任何里程碑項目若僅完成骨架或未跑完驗收條件（例如未實機驗證、未走過真實 WASM 閉環），一律維持 `[ ]` 並如實標註目前子階段。
+- 程式碼與文件同倉同步更新；重大架構決策須先更新 `docs/ENGINEERING_STANDARDS.md` 與 `docs/SCOPE_CHECKLIST.md` 再動工。
 
 ---
 
 ## 6. 版本號與發布守則
 
-- 採用 **Semantic Versioning 2.0 (`MAJOR.MINOR.PATCH`)**：
-  - `0.x.y`：Phase 0 ~ Beta 階段。
-  - `1.0.0` 起：鎖定 `wit/widget.wit` 穩定 ABI，對外正式發布與數位簽章。
-- 正式發布產物必須具備：
-  - 數位簽章（Azure Trusted Signing）
-  - 變更日誌（`CHANGELOG.md`）
-  - 對應 Git Tag 與 SHA-256 校驗碼
+- 遵循 **SemVer 2.0**：`0.x.y` 為 PoC ~ Beta；`1.0.0` 起凍結 `wit/widget.wit` 穩定 ABI。
+- Phase 1 即建立 MSIX / Sparse Package Identity；正式發布須附 Azure Trusted Signing 數位簽章、`CHANGELOG.md` 與 SHA-256 校驗碼。
