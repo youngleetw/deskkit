@@ -11,6 +11,15 @@ members = [
     "crates/deskkit-app",
     "widgets/widget-system-usage",
     "widgets/widget-network-status",
+    "widgets/widget-clock",
+    "widgets/widget-storage",
+    "widgets/widget-battery",
+    "widgets/widget-pomodoro",
+    "widgets/widget-notes",
+    "widgets/widget-quick-actions",
+    "widgets/widget-calendar",
+    "widgets/widget-device-battery",
+    "widgets/widget-ai-usage",
 ]
 
 [workspace.package]
@@ -38,6 +47,7 @@ dbg_macro = "deny"
 # Serialization & Schema
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+semver = { version = "1.0", features = ["serde"] }
 toml = "0.8"
 
 # Error handling & Logging
@@ -52,6 +62,7 @@ windows-numerics = "0.2"
 
 # Windows Native API (Direct2D / DirectWrite / DirectComposition / Win32 / Shell / PDH / IPHelper)
 windows = { version = "0.61", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
@@ -63,34 +74,51 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WiFi",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Performance",
     "Win32_System_Power",
+    "Win32_System_ProcessStatus",
     "Win32_System_RemoteDesktop",
+    "Win32_System_Shutdown",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_Variant",
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# WASM Runtime (Route A Sandbox)
-wasmtime = { version = "31.0", default-features = false, features = ["cranelift", "runtime", "wat"] }
+# WASM Runtime (Route A Sandbox — Component Model + AOT .cwasm)
+wasmtime = { version = "51.0", default-features = false, features = ["runtime", "component-model"] }
+wasmtime-wasi = { version = "51.0", default-features = false, features = ["p2"] }
+wit-bindgen = "0.41"
 
-# Internal workspace crates
+# Internal workspace crates (主程式不依賴任何獨立小工具 crate)
 deskkit-common = { path = "crates/deskkit-common" }
 deskkit-desktop = { path = "crates/deskkit-desktop" }
 deskkit-render = { path = "crates/deskkit-render" }
 deskkit-telemetry = { path = "crates/deskkit-telemetry" }
 deskkit-runtime = { path = "crates/deskkit-runtime" }
 deskkit-sdk = { path = "crates/deskkit-sdk" }
-widget-system-usage = { path = "widgets/widget-system-usage" }
-widget-network-status = { path = "widgets/widget-network-status" }
 
 [profile.release]
 opt-level = 3

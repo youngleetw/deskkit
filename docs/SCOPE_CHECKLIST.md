@@ -61,6 +61,7 @@
 | `SC-23a` | 精準網速採集：過濾 NDIS LWF 篩選介面、`InterfaceLuid` 逐介面差值、`GetBestRoute2` 主網卡 | P0 | Phase 0 | `[ ]` | 修正重複計算與網卡切換尖峰 |
 | `SC-24` | 主程式 100% 標準使用者（Non-Admin）執行，開機自啟免 UAC 彈窗 | P0 | Phase 1 | `[ ]` | |
 | `SC-25` | 選配獨立簽章硬體感測服務（CPU/主機板溫度與風扇轉速） | P2 | Phase 3 | `[ ]` | 嚴禁使用 `WinRing0x64.sys` |
+| `SC-25a` | **無線週邊裝置電量遙測頻道（`power.wireless_devices`）**：參考 `krisgfx9/Wireless-Device-Battery-Monitor`，純使用者態 HID++ / HID Feature Reports / XInput / BLE GATT 免廠商套件採集 | P1 | Phase 2 | `[x]` | 60s 低頻輪詢 + 熱插拔/喚醒刷新，免核心驅動 |
 
 ---
 

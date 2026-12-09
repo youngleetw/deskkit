@@ -1,0 +1,43 @@
+[widget]
+id = "com.deskkit.pomodoro"
+name = "專注番茄鐘"
+version = "0.1.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2", "medium_4x2"]
+default_size = "medium_4x2"
+description = "極簡專注倒數圓環，支援專注、短休與長休階段切換，暫停時零耗電"
+author = "DeskKit Official"
+accent_color = "#FF453A"
+
+[permissions]
+telemetry = []
+network_http = []
+filesystem = "none"
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 1000
+
+[[config]]
+key = "phase"
+label = "番茄鐘計時階段"
+description = "切換後自動重設該階段倒數時長"
+type = "choice"
+default = "work"
+
+[[config.options]]
+value = "work"
+label = "專注 25 分鐘"
+
+[[config.options]]
+value = "short_break"
+label = "短休息 5 分鐘"
+
+[[config.options]]
+value = "long_break"
+label = "長休息 15 分鐘"
+
+[[actions]]
+id = "reset"
+label = "重置目前計時"
+description = "停止計時並回復本階段初始時間"

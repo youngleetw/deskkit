@@ -1,16 +1,70 @@
 [widget]
 id = "com.deskkit.system-usage"
 name = "系統使用量"
-version = "0.1.0"
+version = "0.2.0"
 min_host_version = "0.1.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4"]
 default_size = "medium_4x2"
+description = "即時監控 CPU、GPU（含 VRAM）與 RAM 負載，支援三合一綜合檢視或 CPU／GPU／RAM 單獨顯示與 60 秒歷史曲線"
+author = "DeskKit Official"
+accent_color = "#0A84FF"
 
 [permissions]
 telemetry = ["cpu.utility", "memory.summary", "gpu.engine", "disk.io", "power.battery"]
 network_http = []
 filesystem = "none"
+open_uri = true
 
 [refresh]
 mode = "telemetry_push"
 preferred_interval_ms = 1000
+
+[[config]]
+key = "display_mode"
+label = "顯示項目模式"
+description = "選擇同時顯示 CPU＋GPU＋RAM，或專注單獨顯示其中單一硬體指標"
+type = "choice"
+default = "all"
+
+[[config.options]]
+value = "all"
+label = "綜合 (CPU·GPU·RAM)"
+
+[[config.options]]
+value = "cpu"
+label = "僅 CPU"
+
+[[config.options]]
+value = "gpu"
+label = "僅 GPU"
+
+[[config.options]]
+value = "ram"
+label = "僅 RAM"
+
+[[config]]
+key = "show_freq"
+label = "顯示頻率與詳細規格"
+description = "於卡片標頭顯示 CPU GHz 頻率、GPU 型號／VRAM 或記憶體 GiB 細項"
+type = "bool"
+default = "true"
+
+[[config]]
+key = "high_load_threshold"
+label = "高負載警示門檻 (%)"
+description = "CPU、GPU 或記憶體使用率達此比例時轉為橘紅語意警示"
+type = "number"
+default = "85"
+min = 50
+max = 99
+step = 5
+
+[[actions]]
+id = "cycle_mode"
+label = "切換顯示項目（綜合／CPU／GPU／RAM）"
+description = "快速在綜合三環與單一硬體監控模式之間輪替"
+
+[[actions]]
+id = "open_taskmgr"
+label = "開啟工作管理員"
+description = "檢視詳細程序與硬體資源使用狀況"

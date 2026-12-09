@@ -3,10 +3,10 @@ package deskkit:widget@0.2.0;
 /// 基礎幾何、尺寸、主題與宣告式扁平 UI 樹型別（WIT 唯一真相來源）
 interface types {
     enum widget-size {
-        small-2x2,
-        medium-4x2,
-        large-4x4,
-        xlarge-6x4,
+        small2x2,
+        medium4x2,
+        large4x4,
+        xlarge6x4,
     }
 
     enum theme-mode {
@@ -159,6 +159,72 @@ interface telemetry {
         percent: option<u8>,
         ac-powered: bool,
         battery-saver: bool,
+        /// 預估剩餘電池使用秒數（插電、桌機或硬體回報未知時為 none，絕不估算造假）
+        remaining-secs: option<u32>,
+        /// 設計容量 (mWh)；不支援或無電池時為 none
+        designed-capacity-mwh: option<u32>,
+        /// 滿電容量 (mWh)；不支援或無電池時為 none
+        full-charged-capacity-mwh: option<u32>,
+        /// 電池健康度百分比 (0..=100)；無硬體容量資訊時為 none
+        health-pct: option<u8>,
+        /// 充電循環次數；硬體未提供時為 none
+        cycle-count: option<u32>,
+    }
+
+    record disk-volume-snapshot {
+        /// 磁碟機掛載點（例如 "C:\\"）
+        mount: string,
+        /// 已使用空間 (Bytes)
+        used-bytes: u64,
+        /// 總空間 (Bytes)
+        total-bytes: u64,
+        /// 剩餘可用空間 (Bytes)
+        free-bytes: u64,
+        /// 已使用百分比 (0.0 ~ 100.0)
+        used-pct: f32,
+    }
+
+    record disk-snapshot {
+        volumes: list<disk-volume-snapshot>,
+    }
+
+    record audio-snapshot {
+        /// 主輸出裝置音量百分比 (0..=100)
+        volume-pct: u8,
+        /// 是否靜音
+        muted: bool,
+    }
+
+    record system-snapshot {
+        /// 系統開機運行秒數
+        uptime-secs: u64,
+    }
+
+    enum wireless-device-kind {
+        mouse,
+        keyboard,
+        headset,
+        gamepad,
+        other,
+    }
+
+    record wireless-device-battery {
+        name: string,
+        kind: wireless-device-kind,
+        percent: u8,
+        charging: bool,
+        protocol: string,
+    }
+
+    record gpu-snapshot {
+        /// Windows GPU 引擎使用率 (0.0 ~ 100.0，對齊工作管理員主引擎峰值)
+        utilization-pct: f32,
+        /// 已使用專屬視訊記憶體 (Bytes)
+        vram-used-bytes: u64,
+        /// 總專屬視訊記憶體 (Bytes)
+        vram-total-bytes: u64,
+        /// 主顯示卡友善名稱
+        adapter-name: string,
     }
 
     /// 宿主推送給單一小工具之已遮罩快照
@@ -168,6 +234,11 @@ interface telemetry {
         memory: option<memory-snapshot>,
         network: option<network-snapshot>,
         battery: option<battery-snapshot>,
+        disk: option<disk-snapshot>,
+        audio: option<audio-snapshot>,
+        system: option<system-snapshot>,
+        wireless-devices: option<list<wireless-device-battery>>,
+        gpu: option<gpu-snapshot>,
     }
 }
 

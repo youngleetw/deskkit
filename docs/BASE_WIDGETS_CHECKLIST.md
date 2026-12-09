@@ -14,7 +14,7 @@
 | `BW-02` | **網路狀態（網速 / 介面 / 延遲）** | `com.deskkit.network-status` | **P0** | Phase 0–1 | `2×2`, `4×2` | 否 | `[ ]` |
 | `BW-03` | **磁碟儲存與讀寫 I/O** | `com.deskkit.storage` | **P0** | Phase 1 | `2×2`, `4×2` | 否 | `[ ]` |
 | `BW-04a` | **本機電池與電源狀態** | `com.deskkit.battery` | **P0** | Phase 1 | `2×2`, `4×2` | 否 | `[ ]` |
-| `BW-04b` | **藍牙週邊裝置電量**（自 P0 降級） | `com.deskkit.bluetooth-batteries` | **P1** | Phase 2 | `2×2`, `4×2` | 否 | `[ ]` |
+| `BW-04b` | **無線週邊裝置電量（HID++ / 2.4G / 藍牙 / 控制器）** | `com.deskkit.wireless-batteries` | **P1** | Phase 2 | `2×2`, `4×2` | 否 | `[x]` |
 | `BW-05` | **時鐘 / 世界時鐘** | `com.deskkit.clock` | **P0** | Phase 1 | `2×2`, `4×2` | 否 | `[ ]` |
 | `BW-06` | **媒體正在播放（Now Playing）** | `com.deskkit.media-player` | **P1** | Phase 2 | `2×2`, `4×2` | 否 | `[ ]` |
 | `BW-07` | **天氣（即時 & 預報）** | `com.deskkit.weather` | **P1** | Phase 2 | `2×2`, `4×2`, `4×4` | 否 | `[ ]` |
@@ -66,11 +66,18 @@
 
 ---
 
-### `BW-04a` 本機電池（P0）與 `BW-04b` 藍牙週邊電量（降為 P1）
-- **審核調整說明**：`DEVPKEY_Bluetooth_Battery` 僅支援部分 HFP / BLE 裝置，大量 2.4G Dongle 滑鼠/鍵盤無法讀取電量。因此拆分為：
-  - **`BW-04a`（P0）**：筆電本機電池電量、充電狀態、剩餘估計時間與省電模式狀態（`GetSystemPowerStatus`），桌機環境不預設顯示。
-  - **`BW-04b`（P1，Phase 2）**：支援標準 Windows BLE GATT / HFP 藍牙週邊電量（如耳機、藍牙滑鼠鍵盤），並於 UI 清楚說明不支援私有 2.4G 接收器之硬體限制。
-- **確認項目**：`[ ]` 同意拆分為 P0（本機電池）+ P1（藍牙週邊電量）
+### `BW-04a` 本機電池（P0）與 `BW-04b` 無線週邊電量監控（P1 — 參考 `Wireless-Device-Battery-Monitor`）
+- **架構與對照規格（參考 [krisgfx9/Wireless-Device-Battery-Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor)）**：
+  - **`BW-04a`（P0，已落地）**：本機電池電量、充電狀態、剩餘估計時間、省電模式與 `IOCTL_BATTERY_QUERY_INFORMATION` 硬體健康度/循環次數（桌機無電池誠實呈現）。
+  - **`BW-04b`（P1，Phase 2 規劃，納入 `power.wireless_devices` 免提權遙測頻道）**：免安裝龐大廠商套件（不依賴 G HUB / Synapse / iCUE / GG）且免核心驅動，直接以純 Rust 透過低階使用者態介面採集無線滑鼠、鍵盤、耳機與遊戲手把電量：
+    - **支援協定矩陣**：
+      1. **Logitech HID++ 1.0 / 2.0**：Lightspeed 2.4G 接收器與藍牙滑鼠/鍵盤精準電量與充電狀態。
+      2. **標準 HID Battery Usage 與廠商 Feature Reports**：Razer HyperSpeed、SteelSeries、Corsair、HyperX、Glorious、Sony DualSense (PS4/PS5) 及主流輕量化滑鼠（LAMZU / VAXEE / Finalmouse / WLMOUSE 等）。
+      3. **XInput 控制器 API**：Xbox 無線控制器電量等級。
+      4. **Bluetooth / BLE GATT Battery Service & BLE 廣播封包**：通用藍牙週邊與支援 BLE 廣播的無線耳機（如 AirPods / Beats）。
+    - **採集與省電策略**：於獨立 `TelemetryWorker` 背景執行緒每 **60 秒**低頻輪詢，並於系統喚醒（`WM_POWERBROADCAST`）或 USB/藍牙裝置熱插拔（`WM_DEVICECHANGE`）時即時刷新；未提供電池報告的私有接收器誠實標示「不支援」絕不估算造假。
+    - **macOS 簡約視覺呈現**：2×2 / 4×2 圓環清單顯示各裝置電量百分比，低電量（`<= 15%`）切 `Danger` 紅框警示、充電中顯示 `⚡` 圖示，裝置篩選與隱藏清單收容於系統匣管理中心。
+- **確認項目**：`[x]` 已將 `Wireless-Device-Battery-Monitor` 規格納入 `BW-04b` 未來開發規劃
 
 ---
 

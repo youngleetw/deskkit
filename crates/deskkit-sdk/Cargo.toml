@@ -9,5 +9,11 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# 編譯至 wasm32-wasip2 WASM Component 時啟用 wit-bindgen 自動綁定
+wasm-component = ["dep:wit-bindgen"]
+
 [dependencies]
 deskkit-common.workspace = true
+wit-bindgen = { workspace = true, optional = true }

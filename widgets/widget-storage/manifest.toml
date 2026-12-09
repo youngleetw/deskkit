@@ -1,0 +1,26 @@
+[widget]
+id = "com.deskkit.storage"
+name = "磁碟儲存空間"
+version = "0.1.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2", "medium_4x2", "large_4x4"]
+default_size = "medium_4x2"
+description = "每 30 秒低頻監控本機磁碟區容量進度與低空間自動警示"
+author = "DeskKit Official"
+accent_color = "#64D2FF"
+
+[permissions]
+telemetry = ["disk.space"]
+network_http = []
+filesystem = "none"
+
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 30000
+
+[[config]]
+key = "show_free"
+label = "優先顯示剩餘可用空間"
+description = "關閉時顯示「已使用 / 總容量」"
+type = "bool"
+default = "false"

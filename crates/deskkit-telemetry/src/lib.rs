@@ -1,73 +1,19 @@
-//! 集中式、按需採集（Reference-Counted）系統遙測核心。
+//! 集中式、按需採集（Reference-Counted）系統遙測核心與獨立合併計時器工作執行緒。
 //!
-//! 所有基礎指標皆採免管理員權限的原生 Windows API（PDH / DXGI / IPHelper / Wlan / Power）。
+//! 所有基礎指標皆採免管理員權限的原生 Windows API（PDH / `GlobalMemoryStatusEx` / `GetIfTable2` + `GetBestRoute2` / `GetSystemPowerStatus`）。
 
+pub mod audio_mixer;
 pub mod collectors;
 pub mod hub;
+pub mod wireless_battery;
+pub mod worker;
 
-pub use collectors::WindowsTelemetryProvider;
+pub use audio_mixer::{
+    AudioOutputDevice, control_audio_device, enumerate_audio_output_devices,
+    serialize_audio_devices_state, try_set_default_audio_device,
+};
+pub use collectors::{AudioControlCommand, WindowsTelemetryProvider, control_master_audio};
+pub use deskkit_common::RingBuffer;
 pub use hub::{TelemetryChannel, TelemetryHub, TelemetryProvider};
-
-/// 固定容量零配置環形緩衝區，用於 Sparkline 歷史曲線。
-#[derive(Debug, Clone)]
-pub struct RingBuffer<T, const N: usize> {
-    data: [T; N],
-    head: usize,
-    len: usize,
-}
-
-impl<T: Copy + Default, const N: usize> Default for RingBuffer<T, N> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<T: Copy + Default, const N: usize> RingBuffer<T, N> {
-    /// 建立空環形緩衝區。
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            data: [T::default(); N],
-            head: 0,
-            len: 0,
-        }
-    }
-
-    /// 寫入新樣本，滿載時覆蓋最舊樣本。
-    pub fn push(&mut self, value: T) {
-        if N == 0 {
-            return;
-        }
-        self.data[self.head] = value;
-        self.head = (self.head + 1) % N;
-        if self.len < N {
-            self.len += 1;
-        }
-    }
-
-    /// 依時間順序輸出目前所有樣本。
-    #[must_use]
-    pub fn to_ordered_vec(&self) -> Vec<T> {
-        let mut out = Vec::with_capacity(self.len);
-        let start = if self.len == N { self.head } else { 0 };
-        for i in 0..self.len {
-            out.push(self.data[(start + i) % N]);
-        }
-        out
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ring_buffer_overwrites_oldest() {
-        let mut rb = RingBuffer::<u32, 3>::new();
-        rb.push(1);
-        rb.push(2);
-        rb.push(3);
-        rb.push(4);
-        assert_eq!(rb.to_ordered_vec(), vec![2, 3, 4]);
-    }
-}
+pub use wireless_battery::{LOW_BATTERY_THRESHOLD_PCT, collect_wireless_batteries, is_low_battery};
+pub use worker::{TelemetryWorker, TelemetryWorkerConfig, WM_APP_TELEMETRY};

@@ -1,0 +1,68 @@
+﻿# 一鍵編譯全部官方小工具為獨立自包含套件（target\packages\<widget-id>\manifest.toml + widget.cwasm）
+# 並同步輸出舊相容位置 target\aot-widgets\*.cwasm
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+Push-Location $repoRoot
+try {
+    $widgets = @(
+        @{ Pkg = "widget-system-usage";   Stem = "widget_system_usage";   Id = "com.deskkit.system-usage" },
+        @{ Pkg = "widget-network-status"; Stem = "widget_network_status"; Id = "com.deskkit.network-status" },
+        @{ Pkg = "widget-clock";          Stem = "widget_clock";          Id = "com.deskkit.clock" },
+        @{ Pkg = "widget-storage";        Stem = "widget_storage";        Id = "com.deskkit.storage" },
+        @{ Pkg = "widget-battery";        Stem = "widget_battery";        Id = "com.deskkit.battery" },
+        @{ Pkg = "widget-pomodoro";       Stem = "widget_pomodoro";       Id = "com.deskkit.pomodoro" },
+        @{ Pkg = "widget-notes";             Stem = "widget_notes";             Id = "com.deskkit.notes-todo" },
+        @{ Pkg = "widget-quick-actions";     Stem = "widget_quick_actions";     Id = "com.deskkit.quick-actions" },
+        @{ Pkg = "widget-calendar";          Stem = "widget_calendar";          Id = "com.deskkit.calendar" },
+        @{ Pkg = "widget-device-battery";    Stem = "widget_device_battery";    Id = "com.deskkit.device-battery" },
+        @{ Pkg = "widget-ai-usage";          Stem = "widget_ai_usage";          Id = "com.deskkit.ai-usage" }
+    )
+
+    Write-Host "[1/3] 編譯 wgt 套件 CLI (release)..." -ForegroundColor Cyan
+    cargo build --release -p deskkit-cli
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    Write-Host "[2/3] 編譯全部官方小工具至 wasm32-wasip2 (release-wasm)..." -ForegroundColor Cyan
+    cargo build `
+        -p widget-system-usage `
+        -p widget-network-status `
+        -p widget-clock `
+        -p widget-storage `
+        -p widget-battery `
+        -p widget-pomodoro `
+        -p widget-notes `
+        -p widget-quick-actions `
+        -p widget-calendar `
+        -p widget-device-battery `
+        -p widget-ai-usage `
+        --target wasm32-wasip2 --profile release-wasm --features wasm-component
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    Write-Host "[3/3] 驗證 Manifest 並打包自包含獨立小工具套件 (target\packages\<id>)..." -ForegroundColor Cyan
+    $wgt = Join-Path $repoRoot "target\release\wgt.exe"
+    $packagesDir = Join-Path $repoRoot "target\packages"
+    $aotDir = Join-Path $repoRoot "target\aot-widgets"
+    New-Item -ItemType Directory -Force -Path $packagesDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $aotDir | Out-Null
+
+    foreach ($w in $widgets) {
+        $manifest = Join-Path $repoRoot "widgets\$($w.Pkg)\manifest.toml"
+        & $wgt verify $manifest
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        $wasm = Join-Path $repoRoot "target\wasm32-wasip2\release-wasm\$($w.Stem).wasm"
+        $pkgOut = Join-Path $packagesDir $w.Id
+        & $wgt pack-pkg $wasm $manifest $pkgOut
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        # 同步複製 .cwasm 至 target\aot-widgets 以維持既有整合測試相容
+        Copy-Item -Force (Join-Path $pkgOut "widget.cwasm") (Join-Path $aotDir "$($w.Stem).cwasm")
+    }
+
+    Write-Host "=== 全部 $($widgets.Count) 個官方獨立小工具套件建置完成 (target\packages\) ===" -ForegroundColor Green
+}
+finally {
+    Pop-Location
+}

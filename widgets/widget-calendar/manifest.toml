@@ -1,0 +1,33 @@
+[widget]
+id = "com.deskkit.calendar"
+name = "行事曆"
+version = "0.1.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2", "medium_4x2", "large_4x4"]
+default_size = "medium_4x2"
+description = "macOS 風格極簡行事曆，支援今日紅圓標記、完整七欄月曆格與農曆日期"
+author = "DeskKit Official"
+accent_color = "#FF3B30"
+
+[permissions]
+telemetry = []
+network_http = []
+filesystem = "none"
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 60000
+
+[[config]]
+key = "start_monday"
+label = "每週起始日設為週一"
+description = "開啟後月曆欄位由週一開始排列（預設為週日至週六）"
+type = "bool"
+default = "false"
+
+[[config]]
+key = "show_lunar"
+label = "顯示農曆日期"
+description = "於今日日期下方以新月圖示顯示精簡農曆月日"
+type = "bool"
+default = "true"

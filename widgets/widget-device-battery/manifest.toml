@@ -1,0 +1,63 @@
+[widget]
+id = "com.deskkit.device-battery"
+name = "單一設備電量"
+version = "0.1.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2"]
+default_size = "small_2x2"
+description = "單格 2×2 Apple 圓環電量卡片，專注追蹤一部指定無線裝置或本機電池（可於管理中心選擇追蹤目標）"
+author = "DeskKit Official"
+accent_color = "#34C759"
+
+[permissions]
+telemetry = ["power.battery", "power.wireless_devices"]
+network_http = []
+filesystem = "none"
+
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 10000
+
+[[config]]
+key = "target_mode"
+label = "追蹤目標裝置"
+description = "選擇此單格卡片固定顯示哪一部設備（或自動鎖定最低電量裝置）"
+type = "choice"
+default = "auto_lowest"
+
+[[config.options]]
+value = "auto_lowest"
+label = "自動追蹤最低電量"
+
+[[config.options]]
+value = "host"
+label = "本機電池"
+
+[[config.options]]
+value = "slot_1"
+label = "無線裝置 #1"
+
+[[config.options]]
+value = "slot_2"
+label = "無線裝置 #2"
+
+[[config.options]]
+value = "slot_3"
+label = "無線裝置 #3"
+
+[[config]]
+key = "device_keyword"
+label = "裝置名稱關鍵字鎖定（選填）"
+description = "輸入如 AirPods、MX Master 等關鍵字即優先鎖定該裝置（留空依上方規則）"
+type = "text"
+default = ""
+
+[[config]]
+key = "low_battery_warn"
+label = "低電量紅色警示門檻 (%)"
+description = "未充電低於此百分比時圓環自動轉紅警示"
+type = "number"
+default = "15"
+min = 5
+max = 40
+step = 5

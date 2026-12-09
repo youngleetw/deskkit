@@ -1,0 +1,40 @@
+[widget]
+id = "com.deskkit.clock"
+name = "時鐘與農曆"
+version = "0.1.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2", "medium_4x2"]
+default_size = "small_2x2"
+description = "極簡 macOS 數位時鐘、多城市世界時鐘與精準天干地支農曆"
+author = "DeskKit Official"
+accent_color = "#FF9F0A"
+
+[permissions]
+telemetry = []
+network_http = []
+filesystem = "none"
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 60000
+
+[[config]]
+key = "use_24h"
+label = "24 小時制"
+description = "關閉時自動切換為 12 小時 AM/PM 顯示"
+type = "bool"
+default = "true"
+
+[[config]]
+key = "show_seconds"
+label = "顯示秒數"
+description = "關閉時僅整分喚醒重繪，最省電"
+type = "bool"
+default = "false"
+
+[[config]]
+key = "show_lunar"
+label = "顯示農曆與干支紀年"
+description = "於公曆日期下方顯示傳統農曆日期與生肖"
+type = "bool"
+default = "true"
