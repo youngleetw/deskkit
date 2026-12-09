@@ -5,12 +5,36 @@ version = "0.1.0"
 min_host_version = "0.1.0"
 sizes = ["small_2x2", "medium_4x2"]
 default_size = "medium_4x2"
+description = "即時顯示主網卡上下傳吞吐率、平滑雙線走勢圖與本機內網 IP"
+author = "DeskKit Official"
+accent_color = "#30D158"
 
 [permissions]
 telemetry = ["network.throughput", "network.interfaces", "network.wifi", "network.latency"]
 network_http = []
 filesystem = "none"
+clipboard_write = true
 
 [refresh]
 mode = "telemetry_push"
 preferred_interval_ms = 1000
+
+[[config]]
+key = "decimal_bits"
+label = "以十進位 Kbps / Mbps 顯示速率"
+description = "關閉時使用二進位 KiB/s / MiB/s 單位"
+type = "bool"
+default = "false"
+
+[[config]]
+key = "privacy_mask"
+label = "隱私馬賽克模式"
+description = "於桌面卡片上隱藏本機內網 IPv4 與 Wi-Fi 名稱"
+type = "bool"
+default = "false"
+
+[[actions]]
+id = "copy_ip"
+label = "複製本機內網 IP"
+description = "將目前主網卡 IPv4 位址複製至系統剪貼簿"
+primary = true

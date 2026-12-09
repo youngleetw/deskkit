@@ -1,25 +1,28 @@
-//! Windows 桌面宿主偵測（Win10 / Win11 21H2–23H2 / Win11 24H2+ Build 26100+）與系統事件註冊。
+//! Windows 11 桌面宿主偵測（依實際視窗階層判定 `Progman` / `WorkerW`）與系統事件註冊。
 
 #![allow(unsafe_code)]
 
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::System::Console::GetConsoleProcessList;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, RegisterWindowMessageW,
+    EnumWindows, FindWindowExW, FindWindowW, RegisterWindowMessageW, SPI_GETWORKAREA,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 use windows::core::{BOOL, PCWSTR, s, w};
 
-use crate::{DesktopError, DesktopHostFlavor, detect_flavor_from_build};
+use crate::grid::RectI32;
+use crate::{DesktopError, DesktopHostFlavor};
 
 /// 定位到的 Windows 桌面視窗樹控制代碼集合。
 #[derive(Debug, Clone, Copy)]
 pub struct DesktopShellHandles {
-    /// 偵測到的 Windows 建置版本號（例如 `26300`）
+    /// 偵測到的 Windows 建置版本號（僅作診斷日誌，例如 `26300`）
     pub os_build: u32,
-    /// 對應的桌面宿主架構類型
+    /// 依實際視窗階層判定之桌面宿主架構類型
     pub flavor: DesktopHostFlavor,
     /// `Progman` 頂層視窗
     pub progman: HWND,
@@ -82,13 +85,50 @@ pub fn enable_per_monitor_dpi_v2() {
     }
 }
 
-/// 掃描並定位目前桌面宿主視窗（相容 Win10、Win11 21H2–23H2 與 Win11 24H2+）。
+/// 取得主螢幕工作區矩形（已排除工作列區域）。
+#[must_use]
+pub fn primary_monitor_work_area() -> RectI32 {
+    let mut rect = RECT::default();
+    // SAFETY: 傳入有效 `RECT` 指標呼叫 `SystemParametersInfoW(SPI_GETWORKAREA)`。
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&raw mut rect).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    };
+    if ok && rect.right > rect.left && rect.bottom > rect.top {
+        RectI32::new(
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        )
+    } else {
+        RectI32::new(0, 0, 1920, 1040)
+    }
+}
+
+/// 判斷目前行程是否為「由檔案總管雙擊開啟之獨立主控台視窗」（主控台僅附加目前單一行程）。
+///
+/// 當從既有終端機（PowerShell / cmd / CI）啟動時，主控台會同時附加父殼層行程（數量 `>= 2`），
+/// 本函式回傳 `false`，避免腳本或自動化流程被暫停阻塞。
+#[must_use]
+pub fn is_standalone_console() -> bool {
+    let mut pids = [0u32; 2];
+    // SAFETY: 傳入合法可寫切片呼叫 Win32 `GetConsoleProcessList`，不依賴任何外部狀態。
+    let count = unsafe { GetConsoleProcessList(&mut pids) };
+    count == 1
+}
+
+/// 掃描並定位目前桌面宿主視窗，並**以實際偵測到的視窗階層**判定宿主類型（抗 Windows Insider 改版風險）。
 ///
 /// # Errors
 /// 若系統尚未啟動 `explorer.exe` 或找不到 `Progman` / `SHELLDLL_DefView` 時回傳 [`DesktopError::DesktopHostNotFound`]。
 pub fn locate_desktop_shell() -> Result<DesktopShellHandles, DesktopError> {
     let os_build = query_windows_build_number();
-    let flavor = detect_flavor_from_build(os_build);
 
     // SAFETY: `FindWindowW`、`FindWindowExW`、`EnumWindows`、`RegisterWindowMessageW` 皆以有效靜態寬字串呼叫。
     unsafe {
@@ -98,13 +138,14 @@ pub fn locate_desktop_shell() -> Result<DesktopShellHandles, DesktopError> {
             return Err(DesktopError::DesktopHostNotFound);
         }
 
-        // 先直接在 Progman 下尋找（Win11 24H2+ Raised Desktop 常見位置）
+        // 先直接在 Progman 下尋找（Win11 24H2+ Raised Desktop 階層）
         let mut def_view =
             FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), PCWSTR::null())
                 .unwrap_or_default();
         let mut def_view_host = progman;
+        let mut flavor = DesktopHostFlavor::Win11RaisedDesktop;
 
-        // 若不在 Progman 下，枚舉頂層 WorkerW 尋找（Win10 / Win11 21H2–23H2 位置）
+        // 若不在 Progman 下，枚舉頂層 WorkerW 尋找（Win11 22H2–23H2 階層）
         if def_view.0.is_null() {
             let mut search = DefViewSearch {
                 host: HWND::default(),
@@ -113,6 +154,7 @@ pub fn locate_desktop_shell() -> Result<DesktopShellHandles, DesktopError> {
             let _ = EnumWindows(Some(enum_find_def_view), LPARAM((&raw mut search) as isize));
             def_view_host = search.host;
             def_view = search.def_view;
+            flavor = DesktopHostFlavor::LegacyWorkerW;
         }
 
         if def_view.0.is_null() {
@@ -146,7 +188,7 @@ unsafe extern "system" fn enum_find_def_view(hwnd: HWND, lparam: LPARAM) -> BOOL
             let state = &mut *(lparam.0 as *mut DefViewSearch);
             state.host = hwnd;
             state.def_view = found;
-            return BOOL(0); // 找到後立即停止枚舉
+            return BOOL(0);
         }
         BOOL(1)
     }
@@ -159,6 +201,12 @@ mod tests {
     #[test]
     fn queries_nonzero_windows_build_on_host() {
         let build = query_windows_build_number();
-        assert!(build >= 19041, "expected Windows 10/11 build, got {build}");
+        assert!(build >= 22000, "expected Windows 11 build, got {build}");
+    }
+
+    #[test]
+    fn queries_valid_primary_work_area() {
+        let area = primary_monitor_work_area();
+        assert!(area.width > 0 && area.height > 0);
     }
 }

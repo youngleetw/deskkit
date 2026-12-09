@@ -9,8 +9,14 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["jit"]
+# 啟用 Cranelift JIT 與 WAT 解析（供開發模式、單元測試與 wgt pack AOT 預編譯；正式純 AOT 宿主可關閉此 feature 省下數 MB 記憶體）
+jit = ["wasmtime/cranelift", "wasmtime/wat"]
+
 [dependencies]
 deskkit-common.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 wasmtime.workspace = true
+wasmtime-wasi.workspace = true

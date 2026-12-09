@@ -1,9 +1,160 @@
-//! 共用領域模型、宣告式 UI 樹節點、小工具 Manifest、遙測快照契約與主題型別。
+//! 共用領域模型、單一網格 DIP 常數、零配置 `RingBuffer`、WIT 0.2 扁平 UI 樹、強型別 Manifest 與分段遙測契約。
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
+
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// 小工具獨立套件探索、安裝、升級、移除與每小工具獨立設定檔儲存（僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod package;
+
+/// macOS 風格單一基礎網格單元尺寸（DIP，唯一真相來源）。
+///
+/// 對應標準尺寸：
+/// - `2x2` = `2 * 72 + 1 * 16 = 160 DIP`
+/// - `4x2` = `4 * 72 + 3 * 16 = 336 x 160 DIP`
+/// - `4x4` = `336 x 336 DIP`
+/// - `6x4` = `6 * 72 + 5 * 16 = 512 x 336 DIP`
+pub const GRID_CELL_DIP: f32 = 72.0;
+
+/// 相鄰網格單元間距（DIP，唯一真相來源）。
+pub const GRID_GAP_DIP: f32 = 16.0;
+
+/// 螢幕工作區安全外邊距（DIP，唯一真相來源）。
+pub const GRID_MARGIN_DIP: f32 = 20.0;
+
+/// 小工具卡片圓角半徑（DIP，對齊 macOS Sonoma / iOS 18 溫潤圓角，與 `WM_NCHITTEST` 透傳幾何共用）。
+pub const CARD_CORNER_RADIUS_DIP: f32 = 24.0;
+
+/// 系統合法遙測頻道註冊表（所有 `manifest.toml` `[permissions].telemetry` 必須屬於此表）。
+pub const KNOWN_TELEMETRY_CHANNELS: &[&str] = &[
+    "cpu.utility",
+    "memory.summary",
+    "network.throughput",
+    "network.interfaces",
+    "network.wifi",
+    "network.latency",
+    "power.battery",
+    "power.wireless_devices",
+    "gpu.engine",
+    "disk.io",
+    "disk.space",
+    "audio.volume",
+    "system.uptime",
+];
+
+/// 檢查指定的遙測頻道名稱是否存在於合法頻道註冊表中。
+#[must_use]
+pub fn is_known_telemetry_channel(channel: &str) -> bool {
+    KNOWN_TELEMETRY_CHANNELS.contains(&channel)
+}
+
+/// 固定容量零配置環形緩衝區（供宿主與各小工具共用，避免重複手寫與每次配置）。
+#[derive(Debug, Clone)]
+pub struct RingBuffer<T, const N: usize> {
+    data: [T; N],
+    head: usize,
+    len: usize,
+}
+
+impl<T: Copy + Default, const N: usize> Default for RingBuffer<T, N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Copy + Default, const N: usize> RingBuffer<T, N> {
+    /// 建立空環形緩衝區。
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            data: [T::default(); N],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    /// 寫入新樣本，滿載時覆蓋最舊樣本。
+    pub fn push(&mut self, value: T) {
+        if N == 0 {
+            return;
+        }
+        self.data[self.head] = value;
+        self.head = (self.head + 1) % N;
+        if self.len < N {
+            self.len += 1;
+        }
+    }
+
+    /// 目前已儲存樣本數。
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// 是否為空。
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// 零配置依時間順序（最舊到最新）疊代所有樣本。
+    #[must_use]
+    pub fn iter(&self) -> RingBufferIter<'_, T, N> {
+        let start = if self.len == N { self.head } else { 0 };
+        RingBufferIter {
+            buf: self,
+            start,
+            index: 0,
+        }
+    }
+
+    /// 依時間順序複製輸出為 `Vec<T>`。
+    #[must_use]
+    pub fn to_ordered_vec(&self) -> Vec<T> {
+        self.iter().collect()
+    }
+}
+
+/// [`RingBuffer`] 的零配置順序疊代器。
+pub struct RingBufferIter<'a, T, const N: usize> {
+    buf: &'a RingBuffer<T, N>,
+    start: usize,
+    index: usize,
+}
+
+impl<'a, T: Copy + Default, const N: usize> IntoIterator for &'a RingBuffer<T, N> {
+    type Item = T;
+    type IntoIter = RingBufferIter<'a, T, N>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<T: Copy, const N: usize> Iterator for RingBufferIter<'_, T, N> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index >= self.buf.len || N == 0 {
+            return None;
+        }
+        let pos = (self.start + self.index) % N;
+        self.index += 1;
+        Some(self.buf.data[pos])
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.buf.len.saturating_sub(self.index);
+        (rem, Some(rem))
+    }
+}
+
+impl<T: Copy, const N: usize> ExactSizeIterator for RingBufferIter<'_, T, N> {}
 
 /// macOS 風格標準網格尺寸。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -23,17 +174,6 @@ pub enum WidgetSize {
 }
 
 impl WidgetSize {
-    /// 回傳標準 DIP（Device-Independent Pixels）建議尺寸。
-    #[must_use]
-    pub const fn dip_dimensions(self) -> (f32, f32) {
-        match self {
-            Self::Small2x2 => (160.0, 160.0),
-            Self::Medium4x2 => (336.0, 160.0),
-            Self::Large4x4 => (336.0, 336.0),
-            Self::XLarge6x4 => (512.0, 336.0),
-        }
-    }
-
     /// 回傳該尺寸佔用的基礎網格格數 `(cols, rows)`。
     #[must_use]
     pub const fn grid_span(self) -> (u32, u32) {
@@ -44,10 +184,20 @@ impl WidgetSize {
             Self::XLarge6x4 => (6, 4),
         }
     }
+
+    /// 依唯一網格 DIP 常數計算標準尺寸 `(width_dip, height_dip)`。
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub const fn dip_dimensions(self) -> (f32, f32) {
+        let (cols, rows) = self.grid_span();
+        let w = (cols as f32) * GRID_CELL_DIP + ((cols - 1) as f32) * GRID_GAP_DIP;
+        let h = (rows as f32) * GRID_CELL_DIP + ((rows - 1) as f32) * GRID_GAP_DIP;
+        (w, h)
+    }
 }
 
-/// 視覺主題模式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// 視覺主題模式（對應 `wit/widget.wit` `theme-mode`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
     /// 淺色毛玻璃
@@ -56,6 +206,84 @@ pub enum ThemeMode {
     Dark,
     /// 單色/桌布取色低干擾模式
     Tinted,
+    /// Windows 高對比無障礙模式
+    HighContrast,
+}
+
+/// 語意色彩（對應 `wit/widget.wit` `semantic-color`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SemanticColor {
+    /// 主前景色
+    #[default]
+    Primary,
+    /// 次要說明文字色
+    Secondary,
+    /// 強調色（Apple Blue / System Accent）
+    Accent,
+    /// 正常 / 良好（綠色）
+    Success,
+    /// 警戒（琥珀黃 / 橘色）
+    Warning,
+    /// 高負載 / 錯誤（紅色）
+    Danger,
+}
+
+/// 容器交錯軸對齊模式（對應 `wit/widget.wit` `align-mode`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlignMode {
+    /// 靠起點對齊
+    Start,
+    /// 置中對齊
+    Center,
+    /// 靠終點對齊
+    End,
+    /// 延展填滿
+    #[default]
+    Stretch,
+}
+
+/// 容器主軸分佈模式（對應 `wit/widget.wit` `justify-mode`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JustifyMode {
+    /// 靠起點
+    #[default]
+    Start,
+    /// 置中
+    Center,
+    /// 靠終點
+    End,
+    /// 兩端對齊
+    SpaceBetween,
+}
+
+/// 節點排版樣式屬性（對應 `wit/widget.wit` `style-props`）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StyleProps {
+    /// 子元素間距 (DIP)
+    pub gap: f32,
+    /// 內邊距 (DIP)
+    pub padding: f32,
+    /// 彈性伸展係數
+    pub flex_grow: f32,
+    /// 交錯軸對齊
+    pub align: AlignMode,
+    /// 主軸分佈
+    pub justify: JustifyMode,
+}
+
+impl Default for StyleProps {
+    fn default() -> Self {
+        Self {
+            gap: 0.0,
+            padding: 0.0,
+            flex_grow: 0.0,
+            align: AlignMode::Stretch,
+            justify: JustifyMode::Start,
+        }
+    }
 }
 
 /// RGBA 色彩值（每個通道 `0.0..=1.0`）。
@@ -77,9 +305,139 @@ impl ColorRgba {
     pub const fn new(r: f32, g: f32, b: f32, a: f32) -> Self {
         Self { r, g, b, a }
     }
+
+    /// 轉為封裝的 `0xRRGGBBAA` 32 位元整數（對應 WIT `accent-rgba`）。
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn to_packed_rgba(self) -> u32 {
+        let r = (self.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let g = (self.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let b = (self.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let a = (self.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+        (r << 24) | (g << 16) | (b << 8) | a
+    }
+
+    /// 由 `0xRRGGBBAA` 32 位元整數還原。
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn from_packed_rgba(packed: u32) -> Self {
+        Self {
+            r: ((packed >> 24) & 0xFF) as f32 / 255.0,
+            g: ((packed >> 16) & 0xFF) as f32 / 255.0,
+            b: ((packed >> 8) & 0xFF) as f32 / 255.0,
+            a: (packed & 0xFF) as f32 / 255.0,
+        }
+    }
 }
 
-/// 基礎宣告式 UI 樹節點（路線 A 宿主 Direct2D 統一渲染契約）。
+/// 扁平化 UI 節點類型（1:1 對應 `wit/widget.wit` `node-kind`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FlatNodeKind {
+    /// 垂直堆疊容器
+    VStack,
+    /// 水平排列容器
+    HStack,
+    /// 多欄網格容器（參數為欄數）
+    Grid {
+        /// 網格欄數
+        columns: u8,
+    },
+    /// 彈性留白間隔
+    Spacer,
+    /// 文字節點
+    Text {
+        /// 顯示文字
+        content: String,
+        /// 字體大小 (DIP)
+        size: f32,
+        /// 字重（例如 400=Regular, 600=SemiBold, 700=Bold）
+        weight: u16,
+        /// 語意色
+        color: SemanticColor,
+        /// 是否啟用等寬數字 (`tnum`)
+        tabular_nums: bool,
+        /// 超寬時是否省略號截斷
+        ellipsis: bool,
+    },
+    /// 完整圓環進度表
+    RingGauge {
+        /// 標題文字
+        label: String,
+        /// 比例 (`0.0..=1.0`)
+        ratio: f32,
+        /// 中央數值文字
+        value_text: String,
+        /// 語意色
+        color: SemanticColor,
+    },
+    /// 開口弧形儀表
+    ArcGauge {
+        /// 標題文字
+        label: String,
+        /// 比例 (`0.0..=1.0`)
+        ratio: f32,
+        /// 中央數值文字
+        value_text: String,
+        /// 語意色
+        color: SemanticColor,
+    },
+    /// 橫條進度條
+    ProgressBar {
+        /// 標題文字
+        label: String,
+        /// 比例 (`0.0..=1.0`)
+        ratio: f32,
+        /// 右側數值文字
+        value_text: String,
+        /// 語意色
+        color: SemanticColor,
+    },
+    /// 即時折線走勢圖（支援雙線與 Y 軸自動縮放）
+    Sparkline {
+        /// 主折線序列
+        primary: Vec<f32>,
+        /// 選配次折線序列（如網路上傳）
+        secondary: Option<Vec<f32>>,
+        /// 是否依序列峰值自動縮放 Y 軸
+        auto_scale: bool,
+        /// 語意色
+        color: SemanticColor,
+    },
+    /// 可點擊互動按鈕
+    Button {
+        /// 動作識別碼（點擊時回傳給小工具 `on_action`）
+        action_id: String,
+        /// 按鈕顯示文字
+        label: String,
+        /// 選配圖示名稱
+        icon: Option<String>,
+    },
+    /// 影像 / 封面節點
+    Image {
+        /// 資源識別碼
+        asset_id: String,
+        /// 圓角半徑 (DIP)
+        corner_radius: f32,
+    },
+}
+
+/// 扁平化宣告式 UI 節點（1:1 對應 `wit/widget.wit` v0.2 `ui-node`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlatUiNode {
+    /// 節點 ID（於單一幀內唯一，根節點通常為 `0`）
+    pub id: u32,
+    /// 父節點 ID（根節點為 `None`）
+    pub parent: Option<u32>,
+    /// 節點類型與屬性
+    pub kind: FlatNodeKind,
+    /// 排版樣式
+    pub style: StyleProps,
+    /// 螢幕閱讀器（Windows UI Automation）朗讀標籤
+    pub accessible_label: Option<String>,
+}
+
+/// 樹狀宣告式 UI 節點（Rust 開發者友善構建語法，可零損轉為 WIT 0.2 [`FlatUiNode`] 陣列）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiNode {
@@ -101,14 +459,36 @@ pub enum UiNode {
         /// 子元素
         children: Vec<UiNode>,
     },
-    /// 文字節點（支援等寬數字防止即時跳動）
+    /// 多欄網格容器
+    Grid {
+        /// 欄數
+        columns: u8,
+        /// 間距 (DIP)
+        gap: f32,
+        /// 內邊距 (DIP)
+        padding: f32,
+        /// 子元素
+        children: Vec<UiNode>,
+    },
+    /// 彈性間隔
+    Spacer,
+    /// 文字節點（支援等寬數字與語意色）
     Text {
         /// 顯示文字
         content: String,
         /// 字體大小 (DIP)
         size: f32,
-        /// 是否啟用等寬數字 (Tabular Numerals)
+        /// 字重（預設 600）
+        #[serde(default = "default_font_weight")]
+        weight: u16,
+        /// 語意色
+        #[serde(default)]
+        color: SemanticColor,
+        /// 是否啟用等寬數字 (`tnum`)
         tabular_nums: bool,
+        /// 超寬時是否省略號截斷
+        #[serde(default)]
+        ellipsis: bool,
     },
     /// 圓環進度表（如 CPU / 電池 / 記憶體）
     RingGauge {
@@ -118,16 +498,337 @@ pub enum UiNode {
         ratio: f32,
         /// 中央顯示數值文字
         value_text: String,
+        /// 語意色
+        #[serde(default = "default_accent_color")]
+        color: SemanticColor,
     },
-    /// 即時折線走勢圖
+    /// 開口弧形儀表
+    ArcGauge {
+        /// 標題文字
+        label: String,
+        /// 數值比例 (`0.0..=1.0`)
+        ratio: f32,
+        /// 中央顯示數值文字
+        value_text: String,
+        /// 語意色
+        #[serde(default = "default_accent_color")]
+        color: SemanticColor,
+    },
+    /// 橫條進度條
+    ProgressBar {
+        /// 標題文字
+        label: String,
+        /// 數值比例 (`0.0..=1.0`)
+        ratio: f32,
+        /// 右側顯示數值文字
+        value_text: String,
+        /// 語意色
+        #[serde(default = "default_accent_color")]
+        color: SemanticColor,
+    },
+    /// 即時折線走勢圖（支援雙線與 Y 軸自動縮放）
     Sparkline {
-        /// 歷史資料點 (`0.0..=1.0`)
+        /// 主折線資料點
         points: Vec<f32>,
+        /// 選配次折線資料點
+        #[serde(default)]
+        secondary: Option<Vec<f32>>,
+        /// 是否自動依峰值縮放 Y 軸
+        #[serde(default)]
+        auto_scale: bool,
+        /// 語意色
+        #[serde(default = "default_accent_color")]
+        color: SemanticColor,
+    },
+    /// 可點擊互動按鈕
+    Button {
+        /// 動作識別碼
+        action_id: String,
+        /// 按鈕文字
+        label: String,
+        /// 選配圖示名稱
+        #[serde(default)]
+        icon: Option<String>,
+    },
+    /// 圖片節點
+    Image {
+        /// 圖片資源 ID
+        asset_id: String,
+        /// 圓角半徑 (DIP)
+        corner_radius: f32,
     },
 }
 
+const fn default_font_weight() -> u16 {
+    600
+}
+
+const fn default_accent_color() -> SemanticColor {
+    SemanticColor::Accent
+}
+
 impl UiNode {
-    /// 序列化為緊湊 JSON 字串（供 `wit/widget.wit` 跨邊界傳遞）。
+    /// 建立標準文字節點的便捷建構子。
+    #[must_use]
+    pub fn text(content: impl Into<String>, size: f32, tabular_nums: bool) -> Self {
+        Self::Text {
+            content: content.into(),
+            size,
+            weight: 600,
+            color: SemanticColor::Primary,
+            tabular_nums,
+            ellipsis: true,
+        }
+    }
+
+    /// 建立次要說明文字節點。
+    #[must_use]
+    pub fn caption(content: impl Into<String>, size: f32, tabular_nums: bool) -> Self {
+        Self::Text {
+            content: content.into(),
+            size,
+            weight: 500,
+            color: SemanticColor::Secondary,
+            tabular_nums,
+            ellipsis: true,
+        }
+    }
+
+    /// 將樹狀 [`UiNode`] 扁平化為 WIT 0.2 相容之 [`FlatUiNode`] 陣列。
+    #[must_use]
+    pub fn to_flat_nodes(&self) -> Vec<FlatUiNode> {
+        let mut out = Vec::new();
+        self.flatten_into(None, &mut out);
+        out
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn flatten_into(&self, parent: Option<u32>, out: &mut Vec<FlatUiNode>) {
+        let id = u32::try_from(out.len()).unwrap_or(u32::MAX);
+        match self {
+            Self::VStack {
+                gap,
+                padding,
+                children,
+            } => {
+                out.push(FlatUiNode {
+                    id,
+                    parent,
+                    kind: FlatNodeKind::VStack,
+                    style: StyleProps {
+                        gap: *gap,
+                        padding: *padding,
+                        flex_grow: if parent.is_none() { 0.0 } else { 1.0 },
+                        align: AlignMode::Stretch,
+                        justify: JustifyMode::Start,
+                    },
+                    accessible_label: None,
+                });
+                for child in children {
+                    child.flatten_into(Some(id), out);
+                }
+            }
+            Self::HStack {
+                gap,
+                padding,
+                children,
+            } => {
+                out.push(FlatUiNode {
+                    id,
+                    parent,
+                    kind: FlatNodeKind::HStack,
+                    style: StyleProps {
+                        gap: *gap,
+                        padding: *padding,
+                        flex_grow: if parent.is_none() { 0.0 } else { 1.0 },
+                        align: AlignMode::Center,
+                        justify: JustifyMode::SpaceBetween,
+                    },
+                    accessible_label: None,
+                });
+                for child in children {
+                    child.flatten_into(Some(id), out);
+                }
+            }
+            Self::Grid {
+                columns,
+                gap,
+                padding,
+                children,
+            } => {
+                out.push(FlatUiNode {
+                    id,
+                    parent,
+                    kind: FlatNodeKind::Grid { columns: *columns },
+                    style: StyleProps {
+                        gap: *gap,
+                        padding: *padding,
+                        flex_grow: if parent.is_none() { 0.0 } else { 1.0 },
+                        align: AlignMode::Stretch,
+                        justify: JustifyMode::Start,
+                    },
+                    accessible_label: None,
+                });
+                for child in children {
+                    child.flatten_into(Some(id), out);
+                }
+            }
+            Self::Spacer => {
+                out.push(FlatUiNode {
+                    id,
+                    parent,
+                    kind: FlatNodeKind::Spacer,
+                    style: StyleProps {
+                        flex_grow: 1.0,
+                        ..StyleProps::default()
+                    },
+                    accessible_label: None,
+                });
+            }
+            Self::Text {
+                content,
+                size,
+                weight,
+                color,
+                tabular_nums,
+                ellipsis,
+            } => {
+                out.push(FlatUiNode {
+                    id,
+                    parent,
+                    kind: FlatNodeKind::Text {
+                        content: content.clone(),
+                        size: *size,
+                        weight: *weight,
+                        color: *color,
+                        tabular_nums: *tabular_nums,
+                        ellipsis: *ellipsis,
+                    },
+                    style: StyleProps::default(),
+                    accessible_label: Some(content.clone()),
+                });
+            }
+            Self::RingGauge {
+                label,
+                ratio,
+                value_text,
+                color,
+            } => {
+                out.push(FlatUiNode {
+                    id,
+                    parent,
+                    kind: FlatNodeKind::RingGauge {
+                        label: label.clone(),
+                        ratio: *ratio,
+                        value_text: value_text.clone(),
+                        color: *color,
+                    },
+                    style: StyleProps {
+                        flex_grow: 1.0,
+                        ..StyleProps::default()
+                    },
+                    accessible_label: Some(format!("{label}: {value_text}")),
+                });
+            }
+            Self::ArcGauge {
+                label,
+                ratio,
+                value_text,
+                color,
+            } => {
+                out.push(FlatUiNode {
+                    id,
+                    parent,
+                    kind: FlatNodeKind::ArcGauge {
+                        label: label.clone(),
+                        ratio: *ratio,
+                        value_text: value_text.clone(),
+                        color: *color,
+                    },
+                    style: StyleProps {
+                        flex_grow: 1.0,
+                        ..StyleProps::default()
+                    },
+                    accessible_label: Some(format!("{label}: {value_text}")),
+                });
+            }
+            Self::ProgressBar {
+                label,
+                ratio,
+                value_text,
+                color,
+            } => {
+                out.push(FlatUiNode {
+                    id,
+                    parent,
+                    kind: FlatNodeKind::ProgressBar {
+                        label: label.clone(),
+                        ratio: *ratio,
+                        value_text: value_text.clone(),
+                        color: *color,
+                    },
+                    style: StyleProps::default(),
+                    accessible_label: Some(format!("{label}: {value_text}")),
+                });
+            }
+            Self::Sparkline {
+                points,
+                secondary,
+                auto_scale,
+                color,
+            } => {
+                out.push(FlatUiNode {
+                    id,
+                    parent,
+                    kind: FlatNodeKind::Sparkline {
+                        primary: points.clone(),
+                        secondary: secondary.clone(),
+                        auto_scale: *auto_scale,
+                        color: *color,
+                    },
+                    style: StyleProps {
+                        flex_grow: 1.0,
+                        ..StyleProps::default()
+                    },
+                    accessible_label: Some("歷史走勢圖".to_string()),
+                });
+            }
+            Self::Button {
+                action_id,
+                label,
+                icon,
+            } => {
+                out.push(FlatUiNode {
+                    id,
+                    parent,
+                    kind: FlatNodeKind::Button {
+                        action_id: action_id.clone(),
+                        label: label.clone(),
+                        icon: icon.clone(),
+                    },
+                    style: StyleProps::default(),
+                    accessible_label: Some(label.clone()),
+                });
+            }
+            Self::Image {
+                asset_id,
+                corner_radius,
+            } => {
+                out.push(FlatUiNode {
+                    id,
+                    parent,
+                    kind: FlatNodeKind::Image {
+                        asset_id: asset_id.clone(),
+                        corner_radius: *corner_radius,
+                    },
+                    style: StyleProps::default(),
+                    accessible_label: Some(asset_id.clone()),
+                });
+            }
+        }
+    }
+
+    /// 序列化為緊湊 JSON 字串（除錯/快照用途）。
     ///
     /// # Errors
     /// 序列化失敗時回傳 `serde_json::Error`。
@@ -144,35 +845,261 @@ impl UiNode {
     }
 }
 
-/// 標準系統遙測快照（跨宿主與 SDK 共用契約）。
+/// CPU 遙測分段快照（對應 `wit/widget.wit` `cpu-snapshot`）。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct TelemetrySnapshot {
+pub struct CpuSnapshot {
+    /// Windows `% Processor Utility` (`0.0..=100.0`)
+    pub total_utility_pct: f32,
+    /// CPU 估算/即時頻率 (MHz)
+    pub frequency_mhz: u32,
+    /// CPU 邏輯核心數
+    pub logical_cores: u16,
+}
+
+/// 記憶體遙測分段快照（對應 `wit/widget.wit` `memory-snapshot`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MemorySnapshot {
+    /// 已使用實體記憶體 (Bytes)
+    pub used_bytes: u64,
+    /// 總實體記憶體 (Bytes)
+    pub total_bytes: u64,
+    /// 可用實體記憶體 (Bytes)
+    pub available_bytes: u64,
+    /// 已使用百分比 (`0.0..=100.0`)
+    pub used_pct: f32,
+}
+
+/// 網路遙測分段快照（對應 `wit/widget.wit` `network-snapshot`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NetworkSnapshot {
+    /// 預設路由主網卡名稱
+    pub interface_name: String,
+    /// 是否已連線
+    pub is_connected: bool,
+    /// 下載速率 (Bytes/s)
+    pub rx_bytes_per_sec: u64,
+    /// 上傳速率 (Bytes/s)
+    pub tx_bytes_per_sec: u64,
+    /// Wi-Fi SSID（無權限或非無線時為 `None`）
+    pub wifi_ssid: Option<String>,
+    /// Wi-Fi 訊號強度 (`0..=100`)
+    pub wifi_signal_pct: Option<u8>,
+    /// Ping 延遲 (ms)
+    pub latency_ms: Option<f32>,
+    /// 本機 `IPv4` 位址
+    pub local_ipv4: Option<String>,
+}
+
+/// 電池與電源遙測分段快照（對應 `wit/widget.wit` `battery-snapshot`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BatterySnapshot {
+    /// 電量百分比（桌機無電池時為 `None`）
+    pub percent: Option<u8>,
+    /// 是否連接外部電源
+    pub ac_powered: bool,
+    /// 是否啟用 Windows 省電模式
+    pub battery_saver: bool,
+    /// 預估剩餘電池使用秒數（插電、無電池或未知時為 `None`）
+    #[serde(default)]
+    pub remaining_secs: Option<u32>,
+    /// 設計容量 (mWh)；不支援或無電池時為 `None`
+    #[serde(default)]
+    pub designed_capacity_mwh: Option<u32>,
+    /// 滿電容量 (mWh)；不支援或無電池時為 `None`
+    #[serde(default)]
+    pub full_charged_capacity_mwh: Option<u32>,
+    /// 電池健康度百分比 (`0..=100`)；無法取得硬體容量時為 `None`
+    #[serde(default)]
+    pub health_pct: Option<u8>,
+    /// 充電循環次數；硬體未提供時為 `None`
+    #[serde(default)]
+    pub cycle_count: Option<u32>,
+}
+
+/// 單一邏輯磁碟機空間快照（對應 `wit/widget.wit` `disk-volume-snapshot`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DiskVolumeSnapshot {
+    /// 掛載路徑（如 `"C:\\"`）
+    pub mount: String,
+    /// 已使用空間 (Bytes)
+    pub used_bytes: u64,
+    /// 總空間 (Bytes)
+    pub total_bytes: u64,
+    /// 可用空間 (Bytes)
+    pub free_bytes: u64,
+    /// 已使用百分比 (`0.0..=100.0`)
+    pub used_pct: f32,
+}
+
+/// 磁碟空間遙測分段快照（對應 `wit/widget.wit` `disk-snapshot`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DiskSnapshot {
+    /// 本機固定邏輯磁碟機清單
+    pub volumes: Vec<DiskVolumeSnapshot>,
+}
+
+/// 系統音訊主輸出遙測快照（對應 `wit/widget.wit` `audio-snapshot`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioSnapshot {
+    /// 主輸出音量百分比 (`0..=100`)
+    pub volume_pct: u8,
+    /// 是否處於靜音狀態
+    pub muted: bool,
+}
+
+/// 系統基本狀態遙測快照（對應 `wit/widget.wit` `system-snapshot`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemSnapshot {
+    /// 開機以來累計運行秒數
+    pub uptime_secs: u64,
+}
+
+/// 無線週邊裝置類型（對應 `wit/widget.wit` `wireless-device-kind`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WirelessDeviceKind {
+    /// 無線滑鼠
+    Mouse,
+    /// 無線鍵盤
+    Keyboard,
+    /// 無線耳機或音響
+    Headset,
+    /// 無線遊戲手把
+    Gamepad,
+    /// 其他無線週邊裝置
+    #[default]
+    Other,
+}
+
+/// 單一無線週邊裝置電量快照（對應 `wit/widget.wit` `wireless-device-battery`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WirelessDeviceBattery {
+    /// 裝置顯示名稱
+    pub name: String,
+    /// 裝置類型分類
+    pub kind: WirelessDeviceKind,
+    /// 電量百分比 (`0..=100`)
+    pub percent: u8,
+    /// 是否處於充電狀態
+    pub charging: bool,
+    /// 偵測協定來源（如 `"Bluetooth"`、`"XInput"`、`"HID++"`）
+    pub protocol: String,
+}
+
+/// GPU 引擎使用率與視訊記憶體快照（對應 `wit/widget.wit` `gpu-snapshot`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuSnapshot {
+    /// Windows GPU 引擎使用率 (`0.0..=100.0`)
+    pub utilization_pct: f32,
+    /// 已使用專屬 VRAM (Bytes)
+    pub vram_used_bytes: u64,
+    /// 總專屬 VRAM (Bytes)
+    pub vram_total_bytes: u64,
+    /// 主顯示卡友善名稱
+    pub adapter_name: String,
+}
+
+/// 分段式系統遙測批次（對應 `wit/widget.wit` `masked-telemetry-batch`）。
+///
+/// 宿主推送給每個小工具前，必須呼叫 [`Self::mask_for_manifest`] 過濾未授權頻道，
+/// 確保未宣告權限之欄位一律為 `None`。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MaskedTelemetryBatch {
     /// UNIX 時間戳 (ms)
     pub timestamp_ms: u64,
-    /// CPU 總使用率 (`% Processor Utility`)
-    pub cpu_utility_pct: f32,
-    /// CPU 頻率 (MHz)
-    pub cpu_frequency_mhz: u32,
-    /// CPU 邏輯核心數
-    pub cpu_logical_cores: u16,
-    /// 記憶體已使用位元組
-    pub mem_used_bytes: u64,
-    /// 記憶體總容量位元組
-    pub mem_total_bytes: u64,
-    /// 記憶體使用百分比 (`0.0..=100.0`)
-    pub mem_used_pct: f32,
-    /// 活躍網卡名稱
-    pub net_interface_name: String,
-    /// 網路是否已連線
-    pub net_connected: bool,
-    /// 下載速率 (Bytes/s)
-    pub net_rx_bytes_per_sec: u64,
-    /// 上傳速率 (Bytes/s)
-    pub net_tx_bytes_per_sec: u64,
-    /// 本機電池電量百分比（桌機無電池時為 `None`）
-    pub battery_pct: Option<u8>,
-    /// 是否接上外部電源
-    pub ac_powered: bool,
+    /// CPU 分段快照（需 `cpu.utility` 權限）
+    pub cpu: Option<CpuSnapshot>,
+    /// 記憶體分段快照（需 `memory.summary` 權限）
+    pub memory: Option<MemorySnapshot>,
+    /// 網路分段快照（需 `network.throughput` 權限）
+    pub network: Option<NetworkSnapshot>,
+    /// 電池分段快照（需 `power.battery` 權限）
+    pub battery: Option<BatterySnapshot>,
+    /// 磁碟空間分段快照（需 `disk.space` 權限）
+    #[serde(default)]
+    pub disk: Option<DiskSnapshot>,
+    /// 音訊音量分段快照（需 `audio.volume` 權限）
+    #[serde(default)]
+    pub audio: Option<AudioSnapshot>,
+    /// 系統運行時間分段快照（需 `system.uptime` 權限）
+    #[serde(default)]
+    pub system: Option<SystemSnapshot>,
+    /// 無線週邊裝置電量清單（需 `power.wireless_devices` 權限）
+    #[serde(default)]
+    pub wireless_devices: Option<Vec<WirelessDeviceBattery>>,
+    /// GPU 引擎使用率與 VRAM 快照（需 `gpu.engine` 權限）
+    #[serde(default)]
+    pub gpu: Option<GpuSnapshot>,
+}
+
+impl MaskedTelemetryBatch {
+    /// 依小工具 `manifest.toml` 已核准權限遮罩遙測快照（未授權欄位強制歸 `None`）。
+    #[must_use]
+    pub fn mask_for_manifest(&self, manifest: &WidgetManifest) -> Self {
+        let network = if manifest.has_telemetry_permission("network.throughput") {
+            self.network.as_ref().map(|net| {
+                let mut filtered = net.clone();
+                if !manifest.has_telemetry_permission("network.wifi") {
+                    filtered.wifi_ssid = None;
+                    filtered.wifi_signal_pct = None;
+                }
+                if !manifest.has_telemetry_permission("network.latency") {
+                    filtered.latency_ms = None;
+                }
+                if !manifest.has_telemetry_permission("network.interfaces") {
+                    filtered.local_ipv4 = None;
+                }
+                filtered
+            })
+        } else {
+            None
+        };
+
+        Self {
+            timestamp_ms: self.timestamp_ms,
+            cpu: if manifest.has_telemetry_permission("cpu.utility") {
+                self.cpu.clone()
+            } else {
+                None
+            },
+            memory: if manifest.has_telemetry_permission("memory.summary") {
+                self.memory.clone()
+            } else {
+                None
+            },
+            network,
+            battery: if manifest.has_telemetry_permission("power.battery") {
+                self.battery.clone()
+            } else {
+                None
+            },
+            disk: if manifest.has_telemetry_permission("disk.space") {
+                self.disk.clone()
+            } else {
+                None
+            },
+            audio: if manifest.has_telemetry_permission("audio.volume") {
+                self.audio.clone()
+            } else {
+                None
+            },
+            system: if manifest.has_telemetry_permission("system.uptime") {
+                self.system.clone()
+            } else {
+                None
+            },
+            wireless_devices: if manifest.has_telemetry_permission("power.wireless_devices") {
+                self.wireless_devices.clone()
+            } else {
+                None
+            },
+            gpu: if manifest.has_telemetry_permission("gpu.engine") {
+                self.gpu.clone()
+            } else {
+                None
+            },
+        }
+    }
 }
 
 /// `manifest.toml` 解析與驗證錯誤。
@@ -186,6 +1113,104 @@ pub enum ManifestError {
     Validation(String),
 }
 
+/// `manifest.toml` `[permissions].filesystem` 強型別權限等級。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilesystemPermission {
+    /// 禁止任何本機檔案系統存取（預設最安全）
+    #[default]
+    None,
+    /// 僅允許存取該小工具專屬隔離資料目錄
+    IsolatedData,
+}
+
+/// `manifest.toml` `[refresh].mode` 強型別更新模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefreshMode {
+    /// 由宿主集中遙測匯流排按訂閱主動推送
+    TelemetryPush,
+    /// 依固定間隔合併計時器喚醒
+    Interval,
+    /// 僅於預約時間點 (`request-wakeup`) 或事件發生時喚醒（如時鐘、番茄鐘）
+    OnWakeup,
+}
+
+/// 小工具單一設定選項型別（宣告於 `manifest.toml` `[[config]]`，由管理中心自動渲染對應 macOS 控制項）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigFieldType {
+    /// 布林開關（渲染為 macOS 綠色撥動開關）
+    #[default]
+    Bool,
+    /// 多選一（渲染為 macOS 滑動式分段控制器 Segmented Control）
+    Choice,
+    /// 純文字輸入（透過原生中文 IME 輸入框編輯）
+    Text,
+    /// 整數數值（渲染為 `− / 數值 / +` 微調列）
+    Number,
+}
+
+/// `ConfigFieldType::Choice` 的單一候選項目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigChoiceOption {
+    /// 寫入設定檔並傳給小工具 `on_config_changed` 的值
+    pub value: String,
+    /// 管理中心顯示名稱
+    pub label: String,
+}
+
+/// 宣告於 `manifest.toml` `[[config]]` 的小工具專屬獨立設定項目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WidgetConfigField {
+    /// 設定鍵名（如 `"use_24h"`、`"show_lunar"`、`"phase"`）
+    pub key: String,
+    /// 顯示名稱
+    pub label: String,
+    /// 選配說明文字
+    #[serde(default)]
+    pub description: String,
+    /// 控制項型別（對應 TOML 欄位 `type`）
+    #[serde(rename = "type", default)]
+    pub field_type: ConfigFieldType,
+    /// 預設值字串（例如 `"true"`、`"work"`、`"25"`）
+    #[serde(default)]
+    pub default: String,
+    /// 當 `field_type == Choice` 時的選項清單
+    #[serde(default)]
+    pub options: Vec<ConfigChoiceOption>,
+    /// 當 `field_type == Number` 時的最小值
+    #[serde(default)]
+    pub min: Option<i64>,
+    /// 當 `field_type == Number` 時的最大值
+    #[serde(default)]
+    pub max: Option<i64>,
+    /// 當 `field_type == Number` 時的步進值
+    #[serde(default)]
+    pub step: Option<i64>,
+}
+
+/// 宣告於 `manifest.toml` `[[actions]]` 的小工具專屬管理中心動作按鈕。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WidgetActionDecl {
+    /// 動作識別碼（呼叫小工具 `on_action(id)` 或觸發宿主動作）
+    pub id: String,
+    /// 按鈕文字
+    pub label: String,
+    /// 選配動作說明
+    #[serde(default)]
+    pub description: String,
+    /// 若為 `true`，點擊時先以原生中文 IME 輸入框取得文字並帶入 `payload`
+    #[serde(default)]
+    pub prompt_text: bool,
+    /// 輸入框標題（僅 `prompt_text == true` 時使用）
+    #[serde(default)]
+    pub prompt_title: String,
+    /// 是否以強調主按鈕（Apple Blue）呈現
+    #[serde(default)]
+    pub primary: bool,
+}
+
 /// `manifest.toml` `[widget]` 區段。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestWidgetSection {
@@ -193,39 +1218,50 @@ pub struct ManifestWidgetSection {
     pub id: String,
     /// 顯示名稱或 `@i18n:` 鍵值
     pub name: String,
-    /// 語意化版本號
-    pub version: String,
-    /// 最低支援宿主版本
-    pub min_host_version: String,
+    /// 語意化版本號 (`SemVer`)
+    pub version: Version,
+    /// 最低支援宿主版本 (`SemVer`)
+    pub min_host_version: Version,
     /// 支援的尺寸清單
     pub sizes: Vec<WidgetSize>,
     /// 預設尺寸
     pub default_size: WidgetSize,
+    /// 小工具簡短功能說明（顯示於管理中心與套件清單）
+    #[serde(default)]
+    pub description: String,
+    /// 作者或組織名稱（例如 `"DeskKit Official"`）
+    #[serde(default)]
+    pub author: String,
+    /// 管理中心側邊欄識別色（十六進位 `#RRGGBB`，未填預設 Apple Blue）
+    #[serde(default)]
+    pub accent_color: String,
 }
 
 /// `manifest.toml` `[permissions]` 區段。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestPermissionsSection {
-    /// 宣告的遙測訂閱權限
+    /// 宣告的遙測訂閱權限（必須存在於 [`KNOWN_TELEMETRY_CHANNELS`]）
     #[serde(default)]
     pub telemetry: Vec<String>,
     /// 允許連網之網域白名單（預設為空）
     #[serde(default)]
     pub network_http: Vec<String>,
-    /// 本機檔案系統權限（預設 `"none"`）
-    #[serde(default = "default_fs_none")]
-    pub filesystem: String,
-}
-
-fn default_fs_none() -> String {
-    "none".to_string()
+    /// 本機檔案系統權限（預設 [`FilesystemPermission::None`]）
+    #[serde(default)]
+    pub filesystem: FilesystemPermission,
+    /// 是否允許寫入系統剪貼簿
+    #[serde(default)]
+    pub clipboard_write: bool,
+    /// 是否允許呼叫宿主開啟外部 URI / 本機路徑
+    #[serde(default)]
+    pub open_uri: bool,
 }
 
 /// `manifest.toml` `[refresh]` 區段。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestRefreshSection {
-    /// 更新模式（`telemetry_push` 或 `interval`）
-    pub mode: String,
+    /// 更新模式（強型別 [`RefreshMode`]）
+    pub mode: RefreshMode,
     /// 偏好的更新間隔 (ms)
     pub preferred_interval_ms: u32,
 }
@@ -240,13 +1276,19 @@ pub struct WidgetManifest {
     pub permissions: ManifestPermissionsSection,
     /// 更新策略
     pub refresh: ManifestRefreshSection,
+    /// 該小工具專屬的獨立設定選項 Schema（`[[config]]`）
+    #[serde(default)]
+    pub config: Vec<WidgetConfigField>,
+    /// 該小工具專屬的管理中心快捷動作（`[[actions]]`）
+    #[serde(default)]
+    pub actions: Vec<WidgetActionDecl>,
 }
 
 impl WidgetManifest {
-    /// 從 `manifest.toml` 字串解析並執行基本安全驗證。
+    /// 從 `manifest.toml` 字串解析並執行嚴格強型別與權限註冊表驗證。
     ///
     /// # Errors
-    /// TOML 格式無效或缺少合法欄位時回傳 [`ManifestError`]。
+    /// TOML 格式無效、SemVer 格式無效、未知遙測頻道或欄位違規時回傳 [`ManifestError`]。
     pub fn from_toml_str(input: &str) -> Result<Self, ManifestError> {
         let manifest: Self = toml::from_str(input)?;
         manifest.validate()?;
@@ -256,11 +1298,18 @@ impl WidgetManifest {
     /// 檢查 Manifest 欄位合法性。
     ///
     /// # Errors
-    /// 若 `id` 格式錯誤、尺寸清單為空或預設尺寸未包含於支援清單內時回傳錯誤。
+    /// 若 `id` 格式錯誤、尺寸清單為空、預設尺寸不在清單內、更新間隔過短或宣告未知遙測頻道時回傳錯誤。
     pub fn validate(&self) -> Result<(), ManifestError> {
-        if self.widget.id.trim().is_empty() || !self.widget.id.contains('.') {
+        let id = self.widget.id.trim();
+        if id.is_empty()
+            || !id.contains('.')
+            || id
+                .bytes()
+                .any(|b| !(b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_'))
+        {
             return Err(ManifestError::Validation(
-                "widget.id must be reverse-domain format (e.g. com.deskkit.clock)".to_string(),
+                "widget.id must be reverse-domain ASCII format (e.g. com.deskkit.clock)"
+                    .to_string(),
             ));
         }
         if self.widget.sizes.is_empty() {
@@ -278,6 +1327,40 @@ impl WidgetManifest {
                 "refresh.preferred_interval_ms must be >= 250ms".to_string(),
             ));
         }
+        for channel in &self.permissions.telemetry {
+            if !is_known_telemetry_channel(channel) {
+                return Err(ManifestError::Validation(format!(
+                    "unknown telemetry permission channel: '{channel}'"
+                )));
+            }
+        }
+        for domain in &self.permissions.network_http {
+            let trimmed = domain.trim();
+            if trimmed.is_empty() || trimmed.contains("://") || trimmed.contains('/') {
+                return Err(ManifestError::Validation(format!(
+                    "network_http whitelist entry must be bare domain name, got '{domain}'"
+                )));
+            }
+        }
+        for field in &self.config {
+            let key = field.key.trim();
+            if key.is_empty()
+                || key
+                    .bytes()
+                    .any(|b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+            {
+                return Err(ManifestError::Validation(format!(
+                    "config field key must be ASCII identifier, got '{}'",
+                    field.key
+                )));
+            }
+            if field.field_type == ConfigFieldType::Choice && field.options.is_empty() {
+                return Err(ManifestError::Validation(format!(
+                    "choice config field '{}' must declare at least one option",
+                    field.key
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -286,6 +1369,37 @@ impl WidgetManifest {
     pub fn has_telemetry_permission(&self, channel: &str) -> bool {
         self.permissions.telemetry.iter().any(|p| p == channel)
     }
+
+    /// 依 `[[config]]` 宣告產出該小工具的預設設定鍵值對。
+    #[must_use]
+    pub fn default_config_map(&self) -> BTreeMap<String, String> {
+        self.config
+            .iter()
+            .map(|f| (f.key.clone(), f.default.clone()))
+            .collect()
+    }
+
+    /// 解析 `widget.accent_color`（如 `"#0A84FF"`）為 [`ColorRgba`]，格式缺省或無效時回退 Apple Blue。
+    #[must_use]
+    pub fn accent_rgba(&self) -> ColorRgba {
+        parse_hex_rgb(&self.widget.accent_color).unwrap_or(ColorRgba::new(0.16, 0.59, 1.0, 1.0))
+    }
+}
+
+fn parse_hex_rgb(raw: &str) -> Option<ColorRgba> {
+    let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(ColorRgba::new(
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+        1.0,
+    ))
 }
 
 #[cfg(test)]
@@ -293,7 +1407,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_valid_manifest() {
+    fn grid_dip_constants_match_standard_widget_sizes() {
+        assert_eq!(WidgetSize::Small2x2.dip_dimensions(), (160.0, 160.0));
+        assert_eq!(WidgetSize::Medium4x2.dip_dimensions(), (336.0, 160.0));
+        assert_eq!(WidgetSize::Large4x4.dip_dimensions(), (336.0, 336.0));
+        assert_eq!(WidgetSize::XLarge6x4.dip_dimensions(), (512.0, 336.0));
+    }
+
+    #[test]
+    fn ring_buffer_iterates_in_order_without_allocation() {
+        let mut rb = RingBuffer::<u32, 3>::new();
+        assert!(rb.is_empty());
+        rb.push(10);
+        rb.push(20);
+        rb.push(30);
+        rb.push(40);
+        assert_eq!(rb.len(), 3);
+        let collected: Vec<u32> = rb.iter().collect();
+        assert_eq!(collected, vec![20, 30, 40]);
+    }
+
+    #[test]
+    fn parses_valid_manifest_and_masks_telemetry() {
         let raw = r#"
 [widget]
 id = "com.deskkit.system-usage"
@@ -315,11 +1450,127 @@ preferred_interval_ms = 1000
         let m = WidgetManifest::from_toml_str(raw).expect("valid manifest");
         assert!(m.has_telemetry_permission("cpu.utility"));
         assert!(!m.has_telemetry_permission("network.throughput"));
+        assert_eq!(m.refresh.mode, RefreshMode::TelemetryPush);
+        assert_eq!(m.permissions.filesystem, FilesystemPermission::None);
+
+        let full = MaskedTelemetryBatch {
+            timestamp_ms: 1234,
+            cpu: Some(CpuSnapshot {
+                total_utility_pct: 42.0,
+                frequency_mhz: 3600,
+                logical_cores: 16,
+            }),
+            memory: Some(MemorySnapshot {
+                used_bytes: 8_000,
+                total_bytes: 16_000,
+                available_bytes: 8_000,
+                used_pct: 50.0,
+            }),
+            network: Some(NetworkSnapshot {
+                interface_name: "Wi-Fi".to_string(),
+                is_connected: true,
+                rx_bytes_per_sec: 1000,
+                tx_bytes_per_sec: 500,
+                wifi_ssid: Some("HomeWiFi".to_string()),
+                wifi_signal_pct: Some(90),
+                latency_ms: Some(12.5),
+                local_ipv4: Some("192.168.1.10".to_string()),
+            }),
+            battery: Some(BatterySnapshot {
+                percent: Some(85),
+                ac_powered: true,
+                battery_saver: false,
+                remaining_secs: None,
+                ..BatterySnapshot::default()
+            }),
+            disk: Some(DiskSnapshot {
+                volumes: vec![DiskVolumeSnapshot {
+                    mount: "C:\\".to_string(),
+                    used_bytes: 100_000,
+                    total_bytes: 200_000,
+                    free_bytes: 100_000,
+                    used_pct: 50.0,
+                }],
+            }),
+            audio: Some(AudioSnapshot {
+                volume_pct: 65,
+                muted: false,
+            }),
+            system: Some(SystemSnapshot { uptime_secs: 3600 }),
+            wireless_devices: Some(vec![WirelessDeviceBattery {
+                name: "MX Master 3S".to_string(),
+                kind: WirelessDeviceKind::Mouse,
+                percent: 82,
+                charging: false,
+                protocol: "Bluetooth".to_string(),
+            }]),
+            gpu: Some(GpuSnapshot {
+                utilization_pct: 33.0,
+                vram_used_bytes: 2_000,
+                vram_total_bytes: 8_000,
+                adapter_name: "RTX 4070".to_string(),
+            }),
+        };
+
+        let masked = full.mask_for_manifest(&m);
+        assert!(masked.cpu.is_some());
+        assert!(masked.memory.is_some());
+        assert!(masked.network.is_none());
+        assert!(masked.battery.is_none());
+        assert!(masked.disk.is_none());
+        assert!(masked.audio.is_none());
+        assert!(masked.system.is_none());
+        assert!(masked.wireless_devices.is_none());
+        assert!(masked.gpu.is_none());
     }
 
     #[test]
-    fn rejects_too_fast_refresh_interval() {
-        let raw = r#"
+    fn permits_wireless_devices_only_when_declared() {
+        let full = MaskedTelemetryBatch {
+            timestamp_ms: 2345,
+            cpu: Some(CpuSnapshot::default()),
+            battery: Some(BatterySnapshot::default()),
+            wireless_devices: Some(vec![WirelessDeviceBattery {
+                name: "MX Master 3S".to_string(),
+                kind: WirelessDeviceKind::Mouse,
+                percent: 82,
+                charging: false,
+                protocol: "Bluetooth".to_string(),
+            }]),
+            ..MaskedTelemetryBatch::default()
+        };
+
+        let wireless_manifest = WidgetManifest::from_toml_str(
+            r#"
+[widget]
+id = "com.deskkit.battery"
+name = "電池"
+version = "0.1.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2"]
+default_size = "small_2x2"
+
+[permissions]
+telemetry = ["power.battery", "power.wireless_devices"]
+
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 10000
+"#,
+        )
+        .expect("valid wireless manifest");
+        let masked_wireless = full.mask_for_manifest(&wireless_manifest);
+        assert!(masked_wireless.battery.is_some());
+        assert_eq!(
+            masked_wireless.wireless_devices.as_ref().map(Vec::len),
+            Some(1)
+        );
+        assert!(masked_wireless.cpu.is_none());
+    }
+
+    #[test]
+    fn rejects_unknown_telemetry_channel_and_bad_semver() {
+        let bad_channel = r#"
 [widget]
 id = "com.deskkit.bad"
 name = "Bad"
@@ -328,10 +1579,49 @@ min_host_version = "0.1.0"
 sizes = ["small_2x2"]
 default_size = "small_2x2"
 
+[permissions]
+telemetry = ["cpu.steal_passwords"]
+
 [refresh]
 mode = "interval"
-preferred_interval_ms = 10
+preferred_interval_ms = 1000
 "#;
-        assert!(WidgetManifest::from_toml_str(raw).is_err());
+        assert!(WidgetManifest::from_toml_str(bad_channel).is_err());
+
+        let bad_semver = r#"
+[widget]
+id = "com.deskkit.bad"
+name = "Bad"
+version = "not-a-version"
+min_host_version = "0.1.0"
+sizes = ["small_2x2"]
+default_size = "small_2x2"
+
+[refresh]
+mode = "interval"
+preferred_interval_ms = 1000
+"#;
+        assert!(WidgetManifest::from_toml_str(bad_semver).is_err());
+    }
+
+    #[test]
+    fn flattens_ui_tree_to_wit_v2_nodes() {
+        let tree = UiNode::VStack {
+            gap: 8.0,
+            padding: 14.0,
+            children: vec![
+                UiNode::text("CPU", 14.0, true),
+                UiNode::Button {
+                    action_id: "toggle".to_string(),
+                    label: "切換".to_string(),
+                    icon: None,
+                },
+            ],
+        };
+        let flat = tree.to_flat_nodes();
+        assert_eq!(flat.len(), 3);
+        assert_eq!(flat[0].parent, None);
+        assert_eq!(flat[1].parent, Some(0));
+        assert_eq!(flat[2].parent, Some(0));
     }
 }

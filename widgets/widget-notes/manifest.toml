@@ -1,0 +1,33 @@
+[widget]
+id = "com.deskkit.notes-todo"
+name = "待辦便條"
+version = "0.1.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2", "medium_4x2", "large_4x4"]
+default_size = "medium_4x2"
+description = "桌面卡片一鍵打勾，支援原生中文 IME 輸入並獨立持久化本機待辦"
+author = "DeskKit Official"
+accent_color = "#FFD60A"
+
+[permissions]
+telemetry = []
+network_http = []
+filesystem = "none"
+open_uri = true
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 60000
+
+[[actions]]
+id = "add_note"
+label = "+ 新增待辦事項..."
+description = "開啟原生中文輸入框新增一則待辦項目"
+prompt_text = true
+prompt_title = "新增待辦事項"
+primary = true
+
+[[actions]]
+id = "clear_done"
+label = "清除已完成項目"
+description = "移除所有已打勾的完成項目"

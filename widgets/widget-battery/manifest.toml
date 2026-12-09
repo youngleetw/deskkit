@@ -1,0 +1,56 @@
+[widget]
+id = "com.deskkit.battery"
+name = "電池與設備電量"
+version = "0.2.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2", "medium_4x2", "large_4x4"]
+default_size = "medium_4x2"
+description = "整合本機電池與無線週邊（Bluetooth / HID++ / Razer / DualSense / SteelSeries / Corsair / HyperX / XInput），以 macOS 條列圖示呈現"
+author = "DeskKit Official"
+accent_color = "#30D158"
+
+[permissions]
+telemetry = ["power.battery", "power.wireless_devices"]
+network_http = []
+filesystem = "none"
+open_uri = true
+
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 10000
+
+[[config]]
+key = "include_host_battery"
+label = "於條列頂部顯示本機電池"
+description = "筆電裝置啟用時將本機電池與無線週邊並列呈現"
+type = "bool"
+default = "true"
+
+[[config]]
+key = "show_wireless"
+label = "顯示無線週邊裝置電量"
+description = "透過 Bluetooth / HID++ / XInput / 廠商 HID 採集滑鼠、鍵盤、耳機與手把電量"
+type = "bool"
+default = "true"
+
+[[config]]
+key = "show_protocol"
+label = "顯示連線協定標籤"
+description = "於裝置名稱旁顯示 BLE / HID++ / XInput 等協定標記"
+type = "bool"
+default = "false"
+
+[[config]]
+key = "low_battery_warn"
+label = "低電量紅色警示門檻 (%)"
+description = "未充電裝置電量低於或等於此數值時自動以紅色進度條警示"
+type = "number"
+default = "15"
+min = 5
+max = 40
+step = 5
+
+[[actions]]
+id = "copy_report"
+label = "複製裝置電量報告"
+description = "將目前偵測到的全部無線週邊電量與協定資訊複製至剪貼簿"

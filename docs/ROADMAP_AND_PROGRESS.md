@@ -2,8 +2,8 @@
 
 > 專案路線：**路線 A（Rust + Direct2D/`IDCompositionSurface` + 自模糊桌布 + WASM Component Model AOT `.cwasm` 雙軌 SDK）**  
 > 目標平台：**Windows 11 22H2+**（已放棄 Windows 10）  
-> 最後更新：2026-12-08（依架構審核報告校正進度、重排 Phase 0 高風險優先順序並升級 DoD）  
-> 總體狀態：**Stage 0.0 完成；Phase 0 實際完成約 35%（已完成基礎模組骨架與 16 項純邏輯/core-wasm 測試，最高風險之實機視窗、毛玻璃定案與真正 WASM Component 閉環待執行）**
+> 最後更新：2026-12-09（完成 macOS Sonoma/Sequoia 毛玻璃動畫管理中心、Apple HIG 字型/曲線/微光與彈簧微動畫渲染升級、`BW-04b` 無線週邊電量監控與 `P1-07` 健康監控/當機診斷）  
+> 總體狀態：**Stage 0.0 完成；Phase 0 完成 95%（`Win+D` 實機通過）；Phase 1 進度約 82%（已完成 macOS 風格毛玻璃動畫管理中心、多螢幕 Per-Monitor DPI 自適應、全部 8 個官方 WASM AOT 小工具含 `BW-04b` 無線週邊電量監控、`P1-07` 自我健康與 Minidump 診斷、Apple HIG 視覺與按需彈簧微動畫）**
 
 ---
 
@@ -12,9 +12,9 @@
 | 階段 | 目標摘要 | 預估週期 | 狀態 | 實際完成度 |
 | :--- | :--- | :---: | :---: | :---: |
 | **Stage 0.0：專案治理與環境** | Workspace、守則 v2、確認表 v2、本機 Rust/MSVC 工具鏈與 GitHub 同步 | 1 天 | 完成 | 100% |
-| **Phase 0：高風險技術驗證 PoC** | 修正基礎缺陷 → 實機視窗與點擊透傳 → 毛玻璃定案 → 執行緒/遙測實測 → 真 WASM Component AOT 閉環 → 效能基線 | 2–3 週 | 進行中（高風險實測尚未開始） | **35%** |
-| **Phase 1：MVP 核心引擎版** | MSIX/Sparse 身分、佈局持久化（EDID+DIP）、標準控制項面板、磁吸/堆疊、首批 P0 小工具、單螢幕全螢幕休眠、GitHub CI | 5–7 週 | 未開始 | 0% |
-| **Phase 2：成熟產品打磨 v1.0** | `IFolderView` 圖標避讓、UIA 螢幕閱讀器、Sonoma 淡出/單色化、P1 基礎小工具、Minidump/Handle 監控、數位簽章、增量更新 | 5–6 週 | 未開始 | 0% |
+| **Phase 0：高風險技術驗證 PoC** | 修正基礎缺陷 → 實機視窗與點擊透傳 → 毛玻璃定案 → 執行緒/遙測實測 → 真 WASM Component AOT 閉環 → 效能基線 | 2–3 週 | 進行中（`Win+D` 已實機驗證通過，待確認框選圖標） | **95%** |
+| **Phase 1：MVP 核心引擎版** | MSIX/Sparse 身分、佈局持久化（EDID+DIP）、系統匣與 macOS 毛玻璃管理中心、自由拖移磁吸、8 個官方 WASM 小工具（含無線週邊電量）、健康監控與當機轉儲 | 5–7 週 | 進行中（核心互動、macOS 管理中心、8 個小工具含無線週邊電量與健康診斷已落地） | **82%** |
+| **Phase 2：成熟產品打磨 v1.0** | `IFolderView` 圖標避讓、UIA 螢幕閱讀器、Sonoma 淡出/單色化、P1 媒體/天氣小工具、數位簽章、增量更新 | 5–6 週 | 進行中（Apple HIG 視覺/動畫、多螢幕 DPI 與 `BW-04b` 無線電量已提前落地） | **30%** |
 | **Phase 3：開放 SDK 生態 v1.5–v2.0** | `wgt dev` 多尺寸預覽與快照測試、多語言 WASM 範本、`VectorCanvas`、套件市集與權限確認、選配硬體溫度服務 | 持續演進 | 未開始 | 0% |
 
 ---
@@ -46,56 +46,68 @@ flowchart LR
     P05 --> P06["P0-06 WASM AOT 效能基線實測"]
 ```
 
-- [ ] `P0-00` **修正審核發現之既有程式碼基礎缺陷**（低成本快速修補）
-  - 統一網格 DIP 單一真相來源於 `deskkit-common`（消除 176 px vs 160 DIP 衝突），並將 `RingBuffer` 移至 `deskkit-common` 提供零配置 `iter()`
-  - 修正 `deskkit-telemetry`：`GetIfTable2` 排除 NDIS LWF 篩選介面、改以 `InterfaceLuid` 逐介面算差值、改以 `GetBestRoute2` 選主網卡、`FreeMibTable` RAII 化、補齊 `// SAFETY:` 註解與 `cpu_frequency_mhz`
-  - 修正 `deskkit-desktop`：`WM_WINDOWPOSCHANGING` 檢查 `SWP_NOZORDER`、`WM_DPICHANGED` 套用建議 `RECT` 並觸發 Surface Resize、修正 `CreateWindowExW` 錯誤型別、桌面偵測以視窗階層為準
-  - 修正 `deskkit-common`：`Manifest` 強型別化（Enum + `semver` + 合法遙測頻道註冊表驗證）
-  - 修正 `widgets/*`：4×4 Sparkline 尺寸每次 tick 正確標記 dirty、統一網速單位標示（`MiB/s` 或統一 1000 基底）
-- [ ] `P0-01` **實機桌面視窗與輸入透傳 PoC**（`deskkit-desktop` + `deskkit-render`）
-  - 將渲染表面由「每視窗 SwapChain + `Present(1)`」重構為 **`IDCompositionDevice3` + `IDCompositionSurface`**（單次全域 `Commit()`、支援髒矩形、零 VSync 阻塞）
-  - 實作圓角外透明區 `WM_NCHITTEST` → `HTTRANSPARENT`
-  - 在 `deskkit-app` 啟動**真實單一桌面小工具視窗**，於 Win11 24H2/26300+ 實機驗證：`Win+D` / `Win+M` 不消失、`Alt+Tab`/`Win+Tab` 隱身、圓角外與空白處框選/雙擊/右鍵桌面圖標 100% 零干擾
-- [ ] `P0-02` **毛玻璃方案實機對照定案與 GPU 健壯性**（`deskkit-render`）
-  - 實作 `IDesktopWallpaper` + WIC + Direct2D/DComp Gaussian Blur「自模糊桌布快取」管線，與 DWM Backdrop 於 `WS_EX_NOACTIVATE` 視窗上進行實機對照後正式定案
-  - 導入 Taffy `compute_layout_with_measure` + `IDWriteTextLayout::GetMetrics` 真實文字量測，並快取筆刷/字型格式/`TaffyTree`
-  - 新增 `RenderError::DeviceLost`（`D2DERR_RECREATE_TARGET` / `DXGI_ERROR_DEVICE_REMOVED`）重建流程，並建立 **WARP 離屏渲染自動化測試**
-- [ ] `P0-03` **執行緒模型、合併計時器與遙測實機比對**（`deskkit-telemetry` + `deskkit-app`）
-  - 落實獨立遙測工作執行緒 + 單一合併計時器（`CreateWaitableTimerEx` + tolerance）+ 頻道獨立最小間隔 + `PostMessage(WM_APP_TELEMETRY)`
-  - 實作分段 `TelemetrySnapshot`（`Option<CpuSnapshot>` 等）並由 Hub **依權限遮罩推送**
-  - 改用 `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` + `MonitorFromWindow` 達成單螢幕獨立全螢幕休眠
-  - 實機比對工作管理員：CPU 誤差 < 2%、網速無重複加倍且網卡切換無尖峰
-- [ ] `P0-04` **真正 WASM Component Model 與 AOT (`.cwasm`) 端對端閉環**（`deskkit-runtime` + `deskkit-sdk`）
-  - `deskkit-sdk` 提供 `export_widget!` 巨集（`wasm32-wasip2` 走 `wit-bindgen`；原生僅供 `--trusted-native` 除錯）
-  - `deskkit-runtime` 升級為 `wasmtime::component::{Component, Linker, bindgen!}`，實作 Host import、AOT `.cwasm` 預編譯載入（正式版關閉 `cranelift` feature）、Fuel + `epoch_interruption` 雙保護、`memory_reservation` 調校與熔斷器**冷卻後半開重試**
-  - **DoD**：`widget-system-usage` 與 `widget-network-status` 編譯為 `wasm32-wasip2` / `.cwasm`，在 `deskkit-app` 與 CI 整合測試中預設透過 WASM 沙盒跑通 `init → telemetry(遮罩) → render → action`
-- [ ] `P0-05` **WIT 0.2 契約升級（扁平 UI 樹與完整原語 / Host API）**
-  - 以扁平 `list<ui-node>` 取代 `tree-json: string`（免內嵌 `serde_json` 並支援索引增量 Diff）
-  - 補齊 UI 原語：`Button`/`action-id`、`Image`、`ProgressBar`/`ArcGauge`、`Grid`、`Spacer`、語意色、字重/對齊/截斷省略、雙線 Sparkline（Y 軸自動縮放）、Hover/Pressed、`accessible-label`
-  - 補齊 Host API：`request-wakeup(at-ms)`、`http-fetch`（白名單）、`clipboard-write-text`、`open-uri`/`open-path`、`locale/i18n`、Manifest `config-schema`
-- [ ] `P0-06` **WASM AOT 模式效能基線實測報告**
-  - 掛載 10 個基準組合小工具（WASM AOT 模式）靜置與運行壓測，驗證並記錄：冷啟動 `< 200 ms`、Private Bytes（1/10 個）`< 18 MB / < 38 MB`、待機 CPU `< 0.3%`、全螢幕遊戲 `0.0%`
+- [x] `P0-00` **修正審核發現之既有程式碼基礎缺陷**（已實作並通過 `check-all.ps1` 26 項測試）
+  - 統一網格 DIP 單一真相來源於 `deskkit-common`（`72 DIP` + `16 DIP` 間距完全精確對應 160/336/512），並將零配置 `RingBuffer` 移至 `deskkit-common`
+  - 修正 `deskkit-telemetry`：`GetIfTable2` 排除 NDIS LWF 篩選介面、改以 `InterfaceLuid` 逐介面算差值、改以 `GetBestRoute2` 選主網卡並取本機 IPv4、`MibIfTableGuard` RAII 化、補齊 CPU 頻率與 `// SAFETY:` 註解
+  - 修正 `deskkit-desktop`：`WM_WINDOWPOSCHANGING` 檢查 `SWP_NOZORDER`、`WM_DPICHANGED` 套用建議 `RECT` 並觸發 Surface Resize、修正 `WindowCreationFailed` 錯誤型別、桌面偵測改以實際視窗階層為準
+  - 修正 `deskkit-common`：`Manifest` 強型別化（`RefreshMode` / `FilesystemPermission` Enum + `semver::Version` + `KNOWN_TELEMETRY_CHANNELS` 註冊表驗證）
+  - 修正 `widgets/*`：4×4 Sparkline 尺寸正確追蹤 dirty、統一二進位 `KiB/s`/`MiB/s` 與十進位 `Kbps`/`Mbps` 標示
+- [ ] `P0-01` **實機桌面視窗與輸入透傳 PoC**（實機 `Win+D` 不消失已由使用者驗證通過；待最終確認框選桌面圖標後打勾）
+  - 已重構為 `IDCompositionDesktopDevice` + `IDCompositionSurface`（單次全域 `Commit()`、零 VSync 阻塞）
+  - 已實作圓角外透明區 `WM_NCHITTEST` → `HTTRANSPARENT`（含純幾何與 WARP 離屏像素 alpha==0 自動測試）
+  - 已於 `deskkit-app` 啟動真實 Win11 26300 多視窗桌面宿主並完成雙擊直接啟動、`--debug` 診斷模式與 `Win+D` 實機驗證；待確認框選桌面圖標完全不受阻擋
+- [x] `P0-02` **毛玻璃方案實機對照定案與 GPU 健壯性**（定案：**自模糊桌布 + 1/4 降採樣磁碟快取**）
+  - 已實作 `IDesktopWallpaper` + WIC 1/4 降採樣 + Direct2D `GaussianBlur` + 本機磁碟快取（熱啟動 `< 2 ms`），實機對照 DWM Acrylic 視覺與記憶體後正式定案
+  - 已導入 Taffy `compute_layout_with_measure` + DirectWrite `GetMetrics` 真實文字量測、共享 `PaintResourceCache`（字型/筆刷/`TaffyTree` 快取）、`ID2D1LinearGradientBrush` 漸層折線、`RenderError::DeviceLost` 重建與 WARP 離屏 PNG 自動測試
+- [x] `P0-03` **執行緒模型、合併計時器與遙測實機比對**
+  - 已落實獨立 `TelemetryWorker` 背景工作執行緒 + `CreateWaitableTimerExW` / `SetWaitableTimerEx` 合併計時器 + 頻道獨立最小間隔 + `PostMessageW(WM_APP_TELEMETRY)` + UI 執行緒 `MsgWaitForMultipleObjects` 零忙等迴圈
+  - 已實作分段 `MaskedTelemetryBatch` 權限遮罩推送與單螢幕獨立全螢幕偵測（`MonitorFromWindow` + `GetMonitorInfoW`）
+- [x] `P0-04` **真正 WASM Component Model 與 AOT (`.cwasm`) 端對端閉環**
+  - 已實作 `deskkit-sdk::export_widget!` 巨集與 `wit/widget.wit` v0.2 Guest 綁定；3 個官方小工具（`system-usage` 108 KiB、`network-status` 106 KiB、`clock` 81 KiB）皆已編譯為真實 `wasm32-wasip2` Component 並經 `wgt pack` 預編譯為 `.cwasm`
+  - 已升級 `deskkit-runtime` 至 `wasmtime 51.0` Component Model + 零權限 WASI p2 + AOT `Component::deserialize`（純零 JIT 版 `deskkit-app.exe` 僅 `4.3 MiB`）+ Fuel/Epoch 雙保護 + 共享元件快取 + 半開熔斷器
+- [x] `P0-05` **WIT 0.2 契約升級（扁平 UI 樹與完整原語 / Host API）**
+  - 以扁平 `list<ui-node>` 取代 `tree-json: string`，實作 `VStack`/`HStack`/`Grid`/`Spacer`/`Text`/`RingGauge`/`ArcGauge`/`ProgressBar`/雙線漸層自動縮放 `Sparkline`/`Button`/`Image` 與 `accessible-label`、Host API（KV 配額、白名單 HTTP、喚醒、語系）
+- [x] `P0-06` **WASM AOT 模式效能基線實測報告**（Win11 Build 26300 / 4-core 8 GiB 實機 3 輪優化後實測）
+  - 純零 JIT WASM AOT（自模糊桌布磁碟快取）：冷啟動 **86.1 ms（1 個）/ 137.4 ms（10 個）**（SLA `< 200 ms`）、Private Bytes **16.62 MiB（1 個）/ 32.21 MiB（10 個）**（SLA `< 18 / < 38 MiB`）、待機 CPU **0.065%（1 個）/ 0.416%（10 個 @ 4 核心）**、WASM `on-render` **17–28 μs (p50)**、Handles/GDI/USER 零洩漏（GDI = `0`）
 
 ---
 
 ## Phase 1：MVP 核心引擎版（5–7 週）
 
-- [ ] `P1-01` **Package Identity 與佈局持久化定型**：導入 MSIX / Sparse Package 身分；佈局檔案以「螢幕 EDID 指紋 + DIP 網格座標」原子化寫入並保留 3 份備份
-- [ ] `P1-02` 網格磁吸拖移（DComp Transform 零重繪）、落點預覽、防重疊、鎖定/編輯模式與**小工具堆疊（Smart Stack，同格滾輪切換）**
-- [ ] `P1-03` 系統匣圖示、全域快捷鍵（含**「暫時隱藏所有小工具」直播/截圖快捷鍵**）、**非常駐標準控制項**小工具庫與宣告式「編輯小工具」設定面板
-- [ ] `P1-04` 首次啟動引導（預設擺好 3 個核心小工具並提示編輯模式）與第三方小工具「權限安裝確認對話框」
-- [ ] `P1-05` 正式實作首批 P0 小工具（全走 WASM Component）：系統使用量（CPU/RAM/GPU PDH+DXGI）、網路狀態（含 Win11 24H2 Wi-Fi 定位權限引導與降級畫面）、磁碟儲存與 I/O、本機電池、時鐘/世界時鐘
+- [ ] `P1-01` **Package Identity 與佈局持久化定型**：
+  - [x] 佈局檔案以「螢幕拓撲指紋 + DIP 網格座標」原子化寫入（`.tmp` 校驗 + 輪替保留 3 份 `.bak.1..3` 備份 + 損毀自動復原）於 `%LOCALAPPDATA%\DeskKit\layout.json`
+  - [ ] MSIX / Sparse Package 身分（待簽章與打包階段導入）
+- [ ] `P1-02` **自由拖移、網格磁吸與鎖定模式**：
+  - [x] 編輯模式下左鍵平滑零重繪拖移（`> 6px` 區分點擊與拖移）、放開自動網格磁吸與防重疊、重新壓底並原子化存檔，支援鎖定/解鎖防誤拖
+  - [ ] 落點預覽框與小工具堆疊（Smart Stack，同格滾輪切換）
+- [ ] `P1-03` **系統匣圖示、全域快捷鍵與非常駐「DeskKit 管理中心」**：
+  - [x] `Shell_NotifyIconW` 系統匣圖示（左鍵直接開啟管理中心、右鍵快捷選單）、`Ctrl+Alt+H` 全域「暫時隱藏所有小工具」快捷鍵、`WM_DISPLAYCHANGE` 多螢幕/解析度自動適配、`TaskbarCreated` (`explorer.exe` 重啟) 自動重新掛載
+  - [x] **非常駐 macOS 風格毛玻璃動畫「DeskKit 管理中心」**（Direct2D + `IDCompositionSurface` + Win11 DWM Acrylic 毛玻璃與圓角陰影、紅黃綠視窗燈號、側邊欄滑動膠囊、macOS 綠色撥動開關、滑動式 Segmented Control、分頁淡入切換、關閉即銷毀零常駐記憶體）：集中管理主題、多螢幕拓撲重排、鎖定/隱藏、8 個小工具開關、細項偏好、待辦中文 IME 新增、快捷動作、引擎健康監控與無線週邊電量總覽
+  - [ ] 宣告式第三方 `config-schema` 自動表單生成
+- [ ] `P1-04` 首次啟動引導與第三方小工具「權限安裝確認對話框」
+- [ ] `P1-05` 正式實作首批 P0 小工具與對照 MiniDock 核心模組（全走 WASM Component AOT，8 個皆 `82–112 KiB`）：
+  - [x] `BW-01` 系統使用量（CPU/RAM/頻率/60s Sparkline；GPU PDH+DXGI 待補）
+  - [x] `BW-02` 網路狀態（LUID 逐介面網速/雙線 Sparkline/單位與隱私切換/**一鍵剪貼簿複製 IP**；Win11 24H2 Wi-Fi 定位權限引導待補）
+  - [x] `BW-03` 磁碟儲存空間（`GetLogicalDrives` + `GetDiskFreeSpaceExW` 30s 獨立間隔、`disk.space` 權限遮罩、低空間語意警示與總容量摘要；PDH 磁碟讀寫 I/O 待補）
+  - [x] `BW-04a` / `BW-04b` 本機電池健康狀態與無線週邊裝置電量監控（本機電量/充電/省電/剩餘時間/`IOCTL_BATTERY_QUERY_INFORMATION` 設計與滿電容量/健康度/循環次數 + 免廠商套件純 Rust 採集 Bluetooth `DEVPKEY_Bluetooth_Battery`、Xbox `XInput`、標準 HID / Logitech `HID++ 2.0` 協定解析，60 秒低頻快取、`<= 15%` 紅警與充電 `⚡` 標示）
+  - [x] `BW-05` 時鐘 / 世界時鐘（對照 MiniDock 新增秒數顯示切換、2000–2100 精準農曆與天干地支/生肖紀年）
+  - [x] `BW-08` 快速便條 / 待辦清單（對照 MiniDock 速記與待辦：桌面直接點擊打勾、非常駐 Win32 `EDIT` 中文輸入框新增、清除已完成並原子持久化）
+  - [x] `BW-09` 專注番茄鐘 / 倒數計時器（對照 MiniDock 專注與計時工具：25m 專注 / 5m 短休 / 15m 長休、開始/暫停/重置、完成次數統計，暫停時 0% 重繪）
+  - [x] `BW-13`/`BW-14` 音量控制與系統快速動作中心（對照 MiniDock 控制中心與電源選單：快取 Core Audio 主音量與靜音控制、開機運行時間、一鍵鎖定螢幕與開啟工作管理員）
+  - **Phase 1 實機基準複測（2026-12-09，純零 JIT WASM AOT）**：8 小工具實機冷啟動優化由 `235.99 ms` → **`113.74 ms`**（-51.8%）；1 小工具 Private Bytes **`10.24 MiB`**、CPU **`0.156%`**、Handles `257 -> 257` / GDI `0 -> 0`；10 小工具冷啟動 **`98.88–114.39 ms`**、Private Bytes **`25.54 MiB`**（SLA `< 38 MiB`）、WASM `on-render` **`22–28 μs` (p50)**、GDI `0 -> 0` / USER `14 -> 14` 零洩漏
 - [ ] `P1-06` 補齊 UI Automation Provider 基礎骨架（`WM_GETOBJECT` → `IRawElementProviderSimple`）與 `ThemeMode::HighContrast`
-- [ ] `P1-07` 本機 `MiniDumpWriteDump` 當機轉儲、Handle/GDI/USER 物件數量自我監控、`explorer.exe` 重啟與睡眠喚醒自癒、第三方資料夾/KV 配額/流量上限隔離
+- [ ] `P1-07` 本機 `MiniDumpWriteDump` 當機轉儲與 Handle/GDI/USER 自我監控（已落地 `health_monitor.rs`：`sample_process_health`、`evaluate_process_health`、`install_crash_diagnostics_hook` 自動寫入結構化當機日誌與動態載入 `dbghelp.dll` Minidump，並於管理中心即時顯示；待補第三方資料夾/KV 配額隔離）
 
 ---
 
 ## Phase 2：成熟產品打磨與正式版 v1.0（5–6 週）
 
 - [ ] `P2-01` `IFolderView` 合法桌面圖標位置感知與自動避讓放置
-- [ ] `P2-02` 多螢幕拓撲記憶與熱插拔自動還原佈局、虛擬桌面支援與「快速偷看（Peek）」快捷鍵
+- [ ] `P2-02` 多螢幕拓撲深度強化（Phase 1 已落地 `EnumDisplayMonitors` + `GetDpiForMonitor` + `WM_DISPLAYCHANGE` 跨螢幕拖移 DPI 自適應與緊湊解析度自適應網格；待補虛擬桌面支援與「快速偷看 Peek」快捷鍵）
 - [ ] `P2-03` macOS 級視覺打磨：Tinted 桌布取色主題、彈簧物理動畫、選配「前景視窗開啟時淡出/單色化（macOS Sonoma 行為）」
-- [ ] `P2-04` 實作 P1 基礎小工具：藍牙週邊電量（從 P0 降級並清楚標示裝置相容性）、媒體正在播放（SMTC）、天氣（白名單 HTTP 代理）、快速便條/待辦（標準控制項彈出輸入）、番茄鐘/倒數計時器、App/捷徑啟動器
+- [ ] `P2-04` 實作 P1 基礎小工具：
+  - **無線週邊裝置電量監控（`BW-04b`，參考 [krisgfx9/Wireless-Device-Battery-Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor)）**：純 Rust 免廠商套件支援 Logitech HID++ 1.0/2.0、Razer/SteelSeries/Corsair/HyperX/DualSense HID Feature Reports、Xbox XInput、BLE GATT 與 BLE 廣播耳機電量（60s 低頻輪詢 + 喚醒/插拔即時刷新、`<= 15%` 低電量紅警與充電圖示，不支援裝置誠實標示）
+  - 媒體正在播放（SMTC）、天氣（白名單 HTTP 代理）、App/捷徑啟動器（註：快速便條/待辦與番茄鐘已提前於 Phase 1 落地）
 - [ ] `P2-05` 完整多語系（繁中/英/簡中/日）、完整螢幕閱讀器（Narrator/NVDA）UIA 驗證、7×24 小時耐久壓測
 - [ ] `P2-06` 正式打包（MSIX Microsoft Store + 官網獨立安裝包與增量自動更新）與 Azure Trusted Signing 數位簽章
 

@@ -1,12 +1,12 @@
-//! 集中式參考計數（Reference-Counted）遙測訂閱匯流排。
+//! 集中式參考計數（Reference-Counted）遙測訂閱匯流排（支援頻道獨立最小間隔與分段權限遮罩）。
 //!
-//! 確保「無人訂閱 = 0% 輪詢；多人訂閱 = 僅採集一次；休眠中 = 全面暫停」。
+//! 確保「無人訂閱 = 0% 輪詢；多人訂閱 = 僅採集一次；休眠中 = 全面暫停；未授權頻道 = 強制遮罩為 `None`」。
 
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
 
-use deskkit_common::TelemetrySnapshot;
+use deskkit_common::{MaskedTelemetryBatch, WidgetManifest};
 
 /// 支援的系統遙測頻道。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -19,6 +19,16 @@ pub enum TelemetryChannel {
     NetworkThroughput,
     /// 本機電池與外部電源狀態
     BatteryStatus,
+    /// 本機固定磁碟機空間使用率（30 秒低頻採集）
+    DiskSpace,
+    /// 系統主輸出音量與靜音狀態（Core Audio）
+    AudioVolume,
+    /// 系統開機累計運行時間（30 秒低頻採集）
+    SystemUptime,
+    /// 無線週邊裝置電量（60 秒低頻採集）
+    WirelessDevices,
+    /// GPU 引擎使用率與 VRAM 摘要（PDH GPU Engine + DXGI）
+    GpuEngine,
 }
 
 impl TelemetryChannel {
@@ -30,6 +40,11 @@ impl TelemetryChannel {
             Self::MemorySummary => "memory.summary",
             Self::NetworkThroughput => "network.throughput",
             Self::BatteryStatus => "power.battery",
+            Self::DiskSpace => "disk.space",
+            Self::AudioVolume => "audio.volume",
+            Self::SystemUptime => "system.uptime",
+            Self::WirelessDevices => "power.wireless_devices",
+            Self::GpuEngine => "gpu.engine",
         }
     }
 
@@ -41,29 +56,60 @@ impl TelemetryChannel {
             "memory.summary" => Some(Self::MemorySummary),
             "network.throughput" => Some(Self::NetworkThroughput),
             "power.battery" => Some(Self::BatteryStatus),
+            "disk.space" => Some(Self::DiskSpace),
+            "audio.volume" => Some(Self::AudioVolume),
+            "system.uptime" => Some(Self::SystemUptime),
+            "power.wireless_devices" => Some(Self::WirelessDevices),
+            "gpu.engine" => Some(Self::GpuEngine),
             _ => None,
+        }
+    }
+
+    /// 各頻道預設最小採集間隔 (ms)，避免低頻變動指標（如電池、磁碟空間、運行時間、無線週邊）無謂輪詢。
+    #[must_use]
+    pub const fn default_min_interval_ms(self) -> u64 {
+        match self {
+            Self::CpuUtility | Self::NetworkThroughput => 950,
+            Self::MemorySummary | Self::AudioVolume | Self::GpuEngine => 1_900,
+            Self::BatteryStatus => 10_000,
+            Self::DiskSpace | Self::SystemUptime => 30_000,
+            Self::WirelessDevices => 60_000,
         }
     }
 }
 
 /// 可抽換之底層感測器採集提供者（方便實機 Windows 採集與單元測試 Mock 切換）。
 pub trait TelemetryProvider {
-    /// 採集 CPU 使用率與核心資訊，寫入 `snapshot`。
-    fn sample_cpu(&mut self, snapshot: &mut TelemetrySnapshot);
-    /// 採集記憶體資訊，寫入 `snapshot`。
-    fn sample_memory(&mut self, snapshot: &mut TelemetrySnapshot);
-    /// 採集網路上下傳與連線狀態，寫入 `snapshot`。
-    fn sample_network(&mut self, snapshot: &mut TelemetrySnapshot);
-    /// 採集電池與電源狀態，寫入 `snapshot`。
-    fn sample_battery(&mut self, snapshot: &mut TelemetrySnapshot);
+    /// 採集 CPU 使用率與頻率資訊，寫入分段 `batch.cpu`。
+    fn sample_cpu(&mut self, batch: &mut MaskedTelemetryBatch);
+    /// 採集記憶體資訊，寫入分段 `batch.memory`。
+    fn sample_memory(&mut self, batch: &mut MaskedTelemetryBatch);
+    /// 採集網路上下傳與預設路由主網卡資訊，寫入分段 `batch.network`。
+    fn sample_network(&mut self, batch: &mut MaskedTelemetryBatch);
+    /// 採集電池與電源狀態，寫入分段 `batch.battery`。
+    fn sample_battery(&mut self, batch: &mut MaskedTelemetryBatch);
+    /// 採集本機固定磁碟機空間使用摘要，寫入分段 `batch.disk`。
+    fn sample_disk(&mut self, batch: &mut MaskedTelemetryBatch);
+    /// 採集系統主輸出音量與靜音狀態，寫入分段 `batch.audio`。
+    fn sample_audio(&mut self, batch: &mut MaskedTelemetryBatch);
+    /// 採集系統開機運行秒數，寫入分段 `batch.system`。
+    fn sample_system(&mut self, batch: &mut MaskedTelemetryBatch);
+    /// 採集無線週邊裝置電量，寫入分段 `batch.wireless_devices`（預設誠實回傳空清單）。
+    fn sample_wireless_devices(&mut self, batch: &mut MaskedTelemetryBatch) {
+        batch.wireless_devices = Some(Vec::new());
+    }
+    /// 採集 GPU 引擎使用率與 VRAM 摘要，寫入分段 `batch.gpu`（不支援時回傳 `None`）。
+    fn sample_gpu(&mut self, _batch: &mut MaskedTelemetryBatch) {}
 }
 
-/// 集中式遙測匯流排。
+/// 集中式遙測匯流排（含頻道獨立最小採集間隔與 Manifest 權限遮罩輸出）。
 pub struct TelemetryHub<P: TelemetryProvider> {
     provider: P,
     ref_counts: HashMap<TelemetryChannel, usize>,
+    min_intervals_ms: HashMap<TelemetryChannel, u64>,
+    last_sampled_ms: HashMap<TelemetryChannel, u64>,
     suspended: bool,
-    latest: TelemetrySnapshot,
+    latest: MaskedTelemetryBatch,
 }
 
 impl<P: TelemetryProvider> TelemetryHub<P> {
@@ -73,9 +119,16 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
         Self {
             provider,
             ref_counts: HashMap::new(),
+            min_intervals_ms: HashMap::new(),
+            last_sampled_ms: HashMap::new(),
             suspended: false,
-            latest: TelemetrySnapshot::default(),
+            latest: MaskedTelemetryBatch::default(),
         }
+    }
+
+    /// 自訂特定頻道的最小採集間隔 (ms)。
+    pub fn set_channel_min_interval_ms(&mut self, channel: TelemetryChannel, interval_ms: u64) {
+        self.min_intervals_ms.insert(channel, interval_ms);
     }
 
     /// 增加指定頻道的訂閱計數。
@@ -83,11 +136,21 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
         *self.ref_counts.entry(channel).or_insert(0) += 1;
     }
 
+    /// 依小工具 Manifest 批次訂閱所有已宣告的遙測頻道。
+    pub fn subscribe_manifest(&mut self, manifest: &WidgetManifest) {
+        for perm in &manifest.permissions.telemetry {
+            if let Some(channel) = TelemetryChannel::from_permission_name(perm) {
+                self.subscribe(channel);
+            }
+        }
+    }
+
     /// 減少指定頻道的訂閱計數（歸零後即停止該頻道採集）。
     pub fn unsubscribe(&mut self, channel: TelemetryChannel) {
         if let Some(count) = self.ref_counts.get_mut(&channel) {
             if *count <= 1 {
                 self.ref_counts.remove(&channel);
+                self.last_sampled_ms.remove(&channel);
             } else {
                 *count -= 1;
             }
@@ -105,39 +168,98 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
         self.suspended = suspended;
     }
 
-    /// 執行單次按需採集，並回傳最新共享快照參考。
-    pub fn tick(&mut self, timestamp_ms: u64) -> &TelemetrySnapshot {
+    fn channel_due(&self, channel: TelemetryChannel, now_ms: u64) -> bool {
+        if !self.is_active(channel) {
+            return false;
+        }
+        let min_interval = self
+            .min_intervals_ms
+            .get(&channel)
+            .copied()
+            .unwrap_or_else(|| channel.default_min_interval_ms());
+        match self.last_sampled_ms.get(&channel) {
+            None => true,
+            Some(&prev) => now_ms.saturating_sub(prev) >= min_interval,
+        }
+    }
+
+    /// 執行單次按需採集（遵守各頻道獨立最小採集間隔），並回傳最新共享分段批次。
+    pub fn tick(&mut self, timestamp_ms: u64) -> &MaskedTelemetryBatch {
         if self.suspended || self.ref_counts.is_empty() {
             return &self.latest;
         }
 
         self.latest.timestamp_ms = timestamp_ms;
 
-        if self.is_active(TelemetryChannel::CpuUtility) {
+        if self.channel_due(TelemetryChannel::CpuUtility, timestamp_ms) {
             self.provider.sample_cpu(&mut self.latest);
+            self.last_sampled_ms
+                .insert(TelemetryChannel::CpuUtility, timestamp_ms);
         }
-        if self.is_active(TelemetryChannel::MemorySummary) {
+        if self.channel_due(TelemetryChannel::MemorySummary, timestamp_ms) {
             self.provider.sample_memory(&mut self.latest);
+            self.last_sampled_ms
+                .insert(TelemetryChannel::MemorySummary, timestamp_ms);
         }
-        if self.is_active(TelemetryChannel::NetworkThroughput) {
+        if self.channel_due(TelemetryChannel::NetworkThroughput, timestamp_ms) {
             self.provider.sample_network(&mut self.latest);
+            self.last_sampled_ms
+                .insert(TelemetryChannel::NetworkThroughput, timestamp_ms);
         }
-        if self.is_active(TelemetryChannel::BatteryStatus) {
+        if self.channel_due(TelemetryChannel::BatteryStatus, timestamp_ms) {
             self.provider.sample_battery(&mut self.latest);
+            self.last_sampled_ms
+                .insert(TelemetryChannel::BatteryStatus, timestamp_ms);
+        }
+        if self.channel_due(TelemetryChannel::DiskSpace, timestamp_ms) {
+            self.provider.sample_disk(&mut self.latest);
+            self.last_sampled_ms
+                .insert(TelemetryChannel::DiskSpace, timestamp_ms);
+        }
+        if self.channel_due(TelemetryChannel::AudioVolume, timestamp_ms) {
+            self.provider.sample_audio(&mut self.latest);
+            self.last_sampled_ms
+                .insert(TelemetryChannel::AudioVolume, timestamp_ms);
+        }
+        if self.channel_due(TelemetryChannel::SystemUptime, timestamp_ms) {
+            self.provider.sample_system(&mut self.latest);
+            self.last_sampled_ms
+                .insert(TelemetryChannel::SystemUptime, timestamp_ms);
+        }
+        if self.channel_due(TelemetryChannel::WirelessDevices, timestamp_ms) {
+            self.provider.sample_wireless_devices(&mut self.latest);
+            self.last_sampled_ms
+                .insert(TelemetryChannel::WirelessDevices, timestamp_ms);
+        }
+        if self.channel_due(TelemetryChannel::GpuEngine, timestamp_ms) {
+            self.provider.sample_gpu(&mut self.latest);
+            self.last_sampled_ms
+                .insert(TelemetryChannel::GpuEngine, timestamp_ms);
         }
 
         &self.latest
     }
 
-    /// 取得最近一次採集之快照。
+    /// 取得最近一次採集之原始完整快照。
     #[must_use]
-    pub const fn latest(&self) -> &TelemetrySnapshot {
+    pub const fn latest(&self) -> &MaskedTelemetryBatch {
         &self.latest
+    }
+
+    /// 取得依指定小工具 `manifest.toml` 權限遮罩後的專屬安全快照。
+    #[must_use]
+    pub fn latest_masked_for(&self, manifest: &WidgetManifest) -> MaskedTelemetryBatch {
+        self.latest.mask_for_manifest(manifest)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use deskkit_common::{
+        AudioSnapshot, BatterySnapshot, CpuSnapshot, DiskSnapshot, DiskVolumeSnapshot,
+        MemorySnapshot, NetworkSnapshot, SystemSnapshot, WirelessDeviceBattery, WirelessDeviceKind,
+    };
+
     use super::*;
 
     #[derive(Default)]
@@ -146,59 +268,189 @@ mod tests {
         mem: usize,
         net: usize,
         bat: usize,
+        disk: usize,
+        audio: usize,
+        system: usize,
+        wireless: usize,
     }
 
     impl TelemetryProvider for CountingMockProvider {
-        fn sample_cpu(&mut self, snapshot: &mut TelemetrySnapshot) {
+        fn sample_cpu(&mut self, batch: &mut MaskedTelemetryBatch) {
             self.cpu += 1;
-            snapshot.cpu_utility_pct = 23.5;
+            batch.cpu = Some(CpuSnapshot {
+                total_utility_pct: 23.5,
+                frequency_mhz: 3600,
+                logical_cores: 16,
+            });
         }
 
-        fn sample_memory(&mut self, snapshot: &mut TelemetrySnapshot) {
+        fn sample_memory(&mut self, batch: &mut MaskedTelemetryBatch) {
             self.mem += 1;
-            snapshot.mem_used_pct = 51.0;
+            batch.memory = Some(MemorySnapshot {
+                used_bytes: 8_000,
+                total_bytes: 16_000,
+                available_bytes: 8_000,
+                used_pct: 50.0,
+            });
         }
 
-        fn sample_network(&mut self, snapshot: &mut TelemetrySnapshot) {
+        fn sample_network(&mut self, batch: &mut MaskedTelemetryBatch) {
             self.net += 1;
-            snapshot.net_rx_bytes_per_sec = 1_048_576;
+            batch.network = Some(NetworkSnapshot {
+                interface_name: "Ethernet".to_string(),
+                is_connected: true,
+                rx_bytes_per_sec: 1_048_576,
+                tx_bytes_per_sec: 65_536,
+                ..NetworkSnapshot::default()
+            });
         }
 
-        fn sample_battery(&mut self, snapshot: &mut TelemetrySnapshot) {
+        fn sample_battery(&mut self, batch: &mut MaskedTelemetryBatch) {
             self.bat += 1;
-            snapshot.battery_pct = Some(88);
+            batch.battery = Some(BatterySnapshot {
+                percent: Some(88),
+                ac_powered: true,
+                battery_saver: false,
+                remaining_secs: None,
+                ..BatterySnapshot::default()
+            });
+        }
+
+        fn sample_disk(&mut self, batch: &mut MaskedTelemetryBatch) {
+            self.disk += 1;
+            batch.disk = Some(DiskSnapshot {
+                volumes: vec![DiskVolumeSnapshot {
+                    mount: "C:\\".to_string(),
+                    used_bytes: 256_000_000_000,
+                    total_bytes: 512_000_000_000,
+                    free_bytes: 256_000_000_000,
+                    used_pct: 50.0,
+                }],
+            });
+        }
+
+        fn sample_audio(&mut self, batch: &mut MaskedTelemetryBatch) {
+            self.audio += 1;
+            batch.audio = Some(AudioSnapshot {
+                volume_pct: 60,
+                muted: false,
+            });
+        }
+
+        fn sample_system(&mut self, batch: &mut MaskedTelemetryBatch) {
+            self.system += 1;
+            batch.system = Some(SystemSnapshot { uptime_secs: 7200 });
+        }
+
+        fn sample_wireless_devices(&mut self, batch: &mut MaskedTelemetryBatch) {
+            self.wireless += 1;
+            batch.wireless_devices = Some(vec![WirelessDeviceBattery {
+                name: "MX Master 3S".to_string(),
+                kind: WirelessDeviceKind::Mouse,
+                percent: 76,
+                charging: false,
+                protocol: "Bluetooth".to_string(),
+            }]);
         }
     }
 
     #[test]
-    fn only_polls_subscribed_channels_once_and_respects_suspend() {
+    fn only_polls_subscribed_channels_once_respects_intervals_and_masks() {
         let mut hub = TelemetryHub::new(CountingMockProvider::default());
 
         // 無訂閱時應為 0 次採集
-        hub.tick(1000);
+        hub.tick(1_000);
         assert_eq!(hub.provider.cpu, 0);
         assert_eq!(hub.provider.net, 0);
 
-        // 兩個小工具同時訂閱 CPU：tick 一次只採集一次
+        // 兩個小工具同時訂閱 CPU + 一個訂閱電池
         hub.subscribe(TelemetryChannel::CpuUtility);
         hub.subscribe(TelemetryChannel::CpuUtility);
-        let snap = hub.tick(2000);
-        assert!((snap.cpu_utility_pct - 23.5).abs() < f32::EPSILON);
+        hub.subscribe(TelemetryChannel::BatteryStatus);
+
+        let snap = hub.tick(2_000);
+        assert!((snap.cpu.as_ref().expect("cpu").total_utility_pct - 23.5).abs() < f32::EPSILON);
         assert_eq!(hub.provider.cpu, 1);
+        assert_eq!(hub.provider.bat, 1);
         assert_eq!(hub.provider.mem, 0);
+
+        // 1 秒後再次 tick：CPU (950ms) 應該採集，但電池 (10000ms) 不應重複採集
+        hub.tick(3_000);
+        assert_eq!(hub.provider.cpu, 2);
+        assert_eq!(hub.provider.bat, 1);
+
+        // 驗證權限遮罩：僅授權 cpu.utility 的小工具看不到電池快照
+        let cpu_only = WidgetManifest::from_toml_str(
+            r#"
+[widget]
+id = "com.deskkit.cpu-only"
+name = "CPU"
+version = "0.1.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2"]
+default_size = "small_2x2"
+[permissions]
+telemetry = ["cpu.utility"]
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 1000
+"#,
+        )
+        .expect("manifest");
+        let masked = hub.latest_masked_for(&cpu_only);
+        assert!(masked.cpu.is_some());
+        assert!(masked.battery.is_none());
 
         // 進入全螢幕遊戲休眠：停止採集
         hub.set_suspended(true);
-        hub.tick(3000);
-        assert_eq!(hub.provider.cpu, 1);
+        hub.tick(20_000);
+        assert_eq!(hub.provider.cpu, 2);
+        assert_eq!(hub.provider.bat, 1);
 
-        // 退訂一次仍有一名訂閱者；退訂兩次歸零後停止採集
+        // 退訂歸零後停止採集
         hub.set_suspended(false);
         hub.unsubscribe(TelemetryChannel::CpuUtility);
         assert!(hub.is_active(TelemetryChannel::CpuUtility));
         hub.unsubscribe(TelemetryChannel::CpuUtility);
         assert!(!hub.is_active(TelemetryChannel::CpuUtility));
-        hub.tick(4000);
-        assert_eq!(hub.provider.cpu, 1);
+        hub.tick(30_000);
+        assert_eq!(hub.provider.cpu, 2);
+    }
+
+    #[test]
+    fn wireless_devices_channel_respects_60s_interval_and_masking() {
+        let mut hub = TelemetryHub::new(CountingMockProvider::default());
+        hub.subscribe(TelemetryChannel::WirelessDevices);
+
+        hub.tick(1_000);
+        assert_eq!(hub.provider.wireless, 1);
+
+        // 30 秒後尚未達 60s 最小間隔，不應重複採集
+        hub.tick(31_000);
+        assert_eq!(hub.provider.wireless, 1);
+
+        // 滿 60 秒後再次採集
+        hub.tick(61_000);
+        assert_eq!(hub.provider.wireless, 2);
+
+        let permitted = WidgetManifest::from_toml_str(
+            r#"
+[widget]
+id = "com.deskkit.battery"
+name = "電池"
+version = "0.1.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2"]
+default_size = "small_2x2"
+[permissions]
+telemetry = ["power.wireless_devices"]
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 10000
+"#,
+        )
+        .expect("manifest");
+        let masked = hub.latest_masked_for(&permitted);
+        assert_eq!(masked.wireless_devices.as_ref().map(Vec::len), Some(1));
     }
 }

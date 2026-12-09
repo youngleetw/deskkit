@@ -28,7 +28,7 @@ Invoke-Checked "[3/4] 執行單元與整合測試 (cargo test)..." {
 }
 
 Invoke-Checked "[4/4] 檢查 SDK crate 之 WASM 目標相容性..." {
-    cargo check -p deskkit-common -p deskkit-sdk -p widget-system-usage -p widget-network-status --target wasm32-unknown-unknown
+    cargo check -p deskkit-common -p deskkit-sdk -p widget-system-usage -p widget-network-status -p widget-clock -p widget-storage -p widget-battery -p widget-pomodoro -p widget-notes -p widget-quick-actions --target wasm32-unknown-unknown
 }
 
 Write-Host "=== 全部檢查通過 (PASS) ===" -ForegroundColor Green

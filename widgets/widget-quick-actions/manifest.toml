@@ -1,0 +1,52 @@
+[widget]
+id = "com.deskkit.quick-actions"
+name = "音量與混音器"
+version = "0.2.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2", "medium_4x2", "large_4x4"]
+default_size = "medium_4x2"
+description = "Apple 控制中心風格主音量與多輸出設備混音器，支援切換輸出裝置與個別裝置音量微調"
+author = "DeskKit Official"
+accent_color = "#BF5AF2"
+
+[permissions]
+telemetry = ["audio.volume", "system.uptime"]
+network_http = []
+filesystem = "none"
+open_uri = true
+
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 2000
+
+[[config]]
+key = "volume_step"
+label = "每次音量微調步進 (%)"
+description = "點擊 + / - 按鈕時增減的音量百分比（建議 5% 或 10%）"
+type = "number"
+default = "5"
+min = 2
+max = 20
+step = 1
+
+[[config]]
+key = "switch_windows_default"
+label = "切換裝置時同步設為系統預設輸出"
+description = "點擊卡片上的輸出裝置膠囊切換時，自動同步切換 Windows 預設播放裝置"
+type = "bool"
+default = "true"
+
+[[actions]]
+id = "refresh_devices"
+label = "重新掃描音訊輸出裝置"
+description = "即時更新目前連線的喇叭、耳機、HDMI 螢幕與藍牙音訊端點清單"
+
+[[actions]]
+id = "open_taskmgr"
+label = "開啟工作管理員"
+description = "立即啟動 Windows 工作管理員"
+
+[[actions]]
+id = "lock_pc"
+label = "立即鎖定電腦"
+description = "鎖定目前 Windows 工作階段"
