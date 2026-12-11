@@ -292,6 +292,16 @@ pub enum PackageError {
         /// 安裝時實際的 SHA-256
         actual: String,
     },
+    /// 目的資料夾已有另一個 ID 的套件（資料夾名稱與其 Manifest 宣告的 ID 不同）
+    #[error(
+        "the install folder for '{id}' already holds a different package ('{existing}'); installation cancelled so that package is not replaced — remove it first"
+    )]
+    DestinationOwnedByOther {
+        /// 候選套件 ID
+        id: String,
+        /// 既有資料夾內 Manifest 宣告的 ID
+        existing: String,
+    },
     /// 呼叫端提供的預期指紋格式錯誤
     #[error("invalid expected digest: {0}")]
     InvalidDigest(String),
@@ -533,13 +543,32 @@ pub fn recover_interrupted_installs(user_packages_root: &Path) -> io::Result<Vec
     Ok(actions)
 }
 
-/// 是否為可直接當成資料夾名稱的小工具 ID（不含路徑分隔、不是 `.`／`..`）。
+/// 是否為可直接當成資料夾名稱的小工具 ID：與 Manifest 驗證同一套規則（見 [`crate::widget_id`]），
+/// 因此不含路徑分隔、不會被 Win32 去尾點後變成另一個 ID 的資料夾、也不是裝置名。
 fn is_plain_widget_dir_name(id: &str) -> bool {
-    !id.is_empty()
-        && !id.starts_with('.')
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    crate::widget_id::is_valid_widget_id(id)
+}
+
+/// 目的資料夾若已有套件，讀出其 Manifest 宣告的 ID（只取 `widget.id`，不做完整驗證，
+/// 因此即使舊套件已不符合目前規則也讀得到）。資料夾或 Manifest 不存在、無法解析時回傳 `None`。
+fn existing_package_id(dest_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(dest_dir.join(PACKAGE_MANIFEST_FILE)).ok()?;
+    let value: toml::Value = toml::from_str(&raw).ok()?;
+    value.get("widget")?.get("id")?.as_str().map(str::to_string)
+}
+
+/// 目的資料夾裡既有套件的 ID 必須與候選 ID 完全相同，才允許換版。
+///
+/// 正常情況下資料夾名稱就是 ID；若兩者不同（例如舊版宿主允許的尾點別名 `com.victim.x.` 被 Win32
+/// 寫進了 `com.victim.x`），代表這個資料夾屬於另一個套件，一律拒絕而不是把對方換掉。
+fn check_destination_owner(dest_dir: &Path, widget_id: &str) -> Result<(), PackageError> {
+    match existing_package_id(dest_dir) {
+        Some(existing) if existing != widget_id => Err(PackageError::DestinationOwnedByOther {
+            id: widget_id.to_string(),
+            existing,
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// 載入並驗證待安裝的散佈格式套件（`manifest.toml` + `widget.wasm`），並檢查與目前宿主的相容性。
@@ -638,6 +667,7 @@ pub fn install_or_upgrade_package(
     let widget_id = candidate.manifest.widget.id.clone();
     let new_version = candidate.manifest.widget.version.clone();
     let dest_dir = user_packages_root.join(&widget_id);
+    check_destination_owner(&dest_dir, &widget_id)?;
     check_downgrade(&dest_dir, &widget_id, &new_version, force_downgrade)?;
 
     // 在本機從 widget.wasm 編譯出 widget.cwasm（來源資料夾的 .cwasm 一律不使用）。
@@ -651,7 +681,8 @@ pub fn install_or_upgrade_package(
         INSTALL_LOCK_TIMEOUT,
         INSTALL_LOCK_STALE_AFTER,
     )?;
-    // 取得鎖後再檢查一次：等待期間另一個安裝可能已換上更新的版本
+    // 取得鎖後再檢查一次：等待期間另一個安裝可能已換上更新的版本（或另一個套件）
+    check_destination_owner(&dest_dir, &widget_id)?;
     let previous_version = check_downgrade(&dest_dir, &widget_id, &new_version, force_downgrade)?;
 
     let staging_dir = user_packages_root.join(format!(".{widget_id}{STAGING_SUFFIX}"));
@@ -765,11 +796,7 @@ fn stage_compiled_package(
 /// # Errors
 /// 檔案系統移除失敗時回傳 [`PackageError::Io`]。
 pub fn uninstall_package(widget_id: &str, user_packages_root: &Path) -> Result<bool, PackageError> {
-    if widget_id.is_empty()
-        || widget_id.contains('/')
-        || widget_id.contains('\\')
-        || widget_id.contains("..")
-    {
+    if !is_plain_widget_dir_name(widget_id) {
         return Err(PackageError::Incomplete(format!(
             "invalid widget id for uninstall: '{widget_id}'"
         )));
@@ -919,57 +946,10 @@ pub fn default_widget_configs_dir() -> PathBuf {
     PathBuf::from("configs")
 }
 
-/// 單一小工具獨立設定檔結構（序列化為 `<configs_dir>/<widget-id>.toml`）。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PersistedWidgetConfigFile {
-    #[serde(default)]
-    values: BTreeMap<String, String>,
-}
-
-/// 讀取指定小工具的獨立設定檔，並自動補齊 `manifest.config` 中新增的預設鍵值（確保升級後向後相容）。
-#[must_use]
-pub fn load_widget_config(
-    configs_root: &Path,
-    manifest: &WidgetManifest,
-) -> BTreeMap<String, String> {
-    let mut merged = manifest.default_config_map();
-    let path = configs_root.join(format!("{}.toml", manifest.widget.id));
-    if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(parsed) = toml::from_str::<PersistedWidgetConfigFile>(&raw) {
-            for (k, v) in parsed.values {
-                merged.insert(k, v);
-            }
-        }
-    }
-    merged
-}
-
-/// 以原子寫入儲存單一小工具的獨立設定檔 `<configs_dir>/<widget-id>.toml`：先寫同目錄 `.tmp`，
-/// 再以 `rename` 直接覆蓋（Windows 上為 `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`），
-/// 任何時刻磁碟上都是完整的舊檔或完整的新檔，不會先刪舊檔而留下空窗。
-///
-/// # Errors
-/// 序列化或檔案系統寫入失敗時回傳 [`PackageError`]。
-pub fn save_widget_config(
-    configs_root: &Path,
-    widget_id: &str,
-    values: &BTreeMap<String, String>,
-) -> Result<(), PackageError> {
-    fs::create_dir_all(configs_root)?;
-    let path = configs_root.join(format!("{widget_id}.toml"));
-    let tmp = configs_root.join(format!("{widget_id}.toml.tmp"));
-    let payload = PersistedWidgetConfigFile {
-        values: values.clone(),
-    };
-    let serialized = toml::to_string_pretty(&payload)
-        .map_err(|e| PackageError::Incomplete(format!("serialize widget config: {e}")))?;
-    fs::write(&tmp, serialized)?;
-    if let Err(err) = fs::rename(&tmp, &path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(PackageError::Io(err));
-    }
-    Ok(())
-}
+pub use crate::widget_config::{
+    ConfigLoadOutcome, LoadedWidgetConfig, connection_settings, load_widget_config,
+    load_widget_config_state, save_user_edited_widget_config, save_widget_config,
+};
 
 /// 將單一小工具的設定鍵值對序列化為傳給 `on_init` / `on_config_changed` 的純文字 `key=value` 格式。
 #[must_use]
@@ -1711,6 +1691,83 @@ default = "true"
             ),
             Err(PackageError::InvalidDigest(_))
         ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn aliased_ids_cannot_replace_another_installed_package() {
+        let root = std::env::temp_dir().join("deskkit_pkg_alias_test");
+        let _ = fs::remove_dir_all(&root);
+        let user_root = root.join("installed");
+        let trust = root.join("trusted-packages.sha256");
+        let victim_src = root.join("victim");
+        write_sample_package(&victim_src, "com.example.victim", "1.0.0");
+        install_or_upgrade_package(
+            &victim_src,
+            &user_root,
+            &trust,
+            false,
+            &no_digests(),
+            &fake_precompile,
+        )
+        .expect("install victim");
+        let victim_dir = user_root.join("com.example.victim");
+        let victim_manifest =
+            fs::read_to_string(victim_dir.join(PACKAGE_MANIFEST_FILE)).expect("victim manifest");
+
+        // 尾點、前導點、連續點：Manifest 驗證就拒絕，絕不會寫進受害者的資料夾
+        for alias in [
+            "com.example.victim.",
+            ".com.example.victim",
+            "com..example.victim",
+        ] {
+            let src = root.join("attacker");
+            let _ = fs::remove_dir_all(&src);
+            write_sample_package(&src, alias, "9.0.0");
+            let err = install_or_upgrade_package(
+                &src,
+                &user_root,
+                &trust,
+                true,
+                &no_digests(),
+                &fake_precompile,
+            )
+            .expect_err(alias);
+            assert!(matches!(err, PackageError::Manifest(_)), "{alias}: {err}");
+        }
+        assert_eq!(
+            fs::read_to_string(victim_dir.join(PACKAGE_MANIFEST_FILE)).expect("still there"),
+            victim_manifest
+        );
+
+        // 舊版宿主留下的別名安裝：資料夾名稱與其中 Manifest 的 ID 不同時，不允許換掉它
+        let legacy = user_root.join("com.example.legacy");
+        fs::create_dir_all(&legacy).expect("legacy dir");
+        fs::write(
+            legacy.join(PACKAGE_MANIFEST_FILE),
+            "[widget]\nid = \"com.example.legacy.\"\n",
+        )
+        .expect("legacy manifest");
+        let src = root.join("legacy-src");
+        write_sample_package(&src, "com.example.legacy", "1.0.0");
+        let err = install_or_upgrade_package(
+            &src,
+            &user_root,
+            &trust,
+            true,
+            &no_digests(),
+            &fake_precompile,
+        )
+        .expect_err("owned by another id");
+        assert!(
+            matches!(err, PackageError::DestinationOwnedByOther { ref existing, .. } if existing == "com.example.legacy."),
+            "{err}"
+        );
+        assert!(legacy.join(PACKAGE_MANIFEST_FILE).is_file());
+
+        // 移除與復原也套用同一套規則
+        assert!(uninstall_package("com.example.victim.", &user_root).is_err());
+        assert!(stage_package_removal("con.example", &user_root).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }

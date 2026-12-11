@@ -28,15 +28,16 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, FindWindowW, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
-    GetWindowThreadProcessId, HICON, ICONINFO, IDI_APPLICATION, LoadIconW, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, RegisterClassExW, RegisterWindowMessageW,
-    SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST, SetForegroundWindow, SetWindowLongPtrW,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP,
-    WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    DestroyMenu, DestroyWindow, EndMenu, FindWindowW, GWLP_USERDATA, GetCursorPos,
+    GetWindowLongPtrW, GetWindowThreadProcessId, HICON, ICONINFO, IDI_APPLICATION, LoadIconW,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PBT_APMPOWERSTATUSCHANGE,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, RegisterClassExW,
+    RegisterWindowMessageW, SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST, SetForegroundWindow,
+    SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, WM_APP, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK,
+    WTS_SESSION_UNLOCK,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -157,6 +158,15 @@ pub const fn exit_signal_response(signal: ExitSignal) -> (Option<TrayCommand>, i
         ExitSignal::SessionEnded | ExitSignal::QuitRequested => (Some(TrayCommand::Quit), 0),
         ExitSignal::SessionEndCanceled => (None, 0),
     }
+}
+
+/// 這個結束訊號是否要先關掉本執行緒開著的選單（系統匣或小工具右鍵選單）。
+///
+/// 選單的模態迴圈開著時主迴圈停住；關掉選單（`EndMenu`）讓控制權回到主迴圈，盡快寫入資料並結束。
+/// 登出被取消時不動使用者的選單。
+#[must_use]
+pub const fn exit_signal_cancels_menus(signal: ExitSignal) -> bool {
+    !matches!(signal, ExitSignal::SessionEndCanceled)
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -320,6 +330,21 @@ impl SystemTrayHost {
                 return Vec::new();
             }
             (*self.state_ptr).queue.borrow_mut().drain(..).collect()
+        }
+    }
+
+    /// 只取出符合條件的指令，其餘留在佇列（順序不變）。管理中心開啟期間用它先處理鎖定、睡眠等
+    /// 系統狀態指令；其他指令等管理中心關閉後由主迴圈照常處理。
+    pub fn drain_matching(&mut self, wanted: impl Fn(&TrayCommand) -> bool) -> Vec<TrayCommand> {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
+        unsafe {
+            if self.state_ptr.is_null() {
+                return Vec::new();
+            }
+            let mut queue = (*self.state_ptr).queue.borrow_mut();
+            let (taken, kept): (Vec<_>, Vec<_>) = queue.drain(..).partition(|c| wanted(c));
+            queue.extend(kept);
+            taken
         }
     }
 
@@ -686,6 +711,10 @@ unsafe extern "system" fn tray_wnd_proc(
                 if let Some(command) = command {
                     state.queue.borrow_mut().push_back(command);
                 }
+                if exit_signal_cancels_menus(signal) {
+                    // 沒有開著的選單時 EndMenu 什麼都不做（回傳錯誤，忽略即可）
+                    let _ = EndMenu();
+                }
                 return LRESULT(result);
             }
             if msg == WM_HOTKEY {
@@ -861,5 +890,13 @@ mod tests {
         // 註冊失敗（0）時不把一般訊息誤判成結束
         assert_eq!(classify_exit_message(0, 0, 0), None);
         assert_eq!(classify_exit_message(WM_HOTKEY, 0, quit), None);
+    }
+
+    #[test]
+    fn exit_signals_close_open_menus_except_when_logoff_is_canceled() {
+        assert!(exit_signal_cancels_menus(ExitSignal::QuitRequested));
+        assert!(exit_signal_cancels_menus(ExitSignal::SessionEnding));
+        assert!(exit_signal_cancels_menus(ExitSignal::SessionEnded));
+        assert!(!exit_signal_cancels_menus(ExitSignal::SessionEndCanceled));
     }
 }

@@ -397,7 +397,7 @@ pub struct ManagerCenterResult {
     pub widgets: Vec<ManagerWidgetUpdate>,
     /// 各小工具待執行的專屬動作
     pub triggered_actions: Vec<ManagerActionTrigger>,
-    /// 使用者要求移除的小工具套件 ID 清單（可在數秒內「復原」：獨立安裝者先移到待刪除位置，
+    /// 使用者要求移除的小工具套件 ID 清單（可在 20 秒內「復原」：獨立安裝者先移到待刪除位置，
     /// 逾時才真正刪除並清除其資料；內建者改為隱藏，可隨時還原）
     pub uninstall_widget_ids: Vec<String>,
     /// 是否要求還原所有已移除的內建小工具
@@ -463,8 +463,8 @@ pub enum ManagerHostEvent<'a> {
     ThumbnailsSettled(ManagerThumbnailStats),
 }
 
-/// 移除後可「復原」的時間。
-pub const UNDO_REMOVAL_WINDOW: Duration = Duration::from_secs(8);
+/// 移除後可「復原」的時間（提示列至少顯示這麼久，讓使用者有時間看到並反應）。
+pub const UNDO_REMOVAL_WINDOW: Duration = Duration::from_secs(20);
 
 /// 管理中心外部原生對話框與即時套用回呼（所有修改無需按下套用即刻同步桌面，全由宿主透過標準介面提供）。
 pub struct ManagerHostCallbacks<'a> {
@@ -4209,12 +4209,14 @@ unsafe fn paint_welcome_card(
     ui: &mut ManagerUiState,
     y: f32,
 ) -> Result<f32, RenderError> {
-    const LINES: [&str; 3] = [
+    const LINES: [&str; 4] = [
         "加入小工具：在下方按一下想要的尺寸預覽，就會出現在桌面上。",
         "移動與調整：直接拖移卡片；在卡片上按右鍵可改大小或移除。",
         "再次開啟這個視窗：按一下系統匣（螢幕右下角）的 DeskKit 圖示。",
+        "天氣（Open-Meteo）、股價等小工具會連網；按「知道了」後才開始連線。",
     ];
-    let card_h = 16.0 + 22.0 + 20.0 * 3.0 + 14.0;
+    #[allow(clippy::cast_precision_loss)]
+    let card_h = 16.0 + 22.0 + 20.0 * LINES.len() as f32 + 14.0;
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
         page.card(y, card_h)?;

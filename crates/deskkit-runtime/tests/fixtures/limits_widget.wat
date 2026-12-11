@@ -54,8 +54,38 @@
         (then unreachable))
       (i32.const 1))
     (func (export "on-action") (param i32 i32 i32 i32 i32) (result i32) (i32.const 0))
-    ;; list<ui-node>：位址 32 起為 (ptr = 0, len = 0)
+    ;; list<ui-node>：位址 32 起為 (ptr, len)。依 frame-context 的 timestamp-ms（第 7 個參數）：
+    ;;   2      => 600 個全零節點（全零的 ui-node 是合法的 vstack）：超過節點數上限
+    ;;   3      => 成長到 8 MiB 並宣稱回傳 100000 個節點：超過 hostcall fuel，宿主配置前就中止
+    ;;   >= 100 => 成長到 8 MiB，對整段記憶體 memory.fill (timestamp - 100) 次後回傳空清單
+    ;;             （模擬很慢的呼叫；測試時把 fuel 放到無上限，只留牆鐘期限與慢呼叫預算）
+    ;;   其他   => 空清單
     (func (export "on-render") (param i32 f32 f32 f32 i32 i32 i64) (result i32)
+      (local $n i64)
+      (if (i64.eq (local.get 6) (i64.const 2))
+        (then
+          (i32.store (i32.const 32) (i32.const 4096))
+          (i32.store (i32.const 36) (i32.const 600))
+          (return (i32.const 32))))
+      (if (i64.eq (local.get 6) (i64.const 3))
+        (then
+          (drop (memory.grow (i32.sub (i32.const 128) (memory.size))))
+          (i32.store (i32.const 32) (i32.const 4096))
+          (i32.store (i32.const 36) (i32.const 100000))
+          (return (i32.const 32))))
+      (if (i64.ge_u (local.get 6) (i64.const 100))
+        (then
+          (drop (memory.grow (i32.sub (i32.const 128) (memory.size))))
+          (local.set $n (i64.sub (local.get 6) (i64.const 100)))
+          (block $done
+            (loop $fill
+              (br_if $done (i64.eqz (local.get $n)))
+              (memory.fill
+                (i32.const 65536)
+                (i32.const 0)
+                (i32.sub (i32.mul (memory.size) (i32.const 65536)) (i32.const 65536)))
+              (local.set $n (i64.sub (local.get $n) (i64.const 1)))
+              (br $fill)))))
       (i32.store (i32.const 32) (i32.const 0))
       (i32.store (i32.const 36) (i32.const 0))
       (i32.const 32))

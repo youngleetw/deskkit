@@ -39,23 +39,20 @@ pub fn default_widget_data_root() -> PathBuf {
 
 /// 驗證並正規化小工具 ID 作為單一安全資料夾名稱。
 ///
+/// 規則與 Manifest 的 `widget.id` 驗證相同（[`deskkit_common::widget_id`]）：每段以英數字開頭結尾，
+/// 因此 Win32 去掉尾點後不會落到另一個小工具的資料夾，也不會是裝置名。
+///
 /// # Errors
-/// ID 為空或包含路徑分隔字元、穿越符號時回傳錯誤訊息。
+/// ID 不符合 [`deskkit_common::widget_id::check_widget_id`] 時回傳錯誤訊息。
 pub fn sanitize_widget_dir_name(widget_id: &str) -> Result<String, String> {
-    let trimmed = widget_id.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
-        || trimmed
-            .bytes()
-            .any(|b| !(b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_'))
-    {
-        return Err(format!(
-            "unsafe widget id for storage isolation: '{widget_id}'"
-        ));
-    }
-    Ok(trimmed.to_string())
+    deskkit_common::widget_id::check_widget_id(widget_id)
+        .map(|()| widget_id.to_string())
+        .map_err(|reason| {
+            format!(
+                "unsafe widget id for storage isolation: '{widget_id}' ({})",
+                reason.describe()
+            )
+        })
 }
 
 /// 隔離 KV 兩次寫入磁碟之間的最小間隔：小工具在 UI 執行緒上頻繁 `kv-set` 時，

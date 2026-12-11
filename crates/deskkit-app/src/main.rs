@@ -12,10 +12,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod background;
+mod callback_timing;
 mod diagnostics;
+mod first_run_network;
+mod host_lifecycle;
 mod logging;
 mod policy;
 mod removal;
+mod save_status;
 mod thumbnails;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,8 +39,8 @@ use deskkit_common::package::install_or_upgrade_package;
 use deskkit_common::package::{
     ExpectedSourceDigests, InstalledWidgetPackage, PackageRegistry, PackageSource,
     WidgetPackageSource, check_installable, default_user_packages_dir, default_widget_configs_dir,
-    load_package_source_dir, load_widget_config, save_widget_config, serialize_config_kv,
-    stage_package_removal,
+    load_package_source_dir, load_widget_config, save_user_edited_widget_config,
+    save_widget_config, serialize_config_kv, stage_package_removal,
 };
 use deskkit_common::trust::{TrustedArtifacts, default_local_trust_path, sha256_hex};
 use deskkit_common::{
@@ -231,11 +235,17 @@ const UNPLACED_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// 小工具最多可把下一次喚醒延後多久：設定、時區或系統時間改變後，最慢這麼久就會重新對時。
 const MAX_WAKEUP_DEFER_MS: u64 = 60_000;
 
-/// 由小工具的預約決定下一次喚醒時間：未預約（或預約已過）時為下一個整秒。
+/// 兩次喚醒之間至少間隔這麼久：小工具每次都預約「現在 + 1 ms」也不會在 UI 執行緒上每秒被呼叫上千次。
+const MIN_WAKEUP_GAP_MS: u64 = 100;
+
+/// 由小工具的預約決定下一次喚醒時間：未預約（或預約已過）時為下一個整秒；
+/// 預約時間夾在 [`MIN_WAKEUP_GAP_MS`] 到 [`MAX_WAKEUP_DEFER_MS`] 之間。
 fn next_wakeup_due(now_ms: u64, requested_ms: Option<u64>) -> u64 {
     let next_second = (now_ms / 1_000 + 1) * 1_000;
     match requested_ms {
-        Some(at) if at > now_ms => at.min(now_ms + MAX_WAKEUP_DEFER_MS),
+        Some(at) if at > now_ms => {
+            at.clamp(now_ms + MIN_WAKEUP_GAP_MS, now_ms + MAX_WAKEUP_DEFER_MS)
+        }
         _ => next_second,
     }
 }
@@ -1426,7 +1436,20 @@ fn load_package_sandbox(
     // 使用者安裝目錄內的套件不得使用官方保留的 `com.deskkit.` ID（探索時已排除，這裡再擋一次）
     pkg.check_source_allowed()
         .with_context(|| format!("無法載入獨立小工具套件 {}", pkg.id()))?;
-    let config_values = load_widget_config(configs_dir, &pkg.manifest);
+    let loaded =
+        deskkit_common::widget_config::load_widget_config_state(configs_dir, &pkg.manifest);
+    match loaded.outcome {
+        deskkit_common::widget_config::ConfigLoadOutcome::RestoredFromBackup => tracing::warn!(
+            widget_id = pkg.id(),
+            "小工具設定檔損毀或被截斷，已由備份還原（損毀檔另存為 .corrupt-*）"
+        ),
+        deskkit_common::widget_config::ConfigLoadOutcome::ResetAfterCorruption => tracing::warn!(
+            widget_id = pkg.id(),
+            "小工具設定檔損毀且沒有可用的備份，已改用預設值（損毀檔另存為 .corrupt-*）"
+        ),
+        _ => {}
+    }
+    let config_values = loaded.values;
     let init_kv = serialize_config_kv(&config_values);
     let cwasm_path = pkg.cwasm_path.clone();
     let mut sandbox = wasm_host
@@ -1675,6 +1698,12 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     let mut worker = spawn_telemetry_worker_for_widgets(&widgets);
     let (weather_tx, weather_rx) = mpsc::channel::<LiveUpdate>();
     let mut last_telemetry_ts: u64 = 0;
+    // 只在這次啟動會自動開啟管理中心（顯示歡迎說明）時保留；關閉歡迎說明或管理中心即放行
+    if persisted.welcome_pending
+        && (opts.open_manager || (is_first_run && opts.duration_secs.is_none() && !opts.benchmark))
+    {
+        first_run_network::hold();
+    }
 
     // 啟動時立即執行首幀 wakeup 產生之非同步天氣同步等宿主動作
     for w in &mut widgets {
@@ -1934,6 +1963,25 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         let _ = w.window.take_context_menu_request();
                                         w.sandbox.flush_storage_if_due();
                                     }
+                                    // 鎖定、睡眠等系統狀態指令每個影格都處理（與主迴圈共用），
+                                    // 其餘指令留在佇列等管理中心關閉
+                                    let lifecycle = tray.as_mut().map_or_else(Vec::new, |t| {
+                                        t.drain_matching(|c| {
+                                            host_lifecycle::is_lifecycle_command(*c)
+                                        })
+                                    });
+                                    for cmd in lifecycle {
+                                        host_lifecycle::apply_lifecycle_command(
+                                            cmd,
+                                            &mut host_lifecycle::LifecycleTargets {
+                                                widgets: &mut widgets,
+                                                worker: &mut worker,
+                                                hidden_all,
+                                                session_locked: &mut session_locked,
+                                                power_suspended: &mut power_suspended,
+                                            },
+                                        );
+                                    }
                                     if hidden_all || session_locked || power_suspended {
                                         return false;
                                     }
@@ -2012,7 +2060,15 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 }
                                 ManagerHostEvent::DismissWelcome => {
                                     persisted.welcome_pending = false;
-                                    let _ = save_layout_atomic(&layout_path, &persisted);
+                                    save_status::check_layout(save_layout_atomic(
+                                        &layout_path,
+                                        &persisted,
+                                    ));
+                                    release_first_run_network(
+                                        &mut widgets,
+                                        &configs_dir,
+                                        &weather_tx,
+                                    );
                                     false
                                 }
                                 ManagerHostEvent::ExitPending(pending) => {
@@ -2127,12 +2183,19 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 }
                                 ManagerHostEvent::PollTask(status) => {
                                     let Some(done) = poll_host_task(&mut host_task) else {
-                                        *status = host_task.as_ref().map_or(
-                                            ManagerTaskStatus::Idle,
-                                            |task| {
+                                        *status = match host_task.as_ref() {
+                                            Some(task) => {
                                                 ManagerTaskStatus::Running(task.label().to_string())
-                                            },
-                                        );
+                                            }
+                                            // 沒有背景工作時，順便提示一次儲存失敗
+                                            None => save_status::take_notice().map_or(
+                                                ManagerTaskStatus::Idle,
+                                                |notice| ManagerTaskStatus::Finished {
+                                                    message: notice.to_string(),
+                                                    packages_changed: false,
+                                                },
+                                            ),
+                                        };
                                         return false;
                                     };
                                     let ctx = SpawnContext {
@@ -2229,7 +2292,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                                 tracing::info!(
                                                     id = %un_id,
                                                     staged,
-                                                    "已移除小工具套件（可在數秒內復原）"
+                                                    "已移除小工具套件（可在 20 秒內復原）"
                                                 );
                                                 packages_reloaded = true;
                                             }
@@ -2277,10 +2340,20 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         persisted
                                             .widget_sizes
                                             .insert(wu.widget_id.clone(), wu.selected_size);
-                                        let _ = save_widget_config(
-                                            &configs_dir,
+                                        // 與目前生效值不同的鍵記為「使用者輸入過」（連線設定只採用這些）
+                                        let defaults = registry
+                                            .get(&wu.widget_id)
+                                            .map(|p| p.manifest.default_config_map())
+                                            .unwrap_or_default();
+                                        save_status::check_config(
                                             &wu.widget_id,
-                                            &wu.config_values,
+                                            save_user_edited_widget_config(
+                                                &configs_dir,
+                                                &wu.widget_id,
+                                                &defaults,
+                                                &wu.config_values,
+                                            )
+                                            .map(|_| ()),
                                         );
                                     }
 
@@ -2418,6 +2491,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         };
                         let _ =
                             show_manager_center(&gpu, wallpaper.as_ref(), &center_input, callbacks);
+                        // 使用者已看過歡迎說明（關閉管理中心）：保留的連網同步照常送出
+                        release_first_run_network(&mut widgets, &configs_dir, &weather_tx);
                         if let Some(ref mut preview) = drop_preview {
                             preview.hide();
                         }
@@ -2467,20 +2542,20 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             w.window.set_locked(locked);
                         }
                         persisted.locked = locked;
-                        let _ = save_layout_atomic(&layout_path, &persisted);
+                        save_status::check_layout(save_layout_atomic(&layout_path, &persisted));
                     }
                     TrayCommand::SetTheme(next_theme) => {
                         persisted.theme = next_theme;
                         persisted.theme_follows_system = false;
                         active_theme = effective_theme(opts, &persisted);
                         invalidate_all_widgets(&mut widgets);
-                        let _ = save_layout_atomic(&layout_path, &persisted);
+                        save_status::check_layout(save_layout_atomic(&layout_path, &persisted));
                     }
                     TrayCommand::SetThemeAuto => {
                         persisted.theme_follows_system = true;
                         active_theme = effective_theme(opts, &persisted);
                         invalidate_all_widgets(&mut widgets);
-                        let _ = save_layout_atomic(&layout_path, &persisted);
+                        save_status::check_layout(save_layout_atomic(&layout_path, &persisted));
                     }
                     TrayCommand::ResetLayout => {
                         monitors = usable_monitors();
@@ -2566,40 +2641,22 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             invalidate_all_widgets(&mut widgets);
                         }
                     }
-                    TrayCommand::SessionLocked(locked_now) => {
-                        session_locked = locked_now;
-                        worker.set_suspended(hidden_all || session_locked || power_suspended);
-                        for w in &mut widgets {
-                            if locked_now {
-                                w.sandbox.on_suspend();
-                            } else {
-                                w.sandbox.on_resume();
-                            }
-                        }
-                        if !locked_now {
-                            wake_all_widgets(&mut widgets);
-                            worker.trigger_refresh();
-                        }
-                    }
-                    TrayCommand::PowerSuspended => {
-                        power_suspended = true;
-                        worker.set_suspended(true);
-                        for w in &mut widgets {
-                            w.sandbox.on_suspend();
-                        }
-                    }
-                    TrayCommand::PowerResumed => {
-                        power_suspended = false;
-                        // SC-22：系統自睡眠/休眠喚醒後重建背景遙測執行緒與 PDH/網路控制代碼
-                        worker = spawn_telemetry_worker_for_widgets(&widgets);
-                        worker.set_suspended(hidden_all || session_locked);
-                        for w in &mut widgets {
-                            w.sandbox.on_resume();
-                        }
-                        wake_all_widgets(&mut widgets);
-                    }
-                    TrayCommand::PowerStatusChanged | TrayCommand::DevicesChanged => {
-                        worker.trigger_refresh();
+                    TrayCommand::SessionLocked(_)
+                    | TrayCommand::PowerSuspended
+                    | TrayCommand::PowerResumed
+                    | TrayCommand::PowerStatusChanged
+                    | TrayCommand::DevicesChanged => {
+                        // 與管理中心開啟期間的背景影格共用同一個處理
+                        host_lifecycle::apply_lifecycle_command(
+                            cmd,
+                            &mut host_lifecycle::LifecycleTargets {
+                                widgets: &mut widgets,
+                                worker: &mut worker,
+                                hidden_all,
+                                session_locked: &mut session_locked,
+                                power_suspended: &mut power_suspended,
+                            },
+                        );
                     }
                     TrayCommand::Quit => quit_requested = true,
                     TrayCommand::SessionEnding => {
@@ -3581,8 +3638,10 @@ fn dispatch_host_actions(
     weather_tx: Option<&mpsc::Sender<LiveUpdate>>,
 ) -> bool {
     let now_ms = current_unix_ms();
+    // 首次啟動、歡迎說明關閉之前：背景連網同步先保留
+    let actions = first_run_network::filter(widget.id(), actions);
     let mut allowed: Vec<HostActionRequest> = Vec::with_capacity(actions.len());
-    for queued in actions {
+    for queued in &actions {
         let (gate, key) = host_request_gate(&queued.request);
         match widget.action_gate.submit(
             gate,
@@ -3609,6 +3668,24 @@ fn dispatch_host_actions(
         return false;
     }
     execute_host_actions(widget, &allowed, configs_dir, weather_tx)
+}
+
+/// 送出首次啟動時保留的背景連網同步（只對仍在桌面上的小工具）。
+fn release_first_run_network(
+    widgets: &mut [ActiveWidget],
+    configs_dir: &Path,
+    weather_tx: &mpsc::Sender<LiveUpdate>,
+) {
+    for (widget_id, action) in first_run_network::release() {
+        if let Some(w) = widgets.iter_mut().find(|w| w.id() == widget_id) {
+            let _ = dispatch_host_actions(
+                w,
+                std::slice::from_ref(&action),
+                configs_dir,
+                Some(weather_tx),
+            );
+        }
+    }
 }
 
 /// 送出已到期的延後背景同步請求。
@@ -3651,7 +3728,10 @@ fn execute_host_actions(
                         widget
                             .config_values
                             .insert("notes_raw".to_string(), payload.to_string());
-                        let _ = save_widget_config(configs_dir, widget.id(), &widget.config_values);
+                        save_status::check_config(
+                            widget.id(),
+                            save_widget_config(configs_dir, widget.id(), &widget.config_values),
+                        );
                         continue;
                     }
                     if let Some(city_raw) = action_path.strip_prefix("weather/sync?") {
@@ -3681,9 +3761,16 @@ fn execute_host_actions(
                         continue;
                     }
                     if let (Some(tx), Some(data_dir)) = (weather_tx, configs_dir.parent()) {
+                        // 會拿去連線或當憑證的設定：使用者安裝的套件只給使用者輸入過的鍵
+                        let connection = deskkit_common::widget_config::connection_settings(
+                            &widget.config_values,
+                            &deskkit_common::widget_config::user_set_keys(configs_dir, widget.id()),
+                            widget.pkg.source,
+                        );
                         let ctx = deskkit_connect::ActionContext {
                             widget_id: widget.id(),
                             config: &widget.config_values,
+                            connection_config: &connection,
                             data_dir,
                             host_actions: &widget.pkg.manifest.permissions.host_actions,
                         };
@@ -5152,6 +5239,22 @@ fn run_headless_pipeline_check(opts: &CliOptions, registry: &PackageRegistry) ->
             primitives = prims.len(),
             "獨立套件無頭管線驗證通過"
         );
+        // 每種回呼多跑幾次：耗時分佈與 on-render 回傳量（確認沙盒期限與上限不會誤殺正常小工具）
+        let init_kv = serialize_config_kv(&load_widget_config(&configs_dir, &pkg.manifest));
+        let profile =
+            callback_timing::profile_widget(&mut sandbox, &init_kv, &snap, &performance, now_ms)?;
+        let faults = sandbox
+            .circuit_breaker()
+            .faults_in_window_at(Instant::now());
+        println!(
+            "{}{}",
+            callback_timing::format_profile(pkg.id(), &profile),
+            if faults > 0 {
+                format!(" | FAULTS {faults}")
+            } else {
+                String::new()
+            }
+        );
         checked += 1;
     }
     for rejected in registry.rejected() {
@@ -5963,7 +6066,7 @@ fn persist_widget_positions(
     persisted
         .monitor_layouts
         .insert(monitor_fp.to_string(), placements);
-    let _ = save_layout_atomic(layout_path, persisted);
+    save_status::check_layout(save_layout_atomic(layout_path, persisted));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6809,6 +6912,8 @@ label = "開始／暫停"
         assert_eq!(next_wakeup_due(12_345, Some(1)), 13_000);
         // 預約到明天：最多延後 60 秒，時區或系統時間改變後仍會重新對時
         assert_eq!(next_wakeup_due(12_345, Some(86_400_000)), 72_345);
+        // 預約「現在 + 1 ms」：至少間隔 100 ms，不會讓 UI 執行緒空轉
+        assert_eq!(next_wakeup_due(12_345, Some(12_346)), 12_445);
     }
 
     fn monitor(device: &str, x: i32, width: i32, height: i32, dpi: u32) -> MonitorDescriptor {

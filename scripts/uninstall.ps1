@@ -1,6 +1,7 @@
 ﻿# DeskKit 移除腳本。
 # 預設刪除帳號登入資料（%LOCALAPPDATA%\DeskKit\secrets 的行事曆權杖、webview-profile 的 AI 用量登入狀態），
-# 保留小工具設定與版面（layout.json、configs 等）；加上 -RemoveUserData 才刪除整個 %LOCALAPPDATA%\DeskKit。
+# 以及含連線網址或憑證的小工具設定檔（例如行事曆的 ICS 網址）；其他小工具設定與版面（layout.json 等）保留，
+# 加上 -RemoveUserData 才刪除整個 %LOCALAPPDATA%\DeskKit。
 # -UserDataDir 可改用其他資料目錄（測試用；預設為 %LOCALAPPDATA%\DeskKit）。
 param(
     [string]$InstallDir = "",
@@ -85,6 +86,20 @@ else {
         $path = Join-Path $userData $sensitive
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
     }
+    # 含連線網址或憑證的小工具設定檔（例如行事曆的私人 ICS 網址、OAuth 用戶端密鑰）也一併刪除，
+    # 連同備份與暫存檔；其他小工具設定與版面保留
+    $configsDir = Join-Path $userData "configs"
+    $script:removedConfigs = 0
+    if (Test-Path -LiteralPath $configsDir) {
+        $secretKey = '(?m)^\s*"?(ics_url|[a-z_]*client_secret|[a-z_]*client_id|[a-z_]*token|[a-z_]*api_key|[a-z_]*password)"?\s*=\s*"[^"]+"'
+        Get-ChildItem -LiteralPath $configsDir -File | Where-Object { $_.Name -match '\.toml(\.bak|\.tmp|\.bak\.tmp|\.corrupt-\d+)?$' } | ForEach-Object {
+            $text = Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+            if ($text -and $text -match $secretKey) {
+                Remove-Item -LiteralPath $_.FullName -Force
+                $script:removedConfigs++
+            }
+        }
+    }
 }
 
 if (Test-Path $installFull) {
@@ -97,6 +112,6 @@ if (Test-Path $installFull) {
 
 Write-Host "DeskKit 已移除。" -ForegroundColor Green
 if (-not $RemoveUserData) {
-    Write-Host "已刪除帳號登入資料（secrets、webview-profile）。"
+    Write-Host "已刪除帳號登入資料（secrets、webview-profile）與 $($script:removedConfigs) 個含連線網址或憑證的小工具設定檔。"
     Write-Host "小工具設定與版面仍保留在 $userData；要一併刪除請加上 -RemoveUserData。"
 }

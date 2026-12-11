@@ -43,7 +43,7 @@ irm https://github.com/youngleetw/deskkit/releases/latest/download/install.ps1 |
 | 登入時自動啟動 | 管理中心「外觀與螢幕 → 啟動 → 登入時自動啟動」，或安裝時加上 `-Autostart`（兩者寫入同一個 `HKCU\…\CurrentVersion\Run` 的 `DeskKit` 值；移除 DeskKit 時一併清除）。若在 Windows「設定 → 應用程式 → 啟動」關掉了 DeskKit，管理中心會顯示「已在 Windows 的啟動設定中停用」並提供「開啟 Windows 啟動設定」 |
 | 更新到新版 | 再執行一次安裝指令（設定與版面會保留） |
 | 安裝指定版本 | `.\install.ps1 -Version 0.1.0` |
-| 移除 | 「設定 → 應用程式 → DeskKit」，或執行安裝目錄內的 `uninstall.ps1`（會刪除帳號登入資料 `secrets` 與 `webview-profile`，保留版面與小工具設定） |
+| 移除 | 「設定 → 應用程式 → DeskKit」，或執行安裝目錄內的 `uninstall.ps1`（會刪除帳號登入資料 `secrets` 與 `webview-profile`，以及含連線網址或憑證的小工具設定檔——例如行事曆的私人 ICS 網址；保留版面與其他小工具設定） |
 | 移除並刪除所有設定 | `uninstall.ps1 -RemoveUserData`（刪除整個 `%LOCALAPPDATA%\DeskKit`） |
 
 也可以不安裝：解壓縮後直接執行 `deskkit-app.exe`。
@@ -101,8 +101,8 @@ irm https://github.com/youngleetw/deskkit/releases/latest/download/install.ps1 |
 
 | 內容 | 位置 |
 | :--- | :--- |
-| 版面與外觀 | `%LOCALAPPDATA%\DeskKit\layout.json` |
-| 各小工具的設定 | `%LOCALAPPDATA%\DeskKit\configs\<widget-id>.toml` |
+| 版面與外觀 | `%LOCALAPPDATA%\DeskKit\layout.json`（備份 `layout.json.bak.1`～`.bak.3`，兩次輪替至少間隔 60 秒） |
+| 各小工具的設定 | `%LOCALAPPDATA%\DeskKit\configs\<widget-id>.toml`（備份 `.toml.bak`；主檔損毀時自動由備份還原，損毀檔另存為 `.corrupt-<秒>`） |
 | 自行安裝的小工具 | `%LOCALAPPDATA%\DeskKit\packages\<widget-id>\` |
 | 本機編譯的 `.cwasm` 雜湊（信任紀錄） | `%LOCALAPPDATA%\DeskKit\trusted-packages.sha256` |
 | 當機紀錄（只存在本機，不會上傳） | `%LOCALAPPDATA%\DeskKit\crashes\` |

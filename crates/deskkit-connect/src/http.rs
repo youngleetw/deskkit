@@ -6,10 +6,11 @@ use std::fmt::Write as _;
 
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_FLAG_SECURE,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders,
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetTimeouts,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows::core::PCWSTR;
 
@@ -79,29 +80,6 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 把 `https://host/path?query` 拆成（主機, 路徑）。只接受 HTTPS。
-///
-/// # Errors
-/// 網址不是 `https://` 或缺少主機時回傳錯誤。
-pub fn split_https_url(url: &str) -> Result<(String, String), String> {
-    let rest = url
-        .trim()
-        .strip_prefix("https://")
-        .or_else(|| url.trim().strip_prefix("webcal://"))
-        .ok_or_else(|| "只支援 https:// 網址".to_string())?;
-    let (host, path) = match rest.find(['/', '?']) {
-        Some(idx) if rest.as_bytes().get(idx) == Some(&b'/') => {
-            (&rest[..idx], rest[idx..].to_string())
-        }
-        Some(idx) => (&rest[..idx], format!("/{}", &rest[idx..])),
-        None => (rest, "/".to_string()),
-    };
-    if host.is_empty() || host.contains(['@', ' ', ':']) {
-        return Err("網址主機名稱無效".to_string());
-    }
-    Ok((host.to_string(), path))
-}
-
 /// 以百分比編碼查詢字串元件（保留未保留字元）。
 #[must_use]
 pub fn percent_encode(input: &str) -> String {
@@ -116,10 +94,25 @@ pub fn percent_encode(input: &str) -> String {
     out
 }
 
+/// `GET` 最多跟隨的轉址次數（每一跳都重新做位址檢查）。
+pub const MAX_REDIRECTS: usize = 3;
+
+/// 單次連線的結果：狀態碼、本文與 `Location` 標頭（轉址時）。
+struct RawResponse {
+    status: u32,
+    body: String,
+    location: Option<String>,
+}
+
 /// 送出 HTTPS 請求並回傳狀態碼與本文（連線、傳送、接收逾時各 8 秒）。
 ///
+/// 每次連線前都以 [`deskkit_common::net_guard::check_host_is_public`] 檢查主機：本機、內網、
+/// link-local、CGNAT、多播與 `IPv6` ULA／對映位址一律在送出前拒絕。`WinHTTP` 的自動轉址已停用；
+/// `GET` 的 3xx 由這裡逐跳重新檢查後跟隨（最多 [`MAX_REDIRECTS`] 次），其他方法直接回傳 3xx。
+/// 未把連線釘在檢查過的 IP 的殘餘風險見 [`deskkit_common::net_guard`]。
+///
 /// # Errors
-/// 連線失敗、逾時、標頭含換行或回應超過上限時回傳錯誤訊息（不含任何憑證內容）。
+/// 位址不允許、連線失敗、逾時、標頭含換行、轉址過多或回應超過上限時回傳錯誤訊息（不含任何憑證內容）。
 pub fn send(req: &HttpRequest<'_>) -> Result<HttpResponse, String> {
     if req
         .headers
@@ -128,10 +121,69 @@ pub fn send(req: &HttpRequest<'_>) -> Result<HttpResponse, String> {
     {
         return Err("HTTP 標頭含不合法字元".to_string());
     }
+    let mut host = req.host.to_string();
+    let mut path = req.path.to_string();
+    for _ in 0..=MAX_REDIRECTS {
+        deskkit_common::net_guard::check_host_is_public(&host)
+            .map_err(|denied| format!("已拒絕連線：{denied}"))?;
+        let raw = send_once(req, &host, &path)?;
+        let follow = req.method.eq_ignore_ascii_case("GET")
+            && matches!(raw.status, 301 | 302 | 303 | 307 | 308);
+        match (follow, raw.location) {
+            (true, Some(location)) => {
+                let current = if host.contains(':') {
+                    format!("https://[{host}]{path}")
+                } else {
+                    format!("https://{host}{path}")
+                };
+                let next = deskkit_common::net_guard::resolve_redirect(&current, &location)
+                    .map_err(|denied| format!("已拒絕轉址：{denied}"))?;
+                let target = deskkit_common::net_guard::parse_outbound_url(&next)
+                    .map_err(|denied| format!("已拒絕轉址：{denied}"))?;
+                host = target.host;
+                path = target.path_and_query;
+            }
+            _ => {
+                return Ok(HttpResponse {
+                    status: raw.status,
+                    body: raw.body,
+                });
+            }
+        }
+    }
+    Err("轉址次數過多".to_string())
+}
+
+/// 讀取 `Location` 標頭（沒有或過長時回傳 `None`）。
+///
+/// # Safety
+/// `request` 必須是已完成 `WinHttpReceiveResponse` 的有效請求控制代碼。
+unsafe fn query_location(request: *mut c_void) -> Option<String> {
+    let mut buffer = vec![0u16; 4096];
+    let mut len = u32::try_from(buffer.len() * 2).unwrap_or(0);
+    // SAFETY: 緩衝區長度（位元組）與 `len` 一致；呼叫端保證 `request` 有效。
+    let ok = unsafe {
+        WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_LOCATION,
+            PCWSTR::null(),
+            Some(buffer.as_mut_ptr().cast::<c_void>()),
+            &raw mut len,
+            std::ptr::null_mut(),
+        )
+    };
+    ok.ok()?;
+    let chars = usize::try_from(len).unwrap_or(0) / 2;
+    buffer.truncate(chars.min(buffer.len()));
+    String::from_utf16(&buffer).ok()
+}
+
+/// 對已檢查過的主機送出一次請求（停用 `WinHTTP` 自動轉址）。
+fn send_once(req: &HttpRequest<'_>, host: &str, path: &str) -> Result<RawResponse, String> {
     let agent_w = wide("DeskKit/0.1 (Windows; WinHTTP)");
-    let host_w = wide(req.host);
+    let host_w = wide(host);
     let verb_w = wide(req.method);
-    let path_w = wide(req.path);
+    let path_w = wide(path);
     let body = req.body.unwrap_or(&[]);
     let body_len = u32::try_from(body.len()).map_err(|_| "請求本文過大".to_string())?;
 
@@ -148,7 +200,7 @@ pub fn send(req: &HttpRequest<'_>) -> Result<HttpResponse, String> {
         .ok_or_else(|| "WinHttpOpen 失敗".to_string())?;
         let _ = WinHttpSetTimeouts(session.0, 8_000, 8_000, 8_000, 8_000);
         let connect = Handle::from_raw(WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), 443, 0))
-            .ok_or_else(|| format!("無法連線到 {}", req.host))?;
+            .ok_or_else(|| format!("無法連線到 {host}"))?;
         let request = Handle::from_raw(WinHttpOpenRequest(
             connect.0,
             PCWSTR(verb_w.as_ptr()),
@@ -159,6 +211,13 @@ pub fn send(req: &HttpRequest<'_>) -> Result<HttpResponse, String> {
             WINHTTP_FLAG_SECURE,
         ))
         .ok_or_else(|| "WinHttpOpenRequest 失敗".to_string())?;
+        // 停用自動轉址：轉址目標必須先經過位址檢查（見 `send`）；設定失敗就不送出
+        WinHttpSetOption(
+            Some(request.0.cast_const()),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes()),
+        )
+        .map_err(|e| format!("無法停用自動轉址: {e}"))?;
 
         for (name, value) in req.headers {
             let line: Vec<u16> = format!("{name}: {value}").encode_utf16().collect();
@@ -182,6 +241,13 @@ pub fn send(req: &HttpRequest<'_>) -> Result<HttpResponse, String> {
             std::ptr::null_mut(),
         )
         .map_err(|e| format!("讀取狀態碼失敗: {e}"))?;
+        if (300..400).contains(&status) {
+            return Ok(RawResponse {
+                status,
+                body: String::new(),
+                location: query_location(request.0),
+            });
+        }
 
         let mut bytes = Vec::new();
         loop {
@@ -211,9 +277,10 @@ pub fn send(req: &HttpRequest<'_>) -> Result<HttpResponse, String> {
             }
             bytes.extend_from_slice(&chunk[..read_len]);
         }
-        Ok(HttpResponse {
+        Ok(RawResponse {
             status,
             body: String::from_utf8_lossy(&bytes).into_owned(),
+            location: None,
         })
     }
 }
@@ -238,17 +305,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn splits_https_urls() {
-        assert_eq!(
-            split_https_url("https://example.com/a/b.ics?x=1"),
-            Ok(("example.com".to_string(), "/a/b.ics?x=1".to_string()))
-        );
-        assert_eq!(
-            split_https_url("webcal://example.com"),
-            Ok(("example.com".to_string(), "/".to_string()))
-        );
-        assert!(split_https_url("http://example.com/").is_err());
-        assert!(split_https_url("https://user@example.com/").is_err());
+    fn private_and_local_targets_are_refused_before_anything_is_sent() {
+        // 位址檢查在 WinHttpOpen 之前：這些請求不會建立任何連線（也不查詢 DNS）
+        for host in [
+            "localhost",
+            "127.0.0.1",
+            "[::1]",
+            "::1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "192.168.0.10",
+            "100.64.1.1",
+            "[fd12:3456::1]",
+            "[::ffff:10.0.0.1]",
+        ] {
+            let err = send(&HttpRequest::get(host, "/feed.ics")).expect_err(host);
+            assert!(err.contains("已拒絕連線"), "{host}: {err}");
+        }
     }
 
     #[test]

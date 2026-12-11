@@ -105,7 +105,7 @@ pub struct RemovalPaths {
 /// 小工具在本機留下、移除時要一起刪除的檔案與資料夾。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WidgetUserData {
-    /// 設定檔 `configs\<id>.toml` 與其暫存檔
+    /// 設定檔 `configs\<id>.toml` 與其暫存檔、備份（損毀另存的 `.corrupt-*` 由 [`purge_widget_user_data`] 一併清除）
     pub config_files: Vec<PathBuf>,
     /// 隔離資料夾 `widget-data\<id>`
     pub data_dir: PathBuf,
@@ -121,6 +121,8 @@ pub fn widget_user_data(widget_id: &str, paths: &RemovalPaths) -> Option<WidgetU
         config_files: vec![
             paths.configs_dir.join(format!("{safe}.toml")),
             paths.configs_dir.join(format!("{safe}.toml.tmp")),
+            paths.configs_dir.join(format!("{safe}.toml.bak")),
+            paths.configs_dir.join(format!("{safe}.toml.bak.tmp")),
         ],
         data_dir: paths.data_root.join(&safe),
     })
@@ -149,6 +151,19 @@ pub fn purge_widget_user_data(widget_id: &str, paths: &RemovalPaths) {
     for file in &data.config_files {
         if let Err(err) = remove_file_if_present(file) {
             tracing::warn!(path = %file.display(), error = %err, "刪除小工具設定檔失敗");
+        }
+    }
+    // 讀取時另存的損毀設定檔（`<id>.toml.corrupt-<秒>`）
+    let corrupt_prefix = format!("{widget_id}.toml.corrupt-");
+    if let Ok(entries) = fs::read_dir(&paths.configs_dir) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&corrupt_prefix)
+            {
+                let _ = remove_file_if_present(&entry.path());
+            }
         }
     }
     if let Err(err) = remove_dir_if_present(&data.data_dir) {
@@ -268,6 +283,8 @@ mod tests {
         fs::create_dir_all(paths.data_root.join(id)).expect("data dir");
         fs::create_dir_all(&paths.configs_dir).expect("configs dir");
         fs::write(paths.configs_dir.join(format!("{id}.toml")), "x").expect("config");
+        fs::write(paths.configs_dir.join(format!("{id}.toml.bak")), "x").expect("backup");
+        fs::write(paths.configs_dir.join(format!("{id}.toml.corrupt-1")), "x").expect("aside");
         fs::write(paths.configs_dir.join("com.example.other.toml"), "y").expect("other");
 
         assert!(finalize_removal(
@@ -277,6 +294,13 @@ mod tests {
         assert!(!staged.exists());
         assert!(!paths.data_root.join(id).exists());
         assert!(!paths.configs_dir.join(format!("{id}.toml")).exists());
+        assert!(!paths.configs_dir.join(format!("{id}.toml.bak")).exists());
+        assert!(
+            !paths
+                .configs_dir
+                .join(format!("{id}.toml.corrupt-1"))
+                .exists()
+        );
         assert!(paths.configs_dir.join("com.example.other.toml").exists());
 
         // 等待期間重新安裝：只刪暫存資料夾，保留新安裝的設定

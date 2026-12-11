@@ -30,6 +30,21 @@ pub mod user_messages;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fs_lock;
 
+/// 每個小工具獨立設定檔：耐當機寫入、備份還原與使用者輸入標記（僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod widget_config;
+
+/// 耐當機的原子檔案寫入（暫存檔 → `sync_all` → 原子取代，可保留 `.bak`；僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod atomic_file;
+
+/// 宿主對外連線的位址檢查（只允許公開位址的 https；僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod net_guard;
+
+/// 小工具 ID 格式規則（擋 Win32 尾點別名與保留裝置名）。
+pub mod widget_id;
+
 /// Manifest 的版本欄位使用的 `semver` crate（重新匯出，讓下游不必另外相依）。
 pub use semver;
 
@@ -1723,21 +1738,14 @@ impl WidgetManifest {
     /// # Errors
     /// 若 `id` 格式錯誤、尺寸清單為空、預設尺寸不在清單內、更新間隔過短或宣告未知遙測頻道時回傳錯誤。
     pub fn validate(&self) -> Result<(), ManifestError> {
-        // ID 會成為套件、設定、資料與權杖的檔名；Windows 檔案系統不分大小寫，因此只允許小寫，
-        // 避免 `Com.Example.X` 與 `com.example.x` 被視為不同套件卻寫進同一個資料夾
+        // ID 會成為套件、設定、資料與權杖的檔名：Windows 檔案系統不分大小寫、會去掉路徑段尾端的點，
+        // 且把 `con`／`nul` 等段名當成裝置，因此每段必須以英數字開頭結尾、只允許小寫（見 [`widget_id`]），
+        // 避免兩個不同的 ID 寫進同一個資料夾
         let id = self.widget.id.as_str();
-        if id.is_empty()
-            || !id.contains('.')
-            || id.bytes().any(|b| {
-                !(b.is_ascii_lowercase()
-                    || b.is_ascii_digit()
-                    || b == b'.'
-                    || b == b'-'
-                    || b == b'_')
-            })
-        {
+        if let Err(reason) = widget_id::check_widget_id(id) {
             return Err(ManifestError::Validation(format!(
-                "widget.id must be lowercase reverse-domain ASCII (a-z, 0-9, '.', '-', '_'; e.g. com.example.clock), got '{id}'"
+                "widget.id must be lowercase reverse-domain ASCII like com.example.clock, but {}; got '{id}'",
+                reason.describe()
             )));
         }
         check_display_text("widget.name", &self.widget.name, MAX_WIDGET_NAME_CHARS)?;
@@ -1937,6 +1945,12 @@ mod tests {
             "com.example/x",
             "noreversedomain",
             "",
+            // Win32 會把這些當成另一個 ID 的資料夾或裝置
+            "a.b.",
+            ".a.b",
+            "a..b",
+            "a.-b",
+            "con.x",
         ] {
             let err = manifest_with_widget_fields(bad, "").expect_err(bad);
             assert!(err.to_string().contains("widget.id"), "{bad}: {err}");

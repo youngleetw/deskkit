@@ -102,7 +102,10 @@ pub fn package_error_zh(err: &PackageError) -> String {
             installed,
             candidate,
         } => format!(
-            "已安裝較新的「{id}」v{installed}，不能以較舊的 v{candidate} 覆蓋。若確定要降級，請先移除目前的版本。"
+            "已安裝較新的「{id}」v{installed}，不能以較舊的 v{candidate} 覆蓋。若確定要降級，請先解除安裝目前的版本。"
+        ),
+        PackageError::DestinationOwnedByOther { id, existing } => format!(
+            "「{id}」的安裝位置已經被另一個小工具「{existing}」使用，為了不覆蓋它已取消安裝。請向作者確認套件來源。"
         ),
     }
 }
@@ -161,6 +164,10 @@ mod tests {
                 installed: Version::new(2, 0, 0),
                 candidate: Version::new(1, 0, 0),
             },
+            PackageError::DestinationOwnedByOther {
+                id: "com.example.a".into(),
+                existing: "com.example.a.".into(),
+            },
         ];
         if let Some(parse) = parse_err {
             out.push(PackageError::Manifest(parse));
@@ -175,7 +182,7 @@ mod tests {
     #[test]
     fn every_package_error_has_actionable_chinese_text() {
         let errors = all_package_errors();
-        assert_eq!(errors.len(), 12, "每個變體（含 Manifest::Parse）都要列入");
+        assert_eq!(errors.len(), 13, "每個變體（含 Manifest::Parse）都要列入");
         for err in &errors {
             let msg = package_error_zh(err);
             assert!(has_cjk(&msg), "{err}: {msg}");
