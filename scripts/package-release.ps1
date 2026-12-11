@@ -1,0 +1,93 @@
+﻿# 產生可發佈的 DeskKit 安裝包：dist\DeskKit-<版本>-windows-x64.zip 與 SHA-256 校驗檔。
+# 用法：
+#   powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1
+#   powershell -ExecutionPolicy Bypass -File .\scripts\package-release.ps1 -SkipBuild   # 只重新打包現有的建置產物
+param(
+    [string]$Version = "",
+    [string]$OutDir = "",
+    [switch]$SkipBuild
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+if (-not $OutDir) { $OutDir = Join-Path $repoRoot "dist" }
+
+function Invoke-Step {
+    param([string]$Title, [scriptblock]$Body)
+    Write-Host $Title -ForegroundColor Cyan
+    & $Body
+    if ($LASTEXITCODE -ne 0) { throw "$Title 失敗（結束代碼 $LASTEXITCODE）" }
+}
+
+Push-Location $repoRoot
+try {
+    if (-not $Version) {
+        # 版本以工作區 Cargo.toml 的 [workspace.package] version 為準
+        $inWorkspacePackage = $false
+        foreach ($line in Get-Content (Join-Path $repoRoot "Cargo.toml")) {
+            if ($line -match '^\s*\[(.+)\]\s*$') { $inWorkspacePackage = ($Matches[1] -eq "workspace.package") }
+            elseif ($inWorkspacePackage -and $line -match '^\s*version\s*=\s*"([^"]+)"') { $Version = $Matches[1]; break }
+        }
+        if (-not $Version) { throw "無法從 Cargo.toml 讀出版本號，請以 -Version 指定" }
+    }
+    $Version = $Version.TrimStart("v")
+    $name = "DeskKit-$Version-windows-x64"
+
+    if (-not $SkipBuild) {
+        Invoke-Step "[1/4] 建置全部官方小工具套件..." {
+            & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "scripts\build-widgets-aot.ps1")
+        }
+        # 發行版的主程式不含 JIT 編譯器：只載入預編譯好的 .cwasm
+        Invoke-Step "[2/4] 建置主程式（release，無 JIT）、登入輔助程式與 wgt..." {
+            cargo build --release --no-default-features -p deskkit-app
+            if ($LASTEXITCODE -eq 0) { cargo build --release -p deskkit-login -p deskkit-cli }
+        }
+    }
+
+    $release = Join-Path $repoRoot "target\release"
+    $packages = Join-Path $repoRoot "target\packages"
+    $binaries = @("deskkit-app.exe", "deskkit-login.exe", "wgt.exe")
+    foreach ($bin in $binaries) {
+        if (-not (Test-Path (Join-Path $release $bin))) { throw "找不到 target\release\$bin，請先建置（不要加 -SkipBuild）" }
+    }
+    $packageDirs = @(Get-ChildItem -Directory $packages -ErrorAction SilentlyContinue |
+            Where-Object { (Test-Path (Join-Path $_.FullName "manifest.toml")) -and (Test-Path (Join-Path $_.FullName "widget.cwasm")) })
+    if ($packageDirs.Count -eq 0) { throw "target\packages 內沒有任何小工具套件" }
+
+    Invoke-Step "[3/4] 自檢：主程式載入全部套件（--dry-run）..." {
+        & (Join-Path $release "deskkit-app.exe") --dry-run --packages-dir $packages | Out-Null
+    }
+
+    Write-Host "[4/4] 組裝並壓縮 $name ..." -ForegroundColor Cyan
+    $stage = Join-Path $OutDir $name
+    if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+    New-Item -ItemType Directory -Force -Path (Join-Path $stage "packages") | Out-Null
+    foreach ($bin in $binaries) { Copy-Item (Join-Path $release $bin) $stage }
+    foreach ($dir in $packageDirs) {
+        $dest = Join-Path $stage "packages\$($dir.Name)"
+        New-Item -ItemType Directory -Force -Path $dest | Out-Null
+        Copy-Item (Join-Path $dir.FullName "manifest.toml") $dest
+        Copy-Item (Join-Path $dir.FullName "widget.cwasm") $dest
+    }
+    Copy-Item (Join-Path $repoRoot "scripts\install.ps1") $stage
+    Copy-Item (Join-Path $repoRoot "scripts\uninstall.ps1") $stage
+    foreach ($doc in @("LICENSE-MIT", "LICENSE-APACHE", "CHANGELOG.md")) {
+        $path = Join-Path $repoRoot $doc
+        if (Test-Path $path) { Copy-Item $path $stage }
+    }
+    Set-Content -Path (Join-Path $stage "VERSION") -Value $Version -Encoding ascii
+
+    $zip = Join-Path $OutDir "$name.zip"
+    if (Test-Path $zip) { Remove-Item -Force $zip }
+    Compress-Archive -Path $stage -DestinationPath $zip -CompressionLevel Optimal
+    $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+    Set-Content -Path "$zip.sha256" -Value "$hash  $name.zip" -Encoding ascii
+
+    $sizeMb = [math]::Round((Get-Item $zip).Length / 1MB, 1)
+    Write-Host "=== 完成：$zip（$sizeMb MB，$($packageDirs.Count) 個小工具套件）===" -ForegroundColor Green
+    Write-Host "    SHA-256 $hash"
+}
+finally {
+    Pop-Location
+}

@@ -5,7 +5,7 @@
 use std::ffi::c_void;
 use std::time::Instant;
 
-use deskkit_common::CARD_CORNER_RADIUS_DIP;
+use deskkit_common::{CARD_CORNER_RADIUS_DIP, CARD_SHADOW_OUTSET_DIP};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -14,26 +14,31 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_HWNDPARENT, GWLP_USERDATA, GetClientRect,
     GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_BOTTOM,
-    MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS,
-    WM_CAPTURECHANGED, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCCREATE, WM_NCHITTEST, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CLIPSIBLINGS,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    HWND_TOPMOST, MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS,
+    WM_CAPTURECHANGED, WM_DPICHANGED, WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
+    WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::DesktopError;
 use crate::grid::RectI32;
+use crate::uia::handle_wm_getobject;
 
 /// Windows 11 DWM Transient (Acrylic) Backdrop 常數值（`DWMSBT_TRANSIENTWINDOW = 3`）。
 const DWMSBT_TRANSIENTWINDOW: u32 = 3;
 /// Windows 11 關閉系統 Backdrop 常數值（`DWMSBT_NONE = 1`），用於自模糊桌布主方案避免 8px DWM 圓角衝突。
 const DWMSBT_NONE: u32 = 1;
 const WIDGET_WINDOW_CLASS: PCWSTR = w!("DeskKitWidgetWindowClass");
+/// Win32 `WM_MOUSELEAVE` (`0x02A3`)：游標離開小工具視窗客戶區時由 `TrackMouseEvent(TME_LEAVE)` 投遞。
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// 毛玻璃底層模式（支援 Phase 0 `P0-02` 自模糊桌布 vs DWM Backdrop 實機對照）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -75,9 +80,16 @@ pub struct PendingResize {
 #[allow(clippy::struct_excessive_bools)]
 struct WindowState {
     pin_to_bottom: bool,
+    peeking: bool,
     locked: bool,
     pointer_down: bool,
     dragging: bool,
+    tracking_hover: bool,
+    hover_changed: bool,
+    hover_client_dip: Option<(f32, f32)>,
+    press_changed: bool,
+    pressed_client_dip: Option<(f32, f32)>,
+    pending_wheel_delta: i16,
     press_screen_x: i32,
     press_screen_y: i32,
     press_win_x: i32,
@@ -91,8 +103,12 @@ struct WindowState {
     drag_started: bool,
     drag_finished: bool,
     current_dpi: u32,
+    /// 卡片四周透明外擴邊（實體像素；隨 DPI 更新）
+    outset_px: i32,
     pending_resize: Option<PendingResize>,
     last_click_dip: Option<(f32, f32)>,
+    accessible_widget_id: String,
+    accessible_summary: String,
 }
 
 /// 判斷客戶區座標 `(x, y)` 是否落於圓角矩形內部（純幾何函式，與 `WM_NCHITTEST` 及單元測試共用）。
@@ -159,9 +175,16 @@ impl WidgetWindow {
 
             let state = Box::new(WindowState {
                 pin_to_bottom: config.pin_to_bottom,
+                peeking: false,
                 locked: false,
                 pointer_down: false,
                 dragging: false,
+                tracking_hover: false,
+                hover_changed: false,
+                hover_client_dip: None,
+                press_changed: false,
+                pressed_client_dip: None,
+                pending_wheel_delta: 0,
                 press_screen_x: 0,
                 press_screen_y: 0,
                 press_win_x: config.bounds.x,
@@ -175,8 +198,11 @@ impl WidgetWindow {
                 drag_started: false,
                 drag_finished: false,
                 current_dpi: 96,
+                outset_px: 0,
                 pending_resize: None,
                 last_click_dip: None,
+                accessible_widget_id: String::new(),
+                accessible_summary: String::new(),
             });
             let state_ptr = Box::into_raw(state);
 
@@ -211,6 +237,8 @@ impl WidgetWindow {
             if actual_dpi > 0 {
                 (*state_ptr).current_dpi = actual_dpi;
             }
+            // 視窗比卡片四周各大一圈透明外擴邊（投影與拿起放大的繪製空間）
+            (*state_ptr).outset_px = shadow_outset_px((*state_ptr).current_dpi);
 
             if let Some(owner) = config.desktop_owner {
                 // 設定桌面宿主為 Owner（非 SetParent），保留獨立輸入與透明合成同時維持 Win+D 免疫
@@ -219,19 +247,11 @@ impl WidgetWindow {
 
             apply_win11_backdrop_attributes(hwnd, config.backdrop_mode);
 
-            if config.pin_to_bottom {
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_BOTTOM),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
-
-            Ok(Self { hwnd, state_ptr })
+            // `move_to` 會一併把視窗置於 Z 序底層；不另外呼叫一次 `SetWindowPos`
+            //（每次置底約 20 ms，冷啟動時每個小工具省下一半的視窗建立時間）。
+            let window = Self { hwnd, state_ptr };
+            window.move_to(config.bounds);
+            Ok(window)
         }
     }
 
@@ -257,13 +277,43 @@ impl WidgetWindow {
         }
     }
 
-    /// 取得目前視窗螢幕座標矩形（實體像素）。
+    /// 取得卡片四周透明外擴邊（實體像素）。
+    #[must_use]
+    pub fn outset_px(&self) -> i32 {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間有效。
+        unsafe {
+            if self.state_ptr.is_null() {
+                0
+            } else {
+                (*self.state_ptr).outset_px
+            }
+        }
+    }
+
+    /// 取得繪圖表面（含外擴邊之完整視窗）的實體像素尺寸。
+    #[must_use]
+    pub fn surface_size_px(&self) -> (u32, u32) {
+        let card = self.screen_rect();
+        let outset = self.outset_px();
+        (
+            u32::try_from(card.width + 2 * outset).unwrap_or(1).max(1),
+            u32::try_from(card.height + 2 * outset).unwrap_or(1).max(1),
+        )
+    }
+
+    /// 取得卡片本體的螢幕座標矩形（實體像素；不含投影外擴邊）。
     #[must_use]
     pub fn screen_rect(&self) -> RectI32 {
         let mut r = RECT::default();
+        let o = self.outset_px();
         // SAFETY: `self.hwnd` 有效且傳入有效 `RECT` 指標。
         if unsafe { GetWindowRect(self.hwnd, &raw mut r).is_ok() } {
-            RectI32::new(r.left, r.top, r.right - r.left, r.bottom - r.top)
+            RectI32::new(
+                r.left + o,
+                r.top + o,
+                r.right - r.left - 2 * o,
+                r.bottom - r.top - 2 * o,
+            )
         } else {
             RectI32::new(0, 0, 0, 0)
         }
@@ -308,6 +358,65 @@ impl WidgetWindow {
         }
     }
 
+    /// 檢查並取出滑鼠懸停狀態變更（`Some(Some((x, y)))` = 游標停於卡片內 DIP 座標，`Some(None)` = 離開卡片，`None` = 無變動）。
+    pub fn take_hover_change(&mut self) -> Option<Option<(f32, f32)>> {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且由 UI 執行緒獨佔存取。
+        unsafe {
+            if self.state_ptr.is_null() || !(*self.state_ptr).hover_changed {
+                None
+            } else {
+                (*self.state_ptr).hover_changed = false;
+                Some((*self.state_ptr).hover_client_dip)
+            }
+        }
+    }
+
+    /// 檢查並取出滑鼠按壓狀態變更（`Some(Some((x, y)))` = 於卡片內 DIP 座標按下，
+    /// `Some(None)` = 已放開、轉為拖移或被取消，`None` = 無變動），供按鈕按壓視覺回饋使用。
+    pub fn take_press_change(&mut self) -> Option<Option<(f32, f32)>> {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且由 UI 執行緒獨佔存取。
+        unsafe {
+            if self.state_ptr.is_null() || !(*self.state_ptr).press_changed {
+                None
+            } else {
+                (*self.state_ptr).press_changed = false;
+                Some((*self.state_ptr).pressed_client_dip)
+            }
+        }
+    }
+
+    /// 取出並清空累計之滑鼠滾輪增量（供 Smart Stack 同格小工具切換使用）。
+    pub fn take_wheel_delta(&mut self) -> i16 {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且由 UI 執行緒獨佔存取。
+        unsafe {
+            if self.state_ptr.is_null() {
+                0
+            } else {
+                std::mem::take(&mut (*self.state_ptr).pending_wheel_delta)
+            }
+        }
+    }
+
+    /// 切換「快速偷看（Peek）」浮現於最上層或退回桌面底層（對應 `SC-09`）。
+    pub fn set_peek_topmost(&mut self, peek: bool) {
+        // SAFETY: `self.hwnd` 與 `self.state_ptr` 於 `Self` 存活期間有效。
+        unsafe {
+            if !self.state_ptr.is_null() {
+                (*self.state_ptr).peeking = peek;
+            }
+            let z_after = if peek { HWND_TOPMOST } else { HWND_BOTTOM };
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(z_after),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     /// 切換是否處於拖移狀態（拖移時暫時放寬 `HWND_BOTTOM` 鎖定以利流暢移動）。
     pub fn set_dragging(&mut self, dragging: bool) {
         // SAFETY: `self.state_ptr` 在 `self` 存活期間保證有效且獨佔可變存取。
@@ -326,7 +435,6 @@ impl WidgetWindow {
                 (*self.state_ptr).locked = locked;
                 if locked {
                     (*self.state_ptr).dragging = false;
-                    (*self.state_ptr).pointer_down = false;
                 }
             }
         }
@@ -378,8 +486,15 @@ impl WidgetWindow {
         }
     }
 
-    /// 以零重繪方式將小工具視窗移動至指定位置（並依需要重新壓回 `HWND_BOTTOM`）。
+    /// 以零重繪方式將卡片移動至指定矩形（卡片座標；並依需要重新壓回 `HWND_BOTTOM`）。
     pub fn move_to(&self, rect: RectI32) {
+        let o = self.outset_px();
+        let rect = RectI32::new(
+            rect.x - o,
+            rect.y - o,
+            rect.width + 2 * o,
+            rect.height + 2 * o,
+        );
         // SAFETY: `self.hwnd` 於 `Self` 存活期間有效。
         unsafe {
             if !self.state_ptr.is_null() {
@@ -399,6 +514,8 @@ impl WidgetWindow {
 
     /// 供彈簧平滑滑移使用：僅更新視窗座標 `(x, y)`，零重繪且不修改尺寸或 Z-Order。
     pub fn glide_to_pos(&self, x: i32, y: i32) {
+        let o = self.outset_px();
+        let (x, y) = (x - o, y - o);
         // SAFETY: `self.hwnd` 與 `self.state_ptr` 於 `Self` 存活期間有效。
         unsafe {
             if !self.state_ptr.is_null() {
@@ -419,10 +536,43 @@ impl WidgetWindow {
 
     /// 同步視窗最新邏輯 DPI（用於跨不同縮放比螢幕拖移或解析度切換後的自適應同步）。
     pub fn set_dpi(&mut self, dpi: u32) {
+        let dpi = dpi.max(48);
+        let next_outset = shadow_outset_px(dpi);
+        if next_outset != self.outset_px() {
+            // 外擴邊隨 DPI 改變：以卡片矩形為基準重新套用視窗範圍，維持卡片位置不動
+            let card = self.screen_rect();
+            // SAFETY: `self.state_ptr` 在 `self` 存活期間有效。
+            unsafe {
+                if !self.state_ptr.is_null() {
+                    (*self.state_ptr).outset_px = next_outset;
+                }
+            }
+            if card.width > 0 && card.height > 0 {
+                self.move_to(card);
+            }
+        }
         // SAFETY: `self.state_ptr` 在 `self` 存活期間有效。
         unsafe {
             if !self.state_ptr.is_null() {
-                (*self.state_ptr).current_dpi = dpi.max(48);
+                (*self.state_ptr).current_dpi = dpi;
+            }
+        }
+    }
+
+    /// 更新此小工具視窗供 Windows UI Automation 螢幕閱讀器朗讀的識別碼與摘要文字。
+    pub fn set_accessible_info(&mut self, widget_id: &str, summary: &str) {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且由 UI 執行緒獨佔存取。
+        unsafe {
+            if !self.state_ptr.is_null() {
+                let state = &mut *self.state_ptr;
+                if state.accessible_widget_id != widget_id {
+                    state.accessible_widget_id.clear();
+                    state.accessible_widget_id.push_str(widget_id);
+                }
+                if state.accessible_summary != summary {
+                    state.accessible_summary.clear();
+                    state.accessible_summary.push_str(summary);
+                }
             }
         }
     }
@@ -484,6 +634,15 @@ unsafe fn apply_win11_backdrop_attributes(hwnd: HWND, mode: BackdropMode) {
     }
 }
 
+/// 依 DPI 換算卡片投影外擴邊（實體像素）。
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn shadow_outset_px(dpi: u32) -> i32 {
+    (CARD_SHADOW_OUTSET_DIP * (dpi as f32 / 96.0)).round() as i32
+}
+
+/// 點擊容許位移（實體像素）：放開點超出此範圍即視為取消點擊。
+const CLICK_SLOP_PX: i32 = 12;
+
 #[allow(clippy::too_many_lines)]
 unsafe extern "system" fn widget_wnd_proc(
     hwnd: HWND,
@@ -503,6 +662,23 @@ unsafe extern "system" fn widget_wnd_proc(
         let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
 
         match msg {
+            // Windows UI Automation：將扁平 UI 樹無障礙標籤回傳給 Narrator / NVDA
+            WM_GETOBJECT => {
+                if !state_ptr.is_null() {
+                    let state = &*state_ptr;
+                    if let Some(res) = handle_wm_getobject(
+                        hwnd,
+                        wparam,
+                        lparam,
+                        &state.accessible_widget_id,
+                        &state.accessible_summary,
+                    ) {
+                        return res;
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
             // 點擊小工具內部按鈕時絕不搶奪目前前景應用程式焦點
             WM_MOUSEACTIVATE => LRESULT(isize::try_from(MA_NOACTIVATE).unwrap_or(3)),
 
@@ -526,12 +702,18 @@ unsafe extern "system" fn widget_wnd_proc(
                         };
                         #[allow(clippy::cast_precision_loss)]
                         let radius_px = CARD_CORNER_RADIUS_DIP * (dpi as f32 / 96.0);
+                        // 命中測試僅認卡片本體；投影外擴邊一律透傳
+                        let o = if state_ptr.is_null() {
+                            0
+                        } else {
+                            (*state_ptr).outset_px
+                        };
                         #[allow(clippy::cast_precision_loss)]
                         let inside = point_inside_rounded_rect(
-                            pt.x as f32,
-                            pt.y as f32,
-                            (rc.right - rc.left) as f32,
-                            (rc.bottom - rc.top) as f32,
+                            (pt.x - o) as f32,
+                            (pt.y - o) as f32,
+                            (rc.right - rc.left - 2 * o) as f32,
+                            (rc.bottom - rc.top - 2 * o) as f32,
                             radius_px,
                         );
                         if !inside {
@@ -553,29 +735,31 @@ unsafe extern "system" fn widget_wnd_proc(
                     let px_y = ((lparam.0 >> 16) & 0xFFFF) as i16;
                     #[allow(clippy::cast_precision_loss)]
                     let scale = (state.current_dpi as f32 / 96.0).max(0.5);
-                    state.press_client_dip = (f32::from(px_x) / scale, f32::from(px_y) / scale);
+                    #[allow(clippy::cast_precision_loss)]
+                    let o = state.outset_px as f32;
+                    state.press_client_dip =
+                        ((f32::from(px_x) - o) / scale, (f32::from(px_y) - o) / scale);
 
-                    if state.locked {
-                        state.last_click_dip = Some(state.press_client_dip);
-                    } else {
-                        let mut pt = POINT::default();
-                        let _ = GetCursorPos(&raw mut pt);
-                        let mut wr = RECT::default();
-                        let _ = GetWindowRect(hwnd, &raw mut wr);
-                        state.pointer_down = true;
-                        state.dragging = false;
-                        state.press_screen_x = pt.x;
-                        state.press_screen_y = pt.y;
-                        state.press_win_x = wr.left;
-                        state.press_win_y = wr.top;
-                        state.current_win_rect =
-                            RectI32::new(wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top);
-                        state.last_drag_sample_at = Some(Instant::now());
-                        state.drag_vx = 0.0;
-                        state.drag_vy = 0.0;
-                        state.release_velocity = (0.0, 0.0);
-                        SetCapture(hwnd);
-                    }
+                    // 鎖定與否皆於「放開」時才派發點擊（按下僅呈現按壓回饋），鎖定時僅停用拖移
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&raw mut pt);
+                    let mut wr = RECT::default();
+                    let _ = GetWindowRect(hwnd, &raw mut wr);
+                    state.pointer_down = true;
+                    state.dragging = false;
+                    state.press_screen_x = pt.x;
+                    state.press_screen_y = pt.y;
+                    state.press_win_x = wr.left;
+                    state.press_win_y = wr.top;
+                    state.current_win_rect =
+                        RectI32::new(wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top);
+                    state.last_drag_sample_at = Some(Instant::now());
+                    state.drag_vx = 0.0;
+                    state.drag_vy = 0.0;
+                    state.release_velocity = (0.0, 0.0);
+                    state.pressed_client_dip = Some(state.press_client_dip);
+                    state.press_changed = true;
+                    SetCapture(hwnd);
                 }
                 LRESULT(0)
             }
@@ -589,9 +773,25 @@ unsafe extern "system" fn widget_wnd_proc(
                         if GetCursorPos(&raw mut pt).is_ok() {
                             let dx = pt.x - state.press_screen_x;
                             let dy = pt.y - state.press_screen_y;
-                            if !state.dragging && (dx.abs() > 5 || dy.abs() > 5) {
+                            // 拖移門檻以 DIP 定義（5 DIP），高 DPI 螢幕換算成實體像素
+                            let drag_slop =
+                                5 * i32::try_from(state.current_dpi).unwrap_or(96).max(96) / 96;
+                            let (dx, dy) = if !state.dragging
+                                && (dx.abs() > drag_slop || dy.abs() > drag_slop)
+                            {
                                 state.dragging = true;
                                 state.drag_started = true;
+                                // 以越過門檻的當下為拖移基準點，避免視窗瞬間補上累積位移而跳動
+                                state.press_screen_x = pt.x;
+                                state.press_screen_y = pt.y;
+                                (0, 0)
+                            } else {
+                                (dx, dy)
+                            };
+                            if state.dragging && state.pressed_client_dip.is_some() {
+                                // 轉為拖移後取消按鈕按壓回饋
+                                state.pressed_client_dip = None;
+                                state.press_changed = true;
                             }
                             if state.dragging {
                                 let next_x = state.press_win_x + dx;
@@ -629,7 +829,54 @@ unsafe extern "system" fn widget_wnd_proc(
                                 }
                             }
                         }
+                    } else if !state.pointer_down {
+                        // 非拖移期間追蹤按鈕懸停回饋（僅於移動時更新並向系統申請 WM_MOUSELEAVE）
+                        if !state.tracking_hover {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: u32::try_from(std::mem::size_of::<TRACKMOUSEEVENT>())
+                                    .unwrap_or(0),
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            if TrackMouseEvent(&raw mut tme).is_ok() {
+                                state.tracking_hover = true;
+                            }
+                        }
+                        #[allow(clippy::cast_possible_truncation)]
+                        let px_x = (lparam.0 & 0xFFFF) as i16;
+                        #[allow(clippy::cast_possible_truncation)]
+                        let px_y = ((lparam.0 >> 16) & 0xFFFF) as i16;
+                        #[allow(clippy::cast_precision_loss)]
+                        let scale = (state.current_dpi as f32 / 96.0).max(0.5);
+                        #[allow(clippy::cast_precision_loss)]
+                        let o = state.outset_px as f32;
+                        let next_dip =
+                            ((f32::from(px_x) - o) / scale, (f32::from(px_y) - o) / scale);
+                        state.hover_client_dip = Some(next_dip);
+                        state.hover_changed = true;
                     }
+                }
+                LRESULT(0)
+            }
+
+            WM_MOUSELEAVE => {
+                if !state_ptr.is_null() {
+                    let state = &mut *state_ptr;
+                    state.tracking_hover = false;
+                    if state.hover_client_dip.take().is_some() {
+                        state.hover_changed = true;
+                    }
+                }
+                LRESULT(0)
+            }
+
+            WM_MOUSEWHEEL => {
+                if !state_ptr.is_null() {
+                    let state = &mut *state_ptr;
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                    state.pending_wheel_delta = state.pending_wheel_delta.saturating_add(delta);
                 }
                 LRESULT(0)
             }
@@ -639,9 +886,15 @@ unsafe extern "system" fn widget_wnd_proc(
                     let state = &mut *state_ptr;
                     if state.pointer_down {
                         state.pointer_down = false;
+                        if state.pressed_client_dip.take().is_some() {
+                            state.press_changed = true;
+                        }
+                        // `ReleaseCapture` 會同步送出 `WM_CAPTURECHANGED`：先取出並清除拖移旗標，
+                        // 否則該訊息會搶先結束拖移，導致慣性初速歸零並把拖移誤判為點擊
+                        let was_dragging = state.dragging;
+                        state.dragging = false;
                         let _ = ReleaseCapture();
-                        if state.dragging {
-                            state.dragging = false;
+                        if was_dragging {
                             // 若放開前滑鼠已停頓 > 80ms 則歸零初速，否則承接自然手勢慣性
                             let pointer_paused = state
                                 .last_drag_sample_at
@@ -653,8 +906,19 @@ unsafe extern "system" fn widget_wnd_proc(
                             };
                             state.drag_finished = true;
                         } else {
-                            // 未超過拖移閾值 -> 派發為精準點擊事件
-                            state.last_click_dip = Some(state.press_client_dip);
+                            // 未轉為拖移 -> 派發點擊；但放開點須仍在按下點附近
+                            // （鎖定模式不會進入拖移，按住後滑開再放開視為取消，與系統按鈕行為一致）
+                            let mut up = POINT::default();
+                            // 容許距離以 DIP 定義，高 DPI 螢幕上換算成實體像素
+                            let click_slop = CLICK_SLOP_PX
+                                * i32::try_from(state.current_dpi).unwrap_or(96).max(96)
+                                / 96;
+                            let near_press = GetCursorPos(&raw mut up).is_ok()
+                                && (up.x - state.press_screen_x).abs() <= click_slop
+                                && (up.y - state.press_screen_y).abs() <= click_slop;
+                            if near_press {
+                                state.last_click_dip = Some(state.press_client_dip);
+                            }
                         }
                     }
                 }
@@ -669,6 +933,9 @@ unsafe extern "system" fn widget_wnd_proc(
                         state.drag_finished = true;
                     }
                     state.pointer_down = false;
+                    if state.pressed_client_dip.take().is_some() {
+                        state.press_changed = true;
+                    }
                 }
                 LRESULT(0)
             }
@@ -677,7 +944,7 @@ unsafe extern "system" fn widget_wnd_proc(
             WM_WINDOWPOSCHANGING => {
                 if !state_ptr.is_null() && lparam.0 != 0 {
                     let state = &*state_ptr;
-                    if state.pin_to_bottom && !state.dragging {
+                    if state.pin_to_bottom && !state.dragging && !state.peeking {
                         let wp = &mut *(lparam.0 as *mut WINDOWPOS);
                         if (wp.flags.0 & SWP_NOZORDER.0) == 0 {
                             wp.hwndInsertAfter = HWND_BOTTOM;
@@ -692,6 +959,7 @@ unsafe extern "system" fn widget_wnd_proc(
                 if !state_ptr.is_null() {
                     let new_dpi = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(96).max(48);
                     (*state_ptr).current_dpi = new_dpi;
+                    (*state_ptr).outset_px = shadow_outset_px(new_dpi);
                     if lparam.0 != 0 {
                         let suggested = *(lparam.0 as *const RECT);
                         let w = (suggested.right - suggested.left).max(1);

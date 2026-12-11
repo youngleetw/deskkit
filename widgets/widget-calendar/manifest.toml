@@ -3,9 +3,9 @@ id = "com.deskkit.calendar"
 name = "行事曆"
 version = "0.1.0"
 min_host_version = "0.1.0"
-sizes = ["small_2x2", "medium_4x2", "large_4x4"]
+sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
-description = "macOS 風格極簡行事曆，支援今日紅圓標記、完整七欄月曆格與農曆日期"
+description = "月曆、農曆與近期行程，可連結 ICS、Google 與 Microsoft 365"
 author = "DeskKit Official"
 accent_color = "#FF3B30"
 
@@ -13,6 +13,7 @@ accent_color = "#FF3B30"
 telemetry = []
 network_http = []
 filesystem = "none"
+open_uri = true
 
 [refresh]
 mode = "on_wakeup"
@@ -31,3 +32,89 @@ label = "顯示農曆日期"
 description = "於今日日期下方以新月圖示顯示精簡農曆月日"
 type = "bool"
 default = "true"
+
+[[config]]
+key = "display_style"
+label = "行事曆顯示樣式"
+description = "經典雙欄對照、純滿版月曆格或今日焦點大字卡"
+type = "choice"
+default = "apple_split"
+
+[[config.options]]
+value = "apple_split"
+label = "經典雙欄"
+
+[[config.options]]
+value = "month_grid"
+label = "滿版月曆"
+
+[[config.options]]
+value = "lunar_focus"
+label = "今日焦點"
+
+[[config]]
+key = "show_events"
+label = "顯示近期行程"
+description = "在卡面列出接下來的行程，並於月曆上以小圓點標記有行程的日期（需設定下方任一來源）"
+type = "bool"
+default = "true"
+
+[[config]]
+key = "ics_url"
+label = "ICS 訂閱網址"
+description = "Google／Outlook／iCloud 的 iCalendar 私人連結（https:// 或 webcal://，可用空白分隔最多 4 個）。注意：網址會以明文保存在本機設定檔，持有網址者即可讀取該行事曆"
+type = "text"
+default = ""
+
+[[config]]
+key = "google_client_id"
+label = "Google OAuth 用戶端 ID"
+description = "於 Google Cloud Console 自行建立「電腦版應用程式」OAuth 用戶端後填入（DeskKit 不內建任何用戶端）。以明文保存在本機設定檔"
+type = "text"
+default = ""
+
+[[config]]
+key = "google_client_secret"
+label = "Google OAuth 用戶端密鑰"
+description = "同一個 Google 電腦版用戶端的密鑰。注意：以明文保存在本機設定檔（登入後取得的權杖則以 Windows DPAPI 加密另存）"
+type = "text"
+default = ""
+
+[[config]]
+key = "ms_client_id"
+label = "Microsoft 應用程式 (用戶端) ID"
+description = "於 Microsoft Entra 自行註冊公用用戶端（重新導向 URI：http://localhost）後填入。以明文保存在本機設定檔"
+type = "text"
+default = ""
+
+[[actions]]
+id = "cycle_style"
+label = "切換行事曆顯示樣式"
+description = "在經典雙欄、滿版月曆與今日焦點風格間輪替"
+
+[[actions]]
+id = "sync_calendar"
+label = "立即同步行程"
+description = "重新抓取 ICS 訂閱與已連結帳號的近期行程"
+
+[[actions]]
+id = "connect_google"
+label = "連結 Google 日曆"
+description = "以系統預設瀏覽器登入並授權唯讀存取（需先填入 Google 用戶端 ID 與密鑰）"
+primary = true
+
+[[actions]]
+id = "disconnect_google"
+label = "中斷 Google 日曆連結"
+description = "刪除保存在本機的 Google 權杖"
+
+[[actions]]
+id = "connect_microsoft"
+label = "連結 Microsoft 365 行事曆"
+description = "以系統預設瀏覽器登入並授權唯讀存取（需先填入 Microsoft 應用程式 ID）"
+primary = true
+
+[[actions]]
+id = "disconnect_microsoft"
+label = "中斷 Microsoft 365 連結"
+description = "刪除保存在本機的 Microsoft 權杖"

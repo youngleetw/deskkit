@@ -3,6 +3,7 @@
 #![deny(unsafe_code)]
 
 pub mod component_host;
+pub mod isolation;
 
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,14 @@ use deskkit_common::UiNode;
 use thiserror::Error;
 
 pub use component_host::{
-    ComponentFrameContext, HostActionRequest, SandboxedComponentWidget, WasmComponentHost,
+    ComponentFrameContext, HOST_TZ_CONFIG_KEY, HostActionRequest, SandboxedComponentWidget,
+    WasmComponentHost, set_host_utc_offset_minutes,
+};
+pub use isolation::{
+    DEFAULT_HTTP_WINDOW_SECS, DEFAULT_MAX_HTTP_BYTES_PER_WINDOW,
+    DEFAULT_MAX_HTTP_REQUESTS_PER_WINDOW, DEFAULT_MAX_ISOLATED_DIR_BYTES, HttpTrafficQuota,
+    WidgetStorageIsolation, default_widget_data_root, is_blocked_ssrf_host,
+    sanitize_widget_dir_name,
 };
 
 #[cfg(feature = "jit")]
@@ -35,6 +43,12 @@ pub struct SandboxLimits {
     pub circuit_cooldown_ms: u64,
     /// 單一小工具隔離 KV 儲存配額 (Bytes)，預設 64 KiB
     pub max_kv_bytes: usize,
+    /// 單一小工具隔離資料目錄容量上限 (Bytes)，預設 4 MiB
+    pub max_isolated_dir_bytes: u64,
+    /// 單一小工具每分鐘最大 HTTP 請求次數，預設 30 次
+    pub max_http_requests_per_min: usize,
+    /// 單一小工具每分鐘最大 HTTP 流量上限 (Bytes)，預設 2 MiB
+    pub max_http_bytes_per_min: u64,
 }
 
 impl Default for SandboxLimits {
@@ -47,6 +61,9 @@ impl Default for SandboxLimits {
             max_consecutive_faults: 3,
             circuit_cooldown_ms: 30_000,
             max_kv_bytes: 64 * 1024,
+            max_isolated_dir_bytes: DEFAULT_MAX_ISOLATED_DIR_BYTES,
+            max_http_requests_per_min: DEFAULT_MAX_HTTP_REQUESTS_PER_WINDOW,
+            max_http_bytes_per_min: DEFAULT_MAX_HTTP_BYTES_PER_WINDOW,
         }
     }
 }
@@ -524,6 +541,7 @@ preferred_interval_ms = 1000
             system: None,
             wireless_devices: None,
             gpu: None,
+            media: None,
         };
 
         let (dirty, tel_metrics) = widget.on_telemetry(&full_batch).expect("telemetry ok");

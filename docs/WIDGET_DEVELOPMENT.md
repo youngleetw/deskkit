@@ -1,0 +1,175 @@
+# DeskKit 小工具開發指南
+
+DeskKit 的每個小工具都是一個獨立套件：一個資料夾，裡面有 `manifest.toml` 和 `widget.cwasm`。
+官方內建的小工具與你寫的小工具走完全相同的管線（同一份 `wit/widget.wit`、同一個沙盒、同一套權限），
+主程式本身不包含任何小工具的程式碼。
+
+這份文件帶你從零做出一個小工具並分享給別人，後半是開發守則。API 與欄位的完整參考在 [SDK 使用說明](./SDK_GUIDE.md)。
+
+> 現況（2026-12-11）：SDK 尚未發佈到 crates.io，開發時需要一份 DeskKit 原始碼；套件沒有數位簽章與市集；
+> 第三方小工具還不能連網。介面版本為 `deskkit:widget@0.2.0`，在凍結 1.0 之前可能調整。
+
+## 1. 準備環境
+
+需要 Windows 11、Rust（stable）與 MSVC 建置工具。
+
+```powershell
+rustup target add wasm32-wasip2
+git clone https://github.com/youngleetw/deskkit C:\src\deskkit
+cd C:\src\deskkit
+cargo build --release -p deskkit-cli        # 產生 target\release\wgt.exe
+```
+
+把 `C:\src\deskkit\target\release` 加進 `PATH`，或以完整路徑執行 `wgt.exe`。
+（已安裝 DeskKit 的話，安裝目錄內也有一份 `wgt.exe`；但 SDK 原始碼仍然需要。）
+
+## 2. 建立、建置、安裝
+
+專案可以放在任何位置，不必放進 DeskKit 原始碼目錄：
+
+```powershell
+wgt new C:\work\hello-widget com.example.hello "Hello 小工具" --sdk C:\src\deskkit
+wgt build C:\work\hello-widget --install
+```
+
+- `wgt new` 產生 `Cargo.toml`（自成工作區、指向 `--sdk` 目錄內的 SDK）、`manifest.toml`、`src/lib.rs`。
+  省略 `--sdk` 時依序使用環境變數 `DESKKIT_SDK_DIR`、目前目錄與 `wgt.exe` 的上層目錄。
+- `wgt build` 會編譯成 WASM Component、預編譯，輸出 `dist\<widget-id>\{manifest.toml, widget.cwasm}`；
+  加上 `--install` 會複製到 `%LOCALAPPDATA%\DeskKit\packages\<widget-id>`。
+- 安裝後開啟 DeskKit 管理中心，在側邊欄點選該小工具，打開「顯示在桌面」。DeskKit 執行中也可以在「套件與診斷」按
+  「選擇資料夾…」選擇 `dist\<widget-id>` 資料夾，會先顯示權限同意視窗，同意後立即啟用並出現在桌面。
+
+## 3. 改成你要的樣子
+
+`src/lib.rs` 的骨架：
+
+```rust
+use deskkit_sdk::{FrameContext, UiNode, Widget, WidgetSize};
+
+#[derive(Debug, Default)]
+pub struct Hello { subtitle: String }
+
+impl Widget for Hello {
+    fn id(&self) -> &'static str { "com.example.hello" }
+
+    // 設定以「key = value」逐行文字傳入；設定變更時 on_config_changed 會再呼叫一次
+    fn on_init(&mut self, config: &str) -> Result<(), String> { /* 解析 */ Ok(()) }
+
+    // 回傳 true 表示畫面需要重繪；回傳 false 時宿主完全不重繪
+    fn on_wakeup(&mut self, _timestamp_ms: u64) -> bool { false }
+
+    fn on_render(&self, ctx: &FrameContext) -> UiNode {
+        match ctx.size {
+            WidgetSize::Small2x2 => UiNode::text(self.subtitle.clone(), 16.0, false),
+            _ => UiNode::text(format!("{}（寬版）", self.subtitle), 16.0, false),
+        }
+    }
+}
+
+deskkit_sdk::export_widget!(Hello);
+```
+
+三件事決定一個小工具：
+
+1. **資料從哪來**：系統資料在 `manifest.toml` 宣告遙測頻道後由 `on_telemetry` 收到；時間由 `on_wakeup` 收到；
+   使用者輸入來自設定與按鈕（`on_action`）。
+2. **什麼時候重繪**：只有你回傳 `true` 的時候。
+3. **畫面長怎樣**：`on_render` 回傳一棵 `UiNode` 樹（`VStack`、`HStack`、`Text`、`RingGauge`、`ProgressBar`、`Sparkline`、`Button`…），
+   每個尺寸各寫一種版面。
+
+各自的寫法、所有節點與欄位見 [SDK 使用說明](./SDK_GUIDE.md)。想看完整的例子，`widgets/` 目錄下的 21 個官方小工具都是用同一套 SDK 寫的：
+`widget-countdown`、`widget-time-progress` 適合入門（只用時間），`widget-memory`、`widget-system-usage` 示範遙測資料。
+
+## 4. 檢查
+
+不必安裝也能檢查：
+
+```powershell
+wgt verify C:\work\hello-widget\manifest.toml
+deskkit-app --packages-dir C:\work\hello-widget\dist --dry-run        # 沙盒載入 + 排版自檢
+deskkit-app --packages-dir C:\work\hello-widget\dist --audit-layout C:\work\png
+```
+
+`--audit-layout` 會以實際文字量測檢查每個尺寸與樣式：內容超出卡片、文字重疊或被壓扁會回報「跑版」並以非零代碼結束；
+給目錄時另輸出 100%–300% 七種縮放比的 PNG。
+
+## 5. 分享、升級與移除
+
+- 分享：把 `dist\<widget-id>` 整個資料夾（可以壓成 zip）交給對方，對方以 `wgt install <資料夾>` 或管理中心「套件與診斷」的
+  「選擇資料夾…」載入。
+- `widget.cwasm` 是針對特定 DeskKit 版本預編譯的產物；對方的 DeskKit 版本不同而載入失敗時，請以對應版本的 `wgt` 重新 `build`。
+  建議同時提供原始碼，讓對方可以自己建置。
+- 升級：提高 `manifest.toml` 的 `version` 後重新 `wgt build --install`（要裝回較舊的版本需加 `--force`）。
+- 移除：管理中心 → 該小工具的設定頁 →「移除小工具…」，或 `wgt uninstall <widget-id>`。
+  內建小工具也能移除（實際上是隱藏），可用「套件與診斷」頁的「還原內建小工具」找回。
+- 小工具的設定存在 `%LOCALAPPDATA%\DeskKit\configs\<widget-id>.toml`，移除套件不會刪除它。
+
+> **給使用者的提醒也請轉達**：`widget.cwasm` 是預先編譯好的機器碼，目前載入時沒有簽章驗證，
+> 被竄改的檔案可以繞過沙盒。只安裝來源可信的套件。
+
+---
+
+## 6. 開發守則
+
+官方小工具遵守、也希望第三方小工具遵守的規則。前四條會直接影響使用者的電腦，請當成必要條件。
+
+### 效能
+
+1. **內容沒變就不重繪。** `on_telemetry`、`on_wakeup`、`on_action` 只有在畫面上會出現的值改變時才回傳 `true`。
+   做法是把「顯示出來的值」（例如四捨五入後的百分比）存起來比對，而不是比對原始資料。
+2. **不需要每秒醒來就不要每秒醒來。** 畫面每分鐘才變的小工具，在 `on_wakeup` 結尾呼叫
+   `host_request_wakeup(下一個整分)`。
+3. **只宣告用得到的遙測頻道。** 每個頻道都代表宿主要多收集一份資料；`cpu.cores`、`process.top`、`disk.io` 這類進階頻道成本較高。
+4. **每次呼叫都要很快結束。** 不要在生命週期函式裡做大量運算；單次呼叫有運算量與時間上限，超過會被中止，連續三次就會被停用。
+
+### 權限與隱私
+
+5. **權限用多少宣告多少。** 使用者安裝時會看到你宣告的每一項；多餘的權限只會降低信任。
+6. **不要把敏感資料寫進鍵值儲存或設定。** 這些內容以明文存在使用者的電腦上。
+7. **`id` 用你自己的網域**（`com.<你的名字或組織>.<小工具>`），不要使用 `com.deskkit.*`。
+
+### 版面與外觀
+
+8. **每個宣告的尺寸都要有完整的版面**，並且都通過 `--audit-layout`（不跑版、沒有被截斷的重要資訊）。
+   不想支援的尺寸就不要列在 `sizes`。
+9. **只用語意色。** 不要假設背景是深色或淺色；主題、高對比都由宿主處理。
+10. **一張卡片講一件事。** 2×2 放一個最重要的數字；大尺寸是補充細節，不是塞更多不相關的東西。
+    標題 13、說明 11–12、主要數字 40–52，最外層內距 16。
+11. **會跳動的數字開 `tabular_nums`**，避免數字寬度變化造成畫面抖動；可能過長的文字開 `ellipsis`。
+12. **資料還沒到、或這台電腦沒有該硬體時，要有明確的空狀態**（例如「沒有電池」），不要留白或顯示 0。
+
+### 穩健性
+
+13. **不要 `unwrap()` / `panic!()`。** 小工具內的 panic 會被算成一次失敗；所有 `Option` 與解析失敗都要有預設值。
+14. **忽略不認得的設定鍵，容忍缺少的設定鍵。** 宿主可能附加自己的鍵（例如 `host_tz_offset_min`）。
+15. **`id()` 與 `manifest.toml` 的 `id` 必須一致**；發佈新版時記得提高 `version`。
+16. **寫單元測試。** 至少涵蓋：每個尺寸都能產生畫面、每個設定選項、內容沒變時不重繪。寫法見 SDK 使用說明第 10 節。
+
+### 發佈前檢查清單
+
+- [ ] `wgt verify manifest.toml` 通過
+- [ ] `cargo test` 通過
+- [ ] `deskkit-app --packages-dir dist --dry-run` 通過
+- [ ] `deskkit-app --packages-dir dist --audit-layout <目錄>` 沒有「跑版」，看過輸出的 PNG
+- [ ] 實際放在桌面上執行一段時間，工作管理員裡 DeskKit 的 CPU 用量沒有因為你的小工具而上升
+- [ ] `description`、`author`、`version` 都填了
+- [ ] 權限清單裡沒有用不到的項目
+
+## 7. 版面規則
+
+- 所有尺寸單位都是 DIP。卡片大小固定為 2×2 = 160×160、4×2 = 336×160、4×4 = 336×336、6×4 = 512×336，
+  宿主依螢幕縮放比放大，小工具不需要、也無法知道實際像素。建議內距 16。
+- 小螢幕（邏輯解析度低於 1024×720）會等比縮小整張卡片，版面比例不變。
+- 內容總高度超過卡片時，排版引擎會壓縮各列；超出的部分會被卡片裁掉。每個支援的尺寸都請用
+  `--audit-layout` 檢查一次。
+- 小工具的位置由宿主決定：一律對齊網格，不會與其他小工具或桌面圖示重疊。桌面沒有空位時，小工具不會顯示，
+  管理中心會在該小工具旁標示「桌面已無空位，暫未顯示」，空間釋出後自動出現。
+
+## 8. 想貢獻官方小工具
+
+把小工具放進 `widgets/widget-<名稱>/`，並且：
+
+1. 加入根目錄 `Cargo.toml` 的 `[workspace] members`，以及 `scripts/build-widgets-aot.ps1`、`scripts/check-all.ps1` 的清單。
+2. 遵守 [ENGINEERING_STANDARDS.md](./ENGINEERING_STANDARDS.md)（`#![forbid(unsafe_code)]`、Clippy pedantic 零警告、不得 `unwrap`）。
+3. 提交前執行 `.\scripts\check-all.ps1`，並更新 [BASE_WIDGETS_CHECKLIST.md](./BASE_WIDGETS_CHECKLIST.md)。
+4. 分支與提交訊息格式見 [GENERAL_GUIDELINES.md](./GENERAL_GUIDELINES.md)。

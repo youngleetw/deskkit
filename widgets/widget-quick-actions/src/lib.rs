@@ -38,6 +38,13 @@ impl MixerDevice {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuickStyle {
+    ControlCenter,
+    MixerFocus,
+    PowerDeck,
+}
+
 /// 音量與多輸出裝置混音器小工具。
 #[derive(Debug)]
 pub struct QuickActionsWidget {
@@ -48,6 +55,7 @@ pub struct QuickActionsWidget {
     selected_idx: usize,
     volume_step: u8,
     switch_windows_default: bool,
+    style: QuickStyle,
 }
 
 impl Default for QuickActionsWidget {
@@ -60,21 +68,22 @@ impl Default for QuickActionsWidget {
             selected_idx: 0,
             volume_step: 5,
             switch_windows_default: true,
+            style: QuickStyle::ControlCenter,
         }
     }
 }
 
 impl QuickActionsWidget {
-    /// 格式化系統開機運行時間（例如 `已開機 2 天 04:15` 或 `已開機 03 小時 20 分`）。
+    /// 格式化系統開機運行時間（例如 `已開機 2 天 4 小時` 或 `已開機 3 小時 20 分`）。
     #[must_use]
     pub fn format_uptime(secs: u64) -> String {
         let days = secs / 86_400;
         let hours = (secs % 86_400) / 3_600;
         let mins = (secs % 3_600) / 60;
         if days > 0 {
-            format!("已開機 {days} 天 {hours:02}:{mins:02}")
+            format!("已開機 {days} 天 {hours} 小時")
         } else {
-            format!("已開機 {hours:02} 小時 {mins:02} 分")
+            format!("已開機 {hours} 小時 {mins} 分")
         }
     }
 
@@ -108,6 +117,13 @@ impl QuickActionsWidget {
                     "audio_devices_state" => {
                         self.parse_devices_state(val, prev_selected_id.as_deref());
                     }
+                    "display_style" => {
+                        self.style = match val {
+                            "mixer_focus" => QuickStyle::MixerFocus,
+                            "power_deck" => QuickStyle::PowerDeck,
+                            _ => QuickStyle::ControlCenter,
+                        };
+                    }
                     _ => {}
                 }
             }
@@ -120,7 +136,7 @@ impl QuickActionsWidget {
             .filter_map(|entry| {
                 let mut parts = entry.split('|');
                 let id = parts.next()?.trim().to_string();
-                let name = parts.next()?.trim().to_string();
+                let name = clean_device_name(parts.next()?);
                 let vol = parts.next()?.trim().parse::<u8>().ok()?.min(100);
                 let muted = parts.next()?.trim() == "1";
                 let is_default = parts.next().is_some_and(|s| s.trim() == "1");
@@ -305,256 +321,409 @@ impl Widget for QuickActionsWidget {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
-        let active_dev = self.selected_device();
-        let (vol_pct, muted, dev_name, speaker_icon) = if let Some(dev) = active_dev {
-            (
-                Some(dev.volume_pct),
-                dev.muted,
-                dev.name.clone(),
-                dev.icon(),
-            )
-        } else {
-            (
-                self.volume_pct,
-                self.muted,
-                "主輸出".to_string(),
-                if self.muted {
-                    "speaker_mute"
-                } else {
-                    "speaker"
-                },
-            )
-        };
-
-        let vol_val = vol_pct.unwrap_or(0);
-        let vol_ratio = if muted {
-            0.0
-        } else {
-            f32::from(vol_val) / 100.0
-        };
-        let vol_color = if muted {
-            SemanticColor::Warning
-        } else {
-            SemanticColor::Accent
-        };
-        let vol_text = match vol_pct {
-            Some(_) if muted => "--".to_string(),
-            Some(v) => format!("{v}%"),
-            None => "--".to_string(),
-        };
-        let mute_toggle_icon = if muted { "speaker" } else { "speaker_mute" };
-        let uptime_text = format!("[uptime] {}", Self::format_uptime_compact(self.uptime_secs));
-
         match ctx.size {
-            WidgetSize::Small2x2 => UiNode::VStack {
-                gap: 8.0,
-                padding: 16.0,
-                children: vec![
-                    UiNode::ProgressBar {
-                        label: format!("[{speaker_icon}]"),
-                        ratio: vol_ratio,
-                        value_text: vol_text,
-                        color: vol_color,
-                    },
-                    UiNode::Spacer,
-                    UiNode::Grid {
-                        columns: 3,
-                        gap: 6.0,
-                        padding: 0.0,
-                        children: vec![
-                            UiNode::Button {
-                                action_id: "vol_down".to_string(),
-                                label: String::new(),
-                                icon: Some("vol_down".to_string()),
-                            },
-                            UiNode::Button {
-                                action_id: "toggle_mute".to_string(),
-                                label: String::new(),
-                                icon: Some(mute_toggle_icon.to_string()),
-                            },
-                            UiNode::Button {
-                                action_id: "vol_up".to_string(),
-                                label: String::new(),
-                                icon: Some("vol_up".to_string()),
-                            },
-                        ],
-                    },
-                ],
-            },
-            WidgetSize::Medium4x2 => {
-                // 頂部：可點擊切換輸出裝置的膠囊 + 即時百分比
-                let device_badge = if self.devices.len() > 1 {
-                    format!(
-                        "{dev_name} ({}/{})",
-                        self.selected_idx + 1,
-                        self.devices.len()
-                    )
-                } else {
-                    dev_name
-                };
-                UiNode::VStack {
-                    gap: 8.0,
-                    padding: 15.0,
-                    children: vec![
-                        UiNode::HStack {
-                            gap: 8.0,
-                            padding: 0.0,
-                            children: vec![
-                                UiNode::Button {
-                                    action_id: "next_device".to_string(),
-                                    label: device_badge,
-                                    icon: Some(speaker_icon.to_string()),
-                                },
-                                UiNode::Spacer,
-                                UiNode::Text {
-                                    content: vol_text,
-                                    size: 14.0,
-                                    weight: 600,
-                                    color: vol_color,
-                                    tabular_nums: true,
-                                    ellipsis: false,
-                                },
-                            ],
-                        },
-                        UiNode::ProgressBar {
-                            label: String::new(),
-                            ratio: vol_ratio,
-                            value_text: String::new(),
-                            color: vol_color,
-                        },
-                        UiNode::Spacer,
-                        UiNode::Grid {
-                            columns: 3,
-                            gap: 10.0,
-                            padding: 0.0,
-                            children: vec![
-                                UiNode::Button {
-                                    action_id: "vol_down".to_string(),
-                                    label: String::new(),
-                                    icon: Some("vol_down".to_string()),
-                                },
-                                UiNode::Button {
-                                    action_id: "toggle_mute".to_string(),
-                                    label: String::new(),
-                                    icon: Some(mute_toggle_icon.to_string()),
-                                },
-                                UiNode::Button {
-                                    action_id: "vol_up".to_string(),
-                                    label: String::new(),
-                                    icon: Some("vol_up".to_string()),
-                                },
-                            ],
-                        },
-                    ],
-                }
-            }
-            WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => {
-                // 大尺寸多裝置混音器：同時控制多部輸出端點音量與切換預設輸出
-                let mut rows = vec![UiNode::HStack {
-                    gap: 8.0,
-                    padding: 0.0,
-                    children: vec![
-                        UiNode::Text {
-                            content: "[speaker] 混音器".to_string(),
-                            size: 12.5,
-                            weight: 600,
-                            color: SemanticColor::Accent,
-                            tabular_nums: false,
-                            ellipsis: true,
-                        },
-                        UiNode::Spacer,
-                        UiNode::caption(uptime_text, 11.0, true),
-                    ],
-                }];
+            WidgetSize::Small2x2 => self.render_small(),
+            WidgetSize::Medium4x2 => self.render_medium(),
+            WidgetSize::Large4x4 => self.render_large(),
+            WidgetSize::XLarge6x4 => self.render_xlarge(),
+        }
+    }
+}
 
-                if self.devices.is_empty() {
-                    rows.push(UiNode::ProgressBar {
-                        label: format!("[{speaker_icon}] {dev_name}"),
-                        ratio: vol_ratio,
-                        value_text: vol_text,
-                        color: vol_color,
-                    });
-                    rows.push(UiNode::Grid {
-                        columns: 3,
-                        gap: 8.0,
-                        padding: 0.0,
-                        children: vec![
-                            UiNode::Button {
-                                action_id: "vol_down".to_string(),
-                                label: String::new(),
-                                icon: Some("vol_down".to_string()),
-                            },
-                            UiNode::Button {
-                                action_id: "toggle_mute".to_string(),
-                                label: String::new(),
-                                icon: Some(mute_toggle_icon.to_string()),
-                            },
-                            UiNode::Button {
-                                action_id: "vol_up".to_string(),
-                                label: String::new(),
-                                icon: Some("vol_up".to_string()),
-                            },
-                        ],
-                    });
-                } else {
-                    for (idx, dev) in self.devices.iter().take(3).enumerate() {
-                        let d_color = if dev.muted {
-                            SemanticColor::Warning
-                        } else if dev.is_default {
-                            SemanticColor::Accent
-                        } else {
-                            SemanticColor::Success
-                        };
-                        let d_val = if dev.muted {
-                            "--".to_string()
-                        } else {
-                            format!("{}%", dev.volume_pct)
-                        };
-                        let d_ratio = if dev.muted {
+/// 建立純圖示膠囊按鈕。
+fn icon_button(action_id: impl Into<String>, icon: &str) -> UiNode {
+    UiNode::Button {
+        action_id: action_id.into(),
+        label: String::new(),
+        icon: Some(icon.to_string()),
+    }
+}
+
+/// 將過長名稱截短為至多 `max_chars` 個字元（含結尾刪節號）。
+fn shorten(name: &str, max_chars: usize) -> String {
+    if name.chars().count() > max_chars {
+        name.chars()
+            .take(max_chars.saturating_sub(1))
+            .chain(std::iter::once('…'))
+            .collect()
+    } else {
+        name.to_string()
+    }
+}
+
+/// 去掉裝置名稱中的「(R)」「(TM)」「®」「™」等商標字樣，並收斂多餘空白。
+fn clean_device_name(raw: &str) -> String {
+    let mut name = raw.to_string();
+    for mark in [
+        "(R)", "(r)", "(TM)", "(tm)", "(Tm)", "(C)", "(c)", "®", "™", "©",
+    ] {
+        name = name.replace(mark, "");
+    }
+    name.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 卡片標題（13 / 600 主文字色）。
+fn title_text(content: String) -> UiNode {
+    UiNode::Text {
+        content,
+        size: 13.0,
+        weight: 600,
+        color: SemanticColor::Primary,
+        tabular_nums: false,
+        ellipsis: true,
+    }
+}
+
+/// 卡片副標（12 / 次要色）：目前輸出裝置名稱。
+fn subtitle_text(content: String) -> UiNode {
+    UiNode::caption(content, 12.0, false)
+}
+
+/// 「音量」標題 + 目前輸出裝置名稱副標（兩行緊貼為一組）。
+///
+/// 外層包一層橫列：直欄會參與剩餘高度分配，包起來後標題組只佔內容高度。
+fn volume_header(device_name: String) -> UiNode {
+    UiNode::HStack {
+        gap: 0.0,
+        padding: 0.0,
+        children: vec![
+            UiNode::VStack {
+                gap: 0.0,
+                padding: 0.0,
+                children: vec![title_text("音量".to_string()), subtitle_text(device_name)],
+            },
+            UiNode::Spacer,
+        ],
+    }
+}
+
+/// 靜音鍵圖示反映目前狀態：未靜音為喇叭、已靜音為喇叭加斜線。
+const fn mute_state_icon(muted: bool) -> &'static str {
+    if muted { "speaker_mute" } else { "speaker" }
+}
+
+/// 目前作用中輸出的顯示狀態（選取的裝置，或無裝置清單時的系統主輸出）。
+struct ActiveOutput {
+    name: String,
+    ratio: f32,
+    color: SemanticColor,
+    value_text: String,
+    mute_icon: &'static str,
+}
+
+impl QuickActionsWidget {
+    fn active_output(&self) -> ActiveOutput {
+        let (vol_pct, muted, name) = if let Some(dev) = self.selected_device() {
+            (Some(dev.volume_pct), dev.muted, dev.name.clone())
+        } else {
+            (self.volume_pct, self.muted, "主輸出".to_string())
+        };
+        ActiveOutput {
+            name,
+            ratio: if muted {
+                0.0
+            } else {
+                f32::from(vol_pct.unwrap_or(0)) / 100.0
+            },
+            color: if muted {
+                SemanticColor::Warning
+            } else {
+                SemanticColor::Accent
+            },
+            value_text: match vol_pct {
+                Some(_) if muted => "靜音".to_string(),
+                Some(v) => format!("{v}%"),
+                None => "--".to_string(),
+            },
+            mute_icon: mute_state_icon(muted),
+        }
+    }
+
+    /// 音量大數字（卡片焦點）：「%」與數字同字級、同色，為同一段文字。
+    fn hero_text(out: &ActiveOutput, size: f32) -> UiNode {
+        UiNode::Text {
+            content: out.value_text.clone(),
+            size,
+            weight: 500,
+            color: SemanticColor::Primary,
+            tabular_nums: true,
+            ellipsis: false,
+        }
+    }
+
+    /// 輸出裝置清單：小標「輸出裝置」+ 固定列距由上往下排的裝置列（不拉滿高度，空白留在底部）。
+    ///
+    /// 列高 30 DIP；不超過 `roomy_rows` 台時列距 56 DIP，更多台時收緊為 40 DIP 以免溢出。
+    fn device_list(&self, max_rows: usize, roomy_rows: usize) -> UiNode {
+        let shown = self.devices.len().min(max_rows);
+        let rows = self
+            .devices
+            .iter()
+            .take(max_rows)
+            .enumerate()
+            .map(|(idx, dev)| Self::device_row(idx, dev))
+            .collect();
+        UiNode::VStack {
+            gap: 8.0,
+            padding: 0.0,
+            children: vec![
+                UiNode::Text {
+                    content: "輸出裝置".to_string(),
+                    size: 12.0,
+                    weight: 500,
+                    color: SemanticColor::Secondary,
+                    tabular_nums: false,
+                    ellipsis: true,
+                },
+                UiNode::VStack {
+                    gap: if shown <= roomy_rows { 26.0 } else { 10.0 },
+                    padding: 0.0,
+                    children: rows,
+                },
+            ],
+        }
+    }
+
+    fn volume_bar(out: &ActiveOutput) -> UiNode {
+        UiNode::ProgressBar {
+            label: String::new(),
+            ratio: out.ratio,
+            value_text: String::new(),
+            color: out.color,
+        }
+    }
+
+    /// 作用中輸出的「− / 靜音 / +」純圖示鈕。
+    fn volume_buttons(out: &ActiveOutput) -> Vec<UiNode> {
+        vec![
+            icon_button("vol_down", "vol_down"),
+            icon_button("toggle_mute", out.mute_icon),
+            icon_button("vol_up", "vol_up"),
+        ]
+    }
+
+    /// 作用中輸出的「− / +」純圖示鈕（靜音鍵已在該裝置自己的列上）。
+    fn step_buttons() -> Vec<UiNode> {
+        vec![
+            icon_button("vol_down", "vol_down"),
+            icon_button("vol_up", "vol_up"),
+        ]
+    }
+
+    /// 帶圖示與標籤的開機時間小字；尚無資料時回傳 `None`。
+    fn uptime_caption(&self) -> Option<UiNode> {
+        (self.uptime_secs > 0).then(|| {
+            UiNode::caption(
+                format!("[uptime] {}", Self::format_uptime(self.uptime_secs)),
+                11.0,
+                true,
+            )
+        })
+    }
+
+    /// 底部系統列：左側開機時間、右側僅一顆帶文字說明的「鎖定電腦」鈕
+    /// （重新整理與工作管理員不上卡面，動作仍由 `on_action` 提供）。
+    fn system_row(&self) -> UiNode {
+        let mut children = Vec::with_capacity(3);
+        children.extend(self.uptime_caption());
+        children.push(UiNode::Spacer);
+        children.push(UiNode::Button {
+            action_id: "lock_pc".to_string(),
+            label: "鎖定電腦".to_string(),
+            icon: Some("lock".to_string()),
+        });
+        UiNode::HStack {
+            gap: 6.0,
+            padding: 0.0,
+            children,
+        }
+    }
+
+    /// 單一輸出裝置列：名稱 + 百分比、音量條，列尾只有一顆靜音鈕（音量以進度條呈現）。
+    fn device_row(idx: usize, dev: &MixerDevice) -> UiNode {
+        let color = if dev.muted {
+            SemanticColor::Warning
+        } else if dev.is_default {
+            SemanticColor::Accent
+        } else {
+            SemanticColor::Success
+        };
+        UiNode::HStack {
+            gap: 10.0,
+            padding: 0.0,
+            children: vec![
+                UiNode::VStack {
+                    gap: 0.0,
+                    padding: 0.0,
+                    children: vec![UiNode::ProgressBar {
+                        label: format!("[{}] {}", dev.icon(), dev.name),
+                        ratio: if dev.muted {
                             0.0
                         } else {
                             f32::from(dev.volume_pct) / 100.0
-                        };
-                        let d_mute_icon = if dev.muted { "speaker" } else { "speaker_mute" };
-                        rows.push(UiNode::ProgressBar {
-                            label: format!("[{}] {}", dev.icon(), dev.name),
-                            ratio: d_ratio,
-                            value_text: d_val,
-                            color: d_color,
-                        });
-                        rows.push(UiNode::Grid {
-                            columns: 3,
-                            gap: 6.0,
-                            padding: 0.0,
-                            children: vec![
-                                UiNode::Button {
-                                    action_id: format!("vol_down:{idx}"),
-                                    label: String::new(),
-                                    icon: Some("vol_down".to_string()),
-                                },
-                                UiNode::Button {
-                                    action_id: format!("toggle_mute:{idx}"),
-                                    label: String::new(),
-                                    icon: Some(d_mute_icon.to_string()),
-                                },
-                                UiNode::Button {
-                                    action_id: format!("vol_up:{idx}"),
-                                    label: String::new(),
-                                    icon: Some("vol_up".to_string()),
-                                },
-                            ],
-                        });
-                    }
-                }
+                        },
+                        value_text: if dev.muted {
+                            "靜音".to_string()
+                        } else {
+                            format!("{}%", dev.volume_pct)
+                        },
+                        color,
+                    }],
+                },
+                icon_button(format!("toggle_mute:{idx}"), mute_state_icon(dev.muted)),
+            ],
+        }
+    }
 
+    fn render_small(&self) -> UiNode {
+        let out = self.active_output();
+        UiNode::VStack {
+            gap: 4.0,
+            padding: 16.0,
+            children: vec![
+                title_text(out.name.clone()),
+                Self::hero_text(&out, 34.0),
+                Self::volume_bar(&out),
+                UiNode::Spacer,
+                UiNode::HStack {
+                    gap: 6.0,
+                    padding: 0.0,
+                    children: Self::volume_buttons(&out),
+                },
+            ],
+        }
+    }
+
+    fn render_medium(&self) -> UiNode {
+        let out = self.active_output();
+        // 卡面常駐按鈕只留「− / 靜音 / +」三顆；切換輸出裝置不上卡面（動作仍保留）
+        let mut hero = vec![Self::hero_text(&out, 34.0), UiNode::Spacer];
+        hero.extend(Self::volume_buttons(&out));
+
+        let mut children = vec![
+            title_text(shorten(&out.name, 30)),
+            UiNode::HStack {
+                gap: 6.0,
+                padding: 0.0,
+                children: hero,
+            },
+            Self::volume_bar(&out),
+        ];
+        children.push(UiNode::Spacer);
+        children.extend(self.uptime_caption());
+        UiNode::VStack {
+            gap: 2.0,
+            padding: 16.0,
+            children,
+        }
+    }
+
+    fn render_large(&self) -> UiNode {
+        let out = self.active_output();
+        let mut children = vec![volume_header(out.name.clone())];
+        if self.devices.len() <= 1 {
+            // 沒有可並列的裝置清單：以弧形儀表撐起卡片，避免單列音量條下方大片留白
+            children.push(Self::volume_gauge(&out));
+            children.push(Self::centered_volume_buttons(&out));
+        } else {
+            // 主輸出：大數字 + 「− / +」；各裝置列只留一顆靜音鍵
+            let mut hero = vec![Self::hero_text(&out, 34.0), UiNode::Spacer];
+            hero.extend(Self::step_buttons());
+            children.push(UiNode::HStack {
+                gap: 6.0,
+                padding: 0.0,
+                children: hero,
+            });
+            // 裝置清單以固定列距由上往下排（清單直欄吸收剩餘高度，空白留在系統列上方）
+            children.push(self.device_list(4, 3));
+        }
+        children.push(self.system_row());
+        UiNode::VStack {
+            gap: 6.0,
+            padding: 16.0,
+            children,
+        }
+    }
+
+    /// 主輸出音量的弧形儀表（中央顯示百分比或「靜音」）。
+    fn volume_gauge(out: &ActiveOutput) -> UiNode {
+        UiNode::ArcGauge {
+            label: String::new(),
+            ratio: out.ratio,
+            value_text: out.value_text.clone(),
+            color: out.color,
+        }
+    }
+
+    /// 水平置中的「− / 靜音 / +」圖示鈕列。
+    fn centered_volume_buttons(out: &ActiveOutput) -> UiNode {
+        Self::centered_buttons(Self::volume_buttons(out))
+    }
+
+    /// 水平置中的圖示鈕列。
+    fn centered_buttons(buttons: Vec<UiNode>) -> UiNode {
+        let mut controls = vec![UiNode::Spacer];
+        controls.extend(buttons);
+        controls.push(UiNode::Spacer);
+        UiNode::HStack {
+            gap: 8.0,
+            padding: 0.0,
+            children: controls,
+        }
+    }
+
+    fn render_xlarge(&self) -> UiNode {
+        let out = self.active_output();
+        // 左欄寬度取決於內容：過長的裝置名稱先截短，避免擠壓右欄的裝置清單
+        let short_name = shorten(&out.name, 18);
+        // 左欄：主輸出的「− / +」置中緊接在儀表正下方（與儀表同一直欄、零間距）；
+        // 靜音鍵在右欄各裝置列上（無裝置清單時才放在左欄）。
+        // 底部墊一列空白讓儀表區接近正方形：弧形下緣與按鈕之間不留多餘高度，
+        // 按鈕也不與右欄底部系統列落在同一基線
+        let left = vec![
+            volume_header(short_name),
+            UiNode::VStack {
+                gap: 0.0,
+                padding: 0.0,
+                children: vec![
+                    Self::volume_gauge(&out),
+                    if self.devices.is_empty() {
+                        Self::centered_volume_buttons(&out)
+                    } else {
+                        Self::centered_buttons(Self::step_buttons())
+                    },
+                ],
+            },
+            UiNode::caption(" ", 26.0, false),
+        ];
+
+        // 右欄：小標「輸出裝置」下方以固定列距排列裝置列（每列只留一顆靜音鍵），
+        // 剩餘高度留在清單與底部系統列之間
+        let right = vec![
+            if self.devices.is_empty() {
+                UiNode::Spacer
+            } else {
+                self.device_list(5, 4)
+            },
+            self.system_row(),
+        ];
+
+        UiNode::HStack {
+            gap: 20.0,
+            padding: 16.0,
+            children: vec![
                 UiNode::VStack {
                     gap: 8.0,
-                    padding: 16.0,
-                    children: rows,
-                }
-            }
+                    padding: 0.0,
+                    children: left,
+                },
+                UiNode::VStack {
+                    gap: 8.0,
+                    padding: 0.0,
+                    children: right,
+                },
+            ],
         }
     }
 }
@@ -567,12 +736,46 @@ mod tests {
 
     use super::*;
 
+    /// 4x4 / 6x4：標題「音量」+ 裝置名稱副標、靜音鍵圖示反映狀態、鎖定鈕帶文字說明。
+    fn assert_volume_header_and_mute_icons(w: &mut QuickActionsWidget) {
+        // 4x4 / 6x4：標題為「音量」，裝置名稱為 12 DIP 次要色副標；靜音鍵圖示反映狀態
+        assert!(w.on_action("toggle_mute:1"));
+        for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+            let flat = w
+                .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+                .to_flat_nodes();
+            assert!(matches!(
+                flat.iter().find_map(|n| match &n.kind {
+                    deskkit_sdk::FlatNodeKind::Text { content, size, weight, color, .. } =>
+                        Some((content.as_str(), *size, *weight, *color)),
+                    _ => None,
+                }),
+                Some(("音量", s, 600, SemanticColor::Primary)) if (s - 13.0).abs() < f32::EPSILON
+            ));
+            let icon_of = |action: &str| {
+                flat.iter().find_map(|n| match &n.kind {
+                    deskkit_sdk::FlatNodeKind::Button {
+                        action_id, icon, ..
+                    } if action_id == action => icon.clone(),
+                    _ => None,
+                })
+            };
+            assert_eq!(icon_of("toggle_mute:0").as_deref(), Some("speaker"));
+            assert_eq!(icon_of("toggle_mute:1").as_deref(), Some("speaker_mute"));
+            assert!(flat.iter().any(|n| matches!(
+                &n.kind,
+                deskkit_sdk::FlatNodeKind::Button { action_id, label, .. }
+                    if action_id == "lock_pc" && label == "鎖定電腦"
+            )));
+        }
+    }
+
     #[test]
     fn updates_volume_mixer_devices_and_handles_quick_actions() {
         let mut w = QuickActionsWidget::default();
         assert!(
             w.on_init(
-                "volume_step = 5\naudio_devices_state = d1|Realtek Audio|70|0|1;d2|AirPods Pro|45|0|0"
+                "volume_step = 5\naudio_devices_state = d1|Realtek(R) Audio|70|0|1;d2|AirPods Pro|45|0|0"
             )
             .is_ok()
         );
@@ -592,7 +795,7 @@ mod tests {
         assert!(!w.on_telemetry(&batch));
         assert_eq!(
             QuickActionsWidget::format_uptime(90_060),
-            "已開機 1 天 01:01"
+            "已開機 1 天 1 小時"
         );
 
         assert!(w.on_action("next_device"));
@@ -601,9 +804,77 @@ mod tests {
         assert!(w.on_action("vol_down:0"));
         assert!(!w.on_action("lock_pc"));
 
-        let ctx = FrameContext::for_size(WidgetSize::Medium4x2, ThemeMode::Dark, 1.0);
-        assert!(matches!(w.on_render(&ctx), UiNode::VStack { .. }));
-        let large_ctx = FrameContext::for_size(WidgetSize::Large4x4, ThemeMode::Dark, 1.0);
-        assert!(matches!(w.on_render(&large_ctx), UiNode::VStack { .. }));
+        let button_ids = |size: WidgetSize| -> Vec<String> {
+            let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+            w.on_render(&ctx)
+                .to_flat_nodes()
+                .into_iter()
+                .filter_map(|n| match n.kind {
+                    deskkit_sdk::FlatNodeKind::Button { action_id, .. } => Some(action_id),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 小／中尺寸：只有主輸出的 − / 靜音 / + 三顆圖示鈕
+        for size in [WidgetSize::Small2x2, WidgetSize::Medium4x2] {
+            assert_eq!(button_ids(size), ["vol_down", "toggle_mute", "vol_up"]);
+        }
+
+        // 4x4：主輸出 − / +，每個輸出裝置一列只有一顆靜音鍵，底部系統鈕只留鎖定
+        assert_eq!(
+            button_ids(WidgetSize::Large4x4),
+            [
+                "vol_down",
+                "vol_up",
+                "toggle_mute:0",
+                "toggle_mute:1",
+                "lock_pc"
+            ]
+        );
+        // 6x4：同樣精簡
+        assert_eq!(
+            button_ids(WidgetSize::XLarge6x4),
+            [
+                "vol_down",
+                "vol_up",
+                "toggle_mute:0",
+                "toggle_mute:1",
+                "lock_pc"
+            ]
+        );
+        // 不在卡面上的動作仍保留行為
+        assert!(w.on_action("vol_up:1"));
+        assert!(w.on_action("select_device:0"));
+        assert!(!w.on_action("refresh_devices"));
+        assert!(!w.on_action("open_taskmgr"));
+
+        // 裝置名稱去掉「(R)」「(TM)」等商標字樣
+        assert_eq!(clean_device_name(" Realtek(R) Audio "), "Realtek Audio");
+        assert_eq!(
+            clean_device_name("Intel(R) Display(TM) Audio®"),
+            "Intel Display Audio"
+        );
+        let ctx = FrameContext::for_size(WidgetSize::Large4x4, ThemeMode::Dark, 1.0);
+        assert!(
+            w.on_render(&ctx)
+                .to_flat_nodes()
+                .iter()
+                .all(|n| match &n.kind {
+                    deskkit_sdk::FlatNodeKind::Text { content, .. } => !content.contains("(R)"),
+                    deskkit_sdk::FlatNodeKind::ProgressBar { label, .. } => !label.contains("(R)"),
+                    _ => true,
+                })
+        );
+
+        assert_volume_header_and_mute_icons(&mut w);
+
+        // 開機時間必須帶圖示與「已開機」標籤，不使用無說明的縮寫
+        let ctx = FrameContext::for_size(WidgetSize::Large4x4, ThemeMode::Dark, 1.0);
+        assert!(w.on_render(&ctx).to_flat_nodes().iter().any(|n| matches!(
+            &n.kind,
+            deskkit_sdk::FlatNodeKind::Text { content, .. }
+                if content.starts_with("[uptime] 已開機")
+        )));
     }
 }

@@ -7,7 +7,9 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
+use std::fmt::Write as _;
 
+use deskkit_common::{FilesystemPermission, WidgetManifest};
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject};
 use windows::Win32::System::DataExchange::{
@@ -21,7 +23,8 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, MSG, RegisterClassExW, SM_CXSCREEN,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING,
+    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MSG, MessageBoxW, RegisterClassExW, SM_CXSCREEN,
     SM_CYSCREEN, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
     TranslateMessage, WM_CLOSE, WM_COMMAND, WM_NCCREATE, WM_SETFONT, WNDCLASSEXW, WS_BORDER,
     WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_POPUPWINDOW, WS_SYSMENU, WS_TABSTOP,
@@ -377,5 +380,128 @@ pub fn pick_package_folder_dialog() -> Option<std::path::PathBuf> {
         let path_str = pwstr.to_string().ok();
         CoTaskMemFree(Some(pwstr.0.cast()));
         path_str.map(std::path::PathBuf::from)
+    }
+}
+
+/// 產生第三方小工具安裝權限確認摘要文字（純函式，供安裝對話框與 `wgt install` 共用）。
+#[must_use]
+pub fn format_permission_consent_text(manifest: &WidgetManifest) -> String {
+    let mut out = String::with_capacity(512);
+    let author = if manifest.widget.author.trim().is_empty() {
+        "未署名開發者"
+    } else {
+        manifest.widget.author.trim()
+    };
+    let _ = writeln!(
+        out,
+        "即將安裝／升級小工具套件：{} (v{})",
+        manifest.widget.name, manifest.widget.version
+    );
+    let _ = writeln!(out, "套件 ID：{}", manifest.widget.id);
+    let _ = writeln!(out, "開發者：{author}");
+    let _ = writeln!(out, "\n此套件要求以下沙盒權限：");
+
+    if manifest.permissions.telemetry.is_empty() {
+        let _ = writeln!(out, "• 系統遙測：無");
+    } else {
+        let _ = writeln!(
+            out,
+            "• 系統遙測：{}",
+            manifest.permissions.telemetry.join(", ")
+        );
+    }
+
+    if manifest.permissions.network_http.is_empty() {
+        let _ = writeln!(out, "• 網路連線：完全離線（無白名單網域）");
+    } else {
+        let _ = writeln!(
+            out,
+            "• 網路白名單：{}",
+            manifest.permissions.network_http.join(", ")
+        );
+    }
+
+    let fs_label = match manifest.permissions.filesystem {
+        FilesystemPermission::None => "禁止本機檔案存取",
+        FilesystemPermission::IsolatedData => "僅限該小工具專屬隔離資料目錄（含容量配額）",
+    };
+    let _ = writeln!(out, "• 檔案系統：{fs_label}");
+    let _ = writeln!(
+        out,
+        "• 剪貼簿寫入：{}",
+        if manifest.permissions.clipboard_write {
+            "允許"
+        } else {
+            "禁止"
+        }
+    );
+    let _ = writeln!(
+        out,
+        "• 開啟連結／系統動作：{}",
+        if manifest.permissions.open_uri {
+            "允許（經宿主安全檢查）"
+        } else {
+            "禁止"
+        }
+    );
+    let _ = write!(out, "\n確認信任此來源並授予上述權限？");
+    out
+}
+
+/// 彈出第三方小工具「權限安裝確認對話框」（對應 `P1-04`、`SC-28`）；預設焦點為「否」，僅使用者明確點選「是」才回傳 `true`。
+#[must_use]
+pub fn show_permission_consent_dialog(manifest: &WidgetManifest) -> bool {
+    let body = format_permission_consent_text(manifest);
+    let body_w = HSTRING::from(body);
+    let title_w = HSTRING::from("DeskKit 小工具權限確認");
+    // SAFETY: 呼叫標準 Win32 `MessageBoxW`，傳入有效 UTF-16 `HSTRING` 指標。
+    let choice = unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(body_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    };
+    choice == IDYES
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_clear_permission_consent_summary() {
+        let manifest = WidgetManifest::from_toml_str(
+            r#"
+[widget]
+id = "com.example.weather"
+name = "天氣預報"
+version = "1.0.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2"]
+default_size = "small_2x2"
+author = "Example Studio"
+
+[permissions]
+telemetry = ["network.throughput"]
+network_http = ["api.open-meteo.com"]
+filesystem = "isolated_data"
+clipboard_write = true
+open_uri = false
+
+[refresh]
+mode = "interval"
+preferred_interval_ms = 60000
+"#,
+        )
+        .expect("valid manifest");
+        let summary = format_permission_consent_text(&manifest);
+        assert!(summary.contains("com.example.weather"));
+        assert!(summary.contains("Example Studio"));
+        assert!(summary.contains("network.throughput"));
+        assert!(summary.contains("api.open-meteo.com"));
+        assert!(summary.contains("隔離資料目錄"));
+        assert!(summary.contains("剪貼簿寫入：允許"));
     }
 }

@@ -5,6 +5,9 @@
 pub mod audio_mixer;
 pub mod collectors;
 pub mod hub;
+pub mod media_smtc;
+mod perf_collectors;
+pub mod weather_client;
 pub mod wireless_battery;
 pub mod worker;
 
@@ -15,5 +18,7 @@ pub use audio_mixer::{
 pub use collectors::{AudioControlCommand, WindowsTelemetryProvider, control_master_audio};
 pub use deskkit_common::RingBuffer;
 pub use hub::{TelemetryChannel, TelemetryHub, TelemetryProvider};
+pub use media_smtc::{MediaControlCommand, control_media_playback, sample_current_media};
+pub use weather_client::{DailyForecastItem, WeatherLiveState, fetch_live_weather_state};
 pub use wireless_battery::{LOW_BATTERY_THRESHOLD_PCT, collect_wireless_batteries, is_low_battery};
 pub use worker::{TelemetryWorker, TelemetryWorkerConfig, WM_APP_TELEMETRY};

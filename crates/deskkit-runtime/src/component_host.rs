@@ -3,20 +3,26 @@
 //! 雙重時間防護（Fuel + Epoch Interruption）、8 MiB 記憶體硬上限與 `memory_reservation` 調校、
 //! 零權限 WASI p2 沙盒、以及 Manifest 強制權限遮罩。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use deskkit_common::{
-    AlignMode, FlatNodeKind, FlatUiNode, JustifyMode, MaskedTelemetryBatch, SemanticColor,
-    StyleProps, ThemeMode, WidgetManifest, WidgetSize, WirelessDeviceKind,
+    AlignMode, FlatNodeKind, FlatUiNode, JustifyMode, MaskedTelemetryBatch, PerformanceBatch,
+    ProcessSample, SemanticColor, StyleProps, ThemeMode, WidgetManifest, WidgetSize,
+    WirelessDeviceKind,
 };
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap};
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
+use crate::isolation::{
+    DEFAULT_HTTP_WINDOW_SECS, HttpTrafficQuota, WidgetStorageIsolation, is_blocked_ssrf_host,
+};
 use crate::{ExecutionMetrics, RuntimeError, SandboxLimits, WidgetCircuitBreaker};
 
 #[allow(missing_docs, clippy::all, clippy::pedantic)]
@@ -28,6 +34,17 @@ mod wit_host {
 }
 
 use wit_host::deskkit::widget::{host_api, telemetry as wit_telemetry, types as wit_types};
+
+/// 宿主目前的本機時區偏移（相對 UTC 的分鐘數，已含日光節約）；由組裝層定期更新。
+static HOST_UTC_OFFSET_MINUTES: AtomicI32 = AtomicI32::new(0);
+
+/// 宿主附加於設定字串之本機時區鍵名（僅提供給 `[refresh] local_time = true` 的小工具）。
+pub const HOST_TZ_CONFIG_KEY: &str = "host_tz_offset_min";
+
+/// 更新宿主本機時區偏移（分鐘，東正西負）；回傳數值是否與先前不同。
+pub fn set_host_utc_offset_minutes(minutes: i32) -> bool {
+    HOST_UTC_OFFSET_MINUTES.swap(minutes, Ordering::Relaxed) != minutes
+}
 
 /// 傳遞給 WASM Component `on-render` 的幀上下文。
 #[derive(Debug, Clone, Copy)]
@@ -57,15 +74,14 @@ pub enum HostActionRequest {
     OpenUri(String),
 }
 
-/// 單一小工具的隔離宿主狀態（含零權限 WASI、受限 KV 與權限白名單）。
+/// 單一小工具的隔離宿主狀態（含零權限 WASI、持久化受限 KV、隔離資料夾與 HTTP 流量配額）。
 struct ComponentStoreState {
     manifest: WidgetManifest,
     limits: StoreLimits,
     wasi: WasiCtx,
     table: ResourceTable,
-    kv: HashMap<String, String>,
-    kv_bytes: usize,
-    max_kv_bytes: usize,
+    storage: WidgetStorageIsolation,
+    http_quota: HttpTrafficQuota,
     next_wakeup_ms: Option<u64>,
     pending_actions: Vec<HostActionRequest>,
 }
@@ -84,25 +100,11 @@ impl wit_telemetry::Host for ComponentStoreState {}
 
 impl host_api::Host for ComponentStoreState {
     fn kv_get(&mut self, key: String) -> Option<String> {
-        self.kv.get(&key).cloned()
+        self.storage.kv_get(&key)
     }
 
     fn kv_set(&mut self, key: String, value: String) -> Result<(), String> {
-        let prev_size = self.kv.get(&key).map_or(0, |old| key.len() + old.len());
-        let next_size = key.len() + value.len();
-        let projected = self
-            .kv_bytes
-            .saturating_sub(prev_size)
-            .saturating_add(next_size);
-        if projected > self.max_kv_bytes {
-            return Err(format!(
-                "KV quota exceeded ({projected} > {} bytes)",
-                self.max_kv_bytes
-            ));
-        }
-        self.kv_bytes = projected;
-        self.kv.insert(key, value);
-        Ok(())
+        self.storage.kv_set(key, value)
     }
 
     fn request_wakeup(&mut self, at_ms: u64) -> Result<(), String> {
@@ -111,7 +113,13 @@ impl host_api::Host for ComponentStoreState {
     }
 
     fn http_fetch(&mut self, req: host_api::HttpRequest) -> Result<host_api::HttpResponse, String> {
+        if !req.url.starts_with("https://") {
+            return Err("http_fetch only allows HTTPS endpoints".to_string());
+        }
         let host = extract_domain(&req.url).ok_or_else(|| "invalid URL".to_string())?;
+        if is_blocked_ssrf_host(host) {
+            return Err(format!("http_fetch rejected restricted host '{host}'"));
+        }
         let allowed = self
             .manifest
             .permissions
@@ -123,7 +131,19 @@ impl host_api::Host for ComponentStoreState {
                 "network_http permission denied for domain '{host}'"
             ));
         }
-        Err("http_fetch proxy not enabled in Phase 0".to_string())
+        let est_req_bytes = u64::try_from(
+            req.url.len()
+                + req
+                    .headers
+                    .iter()
+                    .map(|(k, v)| k.len() + v.len())
+                    .sum::<usize>(),
+        )
+        .unwrap_or(0)
+        .max(256);
+        self.http_quota
+            .check_and_record(Instant::now(), est_req_bytes)?;
+        Err("http_fetch outbound transport is disabled in offline-default Phase 1 host".to_string())
     }
 
     fn clipboard_write_text(&mut self, text: String) -> Result<(), String> {
@@ -173,22 +193,35 @@ fn extract_domain(url: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
-/// 共享 WASM Component Model 宿主引擎（支援 AOT `.cwasm` 零 JIT 毫秒載入、共享元件快取與 Fuel/Epoch 雙重保護）。
+/// 共享 WASM Component Model 宿主引擎（支援 AOT `.cwasm` 零 JIT 毫秒載入、共享元件快取、隔離儲存與 Fuel/Epoch 雙重保護）。
 pub struct WasmComponentHost {
     engine: Engine,
     linker: Linker<ComponentStoreState>,
     limits: SandboxLimits,
+    data_root: Option<PathBuf>,
     component_cache: Mutex<HashMap<String, Component>>,
     epoch_stop: Arc<AtomicBool>,
     epoch_thread: Option<JoinHandle<()>>,
 }
 
 impl WasmComponentHost {
-    /// 建立共享 WASM Component 沙盒宿主引擎並啟動低喚醒頻率 Epoch 牆鐘監控執行緒。
+    /// 建立共享 WASM Component 沙盒宿主引擎（純記憶體 KV，適用於無頭測試或 `wgt pack`）。
     ///
     /// # Errors
     /// `wasmtime` 引擎或 Host Linker 初始化失敗時回傳 [`RuntimeError::WasmEngine`]。
     pub fn new(limits: SandboxLimits) -> Result<Self, RuntimeError> {
+        Self::create(limits, None)
+    }
+
+    /// 建立具每小工具磁碟隔離儲存根目錄之共享 WASM Component 沙盒宿主引擎（正式宿主模式）。
+    ///
+    /// # Errors
+    /// `wasmtime` 引擎或 Host Linker 初始化失敗時回傳 [`RuntimeError::WasmEngine`]。
+    pub fn with_data_root(limits: SandboxLimits, data_root: PathBuf) -> Result<Self, RuntimeError> {
+        Self::create(limits, Some(data_root))
+    }
+
+    fn create(limits: SandboxLimits, data_root: Option<PathBuf>) -> Result<Self, RuntimeError> {
         let mut config = Config::new();
         config.wasm_component_model(true);
         config.consume_fuel(true);
@@ -200,6 +233,29 @@ impl WasmComponentHost {
         config.memory_guard_size(64 * 1024);
         config.memory_init_cow(true);
         config.max_wasm_stack(128 * 1024);
+
+        // 預編譯產物（`.cwasm`）要能拿到別台電腦載入：不採用建置機器偵測到的 CPU 擴充指令集，
+        // 固定以 Windows 11 硬體需求保證具備的指令集（SSE4.2 / POPCNT）為上限。
+        #[cfg(all(feature = "jit", target_arch = "x86_64", target_os = "windows"))]
+        {
+            config
+                .target("x86_64-pc-windows-msvc")
+                .map_err(|e| RuntimeError::WasmEngine(e.to_string()))?;
+            for flag in [
+                "has_sse3",
+                "has_ssse3",
+                "has_sse41",
+                "has_sse42",
+                "has_popcnt",
+            ] {
+                // SAFETY: 這些指令集是 Windows 11 支援的所有 x86-64 處理器的最低需求；
+                // 載入產物時 wasmtime 仍會再檢查一次目前處理器確實具備。
+                #[allow(unsafe_code)]
+                unsafe {
+                    config.cranelift_flag_enable(flag);
+                }
+            }
+        }
 
         let engine = Engine::new(&config).map_err(|e| RuntimeError::WasmEngine(e.to_string()))?;
         let mut linker: Linker<ComponentStoreState> = Linker::new(&engine);
@@ -230,6 +286,7 @@ impl WasmComponentHost {
             engine,
             linker,
             limits,
+            data_root,
             component_cache: Mutex::new(HashMap::new()),
             epoch_stop,
             epoch_thread,
@@ -261,6 +318,52 @@ impl WasmComponentHost {
         let component = unsafe { Component::deserialize(&self.engine, cwasm_bytes) }
             .map_err(|e| RuntimeError::WasmEngine(format!("AOT deserialize failed: {e}")))?;
         self.instantiate_loaded_component(manifest, &component)
+    }
+
+    /// 以多執行緒平行反序列化多個 AOT `.cwasm` 元件並放入快取（冷啟動加速）。
+    ///
+    /// 之後以相同快取鍵呼叫 [`Self::instantiate_precompiled_cached`] 會直接命中快取。
+    /// 個別檔案失敗時略過（稍後的實例化會回報實際錯誤）；已在快取中的鍵不重複載入。
+    pub fn preload_precompiled(&self, entries: &[(String, PathBuf)]) {
+        let pending: Vec<&(String, PathBuf)> = {
+            let Ok(guard) = self.component_cache.lock() else {
+                return;
+            };
+            let mut seen = std::collections::HashSet::new();
+            entries
+                .iter()
+                .filter(|(key, _)| !guard.contains_key(key) && seen.insert(key.as_str()))
+                .collect()
+        };
+        if pending.len() < 2 {
+            return;
+        }
+        let engine = &self.engine;
+        let loaded: Vec<(String, Component)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = pending
+                .iter()
+                .map(|(key, path)| {
+                    scope.spawn(move || {
+                        // 讀入記憶體後再反序列化（不以檔案對映載入，避免執行期間鎖住套件檔而擋下升級／移除）。
+                        let bytes = std::fs::read(path).ok()?;
+                        // SAFETY: `.cwasm` 產物由本機同版本 `precompile_component` 預編譯產生（或經簽章校驗），
+                        // 與 `instantiate_precompiled_cached` 的信任前提相同。
+                        #[allow(unsafe_code)]
+                        let component = unsafe { Component::deserialize(engine, &bytes) };
+                        component.ok().map(|c| (key.clone(), c))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok().flatten())
+                .collect()
+        });
+        if let Ok(mut guard) = self.component_cache.lock() {
+            for (key, component) in loaded {
+                guard.entry(key).or_insert(component);
+            }
+        }
     }
 
     /// 透過快取鍵載入並實例化 AOT `.cwasm` 元件：同類型多個小工具實例共享單一 `Component` 程式碼頁，
@@ -327,14 +430,34 @@ impl WasmComponentHost {
         // 零權限 WASI 沙盒：不繼承環境變數、不掛載檔案系統、不開啟網路
         let wasi = WasiCtxBuilder::new().build();
 
+        let storage = match self.data_root.as_deref() {
+            Some(root) => WidgetStorageIsolation::with_data_root(
+                root,
+                &manifest.widget.id,
+                manifest.permissions.filesystem,
+                self.limits.max_kv_bytes,
+                self.limits.max_isolated_dir_bytes,
+            )
+            .map_err(RuntimeError::PermissionDenied)?,
+            None => WidgetStorageIsolation::in_memory(
+                manifest.widget.id.clone(),
+                manifest.permissions.filesystem,
+                self.limits.max_kv_bytes,
+            ),
+        };
+        let http_quota = HttpTrafficQuota::new(
+            Duration::from_secs(DEFAULT_HTTP_WINDOW_SECS),
+            self.limits.max_http_requests_per_min,
+            self.limits.max_http_bytes_per_min,
+        );
+
         let state = ComponentStoreState {
             manifest: manifest.clone(),
             limits: store_limits,
             wasi,
             table: ResourceTable::new(),
-            kv: HashMap::new(),
-            kv_bytes: 0,
-            max_kv_bytes: self.limits.max_kv_bytes,
+            storage,
+            http_quota,
             next_wakeup_ms: None,
             pending_actions: Vec::new(),
         };
@@ -384,6 +507,20 @@ pub struct SandboxedComponentWidget {
 }
 
 impl SandboxedComponentWidget {
+    /// 為宣告 `[refresh] local_time = true` 的小工具於設定字串末尾附加本機時區偏移。
+    fn with_host_context<'a>(&self, config: &'a str) -> Cow<'a, str> {
+        if !self.manifest.refresh.local_time {
+            return Cow::Borrowed(config);
+        }
+        let offset = HOST_UTC_OFFSET_MINUTES.load(Ordering::Relaxed);
+        let separator = if config.is_empty() || config.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        Cow::Owned(format!("{config}{separator}{HOST_TZ_CONFIG_KEY}={offset}"))
+    }
+
     /// 取得此小工具之 `WidgetManifest`。
     #[must_use]
     pub const fn manifest(&self) -> &WidgetManifest {
@@ -394,6 +531,11 @@ impl SandboxedComponentWidget {
     #[must_use]
     pub fn next_wakeup_ms(&self) -> Option<u64> {
         self.store.data().next_wakeup_ms
+    }
+
+    /// 取出並清空小工具預約的喚醒時間戳：預約只對下一次喚醒有效，不會殘留到之後。
+    pub fn take_next_wakeup_ms(&mut self) -> Option<u64> {
+        self.store.data_mut().next_wakeup_ms.take()
     }
 
     /// 取出並清空小工具呼叫已核准 Host API（`clipboard-write-text` / `open-uri`）所排隊的宿主動作請求。
@@ -464,8 +606,9 @@ impl SandboxedComponentWidget {
     /// 沙盒限額超限、熔斷或小工具初始化回傳錯誤時回傳 [`RuntimeError`]。
     pub fn on_init(&mut self, config_toml: &str) -> Result<ExecutionMetrics, RuntimeError> {
         self.prepare_call()?;
+        let config_toml = self.with_host_context(config_toml);
         let started = Instant::now();
-        let res = self.bindings.call_on_init(&mut self.store, config_toml);
+        let res = self.bindings.call_on_init(&mut self.store, &config_toml);
         let (inner, metrics) = self.finish_call(started, res)?;
         inner.map_err(RuntimeError::WasmEngine)?;
         Ok(metrics)
@@ -480,10 +623,11 @@ impl SandboxedComponentWidget {
         config_toml: &str,
     ) -> Result<ExecutionMetrics, RuntimeError> {
         self.prepare_call()?;
+        let config_toml = self.with_host_context(config_toml);
         let started = Instant::now();
         let res = self
             .bindings
-            .call_on_config_changed(&mut self.store, config_toml);
+            .call_on_config_changed(&mut self.store, &config_toml);
         let (inner, metrics) = self.finish_call(started, res)?;
         inner.map_err(RuntimeError::WasmEngine)?;
         Ok(metrics)
@@ -497,9 +641,23 @@ impl SandboxedComponentWidget {
         &mut self,
         full_batch: &MaskedTelemetryBatch,
     ) -> Result<(bool, ExecutionMetrics), RuntimeError> {
+        self.on_telemetry_with_performance(full_batch, &PerformanceBatch::default())
+    }
+
+    /// 推送基礎遙測批次與進階效能批次給小工具（兩者皆於跨 WASM 邊界前依 Manifest 權限遮罩，
+    /// 未宣告 `cpu.cores` / `process.top` / `disk.io` / `gpu.detail` / `memory.detail` / `sensors.thermal` 者一律收到 `None`）。
+    ///
+    /// # Errors
+    /// 沙盒限額超限或執行異常時回傳 [`RuntimeError`]。
+    pub fn on_telemetry_with_performance(
+        &mut self,
+        full_batch: &MaskedTelemetryBatch,
+        full_performance: &PerformanceBatch,
+    ) -> Result<(bool, ExecutionMetrics), RuntimeError> {
         self.prepare_call()?;
         let masked = full_batch.mask_for_manifest(&self.manifest);
-        let wit_batch = to_wit_batch(&masked);
+        let masked_performance = full_performance.mask_for_manifest(&self.manifest);
+        let wit_batch = to_wit_batch(&masked, &masked_performance);
         let started = Instant::now();
         let res = self.bindings.call_on_telemetry(&mut self.store, &wit_batch);
         self.finish_call(started, res)
@@ -606,7 +764,20 @@ fn to_wit_ctx(ctx: ComponentFrameContext) -> wit_types::FrameContext {
     }
 }
 
-fn to_wit_batch(batch: &MaskedTelemetryBatch) -> wit_telemetry::MaskedTelemetryBatch {
+fn to_wit_process(p: &ProcessSample) -> wit_telemetry::ProcessSample {
+    wit_telemetry::ProcessSample {
+        name: p.name.clone(),
+        instances: p.instances,
+        cpu_pct: p.cpu_pct,
+        memory_bytes: p.memory_bytes,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn to_wit_batch(
+    batch: &MaskedTelemetryBatch,
+    performance: &PerformanceBatch,
+) -> wit_telemetry::MaskedTelemetryBatch {
     wit_telemetry::MaskedTelemetryBatch {
         timestamp_ms: batch.timestamp_ms,
         cpu: batch.cpu.as_ref().map(|c| wit_telemetry::CpuSnapshot {
@@ -689,6 +860,89 @@ fn to_wit_batch(batch: &MaskedTelemetryBatch) -> wit_telemetry::MaskedTelemetryB
             vram_used_bytes: g.vram_used_bytes,
             vram_total_bytes: g.vram_total_bytes,
             adapter_name: g.adapter_name.clone(),
+        }),
+        media: batch.media.as_ref().map(|m| wit_telemetry::MediaSnapshot {
+            title: m.title.clone(),
+            artist: m.artist.clone(),
+            album: m.album.clone(),
+            source_app: m.source_app.clone(),
+            is_playing: m.is_playing,
+            position_secs: m.position_secs,
+            duration_secs: m.duration_secs,
+        }),
+        cpu_cores: performance
+            .cpu_cores
+            .as_ref()
+            .map(|c| wit_telemetry::CpuCoresSnapshot {
+                cores: c
+                    .cores
+                    .iter()
+                    .map(|core| wit_telemetry::CpuCoreSample {
+                        utility_pct: core.utility_pct,
+                        frequency_mhz: core.frequency_mhz,
+                    })
+                    .collect(),
+            }),
+        processes: performance
+            .processes
+            .as_ref()
+            .map(|p| wit_telemetry::ProcessSnapshot {
+                top_cpu: p.top_cpu.iter().map(to_wit_process).collect(),
+                top_memory: p.top_memory.iter().map(to_wit_process).collect(),
+                process_count: p.process_count,
+                thread_count: p.thread_count,
+            }),
+        disk_io: performance
+            .disk_io
+            .as_ref()
+            .map(|d| wit_telemetry::DiskIoSnapshot {
+                devices: d
+                    .devices
+                    .iter()
+                    .map(|dev| wit_telemetry::DiskIoDevice {
+                        name: dev.name.clone(),
+                        read_bytes_per_sec: dev.read_bytes_per_sec,
+                        write_bytes_per_sec: dev.write_bytes_per_sec,
+                        active_pct: dev.active_pct,
+                    })
+                    .collect(),
+            }),
+        gpu_detail: performance
+            .gpu_detail
+            .as_ref()
+            .map(|g| wit_telemetry::GpuDetailSnapshot {
+                adapter_name: g.adapter_name.clone(),
+                engines: g
+                    .engines
+                    .iter()
+                    .map(|e| wit_telemetry::GpuEngineUsage {
+                        kind: e.kind.clone(),
+                        utilization_pct: e.utilization_pct,
+                    })
+                    .collect(),
+                dedicated_used_bytes: g.dedicated_used_bytes,
+                dedicated_total_bytes: g.dedicated_total_bytes,
+                shared_used_bytes: g.shared_used_bytes,
+                shared_total_bytes: g.shared_total_bytes,
+                temperature_c: g.temperature_c,
+            }),
+        memory_detail: performance.memory_detail.as_ref().map(|m| {
+            wit_telemetry::MemoryDetailSnapshot {
+                committed_bytes: m.committed_bytes,
+                commit_limit_bytes: m.commit_limit_bytes,
+                cached_bytes: m.cached_bytes,
+                kernel_paged_bytes: m.kernel_paged_bytes,
+                kernel_nonpaged_bytes: m.kernel_nonpaged_bytes,
+            }
+        }),
+        thermal_zones: performance.thermal_zones.as_ref().map(|zones| {
+            zones
+                .iter()
+                .map(|z| wit_telemetry::ThermalZone {
+                    name: z.name.clone(),
+                    celsius: z.celsius,
+                })
+                .collect()
         }),
     }
 }

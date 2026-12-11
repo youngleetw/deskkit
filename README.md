@@ -1,40 +1,175 @@
-# DeskKit（工作代號）
+# DeskKit
 
-> macOS 風格、極致效能的 Windows 11 原生桌面小工具引擎與開放式原生 SDK。
+Windows 11 的原生桌面小工具。小工具直接放在桌面上，不遮住、也不影響桌面圖示；每個小工具都是可以自由安裝與移除的插件，
+任何人都能用 SDK 寫自己的小工具。
 
-## 核心架構（路線 A — v2.0 審核定案版）
-- **目標平台**：Windows 11 22H2+（主力驗證 24H2+ / 26300+，已放棄 EOS 之 Windows 10）
-- **核心引擎**：Rust（零 GC、單程序低記憶體）+ `windows-rs` + 獨立遙測執行緒與單一合併計時器
-- **統一原生 GPU 渲染**：Taffy（搭配 DirectWrite 真實文字量測）+ Direct2D + `IDCompositionDevice3` / `IDCompositionSurface`（單次全域 `Commit()`、零 VSync 阻塞）+ 自模糊桌布快取（DWM Backdrop 對照驗證）
-- **雙軌原生 SDK**：WASM Component Model（`wit/widget.wit` 扁平 UI 樹、`wasm32-wasip2`、`.cwasm` AOT 預編譯無常駐 JIT、Fuel + Epoch 雙防護）+ 可信原生除錯通道
-- **桌面防干擾與無障礙**：獨立小工具視窗、圓角外 `WM_NCHITTEST` 點擊透傳、Z-Order 鎖底、`Win+D` 免疫、`IFolderView` 合法圖標避讓、UI Automation 螢幕閱讀器支援
+- **原生、省資源**：Rust 核心，以 Direct2D / DirectComposition 繪製，常駐畫面不使用 WebView2 或 Electron。
+  小工具只在內容真的改變時重繪，鎖定畫面或全螢幕時暫停。
+- **插件化**：主程式不含任何小工具的程式碼。每個小工具是一個資料夾（`manifest.toml` + `widget.cwasm`），
+  官方小工具與第三方小工具走同一套介面、同一個沙盒、同一套權限。
+- **不干擾桌面**：每個小工具是獨立的小視窗，圓角外的透明區域滑鼠可以直接點到桌面；小工具對齊網格，
+  自動避開桌面圖示與其他小工具。
+- **沙盒與權限**：小工具以 WebAssembly Component 執行，只能拿到 `manifest.toml` 宣告並經使用者同意的資料。
 
-## 專案目錄結構
-- `crates/deskkit-common`：共用模型、單一網格 DIP 常數、共用 `RingBuffer`、強型別 Manifest 與頻道註冊表
-- `crates/deskkit-desktop`：Win32 桌面宿主層、單螢幕全螢幕休眠、多螢幕拓撲與 DPI v2
-- `crates/deskkit-render`：Direct2D / DirectWrite / `IDCompositionSurface` 統一渲染與自模糊桌布管線
-- `crates/deskkit-telemetry`：集中式按需採集系統遙測核心（獨立執行緒 + 合併計時器 + 權限遮罩）
-- `crates/deskkit-runtime`：WASM Component 沙盒執行期（AOT `.cwasm`、Fuel/Epoch、半開熔斷器）
-- `crates/deskkit-sdk`：官方 Rust 小工具開發 SDK（含 `export_widget!` 巨集）
-- `crates/deskkit-cli`：`wgt` 小工具開發、多尺寸預覽與 AOT 打包 CLI 工具
-- `crates/deskkit-app`：主執行檔入口
-- `widgets/`：官方內建小工具（預設經 WASM Component 載入）
-- `wit/widget.wit`：WASM Component Model 原生 SDK 介面唯一真相來源
-- `docs/`：技術守則、通用開發準則、進度表與確認表
+需求：**Windows 11 22H2 以上、x64**。目前版本為 `0.1.0`（早期版本，介面仍可能調整）。
 
-## 快速開始（開發環境設定）
-1. 檢查並安裝 Rust 與 MSVC C++ Build Tools：
+---
+
+## 安裝
+
+> 目前儲存庫若仍設為私人，下面的下載連結只有具備存取權的帳號能使用（見[發佈說明](./docs/RELEASING.md)）。
+> 執行檔還沒有數位簽章，Windows SmartScreen 可能出現警告。
+
+**方法一：一行指令**（不需要系統管理員權限，只安裝給目前使用者）
+
+```powershell
+irm https://github.com/youngleetw/deskkit/releases/latest/download/install.ps1 | iex
+```
+
+**方法二：手動下載**
+
+1. 到 [Releases](https://github.com/youngleetw/deskkit/releases) 下載 `DeskKit-<版本>-windows-x64.zip`
+   （可用同頁的 `.sha256` 檔核對：`Get-FileHash -Algorithm SHA256 <zip>`）。
+2. 解壓縮後，在資料夾內執行：
+
    ```powershell
-   powershell -ExecutionPolicy Bypass -File .\scripts\setup-env.ps1
-   ```
-2. 執行全套格式、Lint、測試與 WASM 相容性檢查：
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\scripts\check-all.ps1
+   powershell -ExecutionPolicy Bypass -File .\install.ps1
    ```
 
-## 核心文件導覽
-- [開發技術守則](./docs/ENGINEERING_STANDARDS.md)
-- [通用開發準則](./docs/GENERAL_GUIDELINES.md)
-- [開發進度與里程碑](./docs/ROADMAP_AND_PROGRESS.md)
-- [開發內容確認表](./docs/SCOPE_CHECKLIST.md)
-- [基礎小工具確認表](./docs/BASE_WIDGETS_CHECKLIST.md)
+安裝腳本會把程式放到 `%LOCALAPPDATA%\Programs\DeskKit`、建立開始功能表捷徑、在「設定 → 應用程式」登記移除項目，然後啟動 DeskKit。
+
+| 想做的事 | 做法 |
+| :--- | :--- |
+| 登入時自動啟動 | 安裝時加上 `-Autostart`：`.\install.ps1 -Autostart` |
+| 更新到新版 | 再執行一次安裝指令（設定與版面會保留） |
+| 安裝指定版本 | `.\install.ps1 -Version 0.1.0` |
+| 移除 | 「設定 → 應用程式 → DeskKit」，或執行安裝目錄內的 `uninstall.ps1` |
+| 移除並刪除所有設定 | `uninstall.ps1 -RemoveUserData` |
+
+也可以不安裝：解壓縮後直接執行 `deskkit-app.exe`。
+
+## 使用
+
+- 啟動後，小工具會出現在桌面上，系統匣有 DeskKit 圖示。
+- 從系統匣圖示開啟**管理中心**：
+  - 側邊欄列出所有小工具，點進去打開「顯示在桌面」、選擇尺寸、調整該小工具自己的設定。
+  - 「外觀」可切換深色／淺色等主題。
+  - 「套件與診斷」可以用「選擇資料夾…」安裝別人給你的小工具套件，或還原被移除的內建小工具。
+- 拖曳小工具可以移動位置，放開後會對齊網格；桌面沒有空位時，小工具暫不顯示，管理中心會標示出來。
+
+### 內建小工具
+
+| 類別 | 小工具 |
+| :--- | :--- |
+| 系統監測 | 系統使用量、處理器核心、記憶體、顯示卡監測、磁碟活動、磁碟儲存空間、處理序排行、網路狀態 |
+| 電力 | 電池與設備電量、單一設備電量 |
+| 時間 | 時鐘與農曆、行事曆、倒數日、時間進度、專注番茄鐘 |
+| 生活與工作 | 待辦便條、音量與混音器、媒體正在播放、天氣預報、股市資訊、AI 使用量 |
+
+每個小工具提供 2×2、4×2、4×4、6×4 中的數種尺寸。
+
+### 資料存放位置
+
+| 內容 | 位置 |
+| :--- | :--- |
+| 版面與外觀 | `%LOCALAPPDATA%\DeskKit\layout.json` |
+| 各小工具的設定 | `%LOCALAPPDATA%\DeskKit\configs\<widget-id>.toml` |
+| 自行安裝的小工具 | `%LOCALAPPDATA%\DeskKit\packages\<widget-id>\` |
+| 當機紀錄（只存在本機，不會上傳） | `%LOCALAPPDATA%\DeskKit\crashes\` |
+
+### 命令列選項
+
+```text
+deskkit-app [選項]
+  -d, --debug                 寫入除錯日誌 deskkit-debug.log
+      --packages-dir <目錄>   只載入指定目錄內的小工具套件
+      --theme <主題>          dark | light | tinted | high-contrast
+      --open-manager          啟動後直接開啟管理中心
+      --dry-run               不開視窗，檢查所有套件能否在沙盒內載入
+      --audit-layout [目錄]   檢查所有小工具在各尺寸、各縮放比下是否跑版
+      --render-preview <目錄> 輸出所有小工具與管理中心的 PNG 預覽
+      --benchmark             效能基準測試
+```
+
+---
+
+## 開發自己的小工具
+
+小工具用 Rust 寫，編譯成 WebAssembly Component。最短的流程：
+
+```powershell
+wgt new C:\work\hello-widget com.example.hello "Hello 小工具" --sdk C:\src\deskkit
+wgt build C:\work\hello-widget --install
+```
+
+然後在管理中心打開它。完整說明：
+
+- [小工具開發指南](./docs/WIDGET_DEVELOPMENT.md)：從建立專案到分享給別人，以及開發守則。
+- [SDK 使用說明](./docs/SDK_GUIDE.md)：`Widget` 介面、UI 元件、遙測資料、宿主功能、`manifest.toml` 與 `wgt` 的完整參考。
+- [`wit/widget.wit`](./wit/widget.wit)：宿主與小工具之間的介面定義（唯一真相來源）。
+
+> 安全提醒：`widget.cwasm` 是預先編譯好的機器碼，目前載入時沒有簽章驗證。只安裝你信任的來源提供的小工具。
+
+---
+
+## 從原始碼建置
+
+需要 Windows 11、Visual Studio 2022 Build Tools（MSVC 與 Windows 11 SDK）、Rust（版本由 `rust-toolchain.toml` 指定）。
+
+```powershell
+git clone https://github.com/youngleetw/deskkit
+cd deskkit
+.\scripts\setup-env.ps1                 # 檢查開發環境
+.\scripts\build-widgets-aot.ps1         # 建置全部官方小工具 → target\packages\
+cargo build --release -p deskkit-app -p deskkit-login
+.\target\release\deskkit-app.exe
+```
+
+| 指令 | 用途 |
+| :--- | :--- |
+| `.\scripts\check-all.ps1` | 提交前必跑：格式、Clippy（`-D warnings`）、全部測試、小工具 WASM 檢查 |
+| `.\scripts\build-widgets-aot.ps1` | 把官方小工具編譯並打包成獨立套件 |
+| `.\scripts\run-debug.ps1` | 以除錯模式啟動 |
+| `.\scripts\package-release.ps1` | 產生安裝包 `dist\DeskKit-<版本>-windows-x64.zip` 與 SHA-256 |
+
+發佈新版本的步驟見 [docs/RELEASING.md](./docs/RELEASING.md)。
+
+## 專案結構
+
+```text
+deskkit/
+├── wit/widget.wit          # 宿主 ↔ 小工具介面定義（deskkit:widget@0.2.0）
+├── crates/
+│   ├── deskkit-common/     # 共用型別：Manifest、UI 節點、遙測快照、套件登錄
+│   ├── deskkit-sdk/        # 小工具 SDK：Widget trait、export_widget!、時間工具
+│   ├── deskkit-runtime/    # WASM Component 沙盒（wasmtime）、權限遮罩、資源上限、熔斷
+│   ├── deskkit-desktop/    # Win32 視窗、桌面圖示避讓、網格、系統匣、版面儲存
+│   ├── deskkit-render/     # Direct2D / DirectWrite 繪製、排版、管理中心
+│   ├── deskkit-telemetry/  # 背景執行緒收集 CPU / GPU / 網路 / 電池等資料
+│   ├── deskkit-connect/    # 宿主端的連線工作（股市、行事曆、AI 用量同步）
+│   ├── deskkit-login/      # AI 用量登入輔助程式（唯一使用 WebView2 的短命程序）
+│   ├── deskkit-app/        # 主程式
+│   └── deskkit-cli/        # wgt 命令列工具
+├── widgets/                # 21 個官方小工具（各自編譯成 .cwasm）
+├── scripts/                # 建置、檢查、打包、安裝腳本
+└── docs/                   # 文件
+```
+
+## 文件
+
+| 文件 | 內容 |
+| :--- | :--- |
+| [docs/WIDGET_DEVELOPMENT.md](./docs/WIDGET_DEVELOPMENT.md) | 小工具開發指南與開發守則 |
+| [docs/SDK_GUIDE.md](./docs/SDK_GUIDE.md) | SDK、Manifest、`wgt` 參考 |
+| [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | 架構、執行緒模型、沙盒 |
+| [docs/RELEASING.md](./docs/RELEASING.md) | 版本發佈流程 |
+| [docs/ROADMAP_AND_PROGRESS.md](./docs/ROADMAP_AND_PROGRESS.md) | 進度、已驗證與未驗證的項目、後續計畫 |
+| [docs/ENGINEERING_STANDARDS.md](./docs/ENGINEERING_STANDARDS.md) | 技術紅線 |
+| [docs/GENERAL_GUIDELINES.md](./docs/GENERAL_GUIDELINES.md) | 分支、提交、審查流程 |
+| [CHANGELOG.md](./CHANGELOG.md) | 變更紀錄 |
+
+參與開發前請先讀 [AGENTS.md](./AGENTS.md) 列出的規範。
+
+## 授權
+
+以 [MIT](./LICENSE-MIT) 或 [Apache-2.0](./LICENSE-APACHE) 雙授權釋出，任選其一。

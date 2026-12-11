@@ -227,6 +227,102 @@ interface telemetry {
         adapter-name: string,
     }
 
+    record media-snapshot {
+        /// 目前播放曲目或影片標題
+        title: string,
+        /// 歌手 / 頻道 / 作者名稱
+        artist: string,
+        /// 專輯名稱（可能為空）
+        album: string,
+        /// 播放來源應用程式名稱（如 Spotify、Apple Music、Chrome、Edge）
+        source-app: string,
+        /// 是否正在播放中
+        is-playing: bool,
+        /// 目前播放進度（秒）
+        position-secs: u32,
+        /// 總時長（秒，直播或未知時為 0）
+        duration-secs: u32,
+    }
+
+    record cpu-core-sample {
+        /// 該邏輯處理器之 % Processor Utility (0.0 ~ 100.0)
+        utility-pct: f32,
+        /// 該邏輯處理器目前頻率 (MHz)；無法取得時為 0
+        frequency-mhz: u32,
+    }
+
+    record cpu-cores-snapshot {
+        /// 依處理器群組與編號排序之邏輯處理器清單
+        cores: list<cpu-core-sample>,
+    }
+
+    record process-sample {
+        /// 映像名稱（已去除 .exe 副檔名，同名處理序已彙總）
+        name: string,
+        /// 同名處理序數量
+        instances: u16,
+        /// 佔全系統處理器容量之百分比 (0.0 ~ 100.0)
+        cpu-pct: f32,
+        /// 私有工作集記憶體 (Bytes)
+        memory-bytes: u64,
+    }
+
+    record process-snapshot {
+        /// 處理器使用率最高之項目（由高至低）
+        top-cpu: list<process-sample>,
+        /// 記憶體用量最高之項目（由高至低）
+        top-memory: list<process-sample>,
+        process-count: u32,
+        thread-count: u32,
+    }
+
+    record disk-io-device {
+        /// 實體磁碟顯示名稱（例如 "0 C:"）
+        name: string,
+        read-bytes-per-sec: u64,
+        write-bytes-per-sec: u64,
+        /// 活動時間百分比 (0.0 ~ 100.0)
+        active-pct: f32,
+    }
+
+    record disk-io-snapshot {
+        devices: list<disk-io-device>,
+    }
+
+    record gpu-engine-usage {
+        /// 引擎類型原始名稱（如 "3D"、"Copy"、"VideoDecode"、"VideoEncode"、"Compute"）
+        kind: string,
+        utilization-pct: f32,
+    }
+
+    record gpu-detail-snapshot {
+        adapter-name: string,
+        /// 各類型引擎使用率（由高至低）
+        engines: list<gpu-engine-usage>,
+        dedicated-used-bytes: u64,
+        dedicated-total-bytes: u64,
+        shared-used-bytes: u64,
+        shared-total-bytes: u64,
+        /// 顯示卡溫度 (°C)；驅動未回報時為 none，絕不估算造假
+        temperature-c: option<f32>,
+    }
+
+    record memory-detail-snapshot {
+        /// 已認可記憶體 (Bytes)
+        committed-bytes: u64,
+        /// 認可上限（實體記憶體 + 分頁檔）(Bytes)
+        commit-limit-bytes: u64,
+        /// 系統快取 (Bytes)
+        cached-bytes: u64,
+        kernel-paged-bytes: u64,
+        kernel-nonpaged-bytes: u64,
+    }
+
+    record thermal-zone {
+        name: string,
+        celsius: f32,
+    }
+
     /// 宿主推送給單一小工具之已遮罩快照
     record masked-telemetry-batch {
         timestamp-ms: u64,
@@ -239,6 +335,19 @@ interface telemetry {
         system: option<system-snapshot>,
         wireless-devices: option<list<wireless-device-battery>>,
         gpu: option<gpu-snapshot>,
+        media: option<media-snapshot>,
+        /// 每邏輯處理器使用率與頻率（需 cpu.cores 權限）
+        cpu-cores: option<cpu-cores-snapshot>,
+        /// 處理序排行（需 process.top 權限）
+        processes: option<process-snapshot>,
+        /// 實體磁碟讀寫活動（需 disk.io 權限）
+        disk-io: option<disk-io-snapshot>,
+        /// GPU 各引擎與視訊記憶體細項（需 gpu.detail 權限）
+        gpu-detail: option<gpu-detail-snapshot>,
+        /// 記憶體細項（需 memory.detail 權限）
+        memory-detail: option<memory-detail-snapshot>,
+        /// ACPI 溫度區域清單（需 sensors.thermal 權限；硬體未提供時為空清單）
+        thermal-zones: option<list<thermal-zone>>,
     }
 }
 

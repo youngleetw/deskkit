@@ -1,0 +1,467 @@
+# DeskKit SDK 使用說明
+
+這份文件是 `deskkit-sdk`、`manifest.toml` 與 `wgt` 的參考手冊。第一次寫小工具請先看
+[小工具開發指南](./WIDGET_DEVELOPMENT.md)，那裡有從零開始的流程與開發守則。
+
+- 介面版本：`deskkit:widget@0.2.0`（定義在 [`wit/widget.wit`](../wit/widget.wit)，是宿主與小工具之間唯一的契約）。
+  1.0 凍結之前仍可能調整。
+- SDK 還沒有發佈到 crates.io，目前以路徑相依的方式使用 DeskKit 原始碼內的 `crates/deskkit-sdk`。
+- 小工具編譯目標是 `wasm32-wasip2`；同一份程式碼也能以原生方式編譯來跑單元測試。
+
+## 目錄
+
+1. [專案長什麼樣子](#1-專案長什麼樣子)
+2. [`Widget` 介面與生命週期](#2-widget-介面與生命週期)
+3. [設定](#3-設定)
+4. [畫面：`UiNode`](#4-畫面uinode)
+5. [系統資料：遙測](#5-系統資料遙測)
+6. [宿主功能](#6-宿主功能)
+7. [時間與日期](#7-時間與日期)
+8. [`manifest.toml` 完整欄位](#8-manifesttoml-完整欄位)
+9. [沙盒限制](#9-沙盒限制)
+10. [測試](#10-測試)
+11. [`wgt` 指令](#11-wgt-指令)
+12. [目前做不到的事](#12-目前做不到的事)
+
+---
+
+## 1. 專案長什麼樣子
+
+`wgt new` 產生的專案：
+
+```text
+hello-widget/
+├── Cargo.toml        # crate-type = ["rlib", "cdylib"]，feature wasm-component
+├── manifest.toml     # 套件資訊、權限、設定項目
+└── src/lib.rs        # 實作 Widget，最後一行 export_widget!
+```
+
+```toml
+# Cargo.toml（重點）
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+wasm-component = ["deskkit-sdk/wasm-component"]
+
+[dependencies]
+deskkit-sdk = { path = "C:/src/deskkit/crates/deskkit-sdk" }
+```
+
+`wasm-component` feature 由 `wgt build` 自動開啟；沒開的時候 `export_widget!` 是空巨集，所以 `cargo test` 可以直接在本機跑。
+
+小工具可以使用其他 crate，但要能編譯到 `wasm32-wasip2`，而且不能依賴檔案系統、網路、執行緒或時區資料庫。
+
+## 2. `Widget` 介面與生命週期
+
+```rust
+use deskkit_sdk::{FrameContext, UiNode, Widget};
+
+#[derive(Debug, Default)]
+pub struct Hello { subtitle: String }
+
+impl Widget for Hello {
+    fn id(&self) -> &'static str { "com.example.hello" }       // 必須與 manifest.toml 的 id 相同
+    fn on_init(&mut self, config: &str) -> Result<(), String> { /* 讀設定 */ Ok(()) }
+    fn on_render(&self, _ctx: &FrameContext) -> UiNode {
+        UiNode::text(self.subtitle.clone(), 16.0, false)
+    }
+}
+
+deskkit_sdk::export_widget!(Hello);   // 型別必須實作 Default
+```
+
+只有 `id`、`on_init`、`on_render` 是必要的，其餘都有預設實作。
+
+| 方法 | 何時被呼叫 | 回傳值 |
+| :--- | :--- | :--- |
+| `on_init(config)` | 載入時一次 | `Err` 會讓小工具顯示錯誤卡片 |
+| `on_config_changed(config)` | 使用者在管理中心改了設定；時區變動（有宣告 `local_time` 時） | 同上 |
+| `on_telemetry(batch)` | 宿主收集到新的系統資料，而且你宣告了對應頻道 | `true` = 需要重繪 |
+| `on_performance(batch)` | 進階效能資料（每核心、處理序、磁碟、GPU 細項） | `true` = 需要重繪 |
+| `on_wakeup(timestamp_ms)` | 計時喚醒（預設每秒一次，可用 `host_request_wakeup` 延後） | `true` = 需要重繪 |
+| `on_action(id)` / `on_action_with_payload(id, payload)` | 使用者按了卡片上的 `Button`，或管理中心裡 `[[actions]]` 宣告的按鈕 | `true` = 需要重繪 |
+| `on_render(ctx)` | 上面任何一個回傳 `true` 之後；尺寸、主題改變時 | 整張卡片的 UI 樹 |
+| `on_suspend()` / `on_resume()` | 鎖定畫面、睡眠、全螢幕時暫停與恢復 | — |
+
+**最重要的規則：內容沒變就回傳 `false`。** 宿主只在回傳 `true` 時呼叫 `on_render` 並重繪；
+一個每秒被喚醒但每分鐘才變一次的小工具，應該自己比對「畫面上會出現的值」是否改變。
+
+`on_render` 拿到的是 `&self`，不能修改狀態：狀態更新放在 `on_telemetry` / `on_wakeup` / `on_action`。
+
+### `FrameContext`
+
+| 欄位 | 說明 |
+| :--- | :--- |
+| `size` | `WidgetSize::Small2x2` / `Medium4x2` / `Large4x4` / `XLarge6x4` |
+| `width_dip`, `height_dip` | 卡片大小（DIP）：160×160、336×160、336×336、512×336 |
+| `dpi_scale` | 螢幕縮放比；排版一律用 DIP，通常用不到 |
+| `theme` | 目前主題；顏色請用語意色，通常用不到 |
+| `accent_rgba` | 系統強調色 `0xRRGGBBAA` |
+| `timestamp_ms` | 目前時間（UNIX 毫秒） |
+
+每個支援的尺寸通常需要不同的版面：
+
+```rust
+fn on_render(&self, ctx: &FrameContext) -> UiNode {
+    match ctx.size {
+        WidgetSize::Small2x2 => self.render_small(),
+        WidgetSize::Medium4x2 => self.render_medium(),
+        WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => self.render_large(),
+    }
+}
+```
+
+## 3. 設定
+
+`manifest.toml` 的每個 `[[config]]` 會自動變成管理中心裡的一列控制項。設定值以「每行一個 `key = value`」的文字傳給
+`on_init` 與 `on_config_changed`（每次都是完整的一份，不是差異）：
+
+```text
+subtitle = Hello
+show_seconds = true
+interval = 5
+```
+
+用 `deskkit_sdk::time::config_pairs` 解析（會去掉空白與外層引號）：
+
+```rust
+use deskkit_sdk::time::config_pairs;
+
+fn apply_config(&mut self, config: &str) {
+    for (key, value) in config_pairs(config) {
+        match key {
+            "subtitle" => self.subtitle = value.to_string(),
+            "show_seconds" => self.show_seconds = value != "false",
+            "interval" => self.interval = value.parse().unwrap_or(5),
+            _ => {}                       // 不認得的鍵一律忽略：宿主可能附加自己的鍵
+        }
+    }
+}
+```
+
+- 值一律是字串：`bool` 是 `true` / `false`，`number` 是整數，`choice` 是選項的 `value`。
+- 不要假設每個鍵都存在；缺少時沿用預設值。
+- 設定存在 `%LOCALAPPDATA%\DeskKit\configs\<widget-id>.toml`，移除套件時不會刪除。
+
+## 4. 畫面：`UiNode`
+
+畫面是一棵宣告式的樹。宿主負責排版（flexbox 模型）、文字量測、顏色、動畫與高 DPI；小工具只描述「要放什麼」。
+
+### 容器
+
+| 節點 | 欄位 | 說明 |
+| :--- | :--- | :--- |
+| `VStack` | `gap`, `padding`, `children` | 由上到下排列 |
+| `HStack` | `gap`, `padding`, `children` | 由左到右排列 |
+| `Grid` | `columns`, `gap`, `padding`, `children` | 固定欄數的格狀排列 |
+| `Spacer` | — | 吃掉剩餘空間（把後面的內容推到底部或右側） |
+
+最外層容器的 `padding` 建議用 `16.0`，巢狀容器用 `0.0`。
+
+### 內容
+
+| 節點 | 欄位 | 說明 |
+| :--- | :--- | :--- |
+| `Text` | `content`, `size`, `weight`, `color`, `tabular_nums`, `ellipsis` | 文字。`weight` 400 / 500 / 600；數字會跳動時開 `tabular_nums`（等寬數字）；`ellipsis` 讓過長的文字以「…」結尾而不是換行 |
+| `RingGauge` | `label`, `ratio`, `value_text`, `color` | 圓環量表，`ratio` 為 0.0–1.0 |
+| `ArcGauge` | `label`, `ratio`, `value_text`, `color` | 半圓弧量表 |
+| `ProgressBar` | `label`, `ratio`, `value_text`, `color` | 進度條；`label` 與 `value_text` 都留空時是較粗的純進度條 |
+| `Sparkline` | `points`, `secondary`, `auto_scale`, `color` | 走勢線；`secondary` 是第二條線（例如上傳與下載） |
+| `Button` | `action_id`, `label`, `icon` | 按鈕；按下後呼叫 `on_action(action_id)` |
+| `Image` | `asset_id`, `corner_radius` | 宿主提供的圖像資源 |
+
+捷徑：`UiNode::text(內容, 字級, tabular_nums)` 是主色、Semibold 的文字；`UiNode::caption(...)` 是次要色的說明文字。
+
+```rust
+UiNode::VStack {
+    gap: 6.0,
+    padding: 16.0,
+    children: vec![
+        UiNode::Text {
+            content: "處理器".to_string(),
+            size: 13.0,
+            weight: 600,
+            color: SemanticColor::Primary,
+            tabular_nums: false,
+            ellipsis: true,
+        },
+        UiNode::text(format!("{:.0}%", self.cpu_pct), 40.0, true),
+        UiNode::Spacer,
+        UiNode::ProgressBar {
+            label: String::new(),
+            ratio: self.cpu_pct / 100.0,
+            value_text: String::new(),
+            color: SemanticColor::Accent,
+        },
+    ],
+}
+```
+
+### 顏色
+
+只能用語意色，實際色值由宿主依主題（深色、淺色、高對比）決定：
+
+| `SemanticColor` | 用途 |
+| :--- | :--- |
+| `Primary` | 主要文字 |
+| `Secondary` | 說明文字 |
+| `Accent` | 強調（進度、連結） |
+| `Success` / `Warning` / `Danger` | 正常／警戒／錯誤或高負載 |
+
+### 文字標記
+
+`Text` 的內容開頭可以加標記：`[center]文字` 會水平置中。另有一組行內圖示標記（例如 `[cpu]`、`[clock]`），
+清單見 `crates/deskkit-render/src/icons.rs`；這部分還沒有列入穩定介面。
+
+### 版面要點
+
+- 單位一律是 DIP。內容總高度超過卡片時，排版引擎會壓縮各列，超出的部分會被裁掉。
+- 常用字級：標題 13、說明 11–12、主要數字 40–52。
+- 每個尺寸都用 `deskkit-app --packages-dir <dist> --audit-layout <輸出目錄>` 檢查一次。
+
+## 5. 系統資料：遙測
+
+先在 `manifest.toml` 宣告頻道，再把 `[refresh] mode` 設為 `telemetry_push`，就會收到資料：
+
+```toml
+[permissions]
+telemetry = ["cpu.utility", "memory.summary"]
+
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 1000
+```
+
+```rust
+fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
+    let Some(cpu) = batch.cpu.as_ref() else { return false };
+    // 更新狀態；只有顯示的值變了才回傳 true
+    true
+}
+```
+
+**沒宣告的頻道，對應欄位一律是 `None`**，就算宿主其實有那份資料。每個欄位都要處理 `None`
+（例如桌上型電腦沒有電池）。
+
+`on_telemetry` 收到的 `MaskedTelemetryBatch`：
+
+| 欄位 | 需要的頻道 | 內容 |
+| :--- | :--- | :--- |
+| `cpu` | `cpu.utility` | 處理器整體使用率 |
+| `memory` | `memory.summary` | 記憶體使用量 |
+| `network` | `network.throughput` | 上傳、下載速率 |
+| `network` 內的 Wi-Fi 名稱與訊號 | 另加 `network.wifi` | |
+| `network` 內的延遲 | 另加 `network.latency` | |
+| `network` 內的本機 IP | 另加 `network.interfaces` | |
+| `battery` | `power.battery` | 本機電池 |
+| `wireless_devices` | `power.wireless_devices` | 無線滑鼠、鍵盤、耳機電量 |
+| `disk` | `disk.space` | 各磁碟空間 |
+| `audio` | `audio.volume` | 音量 |
+| `system` | `system.uptime` | 開機時間 |
+| `gpu` | `gpu.engine` | 顯示卡使用率與顯示記憶體 |
+| `media` | `media.now_playing` | 正在播放的媒體 |
+
+`on_performance` 收到的 `PerformanceBatch`（資料量較大，只在有宣告時才收集）：
+
+| 欄位 | 需要的頻道 |
+| :--- | :--- |
+| `cpu_cores` | `cpu.cores` |
+| `processes` | `process.top` |
+| `disk_io` | `disk.io` |
+| `gpu_detail` | `gpu.detail` |
+| `memory_detail` | `memory.detail` |
+| 溫度區域 | `sensors.thermal` |
+
+各快照的欄位定義在 `crates/deskkit-common/src/lib.rs`，SDK 已全部重新匯出（`deskkit_sdk::CpuSnapshot` 等）。
+需要保留歷史值畫走勢圖時，可以用 `deskkit_sdk::RingBuffer`。
+
+未知的頻道名稱會讓 `wgt verify` 失敗。
+
+## 6. 宿主功能
+
+| 函式 | 需要的權限 | 說明 |
+| :--- | :--- | :--- |
+| `host_request_wakeup(at_ms)` | — | 預約下一次 `on_wakeup` 的時間（UNIX 毫秒）。只對下一次有效；宿主最多延後 60 秒，設定或時區變更時會立即喚醒 |
+| `host_kv_get(key)` / `host_kv_set(key, value)` | — | 每個小工具各自隔離的鍵值儲存，總量上限 64 KiB，重開機後仍在 |
+| `host_open_uri(uri)` | `open_uri = true` | 請宿主開啟連結 |
+| `host_clipboard_write_text(text)` | `clipboard_write = true` | 寫入剪貼簿 |
+
+這些函式在原生編譯（單元測試）時不做任何事：`host_kv_get` 回傳 `None`，其餘回傳 `Ok(())`。
+
+降低喚醒頻率的標準寫法（畫面每分鐘才變一次）：
+
+```rust
+fn on_wakeup(&mut self, timestamp_ms: u64) -> bool {
+    let _ = deskkit_sdk::host_request_wakeup((timestamp_ms / 60_000 + 1) * 60_000);   // 下一個整分
+    let shown = self.compute_shown_values(timestamp_ms);
+    if self.last_shown == Some(shown) { return false; }
+    self.last_shown = Some(shown);
+    true
+}
+```
+
+## 7. 時間與日期
+
+沙盒內沒有時區資料庫，`std::time` 也拿不到本機時區。需要當地時間時：
+
+```toml
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 1000
+local_time = true          # 宿主會在設定字串附加 host_tz_offset_min=<相對 UTC 的分鐘數，已含日光節約>
+```
+
+```rust
+use deskkit_sdk::time::{LocalDateTime, parse_host_tz};
+
+if let Some(offset) = parse_host_tz(config) { self.offset_min = offset; }      // 在 on_init / on_config_changed
+let now = LocalDateTime::from_unix_ms(timestamp_ms, self.offset_min);          // year, month, day, hour, minute, second, weekday
+```
+
+`deskkit_sdk::time` 另外提供純整數運算的曆法工具：`civil_from_days`、`days_from_civil`、`is_leap_year`、
+`days_in_month`、`weekday_from_days`（0 = 週一）、`parse_date("YYYY-MM-DD")`、`LocalDateTime::day_of_year`、
+`seconds_of_day`。
+
+## 8. `manifest.toml` 完整欄位
+
+```toml
+[widget]
+id = "com.example.hello"              # 反向網域格式，全域唯一；必須與 Widget::id() 相同
+name = "Hello 小工具"                  # 顯示名稱
+version = "0.1.0"                     # SemVer；升級時必須提高
+min_host_version = "0.1.0"            # 需要的最低 DeskKit 版本
+sizes = ["small_2x2", "medium_4x2"]   # small_2x2 / medium_4x2 / large_4x4 / xlarge_6x4
+default_size = "small_2x2"            # 必須在 sizes 內
+description = "一句話說明"             # 顯示在管理中心
+author = "你的名字"
+accent_color = "#0A84FF"              # 管理中心側邊欄圖示的顏色
+
+[permissions]
+telemetry = []                        # 見第 5 節
+network_http = []                     # 保留欄位，目前沒有作用（見第 12 節）
+filesystem = "none"                   # "none" 或 "isolated_data"（專屬資料夾，上限 4 MiB）
+clipboard_write = false
+open_uri = false
+
+[refresh]
+mode = "on_wakeup"                    # "on_wakeup" / "telemetry_push" / "interval"
+preferred_interval_ms = 60000
+local_time = false                    # 見第 7 節
+
+[[config]]                            # 可以有多個
+key = "style"
+label = "顯示樣式"
+description = ""                      # 選填，顯示在標籤下方
+type = "choice"                       # bool / choice / text / number
+default = "bars"
+[[config.options]]                    # 只有 choice 需要
+value = "bars"
+label = "進度條"
+[[config.options]]
+value = "rings"
+label = "圓環"
+
+[[config]]
+key = "interval"
+label = "更新間隔（分鐘）"             # 標籤結尾括號內的文字會被當成單位顯示在數值旁
+type = "number"
+default = "5"
+min = 1
+max = 60
+step = 1
+
+[[actions]]                           # 管理中心設定頁裡的按鈕
+id = "reset"                          # 按下後呼叫 on_action("reset")
+label = "重設計數"
+description = ""
+primary = false                       # true 時以強調色呈現
+prompt_text = false                   # true 時先跳出文字輸入框，內容經 on_action_with_payload 傳入
+prompt_title = ""
+```
+
+`wgt verify manifest.toml` 會檢查語法、ID 格式、版本號、尺寸、頻道名稱與設定項目。
+
+安裝第三方套件時，管理中心會列出它宣告的權限並請使用者同意；之後才會載入。
+
+## 9. 沙盒限制
+
+| 項目 | 上限 | 超過時 |
+| :--- | :--- | :--- |
+| 記憶體 | 8 MiB | 該次呼叫失敗 |
+| 單次呼叫的運算量 | 200 萬步（fuel） | 該次呼叫中止 |
+| 單次呼叫的時間 | 約 1 秒（牆鐘保底） | 該次呼叫中止 |
+| 鍵值儲存 | 64 KiB | `host_kv_set` 回傳錯誤 |
+| 專屬資料夾 | 4 MiB | 寫入失敗 |
+
+連續失敗 3 次，宿主會停用該小工具並顯示錯誤卡片（可手動重試；30 秒後也會自動再試一次）。
+一個小工具出錯不會影響其他小工具或宿主。
+
+沙盒內沒有：任意檔案系統、網路、執行緒、環境變數、時區資料庫。
+
+## 10. 測試
+
+小工具是普通的 Rust 型別，可以直接寫單元測試（不需要 WASM）：
+
+```rust
+#[cfg(test)]
+mod tests {
+    use deskkit_sdk::{FlatNodeKind, FrameContext, ThemeMode, Widget, WidgetSize};
+    use super::*;
+
+    #[test]
+    fn shows_subtitle_from_config() {
+        let mut w = Hello::default();
+        assert!(w.on_init("subtitle = 你好").is_ok());
+        let nodes = w
+            .on_render(&FrameContext::for_size(WidgetSize::Small2x2, ThemeMode::Dark, 1.0))
+            .to_flat_nodes();
+        assert!(nodes.iter().any(|n| matches!(&n.kind, FlatNodeKind::Text { content, .. } if content == "你好")));
+    }
+}
+```
+
+值得測的事：每個尺寸都能產生畫面、設定的每個選項都有效果、內容沒變時 `on_wakeup` / `on_telemetry` 回傳 `false`、
+資料是 `None` 時不會出錯。
+
+在真正的沙盒與排版引擎裡檢查：
+
+```powershell
+wgt build C:\work\hello-widget
+deskkit-app --packages-dir C:\work\hello-widget\dist --dry-run               # 能否在沙盒內載入
+deskkit-app --packages-dir C:\work\hello-widget\dist --audit-layout C:\work\png   # 各尺寸、各縮放比是否跑版 + PNG
+deskkit-app --packages-dir C:\work\hello-widget\dist --debug                 # 實際顯示在桌面上，日誌寫到 deskkit-debug.log
+```
+
+## 11. `wgt` 指令
+
+| 指令 | 說明 |
+| :--- | :--- |
+| `wgt new <目錄> <widget-id> <顯示名稱> [--sdk <DeskKit 原始碼目錄>]` | 建立專案。省略 `--sdk` 時依序使用環境變數 `DESKKIT_SDK_DIR`、目前目錄、`wgt.exe` 的上層目錄 |
+| `wgt build [專案目錄] [--install] [--force]` | 編譯、預編譯並輸出 `dist\<widget-id>\{manifest.toml, widget.cwasm}`；`--install` 順便安裝；`--force` 允許裝回較舊的版本 |
+| `wgt verify <manifest.toml>` | 檢查 Manifest |
+| `wgt install <套件資料夾> [--force]` | 安裝或升級到 `%LOCALAPPDATA%\DeskKit\packages\<widget-id>` |
+| `wgt upgrade <套件資料夾> [--force]` | 升級（檢查版本號有提高） |
+| `wgt uninstall <widget-id>` | 移除自行安裝的套件 |
+| `wgt list` | 列出找得到的所有套件與版本 |
+| `wgt pack <widget.wasm> <output.cwasm>` | 只做預編譯 |
+| `wgt pack-pkg <widget.wasm> <manifest.toml> <輸出資料夾>` | 由現成的 `.wasm` 組出套件資料夾 |
+
+`wgt.exe` 隨安裝包提供（在 DeskKit 的安裝目錄內），也可以從原始碼建置：`cargo build --release -p deskkit-cli`。
+
+`widget.cwasm` 與產生它的 `wgt`（也就是 wasmtime）版本綁定：DeskKit 更新後若載入失敗，用新版的 `wgt` 重新 `build` 即可。
+
+## 12. 目前做不到的事
+
+寫小工具之前先確認需求不在這張清單上：
+
+- **連網**：`network_http` 欄位與 WIT 的 `http-fetch` 已定義，但宿主尚未開放，呼叫一律失敗。
+  官方的天氣、股市、行事曆、AI 用量小工具目前是由宿主端的 `deskkit-connect` 代為連線，這條路徑沒有開放給第三方。
+- **自訂繪圖**：只能用第 4 節列出的節點，沒有畫布或自訂向量圖。
+- **多語系**：介面文字與 Manifest 標籤目前只有一種語言。
+- **Rust 以外的語言**：介面本身是標準的 WASM Component（WIT），理論上任何能產生 Component 的語言都可以，
+  但目前只有 Rust SDK，其他語言沒有範本也沒有測試過。
+- **簽章與市集**：套件沒有數位簽章，也沒有集中的下載來源。
+
+這些項目的規劃見 [ROADMAP_AND_PROGRESS.md](./ROADMAP_AND_PROGRESS.md)。

@@ -1,11 +1,11 @@
 [widget]
 id = "com.deskkit.ai-usage"
-name = "AI 使用量 (CodexBar)"
-version = "0.2.0"
+name = "AI 使用量"
+version = "0.3.0"
 min_host_version = "0.1.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4"]
 default_size = "medium_4x2"
-description = "參考 CodexBar 設計之開發者 AI 配額監控：支援 Codex、Claude、Cursor、Copilot、Gemini 5 小時 Session 與 7 日 Weekly 雙視窗進度、剩餘／已用切換與重置倒數"
+description = "登入後顯示 Codex 與 Claude 官方的已用量、剩餘量與重置時間"
 author = "DeskKit Official"
 accent_color = "#5E5CE6"
 
@@ -21,38 +21,38 @@ preferred_interval_ms = 60000
 
 [[config]]
 key = "view_mode"
-label = "顯示佈局模式"
-description = "焦點模式顯示單一平台 5h Session＋7d Weekly 雙視窗（點卡片頂部膠囊可切換平台）；總覽模式並列各平台條列"
+label = "顯示版面"
+description = "「單一服務」顯示一個服務的 5 小時與每週額度（卡片右上角可切換服務）；「全部並列」每個服務一列"
 type = "choice"
 default = "focus"
 
 [[config.options]]
 value = "focus"
-label = "焦點雙視窗 (5h + 7d)"
+label = "單一服務"
 
 [[config.options]]
 value = "overview"
-label = "多平台總覽條列"
+label = "全部並列"
 
 [[config]]
 key = "metric_mode"
-label = "配額顯示方式"
-description = "CodexBar 預設顯示「剩餘可用 %」（綠滿紅空），亦可切換為「已使用 %」"
+label = "大數字顯示"
+description = "選擇以剩餘量或已用量作為主要數字；另一個數值會以小字並列"
 type = "choice"
 default = "remaining"
 
 [[config.options]]
 value = "remaining"
-label = "剩餘可用 % (預設)"
+label = "剩餘量"
 
 [[config.options]]
 value = "used"
-label = "已使用 %"
+label = "已用量"
 
 [[config]]
 key = "active_provider"
-label = "預設焦點平台"
-description = "焦點模式初始顯示之 AI 編程平台（亦可直接點擊桌面卡片膠囊輪替）"
+label = "預設顯示的服務"
+description = "「單一服務」版面一開始顯示的服務"
 type = "choice"
 default = "codex"
 
@@ -64,119 +64,51 @@ label = "Codex"
 value = "claude"
 label = "Claude"
 
-[[config.options]]
-value = "cursor"
-label = "Cursor"
-
-[[config.options]]
-value = "copilot"
-label = "Copilot"
-
-[[config.options]]
-value = "gemini"
-label = "Gemini"
+[[config]]
+key = "show_codex"
+label = "顯示 ChatGPT / Codex"
+description = ""
+type = "bool"
+default = "true"
 
 [[config]]
-key = "codex_session"
-label = "Codex 5h 已用 (%)"
-description = "OpenAI Codex / ChatGPT 當前 5 小時視窗已使用百分比"
+key = "show_claude"
+label = "顯示 Claude"
+description = ""
+type = "bool"
+default = "true"
+
+[[config]]
+key = "sync_interval_min"
+label = "更新間隔（分鐘）"
+description = "向官方網站取得最新用量的間隔，最短 10 分鐘"
 type = "number"
-default = "28"
-min = 0
-max = 100
+default = "15"
+min = 10
+max = 120
 step = 5
-
-[[config]]
-key = "codex_weekly"
-label = "Codex 7d 已用 (%)"
-description = "OpenAI Codex 每週滾動配額已使用百分比"
-type = "number"
-default = "36"
-min = 0
-max = 100
-step = 5
-
-[[config]]
-key = "claude_session"
-label = "Claude 5h 已用 (%)"
-description = "Anthropic Claude Code / Pro 當前 5 小時視窗已使用百分比"
-type = "number"
-default = "42"
-min = 0
-max = 100
-step = 5
-
-[[config]]
-key = "claude_weekly"
-label = "Claude 7d 已用 (%)"
-description = "Anthropic Claude 每週配額已使用百分比"
-type = "number"
-default = "29"
-min = 0
-max = 100
-step = 5
-
-[[config]]
-key = "cursor_session"
-label = "Cursor 5h 已用 (%)"
-description = "Cursor 當前視窗配額已使用百分比"
-type = "number"
-default = "16"
-min = 0
-max = 100
-step = 5
-
-[[config]]
-key = "cursor_weekly"
-label = "Cursor 7d 已用 (%)"
-description = "Cursor 週期配額已使用百分比"
-type = "number"
-default = "38"
-min = 0
-max = 100
-step = 5
-
-[[config]]
-key = "copilot_session"
-label = "Copilot 5h 已用 (%)"
-description = "GitHub Copilot 短期請求配額已使用百分比"
-type = "number"
-default = "54"
-min = 0
-max = 100
-step = 5
-
-[[config]]
-key = "gemini_session"
-label = "Gemini 5h 已用 (%)"
-description = "Google Gemini 當前視窗配額已使用百分比"
-type = "number"
-default = "18"
-min = 0
-max = 100
-step = 5
-
-[[config]]
-key = "reset_hours"
-label = "Session 重置週期 (小時)"
-description = "5h 滾動視窗重置週期（預設 5 小時）"
-type = "number"
-default = "5"
-min = 1
-max = 24
-step = 1
 
 [[actions]]
 id = "next_provider"
-label = "切換下一個 AI 平台"
-description = "在 Codex / Claude / Cursor / Copilot / Gemini 之間輪替焦點視窗"
+label = "切換服務"
+description = "在已顯示的服務之間切換"
 
 [[actions]]
-id = "sync_local"
-label = "同步本機 CodexBar / ai-usage.json"
-description = "讀取 %LOCALAPPDATA%\\DeskKit\\ai-usage.json 或 .codexbar\\usage.json 同步最新配額"
+id = "login_codex"
+label = "登入 ChatGPT / Codex…"
+description = "在獨立視窗開啟 chatgpt.com 官方登入頁（視窗上方會顯示目前網域）；登入後關閉視窗即可"
 
 [[actions]]
-id = "reset_cycle"
-label = "重置本週期 Session 計數"
-description = "將所有平台 5h Session 使用率歸零以開始新視窗"
+id = "login_claude"
+label = "登入 Claude…"
+description = "在獨立視窗開啟 claude.ai 官方登入頁（視窗上方會顯示目前網域）；登入後關閉視窗即可"
+
+[[actions]]
+id = "fetch_now"
+label = "立即更新用量"
+description = "立即向官方網站取得一次最新用量（一分鐘內最多一次）"
+
+[[actions]]
+id = "logout_all"
+label = "登出並清除登入資料"
+description = "刪除登入輔助程式保存的所有瀏覽器資料（cookie）；之後需重新登入才會顯示用量"

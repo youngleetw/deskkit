@@ -3,9 +3,9 @@ id = "com.deskkit.clock"
 name = "時鐘與農曆"
 version = "0.1.0"
 min_host_version = "0.1.0"
-sizes = ["small_2x2", "medium_4x2"]
+sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "small_2x2"
-description = "極簡 macOS 數位時鐘、多城市世界時鐘與精準天干地支農曆"
+description = "數位時鐘、世界時鐘與農曆"
 author = "DeskKit Official"
 accent_color = "#FF9F0A"
 
@@ -17,6 +17,7 @@ filesystem = "none"
 [refresh]
 mode = "on_wakeup"
 preferred_interval_ms = 60000
+local_time = true
 
 [[config]]
 key = "use_24h"
@@ -28,7 +29,7 @@ default = "true"
 [[config]]
 key = "show_seconds"
 label = "顯示秒數"
-description = "關閉時僅整分喚醒重繪，最省電"
+description = "關閉可節省電力"
 type = "bool"
 default = "false"
 
@@ -38,3 +39,36 @@ label = "顯示農曆與干支紀年"
 description = "於公曆日期下方顯示傳統農曆日期與生肖"
 type = "bool"
 default = "true"
+
+[[config]]
+key = "display_style"
+label = "顯示風格"
+description = "經典時鐘、世界多城市、極簡巨字或農曆干支典雅版"
+type = "choice"
+default = "classic"
+
+[[config.options]]
+value = "classic"
+label = "經典預設"
+
+[[config.options]]
+value = "world_clock"
+label = "世界時鐘"
+
+[[config.options]]
+value = "minimal_giant"
+label = "極簡巨字"
+
+[[config.options]]
+value = "editorial_lunar"
+label = "農曆典藏"
+
+[[actions]]
+id = "cycle_style"
+label = "切換時鐘風格"
+description = "在經典、世界時鐘、極簡巨字與農曆典藏風格間輪替"
+
+[[actions]]
+id = "toggle_24h"
+label = "切換 24H / 12H"
+description = "即時切換 24 小時制與 AM/PM 顯示"

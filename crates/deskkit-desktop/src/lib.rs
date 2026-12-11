@@ -5,6 +5,7 @@
 
 pub mod actions;
 pub mod desktop_icons;
+pub mod drop_preview;
 pub mod grid;
 pub mod health_monitor;
 pub mod host;
@@ -14,29 +15,37 @@ pub mod monitors;
 pub mod occlusion;
 pub mod runtime_loop;
 pub mod tray;
+pub mod uia;
 pub mod window;
 
 use thiserror::Error;
 
 pub use actions::{
-    lock_workstation, open_safe_external_uri, open_task_manager, pick_package_folder_dialog,
-    show_note_input_dialog, write_clipboard_text,
+    format_permission_consent_text, lock_workstation, open_safe_external_uri, open_task_manager,
+    pick_package_folder_dialog, show_note_input_dialog, show_permission_consent_dialog,
+    write_clipboard_text,
 };
 pub use desktop_icons::{
-    desktop_icon_fingerprint, enumerate_desktop_icon_rects, inflate_icon_rect,
+    DesktopIconLayout, desktop_icon_fingerprint, enumerate_desktop_icon_rects, icon_cell_rect,
+    inflate_icon_rect, query_desktop_icon_layout,
 };
-pub use grid::{GridConfig, RectI32, resolve_drag_position};
+pub use drop_preview::DropPreviewWindow;
+pub use grid::{
+    GridConfig, RectI32, effective_scale_for_monitor, quantize_scale, resolve_drag_position,
+};
 pub use health_monitor::{
     HealthStatus, ProcessHealthLimits, ProcessHealthSnapshot, evaluate_process_health,
     format_crash_log, install_crash_diagnostics_hook, sample_process_health,
 };
 pub use host::{
-    DesktopShellHandles, enable_per_monitor_dpi_v2, is_standalone_console, locate_desktop_shell,
+    DesktopShellHandles, client_area_animations_enabled, enable_per_monitor_dpi_v2,
+    is_standalone_console, is_system_high_contrast, locate_desktop_shell,
     primary_monitor_work_area, query_windows_build_number,
 };
 pub use layout_store::{
-    LAYOUT_SCHEMA_VERSION, PersistedLayout, WidgetPlacement, WidgetPreferences,
-    build_monitor_fingerprint, default_layout_path, load_layout, save_layout_atomic,
+    LAYOUT_SCHEMA_VERSION, PersistedLayout, SmartStackGroup, WidgetPlacement, WidgetPreferences,
+    build_monitor_fingerprint, default_layout_path, load_layout, parse_and_migrate_layout,
+    save_layout_atomic,
 };
 pub use manager_dialog::{
     MANAGER_WIDGET_ITEMS, ManagerDialogInput, ManagerDialogResult, show_manager_dialog,
@@ -46,13 +55,14 @@ pub use monitors::{
     format_topology_summary,
 };
 pub use occlusion::{
-    MonitorId, PauseReason, is_monitor_covered_by_fullscreen, monitor_id_for_window,
-    query_fullscreen_pause_state,
+    MonitorId, PauseReason, is_desktop_foreground, is_monitor_covered_by_fullscreen,
+    monitor_id_for_window, query_fullscreen_pause_state,
 };
 pub use runtime_loop::{
     ProcessMetricsSnapshot, pump_pending_messages, wait_for_dwm_vsync, wait_for_ui_event,
 };
 pub use tray::{SystemTrayHost, TrayCommand};
+pub use uia::build_accessible_summary;
 pub use window::{
     BackdropMode, PendingResize, WidgetWindow, WidgetWindowConfig, point_inside_rounded_rect,
 };
