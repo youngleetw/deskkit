@@ -3,9 +3,9 @@
 DeskKit 以 GitHub Releases 發佈。推送一個 `v*` 標籤，GitHub Actions 就會建置、打包並建立 Release；
 使用者以安裝腳本或手動下載 zip 安裝。
 
-> 現況（2026-12-11）：流程與腳本已寫好，本機打包與安裝腳本的驗證結果記錄在
-> [ROADMAP_AND_PROGRESS.md](./ROADMAP_AND_PROGRESS.md)；**GitHub Actions 上的發佈流程要等第一次推送標籤才算實測過**。
-> 執行檔沒有數位簽章，也還沒有 MSIX。
+> 現況（2026-12-11）：`v0.1.0` 已經由這套流程發佈，並實測過以 `install.ps1` 從該 Release 下載、校驗、安裝與移除；
+> 驗證範圍與尚未驗證的項目記錄在 [ROADMAP_AND_PROGRESS.md](./ROADMAP_AND_PROGRESS.md)。
+> 儲存庫仍為私人，匿名下載與一行安裝指令尚未能測試。執行檔沒有數位簽章，也還沒有 MSIX。
 
 ## 發佈一個新版本
 
