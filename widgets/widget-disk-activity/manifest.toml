@@ -1,0 +1,44 @@
+[widget]
+id = "com.deskkit.disk-activity"
+name = "磁碟活動"
+version = "0.1.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2", "medium_4x2", "large_4x4"]
+default_size = "medium_4x2"
+description = "顯示實體磁碟的活動時間比例與即時讀取、寫入速率，找出磁碟忙碌的時刻"
+author = "DeskKit Official"
+accent_color = "#8E8E93"
+
+[permissions]
+telemetry = ["disk.io"]
+network_http = []
+filesystem = "none"
+
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 1000
+
+[[config]]
+key = "high_activity_threshold"
+label = "高活動警示門檻 (%)"
+description = "磁碟活動時間達此比例時轉為警示色"
+type = "number"
+default = "80"
+min = 50
+max = 99
+step = 5
+
+[[config]]
+key = "display_style"
+label = "顯示風格"
+description = "走勢看變化、圓環看佔比"
+type = "choice"
+default = "trend"
+
+[[config.options]]
+value = "trend"
+label = "走勢"
+
+[[config.options]]
+value = "ring"
+label = "圓環"

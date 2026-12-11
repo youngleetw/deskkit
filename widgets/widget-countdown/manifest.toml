@@ -1,0 +1,60 @@
+[widget]
+id = "com.deskkit.countdown"
+name = "倒數日"
+version = "0.1.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2", "medium_4x2"]
+default_size = "small_2x2"
+description = "距離重要日子還有幾天；未設定日期時自動倒數到下一個元旦"
+author = "DeskKit Official"
+accent_color = "#FF375F"
+
+[permissions]
+telemetry = []
+network_http = []
+filesystem = "none"
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 60000
+local_time = true
+
+[[config]]
+key = "title"
+label = "名稱"
+description = "這個日子的名稱，例如「生日」「發表會」；留空時顯示「新年」"
+type = "text"
+default = ""
+
+[[config]]
+key = "target_date"
+label = "日期"
+description = "格式 2027-03-15；留空時倒數到下一個元旦，日子過了則改為正數"
+type = "text"
+default = ""
+
+[[config]]
+key = "repeat_yearly"
+label = "每年重複"
+description = "生日與紀念日：過了之後自動倒數到明年同一天"
+type = "bool"
+default = "false"
+
+[[config]]
+key = "display_style"
+label = "顯示風格"
+description = "大字天數、圓環（隨日子接近而耗盡），或精確到分鐘"
+type = "choice"
+default = "days"
+
+[[config.options]]
+value = "days"
+label = "大字天數"
+
+[[config.options]]
+value = "ring"
+label = "圓環"
+
+[[config.options]]
+value = "precise"
+label = "天時分"

@@ -15,6 +15,9 @@ use windows::Win32::Graphics::Gdi::{
     DeleteObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
 };
@@ -25,10 +28,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, HICON, ICONINFO,
     IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP,
-    WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_RBUTTONUP,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+    RegisterClassExW, RegisterWindowMessageW, SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST,
+    SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK,
+    WTS_SESSION_UNLOCK,
 };
 use windows::core::{PCWSTR, w};
 
@@ -38,11 +44,14 @@ const TRAY_WINDOW_CLASS: PCWSTR = w!("DeskKitTrayControlWindowClass");
 const WM_TRAY_ICON: u32 = WM_APP + 0x201;
 const TRAY_UID: u32 = 1;
 const HOTKEY_TOGGLE_HIDE_ID: i32 = 0x444B; // "DK"
+const HOTKEY_TOGGLE_PEEK_ID: i32 = 0x4450; // "DP"
 const VK_H: u32 = 0x48;
+const VK_P: u32 = 0x50;
 
 const CMD_OPEN_MANAGER: usize = 1000;
 const CMD_TOGGLE_HIDE: usize = 1001;
 const CMD_TOGGLE_LOCK: usize = 1002;
+const CMD_TOGGLE_PEEK: usize = 1003;
 const CMD_THEME_DARK: usize = 1010;
 const CMD_THEME_LIGHT: usize = 1011;
 const CMD_THEME_TINTED: usize = 1012;
@@ -57,6 +66,8 @@ pub enum TrayCommand {
     OpenManager,
     /// 切換暫時隱藏 / 顯示所有桌面小工具（直播/截圖快捷鍵 `Ctrl+Alt+H`）
     ToggleHideAll,
+    /// 切換快速偷看模式（`Ctrl+Alt+P` 暫時浮現於最上層，再按一次退回桌面底層）
+    TogglePeek,
     /// 切換鎖定佈局 / 編輯拖移模式
     ToggleLockLayout,
     /// 切換視覺主題
@@ -67,6 +78,20 @@ pub enum TrayCommand {
     DisplayTopologyChanged,
     /// 偵測到 `explorer.exe` 重啟（系統匣已自動重新掛載，通知宿主重建小工具桌面 Owner）
     ExplorerRestarted,
+    /// 偵測到桌面桌布更換（`WM_SETTINGCHANGE` + `SPI_SETDESKWALLPAPER`），需重建自模糊桌布快取
+    WallpaperChanged,
+    /// 偵測到系統主題或高對比設定異動（`WM_SETTINGCHANGE` + `SPI_SETHIGHCONTRAST` / `ImmersiveColorSet`）
+    SystemSettingsChanged,
+    /// 偵測到鎖定畫面或解除鎖定（`WM_WTSSESSION_CHANGE`：`true` = 鎖定，`false` = 解鎖）
+    SessionLocked(bool),
+    /// 偵測到系統進入睡眠/休眠（`WM_POWERBROADCAST` + `PBT_APMSUSPEND`）
+    PowerSuspended,
+    /// 偵測到系統自睡眠/休眠喚醒（`WM_POWERBROADCAST` + `PBT_APMRESUME*`），需重建遙測控制代碼
+    PowerResumed,
+    /// 偵測到外部電源/省電模式切換（`WM_POWERBROADCAST` + `PBT_APMPOWERSTATUSCHANGE`）
+    PowerStatusChanged,
+    /// 偵測到 USB / 藍牙裝置插拔變動（`WM_DEVICECHANGE`），供無線週邊電量即時刷新
+    DevicesChanged,
     /// 結束 DeskKit
     Quit,
 }
@@ -74,6 +99,7 @@ pub enum TrayCommand {
 struct TrayState {
     taskbar_created_msg: u32,
     hidden_all: bool,
+    peeking: bool,
     locked: bool,
     theme: ThemeMode,
     custom_icon: HICON,
@@ -81,12 +107,15 @@ struct TrayState {
 }
 
 /// 系統匣圖示與全域快捷鍵控制器（RAII 自動清理）。
+#[allow(clippy::struct_excessive_bools)]
 pub struct SystemTrayHost {
     hwnd: HWND,
     state_ptr: *mut TrayState,
     custom_icon: HICON,
     hotkey_registered: bool,
+    peek_hotkey_registered: bool,
     tray_added: bool,
+    wts_registered: bool,
 }
 
 impl SystemTrayHost {
@@ -112,6 +141,7 @@ impl SystemTrayHost {
             let state = Box::new(TrayState {
                 taskbar_created_msg,
                 hidden_all: false,
+                peeking: false,
                 locked: initial_locked,
                 theme: initial_theme,
                 custom_icon,
@@ -150,23 +180,36 @@ impl SystemTrayHost {
             let mods = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0);
             let hotkey_registered =
                 RegisterHotKey(Some(hwnd), HOTKEY_TOGGLE_HIDE_ID, mods, VK_H).is_ok();
+            let peek_hotkey_registered =
+                RegisterHotKey(Some(hwnd), HOTKEY_TOGGLE_PEEK_ID, mods, VK_P).is_ok();
+            let wts_registered =
+                WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok();
 
             Ok(Self {
                 hwnd,
                 state_ptr,
                 custom_icon,
                 hotkey_registered,
+                peek_hotkey_registered,
                 tray_added,
+                wts_registered,
             })
         }
     }
 
     /// 同步目前宿主狀態至右鍵選單勾選顯示。
-    pub fn sync_menu_state(&mut self, hidden_all: bool, locked: bool, theme: ThemeMode) {
+    pub fn sync_menu_state(
+        &mut self,
+        hidden_all: bool,
+        peeking: bool,
+        locked: bool,
+        theme: ThemeMode,
+    ) {
         // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
         unsafe {
             if !self.state_ptr.is_null() {
                 (*self.state_ptr).hidden_all = hidden_all;
+                (*self.state_ptr).peeking = peeking;
                 (*self.state_ptr).locked = locked;
                 (*self.state_ptr).theme = theme;
             }
@@ -199,10 +242,16 @@ impl SystemTrayHost {
 
 impl Drop for SystemTrayHost {
     fn drop(&mut self) {
-        // SAFETY: 依序註銷快捷鍵、移除系統匣圖示、清除 `GWLP_USERDATA`、銷毀視窗並釋放 `TrayState`。
+        // SAFETY: 依序註銷工作階段通知、快捷鍵、移除系統匣圖示、清除 `GWLP_USERDATA`、銷毀視窗並釋放 `TrayState`。
         unsafe {
+            if self.wts_registered && !self.hwnd.0.is_null() {
+                let _ = WTSUnRegisterSessionNotification(self.hwnd);
+            }
             if self.hotkey_registered && !self.hwnd.0.is_null() {
                 let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_TOGGLE_HIDE_ID);
+            }
+            if self.peek_hotkey_registered && !self.hwnd.0.is_null() {
+                let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_TOGGLE_PEEK_ID);
             }
             if self.tray_added && !self.hwnd.0.is_null() {
                 let nid = build_tray_nid(self.hwnd, self.custom_icon);
@@ -377,6 +426,12 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
             } else {
                 MF_UNCHECKED
             };
+        let peek_flags = MF_STRING
+            | if state.peeking {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
         let lock_flags = MF_STRING
             | if state.locked {
                 MF_CHECKED
@@ -390,6 +445,12 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
             w!("開啟 DeskKit 管理中心..."),
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            menu,
+            peek_flags,
+            CMD_TOGGLE_PEEK,
+            w!("快速偷看小工具置頂 (Ctrl+Alt+P)"),
+        );
         let _ = AppendMenuW(
             menu,
             hide_flags,
@@ -468,6 +529,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
 
         let cmd = match usize::try_from(chosen.0).unwrap_or(0) {
             CMD_OPEN_MANAGER => Some(TrayCommand::OpenManager),
+            CMD_TOGGLE_PEEK => Some(TrayCommand::TogglePeek),
             CMD_TOGGLE_HIDE => Some(TrayCommand::ToggleHideAll),
             CMD_TOGGLE_LOCK => Some(TrayCommand::ToggleLockLayout),
             CMD_THEME_DARK => Some(TrayCommand::SetTheme(ThemeMode::Dark)),
@@ -484,6 +546,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 unsafe extern "system" fn tray_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -502,12 +565,18 @@ unsafe extern "system" fn tray_wnd_proc(
         let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayState;
         if !state_ptr.is_null() {
             let state = &*state_ptr;
-            if msg == WM_HOTKEY && wparam.0 == usize::try_from(HOTKEY_TOGGLE_HIDE_ID).unwrap_or(0) {
-                state
-                    .queue
-                    .borrow_mut()
-                    .push_back(TrayCommand::ToggleHideAll);
-                return LRESULT(0);
+            if msg == WM_HOTKEY {
+                if wparam.0 == usize::try_from(HOTKEY_TOGGLE_HIDE_ID).unwrap_or(0) {
+                    state
+                        .queue
+                        .borrow_mut()
+                        .push_back(TrayCommand::ToggleHideAll);
+                    return LRESULT(0);
+                }
+                if wparam.0 == usize::try_from(HOTKEY_TOGGLE_PEEK_ID).unwrap_or(0) {
+                    state.queue.borrow_mut().push_back(TrayCommand::TogglePeek);
+                    return LRESULT(0);
+                }
             }
             if msg == WM_TRAY_ICON {
                 let evt = u32::try_from(lparam.0 & 0xFFFF).unwrap_or(0);
@@ -526,6 +595,66 @@ unsafe extern "system" fn tray_wnd_proc(
                     .borrow_mut()
                     .push_back(TrayCommand::DisplayTopologyChanged);
                 return LRESULT(0);
+            }
+            if msg == WM_SETTINGCHANGE {
+                let spi_action = u32::try_from(wparam.0).unwrap_or(0);
+                if spi_action == SPI_SETDESKWALLPAPER.0 {
+                    state
+                        .queue
+                        .borrow_mut()
+                        .push_back(TrayCommand::WallpaperChanged);
+                } else if spi_action == SPI_SETHIGHCONTRAST.0 || lparam.0 != 0 {
+                    state
+                        .queue
+                        .borrow_mut()
+                        .push_back(TrayCommand::SystemSettingsChanged);
+                }
+                return LRESULT(0);
+            }
+            if msg == WM_WTSSESSION_CHANGE {
+                let evt = u32::try_from(wparam.0).unwrap_or(0);
+                if evt == WTS_SESSION_LOCK {
+                    state
+                        .queue
+                        .borrow_mut()
+                        .push_back(TrayCommand::SessionLocked(true));
+                } else if evt == WTS_SESSION_UNLOCK {
+                    state
+                        .queue
+                        .borrow_mut()
+                        .push_back(TrayCommand::SessionLocked(false));
+                }
+                return LRESULT(0);
+            }
+            if msg == WM_POWERBROADCAST {
+                let evt = u32::try_from(wparam.0).unwrap_or(0);
+                if evt == PBT_APMSUSPEND {
+                    state
+                        .queue
+                        .borrow_mut()
+                        .push_back(TrayCommand::PowerSuspended);
+                } else if evt == PBT_APMRESUMEAUTOMATIC || evt == PBT_APMRESUMESUSPEND {
+                    state
+                        .queue
+                        .borrow_mut()
+                        .push_back(TrayCommand::PowerResumed);
+                } else if evt == PBT_APMPOWERSTATUSCHANGE {
+                    state
+                        .queue
+                        .borrow_mut()
+                        .push_back(TrayCommand::PowerStatusChanged);
+                }
+                return LRESULT(1);
+            }
+            if msg == WM_DEVICECHANGE {
+                // DBT_DEVNODES_CHANGED = 0x0007
+                if wparam.0 == 0x0007 {
+                    state
+                        .queue
+                        .borrow_mut()
+                        .push_back(TrayCommand::DevicesChanged);
+                }
+                return LRESULT(1);
             }
             if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
                 let _ = add_tray_icon(hwnd, state.custom_icon);

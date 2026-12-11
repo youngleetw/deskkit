@@ -10,9 +10,14 @@
 use crate::{
     AlignMode, AudioSnapshot, BatterySnapshot, CpuSnapshot, DiskSnapshot, DiskVolumeSnapshot,
     FlatNodeKind, FlatUiNode, FrameContext as SdkFrameContext, GpuSnapshot, JustifyMode,
-    MaskedTelemetryBatch as SdkMaskedTelemetryBatch, MemorySnapshot, NetworkSnapshot,
-    SemanticColor, StyleProps, SystemSnapshot, ThemeMode, WidgetSize, WirelessDeviceBattery,
-    WirelessDeviceKind,
+    MaskedTelemetryBatch as SdkMaskedTelemetryBatch, MediaSnapshot, MemorySnapshot,
+    NetworkSnapshot, SemanticColor, StyleProps, SystemSnapshot, ThemeMode, WidgetSize,
+    WirelessDeviceBattery, WirelessDeviceKind,
+};
+use crate::{
+    CpuCoreSample, CpuCoresSnapshot, DiskIoDevice, DiskIoSnapshot, GpuDetailSnapshot,
+    GpuEngineUsage, MemoryDetailSnapshot, PerformanceBatch, ProcessSample, ProcessSnapshot,
+    ThermalZone,
 };
 
 wit_bindgen::generate!({
@@ -52,10 +57,83 @@ pub fn from_wit_ctx(c: wit_types::FrameContext) -> SdkFrameContext {
     }
 }
 
-/// 將 WIT `masked-telemetry-batch` 轉為 SDK [`SdkMaskedTelemetryBatch`]。
+fn from_wit_process(p: wit_telemetry::ProcessSample) -> ProcessSample {
+    ProcessSample {
+        name: p.name,
+        instances: p.instances,
+        cpu_pct: p.cpu_pct,
+        memory_bytes: p.memory_bytes,
+    }
+}
+
+/// 將 WIT `masked-telemetry-batch` 拆為 SDK 基礎批次 [`SdkMaskedTelemetryBatch`] 與進階效能批次 [`PerformanceBatch`]。
 #[must_use]
-pub fn from_wit_batch(b: wit_telemetry::MaskedTelemetryBatch) -> SdkMaskedTelemetryBatch {
-    SdkMaskedTelemetryBatch {
+pub fn from_wit_batch(
+    b: wit_telemetry::MaskedTelemetryBatch,
+) -> (SdkMaskedTelemetryBatch, PerformanceBatch) {
+    let performance = PerformanceBatch {
+        cpu_cores: b.cpu_cores.map(|c| CpuCoresSnapshot {
+            cores: c
+                .cores
+                .into_iter()
+                .map(|core| CpuCoreSample {
+                    utility_pct: core.utility_pct,
+                    frequency_mhz: core.frequency_mhz,
+                })
+                .collect(),
+        }),
+        processes: b.processes.map(|p| ProcessSnapshot {
+            top_cpu: p.top_cpu.into_iter().map(from_wit_process).collect(),
+            top_memory: p.top_memory.into_iter().map(from_wit_process).collect(),
+            process_count: p.process_count,
+            thread_count: p.thread_count,
+        }),
+        disk_io: b.disk_io.map(|d| DiskIoSnapshot {
+            devices: d
+                .devices
+                .into_iter()
+                .map(|dev| DiskIoDevice {
+                    name: dev.name,
+                    read_bytes_per_sec: dev.read_bytes_per_sec,
+                    write_bytes_per_sec: dev.write_bytes_per_sec,
+                    active_pct: dev.active_pct,
+                })
+                .collect(),
+        }),
+        gpu_detail: b.gpu_detail.map(|g| GpuDetailSnapshot {
+            adapter_name: g.adapter_name,
+            engines: g
+                .engines
+                .into_iter()
+                .map(|e| GpuEngineUsage {
+                    kind: e.kind,
+                    utilization_pct: e.utilization_pct,
+                })
+                .collect(),
+            dedicated_used_bytes: g.dedicated_used_bytes,
+            dedicated_total_bytes: g.dedicated_total_bytes,
+            shared_used_bytes: g.shared_used_bytes,
+            shared_total_bytes: g.shared_total_bytes,
+            temperature_c: g.temperature_c,
+        }),
+        memory_detail: b.memory_detail.map(|m| MemoryDetailSnapshot {
+            committed_bytes: m.committed_bytes,
+            commit_limit_bytes: m.commit_limit_bytes,
+            cached_bytes: m.cached_bytes,
+            kernel_paged_bytes: m.kernel_paged_bytes,
+            kernel_nonpaged_bytes: m.kernel_nonpaged_bytes,
+        }),
+        thermal_zones: b.thermal_zones.map(|zones| {
+            zones
+                .into_iter()
+                .map(|z| ThermalZone {
+                    name: z.name,
+                    celsius: z.celsius,
+                })
+                .collect()
+        }),
+    };
+    let base = SdkMaskedTelemetryBatch {
         timestamp_ms: b.timestamp_ms,
         cpu: b.cpu.map(|c| CpuSnapshot {
             total_utility_pct: c.total_utility_pct,
@@ -126,7 +204,17 @@ pub fn from_wit_batch(b: wit_telemetry::MaskedTelemetryBatch) -> SdkMaskedTeleme
             vram_total_bytes: g.vram_total_bytes,
             adapter_name: g.adapter_name,
         }),
-    }
+        media: b.media.map(|m| MediaSnapshot {
+            title: m.title,
+            artist: m.artist,
+            album: m.album,
+            source_app: m.source_app,
+            is_playing: m.is_playing,
+            position_secs: m.position_secs,
+            duration_secs: m.duration_secs,
+        }),
+    };
+    (base, performance)
 }
 
 fn from_wit_wireless_kind(kind: wit_telemetry::WirelessDeviceKind) -> WirelessDeviceKind {

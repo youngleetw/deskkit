@@ -1,13 +1,13 @@
 //! 官方內建小工具：單一設備單格電量卡片（Apple Watch / macOS 2×2 單環聚焦設計）。
 //!
-//! 專注於呈現單一無線週邊（滑鼠、鍵盤、耳機、遊戲手把）或本機筆電電量，
+//! 專注於呈現單一無線週邊（滑鼠、鍵盤、耳機、遊戲手把）或本機筆電電量：卡片左上固定為「裝置圖示 + 名稱」，
 //! 支援依關鍵字鎖定、槽位選擇或自動追蹤最低電量裝置。
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
 use deskkit_sdk::{
-    FrameContext, MaskedTelemetryBatch, SemanticColor, UiNode, Widget, WirelessDeviceBattery,
-    WirelessDeviceKind,
+    FrameContext, MaskedTelemetryBatch, SemanticColor, UiNode, Widget, WidgetSize,
+    WirelessDeviceBattery, WirelessDeviceKind,
 };
 
 #[derive(Debug, Clone)]
@@ -16,9 +16,10 @@ struct SelectedDevice {
     name: String,
     percent: u8,
     charging: bool,
+    protocol: String,
 }
 
-/// 單一設備單格 (2×2) 電量顯示小工具。
+/// 單一設備單格 (2×2 / 4×2) 電量顯示小工具。
 #[derive(Debug)]
 pub struct DeviceBatteryWidget {
     host_percent: Option<u8>,
@@ -27,6 +28,9 @@ pub struct DeviceBatteryWidget {
     target_mode: String,
     device_keyword: String,
     low_battery_warn: u8,
+    horizontal_bar: bool,
+    /// 是否顯示連線協定名稱（BLE、`HID++` 等）；預設隱藏，與電池總覽小工具的 `show_protocol` 同鍵
+    show_protocol: bool,
 }
 
 impl Default for DeviceBatteryWidget {
@@ -38,6 +42,8 @@ impl Default for DeviceBatteryWidget {
             target_mode: "auto_lowest".to_string(),
             device_keyword: String::new(),
             low_battery_warn: 15,
+            horizontal_bar: false,
+            show_protocol: false,
         }
     }
 }
@@ -55,6 +61,10 @@ impl DeviceBatteryWidget {
                             self.low_battery_warn = n.clamp(5, 40);
                         }
                     }
+                    "display_style" => {
+                        self.horizontal_bar = val == "horizontal_bar";
+                    }
+                    "show_protocol" => self.show_protocol = val == "true" || val == "1",
                     _ => {}
                 }
             }
@@ -85,6 +95,7 @@ impl DeviceBatteryWidget {
                     name: dev.name.clone(),
                     percent: dev.percent,
                     charging: dev.charging,
+                    protocol: dev.protocol.clone(),
                 });
             }
         }
@@ -100,6 +111,11 @@ impl DeviceBatteryWidget {
                 name: "PC".to_string(),
                 percent: pct,
                 charging: self.host_ac_powered,
+                protocol: if self.host_ac_powered {
+                    "AC 供電".to_string()
+                } else {
+                    "內建電池".to_string()
+                },
             }),
             "slot_1" => self.wireless_devices.first().map(Self::from_wireless),
             "slot_2" => self.wireless_devices.get(1).map(Self::from_wireless),
@@ -120,6 +136,11 @@ impl DeviceBatteryWidget {
                             name: "PC".to_string(),
                             percent: pct,
                             charging: self.host_ac_powered,
+                            protocol: if self.host_ac_powered {
+                                "AC 供電".to_string()
+                            } else {
+                                "內建電池".to_string()
+                            },
                         })
                     })
             }
@@ -132,6 +153,7 @@ impl DeviceBatteryWidget {
             name: dev.name.clone(),
             percent: dev.percent,
             charging: dev.charging,
+            protocol: dev.protocol.clone(),
         }
     }
 
@@ -181,36 +203,157 @@ impl Widget for DeviceBatteryWidget {
         changed
     }
 
-    fn on_render(&self, _ctx: &FrameContext) -> UiNode {
-        if let Some(dev) = self.resolve_target() {
-            let color = self.ring_color(&dev);
-            let value_text = format!("{}%", dev.percent);
-            let label = if dev.charging {
-                format!("[bolt] {}", dev.name)
-            } else {
-                format!("[{}] {}", dev.icon, dev.name)
+    #[allow(clippy::too_many_lines)]
+    fn on_render(&self, ctx: &FrameContext) -> UiNode {
+        let Some(dev) = self.resolve_target() else {
+            // 尚無可追蹤裝置：僅保留淡色空環與電池圖示
+            return UiNode::VStack {
+                gap: 0.0,
+                padding: 16.0,
+                children: vec![UiNode::RingGauge {
+                    label: String::new(),
+                    ratio: 0.0,
+                    value_text: "[battery]".to_string(),
+                    color: SemanticColor::Secondary,
+                }],
             };
-            UiNode::VStack {
-                gap: 4.0,
-                padding: 14.0,
-                children: vec![UiNode::RingGauge {
-                    label,
-                    ratio: (f32::from(dev.percent) / 100.0).clamp(0.0, 1.0),
-                    value_text,
-                    color,
-                }],
-            }
+        };
+        let color = self.ring_color(&dev);
+        let ratio = (f32::from(dev.percent) / 100.0).clamp(0.0, 1.0);
+        let value_text = format!("{}%", dev.percent);
+        // 標題一律為「裝置圖示 + 名稱」，跨尺寸一致
+        let title = UiNode::Text {
+            content: format!("[{}] {}", dev.icon, dev.name),
+            size: 13.0,
+            weight: 600,
+            color: SemanticColor::Primary,
+            tabular_nums: false,
+            ellipsis: true,
+        };
+        let status = if dev.charging {
+            "充電中"
+        } else if dev.percent <= self.low_battery_warn {
+            "電量偏低"
         } else {
-            UiNode::VStack {
-                gap: 4.0,
-                padding: 14.0,
-                children: vec![UiNode::RingGauge {
-                    label: "AC".to_string(),
-                    ratio: 1.0,
-                    value_text: "[bolt]".to_string(),
-                    color: SemanticColor::Success,
-                }],
-            }
+            "電量正常"
+        };
+        if !matches!(ctx.size, WidgetSize::Medium4x2) {
+            // 2×2：左上裝置名稱 + 其下單一大圓環
+            return UiNode::VStack {
+                gap: 6.0,
+                padding: 16.0,
+                children: vec![
+                    title,
+                    UiNode::RingGauge {
+                        label: String::new(),
+                        ratio,
+                        value_text,
+                        color,
+                    },
+                ],
+            };
+        }
+
+        if self.horizontal_bar {
+            // 4×2 橫式詳情：大數字為焦點，進度條與連線資訊貼底
+            return UiNode::VStack {
+                gap: 0.0,
+                padding: 16.0,
+                children: vec![
+                    UiNode::HStack {
+                        gap: 8.0,
+                        padding: 0.0,
+                        children: if self.show_protocol {
+                            vec![
+                                title,
+                                UiNode::Spacer,
+                                UiNode::caption(dev.protocol, 11.0, false),
+                            ]
+                        } else {
+                            vec![title, UiNode::Spacer]
+                        },
+                    },
+                    UiNode::Text {
+                        content: value_text,
+                        size: 38.0,
+                        weight: 500,
+                        color: SemanticColor::Primary,
+                        tabular_nums: true,
+                        ellipsis: false,
+                    },
+                    UiNode::Spacer,
+                    UiNode::ProgressBar {
+                        label: status.to_string(),
+                        ratio,
+                        value_text: String::new(),
+                        color,
+                    },
+                ],
+            };
+        }
+
+        // 4×2 圓環（與電池總覽小工具的單一裝置版面一致）：左側圓環內放百分比數字；
+        // 右欄佔滿剩餘寬度、整組垂直置中：標題（裝置名稱純文字）、13 DIP 狀態行
+        // （充電中帶閃電圖示；連線協定預設隱藏，開啟 `show_protocol` 才接在狀態之後），
+        // 其下一條全寬電量條（顏色與圓環同一門檻），把右欄的寬度用滿
+        let mut status_row = vec![UiNode::Text {
+            content: if dev.charging {
+                format!("[bolt] {status}")
+            } else {
+                status.to_string()
+            },
+            size: 13.0,
+            weight: 500,
+            color,
+            tabular_nums: false,
+            ellipsis: false,
+        }];
+        if self.show_protocol && !dev.protocol.is_empty() {
+            status_row.push(UiNode::caption(format!("· {}", dev.protocol), 13.0, false));
+        }
+        status_row.push(UiNode::Spacer);
+        UiNode::HStack {
+            gap: 16.0,
+            padding: 16.0,
+            children: vec![
+                UiNode::VStack {
+                    gap: 0.0,
+                    padding: 0.0,
+                    children: vec![UiNode::RingGauge {
+                        label: String::new(),
+                        ratio,
+                        value_text,
+                        color,
+                    }],
+                },
+                UiNode::VStack {
+                    gap: 4.0,
+                    padding: 0.0,
+                    children: vec![
+                        UiNode::Spacer,
+                        UiNode::Text {
+                            content: dev.name.clone(),
+                            size: 13.0,
+                            weight: 600,
+                            color: SemanticColor::Primary,
+                            tabular_nums: false,
+                            ellipsis: true,
+                        },
+                        UiNode::HStack {
+                            gap: 6.0,
+                            padding: 0.0,
+                            children: status_row,
+                        },
+                        UiNode::ProgressBar {
+                            label: String::new(),
+                            ratio,
+                            value_text: String::new(),
+                            color,
+                        },
+                        UiNode::Spacer,
+                    ],
+                },
+            ],
         }
     }
 }
@@ -254,8 +397,70 @@ mod tests {
         let flat = w.on_render(&ctx).to_flat_nodes();
         assert!(flat.iter().any(|n| matches!(
             &n.kind,
-            FlatNodeKind::RingGauge { label, value_text, .. }
-                if label == "[mouse] MX Master 3S" && value_text == "78%"
+            FlatNodeKind::Text { content, .. } if content == "[mouse] MX Master 3S"
         )));
+        assert!(flat.iter().any(|n| matches!(
+            &n.kind,
+            FlatNodeKind::RingGauge { value_text, .. } if value_text == "78%"
+        )));
+
+        // 4x2：圓環內為百分比；右欄垂直置中一組：13 DIP 標題（裝置名）、13 DIP 狀態行與全寬電量條
+        let wide = FrameContext::for_size(WidgetSize::Medium4x2, ThemeMode::Dark, 1.0);
+        let texts_of = |w: &DeviceBatteryWidget| -> Vec<(String, f32, u16)> {
+            w.on_render(&wide)
+                .to_flat_nodes()
+                .iter()
+                .filter_map(|n| match &n.kind {
+                    FlatNodeKind::Text {
+                        content,
+                        size,
+                        weight,
+                        ..
+                    } => Some((content.clone(), *size, *weight)),
+                    _ => None,
+                })
+                .collect()
+        };
+        // 協定名稱預設隱藏
+        assert_eq!(
+            texts_of(&w),
+            vec![
+                ("MX Master 3S".to_string(), 13.0, 600),
+                ("電量正常".to_string(), 13.0, 500)
+            ]
+        );
+        let wide_flat = w.on_render(&wide).to_flat_nodes();
+        assert!(wide_flat.iter().any(|n| matches!(
+            &n.kind,
+            FlatNodeKind::RingGauge { value_text, .. } if value_text == "78%"
+        )));
+        // 右欄底部的電量條：純橫條（不重複百分比文字），比例與顏色和圓環一致
+        assert!(wide_flat.iter().any(|n| matches!(
+            &n.kind,
+            FlatNodeKind::ProgressBar { label, value_text, ratio, color }
+                if label.is_empty()
+                    && value_text.is_empty()
+                    && (*ratio - 0.78).abs() < 0.001
+                    && *color == SemanticColor::Success
+        )));
+        let spacers = wide_flat
+            .iter()
+            .filter(|n| matches!(n.kind, FlatNodeKind::Spacer))
+            .count();
+        assert_eq!(spacers, 3);
+        // 兩種 4x2 樣式預設都不出現協定；明確開啟 show_protocol 才顯示
+        assert!(
+            w.on_config_changed("display_style = horizontal_bar")
+                .is_ok()
+        );
+        assert!(!texts_of(&w).iter().any(|(t, ..)| t.contains("HID++")));
+        assert!(
+            w.on_config_changed(
+                "display_style = ring
+show_protocol = true"
+            )
+            .is_ok()
+        );
+        assert!(texts_of(&w).iter().any(|(t, ..)| t == "· HID++"));
     }
 }

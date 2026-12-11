@@ -7,10 +7,12 @@
 
 use windows::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
+    MONITORINFOEXW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::core::BOOL;
+use windows::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME;
+use windows::core::{BOOL, PCWSTR};
 
 use crate::grid::RectI32;
 use crate::occlusion::MonitorId;
@@ -18,13 +20,15 @@ use crate::occlusion::MonitorId;
 /// Win32 `MONITORINFOF_PRIMARY` 旗標。
 const MONITORINFOF_PRIMARY: u32 = 0x0000_0001;
 
-/// 單一實體顯示器描述資訊（含裝置識別名稱、工作區、完整範圍與實際有效 DPI）。
+/// 單一實體顯示器描述資訊（含裝置識別名稱、硬體 EDID/PnP 識別碼、工作區、完整範圍與實際有效 DPI）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonitorDescriptor {
     /// Win32 `HMONITOR` 識別碼
     pub id: MonitorId,
     /// 系統顯示裝置名稱（例如 `\\.\DISPLAY1`）
     pub device_name: String,
+    /// 穩定實體顯示器硬體識別碼（由 `EnumDisplayDevicesW` 取得之 EDID `PnP` 裝置介面 ID；虛擬/遠端螢幕回退為 `device_name`）
+    pub hardware_id: String,
     /// 是否為主顯示器
     pub is_primary: bool,
     /// 完整螢幕像素矩形（虛擬桌面座標）
@@ -74,6 +78,7 @@ pub fn enumerate_monitors() -> Vec<MonitorDescriptor> {
         monitors.push(MonitorDescriptor {
             id: MonitorId(0),
             device_name: "\\\\.\\DISPLAY1".to_string(),
+            hardware_id: "DISPLAY1".to_string(),
             is_primary: true,
             bounds: fallback,
             work_area: fallback,
@@ -125,10 +130,20 @@ unsafe extern "system" fn enum_monitor_cb(
                 .position(|&c| c == 0)
                 .unwrap_or(info.szDevice.len());
             let device_name = String::from_utf16_lossy(&info.szDevice[..end]);
+            let hardware_id = query_monitor_hardware_id(
+                &info.szDevice[..=end.min(info.szDevice.len().saturating_sub(1))],
+            )
+            .unwrap_or_else(|| {
+                device_name
+                    .chars()
+                    .filter(char::is_ascii_alphanumeric)
+                    .collect()
+            });
 
             out.push(MonitorDescriptor {
                 id: MonitorId(hmon.0 as isize),
                 device_name,
+                hardware_id,
                 is_primary: (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0,
                 bounds: RectI32::new(
                     rc_m.left,
@@ -148,6 +163,53 @@ unsafe extern "system" fn enum_monitor_cb(
         }
         BOOL(1)
     }
+}
+
+/// 透過 `EnumDisplayDevicesW(..., EDD_GET_DEVICE_INTERFACE_NAME)` 查詢顯示器穩定的 `PnP` / EDID 硬體識別碼。
+unsafe fn query_monitor_hardware_id(adapter_device_w: &[u16]) -> Option<String> {
+    if adapter_device_w.is_empty() {
+        return None;
+    }
+    let mut dd = DISPLAY_DEVICEW {
+        cb: u32::try_from(std::mem::size_of::<DISPLAY_DEVICEW>()).unwrap_or(0),
+        ..Default::default()
+    };
+    // SAFETY: `adapter_device_w` 為以 NUL 結尾之 UTF-16 介面卡名稱，`dd.cb` 已正確初始化。
+    let ok = unsafe {
+        EnumDisplayDevicesW(
+            PCWSTR(adapter_device_w.as_ptr()),
+            0,
+            &raw mut dd,
+            EDD_GET_DEVICE_INTERFACE_NAME,
+        )
+        .as_bool()
+    };
+    if !ok {
+        return None;
+    }
+    let end = dd
+        .DeviceID
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(dd.DeviceID.len());
+    let raw = String::from_utf16_lossy(&dd.DeviceID[..end]);
+    let clean = extract_stable_edid_token(&raw);
+    (!clean.is_empty()).then_some(clean)
+}
+
+/// 自 Win32 `PnP` `DeviceID`（例如 `\\?\DISPLAY#DELA123#5&...#{e6f07b5f...}`）抽取穩定硬體指紋片段。
+fn extract_stable_edid_token(device_id: &str) -> String {
+    let trimmed = device_id.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // 優先取前 3 段（如 DISPLAY#DELA123#5&...），排除最後一節 GUID
+    let segments: Vec<&str> = trimmed.split('#').take(3).collect();
+    let joined = segments.join("-");
+    joined
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect()
 }
 
 /// 依螢幕矩形中心點在多螢幕清單中定位所屬顯示器（跨螢幕拖移自動切換目標螢幕）。
@@ -182,7 +244,7 @@ pub fn find_monitor_for_rect(
     })
 }
 
-/// 產生多螢幕拓撲指紋（納入所有螢幕之裝置名、解析度與 DPI 比例，確保插拔螢幕自動對應專屬佈局）。
+/// 產生多螢幕拓撲指紋（納入所有螢幕之穩定 EDID/硬體 ID、解析度與 DPI 比例，確保插拔螢幕自動對應專屬佈局）。
 #[must_use]
 pub fn compute_topology_fingerprint(monitors: &[MonitorDescriptor]) -> String {
     if monitors.is_empty() {
@@ -191,15 +253,21 @@ pub fn compute_topology_fingerprint(monitors: &[MonitorDescriptor]) -> String {
     let mut parts: Vec<String> = monitors
         .iter()
         .map(|m| {
-            let clean_name: String = m
-                .device_name
-                .chars()
-                .filter(char::is_ascii_alphanumeric)
-                .collect();
+            let clean_id: String = if m.hardware_id.is_empty() {
+                m.device_name
+                    .chars()
+                    .filter(char::is_ascii_alphanumeric)
+                    .collect()
+            } else {
+                m.hardware_id
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .collect()
+            };
             let scale_pct = (u64::from(m.dpi.max(48)) * 100) / 96;
             format!(
                 "{}:{}x{}@{}pct",
-                clean_name, m.work_area.width, m.work_area.height, scale_pct
+                clean_id, m.work_area.width, m.work_area.height, scale_pct
             )
         })
         .collect();
@@ -243,6 +311,7 @@ mod tests {
         let m1 = MonitorDescriptor {
             id: MonitorId(1),
             device_name: "\\\\.\\DISPLAY1".to_string(),
+            hardware_id: "DISPLAY-DELA123".to_string(),
             is_primary: true,
             bounds: RectI32::new(0, 0, 2560, 1440),
             work_area: RectI32::new(0, 0, 2560, 1392),
@@ -252,6 +321,7 @@ mod tests {
         let m2 = MonitorDescriptor {
             id: MonitorId(2),
             device_name: "\\\\.\\DISPLAY2".to_string(),
+            hardware_id: "DISPLAY-GSM5B08".to_string(),
             is_primary: false,
             bounds: RectI32::new(2560, 0, 1920, 1080),
             work_area: RectI32::new(2560, 0, 1920, 1040),
@@ -264,7 +334,7 @@ mod tests {
         assert!((hit.dpi_scale - 1.0).abs() < f32::EPSILON);
 
         let fp = compute_topology_fingerprint(&list);
-        assert!(fp.contains("DISPLAY1:2560x1392@150pct"));
-        assert!(fp.contains("DISPLAY2:1920x1040@100pct"));
+        assert!(fp.contains("DISPLAY-DELA123:2560x1392@150pct"));
+        assert!(fp.contains("DISPLAY-GSM5B08:1920x1040@100pct"));
     }
 }

@@ -1,0 +1,22 @@
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      windows-and-graphics:
+        patterns:
+          - "windows*"
+          - "taffy"
+      wasm-runtime:
+        patterns:
+          - "wasmtime*"
+          - "wit-bindgen*"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 3
