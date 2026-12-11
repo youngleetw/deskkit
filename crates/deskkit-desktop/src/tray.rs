@@ -18,6 +18,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
 };
@@ -26,21 +27,25 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, HICON, ICONINFO,
-    IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
-    RegisterClassExW, RegisterWindowMessageW, SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST,
-    SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK,
-    WTS_SESSION_UNLOCK,
+    DestroyMenu, DestroyWindow, FindWindowW, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
+    GetWindowThreadProcessId, HICON, ICONINFO, IDI_APPLICATION, LoadIconW, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, RegisterClassExW, RegisterWindowMessageW,
+    SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST, SetForegroundWindow, SetWindowLongPtrW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP,
+    WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::DesktopError;
 
 const TRAY_WINDOW_CLASS: PCWSTR = w!("DeskKitTrayControlWindowClass");
+/// 系統匣控制視窗的類別名稱（第二個實例以它找到既有實例，見 [`crate::single_instance`]）。
+pub const TRAY_WINDOW_CLASS_NAME: &str = "DeskKitTrayControlWindowClass";
+/// 管理中心視窗的類別名稱（定義於 `deskkit-render` 的 `manager_center.rs`；兩者由 `deskkit-app` 的測試確認一致）。
+pub const MANAGER_WINDOW_CLASS_NAME: &str = "DeskKitMacOSManagerWindowClass";
 const WM_TRAY_ICON: u32 = WM_APP + 0x201;
 const TRAY_UID: u32 = 1;
 const HOTKEY_TOGGLE_HIDE_ID: i32 = 0x444B; // "DK"
@@ -98,6 +103,8 @@ pub enum TrayCommand {
 
 struct TrayState {
     taskbar_created_msg: u32,
+    /// 第二個實例要求「開啟管理中心」的註冊訊息（`R-07`）
+    activate_msg: u32,
     hidden_all: bool,
     peeking: bool,
     locked: bool,
@@ -138,8 +145,10 @@ impl SystemTrayHost {
 
             let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
             let custom_icon = create_deskkit_apple_hicon().unwrap_or_default();
+            let activate_msg = crate::single_instance::activation_message_id();
             let state = Box::new(TrayState {
                 taskbar_created_msg,
+                activate_msg,
                 hidden_all: false,
                 peeking: false,
                 locked: initial_locked,
@@ -546,6 +555,27 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
     }
 }
 
+/// 若本行程已開啟管理中心視窗，把它帶到前景並回傳 `true`。
+fn bring_own_manager_to_front() -> bool {
+    let class = HSTRING::from(MANAGER_WINDOW_CLASS_NAME);
+    // SAFETY: `class` 存活至呼叫返回；只對屬於本行程的視窗呼叫 `SetForegroundWindow`。
+    unsafe {
+        let Ok(hwnd) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) else {
+            return false;
+        };
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
+        if pid != GetCurrentProcessId() {
+            return false;
+        }
+        let _ = SetForegroundWindow(hwnd);
+        true
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 unsafe extern "system" fn tray_wnd_proc(
     hwnd: HWND,
@@ -656,6 +686,13 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 return LRESULT(1);
             }
+            if state.activate_msg != 0 && msg == state.activate_msg {
+                // 管理中心已開啟：帶到前景即可（再排入開啟指令會在使用者關閉後又彈出來）
+                if !bring_own_manager_to_front() {
+                    state.queue.borrow_mut().push_back(TrayCommand::OpenManager);
+                }
+                return LRESULT(0);
+            }
             if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
                 let _ = add_tray_icon(hwnd, state.custom_icon);
                 state
@@ -667,5 +704,17 @@ unsafe extern "system" fn tray_wnd_proc(
         }
 
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_class_constant_matches_registered_class_name() {
+        // SAFETY: w! 產生指向靜態、以 NUL 結尾 UTF-16 字串的指標。
+        let registered = unsafe { TRAY_WINDOW_CLASS.to_string() }.expect("utf16");
+        assert_eq!(registered, TRAY_WINDOW_CLASS_NAME);
     }
 }

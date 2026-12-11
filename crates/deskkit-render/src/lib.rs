@@ -27,9 +27,9 @@ pub use layout::{
     PrimitiveKind, TextMeasurer, audit_primitives, compute_layout, compute_layout_flat,
 };
 pub use manager_center::{
-    ManagerActionTrigger, ManagerCenterInput, ManagerCenterResult, ManagerHostCallbacks,
-    ManagerHostEvent, ManagerWidgetEntry, ManagerWidgetUpdate, render_manager_preview_png,
-    show_manager_center,
+    AutostartView, MANAGER_WINDOW_CLASS_NAME, ManagerActionTrigger, ManagerCenterInput,
+    ManagerCenterResult, ManagerHostCallbacks, ManagerHostEvent, ManagerTaskStatus,
+    ManagerWidgetEntry, ManagerWidgetUpdate, render_manager_preview_png, show_manager_center,
 };
 pub use painter::{OffscreenRenderer, PaintResourceCache, WidgetSurface};
 pub use theme::ThemePalette;

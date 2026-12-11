@@ -13,6 +13,12 @@
 //!
 //! 每個小工具的個人化設定也完全獨立儲存於：
 //! `%LOCALAPPDATA%\DeskKit\configs\<widget-id>.toml`（原子 `.tmp` 寫入）。
+//!
+//! **保留 ID 前綴**：`com.deskkit.`（不分大小寫）只屬於官方套件。宿主依小工具 ID 隔離行事曆權杖、
+//! AI 登入資料與設定檔，而 ID 是套件自行宣告的；若允許第三方宣告官方 ID，就能取得官方小工具的資料。
+//! 因此安裝到使用者套件目錄（管理中心、`wgt install`）一律拒絕保留前綴，
+//! 探索與載入時來源為 [`PackageSource::UserInstalled`] 的保留前綴套件也會被拒絕。
+//! 官方套件只經由「內建」目錄（主程式旁的 `packages`、開發用 `target\packages`、`--packages-dir`）載入。
 
 #![forbid(unsafe_code)]
 
@@ -35,6 +41,81 @@ pub const PACKAGE_MANIFEST_FILE: &str = "manifest.toml";
 pub const PACKAGE_CWASM_FILE: &str = "widget.cwasm";
 /// 套件內可攜式 WASM Component 位元碼檔名（散佈與安裝時的必要檔案）。
 pub const PACKAGE_WASM_FILE: &str = "widget.wasm";
+
+/// 保留給官方套件的小工具 ID 前綴（比對時不分大小寫）。
+pub const RESERVED_WIDGET_ID_PREFIX: &str = "com.deskkit.";
+
+/// 小工具 ID 是否落在官方保留命名空間（`com.deskkit` 本身或 `com.deskkit.` 開頭，不分大小寫）。
+///
+/// Windows 檔案系統不分大小寫，而宿主以 ID 命名每個小工具的資料夾，因此 `COM.DeskKit.calendar`
+/// 與 `com.deskkit.calendar` 會指向同一份資料，必須一併視為保留。
+#[must_use]
+pub fn is_reserved_widget_id(widget_id: &str) -> bool {
+    let lower = widget_id.trim().to_ascii_lowercase();
+    lower == RESERVED_WIDGET_ID_PREFIX.trim_end_matches('.')
+        || lower.starts_with(RESERVED_WIDGET_ID_PREFIX)
+}
+
+/// 使用者在同意視窗看到（並同意）的來源套件內容指紋；安裝時重新計算並比對，不符即拒絕。
+///
+/// 欄位為 `None` 時不檢查該檔案（例如直接在命令列執行 `wgt install`，看到的就是當下的內容）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExpectedSourceDigests {
+    /// `manifest.toml` 原始位元組的 SHA-256（64 位十六進位，不分大小寫）
+    pub manifest_sha256: Option<String>,
+    /// `widget.wasm` 的 SHA-256（64 位十六進位，不分大小寫）
+    pub wasm_sha256: Option<String>,
+}
+
+impl ExpectedSourceDigests {
+    /// 讀取來源套件的 `widget.wasm` 並與已解析的 `manifest.toml` 一起產生指紋。
+    ///
+    /// # Errors
+    /// 讀取 `widget.wasm` 失敗時回傳 [`PackageError::Io`]。
+    pub fn of_source(candidate: &WidgetPackageSource) -> Result<Self, PackageError> {
+        let wasm = fs::read(&candidate.wasm_path)?;
+        Ok(Self {
+            manifest_sha256: Some(candidate.manifest_sha256.clone()),
+            wasm_sha256: Some(sha256_hex(&wasm)),
+        })
+    }
+
+    /// 檢查指紋格式（64 位十六進位）；格式錯誤代表呼叫端傳錯參數，一律拒絕而非略過。
+    ///
+    /// # Errors
+    /// 任一欄位不是 64 位十六進位時回傳 [`PackageError::InvalidDigest`]。
+    pub fn validate(&self) -> Result<(), PackageError> {
+        for (name, value) in [
+            ("manifest", &self.manifest_sha256),
+            ("wasm", &self.wasm_sha256),
+        ] {
+            if let Some(hex) = value {
+                if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(PackageError::InvalidDigest(format!(
+                        "expected {name} SHA-256 must be 64 hexadecimal characters, got '{hex}'"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 比對實際內容的 SHA-256 與預期值（不分大小寫）。
+fn verify_digest(
+    file: &'static str,
+    expected: Option<&String>,
+    actual: &str,
+) -> Result<(), PackageError> {
+    match expected {
+        Some(want) if !want.eq_ignore_ascii_case(actual) => Err(PackageError::DigestMismatch {
+            file,
+            expected: want.to_ascii_lowercase(),
+            actual: actual.to_string(),
+        }),
+        _ => Ok(()),
+    }
+}
 
 /// 套件安裝來源分類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -82,6 +163,17 @@ impl InstalledWidgetPackage {
     pub const fn version(&self) -> &Version {
         &self.manifest.widget.version
     }
+
+    /// 檢查此套件的來源是否允許使用其宣告的 ID：使用者安裝的套件不得使用官方保留前綴。
+    ///
+    /// # Errors
+    /// 來源為 [`PackageSource::UserInstalled`] 且 ID 為保留前綴時回傳 [`PackageError::ReservedId`]。
+    pub fn check_source_allowed(&self) -> Result<(), PackageError> {
+        if self.source == PackageSource::UserInstalled && is_reserved_widget_id(self.id()) {
+            return Err(PackageError::ReservedId(self.id().to_string()));
+        }
+        Ok(())
+    }
 }
 
 /// 待安裝的散佈格式套件（`manifest.toml` + `widget.wasm`）。
@@ -93,6 +185,10 @@ pub struct WidgetPackageSource {
     pub package_dir: PathBuf,
     /// `widget.wasm` 完整路徑
     pub wasm_path: PathBuf,
+    /// 解析 Manifest 時讀到的原始內容（安裝時原樣寫入，不再從來源資料夾重新讀取）
+    pub manifest_raw: String,
+    /// `manifest_raw` 的 SHA-256
+    pub manifest_sha256: String,
 }
 
 impl WidgetPackageSource {
@@ -153,6 +249,26 @@ pub enum PackageError {
     /// 在本機把 `widget.wasm` 預編譯為 `widget.cwasm` 失敗
     #[error("failed to precompile widget.wasm on this machine: {0}")]
     Precompile(String),
+    /// 第三方套件宣告了官方保留的 ID 前綴
+    #[error(
+        "widget id '{0}' uses the prefix 'com.deskkit.', which is reserved for official DeskKit widgets; packages installed by users must use their own reverse-domain id (for example com.example.my-widget)"
+    )]
+    ReservedId(String),
+    /// 來源檔案在使用者同意後被更動
+    #[error(
+        "{file} changed after it was reviewed (expected SHA-256 {expected}, found {actual}); installation cancelled — review the package again"
+    )]
+    DigestMismatch {
+        /// 被更動的檔案名稱
+        file: &'static str,
+        /// 同意時的 SHA-256
+        expected: String,
+        /// 安裝時實際的 SHA-256
+        actual: String,
+    },
+    /// 呼叫端提供的預期指紋格式錯誤
+    #[error("invalid expected digest: {0}")]
+    InvalidDigest(String),
     /// 嘗試以較舊版本覆蓋已安裝版本（未指定強制降級）
     #[error(
         "version downgrade rejected for '{id}': installed v{installed}, candidate v{candidate}"
@@ -200,6 +316,15 @@ impl PackageRegistry {
                 let Ok(pkg) = load_package_dir(&path, *source) else {
                     continue;
                 };
+                // 使用者安裝目錄裡宣告官方 ID 的套件一律不載入（避免冒用官方小工具的隔離資料）
+                if let Err(err) = pkg.check_source_allowed() {
+                    rejected.push(RejectedPackage {
+                        package_dir: path,
+                        widget_id: pkg.manifest.widget.id.clone(),
+                        reason: err.to_string(),
+                    });
+                    continue;
+                }
                 if let Err(err) = pkg.manifest.check_host_compatibility() {
                     rejected.push(RejectedPackage {
                         package_dir: path,
@@ -353,11 +478,25 @@ pub fn load_package_source_dir(dir: &Path) -> Result<WidgetPackageSource, Packag
     let raw = fs::read_to_string(&manifest_path)?;
     let manifest = WidgetManifest::from_toml_str(&raw)?;
     manifest.check_host_compatibility()?;
+    let manifest_sha256 = sha256_hex(raw.as_bytes());
     Ok(WidgetPackageSource {
         manifest,
         package_dir: dir.to_path_buf(),
         wasm_path,
+        manifest_raw: raw,
+        manifest_sha256,
     })
+}
+
+/// 驗證待安裝的來源套件可以安裝到使用者套件目錄（目前規則：不得使用官方保留 ID 前綴）。
+///
+/// # Errors
+/// ID 為保留前綴時回傳 [`PackageError::ReservedId`]。
+pub fn check_installable(candidate: &WidgetPackageSource) -> Result<(), PackageError> {
+    if is_reserved_widget_id(candidate.id()) {
+        return Err(PackageError::ReservedId(candidate.id().to_string()));
+    }
+    Ok(())
 }
 
 /// 本機預編譯函式：輸入 `widget.wasm` 位元組，輸出 `.cwasm` 位元組。
@@ -366,6 +505,9 @@ pub type PrecompileFn<'a> = &'a dyn Fn(&[u8]) -> Result<Vec<u8>, String>;
 /// 原子化安裝或獨立升級小工具套件至使用者套件目錄（`user_packages_root/<widget-id>/`）。
 ///
 /// - 先驗證來源套件之 `manifest.toml`、`widget.wasm` 與宿主版本相容性
+/// - 拒絕官方保留的 ID 前綴（`com.deskkit.`），見 [`is_reserved_widget_id`]
+/// - `expected` 有值時，比對 `manifest.toml` 與 `widget.wasm` 的 SHA-256 與使用者同意時相同；
+///   比對的是**實際用來安裝與編譯的那份位元組**，比對後不再重新讀取來源資料夾
 /// - 若目標已存在較新版本且 `force_downgrade == false`，拒絕降級
 /// - 以 `precompile`（本機 wasmtime 編譯器）把 `widget.wasm` 編譯為 `widget.cwasm`；
 ///   **來源資料夾的 `.cwasm` 絕不複製**
@@ -373,15 +515,31 @@ pub type PrecompileFn<'a> = &'a dyn Fn(&[u8]) -> Result<Vec<u8>, String>;
 /// - 先寫入 `.staging` 暫存目錄，再原子替換（失敗時自動回復舊版 `.bak`）
 ///
 /// # Errors
-/// 來源套件不完整、Manifest 無效或不相容、版本降級被拒、預編譯失敗或 I/O 失敗時回傳 [`PackageError`]。
+/// 來源套件不完整、Manifest 無效或不相容、ID 為保留前綴、內容與同意時不符、版本降級被拒、
+/// 預編譯失敗或 I/O 失敗時回傳 [`PackageError`]。
 pub fn install_or_upgrade_package(
     source_dir: &Path,
     user_packages_root: &Path,
     trust_store: &Path,
     force_downgrade: bool,
+    expected: &ExpectedSourceDigests,
     precompile: PrecompileFn<'_>,
 ) -> Result<InstallOutcome, PackageError> {
+    expected.validate()?;
     let candidate = load_package_source_dir(source_dir)?;
+    check_installable(&candidate)?;
+    verify_digest(
+        PACKAGE_MANIFEST_FILE,
+        expected.manifest_sha256.as_ref(),
+        &candidate.manifest_sha256,
+    )?;
+    // 之後只使用這份記憶體內的位元組（雜湊比對、編譯與寫入安裝目錄皆同一份），不存在比對後被替換的空窗
+    let wasm_bytes = fs::read(&candidate.wasm_path)?;
+    verify_digest(
+        PACKAGE_WASM_FILE,
+        expected.wasm_sha256.as_ref(),
+        &sha256_hex(&wasm_bytes),
+    )?;
     let widget_id = candidate.manifest.widget.id.clone();
     let new_version = candidate.manifest.widget.version.clone();
 
@@ -413,7 +571,6 @@ pub fn install_or_upgrade_package(
     fs::create_dir_all(&staging_dir)?;
 
     // 在本機從 widget.wasm 編譯出 widget.cwasm（來源資料夾的 .cwasm 一律不使用）
-    let wasm_bytes = fs::read(&candidate.wasm_path)?;
     let cwasm_bytes = match precompile(&wasm_bytes) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -475,9 +632,10 @@ fn stage_compiled_package(
     trust_store: &Path,
     cwasm_sha256: &str,
 ) -> Result<(), PackageError> {
-    fs::copy(
-        candidate.package_dir.join(PACKAGE_MANIFEST_FILE),
+    // 寫入解析與比對過的那份 Manifest 原文（不從來源資料夾重新複製）
+    fs::write(
         staging_dir.join(PACKAGE_MANIFEST_FILE),
+        candidate.manifest_raw.as_bytes(),
     )?;
     fs::write(staging_dir.join(PACKAGE_WASM_FILE), wasm_bytes)?;
     fs::write(staging_dir.join(PACKAGE_CWASM_FILE), cwasm_bytes)?;
@@ -620,6 +778,10 @@ mod tests {
         Ok(out)
     }
 
+    fn no_digests() -> ExpectedSourceDigests {
+        ExpectedSourceDigests::default()
+    }
+
     fn write_sample_package(dir: &Path, id: &str, version: &str) {
         write_sample_package_with_host(dir, id, version, "0.1.0");
     }
@@ -667,18 +829,18 @@ default = "true"
         let user = root.join("user");
 
         write_sample_package(
-            &bundled.join("com.deskkit.demo"),
-            "com.deskkit.demo",
+            &bundled.join("com.example.demo"),
+            "com.example.demo",
             "0.1.0",
         );
-        write_sample_package(&user.join("com.deskkit.demo"), "com.deskkit.demo", "0.2.0");
+        write_sample_package(&user.join("com.example.demo"), "com.example.demo", "0.2.0");
 
         let reg = PackageRegistry::discover(&[
             (bundled, PackageSource::Bundled),
             (user, PackageSource::UserInstalled),
         ]);
         assert_eq!(reg.len(), 1);
-        let pkg = reg.get("com.deskkit.demo").expect("found demo pkg");
+        let pkg = reg.get("com.example.demo").expect("found demo pkg");
         assert_eq!(pkg.version(), &Version::new(0, 2, 0));
         assert_eq!(pkg.source, PackageSource::UserInstalled);
         assert_eq!(pkg.manifest.config.len(), 1);
@@ -692,10 +854,10 @@ default = "true"
         let _ = fs::remove_dir_all(&root);
         let bundled = root.join("bundled");
         let user = root.join("user");
-        write_sample_package(&bundled.join("com.deskkit.a"), "com.deskkit.a", "0.3.0");
-        write_sample_package(&bundled.join("com.deskkit.b"), "com.deskkit.b", "0.1.0");
+        write_sample_package(&bundled.join("com.example.a"), "com.example.a", "0.3.0");
+        write_sample_package(&bundled.join("com.example.b"), "com.example.b", "0.1.0");
         // 同一 ID 另有較舊的使用者安裝版本
-        write_sample_package(&user.join("com.deskkit.a"), "com.deskkit.a", "0.2.0");
+        write_sample_package(&user.join("com.example.a"), "com.example.a", "0.2.0");
         write_sample_package(&user.join("com.example.c"), "com.example.c", "1.0.0");
         let dirs = [
             (user, PackageSource::UserInstalled),
@@ -705,15 +867,15 @@ default = "true"
         let all = PackageRegistry::discover_excluding_bundled(&dirs, &[]);
         assert_eq!(all.len(), 3);
         assert_eq!(
-            all.get("com.deskkit.a").map(|p| p.source),
+            all.get("com.example.a").map(|p| p.source),
             Some(PackageSource::Bundled)
         );
 
-        let removed = vec!["com.deskkit.a".to_string(), "com.deskkit.b".to_string()];
+        let removed = vec!["com.example.a".to_string(), "com.example.b".to_string()];
         let reg = PackageRegistry::discover_excluding_bundled(&dirs, &removed);
         // 內建 b 被隱藏；a 的內建版被隱藏後改用使用者安裝的 0.2.0；第三方 c 不受影響
-        assert!(reg.get("com.deskkit.b").is_none());
-        let a = reg.get("com.deskkit.a").expect("user copy of a");
+        assert!(reg.get("com.example.b").is_none());
+        let a = reg.get("com.example.a").expect("user copy of a");
         assert_eq!(a.source, PackageSource::UserInstalled);
         assert_eq!(a.version(), &Version::new(0, 2, 0));
         assert!(reg.get("com.example.c").is_some());
@@ -739,20 +901,40 @@ default = "true"
         write_sample_package(&src_v2, "com.example.clock", "1.2.0");
 
         // 全新安裝 v1.0.0
-        let out1 = install_or_upgrade_package(&src_v1, &user_root, &trust, false, &fake_precompile)
-            .expect("install v1");
+        let out1 = install_or_upgrade_package(
+            &src_v1,
+            &user_root,
+            &trust,
+            false,
+            &no_digests(),
+            &fake_precompile,
+        )
+        .expect("install v1");
         assert_eq!(out1.previous_version, None);
         assert_eq!(out1.new_version, Version::new(1, 0, 0));
 
         // 獨立升級至 v1.2.0
-        let out2 = install_or_upgrade_package(&src_v2, &user_root, &trust, false, &fake_precompile)
-            .expect("upgrade v2");
+        let out2 = install_or_upgrade_package(
+            &src_v2,
+            &user_root,
+            &trust,
+            false,
+            &no_digests(),
+            &fake_precompile,
+        )
+        .expect("upgrade v2");
         assert_eq!(out2.previous_version, Some(Version::new(1, 0, 0)));
         assert_eq!(out2.new_version, Version::new(1, 2, 0));
 
         // 未指定 force 時拒絕降級
-        let downgrade_err =
-            install_or_upgrade_package(&src_v1, &user_root, &trust, false, &fake_precompile);
+        let downgrade_err = install_or_upgrade_package(
+            &src_v1,
+            &user_root,
+            &trust,
+            false,
+            &no_digests(),
+            &fake_precompile,
+        );
         assert!(matches!(
             downgrade_err,
             Err(PackageError::DowngradeRejected { .. })
@@ -784,8 +966,15 @@ default = "true"
         let trust = root.join("trusted-packages.sha256");
         write_sample_package(&src, "com.example.shared", "1.0.0");
 
-        let out = install_or_upgrade_package(&src, &user_root, &trust, false, &fake_precompile)
-            .expect("install");
+        let out = install_or_upgrade_package(
+            &src,
+            &user_root,
+            &trust,
+            false,
+            &no_digests(),
+            &fake_precompile,
+        )
+        .expect("install");
         let installed_cwasm =
             fs::read(out.installed_dir.join(PACKAGE_CWASM_FILE)).expect("read installed cwasm");
         // 安裝結果是本機編譯產物，不是來源資料夾內偽造的 .cwasm
@@ -807,7 +996,14 @@ default = "true"
         let src_bad = root.join("src_bad");
         write_sample_package(&src_bad, "com.example.broken", "1.0.0");
         assert!(matches!(
-            install_or_upgrade_package(&src_bad, &user_root, &trust, false, &failing),
+            install_or_upgrade_package(
+                &src_bad,
+                &user_root,
+                &trust,
+                false,
+                &no_digests(),
+                &failing
+            ),
             Err(PackageError::Precompile(_))
         ));
         assert!(!user_root.join("com.example.broken").exists());
@@ -829,6 +1025,7 @@ default = "true"
             &root.join("installed"),
             &trust,
             false,
+            &no_digests(),
             &fake_precompile,
         )
         .expect_err("cwasm-only package must be rejected");
@@ -851,6 +1048,7 @@ default = "true"
             &root.join("installed"),
             &trust,
             false,
+            &no_digests(),
             &fake_precompile,
         )
         .expect_err("host too old");
@@ -876,6 +1074,245 @@ default = "true"
         );
         assert_eq!(reg.rejected().len(), 1);
         assert!(reg.rejected()[0].reason.contains("99.0.0"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reserved_prefix_matches_official_namespace_case_insensitively() {
+        for id in [
+            "com.deskkit.calendar",
+            "com.deskkit.ai-usage",
+            "COM.DeskKit.calendar",
+            " com.deskkit.x ",
+            "com.deskkit",
+        ] {
+            assert!(is_reserved_widget_id(id), "{id} must be reserved");
+        }
+        for id in [
+            "com.example.calendar",
+            "com.deskkitfan.calendar",
+            "org.com.deskkit.calendar",
+            "com.desk-kit.calendar",
+        ] {
+            assert!(!is_reserved_widget_id(id), "{id} must not be reserved");
+        }
+    }
+
+    #[test]
+    fn install_rejects_reserved_official_ids_without_side_effects() {
+        let root = std::env::temp_dir().join("deskkit_pkg_reserved_install_test");
+        let _ = fs::remove_dir_all(&root);
+        let user_root = root.join("installed");
+        let trust = root.join("trusted-packages.sha256");
+        for (dir, id) in [
+            ("calendar", "com.deskkit.calendar"),
+            ("ai", "com.deskkit.ai-usage"),
+            ("upper", "COM.DESKKIT.Calendar"),
+        ] {
+            let src = root.join(dir);
+            write_sample_package(&src, id, "9.9.9");
+            let err = install_or_upgrade_package(
+                &src,
+                &user_root,
+                &trust,
+                true,
+                &no_digests(),
+                &fake_precompile,
+            )
+            .expect_err("reserved id must be rejected");
+            assert!(matches!(err, PackageError::ReservedId(ref got) if got == id));
+            assert!(
+                err.to_string()
+                    .contains("reserved for official DeskKit widgets")
+            );
+            assert!(matches!(
+                check_installable(&load_package_source_dir(&src).expect("source")),
+                Err(PackageError::ReservedId(_))
+            ));
+        }
+        // 沒有編譯、沒有寫入信任紀錄、沒有建立安裝目錄
+        assert!(!trust.exists());
+        assert!(!user_root.exists() || fs::read_dir(&user_root).expect("list").next().is_none());
+        // 第三方 ID 不受影響
+        let ok = root.join("ok");
+        write_sample_package(&ok, "com.example.calendar", "1.0.0");
+        assert!(
+            install_or_upgrade_package(
+                &ok,
+                &user_root,
+                &trust,
+                false,
+                &no_digests(),
+                &fake_precompile
+            )
+            .is_ok()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovery_rejects_user_installed_reserved_ids_but_keeps_bundled_official() {
+        let root = std::env::temp_dir().join("deskkit_pkg_reserved_discovery_test");
+        let _ = fs::remove_dir_all(&root);
+        let bundled = root.join("bundled");
+        let user = root.join("user");
+        // 官方套件在內建目錄：正常載入
+        write_sample_package(
+            &bundled.join("com.deskkit.calendar"),
+            "com.deskkit.calendar",
+            "0.1.0",
+        );
+        // 有人把宣告官方 ID 的較新版本放進使用者套件目錄（例如手動複製）：必須被拒絕，不得蓋過官方版本
+        write_sample_package(
+            &user.join("com.deskkit.calendar"),
+            "com.deskkit.calendar",
+            "9.0.0",
+        );
+        write_sample_package(&user.join("fake-ai"), "Com.DeskKit.ai-usage", "1.0.0");
+        let dirs = [
+            (user, PackageSource::UserInstalled),
+            (bundled, PackageSource::Bundled),
+        ];
+        for reg in [
+            PackageRegistry::discover(&dirs),
+            PackageRegistry::discover_excluding_bundled(&dirs, &["com.deskkit.calendar".into()]),
+        ] {
+            assert!(reg.get("Com.DeskKit.ai-usage").is_none());
+            if let Some(cal) = reg.get("com.deskkit.calendar") {
+                assert_eq!(cal.source, PackageSource::Bundled);
+                assert_eq!(cal.version(), &Version::new(0, 1, 0));
+            }
+        }
+        let reg = PackageRegistry::discover(&dirs);
+        assert_eq!(reg.len(), 1);
+        assert_eq!(reg.rejected().len(), 2);
+        assert!(
+            reg.rejected()
+                .iter()
+                .all(|r| r.reason.contains("reserved for official DeskKit widgets"))
+        );
+        // 隱藏官方內建版本後，被拒絕的使用者副本也不會補上
+        let hidden =
+            PackageRegistry::discover_excluding_bundled(&dirs, &["com.deskkit.calendar".into()]);
+        assert!(hidden.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_time_check_rejects_user_installed_reserved_ids_only() {
+        let root = std::env::temp_dir().join("deskkit_pkg_reserved_load_test");
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("pkg");
+        write_sample_package(&dir, "com.deskkit.calendar", "1.0.0");
+        let user = load_package_dir(&dir, PackageSource::UserInstalled).expect("load");
+        assert!(matches!(
+            user.check_source_allowed(),
+            Err(PackageError::ReservedId(_))
+        ));
+        let bundled = load_package_dir(&dir, PackageSource::Bundled).expect("load");
+        assert!(bundled.check_source_allowed().is_ok());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_verifies_reviewed_digests_and_rejects_swapped_files() {
+        let root = std::env::temp_dir().join("deskkit_pkg_digest_test");
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let user_root = root.join("installed");
+        let trust = root.join("trusted-packages.sha256");
+        write_sample_package(&src, "com.example.digest", "1.0.0");
+
+        // 使用者同意時看到的內容
+        let candidate = load_package_source_dir(&src).expect("source");
+        let reviewed = ExpectedSourceDigests::of_source(&candidate).expect("digests");
+        assert_eq!(
+            reviewed.manifest_sha256.as_deref(),
+            Some(sha256_hex(&fs::read(src.join(PACKAGE_MANIFEST_FILE)).expect("raw")).as_str())
+        );
+
+        // 同意後 widget.wasm 被替換：拒絕，且不留下任何安裝結果或信任項目
+        fs::write(src.join(PACKAGE_WASM_FILE), b"swapped wasm").expect("swap wasm");
+        let err = install_or_upgrade_package(
+            &src,
+            &user_root,
+            &trust,
+            false,
+            &reviewed,
+            &fake_precompile,
+        )
+        .expect_err("swapped wasm must be rejected");
+        assert!(matches!(
+            err,
+            PackageError::DigestMismatch {
+                file: PACKAGE_WASM_FILE,
+                ..
+            }
+        ));
+        assert!(!user_root.join("com.example.digest").exists());
+        assert!(!trust.exists());
+
+        // 還原 wasm，但同意後 manifest.toml 被改（例如偷加權限）：同樣拒絕
+        fs::write(src.join(PACKAGE_WASM_FILE), "wasm:com.example.digest@1.0.0")
+            .expect("restore wasm");
+        let raw = fs::read_to_string(src.join(PACKAGE_MANIFEST_FILE)).expect("raw");
+        fs::write(
+            src.join(PACKAGE_MANIFEST_FILE),
+            raw.replace("telemetry = []", "telemetry = [\"cpu.utility\"]"),
+        )
+        .expect("tamper manifest");
+        let err = install_or_upgrade_package(
+            &src,
+            &user_root,
+            &trust,
+            false,
+            &reviewed,
+            &fake_precompile,
+        )
+        .expect_err("changed manifest must be rejected");
+        assert!(matches!(
+            err,
+            PackageError::DigestMismatch {
+                file: PACKAGE_MANIFEST_FILE,
+                ..
+            }
+        ));
+        assert!(err.to_string().contains("changed after it was reviewed"));
+        assert!(!user_root.join("com.example.digest").exists());
+
+        // 內容與同意時相同（指紋大小寫不拘）：安裝成功，安裝目錄內的 Manifest 與同意時逐位元相同
+        fs::write(src.join(PACKAGE_MANIFEST_FILE), &raw).expect("restore manifest");
+        let upper = ExpectedSourceDigests {
+            manifest_sha256: reviewed
+                .manifest_sha256
+                .as_deref()
+                .map(str::to_ascii_uppercase),
+            wasm_sha256: reviewed.wasm_sha256.clone(),
+        };
+        let out =
+            install_or_upgrade_package(&src, &user_root, &trust, false, &upper, &fake_precompile)
+                .expect("matching digests install");
+        assert_eq!(
+            fs::read_to_string(out.installed_dir.join(PACKAGE_MANIFEST_FILE)).expect("installed"),
+            raw
+        );
+
+        // 格式錯誤的指紋：拒絕（不會被當成「不檢查」）
+        let malformed = ExpectedSourceDigests {
+            manifest_sha256: Some("not-a-hash".into()),
+            wasm_sha256: None,
+        };
+        assert!(matches!(
+            install_or_upgrade_package(
+                &src,
+                &user_root,
+                &trust,
+                true,
+                &malformed,
+                &fake_precompile
+            ),
+            Err(PackageError::InvalidDigest(_))
+        ));
         let _ = fs::remove_dir_all(&root);
     }
 }

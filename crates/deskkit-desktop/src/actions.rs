@@ -356,6 +356,12 @@ unsafe extern "system" fn note_dialog_wnd_proc(
 /// 彈出 Windows 11 原生資料夾選擇器，供使用者挑選獨立小工具套件目錄進行安裝或升級。
 #[must_use]
 pub fn pick_package_folder_dialog() -> Option<std::path::PathBuf> {
+    pick_folder_dialog("選擇 DeskKit 小工具套件目錄（含 manifest.toml 與 widget.wasm）")
+}
+
+/// 彈出 Windows 11 原生資料夾選擇器（標題由呼叫端指定）；取消時回傳 `None`。
+#[must_use]
+pub fn pick_folder_dialog(title: &str) -> Option<std::path::PathBuf> {
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     };
@@ -363,16 +369,16 @@ pub fn pick_package_folder_dialog() -> Option<std::path::PathBuf> {
         FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
     };
 
-    // SAFETY: 標準 COM `IFileOpenDialog` 資料夾選擇對話框流程，取得之 `PWSTR` 以 `CoTaskMemFree` 釋放。
+    let title_w = HSTRING::from(title);
+    // SAFETY: 標準 COM `IFileOpenDialog` 資料夾選擇對話框流程，取得之 `PWSTR` 以 `CoTaskMemFree` 釋放；
+    // `title_w` 存活至函式結束。
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
         if let Ok(opts) = dialog.GetOptions() {
             let _ = dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
         }
-        let _ = dialog.SetTitle(w!(
-            "選擇 DeskKit 小工具套件目錄（含 manifest.toml 與 widget.wasm）"
-        ));
+        let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
         dialog.Show(None).ok()?;
         let item = dialog.GetResult().ok()?;
         let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;

@@ -4,6 +4,7 @@
 //! 所有 `unsafe` 區塊必須撰寫 `// SAFETY:` 註解並以安全型別對外封裝。
 
 pub mod actions;
+pub mod autostart;
 pub mod desktop_icons;
 pub mod drop_preview;
 pub mod grid;
@@ -14,6 +15,7 @@ pub mod manager_dialog;
 pub mod monitors;
 pub mod occlusion;
 pub mod runtime_loop;
+pub mod single_instance;
 pub mod tray;
 pub mod uia;
 pub mod window;
@@ -22,9 +24,10 @@ use thiserror::Error;
 
 pub use actions::{
     format_permission_consent_text, lock_workstation, open_safe_external_uri, open_task_manager,
-    pick_package_folder_dialog, show_error_dialog, show_note_input_dialog,
+    pick_folder_dialog, pick_package_folder_dialog, show_error_dialog, show_note_input_dialog,
     show_permission_consent_dialog, write_clipboard_text,
 };
+pub use autostart::{AutostartState, RegistryValueLocation, query_autostart, set_autostart};
 pub use desktop_icons::{
     DesktopIconLayout, desktop_icon_fingerprint, enumerate_desktop_icon_rects, icon_cell_rect,
     inflate_icon_rect, query_desktop_icon_layout,
@@ -61,7 +64,11 @@ pub use occlusion::{
 pub use runtime_loop::{
     ProcessMetricsSnapshot, pump_pending_messages, wait_for_dwm_vsync, wait_for_ui_event,
 };
-pub use tray::{SystemTrayHost, TrayCommand};
+pub use single_instance::{
+    InstanceClaim, SINGLE_INSTANCE_MUTEX_NAME, SingleInstanceGuard, claim_single_instance,
+    notify_running_instance,
+};
+pub use tray::{MANAGER_WINDOW_CLASS_NAME, SystemTrayHost, TrayCommand};
 pub use uia::build_accessible_summary;
 pub use window::{
     BackdropMode, PendingResize, WidgetWindow, WidgetWindowConfig, point_inside_rounded_rect,

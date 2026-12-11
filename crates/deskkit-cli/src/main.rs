@@ -13,7 +13,11 @@
 //! - `wgt list`：列出本機已探索之全部小工具套件與版本
 //!
 //! 共用選項：`--trust-store <檔案>` 改用指定的本機信任紀錄；`install` 另可用 `--packages-root <目錄>`
-//! 指定安裝根目錄（預設 `%LOCALAPPDATA%\DeskKit\packages`）。
+//! 指定安裝根目錄（預設 `%LOCALAPPDATA%\DeskKit\packages`），並可用
+//! `--expect-manifest-sha256 <雜湊>` / `--expect-wasm-sha256 <雜湊>` 要求來源檔案必須與使用者審閱時相同
+//! （管理中心在使用者同意後呼叫 `wgt install` 時一律帶上）。
+//!
+//! `com.deskkit.` 是官方保留的 ID 前綴：`wgt new` 與 `wgt install` 一律拒絕。
 
 #![forbid(unsafe_code)]
 
@@ -25,9 +29,9 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use deskkit_common::package::{
-    PACKAGE_CWASM_FILE, PACKAGE_MANIFEST_FILE, PACKAGE_WASM_FILE, PackageRegistry, PackageSource,
-    default_user_packages_dir, install_or_upgrade_package, load_package_source_dir,
-    uninstall_package,
+    ExpectedSourceDigests, PACKAGE_CWASM_FILE, PACKAGE_MANIFEST_FILE, PACKAGE_WASM_FILE,
+    PackageRegistry, PackageSource, check_installable, default_user_packages_dir,
+    install_or_upgrade_package, is_reserved_widget_id, load_package_source_dir, uninstall_package,
 };
 use deskkit_common::trust::{default_local_trust_path, record_local_trust, sha256_hex};
 use deskkit_common::{
@@ -100,7 +104,7 @@ fn main() -> Result<()> {
         Some("install" | "upgrade") => {
             let Some(pkg_str) = args.get(2) else {
                 bail!(
-                    "用法: wgt install <pkg-dir> [--force] [--packages-root <目錄>] [--trust-store <檔案>]"
+                    "用法: wgt install <pkg-dir> [--force] [--packages-root <目錄>] [--trust-store <檔案>] [--expect-manifest-sha256 <雜湊>] [--expect-wasm-sha256 <雜湊>]"
                 );
             };
             install_or_upgrade_cli(Path::new(pkg_str), &args)?;
@@ -148,12 +152,26 @@ fn print_usage() {
     println!(
         "  共用選項: --trust-store <檔案>（本機信任紀錄）；install 另有 --packages-root <目錄>"
     );
+    println!(
+        "  install 安全選項: --expect-manifest-sha256 <雜湊> --expect-wasm-sha256 <雜湊>（內容與審閱時不同即拒絕）"
+    );
+    println!("  注意: com.deskkit. 為官方保留的 ID 前綴，第三方套件不得使用");
+}
+
+/// 從命令列讀出使用者審閱時的來源檔案指紋（未提供的欄位不檢查）。
+fn expected_digests_from_args(args: &[String]) -> ExpectedSourceDigests {
+    ExpectedSourceDigests {
+        manifest_sha256: flag_value(args, "--expect-manifest-sha256").map(str::to_string),
+        wasm_sha256: flag_value(args, "--expect-wasm-sha256").map(str::to_string),
+    }
 }
 
 fn install_or_upgrade_cli(pkg_dir: &Path, args: &[String]) -> Result<()> {
     let force = args.iter().any(|a| a == "--force");
+    let expected = expected_digests_from_args(args);
     let candidate = load_package_source_dir(pkg_dir)
         .with_context(|| format!("候選套件驗證失敗: {}", pkg_dir.display()))?;
+    check_installable(&candidate).with_context(|| format!("拒絕安裝: {}", pkg_dir.display()))?;
     println!(
         "[權限審核]\n{}\n",
         format_permission_consent_text(&candidate.manifest)
@@ -164,8 +182,9 @@ fn install_or_upgrade_cli(pkg_dir: &Path, args: &[String]) -> Result<()> {
     let host = WasmComponentHost::new(SandboxLimits::default())
         .context("無法初始化 WASM Component AOT 預編譯引擎")?;
     let precompile = |wasm: &[u8]| host.precompile_component(wasm).map_err(|e| e.to_string());
-    let outcome = install_or_upgrade_package(pkg_dir, &user_root, &trust, force, &precompile)
-        .with_context(|| format!("安裝/升級套件失敗: {}", pkg_dir.display()))?;
+    let outcome =
+        install_or_upgrade_package(pkg_dir, &user_root, &trust, force, &expected, &precompile)
+            .with_context(|| format!("安裝/升級套件失敗: {}", pkg_dir.display()))?;
     println!(
         "[OK] 已在本機從 {PACKAGE_WASM_FILE} 預編譯，SHA-256 {} 已記入 {}",
         outcome.cwasm_sha256,
@@ -474,6 +493,11 @@ fn scaffold_widget_project(
     if display_name.trim().is_empty() || display_name.contains(['"', '\\', '\n', '\r']) {
         bail!("顯示名稱不可為空，也不可包含引號、反斜線或換行");
     }
+    if is_reserved_widget_id(widget_id) {
+        bail!(
+            "小工具 ID「{widget_id}」使用了官方保留的 com.deskkit. 前綴，安裝時會被拒絕；請改用你自己的反向網域 ID（例如 com.example.my-widget）"
+        );
+    }
     if dir.join("Cargo.toml").exists() || dir.join(PACKAGE_MANIFEST_FILE).exists() {
         bail!("{} 已經有專案檔，為避免覆寫已中止", dir.display());
     }
@@ -689,6 +713,82 @@ mod tests {
                 .is_err()
         );
         assert!(!dir.join("Cargo.toml").exists());
+        // 官方保留前綴：不建立專案
+        let err = scaffold_widget_project(&dir, "com.deskkit.mine", "Mine", None)
+            .expect_err("reserved id");
+        assert!(err.to_string().contains("com.deskkit."));
+        assert!(!dir.join("Cargo.toml").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(ToString::to_string).collect()
+    }
+
+    fn write_source_package(dir: &Path, id: &str) {
+        fs::create_dir_all(dir).expect("mkdir");
+        let manifest = format!(
+            "[widget]\nid = \"{id}\"\nname = \"T\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[permissions]\ntelemetry = []\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 60000\n"
+        );
+        fs::write(dir.join(PACKAGE_MANIFEST_FILE), manifest).expect("manifest");
+        fs::write(dir.join(PACKAGE_WASM_FILE), b"reviewed bytes").expect("wasm");
+    }
+
+    #[test]
+    fn parses_expected_digest_flags() {
+        let a = args(&[
+            "wgt",
+            "install",
+            "C:/pkg",
+            "--expect-manifest-sha256",
+            "AA",
+            "--expect-wasm-sha256",
+            "bb",
+        ]);
+        let expected = expected_digests_from_args(&a);
+        assert_eq!(expected.manifest_sha256.as_deref(), Some("AA"));
+        assert_eq!(expected.wasm_sha256.as_deref(), Some("bb"));
+        assert_eq!(
+            expected_digests_from_args(&args(&["wgt", "install", "C:/pkg"])),
+            ExpectedSourceDigests::default()
+        );
+    }
+
+    #[test]
+    fn install_cli_rejects_reserved_ids_and_swapped_files() {
+        let root = env::temp_dir().join(format!("wgt-install-reject-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let packages = root.join("packages");
+        let trust = root.join("trust.sha256");
+        let common = |pkg: &Path| {
+            args(&[
+                "wgt",
+                "install",
+                &pkg.display().to_string(),
+                "--packages-root",
+                &packages.display().to_string(),
+                "--trust-store",
+                &trust.display().to_string(),
+            ])
+        };
+
+        let official = root.join("official");
+        write_source_package(&official, "com.deskkit.calendar");
+        let err = install_or_upgrade_cli(&official, &common(&official)).expect_err("reserved");
+        assert!(format!("{err:#}").contains("reserved for official DeskKit widgets"));
+
+        // 審閱後 widget.wasm 被替換：指紋不符，拒絕且不寫入任何東西
+        let third = root.join("third");
+        write_source_package(&third, "com.example.tool");
+        let mut a = common(&third);
+        a.extend(args(&[
+            "--expect-wasm-sha256",
+            &sha256_hex(b"different bytes than reviewed"),
+        ]));
+        let err = install_or_upgrade_cli(&third, &a).expect_err("digest mismatch");
+        assert!(format!("{err:#}").contains("changed after it was reviewed"));
+        assert!(!packages.join("com.example.tool").exists());
+        assert!(!trust.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

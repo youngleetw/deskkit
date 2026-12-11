@@ -67,6 +67,8 @@ use crate::typography::{FontSystem, soften_weight};
 use crate::{RenderError, WallpaperBlurCache};
 
 const MANAGER_CLASS: PCWSTR = w!("DeskKitMacOSManagerWindowClass");
+/// 管理中心視窗類別名稱：既有實例收到第二個實例的「開啟管理中心」通知時，以它找出已開啟的視窗帶到前景。
+pub const MANAGER_WINDOW_CLASS_NAME: &str = "DeskKitMacOSManagerWindowClass";
 /// 陰影視窗的視窗類別（只負責承載陰影圖，不處理任何輸入）。
 const SHADOW_CLASS: PCWSTR = w!("DeskKitManagerShadowWindowClass");
 /// 視窗圓角半徑 (DIP)。
@@ -171,6 +173,34 @@ pub struct ManagerCenterInput {
     pub widgets: Vec<ManagerWidgetEntry>,
     /// 使用者已移除、可一鍵還原的內建小工具數量
     pub removed_bundled_count: usize,
+    /// 「登入時自動啟動」目前的實際狀態（宿主每次從登錄檔讀回）
+    pub autostart: AutostartView,
+}
+
+/// 「登入時自動啟動」開關的顯示狀態（由宿主從登錄檔讀回，管理中心不另存）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutostartView {
+    /// 開關是否為開啟（登錄檔值存在且指向目前的執行檔）
+    pub enabled: bool,
+    /// 開關下方的說明文字
+    pub caption: String,
+}
+
+/// 宿主背景工作（安裝套件、匯出診斷包）的狀態；管理中心每個影格向宿主查詢一次。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ManagerTaskStatus {
+    /// 沒有進行中的工作
+    #[default]
+    Idle,
+    /// 工作進行中（內容為顯示給使用者的說明，例如「正在安裝…」）
+    Running(String),
+    /// 工作剛完成（每個工作只回報一次）
+    Finished {
+        /// 顯示給使用者的結果
+        message: String,
+        /// 小工具清單是否因此改變（需要重新向宿主索取清單）
+        packages_changed: bool,
+    },
 }
 
 /// 使用者按下「套用變更」後回傳的更新結果與套件管理動作。
@@ -210,6 +240,17 @@ pub enum ManagerHostEvent<'a> {
     Refresh(&'a mut Option<ManagerCenterInput>),
     /// 每次即時變更後向宿主索取「已啟用卻未顯示」的小工具與原因（套件 ID → 原因）
     QueryNotes(&'a mut BTreeMap<String, String>),
+    /// 查詢宿主背景工作（安裝、匯出診斷包）的狀態；宿主在完成時於 UI 執行緒套用結果後回報 `Finished`
+    PollTask(&'a mut ManagerTaskStatus),
+    /// 使用者切換「登入時自動啟動」；宿主寫入登錄檔後讀回實際狀態填入 `result`（失敗時保持 `None`）
+    SetAutostart {
+        /// 使用者要求的狀態
+        enable: bool,
+        /// 宿主讀回的實際狀態
+        result: &'a mut Option<AutostartView>,
+    },
+    /// 使用者要求匯出診斷包（宿主負責詢問存放位置並在背景執行）
+    ExportDiagnostics,
 }
 
 /// 管理中心外部原生對話框與即時套用回呼（所有修改無需按下套用即刻同步桌面，全由宿主透過標準介面提供）。
@@ -232,9 +273,11 @@ enum HitId {
     ToggleLocked,
     ToggleHidden,
     ToggleSonomaFade,
+    ToggleAutostart,
     BtnResetLayout,
     BtnInstallPackage,
     BtnRestoreBundled,
+    BtnExportDiagnostics,
     WidgetEnabledToggle(usize),
     WidgetSizeSeg(usize, usize),
     ConfigBool(usize, String),
@@ -375,6 +418,9 @@ struct ManagerUiState {
     uninstall_widget_ids: Vec<String>,
     restore_bundled: bool,
     removed_bundled_count: usize,
+    autostart: AutostartView,
+    /// 宿主背景工作進行中時的說明；期間停用安裝與匯出按鈕
+    busy_task: Option<String>,
     status_banner: Option<String>,
     /// 目前分頁內容的總高度（由繪製結果回填，用來決定可捲動範圍）
     content_extent: f32,
@@ -392,6 +438,7 @@ struct ManagerUiState {
     toggle_locked_anim: SpringVal,
     toggle_hidden_anim: SpringVal,
     toggle_sonoma_anim: SpringVal,
+    toggle_autostart_anim: SpringVal,
     /// 動態鍵值動畫表（涵蓋所有小工具開關、尺寸分段滑塊與各小工具獨立設定開關/分段）
     springs: HashMap<String, SpringVal>,
 
@@ -469,6 +516,8 @@ impl ManagerUiState {
             uninstall_widget_ids: Vec::new(),
             restore_bundled: false,
             removed_bundled_count: input.removed_bundled_count,
+            autostart: input.autostart.clone(),
+            busy_task: None,
             status_banner: None,
             content_extent: 0.0,
             sidebar_scroll: SpringVal::new(0.0),
@@ -483,6 +532,7 @@ impl ManagerUiState {
             toggle_locked_anim: SpringVal::new(if input.locked { 1.0 } else { 0.0 }),
             toggle_hidden_anim: SpringVal::new(if input.hidden_all { 1.0 } else { 0.0 }),
             toggle_sonoma_anim: SpringVal::new(if input.sonoma_fade { 1.0 } else { 0.0 }),
+            toggle_autostart_anim: SpringVal::new(if input.autostart.enabled { 1.0 } else { 0.0 }),
             springs,
             hovered: None,
             hits: Vec::with_capacity(48),
@@ -504,6 +554,8 @@ impl ManagerUiState {
             .set(if self.hidden_all { 1.0 } else { 0.0 });
         self.toggle_sonoma_anim
             .set(if self.sonoma_fade { 1.0 } else { 0.0 });
+        self.toggle_autostart_anim
+            .set(if self.autostart.enabled { 1.0 } else { 0.0 });
 
         for (i, entry) in self.widgets.iter().enumerate() {
             let en_val = if entry.enabled { 1.0 } else { 0.0 };
@@ -588,6 +640,7 @@ impl ManagerUiState {
         active |= self.toggle_locked_anim.step(dt, 24.0);
         active |= self.toggle_hidden_anim.step(dt, 24.0);
         active |= self.toggle_sonoma_anim.step(dt, 24.0);
+        active |= self.toggle_autostart_anim.step(dt, 24.0);
         for sp in self.springs.values_mut() {
             active |= sp.step(dt, 24.0);
         }
@@ -621,6 +674,24 @@ impl ManagerUiState {
             uninstall_widget_ids: self.uninstall_widget_ids.clone(),
             restore_bundled: self.restore_bundled,
         }
+    }
+}
+
+/// 依宿主回報的背景工作狀態決定：新的「進行中」說明、要顯示的訊息、是否需要重新索取小工具清單。
+fn apply_task_status(
+    current_busy: Option<&str>,
+    status: ManagerTaskStatus,
+) -> (Option<String>, Option<String>, bool) {
+    match status {
+        ManagerTaskStatus::Idle => (None, None, false),
+        ManagerTaskStatus::Running(label) => {
+            let banner = (current_busy != Some(label.as_str())).then(|| label.clone());
+            (Some(label), banner, false)
+        }
+        ManagerTaskStatus::Finished {
+            message,
+            packages_changed,
+        } => (None, Some(message), packages_changed),
     }
 }
 
@@ -762,9 +833,8 @@ impl WindowRuntime<'_, '_> {
         let _ = (self.callbacks.on_event)(ManagerHostEvent::LiveChange(&snapshot));
         self.ui.reset_layout = false;
         self.ui.triggered_actions.clear();
-        let packages_changed = self.ui.install_package_dir.is_some()
-            || !self.ui.uninstall_widget_ids.is_empty()
-            || self.ui.restore_bundled;
+        // 安裝在宿主背景執行，完成時才透過 `PollTask` 回報清單改變；這裡只處理同步完成的移除與還原
+        let packages_changed = !self.ui.uninstall_widget_ids.is_empty() || self.ui.restore_bundled;
         self.ui.install_package_dir = None;
         self.ui.uninstall_widget_ids.clear();
         self.ui.restore_bundled = false;
@@ -790,11 +860,29 @@ impl WindowRuntime<'_, '_> {
         // 小工具分頁的索引在清單改變後不再對應同一個套件，回到「套件與診斷」
         let tab = self.ui.active_tab.min(1);
         let banner = self.ui.status_banner.take();
+        let busy = self.ui.busy_task.take();
         let sidebar_scroll = self.ui.sidebar_scroll;
         self.ui = ManagerUiState::from_input(&input, false, tab);
         self.ui.status_banner = banner;
+        self.ui.busy_task = busy;
         self.ui.sidebar_scroll = sidebar_scroll;
         self.ui.animating = true;
+    }
+
+    /// 向宿主查詢背景工作狀態並更新畫面；狀態有變化時回傳 `true`（需要重繪）。
+    fn poll_host_task(&mut self) -> bool {
+        let mut status = ManagerTaskStatus::Idle;
+        let _ = (self.callbacks.on_event)(ManagerHostEvent::PollTask(&mut status));
+        let (busy, banner, refresh) = apply_task_status(self.ui.busy_task.as_deref(), status);
+        let changed = busy != self.ui.busy_task || banner.is_some() || refresh;
+        self.ui.busy_task = busy;
+        if refresh {
+            self.refresh_from_host();
+        }
+        if let Some(text) = banner {
+            self.ui.status_banner = Some(text);
+        }
+        changed
     }
 
     #[allow(clippy::too_many_lines)]
@@ -862,21 +950,56 @@ impl WindowRuntime<'_, '_> {
                 live_changed = true;
             }
             HitId::BtnInstallPackage => {
+                if self.ui.busy_task.is_some() {
+                    return;
+                }
                 if let Some(dir) = (self.callbacks.pick_package_folder)() {
-                    let before = self.ui.widgets.len();
                     self.ui.install_package_dir = Some(dir);
+                    self.ui.status_banner = None;
+                    // 宿主驗證並徵求同意後，在背景預編譯與安裝；完成時由 `PollTask` 回報
                     self.emit_live_change();
-                    // 以實際結果回報：清單沒有變多代表安裝被取消、套件無效或只是升級既有套件
-                    self.ui.status_banner = Some(if self.ui.widgets.len() > before {
-                        "已安裝並啟用新的小工具".to_string()
-                    } else {
-                        "沒有新增小工具（已是既有套件的升級，或安裝被取消／套件無效）".to_string()
-                    });
+                    let _ = self.poll_host_task();
+                    if self.ui.busy_task.is_none() && self.ui.status_banner.is_none() {
+                        self.ui.status_banner =
+                            Some("沒有安裝任何小工具（已取消，或套件無效）".to_string());
+                    }
                 }
                 // SAFETY: 對話框關閉後取回前景焦點。
                 unsafe {
                     let _ = SetForegroundWindow(hwnd);
                 }
+            }
+            HitId::BtnExportDiagnostics => {
+                if self.ui.busy_task.is_some() {
+                    return;
+                }
+                // 宿主詢問存放位置並在背景匯出
+                let _ = (self.callbacks.on_event)(ManagerHostEvent::ExportDiagnostics);
+                let _ = self.poll_host_task();
+                // SAFETY: 對話框關閉後取回前景焦點。
+                unsafe {
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+            HitId::ToggleAutostart => {
+                let mut result: Option<AutostartView> = None;
+                let enable = !self.ui.autostart.enabled;
+                let _ = (self.callbacks.on_event)(ManagerHostEvent::SetAutostart {
+                    enable,
+                    result: &mut result,
+                });
+                // 開關一律顯示宿主讀回的實際狀態
+                if let Some(actual) = result {
+                    if actual.enabled != enable {
+                        self.ui.status_banner =
+                            Some("無法變更「登入時自動啟動」，請稍後再試".to_string());
+                    }
+                    self.ui.autostart = actual;
+                } else {
+                    self.ui.status_banner =
+                        Some("無法變更「登入時自動啟動」，請稍後再試".to_string());
+                }
+                self.ui.animating = true;
             }
             HitId::WidgetEnabledToggle(idx) => {
                 if let Some(entry) = self.ui.widgets.get(idx) {
@@ -1220,6 +1343,11 @@ pub fn show_manager_center(
             }
             // 管理中心開啟期間同步推進桌面小工具的拖移落點預覽、自動磁吸歸位、彈簧動畫與遙測刷新
             let desktop_busy = (runtime.callbacks.on_event)(ManagerHostEvent::DesktopTick);
+            // 背景工作（安裝、匯出診斷包）進度：只查詢通道，不阻塞訊息迴圈
+            if runtime.poll_host_task() {
+                runtime.ui.last_frame = Instant::now();
+                runtime.redraw(hwnd);
+            }
             let wait_ms = if desktop_busy || runtime.ui.animating || runtime.dragging {
                 8
             } else {
@@ -2636,10 +2764,46 @@ unsafe fn paint_tab_appearance(
                 page.divider(y)?;
             }
         }
-        Ok(y)
+        y += GROUP_GAP;
+
+        paint_autostart_group(page, ui, y)
     }
 }
 
+/// 「啟動」群組：登入時自動啟動。開關狀態一律是宿主從登錄檔讀回的實際值。回傳群組底端的 Y 座標。
+unsafe fn paint_autostart_group(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    y: f32,
+) -> Result<f32, RenderError> {
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        let y = page.group_header("啟動", y)?;
+        let caption = if ui.autostart.caption.is_empty() {
+            "登入 Windows 後自動開啟 DeskKit"
+        } else {
+            ui.autostart.caption.as_str()
+        };
+        page.card(y, row_height(caption))?;
+        let h = page.toggle_row(
+            y,
+            "登入時自動啟動",
+            caption,
+            page.colors.text_secondary,
+            ui.toggle_autostart_anim.current,
+        )?;
+        ui.hits.push(HitZone {
+            id: HitId::ToggleAutostart,
+            rect: D2D_RECT_F {
+                left: page.x0,
+                top: y,
+                right: page.x1,
+                bottom: y + h,
+            },
+        });
+        Ok(y + h)
+    }
+}
 /// 分頁 1：套件安裝、已安裝清單與診斷。回傳內容底端的 Y 座標。
 #[allow(clippy::too_many_lines)]
 unsafe fn paint_tab_packages_and_health(
@@ -2650,20 +2814,27 @@ unsafe fn paint_tab_packages_and_health(
     unsafe {
         let mut y = page.header("套件與診斷", ui.status_banner.as_deref())?;
 
-        // 安裝
+        // 安裝（背景工作進行中時按鈕顯示進度且不接受點擊）
+        let busy = ui.busy_task.is_some();
         page.card(y, ROW_H_CAPTION)?;
         let inst_btn = page.button_right(
             page.x1 - CARD_PAD,
             y,
             ROW_H_CAPTION,
-            "選擇資料夾…",
+            if busy {
+                "處理中…"
+            } else {
+                "選擇資料夾…"
+            },
             ButtonKind::Normal,
-            ui.hovered == Some(HitId::BtnInstallPackage),
+            !busy && ui.hovered == Some(HitId::BtnInstallPackage),
         )?;
-        ui.hits.push(HitZone {
-            id: HitId::BtnInstallPackage,
-            rect: inst_btn,
-        });
+        if !busy {
+            ui.hits.push(HitZone {
+                id: HitId::BtnInstallPackage,
+                rect: inst_btn,
+            });
+        }
         let mut label_right = inst_btn.left - 12.0;
         if ui.removed_bundled_count > 0 {
             let restore_btn = page.button_right(
@@ -2685,7 +2856,9 @@ unsafe fn paint_tab_packages_and_health(
             ROW_H_CAPTION,
             label_right,
             "安裝小工具",
-            "從資料夾安裝或升級小工具套件",
+            ui.busy_task
+                .as_deref()
+                .unwrap_or("從資料夾安裝或升級小工具套件"),
             page.colors.text_secondary,
         )?;
         y += ROW_H_CAPTION + GROUP_GAP;
@@ -2800,12 +2973,36 @@ unsafe fn paint_tab_packages_and_health(
 
         // 診斷
         y = page.group_header("診斷", y)?;
-        page.card(y, INFO_ROW_H * 2.0)?;
+        page.card(y, INFO_ROW_H * 2.0 + ROW_H_CAPTION)?;
         page.value_row(y, "執行狀態", &friendly_health_summary(&ui.health_summary))?;
         y += INFO_ROW_H;
         page.divider(y)?;
         page.value_row(y, "無線裝置電量", &ui.wireless_summary)?;
         y += INFO_ROW_H;
+        page.divider(y)?;
+        let export_btn = page.button_right(
+            page.x1 - CARD_PAD,
+            y,
+            ROW_H_CAPTION,
+            if busy { "處理中…" } else { "匯出…" },
+            ButtonKind::Normal,
+            !busy && ui.hovered == Some(HitId::BtnExportDiagnostics),
+        )?;
+        if !busy {
+            ui.hits.push(HitZone {
+                id: HitId::BtnExportDiagnostics,
+                rect: export_btn,
+            });
+        }
+        page.row_label(
+            y,
+            ROW_H_CAPTION,
+            export_btn.left - 12.0,
+            "診斷包",
+            "日誌、版本與套件清單；不含權杖、便條與小工具設定",
+            page.colors.text_secondary,
+        )?;
+        y += ROW_H_CAPTION;
         Ok(y)
     }
 }
@@ -3996,12 +4193,69 @@ default = "true"
                 status_note: Some("桌面已無空位，暫未顯示".to_string()),
             }],
             removed_bundled_count: 2,
+            autostart: AutostartView {
+                enabled: true,
+                caption: "登入 Windows 後自動開啟 DeskKit".to_string(),
+            },
         };
         let out = std::env::temp_dir().join("deskkit_dynamic_manager_test.png");
-        render_manager_preview_png(&gpu, &input, 2, 1.5, &out).expect("render widget detail tab");
-        let bytes = std::fs::read(&out).expect("read png");
-        assert!(bytes.len() > 2000);
-        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        // 外觀（含「登入時自動啟動」開關）、套件與診斷（含匯出診斷包）、小工具設定頁
+        for tab in [0, 1, 2] {
+            render_manager_preview_png(&gpu, &input, tab, 1.5, &out).expect("render tab");
+            let bytes = std::fs::read(&out).expect("read png");
+            assert!(bytes.len() > 2000);
+            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        }
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn manager_class_constant_matches_registered_class_name() {
+        // SAFETY: `w!` 產生指向靜態、以 NUL 結尾 UTF-16 字串的指標。
+        let registered = unsafe { MANAGER_CLASS.to_string() }.expect("utf16");
+        assert_eq!(registered, MANAGER_WINDOW_CLASS_NAME);
+    }
+
+    #[test]
+    fn task_status_drives_busy_state_banner_and_refresh() {
+        // 開始：顯示進行中說明一次
+        let (busy, banner, refresh) =
+            apply_task_status(None, ManagerTaskStatus::Running("正在安裝…".into()));
+        assert_eq!(busy.as_deref(), Some("正在安裝…"));
+        assert_eq!(banner.as_deref(), Some("正在安裝…"));
+        assert!(!refresh);
+        // 持續進行中：不重複設定訊息
+        let (busy, banner, _) = apply_task_status(
+            Some("正在安裝…"),
+            ManagerTaskStatus::Running("正在安裝…".into()),
+        );
+        assert!(busy.is_some());
+        assert!(banner.is_none());
+        // 成功完成：解除忙碌、顯示結果並重新索取清單
+        let (busy, banner, refresh) = apply_task_status(
+            Some("正在安裝…"),
+            ManagerTaskStatus::Finished {
+                message: "已安裝".into(),
+                packages_changed: true,
+            },
+        );
+        assert!(busy.is_none());
+        assert_eq!(banner.as_deref(), Some("已安裝"));
+        assert!(refresh);
+        // 失敗：解除忙碌、顯示原因，清單不變
+        let (busy, banner, refresh) = apply_task_status(
+            Some("正在安裝…"),
+            ManagerTaskStatus::Finished {
+                message: "安裝失敗".into(),
+                packages_changed: false,
+            },
+        );
+        assert!(busy.is_none());
+        assert_eq!(banner.as_deref(), Some("安裝失敗"));
+        assert!(!refresh);
+        assert_eq!(
+            apply_task_status(Some("x"), ManagerTaskStatus::Idle),
+            (None, None, false)
+        );
     }
 }

@@ -27,9 +27,32 @@ if ($running.Count -gt 0) {
     $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
 }
 
+# 開始功能表捷徑，以及舊版用來自動啟動的「啟動」資料夾捷徑
 foreach ($folder in @("Programs", "Startup")) {
     $link = Join-Path ([Environment]::GetFolderPath($folder)) "$appName.lnk"
     if (Test-Path $link) { Remove-Item -Force $link }
+}
+# 登入時自動啟動（HKCU Run 值，由 install.ps1 -Autostart 或管理中心的開關寫入）：
+# 指向這份安裝、或指向的執行檔已不存在時移除；指向另一份仍存在的安裝則保留
+$runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$runValue = Get-ItemProperty -Path $runKey -Name $appName -ErrorAction SilentlyContinue
+if ($runValue) {
+    $command = [string]$runValue.$appName
+    $target = $command.Trim()
+    if ($target.StartsWith('"')) { $target = $target.Substring(1).Split('"')[0] }
+    $pointsHere = $false
+    $exists = $false
+    try {
+        $pointsHere = $target -and ([IO.Path]::GetFullPath($target)).StartsWith($installFull, [StringComparison]::OrdinalIgnoreCase)
+        $exists = $target -and (Test-Path -LiteralPath $target)
+    }
+    catch { $pointsHere = $false; $exists = $false }
+    if ($pointsHere -or -not $exists) {
+        Remove-ItemProperty -Path $runKey -Name $appName -Force
+    }
+    else {
+        Write-Host "保留登入時自動啟動設定：它指向另一份 DeskKit（$target）。"
+    }
 }
 Remove-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$appName" -Recurse -Force -ErrorAction SilentlyContinue
 
