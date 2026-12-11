@@ -1,0 +1,859 @@
+//! 小工具庫與側邊欄的純邏輯（不呼叫任何 Win32 API）：搜尋篩選、側邊欄分組排序、
+//! 小工具庫版面計算，以及縮圖快取的鍵與失效規則。
+//!
+//! - **搜尋**：比對名稱、說明與套件 ID，不分大小寫；查詢以空白分成多個詞，每個詞都要比對得到
+//!   （全形、半形與繁體中文照字面比對）。
+//! - **側邊欄**：「顯示中」（使用者已啟用）在前、「未顯示」在後，各自依顯示名稱排序；排序規則由呼叫端
+//!   傳入（實機為 Windows 語系排序 `CompareStringEx`，見 `collate`）。
+//! - **小工具庫版面**：每個套件一個區塊；區塊內依支援尺寸由小到大排列實際比例的縮圖，放不下時換行，
+//!   同一列的縮圖底部對齊，尺寸名稱因此在同一條基線上。
+//! - **縮圖快取**：鍵包含套件 ID、尺寸、外觀（主題與高對比系統色）、設定內容、套件內容標記與縮放比；
+//!   任一項改變就是新鍵。同一個小工具同一尺寸只保留最新的一張，新縮圖完成前先顯示舊的（不閃爍佔位框）。
+
+#![forbid(unsafe_code)]
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
+
+use deskkit_common::{ThemeMode, WidgetSize};
+
+use crate::focus::FocusRect;
+
+/// 縮圖相對於桌面實際大小的比例（所有尺寸共用，縮圖之間的大小關係與桌面上相同）。
+pub const THUMB_SCALE: f32 = 0.45;
+/// 縮圖渲染時保留給陰影的外擴邊（卡片 DIP；縮小前）。
+pub const THUMB_OUTSET_DIP: f32 = 16.0;
+/// 區塊（卡片）的內距。
+pub const BLOCK_PAD: f32 = 14.0;
+/// 區塊標題列（圖示、名稱、一句說明與按鈕）的高度。
+pub const BLOCK_HEADER_H: f32 = 54.0;
+/// 縮圖之間的水平間距。
+pub const THUMB_GAP_X: f32 = 22.0;
+/// 縮圖列之間的垂直間距。
+pub const THUMB_GAP_Y: f32 = 10.0;
+/// 縮圖下方尺寸名稱的高度（縮圖與名稱間另留 [`THUMB_LABEL_GAP`]）。
+pub const THUMB_LABEL_H: f32 = 18.0;
+/// 縮圖與尺寸名稱之間的距離。
+pub const THUMB_LABEL_GAP: f32 = 8.0;
+/// 每個縮圖格的最小寬度（尺寸名稱「已在桌面」等文字放得下）。
+pub const THUMB_CELL_MIN_W: f32 = 88.0;
+/// 載入失敗或不相容的區塊：原因說明的高度（取代縮圖列）。
+pub const FAILED_BODY_H: f32 = 44.0;
+/// 區塊之間的距離。
+pub const BLOCK_GAP: f32 = 12.0;
+/// 側邊欄分組小標的高度。
+pub const SIDEBAR_HEADER_H: f32 = 26.0;
+
+/// 尺寸的完整名稱（小工具庫縮圖、螢幕閱讀器朗讀）。
+#[must_use]
+pub const fn size_name(size: WidgetSize) -> &'static str {
+    match size {
+        WidgetSize::Small2x2 => "小型 2×2",
+        WidgetSize::Medium4x2 => "中型 4×2",
+        WidgetSize::Large4x4 => "大型 4×4",
+        WidgetSize::XLarge6x4 => "寬型 6×4",
+    }
+}
+
+/// 縮圖在小工具庫裡的顯示大小（DIP，不含陰影）。
+#[must_use]
+pub fn thumb_dims(size: WidgetSize) -> (f32, f32) {
+    let (w, h) = size.dip_dimensions();
+    (w * THUMB_SCALE, h * THUMB_SCALE)
+}
+
+// ---------------------------------------------------------------------------------------------
+// 搜尋
+// ---------------------------------------------------------------------------------------------
+
+/// 把使用者輸入整理成搜尋詞：去掉頭尾空白、轉小寫、以空白切開。
+#[must_use]
+pub fn query_terms(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// 一個小工具是否符合搜尋：每個詞都要出現在名稱、說明或 ID 其中之一（不分大小寫）。沒有搜尋詞時全部符合。
+#[must_use]
+pub fn matches_query(terms: &[String], name: &str, description: &str, id: &str) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let fields = [
+        name.to_lowercase(),
+        description.to_lowercase(),
+        id.to_lowercase(),
+    ];
+    terms
+        .iter()
+        .all(|term| fields.iter().any(|f| f.contains(term.as_str())))
+}
+
+/// 小工具庫要列出的套件（`order` 為顯示順序中的索引），依搜尋詞篩選後的結果。
+#[must_use]
+pub fn filter_gallery<'a>(
+    order: &[usize],
+    terms: &[String],
+    fields: impl Fn(usize) -> Option<(&'a str, &'a str, &'a str)>,
+) -> Vec<usize> {
+    order
+        .iter()
+        .copied()
+        .filter(|&i| {
+            fields(i)
+                .is_some_and(|(name, description, id)| matches_query(terms, name, description, id))
+        })
+        .collect()
+}
+
+/// 依顯示名稱排序的索引（`cmp` 為名稱比較規則；名稱相同時依原始順序）。
+#[must_use]
+pub fn sorted_by_name(names: &[&str], cmp: &dyn Fn(&str, &str) -> Ordering) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..names.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (na, nb) = (names.get(a).copied(), names.get(b).copied());
+        cmp(na.unwrap_or_default(), nb.unwrap_or_default()).then(a.cmp(&b))
+    });
+    order
+}
+
+// ---------------------------------------------------------------------------------------------
+// 側邊欄
+// ---------------------------------------------------------------------------------------------
+
+/// 側邊欄小工具清單的分組。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarGroup {
+    /// 使用者已加入桌面
+    Shown,
+    /// 未加入桌面
+    Hidden,
+}
+
+impl SidebarGroup {
+    /// 分組小標。
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Shown => "顯示中",
+            Self::Hidden => "未顯示",
+        }
+    }
+}
+
+/// 側邊欄小工具清單的一列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarRow {
+    /// 分組小標
+    Header(SidebarGroup),
+    /// 小工具（`ui.widgets` 的索引）
+    Widget(usize),
+}
+
+/// 側邊欄小工具清單的版面：每列與其相對於清單頂端的位置（未捲動）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SidebarLayout {
+    /// 依顯示順序的列與其頂端
+    pub rows: Vec<(SidebarRow, f32)>,
+    /// 清單總高度
+    pub height: f32,
+}
+
+impl SidebarLayout {
+    /// 由每個小工具的 `(顯示名稱, 是否已加入桌面)` 建立；空的分組不顯示小標。
+    #[must_use]
+    pub fn build(entries: &[(&str, bool)], cmp: &dyn Fn(&str, &str) -> Ordering) -> Self {
+        let names: Vec<&str> = entries.iter().map(|(n, _)| *n).collect();
+        let order = sorted_by_name(&names, cmp);
+        let mut layout = Self::default();
+        let mut y = 0.0_f32;
+        for (group, shown) in [(SidebarGroup::Shown, true), (SidebarGroup::Hidden, false)] {
+            let members: Vec<usize> = order
+                .iter()
+                .copied()
+                .filter(|&i| entries.get(i).is_some_and(|(_, e)| *e == shown))
+                .collect();
+            if members.is_empty() {
+                continue;
+            }
+            layout.rows.push((SidebarRow::Header(group), y));
+            y += SIDEBAR_HEADER_H;
+            for i in members {
+                layout.rows.push((SidebarRow::Widget(i), y));
+                y += super::SIDEBAR_ROW_PITCH;
+            }
+        }
+        layout.height = y;
+        layout
+    }
+
+    /// 小工具列（`ui.widgets` 的索引）的頂端；不在清單中時為 `None`。
+    #[must_use]
+    pub fn widget_y(&self, widget: usize) -> Option<f32> {
+        self.rows
+            .iter()
+            .find(|(row, _)| *row == SidebarRow::Widget(widget))
+            .map(|(_, y)| *y)
+    }
+}
+
+/// 側邊欄清單可捲動的最大距離（`view` 為清單可見高度）。
+#[must_use]
+pub fn max_sidebar_scroll(content_h: f32, view: f32) -> f32 {
+    (content_h - view).max(0.0)
+}
+
+/// 側邊欄清單上下緣是否還有內容（決定是否畫「還有更多」的漸層提示）。回傳 `(上方還有, 下方還有)`。
+#[must_use]
+pub fn scroll_hints(scroll: f32, max_scroll: f32) -> (bool, bool) {
+    (scroll > 0.5, max_scroll - scroll > 0.5)
+}
+
+// ---------------------------------------------------------------------------------------------
+// 小工具庫版面
+// ---------------------------------------------------------------------------------------------
+
+/// 區塊內的一個縮圖格（座標相對於區塊左上角）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThumbCell {
+    /// 在 `sizes` 中的索引
+    pub size_idx: usize,
+    /// 尺寸
+    pub size: WidgetSize,
+    /// 縮圖卡片（不含陰影）
+    pub card: FocusRect,
+    /// 下方的尺寸名稱
+    pub label: FocusRect,
+}
+
+/// 一個套件的區塊（`top` 相對於清單頂端）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct GalleryBlock {
+    /// `ui.widgets` 的索引
+    pub widget: usize,
+    /// 區塊頂端
+    pub top: f32,
+    /// 區塊高度
+    pub height: f32,
+    /// 縮圖格（載入失敗時為空）
+    pub cells: Vec<ThumbCell>,
+    /// 是否以原因說明取代縮圖（載入失敗、不相容）
+    pub failed: bool,
+}
+
+/// 小工具庫清單的版面。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GalleryLayout {
+    /// 依顯示順序的區塊
+    pub blocks: Vec<GalleryBlock>,
+    /// 清單總高度（最後一個區塊的底端）
+    pub height: f32,
+}
+
+/// 版面計算的輸入：一個套件的索引、支援尺寸與是否顯示失敗原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GalleryItem {
+    /// `ui.widgets` 的索引
+    pub widget: usize,
+    /// 支援的尺寸（依 manifest 順序）
+    pub sizes: Vec<WidgetSize>,
+    /// 是否以原因說明取代縮圖
+    pub failed: bool,
+}
+
+/// 由小到大的尺寸順序（面積），同面積保留原順序。
+fn by_area(sizes: &[WidgetSize]) -> Vec<(usize, WidgetSize)> {
+    let mut v: Vec<(usize, WidgetSize)> = sizes.iter().copied().enumerate().collect();
+    v.sort_by(|a, b| {
+        let (aw, ah) = a.1.dip_dimensions();
+        let (bw, bh) = b.1.dip_dimensions();
+        (aw * ah).total_cmp(&(bw * bh)).then(a.0.cmp(&b.0))
+    });
+    v
+}
+
+/// 縮圖格：由左到右排列、放不下換行；同一列底部對齊（尺寸名稱在同一條基線上）。
+fn layout_cells(sizes: &[WidgetSize], width: f32) -> (Vec<ThumbCell>, f32) {
+    // 每格：(在 sizes 中的索引, 尺寸, 格左緣, 格寬, 縮圖高)
+    type Pending = (usize, WidgetSize, f32, f32, f32);
+    let left = BLOCK_PAD;
+    let right = (width - BLOCK_PAD).max(left + 1.0);
+    let mut rows: Vec<Vec<Pending>> = Vec::new();
+    let mut x = left;
+    for (idx, size) in by_area(sizes) {
+        let (tw, th) = thumb_dims(size);
+        let cell_w = tw.max(THUMB_CELL_MIN_W);
+        let need_new_row = rows
+            .last()
+            .is_none_or(|r| !r.is_empty() && x + cell_w > right);
+        if need_new_row {
+            rows.push(Vec::new());
+            x = left;
+        }
+        if let Some(row) = rows.last_mut() {
+            row.push((idx, size, x, cell_w, th));
+        }
+        x += cell_w + THUMB_GAP_X;
+    }
+    let mut cells = Vec::with_capacity(sizes.len());
+    let mut y = BLOCK_HEADER_H;
+    for (r, row) in rows.iter().enumerate() {
+        let row_h = row.iter().map(|c| c.4).fold(0.0_f32, f32::max);
+        for &(size_idx, size, cell_x, cell_w, th) in row {
+            let (tw, _) = thumb_dims(size);
+            let card_left = cell_x + (cell_w - tw) * 0.5;
+            let card_top = y + row_h - th;
+            let label_top = y + row_h + THUMB_LABEL_GAP;
+            cells.push(ThumbCell {
+                size_idx,
+                size,
+                card: FocusRect::new(card_left, card_top, card_left + tw, card_top + th),
+                label: FocusRect::new(
+                    cell_x,
+                    label_top,
+                    cell_x + cell_w,
+                    label_top + THUMB_LABEL_H,
+                ),
+            });
+        }
+        y += row_h + THUMB_LABEL_GAP + THUMB_LABEL_H;
+        if r + 1 < rows.len() {
+            y += THUMB_GAP_Y;
+        }
+    }
+    (cells, y + BLOCK_PAD)
+}
+
+/// 計算小工具庫清單的版面（`width` 為區塊寬度）。
+#[must_use]
+pub fn layout_gallery(items: &[GalleryItem], width: f32) -> GalleryLayout {
+    let mut layout = GalleryLayout::default();
+    let mut y = 0.0_f32;
+    for (i, item) in items.iter().enumerate() {
+        let (cells, height) = if item.failed || item.sizes.is_empty() {
+            (Vec::new(), BLOCK_HEADER_H + FAILED_BODY_H + BLOCK_PAD)
+        } else {
+            layout_cells(&item.sizes, width)
+        };
+        layout.blocks.push(GalleryBlock {
+            widget: item.widget,
+            top: y,
+            height,
+            cells,
+            failed: item.failed || item.sizes.is_empty(),
+        });
+        y += height;
+        if i + 1 < items.len() {
+            y += BLOCK_GAP;
+        }
+    }
+    layout.height = y;
+    layout
+}
+
+// ---------------------------------------------------------------------------------------------
+// 縮圖快取
+// ---------------------------------------------------------------------------------------------
+
+/// 縮圖快取的鍵：任何會改變縮圖外觀的因素都在鍵裡。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ThumbKey {
+    /// 套件 ID
+    pub widget_id: String,
+    /// 尺寸
+    pub size: WidgetSize,
+    /// 外觀（主題、高對比系統色）的摘要
+    pub look: u64,
+    /// 設定內容的摘要
+    pub config: u64,
+    /// 套件內容標記（版本與檔案雜湊；重新安裝或升級後改變）
+    pub content: String,
+    /// 縮圖像素密度（DIP → 像素倍率 × 1000）
+    pub density_milli: u32,
+}
+
+/// 一張已完成的縮圖。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThumbImage {
+    /// 像素寬度
+    pub width_px: u32,
+    /// 像素高度
+    pub height_px: u32,
+    /// 預乘 BGRA 像素；上傳到 GPU 後清空（只保留 GPU 位圖）
+    pub pixels: Option<Vec<u8>>,
+    /// 影像四周陰影外擴邊（DIP，已乘上縮圖比例）
+    pub outset_dip: f32,
+}
+
+/// 縮圖的狀態。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ThumbState {
+    /// 已完成
+    Ready(ThumbImage),
+    /// 無法產生（原因顯示在縮圖位置）
+    Failed(String),
+}
+
+/// 查詢結果。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ThumbLookup<'a> {
+    /// 鍵完全符合
+    Exact(&'a ThumbState),
+    /// 同一個小工具、同一尺寸的舊縮圖（新縮圖產生前先顯示它）
+    Stale(&'a ThumbKey, &'a ThumbState),
+    /// 沒有任何可顯示的縮圖（顯示佔位框）
+    Missing,
+}
+
+/// 縮圖快取（只存 CPU 端狀態；GPU 位圖由繪製端依鍵另外保存）。
+#[derive(Debug, Clone, Default)]
+pub struct ThumbCache {
+    entries: HashMap<ThumbKey, ThumbState>,
+}
+
+impl ThumbCache {
+    /// 依鍵查詢；沒有完全符合的鍵時退回同一小工具同一尺寸的舊縮圖。
+    #[must_use]
+    pub fn lookup(&self, key: &ThumbKey) -> ThumbLookup<'_> {
+        if let Some(state) = self.entries.get(key) {
+            return ThumbLookup::Exact(state);
+        }
+        self.entries
+            .iter()
+            .find(|(k, _)| k.widget_id == key.widget_id && k.size == key.size)
+            .map_or(ThumbLookup::Missing, |(k, s)| ThumbLookup::Stale(k, s))
+    }
+
+    /// 是否已有完全符合的縮圖（含失敗結果，不重試）。
+    #[must_use]
+    pub fn contains(&self, key: &ThumbKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    /// 放入新結果；同一小工具同一尺寸的其他舊縮圖一併移除。回傳被移除的鍵（繪製端據此釋放 GPU 位圖）。
+    pub fn insert(&mut self, key: ThumbKey, state: ThumbState) -> Vec<ThumbKey> {
+        let replaced: Vec<ThumbKey> = self
+            .entries
+            .keys()
+            .filter(|k| k.widget_id == key.widget_id && k.size == key.size && **k != key)
+            .cloned()
+            .collect();
+        for k in &replaced {
+            self.entries.remove(k);
+        }
+        self.entries.insert(key, state);
+        replaced
+    }
+
+    /// 取出待上傳到 GPU 的像素（之後只保留尺寸資訊）。
+    pub fn take_pixels(&mut self, key: &ThumbKey) -> Option<Vec<u8>> {
+        match self.entries.get_mut(key) {
+            Some(ThumbState::Ready(img)) => img.pixels.take(),
+            _ => None,
+        }
+    }
+
+    /// 移除內容標記與 `content` 不同的某小工具縮圖（套件重新安裝或升級）；回傳被移除的鍵。
+    pub fn invalidate_content(&mut self, widget_id: &str, content: &str) -> Vec<ThumbKey> {
+        let gone: Vec<ThumbKey> = self
+            .entries
+            .keys()
+            .filter(|k| k.widget_id == widget_id && k.content != content)
+            .cloned()
+            .collect();
+        for k in &gone {
+            self.entries.remove(k);
+        }
+        gone
+    }
+
+    /// 只保留 `keep` 回傳 `true` 的小工具的縮圖（套件移除後）；回傳被移除的鍵。
+    pub fn retain_widgets(&mut self, keep: impl Fn(&str) -> bool) -> Vec<ThumbKey> {
+        let gone: Vec<ThumbKey> = self
+            .entries
+            .keys()
+            .filter(|k| !keep(&k.widget_id))
+            .cloned()
+            .collect();
+        for k in &gone {
+            self.entries.remove(k);
+        }
+        gone
+    }
+
+    /// 清空（管理中心關閉）。
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// 快取中的縮圖數量（含失敗）。
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// 仍留在 CPU 端的像素位元組數。
+    #[must_use]
+    pub fn cpu_bytes(&self) -> usize {
+        self.entries
+            .values()
+            .filter_map(|s| match s {
+                ThumbState::Ready(img) => img.pixels.as_ref().map(Vec::len),
+                ThumbState::Failed(_) => None,
+            })
+            .sum()
+    }
+}
+
+/// FNV-1a 64 位元摘要（跨執行一致，不受 `HashMap` 隨機種子影響）。
+fn fnv1a(bytes: impl IntoIterator<Item = u8>, seed: u64) -> u64 {
+    bytes.into_iter().fold(seed, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// 設定內容的摘要（鍵值依鍵排序，任何一個值改變摘要就改變）。
+#[must_use]
+pub fn config_signature(values: &BTreeMap<String, String>) -> u64 {
+    values.iter().fold(FNV_OFFSET, |h, (k, v)| {
+        let h = fnv1a(k.bytes(), h);
+        let h = fnv1a([0x1f], h);
+        let h = fnv1a(v.bytes(), h);
+        fnv1a([0x1e], h)
+    })
+}
+
+/// 外觀的摘要：主題，以及高對比時的系統色（切換高對比黑／白時縮圖要重畫）。
+#[must_use]
+pub fn look_signature(theme: ThemeMode, high_contrast_colors: Option<&[f32]>) -> u64 {
+    let tag: u8 = match theme {
+        ThemeMode::Dark => 1,
+        ThemeMode::Light => 2,
+        ThemeMode::Tinted => 3,
+        ThemeMode::HighContrast => 4,
+    };
+    let h = fnv1a([tag], FNV_OFFSET);
+    high_contrast_colors.map_or(h, |colors| {
+        colors
+            .iter()
+            .fold(h, |acc, c| fnv1a(c.to_bits().to_le_bytes(), acc))
+    })
+}
+
+/// 縮圖像素密度（DIP → 像素倍率）× 1000，取整數作為鍵的一部分。
+#[must_use]
+pub fn density_milli(dpi_scale: f32) -> u32 {
+    let milli = (THUMB_SCALE * dpi_scale * 1000.0)
+        .round()
+        .clamp(1.0, 100_000.0);
+    // 已限制在 1..=100000 之間，轉型不會截斷或變號
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let value = milli as u32;
+    value
+}
+
+/// 要求產生的縮圖排程：可見的先做，其次依清單順序。回傳下一個要產生的索引。
+#[must_use]
+pub fn next_thumb_to_render(wants: &[(bool, bool)]) -> Option<usize> {
+    // (是否可見, 是否已有結果)
+    wants
+        .iter()
+        .position(|&(visible, done)| visible && !done)
+        .or_else(|| wants.iter().position(|&(_, done)| !done))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn code_point(a: &str, b: &str) -> Ordering {
+        a.cmp(b)
+    }
+
+    #[test]
+    fn search_matches_name_description_and_id_case_insensitively() {
+        let terms = query_terms("  WEATHER ");
+        assert_eq!(terms, ["weather"]);
+        assert!(matches_query(
+            &terms,
+            "天氣",
+            "目前天氣",
+            "com.deskkit.weather"
+        ));
+        assert!(matches_query(&query_terms("天氣"), "天氣", "", "x"));
+        assert!(matches_query(&query_terms("目前"), "天氣", "目前天氣", "x"));
+        // 多個詞：每個詞都要比對得到
+        assert!(matches_query(
+            &query_terms("天氣 deskkit"),
+            "天氣",
+            "",
+            "com.deskkit.weather"
+        ));
+        assert!(!matches_query(
+            &query_terms("天氣 股票"),
+            "天氣",
+            "",
+            "com.deskkit.weather"
+        ));
+        // 沒有搜尋詞：全部符合
+        assert!(matches_query(&query_terms("   "), "A", "", "a"));
+        // 全形與半形照字面比對（不互相轉換）
+        assert!(!matches_query(
+            &query_terms("ＣＰＵ"),
+            "CPU 使用率",
+            "",
+            "cpu"
+        ));
+        assert!(matches_query(&query_terms("Cpu"), "CPU 使用率", "", "x"));
+    }
+
+    #[test]
+    fn gallery_filter_keeps_display_order() {
+        let data = [
+            ("天氣", "目前天氣", "com.deskkit.weather"),
+            ("時鐘", "數位時鐘", "com.deskkit.clock"),
+            ("世界時鐘", "多時區", "com.deskkit.world-clock"),
+        ];
+        let fields = |i: usize| data.get(i).map(|(a, b, c)| (*a, *b, *c));
+        let order = [2, 0, 1];
+        assert_eq!(filter_gallery(&order, &query_terms("時鐘"), fields), [2, 1]);
+        assert_eq!(filter_gallery(&order, &query_terms(""), fields), [2, 0, 1]);
+        assert_eq!(
+            filter_gallery(&order, &query_terms("不存在"), fields),
+            Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn sidebar_puts_shown_widgets_first_each_sorted_by_name_with_headers() {
+        let entries = [("C", false), ("A", true), ("B", false), ("D", true)];
+        let layout = SidebarLayout::build(&entries, &code_point);
+        let rows: Vec<SidebarRow> = layout.rows.iter().map(|(r, _)| *r).collect();
+        assert_eq!(
+            rows,
+            [
+                SidebarRow::Header(SidebarGroup::Shown),
+                SidebarRow::Widget(1),
+                SidebarRow::Widget(3),
+                SidebarRow::Header(SidebarGroup::Hidden),
+                SidebarRow::Widget(2),
+                SidebarRow::Widget(0),
+            ]
+        );
+        // 位置：小標高度 + 列距
+        assert!((layout.widget_y(1).unwrap_or(-1.0) - SIDEBAR_HEADER_H).abs() < 0.01);
+        let hidden_header = SIDEBAR_HEADER_H + 2.0 * super::super::SIDEBAR_ROW_PITCH;
+        assert!(
+            (layout.widget_y(2).unwrap_or(-1.0) - (hidden_header + SIDEBAR_HEADER_H)).abs() < 0.01
+        );
+        assert!(
+            (layout.height - (2.0 * SIDEBAR_HEADER_H + 4.0 * super::super::SIDEBAR_ROW_PITCH))
+                .abs()
+                < 0.01
+        );
+        assert!(layout.widget_y(9).is_none());
+        // 空的分組不顯示小標
+        let all_hidden = SidebarLayout::build(&[("A", false)], &code_point);
+        assert_eq!(
+            all_hidden.rows.first().map(|(r, _)| *r),
+            Some(SidebarRow::Header(SidebarGroup::Hidden))
+        );
+        assert_eq!(all_hidden.rows.len(), 2);
+        // 同名：依原始順序
+        assert_eq!(sorted_by_name(&["X", "X"], &code_point), [0, 1]);
+    }
+
+    #[test]
+    fn scroll_hints_follow_the_scroll_position() {
+        assert_eq!(scroll_hints(0.0, 100.0), (false, true));
+        assert_eq!(scroll_hints(50.0, 100.0), (true, true));
+        assert_eq!(scroll_hints(100.0, 100.0), (true, false));
+        assert_eq!(scroll_hints(0.0, 0.0), (false, false));
+        assert!((max_sidebar_scroll(700.0, 400.0) - 300.0).abs() < 0.01);
+        assert!(max_sidebar_scroll(200.0, 400.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn gallery_layout_keeps_true_proportions_wraps_and_bottom_aligns() {
+        let width = 548.0;
+        let items = vec![
+            GalleryItem {
+                widget: 4,
+                sizes: vec![
+                    WidgetSize::Large4x4,
+                    WidgetSize::Small2x2,
+                    WidgetSize::Medium4x2,
+                    WidgetSize::XLarge6x4,
+                ],
+                failed: false,
+            },
+            GalleryItem {
+                widget: 1,
+                sizes: vec![WidgetSize::Small2x2],
+                failed: true,
+            },
+        ];
+        let layout = layout_gallery(&items, width);
+        assert_eq!(layout.blocks.len(), 2);
+        let first = &layout.blocks[0];
+        assert_eq!(first.widget, 4);
+        // 由小到大排列（size_idx 指回 manifest 中的順序）
+        let order: Vec<WidgetSize> = first.cells.iter().map(|c| c.size).collect();
+        assert_eq!(
+            order,
+            [
+                WidgetSize::Small2x2,
+                WidgetSize::Medium4x2,
+                WidgetSize::Large4x4,
+                WidgetSize::XLarge6x4
+            ]
+        );
+        assert_eq!(first.cells[0].size_idx, 1);
+        // 實際比例：中型的寬是小型的 2.1 倍，高度相同
+        let small = first.cells[0].card;
+        let medium = first.cells[1].card;
+        assert!((medium.height() - small.height()).abs() < 0.01);
+        assert!((medium.width() / small.width() - 336.0 / 160.0).abs() < 0.01);
+        // 每個縮圖都在區塊內，且彼此不重疊
+        for c in &first.cells {
+            assert!(c.card.left >= BLOCK_PAD - 0.01 && c.card.right <= width - BLOCK_PAD + 0.01);
+            assert!(c.label.top >= c.card.bottom);
+            assert!(c.card.top >= BLOCK_HEADER_H - 0.01);
+        }
+        for (i, a) in first.cells.iter().enumerate() {
+            for b in first.cells.iter().skip(i + 1) {
+                assert!(a.card.intersect(&b.card).is_none());
+                assert!(a.label.intersect(&b.label).is_none());
+            }
+        }
+        // 放不下時換行：寬型在第二列
+        assert!(first.cells[3].card.top > first.cells[2].label.bottom);
+        // 同一列底部對齊（尺寸名稱同一條基線）
+        assert!((first.cells[0].card.bottom - first.cells[2].card.bottom).abs() < 0.01);
+        assert!((first.cells[0].label.top - first.cells[1].label.top).abs() < 0.01);
+        // 區塊高度涵蓋所有縮圖與名稱；失敗區塊以原因說明取代縮圖
+        assert!(first.height >= first.cells[3].label.bottom + BLOCK_PAD - 0.01);
+        let failed = &layout.blocks[1];
+        assert!(failed.failed && failed.cells.is_empty());
+        assert!((failed.top - (first.height + BLOCK_GAP)).abs() < 0.01);
+        assert!((layout.height - (failed.top + failed.height)).abs() < 0.01);
+    }
+
+    fn key(id: &str, size: WidgetSize, config: u64) -> ThumbKey {
+        ThumbKey {
+            widget_id: id.to_string(),
+            size,
+            look: 1,
+            config,
+            content: "v1".to_string(),
+            density_milli: 675,
+        }
+    }
+
+    fn ready() -> ThumbState {
+        ThumbState::Ready(ThumbImage {
+            width_px: 10,
+            height_px: 10,
+            pixels: Some(vec![0; 400]),
+            outset_dip: 7.2,
+        })
+    }
+
+    #[test]
+    fn thumb_cache_shows_stale_until_replaced_and_invalidates_content() {
+        let mut cache = ThumbCache::default();
+        let old = key("a", WidgetSize::Small2x2, 1);
+        assert_eq!(cache.lookup(&old), ThumbLookup::Missing);
+        assert_eq!(cache.insert(old.clone(), ready()), Vec::<ThumbKey>::new());
+        assert!(matches!(cache.lookup(&old), ThumbLookup::Exact(_)));
+        assert_eq!(cache.cpu_bytes(), 400);
+        // 設定改變：新鍵還沒產生前先顯示舊縮圖
+        let new = key("a", WidgetSize::Small2x2, 2);
+        assert!(matches!(cache.lookup(&new), ThumbLookup::Stale(k, _) if *k == old));
+        assert!(!cache.contains(&new));
+        // 新縮圖完成：舊的移除（回傳讓繪製端釋放 GPU 位圖）
+        assert_eq!(cache.insert(new.clone(), ready()), vec![old.clone()]);
+        assert_eq!(cache.len(), 1);
+        // 其他尺寸互不影響
+        let medium = key("a", WidgetSize::Medium4x2, 2);
+        assert_eq!(
+            cache.insert(medium.clone(), ready()),
+            Vec::<ThumbKey>::new()
+        );
+        assert_eq!(
+            cache.lookup(&key("b", WidgetSize::Small2x2, 2)),
+            ThumbLookup::Missing
+        );
+        // 上傳 GPU 後不再保留像素
+        assert_eq!(cache.take_pixels(&new).map(|p| p.len()), Some(400));
+        assert!(cache.take_pixels(&new).is_none());
+        assert_eq!(cache.cpu_bytes(), 400);
+        // 失敗也算有結果（不重試），並顯示原因
+        let failed = key("c", WidgetSize::Small2x2, 0);
+        cache.insert(failed.clone(), ThumbState::Failed("無法載入".into()));
+        assert!(cache.contains(&failed));
+        // 套件內容改變（重新安裝）：該小工具全部失效
+        let gone = cache.invalidate_content("a", "v2");
+        assert_eq!(gone.len(), 2);
+        assert!(!cache.contains(&new));
+        // 套件移除
+        assert_eq!(cache.retain_widgets(|id| id != "c"), vec![failed]);
+        assert_eq!(cache.len(), 0);
+        cache.insert(new, ready());
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn signatures_change_with_any_input_and_are_stable() {
+        let mut a = BTreeMap::new();
+        a.insert("style".to_string(), "ring".to_string());
+        let mut b = a.clone();
+        assert_eq!(config_signature(&a), config_signature(&b));
+        b.insert("style".to_string(), "bars".to_string());
+        assert_ne!(config_signature(&a), config_signature(&b));
+        // 鍵與值的邊界不會混淆
+        let mut c = BTreeMap::new();
+        c.insert("stylering".to_string(), String::new());
+        assert_ne!(config_signature(&a), config_signature(&c));
+        assert_ne!(
+            look_signature(ThemeMode::Dark, None),
+            look_signature(ThemeMode::Light, None)
+        );
+        let black = [0.0_f32, 1.0];
+        let white = [1.0_f32, 0.0];
+        assert_ne!(
+            look_signature(ThemeMode::HighContrast, Some(&black)),
+            look_signature(ThemeMode::HighContrast, Some(&white))
+        );
+        assert_eq!(density_milli(1.5), 675);
+        assert_eq!(density_milli(1.0), 450);
+    }
+
+    #[test]
+    fn visible_thumbnails_are_rendered_first() {
+        assert_eq!(
+            next_thumb_to_render(&[(false, false), (true, false)]),
+            Some(1)
+        );
+        assert_eq!(
+            next_thumb_to_render(&[(false, false), (true, true)]),
+            Some(0)
+        );
+        assert_eq!(next_thumb_to_render(&[(true, true)]), None);
+        assert_eq!(next_thumb_to_render(&[]), None);
+    }
+
+    #[test]
+    fn size_names_and_thumbnail_dimensions() {
+        assert_eq!(size_name(WidgetSize::Medium4x2), "中型 4×2");
+        let (w, h) = thumb_dims(WidgetSize::Small2x2);
+        assert!((w - 160.0 * THUMB_SCALE).abs() < 0.01);
+        assert!((h - w).abs() < 0.01);
+    }
+}

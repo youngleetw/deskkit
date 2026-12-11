@@ -16,6 +16,7 @@ mod diagnostics;
 mod logging;
 mod policy;
 mod removal;
+mod thumbnails;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -69,6 +70,7 @@ use deskkit_desktop::{
 use deskkit_render::layout::{PrimitiveKind, hit_test_action};
 use deskkit_render::{
     ApproxTextMeasurer, AutostartView, DrawPrimitive, FrameDiffCache, HighContrastPalette,
+    MANAGER_FIRST_WIDGET_TAB, MANAGER_TAB_APPEARANCE, MANAGER_TAB_GALLERY, MANAGER_TAB_PACKAGES,
     ManagerActionTrigger, ManagerCenterInput, ManagerConsentView, ManagerHostCallbacks,
     ManagerHostEvent, ManagerPreviewFocus, ManagerPreviewOverlay, ManagerTaskStatus,
     ManagerWidgetEntry, OffscreenRenderer, PaintResourceCache, RenderError, RenderPacket,
@@ -98,6 +100,7 @@ use crate::policy::{
     instance_is_current, package_search_dirs,
 };
 use crate::removal::{PendingRemoval, RemovalPaths, RemovalQueue};
+use crate::thumbnails::PreviewThumbnails;
 
 /// 零重繪臨界阻尼彈簧視窗滑移狀態（拖移放開磁吸或閃避桌面圖示時純 GPU `DComp` 位移，0% Direct2D 重繪開銷）。
 #[derive(Debug, Clone, Copy)]
@@ -1917,6 +1920,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             &latest_snap,
                         );
                         center_input.initial_widget_id = manager_focus.take();
+                        // 小工具庫縮圖：管理中心開啟期間的獨立沙盒實例（關閉時整組釋放）
+                        let mut thumb_host: Option<thumbnails::ThumbnailHost> = None;
+                        let private_at_open = sample_process_health().private_bytes;
                         let mut prompt_cb = |title: &str| show_note_input_dialog(title);
                         let mut folder_cb = pick_package_folder_dialog;
                         let mut event_cb = |ev: ManagerHostEvent<'_>| -> bool {
@@ -2163,6 +2169,39 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             },
                                         );
                                     });
+                                    false
+                                }
+                                ManagerHostEvent::RenderThumbnail(request) => {
+                                    if thumb_host.is_none() {
+                                        match new_wasm_host(opts, None) {
+                                            Ok(host) => {
+                                                thumb_host = Some(thumbnails::ThumbnailHost::new(
+                                                    &gpu, host,
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(error = %err, "無法建立縮圖用的沙盒");
+                                                request.result =
+                                                    Some(Err("目前無法產生預覽".to_string()));
+                                                return false;
+                                            }
+                                        }
+                                    }
+                                    if let Some(host) = thumb_host.as_mut() {
+                                        host.render(&gpu, &registry, request);
+                                    }
+                                    false
+                                }
+                                ManagerHostEvent::ThumbnailsSettled(stats) => {
+                                    let private_now = sample_process_health().private_bytes;
+                                    log_thumbnail_stats(
+                                        &stats,
+                                        thumb_host
+                                            .as_ref()
+                                            .map_or(0, thumbnails::ThumbnailHost::instance_count),
+                                        private_at_open,
+                                        private_now,
+                                    );
                                     false
                                 }
                                 ManagerHostEvent::LiveChange(res) => {
@@ -3280,6 +3319,7 @@ fn build_manager_input(
                 card_changed_settings: active
                     .map(|w| w.card_changed_settings.iter().cloned().collect())
                     .unwrap_or_default(),
+                content_tag: package_content_tag(pkg),
             }
         })
         .collect();
@@ -3304,6 +3344,49 @@ fn build_manager_input(
         removed_bundled_count: persisted.removed_bundled.len(),
         autostart: current_autostart_view(),
     }
+}
+
+/// 記錄一輪縮圖產生的量測結果（開啟到第一個畫格、到全部完成、記憶體增加量）。
+fn log_thumbnail_stats(
+    stats: &deskkit_render::ManagerThumbnailStats,
+    instances: usize,
+    private_at_open: u64,
+    private_now: u64,
+) {
+    #[allow(clippy::cast_precision_loss)]
+    let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+    let delta = i128::from(private_now) - i128::from(private_at_open);
+    #[allow(clippy::cast_precision_loss)]
+    let delta_mib = delta as f64 / (1024.0 * 1024.0);
+    tracing::info!(
+        initial = stats.initial,
+        open_to_first_frame_ms = stats.open_to_first_frame.as_millis(),
+        pending_to_settled_ms = stats.pending_to_settled.as_millis(),
+        rendered = stats.rendered,
+        render_ms = stats.render_time.as_millis(),
+        gpu_bitmaps = stats.gpu_bitmaps,
+        gpu_kib = stats.gpu_bytes / 1024,
+        cached = stats.cached,
+        cpu_kib = stats.cpu_bytes / 1024,
+        sandboxes = instances,
+        private_mib = format!("{:.1}", mib(private_now)),
+        private_delta_mib = format!("{delta_mib:+.1}"),
+        "小工具庫縮圖已全部產生"
+    );
+}
+
+/// 套件內容標記（版本、`manifest.toml` 雜湊、`.cwasm` 大小與修改時間）：重新安裝或升級時改變，
+/// 管理中心據此讓小工具庫的縮圖失效。不讀取 `.cwasm` 內容（開啟管理中心時不做檔案雜湊）。
+fn package_content_tag(pkg: &InstalledWidgetPackage) -> String {
+    let (len, modified) = fs::metadata(&pkg.cwasm_path).map_or((0, 0), |meta| {
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis());
+        (meta.len(), modified)
+    });
+    format!("{}|{}|{len}|{modified}", pkg.version(), pkg.manifest_sha256)
 }
 
 /// 一般說明：開關下方顯示的文字。
@@ -3975,7 +4058,14 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
 
     for (pkg_index, pkg) in registry.all().into_iter().enumerate() {
         let (mut sandbox, preview_config) = load_package_sandbox(&wasm_host, pkg, &configs_dir)?;
-        feed_preview_samples(&mut sandbox, pkg, &live_batch, &preview_performance, now_ms);
+        feed_preview_samples(
+            &mut sandbox,
+            pkg,
+            &live_batch,
+            &preview_performance,
+            now_ms,
+            true,
+        );
 
         let safe_name = pkg.id().replace('.', "_");
         let default_size = pkg.manifest.widget.default_size;
@@ -4100,7 +4190,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
         }
     }
 
-    render_manager_previews(&gpu, registry, &configs_dir, out_dir)
+    render_manager_previews(opts, &gpu, registry, &configs_dir, out_dir)
 }
 
 /// `--render-preview` 小工具預覽的主題：指定 `--theme` 時基準圖與變體都用該主題；
@@ -4128,18 +4218,21 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
     let health = sample_process_health();
     #[allow(clippy::cast_precision_loss)]
     let priv_mib = (health.private_bytes as f64) / (1024.0 * 1024.0);
+    // 每三個套件啟用一個：小工具庫與側邊欄同時看得到「顯示中」與「未顯示」
     let widgets: Vec<ManagerWidgetEntry> = registry
         .all()
         .into_iter()
-        .map(|pkg| ManagerWidgetEntry {
+        .enumerate()
+        .map(|(idx, pkg)| ManagerWidgetEntry {
             manifest: pkg.manifest.clone(),
             source: pkg.source,
-            enabled: true,
+            enabled: idx % 3 == 0,
             selected_size: pkg.manifest.widget.default_size,
             config_values: load_widget_config(configs_dir, &pkg.manifest),
             status_note: None,
             load_failed: false,
             card_changed_settings: Vec::new(),
+            content_tag: package_content_tag(pkg),
         })
         .collect();
     ManagerCenterInput {
@@ -4210,6 +4303,7 @@ fn preview_consent_view(registry: &PackageRegistry) -> Option<ManagerConsentView
 
 /// 輸出管理中心截圖：各分頁的深色與淺色，以及歡迎說明、空狀態、載入失敗、高對比與安裝同意面板。
 fn render_manager_previews(
+    opts: &CliOptions,
     gpu: &SharedGpuDevice,
     registry: &PackageRegistry,
     configs_dir: &Path,
@@ -4219,9 +4313,18 @@ fn render_manager_previews(
     let mut shots = themed_preview_shots(&base, registry);
     shots.extend(high_contrast_preview_shots(&base, registry));
     shots.extend(focus_preview_shots(&base, registry));
-    for (input, overlay, tab_idx, name) in shots {
-        if tab_idx >= 2 + input.widgets.len() {
+    // 小工具庫與設定頁的縮圖：與實機相同，以獨立的沙盒實例與固定示意資料產生
+    let mut thumbs = PreviewThumbnails::new(gpu, new_wasm_host(opts, None)?);
+    for (input, mut overlay, tab_idx, name) in shots {
+        if tab_idx >= MANAGER_FIRST_WIDGET_TAB + input.widgets.len() {
             continue;
+        }
+        // 「載入中」示範骨架佔位框：不放任何縮圖
+        let wants_thumbnails = (tab_idx == MANAGER_TAB_GALLERY
+            || tab_idx >= MANAGER_FIRST_WIDGET_TAB)
+            && !name.contains("loading");
+        if wants_thumbnails && overlay.thumbnails.is_empty() {
+            overlay.thumbnails = thumbs.for_input(gpu, registry, &input);
         }
         let path = out_dir.join(format!("{name}.png"));
         render_manager_preview_png_with(gpu, &input, &overlay, tab_idx, 1.5, &path)?;
@@ -4278,6 +4381,16 @@ fn state_preview_shots(
         StartupApproval::DisabledByUser,
     );
     let none = ManagerPreviewOverlay::default();
+    // 小工具庫：以搜尋只列出第一個載入失敗的套件（失敗區塊顯示原因而不是空白縮圖）
+    let failed_search = ManagerPreviewOverlay {
+        gallery_query: failed
+            .widgets
+            .iter()
+            .find(|w| w.load_failed)
+            .map(|w| w.manifest.widget.name.clone())
+            .unwrap_or_default(),
+        ..ManagerPreviewOverlay::default()
+    };
     let undo = ManagerPreviewOverlay {
         undo_widget_id: base.widgets.first().map(|w| w.manifest.widget.id.clone()),
         ..ManagerPreviewOverlay::default()
@@ -4303,24 +4416,60 @@ fn state_preview_shots(
             Some(idx)
         });
     let mut shots = vec![
-        (welcome, none.clone(), 0, "manager_welcome"),
-        (failed, none.clone(), 1, "manager_load_failed"),
-        (base.clone(), undo, 1, "manager_undo"),
-        (base.clone(), installing, 1, "manager_installing"),
-        (blocked, none.clone(), 0, "manager_autostart_blocked"),
+        (
+            welcome,
+            none.clone(),
+            MANAGER_TAB_GALLERY,
+            "manager_welcome",
+        ),
+        (
+            failed.clone(),
+            none.clone(),
+            MANAGER_TAB_PACKAGES,
+            "manager_load_failed",
+        ),
+        (
+            failed,
+            failed_search,
+            MANAGER_TAB_GALLERY,
+            "manager_gallery_failed",
+        ),
+        (base.clone(), undo, MANAGER_TAB_PACKAGES, "manager_undo"),
+        (
+            base.clone(),
+            installing,
+            MANAGER_TAB_PACKAGES,
+            "manager_installing",
+        ),
+        (
+            blocked,
+            none.clone(),
+            MANAGER_TAB_APPEARANCE,
+            "manager_autostart_blocked",
+        ),
     ];
     if let Some(idx) = mirrored {
-        shots.push((card_changed, none.clone(), 2 + idx, "manager_card_changed"));
+        shots.push((
+            card_changed,
+            none.clone(),
+            MANAGER_FIRST_WIDGET_TAB + idx,
+            "manager_card_changed",
+        ));
     }
     let pressed = ManagerPreviewOverlay {
         pressed_install_button: true,
         ..ManagerPreviewOverlay::default()
     };
-    shots.push((base.clone(), pressed, 1, "manager_pressed"));
+    shots.push((
+        base.clone(),
+        pressed,
+        MANAGER_TAB_PACKAGES,
+        "manager_pressed",
+    ));
     let mut consent = base.clone();
     consent.pending_consent = preview_consent_view(registry);
     if consent.pending_consent.is_some() {
-        shots.push((consent, none, 1, "manager_consent"));
+        shots.push((consent, none, MANAGER_TAB_PACKAGES, "manager_consent"));
     }
     shots
 }
@@ -4333,6 +4482,14 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
     }
     let states = state_preview_shots(base, registry);
     let none = ManagerPreviewOverlay::default();
+    let searching = |query: &str| ManagerPreviewOverlay {
+        gallery_query: query.to_string(),
+        ..ManagerPreviewOverlay::default()
+    };
+    let scrolled = ManagerPreviewOverlay {
+        content_scroll: 360.0,
+        ..ManagerPreviewOverlay::default()
+    };
 
     let mut shots: Vec<PreviewShot> = Vec::new();
     for (theme, tag) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
@@ -4349,8 +4506,33 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
                 format!("{name}_{tag}"),
             ));
         };
-        push(base, &none, 0, "manager_tab0_appearance");
-        push(base, &none, 1, "manager_tab1_packages");
+        push(base, &none, MANAGER_TAB_GALLERY, "manager_gallery");
+        push(
+            base,
+            &searching("電"),
+            MANAGER_TAB_GALLERY,
+            "manager_gallery_search",
+        );
+        push(
+            base,
+            &searching("不存在的小工具"),
+            MANAGER_TAB_GALLERY,
+            "manager_gallery_no_results",
+        );
+        push(base, &none, MANAGER_TAB_GALLERY, "manager_gallery_loading");
+        push(
+            base,
+            &scrolled,
+            MANAGER_TAB_GALLERY,
+            "manager_gallery_scrolled",
+        );
+        push(
+            base,
+            &none,
+            MANAGER_TAB_APPEARANCE,
+            "manager_tab_appearance",
+        );
+        push(base, &none, MANAGER_TAB_PACKAGES, "manager_tab_packages");
         for (widget_idx, name) in [
             "manager_widget0_detail",
             "manager_widget1_detail",
@@ -4360,9 +4542,9 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
         .into_iter()
         .enumerate()
         {
-            push(base, &none, 2 + widget_idx, name);
+            push(base, &none, MANAGER_FIRST_WIDGET_TAB + widget_idx, name);
         }
-        push(&empty, &none, 0, "manager_empty");
+        push(&empty, &none, MANAGER_TAB_GALLERY, "manager_empty");
         for (input, overlay, tab, name) in &states {
             push(input, overlay, *tab, name);
         }
@@ -4388,7 +4570,12 @@ fn high_contrast_preview_shots(
             hc.high_contrast_palette = Some(palette);
             hc
         };
-        for (tab, suffix) in [(0, ""), (1, "_packages"), (2, "_widget")] {
+        for (tab, suffix) in [
+            (MANAGER_TAB_GALLERY, "_gallery"),
+            (MANAGER_TAB_APPEARANCE, ""),
+            (MANAGER_TAB_PACKAGES, "_packages"),
+            (MANAGER_FIRST_WIDGET_TAB, "_widget"),
+        ] {
             shots.push((
                 with_hc(base),
                 none.clone(),
@@ -4431,17 +4618,48 @@ fn focus_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) ->
             themed
         };
         let mut cases = vec![
-            (base, ManagerPreviewFocus::Sidebar(1), 0, "sidebar"),
-            (base, ManagerPreviewFocus::Sidebar(2), 2, "sidebar_selected"),
-            (base, ManagerPreviewFocus::FirstToggle, 0, "toggle"),
-            (base, ManagerPreviewFocus::FirstButton, 1, "button"),
-            (base, ManagerPreviewFocus::Segment(1), 2, "segment"),
+            (
+                base,
+                ManagerPreviewFocus::Sidebar(MANAGER_TAB_PACKAGES),
+                MANAGER_TAB_APPEARANCE,
+                "sidebar",
+            ),
+            (
+                base,
+                ManagerPreviewFocus::Sidebar(MANAGER_FIRST_WIDGET_TAB),
+                MANAGER_FIRST_WIDGET_TAB,
+                "sidebar_selected",
+            ),
+            (
+                base,
+                ManagerPreviewFocus::GalleryThumbnail(1),
+                MANAGER_TAB_GALLERY,
+                "gallery_thumbnail",
+            ),
+            (
+                base,
+                ManagerPreviewFocus::FirstToggle,
+                MANAGER_TAB_APPEARANCE,
+                "toggle",
+            ),
+            (
+                base,
+                ManagerPreviewFocus::FirstButton,
+                MANAGER_TAB_PACKAGES,
+                "button",
+            ),
+            (
+                base,
+                ManagerPreviewFocus::Segment(1),
+                MANAGER_FIRST_WIDGET_TAB,
+                "segment",
+            ),
         ];
         if consent.pending_consent.is_some() {
             cases.push((
                 &consent,
                 ManagerPreviewFocus::ConsentCancel,
-                1,
+                MANAGER_TAB_PACKAGES,
                 "consent_cancel",
             ));
         }
@@ -4537,27 +4755,10 @@ fn run_layout_audit(
     let gpu = SharedGpuDevice::new().or_else(|_| SharedGpuDevice::new_warp())?;
     let mut offscreen = OffscreenRenderer::new(&gpu);
     let wasm_host = new_wasm_host(opts, None)?;
-    let mut hub = TelemetryHub::new(WindowsTelemetryProvider::new());
-    for ch in [
-        TelemetryChannel::CpuUtility,
-        TelemetryChannel::MemorySummary,
-        TelemetryChannel::NetworkThroughput,
-        TelemetryChannel::BatteryStatus,
-        TelemetryChannel::WirelessDevices,
-        TelemetryChannel::DiskSpace,
-        TelemetryChannel::AudioVolume,
-        TelemetryChannel::SystemUptime,
-        TelemetryChannel::GpuEngine,
-        TelemetryChannel::MediaNowPlaying,
-    ] {
-        hub.subscribe(ch);
-    }
-    for ch in PERFORMANCE_CHANNELS {
-        hub.subscribe(ch);
-    }
-    let now_ms = current_unix_ms();
-    let live_batch = hub.tick(now_ms).clone();
-    let preview_performance = collect_preview_performance(&mut hub, now_ms);
+    // 固定的時間與示意資料（不取樣本機）：每次稽核的內容與結果都相同
+    let now_ms = thumbnails::DEMO_NOW_MS;
+    let live_batch = thumbnails::demo_telemetry_batch(now_ms);
+    let preview_performance = thumbnails::demo_performance_batch();
     // 稽核使用套件預設設定，不讀取使用者的個人設定檔
     let configs_dir = env::temp_dir().join("deskkit-audit-no-configs");
     if let Some(dir) = png_dir {
@@ -4567,7 +4768,14 @@ fn run_layout_audit(
     let (mut cases, mut broken, mut truncated, mut squeezed) = (0usize, 0usize, 0usize, 0usize);
     for pkg in registry.all() {
         let (mut sandbox, base_config) = load_package_sandbox(&wasm_host, pkg, &configs_dir)?;
-        feed_preview_samples(&mut sandbox, pkg, &live_batch, &preview_performance, now_ms);
+        feed_preview_samples(
+            &mut sandbox,
+            pkg,
+            &live_batch,
+            &preview_performance,
+            now_ms,
+            false,
+        );
         // 預設樣式 + 每個版面相關選項
         let mut styles: Vec<(String, BTreeMap<String, String>)> =
             vec![("預設".to_string(), base_config.clone())];
@@ -4590,7 +4798,14 @@ fn run_layout_audit(
         }
         for (style_name, style_config) in &styles {
             let _ = sandbox.on_config_changed(&serialize_config_kv(style_config));
-            feed_preview_samples(&mut sandbox, pkg, &live_batch, &preview_performance, now_ms);
+            feed_preview_samples(
+                &mut sandbox,
+                pkg,
+                &live_batch,
+                &preview_performance,
+                now_ms,
+                false,
+            );
             for size in &pkg.manifest.widget.sizes {
                 let (w_dip, h_dip) = size.dip_dimensions();
                 let (cols, rows) = size.grid_span();
@@ -4686,6 +4901,7 @@ fn feed_preview_samples(
     live_batch: &MaskedTelemetryBatch,
     preview_performance: &deskkit_common::PerformanceBatch,
     now_ms: u64,
+    live_devices: bool,
 ) {
     let mut sample_batch = live_batch.clone();
     if (pkg.id() == "com.deskkit.battery" || pkg.id() == "com.deskkit.device-battery")
@@ -4719,7 +4935,12 @@ fn feed_preview_samples(
         ]);
     }
     if pkg.manifest.has_telemetry_permission("audio.volume") {
-        let live_devs = enumerate_audio_output_devices();
+        // 稽核與縮圖使用固定的裝置清單（結果可重現）；預覽圖優先使用本機實際裝置
+        let live_devs = if live_devices {
+            enumerate_audio_output_devices()
+        } else {
+            Vec::new()
+        };
         let state_str = if live_devs.len() >= 2 {
             serialize_audio_devices_state(&live_devs)
         } else {
