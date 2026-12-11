@@ -27,8 +27,22 @@ $running = @(Get-Process -Name "deskkit-app", "deskkit-login" -ErrorAction Silen
         $_.Path -and ([IO.Path]::GetFullPath($_.Path)).StartsWith($installFull, [StringComparison]::OrdinalIgnoreCase)
     })
 if ($running.Count -gt 0) {
-    $running | Stop-Process -Force
-    $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+    # 先請它正常結束（寫入小工具資料、版面與設定），最多等 5 秒；舊版不認得這個要求或逾時才強制結束。
+    # 別處另有一份 DeskKit 在執行時不送要求（單一實例的要求會送到那一份），直接走強制結束。
+    $others = @(Get-Process -Name "deskkit-app" -ErrorAction SilentlyContinue | Where-Object {
+            $_.Path -and -not ([IO.Path]::GetFullPath($_.Path)).StartsWith($installFull, [StringComparison]::OrdinalIgnoreCase)
+        })
+    $hasApp = @($running | Where-Object { $_.ProcessName -eq "deskkit-app" }).Count -gt 0
+    $quitExe = Join-Path $installFull "deskkit-app.exe"
+    if ($hasApp -and $others.Count -eq 0 -and (Test-Path $quitExe)) {
+        try { & $quitExe --quit | Out-Host } catch { Write-Warning "無法請 DeskKit 正常結束：$($_.Exception.Message)" }
+        $running | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+    }
+    $left = @($running | Where-Object { -not $_.HasExited })
+    if ($left.Count -gt 0) {
+        $left | Stop-Process -Force
+        $left | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+    }
 }
 
 # 開始功能表捷徑，以及舊版用來自動啟動的「啟動」資料夾捷徑

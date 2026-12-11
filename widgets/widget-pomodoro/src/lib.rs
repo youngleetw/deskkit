@@ -1,11 +1,21 @@
 //! 官方內建小工具：專注番茄鐘 / 倒數計時器（對照 `MiniDock` 專注模式與計時器工具；對應 `BW-09`）。
 //!
 //! 零系統遙測權限需求；待機/暫停狀態下 `on_wakeup` 永遠回傳 `false`（0% 重繪負擔），
-//! 僅在計時運行中每秒遞減並重繪進度。
+//! 僅在計時運行中每秒重算剩餘時間並重繪進度。
+//!
+//! 計時以「結束時間點」為準，連同階段與完成數存在宿主的隔離 KV（[`STATE_KV_KEY`]）：
+//! 程式重新啟動或實例重建後從 KV 還原並繼續倒數；期間已過了結束時間點，就照常進入下一階段。
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
-use deskkit_sdk::{FrameContext, SemanticColor, UiNode, Widget, WidgetSize};
+use deskkit_sdk::{
+    ConfigMemory, FrameContext, SemanticColor, UiNode, Widget, WidgetSize, host_kv_get, host_kv_set,
+};
+
+/// 計時狀態在隔離 KV 中的鍵名。
+pub const STATE_KV_KEY: &str = "pomodoro_state";
+/// 可被卡片動作改變的設定鍵：只在設定值與上次收到的不同時才套用。
+const ACTION_MIRRORED_KEYS: &[&str] = &["phase"];
 
 /// 番茄鐘階段模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +52,23 @@ impl PomodoroPhase {
             Self::LongBreak => Self::Focus,
         }
     }
+
+    const fn code(self) -> u8 {
+        match self {
+            Self::Focus => 0,
+            Self::ShortBreak => 1,
+            Self::LongBreak => 2,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Focus),
+            1 => Some(Self::ShortBreak),
+            2 => Some(Self::LongBreak),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,9 +85,11 @@ pub struct PomodoroWidget {
     work_minutes: u32,
     remaining_secs: u32,
     running: bool,
-    last_tick_ms: Option<u64>,
+    /// 計時中的結束時間點（UNIX ms）；剛按下開始、尚未收到第一次喚醒時為 `None`
+    end_ms: Option<u64>,
     completed_sessions: u32,
     style: PomodoroStyle,
+    config_memory: ConfigMemory,
 }
 
 impl Default for PomodoroWidget {
@@ -70,9 +99,10 @@ impl Default for PomodoroWidget {
             work_minutes: 25,
             remaining_secs: PomodoroPhase::Focus.duration_secs(),
             running: false,
-            last_tick_ms: None,
+            end_ms: None,
             completed_sessions: 0,
             style: PomodoroStyle::RingFocus,
+            config_memory: ConfigMemory::default(),
         }
     }
 }
@@ -185,7 +215,13 @@ impl PomodoroWidget {
         }
     }
 
-    fn apply_config(&mut self, config: &str) {
+    /// 套用設定。`phase` 只在設定值與上一次收到的不同時才套用（見 [`ConfigMemory`]）：
+    /// 宿主每次推送的都是完整設定，內容沒變的 `phase` 不能把卡片上切換過、正在計時的階段改回去。
+    fn apply_config(&mut self, config: &str) -> bool {
+        let config = self
+            .config_memory
+            .changed_only(config, ACTION_MIRRORED_KEYS);
+        let mut state_changed = false;
         for line in config.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 let val = v.trim();
@@ -200,7 +236,8 @@ impl PomodoroWidget {
                             self.phase = target;
                             self.running = false;
                             self.remaining_secs = self.current_phase_duration_secs();
-                            self.last_tick_ms = None;
+                            self.end_ms = None;
+                            state_changed = true;
                         }
                     }
                     "work_minutes" => {
@@ -210,6 +247,7 @@ impl PomodoroWidget {
                                 self.work_minutes = clamped;
                                 if self.phase == PomodoroPhase::Focus && !self.running {
                                     self.remaining_secs = self.current_phase_duration_secs();
+                                    state_changed = true;
                                 }
                             }
                         }
@@ -225,6 +263,65 @@ impl PomodoroWidget {
                 }
             }
         }
+        state_changed
+    }
+
+    /// 計時狀態的 KV 表示：`v1;階段;是否計時;剩餘秒數;結束時間點 ms（無則 0）;完成數`。
+    #[must_use]
+    pub fn persisted_state(&self) -> String {
+        format!(
+            "v1;{};{};{};{};{}",
+            self.phase.code(),
+            u8::from(self.running),
+            self.remaining_secs,
+            self.end_ms.unwrap_or(0),
+            self.completed_sessions
+        )
+    }
+
+    /// 從 KV 還原計時狀態；格式不符時回傳 `false` 並維持原狀。
+    pub fn restore_state(&mut self, raw: &str) -> bool {
+        let mut parts = raw.trim().split(';');
+        if parts.next() != Some("v1") {
+            return false;
+        }
+        let mut next_u64 = || parts.next().and_then(|p| p.trim().parse::<u64>().ok());
+        let (Some(phase), Some(running), Some(remaining), Some(end_ms), Some(completed)) =
+            (next_u64(), next_u64(), next_u64(), next_u64(), next_u64())
+        else {
+            return false;
+        };
+        let Some(phase) = u8::try_from(phase).ok().and_then(PomodoroPhase::from_code) else {
+            return false;
+        };
+        self.phase = phase;
+        let total = self.current_phase_duration_secs();
+        self.remaining_secs = u32::try_from(remaining).unwrap_or(total).min(total);
+        self.running = running == 1;
+        self.end_ms = (self.running && end_ms > 0).then_some(end_ms);
+        self.completed_sessions = u32::try_from(completed).unwrap_or(0);
+        true
+    }
+
+    fn persist(&self) {
+        let _ = host_kv_set(STATE_KV_KEY, &self.persisted_state());
+    }
+
+    /// 目前階段結束：專注結束累計一顆番茄並進入休息，休息結束回到專注；停止計時。
+    fn finish_phase(&mut self) {
+        if self.phase == PomodoroPhase::Focus {
+            self.completed_sessions = self.completed_sessions.saturating_add(1);
+            self.phase = if self.completed_sessions % 4 == 0 {
+                PomodoroPhase::LongBreak
+            } else {
+                PomodoroPhase::ShortBreak
+            };
+        } else {
+            self.phase = PomodoroPhase::Focus;
+        }
+        self.remaining_secs = self.current_phase_duration_secs();
+        self.running = false;
+        self.end_ms = None;
     }
 }
 
@@ -235,48 +332,41 @@ impl Widget for PomodoroWidget {
 
     fn on_init(&mut self, config: &str) -> Result<(), String> {
         self.apply_config(config);
+        // 上次執行留下的計時狀態優先於設定裡的起始階段（重新啟動或實例重建後繼續倒數）
+        if let Some(raw) = host_kv_get(STATE_KV_KEY) {
+            let _ = self.restore_state(&raw);
+        }
         Ok(())
     }
 
     fn on_config_changed(&mut self, config: &str) -> Result<(), String> {
-        self.apply_config(config);
+        if self.apply_config(config) {
+            self.persist();
+        }
         Ok(())
     }
 
     fn on_wakeup(&mut self, timestamp_ms: u64) -> bool {
         if !self.running {
-            self.last_tick_ms = Some(timestamp_ms);
             return false;
         }
-
-        let Some(prev_ms) = self.last_tick_ms else {
-            self.last_tick_ms = Some(timestamp_ms);
+        let Some(end_ms) = self.end_ms else {
+            // 剛按下開始：以這次喚醒的時間定出結束時間點
+            self.end_ms = Some(timestamp_ms + u64::from(self.remaining_secs) * 1_000);
+            self.persist();
             return false;
         };
-
-        let elapsed_secs = u32::try_from(timestamp_ms.saturating_sub(prev_ms) / 1_000).unwrap_or(0);
-        if elapsed_secs == 0 {
-            return false;
-        }
-        self.last_tick_ms = Some(prev_ms + u64::from(elapsed_secs) * 1_000);
-
-        if elapsed_secs >= self.remaining_secs {
-            if self.phase == PomodoroPhase::Focus {
-                self.completed_sessions = self.completed_sessions.saturating_add(1);
-                self.phase = if self.completed_sessions % 4 == 0 {
-                    PomodoroPhase::LongBreak
-                } else {
-                    PomodoroPhase::ShortBreak
-                };
-            } else {
-                self.phase = PomodoroPhase::Focus;
-            }
-            self.remaining_secs = self.current_phase_duration_secs();
-            self.running = false;
+        if timestamp_ms >= end_ms {
+            self.finish_phase();
+            self.persist();
             return true;
         }
-
-        self.remaining_secs = self.remaining_secs.saturating_sub(elapsed_secs);
+        let left = u32::try_from((end_ms - timestamp_ms).div_ceil(1_000)).unwrap_or(u32::MAX);
+        let left = left.min(self.current_phase_duration_secs());
+        if left == self.remaining_secs {
+            return false;
+        }
+        self.remaining_secs = left;
         true
     }
 
@@ -284,27 +374,24 @@ impl Widget for PomodoroWidget {
         match action_id {
             "start_pause" => {
                 self.running = !self.running;
-                if self.running {
-                    // 清除舊時間基準，避免暫停期間累積的牆鐘時間一次被扣掉
-                    self.last_tick_ms = None;
-                }
-                true
+                // 開始：結束時間點由下一次喚醒決定；暫停：保留剩餘秒數
+                self.end_ms = None;
             }
             "reset" => {
                 self.running = false;
                 self.remaining_secs = self.current_phase_duration_secs();
-                self.last_tick_ms = None;
-                true
+                self.end_ms = None;
             }
             "switch_phase" => {
                 self.running = false;
                 self.phase = self.phase.next();
                 self.remaining_secs = self.current_phase_duration_secs();
-                self.last_tick_ms = None;
-                true
+                self.end_ms = None;
             }
-            _ => false,
+            _ => return false,
         }
+        self.persist();
+        true
     }
 
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
@@ -644,6 +731,92 @@ mod tests {
                     deskkit_sdk::FlatNodeKind::RingGauge { ratio, .. } if ratio.abs() < f32::EPSILON
                 ))
         );
+    }
+
+    const SAVED_CONFIG: &str = "phase = work\nwork_minutes = 25\ndisplay_style = ring_focus";
+
+    #[test]
+    fn unchanged_config_does_not_reset_a_running_short_break() {
+        let mut p = PomodoroWidget::default();
+        assert!(p.on_init(SAVED_CONFIG).is_ok());
+        assert!(p.on_action("start_pause"));
+        assert!(!p.on_wakeup(0));
+        // 專注結束自動進入短休息，接著開始短休息
+        assert!(p.on_wakeup(25 * 60 * 1_000));
+        assert_eq!(p.phase, PomodoroPhase::ShortBreak);
+        assert!(p.on_action("start_pause"));
+        assert!(!p.on_wakeup(1_600_000));
+        assert!(p.on_wakeup(1_610_000));
+        assert_eq!(p.remaining_secs(), 5 * 60 - 10);
+
+        // 宿主推送內容不變的完整設定（背景同步、改了別的設定）：仍在短休息計時
+        assert!(p.on_config_changed(SAVED_CONFIG).is_ok());
+        assert_eq!(p.phase, PomodoroPhase::ShortBreak);
+        assert!(p.is_running());
+        assert!(p.on_wakeup(1_611_000));
+        assert_eq!(p.remaining_secs(), 5 * 60 - 11);
+
+        // 只改別的鍵：同樣不影響
+        assert!(
+            p.on_config_changed("phase = work\nwork_minutes = 30\ndisplay_style = dashboard")
+                .is_ok()
+        );
+        assert!(p.is_running());
+        assert_eq!(p.phase, PomodoroPhase::ShortBreak);
+
+        // 使用者真的在管理中心改了階段：套用並停止計時
+        assert!(
+            p.on_config_changed("phase = long_break\nwork_minutes = 30")
+                .is_ok()
+        );
+        assert_eq!(p.phase, PomodoroPhase::LongBreak);
+        assert!(!p.is_running());
+        assert_eq!(p.remaining_secs(), 15 * 60);
+    }
+
+    #[test]
+    fn timer_state_survives_a_restart_through_kv() {
+        let mut p = PomodoroWidget::default();
+        assert!(p.on_init(SAVED_CONFIG).is_ok());
+        assert!(p.on_action("switch_phase"));
+        assert!(p.on_action("start_pause"));
+        assert!(!p.on_wakeup(1_000_000));
+        assert!(p.on_wakeup(1_060_000));
+        let saved = p.persisted_state();
+        assert_eq!(saved, "v1;1;1;240;1300000;0");
+
+        // 重新啟動：設定仍是「專注」，但 KV 的計時狀態優先，從結束時間點繼續倒數
+        let mut restored = PomodoroWidget::default();
+        assert!(restored.on_init(SAVED_CONFIG).is_ok());
+        assert!(restored.restore_state(&saved));
+        assert_eq!(restored.phase, PomodoroPhase::ShortBreak);
+        assert!(restored.is_running());
+        assert!(restored.on_wakeup(1_200_000));
+        assert_eq!(restored.remaining_secs(), 100);
+        // 之後收到同樣的設定也不會被改回專注
+        assert!(restored.on_config_changed(SAVED_CONFIG).is_ok());
+        assert!(restored.is_running());
+
+        // 關機期間已過結束時間點：照常進入下一階段並停止
+        let mut late = PomodoroWidget::default();
+        assert!(late.restore_state(&saved));
+        assert!(late.on_wakeup(9_000_000));
+        assert_eq!(late.phase, PomodoroPhase::Focus);
+        assert!(!late.is_running());
+
+        // 暫停中的狀態保留剩餘秒數
+        assert!(restored.on_action("start_pause"));
+        let paused = restored.persisted_state();
+        let mut again = PomodoroWidget::default();
+        assert!(again.restore_state(&paused));
+        assert!(!again.is_running());
+        assert_eq!(again.remaining_secs(), 100);
+
+        // 壞資料不影響
+        let mut bad = PomodoroWidget::default();
+        assert!(!bad.restore_state("v1;9;1;1;1;1"));
+        assert!(!bad.restore_state("garbage"));
+        assert_eq!(bad.phase, PomodoroPhase::Focus);
     }
 
     #[test]

@@ -89,15 +89,27 @@ try {
     $running = @(Get-Process -Name "deskkit-app", "deskkit-login" -ErrorAction SilentlyContinue | Where-Object {
             $_.Path -and ([IO.Path]::GetFullPath($_.Path)).StartsWith($installFull, [StringComparison]::OrdinalIgnoreCase)
         })
-    if ($running.Count -gt 0) {
-        Write-Step "關閉執行中的 DeskKit"
-        $running | Stop-Process -Force
-        $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
-    }
     # DeskKit 只允許一個常駐實例：別處的另一份仍在執行時，新安裝的這份啟動後只會請它開啟管理中心
     $others = @(Get-Process -Name "deskkit-app" -ErrorAction SilentlyContinue | Where-Object {
             $_.Path -and -not ([IO.Path]::GetFullPath($_.Path)).StartsWith($installFull, [StringComparison]::OrdinalIgnoreCase)
         })
+    if ($running.Count -gt 0) {
+        Write-Step "關閉執行中的 DeskKit"
+        # 先請它正常結束（寫入小工具資料、版面與設定），最多等 5 秒；舊版不認得這個要求或逾時才強制結束。
+        # 別處另有一份在執行時不送要求（單一實例的要求會送到那一份），直接走強制結束。
+        $hasApp = @($running | Where-Object { $_.ProcessName -eq "deskkit-app" }).Count -gt 0
+        $quitExe = Join-Path $source "deskkit-app.exe"
+        if ($hasApp -and $others.Count -eq 0 -and (Test-Path $quitExe)) {
+            try { & $quitExe --quit | Out-Host } catch { Write-Warning "無法請 DeskKit 正常結束：$($_.Exception.Message)" }
+            $running | Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+        }
+        $left = @($running | Where-Object { -not $_.HasExited })
+        if ($left.Count -gt 0) {
+            Write-Warning "DeskKit 未在時限內結束，改為強制結束（最近幾秒的小工具資料可能未寫入）。"
+            $left | Stop-Process -Force
+            $left | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+        }
+    }
     foreach ($other in $others) {
         Write-Warning "另一份 DeskKit 正在執行（$($other.Path)）。請先從它的系統匣圖示結束，新安裝的這份才會接手。"
     }

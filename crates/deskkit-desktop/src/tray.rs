@@ -101,8 +101,59 @@ pub enum TrayCommand {
     PowerStatusChanged,
     /// 偵測到 USB / 藍牙裝置插拔變動（`WM_DEVICECHANGE`），供無線週邊電量即時刷新
     DevicesChanged,
-    /// 結束 DeskKit
+    /// Windows 詢問是否可以登出／關機（`WM_QUERYENDSESSION`）：立即寫入所有資料，但繼續執行
+    /// （使用者或其他程式可能取消登出）
+    SessionEnding,
+    /// 結束 DeskKit（系統匣「結束」、`deskkit-app --quit` 的正常結束訊息，或 `WM_ENDSESSION` 確定登出／關機）
     Quit,
+}
+
+/// 與結束相關的視窗訊息分類（純邏輯，便於測試）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitSignal {
+    /// `WM_QUERYENDSESSION`：先寫入資料，回覆「可以結束」
+    SessionEnding,
+    /// `WM_ENDSESSION` 且 `wParam` 為真：工作階段確定結束
+    SessionEnded,
+    /// `WM_ENDSESSION` 且 `wParam` 為假：登出被取消，繼續執行
+    SessionEndCanceled,
+    /// 註冊訊息 [`crate::single_instance::QUIT_MESSAGE_NAME`]：正常結束
+    QuitRequested,
+}
+
+const WM_QUERYENDSESSION_ID: u32 = 0x0011;
+const WM_ENDSESSION_ID: u32 = 0x0016;
+
+/// 把視窗訊息分類為結束相關訊號（不是則回傳 `None`）。`quit_msg` 為 0 表示註冊訊息不可用。
+#[must_use]
+pub const fn classify_exit_message(msg: u32, wparam: usize, quit_msg: u32) -> Option<ExitSignal> {
+    if msg == WM_QUERYENDSESSION_ID {
+        return Some(ExitSignal::SessionEnding);
+    }
+    if msg == WM_ENDSESSION_ID {
+        return Some(if wparam != 0 {
+            ExitSignal::SessionEnded
+        } else {
+            ExitSignal::SessionEndCanceled
+        });
+    }
+    if quit_msg != 0 && msg == quit_msg {
+        return Some(ExitSignal::QuitRequested);
+    }
+    None
+}
+
+/// 結束訊號要排入的指令與視窗程序的回傳值。
+///
+/// `WM_QUERYENDSESSION` 回傳 `TRUE`（同意結束）；寫入由主迴圈在下一次取訊息之前完成——
+/// `WM_ENDSESSION` 是傳送訊息，只會在主迴圈下一次取訊息時才分派，因此資料一定先寫完。
+#[must_use]
+pub const fn exit_signal_response(signal: ExitSignal) -> (Option<TrayCommand>, isize) {
+    match signal {
+        ExitSignal::SessionEnding => (Some(TrayCommand::SessionEnding), 1),
+        ExitSignal::SessionEnded | ExitSignal::QuitRequested => (Some(TrayCommand::Quit), 0),
+        ExitSignal::SessionEndCanceled => (None, 0),
+    }
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -110,6 +161,8 @@ struct TrayState {
     taskbar_created_msg: u32,
     /// 第二個實例要求「開啟管理中心」的註冊訊息（`R-07`）
     activate_msg: u32,
+    /// `deskkit-app --quit` 要求正常結束的註冊訊息
+    quit_msg: u32,
     hidden_all: bool,
     peeking: bool,
     locked: bool,
@@ -161,6 +214,7 @@ impl SystemTrayHost {
             let state = Box::new(TrayState {
                 taskbar_created_msg,
                 activate_msg,
+                quit_msg: crate::single_instance::quit_message_id(),
                 hidden_all: false,
                 peeking: false,
                 locked: initial_locked,
@@ -259,6 +313,20 @@ impl SystemTrayHost {
                 return Vec::new();
             }
             (*self.state_ptr).queue.borrow_mut().drain(..).collect()
+        }
+    }
+
+    /// 佇列中是否有等待處理的結束或登出指令（管理中心開啟時據此提早關閉，讓主迴圈寫入資料並結束）。
+    #[must_use]
+    pub fn has_pending_exit(&self) -> bool {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
+        unsafe {
+            !self.state_ptr.is_null()
+                && (*self.state_ptr)
+                    .queue
+                    .borrow()
+                    .iter()
+                    .any(|c| matches!(c, TrayCommand::Quit | TrayCommand::SessionEnding))
         }
     }
 
@@ -603,6 +671,13 @@ unsafe extern "system" fn tray_wnd_proc(
         let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayState;
         if !state_ptr.is_null() {
             let state = &*state_ptr;
+            if let Some(signal) = classify_exit_message(msg, wparam.0, state.quit_msg) {
+                let (command, result) = exit_signal_response(signal);
+                if let Some(command) = command {
+                    state.queue.borrow_mut().push_back(command);
+                }
+                return LRESULT(result);
+            }
             if msg == WM_HOTKEY {
                 if wparam.0 == usize::try_from(HOTKEY_TOGGLE_HIDE_ID).unwrap_or(0) {
                     state
@@ -724,5 +799,50 @@ mod tests {
         // SAFETY: w! 產生指向靜態、以 NUL 結尾 UTF-16 字串的指標。
         let registered = unsafe { TRAY_WINDOW_CLASS.to_string() }.expect("utf16");
         assert_eq!(registered, TRAY_WINDOW_CLASS_NAME);
+    }
+
+    #[test]
+    fn exit_messages_save_first_and_quit_only_when_the_session_really_ends() {
+        use windows::Win32::UI::WindowsAndMessaging::{WM_ENDSESSION, WM_QUERYENDSESSION};
+        assert_eq!(WM_QUERYENDSESSION, WM_QUERYENDSESSION_ID);
+        assert_eq!(WM_ENDSESSION, WM_ENDSESSION_ID);
+        let quit = 0xC123;
+        // 登出／關機詢問：寫入資料、同意結束（回傳 TRUE），但先不結束
+        let query = classify_exit_message(WM_QUERYENDSESSION, 0, quit);
+        assert_eq!(query, Some(ExitSignal::SessionEnding));
+        assert_eq!(
+            exit_signal_response(ExitSignal::SessionEnding),
+            (Some(TrayCommand::SessionEnding), 1)
+        );
+        // 確定結束：排入「結束」
+        assert_eq!(
+            classify_exit_message(WM_ENDSESSION, 1, quit),
+            Some(ExitSignal::SessionEnded)
+        );
+        assert_eq!(
+            exit_signal_response(ExitSignal::SessionEnded),
+            (Some(TrayCommand::Quit), 0)
+        );
+        // 取消登出：繼續執行
+        assert_eq!(
+            classify_exit_message(WM_ENDSESSION, 0, quit),
+            Some(ExitSignal::SessionEndCanceled)
+        );
+        assert_eq!(
+            exit_signal_response(ExitSignal::SessionEndCanceled),
+            (None, 0)
+        );
+        // --quit 的註冊訊息
+        assert_eq!(
+            classify_exit_message(quit, 0, quit),
+            Some(ExitSignal::QuitRequested)
+        );
+        assert_eq!(
+            exit_signal_response(ExitSignal::QuitRequested),
+            (Some(TrayCommand::Quit), 0)
+        );
+        // 註冊失敗（0）時不把一般訊息誤判成結束
+        assert_eq!(classify_exit_message(0, 0, 0), None);
+        assert_eq!(classify_exit_message(WM_HOTKEY, 0, quit), None);
     }
 }

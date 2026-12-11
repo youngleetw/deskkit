@@ -64,6 +64,8 @@ serde_json = "1.0"
 semver = { version = "1.0", features = ["serde"] }
 toml = "0.8"
 sha2 = "0.10"
+# 外部連結與 http-fetch 目標的 WHATWG URL 解析（宿主端；小工具不依賴）
+url = "2.5"
 
 # Error handling & Logging
 thiserror = "2.0"

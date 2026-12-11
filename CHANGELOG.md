@@ -40,6 +40,12 @@
 - 一次點擊（一次 `on-action`）每個小工具最多開啟 1 個外部連結、寫入 1 次剪貼簿（會寫剪貼簿的宿主動作，例如複製電量報告，
   算在同一個額度）；多出的請求丟棄並記錄。
 - 宿主動作 URI 與剪貼簿內容的長度上限為 16 KiB（`deskkit_runtime::MAX_HOST_ACTION_BYTES`），超過的請求拒絕並記錄。
+- Manifest `[permissions]` 新增 `open_uri_domains = ["example.com", "*.example.com"]`：宣告後外部連結只能開到這些網域
+  （完全相同，或 `*.` 的子網域，不含網域本身）。網址改以 WHATWG URL 解析器（`url` crate）解析：拒絕帳密（`user@`）、
+  IP 位址、反斜線、空白與控制字元；主機名稱轉小寫、去掉結尾的點、國際化網域轉為 `xn--`；實際開啟的是正規化後的網址。
+  沒有宣告網域時，同意面板顯示「可開啟任何網站」並標為「較高風險」，每個網域另列一項。
+- `http-fetch` 在此版本不會連網：一律回報「此版本尚未開放連網」，也不再先扣配額。同意面板與 `wgt` 說明的連網權限
+  改為註明「此版本尚未開放連網，這項權限目前不會生效」。
 
 ### 新增
 
@@ -80,7 +86,19 @@
   選取項目除了顏色另有外框或粗體。
 - 載入失敗的小工具在名稱下方以白話說明原因（未經本機編譯、版本不相容、檔案損毀）。
 - `--render-preview` 另外輸出淺色的歡迎、空狀態、載入失敗畫面，以及復原列、安裝中、自動啟動被 Windows 停用，
-  和高對比（黑、白）的管理中心截圖。
+  和高對比（黑、白）的管理中心截圖。高對比另輸出同意面板、歡迎、載入失敗、復原、安裝中、自動啟動被停用、
+  卡片切換過設定與按下狀態（`manager_high_contrast_{black,white}_<狀態>.png`）。
+- `deskkit-app --quit`：請正在執行的 DeskKit 正常結束（儲存版面、設定與小工具資料，完成待刪除的套件）並等它結束；
+  成功結束代碼 0，沒有在執行時代碼 0 並說明，逾時代碼 1。`install.ps1`、`uninstall.ps1` 先用它請舊版結束，
+  最多等 5 秒，仍未結束才強制終止並顯示警告。
+- 系統登出／關機（`WM_QUERYENDSESSION`／`WM_ENDSESSION`）時先儲存版面、設定與小工具 KV；系統匣「結束」、`--quit`
+  與關機走同一段結束流程，管理中心開著時也會先關閉再儲存。
+- SDK：`deskkit_sdk::ConfigMemory`，記住上一次收到的設定值，只回傳真的改變的鍵；用於卡片上可切換、又鏡射成設定的值。
+- 熔斷器另計 1 小時內的故障次數：1 小時內 10 次故障即暫停至少 30 分鐘（短時間內的規則不變）。1 小時內故障 3 次以上的
+  小工具在管理中心標示「不穩定：1 小時內故障 N 次」。
+- 載入失敗的小工具另有「重新安裝…」與「移除」按鈕。
+- 管理中心在卡片上切換過的設定（例如番茄鐘階段、AI 用量的服務）旁註明「已在卡片上切換過」，在管理中心改這個設定後消失。
+- 番茄鐘的計時狀態（階段、剩餘時間、是否計時中）存進小工具 KV，重新啟動 DeskKit 後接續。
 
 ### 修正
 
@@ -111,6 +129,17 @@
 - GPU 裝置遺失後重建失敗時改為退避重試並記錄，不再直接結束；系統匣建立失敗或圖示加入失敗會定期重試
   （Explorer 重新啟動時也會補回圖示），期間仍會處理「啟動時開啟管理中心」。
 - 官方小工具的設定與動作說明統一用「你」與口語用詞。
+- 宿主重送內容不變的設定時，卡片上切換過的值（番茄鐘階段、AI 用量的服務、時鐘的秒數與 24 小時制、各小工具的樣式等）
+  不再被設定值蓋回：官方小工具只在設定值與上一次收到的不同時才套用。以前短休息計時中改其他設定，會被重設回專注。
+- 小工具 KV 寫入前先 `sync_all`，並把上一版保留為 `kv.json.bak`；`kv.json` 損毀時改用備份並記錄警告，損毀的檔案另存為
+  `kv.json.corrupt-<時間>`，不再直接清空。管理中心開著時也會照常定時寫入。
+- 管理中心的按鈕改為放開滑鼠時才觸發，而且要在按下的同一個控制項上放開；按住時顯示按下狀態，拖出去再放開不會觸發。
+  視窗移到不同縮放比例的螢幕（`WM_DPICHANGED`）時依系統建議的位置與大小重建。
+- 同意面板的權限標題最多兩行、說明最多三行，列高依實際行數調整；原始識別字不再顯示；清單超出時底部提示還有幾項。
+- 自動啟動被 Windows 停用時，開關改顯示為關閉，說明以警示色顯示；點開關會開啟 Windows 啟動設定。
+- 小工具卡片的高對比配色改由系統高對比色推導（以前使用固定的黑白配色）。
+- 電池 2×2 的裝置列圖示由 40 改為 32 DIP，「Keychron K3 Pro」這類名稱不再被截斷（`--audit-layout` 截斷 0 處）。
+- 處理程序排行：清單加上名次（從 2 開始），標題的第一名與清單的關係更清楚。
 
 ### 變更
 
@@ -157,6 +186,14 @@
   `trust_artifact`、`SandboxedComponentWidget::take_host_actions`（改回傳 `QueuedHostAction`）、
   `deskkit_common::trust::{record_local_trust, TrustedArtifacts::insert, is_trusted}` 新增 Manifest 雜湊參數；
   `InstalledWidgetPackage` 新增 `manifest_sha256` 欄位。
+- 主程式只開啟正規化後的外部連結：網址的主機名稱大小寫、結尾的點與正規化結果不同的請求（例如 `https://EXAMPLE.com`）
+  會被拒絕，請送出正規化的網址。
+- 同意紀錄中 `open_uri` 的項目改為 `open_uri:any` 或 `open_uri:<網域>`，升級時會被視為新增權限再問一次。
+- 管理中心按鈕改為放開時觸發（以前按下即觸發）。
+- 自動啟動被 Windows 停用時，`AutostartView.enabled` 回報為 `false`。
+- API：`deskkit_render::RenderPacket` 新增 `high_contrast`、`ManagerWidgetEntry` 新增 `card_changed_settings`、
+  `ManagerPreviewOverlay` 新增 `pressed_install_button`、`ManagerHostEvent` 新增 `ExitPending`、`TrayCommand` 新增
+  `SessionEnding`；`deskkit_common::ManifestPermissionsSection` 新增 `open_uri_domains`；元件宿主不再保存 HTTP 配額。
 
 ## [0.1.0] - 2026-12-11
 

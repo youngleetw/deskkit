@@ -5,11 +5,13 @@
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
+pub mod config_memory;
 pub mod time;
 #[cfg(feature = "wasm-component")]
 #[doc(hidden)]
 pub mod wit_guest;
 
+pub use config_memory::ConfigMemory;
 pub use deskkit_common::{
     AlignMode, AudioSnapshot, BatterySnapshot, CARD_CORNER_RADIUS_DIP, ColorRgba, CpuSnapshot,
     DiskSnapshot, DiskVolumeSnapshot, FlatNodeKind, FlatUiNode, GRID_CELL_DIP, GRID_GAP_DIP,

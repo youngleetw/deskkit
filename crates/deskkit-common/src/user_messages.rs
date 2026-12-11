@@ -24,11 +24,10 @@ pub fn find_user_message(stderr: &str) -> Option<&str> {
 }
 
 /// 小工具的預編譯程式碼（`widget.cwasm`）未通過信任驗證時，管理中心「載入失敗」列下方的說明。
-pub const WIDGET_UNTRUSTED_ZH: &str = "為了安全沒有載入：這個小工具的程式檔不是在這台電腦上準備的，也不在 DeskKit 的官方清單中。請在「套件與診斷」重新安裝這個小工具。";
+pub const WIDGET_UNTRUSTED_ZH: &str = "為了安全沒有載入：這個小工具的程式檔不是在這台電腦上準備的，也不在 DeskKit 的官方清單中。請按「重新安裝…」選擇這個小工具的套件資料夾，或按「移除」。";
 
 /// 小工具檔案無法載入（損毀、不完整或不是 DeskKit 小工具）時，管理中心「載入失敗」列下方的說明。
-pub const WIDGET_DAMAGED_ZH: &str =
-    "小工具的檔案可能已損毀或不完整，無法載入。請重新安裝這個小工具；如果仍然失敗，請向作者回報。";
+pub const WIDGET_DAMAGED_ZH: &str = "小工具的檔案可能已損毀或不完整，無法載入。請按「重新安裝…」選擇這個小工具的套件資料夾；如果仍然失敗，請向作者回報。";
 
 fn io_kind_zh(kind: io::ErrorKind) -> &'static str {
     match kind {

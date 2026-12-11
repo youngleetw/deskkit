@@ -49,6 +49,10 @@ wgt build C:\work\hello-widget --install
   `label` 則是這一列的標題。
 - 只是在卡片上快速切換某個設定的動作（例如「切換顯示風格」），請加上 `mirrors_setting = "<config key>"`：
   管理中心的設定頁已經有同一個選項，就不會再重複顯示這顆按鈕；卡片上的按鈕照常運作。
+  宿主之後重送設定時這個鍵仍是舊值，請用 `deskkit_sdk::ConfigMemory` 只套用值真的改變的鍵，否則卡片上的切換會被蓋回
+  （見 [SDK 使用說明第 3 節](./SDK_GUIDE.md#3-設定)）。
+- 小工具只會開到固定網站時，請在 `[permissions]` 加上 `open_uri_domains = ["example.com"]`；沒有宣告時同意面板會把
+  「可開啟任何網站」標為較高風險。`network_http` 在此版本沒有作用（`http-fetch` 一律失敗）。
 
 ## 3. 改成你要的樣子
 

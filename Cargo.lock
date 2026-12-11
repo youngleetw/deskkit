@@ -425,6 +425,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tracing",
+ "url",
  "wasmtime",
  "wasmtime-wasi",
 ]

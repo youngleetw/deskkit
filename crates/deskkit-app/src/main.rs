@@ -17,7 +17,7 @@ mod logging;
 mod policy;
 mod removal;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Write};
@@ -61,9 +61,10 @@ use deskkit_desktop::{
     open_windows_startup_settings, pick_folder_dialog, pick_package_folder_dialog,
     primary_monitor_work_area, pump_pending_messages, query_autostart, query_desktop_icon_layout,
     query_fullscreen_pause_state, query_startup_approval, query_windows_build_number,
-    resolve_effective_theme, sample_process_health, save_layout_atomic, set_autostart,
-    show_error_dialog, show_note_input_dialog, show_widget_context_menu, wait_for_dwm_vsync,
-    wait_for_ui_event, write_clipboard_text,
+    request_running_instance_quit, resolve_effective_theme, sample_process_health,
+    save_layout_atomic, set_autostart, show_error_dialog, show_note_input_dialog,
+    show_widget_context_menu, wait_for_dwm_vsync, wait_for_instance_exit, wait_for_ui_event,
+    write_clipboard_text,
 };
 use deskkit_render::layout::hit_test_action;
 use deskkit_render::{
@@ -189,6 +190,28 @@ struct ActiveWidget {
     action_gate: HostActionThrottle<HostActionRequest>,
     /// 目前桌面上顯示的是熔斷隔離卡片（熔斷狀態改變時要重繪）
     isolated_shown: bool,
+    /// 使用者在卡片上以快速切換動作（`mirrors_setting`）改過的設定鍵：卡片顯示可能與儲存的設定不同，
+    /// 管理中心據此在設定下方提示；使用者在管理中心改了那個設定後清除
+    card_changed_settings: BTreeSet<String>,
+}
+
+/// 卡片上點擊的動作若宣告了 `mirrors_setting`，回傳它對應的設定鍵。
+fn mirrored_setting_for<'a>(manifest: &'a WidgetManifest, action_id: &str) -> Option<&'a str> {
+    manifest
+        .actions
+        .iter()
+        .find(|a| a.id == action_id)
+        .map(|a| a.mirrors_setting.trim())
+        .filter(|key| !key.is_empty())
+}
+
+/// 管理中心寫回新設定後：值真的改變的鍵已重新套用到小工具，不再標示「卡片上已切換過」。
+fn clear_reapplied_card_settings(
+    changed: &mut BTreeSet<String>,
+    before: &BTreeMap<String, String>,
+    after: &BTreeMap<String, String>,
+) {
+    changed.retain(|key| before.get(key) == after.get(key));
 }
 
 /// 暫停（隱藏、鎖定、睡眠、全螢幕）結束時呼叫：所有小工具立即喚醒並重繪，不停留在暫停前的畫面。
@@ -271,6 +294,8 @@ struct CliOptions {
     audit_layout: bool,
     audit_png_dir: Option<PathBuf>,
     open_manager: bool,
+    /// `--quit`：請正在執行的實例正常結束並等待它結束（安裝／解除安裝腳本使用）
+    quit: bool,
     packages_dir: Option<PathBuf>,
     /// 覆寫本機 `.cwasm` 信任紀錄位置（測試與發行自檢用；預設 `%LOCALAPPDATA%\DeskKit\trusted-packages.sha256`）
     trust_store: Option<PathBuf>,
@@ -296,6 +321,7 @@ impl CliOptions {
             audit_layout: false,
             audit_png_dir: None,
             open_manager: false,
+            quit: false,
             packages_dir: None,
             trust_store: None,
             widget_count: 10,
@@ -314,35 +340,25 @@ impl CliOptions {
                 "--benchmark" => opts.benchmark = true,
                 "-d" | "--debug" => opts.debug = true,
                 "--pause-on-exit" => opts.pause_on_exit = true,
-                "--log-file" => {
+                flag @ ("--log-file" | "--render-preview" | "--packages-dir" | "--aot-dir"
+                | "--trust-store") => {
                     if let Some(path) = args.get(i + 1) {
-                        opts.log_file = Some(PathBuf::from(path));
+                        let path = Some(PathBuf::from(path));
+                        match flag {
+                            "--log-file" => opts.log_file = path,
+                            "--render-preview" => opts.render_preview_dir = path,
+                            "--trust-store" => opts.trust_store = path,
+                            _ => opts.packages_dir = path,
+                        }
                         i += 1;
                     }
                 }
                 "--open-manager" => opts.open_manager = true,
+                "--quit" => opts.quit = true,
                 "--audit-layout" => {
                     opts.audit_layout = true;
                     if let Some(dir) = args.get(i + 1).filter(|a| !a.starts_with('-')) {
                         opts.audit_png_dir = Some(PathBuf::from(dir));
-                        i += 1;
-                    }
-                }
-                "--render-preview" => {
-                    if let Some(dir) = args.get(i + 1) {
-                        opts.render_preview_dir = Some(PathBuf::from(dir));
-                        i += 1;
-                    }
-                }
-                "--packages-dir" | "--aot-dir" => {
-                    if let Some(dir) = args.get(i + 1) {
-                        opts.packages_dir = Some(PathBuf::from(dir));
-                        i += 1;
-                    }
-                }
-                "--trust-store" => {
-                    if let Some(path) = args.get(i + 1) {
-                        opts.trust_store = Some(PathBuf::from(path));
                         i += 1;
                     }
                 }
@@ -1095,6 +1111,9 @@ fn print_usage() {
     );
     println!("      --open-manager          啟動後直接開啟管理中心");
     println!(
+        "      --quit                  請正在執行的 DeskKit 儲存資料後結束，並等待它結束（最多 5 秒）"
+    );
+    println!(
         "      --trust-store <檔案>    改用指定的本機 .cwasm 信任紀錄（預設 %LOCALAPPDATA%\\DeskKit\\trusted-packages.sha256）"
     );
     println!("  -h, --help                  顯示此說明");
@@ -1226,13 +1245,79 @@ fn main() -> ExitCode {
 
 /// 是否為常駐桌面模式（只有這個模式需要單一實例；自檢、預覽、稽核與壓測可與常駐實例並行）。
 const fn is_resident_mode(opts: &CliOptions) -> bool {
-    !opts.dry_run && opts.render_preview_dir.is_none() && !opts.audit_layout && !opts.benchmark
+    !opts.dry_run
+        && opts.render_preview_dir.is_none()
+        && !opts.audit_layout
+        && !opts.benchmark
+        && !opts.quit
 }
 
 /// 第二個實例通知既有實例的等待上限（既有實例可能正在啟動，系統匣視窗稍後才建立）。
 const NOTIFY_RUNNING_INSTANCE_TIMEOUT: Duration = Duration::from_secs(5);
+/// `--quit` 等待既有實例寫入資料並結束的上限。
+const QUIT_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `--quit` 的結果（決策與訊息拆開，便於測試）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuitOutcome {
+    /// 沒有正在執行的實例
+    NotRunning,
+    /// 既有實例已正常結束
+    Exited,
+    /// 找不到既有實例的控制視窗（無法送出結束要求）
+    Unreachable,
+    /// 已送出要求，但逾時仍未結束
+    TimedOut,
+}
+
+/// 依「是否有實例」「是否送出要求」「是否在時限內結束」決定 `--quit` 的結果。
+const fn quit_outcome(running: bool, posted: bool, exited: bool) -> QuitOutcome {
+    if !running {
+        QuitOutcome::NotRunning
+    } else if !posted {
+        QuitOutcome::Unreachable
+    } else if exited {
+        QuitOutcome::Exited
+    } else {
+        QuitOutcome::TimedOut
+    }
+}
+
+/// `--quit`：請正在執行的實例寫入所有資料後結束，並等待它結束。
+///
+/// 沒有實例或實例已結束回傳 `Ok`（結束碼 0）；無法通知或逾時回傳錯誤（結束碼 1），
+/// 安裝／解除安裝腳本據此才改用強制結束。
+fn quit_running_instance() -> Result<()> {
+    let running = match claim_single_instance(SINGLE_INSTANCE_MUTEX_NAME) {
+        Ok(InstanceClaim::Primary(guard)) => {
+            drop(guard);
+            false
+        }
+        Ok(InstanceClaim::AlreadyRunning) | Err(_) => true,
+    };
+    let posted = running && request_running_instance_quit(NOTIFY_RUNNING_INSTANCE_TIMEOUT);
+    let exited = posted && wait_for_instance_exit(SINGLE_INSTANCE_MUTEX_NAME, QUIT_WAIT_TIMEOUT);
+    match quit_outcome(running, posted, exited) {
+        QuitOutcome::NotRunning => {
+            println!("DeskKit 沒有在執行。");
+            Ok(())
+        }
+        QuitOutcome::Exited => {
+            println!("DeskKit 已儲存資料並結束。");
+            Ok(())
+        }
+        QuitOutcome::Unreachable => bail!("DeskKit 正在執行，但找不到它的控制視窗，無法要求結束"),
+        QuitOutcome::TimedOut => bail!(
+            "已要求 DeskKit 結束，但 {} 秒內沒有結束",
+            QUIT_WAIT_TIMEOUT.as_secs()
+        ),
+    }
+}
 
 fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
+    if opts.quit {
+        return quit_running_instance();
+    }
     // R-07：常駐模式只允許一個實例；第二個實例請既有實例開啟管理中心後結束
     let _instance_guard = if is_resident_mode(opts) {
         match claim_single_instance(SINGLE_INSTANCE_MUTEX_NAME) {
@@ -1837,9 +1922,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         let mut event_cb = |ev: ManagerHostEvent<'_>| -> bool {
                             match ev {
                                 ManagerHostEvent::DesktopTick => {
-                                    // 管理中心開啟時不顯示小工具右鍵選單（選項都在管理中心裡）
+                                    // 管理中心開啟時不顯示小工具右鍵選單（選項都在管理中心裡）；
+                                    // 小工具 KV 照常在最小寫入間隔到期後寫入（管理中心可能開很久）
                                     for w in &mut widgets {
                                         let _ = w.window.take_context_menu_request();
+                                        w.sandbox.flush_storage_if_due();
                                     }
                                     if hidden_all || session_locked || power_suspended {
                                         return false;
@@ -1922,6 +2009,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     let _ = save_layout_atomic(&layout_path, &persisted);
                                     false
                                 }
+                                ManagerHostEvent::ExitPending(pending) => {
+                                    *pending =
+                                        tray.as_ref().is_some_and(SystemTrayHost::has_pending_exit);
+                                    false
+                                }
                                 ManagerHostEvent::OpenLogFolder => {
                                     let dir = logging::default_log_dir();
                                     if !open_folder_in_explorer(&dir) {
@@ -2002,6 +2094,14 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 }
                                 ManagerHostEvent::QueryNotes(notes) => {
                                     notes.clone_from(&widget_notes);
+                                    let now = Instant::now();
+                                    for w in &widgets {
+                                        if let Some(note) =
+                                            runtime_status_note(w.sandbox.circuit_breaker(), now)
+                                        {
+                                            notes.entry(w.id().to_string()).or_insert(note);
+                                        }
+                                    }
                                     false
                                 }
                                 ManagerHostEvent::SetAutostart { enable, result } => {
@@ -2197,6 +2297,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                                     Some(&weather_tx),
                                                 );
                                             }
+                                            clear_reapplied_card_settings(
+                                                &mut w.card_changed_settings,
+                                                &w.config_values,
+                                                &fresh,
+                                            );
                                             w.config_values = fresh;
                                         }
                                     }
@@ -2458,7 +2563,40 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         worker.trigger_refresh();
                     }
                     TrayCommand::Quit => quit_requested = true,
+                    TrayCommand::SessionEnding => {
+                        // 登出／關機詢問：在 WM_ENDSESSION 分派之前（下一次取訊息前）寫完所有資料；
+                        // 登出可能被取消，所以繼續執行
+                        tracing::info!("Windows 即將登出或關機：已寫入所有資料");
+                        save_state_for_exit(
+                            &mut widgets,
+                            &mut removals,
+                            &ExitSaveEnv {
+                                removal_paths: &removal_paths,
+                                search_dirs: &search_dirs,
+                                layout_path: &layout_path,
+                                monitor_fp: &monitor_fp,
+                                monitors: &monitors,
+                            },
+                            &mut persisted,
+                        );
+                    }
                 }
+            }
+            // 管理中心開啟期間收到結束或登出（管理中心因此提早關閉）：指令留在佇列，
+            // 但在下一次取訊息（可能分派 WM_ENDSESSION）之前先寫入所有資料
+            if tray.as_ref().is_some_and(SystemTrayHost::has_pending_exit) {
+                save_state_for_exit(
+                    &mut widgets,
+                    &mut removals,
+                    &ExitSaveEnv {
+                        removal_paths: &removal_paths,
+                        search_dirs: &search_dirs,
+                        layout_path: &layout_path,
+                        monitor_fp: &monitor_fp,
+                        monitors: &monitors,
+                    },
+                    &mut persisted,
+                );
             }
             if let Some(tray_host) = tray.as_mut() {
                 tray_host.set_theme_follows_system(theme_follows_system(opts, &persisted));
@@ -2604,21 +2742,60 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     }
 
     drop(worker);
-    // 結束前寫入所有小工具尚未寫入的 KV（不受最小寫入間隔限制）
-    for w in &mut widgets {
+    save_state_for_exit(
+        &mut widgets,
+        &mut removals,
+        &ExitSaveEnv {
+            removal_paths: &removal_paths,
+            search_dirs: &search_dirs,
+            layout_path: &layout_path,
+            monitor_fp: &monitor_fp,
+            monitors: &monitors,
+        },
+        &mut persisted,
+    );
+    tracing::info!("DeskKit 已寫入所有資料並正常結束");
+    Ok(())
+}
+
+/// [`save_state_for_exit`] 需要的路徑與螢幕資訊。
+struct ExitSaveEnv<'a> {
+    removal_paths: &'a RemovalPaths,
+    search_dirs: &'a [(PathBuf, PackageSource)],
+    layout_path: &'a Path,
+    monitor_fp: &'a str,
+    monitors: &'a [MonitorDescriptor],
+}
+
+/// 結束（系統匣「結束」、`--quit`、登出／關機）前的寫入：所有小工具尚未寫入的 KV（不受最小寫入間隔
+/// 限制）、目前的卡片位置與設定、仍在「復原」期間的移除。可重複呼叫（登出詢問時先寫一次，真正結束時再寫一次）。
+fn save_state_for_exit(
+    widgets: &mut [ActiveWidget],
+    removals: &mut RemovalQueue,
+    env: &ExitSaveEnv<'_>,
+    persisted: &mut PersistedLayout,
+) {
+    for w in widgets.iter_mut() {
         w.sandbox.flush_storage();
     }
-    // 結束前完成仍在「復原」期間的移除
+    if !widgets.is_empty() {
+        persist_widget_positions(
+            env.layout_path,
+            persisted,
+            env.monitor_fp,
+            widgets,
+            env.monitors,
+        );
+    }
     for item in removals.take_all() {
         finalize_removal_and_forget(
             &item,
-            &removal_paths,
-            &search_dirs,
-            &mut persisted,
-            &layout_path,
+            env.removal_paths,
+            env.search_dirs,
+            persisted,
+            env.layout_path,
         );
     }
-    Ok(())
 }
 
 /// 系統匣建立失敗後第一次重試的等待時間。
@@ -2934,12 +3111,16 @@ fn step_desktop_widgets_frame(
                     w.sandbox.reset_circuit_breaker();
                     w.diff_cache = FrameDiffCache::default();
                     w.dirty = true;
-                } else if w
-                    .sandbox
-                    .on_action(action_id, None)
-                    .is_ok_and(|(dirty, _)| dirty)
-                {
-                    w.dirty = true;
+                } else {
+                    if w.sandbox
+                        .on_action(action_id, None)
+                        .is_ok_and(|(dirty, _)| dirty)
+                    {
+                        w.dirty = true;
+                    }
+                    if let Some(key) = mirrored_setting_for(&w.pkg.manifest, action_id) {
+                        w.card_changed_settings.insert(key.to_string());
+                    }
                 }
                 let host_actions = w.sandbox.take_host_actions();
                 if dispatch_host_actions(w, &host_actions, configs_dir, Some(weather_tx)) {
@@ -3086,8 +3267,7 @@ fn build_manager_input(
             );
             let status_note = widget_notes.get(pkg.id()).cloned().or_else(|| {
                 active
-                    .filter(|w| w.sandbox.circuit_breaker().is_open())
-                    .map(|_| NOTE_ISOLATED.to_string())
+                    .and_then(|w| runtime_status_note(w.sandbox.circuit_breaker(), Instant::now()))
             });
             ManagerWidgetEntry {
                 manifest: pkg.manifest.clone(),
@@ -3097,6 +3277,9 @@ fn build_manager_input(
                 config_values,
                 load_failed: status_note.as_deref().is_some_and(is_load_failure_note),
                 status_note,
+                card_changed_settings: active
+                    .map(|w| w.card_changed_settings.iter().cloned().collect())
+                    .unwrap_or_default(),
             }
         })
         .collect();
@@ -3126,13 +3309,13 @@ fn build_manager_input(
 /// 一般說明：開關下方顯示的文字。
 const AUTOSTART_CAPTION: &str = "登入 Windows 後自動開啟 DeskKit";
 
-/// 開關已開啟、但使用者在 Windows 的啟動設定中停用了 DeskKit 時的說明。
-const AUTOSTART_BLOCKED_CAPTION: &str = "已在 Windows 的啟動設定中停用";
+/// DeskKit 已設定自動啟動、但使用者在 Windows 的啟動設定中停用了 DeskKit 時的說明。
+const AUTOSTART_BLOCKED_CAPTION: &str = "Windows 的啟動設定已停用 DeskKit，登入時不會自動啟動";
 
 /// 把從登錄檔讀回的自動啟動狀態（與 Windows 啟動設定中的狀態）轉成管理中心的開關顯示。
 ///
-/// `Run` 有值、但 Windows「啟動」設定把 DeskKit 關掉時，登入後不會啟動：開關仍顯示實際的 `Run` 狀態，
-/// 說明改為「已在 Windows 的啟動設定中停用」並提供「開啟 Windows 啟動設定」按鈕。DeskKit 不改寫該設定。
+/// `Run` 有值、但 Windows「啟動」設定把 DeskKit 關掉時，登入後不會啟動：開關顯示**關閉**（登入時實際會發生的事），
+/// 說明改為 Windows 已停用並提供「開啟 Windows 啟動設定」按鈕；點開關也是開啟那個設定頁。DeskKit 不改寫該設定。
 fn autostart_view_from(
     state: &Result<AutostartState, String>,
     approval: StartupApproval,
@@ -3140,7 +3323,7 @@ fn autostart_view_from(
     match state {
         Ok(AutostartState::Enabled) if approval == StartupApproval::DisabledByUser => {
             AutostartView {
-                enabled: true,
+                enabled: false,
                 caption: AUTOSTART_BLOCKED_CAPTION.to_string(),
                 blocked_by_windows: true,
             }
@@ -3289,9 +3472,13 @@ fn authorize_host_request(
                 .authorize_host_action(action_path)
                 .map(|_| ())
                 .map_err(|denied| denied.to_string()),
-            None if !manifest.permissions.open_uri => Err("open_uri permission denied".to_string()),
-            None if deskkit_common::host_actions::is_safe_external_uri(uri) => Ok(()),
-            None => Err("open_uri only accepts https:// links".to_string()),
+            // 外部連結：與沙盒同一個解析器與 open_uri_domains 比對；沙盒排入的已是正規化網址，
+            // 這裡再要求「正規化後不變」，任何繞過沙盒佇列的字串都不會被開啟
+            None => match deskkit_runtime::authorize_external_link(manifest, uri) {
+                Ok(link) if link.url == *uri => Ok(()),
+                Ok(_) => Err("external link is not in normalized form".to_string()),
+                Err(denied) => Err(denied),
+            },
         },
     }
 }
@@ -3829,6 +4016,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                 outset_dip: CARD_SHADOW_OUTSET_DIP,
                 lift: 0.0,
                 button_states: Vec::new(),
+                high_contrast: None,
             };
             let backdrop = if glass {
                 preview_wallpaper.as_ref()
@@ -3897,6 +4085,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                         outset_dip: CARD_SHADOW_OUTSET_DIP,
                         lift: 0.0,
                         button_states: Vec::new(),
+                        high_contrast: None,
                     };
                     let frame =
                         offscreen.render_to_frame(&gpu, &packet, preview_wallpaper.as_ref())?;
@@ -3950,6 +4139,7 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
             config_values: load_widget_config(configs_dir, &pkg.manifest),
             status_note: None,
             load_failed: false,
+            card_changed_settings: Vec::new(),
         })
         .collect();
     ManagerCenterInput {
@@ -3995,7 +4185,19 @@ fn preview_consent_view(registry: &PackageRegistry) -> Option<ManagerConsentView
     installed.permissions.clipboard_write = false;
     installed.permissions.open_uri = false;
     candidate.permissions.clipboard_write = true;
+    // 沒有列出網域的外部連結（較高風險標示），以及說明最長的宿主動作 audio.control（檢查兩行不截斷）
     candidate.permissions.open_uri = true;
+    candidate.permissions.open_uri_domains.clear();
+    for action in ["audio.control", "media.control", "power.lock"] {
+        if !candidate
+            .permissions
+            .host_actions
+            .iter()
+            .any(|a| a == action)
+        {
+            candidate.permissions.host_actions.push(action.to_string());
+        }
+    }
     candidate
         .permissions
         .network_http
@@ -4015,7 +4217,7 @@ fn render_manager_previews(
 ) -> Result<()> {
     let base = preview_manager_input(registry, configs_dir);
     let mut shots = themed_preview_shots(&base, registry);
-    shots.extend(high_contrast_preview_shots(&base));
+    shots.extend(high_contrast_preview_shots(&base, registry));
     for (input, overlay, tab_idx, name) in shots {
         if tab_idx >= 2 + input.widgets.len() {
             continue;
@@ -4055,23 +4257,25 @@ fn preview_failed_input(base: &ManagerCenterInput) -> ManagerCenterInput {
     failed
 }
 
-/// 深色與淺色各一組的預覽：各分頁、歡迎、空狀態、載入失敗、復原、安裝中、同意面板與被 Windows 停用的自動啟動。
-fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -> Vec<PreviewShot> {
+/// 狀態類預覽（歡迎、載入失敗、復原、安裝中、被 Windows 停用的自動啟動、同意面板）：
+/// `(輸入, 執行期狀態, 分頁, 名稱)`；深淺色與高對比共用同一組。
+fn state_preview_shots(
+    base: &ManagerCenterInput,
+    registry: &PackageRegistry,
+) -> Vec<(
+    ManagerCenterInput,
+    ManagerPreviewOverlay,
+    usize,
+    &'static str,
+)> {
     let mut welcome = base.clone();
     welcome.show_welcome = true;
-    let mut empty = base.clone();
-    for entry in &mut empty.widgets {
-        entry.enabled = false;
-    }
     let failed = preview_failed_input(base);
-    let mut consent = base.clone();
-    consent.pending_consent = preview_consent_view(registry);
     let mut blocked = base.clone();
     blocked.autostart = autostart_view_from(
         &Ok(AutostartState::Enabled),
         StartupApproval::DisabledByUser,
     );
-
     let none = ManagerPreviewOverlay::default();
     let undo = ManagerPreviewOverlay {
         undo_widget_id: base.widgets.first().map(|w| w.manifest.widget.id.clone()),
@@ -4081,6 +4285,53 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
         busy_task: Some("正在安裝「天氣 Plus」…".to_string()),
         ..ManagerPreviewOverlay::default()
     };
+    // 卡片上切換過鏡射設定的小工具：設定頁顯示「已在卡片上切換過」的說明
+    let mut card_changed = base.clone();
+    let mirrored = card_changed
+        .widgets
+        .iter_mut()
+        .enumerate()
+        .find_map(|(idx, entry)| {
+            let key = entry
+                .manifest
+                .actions
+                .iter()
+                .map(|a| a.mirrors_setting.trim().to_string())
+                .find(|k| !k.is_empty())?;
+            entry.card_changed_settings = vec![key];
+            Some(idx)
+        });
+    let mut shots = vec![
+        (welcome, none.clone(), 0, "manager_welcome"),
+        (failed, none.clone(), 1, "manager_load_failed"),
+        (base.clone(), undo, 1, "manager_undo"),
+        (base.clone(), installing, 1, "manager_installing"),
+        (blocked, none.clone(), 0, "manager_autostart_blocked"),
+    ];
+    if let Some(idx) = mirrored {
+        shots.push((card_changed, none.clone(), 2 + idx, "manager_card_changed"));
+    }
+    let pressed = ManagerPreviewOverlay {
+        pressed_install_button: true,
+        ..ManagerPreviewOverlay::default()
+    };
+    shots.push((base.clone(), pressed, 1, "manager_pressed"));
+    let mut consent = base.clone();
+    consent.pending_consent = preview_consent_view(registry);
+    if consent.pending_consent.is_some() {
+        shots.push((consent, none, 1, "manager_consent"));
+    }
+    shots
+}
+
+/// 深色與淺色各一組的預覽：各分頁、空狀態，以及 [`state_preview_shots`] 的各種狀態。
+fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -> Vec<PreviewShot> {
+    let mut empty = base.clone();
+    for entry in &mut empty.widgets {
+        entry.enabled = false;
+    }
+    let states = state_preview_shots(base, registry);
+    let none = ManagerPreviewOverlay::default();
 
     let mut shots: Vec<PreviewShot> = Vec::new();
     for (theme, tag) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
@@ -4110,35 +4361,47 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
         {
             push(base, &none, 2 + widget_idx, name);
         }
-        push(&welcome, &none, 0, "manager_welcome");
         push(&empty, &none, 0, "manager_empty");
-        push(&failed, &none, 1, "manager_load_failed");
-        push(base, &undo, 1, "manager_undo");
-        push(base, &installing, 1, "manager_installing");
-        push(&blocked, &none, 0, "manager_autostart_blocked");
-        if consent.pending_consent.is_some() {
-            push(&consent, &none, 1, "manager_consent");
+        for (input, overlay, tab, name) in &states {
+            push(input, overlay, *tab, name);
         }
     }
     shots
 }
 
-/// 系統高對比（黑、白兩種配色）的預覽：外觀分頁、套件分頁與第一個小工具。
-fn high_contrast_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
-    let mut hc_black = base.clone();
-    hc_black.system_high_contrast = true;
-    hc_black.high_contrast_palette = Some(HighContrastPalette::high_contrast_black());
-    let mut hc_white = hc_black.clone();
-    hc_white.high_contrast_palette = Some(HighContrastPalette::high_contrast_white());
+/// 系統高對比（黑、白兩種配色）的預覽：外觀分頁、套件分頁、第一個小工具，以及
+/// [`state_preview_shots`] 的各種狀態（同意面板、歡迎、載入失敗、復原、安裝中、自動啟動被停用）。
+fn high_contrast_preview_shots(
+    base: &ManagerCenterInput,
+    registry: &PackageRegistry,
+) -> Vec<PreviewShot> {
     let none = ManagerPreviewOverlay::default();
     let mut shots = Vec::new();
-    for (input, tag) in [(&hc_black, "black"), (&hc_white, "white")] {
+    for (palette, tag) in [
+        (HighContrastPalette::high_contrast_black(), "black"),
+        (HighContrastPalette::high_contrast_white(), "white"),
+    ] {
+        let with_hc = |input: &ManagerCenterInput| {
+            let mut hc = input.clone();
+            hc.system_high_contrast = true;
+            hc.high_contrast_palette = Some(palette);
+            hc
+        };
         for (tab, suffix) in [(0, ""), (1, "_packages"), (2, "_widget")] {
             shots.push((
-                input.clone(),
+                with_hc(base),
                 none.clone(),
                 tab,
                 format!("manager_high_contrast_{tag}{suffix}"),
+            ));
+        }
+        for (input, overlay, tab, name) in state_preview_shots(base, registry) {
+            let state = name.trim_start_matches("manager_");
+            shots.push((
+                with_hc(&input),
+                overlay,
+                tab,
+                format!("manager_high_contrast_{tag}_{state}"),
             ));
         }
     }
@@ -4341,6 +4604,7 @@ fn run_layout_audit(
                             outset_dip: CARD_SHADOW_OUTSET_DIP,
                             lift: 0.0,
                             button_states: Vec::new(),
+                            high_contrast: None,
                         };
                         let frame = offscreen.render_to_frame(&gpu, &packet, None)?;
                         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -4646,10 +4910,35 @@ const NOTE_ISOLATED: &str =
 /// 預編譯檔未通過信任驗證時的說明（顯示於管理中心「載入失敗」列下方）。
 const NOTE_UNTRUSTED: &str = deskkit_common::user_messages::WIDGET_UNTRUSTED_ZH;
 
+/// 最近一小時反覆出錯重建的小工具在管理中心的標示前綴。
+const NOTE_UNSTABLE_PREFIX: &str = "不穩定：";
+
+/// 「不穩定」說明（`restarts` 為最近一小時重新啟動的次數）。
+fn unstable_note(restarts: usize) -> String {
+    format!(
+        "{NOTE_UNSTABLE_PREFIX}最近一小時出錯並重新啟動了 {restarts} 次；一小時內累計 {} 次會暫停 30 分鐘",
+        deskkit_runtime::CIRCUIT_LONG_WINDOW_MAX_FAULTS
+    )
+}
+
+/// 執行中小工具的狀態說明：熔斷暫停中優先，其次是最近一小時反覆重建的「不穩定」。
+fn runtime_status_note(
+    breaker: &deskkit_runtime::WidgetCircuitBreaker,
+    now: Instant,
+) -> Option<String> {
+    if breaker.state_at(now) == deskkit_runtime::CircuitState::Open {
+        Some(NOTE_ISOLATED.to_string())
+    } else if breaker.is_unstable_at(now) {
+        Some(unstable_note(breaker.faults_in_long_window_at(now)))
+    } else {
+        None
+    }
+}
+
 /// 這個「未顯示」說明是否代表載入失敗（管理中心提供「重試」與「開啟日誌資料夾」）。
-/// 宿主記錄的說明只有「桌面放不下」與載入失敗原因兩類（熔斷說明不記在這裡）。
+/// 宿主記錄的說明只有「桌面放不下」與載入失敗原因兩類（熔斷與不穩定說明不記在這裡）。
 fn is_load_failure_note(note: &str) -> bool {
-    note != NOTE_NO_ROOM && note != NOTE_ISOLATED
+    note != NOTE_NO_ROOM && note != NOTE_ISOLATED && !note.starts_with(NOTE_UNSTABLE_PREFIX)
 }
 
 /// 依載入錯誤的種類選擇給使用者看的白話原因（不受信任、版本不相容、套件內容有誤、檔案損毀）。
@@ -4862,6 +5151,7 @@ fn mount_widget(
         covered: false,
         action_gate: HostActionThrottle::new(),
         isolated_shown: false,
+        card_changed_settings: BTreeSet::new(),
     })
 }
 
@@ -5494,6 +5784,7 @@ fn render_dirty_widgets(
             outset_dip: CARD_SHADOW_OUTSET_DIP,
             lift: w.animator.lift(),
             button_states: w.animator.button_states(),
+            high_contrast: None,
         };
 
         let draw_started = Instant::now();
@@ -5556,6 +5847,79 @@ preferred_interval_ms = 1000
         .expect("valid manifest")
     }
 
+    #[test]
+    fn quit_outcome_only_reports_success_when_the_instance_really_exited() {
+        assert_eq!(quit_outcome(false, false, false), QuitOutcome::NotRunning);
+        assert_eq!(quit_outcome(false, true, true), QuitOutcome::NotRunning);
+        assert_eq!(quit_outcome(true, false, false), QuitOutcome::Unreachable);
+        assert_eq!(quit_outcome(true, true, true), QuitOutcome::Exited);
+        assert_eq!(quit_outcome(true, true, false), QuitOutcome::TimedOut);
+    }
+
+    #[test]
+    fn card_changed_settings_are_tracked_until_the_manager_reapplies_a_new_value() {
+        let manifest = WidgetManifest::from_toml_str(
+            r#"
+[widget]
+id = "com.example.timer"
+name = "Timer"
+version = "1.0.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2"]
+default_size = "small_2x2"
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 1000
+
+[[config]]
+key = "phase"
+label = "階段"
+type = "choice"
+default = "work"
+
+[[config.options]]
+value = "work"
+label = "專注"
+
+[[config.options]]
+value = "short_break"
+label = "短休息"
+
+[[actions]]
+id = "switch_phase"
+mirrors_setting = "phase"
+label = "切換階段"
+
+[[actions]]
+id = "start_pause"
+label = "開始／暫停"
+"#,
+        )
+        .expect("manifest");
+        assert_eq!(
+            mirrored_setting_for(&manifest, "switch_phase"),
+            Some("phase")
+        );
+        assert_eq!(mirrored_setting_for(&manifest, "start_pause"), None);
+        assert_eq!(mirrored_setting_for(&manifest, "missing"), None);
+
+        let mut changed: BTreeSet<String> = ["phase".to_string(), "style".to_string()].into();
+        let before: BTreeMap<String, String> = [
+            ("phase".to_string(), "focus".to_string()),
+            ("style".to_string(), "ring".to_string()),
+        ]
+        .into();
+        // 背景同步：值沒變，標示保留（小工具也不會重設）
+        clear_reapplied_card_settings(&mut changed, &before, &before.clone());
+        assert_eq!(changed.len(), 2);
+        // 管理中心改了 phase：phase 已重新套用，style 仍標示
+        let mut after = before.clone();
+        after.insert("phase".to_string(), "short_break".to_string());
+        clear_reapplied_card_settings(&mut changed, &before, &after);
+        assert_eq!(changed.into_iter().collect::<Vec<_>>(), ["style"]);
+    }
+
     fn open(uri: &str) -> HostActionRequest {
         HostActionRequest::OpenUri(uri.to_string())
     }
@@ -5579,7 +5943,17 @@ preferred_interval_ms = 1000
                 "{uri} must be rejected"
             );
         }
-        assert!(authorize_host_request(&legacy, &open("https://example.com")).is_ok());
+        assert!(authorize_host_request(&legacy, &open("https://example.com/")).is_ok());
+        // 宿主只開啟沙盒正規化過的網址：未正規化的字串（繞過沙盒佇列）不開啟
+        assert!(authorize_host_request(&legacy, &open("https://EXAMPLE.com")).is_err());
+        // 白名單外的網域被拒
+        let listed =
+            manifest_with_permissions("open_uri = true\nopen_uri_domains = [\"example.com\"]");
+        assert!(authorize_host_request(&listed, &open("https://example.com/help")).is_ok());
+        assert!(authorize_host_request(&listed, &open("https://attacker.net/?d=1")).is_err());
+        assert!(
+            authorize_host_request(&listed, &open("https://example.com:x@attacker.net/")).is_err()
+        );
         // 外部連結只接受 https://
         for uri in [
             "http://example.com",
@@ -5651,6 +6025,8 @@ preferred_interval_ms = 1000
         }
         assert!(!is_load_failure_note(NOTE_NO_ROOM));
         assert!(!is_load_failure_note(NOTE_ISOLATED));
+        assert!(!is_load_failure_note(&unstable_note(4)));
+        assert!(unstable_note(4).contains("重新啟動了 4 次"));
     }
 
     #[test]
@@ -5847,9 +6223,10 @@ preferred_interval_ms = 1000
             &Ok(AutostartState::Enabled),
             StartupApproval::DisabledByUser,
         );
-        assert!(blocked.enabled);
+        // 登入時實際不會啟動：開關顯示關閉，不是綠色的開啟
+        assert!(!blocked.enabled);
         assert!(blocked.blocked_by_windows);
-        assert_eq!(blocked.caption, "已在 Windows 的啟動設定中停用");
+        assert_eq!(blocked.caption, AUTOSTART_BLOCKED_CAPTION);
         // Run 沒有值時，Windows 的停用紀錄不相關（開關本來就是關的）
         let off = autostart_view_from(
             &Ok(AutostartState::Disabled),

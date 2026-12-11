@@ -93,6 +93,7 @@ impl Default for WeatherData {
 /// 天氣預報小工具（支援 2×2 / 4×2 / 4×4 / 6×4 與多風格組合）。
 #[derive(Debug)]
 pub struct WeatherWidget {
+    config_memory: deskkit_sdk::ConfigMemory,
     city_query: String,
     unit: TempUnit,
     style: WeatherStyle,
@@ -101,9 +102,14 @@ pub struct WeatherWidget {
     sync_requested: bool,
 }
 
+/// 可被卡片動作改變的設定鍵：只在設定值與上次收到的不同時才套用（見 `deskkit_sdk::ConfigMemory`），
+/// 宿主推送內容沒變的完整設定時，不把卡片上切換過的狀態改回去。
+const ACTION_MIRRORED_KEYS: &[&str] = &["unit", "display_style"];
+
 impl Default for WeatherWidget {
     fn default() -> Self {
         Self {
+            config_memory: deskkit_sdk::ConfigMemory::default(),
             city_query: "台北".to_string(),
             unit: TempUnit::Celsius,
             style: WeatherStyle::Standard,
@@ -143,6 +149,9 @@ impl WeatherWidget {
     }
 
     fn apply_config(&mut self, config: &str) {
+        let config = self
+            .config_memory
+            .changed_only(config, ACTION_MIRRORED_KEYS);
         let mut city_changed = false;
         for line in config.lines() {
             if let Some((k, v)) = line.split_once('=') {

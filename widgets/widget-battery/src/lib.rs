@@ -440,9 +440,9 @@ impl BatteryWidget {
         }
     }
 
-    /// 2×2 的單台橫列：左側 40 DIP 狀態色圓形圖示，右側 15 DIP 百分比與一行裝置名稱。
+    /// 2×2 的單台橫列：左側 32 DIP 狀態色圓形圖示，右側 15 DIP 百分比與一行裝置名稱。
     ///
-    /// 圖示只佔 40 DIP，名稱可用掉右側其餘寬度（約 14 個半形字），過長才由引擎以「…」省略。
+    /// 圖示只佔 32 DIP、與文字間距 6 DIP，名稱可用掉右側其餘寬度（約 90 DIP，「Keychron K3 Pro」這類常見長度完整顯示），過長才由引擎以「…」省略。
     /// 狀態不以文字取代名稱：低電量由圖示轉紅表達，充電中在百分比後加綠色閃電圖示。
     fn compact_row(&self, dev: &UnifiedDeviceRow) -> UiNode {
         let tone = match self.row_color(dev.percent, dev.charging) {
@@ -470,12 +470,12 @@ impl BatteryWidget {
         }
         percent_row.push(UiNode::Spacer);
         UiNode::HStack {
-            gap: 8.0,
+            gap: 6.0,
             padding: 0.0,
             children: vec![
                 UiNode::Image {
                     asset_id: format!("icon:{}:{tone}@{COMPACT_ICON_DIP}", dev.icon),
-                    corner_radius: 20.0,
+                    corner_radius: 16.0,
                 },
                 UiNode::VStack {
                     gap: 0.0,
@@ -653,7 +653,7 @@ impl BatteryWidget {
 }
 
 /// 2×2 橫列左側圓形圖示的邊長 (DIP)。
-const COMPACT_ICON_DIP: u8 = 40;
+const COMPACT_ICON_DIP: u8 = 32;
 
 impl Widget for BatteryWidget {
     fn id(&self) -> &'static str {
@@ -800,7 +800,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(icons, ["icon:mouse:danger@40", "icon:headset:success@40"]);
+        assert_eq!(icons, ["icon:mouse:danger@32", "icon:headset:success@32"]);
         assert!(
             !small_nodes
                 .iter()

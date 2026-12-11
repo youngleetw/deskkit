@@ -70,10 +70,14 @@ pub use runtime_loop::{
     ProcessMetricsSnapshot, pump_pending_messages, wait_for_dwm_vsync, wait_for_ui_event,
 };
 pub use single_instance::{
-    InstanceClaim, SINGLE_INSTANCE_MUTEX_NAME, SingleInstanceGuard, claim_single_instance,
-    notify_running_instance,
+    InstanceClaim, QUIT_MESSAGE_NAME, SINGLE_INSTANCE_MUTEX_NAME, SingleInstanceGuard,
+    claim_single_instance, notify_running_instance, request_running_instance_quit,
+    wait_for_instance_exit,
 };
-pub use tray::{MANAGER_WINDOW_CLASS_NAME, SystemTrayHost, TrayCommand};
+pub use tray::{
+    ExitSignal, MANAGER_WINDOW_CLASS_NAME, SystemTrayHost, TrayCommand, classify_exit_message,
+    exit_signal_response,
+};
 pub use uia::build_accessible_summary;
 pub use widget_menu::{
     WidgetMenuCommand, WidgetMenuEntry, build_widget_menu_entries, show_widget_context_menu,

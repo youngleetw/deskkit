@@ -760,11 +760,20 @@ unsafe fn draw_packet_into_context(
     primitives: &[DrawPrimitive],
     wallpaper: Option<&WallpaperBlurCache>,
 ) -> Result<(), RenderError> {
-    let palette = ThemePalette::for_mode_with_tint(
-        packet.theme,
-        wallpaper.map(WallpaperBlurCache::dominant_tint),
-    )
-    .apply_sonoma_fade(packet.sonoma_fade);
+    // 高對比：卡片與管理中心同樣取自 Windows 的系統色（預覽可注入固定配色）
+    let base_palette = if packet.theme == deskkit_common::ThemeMode::HighContrast {
+        ThemePalette::high_contrast_from(
+            &packet
+                .high_contrast
+                .unwrap_or_else(crate::HighContrastPalette::from_system),
+        )
+    } else {
+        ThemePalette::for_mode_with_tint(
+            packet.theme,
+            wallpaper.map(WallpaperBlurCache::dominant_tint),
+        )
+    };
+    let palette = base_palette.apply_sonoma_fade(packet.sonoma_fade);
 
     // SAFETY: 呼叫端保證位於有效的 `BeginDraw` / `EndDraw` 區間內。
     unsafe {

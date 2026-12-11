@@ -4,6 +4,7 @@
 
 pub mod component_host;
 pub mod isolation;
+pub mod link_policy;
 pub mod widget_log;
 
 #[cfg(test)]
@@ -26,9 +27,10 @@ pub use component_host::{
 pub use isolation::{
     DEFAULT_HTTP_WINDOW_SECS, DEFAULT_MAX_HTTP_BYTES_PER_WINDOW,
     DEFAULT_MAX_HTTP_REQUESTS_PER_WINDOW, DEFAULT_MAX_ISOLATED_DIR_BYTES, HttpTrafficQuota,
-    KV_MIN_FLUSH_INTERVAL, WidgetStorageIsolation, default_widget_data_root, is_blocked_ssrf_host,
-    sanitize_widget_dir_name,
+    KV_MIN_FLUSH_INTERVAL, KvLoadOutcome, WidgetStorageIsolation, default_widget_data_root,
+    is_blocked_ssrf_host, sanitize_widget_dir_name,
 };
+pub use link_policy::{ExternalLink, authorize_external_link, parse_https_url};
 pub use widget_log::{WIDGET_LOG_PREFIX, WIDGET_LOG_TARGET};
 
 /// 單一小工具沙盒資源限額（符合開發技術守則 v2.0 紅線）。
@@ -113,11 +115,22 @@ pub const CIRCUIT_MAX_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 pub const REBUILD_MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// 這麼久沒有任何故障後，冷卻加倍的次數歸零。
 const CIRCUIT_STABLE_RESET: Duration = Duration::from_secs(10 * 60);
+/// 長時間視窗：抓「每次間隔略長於 [`CIRCUIT_FAULT_WINDOW`]、短視窗永遠數不滿」的慢性故障。
+pub const CIRCUIT_LONG_WINDOW: Duration = Duration::from_secs(60 * 60);
+/// 長時間視窗內累計這麼多次故障即開路（不論間隔多久）。
+pub const CIRCUIT_LONG_WINDOW_MAX_FAULTS: usize = 10;
+/// 因長時間視窗開路時的冷卻下限（比一般冷卻長，避免慢性故障的小工具整天反覆重建）。
+pub const CIRCUIT_LONG_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+/// 長時間視窗內的故障達這個次數，管理中心就把小工具標示為「不穩定」。
+pub const CIRCUIT_UNSTABLE_FAULTS: usize = 3;
 
 /// 單一小工具故障熔斷器（支援冷卻後半開重試與使用者手動重新啟用）。
 ///
 /// - **時間視窗計數**：[`CIRCUIT_FAULT_WINDOW`] 內的故障達 `max_faults` 次即開路；其他回呼成功
 ///   不會把計數歸零（避免「只在某個回呼陷阱」的小工具無限循環重建）。
+/// - **長時間視窗**：[`CIRCUIT_LONG_WINDOW`] 內累計 [`CIRCUIT_LONG_WINDOW_MAX_FAULTS`] 次故障也開路，
+///   冷卻至少 [`CIRCUIT_LONG_COOLDOWN`]；每 45 秒故障一次這類短視窗數不到的情形由它攔下。
+///   長視窗的紀錄只在使用者手動重新啟用（[`Self::reset`]）或超過一小時後才消失，半開探測成功不清除。
 /// - **冷卻加倍**：開路後冷卻期滿轉為半開；半開只放行**一次**探測呼叫，探測失敗立即重新開路，
 ///   冷卻時間加倍（上限 [`CIRCUIT_MAX_COOLDOWN`]），探測成功才關閉並清除故障紀錄。
 /// - **重建退避**：見 [`WidgetCircuitBreaker::rebuild_backoff_at`]。
@@ -131,6 +144,8 @@ pub struct WidgetCircuitBreaker {
     base_cooldown: Duration,
     /// 視窗內的故障時間
     fault_times: VecDeque<Instant>,
+    /// 長時間視窗內的故障時間
+    long_fault_times: VecDeque<Instant>,
     /// 開路時間（`None` = 關閉）
     opened_at: Option<Instant>,
     /// 這一次開路的冷卻時間
@@ -159,6 +174,7 @@ impl WidgetCircuitBreaker {
             window: CIRCUIT_FAULT_WINDOW,
             base_cooldown: cooldown,
             fault_times: VecDeque::new(),
+            long_fault_times: VecDeque::new(),
             opened_at: None,
             current_cooldown: cooldown,
             open_count: 0,
@@ -217,6 +233,28 @@ impl WidgetCircuitBreaker {
                 break;
             }
         }
+        while let Some(&at) = self.long_fault_times.front() {
+            if now.saturating_duration_since(at) >= CIRCUIT_LONG_WINDOW {
+                self.long_fault_times.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// 過去一小時（[`CIRCUIT_LONG_WINDOW`]）內的故障次數（每次故障都會讓實例重建）。
+    #[must_use]
+    pub fn faults_in_long_window_at(&self, now: Instant) -> usize {
+        self.long_fault_times
+            .iter()
+            .filter(|at| now.saturating_duration_since(**at) < CIRCUIT_LONG_WINDOW)
+            .count()
+    }
+
+    /// 最近一小時故障（重建）達 [`CIRCUIT_UNSTABLE_FAULTS`] 次：管理中心標示「不穩定」。
+    #[must_use]
+    pub fn is_unstable_at(&self, now: Instant) -> bool {
+        self.faults_in_long_window_at(now) >= CIRCUIT_UNSTABLE_FAULTS
     }
 
     /// 目前視窗內的故障次數。
@@ -253,25 +291,35 @@ impl WidgetCircuitBreaker {
     fn open_at(&mut self, now: Instant) {
         self.open_count = self.open_count.saturating_add(1);
         let factor = 1u32 << self.open_count.saturating_sub(1).min(16);
-        self.current_cooldown = self
+        let doubled = self
             .base_cooldown
             .saturating_mul(factor)
             .min(CIRCUIT_MAX_COOLDOWN.max(self.base_cooldown));
+        // 長時間視窗數滿：冷卻至少 CIRCUIT_LONG_COOLDOWN
+        self.current_cooldown = if self.long_fault_times.len() >= CIRCUIT_LONG_WINDOW_MAX_FAULTS {
+            doubled.max(CIRCUIT_LONG_COOLDOWN)
+        } else {
+            doubled
+        };
         self.opened_at = Some(now);
     }
 
-    /// 記錄一次異常：半開探測失敗立即重新開路（冷卻加倍）；關閉時視窗內累計達上限即開路。
+    /// 記錄一次異常：半開探測失敗立即重新開路（冷卻加倍）；關閉時短視窗累計達 `max_faults`，
+    /// 或長時間視窗累計達 [`CIRCUIT_LONG_WINDOW_MAX_FAULTS`] 即開路。
     pub fn record_fault_at(&mut self, reason: impl Into<String>, now: Instant) {
         self.probe_pending = false;
         self.last_error = Some(reason.into());
         self.last_fault_at = Some(now);
+        self.prune(now);
+        self.long_fault_times.push_back(now);
         if self.opened_at.is_some() {
             self.open_at(now);
             return;
         }
-        self.prune(now);
         self.fault_times.push_back(now);
-        if self.fault_times.len() >= usize::from(self.max_faults) {
+        if self.fault_times.len() >= usize::from(self.max_faults)
+            || self.long_fault_times.len() >= CIRCUIT_LONG_WINDOW_MAX_FAULTS
+        {
             self.open_at(now);
         }
     }
@@ -296,6 +344,7 @@ impl WidgetCircuitBreaker {
     /// 使用者手動重新啟用（強制清除熔斷狀態、故障紀錄與冷卻加倍）。
     pub fn reset(&mut self) {
         self.fault_times.clear();
+        self.long_fault_times.clear();
         self.opened_at = None;
         self.open_count = 0;
         self.probe_pending = false;
@@ -382,16 +431,61 @@ mod breaker_tests {
             CircuitState::Open
         );
 
-        // 間隔超過視窗的故障不累計
+        // 間隔超過短視窗的故障不在短視窗累計（長視窗未滿 10 次前不開路）
         let mut sparse =
             WidgetCircuitBreaker::with_cooldown("com.example.b", 3, Duration::from_secs(30));
-        for i in 0..10u64 {
+        for i in 0..9u64 {
             sparse.record_fault_at("rare", t0 + Duration::from_secs(i * 61));
         }
         assert_eq!(
-            sparse.state_at(t0 + Duration::from_secs(10 * 61)),
+            sparse.state_at(t0 + Duration::from_secs(9 * 61)),
             CircuitState::Closed
         );
+    }
+
+    #[test]
+    fn a_widget_failing_every_45_seconds_opens_on_the_tenth_fault_with_a_long_cooldown() {
+        let t0 = Instant::now();
+        let mut breaker =
+            WidgetCircuitBreaker::with_cooldown("com.example.slow", 3, Duration::from_secs(30));
+        let at = |n: u64| t0 + Duration::from_secs(n * 45);
+        // 每 45 秒故障一次：60 秒短視窗內最多只有 2 次，舊規則永遠不會開路
+        for n in 0..9u64 {
+            breaker.record_fault_at("trap", at(n));
+            breaker.record_success_at(at(n) + Duration::from_secs(1));
+            assert_eq!(
+                breaker.state_at(at(n)),
+                CircuitState::Closed,
+                "fault {}",
+                n + 1
+            );
+            assert!(breaker.faults_in_window_at(at(n)) <= 2);
+        }
+        assert_eq!(breaker.faults_in_long_window_at(at(8)), 9);
+        assert!(breaker.is_unstable_at(at(8)));
+        // 第 10 次（N = CIRCUIT_LONG_WINDOW_MAX_FAULTS）開路
+        breaker.record_fault_at("trap", at(9));
+        assert_eq!(breaker.state_at(at(9)), CircuitState::Open);
+        assert_eq!(
+            breaker.cooldown_remaining_at(at(9)),
+            Some(CIRCUIT_LONG_COOLDOWN)
+        );
+        assert_eq!(
+            breaker.state_at(at(9) + CIRCUIT_LONG_COOLDOWN.saturating_sub(Duration::from_secs(1))),
+            CircuitState::Open
+        );
+        // 不穩定標示：前兩次故障還不算，第三次起算；一小時沒有故障後消失
+        let mut fresh =
+            WidgetCircuitBreaker::with_cooldown("com.example.ok", 3, Duration::from_secs(30));
+        fresh.record_fault_at("x", t0);
+        fresh.record_fault_at("x", t0 + Duration::from_secs(100));
+        assert!(!fresh.is_unstable_at(t0 + Duration::from_secs(100)));
+        fresh.record_fault_at("x", t0 + Duration::from_secs(200));
+        assert!(fresh.is_unstable_at(t0 + Duration::from_secs(200)));
+        assert!(!fresh.is_unstable_at(t0 + Duration::from_secs(200) + CIRCUIT_LONG_WINDOW));
+        // 使用者手動重新啟用清除長視窗
+        breaker.reset();
+        assert_eq!(breaker.faults_in_long_window_at(at(9)), 0);
     }
 
     #[test]

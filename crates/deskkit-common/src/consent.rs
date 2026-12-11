@@ -54,7 +54,15 @@ pub struct PermissionItem {
     pub raw_id: String,
     /// 升級時：已安裝版本沒有這項權限
     pub newly_added: bool,
+    /// 較高風險（例如可開啟任何網站）：面板與終端文字特別標示
+    pub high_risk: bool,
 }
+
+/// 較高風險權限在面板與終端文字前的標示。
+pub const HIGH_RISK_MARK: &str = "較高風險";
+
+/// `network_http` 權限的補充說明：這一版的宿主沒有對外連線，宣告了也不會生效。
+pub const NETWORK_NOT_AVAILABLE_NOTE: &str = "此版本尚未開放連網，這項權限目前不會生效";
 
 /// 同意畫面所需的全部資料（面板與終端機文字共用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +150,7 @@ pub fn permission_items(manifest: &WidgetManifest) -> Vec<PermissionItem> {
             detail: detail.to_string(),
             raw_id: raw_id.to_string(),
             newly_added: false,
+            high_risk: false,
         });
     };
     for channel in &perms.telemetry {
@@ -160,7 +169,7 @@ pub fn permission_items(manifest: &WidgetManifest) -> Vec<PermissionItem> {
             format!("network:{domain}"),
             PermissionCategory::Network,
             format!("連線到 {domain}"),
-            "小工具可以和這個網站交換資料",
+            NETWORK_NOT_AVAILABLE_NOTE,
             domain,
         );
     }
@@ -182,14 +191,25 @@ pub fn permission_items(manifest: &WidgetManifest) -> Vec<PermissionItem> {
             "clipboard_write",
         );
     }
-    if perms.open_uri {
+    let open_any_site = perms.open_uri && perms.open_uri_domains.is_empty();
+    if open_any_site {
         push(
-            "open_uri".to_string(),
+            "open_uri:any".to_string(),
             PermissionCategory::ExternalLink,
-            "在瀏覽器開啟外部連結".to_string(),
-            "只接受 https:// 連結，且只在你點擊小工具時",
+            "可開啟任何網站".to_string(),
+            "沒有限制可前往的網站：點擊小工具時可能帶著畫面上的資料開啟任何 https:// 網址",
             "open_uri",
         );
+    } else if perms.open_uri {
+        for domain in &perms.open_uri_domains {
+            push(
+                format!("open_uri:{}", domain.trim().to_ascii_lowercase()),
+                PermissionCategory::ExternalLink,
+                format!("在瀏覽器開啟 {} 的網頁", domain.trim()),
+                "只接受 https:// 連結，且只在你點擊小工具時",
+                domain,
+            );
+        }
     }
     for name in &perms.host_actions {
         let title =
@@ -201,6 +221,11 @@ pub fn permission_items(manifest: &WidgetManifest) -> Vec<PermissionItem> {
             "由 DeskKit 代為執行；同步資料以外的動作只在你點擊小工具時執行",
             name,
         );
+    }
+    if open_any_site {
+        for item in items.iter_mut().filter(|i| i.key == "open_uri:any") {
+            item.high_risk = true;
+        }
     }
     items
 }
@@ -263,7 +288,12 @@ pub fn format_consent_summary_text(summary: &ConsentSummary) -> String {
         let _ = writeln!(out, "\n此套件要求以下權限：");
         for item in &summary.items {
             let mark = if item.newly_added { "［新增］" } else { "" };
-            let _ = write!(out, "• {mark}{}", item.title);
+            let risk = if item.high_risk {
+                format!("［{HIGH_RISK_MARK}］")
+            } else {
+                String::new()
+            };
+            let _ = write!(out, "• {mark}{risk}{}", item.title);
             if !item.detail.is_empty() {
                 let _ = write!(out, "：{}", item.detail);
             }
@@ -356,9 +386,31 @@ host_actions = ["power.lock", "audio.control"]"#,
         assert!(summary.contains("把文字複製到剪貼簿：只在你點擊小工具時"));
         assert!(!summary.contains("外部連結"));
         assert!(summary.contains("只在你點擊小工具時執行"));
+        // network_http：這一版沒有連網，面板與終端文字都要說清楚
+        assert!(summary.contains(NETWORK_NOT_AVAILABLE_NOTE));
+        // open_uri 沒有列網域：可開啟任何網站，標示為較高風險
         let links = parse("open_uri = true", "com.example.links");
+        let any = build_consent_summary(&links, None);
+        assert_eq!(any.items.len(), 1);
+        assert!(any.items[0].high_risk);
+        assert!(format_consent_summary_text(&any).contains("［較高風險］可開啟任何網站"));
+        // 列了網域：逐一列出，不標示較高風險
+        let listed = parse(
+            "open_uri = true\nopen_uri_domains = [\"example.com\", \"*.docs.example.org\"]",
+            "com.example.links",
+        );
+        let listed = build_consent_summary(&listed, None);
+        let titles: Vec<&str> = listed.items.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "在瀏覽器開啟 example.com 的網頁",
+                "在瀏覽器開啟 *.docs.example.org 的網頁"
+            ]
+        );
+        assert!(listed.items.iter().all(|i| !i.high_risk));
         assert!(
-            format_permission_consent_text(&links)
+            format_consent_summary_text(&listed)
                 .contains("只接受 https:// 連結，且只在你點擊小工具時")
         );
         assert!(summary.contains("立即鎖定這台電腦"));

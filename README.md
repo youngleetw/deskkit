@@ -97,6 +97,7 @@ deskkit-app [選項]
       --audit-layout [目錄]   檢查所有小工具在各尺寸、各縮放比下是否跑版
       --render-preview <目錄> 輸出所有小工具與管理中心的 PNG 預覽
       --benchmark             效能基準測試
+      --quit                  請正在執行的 DeskKit 儲存資料後正常結束，並等它結束（最多 5 秒）
 ```
 
 正式版 `deskkit-app.exe` 是視窗程式（不會開出主控台）。從終端機執行上面的檢查類選項時，輸出會顯示在該終端機；

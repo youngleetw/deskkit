@@ -6,6 +6,8 @@
 
 use deskkit_common::{ColorRgba, SemanticColor, ThemeMode};
 
+use crate::manager_center::HighContrastPalette;
+
 /// 小工具卡片調色盤（涵蓋毛玻璃材質、邊緣折射高光、按鈕三態與全語意色彩）。
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
@@ -138,29 +140,47 @@ impl ThemePalette {
                     danger: ColorRgba::new(0.99, 0.76, 0.76, 0.94),
                 }
             }
-            ThemeMode::HighContrast => Self {
-                surface_bg: ColorRgba::new(0.0, 0.0, 0.0, 0.96),
-                surface_bg_fallback: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
-                surface_top_sheen: CLEAR,
-                surface_border: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
-                surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
-                surface_edge_shadow: CLEAR,
-                shadow_alpha: 0.0,
+            // 沒有系統色可用時（例如 const 情境）的後備：等同 Windows「高對比黑」。
+            // 實際繪製一律改用 [`Self::high_contrast_from`] 與目前的系統色
+            ThemeMode::HighContrast => {
+                Self::high_contrast_from(&HighContrastPalette::high_contrast_black())
+            }
+        }
+    }
 
-                separator: ColorRgba::new(1.0, 1.0, 1.0, 0.60),
-                button_bg: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
-                button_hover_bg: ColorRgba::new(0.18, 0.18, 0.0, 1.0),
-                button_pressed_bg: ColorRgba::new(0.32, 0.32, 0.0, 1.0),
-                button_border: ColorRgba::new(1.0, 1.0, 0.0, 1.0),
-                text_primary: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
-                text_secondary: ColorRgba::new(0.90, 0.90, 0.90, 1.0),
-                gauge_track: ColorRgba::new(0.35, 0.35, 0.35, 1.0),
-                gauge_track_tint_alpha: 0.38,
-                accent: ColorRgba::new(0.20, 0.90, 1.0, 1.0),
-                success: ColorRgba::new(0.25, 1.0, 0.35, 1.0),
-                warning: ColorRgba::new(1.0, 0.90, 0.0, 1.0),
-                danger: ColorRgba::new(1.0, 0.30, 0.30, 1.0),
-            },
+    /// 由 Windows 高對比系統色（與管理中心同一個來源：[`HighContrastPalette`]）推導卡片調色盤。
+    ///
+    /// 所有顏色都取自系統色且不透明：背景 = `COLOR_WINDOW`、文字與邊框 = `COLOR_WINDOWTEXT`、
+    /// 強調與正常狀態 = `COLOR_HIGHLIGHT`、警戒與危險 = `COLOR_HOTLIGHT`、底軌 = `COLOR_GRAYTEXT`、
+    /// 按鈕外框 = `COLOR_BTNTEXT`。使用者自訂的高對比配色（例如白底）因此也會正確套用到卡片。
+    #[must_use]
+    pub const fn high_contrast_from(sys: &HighContrastPalette) -> Self {
+        const CLEAR: ColorRgba = ColorRgba::new(0.0, 0.0, 0.0, 0.0);
+        const fn with_alpha(c: ColorRgba, a: f32) -> ColorRgba {
+            ColorRgba::new(c.r, c.g, c.b, a)
+        }
+        Self {
+            surface_bg: with_alpha(sys.window, 0.96),
+            surface_bg_fallback: with_alpha(sys.window, 1.0),
+            surface_top_sheen: CLEAR,
+            surface_border: sys.window_text,
+            surface_border_bottom: sys.window_text,
+            surface_edge_shadow: CLEAR,
+            shadow_alpha: 0.0,
+
+            separator: with_alpha(sys.window_text, 0.60),
+            button_bg: sys.window,
+            button_hover_bg: with_alpha(sys.highlight, 0.30),
+            button_pressed_bg: with_alpha(sys.highlight, 0.55),
+            button_border: sys.button_text,
+            text_primary: sys.window_text,
+            text_secondary: sys.window_text,
+            gauge_track: sys.gray_text,
+            gauge_track_tint_alpha: 0.38,
+            accent: sys.highlight,
+            success: sys.highlight,
+            warning: sys.hot_light,
+            danger: sys.hot_light,
         }
     }
 
@@ -233,5 +253,34 @@ impl ThemePalette {
             danger: desat(self.danger, 0.74),
             ..self
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_contrast_card_palette_follows_the_system_colours() {
+        // 高對比白：白底黑字，強調色是系統的選取色，不再寫死成黑底白字黃框
+        let white = HighContrastPalette::high_contrast_white();
+        let card = ThemePalette::high_contrast_from(&white);
+        assert_eq!(card.text_primary, white.window_text);
+        assert_eq!(card.text_secondary, white.window_text);
+        assert_eq!(card.surface_bg_fallback, white.window);
+        assert_eq!(card.surface_border, white.window_text);
+        assert_eq!(card.button_border, white.button_text);
+        assert_eq!(card.accent, white.highlight);
+        assert_eq!(card.danger, white.hot_light);
+        // 使用者自訂的配色（例如深藍底、米色字）也直接套用
+        let custom = HighContrastPalette {
+            window: ColorRgba::new(0.0, 0.0, 0.3, 1.0),
+            window_text: ColorRgba::new(1.0, 0.95, 0.8, 1.0),
+            ..HighContrastPalette::high_contrast_black()
+        };
+        let card = ThemePalette::high_contrast_from(&custom);
+        assert_eq!(card.text_primary, custom.window_text);
+        assert!((card.surface_bg.b - 0.3).abs() < f32::EPSILON);
+        assert!(card.shadow_alpha.abs() < f32::EPSILON);
     }
 }

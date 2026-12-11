@@ -90,6 +90,7 @@ struct Entry {
 /// 股市資訊小工具（支援 2×2 / 4×2 / 4×4 / 6×4、觀察清單與單一焦點風格）。
 #[derive(Debug)]
 pub struct StocksWidget {
+    config_memory: deskkit_sdk::ConfigMemory,
     entries: Vec<Entry>,
     scheme: ColorScheme,
     style: StockStyle,
@@ -105,9 +106,14 @@ pub struct StocksWidget {
     last_request_ms: u64,
 }
 
+/// 可被卡片動作改變的設定鍵：只在設定值與上次收到的不同時才套用（見 `deskkit_sdk::ConfigMemory`），
+/// 宿主推送內容沒變的完整設定時，不把卡片上切換過的狀態改回去。
+const ACTION_MIRRORED_KEYS: &[&str] = &["color_scheme", "display_style"];
+
 impl Default for StocksWidget {
     fn default() -> Self {
         Self {
+            config_memory: deskkit_sdk::ConfigMemory::default(),
             entries: entries_from(DEFAULT_SYMBOLS, &[]),
             scheme: ColorScheme::Tw,
             style: StockStyle::Watchlist,
@@ -389,6 +395,9 @@ fn column(gap: f32, children: Vec<UiNode>) -> UiNode {
 
 impl StocksWidget {
     fn apply_config(&mut self, config: &str) -> bool {
+        let config = self
+            .config_memory
+            .changed_only(config, ACTION_MIRRORED_KEYS);
         let mut symbols: Option<&str> = None;
         let mut live: Option<&str> = None;
         for line in config.lines() {
