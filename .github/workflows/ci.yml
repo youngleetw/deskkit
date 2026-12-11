@@ -43,7 +43,8 @@ jobs:
 
   supply-chain:
     name: Cargo Deny (Licenses & Security Advisories)
-    runs-on: windows-latest
+    # cargo-deny-action 是容器型 action，只能在 Linux 執行；它只讀取相依圖，不需要 Windows
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
