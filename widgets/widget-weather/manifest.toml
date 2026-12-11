@@ -1,0 +1,83 @@
+[widget]
+id = "com.deskkit.weather"
+name = "天氣預報"
+version = "0.1.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
+default_size = "medium_4x2"
+description = "目前天氣與未來 5 天預報"
+author = "DeskKit Official"
+accent_color = "#38BDF8"
+
+[permissions]
+telemetry = []
+network_http = []
+filesystem = "none"
+open_uri = true
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 900000
+
+[[config]]
+key = "city"
+label = "顯示城市"
+description = "輸入中英文城市名稱（如 台北、東京、舊金山、London），點擊同步即時更新"
+type = "text"
+default = "台北"
+
+[[config]]
+key = "unit"
+label = "溫度單位"
+description = "切換攝氏 (°C) 或華氏 (°F)"
+type = "choice"
+default = "celsius"
+
+[[config.options]]
+value = "celsius"
+label = "攝氏 °C"
+
+[[config.options]]
+value = "fahrenheit"
+label = "華氏 °F"
+
+[[config]]
+key = "display_style"
+label = "顯示風格"
+description = "標準預報、極簡大氣溫或氣象指標（體感／濕度／風速）組合"
+type = "choice"
+default = "standard"
+
+[[config.options]]
+value = "standard"
+label = "標準預報"
+
+[[config.options]]
+value = "minimal"
+label = "極簡氣溫"
+
+[[config.options]]
+value = "metrics"
+label = "氣象指標"
+
+[[config]]
+key = "show_details"
+label = "顯示濕度與風速詳情"
+description = "於卡片中顯示體感溫度、相對濕度與風速"
+type = "bool"
+default = "true"
+
+[[actions]]
+id = "sync_weather"
+label = "立即同步即時天氣"
+description = "透過 Open-Meteo 公開氣象介面更新目前城市之即時氣溫與 5 日預報"
+
+[[actions]]
+id = "toggle_unit"
+label = "切換攝氏／華氏 (°C ↔ °F)"
+description = "快速在攝氏與華氏之間切換"
+
+[[actions]]
+id = "cycle_style"
+label = "切換顯示風格"
+description = "在標準預報、極簡氣溫與氣象指標之間輪替"

@@ -1,4 +1,4 @@
-﻿# DeskKit 本地 CI 全套驗證腳本 (格式、Lint、建置、測試)
+﻿# DeskKit 本地 CI 全套驗證腳本 (格式、Lint、建置、測試、WASM 目標相容性)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
@@ -27,8 +27,32 @@ Invoke-Checked "[3/4] 執行單元與整合測試 (cargo test)..." {
     cargo test --workspace
 }
 
-Invoke-Checked "[4/4] 檢查 SDK crate 之 WASM 目標相容性..." {
-    cargo check -p deskkit-common -p deskkit-sdk -p widget-system-usage -p widget-network-status -p widget-clock -p widget-storage -p widget-battery -p widget-pomodoro -p widget-notes -p widget-quick-actions --target wasm32-unknown-unknown
+Invoke-Checked "[4/4] 檢查 SDK 與全部 21 個官方小工具之 WASM 目標相容性..." {
+    cargo check `
+        -p deskkit-common `
+        -p deskkit-sdk `
+        -p widget-system-usage `
+        -p widget-network-status `
+        -p widget-clock `
+        -p widget-storage `
+        -p widget-battery `
+        -p widget-pomodoro `
+        -p widget-notes `
+        -p widget-quick-actions `
+        -p widget-calendar `
+        -p widget-device-battery `
+        -p widget-ai-usage `
+        -p widget-weather `
+        -p widget-media-player `
+        -p widget-cpu-cores `
+        -p widget-top-processes `
+        -p widget-disk-activity `
+        -p widget-gpu-monitor `
+        -p widget-stocks `
+        -p widget-memory `
+        -p widget-countdown `
+        -p widget-time-progress `
+        --target wasm32-unknown-unknown
 }
 
 Write-Host "=== 全部檢查通過 (PASS) ===" -ForegroundColor Green

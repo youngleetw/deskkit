@@ -1,0 +1,20 @@
+[package]
+name = "widget-disk-activity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[features]
+default = []
+wasm-component = ["deskkit-sdk/wasm-component"]
+
+[dependencies]
+deskkit-sdk.workspace = true

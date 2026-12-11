@@ -5,6 +5,8 @@ members = [
     "crates/deskkit-desktop",
     "crates/deskkit-render",
     "crates/deskkit-telemetry",
+    "crates/deskkit-connect",
+    "crates/deskkit-login",
     "crates/deskkit-runtime",
     "crates/deskkit-sdk",
     "crates/deskkit-cli",
@@ -20,6 +22,16 @@ members = [
     "widgets/widget-calendar",
     "widgets/widget-device-battery",
     "widgets/widget-ai-usage",
+    "widgets/widget-weather",
+    "widgets/widget-media-player",
+    "widgets/widget-cpu-cores",
+    "widgets/widget-top-processes",
+    "widgets/widget-disk-activity",
+    "widgets/widget-gpu-monitor",
+    "widgets/widget-stocks",
+    "widgets/widget-memory",
+    "widgets/widget-countdown",
+    "widgets/widget-time-progress",
 ]
 
 [workspace.package]
@@ -58,10 +70,23 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 # Layout & Graphics
 taffy = "0.7"
+windows-core = "0.61"
 windows-numerics = "0.2"
 
 # Windows Native API (Direct2D / DirectWrite / DirectComposition / Win32 / Shell / PDH / IPHelper)
 windows = { version = "0.61", features = [
+    "Foundation",
+    "Foundation_Numerics",
+    "Graphics",
+    "Graphics_DirectX",
+    "Media_Control",
+    "System",
+    "UI",
+    "UI_Composition",
+    "UI_Composition_Desktop",
+    "UI_ViewManagement",
+    "Wdk_Graphics_Direct3D",
+    "Wdk_System_SystemInformation",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
@@ -80,8 +105,10 @@ windows = { version = "0.61", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WiFi",
+    "Win32_Networking_WinHttp",
     "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -91,6 +118,7 @@ windows = { version = "0.61", features = [
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Performance",
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
@@ -98,11 +126,16 @@ windows = { version = "0.61", features = [
     "Win32_System_Shutdown",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Composition",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -117,6 +150,7 @@ deskkit-common = { path = "crates/deskkit-common" }
 deskkit-desktop = { path = "crates/deskkit-desktop" }
 deskkit-render = { path = "crates/deskkit-render" }
 deskkit-telemetry = { path = "crates/deskkit-telemetry" }
+deskkit-connect = { path = "crates/deskkit-connect" }
 deskkit-runtime = { path = "crates/deskkit-runtime" }
 deskkit-sdk = { path = "crates/deskkit-sdk" }
 

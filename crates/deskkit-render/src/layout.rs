@@ -186,6 +186,123 @@ impl FrameDiffCache {
 /// 可重用 `TaffyTree` 排版引擎（每幀呼叫 `clear()` 重用內部緩衝，零反覆配置）。
 pub struct LayoutEngine {
     tree: TaffyTree<Option<PrimitiveKind>>,
+    memo: Vec<LayoutMemoEntry>,
+    memo_cursor: usize,
+}
+
+/// 排版結果快取容量（約為同時顯示的小工具數量上限；每筆僅保存一份節點與原語複本）。
+const LAYOUT_MEMO_CAPACITY: usize = 24;
+
+/// 單筆排版快取：輸入（尺寸與節點）與對應輸出。
+struct LayoutMemoEntry {
+    width_dip: f32,
+    height_dip: f32,
+    nodes: Vec<FlatUiNode>,
+    primitives: Vec<DrawPrimitive>,
+    /// 各原語對應的節點索引（與 `primitives` 等長），供快取命中時回填儀表比例
+    leaf_nodes: Vec<usize>,
+}
+
+/// 判斷兩個節點是否「排版等價」：除儀表／進度條的 `ratio` 外完全相同。
+///
+/// `ratio` 只影響弧線與填色長度，不影響任何節點的位置或尺寸。
+fn layout_equivalent(a: &FlatUiNode, b: &FlatUiNode) -> bool {
+    if a.id != b.id || a.parent != b.parent || a.style != b.style {
+        return false;
+    }
+    match (&a.kind, &b.kind) {
+        (
+            FlatNodeKind::RingGauge {
+                label: la,
+                value_text: va,
+                color: ca,
+                ..
+            },
+            FlatNodeKind::RingGauge {
+                label: lb,
+                value_text: vb,
+                color: cb,
+                ..
+            },
+        )
+        | (
+            FlatNodeKind::ArcGauge {
+                label: la,
+                value_text: va,
+                color: ca,
+                ..
+            },
+            FlatNodeKind::ArcGauge {
+                label: lb,
+                value_text: vb,
+                color: cb,
+                ..
+            },
+        )
+        | (
+            FlatNodeKind::ProgressBar {
+                label: la,
+                value_text: va,
+                color: ca,
+                ..
+            },
+            FlatNodeKind::ProgressBar {
+                label: lb,
+                value_text: vb,
+                color: cb,
+                ..
+            },
+        ) => la == lb && va == vb && ca == cb,
+        (ka, kb) => ka == kb,
+    }
+}
+
+/// 依排版走訪順序（深度優先、兄弟依陣列順序）列出會產生原語的節點索引。
+fn leaf_node_order(nodes: &[FlatUiNode]) -> Vec<usize> {
+    fn visit(nodes: &[FlatUiNode], idx: usize, out: &mut Vec<usize>) {
+        let node = &nodes[idx];
+        match node.kind {
+            FlatNodeKind::VStack | FlatNodeKind::HStack | FlatNodeKind::Grid { .. } => {
+                for (ci, child) in nodes.iter().enumerate() {
+                    if child.parent == Some(node.id) && ci != idx {
+                        visit(nodes, ci, out);
+                    }
+                }
+            }
+            FlatNodeKind::Spacer => {}
+            _ => out.push(idx),
+        }
+    }
+    let mut out = Vec::with_capacity(nodes.len());
+    if let Some(root) = nodes.iter().position(|n| n.parent.is_none()) {
+        visit(nodes, root, &mut out);
+    }
+    out
+}
+
+/// 把節點目前的儀表比例回填到快取的原語複本。
+fn patch_gauge_ratios(
+    primitives: &mut [DrawPrimitive],
+    leaf_nodes: &[usize],
+    nodes: &[FlatUiNode],
+) {
+    for (prim, &node_idx) in primitives.iter_mut().zip(leaf_nodes) {
+        let Some(node) = nodes.get(node_idx) else {
+            continue;
+        };
+        match (&mut prim.kind, &node.kind) {
+            (
+                PrimitiveKind::RingGauge { ratio, .. },
+                FlatNodeKind::RingGauge { ratio: live, .. },
+            )
+            | (PrimitiveKind::ArcGauge { ratio, .. }, FlatNodeKind::ArcGauge { ratio: live, .. })
+            | (
+                PrimitiveKind::ProgressBar { ratio, .. },
+                FlatNodeKind::ProgressBar { ratio: live, .. },
+            ) => *ratio = live.clamp(0.0, 1.0),
+            _ => {}
+        }
+    }
 }
 
 impl Default for LayoutEngine {
@@ -200,14 +317,70 @@ impl LayoutEngine {
     pub fn new() -> Self {
         Self {
             tree: TaffyTree::with_capacity(64),
+            memo: Vec::with_capacity(LAYOUT_MEMO_CAPACITY),
+            memo_cursor: 0,
         }
+    }
+
+    /// 以指定 [`TextMeasurer`] 計算排版結果，並對「節點與尺寸完全相同」的重複請求回傳快取。
+    ///
+    /// 拖移、懸停、按壓、進場與拿起動畫期間節點內容不變（只有位置、縮放或按鈕狀態在變），
+    /// 逐幀重繪時可完全略過 Taffy 排版與 `DirectWrite` 文字量測。
+    ///
+    /// 儀表與進度條的彈簧動畫每幀只改變 `ratio`；`ratio` 不影響排版，因此同樣命中快取，
+    /// 只把目前比例回填到原語複本（不重新排版，也不讓逐幀的中間值沖掉其他小工具的快取）。
+    ///
+    /// # Errors
+    /// 同 [`Self::compute_flat_uncached`]。
+    pub fn compute_flat(
+        &mut self,
+        nodes: &[FlatUiNode],
+        width_dip: f32,
+        height_dip: f32,
+        measurer: &dyn TextMeasurer,
+    ) -> Result<Vec<DrawPrimitive>, RenderError> {
+        if let Some(hit) = self.memo.iter().find(|entry| {
+            entry.width_dip.to_bits() == width_dip.to_bits()
+                && entry.height_dip.to_bits() == height_dip.to_bits()
+                && entry.nodes.len() == nodes.len()
+                && entry
+                    .nodes
+                    .iter()
+                    .zip(nodes)
+                    .all(|(cached, live)| layout_equivalent(cached, live))
+        }) {
+            let mut primitives = hit.primitives.clone();
+            patch_gauge_ratios(&mut primitives, &hit.leaf_nodes, nodes);
+            return Ok(primitives);
+        }
+        let primitives = self.compute_flat_uncached(nodes, width_dip, height_dip, measurer)?;
+        let leaf_nodes = leaf_node_order(nodes);
+        if leaf_nodes.len() != primitives.len() {
+            // 節點清單不成樹（例如重複的 id）時無法可靠對應，直接回傳不進快取
+            return Ok(primitives);
+        }
+        let entry = LayoutMemoEntry {
+            width_dip,
+            height_dip,
+            nodes: nodes.to_vec(),
+            primitives: primitives.clone(),
+            leaf_nodes,
+        };
+        if self.memo.len() < LAYOUT_MEMO_CAPACITY {
+            self.memo.push(entry);
+        } else {
+            // 固定容量環狀覆寫：記憶體用量有上限，零額外配置成長
+            self.memo[self.memo_cursor] = entry;
+            self.memo_cursor = (self.memo_cursor + 1) % LAYOUT_MEMO_CAPACITY;
+        }
+        Ok(primitives)
     }
 
     /// 以指定 [`TextMeasurer`] 計算 WIT 0.2 扁平節點陣列之精準排版結果。
     ///
     /// # Errors
     /// 若節點為空、缺少根節點或 Taffy 計算異常則回傳 [`RenderError::Layout`]。
-    pub fn compute_flat(
+    pub fn compute_flat_uncached(
         &mut self,
         nodes: &[FlatUiNode],
         width_dip: f32,
@@ -235,7 +408,13 @@ impl LayoutEngine {
         let root_index = root_idx
             .ok_or_else(|| RenderError::Layout("flat UI node list has no root node".into()))?;
 
-        let root_id = self.build_flat_subtree(nodes, root_index, &children_by_parent, true)?;
+        let root_id = self.build_flat_subtree(
+            nodes,
+            root_index,
+            &children_by_parent,
+            true,
+            ParentSlot::Column,
+        )?;
 
         let available = Size {
             width: AvailableSpace::Definite(width_dip),
@@ -265,7 +444,9 @@ impl LayoutEngine {
         idx: usize,
         children_by_parent: &HashMap<u32, Vec<usize>>,
         is_root: bool,
+        slot: ParentSlot,
     ) -> Result<NodeId, RenderError> {
+        let in_row = slot != ParentSlot::Column;
         let node = &nodes[idx];
         let child_indices = children_by_parent
             .get(&node.id)
@@ -280,6 +461,7 @@ impl LayoutEngine {
                         ci,
                         children_by_parent,
                         false,
+                        ParentSlot::Column,
                     )?);
                 }
                 let style = Style {
@@ -288,6 +470,12 @@ impl LayoutEngine {
                     align_items: Some(map_align(node.style.align)),
                     justify_content: Some(map_justify(node.style.justify)),
                     flex_grow: if is_root { 0.0 } else { node.style.flex_grow },
+                    align_self: (slot == ParentSlot::EqualColumn).then_some(AlignSelf::Stretch),
+                    // 橫列中的欄位允許收縮至零寬，內容過寬時由文字省略吸收而非溢出卡片
+                    min_size: Size {
+                        width: if in_row { length(0.0_f32) } else { auto() },
+                        height: auto(),
+                    },
                     size: if is_root {
                         Size {
                             width: percent(1.0_f32),
@@ -308,6 +496,16 @@ impl LayoutEngine {
                     .map_err(|e| RenderError::Layout(format!("{e:?}")))
             }
             FlatNodeKind::HStack => {
+                // 子節點全為直欄時視為「多欄版面」：各欄等高並頂端對齊，欄與欄的標題基線一致
+                let row_slot = if child_indices.len() >= 2
+                    && child_indices
+                        .iter()
+                        .all(|&ci| matches!(nodes[ci].kind, FlatNodeKind::VStack))
+                {
+                    ParentSlot::EqualColumn
+                } else {
+                    ParentSlot::Row
+                };
                 let mut child_ids = Vec::with_capacity(child_indices.len());
                 for &ci in child_indices {
                     child_ids.push(self.build_flat_subtree(
@@ -315,6 +513,7 @@ impl LayoutEngine {
                         ci,
                         children_by_parent,
                         false,
+                        row_slot,
                     )?);
                 }
                 // 判斷此 HStack 是否包含需垂直伸展的儀表元素
@@ -338,12 +537,19 @@ impl LayoutEngine {
                     } else {
                         0.0
                     },
-                    flex_shrink: 0.0,
+                    // 巢狀於橫列內的橫列不可強佔 100% 寬（否則必然把同列兄弟擠出卡片）
+                    flex_shrink: if in_row { 1.0 } else { 0.0 },
+                    min_size: Size {
+                        width: if in_row { length(0.0_f32) } else { auto() },
+                        height: auto(),
+                    },
                     size: if is_root {
                         Size {
                             width: percent(1.0_f32),
                             height: percent(1.0_f32),
                         }
+                    } else if in_row {
+                        Size::auto()
                     } else {
                         Size {
                             width: percent(1.0_f32),
@@ -369,22 +575,38 @@ impl LayoutEngine {
                         ci,
                         children_by_parent,
                         false,
+                        ParentSlot::Column,
                     )?);
                 }
                 let cols = usize::from((*columns).max(1));
+                // 按鈕／清單型格線靠頂緊密排列；純資料格線（如月曆）仍均分高度
+                let has_button = child_indices
+                    .iter()
+                    .any(|&ci| matches!(nodes[ci].kind, FlatNodeKind::Button { .. }));
                 let style = Style {
                     display: Display::Grid,
                     grid_template_columns: vec![fr(1.0_f32); cols],
+                    // 儲存格內垂直置中：按鈕維持標準高度，不被拉伸成巨型膠囊
+                    align_items: Some(AlignItems::Center),
+                    align_content: has_button.then_some(AlignContent::Start),
                     flex_grow: if is_root {
                         0.0
                     } else {
                         node.style.flex_grow.max(1.0)
+                    },
+                    // 橫列中的格線只取用兄弟節點剩餘的寬度，不可強佔整列而擠壓旁邊的欄位
+                    flex_basis: if in_row { length(0.0_f32) } else { auto() },
+                    min_size: Size {
+                        width: if in_row { length(0.0_f32) } else { auto() },
+                        height: auto(),
                     },
                     size: if is_root {
                         Size {
                             width: percent(1.0_f32),
                             height: percent(1.0_f32),
                         }
+                    } else if in_row {
+                        Size::auto()
                     } else {
                         Size {
                             width: percent(1.0_f32),
@@ -419,11 +641,15 @@ impl LayoutEngine {
                 tabular_nums,
                 ellipsis,
             } => {
+                // `[bar]`（行程彩色細直條）為固定寬度裝飾，不可被同列文字擠壓成 0 寬
+                let is_bar = content == "[bar]";
                 let style = Style {
                     size: Size::auto(),
-                    flex_shrink: 1.0,
+                    // 橫列中的文字可收縮寬度（以省略號吸收）；直欄中的文字不可被壓縮行高，
+                    // 空間不足時改由同欄的圓環、走勢圖等彈性元素讓出高度
+                    flex_shrink: if is_bar || !in_row { 0.0 } else { 1.0 },
                     min_size: Size {
-                        width: length(0.0_f32),
+                        width: length(if is_bar { 3.0_f32 } else { 0.0_f32 }),
                         height: length((*size * 1.25).max(14.0)),
                     },
                     ..Style::DEFAULT
@@ -568,12 +794,34 @@ impl LayoutEngine {
                 label,
                 icon,
             } => {
+                let icon_only = label.is_empty() && icon.is_some();
+                // 勾選圈（待辦清單）：不畫膠囊，寬度僅容納 22 DIP 圓圈
+                let checkbox = icon_only && matches!(icon.as_deref(), Some("check" | "circle"));
                 let style = Style {
-                    size: Size::auto(),
-                    flex_shrink: 0.0,
+                    size: if checkbox {
+                        Size {
+                            width: length(24.0_f32),
+                            height: auto(),
+                        }
+                    } else {
+                        Size::auto()
+                    },
+                    // 純圖示鈕於窄卡片可等比收窄（最小 30 DIP），文字鈕維持內容寬度
+                    flex_shrink: if icon_only && in_row { 1.0 } else { 0.0 },
                     min_size: Size {
-                        width: length(36.0_f32),
-                        height: length(26.0_f32),
+                        width: length(if checkbox {
+                            24.0_f32
+                        } else if icon_only {
+                            30.0_f32
+                        } else {
+                            36.0_f32
+                        }),
+                        height: length(28.0_f32),
+                    },
+                    // Apple 小工具控制項高度上限（28–36pt），任何容器伸展都不得超過
+                    max_size: Size {
+                        width: auto(),
+                        height: length(if icon_only { 36.0_f32 } else { 32.0_f32 }),
                     },
                     ..Style::DEFAULT
                 };
@@ -592,11 +840,13 @@ impl LayoutEngine {
                 asset_id,
                 corner_radius,
             } => {
-                let dim = if asset_id.starts_with("icon:") {
+                // `asset_id` 可帶 `@<邊長>` 後綴指定顯示尺寸（例：`icon:music@96` 作為封面主視覺）
+                let (base_id, explicit) = split_asset_size(asset_id);
+                let dim = explicit.unwrap_or(if base_id.starts_with("icon:") {
                     28.0_f32
                 } else {
                     48.0_f32
-                };
+                });
                 let style = Style {
                     size: Size {
                         width: length(dim),
@@ -616,6 +866,18 @@ impl LayoutEngine {
                     .map_err(|e| RenderError::Layout(format!("{e:?}")))
             }
         }
+    }
+}
+
+/// 拆出圖片資源識別碼的 `@<邊長>` 尺寸後綴（DIP，限制於 16–240）。
+#[must_use]
+pub fn split_asset_size(asset_id: &str) -> (&str, Option<f32>) {
+    match asset_id.rsplit_once('@') {
+        Some((base, size)) => match size.parse::<f32>() {
+            Ok(value) if value.is_finite() => (base, Some(value.clamp(16.0, 240.0))),
+            _ => (asset_id, None),
+        },
+        None => (asset_id, None),
     }
 }
 
@@ -652,17 +914,17 @@ fn measure_leaf_context(
             PrimitiveKind::Button { label, icon, .. } => {
                 if label.is_empty() && icon.is_some() {
                     return Size {
-                        width: known_dimensions.width.unwrap_or(48.0),
+                        width: known_dimensions.width.unwrap_or(44.0),
                         height: known_dimensions.height.unwrap_or(30.0),
                     };
                 }
-                let (tw, th) = measurer.measure_text(label, 11.5, 500, false, max_width);
-                let icon_extra = if icon.is_some() { 30.0 } else { 0.0 };
+                let (tw, th) = measurer.measure_text(label, 12.0, 500, false, max_width);
+                let icon_extra = if icon.is_some() { 28.0 } else { 0.0 };
                 return Size {
                     width: known_dimensions
                         .width
-                        .unwrap_or((tw + icon_extra + 22.0).max(40.0)),
-                    height: known_dimensions.height.unwrap_or((th + 8.0).max(26.0)),
+                        .unwrap_or((tw + icon_extra + 24.0).max(44.0)),
+                    height: known_dimensions.height.unwrap_or((th + 10.0).max(28.0)),
                 };
             }
             _ => {}
@@ -673,6 +935,17 @@ fn measure_leaf_context(
         width: known_dimensions.width.unwrap_or(0.0),
         height: known_dimensions.height.unwrap_or(0.0),
     }
+}
+
+/// 節點在父容器中的位置類型（決定收縮與等寬欄行為）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParentSlot {
+    /// 位於直欄（或為根節點）
+    Column,
+    /// 位於一般橫列
+    Row,
+    /// 位於子節點全為直欄的多欄橫列
+    EqualColumn,
 }
 
 const fn map_align(mode: AlignMode) -> AlignItems {
@@ -742,6 +1015,178 @@ pub fn hit_test_action(primitives: &[DrawPrimitive], x_dip: f32, y_dip: f32) -> 
     None
 }
 
+/// 版面稽核發現的問題種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutIssueKind {
+    /// 原語超出卡片邊界（會被卡片圓角裁切）
+    OutOfBounds,
+    /// 有內容的原語被壓縮到幾乎看不見，或高度不足以容納一行文字
+    Collapsed,
+    /// 不允許省略的文字比配置到的寬度還寬（會溢出或被裁切）
+    TextOverflow,
+    /// 兩段文字互相重疊
+    TextOverlap,
+    /// 文字因寬度不足以省略號截斷（設計上允許，但值得檢視）
+    TextTruncated,
+    /// 內容總高度略多於卡片，文字列被壓縮了一點行高（字仍完整，但列距比設計值緊）
+    Squeezed,
+    /// 內容比卡片的可用區域大，吃進了卡片內距（仍在卡片內，但貼近邊緣）
+    PaddingIntrusion,
+}
+
+impl LayoutIssueKind {
+    /// 是否屬於「跑版」：內容溢出、重疊或看不見。省略號截斷不算。
+    #[must_use]
+    pub const fn is_breakage(self) -> bool {
+        !matches!(
+            self,
+            Self::TextTruncated | Self::Squeezed | Self::PaddingIntrusion
+        )
+    }
+}
+
+/// 版面稽核發現的單一問題。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutIssue {
+    /// 問題種類
+    pub kind: LayoutIssueKind,
+    /// 發生問題的內容與尺寸說明
+    pub detail: String,
+}
+
+/// 稽核排版結果：檢查每個原語是否完整落在卡片內、文字是否放得下且互不重疊。
+///
+/// `measurer` 必須與排版時使用的量測器相同，才能判斷文字的自然寬度是否超過配置寬度。
+#[must_use]
+pub fn audit_primitives(
+    primitives: &[DrawPrimitive],
+    width_dip: f32,
+    height_dip: f32,
+    measurer: &dyn TextMeasurer,
+) -> Vec<LayoutIssue> {
+    audit_primitives_with_padding(primitives, width_dip, height_dip, 0.0, measurer)
+}
+
+/// 同 [`audit_primitives`]，另外檢查內容是否吃進卡片根節點的內距 `padding_dip`。
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn audit_primitives_with_padding(
+    primitives: &[DrawPrimitive],
+    width_dip: f32,
+    height_dip: f32,
+    padding_dip: f32,
+    measurer: &dyn TextMeasurer,
+) -> Vec<LayoutIssue> {
+    // 次像素捨入容許值 (DIP)
+    const EPS: f32 = 0.75;
+    let mut issues = Vec::new();
+    let mut text_rects: Vec<(&str, f32, f32, f32, f32)> = Vec::new();
+    for prim in primitives {
+        let what = match &prim.kind {
+            PrimitiveKind::Text { content, .. } => format!("文字「{content}」"),
+            PrimitiveKind::RingGauge { label, .. } => format!("圓環「{label}」"),
+            PrimitiveKind::ArcGauge { label, .. } => format!("弧形儀表「{label}」"),
+            PrimitiveKind::ProgressBar { label, .. } => format!("進度條「{label}」"),
+            PrimitiveKind::Sparkline { .. } => "走勢圖".to_string(),
+            PrimitiveKind::Button { action_id, .. } => format!("按鈕 {action_id}"),
+            PrimitiveKind::Image { asset_id, .. } => format!("圖片 {asset_id}"),
+        };
+        if prim.x < -EPS
+            || prim.y < -EPS
+            || prim.x + prim.width > width_dip + EPS
+            || prim.y + prim.height > height_dip + EPS
+        {
+            issues.push(LayoutIssue {
+                kind: LayoutIssueKind::OutOfBounds,
+                detail: format!(
+                    "{what} 位於 ({:.1}, {:.1}) {:.1}×{:.1}，超出 {width_dip:.0}×{height_dip:.0} 卡片",
+                    prim.x, prim.y, prim.width, prim.height
+                ),
+            });
+        } else if padding_dip > 0.0 {
+            let over_right = prim.x + prim.width - (width_dip - padding_dip);
+            let over_bottom = prim.y + prim.height - (height_dip - padding_dip);
+            // 1 DIP 以內視為捨入誤差
+            if over_right > 1.0 || over_bottom > 1.0 {
+                issues.push(LayoutIssue {
+                    kind: LayoutIssueKind::PaddingIntrusion,
+                    detail: format!(
+                        "{what} 超出內容區 右 {:.1} / 下 {:.1} DIP（內距 {padding_dip:.0}）",
+                        over_right.max(0.0),
+                        over_bottom.max(0.0)
+                    ),
+                });
+            }
+        }
+        if let PrimitiveKind::Text {
+            content,
+            size,
+            weight,
+            tabular_nums,
+            ellipsis,
+            ..
+        } = &prim.kind
+        {
+            if content.trim().is_empty() {
+                continue;
+            }
+            let (natural_w, natural_h) =
+                measurer.measure_text(content, *size, *weight, *tabular_nums, None);
+            // 行高內含上下留白：少於四分之一行高的壓縮不會切到字，僅列距變緊
+            let deficit = natural_h - prim.height;
+            if prim.width < 1.0 || deficit > natural_h * 0.25 {
+                issues.push(LayoutIssue {
+                    kind: LayoutIssueKind::Collapsed,
+                    detail: format!(
+                        "{what} 只分配到 {:.1}×{:.1}（需要 {natural_w:.1}×{natural_h:.1}）",
+                        prim.width, prim.height
+                    ),
+                });
+            } else if deficit > 1.0 {
+                issues.push(LayoutIssue {
+                    kind: LayoutIssueKind::Squeezed,
+                    detail: format!(
+                        "{what} 只分配到 {:.1}×{:.1}（需要 {natural_w:.1}×{natural_h:.1}）",
+                        prim.width, prim.height
+                    ),
+                });
+            } else if natural_w > prim.width + EPS {
+                issues.push(LayoutIssue {
+                    kind: if *ellipsis {
+                        LayoutIssueKind::TextTruncated
+                    } else {
+                        LayoutIssueKind::TextOverflow
+                    },
+                    detail: format!("{what} 需要 {natural_w:.1} DIP，只有 {:.1} DIP", prim.width),
+                });
+            }
+            text_rects.push((content.as_str(), prim.x, prim.y, prim.width, prim.height));
+        } else if prim.width < 1.0 || prim.height < 1.0 {
+            issues.push(LayoutIssue {
+                kind: LayoutIssueKind::Collapsed,
+                detail: format!("{what} 只分配到 {:.1}×{:.1}", prim.width, prim.height),
+            });
+        }
+    }
+    for (i, a) in text_rects.iter().enumerate() {
+        for b in &text_rects[i + 1..] {
+            let overlap_w = (a.1 + a.3).min(b.1 + b.3) - a.1.max(b.1);
+            let overlap_h = (a.2 + a.4).min(b.2 + b.4) - a.2.max(b.2);
+            // 行高內含上下留白，垂直方向需重疊超過 2 DIP 才算字疊在一起
+            if overlap_w > 1.5 && overlap_h > 2.0 {
+                issues.push(LayoutIssue {
+                    kind: LayoutIssueKind::TextOverlap,
+                    detail: format!(
+                        "文字「{}」與「{}」重疊 {overlap_w:.1}×{overlap_h:.1} DIP",
+                        a.0, b.0
+                    ),
+                });
+            }
+        }
+    }
+    issues
+}
+
 /// 便捷函式：以估算量測器計算樹狀 [`UiNode`] 排版。
 ///
 /// # Errors
@@ -772,6 +1217,197 @@ pub fn compute_layout_flat(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text_prim(content: &str, x: f32, y: f32, width: f32, ellipsis: bool) -> DrawPrimitive {
+        let (_, h) = ApproxTextMeasurer.measure_text(content, 12.0, 500, false, None);
+        DrawPrimitive {
+            x,
+            y,
+            width,
+            height: h,
+            kind: PrimitiveKind::Text {
+                content: content.to_string(),
+                size: 12.0,
+                weight: 500,
+                color: SemanticColor::Primary,
+                tabular_nums: false,
+                ellipsis,
+            },
+        }
+    }
+
+    #[test]
+    fn audit_reports_overflow_truncation_overlap_and_out_of_bounds() {
+        let (natural, _) = ApproxTextMeasurer.measure_text("CPU 使用率", 12.0, 500, false, None);
+        // 放得下、完全在卡片內：沒有問題
+        let ok = [text_prim("CPU 使用率", 16.0, 16.0, natural, false)];
+        assert_eq!(
+            audit_primitives(&ok, 160.0, 160.0, &ApproxTextMeasurer),
+            Vec::new()
+        );
+
+        let kinds = |prims: &[DrawPrimitive]| -> Vec<LayoutIssueKind> {
+            audit_primitives(prims, 160.0, 160.0, &ApproxTextMeasurer)
+                .into_iter()
+                .map(|i| i.kind)
+                .collect()
+        };
+        // 寬度不足：允許省略的文字回報「截斷」，不允許的回報「溢出」
+        assert_eq!(
+            kinds(&[text_prim("CPU 使用率", 16.0, 16.0, natural - 10.0, true)]),
+            vec![LayoutIssueKind::TextTruncated]
+        );
+        assert_eq!(
+            kinds(&[text_prim("CPU 使用率", 16.0, 16.0, natural - 10.0, false)]),
+            vec![LayoutIssueKind::TextOverflow]
+        );
+        // 超出卡片右緣
+        assert_eq!(
+            kinds(&[text_prim("CPU 使用率", 150.0, 16.0, natural, false)]),
+            vec![LayoutIssueKind::OutOfBounds]
+        );
+        // 兩段文字疊在一起
+        assert_eq!(
+            kinds(&[
+                text_prim("CPU 使用率", 16.0, 16.0, natural, false),
+                text_prim("CPU 使用率", 20.0, 18.0, natural, false),
+            ]),
+            vec![LayoutIssueKind::TextOverlap]
+        );
+        // 被壓扁的進度條
+        let squashed = DrawPrimitive {
+            x: 16.0,
+            y: 40.0,
+            width: 100.0,
+            height: 0.0,
+            kind: PrimitiveKind::ProgressBar {
+                label: "記憶體".to_string(),
+                ratio: 0.5,
+                value_text: "50%".to_string(),
+                color: SemanticColor::Accent,
+            },
+        };
+        assert_eq!(kinds(&[squashed]), vec![LayoutIssueKind::Collapsed]);
+        // 行高被壓 2 DIP：列距變緊但字完整；壓掉一半以上才算看不見
+        let mut tight = text_prim("CPU 使用率", 16.0, 16.0, natural, false);
+        let full_h = tight.height;
+        tight.height = full_h - 2.0;
+        assert_eq!(kinds(&[tight.clone()]), vec![LayoutIssueKind::Squeezed]);
+        tight.height = full_h * 0.4;
+        assert_eq!(kinds(&[tight]), vec![LayoutIssueKind::Collapsed]);
+        // 內容吃進卡片內距：仍在卡片內，但會貼近邊緣
+        let low = text_prim("CPU 使用率", 16.0, 140.0, natural, false);
+        let with_padding = |prims: &[DrawPrimitive]| -> Vec<LayoutIssueKind> {
+            audit_primitives_with_padding(prims, 160.0, 160.0, 16.0, &ApproxTextMeasurer)
+                .into_iter()
+                .map(|i| i.kind)
+                .collect()
+        };
+        assert_eq!(
+            with_padding(std::slice::from_ref(&low)),
+            vec![LayoutIssueKind::PaddingIntrusion]
+        );
+        assert_eq!(kinds(&[low]), Vec::new());
+        assert!(!LayoutIssueKind::PaddingIntrusion.is_breakage());
+        assert!(!LayoutIssueKind::Squeezed.is_breakage());
+        assert!(LayoutIssueKind::Collapsed.is_breakage());
+        assert!(!LayoutIssueKind::TextTruncated.is_breakage());
+    }
+
+    /// 計數每次實際文字量測，用來確認快取命中時完全沒有重新排版。
+    struct CountingMeasurer(std::cell::Cell<usize>);
+
+    impl TextMeasurer for CountingMeasurer {
+        fn measure_text(
+            &self,
+            content: &str,
+            size: f32,
+            weight: u16,
+            tabular_nums: bool,
+            max_width: Option<f32>,
+        ) -> (f32, f32) {
+            self.0.set(self.0.get() + 1);
+            ApproxTextMeasurer.measure_text(content, size, weight, tabular_nums, max_width)
+        }
+    }
+
+    #[test]
+    fn gauge_ratio_animation_reuses_cached_layout_and_patches_ratios() {
+        let tree = |cpu: f32, disk: f32| UiNode::VStack {
+            gap: 8.0,
+            padding: 16.0,
+            children: vec![
+                UiNode::text("系統", 13.0, false),
+                UiNode::HStack {
+                    gap: 12.0,
+                    padding: 0.0,
+                    children: vec![
+                        UiNode::RingGauge {
+                            label: "CPU".to_string(),
+                            ratio: cpu,
+                            value_text: "42%".to_string(),
+                            color: SemanticColor::Accent,
+                        },
+                        UiNode::Spacer,
+                        UiNode::text("3.1 GHz", 11.0, true),
+                    ],
+                },
+                UiNode::ProgressBar {
+                    label: "C:".to_string(),
+                    ratio: disk,
+                    value_text: "61%".to_string(),
+                    color: SemanticColor::Accent,
+                },
+            ],
+        };
+        let measurer = CountingMeasurer(std::cell::Cell::new(0));
+        let mut engine = LayoutEngine::new();
+        let first = engine
+            .compute_flat(&tree(0.10, 0.20).to_flat_nodes(), 336.0, 336.0, &measurer)
+            .expect("layout succeeds");
+        let initial_calls = measurer.0.get();
+        assert!(initial_calls > 0);
+
+        // 彈簧動畫的中間幀：只有比例不同 → 不重新量測文字，位置不變，比例為最新值
+        let mid = engine
+            .compute_flat(&tree(0.37, 0.55).to_flat_nodes(), 336.0, 336.0, &measurer)
+            .expect("layout succeeds");
+        assert_eq!(measurer.0.get(), initial_calls);
+        assert_eq!(engine.memo.len(), 1);
+        assert_eq!(first.len(), mid.len());
+        for (a, b) in first.iter().zip(&mid) {
+            assert_eq!((a.x, a.y, a.width, a.height), (b.x, b.y, b.width, b.height));
+        }
+        let ratios: Vec<f32> = mid
+            .iter()
+            .filter_map(|p| match p.kind {
+                PrimitiveKind::RingGauge { ratio, .. }
+                | PrimitiveKind::ProgressBar { ratio, .. } => Some(ratio),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ratios, vec![0.37, 0.55]);
+        assert_eq!(
+            mid,
+            engine
+                .compute_flat_uncached(&tree(0.37, 0.55).to_flat_nodes(), 336.0, 336.0, &measurer)
+                .expect("layout succeeds")
+        );
+
+        // 顯示文字改變才是真正的版面變動，必須重新排版
+        let before = measurer.0.get();
+        let mut changed = tree(0.37, 0.55).to_flat_nodes();
+        for node in &mut changed {
+            if let FlatNodeKind::RingGauge { value_text, .. } = &mut node.kind {
+                *value_text = "43%".to_string();
+            }
+        }
+        let _ = engine
+            .compute_flat(&changed, 336.0, 336.0, &measurer)
+            .expect("layout succeeds");
+        assert!(measurer.0.get() > before);
+        assert_eq!(engine.memo.len(), 2);
+    }
 
     #[test]
     fn computes_hstack_ring_gauges_without_overlap() {

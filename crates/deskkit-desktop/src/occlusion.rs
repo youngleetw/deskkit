@@ -112,3 +112,32 @@ pub fn is_monitor_covered_by_fullscreen(target_monitor: MonitorId) -> bool {
             && win_rect.bottom >= m.bottom
     }
 }
+
+/// 判斷目前前景焦點是否位於 Windows 桌面（或 DeskKit 自身介面），用於驅動 macOS Sonoma
+/// 「前景視窗開啟時自動淡化／回到桌面平滑恢復」行為（對應 `P2-03` / `SC-16a`）。
+#[must_use]
+pub fn is_desktop_foreground() -> bool {
+    // SAFETY: 唯讀查詢目前前景視窗類別名稱，絕不修改系統狀態。
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || !IsWindowVisible(fg).as_bool() {
+            return true;
+        }
+        let mut class_buf = [0u16; 64];
+        let len = GetClassNameW(fg, &mut class_buf);
+        if len <= 0 {
+            return true;
+        }
+        let class_name = String::from_utf16_lossy(&class_buf[..usize::try_from(len).unwrap_or(0)]);
+        matches!(
+            class_name.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "DeskKitWidgetWindowClass"
+                | "DeskKitMacOSManagerWindowClass"
+                | "DeskKitTrayControlWindowClass"
+        )
+    }
+}

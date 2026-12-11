@@ -1,0 +1,72 @@
+[widget]
+id = "com.deskkit.stocks"
+name = "股市資訊"
+version = "0.1.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
+default_size = "medium_4x2"
+description = "台股與美股報價、漲跌幅與走勢"
+author = "DeskKit Official"
+accent_color = "#30D158"
+
+[permissions]
+telemetry = []
+network_http = []
+filesystem = "none"
+open_uri = true
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 60000
+
+[[config]]
+key = "symbols"
+label = "追蹤代號"
+description = "以逗號分隔；台股輸入數字代號（如 2330、0050），美股輸入代號（如 AAPL），指數以 ^ 開頭（如 ^TWII、^GSPC），最多 12 檔"
+type = "text"
+default = "2330,0050,AAPL,NVDA,^TWII"
+
+[[config]]
+key = "color_scheme"
+label = "漲跌配色"
+description = "台股慣例為紅漲綠跌，美股慣例為綠漲紅跌"
+type = "choice"
+default = "tw"
+
+[[config.options]]
+value = "tw"
+label = "紅漲綠跌（台股）"
+
+[[config.options]]
+value = "us"
+label = "綠漲紅跌（美股）"
+
+[[config]]
+key = "display_style"
+label = "顯示風格"
+description = "觀察清單同時顯示多檔；單一焦點只顯示清單中的第一檔與其走勢"
+type = "choice"
+default = "watchlist"
+
+[[config.options]]
+value = "watchlist"
+label = "觀察清單"
+
+[[config.options]]
+value = "focus"
+label = "單一焦點"
+
+[[actions]]
+id = "refresh"
+label = "立即更新報價"
+description = "向證交所與 Yahoo Finance 公開端點重新取得報價（20 秒內不重複請求）"
+
+[[actions]]
+id = "toggle_scheme"
+label = "切換漲跌配色"
+description = "在紅漲綠跌與綠漲紅跌之間切換"
+
+[[actions]]
+id = "cycle_style"
+label = "切換顯示風格"
+description = "在觀察清單與單一焦點之間切換"

@@ -29,6 +29,9 @@ pub const GRID_MARGIN_DIP: f32 = 20.0;
 
 /// 小工具卡片圓角半徑（DIP，對齊 macOS Sonoma / iOS 18 溫潤圓角，與 `WM_NCHITTEST` 透傳幾何共用）。
 pub const CARD_CORNER_RADIUS_DIP: f32 = 24.0;
+/// 卡片四周保留的透明外擴邊（DIP）：供投影與拿起放大使用。視窗與繪圖表面比卡片大此邊距，
+/// 但網格對位、命中測試與桌布裁切一律以卡片本體矩形為準。
+pub const CARD_SHADOW_OUTSET_DIP: f32 = 40.0;
 
 /// 系統合法遙測頻道註冊表（所有 `manifest.toml` `[permissions].telemetry` 必須屬於此表）。
 pub const KNOWN_TELEMETRY_CHANNELS: &[&str] = &[
@@ -44,7 +47,13 @@ pub const KNOWN_TELEMETRY_CHANNELS: &[&str] = &[
     "disk.io",
     "disk.space",
     "audio.volume",
+    "media.now_playing",
     "system.uptime",
+    "cpu.cores",
+    "process.top",
+    "gpu.detail",
+    "memory.detail",
+    "sensors.thermal",
 ];
 
 /// 檢查指定的遙測頻道名稱是否存在於合法頻道註冊表中。
@@ -999,6 +1008,25 @@ pub struct GpuSnapshot {
     pub adapter_name: String,
 }
 
+/// Windows SMTC 正在播放媒體遙測快照（對應 `wit/widget.wit` `media-snapshot`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaSnapshot {
+    /// 目前曲目或影片標題
+    pub title: String,
+    /// 歌手 / 創作者名稱
+    pub artist: String,
+    /// 專輯名稱
+    pub album: String,
+    /// 播放來源應用程式名稱（如 `"Spotify"`、`"Chrome"`、`"Edge"`）
+    pub source_app: String,
+    /// 是否正在播放中
+    pub is_playing: bool,
+    /// 目前播放秒數
+    pub position_secs: u32,
+    /// 總時長秒數（未知時為 `0`）
+    pub duration_secs: u32,
+}
+
 /// 分段式系統遙測批次（對應 `wit/widget.wit` `masked-telemetry-batch`）。
 ///
 /// 宿主推送給每個小工具前，必須呼叫 [`Self::mask_for_manifest`] 過濾未授權頻道，
@@ -1030,6 +1058,9 @@ pub struct MaskedTelemetryBatch {
     /// GPU 引擎使用率與 VRAM 快照（需 `gpu.engine` 權限）
     #[serde(default)]
     pub gpu: Option<GpuSnapshot>,
+    /// 媒體正在播放快照（需 `media.now_playing` 權限）
+    #[serde(default)]
+    pub media: Option<MediaSnapshot>,
 }
 
 impl MaskedTelemetryBatch {
@@ -1098,6 +1129,182 @@ impl MaskedTelemetryBatch {
             } else {
                 None
             },
+            media: if manifest.has_telemetry_permission("media.now_playing") {
+                self.media.clone()
+            } else {
+                None
+            },
+        }
+    }
+}
+
+/// 單一邏輯處理器即時取樣（對應 `wit/widget.wit` `cpu-core-sample`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CpuCoreSample {
+    /// 該邏輯處理器之 `% Processor Utility` (`0.0..=100.0`)
+    pub utility_pct: f32,
+    /// 該邏輯處理器目前頻率 (MHz)；無法取得時為 `0`
+    pub frequency_mhz: u32,
+}
+
+/// 每邏輯處理器使用率與頻率快照（對應 `wit/widget.wit` `cpu-cores-snapshot`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CpuCoresSnapshot {
+    /// 依處理器群組與編號排序之邏輯處理器清單
+    pub cores: Vec<CpuCoreSample>,
+}
+
+/// 依映像名稱彙總之單一處理序排行項目（對應 `wit/widget.wit` `process-sample`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProcessSample {
+    /// 映像名稱（已去除 `.exe` 副檔名）
+    pub name: String,
+    /// 同名處理序數量
+    pub instances: u16,
+    /// 佔全系統處理器容量之百分比 (`0.0..=100.0`)
+    pub cpu_pct: f32,
+    /// 私有工作集記憶體 (Bytes)
+    pub memory_bytes: u64,
+}
+
+/// 處理序排行快照（對應 `wit/widget.wit` `process-snapshot`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProcessSnapshot {
+    /// 處理器使用率最高之項目（由高至低）
+    pub top_cpu: Vec<ProcessSample>,
+    /// 記憶體用量最高之項目（由高至低）
+    pub top_memory: Vec<ProcessSample>,
+    /// 系統處理序總數
+    pub process_count: u32,
+    /// 系統執行緒總數
+    pub thread_count: u32,
+}
+
+/// 單一實體磁碟讀寫活動（對應 `wit/widget.wit` `disk-io-device`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DiskIoDevice {
+    /// 實體磁碟顯示名稱（如 `"0 C:"`）
+    pub name: String,
+    /// 讀取速率 (Bytes/s)
+    pub read_bytes_per_sec: u64,
+    /// 寫入速率 (Bytes/s)
+    pub write_bytes_per_sec: u64,
+    /// 活動時間百分比 (`0.0..=100.0`)
+    pub active_pct: f32,
+}
+
+/// 實體磁碟讀寫活動快照（對應 `wit/widget.wit` `disk-io-snapshot`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DiskIoSnapshot {
+    /// 各實體磁碟清單（不含 `_Total` 合計列）
+    pub devices: Vec<DiskIoDevice>,
+}
+
+/// 單一類型 GPU 引擎使用率（對應 `wit/widget.wit` `gpu-engine-usage`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuEngineUsage {
+    /// 引擎類型原始名稱（如 `"3D"`、`"Copy"`、`"VideoDecode"`、`"VideoEncode"`、`"Compute"`）
+    pub kind: String,
+    /// 該類型引擎使用率 (`0.0..=100.0`)
+    pub utilization_pct: f32,
+}
+
+/// GPU 各引擎與視訊記憶體細項快照（對應 `wit/widget.wit` `gpu-detail-snapshot`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuDetailSnapshot {
+    /// 主顯示卡友善名稱
+    pub adapter_name: String,
+    /// 各類型引擎使用率（由高至低）
+    pub engines: Vec<GpuEngineUsage>,
+    /// 已使用專用視訊記憶體 (Bytes)
+    pub dedicated_used_bytes: u64,
+    /// 專用視訊記憶體總量 (Bytes)
+    pub dedicated_total_bytes: u64,
+    /// 已使用共用視訊記憶體 (Bytes)
+    pub shared_used_bytes: u64,
+    /// 共用視訊記憶體總量 (Bytes)
+    pub shared_total_bytes: u64,
+    /// 顯示卡溫度 (°C)；驅動未回報時為 `None`（絕不估算造假）
+    #[serde(default)]
+    pub temperature_c: Option<f32>,
+}
+
+/// 記憶體細項快照（對應 `wit/widget.wit` `memory-detail-snapshot`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryDetailSnapshot {
+    /// 已認可記憶體 (Bytes)
+    pub committed_bytes: u64,
+    /// 認可上限（實體記憶體 + 分頁檔）(Bytes)
+    pub commit_limit_bytes: u64,
+    /// 系統快取 (Bytes)
+    pub cached_bytes: u64,
+    /// 核心分頁集區 (Bytes)
+    pub kernel_paged_bytes: u64,
+    /// 核心非分頁集區 (Bytes)
+    pub kernel_nonpaged_bytes: u64,
+}
+
+/// 單一 ACPI 溫度區域讀數（對應 `wit/widget.wit` `thermal-zone`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ThermalZone {
+    /// 溫度區域名稱
+    pub name: String,
+    /// 攝氏溫度
+    pub celsius: f32,
+}
+
+/// 進階效能遙測批次（對應 `wit/widget.wit` `masked-telemetry-batch` 之進階效能欄位）。
+///
+/// 與 [`MaskedTelemetryBatch`] 分開存放，讓既有小工具不受新欄位影響；
+/// 跨越沙盒邊界前同樣必須呼叫 [`Self::mask_for_manifest`]。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PerformanceBatch {
+    /// 每邏輯處理器使用率與頻率（需 `cpu.cores` 權限）
+    #[serde(default)]
+    pub cpu_cores: Option<CpuCoresSnapshot>,
+    /// 處理序排行（需 `process.top` 權限）
+    #[serde(default)]
+    pub processes: Option<ProcessSnapshot>,
+    /// 實體磁碟讀寫活動（需 `disk.io` 權限）
+    #[serde(default)]
+    pub disk_io: Option<DiskIoSnapshot>,
+    /// GPU 各引擎與視訊記憶體細項（需 `gpu.detail` 權限）
+    #[serde(default)]
+    pub gpu_detail: Option<GpuDetailSnapshot>,
+    /// 記憶體細項（需 `memory.detail` 權限）
+    #[serde(default)]
+    pub memory_detail: Option<MemoryDetailSnapshot>,
+    /// ACPI 溫度區域清單（需 `sensors.thermal` 權限；硬體未提供時為空清單）
+    #[serde(default)]
+    pub thermal_zones: Option<Vec<ThermalZone>>,
+}
+
+impl PerformanceBatch {
+    /// 是否不含任何分段資料。
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.cpu_cores.is_none()
+            && self.processes.is_none()
+            && self.disk_io.is_none()
+            && self.gpu_detail.is_none()
+            && self.memory_detail.is_none()
+            && self.thermal_zones.is_none()
+    }
+
+    /// 依小工具 `manifest.toml` 已核准權限遮罩進階效能快照（未授權欄位強制歸 `None`）。
+    #[must_use]
+    pub fn mask_for_manifest(&self, manifest: &WidgetManifest) -> Self {
+        let keep = |channel: &str| manifest.has_telemetry_permission(channel);
+        Self {
+            cpu_cores: self.cpu_cores.clone().filter(|_| keep("cpu.cores")),
+            processes: self.processes.clone().filter(|_| keep("process.top")),
+            disk_io: self.disk_io.clone().filter(|_| keep("disk.io")),
+            gpu_detail: self.gpu_detail.clone().filter(|_| keep("gpu.detail")),
+            memory_detail: self.memory_detail.clone().filter(|_| keep("memory.detail")),
+            thermal_zones: self
+                .thermal_zones
+                .clone()
+                .filter(|_| keep("sensors.thermal")),
         }
     }
 }
@@ -1264,6 +1471,10 @@ pub struct ManifestRefreshSection {
     pub mode: RefreshMode,
     /// 偏好的更新間隔 (ms)
     pub preferred_interval_ms: u32,
+    /// 是否需要宿主提供本機時區：為 `true` 時宿主於設定字串末尾附加
+    /// `host_tz_offset_min=<相對 UTC 的分鐘偏移，已含日光節約>`，時區或日光節約變動時重新推送
+    #[serde(default)]
+    pub local_time: bool,
 }
 
 /// 完整小工具套件 Manifest 結構（對應 `manifest.toml`）。
@@ -1510,6 +1721,15 @@ preferred_interval_ms = 1000
                 vram_total_bytes: 8_000,
                 adapter_name: "RTX 4070".to_string(),
             }),
+            media: Some(MediaSnapshot {
+                title: "Midnight City".to_string(),
+                artist: "M83".to_string(),
+                album: String::new(),
+                source_app: "Spotify".to_string(),
+                is_playing: true,
+                position_secs: 40,
+                duration_secs: 240,
+            }),
         };
 
         let masked = full.mask_for_manifest(&m);
@@ -1522,6 +1742,7 @@ preferred_interval_ms = 1000
         assert!(masked.system.is_none());
         assert!(masked.wireless_devices.is_none());
         assert!(masked.gpu.is_none());
+        assert!(masked.media.is_none());
     }
 
     #[test]
@@ -1566,6 +1787,51 @@ preferred_interval_ms = 10000
             Some(1)
         );
         assert!(masked_wireless.cpu.is_none());
+    }
+
+    #[test]
+    fn performance_batch_masks_undeclared_channels() {
+        let full = PerformanceBatch {
+            cpu_cores: Some(CpuCoresSnapshot {
+                cores: vec![CpuCoreSample {
+                    utility_pct: 40.0,
+                    frequency_mhz: 3600,
+                }],
+            }),
+            processes: Some(ProcessSnapshot::default()),
+            disk_io: Some(DiskIoSnapshot::default()),
+            gpu_detail: Some(GpuDetailSnapshot::default()),
+            memory_detail: Some(MemoryDetailSnapshot::default()),
+            thermal_zones: Some(Vec::new()),
+        };
+        assert!(!full.is_empty());
+        let manifest = WidgetManifest::from_toml_str(
+            r#"
+[widget]
+id = "com.deskkit.cpu-cores"
+name = "處理器核心"
+version = "0.1.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2"]
+default_size = "small_2x2"
+
+[permissions]
+telemetry = ["cpu.cores", "sensors.thermal"]
+
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 1000
+"#,
+        )
+        .expect("valid manifest");
+        let masked = full.mask_for_manifest(&manifest);
+        assert!(masked.cpu_cores.is_some());
+        assert!(masked.thermal_zones.is_some());
+        assert!(masked.processes.is_none());
+        assert!(masked.disk_io.is_none());
+        assert!(masked.gpu_detail.is_none());
+        assert!(masked.memory_detail.is_none());
+        assert!(PerformanceBatch::default().is_empty());
     }
 
     #[test]

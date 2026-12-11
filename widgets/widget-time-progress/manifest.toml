@@ -1,0 +1,65 @@
+[widget]
+id = "com.deskkit.time-progress"
+name = "時間進度"
+version = "0.1.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2", "medium_4x2", "large_4x4"]
+default_size = "small_2x2"
+description = "今天、本週、本月、今年各自過了多少，還剩多少"
+author = "DeskKit Official"
+accent_color = "#FF9500"
+
+[permissions]
+telemetry = []
+network_http = []
+filesystem = "none"
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 60000
+local_time = true
+
+[[config]]
+key = "display_style"
+label = "顯示風格"
+description = "進度條或圓環"
+type = "choice"
+default = "bars"
+
+[[config.options]]
+value = "bars"
+label = "進度條"
+
+[[config.options]]
+value = "rings"
+label = "圓環"
+
+[[config]]
+key = "focus_scope"
+label = "主要範圍"
+description = "以大字呈現的時間範圍"
+type = "choice"
+default = "year"
+
+[[config.options]]
+value = "day"
+label = "今天"
+
+[[config.options]]
+value = "week"
+label = "本週"
+
+[[config.options]]
+value = "month"
+label = "本月"
+
+[[config.options]]
+value = "year"
+label = "今年"
+
+[[config]]
+key = "start_monday"
+label = "週一為一週開始"
+description = "關閉時以週日為一週的開始"
+type = "bool"
+default = "true"

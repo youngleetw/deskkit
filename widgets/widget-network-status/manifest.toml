@@ -3,11 +3,11 @@ id = "com.deskkit.network-status"
 name = "網路狀態"
 version = "0.1.0"
 min_host_version = "0.1.0"
-sizes = ["small_2x2", "medium_4x2"]
+sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
-description = "即時顯示主網卡上下傳吞吐率、平滑雙線走勢圖與本機內網 IP"
+description = "即時上傳、下載速度與走勢"
 author = "DeskKit Official"
-accent_color = "#30D158"
+accent_color = "#32ADE6"
 
 [permissions]
 telemetry = ["network.throughput", "network.interfaces", "network.wifi", "network.latency"]
@@ -32,6 +32,35 @@ label = "隱私馬賽克模式"
 description = "於桌面卡片上隱藏本機內網 IPv4 與 Wi-Fi 名稱"
 type = "bool"
 default = "false"
+
+[[config]]
+key = "display_style"
+label = "顯示樣式"
+description = "雙線即時走勢圖、分欄速度或精簡統計卡片"
+type = "choice"
+default = "sparkline"
+
+[[config.options]]
+value = "sparkline"
+label = "雙線走勢"
+
+[[config.options]]
+value = "speed_gauges"
+label = "分欄速度"
+
+[[config.options]]
+value = "compact_cards"
+label = "統計摘要"
+
+[[actions]]
+id = "cycle_style"
+label = "切換網路顯示樣式"
+description = "在雙線走勢、分欄速度與統計摘要之間輪替"
+
+[[actions]]
+id = "toggle_unit"
+label = "切換速率單位 (MiB/s ↔ Mbps)"
+description = "即時切換二進位與十進位網速顯示"
 
 [[actions]]
 id = "copy_ip"

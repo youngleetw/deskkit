@@ -5,12 +5,13 @@
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::System::Console::GetConsoleProcessList;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, RegisterWindowMessageW, SPI_GETWORKAREA,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    EnumWindows, FindWindowExW, FindWindowW, RegisterWindowMessageW, SPI_GETHIGHCONTRAST,
+    SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 use windows::core::{BOOL, PCWSTR, s, w};
 
@@ -83,6 +84,45 @@ pub fn enable_per_monitor_dpi_v2() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+}
+
+/// 查詢 Windows 系統目前是否啟用高對比無障礙主題（`SPI_GETHIGHCONTRAST`）。
+#[must_use]
+pub fn is_system_high_contrast() -> bool {
+    let mut hc = HIGHCONTRASTW {
+        cbSize: u32::try_from(std::mem::size_of::<HIGHCONTRASTW>()).unwrap_or(0),
+        ..Default::default()
+    };
+    // SAFETY: 傳入正確初始化大小之 `HIGHCONTRASTW` 結構指標查詢系統高對比設定。
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cbSize,
+            Some((&raw mut hc).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    };
+    ok && (hc.dwFlags.0 & HCF_HIGHCONTRASTON.0) != 0
+}
+
+/// 查詢系統是否啟用視窗內動畫（「設定 › 協助工具 › 視覺效果 › 動畫效果」）。
+///
+/// 查詢失敗時視為啟用。
+#[must_use]
+pub fn client_area_animations_enabled() -> bool {
+    let mut enabled = windows::core::BOOL(1);
+    // SAFETY: 傳入有效 `BOOL` 指標呼叫 `SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION)`。
+    let ok = unsafe {
+        SystemParametersInfoW(
+            windows::Win32::UI::WindowsAndMessaging::SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut enabled).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    };
+    !ok || enabled.as_bool()
 }
 
 /// 取得主螢幕工作區矩形（已排除工作列區域）。

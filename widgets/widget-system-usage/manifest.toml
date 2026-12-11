@@ -3,9 +3,9 @@ id = "com.deskkit.system-usage"
 name = "系統使用量"
 version = "0.2.0"
 min_host_version = "0.1.0"
-sizes = ["small_2x2", "medium_4x2", "large_4x4"]
+sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
-description = "即時監控 CPU、GPU（含 VRAM）與 RAM 負載，支援三合一綜合檢視或 CPU／GPU／RAM 單獨顯示與 60 秒歷史曲線"
+description = "處理器、顯示卡與記憶體使用率"
 author = "DeskKit Official"
 accent_color = "#0A84FF"
 
@@ -43,6 +43,25 @@ value = "ram"
 label = "僅 RAM"
 
 [[config]]
+key = "chart_style"
+label = "圖表視覺樣式"
+description = "選擇三圓環儀表、簡潔進度條或走勢圖混合排版"
+type = "choice"
+default = "rings"
+
+[[config.options]]
+value = "rings"
+label = "圓環儀表"
+
+[[config.options]]
+value = "bars"
+label = "條狀進度"
+
+[[config.options]]
+value = "sparkline_combo"
+label = "曲線混合"
+
+[[config]]
 key = "show_freq"
 label = "顯示頻率與詳細規格"
 description = "於卡片標頭顯示 CPU GHz 頻率、GPU 型號／VRAM 或記憶體 GiB 細項"
@@ -63,6 +82,11 @@ step = 5
 id = "cycle_mode"
 label = "切換顯示項目（綜合／CPU／GPU／RAM）"
 description = "快速在綜合三環與單一硬體監控模式之間輪替"
+
+[[actions]]
+id = "cycle_chart"
+label = "切換圖表樣式（圓環／條狀／曲線）"
+description = "即時切換不同硬體監控圖表組合"
 
 [[actions]]
 id = "open_taskmgr"

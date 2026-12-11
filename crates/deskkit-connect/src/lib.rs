@@ -1,0 +1,66 @@
+//! `DeskKit` 外部資料連結層：股市報價、行事曆訂閱與帳號連結。
+//!
+//! 所有網路存取皆在宿主背景執行緒進行（沙盒內的小工具沒有網路能力），結果以
+//! [`LiveUpdate`] 回寫到對應小工具的設定鍵，再由宿主觸發 `on_config_changed`。
+//! 小工具以 `deskkit-action://<path>` 宿主動作要求同步，宿主把路徑交給 [`dispatch`]。
+
+pub mod ai_login;
+pub mod calendar;
+mod calendar_sys;
+pub mod http;
+mod local_time;
+pub mod secret_store;
+pub mod stocks;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::mpsc::Sender;
+
+/// 背景連結工作完成後回寫給小工具的一筆即時資料。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveUpdate {
+    /// 目標小工具 ID
+    pub widget_id: String,
+    /// 要寫入的設定鍵（例如 `stocks_live_state`）
+    pub key: String,
+    /// 線路格式內容
+    pub value: String,
+}
+
+/// 單次宿主動作的呼叫情境。
+#[derive(Debug, Clone, Copy)]
+pub struct ActionContext<'a> {
+    /// 發出動作的小工具 ID
+    pub widget_id: &'a str,
+    /// 該小工具目前的設定值
+    pub config: &'a BTreeMap<String, String>,
+    /// `DeskKit` 本機資料目錄（`%LOCALAPPDATA%\DeskKit`）
+    pub data_dir: &'a Path,
+}
+
+/// 目前本機時間相對 UTC 的偏移（分鐘，東正西負；已含日光節約時間）。
+#[must_use]
+pub fn local_utc_offset_minutes() -> i32 {
+    local_time::utc_offset_minutes()
+}
+
+/// 嘗試把宿主動作路徑交給連結層處理。
+///
+/// 回傳 `true` 表示此路徑屬於連結層且已受理（工作於背景執行緒進行，不阻塞 UI）。
+#[must_use]
+pub fn dispatch(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<LiveUpdate>) -> bool {
+    stocks::handle(action_path, ctx, tx)
+        || calendar::handle(action_path, ctx, tx)
+        || ai_login::handle(action_path, ctx, tx)
+}
+
+/// 以具名背景執行緒執行連結工作；建立失敗時僅記錄，不影響宿主。
+#[allow(dead_code)] // 由各連結模組使用
+pub(crate) fn spawn_job(name: &str, job: impl FnOnce() + Send + 'static) {
+    if let Err(err) = std::thread::Builder::new()
+        .name(format!("deskkit-connect-{name}"))
+        .spawn(job)
+    {
+        tracing::debug!(error = %err, "連結層背景執行緒建立失敗");
+    }
+}

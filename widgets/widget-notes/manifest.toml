@@ -3,9 +3,9 @@ id = "com.deskkit.notes-todo"
 name = "待辦便條"
 version = "0.1.0"
 min_host_version = "0.1.0"
-sizes = ["small_2x2", "medium_4x2", "large_4x4"]
+sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
-description = "桌面卡片一鍵打勾，支援原生中文 IME 輸入並獨立持久化本機待辦"
+description = "桌面上的待辦清單，點一下就完成"
 author = "DeskKit Official"
 accent_color = "#FFD60A"
 
@@ -31,3 +31,8 @@ primary = true
 id = "clear_done"
 label = "清除已完成項目"
 description = "移除所有已打勾的完成項目"
+
+[[actions]]
+id = "cycle_style"
+label = "切換便條佈局（清單／雙欄／焦點）"
+description = "切換單欄待辦、雙欄卡片網格或未完成焦點模式"

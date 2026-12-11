@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use deskkit_common::{MaskedTelemetryBatch, WidgetManifest};
+use deskkit_common::{MaskedTelemetryBatch, PerformanceBatch, WidgetManifest};
 
 /// 支援的系統遙測頻道。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,6 +29,20 @@ pub enum TelemetryChannel {
     WirelessDevices,
     /// GPU 引擎使用率與 VRAM 摘要（PDH GPU Engine + DXGI）
     GpuEngine,
+    /// Windows SMTC 正在播放媒體會話狀態
+    MediaNowPlaying,
+    /// 每邏輯處理器使用率與頻率（PDH `Processor Information(*)`）
+    CpuCores,
+    /// 處理序排行（`NtQuerySystemInformation`，2 秒採集）
+    ProcessTop,
+    /// 實體磁碟讀寫速率與活動時間（PDH `PhysicalDisk(*)`）
+    DiskIo,
+    /// GPU 各引擎使用率、專用與共用視訊記憶體、可得時的溫度（2 秒採集）
+    GpuDetail,
+    /// 記憶體細項：已認可、快取與核心集區（`GetPerformanceInfo`，2 秒採集）
+    MemoryDetail,
+    /// ACPI 溫度區域（PDH `Thermal Zone Information(*)`，5 秒低頻採集）
+    ThermalZones,
 }
 
 impl TelemetryChannel {
@@ -45,6 +59,13 @@ impl TelemetryChannel {
             Self::SystemUptime => "system.uptime",
             Self::WirelessDevices => "power.wireless_devices",
             Self::GpuEngine => "gpu.engine",
+            Self::MediaNowPlaying => "media.now_playing",
+            Self::CpuCores => "cpu.cores",
+            Self::ProcessTop => "process.top",
+            Self::DiskIo => "disk.io",
+            Self::GpuDetail => "gpu.detail",
+            Self::MemoryDetail => "memory.detail",
+            Self::ThermalZones => "sensors.thermal",
         }
     }
 
@@ -61,6 +82,13 @@ impl TelemetryChannel {
             "system.uptime" => Some(Self::SystemUptime),
             "power.wireless_devices" => Some(Self::WirelessDevices),
             "gpu.engine" => Some(Self::GpuEngine),
+            "media.now_playing" => Some(Self::MediaNowPlaying),
+            "cpu.cores" => Some(Self::CpuCores),
+            "process.top" => Some(Self::ProcessTop),
+            "disk.io" => Some(Self::DiskIo),
+            "gpu.detail" => Some(Self::GpuDetail),
+            "memory.detail" => Some(Self::MemoryDetail),
+            "sensors.thermal" => Some(Self::ThermalZones),
             _ => None,
         }
     }
@@ -69,8 +97,15 @@ impl TelemetryChannel {
     #[must_use]
     pub const fn default_min_interval_ms(self) -> u64 {
         match self {
-            Self::CpuUtility | Self::NetworkThroughput => 950,
-            Self::MemorySummary | Self::AudioVolume | Self::GpuEngine => 1_900,
+            Self::CpuUtility | Self::NetworkThroughput | Self::CpuCores | Self::DiskIo => 950,
+            Self::MediaNowPlaying => 1_450,
+            Self::MemorySummary
+            | Self::AudioVolume
+            | Self::GpuEngine
+            | Self::ProcessTop
+            | Self::GpuDetail
+            | Self::MemoryDetail => 1_900,
+            Self::ThermalZones => 4_900,
             Self::BatteryStatus => 10_000,
             Self::DiskSpace | Self::SystemUptime => 30_000,
             Self::WirelessDevices => 60_000,
@@ -100,6 +135,20 @@ pub trait TelemetryProvider {
     }
     /// 採集 GPU 引擎使用率與 VRAM 摘要，寫入分段 `batch.gpu`（不支援時回傳 `None`）。
     fn sample_gpu(&mut self, _batch: &mut MaskedTelemetryBatch) {}
+    /// 採集 Windows SMTC 正在播放媒體快照，寫入分段 `batch.media`（無播放時回傳 `None`）。
+    fn sample_media(&mut self, _batch: &mut MaskedTelemetryBatch) {}
+    /// 採集每邏輯處理器使用率與頻率，寫入 `perf.cpu_cores`（不支援時維持 `None`）。
+    fn sample_cpu_cores(&mut self, _perf: &mut PerformanceBatch) {}
+    /// 採集處理序排行，寫入 `perf.processes`（不支援時維持 `None`）。
+    fn sample_processes(&mut self, _perf: &mut PerformanceBatch) {}
+    /// 採集實體磁碟讀寫活動，寫入 `perf.disk_io`（不支援時維持 `None`）。
+    fn sample_disk_io(&mut self, _perf: &mut PerformanceBatch) {}
+    /// 採集 GPU 各引擎與視訊記憶體細項，寫入 `perf.gpu_detail`（不支援時維持 `None`）。
+    fn sample_gpu_detail(&mut self, _perf: &mut PerformanceBatch) {}
+    /// 採集記憶體細項，寫入 `perf.memory_detail`（不支援時維持 `None`）。
+    fn sample_memory_detail(&mut self, _perf: &mut PerformanceBatch) {}
+    /// 採集 ACPI 溫度區域，寫入 `perf.thermal_zones`（硬體未提供時為空清單，絕不造假）。
+    fn sample_thermal_zones(&mut self, _perf: &mut PerformanceBatch) {}
 }
 
 /// 集中式遙測匯流排（含頻道獨立最小採集間隔與 Manifest 權限遮罩輸出）。
@@ -110,6 +159,7 @@ pub struct TelemetryHub<P: TelemetryProvider> {
     last_sampled_ms: HashMap<TelemetryChannel, u64>,
     suspended: bool,
     latest: MaskedTelemetryBatch,
+    latest_performance: PerformanceBatch,
 }
 
 impl<P: TelemetryProvider> TelemetryHub<P> {
@@ -123,6 +173,7 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
             last_sampled_ms: HashMap::new(),
             suspended: false,
             latest: MaskedTelemetryBatch::default(),
+            latest_performance: PerformanceBatch::default(),
         }
     }
 
@@ -166,6 +217,12 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
     /// 設定是否進入全螢幕遊戲 / 鎖屏休眠狀態。
     pub fn set_suspended(&mut self, suspended: bool) {
         self.suspended = suspended;
+    }
+
+    /// 清除所有頻道的最近採集時間戳，強制下一次 `tick()` 立即重新採集全部已訂閱頻道
+    /// （供系統睡眠喚醒 `WM_POWERBROADCAST` 或裝置熱插拔時即時刷新使用）。
+    pub fn invalidate_intervals(&mut self) {
+        self.last_sampled_ms.clear();
     }
 
     fn channel_due(&self, channel: TelemetryChannel, now_ms: u64) -> bool {
@@ -236,8 +293,39 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
             self.last_sampled_ms
                 .insert(TelemetryChannel::GpuEngine, timestamp_ms);
         }
+        if self.channel_due(TelemetryChannel::MediaNowPlaying, timestamp_ms) {
+            self.provider.sample_media(&mut self.latest);
+            self.last_sampled_ms
+                .insert(TelemetryChannel::MediaNowPlaying, timestamp_ms);
+        }
+        self.tick_performance(timestamp_ms);
 
         &self.latest
+    }
+
+    /// 採集已訂閱且到期之進階效能頻道（無人訂閱的頻道完全不輪詢）。
+    fn tick_performance(&mut self, timestamp_ms: u64) {
+        type Sampler<P> = fn(&mut P, &mut PerformanceBatch);
+        let samplers: [(TelemetryChannel, Sampler<P>); 6] = [
+            (TelemetryChannel::CpuCores, P::sample_cpu_cores),
+            (TelemetryChannel::ProcessTop, P::sample_processes),
+            (TelemetryChannel::DiskIo, P::sample_disk_io),
+            (TelemetryChannel::GpuDetail, P::sample_gpu_detail),
+            (TelemetryChannel::MemoryDetail, P::sample_memory_detail),
+            (TelemetryChannel::ThermalZones, P::sample_thermal_zones),
+        ];
+        for (channel, sampler) in samplers {
+            if self.channel_due(channel, timestamp_ms) {
+                sampler(&mut self.provider, &mut self.latest_performance);
+                self.last_sampled_ms.insert(channel, timestamp_ms);
+            }
+        }
+    }
+
+    /// 取得最近一次採集之進階效能批次（未遮罩；跨沙盒邊界前由執行期依 Manifest 遮罩）。
+    #[must_use]
+    pub const fn latest_performance(&self) -> &PerformanceBatch {
+        &self.latest_performance
     }
 
     /// 取得最近一次採集之原始完整快照。
@@ -272,6 +360,8 @@ mod tests {
         audio: usize,
         system: usize,
         wireless: usize,
+        cores: usize,
+        processes: usize,
     }
 
     impl TelemetryProvider for CountingMockProvider {
@@ -351,6 +441,68 @@ mod tests {
                 charging: false,
                 protocol: "Bluetooth".to_string(),
             }]);
+        }
+
+        fn sample_cpu_cores(&mut self, perf: &mut PerformanceBatch) {
+            self.cores += 1;
+            perf.cpu_cores = Some(deskkit_common::CpuCoresSnapshot::default());
+        }
+
+        fn sample_processes(&mut self, perf: &mut PerformanceBatch) {
+            self.processes += 1;
+            perf.processes = Some(deskkit_common::ProcessSnapshot::default());
+        }
+    }
+
+    #[test]
+    fn performance_channels_poll_only_when_subscribed_and_respect_intervals() {
+        let mut hub = TelemetryHub::new(CountingMockProvider::default());
+
+        // 只訂閱基礎 CPU：進階效能頻道完全不得輪詢
+        hub.subscribe(TelemetryChannel::CpuUtility);
+        hub.tick(1_000);
+        assert_eq!(hub.provider.cores, 0);
+        assert_eq!(hub.provider.processes, 0);
+        assert!(hub.latest_performance().is_empty());
+
+        hub.subscribe(TelemetryChannel::CpuCores);
+        hub.subscribe(TelemetryChannel::ProcessTop);
+        hub.tick(2_000);
+        assert_eq!(hub.provider.cores, 1);
+        assert_eq!(hub.provider.processes, 1);
+
+        // 1 秒後：每核心 (950ms) 再採一次，處理序排行 (1900ms) 尚未到期
+        hub.tick(3_000);
+        assert_eq!(hub.provider.cores, 2);
+        assert_eq!(hub.provider.processes, 1);
+        hub.tick(4_000);
+        assert_eq!(hub.provider.processes, 2);
+
+        // 退訂後停止採集
+        hub.unsubscribe(TelemetryChannel::CpuCores);
+        hub.tick(5_000);
+        assert_eq!(hub.provider.cores, 3);
+
+        assert_eq!(
+            TelemetryChannel::from_permission_name("disk.io"),
+            Some(TelemetryChannel::DiskIo)
+        );
+        for ch in [
+            TelemetryChannel::CpuCores,
+            TelemetryChannel::ProcessTop,
+            TelemetryChannel::DiskIo,
+            TelemetryChannel::GpuDetail,
+            TelemetryChannel::MemoryDetail,
+            TelemetryChannel::ThermalZones,
+        ] {
+            assert_eq!(
+                TelemetryChannel::from_permission_name(ch.as_permission_name()),
+                Some(ch)
+            );
+            assert!(deskkit_common::is_known_telemetry_channel(
+                ch.as_permission_name()
+            ));
+            assert!(ch.default_min_interval_ms() >= 950);
         }
     }
 
