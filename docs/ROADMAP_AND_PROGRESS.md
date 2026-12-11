@@ -256,9 +256,12 @@ flowchart LR
   - `uninstall.ps1`：安裝目錄、捷徑、登錄項目皆移除。
   - 過程中修正：在安裝目錄內執行 `install.ps1` 會把自己當成來源而失敗（且已先刪掉 `packages`）；現在這種情況改為下載最新版。
   - 固定指令集基準後，`deskkit-runtime` 單元測試（7 個）通過，重新預編譯的 21 個套件由無 JIT 主程式載入通過。
+- **已實測（GitHub，2026-12-11）**：
+  - PR #1 的 CI 首次在 GitHub Actions 執行並通過（`check-all.ps1`、全部套件 AOT、無 JIT `--dry-run`、`cargo-deny`）。過程中修正兩個從未在 CI 上跑過才出現的問題：`cargo-deny` action 只能在 Linux 執行；工作區內部路徑相依被判為萬用字元版本（全部 crate 標為 `publish = false` 並開啟 `allow-wildcard-paths`）。
+  - 推送 `v0.1.0` 標籤後 `release.yml` 全部步驟成功，Release 含 zip、`.sha256`、`install.ps1`、`uninstall.ps1`。
+  - 以 `install.ps1`（帶 `GITHUB_TOKEN`）從該 Release 查詢版本、下載、SHA-256 校驗、安裝到暫存目錄；**在 GitHub runner 上預編譯的 21 個 `.cwasm` 於本機載入通過**（`--dry-run`），之後移除乾淨。
 - **未驗證**：
-  - `release.yml` 沒有在 GitHub Actions 上跑過（尚未推送任何標籤）。
-  - 從 GitHub Releases 下載的路徑（`irm … | iex`、版本查詢、SHA-256 校驗失敗時中止）：目前沒有任何 Release 可下載。
+  - 匿名下載與 `irm … | iex` 一行安裝：儲存庫為私人，匿名存取被拒，無法測試。SHA-256 不符時中止的分支也未實際觸發過。
   - `-Autostart`、安裝後實際啟動（未加 `-NoLaunch`）、預設安裝位置 `%LOCALAPPDATA%\Programs\DeskKit`、「設定 → 應用程式」內的移除按鈕。
   - 在另一台電腦（尤其是較舊的 CPU）載入本機打包的 `.cwasm`；沒有乾淨的 Windows 11 環境可測。
   - 儲存庫目前為私人，外部使用者無法下載（見 `docs/RELEASING.md`）。
