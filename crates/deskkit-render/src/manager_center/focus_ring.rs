@@ -147,6 +147,7 @@ mod tests {
             toggled: None,
             selected: None,
             container: None,
+            focus_group: None,
             region: Region::Content,
             ring,
             live: false,

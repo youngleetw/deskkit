@@ -178,15 +178,15 @@ mod providers {
         ScrollAmount_LargeIncrement, ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement,
         ToggleState, ToggleState_Off, ToggleState_On, UIA_AutomationIdPropertyId,
         UIA_ButtonControlTypeId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
-        UIA_FrameworkIdPropertyId, UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId,
-        UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsContentElementPropertyId,
-        UIA_IsControlElementPropertyId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
-        UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId, UIA_ListControlTypeId,
-        UIA_ListItemControlTypeId, UIA_LiveSettingPropertyId, UIA_LocalizedControlTypePropertyId,
-        UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID, UIA_PaneControlTypeId,
-        UIA_RadioButtonControlTypeId, UIA_ScrollPatternId, UIA_ScrollPatternNoScroll,
-        UIA_SelectionItemPatternId, UIA_SelectionPatternId, UIA_TabControlTypeId,
-        UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
+        UIA_EditControlTypeId, UIA_FrameworkIdPropertyId, UIA_GroupControlTypeId,
+        UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
+        UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsDialogPropertyId,
+        UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
+        UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_LiveSettingPropertyId,
+        UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID,
+        UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollPatternId,
+        UIA_ScrollPatternNoScroll, UIA_SelectionItemPatternId, UIA_SelectionPatternId,
+        UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
         UiaHostProviderFromHwnd, UiaRect,
     };
     use windows::core::{BOOL, BSTR, Error, IUnknown, IUnknownImpl, Interface, Result, implement};
@@ -299,13 +299,16 @@ mod providers {
         match role {
             NodeRole::Root | NodeRole::Pane | NodeRole::Dialog => UIA_PaneControlTypeId.0,
             NodeRole::Container(ContainerKind::TabList) => UIA_TabControlTypeId.0,
-            NodeRole::Container(ContainerKind::RadioGroup) => UIA_GroupControlTypeId.0,
+            NodeRole::Container(ContainerKind::RadioGroup | ContainerKind::Group) => {
+                UIA_GroupControlTypeId.0
+            }
             NodeRole::Container(ContainerKind::List) => UIA_ListControlTypeId.0,
             NodeRole::Item(Role::Button | Role::Toggle) => UIA_ButtonControlTypeId.0,
             NodeRole::Item(Role::Radio) => UIA_RadioButtonControlTypeId.0,
             NodeRole::Item(Role::TabItem) => UIA_TabItemControlTypeId.0,
             NodeRole::Item(Role::ListItem) => UIA_ListItemControlTypeId.0,
             NodeRole::Item(Role::Text) => UIA_TextControlTypeId.0,
+            NodeRole::Item(Role::Edit) => UIA_EditControlTypeId.0,
         }
     }
 
@@ -370,7 +373,14 @@ mod providers {
         }
 
         fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
-            null_result()
+            // 由原生子視窗代管的節點（搜尋欄）：UI Automation 合併該視窗的原生提供者（值、文字模式），
+            // 名稱與控制類型以這裡提供的為準
+            let hosted = self.with_node(|_, _, node| Ok(node.hosted_hwnd))?;
+            if hosted == 0 {
+                return null_result();
+            }
+            // SAFETY: hosted 為管理中心擁有、仍存活的子視窗（快照只在視窗存在期間更新，銷毀前已中斷提供者）。
+            unsafe { UiaHostProviderFromHwnd(windows::Win32::Foundation::HWND(hosted as *mut _)) }
         }
     }
 
@@ -881,6 +891,24 @@ impl ManagerUia {
         Some(unsafe { UiaReturnRawElementProvider(hwnd, wparam, lparam, &self.root) })
     }
 
+    /// 原生子視窗（搜尋欄）收到 `WM_GETOBJECT`（`UiaRootObjectId`）時：回傳樹中代管它的節點，
+    /// 讓 UI Automation 把子視窗與該節點視為同一個元素（否則子視窗會以沒有名稱的窗格重複出現）。
+    /// 快照中沒有該節點（例如不在小工具庫分頁）時回傳 `None`，由子視窗照常處理。
+    pub fn answer_hosted(&self, child: HWND, wparam: WPARAM, key: &str) -> Option<LRESULT> {
+        lock(&self.shared).tree.find(key)?;
+        let provider = providers::simple_for(&self.shared, key)?;
+        // SAFETY: `child` 是管理中心擁有、仍存活的子視窗，正在處理它自己的 `WM_GETOBJECT`；
+        // UI Automation 依規格接管回傳的參考。
+        Some(unsafe {
+            UiaReturnRawElementProvider(
+                child,
+                wparam,
+                LPARAM(isize::try_from(UiaRootObjectId).unwrap_or(-25)),
+                &provider,
+            )
+        })
+    }
+
     /// 取出 UI Automation 排入的要求。
     pub fn take_requests(&self) -> Vec<UiaRequest> {
         std::mem::take(&mut lock(&self.shared).requests)
@@ -987,6 +1015,7 @@ mod tests {
             selected: None,
             live: false,
             scroll: None,
+            hosted_hwnd: 0,
         }
     }
 
