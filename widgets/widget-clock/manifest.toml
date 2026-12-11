@@ -67,9 +67,11 @@ label = "農曆典藏"
 [[actions]]
 id = "cycle_style"
 label = "切換時鐘風格"
+button_label = "切換"
 description = "在經典、世界時鐘、極簡巨字與農曆典藏風格間輪替"
 
 [[actions]]
 id = "toggle_24h"
 label = "切換 24H / 12H"
+button_label = "切換"
 description = "即時切換 24 小時制與 AM/PM 顯示"

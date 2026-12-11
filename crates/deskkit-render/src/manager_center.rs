@@ -12,8 +12,12 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use deskkit_common::consent::{AUTHOR_UNVERIFIED_NOTE, OFFICIAL_ID_WARNING, permission_items};
 use deskkit_common::package::PackageSource;
-use deskkit_common::{ColorRgba, ConfigFieldType, ThemeMode, WidgetManifest, WidgetSize};
+use deskkit_common::{
+    ColorRgba, ConfigFieldType, ConsentSummary, ThemeMode, WidgetManifest, WidgetSize,
+    resolve_effective_theme,
+};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
@@ -53,8 +57,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_CLOSE, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_PAINT,
-    WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_QUIT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -125,6 +130,17 @@ pub struct ManagerWidgetEntry {
     pub config_values: BTreeMap<String, String>,
     /// 已啟用卻未顯示在桌面時的原因（例如桌面已無空位）；正常顯示時為 `None`
     pub status_note: Option<String>,
+    /// 已啟用但載入失敗（可重試）；管理中心在該列提供「重試」與「開啟日誌資料夾」
+    pub load_failed: bool,
+}
+
+/// 安裝同意面板的內容（權限清單與「取代 vA → vB」由 `deskkit-common` 的 [`ConsentSummary`] 提供）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagerConsentView {
+    /// 結構化的同意資料（與 `wgt install` 終端機文字同一來源）
+    pub summary: ConsentSummary,
+    /// 使用者選擇的來源資料夾
+    pub source_dir: String,
 }
 
 /// 管理中心回傳之單一小工具獨立設定與啟用狀態更新。
@@ -155,8 +171,20 @@ pub struct ManagerActionTrigger {
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ManagerCenterInput {
-    /// 目前主題模式
+    /// 使用者手動選擇的主題（`theme_follows_system` 為 `true` 時不使用）
     pub theme: ThemeMode,
+    /// 外觀「自動（跟隨系統）」
+    pub theme_follows_system: bool,
+    /// Windows 應用程式模式目前是否為淺色（宿主讀取）
+    pub system_light: bool,
+    /// Windows 高對比是否開啟（開啟時外觀選擇器停用）
+    pub system_high_contrast: bool,
+    /// 顯示首次使用的歡迎說明（使用者按「知道了」後由宿主記錄，不再顯示）
+    pub show_welcome: bool,
+    /// 開啟時直接切到這個小工具的設定頁（右鍵選單「設定此小工具」）
+    pub initial_widget_id: Option<String>,
+    /// 開啟時即顯示的安裝同意面板（實機流程由 [`ManagerHostEvent::ReviewInstall`] 帶入；預覽圖使用此欄位）
+    pub pending_consent: Option<ManagerConsentView>,
     /// 是否鎖定桌面小工具拖移
     pub locked: bool,
     /// 是否暫時隱藏全部小工具
@@ -207,8 +235,10 @@ pub enum ManagerTaskStatus {
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ManagerCenterResult {
-    /// 選定的全域主題
+    /// 使用者手動選擇的主題（`theme_follows_system` 為 `true` 時不使用）
     pub theme: ThemeMode,
+    /// 外觀「自動（跟隨系統）」
+    pub theme_follows_system: bool,
     /// 是否鎖定位置
     pub locked: bool,
     /// 是否暫時隱藏全部小工具
@@ -221,9 +251,8 @@ pub struct ManagerCenterResult {
     pub widgets: Vec<ManagerWidgetUpdate>,
     /// 各小工具待執行的專屬動作
     pub triggered_actions: Vec<ManagerActionTrigger>,
-    /// 若使用者於「套件與診斷」選取了新套件資料夾進行獨立安裝或升級，此處回傳該資料夾路徑
-    pub install_package_dir: Option<PathBuf>,
-    /// 使用者要求移除的小工具套件 ID 清單（獨立安裝者刪除檔案；內建者改為隱藏，可還原）
+    /// 使用者要求移除的小工具套件 ID 清單（可在數秒內「復原」：獨立安裝者先移到待刪除位置，
+    /// 逾時才真正刪除並清除其資料；內建者改為隱藏，可隨時還原）
     pub uninstall_widget_ids: Vec<String>,
     /// 是否要求還原所有已移除的內建小工具
     pub restore_bundled: bool,
@@ -251,7 +280,35 @@ pub enum ManagerHostEvent<'a> {
     },
     /// 使用者要求匯出診斷包（宿主負責詢問存放位置並在背景執行）
     ExportDiagnostics,
+    /// 使用者選了套件資料夾：宿主驗證、計算同意當下的雜湊並保留待安裝工作，把同意面板資料填入 `consent`
+    /// （驗證失敗時宿主已向使用者說明原因，`consent` 保持 `None`）
+    ReviewInstall {
+        /// 使用者選擇的資料夾
+        dir: &'a Path,
+        /// 同意面板資料
+        consent: &'a mut Option<ConsentSummary>,
+    },
+    /// 使用者在同意面板的選擇（`true` = 安裝；`false` = 取消，宿主丟棄待安裝工作）
+    ConfirmInstall(bool),
+    /// 使用者關閉首次使用的歡迎說明
+    DismissWelcome,
+    /// 開啟日誌資料夾
+    OpenLogFolder,
+    /// 重試載入失敗的小工具
+    RetryWidget(&'a str),
+    /// 復原剛剛的移除
+    UndoRemoval(&'a str),
+    /// 系統外觀（深淺色、高對比）改變：宿主重新讀取並套用到桌面小工具，回填目前狀態
+    SystemAppearance {
+        /// Windows 應用程式模式是否為淺色
+        light: &'a mut bool,
+        /// 是否開啟高對比
+        high_contrast: &'a mut bool,
+    },
 }
+
+/// 移除後可「復原」的時間。
+pub const UNDO_REMOVAL_WINDOW: Duration = Duration::from_secs(8);
 
 /// 管理中心外部原生對話框與即時套用回呼（所有修改無需按下套用即刻同步桌面，全由宿主透過標準介面提供）。
 pub struct ManagerHostCallbacks<'a> {
@@ -287,6 +344,20 @@ enum HitId {
     ConfigTextEdit(usize, String),
     WidgetAction(usize, usize),
     WidgetUninstall(usize),
+    WelcomeDismiss,
+    RetryWidget(usize),
+    OpenLogFolder,
+    UndoRemoval,
+    ConsentInstall,
+    ConsentCancel,
+}
+
+/// 剛移除、仍可復原的小工具。
+#[derive(Debug, Clone)]
+struct PendingUndo {
+    widget_id: String,
+    name: String,
+    until: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -404,7 +475,22 @@ fn widget_sidebar_icon(widget_id: &str) -> &'static str {
 #[allow(clippy::struct_excessive_bools)]
 struct ManagerUiState {
     active_tab: usize,
+    /// 實際使用的主題（決定管理中心配色；由下面四個欄位計算）
     theme: ThemeMode,
+    /// 使用者手動選擇的主題
+    preferred_theme: ThemeMode,
+    theme_follows_system: bool,
+    system_light: bool,
+    system_high_contrast: bool,
+    show_welcome: bool,
+    /// 顯示中的安裝同意面板
+    consent: Option<ManagerConsentView>,
+    /// 同意面板權限清單的捲動位移（DIP）
+    consent_scroll: f32,
+    /// 同意面板權限清單可捲動的最大值（由繪製結果回填）
+    consent_scroll_max: f32,
+    /// 剛移除、仍可復原的小工具
+    undo: Option<PendingUndo>,
     locked: bool,
     hidden_all: bool,
     sonoma_fade: bool,
@@ -414,7 +500,6 @@ struct ManagerUiState {
     wireless_summary: String,
     widgets: Vec<ManagerWidgetEntry>,
     triggered_actions: Vec<ManagerActionTrigger>,
-    install_package_dir: Option<PathBuf>,
     uninstall_widget_ids: Vec<String>,
     restore_bundled: bool,
     removed_bundled_count: usize,
@@ -448,6 +533,53 @@ struct ManagerUiState {
     animating: bool,
 }
 
+/// 各小工具開關、尺寸與設定控制項的初始彈簧值。
+fn initial_widget_springs(widgets: &[ManagerWidgetEntry]) -> HashMap<String, SpringVal> {
+    let mut springs = HashMap::with_capacity(32);
+    for (i, entry) in widgets.iter().enumerate() {
+        springs.insert(
+            format!("w_en:{i}"),
+            SpringVal::new(if entry.enabled { 1.0 } else { 0.0 }),
+        );
+        let sz_idx = entry
+            .manifest
+            .widget
+            .sizes
+            .iter()
+            .position(|&s| s == entry.selected_size)
+            .unwrap_or(0);
+        #[allow(clippy::cast_precision_loss)]
+        springs.insert(format!("w_sz:{i}"), SpringVal::new(sz_idx as f32));
+
+        for field in &entry.manifest.config {
+            let val = entry
+                .config_values
+                .get(&field.key)
+                .map_or(field.default.as_str(), String::as_str);
+            match field.field_type {
+                ConfigFieldType::Bool => {
+                    let on = val == "true" || val == "1";
+                    springs.insert(
+                        format!("cfg:{i}:{}", field.key),
+                        SpringVal::new(if on { 1.0 } else { 0.0 }),
+                    );
+                }
+                ConfigFieldType::Choice => {
+                    let idx = field
+                        .options
+                        .iter()
+                        .position(|o| o.value == val)
+                        .unwrap_or(0);
+                    #[allow(clippy::cast_precision_loss)]
+                    springs.insert(format!("cfg:{i}:{}", field.key), SpringVal::new(idx as f32));
+                }
+                ConfigFieldType::Text | ConfigFieldType::Number => {}
+            }
+        }
+    }
+    springs
+}
+
 impl ManagerUiState {
     fn from_input(input: &ManagerCenterInput, animate_entrance: bool, initial_tab: usize) -> Self {
         let mut entrance = SpringVal::new(if animate_entrance { 0.0 } else { 1.0 });
@@ -455,54 +587,25 @@ impl ManagerUiState {
 
         let max_tab = 1 + input.widgets.len();
         let tab = initial_tab.min(max_tab);
-        let mut springs = HashMap::with_capacity(32);
-
-        for (i, entry) in input.widgets.iter().enumerate() {
-            springs.insert(
-                format!("w_en:{i}"),
-                SpringVal::new(if entry.enabled { 1.0 } else { 0.0 }),
-            );
-            let sz_idx = entry
-                .manifest
-                .widget
-                .sizes
-                .iter()
-                .position(|&s| s == entry.selected_size)
-                .unwrap_or(0);
-            #[allow(clippy::cast_precision_loss)]
-            springs.insert(format!("w_sz:{i}"), SpringVal::new(sz_idx as f32));
-
-            for field in &entry.manifest.config {
-                let val = entry
-                    .config_values
-                    .get(&field.key)
-                    .map_or(field.default.as_str(), String::as_str);
-                match field.field_type {
-                    ConfigFieldType::Bool => {
-                        let on = val == "true" || val == "1";
-                        springs.insert(
-                            format!("cfg:{i}:{}", field.key),
-                            SpringVal::new(if on { 1.0 } else { 0.0 }),
-                        );
-                    }
-                    ConfigFieldType::Choice => {
-                        let idx = field
-                            .options
-                            .iter()
-                            .position(|o| o.value == val)
-                            .unwrap_or(0);
-                        #[allow(clippy::cast_precision_loss)]
-                        springs
-                            .insert(format!("cfg:{i}:{}", field.key), SpringVal::new(idx as f32));
-                    }
-                    ConfigFieldType::Text | ConfigFieldType::Number => {}
-                }
-            }
-        }
-
+        let springs = initial_widget_springs(&input.widgets);
+        let effective = resolve_effective_theme(
+            input.theme_follows_system,
+            input.theme,
+            input.system_light,
+            input.system_high_contrast,
+        );
         Self {
             active_tab: tab,
-            theme: input.theme,
+            theme: effective,
+            preferred_theme: input.theme,
+            theme_follows_system: input.theme_follows_system,
+            system_light: input.system_light,
+            system_high_contrast: input.system_high_contrast,
+            show_welcome: input.show_welcome,
+            consent: input.pending_consent.clone(),
+            consent_scroll: 0.0,
+            consent_scroll_max: 0.0,
+            undo: None,
             locked: input.locked,
             hidden_all: input.hidden_all,
             sonoma_fade: input.sonoma_fade,
@@ -512,7 +615,6 @@ impl ManagerUiState {
             wireless_summary: input.wireless_summary.clone(),
             widgets: input.widgets.clone(),
             triggered_actions: Vec::new(),
-            install_package_dir: None,
             uninstall_widget_ids: Vec::new(),
             restore_bundled: false,
             removed_bundled_count: input.removed_bundled_count,
@@ -528,7 +630,9 @@ impl ManagerUiState {
             sidebar_sys_pill_y: SpringVal::new(sidebar_sys_y(tab)),
             sidebar_widget_pill_y: SpringVal::new(sidebar_widget_local_y(tab)),
             #[allow(clippy::cast_precision_loss)]
-            theme_seg_x: SpringVal::new(theme_to_seg_index(input.theme) as f32),
+            theme_seg_x: SpringVal::new(
+                theme_to_seg_index(input.theme_follows_system, input.theme) as f32,
+            ),
             toggle_locked_anim: SpringVal::new(if input.locked { 1.0 } else { 0.0 }),
             toggle_hidden_anim: SpringVal::new(if input.hidden_all { 1.0 } else { 0.0 }),
             toggle_sonoma_anim: SpringVal::new(if input.sonoma_fade { 1.0 } else { 0.0 }),
@@ -545,9 +649,23 @@ impl ManagerUiState {
         self.springs.get(key).map_or(fallback, |s| s.current)
     }
 
+    /// 依外觀偏好與系統狀態重新計算實際主題；有改變時回傳 `true`。
+    fn recompute_theme(&mut self) -> bool {
+        let next = resolve_effective_theme(
+            self.theme_follows_system,
+            self.preferred_theme,
+            self.system_light,
+            self.system_high_contrast,
+        );
+        let changed = next != self.theme;
+        self.theme = next;
+        changed
+    }
+
     fn sync_targets(&mut self) {
         #[allow(clippy::cast_precision_loss)]
-        self.theme_seg_x.set(theme_to_seg_index(self.theme) as f32);
+        self.theme_seg_x
+            .set(theme_to_seg_index(self.theme_follows_system, self.preferred_theme) as f32);
         self.toggle_locked_anim
             .set(if self.locked { 1.0 } else { 0.0 });
         self.toggle_hidden_anim
@@ -649,7 +767,8 @@ impl ManagerUiState {
     }
 
     fn to_result(&self) -> ManagerCenterResult {
-        let mut updates: Vec<ManagerWidgetUpdate> = self
+        // 允許全部停用：桌面上不顯示任何小工具是合法狀態（管理中心顯示空狀態說明）
+        let updates: Vec<ManagerWidgetUpdate> = self
             .widgets
             .iter()
             .map(|w| ManagerWidgetUpdate {
@@ -659,18 +778,15 @@ impl ManagerUiState {
                 config_values: w.config_values.clone(),
             })
             .collect();
-        if !updates.is_empty() && !updates.iter().any(|u| u.enabled) {
-            updates[0].enabled = true;
-        }
         ManagerCenterResult {
-            theme: self.theme,
+            theme: self.preferred_theme,
+            theme_follows_system: self.theme_follows_system,
             locked: self.locked,
             hidden_all: self.hidden_all,
             sonoma_fade: self.sonoma_fade,
             reset_layout: self.reset_layout,
             widgets: updates,
             triggered_actions: self.triggered_actions.clone(),
-            install_package_dir: self.install_package_dir.clone(),
             uninstall_widget_ids: self.uninstall_widget_ids.clone(),
             restore_bundled: self.restore_bundled,
         }
@@ -695,20 +811,47 @@ fn apply_task_status(
     }
 }
 
-const fn theme_to_seg_index(mode: ThemeMode) -> usize {
-    match mode {
-        ThemeMode::Dark => 0,
-        ThemeMode::Light => 1,
-        ThemeMode::Tinted | ThemeMode::HighContrast => 2,
+/// 外觀分段控制的標籤（索引 0 為「自動」）。
+const THEME_SEG_LABELS: [&str; 4] = ["自動", "深色", "淺色", "桌布著色"];
+
+const fn theme_to_seg_index(follows_system: bool, preferred: ThemeMode) -> usize {
+    if follows_system {
+        return 0;
+    }
+    match preferred {
+        ThemeMode::Dark => 1,
+        ThemeMode::Light => 2,
+        ThemeMode::Tinted | ThemeMode::HighContrast => 3,
     }
 }
 
-const fn seg_index_to_theme(idx: usize) -> ThemeMode {
+/// 分段索引 → `(跟隨系統, 手動主題)`；選「自動」時保留原本的手動主題。
+const fn seg_index_to_theme(idx: usize, current: ThemeMode) -> (bool, ThemeMode) {
     match idx {
-        1 => ThemeMode::Light,
-        2 => ThemeMode::Tinted,
-        _ => ThemeMode::Dark,
+        0 => (true, current),
+        2 => (false, ThemeMode::Light),
+        3 => (false, ThemeMode::Tinted),
+        _ => (false, ThemeMode::Dark),
     }
+}
+
+/// 開啟時的分頁：指定了小工具且存在時切到它的設定頁，否則為第一頁。
+fn initial_tab_for(input: &ManagerCenterInput) -> usize {
+    input
+        .initial_widget_id
+        .as_deref()
+        .and_then(|id| {
+            input
+                .widgets
+                .iter()
+                .position(|w| w.manifest.widget.id == id)
+        })
+        .map_or(0, |i| i + 2)
+}
+
+/// 是否沒有任何小工具顯示在桌面上（空狀態）。
+fn no_widget_enabled(widgets: &[ManagerWidgetEntry]) -> bool {
+    !widgets.iter().any(|w| w.enabled)
 }
 
 const fn size_label_zh(size: WidgetSize) -> &'static str {
@@ -835,7 +978,6 @@ impl WindowRuntime<'_, '_> {
         self.ui.triggered_actions.clear();
         // 安裝在宿主背景執行，完成時才透過 `PollTask` 回報清單改變；這裡只處理同步完成的移除與還原
         let packages_changed = !self.ui.uninstall_widget_ids.is_empty() || self.ui.restore_bundled;
-        self.ui.install_package_dir = None;
         self.ui.uninstall_widget_ids.clear();
         self.ui.restore_bundled = false;
         if packages_changed {
@@ -861,12 +1003,58 @@ impl WindowRuntime<'_, '_> {
         let tab = self.ui.active_tab.min(1);
         let banner = self.ui.status_banner.take();
         let busy = self.ui.busy_task.take();
+        let undo = self.ui.undo.take();
+        let consent = self.ui.consent.take();
         let sidebar_scroll = self.ui.sidebar_scroll;
         self.ui = ManagerUiState::from_input(&input, false, tab);
         self.ui.status_banner = banner;
         self.ui.busy_task = busy;
+        self.ui.undo = undo;
+        self.ui.consent = consent;
         self.ui.sidebar_scroll = sidebar_scroll;
         self.ui.animating = true;
+    }
+
+    /// 復原期限已過時收起「復原」按鈕與訊息；有改變時回傳 `true`（需要重繪）。
+    fn expire_undo(&mut self, now: Instant) -> bool {
+        if self.ui.undo.as_ref().is_some_and(|u| now >= u.until) {
+            self.ui.undo = None;
+            self.ui.status_banner = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 關閉同意面板並把使用者的選擇告訴宿主。
+    fn close_consent(&mut self, install: bool) {
+        if self.ui.consent.take().is_none() {
+            return;
+        }
+        self.ui.consent_scroll = 0.0;
+        let _ = (self.callbacks.on_event)(ManagerHostEvent::ConfirmInstall(install));
+        if install {
+            let _ = self.poll_host_task();
+        } else {
+            self.ui.status_banner = Some("已取消安裝，未變更任何小工具".to_string());
+        }
+    }
+
+    /// 系統外觀改變：向宿主取得最新狀態（宿主同時更新桌面小工具），必要時切換管理中心配色。
+    fn refresh_system_appearance(&mut self, hwnd: HWND) {
+        let mut light = self.ui.system_light;
+        let mut high_contrast = self.ui.system_high_contrast;
+        let _ = (self.callbacks.on_event)(ManagerHostEvent::SystemAppearance {
+            light: &mut light,
+            high_contrast: &mut high_contrast,
+        });
+        self.ui.system_light = light;
+        self.ui.system_high_contrast = high_contrast;
+        if self.ui.recompute_theme() {
+            apply_dwm_chrome(hwnd, !matches!(self.ui.theme, ThemeMode::Light));
+        }
+        self.ui.last_frame = Instant::now();
+        self.redraw(hwnd);
     }
 
     /// 向宿主查詢背景工作狀態並更新畫面；狀態有變化時回傳 `true`（需要重繪）。
@@ -924,10 +1112,24 @@ impl WindowRuntime<'_, '_> {
                 }
             }
             HitId::ThemeSeg(idx) => {
-                self.ui.theme = seg_index_to_theme(idx);
+                if self.ui.system_high_contrast {
+                    return;
+                }
+                let (follows, preferred) = seg_index_to_theme(idx, self.ui.preferred_theme);
+                self.ui.theme_follows_system = follows;
+                self.ui.preferred_theme = preferred;
+                self.ui.recompute_theme();
                 self.ui.animating = true;
                 apply_dwm_chrome(hwnd, !matches!(self.ui.theme, ThemeMode::Light));
                 live_changed = true;
+            }
+            HitId::WelcomeDismiss
+            | HitId::RetryWidget(_)
+            | HitId::OpenLogFolder
+            | HitId::UndoRemoval
+            | HitId::ConsentInstall
+            | HitId::ConsentCancel => {
+                self.handle_feedback_click(&hit);
             }
             HitId::ToggleLocked => {
                 self.ui.locked = !self.ui.locked;
@@ -954,14 +1156,25 @@ impl WindowRuntime<'_, '_> {
                     return;
                 }
                 if let Some(dir) = (self.callbacks.pick_package_folder)() {
-                    self.ui.install_package_dir = Some(dir);
                     self.ui.status_banner = None;
-                    // 宿主驗證並徵求同意後，在背景預編譯與安裝；完成時由 `PollTask` 回報
-                    self.emit_live_change();
-                    let _ = self.poll_host_task();
-                    if self.ui.busy_task.is_none() && self.ui.status_banner.is_none() {
-                        self.ui.status_banner =
-                            Some("沒有安裝任何小工具（已取消，或套件無效）".to_string());
+                    // 宿主驗證並計算雜湊後回傳同意面板資料；使用者在面板按「安裝」才開始背景安裝
+                    let mut consent: Option<ConsentSummary> = None;
+                    let _ = (self.callbacks.on_event)(ManagerHostEvent::ReviewInstall {
+                        dir: &dir,
+                        consent: &mut consent,
+                    });
+                    match consent {
+                        Some(summary) => {
+                            self.ui.consent = Some(ManagerConsentView {
+                                summary,
+                                source_dir: dir.display().to_string(),
+                            });
+                            self.ui.consent_scroll = 0.0;
+                        }
+                        None => {
+                            self.ui.status_banner =
+                                Some("沒有安裝任何小工具（套件無效）".to_string());
+                        }
                     }
                 }
                 // SAFETY: 對話框關閉後取回前景焦點。
@@ -1002,16 +1215,10 @@ impl WindowRuntime<'_, '_> {
                 self.ui.animating = true;
             }
             HitId::WidgetEnabledToggle(idx) => {
-                if let Some(entry) = self.ui.widgets.get(idx) {
-                    let next = !entry.enabled;
-                    let enabled_cnt = self.ui.widgets.iter().filter(|w| w.enabled).count();
-                    if next || enabled_cnt > 1 {
-                        if let Some(m) = self.ui.widgets.get_mut(idx) {
-                            m.enabled = next;
-                            self.ui.animating = true;
-                            live_changed = true;
-                        }
-                    }
+                if let Some(entry) = self.ui.widgets.get_mut(idx) {
+                    entry.enabled = !entry.enabled;
+                    self.ui.animating = true;
+                    live_changed = true;
                 }
             }
             HitId::WidgetSizeSeg(w_idx, s_idx) => {
@@ -1111,14 +1318,14 @@ impl WindowRuntime<'_, '_> {
                 if let Some(entry) = self.ui.widgets.get(w_idx) {
                     let id = entry.manifest.widget.id.clone();
                     let name = entry.manifest.widget.name.clone();
-                    let bundled = entry.source == PackageSource::Bundled;
                     if !self.ui.uninstall_widget_ids.contains(&id) {
-                        self.ui.uninstall_widget_ids.push(id);
+                        self.ui.uninstall_widget_ids.push(id.clone());
                     }
-                    self.ui.status_banner = Some(if bundled {
-                        format!("已移除「{name}」（可在「套件與診斷」還原內建小工具）")
-                    } else {
-                        format!("已移除「{name}」")
+                    self.ui.status_banner = Some(format!("已移除「{name}」"));
+                    self.ui.undo = Some(PendingUndo {
+                        widget_id: id,
+                        name,
+                        until: Instant::now() + UNDO_REMOVAL_WINDOW,
                     });
                     live_changed = true;
                 }
@@ -1135,6 +1342,53 @@ impl WindowRuntime<'_, '_> {
         }
         self.ui.last_frame = Instant::now();
         self.redraw(hwnd);
+    }
+
+    /// 歡迎說明、載入失敗、復原移除與安裝同意面板的按鈕。
+    fn handle_feedback_click(&mut self, hit: &HitId) {
+        match hit {
+            HitId::WelcomeDismiss => {
+                self.ui.show_welcome = false;
+                let _ = (self.callbacks.on_event)(ManagerHostEvent::DismissWelcome);
+            }
+            HitId::OpenLogFolder => {
+                let _ = (self.callbacks.on_event)(ManagerHostEvent::OpenLogFolder);
+            }
+            HitId::RetryWidget(idx) => {
+                let Some(entry) = self.ui.widgets.get(*idx) else {
+                    return;
+                };
+                let id = entry.manifest.widget.id.clone();
+                let name = entry.manifest.widget.name.clone();
+                let _ = (self.callbacks.on_event)(ManagerHostEvent::RetryWidget(&id));
+                let mut notes: BTreeMap<String, String> = BTreeMap::new();
+                let _ = (self.callbacks.on_event)(ManagerHostEvent::QueryNotes(&mut notes));
+                let mut still_failed = false;
+                for entry in &mut self.ui.widgets {
+                    entry.status_note = notes.get(&entry.manifest.widget.id).cloned();
+                    if entry.manifest.widget.id == id {
+                        entry.load_failed = entry.load_failed && entry.status_note.is_some();
+                        still_failed = entry.load_failed;
+                    }
+                }
+                self.ui.status_banner = Some(if still_failed {
+                    format!("「{name}」仍無法載入，請開啟日誌資料夾查看原因")
+                } else {
+                    format!("已重新載入「{name}」")
+                });
+            }
+            HitId::UndoRemoval => {
+                let Some(undo) = self.ui.undo.take() else {
+                    return;
+                };
+                let _ = (self.callbacks.on_event)(ManagerHostEvent::UndoRemoval(&undo.widget_id));
+                self.ui.status_banner = Some(format!("已復原「{}」", undo.name));
+                self.refresh_from_host();
+            }
+            HitId::ConsentInstall => self.close_consent(true),
+            HitId::ConsentCancel => self.close_consent(false),
+            _ => {}
+        }
     }
 
     fn step_number_config(&mut self, w_idx: usize, key: &str, is_inc: bool) {
@@ -1184,7 +1438,7 @@ pub fn show_manager_center(
             radius: MANAGER_RADIUS_DIP,
             scale: 1.0,
         },
-        ui: ManagerUiState::from_input(input, true, 0),
+        ui: ManagerUiState::from_input(input, true, initial_tab_for(input)),
         dpi_scale: 1.0,
         callbacks,
         dragging: false,
@@ -1344,7 +1598,7 @@ pub fn show_manager_center(
             // 管理中心開啟期間同步推進桌面小工具的拖移落點預覽、自動磁吸歸位、彈簧動畫與遙測刷新
             let desktop_busy = (runtime.callbacks.on_event)(ManagerHostEvent::DesktopTick);
             // 背景工作（安裝、匯出診斷包）進度：只查詢通道，不阻塞訊息迴圈
-            if runtime.poll_host_task() {
+            if runtime.poll_host_task() | runtime.expire_undo(Instant::now()) {
                 runtime.ui.last_frame = Instant::now();
                 runtime.redraw(hwnd);
             }
@@ -1359,6 +1613,11 @@ pub fn show_manager_center(
         if runtime.timer_running {
             let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
             runtime.timer_running = false;
+        }
+        // 同意面板開著就關閉視窗 = 取消安裝（宿主丟棄待安裝工作）
+        if runtime.ui.consent.is_some() {
+            runtime.ui.consent = None;
+            let _ = (runtime.callbacks.on_event)(ManagerHostEvent::ConfirmInstall(false));
         }
         // 退場：縮小並淡出。動畫在合成器執行緒上推進，這裡只需讓訊息佇列繼續運轉到動畫結束
         if let Presenter::Composition(host) = &runtime.presenter {
@@ -1639,6 +1898,12 @@ unsafe extern "system" fn manager_wndproc(
                 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                 let delta = f32::from(((wparam.0 >> 16) & 0xFFFF) as i16);
                 let step = -(delta / 120.0) * 32.0;
+                if rt.ui.consent.is_some() {
+                    rt.ui.consent_scroll =
+                        (rt.ui.consent_scroll + step).clamp(0.0, rt.ui.consent_scroll_max);
+                    rt.redraw(hwnd);
+                    return LRESULT(0);
+                }
                 let mut pt = POINT::default();
                 let mut wr = RECT::default();
                 let in_sidebar = if GetCursorPos(&raw mut pt).is_ok()
@@ -1727,8 +1992,20 @@ unsafe extern "system" fn manager_wndproc(
                 }
                 LRESULT(0)
             }
+            WM_SETTINGCHANGE => {
+                // 深淺色（ImmersiveColorSet）或高對比切換：跟隨系統時即時改變配色
+                rt.refresh_system_appearance(hwnd);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_KEYDOWN => {
                 let vk = u16::try_from(wparam.0).unwrap_or(0);
+                // 同意面板開啟時：Esc 與 Enter 都是「取消」（預設按鈕），不關閉管理中心
+                if rt.ui.consent.is_some() && (vk == VK_ESCAPE.0 || vk == VK_RETURN.0) {
+                    rt.close_consent(false);
+                    rt.ui.last_frame = Instant::now();
+                    rt.redraw(hwnd);
+                    return LRESULT(0);
+                }
                 if vk == VK_ESCAPE.0 {
                     rt.accepted = false;
                     rt.done = true;
@@ -2266,6 +2543,11 @@ unsafe fn paint_manager_window(
             radiusY: MANAGER_RADIUS_DIP - 0.5,
         };
         ctx.DrawRoundedRectangle(&raw const edge_rr, &edge_brush, 1.0, None);
+
+        // 6. 安裝同意面板：蓋在整個視窗上，期間只接受面板內的按鈕
+        if ui.consent.is_some() {
+            paint_consent_sheet(ctx, dwrite, colors, ui)?;
+        }
         Ok(())
     }
 }
@@ -2289,10 +2571,27 @@ impl PageCtx<'_> {
         &self.gpu.dwrite_factory
     }
 
-    /// 頁面標題（左）與一次性的操作結果訊息（右）；回傳第一張卡片的頂端。
-    unsafe fn header(&self, title: &str, status: Option<&str>) -> Result<f32, RenderError> {
+    /// 頁面標題（左）與一次性的操作結果訊息（右；剛移除小工具時附「復原」按鈕）；回傳第一張卡片的頂端。
+    unsafe fn header(&self, title: &str, ui: &mut ManagerUiState) -> Result<f32, RenderError> {
         // SAFETY: 呼叫端保證位於有效繪製階段。
         unsafe {
+            let mut status_right = self.x1 - CARD_PAD;
+            if ui.undo.is_some() {
+                let rect = self.button_right(
+                    self.x1 - CARD_PAD,
+                    self.top,
+                    24.0,
+                    "復原",
+                    ButtonKind::Normal,
+                    ui.hovered == Some(HitId::UndoRemoval),
+                )?;
+                ui.hits.push(HitZone {
+                    id: HitId::UndoRemoval,
+                    rect,
+                });
+                status_right = rect.left - 10.0;
+            }
+            let status = ui.status_banner.as_deref();
             let title_w = measure_ui_text(self.dwrite(), title, 16.0, 600);
             draw_ui_text(
                 self.ctx,
@@ -2319,7 +2618,7 @@ impl PageCtx<'_> {
                     D2D_RECT_F {
                         left: self.x0 + CARD_PAD + title_w + 24.0,
                         top: self.top,
-                        right: self.x1 - CARD_PAD,
+                        right: status_right,
                         bottom: self.top + 24.0,
                     },
                     self.colors.text_secondary,
@@ -2666,23 +2965,14 @@ unsafe fn paint_tab_appearance(
 ) -> Result<f32, RenderError> {
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        let mut y = page.header("外觀與螢幕", ui.status_banner.as_deref())?;
-
-        page.card(y, ROW_H)?;
-        let zones = page.choice_row(
-            y,
-            "外觀",
-            &["深色", "淺色", "桌布著色"],
-            ui.theme_seg_x.current,
-            0.0,
-        )?;
-        for (i, rect) in zones.into_iter().enumerate() {
-            ui.hits.push(HitZone {
-                id: HitId::ThemeSeg(i),
-                rect,
-            });
+        let mut y = page.header("外觀與螢幕", ui)?;
+        if ui.show_welcome {
+            y = paint_welcome_card(page, ui, y)? + GROUP_GAP;
         }
-        y += ROW_H + GROUP_GAP;
+        if no_widget_enabled(&ui.widgets) {
+            y = paint_empty_state_card(page, y)? + GROUP_GAP;
+        }
+        y = paint_theme_row(page, ui, y)? + GROUP_GAP;
 
         y = page.group_header("螢幕", y)?;
         let screens = screen_rows(&ui.topology_summary);
@@ -2770,6 +3060,154 @@ unsafe fn paint_tab_appearance(
     }
 }
 
+/// 首次使用的歡迎說明（按「知道了」後不再出現）。回傳卡片底端的 Y 座標。
+unsafe fn paint_welcome_card(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    y: f32,
+) -> Result<f32, RenderError> {
+    const LINES: [&str; 3] = [
+        "加入小工具：在左側選一個小工具，打開「顯示在桌面」。",
+        "移動與調整：直接拖移卡片；在卡片上按右鍵可改大小或移除。",
+        "再次開啟這個視窗：按一下系統匣（螢幕右下角）的 DeskKit 圖示。",
+    ];
+    let card_h = 16.0 + 22.0 + 20.0 * 3.0 + 14.0;
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        page.card(y, card_h)?;
+        let btn = page.button_right(
+            page.x1 - CARD_PAD,
+            y + card_h - 14.0 - CONTROL_H,
+            CONTROL_H,
+            "知道了",
+            ButtonKind::Primary,
+            ui.hovered == Some(HitId::WelcomeDismiss),
+        )?;
+        ui.hits.push(HitZone {
+            id: HitId::WelcomeDismiss,
+            rect: btn,
+        });
+        let left = page.x0 + CARD_PAD;
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            "歡迎使用 DeskKit",
+            13.0,
+            600,
+            D2D_RECT_F {
+                left,
+                top: y + 14.0,
+                right: page.x1 - CARD_PAD,
+                bottom: y + 34.0,
+            },
+            page.colors.text_primary,
+            0,
+        )?;
+        for (i, line) in LINES.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let top = y + 38.0 + 20.0 * i as f32;
+            draw_ui_text(
+                page.ctx,
+                page.dwrite(),
+                line,
+                12.0,
+                400,
+                D2D_RECT_F {
+                    left,
+                    top,
+                    right: btn.left - 12.0,
+                    bottom: top + 20.0,
+                },
+                page.colors.text_secondary,
+                0,
+            )?;
+        }
+    }
+    Ok(y + card_h)
+}
+
+/// 沒有任何小工具顯示在桌面時的說明。回傳卡片底端的 Y 座標。
+unsafe fn paint_empty_state_card(page: &PageCtx<'_>, y: f32) -> Result<f32, RenderError> {
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        page.card(y, ROW_H_CAPTION + 6.0)?;
+        page.row_label(
+            y + 3.0,
+            ROW_H_CAPTION,
+            page.x1 - CARD_PAD,
+            "尚未啟用任何小工具",
+            "在左側清單選一個小工具，打開「顯示在桌面」即可加入桌面。",
+            page.colors.text_secondary,
+        )?;
+    }
+    Ok(y + ROW_H_CAPTION + 6.0)
+}
+
+/// 外觀列：自動／深色／淺色／桌布著色。系統高對比開啟時停用並說明原因。回傳卡片底端的 Y 座標。
+unsafe fn paint_theme_row(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    y: f32,
+) -> Result<f32, RenderError> {
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        if ui.system_high_contrast {
+            page.card(y, ROW_H_CAPTION)?;
+            let seg_w = page.segmented_width(&THEME_SEG_LABELS);
+            let right = page.x1 - CARD_PAD;
+            let seg = D2D_RECT_F {
+                left: right - seg_w,
+                top: y + (ROW_H_CAPTION - CONTROL_H) * 0.5,
+                right,
+                bottom: y + (ROW_H_CAPTION - CONTROL_H) * 0.5 + CONTROL_H,
+            };
+            page.row_label(
+                y,
+                ROW_H_CAPTION,
+                seg.left - 12.0,
+                "外觀",
+                "由系統高對比控制",
+                page.colors.text_secondary,
+            )?;
+            // 停用狀態：整個分段控制以低不透明度呈現，且不加入點擊範圍
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: seg,
+                geometricMask: std::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 0.4,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            page.ctx.PushLayer(&raw const params, None);
+            let mut owned = params;
+            std::mem::ManuallyDrop::drop(&mut owned.geometricMask);
+            std::mem::ManuallyDrop::drop(&mut owned.opacityBrush);
+            #[allow(clippy::cast_precision_loss)]
+            let anim = theme_to_seg_index(ui.theme_follows_system, ui.preferred_theme) as f32;
+            draw_segmented_control(
+                page.ctx,
+                page.dwrite(),
+                seg,
+                &THEME_SEG_LABELS,
+                anim,
+                page.colors,
+            )?;
+            page.ctx.PopLayer();
+            return Ok(y + ROW_H_CAPTION);
+        }
+        page.card(y, ROW_H)?;
+        let zones = page.choice_row(y, "外觀", &THEME_SEG_LABELS, ui.theme_seg_x.current, 0.0)?;
+        for (i, rect) in zones.into_iter().enumerate() {
+            ui.hits.push(HitZone {
+                id: HitId::ThemeSeg(i),
+                rect,
+            });
+        }
+        Ok(y + ROW_H)
+    }
+}
+
 /// 「啟動」群組：登入時自動啟動。開關狀態一律是宿主從登錄檔讀回的實際值。回傳群組底端的 Y 座標。
 unsafe fn paint_autostart_group(
     page: &PageCtx<'_>,
@@ -2812,7 +3250,7 @@ unsafe fn paint_tab_packages_and_health(
 ) -> Result<f32, RenderError> {
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        let mut y = page.header("套件與診斷", ui.status_banner.as_deref())?;
+        let mut y = page.header("套件與診斷", ui)?;
 
         // 安裝（背景工作進行中時按鈕顯示進度且不接受點擊）
         let busy = ui.busy_task.is_some();
@@ -2884,9 +3322,41 @@ unsafe fn paint_tab_packages_and_health(
                         bottom: y + 30.0,
                     },
                 )?;
-                // 列尾：無法顯示時說明原因，否則顯示版本；整列點擊後進入該小工具的設定頁
+                // 列尾：無法顯示時說明原因，否則顯示版本；整列點擊後進入該小工具的設定頁。
+                // 載入失敗時改為「重試」與「開啟日誌資料夾」兩個按鈕（點擊範圍後加入，優先於整列）
+                let failed = entry.load_failed && entry.enabled;
+                let mut row_buttons: Vec<HitZone> = Vec::new();
+                let mut trailing_right = chevron_x - 14.0;
+                if failed {
+                    let retry = page.button_right(
+                        page.x1 - CARD_PAD,
+                        y,
+                        ROW_H,
+                        "重試",
+                        ButtonKind::Normal,
+                        ui.hovered == Some(HitId::RetryWidget(i)),
+                    )?;
+                    let logs = page.button_right(
+                        retry.left - 8.0,
+                        y,
+                        ROW_H,
+                        "開啟日誌資料夾",
+                        ButtonKind::Normal,
+                        ui.hovered == Some(HitId::OpenLogFolder),
+                    )?;
+                    row_buttons.push(HitZone {
+                        id: HitId::RetryWidget(i),
+                        rect: retry,
+                    });
+                    row_buttons.push(HitZone {
+                        id: HitId::OpenLogFolder,
+                        rect: logs,
+                    });
+                    trailing_right = logs.left - 10.0;
+                }
                 let note = entry.status_note.as_deref().filter(|_| entry.enabled);
                 let (trailing, trailing_color) = match note {
+                    Some(_) if failed => ("載入失敗".to_string(), page.colors.danger_text),
                     Some(note) => (note.to_string(), page.colors.danger_text),
                     None => (
                         entry.manifest.widget.version.to_string(),
@@ -2904,7 +3374,7 @@ unsafe fn paint_tab_packages_and_health(
                     D2D_RECT_F {
                         left: name_left,
                         top: y,
-                        right: chevron_x - 16.0,
+                        right: trailing_right - 2.0,
                         bottom: y + ROW_H,
                     },
                     page.colors.text_primary,
@@ -2919,27 +3389,29 @@ unsafe fn paint_tab_packages_and_health(
                     D2D_RECT_F {
                         left: name_left + name_w + 16.0,
                         top: y,
-                        right: chevron_x - 14.0,
+                        right: trailing_right,
                         bottom: y + ROW_H,
                     },
                     trailing_color,
                     2,
                 )?;
-                let mid = y + ROW_H * 0.5;
-                for dir in [-1.0_f32, 1.0] {
-                    page.ctx.DrawLine(
-                        Vector2 {
-                            X: chevron_x - 4.0,
-                            Y: mid + 4.0 * dir,
-                        },
-                        Vector2 {
-                            X: chevron_x,
-                            Y: mid,
-                        },
-                        &chevron_b,
-                        1.4,
-                        page.stroke,
-                    );
+                if !failed {
+                    let mid = y + ROW_H * 0.5;
+                    for dir in [-1.0_f32, 1.0] {
+                        page.ctx.DrawLine(
+                            Vector2 {
+                                X: chevron_x - 4.0,
+                                Y: mid + 4.0 * dir,
+                            },
+                            Vector2 {
+                                X: chevron_x,
+                                Y: mid,
+                            },
+                            &chevron_b,
+                            1.4,
+                            page.stroke,
+                        );
+                    }
                 }
                 ui.hits.push(HitZone {
                     id: HitId::NavTab(2 + i),
@@ -2950,6 +3422,7 @@ unsafe fn paint_tab_packages_and_health(
                         bottom: y + ROW_H,
                     },
                 });
+                ui.hits.extend(row_buttons);
                 y += ROW_H;
                 if i + 1 < ui.widgets.len() {
                     let hb = solid(page.ctx, page.colors.hairline)?;
@@ -3022,7 +3495,7 @@ unsafe fn paint_tab_widget_detail(
 
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        let mut y = page.header(&manifest.widget.name, ui.status_banner.as_deref())?;
+        let mut y = page.header(&manifest.widget.name, ui)?;
 
         // 卡片 A：顯示開關 + 尺寸
         let note = entry.status_note.as_deref().filter(|_| entry.enabled);
@@ -3294,7 +3767,7 @@ unsafe fn paint_tab_widget_detail(
                     page.x1 - CARD_PAD,
                     y,
                     ROW_H,
-                    "執行",
+                    act.effective_button_label(),
                     if act.primary {
                         ButtonKind::Primary
                     } else {
@@ -3329,10 +3802,15 @@ unsafe fn paint_tab_widget_detail(
         } else {
             manifest.widget.author.as_str()
         };
-        let permissions = if manifest.permissions.telemetry.is_empty() {
+        // 權限以白話標題列出（與安裝同意面板同一來源），不顯示原始頻道名稱
+        let permission_titles: Vec<String> = permission_items(manifest)
+            .into_iter()
+            .map(|item| item.title)
+            .collect();
+        let permissions = if permission_titles.is_empty() {
             "無".to_string()
         } else {
-            manifest.permissions.telemetry.join("、")
+            permission_titles.join("、")
         };
         let version = manifest.widget.version.to_string();
         let info = [
@@ -3360,7 +3838,7 @@ unsafe fn paint_tab_widget_detail(
             page.x1,
             y,
             CONTROL_H,
-            "移除小工具…",
+            "移除小工具",
             ButtonKind::Destructive,
             ui.hovered == Some(HitId::WidgetUninstall(w_idx)),
         )?;
@@ -4058,6 +4536,527 @@ unsafe fn draw_ui_text(
     }
 }
 
+/// 同意面板的寬度、外距與權限列高（DIP）。
+const SHEET_W: f32 = 480.0;
+const SHEET_MARGIN_Y: f32 = 34.0;
+const SHEET_PAD: f32 = 22.0;
+const SHEET_ROW_H: f32 = 42.0;
+const SHEET_FOOTER_H: f32 = 56.0;
+
+/// 權限類別的識別色（同意面板每列前的小圓點）。
+const fn permission_dot_color(category: deskkit_common::PermissionCategory) -> ColorRgba {
+    use deskkit_common::PermissionCategory as C;
+    match category {
+        C::SystemInfo => ColorRgba::new(0.20, 0.60, 1.0, 1.0),
+        C::Network => ColorRgba::new(0.19, 0.74, 0.70, 1.0),
+        C::Storage => ColorRgba::new(1.0, 0.62, 0.04, 1.0),
+        C::Clipboard => ColorRgba::new(0.69, 0.42, 0.94, 1.0),
+        C::ExternalLink => ColorRgba::new(0.37, 0.36, 0.90, 1.0),
+        C::HostAction => ColorRgba::new(1.0, 0.27, 0.23, 1.0),
+    }
+}
+
+/// 同意面板頂部（標題到權限清單之前）的高度。
+fn consent_header_height(summary: &ConsentSummary) -> f32 {
+    let mut h = 20.0 + 26.0 + 18.0 * 3.0 + 10.0;
+    if summary.claims_official_id {
+        h += 40.0;
+    }
+    h + 24.0
+}
+
+/// 同意面板的版面（DIP）。
+#[derive(Debug, Clone, Copy)]
+struct SheetGeom {
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+    text_l: f32,
+    text_r: f32,
+    /// 權限清單可見高度
+    list_view: f32,
+    /// 權限清單完整高度
+    list_full: f32,
+}
+
+impl SheetGeom {
+    fn for_summary(summary: &ConsentSummary) -> Self {
+        let header_h = consent_header_height(summary);
+        #[allow(clippy::cast_precision_loss)]
+        let list_full = SHEET_ROW_H * summary.items.len() as f32;
+        let removed_h = if summary.removed_titles.is_empty() {
+            0.0
+        } else {
+            26.0
+        };
+        let max_sheet_h = MANAGER_HEIGHT_DIP - 2.0 * SHEET_MARGIN_Y;
+        let list_view = list_full
+            .min(max_sheet_h - header_h - removed_h - SHEET_FOOTER_H - 8.0)
+            .max(0.0);
+        let sheet_h = header_h + list_view + removed_h + SHEET_FOOTER_H + 8.0;
+        let left = (MANAGER_WIDTH_DIP - SHEET_W) * 0.5;
+        let top = ((MANAGER_HEIGHT_DIP - sheet_h) * 0.5).max(SHEET_MARGIN_Y);
+        Self {
+            left,
+            right: left + SHEET_W,
+            top,
+            bottom: top + sheet_h,
+            text_l: left + SHEET_PAD,
+            text_r: left + SHEET_W - SHEET_PAD,
+            list_view,
+            list_full,
+        }
+    }
+}
+
+/// 繪製安裝同意面板（macOS 風格的工作表：半透明遮罩 + 置中卡片）。
+///
+/// 「取消」是預設按鈕（強調色、最右側，Enter 與 Esc 皆為取消）；「安裝」是一般按鈕，必須明確點擊。
+/// 繪製後點擊範圍只剩面板上的按鈕，底下的設定頁不會誤觸。
+unsafe fn paint_consent_sheet(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    colors: &ManagerColors,
+    ui: &mut ManagerUiState,
+) -> Result<(), RenderError> {
+    let Some(view) = ui.consent.clone() else {
+        return Ok(());
+    };
+    let geom = SheetGeom::for_summary(&view.summary);
+    ui.consent_scroll_max = (geom.list_full - geom.list_view).max(0.0);
+    ui.consent_scroll = ui.consent_scroll.clamp(0.0, ui.consent_scroll_max);
+    let light = matches!(ui.theme, ThemeMode::Light);
+    // SAFETY: 呼叫端保證位於有效的 `BeginDraw`/`EndDraw` 區間。
+    unsafe {
+        paint_sheet_backdrop(ctx, &geom, light)?;
+        let y = paint_consent_header(ctx, dwrite, colors, &geom, &view)?;
+        paint_consent_list(ctx, dwrite, colors, &geom, &view.summary, y, ui)?;
+        let (install, cancel) = paint_consent_footer(ctx, dwrite, colors, &geom, ui)?;
+        // 面板開啟期間只接受面板按鈕（與標題列拖移）
+        ui.hits.retain(|z| z.id == HitId::TitleDrag);
+        ui.hits.push(HitZone {
+            id: HitId::ConsentInstall,
+            rect: install,
+        });
+        ui.hits.push(HitZone {
+            id: HitId::ConsentCancel,
+            rect: cancel,
+        });
+    }
+    Ok(())
+}
+
+/// 遮罩、投影與面板底色。
+unsafe fn paint_sheet_backdrop(
+    ctx: &ID2D1DeviceContext,
+    geom: &SheetGeom,
+    light: bool,
+) -> Result<(), RenderError> {
+    // SAFETY: 呼叫端保證位於有效繪製階段。
+    unsafe {
+        let scrim = solid(
+            ctx,
+            ColorRgba::new(0.0, 0.0, 0.0, if light { 0.20 } else { 0.42 }),
+        )?;
+        let scrim_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: MANAGER_WIDTH_DIP,
+                bottom: MANAGER_HEIGHT_DIP,
+            },
+            radiusX: MANAGER_RADIUS_DIP,
+            radiusY: MANAGER_RADIUS_DIP,
+        };
+        ctx.FillRoundedRectangle(&raw const scrim_rr, &scrim);
+        // 柔和投影：由外而內幾圈半透明圓角矩形
+        for (spread, alpha) in [(14.0_f32, 0.05_f32), (8.0, 0.07), (3.0, 0.10)] {
+            let shadow = solid(ctx, ColorRgba::new(0.0, 0.0, 0.0, alpha))?;
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: geom.left - spread,
+                    top: geom.top - spread + 6.0,
+                    right: geom.right + spread,
+                    bottom: geom.bottom + spread + 6.0,
+                },
+                radiusX: 14.0 + spread,
+                radiusY: 14.0 + spread,
+            };
+            ctx.FillRoundedRectangle(&raw const rr, &shadow);
+        }
+        let sheet_bg = if light {
+            ColorRgba::new(0.972, 0.972, 0.972, 1.0)
+        } else {
+            ColorRgba::new(0.172, 0.172, 0.184, 1.0)
+        };
+        let sheet_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: geom.left,
+                top: geom.top,
+                right: geom.right,
+                bottom: geom.bottom,
+            },
+            radiusX: 14.0,
+            radiusY: 14.0,
+        };
+        ctx.FillRoundedRectangle(&raw const sheet_rr, &solid(ctx, sheet_bg)?);
+        let edge = if light {
+            ColorRgba::new(0.0, 0.0, 0.0, 0.10)
+        } else {
+            ColorRgba::new(1.0, 1.0, 1.0, 0.12)
+        };
+        ctx.DrawRoundedRectangle(&raw const sheet_rr, &solid(ctx, edge)?, 1.0, None);
+    }
+    Ok(())
+}
+
+/// 同意面板權限清單上方的說明句。
+fn consent_section_title(summary: &ConsentSummary) -> String {
+    if summary.items.is_empty() {
+        "不要求任何權限：只能顯示畫面，無法連網、讀取系統資訊或執行系統動作。".to_string()
+    } else if summary.replaces_version.is_some() {
+        match summary.added_count() {
+            0 => "要求以下權限（與目前版本相比沒有新增）".to_string(),
+            n => format!("要求以下權限（比目前版本新增 {n} 項）"),
+        }
+    } else {
+        "要求以下權限".to_string()
+    }
+}
+
+/// 標題、版本／作者／來源與警告；回傳權限清單的頂端。
+unsafe fn paint_consent_header(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    colors: &ManagerColors,
+    geom: &SheetGeom,
+    view: &ManagerConsentView,
+) -> Result<f32, RenderError> {
+    let summary = &view.summary;
+    let text = |y: f32, h: f32| D2D_RECT_F {
+        left: geom.text_l,
+        top: y,
+        right: geom.text_r,
+        bottom: y + h,
+    };
+    // SAFETY: 呼叫端保證位於有效繪製階段。
+    unsafe {
+        let mut y = geom.top + 20.0;
+        draw_ui_text(
+            ctx,
+            dwrite,
+            &format!("要安裝「{}」嗎？", summary.name),
+            15.0,
+            600,
+            text(y, 22.0),
+            colors.text_primary,
+            0,
+        )?;
+        y += 26.0;
+        let version_line = summary
+            .replace_line()
+            .unwrap_or_else(|| format!("版本 v{}（全新安裝）", summary.version));
+        let author_line = match &summary.author {
+            Some(author) => format!("作者：{author}（{AUTHOR_UNVERIFIED_NOTE}）"),
+            None => format!("作者：未署名（{AUTHOR_UNVERIFIED_NOTE}）"),
+        };
+        let source_line = format!("來源：{}", view.source_dir);
+        for line in [&version_line, &author_line, &source_line] {
+            draw_ui_text(
+                ctx,
+                dwrite,
+                line,
+                12.0,
+                400,
+                text(y, 18.0),
+                colors.text_secondary,
+                0,
+            )?;
+            y += 18.0;
+        }
+        y += 10.0;
+        if summary.claims_official_id {
+            draw_ui_text(
+                ctx,
+                dwrite,
+                OFFICIAL_ID_WARNING,
+                12.0,
+                500,
+                text(y, 36.0),
+                colors.danger_text,
+                0,
+            )?;
+            y += 40.0;
+        }
+        draw_ui_text(
+            ctx,
+            dwrite,
+            &consent_section_title(summary),
+            12.0,
+            600,
+            text(y, 18.0),
+            colors.text_secondary,
+            0,
+        )?;
+        Ok(y + 24.0)
+    }
+}
+
+/// 權限清單（超出時可用滾輪捲動）與「不再需要」一行。
+unsafe fn paint_consent_list(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    colors: &ManagerColors,
+    geom: &SheetGeom,
+    summary: &ConsentSummary,
+    y: f32,
+    ui: &ManagerUiState,
+) -> Result<(), RenderError> {
+    // SAFETY: 呼叫端保證位於有效繪製階段。
+    unsafe {
+        let list_rect = D2D_RECT_F {
+            left: geom.text_l - 8.0,
+            top: y,
+            right: geom.text_r + 8.0,
+            bottom: y + geom.list_view,
+        };
+        if geom.list_view > 0.0 {
+            draw_group_card(ctx, list_rect, colors)?;
+            ctx.PushAxisAlignedClip(&raw const list_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let hair = solid(ctx, colors.hairline)?;
+            for (i, item) in summary.items.iter().enumerate() {
+                #[allow(clippy::cast_precision_loss)]
+                let row_top = y + SHEET_ROW_H * i as f32 - ui.consent_scroll;
+                if row_top + SHEET_ROW_H < list_rect.top || row_top > list_rect.bottom {
+                    continue;
+                }
+                paint_consent_row(ctx, dwrite, colors, geom, item, row_top)?;
+                if i + 1 < summary.items.len() {
+                    ctx.DrawLine(
+                        Vector2 {
+                            X: geom.text_l + 14.0,
+                            Y: row_top + SHEET_ROW_H - 0.5,
+                        },
+                        Vector2 {
+                            X: geom.text_r,
+                            Y: row_top + SHEET_ROW_H - 0.5,
+                        },
+                        &hair,
+                        1.0,
+                        None,
+                    );
+                }
+            }
+            ctx.PopAxisAlignedClip();
+            if ui.consent_scroll < ui.consent_scroll_max - 1.0 {
+                draw_ui_text(
+                    ctx,
+                    dwrite,
+                    "向下捲動查看全部權限",
+                    11.0,
+                    400,
+                    D2D_RECT_F {
+                        left: geom.text_l,
+                        top: list_rect.bottom + 2.0,
+                        right: geom.text_r,
+                        bottom: list_rect.bottom + 16.0,
+                    },
+                    colors.text_muted,
+                    2,
+                )?;
+            }
+        }
+        if !summary.removed_titles.is_empty() {
+            draw_ui_text(
+                ctx,
+                dwrite,
+                &format!("不再需要：{}", summary.removed_titles.join("、")),
+                12.0,
+                400,
+                D2D_RECT_F {
+                    left: geom.text_l,
+                    top: list_rect.bottom + 6.0,
+                    right: geom.text_r,
+                    bottom: list_rect.bottom + 24.0,
+                },
+                colors.text_secondary,
+                0,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// 權限清單的一列：類別色點、白話標題（新增時附標籤）、原始識別字（次要）與說明。
+unsafe fn paint_consent_row(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    colors: &ManagerColors,
+    geom: &SheetGeom,
+    item: &deskkit_common::PermissionItem,
+    row_top: f32,
+) -> Result<(), RenderError> {
+    // SAFETY: 呼叫端保證位於有效繪製階段。
+    unsafe {
+        let dot = D2D1_ELLIPSE {
+            point: Vector2 {
+                X: geom.text_l + 4.0,
+                Y: row_top + 14.0,
+            },
+            radiusX: 3.5,
+            radiusY: 3.5,
+        };
+        ctx.FillEllipse(
+            &raw const dot,
+            &solid(ctx, permission_dot_color(item.category))?,
+        );
+        // 第一行：白話標題，新增的權限在最右側附「新增」標籤
+        let mut title_r = geom.text_r;
+        if item.newly_added {
+            let tag_w = measure_ui_text(dwrite, "新增", 10.5, 600) + 10.0;
+            let tag = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: title_r - tag_w,
+                    top: row_top + 6.0,
+                    right: title_r,
+                    bottom: row_top + 22.0,
+                },
+                radiusX: 4.0,
+                radiusY: 4.0,
+            };
+            ctx.FillRoundedRectangle(&raw const tag, &solid(ctx, colors.accent)?);
+            draw_ui_text(
+                ctx,
+                dwrite,
+                "新增",
+                10.5,
+                600,
+                tag.rect,
+                SELECTED_ROW_TEXT,
+                1,
+            )?;
+            title_r -= tag_w + 8.0;
+        }
+        let text_l = geom.text_l + 14.0;
+        draw_ui_text(
+            ctx,
+            dwrite,
+            &item.title,
+            13.0,
+            500,
+            D2D_RECT_F {
+                left: text_l,
+                top: row_top + 4.0,
+                right: title_r,
+                bottom: row_top + 24.0,
+            },
+            colors.text_primary,
+            0,
+        )?;
+        // 第二行：說明；原始識別字為次要資訊，放得下時完整顯示在右側（不截斷），放不下就省略
+        let detail_w = measure_ui_text(dwrite, &item.detail, 11.5, 400);
+        let raw_w = measure_ui_text(dwrite, &item.raw_id, 11.0, 400);
+        let show_raw = !item.raw_id.is_empty()
+            && item.raw_id != item.title
+            && !item.title.contains(item.raw_id.as_str())
+            && text_l + detail_w + 16.0 + raw_w <= geom.text_r;
+        if show_raw {
+            draw_ui_text(
+                ctx,
+                dwrite,
+                &item.raw_id,
+                11.0,
+                400,
+                D2D_RECT_F {
+                    left: geom.text_r - raw_w - 2.0,
+                    top: row_top + 22.0,
+                    right: geom.text_r,
+                    bottom: row_top + 38.0,
+                },
+                colors.text_muted,
+                2,
+            )?;
+        }
+        draw_ui_text(
+            ctx,
+            dwrite,
+            &item.detail,
+            11.5,
+            400,
+            D2D_RECT_F {
+                left: text_l,
+                top: row_top + 22.0,
+                right: geom.text_r,
+                bottom: row_top + 38.0,
+            },
+            colors.text_secondary,
+            0,
+        )
+    }
+}
+/// 底部按鈕：預設按鈕「取消」在最右側（強調色）；「安裝」為一般按鈕。回傳 `(安裝, 取消)` 的範圍。
+unsafe fn paint_consent_footer(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    colors: &ManagerColors,
+    geom: &SheetGeom,
+    ui: &ManagerUiState,
+) -> Result<(D2D_RECT_F, D2D_RECT_F), RenderError> {
+    let btn_y = geom.bottom - SHEET_FOOTER_H + (SHEET_FOOTER_H - CONTROL_H) * 0.5;
+    let cancel_w = button_width(dwrite, "取消").max(76.0);
+    let install_w = button_width(dwrite, "安裝").max(76.0);
+    let cancel = D2D_RECT_F {
+        left: geom.text_r - cancel_w,
+        top: btn_y,
+        right: geom.text_r,
+        bottom: btn_y + CONTROL_H,
+    };
+    let install = D2D_RECT_F {
+        left: cancel.left - 10.0 - install_w,
+        top: btn_y,
+        right: cancel.left - 10.0,
+        bottom: btn_y + CONTROL_H,
+    };
+    // SAFETY: 呼叫端保證位於有效繪製階段。
+    unsafe {
+        draw_mac_button(
+            ctx,
+            dwrite,
+            install,
+            "安裝",
+            ButtonKind::Normal,
+            ui.hovered == Some(HitId::ConsentInstall),
+            colors,
+        )?;
+        draw_mac_button(
+            ctx,
+            dwrite,
+            cancel,
+            "取消",
+            ButtonKind::Primary,
+            ui.hovered == Some(HitId::ConsentCancel),
+            colors,
+        )?;
+        draw_ui_text(
+            ctx,
+            dwrite,
+            "只安裝你信任的來源",
+            11.5,
+            400,
+            D2D_RECT_F {
+                left: geom.text_l,
+                top: btn_y,
+                right: install.left - 12.0,
+                bottom: btn_y + CONTROL_H,
+            },
+            colors.text_muted,
+            0,
+        )?;
+    }
+    Ok((install, cancel))
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn compute_max_sidebar_scroll(widget_count: usize) -> f32 {
     let viewport_h = MANAGER_HEIGHT_DIP - SIDEBAR_LIST_BOTTOM_INSET - SIDEBAR_LIST_TOP;
@@ -4177,6 +5176,12 @@ default = "true"
         let values = manifest.default_config_map();
         let input = ManagerCenterInput {
             theme: ThemeMode::Dark,
+            theme_follows_system: true,
+            system_light: false,
+            system_high_contrast: false,
+            show_welcome: true,
+            initial_widget_id: None,
+            pending_consent: None,
             locked: false,
             hidden_all: false,
             sonoma_fade: false,
@@ -4191,6 +5196,7 @@ default = "true"
                 selected_size: WidgetSize::Small2x2,
                 config_values: values,
                 status_note: Some("桌面已無空位，暫未顯示".to_string()),
+                load_failed: false,
             }],
             removed_bundled_count: 2,
             autostart: AutostartView {
@@ -4206,7 +5212,88 @@ default = "true"
             assert!(bytes.len() > 2000);
             assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         }
+        // 安裝同意面板（升級、含新增權限）與系統高對比
+        let mut with_consent = input.clone();
+        with_consent.system_high_contrast = true;
+        let summary = deskkit_common::build_consent_summary(
+            &with_consent.widgets[0].manifest,
+            Some(&with_consent.widgets[0].manifest),
+        );
+        with_consent.pending_consent = Some(ManagerConsentView {
+            summary,
+            source_dir: r"C:\Downloads\clock".to_string(),
+        });
+        render_manager_preview_png(&gpu, &with_consent, 0, 1.5, &out).expect("render consent");
+        assert!(std::fs::read(&out).expect("read png").len() > 2000);
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn theme_segments_round_trip_and_auto_keeps_manual_choice() {
+        assert_eq!(theme_to_seg_index(true, ThemeMode::Light), 0);
+        for (idx, theme) in [
+            (1, ThemeMode::Dark),
+            (2, ThemeMode::Light),
+            (3, ThemeMode::Tinted),
+        ] {
+            assert_eq!(seg_index_to_theme(idx, ThemeMode::Dark), (false, theme));
+            assert_eq!(theme_to_seg_index(false, theme), idx);
+        }
+        // 選「自動」不會丟掉原本手動選的主題（之後切回手動時沿用）
+        assert_eq!(
+            seg_index_to_theme(0, ThemeMode::Tinted),
+            (true, ThemeMode::Tinted)
+        );
+        assert_eq!(THEME_SEG_LABELS.len(), 4);
+    }
+
+    #[test]
+    fn initial_tab_follows_requested_widget_and_empty_state_detection() {
+        let manifest = WidgetManifest::from_toml_str(
+            "[widget]\nid = \"com.example.a\"\nname = \"A\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n",
+        )
+        .expect("manifest");
+        let entry = |id: &str, enabled: bool| {
+            let mut m = manifest.clone();
+            m.widget.id = id.to_string();
+            ManagerWidgetEntry {
+                manifest: m,
+                source: PackageSource::Bundled,
+                enabled,
+                selected_size: WidgetSize::Small2x2,
+                config_values: BTreeMap::new(),
+                status_note: None,
+                load_failed: false,
+            }
+        };
+        let widgets = vec![entry("com.example.a", false), entry("com.example.b", false)];
+        assert!(no_widget_enabled(&widgets));
+        assert!(!no_widget_enabled(&[entry("com.example.c", true)]));
+        let input = ManagerCenterInput {
+            theme: ThemeMode::Dark,
+            theme_follows_system: false,
+            system_light: false,
+            system_high_contrast: false,
+            show_welcome: false,
+            initial_widget_id: Some("com.example.b".to_string()),
+            pending_consent: None,
+            locked: false,
+            hidden_all: false,
+            sonoma_fade: false,
+            topology_summary: String::new(),
+            health_summary: String::new(),
+            wireless_summary: String::new(),
+            widgets,
+            removed_bundled_count: 0,
+            autostart: AutostartView::default(),
+        };
+        assert_eq!(initial_tab_for(&input), 3);
+        let mut missing = input.clone();
+        missing.initial_widget_id = Some("com.example.gone".to_string());
+        assert_eq!(initial_tab_for(&missing), 0);
+        // 全部停用後回傳的結果維持全部停用（不再強制啟用第一個）
+        let ui = ManagerUiState::from_input(&input, false, 0);
+        assert!(ui.to_result().widgets.iter().all(|w| !w.enabled));
     }
 
     #[test]

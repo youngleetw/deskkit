@@ -286,6 +286,13 @@ pub(crate) fn account_wire(google: &str, microsoft: &str, message: Option<(i64, 
     wire
 }
 
+/// 刪除指定小工具在 `<data_dir>\secrets` 保存的 Google／Microsoft 行事曆權杖（只刪本機檔案，不連網）。
+///
+/// 移除第三方小工具套件時呼叫；權杖本來就依小工具 ID 隔離，不會影響其他小工具。
+pub fn forget_widget_tokens(widget_id: &str, data_dir: &std::path::Path) {
+    oauth::forget_widget_tokens(widget_id, data_dir);
+}
+
 /// 產生離屏預覽與截圖用的示範行程線路字串（以 `now_unix_secs` 當日為基準；不連線、不含真實資料）。
 #[must_use]
 pub fn preview_events_state(now_unix_secs: i64) -> String {

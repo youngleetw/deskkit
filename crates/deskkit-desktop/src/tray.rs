@@ -57,6 +57,7 @@ const CMD_OPEN_MANAGER: usize = 1000;
 const CMD_TOGGLE_HIDE: usize = 1001;
 const CMD_TOGGLE_LOCK: usize = 1002;
 const CMD_TOGGLE_PEEK: usize = 1003;
+const CMD_THEME_AUTO: usize = 1009;
 const CMD_THEME_DARK: usize = 1010;
 const CMD_THEME_LIGHT: usize = 1011;
 const CMD_THEME_TINTED: usize = 1012;
@@ -75,8 +76,10 @@ pub enum TrayCommand {
     TogglePeek,
     /// 切換鎖定佈局 / 編輯拖移模式
     ToggleLockLayout,
-    /// 切換視覺主題
+    /// 切換視覺主題（並關閉「自動（跟隨系統）」）
     SetTheme(ThemeMode),
+    /// 外觀改為「自動（跟隨系統）」
+    SetThemeAuto,
     /// 重設所有小工具至預設網格位置
     ResetLayout,
     /// 偵測到顯示器解析度、縮放比或多螢幕拓撲變更（`WM_DISPLAYCHANGE`）
@@ -101,6 +104,7 @@ pub enum TrayCommand {
     Quit,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct TrayState {
     taskbar_created_msg: u32,
     /// 第二個實例要求「開啟管理中心」的註冊訊息（`R-07`）
@@ -109,6 +113,7 @@ struct TrayState {
     peeking: bool,
     locked: bool,
     theme: ThemeMode,
+    theme_auto: bool,
     custom_icon: HICON,
     queue: RefCell<VecDeque<TrayCommand>>,
 }
@@ -153,6 +158,7 @@ impl SystemTrayHost {
                 peeking: false,
                 locked: initial_locked,
                 theme: initial_theme,
+                theme_auto: false,
                 custom_icon,
                 queue: RefCell::new(VecDeque::new()),
             });
@@ -221,6 +227,16 @@ impl SystemTrayHost {
                 (*self.state_ptr).peeking = peeking;
                 (*self.state_ptr).locked = locked;
                 (*self.state_ptr).theme = theme;
+            }
+        }
+    }
+
+    /// 同步「自動（跟隨系統）」勾選狀態（開啟時其他主題項目不打勾）。
+    pub fn set_theme_follows_system(&mut self, follows: bool) {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
+        unsafe {
+            if !self.state_ptr.is_null() {
+                (*self.state_ptr).theme_auto = follows;
             }
         }
     }
@@ -477,7 +493,18 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
         let _ = AppendMenuW(
             menu,
             MF_STRING
-                | if state.theme == ThemeMode::Dark {
+                | if state.theme_auto {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            CMD_THEME_AUTO,
+            w!("主題：自動（跟隨系統）"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING
+                | if !state.theme_auto && state.theme == ThemeMode::Dark {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
@@ -488,7 +515,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
         let _ = AppendMenuW(
             menu,
             MF_STRING
-                | if state.theme == ThemeMode::Light {
+                | if !state.theme_auto && state.theme == ThemeMode::Light {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
@@ -499,7 +526,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
         let _ = AppendMenuW(
             menu,
             MF_STRING
-                | if state.theme == ThemeMode::Tinted {
+                | if !state.theme_auto && state.theme == ThemeMode::Tinted {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
@@ -510,7 +537,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
         let _ = AppendMenuW(
             menu,
             MF_STRING
-                | if state.theme == ThemeMode::HighContrast {
+                | if !state.theme_auto && state.theme == ThemeMode::HighContrast {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
@@ -541,6 +568,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
             CMD_TOGGLE_PEEK => Some(TrayCommand::TogglePeek),
             CMD_TOGGLE_HIDE => Some(TrayCommand::ToggleHideAll),
             CMD_TOGGLE_LOCK => Some(TrayCommand::ToggleLockLayout),
+            CMD_THEME_AUTO => Some(TrayCommand::SetThemeAuto),
             CMD_THEME_DARK => Some(TrayCommand::SetTheme(ThemeMode::Dark)),
             CMD_THEME_LIGHT => Some(TrayCommand::SetTheme(ThemeMode::Light)),
             CMD_THEME_TINTED => Some(TrayCommand::SetTheme(ThemeMode::Tinted)),

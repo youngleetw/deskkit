@@ -82,14 +82,17 @@ step = 5
 [[actions]]
 id = "cycle_mode"
 label = "切換顯示項目（綜合／CPU／GPU／RAM）"
+button_label = "切換"
 description = "快速在綜合三環與單一硬體監控模式之間輪替"
 
 [[actions]]
 id = "cycle_chart"
 label = "切換圖表樣式（圓環／條狀／曲線）"
+button_label = "切換"
 description = "即時切換不同硬體監控圖表組合"
 
 [[actions]]
 id = "open_taskmgr"
 label = "開啟工作管理員"
+button_label = "開啟"
 description = "檢視詳細程序與硬體資源使用狀況"

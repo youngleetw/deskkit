@@ -71,14 +71,17 @@ default = "true"
 [[actions]]
 id = "sync_weather"
 label = "立即同步即時天氣"
+button_label = "立即同步"
 description = "透過 Open-Meteo 公開氣象介面更新目前城市之即時氣溫與 5 日預報"
 
 [[actions]]
 id = "toggle_unit"
 label = "切換攝氏／華氏 (°C ↔ °F)"
+button_label = "切換"
 description = "快速在攝氏與華氏之間切換"
 
 [[actions]]
 id = "cycle_style"
 label = "切換顯示風格"
+button_label = "切換"
 description = "在標準預報、極簡氣溫與氣象指標之間輪替"

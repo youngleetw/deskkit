@@ -12,6 +12,7 @@ mod background;
 mod diagnostics;
 mod logging;
 mod policy;
+mod removal;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -31,40 +32,42 @@ use deskkit_common::package::{
     ExpectedSourceDigests, InstalledWidgetPackage, PackageRegistry, PackageSource,
     WidgetPackageSource, check_installable, default_user_packages_dir, default_widget_configs_dir,
     load_package_source_dir, load_widget_config, save_widget_config, serialize_config_kv,
-    uninstall_package,
+    stage_package_removal,
 };
 use deskkit_common::trust::{TrustedArtifacts, default_local_trust_path, sha256_hex};
 use deskkit_common::{
     CARD_SHADOW_OUTSET_DIP, ConfigFieldType, FlatUiNode, HOST_ACTION_SCHEME, MaskedTelemetryBatch,
     MediaSnapshot, RefreshMode, ThemeMode, WidgetManifest, WidgetSize, WirelessDeviceBattery,
-    WirelessDeviceKind,
+    WirelessDeviceKind, build_consent_summary,
 };
 use deskkit_connect::LiveUpdate;
 use deskkit_desktop::{
     AutostartState, BackdropMode, DesktopError, DesktopShellHandles, DropPreviewWindow, GridConfig,
     HealthStatus, InstanceClaim, MonitorDescriptor, MonitorId, PersistedLayout,
     ProcessHealthLimits, ProcessMetricsSnapshot, RectI32, RegistryValueLocation,
-    SINGLE_INSTANCE_MUTEX_NAME, SystemTrayHost, TrayCommand, WidgetPlacement, WidgetWindow,
-    WidgetWindowConfig, Win32Hwnd, build_accessible_summary, claim_single_instance,
-    compute_topology_fingerprint, default_layout_path, desktop_icon_fingerprint,
-    enable_per_monitor_dpi_v2, enumerate_desktop_icon_rects, enumerate_monitors,
-    evaluate_process_health, find_monitor_for_rect, format_topology_summary,
-    install_crash_diagnostics_hook, is_desktop_foreground, is_monitor_covered_by_fullscreen,
-    is_standalone_console, is_system_high_contrast, load_layout, locate_desktop_shell,
-    lock_workstation, monitor_id_for_window, notify_running_instance, open_safe_external_uri,
-    open_task_manager, pick_folder_dialog, pick_package_folder_dialog, primary_monitor_work_area,
-    pump_pending_messages, query_autostart, query_desktop_icon_layout,
-    query_fullscreen_pause_state, query_windows_build_number, sample_process_health,
-    save_layout_atomic, set_autostart, show_error_dialog, show_note_input_dialog,
-    show_permission_consent_dialog, wait_for_dwm_vsync, wait_for_ui_event, write_clipboard_text,
+    SINGLE_INSTANCE_MUTEX_NAME, SystemTrayHost, TrayCommand, WidgetMenuCommand, WidgetPlacement,
+    WidgetWindow, WidgetWindowConfig, Win32Hwnd, build_accessible_summary,
+    build_widget_menu_entries, claim_single_instance, compute_topology_fingerprint,
+    default_layout_path, desktop_icon_fingerprint, enable_per_monitor_dpi_v2,
+    enumerate_desktop_icon_rects, enumerate_monitors, evaluate_process_health,
+    find_monitor_for_rect, format_topology_summary, install_crash_diagnostics_hook,
+    is_desktop_foreground, is_monitor_covered_by_fullscreen, is_standalone_console,
+    is_system_high_contrast, is_system_light_theme, load_layout, locate_desktop_shell,
+    lock_workstation, monitor_id_for_window, notify_running_instance, open_folder_in_explorer,
+    open_safe_external_uri, open_task_manager, pick_folder_dialog, pick_package_folder_dialog,
+    primary_monitor_work_area, pump_pending_messages, query_autostart, query_desktop_icon_layout,
+    query_fullscreen_pause_state, query_windows_build_number, resolve_effective_theme,
+    sample_process_health, save_layout_atomic, set_autostart, show_error_dialog,
+    show_note_input_dialog, show_widget_context_menu, wait_for_dwm_vsync, wait_for_ui_event,
+    write_clipboard_text,
 };
 use deskkit_render::layout::hit_test_action;
 use deskkit_render::{
     ApproxTextMeasurer, AutostartView, DrawPrimitive, FrameDiffCache, ManagerActionTrigger,
-    ManagerCenterInput, ManagerHostCallbacks, ManagerHostEvent, ManagerTaskStatus,
-    ManagerWidgetEntry, OffscreenRenderer, PaintResourceCache, RenderError, RenderPacket,
-    SharedGpuDevice, WallpaperBlurCache, WidgetAnimator, WidgetSurface, compute_layout_flat,
-    render_manager_preview_png, show_manager_center,
+    ManagerCenterInput, ManagerConsentView, ManagerHostCallbacks, ManagerHostEvent,
+    ManagerTaskStatus, ManagerWidgetEntry, OffscreenRenderer, PaintResourceCache, RenderError,
+    RenderPacket, SharedGpuDevice, WallpaperBlurCache, WidgetAnimator, WidgetSurface,
+    compute_layout_flat, render_manager_preview_png, show_manager_center,
 };
 use deskkit_runtime::{
     ComponentFrameContext, HostActionRequest, QueuedHostAction, RuntimeError, SandboxLimits,
@@ -88,6 +91,7 @@ use crate::policy::{
     InstanceIdentity, WakeSlot, describe_host_request, host_request_gate, idle_wait_ms,
     instance_is_current, package_search_dirs,
 };
+use crate::removal::{PendingRemoval, RemovalPaths, RemovalQueue};
 
 /// 零重繪臨界阻尼彈簧視窗滑移狀態（拖移放開磁吸或閃避桌面圖示時純 GPU `DComp` 位移，0% Direct2D 重繪開銷）。
 #[derive(Debug, Clone, Copy)]
@@ -489,7 +493,10 @@ fn run_install_job(job: InstallJob) -> InstallOutcome {
             &job.expected,
             &|wasm: &[u8]| precompiler.precompile(wasm).map_err(|e| e.to_string()),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            tracing::warn!(error = %e, "獨立小工具套件安裝/升級失敗");
+            deskkit_common::user_messages::package_error_zh(&e)
+        })?;
         tracing::info!(
             id = %outcome.widget_id,
             reviewed_id = %job.widget_id,
@@ -514,11 +521,19 @@ fn run_install_job(job: InstallJob) -> InstallOutcome {
             ))
             .creation_flags(CREATE_NO_WINDOW)
             .output()
-            .map_err(|e| format!("無法啟動 {}：{e}", job.wgt_exe.display()))?;
+            .map_err(|e| {
+                tracing::warn!(exe = %job.wgt_exe.display(), error = %e, "無法啟動 wgt.exe");
+                "找不到或無法執行安裝工具 wgt.exe。請重新安裝 DeskKit 後再試一次。".to_string()
+            })?;
         if !output.status.success() {
-            return Err(format!(
-                "wgt install 失敗：{}",
-                String::from_utf8_lossy(&output.stderr).trim()
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            tracing::warn!(stderr = %stderr.trim(), "wgt install 失敗");
+            return Err(deskkit_common::user_messages::find_user_message(&stderr).map_or_else(
+                || {
+                    "安裝工具回報失敗，未變更任何小工具。請到「套件與診斷」開啟日誌資料夾查看細節。"
+                        .to_string()
+                },
+                str::to_string,
             ));
         }
         tracing::info!(id = %job.widget_id, "獨立小工具套件已由 wgt 在本機預編譯並安裝/升級");
@@ -558,52 +573,66 @@ fn prepare_install_job(
     })
 }
 
-/// 管理中心選了套件資料夾後：驗證、徵求同意，再於背景執行緒預編譯並安裝。
+/// 安裝失敗時給使用者看的中文說明（英文細節只寫入日誌）。
+fn install_error_zh(err: &anyhow::Error) -> String {
+    deskkit_common::user_messages::user_message_for_chain(err.chain()).unwrap_or_else(|| {
+        "無法安裝這個小工具。請確認資料夾內有 manifest.toml 與 widget.wasm，或到「套件與診斷」開啟日誌資料夾查看細節。"
+            .to_string()
+    })
+}
+
+/// 管理中心選了套件資料夾後：驗證並計算同意當下的雜湊，回傳待安裝工作與同意面板的內容。
 ///
-/// 驗證與同意對話框在 UI 執行緒（需要使用者互動，且很快）；耗時的編譯（JIT 建置的 Cranelift
-/// 或正式版的 `wgt.exe` 子行程）移到背景，管理中心的訊息迴圈與桌面小工具持續運作。
-/// 使用者取消、驗證失敗或無法啟動背景工作時回傳 `None`（失敗時已顯示原因）。
-fn begin_package_install(
+/// 驗證在 UI 執行緒（很快）；使用者在管理中心的同意面板按「安裝」後才以 [`spawn_install_job`]
+/// 於背景預編譯。驗證失敗時顯示中文原因並回傳 `None`。
+fn review_package_install(
     opts: &CliOptions,
     wasm_host: &WasmComponentHost,
     pkg_dir: &Path,
     user_packages_dir: &Path,
-) -> Option<HostTask> {
+    registry: &PackageRegistry,
+) -> Option<(InstallJob, deskkit_common::ConsentSummary)> {
     // 散佈格式為 manifest.toml + widget.wasm；先驗證、檢查宿主版本相容性與保留 ID
     let candidate = match load_package_source_dir(pkg_dir) {
         Ok(candidate) => candidate,
         Err(err) => {
             tracing::warn!(error = %err, "候選套件目錄驗證失敗");
-            show_error_dialog("DeskKit 無法安裝小工具", &err.to_string());
+            show_error_dialog(
+                "DeskKit 無法安裝小工具",
+                &deskkit_common::user_messages::package_error_zh(&err),
+            );
             return None;
         }
     };
-    // 先計算雜湊再顯示同意對話框：安裝時比對的是使用者看到的那一份檔案
+    // 先計算雜湊再顯示同意面板：安裝時比對的是使用者看到的那一份檔案
     let job = match prepare_install_job(opts, wasm_host, &candidate, user_packages_dir) {
         Ok(job) => job,
         Err(err) => {
             tracing::warn!(id = %candidate.id(), error = %format!("{err:#}"), "拒絕安裝小工具套件");
-            show_error_dialog("DeskKit 無法安裝小工具", &format!("{err:#}"));
+            show_error_dialog("DeskKit 無法安裝小工具", &install_error_zh(&err));
             return None;
         }
     };
-    if !show_permission_consent_dialog(&candidate.manifest) {
-        tracing::info!(id = %candidate.id(), "使用者取消授權，已中止安裝第三方小工具套件");
-        return None;
-    }
-    let label = format!("正在安裝「{}」…", candidate.manifest.widget.name);
+    let installed = registry.get(candidate.id()).map(|pkg| &pkg.manifest);
+    let summary = build_consent_summary(&candidate.manifest, installed);
+    Some((job, summary))
+}
+
+/// 使用者同意後，在背景執行緒預編譯並安裝；無法建立背景工作時顯示原因並回傳 `None`。
+fn spawn_install_job(job: InstallJob, widget_name: &str) -> Option<HostTask> {
+    let label = format!("正在安裝「{widget_name}」…");
     match BackgroundTask::spawn("deskkit-install", label, move || run_install_job(job)) {
         Ok(task) => Some(HostTask::Install(task)),
         Err(err) => {
+            tracing::warn!(error = %err, "無法建立安裝背景工作");
             show_error_dialog(
                 "DeskKit 無法安裝小工具",
-                &format!("無法建立背景工作：{err}"),
+                "系統資源不足，無法開始安裝。請關閉一些程式後再試一次。",
             );
             None
         }
     }
 }
-
 /// 背景工作結果要顯示給使用者的訊息，以及小工具清單是否改變。
 fn task_done_message(done: &HostTaskDone) -> (String, bool) {
     match done {
@@ -622,11 +651,14 @@ fn finish_host_task(done: &HostTaskDone, apply_install: impl FnOnce(&str)) -> Ma
     match done {
         HostTaskDone::Install(Ok(id)) => apply_install(id),
         HostTaskDone::Install(Err(err)) => {
-            tracing::warn!(error = %err, "獨立小工具套件安裝/升級失敗");
             show_error_dialog("DeskKit 無法安裝小工具", err);
         }
         HostTaskDone::ExportDiagnostics(Ok(path)) => {
             tracing::info!(path = %path.display(), "已匯出診斷包");
+            // 匯出後直接開啟該資料夾，使用者可立即附加到回報中
+            if !open_folder_in_explorer(path) {
+                tracing::warn!(path = %path.display(), "無法開啟診斷包資料夾");
+            }
         }
         HostTaskDone::ExportDiagnostics(Err(err)) => {
             tracing::warn!(error = %err, "匯出診斷包失敗");
@@ -678,6 +710,77 @@ fn poll_host_task(slot: &mut Option<HostTask>) -> Option<HostTaskDone> {
     };
     *slot = None;
     Some(done)
+}
+
+/// 目前要套用的主題：命令列指定優先，其次依「跟隨系統」、系統深淺色與高對比決定。
+fn effective_theme(opts: &CliOptions, persisted: &PersistedLayout) -> ThemeMode {
+    opts.theme_explicit.unwrap_or_else(|| {
+        resolve_effective_theme(
+            persisted.theme_follows_system,
+            persisted.theme,
+            is_system_light_theme(),
+            is_system_high_contrast(),
+        )
+    })
+}
+
+/// 系統匣選單是否勾選「自動（跟隨系統）」。
+const fn theme_follows_system(opts: &CliOptions, persisted: &PersistedLayout) -> bool {
+    opts.theme_explicit.is_none() && persisted.theme_follows_system
+}
+
+/// 取出小工具卡片上的右鍵要求並顯示選單；回傳被右鍵的小工具 ID 與使用者選的指令。
+fn poll_widget_context_menu(
+    widgets: &mut [ActiveWidget],
+    locked: bool,
+) -> Option<(String, WidgetMenuCommand)> {
+    let mut request = None;
+    for (idx, w) in widgets.iter_mut().enumerate() {
+        if let Some(point) = w.window.take_context_menu_request() {
+            request.get_or_insert((idx, point));
+        }
+    }
+    let (idx, (x, y)) = request?;
+    let w = widgets.get(idx)?;
+    let widget = &w.pkg.manifest.widget;
+    let entries = build_widget_menu_entries(&widget.name, &widget.sizes, w.size, !locked);
+    let command = show_widget_context_menu(w.window.hwnd(), &entries, x, y)?;
+    Some((w.id().to_string(), command))
+}
+
+/// 把右鍵選單的「調整大小」或「從桌面移除」寫入佈局（移除只是停用，不刪除套件與設定）。
+fn apply_widget_menu_layout_change(
+    persisted: &mut PersistedLayout,
+    widget_id: &str,
+    command: WidgetMenuCommand,
+) {
+    match command {
+        WidgetMenuCommand::Resize(size) => {
+            persisted.widget_sizes.insert(widget_id.to_string(), size);
+        }
+        WidgetMenuCommand::RemoveFromDesktop => {
+            persisted.enabled_widgets.retain(|id| id != widget_id);
+        }
+        WidgetMenuCommand::Configure | WidgetMenuCommand::OpenManager => {}
+    }
+}
+
+/// 主題或外觀改變後讓所有小工具整張重繪。
+fn invalidate_all_widgets(widgets: &mut [ActiveWidget]) {
+    for w in widgets {
+        w.diff_cache = FrameDiffCache::default();
+        w.dirty = true;
+    }
+}
+
+/// 復原移除：恢復隱藏清單與桌面啟用狀態到移除前。
+fn undo_removal_in_layout(persisted: &mut PersistedLayout, item: &PendingRemoval) {
+    if !item.was_hidden_bundled {
+        persisted.removed_bundled.retain(|id| *id != item.widget_id);
+    }
+    if item.was_enabled && !persisted.enabled_widgets.contains(&item.widget_id) {
+        persisted.enabled_widgets.push(item.widget_id.clone());
+    }
 }
 
 /// 把新安裝的套件 ID 從「已移除的內建套件」清單移除並加入啟用清單（剛安裝的小工具直接啟用）。
@@ -1214,17 +1317,20 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     let configs_dir = default_widget_configs_dir();
     let user_packages_dir = default_user_packages_dir();
     let mut persisted = load_layout(&layout_path);
+    // 上次在「復原」期間結束（或異常終止）時尚未刪除的套件：現在完成刪除並清除其本機資料
+    let removal_paths = RemovalPaths {
+        user_packages_dir: user_packages_dir.clone(),
+        configs_dir: configs_dir.clone(),
+        data_root: default_widget_data_root(),
+        trust_path: local_trust_path(opts),
+    };
+    removal::finalize_leftover_removals(&removal_paths);
+    let mut removals = RemovalQueue::default();
     // 使用者移除的內建小工具不出現在註冊表中（可於管理中心還原）
     let search_dirs = resolve_package_search_dirs(opts.packages_dir.as_deref());
     let mut registry =
         PackageRegistry::discover_excluding_bundled(&search_dirs, &persisted.removed_bundled);
-    let mut active_theme = opts.theme_explicit.unwrap_or_else(|| {
-        if is_system_high_contrast() {
-            ThemeMode::HighContrast
-        } else {
-            persisted.theme
-        }
-    });
+    let mut active_theme = effective_theme(opts, &persisted);
     let mut locked = persisted.locked;
     let mut hidden_all = false;
     let mut peeking = false;
@@ -1234,6 +1340,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     let mut drop_preview = DropPreviewWindow::try_create();
 
     let mut tray = SystemTrayHost::create(locked, active_theme).ok();
+    if let Some(ref mut tray_host) = tray {
+        tray_host.set_theme_follows_system(theme_follows_system(opts, &persisted));
+    }
 
     let mut gpu = SharedGpuDevice::new()?;
     let mut wallpaper = if opts.backdrop == BackdropMode::SelfBlurredWallpaper {
@@ -1316,6 +1425,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
 
     if is_first_run {
         persisted.onboarding_completed = true;
+        // 首次啟動：打開管理中心並顯示簡短歡迎說明（使用者按「知道了」後不再出現）
+        persisted.welcome_pending = true;
         persist_widget_positions(
             &layout_path,
             &mut persisted,
@@ -1357,7 +1468,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         .map(|s| Instant::now() + Duration::from_secs(s));
     let mut last_suspended = false;
     let mut last_tz_check = Instant::now();
-    let mut open_manager_on_start = opts.open_manager;
+    // 首次啟動自動開啟管理中心（自動化量測與限時執行除外，避免互動視窗擋住流程）
+    let mut open_manager_on_start =
+        opts.open_manager || (is_first_run && opts.duration_secs.is_none() && !opts.benchmark);
+    // 右鍵選單「設定此小工具」要直接開啟的設定頁
+    let mut manager_focus: Option<String> = None;
+    // 等待使用者確認的安裝（同意面板開啟中）
+    let mut pending_install: Option<(InstallJob, String)> = None;
     // 背景工作（安裝套件、匯出診斷包）；管理中心開啟時由它查詢，關閉後由主迴圈收尾
     let mut host_task: Option<HostTask> = None;
     let os_build = shell.map_or_else(query_windows_build_number, |s| s.os_build);
@@ -1390,6 +1507,12 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     .unwrap_or(500)
                     .min(idle_ms)
             });
+            // 有等待刪除的移除時至少每秒醒來一次，逾時後準時刪除
+            let wait_ms = if removals.is_empty() {
+                wait_ms
+            } else {
+                wait_ms.min(1000)
+            };
             wait_for_ui_event(wait_ms);
         }
 
@@ -1413,6 +1536,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         let mut got_telemetry = false;
         if !pump_pending_messages(WM_APP_TELEMETRY, &mut got_telemetry) {
             break;
+        }
+
+        // 「復原」時限已過的移除：真正刪除套件與其本機資料
+        for item in removals.take_due(Instant::now()) {
+            removal::finalize_removal(&item, &removal_paths);
         }
 
         // 管理中心在背景工作完成前就被關閉時，結果在這裡於 UI 執行緒套用（最多延遲一個等待週期）
@@ -1453,6 +1581,50 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             });
         }
 
+        // 小工具卡片上的右鍵選單（調整大小、設定、從桌面移除、開啟管理中心）
+        if let Some((widget_id, command)) = poll_widget_context_menu(&mut widgets, locked) {
+            match command {
+                WidgetMenuCommand::OpenManager => open_manager_on_start = true,
+                WidgetMenuCommand::Configure => {
+                    manager_focus = Some(widget_id);
+                    open_manager_on_start = true;
+                }
+                WidgetMenuCommand::Resize(_) | WidgetMenuCommand::RemoveFromDesktop => {
+                    apply_widget_menu_layout_change(&mut persisted, &widget_id, command);
+                    if let Some(ref mut preview) = drop_preview {
+                        preview.hide();
+                    }
+                    reload_and_rebuild(
+                        SpawnContext {
+                            gpu: &gpu,
+                            wasm_host: &wasm_host,
+                            desktop_owner,
+                            opts,
+                            configs_dir: &configs_dir,
+                        },
+                        &mut InstalledApplyState {
+                            registry: &mut registry,
+                            persisted: &mut persisted,
+                            active_specs: &mut active_specs,
+                            widgets: &mut widgets,
+                            widget_notes: &mut widget_notes,
+                            worker: &mut worker,
+                            last_telemetry_ts: &mut last_telemetry_ts,
+                        },
+                        &InstalledApplyEnv {
+                            monitors: &monitors,
+                            desktop_icons: &desktop_icons,
+                            monitor_fp: &monitor_fp,
+                            layout_path: &layout_path,
+                            weather_tx: &weather_tx,
+                            locked,
+                            hidden_all,
+                        },
+                    );
+                }
+            }
+        }
+
         // 0. 處理系統匣與 macOS 管理中心（動態獨立小工具設定 + 套件獨立安裝/升級/移除）
         let mut quit_requested = false;
         if let Some(ref mut tray_host) = tray {
@@ -1465,25 +1637,29 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     TrayCommand::OpenManager => {
                         monitors = usable_monitors();
                         let latest_snap = worker.latest_snapshot();
-                        let center_input = build_manager_input(
+                        let mut center_input = build_manager_input(
                             &registry,
                             &widgets,
                             &active_specs,
                             &widget_notes,
                             &persisted,
                             &configs_dir,
-                            active_theme,
                             locked,
                             hidden_all,
                             sonoma_fade,
                             &monitors,
                             &latest_snap,
                         );
+                        center_input.initial_widget_id = manager_focus.take();
                         let mut prompt_cb = |title: &str| show_note_input_dialog(title);
                         let mut folder_cb = pick_package_folder_dialog;
                         let mut event_cb = |ev: ManagerHostEvent<'_>| -> bool {
                             match ev {
                                 ManagerHostEvent::DesktopTick => {
+                                    // 管理中心開啟時不顯示小工具右鍵選單（選項都在管理中心裡）
+                                    for w in &mut widgets {
+                                        let _ = w.window.take_context_menu_request();
+                                    }
                                     if hidden_all || session_locked || power_suspended {
                                         return false;
                                     }
@@ -1523,13 +1699,118 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         &widget_notes,
                                         &persisted,
                                         &configs_dir,
-                                        active_theme,
                                         locked,
                                         hidden_all,
                                         sonoma_fade,
                                         &monitors,
                                         &worker.latest_snapshot(),
                                     ));
+                                    false
+                                }
+                                ManagerHostEvent::ReviewInstall { dir, consent } => {
+                                    pending_install = None;
+                                    if host_task.is_none() {
+                                        if let Some((job, summary)) = review_package_install(
+                                            opts,
+                                            &wasm_host,
+                                            dir,
+                                            &user_packages_dir,
+                                            &registry,
+                                        ) {
+                                            pending_install = Some((job, summary.name.clone()));
+                                            *consent = Some(summary);
+                                        }
+                                    }
+                                    false
+                                }
+                                ManagerHostEvent::ConfirmInstall(install) => {
+                                    if let Some((job, name)) = pending_install.take() {
+                                        if install && host_task.is_none() {
+                                            host_task = spawn_install_job(job, &name);
+                                        } else {
+                                            tracing::info!(
+                                                id = %job.widget_id,
+                                                "使用者取消授權，已中止安裝第三方小工具套件"
+                                            );
+                                        }
+                                    }
+                                    false
+                                }
+                                ManagerHostEvent::DismissWelcome => {
+                                    persisted.welcome_pending = false;
+                                    let _ = save_layout_atomic(&layout_path, &persisted);
+                                    false
+                                }
+                                ManagerHostEvent::OpenLogFolder => {
+                                    let dir = logging::default_log_dir();
+                                    if !open_folder_in_explorer(&dir) {
+                                        show_error_dialog(
+                                            "DeskKit 無法開啟日誌資料夾",
+                                            &format!("日誌資料夾尚未建立：{}", dir.display()),
+                                        );
+                                    }
+                                    false
+                                }
+                                ManagerHostEvent::SystemAppearance {
+                                    light,
+                                    high_contrast,
+                                } => {
+                                    *light = is_system_light_theme();
+                                    *high_contrast = is_system_high_contrast();
+                                    // 管理中心開啟期間主迴圈暫停：桌面小工具在這裡同步切換主題
+                                    let next = effective_theme(opts, &persisted);
+                                    if next != active_theme {
+                                        active_theme = next;
+                                        invalidate_all_widgets(&mut widgets);
+                                    }
+                                    false
+                                }
+                                ManagerHostEvent::RetryWidget(id)
+                                | ManagerHostEvent::UndoRemoval(id) => {
+                                    let is_retry = matches!(ev, ManagerHostEvent::RetryWidget(_));
+                                    if is_retry {
+                                        // 重新讀取信任紀錄並丟棄快取的程式碼，再重新嘗試載入
+                                        wasm_host.set_trusted_artifacts(load_host_trust(opts));
+                                        wasm_host.evict_widget(id);
+                                    } else {
+                                        let Some(item) = removals.take(id) else {
+                                            return false;
+                                        };
+                                        if !removal::restore_removal(&item, &removal_paths) {
+                                            return false;
+                                        }
+                                        undo_removal_in_layout(&mut persisted, &item);
+                                    }
+                                    if let Some(ref mut preview) = drop_preview {
+                                        preview.hide();
+                                    }
+                                    reload_and_rebuild(
+                                        SpawnContext {
+                                            gpu: &gpu,
+                                            wasm_host: &wasm_host,
+                                            desktop_owner,
+                                            opts,
+                                            configs_dir: &configs_dir,
+                                        },
+                                        &mut InstalledApplyState {
+                                            registry: &mut registry,
+                                            persisted: &mut persisted,
+                                            active_specs: &mut active_specs,
+                                            widgets: &mut widgets,
+                                            widget_notes: &mut widget_notes,
+                                            worker: &mut worker,
+                                            last_telemetry_ts: &mut last_telemetry_ts,
+                                        },
+                                        &InstalledApplyEnv {
+                                            monitors: &monitors,
+                                            desktop_icons: &desktop_icons,
+                                            monitor_fp: &monitor_fp,
+                                            layout_path: &layout_path,
+                                            weather_tx: &weather_tx,
+                                            locked,
+                                            hidden_all,
+                                        },
+                                    );
                                     false
                                 }
                                 ManagerHostEvent::QueryNotes(notes) => {
@@ -1598,31 +1879,31 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     false
                                 }
                                 ManagerHostEvent::LiveChange(res) => {
-                                    // A. 獨立安裝/升級、移除或還原套件並重新探索註冊表
+                                    // A. 移除或還原套件並重新探索註冊表（安裝改由同意面板的 ConfirmInstall 開始）
                                     let mut packages_reloaded = false;
-                                    if let Some(ref pkg_dir) = res.install_package_dir {
-                                        if host_task.is_none() {
-                                            host_task = begin_package_install(
-                                                opts,
-                                                &wasm_host,
-                                                pkg_dir,
-                                                &user_packages_dir,
-                                            );
-                                        }
-                                    }
                                     for un_id in &res.uninstall_widget_ids {
-                                        // 使用者安裝的套件：刪除其套件目錄；內建套件：檔案隨主程式發行，
-                                        // 改記入隱藏清單（可還原）。兩者都做，移除後才不會退回內建版本
+                                        // 使用者安裝的套件：先把套件目錄改名暫存（可復原，逾時才刪除）；
+                                        // 內建套件：檔案隨主程式發行，改記入隱藏清單（可還原）。
+                                        // 兩者都做，移除後才不會退回內建版本
                                         wasm_host.evict_widget(un_id);
-                                        match uninstall_package(un_id, &user_packages_dir) {
-                                            Ok(removed_files) => {
-                                                if !persisted.removed_bundled.contains(un_id) {
+                                        let was_hidden_bundled =
+                                            persisted.removed_bundled.contains(un_id);
+                                        let was_enabled = persisted.enabled_widgets.contains(un_id);
+                                        match stage_package_removal(un_id, &user_packages_dir) {
+                                            Ok(staged) => {
+                                                if !was_hidden_bundled {
                                                     persisted.removed_bundled.push(un_id.clone());
                                                 }
+                                                removals.push(PendingRemoval::new(
+                                                    un_id,
+                                                    staged,
+                                                    was_hidden_bundled,
+                                                    was_enabled,
+                                                ));
                                                 tracing::info!(
                                                     id = %un_id,
-                                                    removed_files,
-                                                    "已移除小工具套件"
+                                                    staged,
+                                                    "已移除小工具套件（可在數秒內復原）"
                                                 );
                                                 packages_reloaded = true;
                                             }
@@ -1651,11 +1932,12 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     }
 
                                     // B. 即時寫入各小工具獨立設定檔（configs/<widget-id>.toml）
-                                    active_theme = res.theme;
+                                    persisted.theme = res.theme;
+                                    persisted.theme_follows_system = res.theme_follows_system;
+                                    active_theme = effective_theme(opts, &persisted);
                                     locked = res.locked;
                                     hidden_all = res.hidden_all;
                                     sonoma_fade = res.sonoma_fade;
-                                    persisted.theme = active_theme;
                                     persisted.locked = locked;
                                     persisted.sonoma_fade = sonoma_fade;
                                     persisted.enabled_widgets.clear();
@@ -1857,12 +2139,16 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         let _ = save_layout_atomic(&layout_path, &persisted);
                     }
                     TrayCommand::SetTheme(next_theme) => {
-                        active_theme = next_theme;
                         persisted.theme = next_theme;
-                        for w in &mut widgets {
-                            w.diff_cache = FrameDiffCache::default();
-                            w.dirty = true;
-                        }
+                        persisted.theme_follows_system = false;
+                        active_theme = effective_theme(opts, &persisted);
+                        invalidate_all_widgets(&mut widgets);
+                        let _ = save_layout_atomic(&layout_path, &persisted);
+                    }
+                    TrayCommand::SetThemeAuto => {
+                        persisted.theme_follows_system = true;
+                        active_theme = effective_theme(opts, &persisted);
+                        invalidate_all_widgets(&mut widgets);
                         let _ = save_layout_atomic(&layout_path, &persisted);
                     }
                     TrayCommand::ResetLayout => {
@@ -1942,17 +2228,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         }
                     }
                     TrayCommand::SystemSettingsChanged => {
-                        let next_theme = if is_system_high_contrast() {
-                            ThemeMode::HighContrast
-                        } else {
-                            persisted.theme
-                        };
+                        // 系統深淺色（ImmersiveColorSet）或高對比改變：跟隨系統時即時切換
+                        let next_theme = effective_theme(opts, &persisted);
                         if next_theme != active_theme {
                             active_theme = next_theme;
-                            for w in &mut widgets {
-                                w.diff_cache = FrameDiffCache::default();
-                                w.dirty = true;
-                            }
+                            invalidate_all_widgets(&mut widgets);
                         }
                     }
                     TrayCommand::SessionLocked(locked_now) => {
@@ -1993,6 +2273,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     TrayCommand::Quit => quit_requested = true,
                 }
             }
+            tray_host.set_theme_follows_system(theme_follows_system(opts, &persisted));
             tray_host.sync_menu_state(hidden_all, peeking, locked, active_theme);
         }
         if quit_requested {
@@ -2128,6 +2409,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     }
 
     drop(worker);
+    // 結束前完成仍在「復原」期間的移除
+    for item in removals.take_all() {
+        removal::finalize_removal(&item, &removal_paths);
+    }
     Ok(())
 }
 
@@ -2445,7 +2730,6 @@ fn build_manager_input(
     widget_notes: &WidgetNotes,
     persisted: &PersistedLayout,
     configs_dir: &Path,
-    theme: ThemeMode,
     locked: bool,
     hidden_all: bool,
     sonoma_fade: bool,
@@ -2496,19 +2780,28 @@ fn build_manager_input(
                 || load_widget_config(configs_dir, &pkg.manifest),
                 |w| w.config_values.clone(),
             );
+            let status_note = widget_notes.get(pkg.id()).cloned();
             ManagerWidgetEntry {
                 manifest: pkg.manifest.clone(),
                 source: pkg.source,
                 enabled,
                 selected_size,
                 config_values,
-                status_note: widget_notes.get(pkg.id()).cloned(),
+                load_failed: status_note.as_deref().is_some_and(is_load_failure_note),
+                status_note,
             }
         })
         .collect();
 
     ManagerCenterInput {
-        theme,
+        // 管理中心顯示使用者手動選的主題與「跟隨系統」設定，實際套用的主題由它依系統狀態計算
+        theme: persisted.theme,
+        theme_follows_system: persisted.theme_follows_system,
+        system_light: is_system_light_theme(),
+        system_high_contrast: is_system_high_contrast(),
+        show_welcome: persisted.welcome_pending,
+        initial_widget_id: None,
+        pending_consent: None,
         locked,
         hidden_all,
         sonoma_fade,
@@ -3286,12 +3579,16 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
         }
     }
 
-    // 輸出新版「每小工具獨立設定」macOS 管理中心截圖（外觀、套件管理 + 3 個代表性小工具獨立設定頁）
+    render_manager_previews(&gpu, registry, &configs_dir, out_dir)
+}
+
+/// 管理中心預覽圖的基準輸入（全部啟用、深色、手動主題）。
+fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> ManagerCenterInput {
     let preview_monitors = enumerate_monitors();
     let health = sample_process_health();
     #[allow(clippy::cast_precision_loss)]
     let priv_mib = (health.private_bytes as f64) / (1024.0 * 1024.0);
-    let mgr_widgets: Vec<ManagerWidgetEntry> = registry
+    let widgets: Vec<ManagerWidgetEntry> = registry
         .all()
         .into_iter()
         .map(|pkg| ManagerWidgetEntry {
@@ -3299,12 +3596,19 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
             source: pkg.source,
             enabled: true,
             selected_size: pkg.manifest.widget.default_size,
-            config_values: load_widget_config(&configs_dir, &pkg.manifest),
+            config_values: load_widget_config(configs_dir, &pkg.manifest),
             status_note: None,
+            load_failed: false,
         })
         .collect();
-    let mgr_input = ManagerCenterInput {
+    ManagerCenterInput {
         theme: ThemeMode::Dark,
+        theme_follows_system: false,
+        system_light: false,
+        system_high_contrast: false,
+        show_welcome: false,
+        initial_widget_id: None,
+        pending_consent: None,
         locked: false,
         hidden_all: false,
         sonoma_fade: false,
@@ -3314,38 +3618,105 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
             health.handle_count, health.gdi_objects, health.user_objects
         ),
         wireless_summary: "無線週邊（2 部）：MX Master 3S 78% · AirPods Pro 12%".to_string(),
-        widgets: mgr_widgets,
+        widgets,
         removed_bundled_count: 0,
         autostart: AutostartView {
             enabled: false,
             caption: AUTOSTART_CAPTION.to_string(),
         },
-    };
+    }
+}
 
-    let tabs_to_render: Vec<(usize, String)> = vec![
-        (0, "manager_tab0_appearance".to_string()),
-        (1, "manager_tab1_packages".to_string()),
-        (2, "manager_widget0_detail".to_string()),
-        (3, "manager_widget1_detail".to_string()),
-        (4, "manager_widget2_detail".to_string()),
-        (5, "manager_widget3_detail".to_string()),
-    ];
-    for (tab_idx, name) in tabs_to_render {
-        if tab_idx >= 2 + mgr_input.widgets.len() {
+/// 預覽用的第三方升級同意面板：以一個官方套件為底，改成第三方 ID，並讓新版多要求幾項權限。
+fn preview_consent_view(registry: &PackageRegistry) -> Option<ManagerConsentView> {
+    let base = registry
+        .get("com.deskkit.weather")
+        .or_else(|| registry.all().into_iter().next())?;
+    let mut candidate = base.manifest.clone();
+    candidate.widget.id = "com.example.weather-plus".to_string();
+    candidate.widget.name = "天氣 Plus".to_string();
+    candidate.widget.author = "Example Studio".to_string();
+    candidate.widget.version = deskkit_common::semver::Version::new(1, 3, 0);
+    let mut installed = candidate.clone();
+    installed.widget.version = deskkit_common::semver::Version::new(1, 2, 0);
+    installed.permissions.clipboard_write = false;
+    installed.permissions.open_uri = false;
+    candidate.permissions.clipboard_write = true;
+    candidate.permissions.open_uri = true;
+    candidate
+        .permissions
+        .network_http
+        .push("api.example.com".to_string());
+    Some(ManagerConsentView {
+        summary: build_consent_summary(&candidate, Some(&installed)),
+        source_dir: r"C:\Users\使用者\Downloads\weather-plus".to_string(),
+    })
+}
+
+/// 輸出管理中心截圖：各分頁的深色與淺色，以及歡迎說明、空狀態、載入失敗、高對比與安裝同意面板。
+fn render_manager_previews(
+    gpu: &SharedGpuDevice,
+    registry: &PackageRegistry,
+    configs_dir: &Path,
+    out_dir: &Path,
+) -> Result<()> {
+    let base = preview_manager_input(registry, configs_dir);
+    let mut light = base.clone();
+    light.theme = ThemeMode::Light;
+
+    let mut welcome = base.clone();
+    welcome.show_welcome = true;
+    welcome.theme_follows_system = true;
+    let mut empty = base.clone();
+    for entry in &mut empty.widgets {
+        entry.enabled = false;
+    }
+    let mut failed = base.clone();
+    if let Some(entry) = failed.widgets.get_mut(1) {
+        entry.status_note = Some(NOTE_LOAD_FAILED.to_string());
+        entry.load_failed = true;
+    }
+    let mut high_contrast = base.clone();
+    high_contrast.system_high_contrast = true;
+    let mut consent = base.clone();
+    consent.pending_consent = preview_consent_view(registry);
+    let mut consent_light = consent.clone();
+    consent_light.theme = ThemeMode::Light;
+
+    let mut shots: Vec<(&ManagerCenterInput, usize, String)> = Vec::new();
+    for (input, tag) in [(&base, "dark"), (&light, "light")] {
+        shots.push((input, 0, format!("manager_tab0_appearance_{tag}")));
+        shots.push((input, 1, format!("manager_tab1_packages_{tag}")));
+        for widget_idx in 0..4 {
+            shots.push((
+                input,
+                2 + widget_idx,
+                format!("manager_widget{widget_idx}_detail_{tag}"),
+            ));
+        }
+    }
+    shots.push((&welcome, 0, "manager_welcome_dark".to_string()));
+    shots.push((&empty, 0, "manager_empty_dark".to_string()));
+    shots.push((&failed, 1, "manager_load_failed_dark".to_string()));
+    shots.push((&high_contrast, 0, "manager_high_contrast".to_string()));
+    if consent.pending_consent.is_some() {
+        shots.push((&consent, 1, "manager_consent_dark".to_string()));
+        shots.push((&consent_light, 1, "manager_consent_light".to_string()));
+    }
+    for (input, tab_idx, name) in shots {
+        if tab_idx >= 2 + input.widgets.len() {
             continue;
         }
         let path = out_dir.join(format!("{name}.png"));
-        render_manager_preview_png(&gpu, &mgr_input, tab_idx, 1.5, &path)?;
+        render_manager_preview_png(gpu, input, tab_idx, 1.5, &path)?;
         println!(
             "[PREVIEW] 已輸出 {} (分頁 {} @ 150% DPI)",
             path.display(),
             tab_idx
         );
     }
-
     Ok(())
 }
-
 /// 進階效能遙測頻道（每核心、處理序排行、磁碟活動、GPU 細項、記憶體細項、溫度區域）。
 const PERFORMANCE_CHANNELS: [TelemetryChannel; 6] = [
     TelemetryChannel::CpuCores,
@@ -3848,6 +4219,11 @@ const NOTE_UNTRUSTED: &str = "已拒絕載入：widget.cwasm 不是在這台電�
 const NOTE_INCOMPATIBLE: &str =
     "此版本的 DeskKit 無法執行這個小工具：請更新 DeskKit 或改用相容版本的小工具";
 
+/// 這個「未顯示」說明是否代表載入失敗（管理中心提供「重試」與「開啟日誌資料夾」）。
+fn is_load_failure_note(note: &str) -> bool {
+    [NOTE_LOAD_FAILED, NOTE_UNTRUSTED, NOTE_INCOMPATIBLE].contains(&note)
+}
+
 /// 依載入錯誤的種類選擇給使用者看的說明。
 fn load_failure_note(err: &anyhow::Error) -> &'static str {
     for cause in err.chain() {
@@ -4268,6 +4644,15 @@ fn apply_installed_package(
         .set_trusted_artifacts(load_host_trust(ctx.opts));
     ctx.wasm_host.evict_widget(widget_id);
     enable_newly_installed(state.persisted, widget_id);
+    reload_and_rebuild(ctx, state, env_);
+}
+
+/// 套件或啟用清單改變後：重新探索註冊表、差異重建小工具、套用鎖定與顯示狀態並保存佈局。
+fn reload_and_rebuild(
+    ctx: SpawnContext<'_>,
+    state: &mut InstalledApplyState<'_>,
+    env_: &InstalledApplyEnv<'_>,
+) {
     let dirs = resolve_package_search_dirs(ctx.opts.packages_dir.as_deref());
     *state.registry =
         PackageRegistry::discover_excluding_bundled(&dirs, &state.persisted.removed_bundled);
@@ -4806,6 +5191,67 @@ preferred_interval_ms = 1000
         assert_eq!(
             load_failure_note(&anyhow::anyhow!("other")),
             NOTE_LOAD_FAILED
+        );
+    }
+
+    #[test]
+    fn only_load_failures_offer_retry() {
+        for note in [NOTE_LOAD_FAILED, NOTE_UNTRUSTED, NOTE_INCOMPATIBLE] {
+            assert!(is_load_failure_note(note));
+        }
+        assert!(!is_load_failure_note(NOTE_NO_ROOM));
+    }
+
+    #[test]
+    fn widget_menu_resize_and_remove_only_touch_layout() {
+        let mut layout = PersistedLayout {
+            enabled_widgets: vec!["com.example.a".into(), "com.example.b".into()],
+            ..PersistedLayout::default()
+        };
+        apply_widget_menu_layout_change(
+            &mut layout,
+            "com.example.a",
+            WidgetMenuCommand::Resize(WidgetSize::Large4x4),
+        );
+        assert_eq!(
+            layout.widget_sizes.get("com.example.a"),
+            Some(&WidgetSize::Large4x4)
+        );
+        apply_widget_menu_layout_change(
+            &mut layout,
+            "com.example.a",
+            WidgetMenuCommand::RemoveFromDesktop,
+        );
+        assert_eq!(layout.enabled_widgets, vec!["com.example.b".to_string()]);
+        // 移除只是停用：尺寸設定保留，之後重新啟用時沿用
+        assert!(layout.widget_sizes.contains_key("com.example.a"));
+        let before = layout.clone();
+        apply_widget_menu_layout_change(&mut layout, "com.example.b", WidgetMenuCommand::Configure);
+        assert_eq!(layout, before);
+    }
+
+    #[test]
+    fn undo_restores_hidden_list_and_enabled_state() {
+        let mut layout = PersistedLayout {
+            enabled_widgets: vec!["com.example.b".into()],
+            removed_bundled: vec!["com.example.a".into(), "com.example.old".into()],
+            ..PersistedLayout::default()
+        };
+        let item = PendingRemoval::new("com.example.a", true, false, true);
+        undo_removal_in_layout(&mut layout, &item);
+        assert_eq!(layout.removed_bundled, vec!["com.example.old".to_string()]);
+        assert_eq!(
+            layout.enabled_widgets,
+            vec!["com.example.b".to_string(), "com.example.a".to_string()]
+        );
+        // 移除前就已隱藏、且未顯示在桌面的套件：復原後維持原狀
+        let hidden = PendingRemoval::new("com.example.old", false, true, false);
+        undo_removal_in_layout(&mut layout, &hidden);
+        assert_eq!(layout.removed_bundled, vec!["com.example.old".to_string()]);
+        assert!(
+            !layout
+                .enabled_widgets
+                .contains(&"com.example.old".to_string())
         );
     }
 

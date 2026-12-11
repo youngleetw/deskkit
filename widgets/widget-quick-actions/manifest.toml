@@ -59,14 +59,17 @@ label = "快捷電源列"
 [[actions]]
 id = "refresh_devices"
 label = "重新掃描音訊輸出裝置"
+button_label = "重新掃描"
 description = "即時更新目前連線的喇叭、耳機、HDMI 螢幕與藍牙音訊端點清單"
 
 [[actions]]
 id = "open_taskmgr"
 label = "開啟工作管理員"
+button_label = "開啟"
 description = "立即啟動 Windows 工作管理員"
 
 [[actions]]
 id = "lock_pc"
 label = "立即鎖定電腦"
+button_label = "鎖定"
 description = "鎖定目前 Windows 工作階段"

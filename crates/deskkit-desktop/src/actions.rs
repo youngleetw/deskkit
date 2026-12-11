@@ -8,7 +8,6 @@
 
 use std::ffi::c_void;
 
-use deskkit_common::WidgetManifest;
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject};
 use windows::Win32::System::DataExchange::{
@@ -22,12 +21,11 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IDYES, MB_DEFBUTTON2, MB_ICONERROR,
-    MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MSG, MessageBoxW,
-    RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CLOSE, WM_COMMAND, WM_NCCREATE, WM_SETFONT,
-    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_POPUPWINDOW,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND,
+    MB_TOPMOST, MSG, MessageBoxW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNORMAL,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CLOSE,
+    WM_COMMAND, WM_NCCREATE, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_POPUPWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -107,6 +105,28 @@ pub fn open_safe_external_uri(uri: &str) -> bool {
         ShellExecuteW(
             None,
             w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (res.0 as usize) > 32
+}
+
+/// 以檔案總管開啟本機資料夾（只接受已存在的資料夾；用於「開啟日誌資料夾」與匯出診斷包後顯示結果）。
+#[must_use]
+pub fn open_folder_in_explorer(dir: &std::path::Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let wide = HSTRING::from(dir.as_os_str());
+    // SAFETY: `wide` 為已確認存在之資料夾的完整路徑（NUL 結尾 UTF-16），存活至呼叫返回；
+    // 以 `explore` 動詞交給檔案總管開啟，不執行任何檔案。
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            w!("explore"),
             PCWSTR(wide.as_ptr()),
             PCWSTR::null(),
             PCWSTR::null(),
@@ -408,26 +428,12 @@ pub fn show_error_dialog(title: &str, message: &str) {
     }
 }
 
-/// 彈出第三方小工具「權限安裝確認對話框」（對應 `P1-04`、`SC-28`）；預設焦點為「否」，僅使用者明確點選「是」才回傳 `true`。
-#[must_use]
-pub fn show_permission_consent_dialog(manifest: &WidgetManifest) -> bool {
-    let body = format_permission_consent_text(manifest);
-    let body_w = HSTRING::from(body);
-    let title_w = HSTRING::from("DeskKit 小工具權限確認");
-    // SAFETY: 呼叫標準 Win32 `MessageBoxW`，傳入有效 UTF-16 `HSTRING` 指標。
-    let choice = unsafe {
-        MessageBoxW(
-            None,
-            PCWSTR(body_w.as_ptr()),
-            PCWSTR(title_w.as_ptr()),
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
-        )
-    };
-    choice == IDYES
-}
+// 安裝同意改由管理中心的自繪面板呈現（`deskkit-render::manager_center`），不再使用系統訊息框。
 
 #[cfg(test)]
 mod tests {
+    use deskkit_common::WidgetManifest;
+
     use super::*;
 
     #[test]
@@ -459,9 +465,9 @@ preferred_interval_ms = 60000
         let summary = format_permission_consent_text(&manifest);
         assert!(summary.contains("com.example.weather"));
         assert!(summary.contains("Example Studio"));
-        assert!(summary.contains("network.throughput"));
+        assert!(summary.contains("讀取網路傳輸速度"));
         assert!(summary.contains("api.open-meteo.com"));
-        assert!(summary.contains("隔離資料目錄"));
-        assert!(summary.contains("剪貼簿寫入：允許"));
+        assert!(summary.contains("專屬的資料夾"));
+        assert!(summary.contains("把文字複製到剪貼簿"));
     }
 }

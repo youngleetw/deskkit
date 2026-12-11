@@ -37,6 +37,7 @@ label = "記憶體"
 [[actions]]
 id = "toggle_sort"
 label = "切換排行依據（處理器／記憶體）"
+button_label = "切換"
 description = "在處理器使用率與記憶體用量排行之間切換"
 
 [[config]]

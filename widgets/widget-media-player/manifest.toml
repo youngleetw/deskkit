@@ -56,14 +56,17 @@ default = "true"
 [[actions]]
 id = "play_pause"
 label = "播放 / 暫停"
+button_label = "播放／暫停"
 description = "透過 Windows 11 SMTC 切換目前媒體播放狀態"
 
 [[actions]]
 id = "prev"
 label = "上一首"
+button_label = "上一首"
 description = "切換至上一首曲目"
 
 [[actions]]
 id = "next"
 label = "下一首"
+button_label = "下一首"
 description = "切換至下一首曲目"

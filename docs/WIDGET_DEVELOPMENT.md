@@ -43,7 +43,9 @@ wgt build C:\work\hello-widget --install
   開連結、寫剪貼簿、鎖定電腦這類有副作用的請求只能在 `on_action`（使用者點擊）裡送出，其他回呼送出的會被宿主丟棄。
 - `wgt build --install` 與 `wgt install` 會先列出權限並要求輸入 `y`；在腳本或 CI 中執行時請加 `--yes`。
 - 安裝後開啟 DeskKit 管理中心，在側邊欄點選該小工具，打開「顯示在桌面」。DeskKit 執行中也可以在「套件與診斷」按
-  「選擇資料夾…」選擇 `dist\<widget-id>` 資料夾，會先顯示權限同意視窗，同意後立即啟用並出現在桌面。
+  「選擇資料夾…」選擇 `dist\<widget-id>` 資料夾，管理中心會先顯示權限同意面板，按「安裝」後立即啟用並出現在桌面。
+- 管理中心設定頁的 `[[actions]]` 按鈕預設寫「執行」；請以 `button_label` 給一個 6 字以內的動詞（例如「同步」、「清除」、「登入」），
+  `label` 則是這一列的標題。
 
 ## 3. 改成你要的樣子
 
@@ -107,12 +109,14 @@ deskkit-app --packages-dir C:\work\hello-widget\dist --audit-layout C:\work\png
 - `manifest.toml` 的 `min_host_version` 比對方的 DeskKit 新、或 `wit_version` 與對方不相容時，安裝與載入都會被拒絕並說明原因。
   建議同時提供原始碼，讓對方可以自己建置。
 - 升級：提高 `manifest.toml` 的 `version` 後重新 `wgt build --install`（要裝回較舊的版本需加 `--force`）。
-- 移除：管理中心 → 該小工具的設定頁 →「移除小工具…」，或 `wgt uninstall <widget-id>`。
-  內建小工具也能移除（實際上是隱藏），可用「套件與診斷」頁的「還原內建小工具」找回。
-- 小工具的設定存在 `%LOCALAPPDATA%\DeskKit\configs\<widget-id>.toml`，移除套件不會刪除它。
+- 移除：管理中心 → 該小工具的設定頁 →「移除小工具」，或 `wgt uninstall <widget-id>`。
+  在管理中心移除自行安裝的小工具後，數秒內可按「復原」；之後（或 DeskKit 結束時）才刪除套件資料夾，並一併刪除
+  `%LOCALAPPDATA%\DeskKit\configs\<widget-id>.toml`、`widget-data\<widget-id>`、該小工具的行事曆登入資料與本機信任紀錄。
+  內建小工具也能移除（實際上是隱藏，設定保留），可用「套件與診斷」頁的「還原內建小工具」找回。
+- `wgt uninstall` 只刪除套件資料夾，設定檔與資料夾會保留。
 
 > **給使用者的提醒也請轉達**：DeskKit 只執行在使用者自己電腦上由 `widget.wasm` 編譯的 `.cwasm`（以及隨主程式發行的官方套件），
-> 但套件仍沒有數位簽章：名稱、作者與 `widget-id` 都是自行填寫的。安裝前請看清楚同意視窗列出的權限，只安裝來源可信的套件。
+> 但套件仍沒有數位簽章：名稱、作者與 `widget-id` 都是自行填寫的。安裝前請看清楚同意面板列出的權限，只安裝來源可信的套件。
 
 ---
 
