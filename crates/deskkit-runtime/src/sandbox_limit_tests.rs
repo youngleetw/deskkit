@@ -173,6 +173,125 @@ fn render_ctx() -> ComponentFrameContext {
     }
 }
 
+fn render_at(ts: u64) -> ComponentFrameContext {
+    ComponentFrameContext {
+        timestamp_ms: ts,
+        ..render_ctx()
+    }
+}
+
+#[test]
+fn oversized_render_output_is_a_resource_fault_not_a_truncation() {
+    let (_host, mut widget) = spawn(SandboxLimits::default());
+    // 600 個節點：轉換後超過節點數上限
+    let err = widget.on_render(render_at(2)).expect_err("600 nodes");
+    assert!(
+        matches!(&err, RuntimeError::ResourceLimitExceeded(msg) if msg.contains("600 nodes")),
+        "{err}"
+    );
+    // 不是陷阱：實例仍可用，不需要重建
+    assert!(!widget.needs_reinstantiate());
+    assert_eq!(
+        widget.circuit_breaker().faults_in_window_at(Instant::now()),
+        1
+    );
+    // 正常的回傳不受影響
+    assert_eq!(widget.on_render(render_at(1)).expect("normal").0.len(), 0);
+
+    // 宣稱 100000 個節點：hostcall fuel 在宿主配置前就中止（陷阱，下次呼叫前重建）
+    let err = widget.on_render(render_at(3)).expect_err("100000 nodes");
+    assert!(
+        matches!(&err, RuntimeError::ResourceLimitExceeded(msg) if msg.contains("hostcall fuel")),
+        "{err}"
+    );
+    assert!(widget.needs_reinstantiate());
+    // 第三次超量：熔斷開啟
+    widget.advance_clock(Duration::from_secs(5));
+    assert!(widget.on_render(render_at(2)).is_err());
+    assert_eq!(widget.circuit_state(), CircuitState::Open);
+}
+
+#[test]
+fn a_render_busy_for_about_300_ms_opens_the_breaker_after_three_calls() {
+    // fuel 放到無上限，只留牆鐘期限與慢呼叫預算（實測預設的 200 萬步 fuel 也會攔下這個呼叫）
+    let limits = SandboxLimits {
+        max_fuel_per_call: u64::MAX,
+        ..SandboxLimits::default()
+    };
+    let (_host, mut widget) = spawn(limits);
+    // 每次 render 對 8 MiB 記憶體 memory.fill 1000 次（約 0.2–0.5 秒）：
+    // 高頻回呼的期限是 2 個 epoch tick（約 0.1–0.2 秒），所以被 epoch 中止；就算機器快到
+    // 在期限前做完，也超過 50 ms 的慢呼叫預算。兩種情況都記為故障。
+    let started = Instant::now();
+    for i in 0..3 {
+        if i > 0 {
+            widget.advance_clock(Duration::from_secs(5));
+        }
+        let _ = widget.on_render(render_at(100 + 1000));
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "三次呼叫各自在約 0.2 秒內被中止，總共花了 {:?}",
+        started.elapsed()
+    );
+    assert_eq!(widget.circuit_state(), CircuitState::Open);
+    assert!(matches!(
+        widget.on_render(render_at(1)),
+        Err(RuntimeError::CircuitOpen(_))
+    ));
+}
+
+#[test]
+fn slow_but_successful_calls_count_as_faults() {
+    // 期限放寬到 5 秒、慢呼叫預算收緊到 1 ms：呼叫會成功回傳，但每次都算一次慢呼叫故障
+    let limits = SandboxLimits {
+        max_fuel_per_call: u64::MAX,
+        frequent_epoch_ticks: 50,
+        frequent_slow_fault_us: 1_000,
+        ..SandboxLimits::default()
+    };
+    let (_host, mut widget) = spawn(limits);
+    for n in 1..=3 {
+        let (nodes, metrics) = widget
+            .on_render(render_at(100 + 50))
+            .expect("slow render still returns its output");
+        assert_eq!(nodes.len(), 0);
+        assert!(metrics.elapsed_us > 1_000, "{}", metrics.elapsed_us);
+        assert!(!widget.needs_reinstantiate(), "slow is not a trap");
+        if n < 3 {
+            assert_eq!(widget.circuit_state(), CircuitState::Closed);
+        }
+    }
+    assert_eq!(widget.circuit_state(), CircuitState::Open);
+    assert!(
+        widget
+            .circuit_breaker()
+            .last_error()
+            .is_some_and(|e| e.starts_with("slow call"))
+    );
+}
+
+#[test]
+fn frequent_callbacks_get_a_shorter_wall_clock_deadline_than_init_and_actions() {
+    let limits = SandboxLimits {
+        max_fuel_per_call: u64::MAX,
+        ..SandboxLimits::default()
+    };
+    let (_host, mut widget) = spawn(limits);
+    let started = Instant::now();
+    let err = widget.on_wakeup(WAKE_SPIN).expect_err("spin");
+    assert!(
+        matches!(&err, RuntimeError::ResourceLimitExceeded(msg) if msg.contains("epoch")),
+        "{err}"
+    );
+    // 2 ticks：最遲約 0.2 秒（給排程延遲寬限）
+    assert!(
+        started.elapsed() < Duration::from_millis(600),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 #[test]
 fn trap_only_in_on_wakeup_cannot_cause_a_rebuild_storm() {
     // 只有 on-wakeup 陷阱、其他回呼都成功：舊版每次成功都把計數歸零，

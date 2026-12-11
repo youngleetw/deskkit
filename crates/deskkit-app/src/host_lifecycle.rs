@@ -1,0 +1,198 @@
+//! 系統狀態指令（鎖定畫面、睡眠／喚醒、電源與裝置變動）的共用處理。
+//!
+//! 主迴圈每一輪、以及管理中心開啟期間的每個背景影格（`ManagerHostEvent::DesktopTick`）都呼叫
+//! [`apply_lifecycle_command`]：管理中心開著時鎖定畫面，小工具與遙測一樣會立即暫停，
+//! 不必等管理中心關閉。其他指令（開啟管理中心、切換主題、結束…）仍由主迴圈處理。
+
+#![forbid(unsafe_code)]
+
+use deskkit_desktop::TrayCommand;
+use deskkit_telemetry::TelemetryWorker;
+
+use crate::{ActiveWidget, spawn_telemetry_worker_for_widgets, wake_all_widgets};
+
+/// 是否為兩個迴圈共用處理的系統狀態指令。
+#[must_use]
+pub const fn is_lifecycle_command(cmd: TrayCommand) -> bool {
+    matches!(
+        cmd,
+        TrayCommand::SessionLocked(_)
+            | TrayCommand::PowerSuspended
+            | TrayCommand::PowerResumed
+            | TrayCommand::PowerStatusChanged
+            | TrayCommand::DevicesChanged
+    )
+}
+
+/// 影響「是否暫停」的三個狀態。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct PauseFlags {
+    /// 使用者暫時隱藏全部小工具
+    pub hidden_all: bool,
+    /// 畫面已鎖定
+    pub session_locked: bool,
+    /// 系統睡眠中
+    pub power_suspended: bool,
+}
+
+impl PauseFlags {
+    /// 背景遙測是否應暫停。
+    #[must_use]
+    pub const fn telemetry_suspended(self) -> bool {
+        self.hidden_all || self.session_locked || self.power_suspended
+    }
+}
+
+/// 指令要對小工具與遙測做的事（純邏輯結果，便於測試）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleEffect {
+    /// 通知每個小工具 `on-suspend`
+    SuspendWidgets,
+    /// 通知每個小工具 `on-resume`、立即喚醒並刷新遙測
+    ResumeWidgets,
+    /// 自睡眠喚醒：重建遙測執行緒（PDH／網路控制代碼）後通知 `on-resume` 並喚醒
+    RebuildTelemetryAndResume,
+    /// 只要求遙測立即刷新
+    RefreshTelemetry,
+}
+
+/// 更新暫停狀態並決定要做的事；不是系統狀態指令時回傳 `None`。
+#[must_use]
+pub fn lifecycle_effect(cmd: TrayCommand, flags: &mut PauseFlags) -> Option<LifecycleEffect> {
+    match cmd {
+        TrayCommand::SessionLocked(locked) => {
+            flags.session_locked = locked;
+            Some(if locked {
+                LifecycleEffect::SuspendWidgets
+            } else {
+                LifecycleEffect::ResumeWidgets
+            })
+        }
+        TrayCommand::PowerSuspended => {
+            flags.power_suspended = true;
+            Some(LifecycleEffect::SuspendWidgets)
+        }
+        TrayCommand::PowerResumed => {
+            flags.power_suspended = false;
+            Some(LifecycleEffect::RebuildTelemetryAndResume)
+        }
+        TrayCommand::PowerStatusChanged | TrayCommand::DevicesChanged => {
+            Some(LifecycleEffect::RefreshTelemetry)
+        }
+        _ => None,
+    }
+}
+
+/// 執行系統狀態指令所需的宿主狀態。
+pub struct LifecycleTargets<'a> {
+    /// 桌面上的小工具
+    pub widgets: &'a mut Vec<ActiveWidget>,
+    /// 背景遙測執行緒（喚醒時可能重建）
+    pub worker: &'a mut TelemetryWorker,
+    /// 使用者暫時隱藏全部小工具
+    pub hidden_all: bool,
+    /// 畫面已鎖定
+    pub session_locked: &'a mut bool,
+    /// 系統睡眠中
+    pub power_suspended: &'a mut bool,
+}
+
+/// 兩個迴圈共用：處理一個系統狀態指令。回傳 `false` 表示這不是系統狀態指令（呼叫端自行處理）。
+pub fn apply_lifecycle_command(cmd: TrayCommand, t: &mut LifecycleTargets<'_>) -> bool {
+    let mut flags = PauseFlags {
+        hidden_all: t.hidden_all,
+        session_locked: *t.session_locked,
+        power_suspended: *t.power_suspended,
+    };
+    let Some(effect) = lifecycle_effect(cmd, &mut flags) else {
+        return false;
+    };
+    *t.session_locked = flags.session_locked;
+    *t.power_suspended = flags.power_suspended;
+    match effect {
+        LifecycleEffect::SuspendWidgets => {
+            t.worker.set_suspended(flags.telemetry_suspended());
+            for w in t.widgets.iter_mut() {
+                w.sandbox.on_suspend();
+            }
+        }
+        LifecycleEffect::ResumeWidgets => {
+            t.worker.set_suspended(flags.telemetry_suspended());
+            for w in t.widgets.iter_mut() {
+                w.sandbox.on_resume();
+            }
+            wake_all_widgets(t.widgets);
+            t.worker.trigger_refresh();
+        }
+        LifecycleEffect::RebuildTelemetryAndResume => {
+            // SC-22：系統自睡眠/休眠喚醒後重建背景遙測執行緒與 PDH/網路控制代碼
+            *t.worker = spawn_telemetry_worker_for_widgets(t.widgets);
+            t.worker.set_suspended(flags.telemetry_suspended());
+            for w in t.widgets.iter_mut() {
+                w.sandbox.on_resume();
+            }
+            wake_all_widgets(t.widgets);
+        }
+        LifecycleEffect::RefreshTelemetry => t.worker.trigger_refresh(),
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locking_while_the_manager_is_open_pauses_at_once() {
+        // 管理中心開著時佇列裡有：鎖定、開啟管理中心、結束。背景影格只取出鎖定，其他留給主迴圈
+        let queue = [
+            TrayCommand::SessionLocked(true),
+            TrayCommand::OpenManager,
+            TrayCommand::Quit,
+        ];
+        let (now, later): (Vec<TrayCommand>, Vec<TrayCommand>) =
+            queue.into_iter().partition(|c| is_lifecycle_command(*c));
+        assert_eq!(now, vec![TrayCommand::SessionLocked(true)]);
+        assert_eq!(later, vec![TrayCommand::OpenManager, TrayCommand::Quit]);
+
+        let mut flags = PauseFlags::default();
+        assert_eq!(
+            lifecycle_effect(now[0], &mut flags),
+            Some(LifecycleEffect::SuspendWidgets)
+        );
+        assert!(flags.session_locked);
+        assert!(flags.telemetry_suspended(), "鎖定後背景影格與遙測立即暫停");
+
+        assert_eq!(
+            lifecycle_effect(TrayCommand::SessionLocked(false), &mut flags),
+            Some(LifecycleEffect::ResumeWidgets)
+        );
+        assert!(!flags.telemetry_suspended());
+    }
+
+    #[test]
+    fn sleep_and_wake_rebuild_telemetry_and_keep_hidden_state() {
+        let mut flags = PauseFlags {
+            hidden_all: true,
+            ..PauseFlags::default()
+        };
+        assert_eq!(
+            lifecycle_effect(TrayCommand::PowerSuspended, &mut flags),
+            Some(LifecycleEffect::SuspendWidgets)
+        );
+        assert!(flags.power_suspended);
+        assert_eq!(
+            lifecycle_effect(TrayCommand::PowerResumed, &mut flags),
+            Some(LifecycleEffect::RebuildTelemetryAndResume)
+        );
+        assert!(!flags.power_suspended);
+        assert!(flags.telemetry_suspended(), "仍是隱藏狀態");
+        assert_eq!(
+            lifecycle_effect(TrayCommand::DevicesChanged, &mut flags),
+            Some(LifecycleEffect::RefreshTelemetry)
+        );
+        assert_eq!(lifecycle_effect(TrayCommand::Quit, &mut flags), None);
+        assert!(!is_lifecycle_command(TrayCommand::SessionEnding));
+    }
+}

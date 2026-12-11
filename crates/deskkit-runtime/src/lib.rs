@@ -2,6 +2,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod call_budget;
 pub mod component_host;
 pub mod isolation;
 pub mod link_policy;
@@ -17,6 +18,10 @@ use std::time::{Duration, Instant};
 use deskkit_common::UiNode;
 use thiserror::Error;
 
+pub use call_budget::{
+    CallKind, MAX_RENDER_NODES, MAX_RENDER_STRING_BYTES, MAX_RENDER_TEXT_BYTES,
+    MAX_SPARKLINE_POINTS, RenderOutputStats, render_output_stats,
+};
 #[cfg(feature = "jit")]
 pub use component_host::ComponentPrecompiler;
 pub use component_host::{
@@ -33,18 +38,36 @@ pub use isolation::{
 pub use link_policy::{ExternalLink, authorize_external_link, parse_https_url};
 pub use widget_log::{WIDGET_LOG_PREFIX, WIDGET_LOG_TARGET};
 
+/// 宿主 epoch 執行緒遞增一次的間隔（牆鐘期限的刻度）。
+pub const EPOCH_TICK: Duration = Duration::from_millis(100);
+
 /// 單一小工具沙盒資源限額（符合開發技術守則 v2.0 紅線）。
+///
+/// 牆鐘期限以 epoch tick（[`EPOCH_TICK`] = 100 ms）計：wasmtime 在 tick 遞增「到達」期限時中止呼叫，
+/// 而呼叫開始的時間落在兩次 tick 之間的任何位置，因此 N ticks 的實際中止時間落在
+/// `(N-1)×100 ms` 到 `N×100 ms` 之間。所有回呼都在 UI 執行緒同步執行；系統鎖定或睡眠時 epoch
+/// 執行緒也會暫停。
 #[derive(Debug, Clone, Copy)]
 pub struct SandboxLimits {
     /// 單一小工具最大線性記憶體 (Bytes)，預設 8 MiB
     pub max_memory_bytes: usize,
     /// 單次生命週期呼叫最大 WASM Fuel 步數
     pub max_fuel_per_call: u64,
-    /// 單次呼叫牆鐘 Epoch 逾時上限（以 tick 計）。宿主的 epoch 執行緒每 100 ms 遞增一次，
-    /// 預設 10 ticks ≈ 1 秒（實際觸發落在 0.9–1.0 秒之間；系統鎖定或睡眠時 epoch 執行緒會暫停）
+    /// 低頻回呼（`on-init`、`on-config-changed`、`on-action`）的牆鐘期限（tick）。
+    /// 預設 10 ticks：約 0.9–1.0 秒後中止
     pub max_epoch_ticks: u64,
-    /// 單次渲染軟性逾時警告閾值 (微秒)
+    /// 高頻回呼（`on-render`、`on-telemetry`、`on-wakeup`、`on-suspend`、`on-resume`）的牆鐘期限（tick）。
+    /// 預設 2 ticks：約 0.1–0.2 秒後中止
+    pub frequent_epoch_ticks: u64,
+    /// 單次呼叫軟性警告閾值 (微秒)：超過只寫警告日誌
     pub render_warn_us: u64,
+    /// 高頻回呼成功但耗時超過此值 (微秒) 記為一次「慢呼叫」故障（計入熔斷視窗），預設 50 ms
+    pub frequent_slow_fault_us: u64,
+    /// 低頻回呼成功但耗時超過此值 (微秒) 記為一次「慢呼叫」故障，預設 500 ms
+    pub occasional_slow_fault_us: u64,
+    /// 單次從小工具搬進宿主的資料上限（位元組；wasmtime hostcall fuel）：`on-render` 回傳值，
+    /// 以及 `kv-set`、`log-*`、`open-uri` 等匯入呼叫的參數。超過即中止該次呼叫並記為故障。預設 1 MiB
+    pub max_hostcall_bytes: usize,
     /// 連續異常達到此次數即熔斷停用該小工具
     pub max_consecutive_faults: u8,
     /// 熔斷冷卻時間 (ms)，到期後進入半開（Half-Open）重試狀態
@@ -65,7 +88,11 @@ impl Default for SandboxLimits {
             max_memory_bytes: 8 * 1024 * 1024,
             max_fuel_per_call: 2_000_000,
             max_epoch_ticks: 10,
+            frequent_epoch_ticks: 2,
             render_warn_us: 4_000,
+            frequent_slow_fault_us: 50_000,
+            occasional_slow_fault_us: 500_000,
+            max_hostcall_bytes: 1024 * 1024,
             max_consecutive_faults: 3,
             circuit_cooldown_ms: 30_000,
             max_kv_bytes: 64 * 1024,

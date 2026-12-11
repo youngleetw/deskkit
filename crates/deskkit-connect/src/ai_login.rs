@@ -310,6 +310,7 @@ mod tests {
         ActionContext {
             widget_id,
             config,
+            connection_config: config,
             data_dir: Path::new("."),
             host_actions: &GRANTED,
         }
@@ -321,6 +322,7 @@ mod tests {
         let denied = ActionContext {
             widget_id: WIDGET_ID,
             config: &cfg,
+            connection_config: &cfg,
             data_dir: Path::new("."),
             host_actions: &[],
         };

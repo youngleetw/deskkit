@@ -817,6 +817,7 @@ mod tests {
         let ctx = ActionContext {
             widget_id: "test.widget.throttle",
             config: &config,
+            connection_config: &config,
             data_dir: std::path::Path::new("."),
             host_actions: &granted,
         };
@@ -832,6 +833,7 @@ mod tests {
         let ctx = ActionContext {
             widget_id: "test.widget.no-permission",
             config: &config,
+            connection_config: &config,
             data_dir: std::path::Path::new("."),
             host_actions: &[],
         };

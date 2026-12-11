@@ -120,7 +120,7 @@ pub const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
     },
     HostActionPermission {
         name: PERM_CALENDAR_SYNC,
-        description_zh: "讀取你在此小工具設定的 ICS 訂閱，以及你在此小工具連結的行事曆帳號之行程",
+        description_zh: "會連線到你設定的行事曆網址（ICS 訂閱）與你在此小工具連結的行事曆帳號，讀取行程",
         verbs: &["calendar/sync"],
         requires_clipboard_write: false,
     },

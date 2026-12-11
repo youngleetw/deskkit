@@ -21,6 +21,7 @@ use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap};
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
+use crate::call_budget::{CallKind, MAX_RENDER_NODES, check_render_output, slow_call_fault};
 use crate::isolation::{WidgetStorageIsolation, is_blocked_ssrf_host};
 use crate::link_policy::{authorize_external_link, parse_https_url};
 use crate::widget_log::{WidgetLogLevel, WidgetLogLimiter, emit_widget_log};
@@ -533,7 +534,7 @@ impl WasmComponentHost {
             .name("deskkit-wasm-epoch".to_string())
             .spawn(move || {
                 while !stop_flag.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_millis(100));
+                    thread::sleep(crate::EPOCH_TICK);
                     engine_for_epoch.increment_epoch();
                 }
             })
@@ -840,6 +841,8 @@ impl StoreFactory {
             .set_fuel(self.limits.max_fuel_per_call)
             .map_err(|e| RuntimeError::WasmEngine(e.to_string()))?;
         store.set_epoch_deadline(self.limits.max_epoch_ticks);
+        // 每次從小工具搬進宿主的資料（回傳值與匯入呼叫參數）上限；預設 128 MiB 對 UI 執行緒太大
+        store.set_hostcall_fuel(self.limits.max_hostcall_bytes);
         Ok(store)
     }
 }
@@ -989,15 +992,16 @@ impl SandboxedComponentWidget {
         self.clock_skew += by;
     }
 
-    fn prepare_call(&mut self) -> Result<(), RuntimeError> {
-        self.prepare_call_with(true)
+    fn prepare_call(&mut self, kind: CallKind) -> Result<(), RuntimeError> {
+        self.prepare_call_with(true, kind)
     }
 
-    /// 熔斷器檢查、必要時重建實例（`replay_init` 為 `true` 時以最近的設定重跑 `on-init`）、重設 Fuel 與 Epoch。
+    /// 熔斷器檢查、必要時重建實例（`replay_init` 為 `true` 時以最近的設定重跑 `on-init`）、
+    /// 依呼叫類別重設 Fuel 與 Epoch 期限。
     ///
     /// 熔斷開路、半開探測進行中，或陷阱後的重建退避尚未到期時回傳 [`RuntimeError::CircuitOpen`]
     /// （不計為新的故障）。
-    fn prepare_call_with(&mut self, replay_init: bool) -> Result<(), RuntimeError> {
+    fn prepare_call_with(&mut self, replay_init: bool, kind: CallKind) -> Result<(), RuntimeError> {
         let now = self.now();
         let Some(state) = self.breaker.begin_call_at(now) else {
             return Err(RuntimeError::CircuitOpen(self.manifest.widget.id.clone()));
@@ -1012,11 +1016,27 @@ impl SandboxedComponentWidget {
                 return Err(err);
             }
         }
-        if let Err(err) = self.reset_budget() {
+        if let Err(err) = self.reset_budget(kind) {
             self.record_fault(err.to_string());
             return Err(err);
         }
         Ok(())
+    }
+
+    /// 這類呼叫的牆鐘期限（epoch tick）。
+    const fn epoch_ticks_for(&self, kind: CallKind) -> u64 {
+        match kind {
+            CallKind::Frequent => self.limits.frequent_epoch_ticks,
+            CallKind::Occasional => self.limits.max_epoch_ticks,
+        }
+    }
+
+    /// 這類呼叫成功時的慢呼叫預算（微秒）。
+    const fn slow_budget_us_for(&self, kind: CallKind) -> u64 {
+        match kind {
+            CallKind::Frequent => self.limits.frequent_slow_fault_us,
+            CallKind::Occasional => self.limits.occasional_slow_fault_us,
+        }
     }
 
     /// 記錄一次故障並安排下一次重建的最早時間。
@@ -1026,11 +1046,11 @@ impl SandboxedComponentWidget {
         self.rebuild_not_before = Some(now + self.breaker.rebuild_backoff_at(now));
     }
 
-    fn reset_budget(&mut self) -> Result<(), RuntimeError> {
+    fn reset_budget(&mut self, kind: CallKind) -> Result<(), RuntimeError> {
         self.store
             .set_fuel(self.limits.max_fuel_per_call)
             .map_err(|e| RuntimeError::WasmEngine(e.to_string()))?;
-        self.store.set_epoch_deadline(self.limits.max_epoch_ticks);
+        self.store.set_epoch_deadline(self.epoch_ticks_for(kind));
         Ok(())
     }
 
@@ -1068,41 +1088,77 @@ impl SandboxedComponentWidget {
 
     fn finish_call<T>(
         &mut self,
+        kind: CallKind,
         started: Instant,
         res: Result<T, wasmtime::Error>,
     ) -> Result<(T, ExecutionMetrics), RuntimeError> {
+        self.finish_call_checked(kind, started, res, Ok)
+    }
+
+    /// 結束一次呼叫並更新熔斷器：
+    /// - 陷阱（含 Fuel／Epoch／hostcall fuel 超限）：標記實例需重建並記一次故障；
+    /// - 成功但 `accept` 拒絕回傳內容（例如 `on-render` 超過大小上限）：記一次故障並回傳
+    ///   [`RuntimeError::ResourceLimitExceeded`]（實例仍可用，不重建）；
+    /// - 成功但耗時超過這類呼叫的慢呼叫預算：結果照常回傳，但記一次故障（不算成功，半開探測因此不會關閉熔斷器）。
+    fn finish_call_checked<T, U>(
+        &mut self,
+        kind: CallKind,
+        started: Instant,
+        res: Result<T, wasmtime::Error>,
+        accept: impl FnOnce(T) -> Result<U, String>,
+    ) -> Result<(U, ExecutionMetrics), RuntimeError> {
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let remaining = self.store.get_fuel().unwrap_or(0);
         let fuel_consumed = self.limits.max_fuel_per_call.saturating_sub(remaining);
         // 單次回呼內的 kv-set 只標記 dirty：回呼結束後最多寫一次磁碟（且不短於最小寫入間隔）
         self.flush_storage_if_due();
 
-        match res {
-            Ok(val) => {
-                self.breaker.record_success_at(self.now());
-                if elapsed_us > self.limits.render_warn_us {
-                    tracing::warn!(
-                        widget_id = %self.manifest.widget.id,
-                        elapsed_us,
-                        "WASM component call exceeded soft budget"
-                    );
-                }
-                Ok((
-                    val,
-                    ExecutionMetrics {
-                        elapsed_us,
-                        fuel_consumed,
-                    },
-                ))
-            }
+        let val = match res {
+            Ok(val) => val,
             Err(err) => {
                 // 陷阱後 wasmtime 不允許再進入此實例：標記，下一次呼叫前（退避到期後）重建
                 self.poisoned = true;
                 let mapped = classify_component_error(&err);
                 self.record_fault(mapped.to_string());
-                Err(mapped)
+                return Err(mapped);
+            }
+        };
+        let accepted = match accept(val) {
+            Ok(accepted) => accepted,
+            Err(reason) => {
+                tracing::warn!(
+                    widget_id = %self.manifest.widget.id,
+                    reason = %reason,
+                    "小工具回傳的內容超過上限，記為一次故障"
+                );
+                self.record_fault(reason.clone());
+                return Err(RuntimeError::ResourceLimitExceeded(reason));
+            }
+        };
+        if let Some(reason) = slow_call_fault(kind, elapsed_us, self.slow_budget_us_for(kind)) {
+            tracing::warn!(
+                widget_id = %self.manifest.widget.id,
+                elapsed_us,
+                "{reason}"
+            );
+            self.record_fault(reason);
+        } else {
+            self.breaker.record_success_at(self.now());
+            if elapsed_us > self.limits.render_warn_us {
+                tracing::warn!(
+                    widget_id = %self.manifest.widget.id,
+                    elapsed_us,
+                    "WASM component call exceeded soft budget"
+                );
             }
         }
+        Ok((
+            accepted,
+            ExecutionMetrics {
+                elapsed_us,
+                fuel_consumed,
+            },
+        ))
     }
 
     /// 呼叫小工具 `on-init(config-toml)`。
@@ -1111,11 +1167,11 @@ impl SandboxedComponentWidget {
     /// 沙盒限額超限、熔斷或小工具初始化回傳錯誤時回傳 [`RuntimeError`]。
     pub fn on_init(&mut self, config_toml: &str) -> Result<ExecutionMetrics, RuntimeError> {
         self.last_config = Some(config_toml.to_string());
-        self.prepare_call_with(false)?;
+        self.prepare_call_with(false, CallKind::Occasional)?;
         let config_toml = self.with_host_context(config_toml);
         let started = Instant::now();
         let res = self.bindings.call_on_init(&mut self.store, &config_toml);
-        let (inner, metrics) = self.finish_call(started, res)?;
+        let (inner, metrics) = self.finish_call(CallKind::Occasional, started, res)?;
         inner.map_err(RuntimeError::WasmEngine)?;
         Ok(metrics)
     }
@@ -1129,13 +1185,13 @@ impl SandboxedComponentWidget {
         config_toml: &str,
     ) -> Result<ExecutionMetrics, RuntimeError> {
         self.last_config = Some(config_toml.to_string());
-        self.prepare_call()?;
+        self.prepare_call(CallKind::Occasional)?;
         let config_toml = self.with_host_context(config_toml);
         let started = Instant::now();
         let res = self
             .bindings
             .call_on_config_changed(&mut self.store, &config_toml);
-        let (inner, metrics) = self.finish_call(started, res)?;
+        let (inner, metrics) = self.finish_call(CallKind::Occasional, started, res)?;
         inner.map_err(RuntimeError::WasmEngine)?;
         Ok(metrics)
     }
@@ -1161,13 +1217,13 @@ impl SandboxedComponentWidget {
         full_batch: &MaskedTelemetryBatch,
         full_performance: &PerformanceBatch,
     ) -> Result<(bool, ExecutionMetrics), RuntimeError> {
-        self.prepare_call()?;
+        self.prepare_call(CallKind::Frequent)?;
         let masked = full_batch.mask_for_manifest(&self.manifest);
         let masked_performance = full_performance.mask_for_manifest(&self.manifest);
         let wit_batch = to_wit_batch(&masked, &masked_performance);
         let started = Instant::now();
         let res = self.bindings.call_on_telemetry(&mut self.store, &wit_batch);
-        self.finish_call(started, res)
+        self.finish_call(CallKind::Frequent, started, res)
     }
 
     /// 觸發小工具預約喚醒 `on-wakeup(timestamp-ms)`。
@@ -1178,10 +1234,10 @@ impl SandboxedComponentWidget {
         &mut self,
         timestamp_ms: u64,
     ) -> Result<(bool, ExecutionMetrics), RuntimeError> {
-        self.prepare_call()?;
+        self.prepare_call(CallKind::Frequent)?;
         let started = Instant::now();
         let res = self.bindings.call_on_wakeup(&mut self.store, timestamp_ms);
-        self.finish_call(started, res)
+        self.finish_call(CallKind::Frequent, started, res)
     }
 
     /// 派發使用者點擊事件 `on-action(event)`。
@@ -1196,7 +1252,7 @@ impl SandboxedComponentWidget {
         action_id: &str,
         payload: Option<&str>,
     ) -> Result<(bool, ExecutionMetrics), RuntimeError> {
-        self.prepare_call()?;
+        self.prepare_call(CallKind::Occasional)?;
         let event = wit_types::ActionEvent {
             action_id: action_id.to_string(),
             payload: payload.map(str::to_string),
@@ -1205,42 +1261,54 @@ impl SandboxedComponentWidget {
         self.store.data_mut().begin_user_action();
         let res = self.bindings.call_on_action(&mut self.store, &event);
         self.store.data_mut().in_user_action = false;
-        self.finish_call(started, res)
+        self.finish_call(CallKind::Occasional, started, res)
     }
 
     /// 呼叫 `on-render(ctx)` 取得 WIT 0.2 扁平化 [`FlatUiNode`] 陣列（零 JSON 解析開銷）。
     ///
+    /// 回傳內容受兩層上限保護（見 [`crate::call_budget`]）：wasmtime hostcall fuel
+    /// （[`SandboxLimits::max_hostcall_bytes`]）在配置前攔下過大的清單；轉換後再檢查節點數、
+    /// 文字總量、單一字串與折線點數。超過任一上限都記為一次故障，不會截斷後照常顯示。
+    ///
     /// # Errors
-    /// 沙盒限額超限或執行異常時回傳 [`RuntimeError`]。
+    /// 沙盒限額超限（含回傳內容過大）或執行異常時回傳 [`RuntimeError`]。
     pub fn on_render(
         &mut self,
         ctx: ComponentFrameContext,
     ) -> Result<(Vec<FlatUiNode>, ExecutionMetrics), RuntimeError> {
-        self.prepare_call()?;
+        self.prepare_call(CallKind::Frequent)?;
         let wit_ctx = to_wit_ctx(ctx);
         let started = Instant::now();
         let res = self.bindings.call_on_render(&mut self.store, wit_ctx);
-        let (wit_nodes, metrics) = self.finish_call(started, res)?;
-        let nodes = wit_nodes.into_iter().map(from_wit_node).collect();
-        Ok((nodes, metrics))
+        self.finish_call_checked(CallKind::Frequent, started, res, |wit_nodes| {
+            // 先檢查數量再轉換：超量的清單不再額外配置一份
+            if wit_nodes.len() > MAX_RENDER_NODES {
+                return Err(format!(
+                    "on-render returned {} nodes; the limit is {MAX_RENDER_NODES}",
+                    wit_nodes.len()
+                ));
+            }
+            let nodes: Vec<FlatUiNode> = wit_nodes.into_iter().map(from_wit_node).collect();
+            check_render_output(&nodes).map(|()| nodes)
+        })
     }
 
     /// 通知小工具進入休眠（之後立即把尚未寫入的隔離 KV 寫入磁碟）。
     pub fn on_suspend(&mut self) {
-        if self.prepare_call().is_ok() {
+        if self.prepare_call(CallKind::Frequent).is_ok() {
             let started = Instant::now();
             let res = self.bindings.call_on_suspend(&mut self.store);
-            let _ = self.finish_call(started, res);
+            let _ = self.finish_call(CallKind::Frequent, started, res);
         }
         self.flush_storage();
     }
 
     /// 通知小工具自休眠恢復。
     pub fn on_resume(&mut self) {
-        if self.prepare_call().is_ok() {
+        if self.prepare_call(CallKind::Frequent).is_ok() {
             let started = Instant::now();
             let res = self.bindings.call_on_resume(&mut self.store);
-            let _ = self.finish_call(started, res);
+            let _ = self.finish_call(CallKind::Frequent, started, res);
         }
     }
 }
@@ -1249,6 +1317,12 @@ fn classify_component_error(err: &wasmtime::Error) -> RuntimeError {
     if let Some(trap) = err.downcast_ref::<Trap>() {
         if *trap == Trap::OutOfFuel {
             return RuntimeError::ResourceLimitExceeded("WASM CPU fuel budget exhausted".into());
+        }
+        if *trap == Trap::HostcallFuelExhausted {
+            return RuntimeError::ResourceLimitExceeded(
+                "widget passed more data to the host than allowed in one call (hostcall fuel exhausted)"
+                    .into(),
+            );
         }
         if *trap == Trap::Interrupt {
             return RuntimeError::ResourceLimitExceeded(

@@ -8,6 +8,30 @@
 
 ### 安全
 
+- 小工具 ID 改為逐段檢查：以 `.` 分段、至少兩段、最長 128 字元，每段只能是小寫英數與 `-`、`_` 且首尾為英數，
+  任何一段都不能是 Windows 保留裝置名稱（`con`、`nul`、`com1`…）。Windows 會去掉路徑結尾的點，
+  以前 `a.b.` 會落在 `a.b` 的資料夾而覆蓋另一個套件（已以測試確認）。安裝時目的資料夾若屬於另一個 ID 的套件也會拒絕。
+- `on_render` 輸出設上限：512 個節點、文字合計 64 KiB、單一字串 4 KiB、走勢圖 1024 點；
+  超過時整次輸出作廢並記一次故障（不截斷）。每次呼叫往宿主傳的資料以 wasmtime hostcall fuel 限制在 1 MiB。
+  `host_request_wakeup` 夾在 100 ms–60 秒之後。
+- 成功但太慢的呼叫也記一次故障：`on_render`、`on_telemetry`、`on_wakeup` 等常態呼叫超過 50 ms，
+  `on_init`、`on_config_changed`、`on_action` 超過 500 ms。常態呼叫的牆鐘上限由約 1 秒縮短為 2 跳（約 100–200 ms）。
+- 行事曆同步不再使用 Manifest 預設值連線：使用者自行安裝的套件，只有使用者在管理中心輸入過的設定
+  （設定檔記錄 `user_set`）才會交給連線工作。同意面板的 `calendar.sync` 說明改為「會連線到你設定的行事曆網址…」。
+- 所有對外連線（ICS、股價、天氣、行事曆 OAuth）共用位址檢查：只允許 https、不允許帳密與自訂連接埠，
+  送出前解析網域並拒絕本機、私有網段、link-local（含 `169.254.169.254`）、CGNAT、多播、IPv6 ULA 與 IPv4 對映位址；
+  關閉 WinHTTP 自動轉址，改為逐次檢查後最多跟隨 3 次。殘餘風險：檢查與實際連線各自解析 DNS（未釘選 IP），
+  見 `deskkit_common::net_guard` 文件。
+
+### 可靠性
+
+- `layout.json` 與 `configs\<id>.toml` 改為「寫入暫存檔 → `sync_all` → 原子取代」。設定檔另存 `.bak`，
+  主檔損毀或被截斷（以結尾標記判斷）時由備份還原，損毀檔另存為 `.corrupt-<秒>`。
+  版面備份輪替加上去抖動：內容相同不寫入、距上次輪替不滿 60 秒只更新主檔。
+- 儲存失敗會寫入警告日誌，並在管理中心顯示一次提示。
+- 管理中心開啟期間，鎖定畫面、睡眠／喚醒、電源與裝置變動照常立即處理（與主迴圈共用同一段程式）。
+- 收到結束或登出時會先關閉開著的選單（`EndMenu`），讓主迴圈盡快寫入資料。
+
 - 主程式只載入可信來源的 `widget.cwasm`：在這台電腦由 `widget.wasm` 編譯出來的（雜湊記在
   `%LOCALAPPDATA%\DeskKit\trusted-packages.sha256`），或隨主程式發行、列在 `deskkit-app.exe` 同目錄
   `bundled-packages.sha256` 的官方小工具。其他 `.cwasm` 在反序列化之前就會被拒絕，管理中心會標示「未經本機編譯」。
@@ -205,6 +229,10 @@
   請用含 `widget.wasm` 的套件資料夾重新安裝一次。只含 `widget.cwasm` 的套件不再能安裝。
 - 只宣告 `open_uri = true` 就呼叫 `deskkit-action://` 的第三方小工具會失去這些動作，需改宣告對應的 `host_actions`。
 - 未填 `wit_version` 的 Manifest 視為 `0.2.0`。
+- 不符合新 ID 規則的套件（例如結尾有點、含 `..`、段落以 `-` 開頭、含 `con` 等保留名稱）無法安裝也不會載入。
+- `deskkit_connect::ActionContext` 新增 `connection_config` 欄位（由 `deskkit_common::widget_config::connection_settings` 產生）。
+- 使用者自行安裝的行事曆類小工具，升級後需要在管理中心重新輸入一次 ICS 網址（舊設定檔沒有 `user_set` 紀錄）。
+- `SandboxLimits` 新增 `frequent_epoch_ticks`、`frequent_slow_fault_us`、`occasional_slow_fault_us`、`max_hostcall_bytes`。
 - 舊版共用的行事曆憑證只會轉給官方行事曆（`com.deskkit.calendar`）。
 - `deskkit_common::package::install_or_upgrade_package`（新增 `expected: &ExpectedSourceDigests`）、`WasmComponentHost::preload_precompiled`、
   `deskkit_connect::ActionContext` 的簽章有變更。

@@ -12,7 +12,9 @@ use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
+use deskkit_common::atomic_file::{commit_replace, sibling_with_suffix, write_synced};
 use deskkit_common::{ThemeMode, WidgetSize};
 use serde::{Deserialize, Serialize};
 
@@ -224,11 +226,30 @@ pub fn parse_and_migrate_layout(raw: &str) -> Option<PersistedLayout> {
     }
 }
 
-/// 原子化寫入佈局檔：先寫 `.tmp` 並重新反序列化校驗，輪替保留 3 份備份後替換正式檔。
+/// 兩次備份輪替之間至少間隔這麼久：拖移卡片時連續儲存不會把三份備份洗成同一個版本。
+pub const LAYOUT_BACKUP_MIN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// 原子化寫入佈局檔（耐當機）：寫 `.tmp` 並重新反序列化校驗 → `sync_all` → 必要時輪替備份 →
+/// 以 `rename` 原子取代正式檔（任何時刻正式檔都是完整的舊版或新版，不會先刪再改名）。
+///
+/// 備份輪替（`.bak.1` ~ `.bak.3`）有去抖動：內容與目前正式檔相同時不寫入也不輪替；
+/// 距上次輪替（`.bak.1` 的寫入時間）不足 [`LAYOUT_BACKUP_MIN_INTERVAL`] 時只更新正式檔、不輪替。
 ///
 /// # Errors
 /// 磁碟目錄建立、寫入或檔案替換失敗時回傳 [`io::Error`]。
 pub fn save_layout_atomic(path: &Path, layout: &PersistedLayout) -> io::Result<()> {
+    save_layout_atomic_at(path, layout, SystemTime::now())
+}
+
+/// [`save_layout_atomic`] 的可注入時間版本（測試用）。
+///
+/// # Errors
+/// 同 [`save_layout_atomic`]。
+pub fn save_layout_atomic_at(
+    path: &Path,
+    layout: &PersistedLayout,
+    now: SystemTime,
+) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -242,35 +263,66 @@ pub fn save_layout_atomic(path: &Path, layout: &PersistedLayout) -> io::Result<(
     let _verified: PersistedLayout = serde_json::from_str(&serialized)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-    let tmp_path = temp_path(path);
-    fs::write(&tmp_path, serialized.as_bytes())?;
+    let current = fs::read(path).ok();
+    if current.as_deref() == Some(serialized.as_bytes()) {
+        return Ok(());
+    }
 
-    // 輪替保留最多 3 份備份（.bak.2 -> .bak.3, .bak.1 -> .bak.2, current -> .bak.1）
+    let tmp_path = sibling_with_suffix(path, ".tmp");
+    write_synced(&tmp_path, serialized.as_bytes()).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp_path);
+    })?;
+
+    if let Some(current) = current {
+        if should_rotate_backups(path, &current, now) {
+            // 備份失敗不阻止寫入正式檔（正式檔仍是原子取代）；下一次儲存會再嘗試輪替
+            if rotate_backups(path, &current).is_ok() {
+                stamp_rotation(path, now);
+            }
+        }
+    }
+
+    commit_replace(&tmp_path, path)
+}
+
+/// 是否該把目前的正式檔輪替進備份：`.bak.1` 不存在、或內容不同且距上次輪替已滿
+/// [`LAYOUT_BACKUP_MIN_INTERVAL`]（時間以 `.bak.1` 的寫入時間為準；時鐘倒退時視為已滿）。
+fn should_rotate_backups(path: &Path, current: &[u8], now: SystemTime) -> bool {
+    let bak1 = backup_path(path, 1);
+    let Ok(meta) = fs::metadata(&bak1) else {
+        return true;
+    };
+    if fs::read(&bak1).is_ok_and(|prev| prev == current) {
+        return false;
+    }
+    meta.modified()
+        .ok()
+        .and_then(|at| now.duration_since(at).ok())
+        .is_none_or(|elapsed| elapsed >= LAYOUT_BACKUP_MIN_INTERVAL)
+}
+
+/// `.bak.2 → .bak.3`、`.bak.1 → .bak.2`（以 `rename` 直接覆蓋），再把目前正式檔的內容寫成新的 `.bak.1`
+/// （寫入而非複製：`.bak.1` 的寫入時間就是這次輪替的時間）。
+fn rotate_backups(path: &Path, current: &[u8]) -> io::Result<()> {
     let bak3 = backup_path(path, 3);
     let bak2 = backup_path(path, 2);
     let bak1 = backup_path(path, 1);
-
     if bak2.is_file() {
-        let _ = fs::remove_file(&bak3);
-        let _ = fs::rename(&bak2, &bak3);
+        fs::rename(&bak2, &bak3)?;
     }
     if bak1.is_file() {
-        let _ = fs::remove_file(&bak2);
-        let _ = fs::rename(&bak1, &bak2);
+        fs::rename(&bak1, &bak2)?;
     }
-    if path.is_file() {
-        let _ = fs::copy(path, &bak1);
-        let _ = fs::remove_file(path);
-    }
-
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+    let bak1_tmp = sibling_with_suffix(&bak1, ".tmp");
+    write_synced(&bak1_tmp, current)?;
+    commit_replace(&bak1_tmp, &bak1)
 }
 
-fn temp_path(path: &Path) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(".tmp");
-    PathBuf::from(os)
+/// 把 `.bak.1` 的寫入時間設為這次輪替的時間（正式執行時就是現在；測試注入的時間也一致）。
+fn stamp_rotation(path: &Path, now: SystemTime) {
+    if let Ok(file) = fs::File::options().write(true).open(backup_path(path, 1)) {
+        let _ = file.set_modified(now);
+    }
 }
 
 fn backup_path(path: &Path, index: u8) -> PathBuf {
@@ -317,10 +369,12 @@ mod tests {
             }],
         );
 
-        // 連續寫入 4 次應產生 3 份備份檔
-        for step in 0..4 {
+        // 每次間隔超過輪替間隔、內容不同的 4 次寫入應產生 3 份備份檔
+        let base = SystemTime::now();
+        for step in 0..4u64 {
             layout.locked = step % 2 == 0;
-            save_layout_atomic(&path, &layout).expect("atomic save");
+            save_layout_atomic_at(&path, &layout, base + Duration::from_secs(61 * step))
+                .expect("atomic save");
         }
 
         assert!(backup_path(&path, 1).is_file());
@@ -336,6 +390,48 @@ mod tests {
         assert_eq!(recovered.theme, ThemeMode::Light);
         assert!(recovered.monitor_layouts.contains_key(&fp));
 
+        if let Some(dir) = path.parent() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn backup_rotation_is_debounced_by_content_and_time() {
+        let path = unique_test_file("debounce");
+        let base = SystemTime::now();
+        let mut layout = PersistedLayout::default();
+        let mut written = Vec::new();
+        // 10 次儲存，每次間隔 10 秒、內容都不同
+        for i in 0..10u64 {
+            layout.notes = vec![format!("v{i}")];
+            let at = base + Duration::from_secs(10 * i);
+            save_layout_atomic_at(&path, &layout, at).expect("save");
+            written.push(fs::read(&path).expect("main"));
+        }
+        // 第 2 次（10 秒）第一次輪替；第 8 次（70 秒）距上次滿 60 秒才再輪替；其餘只更新正式檔
+        assert_eq!(fs::read(&path).expect("main"), written[9]);
+        assert_eq!(fs::read(backup_path(&path, 1)).expect("bak1"), written[6]);
+        assert_eq!(fs::read(backup_path(&path, 2)).expect("bak2"), written[0]);
+        assert!(!backup_path(&path, 3).exists(), "只輪替了兩次");
+        let stamp = |idx| {
+            fs::metadata(backup_path(&path, idx))
+                .and_then(|m| m.modified())
+                .expect("mtime")
+        };
+        assert_eq!(stamp(1), base + Duration::from_secs(70));
+        // 內容相同的儲存：不寫入、不輪替
+        let before = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .expect("mtime");
+        save_layout_atomic_at(&path, &layout, base + Duration::from_secs(500)).expect("same");
+        assert_eq!(
+            fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .expect("mtime"),
+            before
+        );
+        assert_eq!(fs::read(backup_path(&path, 1)).expect("bak1"), written[6]);
+        assert!(!sibling_with_suffix(&path, ".tmp").exists());
         if let Some(dir) = path.parent() {
             let _ = fs::remove_dir_all(dir);
         }

@@ -41,7 +41,8 @@ DeskKit 以 GitHub Releases 發佈。推送一個 `v*` 標籤，GitHub Actions �
    - 以 `--no-default-features` 建置 `deskkit-app`（發行版不含 JIT 編譯器，只載入預編譯的 `.cwasm`），
      以及 `deskkit-login`、`wgt`；
    - 確認 `deskkit-app.exe` 是 GUI 子系統（PE 標頭 Subsystem = 2）且內嵌了版本資訊；
-   - 以 `--dry-run` 確認主程式能載入所有套件；
+   - 以 `--dry-run` 確認主程式能載入所有套件；每個套件會列出一行 `[TIMING]`（各回呼的最長／中位時間、
+     最多節點數與文字量），出現 `FAULTS n` 表示該小工具在實機上會被記故障（太慢或輸出超過上限），不得發行；
    - 產生主程式旁的 `bundled-packages.sha256`：每行 `<widget.cwasm SHA-256>  <manifest.toml SHA-256>  <widget-id>`。
      兩個雜湊都要符合才會載入，所以打包後不能再改動任何套件的 `manifest.toml`；只有兩欄的舊格式行一律不被採信；
    - 只憑這份清單（使用空的本機信任紀錄）再 `--dry-run` 一次組裝結果；
@@ -127,7 +128,9 @@ Windows 10/11 `supportedOS`、`asInvoker`）編進執行檔，不需要任何額
 6. 啟動 DeskKit（`-NoLaunch` 可略過）。
 
 使用者資料（`%LOCALAPPDATA%\DeskKit`：版面、設定、自行安裝的小工具）不會被安裝或更新動到；
-`uninstall.ps1` 預設也會保留，加 `-RemoveUserData` 才刪除。`uninstall.ps1` 會移除開始功能表捷徑、舊版「啟動」資料夾捷徑，
+`uninstall.ps1` 預設也會保留，加 `-RemoveUserData` 才刪除。例外：帳號登入資料（`secrets`、`webview-profile`）
+與含連線網址或憑證鍵（`ics_url`、`*client_secret`、`*client_id`、`*token`、`*api_key`、`*password`，值非空）的
+`configs\*.toml`（含 `.bak` 等備份）預設就會刪除。`uninstall.ps1` 會移除開始功能表捷徑、舊版「啟動」資料夾捷徑，
 以及指向這份安裝（或指向已不存在的執行檔）的 `Run` 值；指向另一份仍存在的安裝時保留並提示。
 
 參數：`-Version <版本>`、`-InstallDir <目錄>`、`-ZipPath <本機 zip>`、`-Repo <owner/name>`、`-Autostart`、`-NoLaunch`。

@@ -368,9 +368,16 @@ fn fetch_ics(
     window: Window,
     local: LocalOffset<'_>,
 ) -> Result<Vec<CalEvent>, &'static str> {
-    let (host, path) = http::split_https_url(url).map_err(|_| "網址無效（只支援 https）")?;
+    // 正式 URL 解析 + 只允許公開位址的 https（本機、內網、雲端中繼資料位址在送出前就拒絕）
+    let target = deskkit_common::net_guard::parse_outbound_url(url).map_err(|denied| {
+        if denied == deskkit_common::net_guard::OutboundDenied::PrivateAddress {
+            "網址指向本機或內部網路，已拒絕"
+        } else {
+            "網址無效（只支援 https）"
+        }
+    })?;
     let headers = [("Accept", "text/calendar, text/plain;q=0.8")];
-    let mut request = HttpRequest::get(&host, &path);
+    let mut request = HttpRequest::get(&target.host, &target.path_and_query);
     request.headers = &headers;
     request.max_body_bytes = MAX_ICS_BYTES;
     let response = http::send(&request).map_err(|_| "連線失敗或回應過大")?;
@@ -591,8 +598,10 @@ pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<Liv
     let job = Job {
         widget_id: ctx.widget_id.to_string(),
         data_dir: ctx.data_dir.to_path_buf(),
+        // 網址與用戶端憑證會決定連線目標與身分：只取宿主核可的連線設定（使用者安裝的套件
+        // 只有使用者自己輸入過的值，Manifest 預設值不會被拿去連線）；只保留本模組用得到的鍵
         config: ctx
-            .config
+            .connection_config
             .iter()
             .filter(|(key, _)| {
                 matches!(

@@ -35,8 +35,12 @@ pub struct LiveUpdate {
 pub struct ActionContext<'a> {
     /// 發出動作的小工具 ID
     pub widget_id: &'a str,
-    /// 該小工具目前的設定值
+    /// 該小工具目前的設定值（顯示用的偏好，例如開關；**不得**拿來決定連線目標或身分）
     pub config: &'a BTreeMap<String, String>,
+    /// 可拿去連線或當憑證的設定（網址、用戶端 ID、密鑰…），由宿主以
+    /// [`deskkit_common::widget_config::connection_settings`] 產生：使用者安裝的套件只含使用者
+    /// 在管理中心輸入過的鍵，Manifest 預設值不會出現在這裡
+    pub connection_config: &'a BTreeMap<String, String>,
     /// `DeskKit` 本機資料目錄（`%LOCALAPPDATA%\DeskKit`）
     pub data_dir: &'a Path,
     /// 該小工具 Manifest 宣告的 `[permissions].host_actions`
