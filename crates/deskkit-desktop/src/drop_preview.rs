@@ -1,0 +1,471 @@
+//! 拖移小工具時的 Apple 風格半透明圓角網格落點預覽框（對應 `P1-02` / `SC-12`）。
+//!
+//! 特性：
+//! - 逐像素 Alpha 分層視窗（`UpdateLayeredWindow` + 預乘 32bpp DIB）：圓角邊緣完整反鋸齒，
+//!   取代 `SetWindowRgn` 的鋸齒硬邊。
+//! - 淡入淡出與臨界阻尼彈簧位移：落點於網格間切換時平滑滑動而非瞬移。
+//! - 僅於使用者主動拖移小工具期間顯示；淡出完成即隱藏視窗，靜止時零 GPU/CPU 開銷。
+//! - `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，100% 不攔截點擊且不搶焦點。
+
+#![allow(unsafe_code)]
+
+use std::ffi::c_void;
+use std::time::Instant;
+
+use deskkit_common::CARD_CORNER_RADIUS_DIP;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC,
+    HGDIOBJ, SelectObject,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_BOTTOM, RegisterClassExW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow, ULW_ALPHA,
+    UpdateLayeredWindow, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows::core::{PCWSTR, w};
+
+use crate::grid::RectI32;
+
+const DROP_PREVIEW_CLASS: PCWSTR = w!("DeskKitDropPreviewClass");
+/// 落點框內部填色不透明度（中性白，於深淺桌布皆可辨識）。
+const FILL_ALPHA: f32 = 0.16;
+/// 落點框內緣亮邊不透明度。
+const STROKE_ALPHA: f32 = 0.62;
+/// 落點框外緣暗色髮絲線不透明度（亮色桌布上維持輪廓）。
+const OUTLINE_ALPHA: f32 = 0.20;
+/// 位移彈簧角頻率（約 180ms 收斂，跟手不拖沓）。
+const MOVE_OMEGA: f32 = 26.0;
+/// 淡入淡出彈簧角頻率。
+const FADE_OMEGA: f32 = 30.0;
+
+/// 單軸解析式臨界阻尼彈簧（零過衝，任意 `dt` 數值穩定）。
+#[derive(Debug, Clone, Copy)]
+struct Spring {
+    value: f32,
+    velocity: f32,
+    target: f32,
+}
+
+impl Spring {
+    const fn at(value: f32) -> Self {
+        Self {
+            value,
+            velocity: 0.0,
+            target: value,
+        }
+    }
+
+    /// 推進一步；回傳是否尚未收斂。
+    fn step(&mut self, dt: f32, omega: f32, epsilon: f32) -> bool {
+        let delta = self.value - self.target;
+        let decay = (-omega * dt).exp();
+        let coeff = self.velocity + omega * delta;
+        self.value = self.target + (delta + coeff * dt) * decay;
+        self.velocity = (self.velocity - coeff * omega * dt) * decay;
+        if (self.value - self.target).abs() < epsilon && self.velocity.abs() < epsilon * 20.0 {
+            self.value = self.target;
+            self.velocity = 0.0;
+            false
+        } else {
+            true
+        }
+    }
+}
+
+/// 預先繪製好的落點框位圖（選入記憶體 DC 供 `UpdateLayeredWindow` 重複使用）。
+struct PreviewBitmap {
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+    width: i32,
+    height: i32,
+}
+
+impl Drop for PreviewBitmap {
+    fn drop(&mut self) {
+        // SAFETY: 先還原 DC 原選入物件，再依序釋放位圖與記憶體 DC，確保無 GDI 物件洩漏。
+        unsafe {
+            let _ = SelectObject(self.dc, self.previous);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+/// 拖移磁吸落點預覽視窗（RAII 自動銷毀視窗與 GDI 資源，零洩漏）。
+pub struct DropPreviewWindow {
+    hwnd: HWND,
+    bitmap: Option<PreviewBitmap>,
+    shown: bool,
+    wanted: bool,
+    x: Spring,
+    y: Spring,
+    alpha: Spring,
+    last_tick: Instant,
+    animating: bool,
+}
+
+impl DropPreviewWindow {
+    /// 建立隱藏狀態的拖移落點預覽視窗（若環境不支援則回傳 `None`，不影響拖移功能）。
+    #[must_use]
+    pub fn try_create() -> Option<Self> {
+        // SAFETY: 建立隱藏且不可點擊之分層輔助視窗；HWND 於 `Drop` 釋放。
+        unsafe {
+            let hinstance = GetModuleHandleW(PCWSTR::null()).ok()?;
+            let wc = WNDCLASSEXW {
+                cbSize: u32::try_from(std::mem::size_of::<WNDCLASSEXW>()).unwrap_or(0),
+                lpfnWndProc: Some(drop_preview_wnd_proc),
+                hInstance: hinstance.into(),
+                lpszClassName: DROP_PREVIEW_CLASS,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&raw const wc);
+
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                DROP_PREVIEW_CLASS,
+                w!("DeskKit Drop Preview"),
+                WS_POPUP,
+                0,
+                0,
+                160,
+                160,
+                None,
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+            .ok()?;
+
+            if hwnd.0.is_null() {
+                return None;
+            }
+
+            Some(Self {
+                hwnd,
+                bitmap: None,
+                shown: false,
+                wanted: false,
+                x: Spring::at(0.0),
+                y: Spring::at(0.0),
+                alpha: Spring::at(0.0),
+                last_tick: Instant::now(),
+                animating: false,
+            })
+        }
+    }
+
+    /// 指定落點預覽框的目標磁吸網格矩形：首次出現時原地淡入，之後於網格間以彈簧平滑滑動。
+    #[allow(clippy::cast_precision_loss)]
+    pub fn show_at(&mut self, rect: RectI32, dpi_scale: f32) {
+        let size_changed = self
+            .bitmap
+            .as_ref()
+            .is_none_or(|b| b.width != rect.width || b.height != rect.height);
+        if size_changed {
+            self.bitmap = render_preview_bitmap(rect.width, rect.height, dpi_scale);
+        }
+
+        let (tx, ty) = (rect.x as f32, rect.y as f32);
+        let fresh = !self.wanted && self.alpha.value <= 0.01;
+        if fresh || size_changed {
+            // 新一輪拖移或尺寸改變：直接定位，不從舊位置飛入
+            self.x = Spring::at(tx);
+            self.y = Spring::at(ty);
+        } else {
+            self.x.target = tx;
+            self.y.target = ty;
+        }
+        self.wanted = true;
+        self.alpha.target = 1.0;
+        self.wake();
+    }
+
+    /// 要求隱藏落點預覽框（淡出完成後才真正隱藏視窗）。
+    pub fn hide(&mut self) {
+        if !self.wanted {
+            return;
+        }
+        self.wanted = false;
+        self.alpha.target = 0.0;
+        self.wake();
+    }
+
+    /// 是否仍有進行中的淡入淡出或位移動畫（宿主據此維持逐幀節拍）。
+    #[must_use]
+    pub const fn is_animating(&self) -> bool {
+        self.animating
+    }
+
+    /// 推進動畫一幀並呈現；回傳是否仍需下一幀。
+    pub fn tick(&mut self, now: Instant) -> bool {
+        if !self.animating {
+            return false;
+        }
+        let dt = now
+            .saturating_duration_since(self.last_tick)
+            .as_secs_f32()
+            .clamp(0.001, 0.05);
+        self.last_tick = now;
+
+        let mut active = self.x.step(dt, MOVE_OMEGA, 0.3);
+        active |= self.y.step(dt, MOVE_OMEGA, 0.3);
+        active |= self.alpha.step(dt, FADE_OMEGA, 0.004);
+        self.animating = active;
+        self.present();
+        active
+    }
+
+    fn wake(&mut self) {
+        if !self.animating {
+            self.last_tick = Instant::now();
+        }
+        self.animating = true;
+    }
+
+    /// 以目前彈簧狀態更新分層視窗位置與整體透明度。
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn present(&mut self) {
+        let Some(bitmap) = self.bitmap.as_ref() else {
+            return;
+        };
+        let opacity = self.alpha.value.clamp(0.0, 1.0);
+        // SAFETY: `self.hwnd` 與 `bitmap.dc` 於 `Self` 存活期間有效；傳入之結構皆為有效堆疊變數。
+        unsafe {
+            if opacity <= 0.004 && !self.wanted {
+                if self.shown {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    self.shown = false;
+                }
+                return;
+            }
+            let dst = POINT {
+                x: self.x.value.round() as i32,
+                y: self.y.value.round() as i32,
+            };
+            let size = SIZE {
+                cx: bitmap.width,
+                cy: bitmap.height,
+            };
+            let src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: (opacity * 255.0).round() as u8,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                self.hwnd,
+                None,
+                Some(&raw const dst),
+                Some(&raw const size),
+                Some(bitmap.dc),
+                Some(&raw const src),
+                COLORREF(0),
+                Some(&raw const blend),
+                ULW_ALPHA,
+            );
+            if !self.shown {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_BOTTOM),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                self.shown = true;
+            }
+        }
+    }
+}
+
+impl Drop for DropPreviewWindow {
+    fn drop(&mut self) {
+        // SAFETY: 先銷毀視窗；位圖資源由 `PreviewBitmap::drop` 釋放。
+        unsafe {
+            if !self.hwnd.0.is_null() {
+                let _ = DestroyWindow(self.hwnd);
+                self.hwnd = HWND::default();
+            }
+        }
+    }
+}
+
+/// 超橢圓轉角相對於標稱圓角半徑的延伸倍率。
+const SQUIRCLE_REACH: f32 = 1.28;
+/// 超橢圓指數（2 為正圓；越大越方）。
+const SQUIRCLE_EXPONENT: f32 = 2.6;
+
+/// 以圓角矩形有號距離場計算單一像素的預乘 BGRA 值（純函式，供位圖繪製與單元測試共用）。
+///
+/// 由外而內依序為：1px 暗色外緣髮絲線、1.5 DIP 亮色內緣描邊、半透明白色填充。
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub(crate) fn preview_pixel(
+    px: f32,
+    py: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+    stroke: f32,
+) -> [u8; 4] {
+    // 形狀向內縮 1px，讓外緣髮絲線與反鋸齒留在視窗範圍內
+    let half_w = width * 0.5 - 1.0;
+    let half_h = height * 0.5 - 1.0;
+    // 連續曲率圓角（超橢圓近似）：轉角起點比正圓更早（1.28 倍半徑）、指數 2.6，
+    // 對角線內縮量與半徑 `radius` 的正圓一致，外形與卡片本體的 squircle 吻合
+    let r = (radius * SQUIRCLE_REACH).clamp(0.0, half_w.min(half_h).max(0.0));
+    let qx = (px - width * 0.5).abs() - (half_w - r);
+    let qy = (py - height * 0.5).abs() - (half_h - r);
+    let outside = (qx.max(0.0).powf(SQUIRCLE_EXPONENT) + qy.max(0.0).powf(SQUIRCLE_EXPONENT))
+        .powf(1.0 / SQUIRCLE_EXPONENT);
+    let dist = outside + qx.max(qy).min(0.0) - r;
+
+    let coverage = |edge: f32| (0.5 - edge).clamp(0.0, 1.0);
+    let inside = coverage(dist);
+    let band = |from: f32, to: f32| (coverage(dist - to) - coverage(dist - from)).max(0.0);
+    let outline = band(0.0, 1.0);
+    let stroke_cov = band(-stroke, 0.0);
+
+    let white = inside * FILL_ALPHA + stroke_cov * (STROKE_ALPHA - FILL_ALPHA);
+    let black = outline * OUTLINE_ALPHA;
+    let alpha = (white + black).clamp(0.0, 1.0);
+    let premultiplied_white = (white.clamp(0.0, 1.0) * 255.0).round() as u8;
+    [
+        premultiplied_white,
+        premultiplied_white,
+        premultiplied_white,
+        (alpha * 255.0).round() as u8,
+    ]
+}
+
+/// 建立並繪製落點框之預乘 32bpp DIB 位圖。
+#[allow(clippy::cast_precision_loss)]
+fn render_preview_bitmap(width: i32, height: i32, dpi_scale: f32) -> Option<PreviewBitmap> {
+    if width < 4 || height < 4 {
+        return None;
+    }
+    let scale = dpi_scale.max(0.5);
+    let radius = CARD_CORNER_RADIUS_DIP * scale - 1.0;
+    let stroke = (1.5 * scale).max(1.0);
+
+    // SAFETY: 建立由上而下的 32bpp DIB Section；`bits` 指向 `width * height * 4` 位元組、
+    // 與位圖同生命週期的像素緩衝區，僅於本函式內寫入一次。
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return None;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: u32::try_from(std::mem::size_of::<BITMAPINFOHEADER>()).unwrap_or(0),
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let Ok(bitmap) = CreateDIBSection(
+            Some(dc),
+            &raw const info,
+            DIB_RGB_COLORS,
+            &raw mut bits,
+            None,
+            0,
+        ) else {
+            let _ = DeleteDC(dc);
+            return None;
+        };
+        if bits.is_null() {
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
+            return None;
+        }
+
+        let w = usize::try_from(width).unwrap_or(0);
+        let h = usize::try_from(height).unwrap_or(0);
+        let pixels = std::slice::from_raw_parts_mut(bits.cast::<u8>(), w * h * 4);
+        for (row, line) in pixels.chunks_exact_mut(w * 4).enumerate() {
+            for (col, px) in line.chunks_exact_mut(4).enumerate() {
+                px.copy_from_slice(&preview_pixel(
+                    col as f32 + 0.5,
+                    row as f32 + 0.5,
+                    width as f32,
+                    height as f32,
+                    radius,
+                    stroke,
+                ));
+            }
+        }
+
+        let previous = SelectObject(dc, bitmap.into());
+        Some(PreviewBitmap {
+            dc,
+            bitmap,
+            previous,
+            width,
+            height,
+        })
+    }
+}
+
+unsafe extern "system" fn drop_preview_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: 標準預設視窗訊息轉交。
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_pixels_are_transparent_outside_and_antialiased_at_corners() {
+        // 角落頂點落在圓角外：完全透明
+        assert_eq!(preview_pixel(0.5, 0.5, 240.0, 240.0, 35.0, 2.0)[3], 0);
+        // 中心為低不透明度填充
+        let center = preview_pixel(120.0, 120.0, 240.0, 240.0, 35.0, 2.0);
+        assert!(
+            center[3] > 20 && center[3] < 80,
+            "center alpha={}",
+            center[3]
+        );
+        // 邊緣描邊明顯亮於內部填充
+        let edge = preview_pixel(120.0, 2.0, 240.0, 240.0, 35.0, 2.0);
+        assert!(edge[3] > center[3]);
+        // 預乘色彩不得超過 Alpha
+        for sample in [center, edge] {
+            assert!(sample[0] <= sample[3]);
+        }
+    }
+
+    #[test]
+    fn spring_converges_without_overshoot() {
+        let mut spring = Spring::at(0.0);
+        spring.target = 100.0;
+        let mut peak = 0.0_f32;
+        let mut steps = 0;
+        while spring.step(1.0 / 120.0, MOVE_OMEGA, 0.3) && steps < 600 {
+            peak = peak.max(spring.value);
+            steps += 1;
+        }
+        assert!(steps < 600, "spring failed to settle");
+        assert!(peak <= 100.0 + f32::EPSILON, "overshoot: {peak}");
+        assert!((spring.value - 100.0).abs() < f32::EPSILON);
+    }
+}

@@ -5,6 +5,7 @@
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
+pub mod time;
 #[cfg(feature = "wasm-component")]
 #[doc(hidden)]
 pub mod wit_guest;
@@ -12,9 +13,14 @@ pub mod wit_guest;
 pub use deskkit_common::{
     AlignMode, AudioSnapshot, BatterySnapshot, CARD_CORNER_RADIUS_DIP, ColorRgba, CpuSnapshot,
     DiskSnapshot, DiskVolumeSnapshot, FlatNodeKind, FlatUiNode, GRID_CELL_DIP, GRID_GAP_DIP,
-    GRID_MARGIN_DIP, GpuSnapshot, JustifyMode, MaskedTelemetryBatch, MemorySnapshot,
+    GRID_MARGIN_DIP, GpuSnapshot, JustifyMode, MaskedTelemetryBatch, MediaSnapshot, MemorySnapshot,
     NetworkSnapshot, RingBuffer, SemanticColor, StyleProps, SystemSnapshot, ThemeMode, UiNode,
     WidgetManifest, WidgetSize, WirelessDeviceBattery, WirelessDeviceKind,
+};
+pub use deskkit_common::{
+    CpuCoreSample, CpuCoresSnapshot, DiskIoDevice, DiskIoSnapshot, GpuDetailSnapshot,
+    GpuEngineUsage, MemoryDetailSnapshot, PerformanceBatch, ProcessSample, ProcessSnapshot,
+    ThermalZone,
 };
 
 /// 呼叫宿主安全開啟受授權之 URI 或內部系統動作（需於 `manifest.toml` 宣告 `open_uri = true`）。
@@ -29,6 +35,26 @@ pub fn host_open_uri(uri: &str) -> Result<(), String> {
     #[cfg(not(feature = "wasm-component"))]
     {
         let _ = uri;
+        Ok(())
+    }
+}
+
+/// 預約下一次 `on_wakeup` 的時間點（UNIX ms）。
+///
+/// 喚醒型小工具預設每秒被喚醒一次。畫面每分鐘甚至每天才變一次的小工具，
+/// 應在 `on_wakeup` 結尾預約下一個真正需要更新的時刻，宿主在那之前不會再跨越沙盒邊界。
+/// 預約只對下一次喚醒有效；宿主最多延後 60 秒，設定或時區變更時會立即喚醒。
+///
+/// # Errors
+/// 宿主拒絕時回傳錯誤訊息。
+pub fn host_request_wakeup(at_ms: u64) -> Result<(), String> {
+    #[cfg(feature = "wasm-component")]
+    {
+        wit_guest::host_api::request_wakeup(at_ms)
+    }
+    #[cfg(not(feature = "wasm-component"))]
+    {
+        let _ = at_ms;
         Ok(())
     }
 }
@@ -139,6 +165,12 @@ pub trait Widget {
         false
     }
 
+    /// 接收宿主依 Manifest 權限遮罩後的進階效能批次（每核心、處理序排行、磁碟活動、GPU 細項等）；
+    /// 僅在批次含有至少一個分段時呼叫，回傳 `true` 表示需觸發重繪。
+    fn on_performance(&mut self, _batch: &PerformanceBatch) -> bool {
+        false
+    }
+
     /// 預約喚醒回呼（適用時鐘、番茄鐘等非輪詢小工具）；回傳 `true` 表示需觸發重繪。
     fn on_wakeup(&mut self, _timestamp_ms: u64) -> bool {
         false
@@ -205,11 +237,20 @@ macro_rules! export_widget {
             fn on_telemetry(
                 batch: $crate::wit_guest::wit_telemetry::MaskedTelemetryBatch,
             ) -> bool {
-                let converted = $crate::wit_guest::from_wit_batch(batch);
+                let (converted, performance) = $crate::wit_guest::from_wit_batch(batch);
                 __deskkit_widget_slot()
                     .lock()
                     .map(|mut guard| {
-                        <$widget_ty as $crate::Widget>::on_telemetry(&mut *guard, &converted)
+                        let dirty =
+                            <$widget_ty as $crate::Widget>::on_telemetry(&mut *guard, &converted);
+                        if performance.is_empty() {
+                            dirty
+                        } else {
+                            <$widget_ty as $crate::Widget>::on_performance(
+                                &mut *guard,
+                                &performance,
+                            ) || dirty
+                        }
                     })
                     .unwrap_or(false)
             }

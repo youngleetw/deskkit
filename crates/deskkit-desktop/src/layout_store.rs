@@ -16,8 +16,24 @@ use std::path::{Path, PathBuf};
 use deskkit_common::{ThemeMode, WidgetSize};
 use serde::{Deserialize, Serialize};
 
-/// 持久化佈局格式版本號（供未來 Schema 遷移使用）。
-pub const LAYOUT_SCHEMA_VERSION: u32 = 1;
+/// 持久化佈局格式版本號。
+///
+/// - v2：首次啟動引導標記、小工具堆疊組。
+/// - v3：`enabled_widgets` 改為**明確清單**（空陣列就是「一個都不顯示」，不再代表「全部啟用」），
+///   並新增 `removed_bundled`（使用者移除的內建小工具，可還原）。
+pub const LAYOUT_SCHEMA_VERSION: u32 = 3;
+
+/// 同格小工具堆疊組（Smart Stack，預留支援同一網格滾輪切換多個小工具）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmartStackGroup {
+    /// 堆疊組唯一識別碼
+    pub stack_id: String,
+    /// 依序排列的小工具套件 ID 清單
+    pub widget_ids: Vec<String>,
+    /// 目前最上層顯示的小工具索引
+    #[serde(default)]
+    pub active_index: usize,
+}
 
 /// 單一小工具之邏輯網格放置資訊（儲存所屬螢幕與邏輯網格 `(col, row)`，與 DPI 無關）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,9 +105,12 @@ pub struct PersistedLayout {
     pub locked: bool,
     /// 偏好主題模式
     pub theme: ThemeMode,
-    /// 已啟用的小工具套件 ID 清單（空陣列表示啟用全部已安裝套件）
+    /// 已啟用的小工具套件 ID 清單（明確清單；首次啟動前為空，由宿主填入起始組合）
     #[serde(default)]
     pub enabled_widgets: Vec<String>,
+    /// 使用者移除的內建小工具套件 ID（套件檔案隨主程式發行無法刪除，改以此清單隱藏；可一鍵還原）
+    #[serde(default)]
+    pub removed_bundled: Vec<String>,
     /// 各小工具獨立選用的卡片尺寸（依 `widget.id` 索引）
     #[serde(default)]
     pub widget_sizes: HashMap<String, WidgetSize>,
@@ -101,6 +120,15 @@ pub struct PersistedLayout {
     /// 依多螢幕拓撲指紋儲存的小工具網格配置表
     #[serde(default)]
     pub monitor_layouts: HashMap<String, Vec<WidgetPlacement>>,
+    /// 是否啟用 macOS Sonoma 行為：前景開啟應用程式視窗時自動柔和單色化小工具，回到桌面即恢復鮮明（`SC-16a`）
+    #[serde(default)]
+    pub sonoma_fade: bool,
+    /// 是否已完成首次啟動引導（`P1-04` / `SC-13`）
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    /// 同格小工具堆疊組清單（`SC-14a` Smart Stack 持久化格式）
+    #[serde(default)]
+    pub smart_stacks: Vec<SmartStackGroup>,
     /// 便條 / 待辦清單持久化項目（供 `widget-notes` 重啟後自動還原）
     #[serde(default)]
     pub notes: Vec<String>,
@@ -113,9 +141,13 @@ impl Default for PersistedLayout {
             locked: false,
             theme: ThemeMode::Dark,
             enabled_widgets: Vec::new(),
+            removed_bundled: Vec::new(),
             widget_sizes: HashMap::new(),
             widget_prefs: WidgetPreferences::default(),
             monitor_layouts: HashMap::new(),
+            sonoma_fade: false,
+            onboarding_completed: false,
+            smart_stacks: Vec::new(),
             notes: Vec::new(),
         }
     }
@@ -141,7 +173,8 @@ pub fn default_layout_path() -> PathBuf {
     env::temp_dir().join("DeskKit").join("layout.json")
 }
 
-/// 載入持久化佈局檔；若主檔損毀則自動嘗試從 `.bak.1` ~ `.bak.3` 復原，否則回傳預設值。
+/// 載入持久化佈局檔；若主檔損毀則自動嘗試從 `.bak.1` ~ `.bak.3` 復原，
+/// 並自動將舊版 Schema（v1）無縫升級至目前 [`LAYOUT_SCHEMA_VERSION`]。
 #[must_use]
 pub fn load_layout(path: &Path) -> PersistedLayout {
     let mut candidates = vec![path.to_path_buf()];
@@ -151,15 +184,31 @@ pub fn load_layout(path: &Path) -> PersistedLayout {
 
     for candidate in candidates {
         if let Ok(raw) = fs::read_to_string(&candidate) {
-            if let Ok(parsed) = serde_json::from_str::<PersistedLayout>(&raw) {
-                if parsed.schema_version == LAYOUT_SCHEMA_VERSION {
-                    return parsed;
-                }
+            if let Some(migrated) = parse_and_migrate_layout(&raw) {
+                return migrated;
             }
         }
     }
 
     PersistedLayout::default()
+}
+
+/// 解析並執行向前相容之佈局 Schema 遷移（支援 v1／v2 → v3，並拒絕不支援的未來版本）。
+#[must_use]
+pub fn parse_and_migrate_layout(raw: &str) -> Option<PersistedLayout> {
+    let mut parsed = serde_json::from_str::<PersistedLayout>(raw).ok()?;
+    match parsed.schema_version {
+        1 | 2 => {
+            // v1／v2 -> v3：保留全部既有螢幕佈局與使用者設定。
+            // 舊版以「空清單」代表啟用全部套件；這不是使用者挑選的結果，而且套件變多後桌面放不下，
+            // 故改回尚未引導的狀態，由宿主在下次啟動時填入起始組合。已有明確清單者維持原樣。
+            parsed.onboarding_completed = !parsed.enabled_widgets.is_empty();
+            parsed.schema_version = LAYOUT_SCHEMA_VERSION;
+            Some(parsed)
+        }
+        v if v == LAYOUT_SCHEMA_VERSION => Some(parsed),
+        _ => None,
+    }
 }
 
 /// 原子化寫入佈局檔：先寫 `.tmp` 並重新反序列化校驗，輪替保留 3 份備份後替換正式檔。
@@ -277,5 +326,63 @@ mod tests {
         if let Some(dir) = path.parent() {
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn migrates_v1_layout_schema_seamlessly_to_v2() {
+        let v1_json = r#"{
+            "schema_version": 1,
+            "locked": true,
+            "theme": "dark",
+            "enabled_widgets": ["com.deskkit.clock"],
+            "monitor_layouts": {}
+        }"#;
+        let migrated = parse_and_migrate_layout(v1_json).expect("v1 migrates cleanly");
+        assert_eq!(migrated.schema_version, LAYOUT_SCHEMA_VERSION);
+        assert!(migrated.locked);
+        assert!(migrated.onboarding_completed);
+        assert_eq!(migrated.enabled_widgets, vec!["com.deskkit.clock"]);
+    }
+
+    #[test]
+    fn v2_empty_enabled_list_is_re_onboarded_instead_of_enabling_everything() {
+        // 舊版的空清單代表「全部啟用」：遷移後回到未引導狀態，由宿主填入起始組合
+        let legacy_all = r#"{
+            "schema_version": 2,
+            "locked": false,
+            "theme": "dark",
+            "enabled_widgets": [],
+            "onboarding_completed": true
+        }"#;
+        let migrated = parse_and_migrate_layout(legacy_all).expect("v2 migrates");
+        assert_eq!(migrated.schema_version, LAYOUT_SCHEMA_VERSION);
+        assert!(!migrated.onboarding_completed);
+        assert_eq!(migrated.removed_bundled, Vec::<String>::new());
+
+        // 已有明確清單者不受影響
+        let explicit = r#"{
+            "schema_version": 2,
+            "locked": false,
+            "theme": "dark",
+            "enabled_widgets": ["com.deskkit.clock", "com.deskkit.weather"],
+            "onboarding_completed": true
+        }"#;
+        let migrated = parse_and_migrate_layout(explicit).expect("v2 migrates");
+        assert!(migrated.onboarding_completed);
+        assert_eq!(migrated.enabled_widgets.len(), 2);
+
+        // v3 的空清單就是「一個都不顯示」，不再被改寫
+        let v3_none = r#"{
+            "schema_version": 3,
+            "locked": false,
+            "theme": "dark",
+            "enabled_widgets": [],
+            "removed_bundled": ["com.deskkit.stocks"],
+            "onboarding_completed": true
+        }"#;
+        let kept = parse_and_migrate_layout(v3_none).expect("v3 parses");
+        assert!(kept.onboarding_completed);
+        assert_eq!(kept.enabled_widgets, Vec::<String>::new());
+        assert_eq!(kept.removed_bundled, vec!["com.deskkit.stocks"]);
     }
 }

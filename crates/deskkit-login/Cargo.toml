@@ -1,0 +1,23 @@
+[package]
+name = "deskkit-login"
+description = "DeskKit 帳號登入輔助程式：把 WebView2 隔離在獨立的短命程序（常駐宿主零 WebView）"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "deskkit-login"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+# 本程式唯一的第三方新增相依：WebView2 COM 綁定（0.38.x 對應 workspace 的 windows 0.61）
+webview2-com = "0.38.2"

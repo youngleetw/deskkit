@@ -42,6 +42,8 @@ use crate::device::{SharedGpuDevice, classify_dx_error};
 
 /// 桌布快取降採樣倍率（1/4 解析度 = 節省 93.75% 記憶體與頻寬，且高斯模糊後畫質完全無損）。
 const CACHE_DOWNSCALE: f32 = 0.25;
+/// 模糊強度倍率：把桌布化為均勻色場，卡面透出的是整體色調而非可辨識的斑塊。
+const BLUR_STRENGTH: f32 = 2.6;
 
 /// 共享自模糊桌布快取（1/4 解析度預模糊 `ID2D1Bitmap1`，僅佔 ~0.5 MiB VRAM）。
 pub struct WallpaperBlurCache {
@@ -204,7 +206,7 @@ impl WallpaperBlurCache {
                 .map_err(|e| classify_dx_error("CreateEffect GaussianBlur", &e))?;
             blur_effect.SetInput(0, &small_src_bitmap, true);
 
-            let sigma = (blur_sigma * CACHE_DOWNSCALE).clamp(3.0, 24.0);
+            let sigma = (blur_sigma * CACHE_DOWNSCALE * BLUR_STRENGTH).clamp(3.0, 24.0);
             let _ = blur_effect.SetValue(
                 u32::try_from(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0).unwrap_or(0),
                 D2D1_PROPERTY_TYPE_UNKNOWN,
@@ -395,12 +397,12 @@ unsafe fn sample_dominant_tint(
     }
 }
 
-const DISK_CACHE_MAGIC: &[u8; 8] = b"DKWPBLR1";
+const DISK_CACHE_MAGIC: &[u8; 8] = b"DKWPBLR2";
 const DISK_CACHE_HEADER_LEN: usize = 8 + 8 + 4 + 4 + 16;
 
 fn disk_cache_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
-    base.join("DeskKit").join("wallpaper_blur_v1.bin")
+    base.join("DeskKit").join("wallpaper_blur_v2.bin")
 }
 
 fn compute_wallpaper_fingerprint(path: &Path, cache_w: u32, cache_h: u32) -> u64 {

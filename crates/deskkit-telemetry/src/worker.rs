@@ -1,7 +1,12 @@
 //! 獨立遙測背景工作執行緒 + Windows 單一合併計時器（`CreateWaitableTimerExW` + `SetWaitableTimerEx`）。
 //!
 //! 嚴禁在 UI 執行緒執行 PDH / IPHelper 等可能阻塞的系統查詢；
-//! 本工作執行緒透過合併計時器對齊系統喚醒點，並透過 `PostMessageW(WM_APP_TELEMETRY)` 喚醒 UI 執行緒。
+//! 本工作執行緒透過合併計時器對齊系統喚醒點，並搭配 `CreateEventW` + `WaitForMultipleObjects`
+//! 支援：
+//! - 毫秒級優雅停止（`Drop` 立即喚醒並 `join()`，零執行緒與控制代碼洩漏）
+//! - 系統喚醒 / 電源變更即時強制刷新（[`TelemetryWorker::trigger_refresh`]）
+//! - 省電模式自適應降頻（[`TelemetryWorker::set_power_saver_mode`]：1s → 3s）
+//! - 透過 `PostMessageW(WM_APP_TELEMETRY)` 零忙等喚醒 UI 執行緒
 
 #![allow(unsafe_code)]
 
@@ -10,10 +15,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use deskkit_common::MaskedTelemetryBatch;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
+use deskkit_common::{MaskedTelemetryBatch, PerformanceBatch};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::Threading::{
-    CreateWaitableTimerExW, INFINITE, SetWaitableTimerEx, TIMER_ALL_ACCESS, WaitForSingleObject,
+    CreateEventW, CreateWaitableTimerExW, INFINITE, SetEvent, SetWaitableTimerEx, TIMER_ALL_ACCESS,
+    WaitForMultipleObjects,
 };
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use windows::core::PCWSTR;
@@ -52,8 +58,54 @@ impl Default for TelemetryWorkerConfig {
                 TelemetryChannel::AudioVolume,
                 TelemetryChannel::SystemUptime,
                 TelemetryChannel::GpuEngine,
+                TelemetryChannel::MediaNowPlaying,
             ],
             notify_hwnd: None,
+        }
+    }
+}
+
+/// RAII 封裝之 Win32 核心事件控制代碼（可跨執行緒安全共享並於最後一個擁有者釋放時關閉）。
+struct SharedEventGuard(HANDLE);
+
+// SAFETY: Win32 Event `HANDLE` 為核心物件，跨執行緒呼叫 `SetEvent` / `WaitForMultipleObjects` / `CloseHandle` 皆為執行緒安全。
+unsafe impl Send for SharedEventGuard {}
+// SAFETY: Win32 Event `HANDLE` 僅以不可變共享參考呼叫 `SetEvent` 與 `WaitForMultipleObjects`，由 Windows 核心保證同步安全。
+unsafe impl Sync for SharedEventGuard {}
+
+impl SharedEventGuard {
+    fn create(manual_reset: bool) -> Option<Self> {
+        // SAFETY: 建立匿名 Win32 Event 物件，失敗回傳 None，成功由 Drop 關閉。
+        let handle = unsafe { CreateEventW(None, manual_reset, false, PCWSTR::null()).ok()? };
+        if handle.is_invalid() {
+            None
+        } else {
+            Some(Self(handle))
+        }
+    }
+
+    fn signal(&self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` 為有效核心事件控制代碼。
+            unsafe {
+                let _ = SetEvent(self.0);
+            }
+        }
+    }
+
+    const fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for SharedEventGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: 釋放由 `CreateEventW` 建立之核心控制代碼。
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = HANDLE::default();
         }
     }
 }
@@ -91,11 +143,8 @@ impl WaitableTimerGuard {
         }
     }
 
-    fn wait_next(&self) {
-        // SAFETY: 阻塞等候有效計時器到期（本方法僅於背景工作執行緒呼叫）。
-        unsafe {
-            let _ = WaitForSingleObject(self.0, INFINITE);
-        }
+    const fn raw(&self) -> HANDLE {
+        self.0
     }
 }
 
@@ -111,25 +160,41 @@ impl Drop for WaitableTimerGuard {
     }
 }
 
-/// 獨立背景遙測工作執行緒控制器；`Drop` 時優雅停止並回收執行緒。
+/// 獨立背景遙測工作執行緒控制器；`Drop` 時立即透過 Event 喚醒並回收執行緒（零殘留 Handle）。
 pub struct TelemetryWorker {
     latest: Arc<Mutex<MaskedTelemetryBatch>>,
+    latest_performance: Arc<Mutex<PerformanceBatch>>,
     suspended: Arc<AtomicBool>,
+    power_saver: Arc<AtomicBool>,
+    force_refresh: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    stop_event: Option<Arc<SharedEventGuard>>,
+    wake_event: Option<Arc<SharedEventGuard>>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl TelemetryWorker {
     /// 啟動背景遙測工作執行緒與單一合併計時器。
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn spawn(config: TelemetryWorkerConfig) -> Self {
         let latest = Arc::new(Mutex::new(MaskedTelemetryBatch::default()));
+        let latest_performance = Arc::new(Mutex::new(PerformanceBatch::default()));
         let suspended = Arc::new(AtomicBool::new(false));
+        let power_saver = Arc::new(AtomicBool::new(false));
+        let force_refresh = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_event = SharedEventGuard::create(true).map(Arc::new);
+        let wake_event = SharedEventGuard::create(false).map(Arc::new);
 
         let latest_bg = Arc::clone(&latest);
+        let latest_performance_bg = Arc::clone(&latest_performance);
         let suspended_bg = Arc::clone(&suspended);
+        let power_saver_bg = Arc::clone(&power_saver);
+        let force_refresh_bg = Arc::clone(&force_refresh);
         let stop_bg = Arc::clone(&stop);
+        let stop_ev_bg = stop_event.clone();
+        let wake_ev_bg = wake_event.clone();
 
         let handle = thread::Builder::new()
             .name("deskkit-telemetry-worker".to_string())
@@ -140,21 +205,49 @@ impl TelemetryWorker {
                 }
 
                 let timer = WaitableTimerGuard::create();
+                let base_period_ms = config.period_ms.max(250);
+                let mut current_power_saver = false;
                 if let Some(ref t) = timer {
-                    let _ = t.arm_coalesced(config.period_ms, config.tolerable_delay_ms);
+                    let _ = t.arm_coalesced(base_period_ms, config.tolerable_delay_ms);
                 }
 
                 while !stop_bg.load(Ordering::Acquire) {
-                    if let Some(ref t) = timer {
-                        t.wait_next();
+                    if let (Some(stop_ev), Some(wake_ev), Some(t)) =
+                        (stop_ev_bg.as_ref(), wake_ev_bg.as_ref(), timer.as_ref())
+                    {
+                        let handles = [stop_ev.raw(), wake_ev.raw(), t.raw()];
+                        // SAFETY: 三個核心控制代碼均由本執行緒或 Arc 持有，生命週期涵蓋整個等待呼叫。
+                        let wait_res = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                        if wait_res == WAIT_OBJECT_0 {
+                            break;
+                        }
                     } else {
                         thread::sleep(std::time::Duration::from_millis(
-                            u64::try_from(config.period_ms.max(250)).unwrap_or(1000),
+                            u64::try_from(base_period_ms).unwrap_or(1000),
                         ));
                     }
 
                     if stop_bg.load(Ordering::Acquire) {
                         break;
+                    }
+
+                    // 依省電模式動態調整合併計時器週期（正常 1s ↔ 省電模式 3s）
+                    let next_power_saver = power_saver_bg.load(Ordering::Acquire);
+                    if next_power_saver != current_power_saver {
+                        current_power_saver = next_power_saver;
+                        let target_period = if current_power_saver {
+                            base_period_ms.saturating_mul(3).max(3000)
+                        } else {
+                            base_period_ms
+                        };
+                        let target_tol = if current_power_saver {
+                            config.tolerable_delay_ms.max(150)
+                        } else {
+                            config.tolerable_delay_ms
+                        };
+                        if let Some(ref t) = timer {
+                            let _ = t.arm_coalesced(target_period, target_tol);
+                        }
                     }
 
                     let is_suspended = suspended_bg.load(Ordering::Acquire);
@@ -163,9 +256,22 @@ impl TelemetryWorker {
                         continue;
                     }
 
+                    if force_refresh_bg.swap(false, Ordering::AcqRel) {
+                        hub.invalidate_intervals();
+                    }
+
                     let now_ms = current_unix_ms();
                     let batch = hub.tick(now_ms).clone();
+                    // 無進階效能頻道被訂閱時批次恆為空，不需每拍複製與上鎖
+                    let performance = (!hub.latest_performance().is_empty())
+                        .then(|| hub.latest_performance().clone());
 
+                    // 先更新進階效能批次，確保 UI 執行緒讀到新時間戳時兩者已同步
+                    if let Some(performance) = performance {
+                        if let Ok(mut guard) = latest_performance_bg.lock() {
+                            *guard = performance;
+                        }
+                    }
                     if let Ok(mut guard) = latest_bg.lock() {
                         *guard = batch;
                     }
@@ -190,15 +296,42 @@ impl TelemetryWorker {
 
         Self {
             latest,
+            latest_performance,
             suspended,
+            power_saver,
+            force_refresh,
             stop,
+            stop_event,
+            wake_event,
             handle,
         }
     }
 
     /// 切換休眠狀態（全螢幕遊戲 / 鎖屏時完全暫停採集，達成 `0.0%` 背景負擔）。
     pub fn set_suspended(&self, suspended: bool) {
-        self.suspended.store(suspended, Ordering::Release);
+        let prev = self.suspended.swap(suspended, Ordering::AcqRel);
+        if prev && !suspended {
+            // 自休眠恢復時立即觸發一次快照更新
+            self.trigger_refresh();
+        }
+    }
+
+    /// 切換省電降頻模式（筆電省電模式或低電量時自動將合併計時器放大至 3 倍週期）。
+    pub fn set_power_saver_mode(&self, enabled: bool) {
+        let prev = self.power_saver.swap(enabled, Ordering::AcqRel);
+        if prev != enabled {
+            if let Some(ref wake) = self.wake_event {
+                wake.signal();
+            }
+        }
+    }
+
+    /// 立即喚醒背景執行緒並強制重新採集全部已訂閱頻道（供系統喚醒 / 裝置熱插拔 / 電源變更呼叫）。
+    pub fn trigger_refresh(&self) {
+        self.force_refresh.store(true, Ordering::Release);
+        if let Some(ref wake) = self.wake_event {
+            wake.signal();
+        }
     }
 
     /// 取得目前最新採集到的遙測分段快照副本。
@@ -206,16 +339,25 @@ impl TelemetryWorker {
     pub fn latest_snapshot(&self) -> MaskedTelemetryBatch {
         self.latest.lock().map(|g| g.clone()).unwrap_or_default()
     }
+
+    /// 取得目前最新採集到的進階效能批次副本（未遮罩；無相關頻道被訂閱時為空批次）。
+    #[must_use]
+    pub fn latest_performance_snapshot(&self) -> PerformanceBatch {
+        self.latest_performance
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
 }
 
 impl Drop for TelemetryWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        // 不強制長時間阻塞等待下一個 1 秒計時器到期；僅在可即時結束時回收
+        if let Some(ref stop_ev) = self.stop_event {
+            stop_ev.signal();
+        }
         if let Some(handle) = self.handle.take() {
-            if handle.is_finished() {
-                let _ = handle.join();
-            }
+            let _ = handle.join();
         }
     }
 }
@@ -228,4 +370,30 @@ fn current_unix_ms() -> u64 {
             .as_millis(),
     )
     .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn worker_stops_cleanly_via_stop_event_without_waiting_full_period() {
+        let worker = TelemetryWorker::spawn(TelemetryWorkerConfig {
+            period_ms: 5000,
+            tolerable_delay_ms: 50,
+            channels: Vec::new(),
+            notify_hwnd: None,
+        });
+        worker.set_power_saver_mode(true);
+        worker.trigger_refresh();
+
+        let started = Instant::now();
+        drop(worker);
+        assert!(
+            started.elapsed().as_millis() < 1500,
+            "TelemetryWorker::drop must wake immediately via stop_event"
+        );
+    }
 }

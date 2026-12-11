@@ -6,35 +6,41 @@
 
 use deskkit_common::{ColorRgba, SemanticColor, ThemeMode};
 
-/// 小工具卡片調色盤（涵蓋毛玻璃底色、頂部鏡面光澤、漸層高光邊框、按鈕膠囊與全語意色彩）。
+/// 小工具卡片調色盤（涵蓋毛玻璃材質、邊緣折射高光、按鈕三態與全語意色彩）。
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
-    /// 卡片毛玻璃疊加底色（搭配自模糊桌布時呈現通透毛玻璃層次）
+    /// 卡片材質著色層（疊於自模糊桌布之上，決定玻璃的明度與通透度）
     pub surface_bg: ColorRgba,
-    /// 無桌布降級時的純色半透明基底
+    /// 無桌布降級時的近不透明基底
     pub surface_bg_fallback: ColorRgba,
-    /// 卡片頂部鏡面高光漸層起始色（模擬 macOS 玻璃上方柔和反光）
+    /// 卡片頂部鏡面柔光起始色（向下衰減至透明）
     pub surface_top_sheen: ColorRgba,
-    /// 卡片頂部極細高光外框色
+    /// 內緣折射高光（頂部）
     pub surface_border: ColorRgba,
-    /// 卡片底部柔和外框色（與 `surface_border` 構成立體折射邊框）
+    /// 內緣折射高光（下半部衰減後）
     pub surface_border_bottom: ColorRgba,
-    /// 卡片頂部內高光色（模擬 macOS 玻璃邊緣折射）
-    pub surface_inner_highlight: ColorRgba,
+    /// 外緣陰影髮絲線（確保卡片在亮色桌布上輪廓清晰）
+    pub surface_edge_shadow: ColorRgba,
+    /// 卡片投影靜止時的不透明度（拿起時再加深）
+    pub shadow_alpha: f32,
     /// 卡片內極細分隔線
     pub separator: ColorRgba,
-    /// 按鈕膠囊背景色
+    /// 按鈕膠囊靜止底色
     pub button_bg: ColorRgba,
-    /// 按鈕膠囊懸停高光底色
+    /// 按鈕膠囊懸停底色
     pub button_hover_bg: ColorRgba,
-    /// 按鈕膠囊邊框色
+    /// 按鈕膠囊按壓底色
+    pub button_pressed_bg: ColorRgba,
+    /// 按鈕膠囊描邊（一般主題為透明，僅高對比模式啟用）
     pub button_border: ColorRgba,
     /// 主文字色
     pub text_primary: ColorRgba,
     /// 次要說明文字色
     pub text_secondary: ColorRgba,
-    /// 儀表背景軌道色
+    /// 中性軌道色（進度條底軌）
     pub gauge_track: ColorRgba,
+    /// 圓環儀表底軌相對於語意色的透明度倍率
+    pub gauge_track_tint_alpha: f32,
     /// 強調色（Apple System Blue）
     pub accent: ColorRgba,
     /// 正常 / 良好（Apple System Green）
@@ -55,44 +61,53 @@ impl ThemePalette {
     /// 依主題模式與選配桌布主色調（供 `ThemeMode::Tinted` 動態取色）產出調色盤。
     #[must_use]
     pub const fn for_mode_with_tint(mode: ThemeMode, wallpaper_tint: Option<ColorRgba>) -> Self {
+        const CLEAR: ColorRgba = ColorRgba::new(0.0, 0.0, 0.0, 0.0);
         match mode {
             ThemeMode::Light => Self {
-                surface_bg: ColorRgba::new(0.98, 0.985, 1.0, 0.74),
-                surface_bg_fallback: ColorRgba::new(0.965, 0.972, 0.99, 0.90),
-                surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.42),
-                surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.86),
-                surface_border_bottom: ColorRgba::new(0.75, 0.78, 0.84, 0.42),
-                surface_inner_highlight: ColorRgba::new(1.0, 1.0, 1.0, 0.50),
-                separator: ColorRgba::new(0.08, 0.09, 0.12, 0.08),
-                button_bg: ColorRgba::new(0.06, 0.08, 0.12, 0.075),
-                button_hover_bg: ColorRgba::new(0.06, 0.08, 0.12, 0.14),
-                button_border: ColorRgba::new(0.06, 0.08, 0.12, 0.13),
-                text_primary: ColorRgba::new(0.11, 0.11, 0.12, 0.96),
-                text_secondary: ColorRgba::new(0.40, 0.41, 0.45, 0.90),
-                gauge_track: ColorRgba::new(0.10, 0.12, 0.18, 0.12),
-                accent: ColorRgba::new(0.0, 0.48, 1.0, 0.98),
-                success: ColorRgba::new(0.20, 0.78, 0.35, 0.98),
-                warning: ColorRgba::new(1.0, 0.58, 0.0, 0.98),
-                danger: ColorRgba::new(1.0, 0.23, 0.19, 0.98),
+                surface_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.98),
+                surface_bg_fallback: ColorRgba::new(0.955, 0.955, 0.965, 0.96),
+                surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.10),
+                surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.70),
+                surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.38),
+                surface_edge_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.04),
+                shadow_alpha: 0.16,
+
+                separator: ColorRgba::new(0.235, 0.235, 0.263, 0.14),
+                button_bg: ColorRgba::new(0.46, 0.46, 0.50, 0.12),
+                button_hover_bg: ColorRgba::new(0.46, 0.46, 0.50, 0.22),
+                button_pressed_bg: ColorRgba::new(0.46, 0.46, 0.50, 0.32),
+                button_border: CLEAR,
+                text_primary: ColorRgba::new(0.0, 0.0, 0.0, 0.88),
+                text_secondary: ColorRgba::new(0.235, 0.235, 0.263, 0.78),
+                gauge_track: ColorRgba::new(0.46, 0.46, 0.50, 0.16),
+                gauge_track_tint_alpha: 0.20,
+                accent: ColorRgba::new(0.0, 0.478, 1.0, 1.0),
+                success: ColorRgba::new(0.204, 0.78, 0.349, 1.0),
+                warning: ColorRgba::new(1.0, 0.584, 0.0, 1.0),
+                danger: ColorRgba::new(1.0, 0.231, 0.188, 1.0),
             },
             ThemeMode::Dark => Self {
-                surface_bg: ColorRgba::new(0.09, 0.10, 0.13, 0.54),
-                surface_bg_fallback: ColorRgba::new(0.11, 0.12, 0.145, 0.86),
-                surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.085),
-                surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.24),
-                surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.08),
-                surface_inner_highlight: ColorRgba::new(1.0, 1.0, 1.0, 0.09),
-                separator: ColorRgba::new(1.0, 1.0, 1.0, 0.09),
-                button_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.10),
-                button_hover_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.18),
-                button_border: ColorRgba::new(1.0, 1.0, 1.0, 0.16),
-                text_primary: ColorRgba::new(0.96, 0.965, 0.98, 0.98),
-                text_secondary: ColorRgba::new(0.68, 0.69, 0.73, 0.88),
+                surface_bg: ColorRgba::new(0.105, 0.105, 0.118, 0.975),
+                surface_bg_fallback: ColorRgba::new(0.11, 0.11, 0.122, 0.94),
+                surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.065),
+                surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.17),
+                surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.045),
+                surface_edge_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.32),
+                shadow_alpha: 0.34,
+
+                separator: ColorRgba::new(1.0, 1.0, 1.0, 0.10),
+                button_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.12),
+                button_hover_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.20),
+                button_pressed_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.30),
+                button_border: CLEAR,
+                text_primary: ColorRgba::new(1.0, 1.0, 1.0, 0.96),
+                text_secondary: ColorRgba::new(0.92, 0.92, 0.96, 0.62),
                 gauge_track: ColorRgba::new(1.0, 1.0, 1.0, 0.13),
-                accent: ColorRgba::new(0.16, 0.59, 1.0, 0.98),
-                success: ColorRgba::new(0.19, 0.82, 0.35, 0.98),
-                warning: ColorRgba::new(1.0, 0.62, 0.04, 0.98),
-                danger: ColorRgba::new(1.0, 0.27, 0.23, 0.98),
+                gauge_track_tint_alpha: 0.22,
+                accent: ColorRgba::new(0.039, 0.518, 1.0, 1.0),
+                success: ColorRgba::new(0.188, 0.82, 0.345, 1.0),
+                warning: ColorRgba::new(1.0, 0.624, 0.039, 1.0),
+                danger: ColorRgba::new(1.0, 0.271, 0.227, 1.0),
             },
             ThemeMode::Tinted => {
                 let (bg_r, bg_g, bg_b) = match wallpaper_tint {
@@ -100,19 +115,23 @@ impl ThemePalette {
                     None => (0.13, 0.145, 0.19),
                 };
                 Self {
-                    surface_bg: ColorRgba::new(bg_r, bg_g, bg_b, 0.48),
-                    surface_bg_fallback: ColorRgba::new(bg_r, bg_g, bg_b, 0.82),
-                    surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.11),
-                    surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.28),
-                    surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.10),
-                    surface_inner_highlight: ColorRgba::new(1.0, 1.0, 1.0, 0.11),
+                    surface_bg: ColorRgba::new(bg_r, bg_g, bg_b, 0.50),
+                    surface_bg_fallback: ColorRgba::new(bg_r, bg_g, bg_b, 0.90),
+                    surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.09),
+                    surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.30),
+                    surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.08),
+                    surface_edge_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.26),
+                    shadow_alpha: 0.30,
+
                     separator: ColorRgba::new(1.0, 1.0, 1.0, 0.11),
                     button_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.13),
-                    button_hover_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.22),
-                    button_border: ColorRgba::new(1.0, 1.0, 1.0, 0.22),
-                    text_primary: ColorRgba::new(0.97, 0.98, 1.0, 0.96),
-                    text_secondary: ColorRgba::new(0.86, 0.88, 0.93, 0.80),
-                    gauge_track: ColorRgba::new(1.0, 1.0, 1.0, 0.18),
+                    button_hover_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.21),
+                    button_pressed_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.31),
+                    button_border: CLEAR,
+                    text_primary: ColorRgba::new(1.0, 1.0, 1.0, 0.95),
+                    text_secondary: ColorRgba::new(0.92, 0.93, 0.97, 0.66),
+                    gauge_track: ColorRgba::new(1.0, 1.0, 1.0, 0.16),
+                    gauge_track_tint_alpha: 0.24,
                     accent: ColorRgba::new(0.95, 0.96, 0.99, 0.95),
                     success: ColorRgba::new(0.80, 0.96, 0.85, 0.94),
                     warning: ColorRgba::new(0.99, 0.90, 0.72, 0.94),
@@ -122,17 +141,21 @@ impl ThemePalette {
             ThemeMode::HighContrast => Self {
                 surface_bg: ColorRgba::new(0.0, 0.0, 0.0, 0.96),
                 surface_bg_fallback: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
-                surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.0),
+                surface_top_sheen: CLEAR,
                 surface_border: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
                 surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
-                surface_inner_highlight: ColorRgba::new(1.0, 1.0, 0.0, 0.60),
+                surface_edge_shadow: CLEAR,
+                shadow_alpha: 0.0,
+
                 separator: ColorRgba::new(1.0, 1.0, 1.0, 0.60),
                 button_bg: ColorRgba::new(0.0, 0.0, 0.0, 1.0),
                 button_hover_bg: ColorRgba::new(0.18, 0.18, 0.0, 1.0),
+                button_pressed_bg: ColorRgba::new(0.32, 0.32, 0.0, 1.0),
                 button_border: ColorRgba::new(1.0, 1.0, 0.0, 1.0),
                 text_primary: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
                 text_secondary: ColorRgba::new(0.90, 0.90, 0.90, 1.0),
                 gauge_track: ColorRgba::new(0.35, 0.35, 0.35, 1.0),
+                gauge_track_tint_alpha: 0.38,
                 accent: ColorRgba::new(0.20, 0.90, 1.0, 1.0),
                 success: ColorRgba::new(0.25, 1.0, 0.35, 1.0),
                 warning: ColorRgba::new(1.0, 0.90, 0.0, 1.0),
@@ -163,5 +186,52 @@ impl ThemePalette {
             if c.b + 0.18 > 1.0 { 1.0 } else { c.b + 0.18 },
             c.a,
         )
+    }
+
+    /// 套用 macOS Sonoma 前景視窗淡化／單色低干擾過渡（`factor` 為 `0.0` 鮮明原色 → `1.0` 柔和單色低干擾）。
+    #[must_use]
+    pub fn apply_sonoma_fade(self, factor: f32) -> Self {
+        let t = factor.clamp(0.0, 1.0);
+        if t <= 0.001 {
+            return self;
+        }
+        let desat = |c: ColorRgba, alpha_mul: f32| -> ColorRgba {
+            let luma = (c.r * 0.299 + c.g * 0.587 + c.b * 0.114).clamp(0.0, 1.0);
+            // 溫潤中性灰白調（對齊 macOS Sonoma 桌布單色小工具質感）
+            let mono = (luma * 0.55 + 0.36).clamp(0.0, 1.0);
+            ColorRgba::new(
+                c.r + (mono - c.r) * t * 0.85,
+                c.g + (mono - c.g) * t * 0.85,
+                c.b + (mono - c.b) * t * 0.85,
+                c.a * (1.0 - (1.0 - alpha_mul) * t),
+            )
+        };
+        Self {
+            surface_bg: ColorRgba::new(
+                self.surface_bg.r,
+                self.surface_bg.g,
+                self.surface_bg.b,
+                self.surface_bg.a * (1.0 - 0.16 * t),
+            ),
+            surface_bg_fallback: ColorRgba::new(
+                self.surface_bg_fallback.r,
+                self.surface_bg_fallback.g,
+                self.surface_bg_fallback.b,
+                self.surface_bg_fallback.a * (1.0 - 0.14 * t),
+            ),
+            surface_top_sheen: ColorRgba::new(
+                self.surface_top_sheen.r,
+                self.surface_top_sheen.g,
+                self.surface_top_sheen.b,
+                self.surface_top_sheen.a * (1.0 - 0.45 * t),
+            ),
+            text_primary: desat(self.text_primary, 0.78),
+            text_secondary: desat(self.text_secondary, 0.72),
+            accent: desat(self.accent, 0.72),
+            success: desat(self.success, 0.72),
+            warning: desat(self.warning, 0.72),
+            danger: desat(self.danger, 0.74),
+            ..self
+        }
     }
 }

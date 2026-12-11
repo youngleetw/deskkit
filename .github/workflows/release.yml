@@ -1,0 +1,126 @@
+name: DeskKit Release
+
+# 推送 v* 標籤（例如 v0.2.0）就會建置並發佈一個 GitHub Release；
+# 也可以在 Actions 頁面手動執行（只產生可下載的建置產物，不建立 Release）。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-publish:
+    name: Build, package & publish (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc, wasm32-wasip2
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version and check it matches Cargo.toml
+        id: version
+        shell: pwsh
+        run: |
+          $cargoVersion = ""
+          $inSection = $false
+          foreach ($line in Get-Content Cargo.toml) {
+            if ($line -match '^\s*\[(.+)\]\s*$') { $inSection = ($Matches[1] -eq "workspace.package") }
+            elseif ($inSection -and $line -match '^\s*version\s*=\s*"([^"]+)"') { $cargoVersion = $Matches[1]; break }
+          }
+          if (-not $cargoVersion) { throw "Cargo.toml 內找不到 [workspace.package] version" }
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $tagVersion = $env:GITHUB_REF_NAME.TrimStart("v")
+            if ($tagVersion -ne $cargoVersion) {
+              throw "標籤 $($env:GITHUB_REF_NAME) 與 Cargo.toml 版本 $cargoVersion 不一致；請先更新版本號再打標籤。"
+            }
+          }
+          "version=$cargoVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          # 只有帶後綴的版本（例如 0.2.0-rc.1）標為預發行；預發行不會成為 releases/latest
+          $prerelease = if ($cargoVersion -match '-') { "true" } else { "false" }
+          "prerelease=$prerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Run tests
+        shell: pwsh
+        run: cargo test --workspace
+
+      - name: Build and package (widgets AOT + no-JIT host + zip + SHA-256)
+        shell: pwsh
+        run: ./scripts/package-release.ps1 -Version "${{ steps.version.outputs.version }}"
+
+      - name: Smoke-test the packaged build
+        shell: pwsh
+        run: |
+          $dir = "dist/DeskKit-${{ steps.version.outputs.version }}-windows-x64"
+          & "$dir/deskkit-app.exe" --dry-run --packages-dir "$dir/packages"
+          if ($LASTEXITCODE -ne 0) { throw "打包後的主程式無法載入內建小工具套件" }
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeskKit-${{ steps.version.outputs.version }}-windows-x64
+          path: |
+            dist/DeskKit-*-windows-x64.zip
+            dist/DeskKit-*-windows-x64.zip.sha256
+          if-no-files-found: error
+
+      - name: Extract release notes from CHANGELOG.md
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $notes = New-Object System.Collections.Generic.List[string]
+          $inSection = $false
+          foreach ($line in Get-Content CHANGELOG.md -Encoding UTF8) {
+            if ($line -match '^## ') {
+              if ($inSection) { break }
+              if ($line -match "^## \[$([regex]::Escape($version))\]") { $inSection = $true; continue }
+            }
+            elseif ($inSection) { $notes.Add($line) }
+          }
+          if ($notes.Count -eq 0) { $notes.Add("詳見 CHANGELOG.md。") }
+          $notes.Add("")
+          $notes.Add("## 安裝")
+          $notes.Add("")
+          $notes.Add('在 PowerShell 執行（不需要系統管理員權限）：')
+          $notes.Add("")
+          $notes.Add('```powershell')
+          $notes.Add("irm https://github.com/$($env:GITHUB_REPOSITORY)/releases/latest/download/install.ps1 | iex")
+          $notes.Add('```')
+          $notes.Add("")
+          $notes.Add("或下載 zip、解壓縮後執行資料夾內的 ``install.ps1``。需要 Windows 11 22H2 以上（x64）。")
+          $notes.Add("執行檔目前沒有數位簽章，SmartScreen 可能出現警告；請以 ``.sha256`` 檔核對下載內容。")
+          [IO.File]::WriteAllLines("release-notes.md", $notes, (New-Object System.Text.UTF8Encoding($false)))
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $files = @(
+            "dist/DeskKit-$version-windows-x64.zip",
+            "dist/DeskKit-$version-windows-x64.zip.sha256",
+            "scripts/install.ps1",
+            "scripts/uninstall.ps1"
+          )
+          $flags = @("--title", "DeskKit $version", "--notes-file", "release-notes.md", "--verify-tag")
+          if ("${{ steps.version.outputs.prerelease }}" -eq "true") { $flags += "--prerelease" }
+          gh release create $env:GITHUB_REF_NAME @files @flags
+          if ($LASTEXITCODE -ne 0) { throw "建立 GitHub Release 失敗" }

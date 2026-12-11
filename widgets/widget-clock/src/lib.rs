@@ -28,6 +28,41 @@ const DEFAULT_CITIES: [CityZone; 3] = [
     },
 ];
 
+const WORLD_CITIES_SIX: [CityZone; 6] = [
+    CityZone {
+        label: "台北",
+        offset_minutes: 8 * 60,
+    },
+    CityZone {
+        label: "東京",
+        offset_minutes: 9 * 60,
+    },
+    CityZone {
+        label: "新加坡",
+        offset_minutes: 8 * 60,
+    },
+    CityZone {
+        label: "倫敦",
+        offset_minutes: 0,
+    },
+    CityZone {
+        label: "紐約",
+        offset_minutes: -5 * 60,
+    },
+    CityZone {
+        label: "舊金山",
+        offset_minutes: -8 * 60,
+    },
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClockStyle {
+    Classic,
+    WorldClock,
+    MinimalGiant,
+    EditorialLunar,
+}
+
 /// 公元 2000–2100 年農曆資料表（經 Windows `ChineseLunisolarCalendar` 校驗；每項 4 bytes，零外部依賴）。
 ///
 /// 位元格式：
@@ -71,6 +106,7 @@ pub struct ClockWidget {
     use_24h: bool,
     show_seconds: bool,
     show_lunar: bool,
+    style: ClockStyle,
 }
 
 impl Default for ClockWidget {
@@ -81,6 +117,7 @@ impl Default for ClockWidget {
             use_24h: true,
             show_seconds: false,
             show_lunar: true,
+            style: ClockStyle::Classic,
         }
     }
 }
@@ -146,6 +183,31 @@ impl ClockWidget {
         (gregorian, lunar)
     }
 
+    fn format_date_and_lunar_full(
+        timestamp_ms: u64,
+        offset_minutes: i32,
+    ) -> (String, String, String) {
+        let total_secs = i64::try_from(timestamp_ms / 1_000).unwrap_or(0);
+        let shifted = total_secs + i64::from(offset_minutes) * 60;
+        let days_since_epoch = shifted.div_euclid(86_400);
+        let weekday = (days_since_epoch + 4).rem_euclid(7);
+        let weekday_str = match weekday {
+            0 => "週日",
+            1 => "週一",
+            2 => "週二",
+            3 => "週三",
+            4 => "週四",
+            5 => "週五",
+            _ => "週六",
+        };
+        let (year, month, day) = civil_from_days(days_since_epoch);
+        let gregorian = format!("{month:02}/{day:02} {weekday_str}");
+        let full_gregorian = format!("{year} 年 {month:02} 月 {day:02} 日 · {weekday_str}");
+        let lunar_full =
+            lunar_from_epoch_day(days_since_epoch).map_or_else(String::new, format_lunar_date);
+        (gregorian, full_gregorian, lunar_full)
+    }
+
     fn apply_config(&mut self, config: &str) {
         for line in config.lines() {
             if let Some((k, v)) = line.split_once('=') {
@@ -154,6 +216,24 @@ impl ClockWidget {
                     "use_24h" => self.use_24h = val == "true" || val == "1",
                     "show_seconds" => self.show_seconds = val == "true" || val == "1",
                     "show_lunar" => self.show_lunar = val == "true" || val == "1",
+                    // 宿主提供的本機時區（已含日光節約）；超出合法範圍時維持原值
+                    "host_tz_offset_min" => {
+                        if let Some(offset) = val
+                            .parse::<i32>()
+                            .ok()
+                            .filter(|m| (-12 * 60..=14 * 60).contains(m))
+                        {
+                            self.local_offset_minutes = offset;
+                        }
+                    }
+                    "display_style" => {
+                        self.style = match val {
+                            "world_clock" => ClockStyle::WorldClock,
+                            "minimal_giant" => ClockStyle::MinimalGiant,
+                            "editorial_lunar" => ClockStyle::EditorialLunar,
+                            _ => ClockStyle::Classic,
+                        };
+                    }
                     _ => {}
                 }
             }
@@ -349,6 +429,15 @@ impl Widget for ClockWidget {
                 self.show_lunar = !self.show_lunar;
                 true
             }
+            "cycle_style" => {
+                self.style = match self.style {
+                    ClockStyle::Classic => ClockStyle::WorldClock,
+                    ClockStyle::WorldClock => ClockStyle::MinimalGiant,
+                    ClockStyle::MinimalGiant => ClockStyle::EditorialLunar,
+                    ClockStyle::EditorialLunar => ClockStyle::Classic,
+                };
+                true
+            }
             _ => false,
         }
     }
@@ -362,145 +451,409 @@ impl Widget for ClockWidget {
         };
         let (time_str, suffix) = self.format_time(ts, self.local_offset_minutes, self.show_seconds);
         let (date_str, lunar_str) = self.format_date_and_lunar(ts, self.local_offset_minutes);
+        let (_, full_date_str, lunar_full_str) =
+            Self::format_date_and_lunar_full(ts, self.local_offset_minutes);
+        let (hero_time, hero_suffix) = (time_str, suffix);
+        let local_city = WORLD_CITIES_SIX
+            .iter()
+            .find(|c| c.offset_minutes == self.local_offset_minutes)
+            .map_or("本地", |c| c.label);
+        // 其他時區城市（排除與本地同時區者，避免重複顯示同一時間）
+        let remote_cities: Vec<CityZone> = WORLD_CITIES_SIX
+            .iter()
+            .copied()
+            .filter(|c| c.offset_minutes != self.local_offset_minutes)
+            .collect();
 
-        match ctx.size {
-            WidgetSize::Small2x2 => {
-                // macOS 極致簡約設計：圓潤數字為主視覺，搭配極簡時鐘與月相向量圖示
-                let mut rows = vec![
-                    UiNode::Text {
-                        content: "[clock] 台北".to_string(),
-                        size: 12.0,
-                        weight: 600,
-                        color: SemanticColor::Accent,
-                        tabular_nums: false,
-                        ellipsis: true,
-                    },
-                    UiNode::Spacer,
-                    UiNode::Text {
-                        content: if suffix.is_empty() {
-                            time_str
-                        } else {
-                            format!("{time_str} {suffix}")
+        // 標題：13 / 600 主色（彩色標題只留給行事曆）
+        let title = UiNode::Text {
+            content: local_city.to_string(),
+            size: 13.0,
+            weight: 600,
+            color: SemanticColor::Primary,
+            tabular_nums: false,
+            ellipsis: true,
+        };
+        // 焦點時間：Apple 時鐘採細字重；12 小時制的 AM/PM 以小字接在時間後
+        let hero_weighted = |size: f32, weight: u16| -> UiNode {
+            let time_node = UiNode::Text {
+                content: hero_time.clone(),
+                size,
+                weight,
+                color: SemanticColor::Primary,
+                tabular_nums: true,
+                ellipsis: false,
+            };
+            if hero_suffix.is_empty() {
+                time_node
+            } else {
+                UiNode::HStack {
+                    gap: 6.0,
+                    padding: 0.0,
+                    children: vec![
+                        time_node,
+                        UiNode::Text {
+                            content: hero_suffix.clone(),
+                            size: (size * 0.34).max(11.0),
+                            weight: 500,
+                            color: SemanticColor::Secondary,
+                            tabular_nums: false,
+                            ellipsis: false,
                         },
-                        size: if self.show_seconds { 23.5 } else { 36.0 },
-                        weight: 600,
-                        color: SemanticColor::Primary,
-                        tabular_nums: true,
-                        ellipsis: false,
-                    },
-                    UiNode::caption(date_str, 11.5, true),
-                ];
-                if !lunar_str.is_empty() {
-                    rows.push(UiNode::Text {
-                        content: format!("[moon] {lunar_str}"),
-                        size: 11.0,
-                        weight: 500,
-                        color: SemanticColor::Accent,
-                        tabular_nums: false,
-                        ellipsis: true,
-                    });
-                }
-                UiNode::VStack {
-                    gap: 3.0,
-                    padding: 16.0,
-                    children: rows,
+                        UiNode::Spacer,
+                    ],
                 }
             }
-            WidgetSize::Medium4x2 | WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => {
-                let city_cards = DEFAULT_CITIES
-                    .iter()
-                    .map(|city| {
-                        let (hm, sfx) =
-                            self.format_time(ts, city.offset_minutes, self.show_seconds);
-                        let display = if sfx.is_empty() {
-                            hm
-                        } else {
-                            format!("{hm} {sfx}")
-                        };
-                        let diff_hours = (city.offset_minutes - self.local_offset_minutes) / 60;
-                        let diff_label = match diff_hours.cmp(&0) {
-                            std::cmp::Ordering::Equal => "●".to_string(),
-                            std::cmp::Ordering::Greater => format!("+{diff_hours}h"),
-                            std::cmp::Ordering::Less => format!("{diff_hours}h"),
-                        };
-                        UiNode::VStack {
-                            gap: 4.0,
-                            padding: 4.0,
-                            children: vec![
-                                UiNode::Text {
-                                    content: city.label.to_string(),
-                                    size: 12.0,
-                                    weight: 600,
-                                    color: if diff_hours == 0 {
-                                        SemanticColor::Accent
-                                    } else {
-                                        SemanticColor::Secondary
-                                    },
-                                    tabular_nums: false,
-                                    ellipsis: true,
-                                },
-                                UiNode::Text {
-                                    content: display,
-                                    size: if self.show_seconds { 19.5 } else { 25.0 },
-                                    weight: 600,
-                                    color: SemanticColor::Primary,
-                                    tabular_nums: true,
-                                    ellipsis: false,
-                                },
-                                UiNode::Text {
-                                    content: diff_label,
-                                    size: 10.5,
-                                    weight: 500,
-                                    color: if diff_hours == 0 {
-                                        SemanticColor::Accent
-                                    } else {
-                                        SemanticColor::Secondary
-                                    },
-                                    tabular_nums: true,
-                                    ellipsis: true,
-                                },
-                            ],
-                        }
-                    })
-                    .collect();
+        };
+        let hero = |size: f32| hero_weighted(size, if size >= 64.0 { 300 } else { 400 });
+        let short_footnote = if lunar_str.is_empty() {
+            date_str.clone()
+        } else {
+            format!("{date_str}  ·  {lunar_str}")
+        };
+        let long_footnote = if self.show_lunar && !lunar_full_str.is_empty() {
+            format!("{full_date_str}  ·  {lunar_full_str}")
+        } else {
+            full_date_str.clone()
+        };
 
-                let mut header_children = vec![UiNode::Text {
-                    content: format!("[clock] {date_str}"),
-                    size: 11.5,
-                    weight: 600,
-                    color: SemanticColor::Secondary,
-                    tabular_nums: true,
-                    ellipsis: true,
-                }];
-                if !lunar_str.is_empty() {
-                    header_children.push(UiNode::Spacer);
-                    header_children.push(UiNode::Text {
-                        content: format!("[moon] {lunar_str}"),
-                        size: 11.5,
-                        weight: 500,
-                        color: SemanticColor::Accent,
-                        tabular_nums: false,
-                        ellipsis: true,
-                    });
-                }
-
+        let city_time = |city: &CityZone| -> String {
+            let (hm, sfx) = self.format_time(ts, city.offset_minutes, false);
+            if sfx.is_empty() {
+                hm
+            } else {
+                format!("{hm} {sfx}")
+            }
+        };
+        let city_diff = |city: &CityZone| -> String {
+            let diff_hours = (city.offset_minutes - self.local_offset_minutes) / 60;
+            match diff_hours.cmp(&0) {
+                std::cmp::Ordering::Equal if city.label == local_city => "本地時間".to_string(),
+                std::cmp::Ordering::Equal => "時間相同".to_string(),
+                std::cmp::Ordering::Greater => format!("+{diff_hours} 小時"),
+                std::cmp::Ordering::Less => format!("−{} 小時", diff_hours.abs()),
+            }
+        };
+        let city_name = |city: &CityZone, size: f32| UiNode::Text {
+            content: city.label.to_string(),
+            size,
+            weight: 500,
+            color: SemanticColor::Primary,
+            tabular_nums: false,
+            ellipsis: true,
+        };
+        // 世界時鐘條列：左側「城市 / 時差」、右側時間
+        let city_row = |city: &CityZone, time_size: f32| UiNode::HStack {
+            gap: 8.0,
+            padding: 0.0,
+            children: vec![
                 UiNode::VStack {
-                    gap: 6.0,
+                    gap: 0.0,
+                    padding: 0.0,
+                    children: vec![
+                        city_name(city, 13.0),
+                        UiNode::caption(city_diff(city), 11.0, true),
+                    ],
+                },
+                UiNode::Text {
+                    content: city_time(city),
+                    size: time_size,
+                    weight: 400,
+                    color: SemanticColor::Primary,
+                    tabular_nums: true,
+                    ellipsis: false,
+                },
+            ],
+        };
+        // 世界時鐘直式卡：城市 / 時間 / 時差（用於橫向一列並排）
+        let city_card = |city: &CityZone, time_size: f32| UiNode::VStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: vec![
+                city_name(city, 13.0),
+                UiNode::Text {
+                    content: city_time(city),
+                    size: time_size,
+                    weight: 400,
+                    color: SemanticColor::Primary,
+                    tabular_nums: true,
+                    ellipsis: false,
+                },
+                UiNode::caption(city_diff(city), 11.0, true),
+            ],
+        };
+        // 讓直欄只佔內容高度（不參與剩餘空間分配）的包裝列
+        let hug = |children: Vec<UiNode>| UiNode::HStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: vec![UiNode::VStack {
+                gap: 0.0,
+                padding: 0.0,
+                children,
+            }],
+        };
+
+        // 極簡巨字風格：只留城市、超大時間與貼底的一行日期
+        if self.style == ClockStyle::MinimalGiant {
+            let twelve = !hero_suffix.is_empty();
+            let (roomy, tight) = match ctx.size {
+                WidgetSize::Small2x2 => (44.0, 26.0),
+                WidgetSize::Medium4x2 => (64.0, 42.0),
+                WidgetSize::Large4x4 => (104.0, 60.0),
+                WidgetSize::XLarge6x4 => (96.0, 80.0),
+            };
+            let hero_size = if self.show_seconds || twelve {
+                tight
+            } else {
+                roomy
+            };
+            return UiNode::VStack {
+                gap: 0.0,
+                padding: 16.0,
+                children: vec![
+                    title,
+                    hero(hero_size),
+                    UiNode::Spacer,
+                    UiNode::caption(
+                        if matches!(ctx.size, WidgetSize::Small2x2) {
+                            short_footnote
+                        } else {
+                            long_footnote
+                        },
+                        11.0,
+                        true,
+                    ),
+                ],
+            };
+        }
+
+        // 農曆典藏風格：以農曆干支為標題，其下為時間與公曆日期
+        if self.style == ClockStyle::EditorialLunar {
+            let small = matches!(ctx.size, WidgetSize::Small2x2);
+            let twelve = !hero_suffix.is_empty();
+            let hero_size = match ctx.size {
+                WidgetSize::Small2x2 => {
+                    if self.show_seconds || twelve {
+                        24.0
+                    } else {
+                        36.0
+                    }
+                }
+                WidgetSize::Medium4x2 => 44.0,
+                WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => 56.0,
+            };
+            let lunar_title = if lunar_full_str.is_empty() {
+                local_city.to_string()
+            } else if small && !lunar_str.is_empty() {
+                format!("[moon] {lunar_str}")
+            } else {
+                format!("[moon] {lunar_full_str}")
+            };
+            let mut items = vec![
+                UiNode::Text {
+                    content: lunar_title,
+                    size: if small { 12.0 } else { 13.0 },
+                    weight: 600,
+                    color: SemanticColor::Primary,
+                    tabular_nums: false,
+                    ellipsis: true,
+                },
+                hero(hero_size),
+                UiNode::Spacer,
+            ];
+            if matches!(ctx.size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4) {
+                let shown = if matches!(ctx.size, WidgetSize::Large4x4) {
+                    3
+                } else {
+                    remote_cities.len()
+                };
+                items.push(UiNode::HStack {
+                    gap: 12.0,
+                    padding: 0.0,
+                    children: remote_cities
+                        .iter()
+                        .take(shown)
+                        .map(|c| city_card(c, if self.use_24h { 22.0 } else { 18.0 }))
+                        .collect(),
+                });
+                items.push(UiNode::Spacer);
+            }
+            items.push(UiNode::caption(
+                if small { date_str } else { full_date_str },
+                11.0,
+                true,
+            ));
+            return UiNode::VStack {
+                gap: 0.0,
+                padding: 16.0,
+                children: items,
+            };
+        }
+
+        let world = self.style == ClockStyle::WorldClock;
+        match ctx.size {
+            WidgetSize::Small2x2 => {
+                if world {
+                    // 三座城市條列，無標題
+                    return UiNode::VStack {
+                        gap: 10.0,
+                        padding: 16.0,
+                        children: DEFAULT_CITIES.iter().map(|c| city_row(c, 17.0)).collect(),
+                    };
+                }
+                let hero_size = if self.show_seconds || !hero_suffix.is_empty() {
+                    26.0
+                } else {
+                    40.0
+                };
+                UiNode::VStack {
+                    gap: 0.0,
                     padding: 16.0,
                     children: vec![
-                        UiNode::HStack {
-                            gap: 8.0,
-                            padding: 0.0,
-                            children: header_children,
-                        },
+                        title,
+                        hero(hero_size),
                         UiNode::Spacer,
-                        UiNode::Grid {
-                            columns: 3,
-                            gap: 8.0,
+                        UiNode::caption(short_footnote, 11.0, true),
+                    ],
+                }
+            }
+            WidgetSize::Medium4x2 => {
+                if world {
+                    // 三座城市並排，日期貼底
+                    return UiNode::VStack {
+                        gap: 0.0,
+                        padding: 16.0,
+                        children: vec![
+                            UiNode::HStack {
+                                gap: 12.0,
+                                padding: 0.0,
+                                children: DEFAULT_CITIES
+                                    .iter()
+                                    .map(|c| city_card(c, if self.use_24h { 28.0 } else { 18.0 }))
+                                    .collect(),
+                            },
+                            UiNode::Spacer,
+                            UiNode::caption(long_footnote, 11.0, true),
+                        ],
+                    };
+                }
+                let hero_size = if self.show_seconds || !hero_suffix.is_empty() {
+                    32.0
+                } else {
+                    44.0
+                };
+                // 左：本地時間焦點；右：三座其他時區城市
+                UiNode::HStack {
+                    gap: 16.0,
+                    padding: 16.0,
+                    children: vec![
+                        UiNode::VStack {
+                            gap: 0.0,
                             padding: 0.0,
-                            children: city_cards,
+                            children: vec![
+                                title,
+                                hero(hero_size),
+                                UiNode::Spacer,
+                                UiNode::caption(short_footnote, 11.0, true),
+                            ],
                         },
-                        UiNode::Spacer,
+                        UiNode::VStack {
+                            gap: 7.0,
+                            padding: 0.0,
+                            children: remote_cities
+                                .iter()
+                                .take(3)
+                                .map(|c| city_row(c, 17.0))
+                                .collect(),
+                        },
+                    ],
+                }
+            }
+            WidgetSize::Large4x4 => {
+                if world {
+                    // 六座城市條列排滿卡片
+                    return UiNode::VStack {
+                        gap: 17.0,
+                        padding: 16.0,
+                        children: WORLD_CITIES_SIX.iter().map(|c| city_row(c, 22.0)).collect(),
+                    };
+                }
+                let hero_size = if self.show_seconds || !hero_suffix.is_empty() {
+                    40.0
+                } else {
+                    52.0
+                };
+                let mut children = vec![hug(vec![
+                    title,
+                    hero(hero_size),
+                    UiNode::caption(long_footnote, 11.0, true),
+                ])];
+                children.extend(remote_cities.iter().take(4).map(|c| city_row(c, 22.0)));
+                UiNode::VStack {
+                    gap: 15.0,
+                    padding: 16.0,
+                    children,
+                }
+            }
+            WidgetSize::XLarge6x4 => {
+                // 焦點時間用到引擎字級上限 96；12 小時制或顯示秒數時縮小，整行不超出左欄。
+                // 96 DIP 的 Display 字型在 300 字重下筆畫過細，6x4 改用 400
+                let hero_size = if self.show_seconds {
+                    64.0
+                } else if hero_suffix.is_empty() {
+                    96.0
+                } else {
+                    80.0
+                };
+                let (date_part, weekday_part) = full_date_str
+                    .split_once(" · ")
+                    .unwrap_or((full_date_str.as_str(), ""));
+                let date_line = if weekday_part.is_empty() {
+                    date_part.to_string()
+                } else {
+                    format!("{weekday_part}  ·  {date_part}")
+                };
+                // 左欄：標題 + 主時間 + 日期／農曆，整組以上下兩個彈性間隔垂直置中於卡高
+                let mut focus = vec![
+                    UiNode::Spacer,
+                    title,
+                    hero_weighted(hero_size, 400),
+                    UiNode::Text {
+                        content: date_line,
+                        size: 15.0,
+                        weight: 500,
+                        color: SemanticColor::Primary,
+                        tabular_nums: true,
+                        ellipsis: true,
+                    },
+                ];
+                if self.show_lunar && !lunar_full_str.is_empty() {
+                    focus.push(UiNode::caption(lunar_full_str.clone(), 13.0, false));
+                }
+                focus.push(UiNode::Spacer);
+                // 右欄：世界時鐘直列（城市 + 時差在左、時間在右），列與列之間以彈性間隔等距，
+                // 首末列貼齊內距，填滿整個欄高
+                let mut world_rows = Vec::with_capacity(9);
+                for city in remote_cities.iter().take(5) {
+                    if !world_rows.is_empty() {
+                        world_rows.push(UiNode::Spacer);
+                    }
+                    world_rows.push(city_row(city, if self.use_24h { 28.0 } else { 20.0 }));
+                }
+                UiNode::HStack {
+                    gap: 28.0,
+                    padding: 16.0,
+                    children: vec![
+                        UiNode::VStack {
+                            gap: 2.0,
+                            padding: 0.0,
+                            children: focus,
+                        },
+                        UiNode::VStack {
+                            gap: 0.0,
+                            padding: 0.0,
+                            children: world_rows,
+                        },
                     ],
                 }
             }
@@ -512,7 +865,7 @@ deskkit_sdk::export_widget!(ClockWidget);
 
 #[cfg(test)]
 mod tests {
-    use deskkit_sdk::ThemeMode;
+    use deskkit_sdk::{FlatNodeKind, ThemeMode};
 
     use super::*;
 
@@ -529,9 +882,85 @@ mod tests {
 
         let ctx = FrameContext::for_size(WidgetSize::Medium4x2, ThemeMode::Dark, 1.0);
         let ui = clock.on_render(&ctx);
-        assert!(matches!(ui, UiNode::VStack { .. }));
+        assert!(matches!(ui, UiNode::HStack { .. }));
+        let flat = ui.to_flat_nodes();
+        // 標題為 13 / 600 主色，卡面不使用強調色文字；焦點時間為細字重
+        assert!(flat.iter().all(|n| !matches!(
+            &n.kind,
+            FlatNodeKind::Text { color, .. } if *color == SemanticColor::Accent
+        )));
+        assert!(flat.iter().any(|n| matches!(
+            &n.kind,
+            FlatNodeKind::Text { content, size, weight, color, .. }
+                if content == "台北"
+                    && (*size - 13.0).abs() < 0.01
+                    && *weight == 600
+                    && *color == SemanticColor::Primary
+        )));
+        assert!(flat.iter().any(|n| matches!(
+            &n.kind,
+            FlatNodeKind::Text { content, weight, .. }
+                if content == "00:00:16" && (300..=400).contains(weight)
+        )));
+        assert!(flat.iter().any(|n| matches!(
+            &n.kind,
+            FlatNodeKind::Text { content, .. } if content == "+1 小時"
+        )));
         assert!(clock.on_action("toggle_24h"));
         assert!(clock.on_action("toggle_lunar"));
+
+        // 6x4：未顯示秒數時焦點時間使用引擎字級上限 96、標準字重（300 在此字級筆畫過細）
+        let mut wide_clock = ClockWidget::default();
+        assert!(wide_clock.on_wakeup(ts_ms));
+        let wide = FrameContext::for_size(WidgetSize::XLarge6x4, ThemeMode::Dark, 1.0);
+        let wide_flat = wide_clock.on_render(&wide).to_flat_nodes();
+        assert!(wide_flat.iter().any(|n| matches!(
+            &n.kind,
+            FlatNodeKind::Text { content, size, weight, .. }
+                if content == "00:00" && (*size - 96.0).abs() < 0.01 && *weight == 400
+        )));
+        // 左右兩欄：左欄以上下兩個彈性間隔把「標題 + 主時間 + 日期」垂直置中；
+        // 右欄為四列世界時鐘，列間以彈性間隔等距排滿欄高（不再使用底部橫列）
+        assert!(matches!(wide_flat[0].kind, FlatNodeKind::HStack));
+        let columns: Vec<u32> = wide_flat
+            .iter()
+            .filter(|n| n.parent == Some(0))
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(columns.len(), 2);
+        let kinds_of = |parent: u32| -> Vec<&FlatNodeKind> {
+            wide_flat
+                .iter()
+                .filter(|n| n.parent == Some(parent))
+                .map(|n| &n.kind)
+                .collect()
+        };
+        let left = kinds_of(columns[0]);
+        assert!(matches!(
+            left.as_slice(),
+            [
+                FlatNodeKind::Spacer,
+                FlatNodeKind::Text { size, .. },
+                FlatNodeKind::Text { .. },
+                ..,
+                FlatNodeKind::Spacer,
+            ] if (*size - 13.0).abs() < 0.01
+        ));
+        let right = kinds_of(columns[1]);
+        assert_eq!(
+            right
+                .iter()
+                .filter(|k| matches!(k, FlatNodeKind::HStack))
+                .count(),
+            4
+        );
+        assert_eq!(
+            right
+                .iter()
+                .filter(|k| matches!(k, FlatNodeKind::Spacer))
+                .count(),
+            3
+        );
     }
 
     #[test]
@@ -574,5 +1003,35 @@ mod tests {
             }
         );
         assert_eq!(format_lunar_date(l2026), "丙午馬年 冬月初一");
+    }
+
+    #[test]
+    fn follows_host_timezone_instead_of_assuming_utc8() {
+        // 2026-12-10 11:56 UTC
+        let ts_ms = (20_797_u64 * 86_400 + 11 * 3_600 + 56 * 60) * 1_000;
+        let hero = |config: &str| -> Vec<String> {
+            let mut clock = ClockWidget::default();
+            assert!(clock.on_init(config).is_ok());
+            let _ = clock.on_wakeup(ts_ms);
+            let mut ctx = FrameContext::for_size(WidgetSize::Small2x2, ThemeMode::Dark, 1.0);
+            ctx.timestamp_ms = ts_ms;
+            clock
+                .on_render(&ctx)
+                .to_flat_nodes()
+                .into_iter()
+                .filter_map(|n| match n.kind {
+                    FlatNodeKind::Text { content, .. } => Some(content),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(hero("host_tz_offset_min=480").contains(&"19:56".to_string()));
+        assert!(hero("host_tz_offset_min=-300").contains(&"06:56".to_string()));
+        // 印度標準時間為 UTC+5:30；不在內建城市清單時標題顯示「本地」
+        let india = hero("host_tz_offset_min=330");
+        assert!(india.contains(&"17:26".to_string()), "{india:?}");
+        assert!(india.contains(&"本地".to_string()), "{india:?}");
+        // 不合法的偏移不採用，維持預設
+        assert!(hero("host_tz_offset_min=99999").contains(&"19:56".to_string()));
     }
 }

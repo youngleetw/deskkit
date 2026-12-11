@@ -3,11 +3,11 @@ id = "com.deskkit.device-battery"
 name = "單一設備電量"
 version = "0.1.0"
 min_host_version = "0.1.0"
-sizes = ["small_2x2"]
+sizes = ["small_2x2", "medium_4x2"]
 default_size = "small_2x2"
-description = "單格 2×2 Apple 圓環電量卡片，專注追蹤一部指定無線裝置或本機電池（可於管理中心選擇追蹤目標）"
+description = "專注追蹤一部裝置的電量"
 author = "DeskKit Official"
-accent_color = "#34C759"
+accent_color = "#30B0C7"
 
 [permissions]
 telemetry = ["power.battery", "power.wireless_devices"]
@@ -61,3 +61,18 @@ default = "15"
 min = 5
 max = 40
 step = 5
+
+[[config]]
+key = "display_style"
+label = "顯示樣式"
+description = "圓環主視覺或橫式詳情條（於 4×2 尺寸展現完整狀態與協定）"
+type = "choice"
+default = "ring"
+
+[[config.options]]
+value = "ring"
+label = "圓環儀表"
+
+[[config.options]]
+value = "horizontal_bar"
+label = "橫式詳情"

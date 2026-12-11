@@ -165,6 +165,34 @@ impl PackageRegistry {
         Self { packages }
     }
 
+    /// 探索套件，並略過使用者已移除的**內建**套件（`removed_bundled`）。
+    ///
+    /// 內建套件的檔案隨主程式發行，無法也不應從安裝目錄刪除；「移除」改以隱藏清單實作。
+    /// 過濾在挑選版本之前進行：同一 ID 若另有使用者自行安裝的套件，仍會正常出現。
+    #[must_use]
+    pub fn discover_excluding_bundled(
+        search_dirs: &[(PathBuf, PackageSource)],
+        removed_bundled: &[String],
+    ) -> Self {
+        let mut registry = Self::discover(search_dirs);
+        if removed_bundled.is_empty() {
+            return registry;
+        }
+        registry.packages.retain(|id, pkg| {
+            pkg.source != PackageSource::Bundled || !removed_bundled.iter().any(|r| r == id)
+        });
+        // 被隱藏的內建套件若有較舊的使用者安裝版本，改用該版本
+        let user_dirs: Vec<(PathBuf, PackageSource)> = search_dirs
+            .iter()
+            .filter(|(_, source)| *source == PackageSource::UserInstalled)
+            .cloned()
+            .collect();
+        for (id, pkg) in Self::discover(&user_dirs).packages {
+            registry.packages.entry(id).or_insert(pkg);
+        }
+        registry
+    }
+
     /// 依套件 ID 查詢已安裝套件。
     #[must_use]
     pub fn get(&self, widget_id: &str) -> Option<&InstalledWidgetPackage> {
@@ -487,6 +515,45 @@ default = "true"
         assert_eq!(pkg.version(), &Version::new(0, 2, 0));
         assert_eq!(pkg.source, PackageSource::UserInstalled);
         assert_eq!(pkg.manifest.config.len(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn removed_bundled_packages_are_hidden_but_user_installs_survive() {
+        let root = std::env::temp_dir().join("deskkit_pkg_removed_bundled_test");
+        let _ = fs::remove_dir_all(&root);
+        let bundled = root.join("bundled");
+        let user = root.join("user");
+        write_sample_package(&bundled.join("com.deskkit.a"), "com.deskkit.a", "0.3.0");
+        write_sample_package(&bundled.join("com.deskkit.b"), "com.deskkit.b", "0.1.0");
+        // 同一 ID 另有較舊的使用者安裝版本
+        write_sample_package(&user.join("com.deskkit.a"), "com.deskkit.a", "0.2.0");
+        write_sample_package(&user.join("com.example.c"), "com.example.c", "1.0.0");
+        let dirs = [
+            (user, PackageSource::UserInstalled),
+            (bundled, PackageSource::Bundled),
+        ];
+
+        let all = PackageRegistry::discover_excluding_bundled(&dirs, &[]);
+        assert_eq!(all.len(), 3);
+        assert_eq!(
+            all.get("com.deskkit.a").map(|p| p.source),
+            Some(PackageSource::Bundled)
+        );
+
+        let removed = vec!["com.deskkit.a".to_string(), "com.deskkit.b".to_string()];
+        let reg = PackageRegistry::discover_excluding_bundled(&dirs, &removed);
+        // 內建 b 被隱藏；a 的內建版被隱藏後改用使用者安裝的 0.2.0；第三方 c 不受影響
+        assert!(reg.get("com.deskkit.b").is_none());
+        let a = reg.get("com.deskkit.a").expect("user copy of a");
+        assert_eq!(a.source, PackageSource::UserInstalled);
+        assert_eq!(a.version(), &Version::new(0, 2, 0));
+        assert!(reg.get("com.example.c").is_some());
+        // 清單寫了第三方 ID 也不會隱藏使用者安裝的套件
+        let reg =
+            PackageRegistry::discover_excluding_bundled(&dirs, &["com.example.c".to_string()]);
+        assert!(reg.get("com.example.c").is_some());
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -2,8 +2,8 @@
 
 > 專案路線：**路線 A（Rust + Direct2D/`IDCompositionSurface` + 自模糊桌布 + WASM Component Model AOT `.cwasm` 雙軌 SDK）**  
 > 目標平台：**Windows 11 22H2+**（已放棄 Windows 10）  
-> 最後更新：2026-12-09（完成 macOS Sonoma/Sequoia 毛玻璃動畫管理中心、Apple HIG 字型/曲線/微光與彈簧微動畫渲染升級、`BW-04b` 無線週邊電量監控與 `P1-07` 健康監控/當機診斷）  
-> 總體狀態：**Stage 0.0 完成；Phase 0 完成 95%（`Win+D` 實機通過）；Phase 1 進度約 82%（已完成 macOS 風格毛玻璃動畫管理中心、多螢幕 Per-Monitor DPI 自適應、全部 8 個官方 WASM AOT 小工具含 `BW-04b` 無線週邊電量監控、`P1-07` 自我健康與 Minidump 診斷、Apple HIG 視覺與按需彈簧微動畫）**
+> 最後更新：2026-12-11（官方套件現為 21 個；小工具插件化、管理中心改版、文件與發佈流程、後續計畫見文末三則 2026-12-11 更新）。前次 2026-12-09（修復管理中心顯示期間桌面小工具自動歸位與落點預覽失效之阻塞迴圈 Bug；新增官方「天氣預報 (`BW-07`)」與「媒體正在播放 (`BW-06`, Win11 SMTC)」兩款 WASM AOT 套件，共計 13 個官方套件；全面擴充舊有 10 款小工具的 `2×2`/`4×2`/`4×4`/`6×4` 尺寸與多元顯示風格／圖表組合；並完成 13 套件全量實機效能壓測與 150% DPI 視覺驗收）  
+> 總體狀態：**Stage 0.0 完成；Phase 0 完成 95%（`Win+D` 實機通過，待實機確認框選桌面圖標）；Phase 1 進度約 93%（核心架構、非阻塞管理中心、拖移落點預覽、懸停微互動、UIA 無障礙、系統事件自癒、沙盒隔離與 13 個獨立 WASM AOT 套件皆已實機基準通過）；Phase 2 提前推進至 68%（`IFolderView` 合法圖標避讓、Sonoma 前景自動淡化、`Ctrl+Alt+P` 快速偷看、EDID 拓撲、省電降頻、以及 `BW-06` SMTC 媒體與 `BW-07` 天氣預報均已落地）**
 
 ---
 
@@ -11,10 +11,10 @@
 
 | 階段 | 目標摘要 | 預估週期 | 狀態 | 實際完成度 |
 | :--- | :--- | :---: | :---: | :---: |
-| **Stage 0.0：專案治理與環境** | Workspace、守則 v2、確認表 v2、本機 Rust/MSVC 工具鏈與 GitHub 同步 | 1 天 | 完成 | 100% |
+| **Stage 0.0：專案治理與環境** | Workspace、守則 v2、架構藍圖、本機 Rust/MSVC 工具鏈、GitHub Actions CI 與 `cargo-deny` | 1 天 | 完成 | 100% |
 | **Phase 0：高風險技術驗證 PoC** | 修正基礎缺陷 → 實機視窗與點擊透傳 → 毛玻璃定案 → 執行緒/遙測實測 → 真 WASM Component AOT 閉環 → 效能基線 | 2–3 週 | 進行中（`Win+D` 已實機驗證通過，待確認框選圖標） | **95%** |
-| **Phase 1：MVP 核心引擎版** | MSIX/Sparse 身分、佈局持久化（EDID+DIP）、系統匣與 macOS 毛玻璃管理中心、自由拖移磁吸、8 個官方 WASM 小工具（含無線週邊電量）、健康監控與當機轉儲 | 5–7 週 | 進行中（核心互動、macOS 管理中心、8 個小工具含無線週邊電量與健康診斷已落地） | **82%** |
-| **Phase 2：成熟產品打磨 v1.0** | `IFolderView` 圖標避讓、UIA 螢幕閱讀器、Sonoma 淡出/單色化、P1 媒體/天氣小工具、數位簽章、增量更新 | 5–6 週 | 進行中（Apple HIG 視覺/動畫、多螢幕 DPI 與 `BW-04b` 無線電量已提前落地） | **30%** |
+| **Phase 1：MVP 核心引擎版** | MSIX/Sparse 身分、佈局持久化（EDID+DIP+Schema 遷移）、系統匣與 macOS 毛玻璃管理中心、自由拖移磁吸、11 個獨立 WASM 套件、UIA 無障礙、權限確認、沙盒隔離與健康診斷 | 5–7 週 | 進行中（核心架構與自癒機制已完成；待補 MSIX 套件身分與 Smart Stack 互動） | **90%** |
+| **Phase 2：成熟產品打磨 v1.0** | `IFolderView` 合法圖標避讓、UIA 螢幕閱讀器驗證、Sonoma 淡出/單色化、P1 媒體/天氣小工具、數位簽章、增量更新 | 5–6 週 | 進行中（`IFolderView` 合法避讓、EDID 拓撲、省電自適應、Apple HIG 視覺/動畫、`BW-04b` 無線電量、`BW-06` SMTC 媒體與 `BW-07` 天氣預報已提前落地） | **68%** |
 | **Phase 3：開放 SDK 生態 v1.5–v2.0** | `wgt dev` 多尺寸預覽與快照測試、多語言 WASM 範本、`VectorCanvas`、套件市集與權限確認、選配硬體溫度服務 | 持續演進 | 未開始 | 0% |
 
 ---
@@ -22,12 +22,12 @@
 ## Stage 0.0：專案治理與環境建置（已完成）
 
 - [x] `S0-01` 建立 `D:\Github\deskkit` Rust Cargo Workspace 與多 crate 邊界
-- [x] `S0-02` 撰寫並依審核報告升級開發技術守則 v2.0（[ENGINEERING_STANDARDS.md](./ENGINEERING_STANDARDS.md)）
+- [x] `S0-02` 撰寫並依審核報告升級開發技術守則 v2.0（[ENGINEERING_STANDARDS.md](./ENGINEERING_STANDARDS.md)）與基礎架構藍圖（[ARCHITECTURE.md](./ARCHITECTURE.md)）
 - [x] `S0-03` 撰寫並升級通用開發準則 v2.0（[GENERAL_GUIDELINES.md](./GENERAL_GUIDELINES.md) 與 `AGENTS.md`）
 - [x] `S0-04` 建立並依審核報告修訂開發內容確認表（[SCOPE_CHECKLIST.md](./SCOPE_CHECKLIST.md)）
 - [x] `S0-05` 建立並依審核報告修訂基礎小工具確認表（[BASE_WIDGETS_CHECKLIST.md](./BASE_WIDGETS_CHECKLIST.md)）
 - [x] `S0-06` 建立 GitHub 私人儲存庫並完成本機 Rust `1.100.1` + MSVC + `check-all.ps1` 四關零警告驗證
-- [ ] `S0-07` 建立 GitHub Actions（`windows-latest`）CI 工作流（含 `check-all.ps1`、`--dry-run` 冒煙測試、`wasm32-wasip2` 驗證、`cargo-deny`）
+- [x] `S0-07` 建立 GitHub Actions（`windows-latest`）CI 工作流（`.github/workflows/ci.yml`，含 `check-all.ps1`、11 個官方套件 `wasm32-wasip2` AOT 建置、`--dry-run` 冒煙測試、`cargo-deny` 與 `dependabot.yml`）
 
 ---
 
@@ -75,41 +75,85 @@ flowchart LR
 ## Phase 1：MVP 核心引擎版（5–7 週）
 
 - [ ] `P1-01` **Package Identity 與佈局持久化定型**：
-  - [x] 佈局檔案以「螢幕拓撲指紋 + DIP 網格座標」原子化寫入（`.tmp` 校驗 + 輪替保留 3 份 `.bak.1..3` 備份 + 損毀自動復原）於 `%LOCALAPPDATA%\DeskKit\layout.json`
+  - [x] 佈局檔案以「螢幕 EDID 硬體拓撲指紋 + DIP 網格座標」原子化寫入（Schema v2 自動遷移 v1、`.tmp` 校驗 + 輪替保留 3 份 `.bak.1..3` 備份 + 損毀自動復原）於 `%LOCALAPPDATA%\DeskKit\layout.json`
   - [ ] MSIX / Sparse Package 身分（待簽章與打包階段導入）
 - [ ] `P1-02` **自由拖移、網格磁吸與鎖定模式**：
-  - [x] 編輯模式下左鍵平滑零重繪拖移（`> 6px` 區分點擊與拖移）、放開自動網格磁吸與防重疊、重新壓底並原子化存檔，支援鎖定/解鎖防誤拖
-  - [ ] 落點預覽框與小工具堆疊（Smart Stack，同格滾輪切換）
-- [ ] `P1-03` **系統匣圖示、全域快捷鍵與非常駐「DeskKit 管理中心」**：
-  - [x] `Shell_NotifyIconW` 系統匣圖示（左鍵直接開啟管理中心、右鍵快捷選單）、`Ctrl+Alt+H` 全域「暫時隱藏所有小工具」快捷鍵、`WM_DISPLAYCHANGE` 多螢幕/解析度自動適配、`TaskbarCreated` (`explorer.exe` 重啟) 自動重新掛載
-  - [x] **非常駐 macOS 風格毛玻璃動畫「DeskKit 管理中心」**（Direct2D + `IDCompositionSurface` + Win11 DWM Acrylic 毛玻璃與圓角陰影、紅黃綠視窗燈號、側邊欄滑動膠囊、macOS 綠色撥動開關、滑動式 Segmented Control、分頁淡入切換、關閉即銷毀零常駐記憶體）：集中管理主題、多螢幕拓撲重排、鎖定/隱藏、8 個小工具開關、細項偏好、待辦中文 IME 新增、快捷動作、引擎健康監控與無線週邊電量總覽
-  - [ ] 宣告式第三方 `config-schema` 自動表單生成
-- [ ] `P1-04` 首次啟動引導與第三方小工具「權限安裝確認對話框」
-- [ ] `P1-05` 正式實作首批 P0 小工具與對照 MiniDock 核心模組（全走 WASM Component AOT，8 個皆 `82–112 KiB`）：
-  - [x] `BW-01` 系統使用量（CPU/RAM/頻率/60s Sparkline；GPU PDH+DXGI 待補）
+  - [x] 編輯模式下左鍵平滑零重繪拖移（`> 5px` 區分點擊與拖移）、**即時 Apple 風格半透明圓角落點預覽框（`DropPreviewWindow`）**、放開自動網格磁吸與防重疊、臨界阻尼彈簧滑移歸位、定位後自動刷新自模糊桌布裁切並原子化存檔，支援按鈕懸停微回饋與鎖定/解鎖防誤拖
+  - [ ] 小工具堆疊（Smart Stack 完整互動；資料結構 `SmartStackGroup`、`WM_MOUSEWHEEL` 滾輪訊號與右側 Apple 垂直頁碼點渲染已預先落地）
+- [x] `P1-03` **系統匣圖示、全域快捷鍵、系統事件自癒與非常駐「DeskKit 管理中心」**：
+  - [x] `Shell_NotifyIconW` 系統匣圖示（左鍵直接開啟管理中心、右鍵快捷選單）、`Ctrl+Alt+H` 全域「暫時隱藏所有小工具」快捷鍵、`WM_DISPLAYCHANGE` 多螢幕/解析度自動適配、`TaskbarCreated` (`explorer.exe` 重啟) 自動重新掛載、`WM_SETTINGCHANGE`（桌布熱更新/高對比切換）、`WM_WTSSESSION_CHANGE`（鎖屏 0% 休眠）、`WM_POWERBROADCAST`（喚醒重建遙測控制代碼 + 省電降頻）、`WM_DEVICECHANGE`（無線週邊熱插拔刷新）
+  - [x] **非常駐 macOS 風格毛玻璃動畫「DeskKit 管理中心」**（Direct2D + `IDCompositionSurface` + Win11 DWM Acrylic 毛玻璃與圓角陰影、紅黃綠視窗燈號、側邊欄滑動膠囊、macOS 綠色撥動開關、滑動式 Segmented Control、分頁淡入切換、關閉即銷毀零常駐記憶體）：已升級為非阻塞 `PeekMessageW` + `ManagerHostEvent::DesktopTick` 訊息迴圈，管理中心開啟期間桌面小工具之拖移落點預覽、彈簧自動歸位、遙測同步與點擊互動均 100% 即時運作
+- [x] `P1-04` 首次啟動引導（`onboarding_completed` 自動初始化佈局與提示）與第三方小工具「權限安裝確認對話框」（`show_permission_consent_dialog`，預設焦點「否」需使用者明確同意）
+- [ ] `P1-05` 正式實作首批 P0 小工具與擴充獨立套件（全走 WASM Component AOT，現有 21 個獨立套件，零主程式硬編碼相依）：
+  - [x] `BW-01` 系統使用量（CPU/RAM/頻率/60s Sparkline + PDH GPU Engine 與 DXGI VRAM）
   - [x] `BW-02` 網路狀態（LUID 逐介面網速/雙線 Sparkline/單位與隱私切換/**一鍵剪貼簿複製 IP**；Win11 24H2 Wi-Fi 定位權限引導待補）
   - [x] `BW-03` 磁碟儲存空間（`GetLogicalDrives` + `GetDiskFreeSpaceExW` 30s 獨立間隔、`disk.space` 權限遮罩、低空間語意警示與總容量摘要；PDH 磁碟讀寫 I/O 待補）
-  - [x] `BW-04a` / `BW-04b` 本機電池健康狀態與無線週邊裝置電量監控（本機電量/充電/省電/剩餘時間/`IOCTL_BATTERY_QUERY_INFORMATION` 設計與滿電容量/健康度/循環次數 + 免廠商套件純 Rust 採集 Bluetooth `DEVPKEY_Bluetooth_Battery`、Xbox `XInput`、標準 HID / Logitech `HID++ 2.0` 協定解析，60 秒低頻快取、`<= 15%` 紅警與充電 `⚡` 標示）
+  - [x] `BW-04a` / `BW-04b` 本機電池健康狀態與無線週邊裝置電量監控（本機電量/充電/省電/剩餘時間/`IOCTL_BATTERY_QUERY_INFORMATION` 設計與滿電容量/健康度/循環次數 + 獨立 `widget-device-battery` 套件與免廠商套件純 Rust 採集 Bluetooth `DEVPKEY_Bluetooth_Battery`、Xbox `XInput`、標準 HID / Logitech `HID++ 2.0` 協定解析，60 秒低頻快取 + 熱插拔刷新、`<= 15%` 紅警與充電 `⚡` 標示）
   - [x] `BW-05` 時鐘 / 世界時鐘（對照 MiniDock 新增秒數顯示切換、2000–2100 精準農曆與天干地支/生肖紀年）
   - [x] `BW-08` 快速便條 / 待辦清單（對照 MiniDock 速記與待辦：桌面直接點擊打勾、非常駐 Win32 `EDIT` 中文輸入框新增、清除已完成並原子持久化）
   - [x] `BW-09` 專注番茄鐘 / 倒數計時器（對照 MiniDock 專注與計時工具：25m 專注 / 5m 短休 / 15m 長休、開始/暫停/重置、完成次數統計，暫停時 0% 重繪）
-  - [x] `BW-13`/`BW-14` 音量控制與系統快速動作中心（對照 MiniDock 控制中心與電源選單：快取 Core Audio 主音量與靜音控制、開機運行時間、一鍵鎖定螢幕與開啟工作管理員）
+  - [x] `BW-11` / `BW-13` / `BW-14` / AI 用量監控：日曆（`widget-calendar`）、多裝置 Core Audio 混音與系統快速動作中心（`widget-quick-actions`）、AI 用量監控（`widget-ai-usage`；2026-12-11 起改為一律登入後顯示官方用量，真實帳號尚未實機驗證，見 `BASE_WIDGETS_CHECKLIST.md`）
   - **Phase 1 實機基準複測（2026-12-09，純零 JIT WASM AOT）**：8 小工具實機冷啟動優化由 `235.99 ms` → **`113.74 ms`**（-51.8%）；1 小工具 Private Bytes **`10.24 MiB`**、CPU **`0.156%`**、Handles `257 -> 257` / GDI `0 -> 0`；10 小工具冷啟動 **`98.88–114.39 ms`**、Private Bytes **`25.54 MiB`**（SLA `< 38 MiB`）、WASM `on-render` **`22–28 μs` (p50)**、GDI `0 -> 0` / USER `14 -> 14` 零洩漏
-- [ ] `P1-06` 補齊 UI Automation Provider 基礎骨架（`WM_GETOBJECT` → `IRawElementProviderSimple`）與 `ThemeMode::HighContrast`
-- [ ] `P1-07` 本機 `MiniDumpWriteDump` 當機轉儲與 Handle/GDI/USER 自我監控（已落地 `health_monitor.rs`：`sample_process_health`、`evaluate_process_health`、`install_crash_diagnostics_hook` 自動寫入結構化當機日誌與動態載入 `dbghelp.dll` Minidump，並於管理中心即時顯示；待補第三方資料夾/KV 配額隔離）
+- [x] `P1-06` 補齊 UI Automation Provider 基礎骨架（`uia.rs`：`WM_GETOBJECT` → `IRawElementProviderSimple`，自動匯總 `FlatUiNode::accessible_label`）與 `ThemeMode::HighContrast` 系統自動偵測（`SPI_GETHIGHCONTRAST` + `WM_SETTINGCHANGE`）
+- [x] `P1-07` 本機 `MiniDumpWriteDump` 當機轉儲、Handle/GDI/USER 自我監控與第三方沙盒隔離配額（`health_monitor.rs` + `isolation.rs`：每小工具持久化原子 KV 64 KiB 配額、隔離資料目錄 4 MiB 防穿越配額、HTTP 網域白名單 + 防 SSRF + 滑動視窗流量限額與熔斷隔離錯誤卡片手動重試）
 
 ---
 
 ## Phase 2：成熟產品打磨與正式版 v1.0（5–6 週）
 
-- [ ] `P2-01` `IFolderView` 合法桌面圖標位置感知與自動避讓放置
-- [ ] `P2-02` 多螢幕拓撲深度強化（Phase 1 已落地 `EnumDisplayMonitors` + `GetDpiForMonitor` + `WM_DISPLAYCHANGE` 跨螢幕拖移 DPI 自適應與緊湊解析度自適應網格；待補虛擬桌面支援與「快速偷看 Peek」快捷鍵）
-- [ ] `P2-03` macOS 級視覺打磨：Tinted 桌布取色主題、彈簧物理動畫、選配「前景視窗開啟時淡出/單色化（macOS Sonoma 行為）」
+- [x] `P2-01` `IFolderView` 合法桌面圖標位置感知與自動避讓放置（已全面重構 `desktop_icons.rs` 為 100% 公開 Shell COM `IShellWindows` → `SWC_DESKTOP` → `IFolderView::GetItemPosition`，零跨行程記憶體操作）
+- [ ] `P2-02` 多螢幕拓撲深度強化（已落地 `EnumDisplayMonitors` + `GetDpiForMonitor` + 硬體 EDID 指紋 + `WM_DISPLAYCHANGE` 跨螢幕拖移 DPI 自適應與 **`Ctrl+Alt+P` 快速偷看 Peek 置頂快捷鍵**；待補 `IVirtualDesktopManager` 虛擬桌面釘選）
+- [x] `P2-03` macOS 級視覺打磨：Tinted 桌布取色主題、臨界阻尼彈簧物理動畫、選配「**前景視窗開啟時自動淡化／單色化，回到桌面恢復（macOS Sonoma 行為）**」、0% 儀表圓環零殘點與管理中心雙半透明覆蓋捲軸
 - [ ] `P2-04` 實作 P1 基礎小工具：
   - **無線週邊裝置電量監控（`BW-04b`，參考 [krisgfx9/Wireless-Device-Battery-Monitor](https://github.com/krisgfx9/Wireless-Device-Battery-Monitor)）**：純 Rust 免廠商套件支援 Logitech HID++ 1.0/2.0、Razer/SteelSeries/Corsair/HyperX/DualSense HID Feature Reports、Xbox XInput、BLE GATT 與 BLE 廣播耳機電量（60s 低頻輪詢 + 喚醒/插拔即時刷新、`<= 15%` 低電量紅警與充電圖示，不支援裝置誠實標示）
-  - 媒體正在播放（SMTC）、天氣（白名單 HTTP 代理）、App/捷徑啟動器（註：快速便條/待辦與番茄鐘已提前於 Phase 1 落地）
+  - [x] **媒體正在播放（`BW-06`，`com.deskkit.media-player`）**：透過 Win11 原生 WinRT SMTC（`GlobalSystemMediaTransportControlsSessionManager`）讀取 Spotify / Apple Music / Chrome / Edge 等播放曲目、創作者、專輯與進度軸，支援上一首 / 播放暫停 / 下一首控制與 4 種尺寸（`2×2`/`4×2`/`4×4`/`6×4`）× 3 種風格（經典／極簡／錄音室混音）
+  - [x] **天氣預報（`BW-07`，`com.deskkit.weather`）**：透過背景原生 WinHTTP 同步 Open-Meteo 公開即時氣溫與 5 日預報（零 UI 阻塞、無網路時離線降級預覽），支援自訂中英文城市、攝氏／華氏與 4 種尺寸 × 3 種資訊密度風格
+  - [ ] App / 捷徑啟動器（待補）
+  - [ ] **2026-12-10 小工具擴充（已實作、單元測試與離屏預覽通過；未實機常駐驗證，故不打勾）**：
+    - 新增 3 個官方套件（共 21 個）：記憶體（`BW-23`）、倒數日（`BW-24`）、時間進度（`BW-25`）
+    - `BW-18`～`BW-21` 新增 `display_style` 顯示風格（走勢／圓環／核心格線／比例橫條），預設值維持原版面
+    - 宿主提供本機時區（`[refresh] local_time = true` → `host_tz_offset_min`）；時鐘不再固定假設 UTC+8
+    - 渲染效能：儀表彈簧動畫期間排版快取命中（不重跑 Taffy 與 DirectWrite 量測）、動畫器逐幀零節點複製、定點喚醒（`host_request_wakeup`：倒數日與時間進度每分鐘才跨越一次 WASM 邊界；主迴圈只在一秒內有預約時才對齊整秒）
+    - 獨立評審後修正：UTC+12 以上時區日期誤判、倒數日「天時分」數字矛盾、1970 年前日期與無效日期處理、記憶體走勢改為 30 分鐘自動刻度、逐核心風格多核心溢出、儀表比例非有限值導致動畫不收斂、日光節約切換後 1 秒內更新
+    - **量測現況（不作為基線）**：`--benchmark --widgets 10 --seconds 15` 於 4 核心無實體 GPU 的 VM、純 AOT 建置跑兩次：待機 CPU 0.21%／0.26%，冷啟動 223／289 ms（超出 200 ms SLA），Private Bytes 38.7／39.5 MiB（略超 38 MiB SLA）。量測時機器上另有工作在跑，且沒有改動前的對照組，**無法判定冷啟動與記憶體超標是否為本批次造成**。`--benchmark` 走獨立的迴圈，量不到主迴圈的喚醒排程，定點喚醒的實際效益未量測。本表先前的實機基線數字未更新
+  - **13 套件實機效能基線（2026-12-09，純零 JIT WASM AOT）**：冷啟動 **`165.92 ms`**（SLA `< 200 ms`）、Private Bytes **`39.61 MiB`（13 套件，平均 3.05 MiB/個）**、待機 CPU **`0.049%`**（SLA `< 0.3%`）、WASM `on-render` **`43 μs` (p50) / `79 μs` (p95)**、Handles `338 -> 338` / GDI `0 -> 0` / USER `18 -> 18` 零洩漏
 - [ ] `P2-05` 完整多語系（繁中/英/簡中/日）、完整螢幕閱讀器（Narrator/NVDA）UIA 驗證、7×24 小時耐久壓測
 - [ ] `P2-06` 正式打包（MSIX Microsoft Store + 官網獨立安裝包與增量自動更新）與 Azure Trusted Signing 數位簽章
+
+### 2026-12-11 更新：小工具插件化、互不重疊、多解析度適配、AI 用量改版
+
+- **插件化（可自由增刪、可由第三方開發）**
+  - 啟用清單改為明確清單（`layout.json` schema v3）：空清單就是不顯示任何小工具，不再「空清單 = 全部啟用」。首次啟動只擺上時鐘、系統使用量、天氣，其餘由使用者在管理中心啟用。v2 佈局檔若啟用清單為空會重新進入首次啟動。
+  - 內建小工具也能移除（記入 `removed_bundled` 隱藏清單，可在「套件與診斷」頁還原）；使用者安裝的套件移除時刪除其套件目錄。安裝第三方套件後立即啟用。
+  - `wgt new` 產生可在任意目錄獨立建置的專案（`--sdk` / `DESKKIT_SDK_DIR`）；新增 `wgt build [--install]` 一步完成編譯、AOT 與打包。開發者文件：`docs/WIDGET_DEVELOPMENT.md`。
+  - 已驗證：在原始碼目錄外以 `wgt new` + `wgt build` 建立第三方小工具，並以 `deskkit-app --packages-dir <dist> --dry-run` 與 `--audit-layout` 於沙盒載入、排版通過。**未驗證**：經管理中心 UI 實際安裝／移除／還原的操作流程（僅編譯與單元測試）。`P3-01`（`dev` 即時預覽、簽章、Golden Image）與 `P3-02` 仍未完成。
+- **小工具彼此、與桌面圖示互不重疊**
+  - 根因：找不到空位時舊程式會退回一個重疊的位置（含圖示所在的左上角）；加上「空清單 = 全部啟用」，1470×875 的桌面被 13–21 個小工具塞滿。
+  - 現在所有放置路徑（啟動、啟用、改尺寸、拖移放開、重設佈局、螢幕變更、圖示移動）共用同一個嚴格放置函式：只回傳完全位於工作區內、且不與任何小工具或圖示格重疊的位置；找不到就**不顯示**該小工具，管理中心標示原因，每 5 秒重試。拖移放開處沒有空位時回到原位。
+  - 桌面圖示的佔用範圍改為整個圖示格（圖示＋文字標籤，由 `IFolderView` 的格距與圖示大小換算），不再只算圖示圖像。
+  - 已驗證：15 種解析度 × 11 種縮放比的單元測試矩陣（放滿桌面後兩兩不相交、不碰圖示、不出界）、多螢幕溢位與放滿後拒絕的測試。實機啟動（1470×875 @ 100%、6 個桌面圖示、以隔離的資料目錄載入原本存有 12 個小工具的佈局）：11 個依存檔位置顯示，實際視窗矩形兩兩不相交、不碰圖示格、不出界；放不下的 4×4 天氣未顯示並每 5 秒重試。**未驗證**：實機拖移、圖示移動後的避讓與多螢幕熱插拔。
+- **多解析度／縮放比適配**
+  - 修正：小螢幕（邏輯解析度低於 1024×720）會縮小網格，但視窗內容仍以原始 DPI 繪製，內容被裁切。現在卡片以「有效縮放比」（量化到 1/8）同時決定視窗像素與繪製 DPI。
+  - 新增 `deskkit-app --audit-layout [目錄]`：回報每個螢幕的有效縮放比與可用格數，並以實際 DirectWrite 量測稽核全部套件 × 尺寸 × 樣式。結果（2026-12-11，示意資料，205 個版面）：跑版 0 處、內容偏緊 0 處、省略號截斷 3 處（電池 2×2 的長裝置名稱）。過程中修正：倒數日 4×2「精確」樣式最後一行超出卡片；31 處文字列被壓縮 1–2 DIP 的版面——根因在排版引擎（直欄中的文字可被壓縮行高，而同欄的圓環、走勢圖沒有先讓出高度），已改為直欄文字不壓縮；其後稽核新增「內容吃進卡片內距」檢查，再找到並調整 8 個內容真的過高的版面（處理序排行長條、磁碟活動、處理器核心、網路狀態精簡、股票 4×4、倒數日精確）。
+  - 版面以 DIP 計算、與解析度無關，因此內容稽核只需做一次；各縮放比（100%–300%）另輸出 PNG 抽樣目視。**未驗證**：未實際切換這台電腦的解析度或縮放比，也沒有在第二台螢幕上實機觀察；實機僅有 1470×875 @ 100% 一種環境。
+- **管理中心圓角外的方形底色**：原因是視窗使用 DWM 系統背景材質（鋪滿整個矩形視窗）並依賴 DWM 系統圓角（半徑固定 8 DIP，遠端桌面下甚至不套用），而內容自繪 16 DIP 圓角，兩者之間露出一圈方形底色。已改為關閉系統材質與系統圓角、圓角外保持透明、底色改為不透明。以 `--open-manager` 實機開啟並放大截圖四角確認（遠端桌面工作階段、深色主題）。取捨：管理中心不再有毛玻璃，也沒有系統陰影（陰影已於下一節以獨立陰影視窗補回）。**未驗證**：非遠端桌面的本機顯示、淺色主題。
+- **AI 用量**：移除手動輸入與本機檔同步，一律登入後顯示官方已用量、剩餘量與重置時間（詳見 `BASE_WIDGETS_CHECKLIST.md`）。
+
+### 2026-12-11 更新（二）：管理中心改以 `Windows.UI.Composition` 承載，版面依 macOS「系統設定」重做
+
+- **承載層**（`crates/deskkit-render/src/composition_host.rs`，僅用於非常駐的管理中心；常駐桌面小工具仍是 `IDCompositionSurface`）：
+  - 內容仍以 Direct2D 繪製，目標改為 `CompositionDrawingSurface`；16 DIP 圓角由合成器的幾何裁切處理，圓角外完全透明。
+  - 陰影是另一個滑鼠完全穿透、不搶焦點的視窗（卡片視窗的擁有者，永遠緊貼其下），卡片範圍內挖空；視窗外的點擊會落到後方程式。前一版「沒有陰影」的取捨已解除。
+  - 進場（96% → 100% 縮放加淡入，280 ms）與退場（140 ms）由合成器執行緒推進，不逐幀重繪內容。
+  - 合成器建立失敗時退回原本的 `DirectComposition` 表面（無陰影）。
+- **版面**：移除底部列、「關閉」按鈕與側邊欄品牌區（以左上角紅色按鈕或 Esc 關閉）；頁面標題與視窗按鈕同一水平線；群組標題移到卡片外；列內標題靠左、控制項靠右；字重只在頁面標題與群組標題用粗體；按鈕、分段控制、開關、數字增減器全部縮為 macOS 設定頁的尺寸；側邊欄所有列同高（28 DIP），顯示中的小工具以列尾綠點標示，不再用褪色表示停用；「套件與診斷」的已安裝清單改為點擊進入該小工具設定頁（啟用開關只留在各小工具頁）；捲軸只在捲動時出現。
+- **連帶調整**：AI 用量、時鐘的部分設定說明文字精簡；六個小工具的 `accent_color` 改色以避免側邊欄相鄰圖示撞色（只影響管理中心圖示）。數字設定的標籤若以括號結尾（如「更新間隔（分鐘）」），管理中心會把括號內文字當作單位顯示在數值後。
+- **獨立評審**：每一輪都交給不知道前一輪結論的獨立評審，只看實機截圖、依 Apple 設計語言評分，共 6 輪。分數由深色 5.5／淺色 4 升到深色 8.5／淺色 8；最後三輪的結論都是「一眼看不出不是 Apple 設計」，淺色主題細看仍看得出來。評審指出再往上的主要障礙是字型：系統繁中字型只有 Regular 與 Bold，沒有 Semibold。
+- **已實測**（遠端桌面工作階段、1470×875 @ 100%、深色與淺色主題，以 `--open-manager` 開啟並截圖）：圓角外透明、各分頁版面、分頁切換、主題切換、紅色按鈕關閉後宿主繼續執行。
+- **未驗證**：
+  - 側邊欄材質（視窗後方內容的模糊）：此工作階段取樣到的後方內容是純黑，無法確認實機上是否有模糊效果。因此淺色主題的側邊欄固定不透明，深色主題為 80% 不透明；實機若同樣是純黑，深色側邊欄只會略暗，不影響閱讀。
+  - 拖移標題列移動視窗（陰影視窗同步移動）、高 DPI 與多螢幕下的陰影位置、非遠端桌面的本機顯示、進出場動畫的實際觀感（截圖無法呈現）。
+  - 經管理中心 UI 安裝／移除／還原套件的流程（與前一節相同，仍未實測）。
 
 ---
 
@@ -120,3 +164,101 @@ flowchart LR
 - [ ] `P3-03` `VectorCanvas` 向量繪圖逃生艙 API（支援指針時鐘、自訂儀表、音訊頻譜）
 - [ ] `P3-04` 社群小工具市集、套件 Ed25519 數位簽章驗簽、佈局匯出/匯入（`.widgetlayout`）與多情境模式
 - [ ] `P3-05` 延伸小工具（日曆、照片相框、音訊切換、系統快速動作、GitHub/RSS 範例、選配簽章硬體溫度/風扇服務）
+
+---
+
+## 2026-12-11 更新（三）：文件、發佈流程與後續計畫
+
+### 本次完成
+
+- **文件**：重寫 `README.md`（安裝、使用、建置、專案結構）；新增 `docs/SDK_GUIDE.md`（SDK、Manifest、`wgt` 參考）；
+  `docs/WIDGET_DEVELOPMENT.md` 增加開發守則與發佈前檢查清單；新增 `docs/RELEASING.md`、`CHANGELOG.md`、`LICENSE-MIT`、`LICENSE-APACHE`。
+  文件已依程式現況修正：第三方小工具目前**不能連網**（`http-fetch` 一律回傳錯誤）、`.cwasm` 載入時沒有簽章驗證。
+- **發佈流程**：`scripts/package-release.ps1`（打包 zip 與 SHA-256）、`scripts/install.ps1`（下載、校驗、安裝、更新、選配登入自動啟動）、
+  `scripts/uninstall.ps1`、`.github/workflows/release.yml`（推送 `v*` 標籤自動發佈）。
+- **`.cwasm` 可攜性**：預編譯改為固定指令集基準（SSE4.2 / POPCNT），不再採用建置機器偵測到的 CPU 擴充指令集。
+  否則在 CI 或開發機上打包的小工具拿到較舊的 CPU 上可能載入失敗。
+- **驗證狀態**：見本節末「發佈流程驗證紀錄」。
+
+### 獨立審查提出的改進項目（2026-12-11）
+
+由一位未參與開發的獨立審查者唯讀檢視文件與程式碼後提出（未建置、未執行）。
+標記：［證］= 審查者讀程式碼或文件確認；［推］= 推論，尚待確認。工作量 S / M / L。全部尚未開始，故不打勾。
+
+#### 短期（下一個版本，`0.2.0`）
+
+安全（優先於其他項目）：
+
+- [ ] `R-01` **`.cwasm` 等於原生碼，載入前沒有任何驗證**［證］（M）：`component_host.rs` 對套件內的 `widget.cwasm` 直接 `Component::deserialize`，
+  而文件教使用者互傳套件資料夾；偽造的 `.cwasm` 可繞過整個沙盒。改為套件發佈 `widget.wasm`，安裝時在本機預編譯並記錄雜湊，載入前比對。
+- [ ] `R-02` **`open_uri` 權限等於宿主私有動作通道**［證］（M）：`deskkit-action://` 分派不檢查小工具身分，任何宣告 `open_uri` 的小工具都能鎖定工作站、
+  控制媒體、切換音訊裝置，並可經 `devices/copy-report` 在沒有 `clipboard_write` 的情況下寫剪貼簿。每個宿主動作改為對應獨立的 Manifest 權限並列在同意視窗。
+- [ ] `R-03` **行事曆動作未綁定小工具身分**［推］（S）：`deskkit-connect` 的 `calendar::handle` 不檢查 `widget_id`；先確認權杖是否依小工具隔離，再補身分檢查。
+- [ ] `R-04` **實作真正的 `http-fetch`，官方連網小工具改走沙盒**［證］（L）：目前天氣、股市、行事曆、AI 用量由宿主原生程式碼連網後把結果塞進設定鍵，
+  同意視窗看不到連網行為、第三方做不出連網小工具，也不符合「官方與第三方同一條管線」的底線。需非同步、網域白名單、配額。
+- [ ] `R-05` **SSRF 檢查改為解析 IP 後判斷**［證］（S）：目前只做字串比對，未擋私有網段、IPv6 私有位址、轉址與 DNS rebinding。須在 `R-04` 上線前完成。
+- [ ] `R-06` **`min_host_version` 只解析、不比對**［證］（S）：載入與安裝時比對宿主版本；Manifest 另加 WIT 介面版本欄位。
+
+可靠性與日常使用：
+
+- [ ] `R-07` **主程式單一實例保護**［證］（S）：重複啟動會出現兩套視窗並同時寫 `layout.json`。
+- [ ] `R-08` **登入時自動啟動的開關**［證］（S）：`SC-24` 列為 P0 但程式內沒有；目前只有安裝腳本的 `-Autostart`。在管理中心加開關。
+- [ ] `R-09` **正常模式的輪替日誌與「匯出診斷包」**［證］（S）：現在只有 `--debug` 才寫檔，且只追加不輪替。
+- [ ] `R-10` **補齊 `// SAFETY:` 註解並以 Clippy 強制**［證，啟發式估計約 80 處］（M）：集中在 `manager_center.rs`、`painter.rs`、`icons_actions.rs`、
+  `manager_dialog.rs`；CI 加 `clippy::undocumented_unsafe_blocks`。
+- [ ] `R-11` **文件與程式不一致的數字**［證］（S）：`SandboxLimits` 註解寫 epoch 每 tick 5 ms／共 50 ms，實際為 100 ms × 10 = 1 秒；
+  本檔檔頭的套件數與 `S0-01` 的路徑過期；`GENERAL_GUIDELINES` 承諾的 `wasm-tools validate`、`cargo-machete` 不在 CI。
+- [ ] `R-12` **管理中心安裝／移除／還原流程實機測試**［證：本檔自述未驗證］（S）：列為發版前必過的實機測試清單。
+- [ ] `R-13` **重建效能基線**［證：本檔 2026-12-10 自述］（M）：冷啟動與 Private Bytes 最新量測超出 SLA 且沒有對照組；
+  讓 `--benchmark` 走真實主迴圈、結果輸出 JSON、CI 做趨勢比對。
+- [ ] `R-14` **第一次實際發佈並在乾淨的 Windows 11 上安裝**（S）：`release.yml` 尚未在 GitHub Actions 上跑過。
+
+#### 中期
+
+- [ ] `R-15` **拆解超大檔案與函式**［證］（L）：`deskkit-app/src/main.rs` 與 `manager_center.rs` 各約 4000 行，`run_live_desktop_host` 約 900 行。
+- [ ] `R-16` **補測試**［證］（L）：宿主動作分派與權限、熔斷後恢復、`DeviceLost` 重建、佈局檔損毀復原、管理中心互動目前都沒有測試。
+- [ ] `R-17` **移除舊的 core-wasm 執行期**［證］（S）：`WasmSandboxRuntime` / `call_i32_hook` 已無使用者。
+- [ ] `R-18` **小工具清單改為掃描 `widgets/*`**［證］（S）：目前寫死在 `Cargo.toml`、`check-all.ps1`、`build-widgets-aot.ps1` 三處。
+- [ ] `R-19` **SDK 型別化設定與資料 API**［證］（M）：設定以字串傳入、各小工具自行解析；`id()` 與 Manifest 重複。提供型別化設定、derive 或 schema 產生器、測試輔助工具。
+- [ ] `R-20` **`wgt dev` / `wgt test` / 單檔套件格式**［證］（L）：監看檔案的多尺寸深淺色預覽、離屏 PNG 快照測試、`.dkwidget` 單檔；`--audit-layout` 搬到 `wgt`。（對應 `P3-01`）
+- [ ] `R-21` **發佈 `deskkit-sdk` 到 crates.io 並鎖定工具鏈版本**［證］（M）：目前開發者須複製整份原始碼；`rust-toolchain.toml` 為浮動的 `stable`。
+- [ ] `R-22` **多語系**［證］（L）：`locale()` 寫死、`i18n_get` 原樣回傳鍵值，宿主與 Manifest 字串全為繁中。字串資源表、Manifest 多語欄位、跟隨系統語系。（對應 `P2-05`）
+- [ ] `R-23` **無障礙**［證］（L）：UIA 只有一個 Pane 名稱，按鈕未暴露；管理中心鍵盤只處理 Esc 與 Enter。實作 Fragment 樹、Invoke pattern、Tab 焦點環，並以 Narrator / NVDA 實測。
+- [ ] `R-24` **單次呼叫牆鐘上限降到文件宣稱的等級**［證上限；卡頓為推論］（M）：WASM 在 UI 執行緒同步執行，上限實為 1 秒；epoch 執行緒在鎖定與睡眠時暫停。
+- [ ] `R-25` **行事曆內建公用 OAuth 用戶端（PKCE），機密改走 DPAPI**［證 Manifest；明文存放為推論］（M）：目前要使用者自備 `client_id` / `client_secret`。
+- [ ] `R-26` **AI 用量的風險告知、一鍵清除與失效偵測**［證設計；風險為推論］（M）：依賴網頁工作階段，網站改版即失效，尚未以真實帳號驗證。
+- [ ] `R-27` **使用者功能缺口**［證］（各 M）：Smart Stack 互動、虛擬桌面釘選、App 啟動器（`BW-10`）、佈局匯出／匯入與情境模式、設定搜尋、小工具庫預覽圖、同一小工具多實例［推］。
+- [ ] `R-28` **實機驗證矩陣**［證：`BASE_WIDGETS_CHECKLIST.md`］（M）：`BW-18`～`BW-25`、實體顯示卡、多螢幕熱插拔、高 DPI、非遠端桌面顯示、框選桌面圖示（`P0-01`），逐項安排環境。
+
+#### 長期
+
+- [ ] `R-29` **MSIX / Sparse 身分、Azure Trusted Signing、應用程式內自動更新與回滾**［證：`P1-01`、`P2-06`］（L）。
+- [ ] `R-30` **套件簽章與市集**（L）：Ed25519 發行者簽章、撤銷清單、權限變更時重新徵求同意。依賴 `R-01`。（對應 `P3-04`）
+- [ ] `R-31` **凍結 WIT 1.0 與非 Rust 語言範本**（L）：`@since` 標註、舊版 guest 對新版 host 的相容性測試矩陣、C++ / TS / C# 範本。（對應 `P3-02`）
+- [ ] `R-32` **`VectorCanvas` 與更豐富的 UI 原語**（L）。（對應 `P3-03`）
+- [ ] `R-33` **當機後安全模式與選擇加入的診斷回報**［證：只有本機 minidump］（M）。
+- [ ] `R-34` **7×24 耐久測試與自動化效能回歸**［證：`P2-05`］（M）。
+- [ ] `R-35` **ARM64 版本**（M）：目前只建置 x64。
+
+#### 建議順序
+
+1. `R-01`（`.cwasm` 信任）：沙盒模型唯一的全面性破口，而且文件正在鼓勵使用者互傳套件。對外公開發佈之前應先完成。
+2. `R-02`、`R-03`（宿主動作權限化）：同意視窗與實際能力不符，修改範圍小、風險降低大。
+3. `R-14`（第一次實際發佈）與 `R-12`（安裝流程實測）：讓 CI 與發佈流程在真實環境跑過。
+4. `R-04`、`R-05`（真正的 `http-fetch`）：同時解決同源管線、第三方無法連網、權限不透明三件事。
+5. `R-13`（效能基線）：專案的核心賣點是效能 SLA，目前處於超標且無對照組的狀態。
+
+### 發佈流程驗證紀錄（2026-12-11）
+
+- **已實測（本機，Windows 11 組建 26300，x64）**：
+  - `package-release.ps1` 完整建置並打包：`DeskKit-0.1.0-windows-x64.zip` 11.6 MB，含 21 個小工具套件；打包後的 `deskkit-app.exe --dry-run` 載入並驗證全部 21 個套件。
+  - `install.ps1`：以 `-ZipPath` 從 zip 安裝、從解壓縮資料夾安裝、對既有安裝再裝一次（更新），皆以 `-InstallDir` 指向暫存目錄、`-NoLaunch` 執行；安裝後的主程式 `--dry-run` 通過，開始功能表捷徑與移除登錄項目有建立。
+  - `uninstall.ps1`：安裝目錄、捷徑、登錄項目皆移除。
+  - 過程中修正：在安裝目錄內執行 `install.ps1` 會把自己當成來源而失敗（且已先刪掉 `packages`）；現在這種情況改為下載最新版。
+  - 固定指令集基準後，`deskkit-runtime` 單元測試（7 個）通過，重新預編譯的 21 個套件由無 JIT 主程式載入通過。
+- **未驗證**：
+  - `release.yml` 沒有在 GitHub Actions 上跑過（尚未推送任何標籤）。
+  - 從 GitHub Releases 下載的路徑（`irm … | iex`、版本查詢、SHA-256 校驗失敗時中止）：目前沒有任何 Release 可下載。
+  - `-Autostart`、安裝後實際啟動（未加 `-NoLaunch`）、預設安裝位置 `%LOCALAPPDATA%\Programs\DeskKit`、「設定 → 應用程式」內的移除按鈕。
+  - 在另一台電腦（尤其是較舊的 CPU）載入本機打包的 `.cwasm`；沒有乾淨的 Windows 11 環境可測。
+  - 儲存庫目前為私人，外部使用者無法下載（見 `docs/RELEASING.md`）。

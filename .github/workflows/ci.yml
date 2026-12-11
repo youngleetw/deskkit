@@ -1,0 +1,55 @@
+name: DeskKit CI (Windows 11 Route A)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  check-and-test:
+    name: Build, Lint, Test & WASM AOT Smoke (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc, wasm32-wasip2, wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run check-all.ps1 (fmt, clippy, test, wasm check)
+        shell: pwsh
+        run: ./scripts/check-all.ps1
+
+      - name: Build all official WASM Component AOT packages
+        shell: pwsh
+        run: ./scripts/build-widgets-aot.ps1
+
+      - name: Verify pure zero-JIT AOT deskkit-app build & --dry-run smoke test
+        shell: pwsh
+        run: |
+          cargo build --release --no-default-features -p deskkit-app
+          ./target/release/deskkit-app.exe --dry-run --packages-dir ./target/packages
+
+  supply-chain:
+    name: Cargo Deny (Licenses & Security Advisories)
+    # cargo-deny-action 是容器型 action，只能在 Linux 執行；它只讀取相依圖，不需要 Windows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: --all-features

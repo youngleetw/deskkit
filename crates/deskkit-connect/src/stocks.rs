@@ -1,0 +1,847 @@
+//! 股市報價連結：受理 `stocks/sync?<以逗號分隔的代號>`，於背景執行緒抓取報價後以
+//! `stocks_live_state` 回寫小工具。
+//!
+//! 資料來源（皆為免金鑰公開端點，請求不含任何使用者資訊）：
+//! - 台股與台股指數：證交所 MIS 即時端點（`mis.twse.com.tw`），單次請求批次查詢；
+//!   只輸入數字代號時同時查上市（`tse_`）與上櫃（`otc_`）。
+//! - 美股／其他市場／指數：Yahoo Finance chart 端點（`query1`，失敗退回 `query2`），
+//!   同一回應含近一個月日收盤，可直接作為走勢線。
+//! - 台股走勢線：同一 Yahoo 端點的 `<代號>.TW`／`.TWO` 日收盤（快取 6 小時）；拿不到就不提供。
+//! - 證交所端點失敗時，台股報價退回 Yahoo 的 `<代號>.TW`／`.TWO`。
+//!
+//! 線路格式（單行）：`1|<抓取時間 UNIX 秒>|<本機時區偏移分鐘>` 後接多筆以 `;` 分隔的
+//! `<代號>|<名稱>|<幣別>|<現價>|<昨收>|<報價時間 UNIX 秒>|<走勢點,以逗號分隔>`；
+//! 抓取失敗的代號只保留代號、其餘欄位留空，由小工具保留上一筆資料。
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::Mutex;
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+
+use crate::http::{self, HttpRequest};
+use crate::{ActionContext, LiveUpdate, local_time, spawn_job};
+
+const ACTION_PREFIX: &str = "stocks/sync?";
+const LIVE_KEY: &str = "stocks_live_state";
+const WIRE_VERSION: &str = "1";
+const MAX_SYMBOLS: usize = 12;
+const MAX_SYMBOL_LEN: usize = 16;
+const MAX_NAME_CHARS: usize = 48;
+const MAX_SPARK_POINTS: usize = 30;
+const MIN_SPARK_POINTS: usize = 5;
+/// 同一小工具、同一組代號兩次抓取之間的最短間隔（宿主端保底節流）。
+const MIN_SYNC_GAP: Duration = Duration::from_secs(15);
+const HISTORY_TTL: Duration = Duration::from_secs(6 * 3600);
+const HISTORY_RETRY: Duration = Duration::from_secs(30 * 60);
+const HISTORY_CACHE_LIMIT: usize = 64;
+const TWSE_HOST: &str = "mis.twse.com.tw";
+const YAHOO_HOSTS: [&str; 2] = ["query1.finance.yahoo.com", "query2.finance.yahoo.com"];
+const TAIPEI_OFFSET_S: u64 = 8 * 3600;
+const DAY_S: i64 = 86_400;
+
+/// 各（小工具, 代號清單）最近一次開始抓取的時間。
+static LAST_SYNC: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+/// 台股日收盤歷史快取：Yahoo 代號 →（取得時間, 交易日序與收盤價）。
+static HISTORY: Mutex<BTreeMap<String, (Instant, DailySeries)>> = Mutex::new(BTreeMap::new());
+
+/// 依交易日排序的（交易日序, 收盤價）；交易日序為交易所當地日期自 1970-01-01 起算的天數。
+type DailySeries = Vec<(i64, f64)>;
+
+/// 報價查詢路徑。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Route {
+    /// 證交所 MIS：`code` 為查詢代號，`channels` 為要查的市場（`tse`／`otc`）
+    Twse {
+        code: String,
+        channels: &'static [&'static str],
+    },
+    /// Yahoo Finance chart（代號即顯示代號）
+    Yahoo,
+}
+
+/// 使用者輸入的一個代號與其查詢路徑。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Target {
+    display: String,
+    route: Route,
+}
+
+impl Target {
+    fn classify(symbol: &str) -> Self {
+        let route = match symbol {
+            "^TWII" => Route::Twse {
+                code: "t00".to_string(),
+                channels: &["tse"],
+            },
+            "^TWOII" => Route::Twse {
+                code: "o00".to_string(),
+                channels: &["otc"],
+            },
+            _ => {
+                if let Some(code) = symbol.strip_suffix(".TWO").filter(|c| is_tw_code(c)) {
+                    Route::Twse {
+                        code: code.to_string(),
+                        channels: &["otc"],
+                    }
+                } else if let Some(code) = symbol.strip_suffix(".TW").filter(|c| is_tw_code(c)) {
+                    Route::Twse {
+                        code: code.to_string(),
+                        channels: &["tse"],
+                    }
+                } else if is_tw_code(symbol) {
+                    Route::Twse {
+                        code: symbol.to_string(),
+                        channels: &["tse", "otc"],
+                    }
+                } else {
+                    Route::Yahoo
+                }
+            }
+        };
+        Self {
+            display: symbol.to_string(),
+            route,
+        }
+    }
+
+    /// 此代號在 Yahoo 的對應代號（台股依市場加 `.TW`／`.TWO`；指數沿用原代號）。
+    fn yahoo_symbols(&self) -> Vec<String> {
+        match &self.route {
+            Route::Yahoo => vec![self.display.clone()],
+            Route::Twse { .. } if self.display.starts_with('^') => vec![self.display.clone()],
+            Route::Twse { code, channels } => channels
+                .iter()
+                .map(|ch| yahoo_tw_symbol(code, ch))
+                .collect(),
+        }
+    }
+}
+
+fn yahoo_tw_symbol(code: &str, channel: &str) -> String {
+    let suffix = if channel == "otc" { "TWO" } else { "TW" };
+    format!("{code}.{suffix}")
+}
+
+/// 台股代號：數字開頭、4–6 碼英數（如 `2330`、`0050`、`00679B`）。
+fn is_tw_code(symbol: &str) -> bool {
+    (4..=6).contains(&symbol.len())
+        && symbol.starts_with(|c: char| c.is_ascii_digit())
+        && symbol.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// 解析動作查詢字串中的代號清單：轉大寫、去重、濾除不合法字元並限制數量。
+fn parse_symbols(raw: &str) -> Vec<Target> {
+    let mut seen: Vec<String> = Vec::new();
+    for part in raw.split([',', ';', ' ', '\t', '，', '、', '；']) {
+        let symbol = part.trim().to_ascii_uppercase();
+        let valid = !symbol.is_empty()
+            && symbol.len() <= MAX_SYMBOL_LEN
+            && symbol
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '^' | '.' | '-' | '='));
+        if valid && !seen.contains(&symbol) {
+            seen.push(symbol);
+        }
+        if seen.len() >= MAX_SYMBOLS {
+            break;
+        }
+    }
+    seen.iter().map(|s| Target::classify(s)).collect()
+}
+
+/// 一筆成功取得的報價。
+#[derive(Debug, Clone, PartialEq)]
+struct Quote {
+    symbol: String,
+    name: String,
+    currency: String,
+    price: f64,
+    prev_close: Option<f64>,
+    time_s: u64,
+    spark: Vec<f64>,
+}
+
+/// 證交所 MIS 回應中的一檔商品。
+#[derive(Debug, Clone, PartialEq)]
+struct TwseItem {
+    code: String,
+    channel: String,
+    name: String,
+    price: f64,
+    prev_close: Option<f64>,
+    time_s: u64,
+}
+
+/// Yahoo chart 回應的報價與日收盤序列。
+#[derive(Debug, Clone, PartialEq)]
+struct YahooChart {
+    name: String,
+    currency: String,
+    price: f64,
+    prev_close: Option<f64>,
+    time_s: u64,
+    /// 報價時間在交易所當地的交易日序
+    quote_day: i64,
+    series: DailySeries,
+}
+
+/// 把 JSON 數字或數字字串解析為有限正數。
+fn positive(value: &Value) -> Option<f64> {
+    let number = match value {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }?;
+    (number.is_finite() && number > 0.0).then_some(number)
+}
+
+/// 取五檔報價字串（`2110.0000_2105.0000_`）的第一檔。
+fn first_level(value: &Value) -> Option<f64> {
+    let first = value.as_str()?.split('_').next()?;
+    positive(&Value::String(first.to_string()))
+}
+
+/// 成交價 `z` 可能為 `-`（尚未撮合）：依序退回最佳買價、最佳賣價、昨收。
+fn twse_price(item: &Value) -> Option<f64> {
+    positive(&item["z"])
+        .or_else(|| first_level(&item["b"]))
+        .or_else(|| first_level(&item["a"]))
+        .or_else(|| positive(&item["y"]))
+}
+
+/// 解析證交所 MIS `getStockInfo.jsp` 回應；查無資料的佔位項目會被略過。
+fn parse_twse(body: &str) -> Result<Vec<TwseItem>, String> {
+    let root: Value =
+        serde_json::from_str(body.trim()).map_err(|e| format!("證交所回應不是合法 JSON: {e}"))?;
+    let items = root["msgArray"]
+        .as_array()
+        .ok_or_else(|| "證交所回應缺少 msgArray".to_string())?;
+    Ok(items
+        .iter()
+        .filter_map(|item| {
+            let code = item["c"].as_str().filter(|c| !c.is_empty())?;
+            let price = twse_price(item)?;
+            let time_ms = match &item["tlong"] {
+                Value::String(s) => s.trim().parse::<u64>().ok(),
+                other => other.as_u64(),
+            };
+            Some(TwseItem {
+                code: code.to_string(),
+                channel: item["ex"].as_str().unwrap_or("tse").to_string(),
+                name: item["n"].as_str().unwrap_or(code).to_string(),
+                price,
+                prev_close: positive(&item["y"]),
+                time_s: time_ms.unwrap_or(0) / 1000,
+            })
+        })
+        .collect())
+}
+
+/// 解析 Yahoo Finance chart 回應。
+fn parse_yahoo_chart(body: &str) -> Result<YahooChart, String> {
+    let root: Value =
+        serde_json::from_str(body.trim()).map_err(|e| format!("Yahoo 回應不是合法 JSON: {e}"))?;
+    let result = &root["chart"]["result"][0];
+    let meta = &result["meta"];
+    let price =
+        positive(&meta["regularMarketPrice"]).ok_or_else(|| "Yahoo 回應缺少成交價".to_string())?;
+    let gmt_offset = meta["gmtoffset"].as_i64().unwrap_or(0);
+    let time_s = meta["regularMarketTime"].as_u64().unwrap_or(0);
+    let day_of = |ts: i64| ts.saturating_add(gmt_offset).div_euclid(DAY_S);
+    let quote_day = day_of(i64::try_from(time_s).unwrap_or(0));
+
+    let mut series = DailySeries::new();
+    if let (Some(stamps), Some(closes)) = (
+        result["timestamp"].as_array(),
+        result["indicators"]["quote"][0]["close"].as_array(),
+    ) {
+        for (stamp, close) in stamps.iter().zip(closes) {
+            if let (Some(ts), Some(close)) = (stamp.as_i64(), positive(close)) {
+                series.push((day_of(ts), close));
+            }
+        }
+    }
+
+    // 昨收：報價日之前最後一個交易日的收盤（`chartPreviousClose` 是整段區間之前的收盤，不可用）
+    let prev_close = series
+        .iter()
+        .rev()
+        .find(|(day, _)| *day < quote_day)
+        .map(|(_, close)| *close)
+        .or_else(|| positive(&meta["previousClose"]))
+        .or_else(|| {
+            let pct = meta["regularMarketChangePercent"].as_f64()?;
+            let base = 1.0 + pct / 100.0;
+            (base.is_finite() && base > 0.0).then(|| price / base)
+        });
+    let name = meta["shortName"]
+        .as_str()
+        .or_else(|| meta["longName"].as_str())
+        .or_else(|| meta["symbol"].as_str())
+        .unwrap_or_default();
+    Ok(YahooChart {
+        name: name.to_string(),
+        currency: meta["currency"].as_str().unwrap_or_default().to_string(),
+        price,
+        prev_close,
+        time_s,
+        quote_day,
+        series,
+    })
+}
+
+/// 走勢點：報價日之前的日收盤加上目前價格；歷史不足時回傳空集合（不畫線）。
+fn spark_points(series: &[(i64, f64)], quote_day: i64, price: f64) -> Vec<f64> {
+    let mut points: Vec<f64> = series
+        .iter()
+        .filter(|(day, _)| *day < quote_day)
+        .map(|(_, close)| *close)
+        .collect();
+    points.push(price);
+    if points.len() < MIN_SPARK_POINTS {
+        return Vec::new();
+    }
+    let skip = points.len().saturating_sub(MAX_SPARK_POINTS);
+    points.split_off(skip)
+}
+
+/// 常見指數的中文顯示名稱（來源名稱多為截斷的英文全名）。
+fn index_name(symbol: &str) -> Option<&'static str> {
+    Some(match symbol {
+        "^TWII" => "加權指數",
+        "^TWOII" => "櫃買指數",
+        "^GSPC" => "S&P 500",
+        "^IXIC" => "那斯達克",
+        "^DJI" => "道瓊工業",
+        "^SOX" => "費城半導體",
+        "^VIX" => "VIX 波動率",
+        "^N225" => "日經 225",
+        "^HSI" => "恆生指數",
+        _ => return None,
+    })
+}
+
+/// 連線狀態守門：連續兩次請求失敗即視為離線，略過其餘請求以免逐一等待逾時。
+#[derive(Debug, Default)]
+struct NetGuard {
+    failures: u32,
+}
+
+impl NetGuard {
+    const fn offline(&self) -> bool {
+        self.failures >= 2
+    }
+
+    const fn record(&mut self, ok: bool) {
+        if ok {
+            self.failures = 0;
+        } else {
+            self.failures += 1;
+        }
+    }
+}
+
+/// Yahoo 查詢失敗原因。
+#[derive(Debug)]
+enum FetchError {
+    /// 來源明確回覆查無此代號
+    NotFound,
+    /// 連線、逾時或回應格式問題
+    Failed(String),
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("來源查無此代號"),
+            Self::Failed(reason) => f.write_str(reason),
+        }
+    }
+}
+
+fn fetch_yahoo(symbol: &str, net: &mut NetGuard) -> Result<YahooChart, FetchError> {
+    let path = format!(
+        "/v8/finance/chart/{}?interval=1d&range=1mo",
+        http::percent_encode(symbol)
+    );
+    let mut last = FetchError::Failed("已判定離線，略過請求".to_string());
+    for host in YAHOO_HOSTS {
+        if net.offline() {
+            break;
+        }
+        match http::send(&HttpRequest::get(host, &path)) {
+            Ok(resp) if resp.status == 200 => {
+                net.record(true);
+                match parse_yahoo_chart(&resp.body) {
+                    Ok(chart) => return Ok(chart),
+                    Err(err) => last = FetchError::Failed(err),
+                }
+            }
+            Ok(resp) if resp.status == 404 => {
+                net.record(true);
+                return Err(FetchError::NotFound);
+            }
+            Ok(resp) => {
+                net.record(false);
+                last = FetchError::Failed(format!("{host} 回應 HTTP {}", resp.status));
+            }
+            Err(err) => {
+                net.record(false);
+                last = FetchError::Failed(err);
+            }
+        }
+    }
+    Err(last)
+}
+
+/// 組出證交所批次查詢路徑；沒有台股代號時回傳 `None`。
+fn twse_path(targets: &[Target]) -> Option<String> {
+    let channels: Vec<String> = targets
+        .iter()
+        .filter_map(|t| match &t.route {
+            Route::Twse { code, channels } => Some(
+                channels
+                    .iter()
+                    .map(|ch| format!("{ch}_{code}.tw"))
+                    .collect::<Vec<_>>(),
+            ),
+            Route::Yahoo => None,
+        })
+        .flatten()
+        .collect();
+    if channels.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "/stock/api/getStockInfo.jsp?ex_ch={}&json=1&delay=0",
+        channels.join("%7C")
+    ))
+}
+
+/// 批次查詢證交所；沒有台股代號或請求失敗時回傳 `None`。
+fn fetch_twse(targets: &[Target], net: &mut NetGuard) -> Option<Vec<TwseItem>> {
+    let path = twse_path(targets)?;
+    let parsed = http::get_text(TWSE_HOST, &path, &[]).and_then(|body| parse_twse(&body));
+    net.record(parsed.is_ok());
+    match parsed {
+        Ok(items) => Some(items),
+        Err(err) => {
+            tracing::debug!(error = %err, "證交所即時報價查詢失敗，改以備援來源查詢");
+            None
+        }
+    }
+}
+
+/// 取得台股日收盤歷史（快取 6 小時；失敗 30 分鐘內不重試，離線時不發請求）。
+fn cached_history(symbol: &str, net: &mut NetGuard) -> DailySeries {
+    let mut stale = DailySeries::new();
+    if let Ok(cache) = HISTORY.lock() {
+        if let Some((at, series)) = cache.get(symbol) {
+            let ttl = if series.is_empty() {
+                HISTORY_RETRY
+            } else {
+                HISTORY_TTL
+            };
+            if at.elapsed() < ttl {
+                return series.clone();
+            }
+            stale.clone_from(series);
+        }
+    }
+    if net.offline() {
+        return stale;
+    }
+    let series = match fetch_yahoo(symbol, net) {
+        Ok(chart) => chart.series,
+        Err(err) => {
+            tracing::debug!(symbol, error = %err, "台股日收盤歷史取得失敗，暫不提供走勢線");
+            stale
+        }
+    };
+    if let Ok(mut cache) = HISTORY.lock() {
+        if cache.len() >= HISTORY_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(symbol.to_string(), (Instant::now(), series.clone()));
+    }
+    series
+}
+
+fn quote_from_yahoo(display: &str, chart: YahooChart) -> Quote {
+    let spark = spark_points(&chart.series, chart.quote_day, chart.price);
+    Quote {
+        symbol: display.to_string(),
+        name: index_name(display).map_or(chart.name, str::to_string),
+        currency: chart.currency,
+        price: chart.price,
+        prev_close: chart.prev_close,
+        time_s: chart.time_s,
+        spark,
+    }
+}
+
+fn quote_from_twse(target: &Target, item: &TwseItem, net: &mut NetGuard) -> Quote {
+    let history_symbol = if target.display.starts_with('^') {
+        target.display.clone()
+    } else {
+        yahoo_tw_symbol(&item.code, &item.channel)
+    };
+    let series = cached_history(&history_symbol, net);
+    let quote_day =
+        i64::try_from((item.time_s + TAIPEI_OFFSET_S) / DAY_S.unsigned_abs()).unwrap_or(0);
+    Quote {
+        symbol: target.display.clone(),
+        name: index_name(&target.display).map_or_else(|| item.name.clone(), str::to_string),
+        currency: "TWD".to_string(),
+        price: item.price,
+        prev_close: item.prev_close,
+        time_s: item.time_s,
+        spark: spark_points(&series, quote_day, item.price),
+    }
+}
+
+fn fetch_yahoo_quote(display: &str, symbol: &str, net: &mut NetGuard) -> Option<Quote> {
+    match fetch_yahoo(symbol, net) {
+        Ok(chart) => Some(quote_from_yahoo(display, chart)),
+        Err(err) => {
+            tracing::debug!(symbol, error = %err, "報價查詢失敗");
+            None
+        }
+    }
+}
+
+/// 逐一取得各代號報價；失敗者為 `None`（由小工具保留上一筆）。
+fn collect_quotes(targets: &[Target]) -> Vec<(String, Option<Quote>)> {
+    let mut net = NetGuard::default();
+    let twse = fetch_twse(targets, &mut net);
+    targets
+        .iter()
+        .map(|target| {
+            let quote = match (&target.route, twse.as_deref()) {
+                (Route::Twse { code, channels }, Some(items)) => items
+                    .iter()
+                    .find(|item| {
+                        item.code.eq_ignore_ascii_case(code)
+                            && channels.contains(&item.channel.as_str())
+                    })
+                    .map(|item| quote_from_twse(target, item, &mut net)),
+                // 證交所端點失敗：退回 Yahoo 的台股代號
+                (Route::Twse { .. }, None) => target
+                    .yahoo_symbols()
+                    .iter()
+                    .find_map(|symbol| fetch_yahoo_quote(&target.display, symbol, &mut net)),
+                (Route::Yahoo, _) => fetch_yahoo_quote(&target.display, &target.display, &mut net),
+            };
+            (target.display.clone(), quote)
+        })
+        .collect()
+}
+
+/// 以最短可讀形式輸出數字（最多 4 位小數、去除尾端零）。
+fn fmt_num(value: f64) -> String {
+    let text = format!("{value:.4}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// 移除會破壞線路格式的字元並限制名稱長度。
+fn sanitize_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '|' | ';') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(MAX_NAME_CHARS)
+        .collect()
+}
+
+/// 序列化為 `stocks_live_state` 線路格式（見模組說明）。
+fn to_wire(fetched_s: u64, tz_offset_min: i32, rows: &[(String, Option<Quote>)]) -> String {
+    let mut out = format!("{WIRE_VERSION}|{fetched_s}|{tz_offset_min}");
+    for (symbol, quote) in rows {
+        out.push(';');
+        match quote {
+            Some(q) => {
+                let spark: Vec<String> = q.spark.iter().map(|p| fmt_num(*p)).collect();
+                let _ = write!(
+                    out,
+                    "{symbol}|{}|{}|{}|{}|{}|{}",
+                    sanitize_name(&q.name),
+                    sanitize_name(&q.currency),
+                    fmt_num(q.price),
+                    q.prev_close.map(fmt_num).unwrap_or_default(),
+                    q.time_s,
+                    spark.join(",")
+                );
+            }
+            None => {
+                let _ = write!(out, "{symbol}||||||");
+            }
+        }
+    }
+    out
+}
+
+fn unix_now_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// 宿主端保底節流：同一小工具、同一組代號在最短間隔內只受理一次。
+fn admit(widget_id: &str, targets: &[Target]) -> bool {
+    let mut key = widget_id.to_string();
+    for target in targets {
+        key.push(',');
+        key.push_str(&target.display);
+    }
+    let Ok(mut recent) = LAST_SYNC.lock() else {
+        return true;
+    };
+    recent.retain(|_, at| at.elapsed() < MIN_SYNC_GAP);
+    if recent.contains_key(&key) {
+        return false;
+    }
+    recent.insert(key, Instant::now());
+    true
+}
+
+/// 處理屬於本模組的宿主動作；非本模組路徑回傳 `false`。
+pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<LiveUpdate>) -> bool {
+    let Some(raw) = action_path.strip_prefix(ACTION_PREFIX) else {
+        return false;
+    };
+    let targets = parse_symbols(raw);
+    if !admit(ctx.widget_id, &targets) {
+        return true;
+    }
+    let widget_id = ctx.widget_id.to_string();
+    let tx = tx.clone();
+    spawn_job("stocks", move || {
+        let rows = collect_quotes(&targets);
+        let value = to_wire(unix_now_s(), local_time::utc_offset_minutes(), &rows);
+        let _ = tx.send(LiveUpdate {
+            widget_id,
+            key: LIVE_KEY.to_string(),
+            value,
+        });
+    });
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 2026-12-10 收盤後實際取得的證交所 MIS 回應（2330／0050／6488／加權指數，含查無資料佔位項）。
+    const TWSE_SAMPLE: &str = include_str!("testdata/twse_quotes.json");
+    /// 2026-12-10 實際取得的 Yahoo Finance chart 回應（AAPL，1 個月日線）。
+    const YAHOO_SAMPLE: &str = include_str!("testdata/yahoo_chart_aapl.json");
+
+    fn close_to(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    #[test]
+    fn classifies_symbols_and_builds_twse_path() {
+        let targets = parse_symbols(" 2330, 0050，aapl ,^TWII,6488.two,2330,BRK-B,bad symbol!,");
+        let names: Vec<&str> = targets.iter().map(|t| t.display.as_str()).collect();
+        assert_eq!(
+            names,
+            ["2330", "0050", "AAPL", "^TWII", "6488.TWO", "BRK-B", "BAD"]
+        );
+        assert_eq!(
+            targets[0].route,
+            Route::Twse {
+                code: "2330".to_string(),
+                channels: &["tse", "otc"]
+            }
+        );
+        assert_eq!(targets[2].route, Route::Yahoo);
+        assert_eq!(targets[0].yahoo_symbols(), ["2330.TW", "2330.TWO"]);
+        assert_eq!(targets[3].yahoo_symbols(), ["^TWII"]);
+        assert_eq!(targets[4].yahoo_symbols(), ["6488.TWO"]);
+        assert_eq!(
+            twse_path(&targets).as_deref(),
+            Some(
+                "/stock/api/getStockInfo.jsp?ex_ch=tse_2330.tw%7Cotc_2330.tw%7Ctse_0050.tw%7Cotc_0050.tw%7Ctse_t00.tw%7Cotc_6488.tw&json=1&delay=0"
+            )
+        );
+        assert_eq!(twse_path(&parse_symbols("AAPL,NVDA")), None);
+        assert_eq!(parse_symbols(&"A1,".repeat(40)).len(), 1);
+        let many: Vec<String> = (0..40).map(|i| format!("S{i}")).collect();
+        assert_eq!(parse_symbols(&many.join(",")).len(), MAX_SYMBOLS);
+    }
+
+    #[test]
+    fn parses_real_twse_response() {
+        let items = parse_twse(TWSE_SAMPLE).expect("parse twse sample");
+        // 7 個查詢頻道中 3 個為查無資料佔位項（`c` 為空），應被略過
+        assert_eq!(items.len(), 4);
+        let tsmc = &items[0];
+        assert_eq!(tsmc.code, "2330");
+        assert_eq!(tsmc.channel, "tse");
+        assert_eq!(tsmc.name, "台積電");
+        assert!(close_to(tsmc.price, 2110.0));
+        assert_eq!(tsmc.prev_close, Some(2115.0));
+        assert_eq!(tsmc.time_s, 1_796_884_200);
+        let gwc = &items[2];
+        assert_eq!((gwc.code.as_str(), gwc.channel.as_str()), ("6488", "otc"));
+        assert!(close_to(gwc.price, 549.0));
+        let index = &items[3];
+        assert_eq!(index.code, "t00");
+        assert!(close_to(index.price, 38_880.12));
+        assert_eq!(index.prev_close, Some(38_633.29));
+    }
+
+    #[test]
+    fn twse_price_falls_back_when_no_trade_yet() {
+        // 以真實樣本改寫：成交價為 `-` 時取最佳買價
+        let no_trade = TWSE_SAMPLE.replace(
+            r#""y":"2115.0000","z":"2110.0000""#,
+            r#""y":"2115.0000","z":"-""#,
+        );
+        assert_ne!(no_trade, TWSE_SAMPLE);
+        let items = parse_twse(&no_trade).expect("parse");
+        assert!(close_to(items[0].price, 2110.0));
+
+        // 無買價時取最佳賣價；買賣皆無時取昨收；全無則略過該檔
+        let ask_only = r#"{"msgArray":[{"c":"1234","n":"測試","ex":"otc","z":"-","b":"-","a":"50.5000_50.6000_","y":"50.0000","tlong":"1796884200000"}]}"#;
+        assert!(close_to(
+            parse_twse(ask_only).expect("parse")[0].price,
+            50.5
+        ));
+        let prev_only =
+            r#"{"msgArray":[{"c":"1234","n":"測試","ex":"otc","z":"-","y":"50.0000"}]}"#;
+        let items = parse_twse(prev_only).expect("parse");
+        assert!(close_to(items[0].price, 50.0));
+        assert_eq!(items[0].time_s, 0);
+        let nothing = r#"{"msgArray":[{"c":"1234","z":"-","y":"-"}]}"#;
+        assert_eq!(parse_twse(nothing).expect("parse"), Vec::new());
+        assert!(parse_twse("<html>busy</html>").is_err());
+        assert!(parse_twse(r#"{"rtcode":"9999"}"#).is_err());
+    }
+
+    #[test]
+    fn parses_real_yahoo_chart_response() {
+        let chart = parse_yahoo_chart(YAHOO_SAMPLE).expect("parse yahoo sample");
+        assert_eq!(chart.name, "Apple Inc.");
+        assert_eq!(chart.currency, "USD");
+        assert!(close_to(chart.price, 352.27));
+        assert_eq!(chart.time_s, 1_796_850_001);
+        assert_eq!(chart.series.len(), 21);
+        // 昨收取前一交易日收盤 354.05，而非區間起點前的 chartPreviousClose 350.69
+        let prev = chart.prev_close.expect("prev close");
+        assert!((prev - 354.05).abs() < 0.001);
+        // 與來源自報的漲跌幅 -0.503% 一致
+        let pct = (chart.price - prev) / prev * 100.0;
+        assert!((pct - -0.503).abs() < 0.001);
+
+        let quote = quote_from_yahoo("AAPL", chart);
+        assert_eq!(quote.spark.len(), 21);
+        assert!(close_to(quote.spark[20], 352.27));
+        assert!((quote.spark[19] - 354.05).abs() < 0.001);
+
+        let not_found = r#"{"chart":{"result":null,"error":{"code":"Not Found","description":"No data found, symbol may be delisted"}}}"#;
+        assert!(parse_yahoo_chart(not_found).is_err());
+    }
+
+    #[test]
+    fn spark_needs_enough_history_and_is_capped() {
+        assert_eq!(spark_points(&[], 10, 5.0), Vec::<f64>::new());
+        assert_eq!(
+            spark_points(&[(1, 1.0), (2, 2.0), (3, 3.0)], 10, 5.0),
+            Vec::<f64>::new()
+        );
+        // 報價日當天與之後的日線不納入，改以目前價格作為最後一點
+        let series: DailySeries = (1..=6)
+            .map(|d| (d, f64::from(i32::try_from(d).unwrap_or(0))))
+            .collect();
+        assert_eq!(
+            spark_points(&series, 6, 9.5),
+            [1.0, 2.0, 3.0, 4.0, 5.0, 9.5]
+        );
+        let long: DailySeries = (1..=80).map(|d| (d, 1.0)).collect();
+        assert_eq!(spark_points(&long, 100, 2.0).len(), MAX_SPARK_POINTS);
+    }
+
+    #[test]
+    fn serializes_wire_format() {
+        let rows = vec![
+            (
+                "2330".to_string(),
+                Some(Quote {
+                    symbol: "2330".to_string(),
+                    name: "台積|電;".to_string(),
+                    currency: "TWD".to_string(),
+                    price: 2110.0,
+                    prev_close: Some(2115.0),
+                    time_s: 1_796_884_200,
+                    spark: vec![2100.5, 2113.0, 2110.0],
+                }),
+            ),
+            ("NOPE".to_string(), None),
+        ];
+        assert_eq!(
+            to_wire(1_796_900_000, 480, &rows),
+            "1|1796900000|480;2330|台積 電|TWD|2110|2115|1796884200|2100.5,2113,2110;NOPE||||||"
+        );
+        assert_eq!(to_wire(5, -300, &[]), "1|5|-300");
+        assert_eq!(fmt_num(352.269_989), "352.27");
+        assert_eq!(fmt_num(91.1), "91.1");
+    }
+
+    #[test]
+    fn throttles_repeated_sync_for_same_symbols() {
+        let a = parse_symbols("2330,AAPL");
+        let b = parse_symbols("2330");
+        assert!(admit("test.widget.throttle", &a));
+        assert!(!admit("test.widget.throttle", &a));
+        assert!(admit("test.widget.throttle", &b));
+
+        // 非本模組路徑不受理（也不會發出任何請求）
+        let config = BTreeMap::new();
+        let ctx = ActionContext {
+            widget_id: "test.widget.throttle",
+            config: &config,
+            data_dir: std::path::Path::new("."),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(!handle("weather/sync?台北", &ctx, &tx));
+        assert!(!handle("stocks/other", &ctx, &tx));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// 實際連線抓取 2330 與 AAPL（`cargo test -p deskkit-connect -- --ignored --nocapture`）。
+    #[test]
+    #[ignore = "需要網路連線"]
+    fn live_fetch_2330_and_aapl() {
+        // 可用環境變數 `DESKKIT_STOCKS_LIVE_SYMBOLS` 指定其他代號
+        let symbols = std::env::var("DESKKIT_STOCKS_LIVE_SYMBOLS")
+            .unwrap_or_else(|_| "2330,AAPL".to_string());
+        let targets = parse_symbols(&symbols);
+        let rows = collect_quotes(&targets);
+        for (symbol, quote) in &rows {
+            println!("[LIVE] {symbol}: {quote:?}");
+        }
+        println!(
+            "[LIVE] wire = {}",
+            to_wire(unix_now_s(), local_time::utc_offset_minutes(), &rows)
+        );
+        for (symbol, quote) in &rows {
+            let quote = quote.as_ref().expect("live quote");
+            assert_eq!(&quote.symbol, symbol);
+            assert!(quote.price > 0.0);
+            assert!(quote.prev_close.is_some());
+        }
+    }
+}

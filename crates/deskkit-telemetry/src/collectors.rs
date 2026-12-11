@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use deskkit_common::{
     AudioSnapshot, BatterySnapshot, CpuSnapshot, DiskSnapshot, DiskVolumeSnapshot, GpuSnapshot,
-    MaskedTelemetryBatch, MemorySnapshot, NetworkSnapshot, SystemSnapshot, WirelessDeviceBattery,
+    MaskedTelemetryBatch, MemorySnapshot, NetworkSnapshot, PerformanceBatch, SystemSnapshot,
+    WirelessDeviceBattery,
 };
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
@@ -60,6 +61,7 @@ use windows::Win32::System::Threading::GetActiveProcessorCount;
 use windows::core::{Interface, PCWSTR, w};
 
 use crate::hub::TelemetryProvider;
+use crate::perf_collectors::PerformanceCollectors;
 
 /// `ALL_PROCESSOR_GROUPS` Win32 常數 (`0xFFFF`)。
 const ALL_PROCESSOR_GROUPS: u16 = 0xFFFF;
@@ -392,7 +394,7 @@ fn query_primary_gpu_vram() -> Option<(String, u64, u64)> {
 }
 
 /// 精簡常見顯示卡冗長字樣（例：`NVIDIA GeForce RTX 4070` -> `RTX 4070`）以契合桌面卡片窄版面。
-fn clean_gpu_adapter_name(raw: &str) -> String {
+pub(crate) fn clean_gpu_adapter_name(raw: &str) -> String {
     let trimmed = raw.trim();
     for prefix in [
         "NVIDIA GeForce ",
@@ -719,6 +721,8 @@ pub struct WindowsTelemetryProvider {
     wireless_battery_cache: Option<(Instant, Vec<WirelessDeviceBattery>)>,
     audio_enumerator: Option<IMMDeviceEnumerator>,
     audio_endpoint: Option<IAudioEndpointVolume>,
+    /// 進階效能採集器（各頻道第一次被取樣時才開啟查詢，無人訂閱時零成本）
+    performance: PerformanceCollectors,
 }
 
 impl Default for WindowsTelemetryProvider {
@@ -748,6 +752,7 @@ impl WindowsTelemetryProvider {
             wireless_battery_cache: None,
             audio_enumerator,
             audio_endpoint: None,
+            performance: PerformanceCollectors::new(logical_cores),
         }
     }
 
@@ -1073,6 +1078,34 @@ impl TelemetryProvider for WindowsTelemetryProvider {
             vram_total_bytes,
             adapter_name,
         });
+    }
+
+    fn sample_media(&mut self, batch: &mut MaskedTelemetryBatch) {
+        batch.media = crate::media_smtc::sample_current_media();
+    }
+
+    fn sample_cpu_cores(&mut self, perf: &mut PerformanceBatch) {
+        self.performance.sample_cpu_cores(perf);
+    }
+
+    fn sample_processes(&mut self, perf: &mut PerformanceBatch) {
+        self.performance.sample_processes(perf);
+    }
+
+    fn sample_disk_io(&mut self, perf: &mut PerformanceBatch) {
+        self.performance.sample_disk_io(perf);
+    }
+
+    fn sample_gpu_detail(&mut self, perf: &mut PerformanceBatch) {
+        self.performance.sample_gpu_detail(perf);
+    }
+
+    fn sample_memory_detail(&mut self, perf: &mut PerformanceBatch) {
+        PerformanceCollectors::sample_memory_detail(perf);
+    }
+
+    fn sample_thermal_zones(&mut self, perf: &mut PerformanceBatch) {
+        self.performance.sample_thermal_zones(perf);
     }
 }
 

@@ -3,9 +3,9 @@ id = "com.deskkit.battery"
 name = "電池與設備電量"
 version = "0.2.0"
 min_host_version = "0.1.0"
-sizes = ["small_2x2", "medium_4x2", "large_4x4"]
+sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
-description = "整合本機電池與無線週邊（Bluetooth / HID++ / Razer / DualSense / SteelSeries / Corsair / HyperX / XInput），以 macOS 條列圖示呈現"
+description = "本機電池與無線滑鼠、鍵盤、耳機的電量"
 author = "DeskKit Official"
 accent_color = "#30D158"
 
@@ -49,6 +49,25 @@ default = "15"
 min = 5
 max = 40
 step = 5
+
+[[config]]
+key = "display_style"
+label = "電量顯示風格"
+description = "macOS 條列進度條或圓環儀表網格（仿 iOS/macOS 電池圓環小工具）"
+type = "choice"
+default = "bars"
+
+[[config.options]]
+value = "bars"
+label = "條列進度"
+
+[[config.options]]
+value = "rings"
+label = "圓環網格"
+
+[[config.options]]
+value = "compact"
+label = "精簡總覽"
 
 [[actions]]
 id = "copy_report"

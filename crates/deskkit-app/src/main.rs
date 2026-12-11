@@ -14,49 +14,54 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use deskkit_common::package::{
     InstalledWidgetPackage, PackageRegistry, PackageSource, default_user_packages_dir,
-    default_widget_configs_dir, install_or_upgrade_package, load_widget_config, save_widget_config,
-    serialize_config_kv, uninstall_package,
+    default_widget_configs_dir, install_or_upgrade_package, load_package_dir, load_widget_config,
+    save_widget_config, serialize_config_kv, uninstall_package,
 };
 use deskkit_common::{
-    FlatUiNode, MaskedTelemetryBatch, RefreshMode, ThemeMode, WidgetSize, WirelessDeviceBattery,
-    WirelessDeviceKind,
+    CARD_SHADOW_OUTSET_DIP, ConfigFieldType, FlatUiNode, MaskedTelemetryBatch, MediaSnapshot,
+    RefreshMode, ThemeMode, WidgetSize, WirelessDeviceBattery, WirelessDeviceKind,
 };
+use deskkit_connect::LiveUpdate;
 use deskkit_desktop::{
-    BackdropMode, GridConfig, HealthStatus, MonitorDescriptor, MonitorId, PersistedLayout,
-    ProcessHealthLimits, ProcessMetricsSnapshot, RectI32, SystemTrayHost, TrayCommand,
-    WidgetPlacement, WidgetWindow, WidgetWindowConfig, Win32Hwnd, compute_topology_fingerprint,
-    default_layout_path, desktop_icon_fingerprint, enable_per_monitor_dpi_v2,
-    enumerate_desktop_icon_rects, enumerate_monitors, evaluate_process_health,
-    find_monitor_for_rect, format_topology_summary, install_crash_diagnostics_hook,
-    is_monitor_covered_by_fullscreen, is_standalone_console, load_layout, locate_desktop_shell,
+    BackdropMode, DesktopShellHandles, DropPreviewWindow, GridConfig, HealthStatus,
+    MonitorDescriptor, MonitorId, PersistedLayout, ProcessHealthLimits, ProcessMetricsSnapshot,
+    RectI32, SystemTrayHost, TrayCommand, WidgetPlacement, WidgetWindow, WidgetWindowConfig,
+    Win32Hwnd, build_accessible_summary, compute_topology_fingerprint, default_layout_path,
+    desktop_icon_fingerprint, enable_per_monitor_dpi_v2, enumerate_desktop_icon_rects,
+    enumerate_monitors, evaluate_process_health, find_monitor_for_rect, format_topology_summary,
+    install_crash_diagnostics_hook, is_desktop_foreground, is_monitor_covered_by_fullscreen,
+    is_standalone_console, is_system_high_contrast, load_layout, locate_desktop_shell,
     lock_workstation, monitor_id_for_window, open_safe_external_uri, open_task_manager,
     pick_package_folder_dialog, primary_monitor_work_area, pump_pending_messages,
-    query_fullscreen_pause_state, query_windows_build_number, sample_process_health,
-    save_layout_atomic, show_note_input_dialog, wait_for_dwm_vsync, wait_for_ui_event,
-    write_clipboard_text,
+    query_desktop_icon_layout, query_fullscreen_pause_state, query_windows_build_number,
+    sample_process_health, save_layout_atomic, show_note_input_dialog,
+    show_permission_consent_dialog, wait_for_dwm_vsync, wait_for_ui_event, write_clipboard_text,
 };
 use deskkit_render::layout::hit_test_action;
 use deskkit_render::{
     ApproxTextMeasurer, DrawPrimitive, FrameDiffCache, ManagerActionTrigger, ManagerCenterInput,
-    ManagerCenterResult, ManagerHostCallbacks, ManagerWidgetEntry, OffscreenRenderer,
+    ManagerHostCallbacks, ManagerHostEvent, ManagerWidgetEntry, OffscreenRenderer,
     PaintResourceCache, RenderError, RenderPacket, SharedGpuDevice, WallpaperBlurCache,
     WidgetAnimator, WidgetSurface, compute_layout_flat, render_manager_preview_png,
     show_manager_center,
 };
 use deskkit_runtime::{
     ComponentFrameContext, HostActionRequest, RuntimeError, SandboxLimits,
-    SandboxedComponentWidget, WasmComponentHost,
+    SandboxedComponentWidget, WasmComponentHost, default_widget_data_root,
+    set_host_utc_offset_minutes,
 };
 use deskkit_telemetry::{
-    AudioControlCommand, TelemetryChannel, TelemetryHub, TelemetryWorker, TelemetryWorkerConfig,
-    WM_APP_TELEMETRY, WindowsTelemetryProvider, control_audio_device, control_master_audio,
-    enumerate_audio_output_devices, serialize_audio_devices_state, try_set_default_audio_device,
+    AudioControlCommand, MediaControlCommand, TelemetryChannel, TelemetryHub, TelemetryWorker,
+    TelemetryWorkerConfig, WM_APP_TELEMETRY, WindowsTelemetryProvider, control_audio_device,
+    control_master_audio, control_media_playback, enumerate_audio_output_devices,
+    fetch_live_weather_state, serialize_audio_devices_state, try_set_default_audio_device,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -72,11 +77,6 @@ struct WindowGlide {
 }
 
 impl WindowGlide {
-    #[allow(clippy::cast_precision_loss)]
-    fn start(from: RectI32, target: RectI32) -> Option<Self> {
-        Self::start_with_velocity(from, target, 0.0, 0.0)
-    }
-
     #[allow(clippy::cast_precision_loss)]
     fn start_with_velocity(from: RectI32, target: RectI32, vx: f32, vy: f32) -> Option<Self> {
         if (from.x - target.x).abs() <= 1 && (from.y - target.y).abs() <= 1 {
@@ -143,7 +143,29 @@ struct ActiveWidget {
     last_primitives: Vec<DrawPrimitive>,
     monitor: MonitorId,
     monitor_device: String,
+    /// 最近一次確定的落點（卡片座標）；拖移放開卻找不到空位時回到這裡
+    home: RectI32,
     dirty: bool,
+    /// 上次繪製時的視窗螢幕原點（位置改變時需重新裁切自模糊桌布，讓玻璃底圖跟著卡片即時流動）
+    last_paint_origin: Option<(i32, i32)>,
+    /// 上次呼叫 `on_wakeup` 的 UNIX 秒；同一秒內的滑鼠移動等事件不重複跨越 WASM 邊界
+    /// 下一次應呼叫 `on_wakeup` 的時間（UNIX ms；0 表示立即）
+    next_wakeup_due_ms: u64,
+}
+
+/// 桌面放不下而暫未顯示的小工具，每隔這麼久重新嘗試找空位。
+const UNPLACED_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// 小工具最多可把下一次喚醒延後多久：設定、時區或系統時間改變後，最慢這麼久就會重新對時。
+const MAX_WAKEUP_DEFER_MS: u64 = 60_000;
+
+/// 由小工具的預約決定下一次喚醒時間：未預約（或預約已過）時為下一個整秒。
+fn next_wakeup_due(now_ms: u64, requested_ms: Option<u64>) -> u64 {
+    let next_second = (now_ms / 1_000 + 1) * 1_000;
+    match requested_ms {
+        Some(at) if at > now_ms => at.min(now_ms + MAX_WAKEUP_DEFER_MS),
+        _ => next_second,
+    }
 }
 
 impl ActiveWidget {
@@ -191,6 +213,9 @@ struct CliOptions {
     show_help: bool,
     log_file: Option<PathBuf>,
     render_preview_dir: Option<PathBuf>,
+    audit_layout: bool,
+    audit_png_dir: Option<PathBuf>,
+    open_manager: bool,
     packages_dir: Option<PathBuf>,
     widget_count: usize,
     duration_secs: Option<u64>,
@@ -211,6 +236,9 @@ impl CliOptions {
             show_help: false,
             log_file: None,
             render_preview_dir: None,
+            audit_layout: false,
+            audit_png_dir: None,
+            open_manager: false,
             packages_dir: None,
             widget_count: 10,
             duration_secs: None,
@@ -231,6 +259,14 @@ impl CliOptions {
                 "--log-file" => {
                     if let Some(path) = args.get(i + 1) {
                         opts.log_file = Some(PathBuf::from(path));
+                        i += 1;
+                    }
+                }
+                "--open-manager" => opts.open_manager = true,
+                "--audit-layout" => {
+                    opts.audit_layout = true;
+                    if let Some(dir) = args.get(i + 1).filter(|a| !a.starts_with('-')) {
+                        opts.audit_png_dir = Some(PathBuf::from(dir));
                         i += 1;
                     }
                 }
@@ -295,13 +331,13 @@ fn is_truthy_env(value: &str) -> bool {
     )
 }
 
-/// 組合套件搜尋目錄清單（使用者獨立安裝目錄 + 隨執行檔附帶目錄 + 開發 `target\packages`）。
+/// 組合套件搜尋目錄清單（若明確指定 `--packages-dir` 則優先僅掃描該目錄作為開發/測試隔離環境，
+/// 否則自動掃描使用者獨立安裝目錄 + 隨執行檔附帶目錄 + 開發 `target\packages`）。
 fn resolve_package_search_dirs(explicit: Option<&Path>) -> Vec<(PathBuf, PackageSource)> {
-    let mut dirs = Vec::new();
     if let Some(custom) = explicit {
-        dirs.push((custom.to_path_buf(), PackageSource::UserInstalled));
+        return vec![(custom.to_path_buf(), PackageSource::Bundled)];
     }
-    dirs.push((default_user_packages_dir(), PackageSource::UserInstalled));
+    let mut dirs = vec![(default_user_packages_dir(), PackageSource::UserInstalled)];
 
     if let Ok(exe) = env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
@@ -367,7 +403,11 @@ impl Write for TeeLogGuard {
 }
 
 fn init_logging(opts: &CliOptions) -> Option<PathBuf> {
-    let default_level = if opts.debug { "debug" } else { "info" };
+    let default_level = if opts.debug {
+        "debug,wasmtime=warn,cranelift=warn"
+    } else {
+        "info"
+    };
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
 
@@ -416,6 +456,10 @@ fn print_usage() {
     println!("      --dry-run               無頭端對端套件與沙盒管線自檢");
     println!("      --benchmark             執行 P0-06 實機效能基準壓測（--widgets <1-20>）");
     println!("      --render-preview <目錄> 輸出所有已安裝套件與管理中心之離屏 PNG 預覽");
+    println!(
+        "      --audit-layout [目錄]   稽核顯示器適配與所有小工具版面（給目錄時另輸出各縮放比 PNG）"
+    );
+    println!("      --open-manager          啟動後直接開啟管理中心");
     println!("  -h, --help                  顯示此說明");
 }
 
@@ -482,6 +526,8 @@ fn main() -> ExitCode {
 }
 
 fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
+    // 先確立本機時區，之後載入的每個小工具在 on_init 就能拿到正確的當地時間
+    let _ = set_host_utc_offset_minutes(deskkit_connect::local_utc_offset_minutes());
     let search_dirs = resolve_package_search_dirs(opts.packages_dir.as_deref());
     let registry = PackageRegistry::discover(&search_dirs);
 
@@ -525,15 +571,29 @@ fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
         return Ok(());
     }
 
+    if opts.audit_layout {
+        return run_layout_audit(&registry, opts.audit_png_dir.as_deref());
+    }
+
     if opts.benchmark {
         run_live_benchmark(opts, &registry, process_started)?;
         return Ok(());
     }
 
-    run_live_desktop_host(opts, registry, process_started)
+    run_live_desktop_host(opts, process_started)
 }
 
 /// 載入單一獨立小工具套件進 WASM AOT 沙盒並套用該小工具專屬設定檔。
+/// AOT 元件快取鍵（套件 ID、版本與檔案路徑）。
+fn package_cache_key(pkg: &InstalledWidgetPackage) -> String {
+    format!(
+        "{}@{}@{}",
+        pkg.id(),
+        pkg.version(),
+        pkg.cwasm_path.display()
+    )
+}
+
 fn load_package_sandbox(
     wasm_host: &WasmComponentHost,
     pkg: &InstalledWidgetPackage,
@@ -541,12 +601,7 @@ fn load_package_sandbox(
 ) -> Result<(SandboxedComponentWidget, BTreeMap<String, String>)> {
     let config_values = load_widget_config(configs_dir, &pkg.manifest);
     let init_kv = serialize_config_kv(&config_values);
-    let cache_key = format!(
-        "{}@{}@{}",
-        pkg.id(),
-        pkg.version(),
-        pkg.cwasm_path.display()
-    );
+    let cache_key = package_cache_key(pkg);
     let cwasm_path = pkg.cwasm_path.clone();
     let mut sandbox = wasm_host
         .instantiate_precompiled_cached(&cache_key, pkg.manifest.clone(), move || {
@@ -568,54 +623,37 @@ fn load_package_sandbox(
     Ok((sandbox, config_values))
 }
 
-/// 決定目前應啟用的套件與尺寸清單（若 `enabled_widgets` 為空則預設啟用全部已探索套件）。
+/// 決定目前應啟用的套件與尺寸清單。
+///
+/// `enabled_widgets` 是明確清單：空清單就是「一個都不顯示」。清單中已不存在的套件
+/// （已移除或尚未安裝）直接略過。
 fn resolve_active_packages(
     registry: &PackageRegistry,
     persisted: &PersistedLayout,
 ) -> Vec<(InstalledWidgetPackage, WidgetSize)> {
-    let mut out = Vec::new();
-    if persisted.enabled_widgets.is_empty() {
-        for pkg in registry.all() {
-            let size = persisted
-                .widget_sizes
-                .get(pkg.id())
-                .copied()
-                .filter(|s| pkg.manifest.widget.sizes.contains(s))
-                .unwrap_or(pkg.manifest.widget.default_size);
-            out.push((pkg.clone(), size));
+    let mut out: Vec<(InstalledWidgetPackage, WidgetSize)> = Vec::new();
+    for entry_key in &persisted.enabled_widgets {
+        // 相容舊版以 stem 紀錄的佈局檔，優先精準比對 widget.id
+        let matched = registry.get(entry_key).or_else(|| {
+            let norm = entry_key.replace('_', "-");
+            registry
+                .all()
+                .into_iter()
+                .find(|p| p.id().ends_with(norm.trim_start_matches("widget-")))
+        });
+        let Some(pkg) = matched else {
+            continue;
+        };
+        if out.iter().any(|(existing, _)| existing.id() == pkg.id()) {
+            continue;
         }
-    } else {
-        for entry_key in &persisted.enabled_widgets {
-            // 相容舊版以 stem 紀錄的佈局檔，優先精準比對 widget.id
-            let matched = registry.get(entry_key).or_else(|| {
-                let norm = entry_key.replace('_', "-");
-                registry
-                    .all()
-                    .into_iter()
-                    .find(|p| p.id().ends_with(norm.trim_start_matches("widget-")))
-            });
-            if let Some(pkg) = matched {
-                if !out
-                    .iter()
-                    .any(|(existing, _): &(InstalledWidgetPackage, WidgetSize)| {
-                        existing.id() == pkg.id()
-                    })
-                {
-                    let size = persisted
-                        .widget_sizes
-                        .get(pkg.id())
-                        .copied()
-                        .filter(|s| pkg.manifest.widget.sizes.contains(s))
-                        .unwrap_or(pkg.manifest.widget.default_size);
-                    out.push((pkg.clone(), size));
-                }
-            }
-        }
-    }
-    if out.is_empty() {
-        if let Some(first) = registry.all().first() {
-            out.push(((*first).clone(), first.manifest.widget.default_size));
-        }
+        let size = persisted
+            .widget_sizes
+            .get(pkg.id())
+            .copied()
+            .filter(|s| pkg.manifest.widget.sizes.contains(s))
+            .unwrap_or(pkg.manifest.widget.default_size);
+        out.push((pkg.clone(), size));
     }
     out
 }
@@ -643,11 +681,7 @@ fn spawn_telemetry_worker_for_widgets(widgets: &[ActiveWidget]) -> TelemetryWork
 
 /// 實機桌面宿主主迴圈（純 API 框架 + 動態獨立套件熱重載 + macOS 毛玻璃管理中心）。
 #[allow(clippy::too_many_lines)]
-fn run_live_desktop_host(
-    opts: &CliOptions,
-    mut registry: PackageRegistry,
-    process_started: Instant,
-) -> Result<()> {
+fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<()> {
     enable_per_monitor_dpi_v2();
 
     let shell = match locate_desktop_shell() {
@@ -658,19 +692,36 @@ fn run_live_desktop_host(
         }
     };
 
-    let mut monitors = enumerate_monitors();
+    let mut monitors = usable_monitors();
     let primary_area = monitors
         .first()
         .map_or_else(primary_monitor_work_area, |m| m.work_area);
     let mut monitor_fp = compute_topology_fingerprint(&monitors);
+    // 桌布鋪滿整個螢幕（含工作列區域），自模糊快取須以完整螢幕範圍對位才不會垂直偏移
+    let wallpaper_area = monitors.first().map_or(primary_area, |m| m.bounds);
 
     let layout_path = default_layout_path();
     let configs_dir = default_widget_configs_dir();
     let user_packages_dir = default_user_packages_dir();
     let mut persisted = load_layout(&layout_path);
-    let mut active_theme = opts.theme_explicit.unwrap_or(persisted.theme);
+    // 使用者移除的內建小工具不出現在註冊表中（可於管理中心還原）
+    let search_dirs = resolve_package_search_dirs(opts.packages_dir.as_deref());
+    let mut registry =
+        PackageRegistry::discover_excluding_bundled(&search_dirs, &persisted.removed_bundled);
+    let mut active_theme = opts.theme_explicit.unwrap_or_else(|| {
+        if is_system_high_contrast() {
+            ThemeMode::HighContrast
+        } else {
+            persisted.theme
+        }
+    });
     let mut locked = persisted.locked;
     let mut hidden_all = false;
+    let mut peeking = false;
+    let mut sonoma_fade = persisted.sonoma_fade;
+    let mut session_locked = false;
+    let mut power_suspended = false;
+    let mut drop_preview = DropPreviewWindow::try_create();
 
     let mut tray = SystemTrayHost::create(locked, active_theme).ok();
 
@@ -678,8 +729,8 @@ fn run_live_desktop_host(
     let mut wallpaper = if opts.backdrop == BackdropMode::SelfBlurredWallpaper {
         WallpaperBlurCache::try_build_from_desktop(
             &gpu,
-            u32::try_from(primary_area.width).unwrap_or(1920),
-            u32::try_from(primary_area.height).unwrap_or(1080),
+            u32::try_from(wallpaper_area.width).unwrap_or(1920),
+            u32::try_from(wallpaper_area.height).unwrap_or(1080),
             28.0,
         )
         .ok()
@@ -688,7 +739,13 @@ fn run_live_desktop_host(
         None
     };
 
-    let wasm_host = WasmComponentHost::new(SandboxLimits::default())?;
+    let wasm_host =
+        WasmComponentHost::with_data_root(SandboxLimits::default(), default_widget_data_root())?;
+    let is_first_run = !persisted.onboarding_completed;
+    if is_first_run && persisted.enabled_widgets.is_empty() {
+        // 首次啟動只擺上起始組合；其餘套件由使用者在管理中心自行啟用
+        persisted.enabled_widgets = starter_widget_ids(&registry);
+    }
     let mut active_specs = resolve_active_packages(&registry, &persisted);
     let saved_placements = persisted
         .monitor_layouts
@@ -699,21 +756,29 @@ fn run_live_desktop_host(
     let mut last_icon_fp = desktop_icon_fingerprint(&desktop_icons);
     let mut last_icon_poll = Instant::now();
 
-    let mut widgets = spawn_widgets(
-        &gpu,
-        &wasm_host,
+    let desktop_owner = shell.map(|s| s.def_view_host);
+    let mut widgets: Vec<ActiveWidget> = Vec::with_capacity(active_specs.len());
+    // 已啟用卻未顯示的小工具與原因（桌面已無空位、載入失敗），顯示於管理中心
+    let mut widget_notes = spawn_missing_widgets(
+        SpawnContext {
+            gpu: &gpu,
+            wasm_host: &wasm_host,
+            desktop_owner,
+            opts,
+            configs_dir: &configs_dir,
+        },
+        &mut widgets,
         &active_specs,
-        shell.map(|s| s.def_view_host),
         &monitors,
         &desktop_icons,
-        opts,
         saved_placements,
-        &configs_dir,
-    )?;
+        true,
+    );
     for w in &mut widgets {
         w.window.set_locked(locked);
     }
     sync_all_widget_exclusions(&mut widgets, &desktop_icons);
+    let mut last_unplaced_retry = Instant::now();
 
     // 先完成首幀繪製與單次全域 Commit()，再啟動背景遙測執行緒
     let mut paint_resources = PaintResourceCache::new(&gpu);
@@ -740,15 +805,40 @@ fn run_live_desktop_host(
         w.window.show_no_activate();
     }
 
+    if is_first_run {
+        persisted.onboarding_completed = true;
+        persist_widget_positions(
+            &layout_path,
+            &mut persisted,
+            &monitor_fp,
+            &widgets,
+            &monitors,
+        );
+        tracing::info!(
+            "首次啟動引導完成：已自動建立初始佈局，可拖移卡片調整位置或點擊系統匣開啟管理中心"
+        );
+    }
+
     let cold_start_ms = process_started.elapsed().as_secs_f64() * 1000.0;
     let mut worker = spawn_telemetry_worker_for_widgets(&widgets);
+    let (weather_tx, weather_rx) = mpsc::channel::<LiveUpdate>();
+    let mut last_telemetry_ts: u64 = 0;
+
+    // 啟動時立即執行首幀 wakeup 產生之非同步天氣同步等宿主動作
+    for w in &mut widgets {
+        let init_actions = w.sandbox.take_host_actions();
+        if !init_actions.is_empty() {
+            let _ = dispatch_host_actions(w, &init_actions, &configs_dir, Some(&weather_tx));
+        }
+    }
 
     tracing::info!(
         cold_start_ms,
-        os_build = shell.map_or(0, |s| s.os_build),
+        os_build = shell.map_or_else(query_windows_build_number, |s| s.os_build),
         monitors = monitors.len(),
         packages = registry.len(),
         active_widgets = widgets.len(),
+        not_shown = widget_notes.len(),
         theme = ?active_theme,
         "DeskKit framework active with independent WASM AOT widget packages"
     );
@@ -757,6 +847,8 @@ fn run_live_desktop_host(
         .duration_secs
         .map(|s| Instant::now() + Duration::from_secs(s));
     let mut last_suspended = false;
+    let mut last_tz_check = Instant::now();
+    let mut open_manager_on_start = opts.open_manager;
 
     loop {
         if let Some(end) = deadline {
@@ -767,17 +859,47 @@ fn run_live_desktop_host(
 
         let any_animating = widgets
             .iter()
-            .any(|w| w.animator.is_animating() || w.glide.is_some());
+            .any(|w| w.animator.is_animating() || w.glide.is_some() || w.window.is_dragging())
+            || drop_preview
+                .as_ref()
+                .is_some_and(DropPreviewWindow::is_animating);
         if any_animating {
-            // 僅於主動動畫／彈簧滑移期間鎖定 DWM VSync（60/120/144Hz 零抖動絲滑幀步調）
+            // 僅於主動動畫／拖移／彈簧滑移期間鎖定 DWM VSync（60/120/144Hz 零抖動絲滑幀步調）
             wait_for_dwm_vsync();
         } else {
-            let wait_ms = deadline.map_or(1000, |end| {
+            // 最近一個預約喚醒落在一秒內（例如時鐘的下一個整秒）時準時醒來，秒數跳動不漂移；
+            // 所有喚醒型小工具都預約在更久之後時，不為它們多醒一次
+            let now_ms = current_unix_ms();
+            let idle_ms = widgets
+                .iter()
+                .filter(|w| w.uses_wakeup_timer())
+                .map(|w| w.next_wakeup_due_ms.saturating_sub(now_ms))
+                .min()
+                .filter(|wait| *wait < 1_000)
+                .map_or(1_000, |wait| u32::try_from(wait).unwrap_or(1_000) + 2);
+            let wait_ms = deadline.map_or(idle_ms, |end| {
                 u32::try_from(end.saturating_duration_since(Instant::now()).as_millis())
                     .unwrap_or(500)
-                    .min(1000)
+                    .min(idle_ms)
             });
             wait_for_ui_event(wait_ms);
+        }
+
+        // 時區或日光節約變動時，重新推送設定給需要本機時間的小工具
+        // 每秒比對一次（兩個無配置的系統呼叫），日光節約切換後下一秒就正確
+        if last_tz_check.elapsed() >= Duration::from_secs(1) {
+            last_tz_check = Instant::now();
+            if set_host_utc_offset_minutes(deskkit_connect::local_utc_offset_minutes()) {
+                for w in widgets
+                    .iter_mut()
+                    .filter(|w| w.pkg.manifest.refresh.local_time)
+                {
+                    let kv = serialize_config_kv(&w.config_values);
+                    let _ = w.sandbox.on_config_changed(&kv);
+                    w.next_wakeup_due_ms = 0;
+                    w.dirty = true;
+                }
+            }
         }
 
         let mut got_telemetry = false;
@@ -788,201 +910,374 @@ fn run_live_desktop_host(
         // 0. 處理系統匣與 macOS 管理中心（動態獨立小工具設定 + 套件獨立安裝/升級/移除）
         let mut quit_requested = false;
         if let Some(ref mut tray_host) = tray {
-            for cmd in tray_host.drain_commands() {
+            let mut commands = tray_host.drain_commands();
+            if std::mem::take(&mut open_manager_on_start) {
+                commands.insert(0, TrayCommand::OpenManager);
+            }
+            for cmd in commands {
                 match cmd {
                     TrayCommand::OpenManager => {
-                        monitors = enumerate_monitors();
+                        monitors = usable_monitors();
                         let latest_snap = worker.latest_snapshot();
                         let center_input = build_manager_input(
                             &registry,
                             &widgets,
+                            &active_specs,
+                            &widget_notes,
                             &persisted,
                             &configs_dir,
                             active_theme,
                             locked,
                             hidden_all,
+                            sonoma_fade,
                             &monitors,
                             &latest_snap,
                         );
                         let mut prompt_cb = |title: &str| show_note_input_dialog(title);
                         let mut folder_cb = pick_package_folder_dialog;
-                        let mut live_cb = |res: &ManagerCenterResult| {
-                            // A. 獨立安裝/升級或移除套件並重新探索註冊表
-                            let mut packages_reloaded = false;
-                            if let Some(ref pkg_dir) = res.install_package_dir {
-                                match install_or_upgrade_package(pkg_dir, &user_packages_dir, false)
-                                {
-                                    Ok(out) => {
-                                        tracing::info!(
-                                            id = %out.widget_id,
-                                            version = %out.new_version,
-                                            prev = ?out.previous_version,
-                                            "獨立小工具套件即時安裝/升級成功"
-                                        );
+                        let mut event_cb = |ev: ManagerHostEvent<'_>| -> bool {
+                            match ev {
+                                ManagerHostEvent::DesktopTick => {
+                                    if hidden_all || session_locked || power_suspended {
+                                        return false;
+                                    }
+                                    let (active_motion, _) = step_desktop_widgets_frame(
+                                        &gpu,
+                                        &mut paint_resources,
+                                        wallpaper.as_ref(),
+                                        &mut widgets,
+                                        &mut widget_notes,
+                                        &mut drop_preview,
+                                        &monitors,
+                                        shell,
+                                        &mut desktop_icons,
+                                        &mut last_icon_fp,
+                                        &mut last_icon_poll,
+                                        &mut persisted,
+                                        &layout_path,
+                                        &monitor_fp,
+                                        &configs_dir,
+                                        &worker,
+                                        &mut last_telemetry_ts,
+                                        &weather_tx,
+                                        &weather_rx,
+                                        active_theme,
+                                        sonoma_fade,
+                                        peeking,
+                                        &mut dummy_w,
+                                        &mut dummy_d,
+                                    );
+                                    active_motion
+                                }
+                                ManagerHostEvent::Refresh(slot) => {
+                                    *slot = Some(build_manager_input(
+                                        &registry,
+                                        &widgets,
+                                        &active_specs,
+                                        &widget_notes,
+                                        &persisted,
+                                        &configs_dir,
+                                        active_theme,
+                                        locked,
+                                        hidden_all,
+                                        sonoma_fade,
+                                        &monitors,
+                                        &worker.latest_snapshot(),
+                                    ));
+                                    false
+                                }
+                                ManagerHostEvent::QueryNotes(notes) => {
+                                    notes.clone_from(&widget_notes);
+                                    false
+                                }
+                                ManagerHostEvent::LiveChange(res) => {
+                                    // A. 獨立安裝/升級、移除或還原套件並重新探索註冊表
+                                    let mut packages_reloaded = false;
+                                    let mut newly_installed: Option<String> = None;
+                                    if let Some(ref pkg_dir) = res.install_package_dir {
+                                        match load_package_dir(
+                                            pkg_dir,
+                                            PackageSource::UserInstalled,
+                                        ) {
+                                            Ok(candidate) => {
+                                                if show_permission_consent_dialog(
+                                                    &candidate.manifest,
+                                                ) {
+                                                    match install_or_upgrade_package(
+                                                        pkg_dir,
+                                                        &user_packages_dir,
+                                                        false,
+                                                    ) {
+                                                        Ok(out) => {
+                                                            tracing::info!(
+                                                                id = %out.widget_id,
+                                                                version = %out.new_version,
+                                                                prev = ?out.previous_version,
+                                                                "獨立小工具套件即時安裝/升級成功"
+                                                            );
+                                                            // 重新安裝先前移除的套件：解除隱藏
+                                                            persisted
+                                                                .removed_bundled
+                                                                .retain(|id| *id != out.widget_id);
+                                                            newly_installed = Some(out.widget_id);
+                                                            packages_reloaded = true;
+                                                        }
+                                                        Err(err) => {
+                                                            tracing::warn!(
+                                                                error = %err,
+                                                                "獨立小工具套件安裝/升級失敗"
+                                                            );
+                                                        }
+                                                    }
+                                                } else {
+                                                    tracing::info!(
+                                                        id = %candidate.id(),
+                                                        "使用者取消授權，已中止安裝第三方小工具套件"
+                                                    );
+                                                }
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(error = %err, "候選套件目錄驗證失敗");
+                                            }
+                                        }
+                                    }
+                                    for un_id in &res.uninstall_widget_ids {
+                                        // 使用者安裝的套件：刪除其套件目錄；內建套件：檔案隨主程式發行，
+                                        // 改記入隱藏清單（可還原）。兩者都做，移除後才不會退回內建版本
+                                        match uninstall_package(un_id, &user_packages_dir) {
+                                            Ok(removed_files) => {
+                                                if !persisted.removed_bundled.contains(un_id) {
+                                                    persisted.removed_bundled.push(un_id.clone());
+                                                }
+                                                tracing::info!(
+                                                    id = %un_id,
+                                                    removed_files,
+                                                    "已移除小工具套件"
+                                                );
+                                                packages_reloaded = true;
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(
+                                                    id = %un_id,
+                                                    error = %err,
+                                                    "移除小工具套件失敗"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if res.restore_bundled && !persisted.removed_bundled.is_empty()
+                                    {
+                                        persisted.removed_bundled.clear();
                                         packages_reloaded = true;
                                     }
-                                    Err(err) => {
-                                        tracing::warn!(error = %err, "獨立小工具套件安裝/升級失敗");
-                                    }
-                                }
-                            }
-                            for un_id in &res.uninstall_widget_ids {
-                                if uninstall_package(un_id, &user_packages_dir).unwrap_or(false) {
-                                    tracing::info!(id = %un_id, "已即時移除使用者獨立套件");
-                                    packages_reloaded = true;
-                                }
-                            }
-                            if packages_reloaded {
-                                let dirs =
-                                    resolve_package_search_dirs(opts.packages_dir.as_deref());
-                                registry = PackageRegistry::discover(&dirs);
-                            }
-
-                            // B. 即時寫入各小工具獨立設定檔（configs/<widget-id>.toml）
-                            active_theme = res.theme;
-                            locked = res.locked;
-                            hidden_all = res.hidden_all;
-                            persisted.theme = active_theme;
-                            persisted.locked = locked;
-                            persisted.enabled_widgets.clear();
-                            for wu in &res.widgets {
-                                if wu.enabled {
-                                    persisted.enabled_widgets.push(wu.widget_id.clone());
-                                }
-                                persisted
-                                    .widget_sizes
-                                    .insert(wu.widget_id.clone(), wu.selected_size);
-                                let _ = save_widget_config(
-                                    &configs_dir,
-                                    &wu.widget_id,
-                                    &wu.config_values,
-                                );
-                            }
-
-                            // C. 若啟用清單、卡片尺寸或套件版本改變，立即熱重載實例
-                            let next_specs = resolve_active_packages(&registry, &persisted);
-                            let specs_changed = packages_reloaded
-                                || next_specs.len() != active_specs.len()
-                                || next_specs.iter().zip(&active_specs).any(|(a, b)| {
-                                    a.0.id() != b.0.id()
-                                        || a.0.version() != b.0.version()
-                                        || a.1 != b.1
-                                });
-
-                            if specs_changed {
-                                active_specs = next_specs;
-                                let saved = persisted
-                                    .monitor_layouts
-                                    .get(&monitor_fp)
-                                    .map(Vec::as_slice);
-                                let prev_widgets = std::mem::take(&mut widgets);
-                                widgets = reconcile_widgets_live(
-                                    prev_widgets,
-                                    &gpu,
-                                    &wasm_host,
-                                    &active_specs,
-                                    shell.map(|s| s.def_view_host),
-                                    &monitors,
-                                    &desktop_icons,
-                                    opts,
-                                    saved,
-                                    &configs_dir,
-                                );
-                                sync_all_widget_exclusions(&mut widgets, &desktop_icons);
-                                worker = spawn_telemetry_worker_for_widgets(&widgets);
-                                let ts_now = current_unix_ms();
-                                let snap = worker.latest_snapshot();
-                                for w in &mut widgets {
-                                    if w.uses_wakeup_timer() {
-                                        let _ = w.sandbox.on_wakeup(ts_now);
-                                    }
-                                    let _ = w.sandbox.on_telemetry(&snap);
-                                }
-                            } else {
-                                for w in &mut widgets {
-                                    let mut fresh =
-                                        load_widget_config(&configs_dir, &w.pkg.manifest);
-                                    // 保留執行期動態注入之音訊輸出裝置狀態
-                                    if let Some(prev_audio) =
-                                        w.config_values.get("audio_devices_state")
-                                    {
-                                        fresh.insert(
-                                            "audio_devices_state".to_string(),
-                                            prev_audio.clone(),
+                                    if packages_reloaded {
+                                        let dirs = resolve_package_search_dirs(
+                                            opts.packages_dir.as_deref(),
+                                        );
+                                        registry = PackageRegistry::discover_excluding_bundled(
+                                            &dirs,
+                                            &persisted.removed_bundled,
                                         );
                                     }
-                                    let kv = serialize_config_kv(&fresh);
-                                    let _ = w.sandbox.on_config_changed(&kv);
-                                    w.config_values = fresh;
+
+                                    // B. 即時寫入各小工具獨立設定檔（configs/<widget-id>.toml）
+                                    active_theme = res.theme;
+                                    locked = res.locked;
+                                    hidden_all = res.hidden_all;
+                                    sonoma_fade = res.sonoma_fade;
+                                    persisted.theme = active_theme;
+                                    persisted.locked = locked;
+                                    persisted.sonoma_fade = sonoma_fade;
+                                    persisted.enabled_widgets.clear();
+                                    for wu in &res.widgets {
+                                        if res.uninstall_widget_ids.contains(&wu.widget_id) {
+                                            continue;
+                                        }
+                                        if wu.enabled {
+                                            persisted.enabled_widgets.push(wu.widget_id.clone());
+                                        }
+                                        persisted
+                                            .widget_sizes
+                                            .insert(wu.widget_id.clone(), wu.selected_size);
+                                        let _ = save_widget_config(
+                                            &configs_dir,
+                                            &wu.widget_id,
+                                            &wu.config_values,
+                                        );
+                                    }
+                                    // 剛安裝的小工具直接啟用（放不下時會在管理中心標示原因）
+                                    if let Some(new_id) = newly_installed {
+                                        if !persisted.enabled_widgets.contains(&new_id) {
+                                            persisted.enabled_widgets.push(new_id);
+                                        }
+                                    }
+
+                                    // C. 若啟用清單、卡片尺寸或套件版本改變，立即熱重載實例
+                                    let next_specs = resolve_active_packages(&registry, &persisted);
+                                    let specs_changed = packages_reloaded
+                                        || next_specs.len() != active_specs.len()
+                                        || next_specs.iter().zip(&active_specs).any(|(a, b)| {
+                                            a.0.id() != b.0.id()
+                                                || a.0.version() != b.0.version()
+                                                || a.1 != b.1
+                                        });
+
+                                    if specs_changed {
+                                        if let Some(ref mut preview) = drop_preview {
+                                            preview.hide();
+                                        }
+                                        active_specs = next_specs;
+                                        let saved = persisted
+                                            .monitor_layouts
+                                            .get(&monitor_fp)
+                                            .map(Vec::as_slice);
+                                        let fresh_notes = reconcile_widgets_live(
+                                            SpawnContext {
+                                                gpu: &gpu,
+                                                wasm_host: &wasm_host,
+                                                desktop_owner,
+                                                opts,
+                                                configs_dir: &configs_dir,
+                                            },
+                                            &mut widgets,
+                                            &active_specs,
+                                            &monitors,
+                                            &desktop_icons,
+                                            saved,
+                                        );
+                                        // 重新評估全部：先前放不下的項目可能因為有小工具被停用而放得下了
+                                        widget_notes.clear();
+                                        merge_widget_notes(
+                                            &mut widget_notes,
+                                            fresh_notes,
+                                            &widgets,
+                                            &active_specs,
+                                        );
+                                        sync_all_widget_exclusions(&mut widgets, &desktop_icons);
+                                        worker = spawn_telemetry_worker_for_widgets(&widgets);
+                                        last_telemetry_ts = 0;
+                                        let ts_now = current_unix_ms();
+                                        let snap = worker.latest_snapshot();
+                                        for w in &mut widgets {
+                                            if w.uses_wakeup_timer() {
+                                                let _ = w.sandbox.on_wakeup(ts_now);
+                                            }
+                                            let _ = w.sandbox.on_telemetry(&snap);
+                                            let init_actions = w.sandbox.take_host_actions();
+                                            if !init_actions.is_empty() {
+                                                let _ = dispatch_host_actions(
+                                                    w,
+                                                    &init_actions,
+                                                    &configs_dir,
+                                                    Some(&weather_tx),
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        for w in &mut widgets {
+                                            // 保留執行期由宿主注入的鍵值（音訊裝置、即時天氣、帳號同步結果等）
+                                            let fresh = refreshed_widget_config(w, &configs_dir);
+                                            let kv = serialize_config_kv(&fresh);
+                                            let _ = w.sandbox.on_config_changed(&kv);
+                                            w.next_wakeup_due_ms = 0;
+                                            let cfg_actions = w.sandbox.take_host_actions();
+                                            if !cfg_actions.is_empty() {
+                                                let _ = dispatch_host_actions(
+                                                    w,
+                                                    &cfg_actions,
+                                                    &configs_dir,
+                                                    Some(&weather_tx),
+                                                );
+                                            }
+                                            w.config_values = fresh;
+                                        }
+                                    }
+
+                                    // D. 立即執行小工具專屬動作
+                                    if dispatch_manager_actions(
+                                        &mut widgets,
+                                        &res.triggered_actions,
+                                        &configs_dir,
+                                        Some(&weather_tx),
+                                    ) {
+                                        worker.trigger_refresh();
+                                    }
+
+                                    for w in &mut widgets {
+                                        w.window.set_locked(locked);
+                                        if hidden_all {
+                                            w.window.hide();
+                                        } else {
+                                            w.window.show_no_activate();
+                                        }
+                                        w.animator.snap_to_full_opacity();
+                                        w.diff_cache = FrameDiffCache::default();
+                                        w.dirty = true;
+                                    }
+                                    worker.set_suspended(hidden_all);
+
+                                    if res.reset_layout {
+                                        desktop_icons = enumerate_desktop_icon_rects(shell);
+                                        last_icon_fp = desktop_icon_fingerprint(&desktop_icons);
+                                        let evicted = relayout_widgets_multi_monitor(
+                                            &gpu,
+                                            &mut widgets,
+                                            &monitors,
+                                            &desktop_icons,
+                                        );
+                                        merge_widget_notes(
+                                            &mut widget_notes,
+                                            evicted,
+                                            &widgets,
+                                            &active_specs,
+                                        );
+                                        sync_all_widget_exclusions(&mut widgets, &desktop_icons);
+                                    }
+                                    persist_widget_positions(
+                                        &layout_path,
+                                        &mut persisted,
+                                        &monitor_fp,
+                                        &widgets,
+                                        &monitors,
+                                    );
+                                    if !hidden_all {
+                                        dummy_w.clear();
+                                        dummy_d.clear();
+                                        let _ = render_dirty_widgets(
+                                            &gpu,
+                                            &mut paint_resources,
+                                            &mut widgets,
+                                            wallpaper.as_ref(),
+                                            active_theme,
+                                            current_unix_ms(),
+                                            &mut dummy_w,
+                                            &mut dummy_d,
+                                        );
+                                    }
+                                    false
                                 }
-                            }
-
-                            // D. 立即執行小工具專屬動作
-                            dispatch_manager_actions(
-                                &mut widgets,
-                                &res.triggered_actions,
-                                &configs_dir,
-                            );
-
-                            for w in &mut widgets {
-                                w.window.set_locked(locked);
-                                if hidden_all {
-                                    w.window.hide();
-                                } else {
-                                    w.window.show_no_activate();
-                                }
-                                // 模態管理視窗開啟期間不會執行主迴圈淡入補間，確保每張卡片皆以完全不透明 1.0 即刻繪製
-                                w.animator.snap_to_full_opacity();
-                                w.diff_cache = FrameDiffCache::default();
-                                w.dirty = true;
-                            }
-                            worker.set_suspended(hidden_all);
-
-                            if res.reset_layout {
-                                desktop_icons = enumerate_desktop_icon_rects(shell);
-                                last_icon_fp = desktop_icon_fingerprint(&desktop_icons);
-                                relayout_widgets_multi_monitor(
-                                    &gpu,
-                                    &mut widgets,
-                                    &monitors,
-                                    &desktop_icons,
-                                );
-                                sync_all_widget_exclusions(&mut widgets, &desktop_icons);
-                            }
-                            persist_widget_positions(
-                                &layout_path,
-                                &mut persisted,
-                                &monitor_fp,
-                                &widgets,
-                                &monitors,
-                            );
-                            // 立即將變更繪製提交至桌面（管理中心無須關閉即刻所見即所得）
-                            if !hidden_all {
-                                dummy_w.clear();
-                                dummy_d.clear();
-                                let _ = render_dirty_widgets(
-                                    &gpu,
-                                    &mut paint_resources,
-                                    &mut widgets,
-                                    wallpaper.as_ref(),
-                                    active_theme,
-                                    current_unix_ms(),
-                                    &mut dummy_w,
-                                    &mut dummy_d,
-                                );
                             }
                         };
 
                         let callbacks = ManagerHostCallbacks {
                             prompt_text: &mut prompt_cb,
                             pick_package_folder: &mut folder_cb,
-                            on_live_change: &mut live_cb,
+                            on_event: &mut event_cb,
                         };
                         let _ =
                             show_manager_center(&gpu, wallpaper.as_ref(), &center_input, callbacks);
+                        if let Some(ref mut preview) = drop_preview {
+                            preview.hide();
+                        }
                     }
                     TrayCommand::ToggleHideAll => {
                         hidden_all = !hidden_all;
+                        if hidden_all && peeking {
+                            peeking = false;
+                            for w in &mut widgets {
+                                w.window.set_peek_topmost(false);
+                            }
+                        }
                         for w in &widgets {
                             if hidden_all {
                                 w.window.hide();
@@ -991,6 +1286,22 @@ fn run_live_desktop_host(
                             }
                         }
                         worker.set_suspended(hidden_all);
+                    }
+                    TrayCommand::TogglePeek => {
+                        if hidden_all {
+                            hidden_all = false;
+                            for w in &widgets {
+                                w.window.show_no_activate();
+                            }
+                            worker.set_suspended(false);
+                        }
+                        peeking = !peeking;
+                        for w in &mut widgets {
+                            w.window.set_peek_topmost(peeking);
+                            if peeking && w.animator.set_sonoma_faded(false) {
+                                w.dirty = true;
+                            }
+                        }
                     }
                     TrayCommand::ToggleLockLayout => {
                         locked = !locked;
@@ -1010,16 +1321,21 @@ fn run_live_desktop_host(
                         let _ = save_layout_atomic(&layout_path, &persisted);
                     }
                     TrayCommand::ResetLayout => {
-                        monitors = enumerate_monitors();
+                        monitors = usable_monitors();
                         monitor_fp = compute_topology_fingerprint(&monitors);
                         desktop_icons = enumerate_desktop_icon_rects(shell);
                         last_icon_fp = desktop_icon_fingerprint(&desktop_icons);
-                        relayout_widgets_multi_monitor(
+                        let evicted = relayout_widgets_multi_monitor(
                             &gpu,
                             &mut widgets,
                             &monitors,
                             &desktop_icons,
                         );
+                        merge_widget_notes(&mut widget_notes, evicted, &widgets, &active_specs);
+                        // 下一輪主迴圈立即為尚未顯示的小工具重新找空位
+                        last_unplaced_retry = Instant::now()
+                            .checked_sub(UNPLACED_RETRY_INTERVAL)
+                            .unwrap_or_else(Instant::now);
                         sync_all_widget_exclusions(&mut widgets, &desktop_icons);
                         persist_widget_positions(
                             &layout_path,
@@ -1030,11 +1346,21 @@ fn run_live_desktop_host(
                         );
                     }
                     TrayCommand::DisplayTopologyChanged => {
-                        monitors = enumerate_monitors();
+                        monitors = usable_monitors();
                         monitor_fp = compute_topology_fingerprint(&monitors);
                         desktop_icons = enumerate_desktop_icon_rects(shell);
                         last_icon_fp = desktop_icon_fingerprint(&desktop_icons);
-                        adapt_widgets_to_monitors(&gpu, &mut widgets, &monitors, &desktop_icons);
+                        let evicted = adapt_widgets_to_monitors(
+                            &gpu,
+                            &mut widgets,
+                            &monitors,
+                            &desktop_icons,
+                        );
+                        merge_widget_notes(&mut widget_notes, evicted, &widgets, &active_specs);
+                        // 下一輪主迴圈立即為尚未顯示的小工具重新找空位
+                        last_unplaced_retry = Instant::now()
+                            .checked_sub(UNPLACED_RETRY_INTERVAL)
+                            .unwrap_or_else(Instant::now);
                         sync_all_widget_exclusions(&mut widgets, &desktop_icons);
                         persist_widget_positions(
                             &layout_path,
@@ -1051,15 +1377,80 @@ fn run_live_desktop_host(
                             }
                         }
                     }
+                    TrayCommand::WallpaperChanged => {
+                        if opts.backdrop == BackdropMode::SelfBlurredWallpaper {
+                            let pa = monitors
+                                .first()
+                                .map_or_else(primary_monitor_work_area, |m| m.bounds);
+                            wallpaper = WallpaperBlurCache::try_build_from_desktop(
+                                &gpu,
+                                u32::try_from(pa.width).unwrap_or(1920),
+                                u32::try_from(pa.height).unwrap_or(1080),
+                                28.0,
+                            )
+                            .ok()
+                            .flatten();
+                            for w in &mut widgets {
+                                w.diff_cache = FrameDiffCache::default();
+                                w.dirty = true;
+                            }
+                        }
+                    }
+                    TrayCommand::SystemSettingsChanged => {
+                        let next_theme = if is_system_high_contrast() {
+                            ThemeMode::HighContrast
+                        } else {
+                            persisted.theme
+                        };
+                        if next_theme != active_theme {
+                            active_theme = next_theme;
+                            for w in &mut widgets {
+                                w.diff_cache = FrameDiffCache::default();
+                                w.dirty = true;
+                            }
+                        }
+                    }
+                    TrayCommand::SessionLocked(locked_now) => {
+                        session_locked = locked_now;
+                        worker.set_suspended(hidden_all || session_locked || power_suspended);
+                        for w in &mut widgets {
+                            if locked_now {
+                                w.sandbox.on_suspend();
+                            } else {
+                                w.sandbox.on_resume();
+                                w.dirty = true;
+                            }
+                        }
+                    }
+                    TrayCommand::PowerSuspended => {
+                        power_suspended = true;
+                        worker.set_suspended(true);
+                        for w in &mut widgets {
+                            w.sandbox.on_suspend();
+                        }
+                    }
+                    TrayCommand::PowerResumed => {
+                        power_suspended = false;
+                        // SC-22：系統自睡眠/休眠喚醒後重建背景遙測執行緒與 PDH/網路控制代碼
+                        worker = spawn_telemetry_worker_for_widgets(&widgets);
+                        worker.set_suspended(hidden_all || session_locked);
+                        for w in &mut widgets {
+                            w.sandbox.on_resume();
+                            w.dirty = true;
+                        }
+                    }
+                    TrayCommand::PowerStatusChanged | TrayCommand::DevicesChanged => {
+                        worker.trigger_refresh();
+                    }
                     TrayCommand::Quit => quit_requested = true,
                 }
             }
-            tray_host.sync_menu_state(hidden_all, locked, active_theme);
+            tray_host.sync_menu_state(hidden_all, peeking, locked, active_theme);
         }
         if quit_requested {
             break;
         }
-        if hidden_all {
+        if hidden_all || session_locked || power_suspended {
             continue;
         }
 
@@ -1074,230 +1465,109 @@ fn run_live_desktop_host(
             continue;
         }
 
-        let batch = if got_telemetry {
-            Some(worker.latest_snapshot())
-        } else {
-            None
-        };
-        let ts = current_unix_ms();
-
-        // 1. 若有小工具剛開始拖移，立即刷新最新桌面圖示與其他小工具邊界作為即時防碰撞禁區
-        let mut any_drag_started = false;
-        for w in &mut widgets {
-            if w.window.take_drag_started() {
-                w.glide = None;
-                any_drag_started = true;
-            }
-        }
-        if any_drag_started {
-            desktop_icons = enumerate_desktop_icon_rects(shell);
-            last_icon_fp = desktop_icon_fingerprint(&desktop_icons);
-            sync_all_widget_exclusions(&mut widgets, &desktop_icons);
-        }
-
-        // 2. 處理拖移放開後的多螢幕 DPI 適配、桌面圖示避讓與零重繪彈簧磁吸滑移
-        let mut any_drag_snapped = false;
-        let current_rects: Vec<RectI32> = widgets.iter().map(|w| w.window.screen_rect()).collect();
-        for idx in 0..widgets.len() {
-            if widgets[idx].window.take_drag_finished() {
-                if !any_drag_snapped {
-                    desktop_icons = enumerate_desktop_icon_rects(shell);
-                    last_icon_fp = desktop_icon_fingerprint(&desktop_icons);
-                }
-                any_drag_snapped = true;
-                let drag_end = current_rects[idx];
-                let others: Vec<RectI32> = current_rects
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(j, &r)| (j != idx).then_some(r))
-                    .collect();
-                let target_mon = find_monitor_for_rect(&monitors, drag_end)
-                    .or_else(|| monitors.first())
-                    .cloned();
-                if let Some(mon) = target_mon {
-                    let mon_grid = GridConfig::for_monitor(mon.work_area, mon.dpi_scale);
-                    let candidate = mon_grid.snap_to_work_area(
-                        drag_end.x,
-                        drag_end.y,
-                        widgets[idx].size,
-                        mon.work_area,
-                    );
-                    let blocked = others.iter().any(|r| r.intersects(candidate))
-                        || desktop_icons.iter().any(|ic| ic.intersects(candidate));
-                    let snapped = if blocked {
-                        mon_grid
-                            .find_nearest_non_overlapping_slot(
-                                drag_end.x,
-                                drag_end.y,
-                                widgets[idx].size,
-                                mon.work_area,
-                                &others,
-                                &desktop_icons,
-                            )
-                            .unwrap_or(candidate)
-                    } else {
-                        candidate
-                    };
-                    let size_changed =
-                        snapped.width != drag_end.width || snapped.height != drag_end.height;
-                    widgets[idx].window.set_dpi(mon.dpi);
-                    let (throw_x, throw_y) = widgets[idx].window.take_drag_release_velocity();
-                    if size_changed {
-                        widgets[idx].glide = None;
-                        widgets[idx].window.move_to(snapped);
-                        let _ = widgets[idx].surface.resize(
-                            &gpu,
-                            u32::try_from(snapped.width).unwrap_or(1),
-                            u32::try_from(snapped.height).unwrap_or(1),
-                        );
-                        widgets[idx].dirty = true;
-                    } else if let Some(glide) =
-                        WindowGlide::start_with_velocity(drag_end, snapped, throw_x, throw_y)
-                    {
-                        widgets[idx].glide = Some(glide);
-                    } else {
-                        widgets[idx].window.move_to(snapped);
-                    }
-                    widgets[idx].monitor = monitor_id_for_window(widgets[idx].window.hwnd());
-                    widgets[idx].monitor_device = mon.device_name;
-                }
-            }
-        }
-        if any_drag_snapped {
-            sync_all_widget_exclusions(&mut widgets, &desktop_icons);
-            persist_widget_positions(
-                &layout_path,
-                &mut persisted,
-                &monitor_fp,
-                &widgets,
+        // 桌面曾經放不下的小工具：空間可能因圖示移動、解析度或工作列改變而釋出，定期重新嘗試
+        if widget_notes.values().any(|note| note == NOTE_NO_ROOM)
+            && last_unplaced_retry.elapsed() >= UNPLACED_RETRY_INTERVAL
+            && !widgets
+                .iter()
+                .any(|w| w.window.is_dragging() || w.glide.is_some())
+        {
+            last_unplaced_retry = Instant::now();
+            let retry_specs: Vec<(InstalledWidgetPackage, WidgetSize)> = active_specs
+                .iter()
+                .filter(|(pkg, _)| {
+                    widget_notes
+                        .get(pkg.id())
+                        .is_none_or(|note| note == NOTE_NO_ROOM)
+                })
+                .cloned()
+                .collect();
+            let first_new = widgets.len();
+            let fresh_notes = spawn_missing_widgets(
+                SpawnContext {
+                    gpu: &gpu,
+                    wasm_host: &wasm_host,
+                    desktop_owner,
+                    opts,
+                    configs_dir: &configs_dir,
+                },
+                &mut widgets,
+                &retry_specs,
                 &monitors,
+                &desktop_icons,
+                persisted
+                    .monitor_layouts
+                    .get(&monitor_fp)
+                    .map(Vec::as_slice),
+                false,
             );
-        }
-
-        // 3. 推進零重繪彈簧滑移（純 DComp 視窗位移動畫，0% Direct2D CPU 重繪開銷）
-        let frame_now = Instant::now();
-        let mut any_glide_settled = false;
-        for w in &mut widgets {
-            if let Some(mut glide) = w.glide {
-                let ((nx, ny), settled) = glide.step(frame_now);
-                if settled {
-                    w.window.move_to(glide.target);
-                    w.glide = None;
-                    any_glide_settled = true;
-                } else {
-                    w.window.glide_to_pos(nx, ny);
-                    w.glide = Some(glide);
-                }
-            }
-        }
-        if any_glide_settled {
-            sync_all_widget_exclusions(&mut widgets, &desktop_icons);
-        }
-
-        // 4. 低開銷背景桌面圖示變動守護（每 2.5 秒且完全靜止時檢查；若新增/排列圖示與小工具重疊則平滑閃避）
-        let any_busy = widgets
-            .iter()
-            .any(|w| w.window.is_dragging() || w.glide.is_some());
-        if !any_busy && last_icon_poll.elapsed() >= Duration::from_millis(2500) {
-            last_icon_poll = Instant::now();
-            let latest_icons = enumerate_desktop_icon_rects(shell);
-            let fp = desktop_icon_fingerprint(&latest_icons);
-            if fp != last_icon_fp {
-                last_icon_fp = fp;
-                desktop_icons = latest_icons;
-                let moved =
-                    dodge_overlapping_desktop_icons(&mut widgets, &monitors, &desktop_icons);
+            merge_widget_notes(&mut widget_notes, fresh_notes, &widgets, &active_specs);
+            if widgets.len() > first_new {
+                worker = spawn_telemetry_worker_for_widgets(&widgets);
+                last_telemetry_ts = 0;
+                activate_new_widgets(
+                    &mut widgets,
+                    first_new,
+                    locked,
+                    hidden_all,
+                    &worker.latest_snapshot(),
+                    &configs_dir,
+                    &weather_tx,
+                );
                 sync_all_widget_exclusions(&mut widgets, &desktop_icons);
-                if moved {
-                    persist_widget_positions(
-                        &layout_path,
-                        &mut persisted,
-                        &monitor_fp,
-                        &widgets,
-                        &monitors,
-                    );
-                }
+                persist_widget_positions(
+                    &layout_path,
+                    &mut persisted,
+                    &monitor_fp,
+                    &widgets,
+                    &monitors,
+                );
             }
         }
 
-        // 5. 每幀按 MonitorId 快取全螢幕檢查結果，避免多個小工具重複查詢 Win32 API
-        let mut fullscreen_cache: Vec<(MonitorId, bool)> = Vec::with_capacity(monitors.len());
-        for w in &mut widgets {
-            if let Some(resize) = w.window.take_pending_resize() {
-                let _ = w.surface.resize(&gpu, resize.width_px, resize.height_px);
-                w.monitor = monitor_id_for_window(w.window.hwnd());
-                w.dirty = true;
-            }
-
-            if let Some((cx, cy)) = w.window.take_last_click_dip() {
-                if let Some(action_id) = hit_test_action(&w.last_primitives, cx, cy) {
-                    if w.sandbox
-                        .on_action(action_id, None)
-                        .is_ok_and(|(dirty, _)| dirty)
-                    {
-                        w.dirty = true;
-                    }
-                    let host_actions = w.sandbox.take_host_actions();
-                    dispatch_host_actions(w, &host_actions, &configs_dir);
-                }
-            }
-
-            let mon_id = w.monitor;
-            let covered = if let Some(&(_, c)) = fullscreen_cache.iter().find(|(m, _)| *m == mon_id)
-            {
-                c
-            } else {
-                let c = is_monitor_covered_by_fullscreen(mon_id);
-                fullscreen_cache.push((mon_id, c));
-                c
-            };
-            if covered {
-                continue;
-            }
-
-            if let Some(ref b) = batch {
-                if w.sandbox.on_telemetry(b).is_ok_and(|(dirty, _)| dirty) {
-                    w.dirty = true;
-                }
-            }
-            if w.uses_wakeup_timer() && w.sandbox.on_wakeup(ts).is_ok_and(|(dirty, _)| dirty) {
-                w.dirty = true;
-            }
-        }
-
-        dummy_w.clear();
-        dummy_d.clear();
-        if let Err(RenderError::DeviceLost(reason)) = render_dirty_widgets(
+        let (_, device_lost) = step_desktop_widgets_frame(
             &gpu,
             &mut paint_resources,
-            &mut widgets,
             wallpaper.as_ref(),
+            &mut widgets,
+            &mut widget_notes,
+            &mut drop_preview,
+            &monitors,
+            shell,
+            &mut desktop_icons,
+            &mut last_icon_fp,
+            &mut last_icon_poll,
+            &mut persisted,
+            &layout_path,
+            &monitor_fp,
+            &configs_dir,
+            &worker,
+            &mut last_telemetry_ts,
+            &weather_tx,
+            &weather_rx,
             active_theme,
-            ts,
+            sonoma_fade,
+            peeking,
             &mut dummy_w,
             &mut dummy_d,
-        ) {
+        );
+        if let Some(reason) = device_lost {
             tracing::warn!(reason = %reason, "偵測到 GPU 裝置遺失，開始重建所有表面");
             gpu = SharedGpuDevice::new()?;
             paint_resources = PaintResourceCache::new(&gpu);
             if opts.backdrop == BackdropMode::SelfBlurredWallpaper {
                 wallpaper = WallpaperBlurCache::try_build_from_desktop(
                     &gpu,
-                    u32::try_from(primary_area.width).unwrap_or(1920),
-                    u32::try_from(primary_area.height).unwrap_or(1080),
+                    u32::try_from(wallpaper_area.width).unwrap_or(1920),
+                    u32::try_from(wallpaper_area.height).unwrap_or(1080),
                     28.0,
                 )
                 .ok()
                 .flatten();
             }
             for w in &mut widgets {
-                let r = w.window.screen_rect();
-                w.surface = WidgetSurface::attach(
-                    &gpu,
-                    w.window.hwnd(),
-                    u32::try_from(r.width).unwrap_or(1),
-                    u32::try_from(r.height).unwrap_or(1),
-                )?;
+                let (surface_w, surface_h) = w.window.surface_size_px();
+                w.surface = WidgetSurface::attach(&gpu, w.window.hwnd(), surface_w, surface_h)?;
                 w.diff_cache = FrameDiffCache::default();
                 w.dirty = true;
             }
@@ -1308,15 +1578,312 @@ fn run_live_desktop_host(
     Ok(())
 }
 
+/// 單幀桌面小工具互動、磁吸落點預覽、彈簧歸位、遙測同步與繪製核心。
+///
+/// 同時由主迴圈與管理中心開啟期間的 `ManagerHostEvent::DesktopTick` 呼叫，
+/// 徹底確保管理中心顯示時拖移卡片之「落點預覽框」與「自動彈簧歸位」均 100% 即時運作。
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn step_desktop_widgets_frame(
+    gpu: &SharedGpuDevice,
+    paint_resources: &mut PaintResourceCache,
+    wallpaper: Option<&WallpaperBlurCache>,
+    widgets: &mut Vec<ActiveWidget>,
+    widget_notes: &mut WidgetNotes,
+    drop_preview: &mut Option<DropPreviewWindow>,
+    monitors: &[MonitorDescriptor],
+    shell: Option<DesktopShellHandles>,
+    desktop_icons: &mut Vec<RectI32>,
+    last_icon_fp: &mut u64,
+    last_icon_poll: &mut Instant,
+    persisted: &mut PersistedLayout,
+    layout_path: &Path,
+    monitor_fp: &str,
+    configs_dir: &Path,
+    worker: &TelemetryWorker,
+    last_telemetry_ts: &mut u64,
+    weather_tx: &mpsc::Sender<LiveUpdate>,
+    weather_rx: &mpsc::Receiver<LiveUpdate>,
+    active_theme: ThemeMode,
+    sonoma_fade: bool,
+    peeking: bool,
+    dummy_w: &mut Vec<u64>,
+    dummy_d: &mut Vec<u64>,
+) -> (bool, Option<String>) {
+    // 0. 接收背景 WinHTTP 天氣同步結果並寫入對應小工具設定通道（零 UI 阻塞）
+    while let Ok(update) = weather_rx.try_recv() {
+        for w in widgets.iter_mut().filter(|w| w.id() == update.widget_id) {
+            w.config_values
+                .insert(update.key.clone(), update.value.clone());
+            let kv = serialize_config_kv(&w.config_values);
+            let _ = w.sandbox.on_config_changed(&kv);
+            w.next_wakeup_due_ms = 0;
+            w.dirty = true;
+        }
+    }
+
+    let snap = worker.latest_snapshot();
+    let batch = if snap.timestamp_ms != 0 && snap.timestamp_ms != *last_telemetry_ts {
+        *last_telemetry_ts = snap.timestamp_ms;
+        if let Some(ref bat) = snap.battery {
+            worker.set_power_saver_mode(bat.battery_saver);
+        }
+        Some(snap)
+    } else {
+        None
+    };
+    // 進階效能批次（每核心／處理序排行／磁碟活動等）僅在有新遙測時讀取；未宣告對應權限者由執行期遮罩
+    let performance = batch.as_ref().map(|_| worker.latest_performance_snapshot());
+    let ts = current_unix_ms();
+
+    // 1. 若有小工具正在拖移，即時刷新禁區並於目標磁吸網格顯示 Apple 風格半透明落點預覽框
+    let mut any_drag_started = false;
+    let mut dragging_idx: Option<usize> = None;
+    for (idx, w) in widgets.iter_mut().enumerate() {
+        if w.window.take_drag_started() {
+            w.glide = None;
+            any_drag_started = true;
+            let _ = w.animator.set_lifted(true);
+        }
+        if w.window.is_dragging() {
+            dragging_idx = Some(idx);
+        }
+    }
+    if any_drag_started {
+        *desktop_icons = enumerate_desktop_icon_rects(shell);
+        *last_icon_fp = desktop_icon_fingerprint(desktop_icons);
+        sync_all_widget_exclusions(widgets, desktop_icons);
+    }
+
+    // 2. 處理拖移中即時落點預覽與放開後的多螢幕 DPI 適配、桌面圖示避讓與零重繪彈簧磁吸滑移
+    let mut any_drag_snapped = false;
+    let current_rects: Vec<RectI32> = widgets.iter().map(|w| w.window.screen_rect()).collect();
+    if let Some(d_idx) = dragging_idx {
+        if let Some(preview) = drop_preview.as_mut() {
+            let others = occupied_rects(widgets, Some(d_idx));
+            let anchor = PlacementAnchor::Near {
+                device: "",
+                rect: current_rects[d_idx],
+            };
+            // 預覽框顯示放開後實際會落下的位置；整個桌面都沒有空位時顯示原位（放開會回到原位）
+            match find_free_placement(
+                monitors,
+                anchor,
+                widgets[d_idx].size,
+                &others,
+                desktop_icons,
+            ) {
+                Some((mon, slot)) => preview.show_at(slot, grid_for(mon).scale()),
+                None => preview.show_at(widgets[d_idx].home, widgets[d_idx].window.dpi_scale()),
+            }
+        }
+    } else if let Some(preview) = drop_preview.as_mut() {
+        preview.hide();
+    }
+
+    for idx in 0..widgets.len() {
+        if widgets[idx].window.take_drag_finished() {
+            let _ = widgets[idx].animator.set_lifted(false);
+            if !any_drag_snapped {
+                *desktop_icons = enumerate_desktop_icon_rects(shell);
+                *last_icon_fp = desktop_icon_fingerprint(desktop_icons);
+            }
+            any_drag_snapped = true;
+            let others = occupied_rects(widgets, Some(idx));
+            let anchor = PlacementAnchor::Near {
+                device: "",
+                rect: current_rects[idx],
+            };
+            let throw = widgets[idx].window.take_drag_release_velocity();
+            if let Some((mon, snapped)) =
+                find_free_placement(monitors, anchor, widgets[idx].size, &others, desktop_icons)
+            {
+                move_widget_to(gpu, &mut widgets[idx], mon, snapped, throw);
+            } else {
+                // 沒有任何不重疊的落點：回到拖移前的位置，絕不疊在其他小工具或圖示上
+                let home = widgets[idx].home;
+                let home_mon = monitors
+                    .iter()
+                    .find(|m| m.device_name == widgets[idx].monitor_device)
+                    .or_else(|| find_monitor_for_rect(monitors, home))
+                    .or_else(|| monitors.first());
+                if let Some(mon) = home_mon {
+                    move_widget_to(gpu, &mut widgets[idx], mon, home, (0.0, 0.0));
+                }
+            }
+        }
+    }
+    if any_drag_snapped {
+        sync_all_widget_exclusions(widgets, desktop_icons);
+        persist_widget_positions(layout_path, persisted, monitor_fp, widgets, monitors);
+    }
+
+    // 3. 推進零重繪彈簧滑移（純 DComp 視窗位移動畫，0% Direct2D CPU 重繪開銷）
+    let frame_now = Instant::now();
+    let mut any_glide_settled = false;
+    for w in widgets.iter_mut() {
+        if let Some(mut glide) = w.glide {
+            let ((nx, ny), settled) = glide.step(frame_now);
+            if settled {
+                w.window.move_to(glide.target);
+                w.glide = None;
+                w.diff_cache = FrameDiffCache::default();
+                w.dirty = true;
+                any_glide_settled = true;
+            } else {
+                w.window.glide_to_pos(nx, ny);
+                w.glide = Some(glide);
+            }
+        }
+    }
+    if any_glide_settled {
+        sync_all_widget_exclusions(widgets, desktop_icons);
+    }
+
+    // 4. 低開銷背景桌面圖示變動守護
+    let any_busy = widgets
+        .iter()
+        .any(|w| w.window.is_dragging() || w.glide.is_some());
+    if !any_busy && last_icon_poll.elapsed() >= Duration::from_millis(2500) {
+        *last_icon_poll = Instant::now();
+        let latest_icons = enumerate_desktop_icon_rects(shell);
+        let fp = desktop_icon_fingerprint(&latest_icons);
+        if fp != *last_icon_fp {
+            *last_icon_fp = fp;
+            *desktop_icons = latest_icons;
+            let (moved, evicted) =
+                dodge_overlapping_desktop_icons(gpu, widgets, monitors, desktop_icons);
+            widget_notes.extend(evicted);
+            sync_all_widget_exclusions(widgets, desktop_icons);
+            if moved {
+                persist_widget_positions(layout_path, persisted, monitor_fp, widgets, monitors);
+            }
+        }
+    }
+
+    // 5. 每幀按 MonitorId 快取全螢幕檢查、套用 Sonoma 前景淡化與按鈕懸停微互動
+    let should_sonoma_fade = sonoma_fade && !peeking && !is_desktop_foreground();
+    let mut fullscreen_cache: Vec<(MonitorId, bool)> = Vec::with_capacity(monitors.len());
+    let mut trigger_worker_refresh = false;
+    for w in widgets.iter_mut() {
+        if w.animator.set_sonoma_faded(should_sonoma_fade) {
+            w.dirty = true;
+        }
+        if let Some(hover_opt) = w.window.take_hover_change() {
+            let hovered_id =
+                hover_opt.and_then(|(hx, hy)| hit_test_action(&w.last_primitives, hx, hy));
+            let _ = w.animator.set_hovered_action(hovered_id);
+        }
+        if let Some(press_opt) = w.window.take_press_change() {
+            let pressed_id =
+                press_opt.and_then(|(px, py)| hit_test_action(&w.last_primitives, px, py));
+            let _ = w.animator.set_pressed_action(pressed_id);
+        }
+        let _wheel_delta = w.window.take_wheel_delta();
+
+        if let Some(resize) = w.window.take_pending_resize() {
+            let _ = w.surface.resize(gpu, resize.width_px, resize.height_px);
+            w.monitor = monitor_id_for_window(w.window.hwnd());
+            w.dirty = true;
+        }
+
+        if let Some((cx, cy)) = w.window.take_last_click_dip() {
+            if let Some(action_id) = hit_test_action(&w.last_primitives, cx, cy) {
+                if action_id == "retry_widget" && w.sandbox.circuit_breaker().is_open() {
+                    w.sandbox.reset_circuit_breaker();
+                    w.diff_cache = FrameDiffCache::default();
+                    w.dirty = true;
+                } else if w
+                    .sandbox
+                    .on_action(action_id, None)
+                    .is_ok_and(|(dirty, _)| dirty)
+                {
+                    w.dirty = true;
+                }
+                let host_actions = w.sandbox.take_host_actions();
+                if dispatch_host_actions(w, &host_actions, configs_dir, Some(weather_tx)) {
+                    trigger_worker_refresh = true;
+                }
+            }
+        }
+
+        let mon_id = w.monitor;
+        let covered = if let Some(&(_, c)) = fullscreen_cache.iter().find(|(m, _)| *m == mon_id) {
+            c
+        } else {
+            let c = is_monitor_covered_by_fullscreen(mon_id);
+            fullscreen_cache.push((mon_id, c));
+            c
+        };
+        if covered {
+            continue;
+        }
+
+        if let (Some(b), Some(p)) = (batch.as_ref(), performance.as_ref()) {
+            if w.sandbox
+                .on_telemetry_with_performance(b, p)
+                .is_ok_and(|(dirty, _)| dirty)
+            {
+                w.dirty = true;
+            }
+        }
+        // 定點喚醒：只在小工具預約的時間（預設為下一個整秒）才跨越 WASM 邊界
+        if w.uses_wakeup_timer() && ts >= w.next_wakeup_due_ms {
+            let _ = w.sandbox.take_next_wakeup_ms();
+            if w.sandbox.on_wakeup(ts).is_ok_and(|(dirty, _)| dirty) {
+                w.dirty = true;
+            }
+            w.next_wakeup_due_ms = next_wakeup_due(ts, w.sandbox.take_next_wakeup_ms());
+        }
+        let wake_actions = w.sandbox.take_host_actions();
+        if !wake_actions.is_empty()
+            && dispatch_host_actions(w, &wake_actions, configs_dir, Some(weather_tx))
+        {
+            trigger_worker_refresh = true;
+        }
+    }
+    if trigger_worker_refresh {
+        worker.trigger_refresh();
+    }
+
+    dummy_w.clear();
+    dummy_d.clear();
+    let device_lost = if let Err(RenderError::DeviceLost(reason)) = render_dirty_widgets(
+        gpu,
+        paint_resources,
+        widgets,
+        wallpaper,
+        active_theme,
+        ts,
+        dummy_w,
+        dummy_d,
+    ) {
+        Some(reason)
+    } else {
+        None
+    };
+
+    let preview_animating = drop_preview
+        .as_mut()
+        .is_some_and(|preview| preview.tick(Instant::now()));
+    let active_motion = preview_animating
+        || widgets
+            .iter()
+            .any(|w| w.window.is_dragging() || w.glide.is_some() || w.animator.is_animating());
+    (active_motion, device_lost)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_manager_input(
     registry: &PackageRegistry,
     active_widgets: &[ActiveWidget],
+    active_specs: &[(InstalledWidgetPackage, WidgetSize)],
+    widget_notes: &WidgetNotes,
     persisted: &PersistedLayout,
     configs_dir: &Path,
     theme: ThemeMode,
     locked: bool,
     hidden_all: bool,
+    sonoma_fade: bool,
     monitors: &[MonitorDescriptor],
     latest_snap: &MaskedTelemetryBatch,
 ) -> ManagerCenterInput {
@@ -1352,9 +1919,11 @@ fn build_manager_input(
         .into_iter()
         .map(|pkg| {
             let active = active_widgets.iter().find(|w| w.id() == pkg.id());
-            let enabled = active.is_some();
-            let selected_size = active
-                .map(|w| w.size)
+            // 「已啟用」以使用者的啟用清單為準：桌面放不下而暫未顯示的小工具仍是啟用狀態
+            let spec = active_specs.iter().find(|(p, _)| p.id() == pkg.id());
+            let enabled = spec.is_some();
+            let selected_size = spec
+                .map(|(_, size)| *size)
                 .or_else(|| persisted.widget_sizes.get(pkg.id()).copied())
                 .filter(|s| pkg.manifest.widget.sizes.contains(s))
                 .unwrap_or(pkg.manifest.widget.default_size);
@@ -1368,6 +1937,7 @@ fn build_manager_input(
                 enabled,
                 selected_size,
                 config_values,
+                status_note: widget_notes.get(pkg.id()).cloned(),
             }
         })
         .collect();
@@ -1376,10 +1946,12 @@ fn build_manager_input(
         theme,
         locked,
         hidden_all,
+        sonoma_fade,
         topology_summary: format_topology_summary(monitors),
         health_summary,
         wireless_summary,
         widgets,
+        removed_bundled_count: persisted.removed_bundled.len(),
     }
 }
 
@@ -1388,17 +1960,22 @@ fn dispatch_manager_actions(
     widgets: &mut [ActiveWidget],
     actions: &[ManagerActionTrigger],
     configs_dir: &Path,
-) {
+    weather_tx: Option<&mpsc::Sender<LiveUpdate>>,
+) -> bool {
+    let mut needs_refresh = false;
     for trigger in actions {
         if let Some(w) = widgets.iter_mut().find(|w| w.id() == trigger.widget_id) {
             let _ = w
                 .sandbox
                 .on_action(&trigger.action_id, trigger.payload.as_deref());
             let host_actions = w.sandbox.take_host_actions();
-            dispatch_host_actions(w, &host_actions, configs_dir);
+            if dispatch_host_actions(w, &host_actions, configs_dir, weather_tx) {
+                needs_refresh = true;
+            }
             w.dirty = true;
         }
     }
+    needs_refresh
 }
 
 /// 處理所有 `audio/*` Core Audio 混音器與主音量 Host API 指令。
@@ -1447,11 +2024,16 @@ fn handle_audio_host_action(widget: &mut ActiveWidget, action_path: &str) -> boo
 }
 
 /// 通用 Host API 動作分派（主程式只實作標準 API，不耦合特定小工具程式碼）。
+///
+/// 回傳 `true` 代表動作已影響系統遙測狀態（例如 SMTC 媒體切換），建議立刻喚醒背景遙測更新。
+#[allow(clippy::too_many_lines)]
 fn dispatch_host_actions(
     widget: &mut ActiveWidget,
     actions: &[HostActionRequest],
     configs_dir: &Path,
-) {
+    weather_tx: Option<&mpsc::Sender<LiveUpdate>>,
+) -> bool {
+    let mut needs_telemetry_refresh = false;
     for req in actions {
         match req {
             HostActionRequest::ClipboardWrite(text) => {
@@ -1467,30 +2049,76 @@ fn dispatch_host_actions(
                         let _ = save_widget_config(configs_dir, widget.id(), &widget.config_values);
                         continue;
                     }
+                    if let Some(city_raw) = action_path.strip_prefix("weather/sync?") {
+                        if let Some(tx) = weather_tx {
+                            let tx_bg = tx.clone();
+                            let target_id = widget.id().to_string();
+                            let city = city_raw.trim().to_string();
+                            let _ = std::thread::Builder::new()
+                                .name("deskkit-weather-sync".to_string())
+                                .spawn(move || match fetch_live_weather_state(&city) {
+                                    Ok(state) => {
+                                        let _ = tx_bg.send(LiveUpdate {
+                                            widget_id: target_id,
+                                            key: "weather_live_state".to_string(),
+                                            value: state.to_wire_string(),
+                                        });
+                                    }
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            city = %city,
+                                            error = %err,
+                                            "Open-Meteo 即時天氣同步略過（離線或連線逾時）"
+                                        );
+                                    }
+                                });
+                        }
+                        continue;
+                    }
+                    if let (Some(tx), Some(data_dir)) = (weather_tx, configs_dir.parent()) {
+                        let ctx = deskkit_connect::ActionContext {
+                            widget_id: widget.id(),
+                            config: &widget.config_values,
+                            data_dir,
+                        };
+                        if deskkit_connect::dispatch(action_path, &ctx, tx) {
+                            continue;
+                        }
+                    }
                     if handle_audio_host_action(widget, action_path) {
+                        needs_telemetry_refresh = true;
                         continue;
                     }
                     match action_path.trim() {
+                        "media/play-pause" => {
+                            let _ = std::thread::Builder::new()
+                                .name("deskkit-smtc-ctrl".to_string())
+                                .spawn(|| {
+                                    let _ = control_media_playback(MediaControlCommand::PlayPause);
+                                });
+                            needs_telemetry_refresh = true;
+                        }
+                        "media/next" => {
+                            let _ = std::thread::Builder::new()
+                                .name("deskkit-smtc-ctrl".to_string())
+                                .spawn(|| {
+                                    let _ = control_media_playback(MediaControlCommand::Next);
+                                });
+                            needs_telemetry_refresh = true;
+                        }
+                        "media/prev" => {
+                            let _ = std::thread::Builder::new()
+                                .name("deskkit-smtc-ctrl".to_string())
+                                .spawn(|| {
+                                    let _ = control_media_playback(MediaControlCommand::Previous);
+                                });
+                            needs_telemetry_refresh = true;
+                        }
                         "power/lock" => {
                             let _ = lock_workstation();
                         }
                         "system/taskmgr" => {
                             let _ = open_task_manager();
-                        }
-                        "ai/sync" => {
-                            if let Some(synced) = sync_local_ai_usage_json(configs_dir) {
-                                for (k, v) in synced {
-                                    widget.config_values.insert(k, v);
-                                }
-                                let _ = save_widget_config(
-                                    configs_dir,
-                                    widget.id(),
-                                    &widget.config_values,
-                                );
-                                let kv = serialize_config_kv(&widget.config_values);
-                                let _ = widget.sandbox.on_config_changed(&kv);
-                                widget.dirty = true;
-                            }
                         }
                         "devices/copy-report" => {
                             let devs = deskkit_telemetry::collect_wireless_batteries();
@@ -1521,7 +2149,14 @@ fn dispatch_host_actions(
                                     widget.dirty = true;
                                 }
                                 let follow_up = widget.sandbox.take_host_actions();
-                                dispatch_host_actions(widget, &follow_up, configs_dir);
+                                if dispatch_host_actions(
+                                    widget,
+                                    &follow_up,
+                                    configs_dir,
+                                    weather_tx,
+                                ) {
+                                    needs_telemetry_refresh = true;
+                                }
                             }
                         }
                         _ => {}
@@ -1532,6 +2167,7 @@ fn dispatch_host_actions(
             }
         }
     }
+    needs_telemetry_refresh
 }
 
 /// 實機效能基準壓測（`--benchmark`，全由獨立套件 WASM AOT 載入）。
@@ -1544,12 +2180,17 @@ fn run_live_benchmark(
     enable_per_monitor_dpi_v2();
     let duration_secs = opts.duration_secs.unwrap_or(12);
     let shell = locate_desktop_shell().ok();
-    let monitors = enumerate_monitors();
+    let monitors = usable_monitors();
     let primary_area = monitors
         .first()
         .map_or_else(primary_monitor_work_area, |m| m.work_area);
 
     let gpu = SharedGpuDevice::new()?;
+    tracing::debug!(
+        phase = "gpu",
+        elapsed_ms = process_started.elapsed().as_millis(),
+        "啟動階段"
+    );
     let wallpaper = if opts.backdrop == BackdropMode::SelfBlurredWallpaper {
         WallpaperBlurCache::try_build_from_desktop(
             &gpu,
@@ -1563,7 +2204,17 @@ fn run_live_benchmark(
         None
     };
 
+    tracing::debug!(
+        phase = "wallpaper",
+        elapsed_ms = process_started.elapsed().as_millis(),
+        "啟動階段"
+    );
     let wasm_host = WasmComponentHost::new(SandboxLimits::default())?;
+    tracing::debug!(
+        phase = "wasm_host",
+        elapsed_ms = process_started.elapsed().as_millis(),
+        "啟動階段"
+    );
     let all_pkgs = registry.all();
     let mut specs = Vec::with_capacity(opts.widget_count);
     for i in 0..opts.widget_count {
@@ -1573,18 +2224,39 @@ fn run_live_benchmark(
 
     let configs_dir = default_widget_configs_dir();
     let bench_icons = enumerate_desktop_icon_rects(shell);
-    let mut widgets = spawn_widgets(
-        &gpu,
-        &wasm_host,
+    let mut widgets: Vec<ActiveWidget> = Vec::with_capacity(specs.len());
+    let not_shown = spawn_missing_widgets(
+        SpawnContext {
+            gpu: &gpu,
+            wasm_host: &wasm_host,
+            desktop_owner: shell.map(|s| s.def_view_host),
+            opts,
+            configs_dir: &configs_dir,
+        },
+        &mut widgets,
         &specs,
-        shell.map(|s| s.def_view_host),
         &monitors,
         &bench_icons,
-        opts,
         None,
-        &configs_dir,
-    )?;
+        true,
+    );
+    if !not_shown.is_empty() {
+        println!(
+            "[BENCH] 注意：要求 {} 個小工具，其中 {} 個因桌面已無空位或載入失敗未顯示；以下數據僅涵蓋實際顯示的 {} 個",
+            specs.len(),
+            not_shown.len(),
+            widgets.len()
+        );
+    }
+    if widgets.is_empty() {
+        bail!("基準測試無法顯示任何小工具（桌面沒有空位或套件載入失敗）");
+    }
 
+    tracing::debug!(
+        phase = "spawn_widgets",
+        elapsed_ms = process_started.elapsed().as_millis(),
+        "啟動階段"
+    );
     let mut paint_resources = PaintResourceCache::new(&gpu);
     let mut wasm_samples_us = Vec::with_capacity(256);
     let mut draw_samples_us = Vec::with_capacity(256);
@@ -1606,6 +2278,11 @@ fn run_live_benchmark(
         &mut wasm_samples_us,
         &mut draw_samples_us,
     )?;
+    tracing::debug!(
+        phase = "first_render",
+        elapsed_ms = process_started.elapsed().as_millis(),
+        "啟動階段"
+    );
     for w in &widgets {
         w.window.show_no_activate();
     }
@@ -1641,7 +2318,12 @@ fn run_live_benchmark(
             break;
         }
         let batch = if got_telemetry {
-            Some(worker.latest_snapshot())
+            let snap = worker.latest_snapshot();
+            // SC-20：若偵測到 Windows 省電模式啟用，自動切換背景遙測至 3 倍降頻模式
+            if let Some(ref bat) = snap.battery {
+                worker.set_power_saver_mode(bat.battery_saver);
+            }
+            Some(snap)
         } else {
             None
         };
@@ -1732,6 +2414,17 @@ fn run_render_preview(registry: &PackageRegistry, out_dir: &Path) -> Result<()> 
     let gpu = SharedGpuDevice::new().or_else(|_| SharedGpuDevice::new_warp())?;
     let mut offscreen = OffscreenRenderer::new(&gpu);
     let wasm_host = WasmComponentHost::new(SandboxLimits::default())?;
+    let preview_bounds = enumerate_monitors()
+        .first()
+        .map_or_else(primary_monitor_work_area, |m| m.bounds);
+    let preview_wallpaper = WallpaperBlurCache::try_build_from_desktop(
+        &gpu,
+        u32::try_from(preview_bounds.width).unwrap_or(1920),
+        u32::try_from(preview_bounds.height).unwrap_or(1080),
+        28.0,
+    )
+    .ok()
+    .flatten();
 
     let mut hub = TelemetryHub::new(WindowsTelemetryProvider::new());
     for ch in [
@@ -1744,106 +2437,143 @@ fn run_render_preview(registry: &PackageRegistry, out_dir: &Path) -> Result<()> 
         TelemetryChannel::AudioVolume,
         TelemetryChannel::SystemUptime,
         TelemetryChannel::GpuEngine,
+        TelemetryChannel::MediaNowPlaying,
     ] {
+        hub.subscribe(ch);
+    }
+    for ch in PERFORMANCE_CHANNELS {
         hub.subscribe(ch);
     }
     let now_ms = current_unix_ms();
     let live_batch = hub.tick(now_ms).clone();
+    let preview_performance = collect_preview_performance(&mut hub, now_ms);
     let configs_dir = default_widget_configs_dir();
 
-    for pkg in registry.all() {
-        let (mut sandbox, _) = load_package_sandbox(&wasm_host, pkg, &configs_dir)?;
-        let mut sample_batch = live_batch.clone();
-        if (pkg.id() == "com.deskkit.battery" || pkg.id() == "com.deskkit.device-battery")
-            && sample_batch
-                .wireless_devices
-                .as_ref()
-                .is_none_or(Vec::is_empty)
-        {
-            sample_batch.wireless_devices = Some(vec![
-                WirelessDeviceBattery {
-                    name: "MX Master 3S".to_string(),
-                    kind: WirelessDeviceKind::Mouse,
-                    percent: 78,
-                    charging: false,
-                    protocol: "HID++".to_string(),
-                },
-                WirelessDeviceBattery {
-                    name: "Keychron K3 Pro".to_string(),
-                    kind: WirelessDeviceKind::Keyboard,
-                    percent: 54,
-                    charging: true,
-                    protocol: "Bluetooth".to_string(),
-                },
-                WirelessDeviceBattery {
-                    name: "AirPods Pro".to_string(),
-                    kind: WirelessDeviceKind::Headset,
-                    percent: 12,
-                    charging: false,
-                    protocol: "BLE".to_string(),
-                },
-            ]);
+    for (pkg_index, pkg) in registry.all().into_iter().enumerate() {
+        let (mut sandbox, preview_config) = load_package_sandbox(&wasm_host, pkg, &configs_dir)?;
+        feed_preview_samples(&mut sandbox, pkg, &live_batch, &preview_performance, now_ms);
+
+        let safe_name = pkg.id().replace('.', "_");
+        let default_size = pkg.manifest.widget.default_size;
+        // 每個小工具輸出：預設尺寸深色無桌布基準圖，以及「全部支援尺寸 × 深／淺色」帶實際自模糊桌布的變體
+        let mut variants: Vec<(WidgetSize, ThemeMode, bool)> =
+            vec![(default_size, ThemeMode::Dark, false)];
+        for size in &pkg.manifest.widget.sizes {
+            variants.push((*size, ThemeMode::Dark, true));
+            variants.push((*size, ThemeMode::Light, true));
         }
-        if pkg.manifest.has_telemetry_permission("audio.volume") {
-            let live_devs = enumerate_audio_output_devices();
-            let state_str = if live_devs.len() >= 2 {
-                serialize_audio_devices_state(&live_devs)
-            } else {
-                "d1|Realtek(R) Audio|82|0|1;d2|AirPods Pro|55|0|0;d3|DELL U2723QE|40|0|0"
-                    .to_string()
+        for (slot, (size, theme, glass)) in variants.into_iter().enumerate() {
+            let (w_dip, h_dip) = size.dip_dimensions();
+            let (nodes, _) = sandbox.on_render(ComponentFrameContext {
+                size,
+                width_dip: w_dip,
+                height_dip: h_dip,
+                dpi_scale: 1.5,
+                theme,
+                accent_rgba: 0x0A84_FFFF,
+                timestamp_ms: now_ms,
+            })?;
+            // 變體依序取樣桌布不同區域，檢驗玻璃材質在各種底圖上的可讀性
+            let origin_x = 160 + i32::try_from((pkg_index * 7 + slot * 3) % 9).unwrap_or(0) * 190;
+            let origin_y = 120 + i32::try_from((pkg_index * 5 + slot) % 4).unwrap_or(0) * 170;
+            let packet = RenderPacket {
+                width_dip: w_dip,
+                height_dip: h_dip,
+                dpi_scale: 1.5,
+                theme,
+                screen_origin_px: (origin_x, origin_y),
+                nodes: nodes.into(),
+                opacity: 1.0,
+                sonoma_fade: 0.0,
+                stack_indicator: None,
+                scale: 1.0,
+                outset_dip: CARD_SHADOW_OUTSET_DIP,
+                lift: 0.0,
+                button_states: Vec::new(),
             };
-            let _ = sandbox.on_config_changed(&format!("audio_devices_state = {state_str}"));
+            let backdrop = if glass {
+                preview_wallpaper.as_ref()
+            } else {
+                None
+            };
+            let frame = offscreen.render_to_frame(&gpu, &packet, backdrop)?;
+            let path = if glass {
+                let (cols, rows) = size.grid_span();
+                let theme_tag = if theme == ThemeMode::Light {
+                    "light"
+                } else {
+                    "dark"
+                };
+                out_dir
+                    .join("variants")
+                    .join(format!("{safe_name}_{cols}x{rows}_{theme_tag}.png"))
+            } else {
+                out_dir.join(format!("{safe_name}.png"))
+            };
+            frame.save_png(&path)?;
+            println!(
+                "[PREVIEW] 已輸出 {} v{} -> {} ({}x{} px @ 150% DPI)",
+                pkg.id(),
+                pkg.version(),
+                path.display(),
+                frame.width_px,
+                frame.height_px
+            );
         }
-        for step in 0..12u64 {
-            let mut sample = sample_batch.clone();
-            if let Some(ref mut c) = sample.cpu {
-                #[allow(clippy::cast_precision_loss)]
-                let wave = ((step as f32) * 0.55).sin() * 14.0;
-                c.total_utility_pct = (c.total_utility_pct + wave).clamp(5.0, 92.0);
-            }
-            if let Some(ref mut n) = sample.network {
-                if n.rx_bytes_per_sec == 0 {
-                    n.rx_bytes_per_sec = 1_200_000 + (step % 5) * 650_000;
-                    n.tx_bytes_per_sec = 240_000 + (step % 4) * 140_000;
+
+        // 每個「顯示風格」選項 × 全部支援尺寸（深色、帶自模糊桌布），供逐一檢視各種樣式組合
+        for field in pkg.manifest.config.iter().filter(|f| {
+            f.field_type == ConfigFieldType::Choice
+                && matches!(
+                    f.key.as_str(),
+                    "display_style" | "chart_style" | "view_mode"
+                )
+        }) {
+            for option in field.options.iter().filter(|o| o.value != field.default) {
+                let mut styled = preview_config.clone();
+                styled.insert(field.key.clone(), option.value.clone());
+                let _ = sandbox.on_config_changed(&serialize_config_kv(&styled));
+                let _ = sandbox.on_wakeup(now_ms + 1_000);
+                for (slot, size) in pkg.manifest.widget.sizes.iter().enumerate() {
+                    let (w_dip, h_dip) = size.dip_dimensions();
+                    let (nodes, _) = sandbox.on_render(ComponentFrameContext {
+                        size: *size,
+                        width_dip: w_dip,
+                        height_dip: h_dip,
+                        dpi_scale: 1.5,
+                        theme: ThemeMode::Dark,
+                        accent_rgba: 0x0A84_FFFF,
+                        timestamp_ms: now_ms,
+                    })?;
+                    let packet = RenderPacket {
+                        width_dip: w_dip,
+                        height_dip: h_dip,
+                        dpi_scale: 1.5,
+                        theme: ThemeMode::Dark,
+                        screen_origin_px: (
+                            160 + i32::try_from((pkg_index * 7 + slot * 3) % 9).unwrap_or(0) * 190,
+                            120 + i32::try_from((pkg_index * 5 + slot) % 4).unwrap_or(0) * 170,
+                        ),
+                        nodes: nodes.into(),
+                        opacity: 1.0,
+                        sonoma_fade: 0.0,
+                        stack_indicator: None,
+                        scale: 1.0,
+                        outset_dip: CARD_SHADOW_OUTSET_DIP,
+                        lift: 0.0,
+                        button_states: Vec::new(),
+                    };
+                    let frame =
+                        offscreen.render_to_frame(&gpu, &packet, preview_wallpaper.as_ref())?;
+                    let (cols, rows) = size.grid_span();
+                    let path = out_dir
+                        .join("styles")
+                        .join(format!("{safe_name}_{}_{cols}x{rows}.png", option.value));
+                    frame.save_png(&path)?;
                 }
             }
-            let _ = sandbox.on_telemetry(&sample);
+            let _ = sandbox.on_config_changed(&serialize_config_kv(&preview_config));
         }
-        let _ = sandbox.on_wakeup(now_ms);
-
-        let size = pkg.manifest.widget.default_size;
-        let (w_dip, h_dip) = size.dip_dimensions();
-        let (nodes, _) = sandbox.on_render(ComponentFrameContext {
-            size,
-            width_dip: w_dip,
-            height_dip: h_dip,
-            dpi_scale: 1.5,
-            theme: ThemeMode::Dark,
-            accent_rgba: 0x0A84_FFFF,
-            timestamp_ms: now_ms,
-        })?;
-        let packet = RenderPacket {
-            width_dip: w_dip,
-            height_dip: h_dip,
-            dpi_scale: 1.5,
-            theme: ThemeMode::Dark,
-            screen_origin_px: (1200, 120),
-            nodes,
-            opacity: 1.0,
-            hovered_action: None,
-        };
-        let frame = offscreen.render_to_frame(&gpu, &packet, None)?;
-        let safe_name = pkg.id().replace('.', "_");
-        let path = out_dir.join(format!("{safe_name}.png"));
-        frame.save_png(&path)?;
-        println!(
-            "[PREVIEW] 已輸出 {} v{} -> {} ({}x{} px @ 150% DPI)",
-            pkg.id(),
-            pkg.version(),
-            path.display(),
-            frame.width_px,
-            frame.height_px
-        );
     }
 
     // 輸出新版「每小工具獨立設定」macOS 管理中心截圖（外觀、套件管理 + 3 個代表性小工具獨立設定頁）
@@ -1860,12 +2590,14 @@ fn run_render_preview(registry: &PackageRegistry, out_dir: &Path) -> Result<()> 
             enabled: true,
             selected_size: pkg.manifest.widget.default_size,
             config_values: load_widget_config(&configs_dir, &pkg.manifest),
+            status_note: None,
         })
         .collect();
     let mgr_input = ManagerCenterInput {
         theme: ThemeMode::Dark,
         locked: false,
         hidden_all: false,
+        sonoma_fade: false,
         topology_summary: format_topology_summary(&preview_monitors),
         health_summary: format!(
             "Handles: {} · GDI: {} · USER: {} · 記憶體: {priv_mib:.1} MiB（健康）",
@@ -1873,6 +2605,7 @@ fn run_render_preview(registry: &PackageRegistry, out_dir: &Path) -> Result<()> 
         ),
         wireless_summary: "無線週邊（2 部）：MX Master 3S 78% · AirPods Pro 12%".to_string(),
         widgets: mgr_widgets,
+        removed_bundled_count: 0,
     };
 
     let tabs_to_render: Vec<(usize, String)> = vec![
@@ -1899,6 +2632,425 @@ fn run_render_preview(registry: &PackageRegistry, out_dir: &Path) -> Result<()> 
     Ok(())
 }
 
+/// 進階效能遙測頻道（每核心、處理序排行、磁碟活動、GPU 細項、記憶體細項、溫度區域）。
+const PERFORMANCE_CHANNELS: [TelemetryChannel; 6] = [
+    TelemetryChannel::CpuCores,
+    TelemetryChannel::ProcessTop,
+    TelemetryChannel::DiskIo,
+    TelemetryChannel::GpuDetail,
+    TelemetryChannel::MemoryDetail,
+    TelemetryChannel::ThermalZones,
+];
+
+/// 版面稽核輸出 PNG 時使用的縮放比（100% ~ 300%）。
+const AUDIT_SCALES: [f32; 7] = [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
+
+/// `--audit-layout`：回報目前顯示器的適配結果，並以實際文字量測稽核所有小工具 × 尺寸 × 樣式。
+///
+/// 小工具版面以 DIP 計算、與解析度無關；卡片像素尺寸 = DIP × 有效縮放比。因此「內容是否放得下」
+/// 只需在 DIP 空間稽核一次，再由顯示器報告確認每個螢幕的有效縮放比與可用格數。
+#[allow(clippy::too_many_lines)]
+fn run_layout_audit(registry: &PackageRegistry, png_dir: Option<&Path>) -> Result<()> {
+    // 1. 顯示器適配報告
+    let monitors = usable_monitors();
+    let icon_layout = query_desktop_icon_layout(locate_desktop_shell().ok());
+    let icons = icon_layout
+        .as_ref()
+        .map(deskkit_desktop::DesktopIconLayout::occupied_rects)
+        .unwrap_or_default();
+    match &icon_layout {
+        Some(layout) => println!(
+            "[AUDIT] 桌面圖示 {} 個，格距 {:?}，圖示大小 {:?}",
+            layout.positions.len(),
+            layout.cell,
+            layout.icon_size
+        ),
+        None => println!("[AUDIT] 無法讀取桌面圖示位置（以沒有圖示計算可用格數）"),
+    }
+    for mon in &monitors {
+        let grid = grid_for(mon);
+        let mut occupied: Vec<RectI32> = Vec::new();
+        while let Some(rect) =
+            grid.place_strict(None, WidgetSize::Small2x2, mon.work_area, &occupied, &icons)
+        {
+            occupied.push(rect);
+        }
+        let oversized: Vec<String> = [
+            WidgetSize::Small2x2,
+            WidgetSize::Medium4x2,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ]
+        .into_iter()
+        .filter(|size| !grid.fits(*size, mon.work_area))
+        .map(|size| {
+            let (cols, rows) = size.grid_span();
+            format!("{cols}x{rows}")
+        })
+        .collect();
+        println!(
+            "[AUDIT] 螢幕 {}：工作區 {}×{} px，系統縮放 {:.0}%，卡片縮放 {:.1}%，避開圖示後可放 {} 個 2x2{}",
+            mon.device_name,
+            mon.work_area.width,
+            mon.work_area.height,
+            mon.dpi_scale * 100.0,
+            grid.scale() * 100.0,
+            occupied.len(),
+            if oversized.is_empty() {
+                String::new()
+            } else {
+                format!("；放不下的尺寸：{}", oversized.join("、"))
+            }
+        );
+    }
+
+    // 2. 內容稽核
+    let gpu = SharedGpuDevice::new().or_else(|_| SharedGpuDevice::new_warp())?;
+    let mut offscreen = OffscreenRenderer::new(&gpu);
+    let wasm_host = WasmComponentHost::new(SandboxLimits::default())?;
+    let mut hub = TelemetryHub::new(WindowsTelemetryProvider::new());
+    for ch in [
+        TelemetryChannel::CpuUtility,
+        TelemetryChannel::MemorySummary,
+        TelemetryChannel::NetworkThroughput,
+        TelemetryChannel::BatteryStatus,
+        TelemetryChannel::WirelessDevices,
+        TelemetryChannel::DiskSpace,
+        TelemetryChannel::AudioVolume,
+        TelemetryChannel::SystemUptime,
+        TelemetryChannel::GpuEngine,
+        TelemetryChannel::MediaNowPlaying,
+    ] {
+        hub.subscribe(ch);
+    }
+    for ch in PERFORMANCE_CHANNELS {
+        hub.subscribe(ch);
+    }
+    let now_ms = current_unix_ms();
+    let live_batch = hub.tick(now_ms).clone();
+    let preview_performance = collect_preview_performance(&mut hub, now_ms);
+    // 稽核使用套件預設設定，不讀取使用者的個人設定檔
+    let configs_dir = env::temp_dir().join("deskkit-audit-no-configs");
+    if let Some(dir) = png_dir {
+        fs::create_dir_all(dir)?;
+    }
+
+    let (mut cases, mut broken, mut truncated, mut squeezed) = (0usize, 0usize, 0usize, 0usize);
+    for pkg in registry.all() {
+        let (mut sandbox, base_config) = load_package_sandbox(&wasm_host, pkg, &configs_dir)?;
+        feed_preview_samples(&mut sandbox, pkg, &live_batch, &preview_performance, now_ms);
+        // 預設樣式 + 每個版面相關選項
+        let mut styles: Vec<(String, BTreeMap<String, String>)> =
+            vec![("預設".to_string(), base_config.clone())];
+        for field in pkg.manifest.config.iter().filter(|f| {
+            f.field_type == ConfigFieldType::Choice
+                && matches!(
+                    f.key.as_str(),
+                    "display_style"
+                        | "chart_style"
+                        | "view_mode"
+                        | "metric_mode"
+                        | "active_provider"
+                )
+        }) {
+            for option in field.options.iter().filter(|o| o.value != field.default) {
+                let mut variant = base_config.clone();
+                variant.insert(field.key.clone(), option.value.clone());
+                styles.push((format!("{}={}", field.key, option.value), variant));
+            }
+        }
+        for (style_name, style_config) in &styles {
+            let _ = sandbox.on_config_changed(&serialize_config_kv(style_config));
+            feed_preview_samples(&mut sandbox, pkg, &live_batch, &preview_performance, now_ms);
+            for size in &pkg.manifest.widget.sizes {
+                let (w_dip, h_dip) = size.dip_dimensions();
+                let (cols, rows) = size.grid_span();
+                let (nodes, _) = sandbox.on_render(ComponentFrameContext {
+                    size: *size,
+                    width_dip: w_dip,
+                    height_dip: h_dip,
+                    dpi_scale: 1.0,
+                    theme: ThemeMode::Dark,
+                    accent_rgba: 0x0A84_FFFF,
+                    timestamp_ms: now_ms,
+                })?;
+                cases += 1;
+                for issue in offscreen.audit_layout(&gpu, &nodes, w_dip, h_dip)? {
+                    let tag = if issue.kind.is_breakage() {
+                        broken += 1;
+                        "跑版"
+                    } else if matches!(
+                        issue.kind,
+                        deskkit_render::LayoutIssueKind::Squeezed
+                            | deskkit_render::LayoutIssueKind::PaddingIntrusion
+                    ) {
+                        squeezed += 1;
+                        "偏緊"
+                    } else {
+                        truncated += 1;
+                        "截斷"
+                    };
+                    println!(
+                        "[AUDIT] {tag} {} {cols}x{rows} [{style_name}] {:?}: {}",
+                        pkg.id(),
+                        issue.kind,
+                        issue.detail
+                    );
+                }
+                if let Some(dir) = png_dir {
+                    // 預設樣式輸出全部縮放比；其他樣式只輸出 100%
+                    let is_default = style_name == "預設";
+                    let scales: &[f32] = if is_default {
+                        &AUDIT_SCALES
+                    } else {
+                        &AUDIT_SCALES[..1]
+                    };
+                    let style_tag = if is_default {
+                        String::new()
+                    } else {
+                        format!("_{}", style_name.replace('=', "-"))
+                    };
+                    for &scale in scales {
+                        let packet = RenderPacket {
+                            width_dip: w_dip,
+                            height_dip: h_dip,
+                            dpi_scale: scale,
+                            theme: ThemeMode::Dark,
+                            screen_origin_px: (0, 0),
+                            nodes: nodes.clone().into(),
+                            opacity: 1.0,
+                            sonoma_fade: 0.0,
+                            stack_indicator: None,
+                            scale: 1.0,
+                            outset_dip: CARD_SHADOW_OUTSET_DIP,
+                            lift: 0.0,
+                            button_states: Vec::new(),
+                        };
+                        let frame = offscreen.render_to_frame(&gpu, &packet, None)?;
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let pct = (scale * 100.0).round() as u32;
+                        frame.save_png(&dir.join(format!(
+                            "{}_{cols}x{rows}{style_tag}_{pct}.png",
+                            pkg.id().replace('.', "_")
+                        )))?;
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "[AUDIT] 已稽核 {cases} 個版面（{} 個套件 × 支援尺寸 × 樣式，示意資料）：跑版 {broken} 處，內容偏緊 {squeezed} 處，省略號截斷 {truncated} 處",
+        registry.len()
+    );
+    if broken > 0 {
+        bail!("版面稽核發現 {broken} 處跑版");
+    }
+    Ok(())
+}
+
+/// 為離屏預覽與版面稽核餵入代表性的示意資料（真實遙測缺項時以固定樣本補齊）。
+#[allow(clippy::too_many_lines)]
+fn feed_preview_samples(
+    sandbox: &mut SandboxedComponentWidget,
+    pkg: &InstalledWidgetPackage,
+    live_batch: &MaskedTelemetryBatch,
+    preview_performance: &deskkit_common::PerformanceBatch,
+    now_ms: u64,
+) {
+    let mut sample_batch = live_batch.clone();
+    if (pkg.id() == "com.deskkit.battery" || pkg.id() == "com.deskkit.device-battery")
+        && sample_batch
+            .wireless_devices
+            .as_ref()
+            .is_none_or(Vec::is_empty)
+    {
+        sample_batch.wireless_devices = Some(vec![
+            WirelessDeviceBattery {
+                name: "MX Master 3S".to_string(),
+                kind: WirelessDeviceKind::Mouse,
+                percent: 78,
+                charging: false,
+                protocol: "HID++".to_string(),
+            },
+            WirelessDeviceBattery {
+                name: "Keychron K3 Pro".to_string(),
+                kind: WirelessDeviceKind::Keyboard,
+                percent: 54,
+                charging: true,
+                protocol: "Bluetooth".to_string(),
+            },
+            WirelessDeviceBattery {
+                name: "AirPods Pro".to_string(),
+                kind: WirelessDeviceKind::Headset,
+                percent: 12,
+                charging: false,
+                protocol: "BLE".to_string(),
+            },
+        ]);
+    }
+    if pkg.manifest.has_telemetry_permission("audio.volume") {
+        let live_devs = enumerate_audio_output_devices();
+        let state_str = if live_devs.len() >= 2 {
+            serialize_audio_devices_state(&live_devs)
+        } else {
+            "d1|Realtek(R) Audio|82|0|1;d2|AirPods Pro|55|0|0;d3|DELL U2723QE|40|0|0".to_string()
+        };
+        let _ = sandbox.on_config_changed(&format!("audio_devices_state = {state_str}"));
+    }
+    if pkg.id() == "com.deskkit.media-player" && sample_batch.media.is_none() {
+        sample_batch.media = Some(MediaSnapshot {
+            title: "Midnight City".to_string(),
+            artist: "M83".to_string(),
+            album: "Hurry Up, We're Dreaming".to_string(),
+            source_app: "Spotify".to_string(),
+            is_playing: true,
+            position_secs: 98,
+            duration_secs: 243,
+        });
+    }
+    if pkg.id() == "com.deskkit.weather" {
+        let _ = sandbox.on_config_changed(
+            "weather_live_state = 台北|26|28|66|14|2|29|21|今天,2,29,21;05/02,0,31,22;05/03,61,25,20;05/04,3,27,21;05/05,1,29,22",
+        );
+    }
+    if pkg.id() == "com.deskkit.calendar" {
+        let now_secs = i64::try_from(now_ms / 1_000).unwrap_or(0);
+        let _ = sandbox.on_config_changed(&format!(
+            "calendar_events_state = {}",
+            deskkit_connect::calendar::preview_events_state(now_secs),
+        ));
+    }
+    if pkg.id() == "com.deskkit.ai-usage" {
+        // 示意資料（非任何帳號的實際用量）：Codex 已登入、Claude 未登入，兩種卡面狀態都看得到
+        let unix_secs = now_ms / 1_000;
+        let _ = sandbox.on_config_changed(&format!(
+            "ai_live_state = v1|ok|{unix_secs}|codex,ok,42,29,{},{}|claude,signed_out,,,,",
+            unix_secs + 2 * 3_600 + 6 * 60,
+            unix_secs + 3 * 86_400 + 11 * 3_600
+        ));
+    }
+    if pkg.id() == "com.deskkit.stocks" {
+        // 2026-12-10 實際取得的報價快照（證交所 MIS + Yahoo Finance），僅供離屏預覽
+        let _ = sandbox.on_config_changed(
+            "stocks_live_state = 1|1796901472|480;2330|台積電|TWD|2110|2115|1796884200|2285,2395,2340,2350,2215,2170,2175,2100,2000,2030,2230,2150,2145,2180,2280,2280,2310,2315,2260,2140,2130,2120,2110;0050|元大台灣50|TWD|91.1|90.45|1796884200|99.7,103.2,100.95,102.5,96.45,94,94.1,90.2,84.45,87,95.7,90.3,92.85,92.4,96.9,97.9,97.3,99.2,96.4,91.65,91.3,90.45,91.1;AAPL|Apple Inc.|USD|352.27|354.05|1796850001|348.51,355.63,354.88,356.27,352.78,351.91,352.45,349.21,342.56,349.08,354.07,355.58,358.54,354,351.19,350.95,346.85,345.87,349.46,354.05,352.27;NVDA|NVIDIA Corporation|USD|132.82|129.86|1796850001|168.89,173.73,166.19,162.85,156.14,155.46,150.96,145.98,125.53,165.05,155.38,149.3,150.49,152.55,156.67,151.72,150.57,138.81,130.87,129.86,132.82;^TWII|加權指數|TWD|38880.12|38633.29|1796880780|42711.9219,44257.1484,43091.8711,43675.1211,41040.0781,40092.1094,40194.9102,38426.8906,36033.2891,36811.8906,40122.3516,38195.4297,39151.8086,39308.0781,41119.5508,41540.0391,41252.0117,42043.0898,40963.4609,38886.2812,38976.8086,38633.2891,38880.12",
+        );
+    }
+    for step in 0..12u64 {
+        let mut sample = sample_batch.clone();
+        if let Some(ref mut c) = sample.cpu {
+            #[allow(clippy::cast_precision_loss)]
+            let wave = ((step as f32) * 0.55).sin() * 14.0;
+            c.total_utility_pct = (c.total_utility_pct + wave).clamp(5.0, 92.0);
+        }
+        if let Some(ref mut n) = sample.network {
+            if n.rx_bytes_per_sec == 0 {
+                n.rx_bytes_per_sec = 1_200_000 + (step % 5) * 650_000;
+                n.tx_bytes_per_sec = 240_000 + (step % 4) * 140_000;
+            }
+        }
+        let _ = sandbox.on_telemetry_with_performance(
+            &sample,
+            &preview_performance_step(preview_performance, step),
+        );
+    }
+    let _ = sandbox.on_wakeup(now_ms);
+}
+
+/// 為離屏預覽取得進階效能批次：差值型計數器需要基線，故間隔約 1 秒再取樣一次；
+/// 本機沒有實體顯示卡負載資料時（離線／虛擬機）補上示範資料，其餘一律使用實測值。
+fn collect_preview_performance(
+    hub: &mut TelemetryHub<WindowsTelemetryProvider>,
+    now_ms: u64,
+) -> deskkit_common::PerformanceBatch {
+    std::thread::sleep(Duration::from_millis(1_100));
+    hub.invalidate_intervals();
+    hub.tick(now_ms + 1_100);
+    let mut perf = hub.latest_performance().clone();
+
+    if perf
+        .gpu_detail
+        .as_ref()
+        .is_none_or(|g| g.engines.is_empty())
+    {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let engine = |kind: &str, utilization_pct: f32| deskkit_common::GpuEngineUsage {
+            kind: kind.to_string(),
+            utilization_pct,
+        };
+        perf.gpu_detail = Some(deskkit_common::GpuDetailSnapshot {
+            adapter_name: "RTX 4070".to_string(),
+            engines: vec![
+                engine("3D", 34.0),
+                engine("VideoDecode", 12.0),
+                engine("Copy", 4.0),
+                engine("VideoEncode", 0.0),
+            ],
+            dedicated_used_bytes: 3 * GIB + GIB / 5,
+            dedicated_total_bytes: 12 * GIB,
+            shared_used_bytes: GIB / 2,
+            shared_total_bytes: 16 * GIB,
+            temperature_c: Some(58.0),
+        });
+    }
+    if perf
+        .processes
+        .as_ref()
+        .is_none_or(|p| p.top_cpu.is_empty() || p.top_memory.is_empty())
+    {
+        const MIB: u64 = 1024 * 1024;
+        let entry = |name: &str, instances: u16, cpu_pct: f32, memory_mib: u64| {
+            deskkit_common::ProcessSample {
+                name: name.to_string(),
+                instances,
+                cpu_pct,
+                memory_bytes: memory_mib * MIB,
+            }
+        };
+        let rows = vec![
+            entry("chrome", 23, 18.4, 3_240),
+            entry("Code", 12, 6.2, 1_820),
+            entry("dwm", 1, 2.1, 140),
+            entry("explorer", 1, 1.4, 210),
+            entry("MsMpEng", 1, 0.9, 410),
+            entry("Spotify", 5, 0.6, 520),
+            entry("svchost", 77, 0.5, 690),
+            entry("System", 1, 0.3, 12),
+        ];
+        let mut by_memory = rows.clone();
+        by_memory.sort_by_key(|entry| std::cmp::Reverse(entry.memory_bytes));
+        perf.processes = Some(deskkit_common::ProcessSnapshot {
+            top_cpu: rows,
+            top_memory: by_memory,
+            process_count: 212,
+            thread_count: 3_140,
+        });
+    }
+    perf
+}
+
+/// 預覽用：對進階效能批次套用決定性起伏，讓走勢圖在離屏截圖中有可辨識的形狀。
+fn preview_performance_step(
+    base: &deskkit_common::PerformanceBatch,
+    step: u64,
+) -> deskkit_common::PerformanceBatch {
+    #[allow(clippy::cast_precision_loss)]
+    let wave = ((step as f32) * 0.55).sin();
+    let mut perf = base.clone();
+    if let Some(ref mut disk) = perf.disk_io {
+        for dev in &mut disk.devices {
+            dev.read_bytes_per_sec = dev
+                .read_bytes_per_sec
+                .saturating_add((step % 5) * 1_800_000);
+            dev.write_bytes_per_sec = dev.write_bytes_per_sec.saturating_add((step % 4) * 900_000);
+            dev.active_pct = wave.mul_add(6.0, dev.active_pct).clamp(1.0, 96.0);
+        }
+    }
+    if let Some(engine) = perf.gpu_detail.as_mut().and_then(|g| g.engines.first_mut()) {
+        engine.utilization_pct = wave.mul_add(11.0, engine.utilization_pct).clamp(2.0, 96.0);
+    }
+    perf
+}
+
 /// 無頭端對端套件與沙盒管線自檢（`--dry-run`）。
 fn run_headless_pipeline_check(registry: &PackageRegistry) -> Result<()> {
     let wasm_host = WasmComponentHost::new(SandboxLimits::default())?;
@@ -1914,16 +3066,21 @@ fn run_headless_pipeline_check(registry: &PackageRegistry) -> Result<()> {
         TelemetryChannel::AudioVolume,
         TelemetryChannel::SystemUptime,
         TelemetryChannel::GpuEngine,
+        TelemetryChannel::MediaNowPlaying,
     ] {
+        hub.subscribe(ch);
+    }
+    for ch in PERFORMANCE_CHANNELS {
         hub.subscribe(ch);
     }
     let now_ms = current_unix_ms();
     let snap = hub.tick(now_ms).clone();
+    let performance = hub.latest_performance().clone();
 
     let mut checked = 0usize;
     for pkg in registry.all() {
         let (mut sandbox, _) = load_package_sandbox(&wasm_host, pkg, &configs_dir)?;
-        let _ = sandbox.on_telemetry(&snap);
+        let _ = sandbox.on_telemetry_with_performance(&snap, &performance);
         let _ = sandbox.on_wakeup(now_ms);
         let size = pkg.manifest.widget.default_size;
         let (w_dip, h_dip) = size.dip_dimensions();
@@ -1950,323 +3107,431 @@ fn run_headless_pipeline_check(registry: &PackageRegistry) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn spawn_widgets(
-    gpu: &SharedGpuDevice,
-    wasm_host: &WasmComponentHost,
-    specs: &[(InstalledWidgetPackage, WidgetSize)],
-    desktop_owner: Option<Win32Hwnd>,
-    monitors: &[MonitorDescriptor],
-    desktop_icons: &[RectI32],
-    opts: &CliOptions,
-    saved_placements: Option<&[WidgetPlacement]>,
-    configs_dir: &Path,
-) -> Result<Vec<ActiveWidget>> {
-    let mut occupied: Vec<RectI32> = Vec::with_capacity(specs.len());
-    let mut widgets = Vec::with_capacity(specs.len());
+/// 已啟用卻沒有顯示在桌面上的小工具（套件 ID → 給使用者看的原因）。
+type WidgetNotes = BTreeMap<String, String>;
 
-    let fallback_mon = MonitorDescriptor {
-        id: MonitorId(0),
-        device_name: String::new(),
-        is_primary: true,
-        bounds: primary_monitor_work_area(),
-        work_area: primary_monitor_work_area(),
-        dpi: 96,
-        dpi_scale: 1.0,
-    };
+/// 桌面放不下時的說明（顯示於管理中心）。
+const NOTE_NO_ROOM: &str = "桌面已無空位，暫未顯示：請改用較小尺寸，或停用／移開其他小工具";
+/// 套件載入失敗時的說明（顯示於管理中心）。
+const NOTE_LOAD_FAILED: &str = "載入失敗，暫未顯示（詳見除錯日誌）";
 
-    for (pkg, size) in specs {
-        let (chosen_mon, rect) = if let Some(saved) =
-            saved_placements.and_then(|list| list.iter().find(|p| p.stem == pkg.id()))
-        {
-            let mon = monitors
-                .iter()
-                .find(|m| !saved.monitor_device.is_empty() && m.device_name == saved.monitor_device)
-                .or_else(|| monitors.first())
-                .unwrap_or(&fallback_mon);
-            let grid = GridConfig::for_monitor(mon.work_area, mon.dpi_scale);
-            let candidate =
-                grid.grid_coords_to_rect(saved.grid_col, saved.grid_row, *size, mon.work_area);
-            let blocked = occupied.iter().any(|o| o.intersects(candidate))
-                || desktop_icons.iter().any(|ic| ic.intersects(candidate));
-            let r = if blocked {
-                grid.find_nearest_non_overlapping_slot(
-                    candidate.x,
-                    candidate.y,
-                    *size,
-                    mon.work_area,
-                    &occupied,
-                    desktop_icons,
-                )
-                .unwrap_or(candidate)
-            } else {
-                candidate
-            };
-            (mon, r)
-        } else {
-            let mut placed: Option<(&MonitorDescriptor, RectI32)> = None;
-            for mon in monitors {
-                let grid = GridConfig::for_monitor(mon.work_area, mon.dpi_scale);
-                if let Some(r) =
-                    grid.find_non_overlapping_slot(*size, mon.work_area, &occupied, desktop_icons)
-                {
-                    placed = Some((mon, r));
-                    break;
-                }
-            }
-            if let Some(p) = placed {
-                p
-            } else {
-                let mon = monitors.first().unwrap_or(&fallback_mon);
-                let grid = GridConfig::for_monitor(mon.work_area, mon.dpi_scale);
-                let (w_px, h_px) = grid.widget_pixel_size(*size);
-                let raw = RectI32::new(
-                    mon.work_area.x + grid.margin_px,
-                    mon.work_area.y + grid.margin_px,
-                    w_px,
-                    h_px,
-                );
-                (
-                    mon,
-                    grid.snap_to_work_area(raw.x, raw.y, *size, mon.work_area),
-                )
-            }
-        };
-        occupied.push(rect);
+/// 首次啟動時預設擺上桌面的起始組合（`SC-13`）；其餘套件由使用者在管理中心自行啟用。
+const STARTER_WIDGET_IDS: [&str; 3] = [
+    "com.deskkit.clock",
+    "com.deskkit.system-usage",
+    "com.deskkit.weather",
+];
 
-        let mut window = WidgetWindow::create(WidgetWindowConfig {
-            bounds: rect,
-            desktop_owner,
-            use_direct_composition: true,
-            pin_to_bottom: true,
-            backdrop_mode: opts.backdrop,
-        })?;
-        window.set_dpi(chosen_mon.dpi);
-        let surface = WidgetSurface::attach(
-            gpu,
-            window.hwnd(),
-            u32::try_from(rect.width).unwrap_or(1),
-            u32::try_from(rect.height).unwrap_or(1),
-        )?;
-        let (mut sandbox, mut config_values) = load_package_sandbox(wasm_host, pkg, configs_dir)?;
-        if pkg.manifest.has_telemetry_permission("audio.volume") {
-            let devs = enumerate_audio_output_devices();
-            if !devs.is_empty() {
-                config_values.insert(
-                    "audio_devices_state".to_string(),
-                    serialize_audio_devices_state(&devs),
-                );
-                let kv = serialize_config_kv(&config_values);
-                let _ = sandbox.on_config_changed(&kv);
-            }
-        }
-        let monitor = monitor_id_for_window(window.hwnd());
+/// 首次啟動的起始組合：優先採用官方建議的三個；都不存在時取註冊表前三個。
+fn starter_widget_ids(registry: &PackageRegistry) -> Vec<String> {
+    let preferred: Vec<String> = STARTER_WIDGET_IDS
+        .iter()
+        .filter(|id| registry.get(id).is_some())
+        .map(|id| (*id).to_string())
+        .collect();
+    if preferred.is_empty() {
+        registry
+            .all()
+            .into_iter()
+            .take(STARTER_WIDGET_IDS.len())
+            .map(|pkg| pkg.id().to_string())
+            .collect()
+    } else {
+        preferred
+    }
+}
 
-        widgets.push(ActiveWidget {
-            pkg: pkg.clone(),
-            size: *size,
-            config_values,
-            window,
-            surface,
-            sandbox,
-            diff_cache: FrameDiffCache::default(),
-            animator: WidgetAnimator::new_with_entrance(!opts.benchmark),
-            glide: None,
-            last_nodes: Vec::new(),
-            last_primitives: Vec::new(),
-            monitor,
-            monitor_device: chosen_mon.device_name.clone(),
-            dirty: true,
+/// 列舉螢幕；無法取得任何螢幕資訊時以主螢幕工作區作為唯一螢幕。
+fn usable_monitors() -> Vec<MonitorDescriptor> {
+    let mut monitors = enumerate_monitors();
+    if monitors.is_empty() {
+        let area = primary_monitor_work_area();
+        monitors.push(MonitorDescriptor {
+            id: MonitorId(0),
+            device_name: String::new(),
+            hardware_id: "DISPLAY1".to_string(),
+            is_primary: true,
+            bounds: area,
+            work_area: area,
+            dpi: 96,
+            dpi_scale: 1.0,
         });
     }
-    Ok(widgets)
+    monitors
+}
+
+/// 指定螢幕的小工具網格（含緊湊螢幕的有效縮放比）。
+fn grid_for(mon: &MonitorDescriptor) -> GridConfig {
+    GridConfig::for_monitor(mon.work_area, mon.dpi_scale)
+}
+
+/// 放置小工具時的位置偏好。
+#[derive(Debug, Clone, Copy)]
+enum PlacementAnchor<'a> {
+    /// 沒有偏好：由各螢幕右上往左下找第一個空位
+    Auto,
+    /// 還原存檔的邏輯網格座標
+    Grid { device: &'a str, col: i32, row: i32 },
+    /// 盡量靠近目前的像素位置（拖移放開、螢幕變動、閃避圖示）
+    Near { device: &'a str, rect: RectI32 },
+}
+
+/// 為小工具找一個**不與任何小工具或桌面圖示重疊**的位置。
+///
+/// 先依偏好在對應螢幕上找（原位空著就用原位，否則取最近的空位），找不到再換其他螢幕；
+/// 所有螢幕都沒有空位時回傳 `None`。呼叫端必須處理 `None`，不得退回會重疊的位置。
+fn find_free_placement<'m>(
+    monitors: &'m [MonitorDescriptor],
+    anchor: PlacementAnchor<'_>,
+    size: WidgetSize,
+    occupied: &[RectI32],
+    desktop_icons: &[RectI32],
+) -> Option<(&'m MonitorDescriptor, RectI32)> {
+    let by_device = |device: &str| {
+        monitors
+            .iter()
+            .find(|m| !device.is_empty() && m.device_name == device)
+    };
+    let anchored = match anchor {
+        PlacementAnchor::Auto => None,
+        PlacementAnchor::Grid { device, col, row } => {
+            by_device(device).or_else(|| monitors.first()).map(|mon| {
+                let grid = grid_for(mon);
+                let step = grid.cell_px + grid.gap_px;
+                (
+                    mon,
+                    mon.work_area.x + grid.margin_px + col.max(0) * step,
+                    mon.work_area.y + grid.margin_px + row.max(0) * step,
+                )
+            })
+        }
+        PlacementAnchor::Near { device, rect } => by_device(device)
+            .or_else(|| find_monitor_for_rect(monitors, rect))
+            .or_else(|| monitors.first())
+            .map(|mon| (mon, rect.x, rect.y)),
+    };
+    if let Some((mon, x, y)) = anchored {
+        if let Some(rect) =
+            grid_for(mon).place_strict(Some((x, y)), size, mon.work_area, occupied, desktop_icons)
+        {
+            return Some((mon, rect));
+        }
+    }
+    monitors.iter().find_map(|mon| {
+        grid_for(mon)
+            .place_strict(None, size, mon.work_area, occupied, desktop_icons)
+            .map(|rect| (mon, rect))
+    })
+}
+
+/// 目前所有小工具佔用的矩形（滑移中的以終點計）；`except` 為要排除的索引。
+fn occupied_rects(widgets: &[ActiveWidget], except: Option<usize>) -> Vec<RectI32> {
+    widgets
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| Some(*idx) != except)
+        .map(|(_, w)| w.glide.map_or_else(|| w.window.screen_rect(), |g| g.target))
+        .collect()
+}
+
+/// 建立小工具所需的宿主資源。
+#[derive(Clone, Copy)]
+struct SpawnContext<'a> {
+    gpu: &'a SharedGpuDevice,
+    wasm_host: &'a WasmComponentHost,
+    desktop_owner: Option<Win32Hwnd>,
+    opts: &'a CliOptions,
+    configs_dir: &'a Path,
+}
+
+/// 在已決定的位置建立單一小工具（視窗、繪圖表面與 WASM 沙盒）。
+fn mount_widget(
+    ctx: SpawnContext<'_>,
+    pkg: &InstalledWidgetPackage,
+    size: WidgetSize,
+    mon: &MonitorDescriptor,
+    rect: RectI32,
+    animator: WidgetAnimator,
+) -> Result<ActiveWidget> {
+    let spawn_started = Instant::now();
+    let mut window = WidgetWindow::create(WidgetWindowConfig {
+        bounds: rect,
+        desktop_owner: ctx.desktop_owner,
+        use_direct_composition: true,
+        pin_to_bottom: true,
+        backdrop_mode: ctx.opts.backdrop,
+    })?;
+    // 以網格的有效 DPI 繪製與換算點擊：緊湊螢幕上卡片會縮小，內容必須跟著同一個比例
+    window.set_dpi(grid_for(mon).dpi);
+    let window_ms = spawn_started.elapsed().as_millis();
+    let (surface_w, surface_h) = window.surface_size_px();
+    let surface = WidgetSurface::attach(ctx.gpu, window.hwnd(), surface_w, surface_h)?;
+    let surface_ms = spawn_started.elapsed().as_millis();
+    let (mut sandbox, mut config_values) =
+        load_package_sandbox(ctx.wasm_host, pkg, ctx.configs_dir)?;
+    tracing::debug!(
+        id = pkg.id(),
+        window_ms,
+        surface_ms,
+        sandbox_ms = spawn_started.elapsed().as_millis(),
+        "小工具啟動分段（累計毫秒）"
+    );
+    if pkg.manifest.has_telemetry_permission("audio.volume") {
+        let devs = enumerate_audio_output_devices();
+        if !devs.is_empty() {
+            config_values.insert(
+                "audio_devices_state".to_string(),
+                serialize_audio_devices_state(&devs),
+            );
+            let kv = serialize_config_kv(&config_values);
+            let _ = sandbox.on_config_changed(&kv);
+        }
+    }
+    let monitor = monitor_id_for_window(window.hwnd());
+
+    Ok(ActiveWidget {
+        pkg: pkg.clone(),
+        size,
+        config_values,
+        window,
+        surface,
+        sandbox,
+        diff_cache: FrameDiffCache::default(),
+        animator,
+        glide: None,
+        last_nodes: Vec::new(),
+        last_primitives: Vec::new(),
+        monitor,
+        monitor_device: mon.device_name.clone(),
+        home: rect,
+        dirty: true,
+        last_paint_origin: None,
+        next_wakeup_due_ms: 0,
+    })
+}
+
+/// 為 `specs` 中尚未顯示的小工具找空位並建立；回傳這次沒能顯示者與原因。
+///
+/// 放不下的小工具**不會被建立**（不重疊、不蓋圖示的保證優先於「全部顯示」）；
+/// 單一套件載入失敗只影響它自己，不會讓其他小工具或整個宿主啟動失敗。
+fn spawn_missing_widgets(
+    ctx: SpawnContext<'_>,
+    widgets: &mut Vec<ActiveWidget>,
+    specs: &[(InstalledWidgetPackage, WidgetSize)],
+    monitors: &[MonitorDescriptor],
+    desktop_icons: &[RectI32],
+    saved_placements: Option<&[WidgetPlacement]>,
+    staggered_entrance: bool,
+) -> WidgetNotes {
+    let mut notes = WidgetNotes::new();
+    let mut present: Vec<String> = widgets.iter().map(|w| w.id().to_string()).collect();
+    let mut missing: Vec<&(InstalledWidgetPackage, WidgetSize)> = Vec::new();
+    for spec in specs {
+        if let Some(pos) = present.iter().position(|id| id == spec.0.id()) {
+            present.swap_remove(pos);
+        } else {
+            missing.push(spec);
+        }
+    }
+    if missing.is_empty() {
+        return notes;
+    }
+
+    // 先決定所有位置（純計算），放不下的直接略過，不載入其沙盒
+    let mut occupied = occupied_rects(widgets, None);
+    let mut planned: Vec<(
+        &InstalledWidgetPackage,
+        WidgetSize,
+        &MonitorDescriptor,
+        RectI32,
+    )> = Vec::with_capacity(missing.len());
+    for (pkg, size) in missing {
+        let anchor = saved_placements
+            .and_then(|list| list.iter().find(|p| p.stem == pkg.id()))
+            .map_or(PlacementAnchor::Auto, |saved| PlacementAnchor::Grid {
+                device: &saved.monitor_device,
+                col: saved.grid_col,
+                row: saved.grid_row,
+            });
+        if let Some((mon, rect)) =
+            find_free_placement(monitors, anchor, *size, &occupied, desktop_icons)
+        {
+            tracing::debug!(
+                id = pkg.id(),
+                monitor = %mon.device_name,
+                x = rect.x,
+                y = rect.y,
+                width = rect.width,
+                height = rect.height,
+                icons = desktop_icons.len(),
+                "小工具落點"
+            );
+            occupied.push(rect);
+            planned.push((pkg, *size, mon, rect));
+        } else {
+            tracing::info!(id = pkg.id(), size = ?size, "桌面已無空位，小工具暫不顯示");
+            notes.insert(pkg.id().to_string(), NOTE_NO_ROOM.to_string());
+        }
+    }
+
+    // 冷啟動加速：先以多執行緒平行載入全部 AOT 元件，之後逐一實例化時直接命中快取
+    let preload: Vec<(String, PathBuf)> = planned
+        .iter()
+        .map(|(pkg, ..)| (package_cache_key(pkg), pkg.cwasm_path.clone()))
+        .collect();
+    let preload_started = Instant::now();
+    ctx.wasm_host.preload_precompiled(&preload);
+    tracing::debug!(
+        elapsed_ms = preload_started.elapsed().as_millis(),
+        count = preload.len(),
+        "AOT 元件平行預載完成"
+    );
+    // 尊重系統「動畫效果」設定：關閉時不做進場與拿起的縮放
+    deskkit_render::animator::set_reduce_motion(!deskkit_desktop::client_area_animations_enabled());
+
+    for (order, (pkg, size, mon, rect)) in planned.into_iter().enumerate() {
+        let animator = if staggered_entrance {
+            // 啟動時各卡片依序錯開 45ms 浮現（Apple 風格層次進場，而非整批同時閃現）
+            WidgetAnimator::new_with_entrance_delay(
+                !ctx.opts.benchmark,
+                Duration::from_millis(45 * u64::try_from(order.min(12)).unwrap_or(0)),
+            )
+        } else {
+            WidgetAnimator::new_with_entrance(false)
+        };
+        match mount_widget(ctx, pkg, size, mon, rect, animator) {
+            Ok(widget) => widgets.push(widget),
+            Err(err) => {
+                tracing::warn!(id = pkg.id(), error = %format!("{err:#}"), "小工具載入失敗，已略過");
+                notes.insert(pkg.id().to_string(), NOTE_LOAD_FAILED.to_string());
+            }
+        }
+    }
+    notes
+}
+
+/// 更新「未顯示」清單：併入新的結果，並移除已不在啟用清單或已經顯示的項目。
+fn merge_widget_notes(
+    all: &mut WidgetNotes,
+    fresh: WidgetNotes,
+    widgets: &[ActiveWidget],
+    specs: &[(InstalledWidgetPackage, WidgetSize)],
+) {
+    all.extend(fresh);
+    all.retain(|id, _| {
+        specs.iter().any(|(pkg, _)| pkg.id() == id) && !widgets.iter().any(|w| w.id() == id)
+    });
+}
+
+/// 重新讀取小工具的設定檔，並保留執行期由宿主注入、不在設定檔內的鍵值（即時天氣、帳號同步結果等）。
+fn refreshed_widget_config(w: &ActiveWidget, configs_dir: &Path) -> BTreeMap<String, String> {
+    let mut fresh = load_widget_config(configs_dir, &w.pkg.manifest);
+    for (key, value) in &w.config_values {
+        fresh.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+    fresh
 }
 
 /// 管理中心即時增刪或調整尺寸時的增量差異更新：
-/// 保留未變動的小工具實例（零重建、零閃爍、不丟失計時器與歷史走勢，且完全不透明），
-/// 僅銷毀關閉的卡片並以 `fade_in = false` 建立新啟用／變更尺寸／升級版本的卡片。
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// 保留未變動的小工具實例（零重建、零閃爍、不丟失計時器與歷史走勢），
+/// 銷毀已停用／移除／變更尺寸／升級版本的卡片，再為尚未顯示的項目找空位建立。
 fn reconcile_widgets_live(
-    existing: Vec<ActiveWidget>,
-    gpu: &SharedGpuDevice,
-    wasm_host: &WasmComponentHost,
+    ctx: SpawnContext<'_>,
+    widgets: &mut Vec<ActiveWidget>,
     specs: &[(InstalledWidgetPackage, WidgetSize)],
-    desktop_owner: Option<Win32Hwnd>,
     monitors: &[MonitorDescriptor],
     desktop_icons: &[RectI32],
-    opts: &CliOptions,
     saved_placements: Option<&[WidgetPlacement]>,
-    configs_dir: &Path,
-) -> Vec<ActiveWidget> {
-    let mut reusable: BTreeMap<String, ActiveWidget> = existing
-        .into_iter()
-        .map(|w| (w.pkg.id().to_string(), w))
-        .collect();
-
-    let mut occupied: Vec<RectI32> = Vec::with_capacity(specs.len());
-    let mut kept_flags: Vec<Option<ActiveWidget>> = Vec::with_capacity(specs.len());
-
-    for (pkg, size) in specs {
-        let can_reuse = reusable
-            .get(pkg.id())
-            .is_some_and(|w| w.pkg.version() == pkg.version() && w.size == *size);
-        if can_reuse {
-            if let Some(mut w) = reusable.remove(pkg.id()) {
-                let mut fresh = load_widget_config(configs_dir, &w.pkg.manifest);
-                if let Some(prev_audio) = w.config_values.get("audio_devices_state") {
-                    fresh.insert("audio_devices_state".to_string(), prev_audio.clone());
-                }
-                let kv = serialize_config_kv(&fresh);
-                let _ = w.sandbox.on_config_changed(&kv);
-                w.config_values = fresh;
-                w.animator.snap_to_full_opacity();
-                occupied.push(w.window.screen_rect());
-                kept_flags.push(Some(w));
-                continue;
-            }
-        }
-        kept_flags.push(None);
+) -> WidgetNotes {
+    // 先釋放已關閉或即將重建的舊視窗，騰出它們原本佔用的網格
+    widgets.retain(|w| {
+        specs.iter().any(|(pkg, size)| {
+            pkg.id() == w.id() && pkg.version() == w.pkg.version() && *size == w.size
+        })
+    });
+    for w in widgets.iter_mut() {
+        let fresh = refreshed_widget_config(w, ctx.configs_dir);
+        let kv = serialize_config_kv(&fresh);
+        let _ = w.sandbox.on_config_changed(&kv);
+        w.next_wakeup_due_ms = 0;
+        w.config_values = fresh;
+        w.animator.snap_to_full_opacity();
     }
-
-    // 明確提前釋放已關閉或即將重建的舊視窗，釋放其原本佔用之網格與 DComp 資源
-    drop(reusable);
-
-    let fallback_mon = MonitorDescriptor {
-        id: MonitorId(0),
-        device_name: String::new(),
-        is_primary: true,
-        bounds: primary_monitor_work_area(),
-        work_area: primary_monitor_work_area(),
-        dpi: 96,
-        dpi_scale: 1.0,
-    };
-
-    let mut result = Vec::with_capacity(specs.len());
-    for ((pkg, size), maybe_kept) in specs.iter().zip(kept_flags) {
-        if let Some(w) = maybe_kept {
-            result.push(w);
-            continue;
-        }
-        let (chosen_mon, rect) = if let Some(saved) =
-            saved_placements.and_then(|list| list.iter().find(|p| p.stem == pkg.id()))
-        {
-            let mon = monitors
-                .iter()
-                .find(|m| !saved.monitor_device.is_empty() && m.device_name == saved.monitor_device)
-                .or_else(|| monitors.first())
-                .unwrap_or(&fallback_mon);
-            let grid = GridConfig::for_monitor(mon.work_area, mon.dpi_scale);
-            let candidate =
-                grid.grid_coords_to_rect(saved.grid_col, saved.grid_row, *size, mon.work_area);
-            let blocked = occupied.iter().any(|o| o.intersects(candidate))
-                || desktop_icons.iter().any(|ic| ic.intersects(candidate));
-            let r = if blocked {
-                grid.find_nearest_non_overlapping_slot(
-                    candidate.x,
-                    candidate.y,
-                    *size,
-                    mon.work_area,
-                    &occupied,
-                    desktop_icons,
-                )
-                .unwrap_or(candidate)
-            } else {
-                candidate
-            };
-            (mon, r)
-        } else {
-            let mut placed: Option<(&MonitorDescriptor, RectI32)> = None;
-            for mon in monitors {
-                let grid = GridConfig::for_monitor(mon.work_area, mon.dpi_scale);
-                if let Some(r) =
-                    grid.find_non_overlapping_slot(*size, mon.work_area, &occupied, desktop_icons)
-                {
-                    placed = Some((mon, r));
-                    break;
-                }
-            }
-            if let Some(p) = placed {
-                p
-            } else {
-                let mon = monitors.first().unwrap_or(&fallback_mon);
-                let grid = GridConfig::for_monitor(mon.work_area, mon.dpi_scale);
-                let (w_px, h_px) = grid.widget_pixel_size(*size);
-                let raw = RectI32::new(
-                    mon.work_area.x + grid.margin_px,
-                    mon.work_area.y + grid.margin_px,
-                    w_px,
-                    h_px,
-                );
-                (
-                    mon,
-                    grid.snap_to_work_area(raw.x, raw.y, *size, mon.work_area),
-                )
-            }
-        };
-        occupied.push(rect);
-
-        let Ok(mut window) = WidgetWindow::create(WidgetWindowConfig {
-            bounds: rect,
-            desktop_owner,
-            use_direct_composition: true,
-            pin_to_bottom: true,
-            backdrop_mode: opts.backdrop,
-        }) else {
-            continue;
-        };
-        window.set_dpi(chosen_mon.dpi);
-        let Ok(surface) = WidgetSurface::attach(
-            gpu,
-            window.hwnd(),
-            u32::try_from(rect.width).unwrap_or(1),
-            u32::try_from(rect.height).unwrap_or(1),
-        ) else {
-            continue;
-        };
-        let Ok((mut sandbox, mut config_values)) =
-            load_package_sandbox(wasm_host, pkg, configs_dir)
-        else {
-            continue;
-        };
-        if pkg.manifest.has_telemetry_permission("audio.volume") {
-            let devs = enumerate_audio_output_devices();
-            if !devs.is_empty() {
-                config_values.insert(
-                    "audio_devices_state".to_string(),
-                    serialize_audio_devices_state(&devs),
-                );
-                let kv = serialize_config_kv(&config_values);
-                let _ = sandbox.on_config_changed(&kv);
-            }
-        }
-        let monitor = monitor_id_for_window(window.hwnd());
-        result.push(ActiveWidget {
-            pkg: pkg.clone(),
-            size: *size,
-            config_values,
-            window,
-            surface,
-            sandbox,
-            diff_cache: FrameDiffCache::default(),
-            animator: WidgetAnimator::new_with_entrance(false),
-            glide: None,
-            last_nodes: Vec::new(),
-            last_primitives: Vec::new(),
-            monitor,
-            monitor_device: chosen_mon.device_name.clone(),
-            dirty: true,
-        });
-    }
-
-    result
+    spawn_missing_widgets(
+        ctx,
+        widgets,
+        specs,
+        monitors,
+        desktop_icons,
+        saved_placements,
+        false,
+    )
 }
 
-/// 同步更新所有小工具的即時拖移禁區（所有桌面圖示 + 其他小工具邊界），杜絕拖移時互相覆蓋。
+/// 讓剛建立的小工具（`widgets[first_new..]`）進入運作狀態：套用鎖定、送出首次喚醒與遙測、
+/// 執行其初始宿主動作並顯示視窗。
+fn activate_new_widgets(
+    widgets: &mut [ActiveWidget],
+    first_new: usize,
+    locked: bool,
+    hidden_all: bool,
+    snapshot: &MaskedTelemetryBatch,
+    configs_dir: &Path,
+    weather_tx: &mpsc::Sender<LiveUpdate>,
+) {
+    let now_ms = current_unix_ms();
+    for w in widgets.iter_mut().skip(first_new) {
+        w.window.set_locked(locked);
+        if w.uses_wakeup_timer() {
+            let _ = w.sandbox.on_wakeup(now_ms);
+        }
+        let _ = w.sandbox.on_telemetry(snapshot);
+        let init_actions = w.sandbox.take_host_actions();
+        if !init_actions.is_empty() {
+            let _ = dispatch_host_actions(w, &init_actions, configs_dir, Some(weather_tx));
+        }
+        w.dirty = true;
+        if !hidden_all {
+            w.window.show_no_activate();
+        }
+    }
+}
+
+/// 把既有小工具移到新的位置：尺寸改變（跨不同縮放比的螢幕）時立即重建表面，否則以彈簧滑移。
+fn move_widget_to(
+    gpu: &SharedGpuDevice,
+    w: &mut ActiveWidget,
+    mon: &MonitorDescriptor,
+    target: RectI32,
+    velocity: (f32, f32),
+) {
+    let from = w.window.screen_rect();
+    w.window.set_dpi(grid_for(mon).dpi);
+    if target.width != from.width || target.height != from.height {
+        w.glide = None;
+        w.window.move_to(target);
+        let (surface_w, surface_h) = w.window.surface_size_px();
+        let _ = w.surface.resize(gpu, surface_w, surface_h);
+        w.diff_cache = FrameDiffCache::default();
+        w.dirty = true;
+    } else if let Some(glide) =
+        WindowGlide::start_with_velocity(from, target, velocity.0, velocity.1)
+    {
+        w.glide = Some(glide);
+    } else {
+        w.glide = None;
+        w.window.move_to(target);
+        w.diff_cache = FrameDiffCache::default();
+        w.dirty = true;
+    }
+    w.monitor = monitor_id_for_window(w.window.hwnd());
+    w.monitor_device.clone_from(&mon.device_name);
+    w.home = target;
+}
+
+/// 同步更新所有小工具的即時拖移禁區（所有桌面圖示 + 其他小工具邊界）。
 fn sync_all_widget_exclusions(widgets: &mut [ActiveWidget], desktop_icons: &[RectI32]) {
-    let rects: Vec<RectI32> = widgets
-        .iter()
-        .map(|w| w.glide.map_or_else(|| w.window.screen_rect(), |g| g.target))
-        .collect();
+    let rects = occupied_rects(widgets, None);
     for (idx, w) in widgets.iter_mut().enumerate() {
         let mut exclusions = Vec::with_capacity(desktop_icons.len() + rects.len());
         exclusions.extend_from_slice(desktop_icons);
@@ -2279,49 +3544,108 @@ fn sync_all_widget_exclusions(widgets: &mut [ActiveWidget], desktop_icons: &[Rec
     }
 }
 
-/// 若桌面新增或自動排列圖示與任何小工具重疊，啟動零重繪彈簧滑移將該小工具平順移至最近無重疊網格。
-fn dodge_overlapping_desktop_icons(
-    widgets: &mut [ActiveWidget],
+/// 依序為每個小工具重新找位置；找不到位置的小工具會從桌面撤下並記入回傳的清單。
+fn replace_widgets_with(
+    gpu: &SharedGpuDevice,
+    widgets: &mut Vec<ActiveWidget>,
     monitors: &[MonitorDescriptor],
     desktop_icons: &[RectI32],
-) -> bool {
+    anchor_of: impl Fn(&ActiveWidget) -> Option<(String, RectI32)>,
+) -> WidgetNotes {
+    let mut notes = WidgetNotes::new();
+    let mut occupied: Vec<RectI32> = Vec::with_capacity(widgets.len());
+    let mut kept = Vec::with_capacity(widgets.len());
+    for mut w in std::mem::take(widgets) {
+        let anchor_data = anchor_of(&w);
+        let anchor = anchor_data
+            .as_ref()
+            .map_or(PlacementAnchor::Auto, |(device, rect)| {
+                PlacementAnchor::Near {
+                    device,
+                    rect: *rect,
+                }
+            });
+        if let Some((mon, slot)) =
+            find_free_placement(monitors, anchor, w.size, &occupied, desktop_icons)
+        {
+            occupied.push(slot);
+            move_widget_to(gpu, &mut w, mon, slot, (0.0, 0.0));
+            kept.push(w);
+        } else {
+            tracing::info!(id = w.id(), "桌面已無空位，小工具已自桌面撤下");
+            notes.insert(w.id().to_string(), NOTE_NO_ROOM.to_string());
+        }
+    }
+    *widgets = kept;
+    notes
+}
+
+/// 「重新排列」：全部小工具由右上往左下重新排入空位。
+fn relayout_widgets_multi_monitor(
+    gpu: &SharedGpuDevice,
+    widgets: &mut Vec<ActiveWidget>,
+    monitors: &[MonitorDescriptor],
+    desktop_icons: &[RectI32],
+) -> WidgetNotes {
+    replace_widgets_with(gpu, widgets, monitors, desktop_icons, |_| None)
+}
+
+/// 螢幕解析度、縮放比或拓撲改變後：每個小工具盡量留在原螢幕的原位置附近，並套用新的縮放比。
+fn adapt_widgets_to_monitors(
+    gpu: &SharedGpuDevice,
+    widgets: &mut Vec<ActiveWidget>,
+    monitors: &[MonitorDescriptor],
+    desktop_icons: &[RectI32],
+) -> WidgetNotes {
+    replace_widgets_with(gpu, widgets, monitors, desktop_icons, |w| {
+        Some((w.monitor_device.clone(), w.window.screen_rect()))
+    })
+}
+
+/// 若桌面新增或自動排列的圖示與任何小工具重疊，把該小工具滑移到最近的空位；
+/// 完全沒有空位時自桌面撤下。回傳（是否有小工具移動或撤下, 被撤下者）。
+fn dodge_overlapping_desktop_icons(
+    gpu: &SharedGpuDevice,
+    widgets: &mut Vec<ActiveWidget>,
+    monitors: &[MonitorDescriptor],
+    desktop_icons: &[RectI32],
+) -> (bool, WidgetNotes) {
+    let mut notes = WidgetNotes::new();
     if desktop_icons.is_empty() {
-        return false;
+        return (false, notes);
     }
-    let mut moved = false;
-    let mut rects: Vec<RectI32> = widgets.iter().map(|w| w.window.screen_rect()).collect();
-    for idx in 0..widgets.len() {
-        let cur = rects[idx];
+    let mut changed = false;
+    let mut idx = 0;
+    while idx < widgets.len() {
+        let cur = widgets[idx]
+            .glide
+            .map_or_else(|| widgets[idx].window.screen_rect(), |g| g.target);
         if !desktop_icons.iter().any(|ic| ic.intersects(cur)) {
+            idx += 1;
             continue;
         }
-        let others: Vec<RectI32> = rects
-            .iter()
-            .enumerate()
-            .filter_map(|(j, &r)| (j != idx).then_some(r))
-            .collect();
-        let Some(mon) = find_monitor_for_rect(monitors, cur).or_else(|| monitors.first()) else {
-            continue;
+        changed = true;
+        let others = occupied_rects(widgets, Some(idx));
+        let device = widgets[idx].monitor_device.clone();
+        let anchor = PlacementAnchor::Near {
+            device: &device,
+            rect: cur,
         };
-        let grid = GridConfig::for_monitor(mon.work_area, mon.dpi_scale);
-        if let Some(target) = grid.find_nearest_non_overlapping_slot(
-            cur.x,
-            cur.y,
-            widgets[idx].size,
-            mon.work_area,
-            &others,
-            desktop_icons,
-        ) {
-            rects[idx] = target;
-            if let Some(glide) = WindowGlide::start(cur, target) {
-                widgets[idx].glide = Some(glide);
-            } else {
-                widgets[idx].window.move_to(target);
-            }
-            moved = true;
+        if let Some((mon, target)) =
+            find_free_placement(monitors, anchor, widgets[idx].size, &others, desktop_icons)
+        {
+            move_widget_to(gpu, &mut widgets[idx], mon, target, (0.0, 0.0));
+            idx += 1;
+        } else {
+            let evicted = widgets.remove(idx);
+            tracing::info!(
+                id = evicted.id(),
+                "圖示佔用後桌面已無空位，小工具已自桌面撤下"
+            );
+            notes.insert(evicted.id().to_string(), NOTE_NO_ROOM.to_string());
         }
     }
-    moved
+    (changed, notes)
 }
 
 /// 讀取系統最新音訊輸出端點清單並即時推送回小工具（供音量與混音器毫秒級同步硬體狀態）。
@@ -2335,168 +3659,6 @@ fn sync_audio_devices_into_widget(widget: &mut ActiveWidget) {
         let kv = serialize_config_kv(&widget.config_values);
         let _ = widget.sandbox.on_config_changed(&kv);
         widget.dirty = true;
-    }
-}
-
-/// 唯讀同步本機 AI 配額檔案（優先 `%LOCALAPPDATA%\DeskKit\ai-usage.json`，其次自動偵測 `.codexbar\usage.json`；
-/// 零憑證存取、零外部網路呼叫、零額外相依）。
-fn sync_local_ai_usage_json(configs_dir: &Path) -> Option<BTreeMap<String, String>> {
-    let mut candidates: Vec<PathBuf> = Vec::with_capacity(3);
-    if let Some(base_dir) = configs_dir.parent() {
-        candidates.push(base_dir.join("ai-usage.json"));
-    }
-    if let Ok(profile) = env::var("USERPROFILE") {
-        candidates.push(PathBuf::from(profile).join(".codexbar").join("usage.json"));
-    }
-    if let Ok(local_app) = env::var("LOCALAPPDATA") {
-        candidates.push(PathBuf::from(local_app).join("CodexBar").join("usage.json"));
-    }
-    let raw = candidates
-        .into_iter()
-        .find_map(|p| fs::read_to_string(p).ok())?;
-    let mut out = BTreeMap::new();
-    for key in [
-        "codex_session",
-        "codex_weekly",
-        "claude_session",
-        "claude_weekly",
-        "cursor_session",
-        "cursor_weekly",
-        "copilot_session",
-        "copilot_weekly",
-        "gemini_session",
-        "gemini_weekly",
-        "claude_pct",
-        "chatgpt_pct",
-        "gemini_pct",
-        "copilot_pct",
-        "reset_hours",
-    ] {
-        let needle = format!("\"{key}\"");
-        if let Some(pos) = raw.find(&needle) {
-            let after_key = &raw[pos + needle.len()..];
-            if let Some(colon) = after_key.find(':') {
-                let digits: String = after_key[colon + 1..]
-                    .trim_start()
-                    .chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect();
-                if let Ok(num) = digits.parse::<u64>() {
-                    out.insert(key.to_string(), num.min(100).to_string());
-                }
-            }
-        }
-    }
-    (!out.is_empty()).then_some(out)
-}
-
-fn relayout_widgets_multi_monitor(
-    gpu: &SharedGpuDevice,
-    widgets: &mut [ActiveWidget],
-    monitors: &[MonitorDescriptor],
-    desktop_icons: &[RectI32],
-) {
-    let mut occupied: Vec<RectI32> = Vec::with_capacity(widgets.len());
-    for w in widgets.iter_mut() {
-        let mut placed: Option<(&MonitorDescriptor, RectI32)> = None;
-        for mon in monitors {
-            let grid = GridConfig::for_monitor(mon.work_area, mon.dpi_scale);
-            if let Some(slot) =
-                grid.find_non_overlapping_slot(w.size, mon.work_area, &occupied, desktop_icons)
-            {
-                placed = Some((mon, slot));
-                break;
-            }
-        }
-        let Some((target_mon, slot)) = placed.or_else(|| {
-            monitors.first().map(|mon| {
-                let grid = GridConfig::for_monitor(mon.work_area, mon.dpi_scale);
-                let raw = grid.snap_to_work_area(
-                    mon.work_area.x + grid.margin_px,
-                    mon.work_area.y + grid.margin_px,
-                    w.size,
-                    mon.work_area,
-                );
-                (mon, raw)
-            })
-        }) else {
-            continue;
-        };
-        occupied.push(slot);
-        let prev = w.window.screen_rect();
-        w.window.set_dpi(target_mon.dpi);
-        if slot.width != prev.width || slot.height != prev.height {
-            w.glide = None;
-            w.window.move_to(slot);
-            let _ = w.surface.resize(
-                gpu,
-                u32::try_from(slot.width).unwrap_or(1),
-                u32::try_from(slot.height).unwrap_or(1),
-            );
-            w.dirty = true;
-        } else if let Some(glide) = WindowGlide::start(prev, slot) {
-            w.glide = Some(glide);
-        } else {
-            w.window.move_to(slot);
-        }
-        w.monitor = monitor_id_for_window(w.window.hwnd());
-        w.monitor_device.clone_from(&target_mon.device_name);
-    }
-}
-
-fn adapt_widgets_to_monitors(
-    gpu: &SharedGpuDevice,
-    widgets: &mut [ActiveWidget],
-    monitors: &[MonitorDescriptor],
-    desktop_icons: &[RectI32],
-) {
-    let mut occupied: Vec<RectI32> = Vec::with_capacity(widgets.len());
-    for w in widgets.iter_mut() {
-        let cur = w.window.screen_rect();
-        let target_mon = monitors
-            .iter()
-            .find(|m| !w.monitor_device.is_empty() && m.device_name == w.monitor_device)
-            .or_else(|| find_monitor_for_rect(monitors, cur))
-            .or_else(|| monitors.first());
-        let Some(mon) = target_mon else {
-            continue;
-        };
-        let grid = GridConfig::for_monitor(mon.work_area, mon.dpi_scale);
-        let candidate = grid.snap_to_work_area(cur.x, cur.y, w.size, mon.work_area);
-        let blocked = occupied.iter().any(|o| o.intersects(candidate))
-            || desktop_icons.iter().any(|ic| ic.intersects(candidate));
-        let snapped = if blocked {
-            grid.find_nearest_non_overlapping_slot(
-                cur.x,
-                cur.y,
-                w.size,
-                mon.work_area,
-                &occupied,
-                desktop_icons,
-            )
-            .unwrap_or(candidate)
-        } else {
-            candidate
-        };
-        occupied.push(snapped);
-
-        w.window.set_dpi(mon.dpi);
-        if snapped.width != cur.width || snapped.height != cur.height {
-            w.glide = None;
-            w.window.move_to(snapped);
-            let _ = w.surface.resize(
-                gpu,
-                u32::try_from(snapped.width).unwrap_or(1),
-                u32::try_from(snapped.height).unwrap_or(1),
-            );
-            w.dirty = true;
-        } else if let Some(glide) = WindowGlide::start(cur, snapped) {
-            w.glide = Some(glide);
-        } else {
-            w.window.move_to(snapped);
-        }
-        w.monitor = monitor_id_for_window(w.window.hwnd());
-        w.monitor_device.clone_from(&mon.device_name);
     }
 }
 
@@ -2554,7 +3716,12 @@ fn render_dirty_widgets(
 
     for w in widgets.iter_mut() {
         let was_animating = w.animator.is_animating();
-        if !w.dirty && !was_animating {
+        let rect = w.window.screen_rect();
+        // 卡片位置改變（拖移／彈簧滑移）時重新裁切自模糊桌布，玻璃底圖隨卡片即時流動
+        let glass_moved = wallpaper.is_some()
+            && !w.last_nodes.is_empty()
+            && w.last_paint_origin != Some((rect.x, rect.y));
+        if !w.dirty && !was_animating && !glass_moved {
             continue;
         }
         let need_wasm = w.dirty || w.last_nodes.is_empty();
@@ -2566,30 +3733,52 @@ fn render_dirty_widgets(
             let (nodes, wasm_us) = match w.on_render(dpi_scale, theme, timestamp_ms) {
                 Ok(res) => res,
                 Err(err) => {
-                    tracing::warn!(id = w.id(), error = %err, "小工具 on_render 失敗，略過本幀");
-                    continue;
+                    tracing::warn!(id = w.id(), error = %err, "小工具 on_render 失敗，切換安全隔離卡片或略過本幀");
+                    if w.sandbox.circuit_breaker().is_open() {
+                        (
+                            w.sandbox
+                                .circuit_breaker()
+                                .fallback_error_card()
+                                .to_flat_nodes(),
+                            0,
+                        )
+                    } else {
+                        continue;
+                    }
                 }
             };
             wasm_us_out.push(wasm_us);
 
             let changed = w.diff_cache.needs_redraw_flat(&nodes, w_dip, h_dip);
-            if !changed && !was_animating {
+            if !changed && !was_animating && !glass_moved {
                 continue;
             }
+            let summary = build_accessible_summary(&w.pkg.manifest.widget.name, &nodes);
+            w.window.set_accessible_info(w.pkg.id(), &summary);
             w.last_nodes = nodes;
         }
 
-        let animated_nodes = w.animator.apply_to_nodes(&w.last_nodes, now);
-        let rect = w.window.screen_rect();
+        // 儀表彈簧進行中才使用動畫器內的複本；其餘情況直接借用上一幀節點（零複製）
+        let animated_nodes: &[FlatUiNode] = if w.animator.advance(&w.last_nodes, now) {
+            w.animator.animated_nodes()
+        } else {
+            &w.last_nodes
+        };
+        w.last_paint_origin = Some((rect.x, rect.y));
         let packet = RenderPacket {
             width_dip: w_dip,
             height_dip: h_dip,
             dpi_scale,
             theme,
             screen_origin_px: (rect.x, rect.y),
-            nodes: animated_nodes,
+            nodes: animated_nodes.into(),
             opacity: w.animator.opacity(),
-            hovered_action: w.animator.hovered_action().map(ToOwned::to_owned),
+            sonoma_fade: w.animator.sonoma_fade_factor(),
+            stack_indicator: None,
+            scale: w.animator.scale(),
+            outset_dip: CARD_SHADOW_OUTSET_DIP,
+            lift: w.animator.lift(),
+            button_states: w.animator.button_states(),
         };
 
         let draw_started = Instant::now();
@@ -2653,6 +3842,155 @@ mod tests {
         );
         assert_eq!(opts.backdrop, BackdropMode::DwmAcrylic);
         assert_eq!(opts.duration_secs, Some(5));
+    }
+
+    #[test]
+    fn wakeup_schedule_defaults_to_next_second_and_caps_deferral() {
+        // 未預約：下一個整秒（時鐘、番茄鐘）
+        assert_eq!(next_wakeup_due(12_345, None), 13_000);
+        assert_eq!(next_wakeup_due(13_000, None), 14_000);
+        // 預約下一分鐘：在那之前不再喚醒
+        assert_eq!(next_wakeup_due(12_345, Some(60_000)), 60_000);
+        // 預約已過或就是現在：退回下一個整秒，不會卡住也不會空轉
+        assert_eq!(next_wakeup_due(12_345, Some(12_345)), 13_000);
+        assert_eq!(next_wakeup_due(12_345, Some(1)), 13_000);
+        // 預約到明天：最多延後 60 秒，時區或系統時間改變後仍會重新對時
+        assert_eq!(next_wakeup_due(12_345, Some(86_400_000)), 72_345);
+    }
+
+    fn monitor(device: &str, x: i32, width: i32, height: i32, dpi: u32) -> MonitorDescriptor {
+        let area = RectI32::new(x, 0, width, height);
+        #[allow(clippy::cast_precision_loss)]
+        let dpi_scale = dpi as f32 / 96.0;
+        MonitorDescriptor {
+            id: MonitorId(0),
+            device_name: device.to_string(),
+            hardware_id: device.to_string(),
+            is_primary: x == 0,
+            bounds: area,
+            work_area: area,
+            dpi,
+            dpi_scale,
+        }
+    }
+
+    fn assert_disjoint(rects: &[RectI32]) {
+        for (i, a) in rects.iter().enumerate() {
+            for b in &rects[i + 1..] {
+                assert!(!a.intersects(*b), "重疊: {a:?} 與 {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn placement_spills_to_next_monitor_and_stops_when_all_are_full() {
+        // 主螢幕 1470×875 @ 100%（使用者回報重疊的環境）+ 副螢幕 1920×1080 @ 150%
+        let monitors = vec![
+            monitor("\\\\.\\DISPLAY1", 0, 1470, 875, 96),
+            monitor("\\\\.\\DISPLAY2", 1470, 1920, 1040, 144),
+        ];
+        // 主螢幕左側一欄桌面圖示
+        let icons: Vec<RectI32> = (0..6).map(|i| RectI32::new(0, i * 105, 77, 105)).collect();
+        let mut occupied: Vec<RectI32> = Vec::new();
+        let mut on_second = 0usize;
+        let mut rejected = 0usize;
+        for i in 0..60 {
+            let size = if i % 3 == 0 {
+                WidgetSize::Large4x4
+            } else {
+                WidgetSize::Medium4x2
+            };
+            match find_free_placement(&monitors, PlacementAnchor::Auto, size, &occupied, &icons) {
+                Some((mon, rect)) => {
+                    let grid = grid_for(mon);
+                    // 完全落在所屬螢幕的工作區內
+                    assert!(rect.x >= mon.work_area.x + grid.margin_px);
+                    assert!(rect.right() <= mon.work_area.right() - grid.margin_px);
+                    assert!(rect.bottom() <= mon.work_area.bottom() - grid.margin_px);
+                    assert!(icons.iter().all(|ic| !ic.intersects(rect)));
+                    // 卡片像素尺寸等於該螢幕有效縮放比下的 DIP 尺寸
+                    assert_eq!((rect.width, rect.height), grid.widget_pixel_size(size));
+                    if mon.device_name.ends_with('2') {
+                        on_second += 1;
+                    }
+                    occupied.push(rect);
+                }
+                None => rejected += 1,
+            }
+        }
+        assert_disjoint(&occupied);
+        assert!(on_second > 0, "主螢幕放滿後應改放副螢幕");
+        assert!(rejected > 0, "兩個螢幕都放滿後必須回報放不下，而不是重疊");
+    }
+
+    #[test]
+    fn saved_or_nearby_anchor_never_lands_on_another_widget_or_icon() {
+        let monitors = vec![monitor("\\\\.\\DISPLAY1", 0, 1920, 1040, 96)];
+        let icons = vec![RectI32::new(0, 0, 77, 105)];
+        let first = find_free_placement(
+            &monitors,
+            PlacementAnchor::Grid {
+                device: "\\\\.\\DISPLAY1",
+                col: 4,
+                row: 2,
+            },
+            WidgetSize::Medium4x2,
+            &[],
+            &icons,
+        )
+        .map(|(_, r)| r);
+        assert!(first.is_some(), "空桌面應可還原存檔位置");
+        let Some(first) = first else {
+            return;
+        };
+        // 另一個小工具存了同一格：改放最近的空位
+        let second = find_free_placement(
+            &monitors,
+            PlacementAnchor::Grid {
+                device: "已拔除的螢幕",
+                col: 4,
+                row: 2,
+            },
+            WidgetSize::Large4x4,
+            &[first],
+            &icons,
+        )
+        .map(|(_, r)| r);
+        assert!(second.is_some(), "桌面仍有空位");
+        let Some(second) = second else {
+            return;
+        };
+        assert!(!second.intersects(first));
+        // 拖到圖示正上方放開：落在圖示旁邊，不蓋住圖示
+        let dropped = find_free_placement(
+            &monitors,
+            PlacementAnchor::Near {
+                device: "",
+                rect: RectI32::new(10, 10, 160, 160),
+            },
+            WidgetSize::Small2x2,
+            &[first, second],
+            &icons,
+        )
+        .map(|(_, r)| r);
+        assert!(dropped.is_some(), "桌面仍有空位");
+        let Some(dropped) = dropped else {
+            return;
+        };
+        assert!(!dropped.intersects(icons[0]));
+        assert_disjoint(&[first, second, dropped]);
+        assert!(
+            dropped.x < 400 && dropped.y < 400,
+            "應就近落下: {dropped:?}"
+        );
+    }
+
+    #[test]
+    fn empty_enabled_list_means_no_widgets() {
+        let registry = PackageRegistry::default();
+        let persisted = PersistedLayout::default();
+        assert_eq!(resolve_active_packages(&registry, &persisted).len(), 0);
+        assert_eq!(starter_widget_ids(&registry), Vec::<String>::new());
     }
 
     #[test]

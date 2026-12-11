@@ -75,7 +75,17 @@ pub fn is_supported_icon(name: &str) -> bool {
             | "spark"
             | "devices"
             | "laptop"
-    )
+            | "sun"
+            | "cloud"
+            | "cloud_sun"
+            | "rain"
+            | "snow"
+            | "storm"
+            | "wind"
+            | "music"
+            | "prev"
+            | "next"
+    ) || crate::icons_actions::is_action_icon(name)
 }
 
 /// 在指定矩形範圍內置中繪製圓潤 SF Symbols 風格 Direct2D 向量圖示。
@@ -113,6 +123,22 @@ pub unsafe fn draw_vector_icon(
             ctx,
             ColorRgba::new(color.r, color.g, color.b, color.a * 0.24),
         )?;
+        let pen = crate::icons_actions::IconPen {
+            ctx,
+            gpu,
+            stroke: round_stroke,
+            brush: &brush,
+            cx,
+            cy,
+            r,
+            sw,
+        };
+        if crate::icons_actions::draw_action_icon(&pen, name)? {
+            return Ok(());
+        }
+        if crate::icons_weather::draw_weather_icon(&pen, name, color.a)? {
+            return Ok(());
+        }
 
         match name {
             "gpu" => {
@@ -1223,6 +1249,365 @@ pub unsafe fn draw_vector_icon(
                     },
                     &brush,
                     sw * 1.25,
+                    round_stroke,
+                );
+            }
+            "sun" => {
+                // Apple SF Symbols 晴天太陽（實心柔和核心 + 8 道圓頭光線）
+                let core = D2D1_ELLIPSE {
+                    point: Vector2 { X: cx, Y: cy },
+                    radiusX: r * 0.44,
+                    radiusY: r * 0.44,
+                };
+                ctx.FillEllipse(&raw const core, &soft_brush);
+                ctx.DrawEllipse(&raw const core, &brush, sw, None);
+                for k in 0..8u8 {
+                    let ang = f32::from(k) * std::f32::consts::FRAC_PI_4;
+                    let (sa, ca) = ang.sin_cos();
+                    ctx.DrawLine(
+                        Vector2 {
+                            X: cx + r * 0.68 * ca,
+                            Y: cy + r * 0.68 * sa,
+                        },
+                        Vector2 {
+                            X: cx + r * 0.96 * ca,
+                            Y: cy + r * 0.96 * sa,
+                        },
+                        &brush,
+                        sw * 0.9,
+                        round_stroke,
+                    );
+                }
+            }
+            "cloud" => {
+                // 溫潤雙圓頂雲朵
+                let base = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - r * 0.88,
+                        top: cy - r * 0.08,
+                        right: cx + r * 0.88,
+                        bottom: cy + r * 0.56,
+                    },
+                    radiusX: r * 0.32,
+                    radiusY: r * 0.32,
+                };
+                let puff_l = D2D1_ELLIPSE {
+                    point: Vector2 {
+                        X: cx - r * 0.22,
+                        Y: cy - r * 0.14,
+                    },
+                    radiusX: r * 0.44,
+                    radiusY: r * 0.44,
+                };
+                let puff_r = D2D1_ELLIPSE {
+                    point: Vector2 {
+                        X: cx + r * 0.34,
+                        Y: cy + r * 0.02,
+                    },
+                    radiusX: r * 0.32,
+                    radiusY: r * 0.32,
+                };
+                ctx.FillRoundedRectangle(&raw const base, &soft_brush);
+                ctx.FillEllipse(&raw const puff_l, &soft_brush);
+                ctx.FillEllipse(&raw const puff_r, &soft_brush);
+                ctx.DrawRoundedRectangle(&raw const base, &brush, sw, None);
+                ctx.DrawEllipse(&raw const puff_l, &brush, sw * 0.85, None);
+            }
+            "cloud_sun" => {
+                // 晴時多雲（右上暖日 + 前景柔雲）
+                let sun_c = D2D1_ELLIPSE {
+                    point: Vector2 {
+                        X: cx + r * 0.34,
+                        Y: cy - r * 0.32,
+                    },
+                    radiusX: r * 0.30,
+                    radiusY: r * 0.30,
+                };
+                ctx.FillEllipse(&raw const sun_c, &soft_brush);
+                ctx.DrawEllipse(&raw const sun_c, &brush, sw * 0.85, None);
+                let base = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - r * 0.84,
+                        top: cy + r * 0.02,
+                        right: cx + r * 0.64,
+                        bottom: cy + r * 0.62,
+                    },
+                    radiusX: r * 0.30,
+                    radiusY: r * 0.30,
+                };
+                let puff = D2D1_ELLIPSE {
+                    point: Vector2 {
+                        X: cx - r * 0.18,
+                        Y: cy - r * 0.04,
+                    },
+                    radiusX: r * 0.38,
+                    radiusY: r * 0.36,
+                };
+                ctx.FillRoundedRectangle(&raw const base, &soft_brush);
+                ctx.FillEllipse(&raw const puff, &soft_brush);
+                ctx.DrawRoundedRectangle(&raw const base, &brush, sw, None);
+            }
+            "rain" => {
+                // 雲朵 + 三道斜雨絲
+                let base = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - r * 0.84,
+                        top: cy - r * 0.42,
+                        right: cx + r * 0.84,
+                        bottom: cy + r * 0.14,
+                    },
+                    radiusX: r * 0.28,
+                    radiusY: r * 0.28,
+                };
+                let puff = D2D1_ELLIPSE {
+                    point: Vector2 {
+                        X: cx - r * 0.14,
+                        Y: cy - r * 0.42,
+                    },
+                    radiusX: r * 0.36,
+                    radiusY: r * 0.34,
+                };
+                ctx.FillRoundedRectangle(&raw const base, &soft_brush);
+                ctx.FillEllipse(&raw const puff, &soft_brush);
+                ctx.DrawRoundedRectangle(&raw const base, &brush, sw, None);
+                for dx in [-0.42_f32, 0.0, 0.42] {
+                    ctx.DrawLine(
+                        Vector2 {
+                            X: cx + r * dx,
+                            Y: cy + r * 0.36,
+                        },
+                        Vector2 {
+                            X: cx + r * (dx - 0.14),
+                            Y: cy + r * 0.84,
+                        },
+                        &brush,
+                        sw * 0.9,
+                        round_stroke,
+                    );
+                }
+            }
+            "storm" => {
+                // 雷雨雲 + 中央閃電
+                let base = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - r * 0.84,
+                        top: cy - r * 0.48,
+                        right: cx + r * 0.84,
+                        bottom: cy + r * 0.08,
+                    },
+                    radiusX: r * 0.28,
+                    radiusY: r * 0.28,
+                };
+                ctx.FillRoundedRectangle(&raw const base, &soft_brush);
+                ctx.DrawRoundedRectangle(&raw const base, &brush, sw, None);
+                ctx.DrawLine(
+                    Vector2 {
+                        X: cx + r * 0.08,
+                        Y: cy + r * 0.16,
+                    },
+                    Vector2 {
+                        X: cx - r * 0.16,
+                        Y: cy + r * 0.52,
+                    },
+                    &brush,
+                    sw,
+                    round_stroke,
+                );
+                ctx.DrawLine(
+                    Vector2 {
+                        X: cx - r * 0.16,
+                        Y: cy + r * 0.52,
+                    },
+                    Vector2 {
+                        X: cx + r * 0.12,
+                        Y: cy + r * 0.52,
+                    },
+                    &brush,
+                    sw,
+                    round_stroke,
+                );
+                ctx.DrawLine(
+                    Vector2 {
+                        X: cx + r * 0.12,
+                        Y: cy + r * 0.52,
+                    },
+                    Vector2 {
+                        X: cx - r * 0.10,
+                        Y: cy + r * 0.90,
+                    },
+                    &brush,
+                    sw,
+                    round_stroke,
+                );
+            }
+            "snow" => {
+                // 雪花六向晶體
+                for k in 0..3u8 {
+                    let ang = f32::from(k) * std::f32::consts::FRAC_PI_3;
+                    let (sa, ca) = ang.sin_cos();
+                    ctx.DrawLine(
+                        Vector2 {
+                            X: cx - r * 0.82 * ca,
+                            Y: cy - r * 0.82 * sa,
+                        },
+                        Vector2 {
+                            X: cx + r * 0.82 * ca,
+                            Y: cy + r * 0.82 * sa,
+                        },
+                        &brush,
+                        sw * 0.9,
+                        round_stroke,
+                    );
+                }
+            }
+            "wind" => {
+                // 兩道流暢微風線條
+                ctx.DrawLine(
+                    Vector2 {
+                        X: cx - r * 0.82,
+                        Y: cy - r * 0.24,
+                    },
+                    Vector2 {
+                        X: cx + r * 0.58,
+                        Y: cy - r * 0.24,
+                    },
+                    &brush,
+                    sw,
+                    round_stroke,
+                );
+                ctx.DrawLine(
+                    Vector2 {
+                        X: cx - r * 0.62,
+                        Y: cy + r * 0.24,
+                    },
+                    Vector2 {
+                        X: cx + r * 0.82,
+                        Y: cy + r * 0.24,
+                    },
+                    &brush,
+                    sw,
+                    round_stroke,
+                );
+            }
+            "music" => {
+                // Apple Music 風格雙音符
+                let note_l = D2D1_ELLIPSE {
+                    point: Vector2 {
+                        X: cx - r * 0.40,
+                        Y: cy + r * 0.48,
+                    },
+                    radiusX: r * 0.24,
+                    radiusY: r * 0.18,
+                };
+                let note_r = D2D1_ELLIPSE {
+                    point: Vector2 {
+                        X: cx + r * 0.36,
+                        Y: cy + r * 0.34,
+                    },
+                    radiusX: r * 0.24,
+                    radiusY: r * 0.18,
+                };
+                ctx.FillEllipse(&raw const note_l, &brush);
+                ctx.FillEllipse(&raw const note_r, &brush);
+                ctx.DrawLine(
+                    Vector2 {
+                        X: cx - r * 0.18,
+                        Y: cy + r * 0.44,
+                    },
+                    Vector2 {
+                        X: cx - r * 0.18,
+                        Y: cy - r * 0.52,
+                    },
+                    &brush,
+                    sw,
+                    round_stroke,
+                );
+                ctx.DrawLine(
+                    Vector2 {
+                        X: cx + r * 0.58,
+                        Y: cy + r * 0.30,
+                    },
+                    Vector2 {
+                        X: cx + r * 0.58,
+                        Y: cy - r * 0.66,
+                    },
+                    &brush,
+                    sw,
+                    round_stroke,
+                );
+                ctx.DrawLine(
+                    Vector2 {
+                        X: cx - r * 0.18,
+                        Y: cy - r * 0.52,
+                    },
+                    Vector2 {
+                        X: cx + r * 0.58,
+                        Y: cy - r * 0.66,
+                    },
+                    &brush,
+                    sw * 1.25,
+                    round_stroke,
+                );
+            }
+            "prev" => {
+                // 上一首（左豎線 + 左向實心三角）
+                ctx.DrawLine(
+                    Vector2 {
+                        X: cx - r * 0.56,
+                        Y: cy - r * 0.46,
+                    },
+                    Vector2 {
+                        X: cx - r * 0.56,
+                        Y: cy + r * 0.46,
+                    },
+                    &brush,
+                    sw * 1.15,
+                    round_stroke,
+                );
+                let tri = [
+                    Vector2 {
+                        X: cx - r * 0.38,
+                        Y: cy,
+                    },
+                    Vector2 {
+                        X: cx + r * 0.52,
+                        Y: cy - r * 0.50,
+                    },
+                    Vector2 {
+                        X: cx + r * 0.52,
+                        Y: cy + r * 0.50,
+                    },
+                ];
+                draw_filled_polygon(ctx, gpu, &tri, &brush)?;
+            }
+            "next" => {
+                // 下一首（右向實心三角 + 右豎線）
+                let tri = [
+                    Vector2 {
+                        X: cx + r * 0.38,
+                        Y: cy,
+                    },
+                    Vector2 {
+                        X: cx - r * 0.52,
+                        Y: cy - r * 0.50,
+                    },
+                    Vector2 {
+                        X: cx - r * 0.52,
+                        Y: cy + r * 0.50,
+                    },
+                ];
+                draw_filled_polygon(ctx, gpu, &tri, &brush)?;
+                ctx.DrawLine(
+                    Vector2 {
+                        X: cx + r * 0.56,
+                        Y: cy - r * 0.46,
+                    },
+                    Vector2 {
+                        X: cx + r * 0.56,
+                        Y: cy + r * 0.46,
+                    },
+                    &brush,
+                    sw * 1.15,
                     round_stroke,
                 );
             }

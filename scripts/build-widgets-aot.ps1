@@ -17,7 +17,17 @@ try {
         @{ Pkg = "widget-quick-actions";     Stem = "widget_quick_actions";     Id = "com.deskkit.quick-actions" },
         @{ Pkg = "widget-calendar";          Stem = "widget_calendar";          Id = "com.deskkit.calendar" },
         @{ Pkg = "widget-device-battery";    Stem = "widget_device_battery";    Id = "com.deskkit.device-battery" },
-        @{ Pkg = "widget-ai-usage";          Stem = "widget_ai_usage";          Id = "com.deskkit.ai-usage" }
+        @{ Pkg = "widget-ai-usage";          Stem = "widget_ai_usage";          Id = "com.deskkit.ai-usage" },
+        @{ Pkg = "widget-weather";           Stem = "widget_weather";           Id = "com.deskkit.weather" },
+        @{ Pkg = "widget-media-player";      Stem = "widget_media_player";      Id = "com.deskkit.media-player" },
+        @{ Pkg = "widget-cpu-cores";         Stem = "widget_cpu_cores";         Id = "com.deskkit.cpu-cores" },
+        @{ Pkg = "widget-top-processes";     Stem = "widget_top_processes";     Id = "com.deskkit.top-processes" },
+        @{ Pkg = "widget-disk-activity";     Stem = "widget_disk_activity";     Id = "com.deskkit.disk-activity" },
+        @{ Pkg = "widget-gpu-monitor";       Stem = "widget_gpu_monitor";       Id = "com.deskkit.gpu-monitor" },
+        @{ Pkg = "widget-stocks";            Stem = "widget_stocks";            Id = "com.deskkit.stocks" },
+        @{ Pkg = "widget-memory";            Stem = "widget_memory";            Id = "com.deskkit.memory" },
+        @{ Pkg = "widget-countdown";         Stem = "widget_countdown";         Id = "com.deskkit.countdown" },
+        @{ Pkg = "widget-time-progress";     Stem = "widget_time_progress";     Id = "com.deskkit.time-progress" }
     )
 
     Write-Host "[1/3] 編譯 wgt 套件 CLI (release)..." -ForegroundColor Cyan
@@ -37,6 +47,16 @@ try {
         -p widget-calendar `
         -p widget-device-battery `
         -p widget-ai-usage `
+        -p widget-weather `
+        -p widget-media-player `
+        -p widget-cpu-cores `
+        -p widget-top-processes `
+        -p widget-disk-activity `
+        -p widget-gpu-monitor `
+        -p widget-stocks `
+        -p widget-memory `
+        -p widget-countdown `
+        -p widget-time-progress `
         --target wasm32-wasip2 --profile release-wasm --features wasm-component
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

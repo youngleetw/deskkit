@@ -3,9 +3,9 @@ id = "com.deskkit.storage"
 name = "磁碟儲存空間"
 version = "0.1.0"
 min_host_version = "0.1.0"
-sizes = ["small_2x2", "medium_4x2", "large_4x4"]
+sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
-description = "每 30 秒低頻監控本機磁碟區容量進度與低空間自動警示"
+description = "磁碟已使用與可用空間"
 author = "DeskKit Official"
 accent_color = "#64D2FF"
 
@@ -24,3 +24,32 @@ label = "優先顯示剩餘可用空間"
 description = "關閉時顯示「已使用 / 總容量」"
 type = "bool"
 default = "false"
+
+[[config]]
+key = "display_style"
+label = "磁碟顯示風格"
+description = "經典圓環視覺、條狀總覽清單或極簡磁碟卡片"
+type = "choice"
+default = "ring_hero"
+
+[[config.options]]
+value = "ring_hero"
+label = "圓環主視覺"
+
+[[config.options]]
+value = "bars_list"
+label = "條狀清單"
+
+[[config.options]]
+value = "minimal_cards"
+label = "極簡格狀"
+
+[[actions]]
+id = "toggle_metric"
+label = "切換已用／剩餘空間"
+description = "在顯示剩餘空間與已用空間間切換"
+
+[[actions]]
+id = "cycle_style"
+label = "切換磁碟風格"
+description = "在圓環主視覺、條狀清單與極簡格狀之間輪替"
