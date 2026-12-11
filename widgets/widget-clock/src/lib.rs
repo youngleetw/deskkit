@@ -101,6 +101,7 @@ const LUNAR_MONTH_NAMES: [&str; 12] = [
 /// 時鐘 / 世界時鐘小工具狀態。
 #[derive(Debug)]
 pub struct ClockWidget {
+    config_memory: deskkit_sdk::ConfigMemory,
     last_timestamp_ms: u64,
     local_offset_minutes: i32,
     use_24h: bool,
@@ -109,9 +110,14 @@ pub struct ClockWidget {
     style: ClockStyle,
 }
 
+/// 可被卡片動作改變的設定鍵：只在設定值與上次收到的不同時才套用（見 `deskkit_sdk::ConfigMemory`），
+/// 宿主推送內容沒變的完整設定時，不把卡片上切換過的狀態改回去。
+const ACTION_MIRRORED_KEYS: &[&str] = &["display_style", "use_24h", "show_seconds", "show_lunar"];
+
 impl Default for ClockWidget {
     fn default() -> Self {
         Self {
+            config_memory: deskkit_sdk::ConfigMemory::default(),
             last_timestamp_ms: 0,
             local_offset_minutes: 8 * 60,
             use_24h: true,
@@ -209,6 +215,9 @@ impl ClockWidget {
     }
 
     fn apply_config(&mut self, config: &str) {
+        let config = self
+            .config_memory
+            .changed_only(config, ACTION_MIRRORED_KEYS);
         for line in config.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 let val = v.trim();
@@ -868,6 +877,34 @@ mod tests {
     use deskkit_sdk::{FlatNodeKind, ThemeMode};
 
     use super::*;
+
+    #[test]
+    fn unchanged_config_keeps_toggles_made_on_the_card() {
+        let mut clock = ClockWidget::default();
+        let config = "use_24h = true\nshow_seconds = false\nhost_tz_offset_min = 480";
+        assert!(clock.on_init(config).is_ok());
+        assert!(clock.on_action("toggle_seconds"));
+        assert!(clock.show_seconds);
+        // 宿主重送同樣的設定（時區或其他設定改變）：卡片上開啟的秒數不被關掉
+        assert!(
+            clock
+                .on_config_changed("use_24h = true\nshow_seconds = false\nhost_tz_offset_min = 540")
+                .is_ok()
+        );
+        assert!(clock.show_seconds);
+        // 管理中心真的改了這個設定：照新值套用
+        assert!(
+            clock
+                .on_config_changed("use_24h = true\nshow_seconds = true\nhost_tz_offset_min = 540")
+                .is_ok()
+        );
+        assert!(
+            clock
+                .on_config_changed("use_24h = true\nshow_seconds = false\nhost_tz_offset_min = 540")
+                .is_ok()
+        );
+        assert!(!clock.show_seconds);
+    }
 
     #[test]
     fn formats_utc8_time_and_toggles_24h_and_seconds() {

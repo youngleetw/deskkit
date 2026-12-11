@@ -5,6 +5,8 @@
 pub mod animator;
 mod composition_host;
 pub mod device;
+/// 鍵盤焦點模型（純邏輯）。
+pub(crate) mod focus;
 pub mod icons;
 pub mod icons_actions;
 pub mod icons_weather;
@@ -27,9 +29,13 @@ pub use layout::{
     PrimitiveKind, TextMeasurer, audit_primitives, compute_layout, compute_layout_flat,
 };
 pub use manager_center::{
-    ManagerActionTrigger, ManagerCenterInput, ManagerCenterResult, ManagerHostCallbacks,
-    ManagerHostEvent, ManagerWidgetEntry, ManagerWidgetUpdate, render_manager_preview_png,
-    show_manager_center,
+    AutostartView, HighContrastPalette, MANAGER_FIRST_WIDGET_TAB, MANAGER_TAB_APPEARANCE,
+    MANAGER_TAB_GALLERY, MANAGER_TAB_PACKAGES, MANAGER_WINDOW_CLASS_NAME, ManagerActionTrigger,
+    ManagerCenterInput, ManagerCenterResult, ManagerConsentView, ManagerHostCallbacks,
+    ManagerHostEvent, ManagerPreviewFocus, ManagerPreviewOverlay, ManagerTaskStatus,
+    ManagerThumbnail, ManagerThumbnailRequest, ManagerThumbnailStats, ManagerWidgetEntry,
+    ManagerWidgetUpdate, UNDO_REMOVAL_WINDOW, manager_thumbnail_requests,
+    render_manager_preview_png, render_manager_preview_png_with, show_manager_center,
 };
 pub use painter::{OffscreenRenderer, PaintResourceCache, WidgetSurface};
 pub use theme::ThemePalette;
@@ -79,6 +85,9 @@ pub struct RenderPacket<'a> {
     pub lift: f32,
     /// 各按鈕目前的懸停／按壓彈簧進度（未列出的按鈕視為靜止狀態）
     pub button_states: Vec<ButtonVisualState>,
+    /// 高對比主題使用的系統色：`None` 表示繪製時讀取目前 Windows 的系統色（實機），
+    /// 預覽與測試可注入固定配色（與管理中心的 `high_contrast_palette` 相同）
+    pub high_contrast: Option<HighContrastPalette>,
 }
 
 /// 單一按鈕的互動視覺狀態（由 [`WidgetAnimator`] 以彈簧平滑推進）。
@@ -117,6 +126,7 @@ impl RenderPacket<'_> {
             outset_dip: 0.0,
             lift: 0.0,
             button_states: Vec::new(),
+            high_contrast: None,
         }
     }
 }

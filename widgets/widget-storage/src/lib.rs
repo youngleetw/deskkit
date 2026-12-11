@@ -20,11 +20,16 @@ enum StorageStyle {
 /// 磁碟儲存空間小工具實例狀態。
 #[derive(Debug, Default)]
 pub struct StorageWidget {
+    config_memory: deskkit_sdk::ConfigMemory,
     volumes: Vec<DiskVolumeSnapshot>,
     selected_idx: usize,
     show_free_space: bool,
     style: StorageStyle,
 }
+
+/// 可被卡片動作改變的設定鍵：只在設定值與上次收到的不同時才套用（見 `deskkit_sdk::ConfigMemory`），
+/// 宿主推送內容沒變的完整設定時，不把卡片上切換過的狀態改回去。
+const ACTION_MIRRORED_KEYS: &[&str] = &["show_free", "display_style"];
 
 impl StorageWidget {
     /// 依磁碟已使用百分比判定語意警示色（超過 95% 紅、85% 至 95% 橘、其餘強調色）。
@@ -62,6 +67,9 @@ impl StorageWidget {
         }
     }
     fn apply_config(&mut self, config: &str) {
+        let config = self
+            .config_memory
+            .changed_only(config, ACTION_MIRRORED_KEYS);
         for line in config.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 let val = v.trim();

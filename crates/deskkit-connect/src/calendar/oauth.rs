@@ -52,11 +52,32 @@ impl Provider {
         }
     }
 
-    const fn secret_name(self) -> &'static str {
+    /// 舊版（所有小工具共用一份）權杖的憑證名稱；只用於遷移給官方行事曆小工具。
+    const fn legacy_secret_name(self) -> &'static str {
         match self {
             Self::Google => "calendar-google",
             Self::Microsoft => "calendar-microsoft",
         }
+    }
+
+    /// 依小工具隔離的憑證名稱：`calendar-<供應商>--<編碼後的 widget-id>`。
+    ///
+    /// 編碼為單射（`.` → `_d`、`_` → `_u`，英數字與 `-` 不變），不同 ID 不會對應到同一個檔案；
+    /// 含其他字元的 ID 回傳 `None`（視為未連結，也無法保存）。
+    pub(crate) fn secret_name(self, widget_id: &str) -> Option<String> {
+        if widget_id.is_empty() {
+            return None;
+        }
+        let mut name = format!("{}--", self.legacy_secret_name());
+        for ch in widget_id.chars() {
+            match ch {
+                c if c.is_ascii_alphanumeric() || c == '-' => name.push(c),
+                '.' => name.push_str("_d"),
+                '_' => name.push_str("_u"),
+                _ => return None,
+            }
+        }
+        Some(name)
     }
 
     const fn auth_endpoint(self) -> &'static str {
@@ -422,6 +443,8 @@ pub(super) fn wait_for_callback(
 }
 
 struct CachedToken {
+    /// 擁有此權杖的小工具 ID（權杖依小工具隔離，不跨小工具共用）
+    widget_id: String,
     provider: Provider,
     client_id: String,
     access_token: String,
@@ -431,12 +454,13 @@ struct CachedToken {
 static TOKEN_CACHE: Mutex<Vec<CachedToken>> = Mutex::new(Vec::new());
 static FLOW_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-fn cache_token(provider: Provider, client: &ClientConfig, tokens: &TokenSet) {
+fn cache_token(widget_id: &str, provider: Provider, client: &ClientConfig, tokens: &TokenSet) {
     let mut cache = TOKEN_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.retain(|entry| entry.provider != provider);
+    cache.retain(|entry| !(entry.provider == provider && entry.widget_id == widget_id));
     cache.push(CachedToken {
+        widget_id: widget_id.to_string(),
         provider,
         client_id: client.client_id.clone(),
         access_token: tokens.access_token.clone(),
@@ -444,25 +468,26 @@ fn cache_token(provider: Provider, client: &ClientConfig, tokens: &TokenSet) {
     });
 }
 
-fn cached_token(provider: Provider, client: &ClientConfig) -> Option<String> {
+fn cached_token(widget_id: &str, provider: Provider, client: &ClientConfig) -> Option<String> {
     let cache = TOKEN_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     cache
         .iter()
         .find(|entry| {
-            entry.provider == provider
+            entry.widget_id == widget_id
+                && entry.provider == provider
                 && entry.client_id == client.client_id
                 && entry.expires_at > Instant::now() + Duration::from_secs(90)
         })
         .map(|entry| entry.access_token.clone())
 }
 
-fn clear_cached_token(provider: Provider) {
+fn clear_cached_token(widget_id: &str, provider: Provider) {
     TOKEN_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain(|entry| entry.provider != provider);
+        .retain(|entry| !(entry.provider == provider && entry.widget_id == widget_id));
 }
 
 fn post_form(host: &str, path: &str, form: &str) -> Result<(u32, String), AuthError> {
@@ -482,43 +507,84 @@ fn post_form(host: &str, path: &str, form: &str) -> Result<(u32, String), AuthEr
     Ok((response.status, response.body))
 }
 
-/// 此供應商是否已保存 refresh token。
-pub(crate) fn is_connected(provider: Provider, data_dir: &Path) -> bool {
-    secret_store::load(data_dir, provider.secret_name()).is_some()
+/// 舊版所有小工具共用一份權杖；只有官方行事曆小工具（當時唯一會連結帳號者）會接手它。
+pub(crate) const LEGACY_TOKEN_OWNER: &str = "com.deskkit.calendar";
+
+/// 把舊版共用權杖搬到官方行事曆小工具自己的憑證名稱下（只執行一次；其他小工具不會取得）。
+pub(crate) fn adopt_legacy_token(widget_id: &str, provider: Provider, data_dir: &Path) {
+    if widget_id != LEGACY_TOKEN_OWNER {
+        return;
+    }
+    let Some(name) = provider.secret_name(widget_id) else {
+        return;
+    };
+    let Some(legacy) = secret_store::load(data_dir, provider.legacy_secret_name()) else {
+        return;
+    };
+    if secret_store::load(data_dir, &name).is_none()
+        && secret_store::save(data_dir, &name, &legacy).is_err()
+    {
+        return;
+    }
+    secret_store::delete(data_dir, provider.legacy_secret_name());
 }
 
-/// 取得可用的 access token（必要時以 refresh token 換新；輪替後的 refresh token 會重新保存）。
+/// 指定小工具是否已為此供應商保存 refresh token。
+pub(crate) fn is_connected(widget_id: &str, provider: Provider, data_dir: &Path) -> bool {
+    provider
+        .secret_name(widget_id)
+        .and_then(|name| secret_store::load(data_dir, &name))
+        .is_some()
+}
+
+/// 取得指定小工具可用的 access token（必要時以它自己的 refresh token 換新；輪替後重新保存）。
 pub(crate) fn access_token(
+    widget_id: &str,
     provider: Provider,
     client: &ClientConfig,
     data_dir: &Path,
 ) -> Result<String, AuthError> {
-    if let Some(token) = cached_token(provider, client) {
+    if let Some(token) = cached_token(widget_id, provider, client) {
         return Ok(token);
     }
-    let refresh =
-        secret_store::load(data_dir, provider.secret_name()).ok_or(AuthError::NotConnected)?;
+    let name = provider
+        .secret_name(widget_id)
+        .ok_or(AuthError::NotConnected)?;
+    let refresh = secret_store::load(data_dir, &name).ok_or(AuthError::NotConnected)?;
     let (host, path) = provider.token_endpoint();
     let form = build_refresh_form(provider, client, &refresh);
     let (status, body) = post_form(host, path, &form)?;
     let tokens = parse_token_response(status, &body)?;
     if let Some(rotated) = tokens.refresh_token.as_deref().filter(|t| *t != refresh) {
-        let _ = secret_store::save(data_dir, provider.secret_name(), rotated);
+        let _ = secret_store::save(data_dir, &name, rotated);
     }
-    cache_token(provider, client, &tokens);
+    cache_token(widget_id, provider, client, &tokens);
     Ok(tokens.access_token)
 }
 
-/// 中斷連結：刪除本機保存的權杖（Google 另外盡力向伺服器撤銷）。
-pub(crate) fn disconnect(provider: Provider, data_dir: &Path) {
+/// 中斷指定小工具的連結：刪除它保存的權杖（Google 另外盡力向伺服器撤銷）。
+pub(crate) fn disconnect(widget_id: &str, provider: Provider, data_dir: &Path) {
+    let Some(name) = provider.secret_name(widget_id) else {
+        return;
+    };
     if provider == Provider::Google {
-        if let Some(refresh) = secret_store::load(data_dir, provider.secret_name()) {
+        if let Some(refresh) = secret_store::load(data_dir, &name) {
             let form = form_encode(&[("token", refresh.as_str())]);
             let _ = post_form("oauth2.googleapis.com", "/revoke", &form);
         }
     }
-    secret_store::delete(data_dir, provider.secret_name());
-    clear_cached_token(provider);
+    secret_store::delete(data_dir, &name);
+    clear_cached_token(widget_id, provider);
+}
+
+/// 刪除指定小工具在本機保存的全部行事曆權杖（不連網撤銷；移除第三方套件時清理資料用）。
+pub(crate) fn forget_widget_tokens(widget_id: &str, data_dir: &Path) {
+    for provider in [Provider::Google, Provider::Microsoft] {
+        if let Some(name) = provider.secret_name(widget_id) {
+            secret_store::delete(data_dir, &name);
+        }
+        clear_cached_token(widget_id, provider);
+    }
 }
 
 struct FlowGuard;
@@ -556,11 +622,15 @@ fn bind_loopback(provider: Provider) -> Result<(Vec<TcpListener>, u16), String> 
 ///
 /// `on_waiting` 會在瀏覽器開啟後呼叫一次，用來回寫「等待授權」狀態。
 pub(crate) fn run_connect(
+    widget_id: &str,
     provider: Provider,
     client: &ClientConfig,
     data_dir: &Path,
     on_waiting: &dyn Fn(),
 ) -> Result<(), String> {
+    let secret_name = provider
+        .secret_name(widget_id)
+        .ok_or_else(|| "小工具 ID 無法用於保存權杖".to_string())?;
     if FLOW_ACTIVE.swap(true, Ordering::SeqCst) {
         return Err("已有授權流程進行中，請先在瀏覽器完成".to_string());
     }
@@ -592,9 +662,8 @@ pub(crate) fn run_connect(
         .refresh_token
         .as_deref()
         .ok_or_else(|| "授權伺服器未提供長期權杖".to_string())?;
-    secret_store::save(data_dir, provider.secret_name(), refresh)
-        .map_err(|_| "無法保存權杖".to_string())?;
-    cache_token(provider, client, &tokens);
+    secret_store::save(data_dir, &secret_name, refresh).map_err(|_| "無法保存權杖".to_string())?;
+    cache_token(widget_id, provider, client, &tokens);
     Ok(())
 }
 

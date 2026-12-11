@@ -12,6 +12,120 @@ use thiserror::Error;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod package;
 
+/// 宿主動作（`deskkit-action://`）權限註冊表與授權檢查。
+pub mod host_actions;
+
+/// 安裝同意視窗的權限白話說明（純文字，供管理中心與 `wgt install` 共用）。
+pub mod consent;
+
+/// 預編譯 `.cwasm` 的信任紀錄（僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod trust;
+
+/// 給使用者看的繁體中文錯誤訊息（套件錯誤的白話與可行動說明；僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod user_messages;
+
+/// 跨行程排他鎖檔（信任紀錄與套件安裝的讀改寫；僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod fs_lock;
+
+/// 每個小工具獨立設定檔：耐當機寫入、備份還原與使用者輸入標記（僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod widget_config;
+
+/// 耐當機的原子檔案寫入（暫存檔 → `sync_all` → 原子取代，可保留 `.bak`；僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod atomic_file;
+
+/// 宿主對外連線的位址檢查（只允許公開位址的 https；僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod net_guard;
+
+/// 小工具 ID 格式規則（擋 Win32 尾點別名與保留裝置名）。
+pub mod widget_id;
+
+/// Manifest 的版本欄位使用的 `semver` crate（重新匯出，讓下游不必另外相依）。
+pub use semver;
+
+pub use consent::{
+    ConsentSummary, PermissionCategory, PermissionItem, build_consent_summary,
+    format_consent_summary_text, format_permission_consent_text,
+};
+pub use host_actions::{
+    HOST_ACTION_SCHEME, HostActionDenied, HostActionPermission, KNOWN_HOST_ACTION_PERMISSIONS,
+};
+
+/// 宿主（`DeskKit` 主程式）版本，與工作區 `[workspace.package] version` 一致；
+/// 用於比對 Manifest 的 `min_host_version`。
+pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// `wit/widget.wit`（唯一真相來源）的原始內容；宿主支援的 WIT 介面版本由其 `package` 宣告解析而來。
+const WIDGET_WIT_SOURCE: &str = include_str!("../../../wit/widget.wit");
+
+/// 尚未加入 `widget.wit_version` 欄位前的套件一律視為針對此 WIT 版本建置（該欄位引入時唯一存在過的版本）。
+pub const LEGACY_WIT_VERSION: Version = Version::new(0, 2, 0);
+
+/// 宿主的語意化版本。
+#[must_use]
+pub fn host_version() -> Version {
+    Version::parse(HOST_VERSION).unwrap_or_else(|_| Version::new(0, 0, 0))
+}
+
+/// 宿主實作的 WIT 介面版本（解析 `wit/widget.wit` 的 `package deskkit:widget@X.Y.Z;`）。
+#[must_use]
+pub fn host_wit_version() -> Version {
+    parse_wit_package_version(WIDGET_WIT_SOURCE).unwrap_or(LEGACY_WIT_VERSION)
+}
+
+fn parse_wit_package_version(source: &str) -> Option<Version> {
+    source.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("package ")?;
+        let (_, version) = rest.trim_end_matches(';').trim().split_once('@')?;
+        Version::parse(version.trim()).ok()
+    })
+}
+
+/// 小工具宣告的 WIT 介面版本是否能由宿主的 WIT 版本載入。
+///
+/// 規則（SemVer）：主版號必須相同；`0.x` 期間次版號也必須相同（`0.x` 的次版號變更視為破壞性變更）；
+/// 小工具要求的版本不得高於宿主。
+#[must_use]
+pub fn is_wit_version_compatible(widget_wit: &Version, host_wit: &Version) -> bool {
+    widget_wit.major == host_wit.major
+        && (host_wit.major > 0 || widget_wit.minor == host_wit.minor)
+        && widget_wit <= host_wit
+}
+
+/// 套件與宿主版本不相容的原因。
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CompatibilityError {
+    /// 套件需要較新的宿主
+    #[error(
+        "widget '{id}' requires DeskKit {required} or newer, but this host is {host}; update DeskKit first"
+    )]
+    HostTooOld {
+        /// 套件 ID
+        id: String,
+        /// 套件要求的最低宿主版本
+        required: Version,
+        /// 目前宿主版本
+        host: Version,
+    },
+    /// 套件建置所用的 WIT 介面版本與宿主不相容
+    #[error(
+        "widget '{id}' was built against WIT interface {widget_wit}, which this host (WIT {host_wit}) cannot load; rebuild the widget with a matching DeskKit SDK"
+    )]
+    WitIncompatible {
+        /// 套件 ID
+        id: String,
+        /// 套件宣告的 WIT 版本
+        widget_wit: Version,
+        /// 宿主的 WIT 版本
+        host_wit: Version,
+    },
+}
+
 /// macOS 風格單一基礎網格單元尺寸（DIP，唯一真相來源）。
 ///
 /// 對應標準尺寸：
@@ -217,6 +331,30 @@ pub enum ThemeMode {
     Tinted,
     /// Windows 高對比無障礙模式
     HighContrast,
+}
+
+/// 依外觀偏好與系統狀態決定實際使用的主題（純函式；宿主與管理中心共用）。
+///
+/// 系統高對比優先於一切設定；其次為「自動（跟隨系統）」（依 Windows 應用程式模式選深色或淺色）；
+/// 否則使用 `preferred`。
+#[must_use]
+pub const fn resolve_effective_theme(
+    follows_system: bool,
+    preferred: ThemeMode,
+    system_light: bool,
+    system_high_contrast: bool,
+) -> ThemeMode {
+    if system_high_contrast {
+        ThemeMode::HighContrast
+    } else if follows_system {
+        if system_light {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        }
+    } else {
+        preferred
+    }
 }
 
 /// 語意色彩（對應 `wit/widget.wit` `semantic-color`）。
@@ -1416,6 +1554,37 @@ pub struct WidgetActionDecl {
     /// 是否以強調主按鈕（Apple Blue）呈現
     #[serde(default)]
     pub primary: bool,
+    /// 管理中心按鈕上的動詞（例如「登入」「同步」「切換」）；省略時顯示 [`DEFAULT_ACTION_BUTTON_LABEL`]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub button_label: String,
+    /// 這個動作只是快速切換某個設定（例如「切換顯示風格」對應 `display_style`）：管理中心已經直接顯示
+    /// 該設定，所以不在動作區重複列出；小工具卡片上的點擊行為不受影響。必須指向已宣告的 `[[config]]` 鍵。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mirrors_setting: String,
+}
+
+/// 動作未宣告 `button_label` 時，管理中心按鈕顯示的文字。
+pub const DEFAULT_ACTION_BUTTON_LABEL: &str = "執行";
+/// `[[actions]].button_label` 的長度上限（字元）：按鈕寬度固定，過長會被截斷。
+pub const MAX_ACTION_BUTTON_LABEL_CHARS: usize = 6;
+
+impl WidgetActionDecl {
+    /// 管理中心按鈕實際顯示的文字（未宣告或只有空白時使用 [`DEFAULT_ACTION_BUTTON_LABEL`]）。
+    #[must_use]
+    pub fn effective_button_label(&self) -> &str {
+        let label = self.button_label.trim();
+        if label.is_empty() {
+            DEFAULT_ACTION_BUTTON_LABEL
+        } else {
+            label
+        }
+    }
+
+    /// 管理中心是否在動作區顯示這個動作（快速切換某個設定的動作不重複顯示）。
+    #[must_use]
+    pub fn shown_in_manager(&self) -> bool {
+        self.mirrors_setting.trim().is_empty()
+    }
 }
 
 /// `manifest.toml` `[widget]` 區段。
@@ -1427,8 +1596,12 @@ pub struct ManifestWidgetSection {
     pub name: String,
     /// 語意化版本號 (`SemVer`)
     pub version: Version,
-    /// 最低支援宿主版本 (`SemVer`)
+    /// 最低支援宿主版本 (`SemVer`)；高於目前宿主版本時拒絕安裝與載入
     pub min_host_version: Version,
+    /// 建置時使用的 WIT 介面版本（`wit/widget.wit` 的 `package deskkit:widget@X.Y.Z`）；
+    /// 省略時視為 [`LEGACY_WIT_VERSION`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wit_version: Option<Version>,
     /// 支援的尺寸清單
     pub sizes: Vec<WidgetSize>,
     /// 預設尺寸
@@ -1459,9 +1632,17 @@ pub struct ManifestPermissionsSection {
     /// 是否允許寫入系統剪貼簿
     #[serde(default)]
     pub clipboard_write: bool,
-    /// 是否允許呼叫宿主開啟外部 URI / 本機路徑
+    /// 是否允許請宿主開啟外部 `https://` 連結（不含任何 `deskkit-action://` 宿主動作）
     #[serde(default)]
     pub open_uri: bool,
+    /// 外部連結可以前往的網域（精確比對，或 `*.example.com` 比對所有子網域；國際化網域請寫 `xn--` 形式）。
+    /// 留空時可開啟任何網站，安裝同意面板會標示為較高風險
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_uri_domains: Vec<String>,
+    /// 允許請宿主執行的 `deskkit-action://` 宿主動作類別
+    /// （必須存在於 [`host_actions::KNOWN_HOST_ACTION_PERMISSIONS`]）
+    #[serde(default)]
+    pub host_actions: Vec<String>,
 }
 
 /// `manifest.toml` `[refresh]` 區段。
@@ -1495,6 +1676,52 @@ pub struct WidgetManifest {
     pub actions: Vec<WidgetActionDecl>,
 }
 
+impl ManifestPermissionsSection {
+    /// 驗證 `[permissions]`：遙測頻道與宿主動作必須是已知名稱、網域格式正確，
+    /// `open_uri_domains` 需搭配 `open_uri = true`。
+    ///
+    /// # Errors
+    /// 任一項目不合法時回傳 [`ManifestError::Validation`]。
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        for channel in &self.telemetry {
+            if !is_known_telemetry_channel(channel) {
+                return Err(ManifestError::Validation(format!(
+                    "unknown telemetry permission channel: '{channel}'"
+                )));
+            }
+        }
+        for name in &self.host_actions {
+            if !host_actions::is_known_host_action_permission(name) {
+                return Err(ManifestError::Validation(format!(
+                    "unknown host_actions permission: '{name}'"
+                )));
+            }
+        }
+        for domain in &self.network_http {
+            let trimmed = domain.trim();
+            if trimmed.is_empty() || trimmed.contains("://") || trimmed.contains('/') {
+                return Err(ManifestError::Validation(format!(
+                    "network_http whitelist entry must be bare domain name, got '{domain}'"
+                )));
+            }
+        }
+        if !self.open_uri_domains.is_empty() && !self.open_uri {
+            return Err(ManifestError::Validation(
+                "open_uri_domains requires open_uri = true".to_string(),
+            ));
+        }
+        for pattern in &self.open_uri_domains {
+            if !host_actions::is_valid_link_domain_pattern(pattern) {
+                return Err(ManifestError::Validation(format!(
+                    "open_uri_domains entry must be a domain like 'example.com' or '*.example.com' \
+                     (ASCII; use the xn-- form for international names), got '{pattern}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl WidgetManifest {
     /// 從 `manifest.toml` 字串解析並執行嚴格強型別與權限註冊表驗證。
     ///
@@ -1511,18 +1738,27 @@ impl WidgetManifest {
     /// # Errors
     /// 若 `id` 格式錯誤、尺寸清單為空、預設尺寸不在清單內、更新間隔過短或宣告未知遙測頻道時回傳錯誤。
     pub fn validate(&self) -> Result<(), ManifestError> {
-        let id = self.widget.id.trim();
-        if id.is_empty()
-            || !id.contains('.')
-            || id
-                .bytes()
-                .any(|b| !(b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_'))
-        {
-            return Err(ManifestError::Validation(
-                "widget.id must be reverse-domain ASCII format (e.g. com.deskkit.clock)"
-                    .to_string(),
-            ));
+        // ID 會成為套件、設定、資料與權杖的檔名：Windows 檔案系統不分大小寫、會去掉路徑段尾端的點，
+        // 且把 `con`／`nul` 等段名當成裝置，因此每段必須以英數字開頭結尾、只允許小寫（見 [`widget_id`]），
+        // 避免兩個不同的 ID 寫進同一個資料夾
+        let id = self.widget.id.as_str();
+        if let Err(reason) = widget_id::check_widget_id(id) {
+            return Err(ManifestError::Validation(format!(
+                "widget.id must be lowercase reverse-domain ASCII like com.example.clock, but {}; got '{id}'",
+                reason.describe()
+            )));
         }
+        check_display_text("widget.name", &self.widget.name, MAX_WIDGET_NAME_CHARS)?;
+        check_display_text(
+            "widget.author",
+            &self.widget.author,
+            MAX_WIDGET_AUTHOR_CHARS,
+        )?;
+        check_display_text(
+            "widget.description",
+            &self.widget.description,
+            MAX_WIDGET_DESCRIPTION_CHARS,
+        )?;
         if self.widget.sizes.is_empty() {
             return Err(ManifestError::Validation(
                 "widget.sizes must contain at least one supported size".to_string(),
@@ -1538,21 +1774,7 @@ impl WidgetManifest {
                 "refresh.preferred_interval_ms must be >= 250ms".to_string(),
             ));
         }
-        for channel in &self.permissions.telemetry {
-            if !is_known_telemetry_channel(channel) {
-                return Err(ManifestError::Validation(format!(
-                    "unknown telemetry permission channel: '{channel}'"
-                )));
-            }
-        }
-        for domain in &self.permissions.network_http {
-            let trimmed = domain.trim();
-            if trimmed.is_empty() || trimmed.contains("://") || trimmed.contains('/') {
-                return Err(ManifestError::Validation(format!(
-                    "network_http whitelist entry must be bare domain name, got '{domain}'"
-                )));
-            }
-        }
+        self.permissions.validate()?;
         for field in &self.config {
             let key = field.key.trim();
             if key.is_empty()
@@ -1572,7 +1794,67 @@ impl WidgetManifest {
                 )));
             }
         }
+        for action in &self.actions {
+            check_display_text(
+                "actions.button_label",
+                &action.button_label,
+                MAX_ACTION_BUTTON_LABEL_CHARS,
+            )?;
+            let mirrored = action.mirrors_setting.trim();
+            if !mirrored.is_empty() && !self.config.iter().any(|f| f.key.trim() == mirrored) {
+                return Err(ManifestError::Validation(format!(
+                    "action '{}' mirrors_setting '{}' is not a declared config key",
+                    action.id, action.mirrors_setting
+                )));
+            }
+        }
         Ok(())
+    }
+
+    /// 小工具宣告的 WIT 介面版本（省略時為 [`LEGACY_WIT_VERSION`]）。
+    #[must_use]
+    pub fn effective_wit_version(&self) -> Version {
+        self.widget
+            .wit_version
+            .clone()
+            .unwrap_or(LEGACY_WIT_VERSION)
+    }
+
+    /// 以指定的宿主版本與 WIT 版本檢查此套件能否安裝與載入。
+    ///
+    /// # Errors
+    /// `min_host_version` 高於宿主版本，或 WIT 介面版本不相容時回傳 [`CompatibilityError`]。
+    pub fn check_compatibility_with(
+        &self,
+        host: &Version,
+        host_wit: &Version,
+    ) -> Result<(), CompatibilityError> {
+        // 只比較 major.minor.patch：宿主的預發行版（如 0.2.0-rc.1）可以載入要求 0.2.0 的套件
+        let host_core = Version::new(host.major, host.minor, host.patch);
+        if self.widget.min_host_version > host_core {
+            return Err(CompatibilityError::HostTooOld {
+                id: self.widget.id.clone(),
+                required: self.widget.min_host_version.clone(),
+                host: host.clone(),
+            });
+        }
+        let widget_wit = self.effective_wit_version();
+        if !is_wit_version_compatible(&widget_wit, host_wit) {
+            return Err(CompatibilityError::WitIncompatible {
+                id: self.widget.id.clone(),
+                widget_wit,
+                host_wit: host_wit.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// 以目前宿主（[`HOST_VERSION`] 與 [`host_wit_version`]）檢查此套件能否安裝與載入。
+    ///
+    /// # Errors
+    /// 見 [`Self::check_compatibility_with`]。
+    pub fn check_host_compatibility(&self) -> Result<(), CompatibilityError> {
+        self.check_compatibility_with(&host_version(), &host_wit_version())
     }
 
     /// 檢查此小工具是否宣告了指定的遙測權限。
@@ -1597,6 +1879,34 @@ impl WidgetManifest {
     }
 }
 
+/// `widget.name` 的長度上限（字元）。同意視窗是系統訊息框，過長的名稱會把權限清單擠出畫面。
+pub const MAX_WIDGET_NAME_CHARS: usize = 64;
+/// `widget.author` 的長度上限（字元）。
+pub const MAX_WIDGET_AUTHOR_CHARS: usize = 64;
+/// `widget.description` 的長度上限（字元）。
+pub const MAX_WIDGET_DESCRIPTION_CHARS: usize = 200;
+
+/// 會改變文字顯示方向、可用來偽裝同意視窗內容的 Unicode 雙向控制字元。
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// 檢查顯示在同意視窗與管理中心的文字欄位：長度上限與不得含控制字元（含換行）。
+fn check_display_text(field: &str, value: &str, max_chars: usize) -> Result<(), ManifestError> {
+    let count = value.chars().count();
+    if count > max_chars {
+        return Err(ManifestError::Validation(format!(
+            "{field} must be at most {max_chars} characters, got {count}"
+        )));
+    }
+    if value.chars().any(|c| c.is_control() || is_bidi_control(c)) {
+        return Err(ManifestError::Validation(format!(
+            "{field} must not contain control characters or line breaks"
+        )));
+    }
+    Ok(())
+}
+
 fn parse_hex_rgb(raw: &str) -> Option<ColorRgba> {
     let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
     if hex.len() != 6 {
@@ -1616,6 +1926,166 @@ fn parse_hex_rgb(raw: &str) -> Option<ColorRgba> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn manifest_with_widget_fields(id: &str, extra: &str) -> Result<WidgetManifest, ManifestError> {
+        WidgetManifest::from_toml_str(&format!(
+            "[widget]\nid = \"{id}\"\nname = \"N\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n{extra}\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n"
+        ))
+    }
+
+    #[test]
+    fn widget_id_must_be_lowercase() {
+        assert!(manifest_with_widget_fields("com.example.ok-1_x", "").is_ok());
+        for bad in [
+            "Com.Example.X",
+            "com.example.Clock",
+            "COM.DESKKIT.CALENDAR",
+            " com.example.x",
+            "com.example.x ",
+            "com.example/x",
+            "noreversedomain",
+            "",
+            // Win32 會把這些當成另一個 ID 的資料夾或裝置
+            "a.b.",
+            ".a.b",
+            "a..b",
+            "a.-b",
+            "con.x",
+        ] {
+            let err = manifest_with_widget_fields(bad, "").expect_err(bad);
+            assert!(err.to_string().contains("widget.id"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn actions_mirroring_a_setting_are_hidden_and_must_name_a_config_key() {
+        let manifest = |mirrors: &str| {
+            WidgetManifest::from_toml_str(&format!(
+                "[widget]\nid = \"com.example.x\"\nname = \"N\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n\n[[config]]\nkey = \"display_style\"\nlabel = \"顯示風格\"\ntype = \"choice\"\ndefault = \"a\"\noptions = [{{ value = \"a\", label = \"A\" }}]\n\n[[actions]]\nid = \"cycle_style\"\nlabel = \"切換顯示風格\"\nmirrors_setting = \"{mirrors}\"\n\n[[actions]]\nid = \"refresh\"\nlabel = \"立即更新\""
+            ))
+        };
+        let parsed = manifest("display_style").expect("valid");
+        let shown: Vec<&str> = parsed
+            .actions
+            .iter()
+            .filter(|a| a.shown_in_manager())
+            .map(|a| a.id.as_str())
+            .collect();
+        assert_eq!(shown, vec!["refresh"]);
+        let err = manifest("no_such_key").expect_err("unknown key");
+        assert!(err.to_string().contains("mirrors_setting"));
+    }
+
+    #[test]
+    fn action_button_label_defaults_and_is_length_limited() {
+        let with_actions = |actions: &str| {
+            WidgetManifest::from_toml_str(&format!(
+                "[widget]\nid = \"com.example.x\"\nname = \"N\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n\n{actions}"
+            ))
+        };
+        let parsed = with_actions(
+            "[[actions]]\nid = \"a\"\nlabel = \"A\"\n\n[[actions]]\nid = \"b\"\nlabel = \"B\"\nbutton_label = \"登入\"\n\n[[actions]]\nid = \"c\"\nlabel = \"C\"\nbutton_label = \"  \"",
+        )
+        .expect("valid actions");
+        let labels: Vec<&str> = parsed
+            .actions
+            .iter()
+            .map(WidgetActionDecl::effective_button_label)
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                DEFAULT_ACTION_BUTTON_LABEL,
+                "登入",
+                DEFAULT_ACTION_BUTTON_LABEL
+            ]
+        );
+        let too_long = with_actions(&format!(
+            "[[actions]]\nid = \"a\"\nlabel = \"A\"\nbutton_label = \"{}\"",
+            "長".repeat(MAX_ACTION_BUTTON_LABEL_CHARS + 1)
+        ));
+        assert!(
+            too_long
+                .expect_err("label too long")
+                .to_string()
+                .contains("actions.button_label")
+        );
+    }
+
+    #[test]
+    fn display_fields_are_length_limited_and_single_line() {
+        // 上限內（以字元計，中文一字算一字）
+        let name64 = "名".repeat(MAX_WIDGET_NAME_CHARS);
+        let ok = format!(
+            "author = \"{}\"\ndescription = \"{}\"",
+            "a".repeat(MAX_WIDGET_AUTHOR_CHARS),
+            "說".repeat(MAX_WIDGET_DESCRIPTION_CHARS)
+        );
+        assert!(manifest_with_widget_fields("com.example.ok", &ok).is_ok());
+        let long_name = WidgetManifest::from_toml_str(&format!(
+            "[widget]\nid = \"com.example.x\"\nname = \"{name64}名\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n"
+        ));
+        assert!(
+            long_name
+                .expect_err("name too long")
+                .to_string()
+                .contains("widget.name")
+        );
+        for (extra, field) in [
+            (
+                format!("author = \"{}\"", "a".repeat(MAX_WIDGET_AUTHOR_CHARS + 1)),
+                "widget.author",
+            ),
+            (
+                format!(
+                    "description = \"{}\"",
+                    "d".repeat(MAX_WIDGET_DESCRIPTION_CHARS + 1)
+                ),
+                "widget.description",
+            ),
+            ("author = \"Evil\\nCorp\"".to_string(), "widget.author"),
+            (
+                "description = \"a\\u0007b\"".to_string(),
+                "widget.description",
+            ),
+            (
+                "author = \"abc\\u202Efdp.exe\"".to_string(),
+                "widget.author",
+            ),
+        ] {
+            let err = manifest_with_widget_fields("com.example.x", &extra).expect_err(&extra);
+            assert!(err.to_string().contains(field), "{extra}: {err}");
+        }
+        let multiline_name = WidgetManifest::from_toml_str(
+            "[widget]\nid = \"com.example.x\"\nname = \"A\\r\\nB\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n",
+        );
+        assert!(multiline_name.is_err());
+    }
+
+    #[test]
+    fn all_official_manifests_pass_validation() {
+        let widgets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../widgets");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&widgets).expect("widgets dir").flatten() {
+            let path = entry.path().join("manifest.toml");
+            if !path.is_file() {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path).expect("read manifest");
+            let parsed = WidgetManifest::from_toml_str(&raw);
+            assert!(
+                parsed.is_ok(),
+                "{}: {:?}",
+                path.display(),
+                parsed.as_ref().err()
+            );
+            if let Ok(manifest) = parsed {
+                assert!(manifest.widget.id.starts_with("com.deskkit."));
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 21);
+    }
 
     #[test]
     fn grid_dip_constants_match_standard_widget_sizes() {
@@ -1889,5 +2359,94 @@ preferred_interval_ms = 1000
         assert_eq!(flat[0].parent, None);
         assert_eq!(flat[1].parent, Some(0));
         assert_eq!(flat[2].parent, Some(0));
+    }
+
+    fn versioned_manifest(min_host: &str, wit: Option<&str>) -> WidgetManifest {
+        let wit_line = wit
+            .map(|w| format!("wit_version = \"{w}\"\n"))
+            .unwrap_or_default();
+        WidgetManifest::from_toml_str(&format!(
+            r#"
+[widget]
+id = "com.example.versioned"
+name = "Versioned"
+version = "1.0.0"
+min_host_version = "{min_host}"
+{wit_line}sizes = ["small_2x2"]
+default_size = "small_2x2"
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 1000
+"#
+        ))
+        .expect("valid manifest")
+    }
+
+    #[test]
+    fn host_wit_version_comes_from_widget_wit() {
+        assert_eq!(
+            parse_wit_package_version("// c\npackage deskkit:widget@0.2.0;\n"),
+            Some(Version::new(0, 2, 0))
+        );
+        assert_eq!(parse_wit_package_version("interface x {}"), None);
+        // 宿主的 WIT 版本必須由 wit/widget.wit 解析得到，不能是預設值的巧合
+        assert!(parse_wit_package_version(WIDGET_WIT_SOURCE).is_some());
+        assert!(Version::parse(HOST_VERSION).is_ok());
+    }
+
+    #[test]
+    fn rejects_packages_requiring_newer_host() {
+        let host = Version::new(0, 1, 0);
+        let wit = Version::new(0, 2, 0);
+        assert!(
+            versioned_manifest("0.1.0", None)
+                .check_compatibility_with(&host, &wit)
+                .is_ok()
+        );
+        let err = versioned_manifest("0.3.0", None)
+            .check_compatibility_with(&host, &wit)
+            .expect_err("host too old");
+        assert!(matches!(err, CompatibilityError::HostTooOld { .. }));
+        assert!(err.to_string().contains("requires DeskKit 0.3.0"));
+        // 宿主的預發行版可以載入要求同一正式版號的套件
+        let rc = Version::parse("0.3.0-rc.1").expect("semver");
+        assert!(
+            versioned_manifest("0.3.0", None)
+                .check_compatibility_with(&rc, &wit)
+                .is_ok()
+        );
+        // 實際宿主版本：要求 99.0.0 的套件一律拒絕
+        assert!(
+            versioned_manifest("99.0.0", None)
+                .check_host_compatibility()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_incompatible_wit_versions() {
+        let host = Version::new(0, 2, 0);
+        let host_wit = Version::new(0, 2, 1);
+        let ok = |wit: Option<&str>| {
+            versioned_manifest("0.1.0", wit)
+                .check_compatibility_with(&host, &host_wit)
+                .is_ok()
+        };
+        assert!(ok(None)); // 省略欄位 = 0.2.0
+        assert!(ok(Some("0.2.0")));
+        assert!(ok(Some("0.2.1")));
+        assert!(!ok(Some("0.2.2"))); // 比宿主新
+        assert!(!ok(Some("0.1.0"))); // 0.x 次版號不同 = 破壞性變更
+        assert!(!ok(Some("0.3.0")));
+        assert!(!ok(Some("1.0.0")));
+        assert!(is_wit_version_compatible(
+            &Version::new(1, 0, 0),
+            &Version::new(1, 4, 0)
+        ));
+        assert!(!is_wit_version_compatible(
+            &Version::new(1, 5, 0),
+            &Version::new(1, 4, 0)
+        ));
     }
 }

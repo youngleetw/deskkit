@@ -2,41 +2,72 @@
 
 #![deny(unsafe_code)]
 
+pub mod call_budget;
 pub mod component_host;
 pub mod isolation;
+pub mod link_policy;
+pub mod widget_log;
 
+#[cfg(test)]
+#[cfg(feature = "jit")]
+mod sandbox_limit_tests;
+
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use deskkit_common::UiNode;
 use thiserror::Error;
 
+pub use call_budget::{
+    CallKind, MAX_RENDER_NODES, MAX_RENDER_STRING_BYTES, MAX_RENDER_TEXT_BYTES,
+    MAX_SPARKLINE_POINTS, RenderOutputStats, render_output_stats,
+};
+#[cfg(feature = "jit")]
+pub use component_host::ComponentPrecompiler;
 pub use component_host::{
-    ComponentFrameContext, HOST_TZ_CONFIG_KEY, HostActionRequest, SandboxedComponentWidget,
-    WasmComponentHost, set_host_utc_offset_minutes,
+    ComponentFrameContext, HOST_TZ_CONFIG_KEY, HostActionRequest, MAX_CLIPBOARD_WRITES_PER_GESTURE,
+    MAX_EXTERNAL_LINKS_PER_GESTURE, MAX_HOST_ACTION_BYTES, QueuedHostAction,
+    SandboxedComponentWidget, WasmComponentHost, set_host_utc_offset_minutes,
 };
 pub use isolation::{
     DEFAULT_HTTP_WINDOW_SECS, DEFAULT_MAX_HTTP_BYTES_PER_WINDOW,
     DEFAULT_MAX_HTTP_REQUESTS_PER_WINDOW, DEFAULT_MAX_ISOLATED_DIR_BYTES, HttpTrafficQuota,
-    WidgetStorageIsolation, default_widget_data_root, is_blocked_ssrf_host,
-    sanitize_widget_dir_name,
+    KV_MIN_FLUSH_INTERVAL, KvLoadOutcome, WidgetStorageIsolation, default_widget_data_root,
+    is_blocked_ssrf_host, sanitize_widget_dir_name,
 };
+pub use link_policy::{ExternalLink, authorize_external_link, parse_https_url};
+pub use widget_log::{WIDGET_LOG_PREFIX, WIDGET_LOG_TARGET};
 
-#[cfg(feature = "jit")]
-use deskkit_common::WidgetManifest;
-#[cfg(feature = "jit")]
-use wasmtime::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, Trap};
+/// 宿主 epoch 執行緒遞增一次的間隔（牆鐘期限的刻度）。
+pub const EPOCH_TICK: Duration = Duration::from_millis(100);
 
 /// 單一小工具沙盒資源限額（符合開發技術守則 v2.0 紅線）。
+///
+/// 牆鐘期限以 epoch tick（[`EPOCH_TICK`] = 100 ms）計：wasmtime 在 tick 遞增「到達」期限時中止呼叫，
+/// 而呼叫開始的時間落在兩次 tick 之間的任何位置，因此 N ticks 的實際中止時間落在
+/// `(N-1)×100 ms` 到 `N×100 ms` 之間。所有回呼都在 UI 執行緒同步執行；系統鎖定或睡眠時 epoch
+/// 執行緒也會暫停。
 #[derive(Debug, Clone, Copy)]
 pub struct SandboxLimits {
     /// 單一小工具最大線性記憶體 (Bytes)，預設 8 MiB
     pub max_memory_bytes: usize,
     /// 單次生命週期呼叫最大 WASM Fuel 步數
     pub max_fuel_per_call: u64,
-    /// 單次呼叫牆鐘 Epoch 逾時上限（每 tick = 5ms；預設 10 ticks = 50ms）
+    /// 低頻回呼（`on-init`、`on-config-changed`、`on-action`）的牆鐘期限（tick）。
+    /// 預設 10 ticks：約 0.9–1.0 秒後中止
     pub max_epoch_ticks: u64,
-    /// 單次渲染軟性逾時警告閾值 (微秒)
+    /// 高頻回呼（`on-render`、`on-telemetry`、`on-wakeup`、`on-suspend`、`on-resume`）的牆鐘期限（tick）。
+    /// 預設 2 ticks：約 0.1–0.2 秒後中止
+    pub frequent_epoch_ticks: u64,
+    /// 單次呼叫軟性警告閾值 (微秒)：超過只寫警告日誌
     pub render_warn_us: u64,
+    /// 高頻回呼成功但耗時超過此值 (微秒) 記為一次「慢呼叫」故障（計入熔斷視窗），預設 50 ms
+    pub frequent_slow_fault_us: u64,
+    /// 低頻回呼成功但耗時超過此值 (微秒) 記為一次「慢呼叫」故障，預設 500 ms
+    pub occasional_slow_fault_us: u64,
+    /// 單次從小工具搬進宿主的資料上限（位元組；wasmtime hostcall fuel）：`on-render` 回傳值，
+    /// 以及 `kv-set`、`log-*`、`open-uri` 等匯入呼叫的參數。超過即中止該次呼叫並記為故障。預設 1 MiB
+    pub max_hostcall_bytes: usize,
     /// 連續異常達到此次數即熔斷停用該小工具
     pub max_consecutive_faults: u8,
     /// 熔斷冷卻時間 (ms)，到期後進入半開（Half-Open）重試狀態
@@ -57,7 +88,11 @@ impl Default for SandboxLimits {
             max_memory_bytes: 8 * 1024 * 1024,
             max_fuel_per_call: 2_000_000,
             max_epoch_ticks: 10,
+            frequent_epoch_ticks: 2,
             render_warn_us: 4_000,
+            frequent_slow_fault_us: 50_000,
+            occasional_slow_fault_us: 500_000,
+            max_hostcall_bytes: 1024 * 1024,
             max_consecutive_faults: 3,
             circuit_cooldown_ms: 30_000,
             max_kv_bytes: 64 * 1024,
@@ -83,6 +118,9 @@ pub enum RuntimeError {
     /// WASM 編譯、實例化或呼叫失敗
     #[error("wasm execution failed: {0}")]
     WasmEngine(String),
+    /// 預編譯 `.cwasm` 不在信任紀錄中（可能是偽造或從別台電腦複製來的原生碼），拒絕反序列化
+    #[error("untrusted precompiled widget: {0}")]
+    UntrustedArtifact(String),
 }
 
 /// 熔斷器三態狀態機（Closed / Open / Half-Open）。
@@ -96,14 +134,54 @@ pub enum CircuitState {
     HalfOpen,
 }
 
+/// 熔斷器計算故障次數的時間視窗：視窗內累計達上限即開路（成功的呼叫不會把計數歸零）。
+pub const CIRCUIT_FAULT_WINDOW: Duration = Duration::from_secs(60);
+/// 反覆開路時冷卻時間的上限（每次重新開路冷卻時間加倍）。
+pub const CIRCUIT_MAX_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+/// 陷阱後重建實例的退避上限。
+pub const REBUILD_MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// 這麼久沒有任何故障後，冷卻加倍的次數歸零。
+const CIRCUIT_STABLE_RESET: Duration = Duration::from_secs(10 * 60);
+/// 長時間視窗：抓「每次間隔略長於 [`CIRCUIT_FAULT_WINDOW`]、短視窗永遠數不滿」的慢性故障。
+pub const CIRCUIT_LONG_WINDOW: Duration = Duration::from_secs(60 * 60);
+/// 長時間視窗內累計這麼多次故障即開路（不論間隔多久）。
+pub const CIRCUIT_LONG_WINDOW_MAX_FAULTS: usize = 10;
+/// 因長時間視窗開路時的冷卻下限（比一般冷卻長，避免慢性故障的小工具整天反覆重建）。
+pub const CIRCUIT_LONG_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+/// 長時間視窗內的故障達這個次數，管理中心就把小工具標示為「不穩定」。
+pub const CIRCUIT_UNSTABLE_FAULTS: usize = 3;
+
 /// 單一小工具故障熔斷器（支援冷卻後半開重試與使用者手動重新啟用）。
+///
+/// - **時間視窗計數**：[`CIRCUIT_FAULT_WINDOW`] 內的故障達 `max_faults` 次即開路；其他回呼成功
+///   不會把計數歸零（避免「只在某個回呼陷阱」的小工具無限循環重建）。
+/// - **長時間視窗**：[`CIRCUIT_LONG_WINDOW`] 內累計 [`CIRCUIT_LONG_WINDOW_MAX_FAULTS`] 次故障也開路，
+///   冷卻至少 [`CIRCUIT_LONG_COOLDOWN`]；每 45 秒故障一次這類短視窗數不到的情形由它攔下。
+///   長視窗的紀錄只在使用者手動重新啟用（[`Self::reset`]）或超過一小時後才消失，半開探測成功不清除。
+/// - **冷卻加倍**：開路後冷卻期滿轉為半開；半開只放行**一次**探測呼叫，探測失敗立即重新開路，
+///   冷卻時間加倍（上限 [`CIRCUIT_MAX_COOLDOWN`]），探測成功才關閉並清除故障紀錄。
+/// - **重建退避**：見 [`WidgetCircuitBreaker::rebuild_backoff_at`]。
+///
+/// 所有依時間判斷的方法都有 `_at(now)` 版本，讓呼叫端（與測試）注入時間。
 #[derive(Debug, Clone)]
 pub struct WidgetCircuitBreaker {
     widget_id: String,
-    consecutive_faults: u8,
     max_faults: u8,
-    cooldown: Duration,
+    window: Duration,
+    base_cooldown: Duration,
+    /// 視窗內的故障時間
+    fault_times: VecDeque<Instant>,
+    /// 長時間視窗內的故障時間
+    long_fault_times: VecDeque<Instant>,
+    /// 開路時間（`None` = 關閉）
     opened_at: Option<Instant>,
+    /// 這一次開路的冷卻時間
+    current_cooldown: Duration,
+    /// 自上次穩定以來的開路次數（決定冷卻加倍）
+    open_count: u32,
+    /// 半開的探測呼叫已放行、尚未回報結果
+    probe_pending: bool,
+    last_fault_at: Option<Instant>,
     last_error: Option<String>,
 }
 
@@ -119,51 +197,186 @@ impl WidgetCircuitBreaker {
     pub fn with_cooldown(widget_id: impl Into<String>, max_faults: u8, cooldown: Duration) -> Self {
         Self {
             widget_id: widget_id.into(),
-            consecutive_faults: 0,
             max_faults: max_faults.max(1),
-            cooldown,
+            window: CIRCUIT_FAULT_WINDOW,
+            base_cooldown: cooldown,
+            fault_times: VecDeque::new(),
+            long_fault_times: VecDeque::new(),
             opened_at: None,
+            current_cooldown: cooldown,
+            open_count: 0,
+            probe_pending: false,
+            last_fault_at: None,
             last_error: None,
+        }
+    }
+
+    /// 指定時間點的熔斷狀態（冷卻期滿為 [`CircuitState::HalfOpen`]）。
+    #[must_use]
+    pub fn state_at(&self, now: Instant) -> CircuitState {
+        match self.opened_at {
+            None => CircuitState::Closed,
+            Some(at) if now.saturating_duration_since(at) >= self.current_cooldown => {
+                CircuitState::HalfOpen
+            }
+            Some(_) => CircuitState::Open,
         }
     }
 
     /// 查詢目前熔斷狀態（若冷卻期已過自動轉為 [`CircuitState::HalfOpen`]）。
     #[must_use]
     pub fn state(&self) -> CircuitState {
-        if self.consecutive_faults < self.max_faults {
-            return CircuitState::Closed;
-        }
-        match self.opened_at {
-            Some(at) if at.elapsed() >= self.cooldown => CircuitState::HalfOpen,
-            _ => CircuitState::Open,
-        }
+        self.state_at(Instant::now())
     }
 
-    /// 判斷本次是否允許執行（`Closed` 與冷卻期滿之 `HalfOpen` 允許執行）。
+    /// 判斷本次是否允許執行（`Closed`，或冷卻期滿且尚未放行探測的 `HalfOpen`）。
     #[must_use]
     pub fn allow_execution(&self) -> bool {
-        !matches!(self.state(), CircuitState::Open)
-    }
-
-    /// 記錄一次成功執行，重置連續錯誤計數並關閉熔斷器。
-    pub fn record_success(&mut self) {
-        self.consecutive_faults = 0;
-        self.opened_at = None;
-        self.last_error = None;
-    }
-
-    /// 記錄一次異常，若達上限則開啟熔斷並重新起算冷卻時間。
-    pub fn record_fault(&mut self, reason: impl Into<String>) {
-        self.consecutive_faults = self.consecutive_faults.saturating_add(1);
-        self.last_error = Some(reason.into());
-        if self.consecutive_faults >= self.max_faults {
-            self.opened_at = Some(Instant::now());
+        match self.state() {
+            CircuitState::Closed => true,
+            CircuitState::HalfOpen => !self.probe_pending,
+            CircuitState::Open => false,
         }
     }
 
-    /// 使用者手動重新啟用（強制清除熔斷狀態）。
+    /// 開始一次呼叫：允許時回傳當下狀態；半開時這次呼叫就是唯一的探測，在回報結果
+    /// （[`Self::record_success_at`] / [`Self::record_fault_at`]）前其他呼叫一律拒絕。
+    pub fn begin_call_at(&mut self, now: Instant) -> Option<CircuitState> {
+        match self.state_at(now) {
+            CircuitState::Closed => Some(CircuitState::Closed),
+            CircuitState::HalfOpen if !self.probe_pending => {
+                self.probe_pending = true;
+                Some(CircuitState::HalfOpen)
+            }
+            CircuitState::HalfOpen | CircuitState::Open => None,
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some(&at) = self.fault_times.front() {
+            if now.saturating_duration_since(at) >= self.window {
+                self.fault_times.pop_front();
+            } else {
+                break;
+            }
+        }
+        while let Some(&at) = self.long_fault_times.front() {
+            if now.saturating_duration_since(at) >= CIRCUIT_LONG_WINDOW {
+                self.long_fault_times.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// 過去一小時（[`CIRCUIT_LONG_WINDOW`]）內的故障次數（每次故障都會讓實例重建）。
+    #[must_use]
+    pub fn faults_in_long_window_at(&self, now: Instant) -> usize {
+        self.long_fault_times
+            .iter()
+            .filter(|at| now.saturating_duration_since(**at) < CIRCUIT_LONG_WINDOW)
+            .count()
+    }
+
+    /// 最近一小時故障（重建）達 [`CIRCUIT_UNSTABLE_FAULTS`] 次：管理中心標示「不穩定」。
+    #[must_use]
+    pub fn is_unstable_at(&self, now: Instant) -> bool {
+        self.faults_in_long_window_at(now) >= CIRCUIT_UNSTABLE_FAULTS
+    }
+
+    /// 目前視窗內的故障次數。
+    #[must_use]
+    pub fn faults_in_window_at(&self, now: Instant) -> usize {
+        self.fault_times
+            .iter()
+            .filter(|at| now.saturating_duration_since(**at) < self.window)
+            .count()
+    }
+
+    /// 記錄一次成功執行。只有半開探測成功才關閉熔斷器並清除故障紀錄；
+    /// 一般成功不改變視窗內的故障計數。
+    pub fn record_success_at(&mut self, now: Instant) {
+        self.probe_pending = false;
+        if self.opened_at.is_some() {
+            self.opened_at = None;
+            self.fault_times.clear();
+            self.last_error = None;
+        }
+        if self
+            .last_fault_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= CIRCUIT_STABLE_RESET)
+        {
+            self.open_count = 0;
+        }
+    }
+
+    /// [`Self::record_success_at`] 的現在時間版本。
+    pub fn record_success(&mut self) {
+        self.record_success_at(Instant::now());
+    }
+
+    fn open_at(&mut self, now: Instant) {
+        self.open_count = self.open_count.saturating_add(1);
+        let factor = 1u32 << self.open_count.saturating_sub(1).min(16);
+        let doubled = self
+            .base_cooldown
+            .saturating_mul(factor)
+            .min(CIRCUIT_MAX_COOLDOWN.max(self.base_cooldown));
+        // 長時間視窗數滿：冷卻至少 CIRCUIT_LONG_COOLDOWN
+        self.current_cooldown = if self.long_fault_times.len() >= CIRCUIT_LONG_WINDOW_MAX_FAULTS {
+            doubled.max(CIRCUIT_LONG_COOLDOWN)
+        } else {
+            doubled
+        };
+        self.opened_at = Some(now);
+    }
+
+    /// 記錄一次異常：半開探測失敗立即重新開路（冷卻加倍）；關閉時短視窗累計達 `max_faults`，
+    /// 或長時間視窗累計達 [`CIRCUIT_LONG_WINDOW_MAX_FAULTS`] 即開路。
+    pub fn record_fault_at(&mut self, reason: impl Into<String>, now: Instant) {
+        self.probe_pending = false;
+        self.last_error = Some(reason.into());
+        self.last_fault_at = Some(now);
+        self.prune(now);
+        self.long_fault_times.push_back(now);
+        if self.opened_at.is_some() {
+            self.open_at(now);
+            return;
+        }
+        self.fault_times.push_back(now);
+        if self.fault_times.len() >= usize::from(self.max_faults)
+            || self.long_fault_times.len() >= CIRCUIT_LONG_WINDOW_MAX_FAULTS
+        {
+            self.open_at(now);
+        }
+    }
+
+    /// [`Self::record_fault_at`] 的現在時間版本。
+    pub fn record_fault(&mut self, reason: impl Into<String>) {
+        self.record_fault_at(reason, Instant::now());
+    }
+
+    /// 陷阱後要等多久才重建實例：視窗內第一次故障立即重建；之後每多一次加倍
+    /// （2 秒、4 秒…，上限 [`REBUILD_MAX_BACKOFF`]）。半開探測不受此限（冷卻期已等過）。
+    #[must_use]
+    pub fn rebuild_backoff_at(&self, now: Instant) -> Duration {
+        let faults = self.faults_in_window_at(now);
+        if faults <= 1 {
+            return Duration::ZERO;
+        }
+        let exp = u32::try_from(faults - 1).unwrap_or(u32::MAX).min(16);
+        Duration::from_secs(1u64 << exp).min(REBUILD_MAX_BACKOFF)
+    }
+
+    /// 使用者手動重新啟用（強制清除熔斷狀態、故障紀錄與冷卻加倍）。
     pub fn reset(&mut self) {
-        self.record_success();
+        self.fault_times.clear();
+        self.long_fault_times.clear();
+        self.opened_at = None;
+        self.open_count = 0;
+        self.probe_pending = false;
+        self.current_cooldown = self.base_cooldown;
+        self.last_error = None;
     }
 
     /// 是否處於開啟隔離狀態（尚未達冷卻重試期）。
@@ -172,19 +385,36 @@ impl WidgetCircuitBreaker {
         matches!(self.state(), CircuitState::Open)
     }
 
-    /// 產出隔離錯誤卡片 UI，替代崩潰小工具顯示於桌面。
+    /// 開路中時距離可以探測還有多久。
+    #[must_use]
+    pub fn cooldown_remaining_at(&self, now: Instant) -> Option<Duration> {
+        let at = self.opened_at?;
+        Some(
+            self.current_cooldown
+                .saturating_sub(now.saturating_duration_since(at)),
+        )
+    }
+
+    /// 最近一次故障的技術原因（英文，供日誌與診斷）。
+    #[must_use]
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    /// 產出隔離錯誤卡片 UI，替代崩潰小工具顯示於桌面（技術原因只寫入日誌，不顯示給使用者）。
     #[must_use]
     pub fn fallback_error_card(&self) -> UiNode {
-        let reason = self
-            .last_error
-            .as_deref()
-            .unwrap_or("unknown sandbox error");
+        tracing::debug!(
+            widget_id = %self.widget_id,
+            reason = self.last_error.as_deref().unwrap_or("unknown"),
+            "顯示熔斷隔離卡片"
+        );
         UiNode::VStack {
             gap: 6.0,
             padding: 14.0,
             children: vec![
-                UiNode::text(format!("小工具已安全隔離：{}", self.widget_id), 13.0, false),
-                UiNode::caption(reason, 11.0, false),
+                UiNode::text("這個小工具多次發生錯誤，已暫停執行", 13.0, false),
+                UiNode::caption("稍後會自動再試一次，你也可以現在重新啟用。", 11.0, false),
                 UiNode::Button {
                     action_id: "retry_widget".to_string(),
                     label: "重新啟用".to_string(),
@@ -204,174 +434,136 @@ pub struct ExecutionMetrics {
     pub fuel_consumed: u64,
 }
 
-#[cfg(feature = "jit")]
-struct SandboxStoreState {
-    limits: StoreLimits,
-}
+#[cfg(test)]
+mod breaker_tests {
+    use super::*;
 
-/// 核心 WASM 模組測試用沙盒引擎（僅於啟用 `jit` feature 時編譯，用於 WAT 無窮迴圈/記憶體炸彈測試）。
-#[cfg(feature = "jit")]
-pub struct WasmSandboxRuntime {
-    engine: Engine,
-    limits: SandboxLimits,
-}
-
-#[cfg(feature = "jit")]
-impl WasmSandboxRuntime {
-    /// 初始化啟用 Fuel 計量與 `memory_reservation` 調校之 `wasmtime` 引擎。
-    ///
-    /// # Errors
-    /// 引擎組態初始化失敗時回傳 [`RuntimeError::WasmEngine`]。
-    pub fn new(limits: SandboxLimits) -> Result<Self, RuntimeError> {
-        let mut config = Config::new();
-        config.consume_fuel(true);
-        config
-            .memory_reservation(u64::try_from(limits.max_memory_bytes).unwrap_or(8 * 1024 * 1024));
-        config.memory_guard_size(64 * 1024);
-        let engine = Engine::new(&config).map_err(|e| RuntimeError::WasmEngine(e.to_string()))?;
-        Ok(Self { engine, limits })
-    }
-
-    /// 載入並實例化一個受限核心 WASM 模組（支援 `.wasm` 或 `.wat`）。
-    ///
-    /// # Errors
-    /// 模組編譯或實例化違反沙盒限制時回傳 [`RuntimeError`]。
-    pub fn instantiate(
-        &self,
-        manifest: WidgetManifest,
-        wasm_bytes: &[u8],
-    ) -> Result<SandboxedWasmWidget, RuntimeError> {
-        let module = Module::new(&self.engine, wasm_bytes)
-            .map_err(|e| RuntimeError::WasmEngine(e.to_string()))?;
-
-        let store_limits = StoreLimitsBuilder::new()
-            .memory_size(self.limits.max_memory_bytes)
-            .instances(1)
-            .memories(1)
-            .tables(2)
-            .build();
-
-        let mut store = Store::new(
-            &self.engine,
-            SandboxStoreState {
-                limits: store_limits,
-            },
+    #[test]
+    fn faults_count_within_a_time_window_and_success_does_not_reset() {
+        let t0 = Instant::now();
+        let mut breaker =
+            WidgetCircuitBreaker::with_cooldown("com.example.a", 3, Duration::from_secs(30));
+        // 故障與成功交錯（只在某個回呼陷阱）：成功不歸零，60 秒內第三次故障即開路
+        breaker.record_fault_at("trap", t0);
+        breaker.record_success_at(t0 + Duration::from_secs(1));
+        breaker.record_fault_at("trap", t0 + Duration::from_secs(2));
+        breaker.record_success_at(t0 + Duration::from_secs(3));
+        assert_eq!(
+            breaker.state_at(t0 + Duration::from_secs(3)),
+            CircuitState::Closed
         );
-        store.limiter(|state| &mut state.limits);
-        store
-            .set_fuel(self.limits.max_fuel_per_call)
-            .map_err(|e| RuntimeError::WasmEngine(e.to_string()))?;
-
-        let linker = Linker::new(&self.engine);
-        let instance = linker
-            .instantiate(&mut store, &module)
-            .map_err(|e| classify_wasm_error(&e))?;
-
-        let breaker = WidgetCircuitBreaker::with_cooldown(
-            manifest.widget.id.clone(),
-            self.limits.max_consecutive_faults,
-            Duration::from_millis(self.limits.circuit_cooldown_ms),
+        breaker.record_fault_at("trap", t0 + Duration::from_secs(4));
+        assert_eq!(
+            breaker.state_at(t0 + Duration::from_secs(4)),
+            CircuitState::Open
         );
 
-        Ok(SandboxedWasmWidget {
-            manifest,
-            store,
-            instance,
-            limits: self.limits,
-            breaker,
-        })
-    }
-}
-
-/// 核心 WASM 測試模組實例。
-#[cfg(feature = "jit")]
-pub struct SandboxedWasmWidget {
-    manifest: WidgetManifest,
-    store: Store<SandboxStoreState>,
-    instance: wasmtime::Instance,
-    limits: SandboxLimits,
-    breaker: WidgetCircuitBreaker,
-}
-
-#[cfg(feature = "jit")]
-impl SandboxedWasmWidget {
-    /// 權限閘道：驗證該小工具是否在 `manifest.toml` 中宣告指定遙測頻道。
-    ///
-    /// # Errors
-    /// 若未宣告權限則回傳 [`RuntimeError::PermissionDenied`]。
-    pub fn require_telemetry_permission(&self, channel: &str) -> Result<(), RuntimeError> {
-        if self.manifest.has_telemetry_permission(channel) {
-            Ok(())
-        } else {
-            Err(RuntimeError::PermissionDenied(format!(
-                "{} lacks telemetry permission '{channel}'",
-                self.manifest.widget.id
-            )))
+        // 間隔超過短視窗的故障不在短視窗累計（長視窗未滿 10 次前不開路）
+        let mut sparse =
+            WidgetCircuitBreaker::with_cooldown("com.example.b", 3, Duration::from_secs(30));
+        for i in 0..9u64 {
+            sparse.record_fault_at("rare", t0 + Duration::from_secs(i * 61));
         }
+        assert_eq!(
+            sparse.state_at(t0 + Duration::from_secs(9 * 61)),
+            CircuitState::Closed
+        );
     }
 
-    /// 以受限 Fuel 呼叫核心 WASM 匯出之 `i32 -> i32` 函式。
-    ///
-    /// # Errors
-    /// 熔斷器已開啟、逾時耗盡 Fuel 或發生 WASM Trap 時回傳 [`RuntimeError`]。
-    pub fn call_i32_hook(
-        &mut self,
-        export_name: &str,
-        arg: i32,
-    ) -> Result<(i32, ExecutionMetrics), RuntimeError> {
-        if !self.breaker.allow_execution() {
-            return Err(RuntimeError::CircuitOpen(self.manifest.widget.id.clone()));
+    #[test]
+    fn a_widget_failing_every_45_seconds_opens_on_the_tenth_fault_with_a_long_cooldown() {
+        let t0 = Instant::now();
+        let mut breaker =
+            WidgetCircuitBreaker::with_cooldown("com.example.slow", 3, Duration::from_secs(30));
+        let at = |n: u64| t0 + Duration::from_secs(n * 45);
+        // 每 45 秒故障一次：60 秒短視窗內最多只有 2 次，舊規則永遠不會開路
+        for n in 0..9u64 {
+            breaker.record_fault_at("trap", at(n));
+            breaker.record_success_at(at(n) + Duration::from_secs(1));
+            assert_eq!(
+                breaker.state_at(at(n)),
+                CircuitState::Closed,
+                "fault {}",
+                n + 1
+            );
+            assert!(breaker.faults_in_window_at(at(n)) <= 2);
         }
+        assert_eq!(breaker.faults_in_long_window_at(at(8)), 9);
+        assert!(breaker.is_unstable_at(at(8)));
+        // 第 10 次（N = CIRCUIT_LONG_WINDOW_MAX_FAULTS）開路
+        breaker.record_fault_at("trap", at(9));
+        assert_eq!(breaker.state_at(at(9)), CircuitState::Open);
+        assert_eq!(
+            breaker.cooldown_remaining_at(at(9)),
+            Some(CIRCUIT_LONG_COOLDOWN)
+        );
+        assert_eq!(
+            breaker.state_at(at(9) + CIRCUIT_LONG_COOLDOWN.saturating_sub(Duration::from_secs(1))),
+            CircuitState::Open
+        );
+        // 不穩定標示：前兩次故障還不算，第三次起算；一小時沒有故障後消失
+        let mut fresh =
+            WidgetCircuitBreaker::with_cooldown("com.example.ok", 3, Duration::from_secs(30));
+        fresh.record_fault_at("x", t0);
+        fresh.record_fault_at("x", t0 + Duration::from_secs(100));
+        assert!(!fresh.is_unstable_at(t0 + Duration::from_secs(100)));
+        fresh.record_fault_at("x", t0 + Duration::from_secs(200));
+        assert!(fresh.is_unstable_at(t0 + Duration::from_secs(200)));
+        assert!(!fresh.is_unstable_at(t0 + Duration::from_secs(200) + CIRCUIT_LONG_WINDOW));
+        // 使用者手動重新啟用清除長視窗
+        breaker.reset();
+        assert_eq!(breaker.faults_in_long_window_at(at(9)), 0);
+    }
 
-        self.store
-            .set_fuel(self.limits.max_fuel_per_call)
-            .map_err(|e| RuntimeError::WasmEngine(e.to_string()))?;
+    #[test]
+    fn half_open_lets_exactly_one_probe_through_and_failure_doubles_cooldown() {
+        let t0 = Instant::now();
+        let mut breaker =
+            WidgetCircuitBreaker::with_cooldown("com.example.c", 1, Duration::from_secs(30));
+        breaker.record_fault_at("trap", t0);
+        assert_eq!(breaker.begin_call_at(t0 + Duration::from_secs(29)), None);
+        let t1 = t0 + Duration::from_secs(30);
+        assert_eq!(breaker.begin_call_at(t1), Some(CircuitState::HalfOpen));
+        // 探測尚未回報：第二個呼叫被拒
+        assert_eq!(breaker.begin_call_at(t1), None);
+        breaker.record_fault_at("probe failed", t1);
+        // 冷卻加倍為 60 秒
+        assert_eq!(
+            breaker.state_at(t1 + Duration::from_secs(59)),
+            CircuitState::Open
+        );
+        let t2 = t1 + Duration::from_secs(60);
+        assert_eq!(breaker.begin_call_at(t2), Some(CircuitState::HalfOpen));
+        breaker.record_success_at(t2);
+        assert_eq!(breaker.state_at(t2), CircuitState::Closed);
+        assert_eq!(breaker.faults_in_window_at(t2), 0);
+        assert_eq!(breaker.begin_call_at(t2), Some(CircuitState::Closed));
+    }
 
-        let func = self
-            .instance
-            .get_typed_func::<i32, i32>(&mut self.store, export_name)
-            .map_err(|e| RuntimeError::WasmEngine(e.to_string()))?;
-
-        let started = Instant::now();
-        let result = func.call(&mut self.store, arg);
-        let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let remaining_fuel = self.store.get_fuel().unwrap_or(0);
-        let fuel_consumed = self.limits.max_fuel_per_call.saturating_sub(remaining_fuel);
-
-        match result {
-            Ok(val) => {
-                self.breaker.record_success();
-                Ok((
-                    val,
-                    ExecutionMetrics {
-                        elapsed_us,
-                        fuel_consumed,
-                    },
-                ))
-            }
-            Err(err) => {
-                let mapped = classify_wasm_error(&err);
-                self.breaker.record_fault(mapped.to_string());
-                Err(mapped)
-            }
+    #[test]
+    fn rebuild_backoff_grows_with_faults_in_window() {
+        let t0 = Instant::now();
+        let mut breaker =
+            WidgetCircuitBreaker::with_cooldown("com.example.d", 10, Duration::from_secs(30));
+        assert_eq!(breaker.rebuild_backoff_at(t0), Duration::ZERO);
+        breaker.record_fault_at("x", t0);
+        assert_eq!(breaker.rebuild_backoff_at(t0), Duration::ZERO);
+        breaker.record_fault_at("x", t0);
+        assert_eq!(breaker.rebuild_backoff_at(t0), Duration::from_secs(2));
+        breaker.record_fault_at("x", t0);
+        assert_eq!(breaker.rebuild_backoff_at(t0), Duration::from_secs(4));
+        for _ in 0..6 {
+            breaker.record_fault_at("x", t0);
         }
+        assert_eq!(breaker.rebuild_backoff_at(t0), REBUILD_MAX_BACKOFF);
+        // 視窗過後退避歸零
+        assert_eq!(
+            breaker.rebuild_backoff_at(t0 + CIRCUIT_FAULT_WINDOW),
+            Duration::ZERO
+        );
+        breaker.reset();
+        assert_eq!(breaker.faults_in_window_at(t0), 0);
     }
-
-    /// 存取熔斷器狀態。
-    #[must_use]
-    pub const fn circuit_breaker(&self) -> &WidgetCircuitBreaker {
-        &self.breaker
-    }
-}
-
-#[cfg(feature = "jit")]
-fn classify_wasm_error(err: &wasmtime::Error) -> RuntimeError {
-    if let Some(trap) = err.downcast_ref::<Trap>() {
-        if *trap == Trap::OutOfFuel {
-            return RuntimeError::ResourceLimitExceeded("WASM CPU fuel budget exhausted".into());
-        }
-    }
-    RuntimeError::WasmEngine(err.to_string())
 }
 
 #[cfg(test)]
@@ -380,7 +572,8 @@ mod tests {
     use std::path::Path;
 
     use deskkit_common::{
-        CpuSnapshot, MaskedTelemetryBatch, MemorySnapshot, NetworkSnapshot, ThemeMode, WidgetSize,
+        CpuSnapshot, MaskedTelemetryBatch, MemorySnapshot, NetworkSnapshot, ThemeMode,
+        WidgetManifest, WidgetSize,
     };
 
     use super::*;
@@ -408,90 +601,66 @@ preferred_interval_ms = 1000
     }
 
     #[test]
-    fn executes_valid_wasm_widget_and_enforces_permissions() {
-        let runtime = WasmSandboxRuntime::new(SandboxLimits::default()).expect("engine");
-        let wat = r#"
-(module
-  (func (export "on_tick") (param i32) (result i32)
-    local.get 0
-    i32.const 10
-    i32.add))
-"#;
-        let mut widget = runtime
-            .instantiate(sample_manifest(), wat.as_bytes())
-            .expect("instantiate");
-
-        assert!(widget.require_telemetry_permission("cpu.utility").is_ok());
+    fn circuit_breaker_opens_after_repeated_faults_and_half_opens_after_cooldown() {
+        let mut breaker =
+            WidgetCircuitBreaker::with_cooldown("com.example.flaky", 2, Duration::from_millis(25));
+        assert_eq!(breaker.state(), CircuitState::Closed);
+        breaker.record_fault("WASM CPU fuel budget exhausted");
+        assert!(breaker.allow_execution());
+        breaker.record_fault("WASM CPU fuel budget exhausted");
+        // 剛熔斷時處於 Open 狀態並拒絕執行
+        assert_eq!(breaker.state(), CircuitState::Open);
+        assert!(!breaker.allow_execution());
         assert!(matches!(
-            widget.require_telemetry_permission("network.throughput"),
-            Err(RuntimeError::PermissionDenied(_))
+            breaker.fallback_error_card(),
+            UiNode::VStack { .. }
         ));
-
-        let (ret, metrics) = widget.call_i32_hook("on_tick", 32).expect("call ok");
-        assert_eq!(ret, 42);
-        assert!(metrics.fuel_consumed > 0);
-        assert!(!widget.circuit_breaker().is_open());
-    }
-
-    #[test]
-    fn traps_infinite_loop_and_supports_half_open_cooldown_recovery() {
-        let limits = SandboxLimits {
-            max_fuel_per_call: 50_000,
-            max_consecutive_faults: 2,
-            circuit_cooldown_ms: 25,
-            ..SandboxLimits::default()
-        };
-        let runtime = WasmSandboxRuntime::new(limits).expect("engine");
-        let infinite_loop_wat = r#"
-(module
-  (func (export "on_tick") (param i32) (result i32)
-    (loop $forever
-      br $forever)
-    i32.const 0))
-"#;
-        let mut widget = runtime
-            .instantiate(sample_manifest(), infinite_loop_wat.as_bytes())
-            .expect("instantiate");
-
-        for _ in 0..2 {
-            let res = widget.call_i32_hook("on_tick", 0);
-            assert!(matches!(res, Err(RuntimeError::ResourceLimitExceeded(_))));
-        }
-
-        // 剛熔斷時處於 Open 狀態
-        assert_eq!(widget.circuit_breaker().state(), CircuitState::Open);
-        assert!(matches!(
-            widget.call_i32_hook("on_tick", 0),
-            Err(RuntimeError::CircuitOpen(_))
-        ));
-
-        // 等待冷卻期滿轉為 HalfOpen，允許重試
+        // 冷卻期滿轉為 HalfOpen，允許單次探針重試；成功後回到 Closed
         std::thread::sleep(Duration::from_millis(35));
-        assert_eq!(widget.circuit_breaker().state(), CircuitState::HalfOpen);
-        let card = widget.circuit_breaker().fallback_error_card();
-        assert!(matches!(card, UiNode::VStack { .. }));
+        assert_eq!(breaker.state(), CircuitState::HalfOpen);
+        assert!(breaker.allow_execution());
+        breaker.record_success();
+        assert_eq!(breaker.state(), CircuitState::Closed);
+        // 使用者手動重新啟用
+        breaker.record_fault("x");
+        breaker.record_fault("x");
+        breaker.reset();
+        assert!(!breaker.is_open());
     }
-
     #[test]
-    fn blocks_wasm_memory_growth_beyond_sandbox_cap() {
-        let limits = SandboxLimits {
-            max_memory_bytes: 2 * 64 * 1024,
-            ..SandboxLimits::default()
-        };
-        let runtime = WasmSandboxRuntime::new(limits).expect("engine");
-        let memory_bomb_wat = r#"
-(module
-  (memory 1)
-  (func (export "try_grow") (param i32) (result i32)
-    local.get 0
-    memory.grow))
-"#;
-        let mut widget = runtime
-            .instantiate(sample_manifest(), memory_bomb_wat.as_bytes())
-            .expect("instantiate");
-
-        let (grow_result, _) = widget.call_i32_hook("try_grow", 100).expect("call ok");
-        assert_eq!(grow_result, -1);
+    fn real_cwasm_from_elsewhere_needs_trust_before_deserialize() {
+        // 另一個引擎（模擬別台電腦）編譯出的真實 .cwasm
+        let elsewhere = WasmComponentHost::new(SandboxLimits::default()).expect("host");
+        let cwasm = elsewhere
+            .precompile_component(b"(component)")
+            .expect("precompile empty component");
+        let host = WasmComponentHost::new(SandboxLimits::default()).expect("host");
+        let msha = deskkit_common::trust::sha256_hex(b"manifest");
+        assert!(matches!(
+            host.instantiate_precompiled(sample_manifest(), &msha, &cwasm),
+            Err(RuntimeError::UntrustedArtifact(_))
+        ));
+        // 只信任 .cwasm 但 Manifest 雜湊不同：仍拒絕
+        host.trust_artifact(
+            &sample_manifest().widget.id,
+            &deskkit_common::trust::sha256_hex(&cwasm),
+            &deskkit_common::trust::sha256_hex(b"other manifest"),
+        );
+        assert!(matches!(
+            host.instantiate_precompiled(sample_manifest(), &msha, &cwasm),
+            Err(RuntimeError::UntrustedArtifact(_))
+        ));
+        // 列入信任後才會進入反序列化與實例化（空元件缺少 widget 匯出，因此在實例化階段失敗）
+        host.trust_artifact(
+            &sample_manifest().widget.id,
+            &deskkit_common::trust::sha256_hex(&cwasm),
+            &msha,
+        );
+        let err = host
+            .instantiate_precompiled(sample_manifest(), &msha, &cwasm)
+            .err()
+            .expect("empty component cannot satisfy the widget world");
+        assert!(!matches!(err, RuntimeError::UntrustedArtifact(_)));
     }
 
     #[test]
@@ -508,8 +677,19 @@ preferred_interval_ms = 1000
         let cwasm = host
             .precompile_component(&wasm_bytes)
             .expect("AOT precompile");
+        // 未加入信任集合前拒絕載入
+        let msha = deskkit_common::trust::sha256_hex(b"manifest");
+        assert!(matches!(
+            host.instantiate_precompiled(sample_manifest(), &msha, &cwasm),
+            Err(RuntimeError::UntrustedArtifact(_))
+        ));
+        host.trust_artifact(
+            &sample_manifest().widget.id,
+            &deskkit_common::trust::sha256_hex(&cwasm),
+            &msha,
+        );
         let mut widget = host
-            .instantiate_precompiled(sample_manifest(), &cwasm)
+            .instantiate_precompiled(sample_manifest(), &msha, &cwasm)
             .expect("AOT instantiate");
 
         // 2. 完整跑通 on_init -> on_telemetry(權限遮罩) -> on_render(扁平 WIT UI 樹)

@@ -3,6 +3,7 @@ id = "com.deskkit.system-usage"
 name = "系統使用量"
 version = "0.2.0"
 min_host_version = "0.1.0"
+wit_version = "0.2.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
 description = "處理器、顯示卡與記憶體使用率"
@@ -13,7 +14,7 @@ accent_color = "#0A84FF"
 telemetry = ["cpu.utility", "memory.summary", "gpu.engine", "disk.io", "power.battery"]
 network_http = []
 filesystem = "none"
-open_uri = true
+host_actions = ["system.task_manager"]
 
 [refresh]
 mode = "telemetry_push"
@@ -21,31 +22,31 @@ preferred_interval_ms = 1000
 
 [[config]]
 key = "display_mode"
-label = "顯示項目模式"
-description = "選擇同時顯示 CPU＋GPU＋RAM，或專注單獨顯示其中單一硬體指標"
+label = "顯示項目"
+description = "同時顯示處理器、顯示卡與記憶體，或只顯示其中一項"
 type = "choice"
 default = "all"
 
 [[config.options]]
 value = "all"
-label = "綜合 (CPU·GPU·RAM)"
+label = "全部"
 
 [[config.options]]
 value = "cpu"
-label = "僅 CPU"
+label = "只看處理器"
 
 [[config.options]]
 value = "gpu"
-label = "僅 GPU"
+label = "只看顯示卡"
 
 [[config.options]]
 value = "ram"
-label = "僅 RAM"
+label = "只看記憶體"
 
 [[config]]
 key = "chart_style"
-label = "圖表視覺樣式"
-description = "選擇三圓環儀表、簡潔進度條或走勢圖混合排版"
+label = "顯示風格"
+description = "圓環、條狀進度或曲線混合"
 type = "choice"
 default = "rings"
 
@@ -64,14 +65,14 @@ label = "曲線混合"
 [[config]]
 key = "show_freq"
 label = "顯示頻率與詳細規格"
-description = "於卡片標頭顯示 CPU GHz 頻率、GPU 型號／VRAM 或記憶體 GiB 細項"
+description = "在卡片上方顯示處理器頻率、顯示卡型號與記憶體容量"
 type = "bool"
 default = "true"
 
 [[config]]
 key = "high_load_threshold"
-label = "高負載警示門檻 (%)"
-description = "CPU、GPU 或記憶體使用率達此比例時轉為橘紅語意警示"
+label = "高負載提醒（%）"
+description = "處理器、顯示卡或記憶體使用率達到這個比例時改用提醒色"
 type = "number"
 default = "85"
 min = 50
@@ -80,15 +81,20 @@ step = 5
 
 [[actions]]
 id = "cycle_mode"
-label = "切換顯示項目（綜合／CPU／GPU／RAM）"
-description = "快速在綜合三環與單一硬體監控模式之間輪替"
+mirrors_setting = "display_mode"
+label = "切換顯示項目"
+button_label = "切換"
+description = "在全部、處理器、顯示卡與記憶體之間輪替"
 
 [[actions]]
 id = "cycle_chart"
-label = "切換圖表樣式（圓環／條狀／曲線）"
-description = "即時切換不同硬體監控圖表組合"
+mirrors_setting = "chart_style"
+label = "切換顯示風格"
+button_label = "切換"
+description = "在圓環、條狀進度與曲線混合之間輪替"
 
 [[actions]]
 id = "open_taskmgr"
 label = "開啟工作管理員"
-description = "檢視詳細程序與硬體資源使用狀況"
+button_label = "開啟"
+description = "查看每個程式與硬體的詳細用量"

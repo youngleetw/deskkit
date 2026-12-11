@@ -1,0 +1,713 @@
+//! 宿主動作（`deskkit-action://<路徑>`）權限註冊表。
+//!
+//! 小工具透過 `open-uri` 送出 `deskkit-action://` 開頭的 URI，請宿主代為執行沙盒外的動作
+//! （控制媒體、調整音量、鎖定電腦、代為連網同步等）。每一類動作都對應一個獨立的 Manifest 權限，
+//! 宣告於 `[permissions] host_actions = [...]`；宿主在執行前以**送出動作的小工具**之 Manifest
+//! 檢查，未宣告者一律拒絕並記錄。`open_uri = true` 只代表可以開啟外部 `https://` 連結，
+//! 不再隱含任何宿主動作。
+//!
+//! **觸發條件**（[`HostActionGate`]）：權限只說明「可以做什麼」，觸發條件另外限制「什麼時候可以做」。
+//! 有副作用的動作（鎖定電腦、開工作管理員、寫剪貼簿、開外部連結、連結帳號、登入網站、控制媒體與音量）
+//! 只接受使用者實際點擊時（`on-action` 那一次呼叫內）送出的請求；`on-wakeup`、`on-telemetry`、
+//! `on-init` 等背景回呼送出的一律丟棄並記錄。代為同步類動作（天氣、股價、行事曆、AI 用量）
+//! 任何回呼都可送出，但背景來源每個小工具每個動詞有最小間隔，期間的請求合併為最新一筆延後送出。
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use thiserror::Error;
+
+use crate::WidgetManifest;
+
+/// 宿主動作 URI 的固定前綴。
+pub const HOST_ACTION_SCHEME: &str = "deskkit-action://";
+
+/// 權限名稱：控制正在播放的媒體。
+pub const PERM_MEDIA_CONTROL: &str = "media.control";
+/// 權限名稱：調整音量、靜音與切換預設音訊輸出裝置。
+pub const PERM_AUDIO_CONTROL: &str = "audio.control";
+/// 權限名稱：鎖定電腦。
+pub const PERM_POWER_LOCK: &str = "power.lock";
+/// 權限名稱：開啟工作管理員。
+pub const PERM_SYSTEM_TASK_MANAGER: &str = "system.task_manager";
+/// 權限名稱：把無線裝置電量報告複製到剪貼簿（另需 `clipboard_write = true`）。
+pub const PERM_DEVICES_COPY_REPORT: &str = "devices.copy_report";
+/// 權限名稱：保存便條內容並開啟文字輸入框。
+pub const PERM_NOTES_STORAGE: &str = "notes.storage";
+/// 權限名稱：由宿主代為連線取得天氣。
+pub const PERM_WEATHER_SYNC: &str = "weather.sync";
+/// 權限名稱：由宿主代為連線取得股價。
+pub const PERM_STOCKS_SYNC: &str = "stocks.sync";
+/// 權限名稱：讀取此小工具設定的 ICS 訂閱與它自己連結的行事曆帳號之行程。
+pub const PERM_CALENDAR_SYNC: &str = "calendar.sync";
+/// 權限名稱：連結或中斷 Google / Microsoft 行事曆帳號。
+pub const PERM_CALENDAR_ACCOUNTS: &str = "calendar.accounts";
+/// 權限名稱：登入 `ChatGPT` / Claude 網站並讀取用量。
+pub const PERM_AI_USAGE: &str = "ai.usage";
+
+/// 單一宿主動作權限的定義。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostActionPermission {
+    /// Manifest 中使用的權限名稱（如 `"media.control"`）
+    pub name: &'static str,
+    /// 給使用者看的白話說明（顯示於安裝同意視窗）
+    pub description_zh: &'static str,
+    /// 此權限涵蓋的動作動詞（`deskkit-action://` 之後、`?` 或換行之前的部分）
+    pub verbs: &'static [&'static str],
+    /// 執行此動作是否另需 `clipboard_write = true`
+    pub requires_clipboard_write: bool,
+}
+
+/// 全部合法宿主動作權限（`[permissions].host_actions` 只能使用此表內的名稱）。
+pub const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
+    HostActionPermission {
+        name: PERM_MEDIA_CONTROL,
+        description_zh: "控制正在播放的媒體（播放／暫停、上一首、下一首）",
+        verbs: &["media/play-pause", "media/next", "media/prev"],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
+        name: PERM_AUDIO_CONTROL,
+        description_zh: "調整系統與各輸出裝置的音量、靜音，切換預設音訊輸出裝置，並讀取輸出裝置名稱",
+        verbs: &[
+            "audio/device-adjust",
+            "audio/device-mute",
+            "audio/set-default",
+            "audio/mute",
+            "audio/toggle-mute",
+            "audio/vol-down",
+            "audio/vol-up",
+            "audio/refresh-devices",
+        ],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
+        name: PERM_POWER_LOCK,
+        description_zh: "立即鎖定這台電腦（回到登入畫面）",
+        verbs: &["power/lock"],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
+        name: PERM_SYSTEM_TASK_MANAGER,
+        description_zh: "開啟 Windows 工作管理員",
+        verbs: &["system/taskmgr"],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
+        name: PERM_DEVICES_COPY_REPORT,
+        description_zh: "把無線裝置（滑鼠、鍵盤、耳機等）的名稱與電量報告複製到剪貼簿",
+        verbs: &["devices/copy-report"],
+        requires_clipboard_write: true,
+    },
+    HostActionPermission {
+        name: PERM_NOTES_STORAGE,
+        description_zh: "把便條內容保存到此小工具自己的設定檔，並開啟文字輸入框",
+        verbs: &["notes/save", "notes/add"],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
+        name: PERM_WEATHER_SYNC,
+        description_zh: "由 DeskKit 代為連線 Open-Meteo 取得天氣（會送出你設定的城市名稱）",
+        verbs: &["weather/sync"],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
+        name: PERM_STOCKS_SYNC,
+        description_zh: "由 DeskKit 代為連線取得股價（會送出你設定的股票代號）",
+        verbs: &["stocks/sync"],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
+        name: PERM_CALENDAR_SYNC,
+        description_zh: "會連線到你設定的行事曆網址（ICS 訂閱）與你在此小工具連結的行事曆帳號，讀取行程",
+        verbs: &["calendar/sync"],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
+        name: PERM_CALENDAR_ACCOUNTS,
+        description_zh: "開啟瀏覽器連結或中斷 Google／Microsoft 行事曆帳號（權杖只供此小工具使用）",
+        verbs: &["calendar/connect", "calendar/disconnect"],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
+        name: PERM_AI_USAGE,
+        description_zh: "開啟登入視窗登入 ChatGPT／Claude 網站，並讀取你的用量與額度",
+        verbs: &["ai/fetch", "ai/login", "ai/logout"],
+        requires_clipboard_write: false,
+    },
+];
+
+/// 宿主動作被拒絕的原因。
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum HostActionDenied {
+    /// 動作路徑不屬於任何已知宿主動作
+    #[error("unknown host action '{0}'")]
+    UnknownAction(String),
+    /// 小工具未宣告此動作所需的權限
+    #[error(
+        "host action '{verb}' requires permission '{permission}' in [permissions].host_actions"
+    )]
+    MissingPermission {
+        /// 動作動詞
+        verb: String,
+        /// 所需權限名稱
+        permission: &'static str,
+    },
+    /// 此動作會寫入剪貼簿，但小工具未宣告 `clipboard_write = true`
+    #[error("host action '{0}' writes the clipboard and requires clipboard_write = true")]
+    MissingClipboardWrite(String),
+}
+
+/// 取出動作路徑的動詞部分（`?` 或換行之前，去除前後空白）。
+#[must_use]
+pub fn host_action_verb(action_path: &str) -> &str {
+    let end = action_path.find(['?', '\n']).unwrap_or(action_path.len());
+    action_path[..end].trim()
+}
+
+/// 依動作路徑找出所需的宿主動作權限；未知動作回傳 `None`。
+#[must_use]
+pub fn find_host_action_permission(action_path: &str) -> Option<&'static HostActionPermission> {
+    let verb = host_action_verb(action_path);
+    KNOWN_HOST_ACTION_PERMISSIONS
+        .iter()
+        .find(|perm| perm.verbs.contains(&verb))
+}
+
+/// 依權限名稱查詢定義。
+#[must_use]
+pub fn host_action_permission_by_name(name: &str) -> Option<&'static HostActionPermission> {
+    KNOWN_HOST_ACTION_PERMISSIONS
+        .iter()
+        .find(|perm| perm.name == name)
+}
+
+/// 檢查權限名稱是否存在於 [`KNOWN_HOST_ACTION_PERMISSIONS`]。
+#[must_use]
+pub fn is_known_host_action_permission(name: &str) -> bool {
+    host_action_permission_by_name(name).is_some()
+}
+
+/// 背景來源（非點擊）的代為連網同步請求，同一小工具同一動詞的最小間隔。
+pub const BACKGROUND_SYNC_MIN_INTERVAL_MS: u64 = 30_000;
+/// 背景來源的本機輕量動作（重新讀取音訊裝置、保存便條）的最小間隔。
+pub const BACKGROUND_LOCAL_MIN_INTERVAL_MS: u64 = 2_000;
+
+/// 宿主動作的觸發條件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostActionGate {
+    /// 有副作用：只接受使用者實際點擊（`on-action`）當次產生的請求，其他來源丟棄
+    UserGesture,
+    /// 同步或只影響小工具自己的動作：任何來源都接受；背景來源同一動詞每 `min_interval_ms` 最多一次，
+    /// 間隔內的請求合併為最新一筆，到期後送出
+    Throttled {
+        /// 背景來源的最小間隔 (ms)
+        min_interval_ms: u64,
+    },
+}
+
+/// 寫入剪貼簿的觸發條件（只接受點擊）。
+pub const CLIPBOARD_WRITE_GATE: HostActionGate = HostActionGate::UserGesture;
+/// 開啟外部 `https://` 連結的觸發條件（只接受點擊）。
+pub const EXTERNAL_URI_GATE: HostActionGate = HostActionGate::UserGesture;
+
+/// 依動作路徑（`deskkit-action://` 之後的部分）決定觸發條件；未列出的動詞一律視為有副作用。
+#[must_use]
+pub fn host_action_gate(action_path: &str) -> HostActionGate {
+    match host_action_verb(action_path) {
+        "weather/sync" | "stocks/sync" | "calendar/sync" | "ai/fetch" => {
+            HostActionGate::Throttled {
+                min_interval_ms: BACKGROUND_SYNC_MIN_INTERVAL_MS,
+            }
+        }
+        "audio/refresh-devices" | "notes/save" => HostActionGate::Throttled {
+            min_interval_ms: BACKGROUND_LOCAL_MIN_INTERVAL_MS,
+        },
+        _ => HostActionGate::UserGesture,
+    }
+}
+
+/// 外部連結允許的最長長度（字元）。
+pub const MAX_EXTERNAL_URI_CHARS: usize = 2_048;
+
+/// 外部連結是否可以交給系統瀏覽器開啟：只接受 `https://`、主機名稱非空、
+/// 不含空白與控制字元，且長度不超過 [`MAX_EXTERNAL_URI_CHARS`]。
+#[must_use]
+pub fn is_safe_external_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    let Some(prefix) = trimmed.get(..8) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("https://") {
+        return false;
+    }
+    let rest = &trimmed[8..];
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !host.is_empty()
+        && !host.starts_with(':')
+        && trimmed.chars().count() <= MAX_EXTERNAL_URI_CHARS
+        && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// `[permissions].open_uri_domains` 的單一項目是否合法：`example.com` 或 `*.example.com`，
+/// 只能是 ASCII 字母、數字、連字號與點（國際化網域請寫 `xn--` 形式），至少兩段、每段 1–63 字元、
+/// 不以連字號開頭或結尾，總長不超過 253。
+#[must_use]
+pub fn is_valid_link_domain_pattern(pattern: &str) -> bool {
+    let trimmed = pattern.trim();
+    let domain = trimmed.strip_prefix("*.").unwrap_or(trimmed);
+    let domain = domain.strip_suffix('.').unwrap_or(domain);
+    if domain.is_empty() || domain.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// 已正規化的主機名稱（小寫、`xn--` 形式、無結尾點）是否符合 `open_uri_domains` 的一個項目。
+///
+/// `example.com` 只比對它自己；`*.example.com` 比對任何一層子網域（不含 `example.com` 本身）。
+#[must_use]
+pub fn link_host_matches(host: &str, pattern: &str) -> bool {
+    let pattern = pattern.trim().to_ascii_lowercase();
+    let pattern = pattern.strip_suffix('.').unwrap_or(&pattern);
+    let host = host.strip_suffix('.').unwrap_or(host);
+    match pattern.strip_prefix("*.") {
+        Some(parent) => host
+            .strip_suffix(parent)
+            .and_then(|rest| rest.strip_suffix('.'))
+            .is_some_and(|sub| !sub.is_empty()),
+        None => host == pattern,
+    }
+}
+
+/// 觸發條件檢查結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateDecision<T> {
+    /// 立即執行
+    Dispatch(T),
+    /// 背景請求太頻繁：已保留為最新一筆，於 `due_ms` 後由 [`HostActionThrottle::take_due`] 取出
+    Deferred {
+        /// 預定送出時間 (UNIX ms)
+        due_ms: u64,
+    },
+    /// 拒絕：需要使用者點擊，但請求來自背景回呼
+    RequiresUserGesture,
+}
+
+/// 單一小工具的宿主動作觸發條件狀態（純邏輯，時間由呼叫端傳入，可單元測試）。
+///
+/// 以字串鍵（通常是動作動詞）分別記錄最近一次送出時間與延後中的請求。
+#[derive(Debug, Clone)]
+pub struct HostActionThrottle<T> {
+    last_dispatch_ms: BTreeMap<String, u64>,
+    deferred: BTreeMap<String, (u64, T)>,
+}
+
+impl<T> Default for HostActionThrottle<T> {
+    fn default() -> Self {
+        Self {
+            last_dispatch_ms: BTreeMap::new(),
+            deferred: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T> HostActionThrottle<T> {
+    /// 建立空狀態。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 依觸發條件決定一筆請求的處置。
+    ///
+    /// `user_gesture` 為 `true` 代表請求是在使用者點擊觸發的 `on-action` 呼叫內產生。
+    pub fn submit(
+        &mut self,
+        gate: HostActionGate,
+        key: &str,
+        user_gesture: bool,
+        now_ms: u64,
+        item: T,
+    ) -> GateDecision<T> {
+        match gate {
+            HostActionGate::UserGesture => {
+                if user_gesture {
+                    GateDecision::Dispatch(item)
+                } else {
+                    GateDecision::RequiresUserGesture
+                }
+            }
+            HostActionGate::Throttled { min_interval_ms } => {
+                if !user_gesture {
+                    if let Some(&last) = self.last_dispatch_ms.get(key) {
+                        let due_ms = last.saturating_add(min_interval_ms);
+                        if now_ms < due_ms {
+                            self.deferred.insert(key.to_string(), (due_ms, item));
+                            return GateDecision::Deferred { due_ms };
+                        }
+                    }
+                }
+                // 使用者點擊或已過間隔：立即送出，並取代任何延後中的同類請求
+                self.deferred.remove(key);
+                self.last_dispatch_ms.insert(key.to_string(), now_ms);
+                GateDecision::Dispatch(item)
+            }
+        }
+    }
+
+    /// 取出已到期的延後請求（並把它們記為剛送出）。
+    pub fn take_due(&mut self, now_ms: u64) -> Vec<T> {
+        let due_keys: Vec<String> = self
+            .deferred
+            .iter()
+            .filter(|(_, (due, _))| *due <= now_ms)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut out = Vec::with_capacity(due_keys.len());
+        for key in due_keys {
+            if let Some((_, item)) = self.deferred.remove(&key) {
+                self.last_dispatch_ms.insert(key, now_ms);
+                out.push(item);
+            }
+        }
+        out
+    }
+
+    /// 最早一筆延後請求的預定時間。
+    #[must_use]
+    pub fn next_due_ms(&self) -> Option<u64> {
+        self.deferred.values().map(|(due, _)| *due).min()
+    }
+}
+
+impl WidgetManifest {
+    /// 此小工具是否宣告了指定的宿主動作權限。
+    #[must_use]
+    pub fn has_host_action_permission(&self, name: &str) -> bool {
+        self.permissions.host_actions.iter().any(|p| p == name)
+    }
+
+    /// 以此小工具的 Manifest 檢查是否可以執行指定的宿主動作路徑（`deskkit-action://` 之後的部分）。
+    ///
+    /// # Errors
+    /// 未知動作、未宣告所需權限，或動作會寫入剪貼簿但未宣告 `clipboard_write` 時回傳 [`HostActionDenied`]。
+    pub fn authorize_host_action(
+        &self,
+        action_path: &str,
+    ) -> Result<&'static HostActionPermission, HostActionDenied> {
+        let verb = host_action_verb(action_path);
+        let perm = find_host_action_permission(action_path)
+            .ok_or_else(|| HostActionDenied::UnknownAction(verb.to_string()))?;
+        if !self.has_host_action_permission(perm.name) {
+            return Err(HostActionDenied::MissingPermission {
+                verb: verb.to_string(),
+                permission: perm.name,
+            });
+        }
+        if perm.requires_clipboard_write && !self.permissions.clipboard_write {
+            return Err(HostActionDenied::MissingClipboardWrite(verb.to_string()));
+        }
+        Ok(perm)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest_with(host_actions: &str, clipboard_write: bool) -> WidgetManifest {
+        let raw = format!(
+            r#"
+[widget]
+id = "com.example.actions"
+name = "Actions"
+version = "1.0.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2"]
+default_size = "small_2x2"
+
+[permissions]
+host_actions = [{host_actions}]
+clipboard_write = {clipboard_write}
+open_uri = true
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 1000
+"#
+        );
+        WidgetManifest::from_toml_str(&raw).expect("valid manifest")
+    }
+
+    #[test]
+    fn every_permission_has_unique_name_and_verbs() {
+        let mut names = std::collections::HashSet::new();
+        let mut verbs = std::collections::HashSet::new();
+        for perm in KNOWN_HOST_ACTION_PERMISSIONS {
+            assert!(names.insert(perm.name), "duplicate {}", perm.name);
+            assert_ne!(perm.description_zh, "");
+            for verb in perm.verbs {
+                assert!(verbs.insert(*verb), "verb {verb} mapped twice");
+            }
+        }
+    }
+
+    #[test]
+    fn verb_parsing_ignores_query_and_payload() {
+        assert_eq!(host_action_verb("weather/sync?Taipei"), "weather/sync");
+        assert_eq!(host_action_verb("notes/save\n- [ ] a?b"), "notes/save");
+        assert_eq!(host_action_verb(" power/lock "), "power/lock");
+        assert_eq!(
+            find_host_action_permission("audio/set-default?{id}").map(|p| p.name),
+            Some(PERM_AUDIO_CONTROL)
+        );
+        assert!(find_host_action_permission("power/shutdown").is_none());
+    }
+
+    #[test]
+    fn link_domain_patterns_are_validated_and_matched_exactly_or_by_subdomain() {
+        for ok in [
+            "example.com",
+            "*.example.com",
+            "Docs.Example.COM",
+            "xn--fiqs8s.example",
+            "example.com.",
+        ] {
+            assert!(is_valid_link_domain_pattern(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "*",
+            "*.com.",
+            "com",
+            "https://example.com",
+            "example.com/path",
+            "user@example.com",
+            "example.com:443",
+            "-bad.com",
+            "bad-.com",
+            "a..com",
+            "例子.com",
+            "*.*.example.com",
+            "ex ample.com",
+        ] {
+            assert!(!is_valid_link_domain_pattern(bad), "{bad}");
+        }
+        assert!(link_host_matches("example.com", "example.com"));
+        assert!(link_host_matches("example.com", "EXAMPLE.com."));
+        assert!(!link_host_matches("www.example.com", "example.com"));
+        assert!(link_host_matches("www.example.com", "*.example.com"));
+        assert!(link_host_matches("a.b.example.com", "*.example.com"));
+        assert!(!link_host_matches("example.com", "*.example.com"));
+        assert!(!link_host_matches("badexample.com", "*.example.com"));
+        assert!(!link_host_matches("example.com.evil.net", "example.com"));
+        assert!(!link_host_matches("example.com.evil.net", "*.example.com"));
+    }
+
+    #[test]
+    fn open_uri_alone_no_longer_grants_host_actions() {
+        // 只宣告 open_uri（舊版行為）的小工具：鎖定電腦、媒體、音訊裝置、剪貼簿報告全部被拒
+        let manifest = manifest_with("", false);
+        for path in [
+            "power/lock",
+            "media/play-pause",
+            "audio/set-default?dev",
+            "devices/copy-report",
+            "calendar/sync",
+            "ai/fetch",
+        ] {
+            assert!(
+                matches!(
+                    manifest.authorize_host_action(path),
+                    Err(HostActionDenied::MissingPermission { .. })
+                ),
+                "{path} should be denied"
+            );
+        }
+        assert!(matches!(
+            manifest.authorize_host_action("system/format-c"),
+            Err(HostActionDenied::UnknownAction(_))
+        ));
+    }
+
+    #[test]
+    fn granted_permission_only_covers_its_own_actions() {
+        let manifest = manifest_with(r#""media.control""#, false);
+        assert_eq!(
+            manifest.authorize_host_action("media/next").map(|p| p.name),
+            Ok(PERM_MEDIA_CONTROL)
+        );
+        assert!(manifest.authorize_host_action("power/lock").is_err());
+        assert!(manifest.authorize_host_action("audio/vol-up").is_err());
+    }
+
+    #[test]
+    fn copy_report_also_requires_clipboard_write() {
+        let without = manifest_with(r#""devices.copy_report""#, false);
+        assert_eq!(
+            without.authorize_host_action("devices/copy-report"),
+            Err(HostActionDenied::MissingClipboardWrite(
+                "devices/copy-report".to_string()
+            ))
+        );
+        let with = manifest_with(r#""devices.copy_report""#, true);
+        assert!(with.authorize_host_action("devices/copy-report").is_ok());
+    }
+
+    #[test]
+    fn side_effect_actions_require_a_user_gesture() {
+        // 每個已知動詞都有明確分類；新增動詞時必須在這裡決定
+        let throttled = [
+            "weather/sync",
+            "stocks/sync",
+            "calendar/sync",
+            "ai/fetch",
+            "audio/refresh-devices",
+            "notes/save",
+        ];
+        for perm in KNOWN_HOST_ACTION_PERMISSIONS {
+            for verb in perm.verbs {
+                let gate = host_action_gate(verb);
+                if throttled.contains(verb) {
+                    assert!(matches!(gate, HostActionGate::Throttled { .. }), "{verb}");
+                } else {
+                    assert_eq!(gate, HostActionGate::UserGesture, "{verb}");
+                }
+            }
+        }
+        for path in [
+            "power/lock",
+            "system/taskmgr",
+            "calendar/connect?google",
+            "calendar/disconnect?microsoft",
+            "ai/login?claude",
+            "ai/logout?all",
+            "devices/copy-report",
+            "media/play-pause",
+            "audio/set-default?{dev}",
+            "notes/add",
+            "unknown/verb",
+        ] {
+            let mut throttle = HostActionThrottle::new();
+            assert_eq!(
+                throttle.submit(host_action_gate(path), path, false, 1_000, ()),
+                GateDecision::RequiresUserGesture,
+                "{path} from a background callback must be dropped"
+            );
+            assert_eq!(
+                throttle.submit(host_action_gate(path), path, true, 1_000, ()),
+                GateDecision::Dispatch(())
+            );
+        }
+        assert_eq!(CLIPBOARD_WRITE_GATE, HostActionGate::UserGesture);
+        assert_eq!(EXTERNAL_URI_GATE, HostActionGate::UserGesture);
+    }
+
+    #[test]
+    fn background_sync_is_rate_limited_and_coalesced() {
+        let gate = host_action_gate("weather/sync?Taipei");
+        let mut throttle = HostActionThrottle::new();
+        assert_eq!(
+            throttle.submit(gate, "weather/sync", false, 10_000, "Taipei"),
+            GateDecision::Dispatch("Taipei")
+        );
+        // 間隔內的背景請求延後，只保留最新一筆
+        let due = 10_000 + BACKGROUND_SYNC_MIN_INTERVAL_MS;
+        assert_eq!(
+            throttle.submit(gate, "weather/sync", false, 11_000, "Tokyo"),
+            GateDecision::Deferred { due_ms: due }
+        );
+        assert_eq!(
+            throttle.submit(gate, "weather/sync", false, 12_000, "Osaka"),
+            GateDecision::Deferred { due_ms: due }
+        );
+        assert_eq!(throttle.next_due_ms(), Some(due));
+        assert_eq!(throttle.take_due(due - 1), Vec::<&str>::new());
+        assert_eq!(throttle.take_due(due), vec!["Osaka"]);
+        assert_eq!(throttle.take_due(due + 100_000), Vec::<&str>::new());
+        // 剛送出延後的那一筆：下一筆背景請求再等一個間隔
+        assert!(matches!(
+            throttle.submit(gate, "weather/sync", false, due + 1, "x"),
+            GateDecision::Deferred { .. }
+        ));
+        // 使用者點擊「立即同步」：不受間隔限制，並取代延後中的請求
+        assert_eq!(
+            throttle.submit(gate, "weather/sync", true, due + 2, "now"),
+            GateDecision::Dispatch("now")
+        );
+        assert_eq!(throttle.next_due_ms(), None);
+        // 不同動詞各自計算
+        assert!(matches!(
+            throttle.submit(
+                host_action_gate("stocks/sync?2330"),
+                "stocks/sync",
+                false,
+                due + 3,
+                "s"
+            ),
+            GateDecision::Dispatch("s")
+        ));
+    }
+
+    #[test]
+    fn external_links_must_be_https() {
+        for ok in [
+            "https://example.com",
+            "HTTPS://Example.com/path?q=1#frag",
+            "  https://example.com/a  ",
+        ] {
+            assert!(is_safe_external_uri(ok), "{ok}");
+        }
+        for bad in [
+            "http://example.com",
+            "https://",
+            "https:///path",
+            "https://:443/x",
+            "file:///C:/Windows/System32/cmd.exe",
+            "javascript:alert(1)",
+            "ms-settings:privacy",
+            "https://exa mple.com",
+            "https://example.com/\nnext",
+            "deskkit-action://power/lock",
+        ] {
+            assert!(!is_safe_external_uri(bad), "{bad}");
+        }
+        assert!(!is_safe_external_uri(&format!(
+            "https://example.com/{}",
+            "a".repeat(MAX_EXTERNAL_URI_CHARS)
+        )));
+    }
+
+    #[test]
+    fn manifest_rejects_unknown_host_action_permission() {
+        let raw = r#"
+[widget]
+id = "com.example.bad"
+name = "Bad"
+version = "1.0.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2"]
+default_size = "small_2x2"
+
+[permissions]
+host_actions = ["power.shutdown"]
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 1000
+"#;
+        assert!(WidgetManifest::from_toml_str(raw).is_err());
+    }
+}

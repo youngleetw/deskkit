@@ -28,6 +28,7 @@ enum RankStyle {
 /// 處理序排行小工具實例狀態。
 #[derive(Debug)]
 pub struct TopProcessesWidget {
+    config_memory: deskkit_sdk::ConfigMemory,
     style: RankStyle,
     top_cpu: Vec<ProcessSample>,
     top_memory: Vec<ProcessSample>,
@@ -37,9 +38,14 @@ pub struct TopProcessesWidget {
     sort_by: SortBy,
 }
 
+/// 可被卡片動作改變的設定鍵：只在設定值與上次收到的不同時才套用（見 `deskkit_sdk::ConfigMemory`），
+/// 宿主推送內容沒變的完整設定時，不把卡片上切換過的狀態改回去。
+const ACTION_MIRRORED_KEYS: &[&str] = &["sort_by"];
+
 impl Default for TopProcessesWidget {
     fn default() -> Self {
         Self {
+            config_memory: deskkit_sdk::ConfigMemory::default(),
             style: RankStyle::List,
             top_cpu: Vec::new(),
             top_memory: Vec::new(),
@@ -141,6 +147,9 @@ fn hero_number(value: &str, size: f32, color: SemanticColor) -> UiNode {
 
 impl TopProcessesWidget {
     fn apply_config(&mut self, config: &str) {
+        let config = self
+            .config_memory
+            .changed_only(config, ACTION_MIRRORED_KEYS);
         for line in config.lines() {
             if let Some((key, value)) = line.split_once('=') {
                 let value = value.trim().trim_matches('"');
@@ -239,8 +248,25 @@ impl TopProcessesWidget {
         vec![hero_number(&value, number_size, color), description]
     }
 
-    /// 單列排行：左側名稱（主色、一般字重）、右側數值（次要色）。
-    fn row(sort: SortBy, entry: &ProcessSample, size: f32, show_instances: bool) -> UiNode {
+    /// 單列排行：左側名次（次要色）與名稱（主色、一般字重）、右側數值（次要色）。
+    ///
+    /// 清單從第 2 名開始（第 1 名就是上方「用量最高：…」那一個），名次寫出來，
+    /// 讓人一眼看出榜首不是漏掉、而是在上方。
+    fn row(
+        sort: SortBy,
+        rank: usize,
+        entry: &ProcessSample,
+        size: f32,
+        show_instances: bool,
+    ) -> UiNode {
+        let rank = UiNode::Text {
+            content: rank.to_string(),
+            size,
+            weight: 400,
+            color: SemanticColor::Secondary,
+            tabular_nums: true,
+            ellipsis: false,
+        };
         let name = UiNode::Text {
             content: entry.name.clone(),
             size,
@@ -273,6 +299,7 @@ impl TopProcessesWidget {
             gap: 8.0,
             padding: 0.0,
             children: vec![
+                rank,
                 label,
                 UiNode::Spacer,
                 UiNode::Text {
@@ -297,9 +324,10 @@ impl TopProcessesWidget {
     ) -> Vec<UiNode> {
         self.entries(sort)
             .iter()
+            .enumerate()
             .skip(1)
             .take(count)
-            .map(|entry| Self::row(sort, entry, size, show_instances))
+            .map(|(idx, entry)| Self::row(sort, idx + 1, entry, size, show_instances))
             .collect()
     }
 
@@ -716,6 +744,62 @@ mod tests {
         assert_eq!(group_thousands(1_931), "1,931");
         assert_eq!(group_thousands(1_234_567), "1,234,567");
         assert!(xlarge.iter().any(|t| t.contains("已配置 21 GB / 38 GB")));
+    }
+
+    #[test]
+    fn unchanged_config_keeps_the_sort_picked_on_the_card() {
+        let mut widget = TopProcessesWidget::default();
+        assert!(
+            widget
+                .on_init("sort_by = cpu\ndisplay_style = list")
+                .is_ok()
+        );
+        assert!(widget.on_action("toggle_sort"));
+        assert_eq!(widget.sort_by, SortBy::Memory);
+        // 宿主重送內容沒變的設定（背景同步、其他設定改變）：卡片上切換的排序不被改回
+        assert!(
+            widget
+                .on_config_changed("sort_by = cpu\ndisplay_style = bars")
+                .is_ok()
+        );
+        assert_eq!(widget.sort_by, SortBy::Memory);
+        assert_eq!(widget.style, RankStyle::Bars);
+        // 管理中心真的改了排序：套用
+        assert!(
+            widget
+                .on_config_changed("sort_by = memory\ndisplay_style = bars")
+                .is_ok()
+        );
+        assert!(
+            widget
+                .on_config_changed("sort_by = cpu\ndisplay_style = bars")
+                .is_ok()
+        );
+        assert_eq!(widget.sort_by, SortBy::Cpu);
+    }
+
+    #[test]
+    fn caption_names_the_first_entry_and_the_list_continues_from_rank_two() {
+        let mut widget = TopProcessesWidget::default();
+        assert!(widget.on_init("sort_by = cpu").is_ok());
+        assert!(widget.on_performance(&batch()));
+        for size in [
+            WidgetSize::Small2x2,
+            WidgetSize::Medium4x2,
+            WidgetSize::Large4x4,
+        ] {
+            let t = texts(&widget, size);
+            // 說明的名稱就是同一份清單的第 1 名
+            let leader = format!("{LEADER_PREFIX}{}", widget.top_cpu[0].name);
+            assert!(t.contains(&leader), "{size:?}: {t:?}");
+            // 清單第一列標示「2」，緊接著第 2 名的名稱
+            let second = t.iter().position(|s| s == "2");
+            assert_eq!(
+                second.map(|i| t[i + 1].as_str()),
+                Some(widget.top_cpu[1].name.as_str()),
+                "{size:?}: {t:?}"
+            );
+        }
     }
 
     #[test]

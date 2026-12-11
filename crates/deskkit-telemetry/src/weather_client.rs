@@ -9,9 +9,10 @@ use std::ffi::c_void;
 
 use serde_json::Value;
 use windows::Win32::Networking::WinHttp::{
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpReadData,
-    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+    WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows::core::PCWSTR;
 
@@ -333,6 +334,10 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 fn https_get_utf8(host: &str, path: &str) -> Result<String, String> {
     const MAX_BODY_BYTES: usize = 256 * 1024;
 
+    // 與 deskkit-connect 共用的位址檢查：主機解析結果必須全是公開位址（見 `net_guard` 的殘餘風險說明）
+    deskkit_common::net_guard::check_host_is_public(host)
+        .map_err(|denied| format!("已拒絕連線：{denied}"))?;
+
     let agent_w = to_wide_null("DeskKit/0.1 (Windows 11; WinHTTP)");
     let host_w = to_wide_null(host);
     let verb_w = to_wide_null("GET");
@@ -369,6 +374,13 @@ fn https_get_utf8(host: &str, path: &str) -> Result<String, String> {
             WINHTTP_FLAG_SECURE,
         ))
         .ok_or_else(|| "WinHttpOpenRequest 失敗".to_string())?;
+        // Open-Meteo 不需要轉址：停用自動轉址，連線目標永遠是上面檢查過的主機；設定失敗就不送出
+        WinHttpSetOption(
+            Some(request.raw().cast_const()),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes()),
+        )
+        .map_err(|e| format!("無法停用自動轉址: {e}"))?;
 
         WinHttpSendRequest(request.raw(), None, None, 0, 0, 0)
             .map_err(|e| format!("WinHttpSendRequest 失敗: {e}"))?;

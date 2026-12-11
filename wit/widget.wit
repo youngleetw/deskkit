@@ -376,7 +376,8 @@ interface host-api {
     /// 複製文字至系統剪貼簿（需宣告對應權限）
     clipboard-write-text: func(text: string) -> result<_, string>;
 
-    /// 經宿主安全檢查後開啟 URI 或資料夾路徑（需宣告對應權限）
+    /// 經宿主安全檢查後開啟外部 URI（需宣告 open_uri），或請宿主執行 `deskkit-action://` 宿主動作
+    /// （每一類動作需在 manifest `[permissions].host_actions` 宣告對應權限）
     open-uri: func(uri: string) -> result<_, string>;
 
     /// 取得目前介面語系（如 "zh-TW"）與多語系查表

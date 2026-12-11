@@ -3,6 +3,7 @@ id = "com.deskkit.media-player"
 name = "媒體正在播放"
 version = "0.1.0"
 min_host_version = "0.1.0"
+wit_version = "0.2.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
 description = "目前播放的音樂與播放控制"
@@ -13,7 +14,7 @@ accent_color = "#FA2D48"
 telemetry = ["media.now_playing", "audio.volume"]
 network_http = []
 filesystem = "none"
-open_uri = true
+host_actions = ["media.control", "audio.control"]
 
 [refresh]
 mode = "telemetry_push"
@@ -21,8 +22,8 @@ preferred_interval_ms = 1500
 
 [[config]]
 key = "display_style"
-label = "播放器風格"
-description = "經典卡片、極簡曲目或錄音室控制台（含主音量整合）"
+label = "顯示風格"
+description = "經典播放卡、極簡曲目或錄音室混音（含主音量）"
 type = "choice"
 default = "classic"
 
@@ -40,29 +41,32 @@ label = "錄音室混音"
 
 [[config]]
 key = "show_source_app"
-label = "顯示來源播放器徽章"
-description = "顯示目前播放之應用程式名稱（如 Spotify、Apple Music、Chrome）"
+label = "顯示播放來源"
+description = "顯示正在播放的應用程式（例如 Spotify、Apple Music、Chrome）"
 type = "bool"
 default = "true"
 
 [[config]]
 key = "show_timeline"
-label = "顯示曲目播放進度列"
-description = "於支援時間軸的媒體播放器上顯示目前秒數與總時長"
+label = "顯示播放進度"
+description = "播放器有提供時，顯示目前播放到哪裡與總長度"
 type = "bool"
 default = "true"
 
 [[actions]]
 id = "play_pause"
-label = "播放 / 暫停"
-description = "透過 Windows 11 SMTC 切換目前媒體播放狀態"
+label = "播放／暫停"
+button_label = "播放／暫停"
+description = "播放或暫停目前的音樂"
 
 [[actions]]
 id = "prev"
 label = "上一首"
-description = "切換至上一首曲目"
+button_label = "上一首"
+description = "回到上一首"
 
 [[actions]]
 id = "next"
 label = "下一首"
-description = "切換至下一首曲目"
+button_label = "下一首"
+description = "跳到下一首"

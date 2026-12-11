@@ -28,14 +28,39 @@ pub struct LiveUpdate {
 }
 
 /// 單次宿主動作的呼叫情境。
+///
+/// `widget_id` 與 `host_actions` 必須來自**送出動作的小工具**本身（其已安裝套件的 Manifest），
+/// 不得取自動作內容；連結層以它們隔離資料並再次檢查權限。
 #[derive(Debug, Clone, Copy)]
 pub struct ActionContext<'a> {
     /// 發出動作的小工具 ID
     pub widget_id: &'a str,
-    /// 該小工具目前的設定值
+    /// 該小工具目前的設定值（顯示用的偏好，例如開關；**不得**拿來決定連線目標或身分）
     pub config: &'a BTreeMap<String, String>,
+    /// 可拿去連線或當憑證的設定（網址、用戶端 ID、密鑰…），由宿主以
+    /// [`deskkit_common::widget_config::connection_settings`] 產生：使用者安裝的套件只含使用者
+    /// 在管理中心輸入過的鍵，Manifest 預設值不會出現在這裡
+    pub connection_config: &'a BTreeMap<String, String>,
     /// `DeskKit` 本機資料目錄（`%LOCALAPPDATA%\DeskKit`）
     pub data_dir: &'a Path,
+    /// 該小工具 Manifest 宣告的 `[permissions].host_actions`
+    pub host_actions: &'a [String],
+}
+
+impl ActionContext<'_> {
+    /// 送出動作的小工具是否宣告了指定的宿主動作權限；未宣告時記錄並回傳 `false`。
+    #[must_use]
+    pub fn permits(&self, permission: &str) -> bool {
+        let granted = self.host_actions.iter().any(|p| p == permission);
+        if !granted {
+            tracing::warn!(
+                widget_id = self.widget_id,
+                permission,
+                "連結層拒絕未授權的宿主動作"
+            );
+        }
+        granted
+    }
 }
 
 /// 目前本機時間相對 UTC 的偏移（分鐘，東正西負；已含日光節約時間）。

@@ -1,6 +1,7 @@
 # DeskKit 小工具開發指南
 
-DeskKit 的每個小工具都是一個獨立套件：一個資料夾，裡面有 `manifest.toml` 和 `widget.cwasm`。
+DeskKit 的每個小工具都是一個獨立套件：一個資料夾，裡面有 `manifest.toml` 和 `widget.wasm`
+（安裝時在使用者的電腦上預編譯成 `widget.cwasm`）。
 官方內建的小工具與你寫的小工具走完全相同的管線（同一份 `wit/widget.wit`、同一個沙盒、同一套權限），
 主程式本身不包含任何小工具的程式碼。
 
@@ -34,10 +35,24 @@ wgt build C:\work\hello-widget --install
 
 - `wgt new` 產生 `Cargo.toml`（自成工作區、指向 `--sdk` 目錄內的 SDK）、`manifest.toml`、`src/lib.rs`。
   省略 `--sdk` 時依序使用環境變數 `DESKKIT_SDK_DIR`、目前目錄與 `wgt.exe` 的上層目錄。
-- `wgt build` 會編譯成 WASM Component、預編譯，輸出 `dist\<widget-id>\{manifest.toml, widget.cwasm}`；
-  加上 `--install` 會複製到 `%LOCALAPPDATA%\DeskKit\packages\<widget-id>`。
+- `wgt build` 會編譯成 WASM Component、在本機預編譯，輸出 `dist\<widget-id>\{manifest.toml, widget.wasm, widget.cwasm}`，
+  並把這份 `widget.cwasm` 的雜湊記入本機信任紀錄（所以 `--packages-dir dist` 可以直接載入）；
+  加上 `--install` 會從 `widget.wasm` 編譯後安裝到 `%LOCALAPPDATA%\DeskKit\packages\<widget-id>`。
+- 用到宿主動作（媒體控制、鎖定電腦、由宿主同步資料等 `deskkit-action://…`）時，要在 `[permissions] host_actions`
+  宣告對應的類別；`open_uri = true` 只代表開啟外部 `https://` 連結。可用的類別見 [SDK 使用說明第 6 節](./SDK_GUIDE.md#6-宿主功能)。
+  開連結、寫剪貼簿、鎖定電腦這類有副作用的請求只能在 `on_action`（使用者點擊）裡送出，其他回呼送出的會被宿主丟棄。
+  一次點擊最多開 1 個連結、寫 1 次剪貼簿，多送的會被丟棄；`host_kv_set` 由宿主批次寫檔，不必自己節流。
+- `wgt build --install` 與 `wgt install` 會先列出權限並要求輸入 `y`；在腳本或 CI 中執行時請加 `--yes`。
 - 安裝後開啟 DeskKit 管理中心，在側邊欄點選該小工具，打開「顯示在桌面」。DeskKit 執行中也可以在「套件與診斷」按
-  「選擇資料夾…」選擇 `dist\<widget-id>` 資料夾，會先顯示權限同意視窗，同意後立即啟用並出現在桌面。
+  「選擇資料夾…」選擇 `dist\<widget-id>` 資料夾，管理中心會先顯示權限同意面板，按「安裝」後立即啟用並出現在桌面。
+- 管理中心設定頁的 `[[actions]]` 按鈕預設寫「執行」；請以 `button_label` 給一個 6 字以內的動詞（例如「同步」、「清除」、「登入」），
+  `label` 則是這一列的標題。
+- 只是在卡片上快速切換某個設定的動作（例如「切換顯示風格」），請加上 `mirrors_setting = "<config key>"`：
+  管理中心的設定頁已經有同一個選項，就不會再重複顯示這顆按鈕；卡片上的按鈕照常運作。
+  宿主之後重送設定時這個鍵仍是舊值，請用 `deskkit_sdk::ConfigMemory` 只套用值真的改變的鍵，否則卡片上的切換會被蓋回
+  （見 [SDK 使用說明第 3 節](./SDK_GUIDE.md#3-設定)）。
+- 小工具只會開到固定網站時，請在 `[permissions]` 加上 `open_uri_domains = ["example.com"]`；沒有宣告時同意面板會把
+  「可開啟任何網站」標為較高風險。`network_http` 在此版本沒有作用（`http-fetch` 一律失敗）。
 
 ## 3. 改成你要的樣子
 
@@ -96,16 +111,19 @@ deskkit-app --packages-dir C:\work\hello-widget\dist --audit-layout C:\work\png
 ## 5. 分享、升級與移除
 
 - 分享：把 `dist\<widget-id>` 整個資料夾（可以壓成 zip）交給對方，對方以 `wgt install <資料夾>` 或管理中心「套件與診斷」的
-  「選擇資料夾…」載入。
-- `widget.cwasm` 是針對特定 DeskKit 版本預編譯的產物；對方的 DeskKit 版本不同而載入失敗時，請以對應版本的 `wgt` 重新 `build`。
+  「選擇資料夾…」安裝。安裝時會從 `widget.wasm` 在對方的電腦重新預編譯；資料夾裡的 `widget.cwasm` 不會被使用，
+  直接把資料夾指給 `--packages-dir` 也不會載入（「未經本機編譯」）。只有 `widget.cwasm` 沒有 `widget.wasm` 的套件無法安裝。
+- `manifest.toml` 的 `min_host_version` 比對方的 DeskKit 新、或 `wit_version` 與對方不相容時，安裝與載入都會被拒絕並說明原因。
   建議同時提供原始碼，讓對方可以自己建置。
 - 升級：提高 `manifest.toml` 的 `version` 後重新 `wgt build --install`（要裝回較舊的版本需加 `--force`）。
-- 移除：管理中心 → 該小工具的設定頁 →「移除小工具…」，或 `wgt uninstall <widget-id>`。
-  內建小工具也能移除（實際上是隱藏），可用「套件與診斷」頁的「還原內建小工具」找回。
-- 小工具的設定存在 `%LOCALAPPDATA%\DeskKit\configs\<widget-id>.toml`，移除套件不會刪除它。
+- 移除：管理中心 → 該小工具的設定頁 →「移除小工具」，或 `wgt uninstall <widget-id>`。
+  在管理中心移除自行安裝的小工具後，20 秒內可按「復原」；之後（或 DeskKit 結束時）才刪除套件資料夾，並一併刪除
+  `%LOCALAPPDATA%\DeskKit\configs\<widget-id>.toml`、`widget-data\<widget-id>`、該小工具的行事曆登入資料與本機信任紀錄。
+  內建小工具也能移除（實際上是隱藏，設定保留），可用「套件與診斷」頁的「還原內建小工具」找回。
+- `wgt uninstall` 只刪除套件資料夾，設定檔與資料夾會保留。
 
-> **給使用者的提醒也請轉達**：`widget.cwasm` 是預先編譯好的機器碼，目前載入時沒有簽章驗證，
-> 被竄改的檔案可以繞過沙盒。只安裝來源可信的套件。
+> **給使用者的提醒也請轉達**：DeskKit 只執行在使用者自己電腦上由 `widget.wasm` 編譯的 `.cwasm`（以及隨主程式發行的官方套件），
+> 但套件仍沒有數位簽章：名稱、作者與 `widget-id` 都是自行填寫的。安裝前請看清楚同意面板列出的權限，只安裝來源可信的套件。
 
 ---
 
@@ -121,12 +139,25 @@ deskkit-app --packages-dir C:\work\hello-widget\dist --audit-layout C:\work\png
    `host_request_wakeup(下一個整分)`。
 3. **只宣告用得到的遙測頻道。** 每個頻道都代表宿主要多收集一份資料；`cpu.cores`、`process.top`、`disk.io` 這類進階頻道成本較高。
 4. **每次呼叫都要很快結束。** 不要在生命週期函式裡做大量運算；單次呼叫有運算量與時間上限，超過會被中止，連續三次就會被停用。
+   `on_render` 等常態呼叫即使成功，超過 50 ms 也記一次失敗；`on_render` 最多回傳 512 個節點、文字合計 64 KiB
+   （數字與其他上限見 SDK 使用說明第 9 節）。
 
 ### 權限與隱私
 
 5. **權限用多少宣告多少。** 使用者安裝時會看到你宣告的每一項；多餘的權限只會降低信任。
 6. **不要把敏感資料寫進鍵值儲存或設定。** 這些內容以明文存在使用者的電腦上。
-7. **`id` 用你自己的網域**（`com.<你的名字或組織>.<小工具>`），不要使用 `com.deskkit.*`。
+7. **`id` 用你自己的網域**（`com.<你的名字或組織>.<小工具>`）。`com.deskkit.` 是官方保留前綴：`wgt new` 不會建立、
+   `wgt install` 與管理中心不會安裝，放進使用者套件目錄也會在啟動時被略過。ID 最長 128 字元、至少兩段，以 `.` 分段，
+   每段只能用小寫英數與 `-`、`_`，且開頭與結尾必須是英數（所以 `a.b.`、`.a.b`、`a..b`、`a.-b` 都不行）；
+   任何一段都不能是 Windows 保留的裝置名稱（`con`、`prn`、`aux`、`nul`、`com0`–`com9`、`lpt0`–`lpt9`）。
+   原因：Windows 會把路徑結尾的點去掉，`a.b.` 與 `a.b` 其實是同一個資料夾。安裝時若目的資料夾已屬於另一個 ID 的套件，也會拒絕。
+   `name`／`author`／`description` 限 64／64／200 字元，且不得含換行或控制字元。
+
+**連線設定不能靠預設值。** 使用者自行安裝的小工具，`manifest.toml` 裡的預設值（例如 `ics_url`）不會交給宿主拿去連線；
+   只有使用者在管理中心親手輸入的網址或帳號才會用。宿主的對外連線只走 https，且送出前會拒絕指向本機、區域網路、
+   link-local（含雲端中繼資料位址）、CGNAT 與 IPv6 ULA 的位址，每次轉址都重新檢查（最多 3 次）。
+
+`log-info` / `log-warn` 只適合開發時除錯：每筆截到 512 字元、每分鐘最多 60 筆，使用者匯出的診斷包也不含這些行。
 
 ### 版面與外觀
 
@@ -137,13 +168,18 @@ deskkit-app --packages-dir C:\work\hello-widget\dist --audit-layout C:\work\png
     標題 13、說明 11–12、主要數字 40–52，最外層內距 16。
 11. **會跳動的數字開 `tabular_nums`**，避免數字寬度變化造成畫面抖動；可能過長的文字開 `ellipsis`。
 12. **資料還沒到、或這台電腦沒有該硬體時，要有明確的空狀態**（例如「沒有電池」），不要留白或顯示 0。
-
+13. **讓螢幕閱讀器讀得懂。** 宿主會把每個節點的 `accessible-label`（WIT `flat-ui-node.accessible-label`）交給
+    Windows UI Automation：卡片名稱後面接上文字、量表（「CPU: 42%」）等標籤組成摘要，卡片上的每個 `Button`
+    則各自成為一個可「按下」的按鈕（與滑鼠點擊同一條路徑）。按鈕名稱依序取 `accessible-label`、按鈕文字、
+    常見圖示的通用名稱（`refresh` →「重新整理」、`play` →「播放」……），最後才是 `action_id`。
+    所以：能寫文字就寫文字；只有圖示的按鈕盡量用常見圖示名稱，或把 `action_id` 取成看得懂的名字；
+    量表的 `label` 不要留空；裝飾用的圖片與文字標記不要塞進必要資訊。詳見 SDK 使用說明第 4 節「螢幕閱讀器」。
 ### 穩健性
 
-13. **不要 `unwrap()` / `panic!()`。** 小工具內的 panic 會被算成一次失敗；所有 `Option` 與解析失敗都要有預設值。
-14. **忽略不認得的設定鍵，容忍缺少的設定鍵。** 宿主可能附加自己的鍵（例如 `host_tz_offset_min`）。
-15. **`id()` 與 `manifest.toml` 的 `id` 必須一致**；發佈新版時記得提高 `version`。
-16. **寫單元測試。** 至少涵蓋：每個尺寸都能產生畫面、每個設定選項、內容沒變時不重繪。寫法見 SDK 使用說明第 10 節。
+14. **不要 `unwrap()` / `panic!()`。** 小工具內的 panic 會被算成一次失敗；所有 `Option` 與解析失敗都要有預設值。
+15. **忽略不認得的設定鍵，容忍缺少的設定鍵。** 宿主可能附加自己的鍵（例如 `host_tz_offset_min`）。
+16. **`id()` 與 `manifest.toml` 的 `id` 必須一致**；發佈新版時記得提高 `version`。
+17. **寫單元測試。** 至少涵蓋：每個尺寸都能產生畫面、每個設定選項、內容沒變時不重繪。寫法見 SDK 使用說明第 10 節。
 
 ### 發佈前檢查清單
 

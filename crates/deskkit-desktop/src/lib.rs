@@ -4,6 +4,8 @@
 //! 所有 `unsafe` 區塊必須撰寫 `// SAFETY:` 註解並以安全型別對外封裝。
 
 pub mod actions;
+pub mod app_icon;
+pub mod autostart;
 pub mod desktop_icons;
 pub mod drop_preview;
 pub mod grid;
@@ -14,16 +16,22 @@ pub mod manager_dialog;
 pub mod monitors;
 pub mod occlusion;
 pub mod runtime_loop;
+pub mod single_instance;
 pub mod tray;
 pub mod uia;
+pub mod widget_menu;
 pub mod window;
 
 use thiserror::Error;
 
 pub use actions::{
-    format_permission_consent_text, lock_workstation, open_safe_external_uri, open_task_manager,
-    pick_package_folder_dialog, show_note_input_dialog, show_permission_consent_dialog,
-    write_clipboard_text,
+    format_permission_consent_text, lock_workstation, open_folder_in_explorer,
+    open_safe_external_uri, open_task_manager, open_windows_startup_settings, pick_folder_dialog,
+    pick_package_folder_dialog, show_error_dialog, show_note_input_dialog, write_clipboard_text,
+};
+pub use autostart::{
+    AutostartState, RegistryValueLocation, StartupApproval, is_system_light_theme, query_autostart,
+    query_startup_approval, set_autostart,
 };
 pub use desktop_icons::{
     DesktopIconLayout, desktop_icon_fingerprint, enumerate_desktop_icon_rects, icon_cell_rect,
@@ -38,14 +46,14 @@ pub use health_monitor::{
     format_crash_log, install_crash_diagnostics_hook, sample_process_health,
 };
 pub use host::{
-    DesktopShellHandles, client_area_animations_enabled, enable_per_monitor_dpi_v2,
-    is_standalone_console, is_system_high_contrast, locate_desktop_shell,
-    primary_monitor_work_area, query_windows_build_number,
+    DesktopShellHandles, attach_parent_console, client_area_animations_enabled,
+    enable_per_monitor_dpi_v2, is_standalone_console, is_system_high_contrast,
+    locate_desktop_shell, primary_monitor_work_area, query_windows_build_number,
 };
 pub use layout_store::{
     LAYOUT_SCHEMA_VERSION, PersistedLayout, SmartStackGroup, WidgetPlacement, WidgetPreferences,
     build_monitor_fingerprint, default_layout_path, load_layout, parse_and_migrate_layout,
-    save_layout_atomic,
+    resolve_effective_theme, save_layout_atomic,
 };
 pub use manager_dialog::{
     MANAGER_WIDGET_ITEMS, ManagerDialogInput, ManagerDialogResult, show_manager_dialog,
@@ -61,8 +69,19 @@ pub use occlusion::{
 pub use runtime_loop::{
     ProcessMetricsSnapshot, pump_pending_messages, wait_for_dwm_vsync, wait_for_ui_event,
 };
-pub use tray::{SystemTrayHost, TrayCommand};
-pub use uia::build_accessible_summary;
+pub use single_instance::{
+    InstanceClaim, QUIT_MESSAGE_NAME, SINGLE_INSTANCE_MUTEX_NAME, SingleInstanceGuard,
+    claim_single_instance, notify_running_instance, request_running_instance_quit,
+    wait_for_instance_exit,
+};
+pub use tray::{
+    ExitSignal, MANAGER_WINDOW_CLASS_NAME, SystemTrayHost, TrayCommand, classify_exit_message,
+    exit_signal_response,
+};
+pub use uia::{AccessibleButton, accessible_button_name, build_accessible_summary};
+pub use widget_menu::{
+    WidgetMenuCommand, WidgetMenuEntry, build_widget_menu_entries, show_widget_context_menu,
+};
 pub use window::{
     BackdropMode, PendingResize, WidgetWindow, WidgetWindowConfig, point_inside_rounded_rect,
 };

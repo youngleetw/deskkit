@@ -11,9 +11,13 @@
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
 use deskkit_sdk::{
-    AlignMode, FlatNodeKind, FlatUiNode, FrameContext, SemanticColor, UiNode, Widget, WidgetSize,
-    host_open_uri,
+    AlignMode, ConfigMemory, FlatNodeKind, FlatUiNode, FrameContext, SemanticColor, UiNode, Widget,
+    WidgetSize, host_open_uri,
 };
+
+/// 可被卡片動作（「切換服務」）改變的設定鍵：只在設定值與上次收到的不同時才套用，
+/// 背景同步結果帶著舊的 `active_provider` 進來時不會把卡片切到的服務改回去。
+const ACTION_MIRRORED_KEYS: &[&str] = &["active_provider"];
 
 /// 顯示佈局模式：單一服務的兩個視窗，或並列各服務。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +128,7 @@ pub struct AiUsageWidget {
     host_failed: bool,
     live: [LiveQuota; PROVIDER_COUNT],
     last_fetch_request_ms: u64,
+    config_memory: ConfigMemory,
 }
 
 impl Default for AiUsageWidget {
@@ -140,12 +145,16 @@ impl Default for AiUsageWidget {
             host_failed: false,
             live: [LiveQuota::default(); PROVIDER_COUNT],
             last_fetch_request_ms: 0,
+            config_memory: ConfigMemory::default(),
         }
     }
 }
 
 impl AiUsageWidget {
     fn apply_config(&mut self, config: &str) {
+        let config = self
+            .config_memory
+            .changed_only(config, ACTION_MIRRORED_KEYS);
         for line in config.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -988,6 +997,34 @@ mod tests {
             NOW_S + 2 * 3_600 + 6 * 60,
             NOW_S + 3 * 86_400 + 11 * 3_600
         )
+    }
+
+    #[test]
+    fn sync_result_with_unchanged_settings_keeps_the_provider_picked_on_the_card() {
+        let saved =
+            "active_provider = codex\nview_mode = focus\nshow_codex = true\nshow_claude = true";
+        let mut w = AiUsageWidget::default();
+        assert!(w.on_init(saved).is_ok());
+        assert_eq!(w.active_idx, 0);
+        // 卡片上切到 Claude
+        assert!(w.on_action("next_provider"));
+        assert_eq!(w.active_idx, 1);
+        // 背景同步結果寫回 ai_live_state：宿主推送完整設定，active_provider 仍是舊值
+        let with_sync = format!("{saved}\n{}", signed_in_codex());
+        assert!(w.on_config_changed(&with_sync).is_ok());
+        assert_eq!(w.active_idx, 1, "內容不變的設定不能把卡片切到的服務改回去");
+        // 同步結果確實套用了
+        assert_eq!(w.live[0].session_used_pct, Some(42));
+        // 使用者在管理中心真的改了服務：套用
+        let changed = format!(
+            "active_provider = claude\nview_mode = focus\nshow_codex = true\nshow_claude = true\n{}",
+            signed_in_codex()
+        );
+        assert!(w.on_config_changed(&changed).is_ok());
+        assert_eq!(w.active_idx, 1);
+        let back = changed.replace("active_provider = claude", "active_provider = codex");
+        assert!(w.on_config_changed(&back).is_ok());
+        assert_eq!(w.active_idx, 0);
     }
 
     #[test]

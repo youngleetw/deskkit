@@ -11,6 +11,8 @@ const HISTORY_LEN: usize = 60;
 /// 4×2 走勢風格逐核心橫條的列間距 (DIP)：4 列 16 DIP 橫條加 3 個間距共 100 DIP，
 /// 連同標題列剛好排滿卡片內容高度（128 DIP）。
 const MEDIUM_TREND_ROW_GAP: f32 = 12.0;
+/// 4×4 與 6×4 走勢風格（含焦點數字與走勢圖）最多放幾列含編號的逐核心橫條。
+const LABELLED_ROWS_WITH_TREND: usize = 3;
 
 /// 處理器核心小工具的呈現風格。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -547,7 +549,7 @@ impl CpuCoresWidget {
     }
 
     /// 4×4 與 6×4 共用版面：標題列、焦點數字、走勢圖（吸收剩餘高度）、逐核心橫條列。
-    /// `columns` 為逐核心清單欄數，核心數不超過 `columns * 4` 時顯示編號與數值。
+    /// `columns` 為逐核心清單欄數，核心數不超過 `columns * 3` 時顯示編號與數值。
     fn render_detail(&self, columns: usize) -> UiNode {
         if self.style == CpuStyle::Cores {
             return self.render_cores_detail(columns);
@@ -580,7 +582,9 @@ impl CpuCoresWidget {
                 UiNode::caption(busiest, 11.0, true),
             ],
         });
-        if self.cores.len() <= columns * 4 {
+        // 含編號的橫條每列 30 DIP：與焦點數字、走勢圖同在 336 DIP 的卡片上最多放 3 列，
+        // 再多就改用每列 16 DIP 的精簡橫條（16 核心在 6×4 排 4 列含編號橫條會超出卡片底緣）
+        if self.cores.len() <= columns * LABELLED_ROWS_WITH_TREND {
             children.extend(self.labelled_rows(columns));
         } else {
             children.extend(self.compact_rows(4, 8));
@@ -1006,6 +1010,33 @@ mod tests {
                 );
                 // 能含編號列出時一個核心一條；否則格線仍涵蓋全部核心（至多取平均）
                 assert!(bar_count(&tree) >= count.min(12), "{size:?} {count}");
+            }
+        }
+    }
+
+    #[test]
+    fn trend_style_uses_at_most_three_labelled_rows_on_large_cards() {
+        // 版面稽核以 16 核心示意資料發現：6×4 排 4 列含編號橫條時最後一列超出卡片底緣
+        for (size, columns) in [(WidgetSize::Large4x4, 2), (WidgetSize::XLarge6x4, 4)] {
+            let ctx = FrameContext::for_size(size, deskkit_sdk::ThemeMode::Dark, 1.0);
+            for count in [1, 2, 4, 6, 8, 12, 16, 24, 32] {
+                let mut widget = CpuCoresWidget::default();
+                assert!(widget.on_performance(&cores(count)));
+                let flat = widget.on_render(&ctx).to_flat_nodes();
+                let labelled = flat
+                    .iter()
+                    .filter(|n| {
+                        matches!(&n.kind, FlatNodeKind::ProgressBar { label, .. } if !label.is_empty())
+                    })
+                    .count();
+                assert!(
+                    labelled.div_ceil(columns) <= LABELLED_ROWS_WITH_TREND,
+                    "{size:?} {count} cores: {labelled} labelled bars"
+                );
+                // 核心不多時仍逐一含編號列出
+                if count <= columns * LABELLED_ROWS_WITH_TREND {
+                    assert_eq!(labelled, count, "{size:?} {count}");
+                }
             }
         }
     }

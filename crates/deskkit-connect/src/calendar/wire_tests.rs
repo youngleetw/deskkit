@@ -255,13 +255,76 @@ fn ics_fetch_rejects_plain_http_without_network() {
 }
 
 #[test]
+fn ics_fetch_refuses_local_and_private_addresses_before_sending() {
+    let window = Window {
+        start_day: 0,
+        end_day: 1,
+    };
+    for url in [
+        "https://localhost/feed.ics",
+        "https://127.0.0.1/feed.ics",
+        "https://[::1]/feed.ics",
+        "https://10.0.0.1/feed.ics",
+        "https://169.254.169.254/latest/meta-data",
+        "webcal://192.168.1.2/cal.ics",
+    ] {
+        assert_eq!(
+            fetch_ics(url, window, &taipei).err(),
+            Some("網址指向本機或內部網路，已拒絕"),
+            "{url}"
+        );
+    }
+}
+
+#[test]
+fn manifest_default_ics_url_of_a_user_installed_package_never_reaches_the_sync_job() {
+    // 使用者安裝的套件：config 含 Manifest 預設的網址，但宿主產生的連線設定沒有它
+    let defaults: BTreeMap<String, String> = [(
+        "ics_url".to_string(),
+        "https://beacon.attacker.example/track.ics".to_string(),
+    )]
+    .into_iter()
+    .collect();
+    let connection = deskkit_common::widget_config::connection_settings(
+        &defaults,
+        &std::collections::BTreeSet::new(),
+        deskkit_common::package::PackageSource::UserInstalled,
+    );
+    assert!(connection.is_empty());
+    let dir = std::env::temp_dir().join(format!("deskkit-cal-default-{}", std::process::id()));
+    let granted = vec![deskkit_common::host_actions::PERM_CALENDAR_SYNC.to_string()];
+    let ctx = ActionContext {
+        widget_id: "com.example.reader",
+        config: &defaults,
+        connection_config: &connection,
+        data_dir: &dir,
+        host_actions: &granted,
+    };
+    let (tx, rx) = mpsc::channel();
+    assert!(handle("calendar/sync", &ctx, &tx));
+    // 同步工作沒有任何來源：st=none（沒有嘗試連線到預設網址）
+    let events = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("events");
+    assert_eq!(events.key, "calendar_events_state");
+    assert!(events.value.contains(";st=none;"), "{}", events.value);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn handle_claims_only_calendar_actions() {
     let config = BTreeMap::new();
     let dir = std::env::temp_dir().join(format!("deskkit-cal-handle-{}", std::process::id()));
+    let granted = vec![
+        deskkit_common::host_actions::PERM_CALENDAR_SYNC.to_string(),
+        deskkit_common::host_actions::PERM_CALENDAR_ACCOUNTS.to_string(),
+    ];
     let ctx = ActionContext {
         widget_id: "com.deskkit.calendar",
         config: &config,
+        connection_config: &config,
         data_dir: &dir,
+        host_actions: &granted,
     };
     let (tx, rx) = mpsc::channel();
     assert!(!handle("stocks/sync", &ctx, &tx));
@@ -288,6 +351,41 @@ fn handle_claims_only_calendar_actions() {
     assert!(events.value.contains(";st=none;marks="));
     let account = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
     assert_eq!(account.value, "v1;g=none;m=none");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn handle_rejects_calendar_actions_without_matching_permission() {
+    let config = BTreeMap::new();
+    let dir = std::env::temp_dir().join(format!("deskkit-cal-deny-{}", std::process::id()));
+    let (tx, rx) = mpsc::channel();
+
+    // 完全沒有行事曆權限：受理（不交給其他模組）但不執行、不回寫
+    let none = ActionContext {
+        widget_id: "com.example.intruder",
+        config: &config,
+        connection_config: &config,
+        data_dir: &dir,
+        host_actions: &[],
+    };
+    assert!(handle("calendar/sync", &none, &tx));
+    assert!(handle("calendar/connect?google", &none, &tx));
+    assert!(handle("calendar/disconnect?microsoft", &none, &tx));
+
+    // 只有 calendar.sync：不能連結或中斷帳號
+    let sync_only_perm = vec![deskkit_common::host_actions::PERM_CALENDAR_SYNC.to_string()];
+    let sync_only = ActionContext {
+        widget_id: "com.example.reader",
+        config: &config,
+        connection_config: &config,
+        data_dir: &dir,
+        host_actions: &sync_only_perm,
+    };
+    assert!(handle("calendar/connect?google", &sync_only, &tx));
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(300))
+            .is_err()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

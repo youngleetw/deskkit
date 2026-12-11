@@ -4,9 +4,10 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
 
 use deskkit_common::ThemeMode;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -18,6 +19,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
 };
@@ -26,32 +28,41 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, HICON, ICONINFO,
-    IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
-    RegisterClassExW, RegisterWindowMessageW, SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST,
-    SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    DestroyMenu, DestroyWindow, EndMenu, FindWindowW, GWLP_USERDATA, GetCursorPos,
+    GetWindowLongPtrW, GetWindowThreadProcessId, HICON, ICONINFO, IDI_APPLICATION, LoadIconW,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PBT_APMPOWERSTATUSCHANGE,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, RegisterClassExW,
+    RegisterWindowMessageW, SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST, SetForegroundWindow,
+    SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, WM_APP, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
     WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK,
     WTS_SESSION_UNLOCK,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::DesktopError;
 
 const TRAY_WINDOW_CLASS: PCWSTR = w!("DeskKitTrayControlWindowClass");
+/// 系統匣控制視窗的類別名稱（第二個實例以它找到既有實例，見 [`crate::single_instance`]）。
+pub const TRAY_WINDOW_CLASS_NAME: &str = "DeskKitTrayControlWindowClass";
+/// 管理中心視窗的類別名稱（定義於 `deskkit-render` 的 `manager_center.rs`；兩者由 `deskkit-app` 的測試確認一致）。
+pub const MANAGER_WINDOW_CLASS_NAME: &str = "DeskKitMacOSManagerWindowClass";
 const WM_TRAY_ICON: u32 = WM_APP + 0x201;
 const TRAY_UID: u32 = 1;
 const HOTKEY_TOGGLE_HIDE_ID: i32 = 0x444B; // "DK"
 const HOTKEY_TOGGLE_PEEK_ID: i32 = 0x4450; // "DP"
 const VK_H: u32 = 0x48;
 const VK_P: u32 = 0x50;
+/// Ctrl+Alt+W：開啟（或帶到前景）管理中心（小工具卡片不搶鍵盤焦點，鍵盤使用者由此進入設定）
+const HOTKEY_OPEN_MANAGER_ID: i32 = 0x444D; // "DM"
+const VK_W: u32 = 0x57;
 
 const CMD_OPEN_MANAGER: usize = 1000;
 const CMD_TOGGLE_HIDE: usize = 1001;
 const CMD_TOGGLE_LOCK: usize = 1002;
 const CMD_TOGGLE_PEEK: usize = 1003;
+const CMD_THEME_AUTO: usize = 1009;
 const CMD_THEME_DARK: usize = 1010;
 const CMD_THEME_LIGHT: usize = 1011;
 const CMD_THEME_TINTED: usize = 1012;
@@ -70,8 +81,10 @@ pub enum TrayCommand {
     TogglePeek,
     /// 切換鎖定佈局 / 編輯拖移模式
     ToggleLockLayout,
-    /// 切換視覺主題
+    /// 切換視覺主題（並關閉「自動（跟隨系統）」）
     SetTheme(ThemeMode),
+    /// 外觀改為「自動（跟隨系統）」
+    SetThemeAuto,
     /// 重設所有小工具至預設網格位置
     ResetLayout,
     /// 偵測到顯示器解析度、縮放比或多螢幕拓撲變更（`WM_DISPLAYCHANGE`）
@@ -92,19 +105,90 @@ pub enum TrayCommand {
     PowerStatusChanged,
     /// 偵測到 USB / 藍牙裝置插拔變動（`WM_DEVICECHANGE`），供無線週邊電量即時刷新
     DevicesChanged,
-    /// 結束 DeskKit
+    /// Windows 詢問是否可以登出／關機（`WM_QUERYENDSESSION`）：立即寫入所有資料，但繼續執行
+    /// （使用者或其他程式可能取消登出）
+    SessionEnding,
+    /// 結束 DeskKit（系統匣「結束」、`deskkit-app --quit` 的正常結束訊息，或 `WM_ENDSESSION` 確定登出／關機）
     Quit,
 }
 
+/// 與結束相關的視窗訊息分類（純邏輯，便於測試）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitSignal {
+    /// `WM_QUERYENDSESSION`：先寫入資料，回覆「可以結束」
+    SessionEnding,
+    /// `WM_ENDSESSION` 且 `wParam` 為真：工作階段確定結束
+    SessionEnded,
+    /// `WM_ENDSESSION` 且 `wParam` 為假：登出被取消，繼續執行
+    SessionEndCanceled,
+    /// 註冊訊息 [`crate::single_instance::QUIT_MESSAGE_NAME`]：正常結束
+    QuitRequested,
+}
+
+const WM_QUERYENDSESSION_ID: u32 = 0x0011;
+const WM_ENDSESSION_ID: u32 = 0x0016;
+
+/// 把視窗訊息分類為結束相關訊號（不是則回傳 `None`）。`quit_msg` 為 0 表示註冊訊息不可用。
+#[must_use]
+pub const fn classify_exit_message(msg: u32, wparam: usize, quit_msg: u32) -> Option<ExitSignal> {
+    if msg == WM_QUERYENDSESSION_ID {
+        return Some(ExitSignal::SessionEnding);
+    }
+    if msg == WM_ENDSESSION_ID {
+        return Some(if wparam != 0 {
+            ExitSignal::SessionEnded
+        } else {
+            ExitSignal::SessionEndCanceled
+        });
+    }
+    if quit_msg != 0 && msg == quit_msg {
+        return Some(ExitSignal::QuitRequested);
+    }
+    None
+}
+
+/// 結束訊號要排入的指令與視窗程序的回傳值。
+///
+/// `WM_QUERYENDSESSION` 回傳 `TRUE`（同意結束）；寫入由主迴圈在下一次取訊息之前完成——
+/// `WM_ENDSESSION` 是傳送訊息，只會在主迴圈下一次取訊息時才分派，因此資料一定先寫完。
+#[must_use]
+pub const fn exit_signal_response(signal: ExitSignal) -> (Option<TrayCommand>, isize) {
+    match signal {
+        ExitSignal::SessionEnding => (Some(TrayCommand::SessionEnding), 1),
+        ExitSignal::SessionEnded | ExitSignal::QuitRequested => (Some(TrayCommand::Quit), 0),
+        ExitSignal::SessionEndCanceled => (None, 0),
+    }
+}
+
+/// 這個結束訊號是否要先關掉本執行緒開著的選單（系統匣或小工具右鍵選單）。
+///
+/// 選單的模態迴圈開著時主迴圈停住；關掉選單（`EndMenu`）讓控制權回到主迴圈，盡快寫入資料並結束。
+/// 登出被取消時不動使用者的選單。
+#[must_use]
+pub const fn exit_signal_cancels_menus(signal: ExitSignal) -> bool {
+    !matches!(signal, ExitSignal::SessionEndCanceled)
+}
+
+#[allow(clippy::struct_excessive_bools)]
 struct TrayState {
     taskbar_created_msg: u32,
+    /// 第二個實例要求「開啟管理中心」的註冊訊息（`R-07`）
+    activate_msg: u32,
+    /// `deskkit-app --quit` 要求正常結束的註冊訊息
+    quit_msg: u32,
     hidden_all: bool,
     peeking: bool,
     locked: bool,
     theme: ThemeMode,
+    theme_auto: bool,
     custom_icon: HICON,
+    /// 系統匣圖示目前是否已註冊（`TaskbarCreated` 重新註冊時更新）
+    icon_added: Cell<bool>,
     queue: RefCell<VecDeque<TrayCommand>>,
 }
+
+/// 系統匣圖示註冊失敗後，兩次補註冊之間的最短間隔。
+const ICON_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 /// 系統匣圖示與全域快捷鍵控制器（RAII 自動清理）。
 #[allow(clippy::struct_excessive_bools)]
@@ -114,8 +198,10 @@ pub struct SystemTrayHost {
     custom_icon: HICON,
     hotkey_registered: bool,
     peek_hotkey_registered: bool,
-    tray_added: bool,
+    open_manager_hotkey_registered: bool,
     wts_registered: bool,
+    /// 上一次補註冊系統匣圖示的時間
+    last_icon_attempt: Option<Instant>,
 }
 
 impl SystemTrayHost {
@@ -138,13 +224,18 @@ impl SystemTrayHost {
 
             let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
             let custom_icon = create_deskkit_apple_hicon().unwrap_or_default();
+            let activate_msg = crate::single_instance::activation_message_id();
             let state = Box::new(TrayState {
                 taskbar_created_msg,
+                activate_msg,
+                quit_msg: crate::single_instance::quit_message_id(),
                 hidden_all: false,
                 peeking: false,
                 locked: initial_locked,
                 theme: initial_theme,
+                theme_auto: false,
                 custom_icon,
+                icon_added: Cell::new(false),
                 queue: RefCell::new(VecDeque::new()),
             });
             let state_ptr = Box::into_raw(state);
@@ -176,12 +267,16 @@ impl SystemTrayHost {
                 }
             };
 
-            let tray_added = add_tray_icon(hwnd, custom_icon);
+            (*state_ptr)
+                .icon_added
+                .set(add_tray_icon(hwnd, custom_icon));
             let mods = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0);
             let hotkey_registered =
                 RegisterHotKey(Some(hwnd), HOTKEY_TOGGLE_HIDE_ID, mods, VK_H).is_ok();
             let peek_hotkey_registered =
                 RegisterHotKey(Some(hwnd), HOTKEY_TOGGLE_PEEK_ID, mods, VK_P).is_ok();
+            let open_manager_hotkey_registered =
+                RegisterHotKey(Some(hwnd), HOTKEY_OPEN_MANAGER_ID, mods, VK_W).is_ok();
             let wts_registered =
                 WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok();
 
@@ -191,8 +286,9 @@ impl SystemTrayHost {
                 custom_icon,
                 hotkey_registered,
                 peek_hotkey_registered,
-                tray_added,
+                open_manager_hotkey_registered,
                 wts_registered,
+                last_icon_attempt: Some(Instant::now()),
             })
         }
     }
@@ -216,6 +312,16 @@ impl SystemTrayHost {
         }
     }
 
+    /// 同步「自動（跟隨系統）」勾選狀態（開啟時其他主題項目不打勾）。
+    pub fn set_theme_follows_system(&mut self, follows: bool) {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
+        unsafe {
+            if !self.state_ptr.is_null() {
+                (*self.state_ptr).theme_auto = follows;
+            }
+        }
+    }
+
     /// 取出目前佇列中的所有系統匣與快捷鍵指令。
     pub fn drain_commands(&mut self) -> Vec<TrayCommand> {
         // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
@@ -227,10 +333,64 @@ impl SystemTrayHost {
         }
     }
 
+    /// 只取出符合條件的指令，其餘留在佇列（順序不變）。管理中心開啟期間用它先處理鎖定、睡眠等
+    /// 系統狀態指令；其他指令等管理中心關閉後由主迴圈照常處理。
+    pub fn drain_matching(&mut self, wanted: impl Fn(&TrayCommand) -> bool) -> Vec<TrayCommand> {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
+        unsafe {
+            if self.state_ptr.is_null() {
+                return Vec::new();
+            }
+            let mut queue = (*self.state_ptr).queue.borrow_mut();
+            let (taken, kept): (Vec<_>, Vec<_>) = queue.drain(..).partition(|c| wanted(c));
+            queue.extend(kept);
+            taken
+        }
+    }
+
+    /// 佇列中是否有等待處理的結束或登出指令（管理中心開啟時據此提早關閉，讓主迴圈寫入資料並結束）。
+    #[must_use]
+    pub fn has_pending_exit(&self) -> bool {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
+        unsafe {
+            !self.state_ptr.is_null()
+                && (*self.state_ptr)
+                    .queue
+                    .borrow()
+                    .iter()
+                    .any(|c| matches!(c, TrayCommand::Quit | TrayCommand::SessionEnding))
+        }
+    }
+
     /// 是否成功註冊系統匣圖示。
     #[must_use]
-    pub const fn is_tray_active(&self) -> bool {
-        self.tray_added
+    pub fn is_tray_active(&self) -> bool {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
+        unsafe { !self.state_ptr.is_null() && (*self.state_ptr).icon_added.get() }
+    }
+
+    /// 系統匣圖示尚未註冊（例如開機時 Explorer 還沒準備好）時補註冊；
+    /// 每 [`ICON_RETRY_INTERVAL`] 最多嘗試一次。回傳圖示目前是否已註冊。
+    pub fn ensure_icon(&mut self) -> bool {
+        if self.is_tray_active() {
+            return true;
+        }
+        if self
+            .last_icon_attempt
+            .is_some_and(|at| at.elapsed() < ICON_RETRY_INTERVAL)
+        {
+            return false;
+        }
+        self.last_icon_attempt = Some(Instant::now());
+        // SAFETY: `self.hwnd` 與 `self.state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
+        unsafe {
+            if self.hwnd.0.is_null() || self.state_ptr.is_null() {
+                return false;
+            }
+            let added = add_tray_icon(self.hwnd, self.custom_icon);
+            (*self.state_ptr).icon_added.set(added);
+            added
+        }
     }
 
     /// 是否成功註冊 `Ctrl+Alt+H` 全域快捷鍵。
@@ -253,7 +413,10 @@ impl Drop for SystemTrayHost {
             if self.peek_hotkey_registered && !self.hwnd.0.is_null() {
                 let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_TOGGLE_PEEK_ID);
             }
-            if self.tray_added && !self.hwnd.0.is_null() {
+            if self.open_manager_hotkey_registered && !self.hwnd.0.is_null() {
+                let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_OPEN_MANAGER_ID);
+            }
+            if self.is_tray_active() && !self.hwnd.0.is_null() {
                 let nid = build_tray_nid(self.hwnd, self.custom_icon);
                 let _ = Shell_NotifyIconW(NIM_DELETE, &raw const nid);
             }
@@ -272,21 +435,8 @@ impl Drop for SystemTrayHost {
     }
 }
 
-/// 距離圓角矩形邊界的有符號距離場 (SDF)，用於產生超清晰抗鋸齒 Apple Squircle 系統匣專屬圖示。
-fn sdf_rounded_box(px: f32, py: f32, cx: f32, cy: f32, half_w: f32, half_h: f32, r: f32) -> f32 {
-    let qx = (px - cx).abs() - (half_w - r);
-    let qy = (py - cy).abs() - (half_h - r);
-    let out_dist = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-    let in_dist = qx.max(qy).min(0.0);
-    out_dist + in_dist - r
-}
-
-/// 程式化繪製 Apple 極簡美學 32×32 ARGB DeskKit 專屬系統匣圖示（藍紫漸層圓角方塊＋三格極簡桌面小工具幾何）。
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
+/// 建立 32×32 ARGB DeskKit 系統匣圖示（藍紫漸層圓角方塊＋三格小工具幾何，見 `app_icon`）。
+#[allow(clippy::cast_sign_loss)]
 unsafe fn create_deskkit_apple_hicon() -> Option<HICON> {
     const DIM: i32 = 32;
     let bmi = BITMAPINFO {
@@ -321,51 +471,9 @@ unsafe fn create_deskkit_apple_hicon() -> Option<HICON> {
         }
         let pixels =
             std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), (DIM * DIM * 4) as usize);
-
-        for y in 0..DIM {
-            for x in 0..DIM {
-                let fx = (x as f32) + 0.5;
-                let fy = (y as f32) + 0.5;
-                // 主體 Squircle (30x30 置中, r=8.0)
-                let d_bg = sdf_rounded_box(fx, fy, 16.0, 16.0, 14.8, 14.8, 7.6);
-                let bg_cov = (0.5 - d_bg).clamp(0.0, 1.0);
-                if bg_cov <= 0.001 {
-                    continue;
-                }
-
-                // Apple 蔚藍 -> 靛紫平滑斜向漸層
-                let t = ((fx + fy) / 64.0).clamp(0.0, 1.0);
-                let mut r = 0.04 * (1.0 - t) + 0.37 * t;
-                let mut g = 0.52 * (1.0 - t) + 0.36 * t;
-                let mut b = 1.00 * (1.0 - t) + 0.92 * t;
-
-                // 頂部微鏡面光澤
-                let top_glow = (1.0 - (fy / 16.0)).clamp(0.0, 1.0) * 0.14;
-                r = (r + top_glow).min(1.0);
-                g = (g + top_glow).min(1.0);
-                b = (b + top_glow).min(1.0);
-
-                // 左側 2x2 圓角小工具方塊 + 右側兩條堆疊小工具膠囊（極簡 Apple Bento 幾何）
-                let dist_left = sdf_rounded_box(fx, fy, 11.2, 16.0, 4.3, 7.6, 2.2);
-                let dist_upper = sdf_rounded_box(fx, fy, 21.2, 11.8, 4.1, 3.3, 1.8);
-                let dist_lower = sdf_rounded_box(fx, fy, 21.2, 20.2, 4.1, 3.3, 1.8);
-
-                let cov_left = (0.5 - dist_left).clamp(0.0, 1.0) * 0.95;
-                let cov_upper = (0.5 - dist_upper).clamp(0.0, 1.0) * 0.78;
-                let cov_lower = (0.5 - dist_lower).clamp(0.0, 1.0) * 0.92;
-                let tile_alpha = cov_left.max(cov_upper).max(cov_lower);
-
-                r = r * (1.0 - tile_alpha) + tile_alpha;
-                g = g * (1.0 - tile_alpha) + tile_alpha;
-                b = b * (1.0 - tile_alpha) + tile_alpha;
-
-                let idx = ((y * DIM + x) * 4) as usize;
-                pixels[idx] = (b * 255.0).round() as u8;
-                pixels[idx + 1] = (g * 255.0).round() as u8;
-                pixels[idx + 2] = (r * 255.0).round() as u8;
-                pixels[idx + 3] = (bg_cov * 255.0).round() as u8;
-            }
-        }
+        // 與內嵌於主程式的 deskkit.ico 共用同一份幾何（見 `app_icon`）
+        let art = crate::app_icon::render_app_icon_bgra(DIM as u32);
+        pixels.copy_from_slice(&art);
 
         let mask_bmp = CreateBitmap(DIM, DIM, 1, 1, None);
         let icon_info = ICONINFO {
@@ -468,7 +576,18 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
         let _ = AppendMenuW(
             menu,
             MF_STRING
-                | if state.theme == ThemeMode::Dark {
+                | if state.theme_auto {
+                    MF_CHECKED
+                } else {
+                    MF_UNCHECKED
+                },
+            CMD_THEME_AUTO,
+            w!("主題：自動（跟隨系統）"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING
+                | if !state.theme_auto && state.theme == ThemeMode::Dark {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
@@ -479,7 +598,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
         let _ = AppendMenuW(
             menu,
             MF_STRING
-                | if state.theme == ThemeMode::Light {
+                | if !state.theme_auto && state.theme == ThemeMode::Light {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
@@ -490,7 +609,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
         let _ = AppendMenuW(
             menu,
             MF_STRING
-                | if state.theme == ThemeMode::Tinted {
+                | if !state.theme_auto && state.theme == ThemeMode::Tinted {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
@@ -501,7 +620,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
         let _ = AppendMenuW(
             menu,
             MF_STRING
-                | if state.theme == ThemeMode::HighContrast {
+                | if !state.theme_auto && state.theme == ThemeMode::HighContrast {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
@@ -532,6 +651,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
             CMD_TOGGLE_PEEK => Some(TrayCommand::TogglePeek),
             CMD_TOGGLE_HIDE => Some(TrayCommand::ToggleHideAll),
             CMD_TOGGLE_LOCK => Some(TrayCommand::ToggleLockLayout),
+            CMD_THEME_AUTO => Some(TrayCommand::SetThemeAuto),
             CMD_THEME_DARK => Some(TrayCommand::SetTheme(ThemeMode::Dark)),
             CMD_THEME_LIGHT => Some(TrayCommand::SetTheme(ThemeMode::Light)),
             CMD_THEME_TINTED => Some(TrayCommand::SetTheme(ThemeMode::Tinted)),
@@ -543,6 +663,27 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
         if let Some(c) = cmd {
             state.queue.borrow_mut().push_back(c);
         }
+    }
+}
+
+/// 若本行程已開啟管理中心視窗，把它帶到前景並回傳 `true`。
+fn bring_own_manager_to_front() -> bool {
+    let class = HSTRING::from(MANAGER_WINDOW_CLASS_NAME);
+    // SAFETY: `class` 存活至呼叫返回；只對屬於本行程的視窗呼叫 `SetForegroundWindow`。
+    unsafe {
+        let Ok(hwnd) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) else {
+            return false;
+        };
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
+        if pid != GetCurrentProcessId() {
+            return false;
+        }
+        let _ = SetForegroundWindow(hwnd);
+        true
     }
 }
 
@@ -565,6 +706,17 @@ unsafe extern "system" fn tray_wnd_proc(
         let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TrayState;
         if !state_ptr.is_null() {
             let state = &*state_ptr;
+            if let Some(signal) = classify_exit_message(msg, wparam.0, state.quit_msg) {
+                let (command, result) = exit_signal_response(signal);
+                if let Some(command) = command {
+                    state.queue.borrow_mut().push_back(command);
+                }
+                if exit_signal_cancels_menus(signal) {
+                    // 沒有開著的選單時 EndMenu 什麼都不做（回傳錯誤，忽略即可）
+                    let _ = EndMenu();
+                }
+                return LRESULT(result);
+            }
             if msg == WM_HOTKEY {
                 if wparam.0 == usize::try_from(HOTKEY_TOGGLE_HIDE_ID).unwrap_or(0) {
                     state
@@ -575,6 +727,13 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 if wparam.0 == usize::try_from(HOTKEY_TOGGLE_PEEK_ID).unwrap_or(0) {
                     state.queue.borrow_mut().push_back(TrayCommand::TogglePeek);
+                    return LRESULT(0);
+                }
+                if wparam.0 == usize::try_from(HOTKEY_OPEN_MANAGER_ID).unwrap_or(0) {
+                    // 管理中心已開啟：帶到前景即可
+                    if !bring_own_manager_to_front() {
+                        state.queue.borrow_mut().push_back(TrayCommand::OpenManager);
+                    }
                     return LRESULT(0);
                 }
             }
@@ -656,8 +815,15 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 return LRESULT(1);
             }
+            if state.activate_msg != 0 && msg == state.activate_msg {
+                // 管理中心已開啟：帶到前景即可（再排入開啟指令會在使用者關閉後又彈出來）
+                if !bring_own_manager_to_front() {
+                    state.queue.borrow_mut().push_back(TrayCommand::OpenManager);
+                }
+                return LRESULT(0);
+            }
             if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
-                let _ = add_tray_icon(hwnd, state.custom_icon);
+                state.icon_added.set(add_tray_icon(hwnd, state.custom_icon));
                 state
                     .queue
                     .borrow_mut()
@@ -667,5 +833,70 @@ unsafe extern "system" fn tray_wnd_proc(
         }
 
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_class_constant_matches_registered_class_name() {
+        // SAFETY: w! 產生指向靜態、以 NUL 結尾 UTF-16 字串的指標。
+        let registered = unsafe { TRAY_WINDOW_CLASS.to_string() }.expect("utf16");
+        assert_eq!(registered, TRAY_WINDOW_CLASS_NAME);
+    }
+
+    #[test]
+    fn exit_messages_save_first_and_quit_only_when_the_session_really_ends() {
+        use windows::Win32::UI::WindowsAndMessaging::{WM_ENDSESSION, WM_QUERYENDSESSION};
+        assert_eq!(WM_QUERYENDSESSION, WM_QUERYENDSESSION_ID);
+        assert_eq!(WM_ENDSESSION, WM_ENDSESSION_ID);
+        let quit = 0xC123;
+        // 登出／關機詢問：寫入資料、同意結束（回傳 TRUE），但先不結束
+        let query = classify_exit_message(WM_QUERYENDSESSION, 0, quit);
+        assert_eq!(query, Some(ExitSignal::SessionEnding));
+        assert_eq!(
+            exit_signal_response(ExitSignal::SessionEnding),
+            (Some(TrayCommand::SessionEnding), 1)
+        );
+        // 確定結束：排入「結束」
+        assert_eq!(
+            classify_exit_message(WM_ENDSESSION, 1, quit),
+            Some(ExitSignal::SessionEnded)
+        );
+        assert_eq!(
+            exit_signal_response(ExitSignal::SessionEnded),
+            (Some(TrayCommand::Quit), 0)
+        );
+        // 取消登出：繼續執行
+        assert_eq!(
+            classify_exit_message(WM_ENDSESSION, 0, quit),
+            Some(ExitSignal::SessionEndCanceled)
+        );
+        assert_eq!(
+            exit_signal_response(ExitSignal::SessionEndCanceled),
+            (None, 0)
+        );
+        // --quit 的註冊訊息
+        assert_eq!(
+            classify_exit_message(quit, 0, quit),
+            Some(ExitSignal::QuitRequested)
+        );
+        assert_eq!(
+            exit_signal_response(ExitSignal::QuitRequested),
+            (Some(TrayCommand::Quit), 0)
+        );
+        // 註冊失敗（0）時不把一般訊息誤判成結束
+        assert_eq!(classify_exit_message(0, 0, 0), None);
+        assert_eq!(classify_exit_message(WM_HOTKEY, 0, quit), None);
+    }
+
+    #[test]
+    fn exit_signals_close_open_menus_except_when_logoff_is_canceled() {
+        assert!(exit_signal_cancels_menus(ExitSignal::QuitRequested));
+        assert!(exit_signal_cancels_menus(ExitSignal::SessionEnding));
+        assert!(exit_signal_cancels_menus(ExitSignal::SessionEnded));
+        assert!(!exit_signal_cancels_menus(ExitSignal::SessionEndCanceled));
     }
 }

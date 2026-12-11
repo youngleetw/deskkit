@@ -39,7 +39,11 @@ jobs:
         shell: pwsh
         run: |
           cargo build --release --no-default-features -p deskkit-app
-          ./target/release/deskkit-app.exe --dry-run --packages-dir ./target/packages
+          # deskkit-app.exe 是 Windows（GUI）子系統：接上管線 PowerShell 才會等它結束並取得結束代碼
+          ./target/release/deskkit-app.exe --dry-run --packages-dir ./target/packages | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "deskkit-app --dry-run 失敗（結束代碼 $LASTEXITCODE）" }
+          # release 建置必須內嵌圖示、版本資訊與應用程式資訊清單（build.rs 找不到 rc.exe 時 release 建置直接失敗）
+          if ((Get-Item ./target/release/deskkit-app.exe).VersionInfo.FileDescription -ne "DeskKit") { throw "deskkit-app.exe 沒有內嵌版本資訊" }
 
   supply-chain:
     name: Cargo Deny (Licenses & Security Advisories)
