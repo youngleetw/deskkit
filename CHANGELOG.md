@@ -49,6 +49,16 @@
 
 ### 新增
 
+- 管理中心可完全用鍵盤操作（R-23）：`Tab`／`Shift+Tab` 依畫面順序移動，方向鍵在側邊欄與分段選項內移動，
+  `Space`／`Enter` 啟動開關、按鈕、分段選項與側邊欄分頁，`Home`／`End`、`PageUp`／`PageDown` 捲動；只在使用鍵盤時
+  顯示 macOS 風格的強調色焦點框（高對比使用系統色、寬 2–3 DIP），焦點會自動捲入可視範圍。安裝同意面板會把焦點
+  限制在面板內、預設停在「取消」，關閉後焦點回到原本的按鈕；停用的控制項會被跳過。
+- 管理中心提供 UI Automation 節點樹：側邊欄（Tab／TabItem + SelectionItem）、開關（Toggle）、按鈕（Invoke）、
+  分段選項（RadioButton + SelectionItem，群組有 Selection）、已安裝清單、可捲動區域（Scroll）與同意面板（IsDialog）；
+  焦點、開關與選取狀態、頁面內容切換與操作結果訊息（LiveRegion）都會發出事件。
+- 桌面小工具卡片上的每個按鈕都成為 UI Automation 的 Button（Invoke 與滑鼠點擊走同一條路徑）；卡片仍不接受鍵盤焦點。
+  只有圖示的按鈕在沒有文字時，以常見圖示的通用名稱朗讀（例如 `refresh` →「重新整理」）。
+- 全域快捷鍵 `Ctrl+Alt+W` 開啟管理中心（已開啟時帶到最前面）。
 - Manifest 新增 `widget.wit_version`（小工具編譯時使用的 `deskkit:widget` 介面版本）。安裝與載入時會檢查
   `min_host_version` 與 `wit_version`，不相容的套件會以清楚的訊息拒絕。
 - `wgt install` / `upgrade` 新增 `--packages-root`、`--trust-store`、`--yes`；`wgt pack` 新增 `--trust-manifest`；
@@ -143,6 +153,8 @@
 
 ### 變更
 
+- 管理中心按 `Enter` 不再關閉視窗，改為啟動目前焦點所在的控制項（`Esc` 仍關閉）。
+- 小工具卡片的螢幕閱讀器摘要不再包含按鈕文字（按鈕改為卡片底下獨立的元素）。
 - 管理中心安裝套件時，預編譯（開發版的 JIT 編譯或正式版的 `wgt.exe`）改在背景執行，管理中心顯示「處理中…」，
   完成後才重新整理清單並啟用新的小工具；關閉管理中心也會在背景完成並套用。
 - `install.ps1 -Autostart` 改寫入 Run 值（與管理中心的開關相同），舊版「啟動」資料夾的 `DeskKit.lnk` 會轉換並刪除；
@@ -163,6 +175,8 @@
 
 ### 不相容變更
 
+- `deskkit_desktop::uia::handle_wm_getobject` 與 `WidgetUiaProvider` 改為以共用快照（`WidgetA11yRef`）建立；
+  新增 `AccessibleButton`、`accessible_button_name` 與 `WidgetWindow::set_accessible_buttons`。
 - 以前用 `wgt install` 或管理中心安裝的第三方套件沒有本機信任紀錄，升級後會被拒絕載入；
   請用含 `widget.wasm` 的套件資料夾重新安裝一次。只含 `widget.cwasm` 的套件不再能安裝。
 - 只宣告 `open_uri = true` 就呼叫 `deskkit-action://` 的第三方小工具會失去這些動作，需改宣告對應的 `host_actions`。

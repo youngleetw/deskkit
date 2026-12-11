@@ -45,15 +45,15 @@ use deskkit_common::{
 };
 use deskkit_connect::LiveUpdate;
 use deskkit_desktop::{
-    AutostartState, BackdropMode, DesktopError, DesktopShellHandles, DropPreviewWindow, GridConfig,
-    HealthStatus, InstanceClaim, MonitorDescriptor, MonitorId, PersistedLayout,
-    ProcessHealthLimits, ProcessMetricsSnapshot, RectI32, RegistryValueLocation,
+    AccessibleButton, AutostartState, BackdropMode, DesktopError, DesktopShellHandles,
+    DropPreviewWindow, GridConfig, HealthStatus, InstanceClaim, MonitorDescriptor, MonitorId,
+    PersistedLayout, ProcessHealthLimits, ProcessMetricsSnapshot, RectI32, RegistryValueLocation,
     SINGLE_INSTANCE_MUTEX_NAME, StartupApproval, SystemTrayHost, TrayCommand, WidgetMenuCommand,
-    WidgetPlacement, WidgetWindow, WidgetWindowConfig, Win32Hwnd, attach_parent_console,
-    build_accessible_summary, build_widget_menu_entries, claim_single_instance,
-    compute_topology_fingerprint, default_layout_path, desktop_icon_fingerprint,
-    enable_per_monitor_dpi_v2, enumerate_desktop_icon_rects, enumerate_monitors,
-    evaluate_process_health, find_monitor_for_rect, format_topology_summary,
+    WidgetPlacement, WidgetWindow, WidgetWindowConfig, Win32Hwnd, accessible_button_name,
+    attach_parent_console, build_accessible_summary, build_widget_menu_entries,
+    claim_single_instance, compute_topology_fingerprint, default_layout_path,
+    desktop_icon_fingerprint, enable_per_monitor_dpi_v2, enumerate_desktop_icon_rects,
+    enumerate_monitors, evaluate_process_health, find_monitor_for_rect, format_topology_summary,
     install_crash_diagnostics_hook, is_desktop_foreground, is_monitor_covered_by_fullscreen,
     is_standalone_console, is_system_high_contrast, is_system_light_theme, load_layout,
     locate_desktop_shell, lock_workstation, monitor_id_for_window, notify_running_instance,
@@ -66,13 +66,13 @@ use deskkit_desktop::{
     show_widget_context_menu, wait_for_dwm_vsync, wait_for_instance_exit, wait_for_ui_event,
     write_clipboard_text,
 };
-use deskkit_render::layout::hit_test_action;
+use deskkit_render::layout::{PrimitiveKind, hit_test_action};
 use deskkit_render::{
     ApproxTextMeasurer, AutostartView, DrawPrimitive, FrameDiffCache, HighContrastPalette,
     ManagerActionTrigger, ManagerCenterInput, ManagerConsentView, ManagerHostCallbacks,
-    ManagerHostEvent, ManagerPreviewOverlay, ManagerTaskStatus, ManagerWidgetEntry,
-    OffscreenRenderer, PaintResourceCache, RenderError, RenderPacket, SharedGpuDevice,
-    WallpaperBlurCache, WidgetAnimator, WidgetSurface, compute_layout_flat,
+    ManagerHostEvent, ManagerPreviewFocus, ManagerPreviewOverlay, ManagerTaskStatus,
+    ManagerWidgetEntry, OffscreenRenderer, PaintResourceCache, RenderError, RenderPacket,
+    SharedGpuDevice, WallpaperBlurCache, WidgetAnimator, WidgetSurface, compute_layout_flat,
     render_manager_preview_png_with, show_manager_center,
 };
 use deskkit_runtime::{
@@ -4218,6 +4218,7 @@ fn render_manager_previews(
     let base = preview_manager_input(registry, configs_dir);
     let mut shots = themed_preview_shots(&base, registry);
     shots.extend(high_contrast_preview_shots(&base, registry));
+    shots.extend(focus_preview_shots(&base, registry));
     for (input, overlay, tab_idx, name) in shots {
         if tab_idx >= 2 + input.widgets.len() {
             continue;
@@ -4407,6 +4408,55 @@ fn high_contrast_preview_shots(
     }
     shots
 }
+/// 鍵盤焦點環的預覽（深色、淺色、高對比黑）：側邊欄列、開關、按鈕、分段控制與同意面板的「取消」。
+fn focus_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -> Vec<PreviewShot> {
+    let mut consent = base.clone();
+    consent.pending_consent = preview_consent_view(registry);
+    let focus = |target| ManagerPreviewOverlay {
+        focus: Some(target),
+        ..ManagerPreviewOverlay::default()
+    };
+    let mut shots = Vec::new();
+    for tag in ["dark", "light", "high_contrast"] {
+        let themed = |input: &ManagerCenterInput| {
+            let mut themed = input.clone();
+            match tag {
+                "dark" => themed.theme = ThemeMode::Dark,
+                "light" => themed.theme = ThemeMode::Light,
+                _ => {
+                    themed.system_high_contrast = true;
+                    themed.high_contrast_palette = Some(HighContrastPalette::high_contrast_black());
+                }
+            }
+            themed
+        };
+        let mut cases = vec![
+            (base, ManagerPreviewFocus::Sidebar(1), 0, "sidebar"),
+            (base, ManagerPreviewFocus::Sidebar(2), 2, "sidebar_selected"),
+            (base, ManagerPreviewFocus::FirstToggle, 0, "toggle"),
+            (base, ManagerPreviewFocus::FirstButton, 1, "button"),
+            (base, ManagerPreviewFocus::Segment(1), 2, "segment"),
+        ];
+        if consent.pending_consent.is_some() {
+            cases.push((
+                &consent,
+                ManagerPreviewFocus::ConsentCancel,
+                1,
+                "consent_cancel",
+            ));
+        }
+        for (input, target, tab, name) in cases {
+            shots.push((
+                themed(input),
+                focus(target),
+                tab,
+                format!("manager_focus_{name}_{tag}"),
+            ));
+        }
+    }
+    shots
+}
+
 /// 進階效能遙測頻道（每核心、處理序排行、磁碟活動、GPU 細項、記憶體細項、溫度區域）。
 const PERFORMANCE_CHANNELS: [TelemetryChannel; 6] = [
     TelemetryChannel::CpuCores,
@@ -5791,6 +5841,9 @@ fn render_dirty_widgets(
         let prims = w.surface.draw_frame(gpu, resources, &packet, wallpaper)?;
         let draw_us = u64::try_from(draw_started.elapsed().as_micros()).unwrap_or(0);
         draw_us_out.push(draw_us);
+        // 螢幕閱讀器：卡片上每個可點擊的按鈕（與滑鼠命中測試相同的範圍）
+        w.window
+            .set_accessible_buttons(accessible_buttons(&prims, &w.last_nodes));
         w.last_primitives = prims;
         drawn += 1;
     }
@@ -5799,6 +5852,28 @@ fn render_dirty_widgets(
         gpu.commit()?;
     }
     Ok(drawn)
+}
+
+/// 卡片上可點擊的按鈕（繪製順序）與朗讀名稱（`accessible-label` → 按鈕文字 → 動作識別碼）。
+fn accessible_buttons(prims: &[DrawPrimitive], nodes: &[FlatUiNode]) -> Vec<AccessibleButton> {
+    prims
+        .iter()
+        .filter_map(|p| match &p.kind {
+            PrimitiveKind::Button {
+                action_id,
+                label,
+                icon,
+            } => Some(AccessibleButton {
+                action_id: action_id.clone(),
+                name: accessible_button_name(action_id, label, icon.as_deref(), nodes),
+                x: p.x,
+                y: p.y,
+                width: p.width,
+                height: p.height,
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 fn current_unix_ms() -> u64 {

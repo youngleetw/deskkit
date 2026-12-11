@@ -5,6 +5,8 @@
 pub mod animator;
 mod composition_host;
 pub mod device;
+/// 鍵盤焦點模型（純邏輯）。
+pub(crate) mod focus;
 pub mod icons;
 pub mod icons_actions;
 pub mod icons_weather;
@@ -29,8 +31,8 @@ pub use layout::{
 pub use manager_center::{
     AutostartView, HighContrastPalette, MANAGER_WINDOW_CLASS_NAME, ManagerActionTrigger,
     ManagerCenterInput, ManagerCenterResult, ManagerConsentView, ManagerHostCallbacks,
-    ManagerHostEvent, ManagerPreviewOverlay, ManagerTaskStatus, ManagerWidgetEntry,
-    ManagerWidgetUpdate, UNDO_REMOVAL_WINDOW, render_manager_preview_png,
+    ManagerHostEvent, ManagerPreviewFocus, ManagerPreviewOverlay, ManagerTaskStatus,
+    ManagerWidgetEntry, ManagerWidgetUpdate, UNDO_REMOVAL_WINDOW, render_manager_preview_png,
     render_manager_preview_png_with, show_manager_center,
 };
 pub use painter::{OffscreenRenderer, PaintResourceCache, WidgetSurface};

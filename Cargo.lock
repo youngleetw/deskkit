@@ -414,6 +414,7 @@ dependencies = [
  "taffy",
  "thiserror",
  "windows",
+ "windows-core",
  "windows-numerics",
 ]
 

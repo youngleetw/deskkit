@@ -1,0 +1,295 @@
+//! 管理中心的鍵盤操作：Tab／Shift+Tab、方向鍵、Space／Enter、Esc、Home／End、PageUp／PageDown。
+//!
+//! 焦點的計算全部交給純邏輯的 [`crate::focus`]；這裡只把按鍵對應到動作、啟動控制項並把焦點捲入可視範圍。
+//! 同一套動作也供 UI Automation 的要求（Invoke／Toggle／Select／SetFocus／Scroll）使用。
+
+#![forbid(unsafe_code)]
+
+use std::time::Instant;
+
+use windows::Win32::Foundation::HWND;
+
+use super::a11y::{
+    A11yItem, Region, Role, SCROLL_MARGIN_DIP, focus_items, region_viewport, scroll_delta_into_view,
+};
+use super::{
+    HitId, MANAGER_HEIGHT_DIP, SIDEBAR_LIST_BOTTOM_INSET, SIDEBAR_LIST_TOP, WindowRuntime,
+    compute_max_content_scroll, compute_max_sidebar_scroll,
+};
+use crate::focus::{TabDirection, group_edge, next_tab_stop, step_in_group};
+
+/// 與鍵盤操作有關的按鍵（由視窗程序把虛擬鍵碼轉換而來）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavKey {
+    /// Tab（`shift` = Shift+Tab）
+    Tab {
+        /// 是否按住 Shift
+        shift: bool,
+    },
+    /// ←／↑
+    Previous,
+    /// →／↓
+    Next,
+    /// ↑（同意面板內捲動權限清單用）
+    Up,
+    /// ↓
+    Down,
+    /// Home
+    Home,
+    /// End
+    End,
+    /// `PageUp`
+    PageUp,
+    /// `PageDown`
+    PageDown,
+    /// Space（按住不放的自動重複不再觸發）
+    Space,
+    /// Enter
+    Enter,
+    /// Esc
+    Escape,
+}
+
+/// 捲動要求。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ScrollRequest {
+    /// 相對捲動（DIP，正值往下）
+    By(f32),
+    /// 捲到指定百分比（0～100）
+    ToPercent(f32),
+}
+
+/// 可捲動的區域。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollTarget {
+    /// 右側內容
+    Content,
+    /// 側邊欄小工具清單
+    Sidebar,
+    /// 同意面板的權限清單
+    Consent,
+}
+
+impl WindowRuntime<'_, '_> {
+    /// 處理一個按鍵；有處理時回傳 `true`。
+    pub(super) fn handle_nav_key(&mut self, hwnd: HWND, key: NavKey, repeat: bool) -> bool {
+        let consent_open = self.ui.consent.is_some();
+        match key {
+            NavKey::Escape => {
+                if consent_open {
+                    self.close_consent(false);
+                    self.after_input(hwnd);
+                } else {
+                    self.request_close(hwnd, false);
+                }
+                true
+            }
+            NavKey::Tab { shift } => {
+                let direction = if shift {
+                    TabDirection::Backward
+                } else {
+                    TabDirection::Forward
+                };
+                let items = focus_items(&self.ui.a11y_items);
+                let next = next_tab_stop(&items, self.ui.focus.current.as_ref(), direction);
+                self.move_focus(hwnd, next);
+                true
+            }
+            NavKey::Previous | NavKey::Next | NavKey::Up | NavKey::Down => {
+                let (delta, step_dip) = if matches!(key, NavKey::Previous | NavKey::Up) {
+                    (-1, -40.0)
+                } else {
+                    (1, 40.0)
+                };
+                let items = focus_items(&self.ui.a11y_items);
+                let stepped = self
+                    .ui
+                    .focus
+                    .current
+                    .as_ref()
+                    .and_then(|k| step_in_group(&items, k, delta));
+                if let Some(next) = stepped {
+                    self.move_focus(hwnd, Some(next));
+                } else if consent_open && matches!(key, NavKey::Up | NavKey::Down) {
+                    self.scroll(hwnd, ScrollTarget::Consent, ScrollRequest::By(step_dip));
+                }
+                true
+            }
+            NavKey::Home | NavKey::End => {
+                let last = key == NavKey::End;
+                let items = focus_items(&self.ui.a11y_items);
+                let edge = self
+                    .ui
+                    .focus
+                    .current
+                    .as_ref()
+                    .and_then(|k| group_edge(&items, k, last));
+                if let Some(edge) = edge {
+                    self.move_focus(hwnd, Some(edge));
+                } else {
+                    let target = self.page_scroll_target();
+                    let percent = if last { 100.0 } else { 0.0 };
+                    self.scroll(hwnd, target, ScrollRequest::ToPercent(percent));
+                }
+                true
+            }
+            NavKey::PageUp | NavKey::PageDown => {
+                let sign = if key == NavKey::PageUp { -1.0 } else { 1.0 };
+                let target = self.page_scroll_target();
+                let page = match target {
+                    ScrollTarget::Consent => self.ui.consent_list_view.max(40.0) - 20.0,
+                    ScrollTarget::Sidebar => {
+                        MANAGER_HEIGHT_DIP - SIDEBAR_LIST_BOTTOM_INSET - SIDEBAR_LIST_TOP - 40.0
+                    }
+                    ScrollTarget::Content => MANAGER_HEIGHT_DIP - 80.0,
+                };
+                self.scroll(hwnd, target, ScrollRequest::By(sign * page));
+                true
+            }
+            NavKey::Space | NavKey::Enter => {
+                if repeat && key == NavKey::Space {
+                    return true;
+                }
+                let Some(current) = self.ui.focus.current.clone() else {
+                    return false;
+                };
+                self.ui.focus.visible = true;
+                self.activate(hwnd, &current);
+                true
+            }
+        }
+    }
+
+    /// PageUp／PageDown 與 Home／End 捲動的區域：同意面板開啟時是權限清單；焦點在側邊欄清單時是側邊欄；否則是內容。
+    fn page_scroll_target(&self) -> ScrollTarget {
+        if self.ui.consent.is_some() {
+            return ScrollTarget::Consent;
+        }
+        let in_sidebar = self
+            .focused_item()
+            .is_some_and(|i| matches!(i.region, Region::SidebarList | Region::Sidebar));
+        if in_sidebar {
+            ScrollTarget::Sidebar
+        } else {
+            ScrollTarget::Content
+        }
+    }
+
+    fn focused_item(&self) -> Option<&A11yItem> {
+        let key = self.ui.focus.current.as_deref()?;
+        self.ui.a11y_items.iter().find(|i| i.key == key)
+    }
+
+    /// 以鍵盤（或輔助技術）把焦點移到 `key`：顯示焦點環、捲入可視範圍並重繪。
+    pub(super) fn move_focus(&mut self, hwnd: HWND, key: Option<String>) {
+        if key.is_none() {
+            return;
+        }
+        self.ui.focus.set(key);
+        self.ui.focus.visible = true;
+        self.scroll_focus_into_view();
+        self.after_input(hwnd);
+    }
+
+    /// 把目前焦點項目捲入可視範圍（上下各留一點距離）。
+    fn scroll_focus_into_view(&mut self) {
+        let Some(item) = self.focused_item() else {
+            return;
+        };
+        let (rect, region) = (item.rect, item.region);
+        let delta = scroll_delta_into_view(rect, region_viewport(region), SCROLL_MARGIN_DIP);
+        if delta.abs() < 0.5 {
+            return;
+        }
+        match region {
+            Region::Content => {
+                let max = compute_max_content_scroll(&self.ui);
+                let next = (self.ui.content_scroll.current + delta).clamp(0.0, max);
+                self.ui.content_scroll.set(next);
+            }
+            Region::SidebarList => {
+                let max = compute_max_sidebar_scroll(self.ui.widgets.len());
+                let next = (self.ui.sidebar_scroll.current + delta).clamp(0.0, max);
+                self.ui.sidebar_scroll.set(next);
+            }
+            Region::Chrome | Region::Sidebar | Region::Dialog => return,
+        }
+        self.ui.animating = true;
+    }
+
+    /// 捲動指定區域。
+    pub(super) fn scroll(&mut self, hwnd: HWND, target: ScrollTarget, request: ScrollRequest) {
+        match target {
+            ScrollTarget::Consent => {
+                let max = self.ui.consent_scroll_max;
+                let next = match request {
+                    ScrollRequest::By(d) => self.ui.consent_scroll + d,
+                    ScrollRequest::ToPercent(p) => max * p / 100.0,
+                };
+                self.ui.consent_scroll = next.clamp(0.0, max);
+            }
+            ScrollTarget::Content | ScrollTarget::Sidebar => {
+                let (spring, max) = if target == ScrollTarget::Content {
+                    let max = compute_max_content_scroll(&self.ui);
+                    (&mut self.ui.content_scroll, max)
+                } else {
+                    let max = compute_max_sidebar_scroll(self.ui.widgets.len());
+                    (&mut self.ui.sidebar_scroll, max)
+                };
+                let next = match request {
+                    ScrollRequest::By(d) => spring.target + d,
+                    ScrollRequest::ToPercent(p) => max * p / 100.0,
+                };
+                spring.set(next.clamp(0.0, max));
+                self.ui.animating = true;
+            }
+        }
+        self.after_input(hwnd);
+    }
+
+    /// 啟動 `key` 對應的控制項（與滑鼠點擊同一條路徑）：開關切換、按鈕觸發、分段選取、側邊欄切頁。
+    /// 停用或已不存在的項目不做任何事。
+    pub(super) fn activate(&mut self, hwnd: HWND, key: &str) {
+        let Some(item) = self.ui.a11y_items.iter().find(|i| i.key == key) else {
+            return;
+        };
+        if !item.enabled {
+            return;
+        }
+        let Some(hit) = item.hit.clone() else {
+            return;
+        };
+        let role = item.role;
+        if let (Role::ListItem, HitId::NavTab(tab)) = (role, &hit) {
+            // 「已安裝」清單的列：進入該小工具的設定頁後，焦點移到側邊欄對應的分頁（內容已換頁）
+            let tab = *tab;
+            self.handle_click(hwnd, hit);
+            self.ui.focus.set(Some(format!("nav:{tab}")));
+            self.scroll_focus_into_view();
+            self.after_input(hwnd);
+            return;
+        }
+        self.handle_click(hwnd, hit);
+    }
+
+    /// 輸入處理後重新同步焦點清單並重繪。
+    pub(super) fn after_input(&mut self, hwnd: HWND) {
+        self.ui.last_frame = Instant::now();
+        self.redraw(hwnd);
+    }
+
+    /// 滑鼠按下：隱藏焦點環，焦點移到按下的控制項（之後按 Tab 從這裡繼續）。
+    pub(super) fn focus_from_pointer(&mut self, x: f32, y: f32) {
+        self.ui.focus.visible = false;
+        let hit = self
+            .ui
+            .a11y_items
+            .iter()
+            .rev()
+            .find(|i| i.focusable && i.enabled && i.bounds.contains(x, y))
+            .map(|i| i.key.clone());
+        if hit.is_some() {
+            self.ui.focus.set(hit);
+        }
+    }
+}

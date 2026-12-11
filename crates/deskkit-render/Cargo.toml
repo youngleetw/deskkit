@@ -15,4 +15,5 @@ deskkit-common.workspace = true
 taffy.workspace = true
 thiserror.workspace = true
 windows.workspace = true
+windows-core.workspace = true
 windows-numerics.workspace = true
