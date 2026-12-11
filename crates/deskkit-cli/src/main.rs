@@ -4,11 +4,14 @@
 //! - `wgt new <dir> <widget-id> <display-name> [--sdk <DeskKit 原始碼目錄>]`：建立可獨立建置的小工具專案
 //! - `wgt build [專案目錄] [--install] [--force]`：編譯、AOT 預編譯並打包成 `dist/<widget-id>`，可順便安裝
 //! - `wgt verify <manifest.toml>`：驗證 Manifest 語法、權限、獨立設定 Schema 與宿主版本相容性
-//! - `wgt pack <widget.wasm> <output.cwasm> [--trust-id <widget-id>]`：AOT 預編譯為單一 `.cwasm`
+//! - `wgt pack <widget.wasm> <output.cwasm> [--trust-manifest <manifest.toml>]`：AOT 預編譯為單一 `.cwasm`
+//!   （信任紀錄綁定 `.cwasm` 與 Manifest 兩者的 SHA-256）
 //! - `wgt pack-pkg <widget.wasm> <manifest.toml> <out-pkg-dir>`：打包套件目錄（`widget.wasm` 供散佈，
 //!   另附本機預編譯的 `widget.cwasm` 並記入本機信任紀錄）
-//! - `wgt install <pkg-dir> [--force]` / `wgt upgrade <pkg-dir> [--force]`：從 `widget.wasm` 在本機預編譯後
-//!   原子化安裝或升級（來源資料夾的 `.cwasm` 一律不使用）
+//! - `wgt install <pkg-dir> [--force] [--yes]` / `wgt upgrade <pkg-dir> [--force] [--yes]`：從 `widget.wasm`
+//!   在本機預編譯後原子化安裝或升級（來源資料夾的 `.cwasm` 一律不使用）。顯示權限說明後，互動式終端機
+//!   必須輸入 `y` 才會安裝；非互動環境需 `--yes`，或同時提供兩個 `--expect-*-sha256`（管理中心的呼叫方式），
+//!   否則拒絕且不寫入任何檔案
 //! - `wgt uninstall <widget-id>`：移除使用者獨立安裝之套件
 //! - `wgt list`：列出本機已探索之全部小工具套件與版本
 //!
@@ -23,6 +26,7 @@
 
 use std::env;
 use std::fs;
+use std::io::{self, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -74,14 +78,24 @@ fn main() -> Result<()> {
         }
         Some("pack") => {
             let (Some(input_str), Some(output_str)) = (args.get(2), args.get(3)) else {
-                bail!("用法: wgt pack <widget.wasm> <output.cwasm> [--trust-id <widget-id>]");
+                bail!(
+                    "用法: wgt pack <widget.wasm> <output.cwasm> [--trust-manifest <manifest.toml>]"
+                );
             };
+            if flag_value(&args, "--trust-id").is_some() {
+                bail!(
+                    "--trust-id 已移除：信任紀錄現在同時綁定 manifest.toml，請改用 --trust-manifest <manifest.toml>"
+                );
+            }
             let sha256 = pack_aot_component(Path::new(input_str), Path::new(output_str))?;
-            if let Some(id) = flag_value(&args, "--trust-id") {
+            if let Some(manifest_str) = flag_value(&args, "--trust-manifest") {
+                let (manifest, manifest_sha256) =
+                    read_manifest_with_digest(Path::new(manifest_str))?;
+                let id = &manifest.widget.id;
                 let trust = trust_store_path(&args);
-                record_local_trust(&trust, id, &sha256)
+                record_local_trust(&trust, id, &sha256, &manifest_sha256)
                     .with_context(|| format!("無法寫入本機信任紀錄: {}", trust.display()))?;
-                println!("[OK] 已將 {id} 的此份 .cwasm 記入本機信任紀錄");
+                println!("[OK] 已將 {id} 的此份 .cwasm（連同 {manifest_str}）記入本機信任紀錄");
             } else {
                 println!(
                     "  注意：此 .cwasm 未記入信任紀錄，DeskKit 不會載入它；要安裝請用 wgt pack-pkg / wgt install"
@@ -104,7 +118,7 @@ fn main() -> Result<()> {
         Some("install" | "upgrade") => {
             let Some(pkg_str) = args.get(2) else {
                 bail!(
-                    "用法: wgt install <pkg-dir> [--force] [--packages-root <目錄>] [--trust-store <檔案>] [--expect-manifest-sha256 <雜湊>] [--expect-wasm-sha256 <雜湊>]"
+                    "用法: wgt install <pkg-dir> [--force] [--yes] [--packages-root <目錄>] [--trust-store <檔案>] [--expect-manifest-sha256 <雜湊>] [--expect-wasm-sha256 <雜湊>]"
                 );
             };
             install_or_upgrade_cli(Path::new(pkg_str), &args)?;
@@ -142,10 +156,10 @@ fn print_usage() {
     println!("  wgt pack <widget.wasm> <output.cwasm>             AOT 預編譯為單一 .cwasm");
     println!("  wgt pack-pkg <wasm> <manifest.toml> <pkg-dir>     打包可散佈套件（widget.wasm）");
     println!(
-        "  wgt install <pkg-dir> [--force]                   在本機預編譯並安裝或升級小工具套件"
+        "  wgt install <pkg-dir> [--force] [--yes]           在本機預編譯並安裝或升級小工具套件（需輸入 y 同意）"
     );
     println!(
-        "  wgt upgrade <pkg-dir> [--force]                   獨立升級已安裝套件（驗證 SemVer）"
+        "  wgt upgrade <pkg-dir> [--force] [--yes]           獨立升級已安裝套件（驗證 SemVer）"
     );
     println!("  wgt uninstall <widget-id>                         移除使用者獨立安裝套件");
     println!("  wgt list                                          列出全部已發現之小工具套件");
@@ -154,6 +168,9 @@ fn print_usage() {
     );
     println!(
         "  install 安全選項: --expect-manifest-sha256 <雜湊> --expect-wasm-sha256 <雜湊>（內容與審閱時不同即拒絕）"
+    );
+    println!(
+        "  install 同意: 互動式終端機需輸入 y；非互動環境需 --yes 或同時提供上述兩個雜湊，否則不安裝"
     );
     println!("  注意: com.deskkit. 為官方保留的 ID 前綴，第三方套件不得使用");
 }
@@ -167,6 +184,52 @@ fn expected_digests_from_args(args: &[String]) -> ExpectedSourceDigests {
 }
 
 fn install_or_upgrade_cli(pkg_dir: &Path, args: &[String]) -> Result<()> {
+    install_or_upgrade_cli_with(pkg_dir, args, io::stdin().is_terminal(), &mut || {
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer).map(|_| answer)
+    })
+}
+
+/// 安裝前的使用者同意：
+/// - `--yes`：使用者已在別處同意（腳本）；
+/// - 同時提供 `--expect-manifest-sha256` 與 `--expect-wasm-sha256`：呼叫端（DeskKit 管理中心）已讓使用者
+///   審閱並同意這兩個檔案的內容，安裝時再比對；
+/// - 互動式終端機：顯示權限說明後必須輸入 `y`；
+/// - 其他（非互動且未提供上述任何一種）：拒絕，且不寫入任何檔案。
+fn confirm_install_consent(
+    args: &[String],
+    interactive: bool,
+    read_answer: &mut dyn FnMut() -> io::Result<String>,
+) -> Result<()> {
+    let has_flag = |name: &str| args.iter().any(|a| a == name);
+    if has_flag("--yes") {
+        return Ok(());
+    }
+    let expected = expected_digests_from_args(args);
+    if expected.manifest_sha256.is_some() && expected.wasm_sha256.is_some() {
+        return Ok(());
+    }
+    if !interactive {
+        bail!(
+            "非互動模式安裝需要明確同意：請加上 --yes，或同時提供 --expect-manifest-sha256 與 --expect-wasm-sha256（未寫入任何檔案）"
+        );
+    }
+    print!("確定要安裝並授予上述權限嗎？輸入 y 確認，其他任何輸入取消：");
+    let _ = io::stdout().flush();
+    let answer = read_answer().context("無法讀取確認輸入")?;
+    if matches!(answer.trim(), "y" | "Y" | "yes" | "YES" | "Yes") {
+        Ok(())
+    } else {
+        bail!("已取消安裝（未寫入任何檔案）");
+    }
+}
+
+fn install_or_upgrade_cli_with(
+    pkg_dir: &Path,
+    args: &[String],
+    interactive: bool,
+    read_answer: &mut dyn FnMut() -> io::Result<String>,
+) -> Result<()> {
     let force = args.iter().any(|a| a == "--force");
     let expected = expected_digests_from_args(args);
     let candidate = load_package_source_dir(pkg_dir)
@@ -176,6 +239,7 @@ fn install_or_upgrade_cli(pkg_dir: &Path, args: &[String]) -> Result<()> {
         "[權限審核]\n{}\n",
         format_permission_consent_text(&candidate.manifest)
     );
+    confirm_install_consent(args, interactive, read_answer)?;
     let user_root =
         flag_value(args, "--packages-root").map_or_else(default_user_packages_dir, PathBuf::from);
     let trust = trust_store_path(args);
@@ -243,6 +307,16 @@ fn verify_manifest(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 讀取並驗證 Manifest，回傳解析結果與原始位元組的 SHA-256（信任紀錄綁定用）。
+fn read_manifest_with_digest(path: &Path) -> Result<(WidgetManifest, String)> {
+    let raw = fs::read(path).with_context(|| format!("無法讀取 Manifest: {}", path.display()))?;
+    let text = std::str::from_utf8(&raw)
+        .with_context(|| format!("Manifest 不是 UTF-8: {}", path.display()))?;
+    let manifest = WidgetManifest::from_toml_str(text)
+        .with_context(|| format!("Manifest 驗證失敗: {}", path.display()))?;
+    Ok((manifest, sha256_hex(&raw)))
+}
+
 /// AOT 預編譯單一元件；回傳輸出 `.cwasm` 的 SHA-256。
 fn pack_aot_component(input: &Path, output: &Path) -> Result<String> {
     let started = Instant::now();
@@ -283,20 +357,22 @@ fn pack_widget_package(
     out_dir: &Path,
     trust_store: &Path,
 ) -> Result<()> {
-    let raw_manifest = fs::read_to_string(manifest_path)
-        .with_context(|| format!("無法讀取 Manifest: {}", manifest_path.display()))?;
-    let manifest = WidgetManifest::from_toml_str(&raw_manifest)
-        .with_context(|| format!("Manifest 驗證失敗: {}", manifest_path.display()))?;
+    let (manifest, manifest_sha256) = read_manifest_with_digest(manifest_path)?;
 
     fs::create_dir_all(out_dir)?;
     let out_manifest = out_dir.join(PACKAGE_MANIFEST_FILE);
     let portable_component = out_dir.join(PACKAGE_WASM_FILE);
     let out_cwasm = out_dir.join(PACKAGE_CWASM_FILE);
-    fs::write(&out_manifest, &raw_manifest)?;
+    // 逐位元組複製 Manifest：信任紀錄綁定的是這份檔案的 SHA-256
+    fs::copy(manifest_path, &out_manifest)
+        .with_context(|| format!("無法複製 Manifest: {}", manifest_path.display()))?;
+    if sha256_hex(&fs::read(&out_manifest)?) != manifest_sha256 {
+        bail!("Manifest 在打包期間被修改: {}", manifest_path.display());
+    }
     fs::copy(wasm_path, &portable_component)
         .with_context(|| format!("無法複製 WASM 元件: {}", wasm_path.display()))?;
     let sha256 = pack_aot_component(wasm_path, &out_cwasm)?;
-    record_local_trust(trust_store, &manifest.widget.id, &sha256)
+    record_local_trust(trust_store, &manifest.widget.id, &sha256, &manifest_sha256)
         .with_context(|| format!("無法寫入本機信任紀錄: {}", trust_store.display()))?;
 
     println!(
@@ -772,9 +848,13 @@ mod tests {
             ])
         };
 
+        let mut never_asked = || -> io::Result<String> { Err(io::Error::other("must not prompt")) };
+
         let official = root.join("official");
         write_source_package(&official, "com.deskkit.calendar");
-        let err = install_or_upgrade_cli(&official, &common(&official)).expect_err("reserved");
+        let err =
+            install_or_upgrade_cli_with(&official, &common(&official), false, &mut never_asked)
+                .expect_err("reserved");
         assert!(format!("{err:#}").contains("reserved for official DeskKit widgets"));
 
         // 審閱後 widget.wasm 被替換：指紋不符，拒絕且不寫入任何東西
@@ -782,13 +862,79 @@ mod tests {
         write_source_package(&third, "com.example.tool");
         let mut a = common(&third);
         a.extend(args(&[
+            "--yes",
             "--expect-wasm-sha256",
             &sha256_hex(b"different bytes than reviewed"),
         ]));
-        let err = install_or_upgrade_cli(&third, &a).expect_err("digest mismatch");
+        let err = install_or_upgrade_cli_with(&third, &a, false, &mut never_asked)
+            .expect_err("digest mismatch");
         assert!(format!("{err:#}").contains("changed after it was reviewed"));
         assert!(!packages.join("com.example.tool").exists());
         assert!(!trust.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_cli_requires_explicit_consent() {
+        let root = env::temp_dir().join(format!("wgt-install-consent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let packages = root.join("packages");
+        let trust = root.join("trust.sha256");
+        let pkg = root.join("src");
+        write_source_package(&pkg, "com.example.consent");
+        let base = args(&[
+            "wgt",
+            "install",
+            &pkg.display().to_string(),
+            "--packages-root",
+            &packages.display().to_string(),
+            "--trust-store",
+            &trust.display().to_string(),
+        ]);
+        let nothing_written = || !packages.exists() && !trust.exists();
+
+        // 非互動、沒有 --yes、沒有兩個雜湊：拒絕，且不建立安裝目錄或信任紀錄
+        let mut never_asked = || -> io::Result<String> { Err(io::Error::other("must not prompt")) };
+        let err = install_or_upgrade_cli_with(&pkg, &base, false, &mut never_asked)
+            .expect_err("non-interactive without consent");
+        assert!(format!("{err:#}").contains("--yes"));
+        assert!(nothing_written());
+        // 只有其中一個雜湊也不算同意
+        let mut one_digest = base.clone();
+        one_digest.extend(args(&["--expect-manifest-sha256", &sha256_hex(b"x")]));
+        assert!(install_or_upgrade_cli_with(&pkg, &one_digest, false, &mut never_asked).is_err());
+        assert!(nothing_written());
+
+        // 互動式：輸入 n（或直接 Enter）取消
+        for answer in ["n\n", "\n", "yes please\n"] {
+            let mut reply = || Ok(answer.to_string());
+            let err =
+                install_or_upgrade_cli_with(&pkg, &base, true, &mut reply).expect_err("declined");
+            assert!(format!("{err:#}").contains("已取消"), "{answer:?}");
+            assert!(nothing_written());
+        }
+
+        // 同意的三種方式都會通過同意這一關（之後才進入編譯；假的 widget.wasm 在編譯時失敗，
+        // 所以這裡只確認錯誤不是「需要同意」）
+        let mut reply_y = || Ok("y\r\n".to_string());
+        let mut yes = base.clone();
+        yes.push("--yes".into());
+        let mut digests = base.clone();
+        digests.extend(args(&[
+            "--expect-manifest-sha256",
+            &sha256_hex(&fs::read(pkg.join(PACKAGE_MANIFEST_FILE)).expect("m")),
+            "--expect-wasm-sha256",
+            &sha256_hex(b"reviewed bytes"),
+        ]));
+        for (a, interactive) in [(&base, true), (&yes, false), (&digests, false)] {
+            let err = install_or_upgrade_cli_with(&pkg, a, interactive, &mut reply_y)
+                .expect_err("fake wasm cannot be precompiled");
+            let text = format!("{err:#}");
+            assert!(
+                !text.contains("--yes") && !text.contains("已取消"),
+                "{text}"
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

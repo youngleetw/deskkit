@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use deskkit_common::host_actions::is_safe_external_uri;
 use deskkit_common::trust::{TrustedArtifacts, sha256_hex};
 use deskkit_common::{
     AlignMode, FlatNodeKind, FlatUiNode, HOST_ACTION_SCHEME, JustifyMode, MaskedTelemetryBatch,
@@ -24,7 +25,12 @@ use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiVie
 use crate::isolation::{
     DEFAULT_HTTP_WINDOW_SECS, HttpTrafficQuota, WidgetStorageIsolation, is_blocked_ssrf_host,
 };
+use crate::widget_log::{WidgetLogLevel, WidgetLogLimiter, emit_widget_log};
 use crate::{ExecutionMetrics, RuntimeError, SandboxLimits, WidgetCircuitBreaker};
+
+/// 共用元件快取的鍵：`(widget-id, .cwasm SHA-256)`。以內容雜湊為鍵，同 ID 同版本但內容不同的
+/// `.cwasm`（例如重新安裝同版本的修正建置）不會誤用舊的已載入程式碼。
+type ComponentCacheKey = (String, String);
 
 #[allow(missing_docs, clippy::all, clippy::pedantic)]
 mod wit_host {
@@ -76,6 +82,20 @@ pub enum HostActionRequest {
     OpenUri(String),
 }
 
+/// 排隊中的宿主動作請求，連同它的觸發來源。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedHostAction {
+    /// 請求內容
+    pub request: HostActionRequest,
+    /// 是否在使用者點擊觸發的 `on-action` 呼叫內產生（`on-init`、`on-wakeup`、`on-telemetry`、
+    /// `on-config-changed`、`on-render` 等背景回呼一律為 `false`）。宿主依
+    /// [`deskkit_common::host_actions::HostActionGate`] 決定是否接受。
+    pub user_gesture: bool,
+}
+
+/// 每次回呼最多排隊的宿主動作數。
+const MAX_PENDING_ACTIONS: usize = 8;
+
 /// 單一小工具的隔離宿主狀態（含零權限 WASI、持久化受限 KV、隔離資料夾與 HTTP 流量配額）。
 struct ComponentStoreState {
     manifest: WidgetManifest,
@@ -85,7 +105,21 @@ struct ComponentStoreState {
     storage: WidgetStorageIsolation,
     http_quota: HttpTrafficQuota,
     next_wakeup_ms: Option<u64>,
-    pending_actions: Vec<HostActionRequest>,
+    pending_actions: Vec<QueuedHostAction>,
+    /// 目前是否正在執行使用者點擊觸發的 `on-action`
+    in_user_action: bool,
+    log_limiter: WidgetLogLimiter,
+}
+
+impl ComponentStoreState {
+    fn queue_action(&mut self, request: HostActionRequest) {
+        if self.pending_actions.len() < MAX_PENDING_ACTIONS {
+            self.pending_actions.push(QueuedHostAction {
+                request,
+                user_gesture: self.in_user_action,
+            });
+        }
+    }
 }
 
 impl WasiView for ComponentStoreState {
@@ -152,10 +186,7 @@ impl host_api::Host for ComponentStoreState {
         if !self.manifest.permissions.clipboard_write {
             return Err("clipboard_write permission denied".to_string());
         }
-        if self.pending_actions.len() < 8 {
-            self.pending_actions
-                .push(HostActionRequest::ClipboardWrite(text));
-        }
+        self.queue_action(HostActionRequest::ClipboardWrite(text));
         Ok(())
     }
 
@@ -172,10 +203,10 @@ impl host_api::Host for ComponentStoreState {
             }
         } else if !self.manifest.permissions.open_uri {
             return Err("open_uri permission denied".to_string());
+        } else if !is_safe_external_uri(&uri) {
+            return Err("open_uri only accepts https:// links".to_string());
         }
-        if self.pending_actions.len() < 8 {
-            self.pending_actions.push(HostActionRequest::OpenUri(uri));
-        }
+        self.queue_action(HostActionRequest::OpenUri(uri));
         Ok(())
     }
 
@@ -188,11 +219,21 @@ impl host_api::Host for ComponentStoreState {
     }
 
     fn log_info(&mut self, message: String) {
-        tracing::info!(widget_id = %self.manifest.widget.id, "{message}");
+        emit_widget_log(
+            &mut self.log_limiter,
+            &self.manifest.widget.id,
+            WidgetLogLevel::Info,
+            &message,
+        );
     }
 
     fn log_warn(&mut self, message: String) {
-        tracing::warn!(widget_id = %self.manifest.widget.id, "{message}");
+        emit_widget_log(
+            &mut self.log_limiter,
+            &self.manifest.widget.id,
+            WidgetLogLevel::Warn,
+            &message,
+        );
     }
 }
 
@@ -211,8 +252,8 @@ pub struct WasmComponentHost {
     linker: Linker<ComponentStoreState>,
     limits: SandboxLimits,
     data_root: Option<PathBuf>,
-    component_cache: Mutex<HashMap<String, Component>>,
-    /// 允許反序列化的 `.cwasm`（`(widget-id, SHA-256)`）；預設為空，即拒絕所有 `.cwasm`
+    component_cache: Mutex<HashMap<ComponentCacheKey, Component>>,
+    /// 允許反序列化的 `.cwasm`（`(widget-id, .cwasm SHA-256, manifest SHA-256)`）；預設為空，即拒絕所有 `.cwasm`
     trusted: Mutex<TrustedArtifacts>,
     epoch_stop: Arc<AtomicBool>,
     epoch_thread: Option<JoinHandle<()>>,
@@ -240,36 +281,51 @@ impl ComponentPrecompiler {
     }
 }
 
-/// 在反序列化前以信任集合驗證 `.cwasm` 位元組，通過後才交給 `Component::deserialize`。
+/// 確認 `(widget_id, .cwasm 雜湊, manifest 雜湊)` 存在於信任集合，否則記錄並回傳
+/// [`RuntimeError::UntrustedArtifact`]。
+fn check_trusted(
+    trusted: &TrustedArtifacts,
+    widget_id: &str,
+    cwasm_sha256: &str,
+    manifest_sha256: &str,
+) -> Result<(), RuntimeError> {
+    if trusted.is_trusted(widget_id, cwasm_sha256, manifest_sha256) {
+        return Ok(());
+    }
+    tracing::warn!(
+        widget_id,
+        cwasm_sha256,
+        manifest_sha256,
+        "拒絕載入未通過信任驗證的 widget.cwasm（或 manifest.toml 在安裝後被改動）"
+    );
+    Err(RuntimeError::UntrustedArtifact(format!(
+        "widget.cwasm of '{widget_id}' (SHA-256 {cwasm_sha256}) together with its manifest.toml (SHA-256 {manifest_sha256}) was not compiled and approved on this machine, and is not in the bundled list shipped with deskkit-app.exe; reinstall the package from its widget.wasm (DeskKit manager or `wgt install <package-dir>`)"
+    )))
+}
+
+/// 在反序列化前以信任集合驗證 `.cwasm` 位元組（連同所屬 Manifest 的雜湊），通過後才交給
+/// `Component::deserialize`。回傳元件與 `.cwasm` 的 SHA-256。
 ///
 /// 這是整個宿主唯一反序列化 `.cwasm` 的地方。
 fn deserialize_verified(
     engine: &Engine,
     trusted: &TrustedArtifacts,
     widget_id: &str,
+    manifest_sha256: &str,
     cwasm_bytes: &[u8],
-) -> Result<Component, RuntimeError> {
+) -> Result<(Component, String), RuntimeError> {
     let sha256 = sha256_hex(cwasm_bytes);
-    if !trusted.is_trusted(widget_id, &sha256) {
-        tracing::warn!(
-            widget_id,
-            sha256 = %sha256,
-            "拒絕載入未通過信任驗證的 widget.cwasm"
-        );
-        return Err(RuntimeError::UntrustedArtifact(format!(
-            "widget.cwasm of '{widget_id}' (SHA-256 {sha256}) was not compiled on this machine and is not in the bundled list shipped with deskkit-app.exe; reinstall the package from its widget.wasm (DeskKit manager or `wgt install <package-dir>`)"
-        )));
-    }
+    check_trusted(trusted, widget_id, &sha256, manifest_sha256)?;
     // SAFETY: `Component::deserialize` 會把位元組當成原生機器碼載入，因此只接受可信產物。
-    // 上方已確認此位元組的 SHA-256 與 `widget_id` 一同存在於信任集合：該集合只由
-    // (1) 這台電腦的 DeskKit 編譯器從 `widget.wasm` 預編譯時寫入的本機信任紀錄，或
+    // 上方已確認此位元組的 SHA-256 與 `widget_id`（及 Manifest 雜湊）一同存在於信任集合：
+    // 該集合只由 (1) 這台電腦的 DeskKit 編譯器從 `widget.wasm` 預編譯時寫入的本機信任紀錄，或
     // (2) 與主程式同目錄、由發行流程產生的官方清單組成（見 `deskkit_common::trust`）。
     // 雜湊比對與反序列化使用同一份記憶體內位元組，不存在檢查後檔案被替換的競態。
     // wasmtime 另會檢查產物的引擎組態與目前處理器相容，不相容時回傳錯誤而非執行。
     #[allow(unsafe_code)]
     let component = unsafe { Component::deserialize(engine, cwasm_bytes) }
         .map_err(|e| RuntimeError::WasmEngine(format!("AOT deserialize failed: {e}")))?;
-    Ok(component)
+    Ok((component, sha256))
 }
 
 impl WasmComponentHost {
@@ -280,11 +336,26 @@ impl WasmComponentHost {
         }
     }
 
-    /// 把一個**由本程序剛在本機編譯出**的 `.cwasm` 加入信任集合（僅存在記憶體）。
-    pub fn trust_artifact(&self, widget_id: &str, cwasm_sha256: &str) {
+    /// 把一個**由本程序剛在本機編譯出**的 `.cwasm`（連同其 Manifest 雜湊）加入信任集合（僅存在記憶體）。
+    pub fn trust_artifact(&self, widget_id: &str, cwasm_sha256: &str, manifest_sha256: &str) {
         if let Ok(mut guard) = self.trusted.lock() {
-            guard.insert(widget_id, cwasm_sha256);
+            guard.insert(widget_id, cwasm_sha256, manifest_sha256);
         }
+    }
+
+    /// 移除某個小工具在共用元件快取中的所有已載入程式碼（安裝、升級、移除後呼叫）。
+    pub fn evict_widget(&self, widget_id: &str) {
+        if let Ok(mut guard) = self.component_cache.lock() {
+            guard.retain(|(id, _), _| id != widget_id);
+        }
+    }
+
+    /// 共用元件快取中屬於指定小工具的項目數（診斷與測試用）。
+    #[must_use]
+    pub fn cached_component_count(&self, widget_id: &str) -> usize {
+        self.component_cache.lock().map_or(0, |guard| {
+            guard.keys().filter(|(id, _)| id == widget_id).count()
+        })
     }
 
     fn trusted_snapshot(&self) -> TrustedArtifacts {
@@ -408,40 +479,45 @@ impl WasmComponentHost {
 
     /// 驗證信任後載入並實例化預編譯之 AOT `.cwasm` 元件（**零 Cranelift JIT、毫秒級冷啟動**）。
     ///
-    /// `.cwasm` 的 SHA-256 必須與 `manifest.widget.id` 一同存在於信任集合
-    /// （[`Self::set_trusted_artifacts`] / [`Self::trust_artifact`]），否則拒絕反序列化。
+    /// `.cwasm` 的 SHA-256 必須與 `manifest.widget.id` 及 `manifest_sha256`（`manifest.toml`
+    /// 原始內容的 SHA-256）一同存在於信任集合（[`Self::set_trusted_artifacts`] /
+    /// [`Self::trust_artifact`]），否則拒絕反序列化。
     ///
     /// # Errors
     /// 未受信任時回傳 [`RuntimeError::UntrustedArtifact`]；反序列化失敗或實例化違反沙盒資源限制時回傳其他 [`RuntimeError`]。
     pub fn instantiate_precompiled(
         &self,
         manifest: WidgetManifest,
+        manifest_sha256: &str,
         cwasm_bytes: &[u8],
     ) -> Result<SandboxedComponentWidget, RuntimeError> {
-        let component = {
+        let (component, cwasm_sha256) = {
             let trusted = self
                 .trusted
                 .lock()
                 .map_err(|_| RuntimeError::WasmEngine("trust store lock poisoned".into()))?;
-            deserialize_verified(&self.engine, &trusted, &manifest.widget.id, cwasm_bytes)?
+            deserialize_verified(
+                &self.engine,
+                &trusted,
+                &manifest.widget.id,
+                manifest_sha256,
+                cwasm_bytes,
+            )?
         };
-        self.instantiate_loaded_component(manifest, &component)
+        self.instantiate_loaded_component(manifest, &component, cwasm_sha256)
     }
 
     /// 以多執行緒平行驗證並反序列化多個 AOT `.cwasm` 元件放入快取（冷啟動加速）。
     ///
-    /// `entries` 為 `(快取鍵, widget-id, .cwasm 路徑)`。之後以相同快取鍵呼叫
-    /// [`Self::instantiate_precompiled_cached`] 會直接命中快取。未受信任或讀取失敗的項目略過
-    /// （稍後的實例化會回報實際錯誤）；已在快取中的鍵不重複載入。
+    /// `entries` 為 `(widget-id, manifest SHA-256, .cwasm 路徑)`。快取以 `(widget-id, .cwasm 內容雜湊)`
+    /// 為鍵，之後 [`Self::instantiate_precompiled_cached`] 讀到相同內容時直接命中。未受信任或讀取失敗的
+    /// 項目略過（稍後的實例化會回報實際錯誤）。
     pub fn preload_precompiled(&self, entries: &[(String, String, PathBuf)]) {
         let pending: Vec<&(String, String, PathBuf)> = {
-            let Ok(guard) = self.component_cache.lock() else {
-                return;
-            };
             let mut seen = std::collections::HashSet::new();
             entries
                 .iter()
-                .filter(|(key, ..)| !guard.contains_key(key) && seen.insert(key.as_str()))
+                .filter(|(_, _, path)| seen.insert(path.as_path()))
                 .collect()
         };
         if pending.len() < 2 {
@@ -450,17 +526,27 @@ impl WasmComponentHost {
         let engine = &self.engine;
         let trusted = self.trusted_snapshot();
         let trusted = &trusted;
-        let loaded: Vec<(String, Component)> = std::thread::scope(|scope| {
+        let already_cached: std::collections::HashSet<ComponentCacheKey> = self
+            .component_cache
+            .lock()
+            .map(|guard| guard.keys().cloned().collect())
+            .unwrap_or_default();
+        let already_cached = &already_cached;
+        let loaded: Vec<(ComponentCacheKey, Component)> = std::thread::scope(|scope| {
             let handles: Vec<_> = pending
                 .iter()
-                .map(|(key, widget_id, path)| {
+                .map(|(widget_id, manifest_sha256, path)| {
                     scope.spawn(move || {
                         // 讀入記憶體後再驗證與反序列化（不以檔案對映載入，避免執行期間鎖住套件檔而擋下升級／移除，
                         // 也確保驗證與載入的是同一份位元組）。
                         let bytes = std::fs::read(path).ok()?;
-                        deserialize_verified(engine, trusted, widget_id, &bytes)
+                        let key = (widget_id.clone(), sha256_hex(&bytes));
+                        if already_cached.contains(&key) {
+                            return None;
+                        }
+                        deserialize_verified(engine, trusted, widget_id, manifest_sha256, &bytes)
                             .ok()
-                            .map(|c| (key.clone(), c))
+                            .map(|(component, _)| (key, component))
                     })
                 })
                 .collect();
@@ -476,41 +562,66 @@ impl WasmComponentHost {
         }
     }
 
-    /// 透過快取鍵載入並實例化 AOT `.cwasm` 元件：同類型多個小工具實例共享單一 `Component` 程式碼頁，
-    /// 大幅節省冷啟動反序列化時間與常駐記憶體。
+    /// 載入並實例化 AOT `.cwasm` 元件，以 `(widget-id, .cwasm 內容雜湊)` 共用快取：同類型多個小工具實例
+    /// 共享單一 `Component` 程式碼頁，大幅節省冷啟動反序列化時間與常駐記憶體。
     ///
-    /// 首次載入時與 [`Self::instantiate_precompiled`] 相同，必須先通過信任驗證。
+    /// 每次呼叫都會讀入 `.cwasm` 並計算雜湊、比對信任集合（含 `manifest_sha256`）——快取命中也不例外，
+    /// 因此安裝後被替換的檔案或改過的 Manifest 不會沿用舊的信任結果，同版本重新安裝的新內容也不會
+    /// 誤用舊程式碼。
     ///
     /// # Errors
     /// 載入位元組、信任驗證（[`RuntimeError::UntrustedArtifact`]）、反序列化或實例化失敗時回傳 [`RuntimeError`]。
     pub fn instantiate_precompiled_cached<F>(
         &self,
-        cache_key: &str,
         manifest: WidgetManifest,
+        manifest_sha256: &str,
         load_cwasm: F,
     ) -> Result<SandboxedComponentWidget, RuntimeError>
     where
         F: FnOnce() -> Result<Vec<u8>, RuntimeError>,
     {
-        if let Ok(guard) = self.component_cache.lock() {
-            if let Some(cached) = guard.get(cache_key) {
-                return self.instantiate_loaded_component(manifest, cached);
-            }
-        }
-
         let bytes = load_cwasm()?;
-        let component = {
+        let cwasm_sha256 = sha256_hex(&bytes);
+        let key: ComponentCacheKey = (manifest.widget.id.clone(), cwasm_sha256.clone());
+        {
             let trusted = self
                 .trusted
                 .lock()
                 .map_err(|_| RuntimeError::WasmEngine("trust store lock poisoned".into()))?;
-            deserialize_verified(&self.engine, &trusted, &manifest.widget.id, &bytes)?
+            check_trusted(
+                &trusted,
+                &manifest.widget.id,
+                &cwasm_sha256,
+                manifest_sha256,
+            )?;
+        }
+        let cached = self
+            .component_cache
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&key).cloned());
+        if let Some(component) = cached {
+            return self.instantiate_loaded_component(manifest, &component, cwasm_sha256);
+        }
+
+        let (component, cwasm_sha256) = {
+            let trusted = self
+                .trusted
+                .lock()
+                .map_err(|_| RuntimeError::WasmEngine("trust store lock poisoned".into()))?;
+            deserialize_verified(
+                &self.engine,
+                &trusted,
+                &manifest.widget.id,
+                manifest_sha256,
+                &bytes,
+            )?
         };
         drop(bytes);
 
-        let widget = self.instantiate_loaded_component(manifest, &component)?;
+        let widget = self.instantiate_loaded_component(manifest, &component, cwasm_sha256)?;
         if let Ok(mut guard) = self.component_cache.lock() {
-            guard.insert(cache_key.to_string(), component);
+            guard.insert(key, component);
         }
         Ok(widget)
     }
@@ -527,14 +638,63 @@ impl WasmComponentHost {
     ) -> Result<SandboxedComponentWidget, RuntimeError> {
         let component = Component::new(&self.engine, wasm_bytes)
             .map_err(|e| RuntimeError::WasmEngine(format!("Component::new failed: {e}")))?;
-        self.instantiate_loaded_component(manifest, &component)
+        self.instantiate_loaded_component(manifest, &component, sha256_hex(wasm_bytes))
     }
 
     fn instantiate_loaded_component(
         &self,
         manifest: WidgetManifest,
         component: &Component,
+        code_sha256: String,
     ) -> Result<SandboxedComponentWidget, RuntimeError> {
+        let pre = self
+            .linker
+            .instantiate_pre(component)
+            .and_then(wit_host::WidgetPre::new)
+            .map_err(|e| classify_component_error(&e))?;
+        let factory = StoreFactory {
+            engine: self.engine.clone(),
+            limits: self.limits,
+            data_root: self.data_root.clone(),
+            manifest: manifest.clone(),
+        };
+        let mut store = factory.new_store()?;
+        let bindings = pre
+            .instantiate(&mut store)
+            .map_err(|e| classify_component_error(&e))?;
+
+        let breaker = WidgetCircuitBreaker::with_cooldown(
+            manifest.widget.id.clone(),
+            self.limits.max_consecutive_faults,
+            Duration::from_millis(self.limits.circuit_cooldown_ms),
+        );
+
+        Ok(SandboxedComponentWidget {
+            manifest,
+            store,
+            bindings,
+            pre,
+            factory,
+            poisoned: false,
+            last_config: None,
+            limits: self.limits,
+            breaker,
+            code_sha256,
+        })
+    }
+}
+
+/// 建立單一小工具 `Store` 所需的一切（首次實例化與陷阱後重建共用）。
+struct StoreFactory {
+    engine: Engine,
+    limits: SandboxLimits,
+    data_root: Option<PathBuf>,
+    manifest: WidgetManifest,
+}
+
+impl StoreFactory {
+    fn new_store(&self) -> Result<Store<ComponentStoreState>, RuntimeError> {
+        let manifest = &self.manifest;
         let store_limits = StoreLimitsBuilder::new()
             .memory_size(self.limits.max_memory_bytes)
             .instances(4)
@@ -575,6 +735,8 @@ impl WasmComponentHost {
             http_quota,
             next_wakeup_ms: None,
             pending_actions: Vec::new(),
+            in_user_action: false,
+            log_limiter: WidgetLogLimiter::default(),
         };
 
         let mut store = Store::new(&self.engine, state);
@@ -583,23 +745,7 @@ impl WasmComponentHost {
             .set_fuel(self.limits.max_fuel_per_call)
             .map_err(|e| RuntimeError::WasmEngine(e.to_string()))?;
         store.set_epoch_deadline(self.limits.max_epoch_ticks);
-
-        let bindings = wit_host::Widget::instantiate(&mut store, component, &self.linker)
-            .map_err(|e| classify_component_error(&e))?;
-
-        let breaker = WidgetCircuitBreaker::with_cooldown(
-            manifest.widget.id.clone(),
-            self.limits.max_consecutive_faults,
-            Duration::from_millis(self.limits.circuit_cooldown_ms),
-        );
-
-        Ok(SandboxedComponentWidget {
-            manifest,
-            store,
-            bindings,
-            limits: self.limits,
-            breaker,
-        })
+        Ok(store)
     }
 }
 
@@ -613,15 +759,35 @@ impl Drop for WasmComponentHost {
 }
 
 /// 單一受沙盒隔離的 WIT 0.2 WASM Component 小工具實例。
+///
+/// WASM 陷阱（Fuel／Epoch 逾時、`unreachable`、越界存取等）之後，wasmtime 會把該元件實例標記為
+/// 不可再進入。因此發生陷阱後，下一次被熔斷器允許的呼叫會先以預先連結好的 `WidgetPre`
+/// 在全新的 `Store` 中重建實例（隔離 KV 與資料夾從磁碟重新載入），並以最近一次的設定重跑
+/// `on-init`，熔斷器的冷卻後恢復與使用者「重新啟用」才真的有效。
 pub struct SandboxedComponentWidget {
     manifest: WidgetManifest,
     store: Store<ComponentStoreState>,
     bindings: wit_host::Widget,
+    pre: wit_host::WidgetPre<ComponentStoreState>,
+    factory: StoreFactory,
+    /// 上一次呼叫發生陷阱，實例已不可再進入，下一次呼叫前須重建
+    poisoned: bool,
+    /// 最近一次 `on-init` / `on-config-changed` 的設定字串（重建時重跑 `on-init` 用）
+    last_config: Option<String>,
     limits: SandboxLimits,
     breaker: WidgetCircuitBreaker,
+    /// 實際載入的程式碼（`.cwasm`；開發模式為 `.wasm`）之 SHA-256
+    code_sha256: String,
 }
 
 impl SandboxedComponentWidget {
+    /// 此實例實際載入的程式碼之 SHA-256（AOT 模式即 `widget.cwasm` 內容雜湊）。
+    /// 宿主用來判斷磁碟上的套件內容是否已變更、需要重建實例。
+    #[must_use]
+    pub fn code_sha256(&self) -> &str {
+        &self.code_sha256
+    }
+
     /// 為宣告 `[refresh] local_time = true` 的小工具於設定字串末尾附加本機時區偏移。
     fn with_host_context<'a>(&self, config: &'a str) -> Cow<'a, str> {
         if !self.manifest.refresh.local_time {
@@ -653,8 +819,9 @@ impl SandboxedComponentWidget {
         self.store.data_mut().next_wakeup_ms.take()
     }
 
-    /// 取出並清空小工具呼叫已核准 Host API（`clipboard-write-text` / `open-uri`）所排隊的宿主動作請求。
-    pub fn take_host_actions(&mut self) -> Vec<HostActionRequest> {
+    /// 取出並清空小工具呼叫已核准 Host API（`clipboard-write-text` / `open-uri`）所排隊的宿主動作請求，
+    /// 每筆附帶是否來自使用者點擊（[`QueuedHostAction::user_gesture`]）。
+    pub fn take_host_actions(&mut self) -> Vec<QueuedHostAction> {
         std::mem::take(&mut self.store.data_mut().pending_actions)
     }
 
@@ -669,14 +836,61 @@ impl SandboxedComponentWidget {
         self.breaker.reset();
     }
 
+    /// 上一次呼叫是否發生陷阱、下一次呼叫前會重建實例。
+    #[must_use]
+    pub const fn needs_reinstantiate(&self) -> bool {
+        self.poisoned
+    }
+
     fn prepare_call(&mut self) -> Result<(), RuntimeError> {
+        self.prepare_call_with(true)
+    }
+
+    /// 熔斷器檢查、必要時重建實例（`replay_init` 為 `true` 時以最近的設定重跑 `on-init`）、重設 Fuel 與 Epoch。
+    fn prepare_call_with(&mut self, replay_init: bool) -> Result<(), RuntimeError> {
         if !self.breaker.allow_execution() {
             return Err(RuntimeError::CircuitOpen(self.manifest.widget.id.clone()));
         }
+        if self.poisoned {
+            if let Err(err) = self.reinstantiate(replay_init) {
+                self.breaker.record_fault(err.to_string());
+                return Err(err);
+            }
+        }
+        self.reset_budget()
+    }
+
+    fn reset_budget(&mut self) -> Result<(), RuntimeError> {
         self.store
             .set_fuel(self.limits.max_fuel_per_call)
             .map_err(|e| RuntimeError::WasmEngine(e.to_string()))?;
         self.store.set_epoch_deadline(self.limits.max_epoch_ticks);
+        Ok(())
+    }
+
+    /// 在全新的 `Store` 中重建實例；成功才替換掉已不可進入的舊實例。
+    fn reinstantiate(&mut self, replay_init: bool) -> Result<(), RuntimeError> {
+        let mut store = self.factory.new_store()?;
+        let bindings = self
+            .pre
+            .instantiate(&mut store)
+            .map_err(|e| classify_component_error(&e))?;
+        if replay_init {
+            if let Some(config) = self.last_config.clone() {
+                let config = self.with_host_context(&config).into_owned();
+                bindings
+                    .call_on_init(&mut store, &config)
+                    .map_err(|e| classify_component_error(&e))?
+                    .map_err(RuntimeError::WasmEngine)?;
+            }
+        }
+        self.store = store;
+        self.bindings = bindings;
+        self.poisoned = false;
+        tracing::info!(
+            widget_id = %self.manifest.widget.id,
+            "小工具於 WASM 陷阱後已在新的沙盒實例中重建"
+        );
         Ok(())
     }
 
@@ -708,6 +922,8 @@ impl SandboxedComponentWidget {
                 ))
             }
             Err(err) => {
+                // 陷阱後 wasmtime 不允許再進入此實例：標記，下一次呼叫前重建
+                self.poisoned = true;
                 let mapped = classify_component_error(&err);
                 self.breaker.record_fault(mapped.to_string());
                 Err(mapped)
@@ -720,7 +936,8 @@ impl SandboxedComponentWidget {
     /// # Errors
     /// 沙盒限額超限、熔斷或小工具初始化回傳錯誤時回傳 [`RuntimeError`]。
     pub fn on_init(&mut self, config_toml: &str) -> Result<ExecutionMetrics, RuntimeError> {
-        self.prepare_call()?;
+        self.last_config = Some(config_toml.to_string());
+        self.prepare_call_with(false)?;
         let config_toml = self.with_host_context(config_toml);
         let started = Instant::now();
         let res = self.bindings.call_on_init(&mut self.store, &config_toml);
@@ -737,6 +954,7 @@ impl SandboxedComponentWidget {
         &mut self,
         config_toml: &str,
     ) -> Result<ExecutionMetrics, RuntimeError> {
+        self.last_config = Some(config_toml.to_string());
         self.prepare_call()?;
         let config_toml = self.with_host_context(config_toml);
         let started = Instant::now();
@@ -792,7 +1010,10 @@ impl SandboxedComponentWidget {
         self.finish_call(started, res)
     }
 
-    /// 派發互動點擊事件 `on-action(event)`。
+    /// 派發使用者點擊事件 `on-action(event)`。
+    ///
+    /// 只有在這次呼叫內排隊的宿主動作會標記為使用者手勢（[`QueuedHostAction::user_gesture`]）；
+    /// 宿主只應在使用者實際點擊小工具時呼叫本方法。
     ///
     /// # Errors
     /// 沙盒限額超限或執行異常時回傳 [`RuntimeError`]。
@@ -807,7 +1028,9 @@ impl SandboxedComponentWidget {
             payload: payload.map(str::to_string),
         };
         let started = Instant::now();
+        self.store.data_mut().in_user_action = true;
         let res = self.bindings.call_on_action(&mut self.store, &event);
+        self.store.data_mut().in_user_action = false;
         self.finish_call(started, res)
     }
 
@@ -830,15 +1053,15 @@ impl SandboxedComponentWidget {
 
     /// 通知小工具進入休眠。
     pub fn on_suspend(&mut self) {
-        if self.prepare_call().is_ok() {
-            let _ = self.bindings.call_on_suspend(&mut self.store);
+        if self.prepare_call().is_ok() && self.bindings.call_on_suspend(&mut self.store).is_err() {
+            self.poisoned = true;
         }
     }
 
     /// 通知小工具自休眠恢復。
     pub fn on_resume(&mut self) {
-        if self.prepare_call().is_ok() {
-            let _ = self.bindings.call_on_resume(&mut self.store);
+        if self.prepare_call().is_ok() && self.bindings.call_on_resume(&mut self.store).is_err() {
+            self.poisoned = true;
         }
     }
 }
@@ -1181,7 +1404,7 @@ mod tests {
         let raw = "[widget]\nid = \"com.example.bg\"\nname = \"B\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[permissions]\ntelemetry = []\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 60000\n";
         let manifest = WidgetManifest::from_toml_str(raw).expect("manifest");
         assert!(matches!(
-            host.instantiate_precompiled(manifest, &cwasm),
+            host.instantiate_precompiled(manifest, &sha256_hex(raw.as_bytes()), &cwasm),
             Err(RuntimeError::UntrustedArtifact(_))
         ));
         assert!(host.precompiler().precompile(b"not a component").is_err());
@@ -1224,7 +1447,45 @@ preferred_interval_ms = 1000
             http_quota: HttpTrafficQuota::new(Duration::from_secs(60), 1, 1024),
             next_wakeup_ms: None,
             pending_actions: Vec::new(),
+            in_user_action: false,
+            log_limiter: WidgetLogLimiter::default(),
         }
+    }
+
+    fn requests(state: &ComponentStoreState) -> Vec<HostActionRequest> {
+        state
+            .pending_actions
+            .iter()
+            .map(|q| q.request.clone())
+            .collect()
+    }
+
+    #[test]
+    fn queued_actions_carry_user_gesture_origin_and_external_links_must_be_https() {
+        let mut state = store_state(manifest(
+            "open_uri = true\nclipboard_write = true\nhost_actions = [\"power.lock\"]",
+        ));
+        // 背景回呼（on-wakeup 等）中排隊
+        assert!(host_api::Host::open_uri(&mut state, "deskkit-action://power/lock".into()).is_ok());
+        assert!(host_api::Host::clipboard_write_text(&mut state, "x".into()).is_ok());
+        // 使用者點擊（on-action）中排隊
+        state.in_user_action = true;
+        assert!(host_api::Host::open_uri(&mut state, "https://example.com".into()).is_ok());
+        state.in_user_action = false;
+        let origins: Vec<bool> = state
+            .pending_actions
+            .iter()
+            .map(|q| q.user_gesture)
+            .collect();
+        assert_eq!(origins, vec![false, false, true]);
+        // http:// 與其他協定在排隊前就拒絕
+        for bad in ["http://example.com", "file:///C:/x", "ms-settings:privacy"] {
+            assert!(
+                host_api::Host::open_uri(&mut state, bad.into()).is_err(),
+                "{bad}"
+            );
+        }
+        assert_eq!(state.pending_actions.len(), 3);
     }
 
     #[test]
@@ -1265,7 +1526,7 @@ preferred_interval_ms = 1000
         // 未宣告 open_uri：外部連結被拒
         assert!(host_api::Host::open_uri(&mut state, "https://example.com".into()).is_err());
         assert_eq!(
-            state.pending_actions,
+            requests(&state),
             vec![HostActionRequest::OpenUri(
                 "deskkit-action://media/next".into()
             )]
@@ -1276,36 +1537,44 @@ preferred_interval_ms = 1000
     fn forged_cwasm_is_rejected_before_deserialize() {
         let host = WasmComponentHost::new(crate::SandboxLimits::default()).expect("host");
         let forged = b"\x7fELF definitely-not-a-cwasm but attacker controlled bytes";
+        let msha = sha256_hex(b"manifest");
         let err = host
-            .instantiate_precompiled(manifest(""), forged)
+            .instantiate_precompiled(manifest(""), &msha, forged)
             .err()
             .expect("forged cwasm must be rejected");
         assert!(matches!(err, RuntimeError::UntrustedArtifact(_)));
         assert!(err.to_string().contains("wgt install"));
 
         // 雜湊不符：信任集合中有此小工具的其他雜湊，仍拒絕
-        host.trust_artifact("com.example.untrusted", &sha256_hex(b"some other build"));
+        host.trust_artifact(
+            "com.example.untrusted",
+            &sha256_hex(b"some other build"),
+            &msha,
+        );
         assert!(matches!(
-            host.instantiate_precompiled(manifest(""), forged),
+            host.instantiate_precompiled(manifest(""), &msha, forged),
             Err(RuntimeError::UntrustedArtifact(_))
         ));
         // 雜湊綁定 ID：其他小工具的信任項目不能拿來載入此檔
-        host.trust_artifact("com.example.other", &sha256_hex(forged));
+        host.trust_artifact("com.example.other", &sha256_hex(forged), &msha);
         assert!(matches!(
-            host.instantiate_precompiled(manifest(""), forged),
+            host.instantiate_precompiled(manifest(""), &msha, forged),
             Err(RuntimeError::UntrustedArtifact(_))
         ));
         // 快取路徑同樣驗證
-        let cached = host.instantiate_precompiled_cached("k", manifest(""), || Ok(forged.to_vec()));
+        let cached =
+            host.instantiate_precompiled_cached(manifest(""), &msha, || Ok(forged.to_vec()));
         assert!(matches!(cached, Err(RuntimeError::UntrustedArtifact(_))));
         // 平行預載不會把未受信任的檔案放進快取
         let dir = std::env::temp_dir().join(format!("deskkit-forged-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("widget.cwasm");
+        let path_b = dir.join("widget-b.cwasm");
         std::fs::write(&path, forged).expect("write forged");
+        std::fs::write(&path_b, forged).expect("write forged b");
         host.preload_precompiled(&[
-            ("a".into(), "com.example.untrusted".into(), path.clone()),
-            ("b".into(), "com.example.untrusted".into(), path),
+            ("com.example.untrusted".into(), msha.clone(), path),
+            ("com.example.untrusted".into(), msha, path_b),
         ]);
         assert!(
             host.component_cache

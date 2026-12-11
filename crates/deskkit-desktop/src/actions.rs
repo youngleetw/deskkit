@@ -93,15 +93,16 @@ pub fn open_task_manager() -> bool {
     (res.0 as usize) > 32
 }
 
-/// 僅允許安全協定（`https://`、`http://` 或已授權系統動作）開啟外部連結。
+/// 僅允許 `https://` 外部連結（規則見 [`deskkit_common::host_actions::is_safe_external_uri`]），
+/// 交給系統預設瀏覽器開啟；其他協定（含 `http://`、`file:`、`ms-settings:` 等）一律拒絕。
 #[must_use]
 pub fn open_safe_external_uri(uri: &str) -> bool {
-    let trimmed = uri.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+    if !deskkit_common::host_actions::is_safe_external_uri(uri) {
         return false;
     }
-    let wide = HSTRING::from(trimmed);
-    // SAFETY: 已驗證協定僅限 `http(s)://`，透過 `ShellExecuteW` 交由系統預設瀏覽器開啟。
+    let wide = HSTRING::from(uri.trim());
+    // SAFETY: 已驗證為 `https://` 且不含空白與控制字元的連結，透過 `ShellExecuteW` 交由系統預設瀏覽器開啟；
+    // `wide` 在呼叫期間存活，指標有效且以 NUL 結尾。
     let res = unsafe {
         ShellExecuteW(
             None,

@@ -11,6 +11,7 @@
 mod background;
 mod diagnostics;
 mod logging;
+mod policy;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -23,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use deskkit_common::host_actions::{GateDecision, HostActionThrottle};
 #[cfg(feature = "jit")]
 use deskkit_common::package::install_or_upgrade_package;
 use deskkit_common::package::{
@@ -31,7 +33,7 @@ use deskkit_common::package::{
     load_package_source_dir, load_widget_config, save_widget_config, serialize_config_kv,
     uninstall_package,
 };
-use deskkit_common::trust::{TrustedArtifacts, default_local_trust_path};
+use deskkit_common::trust::{TrustedArtifacts, default_local_trust_path, sha256_hex};
 use deskkit_common::{
     CARD_SHADOW_OUTSET_DIP, ConfigFieldType, FlatUiNode, HOST_ACTION_SCHEME, MaskedTelemetryBatch,
     MediaSnapshot, RefreshMode, ThemeMode, WidgetManifest, WidgetSize, WirelessDeviceBattery,
@@ -65,7 +67,7 @@ use deskkit_render::{
     render_manager_preview_png, show_manager_center,
 };
 use deskkit_runtime::{
-    ComponentFrameContext, HostActionRequest, RuntimeError, SandboxLimits,
+    ComponentFrameContext, HostActionRequest, QueuedHostAction, RuntimeError, SandboxLimits,
     SandboxedComponentWidget, WasmComponentHost, default_widget_data_root,
     set_host_utc_offset_minutes,
 };
@@ -82,6 +84,10 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::background::{BackgroundTask, TaskPoll};
 use crate::diagnostics::{DiagnosticsReport, IssueLine, PackageLine};
+use crate::policy::{
+    InstanceIdentity, WakeSlot, describe_host_request, host_request_gate, idle_wait_ms,
+    instance_is_current, package_search_dirs,
+};
 
 /// 零重繪臨界阻尼彈簧視窗滑移狀態（拖移放開磁吸或閃避桌面圖示時純 GPU `DComp` 位移，0% Direct2D 重繪開銷）。
 #[derive(Debug, Clone, Copy)]
@@ -166,9 +172,20 @@ struct ActiveWidget {
     dirty: bool,
     /// 上次繪製時的視窗螢幕原點（位置改變時需重新裁切自模糊桌布，讓玻璃底圖跟著卡片即時流動）
     last_paint_origin: Option<(i32, i32)>,
-    /// 上次呼叫 `on_wakeup` 的 UNIX 秒；同一秒內的滑鼠移動等事件不重複跨越 WASM 邊界
     /// 下一次應呼叫 `on_wakeup` 的時間（UNIX ms；0 表示立即）
     next_wakeup_due_ms: u64,
+    /// 所在螢幕目前被全螢幕程式覆蓋（覆蓋期間不呼叫小工具；解除時立即喚醒並重繪）
+    covered: bool,
+    /// 宿主動作的觸發條件狀態（背景同步的最小間隔與延後中的請求）
+    action_gate: HostActionThrottle<HostActionRequest>,
+}
+
+/// 暫停（隱藏、鎖定、睡眠、全螢幕）結束時呼叫：所有小工具立即喚醒並重繪，不停留在暫停前的畫面。
+fn wake_all_widgets(widgets: &mut [ActiveWidget]) {
+    for w in widgets {
+        w.next_wakeup_due_ms = 0;
+        w.dirty = true;
+    }
 }
 
 /// 桌面放不下而暫未顯示的小工具，每隔這麼久重新嘗試找空位。
@@ -193,6 +210,15 @@ impl ActiveWidget {
 
     fn uses_wakeup_timer(&self) -> bool {
         self.pkg.manifest.refresh.mode == RefreshMode::OnWakeup
+    }
+
+    fn wake_slot(&self) -> WakeSlot {
+        WakeSlot {
+            uses_wakeup: self.uses_wakeup_timer(),
+            covered: self.covered,
+            next_due_ms: self.next_wakeup_due_ms,
+            deferred_action_due_ms: self.action_gate.next_due_ms(),
+        }
     }
 
     fn on_render(
@@ -358,27 +384,20 @@ fn is_truthy_env(value: &str) -> bool {
     )
 }
 
-/// 組合套件搜尋目錄清單（若明確指定 `--packages-dir` 則優先僅掃描該目錄作為開發/測試隔離環境，
-/// 否則自動掃描使用者獨立安裝目錄 + 隨執行檔附帶目錄 + 開發 `target\packages`）。
+/// 組合套件搜尋目錄清單：明確指定 `--packages-dir` 時只掃描該目錄；否則掃描使用者安裝目錄與
+/// 主程式旁的 `packages`，除錯建置另含開發用 `target\packages`（規則見 [`package_search_dirs`]）。
 fn resolve_package_search_dirs(explicit: Option<&Path>) -> Vec<(PathBuf, PackageSource)> {
-    if let Some(custom) = explicit {
-        return vec![(custom.to_path_buf(), PackageSource::Bundled)];
-    }
-    let mut dirs = vec![(default_user_packages_dir(), PackageSource::UserInstalled)];
-
-    if let Ok(exe) = env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            dirs.push((exe_dir.join("packages"), PackageSource::Bundled));
-            if let Some(target_dir) = exe_dir.parent() {
-                dirs.push((target_dir.join("packages"), PackageSource::Bundled));
-            }
-        }
-    }
-    if let Ok(cwd) = env::current_dir() {
-        dirs.push((cwd.join("target").join("packages"), PackageSource::Bundled));
-        dirs.push((cwd.join("packages"), PackageSource::Bundled));
-    }
-    dirs
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let cwd = env::current_dir().ok();
+    package_search_dirs(
+        explicit,
+        default_user_packages_dir(),
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+        cfg!(debug_assertions),
+    )
 }
 
 /// 本機 `.cwasm` 信任紀錄位置（`--trust-store` 可覆寫）。
@@ -820,6 +839,7 @@ fn init_logging(opts: &CliOptions) -> LoggingSetup {
         logging::MAX_LOG_FILE_BYTES,
         logging::KEPT_LOG_FILES,
         logging::LOG_QUEUE_CAPACITY,
+        logging::LOG_QUEUE_MAX_BYTES,
     ) {
         Ok((writer, guard)) => (Some(writer), Some(guard)),
         Err(err) => {
@@ -1075,16 +1095,9 @@ fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
 }
 
 /// 載入單一獨立小工具套件進 WASM AOT 沙盒並套用該小工具專屬設定檔。
-/// AOT 元件快取鍵（套件 ID、版本與檔案路徑）。
-fn package_cache_key(pkg: &InstalledWidgetPackage) -> String {
-    format!(
-        "{}@{}@{}",
-        pkg.id(),
-        pkg.version(),
-        pkg.cwasm_path.display()
-    )
-}
-
+///
+/// 元件快取以 `(widget-id, .cwasm 內容雜湊)` 為鍵、信任比對含 `manifest.toml` 雜湊（見
+/// [`WasmComponentHost::instantiate_precompiled_cached`]），同版本重新安裝的新內容不會沿用舊程式碼。
 fn load_package_sandbox(
     wasm_host: &WasmComponentHost,
     pkg: &InstalledWidgetPackage,
@@ -1099,10 +1112,9 @@ fn load_package_sandbox(
         .with_context(|| format!("無法載入獨立小工具套件 {}", pkg.id()))?;
     let config_values = load_widget_config(configs_dir, &pkg.manifest);
     let init_kv = serialize_config_kv(&config_values);
-    let cache_key = package_cache_key(pkg);
     let cwasm_path = pkg.cwasm_path.clone();
     let mut sandbox = wasm_host
-        .instantiate_precompiled_cached(&cache_key, pkg.manifest.clone(), move || {
+        .instantiate_precompiled_cached(pkg.manifest.clone(), &pkg.manifest_sha256, move || {
             fs::read(&cwasm_path).map_err(|e| {
                 RuntimeError::WasmEngine(format!("read {}: {e}", cwasm_path.display()))
             })
@@ -1368,15 +1380,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             wait_for_dwm_vsync();
         } else {
             // 最近一個預約喚醒落在一秒內（例如時鐘的下一個整秒）時準時醒來，秒數跳動不漂移；
-            // 所有喚醒型小工具都預約在更久之後時，不為它們多醒一次
+            // 所有喚醒型小工具都預約在更久之後時，不為它們多醒一次。暫停中（隱藏、鎖定、睡眠、
+            // 全螢幕）與被全螢幕覆蓋的小工具不會被呼叫、預約不會前進，因此不列入計算
             let now_ms = current_unix_ms();
-            let idle_ms = widgets
-                .iter()
-                .filter(|w| w.uses_wakeup_timer())
-                .map(|w| w.next_wakeup_due_ms.saturating_sub(now_ms))
-                .min()
-                .filter(|wait| *wait < 1_000)
-                .map_or(1_000, |wait| u32::try_from(wait).unwrap_or(1_000) + 2);
+            let paused = hidden_all || session_locked || power_suspended || last_suspended;
+            let idle_ms = idle_wait_ms(now_ms, paused, widgets.iter().map(ActiveWidget::wake_slot));
             let wait_ms = deadline.map_or(idle_ms, |end| {
                 u32::try_from(end.saturating_duration_since(Instant::now()).as_millis())
                     .unwrap_or(500)
@@ -1605,6 +1613,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     for un_id in &res.uninstall_widget_ids {
                                         // 使用者安裝的套件：刪除其套件目錄；內建套件：檔案隨主程式發行，
                                         // 改記入隱藏清單（可還原）。兩者都做，移除後才不會退回內建版本
+                                        wasm_host.evict_widget(un_id);
                                         match uninstall_package(un_id, &user_packages_dir) {
                                             Ok(removed_files) => {
                                                 if !persisted.removed_bundled.contains(un_id) {
@@ -1815,7 +1824,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 w.window.show_no_activate();
                             }
                         }
-                        worker.set_suspended(hidden_all);
+                        worker.set_suspended(hidden_all || session_locked || power_suspended);
+                        if !hidden_all {
+                            wake_all_widgets(&mut widgets);
+                            worker.trigger_refresh();
+                        }
                     }
                     TrayCommand::TogglePeek => {
                         if hidden_all {
@@ -1823,7 +1836,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             for w in &widgets {
                                 w.window.show_no_activate();
                             }
-                            worker.set_suspended(false);
+                            worker.set_suspended(session_locked || power_suspended);
+                            wake_all_widgets(&mut widgets);
+                            worker.trigger_refresh();
                         }
                         peeking = !peeking;
                         for w in &mut widgets {
@@ -1948,8 +1963,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 w.sandbox.on_suspend();
                             } else {
                                 w.sandbox.on_resume();
-                                w.dirty = true;
                             }
+                        }
+                        if !locked_now {
+                            wake_all_widgets(&mut widgets);
+                            worker.trigger_refresh();
                         }
                     }
                     TrayCommand::PowerSuspended => {
@@ -1966,8 +1984,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         worker.set_suspended(hidden_all || session_locked);
                         for w in &mut widgets {
                             w.sandbox.on_resume();
-                            w.dirty = true;
                         }
+                        wake_all_widgets(&mut widgets);
                     }
                     TrayCommand::PowerStatusChanged | TrayCommand::DevicesChanged => {
                         worker.trigger_refresh();
@@ -1990,6 +2008,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         if should_suspend != last_suspended {
             worker.set_suspended(should_suspend);
             last_suspended = should_suspend;
+            if !should_suspend {
+                // 離開全螢幕：立即喚醒並重繪，不停留在暫停前的畫面
+                wake_all_widgets(&mut widgets);
+                worker.trigger_refresh();
+            }
         }
         if should_suspend {
             continue;
@@ -2344,6 +2367,15 @@ fn step_desktop_widgets_frame(
             fullscreen_cache.push((mon_id, c));
             c
         };
+        if covered != w.covered {
+            w.covered = covered;
+            if !covered {
+                // 全螢幕程式離開這個螢幕：這一幀就喚醒並重繪，並要求立即取得新的遙測
+                w.next_wakeup_due_ms = 0;
+                w.dirty = true;
+                trigger_worker_refresh = true;
+            }
+        }
         if covered {
             continue;
         }
@@ -2368,6 +2400,9 @@ fn step_desktop_widgets_frame(
         if !wake_actions.is_empty()
             && dispatch_host_actions(w, &wake_actions, configs_dir, Some(weather_tx))
         {
+            trigger_worker_refresh = true;
+        }
+        if flush_deferred_host_actions(w, ts, configs_dir, Some(weather_tx)) {
             trigger_worker_refresh = true;
         }
     }
@@ -2628,17 +2663,74 @@ fn authorize_host_request(
                 .authorize_host_action(action_path)
                 .map(|_| ())
                 .map_err(|denied| denied.to_string()),
-            None if manifest.permissions.open_uri => Ok(()),
-            None => Err("open_uri permission denied".to_string()),
+            None if !manifest.permissions.open_uri => Err("open_uri permission denied".to_string()),
+            None if deskkit_common::host_actions::is_safe_external_uri(uri) => Ok(()),
+            None => Err("open_uri only accepts https:// links".to_string()),
         },
     }
 }
 
-/// 通用 Host API 動作分派（主程式只實作標準 API，不耦合特定小工具程式碼）。
+/// 依觸發條件篩選小工具排隊的宿主動作後執行。
+///
+/// 有副作用的動作（鎖定、工作管理員、剪貼簿、外部連結、連結帳號、登入……）只接受使用者點擊
+/// （`on-action`）當次產生的請求，其他來源丟棄並記錄；背景同步類動作每個小工具每個動詞有最小間隔，
+/// 間隔內的請求合併為最新一筆，到期後由 [`flush_deferred_host_actions`] 送出
+/// （分類見 `deskkit_common::host_actions::host_action_gate`）。
 ///
 /// 回傳 `true` 代表動作已影響系統遙測狀態（例如 SMTC 媒體切換），建議立刻喚醒背景遙測更新。
-#[allow(clippy::too_many_lines)]
 fn dispatch_host_actions(
+    widget: &mut ActiveWidget,
+    actions: &[QueuedHostAction],
+    configs_dir: &Path,
+    weather_tx: Option<&mpsc::Sender<LiveUpdate>>,
+) -> bool {
+    let now_ms = current_unix_ms();
+    let mut allowed: Vec<HostActionRequest> = Vec::with_capacity(actions.len());
+    for queued in actions {
+        let (gate, key) = host_request_gate(&queued.request);
+        match widget.action_gate.submit(
+            gate,
+            key,
+            queued.user_gesture,
+            now_ms,
+            queued.request.clone(),
+        ) {
+            GateDecision::Dispatch(req) => allowed.push(req),
+            GateDecision::Deferred { due_ms } => tracing::debug!(
+                widget_id = widget.id(),
+                action = %describe_host_request(&queued.request),
+                delay_ms = due_ms.saturating_sub(now_ms),
+                "背景同步請求過於頻繁，已延後並合併"
+            ),
+            GateDecision::RequiresUserGesture => tracing::warn!(
+                widget_id = widget.id(),
+                action = %describe_host_request(&queued.request),
+                "已丟棄非使用者點擊觸發的宿主動作（此類動作只在使用者點擊小工具時執行）"
+            ),
+        }
+    }
+    if allowed.is_empty() {
+        return false;
+    }
+    execute_host_actions(widget, &allowed, configs_dir, weather_tx)
+}
+
+/// 送出已到期的延後背景同步請求。
+fn flush_deferred_host_actions(
+    widget: &mut ActiveWidget,
+    now_ms: u64,
+    configs_dir: &Path,
+    weather_tx: Option<&mpsc::Sender<LiveUpdate>>,
+) -> bool {
+    let due = widget.action_gate.take_due(now_ms);
+    !due.is_empty() && execute_host_actions(widget, &due, configs_dir, weather_tx)
+}
+
+/// 通用 Host API 動作執行（主程式只實作標準 API，不耦合特定小工具程式碼）。
+///
+/// 只能由 [`dispatch_host_actions`] / [`flush_deferred_host_actions`] 在觸發條件檢查後呼叫。
+#[allow(clippy::too_many_lines)]
+fn execute_host_actions(
     widget: &mut ActiveWidget,
     actions: &[HostActionRequest],
     configs_dir: &Path,
@@ -3967,6 +4059,8 @@ fn mount_widget(
         dirty: true,
         last_paint_origin: None,
         next_wakeup_due_ms: 0,
+        covered: false,
+        action_gate: HostActionThrottle::new(),
     })
 }
 
@@ -4039,8 +4133,8 @@ fn spawn_missing_widgets(
         .iter()
         .map(|(pkg, ..)| {
             (
-                package_cache_key(pkg),
                 pkg.id().to_string(),
+                pkg.manifest_sha256.clone(),
                 pkg.cwasm_path.clone(),
             )
         })
@@ -4169,9 +4263,10 @@ fn apply_installed_package(
     state: &mut InstalledApplyState<'_>,
     env_: &InstalledApplyEnv<'_>,
 ) {
-    // 安裝已在本機信任紀錄加入新的 .cwasm 雜湊
+    // 安裝已在本機信任紀錄加入新的 .cwasm 雜湊；舊內容的已載入程式碼不再需要
     ctx.wasm_host
         .set_trusted_artifacts(load_host_trust(ctx.opts));
+    ctx.wasm_host.evict_widget(widget_id);
     enable_newly_installed(state.persisted, widget_id);
     let dirs = resolve_package_search_dirs(ctx.opts.packages_dir.as_deref());
     *state.registry =
@@ -4223,10 +4318,30 @@ fn reconcile_widgets_live(
     desktop_icons: &[RectI32],
     saved_placements: Option<&[WidgetPlacement]>,
 ) -> WidgetNotes {
-    // 先釋放已關閉或即將重建的舊視窗，騰出它們原本佔用的網格
+    // 先釋放已關閉或即將重建的舊視窗，騰出它們原本佔用的網格。
+    // 除了 ID／版本／尺寸，也比對 Manifest 與實際載入的 .cwasm 內容：同版本重新安裝的新內容必須重建實例
     widgets.retain(|w| {
+        let instance = InstanceIdentity {
+            id: w.id(),
+            version: w.pkg.version(),
+            manifest_sha256: &w.pkg.manifest_sha256,
+            code_sha256: w.sandbox.code_sha256(),
+            size: w.size,
+        };
         specs.iter().any(|(pkg, size)| {
-            pkg.id() == w.id() && pkg.version() == w.pkg.version() && *size == w.size
+            pkg.id() == instance.id
+                && pkg.manifest_sha256 == instance.manifest_sha256
+                && instance_is_current(
+                    &instance,
+                    pkg.id(),
+                    pkg.version(),
+                    &pkg.manifest_sha256,
+                    *size,
+                    fs::read(&pkg.cwasm_path)
+                        .ok()
+                        .map(|bytes| sha256_hex(&bytes))
+                        .as_deref(),
+                )
         })
     });
     for w in widgets.iter_mut() {
@@ -4645,6 +4760,17 @@ preferred_interval_ms = 1000
             );
         }
         assert!(authorize_host_request(&legacy, &open("https://example.com")).is_ok());
+        // 外部連結只接受 https://
+        for uri in [
+            "http://example.com",
+            "file:///C:/Windows/System32/cmd.exe",
+            "ms-settings:privacy",
+        ] {
+            assert!(
+                authorize_host_request(&legacy, &open(uri)).is_err(),
+                "{uri}"
+            );
+        }
         assert!(
             authorize_host_request(&legacy, &HostActionRequest::ClipboardWrite("x".into()))
                 .is_err()

@@ -63,7 +63,7 @@ pub fn format_permission_consent_text(manifest: &WidgetManifest) -> String {
         out,
         "• 剪貼簿寫入：{}",
         if manifest.permissions.clipboard_write {
-            "允許"
+            "允許（只在你點擊小工具時）"
         } else {
             "禁止"
         }
@@ -72,7 +72,7 @@ pub fn format_permission_consent_text(manifest: &WidgetManifest) -> String {
         out,
         "• 開啟外部連結：{}",
         if manifest.permissions.open_uri {
-            "允許（僅 https，經宿主安全檢查）"
+            "允許（只接受 https:// 連結，且只在你點擊小工具時）"
         } else {
             "禁止"
         }
@@ -81,7 +81,10 @@ pub fn format_permission_consent_text(manifest: &WidgetManifest) -> String {
     if manifest.permissions.host_actions.is_empty() {
         let _ = writeln!(out, "• 請 DeskKit 代為執行的系統動作：無");
     } else {
-        let _ = writeln!(out, "• 請 DeskKit 代為執行的系統動作：");
+        let _ = writeln!(
+            out,
+            "• 請 DeskKit 代為執行的系統動作（同步資料以外的動作只在你點擊小工具時執行）："
+        );
         for name in &manifest.permissions.host_actions {
             let description = host_action_permission_by_name(name)
                 .map_or("（未知動作）", |p| p.description_zh);
@@ -135,8 +138,14 @@ host_actions = ["power.lock", "audio.control"]"#,
         assert!(summary.contains("network.throughput"));
         assert!(summary.contains("api.open-meteo.com"));
         assert!(summary.contains("隔離資料目錄"));
-        assert!(summary.contains("剪貼簿寫入：允許"));
+        assert!(summary.contains("剪貼簿寫入：允許（只在你點擊小工具時）"));
         assert!(summary.contains("開啟外部連結：禁止"));
+        assert!(summary.contains("只在你點擊小工具時執行"));
+        let links = parse("open_uri = true", "com.example.links");
+        assert!(
+            format_permission_consent_text(&links)
+                .contains("只接受 https:// 連結，且只在你點擊小工具時")
+        );
         assert!(summary.contains("立即鎖定這台電腦"));
         assert!(summary.contains("切換預設音訊輸出裝置"));
         assert!(!summary.contains("官方小工具的 ID"));

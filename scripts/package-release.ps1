@@ -66,8 +66,9 @@ try {
     foreach ($bin in $binaries) { Copy-Item (Join-Path $release $bin) $stage }
     # .cwasm 是原生碼：主程式只載入「本機編譯」或「列在主程式同目錄 bundled-packages.sha256」的 .cwasm。
     # 清單放在 deskkit-app.exe 旁邊（不放在任何套件資料夾內），能替換它的人本來就能替換主程式。
+    # 每行同時綁定 widget.cwasm 與 manifest.toml 的雜湊：發行後改動 Manifest（例如偷加權限）即不再受信任。
     $trustLines = New-Object System.Collections.Generic.List[string]
-    $trustLines.Add("# DeskKit $Version 隨主程式發行的官方小工具 widget.cwasm（SHA-256  widget-id）")
+    $trustLines.Add("# DeskKit $Version 隨主程式發行的官方小工具（widget.cwasm SHA-256  manifest.toml SHA-256  widget-id）")
     foreach ($dir in $packageDirs) {
         $manifestPath = Join-Path $dir.FullName "manifest.toml"
         $idLine = Select-String -Path $manifestPath -Pattern '^\s*id\s*=\s*"([^"]+)"' | Select-Object -First 1
@@ -78,7 +79,8 @@ try {
         Copy-Item $manifestPath $dest
         Copy-Item (Join-Path $dir.FullName "widget.cwasm") $dest
         $cwasmHash = (Get-FileHash -Algorithm SHA256 (Join-Path $dest "widget.cwasm")).Hash.ToLowerInvariant()
-        $trustLines.Add("$cwasmHash  $widgetId")
+        $manifestHash = (Get-FileHash -Algorithm SHA256 (Join-Path $dest "manifest.toml")).Hash.ToLowerInvariant()
+        $trustLines.Add("$cwasmHash  $manifestHash  $widgetId")
     }
     $bundledList = Join-Path $stage "bundled-packages.sha256"
     [IO.File]::WriteAllText($bundledList, (($trustLines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding $false))

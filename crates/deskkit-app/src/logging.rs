@@ -2,8 +2,9 @@
 //!
 //! - 位置：`%LOCALAPPDATA%\DeskKit\logs\deskkit.log`；超過 [`MAX_LOG_FILE_BYTES`]（1 MiB）時輪替為
 //!   `deskkit.1.log` … `deskkit.4.log`，連同目前的檔案最多保留 [`KEPT_LOG_FILES`]（5）份。
-//! - **UI 執行緒不做檔案 I/O**：`tracing` 每筆事件格式化後只放進有界佇列（[`LOG_QUEUE_CAPACITY`] 筆），
-//!   由背景執行緒寫檔與輪替；佇列滿時丟棄該筆並計數，之後補記一行「已略過 N 筆」，絕不阻塞呼叫端。
+//! - **UI 執行緒不做檔案 I/O**：`tracing` 每筆事件格式化後只放進有界佇列，由背景執行緒寫檔與輪替。
+//!   佇列同時以筆數（[`LOG_QUEUE_CAPACITY`]）與總位元組（[`LOG_QUEUE_MAX_BYTES`]）設限：大量的長訊息
+//!   也不會讓佇列吃掉大量記憶體。超過任一上限時丟棄該筆並計數，之後補記一行「已略過 N 筆」，絕不阻塞呼叫端。
 //! - 行程結束時 [`LogWriterGuard`] 送出結束訊號並等待背景執行緒寫完佇列。
 
 #![forbid(unsafe_code)]
@@ -12,7 +13,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 
@@ -24,6 +25,8 @@ pub const MAX_LOG_FILE_BYTES: u64 = 1024 * 1024;
 pub const KEPT_LOG_FILES: usize = 5;
 /// 背景寫檔佇列的容量（筆）。
 pub const LOG_QUEUE_CAPACITY: usize = 4096;
+/// 背景寫檔佇列中尚未寫出的日誌總位元組上限。
+pub const LOG_QUEUE_MAX_BYTES: usize = 1024 * 1024;
 
 /// 預設日誌目錄：`%LOCALAPPDATA%\DeskKit\logs`。
 #[must_use]
@@ -143,18 +146,50 @@ enum LogMessage {
     Shutdown,
 }
 
-/// 交給 `tracing_subscriber` 的非阻塞寫入端：每筆事件只做一次 `try_send`。
+/// 佇列的筆數與位元組計量（寫入端預留、背景執行緒寫出後歸還）。
+#[derive(Clone)]
+struct QueueBudget {
+    dropped: Arc<AtomicU64>,
+    queued_bytes: Arc<AtomicUsize>,
+    max_bytes: usize,
+}
+
+impl QueueBudget {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            dropped: Arc::new(AtomicU64::new(0)),
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
+            max_bytes: max_bytes.max(1),
+        }
+    }
+
+    /// 預留 `len` 位元組；超過上限時不預留並回傳 `false`。
+    fn try_reserve(&self, len: usize) -> bool {
+        let before = self.queued_bytes.fetch_add(len, Ordering::AcqRel);
+        if before.saturating_add(len) > self.max_bytes {
+            self.queued_bytes.fetch_sub(len, Ordering::AcqRel);
+            return false;
+        }
+        true
+    }
+
+    fn release(&self, len: usize) {
+        self.queued_bytes.fetch_sub(len, Ordering::AcqRel);
+    }
+}
+
+/// 交給 `tracing_subscriber` 的非阻塞寫入端：每筆事件只做一次位元組預留與 `try_send`。
 #[derive(Clone)]
 pub struct NonBlockingLog {
     tx: SyncSender<LogMessage>,
-    dropped: Arc<AtomicU64>,
+    budget: QueueBudget,
 }
 
 /// 單筆事件的暫存緩衝；`Drop` 時整筆送出（不會把一行拆成多筆）。
 pub struct PendingRecord {
     buf: Vec<u8>,
     tx: SyncSender<LogMessage>,
-    dropped: Arc<AtomicU64>,
+    budget: QueueBudget,
 }
 
 impl Write for PendingRecord {
@@ -174,10 +209,16 @@ impl Drop for PendingRecord {
             return;
         }
         let record = std::mem::take(&mut self.buf);
+        let len = record.len();
+        if !self.budget.try_reserve(len) {
+            self.budget.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         match self.tx.try_send(LogMessage::Record(record)) {
             Ok(()) => {}
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
+                self.budget.release(len);
+                self.budget.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -190,7 +231,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for NonBlockingLog {
         PendingRecord {
             buf: Vec::with_capacity(160),
             tx: self.tx.clone(),
-            dropped: Arc::clone(&self.dropped),
+            budget: self.budget.clone(),
         }
     }
 }
@@ -200,7 +241,14 @@ impl NonBlockingLog {
     #[cfg(test)]
     #[must_use]
     pub fn dropped_count(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.budget.dropped.load(Ordering::Relaxed)
+    }
+
+    /// 佇列中尚未寫出的位元組數（測試用）。
+    #[cfg(test)]
+    #[must_use]
+    pub fn queued_bytes(&self) -> usize {
+        self.budget.queued_bytes.load(Ordering::Acquire)
     }
 }
 
@@ -220,12 +268,13 @@ impl Drop for LogWriterGuard {
     }
 }
 
-fn run_writer(mut file: RotatingLogFile, rx: &Receiver<LogMessage>, dropped: &AtomicU64) {
+fn run_writer(mut file: RotatingLogFile, rx: &Receiver<LogMessage>, budget: &QueueBudget) {
     // `File` 沒有使用者層緩衝：每筆直接交給作業系統，行程異常結束時已寫出的內容不會遺失
     while let Ok(message) = rx.recv() {
         match message {
             LogMessage::Record(record) => {
-                let skipped = dropped.swap(0, Ordering::Relaxed);
+                budget.release(record.len());
+                let skipped = budget.dropped.swap(0, Ordering::Relaxed);
                 if skipped > 0 {
                     let note = format!("[deskkit-log] 佇列已滿，略過 {skipped} 筆日誌\n");
                     let _ = file.write_record(note.as_bytes());
@@ -237,7 +286,7 @@ fn run_writer(mut file: RotatingLogFile, rx: &Receiver<LogMessage>, dropped: &At
     }
     file.flush();
 }
-/// 開啟輪替日誌並啟動背景寫檔執行緒。
+/// 開啟輪替日誌並啟動背景寫檔執行緒；佇列最多 `capacity` 筆、合計 `queue_max_bytes` 位元組。
 ///
 /// # Errors
 /// 無法建立日誌目錄、開啟檔案或建立執行緒時回傳 I/O 錯誤（呼叫端應改為只輸出到主控台）。
@@ -246,18 +295,19 @@ pub fn spawn_rotating_log(
     max_bytes: u64,
     keep: usize,
     capacity: usize,
+    queue_max_bytes: usize,
 ) -> io::Result<(NonBlockingLog, LogWriterGuard)> {
     let file = RotatingLogFile::open(dir, max_bytes, keep)?;
     let (tx, rx) = mpsc::sync_channel::<LogMessage>(capacity.max(1));
-    let dropped = Arc::new(AtomicU64::new(0));
-    let worker_dropped = Arc::clone(&dropped);
+    let budget = QueueBudget::new(queue_max_bytes);
+    let worker_budget = budget.clone();
     let handle = thread::Builder::new()
         .name("deskkit-log-writer".to_string())
-        .spawn(move || run_writer(file, &rx, &worker_dropped))?;
+        .spawn(move || run_writer(file, &rx, &worker_budget))?;
     Ok((
         NonBlockingLog {
             tx: tx.clone(),
-            dropped,
+            budget,
         },
         LogWriterGuard {
             tx,
@@ -326,8 +376,14 @@ mod tests {
     #[test]
     fn background_writer_persists_records_and_flushes_on_shutdown() {
         let dir = temp_dir("writer");
-        let (writer, guard) =
-            spawn_rotating_log(&dir, MAX_LOG_FILE_BYTES, KEPT_LOG_FILES, 64).expect("spawn");
+        let (writer, guard) = spawn_rotating_log(
+            &dir,
+            MAX_LOG_FILE_BYTES,
+            KEPT_LOG_FILES,
+            64,
+            LOG_QUEUE_MAX_BYTES,
+        )
+        .expect("spawn");
         for i in 0..10 {
             let mut record = tracing_subscriber::fmt::MakeWriter::make_writer(&writer);
             write!(record, "event {i}").expect("buffer");
@@ -339,6 +395,7 @@ mod tests {
             assert!(text.contains(&format!("event {i} done\n")), "{text}");
         }
         assert_eq!(writer.dropped_count(), 0);
+        assert_eq!(writer.queued_bytes(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -348,13 +405,33 @@ mod tests {
         let (tx, _rx) = mpsc::sync_channel::<LogMessage>(1);
         let writer = NonBlockingLog {
             tx,
-            dropped: Arc::new(AtomicU64::new(0)),
+            budget: QueueBudget::new(LOG_QUEUE_MAX_BYTES),
         };
         for _ in 0..5 {
             let mut record = tracing_subscriber::fmt::MakeWriter::make_writer(&writer);
             writeln!(record, "x").expect("buffer");
         }
         assert_eq!(writer.dropped_count(), 4);
+        assert_eq!(writer.queued_bytes(), 2);
+    }
+
+    #[test]
+    fn many_large_records_stay_within_the_byte_budget() {
+        // 筆數上限很寬（4096），但每筆 64 KiB：總位元組上限先擋下
+        let (tx, _rx) = mpsc::sync_channel::<LogMessage>(LOG_QUEUE_CAPACITY);
+        let writer = NonBlockingLog {
+            tx,
+            budget: QueueBudget::new(LOG_QUEUE_MAX_BYTES),
+        };
+        let big = "x".repeat(64 * 1024);
+        for _ in 0..200 {
+            let mut record = tracing_subscriber::fmt::MakeWriter::make_writer(&writer);
+            writeln!(record, "{big}").expect("buffer");
+            assert!(writer.queued_bytes() <= LOG_QUEUE_MAX_BYTES);
+        }
+        assert!(writer.queued_bytes() <= LOG_QUEUE_MAX_BYTES);
+        // 1 MiB / (64 KiB + 1) = 15 筆放得進去，其餘丟棄
+        assert_eq!(writer.dropped_count(), 200 - 15);
     }
 
     #[test]

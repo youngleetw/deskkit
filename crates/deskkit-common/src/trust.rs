@@ -1,7 +1,7 @@
 //! 預編譯 `.cwasm` 的信任紀錄。
 //!
 //! `.cwasm` 是 wasmtime 產生的**原生機器碼**：反序列化一份偽造的 `.cwasm` 等於執行任意原生程式碼，
-//! 會繞過整個 WASM 沙盒。因此宿主只反序列化下列兩種來源的 `.cwasm`（以 `(widget-id, SHA-256)` 比對）：
+//! 會繞過整個 WASM 沙盒。因此宿主只反序列化下列兩種來源的 `.cwasm`：
 //!
 //! 1. **本機信任紀錄**（`%LOCALAPPDATA%\DeskKit\trusted-packages.sha256`）：只有在這台電腦上由
 //!    DeskKit 的編譯器（`wgt` 或含 JIT 的宿主）從 `widget.wasm` 預編譯出 `.cwasm` 時才會寫入。
@@ -10,7 +10,16 @@
 //!    `scripts/package-release.ps1` 依實際打包的檔案產生。它與 `deskkit-app.exe` 位於同一目錄，
 //!    能替換它的人本來就能直接替換主程式；套件資料夾內的任何檔案都不會被當成信任來源。
 //!
-//! 檔案格式（兩者相同）：每行 `<64 位小寫十六進位 SHA-256>  <widget-id>`，`#` 開頭為註解。
+//! **信任綁定 Manifest**：每個項目同時記錄 `.cwasm` 與 `manifest.toml` 的 SHA-256。權限宣告在
+//! `manifest.toml`，使用者同意的是那一份內容；事後改寫已安裝套件的 Manifest（例如偷加權限）會讓
+//! 雜湊不符，宿主即拒絕載入（`UntrustedArtifact`），必須重新安裝並再次同意。
+//!
+//! 檔案格式（兩者相同）：每行 `<.cwasm SHA-256>  <manifest.toml SHA-256>  <widget-id>`
+//! （皆為 64 位小寫十六進位），`#` 開頭為註解。舊版只有兩欄（`<SHA-256>  <widget-id>`）的行
+//! 一律略過、視為不受信任：重新執行 `scripts\build-widgets-aot.ps1` 或重新安裝即會寫入新格式。
+//!
+//! 本機信任紀錄的讀改寫以 `<檔名>.lock` 跨行程排他（見 [`crate::fs_lock`]），主程式啟動的 `wgt.exe`
+//! 與使用者另開的 `wgt` 同時安裝不會互相覆蓋。
 
 #![forbid(unsafe_code)]
 
@@ -20,8 +29,16 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
+
+use crate::fs_lock::{FileLock, lock_path_for};
+
+/// 等待本機信任紀錄鎖的上限。
+const TRUST_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+/// 鎖檔存在超過這麼久即視為遺留（持有者被強制結束）。持有鎖的區段只做一次小檔案讀改寫。
+const TRUST_LOCK_STALE_AFTER: Duration = Duration::from_secs(30);
 
 /// 隨主程式發行之官方套件雜湊清單檔名（位於主程式執行檔同一目錄）。
 pub const BUNDLED_TRUST_FILE: &str = "bundled-packages.sha256";
@@ -55,25 +72,47 @@ fn is_valid_widget_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-/// 解析信任清單文字；格式不符的行直接略過（絕不因此放寬信任）。
-fn parse_entries(text: &str) -> Vec<(String, String)> {
+/// 一筆信任項目：小工具 ID、`.cwasm` 雜湊、`manifest.toml` 雜湊（雜湊皆為小寫）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TrustEntry {
+    widget_id: String,
+    cwasm_sha256: String,
+    manifest_sha256: String,
+}
+
+impl TrustEntry {
+    fn new(widget_id: &str, cwasm_sha256: &str, manifest_sha256: &str) -> Self {
+        Self {
+            widget_id: widget_id.to_string(),
+            cwasm_sha256: cwasm_sha256.to_ascii_lowercase(),
+            manifest_sha256: manifest_sha256.to_ascii_lowercase(),
+        }
+    }
+}
+
+/// 解析信任清單文字；格式不符的行（含舊版兩欄格式）直接略過（絕不因此放寬信任）。
+fn parse_entries(text: &str) -> Vec<TrustEntry> {
     text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .filter_map(|line| {
             let mut parts = line.split_whitespace();
-            let hash = parts.next()?.to_ascii_lowercase();
+            let cwasm = parts.next()?.to_ascii_lowercase();
+            let manifest = parts.next()?.to_ascii_lowercase();
             let id = parts.next()?;
-            (parts.next().is_none() && is_sha256_hex(&hash) && is_valid_widget_id(id))
-                .then(|| (id.to_string(), hash))
+            (parts.next().is_none()
+                && is_sha256_hex(&cwasm)
+                && is_sha256_hex(&manifest)
+                && is_valid_widget_id(id))
+            .then(|| TrustEntry::new(id, &cwasm, &manifest))
         })
         .collect()
 }
 
-/// 可被宿主反序列化的 `.cwasm` 集合（以 `(widget-id, SHA-256)` 為鍵）。
+/// 可被宿主反序列化的 `.cwasm` 集合（以 `(widget-id, .cwasm SHA-256, manifest.toml SHA-256)` 為鍵）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrustedArtifacts {
-    entries: HashSet<(String, String)>,
+    entries: HashSet<TrustEntry>,
 }
 
 impl TrustedArtifacts {
@@ -110,9 +149,9 @@ impl TrustedArtifacts {
     }
 
     /// 加入單一項目（雜湊以小寫儲存）。
-    pub fn insert(&mut self, widget_id: &str, sha256: &str) {
+    pub fn insert(&mut self, widget_id: &str, cwasm_sha256: &str, manifest_sha256: &str) {
         self.entries
-            .insert((widget_id.to_string(), sha256.to_ascii_lowercase()));
+            .insert(TrustEntry::new(widget_id, cwasm_sha256, manifest_sha256));
     }
 
     /// 併入另一個集合。
@@ -120,11 +159,11 @@ impl TrustedArtifacts {
         self.entries.extend(other.entries);
     }
 
-    /// 指定小工具的 `.cwasm` 雜湊是否受信任。
+    /// 指定小工具的 `.cwasm` 與 `manifest.toml` 組合是否受信任（三者必須同時相符）。
     #[must_use]
-    pub fn is_trusted(&self, widget_id: &str, sha256: &str) -> bool {
+    pub fn is_trusted(&self, widget_id: &str, cwasm_sha256: &str, manifest_sha256: &str) -> bool {
         self.entries
-            .contains(&(widget_id.to_string(), sha256.to_ascii_lowercase()))
+            .contains(&TrustEntry::new(widget_id, cwasm_sha256, manifest_sha256))
     }
 
     /// 項目數。
@@ -154,49 +193,63 @@ pub fn default_local_trust_path() -> PathBuf {
     PathBuf::from(LOCAL_TRUST_FILE)
 }
 
-/// 把一個**由本機編譯器產生**的 `.cwasm` 雜湊寫入本機信任紀錄（原子 `.tmp` 替換）。
+/// 把一個**由本機編譯器產生**的 `.cwasm` 雜湊連同它所屬 `manifest.toml` 的雜湊寫入本機信任紀錄。
 ///
 /// 只應在本機剛以 `precompile_component` 從 `widget.wasm` 編譯出 `.cwasm` 後呼叫；
 /// 絕不可用於從外部取得的 `.cwasm`。同一小工具最多保留最近 [`MAX_LOCAL_ENTRIES_PER_WIDGET`] 筆。
 ///
+/// 讀改寫以 `<path>.lock` 跨行程排他，寫入採同目錄暫存檔再 `rename` 覆蓋（不會留下半份檔案）。
+///
 /// # Errors
-/// 參數格式不符或檔案寫入失敗時回傳 [`io::Error`]。
-pub fn record_local_trust(path: &Path, widget_id: &str, sha256: &str) -> io::Result<()> {
-    let hash = sha256.to_ascii_lowercase();
-    if !is_valid_widget_id(widget_id) || !is_sha256_hex(&hash) {
+/// 參數格式不符、等待鎖逾時或檔案寫入失敗時回傳 [`io::Error`]。
+pub fn record_local_trust(
+    path: &Path,
+    widget_id: &str,
+    cwasm_sha256: &str,
+    manifest_sha256: &str,
+) -> io::Result<()> {
+    let entry = TrustEntry::new(widget_id, cwasm_sha256, manifest_sha256);
+    if !is_valid_widget_id(widget_id)
+        || !is_sha256_hex(&entry.cwasm_sha256)
+        || !is_sha256_hex(&entry.manifest_sha256)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid widget id or SHA-256 for trust record",
         ));
     }
+    let _lock = FileLock::acquire(
+        &lock_path_for(path),
+        TRUST_LOCK_TIMEOUT,
+        TRUST_LOCK_STALE_AFTER,
+    )?;
     let existing = fs::read_to_string(path).unwrap_or_default();
-    let mut entries: Vec<(String, String)> = parse_entries(&existing)
+    let mut entries: Vec<TrustEntry> = parse_entries(&existing)
         .into_iter()
-        .filter(|(id, h)| !(id == widget_id && *h == hash))
+        .filter(|e| *e != entry)
         .collect();
-    entries.push((widget_id.to_string(), hash));
+    entries.push(entry);
     // 每個 ID 只保留最近幾筆（新項目在後）
-    let mut kept: Vec<(String, String)> = Vec::with_capacity(entries.len());
-    for (idx, entry) in entries.iter().enumerate() {
+    let mut kept: Vec<&TrustEntry> = Vec::with_capacity(entries.len());
+    for (idx, current) in entries.iter().enumerate() {
         let newer_same_id = entries[idx + 1..]
             .iter()
-            .filter(|(id, _)| *id == entry.0)
+            .filter(|e| e.widget_id == current.widget_id)
             .count();
         if newer_same_id < MAX_LOCAL_ENTRIES_PER_WIDGET {
-            kept.push(entry.clone());
+            kept.push(current);
         }
     }
 
     let mut text = String::from(
-        "# DeskKit 本機信任紀錄：只列出這台電腦從 widget.wasm 預編譯出的 widget.cwasm（SHA-256  widget-id）\n",
+        "# DeskKit 本機信任紀錄：只列出這台電腦從 widget.wasm 預編譯出的 widget.cwasm\n# 格式：<widget.cwasm SHA-256>  <manifest.toml SHA-256>  <widget-id>\n",
     );
-    for (id, h) in &kept {
-        let _ = writeln!(text, "{h}  {id}");
-    }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    for e in kept {
+        let _ = writeln!(
+            text,
+            "{}  {}  {}",
+            e.cwasm_sha256, e.manifest_sha256, e.widget_id
+        );
     }
     let tmp = path.with_extension("sha256.tmp");
     fs::write(&tmp, text)?;
@@ -208,6 +261,7 @@ mod tests {
     use super::*;
 
     const HASH_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const HASH_M: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
     #[test]
     fn sha256_matches_known_vector() {
@@ -218,15 +272,35 @@ mod tests {
     }
 
     #[test]
-    fn parse_ignores_malformed_lines() {
+    fn parse_ignores_malformed_and_legacy_lines() {
         let text = format!(
-            "# comment\n{HASH_A}  com.example.a\nnot-a-hash com.example.b\n{HASH_A}\n{HASH_A} ../evil\n{HASH_A} com.x extra\n"
+            "# comment\n{HASH_A}  {HASH_M}  com.example.a\n{HASH_A}  com.example.legacy\nnot-a-hash {HASH_M} com.example.b\n{HASH_A}\n{HASH_A} {HASH_M} ../evil\n{HASH_A} {HASH_M} com.x extra\n"
         );
         let trusted = TrustedArtifacts::parse(&text);
         assert_eq!(trusted.len(), 1);
-        assert!(trusted.is_trusted("com.example.a", HASH_A));
+        assert!(trusted.is_trusted("com.example.a", HASH_A, HASH_M));
         // 雜湊綁定 ID：同一份檔案冒用其他 ID 不受信任
-        assert!(!trusted.is_trusted("com.example.b", HASH_A));
+        assert!(!trusted.is_trusted("com.example.b", HASH_A, HASH_M));
+        // 綁定 Manifest：同一份 .cwasm 配上改過的 manifest.toml 不受信任
+        assert!(!trusted.is_trusted("com.example.a", HASH_A, &sha256_hex(b"edited")));
+        // 舊版兩欄格式的項目不受信任
+        assert!(!trusted.is_trusted("com.example.legacy", HASH_A, HASH_M));
+    }
+
+    #[test]
+    fn record_rewrites_legacy_file_into_the_new_format() {
+        let dir = env::temp_dir().join(format!("deskkit-trust-legacy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join(LOCAL_TRUST_FILE);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(&path, format!("{HASH_A}  com.example.legacy\n")).expect("legacy");
+        assert!(TrustedArtifacts::load_file(&path).is_empty());
+        record_local_trust(&path, "com.example.legacy", HASH_A, HASH_M).expect("record");
+        let loaded = TrustedArtifacts::load_file(&path);
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded.is_trusted("com.example.legacy", HASH_A, HASH_M));
+        assert!(!lock_path_for(&path).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -234,24 +308,64 @@ mod tests {
         let dir = env::temp_dir().join(format!("deskkit-trust-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join(LOCAL_TRUST_FILE);
-        assert!(record_local_trust(&path, "com.example.a", "zz").is_err());
-        assert!(record_local_trust(&path, "../evil", HASH_A).is_err());
+        assert!(record_local_trust(&path, "com.example.a", "zz", HASH_M).is_err());
+        assert!(record_local_trust(&path, "com.example.a", HASH_A, "zz").is_err());
+        assert!(record_local_trust(&path, "../evil", HASH_A, HASH_M).is_err());
 
-        record_local_trust(&path, "com.example.a", HASH_A).expect("record");
-        record_local_trust(&path, "com.example.a", HASH_A).expect("record twice");
+        record_local_trust(&path, "com.example.a", HASH_A, HASH_M).expect("record");
+        record_local_trust(&path, "com.example.a", HASH_A, HASH_M).expect("record twice");
         let loaded = TrustedArtifacts::load_file(&path);
         assert_eq!(loaded.len(), 1);
-        assert!(loaded.is_trusted("com.example.a", &HASH_A.to_ascii_uppercase()));
+        assert!(loaded.is_trusted(
+            "com.example.a",
+            &HASH_A.to_ascii_uppercase(),
+            &HASH_M.to_ascii_uppercase()
+        ));
 
         for i in 0..(MAX_LOCAL_ENTRIES_PER_WIDGET + 4) {
             let hash = sha256_hex(format!("build-{i}").as_bytes());
-            record_local_trust(&path, "com.example.b", &hash).expect("record b");
+            record_local_trust(&path, "com.example.b", &hash, HASH_M).expect("record b");
         }
         let loaded = TrustedArtifacts::load_file(&path);
         assert_eq!(loaded.len(), 1 + MAX_LOCAL_ENTRIES_PER_WIDGET);
-        assert!(!loaded.is_trusted("com.example.b", &sha256_hex(b"build-0")));
+        assert!(!loaded.is_trusted("com.example.b", &sha256_hex(b"build-0"), HASH_M));
         let newest = sha256_hex(format!("build-{}", MAX_LOCAL_ENTRIES_PER_WIDGET + 3).as_bytes());
-        assert!(loaded.is_trusted("com.example.b", &newest));
+        assert!(loaded.is_trusted("com.example.b", &newest, HASH_M));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_records_from_many_threads_are_all_kept() {
+        const THREADS: usize = 4;
+        const PER_THREAD: usize = 50;
+        let dir = env::temp_dir().join(format!("deskkit-trust-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join(LOCAL_TRUST_FILE);
+        std::thread::scope(|scope| {
+            for t in 0..THREADS {
+                let path = &path;
+                scope.spawn(move || {
+                    for i in 0..PER_THREAD {
+                        // 每筆用不同 ID，不受每 ID 最多 16 筆的限制影響
+                        let id = format!("com.example.t{t}-{i}");
+                        let hash = sha256_hex(id.as_bytes());
+                        record_local_trust(path, &id, &hash, HASH_M).expect("record");
+                    }
+                });
+            }
+        });
+        let loaded = TrustedArtifacts::load_file(&path);
+        assert_eq!(loaded.len(), THREADS * PER_THREAD);
+        for t in 0..THREADS {
+            for i in 0..PER_THREAD {
+                let id = format!("com.example.t{t}-{i}");
+                assert!(
+                    loaded.is_trusted(&id, &sha256_hex(id.as_bytes()), HASH_M),
+                    "{id} lost"
+                );
+            }
+        }
+        assert!(!lock_path_for(&path).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -265,7 +379,7 @@ mod tests {
         // 套件資料夾內的清單不是信任來源
         fs::write(
             packages.join(BUNDLED_TRUST_FILE),
-            format!("{HASH_A}  com.example.a\n"),
+            format!("{HASH_A}  {HASH_M}  com.example.a\n"),
         )
         .expect("write");
         let local = dir.join("local").join(LOCAL_TRUST_FILE);
@@ -274,11 +388,11 @@ mod tests {
 
         fs::write(
             exe_dir.join(BUNDLED_TRUST_FILE),
-            format!("{HASH_A}  com.example.a\n"),
+            format!("{HASH_A}  {HASH_M}  com.example.a\n"),
         )
         .expect("write");
         let trusted = TrustedArtifacts::load_for_host(Some(&exe_dir), &local);
-        assert!(trusted.is_trusted("com.example.a", HASH_A));
+        assert!(trusted.is_trusted("com.example.a", HASH_A, HASH_M));
         let _ = fs::remove_dir_all(&dir);
     }
 }
