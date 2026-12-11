@@ -6,6 +6,37 @@
 
 ## [未發佈]
 
+### 安全
+
+- 主程式只載入可信來源的 `widget.cwasm`：在這台電腦由 `widget.wasm` 編譯出來的（雜湊記在
+  `%LOCALAPPDATA%\DeskKit\trusted-packages.sha256`），或隨主程式發行、列在 `deskkit-app.exe` 同目錄
+  `bundled-packages.sha256` 的官方小工具。其他 `.cwasm` 在反序列化之前就會被拒絕，管理中心會標示「未經本機編譯」。
+- 安裝套件（管理中心或 `wgt install`）改為從 `widget.wasm` 在本機重新編譯，來源資料夾裡的 `.cwasm` 一律不使用。
+- `deskkit-action://` 宿主動作改為逐類授權：Manifest 新增 `[permissions] host_actions = [...]`
+  （`media.control`、`audio.control`、`power.lock`、`system.task_manager`、`devices.copy_report`、`notes.storage`、
+  `weather.sync`、`stocks.sync`、`calendar.sync`、`calendar.accounts`、`ai.usage`）。`open_uri` 只代表開啟外部連結。
+  沙盒與主程式分派時都會以呼叫者的 Manifest 檢查，未授權的請求會被拒絕並記錄。
+- 安裝同意視窗以白話列出每一類宿主動作與外部連結權限，並提醒作者名稱與 `com.deskkit.` 識別碼未經驗證。
+- 行事曆的登入憑證改為每個小工具各自保存；其他小工具無法使用或刪除官方行事曆的帳號。
+
+### 新增
+
+- Manifest 新增 `widget.wit_version`（小工具編譯時使用的 `deskkit:widget` 介面版本）。安裝與載入時會檢查
+  `min_host_version` 與 `wit_version`，不相容的套件會以清楚的訊息拒絕。
+- `wgt install` / `upgrade` 新增 `--packages-root`、`--trust-store`；`wgt pack` 新增 `--trust-id`；
+  `wgt list` 會列出因不相容被略過的套件；`deskkit-app` 新增 `--trust-store`。
+- `package-release.ps1` 產生 `bundled-packages.sha256`，並只憑這份清單再載入一次組裝結果做自檢。
+
+### 不相容變更
+
+- 以前用 `wgt install` 或管理中心安裝的第三方套件沒有本機信任紀錄，升級後會被拒絕載入；
+  請用含 `widget.wasm` 的套件資料夾重新安裝一次。只含 `widget.cwasm` 的套件不再能安裝。
+- 只宣告 `open_uri = true` 就呼叫 `deskkit-action://` 的第三方小工具會失去這些動作，需改宣告對應的 `host_actions`。
+- 未填 `wit_version` 的 Manifest 視為 `0.2.0`。
+- 舊版共用的行事曆憑證只會轉給官方行事曆（`com.deskkit.calendar`）。
+- `deskkit_common::package::install_or_upgrade_package`、`WasmComponentHost::preload_precompiled`、
+  `deskkit_connect::ActionContext` 的簽章有變更。
+
 ## [0.1.0] - 2026-12-11
 
 第一個可安裝的版本。

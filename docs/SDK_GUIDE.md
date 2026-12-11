@@ -285,10 +285,28 @@ fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
 | :--- | :--- | :--- |
 | `host_request_wakeup(at_ms)` | — | 預約下一次 `on_wakeup` 的時間（UNIX 毫秒）。只對下一次有效；宿主最多延後 60 秒，設定或時區變更時會立即喚醒 |
 | `host_kv_get(key)` / `host_kv_set(key, value)` | — | 每個小工具各自隔離的鍵值儲存，總量上限 64 KiB，重開機後仍在 |
-| `host_open_uri(uri)` | `open_uri = true` | 請宿主開啟連結 |
+| `host_open_uri("https://…")` | `open_uri = true` | 請宿主開啟外部連結 |
+| `host_open_uri("deskkit-action://…")` | `host_actions` 內對應的類別 | 請宿主代為執行系統動作（見下表） |
 | `host_clipboard_write_text(text)` | `clipboard_write = true` | 寫入剪貼簿 |
 
 這些函式在原生編譯（單元測試）時不做任何事：`host_kv_get` 回傳 `None`，其餘回傳 `Ok(())`。
+
+宿主動作（`deskkit-action://<類別>/<動作>`）逐類授權：`open_uri` 不包含任何宿主動作。沙盒在佇列請求時、
+主程式在執行前都會以呼叫者的 Manifest 檢查，未宣告的動作會回傳錯誤並寫入日誌。每一類都會以白話列在安裝同意視窗。
+
+| `host_actions` 權限 | 允許的動作 | 說明 |
+| :--- | :--- | :--- |
+| `media.control` | `media/play-pause`、`media/next`、`media/prev` | 控制正在播放的媒體 |
+| `audio.control` | `audio/vol-up`、`vol-down`、`mute`、`toggle-mute`、`set-default`、`device-adjust`、`device-mute`、`refresh-devices` | 調整音量與切換音訊裝置 |
+| `power.lock` | `power/lock` | 鎖定電腦 |
+| `system.task_manager` | `system/taskmgr` | 開啟工作管理員 |
+| `devices.copy_report` | `devices/copy-report` | 把設備電量報告複製到剪貼簿（另需 `clipboard_write = true`） |
+| `notes.storage` | `notes/save`、`notes/add` | 由宿主儲存便條內容 |
+| `weather.sync` / `stocks.sync` / `calendar.sync` | `weather/…`、`stocks/sync`、`calendar/sync` | 由宿主代為下載天氣、股價、行事曆資料 |
+| `calendar.accounts` | `calendar/connect`、`calendar/disconnect` | 登入或登出行事曆帳號（憑證依小工具隔離） |
+| `ai.usage` | `ai/fetch`、`ai/login`、`ai/logout` | 讀取 AI 服務用量（目前只開放官方小工具） |
+
+完整定義在 `crates/deskkit-common/src/host_actions.rs`（`KNOWN_HOST_ACTION_PERMISSIONS`）；未知的權限名稱會讓 `wgt verify` 失敗。
 
 降低喚醒頻率的標準寫法（畫面每分鐘才變一次）：
 
@@ -331,7 +349,8 @@ let now = LocalDateTime::from_unix_ms(timestamp_ms, self.offset_min);          /
 id = "com.example.hello"              # 反向網域格式，全域唯一；必須與 Widget::id() 相同
 name = "Hello 小工具"                  # 顯示名稱
 version = "0.1.0"                     # SemVer；升級時必須提高
-min_host_version = "0.1.0"            # 需要的最低 DeskKit 版本
+min_host_version = "0.1.0"            # 需要的最低 DeskKit 版本；比目前主程式新時，安裝與載入都會被拒絕
+wit_version = "0.2.0"                 # 編譯時使用的 deskkit:widget 介面版本（wit/widget.wit）；省略時視為 0.2.0
 sizes = ["small_2x2", "medium_4x2"]   # small_2x2 / medium_4x2 / large_4x4 / xlarge_6x4
 default_size = "small_2x2"            # 必須在 sizes 內
 description = "一句話說明"             # 顯示在管理中心
@@ -343,7 +362,8 @@ telemetry = []                        # 見第 5 節
 network_http = []                     # 保留欄位，目前沒有作用（見第 12 節）
 filesystem = "none"                   # "none" 或 "isolated_data"（專屬資料夾，上限 4 MiB）
 clipboard_write = false
-open_uri = false
+open_uri = false                      # 只代表開啟外部 https 連結
+host_actions = []                     # 宿主動作權限，見第 6 節，例如 ["media.control"]
 
 [refresh]
 mode = "on_wakeup"                    # "on_wakeup" / "telemetry_push" / "interval"
@@ -381,9 +401,14 @@ prompt_text = false                   # true 時先跳出文字輸入框，內�
 prompt_title = ""
 ```
 
-`wgt verify manifest.toml` 會檢查語法、ID 格式、版本號、尺寸、頻道名稱與設定項目。
+`wgt verify manifest.toml` 會檢查語法、ID 格式、版本號、尺寸、頻道名稱、宿主動作權限、設定項目，
+以及 `min_host_version` / `wit_version` 與目前 DeskKit 是否相容。
 
-安裝第三方套件時，管理中心會列出它宣告的權限並請使用者同意；之後才會載入。
+介面版本相容規則：主版號相同；`0.x` 期間次版號也必須相同；且小工具的版本不能比主程式的介面版本新。
+`min_host_version` 只比較 `主.次.修`（忽略 `-beta` 等預先發行標記）。
+
+安裝第三方套件時，管理中心會列出它宣告的權限並請使用者同意；之後才會載入。名稱、作者與 `widget-id` 是套件自行填寫的，
+未經驗證；以 `com.deskkit.` 開頭的第三方套件會額外顯示警告。
 
 ## 9. 沙盒限制
 
@@ -439,18 +464,30 @@ deskkit-app --packages-dir C:\work\hello-widget\dist --debug                 # �
 | 指令 | 說明 |
 | :--- | :--- |
 | `wgt new <目錄> <widget-id> <顯示名稱> [--sdk <DeskKit 原始碼目錄>]` | 建立專案。省略 `--sdk` 時依序使用環境變數 `DESKKIT_SDK_DIR`、目前目錄、`wgt.exe` 的上層目錄 |
-| `wgt build [專案目錄] [--install] [--force]` | 編譯、預編譯並輸出 `dist\<widget-id>\{manifest.toml, widget.cwasm}`；`--install` 順便安裝；`--force` 允許裝回較舊的版本 |
-| `wgt verify <manifest.toml>` | 檢查 Manifest |
-| `wgt install <套件資料夾> [--force]` | 安裝或升級到 `%LOCALAPPDATA%\DeskKit\packages\<widget-id>` |
+| `wgt build [專案目錄] [--install] [--force]` | 編譯、預編譯並輸出 `dist\<widget-id>\{manifest.toml, widget.wasm, widget.cwasm}`；`--install` 順便安裝；`--force` 允許裝回較舊的版本 |
+| `wgt verify <manifest.toml>` | 檢查 Manifest 與版本相容性 |
+| `wgt install <套件資料夾> [--force] [--packages-root <目錄>]` | 從 `widget.wasm` 在本機預編譯，安裝或升級到 `%LOCALAPPDATA%\DeskKit\packages\<widget-id>` |
 | `wgt upgrade <套件資料夾> [--force]` | 升級（檢查版本號有提高） |
 | `wgt uninstall <widget-id>` | 移除自行安裝的套件 |
-| `wgt list` | 列出找得到的所有套件與版本 |
-| `wgt pack <widget.wasm> <output.cwasm>` | 只做預編譯 |
-| `wgt pack-pkg <widget.wasm> <manifest.toml> <輸出資料夾>` | 由現成的 `.wasm` 組出套件資料夾 |
+| `wgt list` | 列出找得到的所有套件與版本，以及因不相容被略過的套件 |
+| `wgt pack <widget.wasm> <output.cwasm> [--trust-id <widget-id>]` | 只做預編譯；加 `--trust-id` 才會記入本機信任紀錄 |
+| `wgt pack-pkg <widget.wasm> <manifest.toml> <輸出資料夾>` | 由現成的 `.wasm` 組出套件資料夾，並把本機編譯的 `.cwasm` 記入信任紀錄 |
+
+所有指令都接受 `--trust-store <檔案>`，改用指定的信任紀錄（預設 `%LOCALAPPDATA%\DeskKit\trusted-packages.sha256`）。
 
 `wgt.exe` 隨安裝包提供（在 DeskKit 的安裝目錄內），也可以從原始碼建置：`cargo build --release -p deskkit-cli`。
+發行版主程式沒有編譯器，管理中心安裝套件時會呼叫同目錄的 `wgt.exe` 在本機預編譯。
 
-`widget.cwasm` 與產生它的 `wgt`（也就是 wasmtime）版本綁定：DeskKit 更新後若載入失敗，用新版的 `wgt` 重新 `build` 即可。
+### 預編譯檔的信任規則
+
+`widget.cwasm` 是原生機器碼，載入時無法在沙盒內檢查，所以主程式在反序列化之前會比對它的 SHA-256，只接受：
+
+1. 這台電腦由 `widget.wasm` 編譯出來的（`wgt install`、`wgt build`、`wgt pack-pkg`、管理中心安裝都會記錄）；
+2. 隨主程式發行、列在 `deskkit-app.exe` 同目錄 `bundled-packages.sha256` 的官方小工具。
+
+套件資料夾裡的任何清單都不會被採信；別人給你的 `.cwasm` 一律拒絕，管理中心會標示「未經本機編譯」，重新安裝一次即可。
+分享套件時請交出含 `widget.wasm` 的整個資料夾。`widget.cwasm` 也與產生它的 wasmtime 版本綁定：
+DeskKit 更新後若載入失敗，重新安裝或用新版的 `wgt` 重新 `build` 即可。
 
 ## 12. 目前做不到的事
 

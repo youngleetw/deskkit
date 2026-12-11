@@ -11,10 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use deskkit_common::trust::{TrustedArtifacts, sha256_hex};
 use deskkit_common::{
-    AlignMode, FlatNodeKind, FlatUiNode, JustifyMode, MaskedTelemetryBatch, PerformanceBatch,
-    ProcessSample, SemanticColor, StyleProps, ThemeMode, WidgetManifest, WidgetSize,
-    WirelessDeviceKind,
+    AlignMode, FlatNodeKind, FlatUiNode, HOST_ACTION_SCHEME, JustifyMode, MaskedTelemetryBatch,
+    PerformanceBatch, ProcessSample, SemanticColor, StyleProps, ThemeMode, WidgetManifest,
+    WidgetSize, WirelessDeviceKind,
 };
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap};
@@ -70,7 +71,8 @@ pub struct ComponentFrameContext {
 pub enum HostActionRequest {
     /// 寫入系統剪貼簿（需 `clipboard_write = true`）
     ClipboardWrite(String),
-    /// 開啟外部 URI 或宿主內建安全動作（需 `open_uri = true`）
+    /// 開啟外部 URI（需 `open_uri = true`）或宿主動作 `deskkit-action://…`
+    /// （需在 `[permissions].host_actions` 宣告對應權限）
     OpenUri(String),
 }
 
@@ -158,7 +160,17 @@ impl host_api::Host for ComponentStoreState {
     }
 
     fn open_uri(&mut self, uri: String) -> Result<(), String> {
-        if !self.manifest.permissions.open_uri {
+        if let Some(action_path) = uri.strip_prefix(HOST_ACTION_SCHEME) {
+            // 宿主動作：每一類動作需各自宣告的權限（open_uri 不再隱含任何宿主動作）
+            if let Err(denied) = self.manifest.authorize_host_action(action_path) {
+                tracing::warn!(
+                    widget_id = %self.manifest.widget.id,
+                    reason = %denied,
+                    "已拒絕小工具請求的未授權宿主動作"
+                );
+                return Err(denied.to_string());
+            }
+        } else if !self.manifest.permissions.open_uri {
             return Err("open_uri permission denied".to_string());
         }
         if self.pending_actions.len() < 8 {
@@ -200,11 +212,66 @@ pub struct WasmComponentHost {
     limits: SandboxLimits,
     data_root: Option<PathBuf>,
     component_cache: Mutex<HashMap<String, Component>>,
+    /// 允許反序列化的 `.cwasm`（`(widget-id, SHA-256)`）；預設為空，即拒絕所有 `.cwasm`
+    trusted: Mutex<TrustedArtifacts>,
     epoch_stop: Arc<AtomicBool>,
     epoch_thread: Option<JoinHandle<()>>,
 }
 
+/// 在反序列化前以信任集合驗證 `.cwasm` 位元組，通過後才交給 `Component::deserialize`。
+///
+/// 這是整個宿主唯一反序列化 `.cwasm` 的地方。
+fn deserialize_verified(
+    engine: &Engine,
+    trusted: &TrustedArtifacts,
+    widget_id: &str,
+    cwasm_bytes: &[u8],
+) -> Result<Component, RuntimeError> {
+    let sha256 = sha256_hex(cwasm_bytes);
+    if !trusted.is_trusted(widget_id, &sha256) {
+        tracing::warn!(
+            widget_id,
+            sha256 = %sha256,
+            "拒絕載入未通過信任驗證的 widget.cwasm"
+        );
+        return Err(RuntimeError::UntrustedArtifact(format!(
+            "widget.cwasm of '{widget_id}' (SHA-256 {sha256}) was not compiled on this machine and is not in the bundled list shipped with deskkit-app.exe; reinstall the package from its widget.wasm (DeskKit manager or `wgt install <package-dir>`)"
+        )));
+    }
+    // SAFETY: `Component::deserialize` 會把位元組當成原生機器碼載入，因此只接受可信產物。
+    // 上方已確認此位元組的 SHA-256 與 `widget_id` 一同存在於信任集合：該集合只由
+    // (1) 這台電腦的 DeskKit 編譯器從 `widget.wasm` 預編譯時寫入的本機信任紀錄，或
+    // (2) 與主程式同目錄、由發行流程產生的官方清單組成（見 `deskkit_common::trust`）。
+    // 雜湊比對與反序列化使用同一份記憶體內位元組，不存在檢查後檔案被替換的競態。
+    // wasmtime 另會檢查產物的引擎組態與目前處理器相容，不相容時回傳錯誤而非執行。
+    #[allow(unsafe_code)]
+    let component = unsafe { Component::deserialize(engine, cwasm_bytes) }
+        .map_err(|e| RuntimeError::WasmEngine(format!("AOT deserialize failed: {e}")))?;
+    Ok(component)
+}
+
 impl WasmComponentHost {
+    /// 以新的信任集合取代目前的集合（例如安裝新套件後重新讀取本機信任紀錄）。
+    pub fn set_trusted_artifacts(&self, trusted: TrustedArtifacts) {
+        if let Ok(mut guard) = self.trusted.lock() {
+            *guard = trusted;
+        }
+    }
+
+    /// 把一個**由本程序剛在本機編譯出**的 `.cwasm` 加入信任集合（僅存在記憶體）。
+    pub fn trust_artifact(&self, widget_id: &str, cwasm_sha256: &str) {
+        if let Ok(mut guard) = self.trusted.lock() {
+            guard.insert(widget_id, cwasm_sha256);
+        }
+    }
+
+    fn trusted_snapshot(&self) -> TrustedArtifacts {
+        self.trusted
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
     /// 建立共享 WASM Component 沙盒宿主引擎（純記憶體 KV，適用於無頭測試或 `wgt pack`）。
     ///
     /// # Errors
@@ -288,12 +355,16 @@ impl WasmComponentHost {
             limits,
             data_root,
             component_cache: Mutex::new(HashMap::new()),
+            trusted: Mutex::new(TrustedArtifacts::new()),
             epoch_stop,
             epoch_thread,
         })
     }
 
     /// 將標準 `wasm32-wasip2` Component `.wasm` 預編譯為本機 AOT `.cwasm` 二進位（供 `wgt pack` 與安裝快取使用）。
+    ///
+    /// 輸出不會自動加入信任集合；呼叫端須以 [`deskkit_common::trust::record_local_trust`]
+    /// 寫入本機信任紀錄，或以 [`Self::trust_artifact`] 只信任於本程序。
     ///
     /// # Errors
     /// WASM Component 格式無效或 AOT 預編譯失敗時回傳 [`RuntimeError::WasmEngine`]。
@@ -304,53 +375,61 @@ impl WasmComponentHost {
             .map_err(|e| RuntimeError::WasmEngine(format!("AOT precompile failed: {e}")))
     }
 
-    /// 載入並實例化預編譯之 AOT `.cwasm` 元件（**零 Cranelift JIT、毫秒級冷啟動**）。
+    /// 驗證信任後載入並實例化預編譯之 AOT `.cwasm` 元件（**零 Cranelift JIT、毫秒級冷啟動**）。
+    ///
+    /// `.cwasm` 的 SHA-256 必須與 `manifest.widget.id` 一同存在於信任集合
+    /// （[`Self::set_trusted_artifacts`] / [`Self::trust_artifact`]），否則拒絕反序列化。
     ///
     /// # Errors
-    /// 反序列化失敗或實例化違反沙盒資源限制時回傳 [`RuntimeError`]。
+    /// 未受信任時回傳 [`RuntimeError::UntrustedArtifact`]；反序列化失敗或實例化違反沙盒資源限制時回傳其他 [`RuntimeError`]。
     pub fn instantiate_precompiled(
         &self,
         manifest: WidgetManifest,
         cwasm_bytes: &[u8],
     ) -> Result<SandboxedComponentWidget, RuntimeError> {
-        // SAFETY: `.cwasm` 產物由本機同版本 `WasmComponentHost::precompile_component` 預編譯產生（或經簽章校驗）。
-        #[allow(unsafe_code)]
-        let component = unsafe { Component::deserialize(&self.engine, cwasm_bytes) }
-            .map_err(|e| RuntimeError::WasmEngine(format!("AOT deserialize failed: {e}")))?;
+        let component = {
+            let trusted = self
+                .trusted
+                .lock()
+                .map_err(|_| RuntimeError::WasmEngine("trust store lock poisoned".into()))?;
+            deserialize_verified(&self.engine, &trusted, &manifest.widget.id, cwasm_bytes)?
+        };
         self.instantiate_loaded_component(manifest, &component)
     }
 
-    /// 以多執行緒平行反序列化多個 AOT `.cwasm` 元件並放入快取（冷啟動加速）。
+    /// 以多執行緒平行驗證並反序列化多個 AOT `.cwasm` 元件放入快取（冷啟動加速）。
     ///
-    /// 之後以相同快取鍵呼叫 [`Self::instantiate_precompiled_cached`] 會直接命中快取。
-    /// 個別檔案失敗時略過（稍後的實例化會回報實際錯誤）；已在快取中的鍵不重複載入。
-    pub fn preload_precompiled(&self, entries: &[(String, PathBuf)]) {
-        let pending: Vec<&(String, PathBuf)> = {
+    /// `entries` 為 `(快取鍵, widget-id, .cwasm 路徑)`。之後以相同快取鍵呼叫
+    /// [`Self::instantiate_precompiled_cached`] 會直接命中快取。未受信任或讀取失敗的項目略過
+    /// （稍後的實例化會回報實際錯誤）；已在快取中的鍵不重複載入。
+    pub fn preload_precompiled(&self, entries: &[(String, String, PathBuf)]) {
+        let pending: Vec<&(String, String, PathBuf)> = {
             let Ok(guard) = self.component_cache.lock() else {
                 return;
             };
             let mut seen = std::collections::HashSet::new();
             entries
                 .iter()
-                .filter(|(key, _)| !guard.contains_key(key) && seen.insert(key.as_str()))
+                .filter(|(key, ..)| !guard.contains_key(key) && seen.insert(key.as_str()))
                 .collect()
         };
         if pending.len() < 2 {
             return;
         }
         let engine = &self.engine;
+        let trusted = self.trusted_snapshot();
+        let trusted = &trusted;
         let loaded: Vec<(String, Component)> = std::thread::scope(|scope| {
             let handles: Vec<_> = pending
                 .iter()
-                .map(|(key, path)| {
+                .map(|(key, widget_id, path)| {
                     scope.spawn(move || {
-                        // 讀入記憶體後再反序列化（不以檔案對映載入，避免執行期間鎖住套件檔而擋下升級／移除）。
+                        // 讀入記憶體後再驗證與反序列化（不以檔案對映載入，避免執行期間鎖住套件檔而擋下升級／移除，
+                        // 也確保驗證與載入的是同一份位元組）。
                         let bytes = std::fs::read(path).ok()?;
-                        // SAFETY: `.cwasm` 產物由本機同版本 `precompile_component` 預編譯產生（或經簽章校驗），
-                        // 與 `instantiate_precompiled_cached` 的信任前提相同。
-                        #[allow(unsafe_code)]
-                        let component = unsafe { Component::deserialize(engine, &bytes) };
-                        component.ok().map(|c| (key.clone(), c))
+                        deserialize_verified(engine, trusted, widget_id, &bytes)
+                            .ok()
+                            .map(|c| (key.clone(), c))
                     })
                 })
                 .collect();
@@ -369,8 +448,10 @@ impl WasmComponentHost {
     /// 透過快取鍵載入並實例化 AOT `.cwasm` 元件：同類型多個小工具實例共享單一 `Component` 程式碼頁，
     /// 大幅節省冷啟動反序列化時間與常駐記憶體。
     ///
+    /// 首次載入時與 [`Self::instantiate_precompiled`] 相同，必須先通過信任驗證。
+    ///
     /// # Errors
-    /// 載入位元組、反序列化或實例化失敗時回傳 [`RuntimeError`]。
+    /// 載入位元組、信任驗證（[`RuntimeError::UntrustedArtifact`]）、反序列化或實例化失敗時回傳 [`RuntimeError`]。
     pub fn instantiate_precompiled_cached<F>(
         &self,
         cache_key: &str,
@@ -387,10 +468,13 @@ impl WasmComponentHost {
         }
 
         let bytes = load_cwasm()?;
-        // SAFETY: `.cwasm` 產物由本機同版本 `WasmComponentHost::precompile_component` 預編譯產生（或經簽章校驗）。
-        #[allow(unsafe_code)]
-        let component = unsafe { Component::deserialize(&self.engine, &bytes) }
-            .map_err(|e| RuntimeError::WasmEngine(format!("AOT deserialize failed: {e}")))?;
+        let component = {
+            let trusted = self
+                .trusted
+                .lock()
+                .map_err(|_| RuntimeError::WasmEngine("trust store lock poisoned".into()))?;
+            deserialize_verified(&self.engine, &trusted, &manifest.widget.id, &bytes)?
+        };
         drop(bytes);
 
         let widget = self.instantiate_loaded_component(manifest, &component)?;
@@ -1039,5 +1123,138 @@ fn from_wit_node(n: wit_types::UiNode) -> FlatUiNode {
             },
         },
         accessible_label: n.accessible_label,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(permissions: &str) -> WidgetManifest {
+        WidgetManifest::from_toml_str(&format!(
+            r#"
+[widget]
+id = "com.example.untrusted"
+name = "Untrusted"
+version = "1.0.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2"]
+default_size = "small_2x2"
+
+[permissions]
+{permissions}
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 1000
+"#
+        ))
+        .expect("valid manifest")
+    }
+
+    fn store_state(manifest: WidgetManifest) -> ComponentStoreState {
+        let storage = WidgetStorageIsolation::in_memory(
+            manifest.widget.id.clone(),
+            manifest.permissions.filesystem,
+            1024,
+        );
+        ComponentStoreState {
+            manifest,
+            limits: StoreLimitsBuilder::new().build(),
+            wasi: WasiCtxBuilder::new().build(),
+            table: ResourceTable::new(),
+            storage,
+            http_quota: HttpTrafficQuota::new(Duration::from_secs(60), 1, 1024),
+            next_wakeup_ms: None,
+            pending_actions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn open_uri_permission_does_not_grant_host_actions() {
+        // 舊版官方 Manifest 的寫法：只宣告 open_uri
+        let mut state = store_state(manifest("open_uri = true"));
+        for uri in [
+            "deskkit-action://power/lock",
+            "deskkit-action://media/play-pause",
+            "deskkit-action://audio/set-default?{0.0.0.00000000}.{x}",
+            "deskkit-action://devices/copy-report",
+            "deskkit-action://calendar/sync",
+            "deskkit-action://ai/login?claude",
+        ] {
+            let res = host_api::Host::open_uri(&mut state, uri.to_string());
+            assert!(res.is_err(), "{uri} must be denied");
+        }
+        assert_eq!(state.pending_actions.len(), 0);
+        // 一般 https 連結仍由 open_uri 管控
+        assert!(host_api::Host::open_uri(&mut state, "https://example.com".into()).is_ok());
+        assert_eq!(state.pending_actions.len(), 1);
+    }
+
+    #[test]
+    fn declared_host_action_is_queued_but_others_are_not() {
+        let mut state = store_state(manifest(
+            r#"host_actions = ["media.control", "devices.copy_report"]"#,
+        ));
+        assert!(host_api::Host::open_uri(&mut state, "deskkit-action://media/next".into()).is_ok());
+        assert!(
+            host_api::Host::open_uri(&mut state, "deskkit-action://power/lock".into()).is_err()
+        );
+        // 剪貼簿報告另需 clipboard_write
+        let err =
+            host_api::Host::open_uri(&mut state, "deskkit-action://devices/copy-report".into())
+                .expect_err("clipboard_write missing");
+        assert!(err.contains("clipboard_write"));
+        // 未宣告 open_uri：外部連結被拒
+        assert!(host_api::Host::open_uri(&mut state, "https://example.com".into()).is_err());
+        assert_eq!(
+            state.pending_actions,
+            vec![HostActionRequest::OpenUri(
+                "deskkit-action://media/next".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn forged_cwasm_is_rejected_before_deserialize() {
+        let host = WasmComponentHost::new(crate::SandboxLimits::default()).expect("host");
+        let forged = b"\x7fELF definitely-not-a-cwasm but attacker controlled bytes";
+        let err = host
+            .instantiate_precompiled(manifest(""), forged)
+            .err()
+            .expect("forged cwasm must be rejected");
+        assert!(matches!(err, RuntimeError::UntrustedArtifact(_)));
+        assert!(err.to_string().contains("wgt install"));
+
+        // 雜湊不符：信任集合中有此小工具的其他雜湊，仍拒絕
+        host.trust_artifact("com.example.untrusted", &sha256_hex(b"some other build"));
+        assert!(matches!(
+            host.instantiate_precompiled(manifest(""), forged),
+            Err(RuntimeError::UntrustedArtifact(_))
+        ));
+        // 雜湊綁定 ID：其他小工具的信任項目不能拿來載入此檔
+        host.trust_artifact("com.example.other", &sha256_hex(forged));
+        assert!(matches!(
+            host.instantiate_precompiled(manifest(""), forged),
+            Err(RuntimeError::UntrustedArtifact(_))
+        ));
+        // 快取路徑同樣驗證
+        let cached = host.instantiate_precompiled_cached("k", manifest(""), || Ok(forged.to_vec()));
+        assert!(matches!(cached, Err(RuntimeError::UntrustedArtifact(_))));
+        // 平行預載不會把未受信任的檔案放進快取
+        let dir = std::env::temp_dir().join(format!("deskkit-forged-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("widget.cwasm");
+        std::fs::write(&path, forged).expect("write forged");
+        host.preload_precompiled(&[
+            ("a".into(), "com.example.untrusted".into(), path.clone()),
+            ("b".into(), "com.example.untrusted".into(), path),
+        ]);
+        assert!(
+            host.component_cache
+                .lock()
+                .is_ok_and(|cache| cache.is_empty())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

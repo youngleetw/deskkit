@@ -106,8 +106,14 @@ fn parse_job(action_path: &str, ctx: &ActionContext<'_>) -> Parsed {
         }
         _ => return Parsed::NotMine,
     };
+    // 帳號動作只受理官方 AI 用量小工具，且其 Manifest 必須宣告 `ai.usage`
     match job {
-        Some(job) if ctx.widget_id == WIDGET_ID => Parsed::Run(job),
+        Some(job)
+            if ctx.widget_id == WIDGET_ID
+                && ctx.permits(deskkit_common::host_actions::PERM_AI_USAGE) =>
+        {
+            Parsed::Run(job)
+        }
         _ => Parsed::Rejected,
     }
 }
@@ -297,12 +303,33 @@ mod tests {
             .collect()
     }
 
+    static GRANTED: std::sync::LazyLock<Vec<String>> =
+        std::sync::LazyLock::new(|| vec![deskkit_common::host_actions::PERM_AI_USAGE.to_string()]);
+
     fn ctx<'a>(widget_id: &'a str, config: &'a BTreeMap<String, String>) -> ActionContext<'a> {
         ActionContext {
             widget_id,
             config,
             data_dir: Path::new("."),
+            host_actions: &GRANTED,
         }
+    }
+
+    #[test]
+    fn rejects_account_actions_without_ai_usage_permission() {
+        let cfg = config(&[]);
+        let denied = ActionContext {
+            widget_id: WIDGET_ID,
+            config: &cfg,
+            data_dir: Path::new("."),
+            host_actions: &[],
+        };
+        // 即使 ID 相同，Manifest 未宣告 ai.usage 也不執行
+        assert_eq!(parse_job("ai/login?claude", &denied), Parsed::Rejected);
+        assert_eq!(parse_job("ai/fetch", &denied), Parsed::Rejected);
+        let (tx, rx) = mpsc::channel();
+        assert!(handle("ai/fetch", &denied, &tx));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

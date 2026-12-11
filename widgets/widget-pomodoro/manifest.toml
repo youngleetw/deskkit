@@ -3,6 +3,7 @@ id = "com.deskkit.pomodoro"
 name = "專注番茄鐘"
 version = "0.1.0"
 min_host_version = "0.1.0"
+wit_version = "0.2.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4"]
 default_size = "medium_4x2"
 description = "專注與休息的倒數計時"

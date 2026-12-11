@@ -369,6 +369,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "toml",
 ]
@@ -377,6 +378,7 @@ dependencies = [
 name = "deskkit-connect"
 version = "0.1.0"
 dependencies = [
+ "deskkit-common",
  "serde_json",
  "tracing",
  "windows",

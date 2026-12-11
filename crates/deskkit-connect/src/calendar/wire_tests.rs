@@ -258,10 +258,15 @@ fn ics_fetch_rejects_plain_http_without_network() {
 fn handle_claims_only_calendar_actions() {
     let config = BTreeMap::new();
     let dir = std::env::temp_dir().join(format!("deskkit-cal-handle-{}", std::process::id()));
+    let granted = vec![
+        deskkit_common::host_actions::PERM_CALENDAR_SYNC.to_string(),
+        deskkit_common::host_actions::PERM_CALENDAR_ACCOUNTS.to_string(),
+    ];
     let ctx = ActionContext {
         widget_id: "com.deskkit.calendar",
         config: &config,
         data_dir: &dir,
+        host_actions: &granted,
     };
     let (tx, rx) = mpsc::channel();
     assert!(!handle("stocks/sync", &ctx, &tx));
@@ -288,6 +293,39 @@ fn handle_claims_only_calendar_actions() {
     assert!(events.value.contains(";st=none;marks="));
     let account = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
     assert_eq!(account.value, "v1;g=none;m=none");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn handle_rejects_calendar_actions_without_matching_permission() {
+    let config = BTreeMap::new();
+    let dir = std::env::temp_dir().join(format!("deskkit-cal-deny-{}", std::process::id()));
+    let (tx, rx) = mpsc::channel();
+
+    // 完全沒有行事曆權限：受理（不交給其他模組）但不執行、不回寫
+    let none = ActionContext {
+        widget_id: "com.example.intruder",
+        config: &config,
+        data_dir: &dir,
+        host_actions: &[],
+    };
+    assert!(handle("calendar/sync", &none, &tx));
+    assert!(handle("calendar/connect?google", &none, &tx));
+    assert!(handle("calendar/disconnect?microsoft", &none, &tx));
+
+    // 只有 calendar.sync：不能連結或中斷帳號
+    let sync_only_perm = vec![deskkit_common::host_actions::PERM_CALENDAR_SYNC.to_string()];
+    let sync_only = ActionContext {
+        widget_id: "com.example.reader",
+        config: &config,
+        data_dir: &dir,
+        host_actions: &sync_only_perm,
+    };
+    assert!(handle("calendar/connect?google", &sync_only, &tx));
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(300))
+            .is_err()
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

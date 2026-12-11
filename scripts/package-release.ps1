@@ -35,11 +35,11 @@ try {
     $name = "DeskKit-$Version-windows-x64"
 
     if (-not $SkipBuild) {
-        Invoke-Step "[1/4] 建置全部官方小工具套件..." {
+        Invoke-Step "[1/5] 建置全部官方小工具套件..." {
             & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "scripts\build-widgets-aot.ps1")
         }
         # 發行版的主程式不含 JIT 編譯器：只載入預編譯好的 .cwasm
-        Invoke-Step "[2/4] 建置主程式（release，無 JIT）、登入輔助程式與 wgt..." {
+        Invoke-Step "[2/5] 建置主程式（release，無 JIT）、登入輔助程式與 wgt..." {
             cargo build --release --no-default-features -p deskkit-app
             if ($LASTEXITCODE -eq 0) { cargo build --release -p deskkit-login -p deskkit-cli }
         }
@@ -55,21 +55,40 @@ try {
             Where-Object { (Test-Path (Join-Path $_.FullName "manifest.toml")) -and (Test-Path (Join-Path $_.FullName "widget.cwasm")) })
     if ($packageDirs.Count -eq 0) { throw "target\packages 內沒有任何小工具套件" }
 
-    Invoke-Step "[3/4] 自檢：主程式載入全部套件（--dry-run）..." {
+    Invoke-Step "[3/5] 自檢：主程式載入全部套件（--dry-run）..." {
         & (Join-Path $release "deskkit-app.exe") --dry-run --packages-dir $packages | Out-Null
     }
 
-    Write-Host "[4/4] 組裝並壓縮 $name ..." -ForegroundColor Cyan
+    Write-Host "[4/5] 組裝 $name 並產生官方套件雜湊清單 ..." -ForegroundColor Cyan
     $stage = Join-Path $OutDir $name
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
     New-Item -ItemType Directory -Force -Path (Join-Path $stage "packages") | Out-Null
     foreach ($bin in $binaries) { Copy-Item (Join-Path $release $bin) $stage }
+    # .cwasm 是原生碼：主程式只載入「本機編譯」或「列在主程式同目錄 bundled-packages.sha256」的 .cwasm。
+    # 清單放在 deskkit-app.exe 旁邊（不放在任何套件資料夾內），能替換它的人本來就能替換主程式。
+    $trustLines = New-Object System.Collections.Generic.List[string]
+    $trustLines.Add("# DeskKit $Version 隨主程式發行的官方小工具 widget.cwasm（SHA-256  widget-id）")
     foreach ($dir in $packageDirs) {
+        $manifestPath = Join-Path $dir.FullName "manifest.toml"
+        $idLine = Select-String -Path $manifestPath -Pattern '^\s*id\s*=\s*"([^"]+)"' | Select-Object -First 1
+        if (-not $idLine) { throw "$manifestPath 找不到 widget id" }
+        $widgetId = $idLine.Matches[0].Groups[1].Value
         $dest = Join-Path $stage "packages\$($dir.Name)"
         New-Item -ItemType Directory -Force -Path $dest | Out-Null
-        Copy-Item (Join-Path $dir.FullName "manifest.toml") $dest
+        Copy-Item $manifestPath $dest
         Copy-Item (Join-Path $dir.FullName "widget.cwasm") $dest
+        $cwasmHash = (Get-FileHash -Algorithm SHA256 (Join-Path $dest "widget.cwasm")).Hash.ToLowerInvariant()
+        $trustLines.Add("$cwasmHash  $widgetId")
     }
+    $bundledList = Join-Path $stage "bundled-packages.sha256"
+    [IO.File]::WriteAllText($bundledList, (($trustLines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding $false))
+
+    # 只靠官方清單（指定一個不存在的本機信任紀錄）載入組裝好的套件，確認清單正確
+    $emptyTrust = Join-Path ([IO.Path]::GetTempPath()) ("deskkit-empty-trust-" + [Guid]::NewGuid().ToString("N") + ".sha256")
+    Invoke-Step "[5/5] 自檢：組裝結果只憑官方清單載入全部套件（--dry-run）..." {
+        & (Join-Path $stage "deskkit-app.exe") --dry-run --packages-dir (Join-Path $stage "packages") --trust-store $emptyTrust | Out-Null
+    }
+    if (Test-Path $emptyTrust) { Remove-Item -Force $emptyTrust }
     Copy-Item (Join-Path $repoRoot "scripts\install.ps1") $stage
     Copy-Item (Join-Path $repoRoot "scripts\uninstall.ps1") $stage
     foreach ($doc in @("LICENSE-MIT", "LICENSE-APACHE", "CHANGELOG.md")) {

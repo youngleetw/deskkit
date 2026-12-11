@@ -7,6 +7,11 @@
 //!
 //! 回寫給小工具的只有行程資料（[`build_events_wire`]）與帳號連結狀態
 //! （[`account_wire`]）；權杖、授權碼、用戶端密鑰與 ICS 網址不會出現在任何回寫或記錄中。
+//!
+//! 身分與權限：`sync` 需 Manifest 宣告 `calendar.sync`，`connect` / `disconnect` 需
+//! `calendar.accounts`。帳號權杖依**送出動作的小工具 ID** 分開保存
+//! （`secrets/calendar-<供應商>--<編碼後 ID>.bin`），一個小工具無法讀取、使用或刪除
+//! 另一個小工具連結的帳號；舊版共用權杖只會遷移給官方行事曆小工具。
 #![forbid(unsafe_code)]
 
 mod ics;
@@ -390,8 +395,15 @@ impl Job {
         });
     }
 
+    /// 舊版共用權杖遷移給官方行事曆小工具（其他小工具不受影響）。
+    fn adopt_legacy_tokens(&self) {
+        for provider in [Provider::Google, Provider::Microsoft] {
+            oauth::adopt_legacy_token(&self.widget_id, provider, &self.data_dir);
+        }
+    }
+
     fn account_label(&self, provider: Provider, failed: bool) -> &'static str {
-        if !oauth::is_connected(provider, &self.data_dir) {
+        if !oauth::is_connected(&self.widget_id, provider, &self.data_dir) {
             "none"
         } else if failed {
             "error"
@@ -416,12 +428,14 @@ impl Job {
         from_utc: i64,
         to_utc: i64,
     ) -> Option<Result<Vec<CalEvent>, AuthError>> {
-        if !oauth::is_connected(provider, &self.data_dir) {
+        if !oauth::is_connected(&self.widget_id, provider, &self.data_dir) {
             return None;
         }
         let result = oauth::client_config(provider, &self.config)
             .map_err(|_| AuthError::NeedsReconnect)
-            .and_then(|client| oauth::access_token(provider, &client, &self.data_dir))
+            .and_then(|client| {
+                oauth::access_token(&self.widget_id, provider, &client, &self.data_dir)
+            })
             .and_then(|token| {
                 let fetched = match provider {
                     Provider::Google => providers::fetch_google(&token, from_utc, to_utc),
@@ -512,7 +526,13 @@ impl Job {
         };
         let waiting = format!("請在瀏覽器登入 {}", provider.label());
         let on_waiting = || self.send_pending(provider, &waiting);
-        match oauth::run_connect(provider, &client, &self.data_dir, &on_waiting) {
+        match oauth::run_connect(
+            &self.widget_id,
+            provider,
+            &client,
+            &self.data_dir,
+            &on_waiting,
+        ) {
             Ok(()) => {
                 let done = format!("{} 日曆已連結", provider.label());
                 self.send_account(false, false, Some(&done));
@@ -532,7 +552,7 @@ impl Job {
     }
 
     fn disconnect(&self, provider: Provider) {
-        oauth::disconnect(provider, &self.data_dir);
+        oauth::disconnect(&self.widget_id, provider, &self.data_dir);
         let done = format!("{} 日曆已中斷連結", provider.label());
         self.send_account(false, false, Some(&done));
         self.sync();
@@ -552,6 +572,15 @@ pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<Liv
     ) {
         return false;
     }
+    // 以送出動作的小工具之 Manifest 檢查；權杖與行程資料皆以其 widget_id 隔離
+    let required = if verb == "sync" {
+        deskkit_common::host_actions::PERM_CALENDAR_SYNC
+    } else {
+        deskkit_common::host_actions::PERM_CALENDAR_ACCOUNTS
+    };
+    if !ctx.permits(required) {
+        return true;
+    }
     let job = Job {
         widget_id: ctx.widget_id.to_string(),
         data_dir: ctx.data_dir.to_path_buf(),
@@ -569,11 +598,20 @@ pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<Liv
         tx: tx.clone(),
     };
     match (verb, provider) {
-        ("connect", Some(provider)) => spawn_job("calendar-connect", move || job.connect(provider)),
+        ("connect", Some(provider)) => spawn_job("calendar-connect", move || {
+            job.adopt_legacy_tokens();
+            job.connect(provider);
+        }),
         ("disconnect", Some(provider)) => {
-            spawn_job("calendar-disconnect", move || job.disconnect(provider));
+            spawn_job("calendar-disconnect", move || {
+                job.adopt_legacy_tokens();
+                job.disconnect(provider);
+            });
         }
-        _ => spawn_job("calendar-sync", move || job.sync()),
+        _ => spawn_job("calendar-sync", move || {
+            job.adopt_legacy_tokens();
+            job.sync();
+        }),
     }
     true
 }

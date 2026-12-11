@@ -3,12 +3,17 @@
 //! 支援小工具獨立於主程式的完整生命週期：
 //! - `wgt new <dir> <widget-id> <display-name> [--sdk <DeskKit 原始碼目錄>]`：建立可獨立建置的小工具專案
 //! - `wgt build [專案目錄] [--install] [--force]`：編譯、AOT 預編譯並打包成 `dist/<widget-id>`，可順便安裝
-//! - `wgt verify <manifest.toml>`：驗證 Manifest 語法、權限與獨立設定 Schema
-//! - `wgt pack <widget.wasm> <output.cwasm>`：AOT 預編譯為單一 `.cwasm`
-//! - `wgt pack-pkg <widget.wasm> <manifest.toml> <out-pkg-dir>`：打包自包含獨立套件目錄
-//! - `wgt install <pkg-dir> [--force]` / `wgt upgrade <pkg-dir> [--force]`：原子化獨立安裝或升級套件
+//! - `wgt verify <manifest.toml>`：驗證 Manifest 語法、權限、獨立設定 Schema 與宿主版本相容性
+//! - `wgt pack <widget.wasm> <output.cwasm> [--trust-id <widget-id>]`：AOT 預編譯為單一 `.cwasm`
+//! - `wgt pack-pkg <widget.wasm> <manifest.toml> <out-pkg-dir>`：打包套件目錄（`widget.wasm` 供散佈，
+//!   另附本機預編譯的 `widget.cwasm` 並記入本機信任紀錄）
+//! - `wgt install <pkg-dir> [--force]` / `wgt upgrade <pkg-dir> [--force]`：從 `widget.wasm` 在本機預編譯後
+//!   原子化安裝或升級（來源資料夾的 `.cwasm` 一律不使用）
 //! - `wgt uninstall <widget-id>`：移除使用者獨立安裝之套件
 //! - `wgt list`：列出本機已探索之全部小工具套件與版本
+//!
+//! 共用選項：`--trust-store <檔案>` 改用指定的本機信任紀錄；`install` 另可用 `--packages-root <目錄>`
+//! 指定安裝根目錄（預設 `%LOCALAPPDATA%\DeskKit\packages`）。
 
 #![forbid(unsafe_code)]
 
@@ -19,12 +24,21 @@ use std::process::Command;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use deskkit_common::WidgetManifest;
 use deskkit_common::package::{
-    PACKAGE_CWASM_FILE, PACKAGE_MANIFEST_FILE, PackageRegistry, PackageSource,
-    default_user_packages_dir, install_or_upgrade_package, load_package_dir, uninstall_package,
+    PACKAGE_CWASM_FILE, PACKAGE_MANIFEST_FILE, PACKAGE_WASM_FILE, PackageRegistry, PackageSource,
+    default_user_packages_dir, install_or_upgrade_package, load_package_source_dir,
+    uninstall_package,
+};
+use deskkit_common::trust::{default_local_trust_path, record_local_trust, sha256_hex};
+use deskkit_common::{
+    WidgetManifest, format_permission_consent_text, host_version, host_wit_version,
 };
 use deskkit_runtime::{SandboxLimits, WasmComponentHost};
+
+/// 本機信任紀錄位置（`--trust-store` 可覆寫）。
+fn trust_store_path(args: &[String]) -> PathBuf {
+    flag_value(args, "--trust-store").map_or_else(default_local_trust_path, PathBuf::from)
+}
 
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
@@ -41,9 +55,9 @@ fn main() -> Result<()> {
                 .get(2)
                 .filter(|a| !a.starts_with("--"))
                 .map_or_else(|| PathBuf::from("."), PathBuf::from);
-            let pkg_dir = build_widget_project(&dir)?;
+            let pkg_dir = build_widget_project(&dir, &trust_store_path(&args))?;
             if args.iter().any(|a| a == "--install") {
-                install_or_upgrade_cli(&pkg_dir, args.iter().any(|a| a == "--force"))?;
+                install_or_upgrade_cli(&pkg_dir, &args)?;
             } else {
                 println!("  安裝到本機: wgt install {}", pkg_dir.display());
             }
@@ -56,9 +70,19 @@ fn main() -> Result<()> {
         }
         Some("pack") => {
             let (Some(input_str), Some(output_str)) = (args.get(2), args.get(3)) else {
-                bail!("用法: wgt pack <widget.wasm> <output.cwasm>");
+                bail!("用法: wgt pack <widget.wasm> <output.cwasm> [--trust-id <widget-id>]");
             };
-            pack_aot_component(Path::new(input_str), Path::new(output_str))?;
+            let sha256 = pack_aot_component(Path::new(input_str), Path::new(output_str))?;
+            if let Some(id) = flag_value(&args, "--trust-id") {
+                let trust = trust_store_path(&args);
+                record_local_trust(&trust, id, &sha256)
+                    .with_context(|| format!("無法寫入本機信任紀錄: {}", trust.display()))?;
+                println!("[OK] 已將 {id} 的此份 .cwasm 記入本機信任紀錄");
+            } else {
+                println!(
+                    "  注意：此 .cwasm 未記入信任紀錄，DeskKit 不會載入它；要安裝請用 wgt pack-pkg / wgt install"
+                );
+            }
         }
         Some("pack-pkg") => {
             let (Some(wasm_str), Some(manifest_str), Some(out_dir_str)) =
@@ -70,14 +94,16 @@ fn main() -> Result<()> {
                 Path::new(wasm_str),
                 Path::new(manifest_str),
                 Path::new(out_dir_str),
+                &trust_store_path(&args),
             )?;
         }
         Some("install" | "upgrade") => {
             let Some(pkg_str) = args.get(2) else {
-                bail!("用法: wgt install <pkg-dir> [--force]");
+                bail!(
+                    "用法: wgt install <pkg-dir> [--force] [--packages-root <目錄>] [--trust-store <檔案>]"
+                );
             };
-            let force = args.iter().any(|a| a == "--force");
-            install_or_upgrade_cli(Path::new(pkg_str), force)?;
+            install_or_upgrade_cli(Path::new(pkg_str), &args)?;
         }
         Some("uninstall") => {
             let Some(id) = args.get(2) else {
@@ -93,56 +119,58 @@ fn main() -> Result<()> {
         Some("list") => {
             list_packages();
         }
-        _ => {
-            println!(
-                "DeskKit Widget Package CLI (wgt) v{}",
-                env!("CARGO_PKG_VERSION")
-            );
-            println!("可用指令:");
-            println!(
-                "  wgt new <dir> <id> <name> [--sdk <DeskKit 目錄>]   建立可獨立建置的小工具專案"
-            );
-            println!(
-                "  wgt build [專案目錄] [--install] [--force]        編譯並打包成 dist/<id>（可順便安裝）"
-            );
-            println!(
-                "  wgt verify <manifest.toml>                        驗證 Manifest 與設定 Schema"
-            );
-            println!("  wgt pack <widget.wasm> <output.cwasm>             AOT 預編譯為單一 .cwasm");
-            println!(
-                "  wgt pack-pkg <wasm> <manifest.toml> <pkg-dir>     打包自包含可安裝套件目錄"
-            );
-            println!(
-                "  wgt install <pkg-dir> [--force]                   獨立安裝或升級小工具套件"
-            );
-            println!(
-                "  wgt upgrade <pkg-dir> [--force]                   獨立升級已安裝套件（驗證 SemVer）"
-            );
-            println!("  wgt uninstall <widget-id>                         移除使用者獨立安裝套件");
-            println!(
-                "  wgt list                                          列出全部已發現之小工具套件"
-            );
-        }
+        _ => print_usage(),
     }
     Ok(())
 }
 
-fn install_or_upgrade_cli(pkg_dir: &Path, force: bool) -> Result<()> {
-    let candidate = load_package_dir(pkg_dir, PackageSource::UserInstalled)
+fn print_usage() {
+    println!(
+        "DeskKit Widget Package CLI (wgt) v{}",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!("可用指令:");
+    println!("  wgt new <dir> <id> <name> [--sdk <DeskKit 目錄>]   建立可獨立建置的小工具專案");
+    println!(
+        "  wgt build [專案目錄] [--install] [--force]        編譯並打包成 dist/<id>（可順便安裝）"
+    );
+    println!("  wgt verify <manifest.toml>                        驗證 Manifest 與設定 Schema");
+    println!("  wgt pack <widget.wasm> <output.cwasm>             AOT 預編譯為單一 .cwasm");
+    println!("  wgt pack-pkg <wasm> <manifest.toml> <pkg-dir>     打包可散佈套件（widget.wasm）");
+    println!(
+        "  wgt install <pkg-dir> [--force]                   在本機預編譯並安裝或升級小工具套件"
+    );
+    println!(
+        "  wgt upgrade <pkg-dir> [--force]                   獨立升級已安裝套件（驗證 SemVer）"
+    );
+    println!("  wgt uninstall <widget-id>                         移除使用者獨立安裝套件");
+    println!("  wgt list                                          列出全部已發現之小工具套件");
+    println!(
+        "  共用選項: --trust-store <檔案>（本機信任紀錄）；install 另有 --packages-root <目錄>"
+    );
+}
+
+fn install_or_upgrade_cli(pkg_dir: &Path, args: &[String]) -> Result<()> {
+    let force = args.iter().any(|a| a == "--force");
+    let candidate = load_package_source_dir(pkg_dir)
         .with_context(|| format!("候選套件驗證失敗: {}", pkg_dir.display()))?;
     println!(
-        "[權限審核] {} v{} | 遙測: {:?} | 網路白名單: {:?} | 檔案系統: {:?} | 剪貼簿={} | URI={}",
-        candidate.id(),
-        candidate.version(),
-        candidate.manifest.permissions.telemetry,
-        candidate.manifest.permissions.network_http,
-        candidate.manifest.permissions.filesystem,
-        candidate.manifest.permissions.clipboard_write,
-        candidate.manifest.permissions.open_uri
+        "[權限審核]\n{}\n",
+        format_permission_consent_text(&candidate.manifest)
     );
-    let user_root = default_user_packages_dir();
-    let outcome = install_or_upgrade_package(pkg_dir, &user_root, force)
+    let user_root =
+        flag_value(args, "--packages-root").map_or_else(default_user_packages_dir, PathBuf::from);
+    let trust = trust_store_path(args);
+    let host = WasmComponentHost::new(SandboxLimits::default())
+        .context("無法初始化 WASM Component AOT 預編譯引擎")?;
+    let precompile = |wasm: &[u8]| host.precompile_component(wasm).map_err(|e| e.to_string());
+    let outcome = install_or_upgrade_package(pkg_dir, &user_root, &trust, force, &precompile)
         .with_context(|| format!("安裝/升級套件失敗: {}", pkg_dir.display()))?;
+    println!(
+        "[OK] 已在本機從 {PACKAGE_WASM_FILE} 預編譯，SHA-256 {} 已記入 {}",
+        outcome.cwasm_sha256,
+        trust.display()
+    );
     if let Some(prev) = outcome.previous_version {
         println!(
             "[OK] 已獨立升級 {} (v{} -> v{}) 至 {}",
@@ -168,19 +196,36 @@ fn verify_manifest(path: &Path) -> Result<()> {
     let manifest = WidgetManifest::from_toml_str(&raw)
         .with_context(|| format!("Manifest 驗證失敗: {}", path.display()))?;
 
+    manifest
+        .check_host_compatibility()
+        .with_context(|| format!("Manifest 與此版 DeskKit 不相容: {}", path.display()))?;
+    if manifest.widget.wit_version.is_none() {
+        println!(
+            "[提醒] 未填 widget.wit_version，視為 {}；建議填入 wit_version = \"{}\"",
+            deskkit_common::LEGACY_WIT_VERSION,
+            host_wit_version()
+        );
+    }
+
     println!(
-        "[OK] {} v{} ({} 種尺寸, {} 項遙測權限, {} 項獨立設定, {} 項動作)",
+        "[OK] {} v{} ({} 種尺寸, {} 項遙測權限, {} 項宿主動作權限, {} 項獨立設定, {} 項動作；需要 DeskKit ≥ {}，WIT {}；目前宿主 {}、WIT {})",
         manifest.widget.id,
         manifest.widget.version,
         manifest.widget.sizes.len(),
         manifest.permissions.telemetry.len(),
+        manifest.permissions.host_actions.len(),
         manifest.config.len(),
-        manifest.actions.len()
+        manifest.actions.len(),
+        manifest.widget.min_host_version,
+        manifest.effective_wit_version(),
+        host_version(),
+        host_wit_version()
     );
     Ok(())
 }
 
-fn pack_aot_component(input: &Path, output: &Path) -> Result<()> {
+/// AOT 預編譯單一元件；回傳輸出 `.cwasm` 的 SHA-256。
+fn pack_aot_component(input: &Path, output: &Path) -> Result<String> {
     let started = Instant::now();
     let wasm_bytes =
         fs::read(input).with_context(|| format!("無法讀取 WASM 元件: {}", input.display()))?;
@@ -206,10 +251,19 @@ fn pack_aot_component(input: &Path, output: &Path) -> Result<()> {
         cwasm.len() / 1024,
         started.elapsed().as_secs_f64() * 1000.0
     );
-    Ok(())
+    Ok(sha256_hex(&cwasm))
 }
 
-fn pack_widget_package(wasm_path: &Path, manifest_path: &Path, out_dir: &Path) -> Result<()> {
+/// 打包套件目錄：`manifest.toml` + `widget.wasm`（散佈用）+ 本機預編譯的 `widget.cwasm`。
+///
+/// `widget.cwasm` 是在這台電腦從 `widget.wasm` 編譯出來的，因此記入本機信任紀錄，
+/// 讓開發中的 `target\packages` 可直接由宿主載入；別台電腦安裝這個資料夾時會忽略它並重新編譯。
+fn pack_widget_package(
+    wasm_path: &Path,
+    manifest_path: &Path,
+    out_dir: &Path,
+    trust_store: &Path,
+) -> Result<()> {
     let raw_manifest = fs::read_to_string(manifest_path)
         .with_context(|| format!("無法讀取 Manifest: {}", manifest_path.display()))?;
     let manifest = WidgetManifest::from_toml_str(&raw_manifest)
@@ -217,12 +271,17 @@ fn pack_widget_package(wasm_path: &Path, manifest_path: &Path, out_dir: &Path) -
 
     fs::create_dir_all(out_dir)?;
     let out_manifest = out_dir.join(PACKAGE_MANIFEST_FILE);
+    let portable_component = out_dir.join(PACKAGE_WASM_FILE);
     let out_cwasm = out_dir.join(PACKAGE_CWASM_FILE);
     fs::write(&out_manifest, &raw_manifest)?;
-    pack_aot_component(wasm_path, &out_cwasm)?;
+    fs::copy(wasm_path, &portable_component)
+        .with_context(|| format!("無法複製 WASM 元件: {}", wasm_path.display()))?;
+    let sha256 = pack_aot_component(wasm_path, &out_cwasm)?;
+    record_local_trust(trust_store, &manifest.widget.id, &sha256)
+        .with_context(|| format!("無法寫入本機信任紀錄: {}", trust_store.display()))?;
 
     println!(
-        "[OK] 已打包獨立套件 {} v{} -> {}",
+        "[OK] 已打包獨立套件 {} v{} -> {}（散佈時交出整個資料夾；對方安裝時會從 {PACKAGE_WASM_FILE} 重新編譯）",
         manifest.widget.id,
         manifest.widget.version,
         out_dir.display()
@@ -261,6 +320,14 @@ fn list_packages() {
             pkg.manifest.config.len(),
             pkg.manifest.permissions.telemetry.len(),
             pkg.package_dir.display()
+        );
+    }
+    for rejected in reg.rejected() {
+        println!(
+            "  ! {:<28} 已略過（{}）：{}",
+            rejected.widget_id,
+            rejected.package_dir.display(),
+            rejected.reason
         );
     }
 }
@@ -346,7 +413,7 @@ fn project_target_dir(project: &Path) -> PathBuf {
 }
 
 /// 編譯小工具專案為 WASM Component、AOT 預編譯並打包成 `<專案>/dist/<widget-id>`；回傳套件目錄。
-fn build_widget_project(project: &Path) -> Result<PathBuf> {
+fn build_widget_project(project: &Path, trust_store: &Path) -> Result<PathBuf> {
     let manifest_path = project.join(PACKAGE_MANIFEST_FILE);
     let raw_manifest = fs::read_to_string(&manifest_path).with_context(|| {
         format!(
@@ -393,7 +460,7 @@ fn build_widget_project(project: &Path) -> Result<PathBuf> {
     }
     println!("[2/2] AOT 預編譯並打包 ...");
     let pkg_dir = project.join("dist").join(&manifest.widget.id);
-    pack_widget_package(&wasm, &manifest_path, &pkg_dir)?;
+    pack_widget_package(&wasm, &manifest_path, &pkg_dir, trust_store)?;
     Ok(pkg_dir)
 }
 
@@ -457,12 +524,15 @@ deskkit-sdk = {{ path = "{sdk_path}" }}
 {workspace_section}"#
     );
 
+    let host = host_version();
+    let wit = host_wit_version();
     let manifest_toml = format!(
         r##"[widget]
 id = "{widget_id}"
 name = "{display_name}"
 version = "0.1.0"
-min_host_version = "0.1.0"
+min_host_version = "{host}"
+wit_version = "{wit}"
 sizes = ["small_2x2", "medium_4x2"]
 default_size = "small_2x2"
 description = "獨立開發與安裝的 DeskKit 小工具套件"
@@ -473,6 +543,8 @@ accent_color = "#0A84FF"
 telemetry = []
 network_http = []
 filesystem = "none"
+# 請 DeskKit 代為執行的系統動作（例如 "media.control"）；每一類都會列在安裝同意視窗
+host_actions = []
 
 [refresh]
 mode = "on_wakeup"
