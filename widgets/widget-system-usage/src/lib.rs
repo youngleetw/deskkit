@@ -52,6 +52,7 @@ enum ChartStyle {
 /// 系統使用量小工具實例狀態。
 #[derive(Debug)]
 pub struct SystemUsageWidget {
+    config_memory: deskkit_sdk::ConfigMemory,
     cpu_pct: f32,
     cpu_freq_mhz: u32,
     cpu_cores: u16,
@@ -76,9 +77,14 @@ pub struct SystemUsageWidget {
     high_load_threshold: f32,
 }
 
+/// 可被卡片動作改變的設定鍵：只在設定值與上次收到的不同時才套用（見 `deskkit_sdk::ConfigMemory`），
+/// 宿主推送內容沒變的完整設定時，不把卡片上切換過的狀態改回去。
+const ACTION_MIRRORED_KEYS: &[&str] = &["display_mode", "chart_style"];
+
 impl Default for SystemUsageWidget {
     fn default() -> Self {
         Self {
+            config_memory: deskkit_sdk::ConfigMemory::default(),
             cpu_pct: 0.0,
             cpu_freq_mhz: 0,
             cpu_cores: 0,
@@ -112,6 +118,9 @@ impl SystemUsageWidget {
     }
 
     fn apply_config(&mut self, config: &str) {
+        let config = self
+            .config_memory
+            .changed_only(config, ACTION_MIRRORED_KEYS);
         for line in config.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 let val = v.trim();

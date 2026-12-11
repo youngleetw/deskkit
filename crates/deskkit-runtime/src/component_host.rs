@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use deskkit_common::host_actions::is_safe_external_uri;
 use deskkit_common::trust::{TrustedArtifacts, sha256_hex};
 use deskkit_common::{
     AlignMode, FlatNodeKind, FlatUiNode, HOST_ACTION_SCHEME, JustifyMode, MaskedTelemetryBatch,
@@ -22,9 +21,8 @@ use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap};
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
-use crate::isolation::{
-    DEFAULT_HTTP_WINDOW_SECS, HttpTrafficQuota, WidgetStorageIsolation, is_blocked_ssrf_host,
-};
+use crate::isolation::{WidgetStorageIsolation, is_blocked_ssrf_host};
+use crate::link_policy::{authorize_external_link, parse_https_url};
 use crate::widget_log::{WidgetLogLevel, WidgetLogLimiter, emit_widget_log};
 use crate::{CircuitState, ExecutionMetrics, RuntimeError, SandboxLimits, WidgetCircuitBreaker};
 
@@ -121,7 +119,6 @@ struct ComponentStoreState {
     wasi: WasiCtx,
     table: ResourceTable,
     storage: WidgetStorageIsolation,
-    http_quota: HttpTrafficQuota,
     next_wakeup_ms: Option<u64>,
     pending_actions: Vec<QueuedHostAction>,
     /// 目前是否正在執行使用者點擊觸發的 `on-action`
@@ -233,37 +230,11 @@ impl host_api::Host for ComponentStoreState {
     }
 
     fn http_fetch(&mut self, req: host_api::HttpRequest) -> Result<host_api::HttpResponse, String> {
-        if !req.url.starts_with("https://") {
-            return Err("http_fetch only allows HTTPS endpoints".to_string());
-        }
-        let host = extract_domain(&req.url).ok_or_else(|| "invalid URL".to_string())?;
-        if is_blocked_ssrf_host(host) {
-            return Err(format!("http_fetch rejected restricted host '{host}'"));
-        }
-        let allowed = self
-            .manifest
-            .permissions
-            .network_http
-            .iter()
-            .any(|d| d.eq_ignore_ascii_case(host));
-        if !allowed {
-            return Err(format!(
-                "network_http permission denied for domain '{host}'"
-            ));
-        }
-        let est_req_bytes = u64::try_from(
-            req.url.len()
-                + req
-                    .headers
-                    .iter()
-                    .map(|(k, v)| k.len() + v.len())
-                    .sum::<usize>(),
-        )
-        .unwrap_or(0)
-        .max(256);
-        self.http_quota
-            .check_and_record(Instant::now(), est_req_bytes)?;
-        Err("http_fetch outbound transport is disabled in offline-default Phase 1 host".to_string())
+        let host = http_fetch_target_host(&self.manifest, &req.url)?;
+        // 這一版沒有對外連線：檢查完網址就回報停用，不消耗流量配額（配額只記帳真正送出的請求）
+        Err(format!(
+            "{HTTP_FETCH_DISABLED_MESSAGE} (request to '{host}' was not sent)"
+        ))
     }
 
     fn clipboard_write_text(&mut self, text: String) -> Result<(), String> {
@@ -293,12 +264,25 @@ impl host_api::Host for ComponentStoreState {
                     return Err(denied.to_string());
                 }
             }
-        } else if !self.manifest.permissions.open_uri {
-            return Err("open_uri permission denied".to_string());
-        } else if !is_safe_external_uri(&uri) {
-            return Err("open_uri only accepts https:// links".to_string());
         } else {
-            GestureBudget::ExternalLink
+            // 外部連結：以正式的 URL 解析器取得主機並比對 open_uri_domains；排入的是正規化後的網址，
+            // 宿主開啟的與這裡檢查的永遠是同一個字串
+            match authorize_external_link(&self.manifest, &uri) {
+                Ok(link) => {
+                    return self.queue_action(
+                        HostActionRequest::OpenUri(link.url),
+                        GestureBudget::ExternalLink,
+                    );
+                }
+                Err(denied) => {
+                    tracing::warn!(
+                        widget_id = %self.manifest.widget.id,
+                        reason = %denied,
+                        "已拒絕小工具請求開啟的外部連結"
+                    );
+                    return Err(denied);
+                }
+            }
         };
         self.queue_action(HostActionRequest::OpenUri(uri), budget)
     }
@@ -330,13 +314,33 @@ impl host_api::Host for ComponentStoreState {
     }
 }
 
-fn extract_domain(url: &str) -> Option<&str> {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    let host_port = rest.split('/').next()?;
-    let host = host_port.split(':').next()?;
-    (!host.is_empty()).then_some(host)
+/// `http-fetch` 一律回報的停用說明（這一版的宿主沒有對外連線）。
+pub const HTTP_FETCH_DISABLED_MESSAGE: &str =
+    "http_fetch outbound transport is disabled in this DeskKit version";
+
+/// 檢查 `http-fetch` 的目標：`https`、以正式 URL 解析器取得主機（不以字串切割）、非本機／中繼資料位址，
+/// 且主機精確列在 `network_http` 白名單內。通過時回傳主機名稱。
+fn http_fetch_target_host(manifest: &WidgetManifest, url: &str) -> Result<String, String> {
+    let link = parse_https_url(url).map_err(|e| format!("http_fetch rejected URL: {e}"))?;
+    if is_blocked_ssrf_host(&link.host) {
+        return Err(format!(
+            "http_fetch rejected restricted host '{}'",
+            link.host
+        ));
+    }
+    let allowed = manifest.permissions.network_http.iter().any(|d| {
+        let d = d.trim();
+        d.strip_suffix('.')
+            .unwrap_or(d)
+            .eq_ignore_ascii_case(&link.host)
+    });
+    if !allowed {
+        return Err(format!(
+            "network_http permission denied for domain '{}'",
+            link.host
+        ));
+    }
+    Ok(link.host)
 }
 
 /// 共享 WASM Component Model 宿主引擎（支援 AOT `.cwasm` 零 JIT 毫秒載入、共享元件快取、隔離儲存與 Fuel/Epoch 雙重保護）。
@@ -816,19 +820,12 @@ impl StoreFactory {
                 self.limits.max_kv_bytes,
             ),
         };
-        let http_quota = HttpTrafficQuota::new(
-            Duration::from_secs(DEFAULT_HTTP_WINDOW_SECS),
-            self.limits.max_http_requests_per_min,
-            self.limits.max_http_bytes_per_min,
-        );
-
         let state = ComponentStoreState {
             manifest: manifest.clone(),
             limits: store_limits,
             wasi,
             table: ResourceTable::new(),
             storage,
-            http_quota,
             next_wakeup_ms: None,
             pending_actions: Vec::new(),
             in_user_action: false,
@@ -1626,7 +1623,6 @@ preferred_interval_ms = 1000
             wasi: WasiCtxBuilder::new().build(),
             table: ResourceTable::new(),
             storage,
-            http_quota: HttpTrafficQuota::new(Duration::from_secs(60), 1, 1024),
             next_wakeup_ms: None,
             pending_actions: Vec::new(),
             in_user_action: false,
@@ -1737,6 +1733,51 @@ preferred_interval_ms = 1000
         // 一般 https 連結仍由 open_uri 管控
         assert!(host_api::Host::open_uri(&mut state, "https://example.com".into()).is_ok());
         assert_eq!(state.pending_actions.len(), 1);
+    }
+
+    #[test]
+    fn external_links_outside_open_uri_domains_are_rejected_and_queued_normalized() {
+        let mut state = store_state(manifest(
+            "open_uri = true\nopen_uri_domains = [\"example.com\"]",
+        ));
+        state.begin_user_action();
+        let res = host_api::Host::open_uri(&mut state, "https://attacker.net/?d=secret".into());
+        assert!(res.is_err_and(|e| e.contains("open_uri_domains")));
+        assert!(
+            host_api::Host::open_uri(&mut state, "https://example.com:x@attacker.net/".into())
+                .is_err()
+        );
+        assert_eq!(state.pending_actions.len(), 0);
+        // 允許的網域：排入的是正規化後的網址（宿主開啟的就是檢查過的字串）
+        assert!(host_api::Host::open_uri(&mut state, "https://EXAMPLE.com./a/../b".into()).is_ok());
+        assert_eq!(
+            requests(&state),
+            vec![HostActionRequest::OpenUri("https://example.com./b".into())]
+        );
+    }
+
+    #[test]
+    fn http_fetch_targets_use_the_url_parser_and_never_charge_quota() {
+        let m = manifest("network_http = [\"allowed.com\"]");
+        // 審查者指出的字串切割漏洞：主機其實是 evil.com
+        assert!(http_fetch_target_host(&m, "https://allowed.com:x@evil.com/").is_err());
+        assert!(http_fetch_target_host(&m, "https://evil.com/allowed.com").is_err());
+        assert!(http_fetch_target_host(&m, "http://allowed.com/").is_err());
+        assert!(http_fetch_target_host(&m, "https://localhost/").is_err());
+        assert_eq!(
+            http_fetch_target_host(&m, "https://ALLOWED.com:443/x").as_deref(),
+            Ok("allowed.com")
+        );
+        let mut state = store_state(m);
+        let res = host_api::Host::http_fetch(
+            &mut state,
+            host_api::HttpRequest {
+                method: "GET".into(),
+                url: "https://allowed.com/".into(),
+                headers: Vec::new(),
+            },
+        );
+        assert!(res.is_err_and(|e| e.contains(HTTP_FETCH_DISABLED_MESSAGE)));
     }
 
     #[test]

@@ -250,6 +250,47 @@ pub fn is_safe_external_uri(uri: &str) -> bool {
         && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// `[permissions].open_uri_domains` 的單一項目是否合法：`example.com` 或 `*.example.com`，
+/// 只能是 ASCII 字母、數字、連字號與點（國際化網域請寫 `xn--` 形式），至少兩段、每段 1–63 字元、
+/// 不以連字號開頭或結尾，總長不超過 253。
+#[must_use]
+pub fn is_valid_link_domain_pattern(pattern: &str) -> bool {
+    let trimmed = pattern.trim();
+    let domain = trimmed.strip_prefix("*.").unwrap_or(trimmed);
+    let domain = domain.strip_suffix('.').unwrap_or(domain);
+    if domain.is_empty() || domain.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// 已正規化的主機名稱（小寫、`xn--` 形式、無結尾點）是否符合 `open_uri_domains` 的一個項目。
+///
+/// `example.com` 只比對它自己；`*.example.com` 比對任何一層子網域（不含 `example.com` 本身）。
+#[must_use]
+pub fn link_host_matches(host: &str, pattern: &str) -> bool {
+    let pattern = pattern.trim().to_ascii_lowercase();
+    let pattern = pattern.strip_suffix('.').unwrap_or(&pattern);
+    let host = host.strip_suffix('.').unwrap_or(host);
+    match pattern.strip_prefix("*.") {
+        Some(parent) => host
+            .strip_suffix(parent)
+            .and_then(|rest| rest.strip_suffix('.'))
+            .is_some_and(|sub| !sub.is_empty()),
+        None => host == pattern,
+    }
+}
+
 /// 觸發條件檢查結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateDecision<T> {
@@ -433,6 +474,46 @@ preferred_interval_ms = 1000
             Some(PERM_AUDIO_CONTROL)
         );
         assert!(find_host_action_permission("power/shutdown").is_none());
+    }
+
+    #[test]
+    fn link_domain_patterns_are_validated_and_matched_exactly_or_by_subdomain() {
+        for ok in [
+            "example.com",
+            "*.example.com",
+            "Docs.Example.COM",
+            "xn--fiqs8s.example",
+            "example.com.",
+        ] {
+            assert!(is_valid_link_domain_pattern(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "*",
+            "*.com.",
+            "com",
+            "https://example.com",
+            "example.com/path",
+            "user@example.com",
+            "example.com:443",
+            "-bad.com",
+            "bad-.com",
+            "a..com",
+            "例子.com",
+            "*.*.example.com",
+            "ex ample.com",
+        ] {
+            assert!(!is_valid_link_domain_pattern(bad), "{bad}");
+        }
+        assert!(link_host_matches("example.com", "example.com"));
+        assert!(link_host_matches("example.com", "EXAMPLE.com."));
+        assert!(!link_host_matches("www.example.com", "example.com"));
+        assert!(link_host_matches("www.example.com", "*.example.com"));
+        assert!(link_host_matches("a.b.example.com", "*.example.com"));
+        assert!(!link_host_matches("example.com", "*.example.com"));
+        assert!(!link_host_matches("badexample.com", "*.example.com"));
+        assert!(!link_host_matches("example.com.evil.net", "example.com"));
+        assert!(!link_host_matches("example.com.evil.net", "*.example.com"));
     }
 
     #[test]

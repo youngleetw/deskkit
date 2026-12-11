@@ -81,6 +81,9 @@ pub struct RenderPacket<'a> {
     pub lift: f32,
     /// 各按鈕目前的懸停／按壓彈簧進度（未列出的按鈕視為靜止狀態）
     pub button_states: Vec<ButtonVisualState>,
+    /// 高對比主題使用的系統色：`None` 表示繪製時讀取目前 Windows 的系統色（實機），
+    /// 預覽與測試可注入固定配色（與管理中心的 `high_contrast_palette` 相同）
+    pub high_contrast: Option<HighContrastPalette>,
 }
 
 /// 單一按鈕的互動視覺狀態（由 [`WidgetAnimator`] 以彈簧平滑推進）。
@@ -119,6 +122,7 @@ impl RenderPacket<'_> {
             outset_dip: 0.0,
             lift: 0.0,
             button_states: Vec::new(),
+            high_contrast: None,
         }
     }
 }

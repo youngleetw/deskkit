@@ -62,6 +62,95 @@ pub fn sanitize_widget_dir_name(widget_id: &str) -> Result<String, String> {
 /// 每個間隔最多寫一次檔案（暫停、重建、移除與程式結束前一律立即寫入）。
 pub const KV_MIN_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 
+/// 載入 `kv.json` 時的結果（診斷與測試用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvLoadOutcome {
+    /// 純記憶體儲存，或磁碟上還沒有任何 KV 檔
+    Fresh,
+    /// 由 `kv.json` 正常載入
+    Loaded,
+    /// `kv.json` 損毀或超出配額：損毀檔已另存，內容由 `kv.json.bak` 還原
+    RestoredFromBackup,
+    /// `kv.json` 損毀或超出配額且沒有可用的備份：損毀檔已另存，從空的 KV 開始
+    ResetAfterCorruption,
+}
+
+/// 讀取並驗證一份 KV 檔（不存在、無法解析或超出配額時回傳 `None`）。
+fn read_valid_kv(path: &Path, max_kv_bytes: usize) -> Option<(BTreeMap<String, String>, usize)> {
+    let raw = fs::read_to_string(path).ok()?;
+    let loaded = serde_json::from_str::<BTreeMap<String, String>>(&raw).ok()?;
+    let total: usize = loaded.iter().map(|(k, v)| k.len() + v.len()).sum();
+    (total <= max_kv_bytes).then_some((loaded, total))
+}
+
+/// 在 `path` 旁加上後綴的檔名（`kv.json` → `kv.json<suffix>`）。
+fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// 載入小工具 KV：主檔可用就用主檔；主檔損毀（或超出配額）時把它改名另存（不覆蓋），
+/// 改由 `kv.json.bak` 還原並記錄警告。回傳 `(內容, 位元組數, 結果, 是否需要寫回主檔)`。
+fn load_kv_with_recovery(
+    widget_id: &str,
+    kv_path: &Path,
+    max_kv_bytes: usize,
+) -> (BTreeMap<String, String>, usize, KvLoadOutcome, bool) {
+    if let Some((kv, bytes)) = read_valid_kv(kv_path, max_kv_bytes) {
+        return (kv, bytes, KvLoadOutcome::Loaded, false);
+    }
+    let backup_path = sibling_with_suffix(kv_path, ".bak");
+    let primary_exists = kv_path.exists();
+    if primary_exists {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        // 不覆蓋先前另存的損毀檔：同一秒內重複發生時加上序號
+        let aside = (0u32..1000)
+            .map(|n| {
+                let suffix = if n == 0 {
+                    format!(".corrupt-{stamp}")
+                } else {
+                    format!(".corrupt-{stamp}-{n}")
+                };
+                sibling_with_suffix(kv_path, &suffix)
+            })
+            .find(|candidate| !candidate.exists())
+            .unwrap_or_else(|| sibling_with_suffix(kv_path, &format!(".corrupt-{stamp}-last")));
+        match fs::rename(kv_path, &aside) {
+            Ok(()) => tracing::warn!(
+                widget_id,
+                saved_as = %aside.display(),
+                "小工具 KV 檔損毀或超出配額，已另存損毀檔"
+            ),
+            Err(err) => tracing::warn!(
+                widget_id,
+                error = %err,
+                "小工具 KV 檔損毀或超出配額，且無法另存損毀檔"
+            ),
+        }
+    }
+    match read_valid_kv(&backup_path, max_kv_bytes) {
+        Some((kv, bytes)) => {
+            if primary_exists {
+                tracing::warn!(widget_id, "已由 kv.json.bak 還原小工具 KV");
+            }
+            (kv, bytes, KvLoadOutcome::RestoredFromBackup, true)
+        }
+        None if primary_exists => {
+            tracing::warn!(widget_id, "小工具 KV 沒有可用的備份，從空白開始");
+            (
+                BTreeMap::new(),
+                0,
+                KvLoadOutcome::ResetAfterCorruption,
+                false,
+            )
+        }
+        None => (BTreeMap::new(), 0, KvLoadOutcome::Fresh, false),
+    }
+}
+
 /// 單一小工具的持久化隔離 KV 與資料夾配額管理器。
 ///
 /// `kv_set` 只更新記憶體並標記 dirty；宿主在每次回呼結束後呼叫 [`Self::flush_if_due`]
@@ -83,6 +172,8 @@ pub struct WidgetStorageIsolation {
     last_flush: Option<Instant>,
     /// 累計寫入磁碟次數（診斷與測試用）
     disk_writes: u64,
+    /// 載入時的結果
+    load_outcome: KvLoadOutcome,
 }
 
 impl WidgetStorageIsolation {
@@ -105,12 +196,14 @@ impl WidgetStorageIsolation {
             dirty: false,
             last_flush: None,
             disk_writes: 0,
+            load_outcome: KvLoadOutcome::Fresh,
         }
     }
 
     /// 建立具磁碟持久化之單一小工具隔離儲存（位於 `data_root/<widget-id>/`）。
     ///
-    /// 若已存在合法 `kv.json` 且未超過 `max_kv_bytes` 配額，將自動載入還原。
+    /// 若已存在合法 `kv.json` 且未超過 `max_kv_bytes` 配額，將自動載入還原；`kv.json` 損毀或超出配額時，
+    /// 損毀檔改名另存（`kv.json.corrupt-<時間>`，不會被覆蓋），內容由 `kv.json.bak`（上一次成功寫入前的版本）還原。
     ///
     /// # Errors
     /// `widget_id` 包含不安全字元時回傳錯誤訊息。
@@ -124,18 +217,8 @@ impl WidgetStorageIsolation {
         let safe_name = sanitize_widget_dir_name(widget_id)?;
         let widget_dir = data_root.join(safe_name);
         let kv_path = widget_dir.join("kv.json");
-
-        let mut kv = BTreeMap::new();
-        let mut kv_bytes = 0usize;
-        if let Ok(raw) = fs::read_to_string(&kv_path) {
-            if let Ok(loaded) = serde_json::from_str::<BTreeMap<String, String>>(&raw) {
-                let total: usize = loaded.iter().map(|(k, v)| k.len() + v.len()).sum();
-                if total <= max_kv_bytes {
-                    kv = loaded;
-                    kv_bytes = total;
-                }
-            }
-        }
+        let (kv, kv_bytes, load_outcome, needs_rewrite) =
+            load_kv_with_recovery(widget_id, &kv_path, max_kv_bytes);
 
         let isolated_dir = if filesystem_perm == FilesystemPermission::IsolatedData {
             Some(widget_dir.join("files"))
@@ -152,10 +235,18 @@ impl WidgetStorageIsolation {
             kv_bytes,
             max_kv_bytes,
             max_dir_bytes,
-            dirty: false,
+            // 由備份還原時，下一次寫入把內容寫回主檔
+            dirty: needs_rewrite,
             last_flush: None,
             disk_writes: 0,
+            load_outcome,
         })
+    }
+
+    /// 載入 `kv.json` 時的結果（是否由備份還原等）。
+    #[must_use]
+    pub const fn load_outcome(&self) -> KvLoadOutcome {
+        self.load_outcome
     }
 
     /// 讀取 KV 鍵值。
@@ -316,7 +407,7 @@ impl WidgetStorageIsolation {
                 .map_err(|e| format!("failed to create isolated parent directory: {e}"))?;
         }
         let tmp = temp_sibling_path(&target);
-        fs::write(&tmp, data).map_err(|e| format!("failed to write isolated temp file: {e}"))?;
+        write_synced(&tmp, data).map_err(|e| format!("failed to write isolated temp file: {e}"))?;
         commit_replace(&tmp, &target)
             .map_err(|e| format!("failed to commit isolated file: {e}"))?;
         Ok(target)
@@ -333,8 +424,24 @@ impl WidgetStorageIsolation {
         let serialized = serde_json::to_string_pretty(&self.kv)
             .map_err(|e| format!("failed to serialize widget KV: {e}"))?;
         let tmp = temp_sibling_path(kv_path);
-        fs::write(&tmp, serialized.as_bytes())
+        write_synced(&tmp, serialized.as_bytes())
             .map_err(|e| format!("failed to write widget KV temp file: {e}"))?;
+        // 取代前把目前的主檔保留為 kv.json.bak（主檔之後若損毀，由它還原）
+        if kv_path.exists() {
+            let backup = sibling_with_suffix(kv_path, ".bak");
+            let backup_tmp = temp_sibling_path(&backup);
+            let kept = fs::copy(kv_path, &backup_tmp)
+                .and_then(|_| {
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(&backup_tmp)?
+                        .sync_all()
+                })
+                .and_then(|()| commit_replace(&backup_tmp, &backup));
+            if let Err(err) = kept {
+                tracing::warn!(widget_id = %self.widget_id, error = %err, "無法更新小工具 KV 備份");
+            }
+        }
         commit_replace(&tmp, kv_path)
             .map_err(|e| format!("failed to commit widget KV file: {e}"))?;
         Ok(())
@@ -358,9 +465,16 @@ fn commit_replace(tmp: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 fn temp_sibling_path(path: &Path) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(".tmp");
-    PathBuf::from(os)
+    sibling_with_suffix(path, ".tmp")
+}
+
+/// 寫入檔案並在關閉前 `sync_all`（`FlushFileBuffers`）：`rename` 取代目標前，內容已確實落到磁碟，
+/// 斷電或強制結束時不會出現「新檔名、空內容」。
+fn write_synced(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = fs::File::create(path)?;
+    file.write_all(data)?;
+    file.sync_all()
 }
 
 fn compute_dir_size_bytes(dir: &Path) -> u64 {
@@ -603,6 +717,85 @@ mod tests {
         memory.kv_set("a".into(), "1".into()).expect("set");
         assert!(!memory.is_dirty());
         assert!(!memory.flush_now());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_kv_json_is_restored_from_backup_and_kept_aside() {
+        let root = temp_root("kvbak");
+        let id = "com.example.timer";
+        let open = || {
+            WidgetStorageIsolation::with_data_root(
+                &root,
+                id,
+                FilesystemPermission::None,
+                1024,
+                1024,
+            )
+            .expect("init storage")
+        };
+        let mut storage = open();
+        assert_eq!(storage.load_outcome(), KvLoadOutcome::Fresh);
+        storage.kv_set("a".into(), "1".into()).expect("set");
+        assert!(storage.flush_now());
+        // 第一次寫入時還沒有主檔可備份
+        let dir = root.join(id);
+        assert!(!dir.join("kv.json.bak").exists());
+        storage.kv_set("a".into(), "2".into()).expect("set");
+        assert!(storage.flush_now());
+        drop(storage);
+        // 第二次寫入前的主檔（a=1）成為備份，主檔是 a=2
+        assert_eq!(
+            kv_on_disk(&root, id).and_then(|kv| kv.get("a").cloned()),
+            Some("2".to_string())
+        );
+        let bak: BTreeMap<String, String> = serde_json::from_str(
+            &fs::read_to_string(dir.join("kv.json.bak")).expect("backup exists"),
+        )
+        .expect("backup parses");
+        assert_eq!(bak.get("a").map(String::as_str), Some("1"));
+        assert!(!dir.join("kv.json.tmp").exists());
+
+        // 主檔損毀（例如寫到一半斷電）：由備份還原，損毀檔另存而不覆蓋
+        fs::write(dir.join("kv.json"), b"{\"a\": \"2\"").expect("corrupt");
+        let mut restored = open();
+        assert_eq!(restored.load_outcome(), KvLoadOutcome::RestoredFromBackup);
+        assert_eq!(restored.kv_get("a").as_deref(), Some("1"));
+        let aside: Vec<_> = fs::read_dir(&dir)
+            .expect("list")
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("kv.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(
+            fs::read(aside[0].path()).expect("read aside"),
+            b"{\"a\": \"2\""
+        );
+        // 還原的內容會寫回主檔
+        assert!(restored.is_dirty());
+        assert!(restored.flush_now());
+        assert_eq!(
+            kv_on_disk(&root, id).and_then(|kv| kv.get("a").cloned()),
+            Some("1".to_string())
+        );
+        drop(restored);
+
+        // 主檔與備份都壞：從空白開始，但兩個損毀內容都不被覆蓋
+        fs::write(dir.join("kv.json"), b"not json").expect("corrupt");
+        fs::write(dir.join("kv.json.bak"), b"also not json").expect("corrupt bak");
+        let reset = open();
+        assert_eq!(reset.load_outcome(), KvLoadOutcome::ResetAfterCorruption);
+        assert_eq!(reset.kv_get("a"), None);
+        assert!(!reset.is_dirty());
+        assert_eq!(
+            fs::read(dir.join("kv.json.bak")).expect("bak kept"),
+            b"also not json"
+        );
+        drop(reset);
         let _ = fs::remove_dir_all(&root);
     }
 

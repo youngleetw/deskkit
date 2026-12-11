@@ -90,6 +90,14 @@ if ($LASTEXITCODE -ne 0) { throw "dry-run 失敗" }
 
 `ci.yml`、`release.yml`、`package-release.ps1`、`run-debug.ps1` 都已改用這個寫法。
 
+要讓正在執行的 DeskKit 正常結束（儲存版面、設定與小工具資料後離開），使用 `--quit`：
+
+```powershell
+& .\deskkit-app.exe --quit | Out-Host   # 已結束或沒有在執行：0；找不到控制視窗或 5 秒內沒有結束：1
+```
+
+`--quit` 以登錄的視窗訊息 `DeskKit.QuitRunningInstance` 通知系統匣視窗，與系統匣「結束」、Windows 登出／關機走同一段結束流程。
+
 ### 圖示、版本資訊與應用程式資訊清單
 
 `crates/deskkit-app/build.rs` 在建置時以 Windows SDK 的資源編譯器 `rc.exe` 把 `assets/deskkit.ico`、
@@ -107,7 +115,9 @@ Windows 10/11 `supportedOS`、`asInvoker`）編進執行檔，不需要任何額
 1. 檢查 Windows 11 22H2 以上、x64。
 2. 從 GitHub Releases 下載最新（或指定）版本的 zip 與 `.sha256`，**校驗碼不符就中止**。
    腳本放在已解壓縮的安裝包內執行時，直接使用旁邊的檔案，不會連網。
-3. 關閉安裝目錄內正在執行的舊版，把檔案複製到 `%LOCALAPPDATA%\Programs\DeskKit`（內建小工具整個換新）。
+3. 請安裝目錄內正在執行的舊版正常結束（以新版的 `deskkit-app.exe --quit` 送出結束要求，舊版會先儲存版面、設定與
+   小工具資料），最多等 5 秒；仍未結束（例如不認得這個要求的舊版本）才強制終止並顯示警告。`uninstall.ps1` 同樣先正常結束再強制終止。
+   之後把檔案複製到 `%LOCALAPPDATA%\Programs\DeskKit`（內建小工具整個換新）。
    DeskKit 同時只會執行一份（具名互斥鎖 `Local\DeskKit.SingleInstance`）：腳本只關閉安裝目錄內的那一份，
    別處另有一份在執行時只會顯示警告——新安裝的這份啟動時會請那一份開啟管理中心後自行結束，請先結束那一份。
 4. 建立開始功能表捷徑；加 `-Autostart` 時寫入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `DeskKit` 值

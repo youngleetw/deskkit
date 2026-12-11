@@ -60,11 +60,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, LoadIconW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW,
     QS_ALLINPUT, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_CLOSE, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_PAINT,
-    WM_QUIT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -137,6 +137,24 @@ pub struct ManagerWidgetEntry {
     pub status_note: Option<String>,
     /// 已啟用但載入失敗（可重試）；管理中心在該列提供「重試」與「開啟日誌資料夾」
     pub load_failed: bool,
+    /// 使用者在卡片上以快速切換動作（`mirrors_setting`）改過、因此卡片目前顯示可能與下方儲存值不同的設定鍵
+    pub card_changed_settings: Vec<String>,
+}
+
+/// 卡片上已切換過的設定在管理中心的提示文字（`labels` 為設定名稱）。
+#[must_use]
+pub fn card_changed_settings_note(labels: &[&str]) -> Option<String> {
+    if labels.is_empty() {
+        return None;
+    }
+    let names = labels
+        .iter()
+        .map(|l| format!("「{l}」"))
+        .collect::<Vec<_>>()
+        .join("、");
+    Some(format!(
+        "{names}已在卡片上切換過，卡片目前的樣子可能和這裡不同；在這裡改選其他選項時才會套用到卡片。"
+    ))
 }
 
 /// 安裝同意面板的內容（權限清單與「取代 vA → vB」由 `deskkit-common` 的 [`ConsentSummary`] 提供）。
@@ -302,6 +320,9 @@ pub enum ManagerHostEvent<'a> {
     ConfirmInstall(bool),
     /// 使用者關閉首次使用的歡迎說明
     DismissWelcome,
+    /// 每個影格詢問宿主是否有等待處理的結束或登出（`true` 時管理中心立即關閉、不播退場動畫，
+    /// 讓宿主寫入資料並結束）
+    ExitPending(&'a mut bool),
     /// 開啟日誌資料夾
     OpenLogFolder,
     /// 開啟 Windows 的「啟動」設定頁（`ms-settings:startupapps`）
@@ -358,6 +379,8 @@ enum HitId {
     WidgetUninstall(usize),
     WelcomeDismiss,
     RetryWidget(usize),
+    /// 載入失敗列的「重新安裝…」（開啟資料夾選擇器）
+    ReinstallWidget(usize),
     OpenLogFolder,
     OpenStartupSettings,
     UndoRemoval,
@@ -543,9 +566,83 @@ struct ManagerUiState {
     springs: HashMap<String, SpringVal>,
 
     hovered: Option<HitId>,
+    /// 按下滑鼠時所在的控制項（放開前顯示按下狀態；放開在同一控制項上才觸發）
+    press: PressTracker,
     hits: Vec<HitZone>,
     last_frame: Instant,
     animating: bool,
+}
+
+/// 按下／放開的點擊判定（與 macOS 相同：按下時顯示按下狀態，放開在同一個控制項上才觸發；
+/// 按住拖出控制項時按下狀態消失，拖回來又出現，在外面放開不觸發）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PressTracker {
+    /// 按下時所在的控制項
+    pressed: Option<HitId>,
+    /// 游標目前是否仍在按下的控制項上（決定是否顯示按下狀態）
+    inside: bool,
+}
+
+/// 按下滑鼠時的處理方式。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PressStart {
+    /// 標題列：開始拖移視窗（拖移照舊，不經點擊判定）
+    BeginDrag,
+    /// 控制項：記下按下位置，等放開
+    Pressed,
+    /// 空白處：什麼都不做
+    Ignored,
+}
+
+impl PressTracker {
+    /// 滑鼠按下：`hit` 為按下位置的控制項。
+    fn press(&mut self, hit: Option<HitId>) -> PressStart {
+        match hit {
+            Some(HitId::TitleDrag) => {
+                *self = Self::default();
+                PressStart::BeginDrag
+            }
+            Some(id) => {
+                self.pressed = Some(id);
+                self.inside = true;
+                PressStart::Pressed
+            }
+            None => {
+                *self = Self::default();
+                PressStart::Ignored
+            }
+        }
+    }
+
+    /// 按住移動：回傳按下狀態的顯示是否改變（需要重繪）。
+    fn moved(&mut self, hit: Option<&HitId>) -> bool {
+        let Some(pressed) = &self.pressed else {
+            return false;
+        };
+        let inside = hit == Some(pressed);
+        let changed = inside != self.inside;
+        self.inside = inside;
+        changed
+    }
+
+    /// 滑鼠放開：放開位置仍是按下的同一個控制項才回傳它（觸發），否則取消。
+    fn release(&mut self, hit: Option<&HitId>) -> Option<HitId> {
+        let pressed = self.pressed.take();
+        self.inside = false;
+        pressed.filter(|id| hit == Some(id))
+    }
+
+    /// 失去滑鼠擷取（例如切換視窗）：取消按下，不觸發。
+    fn cancel(&mut self) -> bool {
+        let had = self.pressed.is_some();
+        *self = Self::default();
+        had
+    }
+
+    /// 目前要顯示按下狀態的控制項。
+    fn shown(&self) -> Option<&HitId> {
+        self.pressed.as_ref().filter(|_| self.inside)
+    }
 }
 
 /// 各小工具開關、尺寸與設定控制項的初始彈簧值。
@@ -655,6 +752,7 @@ impl ManagerUiState {
             toggle_autostart_anim: SpringVal::new(if input.autostart.enabled { 1.0 } else { 0.0 }),
             springs,
             hovered: None,
+            press: PressTracker::default(),
             hits: Vec::with_capacity(48),
             last_frame: Instant::now(),
             animating: animate_entrance,
@@ -889,6 +987,44 @@ enum Presenter {
     Legacy(WidgetSurface),
 }
 
+/// 縮放比例改變後管理中心視窗的新位置與大小（實體像素）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DpiLayout {
+    /// DIP 到實體像素的新倍率
+    scale: f32,
+    /// 卡片視窗左上角
+    x: i32,
+    y: i32,
+    /// 卡片視窗大小（由 DIP 尺寸換算，與繪圖表面完全一致）
+    width: i32,
+    height: i32,
+    /// 陰影視窗外距
+    margin: i32,
+}
+
+/// 依 `WM_DPICHANGED` 的新 DPI 與系統建議的矩形計算新版面：位置採用系統建議（讓視窗留在
+/// 游標所在的螢幕上），大小由固定的 DIP 尺寸換算（避免建議矩形的四捨五入和繪圖表面差 1 像素）。
+/// 沒有建議矩形時保留目前位置。
+fn dpi_change_layout(new_dpi: u32, suggested: Option<RECT>, current: RECT) -> DpiLayout {
+    #[allow(clippy::cast_precision_loss)]
+    let scale = if new_dpi >= 48 {
+        (new_dpi as f32) / 96.0
+    } else {
+        1.0
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let px = |dip: f32| (dip * scale).round().max(1.0) as i32;
+    let origin = suggested.unwrap_or(current);
+    DpiLayout {
+        scale,
+        x: origin.left,
+        y: origin.top,
+        width: px(MANAGER_WIDTH_DIP),
+        height: px(MANAGER_HEIGHT_DIP),
+        margin: px(SHADOW_MARGIN_DIP),
+    }
+}
+
 /// 視窗訊息迴圈所持有的執行期狀態。
 #[allow(clippy::struct_excessive_bools)]
 struct WindowRuntime<'a, 'b> {
@@ -907,9 +1043,83 @@ struct WindowRuntime<'a, 'b> {
     timer_running: bool,
     accepted: bool,
     done: bool,
+    /// 建立合成承載層時的材質與陰影參數（縮放改變重建時沿用）
+    want_material: bool,
+    shadow_alpha: f32,
 }
 
 impl WindowRuntime<'_, '_> {
+    /// `WM_DPICHANGED`：移到系統建議的位置、依新縮放調整視窗大小，並重建繪圖表面（字型與筆刷以 DIP 為單位，
+    /// 每次繪製都會依新的倍率設定，不需另外重建）。
+    fn apply_dpi_change(&mut self, hwnd: HWND, new_dpi: u32, suggested: Option<RECT>) {
+        let mut current = RECT::default();
+        // SAFETY: `hwnd` 為本執行緒建立的有效視窗。
+        unsafe {
+            let _ = GetWindowRect(hwnd, &raw mut current);
+        }
+        let layout = dpi_change_layout(new_dpi, suggested, current);
+        #[allow(clippy::float_cmp)]
+        let same_scale = layout.scale == self.dpi_scale;
+        self.dpi_scale = layout.scale;
+        self.metrics.scale = layout.scale;
+        // SAFETY: 兩個視窗皆為本執行緒建立的有效頂層視窗。
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                layout.x,
+                layout.y,
+                layout.width,
+                layout.height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if let Some(shadow) = self.shadow_hwnd {
+                let _ = SetWindowPos(
+                    shadow,
+                    None,
+                    layout.x - layout.margin,
+                    layout.y - layout.margin,
+                    layout.width + 2 * layout.margin,
+                    layout.height + 2 * layout.margin,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+        if same_scale {
+            self.redraw(hwnd);
+            return;
+        }
+        // 重建繪圖表面：先釋放舊的（同一個視窗同時只能有一個合成目標），再依新倍率建立
+        let was_composition = matches!(self.presenter, Presenter::Composition(_));
+        self.presenter = Presenter::Pending;
+        let rebuilt = if was_composition {
+            CompositionHost::attach(
+                self.gpu,
+                hwnd,
+                self.shadow_hwnd,
+                self.metrics,
+                self.want_material,
+                self.shadow_alpha,
+            )
+            .ok()
+            .map(Presenter::Composition)
+        } else {
+            None
+        };
+        let w = u32::try_from(layout.width).unwrap_or(1);
+        let h = u32::try_from(layout.height).unwrap_or(1);
+        let presenter = rebuilt.or_else(|| {
+            WidgetSurface::attach(self.gpu, hwnd, w, h)
+                .ok()
+                .map(Presenter::Legacy)
+        });
+        // 無法重建繪圖表面：關閉管理中心（宿主照常運作，可再次開啟）
+        self.done |= presenter.is_none();
+        self.presenter = presenter.unwrap_or(Presenter::Pending);
+        self.ui.hits.clear();
+        self.redraw(hwnd);
+    }
+
     fn ensure_anim_timer(&mut self, hwnd: HWND) {
         if self.ui.animating && !self.timer_running {
             // SAFETY: 有效視窗啟動 8ms (120Hz) 高滑順度彈簧計時器，收斂即停維持 0% 待機 CPU。
@@ -1168,7 +1378,8 @@ impl WindowRuntime<'_, '_> {
                 self.ui.status_banner = Some("已重新排列小工具".to_string());
                 live_changed = true;
             }
-            HitId::BtnInstallPackage => {
+            // 載入失敗列的「重新安裝…」與「安裝套件」同一個流程：選資料夾 → 同意面板 → 背景安裝
+            HitId::BtnInstallPackage | HitId::ReinstallWidget(_) => {
                 if self.ui.busy_task.is_some() {
                     return;
                 }
@@ -1210,6 +1421,10 @@ impl WindowRuntime<'_, '_> {
                 unsafe {
                     let _ = SetForegroundWindow(hwnd);
                 }
+            }
+            HitId::ToggleAutostart if self.ui.autostart.blocked_by_windows => {
+                // Windows 的啟動設定擋住了 DeskKit：DeskKit 不能（也不該）改寫那個設定，改帶使用者過去
+                let _ = (self.callbacks.on_event)(ManagerHostEvent::OpenStartupSettings);
             }
             HitId::ToggleAutostart => {
                 let mut result: Option<AutostartView> = None;
@@ -1255,6 +1470,7 @@ impl WindowRuntime<'_, '_> {
                         .config_values
                         .get(&key)
                         .is_some_and(|v| v == "true" || v == "1");
+                    entry.card_changed_settings.retain(|k| *k != key);
                     entry
                         .config_values
                         .insert(key, if cur { "false" } else { "true" }.to_string());
@@ -1266,6 +1482,9 @@ impl WindowRuntime<'_, '_> {
                 if let Some(entry) = self.ui.widgets.get_mut(w_idx) {
                     if let Some(field) = entry.manifest.config.iter().find(|f| f.key == key) {
                         if let Some(opt) = field.options.get(opt_idx) {
+                            if entry.config_values.get(&key) != Some(&opt.value) {
+                                entry.card_changed_settings.retain(|k| *k != key);
+                            }
                             entry.config_values.insert(key, opt.value.clone());
                             self.ui.animating = true;
                             live_changed = true;
@@ -1468,6 +1687,8 @@ pub fn show_manager_center(
         timer_running: false,
         accepted: false,
         done: false,
+        want_material: false,
+        shadow_alpha: 0.36,
     });
 
     // SAFETY: 建立非常駐的卡片視窗與陰影視窗，並保證離開函式前 `DestroyWindow`。
@@ -1567,6 +1788,8 @@ pub fn show_manager_center(
             _ => system_transparency_enabled(),
         };
         let shadow_alpha = if dark { 0.62 } else { 0.36 };
+        runtime.want_material = want_material;
+        runtime.shadow_alpha = shadow_alpha;
         if let Ok(host) = CompositionHost::attach(
             gpu,
             hwnd,
@@ -1602,6 +1825,7 @@ pub fn show_manager_center(
         let _ = SetForegroundWindow(hwnd);
 
         let mut msg = MSG::default();
+        let mut skip_exit_animation = false;
         while !runtime.done {
             let mut quit_seen = false;
             while PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -1613,6 +1837,13 @@ pub fn show_manager_center(
                 DispatchMessageW(&raw const msg);
             }
             if quit_seen || runtime.done {
+                break;
+            }
+            // 系統匣「結束」、`--quit` 或登出／關機：立即關閉（不播退場動畫），由宿主寫入資料並結束
+            let mut exit_pending = false;
+            let _ = (runtime.callbacks.on_event)(ManagerHostEvent::ExitPending(&mut exit_pending));
+            if exit_pending {
+                skip_exit_animation = true;
                 break;
             }
             // 管理中心開啟期間同步推進桌面小工具的拖移落點預覽、自動磁吸歸位、彈簧動畫與遙測刷新
@@ -1640,7 +1871,7 @@ pub fn show_manager_center(
             let _ = (runtime.callbacks.on_event)(ManagerHostEvent::ConfirmInstall(false));
         }
         // 退場：縮小並淡出。動畫在合成器執行緒上推進，這裡只需讓訊息佇列繼續運轉到動畫結束
-        if let Presenter::Composition(host) = &runtime.presenter {
+        if let (false, Presenter::Composition(host)) = (skip_exit_animation, &runtime.presenter) {
             host.play_exit();
             let exit_end = Instant::now() + Duration::from_millis(EXIT_MS);
             while Instant::now() < exit_end {
@@ -1692,6 +1923,35 @@ pub struct ManagerPreviewOverlay {
     pub undo_widget_id: Option<String>,
     /// 宿主背景工作進行中時的說明（例如「正在安裝…」；安裝按鈕顯示「處理中…」）
     pub busy_task: Option<String>,
+    /// 示範按下狀態：「選擇資料夾…」按鈕正被按住（放開前的外觀）
+    pub pressed_install_button: bool,
+}
+
+/// 預覽用的介面狀態：在 `input` 的初始狀態上套用 `overlay` 指定的執行期狀態。
+fn preview_ui_state(
+    input: &ManagerCenterInput,
+    overlay: &ManagerPreviewOverlay,
+    tab: usize,
+) -> ManagerUiState {
+    let mut ui = ManagerUiState::from_input(input, false, tab);
+    ui.busy_task.clone_from(&overlay.busy_task);
+    if overlay.pressed_install_button {
+        let _ = ui.press.press(Some(HitId::BtnInstallPackage));
+    }
+    if let Some(id) = &overlay.undo_widget_id {
+        let name = input
+            .widgets
+            .iter()
+            .find(|w| &w.manifest.widget.id == id)
+            .map_or_else(|| id.clone(), |w| w.manifest.widget.name.clone());
+        ui.status_banner = Some(format!("已移除「{name}」"));
+        ui.undo = Some(PendingUndo {
+            widget_id: id.clone(),
+            name,
+            until: Instant::now() + UNDO_REMOVAL_WINDOW,
+        });
+    }
+    ui
 }
 
 /// 同 [`render_manager_preview_png`]，另外套用 `overlay` 指定的執行期狀態（復原橫幅、安裝進行中）。
@@ -1713,21 +1973,7 @@ pub fn render_manager_preview_png_with(
     let height_px = (MANAGER_HEIGHT_DIP * scale).round().max(1.0) as u32;
     let dpi = scale * 96.0;
 
-    let mut ui = ManagerUiState::from_input(input, false, tab);
-    ui.busy_task.clone_from(&overlay.busy_task);
-    if let Some(id) = &overlay.undo_widget_id {
-        let name = input
-            .widgets
-            .iter()
-            .find(|w| &w.manifest.widget.id == id)
-            .map_or_else(|| id.clone(), |w| w.manifest.widget.name.clone());
-        ui.status_banner = Some(format!("已移除「{name}」"));
-        ui.undo = Some(PendingUndo {
-            widget_id: id.clone(),
-            name,
-            until: Instant::now() + UNDO_REMOVAL_WINDOW,
-        });
-    }
+    let mut ui = preview_ui_state(input, overlay, tab);
 
     // SAFETY: 於共用 `d2d_device` 建立離屏目標位圖並回讀寫入 PNG。
     unsafe {
@@ -2019,7 +2265,8 @@ unsafe extern "system" fn manager_wndproc(
                 }
                 let (dx, dy) = lparam_to_dip(lparam, rt.dpi_scale);
                 let new_hover = hit_test(&rt.ui.hits, dx, dy);
-                if new_hover != rt.ui.hovered {
+                let press_changed = rt.ui.press.moved(new_hover.as_ref());
+                if new_hover != rt.ui.hovered || press_changed {
                     rt.ui.hovered = new_hover;
                     rt.redraw(hwnd);
                 }
@@ -2035,8 +2282,8 @@ unsafe extern "system" fn manager_wndproc(
             }
             WM_LBUTTONDOWN => {
                 let (dx, dy) = lparam_to_dip(lparam, rt.dpi_scale);
-                if let Some(hit) = hit_test(&rt.ui.hits, dx, dy) {
-                    if hit == HitId::TitleDrag {
+                match rt.ui.press.press(hit_test(&rt.ui.hits, dx, dy)) {
+                    PressStart::BeginDrag => {
                         let mut cur = POINT::default();
                         let mut wr = RECT::default();
                         if GetCursorPos(&raw mut cur).is_ok()
@@ -2047,9 +2294,13 @@ unsafe extern "system" fn manager_wndproc(
                             rt.drag_start_win = wr;
                             let _ = SetCapture(hwnd);
                         }
-                    } else {
-                        rt.handle_click(hwnd, hit);
                     }
+                    PressStart::Pressed => {
+                        // 擷取滑鼠：拖出視窗外放開也收得到 WM_LBUTTONUP（屆時不觸發）
+                        let _ = SetCapture(hwnd);
+                        rt.redraw(hwnd);
+                    }
+                    PressStart::Ignored => {}
                 }
                 LRESULT(0)
             }
@@ -2057,7 +2308,31 @@ unsafe extern "system" fn manager_wndproc(
                 if rt.dragging {
                     rt.dragging = false;
                     let _ = ReleaseCapture();
+                    return LRESULT(0);
                 }
+                let (dx, dy) = lparam_to_dip(lparam, rt.dpi_scale);
+                let released_on = hit_test(&rt.ui.hits, dx, dy);
+                let clicked = rt.ui.press.release(released_on.as_ref());
+                // ReleaseCapture 會送出 WM_CAPTURECHANGED；按下狀態已在上面清除，那裡不會再取消什麼
+                let _ = ReleaseCapture();
+                match clicked {
+                    Some(hit) => rt.handle_click(hwnd, hit),
+                    None => rt.redraw(hwnd),
+                }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                rt.dragging = false;
+                if rt.ui.press.cancel() {
+                    rt.redraw(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                // 拖到不同縮放比例的螢幕：採用系統建議的位置、依新的縮放重建繪圖表面
+                let new_dpi = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(96);
+                let suggested = (lparam.0 as *const RECT).as_ref().copied();
+                rt.apply_dpi_change(hwnd, new_dpi, suggested);
                 LRESULT(0)
             }
             WM_SETTINGCHANGE => {
@@ -2806,8 +3081,53 @@ unsafe fn paint_manager_window(
         if ui.consent.is_some() {
             paint_consent_sheet(ctx, dwrite, colors, ui)?;
         }
+        // 7. 按下狀態：滑鼠按住的控制項（游標仍在上面時）蓋一層變暗／變亮，放開才觸發
+        if let Some(rect) = pressed_overlay_rect(ui) {
+            paint_pressed_overlay(ctx, colors, ui.theme, rect)?;
+        }
         Ok(())
     }
+}
+
+/// 目前要顯示按下狀態的控制項範圍（最後一次繪製產生的命中區域）。
+fn pressed_overlay_rect(ui: &ManagerUiState) -> Option<D2D_RECT_F> {
+    let pressed = ui.press.shown()?;
+    ui.hits
+        .iter()
+        .rev()
+        .find(|z| &z.id == pressed)
+        .map(|z| z.rect)
+}
+
+/// 在按下的控制項上蓋一層：淺色主題變暗、深色主題變亮；高對比改畫系統強調色的外框。
+unsafe fn paint_pressed_overlay(
+    ctx: &ID2D1DeviceContext,
+    colors: &ManagerColors,
+    theme: ThemeMode,
+    rect: D2D_RECT_F,
+) -> Result<(), RenderError> {
+    let radius = ((rect.bottom - rect.top) / 2.0).clamp(0.0, 8.0);
+    let rr = D2D1_ROUNDED_RECT {
+        rect,
+        radiusX: radius,
+        radiusY: radius,
+    };
+    // SAFETY: 呼叫端保證位於有效的 `BeginDraw`/`EndDraw` 區間。
+    unsafe {
+        if colors.high_contrast {
+            let brush = solid(ctx, colors.accent)?;
+            ctx.DrawRoundedRectangle(&raw const rr, &brush, 2.0, None);
+        } else {
+            let shade = if matches!(theme, ThemeMode::Light) {
+                ColorRgba::new(0.0, 0.0, 0.0, 0.10)
+            } else {
+                ColorRgba::new(1.0, 1.0, 1.0, 0.12)
+            };
+            let brush = solid(ctx, shade)?;
+            ctx.FillRoundedRectangle(&raw const rr, &brush);
+        }
+    }
+    Ok(())
 }
 
 /// 內容分頁繪製時共用的環境。
@@ -3507,11 +3827,17 @@ unsafe fn paint_autostart_group(
         let blocked = ui.autostart.blocked_by_windows;
         let toggle_h = row_height(caption);
         page.card(y, toggle_h + if blocked { ROW_H } else { 0.0 })?;
+        // 被 Windows 擋住時開關顯示關閉（登入時實際不會啟動），說明改用警示色
+        let caption_color = if blocked {
+            page.colors.danger_text
+        } else {
+            page.colors.text_secondary
+        };
         let h = page.toggle_row(
             y,
             "登入時自動啟動",
             caption,
-            page.colors.text_secondary,
+            caption_color,
             ui.toggle_autostart_anim.current,
         )?;
         ui.hits.push(HitZone {
@@ -3640,36 +3966,25 @@ unsafe fn paint_tab_packages_and_health(
                     page.colors,
                 )?;
                 // 列尾：無法顯示時說明原因，否則顯示版本；整列點擊後進入該小工具的設定頁。
-                // 載入失敗時改為「重試」與「開啟日誌資料夾」兩個按鈕（點擊範圍後加入，優先於整列）
+                // 載入失敗時改為「移除」「重新安裝…」「重試」與「日誌」按鈕（點擊範圍後加入，優先於整列），
+                // 原因寫在名稱下方，指向的就是這一列上的按鈕
                 let failed = entry.load_failed && entry.enabled;
                 let mut row_buttons: Vec<HitZone> = Vec::new();
                 let mut trailing_right = chevron_x - 14.0;
                 if failed {
-                    let retry = page.button_right(
-                        page.x1 - CARD_PAD,
-                        y,
-                        ROW_H,
-                        "重試",
-                        ButtonKind::Normal,
-                        ui.hovered == Some(HitId::RetryWidget(i)),
-                    )?;
-                    let logs = page.button_right(
-                        retry.left - 8.0,
-                        y,
-                        ROW_H,
-                        "開啟日誌資料夾",
-                        ButtonKind::Normal,
-                        ui.hovered == Some(HitId::OpenLogFolder),
-                    )?;
-                    row_buttons.push(HitZone {
-                        id: HitId::RetryWidget(i),
-                        rect: retry,
-                    });
-                    row_buttons.push(HitZone {
-                        id: HitId::OpenLogFolder,
-                        rect: logs,
-                    });
-                    trailing_right = logs.left - 10.0;
+                    let mut right = page.x1 - CARD_PAD;
+                    for (id, label, kind) in [
+                        (HitId::WidgetUninstall(i), "移除", ButtonKind::Destructive),
+                        (HitId::ReinstallWidget(i), "重新安裝…", ButtonKind::Normal),
+                        (HitId::RetryWidget(i), "重試", ButtonKind::Normal),
+                        (HitId::OpenLogFolder, "日誌", ButtonKind::Normal),
+                    ] {
+                        let hovered = ui.hovered.as_ref() == Some(&id);
+                        let rect = page.button_right(right, y, ROW_H, label, kind, hovered)?;
+                        right = rect.left - 8.0;
+                        row_buttons.push(HitZone { id, rect });
+                    }
+                    trailing_right = right - 2.0;
                 }
                 let note = entry.status_note.as_deref().filter(|_| entry.enabled);
                 let (trailing, trailing_color) = match note {
@@ -4088,6 +4403,35 @@ unsafe fn paint_tab_widget_detail(
                 if f_idx + 1 < manifest.config.len() {
                     page.divider(y)?;
                 }
+            }
+            // 卡片上的快速切換只改變執行期狀態、不寫回設定：在設定卡片下方說明兩者可能不同
+            let changed_labels: Vec<&str> = manifest
+                .config
+                .iter()
+                .filter(|f| entry.card_changed_settings.contains(&f.key))
+                .map(|f| f.label.as_str())
+                .collect();
+            if let Some(note) = card_changed_settings_note(&changed_labels) {
+                let note_r = D2D_RECT_F {
+                    left: page.x0 + CARD_PAD,
+                    top: y + 6.0,
+                    right: page.x1 - CARD_PAD,
+                    bottom: y + 6.0 + 32.0,
+                };
+                draw_ui_text_in(
+                    page.ctx,
+                    page.dwrite(),
+                    &note,
+                    TextStyle {
+                        size: 11.0,
+                        weight: 400,
+                        align: 0,
+                        wrap: true,
+                    },
+                    note_r,
+                    colors.text_secondary,
+                )?;
+                y += 38.0;
             }
             y += GROUP_GAP;
         }
@@ -4906,6 +5250,48 @@ fn measure_ui_text(dwrite: &IDWriteFactory, text: &str, size: f32, weight: u16) 
     }
 }
 
+/// 文字在 `width` 寬度內自動換行後的實際行數（以與繪製相同的字型與排版規則量測；失敗時以字寬估算）。
+fn measure_wrapped_lines(
+    dwrite: &IDWriteFactory,
+    text: &str,
+    size: f32,
+    weight: u16,
+    width: f32,
+) -> u32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let estimate = || {
+        let w = measure_ui_text(dwrite, text, size, weight);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let lines = (w / width.max(1.0)).ceil().max(1.0) as u32;
+        lines
+    };
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: `wide` 的生命週期涵蓋 `CreateTextLayout` 與 `GetMetrics` 呼叫。
+    unsafe {
+        let Ok(format) = with_ui_fonts(dwrite, |fonts| {
+            fonts.create_format(dwrite, size, soften_weight(weight))
+        }) else {
+            return estimate();
+        };
+        let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        let Ok(layout) = dwrite.CreateTextLayout(&wide, &format, width.max(1.0), 4096.0) else {
+            return estimate();
+        };
+        with_ui_fonts(dwrite, |fonts| {
+            fonts.refine_layout(&layout, wide.len(), size, true);
+            fonts.soften_cjk_runs(&layout, &wide, weight);
+        });
+        let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+        if layout.GetMetrics(&raw mut metrics).is_ok() {
+            metrics.lineCount.max(1)
+        } else {
+            estimate()
+        }
+    }
+}
+
 thread_local! {
     /// 管理中心共用字體系統（與桌面卡片同一套排印規則；視窗關閉時釋放）。
     static UI_FONTS: std::cell::RefCell<Option<FontSystem>> =
@@ -5105,11 +5491,82 @@ struct SheetGeom {
     list_full: f32,
 }
 
+/// 權限列標題與說明的行高（DIP）。
+const SHEET_TITLE_LINE_H: f32 = 18.0;
+const SHEET_DETAIL_LINE_H: f32 = 16.0;
+
+/// 實際行數限制在 `1..=max_lines`（超過上限的部分由繪製時的省略號處理）。
+fn clamp_lines(lines: u32, max_lines: u8) -> u8 {
+    u8::try_from(lines.max(1))
+        .unwrap_or(max_lines)
+        .min(max_lines)
+}
+
+/// 一列權限的高度：標題最多兩行、說明最多三行，列高隨內容增加（不截斷）。
+fn consent_row_height(title_lines: u8, detail_lines: u8) -> f32 {
+    (6.0 + f32::from(title_lines) * SHEET_TITLE_LINE_H
+        + 2.0
+        + f32::from(detail_lines) * SHEET_DETAIL_LINE_H
+        + 8.0)
+        .max(SHEET_ROW_H)
+}
+
+/// 權限列的排版（標題與說明的行數、列高）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ConsentRowLayout {
+    title_lines: u8,
+    detail_lines: u8,
+    height: f32,
+}
+
+/// 依實際字寬計算每一列的排版。標題右側有「新增」或「較高風險」標籤時可用寬度較窄。
+fn consent_row_layouts(dwrite: &IDWriteFactory, summary: &ConsentSummary) -> Vec<ConsentRowLayout> {
+    let text_w = SHEET_W - 2.0 * SHEET_PAD - 14.0;
+    summary
+        .items
+        .iter()
+        .map(|item| {
+            let tags_w = consent_tags(item)
+                .iter()
+                .map(|(label, _)| measure_ui_text(dwrite, label, 10.5, 600) + 18.0)
+                .sum::<f32>();
+            let title_lines = clamp_lines(
+                measure_wrapped_lines(dwrite, &item.title, 13.0, 500, text_w - tags_w),
+                2,
+            );
+            let detail_lines = if item.detail.is_empty() {
+                0
+            } else {
+                clamp_lines(
+                    measure_wrapped_lines(dwrite, &item.detail, 11.5, 400, text_w),
+                    3,
+                )
+            };
+            ConsentRowLayout {
+                title_lines,
+                detail_lines,
+                height: consent_row_height(title_lines, detail_lines),
+            }
+        })
+        .collect()
+}
+
+/// 權限列標題右側的標籤：`(文字, 是否為警示)`。
+fn consent_tags(item: &deskkit_common::PermissionItem) -> Vec<(&'static str, bool)> {
+    let mut tags = Vec::new();
+    if item.high_risk {
+        tags.push((deskkit_common::consent::HIGH_RISK_MARK, true));
+    }
+    if item.newly_added {
+        tags.push(("新增", false));
+    }
+    tags
+}
+
 impl SheetGeom {
-    fn for_summary(summary: &ConsentSummary) -> Self {
+    fn for_summary(summary: &ConsentSummary, rows: &[ConsentRowLayout]) -> Self {
         let header_h = consent_header_height(summary);
-        #[allow(clippy::cast_precision_loss)]
-        let list_full = SHEET_ROW_H * summary.items.len() as f32;
+        let list_full: f32 = rows.iter().map(|r| r.height).sum();
         let removed_h = if summary.removed_titles.is_empty() {
             0.0
         } else {
@@ -5148,7 +5605,8 @@ unsafe fn paint_consent_sheet(
     let Some(view) = ui.consent.clone() else {
         return Ok(());
     };
-    let geom = SheetGeom::for_summary(&view.summary);
+    let rows = consent_row_layouts(dwrite, &view.summary);
+    let geom = SheetGeom::for_summary(&view.summary, &rows);
     ui.consent_scroll_max = (geom.list_full - geom.list_view).max(0.0);
     ui.consent_scroll = ui.consent_scroll.clamp(0.0, ui.consent_scroll_max);
     let light = matches!(ui.theme, ThemeMode::Light);
@@ -5156,7 +5614,12 @@ unsafe fn paint_consent_sheet(
     unsafe {
         paint_sheet_backdrop(ctx, &geom, light, colors)?;
         let y = paint_consent_header(ctx, dwrite, colors, &geom, &view)?;
-        paint_consent_list(ctx, dwrite, colors, &geom, &view.summary, y, ui)?;
+        let list = ConsentList {
+            summary: &view.summary,
+            rows: &rows,
+            top: y,
+        };
+        paint_consent_list(ctx, dwrite, colors, &geom, &list, ui)?;
         let (install, cancel) = paint_consent_footer(ctx, dwrite, colors, &geom, ui)?;
         // 面板開啟期間只接受面板按鈕（與標題列拖移）
         ui.hits.retain(|z| z.id == HitId::TitleDrag);
@@ -5475,16 +5938,25 @@ unsafe fn paint_consent_header(
     }
 }
 
-/// 權限清單（超出時可用滾輪捲動）與「不再需要」一行。
+/// 同意面板的權限清單內容與排版。
+struct ConsentList<'a> {
+    summary: &'a ConsentSummary,
+    rows: &'a [ConsentRowLayout],
+    /// 清單頂端
+    top: f32,
+}
+
+/// 權限清單（超出時可用滾輪捲動，底部有漸層與提示）與「不再需要」一行。
 unsafe fn paint_consent_list(
     ctx: &ID2D1DeviceContext,
     dwrite: &IDWriteFactory,
     colors: &ManagerColors,
     geom: &SheetGeom,
-    summary: &ConsentSummary,
-    y: f32,
+    list: &ConsentList<'_>,
     ui: &ManagerUiState,
 ) -> Result<(), RenderError> {
+    let y = list.top;
+    let summary = list.summary;
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
         let list_rect = D2D_RECT_F {
@@ -5497,35 +5969,41 @@ unsafe fn paint_consent_list(
             draw_group_card(ctx, list_rect, colors)?;
             ctx.PushAxisAlignedClip(&raw const list_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             let hair = solid(ctx, colors.hairline)?;
-            for (i, item) in summary.items.iter().enumerate() {
-                #[allow(clippy::cast_precision_loss)]
-                let row_top = y + SHEET_ROW_H * i as f32 - ui.consent_scroll;
-                if row_top + SHEET_ROW_H < list_rect.top || row_top > list_rect.bottom {
-                    continue;
+            let mut row_top = y - ui.consent_scroll;
+            for (i, (item, row)) in summary.items.iter().zip(list.rows).enumerate() {
+                let row_bottom = row_top + row.height;
+                if row_bottom >= list_rect.top && row_top <= list_rect.bottom {
+                    paint_consent_row(ctx, dwrite, colors, geom, item, *row, row_top)?;
+                    if i + 1 < summary.items.len() {
+                        ctx.DrawLine(
+                            Vector2 {
+                                X: geom.text_l + 14.0,
+                                Y: row_bottom - 0.5,
+                            },
+                            Vector2 {
+                                X: geom.text_r,
+                                Y: row_bottom - 0.5,
+                            },
+                            &hair,
+                            1.0,
+                            None,
+                        );
+                    }
                 }
-                paint_consent_row(ctx, dwrite, colors, geom, item, row_top)?;
-                if i + 1 < summary.items.len() {
-                    ctx.DrawLine(
-                        Vector2 {
-                            X: geom.text_l + 14.0,
-                            Y: row_top + SHEET_ROW_H - 0.5,
-                        },
-                        Vector2 {
-                            X: geom.text_r,
-                            Y: row_top + SHEET_ROW_H - 0.5,
-                        },
-                        &hair,
-                        1.0,
-                        None,
-                    );
-                }
+                row_top = row_bottom;
             }
             ctx.PopAxisAlignedClip();
             if ui.consent_scroll < ui.consent_scroll_max - 1.0 {
+                let remaining = ((ui.consent_scroll_max - ui.consent_scroll) / SHEET_ROW_H).ceil();
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let hint = format!(
+                    "還有更多權限，向下捲動查看（約 {} 項）",
+                    remaining.max(1.0) as u32
+                );
                 draw_ui_text(
                     ctx,
                     dwrite,
-                    "向下捲動查看全部權限",
+                    &hint,
                     11.0,
                     400,
                     D2D_RECT_F {
@@ -5534,7 +6012,7 @@ unsafe fn paint_consent_list(
                         right: geom.text_r,
                         bottom: list_rect.bottom + 16.0,
                     },
-                    colors.text_muted,
+                    colors.text_secondary,
                     2,
                 )?;
             }
@@ -5560,48 +6038,47 @@ unsafe fn paint_consent_list(
     Ok(())
 }
 
-/// 權限列右上角的「新增」標籤（右緣對齊 `right`），回傳標籤寬度。
-unsafe fn draw_new_tag(
+/// 權限列右上角的標籤（「新增」為強調色、「較高風險」為警示色；右緣對齊 `right`），回傳標籤寬度。
+unsafe fn draw_row_tag(
     ctx: &ID2D1DeviceContext,
     dwrite: &IDWriteFactory,
     colors: &ManagerColors,
+    (label, warning): (&str, bool),
     right: f32,
     row_top: f32,
 ) -> Result<f32, RenderError> {
-    let tag_w = measure_ui_text(dwrite, "新增", 10.5, 600) + 10.0;
+    let tag_w = measure_ui_text(dwrite, label, 10.5, 600) + 10.0;
     let tag = D2D1_ROUNDED_RECT {
         rect: D2D_RECT_F {
             left: right - tag_w,
-            top: row_top + 6.0,
+            top: row_top + 7.0,
             right,
-            bottom: row_top + 22.0,
+            bottom: row_top + 23.0,
         },
         radiusX: 4.0,
         radiusY: 4.0,
     };
+    let (fill, text) = if warning {
+        (colors.danger_text, colors.accent_text)
+    } else {
+        (colors.accent, colors.accent_text)
+    };
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
-        ctx.FillRoundedRectangle(&raw const tag, &solid(ctx, colors.accent)?);
-        draw_ui_text(
-            ctx,
-            dwrite,
-            "新增",
-            10.5,
-            600,
-            tag.rect,
-            colors.accent_text,
-            1,
-        )?;
+        ctx.FillRoundedRectangle(&raw const tag, &solid(ctx, fill)?);
+        draw_ui_text(ctx, dwrite, label, 10.5, 600, tag.rect, text, 1)?;
     }
     Ok(tag_w)
 }
-/// 權限清單的一列：類別色點、白話標題（新增時附標籤）、原始識別字（次要）與說明。
+/// 權限清單的一列：類別色點、白話標題（最多兩行；新增或較高風險時附標籤）與說明（最多三行）。
+/// 原始識別字（`cpu.utility` 等）不在面板上顯示，只出現在 `wgt` 終端文字與診斷包。
 unsafe fn paint_consent_row(
     ctx: &ID2D1DeviceContext,
     dwrite: &IDWriteFactory,
     colors: &ManagerColors,
     geom: &SheetGeom,
     item: &deskkit_common::PermissionItem,
+    row: ConsentRowLayout,
     row_top: f32,
 ) -> Result<(), RenderError> {
     // SAFETY: 呼叫端保證位於有效繪製階段。
@@ -5609,7 +6086,7 @@ unsafe fn paint_consent_row(
         let dot = D2D1_ELLIPSE {
             point: Vector2 {
                 X: geom.text_l + 4.0,
-                Y: row_top + 14.0,
+                Y: row_top + 15.0,
             },
             radiusX: 3.5,
             radiusY: 3.5,
@@ -5625,67 +6102,56 @@ unsafe fn paint_consent_row(
                 },
             )?,
         );
-        // 第一行：白話標題，新增的權限在最右側附「新增」標籤
-        let title_r = if item.newly_added {
-            let tag_w = draw_new_tag(ctx, dwrite, colors, geom.text_r, row_top)?;
-            geom.text_r - tag_w - 8.0
-        } else {
-            geom.text_r
-        };
+        // 標題：右側依序是「較高風險」「新增」標籤，標題可換到第二行
+        let mut title_r = geom.text_r;
+        for tag in consent_tags(item).into_iter().rev() {
+            let tag_w = draw_row_tag(ctx, dwrite, colors, tag, title_r, row_top)?;
+            title_r -= tag_w + 8.0;
+        }
         let text_l = geom.text_l + 14.0;
-        draw_ui_text(
+        let title_bottom = row_top + 6.0 + f32::from(row.title_lines) * SHEET_TITLE_LINE_H;
+        draw_ui_text_in(
             ctx,
             dwrite,
             &item.title,
-            13.0,
-            500,
+            TextStyle {
+                size: 13.0,
+                weight: 500,
+                align: 0,
+                wrap: true,
+            },
             D2D_RECT_F {
                 left: text_l,
-                top: row_top + 4.0,
+                top: row_top + 6.0,
                 right: title_r,
-                bottom: row_top + 24.0,
+                bottom: title_bottom + 2.0,
             },
-            colors.text_primary,
-            0,
+            if item.high_risk {
+                colors.danger_text
+            } else {
+                colors.text_primary
+            },
         )?;
-        // 第二行：說明；原始識別字為次要資訊，放得下時完整顯示在右側（不截斷），放不下就省略
-        let detail_w = measure_ui_text(dwrite, &item.detail, 11.5, 400);
-        let raw_w = measure_ui_text(dwrite, &item.raw_id, 11.0, 400);
-        let show_raw = !item.raw_id.is_empty()
-            && item.raw_id != item.title
-            && !item.title.contains(item.raw_id.as_str())
-            && text_l + detail_w + 16.0 + raw_w <= geom.text_r;
-        if show_raw {
-            draw_ui_text(
-                ctx,
-                dwrite,
-                &item.raw_id,
-                11.0,
-                400,
-                D2D_RECT_F {
-                    left: geom.text_r - raw_w - 2.0,
-                    top: row_top + 22.0,
-                    right: geom.text_r,
-                    bottom: row_top + 38.0,
-                },
-                colors.text_muted,
-                2,
-            )?;
+        if row.detail_lines == 0 {
+            return Ok(());
         }
-        draw_ui_text(
+        draw_ui_text_in(
             ctx,
             dwrite,
             &item.detail,
-            11.5,
-            400,
+            TextStyle {
+                size: 11.5,
+                weight: 400,
+                align: 0,
+                wrap: true,
+            },
             D2D_RECT_F {
                 left: text_l,
-                top: row_top + 22.0,
+                top: title_bottom + 2.0,
                 right: geom.text_r,
-                bottom: row_top + 38.0,
+                bottom: title_bottom + 4.0 + f32::from(row.detail_lines) * SHEET_DETAIL_LINE_H,
             },
             colors.text_secondary,
-            0,
         )
     }
 }
@@ -5948,6 +6414,7 @@ mod tests {
             config_values: BTreeMap::new(),
             status_note: None,
             load_failed: false,
+            card_changed_settings: Vec::new(),
         };
         assert!((installed_row_height(&entry) - ROW_H).abs() < f32::EPSILON);
         entry.load_failed = true;
@@ -5989,6 +6456,103 @@ mod tests {
                 d += 0.25;
             }
         }
+    }
+
+    #[test]
+    fn clicks_fire_on_release_inside_the_same_control_only() {
+        let a = HitId::WidgetEnabledToggle(0);
+        let b = HitId::NavTab(2);
+        // 按下 → 放開（同一個控制項）：觸發
+        let mut t = PressTracker::default();
+        assert_eq!(t.press(Some(a.clone())), PressStart::Pressed);
+        assert_eq!(t.shown(), Some(&a));
+        assert_eq!(t.release(Some(&a)), Some(a.clone()));
+        assert_eq!(t.shown(), None);
+        // 按下 → 拖出 → 放開：不觸發；拖出時按下狀態消失、拖回來再出現
+        let mut t = PressTracker::default();
+        t.press(Some(a.clone()));
+        assert!(t.moved(None));
+        assert_eq!(t.shown(), None);
+        assert!(t.moved(Some(&a)));
+        assert_eq!(t.shown(), Some(&a));
+        assert!(t.moved(Some(&b)));
+        assert_eq!(t.release(None), None);
+        // 按 A、在 B 放開：不觸發（A 與 B 都不觸發）
+        let mut t = PressTracker::default();
+        t.press(Some(a.clone()));
+        assert_eq!(t.release(Some(&b)), None);
+        // 拖出後再拖回來放開：仍算同一個控制項，觸發
+        let mut t = PressTracker::default();
+        t.press(Some(a.clone()));
+        t.moved(None);
+        t.moved(Some(&a));
+        assert_eq!(t.release(Some(&a)), Some(a.clone()));
+        // 沒按下就放開（例如按在空白處）：不觸發
+        let mut t = PressTracker::default();
+        assert_eq!(t.press(None), PressStart::Ignored);
+        assert_eq!(t.release(Some(&a)), None);
+        // 標題列：開始拖移視窗，不經點擊判定
+        let mut t = PressTracker::default();
+        assert_eq!(t.press(Some(HitId::TitleDrag)), PressStart::BeginDrag);
+        assert_eq!(t.release(Some(&HitId::TitleDrag)), None);
+        // 失去擷取：取消，不觸發
+        let mut t = PressTracker::default();
+        t.press(Some(a.clone()));
+        assert!(t.cancel());
+        assert_eq!(t.release(Some(&a)), None);
+        assert!(!t.cancel());
+    }
+
+    #[test]
+    fn consent_rows_grow_with_wrapped_lines_and_never_shrink_below_one_line() {
+        assert_eq!(clamp_lines(0, 2), 1);
+        assert_eq!(clamp_lines(1, 2), 1);
+        assert_eq!(clamp_lines(2, 2), 2);
+        assert_eq!(clamp_lines(7, 3), 3);
+        let one = consent_row_height(1, 1);
+        let two_titles = consent_row_height(2, 1);
+        let long_detail = consent_row_height(2, 3);
+        assert!(one >= SHEET_ROW_H);
+        assert!((two_titles - one - SHEET_TITLE_LINE_H).abs() < f32::EPSILON);
+        assert!((long_detail - two_titles - 2.0 * SHEET_DETAIL_LINE_H).abs() < f32::EPSILON);
+        // 高風險項目在標題右側有標籤（標題可用寬度因此變窄）
+        let summary = deskkit_common::build_consent_summary(
+            &WidgetManifest::from_toml_str(
+                "[widget]\nid = \"com.example.links\"\nname = \"Links\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[permissions]\nopen_uri = true\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n",
+            )
+            .expect("manifest"),
+            None,
+        );
+        assert_eq!(
+            consent_tags(&summary.items[0]),
+            [(deskkit_common::consent::HIGH_RISK_MARK, true)]
+        );
+    }
+
+    #[test]
+    fn dpi_change_uses_the_suggested_position_and_exact_dip_size() {
+        let current = RECT {
+            left: 100,
+            top: 80,
+            right: 100 + 860,
+            bottom: 80 + 600,
+        };
+        let suggested = RECT {
+            left: 2000,
+            top: 150,
+            right: 2000 + 1291,
+            bottom: 150 + 900,
+        };
+        let layout = dpi_change_layout(144, Some(suggested), current);
+        assert!((layout.scale - 1.5).abs() < f32::EPSILON);
+        assert_eq!((layout.x, layout.y), (2000, 150));
+        #[allow(clippy::cast_possible_truncation)]
+        let expected_w = (MANAGER_WIDTH_DIP * 1.5).round() as i32;
+        assert_eq!(layout.width, expected_w);
+        // 沒有建議矩形：留在原位；異常的 DPI 視為 100%
+        let fallback = dpi_change_layout(0, None, current);
+        assert!((fallback.scale - 1.0).abs() < f32::EPSILON);
+        assert_eq!((fallback.x, fallback.y), (100, 80));
     }
 
     #[test]
@@ -6056,6 +6620,7 @@ default = "true"
                 config_values: values,
                 status_note: Some("桌面已無空位，暫未顯示".to_string()),
                 load_failed: false,
+                card_changed_settings: Vec::new(),
             }],
             removed_bundled_count: 2,
             autostart: AutostartView {
@@ -6124,6 +6689,7 @@ default = "true"
                 config_values: BTreeMap::new(),
                 status_note: None,
                 load_failed: false,
+                card_changed_settings: Vec::new(),
             }
         };
         let widgets = vec![entry("com.example.a", false), entry("com.example.b", false)];

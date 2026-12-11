@@ -67,6 +67,7 @@ enum CalendarStyle {
 /// macOS 風格行事曆小工具實例狀態。
 #[derive(Debug)]
 pub struct CalendarWidget {
+    config_memory: deskkit_sdk::ConfigMemory,
     last_epoch_day: i64,
     last_timestamp_ms: u64,
     local_offset_minutes: i32,
@@ -82,6 +83,10 @@ pub struct CalendarWidget {
     /// 上次喚醒時卡面行程區的可見狀態（變更時才重繪）
     visible_signature: (usize, bool),
 }
+
+/// 可被卡片動作改變的設定鍵：只在設定值與上次收到的不同時才套用（見 `deskkit_sdk::ConfigMemory`），
+/// 宿主推送內容沒變的完整設定時，不把卡片上切換過的狀態改回去。
+const ACTION_MIRRORED_KEYS: &[&str] = &["display_style"];
 
 /// 行程區的版面預算（寬度單位為百分之一 em，見 [`events::fit`]）。
 ///
@@ -158,6 +163,7 @@ struct Today {
 impl Default for CalendarWidget {
     fn default() -> Self {
         Self {
+            config_memory: deskkit_sdk::ConfigMemory::default(),
             last_epoch_day: -1,
             last_timestamp_ms: 0,
             local_offset_minutes: 8 * 60,
@@ -176,6 +182,9 @@ impl Default for CalendarWidget {
 
 impl CalendarWidget {
     fn apply_config(&mut self, config: &str) {
+        let config = self
+            .config_memory
+            .changed_only(config, ACTION_MIRRORED_KEYS);
         // FNV-1a：只用來偵測來源設定是否變更，不保存設定內容
         let mut fingerprint: u64 = 0xcbf2_9ce4_8422_2325;
         let mut mix = |text: &str| {

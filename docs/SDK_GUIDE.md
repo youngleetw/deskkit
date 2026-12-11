@@ -145,6 +145,31 @@ fn apply_config(&mut self, config: &str) {
 - 不要假設每個鍵都存在；缺少時沿用預設值。
 - 設定存在 `%LOCALAPPDATA%\DeskKit\configs\<widget-id>.toml`，移除套件時不會刪除。
 
+### 卡片上也能切換的設定
+
+如果某個設定也能在卡片上直接切換（例如番茄鐘的階段、時鐘的秒數），並在 `[[actions]]` 用 `mirrors_setting` 標註，
+請注意：宿主每次都送**完整**的設定，使用者在管理中心改了別的設定、或時區改變時，這個鍵也會帶著**舊值**再送一次。
+直接套用會把卡片上剛切換的狀態蓋回去（例如短休息計時中被重設成專注）。
+
+用 `deskkit_sdk::ConfigMemory` 只處理「跟上一次收到的值不同」的鍵：
+
+```rust
+use deskkit_sdk::{ConfigMemory, time::config_pairs};
+
+const ACTION_MIRRORED_KEYS: &[&str] = &["phase"];
+
+fn apply_config(&mut self, config: &str) {
+    // 回傳過濾後的設定：ACTION_MIRRORED_KEYS 內、值沒變的鍵被拿掉，其他鍵原樣保留
+    let changed = self.config_memory.changed_only(config, ACTION_MIRRORED_KEYS);
+    for (key, value) in config_pairs(&changed) {
+        // ...
+    }
+}
+```
+
+第一次收到（`on_init`）時所有鍵都算改變。管理中心會在設定頁註明「已在卡片上切換過」，直到使用者在管理中心
+重新選了這個設定為止。
+
 ## 4. 畫面：`UiNode`
 
 畫面是一棵宣告式的樹。宿主負責排版（flexbox 模型）、文字量測、顏色、動畫與高 DPI；小工具只描述「要放什麼」。
@@ -285,7 +310,7 @@ fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
 | :--- | :--- | :--- |
 | `host_request_wakeup(at_ms)` | — | 預約下一次 `on_wakeup` 的時間（UNIX 毫秒）。只對下一次有效；宿主最多延後 60 秒，設定或時區變更時會立即喚醒 |
 | `host_kv_get(key)` / `host_kv_set(key, value)` | — | 每個小工具各自隔離的鍵值儲存，總量上限 64 KiB，重開機後仍在。`host_kv_set` 只更新記憶體並標記有變更，宿主在回呼結束時寫檔（兩次寫檔至少間隔 2 秒；暫停、重建、移除與結束前一律寫入），所以一次回呼內呼叫很多次也只寫一次檔 |
-| `host_open_uri("https://…")` | `open_uri = true` | 請宿主開啟外部連結（只接受 `https://`；只在使用者點擊時執行） |
+| `host_open_uri("https://…")` | `open_uri = true` | 請宿主開啟外部連結（只接受 `https://`；只在使用者點擊時執行；有宣告 `open_uri_domains` 時只能開到那些網域） |
 | `host_open_uri("deskkit-action://…")` | `host_actions` 內對應的類別 | 請宿主代為執行系統動作（見下表） |
 | `host_clipboard_write_text(text)` | `clipboard_write = true` | 寫入剪貼簿（只在使用者點擊時執行） |
 
@@ -300,6 +325,13 @@ fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
 **一次點擊的額度**：同一次 `on_action` 裡，每個小工具最多開啟 1 個外部連結、寫入 1 次剪貼簿（會寫剪貼簿的宿主動作，
 例如 `devices/copy-report`，也算在剪貼簿額度內）；多出的請求被丟棄並寫入日誌。每次回呼最多排隊 8 個宿主動作。
 宿主動作 URI 與剪貼簿內容最長 16 KiB（`deskkit_runtime::MAX_HOST_ACTION_BYTES`），超過的請求會回傳錯誤並寫入日誌。
+
+**外部連結的網址規則**：宿主以 WHATWG URL 解析器解析網址，只接受 `https://`，拒絕含帳密（`https://user@host/`）、
+IP 位址、反斜線、空白或控制字元的網址。主機名稱會轉小寫、去掉結尾的點、國際化網域轉為 `xn--` 形式，實際開啟的是
+正規化後的網址。在 Manifest 宣告 `open_uri_domains` 後，主機必須完全等於其中一項，或符合 `*.example.com`
+（只比對子網域，不含 `example.com` 本身）；`open_uri_domains` 的每一項必須是小寫網域名稱或 `*.` 加網域，
+寫錯或在 `open_uri = false` 時宣告都會讓 `wgt verify` 失敗。沒有宣告網域時，安裝同意面板會以
+「可開啟任何網站」並標示「較高風險」列出這項權限。
 
 **日誌限制**（WIT 匯入 `log-info` / `log-warn`；SDK 目前沒有包裝函式）：每筆最多保留 512 個字元；換行、定位與其他控制字元會被轉成 `\n`、`\u{..}` 等可見文字，整筆一定是一行；
 每個小工具每分鐘最多 60 筆，超過的只計數，下一分鐘開頭記一行「已抑制 N 筆」。這些行帶有 `deskkit::widget_log`
@@ -377,6 +409,7 @@ network_http = []                     # 保留欄位，目前沒有作用（見�
 filesystem = "none"                   # "none" 或 "isolated_data"（專屬資料夾，上限 4 MiB）
 clipboard_write = false
 open_uri = false                      # 只代表開啟外部 https 連結
+open_uri_domains = []                 # 選填：限制外部連結的網域，例如 ["example.com", "*.example.com"]；需 open_uri = true
 host_actions = []                     # 宿主動作權限，見第 6 節，例如 ["media.control"]
 
 [refresh]
@@ -533,7 +566,8 @@ DeskKit 更新後若載入失敗，重新安裝或用新版的 `wgt` 重新 `bui
 
 寫小工具之前先確認需求不在這張清單上：
 
-- **連網**：`network_http` 欄位與 WIT 的 `http-fetch` 已定義，但宿主尚未開放，呼叫一律失敗。
+- **連網**：`network_http` 欄位與 WIT 的 `http-fetch` 已定義，但宿主尚未開放，呼叫一律失敗（錯誤訊息含
+  「此版本尚未開放連網」，不會扣任何配額）。安裝同意面板與 `wgt install` 的說明也會註明這項權限目前不會生效。
   官方的天氣、股市、行事曆、AI 用量小工具目前是由宿主端的 `deskkit-connect` 代為連線，這條路徑沒有開放給第三方。
 - **自訂繪圖**：只能用第 4 節列出的節點，沒有畫布或自訂向量圖。
 - **多語系**：介面文字與 Manifest 標籤目前只有一種語言。

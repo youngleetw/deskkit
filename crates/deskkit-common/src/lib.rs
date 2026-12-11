@@ -1620,6 +1620,10 @@ pub struct ManifestPermissionsSection {
     /// 是否允許請宿主開啟外部 `https://` 連結（不含任何 `deskkit-action://` 宿主動作）
     #[serde(default)]
     pub open_uri: bool,
+    /// 外部連結可以前往的網域（精確比對，或 `*.example.com` 比對所有子網域；國際化網域請寫 `xn--` 形式）。
+    /// 留空時可開啟任何網站，安裝同意面板會標示為較高風險
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_uri_domains: Vec<String>,
     /// 允許請宿主執行的 `deskkit-action://` 宿主動作類別
     /// （必須存在於 [`host_actions::KNOWN_HOST_ACTION_PERMISSIONS`]）
     #[serde(default)]
@@ -1655,6 +1659,52 @@ pub struct WidgetManifest {
     /// 該小工具專屬的管理中心快捷動作（`[[actions]]`）
     #[serde(default)]
     pub actions: Vec<WidgetActionDecl>,
+}
+
+impl ManifestPermissionsSection {
+    /// 驗證 `[permissions]`：遙測頻道與宿主動作必須是已知名稱、網域格式正確，
+    /// `open_uri_domains` 需搭配 `open_uri = true`。
+    ///
+    /// # Errors
+    /// 任一項目不合法時回傳 [`ManifestError::Validation`]。
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        for channel in &self.telemetry {
+            if !is_known_telemetry_channel(channel) {
+                return Err(ManifestError::Validation(format!(
+                    "unknown telemetry permission channel: '{channel}'"
+                )));
+            }
+        }
+        for name in &self.host_actions {
+            if !host_actions::is_known_host_action_permission(name) {
+                return Err(ManifestError::Validation(format!(
+                    "unknown host_actions permission: '{name}'"
+                )));
+            }
+        }
+        for domain in &self.network_http {
+            let trimmed = domain.trim();
+            if trimmed.is_empty() || trimmed.contains("://") || trimmed.contains('/') {
+                return Err(ManifestError::Validation(format!(
+                    "network_http whitelist entry must be bare domain name, got '{domain}'"
+                )));
+            }
+        }
+        if !self.open_uri_domains.is_empty() && !self.open_uri {
+            return Err(ManifestError::Validation(
+                "open_uri_domains requires open_uri = true".to_string(),
+            ));
+        }
+        for pattern in &self.open_uri_domains {
+            if !host_actions::is_valid_link_domain_pattern(pattern) {
+                return Err(ManifestError::Validation(format!(
+                    "open_uri_domains entry must be a domain like 'example.com' or '*.example.com' \
+                     (ASCII; use the xn-- form for international names), got '{pattern}'"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl WidgetManifest {
@@ -1716,28 +1766,7 @@ impl WidgetManifest {
                 "refresh.preferred_interval_ms must be >= 250ms".to_string(),
             ));
         }
-        for channel in &self.permissions.telemetry {
-            if !is_known_telemetry_channel(channel) {
-                return Err(ManifestError::Validation(format!(
-                    "unknown telemetry permission channel: '{channel}'"
-                )));
-            }
-        }
-        for name in &self.permissions.host_actions {
-            if !host_actions::is_known_host_action_permission(name) {
-                return Err(ManifestError::Validation(format!(
-                    "unknown host_actions permission: '{name}'"
-                )));
-            }
-        }
-        for domain in &self.permissions.network_http {
-            let trimmed = domain.trim();
-            if trimmed.is_empty() || trimmed.contains("://") || trimmed.contains('/') {
-                return Err(ManifestError::Validation(format!(
-                    "network_http whitelist entry must be bare domain name, got '{domain}'"
-                )));
-            }
-        }
+        self.permissions.validate()?;
         for field in &self.config {
             let key = field.key.trim();
             if key.is_empty()

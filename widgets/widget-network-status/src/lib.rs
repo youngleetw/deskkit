@@ -30,6 +30,7 @@ enum NetworkStyle {
 /// 網路狀態小工具實例狀態。
 #[derive(Debug)]
 pub struct NetworkStatusWidget {
+    config_memory: deskkit_sdk::ConfigMemory,
     interface_name: String,
     connected: bool,
     rx_bytes_per_sec: u64,
@@ -46,9 +47,14 @@ pub struct NetworkStatusWidget {
     tx_history: RingBuffer<f32, HISTORY_LEN>,
 }
 
+/// 可被卡片動作改變的設定鍵：只在設定值與上次收到的不同時才套用（見 `deskkit_sdk::ConfigMemory`），
+/// 宿主推送內容沒變的完整設定時，不把卡片上切換過的狀態改回去。
+const ACTION_MIRRORED_KEYS: &[&str] = &["display_style", "decimal_bits", "privacy_mask"];
+
 impl Default for NetworkStatusWidget {
     fn default() -> Self {
         Self {
+            config_memory: deskkit_sdk::ConfigMemory::default(),
             interface_name: String::from("偵測中"),
             connected: false,
             rx_bytes_per_sec: 0,
@@ -126,6 +132,9 @@ impl NetworkStatusWidget {
     }
 
     fn apply_config(&mut self, config: &str) {
+        let config = self
+            .config_memory
+            .changed_only(config, ACTION_MIRRORED_KEYS);
         for line in config.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 let val = v.trim();

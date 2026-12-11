@@ -31,6 +31,10 @@ pub const SINGLE_INSTANCE_MUTEX_NAME: &str = "Local\\DeskKit.SingleInstance";
 /// 第二個實例通知既有實例「開啟管理中心」所用的註冊視窗訊息名稱。
 pub const ACTIVATE_MESSAGE_NAME: &str = "DeskKit.ActivateRunningInstance";
 
+/// `deskkit-app --quit`（安裝／解除安裝腳本使用）請既有實例「正常結束」所用的註冊視窗訊息名稱：
+/// 既有實例收到後寫入所有小工具 KV、佈局與設定，完成等待中的移除，再結束。
+pub const QUIT_MESSAGE_NAME: &str = "DeskKit.QuitRunningInstance";
+
 /// 持有期間代表本行程是唯一的常駐實例；`Drop` 時關閉 mutex 控制代碼。
 #[derive(Debug)]
 pub struct SingleInstanceGuard {
@@ -82,17 +86,55 @@ pub fn activation_message_id() -> u32 {
     unsafe { RegisterWindowMessageW(PCWSTR(name.as_ptr())) }
 }
 
+/// 「正常結束」註冊訊息的識別碼（失敗時為 0）。
+#[must_use]
+pub fn quit_message_id() -> u32 {
+    let name = HSTRING::from(QUIT_MESSAGE_NAME);
+    // SAFETY: 傳入以 NUL 結尾、存活至呼叫返回的 UTF-16 字串。
+    unsafe { RegisterWindowMessageW(PCWSTR(name.as_ptr())) }
+}
+
 /// 通知既有實例開啟管理中心：尋找其系統匣控制視窗並張貼 [`ACTIVATE_MESSAGE_NAME`]。
 ///
 /// 既有實例可能還在啟動中（尚未建立系統匣視窗），因此最多等待 `timeout`。成功張貼回傳 `true`。
 #[must_use]
 pub fn notify_running_instance(timeout: Duration) -> bool {
-    notify_window_class(crate::tray::TRAY_WINDOW_CLASS_NAME, timeout)
+    notify_window_class(
+        crate::tray::TRAY_WINDOW_CLASS_NAME,
+        activation_message_id(),
+        timeout,
+    )
 }
 
-/// 找到指定視窗類別的頂層視窗並張貼啟動訊息（拆出類別名稱以便測試）。
-fn notify_window_class(class_name: &str, timeout: Duration) -> bool {
-    let message = activation_message_id();
+/// 請既有實例正常結束：張貼 [`QUIT_MESSAGE_NAME`] 給它的系統匣控制視窗。成功張貼回傳 `true`。
+#[must_use]
+pub fn request_running_instance_quit(timeout: Duration) -> bool {
+    notify_window_class(
+        crate::tray::TRAY_WINDOW_CLASS_NAME,
+        quit_message_id(),
+        timeout,
+    )
+}
+
+/// 等待持有 `mutex_name` 的既有實例結束（同名 mutex 不再存在）；`timeout` 內結束回傳 `true`。
+#[must_use]
+pub fn wait_for_instance_exit(mutex_name: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        // 取得成功代表已沒有其他行程持有；守衛立即丟棄，不影響之後啟動的新實例
+        if let Ok(InstanceClaim::Primary(guard)) = claim_single_instance(mutex_name) {
+            drop(guard);
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// 找到指定視窗類別的頂層視窗並張貼 `message`（拆出類別名稱以便測試）。
+fn notify_window_class(class_name: &str, message: u32, timeout: Duration) -> bool {
     if message == 0 {
         return false;
     }
@@ -159,8 +201,26 @@ mod tests {
         let started = Instant::now();
         assert!(!notify_window_class(
             "DeskKitNoSuchWindowClassForTests",
+            activation_message_id(),
             Duration::from_millis(250)
         ));
         assert!(started.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[test]
+    fn quit_message_is_distinct_and_waiting_ends_when_the_instance_releases() {
+        let quit = quit_message_id();
+        assert!(quit >= 0xC000);
+        assert_ne!(quit, activation_message_id());
+
+        let name = format!(
+            "Local\\DeskKit.SingleInstance.QuitTest.{}",
+            std::process::id()
+        );
+        let held = claim_single_instance(&name).expect("claim");
+        // 仍有實例持有：逾時回報 false
+        assert!(!wait_for_instance_exit(&name, Duration::from_millis(250)));
+        drop(held);
+        assert!(wait_for_instance_exit(&name, Duration::from_secs(2)));
     }
 }
