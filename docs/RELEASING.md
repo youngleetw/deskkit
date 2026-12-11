@@ -1,0 +1,104 @@
+# 版本發佈流程
+
+DeskKit 以 GitHub Releases 發佈。推送一個 `v*` 標籤，GitHub Actions 就會建置、打包並建立 Release；
+使用者以安裝腳本或手動下載 zip 安裝。
+
+> 現況（2026-12-11）：流程與腳本已寫好，本機打包與安裝腳本的驗證結果記錄在
+> [ROADMAP_AND_PROGRESS.md](./ROADMAP_AND_PROGRESS.md)；**GitHub Actions 上的發佈流程要等第一次推送標籤才算實測過**。
+> 執行檔沒有數位簽章，也還沒有 MSIX。
+
+## 發佈一個新版本
+
+1. 確認 `main` 是要發佈的內容，而且 `.\scripts\check-all.ps1` 通過。
+2. 更新版本號：根目錄 `Cargo.toml` 的 `[workspace.package] version`（SemVer；`0.x.y` 階段介面變動提高 `x`）。
+   執行一次 `cargo check` 讓 `Cargo.lock` 跟著更新。
+3. 更新 `CHANGELOG.md`：把「未發佈」的內容移到新的 `## [x.y.z] - 日期` 標題下。這一段會成為 Release 的說明。
+4. 提交（`chore(release): vX.Y.Z`）並合併到 `main`。
+5. 打標籤並推送：
+
+   ```powershell
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+
+6. 到 Actions 頁面確認「DeskKit Release」成功，Release 頁面有四個檔案：
+   `DeskKit-<版本>-windows-x64.zip`、同名的 `.sha256`、`install.ps1`、`uninstall.ps1`。
+7. 在一台乾淨的 Windows 11 上用安裝指令實際安裝一次。
+
+標籤版本與 `Cargo.toml` 不一致時，流程會直接失敗。帶後綴的版本（例如 `v0.2.0-rc.1`）會標成預發行，
+不會成為「最新版本」，安裝腳本預設也不會抓到它（要以 `-Version 0.2.0-rc.1` 指定）。
+
+只想試打包、不發佈：在 Actions 頁面手動執行「DeskKit Release」（workflow_dispatch），產物會出現在該次執行的 Artifacts。
+
+## 發佈流程做了什麼
+
+`.github/workflows/release.yml`：
+
+1. 檢查標籤與 `Cargo.toml` 版本一致。
+2. `cargo test --workspace`。
+3. `scripts/package-release.ps1`：
+   - `build-widgets-aot.ps1` 建置全部官方小工具套件；
+   - 以 `--no-default-features` 建置 `deskkit-app`（發行版不含 JIT 編譯器，只載入預編譯的 `.cwasm`），
+     以及 `deskkit-login`、`wgt`；
+   - 以 `--dry-run` 確認主程式能載入所有套件；
+   - 組出 `dist\DeskKit-<版本>-windows-x64\` 並壓成 zip，產生 SHA-256。
+4. 對打包後的資料夾再跑一次 `--dry-run`。
+5. 從 `CHANGELOG.md` 擷取該版本的段落，建立 GitHub Release 並上傳檔案。
+
+安裝包的內容：
+
+```text
+DeskKit-<版本>-windows-x64/
+├── deskkit-app.exe        # 主程式
+├── deskkit-login.exe      # AI 用量登入輔助程式（需與主程式同目錄）
+├── wgt.exe                # 小工具開發與套件管理工具
+├── packages/<widget-id>/  # 內建小工具（manifest.toml + widget.cwasm）
+├── install.ps1 / uninstall.ps1
+├── LICENSE-MIT / LICENSE-APACHE / CHANGELOG.md
+└── VERSION
+```
+
+在本機打包：
+
+```powershell
+.\scripts\package-release.ps1              # 完整建置後打包
+.\scripts\package-release.ps1 -SkipBuild   # 只用現有的 target\ 產物重新打包
+```
+
+## 安裝腳本做了什麼
+
+`scripts/install.ps1`（不需要系統管理員權限）：
+
+1. 檢查 Windows 11 22H2 以上、x64。
+2. 從 GitHub Releases 下載最新（或指定）版本的 zip 與 `.sha256`，**校驗碼不符就中止**。
+   腳本放在已解壓縮的安裝包內執行時，直接使用旁邊的檔案，不會連網。
+3. 關閉安裝目錄內正在執行的舊版，把檔案複製到 `%LOCALAPPDATA%\Programs\DeskKit`（內建小工具整個換新）。
+4. 建立開始功能表捷徑；加 `-Autostart` 時在「啟動」資料夾建立捷徑。
+5. 在 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\DeskKit` 登記，讓「設定 → 應用程式」可以移除。
+6. 啟動 DeskKit（`-NoLaunch` 可略過）。
+
+使用者資料（`%LOCALAPPDATA%\DeskKit`：版面、設定、自行安裝的小工具）不會被安裝或更新動到；
+`uninstall.ps1` 預設也會保留，加 `-RemoveUserData` 才刪除。
+
+參數：`-Version <版本>`、`-InstallDir <目錄>`、`-ZipPath <本機 zip>`、`-Repo <owner/name>`、`-Autostart`、`-NoLaunch`。
+
+## 讓別人下載得到
+
+- **儲存庫是私人的時候，Release 的檔案只有具存取權的帳號能下載**，README 裡的一行安裝指令對外人無效。
+  要公開發佈，需要把儲存庫改為公開（Settings → General → Change repository visibility），
+  或另外找一個公開的地方放 zip、`.sha256` 與 `install.ps1`。
+- 私人儲存庫的成員可以這樣安裝：設定環境變數 `GITHUB_TOKEN`（具 `repo` 讀取權限）後執行本機的 `install.ps1`，
+  或手動下載 zip、解壓縮後執行裡面的 `install.ps1`。
+- 公開之前，請再檢查一次提交歷史裡沒有不該公開的內容。
+
+## 尚未完成
+
+| 項目 | 影響 |
+| :--- | :--- |
+| 程式碼簽章（Azure Trusted Signing） | 沒有簽章時 SmartScreen 會警告，部分公司電腦會直接擋下 |
+| MSIX / Sparse 套件身分 | 目前以腳本安裝，沒有 Microsoft Store 或 winget 管道 |
+| 應用程式內自動更新 | 目前要重新執行安裝腳本 |
+| 小工具套件簽章 | `.cwasm` 載入時沒有驗證來源 |
+| ARM64 版本 | 只有 x64 |
+
+這些都列在 [ROADMAP_AND_PROGRESS.md](./ROADMAP_AND_PROGRESS.md) 的後續計畫。
