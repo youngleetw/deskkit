@@ -73,12 +73,17 @@ DeskKit-<版本>-windows-x64/
 2. 從 GitHub Releases 下載最新（或指定）版本的 zip 與 `.sha256`，**校驗碼不符就中止**。
    腳本放在已解壓縮的安裝包內執行時，直接使用旁邊的檔案，不會連網。
 3. 關閉安裝目錄內正在執行的舊版，把檔案複製到 `%LOCALAPPDATA%\Programs\DeskKit`（內建小工具整個換新）。
-4. 建立開始功能表捷徑；加 `-Autostart` 時在「啟動」資料夾建立捷徑。
+   DeskKit 同時只會執行一份（具名互斥鎖 `Local\DeskKit.SingleInstance`）：腳本只關閉安裝目錄內的那一份，
+   別處另有一份在執行時只會顯示警告——新安裝的這份啟動時會請那一份開啟管理中心後自行結束，請先結束那一份。
+4. 建立開始功能表捷徑；加 `-Autostart` 時寫入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `DeskKit` 值
+   （內容為加上引號的 `deskkit-app.exe` 完整路徑，與管理中心「登入時自動啟動」開關是同一個設定）。
+   舊版在「啟動」資料夾建立的 `DeskKit.lnk` 會轉成 Run 值並刪除。
 5. 在 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\DeskKit` 登記，讓「設定 → 應用程式」可以移除。
 6. 啟動 DeskKit（`-NoLaunch` 可略過）。
 
 使用者資料（`%LOCALAPPDATA%\DeskKit`：版面、設定、自行安裝的小工具）不會被安裝或更新動到；
-`uninstall.ps1` 預設也會保留，加 `-RemoveUserData` 才刪除。
+`uninstall.ps1` 預設也會保留，加 `-RemoveUserData` 才刪除。`uninstall.ps1` 會移除開始功能表捷徑、舊版「啟動」資料夾捷徑，
+以及指向這份安裝（或指向已不存在的執行檔）的 `Run` 值；指向另一份仍存在的安裝時保留並提示。
 
 參數：`-Version <版本>`、`-InstallDir <目錄>`、`-ZipPath <本機 zip>`、`-Repo <owner/name>`、`-Autostart`、`-NoLaunch`。
 

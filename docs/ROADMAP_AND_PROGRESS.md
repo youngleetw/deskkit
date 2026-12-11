@@ -3,7 +3,7 @@
 > 專案路線：**路線 A（Rust + Direct2D/`IDCompositionSurface` + 自模糊桌布 + WASM Component Model AOT `.cwasm` 雙軌 SDK）**  
 > 目標平台：**Windows 11 22H2+**（已放棄 Windows 10）  
 > 最後更新：2026-12-11（官方套件現為 21 個；小工具插件化、管理中心改版、文件與發佈流程、後續計畫見文末三則 2026-12-11 更新）。前次 2026-12-09（修復管理中心顯示期間桌面小工具自動歸位與落點預覽失效之阻塞迴圈 Bug；新增官方「天氣預報 (`BW-07`)」與「媒體正在播放 (`BW-06`, Win11 SMTC)」兩款 WASM AOT 套件，共計 13 個官方套件；全面擴充舊有 10 款小工具的 `2×2`/`4×2`/`4×4`/`6×4` 尺寸與多元顯示風格／圖表組合；並完成 13 套件全量實機效能壓測與 150% DPI 視覺驗收）  
-> 總體狀態：**Stage 0.0 完成；Phase 0 完成 95%（`Win+D` 實機通過，待實機確認框選桌面圖標）；Phase 1 進度約 93%（核心架構、非阻塞管理中心、拖移落點預覽、懸停微互動、UIA 無障礙、系統事件自癒、沙盒隔離與 13 個獨立 WASM AOT 套件皆已實機基準通過）；Phase 2 提前推進至 68%（`IFolderView` 合法圖標避讓、Sonoma 前景自動淡化、`Ctrl+Alt+P` 快速偷看、EDID 拓撲、省電降頻、以及 `BW-06` SMTC 媒體與 `BW-07` 天氣預報均已落地）**
+> 總體狀態：**Stage 0.0 完成；Phase 0 完成 95%（`Win+D` 實機通過，待實機確認框選桌面圖標）；Phase 1 進度約 93%（核心架構、非阻塞管理中心、拖移落點預覽、懸停微互動、UIA 無障礙、系統事件自癒、沙盒隔離與官方獨立 WASM AOT 套件皆已實機基準通過；官方套件目前共 21 個）；Phase 2 提前推進至 68%（`IFolderView` 合法圖標避讓、Sonoma 前景自動淡化、`Ctrl+Alt+P` 快速偷看、EDID 拓撲、省電降頻、以及 `BW-06` SMTC 媒體與 `BW-07` 天氣預報均已落地）**
 
 ---
 
@@ -13,7 +13,7 @@
 | :--- | :--- | :---: | :---: | :---: |
 | **Stage 0.0：專案治理與環境** | Workspace、守則 v2、架構藍圖、本機 Rust/MSVC 工具鏈、GitHub Actions CI 與 `cargo-deny` | 1 天 | 完成 | 100% |
 | **Phase 0：高風險技術驗證 PoC** | 修正基礎缺陷 → 實機視窗與點擊透傳 → 毛玻璃定案 → 執行緒/遙測實測 → 真 WASM Component AOT 閉環 → 效能基線 | 2–3 週 | 進行中（`Win+D` 已實機驗證通過，待確認框選圖標） | **95%** |
-| **Phase 1：MVP 核心引擎版** | MSIX/Sparse 身分、佈局持久化（EDID+DIP+Schema 遷移）、系統匣與 macOS 毛玻璃管理中心、自由拖移磁吸、11 個獨立 WASM 套件、UIA 無障礙、權限確認、沙盒隔離與健康診斷 | 5–7 週 | 進行中（核心架構與自癒機制已完成；待補 MSIX 套件身分與 Smart Stack 互動） | **90%** |
+| **Phase 1：MVP 核心引擎版** | MSIX/Sparse 身分、佈局持久化（EDID+DIP+Schema 遷移）、系統匣與 macOS 毛玻璃管理中心、自由拖移磁吸、21 個官方獨立 WASM 套件、UIA 無障礙、權限確認、沙盒隔離與健康診斷 | 5–7 週 | 進行中（核心架構與自癒機制已完成；待補 MSIX 套件身分與 Smart Stack 互動） | **90%** |
 | **Phase 2：成熟產品打磨 v1.0** | `IFolderView` 合法圖標避讓、UIA 螢幕閱讀器驗證、Sonoma 淡出/單色化、P1 媒體/天氣小工具、數位簽章、增量更新 | 5–6 週 | 進行中（`IFolderView` 合法避讓、EDID 拓撲、省電自適應、Apple HIG 視覺/動畫、`BW-04b` 無線電量、`BW-06` SMTC 媒體與 `BW-07` 天氣預報已提前落地） | **68%** |
 | **Phase 3：開放 SDK 生態 v1.5–v2.0** | `wgt dev` 多尺寸預覽與快照測試、多語言 WASM 範本、`VectorCanvas`、套件市集與權限確認、選配硬體溫度服務 | 持續演進 | 未開始 | 0% |
 
@@ -21,13 +21,13 @@
 
 ## Stage 0.0：專案治理與環境建置（已完成）
 
-- [x] `S0-01` 建立 `D:\Github\deskkit` Rust Cargo Workspace 與多 crate 邊界
+- [x] `S0-01` 建立 Rust Cargo Workspace（儲存庫根目錄，不綁定任何本機路徑）與多 crate 邊界
 - [x] `S0-02` 撰寫並依審核報告升級開發技術守則 v2.0（[ENGINEERING_STANDARDS.md](./ENGINEERING_STANDARDS.md)）與基礎架構藍圖（[ARCHITECTURE.md](./ARCHITECTURE.md)）
 - [x] `S0-03` 撰寫並升級通用開發準則 v2.0（[GENERAL_GUIDELINES.md](./GENERAL_GUIDELINES.md) 與 `AGENTS.md`）
 - [x] `S0-04` 建立並依審核報告修訂開發內容確認表（[SCOPE_CHECKLIST.md](./SCOPE_CHECKLIST.md)）
 - [x] `S0-05` 建立並依審核報告修訂基礎小工具確認表（[BASE_WIDGETS_CHECKLIST.md](./BASE_WIDGETS_CHECKLIST.md)）
 - [x] `S0-06` 建立 GitHub 私人儲存庫並完成本機 Rust `1.100.1` + MSVC + `check-all.ps1` 四關零警告驗證
-- [x] `S0-07` 建立 GitHub Actions（`windows-latest`）CI 工作流（`.github/workflows/ci.yml`，含 `check-all.ps1`、11 個官方套件 `wasm32-wasip2` AOT 建置、`--dry-run` 冒煙測試、`cargo-deny` 與 `dependabot.yml`）
+- [x] `S0-07` 建立 GitHub Actions（`windows-latest`）CI 工作流（`.github/workflows/ci.yml`，含 `check-all.ps1`、全部官方套件（目前 21 個）`wasm32-wasip2` AOT 建置、`--dry-run` 冒煙測試、`cargo-deny` 與 `dependabot.yml`）
 
 ---
 

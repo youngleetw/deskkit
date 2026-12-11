@@ -218,6 +218,28 @@ pub struct WasmComponentHost {
     epoch_thread: Option<JoinHandle<()>>,
 }
 
+/// 與 [`WasmComponentHost`] 共用引擎組態的 AOT 預編譯器；`Send + Sync`，可移到背景執行緒使用。
+///
+/// 只負責把 `widget.wasm` 編譯成 `.cwasm` 位元組，**不會**把產物加入任何信任集合。
+#[cfg(feature = "jit")]
+#[derive(Clone)]
+pub struct ComponentPrecompiler {
+    engine: Engine,
+}
+
+#[cfg(feature = "jit")]
+impl ComponentPrecompiler {
+    /// 把標準 `wasm32-wasip2` Component `.wasm` 預編譯為本機 AOT `.cwasm`。
+    ///
+    /// # Errors
+    /// WASM Component 格式無效或 AOT 預編譯失敗時回傳 [`RuntimeError::WasmEngine`]。
+    pub fn precompile(&self, wasm_bytes: &[u8]) -> Result<Vec<u8>, RuntimeError> {
+        self.engine
+            .precompile_component(wasm_bytes)
+            .map_err(|e| RuntimeError::WasmEngine(format!("AOT precompile failed: {e}")))
+    }
+}
+
 /// 在反序列化前以信任集合驗證 `.cwasm` 位元組，通過後才交給 `Component::deserialize`。
 ///
 /// 這是整個宿主唯一反序列化 `.cwasm` 的地方。
@@ -370,9 +392,18 @@ impl WasmComponentHost {
     /// WASM Component 格式無效或 AOT 預編譯失敗時回傳 [`RuntimeError::WasmEngine`]。
     #[cfg(feature = "jit")]
     pub fn precompile_component(&self, wasm_bytes: &[u8]) -> Result<Vec<u8>, RuntimeError> {
-        self.engine
-            .precompile_component(wasm_bytes)
-            .map_err(|e| RuntimeError::WasmEngine(format!("AOT precompile failed: {e}")))
+        self.precompiler().precompile(wasm_bytes)
+    }
+
+    /// 取得可移到背景執行緒使用的預編譯器（與本宿主共用同一個引擎組態，產物可由本宿主載入）。
+    ///
+    /// 用於安裝套件時在背景執行緒編譯，避免阻塞 UI 執行緒。
+    #[cfg(feature = "jit")]
+    #[must_use]
+    pub fn precompiler(&self) -> ComponentPrecompiler {
+        ComponentPrecompiler {
+            engine: self.engine.clone(),
+        }
     }
 
     /// 驗證信任後載入並實例化預編譯之 AOT `.cwasm` 元件（**零 Cranelift JIT、毫秒級冷啟動**）。
@@ -1129,6 +1160,32 @@ fn from_wit_node(n: wit_types::UiNode) -> FlatUiNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn precompiler_can_run_on_a_background_thread_and_output_stays_untrusted() {
+        fn assert_send_sync<T: Send + Sync + 'static>(_: &T) {}
+        let host = WasmComponentHost::new(SandboxLimits::default()).expect("host");
+        let precompiler = host.precompiler();
+        assert_send_sync(&precompiler);
+        let cwasm = std::thread::spawn(move || precompiler.precompile(b"(component)"))
+            .join()
+            .expect("worker thread")
+            .expect("precompile on worker");
+        assert!(
+            cwasm.len() > 8,
+            "precompiled artifact too small: {} bytes",
+            cwasm.len()
+        );
+        // 背景編譯的產物不會自動被信任
+        let raw = "[widget]\nid = \"com.example.bg\"\nname = \"B\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[permissions]\ntelemetry = []\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 60000\n";
+        let manifest = WidgetManifest::from_toml_str(raw).expect("manifest");
+        assert!(matches!(
+            host.instantiate_precompiled(manifest, &cwasm),
+            Err(RuntimeError::UntrustedArtifact(_))
+        ));
+        assert!(host.precompiler().precompile(b"not a component").is_err());
+    }
 
     fn manifest(permissions: &str) -> WidgetManifest {
         WidgetManifest::from_toml_str(&format!(

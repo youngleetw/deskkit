@@ -18,6 +18,10 @@
   沙盒與主程式分派時都會以呼叫者的 Manifest 檢查，未授權的請求會被拒絕並記錄。
 - 安裝同意視窗以白話列出每一類宿主動作與外部連結權限，並提醒作者名稱與 `com.deskkit.` 識別碼未經驗證。
 - 行事曆的登入憑證改為每個小工具各自保存；其他小工具無法使用或刪除官方行事曆的帳號。
+- `com.deskkit.` 改為官方保留的 ID 前綴：管理中心與 `wgt install` 拒絕安裝使用這個前綴的套件，`wgt new` 拒絕建立；
+  使用者套件目錄內已有的這類套件在探索與載入時都會被略過（`wgt list` 會列出原因）。內建與開發建置（`target\packages`）不受影響。
+- 管理中心在顯示同意視窗前記下 `manifest.toml` 與 `widget.wasm` 的 SHA-256，安裝時再比對；同意後檔案被換掉就中止安裝。
+  `wgt install` / `upgrade` 新增 `--expect-manifest-sha256`、`--expect-wasm-sha256`。
 
 ### 新增
 
@@ -26,6 +30,27 @@
 - `wgt install` / `upgrade` 新增 `--packages-root`、`--trust-store`；`wgt pack` 新增 `--trust-id`；
   `wgt list` 會列出因不相容被略過的套件；`deskkit-app` 新增 `--trust-store`。
 - `package-release.ps1` 產生 `bundled-packages.sha256`，並只憑這份清單再載入一次組裝結果做自檢。
+- DeskKit 同時只執行一份：再次啟動會請已在執行的那一份開啟管理中心（無法聯繫時顯示說明）後結束；
+  `--dry-run`、`--audit-layout`、`--render-preview`、`--benchmark` 不受限制。
+- 管理中心「外觀與螢幕」新增「登入時自動啟動」開關，寫入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `DeskKit` 值；
+  開關狀態每次都從登錄檔讀回。
+- 不需 `--debug` 也會寫日誌：`%LOCALAPPDATA%\DeskKit\logs\deskkit.log`，每份 1 MiB、最多保留 5 份，預設等級 info；
+  寫檔在背景執行緒進行，佇列滿時丟棄並記錄筆數，不會卡住畫面。
+- 管理中心「套件與診斷」新增「匯出診斷包」：把日誌、版本、Windows 組建、已安裝套件與載入失敗原因匯出成資料夾。
+  診斷包不含權杖、`secrets`、便條內容、小工具設定值與版面；含敏感關鍵字的日誌行會被遮蔽，使用者路徑改寫為 `%USERPROFILE%`。
+
+### 變更
+
+- 管理中心安裝套件時，預編譯（開發版的 JIT 編譯或正式版的 `wgt.exe`）改在背景執行，管理中心顯示「處理中…」，
+  完成後才重新整理清單並啟用新的小工具；關閉管理中心也會在背景完成並套用。
+- `install.ps1 -Autostart` 改寫入 Run 值（與管理中心的開關相同），舊版「啟動」資料夾的 `DeskKit.lnk` 會轉換並刪除；
+  `uninstall.ps1` 會移除指向該份安裝的 Run 值。安裝時若別處另有一份 DeskKit 在執行會顯示警告。
+- `docs/GENERAL_GUIDELINES.md` 的 CI 關卡改為照實描述：CI 目前沒有執行 `wasm-tools validate` 與 `cargo-machete`。
+
+### 移除
+
+- 移除已無使用者的舊 core-wasm 執行期（`WasmSandboxRuntime`、`SandboxedWasmWidget`、`call_i32_hook`）。
+  隨之移除的三個測試只驗證那套舊引擎；元件宿主的 Fuel／記憶體上限仍缺專屬測試（`R-16`）。
 
 ### 不相容變更
 
@@ -34,8 +59,9 @@
 - 只宣告 `open_uri = true` 就呼叫 `deskkit-action://` 的第三方小工具會失去這些動作，需改宣告對應的 `host_actions`。
 - 未填 `wit_version` 的 Manifest 視為 `0.2.0`。
 - 舊版共用的行事曆憑證只會轉給官方行事曆（`com.deskkit.calendar`）。
-- `deskkit_common::package::install_or_upgrade_package`、`WasmComponentHost::preload_precompiled`、
+- `deskkit_common::package::install_or_upgrade_package`（新增 `expected: &ExpectedSourceDigests`）、`WasmComponentHost::preload_precompiled`、
   `deskkit_connect::ActionContext` 的簽章有變更。
+- 以前裝進使用者套件目錄、ID 以 `com.deskkit.` 開頭的套件不再載入，請改用自己的 ID 重新打包安裝。
 
 ## [0.1.0] - 2026-12-11
 

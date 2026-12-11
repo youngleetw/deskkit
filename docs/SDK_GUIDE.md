@@ -407,8 +407,17 @@ prompt_title = ""
 介面版本相容規則：主版號相同；`0.x` 期間次版號也必須相同；且小工具的版本不能比主程式的介面版本新。
 `min_host_version` 只比較 `主.次.修`（忽略 `-beta` 等預先發行標記）。
 
-安裝第三方套件時，管理中心會列出它宣告的權限並請使用者同意；之後才會載入。名稱、作者與 `widget-id` 是套件自行填寫的，
-未經驗證；以 `com.deskkit.` 開頭的第三方套件會額外顯示警告。
+安裝第三方套件時，管理中心會列出它宣告的權限並請使用者同意；之後才會載入。名稱與作者是套件自行填寫的，未經驗證。
+
+`com.deskkit.` 是官方小工具保留的 ID 前綴：使用者安裝目錄（`%LOCALAPPDATA%\DeskKit\packages`）內的套件若使用這個前綴，
+管理中心與 `wgt install` 會拒絕安裝，`wgt new` 會拒絕建立專案，啟動時探索與載入也會略過並在 `wgt list` 列出原因。
+官方建置（`scripts\build-widgets-aot.ps1` → `target\packages`、發行包的 `packages`）以 `wgt pack-pkg` 產生，
+屬於「內建」來源，不受影響。判斷依據是套件所在的目錄（來源），不是任何命令列旗標：旗標可以被任何人加上，
+而使用者安裝目錄只有安裝流程會寫入。
+
+管理中心會在顯示同意視窗**之前**計算 `manifest.toml` 與 `widget.wasm` 的 SHA-256，安裝時再比對一次；
+使用者同意之後檔案若被換掉，安裝會中止並要求重新檢視。正式版交給 `wgt.exe` 安裝時以
+`--expect-manifest-sha256` / `--expect-wasm-sha256` 傳入同一組雜湊。
 
 ## 9. 沙盒限制
 
@@ -456,7 +465,7 @@ mod tests {
 wgt build C:\work\hello-widget
 deskkit-app --packages-dir C:\work\hello-widget\dist --dry-run               # 能否在沙盒內載入
 deskkit-app --packages-dir C:\work\hello-widget\dist --audit-layout C:\work\png   # 各尺寸、各縮放比是否跑版 + PNG
-deskkit-app --packages-dir C:\work\hello-widget\dist --debug                 # 實際顯示在桌面上，日誌寫到 deskkit-debug.log
+deskkit-app --packages-dir C:\work\hello-widget\dist --debug                 # 實際顯示在桌面上，日誌另寫到 deskkit-debug.log
 ```
 
 ## 11. `wgt` 指令
@@ -466,7 +475,7 @@ deskkit-app --packages-dir C:\work\hello-widget\dist --debug                 # �
 | `wgt new <目錄> <widget-id> <顯示名稱> [--sdk <DeskKit 原始碼目錄>]` | 建立專案。省略 `--sdk` 時依序使用環境變數 `DESKKIT_SDK_DIR`、目前目錄、`wgt.exe` 的上層目錄 |
 | `wgt build [專案目錄] [--install] [--force]` | 編譯、預編譯並輸出 `dist\<widget-id>\{manifest.toml, widget.wasm, widget.cwasm}`；`--install` 順便安裝；`--force` 允許裝回較舊的版本 |
 | `wgt verify <manifest.toml>` | 檢查 Manifest 與版本相容性 |
-| `wgt install <套件資料夾> [--force] [--packages-root <目錄>]` | 從 `widget.wasm` 在本機預編譯，安裝或升級到 `%LOCALAPPDATA%\DeskKit\packages\<widget-id>` |
+| `wgt install <套件資料夾> [--force] [--packages-root <目錄>] [--expect-manifest-sha256 <hex>] [--expect-wasm-sha256 <hex>]` | 從 `widget.wasm` 在本機預編譯，安裝或升級到 `%LOCALAPPDATA%\DeskKit\packages\<widget-id>`；給了 `--expect-*` 時，檔案雜湊不符就中止。`com.deskkit.` 開頭的 ID 一律拒絕 |
 | `wgt upgrade <套件資料夾> [--force]` | 升級（檢查版本號有提高） |
 | `wgt uninstall <widget-id>` | 移除自行安裝的套件 |
 | `wgt list` | 列出找得到的所有套件與版本，以及因不相容被略過的套件 |
@@ -476,7 +485,8 @@ deskkit-app --packages-dir C:\work\hello-widget\dist --debug                 # �
 所有指令都接受 `--trust-store <檔案>`，改用指定的信任紀錄（預設 `%LOCALAPPDATA%\DeskKit\trusted-packages.sha256`）。
 
 `wgt.exe` 隨安裝包提供（在 DeskKit 的安裝目錄內），也可以從原始碼建置：`cargo build --release -p deskkit-cli`。
-發行版主程式沒有編譯器，管理中心安裝套件時會呼叫同目錄的 `wgt.exe` 在本機預編譯。
+發行版主程式沒有編譯器，管理中心安裝套件時會在背景呼叫同目錄的 `wgt.exe` 在本機預編譯（含 JIT 的開發版則在背景執行緒編譯）；
+編譯期間管理中心與桌面小工具照常運作，安裝按鈕顯示「處理中…」。
 
 ### 預編譯檔的信任規則
 

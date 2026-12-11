@@ -5,6 +5,8 @@
 # 從已解壓縮的安裝包安裝：在資料夾內執行
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1
 # 再執行一次就是更新；小工具設定與版面（%LOCALAPPDATA%\DeskKit）不會被動到。
+# -Autostart：登入時自動啟動，寫入 HKCU\Software\Microsoft\Windows\CurrentVersion\Run 的 DeskKit 值
+# （與管理中心「登入時自動啟動」開關同一個設定；舊版的「啟動」資料夾捷徑會自動轉換並刪除）。
 param(
     [string]$Version = "latest",
     [string]$InstallDir = "",
@@ -92,6 +94,13 @@ try {
         $running | Stop-Process -Force
         $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
     }
+    # DeskKit 只允許一個常駐實例：別處的另一份仍在執行時，新安裝的這份啟動後只會請它開啟管理中心
+    $others = @(Get-Process -Name "deskkit-app" -ErrorAction SilentlyContinue | Where-Object {
+            $_.Path -and -not ([IO.Path]::GetFullPath($_.Path)).StartsWith($installFull, [StringComparison]::OrdinalIgnoreCase)
+        })
+    foreach ($other in $others) {
+        Write-Warning "另一份 DeskKit 正在執行（$($other.Path)）。請先從它的系統匣圖示結束，新安裝的這份才會接手。"
+    }
 
     # 3. 複製檔案（內建小工具套件整個換新，避免舊版殘留）
     Write-Step "安裝 DeskKit $newVersion 到 $InstallDir"
@@ -110,14 +119,21 @@ try {
     $link.Description = "DeskKit 桌面小工具"
     $link.Save()
 
+    # 登入時自動啟動：只用 HKCU 的 Run 值（管理中心的開關讀寫同一個值）
+    $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
     $startupLink = Join-Path ([Environment]::GetFolderPath("Startup")) "$appName.lnk"
-    if ($Autostart) {
-        $link = $shell.CreateShortcut($startupLink)
-        $link.TargetPath = $appExe
-        $link.WorkingDirectory = $InstallDir
-        $link.Save()
+    $hadLegacyLink = Test-Path $startupLink
+    if ($Autostart -or $hadLegacyLink) {
+        # 不可對既有的 Run 機碼使用 New-Item -Force（會清掉其他程式的開機啟動值）
+        if (-not (Test-Path $runKey)) { New-Item -Path $runKey | Out-Null }
+        Set-ItemProperty -Path $runKey -Name $appName -Value "`"$appExe`""
         Write-Step "已設定登入時自動啟動"
     }
+    if ($hadLegacyLink) {
+        # 舊版用「啟動」資料夾捷徑；已轉為 Run 值，刪除捷徑避免啟動兩次
+        Remove-Item -Force $startupLink
+    }
+    $autostartValue = (Get-ItemProperty -Path $runKey -Name $appName -ErrorAction SilentlyContinue)
 
     $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$appName"
     New-Item -Path $uninstallKey -Force | Out-Null
@@ -138,8 +154,8 @@ try {
     Write-Host "  啟動：開始功能表 →「DeskKit」；系統匣圖示可開啟管理中心"
     Write-Host "  更新：再執行一次這個安裝腳本"
     Write-Host "  移除：設定 → 應用程式 → DeskKit，或執行 $uninstallScript"
-    if (-not $Autostart -and -not (Test-Path $startupLink)) {
-        Write-Host "  登入時自動啟動：重新執行並加上 -Autostart"
+    if (-not $autostartValue) {
+        Write-Host "  登入時自動啟動：在管理中心「外觀與螢幕 → 啟動」開啟，或重新執行並加上 -Autostart"
     }
 
     if (-not $NoLaunch) {

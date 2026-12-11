@@ -28,10 +28,10 @@
 
 1. **格式檢查**：`cargo fmt --all -- --check`
 2. **嚴格靜態分析**：`cargo clippy --workspace --all-targets -- -D warnings`
-3. **單元與整合測試**：`cargo test --workspace`（含 WARP 離屏渲染測試、WASM 沙盒 Fuel/Epoch/記憶體熔斷測試、官方小工具 `.wasm` 端對端元件測試）
-4. **WASM Component 驗證**：建置 `wasm32-wasip2` 目標並執行 `wasm-tools validate`
-5. **冒煙測試**：執行 `deskkit-app --dry-run` 與 `wgt verify` 驗證全部官方 Manifest
-6. **供應鏈與依賴衛生（Phase 1 導入 CI）**：`cargo-deny`（授權與安全漏洞檢查）、`cargo-machete`（未使用依賴檢查），並啟用 Dependabot / Renovate 定期跟進 `wasmtime`、`windows`、`taffy` 新版。
+3. **單元與整合測試**：`cargo test --workspace`（含 WARP 離屏渲染測試、`.cwasm` 信任驗證與熔斷器測試，以及已建置官方小工具時的 `.wasm` 端對端元件測試；元件宿主的 Fuel／Epoch／記憶體上限目前沒有專屬的自動化測試，見 `ROADMAP_AND_PROGRESS.md` 的 `R-16`）
+4. **WASM Component 驗證**：`check-all.ps1` 以 `wasm32-unknown-unknown` 檢查 SDK 與全部官方小工具可編譯；CI 另執行 `build-widgets-aot.ps1`，對每個官方小工具執行 `wgt verify`（Manifest 與 WIT 相容性），再建置 `wasm32-wasip2` 元件並由 `wgt` 以 wasmtime 載入、AOT 預編譯成 `.cwasm`（載入時即做完整的元件結構驗證，不合法的元件會讓建置失敗）。CI **目前沒有**另外執行 `wasm-tools validate`。
+5. **冒煙測試**：CI 以正式版組態（`--no-default-features`，無 JIT）建置 `deskkit-app` 並執行 `--dry-run --packages-dir target\packages`，載入並驗證全部官方套件
+6. **供應鏈與依賴衛生**：CI 在 Ubuntu 上執行 `cargo-deny`（授權與安全漏洞檢查），並以 Dependabot 每週跟進 Cargo 依賴（`wasmtime`、`windows`、`taffy` 等）與 GitHub Actions 新版。CI **目前沒有**執行 `cargo-machete`；未使用依賴請在審查時以 `cargo machete`（本機選用工具）自行確認。
 
 ---
 

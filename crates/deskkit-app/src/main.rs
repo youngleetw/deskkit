@@ -8,6 +8,10 @@
 
 #![forbid(unsafe_code)]
 
+mod background;
+mod diagnostics;
+mod logging;
+
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -22,9 +26,10 @@ use anyhow::{Context, Result, bail};
 #[cfg(feature = "jit")]
 use deskkit_common::package::install_or_upgrade_package;
 use deskkit_common::package::{
-    InstalledWidgetPackage, PackageRegistry, PackageSource, default_user_packages_dir,
-    default_widget_configs_dir, load_package_source_dir, load_widget_config, save_widget_config,
-    serialize_config_kv, uninstall_package,
+    ExpectedSourceDigests, InstalledWidgetPackage, PackageRegistry, PackageSource,
+    WidgetPackageSource, check_installable, default_user_packages_dir, default_widget_configs_dir,
+    load_package_source_dir, load_widget_config, save_widget_config, serialize_config_kv,
+    uninstall_package,
 };
 use deskkit_common::trust::{TrustedArtifacts, default_local_trust_path};
 use deskkit_common::{
@@ -34,27 +39,30 @@ use deskkit_common::{
 };
 use deskkit_connect::LiveUpdate;
 use deskkit_desktop::{
-    BackdropMode, DesktopShellHandles, DropPreviewWindow, GridConfig, HealthStatus,
-    MonitorDescriptor, MonitorId, PersistedLayout, ProcessHealthLimits, ProcessMetricsSnapshot,
-    RectI32, SystemTrayHost, TrayCommand, WidgetPlacement, WidgetWindow, WidgetWindowConfig,
-    Win32Hwnd, build_accessible_summary, compute_topology_fingerprint, default_layout_path,
-    desktop_icon_fingerprint, enable_per_monitor_dpi_v2, enumerate_desktop_icon_rects,
-    enumerate_monitors, evaluate_process_health, find_monitor_for_rect, format_topology_summary,
+    AutostartState, BackdropMode, DesktopError, DesktopShellHandles, DropPreviewWindow, GridConfig,
+    HealthStatus, InstanceClaim, MonitorDescriptor, MonitorId, PersistedLayout,
+    ProcessHealthLimits, ProcessMetricsSnapshot, RectI32, RegistryValueLocation,
+    SINGLE_INSTANCE_MUTEX_NAME, SystemTrayHost, TrayCommand, WidgetPlacement, WidgetWindow,
+    WidgetWindowConfig, Win32Hwnd, build_accessible_summary, claim_single_instance,
+    compute_topology_fingerprint, default_layout_path, desktop_icon_fingerprint,
+    enable_per_monitor_dpi_v2, enumerate_desktop_icon_rects, enumerate_monitors,
+    evaluate_process_health, find_monitor_for_rect, format_topology_summary,
     install_crash_diagnostics_hook, is_desktop_foreground, is_monitor_covered_by_fullscreen,
     is_standalone_console, is_system_high_contrast, load_layout, locate_desktop_shell,
-    lock_workstation, monitor_id_for_window, open_safe_external_uri, open_task_manager,
-    pick_package_folder_dialog, primary_monitor_work_area, pump_pending_messages,
-    query_desktop_icon_layout, query_fullscreen_pause_state, query_windows_build_number,
-    sample_process_health, save_layout_atomic, show_error_dialog, show_note_input_dialog,
+    lock_workstation, monitor_id_for_window, notify_running_instance, open_safe_external_uri,
+    open_task_manager, pick_folder_dialog, pick_package_folder_dialog, primary_monitor_work_area,
+    pump_pending_messages, query_autostart, query_desktop_icon_layout,
+    query_fullscreen_pause_state, query_windows_build_number, sample_process_health,
+    save_layout_atomic, set_autostart, show_error_dialog, show_note_input_dialog,
     show_permission_consent_dialog, wait_for_dwm_vsync, wait_for_ui_event, write_clipboard_text,
 };
 use deskkit_render::layout::hit_test_action;
 use deskkit_render::{
-    ApproxTextMeasurer, DrawPrimitive, FrameDiffCache, ManagerActionTrigger, ManagerCenterInput,
-    ManagerHostCallbacks, ManagerHostEvent, ManagerWidgetEntry, OffscreenRenderer,
-    PaintResourceCache, RenderError, RenderPacket, SharedGpuDevice, WallpaperBlurCache,
-    WidgetAnimator, WidgetSurface, compute_layout_flat, render_manager_preview_png,
-    show_manager_center,
+    ApproxTextMeasurer, AutostartView, DrawPrimitive, FrameDiffCache, ManagerActionTrigger,
+    ManagerCenterInput, ManagerHostCallbacks, ManagerHostEvent, ManagerTaskStatus,
+    ManagerWidgetEntry, OffscreenRenderer, PaintResourceCache, RenderError, RenderPacket,
+    SharedGpuDevice, WallpaperBlurCache, WidgetAnimator, WidgetSurface, compute_layout_flat,
+    render_manager_preview_png, show_manager_center,
 };
 use deskkit_runtime::{
     ComponentFrameContext, HostActionRequest, RuntimeError, SandboxLimits,
@@ -68,6 +76,12 @@ use deskkit_telemetry::{
     fetch_live_weather_state, serialize_audio_devices_state, try_set_default_audio_device,
 };
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer as _;
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
+
+use crate::background::{BackgroundTask, TaskPoll};
+use crate::diagnostics::{DiagnosticsReport, IssueLine, PackageLine};
 
 /// 零重繪臨界阻尼彈簧視窗滑移狀態（拖移放開磁吸或閃避桌面圖示時純 GPU `DComp` 位移，0% Direct2D 重繪開銷）。
 #[derive(Debug, Clone, Copy)]
@@ -394,38 +408,77 @@ fn new_wasm_host(opts: &CliOptions, data_root: Option<PathBuf>) -> Result<WasmCo
     Ok(host)
 }
 
-/// 依目前編譯組態在本機把 `widget.wasm` 預編譯並安裝。
-///
-/// 含 JIT 的建置直接以本程序的編譯器處理；正式版（無 JIT）交給同目錄的 `wgt.exe`，
-/// 由它在本機編譯並寫入信任紀錄。兩者都不會使用來源資料夾內的 `.cwasm`。
-fn install_package_locally(
-    opts: &CliOptions,
-    wasm_host: &WasmComponentHost,
+/// 背景安裝工作所需的資料：全部是擁有權資料，可移到背景執行緒，不借用 UI 執行緒上的任何狀態。
+struct InstallJob {
+    /// 使用者同意時看到的套件 ID
+    widget_id: String,
+    /// 來源資料夾（`manifest.toml` + `widget.wasm`）
+    pkg_dir: PathBuf,
+    user_packages_dir: PathBuf,
+    trust_path: PathBuf,
+    /// 使用者同意時看到的檔案雜湊；安裝時檔案若已被換掉即中止
+    expected: ExpectedSourceDigests,
+    #[cfg(feature = "jit")]
+    precompiler: deskkit_runtime::ComponentPrecompiler,
+    #[cfg(not(feature = "jit"))]
+    wgt_exe: PathBuf,
+}
+
+/// 背景安裝工作的結果：成功時為套件 ID，失敗時為給使用者看的原因。
+type InstallOutcome = Result<String, String>;
+
+/// 正式版（無 JIT）交給 `wgt.exe install` 時的參數；同意當下的雜湊一併傳入，由 `wgt` 在安裝前比對。
+#[cfg_attr(feature = "jit", allow(dead_code))]
+fn wgt_install_args(
     pkg_dir: &Path,
     user_packages_dir: &Path,
-) -> Result<String> {
-    let trust_path = local_trust_path(opts);
+    trust_path: &Path,
+    expected: &ExpectedSourceDigests,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "install".into(),
+        pkg_dir.as_os_str().to_owned(),
+        "--packages-root".into(),
+        user_packages_dir.as_os_str().to_owned(),
+        "--trust-store".into(),
+        trust_path.as_os_str().to_owned(),
+    ];
+    if let Some(ref digest) = expected.manifest_sha256 {
+        args.push("--expect-manifest-sha256".into());
+        args.push(digest.into());
+    }
+    if let Some(ref digest) = expected.wasm_sha256 {
+        args.push("--expect-wasm-sha256".into());
+        args.push(digest.into());
+    }
+    args
+}
+
+/// 在背景執行緒把 `widget.wasm` 在本機預編譯並安裝（此函式不得觸碰 UI 或桌面小工具）。
+///
+/// 含 JIT 的建置以本程序的編譯器處理；正式版（無 JIT）交給同目錄的 `wgt.exe`，由它在本機編譯並寫入
+/// 信任紀錄。兩者都不使用來源資料夾內的 `.cwasm`，並且都在安裝前比對使用者同意時看到的雜湊。
+fn run_install_job(job: InstallJob) -> InstallOutcome {
     #[cfg(feature = "jit")]
     {
+        let precompiler = job.precompiler;
         let outcome = install_or_upgrade_package(
-            pkg_dir,
-            user_packages_dir,
-            &trust_path,
+            &job.pkg_dir,
+            &job.user_packages_dir,
+            &job.trust_path,
             false,
-            &|wasm: &[u8]| {
-                wasm_host
-                    .precompile_component(wasm)
-                    .map_err(|e| e.to_string())
-            },
-        )?;
+            &job.expected,
+            &|wasm: &[u8]| precompiler.precompile(wasm).map_err(|e| e.to_string()),
+        )
+        .map_err(|e| e.to_string())?;
         tracing::info!(
             id = %outcome.widget_id,
+            reviewed_id = %job.widget_id,
             version = %outcome.new_version,
             prev = ?outcome.previous_version,
             sha256 = %outcome.cwasm_sha256,
             "獨立小工具套件已在本機預編譯並安裝/升級"
         );
-        wasm_host.set_trusted_artifacts(load_host_trust(opts));
         Ok(outcome.widget_id)
     }
     #[cfg(not(feature = "jit"))]
@@ -433,34 +486,266 @@ fn install_package_locally(
         use std::os::windows::process::CommandExt as _;
         // 不為子行程建立主控台視窗
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let candidate = load_package_source_dir(pkg_dir)?;
-        let wgt = env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join("wgt.exe")))
-            .filter(|path| path.is_file())
-            .context("找不到與主程式同目錄的 wgt.exe，無法在本機預編譯小工具套件")?;
-        let output = std::process::Command::new(&wgt)
-            .arg("install")
-            .arg(pkg_dir)
-            .arg("--packages-root")
-            .arg(user_packages_dir)
-            .arg("--trust-store")
-            .arg(&trust_path)
+        let output = std::process::Command::new(&job.wgt_exe)
+            .args(wgt_install_args(
+                &job.pkg_dir,
+                &job.user_packages_dir,
+                &job.trust_path,
+                &job.expected,
+            ))
             .creation_flags(CREATE_NO_WINDOW)
             .output()
-            .with_context(|| format!("無法啟動 {}", wgt.display()))?;
+            .map_err(|e| format!("無法啟動 {}：{e}", job.wgt_exe.display()))?;
         if !output.status.success() {
-            bail!(
+            return Err(format!(
                 "wgt install 失敗：{}",
                 String::from_utf8_lossy(&output.stderr).trim()
-            );
+            ));
         }
-        wasm_host.set_trusted_artifacts(load_host_trust(opts));
-        tracing::info!(id = %candidate.id(), "獨立小工具套件已由 wgt 在本機預編譯並安裝/升級");
-        Ok(candidate.id().to_string())
+        tracing::info!(id = %job.widget_id, "獨立小工具套件已由 wgt 在本機預編譯並安裝/升級");
+        Ok(job.widget_id)
     }
 }
 
+/// 在 UI 執行緒準備背景安裝工作：檢查保留 ID、計算同意當下的雜湊並取得編譯器（或 `wgt.exe`）。
+fn prepare_install_job(
+    opts: &CliOptions,
+    wasm_host: &WasmComponentHost,
+    candidate: &WidgetPackageSource,
+    user_packages_dir: &Path,
+) -> Result<InstallJob> {
+    check_installable(candidate)?;
+    let expected = ExpectedSourceDigests::of_source(candidate)?;
+    #[cfg(not(feature = "jit"))]
+    let wgt_exe = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("wgt.exe")))
+        .filter(|path| path.is_file())
+        .context("找不到與主程式同目錄的 wgt.exe，無法在本機預編譯小工具套件")?;
+    #[cfg(feature = "jit")]
+    let precompiler = wasm_host.precompiler();
+    #[cfg(not(feature = "jit"))]
+    let _ = wasm_host;
+    Ok(InstallJob {
+        widget_id: candidate.id().to_string(),
+        pkg_dir: candidate.package_dir.clone(),
+        user_packages_dir: user_packages_dir.to_path_buf(),
+        trust_path: local_trust_path(opts),
+        expected,
+        #[cfg(feature = "jit")]
+        precompiler,
+        #[cfg(not(feature = "jit"))]
+        wgt_exe,
+    })
+}
+
+/// 管理中心選了套件資料夾後：驗證、徵求同意，再於背景執行緒預編譯並安裝。
+///
+/// 驗證與同意對話框在 UI 執行緒（需要使用者互動，且很快）；耗時的編譯（JIT 建置的 Cranelift
+/// 或正式版的 `wgt.exe` 子行程）移到背景，管理中心的訊息迴圈與桌面小工具持續運作。
+/// 使用者取消、驗證失敗或無法啟動背景工作時回傳 `None`（失敗時已顯示原因）。
+fn begin_package_install(
+    opts: &CliOptions,
+    wasm_host: &WasmComponentHost,
+    pkg_dir: &Path,
+    user_packages_dir: &Path,
+) -> Option<HostTask> {
+    // 散佈格式為 manifest.toml + widget.wasm；先驗證、檢查宿主版本相容性與保留 ID
+    let candidate = match load_package_source_dir(pkg_dir) {
+        Ok(candidate) => candidate,
+        Err(err) => {
+            tracing::warn!(error = %err, "候選套件目錄驗證失敗");
+            show_error_dialog("DeskKit 無法安裝小工具", &err.to_string());
+            return None;
+        }
+    };
+    // 先計算雜湊再顯示同意對話框：安裝時比對的是使用者看到的那一份檔案
+    let job = match prepare_install_job(opts, wasm_host, &candidate, user_packages_dir) {
+        Ok(job) => job,
+        Err(err) => {
+            tracing::warn!(id = %candidate.id(), error = %format!("{err:#}"), "拒絕安裝小工具套件");
+            show_error_dialog("DeskKit 無法安裝小工具", &format!("{err:#}"));
+            return None;
+        }
+    };
+    if !show_permission_consent_dialog(&candidate.manifest) {
+        tracing::info!(id = %candidate.id(), "使用者取消授權，已中止安裝第三方小工具套件");
+        return None;
+    }
+    let label = format!("正在安裝「{}」…", candidate.manifest.widget.name);
+    match BackgroundTask::spawn("deskkit-install", label, move || run_install_job(job)) {
+        Ok(task) => Some(HostTask::Install(task)),
+        Err(err) => {
+            show_error_dialog(
+                "DeskKit 無法安裝小工具",
+                &format!("無法建立背景工作：{err}"),
+            );
+            None
+        }
+    }
+}
+
+/// 背景工作結果要顯示給使用者的訊息，以及小工具清單是否改變。
+fn task_done_message(done: &HostTaskDone) -> (String, bool) {
+    match done {
+        HostTaskDone::Install(Ok(id)) => (format!("已安裝並啟用 {id}"), true),
+        HostTaskDone::Install(Err(_)) => ("安裝失敗，未變更任何小工具".to_string(), false),
+        HostTaskDone::ExportDiagnostics(Ok(path)) => {
+            (format!("診斷包已匯出到 {}", path.display()), false)
+        }
+        HostTaskDone::ExportDiagnostics(Err(err)) => (format!("匯出診斷包失敗：{err}"), false),
+    }
+}
+
+/// 在 UI 執行緒處理已完成的背景工作：安裝成功時呼叫 `apply_install` 套用到桌面，失敗時顯示原因。
+fn finish_host_task(done: &HostTaskDone, apply_install: impl FnOnce(&str)) -> ManagerTaskStatus {
+    let (message, packages_changed) = task_done_message(done);
+    match done {
+        HostTaskDone::Install(Ok(id)) => apply_install(id),
+        HostTaskDone::Install(Err(err)) => {
+            tracing::warn!(error = %err, "獨立小工具套件安裝/升級失敗");
+            show_error_dialog("DeskKit 無法安裝小工具", err);
+        }
+        HostTaskDone::ExportDiagnostics(Ok(path)) => {
+            tracing::info!(path = %path.display(), "已匯出診斷包");
+        }
+        HostTaskDone::ExportDiagnostics(Err(err)) => {
+            tracing::warn!(error = %err, "匯出診斷包失敗");
+            show_error_dialog("DeskKit 無法匯出診斷包", err);
+        }
+    }
+    ManagerTaskStatus::Finished {
+        message,
+        packages_changed,
+    }
+}
+
+/// 宿主目前在背景執行的工作（同一時間只有一個；管理中心在進行中時停用安裝與匯出按鈕）。
+enum HostTask {
+    /// 安裝或升級小工具套件
+    Install(BackgroundTask<InstallOutcome>),
+    /// 匯出診斷包（成功時為輸出資料夾）
+    ExportDiagnostics(BackgroundTask<Result<PathBuf, String>>),
+}
+
+impl HostTask {
+    fn label(&self) -> &str {
+        match self {
+            Self::Install(task) => &task.label,
+            Self::ExportDiagnostics(task) => &task.label,
+        }
+    }
+}
+
+/// 背景工作完成後要在 UI 執行緒處理的結果。
+enum HostTaskDone {
+    Install(InstallOutcome),
+    ExportDiagnostics(Result<PathBuf, String>),
+}
+
+/// 非阻塞查詢背景工作；完成（或工作執行緒異常結束）時取出結果並清空 `slot`。
+fn poll_host_task(slot: &mut Option<HostTask>) -> Option<HostTaskDone> {
+    let done = match slot.as_ref()? {
+        HostTask::Install(task) => match task.poll() {
+            TaskPoll::Pending => return None,
+            TaskPoll::Done(outcome) => HostTaskDone::Install(outcome),
+            TaskPoll::Lost => HostTaskDone::Install(Err("安裝工作意外中止".to_string())),
+        },
+        HostTask::ExportDiagnostics(task) => match task.poll() {
+            TaskPoll::Pending => return None,
+            TaskPoll::Done(result) => HostTaskDone::ExportDiagnostics(result),
+            TaskPoll::Lost => HostTaskDone::ExportDiagnostics(Err("匯出工作意外中止".to_string())),
+        },
+    };
+    *slot = None;
+    Some(done)
+}
+
+/// 把新安裝的套件 ID 從「已移除的內建套件」清單移除並加入啟用清單（剛安裝的小工具直接啟用）。
+fn enable_newly_installed(persisted: &mut PersistedLayout, widget_id: &str) {
+    persisted.removed_bundled.retain(|id| id != widget_id);
+    if !persisted.enabled_widgets.iter().any(|id| id == widget_id) {
+        persisted.enabled_widgets.push(widget_id.to_string());
+    }
+}
+
+/// 收集診斷包摘要所需的資料（在 UI 執行緒執行，只讀取記憶體中的狀態，不讀任何設定檔或秘密）。
+fn build_diagnostics_report(
+    registry: &PackageRegistry,
+    widget_notes: &WidgetNotes,
+    os_build: u32,
+) -> DiagnosticsReport {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (_, generated_at) =
+        diagnostics::local_timestamp(now_secs, deskkit_connect::local_utc_offset_minutes());
+    DiagnosticsReport {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        build_flavor: build_flavor().to_string(),
+        os_build,
+        generated_at,
+        packages: registry
+            .all()
+            .into_iter()
+            .map(|pkg| PackageLine {
+                id: pkg.id().to_string(),
+                version: pkg.version().to_string(),
+                source: match pkg.source {
+                    PackageSource::Bundled => "內建".to_string(),
+                    PackageSource::UserInstalled => "使用者安裝".to_string(),
+                },
+            })
+            .collect(),
+        rejected: registry
+            .rejected()
+            .iter()
+            .map(|r| IssueLine {
+                id: r.widget_id.clone(),
+                reason: r.reason.clone(),
+            })
+            .collect(),
+        not_shown: widget_notes
+            .iter()
+            .map(|(id, reason)| IssueLine {
+                id: id.clone(),
+                reason: reason.clone(),
+            })
+            .collect(),
+        log_dir: logging::default_log_dir(),
+        user_profile: env::var("USERPROFILE").ok(),
+    }
+}
+
+/// 建置類型（顯示於日誌與診斷包）。
+const fn build_flavor() -> &'static str {
+    if cfg!(feature = "jit") {
+        "WASM AOT + JIT fallback"
+    } else {
+        "Pure No-JIT AOT Framework"
+    }
+}
+
+/// 詢問存放位置並在背景匯出診斷包；使用者取消時回傳 `None`。
+fn start_diagnostics_export(report: DiagnosticsReport) -> Option<HostTask> {
+    let dest = pick_folder_dialog("選擇診斷包的存放位置")?;
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (stamp, _) =
+        diagnostics::local_timestamp(now_secs, deskkit_connect::local_utc_offset_minutes());
+    match BackgroundTask::spawn(
+        "deskkit-diagnostics",
+        "正在匯出診斷包…",
+        move || diagnostics::export_bundle(&report, &dest, &stamp).map_err(|e| e.to_string()),
+    ) {
+        Ok(task) => Some(HostTask::ExportDiagnostics(task)),
+        Err(err) => {
+            show_error_dialog("DeskKit 無法匯出診斷包", &err.to_string());
+            None
+        }
+    }
+}
 /// 依環境與執行檔路徑決定 `--debug` 預設日誌檔案位置。
 fn resolve_default_debug_log_path() -> PathBuf {
     if let Ok(exe) = env::current_exe() {
@@ -509,7 +794,19 @@ impl Write for TeeLogGuard {
     }
 }
 
-fn init_logging(opts: &CliOptions) -> Option<PathBuf> {
+/// 套用到全域 Registry 的日誌輸出層。
+type BoxedLayer = Box<dyn tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync>;
+
+/// 日誌設定結果：`--debug` 日誌檔路徑，以及常駐輪替日誌的背景寫檔守衛（需存活到行程結束）。
+struct LoggingSetup {
+    debug_log_path: Option<PathBuf>,
+    _rotating_guard: Option<logging::LogWriterGuard>,
+}
+
+/// 初始化日誌：主控台（`--debug` 時同步寫入除錯日誌檔）＋常駐輪替日誌（`%LOCALAPPDATA%\DeskKit\logs`）。
+///
+/// 輪替日誌不需 `--debug`，預設等級 info；寫檔在背景執行緒進行，UI 執行緒只把整行放入有界佇列。
+fn init_logging(opts: &CliOptions) -> LoggingSetup {
     let default_level = if opts.debug {
         "debug,wasmtime=warn,cranelift=warn"
     } else {
@@ -518,38 +815,79 @@ fn init_logging(opts: &CliOptions) -> Option<PathBuf> {
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
 
+    let (rotating_writer, rotating_guard) = match logging::spawn_rotating_log(
+        &logging::default_log_dir(),
+        logging::MAX_LOG_FILE_BYTES,
+        logging::KEPT_LOG_FILES,
+        logging::LOG_QUEUE_CAPACITY,
+    ) {
+        Ok((writer, guard)) => (Some(writer), Some(guard)),
+        Err(err) => {
+            eprintln!("[DeskKit] 無法開啟日誌目錄，僅輸出至主控台：{err}");
+            (None, None)
+        }
+    };
+    let mut layers: Vec<BoxedLayer> = Vec::with_capacity(2);
+    if let Some(writer) = rotating_writer {
+        layers.push(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_thread_names(true)
+                .with_writer(writer)
+                .boxed(),
+        );
+    }
+
     let target_log = opts
         .log_file
         .clone()
         .or_else(|| opts.debug.then(resolve_default_debug_log_path));
-
-    if let Some(path) = target_log {
+    let tee = target_log.and_then(|path| {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        if let Ok(file) = OpenOptions::new().create(true).append(true).open(&path) {
-            let writer = TeeLogWriter {
-                file: Arc::new(Mutex::new(file)),
-            };
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok()
+            .map(|file| {
+                (
+                    path,
+                    TeeLogWriter {
+                        file: Arc::new(Mutex::new(file)),
+                    },
+                )
+            })
+    });
+
+    let debug_log_path = if let Some((path, writer)) = tee {
+        layers.push(
+            tracing_subscriber::fmt::layer()
                 .with_ansi(false)
                 .with_thread_names(opts.debug)
                 .with_writer(writer)
-                .init();
-            return Some(path);
-        }
+                .boxed(),
+        );
+        Some(path)
+    } else {
+        layers.push(
+            tracing_subscriber::fmt::layer()
+                .with_thread_names(opts.debug)
+                .boxed(),
+        );
+        None
+    };
+    let _ = tracing_subscriber::registry()
+        .with(layers.with_filter(filter))
+        .try_init();
+    LoggingSetup {
+        debug_log_path,
+        _rotating_guard: rotating_guard,
     }
-
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_thread_names(opts.debug)
-        .init();
-    None
 }
-
 fn print_usage() {
     println!("DeskKit — Windows 11 原生桌面小工具執行框架（純 API + 獨立 WASM AOT 套件）");
     println!("用法: deskkit-app.exe [選項]");
@@ -592,7 +930,8 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let log_path = init_logging(&opts);
+    let logging_setup = init_logging(&opts);
+    let log_path = logging_setup.debug_log_path.clone();
 
     // 安裝 P1-07 本機當機診斷與 MiniDumpWriteDump Hook
     let crash_dir = default_layout_path()
@@ -635,7 +974,40 @@ fn main() -> ExitCode {
     }
 }
 
+/// 是否為常駐桌面模式（只有這個模式需要單一實例；自檢、預覽、稽核與壓測可與常駐實例並行）。
+const fn is_resident_mode(opts: &CliOptions) -> bool {
+    !opts.dry_run && opts.render_preview_dir.is_none() && !opts.audit_layout && !opts.benchmark
+}
+
+/// 第二個實例通知既有實例的等待上限（既有實例可能正在啟動，系統匣視窗稍後才建立）。
+const NOTIFY_RUNNING_INSTANCE_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
+    // R-07：常駐模式只允許一個實例；第二個實例請既有實例開啟管理中心後結束
+    let _instance_guard = if is_resident_mode(opts) {
+        match claim_single_instance(SINGLE_INSTANCE_MUTEX_NAME) {
+            Ok(InstanceClaim::Primary(guard)) => Some(guard),
+            Ok(InstanceClaim::AlreadyRunning) => {
+                if notify_running_instance(NOTIFY_RUNNING_INSTANCE_TIMEOUT) {
+                    tracing::info!("DeskKit 已在執行：已請既有實例開啟管理中心，本實例結束");
+                } else {
+                    tracing::warn!("DeskKit 已在執行，但找不到它的系統匣視窗，無法開啟管理中心");
+                    show_error_dialog(
+                        "DeskKit 已在執行",
+                        "DeskKit 已經在執行中，但目前無法與它通訊（可能仍在啟動或正在結束）。\n請稍候再試，或從系統匣圖示開啟管理中心。",
+                    );
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                // 無法建立互斥鎖時不阻止啟動（寧可多一個實例，也不讓使用者打不開 DeskKit）
+                tracing::warn!(error = %err, "無法建立單一實例互斥鎖，略過單一實例檢查");
+                None
+            }
+        }
+    } else {
+        None
+    };
     // 先確立本機時區，之後載入的每個小工具在 on_init 就能拿到正確的當地時間
     let _ = set_host_utc_offset_minutes(deskkit_connect::local_utc_offset_minutes());
     let search_dirs = resolve_package_search_dirs(opts.packages_dir.as_deref());
@@ -721,6 +1093,9 @@ fn load_package_sandbox(
     // 探索時已略過不相容套件；這裡再檢查一次，避免任何其他路徑載入不相容的套件
     pkg.manifest
         .check_host_compatibility()
+        .with_context(|| format!("無法載入獨立小工具套件 {}", pkg.id()))?;
+    // 使用者安裝目錄內的套件不得使用官方保留的 `com.deskkit.` ID（探索時已排除，這裡再擋一次）
+    pkg.check_source_allowed()
         .with_context(|| format!("無法載入獨立小工具套件 {}", pkg.id()))?;
     let config_values = load_widget_config(configs_dir, &pkg.manifest);
     let init_kv = serialize_config_kv(&config_values);
@@ -971,6 +1346,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     let mut last_suspended = false;
     let mut last_tz_check = Instant::now();
     let mut open_manager_on_start = opts.open_manager;
+    // 背景工作（安裝套件、匯出診斷包）；管理中心開啟時由它查詢，關閉後由主迴圈收尾
+    let mut host_task: Option<HostTask> = None;
+    let os_build = shell.map_or_else(query_windows_build_number, |s| s.os_build);
 
     loop {
         if let Some(end) = deadline {
@@ -1027,6 +1405,44 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         let mut got_telemetry = false;
         if !pump_pending_messages(WM_APP_TELEMETRY, &mut got_telemetry) {
             break;
+        }
+
+        // 管理中心在背景工作完成前就被關閉時，結果在這裡於 UI 執行緒套用（最多延遲一個等待週期）
+        if let Some(done) = poll_host_task(&mut host_task) {
+            if let Some(ref mut preview) = drop_preview {
+                preview.hide();
+            }
+            let ctx = SpawnContext {
+                gpu: &gpu,
+                wasm_host: &wasm_host,
+                desktop_owner,
+                opts,
+                configs_dir: &configs_dir,
+            };
+            let _ = finish_host_task(&done, |widget_id| {
+                apply_installed_package(
+                    ctx,
+                    widget_id,
+                    &mut InstalledApplyState {
+                        registry: &mut registry,
+                        persisted: &mut persisted,
+                        active_specs: &mut active_specs,
+                        widgets: &mut widgets,
+                        widget_notes: &mut widget_notes,
+                        worker: &mut worker,
+                        last_telemetry_ts: &mut last_telemetry_ts,
+                    },
+                    &InstalledApplyEnv {
+                        monitors: &monitors,
+                        desktop_icons: &desktop_icons,
+                        monitor_fp: &monitor_fp,
+                        layout_path: &layout_path,
+                        weather_tx: &weather_tx,
+                        locked,
+                        hidden_all,
+                    },
+                );
+            });
         }
 
         // 0. 處理系統匣與 macOS 管理中心（動態獨立小工具設定 + 套件獨立安裝/升級/移除）
@@ -1112,56 +1528,78 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     notes.clone_from(&widget_notes);
                                     false
                                 }
+                                ManagerHostEvent::SetAutostart { enable, result } => {
+                                    *result = Some(toggle_autostart(enable));
+                                    false
+                                }
+                                ManagerHostEvent::ExportDiagnostics => {
+                                    if host_task.is_none() {
+                                        let report = build_diagnostics_report(
+                                            &registry,
+                                            &widget_notes,
+                                            os_build,
+                                        );
+                                        host_task = start_diagnostics_export(report);
+                                    }
+                                    false
+                                }
+                                ManagerHostEvent::PollTask(status) => {
+                                    let Some(done) = poll_host_task(&mut host_task) else {
+                                        *status = host_task.as_ref().map_or(
+                                            ManagerTaskStatus::Idle,
+                                            |task| {
+                                                ManagerTaskStatus::Running(task.label().to_string())
+                                            },
+                                        );
+                                        return false;
+                                    };
+                                    let ctx = SpawnContext {
+                                        gpu: &gpu,
+                                        wasm_host: &wasm_host,
+                                        desktop_owner,
+                                        opts,
+                                        configs_dir: &configs_dir,
+                                    };
+                                    if let Some(ref mut preview) = drop_preview {
+                                        preview.hide();
+                                    }
+                                    *status = finish_host_task(&done, |widget_id| {
+                                        apply_installed_package(
+                                            ctx,
+                                            widget_id,
+                                            &mut InstalledApplyState {
+                                                registry: &mut registry,
+                                                persisted: &mut persisted,
+                                                active_specs: &mut active_specs,
+                                                widgets: &mut widgets,
+                                                widget_notes: &mut widget_notes,
+                                                worker: &mut worker,
+                                                last_telemetry_ts: &mut last_telemetry_ts,
+                                            },
+                                            &InstalledApplyEnv {
+                                                monitors: &monitors,
+                                                desktop_icons: &desktop_icons,
+                                                monitor_fp: &monitor_fp,
+                                                layout_path: &layout_path,
+                                                weather_tx: &weather_tx,
+                                                locked,
+                                                hidden_all,
+                                            },
+                                        );
+                                    });
+                                    false
+                                }
                                 ManagerHostEvent::LiveChange(res) => {
                                     // A. 獨立安裝/升級、移除或還原套件並重新探索註冊表
                                     let mut packages_reloaded = false;
-                                    let mut newly_installed: Option<String> = None;
                                     if let Some(ref pkg_dir) = res.install_package_dir {
-                                        // 散佈格式為 manifest.toml + widget.wasm；先驗證並檢查宿主版本相容性
-                                        match load_package_source_dir(pkg_dir) {
-                                            Ok(candidate) => {
-                                                if show_permission_consent_dialog(
-                                                    &candidate.manifest,
-                                                ) {
-                                                    match install_package_locally(
-                                                        opts,
-                                                        &wasm_host,
-                                                        pkg_dir,
-                                                        &user_packages_dir,
-                                                    ) {
-                                                        Ok(widget_id) => {
-                                                            // 重新安裝先前移除的套件：解除隱藏
-                                                            persisted
-                                                                .removed_bundled
-                                                                .retain(|id| *id != widget_id);
-                                                            newly_installed = Some(widget_id);
-                                                            packages_reloaded = true;
-                                                        }
-                                                        Err(err) => {
-                                                            tracing::warn!(
-                                                                error = %format!("{err:#}"),
-                                                                "獨立小工具套件安裝/升級失敗"
-                                                            );
-                                                            show_error_dialog(
-                                                                "DeskKit 無法安裝小工具",
-                                                                &format!("{err:#}"),
-                                                            );
-                                                        }
-                                                    }
-                                                } else {
-                                                    tracing::info!(
-                                                        id = %candidate.id(),
-                                                        "使用者取消授權，已中止安裝第三方小工具套件"
-                                                    );
-                                                }
-                                            }
-                                            Err(err) => {
-                                                tracing::warn!(error = %err, "候選套件目錄驗證失敗");
-                                                show_error_dialog(
-                                                    "DeskKit 無法安裝小工具",
-                                                    &err.to_string(),
-                                                );
-                                            }
+                                        if host_task.is_none() {
+                                            host_task = begin_package_install(
+                                                opts,
+                                                &wasm_host,
+                                                pkg_dir,
+                                                &user_packages_dir,
+                                            );
                                         }
                                     }
                                     for un_id in &res.uninstall_widget_ids {
@@ -1228,12 +1666,6 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             &wu.config_values,
                                         );
                                     }
-                                    // 剛安裝的小工具直接啟用（放不下時會在管理中心標示原因）
-                                    if let Some(new_id) = newly_installed {
-                                        if !persisted.enabled_widgets.contains(&new_id) {
-                                            persisted.enabled_widgets.push(new_id);
-                                        }
-                                    }
 
                                     // C. 若啟用清單、卡片尺寸或套件版本改變，立即熱重載實例
                                     let next_specs = resolve_active_packages(&registry, &persisted);
@@ -1254,7 +1686,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             .monitor_layouts
                                             .get(&monitor_fp)
                                             .map(Vec::as_slice);
-                                        let fresh_notes = reconcile_widgets_live(
+                                        worker = rebuild_widgets_for_specs(
                                             SpawnContext {
                                                 gpu: &gpu,
                                                 wasm_host: &wasm_host,
@@ -1267,35 +1699,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             &monitors,
                                             &desktop_icons,
                                             saved,
-                                        );
-                                        // 重新評估全部：先前放不下的項目可能因為有小工具被停用而放得下了
-                                        widget_notes.clear();
-                                        merge_widget_notes(
                                             &mut widget_notes,
-                                            fresh_notes,
-                                            &widgets,
-                                            &active_specs,
+                                            &weather_tx,
                                         );
-                                        sync_all_widget_exclusions(&mut widgets, &desktop_icons);
-                                        worker = spawn_telemetry_worker_for_widgets(&widgets);
                                         last_telemetry_ts = 0;
-                                        let ts_now = current_unix_ms();
-                                        let snap = worker.latest_snapshot();
-                                        for w in &mut widgets {
-                                            if w.uses_wakeup_timer() {
-                                                let _ = w.sandbox.on_wakeup(ts_now);
-                                            }
-                                            let _ = w.sandbox.on_telemetry(&snap);
-                                            let init_actions = w.sandbox.take_host_actions();
-                                            if !init_actions.is_empty() {
-                                                let _ = dispatch_host_actions(
-                                                    w,
-                                                    &init_actions,
-                                                    &configs_dir,
-                                                    Some(&weather_tx),
-                                                );
-                                            }
-                                        }
                                     } else {
                                         for w in &mut widgets {
                                             // 保留執行期由宿主注入的鍵值（音訊裝置、即時天氣、帳號同步結果等）
@@ -2075,7 +2482,60 @@ fn build_manager_input(
         wireless_summary,
         widgets,
         removed_bundled_count: persisted.removed_bundled.len(),
+        autostart: current_autostart_view(),
     }
+}
+
+/// 一般說明：開關下方顯示的文字。
+const AUTOSTART_CAPTION: &str = "登入 Windows 後自動開啟 DeskKit";
+
+/// 把從登錄檔讀回的自動啟動狀態轉成管理中心的開關顯示。
+fn autostart_view_from(state: &Result<AutostartState, String>) -> AutostartView {
+    match state {
+        Ok(AutostartState::Enabled | AutostartState::Disabled) => AutostartView {
+            enabled: matches!(state, Ok(AutostartState::Enabled)),
+            caption: AUTOSTART_CAPTION.to_string(),
+        },
+        Ok(AutostartState::OtherLocation(command)) => AutostartView {
+            enabled: false,
+            caption: format!("目前會啟動另一份 DeskKit（{command}）；開啟後改為啟動這一份"),
+        },
+        Err(err) => AutostartView {
+            enabled: false,
+            caption: format!("無法讀取開機啟動設定：{err}"),
+        },
+    }
+}
+
+/// 目前執行檔的完整路徑（自動啟動寫入的值）。
+fn current_exe_for_autostart() -> Result<PathBuf, String> {
+    env::current_exe().map_err(|e| format!("無法取得執行檔路徑：{e}"))
+}
+
+fn desktop_err_text(err: &DesktopError) -> String {
+    err.to_string()
+}
+
+/// 從登錄檔讀回目前的自動啟動狀態。
+fn current_autostart_view() -> AutostartView {
+    let state = current_exe_for_autostart().and_then(|exe| {
+        query_autostart(&RegistryValueLocation::current_user_run(), &exe)
+            .map_err(|e| desktop_err_text(&e))
+    });
+    autostart_view_from(&state)
+}
+
+/// 切換自動啟動，回傳從登錄檔讀回的實際狀態。
+fn toggle_autostart(enable: bool) -> AutostartView {
+    let state = current_exe_for_autostart().and_then(|exe| {
+        set_autostart(&RegistryValueLocation::current_user_run(), &exe, enable)
+            .map_err(|e| desktop_err_text(&e))
+    });
+    match &state {
+        Ok(actual) => tracing::info!(enable, state = ?actual, "已變更登入時自動啟動"),
+        Err(err) => tracing::warn!(enable, error = %err, "無法變更登入時自動啟動"),
+    }
+    autostart_view_from(&state)
 }
 
 /// 執行管理中心中各小工具觸發的專屬動作並處理其 Host API 回呼。
@@ -2764,6 +3224,10 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
         wireless_summary: "無線週邊（2 部）：MX Master 3S 78% · AirPods Pro 12%".to_string(),
         widgets: mgr_widgets,
         removed_bundled_count: 0,
+        autostart: AutostartView {
+            enabled: false,
+            caption: AUTOSTART_CAPTION.to_string(),
+        },
     };
 
     let tabs_to_render: Vec<(usize, String)> = vec![
@@ -3634,6 +4098,120 @@ fn refreshed_widget_config(w: &ActiveWidget, configs_dir: &Path) -> BTreeMap<Str
     fresh
 }
 
+/// 套件或啟用清單改變後：差異重建小工具、重新評估「未顯示」原因與互斥區，
+/// 重啟背景遙測並送出首幀喚醒與遙測。回傳新的遙測執行緒（呼叫端取代舊的並重設時間戳）。
+#[allow(clippy::too_many_arguments)]
+fn rebuild_widgets_for_specs(
+    ctx: SpawnContext<'_>,
+    widgets: &mut Vec<ActiveWidget>,
+    active_specs: &[(InstalledWidgetPackage, WidgetSize)],
+    monitors: &[MonitorDescriptor],
+    desktop_icons: &[RectI32],
+    saved_placements: Option<&[WidgetPlacement]>,
+    widget_notes: &mut WidgetNotes,
+    weather_tx: &mpsc::Sender<LiveUpdate>,
+) -> TelemetryWorker {
+    let configs_dir = ctx.configs_dir;
+    let fresh_notes = reconcile_widgets_live(
+        ctx,
+        widgets,
+        active_specs,
+        monitors,
+        desktop_icons,
+        saved_placements,
+    );
+    // 重新評估全部：先前放不下的項目可能因為有小工具被停用而放得下了
+    widget_notes.clear();
+    merge_widget_notes(widget_notes, fresh_notes, widgets, active_specs);
+    sync_all_widget_exclusions(widgets, desktop_icons);
+    let worker = spawn_telemetry_worker_for_widgets(widgets);
+    let ts_now = current_unix_ms();
+    let snap = worker.latest_snapshot();
+    for w in widgets.iter_mut() {
+        if w.uses_wakeup_timer() {
+            let _ = w.sandbox.on_wakeup(ts_now);
+        }
+        let _ = w.sandbox.on_telemetry(&snap);
+        let init_actions = w.sandbox.take_host_actions();
+        if !init_actions.is_empty() {
+            let _ = dispatch_host_actions(w, &init_actions, configs_dir, Some(weather_tx));
+        }
+    }
+    worker
+}
+
+/// 背景安裝完成時，在 UI 執行緒套用到桌面所需的狀態。
+struct InstalledApplyState<'a> {
+    registry: &'a mut PackageRegistry,
+    persisted: &'a mut PersistedLayout,
+    active_specs: &'a mut Vec<(InstalledWidgetPackage, WidgetSize)>,
+    widgets: &'a mut Vec<ActiveWidget>,
+    widget_notes: &'a mut WidgetNotes,
+    worker: &'a mut TelemetryWorker,
+    last_telemetry_ts: &'a mut u64,
+}
+
+/// 背景安裝完成時的桌面環境（唯讀）。
+struct InstalledApplyEnv<'a> {
+    monitors: &'a [MonitorDescriptor],
+    desktop_icons: &'a [RectI32],
+    monitor_fp: &'a str,
+    layout_path: &'a Path,
+    weather_tx: &'a mpsc::Sender<LiveUpdate>,
+    locked: bool,
+    hidden_all: bool,
+}
+
+/// 背景安裝成功後在 UI 執行緒套用：重新載入信任紀錄、啟用新套件、重新探索並差異重建小工具、保存佈局。
+fn apply_installed_package(
+    ctx: SpawnContext<'_>,
+    widget_id: &str,
+    state: &mut InstalledApplyState<'_>,
+    env_: &InstalledApplyEnv<'_>,
+) {
+    // 安裝已在本機信任紀錄加入新的 .cwasm 雜湊
+    ctx.wasm_host
+        .set_trusted_artifacts(load_host_trust(ctx.opts));
+    enable_newly_installed(state.persisted, widget_id);
+    let dirs = resolve_package_search_dirs(ctx.opts.packages_dir.as_deref());
+    *state.registry =
+        PackageRegistry::discover_excluding_bundled(&dirs, &state.persisted.removed_bundled);
+    *state.active_specs = resolve_active_packages(state.registry, state.persisted);
+    let saved = state
+        .persisted
+        .monitor_layouts
+        .get(env_.monitor_fp)
+        .map(Vec::as_slice);
+    *state.worker = rebuild_widgets_for_specs(
+        ctx,
+        state.widgets,
+        state.active_specs,
+        env_.monitors,
+        env_.desktop_icons,
+        saved,
+        state.widget_notes,
+        env_.weather_tx,
+    );
+    *state.last_telemetry_ts = 0;
+    state.worker.set_suspended(env_.hidden_all);
+    for w in state.widgets.iter_mut() {
+        w.window.set_locked(env_.locked);
+        if env_.hidden_all {
+            w.window.hide();
+        } else {
+            w.window.show_no_activate();
+        }
+        w.dirty = true;
+    }
+    persist_widget_positions(
+        env_.layout_path,
+        state.persisted,
+        env_.monitor_fp,
+        state.widgets,
+        env_.monitors,
+    );
+}
+
 /// 管理中心即時增刪或調整尺寸時的增量差異更新：
 /// 保留未變動的小工具實例（零重建、零閃爍、不丟失計時器與歷史走勢），
 /// 銷毀已停用／移除／變更尺寸／升級版本的卡片，再為尚未顯示的項目找空位建立。
@@ -4145,6 +4723,168 @@ preferred_interval_ms = 1000
         );
         assert_eq!(opts.backdrop, BackdropMode::DwmAcrylic);
         assert_eq!(opts.duration_secs, Some(5));
+    }
+
+    fn parse(args: &[&str]) -> CliOptions {
+        let mut all = vec!["deskkit-app.exe".to_string()];
+        all.extend(args.iter().map(|s| (*s).to_string()));
+        CliOptions::parse(&all)
+    }
+
+    #[test]
+    fn only_resident_mode_claims_the_single_instance_lock() {
+        assert!(is_resident_mode(&parse(&[])));
+        assert!(is_resident_mode(&parse(&["--debug", "--open-manager"])));
+        assert!(is_resident_mode(&parse(&["--seconds", "3"])));
+        assert!(!is_resident_mode(&parse(&["--dry-run"])));
+        assert!(!is_resident_mode(&parse(&["--audit-layout"])));
+        assert!(!is_resident_mode(&parse(&["--render-preview", "C:\\out"])));
+        assert!(!is_resident_mode(&parse(&["--benchmark"])));
+    }
+
+    #[test]
+    fn tray_activation_finds_the_manager_by_the_same_class_name() {
+        assert_eq!(
+            deskkit_desktop::MANAGER_WINDOW_CLASS_NAME,
+            deskkit_render::MANAGER_WINDOW_CLASS_NAME
+        );
+    }
+
+    #[test]
+    fn autostart_toggle_shows_registry_state_including_other_locations_and_errors() {
+        let enabled = autostart_view_from(&Ok(AutostartState::Enabled));
+        assert!(enabled.enabled);
+        assert_eq!(enabled.caption, AUTOSTART_CAPTION);
+        assert!(!autostart_view_from(&Ok(AutostartState::Disabled)).enabled);
+        let other = autostart_view_from(&Ok(AutostartState::OtherLocation(
+            "\"D:\\Old\\deskkit-app.exe\"".into(),
+        )));
+        assert!(!other.enabled);
+        assert!(other.caption.contains("D:\\Old\\deskkit-app.exe"));
+        let failed = autostart_view_from(&Err("存取被拒".into()));
+        assert!(!failed.enabled);
+        assert!(failed.caption.contains("存取被拒"));
+    }
+
+    #[test]
+    fn wgt_install_passes_reviewed_digests() {
+        let manifest = "a".repeat(64);
+        let wasm = "b".repeat(64);
+        let args = wgt_install_args(
+            Path::new("C:\\src\\pkg"),
+            Path::new("C:\\pkgs"),
+            Path::new("C:\\trust.sha256"),
+            &ExpectedSourceDigests {
+                manifest_sha256: Some(manifest.clone()),
+                wasm_sha256: Some(wasm.clone()),
+            },
+        );
+        let args: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "install".to_string(),
+                "C:\\src\\pkg".into(),
+                "--packages-root".into(),
+                "C:\\pkgs".into(),
+                "--trust-store".into(),
+                "C:\\trust.sha256".into(),
+                "--expect-manifest-sha256".into(),
+                manifest,
+                "--expect-wasm-sha256".into(),
+                wasm,
+            ]
+        );
+        let bare = wgt_install_args(
+            Path::new("p"),
+            Path::new("r"),
+            Path::new("t"),
+            &ExpectedSourceDigests::default(),
+        );
+        assert_eq!(bare.len(), 6);
+    }
+
+    #[test]
+    fn prepare_install_rejects_reserved_ids_before_consent() {
+        let dir = std::env::temp_dir().join(format!("deskkit-app-reserved-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(
+            dir.join("manifest.toml"),
+            "[widget]\nid = \"com.deskkit.clock\"\nname = \"Fake\"\nversion = \"9.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[permissions]\ntelemetry = []\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 60000\n",
+        )
+        .expect("manifest");
+        fs::write(dir.join("widget.wasm"), b"\0asm\x0d\0\x01\0").expect("wasm");
+        let candidate = load_package_source_dir(&dir).expect("valid source");
+        let host = WasmComponentHost::new(SandboxLimits::default()).expect("host");
+        let opts = parse(&["--trust-store", "C:\\nonexistent\\trust.sha256"]);
+        let err = prepare_install_job(&opts, &host, &candidate, &dir.join("user"))
+            .err()
+            .expect("reserved id must be rejected");
+        assert!(format!("{err:#}").contains("com.deskkit."), "{err:#}");
+        assert!(!dir.join("user").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn newly_installed_package_is_enabled_and_unhidden_once() {
+        let mut persisted = PersistedLayout {
+            removed_bundled: vec!["com.example.a".into(), "com.example.b".into()],
+            enabled_widgets: vec!["com.example.c".into()],
+            ..PersistedLayout::default()
+        };
+        enable_newly_installed(&mut persisted, "com.example.a");
+        enable_newly_installed(&mut persisted, "com.example.a");
+        assert_eq!(persisted.removed_bundled, vec!["com.example.b".to_string()]);
+        assert_eq!(
+            persisted.enabled_widgets,
+            vec!["com.example.c".to_string(), "com.example.a".to_string()]
+        );
+    }
+
+    #[test]
+    fn host_task_results_map_to_user_messages() {
+        let (msg, changed) = task_done_message(&HostTaskDone::Install(Ok("com.example.x".into())));
+        assert!(msg.contains("com.example.x"));
+        assert!(changed);
+        let (msg, changed) = task_done_message(&HostTaskDone::Install(Err("digest".into())));
+        assert!(msg.contains("安裝失敗"));
+        assert!(!changed);
+        let (msg, changed) = task_done_message(&HostTaskDone::ExportDiagnostics(Ok(
+            PathBuf::from("C:\\out"),
+        )));
+        assert!(msg.contains("C:\\out"));
+        assert!(!changed);
+        let (msg, _) = task_done_message(&HostTaskDone::ExportDiagnostics(Err("denied".into())));
+        assert!(msg.contains("denied"));
+    }
+
+    #[test]
+    fn host_task_slot_is_cleared_only_when_the_job_finishes() {
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let task = BackgroundTask::spawn("test-install", "正在安裝…", move || {
+            let _ = release_rx.recv();
+            Ok::<String, String>("com.example.x".into())
+        })
+        .expect("spawn");
+        let mut slot = Some(HostTask::Install(task));
+        assert!(poll_host_task(&mut slot).is_none());
+        assert_eq!(slot.as_ref().map(HostTask::label), Some("正在安裝…"));
+        release_tx.send(()).expect("release");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let done = loop {
+            if let Some(done) = poll_host_task(&mut slot) {
+                break done;
+            }
+            assert!(Instant::now() < deadline, "task did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(matches!(done, HostTaskDone::Install(Ok(ref id)) if id == "com.example.x"));
+        assert!(slot.is_none());
+        assert!(poll_host_task(&mut slot).is_none());
     }
 
     #[test]

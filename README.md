@@ -40,7 +40,7 @@ irm https://github.com/youngleetw/deskkit/releases/latest/download/install.ps1 |
 
 | 想做的事 | 做法 |
 | :--- | :--- |
-| 登入時自動啟動 | 安裝時加上 `-Autostart`：`.\install.ps1 -Autostart` |
+| 登入時自動啟動 | 管理中心「外觀與螢幕 → 啟動 → 登入時自動啟動」，或安裝時加上 `-Autostart`（兩者寫入同一個 `HKCU\…\CurrentVersion\Run` 的 `DeskKit` 值；移除 DeskKit 時一併清除） |
 | 更新到新版 | 再執行一次安裝指令（設定與版面會保留） |
 | 安裝指定版本 | `.\install.ps1 -Version 0.1.0` |
 | 移除 | 「設定 → 應用程式 → DeskKit」，或執行安裝目錄內的 `uninstall.ps1` |
@@ -56,6 +56,8 @@ irm https://github.com/youngleetw/deskkit/releases/latest/download/install.ps1 |
   - 「外觀」可切換深色／淺色等主題。
   - 「套件與診斷」可以用「選擇資料夾…」安裝別人給你的小工具套件，或還原被移除的內建小工具。
 - 拖曳小工具可以移動位置，放開後會對齊網格；桌面沒有空位時，小工具暫不顯示，管理中心會標示出來。
+- DeskKit 同時只會執行一份：再次啟動（例如從開始功能表）會開啟已在執行的那一份的管理中心。
+- 回報問題時，可在「套件與診斷 → 診斷包 → 匯出…」把日誌、版本、Windows 組建與套件清單匯出成資料夾；診斷包不含權杖、`secrets`、便條內容與小工具設定值，送出前可以自行檢視每個檔案。
 
 ### 內建小工具
 
@@ -77,12 +79,13 @@ irm https://github.com/youngleetw/deskkit/releases/latest/download/install.ps1 |
 | 自行安裝的小工具 | `%LOCALAPPDATA%\DeskKit\packages\<widget-id>\` |
 | 本機編譯的 `.cwasm` 雜湊（信任紀錄） | `%LOCALAPPDATA%\DeskKit\trusted-packages.sha256` |
 | 當機紀錄（只存在本機，不會上傳） | `%LOCALAPPDATA%\DeskKit\crashes\` |
+| 日誌（每份 1 MiB，最多保留 5 份，不需 `--debug`） | `%LOCALAPPDATA%\DeskKit\logs\deskkit.log`（較舊的為 `deskkit.1.log` … `deskkit.4.log`） |
 
 ### 命令列選項
 
 ```text
 deskkit-app [選項]
-  -d, --debug                 寫入除錯日誌 deskkit-debug.log
+  -d, --debug                 提高日誌等級為 debug，並另寫一份 deskkit-debug.log
       --packages-dir <目錄>   只載入指定目錄內的小工具套件
       --theme <主題>          dark | light | tinted | high-contrast
       --open-manager          啟動後直接開啟管理中心
