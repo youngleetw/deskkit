@@ -22,8 +22,8 @@ use thiserror::Error;
 
 pub use actions::{
     format_permission_consent_text, lock_workstation, open_safe_external_uri, open_task_manager,
-    pick_package_folder_dialog, show_note_input_dialog, show_permission_consent_dialog,
-    write_clipboard_text,
+    pick_package_folder_dialog, show_error_dialog, show_note_input_dialog,
+    show_permission_consent_dialog, write_clipboard_text,
 };
 pub use desktop_icons::{
     DesktopIconLayout, desktop_icon_fingerprint, enumerate_desktop_icon_rects, icon_cell_rect,

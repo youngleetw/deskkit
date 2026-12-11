@@ -5,7 +5,7 @@ Windows 11 的原生桌面小工具。小工具直接放在桌面上，不遮住
 
 - **原生、省資源**：Rust 核心，以 Direct2D / DirectComposition 繪製，常駐畫面不使用 WebView2 或 Electron。
   小工具只在內容真的改變時重繪，鎖定畫面或全螢幕時暫停。
-- **插件化**：主程式不含任何小工具的程式碼。每個小工具是一個資料夾（`manifest.toml` + `widget.cwasm`），
+- **插件化**：主程式不含任何小工具的程式碼。每個小工具是一個資料夾（`manifest.toml` + `widget.wasm`，安裝時在本機預編譯成 `widget.cwasm`），
   官方小工具與第三方小工具走同一套介面、同一個沙盒、同一套權限。
 - **不干擾桌面**：每個小工具是獨立的小視窗，圓角外的透明區域滑鼠可以直接點到桌面；小工具對齊網格，
   自動避開桌面圖示與其他小工具。
@@ -75,6 +75,7 @@ irm https://github.com/youngleetw/deskkit/releases/latest/download/install.ps1 |
 | 版面與外觀 | `%LOCALAPPDATA%\DeskKit\layout.json` |
 | 各小工具的設定 | `%LOCALAPPDATA%\DeskKit\configs\<widget-id>.toml` |
 | 自行安裝的小工具 | `%LOCALAPPDATA%\DeskKit\packages\<widget-id>\` |
+| 本機編譯的 `.cwasm` 雜湊（信任紀錄） | `%LOCALAPPDATA%\DeskKit\trusted-packages.sha256` |
 | 當機紀錄（只存在本機，不會上傳） | `%LOCALAPPDATA%\DeskKit\crashes\` |
 
 ### 命令列選項
@@ -85,6 +86,7 @@ deskkit-app [選項]
       --packages-dir <目錄>   只載入指定目錄內的小工具套件
       --theme <主題>          dark | light | tinted | high-contrast
       --open-manager          啟動後直接開啟管理中心
+      --trust-store <檔案>    改用指定的本機 .cwasm 信任紀錄（預設 %LOCALAPPDATA%\DeskKit\trusted-packages.sha256）
       --dry-run               不開視窗，檢查所有套件能否在沙盒內載入
       --audit-layout [目錄]   檢查所有小工具在各尺寸、各縮放比下是否跑版
       --render-preview <目錄> 輸出所有小工具與管理中心的 PNG 預覽
@@ -108,7 +110,10 @@ wgt build C:\work\hello-widget --install
 - [SDK 使用說明](./docs/SDK_GUIDE.md)：`Widget` 介面、UI 元件、遙測資料、宿主功能、`manifest.toml` 與 `wgt` 的完整參考。
 - [`wit/widget.wit`](./wit/widget.wit)：宿主與小工具之間的介面定義（唯一真相來源）。
 
-> 安全提醒：`widget.cwasm` 是預先編譯好的機器碼，目前載入時沒有簽章驗證。只安裝你信任的來源提供的小工具。
+> 安全說明：`widget.cwasm` 是預先編譯好的機器碼，因此 DeskKit 只載入兩種來源的 `.cwasm`：
+> 在你這台電腦由 `widget.wasm` 編譯出來的（安裝時自動進行，雜湊記在 `%LOCALAPPDATA%\DeskKit\trusted-packages.sha256`），
+> 以及隨主程式發行、列在主程式旁 `bundled-packages.sha256` 的官方小工具。別人給你的 `.cwasm` 不會被載入。
+> 小工具的名稱與作者是自行填寫、未經驗證的；安裝前請看清楚同意視窗列出的權限，只安裝你信任的來源提供的小工具。
 
 ---
 

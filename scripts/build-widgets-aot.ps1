@@ -1,5 +1,9 @@
-﻿# 一鍵編譯全部官方小工具為獨立自包含套件（target\packages\<widget-id>\manifest.toml + widget.cwasm）
+﻿# 一鍵編譯全部官方小工具為獨立自包含套件（target\packages\<widget-id>\manifest.toml + widget.wasm + widget.cwasm）
 # 並同步輸出舊相容位置 target\aot-widgets\*.cwasm
+#
+# widget.cwasm 是在這台電腦由 wgt 從 widget.wasm 預編譯的原生碼，wgt pack-pkg 會把它的 SHA-256 記入本機信任紀錄
+# （%LOCALAPPDATA%\DeskKit\trusted-packages.sha256），開發時 deskkit-app 因此可直接載入 target\packages。
+# 主程式不會載入沒有記錄的 .cwasm；發行包另由 package-release.ps1 產生主程式旁的 bundled-packages.sha256。
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
@@ -60,7 +64,7 @@ try {
         --target wasm32-wasip2 --profile release-wasm --features wasm-component
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "[3/3] 驗證 Manifest 並打包自包含獨立小工具套件 (target\packages\<id>)..." -ForegroundColor Cyan
+    Write-Host "[3/3] 驗證 Manifest、在本機預編譯並打包小工具套件 (target\packages\<id>)，同時記入本機信任紀錄..." -ForegroundColor Cyan
     $wgt = Join-Path $repoRoot "target\release\wgt.exe"
     $packagesDir = Join-Path $repoRoot "target\packages"
     $aotDir = Join-Path $repoRoot "target\aot-widgets"

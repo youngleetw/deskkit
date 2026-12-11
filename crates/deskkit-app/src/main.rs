@@ -19,14 +19,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+#[cfg(feature = "jit")]
+use deskkit_common::package::install_or_upgrade_package;
 use deskkit_common::package::{
     InstalledWidgetPackage, PackageRegistry, PackageSource, default_user_packages_dir,
-    default_widget_configs_dir, install_or_upgrade_package, load_package_dir, load_widget_config,
-    save_widget_config, serialize_config_kv, uninstall_package,
+    default_widget_configs_dir, load_package_source_dir, load_widget_config, save_widget_config,
+    serialize_config_kv, uninstall_package,
 };
+use deskkit_common::trust::{TrustedArtifacts, default_local_trust_path};
 use deskkit_common::{
-    CARD_SHADOW_OUTSET_DIP, ConfigFieldType, FlatUiNode, MaskedTelemetryBatch, MediaSnapshot,
-    RefreshMode, ThemeMode, WidgetSize, WirelessDeviceBattery, WirelessDeviceKind,
+    CARD_SHADOW_OUTSET_DIP, ConfigFieldType, FlatUiNode, HOST_ACTION_SCHEME, MaskedTelemetryBatch,
+    MediaSnapshot, RefreshMode, ThemeMode, WidgetManifest, WidgetSize, WirelessDeviceBattery,
+    WirelessDeviceKind,
 };
 use deskkit_connect::LiveUpdate;
 use deskkit_desktop::{
@@ -41,7 +45,7 @@ use deskkit_desktop::{
     lock_workstation, monitor_id_for_window, open_safe_external_uri, open_task_manager,
     pick_package_folder_dialog, primary_monitor_work_area, pump_pending_messages,
     query_desktop_icon_layout, query_fullscreen_pause_state, query_windows_build_number,
-    sample_process_health, save_layout_atomic, show_note_input_dialog,
+    sample_process_health, save_layout_atomic, show_error_dialog, show_note_input_dialog,
     show_permission_consent_dialog, wait_for_dwm_vsync, wait_for_ui_event, write_clipboard_text,
 };
 use deskkit_render::layout::hit_test_action;
@@ -217,6 +221,8 @@ struct CliOptions {
     audit_png_dir: Option<PathBuf>,
     open_manager: bool,
     packages_dir: Option<PathBuf>,
+    /// 覆寫本機 `.cwasm` 信任紀錄位置（測試與發行自檢用；預設 `%LOCALAPPDATA%\DeskKit\trusted-packages.sha256`）
+    trust_store: Option<PathBuf>,
     widget_count: usize,
     duration_secs: Option<u64>,
     theme: ThemeMode,
@@ -240,6 +246,7 @@ impl CliOptions {
             audit_png_dir: None,
             open_manager: false,
             packages_dir: None,
+            trust_store: None,
             widget_count: 10,
             duration_secs: None,
             theme: ThemeMode::Dark,
@@ -279,6 +286,12 @@ impl CliOptions {
                 "--packages-dir" | "--aot-dir" => {
                     if let Some(dir) = args.get(i + 1) {
                         opts.packages_dir = Some(PathBuf::from(dir));
+                        i += 1;
+                    }
+                }
+                "--trust-store" => {
+                    if let Some(path) = args.get(i + 1) {
+                        opts.trust_store = Some(PathBuf::from(path));
                         i += 1;
                     }
                 }
@@ -352,6 +365,100 @@ fn resolve_package_search_dirs(explicit: Option<&Path>) -> Vec<(PathBuf, Package
         dirs.push((cwd.join("packages"), PackageSource::Bundled));
     }
     dirs
+}
+
+/// 本機 `.cwasm` 信任紀錄位置（`--trust-store` 可覆寫）。
+fn local_trust_path(opts: &CliOptions) -> PathBuf {
+    opts.trust_store
+        .clone()
+        .unwrap_or_else(default_local_trust_path)
+}
+
+/// 宿主的 `.cwasm` 信任集合：主程式同目錄的官方清單 + 本機信任紀錄。
+fn load_host_trust(opts: &CliOptions) -> TrustedArtifacts {
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    TrustedArtifacts::load_for_host(exe_dir.as_deref(), &local_trust_path(opts))
+}
+
+/// 建立已載入信任集合的 WASM Component 宿主（未受信任的 `.cwasm` 一律拒絕反序列化）。
+fn new_wasm_host(opts: &CliOptions, data_root: Option<PathBuf>) -> Result<WasmComponentHost> {
+    let host = match data_root {
+        Some(root) => WasmComponentHost::with_data_root(SandboxLimits::default(), root)?,
+        None => WasmComponentHost::new(SandboxLimits::default())?,
+    };
+    let trusted = load_host_trust(opts);
+    tracing::debug!(entries = trusted.len(), "已載入 .cwasm 信任集合");
+    host.set_trusted_artifacts(trusted);
+    Ok(host)
+}
+
+/// 依目前編譯組態在本機把 `widget.wasm` 預編譯並安裝。
+///
+/// 含 JIT 的建置直接以本程序的編譯器處理；正式版（無 JIT）交給同目錄的 `wgt.exe`，
+/// 由它在本機編譯並寫入信任紀錄。兩者都不會使用來源資料夾內的 `.cwasm`。
+fn install_package_locally(
+    opts: &CliOptions,
+    wasm_host: &WasmComponentHost,
+    pkg_dir: &Path,
+    user_packages_dir: &Path,
+) -> Result<String> {
+    let trust_path = local_trust_path(opts);
+    #[cfg(feature = "jit")]
+    {
+        let outcome = install_or_upgrade_package(
+            pkg_dir,
+            user_packages_dir,
+            &trust_path,
+            false,
+            &|wasm: &[u8]| {
+                wasm_host
+                    .precompile_component(wasm)
+                    .map_err(|e| e.to_string())
+            },
+        )?;
+        tracing::info!(
+            id = %outcome.widget_id,
+            version = %outcome.new_version,
+            prev = ?outcome.previous_version,
+            sha256 = %outcome.cwasm_sha256,
+            "獨立小工具套件已在本機預編譯並安裝/升級"
+        );
+        wasm_host.set_trusted_artifacts(load_host_trust(opts));
+        Ok(outcome.widget_id)
+    }
+    #[cfg(not(feature = "jit"))]
+    {
+        use std::os::windows::process::CommandExt as _;
+        // 不為子行程建立主控台視窗
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let candidate = load_package_source_dir(pkg_dir)?;
+        let wgt = env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("wgt.exe")))
+            .filter(|path| path.is_file())
+            .context("找不到與主程式同目錄的 wgt.exe，無法在本機預編譯小工具套件")?;
+        let output = std::process::Command::new(&wgt)
+            .arg("install")
+            .arg(pkg_dir)
+            .arg("--packages-root")
+            .arg(user_packages_dir)
+            .arg("--trust-store")
+            .arg(&trust_path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .with_context(|| format!("無法啟動 {}", wgt.display()))?;
+        if !output.status.success() {
+            bail!(
+                "wgt install 失敗：{}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        wasm_host.set_trusted_artifacts(load_host_trust(opts));
+        tracing::info!(id = %candidate.id(), "獨立小工具套件已由 wgt 在本機預編譯並安裝/升級");
+        Ok(candidate.id().to_string())
+    }
 }
 
 /// 依環境與執行檔路徑決定 `--debug` 預設日誌檔案位置。
@@ -460,6 +567,9 @@ fn print_usage() {
         "      --audit-layout [目錄]   稽核顯示器適配與所有小工具版面（給目錄時另輸出各縮放比 PNG）"
     );
     println!("      --open-manager          啟動後直接開啟管理中心");
+    println!(
+        "      --trust-store <檔案>    改用指定的本機 .cwasm 信任紀錄（預設 %LOCALAPPDATA%\\DeskKit\\trusted-packages.sha256）"
+    );
     println!("  -h, --help                  顯示此說明");
 }
 
@@ -555,6 +665,15 @@ fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
         }
     }
 
+    for rejected in registry.rejected() {
+        tracing::warn!(
+            id = %rejected.widget_id,
+            path = %rejected.package_dir.display(),
+            reason = %rejected.reason,
+            "略過與此版 DeskKit 不相容的小工具套件"
+        );
+    }
+
     if registry.is_empty() {
         bail!(
             "未發現任何已安裝小工具套件（請先執行 scripts/build-widgets-aot.ps1 或 wgt install <pkg-dir>）"
@@ -562,17 +681,17 @@ fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
     }
 
     if opts.dry_run {
-        run_headless_pipeline_check(&registry)?;
+        run_headless_pipeline_check(opts, &registry)?;
         return Ok(());
     }
 
     if let Some(ref preview_dir) = opts.render_preview_dir {
-        run_render_preview(&registry, preview_dir)?;
+        run_render_preview(opts, &registry, preview_dir)?;
         return Ok(());
     }
 
     if opts.audit_layout {
-        return run_layout_audit(&registry, opts.audit_png_dir.as_deref());
+        return run_layout_audit(opts, &registry, opts.audit_png_dir.as_deref());
     }
 
     if opts.benchmark {
@@ -599,6 +718,10 @@ fn load_package_sandbox(
     pkg: &InstalledWidgetPackage,
     configs_dir: &Path,
 ) -> Result<(SandboxedComponentWidget, BTreeMap<String, String>)> {
+    // 探索時已略過不相容套件；這裡再檢查一次，避免任何其他路徑載入不相容的套件
+    pkg.manifest
+        .check_host_compatibility()
+        .with_context(|| format!("無法載入獨立小工具套件 {}", pkg.id()))?;
     let config_values = load_widget_config(configs_dir, &pkg.manifest);
     let init_kv = serialize_config_kv(&config_values);
     let cache_key = package_cache_key(pkg);
@@ -739,8 +862,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         None
     };
 
-    let wasm_host =
-        WasmComponentHost::with_data_root(SandboxLimits::default(), default_widget_data_root())?;
+    let wasm_host = new_wasm_host(opts, Some(default_widget_data_root()))?;
     let is_first_run = !persisted.onboarding_completed;
     if is_first_run && persisted.enabled_widgets.is_empty() {
         // 首次啟動只擺上起始組合；其餘套件由使用者在管理中心自行啟用
@@ -995,37 +1117,34 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     let mut packages_reloaded = false;
                                     let mut newly_installed: Option<String> = None;
                                     if let Some(ref pkg_dir) = res.install_package_dir {
-                                        match load_package_dir(
-                                            pkg_dir,
-                                            PackageSource::UserInstalled,
-                                        ) {
+                                        // 散佈格式為 manifest.toml + widget.wasm；先驗證並檢查宿主版本相容性
+                                        match load_package_source_dir(pkg_dir) {
                                             Ok(candidate) => {
                                                 if show_permission_consent_dialog(
                                                     &candidate.manifest,
                                                 ) {
-                                                    match install_or_upgrade_package(
+                                                    match install_package_locally(
+                                                        opts,
+                                                        &wasm_host,
                                                         pkg_dir,
                                                         &user_packages_dir,
-                                                        false,
                                                     ) {
-                                                        Ok(out) => {
-                                                            tracing::info!(
-                                                                id = %out.widget_id,
-                                                                version = %out.new_version,
-                                                                prev = ?out.previous_version,
-                                                                "獨立小工具套件即時安裝/升級成功"
-                                                            );
+                                                        Ok(widget_id) => {
                                                             // 重新安裝先前移除的套件：解除隱藏
                                                             persisted
                                                                 .removed_bundled
-                                                                .retain(|id| *id != out.widget_id);
-                                                            newly_installed = Some(out.widget_id);
+                                                                .retain(|id| *id != widget_id);
+                                                            newly_installed = Some(widget_id);
                                                             packages_reloaded = true;
                                                         }
                                                         Err(err) => {
                                                             tracing::warn!(
-                                                                error = %err,
+                                                                error = %format!("{err:#}"),
                                                                 "獨立小工具套件安裝/升級失敗"
+                                                            );
+                                                            show_error_dialog(
+                                                                "DeskKit 無法安裝小工具",
+                                                                &format!("{err:#}"),
                                                             );
                                                         }
                                                     }
@@ -1038,6 +1157,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             }
                                             Err(err) => {
                                                 tracing::warn!(error = %err, "候選套件目錄驗證失敗");
+                                                show_error_dialog(
+                                                    "DeskKit 無法安裝小工具",
+                                                    &err.to_string(),
+                                                );
                                             }
                                         }
                                     }
@@ -2023,6 +2146,34 @@ fn handle_audio_host_action(widget: &mut ActiveWidget, action_path: &str) -> boo
     }
 }
 
+/// 以送出請求的小工具之 Manifest 檢查單一宿主動作請求；拒絕時回傳原因。
+///
+/// - 剪貼簿寫入需 `clipboard_write = true`
+/// - `deskkit-action://…` 需在 `[permissions].host_actions` 宣告對應類別（見 `deskkit_common::host_actions`）
+/// - 其他（外部連結）需 `open_uri = true`
+fn authorize_host_request(
+    manifest: &WidgetManifest,
+    req: &HostActionRequest,
+) -> Result<(), String> {
+    match req {
+        HostActionRequest::ClipboardWrite(_) => {
+            if manifest.permissions.clipboard_write {
+                Ok(())
+            } else {
+                Err("clipboard_write permission denied".to_string())
+            }
+        }
+        HostActionRequest::OpenUri(uri) => match uri.strip_prefix(HOST_ACTION_SCHEME) {
+            Some(action_path) => manifest
+                .authorize_host_action(action_path)
+                .map(|_| ())
+                .map_err(|denied| denied.to_string()),
+            None if manifest.permissions.open_uri => Ok(()),
+            None => Err("open_uri permission denied".to_string()),
+        },
+    }
+}
+
 /// 通用 Host API 動作分派（主程式只實作標準 API，不耦合特定小工具程式碼）。
 ///
 /// 回傳 `true` 代表動作已影響系統遙測狀態（例如 SMTC 媒體切換），建議立刻喚醒背景遙測更新。
@@ -2035,12 +2186,18 @@ fn dispatch_host_actions(
 ) -> bool {
     let mut needs_telemetry_refresh = false;
     for req in actions {
+        // 以送出動作的小工具（取出佇列的這個實例）之 Manifest 再檢查一次；沙盒內已檢查過，
+        // 這裡是宿主端的最後防線，任何繞過沙盒佇列的請求同樣會被擋下
+        if let Err(reason) = authorize_host_request(&widget.pkg.manifest, req) {
+            tracing::warn!(widget_id = widget.id(), %reason, "已拒絕未授權的宿主動作");
+            continue;
+        }
         match req {
             HostActionRequest::ClipboardWrite(text) => {
                 let _ = write_clipboard_text(text);
             }
             HostActionRequest::OpenUri(uri) => {
-                if let Some(action_path) = uri.strip_prefix("deskkit-action://") {
+                if let Some(action_path) = uri.strip_prefix(HOST_ACTION_SCHEME) {
                     if let Some(payload) = action_path.strip_prefix("notes/save\n") {
                         // 以該小工具自身獨立設定檔持久化筆記內容
                         widget
@@ -2080,6 +2237,7 @@ fn dispatch_host_actions(
                             widget_id: widget.id(),
                             config: &widget.config_values,
                             data_dir,
+                            host_actions: &widget.pkg.manifest.permissions.host_actions,
                         };
                         if deskkit_connect::dispatch(action_path, &ctx, tx) {
                             continue;
@@ -2209,7 +2367,7 @@ fn run_live_benchmark(
         elapsed_ms = process_started.elapsed().as_millis(),
         "啟動階段"
     );
-    let wasm_host = WasmComponentHost::new(SandboxLimits::default())?;
+    let wasm_host = new_wasm_host(opts, None)?;
     tracing::debug!(
         phase = "wasm_host",
         elapsed_ms = process_started.elapsed().as_millis(),
@@ -2409,11 +2567,11 @@ fn run_live_benchmark(
 
 /// 離屏輸出所有已探索套件與新版「每小工具獨立設定」管理中心分頁預覽 PNG。
 #[allow(clippy::too_many_lines)]
-fn run_render_preview(registry: &PackageRegistry, out_dir: &Path) -> Result<()> {
+fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &Path) -> Result<()> {
     fs::create_dir_all(out_dir)?;
     let gpu = SharedGpuDevice::new().or_else(|_| SharedGpuDevice::new_warp())?;
     let mut offscreen = OffscreenRenderer::new(&gpu);
-    let wasm_host = WasmComponentHost::new(SandboxLimits::default())?;
+    let wasm_host = new_wasm_host(opts, None)?;
     let preview_bounds = enumerate_monitors()
         .first()
         .map_or_else(primary_monitor_work_area, |m| m.bounds);
@@ -2650,7 +2808,11 @@ const AUDIT_SCALES: [f32; 7] = [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
 /// 小工具版面以 DIP 計算、與解析度無關；卡片像素尺寸 = DIP × 有效縮放比。因此「內容是否放得下」
 /// 只需在 DIP 空間稽核一次，再由顯示器報告確認每個螢幕的有效縮放比與可用格數。
 #[allow(clippy::too_many_lines)]
-fn run_layout_audit(registry: &PackageRegistry, png_dir: Option<&Path>) -> Result<()> {
+fn run_layout_audit(
+    opts: &CliOptions,
+    registry: &PackageRegistry,
+    png_dir: Option<&Path>,
+) -> Result<()> {
     // 1. 顯示器適配報告
     let monitors = usable_monitors();
     let icon_layout = query_desktop_icon_layout(locate_desktop_shell().ok());
@@ -2707,7 +2869,7 @@ fn run_layout_audit(registry: &PackageRegistry, png_dir: Option<&Path>) -> Resul
     // 2. 內容稽核
     let gpu = SharedGpuDevice::new().or_else(|_| SharedGpuDevice::new_warp())?;
     let mut offscreen = OffscreenRenderer::new(&gpu);
-    let wasm_host = WasmComponentHost::new(SandboxLimits::default())?;
+    let wasm_host = new_wasm_host(opts, None)?;
     let mut hub = TelemetryHub::new(WindowsTelemetryProvider::new());
     for ch in [
         TelemetryChannel::CpuUtility,
@@ -3052,8 +3214,8 @@ fn preview_performance_step(
 }
 
 /// 無頭端對端套件與沙盒管線自檢（`--dry-run`）。
-fn run_headless_pipeline_check(registry: &PackageRegistry) -> Result<()> {
-    let wasm_host = WasmComponentHost::new(SandboxLimits::default())?;
+fn run_headless_pipeline_check(opts: &CliOptions, registry: &PackageRegistry) -> Result<()> {
+    let wasm_host = new_wasm_host(opts, None)?;
     let configs_dir = default_widget_configs_dir();
     let mut hub = TelemetryHub::new(WindowsTelemetryProvider::new());
     for ch in [
@@ -3103,7 +3265,17 @@ fn run_headless_pipeline_check(registry: &PackageRegistry) -> Result<()> {
         );
         checked += 1;
     }
-    println!("[OK] DeskKit 純框架無頭自檢完成：已動態載入並驗證 {checked} 個獨立小工具套件。");
+    for rejected in registry.rejected() {
+        println!(
+            "[SKIP] {}（{}）：{}",
+            rejected.widget_id,
+            rejected.package_dir.display(),
+            rejected.reason
+        );
+    }
+    println!(
+        "[OK] DeskKit 純框架無頭自檢完成：已動態載入並驗證 {checked} 個獨立小工具套件（.cwasm 皆通過信任驗證）。"
+    );
     Ok(())
 }
 
@@ -3114,6 +3286,30 @@ type WidgetNotes = BTreeMap<String, String>;
 const NOTE_NO_ROOM: &str = "桌面已無空位，暫未顯示：請改用較小尺寸，或停用／移開其他小工具";
 /// 套件載入失敗時的說明（顯示於管理中心）。
 const NOTE_LOAD_FAILED: &str = "載入失敗，暫未顯示（詳見除錯日誌）";
+/// 預編譯檔未通過信任驗證時的說明（顯示於管理中心）。
+const NOTE_UNTRUSTED: &str = "已拒絕載入：widget.cwasm 不是在這台電腦編譯的，也不在官方清單中。請在管理中心以 widget.wasm 套件重新安裝";
+/// 套件要求較新的宿主或不相容的 WIT 介面時的說明（顯示於管理中心）。
+const NOTE_INCOMPATIBLE: &str =
+    "此版本的 DeskKit 無法執行這個小工具：請更新 DeskKit 或改用相容版本的小工具";
+
+/// 依載入錯誤的種類選擇給使用者看的說明。
+fn load_failure_note(err: &anyhow::Error) -> &'static str {
+    for cause in err.chain() {
+        if matches!(
+            cause.downcast_ref::<RuntimeError>(),
+            Some(RuntimeError::UntrustedArtifact(_))
+        ) {
+            return NOTE_UNTRUSTED;
+        }
+        if cause
+            .downcast_ref::<deskkit_common::CompatibilityError>()
+            .is_some()
+        {
+            return NOTE_INCOMPATIBLE;
+        }
+    }
+    NOTE_LOAD_FAILED
+}
 
 /// 首次啟動時預設擺上桌面的起始組合（`SC-13`）；其餘套件由使用者在管理中心自行啟用。
 const STARTER_WIDGET_IDS: [&str; 3] = [
@@ -3375,9 +3571,15 @@ fn spawn_missing_widgets(
     }
 
     // 冷啟動加速：先以多執行緒平行載入全部 AOT 元件，之後逐一實例化時直接命中快取
-    let preload: Vec<(String, PathBuf)> = planned
+    let preload: Vec<(String, String, PathBuf)> = planned
         .iter()
-        .map(|(pkg, ..)| (package_cache_key(pkg), pkg.cwasm_path.clone()))
+        .map(|(pkg, ..)| {
+            (
+                package_cache_key(pkg),
+                pkg.id().to_string(),
+                pkg.cwasm_path.clone(),
+            )
+        })
         .collect();
     let preload_started = Instant::now();
     ctx.wasm_host.preload_precompiled(&preload);
@@ -3403,7 +3605,7 @@ fn spawn_missing_widgets(
             Ok(widget) => widgets.push(widget),
             Err(err) => {
                 tracing::warn!(id = pkg.id(), error = %format!("{err:#}"), "小工具載入失敗，已略過");
-                notes.insert(pkg.id().to_string(), NOTE_LOAD_FAILED.to_string());
+                notes.insert(pkg.id().to_string(), load_failure_note(&err).to_string());
             }
         }
     }
@@ -3818,6 +4020,107 @@ fn bytes_to_mib(bytes: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn manifest_with_permissions(permissions: &str) -> WidgetManifest {
+        WidgetManifest::from_toml_str(&format!(
+            r#"
+[widget]
+id = "com.example.dispatch"
+name = "Dispatch"
+version = "1.0.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2"]
+default_size = "small_2x2"
+
+[permissions]
+{permissions}
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 1000
+"#
+        ))
+        .expect("valid manifest")
+    }
+
+    fn open(uri: &str) -> HostActionRequest {
+        HostActionRequest::OpenUri(uri.to_string())
+    }
+
+    #[test]
+    fn dispatch_rejects_host_actions_the_caller_did_not_declare() {
+        // 舊版行為：只宣告 open_uri 就能鎖定電腦、控制媒體、切換音訊裝置、經報告寫剪貼簿
+        let legacy = manifest_with_permissions("open_uri = true");
+        for uri in [
+            "deskkit-action://power/lock",
+            "deskkit-action://media/play-pause",
+            "deskkit-action://audio/set-default?{device}",
+            "deskkit-action://devices/copy-report",
+            "deskkit-action://calendar/connect?google",
+            "deskkit-action://ai/login?claude",
+            "deskkit-action://notes/save\nsecret",
+            "deskkit-action://unknown/verb",
+        ] {
+            assert!(
+                authorize_host_request(&legacy, &open(uri)).is_err(),
+                "{uri} must be rejected"
+            );
+        }
+        assert!(authorize_host_request(&legacy, &open("https://example.com")).is_ok());
+        assert!(
+            authorize_host_request(&legacy, &HostActionRequest::ClipboardWrite("x".into()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn dispatch_allows_only_declared_host_action_categories() {
+        let media = manifest_with_permissions(r#"host_actions = ["media.control"]"#);
+        assert!(authorize_host_request(&media, &open("deskkit-action://media/next")).is_ok());
+        assert!(authorize_host_request(&media, &open("deskkit-action://power/lock")).is_err());
+        // 未宣告 open_uri：外部連結被拒
+        assert!(authorize_host_request(&media, &open("https://example.com")).is_err());
+
+        let report = manifest_with_permissions(
+            "host_actions = [\"devices.copy_report\"]\nclipboard_write = true",
+        );
+        assert!(
+            authorize_host_request(&report, &open("deskkit-action://devices/copy-report")).is_ok()
+        );
+    }
+
+    #[test]
+    fn load_failure_notes_explain_untrusted_and_incompatible_packages() {
+        let untrusted = anyhow::Error::new(RuntimeError::UntrustedArtifact("x".into()))
+            .context("無法載入獨立小工具套件");
+        assert_eq!(load_failure_note(&untrusted), NOTE_UNTRUSTED);
+        let incompatible = manifest_with_permissions("")
+            .check_compatibility_with(&semver_version(0, 1, 0), &semver_version(0, 3, 0))
+            .map_err(anyhow::Error::new)
+            .expect_err("wit 0.2 vs 0.3");
+        assert_eq!(load_failure_note(&incompatible), NOTE_INCOMPATIBLE);
+        assert_eq!(
+            load_failure_note(&anyhow::anyhow!("other")),
+            NOTE_LOAD_FAILED
+        );
+    }
+
+    fn semver_version(major: u64, minor: u64, patch: u64) -> deskkit_common::semver::Version {
+        deskkit_common::semver::Version::new(major, minor, patch)
+    }
+
+    #[test]
+    fn parses_trust_store_flag() {
+        let args: Vec<String> = ["deskkit-app.exe", "--trust-store", "C:\\t\\trust.sha256"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let opts = CliOptions::parse(&args);
+        assert_eq!(
+            local_trust_path(&opts),
+            PathBuf::from("C:\\t\\trust.sha256")
+        );
+    }
 
     #[test]
     fn parses_debug_and_packages_dir_flags() {

@@ -1,6 +1,7 @@
 # DeskKit 小工具開發指南
 
-DeskKit 的每個小工具都是一個獨立套件：一個資料夾，裡面有 `manifest.toml` 和 `widget.cwasm`。
+DeskKit 的每個小工具都是一個獨立套件：一個資料夾，裡面有 `manifest.toml` 和 `widget.wasm`
+（安裝時在使用者的電腦上預編譯成 `widget.cwasm`）。
 官方內建的小工具與你寫的小工具走完全相同的管線（同一份 `wit/widget.wit`、同一個沙盒、同一套權限），
 主程式本身不包含任何小工具的程式碼。
 
@@ -34,8 +35,11 @@ wgt build C:\work\hello-widget --install
 
 - `wgt new` 產生 `Cargo.toml`（自成工作區、指向 `--sdk` 目錄內的 SDK）、`manifest.toml`、`src/lib.rs`。
   省略 `--sdk` 時依序使用環境變數 `DESKKIT_SDK_DIR`、目前目錄與 `wgt.exe` 的上層目錄。
-- `wgt build` 會編譯成 WASM Component、預編譯，輸出 `dist\<widget-id>\{manifest.toml, widget.cwasm}`；
-  加上 `--install` 會複製到 `%LOCALAPPDATA%\DeskKit\packages\<widget-id>`。
+- `wgt build` 會編譯成 WASM Component、在本機預編譯，輸出 `dist\<widget-id>\{manifest.toml, widget.wasm, widget.cwasm}`，
+  並把這份 `widget.cwasm` 的雜湊記入本機信任紀錄（所以 `--packages-dir dist` 可以直接載入）；
+  加上 `--install` 會從 `widget.wasm` 編譯後安裝到 `%LOCALAPPDATA%\DeskKit\packages\<widget-id>`。
+- 用到宿主動作（媒體控制、鎖定電腦、由宿主同步資料等 `deskkit-action://…`）時，要在 `[permissions] host_actions`
+  宣告對應的類別；`open_uri = true` 只代表開啟外部連結。可用的類別見 [SDK 使用說明第 6 節](./SDK_GUIDE.md#6-宿主功能)。
 - 安裝後開啟 DeskKit 管理中心，在側邊欄點選該小工具，打開「顯示在桌面」。DeskKit 執行中也可以在「套件與診斷」按
   「選擇資料夾…」選擇 `dist\<widget-id>` 資料夾，會先顯示權限同意視窗，同意後立即啟用並出現在桌面。
 
@@ -96,16 +100,17 @@ deskkit-app --packages-dir C:\work\hello-widget\dist --audit-layout C:\work\png
 ## 5. 分享、升級與移除
 
 - 分享：把 `dist\<widget-id>` 整個資料夾（可以壓成 zip）交給對方，對方以 `wgt install <資料夾>` 或管理中心「套件與診斷」的
-  「選擇資料夾…」載入。
-- `widget.cwasm` 是針對特定 DeskKit 版本預編譯的產物；對方的 DeskKit 版本不同而載入失敗時，請以對應版本的 `wgt` 重新 `build`。
+  「選擇資料夾…」安裝。安裝時會從 `widget.wasm` 在對方的電腦重新預編譯；資料夾裡的 `widget.cwasm` 不會被使用，
+  直接把資料夾指給 `--packages-dir` 也不會載入（「未經本機編譯」）。只有 `widget.cwasm` 沒有 `widget.wasm` 的套件無法安裝。
+- `manifest.toml` 的 `min_host_version` 比對方的 DeskKit 新、或 `wit_version` 與對方不相容時，安裝與載入都會被拒絕並說明原因。
   建議同時提供原始碼，讓對方可以自己建置。
 - 升級：提高 `manifest.toml` 的 `version` 後重新 `wgt build --install`（要裝回較舊的版本需加 `--force`）。
 - 移除：管理中心 → 該小工具的設定頁 →「移除小工具…」，或 `wgt uninstall <widget-id>`。
   內建小工具也能移除（實際上是隱藏），可用「套件與診斷」頁的「還原內建小工具」找回。
 - 小工具的設定存在 `%LOCALAPPDATA%\DeskKit\configs\<widget-id>.toml`，移除套件不會刪除它。
 
-> **給使用者的提醒也請轉達**：`widget.cwasm` 是預先編譯好的機器碼，目前載入時沒有簽章驗證，
-> 被竄改的檔案可以繞過沙盒。只安裝來源可信的套件。
+> **給使用者的提醒也請轉達**：DeskKit 只執行在使用者自己電腦上由 `widget.wasm` 編譯的 `.cwasm`（以及隨主程式發行的官方套件），
+> 但套件仍沒有數位簽章：名稱、作者與 `widget-id` 都是自行填寫的。安裝前請看清楚同意視窗列出的權限，只安裝來源可信的套件。
 
 ---
 

@@ -23,7 +23,11 @@ pub use deskkit_common::{
     ThermalZone,
 };
 
-/// 呼叫宿主安全開啟受授權之 URI 或內部系統動作（需於 `manifest.toml` 宣告 `open_uri = true`）。
+/// 呼叫宿主開啟外部 `https://` 連結，或請宿主執行 `deskkit-action://<動作>` 宿主動作。
+///
+/// - 外部連結需於 `manifest.toml` 宣告 `open_uri = true`；
+/// - 每一類宿主動作需於 `[permissions] host_actions = [...]` 宣告對應權限（例如 `"media.control"`），
+///   `open_uri` 不再隱含任何宿主動作。可用的權限名稱見 `deskkit_common::host_actions::KNOWN_HOST_ACTION_PERMISSIONS`。
 ///
 /// # Errors
 /// 未獲授權或宿主拒絕時回傳錯誤訊息。

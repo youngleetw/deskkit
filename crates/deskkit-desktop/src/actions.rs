@@ -7,9 +7,8 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
-use std::fmt::Write as _;
 
-use deskkit_common::{FilesystemPermission, WidgetManifest};
+use deskkit_common::WidgetManifest;
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject};
 use windows::Win32::System::DataExchange::{
@@ -23,12 +22,12 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING,
-    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MSG, MessageBoxW, RegisterClassExW, SM_CXSCREEN,
-    SM_CYSCREEN, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
-    TranslateMessage, WM_CLOSE, WM_COMMAND, WM_NCCREATE, WM_SETFONT, WNDCLASSEXW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_POPUPWINDOW, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IDYES, MB_DEFBUTTON2, MB_ICONERROR,
+    MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MSG, MessageBoxW,
+    RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CLOSE, WM_COMMAND, WM_NCCREATE, WM_SETFONT,
+    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_POPUPWINDOW,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -372,7 +371,7 @@ pub fn pick_package_folder_dialog() -> Option<std::path::PathBuf> {
             let _ = dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
         }
         let _ = dialog.SetTitle(w!(
-            "選擇 DeskKit 小工具套件目錄（含 manifest.toml 與 widget.cwasm）"
+            "選擇 DeskKit 小工具套件目錄（含 manifest.toml 與 widget.wasm）"
         ));
         dialog.Show(None).ok()?;
         let item = dialog.GetResult().ok()?;
@@ -383,69 +382,23 @@ pub fn pick_package_folder_dialog() -> Option<std::path::PathBuf> {
     }
 }
 
-/// 產生第三方小工具安裝權限確認摘要文字（純函式，供安裝對話框與 `wgt install` 共用）。
-#[must_use]
-pub fn format_permission_consent_text(manifest: &WidgetManifest) -> String {
-    let mut out = String::with_capacity(512);
-    let author = if manifest.widget.author.trim().is_empty() {
-        "未署名開發者"
-    } else {
-        manifest.widget.author.trim()
-    };
-    let _ = writeln!(
-        out,
-        "即將安裝／升級小工具套件：{} (v{})",
-        manifest.widget.name, manifest.widget.version
-    );
-    let _ = writeln!(out, "套件 ID：{}", manifest.widget.id);
-    let _ = writeln!(out, "開發者：{author}");
-    let _ = writeln!(out, "\n此套件要求以下沙盒權限：");
+/// 產生小工具安裝權限確認摘要文字（實作位於 `deskkit-common`，供管理中心與 `wgt install` 共用）。
+pub use deskkit_common::format_permission_consent_text;
 
-    if manifest.permissions.telemetry.is_empty() {
-        let _ = writeln!(out, "• 系統遙測：無");
-    } else {
-        let _ = writeln!(
-            out,
-            "• 系統遙測：{}",
-            manifest.permissions.telemetry.join(", ")
+/// 顯示錯誤訊息對話框（非常駐、用完即關；用於安裝失敗等需要使用者知道原因的情況）。
+pub fn show_error_dialog(title: &str, message: &str) {
+    let body_w = HSTRING::from(message);
+    let title_w = HSTRING::from(title);
+    // SAFETY: 呼叫標準 Win32 `MessageBoxW`，傳入的 `HSTRING` 為以 NUL 結尾的有效 UTF-16 字串，
+    // 且存活至呼叫返回；不指定擁有者視窗。
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(body_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND,
         );
     }
-
-    if manifest.permissions.network_http.is_empty() {
-        let _ = writeln!(out, "• 網路連線：完全離線（無白名單網域）");
-    } else {
-        let _ = writeln!(
-            out,
-            "• 網路白名單：{}",
-            manifest.permissions.network_http.join(", ")
-        );
-    }
-
-    let fs_label = match manifest.permissions.filesystem {
-        FilesystemPermission::None => "禁止本機檔案存取",
-        FilesystemPermission::IsolatedData => "僅限該小工具專屬隔離資料目錄（含容量配額）",
-    };
-    let _ = writeln!(out, "• 檔案系統：{fs_label}");
-    let _ = writeln!(
-        out,
-        "• 剪貼簿寫入：{}",
-        if manifest.permissions.clipboard_write {
-            "允許"
-        } else {
-            "禁止"
-        }
-    );
-    let _ = writeln!(
-        out,
-        "• 開啟連結／系統動作：{}",
-        if manifest.permissions.open_uri {
-            "允許（經宿主安全檢查）"
-        } else {
-            "禁止"
-        }
-    );
-    let _ = write!(out, "\n確認信任此來源並授予上述權限？");
-    out
 }
 
 /// 彈出第三方小工具「權限安裝確認對話框」（對應 `P1-04`、`SC-28`）；預設焦點為「否」，僅使用者明確點選「是」才回傳 `true`。

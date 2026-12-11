@@ -12,6 +12,94 @@ use thiserror::Error;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod package;
 
+/// 宿主動作（`deskkit-action://`）權限註冊表與授權檢查。
+pub mod host_actions;
+
+/// 安裝同意視窗的權限白話說明（純文字，供管理中心與 `wgt install` 共用）。
+pub mod consent;
+
+/// 預編譯 `.cwasm` 的信任紀錄（僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod trust;
+
+/// Manifest 的版本欄位使用的 `semver` crate（重新匯出，讓下游不必另外相依）。
+pub use semver;
+
+pub use consent::format_permission_consent_text;
+pub use host_actions::{
+    HOST_ACTION_SCHEME, HostActionDenied, HostActionPermission, KNOWN_HOST_ACTION_PERMISSIONS,
+};
+
+/// 宿主（`DeskKit` 主程式）版本，與工作區 `[workspace.package] version` 一致；
+/// 用於比對 Manifest 的 `min_host_version`。
+pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// `wit/widget.wit`（唯一真相來源）的原始內容；宿主支援的 WIT 介面版本由其 `package` 宣告解析而來。
+const WIDGET_WIT_SOURCE: &str = include_str!("../../../wit/widget.wit");
+
+/// 尚未加入 `widget.wit_version` 欄位前的套件一律視為針對此 WIT 版本建置（該欄位引入時唯一存在過的版本）。
+pub const LEGACY_WIT_VERSION: Version = Version::new(0, 2, 0);
+
+/// 宿主的語意化版本。
+#[must_use]
+pub fn host_version() -> Version {
+    Version::parse(HOST_VERSION).unwrap_or_else(|_| Version::new(0, 0, 0))
+}
+
+/// 宿主實作的 WIT 介面版本（解析 `wit/widget.wit` 的 `package deskkit:widget@X.Y.Z;`）。
+#[must_use]
+pub fn host_wit_version() -> Version {
+    parse_wit_package_version(WIDGET_WIT_SOURCE).unwrap_or(LEGACY_WIT_VERSION)
+}
+
+fn parse_wit_package_version(source: &str) -> Option<Version> {
+    source.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("package ")?;
+        let (_, version) = rest.trim_end_matches(';').trim().split_once('@')?;
+        Version::parse(version.trim()).ok()
+    })
+}
+
+/// 小工具宣告的 WIT 介面版本是否能由宿主的 WIT 版本載入。
+///
+/// 規則（SemVer）：主版號必須相同；`0.x` 期間次版號也必須相同（`0.x` 的次版號變更視為破壞性變更）；
+/// 小工具要求的版本不得高於宿主。
+#[must_use]
+pub fn is_wit_version_compatible(widget_wit: &Version, host_wit: &Version) -> bool {
+    widget_wit.major == host_wit.major
+        && (host_wit.major > 0 || widget_wit.minor == host_wit.minor)
+        && widget_wit <= host_wit
+}
+
+/// 套件與宿主版本不相容的原因。
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CompatibilityError {
+    /// 套件需要較新的宿主
+    #[error(
+        "widget '{id}' requires DeskKit {required} or newer, but this host is {host}; update DeskKit first"
+    )]
+    HostTooOld {
+        /// 套件 ID
+        id: String,
+        /// 套件要求的最低宿主版本
+        required: Version,
+        /// 目前宿主版本
+        host: Version,
+    },
+    /// 套件建置所用的 WIT 介面版本與宿主不相容
+    #[error(
+        "widget '{id}' was built against WIT interface {widget_wit}, which this host (WIT {host_wit}) cannot load; rebuild the widget with a matching DeskKit SDK"
+    )]
+    WitIncompatible {
+        /// 套件 ID
+        id: String,
+        /// 套件宣告的 WIT 版本
+        widget_wit: Version,
+        /// 宿主的 WIT 版本
+        host_wit: Version,
+    },
+}
+
 /// macOS 風格單一基礎網格單元尺寸（DIP，唯一真相來源）。
 ///
 /// 對應標準尺寸：
@@ -1427,8 +1515,12 @@ pub struct ManifestWidgetSection {
     pub name: String,
     /// 語意化版本號 (`SemVer`)
     pub version: Version,
-    /// 最低支援宿主版本 (`SemVer`)
+    /// 最低支援宿主版本 (`SemVer`)；高於目前宿主版本時拒絕安裝與載入
     pub min_host_version: Version,
+    /// 建置時使用的 WIT 介面版本（`wit/widget.wit` 的 `package deskkit:widget@X.Y.Z`）；
+    /// 省略時視為 [`LEGACY_WIT_VERSION`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wit_version: Option<Version>,
     /// 支援的尺寸清單
     pub sizes: Vec<WidgetSize>,
     /// 預設尺寸
@@ -1459,9 +1551,13 @@ pub struct ManifestPermissionsSection {
     /// 是否允許寫入系統剪貼簿
     #[serde(default)]
     pub clipboard_write: bool,
-    /// 是否允許呼叫宿主開啟外部 URI / 本機路徑
+    /// 是否允許請宿主開啟外部 `https://` 連結（不含任何 `deskkit-action://` 宿主動作）
     #[serde(default)]
     pub open_uri: bool,
+    /// 允許請宿主執行的 `deskkit-action://` 宿主動作類別
+    /// （必須存在於 [`host_actions::KNOWN_HOST_ACTION_PERMISSIONS`]）
+    #[serde(default)]
+    pub host_actions: Vec<String>,
 }
 
 /// `manifest.toml` `[refresh]` 區段。
@@ -1545,6 +1641,13 @@ impl WidgetManifest {
                 )));
             }
         }
+        for name in &self.permissions.host_actions {
+            if !host_actions::is_known_host_action_permission(name) {
+                return Err(ManifestError::Validation(format!(
+                    "unknown host_actions permission: '{name}'"
+                )));
+            }
+        }
         for domain in &self.permissions.network_http {
             let trimmed = domain.trim();
             if trimmed.is_empty() || trimmed.contains("://") || trimmed.contains('/') {
@@ -1573,6 +1676,52 @@ impl WidgetManifest {
             }
         }
         Ok(())
+    }
+
+    /// 小工具宣告的 WIT 介面版本（省略時為 [`LEGACY_WIT_VERSION`]）。
+    #[must_use]
+    pub fn effective_wit_version(&self) -> Version {
+        self.widget
+            .wit_version
+            .clone()
+            .unwrap_or(LEGACY_WIT_VERSION)
+    }
+
+    /// 以指定的宿主版本與 WIT 版本檢查此套件能否安裝與載入。
+    ///
+    /// # Errors
+    /// `min_host_version` 高於宿主版本，或 WIT 介面版本不相容時回傳 [`CompatibilityError`]。
+    pub fn check_compatibility_with(
+        &self,
+        host: &Version,
+        host_wit: &Version,
+    ) -> Result<(), CompatibilityError> {
+        // 只比較 major.minor.patch：宿主的預發行版（如 0.2.0-rc.1）可以載入要求 0.2.0 的套件
+        let host_core = Version::new(host.major, host.minor, host.patch);
+        if self.widget.min_host_version > host_core {
+            return Err(CompatibilityError::HostTooOld {
+                id: self.widget.id.clone(),
+                required: self.widget.min_host_version.clone(),
+                host: host.clone(),
+            });
+        }
+        let widget_wit = self.effective_wit_version();
+        if !is_wit_version_compatible(&widget_wit, host_wit) {
+            return Err(CompatibilityError::WitIncompatible {
+                id: self.widget.id.clone(),
+                widget_wit,
+                host_wit: host_wit.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// 以目前宿主（[`HOST_VERSION`] 與 [`host_wit_version`]）檢查此套件能否安裝與載入。
+    ///
+    /// # Errors
+    /// 見 [`Self::check_compatibility_with`]。
+    pub fn check_host_compatibility(&self) -> Result<(), CompatibilityError> {
+        self.check_compatibility_with(&host_version(), &host_wit_version())
     }
 
     /// 檢查此小工具是否宣告了指定的遙測權限。
@@ -1889,5 +2038,94 @@ preferred_interval_ms = 1000
         assert_eq!(flat[0].parent, None);
         assert_eq!(flat[1].parent, Some(0));
         assert_eq!(flat[2].parent, Some(0));
+    }
+
+    fn versioned_manifest(min_host: &str, wit: Option<&str>) -> WidgetManifest {
+        let wit_line = wit
+            .map(|w| format!("wit_version = \"{w}\"\n"))
+            .unwrap_or_default();
+        WidgetManifest::from_toml_str(&format!(
+            r#"
+[widget]
+id = "com.example.versioned"
+name = "Versioned"
+version = "1.0.0"
+min_host_version = "{min_host}"
+{wit_line}sizes = ["small_2x2"]
+default_size = "small_2x2"
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 1000
+"#
+        ))
+        .expect("valid manifest")
+    }
+
+    #[test]
+    fn host_wit_version_comes_from_widget_wit() {
+        assert_eq!(
+            parse_wit_package_version("// c\npackage deskkit:widget@0.2.0;\n"),
+            Some(Version::new(0, 2, 0))
+        );
+        assert_eq!(parse_wit_package_version("interface x {}"), None);
+        // 宿主的 WIT 版本必須由 wit/widget.wit 解析得到，不能是預設值的巧合
+        assert!(parse_wit_package_version(WIDGET_WIT_SOURCE).is_some());
+        assert!(Version::parse(HOST_VERSION).is_ok());
+    }
+
+    #[test]
+    fn rejects_packages_requiring_newer_host() {
+        let host = Version::new(0, 1, 0);
+        let wit = Version::new(0, 2, 0);
+        assert!(
+            versioned_manifest("0.1.0", None)
+                .check_compatibility_with(&host, &wit)
+                .is_ok()
+        );
+        let err = versioned_manifest("0.3.0", None)
+            .check_compatibility_with(&host, &wit)
+            .expect_err("host too old");
+        assert!(matches!(err, CompatibilityError::HostTooOld { .. }));
+        assert!(err.to_string().contains("requires DeskKit 0.3.0"));
+        // 宿主的預發行版可以載入要求同一正式版號的套件
+        let rc = Version::parse("0.3.0-rc.1").expect("semver");
+        assert!(
+            versioned_manifest("0.3.0", None)
+                .check_compatibility_with(&rc, &wit)
+                .is_ok()
+        );
+        // 實際宿主版本：要求 99.0.0 的套件一律拒絕
+        assert!(
+            versioned_manifest("99.0.0", None)
+                .check_host_compatibility()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_incompatible_wit_versions() {
+        let host = Version::new(0, 2, 0);
+        let host_wit = Version::new(0, 2, 1);
+        let ok = |wit: Option<&str>| {
+            versioned_manifest("0.1.0", wit)
+                .check_compatibility_with(&host, &host_wit)
+                .is_ok()
+        };
+        assert!(ok(None)); // 省略欄位 = 0.2.0
+        assert!(ok(Some("0.2.0")));
+        assert!(ok(Some("0.2.1")));
+        assert!(!ok(Some("0.2.2"))); // 比宿主新
+        assert!(!ok(Some("0.1.0"))); // 0.x 次版號不同 = 破壞性變更
+        assert!(!ok(Some("0.3.0")));
+        assert!(!ok(Some("1.0.0")));
+        assert!(is_wit_version_compatible(
+            &Version::new(1, 0, 0),
+            &Version::new(1, 4, 0)
+        ));
+        assert!(!is_wit_version_compatible(
+            &Version::new(1, 5, 0),
+            &Version::new(1, 4, 0)
+        ));
     }
 }

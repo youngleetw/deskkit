@@ -1,11 +1,15 @@
 //! 獨立小工具套件註冊表、原子化安裝/升級/移除與每小工具獨立設定檔儲存。
 //!
-//! 每個小工具皆為自包含獨立套件目錄：
+//! 散佈格式（交給別人安裝的資料夾）：
 //! ```text
 //! <widget-id>/
 //!   manifest.toml   # 套件中繼資料、SemVer 版本、權限宣告、[[config]] 與 [[actions]]
-//!   widget.cwasm    # 預編譯 AOT WASM Component（零 JIT 毫秒啟動）
+//!   widget.wasm     # 可攜式 WASM Component 位元碼（安裝時在本機預編譯）
 //! ```
+//!
+//! 已安裝格式（`%LOCALAPPDATA%\DeskKit\packages\<widget-id>\`）另含本機預編譯的 `widget.cwasm`。
+//! `.cwasm` 是原生機器碼，安裝流程**絕不複製**來源資料夾內的 `.cwasm`，而是從 `widget.wasm`
+//! 在本機重新編譯並把雜湊寫入本機信任紀錄（見 [`crate::trust`]）；宿主載入前比對雜湊。
 //!
 //! 每個小工具的個人化設定也完全獨立儲存於：
 //! `%LOCALAPPDATA%\DeskKit\configs\<widget-id>.toml`（原子 `.tmp` 寫入）。
@@ -22,13 +26,14 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{ManifestError, WidgetManifest};
+use crate::trust::{record_local_trust, sha256_hex};
+use crate::{CompatibilityError, ManifestError, WidgetManifest};
 
 /// 套件內標準 Manifest 檔名。
 pub const PACKAGE_MANIFEST_FILE: &str = "manifest.toml";
 /// 套件內標準預編譯 WASM AOT 產物檔名。
 pub const PACKAGE_CWASM_FILE: &str = "widget.cwasm";
-/// 套件內選配的可攜式 WASM Component 原始檔名。
+/// 套件內可攜式 WASM Component 位元碼檔名（散佈與安裝時的必要檔案）。
 pub const PACKAGE_WASM_FILE: &str = "widget.wasm";
 
 /// 套件安裝來源分類。
@@ -79,6 +84,42 @@ impl InstalledWidgetPackage {
     }
 }
 
+/// 待安裝的散佈格式套件（`manifest.toml` + `widget.wasm`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WidgetPackageSource {
+    /// 解析並通過驗證的 Manifest
+    pub manifest: WidgetManifest,
+    /// 來源目錄
+    pub package_dir: PathBuf,
+    /// `widget.wasm` 完整路徑
+    pub wasm_path: PathBuf,
+}
+
+impl WidgetPackageSource {
+    /// 套件唯一 ID。
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.manifest.widget.id
+    }
+
+    /// 套件版本。
+    #[must_use]
+    pub const fn version(&self) -> &Version {
+        &self.manifest.widget.version
+    }
+}
+
+/// 探索時因與宿主不相容而略過的套件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedPackage {
+    /// 套件目錄
+    pub package_dir: PathBuf,
+    /// 套件 ID
+    pub widget_id: String,
+    /// 給使用者看的原因
+    pub reason: String,
+}
+
 /// 套件安裝/升級結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallOutcome {
@@ -90,6 +131,8 @@ pub struct InstallOutcome {
     pub previous_version: Option<Version>,
     /// 最終安裝目錄
     pub installed_dir: PathBuf,
+    /// 本機預編譯出的 `widget.cwasm` 之 SHA-256（已寫入本機信任紀錄）
+    pub cwasm_sha256: String,
 }
 
 /// 套件管理與設定檔存取錯誤。
@@ -104,6 +147,12 @@ pub enum PackageError {
     /// 套件缺少必要檔案
     #[error("widget package is incomplete: {0}")]
     Incomplete(String),
+    /// 套件要求的宿主或 WIT 介面版本與目前宿主不相容
+    #[error("widget package is incompatible with this DeskKit: {0}")]
+    Incompatible(#[from] CompatibilityError),
+    /// 在本機把 `widget.wasm` 預編譯為 `widget.cwasm` 失敗
+    #[error("failed to precompile widget.wasm on this machine: {0}")]
+    Precompile(String),
     /// 嘗試以較舊版本覆蓋已安裝版本（未指定強制降級）
     #[error(
         "version downgrade rejected for '{id}': installed v{installed}, candidate v{candidate}"
@@ -122,17 +171,22 @@ pub enum PackageError {
 #[derive(Debug, Clone, Default)]
 pub struct PackageRegistry {
     packages: BTreeMap<String, InstalledWidgetPackage>,
+    rejected: Vec<RejectedPackage>,
 }
 
 impl PackageRegistry {
-    /// 從多個搜尋目錄掃描全部合法小工具套件。
+    /// 從多個搜尋目錄掃描全部合法且與目前宿主相容的小工具套件。
     ///
     /// 若同一 `widget.id` 同時存在於多個目錄：
     /// 1. 較高 `SemVer` 版本優先（實現免更新主程式獨立升級）
     /// 2. 版本相同時，[`PackageSource::UserInstalled`] 優先於 [`PackageSource::Bundled`]
+    ///
+    /// `min_host_version` 或 WIT 介面版本與目前宿主不相容的套件不參與挑選，改記錄於
+    /// [`Self::rejected`]（因此較舊但相容的內建版本仍可使用）。
     #[must_use]
     pub fn discover(search_dirs: &[(PathBuf, PackageSource)]) -> Self {
         let mut packages: BTreeMap<String, InstalledWidgetPackage> = BTreeMap::new();
+        let mut rejected: Vec<RejectedPackage> = Vec::new();
 
         for (root, source) in search_dirs {
             let Ok(entries) = fs::read_dir(root) else {
@@ -146,6 +200,14 @@ impl PackageRegistry {
                 let Ok(pkg) = load_package_dir(&path, *source) else {
                     continue;
                 };
+                if let Err(err) = pkg.manifest.check_host_compatibility() {
+                    rejected.push(RejectedPackage {
+                        package_dir: path,
+                        widget_id: pkg.manifest.widget.id.clone(),
+                        reason: err.to_string(),
+                    });
+                    continue;
+                }
                 let id = pkg.manifest.widget.id.clone();
                 let should_replace = match packages.get(&id) {
                     None => true,
@@ -162,7 +224,13 @@ impl PackageRegistry {
             }
         }
 
-        Self { packages }
+        Self { packages, rejected }
+    }
+
+    /// 探索時因與目前宿主不相容而略過的套件（供記錄與顯示原因）。
+    #[must_use]
+    pub fn rejected(&self) -> &[RejectedPackage] {
+        &self.rejected
     }
 
     /// 探索套件，並略過使用者已移除的**內建**套件（`removed_bundled`）。
@@ -218,7 +286,9 @@ impl PackageRegistry {
     }
 }
 
-/// 載入並驗證單一小工具套件目錄（檢查 `manifest.toml` 與 `widget.cwasm`）。
+/// 載入並驗證單一**已安裝**小工具套件目錄（檢查 `manifest.toml` 與 `widget.cwasm`）。
+///
+/// 只讀取中繼資料；`.cwasm` 是否可信由宿主在反序列化前以信任紀錄比對（見 [`crate::trust`]）。
 ///
 /// # Errors
 /// 缺少必要檔案或 Manifest 驗證失敗時回傳 [`PackageError`]。
@@ -252,20 +322,66 @@ pub fn load_package_dir(
     })
 }
 
-/// 原子化安裝或獨立升級小工具套件至使用者套件目錄（`user_packages_root/<widget-id>/`）。
+/// 載入並驗證待安裝的散佈格式套件（`manifest.toml` + `widget.wasm`），並檢查與目前宿主的相容性。
 ///
-/// - 先完整驗證來源套件之 `manifest.toml` 與 `widget.cwasm`
-/// - 若目標已存在較新版本且 `force_downgrade == false`，拒絕降級
-/// - 先複製到 `.staging` 暫存目錄，再原子替換（失敗時自動回復舊版 `.bak`）
+/// 來源資料夾即使附帶 `widget.cwasm` 也一律忽略：安裝時只信任本機從 `widget.wasm` 編譯出的機器碼。
 ///
 /// # Errors
-/// 來源套件不完整、Manifest 無效、版本降級被拒或 I/O 失敗時回傳 [`PackageError`]。
+/// 缺少 `manifest.toml` 或 `widget.wasm`、Manifest 無效或版本不相容時回傳 [`PackageError`]。
+pub fn load_package_source_dir(dir: &Path) -> Result<WidgetPackageSource, PackageError> {
+    let manifest_path = dir.join(PACKAGE_MANIFEST_FILE);
+    if !manifest_path.is_file() {
+        return Err(PackageError::Incomplete(format!(
+            "missing {} in {}",
+            PACKAGE_MANIFEST_FILE,
+            dir.display()
+        )));
+    }
+    let wasm_path = dir.join(PACKAGE_WASM_FILE);
+    if !wasm_path.is_file() {
+        let hint = if dir.join(PACKAGE_CWASM_FILE).is_file() {
+            "; the folder only has a precompiled widget.cwasm, which is native code and is never accepted from another machine — ask the author for the widget.wasm package (wgt build / wgt pack-pkg output)"
+        } else {
+            ""
+        };
+        return Err(PackageError::Incomplete(format!(
+            "missing {} in {}{hint}",
+            PACKAGE_WASM_FILE,
+            dir.display()
+        )));
+    }
+    let raw = fs::read_to_string(&manifest_path)?;
+    let manifest = WidgetManifest::from_toml_str(&raw)?;
+    manifest.check_host_compatibility()?;
+    Ok(WidgetPackageSource {
+        manifest,
+        package_dir: dir.to_path_buf(),
+        wasm_path,
+    })
+}
+
+/// 本機預編譯函式：輸入 `widget.wasm` 位元組，輸出 `.cwasm` 位元組。
+pub type PrecompileFn<'a> = &'a dyn Fn(&[u8]) -> Result<Vec<u8>, String>;
+
+/// 原子化安裝或獨立升級小工具套件至使用者套件目錄（`user_packages_root/<widget-id>/`）。
+///
+/// - 先驗證來源套件之 `manifest.toml`、`widget.wasm` 與宿主版本相容性
+/// - 若目標已存在較新版本且 `force_downgrade == false`，拒絕降級
+/// - 以 `precompile`（本機 wasmtime 編譯器）把 `widget.wasm` 編譯為 `widget.cwasm`；
+///   **來源資料夾的 `.cwasm` 絕不複製**
+/// - 把 `.cwasm` 的 SHA-256 寫入本機信任紀錄 `trust_store`
+/// - 先寫入 `.staging` 暫存目錄，再原子替換（失敗時自動回復舊版 `.bak`）
+///
+/// # Errors
+/// 來源套件不完整、Manifest 無效或不相容、版本降級被拒、預編譯失敗或 I/O 失敗時回傳 [`PackageError`]。
 pub fn install_or_upgrade_package(
     source_dir: &Path,
     user_packages_root: &Path,
+    trust_store: &Path,
     force_downgrade: bool,
+    precompile: PrecompileFn<'_>,
 ) -> Result<InstallOutcome, PackageError> {
-    let candidate = load_package_dir(source_dir, PackageSource::UserInstalled)?;
+    let candidate = load_package_source_dir(source_dir)?;
     let widget_id = candidate.manifest.widget.id.clone();
     let new_version = candidate.manifest.widget.version.clone();
 
@@ -296,22 +412,29 @@ pub fn install_or_upgrade_package(
     }
     fs::create_dir_all(&staging_dir)?;
 
-    // 複製必要檔案與選配 widget.wasm
-    fs::copy(
-        source_dir.join(PACKAGE_MANIFEST_FILE),
-        staging_dir.join(PACKAGE_MANIFEST_FILE),
-    )?;
-    fs::copy(
-        source_dir.join(PACKAGE_CWASM_FILE),
-        staging_dir.join(PACKAGE_CWASM_FILE),
-    )?;
-    let optional_wasm = source_dir.join(PACKAGE_WASM_FILE);
-    if optional_wasm.is_file() {
-        let _ = fs::copy(optional_wasm, staging_dir.join(PACKAGE_WASM_FILE));
-    }
+    // 在本機從 widget.wasm 編譯出 widget.cwasm（來源資料夾的 .cwasm 一律不使用）
+    let wasm_bytes = fs::read(&candidate.wasm_path)?;
+    let cwasm_bytes = match precompile(&wasm_bytes) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(PackageError::Precompile(err));
+        }
+    };
+    let cwasm_sha256 = sha256_hex(&cwasm_bytes);
 
-    // 確保暫存區可完整通過驗證
-    let _ = load_package_dir(&staging_dir, PackageSource::UserInstalled)?;
+    let staged = stage_compiled_package(
+        &candidate,
+        &staging_dir,
+        &wasm_bytes,
+        &cwasm_bytes,
+        trust_store,
+        &cwasm_sha256,
+    );
+    if let Err(err) = staged {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
 
     if backup_dir.exists() {
         let _ = fs::remove_dir_all(&backup_dir);
@@ -339,7 +462,35 @@ pub fn install_or_upgrade_package(
         new_version,
         previous_version,
         installed_dir: dest_dir,
+        cwasm_sha256,
     })
+}
+
+/// 把驗證過的來源與本機編譯產物寫入暫存目錄，並記錄本機信任雜湊。
+fn stage_compiled_package(
+    candidate: &WidgetPackageSource,
+    staging_dir: &Path,
+    wasm_bytes: &[u8],
+    cwasm_bytes: &[u8],
+    trust_store: &Path,
+    cwasm_sha256: &str,
+) -> Result<(), PackageError> {
+    fs::copy(
+        candidate.package_dir.join(PACKAGE_MANIFEST_FILE),
+        staging_dir.join(PACKAGE_MANIFEST_FILE),
+    )?;
+    fs::write(staging_dir.join(PACKAGE_WASM_FILE), wasm_bytes)?;
+    fs::write(staging_dir.join(PACKAGE_CWASM_FILE), cwasm_bytes)?;
+    // 確保暫存區可完整通過驗證（且複製的 Manifest 與驗證時相同）
+    let staged = load_package_dir(staging_dir, PackageSource::UserInstalled)?;
+    if staged.manifest != candidate.manifest {
+        return Err(PackageError::Incomplete(
+            "manifest.toml changed while installing".to_string(),
+        ));
+    }
+    // 記錄本機編譯產物的雜湊（先於替換：替換失敗時多一筆無害的信任項目）
+    record_local_trust(trust_store, candidate.id(), cwasm_sha256)?;
+    Ok(())
 }
 
 /// 移除使用者獨立安裝的小工具套件目錄；若目錄存在並成功移除回傳 `true`。
@@ -459,7 +610,21 @@ pub fn serialize_config_kv(values: &BTreeMap<String, String>) -> String {
 mod tests {
     use super::*;
 
+    use crate::trust::TrustedArtifacts;
+
+    /// 測試用「編譯器」：輸出可辨識的假 `.cwasm`（真實編譯由 `deskkit-runtime` 的整合測試涵蓋）。
+    #[allow(clippy::unnecessary_wraps)] // 簽章需符合 `PrecompileFn`
+    fn fake_precompile(wasm: &[u8]) -> Result<Vec<u8>, String> {
+        let mut out = b"local-cwasm:".to_vec();
+        out.extend_from_slice(wasm);
+        Ok(out)
+    }
+
     fn write_sample_package(dir: &Path, id: &str, version: &str) {
+        write_sample_package_with_host(dir, id, version, "0.1.0");
+    }
+
+    fn write_sample_package_with_host(dir: &Path, id: &str, version: &str, min_host: &str) {
         fs::create_dir_all(dir).expect("mkdir pkg");
         let manifest = format!(
             r##"
@@ -467,7 +632,7 @@ mod tests {
 id = "{id}"
 name = "測試小工具"
 version = "{version}"
-min_host_version = "0.1.0"
+min_host_version = "{min_host}"
 sizes = ["small_2x2", "medium_4x2"]
 default_size = "small_2x2"
 description = "測試用獨立套件"
@@ -489,7 +654,9 @@ default = "true"
 "##
         );
         fs::write(dir.join(PACKAGE_MANIFEST_FILE), manifest).expect("write manifest");
-        fs::write(dir.join(PACKAGE_CWASM_FILE), b"dummy-cwasm-payload").expect("write cwasm");
+        fs::write(dir.join(PACKAGE_WASM_FILE), format!("wasm:{id}@{version}")).expect("write wasm");
+        // 模擬別人電腦上產生（或偽造）的 .cwasm：安裝時必須被忽略
+        fs::write(dir.join(PACKAGE_CWASM_FILE), b"forged-native-code").expect("write cwasm");
     }
 
     #[test]
@@ -566,22 +733,26 @@ default = "true"
         let src_v2 = root.join("src_v2");
         let user_root = root.join("installed");
         let cfg_root = root.join("configs");
+        let trust = root.join("trusted-packages.sha256");
 
         write_sample_package(&src_v1, "com.example.clock", "1.0.0");
         write_sample_package(&src_v2, "com.example.clock", "1.2.0");
 
         // 全新安裝 v1.0.0
-        let out1 = install_or_upgrade_package(&src_v1, &user_root, false).expect("install v1");
+        let out1 = install_or_upgrade_package(&src_v1, &user_root, &trust, false, &fake_precompile)
+            .expect("install v1");
         assert_eq!(out1.previous_version, None);
         assert_eq!(out1.new_version, Version::new(1, 0, 0));
 
         // 獨立升級至 v1.2.0
-        let out2 = install_or_upgrade_package(&src_v2, &user_root, false).expect("upgrade v2");
+        let out2 = install_or_upgrade_package(&src_v2, &user_root, &trust, false, &fake_precompile)
+            .expect("upgrade v2");
         assert_eq!(out2.previous_version, Some(Version::new(1, 0, 0)));
         assert_eq!(out2.new_version, Version::new(1, 2, 0));
 
         // 未指定 force 時拒絕降級
-        let downgrade_err = install_or_upgrade_package(&src_v1, &user_root, false);
+        let downgrade_err =
+            install_or_upgrade_package(&src_v1, &user_root, &trust, false, &fake_precompile);
         assert!(matches!(
             downgrade_err,
             Err(PackageError::DowngradeRejected { .. })
@@ -601,6 +772,110 @@ default = "true"
         assert!(uninstall_package("com.example.clock", &user_root).expect("uninstall"));
         assert!(!uninstall_package("com.example.clock", &user_root).expect("already gone"));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_recompiles_locally_and_never_copies_foreign_cwasm() {
+        let root = std::env::temp_dir().join("deskkit_pkg_trust_install_test");
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let user_root = root.join("installed");
+        let trust = root.join("trusted-packages.sha256");
+        write_sample_package(&src, "com.example.shared", "1.0.0");
+
+        let out = install_or_upgrade_package(&src, &user_root, &trust, false, &fake_precompile)
+            .expect("install");
+        let installed_cwasm =
+            fs::read(out.installed_dir.join(PACKAGE_CWASM_FILE)).expect("read installed cwasm");
+        // 安裝結果是本機編譯產物，不是來源資料夾內偽造的 .cwasm
+        assert_eq!(
+            installed_cwasm,
+            b"local-cwasm:wasm:com.example.shared@1.0.0"
+        );
+        assert_ne!(installed_cwasm, b"forged-native-code");
+        assert!(out.installed_dir.join(PACKAGE_WASM_FILE).is_file());
+
+        // 本機信任紀錄只包含本機編譯產物的雜湊
+        let trusted = TrustedArtifacts::load_file(&trust);
+        assert_eq!(out.cwasm_sha256, sha256_hex(&installed_cwasm));
+        assert!(trusted.is_trusted("com.example.shared", &out.cwasm_sha256));
+        assert!(!trusted.is_trusted("com.example.shared", &sha256_hex(b"forged-native-code")));
+
+        // 預編譯失敗：不留下任何安裝結果或信任項目
+        let failing = |_: &[u8]| -> Result<Vec<u8>, String> { Err("not a component".into()) };
+        let src_bad = root.join("src_bad");
+        write_sample_package(&src_bad, "com.example.broken", "1.0.0");
+        assert!(matches!(
+            install_or_upgrade_package(&src_bad, &user_root, &trust, false, &failing),
+            Err(PackageError::Precompile(_))
+        ));
+        assert!(!user_root.join("com.example.broken").exists());
+        assert_eq!(TrustedArtifacts::load_file(&trust).len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_rejects_cwasm_only_packages() {
+        let root = std::env::temp_dir().join("deskkit_pkg_cwasm_only_test");
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        write_sample_package(&src, "com.example.native", "1.0.0");
+        fs::remove_file(src.join(PACKAGE_WASM_FILE)).expect("remove wasm");
+        let trust = root.join("trusted-packages.sha256");
+
+        let err = install_or_upgrade_package(
+            &src,
+            &root.join("installed"),
+            &trust,
+            false,
+            &fake_precompile,
+        )
+        .expect_err("cwasm-only package must be rejected");
+        assert!(matches!(err, PackageError::Incomplete(_)));
+        assert!(err.to_string().contains("never accepted"));
+        assert!(!trust.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_and_discovery_reject_packages_requiring_newer_host() {
+        let root = std::env::temp_dir().join("deskkit_pkg_host_version_test");
+        let _ = fs::remove_dir_all(&root);
+        let trust = root.join("trusted-packages.sha256");
+        let future = root.join("src_future");
+        write_sample_package_with_host(&future, "com.example.future", "2.0.0", "99.0.0");
+
+        let err = install_or_upgrade_package(
+            &future,
+            &root.join("installed"),
+            &trust,
+            false,
+            &fake_precompile,
+        )
+        .expect_err("host too old");
+        assert!(matches!(
+            err,
+            PackageError::Incompatible(CompatibilityError::HostTooOld { .. })
+        ));
+        assert!(err.to_string().contains("requires DeskKit 99.0.0"));
+
+        // 探索：不相容的新版不參與挑選，較舊但相容的內建版本仍可使用，並記錄原因
+        let bundled = root.join("bundled");
+        let user = root.join("user");
+        write_sample_package(&bundled.join("a"), "com.example.future", "1.0.0");
+        write_sample_package_with_host(&user.join("a"), "com.example.future", "2.0.0", "99.0.0");
+        let reg = PackageRegistry::discover(&[
+            (user, PackageSource::UserInstalled),
+            (bundled, PackageSource::Bundled),
+        ]);
+        assert_eq!(
+            reg.get("com.example.future")
+                .map(InstalledWidgetPackage::version),
+            Some(&Version::new(1, 0, 0))
+        );
+        assert_eq!(reg.rejected().len(), 1);
+        assert!(reg.rejected()[0].reason.contains("99.0.0"));
         let _ = fs::remove_dir_all(&root);
     }
 }

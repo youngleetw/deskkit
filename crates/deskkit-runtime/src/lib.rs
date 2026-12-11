@@ -83,6 +83,9 @@ pub enum RuntimeError {
     /// WASM 編譯、實例化或呼叫失敗
     #[error("wasm execution failed: {0}")]
     WasmEngine(String),
+    /// 預編譯 `.cwasm` 不在信任紀錄中（可能是偽造或從別台電腦複製來的原生碼），拒絕反序列化
+    #[error("untrusted precompiled widget: {0}")]
+    UntrustedArtifact(String),
 }
 
 /// 熔斷器三態狀態機（Closed / Open / Half-Open）。
@@ -495,6 +498,30 @@ preferred_interval_ms = 1000
     }
 
     #[test]
+    fn real_cwasm_from_elsewhere_needs_trust_before_deserialize() {
+        // 另一個引擎（模擬別台電腦）編譯出的真實 .cwasm
+        let elsewhere = WasmComponentHost::new(SandboxLimits::default()).expect("host");
+        let cwasm = elsewhere
+            .precompile_component(b"(component)")
+            .expect("precompile empty component");
+        let host = WasmComponentHost::new(SandboxLimits::default()).expect("host");
+        assert!(matches!(
+            host.instantiate_precompiled(sample_manifest(), &cwasm),
+            Err(RuntimeError::UntrustedArtifact(_))
+        ));
+        // 列入信任後才會進入反序列化與實例化（空元件缺少 widget 匯出，因此在實例化階段失敗）
+        host.trust_artifact(
+            &sample_manifest().widget.id,
+            &deskkit_common::trust::sha256_hex(&cwasm),
+        );
+        let err = host
+            .instantiate_precompiled(sample_manifest(), &cwasm)
+            .err()
+            .expect("empty component cannot satisfy the widget world");
+        assert!(!matches!(err, RuntimeError::UntrustedArtifact(_)));
+    }
+
+    #[test]
     fn end_to_end_aot_cwasm_component_lifecycle_if_built() {
         let wasm_path =
             Path::new("../../target/wasm32-wasip2/release-wasm/widget_system_usage.wasm");
@@ -508,6 +535,15 @@ preferred_interval_ms = 1000
         let cwasm = host
             .precompile_component(&wasm_bytes)
             .expect("AOT precompile");
+        // 未加入信任集合前拒絕載入
+        assert!(matches!(
+            host.instantiate_precompiled(sample_manifest(), &cwasm),
+            Err(RuntimeError::UntrustedArtifact(_))
+        ));
+        host.trust_artifact(
+            &sample_manifest().widget.id,
+            &deskkit_common::trust::sha256_hex(&cwasm),
+        );
         let mut widget = host
             .instantiate_precompiled(sample_manifest(), &cwasm)
             .expect("AOT instantiate");

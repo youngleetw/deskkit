@@ -289,18 +289,79 @@ fn loopback_listener_reports_denial_and_timeout() {
     assert_eq!(timed_out.err().as_deref(), Some("等待授權逾時，請重新連結"));
 }
 
+const OWNER: &str = "com.deskkit.calendar";
+
 #[test]
 fn connection_state_follows_secret_store() {
     let dir = std::env::temp_dir().join(format!("deskkit-oauth-test-{}", std::process::id()));
-    assert!(!is_connected(Provider::Microsoft, &dir));
+    let name = Provider::Microsoft.secret_name(OWNER).unwrap();
+    assert!(!is_connected(OWNER, Provider::Microsoft, &dir));
     assert_eq!(
-        access_token(Provider::Microsoft, &ms_client(), &dir).err(),
+        access_token(OWNER, Provider::Microsoft, &ms_client(), &dir).err(),
         Some(AuthError::NotConnected)
     );
-    secret_store::save(&dir, Provider::Microsoft.secret_name(), "rt").unwrap();
-    assert!(is_connected(Provider::Microsoft, &dir));
+    secret_store::save(&dir, &name, "rt").unwrap();
+    assert!(is_connected(OWNER, Provider::Microsoft, &dir));
     // Microsoft 中斷連結不需連線：只刪除本機權杖
-    disconnect(Provider::Microsoft, &dir);
-    assert!(!is_connected(Provider::Microsoft, &dir));
+    disconnect(OWNER, Provider::Microsoft, &dir);
+    assert!(!is_connected(OWNER, Provider::Microsoft, &dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn secret_names_are_isolated_per_widget_and_injective() {
+    let a = Provider::Google.secret_name("com.example.a_b").unwrap();
+    let b = Provider::Google.secret_name("com.example.a.b").unwrap();
+    assert_ne!(a, b);
+    assert_ne!(
+        Provider::Google.secret_name(OWNER),
+        Provider::Microsoft.secret_name(OWNER)
+    );
+    assert_eq!(
+        Provider::Google.secret_name(OWNER).as_deref(),
+        Some("calendar-google--com_ddeskkit_dcalendar")
+    );
+    assert!(Provider::Google.secret_name("").is_none());
+    assert!(Provider::Google.secret_name("../evil").is_none());
+}
+
+#[test]
+fn other_widgets_cannot_use_tokens_connected_by_calendar() {
+    let dir = std::env::temp_dir().join(format!("deskkit-oauth-isolation-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let owner_name = Provider::Microsoft.secret_name(OWNER).unwrap();
+    secret_store::save(&dir, &owner_name, "owner-refresh-token").unwrap();
+    // 另一個小工具（即使宣告了行事曆權限）看不到、也用不到官方行事曆連結的帳號
+    let intruder = "com.example.intruder";
+    assert!(is_connected(OWNER, Provider::Microsoft, &dir));
+    assert!(!is_connected(intruder, Provider::Microsoft, &dir));
+    assert_eq!(
+        access_token(intruder, Provider::Microsoft, &ms_client(), &dir).err(),
+        Some(AuthError::NotConnected)
+    );
+    // 它的中斷連結也不會刪掉別人的權杖
+    disconnect(intruder, Provider::Microsoft, &dir);
+    assert!(is_connected(OWNER, Provider::Microsoft, &dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_shared_token_is_adopted_only_by_official_calendar() {
+    let dir = std::env::temp_dir().join(format!("deskkit-oauth-legacy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let legacy = Provider::Microsoft.legacy_secret_name();
+    secret_store::save(&dir, legacy, "legacy-rt").unwrap();
+    // 其他小工具不會接手舊版共用權杖
+    adopt_legacy_token("com.example.intruder", Provider::Microsoft, &dir);
+    assert!(!is_connected(
+        "com.example.intruder",
+        Provider::Microsoft,
+        &dir
+    ));
+    assert!(secret_store::load(&dir, legacy).is_some());
+    // 官方行事曆接手後，舊檔刪除
+    adopt_legacy_token(OWNER, Provider::Microsoft, &dir);
+    assert!(is_connected(OWNER, Provider::Microsoft, &dir));
+    assert!(secret_store::load(&dir, legacy).is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
