@@ -33,6 +33,8 @@ confidence-threshold = 0.8
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# 工作區內未發佈（publish = false）的 crate 之間以路徑相依，不視為萬用字元版本
+allow-wildcard-paths = true
 highlight = "all"
 
 [sources]

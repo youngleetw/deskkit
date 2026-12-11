@@ -2,6 +2,7 @@
 name = "deskkit-login"
 description = "DeskKit 帳號登入輔助程式：把 WebView2 隔離在獨立的短命程序（常駐宿主零 WebView）"
 version.workspace = true
+publish.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
