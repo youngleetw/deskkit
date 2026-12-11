@@ -1542,6 +1542,10 @@ pub struct WidgetActionDecl {
     /// 管理中心按鈕上的動詞（例如「登入」「同步」「切換」）；省略時顯示 [`DEFAULT_ACTION_BUTTON_LABEL`]
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub button_label: String,
+    /// 這個動作只是快速切換某個設定（例如「切換顯示風格」對應 `display_style`）：管理中心已經直接顯示
+    /// 該設定，所以不在動作區重複列出；小工具卡片上的點擊行為不受影響。必須指向已宣告的 `[[config]]` 鍵。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mirrors_setting: String,
 }
 
 /// 動作未宣告 `button_label` 時，管理中心按鈕顯示的文字。
@@ -1559,6 +1563,12 @@ impl WidgetActionDecl {
         } else {
             label
         }
+    }
+
+    /// 管理中心是否在動作區顯示這個動作（快速切換某個設定的動作不重複顯示）。
+    #[must_use]
+    pub fn shown_in_manager(&self) -> bool {
+        self.mirrors_setting.trim().is_empty()
     }
 }
 
@@ -1753,6 +1763,13 @@ impl WidgetManifest {
                 &action.button_label,
                 MAX_ACTION_BUTTON_LABEL_CHARS,
             )?;
+            let mirrored = action.mirrors_setting.trim();
+            if !mirrored.is_empty() && !self.config.iter().any(|f| f.key.trim() == mirrored) {
+                return Err(ManifestError::Validation(format!(
+                    "action '{}' mirrors_setting '{}' is not a declared config key",
+                    action.id, action.mirrors_setting
+                )));
+            }
         }
         Ok(())
     }
@@ -1895,6 +1912,25 @@ mod tests {
             let err = manifest_with_widget_fields(bad, "").expect_err(bad);
             assert!(err.to_string().contains("widget.id"), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn actions_mirroring_a_setting_are_hidden_and_must_name_a_config_key() {
+        let manifest = |mirrors: &str| {
+            WidgetManifest::from_toml_str(&format!(
+                "[widget]\nid = \"com.example.x\"\nname = \"N\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n\n[[config]]\nkey = \"display_style\"\nlabel = \"顯示風格\"\ntype = \"choice\"\ndefault = \"a\"\noptions = [{{ value = \"a\", label = \"A\" }}]\n\n[[actions]]\nid = \"cycle_style\"\nlabel = \"切換顯示風格\"\nmirrors_setting = \"{mirrors}\"\n\n[[actions]]\nid = \"refresh\"\nlabel = \"立即更新\""
+            ))
+        };
+        let parsed = manifest("display_style").expect("valid");
+        let shown: Vec<&str> = parsed
+            .actions
+            .iter()
+            .filter(|a| a.shown_in_manager())
+            .map(|a| a.id.as_str())
+            .collect();
+        assert_eq!(shown, vec!["refresh"]);
+        let err = manifest("no_such_key").expect_err("unknown key");
+        assert!(err.to_string().contains("mirrors_setting"));
     }
 
     #[test]

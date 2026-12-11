@@ -2,8 +2,14 @@
 
 #![allow(unsafe_code)]
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::System::Console::GetConsoleProcessList;
+use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HWND, LPARAM, RECT};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::Console::{
+    ATTACH_PARENT_PROCESS, AttachConsole, GetConsoleProcessList, GetStdHandle, STD_ERROR_HANDLE,
+    STD_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::HiDpi::{
@@ -161,6 +167,55 @@ pub fn is_standalone_console() -> bool {
     // SAFETY: 傳入合法可寫切片呼叫 Win32 `GetConsoleProcessList`，不依賴任何外部狀態。
     let count = unsafe { GetConsoleProcessList(&mut pids) };
     count == 1
+}
+
+/// 標準輸出／錯誤控制代碼是否已可用（被重新導向到檔案或管線，或已連到主控台）。
+fn std_handle_present(which: STD_HANDLE) -> bool {
+    // SAFETY: `GetStdHandle` 只讀取行程的標準控制代碼表，不轉移所有權。
+    unsafe { GetStdHandle(which) }.is_ok_and(|h| !h.is_invalid() && !h.0.is_null())
+}
+
+/// 讓 Windows 子系統（GUI）程式在從終端執行時仍能輸出到該終端。
+///
+/// - 標準輸出與錯誤已被重新導向（腳本以管線或檔案擷取）時什麼都不做，輸出照常流向管線／檔案；
+/// - 否則附加到父行程的主控台（`AttachConsole(ATTACH_PARENT_PROCESS)`），並把仍缺的
+///   標準輸出／錯誤重新接到 `CONOUT$`（Rust 標準庫每次寫入都會重新讀取 `GetStdHandle`）。
+///
+/// 從檔案總管、開始功能表或開機啟動時父行程沒有主控台，附加失敗即回傳 `false`，不會開新視窗。
+/// 主控台子系統（除錯建置）本來就有主控台，呼叫也無害。
+#[must_use]
+pub fn attach_parent_console() -> bool {
+    let has_out = std_handle_present(STD_OUTPUT_HANDLE);
+    let has_err = std_handle_present(STD_ERROR_HANDLE);
+    if has_out && has_err {
+        return true;
+    }
+    // SAFETY: `AttachConsole` 只改變本行程的主控台附加狀態；已有主控台時回傳錯誤並無副作用。
+    let attached = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) }.is_ok();
+    if !attached {
+        return false;
+    }
+    for (which, present) in [(STD_OUTPUT_HANDLE, has_out), (STD_ERROR_HANDLE, has_err)] {
+        if present || std_handle_present(which) {
+            continue;
+        }
+        // SAFETY: 以靜態寬字串開啟目前附加主控台的輸出緩衝區；取得的控制代碼刻意保留到行程結束
+        // （交給 `SetStdHandle` 作為標準控制代碼使用，不得提前關閉）。
+        unsafe {
+            if let Ok(handle) = CreateFileW(
+                w!("CONOUT$"),
+                (GENERIC_READ | GENERIC_WRITE).0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            ) {
+                let _ = SetStdHandle(which, handle);
+            }
+        }
+    }
+    true
 }
 
 /// 掃描並定位目前桌面宿主視窗，並**以實際偵測到的視窗階層**判定宿主類型（抗 Windows Insider 改版風險）。

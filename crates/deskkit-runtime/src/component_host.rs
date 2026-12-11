@@ -26,7 +26,7 @@ use crate::isolation::{
     DEFAULT_HTTP_WINDOW_SECS, HttpTrafficQuota, WidgetStorageIsolation, is_blocked_ssrf_host,
 };
 use crate::widget_log::{WidgetLogLevel, WidgetLogLimiter, emit_widget_log};
-use crate::{ExecutionMetrics, RuntimeError, SandboxLimits, WidgetCircuitBreaker};
+use crate::{CircuitState, ExecutionMetrics, RuntimeError, SandboxLimits, WidgetCircuitBreaker};
 
 /// 共用元件快取的鍵：`(widget-id, .cwasm SHA-256)`。以內容雜湊為鍵，同 ID 同版本但內容不同的
 /// `.cwasm`（例如重新安裝同版本的修正建置）不會誤用舊的已載入程式碼。
@@ -95,6 +95,24 @@ pub struct QueuedHostAction {
 
 /// 每次回呼最多排隊的宿主動作數。
 const MAX_PENDING_ACTIONS: usize = 8;
+/// 一次點擊（一次 `on-action`）每個小工具最多放行的外部連結數。
+pub const MAX_EXTERNAL_LINKS_PER_GESTURE: u8 = 1;
+/// 一次點擊（一次 `on-action`）每個小工具最多放行的剪貼簿寫入數（含會寫入剪貼簿的宿主動作）。
+pub const MAX_CLIPBOARD_WRITES_PER_GESTURE: u8 = 1;
+/// 宿主動作 URI 與剪貼簿內容的長度上限（位元組）。便條小工具最多 12 項，
+/// 整份清單即使每項數百個中文字也遠低於此值。
+pub const MAX_HOST_ACTION_BYTES: usize = 16 * 1024;
+
+/// 宿主動作在「一次點擊」預算中的類別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GestureBudget {
+    /// 交給系統瀏覽器開啟的 `https://` 連結
+    ExternalLink,
+    /// 寫入剪貼簿
+    Clipboard,
+    /// 其他宿主動作（不另計）
+    Other,
+}
 
 /// 單一小工具的隔離宿主狀態（含零權限 WASI、持久化受限 KV、隔離資料夾與 HTTP 流量配額）。
 struct ComponentStoreState {
@@ -108,17 +126,83 @@ struct ComponentStoreState {
     pending_actions: Vec<QueuedHostAction>,
     /// 目前是否正在執行使用者點擊觸發的 `on-action`
     in_user_action: bool,
+    /// 這次點擊已放行的外部連結數
+    gesture_links: u8,
+    /// 這次點擊已放行的剪貼簿寫入數
+    gesture_clipboard: u8,
     log_limiter: WidgetLogLimiter,
 }
 
 impl ComponentStoreState {
-    fn queue_action(&mut self, request: HostActionRequest) {
-        if self.pending_actions.len() < MAX_PENDING_ACTIONS {
-            self.pending_actions.push(QueuedHostAction {
-                request,
-                user_gesture: self.in_user_action,
-            });
+    /// 開始處理一次使用者點擊：重設這次點擊的動作預算。
+    fn begin_user_action(&mut self) {
+        self.in_user_action = true;
+        self.gesture_links = 0;
+        self.gesture_clipboard = 0;
+    }
+
+    fn queue_action(
+        &mut self,
+        request: HostActionRequest,
+        budget: GestureBudget,
+    ) -> Result<(), String> {
+        if self.in_user_action && budget != GestureBudget::Other {
+            let (used, limit, what) = if budget == GestureBudget::ExternalLink {
+                (
+                    &mut self.gesture_links,
+                    MAX_EXTERNAL_LINKS_PER_GESTURE,
+                    "external link",
+                )
+            } else {
+                (
+                    &mut self.gesture_clipboard,
+                    MAX_CLIPBOARD_WRITES_PER_GESTURE,
+                    "clipboard write",
+                )
+            };
+            if *used >= limit {
+                tracing::warn!(
+                    widget_id = %self.manifest.widget.id,
+                    kind = what,
+                    limit,
+                    "已丟棄超出單次點擊預算的宿主動作"
+                );
+                return Err(format!("only {limit} {what}(s) allowed per click"));
+            }
+            *used += 1;
         }
+        if self.pending_actions.len() >= MAX_PENDING_ACTIONS {
+            tracing::warn!(
+                widget_id = %self.manifest.widget.id,
+                max = MAX_PENDING_ACTIONS,
+                "已丟棄超出單次回呼上限的宿主動作"
+            );
+            return Err(format!(
+                "at most {MAX_PENDING_ACTIONS} host actions per callback"
+            ));
+        }
+        self.pending_actions.push(QueuedHostAction {
+            request,
+            user_gesture: self.in_user_action,
+        });
+        Ok(())
+    }
+
+    /// 宿主動作請求的長度檢查：超過 [`MAX_HOST_ACTION_BYTES`] 一律拒絕並記錄。
+    fn check_request_len(&self, kind: &str, len: usize) -> Result<(), String> {
+        if len > MAX_HOST_ACTION_BYTES {
+            tracing::warn!(
+                widget_id = %self.manifest.widget.id,
+                kind,
+                bytes = len,
+                max = MAX_HOST_ACTION_BYTES,
+                "已拒絕過長的宿主動作請求"
+            );
+            return Err(format!(
+                "{kind} is {len} bytes; the limit is {MAX_HOST_ACTION_BYTES} bytes"
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -186,28 +270,37 @@ impl host_api::Host for ComponentStoreState {
         if !self.manifest.permissions.clipboard_write {
             return Err("clipboard_write permission denied".to_string());
         }
-        self.queue_action(HostActionRequest::ClipboardWrite(text));
-        Ok(())
+        self.check_request_len("clipboard text", text.len())?;
+        self.queue_action(
+            HostActionRequest::ClipboardWrite(text),
+            GestureBudget::Clipboard,
+        )
     }
 
     fn open_uri(&mut self, uri: String) -> Result<(), String> {
-        if let Some(action_path) = uri.strip_prefix(HOST_ACTION_SCHEME) {
+        self.check_request_len("open-uri request", uri.len())?;
+        let budget = if let Some(action_path) = uri.strip_prefix(HOST_ACTION_SCHEME) {
             // 宿主動作：每一類動作需各自宣告的權限（open_uri 不再隱含任何宿主動作）
-            if let Err(denied) = self.manifest.authorize_host_action(action_path) {
-                tracing::warn!(
-                    widget_id = %self.manifest.widget.id,
-                    reason = %denied,
-                    "已拒絕小工具請求的未授權宿主動作"
-                );
-                return Err(denied.to_string());
+            match self.manifest.authorize_host_action(action_path) {
+                Ok(perm) if perm.requires_clipboard_write => GestureBudget::Clipboard,
+                Ok(_) => GestureBudget::Other,
+                Err(denied) => {
+                    tracing::warn!(
+                        widget_id = %self.manifest.widget.id,
+                        reason = %denied,
+                        "已拒絕小工具請求的未授權宿主動作"
+                    );
+                    return Err(denied.to_string());
+                }
             }
         } else if !self.manifest.permissions.open_uri {
             return Err("open_uri permission denied".to_string());
         } else if !is_safe_external_uri(&uri) {
             return Err("open_uri only accepts https:// links".to_string());
-        }
-        self.queue_action(HostActionRequest::OpenUri(uri));
-        Ok(())
+        } else {
+            GestureBudget::ExternalLink
+        };
+        self.queue_action(HostActionRequest::OpenUri(uri), budget)
     }
 
     fn locale(&mut self) -> String {
@@ -680,6 +773,9 @@ impl WasmComponentHost {
             limits: self.limits,
             breaker,
             code_sha256,
+            rebuild_not_before: None,
+            rebuilds: 0,
+            clock_skew: Duration::ZERO,
         })
     }
 }
@@ -736,6 +832,8 @@ impl StoreFactory {
             next_wakeup_ms: None,
             pending_actions: Vec::new(),
             in_user_action: false,
+            gesture_links: 0,
+            gesture_clipboard: 0,
             log_limiter: WidgetLogLimiter::default(),
         };
 
@@ -778,6 +876,12 @@ pub struct SandboxedComponentWidget {
     breaker: WidgetCircuitBreaker,
     /// 實際載入的程式碼（`.cwasm`；開發模式為 `.wasm`）之 SHA-256
     code_sha256: String,
+    /// 陷阱後的重建退避：此時間之前的呼叫不重建、直接拒絕（不計為故障）
+    rebuild_not_before: Option<Instant>,
+    /// 累計重建次數（診斷與測試用）
+    rebuilds: u32,
+    /// 測試用的時間位移（正式執行恆為 0）
+    clock_skew: Duration,
 }
 
 impl SandboxedComponentWidget {
@@ -831,9 +935,16 @@ impl SandboxedComponentWidget {
         &self.breaker
     }
 
-    /// 使用者手動重設熔斷器重新啟用小工具。
+    /// 使用者手動重設熔斷器重新啟用小工具（同時取消重建退避）。
     pub fn reset_circuit_breaker(&mut self) {
         self.breaker.reset();
+        self.rebuild_not_before = None;
+    }
+
+    /// 目前的熔斷狀態（與呼叫時使用同一個時鐘）。
+    #[must_use]
+    pub fn circuit_state(&self) -> CircuitState {
+        self.breaker.state_at(self.now())
     }
 
     /// 上一次呼叫是否發生陷阱、下一次呼叫前會重建實例。
@@ -842,22 +953,80 @@ impl SandboxedComponentWidget {
         self.poisoned
     }
 
+    /// 陷阱後累計重建實例的次數。
+    #[must_use]
+    pub const fn rebuild_count(&self) -> u32 {
+        self.rebuilds
+    }
+
+    /// 隔離 KV 實際寫入磁碟的次數（含重建前已被取代的實例；診斷與測試用）。
+    #[must_use]
+    pub fn kv_disk_writes(&self) -> u64 {
+        self.store.data().storage.disk_writes()
+    }
+
+    /// 隔離 KV 是否有尚未寫入磁碟的變更（宿主據此縮短主迴圈等待，讓間隔到期後準時寫入）。
+    #[must_use]
+    pub fn has_unsaved_storage(&self) -> bool {
+        self.store.data().storage.is_dirty()
+    }
+
+    /// 立即把尚未寫入的隔離 KV 寫入磁碟（暫停、程式結束、移除前呼叫）。
+    pub fn flush_storage(&mut self) {
+        self.store.data_mut().storage.flush_now();
+    }
+
+    /// 最小寫入間隔已到時，把尚未寫入的隔離 KV 寫入磁碟（宿主主迴圈定期呼叫）。
+    pub fn flush_storage_if_due(&mut self) {
+        let now = self.now();
+        self.store.data_mut().storage.flush_if_due(now);
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now() + self.clock_skew
+    }
+
+    /// 測試用：把這個實例看到的時間往後推（熔斷冷卻、重建退避、KV 寫入間隔）。
+    #[cfg(test)]
+    pub(crate) fn advance_clock(&mut self, by: Duration) {
+        self.clock_skew += by;
+    }
+
     fn prepare_call(&mut self) -> Result<(), RuntimeError> {
         self.prepare_call_with(true)
     }
 
     /// 熔斷器檢查、必要時重建實例（`replay_init` 為 `true` 時以最近的設定重跑 `on-init`）、重設 Fuel 與 Epoch。
+    ///
+    /// 熔斷開路、半開探測進行中，或陷阱後的重建退避尚未到期時回傳 [`RuntimeError::CircuitOpen`]
+    /// （不計為新的故障）。
     fn prepare_call_with(&mut self, replay_init: bool) -> Result<(), RuntimeError> {
-        if !self.breaker.allow_execution() {
+        let now = self.now();
+        let Some(state) = self.breaker.begin_call_at(now) else {
             return Err(RuntimeError::CircuitOpen(self.manifest.widget.id.clone()));
-        }
+        };
         if self.poisoned {
+            let backing_off = self.rebuild_not_before.is_some_and(|t| now < t);
+            if state == CircuitState::Closed && backing_off {
+                return Err(RuntimeError::CircuitOpen(self.manifest.widget.id.clone()));
+            }
             if let Err(err) = self.reinstantiate(replay_init) {
-                self.breaker.record_fault(err.to_string());
+                self.record_fault(err.to_string());
                 return Err(err);
             }
         }
-        self.reset_budget()
+        if let Err(err) = self.reset_budget() {
+            self.record_fault(err.to_string());
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// 記錄一次故障並安排下一次重建的最早時間。
+    fn record_fault(&mut self, reason: String) {
+        let now = self.now();
+        self.breaker.record_fault_at(reason, now);
+        self.rebuild_not_before = Some(now + self.breaker.rebuild_backoff_at(now));
     }
 
     fn reset_budget(&mut self) -> Result<(), RuntimeError> {
@@ -869,8 +1038,14 @@ impl SandboxedComponentWidget {
     }
 
     /// 在全新的 `Store` 中重建實例；成功才替換掉已不可進入的舊實例。
+    ///
+    /// 新的 `Store` 會從磁碟重新載入隔離 KV，因此先把舊實例尚未寫入的 KV 寫入磁碟。
     fn reinstantiate(&mut self, replay_init: bool) -> Result<(), RuntimeError> {
+        self.rebuilds = self.rebuilds.saturating_add(1);
+        self.flush_storage();
+        let prior_writes = self.kv_disk_writes();
         let mut store = self.factory.new_store()?;
+        store.data_mut().storage.carry_disk_writes(prior_writes);
         let bindings = self
             .pre
             .instantiate(&mut store)
@@ -902,10 +1077,12 @@ impl SandboxedComponentWidget {
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let remaining = self.store.get_fuel().unwrap_or(0);
         let fuel_consumed = self.limits.max_fuel_per_call.saturating_sub(remaining);
+        // 單次回呼內的 kv-set 只標記 dirty：回呼結束後最多寫一次磁碟（且不短於最小寫入間隔）
+        self.flush_storage_if_due();
 
         match res {
             Ok(val) => {
-                self.breaker.record_success();
+                self.breaker.record_success_at(self.now());
                 if elapsed_us > self.limits.render_warn_us {
                     tracing::warn!(
                         widget_id = %self.manifest.widget.id,
@@ -922,10 +1099,10 @@ impl SandboxedComponentWidget {
                 ))
             }
             Err(err) => {
-                // 陷阱後 wasmtime 不允許再進入此實例：標記，下一次呼叫前重建
+                // 陷阱後 wasmtime 不允許再進入此實例：標記，下一次呼叫前（退避到期後）重建
                 self.poisoned = true;
                 let mapped = classify_component_error(&err);
-                self.breaker.record_fault(mapped.to_string());
+                self.record_fault(mapped.to_string());
                 Err(mapped)
             }
         }
@@ -1028,7 +1205,7 @@ impl SandboxedComponentWidget {
             payload: payload.map(str::to_string),
         };
         let started = Instant::now();
-        self.store.data_mut().in_user_action = true;
+        self.store.data_mut().begin_user_action();
         let res = self.bindings.call_on_action(&mut self.store, &event);
         self.store.data_mut().in_user_action = false;
         self.finish_call(started, res)
@@ -1051,17 +1228,22 @@ impl SandboxedComponentWidget {
         Ok((nodes, metrics))
     }
 
-    /// 通知小工具進入休眠。
+    /// 通知小工具進入休眠（之後立即把尚未寫入的隔離 KV 寫入磁碟）。
     pub fn on_suspend(&mut self) {
-        if self.prepare_call().is_ok() && self.bindings.call_on_suspend(&mut self.store).is_err() {
-            self.poisoned = true;
+        if self.prepare_call().is_ok() {
+            let started = Instant::now();
+            let res = self.bindings.call_on_suspend(&mut self.store);
+            let _ = self.finish_call(started, res);
         }
+        self.flush_storage();
     }
 
     /// 通知小工具自休眠恢復。
     pub fn on_resume(&mut self) {
-        if self.prepare_call().is_ok() && self.bindings.call_on_resume(&mut self.store).is_err() {
-            self.poisoned = true;
+        if self.prepare_call().is_ok() {
+            let started = Instant::now();
+            let res = self.bindings.call_on_resume(&mut self.store);
+            let _ = self.finish_call(started, res);
         }
     }
 }
@@ -1448,6 +1630,8 @@ preferred_interval_ms = 1000
             next_wakeup_ms: None,
             pending_actions: Vec::new(),
             in_user_action: false,
+            gesture_links: 0,
+            gesture_clipboard: 0,
             log_limiter: WidgetLogLimiter::default(),
         }
     }
@@ -1486,6 +1670,52 @@ preferred_interval_ms = 1000
             );
         }
         assert_eq!(state.pending_actions.len(), 3);
+    }
+
+    #[test]
+    fn oversized_requests_are_rejected_but_a_full_notes_list_fits() {
+        let mut state = store_state(manifest(
+            "open_uri = true\nclipboard_write = true\nhost_actions = [\"notes.storage\"]",
+        ));
+        // 便條上限 12 項；每項 200 個中文字（UTF-8 每字 3 位元組）仍在上限內
+        let item = "便".repeat(200);
+        let notes: Vec<String> = (0..12).map(|_| format!("[ ] {item}")).collect();
+        let save = format!("deskkit-action://notes/save\n{}", notes.join("\n"));
+        assert!(save.len() < MAX_HOST_ACTION_BYTES);
+        assert!(host_api::Host::open_uri(&mut state, save).is_ok());
+        // 超過上限：拒絕，不排隊
+        let huge = format!(
+            "deskkit-action://notes/save\n{}",
+            "x".repeat(MAX_HOST_ACTION_BYTES)
+        );
+        assert!(host_api::Host::open_uri(&mut state, huge).is_err());
+        assert!(
+            host_api::Host::clipboard_write_text(&mut state, "x".repeat(MAX_HOST_ACTION_BYTES + 1))
+                .is_err()
+        );
+        assert_eq!(state.pending_actions.len(), 1);
+    }
+
+    #[test]
+    fn click_budget_counts_clipboard_host_actions_and_resets_per_click() {
+        let mut state = store_state(manifest(
+            "open_uri = true\nclipboard_write = true\nhost_actions = [\"devices.copy_report\", \"media.control\"]",
+        ));
+        state.begin_user_action();
+        assert!(host_api::Host::clipboard_write_text(&mut state, "a".into()).is_ok());
+        // 會寫入剪貼簿的宿主動作與剪貼簿寫入共用預算
+        assert!(
+            host_api::Host::open_uri(&mut state, "deskkit-action://devices/copy-report".into())
+                .is_err()
+        );
+        // 其他宿主動作不受單次點擊預算限制
+        assert!(host_api::Host::open_uri(&mut state, "deskkit-action://media/next".into()).is_ok());
+        assert!(host_api::Host::open_uri(&mut state, "https://example.com/a".into()).is_ok());
+        assert!(host_api::Host::open_uri(&mut state, "https://example.com/b".into()).is_err());
+        state.in_user_action = false;
+        state.begin_user_action();
+        assert!(host_api::Host::open_uri(&mut state, "https://example.com/c".into()).is_ok());
+        assert_eq!(state.pending_actions.len(), 4);
     }
 
     #[test]

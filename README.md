@@ -40,7 +40,7 @@ irm https://github.com/youngleetw/deskkit/releases/latest/download/install.ps1 |
 
 | 想做的事 | 做法 |
 | :--- | :--- |
-| 登入時自動啟動 | 管理中心「外觀與螢幕 → 啟動 → 登入時自動啟動」，或安裝時加上 `-Autostart`（兩者寫入同一個 `HKCU\…\CurrentVersion\Run` 的 `DeskKit` 值；移除 DeskKit 時一併清除） |
+| 登入時自動啟動 | 管理中心「外觀與螢幕 → 啟動 → 登入時自動啟動」，或安裝時加上 `-Autostart`（兩者寫入同一個 `HKCU\…\CurrentVersion\Run` 的 `DeskKit` 值；移除 DeskKit 時一併清除）。若在 Windows「設定 → 應用程式 → 啟動」關掉了 DeskKit，管理中心會顯示「已在 Windows 的啟動設定中停用」並提供「開啟 Windows 啟動設定」 |
 | 更新到新版 | 再執行一次安裝指令（設定與版面會保留） |
 | 安裝指定版本 | `.\install.ps1 -Version 0.1.0` |
 | 移除 | 「設定 → 應用程式 → DeskKit」，或執行安裝目錄內的 `uninstall.ps1`（會刪除帳號登入資料 `secrets` 與 `webview-profile`，保留版面與小工具設定） |
@@ -54,9 +54,9 @@ irm https://github.com/youngleetw/deskkit/releases/latest/download/install.ps1 |
 - 從系統匣圖示開啟**管理中心**：
   - 側邊欄列出所有小工具，點進去打開「顯示在桌面」、選擇尺寸、調整該小工具自己的設定。可以全部關閉，桌面上就不顯示任何小工具。
   - 「外觀」可選「自動」（跟隨 Windows 的深色／淺色，新安裝的預設值）、深色、淺色或桌布著色；Windows 開啟高對比時由系統決定。
-  - 「套件與診斷」可以用「選擇資料夾…」安裝別人給你的小工具套件（安裝前會列出它要求的權限，預設按鈕是「取消」），或還原被移除的內建小工具。
+  - 「套件與診斷」可以用「選擇資料夾…」安裝別人給你的小工具套件（安裝前會列出它要求的權限，預設按鈕是「取消」，Enter 與 Esc 都是取消），或還原被移除的內建小工具。
     移除自行安裝的小工具後幾秒內可按「復原」；之後才會刪除套件，並一併刪除它的設定、資料夾、行事曆登入資料與信任紀錄。
-    載入失敗的小工具可以直接「重試」或「開啟日誌資料夾」。
+    載入失敗的小工具會在名稱下方說明原因，並可以直接「重試」或「開啟日誌資料夾」。
 - 拖曳小工具可以移動位置，放開後會對齊網格；桌面沒有空位時，小工具暫不顯示，管理中心會標示出來。
 - 在小工具卡片上按右鍵：調整大小、設定此小工具、從桌面移除（只是不顯示，不會刪除）、開啟管理中心。
 - DeskKit 同時只會執行一份：再次啟動（例如從開始功能表）會開啟已在執行的那一份的管理中心。
@@ -98,6 +98,11 @@ deskkit-app [選項]
       --render-preview <目錄> 輸出所有小工具與管理中心的 PNG 預覽
       --benchmark             效能基準測試
 ```
+
+正式版 `deskkit-app.exe` 是視窗程式（不會開出主控台）。從終端機執行上面的檢查類選項時，輸出會顯示在該終端機；
+在 PowerShell 腳本中需要結束代碼時請接 `| Out-Host`（例如 `.\deskkit-app.exe --dry-run --packages-dir .\packages | Out-Host`），
+PowerShell 才會等它結束並設定 `$LASTEXITCODE`。`--render-preview` 搭配 `--theme` 時小工具只輸出該主題，
+管理中心則一律輸出深色、淺色與高對比（黑、白）。
 
 ---
 

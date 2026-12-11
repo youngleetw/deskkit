@@ -109,15 +109,17 @@ fn memory_growth_beyond_8_mib_fails() {
 }
 
 #[test]
-fn breaker_opens_after_three_consecutive_faults() {
+fn breaker_opens_after_three_faults_within_the_window() {
     let (_host, mut widget) = spawn(SandboxLimits::default());
     for _ in 0..3 {
         assert!(matches!(
             widget.on_wakeup(WAKE_TRAP),
             Err(RuntimeError::WasmEngine(_))
         ));
+        // 第二次故障起重建有退避：等退避到期再呼叫
+        widget.advance_clock(Duration::from_secs(5));
     }
-    assert_eq!(widget.circuit_breaker().state(), CircuitState::Open);
+    assert_eq!(widget.circuit_state(), CircuitState::Open);
     // 熔斷後連正常呼叫也不進入 WASM
     assert!(matches!(
         widget.on_wakeup(WAKE_OK),
@@ -139,7 +141,10 @@ fn breaker_recovers_after_cooldown() {
         ..SandboxLimits::default()
     };
     let (_host, mut widget) = spawn(limits);
-    for _ in 0..3 {
+    for i in 0..3 {
+        if i > 0 {
+            widget.advance_clock(Duration::from_secs(5));
+        }
         assert!(matches!(
             widget.on_wakeup(WAKE_SPIN),
             Err(RuntimeError::ResourceLimitExceeded(_))
@@ -149,11 +154,136 @@ fn breaker_recovers_after_cooldown() {
         widget.on_wakeup(WAKE_OK),
         Err(RuntimeError::CircuitOpen(_))
     ));
-    std::thread::sleep(Duration::from_millis(80));
-    assert_eq!(widget.circuit_breaker().state(), CircuitState::HalfOpen);
+    widget.advance_clock(Duration::from_millis(80));
+    assert_eq!(widget.circuit_state(), CircuitState::HalfOpen);
     // 半開探針成功 → 回到 Closed
     assert!(widget.on_wakeup(WAKE_OK).expect("probe").0);
-    assert_eq!(widget.circuit_breaker().state(), CircuitState::Closed);
+    assert_eq!(widget.circuit_state(), CircuitState::Closed);
+}
+
+fn render_ctx() -> ComponentFrameContext {
+    ComponentFrameContext {
+        size: deskkit_common::WidgetSize::Small2x2,
+        width_dip: 160.0,
+        height_dip: 160.0,
+        dpi_scale: 1.0,
+        theme: deskkit_common::ThemeMode::Dark,
+        accent_rgba: 0,
+        timestamp_ms: 1,
+    }
+}
+
+#[test]
+fn trap_only_in_on_wakeup_cannot_cause_a_rebuild_storm() {
+    // 只有 on-wakeup 陷阱、其他回呼都成功：舊版每次成功都把計數歸零，
+    // 會每秒「重建 → 成功 → 再陷阱」無限循環
+    let (_host, mut widget) = spawn(SandboxLimits::default());
+    for _ in 0..60 {
+        widget.advance_clock(Duration::from_secs(1));
+        let _ = widget.on_wakeup(WAKE_TRAP);
+        let _ = widget.on_render(render_ctx());
+    }
+    assert!(
+        widget.rebuild_count() <= 3,
+        "60 圈內重建 {} 次",
+        widget.rebuild_count()
+    );
+    assert_eq!(widget.circuit_state(), CircuitState::Open);
+    // 熔斷開啟時任何回呼都不進入 WASM，也不重建
+    let rebuilds = widget.rebuild_count();
+    assert!(matches!(
+        widget.on_render(render_ctx()),
+        Err(RuntimeError::CircuitOpen(_))
+    ));
+    assert_eq!(widget.rebuild_count(), rebuilds);
+}
+
+const HOST_API_HEAD: &str = include_str!("../tests/fixtures/host_api_widget_head.wat");
+
+/// 呼叫 host-api 的測試元件：前半段（匯入與核心模組）＋ `limits_widget.wat` 的型別與匯出。
+fn host_api_wat() -> String {
+    let tail = LIMITS_WAT
+        .find(";; ---- interface types ----")
+        .map_or("", |at| &LIMITS_WAT[at..]);
+    format!("{HOST_API_HEAD}\n  {tail}")
+}
+
+fn host_api_manifest() -> WidgetManifest {
+    WidgetManifest::from_toml_str(
+        "[widget]\nid = \"com.example.hostapi\"\nname = \"Host API\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[permissions]\nopen_uri = true\nclipboard_write = true\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n",
+    )
+    .expect("manifest")
+}
+
+fn spawn_host_api(data_root: &std::path::Path) -> (WasmComponentHost, SandboxedComponentWidget) {
+    let host = WasmComponentHost::with_data_root(SandboxLimits::default(), data_root.to_path_buf())
+        .expect("host");
+    let mut widget = host
+        .instantiate_component(host_api_manifest(), host_api_wat().as_bytes())
+        .expect("host-api fixture must satisfy the widget world");
+    widget.on_init("").expect("init");
+    (host, widget)
+}
+
+fn temp_data_root(tag: &str) -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let root = std::env::temp_dir().join(format!(
+        "deskkit-sandbox-{tag}-{}-{nanos}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    root
+}
+
+#[test]
+fn thousand_kv_sets_in_one_callback_write_the_file_at_most_once() {
+    let root = temp_data_root("kv");
+    let kv_file = root.join("com.example.hostapi").join("kv.json");
+    let (_host, mut widget) = spawn_host_api(&root);
+    assert!(widget.on_wakeup(1000).expect("1000 kv-set").0);
+    assert_eq!(widget.kv_disk_writes(), 1, "一次回呼最多寫一次");
+    assert!(kv_file.is_file());
+    // 最小寫入間隔內的下一次回呼：只標記 dirty
+    assert!(widget.on_wakeup(1000).expect("again").0);
+    assert_eq!(widget.kv_disk_writes(), 1);
+    // 宿主主迴圈的定期檢查：間隔到期才寫
+    widget.flush_storage_if_due();
+    assert_eq!(widget.kv_disk_writes(), 1);
+    widget.advance_clock(crate::KV_MIN_FLUSH_INTERVAL);
+    widget.flush_storage_if_due();
+    assert_eq!(widget.kv_disk_writes(), 2);
+    // 暫停前立即寫入
+    assert!(widget.on_wakeup(3).expect("set").0);
+    widget.on_suspend();
+    assert_eq!(widget.kv_disk_writes(), 3);
+    drop(widget);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn one_click_lets_through_one_external_link_and_one_clipboard_write() {
+    let root = temp_data_root("gesture");
+    let (_host, mut widget) = spawn_host_api(&root);
+    for _ in 0..2 {
+        // 每次點擊各自計算預算
+        assert!(!widget.on_action("go", None).expect("action").0);
+        let queued = widget.take_host_actions();
+        let links = queued
+            .iter()
+            .filter(|q| matches!(q.request, crate::HostActionRequest::OpenUri(_)))
+            .count();
+        let clips = queued
+            .iter()
+            .filter(|q| matches!(q.request, crate::HostActionRequest::ClipboardWrite(_)))
+            .count();
+        assert_eq!(links, 1, "8 個 open-uri 只放行 1 個");
+        assert_eq!(clips, 1, "8 個剪貼簿寫入只放行 1 個");
+        assert!(queued.iter().all(|q| q.user_gesture));
+    }
+    drop(widget);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

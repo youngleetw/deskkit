@@ -37,6 +37,9 @@
   或 `target\packages` 載入「內建」套件；除錯建置維持原行為。
 - `wgt install` / `upgrade` / `build --install` 顯示權限說明後，互動式終端機必須輸入 `y` 才會安裝；非互動環境需
   `--yes`，或同時提供 `--expect-manifest-sha256` 與 `--expect-wasm-sha256`（管理中心的呼叫方式），否則不寫入任何檔案。
+- 一次點擊（一次 `on-action`）每個小工具最多開啟 1 個外部連結、寫入 1 次剪貼簿（會寫剪貼簿的宿主動作，例如複製電量報告，
+  算在同一個額度）；多出的請求丟棄並記錄。
+- 宿主動作 URI 與剪貼簿內容的長度上限為 16 KiB（`deskkit_runtime::MAX_HOST_ACTION_BYTES`），超過的請求拒絕並記錄。
 
 ### 新增
 
@@ -67,6 +70,17 @@
 - 載入失敗的小工具在「套件與診斷」提供「重試」與「開啟日誌資料夾」。
 - Manifest 的 `[[actions]]` 新增選填的 `button_label`（最多 6 字），管理中心的動作按鈕顯示它，不再一律寫「執行」；
   官方小工具都已填入動詞。
+- Manifest 的 `[[actions]]` 新增選填的 `mirrors_setting`（填同一個 Manifest 的 `[[config]]` 鍵）：表示這個動作只是在卡片上
+  快速切換某個設定，管理中心的動作區不再重複顯示它（卡片上的按鈕不受影響）。官方小工具已標註。
+- 正式版 `deskkit-app.exe` 內嵌圖示、版本資訊與應用程式資訊清單（Per-Monitor V2 DPI、Common Controls v6、
+  Windows 10/11 `supportedOS`）。建置時需要 Windows SDK 的 `rc.exe`（見 `docs/RELEASING.md`）。
+- 「登入時自動啟動」已開啟、但使用者在 Windows「設定 → 應用程式 → 啟動」（或工作管理員）關掉 DeskKit 時，
+  管理中心顯示「已在 Windows 的啟動設定中停用」與「開啟 Windows 啟動設定」按鈕。DeskKit 只讀取這項設定，不會改寫。
+- Windows 高對比：管理中心改用系統色（`GetSysColor`），卡片與控制項加上 1 DIP 實線框，不用半透明與陰影；
+  選取項目除了顏色另有外框或粗體。
+- 載入失敗的小工具在名稱下方以白話說明原因（未經本機編譯、版本不相容、檔案損毀）。
+- `--render-preview` 另外輸出淺色的歡迎、空狀態、載入失敗畫面，以及復原列、安裝中、自動啟動被 Windows 停用，
+  和高對比（黑、白）的管理中心截圖。
 
 ### 修正
 
@@ -85,6 +99,18 @@
 - 管理中心可以把小工具全部關閉（以前會強制保留第一個）；此時顯示「尚未啟用任何小工具」與加入方式，重新啟動後仍維持空白。
 - 安裝、相容性與信任驗證失敗的訊息改為中文並說明下一步（英文細節仍寫入日誌）；`wgt` 失敗時另輸出一行
   `deskkit-user-message:` 供管理中心顯示。
+- 熔斷器改為計算 60 秒內的故障次數（以前一次成功就歸零，偶發故障的小工具會無限重建）：60 秒內 3 次故障即暫停，
+  冷卻後只放行一次試探呼叫，再失敗則冷卻加倍（最長 10 分鐘）。陷阱後重建實例也會退避（最長 30 秒）。
+  暫停中的小工具在管理中心標示原因。
+- 小工具 `kv-set` 不再每次都寫檔：只標記有變更，回呼結束時最多寫一次，且兩次寫檔至少間隔 2 秒；暫停、重建、移除與
+  DeskKit 結束前一律寫入。
+- 移除自行安裝的小工具後，即使已真正刪除，ID 仍留在「已移除的內建小工具」清單，造成「還原」按鈕計數錯誤；
+  現在刪除時（含下次啟動才刪除的殘留）若沒有同 ID 的內建套件就一併移除。
+- 安裝同意面板的投影改用 Direct2D 陰影效果（高斯模糊），不再出現一圈圈的環紋；按鈕改為左「取消」、右「安裝」，
+  預設按鈕仍為「取消」，Enter 與 Esc 都是取消。
+- GPU 裝置遺失後重建失敗時改為退避重試並記錄，不再直接結束；系統匣建立失敗或圖示加入失敗會定期重試
+  （Explorer 重新啟動時也會補回圖示），期間仍會處理「啟動時開啟管理中心」。
+- 官方小工具的設定與動作說明統一用「你」與口語用詞。
 
 ### 變更
 
@@ -95,6 +121,9 @@
 - `docs/GENERAL_GUIDELINES.md` 的 CI 關卡改為照實描述：CI 目前沒有執行 `wasm-tools validate` 與 `cargo-machete`。
 - `uninstall.ps1` 預設刪除 `%LOCALAPPDATA%\DeskKit` 下的 `secrets`（行事曆權杖）與 `webview-profile`（AI 網站登入狀態），
   保留版面與小工具設定；`-RemoveUserData` 仍刪除全部。新增 `-UserDataDir` 參數。
+- 正式版 `deskkit-app.exe` 改為 GUI 子系統：雙擊或開機啟動不再閃出主控台視窗。`--dry-run`、`--audit-layout`、
+  `--render-preview`、`--benchmark`、`--help`、`--debug` 從終端機執行時會附著到該終端機輸出；啟動失敗時（沒有終端機）
+  改以對話框說明。
 
 ### 移除
 
@@ -119,6 +148,10 @@
 - 在背景回呼（`on-wakeup` 等）中開啟連結、寫入剪貼簿或執行鎖定等動作的小工具會失去這些行為，需改為在使用者點擊時呼叫；
   `http://` 連結不再開啟。
 - 正式版不再從目前目錄或 `target\packages` 載入套件，請改用 `--packages-dir`。
+- PowerShell 不會等待 GUI 子系統的程式結束：腳本呼叫正式版 `deskkit-app.exe` 並需要結束代碼時，請接 `| Out-Host`
+  （或 `Start-Process -Wait -PassThru`），否則 `$LASTEXITCODE` 不正確。
+- API：`deskkit_render::AutostartView` 新增 `blocked_by_windows`、`ManagerCenterInput` 新增 `high_contrast_palette`、
+  `ManagerHostEvent` 新增 `OpenStartupSettings`、`deskkit_common::WidgetActionDecl` 新增 `mirrors_setting`。
 - 非互動執行 `wgt install` 需加 `--yes`（或兩個 `--expect-*-sha256`）。
 - API：`WasmComponentHost::instantiate_precompiled` / `instantiate_precompiled_cached` / `preload_precompiled` /
   `trust_artifact`、`SandboxedComponentWidget::take_host_actions`（改回傳 `QueuedHostAction`）、

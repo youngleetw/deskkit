@@ -58,7 +58,15 @@ pub fn sanitize_widget_dir_name(widget_id: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// 隔離 KV 兩次寫入磁碟之間的最小間隔：小工具在 UI 執行緒上頻繁 `kv-set` 時，
+/// 每個間隔最多寫一次檔案（暫停、重建、移除與程式結束前一律立即寫入）。
+pub const KV_MIN_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+
 /// 單一小工具的持久化隔離 KV 與資料夾配額管理器。
+///
+/// `kv_set` 只更新記憶體並標記 dirty；宿主在每次回呼結束後呼叫 [`Self::flush_if_due`]
+/// （最小間隔 [`KV_MIN_FLUSH_INTERVAL`]），並在暫停、重建、移除與結束前呼叫 [`Self::flush_now`]。
+/// 物件被丟棄時也會寫入尚未寫入的內容，避免遺失資料。
 #[derive(Debug)]
 pub struct WidgetStorageIsolation {
     widget_id: String,
@@ -69,6 +77,12 @@ pub struct WidgetStorageIsolation {
     kv_bytes: usize,
     max_kv_bytes: usize,
     max_dir_bytes: u64,
+    /// 記憶體中的 KV 有尚未寫入磁碟的變更
+    dirty: bool,
+    /// 上一次寫入磁碟的時間
+    last_flush: Option<Instant>,
+    /// 累計寫入磁碟次數（診斷與測試用）
+    disk_writes: u64,
 }
 
 impl WidgetStorageIsolation {
@@ -88,6 +102,9 @@ impl WidgetStorageIsolation {
             kv_bytes: 0,
             max_kv_bytes,
             max_dir_bytes: DEFAULT_MAX_ISOLATED_DIR_BYTES,
+            dirty: false,
+            last_flush: None,
+            disk_writes: 0,
         }
     }
 
@@ -135,6 +152,9 @@ impl WidgetStorageIsolation {
             kv_bytes,
             max_kv_bytes,
             max_dir_bytes,
+            dirty: false,
+            last_flush: None,
+            disk_writes: 0,
         })
     }
 
@@ -144,10 +164,11 @@ impl WidgetStorageIsolation {
         self.kv.get(key).cloned()
     }
 
-    /// 寫入 KV 鍵值（嚴格執行 `max_kv_bytes` 配額，並於啟用磁碟持久化時執行原子寫入）。
+    /// 寫入 KV 鍵值（嚴格執行 `max_kv_bytes` 配額）。只更新記憶體並標記 dirty，
+    /// 磁碟寫入由 [`Self::flush_if_due`] / [`Self::flush_now`] 批次完成。
     ///
     /// # Errors
-    /// 超出 KV 配額或磁碟寫入失敗時回傳錯誤訊息。
+    /// 超出 KV 配額時回傳錯誤訊息。
     pub fn kv_set(&mut self, key: String, value: String) -> Result<(), String> {
         let prev_size = self.kv.get(&key).map_or(0, |old| key.len() + old.len());
         let next_size = key.len() + value.len();
@@ -164,7 +185,60 @@ impl WidgetStorageIsolation {
 
         self.kv_bytes = projected;
         self.kv.insert(key, value);
-        self.flush_kv_atomic()
+        self.dirty = self.kv_path.is_some();
+        Ok(())
+    }
+
+    /// 是否有尚未寫入磁碟的變更。
+    #[must_use]
+    pub const fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// 累計寫入磁碟的次數。
+    #[must_use]
+    pub const fn disk_writes(&self) -> u64 {
+        self.disk_writes
+    }
+
+    /// 承接前一個實例的寫入次數（陷阱後重建時延續統計）。
+    pub const fn carry_disk_writes(&mut self, prior: u64) {
+        self.disk_writes = self.disk_writes.saturating_add(prior);
+    }
+
+    /// 有尚未寫入的變更，且距上次寫入已達 [`KV_MIN_FLUSH_INTERVAL`] 時寫入磁碟；回傳是否寫入。
+    pub fn flush_if_due(&mut self, now: Instant) -> bool {
+        let due = self
+            .last_flush
+            .is_none_or(|at| now.saturating_duration_since(at) >= KV_MIN_FLUSH_INTERVAL);
+        if self.dirty && due {
+            self.write_out(now);
+            return true;
+        }
+        false
+    }
+
+    /// 立即寫入尚未寫入的變更（不受最小間隔限制）；回傳是否寫入。
+    pub fn flush_now(&mut self) -> bool {
+        if self.dirty {
+            self.write_out(Instant::now());
+            return true;
+        }
+        false
+    }
+
+    fn write_out(&mut self, now: Instant) {
+        self.last_flush = Some(now);
+        match self.flush_kv_atomic() {
+            Ok(()) => {
+                self.dirty = false;
+                self.disk_writes = self.disk_writes.saturating_add(1);
+            }
+            Err(err) => {
+                // 保留 dirty：下一次到期時再試
+                tracing::warn!(widget_id = %self.widget_id, error = %err, "寫入小工具 KV 失敗");
+            }
+        }
     }
 
     /// 目前已使用的 KV 位元組數。
@@ -264,6 +338,13 @@ impl WidgetStorageIsolation {
         commit_replace(&tmp, kv_path)
             .map_err(|e| format!("failed to commit widget KV file: {e}"))?;
         Ok(())
+    }
+}
+
+impl Drop for WidgetStorageIsolation {
+    fn drop(&mut self) {
+        // 實例重建、移除或程式結束時寫入尚未寫入的變更，不遺失資料
+        let _ = self.flush_now();
     }
 }
 
@@ -428,6 +509,7 @@ mod tests {
         // 超出 32 bytes 配額應拒絕
         let err = storage.kv_set("big".to_string(), "x".repeat(40));
         assert!(err.is_err());
+        assert!(storage.flush_now());
 
         // 重新載入應自動還原持久化 KV
         let reloaded = WidgetStorageIsolation::with_data_root(
@@ -440,6 +522,87 @@ mod tests {
         .expect("reload storage");
         assert_eq!(reloaded.kv_get("city").as_deref(), Some("Taipei"));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn kv_on_disk(root: &Path, id: &str) -> Option<BTreeMap<String, String>> {
+        let raw = fs::read_to_string(root.join(id).join("kv.json")).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    #[test]
+    fn many_kv_sets_in_one_callback_write_the_file_at_most_once() {
+        let root = temp_root("kvbatch");
+        let id = "com.example.chatty";
+        let mut storage = WidgetStorageIsolation::with_data_root(
+            &root,
+            id,
+            FilesystemPermission::None,
+            64 * 1024,
+            1024,
+        )
+        .expect("init storage");
+        let t0 = Instant::now();
+        for i in 0..1000 {
+            storage
+                .kv_set("counter".to_string(), i.to_string())
+                .expect("within quota");
+        }
+        // 回呼進行中沒有任何寫入
+        assert_eq!(storage.disk_writes(), 0);
+        assert!(kv_on_disk(&root, id).is_none());
+        // 回呼結束：寫一次
+        assert!(storage.flush_if_due(t0));
+        assert_eq!(storage.disk_writes(), 1);
+        assert_eq!(
+            kv_on_disk(&root, id).and_then(|kv| kv.get("counter").cloned()),
+            Some("999".to_string())
+        );
+        // 下一次回呼在最小間隔內：只標記 dirty，不寫
+        storage.kv_set("counter".into(), "a".into()).expect("set");
+        assert!(!storage.flush_if_due(t0 + Duration::from_millis(500)));
+        assert!(storage.is_dirty());
+        assert_eq!(storage.disk_writes(), 1);
+        // 間隔到期後寫入
+        assert!(storage.flush_if_due(t0 + KV_MIN_FLUSH_INTERVAL));
+        assert_eq!(storage.disk_writes(), 2);
+        // 沒有變更時不寫
+        assert!(!storage.flush_if_due(t0 + KV_MIN_FLUSH_INTERVAL * 3));
+        assert_eq!(storage.disk_writes(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pending_kv_changes_are_flushed_on_demand_and_on_drop() {
+        let root = temp_root("kvflush");
+        let id = "com.example.notes";
+        let open = || {
+            WidgetStorageIsolation::with_data_root(
+                &root,
+                id,
+                FilesystemPermission::None,
+                1024,
+                1024,
+            )
+            .expect("init storage")
+        };
+        let mut storage = open();
+        storage.kv_set("a".into(), "1".into()).expect("set");
+        assert!(storage.flush_if_due(Instant::now()));
+        // 最小間隔內的變更：暫停／結束前的立即寫入不受間隔限制
+        storage.kv_set("a".into(), "2".into()).expect("set");
+        assert!(!storage.flush_if_due(Instant::now()));
+        assert!(storage.flush_now());
+        assert_eq!(open().kv_get("a").as_deref(), Some("2"));
+        // 未寫入就被丟棄（重建、移除、結束）：Drop 時寫入
+        storage.kv_set("a".into(), "3".into()).expect("set");
+        drop(storage);
+        assert_eq!(open().kv_get("a").as_deref(), Some("3"));
+        // 純記憶體儲存不寫任何檔案
+        let mut memory = WidgetStorageIsolation::in_memory(id, FilesystemPermission::None, 1024);
+        memory.kv_set("a".into(), "1".into()).expect("set");
+        assert!(!memory.is_dirty());
+        assert!(!memory.flush_now());
         let _ = fs::remove_dir_all(&root);
     }
 

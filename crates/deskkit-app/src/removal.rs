@@ -166,25 +166,27 @@ pub fn purge_widget_user_data(widget_id: &str, paths: &RemovalPaths) {
 /// 真正刪除一筆移除：刪掉暫存的套件資料夾，並清除本機資料。
 ///
 /// 等待期間若同一個 ID 又被重新安裝（`<id>` 資料夾存在），只刪暫存資料夾，保留新安裝的設定與信任紀錄。
-pub fn finalize_removal(item: &PendingRemoval, paths: &RemovalPaths) {
+/// 回傳使用者安裝的套件是否已真正刪除（呼叫端據此清掉隱藏清單中的殘留 ID）。
+pub fn finalize_removal(item: &PendingRemoval, paths: &RemovalPaths) -> bool {
     if !item.staged_package {
         // 內建套件只是隱藏（可還原），不刪除使用者資料
-        return;
+        return false;
     }
-    finalize_staged_id(&item.widget_id, paths);
+    finalize_staged_id(&item.widget_id, paths)
 }
 
-fn finalize_staged_id(widget_id: &str, paths: &RemovalPaths) {
+fn finalize_staged_id(widget_id: &str, paths: &RemovalPaths) -> bool {
     if let Err(err) = finalize_staged_removal(widget_id, &paths.user_packages_dir) {
         tracing::warn!(id = %widget_id, error = %err, "刪除已移除的小工具套件失敗");
-        return;
+        return false;
     }
     if paths.user_packages_dir.join(widget_id).is_dir() {
         tracing::info!(id = %widget_id, "小工具已重新安裝，保留其設定與信任紀錄");
-        return;
+        return false;
     }
     purge_widget_user_data(widget_id, paths);
     tracing::info!(id = %widget_id, "已刪除小工具套件與其本機資料");
+    true
 }
 
 /// 復原暫存的套件資料夾；成功（或沒有要復原的檔案）時回傳 `true`。
@@ -201,11 +203,12 @@ pub fn restore_removal(item: &PendingRemoval, paths: &RemovalPaths) -> bool {
     }
 }
 
-/// 啟動時完成上次未完成的刪除（上次在「復原」期間結束或異常終止）。
-pub fn finalize_leftover_removals(paths: &RemovalPaths) {
-    for widget_id in pending_staged_removals(&paths.user_packages_dir) {
-        finalize_staged_id(&widget_id, paths);
-    }
+/// 啟動時完成上次未完成的刪除（上次在「復原」期間結束或異常終止）；回傳真正刪除的 ID。
+pub fn finalize_leftover_removals(paths: &RemovalPaths) -> Vec<String> {
+    pending_staged_removals(&paths.user_packages_dir)
+        .into_iter()
+        .filter(|widget_id| finalize_staged_id(widget_id, paths))
+        .collect()
 }
 
 #[cfg(test)]
@@ -267,7 +270,10 @@ mod tests {
         fs::write(paths.configs_dir.join(format!("{id}.toml")), "x").expect("config");
         fs::write(paths.configs_dir.join("com.example.other.toml"), "y").expect("other");
 
-        finalize_removal(&PendingRemoval::new(id, true, false, true), &paths);
+        assert!(finalize_removal(
+            &PendingRemoval::new(id, true, false, true),
+            &paths
+        ));
         assert!(!staged.exists());
         assert!(!paths.data_root.join(id).exists());
         assert!(!paths.configs_dir.join(format!("{id}.toml")).exists());
@@ -277,7 +283,7 @@ mod tests {
         fs::create_dir_all(&staged).expect("staged again");
         fs::create_dir_all(paths.user_packages_dir.join(id)).expect("reinstalled");
         fs::write(paths.configs_dir.join(format!("{id}.toml")), "x").expect("config");
-        finalize_leftover_removals(&paths);
+        assert_eq!(finalize_leftover_removals(&paths), Vec::<String>::new());
         assert!(!staged.exists());
         assert!(paths.configs_dir.join(format!("{id}.toml")).exists());
         let _ = fs::remove_dir_all(&root);

@@ -7,6 +7,9 @@
 //! - **嚴格遵守 `#![forbid(unsafe_code)]`**：所有 Win32 / `DirectX` / 遙測 FFI 邊界集中於底層 crate。
 
 #![forbid(unsafe_code)]
+// 發行版是 Windows（GUI）子系統：從開始功能表或開機啟動不會跳出主控台視窗。
+// 從終端執行自檢、預覽、稽核等模式時由 `attach_parent_console` 接回父主控台輸出。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod background;
 mod diagnostics;
@@ -45,29 +48,31 @@ use deskkit_desktop::{
     AutostartState, BackdropMode, DesktopError, DesktopShellHandles, DropPreviewWindow, GridConfig,
     HealthStatus, InstanceClaim, MonitorDescriptor, MonitorId, PersistedLayout,
     ProcessHealthLimits, ProcessMetricsSnapshot, RectI32, RegistryValueLocation,
-    SINGLE_INSTANCE_MUTEX_NAME, SystemTrayHost, TrayCommand, WidgetMenuCommand, WidgetPlacement,
-    WidgetWindow, WidgetWindowConfig, Win32Hwnd, build_accessible_summary,
-    build_widget_menu_entries, claim_single_instance, compute_topology_fingerprint,
-    default_layout_path, desktop_icon_fingerprint, enable_per_monitor_dpi_v2,
-    enumerate_desktop_icon_rects, enumerate_monitors, evaluate_process_health,
-    find_monitor_for_rect, format_topology_summary, install_crash_diagnostics_hook,
-    is_desktop_foreground, is_monitor_covered_by_fullscreen, is_standalone_console,
-    is_system_high_contrast, is_system_light_theme, load_layout, locate_desktop_shell,
-    lock_workstation, monitor_id_for_window, notify_running_instance, open_folder_in_explorer,
-    open_safe_external_uri, open_task_manager, pick_folder_dialog, pick_package_folder_dialog,
+    SINGLE_INSTANCE_MUTEX_NAME, StartupApproval, SystemTrayHost, TrayCommand, WidgetMenuCommand,
+    WidgetPlacement, WidgetWindow, WidgetWindowConfig, Win32Hwnd, attach_parent_console,
+    build_accessible_summary, build_widget_menu_entries, claim_single_instance,
+    compute_topology_fingerprint, default_layout_path, desktop_icon_fingerprint,
+    enable_per_monitor_dpi_v2, enumerate_desktop_icon_rects, enumerate_monitors,
+    evaluate_process_health, find_monitor_for_rect, format_topology_summary,
+    install_crash_diagnostics_hook, is_desktop_foreground, is_monitor_covered_by_fullscreen,
+    is_standalone_console, is_system_high_contrast, is_system_light_theme, load_layout,
+    locate_desktop_shell, lock_workstation, monitor_id_for_window, notify_running_instance,
+    open_folder_in_explorer, open_safe_external_uri, open_task_manager,
+    open_windows_startup_settings, pick_folder_dialog, pick_package_folder_dialog,
     primary_monitor_work_area, pump_pending_messages, query_autostart, query_desktop_icon_layout,
-    query_fullscreen_pause_state, query_windows_build_number, resolve_effective_theme,
-    sample_process_health, save_layout_atomic, set_autostart, show_error_dialog,
-    show_note_input_dialog, show_widget_context_menu, wait_for_dwm_vsync, wait_for_ui_event,
-    write_clipboard_text,
+    query_fullscreen_pause_state, query_startup_approval, query_windows_build_number,
+    resolve_effective_theme, sample_process_health, save_layout_atomic, set_autostart,
+    show_error_dialog, show_note_input_dialog, show_widget_context_menu, wait_for_dwm_vsync,
+    wait_for_ui_event, write_clipboard_text,
 };
 use deskkit_render::layout::hit_test_action;
 use deskkit_render::{
-    ApproxTextMeasurer, AutostartView, DrawPrimitive, FrameDiffCache, ManagerActionTrigger,
-    ManagerCenterInput, ManagerConsentView, ManagerHostCallbacks, ManagerHostEvent,
-    ManagerTaskStatus, ManagerWidgetEntry, OffscreenRenderer, PaintResourceCache, RenderError,
-    RenderPacket, SharedGpuDevice, WallpaperBlurCache, WidgetAnimator, WidgetSurface,
-    compute_layout_flat, render_manager_preview_png, show_manager_center,
+    ApproxTextMeasurer, AutostartView, DrawPrimitive, FrameDiffCache, HighContrastPalette,
+    ManagerActionTrigger, ManagerCenterInput, ManagerConsentView, ManagerHostCallbacks,
+    ManagerHostEvent, ManagerPreviewOverlay, ManagerTaskStatus, ManagerWidgetEntry,
+    OffscreenRenderer, PaintResourceCache, RenderError, RenderPacket, SharedGpuDevice,
+    WallpaperBlurCache, WidgetAnimator, WidgetSurface, compute_layout_flat,
+    render_manager_preview_png_with, show_manager_center,
 };
 use deskkit_runtime::{
     ComponentFrameContext, HostActionRequest, QueuedHostAction, RuntimeError, SandboxLimits,
@@ -182,6 +187,8 @@ struct ActiveWidget {
     covered: bool,
     /// 宿主動作的觸發條件狀態（背景同步的最小間隔與延後中的請求）
     action_gate: HostActionThrottle<HostActionRequest>,
+    /// 目前桌面上顯示的是熔斷隔離卡片（熔斷狀態改變時要重繪）
+    isolated_shown: bool,
 }
 
 /// 暫停（隱藏、鎖定、睡眠、全螢幕）結束時呼叫：所有小工具立即喚醒並重繪，不停留在暫停前的畫面。
@@ -783,6 +790,63 @@ fn undo_removal_in_layout(persisted: &mut PersistedLayout, item: &PendingRemoval
     }
 }
 
+/// 使用者安裝的套件真正刪除後，「已移除的內建套件」清單是否還要留著這個 ID：
+/// 只有仍有同 ID 的內建套件時才保留（讓內建版本維持隱藏）；否則移除。回傳清單是否改變。
+fn forget_removed_id(persisted: &mut PersistedLayout, widget_id: &str, has_bundled: bool) -> bool {
+    if has_bundled {
+        return false;
+    }
+    let before = persisted.removed_bundled.len();
+    persisted.removed_bundled.retain(|id| id != widget_id);
+    before != persisted.removed_bundled.len()
+}
+
+/// 內建套件目錄中是否有這個 ID 的套件。
+fn bundled_package_exists(search_dirs: &[(PathBuf, PackageSource)], widget_id: &str) -> bool {
+    let bundled: Vec<(PathBuf, PackageSource)> = search_dirs
+        .iter()
+        .filter(|(_, source)| *source == PackageSource::Bundled)
+        .cloned()
+        .collect();
+    PackageRegistry::discover(&bundled).get(widget_id).is_some()
+}
+
+/// 已刪除（套件資料夾已不存在）的第三方 ID 從「已移除的內建套件」清單移除並存檔。
+fn forget_finalized_ids<'a>(
+    ids: impl IntoIterator<Item = &'a str>,
+    search_dirs: &[(PathBuf, PackageSource)],
+    persisted: &mut PersistedLayout,
+    layout_path: &Path,
+) {
+    let mut changed = false;
+    for id in ids {
+        changed |= forget_removed_id(persisted, id, bundled_package_exists(search_dirs, id));
+    }
+    if changed {
+        if let Err(err) = save_layout_atomic(layout_path, persisted) {
+            tracing::warn!(error = %err, "更新已移除套件清單失敗");
+        }
+    }
+}
+
+/// 「復原」時限已過：真正刪除套件與其本機資料，並清掉它在隱藏清單中的殘留 ID。
+fn finalize_removal_and_forget(
+    item: &PendingRemoval,
+    paths: &RemovalPaths,
+    search_dirs: &[(PathBuf, PackageSource)],
+    persisted: &mut PersistedLayout,
+    layout_path: &Path,
+) {
+    if removal::finalize_removal(item, paths) {
+        forget_finalized_ids(
+            [item.widget_id.as_str()],
+            search_dirs,
+            persisted,
+            layout_path,
+        );
+    }
+}
+
 /// 把新安裝的套件 ID 從「已移除的內建套件」清單移除並加入啟用清單（剛安裝的小工具直接啟用）。
 fn enable_newly_installed(persisted: &mut PersistedLayout, widget_id: &str) {
     persisted.removed_bundled.retain(|id| id != widget_id);
@@ -1018,7 +1082,9 @@ fn print_usage() {
     println!(
         "      --packages-dir <目錄>   額外指定獨立小工具套件目錄（預設掃描使用者與內建套件）"
     );
-    println!("      --theme <主題>          dark | light | tinted | high-contrast");
+    println!(
+        "      --theme <主題>          dark | light | tinted | high-contrast（搭配 --render-preview 時只輸出該主題的小工具預覽）"
+    );
     println!("      --backdrop <方案>       self | dwm");
     println!("      --seconds <秒數>        執行指定秒數後自動退出");
     println!("      --dry-run               無頭端對端套件與沙盒管線自檢");
@@ -1043,10 +1109,65 @@ fn wait_for_enter_before_exit() {
     let _ = stdin.lock().read_line(&mut line);
 }
 
+/// 這次執行是否需要把輸出送回啟動它的終端（自檢、預覽、稽核、壓測、說明與除錯模式）。
+const fn wants_terminal_output(opts: &CliOptions) -> bool {
+    !is_resident_mode(opts) || opts.show_help || opts.debug || opts.log_file.is_some()
+}
+
+/// 啟動失敗時要怎麼告知使用者。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureNotice {
+    /// 寫到終端（有終端可看）
+    Terminal,
+    /// 錯誤對話框（從開始功能表、開機啟動等沒有終端的情況）
+    Dialog,
+}
+
+/// 常駐模式且沒有可輸出的終端時以對話框告知；其餘情況輸出到終端（腳本也據此判斷結束碼）。
+const fn failure_notice(resident: bool, has_terminal: bool) -> FailureNotice {
+    if resident && !has_terminal {
+        FailureNotice::Dialog
+    } else {
+        FailureNotice::Terminal
+    }
+}
+
+/// 找不到任何可載入的小工具套件（安裝不完整）。
+#[derive(Debug)]
+struct NoPackagesInstalled;
+
+impl std::fmt::Display for NoPackagesInstalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "未發現任何已安裝小工具套件（請先執行 scripts/build-widgets-aot.ps1 或 wgt install <pkg-dir>）",
+        )
+    }
+}
+
+impl std::error::Error for NoPackagesInstalled {}
+
+/// 給一般使用者看的啟動失敗說明（對話框用）。
+fn startup_failure_dialog_text(err: &anyhow::Error) -> String {
+    let log_dir = logging::default_log_dir();
+    if err.downcast_ref::<NoPackagesInstalled>().is_some() {
+        format!(
+            "找不到任何小工具，DeskKit 無法啟動。\n\n安裝可能不完整，請重新執行 DeskKit 安裝程式。\n\n詳細記錄：{}",
+            log_dir.display()
+        )
+    } else {
+        format!(
+            "DeskKit 啟動時發生錯誤，已停止執行。\n\n{err:#}\n\n詳細記錄：{}",
+            log_dir.display()
+        )
+    }
+}
+
 fn main() -> ExitCode {
     let process_started = Instant::now();
     let args: Vec<String> = env::args().collect();
     let opts = CliOptions::parse(&args);
+    // GUI 子系統下從終端執行時接回父主控台；被腳本以管線擷取時輸出照常流向管線
+    let has_terminal = wants_terminal_output(&opts) && attach_parent_console();
 
     if opts.show_help {
         print_usage();
@@ -1082,6 +1203,12 @@ fn main() -> ExitCode {
         }
         Err(err) => {
             tracing::error!(error = %format!("{err:#}"), "DeskKit 啟動或執行失敗");
+            // 常駐模式平常不碰主控台；失敗時才看看是否有終端可輸出（除錯建置、從終端啟動）
+            let can_print = has_terminal || attach_parent_console();
+            if failure_notice(is_resident_mode(&opts), can_print) == FailureNotice::Dialog {
+                show_error_dialog("DeskKit 無法啟動", &startup_failure_dialog_text(&err));
+                return ExitCode::FAILURE;
+            }
             eprintln!("\n[DeskKit 錯誤] {err:#}");
             eprintln!(
                 "  請確認已建置或安裝至少一個獨立小工具套件（scripts\\build-widgets-aot.ps1 或 wgt install）"
@@ -1170,9 +1297,7 @@ fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
     }
 
     if registry.is_empty() {
-        bail!(
-            "未發現任何已安裝小工具套件（請先執行 scripts/build-widgets-aot.ps1 或 wgt install <pkg-dir>）"
-        );
+        return Err(anyhow::Error::new(NoPackagesInstalled));
     }
 
     if opts.dry_run {
@@ -1324,10 +1449,16 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         data_root: default_widget_data_root(),
         trust_path: local_trust_path(opts),
     };
-    removal::finalize_leftover_removals(&removal_paths);
+    let leftover = removal::finalize_leftover_removals(&removal_paths);
     let mut removals = RemovalQueue::default();
     // 使用者移除的內建小工具不出現在註冊表中（可於管理中心還原）
     let search_dirs = resolve_package_search_dirs(opts.packages_dir.as_deref());
+    forget_finalized_ids(
+        leftover.iter().map(String::as_str),
+        &search_dirs,
+        &mut persisted,
+        &layout_path,
+    );
     let mut registry =
         PackageRegistry::discover_excluding_bundled(&search_dirs, &persisted.removed_bundled);
     let mut active_theme = effective_theme(opts, &persisted);
@@ -1339,10 +1470,23 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     let mut power_suspended = false;
     let mut drop_preview = DropPreviewWindow::try_create();
 
-    let mut tray = SystemTrayHost::create(locked, active_theme).ok();
+    // 系統匣建立失敗（例如開機時 Explorer 尚未就緒）不結束程式：主迴圈依退避定期重試，
+    // 期間啟動時開啟管理中心照常處理
+    let mut tray_retry = RetryBackoff::new(TRAY_RETRY_BASE, TRAY_RETRY_MAX);
+    let mut tray = match SystemTrayHost::create(locked, active_theme) {
+        Ok(host) => Some(host),
+        Err(err) => {
+            let wait = tray_retry.record_failure(Instant::now());
+            tracing::warn!(error = %err, retry_in_ms = wait.as_millis(), "無法建立系統匣，稍後重試");
+            None
+        }
+    };
     if let Some(ref mut tray_host) = tray {
         tray_host.set_theme_follows_system(theme_follows_system(opts, &persisted));
     }
+    // GPU 裝置遺失後重建失敗時不結束主迴圈：依退避重試
+    let mut gpu_lost: Option<String> = None;
+    let mut gpu_retry = RetryBackoff::new(GPU_RETRY_BASE, GPU_RETRY_MAX);
 
     let mut gpu = SharedGpuDevice::new()?;
     let mut wallpaper = if opts.backdrop == BackdropMode::SelfBlurredWallpaper {
@@ -1507,11 +1651,16 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     .unwrap_or(500)
                     .min(idle_ms)
             });
-            // 有等待刪除的移除時至少每秒醒來一次，逾時後準時刪除
-            let wait_ms = if removals.is_empty() {
-                wait_ms
-            } else {
+            // 有等待刪除的移除、GPU 裝置待重建、系統匣（或其圖示）待重建，或小工具有尚未寫入的
+            // KV 時至少每秒醒來一次，到期後準時處理
+            let needs_tick = !removals.is_empty()
+                || gpu_lost.is_some()
+                || !tray.as_ref().is_some_and(SystemTrayHost::is_tray_active)
+                || widgets.iter().any(|w| w.sandbox.has_unsaved_storage());
+            let wait_ms = if needs_tick {
                 wait_ms.min(1000)
+            } else {
+                wait_ms
             };
             wait_for_ui_event(wait_ms);
         }
@@ -1540,7 +1689,17 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
 
         // 「復原」時限已過的移除：真正刪除套件與其本機資料
         for item in removals.take_due(Instant::now()) {
-            removal::finalize_removal(&item, &removal_paths);
+            finalize_removal_and_forget(
+                &item,
+                &removal_paths,
+                &search_dirs,
+                &mut persisted,
+                &layout_path,
+            );
+        }
+        // 小工具在最小寫入間隔內的 KV 變更：間隔到期後寫入（暫停、移除與結束時另外立即寫入）
+        for w in &mut widgets {
+            w.sandbox.flush_storage_if_due();
         }
 
         // 管理中心在背景工作完成前就被關閉時，結果在這裡於 UI 執行緒套用（最多延遲一個等待週期）
@@ -1627,11 +1786,33 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
 
         // 0. 處理系統匣與 macOS 管理中心（動態獨立小工具設定 + 套件獨立安裝/升級/移除）
         let mut quit_requested = false;
-        if let Some(ref mut tray_host) = tray {
-            let mut commands = tray_host.drain_commands();
-            if std::mem::take(&mut open_manager_on_start) {
-                commands.insert(0, TrayCommand::OpenManager);
+        if tray.is_none() && tray_retry.due(Instant::now()) {
+            match SystemTrayHost::create(locked, active_theme) {
+                Ok(host) => {
+                    tray_retry.record_success();
+                    tracing::info!("已重新建立系統匣");
+                    tray = Some(host);
+                }
+                Err(err) => {
+                    let wait = tray_retry.record_failure(Instant::now());
+                    tracing::warn!(
+                        error = %err,
+                        attempts = tray_retry.failures(),
+                        retry_in_ms = wait.as_millis(),
+                        "無法建立系統匣，稍後重試"
+                    );
+                }
             }
+        }
+        if let Some(tray_host) = tray.as_mut() {
+            // 圖示註冊失敗（Explorer 尚未就緒）時補註冊；Explorer 重啟由 TaskbarCreated 處理
+            tray_host.ensure_icon();
+        }
+        {
+            let commands = pending_tray_commands(
+                tray.as_mut().map(SystemTrayHost::drain_commands),
+                std::mem::take(&mut open_manager_on_start),
+            );
             for cmd in commands {
                 match cmd {
                     TrayCommand::OpenManager => {
@@ -1748,6 +1929,12 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             "DeskKit 無法開啟日誌資料夾",
                                             &format!("日誌資料夾尚未建立：{}", dir.display()),
                                         );
+                                    }
+                                    false
+                                }
+                                ManagerHostEvent::OpenStartupSettings => {
+                                    if !open_windows_startup_settings() {
+                                        tracing::warn!("無法開啟 Windows 啟動設定");
                                     }
                                     false
                                 }
@@ -2273,8 +2460,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     TrayCommand::Quit => quit_requested = true,
                 }
             }
-            tray_host.set_theme_follows_system(theme_follows_system(opts, &persisted));
-            tray_host.sync_menu_state(hidden_all, peeking, locked, active_theme);
+            if let Some(tray_host) = tray.as_mut() {
+                tray_host.set_theme_follows_system(theme_follows_system(opts, &persisted));
+                tray_host.sync_menu_state(hidden_all, peeking, locked, active_theme);
+            }
         }
         if quit_requested {
             break;
@@ -2386,34 +2575,149 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             &mut dummy_d,
         );
         if let Some(reason) = device_lost {
-            tracing::warn!(reason = %reason, "偵測到 GPU 裝置遺失，開始重建所有表面");
-            gpu = SharedGpuDevice::new()?;
-            paint_resources = PaintResourceCache::new(&gpu);
-            if opts.backdrop == BackdropMode::SelfBlurredWallpaper {
-                wallpaper = WallpaperBlurCache::try_build_from_desktop(
-                    &gpu,
-                    u32::try_from(wallpaper_area.width).unwrap_or(1920),
-                    u32::try_from(wallpaper_area.height).unwrap_or(1080),
-                    28.0,
-                )
-                .ok()
-                .flatten();
+            if gpu_lost.is_none() {
+                tracing::warn!(reason = %reason, "偵測到 GPU 裝置遺失，開始重建所有表面");
             }
-            for w in &mut widgets {
-                let (surface_w, surface_h) = w.window.surface_size_px();
-                w.surface = WidgetSurface::attach(&gpu, w.window.hwnd(), surface_w, surface_h)?;
-                w.diff_cache = FrameDiffCache::default();
-                w.dirty = true;
+            gpu_lost = Some(reason);
+        }
+        if gpu_lost.is_some() && gpu_retry.due(Instant::now()) {
+            match rebuild_gpu_resources(opts, wallpaper_area, &mut widgets) {
+                Ok((new_gpu, new_paint, new_wallpaper)) => {
+                    gpu = new_gpu;
+                    paint_resources = new_paint;
+                    wallpaper = new_wallpaper;
+                    gpu_lost = None;
+                    gpu_retry.record_success();
+                    tracing::info!("GPU 裝置與所有小工具表面已重建");
+                }
+                Err(err) => {
+                    let wait = gpu_retry.record_failure(Instant::now());
+                    tracing::warn!(
+                        error = %format!("{err:#}"),
+                        attempts = gpu_retry.failures(),
+                        retry_in_ms = wait.as_millis(),
+                        "GPU 裝置重建失敗，稍後重試"
+                    );
+                }
             }
         }
     }
 
     drop(worker);
+    // 結束前寫入所有小工具尚未寫入的 KV（不受最小寫入間隔限制）
+    for w in &mut widgets {
+        w.sandbox.flush_storage();
+    }
     // 結束前完成仍在「復原」期間的移除
     for item in removals.take_all() {
-        removal::finalize_removal(&item, &removal_paths);
+        finalize_removal_and_forget(
+            &item,
+            &removal_paths,
+            &search_dirs,
+            &mut persisted,
+            &layout_path,
+        );
     }
     Ok(())
+}
+
+/// 系統匣建立失敗後第一次重試的等待時間。
+const TRAY_RETRY_BASE: Duration = Duration::from_secs(2);
+/// 系統匣重試間隔上限。
+const TRAY_RETRY_MAX: Duration = Duration::from_secs(60);
+/// GPU 裝置重建失敗後第一次重試的等待時間。
+const GPU_RETRY_BASE: Duration = Duration::from_secs(1);
+/// GPU 裝置重建重試間隔上限。
+const GPU_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// 失敗後依指數退避重試的排程（系統匣與 GPU 裝置重建共用；時間由呼叫端傳入，可單元測試）。
+#[derive(Debug, Clone)]
+struct RetryBackoff {
+    base: Duration,
+    max: Duration,
+    failures: u32,
+    next_at: Option<Instant>,
+}
+
+impl RetryBackoff {
+    const fn new(base: Duration, max: Duration) -> Self {
+        Self {
+            base,
+            max,
+            failures: 0,
+            next_at: None,
+        }
+    }
+
+    /// 現在是否該嘗試（從未失敗，或退避時間已到）。
+    fn due(&self, now: Instant) -> bool {
+        self.next_at.is_none_or(|at| now >= at)
+    }
+
+    /// 記錄一次失敗，回傳下一次嘗試前要等多久（每次加倍，上限 `max`）。
+    fn record_failure(&mut self, now: Instant) -> Duration {
+        self.failures = self.failures.saturating_add(1);
+        let factor = 1u32 << self.failures.saturating_sub(1).min(16);
+        let wait = self.base.saturating_mul(factor).min(self.max);
+        self.next_at = Some(now + wait);
+        wait
+    }
+
+    /// 成功：清除失敗計數。
+    const fn record_success(&mut self) {
+        self.failures = 0;
+        self.next_at = None;
+    }
+
+    const fn failures(&self) -> u32 {
+        self.failures
+    }
+}
+
+/// 這一輪要處理的系統匣指令：系統匣不存在時（建立失敗、等待重試）仍處理啟動時開啟管理中心，
+/// 開啟管理中心排在最前面。
+fn pending_tray_commands(
+    drained: Option<Vec<TrayCommand>>,
+    open_manager: bool,
+) -> Vec<TrayCommand> {
+    let mut commands = drained.unwrap_or_default();
+    if open_manager {
+        commands.insert(0, TrayCommand::OpenManager);
+    }
+    commands
+}
+
+/// GPU 裝置遺失後重建共用裝置、繪圖資源、自模糊桌布與所有小工具表面。
+fn rebuild_gpu_resources(
+    opts: &CliOptions,
+    wallpaper_area: RectI32,
+    widgets: &mut [ActiveWidget],
+) -> Result<(
+    SharedGpuDevice,
+    PaintResourceCache,
+    Option<WallpaperBlurCache>,
+)> {
+    let gpu = SharedGpuDevice::new()?;
+    let paint_resources = PaintResourceCache::new(&gpu);
+    let wallpaper = if opts.backdrop == BackdropMode::SelfBlurredWallpaper {
+        WallpaperBlurCache::try_build_from_desktop(
+            &gpu,
+            u32::try_from(wallpaper_area.width).unwrap_or(1920),
+            u32::try_from(wallpaper_area.height).unwrap_or(1080),
+            28.0,
+        )
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    for w in widgets {
+        let (surface_w, surface_h) = w.window.surface_size_px();
+        w.surface = WidgetSurface::attach(&gpu, w.window.hwnd(), surface_w, surface_h)?;
+        w.diff_cache = FrameDiffCache::default();
+        w.dirty = true;
+    }
+    Ok((gpu, paint_resources, wallpaper))
 }
 
 /// 單幀桌面小工具互動、磁吸落點預覽、彈簧歸位、遙測同步與繪製核心。
@@ -2780,7 +3084,11 @@ fn build_manager_input(
                 || load_widget_config(configs_dir, &pkg.manifest),
                 |w| w.config_values.clone(),
             );
-            let status_note = widget_notes.get(pkg.id()).cloned();
+            let status_note = widget_notes.get(pkg.id()).cloned().or_else(|| {
+                active
+                    .filter(|w| w.sandbox.circuit_breaker().is_open())
+                    .map(|_| NOTE_ISOLATED.to_string())
+            });
             ManagerWidgetEntry {
                 manifest: pkg.manifest.clone(),
                 source: pkg.source,
@@ -2799,6 +3107,7 @@ fn build_manager_input(
         theme_follows_system: persisted.theme_follows_system,
         system_light: is_system_light_theme(),
         system_high_contrast: is_system_high_contrast(),
+        high_contrast_palette: None,
         show_welcome: persisted.welcome_pending,
         initial_widget_id: None,
         pending_consent: None,
@@ -2817,22 +3126,46 @@ fn build_manager_input(
 /// 一般說明：開關下方顯示的文字。
 const AUTOSTART_CAPTION: &str = "登入 Windows 後自動開啟 DeskKit";
 
-/// 把從登錄檔讀回的自動啟動狀態轉成管理中心的開關顯示。
-fn autostart_view_from(state: &Result<AutostartState, String>) -> AutostartView {
+/// 開關已開啟、但使用者在 Windows 的啟動設定中停用了 DeskKit 時的說明。
+const AUTOSTART_BLOCKED_CAPTION: &str = "已在 Windows 的啟動設定中停用";
+
+/// 把從登錄檔讀回的自動啟動狀態（與 Windows 啟動設定中的狀態）轉成管理中心的開關顯示。
+///
+/// `Run` 有值、但 Windows「啟動」設定把 DeskKit 關掉時，登入後不會啟動：開關仍顯示實際的 `Run` 狀態，
+/// 說明改為「已在 Windows 的啟動設定中停用」並提供「開啟 Windows 啟動設定」按鈕。DeskKit 不改寫該設定。
+fn autostart_view_from(
+    state: &Result<AutostartState, String>,
+    approval: StartupApproval,
+) -> AutostartView {
     match state {
+        Ok(AutostartState::Enabled) if approval == StartupApproval::DisabledByUser => {
+            AutostartView {
+                enabled: true,
+                caption: AUTOSTART_BLOCKED_CAPTION.to_string(),
+                blocked_by_windows: true,
+            }
+        }
         Ok(AutostartState::Enabled | AutostartState::Disabled) => AutostartView {
             enabled: matches!(state, Ok(AutostartState::Enabled)),
             caption: AUTOSTART_CAPTION.to_string(),
+            blocked_by_windows: false,
         },
         Ok(AutostartState::OtherLocation(command)) => AutostartView {
             enabled: false,
             caption: format!("目前會啟動另一份 DeskKit（{command}）；開啟後改為啟動這一份"),
+            blocked_by_windows: false,
         },
         Err(err) => AutostartView {
             enabled: false,
             caption: format!("無法讀取開機啟動設定：{err}"),
+            blocked_by_windows: false,
         },
     }
+}
+
+/// 讀取 Windows 啟動設定中 DeskKit 的狀態（只讀）。
+fn current_startup_approval() -> StartupApproval {
+    query_startup_approval(&RegistryValueLocation::startup_approved_run())
 }
 
 /// 目前執行檔的完整路徑（自動啟動寫入的值）。
@@ -2850,7 +3183,7 @@ fn current_autostart_view() -> AutostartView {
         query_autostart(&RegistryValueLocation::current_user_run(), &exe)
             .map_err(|e| desktop_err_text(&e))
     });
-    autostart_view_from(&state)
+    autostart_view_from(&state, current_startup_approval())
 }
 
 /// 切換自動啟動，回傳從登錄檔讀回的實際狀態。
@@ -2863,7 +3196,7 @@ fn toggle_autostart(enable: bool) -> AutostartView {
         Ok(actual) => tracing::info!(enable, state = ?actual, "已變更登入時自動啟動"),
         Err(err) => tracing::warn!(enable, error = %err, "無法變更登入時自動啟動"),
     }
-    autostart_view_from(&state)
+    autostart_view_from(&state, current_startup_approval())
 }
 
 /// 執行管理中心中各小工具觸發的專屬動作並處理其 Host API 回呼。
@@ -3451,6 +3784,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
     let live_batch = hub.tick(now_ms).clone();
     let preview_performance = collect_preview_performance(&mut hub, now_ms);
     let configs_dir = default_widget_configs_dir();
+    let (preview_base_theme, preview_themes) = preview_widget_themes(opts.theme_explicit);
 
     for (pkg_index, pkg) in registry.all().into_iter().enumerate() {
         let (mut sandbox, preview_config) = load_package_sandbox(&wasm_host, pkg, &configs_dir)?;
@@ -3458,12 +3792,14 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
 
         let safe_name = pkg.id().replace('.', "_");
         let default_size = pkg.manifest.widget.default_size;
-        // 每個小工具輸出：預設尺寸深色無桌布基準圖，以及「全部支援尺寸 × 深／淺色」帶實際自模糊桌布的變體
+        // 每個小工具輸出：預設尺寸無桌布基準圖，以及「全部支援尺寸 × 主題」帶實際自模糊桌布的變體。
+        // 指定 --theme 時基準圖與變體只用該主題；未指定時基準圖為深色、變體輸出深淺兩色
         let mut variants: Vec<(WidgetSize, ThemeMode, bool)> =
-            vec![(default_size, ThemeMode::Dark, false)];
+            vec![(default_size, preview_base_theme, false)];
         for size in &pkg.manifest.widget.sizes {
-            variants.push((*size, ThemeMode::Dark, true));
-            variants.push((*size, ThemeMode::Light, true));
+            for theme in &preview_themes {
+                variants.push((*size, *theme, true));
+            }
         }
         for (slot, (size, theme, glass)) in variants.into_iter().enumerate() {
             let (w_dip, h_dip) = size.dip_dimensions();
@@ -3502,11 +3838,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
             let frame = offscreen.render_to_frame(&gpu, &packet, backdrop)?;
             let path = if glass {
                 let (cols, rows) = size.grid_span();
-                let theme_tag = if theme == ThemeMode::Light {
-                    "light"
-                } else {
-                    "dark"
-                };
+                let theme_tag = preview_theme_tag(theme);
                 out_dir
                     .join("variants")
                     .join(format!("{safe_name}_{cols}x{rows}_{theme_tag}.png"))
@@ -3524,7 +3856,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
             );
         }
 
-        // 每個「顯示風格」選項 × 全部支援尺寸（深色、帶自模糊桌布），供逐一檢視各種樣式組合
+        // 每個「顯示風格」選項 × 全部支援尺寸（基準主題、帶自模糊桌布），供逐一檢視各種樣式組合
         for field in pkg.manifest.config.iter().filter(|f| {
             f.field_type == ConfigFieldType::Choice
                 && matches!(
@@ -3544,7 +3876,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                         width_dip: w_dip,
                         height_dip: h_dip,
                         dpi_scale: 1.5,
-                        theme: ThemeMode::Dark,
+                        theme: preview_base_theme,
                         accent_rgba: 0x0A84_FFFF,
                         timestamp_ms: now_ms,
                     })?;
@@ -3552,7 +3884,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                         width_dip: w_dip,
                         height_dip: h_dip,
                         dpi_scale: 1.5,
-                        theme: ThemeMode::Dark,
+                        theme: preview_base_theme,
                         screen_origin_px: (
                             160 + i32::try_from((pkg_index * 7 + slot * 3) % 9).unwrap_or(0) * 190,
                             120 + i32::try_from((pkg_index * 5 + slot) % 4).unwrap_or(0) * 170,
@@ -3582,6 +3914,25 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
     render_manager_previews(&gpu, registry, &configs_dir, out_dir)
 }
 
+/// `--render-preview` 小工具預覽的主題：指定 `--theme` 時基準圖與變體都用該主題；
+/// 未指定時基準圖為深色、變體輸出深淺兩色。回傳 `(基準主題, 變體主題)`。
+fn preview_widget_themes(explicit: Option<ThemeMode>) -> (ThemeMode, Vec<ThemeMode>) {
+    explicit.map_or_else(
+        || (ThemeMode::Dark, vec![ThemeMode::Dark, ThemeMode::Light]),
+        |theme| (theme, vec![theme]),
+    )
+}
+
+/// 預覽檔名中的主題標記。
+const fn preview_theme_tag(theme: ThemeMode) -> &'static str {
+    match theme {
+        ThemeMode::Dark => "dark",
+        ThemeMode::Light => "light",
+        ThemeMode::Tinted => "tinted",
+        ThemeMode::HighContrast => "high-contrast",
+    }
+}
+
 /// 管理中心預覽圖的基準輸入（全部啟用、深色、手動主題）。
 fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> ManagerCenterInput {
     let preview_monitors = enumerate_monitors();
@@ -3606,6 +3957,7 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
         theme_follows_system: false,
         system_light: false,
         system_high_contrast: false,
+        high_contrast_palette: None,
         show_welcome: false,
         initial_widget_id: None,
         pending_consent: None,
@@ -3623,6 +3975,7 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
         autostart: AutostartView {
             enabled: false,
             caption: AUTOSTART_CAPTION.to_string(),
+            blocked_by_windows: false,
         },
     }
 }
@@ -3661,54 +4014,14 @@ fn render_manager_previews(
     out_dir: &Path,
 ) -> Result<()> {
     let base = preview_manager_input(registry, configs_dir);
-    let mut light = base.clone();
-    light.theme = ThemeMode::Light;
-
-    let mut welcome = base.clone();
-    welcome.show_welcome = true;
-    welcome.theme_follows_system = true;
-    let mut empty = base.clone();
-    for entry in &mut empty.widgets {
-        entry.enabled = false;
-    }
-    let mut failed = base.clone();
-    if let Some(entry) = failed.widgets.get_mut(1) {
-        entry.status_note = Some(NOTE_LOAD_FAILED.to_string());
-        entry.load_failed = true;
-    }
-    let mut high_contrast = base.clone();
-    high_contrast.system_high_contrast = true;
-    let mut consent = base.clone();
-    consent.pending_consent = preview_consent_view(registry);
-    let mut consent_light = consent.clone();
-    consent_light.theme = ThemeMode::Light;
-
-    let mut shots: Vec<(&ManagerCenterInput, usize, String)> = Vec::new();
-    for (input, tag) in [(&base, "dark"), (&light, "light")] {
-        shots.push((input, 0, format!("manager_tab0_appearance_{tag}")));
-        shots.push((input, 1, format!("manager_tab1_packages_{tag}")));
-        for widget_idx in 0..4 {
-            shots.push((
-                input,
-                2 + widget_idx,
-                format!("manager_widget{widget_idx}_detail_{tag}"),
-            ));
-        }
-    }
-    shots.push((&welcome, 0, "manager_welcome_dark".to_string()));
-    shots.push((&empty, 0, "manager_empty_dark".to_string()));
-    shots.push((&failed, 1, "manager_load_failed_dark".to_string()));
-    shots.push((&high_contrast, 0, "manager_high_contrast".to_string()));
-    if consent.pending_consent.is_some() {
-        shots.push((&consent, 1, "manager_consent_dark".to_string()));
-        shots.push((&consent_light, 1, "manager_consent_light".to_string()));
-    }
-    for (input, tab_idx, name) in shots {
+    let mut shots = themed_preview_shots(&base, registry);
+    shots.extend(high_contrast_preview_shots(&base));
+    for (input, overlay, tab_idx, name) in shots {
         if tab_idx >= 2 + input.widgets.len() {
             continue;
         }
         let path = out_dir.join(format!("{name}.png"));
-        render_manager_preview_png(gpu, input, tab_idx, 1.5, &path)?;
+        render_manager_preview_png_with(gpu, &input, &overlay, tab_idx, 1.5, &path)?;
         println!(
             "[PREVIEW] 已輸出 {} (分頁 {} @ 150% DPI)",
             path.display(),
@@ -3716,6 +4029,120 @@ fn render_manager_previews(
         );
     }
     Ok(())
+}
+
+/// 一張管理中心預覽圖：輸入、執行期狀態、分頁與檔名（不含副檔名）。
+type PreviewShot = (ManagerCenterInput, ManagerPreviewOverlay, usize, String);
+
+/// 載入失敗的預覽：第 2～4 個小工具分別示範「未受信任」「版本不相容」「檔案損毀」的說明。
+fn preview_failed_input(base: &ManagerCenterInput) -> ManagerCenterInput {
+    let mut failed = base.clone();
+    let failure_reasons = [
+        NOTE_UNTRUSTED.to_string(),
+        deskkit_common::user_messages::compatibility_error_zh(
+            &deskkit_common::CompatibilityError::HostTooOld {
+                id: "天氣 Plus".to_string(),
+                required: deskkit_common::semver::Version::new(0, 9, 0),
+                host: deskkit_common::semver::Version::new(0, 1, 0),
+            },
+        ),
+        NOTE_LOAD_FAILED.to_string(),
+    ];
+    for (entry, reason) in failed.widgets.iter_mut().skip(1).zip(failure_reasons) {
+        entry.status_note = Some(reason);
+        entry.load_failed = true;
+    }
+    failed
+}
+
+/// 深色與淺色各一組的預覽：各分頁、歡迎、空狀態、載入失敗、復原、安裝中、同意面板與被 Windows 停用的自動啟動。
+fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -> Vec<PreviewShot> {
+    let mut welcome = base.clone();
+    welcome.show_welcome = true;
+    let mut empty = base.clone();
+    for entry in &mut empty.widgets {
+        entry.enabled = false;
+    }
+    let failed = preview_failed_input(base);
+    let mut consent = base.clone();
+    consent.pending_consent = preview_consent_view(registry);
+    let mut blocked = base.clone();
+    blocked.autostart = autostart_view_from(
+        &Ok(AutostartState::Enabled),
+        StartupApproval::DisabledByUser,
+    );
+
+    let none = ManagerPreviewOverlay::default();
+    let undo = ManagerPreviewOverlay {
+        undo_widget_id: base.widgets.first().map(|w| w.manifest.widget.id.clone()),
+        ..ManagerPreviewOverlay::default()
+    };
+    let installing = ManagerPreviewOverlay {
+        busy_task: Some("正在安裝「天氣 Plus」…".to_string()),
+        ..ManagerPreviewOverlay::default()
+    };
+
+    let mut shots: Vec<PreviewShot> = Vec::new();
+    for (theme, tag) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
+        let with_theme = |input: &ManagerCenterInput| {
+            let mut themed = input.clone();
+            themed.theme = theme;
+            themed
+        };
+        let mut push = |input: &ManagerCenterInput, overlay: &ManagerPreviewOverlay, tab, name| {
+            shots.push((
+                with_theme(input),
+                overlay.clone(),
+                tab,
+                format!("{name}_{tag}"),
+            ));
+        };
+        push(base, &none, 0, "manager_tab0_appearance");
+        push(base, &none, 1, "manager_tab1_packages");
+        for (widget_idx, name) in [
+            "manager_widget0_detail",
+            "manager_widget1_detail",
+            "manager_widget2_detail",
+            "manager_widget3_detail",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            push(base, &none, 2 + widget_idx, name);
+        }
+        push(&welcome, &none, 0, "manager_welcome");
+        push(&empty, &none, 0, "manager_empty");
+        push(&failed, &none, 1, "manager_load_failed");
+        push(base, &undo, 1, "manager_undo");
+        push(base, &installing, 1, "manager_installing");
+        push(&blocked, &none, 0, "manager_autostart_blocked");
+        if consent.pending_consent.is_some() {
+            push(&consent, &none, 1, "manager_consent");
+        }
+    }
+    shots
+}
+
+/// 系統高對比（黑、白兩種配色）的預覽：外觀分頁、套件分頁與第一個小工具。
+fn high_contrast_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
+    let mut hc_black = base.clone();
+    hc_black.system_high_contrast = true;
+    hc_black.high_contrast_palette = Some(HighContrastPalette::high_contrast_black());
+    let mut hc_white = hc_black.clone();
+    hc_white.high_contrast_palette = Some(HighContrastPalette::high_contrast_white());
+    let none = ManagerPreviewOverlay::default();
+    let mut shots = Vec::new();
+    for (input, tag) in [(&hc_black, "black"), (&hc_white, "white")] {
+        for (tab, suffix) in [(0, ""), (1, "_packages"), (2, "_widget")] {
+            shots.push((
+                input.clone(),
+                none.clone(),
+                tab,
+                format!("manager_high_contrast_{tag}{suffix}"),
+            ));
+        }
+    }
+    shots
 }
 /// 進階效能遙測頻道（每核心、處理序排行、磁碟活動、GPU 細項、記憶體細項、溫度區域）。
 const PERFORMANCE_CHANNELS: [TelemetryChannel; 6] = [
@@ -4211,36 +4638,33 @@ type WidgetNotes = BTreeMap<String, String>;
 
 /// 桌面放不下時的說明（顯示於管理中心）。
 const NOTE_NO_ROOM: &str = "桌面已無空位，暫未顯示：請改用較小尺寸，或停用／移開其他小工具";
-/// 套件載入失敗時的說明（顯示於管理中心）。
-const NOTE_LOAD_FAILED: &str = "載入失敗，暫未顯示（詳見除錯日誌）";
-/// 預編譯檔未通過信任驗證時的說明（顯示於管理中心）。
-const NOTE_UNTRUSTED: &str = "已拒絕載入：widget.cwasm 不是在這台電腦編譯的，也不在官方清單中。請在管理中心以 widget.wasm 套件重新安裝";
-/// 套件要求較新的宿主或不相容的 WIT 介面時的說明（顯示於管理中心）。
-const NOTE_INCOMPATIBLE: &str =
-    "此版本的 DeskKit 無法執行這個小工具：請更新 DeskKit 或改用相容版本的小工具";
+/// 套件載入失敗、原因不明時的說明（顯示於管理中心「載入失敗」列下方）。
+const NOTE_LOAD_FAILED: &str = deskkit_common::user_messages::WIDGET_DAMAGED_ZH;
+/// 執行中多次發生錯誤、熔斷器暫停執行時的說明（顯示於管理中心；卡片上有「重新啟用」）。
+const NOTE_ISOLATED: &str =
+    "多次發生錯誤，已暫停執行：稍後會自動再試，或點桌面卡片上的「重新啟用」";
+/// 預編譯檔未通過信任驗證時的說明（顯示於管理中心「載入失敗」列下方）。
+const NOTE_UNTRUSTED: &str = deskkit_common::user_messages::WIDGET_UNTRUSTED_ZH;
 
 /// 這個「未顯示」說明是否代表載入失敗（管理中心提供「重試」與「開啟日誌資料夾」）。
+/// 宿主記錄的說明只有「桌面放不下」與載入失敗原因兩類（熔斷說明不記在這裡）。
 fn is_load_failure_note(note: &str) -> bool {
-    [NOTE_LOAD_FAILED, NOTE_UNTRUSTED, NOTE_INCOMPATIBLE].contains(&note)
+    note != NOTE_NO_ROOM && note != NOTE_ISOLATED
 }
 
-/// 依載入錯誤的種類選擇給使用者看的說明。
-fn load_failure_note(err: &anyhow::Error) -> &'static str {
-    for cause in err.chain() {
-        if matches!(
+/// 依載入錯誤的種類選擇給使用者看的白話原因（不受信任、版本不相容、套件內容有誤、檔案損毀）。
+fn load_failure_note(err: &anyhow::Error) -> String {
+    let untrusted = err.chain().any(|cause| {
+        matches!(
             cause.downcast_ref::<RuntimeError>(),
             Some(RuntimeError::UntrustedArtifact(_))
-        ) {
-            return NOTE_UNTRUSTED;
-        }
-        if cause
-            .downcast_ref::<deskkit_common::CompatibilityError>()
-            .is_some()
-        {
-            return NOTE_INCOMPATIBLE;
-        }
+        )
+    });
+    if untrusted {
+        return NOTE_UNTRUSTED.to_string();
     }
-    NOTE_LOAD_FAILED
+    deskkit_common::user_messages::user_message_for_chain(err.chain())
+        .unwrap_or_else(|| NOTE_LOAD_FAILED.to_string())
 }
 
 /// 首次啟動時預設擺上桌面的起始組合（`SC-13`）；其餘套件由使用者在管理中心自行啟用。
@@ -4437,6 +4861,7 @@ fn mount_widget(
         next_wakeup_due_ms: 0,
         covered: false,
         action_gate: HostActionThrottle::new(),
+        isolated_shown: false,
     })
 }
 
@@ -4539,7 +4964,7 @@ fn spawn_missing_widgets(
             Ok(widget) => widgets.push(widget),
             Err(err) => {
                 tracing::warn!(id = pkg.id(), error = %format!("{err:#}"), "小工具載入失敗，已略過");
-                notes.insert(pkg.id().to_string(), load_failure_note(&err).to_string());
+                notes.insert(pkg.id().to_string(), load_failure_note(&err));
             }
         }
     }
@@ -5001,6 +5426,11 @@ fn render_dirty_widgets(
         let glass_moved = wallpaper.is_some()
             && !w.last_nodes.is_empty()
             && w.last_paint_origin != Some((rect.x, rect.y));
+        // 熔斷開路（或冷卻後恢復）時立即換成隔離卡片／正常畫面，不必等小工具下次標記 dirty
+        let isolated = w.sandbox.circuit_breaker().is_open();
+        if isolated != w.isolated_shown {
+            w.dirty = true;
+        }
         if !w.dirty && !was_animating && !glass_moved {
             continue;
         }
@@ -5010,11 +5440,16 @@ fn render_dirty_widgets(
         let dpi_scale = w.window.dpi_scale();
         let (w_dip, h_dip) = w.size.dip_dimensions();
         if need_wasm {
+            w.isolated_shown = isolated;
             let (nodes, wasm_us) = match w.on_render(dpi_scale, theme, timestamp_ms) {
-                Ok(res) => res,
+                Ok(res) => {
+                    w.isolated_shown = false;
+                    res
+                }
                 Err(err) => {
                     tracing::warn!(id = w.id(), error = %err, "小工具 on_render 失敗，切換安全隔離卡片或略過本幀");
                     if w.sandbox.circuit_breaker().is_open() {
+                        w.isolated_shown = true;
                         (
                             w.sandbox
                                 .circuit_breaker()
@@ -5187,19 +5622,35 @@ preferred_interval_ms = 1000
             .check_compatibility_with(&semver_version(0, 1, 0), &semver_version(0, 3, 0))
             .map_err(anyhow::Error::new)
             .expect_err("wit 0.2 vs 0.3");
-        assert_eq!(load_failure_note(&incompatible), NOTE_INCOMPATIBLE);
+        let incompatible_note = load_failure_note(&incompatible);
+        assert!(
+            incompatible_note.contains("不相容") && incompatible_note.contains("0.3.0"),
+            "{incompatible_note}"
+        );
         assert_eq!(
             load_failure_note(&anyhow::anyhow!("other")),
             NOTE_LOAD_FAILED
         );
+        // 套件內容有誤（例如 Manifest 解析失敗）沿用 deskkit_common::user_messages 的說明
+        let manifest_err =
+            anyhow::Error::new(deskkit_common::ManifestError::Validation("bad".into()))
+                .context("無法載入獨立小工具套件");
+        assert!(load_failure_note(&manifest_err).contains("manifest.toml"));
     }
 
     #[test]
     fn only_load_failures_offer_retry() {
-        for note in [NOTE_LOAD_FAILED, NOTE_UNTRUSTED, NOTE_INCOMPATIBLE] {
+        let incompatible = load_failure_note(
+            &manifest_with_permissions("")
+                .check_compatibility_with(&semver_version(0, 1, 0), &semver_version(0, 3, 0))
+                .map_err(anyhow::Error::new)
+                .expect_err("wit 0.2 vs 0.3"),
+        );
+        for note in [NOTE_LOAD_FAILED, NOTE_UNTRUSTED, incompatible.as_str()] {
             assert!(is_load_failure_note(note));
         }
         assert!(!is_load_failure_note(NOTE_NO_ROOM));
+        assert!(!is_load_failure_note(NOTE_ISOLATED));
     }
 
     #[test]
@@ -5315,6 +5766,34 @@ preferred_interval_ms = 1000
     }
 
     #[test]
+    fn terminal_modes_attach_to_the_parent_console() {
+        for args in [
+            &["--dry-run"][..],
+            &["--audit-layout"],
+            &["--render-preview", "C:\\out"],
+            &["--benchmark"],
+            &["--help"],
+            &["--debug"],
+            &["--log-file", "C:\\x.log"],
+        ] {
+            assert!(wants_terminal_output(&parse(args)), "{args:?}");
+        }
+        // 一般常駐啟動（開始功能表、開機啟動）不碰主控台
+        assert!(!wants_terminal_output(&parse(&[])));
+        assert!(!wants_terminal_output(&parse(&["--open-manager"])));
+    }
+
+    #[test]
+    fn startup_failure_uses_a_dialog_only_without_a_terminal() {
+        assert_eq!(failure_notice(true, false), FailureNotice::Dialog);
+        assert_eq!(failure_notice(true, true), FailureNotice::Terminal);
+        // 自檢等模式失敗時一律輸出到終端（腳本靠輸出與結束碼判斷）
+        assert_eq!(failure_notice(false, false), FailureNotice::Terminal);
+        let text = startup_failure_dialog_text(&anyhow::Error::new(NoPackagesInstalled));
+        assert!(text.contains("重新執行 DeskKit 安裝程式"), "{text}");
+    }
+
+    #[test]
     fn tray_activation_finds_the_manager_by_the_same_class_name() {
         assert_eq!(
             deskkit_desktop::MANAGER_WINDOW_CLASS_NAME,
@@ -5324,18 +5803,59 @@ preferred_interval_ms = 1000
 
     #[test]
     fn autostart_toggle_shows_registry_state_including_other_locations_and_errors() {
-        let enabled = autostart_view_from(&Ok(AutostartState::Enabled));
+        let not_set = StartupApproval::NotSet;
+        let enabled = autostart_view_from(&Ok(AutostartState::Enabled), not_set);
         assert!(enabled.enabled);
         assert_eq!(enabled.caption, AUTOSTART_CAPTION);
-        assert!(!autostart_view_from(&Ok(AutostartState::Disabled)).enabled);
-        let other = autostart_view_from(&Ok(AutostartState::OtherLocation(
-            "\"D:\\Old\\deskkit-app.exe\"".into(),
-        )));
+        assert!(!enabled.blocked_by_windows);
+        assert!(!autostart_view_from(&Ok(AutostartState::Disabled), not_set).enabled);
+        let other = autostart_view_from(
+            &Ok(AutostartState::OtherLocation(
+                "\"D:\\Old\\deskkit-app.exe\"".into(),
+            )),
+            not_set,
+        );
         assert!(!other.enabled);
         assert!(other.caption.contains("D:\\Old\\deskkit-app.exe"));
-        let failed = autostart_view_from(&Err("存取被拒".into()));
+        let failed = autostart_view_from(&Err("存取被拒".into()), not_set);
         assert!(!failed.enabled);
         assert!(failed.caption.contains("存取被拒"));
+    }
+
+    #[test]
+    fn render_preview_honours_explicit_theme_for_widgets() {
+        assert_eq!(
+            preview_widget_themes(None),
+            (ThemeMode::Dark, vec![ThemeMode::Dark, ThemeMode::Light])
+        );
+        assert_eq!(
+            preview_widget_themes(Some(ThemeMode::Light)),
+            (ThemeMode::Light, vec![ThemeMode::Light])
+        );
+        assert_eq!(preview_theme_tag(ThemeMode::HighContrast), "high-contrast");
+    }
+
+    #[test]
+    fn autostart_explains_when_windows_startup_settings_disabled_deskkit() {
+        // 三種 Windows 啟動設定狀態 × Run 已開啟
+        let approved = autostart_view_from(&Ok(AutostartState::Enabled), StartupApproval::Enabled);
+        assert!(approved.enabled && !approved.blocked_by_windows);
+        assert_eq!(approved.caption, AUTOSTART_CAPTION);
+        let not_set = autostart_view_from(&Ok(AutostartState::Enabled), StartupApproval::NotSet);
+        assert!(not_set.enabled && !not_set.blocked_by_windows);
+        let blocked = autostart_view_from(
+            &Ok(AutostartState::Enabled),
+            StartupApproval::DisabledByUser,
+        );
+        assert!(blocked.enabled);
+        assert!(blocked.blocked_by_windows);
+        assert_eq!(blocked.caption, "已在 Windows 的啟動設定中停用");
+        // Run 沒有值時，Windows 的停用紀錄不相關（開關本來就是關的）
+        let off = autostart_view_from(
+            &Ok(AutostartState::Disabled),
+            StartupApproval::DisabledByUser,
+        );
+        assert!(!off.enabled && !off.blocked_by_windows);
     }
 
     #[test]
@@ -5399,6 +5919,151 @@ preferred_interval_ms = 1000
         assert!(format!("{err:#}").contains("com.deskkit."), "{err:#}");
         assert!(!dir.join("user").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 模擬管理中心「移除」第三方套件：改名暫存並記入隱藏清單（與主迴圈相同）。
+    fn remove_third_party(
+        persisted: &mut PersistedLayout,
+        id: &str,
+        paths: &RemovalPaths,
+    ) -> PendingRemoval {
+        let staged = stage_package_removal(id, &paths.user_packages_dir).expect("stage");
+        assert!(staged);
+        persisted.removed_bundled.push(id.to_string());
+        let mut item = PendingRemoval::new(id, staged, false, true);
+        item.deadline = Instant::now();
+        item
+    }
+
+    #[test]
+    fn finalized_third_party_removal_leaves_no_id_in_hidden_list() {
+        let root = env::temp_dir().join(format!("deskkit-forget-removed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = RemovalPaths {
+            user_packages_dir: root.join("packages"),
+            configs_dir: root.join("configs"),
+            data_root: root.join("widget-data"),
+            trust_path: root.join("trusted-packages.sha256"),
+        };
+        let bundled_dir = root.join("bundled");
+        fs::create_dir_all(&bundled_dir).expect("bundled dir");
+        let search_dirs = vec![
+            (bundled_dir, PackageSource::Bundled),
+            (
+                paths.user_packages_dir.clone(),
+                PackageSource::UserInstalled,
+            ),
+        ];
+        let layout_path = root.join("layout.json");
+        let id = "com.example.third-party";
+        let mut persisted = PersistedLayout {
+            removed_bundled: vec!["com.deskkit.clock".into()],
+            ..PersistedLayout::default()
+        };
+
+        // 安裝 → 移除 → 逾時刪除
+        fs::create_dir_all(paths.user_packages_dir.join(id)).expect("installed");
+        let item = remove_third_party(&mut persisted, id, &paths);
+        assert!(persisted.removed_bundled.contains(&id.to_string()));
+        let mut queue = RemovalQueue::default();
+        queue.push(item);
+        for due in queue.take_due(Instant::now()) {
+            finalize_removal_and_forget(&due, &paths, &search_dirs, &mut persisted, &layout_path);
+        }
+        assert_eq!(
+            persisted.removed_bundled,
+            vec!["com.deskkit.clock".to_string()]
+        );
+        assert_eq!(
+            load_layout(&layout_path).removed_bundled,
+            vec!["com.deskkit.clock".to_string()],
+            "清單變更要存檔"
+        );
+
+        // 啟動補刪：上次在「復原」期間結束，暫存資料夾與隱藏清單都還留著
+        fs::create_dir_all(paths.user_packages_dir.join(id)).expect("installed again");
+        let _ = remove_third_party(&mut persisted, id, &paths);
+        let leftover = removal::finalize_leftover_removals(&paths);
+        assert_eq!(leftover, vec![id.to_string()]);
+        forget_finalized_ids(
+            leftover.iter().map(String::as_str),
+            &search_dirs,
+            &mut persisted,
+            &layout_path,
+        );
+        assert_eq!(
+            persisted.removed_bundled,
+            vec!["com.deskkit.clock".to_string()]
+        );
+        assert_eq!(
+            load_layout(&layout_path).removed_bundled,
+            vec!["com.deskkit.clock".to_string()]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hidden_list_keeps_ids_that_still_have_a_bundled_package() {
+        let mut persisted = PersistedLayout {
+            removed_bundled: vec!["com.deskkit.weather".into()],
+            ..PersistedLayout::default()
+        };
+        // 覆蓋內建版本的第三方升級被刪除：內建版本仍應保持隱藏
+        assert!(!forget_removed_id(
+            &mut persisted,
+            "com.deskkit.weather",
+            true
+        ));
+        assert_eq!(persisted.removed_bundled.len(), 1);
+        assert!(forget_removed_id(
+            &mut persisted,
+            "com.deskkit.weather",
+            false
+        ));
+        assert_eq!(persisted.removed_bundled.len(), 0);
+        assert!(!forget_removed_id(
+            &mut persisted,
+            "com.deskkit.weather",
+            false
+        ));
+    }
+
+    #[test]
+    fn retry_backoff_doubles_until_the_cap_and_resets_on_success() {
+        let t0 = Instant::now();
+        let mut retry = RetryBackoff::new(Duration::from_secs(1), Duration::from_secs(30));
+        assert!(retry.due(t0), "從未失敗時立即嘗試");
+        let waits: Vec<u64> = (0..7).map(|_| retry.record_failure(t0).as_secs()).collect();
+        assert_eq!(waits, vec![1, 2, 4, 8, 16, 30, 30]);
+        assert_eq!(retry.failures(), 7);
+        assert!(!retry.due(t0 + Duration::from_secs(29)));
+        assert!(retry.due(t0 + Duration::from_secs(30)));
+        retry.record_success();
+        assert_eq!(retry.failures(), 0);
+        assert!(retry.due(t0));
+        assert_eq!(retry.record_failure(t0), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn manager_opens_on_start_even_without_a_tray() {
+        // 系統匣建立失敗：啟動時（首次執行、--open-manager）仍開啟管理中心
+        assert_eq!(
+            pending_tray_commands(None, true),
+            vec![TrayCommand::OpenManager]
+        );
+        assert_eq!(pending_tray_commands(None, false).len(), 0);
+        // 有系統匣時開啟管理中心排在最前面，其餘指令照順序
+        assert_eq!(
+            pending_tray_commands(
+                Some(vec![TrayCommand::ToggleHideAll, TrayCommand::Quit]),
+                true
+            ),
+            vec![
+                TrayCommand::OpenManager,
+                TrayCommand::ToggleHideAll,
+                TrayCommand::Quit
+            ]
+        );
     }
 
     #[test]

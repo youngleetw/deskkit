@@ -67,7 +67,8 @@ jobs:
         shell: pwsh
         run: |
           $dir = "dist/DeskKit-${{ steps.version.outputs.version }}-windows-x64"
-          & "$dir/deskkit-app.exe" --dry-run --packages-dir "$dir/packages"
+          # Windows（GUI）子系統：接上管線 PowerShell 才會等它結束並設定 $LASTEXITCODE
+          & "$dir/deskkit-app.exe" --dry-run --packages-dir "$dir/packages" | Out-Host
           if ($LASTEXITCODE -ne 0) { throw "打包後的主程式無法載入內建小工具套件" }
 
       - name: Upload build artifacts

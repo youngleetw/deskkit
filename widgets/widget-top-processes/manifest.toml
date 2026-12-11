@@ -6,7 +6,7 @@ min_host_version = "0.1.0"
 wit_version = "0.2.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
-description = "列出目前最耗處理器或記憶體的應用程式，同名處理序自動合併計算"
+description = "列出目前最耗處理器或記憶體的應用程式，同一個程式的多個處理序會合併計算"
 author = "DeskKit Official"
 accent_color = "#FF9F0A"
 
@@ -36,6 +36,7 @@ label = "記憶體"
 
 [[actions]]
 id = "toggle_sort"
+mirrors_setting = "sort_by"
 label = "切換排行依據（處理器／記憶體）"
 button_label = "切換"
 description = "在處理器使用率與記憶體用量排行之間切換"
@@ -43,7 +44,7 @@ description = "在處理器使用率與記憶體用量排行之間切換"
 [[config]]
 key = "display_style"
 label = "顯示風格"
-description = "清單突顯榜首；比例橫條一眼看出各處理序的差距"
+description = "清單突顯第一名；比例橫條一眼看出各程式的差距"
 type = "choice"
 default = "list"
 

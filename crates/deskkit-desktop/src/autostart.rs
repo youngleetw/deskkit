@@ -66,6 +66,7 @@ unsafe extern "system" {
 #[link(name = "advapi32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
 unsafe extern "system" {
     fn RegDeleteTreeW(hkey: isize, sub_key: *const u16) -> u32;
+    fn RegDeleteKeyW(hkey: isize, sub_key: *const u16) -> u32;
 }
 
 /// `HKEY_CURRENT_USER` 下的一個字串值位置（正式使用 [`Self::current_user_run`]；測試可改用暫存子機碼）。
@@ -288,6 +289,108 @@ pub fn delete_registry_value(loc: &RegistryValueLocation) -> Result<(), DesktopE
     }
 }
 
+/// Windows「設定 → 應用程式 → 啟動」與工作管理員「啟動應用程式」記錄啟用狀態的子機碼。
+///
+/// 這是**未公開文件**的格式，DeskKit 只讀不寫：值名稱為啟動項名稱（`DeskKit`），型別 `REG_BINARY`、
+/// 長 12 位元組；廣為人知的行為是第一個位元組為偶數（`02`、`06`）表示啟用、奇數（`03`、`07`）表示被使用者停用。
+pub const STARTUP_APPROVED_RUN_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+/// `StartupApproved\Run` 值的長度（位元組）。
+const STARTUP_APPROVED_LEN: usize = 12;
+const RRF_RT_REG_BINARY: u32 = 0x0000_0008;
+#[cfg(test)]
+const REG_BINARY: u32 = 3;
+
+impl RegistryValueLocation {
+    /// `HKCU\…\Explorer\StartupApproved\Run` 的 `DeskKit` 值（只讀）。
+    #[must_use]
+    pub fn startup_approved_run() -> Self {
+        Self {
+            subkey: STARTUP_APPROVED_RUN_SUBKEY.to_string(),
+            value_name: AUTOSTART_VALUE_NAME.to_string(),
+        }
+    }
+}
+
+/// Windows 啟動設定中的狀態（與 `Run` 機碼的值是兩件事：`Run` 有值，仍可能被使用者在 Windows 中停用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupApproval {
+    /// 沒有紀錄（或格式不符）：Windows 不會阻擋
+    NotSet,
+    /// 有紀錄且為啟用
+    Enabled,
+    /// 使用者在 Windows 的啟動設定中停用了 DeskKit
+    DisabledByUser,
+}
+
+/// 依 `StartupApproved\Run` 值的內容判斷狀態（值不存在或長度不是 12 位元組時視為 [`StartupApproval::NotSet`]）。
+#[must_use]
+pub fn classify_startup_approval(data: Option<&[u8]>) -> StartupApproval {
+    match data {
+        Some(bytes) if bytes.len() == STARTUP_APPROVED_LEN => {
+            if bytes[0] % 2 == 1 {
+                StartupApproval::DisabledByUser
+            } else {
+                StartupApproval::Enabled
+            }
+        }
+        _ => StartupApproval::NotSet,
+    }
+}
+
+/// 讀取 `REG_BINARY` 值（最多 `max_len` 位元組）；不存在、型別不符、過長或讀取失敗時回傳 `None`。
+#[must_use]
+pub fn read_registry_binary(loc: &RegistryValueLocation, max_len: usize) -> Option<Vec<u8>> {
+    let subkey = wide(&loc.subkey);
+    let name = wide(&loc.value_name);
+    let mut buf = vec![0u8; max_len.max(1)];
+    let mut len_bytes = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+    // SAFETY: `subkey`、`name` 為以 NUL 結尾的 UTF-16 緩衝區並存活至呼叫返回；`buf` 的實際容量以
+    // `len_bytes` 傳入，API 不會寫出這個範圍（較長的值回傳 ERROR_MORE_DATA 而不寫入）；`value_type` 傳空指標。
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_BINARY,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast::<c_void>(),
+            &raw mut len_bytes,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    buf.truncate((len_bytes as usize).min(buf.len()));
+    Some(buf)
+}
+
+/// 讀取 DeskKit 在 Windows 啟動設定中的狀態（只讀；讀不到一律視為 [`StartupApproval::NotSet`]）。
+#[must_use]
+pub fn query_startup_approval(loc: &RegistryValueLocation) -> StartupApproval {
+    // 多讀一個位元組，才分得出「剛好 12」與「更長」
+    classify_startup_approval(read_registry_binary(loc, STARTUP_APPROVED_LEN + 1).as_deref())
+}
+
+/// 寫入 `REG_BINARY` 值（只供測試在暫存子機碼模擬 Windows 的紀錄；正式程式碼不寫這個未公開格式）。
+#[cfg(test)]
+fn write_registry_binary(loc: &RegistryValueLocation, data: &[u8]) -> u32 {
+    let subkey = wide(&loc.subkey);
+    let name = wide(&loc.value_name);
+    let len = u32::try_from(data.len()).unwrap_or(0);
+    // SAFETY: 兩個字串緩衝區以 NUL 結尾並存活至呼叫返回；`data` 的長度正確傳入，API 只讀取這個範圍。
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            name.as_ptr(),
+            REG_BINARY,
+            data.as_ptr().cast::<c_void>(),
+            len,
+        )
+    }
+}
+
 /// 讀取目前的自動啟動狀態。
 ///
 /// # Errors
@@ -328,6 +431,18 @@ fn delete_subkey_tree(subkey: &str) -> u32 {
     // SAFETY: 緩衝區以 NUL 結尾並存活至呼叫返回。
     unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, subkey.as_ptr()) }
 }
+
+/// 刪除 `HKEY_CURRENT_USER` 下的空子機碼（還有子機碼時失敗、不影響其他測試；只供測試清除共用的父機碼）。
+#[cfg(test)]
+fn delete_empty_subkey(subkey: &str) -> u32 {
+    let subkey = wide(subkey);
+    // SAFETY: 緩衝區以 NUL 結尾並存活至呼叫返回；`RegDeleteKeyW` 不會刪除仍有子機碼的機碼。
+    unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, subkey.as_ptr()) }
+}
+
+/// 測試共用的暫存父機碼（`HKCU\Software\DeskKitTests`）。
+#[cfg(test)]
+const TEST_PARENT_SUBKEY: &str = r"Software\DeskKitTests";
 
 #[cfg(test)]
 mod tests {
@@ -435,11 +550,84 @@ mod tests {
         assert_eq!(read_registry_string(&loc).expect("read"), None);
 
         assert_eq!(delete_subkey_tree(&subkey), ERROR_SUCCESS);
-        let parent = r"Software\DeskKitTests";
-        let _ = delete_subkey_tree(parent);
+        // 父機碼只在已經空了時刪除（其他測試可能同時使用自己的子機碼）
+        let _ = delete_empty_subkey(TEST_PARENT_SUBKEY);
         assert_eq!(
             read_registry_string(&loc).expect("read after cleanup"),
             None
         );
+    }
+
+    #[test]
+    fn startup_approval_classifies_the_first_byte_and_rejects_bad_lengths() {
+        let mut enabled = [0u8; 12];
+        enabled[0] = 0x02;
+        assert_eq!(
+            classify_startup_approval(Some(&enabled)),
+            StartupApproval::Enabled
+        );
+        enabled[0] = 0x06;
+        assert_eq!(
+            classify_startup_approval(Some(&enabled)),
+            StartupApproval::Enabled
+        );
+        for odd in [0x03u8, 0x07] {
+            let mut disabled = [0u8; 12];
+            disabled[0] = odd;
+            assert_eq!(
+                classify_startup_approval(Some(&disabled)),
+                StartupApproval::DisabledByUser
+            );
+        }
+        assert_eq!(classify_startup_approval(None), StartupApproval::NotSet);
+        assert_eq!(
+            classify_startup_approval(Some(&[0x03; 11])),
+            StartupApproval::NotSet
+        );
+        assert_eq!(
+            classify_startup_approval(Some(&[0x03; 13])),
+            StartupApproval::NotSet
+        );
+        let production = RegistryValueLocation::startup_approved_run();
+        assert_eq!(production.subkey, STARTUP_APPROVED_RUN_SUBKEY);
+        assert_eq!(production.value_name, AUTOSTART_VALUE_NAME);
+    }
+
+    /// 在暫存子機碼（不是真正的 `StartupApproved` 機碼）模擬三種狀態並讀回，最後刪除暫存子機碼並確認。
+    #[test]
+    fn startup_approval_reads_three_states_from_the_registry() {
+        let subkey = format!(
+            r"{TEST_PARENT_SUBKEY}\StartupApproved{}",
+            std::process::id()
+        );
+        let loc = RegistryValueLocation {
+            subkey: subkey.clone(),
+            value_name: AUTOSTART_VALUE_NAME.to_string(),
+        };
+        // 未設定：子機碼與值都不存在
+        assert_eq!(query_startup_approval(&loc), StartupApproval::NotSet);
+
+        let mut value = [0u8; 12];
+        value[0] = 0x02;
+        assert_eq!(write_registry_binary(&loc, &value), ERROR_SUCCESS);
+        assert_eq!(query_startup_approval(&loc), StartupApproval::Enabled);
+
+        value[0] = 0x03;
+        assert_eq!(write_registry_binary(&loc, &value), ERROR_SUCCESS);
+        assert_eq!(
+            query_startup_approval(&loc),
+            StartupApproval::DisabledByUser
+        );
+
+        // 長度不符（較長）：視為未停用
+        assert_eq!(write_registry_binary(&loc, &[0x03; 16]), ERROR_SUCCESS);
+        assert_eq!(query_startup_approval(&loc), StartupApproval::NotSet);
+        // 型別不符（字串值）：視為未停用
+        write_registry_string(&loc, "x").expect("write string");
+        assert_eq!(query_startup_approval(&loc), StartupApproval::NotSet);
+
+        assert_eq!(delete_subkey_tree(&subkey), ERROR_SUCCESS);
+        let _ = delete_empty_subkey(TEST_PARENT_SUBKEY);
+        assert_eq!(read_registry_binary(&loc, 16), None);
     }
 }

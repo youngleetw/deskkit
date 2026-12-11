@@ -61,16 +61,18 @@ label = "單一焦點"
 id = "refresh"
 label = "立即更新報價"
 button_label = "立即更新"
-description = "向證交所與 Yahoo Finance 公開端點重新取得報價（20 秒內不重複請求）"
+description = "從證交所與 Yahoo Finance 重新取得報價（20 秒內最多一次）"
 
 [[actions]]
 id = "toggle_scheme"
+mirrors_setting = "color_scheme"
 label = "切換漲跌配色"
 button_label = "切換"
 description = "在紅漲綠跌與綠漲紅跌之間切換"
 
 [[actions]]
 id = "cycle_style"
+mirrors_setting = "display_style"
 label = "切換顯示風格"
 button_label = "切換"
 description = "在觀察清單與單一焦點之間切換"
