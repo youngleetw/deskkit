@@ -4,6 +4,11 @@
 
 pub mod component_host;
 pub mod isolation;
+pub mod widget_log;
+
+#[cfg(test)]
+#[cfg(feature = "jit")]
+mod sandbox_limit_tests;
 
 use std::time::{Duration, Instant};
 
@@ -13,8 +18,8 @@ use thiserror::Error;
 #[cfg(feature = "jit")]
 pub use component_host::ComponentPrecompiler;
 pub use component_host::{
-    ComponentFrameContext, HOST_TZ_CONFIG_KEY, HostActionRequest, SandboxedComponentWidget,
-    WasmComponentHost, set_host_utc_offset_minutes,
+    ComponentFrameContext, HOST_TZ_CONFIG_KEY, HostActionRequest, QueuedHostAction,
+    SandboxedComponentWidget, WasmComponentHost, set_host_utc_offset_minutes,
 };
 pub use isolation::{
     DEFAULT_HTTP_WINDOW_SECS, DEFAULT_MAX_HTTP_BYTES_PER_WINDOW,
@@ -22,6 +27,7 @@ pub use isolation::{
     WidgetStorageIsolation, default_widget_data_root, is_blocked_ssrf_host,
     sanitize_widget_dir_name,
 };
+pub use widget_log::{WIDGET_LOG_PREFIX, WIDGET_LOG_TARGET};
 
 /// 單一小工具沙盒資源限額（符合開發技術守則 v2.0 紅線）。
 #[derive(Debug, Clone, Copy)]
@@ -274,17 +280,29 @@ preferred_interval_ms = 1000
             .precompile_component(b"(component)")
             .expect("precompile empty component");
         let host = WasmComponentHost::new(SandboxLimits::default()).expect("host");
+        let msha = deskkit_common::trust::sha256_hex(b"manifest");
         assert!(matches!(
-            host.instantiate_precompiled(sample_manifest(), &cwasm),
+            host.instantiate_precompiled(sample_manifest(), &msha, &cwasm),
+            Err(RuntimeError::UntrustedArtifact(_))
+        ));
+        // 只信任 .cwasm 但 Manifest 雜湊不同：仍拒絕
+        host.trust_artifact(
+            &sample_manifest().widget.id,
+            &deskkit_common::trust::sha256_hex(&cwasm),
+            &deskkit_common::trust::sha256_hex(b"other manifest"),
+        );
+        assert!(matches!(
+            host.instantiate_precompiled(sample_manifest(), &msha, &cwasm),
             Err(RuntimeError::UntrustedArtifact(_))
         ));
         // 列入信任後才會進入反序列化與實例化（空元件缺少 widget 匯出，因此在實例化階段失敗）
         host.trust_artifact(
             &sample_manifest().widget.id,
             &deskkit_common::trust::sha256_hex(&cwasm),
+            &msha,
         );
         let err = host
-            .instantiate_precompiled(sample_manifest(), &cwasm)
+            .instantiate_precompiled(sample_manifest(), &msha, &cwasm)
             .err()
             .expect("empty component cannot satisfy the widget world");
         assert!(!matches!(err, RuntimeError::UntrustedArtifact(_)));
@@ -305,16 +323,18 @@ preferred_interval_ms = 1000
             .precompile_component(&wasm_bytes)
             .expect("AOT precompile");
         // 未加入信任集合前拒絕載入
+        let msha = deskkit_common::trust::sha256_hex(b"manifest");
         assert!(matches!(
-            host.instantiate_precompiled(sample_manifest(), &cwasm),
+            host.instantiate_precompiled(sample_manifest(), &msha, &cwasm),
             Err(RuntimeError::UntrustedArtifact(_))
         ));
         host.trust_artifact(
             &sample_manifest().widget.id,
             &deskkit_common::trust::sha256_hex(&cwasm),
+            &msha,
         );
         let mut widget = host
-            .instantiate_precompiled(sample_manifest(), &cwasm)
+            .instantiate_precompiled(sample_manifest(), &msha, &cwasm)
             .expect("AOT instantiate");
 
         // 2. 完整跑通 on_init -> on_telemetry(權限遮罩) -> on_render(扁平 WIT UI 樹)

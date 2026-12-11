@@ -18,7 +18,13 @@
 //! AI 登入資料與設定檔，而 ID 是套件自行宣告的；若允許第三方宣告官方 ID，就能取得官方小工具的資料。
 //! 因此安裝到使用者套件目錄（管理中心、`wgt install`）一律拒絕保留前綴，
 //! 探索與載入時來源為 [`PackageSource::UserInstalled`] 的保留前綴套件也會被拒絕。
-//! 官方套件只經由「內建」目錄（主程式旁的 `packages`、開發用 `target\packages`、`--packages-dir`）載入。
+//! 官方套件只經由「內建」目錄（主程式旁的 `packages`；除錯建置另含開發用 `target\packages`；
+//! 或明確指定的 `--packages-dir`）載入。
+//!
+//! **中斷復原**：安裝以 `.<id>.staging` 暫存、把舊版改名為 `.<id>.bak` 後換上新版。整段換版以
+//! 使用者套件目錄內的 `.install.lock` 跨行程排他；若行程在兩次改名之間被終止，下次探索
+//! （[`PackageRegistry::discover`]）時會先把殘留的 `.bak` 還原（新版不存在時）或刪除（新版已就位時），
+//! 並刪除殘留的 `.staging`。
 
 #![forbid(unsafe_code)]
 
@@ -27,13 +33,28 @@ use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::fs_lock::FileLock;
 use crate::trust::{record_local_trust, sha256_hex};
 use crate::{CompatibilityError, ManifestError, WidgetManifest};
+
+/// 使用者套件目錄內的安裝鎖檔名。
+pub const INSTALL_LOCK_FILE: &str = ".install.lock";
+/// 安裝換版時等待安裝鎖的上限（另一個安裝正在寫檔）。
+const INSTALL_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+/// 探索時復原殘留檔案前等待安裝鎖的上限；拿不到（另一個安裝進行中）就略過這次復原。
+const RECOVERY_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
+/// 安裝鎖存在超過這麼久即視為遺留。持有期間只做檔案寫入與改名，不含編譯。
+const INSTALL_LOCK_STALE_AFTER: Duration = Duration::from_secs(60);
+/// 安裝暫存目錄的副檔名（`.<id>.staging`）。
+const STAGING_SUFFIX: &str = ".staging";
+/// 換版時舊版備份目錄的副檔名（`.<id>.bak`）。
+const BACKUP_SUFFIX: &str = ".bak";
 
 /// 套件內標準 Manifest 檔名。
 pub const PACKAGE_MANIFEST_FILE: &str = "manifest.toml";
@@ -147,6 +168,9 @@ pub struct InstalledWidgetPackage {
     pub package_dir: PathBuf,
     /// 預編譯 `.cwasm` 檔案完整路徑
     pub cwasm_path: PathBuf,
+    /// 探索時讀到的 `manifest.toml` 原始位元組之 SHA-256（`manifest` 即由這份內容解析；
+    /// 宿主載入時與 `.cwasm` 雜湊一起比對信任紀錄）
+    pub manifest_sha256: String,
     /// 來源（內建或使用者獨立安裝/升級）
     pub source: PackageSource,
 }
@@ -299,18 +323,24 @@ impl PackageRegistry {
     ///
     /// `min_host_version` 或 WIT 介面版本與目前宿主不相容的套件不參與挑選，改記錄於
     /// [`Self::rejected`]（因此較舊但相容的內建版本仍可使用）。
+    ///
+    /// 使用者安裝目錄（[`PackageSource::UserInstalled`]）在掃描前先執行
+    /// [`recover_interrupted_installs`]；以 `.` 開頭的目錄（暫存、備份）一律不當成套件。
     #[must_use]
     pub fn discover(search_dirs: &[(PathBuf, PackageSource)]) -> Self {
         let mut packages: BTreeMap<String, InstalledWidgetPackage> = BTreeMap::new();
         let mut rejected: Vec<RejectedPackage> = Vec::new();
 
         for (root, source) in search_dirs {
+            if *source == PackageSource::UserInstalled {
+                let _ = recover_interrupted_installs(root);
+            }
             let Ok(entries) = fs::read_dir(root) else {
                 continue;
             };
             for entry in entries.flatten() {
                 let path = entry.path();
-                if !path.is_dir() {
+                if !path.is_dir() || entry.file_name().to_string_lossy().starts_with('.') {
                     continue;
                 }
                 let Ok(pkg) = load_package_dir(&path, *source) else {
@@ -443,8 +473,71 @@ pub fn load_package_dir(
         manifest,
         package_dir: dir.to_path_buf(),
         cwasm_path,
+        manifest_sha256: sha256_hex(raw.as_bytes()),
         source,
     })
+}
+
+/// 復原被中斷的安裝（行程在兩次改名之間被終止）；回傳做了哪些處理（供記錄）。
+///
+/// - `.<id>.staging`：未完成的暫存，刪除；
+/// - `.<id>.bak` 且 `<id>` 不存在：換版只做了一半，把舊版還原回 `<id>`；
+/// - `.<id>.bak` 且 `<id>` 已存在：新版已就位、只是沒清掉備份，刪除備份。
+///
+/// 以安裝鎖排他；另一個安裝正在進行（拿不到鎖）時不做任何事。
+///
+/// # Errors
+/// 讀取目錄或改名／刪除失敗時回傳 I/O 錯誤（已完成的處理不會回復）。
+pub fn recover_interrupted_installs(user_packages_root: &Path) -> io::Result<Vec<String>> {
+    let mut actions = Vec::new();
+    if !user_packages_root.is_dir() {
+        return Ok(actions);
+    }
+    let Ok(_lock) = FileLock::acquire(
+        &user_packages_root.join(INSTALL_LOCK_FILE),
+        RECOVERY_LOCK_TIMEOUT,
+        INSTALL_LOCK_STALE_AFTER,
+    ) else {
+        return Ok(actions);
+    };
+    for entry in fs::read_dir(user_packages_root)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(inner) = name.strip_prefix('.') else {
+            continue;
+        };
+        if let Some(id) = inner.strip_suffix(STAGING_SUFFIX) {
+            if is_plain_widget_dir_name(id) {
+                fs::remove_dir_all(&path)?;
+                actions.push(format!("removed unfinished staging for {id}"));
+            }
+        } else if let Some(id) = inner.strip_suffix(BACKUP_SUFFIX) {
+            if !is_plain_widget_dir_name(id) {
+                continue;
+            }
+            let live = user_packages_root.join(id);
+            if live.exists() {
+                fs::remove_dir_all(&path)?;
+                actions.push(format!("removed leftover backup of {id}"));
+            } else {
+                fs::rename(&path, &live)?;
+                actions.push(format!("restored {id} from interrupted upgrade"));
+            }
+        }
+    }
+    Ok(actions)
+}
+
+/// 是否為可直接當成資料夾名稱的小工具 ID（不含路徑分隔、不是 `.`／`..`）。
+fn is_plain_widget_dir_name(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('.')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 /// 載入並驗證待安裝的散佈格式套件（`manifest.toml` + `widget.wasm`），並檢查與目前宿主的相容性。
@@ -542,43 +635,29 @@ pub fn install_or_upgrade_package(
     )?;
     let widget_id = candidate.manifest.widget.id.clone();
     let new_version = candidate.manifest.widget.version.clone();
+    let dest_dir = user_packages_root.join(&widget_id);
+    check_downgrade(&dest_dir, &widget_id, &new_version, force_downgrade)?;
+
+    // 在本機從 widget.wasm 編譯出 widget.cwasm（來源資料夾的 .cwasm 一律不使用）。
+    // 編譯可能耗時數秒，在取得安裝鎖之前完成，鎖只包住檔案寫入與換版。
+    let cwasm_bytes = precompile(&wasm_bytes).map_err(PackageError::Precompile)?;
+    let cwasm_sha256 = sha256_hex(&cwasm_bytes);
 
     fs::create_dir_all(user_packages_root)?;
-    let dest_dir = user_packages_root.join(&widget_id);
+    let _lock = FileLock::acquire(
+        &user_packages_root.join(INSTALL_LOCK_FILE),
+        INSTALL_LOCK_TIMEOUT,
+        INSTALL_LOCK_STALE_AFTER,
+    )?;
+    // 取得鎖後再檢查一次：等待期間另一個安裝可能已換上更新的版本
+    let previous_version = check_downgrade(&dest_dir, &widget_id, &new_version, force_downgrade)?;
 
-    let previous_version = if dest_dir.is_dir() {
-        if let Ok(existing) = load_package_dir(&dest_dir, PackageSource::UserInstalled) {
-            if !force_downgrade && new_version < existing.manifest.widget.version {
-                return Err(PackageError::DowngradeRejected {
-                    id: widget_id,
-                    installed: existing.manifest.widget.version,
-                    candidate: new_version,
-                });
-            }
-            Some(existing.manifest.widget.version)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let staging_dir = user_packages_root.join(format!(".{widget_id}.staging"));
-    let backup_dir = user_packages_root.join(format!(".{widget_id}.bak"));
+    let staging_dir = user_packages_root.join(format!(".{widget_id}{STAGING_SUFFIX}"));
+    let backup_dir = user_packages_root.join(format!(".{widget_id}{BACKUP_SUFFIX}"));
     if staging_dir.exists() {
         let _ = fs::remove_dir_all(&staging_dir);
     }
     fs::create_dir_all(&staging_dir)?;
-
-    // 在本機從 widget.wasm 編譯出 widget.cwasm（來源資料夾的 .cwasm 一律不使用）
-    let cwasm_bytes = match precompile(&wasm_bytes) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            let _ = fs::remove_dir_all(&staging_dir);
-            return Err(PackageError::Precompile(err));
-        }
-    };
-    let cwasm_sha256 = sha256_hex(&cwasm_bytes);
 
     let staged = stage_compiled_package(
         &candidate,
@@ -623,6 +702,29 @@ pub fn install_or_upgrade_package(
     })
 }
 
+/// 檢查目標目錄現有版本；`force_downgrade == false` 時拒絕以較舊版本覆蓋。回傳現有版本。
+fn check_downgrade(
+    dest_dir: &Path,
+    widget_id: &str,
+    new_version: &Version,
+    force_downgrade: bool,
+) -> Result<Option<Version>, PackageError> {
+    if !dest_dir.is_dir() {
+        return Ok(None);
+    }
+    let Ok(existing) = load_package_dir(dest_dir, PackageSource::UserInstalled) else {
+        return Ok(None);
+    };
+    if !force_downgrade && *new_version < existing.manifest.widget.version {
+        return Err(PackageError::DowngradeRejected {
+            id: widget_id.to_string(),
+            installed: existing.manifest.widget.version,
+            candidate: new_version.clone(),
+        });
+    }
+    Ok(Some(existing.manifest.widget.version))
+}
+
 /// 把驗證過的來源與本機編譯產物寫入暫存目錄，並記錄本機信任雜湊。
 fn stage_compiled_package(
     candidate: &WidgetPackageSource,
@@ -646,8 +748,13 @@ fn stage_compiled_package(
             "manifest.toml changed while installing".to_string(),
         ));
     }
-    // 記錄本機編譯產物的雜湊（先於替換：替換失敗時多一筆無害的信任項目）
-    record_local_trust(trust_store, candidate.id(), cwasm_sha256)?;
+    // 記錄本機編譯產物與 Manifest 的雜湊（先於替換：替換失敗時多一筆無害的信任項目）
+    record_local_trust(
+        trust_store,
+        candidate.id(),
+        cwasm_sha256,
+        &candidate.manifest_sha256,
+    )?;
     Ok(())
 }
 
@@ -669,6 +776,11 @@ pub fn uninstall_package(widget_id: &str, user_packages_root: &Path) -> Result<b
     if !target.is_dir() {
         return Ok(false);
     }
+    let _lock = FileLock::acquire(
+        &user_packages_root.join(INSTALL_LOCK_FILE),
+        INSTALL_LOCK_TIMEOUT,
+        INSTALL_LOCK_STALE_AFTER,
+    )?;
     fs::remove_dir_all(&target)?;
     Ok(true)
 }
@@ -722,7 +834,9 @@ pub fn load_widget_config(
     merged
 }
 
-/// 以原子寫入（`.tmp` 替換）儲存單一小工具的獨立設定檔 `<configs_dir>/<widget-id>.toml`。
+/// 以原子寫入儲存單一小工具的獨立設定檔 `<configs_dir>/<widget-id>.toml`：先寫同目錄 `.tmp`，
+/// 再以 `rename` 直接覆蓋（Windows 上為 `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`），
+/// 任何時刻磁碟上都是完整的舊檔或完整的新檔，不會先刪舊檔而留下空窗。
 ///
 /// # Errors
 /// 序列化或檔案系統寫入失敗時回傳 [`PackageError`]。
@@ -740,10 +854,10 @@ pub fn save_widget_config(
     let serialized = toml::to_string_pretty(&payload)
         .map_err(|e| PackageError::Incomplete(format!("serialize widget config: {e}")))?;
     fs::write(&tmp, serialized)?;
-    if path.exists() {
-        let _ = fs::remove_file(&path);
+    if let Err(err) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(PackageError::Io(err));
     }
-    fs::rename(&tmp, &path)?;
     Ok(())
 }
 
@@ -987,9 +1101,15 @@ default = "true"
 
         // 本機信任紀錄只包含本機編譯產物的雜湊
         let trusted = TrustedArtifacts::load_file(&trust);
+        let manifest_sha =
+            sha256_hex(&fs::read(out.installed_dir.join(PACKAGE_MANIFEST_FILE)).expect("manifest"));
         assert_eq!(out.cwasm_sha256, sha256_hex(&installed_cwasm));
-        assert!(trusted.is_trusted("com.example.shared", &out.cwasm_sha256));
-        assert!(!trusted.is_trusted("com.example.shared", &sha256_hex(b"forged-native-code")));
+        assert!(trusted.is_trusted("com.example.shared", &out.cwasm_sha256, &manifest_sha));
+        assert!(!trusted.is_trusted(
+            "com.example.shared",
+            &sha256_hex(b"forged-native-code"),
+            &manifest_sha
+        ));
 
         // 預編譯失敗：不留下任何安裝結果或信任項目
         let failing = |_: &[u8]| -> Result<Vec<u8>, String> { Err("not a component".into()) };
@@ -1104,10 +1224,23 @@ default = "true"
         let _ = fs::remove_dir_all(&root);
         let user_root = root.join("installed");
         let trust = root.join("trusted-packages.sha256");
+        // 含大寫的 ID（例如 COM.DESKKIT.Calendar）在 Manifest 驗證就被拒絕，到不了這裡
+        let upper = root.join("upper");
+        write_sample_package(&upper, "COM.DESKKIT.Calendar", "9.9.9");
+        assert!(matches!(
+            install_or_upgrade_package(
+                &upper,
+                &user_root,
+                &trust,
+                true,
+                &no_digests(),
+                &fake_precompile
+            ),
+            Err(PackageError::Manifest(_))
+        ));
         for (dir, id) in [
             ("calendar", "com.deskkit.calendar"),
             ("ai", "com.deskkit.ai-usage"),
-            ("upper", "COM.DESKKIT.Calendar"),
         ] {
             let src = root.join(dir);
             write_sample_package(&src, id, "9.9.9");
@@ -1168,7 +1301,9 @@ default = "true"
             "com.deskkit.calendar",
             "9.0.0",
         );
-        write_sample_package(&user.join("fake-ai"), "Com.DeskKit.ai-usage", "1.0.0");
+        write_sample_package(&user.join("fake-ai"), "com.deskkit.ai-usage", "1.0.0");
+        // 大小寫變體在 Manifest 驗證就失敗，不會被載入
+        write_sample_package(&user.join("upper-ai"), "Com.DeskKit.ai-usage", "1.0.0");
         let dirs = [
             (user, PackageSource::UserInstalled),
             (bundled, PackageSource::Bundled),
@@ -1178,6 +1313,7 @@ default = "true"
             PackageRegistry::discover_excluding_bundled(&dirs, &["com.deskkit.calendar".into()]),
         ] {
             assert!(reg.get("Com.DeskKit.ai-usage").is_none());
+            assert!(reg.get("com.deskkit.ai-usage").is_none());
             if let Some(cal) = reg.get("com.deskkit.calendar") {
                 assert_eq!(cal.source, PackageSource::Bundled);
                 assert_eq!(cal.version(), &Version::new(0, 1, 0));
@@ -1195,6 +1331,119 @@ default = "true"
         let hidden =
             PackageRegistry::discover_excluding_bundled(&dirs, &["com.deskkit.calendar".into()]);
         assert!(hidden.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovery_recovers_interrupted_upgrade_and_cleans_staging() {
+        let root = std::env::temp_dir().join(format!("deskkit_pkg_recover_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let user = root.join("user");
+        // 1. 換版做到一半：舊版已改名為 .bak，新版尚未就位 → 還原
+        write_sample_package(
+            &user.join(".com.example.half.bak"),
+            "com.example.half",
+            "1.0.0",
+        );
+        // 2. 新版已就位但備份沒清掉 → 刪除備份，保留新版
+        write_sample_package(&user.join("com.example.done"), "com.example.done", "2.0.0");
+        write_sample_package(
+            &user.join(".com.example.done.bak"),
+            "com.example.done",
+            "1.0.0",
+        );
+        // 3. 未完成的暫存 → 刪除
+        write_sample_package(
+            &user.join(".com.example.new.staging"),
+            "com.example.new",
+            "1.0.0",
+        );
+
+        let reg = PackageRegistry::discover(&[(user.clone(), PackageSource::UserInstalled)]);
+        assert_eq!(
+            reg.get("com.example.half")
+                .map(InstalledWidgetPackage::version),
+            Some(&Version::new(1, 0, 0))
+        );
+        assert_eq!(
+            reg.get("com.example.done")
+                .map(InstalledWidgetPackage::version),
+            Some(&Version::new(2, 0, 0))
+        );
+        assert!(reg.get("com.example.new").is_none());
+        assert!(
+            user.join("com.example.half")
+                .join(PACKAGE_MANIFEST_FILE)
+                .is_file()
+        );
+        for leftover in [
+            ".com.example.half.bak",
+            ".com.example.done.bak",
+            ".com.example.new.staging",
+            INSTALL_LOCK_FILE,
+        ] {
+            assert!(!user.join(leftover).exists(), "{leftover} should be gone");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn config_save_replaces_existing_file_atomically() {
+        let root = std::env::temp_dir().join(format!("deskkit_pkg_cfg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut values = BTreeMap::new();
+        values.insert("k".to_string(), "1".to_string());
+        save_widget_config(&root, "com.example.cfg", &values).expect("first");
+        values.insert("k".to_string(), "2".to_string());
+        save_widget_config(&root, "com.example.cfg", &values).expect("overwrite");
+        let raw = fs::read_to_string(root.join("com.example.cfg.toml")).expect("read");
+        assert!(raw.contains("k = \"2\""), "{raw}");
+        assert!(!root.join("com.example.cfg.toml.tmp").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn installed_package_records_manifest_digest_in_trust() {
+        let root = std::env::temp_dir().join(format!("deskkit_pkg_mtrust_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let user_root = root.join("installed");
+        let trust = root.join("trusted-packages.sha256");
+        write_sample_package(&src, "com.example.bound", "1.0.0");
+        let out = install_or_upgrade_package(
+            &src,
+            &user_root,
+            &trust,
+            false,
+            &no_digests(),
+            &fake_precompile,
+        )
+        .expect("install");
+        let installed =
+            load_package_dir(&out.installed_dir, PackageSource::UserInstalled).expect("load");
+        let trusted = TrustedArtifacts::load_file(&trust);
+        assert!(trusted.is_trusted(
+            "com.example.bound",
+            &out.cwasm_sha256,
+            &installed.manifest_sha256
+        ));
+        // 安裝後改寫 Manifest（偷加權限）：重新探索得到的雜湊不再受信任
+        let manifest_path = out.installed_dir.join(PACKAGE_MANIFEST_FILE);
+        let raw = fs::read_to_string(&manifest_path).expect("raw");
+        fs::write(
+            &manifest_path,
+            raw.replace("telemetry = []", "telemetry = [\"cpu.utility\"]"),
+        )
+        .expect("tamper");
+        let tampered =
+            load_package_dir(&out.installed_dir, PackageSource::UserInstalled).expect("load");
+        assert_ne!(tampered.manifest_sha256, installed.manifest_sha256);
+        assert!(!trusted.is_trusted(
+            "com.example.bound",
+            &out.cwasm_sha256,
+            &tampered.manifest_sha256
+        ));
+        assert!(!user_root.join(INSTALL_LOCK_FILE).exists());
         let _ = fs::remove_dir_all(&root);
     }
 

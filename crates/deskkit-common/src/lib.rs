@@ -22,6 +22,10 @@ pub mod consent;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod trust;
 
+/// 跨行程排他鎖檔（信任紀錄與套件安裝的讀改寫；僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod fs_lock;
+
 /// Manifest 的版本欄位使用的 `semver` crate（重新匯出，讓下游不必另外相依）。
 pub use semver;
 
@@ -1607,18 +1611,34 @@ impl WidgetManifest {
     /// # Errors
     /// 若 `id` 格式錯誤、尺寸清單為空、預設尺寸不在清單內、更新間隔過短或宣告未知遙測頻道時回傳錯誤。
     pub fn validate(&self) -> Result<(), ManifestError> {
-        let id = self.widget.id.trim();
+        // ID 會成為套件、設定、資料與權杖的檔名；Windows 檔案系統不分大小寫，因此只允許小寫，
+        // 避免 `Com.Example.X` 與 `com.example.x` 被視為不同套件卻寫進同一個資料夾
+        let id = self.widget.id.as_str();
         if id.is_empty()
             || !id.contains('.')
-            || id
-                .bytes()
-                .any(|b| !(b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_'))
+            || id.bytes().any(|b| {
+                !(b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || b == b'.'
+                    || b == b'-'
+                    || b == b'_')
+            })
         {
-            return Err(ManifestError::Validation(
-                "widget.id must be reverse-domain ASCII format (e.g. com.deskkit.clock)"
-                    .to_string(),
-            ));
+            return Err(ManifestError::Validation(format!(
+                "widget.id must be lowercase reverse-domain ASCII (a-z, 0-9, '.', '-', '_'; e.g. com.example.clock), got '{id}'"
+            )));
         }
+        check_display_text("widget.name", &self.widget.name, MAX_WIDGET_NAME_CHARS)?;
+        check_display_text(
+            "widget.author",
+            &self.widget.author,
+            MAX_WIDGET_AUTHOR_CHARS,
+        )?;
+        check_display_text(
+            "widget.description",
+            &self.widget.description,
+            MAX_WIDGET_DESCRIPTION_CHARS,
+        )?;
         if self.widget.sizes.is_empty() {
             return Err(ManifestError::Validation(
                 "widget.sizes must contain at least one supported size".to_string(),
@@ -1746,6 +1766,34 @@ impl WidgetManifest {
     }
 }
 
+/// `widget.name` 的長度上限（字元）。同意視窗是系統訊息框，過長的名稱會把權限清單擠出畫面。
+pub const MAX_WIDGET_NAME_CHARS: usize = 64;
+/// `widget.author` 的長度上限（字元）。
+pub const MAX_WIDGET_AUTHOR_CHARS: usize = 64;
+/// `widget.description` 的長度上限（字元）。
+pub const MAX_WIDGET_DESCRIPTION_CHARS: usize = 200;
+
+/// 會改變文字顯示方向、可用來偽裝同意視窗內容的 Unicode 雙向控制字元。
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// 檢查顯示在同意視窗與管理中心的文字欄位：長度上限與不得含控制字元（含換行）。
+fn check_display_text(field: &str, value: &str, max_chars: usize) -> Result<(), ManifestError> {
+    let count = value.chars().count();
+    if count > max_chars {
+        return Err(ManifestError::Validation(format!(
+            "{field} must be at most {max_chars} characters, got {count}"
+        )));
+    }
+    if value.chars().any(|c| c.is_control() || is_bidi_control(c)) {
+        return Err(ManifestError::Validation(format!(
+            "{field} must not contain control characters or line breaks"
+        )));
+    }
+    Ok(())
+}
+
 fn parse_hex_rgb(raw: &str) -> Option<ColorRgba> {
     let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
     if hex.len() != 6 {
@@ -1765,6 +1813,105 @@ fn parse_hex_rgb(raw: &str) -> Option<ColorRgba> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn manifest_with_widget_fields(id: &str, extra: &str) -> Result<WidgetManifest, ManifestError> {
+        WidgetManifest::from_toml_str(&format!(
+            "[widget]\nid = \"{id}\"\nname = \"N\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n{extra}\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n"
+        ))
+    }
+
+    #[test]
+    fn widget_id_must_be_lowercase() {
+        assert!(manifest_with_widget_fields("com.example.ok-1_x", "").is_ok());
+        for bad in [
+            "Com.Example.X",
+            "com.example.Clock",
+            "COM.DESKKIT.CALENDAR",
+            " com.example.x",
+            "com.example.x ",
+            "com.example/x",
+            "noreversedomain",
+            "",
+        ] {
+            let err = manifest_with_widget_fields(bad, "").expect_err(bad);
+            assert!(err.to_string().contains("widget.id"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn display_fields_are_length_limited_and_single_line() {
+        // 上限內（以字元計，中文一字算一字）
+        let name64 = "名".repeat(MAX_WIDGET_NAME_CHARS);
+        let ok = format!(
+            "author = \"{}\"\ndescription = \"{}\"",
+            "a".repeat(MAX_WIDGET_AUTHOR_CHARS),
+            "說".repeat(MAX_WIDGET_DESCRIPTION_CHARS)
+        );
+        assert!(manifest_with_widget_fields("com.example.ok", &ok).is_ok());
+        let long_name = WidgetManifest::from_toml_str(&format!(
+            "[widget]\nid = \"com.example.x\"\nname = \"{name64}名\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n"
+        ));
+        assert!(
+            long_name
+                .expect_err("name too long")
+                .to_string()
+                .contains("widget.name")
+        );
+        for (extra, field) in [
+            (
+                format!("author = \"{}\"", "a".repeat(MAX_WIDGET_AUTHOR_CHARS + 1)),
+                "widget.author",
+            ),
+            (
+                format!(
+                    "description = \"{}\"",
+                    "d".repeat(MAX_WIDGET_DESCRIPTION_CHARS + 1)
+                ),
+                "widget.description",
+            ),
+            ("author = \"Evil\\nCorp\"".to_string(), "widget.author"),
+            (
+                "description = \"a\\u0007b\"".to_string(),
+                "widget.description",
+            ),
+            (
+                "author = \"abc\\u202Efdp.exe\"".to_string(),
+                "widget.author",
+            ),
+        ] {
+            let err = manifest_with_widget_fields("com.example.x", &extra).expect_err(&extra);
+            assert!(err.to_string().contains(field), "{extra}: {err}");
+        }
+        let multiline_name = WidgetManifest::from_toml_str(
+            "[widget]\nid = \"com.example.x\"\nname = \"A\\r\\nB\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n",
+        );
+        assert!(multiline_name.is_err());
+    }
+
+    #[test]
+    fn all_official_manifests_pass_validation() {
+        let widgets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../widgets");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&widgets).expect("widgets dir").flatten() {
+            let path = entry.path().join("manifest.toml");
+            if !path.is_file() {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path).expect("read manifest");
+            let parsed = WidgetManifest::from_toml_str(&raw);
+            assert!(
+                parsed.is_ok(),
+                "{}: {:?}",
+                path.display(),
+                parsed.as_ref().err()
+            );
+            if let Ok(manifest) = parsed {
+                assert!(manifest.widget.id.starts_with("com.deskkit."));
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 21);
+    }
 
     #[test]
     fn grid_dip_constants_match_standard_widget_sizes() {

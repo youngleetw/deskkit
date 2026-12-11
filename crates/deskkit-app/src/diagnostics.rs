@@ -4,7 +4,8 @@
 //! - `summary.txt`：DeskKit 版本與建置類型、Windows 組建、已安裝套件清單（ID／版本／來源）、
 //!   探索時被拒絕的套件與原因、已啟用卻未顯示的小工具與原因；
 //! - `logs\deskkit*.log`：輪替日誌（只收 [`crate::logging`] 產生的檔名），逐行遮蔽含敏感關鍵字的行，
-//!   並把使用者設定檔路徑改寫為 `%USERPROFILE%`。
+//!   並把使用者設定檔路徑改寫為 `%USERPROFILE%`。小工具透過 `log-info` / `log-warn` 自行寫入的行
+//!   （帶有 `deskkit::widget_log` 標記）內容由第三方決定，一律排除，只在檔尾註明排除筆數。
 //!
 //! 不讀取、也不複製 `%LOCALAPPDATA%\DeskKit` 下的其他任何東西：權杖、`secrets` 目錄、行事曆快取、
 //! 便條內容、`configs\*.toml`（小工具設定值）、`layout.json` 與當機轉儲一律不在診斷包內。
@@ -37,6 +38,9 @@ pub const SENSITIVE_LOG_MARKERS: &[&str] = &[
 
 /// 取代被遮蔽日誌行的文字。
 pub const REDACTED_LINE: &str = "[已遮蔽：此行含有可能敏感的關鍵字]";
+
+/// 排除小工具自行記錄的日誌行後，在檔尾註明的筆數前綴。
+pub const WIDGET_LINES_EXCLUDED_NOTE: &str = "[診斷包已排除小工具自行記錄的日誌行] 筆數：";
 
 /// 診斷包摘要中的一個已安裝套件。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +136,13 @@ pub fn mask_user_profile(text: &str, user_profile: Option<&str>) -> String {
     out
 }
 
+/// 是否為小工具透過 `log-info` / `log-warn` 自行寫入的日誌行（內容由第三方小工具決定，不可信）。
+#[must_use]
+pub fn is_widget_log_line(line: &str) -> bool {
+    line.contains(deskkit_runtime::WIDGET_LOG_TARGET)
+        || line.contains(deskkit_runtime::WIDGET_LOG_PREFIX)
+}
+
 /// 過濾一行日誌：含敏感關鍵字者整行遮蔽，其餘改寫使用者路徑。
 #[must_use]
 pub fn redact_log_line(line: &str, user_profile: Option<&str>) -> String {
@@ -220,9 +231,17 @@ pub fn export_bundle(
             };
             let text = String::from_utf8_lossy(&bytes);
             let mut filtered = String::with_capacity(text.len());
+            let mut widget_lines = 0usize;
             for line in text.lines() {
+                if is_widget_log_line(line) {
+                    widget_lines += 1;
+                    continue;
+                }
                 filtered.push_str(&redact_log_line(line, report.user_profile.as_deref()));
                 filtered.push('\n');
+            }
+            if widget_lines > 0 {
+                let _ = writeln!(filtered, "{WIDGET_LINES_EXCLUDED_NOTE}{widget_lines}");
             }
             fs::write(logs_out.join(&name), filtered)?;
         }
@@ -297,7 +316,7 @@ mod tests {
         fs::write(
             logs.join("deskkit.log"),
             format!(
-                "INFO DeskKit framework active packages=21\nDEBUG refresh access_token=SECRET-TOKEN-123\nWARN 小工具載入失敗 path={profile}\\AppData\\Local\\DeskKit\\packages\\x\nINFO dispatch notes/save\\n買牛奶 PRIVATE-NOTE\n"
+                "INFO DeskKit framework active packages=21\nDEBUG refresh access_token=SECRET-TOKEN-123\nWARN 小工具載入失敗 path={profile}\\AppData\\Local\\DeskKit\\packages\\x\nINFO dispatch notes/save\\n買牛奶 PRIVATE-NOTE\n 2026-12-11T12:00:00Z  INFO deskkit::widget_log: [widget-log] WIDGET-SAYS-HELLO widget_id=com.example.chatty\n 2026-12-11T12:00:01Z  WARN deskkit::widget_log: [widget-log] 已抑制 3 筆 WIDGET-SUPPRESSED\n"
             ),
         )
         .expect("log");
@@ -342,11 +361,15 @@ mod tests {
             "買牛奶",
             "PRIVATE-LAYOUT",
             "Someone",
+            "WIDGET-SAYS-HELLO",
+            "WIDGET-SUPPRESSED",
+            "deskkit::widget_log",
         ] {
             assert!(!all_text.contains(forbidden), "bundle leaked {forbidden}");
         }
         let log = fs::read_to_string(bundle.join("logs").join("deskkit.log")).expect("log");
         assert!(log.contains("DeskKit framework active packages=21"));
+        assert!(log.contains(&format!("{WIDGET_LINES_EXCLUDED_NOTE}2")));
         assert!(log.contains(REDACTED_LINE));
         assert!(log.contains("%USERPROFILE%\\AppData\\Local\\DeskKit\\packages\\x"));
         let summary = fs::read_to_string(bundle.join("summary.txt")).expect("summary");

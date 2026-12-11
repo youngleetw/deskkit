@@ -243,10 +243,8 @@ impl WidgetStorageIsolation {
         }
         let tmp = temp_sibling_path(&target);
         fs::write(&tmp, data).map_err(|e| format!("failed to write isolated temp file: {e}"))?;
-        if target.exists() {
-            let _ = fs::remove_file(&target);
-        }
-        fs::rename(&tmp, &target).map_err(|e| format!("failed to commit isolated file: {e}"))?;
+        commit_replace(&tmp, &target)
+            .map_err(|e| format!("failed to commit isolated file: {e}"))?;
         Ok(target)
     }
 
@@ -263,12 +261,19 @@ impl WidgetStorageIsolation {
         let tmp = temp_sibling_path(kv_path);
         fs::write(&tmp, serialized.as_bytes())
             .map_err(|e| format!("failed to write widget KV temp file: {e}"))?;
-        if kv_path.exists() {
-            let _ = fs::remove_file(kv_path);
-        }
-        fs::rename(&tmp, kv_path).map_err(|e| format!("failed to commit widget KV file: {e}"))?;
+        commit_replace(&tmp, kv_path)
+            .map_err(|e| format!("failed to commit widget KV file: {e}"))?;
         Ok(())
     }
+}
+
+/// 以 `rename` 直接覆蓋目標檔（Windows 上為 `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`）：
+/// 任何時刻目標都是完整的舊內容或完整的新內容，不會先刪舊檔而在當機時兩者皆失。
+/// 失敗時清掉暫存檔，舊檔保持原樣。
+fn commit_replace(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    fs::rename(tmp, target).inspect_err(|_| {
+        let _ = fs::remove_file(tmp);
+    })
 }
 
 fn temp_sibling_path(path: &Path) -> PathBuf {
@@ -471,6 +476,13 @@ mod tests {
             .write_isolated_file("sub/note.txt", b"hello world")
             .expect("write inside quota");
         assert_eq!(allowed.isolated_dir_bytes_used(), 11);
+        // 覆寫既有檔案：直接 rename 取代，不留下 .tmp
+        let target = allowed
+            .write_isolated_file("sub/note.txt", b"bye")
+            .expect("overwrite");
+        assert_eq!(fs::read(&target).expect("read back"), b"bye");
+        assert!(!temp_sibling_path(&target).exists());
+        assert_eq!(allowed.isolated_dir_bytes_used(), 3);
 
         // 超出 64 bytes 目錄配額應拒絕
         let over = allowed.write_isolated_file("sub/big.bin", &[0u8; 80]);

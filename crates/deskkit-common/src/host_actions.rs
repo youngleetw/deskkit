@@ -5,8 +5,16 @@
 //! 宣告於 `[permissions] host_actions = [...]`；宿主在執行前以**送出動作的小工具**之 Manifest
 //! 檢查，未宣告者一律拒絕並記錄。`open_uri = true` 只代表可以開啟外部 `https://` 連結，
 //! 不再隱含任何宿主動作。
+//!
+//! **觸發條件**（[`HostActionGate`]）：權限只說明「可以做什麼」，觸發條件另外限制「什麼時候可以做」。
+//! 有副作用的動作（鎖定電腦、開工作管理員、寫剪貼簿、開外部連結、連結帳號、登入網站、控制媒體與音量）
+//! 只接受使用者實際點擊時（`on-action` 那一次呼叫內）送出的請求；`on-wakeup`、`on-telemetry`、
+//! `on-init` 等背景回呼送出的一律丟棄並記錄。代為同步類動作（天氣、股價、行事曆、AI 用量）
+//! 任何回呼都可送出，但背景來源每個小工具每個動詞有最小間隔，期間的請求合併為最新一筆延後送出。
 
 #![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
 
 use thiserror::Error;
 
@@ -181,6 +189,168 @@ pub fn is_known_host_action_permission(name: &str) -> bool {
     host_action_permission_by_name(name).is_some()
 }
 
+/// 背景來源（非點擊）的代為連網同步請求，同一小工具同一動詞的最小間隔。
+pub const BACKGROUND_SYNC_MIN_INTERVAL_MS: u64 = 30_000;
+/// 背景來源的本機輕量動作（重新讀取音訊裝置、保存便條）的最小間隔。
+pub const BACKGROUND_LOCAL_MIN_INTERVAL_MS: u64 = 2_000;
+
+/// 宿主動作的觸發條件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostActionGate {
+    /// 有副作用：只接受使用者實際點擊（`on-action`）當次產生的請求，其他來源丟棄
+    UserGesture,
+    /// 同步或只影響小工具自己的動作：任何來源都接受；背景來源同一動詞每 `min_interval_ms` 最多一次，
+    /// 間隔內的請求合併為最新一筆，到期後送出
+    Throttled {
+        /// 背景來源的最小間隔 (ms)
+        min_interval_ms: u64,
+    },
+}
+
+/// 寫入剪貼簿的觸發條件（只接受點擊）。
+pub const CLIPBOARD_WRITE_GATE: HostActionGate = HostActionGate::UserGesture;
+/// 開啟外部 `https://` 連結的觸發條件（只接受點擊）。
+pub const EXTERNAL_URI_GATE: HostActionGate = HostActionGate::UserGesture;
+
+/// 依動作路徑（`deskkit-action://` 之後的部分）決定觸發條件；未列出的動詞一律視為有副作用。
+#[must_use]
+pub fn host_action_gate(action_path: &str) -> HostActionGate {
+    match host_action_verb(action_path) {
+        "weather/sync" | "stocks/sync" | "calendar/sync" | "ai/fetch" => {
+            HostActionGate::Throttled {
+                min_interval_ms: BACKGROUND_SYNC_MIN_INTERVAL_MS,
+            }
+        }
+        "audio/refresh-devices" | "notes/save" => HostActionGate::Throttled {
+            min_interval_ms: BACKGROUND_LOCAL_MIN_INTERVAL_MS,
+        },
+        _ => HostActionGate::UserGesture,
+    }
+}
+
+/// 外部連結允許的最長長度（字元）。
+pub const MAX_EXTERNAL_URI_CHARS: usize = 2_048;
+
+/// 外部連結是否可以交給系統瀏覽器開啟：只接受 `https://`、主機名稱非空、
+/// 不含空白與控制字元，且長度不超過 [`MAX_EXTERNAL_URI_CHARS`]。
+#[must_use]
+pub fn is_safe_external_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    let Some(prefix) = trimmed.get(..8) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("https://") {
+        return false;
+    }
+    let rest = &trimmed[8..];
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !host.is_empty()
+        && !host.starts_with(':')
+        && trimmed.chars().count() <= MAX_EXTERNAL_URI_CHARS
+        && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// 觸發條件檢查結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateDecision<T> {
+    /// 立即執行
+    Dispatch(T),
+    /// 背景請求太頻繁：已保留為最新一筆，於 `due_ms` 後由 [`HostActionThrottle::take_due`] 取出
+    Deferred {
+        /// 預定送出時間 (UNIX ms)
+        due_ms: u64,
+    },
+    /// 拒絕：需要使用者點擊，但請求來自背景回呼
+    RequiresUserGesture,
+}
+
+/// 單一小工具的宿主動作觸發條件狀態（純邏輯，時間由呼叫端傳入，可單元測試）。
+///
+/// 以字串鍵（通常是動作動詞）分別記錄最近一次送出時間與延後中的請求。
+#[derive(Debug, Clone)]
+pub struct HostActionThrottle<T> {
+    last_dispatch_ms: BTreeMap<String, u64>,
+    deferred: BTreeMap<String, (u64, T)>,
+}
+
+impl<T> Default for HostActionThrottle<T> {
+    fn default() -> Self {
+        Self {
+            last_dispatch_ms: BTreeMap::new(),
+            deferred: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T> HostActionThrottle<T> {
+    /// 建立空狀態。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 依觸發條件決定一筆請求的處置。
+    ///
+    /// `user_gesture` 為 `true` 代表請求是在使用者點擊觸發的 `on-action` 呼叫內產生。
+    pub fn submit(
+        &mut self,
+        gate: HostActionGate,
+        key: &str,
+        user_gesture: bool,
+        now_ms: u64,
+        item: T,
+    ) -> GateDecision<T> {
+        match gate {
+            HostActionGate::UserGesture => {
+                if user_gesture {
+                    GateDecision::Dispatch(item)
+                } else {
+                    GateDecision::RequiresUserGesture
+                }
+            }
+            HostActionGate::Throttled { min_interval_ms } => {
+                if !user_gesture {
+                    if let Some(&last) = self.last_dispatch_ms.get(key) {
+                        let due_ms = last.saturating_add(min_interval_ms);
+                        if now_ms < due_ms {
+                            self.deferred.insert(key.to_string(), (due_ms, item));
+                            return GateDecision::Deferred { due_ms };
+                        }
+                    }
+                }
+                // 使用者點擊或已過間隔：立即送出，並取代任何延後中的同類請求
+                self.deferred.remove(key);
+                self.last_dispatch_ms.insert(key.to_string(), now_ms);
+                GateDecision::Dispatch(item)
+            }
+        }
+    }
+
+    /// 取出已到期的延後請求（並把它們記為剛送出）。
+    pub fn take_due(&mut self, now_ms: u64) -> Vec<T> {
+        let due_keys: Vec<String> = self
+            .deferred
+            .iter()
+            .filter(|(_, (due, _))| *due <= now_ms)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut out = Vec::with_capacity(due_keys.len());
+        for key in due_keys {
+            if let Some((_, item)) = self.deferred.remove(&key) {
+                self.last_dispatch_ms.insert(key, now_ms);
+                out.push(item);
+            }
+        }
+        out
+    }
+
+    /// 最早一筆延後請求的預定時間。
+    #[must_use]
+    pub fn next_due_ms(&self) -> Option<u64> {
+        self.deferred.values().map(|(due, _)| *due).min()
+    }
+}
+
 impl WidgetManifest {
     /// 此小工具是否宣告了指定的宿主動作權限。
     #[must_use]
@@ -313,6 +483,130 @@ preferred_interval_ms = 1000
         );
         let with = manifest_with(r#""devices.copy_report""#, true);
         assert!(with.authorize_host_action("devices/copy-report").is_ok());
+    }
+
+    #[test]
+    fn side_effect_actions_require_a_user_gesture() {
+        // 每個已知動詞都有明確分類；新增動詞時必須在這裡決定
+        let throttled = [
+            "weather/sync",
+            "stocks/sync",
+            "calendar/sync",
+            "ai/fetch",
+            "audio/refresh-devices",
+            "notes/save",
+        ];
+        for perm in KNOWN_HOST_ACTION_PERMISSIONS {
+            for verb in perm.verbs {
+                let gate = host_action_gate(verb);
+                if throttled.contains(verb) {
+                    assert!(matches!(gate, HostActionGate::Throttled { .. }), "{verb}");
+                } else {
+                    assert_eq!(gate, HostActionGate::UserGesture, "{verb}");
+                }
+            }
+        }
+        for path in [
+            "power/lock",
+            "system/taskmgr",
+            "calendar/connect?google",
+            "calendar/disconnect?microsoft",
+            "ai/login?claude",
+            "ai/logout?all",
+            "devices/copy-report",
+            "media/play-pause",
+            "audio/set-default?{dev}",
+            "notes/add",
+            "unknown/verb",
+        ] {
+            let mut throttle = HostActionThrottle::new();
+            assert_eq!(
+                throttle.submit(host_action_gate(path), path, false, 1_000, ()),
+                GateDecision::RequiresUserGesture,
+                "{path} from a background callback must be dropped"
+            );
+            assert_eq!(
+                throttle.submit(host_action_gate(path), path, true, 1_000, ()),
+                GateDecision::Dispatch(())
+            );
+        }
+        assert_eq!(CLIPBOARD_WRITE_GATE, HostActionGate::UserGesture);
+        assert_eq!(EXTERNAL_URI_GATE, HostActionGate::UserGesture);
+    }
+
+    #[test]
+    fn background_sync_is_rate_limited_and_coalesced() {
+        let gate = host_action_gate("weather/sync?Taipei");
+        let mut throttle = HostActionThrottle::new();
+        assert_eq!(
+            throttle.submit(gate, "weather/sync", false, 10_000, "Taipei"),
+            GateDecision::Dispatch("Taipei")
+        );
+        // 間隔內的背景請求延後，只保留最新一筆
+        let due = 10_000 + BACKGROUND_SYNC_MIN_INTERVAL_MS;
+        assert_eq!(
+            throttle.submit(gate, "weather/sync", false, 11_000, "Tokyo"),
+            GateDecision::Deferred { due_ms: due }
+        );
+        assert_eq!(
+            throttle.submit(gate, "weather/sync", false, 12_000, "Osaka"),
+            GateDecision::Deferred { due_ms: due }
+        );
+        assert_eq!(throttle.next_due_ms(), Some(due));
+        assert_eq!(throttle.take_due(due - 1), Vec::<&str>::new());
+        assert_eq!(throttle.take_due(due), vec!["Osaka"]);
+        assert_eq!(throttle.take_due(due + 100_000), Vec::<&str>::new());
+        // 剛送出延後的那一筆：下一筆背景請求再等一個間隔
+        assert!(matches!(
+            throttle.submit(gate, "weather/sync", false, due + 1, "x"),
+            GateDecision::Deferred { .. }
+        ));
+        // 使用者點擊「立即同步」：不受間隔限制，並取代延後中的請求
+        assert_eq!(
+            throttle.submit(gate, "weather/sync", true, due + 2, "now"),
+            GateDecision::Dispatch("now")
+        );
+        assert_eq!(throttle.next_due_ms(), None);
+        // 不同動詞各自計算
+        assert!(matches!(
+            throttle.submit(
+                host_action_gate("stocks/sync?2330"),
+                "stocks/sync",
+                false,
+                due + 3,
+                "s"
+            ),
+            GateDecision::Dispatch("s")
+        ));
+    }
+
+    #[test]
+    fn external_links_must_be_https() {
+        for ok in [
+            "https://example.com",
+            "HTTPS://Example.com/path?q=1#frag",
+            "  https://example.com/a  ",
+        ] {
+            assert!(is_safe_external_uri(ok), "{ok}");
+        }
+        for bad in [
+            "http://example.com",
+            "https://",
+            "https:///path",
+            "https://:443/x",
+            "file:///C:/Windows/System32/cmd.exe",
+            "javascript:alert(1)",
+            "ms-settings:privacy",
+            "https://exa mple.com",
+            "https://example.com/\nnext",
+            "deskkit-action://power/lock",
+        ] {
+            assert!(!is_safe_external_uri(bad), "{bad}");
+        }
+        assert!(!is_safe_external_uri(&format!(
+            "https://example.com/{}",
+            "a".repeat(MAX_EXTERNAL_URI_CHARS)
+        )));
     }
 
     #[test]

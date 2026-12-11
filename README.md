@@ -86,7 +86,7 @@ irm https://github.com/youngleetw/deskkit/releases/latest/download/install.ps1 |
 ```text
 deskkit-app [選項]
   -d, --debug                 提高日誌等級為 debug，並另寫一份 deskkit-debug.log
-      --packages-dir <目錄>   只載入指定目錄內的小工具套件
+      --packages-dir <目錄>   只載入指定目錄內的小工具套件（未指定時，正式版只找使用者套件目錄與主程式旁的 packages）
       --theme <主題>          dark | light | tinted | high-contrast
       --open-manager          啟動後直接開啟管理中心
       --trust-store <檔案>    改用指定的本機 .cwasm 信任紀錄（預設 %LOCALAPPDATA%\DeskKit\trusted-packages.sha256）
@@ -116,6 +116,7 @@ wgt build C:\work\hello-widget --install
 > 安全說明：`widget.cwasm` 是預先編譯好的機器碼，因此 DeskKit 只載入兩種來源的 `.cwasm`：
 > 在你這台電腦由 `widget.wasm` 編譯出來的（安裝時自動進行，雜湊記在 `%LOCALAPPDATA%\DeskKit\trusted-packages.sha256`），
 > 以及隨主程式發行、列在主程式旁 `bundled-packages.sha256` 的官方小工具。別人給你的 `.cwasm` 不會被載入。
+> 每筆信任紀錄同時綁定 `manifest.toml` 的雜湊：安裝後改動 Manifest（例如偷加權限）會讓該小工具拒絕載入，需重新安裝並同意。
 > 小工具的名稱與作者是自行填寫、未經驗證的；安裝前請看清楚同意視窗列出的權限，只安裝你信任的來源提供的小工具。
 
 ---
@@ -130,8 +131,11 @@ cd deskkit
 .\scripts\setup-env.ps1                 # 檢查開發環境
 .\scripts\build-widgets-aot.ps1         # 建置全部官方小工具 → target\packages\
 cargo build --release -p deskkit-app -p deskkit-login
-.\target\release\deskkit-app.exe
+.\target\release\deskkit-app.exe --packages-dir target\packages
 ```
+
+正式版建置不會自動掃描 `target\packages`，所以從原始碼執行 release 版時要加 `--packages-dir`（`scripts\run-debug.ps1` 會自動加上）。
+從舊版升級後若官方小工具顯示「未經本機編譯」，重新執行一次 `.\scripts\build-widgets-aot.ps1` 即可（信任紀錄改為三欄格式）。
 
 | 指令 | 用途 |
 | :--- | :--- |

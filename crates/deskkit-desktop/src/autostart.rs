@@ -32,6 +32,10 @@ const ERROR_SUCCESS: u32 = 0;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_MORE_DATA: u32 = 234;
 
+// SAFETY: 以下宣告與 Windows SDK `winreg.h` 的原型逐一相符（`stdcall`/`system` 呼叫慣例、
+// `HKEY` 以指標寬度整數表示、字串為以 NUL 結尾的 UTF-16、`LSTATUS` 為 32 位元回傳值），
+// 由 advapi32.dll 匯出且 Windows 11 一律提供。宣告本身不執行任何程式碼；每個呼叫點另有
+// `// SAFETY:` 說明其指標與緩衝區長度的有效性。
 #[link(name = "advapi32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
 unsafe extern "system" {
     fn RegGetValueW(
@@ -55,6 +59,8 @@ unsafe extern "system" {
 }
 
 // 只供測試清除自己建立的暫存子機碼。
+// SAFETY: 與 `winreg.h` 的 `RegDeleteTreeW` 原型相符（`HKEY` 以指標寬度整數表示、子機碼為
+// NUL 結尾 UTF-16、回傳 `LSTATUS`）；僅在測試中以測試自建的暫存子機碼呼叫。
 #[cfg(test)]
 #[link(name = "advapi32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
 unsafe extern "system" {

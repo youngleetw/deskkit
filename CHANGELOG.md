@@ -22,12 +22,27 @@
   使用者套件目錄內已有的這類套件在探索與載入時都會被略過（`wgt list` 會列出原因）。內建與開發建置（`target\packages`）不受影響。
 - 管理中心在顯示同意視窗前記下 `manifest.toml` 與 `widget.wasm` 的 SHA-256，安裝時再比對；同意後檔案被換掉就中止安裝。
   `wgt install` / `upgrade` 新增 `--expect-manifest-sha256`、`--expect-wasm-sha256`。
+- 信任紀錄改為同時綁定 `widget.cwasm` 與 `manifest.toml` 的 SHA-256（每行三欄）。安裝後改動 Manifest（例如偷加權限）
+  會讓該套件以「未經本機編譯」拒絕載入，需重新安裝並再次同意；`bundled-packages.sha256` 同樣改為三欄。
+- 有副作用的宿主動作只接受使用者點擊小工具（`on-action`）當次送出的請求：鎖定電腦、開啟工作管理員、寫入剪貼簿、
+  開啟外部連結、連結／中斷行事曆帳號、登入／登出 AI 網站、控制媒體與音量、新增便條。`on-wakeup`、`on-telemetry`
+  等背景回呼送出的這類請求會被丟棄並記錄。天氣、股價、行事曆、AI 用量的同步仍可在背景送出，但同一小工具同一動作
+  至少間隔 30 秒，期間的請求合併成最新一筆延後送出（點擊「立即同步」不受限）。
+- 外部連結只接受 `https://`（以前也接受 `http://`），沙盒、主程式授權與實際開啟三處使用同一條規則。
+- 小工具 ID 只能用小寫英數與 `.`、`-`、`_`；`name`／`author`／`description` 限 64／64／200 字元，且不得含換行、
+  控制字元或改變文字方向的 Unicode 字元（同意視窗是系統訊息框，這些字元可用來偽裝內容）。
+- 小工具的 `log-info`／`log-warn`：每筆最多 512 字元、換行與控制字元轉義成單行、每個小工具每分鐘最多 60 筆
+  （超過的只計數，下一分鐘記一行「已抑制 N 筆」）；這些行帶 `deskkit::widget_log` 標記，匯出診斷包時一律排除。
+- 正式版（release 建置）未指定 `--packages-dir` 時只掃描使用者套件目錄與主程式旁的 `packages`，不再依目前目錄
+  或 `target\packages` 載入「內建」套件；除錯建置維持原行為。
+- `wgt install` / `upgrade` / `build --install` 顯示權限說明後，互動式終端機必須輸入 `y` 才會安裝；非互動環境需
+  `--yes`，或同時提供 `--expect-manifest-sha256` 與 `--expect-wasm-sha256`（管理中心的呼叫方式），否則不寫入任何檔案。
 
 ### 新增
 
 - Manifest 新增 `widget.wit_version`（小工具編譯時使用的 `deskkit:widget` 介面版本）。安裝與載入時會檢查
   `min_host_version` 與 `wit_version`，不相容的套件會以清楚的訊息拒絕。
-- `wgt install` / `upgrade` 新增 `--packages-root`、`--trust-store`；`wgt pack` 新增 `--trust-id`；
+- `wgt install` / `upgrade` 新增 `--packages-root`、`--trust-store`、`--yes`；`wgt pack` 新增 `--trust-manifest`；
   `wgt list` 會列出因不相容被略過的套件；`deskkit-app` 新增 `--trust-store`。
 - `package-release.ps1` 產生 `bundled-packages.sha256`，並只憑這份清單再載入一次組裝結果做自檢。
 - DeskKit 同時只執行一份：再次啟動會請已在執行的那一份開啟管理中心（無法聯繫時顯示說明）後結束；
@@ -38,6 +53,21 @@
   寫檔在背景執行緒進行，佇列滿時丟棄並記錄筆數，不會卡住畫面。
 - 管理中心「套件與診斷」新增「匯出診斷包」：把日誌、版本、Windows 組建、已安裝套件與載入失敗原因匯出成資料夾。
   診斷包不含權杖、`secrets`、便條內容、小工具設定值與版面；含敏感關鍵字的日誌行會被遮蔽，使用者路徑改寫為 `%USERPROFILE%`。
+
+### 修正
+
+- 隱藏全部、工作階段鎖定、睡眠或全螢幕暫停時，主迴圈不再每 2 ms 醒來空轉（到期的喚醒預約在暫停期間不會前進）；
+  被全螢幕覆蓋的螢幕上的小工具也不再列入等待時間計算。解除暫停（顯示、解鎖、喚醒、離開全螢幕）時所有小工具
+  立即喚醒並重繪，不會停在暫停前的畫面。
+- 同 ID、同版本重新安裝內容不同的套件時，執行中的小工具會改用新程式碼：元件快取改以 `.cwasm` 內容雜湊為鍵，
+  安裝與移除時清除該 ID 的快取，執行中的實例也會比對 Manifest 與 `.cwasm` 雜湊決定是否重建。
+- 小工具發生 WASM 陷阱（Fuel／Epoch 逾時、`unreachable` 等）後，wasmtime 不允許再進入同一個實例，以前因此
+  熔斷器冷卻後的重試與管理中心的「重新啟用」都不會真的恢復。現在下一次被允許的呼叫會在新的沙盒實例中重建，
+  並以最近的設定重跑 `on-init`。
+- 設定檔、小工具 KV 與隔離檔案改為以 `rename` 直接覆蓋寫入，不再先刪除舊檔（當機時不會兩份都沒有）。
+- 安裝在兩次改名之間被中斷時，下次啟動會把殘留的 `.<id>.bak` 還原（或在新版已就位時刪除），並刪除殘留的
+  `.<id>.staging`；安裝、移除與本機信任紀錄的讀改寫都以鎖檔跨行程排他。
+- 日誌佇列除了筆數上限，另以總位元組（1 MiB）設限。
 
 ### 變更
 
@@ -50,7 +80,9 @@
 ### 移除
 
 - 移除已無使用者的舊 core-wasm 執行期（`WasmSandboxRuntime`、`SandboxedWasmWidget`、`call_i32_hook`）。
-  隨之移除的三個測試只驗證那套舊引擎；元件宿主的 Fuel／記憶體上限仍缺專屬測試（`R-16`）。
+  隨之移除的三個測試只驗證那套舊引擎；元件宿主改以手寫 WAT 元件（`crates/deskkit-runtime/tests/fixtures/limits_widget.wat`）
+  補上 Fuel、Epoch、8 MiB 記憶體上限、連續三次故障熔斷與冷卻後恢復的測試。
+- `wgt pack --trust-id` 改為 `--trust-manifest <manifest.toml>`（信任紀錄需要 Manifest 雜湊）。
 
 ### 不相容變更
 
@@ -62,6 +94,17 @@
 - `deskkit_common::package::install_or_upgrade_package`（新增 `expected: &ExpectedSourceDigests`）、`WasmComponentHost::preload_precompiled`、
   `deskkit_connect::ActionContext` 的簽章有變更。
 - 以前裝進使用者套件目錄、ID 以 `com.deskkit.` 開頭的套件不再載入，請改用自己的 ID 重新打包安裝。
+- 信任紀錄格式改為三欄：舊的兩欄項目一律視為不受信任。開發環境請重新執行 `scripts\build-widgets-aot.ps1`；
+  以前安裝的第三方套件請重新安裝一次。
+- ID 含大寫字母的套件、`name`／`author`／`description` 過長或含控制字元的套件不再能安裝或載入。
+- 在背景回呼（`on-wakeup` 等）中開啟連結、寫入剪貼簿或執行鎖定等動作的小工具會失去這些行為，需改為在使用者點擊時呼叫；
+  `http://` 連結不再開啟。
+- 正式版不再從目前目錄或 `target\packages` 載入套件，請改用 `--packages-dir`。
+- 非互動執行 `wgt install` 需加 `--yes`（或兩個 `--expect-*-sha256`）。
+- API：`WasmComponentHost::instantiate_precompiled` / `instantiate_precompiled_cached` / `preload_precompiled` /
+  `trust_artifact`、`SandboxedComponentWidget::take_host_actions`（改回傳 `QueuedHostAction`）、
+  `deskkit_common::trust::{record_local_trust, TrustedArtifacts::insert, is_trusted}` 新增 Manifest 雜湊參數；
+  `InstalledWidgetPackage` 新增 `manifest_sha256` 欄位。
 
 ## [0.1.0] - 2026-12-11
 

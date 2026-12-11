@@ -41,6 +41,9 @@ DeskKit 以 GitHub Releases 發佈。推送一個 `v*` 標籤，GitHub Actions �
    - 以 `--no-default-features` 建置 `deskkit-app`（發行版不含 JIT 編譯器，只載入預編譯的 `.cwasm`），
      以及 `deskkit-login`、`wgt`；
    - 以 `--dry-run` 確認主程式能載入所有套件；
+   - 產生主程式旁的 `bundled-packages.sha256`：每行 `<widget.cwasm SHA-256>  <manifest.toml SHA-256>  <widget-id>`。
+     兩個雜湊都要符合才會載入，所以打包後不能再改動任何套件的 `manifest.toml`；只有兩欄的舊格式行一律不被採信；
+   - 只憑這份清單（使用空的本機信任紀錄）再 `--dry-run` 一次組裝結果；
    - 組出 `dist\DeskKit-<版本>-windows-x64\` 並壓成 zip，產生 SHA-256。
 4. 對打包後的資料夾再跑一次 `--dry-run`。
 5. 從 `CHANGELOG.md` 擷取該版本的段落，建立 GitHub Release 並上傳檔案。
@@ -53,6 +56,7 @@ DeskKit-<版本>-windows-x64/
 ├── deskkit-login.exe      # AI 用量登入輔助程式（需與主程式同目錄）
 ├── wgt.exe                # 小工具開發與套件管理工具
 ├── packages/<widget-id>/  # 內建小工具（manifest.toml + widget.cwasm）
+├── bundled-packages.sha256  # 內建小工具的信任清單（三欄，見上）
 ├── install.ps1 / uninstall.ps1
 ├── LICENSE-MIT / LICENSE-APACHE / CHANGELOG.md
 └── VERSION
@@ -64,6 +68,10 @@ DeskKit-<版本>-windows-x64/
 .\scripts\package-release.ps1              # 完整建置後打包
 .\scripts\package-release.ps1 -SkipBuild   # 只用現有的 target\ 產物重新打包
 ```
+
+正式版（release 建置）的主程式未指定 `--packages-dir` 時，只掃描使用者套件目錄（`%LOCALAPPDATA%\DeskKit\packages`）
+與主程式旁的 `packages`，不看目前目錄或 `target\packages`；CI 與打包腳本的 `--dry-run` 一律明確傳入 `--packages-dir`。
+開發機上信任紀錄是舊的兩欄格式時（升級此版本後第一次），`-SkipBuild` 之前先重新執行一次 `.\scripts\build-widgets-aot.ps1`。
 
 ## 安裝腳本做了什麼
 

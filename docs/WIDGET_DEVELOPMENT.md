@@ -39,7 +39,9 @@ wgt build C:\work\hello-widget --install
   並把這份 `widget.cwasm` 的雜湊記入本機信任紀錄（所以 `--packages-dir dist` 可以直接載入）；
   加上 `--install` 會從 `widget.wasm` 編譯後安裝到 `%LOCALAPPDATA%\DeskKit\packages\<widget-id>`。
 - 用到宿主動作（媒體控制、鎖定電腦、由宿主同步資料等 `deskkit-action://…`）時，要在 `[permissions] host_actions`
-  宣告對應的類別；`open_uri = true` 只代表開啟外部連結。可用的類別見 [SDK 使用說明第 6 節](./SDK_GUIDE.md#6-宿主功能)。
+  宣告對應的類別；`open_uri = true` 只代表開啟外部 `https://` 連結。可用的類別見 [SDK 使用說明第 6 節](./SDK_GUIDE.md#6-宿主功能)。
+  開連結、寫剪貼簿、鎖定電腦這類有副作用的請求只能在 `on_action`（使用者點擊）裡送出，其他回呼送出的會被宿主丟棄。
+- `wgt build --install` 與 `wgt install` 會先列出權限並要求輸入 `y`；在腳本或 CI 中執行時請加 `--yes`。
 - 安裝後開啟 DeskKit 管理中心，在側邊欄點選該小工具，打開「顯示在桌面」。DeskKit 執行中也可以在「套件與診斷」按
   「選擇資料夾…」選擇 `dist\<widget-id>` 資料夾，會先顯示權限同意視窗，同意後立即啟用並出現在桌面。
 
@@ -132,7 +134,10 @@ deskkit-app --packages-dir C:\work\hello-widget\dist --audit-layout C:\work\png
 5. **權限用多少宣告多少。** 使用者安裝時會看到你宣告的每一項；多餘的權限只會降低信任。
 6. **不要把敏感資料寫進鍵值儲存或設定。** 這些內容以明文存在使用者的電腦上。
 7. **`id` 用你自己的網域**（`com.<你的名字或組織>.<小工具>`）。`com.deskkit.` 是官方保留前綴：`wgt new` 不會建立、
-   `wgt install` 與管理中心不會安裝，放進使用者套件目錄也會在啟動時被略過。
+   `wgt install` 與管理中心不會安裝，放進使用者套件目錄也會在啟動時被略過。ID 只能用小寫英數與 `.`、`-`、`_`；
+   `name`／`author`／`description` 限 64／64／200 字元，且不得含換行或控制字元。
+
+`log-info` / `log-warn` 只適合開發時除錯：每筆截到 512 字元、每分鐘最多 60 筆，使用者匯出的診斷包也不含這些行。
 
 ### 版面與外觀
 
