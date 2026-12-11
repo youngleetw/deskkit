@@ -53,6 +53,9 @@ const HOTKEY_TOGGLE_HIDE_ID: i32 = 0x444B; // "DK"
 const HOTKEY_TOGGLE_PEEK_ID: i32 = 0x4450; // "DP"
 const VK_H: u32 = 0x48;
 const VK_P: u32 = 0x50;
+/// Ctrl+Alt+W：開啟（或帶到前景）管理中心（小工具卡片不搶鍵盤焦點，鍵盤使用者由此進入設定）
+const HOTKEY_OPEN_MANAGER_ID: i32 = 0x444D; // "DM"
+const VK_W: u32 = 0x57;
 
 const CMD_OPEN_MANAGER: usize = 1000;
 const CMD_TOGGLE_HIDE: usize = 1001;
@@ -185,6 +188,7 @@ pub struct SystemTrayHost {
     custom_icon: HICON,
     hotkey_registered: bool,
     peek_hotkey_registered: bool,
+    open_manager_hotkey_registered: bool,
     wts_registered: bool,
     /// 上一次補註冊系統匣圖示的時間
     last_icon_attempt: Option<Instant>,
@@ -261,6 +265,8 @@ impl SystemTrayHost {
                 RegisterHotKey(Some(hwnd), HOTKEY_TOGGLE_HIDE_ID, mods, VK_H).is_ok();
             let peek_hotkey_registered =
                 RegisterHotKey(Some(hwnd), HOTKEY_TOGGLE_PEEK_ID, mods, VK_P).is_ok();
+            let open_manager_hotkey_registered =
+                RegisterHotKey(Some(hwnd), HOTKEY_OPEN_MANAGER_ID, mods, VK_W).is_ok();
             let wts_registered =
                 WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok();
 
@@ -270,6 +276,7 @@ impl SystemTrayHost {
                 custom_icon,
                 hotkey_registered,
                 peek_hotkey_registered,
+                open_manager_hotkey_registered,
                 wts_registered,
                 last_icon_attempt: Some(Instant::now()),
             })
@@ -380,6 +387,9 @@ impl Drop for SystemTrayHost {
             }
             if self.peek_hotkey_registered && !self.hwnd.0.is_null() {
                 let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_TOGGLE_PEEK_ID);
+            }
+            if self.open_manager_hotkey_registered && !self.hwnd.0.is_null() {
+                let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_OPEN_MANAGER_ID);
             }
             if self.is_tray_active() && !self.hwnd.0.is_null() {
                 let nid = build_tray_nid(self.hwnd, self.custom_icon);
@@ -688,6 +698,13 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 if wparam.0 == usize::try_from(HOTKEY_TOGGLE_PEEK_ID).unwrap_or(0) {
                     state.queue.borrow_mut().push_back(TrayCommand::TogglePeek);
+                    return LRESULT(0);
+                }
+                if wparam.0 == usize::try_from(HOTKEY_OPEN_MANAGER_ID).unwrap_or(0) {
+                    // 管理中心已開啟：帶到前景即可
+                    if !bring_own_manager_to_front() {
+                        state.queue.borrow_mut().push_back(TrayCommand::OpenManager);
+                    }
                     return LRESULT(0);
                 }
             }

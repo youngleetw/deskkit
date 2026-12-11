@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::IRawElementProviderSimple;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
@@ -31,7 +32,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::DesktopError;
 use crate::grid::RectI32;
-use crate::uia::handle_wm_getobject;
+use crate::uia::{self, AccessibleButton, WM_APP_WIDGET_INVOKE, WidgetA11yRef};
 
 /// Windows 11 DWM Transient (Acrylic) Backdrop 常數值（`DWMSBT_TRANSIENTWINDOW = 3`）。
 const DWMSBT_TRANSIENTWINDOW: u32 = 3;
@@ -110,8 +111,10 @@ struct WindowState {
     last_click_dip: Option<(f32, f32)>,
     /// 在卡片本體按下右鍵後放開的螢幕座標（實體像素），等待宿主顯示右鍵選單
     context_menu_at: Option<(i32, i32)>,
-    accessible_widget_id: String,
-    accessible_summary: String,
+    /// UI Automation 共用快照（卡片名稱與按鈕）
+    a11y: WidgetA11yRef,
+    /// 已交給 UI Automation 的根提供者（視窗銷毀前中斷）
+    uia_root: Option<IRawElementProviderSimple>,
 }
 
 /// 判斷客戶區座標 `(x, y)` 是否落於圓角矩形內部（純幾何函式，與 `WM_NCHITTEST` 及單元測試共用）。
@@ -205,8 +208,8 @@ impl WidgetWindow {
                 pending_resize: None,
                 last_click_dip: None,
                 context_menu_at: None,
-                accessible_widget_id: String::new(),
-                accessible_summary: String::new(),
+                a11y: uia::new_shared(HWND(std::ptr::null_mut())),
+                uia_root: None,
             });
             let state_ptr = Box::into_raw(state);
 
@@ -237,6 +240,8 @@ impl WidgetWindow {
                 }
             };
 
+            // 無障礙快照需要真正的視窗控制代碼（換算按鈕的螢幕座標、投遞 Invoke 訊息）
+            (*state_ptr).a11y = uia::new_shared(hwnd);
             let actual_dpi = GetDpiForWindow(hwnd);
             if actual_dpi > 0 {
                 (*state_ptr).current_dpi = actual_dpi;
@@ -583,15 +588,26 @@ impl WidgetWindow {
         // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且由 UI 執行緒獨佔存取。
         unsafe {
             if !self.state_ptr.is_null() {
-                let state = &mut *self.state_ptr;
-                if state.accessible_widget_id != widget_id {
-                    state.accessible_widget_id.clear();
-                    state.accessible_widget_id.push_str(widget_id);
-                }
-                if state.accessible_summary != summary {
-                    state.accessible_summary.clear();
-                    state.accessible_summary.push_str(summary);
-                }
+                uia::set_info(&(*self.state_ptr).a11y, widget_id, summary);
+            }
+        }
+    }
+
+    /// 更新卡片上可點擊按鈕的清單（卡片 DIP 座標，與 `hit_test_action` 相同），供螢幕閱讀器列出與「按下」。
+    ///
+    /// 只影響 UI Automation；滑鼠命中測試（含圓角外 `HTTRANSPARENT`）完全不變。
+    pub fn set_accessible_buttons(&mut self, buttons: Vec<AccessibleButton>) {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且由 UI 執行緒獨佔存取。
+        unsafe {
+            if self.state_ptr.is_null() {
+                return;
+            }
+            let state = &mut *self.state_ptr;
+            #[allow(clippy::cast_precision_loss)]
+            let scale = (state.current_dpi as f32 / 96.0).max(0.5);
+            uia::set_geometry(&state.a11y, scale, state.outset_px);
+            if uia::set_buttons(&state.a11y, buttons) {
+                uia::notify_buttons_changed(state.uia_root.as_ref());
             }
         }
     }
@@ -619,6 +635,11 @@ impl Drop for WidgetWindow {
         // SAFETY: 先清除 `GWLP_USERDATA` 再銷毀視窗，最後釋放 `Box<WindowState>`，防止 `WM_DESTROY` 存取已釋放記憶體。
         unsafe {
             if !self.hwnd.0.is_null() {
+                // 先中斷 UI Automation 提供者（之後的查詢回傳「元素已不存在」）
+                if !self.state_ptr.is_null() {
+                    let state = &mut *self.state_ptr;
+                    uia::disconnect(self.hwnd, &state.a11y, state.uia_root.take());
+                }
                 let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(self.hwnd);
             }
@@ -684,18 +705,29 @@ unsafe extern "system" fn widget_wnd_proc(
             // Windows UI Automation：將扁平 UI 樹無障礙標籤回傳給 Narrator / NVDA
             WM_GETOBJECT => {
                 if !state_ptr.is_null() {
-                    let state = &*state_ptr;
-                    if let Some(res) = handle_wm_getobject(
+                    let state = &mut *state_ptr;
+                    if let Some(res) = uia::handle_wm_getobject(
                         hwnd,
                         wparam,
                         lparam,
-                        &state.accessible_widget_id,
-                        &state.accessible_summary,
+                        &state.a11y,
+                        &mut state.uia_root,
                     ) {
                         return res;
                     }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+
+            // 螢幕閱讀器「按下」卡片上的按鈕：換成在按鈕中心點擊一下，之後與滑鼠點擊同一條路徑
+            WM_APP_WIDGET_INVOKE => {
+                if !state_ptr.is_null() {
+                    let state = &mut *state_ptr;
+                    if let Some(center) = uia::invoke_target(&state.a11y, wparam, lparam) {
+                        state.last_click_dip = Some(center);
+                    }
+                }
+                LRESULT(0)
             }
 
             // 點擊小工具內部按鈕時絕不搶奪目前前景應用程式焦點

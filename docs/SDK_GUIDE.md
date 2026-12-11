@@ -246,6 +246,26 @@ UiNode::VStack {
 - 常用字級：標題 13、說明 11–12、主要數字 40–52。
 - 每個尺寸都用 `deskkit-app --packages-dir <dist> --audit-layout <輸出目錄>` 檢查一次。
 
+### 螢幕閱讀器（`accessible-label`）
+
+`to_flat_nodes()` 會為每個節點填入 WIT 的 `accessible-label`，宿主再透過 Windows UI Automation 提供給 Narrator、NVDA：
+
+| 節點 | `accessible-label` | 螢幕閱讀器看到的 |
+| :--- | :--- | :--- |
+| `Text` | 文字內容 | 卡片摘要的一部分 |
+| `RingGauge` / `ArcGauge` / `ProgressBar` | `「label: value_text」` | 卡片摘要的一部分（例如「CPU: 42%」） |
+| `Sparkline` | 「歷史走勢圖」 | 不讀（裝飾） |
+| `Button` | 按鈕文字 | 卡片底下的一個「按鈕」，可直接按下（等同滑鼠點擊，算使用者操作） |
+| `Image` | 資源 ID | 卡片摘要的一部分 |
+
+- 卡片本身是一個 Pane，名稱是「小工具名稱，」加上前 8 個不重複的標籤；按鈕的標籤不重複放進摘要。
+- 按鈕名稱的退路：按鈕文字空白時，用常見圖示的通用名稱（`refresh`、`plus`、`check`、`circle`、`play`、`pause`、
+  `next`、`prev`、`stop`、`lock`、`copy`、`chevron_right`、`vol_up`、`vol_down`、`settings`、`close`），
+  再不行才唸 `action_id`。所以純圖示按鈕請用上述圖示，或把 `action_id` 取成看得懂的英文。
+- 撰寫建議：量表一定要有 `label`；數字旁的單位寫進 `value_text`（「42%」而不是「42」）；狀態用文字表達，
+  不要只靠顏色；行內圖示標記（`[cpu]` 等）只是裝飾，必要的資訊要另外寫成文字。
+- 小工具卡片不接受鍵盤焦點（不能搶走使用者正在用的視窗），所以鍵盤使用者無法用 Tab 走到卡片上；
+  需要調整的東西請做成 `[[config]]` 或 `[[actions]]`，它們會出現在管理中心，可完整用鍵盤與螢幕閱讀器操作。
 ## 5. 系統資料：遙測
 
 先在 `manifest.toml` 宣告頻道，再把 `[refresh] mode` 設為 `telemetry_push`，就會收到資料：

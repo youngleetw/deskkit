@@ -238,6 +238,7 @@ flowchart LR
 - [ ] `R-21` **發佈 `deskkit-sdk` 到 crates.io 並鎖定工具鏈版本**［證］（M）：目前開發者須複製整份原始碼；`rust-toolchain.toml` 為浮動的 `stable`。
 - [ ] `R-22` **多語系**［證］（L）：`locale()` 寫死、`i18n_get` 原樣回傳鍵值，宿主與 Manifest 字串全為繁中。字串資源表、Manifest 多語欄位、跟隨系統語系。（對應 `P2-05`）
 - [ ] `R-23` **無障礙**［證］（L）：UIA 只有一個 Pane 名稱，按鈕未暴露；管理中心鍵盤只處理 Esc 與 Enter。實作 Fragment 樹、Invoke pattern、Tab 焦點環，並以 Narrator / NVDA 實測。
+  - 進度（2026-12-12）：**已實作並實測：** 以 PowerShell `System.Windows.Automation` 從另一個行程走訪管理中心 UIA 樹（Window → 關閉、側邊欄 Tab 23 個 TabItem、內容 Pane；名稱、ControlType、IsEnabled、IsOffscreen、Pattern 正確），`TogglePattern.Toggle()` 使「鎖定小工具位置」Off→On→Off、`SelectionItemPattern.Select()` 切到「套件與診斷」且內容 Pane 名稱與子節點隨之更新、`FromPoint`／`FocusedElement`／RuntimeId 正常；桌面卡片列出子 Button 並可 `Invoke()`（前景視窗未被搶走）；焦點環預覽圖（深色、淺色、高對比黑）目視確認。鍵盤焦點模型與 UIA 樹建構有單元測試。**仍缺：** 實機鍵盤操作（Tab／方向鍵／Space）只有單元測試、未在真實視窗按鍵實測；Narrator、NVDA、Accessibility Insights 未實測；`Ctrl+Alt+W` 未實機按過；卡片之間沒有鍵盤導覽（刻意取捨：卡片不搶焦點）。
 - [ ] `R-24` **單次呼叫牆鐘上限降到文件宣稱的等級**［證上限；卡頓為推論］（M）：WASM 在 UI 執行緒同步執行，上限實為 1 秒；epoch 執行緒在鎖定與睡眠時暫停。
 - [ ] `R-25` **行事曆內建公用 OAuth 用戶端（PKCE），機密改走 DPAPI**［證 Manifest；明文存放為推論］（M）：目前要使用者自備 `client_id` / `client_secret`。
 - [ ] `R-26` **AI 用量的風險告知、一鍵清除與失效偵測**［證設計；風險為推論］（M）：依賴網頁工作階段，網站改版即失效，尚未以真實帳號驗證。

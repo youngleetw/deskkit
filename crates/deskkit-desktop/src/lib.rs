@@ -78,7 +78,7 @@ pub use tray::{
     ExitSignal, MANAGER_WINDOW_CLASS_NAME, SystemTrayHost, TrayCommand, classify_exit_message,
     exit_signal_response,
 };
-pub use uia::build_accessible_summary;
+pub use uia::{AccessibleButton, accessible_button_name, build_accessible_summary};
 pub use widget_menu::{
     WidgetMenuCommand, WidgetMenuEntry, build_widget_menu_entries, show_widget_context_menu,
 };

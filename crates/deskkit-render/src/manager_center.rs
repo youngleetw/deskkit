@@ -12,7 +12,7 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use deskkit_common::consent::{AUTHOR_UNVERIFIED_NOTE, OFFICIAL_ID_WARNING, permission_items};
+use deskkit_common::consent::{OFFICIAL_ID_WARNING, permission_items};
 use deskkit_common::package::PackageSource;
 use deskkit_common::{
     ColorRgba, ConfigFieldType, ConsentSummary, ThemeMode, WidgetActionDecl, WidgetManifest,
@@ -51,7 +51,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_RETURN,
+    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DeferWindowPos,
@@ -60,11 +62,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, LoadIconW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW,
     QS_ALLINPUT, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
-    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED, WM_GETOBJECT, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_PAINT,
+    WM_QUIT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -75,6 +78,14 @@ use crate::icons::draw_vector_icon;
 use crate::painter::{OffscreenFrame, WidgetSurface};
 use crate::typography::{FontSystem, soften_weight};
 use crate::{RenderError, WallpaperBlurCache};
+
+mod a11y;
+mod focus_ring;
+mod keyboard;
+mod uia;
+
+use keyboard::NavKey;
+use uia::{ManagerUia, UiaRequest, WM_APP_MANAGER_UIA};
 
 const MANAGER_CLASS: PCWSTR = w!("DeskKitMacOSManagerWindowClass");
 /// 管理中心視窗類別名稱：既有實例收到第二個實例的「開啟管理中心」通知時，以它找出已開啟的視窗帶到前景。
@@ -119,6 +130,34 @@ const TOGGLE_W: f32 = 30.0;
 const TOGGLE_H: f32 = 18.0;
 /// 側邊欄選中列（實心強調色底）上的文字色。
 const SELECTED_ROW_TEXT: ColorRgba = ColorRgba::new(1.0, 1.0, 1.0, 0.93);
+
+/// 側邊欄固定的兩個分頁（也是頁面標題）。
+const SYS_NAV_LABELS: [&str; 2] = ["外觀與螢幕", "套件與診斷"];
+/// 「桌面」群組的開關：`(命中區, 標題, 說明)`（畫面與螢幕閱讀器共用）。
+const DESKTOP_TOGGLE_ROWS: [(HitId, &str, &str); 3] = [
+    (
+        HitId::ToggleLocked,
+        "鎖定小工具位置",
+        "固定卡片位置，避免誤觸移動",
+    ),
+    (
+        HitId::ToggleSonomaFade,
+        "使用其他視窗時淡化",
+        "使用其他 App 時降低彩度，回到桌面即恢復",
+    ),
+    (
+        HitId::ToggleHidden,
+        "隱藏所有小工具",
+        "Ctrl+Alt+H 隱藏 · Ctrl+Alt+P 暫時顯示",
+    ),
+];
+/// 「登入時自動啟動」沒有宿主說明時的預設說明。
+const AUTOSTART_DEFAULT_CAPTION: &str = "登入 Windows 後自動開啟 DeskKit";
+/// 「安裝小工具」按鈕與說明。
+const INSTALL_BUTTON_LABEL: &str = "選擇資料夾…";
+const INSTALL_CAPTION: &str = "從資料夾安裝或升級小工具套件";
+/// 「診斷包」列的說明。
+const DIAGNOSTICS_CAPTION: &str = "日誌、版本與套件清單；不含權杖、便條與小工具設定";
 
 /// 傳入管理中心的單一已安裝小工具套件與其獨立設定快照。
 #[derive(Debug, Clone)]
@@ -569,6 +608,18 @@ struct ManagerUiState {
     /// 按下滑鼠時所在的控制項（放開前顯示按下狀態；放開在同一控制項上才觸發）
     press: PressTracker,
     hits: Vec<HitZone>,
+    /// 顯示中但停用的控制項（不接受點擊；鍵盤跳過，螢幕閱讀器讀得到「已停用」）
+    inert_hits: Vec<HitZone>,
+    /// 繪製時記錄的資訊文字（操作結果訊息、同意面板內容），提供給螢幕閱讀器
+    info_zones: Vec<a11y::InfoZone>,
+    /// 最近一次繪製後的無障礙項目（鍵盤焦點與 UI Automation 共用）
+    a11y_items: Vec<a11y::A11yItem>,
+    /// 鍵盤焦點
+    focus: crate::focus::FocusState<String>,
+    /// 視窗是否在前景（不在前景時不畫焦點環）
+    window_active: bool,
+    /// 同意面板權限清單的可見高度（由繪製結果回填）
+    consent_list_view: f32,
     last_frame: Instant,
     animating: bool,
 }
@@ -754,6 +805,12 @@ impl ManagerUiState {
             hovered: None,
             press: PressTracker::default(),
             hits: Vec::with_capacity(48),
+            inert_hits: Vec::new(),
+            info_zones: Vec::new(),
+            a11y_items: Vec::new(),
+            focus: crate::focus::FocusState::default(),
+            window_active: true,
+            consent_list_view: 0.0,
             last_frame: Instant::now(),
             animating: animate_entrance,
         }
@@ -1046,9 +1103,65 @@ struct WindowRuntime<'a, 'b> {
     /// 建立合成承載層時的材質與陰影參數（縮放改變重建時沿用）
     want_material: bool,
     shadow_alpha: f32,
+    /// UI Automation 提供者（輔助技術第一次查詢時才建立）
+    uia: Option<ManagerUia>,
 }
 
 impl WindowRuntime<'_, '_> {
+    /// 關閉管理中心（Esc 與關閉按鈕）；`accepted` 表示是否回傳結果。
+    fn request_close(&mut self, hwnd: HWND, accepted: bool) {
+        self.accepted = accepted;
+        self.done = true;
+        // SAFETY: 對本執行緒建立的有效視窗投遞關閉訊息。
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    /// 目前狀態的 UI Automation 節點樹快照。
+    fn a11y_tree(&self) -> a11y::A11yTree {
+        a11y::A11yTree::build(
+            &self.ui.a11y_items,
+            &a11y::tree_context(&self.ui, self.dpi_scale),
+        )
+    }
+
+    /// `WM_GETOBJECT`：第一次查詢時建立提供者，之後沿用同一個根節點。
+    fn answer_uia(&mut self, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        if self.uia.is_none() {
+            let tree = self.a11y_tree();
+            self.uia = Some(ManagerUia::new(hwnd, tree));
+        }
+        self.uia.as_ref()?.answer(hwnd, wparam, lparam)
+    }
+
+    /// 重繪後把最新快照交給 UI Automation 並發出事件（沒有輔助技術查詢過時不做任何事）。
+    fn sync_uia(&mut self) {
+        if self.uia.is_none() {
+            return;
+        }
+        let tree = self.a11y_tree();
+        if let Some(uia) = self.uia.as_mut() {
+            uia.update(tree);
+        }
+    }
+
+    /// 處理輔助技術排入的要求（Invoke、Toggle、Select、SetFocus、Scroll）：走與鍵盤、滑鼠相同的路徑。
+    fn process_uia_requests(&mut self, hwnd: HWND) {
+        let requests = self
+            .uia
+            .as_ref()
+            .map(ManagerUia::take_requests)
+            .unwrap_or_default();
+        for request in requests {
+            match request {
+                UiaRequest::Activate(key) => self.activate(hwnd, &key),
+                UiaRequest::Focus(key) => self.move_focus(hwnd, Some(key)),
+                UiaRequest::Scroll(target, amount) => self.scroll(hwnd, target, amount),
+            }
+        }
+    }
+
     /// `WM_DPICHANGED`：移到系統建議的位置、依新縮放調整視窗大小，並重建繪圖表面（字型與筆刷以 DIP 為單位，
     /// 每次繪製都會依新的倍率設定，不需另外重建）。
     fn apply_dpi_change(&mut self, hwnd: HWND, new_dpi: u32, suggested: Option<RECT>) {
@@ -1170,6 +1283,7 @@ impl WindowRuntime<'_, '_> {
                 }
             }
         }
+        self.sync_uia();
         self.ensure_anim_timer(hwnd);
     }
 
@@ -1232,12 +1346,17 @@ impl WindowRuntime<'_, '_> {
         let undo = self.ui.undo.take();
         let consent = self.ui.consent.take();
         let sidebar_scroll = self.ui.sidebar_scroll;
+        let focus = std::mem::take(&mut self.ui.focus);
+        let window_active = self.ui.window_active;
         self.ui = ManagerUiState::from_input(&input, false, tab);
         self.ui.status_banner = banner;
         self.ui.busy_task = busy;
         self.ui.undo = undo;
         self.ui.consent = consent;
         self.ui.sidebar_scroll = sidebar_scroll;
+        // 鍵盤焦點保留（項目消失時由焦點模型改到鄰近的項目）
+        self.ui.focus = focus;
+        self.ui.window_active = window_active;
         self.ui.animating = true;
     }
 
@@ -1689,6 +1808,7 @@ pub fn show_manager_center(
         done: false,
         want_material: false,
         shadow_alpha: 0.36,
+        uia: None,
     });
 
     // SAFETY: 建立非常駐的卡片視窗與陰影視窗，並保證離開函式前 `DestroyWindow`。
@@ -1883,6 +2003,10 @@ pub fn show_manager_center(
                 let _ = MsgWaitForMultipleObjects(None, false, 8, QS_ALLINPUT);
             }
         }
+        // 視窗銷毀前中斷 UI Automation 提供者（之後的查詢一律回傳「元素已不存在」）
+        if let Some(provider) = runtime.uia.take() {
+            provider.disconnect(hwnd);
+        }
         runtime.presenter = Presenter::Pending;
         let _ = gpu.commit();
         let _ = DestroyWindow(hwnd);
@@ -1925,6 +2049,35 @@ pub struct ManagerPreviewOverlay {
     pub busy_task: Option<String>,
     /// 示範按下狀態：「選擇資料夾…」按鈕正被按住（放開前的外觀）
     pub pressed_install_button: bool,
+    /// 示範鍵盤焦點環：聚焦在指定的控制項上（與按 Tab 後的外觀相同）
+    pub focus: Option<ManagerPreviewFocus>,
+}
+
+/// 預覽圖要示範鍵盤焦點環的控制項。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagerPreviewFocus {
+    /// 側邊欄第 n 列（0、1 為固定分頁，2 起為小工具）
+    Sidebar(usize),
+    /// 頁面上第一個開關
+    FirstToggle,
+    /// 頁面上第一個按鈕
+    FirstButton,
+    /// 頁面上第一個分段控制的第 n 段
+    Segment(usize),
+    /// 安裝同意面板的「取消」
+    ConsentCancel,
+}
+
+impl ManagerPreviewFocus {
+    const fn target(self) -> a11y::PreviewFocusTarget {
+        match self {
+            Self::Sidebar(n) => a11y::PreviewFocusTarget::Sidebar(n),
+            Self::FirstToggle => a11y::PreviewFocusTarget::FirstToggle,
+            Self::FirstButton => a11y::PreviewFocusTarget::FirstButton,
+            Self::Segment(n) => a11y::PreviewFocusTarget::Segment(n),
+            Self::ConsentCancel => a11y::PreviewFocusTarget::ConsentCancel,
+        }
+    }
 }
 
 /// 預覽用的介面狀態：在 `input` 的初始狀態上套用 `overlay` 指定的執行期狀態。
@@ -2007,7 +2160,15 @@ pub fn render_manager_preview_png_with(
         ctx.SetTarget(&target_bmp);
         ctx.SetDpi(dpi, dpi);
         ctx.BeginDraw();
-        let draw_res = paint_manager_window(&ctx, gpu, &mut ui, false);
+        let mut draw_res = paint_manager_window(&ctx, gpu, &mut ui, false);
+        // 焦點環：第一次繪製產生命中區後才知道要聚焦哪個控制項，聚焦後重畫一次（第二次會先清除畫面）
+        if let (Ok(()), Some(target)) = (&draw_res, overlay.focus) {
+            if let Some(key) = a11y::resolve_preview_focus(&ui.a11y_items, target.target()) {
+                ui.focus.set(Some(key));
+                ui.focus.visible = true;
+                draw_res = paint_manager_window(&ctx, gpu, &mut ui, false);
+            }
+        }
         let end_res = ctx
             .EndDraw(None, None)
             .map_err(|e| classify_dx_error("EndDraw(manager preview)", &e));
@@ -2161,6 +2322,25 @@ unsafe extern "system" fn shadow_wndproc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+/// 虛擬鍵碼 → 鍵盤操作。
+fn nav_key(vk: u16, shift: bool) -> Option<NavKey> {
+    Some(match vk {
+        v if v == VK_TAB.0 => NavKey::Tab { shift },
+        v if v == VK_LEFT.0 => NavKey::Previous,
+        v if v == VK_RIGHT.0 => NavKey::Next,
+        v if v == VK_UP.0 => NavKey::Up,
+        v if v == VK_DOWN.0 => NavKey::Down,
+        v if v == VK_HOME.0 => NavKey::Home,
+        v if v == VK_END.0 => NavKey::End,
+        v if v == VK_PRIOR.0 => NavKey::PageUp,
+        v if v == VK_NEXT.0 => NavKey::PageDown,
+        v if v == VK_SPACE.0 => NavKey::Space,
+        v if v == VK_RETURN.0 => NavKey::Enter,
+        v if v == VK_ESCAPE.0 => NavKey::Escape,
+        _ => return None,
+    })
+}
+
 #[allow(clippy::cast_possible_truncation)]
 fn lparam_to_dip(lparam: LPARAM, dpi_scale: f32) -> (f32, f32) {
     let x = f32::from((lparam.0 & 0xFFFF) as i16);
@@ -2282,6 +2462,8 @@ unsafe extern "system" fn manager_wndproc(
             }
             WM_LBUTTONDOWN => {
                 let (dx, dy) = lparam_to_dip(lparam, rt.dpi_scale);
+                // 滑鼠操作：隱藏焦點環，焦點移到按下的控制項
+                rt.focus_from_pointer(dx, dy);
                 match rt.ui.press.press(hit_test(&rt.ui.hits, dx, dy)) {
                     PressStart::BeginDrag => {
                         let mut cur = POINT::default();
@@ -2342,24 +2524,29 @@ unsafe extern "system" fn manager_wndproc(
             }
             WM_KEYDOWN => {
                 let vk = u16::try_from(wparam.0).unwrap_or(0);
-                // 同意面板開啟時：Esc 與 Enter 都是「取消」（預設按鈕），不關閉管理中心
-                if rt.ui.consent.is_some() && (vk == VK_ESCAPE.0 || vk == VK_RETURN.0) {
-                    rt.close_consent(false);
-                    rt.ui.last_frame = Instant::now();
+                // lParam 第 30 位元：按鍵在這則訊息之前已經按著（自動重複）
+                let repeat = (lparam.0 >> 30) & 1 == 1;
+                // GetKeyState 的最高位元（負值）表示按住
+                let shift = GetKeyState(i32::from(VK_SHIFT.0)) < 0;
+                match nav_key(vk, shift) {
+                    Some(key) if rt.handle_nav_key(hwnd, key, repeat) => LRESULT(0),
+                    _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+                }
+            }
+            WM_GETOBJECT => match rt.answer_uia(hwnd, wparam, lparam) {
+                Some(result) => result,
+                None => DefWindowProcW(hwnd, msg, wparam, lparam),
+            },
+            WM_APP_MANAGER_UIA => {
+                rt.process_uia_requests(hwnd);
+                LRESULT(0)
+            }
+            WM_ACTIVATE => {
+                // 視窗離開前景時隱藏焦點環（macOS 與 Windows 慣例），回到前景時再出現
+                let active = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(0) != WA_INACTIVE;
+                if active != rt.ui.window_active {
+                    rt.ui.window_active = active;
                     rt.redraw(hwnd);
-                    return LRESULT(0);
-                }
-                if vk == VK_ESCAPE.0 {
-                    rt.accepted = false;
-                    rt.done = true;
-                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    return LRESULT(0);
-                }
-                if vk == VK_RETURN.0 {
-                    rt.accepted = true;
-                    rt.done = true;
-                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
@@ -2650,6 +2837,8 @@ unsafe fn paint_manager_window(
         unsafe { ID2D1Factory::CreateStrokeStyle(&gpu.d2d_factory, &raw const props, None).ok() }
     };
     ui.hits.clear();
+    ui.inert_hits.clear();
+    ui.info_zones.clear();
     let palette = ui
         .hc_palette
         .unwrap_or_else(HighContrastPalette::from_system);
@@ -2820,8 +3009,8 @@ unsafe fn paint_manager_window(
         }
 
         let sys_items = [
-            ("外觀與螢幕", ColorRgba::new(0.16, 0.59, 1.0, 1.0)),
-            ("套件與診斷", ColorRgba::new(0.56, 0.56, 0.60, 1.0)),
+            (SYS_NAV_LABELS[0], ColorRgba::new(0.16, 0.59, 1.0, 1.0)),
+            (SYS_NAV_LABELS[1], ColorRgba::new(0.56, 0.56, 0.60, 1.0)),
         ];
         for (idx, (label, badge_col)) in sys_items.into_iter().enumerate() {
             let y = sidebar_sys_y(idx) + slide_y;
@@ -3085,6 +3274,9 @@ unsafe fn paint_manager_window(
         if let Some(rect) = pressed_overlay_rect(ui) {
             paint_pressed_overlay(ctx, colors, ui.theme, rect)?;
         }
+        // 8. 無障礙項目與鍵盤焦點（依這一幀的命中區更新），最後畫焦點環
+        a11y::refresh(ui);
+        focus_ring::paint_focus_ring(ctx, colors, ui)?;
         Ok(())
     }
 }
@@ -3169,7 +3361,7 @@ impl PageCtx<'_> {
                 });
                 status_right = rect.left - 10.0;
             }
-            let status = ui.status_banner.as_deref();
+            let status = ui.status_banner.clone();
             let title_w = measure_ui_text(self.dwrite(), title, 16.0, 600);
             draw_ui_text(
                 self.ctx,
@@ -3187,21 +3379,35 @@ impl PageCtx<'_> {
                 0,
             )?;
             if let Some(status) = status {
+                let rect = D2D_RECT_F {
+                    left: self.x0 + CARD_PAD + title_w + 24.0,
+                    top: self.top,
+                    right: status_right,
+                    bottom: self.top + 24.0,
+                };
                 draw_ui_text(
                     self.ctx,
                     self.dwrite(),
-                    status,
+                    &status,
                     11.5,
                     400,
-                    D2D_RECT_F {
-                        left: self.x0 + CARD_PAD + title_w + 24.0,
-                        top: self.top,
-                        right: status_right,
-                        bottom: self.top + 24.0,
-                    },
+                    rect,
                     self.colors.text_secondary,
                     2,
                 )?;
+                // 操作結果訊息：螢幕閱讀器在出現或改變時主動朗讀（LiveRegion）
+                ui.info_zones.push(a11y::InfoZone {
+                    key: "status".to_string(),
+                    name: status,
+                    help: String::new(),
+                    rect: crate::focus::FocusRect::new(
+                        rect.left,
+                        rect.top,
+                        rect.right,
+                        rect.bottom,
+                    ),
+                    live: true,
+                });
             }
         }
         Ok(self.top + 46.0)
@@ -3555,7 +3761,7 @@ unsafe fn paint_tab_appearance(
 ) -> Result<f32, RenderError> {
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        let mut y = page.header("外觀與螢幕", ui)?;
+        let mut y = page.header(SYS_NAV_LABELS[0], ui)?;
         if ui.show_welcome {
             y = paint_welcome_card(page, ui, y)? + GROUP_GAP;
         }
@@ -3604,31 +3810,17 @@ unsafe fn paint_tab_appearance(
         y += screens_h + GROUP_GAP;
 
         y = page.group_header("桌面", y)?;
-        let rows = [
-            (
-                HitId::ToggleLocked,
-                "鎖定小工具位置",
-                "固定卡片位置，避免誤觸移動",
-                ui.toggle_locked_anim.current,
-            ),
-            (
-                HitId::ToggleSonomaFade,
-                "使用其他視窗時淡化",
-                "使用其他 App 時降低彩度，回到桌面即恢復",
-                ui.toggle_sonoma_anim.current,
-            ),
-            (
-                HitId::ToggleHidden,
-                "隱藏所有小工具",
-                "Ctrl+Alt+H 隱藏 · Ctrl+Alt+P 暫時顯示",
-                ui.toggle_hidden_anim.current,
-            ),
-        ];
+        let rows = DESKTOP_TOGGLE_ROWS;
         #[allow(clippy::cast_precision_loss)]
         let card_h = ROW_H_CAPTION * (rows.len() as f32);
         page.card(y, card_h)?;
         let count = rows.len();
-        for (i, (id, title, caption, anim)) in rows.into_iter().enumerate() {
+        for (i, (id, title, caption)) in rows.into_iter().enumerate() {
+            let anim = match id {
+                HitId::ToggleLocked => ui.toggle_locked_anim.current,
+                HitId::ToggleSonomaFade => ui.toggle_sonoma_anim.current,
+                _ => ui.toggle_hidden_anim.current,
+            };
             let h = page.toggle_row(y, title, caption, page.colors.text_secondary, anim)?;
             ui.hits.push(HitZone {
                 id,
@@ -3759,6 +3951,22 @@ unsafe fn paint_theme_row(
                 "由系統高對比控制",
                 page.colors.text_secondary,
             )?;
+            // 停用的分段仍提供給螢幕閱讀器（讀得到「已停用」與原因），鍵盤則跳過
+            #[allow(clippy::cast_precision_loss)]
+            let each = (seg.right - seg.left) / (THEME_SEG_LABELS.len() as f32);
+            for i in 0..THEME_SEG_LABELS.len() {
+                #[allow(clippy::cast_precision_loss)]
+                let left = seg.left + each * (i as f32);
+                ui.inert_hits.push(HitZone {
+                    id: HitId::ThemeSeg(i),
+                    rect: D2D_RECT_F {
+                        left,
+                        top: seg.top - 4.0,
+                        right: left + each,
+                        bottom: seg.bottom + 4.0,
+                    },
+                });
+            }
             #[allow(clippy::cast_precision_loss)]
             let anim = theme_to_seg_index(ui.theme_follows_system, ui.preferred_theme) as f32;
             if page.colors.high_contrast {
@@ -3820,7 +4028,7 @@ unsafe fn paint_autostart_group(
     unsafe {
         let y = page.group_header("啟動", y)?;
         let caption = if ui.autostart.caption.is_empty() {
-            "登入 Windows 後自動開啟 DeskKit"
+            AUTOSTART_DEFAULT_CAPTION
         } else {
             ui.autostart.caption.as_str()
         };
@@ -3893,7 +4101,7 @@ unsafe fn paint_tab_packages_and_health(
 ) -> Result<f32, RenderError> {
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        let mut y = page.header("套件與診斷", ui)?;
+        let mut y = page.header(SYS_NAV_LABELS[1], ui)?;
 
         // 安裝（背景工作進行中時按鈕顯示進度且不接受點擊）
         let busy = ui.busy_task.is_some();
@@ -3905,16 +4113,20 @@ unsafe fn paint_tab_packages_and_health(
             if busy {
                 "處理中…"
             } else {
-                "選擇資料夾…"
+                INSTALL_BUTTON_LABEL
             },
             ButtonKind::Normal,
             !busy && ui.hovered == Some(HitId::BtnInstallPackage),
         )?;
-        if !busy {
-            ui.hits.push(HitZone {
-                id: HitId::BtnInstallPackage,
-                rect: inst_btn,
-            });
+        let inst_zone = HitZone {
+            id: HitId::BtnInstallPackage,
+            rect: inst_btn,
+        };
+        // 處理中：不接受點擊，但螢幕閱讀器讀得到「已停用」
+        if busy {
+            ui.inert_hits.push(inst_zone);
+        } else {
+            ui.hits.push(inst_zone);
         }
         let mut label_right = inst_btn.left - 12.0;
         if ui.removed_bundled_count > 0 {
@@ -3937,9 +4149,7 @@ unsafe fn paint_tab_packages_and_health(
             ROW_H_CAPTION,
             label_right,
             "安裝小工具",
-            ui.busy_task
-                .as_deref()
-                .unwrap_or("從資料夾安裝或升級小工具套件"),
+            ui.busy_task.as_deref().unwrap_or(INSTALL_CAPTION),
             page.colors.text_secondary,
         )?;
         y += ROW_H_CAPTION + GROUP_GAP;
@@ -4112,18 +4322,21 @@ unsafe fn paint_tab_packages_and_health(
             ButtonKind::Normal,
             !busy && ui.hovered == Some(HitId::BtnExportDiagnostics),
         )?;
-        if !busy {
-            ui.hits.push(HitZone {
-                id: HitId::BtnExportDiagnostics,
-                rect: export_btn,
-            });
+        let export_zone = HitZone {
+            id: HitId::BtnExportDiagnostics,
+            rect: export_btn,
+        };
+        if busy {
+            ui.inert_hits.push(export_zone);
+        } else {
+            ui.hits.push(export_zone);
         }
         page.row_label(
             y,
             ROW_H_CAPTION,
             export_btn.left - 12.0,
             "診斷包",
-            "日誌、版本與套件清單；不含權杖、便條與小工具設定",
+            DIAGNOSTICS_CAPTION,
             page.colors.text_secondary,
         )?;
         y += ROW_H_CAPTION;
@@ -5621,6 +5834,17 @@ unsafe fn paint_consent_sheet(
         };
         paint_consent_list(ctx, dwrite, colors, &geom, &list, ui)?;
         let (install, cancel) = paint_consent_footer(ctx, dwrite, colors, &geom, ui)?;
+        // 螢幕閱讀器：標題、說明與每一列權限（捲出清單範圍的列也提供）
+        let heights: Vec<f32> = rows.iter().map(|r| r.height).collect();
+        ui.consent_list_view = geom.list_view;
+        ui.info_zones = a11y::consent_info_zones(
+            &view,
+            crate::focus::FocusRect::new(geom.left, geom.top, geom.right, geom.bottom),
+            &heights,
+            y,
+            geom.list_view,
+            ui.consent_scroll,
+        );
         // 面板開啟期間只接受面板按鈕（與標題列拖移）
         ui.hits.retain(|z| z.id == HitId::TitleDrag);
         ui.hits.push(HitZone {
@@ -5881,7 +6105,7 @@ unsafe fn paint_consent_header(
         draw_ui_text(
             ctx,
             dwrite,
-            &format!("要安裝「{}」嗎？", summary.name),
+            &a11y::consent_title(view),
             15.0,
             600,
             text(y, 22.0),
@@ -5889,15 +6113,9 @@ unsafe fn paint_consent_header(
             0,
         )?;
         y += 26.0;
-        let version_line = summary
-            .replace_line()
-            .unwrap_or_else(|| format!("版本 v{}（全新安裝）", summary.version));
-        let author_line = match &summary.author {
-            Some(author) => format!("作者：{author}（{AUTHOR_UNVERIFIED_NOTE}）"),
-            None => format!("作者：未署名（{AUTHOR_UNVERIFIED_NOTE}）"),
-        };
-        let source_line = format!("來源：{}", view.source_dir);
-        for line in [&version_line, &author_line, &source_line] {
+        // 版本、作者、來源三行（官方識別碼警告另外以警示色畫在下面）
+        let lines = a11y::consent_detail_lines(view);
+        for line in lines.iter().take(3) {
             draw_ui_text(
                 ctx,
                 dwrite,
