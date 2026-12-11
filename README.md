@@ -11,7 +11,7 @@ Windows 11 的原生桌面小工具。小工具直接放在桌面上，不遮住
   自動避開桌面圖示與其他小工具。
 - **沙盒與權限**：小工具以 WebAssembly Component 執行，只能拿到 `manifest.toml` 宣告並經使用者同意的資料。
 
-需求：**Windows 11 22H2 以上、x64**。目前版本為 `0.1.0`（早期版本，介面仍可能調整）。
+需求：**Windows 11 22H2 以上、x64**。目前版本為 `0.2.0`（早期版本，介面仍可能調整）。
 
 ---
 
@@ -42,7 +42,7 @@ irm https://github.com/youngleetw/deskkit/releases/latest/download/install.ps1 |
 | :--- | :--- |
 | 登入時自動啟動 | 管理中心「外觀與螢幕 → 啟動 → 登入時自動啟動」，或安裝時加上 `-Autostart`（兩者寫入同一個 `HKCU\…\CurrentVersion\Run` 的 `DeskKit` 值；移除 DeskKit 時一併清除）。若在 Windows「設定 → 應用程式 → 啟動」關掉了 DeskKit，管理中心會顯示「已在 Windows 的啟動設定中停用」並提供「開啟 Windows 啟動設定」 |
 | 更新到新版 | 再執行一次安裝指令（設定與版面會保留） |
-| 安裝指定版本 | `.\install.ps1 -Version 0.1.0` |
+| 安裝指定版本 | `.\install.ps1 -Version 0.2.0` |
 | 移除 | 「設定 → 應用程式 → DeskKit」，或執行安裝目錄內的 `uninstall.ps1`（會刪除帳號登入資料 `secrets` 與 `webview-profile`，以及含連線網址或憑證的小工具設定檔——例如行事曆的私人 ICS 網址；保留版面與其他小工具設定） |
 | 移除並刪除所有設定 | `uninstall.ps1 -RemoveUserData`（刪除整個 `%LOCALAPPDATA%\DeskKit`） |
 
@@ -208,7 +208,8 @@ deskkit/
 | [docs/SDK_GUIDE.md](./docs/SDK_GUIDE.md) | SDK、Manifest、`wgt` 參考 |
 | [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | 架構、執行緒模型、沙盒 |
 | [docs/RELEASING.md](./docs/RELEASING.md) | 版本發佈流程 |
-| [docs/ROADMAP_AND_PROGRESS.md](./docs/ROADMAP_AND_PROGRESS.md) | 進度、已驗證與未驗證的項目、後續計畫 |
+| [docs/ROADMAP_AND_PROGRESS.md](./docs/ROADMAP_AND_PROGRESS.md) | 進度、已驗證與未驗證的項目 |
+| [docs/FUTURE_PLAN.md](./docs/FUTURE_PLAN.md) | 未來更新規劃：還沒做到的項目、做法、驗收標準與排程 |
 | [docs/ENGINEERING_STANDARDS.md](./docs/ENGINEERING_STANDARDS.md) | 技術紅線 |
 | [docs/GENERAL_GUIDELINES.md](./docs/GENERAL_GUIDELINES.md) | 分支、提交、審查流程 |
 | [CHANGELOG.md](./CHANGELOG.md) | 變更紀錄 |
