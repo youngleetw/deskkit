@@ -15,34 +15,39 @@ use std::time::{Duration, Instant};
 use deskkit_common::consent::{AUTHOR_UNVERIFIED_NOTE, OFFICIAL_ID_WARNING, permission_items};
 use deskkit_common::package::PackageSource;
 use deskkit_common::{
-    ColorRgba, ConfigFieldType, ConsentSummary, ThemeMode, WidgetManifest, WidgetSize,
-    resolve_effective_theme,
+    ColorRgba, ConfigFieldType, ConsentSummary, ThemeMode, WidgetActionDecl, WidgetManifest,
+    WidgetSize, resolve_effective_theme,
 };
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
-    D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    CLSID_D2D1Shadow, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS1_NONE,
-    D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_MAP_OPTIONS_READ, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1DeviceContext, ID2D1Factory, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_MAP_OPTIONS_READ, D2D1_PROPERTY_TYPE_UNKNOWN,
+    D2D1_ROUNDED_RECT, D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION, D2D1_SHADOW_PROP_COLOR,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1DeviceContext,
+    ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    IDWriteFactory,
+    DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{
+    COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT,
+    COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor, SYS_COLOR_INDEX,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -52,7 +57,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DeferWindowPos,
     DestroyWindow, DispatchMessageW, EndDeferWindowPos, GWLP_USERDATA, GetCursorPos,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTCLIENT, IDC_ARROW, KillTimer, LWA_ALPHA,
-    LoadCursorW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW,
+    LoadCursorW, LoadIconW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW,
     QS_ALLINPUT, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_CLOSE, WM_KEYDOWN,
@@ -179,6 +184,9 @@ pub struct ManagerCenterInput {
     pub system_light: bool,
     /// Windows 高對比是否開啟（開啟時外觀選擇器停用）
     pub system_high_contrast: bool,
+    /// 高對比時使用的系統色；`None` 表示繪製時以 `GetSysColor` 讀取目前系統色（實機）。
+    /// 預覽與測試可指定一組固定的系統色。
+    pub high_contrast_palette: Option<HighContrastPalette>,
     /// 顯示首次使用的歡迎說明（使用者按「知道了」後由宿主記錄，不再顯示）
     pub show_welcome: bool,
     /// 開啟時直接切到這個小工具的設定頁（右鍵選單「設定此小工具」）
@@ -212,6 +220,8 @@ pub struct AutostartView {
     pub enabled: bool,
     /// 開關下方的說明文字
     pub caption: String,
+    /// 使用者在 Windows 的啟動設定中停用了 DeskKit：顯示「開啟 Windows 啟動設定」按鈕
+    pub blocked_by_windows: bool,
 }
 
 /// 宿主背景工作（安裝套件、匯出診斷包）的狀態；管理中心每個影格向宿主查詢一次。
@@ -294,6 +304,8 @@ pub enum ManagerHostEvent<'a> {
     DismissWelcome,
     /// 開啟日誌資料夾
     OpenLogFolder,
+    /// 開啟 Windows 的「啟動」設定頁（`ms-settings:startupapps`）
+    OpenStartupSettings,
     /// 重試載入失敗的小工具
     RetryWidget(&'a str),
     /// 復原剛剛的移除
@@ -347,6 +359,7 @@ enum HitId {
     WelcomeDismiss,
     RetryWidget(usize),
     OpenLogFolder,
+    OpenStartupSettings,
     UndoRemoval,
     ConsentInstall,
     ConsentCancel,
@@ -482,6 +495,8 @@ struct ManagerUiState {
     theme_follows_system: bool,
     system_light: bool,
     system_high_contrast: bool,
+    /// 注入的高對比系統色（`None` = 讀取系統）
+    hc_palette: Option<HighContrastPalette>,
     show_welcome: bool,
     /// 顯示中的安裝同意面板
     consent: Option<ManagerConsentView>,
@@ -601,6 +616,7 @@ impl ManagerUiState {
             theme_follows_system: input.theme_follows_system,
             system_light: input.system_light,
             system_high_contrast: input.system_high_contrast,
+            hc_palette: input.high_contrast_palette,
             show_welcome: input.show_welcome,
             consent: input.pending_consent.clone(),
             consent_scroll: 0.0,
@@ -1126,6 +1142,7 @@ impl WindowRuntime<'_, '_> {
             HitId::WelcomeDismiss
             | HitId::RetryWidget(_)
             | HitId::OpenLogFolder
+            | HitId::OpenStartupSettings
             | HitId::UndoRemoval
             | HitId::ConsentInstall
             | HitId::ConsentCancel => {
@@ -1353,6 +1370,9 @@ impl WindowRuntime<'_, '_> {
             }
             HitId::OpenLogFolder => {
                 let _ = (self.callbacks.on_event)(ManagerHostEvent::OpenLogFolder);
+            }
+            HitId::OpenStartupSettings => {
+                let _ = (self.callbacks.on_event)(ManagerHostEvent::OpenStartupSettings);
             }
             HitId::RetryWidget(idx) => {
                 let Some(entry) = self.ui.widgets.get(*idx) else {
@@ -1655,6 +1675,37 @@ pub fn render_manager_preview_png(
     dpi_scale: f32,
     path: &Path,
 ) -> Result<(), RenderError> {
+    render_manager_preview_png_with(
+        gpu,
+        input,
+        &ManagerPreviewOverlay::default(),
+        tab,
+        dpi_scale,
+        path,
+    )
+}
+
+/// 預覽圖額外呈現的執行期狀態（實機由使用者操作產生，預覽時直接指定）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManagerPreviewOverlay {
+    /// 剛移除、可「復原」的小工具 ID（標題列顯示「已移除…」與「復原」按鈕）
+    pub undo_widget_id: Option<String>,
+    /// 宿主背景工作進行中時的說明（例如「正在安裝…」；安裝按鈕顯示「處理中…」）
+    pub busy_task: Option<String>,
+}
+
+/// 同 [`render_manager_preview_png`]，另外套用 `overlay` 指定的執行期狀態（復原橫幅、安裝進行中）。
+///
+/// # Errors
+/// Direct2D 離屏繪製或 PNG 寫入失敗時回傳 [`RenderError`]。
+pub fn render_manager_preview_png_with(
+    gpu: &SharedGpuDevice,
+    input: &ManagerCenterInput,
+    overlay: &ManagerPreviewOverlay,
+    tab: usize,
+    dpi_scale: f32,
+    path: &Path,
+) -> Result<(), RenderError> {
     let scale = dpi_scale.max(0.5);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let width_px = (MANAGER_WIDTH_DIP * scale).round().max(1.0) as u32;
@@ -1663,6 +1714,20 @@ pub fn render_manager_preview_png(
     let dpi = scale * 96.0;
 
     let mut ui = ManagerUiState::from_input(input, false, tab);
+    ui.busy_task.clone_from(&overlay.busy_task);
+    if let Some(id) = &overlay.undo_widget_id {
+        let name = input
+            .widgets
+            .iter()
+            .find(|w| &w.manifest.widget.id == id)
+            .map_or_else(|| id.clone(), |w| w.manifest.widget.name.clone());
+        ui.status_banner = Some(format!("已移除「{name}」"));
+        ui.undo = Some(PendingUndo {
+            widget_id: id.clone(),
+            name,
+            until: Instant::now() + UNDO_REMOVAL_WINDOW,
+        });
+    }
 
     // SAFETY: 於共用 `d2d_device` 建立離屏目標位圖並回讀寫入 PNG。
     unsafe {
@@ -1820,6 +1885,9 @@ fn register_manager_class() {
                 lpfnWndProc: Some(manager_wndproc),
                 hInstance: hinst.into(),
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                // 主程式內嵌的應用程式圖示（資源 ID 1，見 deskkit-app/build.rs）；沒有時為預設圖示
+                hIcon: LoadIconW(Some(hinst.into()), PCWSTR(std::ptr::without_provenance(1)))
+                    .unwrap_or_default(),
                 lpszClassName: MANAGER_CLASS,
                 ..Default::default()
             };
@@ -2053,9 +2121,167 @@ struct ManagerColors {
     /// 控制項下緣的接觸陰影（淺色主題才有）
     control_shadow: ColorRgba,
     danger_text: ColorRgba,
+    /// 選中列與選中分段上的文字
+    selected_text: ColorRgba,
+    /// 強調色按鈕上的文字
+    accent_text: ColorRgba,
+    /// 連結與可點的次要文字（高對比為 `COLOR_HOTLIGHT`）
+    link_text: ColorRgba,
+    /// 停用項目的文字與外框（高對比為 `COLOR_GRAYTEXT`）
+    disabled_text: ColorRgba,
+    /// 開關圓鈕
+    knob: ColorRgba,
+    /// 安裝同意面板底色
+    sheet_bg: ColorRgba,
+    /// 系統高對比：只用系統色、實線邊框、不畫半透明與陰影，選取狀態另加外框
+    high_contrast: bool,
+}
+
+/// Windows 高對比主題的系統色（`GetSysColor`）。管理中心在高對比模式只使用這幾個顏色。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HighContrastPalette {
+    /// `COLOR_WINDOW`：背景
+    pub window: ColorRgba,
+    /// `COLOR_WINDOWTEXT`：文字與邊框
+    pub window_text: ColorRgba,
+    /// `COLOR_HIGHLIGHT`：選取底色與強調按鈕
+    pub highlight: ColorRgba,
+    /// `COLOR_HIGHLIGHTTEXT`：選取底色上的文字
+    pub highlight_text: ColorRgba,
+    /// `COLOR_GRAYTEXT`：停用的項目
+    pub gray_text: ColorRgba,
+    /// `COLOR_BTNTEXT`：按鈕文字
+    pub button_text: ColorRgba,
+    /// `COLOR_HOTLIGHT`：連結
+    pub hot_light: ColorRgba,
+}
+
+impl HighContrastPalette {
+    /// Windows 內建「高對比黑」（Aquatic 以前的 High Contrast Black）的系統色，供預覽與測試使用。
+    #[must_use]
+    pub const fn high_contrast_black() -> Self {
+        Self {
+            window: rgb8(0x00, 0x00, 0x00),
+            window_text: rgb8(0xFF, 0xFF, 0xFF),
+            highlight: rgb8(0x1A, 0xEB, 0xFF),
+            highlight_text: rgb8(0x00, 0x00, 0x00),
+            gray_text: rgb8(0x3F, 0xF2, 0x3F),
+            button_text: rgb8(0xFF, 0xFF, 0xFF),
+            hot_light: rgb8(0xFF, 0xFF, 0x00),
+        }
+    }
+
+    /// Windows 內建「高對比白」的系統色，供預覽與測試使用。
+    #[must_use]
+    pub const fn high_contrast_white() -> Self {
+        Self {
+            window: rgb8(0xFF, 0xFF, 0xFF),
+            window_text: rgb8(0x00, 0x00, 0x00),
+            highlight: rgb8(0x37, 0x00, 0x6E),
+            highlight_text: rgb8(0xFF, 0xFF, 0xFF),
+            gray_text: rgb8(0x60, 0x00, 0x00),
+            button_text: rgb8(0x00, 0x00, 0x00),
+            hot_light: rgb8(0x00, 0x00, 0x9F),
+        }
+    }
+
+    /// 讀取目前 Windows 的系統色。
+    #[must_use]
+    pub fn from_system() -> Self {
+        let read = |index: SYS_COLOR_INDEX| {
+            // SAFETY: `GetSysColor` 只讀取系統色表，任何索引都安全（無效索引回傳 0）。
+            let value = unsafe { GetSysColor(index) };
+            colorref_to_rgba(value)
+        };
+        Self {
+            window: read(COLOR_WINDOW),
+            window_text: read(COLOR_WINDOWTEXT),
+            highlight: read(COLOR_HIGHLIGHT),
+            highlight_text: read(COLOR_HIGHLIGHTTEXT),
+            gray_text: read(COLOR_GRAYTEXT),
+            button_text: read(COLOR_BTNTEXT),
+            hot_light: read(COLOR_HOTLIGHT),
+        }
+    }
+}
+
+/// 8 位元 RGB 轉成不透明的 [`ColorRgba`]。
+const fn rgb8(r: u8, g: u8, b: u8) -> ColorRgba {
+    ColorRgba::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0)
+}
+
+/// `GetSysColor` 回傳的 `0x00BBGGRR` 轉成不透明的 [`ColorRgba`]。
+fn colorref_to_rgba(value: u32) -> ColorRgba {
+    let [r, g, b, _] = value.to_le_bytes();
+    rgb8(r, g, b)
 }
 
 impl ManagerColors {
+    /// 系統高對比：所有顏色都來自系統色，全部不透明。
+    const fn high_contrast(p: &HighContrastPalette) -> Self {
+        Self {
+            window_bg: p.window,
+            sidebar_bg: p.window,
+            card_bg: p.window,
+            card_border: p.window_text,
+            hairline: p.window_text,
+            sidebar_divider: p.window_text,
+            text_primary: p.window_text,
+            text_secondary: p.window_text,
+            text_muted: p.window_text,
+            pill_selected: p.highlight,
+            seg_track: p.window,
+            seg_thumb: p.highlight,
+            toggle_off: p.window,
+            toggle_on: p.highlight,
+            accent: p.highlight,
+            accent_hover: p.highlight,
+            control_bg: p.window,
+            control_hover: p.window,
+            control_border: p.button_text,
+            control_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.0),
+            danger_text: p.window_text,
+            selected_text: p.highlight_text,
+            accent_text: p.highlight_text,
+            link_text: p.hot_light,
+            disabled_text: p.gray_text,
+            knob: p.window_text,
+            sheet_bg: p.window,
+            high_contrast: true,
+        }
+    }
+
+    /// 依實際主題選擇配色；高對比主題使用 `palette` 的系統色。
+    fn resolve(theme: ThemeMode, material: bool, palette: &HighContrastPalette) -> Self {
+        if matches!(theme, ThemeMode::HighContrast) {
+            Self::high_contrast(palette)
+        } else {
+            Self::for_theme(theme, material)
+        }
+    }
+
+    /// 彩色圖示方塊上的白色線條圖示；高對比時圖示方塊改為底色，線條用文字色。
+    const fn badge_glyph(&self) -> ColorRgba {
+        if self.high_contrast {
+            self.text_primary
+        } else {
+            ColorRgba::new(1.0, 1.0, 1.0, 0.96)
+        }
+    }
+
+    /// 停用中的控制項配色：文字、外框與選取滑塊都改用停用色（高對比不能靠半透明表示停用）。
+    fn disabled_controls(&self) -> Self {
+        Self {
+            text_primary: self.disabled_text,
+            selected_text: self.disabled_text,
+            control_border: self.disabled_text,
+            hairline: self.disabled_text,
+            seg_thumb: self.window_bg,
+            seg_track: self.window_bg,
+            ..*self
+        }
+    }
+
     fn for_theme(theme: ThemeMode, material: bool) -> Self {
         if matches!(theme, ThemeMode::Light) {
             // 與 macOS 相同：內容區不透明，只有側邊欄透出後方內容
@@ -2084,6 +2310,13 @@ impl ManagerColors {
                 control_border: ColorRgba::new(0.0, 0.0, 0.0, 0.11),
                 control_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.10),
                 danger_text: ColorRgba::new(0.86, 0.15, 0.12, 1.0),
+                selected_text: SELECTED_ROW_TEXT,
+                accent_text: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+                link_text: ColorRgba::new(0.0, 0.40, 0.85, 1.0),
+                disabled_text: ColorRgba::new(0.5, 0.5, 0.5, 1.0),
+                knob: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+                sheet_bg: ColorRgba::new(0.972, 0.972, 0.972, 1.0),
+                high_contrast: false,
             }
         } else {
             let sb_alpha = if material { 0.80 } else { 1.0 };
@@ -2109,6 +2342,13 @@ impl ManagerColors {
                 control_border: ColorRgba::new(1.0, 1.0, 1.0, 0.04),
                 control_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.0),
                 danger_text: ColorRgba::new(1.0, 0.42, 0.38, 1.0),
+                selected_text: SELECTED_ROW_TEXT,
+                accent_text: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+                link_text: ColorRgba::new(0.25, 0.62, 1.0, 1.0),
+                disabled_text: ColorRgba::new(0.5, 0.5, 0.5, 1.0),
+                knob: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+                sheet_bg: ColorRgba::new(0.172, 0.172, 0.184, 1.0),
+                high_contrast: false,
             }
         }
     }
@@ -2135,7 +2375,10 @@ unsafe fn paint_manager_window(
         unsafe { ID2D1Factory::CreateStrokeStyle(&gpu.d2d_factory, &raw const props, None).ok() }
     };
     ui.hits.clear();
-    let colors = &ManagerColors::for_theme(ui.theme, material);
+    let palette = ui
+        .hc_palette
+        .unwrap_or_else(HighContrastPalette::from_system);
+    let colors = &ManagerColors::resolve(ui.theme, material, &palette);
     let w = MANAGER_WIDTH_DIP;
     let h = MANAGER_HEIGHT_DIP;
     let slide_y = (1.0 - ui.entrance.current) * 10.0;
@@ -2228,21 +2471,33 @@ unsafe fn paint_manager_window(
                 radiusX: light_r,
                 radiusY: light_r,
             };
-            let fill = solid(ctx, color)?;
+            // 高對比：不用紅黃綠，關閉鈕是一圈實線加常駐的 ×，另外兩顆是停用色的空心圓
+            let (fill_col, rim_col, glyph_col) = if colors.high_contrast {
+                let rim = if i == 0 {
+                    colors.text_primary
+                } else {
+                    colors.text_muted
+                };
+                (colors.window_bg, rim, colors.text_primary)
+            } else {
+                (
+                    color,
+                    ColorRgba::new(0.0, 0.0, 0.0, if i == 0 { 0.16 } else { 0.08 }),
+                    ColorRgba::new(0.30, 0.0, 0.0, 0.85),
+                )
+            };
+            let fill = solid(ctx, fill_col)?;
             ctx.FillEllipse(&raw const dot, &fill);
             // 每顆按鈕內緣一圈略深的細線，讓圓點在淺色底上有清楚的邊界
-            let rim = solid(
-                ctx,
-                ColorRgba::new(0.0, 0.0, 0.0, if i == 0 { 0.16 } else { 0.08 }),
-            )?;
+            let rim = solid(ctx, rim_col)?;
             let rim_dot = D2D1_ELLIPSE {
                 radiusX: light_r - 0.5,
                 radiusY: light_r - 0.5,
                 ..dot
             };
             ctx.DrawEllipse(&raw const rim_dot, &rim, 1.0, None);
-            if i == 0 && lights_hovered {
-                let glyph = solid(ctx, ColorRgba::new(0.30, 0.0, 0.0, 0.85))?;
+            if i == 0 && (lights_hovered || colors.high_contrast) {
+                let glyph = solid(ctx, glyph_col)?;
                 for dir in [1.0_f32, -1.0] {
                     ctx.DrawLine(
                         Vector2 {
@@ -2307,8 +2562,8 @@ unsafe fn paint_manager_window(
                 right: 38.0,
                 bottom: y + 23.0,
             };
-            draw_squircle_badge(ctx, icon_rect, 5.5, badge_col)?;
-            draw_sidebar_glyph(ctx, idx, 28.0, y + 13.0)?;
+            draw_squircle_badge(ctx, icon_rect, 5.5, badge_col, colors)?;
+            draw_sidebar_glyph(ctx, idx, 28.0, y + 13.0, colors.badge_glyph())?;
             draw_ui_text(
                 ctx,
                 dwrite,
@@ -2322,7 +2577,7 @@ unsafe fn paint_manager_window(
                     bottom: y + SIDEBAR_ROW_H,
                 },
                 if ui.active_tab == idx {
-                    SELECTED_ROW_TEXT
+                    colors.selected_text
                 } else {
                     colors.text_primary
                 },
@@ -2398,6 +2653,7 @@ unsafe fn paint_manager_window(
                     right: 38.0,
                     bottom: y + 23.0,
                 },
+                colors,
             )?;
             // 顯示在桌面上的小工具在列尾有一個綠點；其餘的列不加任何標記，也不褪色
             let state_w = if entry.enabled { 16.0 } else { 0.0 };
@@ -2414,7 +2670,7 @@ unsafe fn paint_manager_window(
                     bottom: y + SIDEBAR_ROW_H,
                 },
                 if selected {
-                    SELECTED_ROW_TEXT
+                    colors.selected_text
                 } else {
                     colors.text_primary
                 },
@@ -2432,7 +2688,7 @@ unsafe fn paint_manager_window(
                 let dot_b = solid(
                     ctx,
                     if selected {
-                        ColorRgba::new(1.0, 1.0, 1.0, 0.92)
+                        colors.selected_text
                     } else {
                         colors.toggle_on
                     },
@@ -2526,7 +2782,9 @@ unsafe fn paint_manager_window(
         )?;
 
         // 5. 視窗邊緣的內側細線：深色主題是一圈微亮的高光，淺色主題是一圈極淡的描邊
-        let edge_color = if matches!(ui.theme, ThemeMode::Light) {
+        let edge_color = if colors.high_contrast {
+            colors.card_border
+        } else if matches!(ui.theme, ThemeMode::Light) {
             ColorRgba::new(1.0, 1.0, 1.0, 0.55)
         } else {
             ColorRgba::new(1.0, 1.0, 1.0, 0.14)
@@ -2949,6 +3207,18 @@ enum ButtonKind {
     Destructive,
 }
 
+/// 「已安裝」清單一列的高度：載入失敗的列在名稱下方多兩行原因。
+fn installed_row_height(entry: &ManagerWidgetEntry) -> f32 {
+    if entry.load_failed && entry.enabled && entry.status_note.is_some() {
+        ROW_H + FAILED_REASON_H
+    } else {
+        ROW_H
+    }
+}
+
+/// 載入失敗原因（兩行 11.5 DIP 文字）佔用的額外高度。
+const FAILED_REASON_H: f32 = 30.0;
+
 /// 列高：有說明文字時較高。
 fn row_height(caption: &str) -> f32 {
     if caption.is_empty() {
@@ -3169,6 +3439,20 @@ unsafe fn paint_theme_row(
                 "由系統高對比控制",
                 page.colors.text_secondary,
             )?;
+            #[allow(clippy::cast_precision_loss)]
+            let anim = theme_to_seg_index(ui.theme_follows_system, ui.preferred_theme) as f32;
+            if page.colors.high_contrast {
+                // 高對比不用半透明：停用的分段控制改以系統的停用色（COLOR_GRAYTEXT）繪製
+                draw_segmented_control(
+                    page.ctx,
+                    page.dwrite(),
+                    seg,
+                    &THEME_SEG_LABELS,
+                    anim,
+                    &page.colors.disabled_controls(),
+                )?;
+                return Ok(y + ROW_H_CAPTION);
+            }
             // 停用狀態：整個分段控制以低不透明度呈現，且不加入點擊範圍
             let params = D2D1_LAYER_PARAMETERS1 {
                 contentBounds: seg,
@@ -3183,8 +3467,6 @@ unsafe fn paint_theme_row(
             let mut owned = params;
             std::mem::ManuallyDrop::drop(&mut owned.geometricMask);
             std::mem::ManuallyDrop::drop(&mut owned.opacityBrush);
-            #[allow(clippy::cast_precision_loss)]
-            let anim = theme_to_seg_index(ui.theme_follows_system, ui.preferred_theme) as f32;
             draw_segmented_control(
                 page.ctx,
                 page.dwrite(),
@@ -3222,7 +3504,9 @@ unsafe fn paint_autostart_group(
         } else {
             ui.autostart.caption.as_str()
         };
-        page.card(y, row_height(caption))?;
+        let blocked = ui.autostart.blocked_by_windows;
+        let toggle_h = row_height(caption);
+        page.card(y, toggle_h + if blocked { ROW_H } else { 0.0 })?;
         let h = page.toggle_row(
             y,
             "登入時自動啟動",
@@ -3239,7 +3523,40 @@ unsafe fn paint_autostart_group(
                 bottom: y + h,
             },
         });
-        Ok(y + h)
+        if !blocked {
+            return Ok(y + h);
+        }
+        // Windows 的啟動設定擋住了 DeskKit：DeskKit 不改寫這個設定，只帶使用者到 Windows 的設定頁
+        let y = y + h;
+        page.divider(y)?;
+        let btn = page.button_right(
+            page.x1 - CARD_PAD,
+            y + (ROW_H - CONTROL_H) * 0.5,
+            CONTROL_H,
+            "開啟 Windows 啟動設定",
+            ButtonKind::Normal,
+            ui.hovered == Some(HitId::OpenStartupSettings),
+        )?;
+        ui.hits.push(HitZone {
+            id: HitId::OpenStartupSettings,
+            rect: btn,
+        });
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            "在那裡把 DeskKit 切換為「開啟」",
+            12.0,
+            400,
+            D2D_RECT_F {
+                left: page.x0 + CARD_PAD,
+                top: y,
+                right: btn.left - 12.0,
+                bottom: y + ROW_H,
+            },
+            page.colors.text_secondary,
+            0,
+        )?;
+        Ok(y + ROW_H)
     }
 }
 /// 分頁 1：套件安裝、已安裝清單與診斷。回傳內容底端的 Y 座標。
@@ -3304,8 +3621,7 @@ unsafe fn paint_tab_packages_and_health(
         // 已安裝
         if !ui.widgets.is_empty() {
             y = page.group_header("已安裝", y)?;
-            #[allow(clippy::cast_precision_loss)]
-            let list_h = (ui.widgets.len() as f32) * ROW_H;
+            let list_h: f32 = ui.widgets.iter().map(installed_row_height).sum();
             page.card(y, list_h)?;
             let chevron_x = page.x1 - CARD_PAD - 3.0;
             let chevron_b = solid(page.ctx, page.colors.text_muted)?;
@@ -3321,6 +3637,7 @@ unsafe fn paint_tab_packages_and_health(
                         right: page.x0 + CARD_PAD + 20.0,
                         bottom: y + 30.0,
                     },
+                    page.colors,
                 )?;
                 // 列尾：無法顯示時說明原因，否則顯示版本；整列點擊後進入該小工具的設定頁。
                 // 載入失敗時改為「重試」與「開啟日誌資料夾」兩個按鈕（點擊範圍後加入，優先於整列）
@@ -3380,6 +3697,25 @@ unsafe fn paint_tab_packages_and_health(
                     page.colors.text_primary,
                     0,
                 )?;
+                let row_h = installed_row_height(entry);
+                if failed {
+                    // 載入失敗的白話原因（不受信任、版本不相容、檔案損毀…）顯示在名稱下方，最多兩行
+                    if let Some(reason) = note {
+                        draw_ui_paragraph(
+                            page.ctx,
+                            page.dwrite(),
+                            reason,
+                            11.5,
+                            D2D_RECT_F {
+                                left: name_left,
+                                top: y + ROW_H - 8.0,
+                                right: page.x1 - CARD_PAD,
+                                bottom: y + row_h - 6.0,
+                            },
+                            page.colors.text_secondary,
+                        )?;
+                    }
+                }
                 draw_ui_text(
                     page.ctx,
                     page.dwrite(),
@@ -3419,11 +3755,11 @@ unsafe fn paint_tab_packages_and_health(
                         left: page.x0,
                         top: y,
                         right: page.x1,
-                        bottom: y + ROW_H,
+                        bottom: y + row_h,
                     },
                 });
                 ui.hits.extend(row_buttons);
-                y += ROW_H;
+                y += row_h;
                 if i + 1 < ui.widgets.len() {
                     let hb = solid(page.ctx, page.colors.hairline)?;
                     page.ctx.DrawLine(
@@ -3756,13 +4092,15 @@ unsafe fn paint_tab_widget_detail(
             y += GROUP_GAP;
         }
 
-        // 卡片 C：小工具自己的動作（依 `[[actions]]` 生成；一列一個，名稱在左、按鈕在右）
-        if !manifest.actions.is_empty() {
+        // 卡片 C：小工具自己的動作（依 `[[actions]]` 生成；一列一個，名稱在左、按鈕在右）。
+        // 只是快速切換某個設定的動作（`mirrors_setting`）不重複列出：上方已經有那個設定
+        let shown_actions = manager_action_indices(manifest);
+        if !shown_actions.is_empty() {
             y = page.group_header("動作", y)?;
             #[allow(clippy::cast_precision_loss)]
-            let card_h = ROW_H * (manifest.actions.len() as f32);
+            let card_h = ROW_H * (shown_actions.len() as f32);
             page.card(y, card_h)?;
-            for (a_idx, act) in manifest.actions.iter().enumerate() {
+            for (row, &(a_idx, act)) in shown_actions.iter().enumerate() {
                 let rect = page.button_right(
                     page.x1 - CARD_PAD,
                     y,
@@ -3788,7 +4126,7 @@ unsafe fn paint_tab_widget_detail(
                     rect,
                 });
                 y += ROW_H;
-                if a_idx + 1 < manifest.actions.len() {
+                if row + 1 < shown_actions.len() {
                     page.divider(y)?;
                 }
             }
@@ -3857,10 +4195,11 @@ unsafe fn draw_widget_badge(
     stroke: Option<&ID2D1StrokeStyle>,
     manifest: &WidgetManifest,
     rect: D2D_RECT_F,
+    colors: &ManagerColors,
 ) -> Result<(), RenderError> {
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
-        draw_squircle_badge(ctx, rect, 5.5, manifest.accent_rgba())?;
+        draw_squircle_badge(ctx, rect, 5.5, manifest.accent_rgba(), colors)?;
         let _ = draw_vector_icon(
             ctx,
             gpu,
@@ -3872,7 +4211,7 @@ unsafe fn draw_widget_badge(
                 right: rect.right - 3.5,
                 bottom: rect.bottom - 3.5,
             },
-            ColorRgba::new(1.0, 1.0, 1.0, 0.96),
+            colors.badge_glyph(),
         );
     }
     Ok(())
@@ -3883,10 +4222,11 @@ unsafe fn draw_sidebar_glyph(
     tab_idx: usize,
     cx: f32,
     cy: f32,
+    glyph: ColorRgba,
 ) -> Result<(), RenderError> {
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
-        let white = solid(ctx, ColorRgba::new(1.0, 1.0, 1.0, 0.96))?;
+        let white = solid(ctx, glyph)?;
         if tab_idx == 0 {
             let scr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
@@ -3965,6 +4305,22 @@ unsafe fn draw_sidebar_selection_pill(
     unsafe {
         let sb = solid(ctx, colors.pill_selected)?;
         ctx.FillRoundedRectangle(&raw const rr, &sb);
+        if colors.high_contrast {
+            // 選取狀態不只靠顏色：高對比時選中列外側另加一圈實線框（畫在側邊欄底色上，必定看得見）
+            let outer = D2D_RECT_F {
+                left: rect.left - 2.0,
+                top: rect.top - 2.0,
+                right: rect.right + 2.0,
+                bottom: rect.bottom + 2.0,
+            };
+            stroke_inset_rounded(
+                ctx,
+                outer,
+                SIDEBAR_PILL_RADIUS + 2.0,
+                colors.text_primary,
+                2.0,
+            )?;
+        }
         Ok(())
     }
 }
@@ -3975,12 +4331,22 @@ unsafe fn draw_squircle_badge(
     rect: D2D_RECT_F,
     radius: f32,
     base_col: ColorRgba,
+    colors: &ManagerColors,
 ) -> Result<(), RenderError> {
     let rr = D2D1_ROUNDED_RECT {
         rect,
         radiusX: radius,
         radiusY: radius,
     };
+    if colors.high_contrast {
+        // 高對比：不用彩色漸層，改為底色方塊加 1 DIP 實線框
+        // SAFETY: 呼叫端保證位於有效繪製階段。
+        unsafe {
+            ctx.FillRoundedRectangle(&raw const rr, &solid(ctx, colors.window_bg)?);
+            stroke_inset_rounded(ctx, rect, radius, colors.text_primary, 1.0)?;
+        }
+        return Ok(());
+    }
     let top_col = ColorRgba::new(
         (base_col.r + 0.14).min(1.0),
         (base_col.g + 0.14).min(1.0),
@@ -4069,60 +4435,21 @@ unsafe fn draw_group_card(
     }
 }
 
-unsafe fn draw_segmented_control(
+/// 分段控制相鄰兩段之間的細分隔線；滑塊經過時淡出。
+unsafe fn draw_segment_dividers(
     ctx: &ID2D1DeviceContext,
-    dwrite: &IDWriteFactory,
     rect: D2D_RECT_F,
-    labels: &[&str],
+    seg_w: f32,
+    count: usize,
     anim_index: f32,
     colors: &ManagerColors,
 ) -> Result<(), RenderError> {
-    if labels.is_empty() {
-        return Ok(());
-    }
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
-        let track_rr = D2D1_ROUNDED_RECT {
-            rect,
-            radiusX: 6.5,
-            radiusY: 6.5,
-        };
-        let track_b = solid(ctx, colors.seg_track)?;
-        ctx.FillRoundedRectangle(&raw const track_rr, &track_b);
-
-        #[allow(clippy::cast_precision_loss)]
-        let seg_w = (rect.right - rect.left - 4.0) / (labels.len() as f32);
-        let thumb_x = rect.left + 2.0 + anim_index * seg_w;
-        let thumb_rect = D2D_RECT_F {
-            left: thumb_x,
-            top: rect.top + 2.0,
-            right: thumb_x + seg_w,
-            bottom: rect.bottom - 2.0,
-        };
-        // 滑塊下方一層極淡的陰影，讓它浮在軌道上
-        let shadow_rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                top: thumb_rect.top + 0.75,
-                bottom: thumb_rect.bottom + 0.75,
-                ..thumb_rect
-            },
-            radiusX: 5.0,
-            radiusY: 5.0,
-        };
-        let shadow_b = solid(ctx, ColorRgba::new(0.0, 0.0, 0.0, 0.15))?;
-        ctx.FillRoundedRectangle(&raw const shadow_rr, &shadow_b);
-        let thumb_rr = D2D1_ROUNDED_RECT {
-            rect: thumb_rect,
-            radiusX: 5.0,
-            radiusY: 5.0,
-        };
-        let thumb_b = solid(ctx, colors.seg_thumb)?;
-        ctx.FillRoundedRectangle(&raw const thumb_rr, &thumb_b);
-
         // 相鄰兩段之間的細分隔線；滑塊經過時淡出
         let divider_h = (rect.bottom - rect.top) * 0.5;
         let mid_y = f32::midpoint(rect.top, rect.bottom);
-        for i in 1..labels.len() {
+        for i in 1..count {
             #[allow(clippy::cast_precision_loss)]
             let boundary = i as f32;
             // 滑塊佔據 [anim_index, anim_index + 1]，邊界落在其中或貼著兩端時不畫
@@ -4153,23 +4480,94 @@ unsafe fn draw_segmented_control(
                 );
             }
         }
+    }
+    Ok(())
+}
+
+unsafe fn draw_segmented_control(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    rect: D2D_RECT_F,
+    labels: &[&str],
+    anim_index: f32,
+    colors: &ManagerColors,
+) -> Result<(), RenderError> {
+    if labels.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: 呼叫端保證位於有效繪製階段。
+    unsafe {
+        let track_rr = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: 6.5,
+            radiusY: 6.5,
+        };
+        let track_b = solid(ctx, colors.seg_track)?;
+        ctx.FillRoundedRectangle(&raw const track_rr, &track_b);
+        if colors.high_contrast {
+            stroke_inset_rounded(ctx, rect, 6.5, colors.control_border, 1.0)?;
+        }
+
+        #[allow(clippy::cast_precision_loss)]
+        let seg_w = (rect.right - rect.left - 4.0) / (labels.len() as f32);
+        let thumb_x = rect.left + 2.0 + anim_index * seg_w;
+        let thumb_rect = D2D_RECT_F {
+            left: thumb_x,
+            top: rect.top + 2.0,
+            right: thumb_x + seg_w,
+            bottom: rect.bottom - 2.0,
+        };
+        if !colors.high_contrast {
+            // 滑塊下方一層極淡的陰影，讓它浮在軌道上（高對比不畫陰影）
+            let shadow_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    top: thumb_rect.top + 0.75,
+                    bottom: thumb_rect.bottom + 0.75,
+                    ..thumb_rect
+                },
+                radiusX: 5.0,
+                radiusY: 5.0,
+            };
+            let shadow_b = solid(ctx, ColorRgba::new(0.0, 0.0, 0.0, 0.15))?;
+            ctx.FillRoundedRectangle(&raw const shadow_rr, &shadow_b);
+        }
+        let thumb_rr = D2D1_ROUNDED_RECT {
+            rect: thumb_rect,
+            radiusX: 5.0,
+            radiusY: 5.0,
+        };
+        let thumb_b = solid(ctx, colors.seg_thumb)?;
+        ctx.FillRoundedRectangle(&raw const thumb_rr, &thumb_b);
+        if colors.high_contrast {
+            // 選取狀態不只靠顏色：選中段文字改為粗體（滑塊已有軌道外框襯底）
+            stroke_inset_rounded(ctx, thumb_rect, 5.0, colors.control_border, 1.0)?;
+        }
+
+        draw_segment_dividers(ctx, rect, seg_w, labels.len(), anim_index, colors)?;
 
         for (i, lbl) in labels.iter().enumerate() {
             #[allow(clippy::cast_precision_loss)]
             let lx = rect.left + 2.0 + (i as f32) * seg_w;
+            #[allow(clippy::cast_precision_loss)]
+            let selected = ((i as f32) - anim_index).abs() < 0.5;
+            let (text_col, weight) = if colors.high_contrast && selected {
+                (colors.selected_text, 700)
+            } else {
+                (colors.text_primary, 400)
+            };
             draw_ui_text(
                 ctx,
                 dwrite,
                 lbl,
                 12.5,
-                400,
+                weight,
                 D2D_RECT_F {
                     left: lx,
                     top: rect.top,
                     right: lx + seg_w,
                     bottom: rect.bottom,
                 },
-                colors.text_primary,
+                text_col,
                 1,
             )?;
         }
@@ -4206,18 +4604,29 @@ unsafe fn draw_mac_toggle(
         let tb = solid(ctx, track_col)?;
         ctx.FillRoundedRectangle(&raw const track_rr, &tb);
 
-        let shadow_b = solid(ctx, ColorRgba::new(0.0, 0.0, 0.0, 0.18))?;
-        let shadow = D2D1_ELLIPSE {
-            point: Vector2 {
-                X: knob_x,
-                Y: knob_y + 0.75,
-            },
-            radiusX: knob_r + 0.25,
-            radiusY: knob_r + 0.25,
+        // 高對比：軌道實線外框、不畫陰影；圓鈕顏色與軌道底色對比（開關狀態另由圓鈕位置表示）
+        let knob_col = if colors.high_contrast {
+            stroke_inset_rounded(ctx, track_rr.rect, radius, colors.control_border, 1.0)?;
+            if clamped >= 0.5 {
+                colors.selected_text
+            } else {
+                colors.text_primary
+            }
+        } else {
+            let shadow_b = solid(ctx, ColorRgba::new(0.0, 0.0, 0.0, 0.18))?;
+            let shadow = D2D1_ELLIPSE {
+                point: Vector2 {
+                    X: knob_x,
+                    Y: knob_y + 0.75,
+                },
+                radiusX: knob_r + 0.25,
+                radiusY: knob_r + 0.25,
+            };
+            ctx.FillEllipse(&raw const shadow, &shadow_b);
+            colors.knob
         };
-        ctx.FillEllipse(&raw const shadow, &shadow_b);
 
-        let knob_b = solid(ctx, ColorRgba::new(1.0, 1.0, 1.0, 1.0))?;
+        let knob_b = solid(ctx, knob_col)?;
         let knob = D2D1_ELLIPSE {
             point: Vector2 {
                 X: knob_x,
@@ -4229,6 +4638,33 @@ unsafe fn draw_mac_toggle(
         ctx.FillEllipse(&raw const knob, &knob_b);
         Ok(())
     }
+}
+
+/// 沿 `rect` 內緣描一圈 `width` DIP 的實線圓角框（線條完全落在 `rect` 內）。
+unsafe fn stroke_inset_rounded(
+    ctx: &ID2D1DeviceContext,
+    rect: D2D_RECT_F,
+    radius: f32,
+    color: ColorRgba,
+    width: f32,
+) -> Result<(), RenderError> {
+    let half = width * 0.5;
+    let rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: rect.left + half,
+            top: rect.top + half,
+            right: rect.right - half,
+            bottom: rect.bottom - half,
+        },
+        radiusX: (radius - half).max(0.0),
+        radiusY: (radius - half).max(0.0),
+    };
+    // SAFETY: 呼叫端保證位於有效繪製階段。
+    unsafe {
+        let b = solid(ctx, color)?;
+        ctx.DrawRoundedRectangle(&raw const rr, &b, width, None);
+    }
+    Ok(())
 }
 
 /// 控制項下緣的接觸陰影：往下位移 1 DIP 的同形圓角矩形。
@@ -4283,6 +4719,9 @@ unsafe fn draw_stepper(
             ctx.FillRoundedRectangle(&raw const rr, &hb);
             ctx.PopAxisAlignedClip();
         }
+        if colors.high_contrast {
+            stroke_inset_rounded(ctx, rect, 5.0, colors.control_border, 1.0)?;
+        }
         let line = solid(ctx, colors.hairline)?;
         ctx.DrawLine(
             Vector2 {
@@ -4297,7 +4736,14 @@ unsafe fn draw_stepper(
             1.0,
             None,
         );
-        let glyph = solid(ctx, scale_alpha(colors.text_primary, 0.8))?;
+        let glyph = solid(
+            ctx,
+            if colors.high_contrast {
+                colors.text_primary
+            } else {
+                scale_alpha(colors.text_primary, 0.8)
+            },
+        )?;
         // 上下兩個小箭頭
         for dir in [-1.0_f32, 1.0] {
             let tip_y = mid_y + dir * 7.0;
@@ -4350,6 +4796,16 @@ fn screen_rows(summary: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// 管理中心動作區要列出的動作（保留在 `[[actions]]` 中的原始索引）：略過只是快速切換某個設定的動作。
+fn manager_action_indices(manifest: &WidgetManifest) -> Vec<(usize, &WidgetActionDecl)> {
+    manifest
+        .actions
+        .iter()
+        .enumerate()
+        .filter(|(_, act)| act.shown_in_manager())
+        .collect()
+}
+
 /// 依標籤決定的按鈕寬度。
 fn button_width(dwrite: &IDWriteFactory, label: &str) -> f32 {
     (measure_ui_text(dwrite, label, 13.0, 400) + 20.0)
@@ -4378,7 +4834,7 @@ unsafe fn draw_mac_button(
             } else {
                 colors.accent
             },
-            ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+            colors.accent_text,
         ),
         ButtonKind::Normal | ButtonKind::Destructive => (
             if hovered {
@@ -4386,7 +4842,10 @@ unsafe fn draw_mac_button(
             } else {
                 colors.control_bg
             },
-            if kind == ButtonKind::Destructive {
+            if colors.high_contrast && hovered {
+                // 高對比的滑鼠停留提示（COLOR_HOTLIGHT）
+                colors.link_text
+            } else if kind == ButtonKind::Destructive {
                 colors.danger_text
             } else {
                 colors.text_primary
@@ -4401,19 +4860,14 @@ unsafe fn draw_mac_button(
         }
         let bg = solid(ctx, bg_col)?;
         ctx.FillRoundedRectangle(&raw const rr, &bg);
-        if kind != ButtonKind::Primary {
-            let inset = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: rect.left + 0.5,
-                    top: rect.top + 0.5,
-                    right: rect.right - 0.5,
-                    bottom: rect.bottom - 0.5,
-                },
-                radiusX: 5.5,
-                radiusY: 5.5,
+        if kind != ButtonKind::Primary || colors.high_contrast {
+            // 高對比：強調色按鈕也有實線外框（預設按鈕再加粗，不只靠顏色區分）
+            let width = if colors.high_contrast && kind == ButtonKind::Primary {
+                2.0
+            } else {
+                1.0
             };
-            let bd = solid(ctx, colors.control_border)?;
-            ctx.DrawRoundedRectangle(&raw const inset, &bd, 1.0, None);
+            stroke_inset_rounded(ctx, rect, 6.0, colors.control_border, width)?;
         }
         draw_ui_text(ctx, dwrite, label, 13.0, 400, rect, text_col, 1)
     }
@@ -4484,6 +4938,74 @@ unsafe fn draw_ui_text(
     color: ColorRgba,
     align: u8,
 ) -> Result<(), RenderError> {
+    // SAFETY: 呼叫端保證位於有效繪製階段。
+    unsafe {
+        draw_ui_text_in(
+            ctx,
+            dwrite,
+            text,
+            TextStyle {
+                size,
+                weight,
+                align,
+                wrap: false,
+            },
+            rect,
+            color,
+        )
+    }
+}
+
+/// 同 [`draw_ui_text`]，但文字在 `rect` 寬度內自動換行（超出高度的部分以刪節號收尾）。
+unsafe fn draw_ui_paragraph(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    text: &str,
+    size: f32,
+    rect: D2D_RECT_F,
+    color: ColorRgba,
+) -> Result<(), RenderError> {
+    // SAFETY: 呼叫端保證位於有效繪製階段。
+    unsafe {
+        draw_ui_text_in(
+            ctx,
+            dwrite,
+            text,
+            TextStyle {
+                size,
+                weight: 400,
+                align: 0,
+                wrap: true,
+            },
+            rect,
+            color,
+        )
+    }
+}
+
+/// 文字樣式：字級、字重、對齊（0 靠左、1 置中、2 靠右）與是否自動換行。
+#[derive(Debug, Clone, Copy)]
+struct TextStyle {
+    size: f32,
+    weight: u16,
+    align: u8,
+    wrap: bool,
+}
+
+unsafe fn draw_ui_text_in(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    text: &str,
+    style: TextStyle,
+    rect: D2D_RECT_F,
+    color: ColorRgba,
+) -> Result<(), RenderError> {
+    let TextStyle {
+        size,
+        weight,
+        align,
+        wrap,
+    } = style;
     if text.is_empty() {
         return Ok(());
     }
@@ -4501,6 +5023,9 @@ unsafe fn draw_ui_text(
             _ => DWRITE_TEXT_ALIGNMENT_LEADING,
         });
         let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        if wrap {
+            let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        }
         let trimming = DWRITE_TRIMMING {
             granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
             delimiter: 0,
@@ -4629,7 +5154,7 @@ unsafe fn paint_consent_sheet(
     let light = matches!(ui.theme, ThemeMode::Light);
     // SAFETY: 呼叫端保證位於有效的 `BeginDraw`/`EndDraw` 區間。
     unsafe {
-        paint_sheet_backdrop(ctx, &geom, light)?;
+        paint_sheet_backdrop(ctx, &geom, light, colors)?;
         let y = paint_consent_header(ctx, dwrite, colors, &geom, &view)?;
         paint_consent_list(ctx, dwrite, colors, &geom, &view.summary, y, ui)?;
         let (install, cancel) = paint_consent_footer(ctx, dwrite, colors, &geom, ui)?;
@@ -4647,8 +5172,150 @@ unsafe fn paint_consent_sheet(
     Ok(())
 }
 
+/// 面板投影向外延伸的範圍（DIP）。
+const SHEET_SHADOW_EXTENT: f32 = 28.0;
+/// 面板投影的高斯模糊標準差（DIP）。
+const SHEET_SHADOW_SIGMA: f32 = 12.0;
+/// 面板投影往下的位移（DIP）。
+const SHEET_SHADOW_OFFSET_Y: f32 = 6.0;
+/// 後備投影的疊層數（每 0.25 DIP 一層）。
+const SHEET_SHADOW_STEPS: u16 = 112;
+/// 淺色主題投影最濃處的不透明度。
+const SHEET_SHADOW_ALPHA_LIGHT: f32 = 0.12;
+/// 深色主題投影最濃處的不透明度。
+const SHEET_SHADOW_ALPHA_DARK: f32 = 0.30;
+
+/// 平滑投影的疊層（由外而內，`(向外延伸, 不透明度)`）。
+///
+/// 距離面板邊緣 `d` 處被所有延伸 ≥ `d` 的層覆蓋，疊加後的濃度為
+/// `max_alpha × (1 − smoothstep(d / extent))`：由內往外單調變淡、斜率連續，
+/// 每一層只多出一點點濃度，所以看不到環紋。
+fn smooth_shadow_layers(extent: f32, max_alpha: f32, steps: u16) -> Vec<(f32, f32)> {
+    let steps = steps.max(1);
+    let coverage = |spread: f32| {
+        let t = (spread / extent).clamp(0.0, 1.0);
+        max_alpha * (1.0 - t * t * (3.0 - 2.0 * t))
+    };
+    let mut layers = Vec::with_capacity(usize::from(steps));
+    let mut covered = 0.0_f32;
+    for k in 1..=steps {
+        let spread = extent * f32::from(steps - k) / f32::from(steps);
+        let target = coverage(spread);
+        // 疊上 alpha = a 後：1 − (1 − covered)(1 − a) = target
+        let alpha = 1.0 - (1.0 - target) / (1.0 - covered).max(f32::EPSILON);
+        layers.push((spread, alpha.max(0.0)));
+        covered = target;
+    }
+    layers
+}
+
 /// 遮罩、投影與面板底色。
 unsafe fn paint_sheet_backdrop(
+    ctx: &ID2D1DeviceContext,
+    geom: &SheetGeom,
+    light: bool,
+    colors: &ManagerColors,
+) -> Result<(), RenderError> {
+    // SAFETY: 呼叫端保證位於有效繪製階段。
+    unsafe {
+        if !colors.high_contrast {
+            paint_sheet_scrim_and_shadow(ctx, geom, light)?;
+        }
+        let sheet_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: geom.left,
+                top: geom.top,
+                right: geom.right,
+                bottom: geom.bottom,
+            },
+            radiusX: 14.0,
+            radiusY: 14.0,
+        };
+        ctx.FillRoundedRectangle(&raw const sheet_rr, &solid(ctx, colors.sheet_bg)?);
+        if colors.high_contrast {
+            // 高對比：沒有遮罩與投影，面板以 2 DIP 實線框與底下的內容分開
+            stroke_inset_rounded(ctx, sheet_rr.rect, 14.0, colors.card_border, 2.0)?;
+            return Ok(());
+        }
+        let edge = if light {
+            ColorRgba::new(0.0, 0.0, 0.0, 0.10)
+        } else {
+            ColorRgba::new(1.0, 1.0, 1.0, 0.12)
+        };
+        ctx.DrawRoundedRectangle(&raw const sheet_rr, &solid(ctx, edge)?, 1.0, None);
+    }
+    Ok(())
+}
+
+/// 以 Direct2D 陰影效果繪製 `rr` 的高斯模糊投影（往下位移 `offset_y` DIP）。
+/// 效果在浮點精度中運算後一次合成，不會像多層半透明疊加那樣在 8 位元目標上累積量化誤差。
+/// 無法建立效果時回傳 `false`（呼叫端改用後備畫法）。
+unsafe fn draw_gaussian_shadow(
+    ctx: &ID2D1DeviceContext,
+    rr: &D2D1_ROUNDED_RECT,
+    sigma: f32,
+    alpha: f32,
+    offset_y: f32,
+) -> bool {
+    // SAFETY: 呼叫端保證位於有效繪製階段；繪製目標暫時切到命令清單，記錄完立刻還原。
+    unsafe {
+        let Ok(previous) = ctx.GetTarget() else {
+            return false;
+        };
+        let Ok(list) = ctx.CreateCommandList() else {
+            return false;
+        };
+        ctx.SetTarget(&list);
+        if let Ok(black) = solid(ctx, ColorRgba::new(0.0, 0.0, 0.0, 1.0)) {
+            ctx.FillRoundedRectangle(&raw const *rr, &black);
+        }
+        ctx.SetTarget(&previous);
+        if list.Close().is_err() {
+            return false;
+        }
+        let Ok(effect) = ctx.CreateEffect(&CLSID_D2D1Shadow) else {
+            return false;
+        };
+        effect.SetInput(0, &list, true);
+        let color: [f32; 4] = [0.0, 0.0, 0.0, alpha];
+        let color_bytes: Vec<u8> = color.iter().flat_map(|c| c.to_le_bytes()).collect();
+        let ok = effect
+            .SetValue(
+                u32::try_from(D2D1_SHADOW_PROP_BLUR_STANDARD_DEVIATION.0).unwrap_or(0),
+                D2D1_PROPERTY_TYPE_UNKNOWN,
+                &sigma.to_le_bytes(),
+            )
+            .is_ok()
+            && effect
+                .SetValue(
+                    u32::try_from(D2D1_SHADOW_PROP_COLOR.0).unwrap_or(1),
+                    D2D1_PROPERTY_TYPE_UNKNOWN,
+                    &color_bytes,
+                )
+                .is_ok();
+        let Ok(output) = effect.GetOutput() else {
+            return false;
+        };
+        if !ok {
+            return false;
+        }
+        let offset = Vector2 {
+            X: 0.0,
+            Y: offset_y,
+        };
+        ctx.DrawImage(
+            &output,
+            Some(&raw const offset),
+            None,
+            D2D1_INTERPOLATION_MODE_LINEAR,
+            D2D1_COMPOSITE_MODE_SOURCE_OVER,
+        );
+        true
+    }
+}
+
+/// 同意面板後方的遮罩與平滑投影（高對比不畫）。
+unsafe fn paint_sheet_scrim_and_shadow(
     ctx: &ID2D1DeviceContext,
     geom: &SheetGeom,
     light: bool,
@@ -4670,26 +5337,12 @@ unsafe fn paint_sheet_backdrop(
             radiusY: MANAGER_RADIUS_DIP,
         };
         ctx.FillRoundedRectangle(&raw const scrim_rr, &scrim);
-        // 柔和投影：由外而內幾圈半透明圓角矩形
-        for (spread, alpha) in [(14.0_f32, 0.05_f32), (8.0, 0.07), (3.0, 0.10)] {
-            let shadow = solid(ctx, ColorRgba::new(0.0, 0.0, 0.0, alpha))?;
-            let rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: geom.left - spread,
-                    top: geom.top - spread + 6.0,
-                    right: geom.right + spread,
-                    bottom: geom.bottom + spread + 6.0,
-                },
-                radiusX: 14.0 + spread,
-                radiusY: 14.0 + spread,
-            };
-            ctx.FillRoundedRectangle(&raw const rr, &shadow);
-        }
-        let sheet_bg = if light {
-            ColorRgba::new(0.972, 0.972, 0.972, 1.0)
+        let max_alpha = if light {
+            SHEET_SHADOW_ALPHA_LIGHT
         } else {
-            ColorRgba::new(0.172, 0.172, 0.184, 1.0)
+            SHEET_SHADOW_ALPHA_DARK
         };
+        // 柔和投影：以 Direct2D 陰影效果（高斯模糊，浮點精度運算後一次合成）繪製，濃度平滑單調地變淡
         let sheet_rr = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: geom.left,
@@ -4700,13 +5353,32 @@ unsafe fn paint_sheet_backdrop(
             radiusX: 14.0,
             radiusY: 14.0,
         };
-        ctx.FillRoundedRectangle(&raw const sheet_rr, &solid(ctx, sheet_bg)?);
-        let edge = if light {
-            ColorRgba::new(0.0, 0.0, 0.0, 0.10)
-        } else {
-            ColorRgba::new(1.0, 1.0, 1.0, 0.12)
-        };
-        ctx.DrawRoundedRectangle(&raw const sheet_rr, &solid(ctx, edge)?, 1.0, None);
+        if draw_gaussian_shadow(
+            ctx,
+            &sheet_rr,
+            SHEET_SHADOW_SIGMA,
+            max_alpha,
+            SHEET_SHADOW_OFFSET_Y,
+        ) {
+            return Ok(());
+        }
+        // 後備（效果無法建立時）：每 0.25 DIP 一層、由外而內疊加，累積濃度依平滑曲線單調變化
+        for (spread, alpha) in
+            smooth_shadow_layers(SHEET_SHADOW_EXTENT, max_alpha, SHEET_SHADOW_STEPS)
+        {
+            let shadow = solid(ctx, ColorRgba::new(0.0, 0.0, 0.0, alpha))?;
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: geom.left - spread,
+                    top: geom.top - spread + SHEET_SHADOW_OFFSET_Y,
+                    right: geom.right + spread,
+                    bottom: geom.bottom + spread + SHEET_SHADOW_OFFSET_Y,
+                },
+                radiusX: 14.0 + spread,
+                radiusY: 14.0 + spread,
+            };
+            ctx.FillRoundedRectangle(&raw const rr, &shadow);
+        }
     }
     Ok(())
 }
@@ -4888,6 +5560,41 @@ unsafe fn paint_consent_list(
     Ok(())
 }
 
+/// 權限列右上角的「新增」標籤（右緣對齊 `right`），回傳標籤寬度。
+unsafe fn draw_new_tag(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    colors: &ManagerColors,
+    right: f32,
+    row_top: f32,
+) -> Result<f32, RenderError> {
+    let tag_w = measure_ui_text(dwrite, "新增", 10.5, 600) + 10.0;
+    let tag = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: right - tag_w,
+            top: row_top + 6.0,
+            right,
+            bottom: row_top + 22.0,
+        },
+        radiusX: 4.0,
+        radiusY: 4.0,
+    };
+    // SAFETY: 呼叫端保證位於有效繪製階段。
+    unsafe {
+        ctx.FillRoundedRectangle(&raw const tag, &solid(ctx, colors.accent)?);
+        draw_ui_text(
+            ctx,
+            dwrite,
+            "新增",
+            10.5,
+            600,
+            tag.rect,
+            colors.accent_text,
+            1,
+        )?;
+    }
+    Ok(tag_w)
+}
 /// 權限清單的一列：類別色點、白話標題（新增時附標籤）、原始識別字（次要）與說明。
 unsafe fn paint_consent_row(
     ctx: &ID2D1DeviceContext,
@@ -4909,35 +5616,22 @@ unsafe fn paint_consent_row(
         };
         ctx.FillEllipse(
             &raw const dot,
-            &solid(ctx, permission_dot_color(item.category))?,
+            &solid(
+                ctx,
+                if colors.high_contrast {
+                    colors.text_primary
+                } else {
+                    permission_dot_color(item.category)
+                },
+            )?,
         );
         // 第一行：白話標題，新增的權限在最右側附「新增」標籤
-        let mut title_r = geom.text_r;
-        if item.newly_added {
-            let tag_w = measure_ui_text(dwrite, "新增", 10.5, 600) + 10.0;
-            let tag = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: title_r - tag_w,
-                    top: row_top + 6.0,
-                    right: title_r,
-                    bottom: row_top + 22.0,
-                },
-                radiusX: 4.0,
-                radiusY: 4.0,
-            };
-            ctx.FillRoundedRectangle(&raw const tag, &solid(ctx, colors.accent)?);
-            draw_ui_text(
-                ctx,
-                dwrite,
-                "新增",
-                10.5,
-                600,
-                tag.rect,
-                SELECTED_ROW_TEXT,
-                1,
-            )?;
-            title_r -= tag_w + 8.0;
-        }
+        let title_r = if item.newly_added {
+            let tag_w = draw_new_tag(ctx, dwrite, colors, geom.text_r, row_top)?;
+            geom.text_r - tag_w - 8.0
+        } else {
+            geom.text_r
+        };
         let text_l = geom.text_l + 14.0;
         draw_ui_text(
             ctx,
@@ -4995,7 +5689,8 @@ unsafe fn paint_consent_row(
         )
     }
 }
-/// 底部按鈕：預設按鈕「取消」在最右側（強調色）；「安裝」為一般按鈕。回傳 `(安裝, 取消)` 的範圍。
+/// 底部按鈕（macOS 慣例）：「取消」在左、「安裝」在最右側；預設按鈕仍是「取消」（強調色，Enter／Esc 都是取消），
+/// 「安裝」為一般按鈕，必須明確點選。回傳 `(安裝, 取消)` 的範圍。
 unsafe fn paint_consent_footer(
     ctx: &ID2D1DeviceContext,
     dwrite: &IDWriteFactory,
@@ -5004,20 +5699,12 @@ unsafe fn paint_consent_footer(
     ui: &ManagerUiState,
 ) -> Result<(D2D_RECT_F, D2D_RECT_F), RenderError> {
     let btn_y = geom.bottom - SHEET_FOOTER_H + (SHEET_FOOTER_H - CONTROL_H) * 0.5;
-    let cancel_w = button_width(dwrite, "取消").max(76.0);
-    let install_w = button_width(dwrite, "安裝").max(76.0);
-    let cancel = D2D_RECT_F {
-        left: geom.text_r - cancel_w,
-        top: btn_y,
-        right: geom.text_r,
-        bottom: btn_y + CONTROL_H,
-    };
-    let install = D2D_RECT_F {
-        left: cancel.left - 10.0 - install_w,
-        top: btn_y,
-        right: cancel.left - 10.0,
-        bottom: btn_y + CONTROL_H,
-    };
+    let (install, cancel) = consent_footer_buttons(
+        geom.text_r,
+        btn_y,
+        button_width(dwrite, "安裝").max(76.0),
+        button_width(dwrite, "取消").max(76.0),
+    );
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
         draw_mac_button(
@@ -5047,7 +5734,7 @@ unsafe fn paint_consent_footer(
             D2D_RECT_F {
                 left: geom.text_l,
                 top: btn_y,
-                right: install.left - 12.0,
+                right: cancel.left - 12.0,
                 bottom: btn_y + CONTROL_H,
             },
             colors.text_muted,
@@ -5055,6 +5742,28 @@ unsafe fn paint_consent_footer(
         )?;
     }
     Ok((install, cancel))
+}
+
+/// 同意面板底部兩顆按鈕的位置：「安裝」貼齊右緣，「取消」在它左邊。回傳 `(安裝, 取消)`。
+fn consent_footer_buttons(
+    right: f32,
+    top: f32,
+    install_w: f32,
+    cancel_w: f32,
+) -> (D2D_RECT_F, D2D_RECT_F) {
+    let install = D2D_RECT_F {
+        left: right - install_w,
+        top,
+        right,
+        bottom: top + CONTROL_H,
+    };
+    let cancel = D2D_RECT_F {
+        left: install.left - 10.0 - cancel_w,
+        top,
+        right: install.left - 10.0,
+        bottom: top + CONTROL_H,
+    };
+    (install, cancel)
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -5141,6 +5850,155 @@ fn lerp_color(a: ColorRgba, b: ColorRgba, t: f32) -> ColorRgba {
 mod tests {
     use super::*;
 
+    /// WCAG 2.x 相對亮度。
+    fn relative_luminance(c: ColorRgba) -> f32 {
+        let lin = |v: f32| {
+            if v <= 0.040_45 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    }
+
+    fn contrast(a: ColorRgba, b: ColorRgba) -> f32 {
+        let (la, lb) = (relative_luminance(a), relative_luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn high_contrast_colors_are_opaque_system_colors_with_seven_to_one_text() {
+        for palette in [
+            HighContrastPalette::high_contrast_black(),
+            HighContrastPalette::high_contrast_white(),
+        ] {
+            let c = ManagerColors::resolve(ThemeMode::HighContrast, false, &palette);
+            assert!(c.high_contrast);
+            // 除了刻意透明的接觸陰影，所有顏色都不透明（高對比不用半透明）
+            for color in [
+                c.window_bg,
+                c.sidebar_bg,
+                c.card_bg,
+                c.card_border,
+                c.text_primary,
+                c.text_secondary,
+                c.text_muted,
+                c.pill_selected,
+                c.seg_thumb,
+                c.toggle_on,
+                c.control_border,
+                c.selected_text,
+                c.accent_text,
+                c.link_text,
+                c.disabled_text,
+                c.knob,
+                c.sheet_bg,
+            ] {
+                assert!((color.a - 1.0).abs() < f32::EPSILON);
+            }
+            assert!(c.control_shadow.a.abs() < f32::EPSILON);
+            // 文字與背景、選取文字與選取底色、停用文字與背景、連結與背景：都至少 7:1
+            for (fg, bg) in [
+                (c.text_primary, c.window_bg),
+                (c.text_secondary, c.card_bg),
+                (c.selected_text, c.pill_selected),
+                (c.accent_text, c.accent),
+                (c.disabled_text, c.window_bg),
+                (c.link_text, c.window_bg),
+                (c.badge_glyph(), c.window_bg),
+            ] {
+                assert!(contrast(fg, bg) >= 7.0, "{fg:?} on {bg:?}");
+            }
+            // 停用的控制項：文字與外框都改成停用色
+            let disabled = c.disabled_controls();
+            assert_eq!(disabled.text_primary, palette.gray_text);
+            assert_eq!(disabled.control_border, palette.gray_text);
+        }
+        // 一般主題不受影響
+        let dark = ManagerColors::resolve(
+            ThemeMode::Dark,
+            false,
+            &HighContrastPalette::high_contrast_black(),
+        );
+        assert!(!dark.high_contrast);
+    }
+
+    #[test]
+    fn system_color_values_are_read_as_bgr() {
+        // COLORREF 是 0x00BBGGRR
+        let c = colorref_to_rgba(0x0000_80FF);
+        assert!((c.r - 1.0).abs() < 1e-6);
+        assert!((c.g - 128.0 / 255.0).abs() < 1e-6);
+        assert!(c.b.abs() < 1e-6);
+        assert!((c.a - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn failed_rows_reserve_space_for_the_reason_only_when_shown() {
+        let manifest = WidgetManifest::from_toml_str(
+            "[widget]\nid = \"com.example.a\"\nname = \"A\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n",
+        )
+        .expect("manifest");
+        let mut entry = ManagerWidgetEntry {
+            manifest,
+            source: PackageSource::UserInstalled,
+            enabled: false,
+            selected_size: WidgetSize::Small2x2,
+            config_values: BTreeMap::new(),
+            status_note: None,
+            load_failed: false,
+        };
+        assert!((installed_row_height(&entry) - ROW_H).abs() < f32::EPSILON);
+        entry.load_failed = true;
+        entry.enabled = true;
+        entry.status_note = Some("小工具的檔案可能已損毀".to_string());
+        assert!((installed_row_height(&entry) - (ROW_H + FAILED_REASON_H)).abs() < f32::EPSILON);
+        entry.enabled = false;
+        assert!((installed_row_height(&entry) - ROW_H).abs() < f32::EPSILON);
+    }
+
+    /// 距離 `d`（DIP）處所有延伸 ≥ `d` 的層疊加後的不透明度。
+    fn shadow_coverage_at(layers: &[(f32, f32)], d: f32) -> f32 {
+        1.0 - layers
+            .iter()
+            .filter(|(spread, _)| *spread >= d)
+            .map(|(_, a)| 1.0 - a)
+            .product::<f32>()
+    }
+
+    #[test]
+    fn sheet_shadow_fades_monotonically_without_visible_steps() {
+        for max_alpha in [SHEET_SHADOW_ALPHA_LIGHT, SHEET_SHADOW_ALPHA_DARK] {
+            let layers = smooth_shadow_layers(SHEET_SHADOW_EXTENT, max_alpha, SHEET_SHADOW_STEPS);
+            assert_eq!(layers.len(), usize::from(SHEET_SHADOW_STEPS));
+            assert!(layers.windows(2).all(|w| w[0].0 > w[1].0), "由外而內");
+            assert!(layers.iter().all(|(_, a)| (0.0..0.05).contains(a)));
+            let at_edge = shadow_coverage_at(&layers, 0.0);
+            assert!((at_edge - max_alpha).abs() < 1e-4, "{at_edge}");
+            assert!(shadow_coverage_at(&layers, SHEET_SHADOW_EXTENT + 0.1) < 1e-6);
+            // 每 0.25 DIP 取樣：由內往外單調變淡，且相鄰取樣差距很小（沒有環紋）
+            let mut prev = at_edge;
+            let mut d = 0.25;
+            while d <= SHEET_SHADOW_EXTENT {
+                let c = shadow_coverage_at(&layers, d);
+                assert!(c <= prev + 1e-6, "d={d}: {c} > {prev}");
+                // 即使疊在純白上，相鄰取樣的差距也不到 2 個 8 位元灰階（2 / 255）
+                assert!(prev - c < 2.0 / 255.0, "d={d}: 跳了 {}", prev - c);
+                prev = c;
+                d += 0.25;
+            }
+        }
+    }
+
+    #[test]
+    fn consent_footer_puts_cancel_left_and_install_right() {
+        let (install, cancel) = consent_footer_buttons(500.0, 10.0, 80.0, 76.0);
+        assert!((install.right - 500.0).abs() < f32::EPSILON);
+        assert!(cancel.right < install.left);
+        assert!((install.left - cancel.right - 10.0).abs() < f32::EPSILON);
+    }
+
     #[test]
     fn renders_dynamic_per_widget_manager_center_offscreen_png() {
         let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
@@ -5179,6 +6037,7 @@ default = "true"
             theme_follows_system: true,
             system_light: false,
             system_high_contrast: false,
+            high_contrast_palette: None,
             show_welcome: true,
             initial_widget_id: None,
             pending_consent: None,
@@ -5202,6 +6061,7 @@ default = "true"
             autostart: AutostartView {
                 enabled: true,
                 caption: "登入 Windows 後自動開啟 DeskKit".to_string(),
+                blocked_by_windows: false,
             },
         };
         let out = std::env::temp_dir().join("deskkit_dynamic_manager_test.png");
@@ -5274,6 +6134,7 @@ default = "true"
             theme_follows_system: false,
             system_light: false,
             system_high_contrast: false,
+            high_contrast_palette: None,
             show_welcome: false,
             initial_widget_id: Some("com.example.b".to_string()),
             pending_consent: None,

@@ -114,6 +114,24 @@ pub fn open_safe_external_uri(uri: &str) -> bool {
     (res.0 as usize) > 32
 }
 
+/// 開啟 Windows「設定 → 應用程式 → 啟動」頁面（固定的 `ms-settings:startupapps`，只供管理中心使用，
+/// 小工具無法透過 Host API 觸發）。
+#[must_use]
+pub fn open_windows_startup_settings() -> bool {
+    // SAFETY: 以固定的系統設定 URI 呼叫 `ShellExecuteW`；字串為編譯期常數，以 NUL 結尾。
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("ms-settings:startupapps"),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (res.0 as usize) > 32
+}
+
 /// 以檔案總管開啟本機資料夾（只接受已存在的資料夾；用於「開啟日誌資料夾」與匯出診斷包後顯示結果）。
 #[must_use]
 pub fn open_folder_in_explorer(dir: &std::path::Path) -> bool {

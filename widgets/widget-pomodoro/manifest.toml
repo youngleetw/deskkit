@@ -21,8 +21,8 @@ preferred_interval_ms = 1000
 
 [[config]]
 key = "phase"
-label = "番茄鐘計時階段"
-description = "切換後自動重設該階段倒數時長"
+label = "目前階段"
+description = "切換後會從這個階段的完整時間重新倒數"
 type = "choice"
 default = "work"
 
@@ -40,8 +40,8 @@ label = "長休息 15 分鐘"
 
 [[config]]
 key = "work_minutes"
-label = "自訂專注時長 (分鐘)"
-description = "調整專注階段倒數分鐘數（預設 25 分鐘）"
+label = "專注時間（分鐘）"
+description = "每次專注要倒數幾分鐘（預設 25 分鐘）"
 type = "number"
 default = "25"
 min = 10
@@ -50,8 +50,8 @@ step = 5
 
 [[config]]
 key = "display_style"
-label = "番茄鐘顯示風格"
-description = "圓環焦點、極簡進度條或完整專注儀表板"
+label = "顯示風格"
+description = "圓環焦點、極簡進度條或專注控制台"
 type = "choice"
 default = "ring_focus"
 
@@ -69,6 +69,7 @@ label = "專注控制台"
 
 [[actions]]
 id = "switch_phase"
+mirrors_setting = "phase"
 label = "切換專注／休息階段"
 button_label = "切換"
 description = "在專注、短休息與長休息之間循環切換"
@@ -77,4 +78,4 @@ description = "在專注、短休息與長休息之間循環切換"
 id = "reset"
 label = "重置目前計時"
 button_label = "重置"
-description = "停止計時並回復本階段初始時間"
+description = "停止計時，回到這個階段的完整時間"

@@ -40,6 +40,7 @@ DeskKit 以 GitHub Releases 發佈。推送一個 `v*` 標籤，GitHub Actions �
    - `build-widgets-aot.ps1` 建置全部官方小工具套件；
    - 以 `--no-default-features` 建置 `deskkit-app`（發行版不含 JIT 編譯器，只載入預編譯的 `.cwasm`），
      以及 `deskkit-login`、`wgt`；
+   - 確認 `deskkit-app.exe` 是 GUI 子系統（PE 標頭 Subsystem = 2）且內嵌了版本資訊；
    - 以 `--dry-run` 確認主程式能載入所有套件；
    - 產生主程式旁的 `bundled-packages.sha256`：每行 `<widget.cwasm SHA-256>  <manifest.toml SHA-256>  <widget-id>`。
      兩個雜湊都要符合才會載入，所以打包後不能再改動任何套件的 `manifest.toml`；只有兩欄的舊格式行一律不被採信；
@@ -73,6 +74,32 @@ DeskKit-<版本>-windows-x64/
 與主程式旁的 `packages`，不看目前目錄或 `target\packages`；CI 與打包腳本的 `--dry-run` 一律明確傳入 `--packages-dir`。
 開發機上信任紀錄是舊的兩欄格式時（升級此版本後第一次），`-SkipBuild` 之前先重新執行一次 `.\scripts\build-widgets-aot.ps1`。
 
+### 主程式是 GUI 子系統
+
+正式版 `deskkit-app.exe` 以 `windows_subsystem = "windows"` 建置：雙擊或登入時啟動不會出現主控台視窗。
+`--dry-run`、`--audit-layout`、`--render-preview`、`--benchmark`、`--help`、`--debug` 會以 `AttachConsole` 附著到
+啟動它的終端機輸出；沒有終端機時（例如從檔案總管啟動失敗）改以對話框說明。除錯建置仍是主控台程式。
+
+PowerShell 不會等待 GUI 子系統的程式結束，`$LASTEXITCODE` 也不會更新。腳本與 CI 需要結束代碼時一律這樣呼叫：
+
+```powershell
+& .\deskkit-app.exe --dry-run --packages-dir .\packages | Out-Host     # 接管線，PowerShell 才會等待並設定 $LASTEXITCODE
+if ($LASTEXITCODE -ne 0) { throw "dry-run 失敗" }
+# 或：(Start-Process .\deskkit-app.exe -ArgumentList '--dry-run' -Wait -PassThru -NoNewWindow).ExitCode
+```
+
+`ci.yml`、`release.yml`、`package-release.ps1`、`run-debug.ps1` 都已改用這個寫法。
+
+### 圖示、版本資訊與應用程式資訊清單
+
+`crates/deskkit-app/build.rs` 在建置時以 Windows SDK 的資源編譯器 `rc.exe` 把 `assets/deskkit.ico`、
+版本資訊（取自 `Cargo.toml` 版本）與 `assets/deskkit-app.manifest`（Per-Monitor V2 DPI、Common Controls v6、
+Windows 10/11 `supportedOS`、`asInvoker`）編進執行檔，不需要任何額外的 crate。`rc.exe` 的尋找順序：`RC` 環境變數、
+`PATH`、`C:\Program Files (x86)\Windows Kits\10\bin\<最新版>\x64`（GitHub 的 `windows-latest` 映像已安裝）。
+
+找不到 `rc.exe` 時：release 建置直接失敗（避免發出沒有圖示、DPI 宣告的執行檔）；debug 建置只顯示警告並繼續，
+執行檔沒有圖示與版本資訊，DPI 仍由程式在啟動時設定。圖示由 `deskkit-desktop` 的 `app_icon` 模組產生，
+修改繪製後以 `$env:DESKKIT_REGEN_ICON='1'; cargo test -p deskkit-desktop app_icon` 重新產生並提交。
 ## 安裝腳本做了什麼
 
 `scripts/install.ps1`（不需要系統管理員權限）：

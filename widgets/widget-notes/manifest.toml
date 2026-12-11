@@ -22,9 +22,9 @@ preferred_interval_ms = 60000
 
 [[actions]]
 id = "add_note"
-label = "+ 新增待辦事項..."
+label = "新增待辦事項…"
 button_label = "新增"
-description = "開啟原生中文輸入框新增一則待辦項目"
+description = "輸入一則新的待辦事項"
 prompt_text = true
 prompt_title = "新增待辦事項"
 primary = true
@@ -33,10 +33,10 @@ primary = true
 id = "clear_done"
 label = "清除已完成項目"
 button_label = "清除"
-description = "移除所有已打勾的完成項目"
+description = "移除所有已打勾的項目"
 
 [[actions]]
 id = "cycle_style"
-label = "切換便條佈局（清單／雙欄／焦點）"
+label = "切換版面（清單／雙欄／焦點）"
 button_label = "切換"
-description = "切換單欄待辦、雙欄卡片網格或未完成焦點模式"
+description = "在清單、雙欄與焦點（只看未完成）之間切換"

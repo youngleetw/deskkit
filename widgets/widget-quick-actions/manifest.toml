@@ -22,8 +22,8 @@ preferred_interval_ms = 2000
 
 [[config]]
 key = "volume_step"
-label = "每次音量微調步進 (%)"
-description = "點擊 + / - 按鈕時增減的音量百分比（建議 5% 或 10%）"
+label = "每次調整音量（%）"
+description = "按一下 + 或 − 時增減的音量（建議 5% 或 10%）"
 type = "number"
 default = "5"
 min = 2
@@ -32,15 +32,15 @@ step = 1
 
 [[config]]
 key = "switch_windows_default"
-label = "切換裝置時同步設為系統預設輸出"
-description = "點擊卡片上的輸出裝置膠囊切換時，自動同步切換 Windows 預設播放裝置"
+label = "切換輸出裝置時一併設為 Windows 預設"
+description = "在卡片上點選輸出裝置時，也把它設為 Windows 的預設播放裝置"
 type = "bool"
 default = "true"
 
 [[config]]
 key = "display_style"
-label = "控制中心風格"
-description = "經典音量與裝置切換、多通道混音器或系統快捷控制台"
+label = "顯示風格"
+description = "控制中心、混音器或快捷電源列"
 type = "choice"
 default = "control_center"
 
@@ -60,16 +60,16 @@ label = "快捷電源列"
 id = "refresh_devices"
 label = "重新掃描音訊輸出裝置"
 button_label = "重新掃描"
-description = "即時更新目前連線的喇叭、耳機、HDMI 螢幕與藍牙音訊端點清單"
+description = "重新找出目前連接的喇叭、耳機、螢幕與藍牙音訊裝置"
 
 [[actions]]
 id = "open_taskmgr"
 label = "開啟工作管理員"
 button_label = "開啟"
-description = "立即啟動 Windows 工作管理員"
+description = "開啟 Windows 工作管理員"
 
 [[actions]]
 id = "lock_pc"
-label = "立即鎖定電腦"
+label = "鎖定電腦"
 button_label = "鎖定"
-description = "鎖定目前 Windows 工作階段"
+description = "鎖定電腦，回到登入畫面"

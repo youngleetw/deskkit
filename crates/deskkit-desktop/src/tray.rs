@@ -4,9 +4,10 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
 
 use deskkit_common::ThemeMode;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -115,8 +116,13 @@ struct TrayState {
     theme: ThemeMode,
     theme_auto: bool,
     custom_icon: HICON,
+    /// 系統匣圖示目前是否已註冊（`TaskbarCreated` 重新註冊時更新）
+    icon_added: Cell<bool>,
     queue: RefCell<VecDeque<TrayCommand>>,
 }
+
+/// 系統匣圖示註冊失敗後，兩次補註冊之間的最短間隔。
+const ICON_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 /// 系統匣圖示與全域快捷鍵控制器（RAII 自動清理）。
 #[allow(clippy::struct_excessive_bools)]
@@ -126,8 +132,9 @@ pub struct SystemTrayHost {
     custom_icon: HICON,
     hotkey_registered: bool,
     peek_hotkey_registered: bool,
-    tray_added: bool,
     wts_registered: bool,
+    /// 上一次補註冊系統匣圖示的時間
+    last_icon_attempt: Option<Instant>,
 }
 
 impl SystemTrayHost {
@@ -160,6 +167,7 @@ impl SystemTrayHost {
                 theme: initial_theme,
                 theme_auto: false,
                 custom_icon,
+                icon_added: Cell::new(false),
                 queue: RefCell::new(VecDeque::new()),
             });
             let state_ptr = Box::into_raw(state);
@@ -191,7 +199,9 @@ impl SystemTrayHost {
                 }
             };
 
-            let tray_added = add_tray_icon(hwnd, custom_icon);
+            (*state_ptr)
+                .icon_added
+                .set(add_tray_icon(hwnd, custom_icon));
             let mods = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0);
             let hotkey_registered =
                 RegisterHotKey(Some(hwnd), HOTKEY_TOGGLE_HIDE_ID, mods, VK_H).is_ok();
@@ -206,8 +216,8 @@ impl SystemTrayHost {
                 custom_icon,
                 hotkey_registered,
                 peek_hotkey_registered,
-                tray_added,
                 wts_registered,
+                last_icon_attempt: Some(Instant::now()),
             })
         }
     }
@@ -254,8 +264,33 @@ impl SystemTrayHost {
 
     /// 是否成功註冊系統匣圖示。
     #[must_use]
-    pub const fn is_tray_active(&self) -> bool {
-        self.tray_added
+    pub fn is_tray_active(&self) -> bool {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
+        unsafe { !self.state_ptr.is_null() && (*self.state_ptr).icon_added.get() }
+    }
+
+    /// 系統匣圖示尚未註冊（例如開機時 Explorer 還沒準備好）時補註冊；
+    /// 每 [`ICON_RETRY_INTERVAL`] 最多嘗試一次。回傳圖示目前是否已註冊。
+    pub fn ensure_icon(&mut self) -> bool {
+        if self.is_tray_active() {
+            return true;
+        }
+        if self
+            .last_icon_attempt
+            .is_some_and(|at| at.elapsed() < ICON_RETRY_INTERVAL)
+        {
+            return false;
+        }
+        self.last_icon_attempt = Some(Instant::now());
+        // SAFETY: `self.hwnd` 與 `self.state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
+        unsafe {
+            if self.hwnd.0.is_null() || self.state_ptr.is_null() {
+                return false;
+            }
+            let added = add_tray_icon(self.hwnd, self.custom_icon);
+            (*self.state_ptr).icon_added.set(added);
+            added
+        }
     }
 
     /// 是否成功註冊 `Ctrl+Alt+H` 全域快捷鍵。
@@ -278,7 +313,7 @@ impl Drop for SystemTrayHost {
             if self.peek_hotkey_registered && !self.hwnd.0.is_null() {
                 let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_TOGGLE_PEEK_ID);
             }
-            if self.tray_added && !self.hwnd.0.is_null() {
+            if self.is_tray_active() && !self.hwnd.0.is_null() {
                 let nid = build_tray_nid(self.hwnd, self.custom_icon);
                 let _ = Shell_NotifyIconW(NIM_DELETE, &raw const nid);
             }
@@ -297,21 +332,8 @@ impl Drop for SystemTrayHost {
     }
 }
 
-/// 距離圓角矩形邊界的有符號距離場 (SDF)，用於產生超清晰抗鋸齒 Apple Squircle 系統匣專屬圖示。
-fn sdf_rounded_box(px: f32, py: f32, cx: f32, cy: f32, half_w: f32, half_h: f32, r: f32) -> f32 {
-    let qx = (px - cx).abs() - (half_w - r);
-    let qy = (py - cy).abs() - (half_h - r);
-    let out_dist = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
-    let in_dist = qx.max(qy).min(0.0);
-    out_dist + in_dist - r
-}
-
-/// 程式化繪製 Apple 極簡美學 32×32 ARGB DeskKit 專屬系統匣圖示（藍紫漸層圓角方塊＋三格極簡桌面小工具幾何）。
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
+/// 建立 32×32 ARGB DeskKit 系統匣圖示（藍紫漸層圓角方塊＋三格小工具幾何，見 `app_icon`）。
+#[allow(clippy::cast_sign_loss)]
 unsafe fn create_deskkit_apple_hicon() -> Option<HICON> {
     const DIM: i32 = 32;
     let bmi = BITMAPINFO {
@@ -346,51 +368,9 @@ unsafe fn create_deskkit_apple_hicon() -> Option<HICON> {
         }
         let pixels =
             std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), (DIM * DIM * 4) as usize);
-
-        for y in 0..DIM {
-            for x in 0..DIM {
-                let fx = (x as f32) + 0.5;
-                let fy = (y as f32) + 0.5;
-                // 主體 Squircle (30x30 置中, r=8.0)
-                let d_bg = sdf_rounded_box(fx, fy, 16.0, 16.0, 14.8, 14.8, 7.6);
-                let bg_cov = (0.5 - d_bg).clamp(0.0, 1.0);
-                if bg_cov <= 0.001 {
-                    continue;
-                }
-
-                // Apple 蔚藍 -> 靛紫平滑斜向漸層
-                let t = ((fx + fy) / 64.0).clamp(0.0, 1.0);
-                let mut r = 0.04 * (1.0 - t) + 0.37 * t;
-                let mut g = 0.52 * (1.0 - t) + 0.36 * t;
-                let mut b = 1.00 * (1.0 - t) + 0.92 * t;
-
-                // 頂部微鏡面光澤
-                let top_glow = (1.0 - (fy / 16.0)).clamp(0.0, 1.0) * 0.14;
-                r = (r + top_glow).min(1.0);
-                g = (g + top_glow).min(1.0);
-                b = (b + top_glow).min(1.0);
-
-                // 左側 2x2 圓角小工具方塊 + 右側兩條堆疊小工具膠囊（極簡 Apple Bento 幾何）
-                let dist_left = sdf_rounded_box(fx, fy, 11.2, 16.0, 4.3, 7.6, 2.2);
-                let dist_upper = sdf_rounded_box(fx, fy, 21.2, 11.8, 4.1, 3.3, 1.8);
-                let dist_lower = sdf_rounded_box(fx, fy, 21.2, 20.2, 4.1, 3.3, 1.8);
-
-                let cov_left = (0.5 - dist_left).clamp(0.0, 1.0) * 0.95;
-                let cov_upper = (0.5 - dist_upper).clamp(0.0, 1.0) * 0.78;
-                let cov_lower = (0.5 - dist_lower).clamp(0.0, 1.0) * 0.92;
-                let tile_alpha = cov_left.max(cov_upper).max(cov_lower);
-
-                r = r * (1.0 - tile_alpha) + tile_alpha;
-                g = g * (1.0 - tile_alpha) + tile_alpha;
-                b = b * (1.0 - tile_alpha) + tile_alpha;
-
-                let idx = ((y * DIM + x) * 4) as usize;
-                pixels[idx] = (b * 255.0).round() as u8;
-                pixels[idx + 1] = (g * 255.0).round() as u8;
-                pixels[idx + 2] = (r * 255.0).round() as u8;
-                pixels[idx + 3] = (bg_cov * 255.0).round() as u8;
-            }
-        }
+        // 與內嵌於主程式的 deskkit.ico 共用同一份幾何（見 `app_icon`）
+        let art = crate::app_icon::render_app_icon_bgra(DIM as u32);
+        pixels.copy_from_slice(&art);
 
         let mask_bmp = CreateBitmap(DIM, DIM, 1, 1, None);
         let icon_info = ICONINFO {
@@ -722,7 +702,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 return LRESULT(0);
             }
             if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
-                let _ = add_tray_icon(hwnd, state.custom_icon);
+                state.icon_added.set(add_tray_icon(hwnd, state.custom_icon));
                 state
                     .queue
                     .borrow_mut()

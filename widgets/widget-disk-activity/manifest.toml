@@ -21,8 +21,8 @@ preferred_interval_ms = 1000
 
 [[config]]
 key = "high_activity_threshold"
-label = "高活動警示門檻 (%)"
-description = "磁碟活動時間達此比例時轉為警示色"
+label = "高活動提醒（%）"
+description = "磁碟活動時間達到這個比例時改用提醒色"
 type = "number"
 default = "80"
 min = 50

@@ -40,8 +40,8 @@ label = "30 分鐘走勢"
 
 [[config]]
 key = "high_threshold"
-label = "高用量警示門檻 (%)"
-description = "使用率達此比例時轉為警示色"
+label = "高用量提醒（%）"
+description = "使用率達到這個比例時改用提醒色"
 type = "number"
 default = "85"
 min = 50

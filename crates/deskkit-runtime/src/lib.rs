@@ -10,6 +10,7 @@ pub mod widget_log;
 #[cfg(feature = "jit")]
 mod sandbox_limit_tests;
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use deskkit_common::UiNode;
@@ -18,13 +19,14 @@ use thiserror::Error;
 #[cfg(feature = "jit")]
 pub use component_host::ComponentPrecompiler;
 pub use component_host::{
-    ComponentFrameContext, HOST_TZ_CONFIG_KEY, HostActionRequest, QueuedHostAction,
+    ComponentFrameContext, HOST_TZ_CONFIG_KEY, HostActionRequest, MAX_CLIPBOARD_WRITES_PER_GESTURE,
+    MAX_EXTERNAL_LINKS_PER_GESTURE, MAX_HOST_ACTION_BYTES, QueuedHostAction,
     SandboxedComponentWidget, WasmComponentHost, set_host_utc_offset_minutes,
 };
 pub use isolation::{
     DEFAULT_HTTP_WINDOW_SECS, DEFAULT_MAX_HTTP_BYTES_PER_WINDOW,
     DEFAULT_MAX_HTTP_REQUESTS_PER_WINDOW, DEFAULT_MAX_ISOLATED_DIR_BYTES, HttpTrafficQuota,
-    WidgetStorageIsolation, default_widget_data_root, is_blocked_ssrf_host,
+    KV_MIN_FLUSH_INTERVAL, WidgetStorageIsolation, default_widget_data_root, is_blocked_ssrf_host,
     sanitize_widget_dir_name,
 };
 pub use widget_log::{WIDGET_LOG_PREFIX, WIDGET_LOG_TARGET};
@@ -103,14 +105,41 @@ pub enum CircuitState {
     HalfOpen,
 }
 
+/// 熔斷器計算故障次數的時間視窗：視窗內累計達上限即開路（成功的呼叫不會把計數歸零）。
+pub const CIRCUIT_FAULT_WINDOW: Duration = Duration::from_secs(60);
+/// 反覆開路時冷卻時間的上限（每次重新開路冷卻時間加倍）。
+pub const CIRCUIT_MAX_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+/// 陷阱後重建實例的退避上限。
+pub const REBUILD_MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// 這麼久沒有任何故障後，冷卻加倍的次數歸零。
+const CIRCUIT_STABLE_RESET: Duration = Duration::from_secs(10 * 60);
+
 /// 單一小工具故障熔斷器（支援冷卻後半開重試與使用者手動重新啟用）。
+///
+/// - **時間視窗計數**：[`CIRCUIT_FAULT_WINDOW`] 內的故障達 `max_faults` 次即開路；其他回呼成功
+///   不會把計數歸零（避免「只在某個回呼陷阱」的小工具無限循環重建）。
+/// - **冷卻加倍**：開路後冷卻期滿轉為半開；半開只放行**一次**探測呼叫，探測失敗立即重新開路，
+///   冷卻時間加倍（上限 [`CIRCUIT_MAX_COOLDOWN`]），探測成功才關閉並清除故障紀錄。
+/// - **重建退避**：見 [`WidgetCircuitBreaker::rebuild_backoff_at`]。
+///
+/// 所有依時間判斷的方法都有 `_at(now)` 版本，讓呼叫端（與測試）注入時間。
 #[derive(Debug, Clone)]
 pub struct WidgetCircuitBreaker {
     widget_id: String,
-    consecutive_faults: u8,
     max_faults: u8,
-    cooldown: Duration,
+    window: Duration,
+    base_cooldown: Duration,
+    /// 視窗內的故障時間
+    fault_times: VecDeque<Instant>,
+    /// 開路時間（`None` = 關閉）
     opened_at: Option<Instant>,
+    /// 這一次開路的冷卻時間
+    current_cooldown: Duration,
+    /// 自上次穩定以來的開路次數（決定冷卻加倍）
+    open_count: u32,
+    /// 半開的探測呼叫已放行、尚未回報結果
+    probe_pending: bool,
+    last_fault_at: Option<Instant>,
     last_error: Option<String>,
 }
 
@@ -126,51 +155,152 @@ impl WidgetCircuitBreaker {
     pub fn with_cooldown(widget_id: impl Into<String>, max_faults: u8, cooldown: Duration) -> Self {
         Self {
             widget_id: widget_id.into(),
-            consecutive_faults: 0,
             max_faults: max_faults.max(1),
-            cooldown,
+            window: CIRCUIT_FAULT_WINDOW,
+            base_cooldown: cooldown,
+            fault_times: VecDeque::new(),
             opened_at: None,
+            current_cooldown: cooldown,
+            open_count: 0,
+            probe_pending: false,
+            last_fault_at: None,
             last_error: None,
+        }
+    }
+
+    /// 指定時間點的熔斷狀態（冷卻期滿為 [`CircuitState::HalfOpen`]）。
+    #[must_use]
+    pub fn state_at(&self, now: Instant) -> CircuitState {
+        match self.opened_at {
+            None => CircuitState::Closed,
+            Some(at) if now.saturating_duration_since(at) >= self.current_cooldown => {
+                CircuitState::HalfOpen
+            }
+            Some(_) => CircuitState::Open,
         }
     }
 
     /// 查詢目前熔斷狀態（若冷卻期已過自動轉為 [`CircuitState::HalfOpen`]）。
     #[must_use]
     pub fn state(&self) -> CircuitState {
-        if self.consecutive_faults < self.max_faults {
-            return CircuitState::Closed;
-        }
-        match self.opened_at {
-            Some(at) if at.elapsed() >= self.cooldown => CircuitState::HalfOpen,
-            _ => CircuitState::Open,
-        }
+        self.state_at(Instant::now())
     }
 
-    /// 判斷本次是否允許執行（`Closed` 與冷卻期滿之 `HalfOpen` 允許執行）。
+    /// 判斷本次是否允許執行（`Closed`，或冷卻期滿且尚未放行探測的 `HalfOpen`）。
     #[must_use]
     pub fn allow_execution(&self) -> bool {
-        !matches!(self.state(), CircuitState::Open)
-    }
-
-    /// 記錄一次成功執行，重置連續錯誤計數並關閉熔斷器。
-    pub fn record_success(&mut self) {
-        self.consecutive_faults = 0;
-        self.opened_at = None;
-        self.last_error = None;
-    }
-
-    /// 記錄一次異常，若達上限則開啟熔斷並重新起算冷卻時間。
-    pub fn record_fault(&mut self, reason: impl Into<String>) {
-        self.consecutive_faults = self.consecutive_faults.saturating_add(1);
-        self.last_error = Some(reason.into());
-        if self.consecutive_faults >= self.max_faults {
-            self.opened_at = Some(Instant::now());
+        match self.state() {
+            CircuitState::Closed => true,
+            CircuitState::HalfOpen => !self.probe_pending,
+            CircuitState::Open => false,
         }
     }
 
-    /// 使用者手動重新啟用（強制清除熔斷狀態）。
+    /// 開始一次呼叫：允許時回傳當下狀態；半開時這次呼叫就是唯一的探測，在回報結果
+    /// （[`Self::record_success_at`] / [`Self::record_fault_at`]）前其他呼叫一律拒絕。
+    pub fn begin_call_at(&mut self, now: Instant) -> Option<CircuitState> {
+        match self.state_at(now) {
+            CircuitState::Closed => Some(CircuitState::Closed),
+            CircuitState::HalfOpen if !self.probe_pending => {
+                self.probe_pending = true;
+                Some(CircuitState::HalfOpen)
+            }
+            CircuitState::HalfOpen | CircuitState::Open => None,
+        }
+    }
+
+    fn prune(&mut self, now: Instant) {
+        while let Some(&at) = self.fault_times.front() {
+            if now.saturating_duration_since(at) >= self.window {
+                self.fault_times.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// 目前視窗內的故障次數。
+    #[must_use]
+    pub fn faults_in_window_at(&self, now: Instant) -> usize {
+        self.fault_times
+            .iter()
+            .filter(|at| now.saturating_duration_since(**at) < self.window)
+            .count()
+    }
+
+    /// 記錄一次成功執行。只有半開探測成功才關閉熔斷器並清除故障紀錄；
+    /// 一般成功不改變視窗內的故障計數。
+    pub fn record_success_at(&mut self, now: Instant) {
+        self.probe_pending = false;
+        if self.opened_at.is_some() {
+            self.opened_at = None;
+            self.fault_times.clear();
+            self.last_error = None;
+        }
+        if self
+            .last_fault_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= CIRCUIT_STABLE_RESET)
+        {
+            self.open_count = 0;
+        }
+    }
+
+    /// [`Self::record_success_at`] 的現在時間版本。
+    pub fn record_success(&mut self) {
+        self.record_success_at(Instant::now());
+    }
+
+    fn open_at(&mut self, now: Instant) {
+        self.open_count = self.open_count.saturating_add(1);
+        let factor = 1u32 << self.open_count.saturating_sub(1).min(16);
+        self.current_cooldown = self
+            .base_cooldown
+            .saturating_mul(factor)
+            .min(CIRCUIT_MAX_COOLDOWN.max(self.base_cooldown));
+        self.opened_at = Some(now);
+    }
+
+    /// 記錄一次異常：半開探測失敗立即重新開路（冷卻加倍）；關閉時視窗內累計達上限即開路。
+    pub fn record_fault_at(&mut self, reason: impl Into<String>, now: Instant) {
+        self.probe_pending = false;
+        self.last_error = Some(reason.into());
+        self.last_fault_at = Some(now);
+        if self.opened_at.is_some() {
+            self.open_at(now);
+            return;
+        }
+        self.prune(now);
+        self.fault_times.push_back(now);
+        if self.fault_times.len() >= usize::from(self.max_faults) {
+            self.open_at(now);
+        }
+    }
+
+    /// [`Self::record_fault_at`] 的現在時間版本。
+    pub fn record_fault(&mut self, reason: impl Into<String>) {
+        self.record_fault_at(reason, Instant::now());
+    }
+
+    /// 陷阱後要等多久才重建實例：視窗內第一次故障立即重建；之後每多一次加倍
+    /// （2 秒、4 秒…，上限 [`REBUILD_MAX_BACKOFF`]）。半開探測不受此限（冷卻期已等過）。
+    #[must_use]
+    pub fn rebuild_backoff_at(&self, now: Instant) -> Duration {
+        let faults = self.faults_in_window_at(now);
+        if faults <= 1 {
+            return Duration::ZERO;
+        }
+        let exp = u32::try_from(faults - 1).unwrap_or(u32::MAX).min(16);
+        Duration::from_secs(1u64 << exp).min(REBUILD_MAX_BACKOFF)
+    }
+
+    /// 使用者手動重新啟用（強制清除熔斷狀態、故障紀錄與冷卻加倍）。
     pub fn reset(&mut self) {
-        self.record_success();
+        self.fault_times.clear();
+        self.opened_at = None;
+        self.open_count = 0;
+        self.probe_pending = false;
+        self.current_cooldown = self.base_cooldown;
+        self.last_error = None;
     }
 
     /// 是否處於開啟隔離狀態（尚未達冷卻重試期）。
@@ -179,19 +309,36 @@ impl WidgetCircuitBreaker {
         matches!(self.state(), CircuitState::Open)
     }
 
-    /// 產出隔離錯誤卡片 UI，替代崩潰小工具顯示於桌面。
+    /// 開路中時距離可以探測還有多久。
+    #[must_use]
+    pub fn cooldown_remaining_at(&self, now: Instant) -> Option<Duration> {
+        let at = self.opened_at?;
+        Some(
+            self.current_cooldown
+                .saturating_sub(now.saturating_duration_since(at)),
+        )
+    }
+
+    /// 最近一次故障的技術原因（英文，供日誌與診斷）。
+    #[must_use]
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    /// 產出隔離錯誤卡片 UI，替代崩潰小工具顯示於桌面（技術原因只寫入日誌，不顯示給使用者）。
     #[must_use]
     pub fn fallback_error_card(&self) -> UiNode {
-        let reason = self
-            .last_error
-            .as_deref()
-            .unwrap_or("unknown sandbox error");
+        tracing::debug!(
+            widget_id = %self.widget_id,
+            reason = self.last_error.as_deref().unwrap_or("unknown"),
+            "顯示熔斷隔離卡片"
+        );
         UiNode::VStack {
             gap: 6.0,
             padding: 14.0,
             children: vec![
-                UiNode::text(format!("小工具已安全隔離：{}", self.widget_id), 13.0, false),
-                UiNode::caption(reason, 11.0, false),
+                UiNode::text("這個小工具多次發生錯誤，已暫停執行", 13.0, false),
+                UiNode::caption("稍後會自動再試一次，你也可以現在重新啟用。", 11.0, false),
                 UiNode::Button {
                     action_id: "retry_widget".to_string(),
                     label: "重新啟用".to_string(),
@@ -209,6 +356,93 @@ pub struct ExecutionMetrics {
     pub elapsed_us: u64,
     /// 本次消耗之 WASM Fuel 步數
     pub fuel_consumed: u64,
+}
+
+#[cfg(test)]
+mod breaker_tests {
+    use super::*;
+
+    #[test]
+    fn faults_count_within_a_time_window_and_success_does_not_reset() {
+        let t0 = Instant::now();
+        let mut breaker =
+            WidgetCircuitBreaker::with_cooldown("com.example.a", 3, Duration::from_secs(30));
+        // 故障與成功交錯（只在某個回呼陷阱）：成功不歸零，60 秒內第三次故障即開路
+        breaker.record_fault_at("trap", t0);
+        breaker.record_success_at(t0 + Duration::from_secs(1));
+        breaker.record_fault_at("trap", t0 + Duration::from_secs(2));
+        breaker.record_success_at(t0 + Duration::from_secs(3));
+        assert_eq!(
+            breaker.state_at(t0 + Duration::from_secs(3)),
+            CircuitState::Closed
+        );
+        breaker.record_fault_at("trap", t0 + Duration::from_secs(4));
+        assert_eq!(
+            breaker.state_at(t0 + Duration::from_secs(4)),
+            CircuitState::Open
+        );
+
+        // 間隔超過視窗的故障不累計
+        let mut sparse =
+            WidgetCircuitBreaker::with_cooldown("com.example.b", 3, Duration::from_secs(30));
+        for i in 0..10u64 {
+            sparse.record_fault_at("rare", t0 + Duration::from_secs(i * 61));
+        }
+        assert_eq!(
+            sparse.state_at(t0 + Duration::from_secs(10 * 61)),
+            CircuitState::Closed
+        );
+    }
+
+    #[test]
+    fn half_open_lets_exactly_one_probe_through_and_failure_doubles_cooldown() {
+        let t0 = Instant::now();
+        let mut breaker =
+            WidgetCircuitBreaker::with_cooldown("com.example.c", 1, Duration::from_secs(30));
+        breaker.record_fault_at("trap", t0);
+        assert_eq!(breaker.begin_call_at(t0 + Duration::from_secs(29)), None);
+        let t1 = t0 + Duration::from_secs(30);
+        assert_eq!(breaker.begin_call_at(t1), Some(CircuitState::HalfOpen));
+        // 探測尚未回報：第二個呼叫被拒
+        assert_eq!(breaker.begin_call_at(t1), None);
+        breaker.record_fault_at("probe failed", t1);
+        // 冷卻加倍為 60 秒
+        assert_eq!(
+            breaker.state_at(t1 + Duration::from_secs(59)),
+            CircuitState::Open
+        );
+        let t2 = t1 + Duration::from_secs(60);
+        assert_eq!(breaker.begin_call_at(t2), Some(CircuitState::HalfOpen));
+        breaker.record_success_at(t2);
+        assert_eq!(breaker.state_at(t2), CircuitState::Closed);
+        assert_eq!(breaker.faults_in_window_at(t2), 0);
+        assert_eq!(breaker.begin_call_at(t2), Some(CircuitState::Closed));
+    }
+
+    #[test]
+    fn rebuild_backoff_grows_with_faults_in_window() {
+        let t0 = Instant::now();
+        let mut breaker =
+            WidgetCircuitBreaker::with_cooldown("com.example.d", 10, Duration::from_secs(30));
+        assert_eq!(breaker.rebuild_backoff_at(t0), Duration::ZERO);
+        breaker.record_fault_at("x", t0);
+        assert_eq!(breaker.rebuild_backoff_at(t0), Duration::ZERO);
+        breaker.record_fault_at("x", t0);
+        assert_eq!(breaker.rebuild_backoff_at(t0), Duration::from_secs(2));
+        breaker.record_fault_at("x", t0);
+        assert_eq!(breaker.rebuild_backoff_at(t0), Duration::from_secs(4));
+        for _ in 0..6 {
+            breaker.record_fault_at("x", t0);
+        }
+        assert_eq!(breaker.rebuild_backoff_at(t0), REBUILD_MAX_BACKOFF);
+        // 視窗過後退避歸零
+        assert_eq!(
+            breaker.rebuild_backoff_at(t0 + CIRCUIT_FAULT_WINDOW),
+            Duration::ZERO
+        );
+        breaker.reset();
+        assert_eq!(breaker.faults_in_window_at(t0), 0);
+    }
 }
 
 #[cfg(test)]

@@ -284,7 +284,7 @@ fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
 | 函式 | 需要的權限 | 說明 |
 | :--- | :--- | :--- |
 | `host_request_wakeup(at_ms)` | — | 預約下一次 `on_wakeup` 的時間（UNIX 毫秒）。只對下一次有效；宿主最多延後 60 秒，設定或時區變更時會立即喚醒 |
-| `host_kv_get(key)` / `host_kv_set(key, value)` | — | 每個小工具各自隔離的鍵值儲存，總量上限 64 KiB，重開機後仍在 |
+| `host_kv_get(key)` / `host_kv_set(key, value)` | — | 每個小工具各自隔離的鍵值儲存，總量上限 64 KiB，重開機後仍在。`host_kv_set` 只更新記憶體並標記有變更，宿主在回呼結束時寫檔（兩次寫檔至少間隔 2 秒；暫停、重建、移除與結束前一律寫入），所以一次回呼內呼叫很多次也只寫一次檔 |
 | `host_open_uri("https://…")` | `open_uri = true` | 請宿主開啟外部連結（只接受 `https://`；只在使用者點擊時執行） |
 | `host_open_uri("deskkit-action://…")` | `host_actions` 內對應的類別 | 請宿主代為執行系統動作（見下表） |
 | `host_clipboard_write_text(text)` | `clipboard_write = true` | 寫入剪貼簿（只在使用者點擊時執行） |
@@ -296,6 +296,10 @@ fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
 裡送出的這類請求會被宿主丟棄並寫入日誌（函式本身仍回傳 `Ok(())`）。標示「背景」的同步動作任何時候都能送出，但
 同一個小工具同一個動作在背景每 30 秒最多執行一次（`audio/refresh-devices`、`notes/save` 為 2 秒），期間的請求
 合併成最新一筆延後送出；使用者點擊時送出的不受此限。分類定義在 `deskkit_common::host_actions::host_action_gate`。
+
+**一次點擊的額度**：同一次 `on_action` 裡，每個小工具最多開啟 1 個外部連結、寫入 1 次剪貼簿（會寫剪貼簿的宿主動作，
+例如 `devices/copy-report`，也算在剪貼簿額度內）；多出的請求被丟棄並寫入日誌。每次回呼最多排隊 8 個宿主動作。
+宿主動作 URI 與剪貼簿內容最長 16 KiB（`deskkit_runtime::MAX_HOST_ACTION_BYTES`），超過的請求會回傳錯誤並寫入日誌。
 
 **日誌限制**（WIT 匯入 `log-info` / `log-warn`；SDK 目前沒有包裝函式）：每筆最多保留 512 個字元；換行、定位與其他控制字元會被轉成 `\n`、`\u{..}` 等可見文字，整筆一定是一行；
 每個小工具每分鐘最多 60 筆，超過的只計數，下一分鐘開頭記一行「已抑制 N 筆」。這些行帶有 `deskkit::widget_log`
@@ -406,6 +410,8 @@ step = 1
 id = "reset"                          # 按下後呼叫 on_action("reset")
 label = "重設計數"                    # 這一列的標題
 button_label = "重設"                 # 按鈕上的動詞（選填，最多 6 字；省略時顯示「執行」）
+mirrors_setting = ""                  # 選填：這個動作只是在卡片上快速切換某個 [[config]]（填它的 key）時，
+                                      # 管理中心的動作區不顯示它（設定頁已經有同一個選項）；卡片上的按鈕照常運作
 description = ""
 primary = false                       # true 時以強調色呈現
 prompt_text = false                   # true 時先跳出文字輸入框，內容經 on_action_with_payload 傳入
@@ -415,13 +421,14 @@ prompt_title = ""
 `wgt verify manifest.toml` 會檢查語法、ID 格式、版本號、尺寸、頻道名稱、宿主動作權限、設定項目，
 以及 `min_host_version` / `wit_version` 與目前 DeskKit 是否相容。`name`、`author`、`description` 會顯示在管理中心的
 安裝同意面板與 `wgt install` 的權限說明，因此除了長度上限，也不得含換行、控制字元或改變文字方向的 Unicode 字元（例如 U+202E）；
-`[[actions]].button_label` 同樣受此限制。
+`[[actions]].button_label` 同樣受此限制。`[[actions]].mirrors_setting` 必須是同一份 Manifest 已宣告的 `[[config]]` 鍵，
+否則 `wgt verify` 失敗。
 
 介面版本相容規則：主版號相同；`0.x` 期間次版號也必須相同；且小工具的版本不能比主程式的介面版本新。
 `min_host_version` 只比較 `主.次.修`（忽略 `-beta` 等預先發行標記）。
 
 安裝第三方套件時，管理中心會在視窗內的同意面板列出名稱、版本、作者（標示「作者為自行填寫、未經驗證」）、來源資料夾，
-以及每項權限的白話說明（原始識別字以次要文字顯示）；升級時顯示「取代 vA → vB」並標出新增的權限。預設按鈕是「取消」（Esc 也是取消），
+以及每項權限的白話說明（原始識別字以次要文字顯示）；升級時顯示「取代 vA → vB」並標出新增的權限。按鈕為左「取消」、右「安裝」，預設按鈕是「取消」（Enter 與 Esc 都是取消），
 要按「安裝」才會開始。`wgt install` 在終端機輸出同一份內容。
 
 `com.deskkit.` 是官方小工具保留的 ID 前綴：使用者安裝目錄（`%LOCALAPPDATA%\DeskKit\packages`）內的套件若使用這個前綴，
@@ -444,8 +451,10 @@ prompt_title = ""
 | 鍵值儲存 | 64 KiB | `host_kv_set` 回傳錯誤 |
 | 專屬資料夾 | 4 MiB | 寫入失敗 |
 
-連續失敗 3 次，宿主會停用該小工具並顯示錯誤卡片（可手動重試；30 秒後也會自動再試一次）。
-呼叫被中止或發生陷阱後，宿主會在下一次呼叫前把小工具重建成新的沙盒實例，並以目前的設定重新呼叫 `on_init`：
+60 秒內失敗 3 次（中間有成功的呼叫也照算），宿主會暫停該小工具、顯示錯誤卡片，管理中心也會標示「已暫停」
+（可手動重試）。30 秒後宿主只放行一次試探呼叫：成功就恢復，再失敗則暫停時間加倍，最長 10 分鐘。
+呼叫被中止或發生陷阱後，宿主會在下一次呼叫前把小工具重建成新的沙盒實例（連續故障時重建也會退避，最長 30 秒），
+並以目前的設定重新呼叫 `on_init`：
 記憶體中的狀態會遺失，需要保留的資料請放在 `host_kv_set` 或專屬資料夾。
 一個小工具出錯不會影響其他小工具或宿主。
 

@@ -14,7 +14,8 @@ try {
         $packageArgs = @()
         if (Test-Path $devPackages) { $packageArgs = @("--packages-dir", $devPackages) }
         Write-Host "[DeskKit] 以 Debug 模式啟動 $releaseExe ..." -ForegroundColor Cyan
-        & $releaseExe --debug --pause-on-exit @packageArgs @args
+        # release 版是 Windows（GUI）子系統：接上管線 PowerShell 才會等它結束、顯示日誌並取得結束代碼
+        & $releaseExe --debug @packageArgs @args | Out-Host
         exit $LASTEXITCODE
     }
 

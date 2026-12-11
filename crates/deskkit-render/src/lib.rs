@@ -27,10 +27,11 @@ pub use layout::{
     PrimitiveKind, TextMeasurer, audit_primitives, compute_layout, compute_layout_flat,
 };
 pub use manager_center::{
-    AutostartView, MANAGER_WINDOW_CLASS_NAME, ManagerActionTrigger, ManagerCenterInput,
-    ManagerCenterResult, ManagerConsentView, ManagerHostCallbacks, ManagerHostEvent,
-    ManagerTaskStatus, ManagerWidgetEntry, ManagerWidgetUpdate, UNDO_REMOVAL_WINDOW,
-    render_manager_preview_png, show_manager_center,
+    AutostartView, HighContrastPalette, MANAGER_WINDOW_CLASS_NAME, ManagerActionTrigger,
+    ManagerCenterInput, ManagerCenterResult, ManagerConsentView, ManagerHostCallbacks,
+    ManagerHostEvent, ManagerPreviewOverlay, ManagerTaskStatus, ManagerWidgetEntry,
+    ManagerWidgetUpdate, UNDO_REMOVAL_WINDOW, render_manager_preview_png,
+    render_manager_preview_png_with, show_manager_center,
 };
 pub use painter::{OffscreenRenderer, PaintResourceCache, WidgetSurface};
 pub use theme::ThemePalette;

@@ -55,6 +55,15 @@ try {
             Where-Object { (Test-Path (Join-Path $_.FullName "manifest.toml")) -and (Test-Path (Join-Path $_.FullName "widget.cwasm")) })
     if ($packageDirs.Count -eq 0) { throw "target\packages 內沒有任何小工具套件" }
 
+    # 發行的主程式必須是 Windows（GUI）子系統，並內嵌圖示、版本資訊與應用程式資訊清單（見 crates\deskkit-app\build.rs）
+    $appExe = Join-Path $release "deskkit-app.exe"
+    $appBytes = [IO.File]::ReadAllBytes($appExe)
+    $appSubsystem = [BitConverter]::ToUInt16($appBytes, [BitConverter]::ToInt32($appBytes, 0x3C) + 24 + 68)
+    if ($appSubsystem -ne 2) { throw "deskkit-app.exe 的 PE Subsystem 是 $appSubsystem（應為 2 = Windows GUI）" }
+    if ((Get-Item $appExe).VersionInfo.FileDescription -ne "DeskKit") { throw "deskkit-app.exe 沒有內嵌版本資訊（rc.exe 是否可用？）" }
+
+    # deskkit-app.exe 是 Windows（GUI）子系統：PowerShell 只有在輸出被管線接走時才會等它結束並設定
+    # $LASTEXITCODE，因此這裡一定要接 | Out-Null（或 | Out-Host），不能直接呼叫。
     Invoke-Step "[3/5] 自檢：主程式載入全部套件（--dry-run）..." {
         & (Join-Path $release "deskkit-app.exe") --dry-run --packages-dir $packages | Out-Null
     }
