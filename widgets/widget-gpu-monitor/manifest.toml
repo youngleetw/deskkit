@@ -3,6 +3,7 @@ id = "com.deskkit.gpu-monitor"
 name = "顯示卡監測"
 version = "0.1.0"
 min_host_version = "0.1.0"
+wit_version = "0.2.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4"]
 default_size = "medium_4x2"
 description = "顯示卡負載與顯示記憶體用量"
@@ -20,8 +21,8 @@ preferred_interval_ms = 2000
 
 [[config]]
 key = "high_load_threshold"
-label = "高負載警示門檻 (%)"
-description = "顯示卡負載或專用記憶體用量達此比例時轉為警示色"
+label = "高負載提醒（%）"
+description = "顯示卡負載或顯示記憶體用量達到這個比例時改用提醒色"
 type = "number"
 default = "85"
 min = 50
@@ -31,7 +32,7 @@ step = 5
 [[config]]
 key = "show_temperature"
 label = "顯示溫度（驅動有回報時）"
-description = "顯示卡驅動未回報溫度時不顯示任何數值"
+description = "顯示卡驅動程式沒有提供溫度時不會顯示"
 type = "bool"
 default = "true"
 

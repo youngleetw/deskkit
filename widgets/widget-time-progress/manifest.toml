@@ -3,6 +3,7 @@ id = "com.deskkit.time-progress"
 name = "時間進度"
 version = "0.1.0"
 min_host_version = "0.1.0"
+wit_version = "0.2.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4"]
 default_size = "small_2x2"
 description = "今天、本週、本月、今年各自過了多少，還剩多少"
@@ -59,7 +60,7 @@ label = "今年"
 
 [[config]]
 key = "start_monday"
-label = "週一為一週開始"
-description = "關閉時以週日為一週的開始"
+label = "一週從週一開始"
+description = "關閉時一週從週日開始"
 type = "bool"
 default = "true"

@@ -3,6 +3,7 @@ id = "com.deskkit.device-battery"
 name = "單一設備電量"
 version = "0.1.0"
 min_host_version = "0.1.0"
+wit_version = "0.2.0"
 sizes = ["small_2x2", "medium_4x2"]
 default_size = "small_2x2"
 description = "專注追蹤一部裝置的電量"
@@ -20,14 +21,14 @@ preferred_interval_ms = 10000
 
 [[config]]
 key = "target_mode"
-label = "追蹤目標裝置"
-description = "選擇此單格卡片固定顯示哪一部設備（或自動鎖定最低電量裝置）"
+label = "顯示哪部裝置"
+description = "選擇固定顯示的裝置，或自動顯示電量最低的裝置"
 type = "choice"
 default = "auto_lowest"
 
 [[config.options]]
 value = "auto_lowest"
-label = "自動追蹤最低電量"
+label = "電量最低的裝置"
 
 [[config.options]]
 value = "host"
@@ -47,15 +48,15 @@ label = "無線裝置 #3"
 
 [[config]]
 key = "device_keyword"
-label = "裝置名稱關鍵字鎖定（選填）"
-description = "輸入如 AirPods、MX Master 等關鍵字即優先鎖定該裝置（留空依上方規則）"
+label = "依名稱指定裝置（選填）"
+description = "輸入裝置名稱中的關鍵字（例如 AirPods、MX Master）就會優先顯示那部裝置；留空時依上方的選擇"
 type = "text"
 default = ""
 
 [[config]]
 key = "low_battery_warn"
-label = "低電量紅色警示門檻 (%)"
-description = "未充電低於此百分比時圓環自動轉紅警示"
+label = "低電量提醒（%）"
+description = "沒在充電且電量低於這個數值時，圓環會變成紅色"
 type = "number"
 default = "15"
 min = 5
@@ -64,8 +65,8 @@ step = 5
 
 [[config]]
 key = "display_style"
-label = "顯示樣式"
-description = "圓環主視覺或橫式詳情條（於 4×2 尺寸展現完整狀態與協定）"
+label = "顯示風格"
+description = "圓環或橫式詳情（4×2 尺寸會顯示完整狀態與連線方式）"
 type = "choice"
 default = "ring"
 

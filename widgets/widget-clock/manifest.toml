@@ -3,6 +3,7 @@ id = "com.deskkit.clock"
 name = "時鐘與農曆"
 version = "0.1.0"
 min_host_version = "0.1.0"
+wit_version = "0.2.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "small_2x2"
 description = "數位時鐘、世界時鐘與農曆"
@@ -22,7 +23,7 @@ local_time = true
 [[config]]
 key = "use_24h"
 label = "24 小時制"
-description = "關閉時自動切換為 12 小時 AM/PM 顯示"
+description = "關閉時以 12 小時制顯示上午、下午"
 type = "bool"
 default = "true"
 
@@ -36,20 +37,20 @@ default = "false"
 [[config]]
 key = "show_lunar"
 label = "顯示農曆與干支紀年"
-description = "於公曆日期下方顯示傳統農曆日期與生肖"
+description = "在日期下方顯示農曆日期與生肖"
 type = "bool"
 default = "true"
 
 [[config]]
 key = "display_style"
 label = "顯示風格"
-description = "經典時鐘、世界多城市、極簡巨字或農曆干支典雅版"
+description = "經典、世界時鐘、極簡大字或農曆"
 type = "choice"
 default = "classic"
 
 [[config.options]]
 value = "classic"
-label = "經典預設"
+label = "經典"
 
 [[config.options]]
 value = "world_clock"
@@ -57,18 +58,22 @@ label = "世界時鐘"
 
 [[config.options]]
 value = "minimal_giant"
-label = "極簡巨字"
+label = "極簡大字"
 
 [[config.options]]
 value = "editorial_lunar"
-label = "農曆典藏"
+label = "農曆"
 
 [[actions]]
 id = "cycle_style"
-label = "切換時鐘風格"
-description = "在經典、世界時鐘、極簡巨字與農曆典藏風格間輪替"
+mirrors_setting = "display_style"
+label = "切換顯示風格"
+button_label = "切換"
+description = "在經典、世界時鐘、極簡大字與農曆之間輪替"
 
 [[actions]]
 id = "toggle_24h"
-label = "切換 24H / 12H"
-description = "即時切換 24 小時制與 AM/PM 顯示"
+mirrors_setting = "use_24h"
+label = "切換 24 / 12 小時制"
+button_label = "切換"
+description = "在 24 小時制與 12 小時制之間切換"

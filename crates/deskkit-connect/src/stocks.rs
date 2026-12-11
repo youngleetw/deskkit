@@ -620,6 +620,9 @@ pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<Liv
     let Some(raw) = action_path.strip_prefix(ACTION_PREFIX) else {
         return false;
     };
+    if !ctx.permits(deskkit_common::host_actions::PERM_STOCKS_SYNC) {
+        return true;
+    }
     let targets = parse_symbols(raw);
     if !admit(ctx.widget_id, &targets) {
         return true;
@@ -810,15 +813,37 @@ mod tests {
 
         // 非本模組路徑不受理（也不會發出任何請求）
         let config = BTreeMap::new();
+        let granted = vec![deskkit_common::host_actions::PERM_STOCKS_SYNC.to_string()];
         let ctx = ActionContext {
             widget_id: "test.widget.throttle",
             config: &config,
+            connection_config: &config,
             data_dir: std::path::Path::new("."),
+            host_actions: &granted,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         assert!(!handle("weather/sync?台北", &ctx, &tx));
         assert!(!handle("stocks/other", &ctx, &tx));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn rejects_sync_from_widget_without_stocks_permission() {
+        let config = BTreeMap::new();
+        let ctx = ActionContext {
+            widget_id: "test.widget.no-permission",
+            config: &config,
+            connection_config: &config,
+            data_dir: std::path::Path::new("."),
+            host_actions: &[],
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        // 受理（不交給其他模組）但不連線、不回寫
+        assert!(handle("stocks/sync?2330", &ctx, &tx));
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(200))
+                .is_err()
+        );
     }
 
     /// 實際連線抓取 2330 與 AAPL（`cargo test -p deskkit-connect -- --ignored --nocapture`）。

@@ -2,8 +2,8 @@
 
 > 專案路線：**路線 A（Rust + Direct2D/`IDCompositionSurface` + 自模糊桌布 + WASM Component Model AOT `.cwasm` 雙軌 SDK）**  
 > 目標平台：**Windows 11 22H2+**（已放棄 Windows 10）  
-> 最後更新：2026-12-11（官方套件現為 21 個；小工具插件化、管理中心改版、文件與發佈流程、後續計畫見文末三則 2026-12-11 更新）。前次 2026-12-09（修復管理中心顯示期間桌面小工具自動歸位與落點預覽失效之阻塞迴圈 Bug；新增官方「天氣預報 (`BW-07`)」與「媒體正在播放 (`BW-06`, Win11 SMTC)」兩款 WASM AOT 套件，共計 13 個官方套件；全面擴充舊有 10 款小工具的 `2×2`/`4×2`/`4×4`/`6×4` 尺寸與多元顯示風格／圖表組合；並完成 13 套件全量實機效能壓測與 150% DPI 視覺驗收）  
-> 總體狀態：**Stage 0.0 完成；Phase 0 完成 95%（`Win+D` 實機通過，待實機確認框選桌面圖標）；Phase 1 進度約 93%（核心架構、非阻塞管理中心、拖移落點預覽、懸停微互動、UIA 無障礙、系統事件自癒、沙盒隔離與 13 個獨立 WASM AOT 套件皆已實機基準通過）；Phase 2 提前推進至 68%（`IFolderView` 合法圖標避讓、Sonoma 前景自動淡化、`Ctrl+Alt+P` 快速偷看、EDID 拓撲、省電降頻、以及 `BW-06` SMTC 媒體與 `BW-07` 天氣預報均已落地）**
+> 最後更新：2026-12-12（`0.2.0`：安全與可靠性強化、管理中心鍵盤與無障礙、小工具庫，見文末 2026-12-12 更新；尚未完成項目的詳細計畫見 [`FUTURE_PLAN.md`](./FUTURE_PLAN.md)）。前次 2026-12-11（官方套件現為 21 個；小工具插件化、管理中心改版、文件與發佈流程、後續計畫見文末三則 2026-12-11 更新）。前次 2026-12-09（修復管理中心顯示期間桌面小工具自動歸位與落點預覽失效之阻塞迴圈 Bug；新增官方「天氣預報 (`BW-07`)」與「媒體正在播放 (`BW-06`, Win11 SMTC)」兩款 WASM AOT 套件，共計 13 個官方套件；全面擴充舊有 10 款小工具的 `2×2`/`4×2`/`4×4`/`6×4` 尺寸與多元顯示風格／圖表組合；並完成 13 套件全量實機效能壓測與 150% DPI 視覺驗收）  
+> 總體狀態：**Stage 0.0 完成；Phase 0 完成 95%（`Win+D` 實機通過，待實機確認框選桌面圖標）；Phase 1 進度約 93%（核心架構、非阻塞管理中心、拖移落點預覽、懸停微互動、UIA 無障礙、系統事件自癒、沙盒隔離與官方獨立 WASM AOT 套件皆已實機基準通過；官方套件目前共 21 個）；Phase 2 提前推進至 68%（`IFolderView` 合法圖標避讓、Sonoma 前景自動淡化、`Ctrl+Alt+P` 快速偷看、EDID 拓撲、省電降頻、以及 `BW-06` SMTC 媒體與 `BW-07` 天氣預報均已落地）**
 
 ---
 
@@ -13,7 +13,7 @@
 | :--- | :--- | :---: | :---: | :---: |
 | **Stage 0.0：專案治理與環境** | Workspace、守則 v2、架構藍圖、本機 Rust/MSVC 工具鏈、GitHub Actions CI 與 `cargo-deny` | 1 天 | 完成 | 100% |
 | **Phase 0：高風險技術驗證 PoC** | 修正基礎缺陷 → 實機視窗與點擊透傳 → 毛玻璃定案 → 執行緒/遙測實測 → 真 WASM Component AOT 閉環 → 效能基線 | 2–3 週 | 進行中（`Win+D` 已實機驗證通過，待確認框選圖標） | **95%** |
-| **Phase 1：MVP 核心引擎版** | MSIX/Sparse 身分、佈局持久化（EDID+DIP+Schema 遷移）、系統匣與 macOS 毛玻璃管理中心、自由拖移磁吸、11 個獨立 WASM 套件、UIA 無障礙、權限確認、沙盒隔離與健康診斷 | 5–7 週 | 進行中（核心架構與自癒機制已完成；待補 MSIX 套件身分與 Smart Stack 互動） | **90%** |
+| **Phase 1：MVP 核心引擎版** | MSIX/Sparse 身分、佈局持久化（EDID+DIP+Schema 遷移）、系統匣與 macOS 毛玻璃管理中心、自由拖移磁吸、21 個官方獨立 WASM 套件、UIA 無障礙、權限確認、沙盒隔離與健康診斷 | 5–7 週 | 進行中（核心架構與自癒機制已完成；待補 MSIX 套件身分與 Smart Stack 互動） | **90%** |
 | **Phase 2：成熟產品打磨 v1.0** | `IFolderView` 合法圖標避讓、UIA 螢幕閱讀器驗證、Sonoma 淡出/單色化、P1 媒體/天氣小工具、數位簽章、增量更新 | 5–6 週 | 進行中（`IFolderView` 合法避讓、EDID 拓撲、省電自適應、Apple HIG 視覺/動畫、`BW-04b` 無線電量、`BW-06` SMTC 媒體與 `BW-07` 天氣預報已提前落地） | **68%** |
 | **Phase 3：開放 SDK 生態 v1.5–v2.0** | `wgt dev` 多尺寸預覽與快照測試、多語言 WASM 範本、`VectorCanvas`、套件市集與權限確認、選配硬體溫度服務 | 持續演進 | 未開始 | 0% |
 
@@ -21,13 +21,13 @@
 
 ## Stage 0.0：專案治理與環境建置（已完成）
 
-- [x] `S0-01` 建立 `D:\Github\deskkit` Rust Cargo Workspace 與多 crate 邊界
+- [x] `S0-01` 建立 Rust Cargo Workspace（儲存庫根目錄，不綁定任何本機路徑）與多 crate 邊界
 - [x] `S0-02` 撰寫並依審核報告升級開發技術守則 v2.0（[ENGINEERING_STANDARDS.md](./ENGINEERING_STANDARDS.md)）與基礎架構藍圖（[ARCHITECTURE.md](./ARCHITECTURE.md)）
 - [x] `S0-03` 撰寫並升級通用開發準則 v2.0（[GENERAL_GUIDELINES.md](./GENERAL_GUIDELINES.md) 與 `AGENTS.md`）
 - [x] `S0-04` 建立並依審核報告修訂開發內容確認表（[SCOPE_CHECKLIST.md](./SCOPE_CHECKLIST.md)）
 - [x] `S0-05` 建立並依審核報告修訂基礎小工具確認表（[BASE_WIDGETS_CHECKLIST.md](./BASE_WIDGETS_CHECKLIST.md)）
 - [x] `S0-06` 建立 GitHub 私人儲存庫並完成本機 Rust `1.100.1` + MSVC + `check-all.ps1` 四關零警告驗證
-- [x] `S0-07` 建立 GitHub Actions（`windows-latest`）CI 工作流（`.github/workflows/ci.yml`，含 `check-all.ps1`、11 個官方套件 `wasm32-wasip2` AOT 建置、`--dry-run` 冒煙測試、`cargo-deny` 與 `dependabot.yml`）
+- [x] `S0-07` 建立 GitHub Actions（`windows-latest`）CI 工作流（`.github/workflows/ci.yml`，含 `check-all.ps1`、全部官方套件（目前 21 個）`wasm32-wasip2` AOT 建置、`--dry-run` 冒煙測試、`cargo-deny` 與 `dependabot.yml`）
 
 ---
 
@@ -183,7 +183,8 @@ flowchart LR
 ### 獨立審查提出的改進項目（2026-12-11）
 
 由一位未參與開發的獨立審查者唯讀檢視文件與程式碼後提出（未建置、未執行）。
-標記：［證］= 審查者讀程式碼或文件確認；［推］= 推論，尚待確認。工作量 S / M / L。全部尚未開始，故不打勾。
+標記：［證］= 審查者讀程式碼或文件確認；［推］= 推論，尚待確認。工作量 S / M / L。
+部分項目已有程式，各項後方以「狀態：」註明（依據為程式碼與 `git log`）；打勾須等實測通過，故仍全部不打勾。
 
 #### 短期（下一個版本，`0.2.0`）
 
@@ -191,23 +192,37 @@ flowchart LR
 
 - [ ] `R-01` **`.cwasm` 等於原生碼，載入前沒有任何驗證**［證］（M）：`component_host.rs` 對套件內的 `widget.cwasm` 直接 `Component::deserialize`，
   而文件教使用者互傳套件資料夾；偽造的 `.cwasm` 可繞過整個沙盒。改為套件發佈 `widget.wasm`，安裝時在本機預編譯並記錄雜湊，載入前比對。
+  狀態：已實作並實測：`--dry-run` 實際載入受信任與未受信任的 `.cwasm`（`f35a8b0` 提交說明），偽造 `.cwasm` 在反序列化前被拒有單元測試。
+  仍缺：管理中心安裝流程的實機操作（見 `R-12`）、發行者簽章（`R-30`）。
 - [ ] `R-02` **`open_uri` 權限等於宿主私有動作通道**［證］（M）：`deskkit-action://` 分派不檢查小工具身分，任何宣告 `open_uri` 的小工具都能鎖定工作站、
   控制媒體、切換音訊裝置，並可經 `devices/copy-report` 在沒有 `clipboard_write` 的情況下寫剪貼簿。每個宿主動作改為對應獨立的 Manifest 權限並列在同意視窗。
+  狀態：已實作、未實機驗證（`f35a8b0`：`[permissions].host_actions` 逐項權限，沙盒與宿主分派兩處檢查；`open_uri` 只剩外部連結，
+  並可用 `open_uri_domains` 限制目的地、以正式 URL 解析器比對）。仍缺：實際點擊各宿主動作與外部連結的實機測試。
 - [ ] `R-03` **行事曆動作未綁定小工具身分**［推］（S）：`deskkit-connect` 的 `calendar::handle` 不檢查 `widget_id`；先確認權杖是否依小工具隔離，再補身分檢查。
+  狀態：已實作、未實機驗證（`f35a8b0`：權杖與快取依小工具 ID 隔離，行事曆動作需 `calendar.sync` / `calendar.accounts`）。仍缺：以真實帳號連結與同步的測試。
 - [ ] `R-04` **實作真正的 `http-fetch`，官方連網小工具改走沙盒**［證］（L）：目前天氣、股市、行事曆、AI 用量由宿主原生程式碼連網後把結果塞進設定鍵，
   同意視窗看不到連網行為、第三方做不出連網小工具，也不符合「官方與第三方同一條管線」的底線。需非同步、網域白名單、配額。
 - [ ] `R-05` **SSRF 檢查改為解析 IP 後判斷**［證］（S）：目前只做字串比對，未擋私有網段、IPv6 私有位址、轉址與 DNS rebinding。須在 `R-04` 上線前完成。
+  狀態：部分完成、未實機驗證（未提交：`deskkit_common::net_guard` 供宿主原生連線共用——url crate 解析、只允許 https、解析 DNS 後拒絕
+  本機／私有／link-local／CGNAT／多播／ULA／對映位址，WinHTTP 自動轉址關閉、逐次檢查最多 3 次；使用者安裝套件的連線設定不採用 Manifest 預設值）。
+  仍缺：未釘選檢查過的 IP（WinHTTP 會重新解析，DNS rebinding 僅靠 TLS 憑證驗證緩解）；沙盒 `http-fetch`（`R-04`）仍停用，
+  `is_blocked_ssrf_host` 未改用 `net_guard`；以真實 ICS 網址的實機同步未測。
 - [ ] `R-06` **`min_host_version` 只解析、不比對**［證］（S）：載入與安裝時比對宿主版本；Manifest 另加 WIT 介面版本欄位。
+  狀態：已實作、未實機驗證（`f35a8b0`：安裝、探索與載入時比對 `min_host_version` 與 `widget.wit_version`，有單元測試）。仍缺：以實際的新版套件裝到舊版宿主的操作測試。
 
 可靠性與日常使用：
 
 - [ ] `R-07` **主程式單一實例保護**［證］（S）：重複啟動會出現兩套視窗並同時寫 `layout.json`。
 - [ ] `R-08` **登入時自動啟動的開關**［證］（S）：`SC-24` 列為 P0 但程式內沒有；目前只有安裝腳本的 `-Autostart`。在管理中心加開關。
+  狀態：已實作、未實機驗證（`c05da99`：管理中心開關寫 HKCU `Run`；`c978bde` 起讀取 Windows「啟動」設定，被停用時開關顯示關閉並提供設定頁按鈕）。
+  仍缺：實際點擊開關、登出再登入確認會自動啟動。
 - [ ] `R-09` **正常模式的輪替日誌與「匯出診斷包」**［證］（S）：現在只有 `--debug` 才寫檔，且只追加不輪替。
+  狀態：已實作、未實機驗證（`c05da99`：1 MiB × 5 輪替日誌、背景寫入、匯出診斷資料夾並遮蔽個資）。仍缺：長時間執行後的輪替與匯出結果的實機檢查。
 - [ ] `R-10` **補齊 `// SAFETY:` 註解並以 Clippy 強制**［證，啟發式估計約 80 處］（M）：集中在 `manager_center.rs`、`painter.rs`、`icons_actions.rs`、
   `manager_dialog.rs`；CI 加 `clippy::undocumented_unsafe_blocks`。
 - [ ] `R-11` **文件與程式不一致的數字**［證］（S）：`SandboxLimits` 註解寫 epoch 每 tick 5 ms／共 50 ms，實際為 100 ms × 10 = 1 秒；
   本檔檔頭的套件數與 `S0-01` 的路徑過期；`GENERAL_GUIDELINES` 承諾的 `wasm-tools validate`、`cargo-machete` 不在 CI。
+  狀態：已實作、未實機驗證（`c05da99`：修正文件與註解中的數字與路徑）。仍缺：未確認 `wasm-tools validate`、`cargo-machete` 是否已加入 CI。
 - [ ] `R-12` **管理中心安裝／移除／還原流程實機測試**［證：本檔自述未驗證］（S）：列為發版前必過的實機測試清單。
 - [ ] `R-13` **重建效能基線**［證：本檔 2026-12-10 自述］（M）：冷啟動與 Private Bytes 最新量測超出 SLA 且沒有對照組；
   讓 `--benchmark` 走真實主迴圈、結果輸出 JSON、CI 做趨勢比對。
@@ -217,17 +232,25 @@ flowchart LR
 
 - [ ] `R-15` **拆解超大檔案與函式**［證］（L）：`deskkit-app/src/main.rs` 與 `manager_center.rs` 各約 4000 行，`run_live_desktop_host` 約 900 行。
 - [ ] `R-16` **補測試**［證］（L）：宿主動作分派與權限、熔斷後恢復、`DeviceLost` 重建、佈局檔損毀復原、管理中心互動目前都沒有測試。
+  狀態：已實作、未實機驗證（部分）：已有宿主動作分派與權限、熔斷器（短／長視窗、半開探測）、小工具 KV 損毀由備份還原、
+  管理中心點擊判定（按下／放開）與縮放改變版面的單元測試。仍缺：`DeviceLost` 重建、`layout.json` 損毀復原、管理中心實際滑鼠操作的自動化測試。
+  補充（未提交）：新增小工具 ID 別名（結尾點）、`on_render` 輸出上限、太慢的成功呼叫記故障（300 ms 繪製三次後熔斷）、
+  設定檔截斷由 `.bak` 還原、版面備份輪替去抖動、鎖定畫面在管理中心開啟期間立即暫停等測試；均為單元測試，未做實機驗證。
 - [ ] `R-17` **移除舊的 core-wasm 執行期**［證］（S）：`WasmSandboxRuntime` / `call_i32_hook` 已無使用者。
+  狀態：已實作、未實機驗證（`c05da99` 移除；燃料與記憶體上限測試於 `fa79574` 以元件宿主重新補上）。
 - [ ] `R-18` **小工具清單改為掃描 `widgets/*`**［證］（S）：目前寫死在 `Cargo.toml`、`check-all.ps1`、`build-widgets-aot.ps1` 三處。
 - [ ] `R-19` **SDK 型別化設定與資料 API**［證］（M）：設定以字串傳入、各小工具自行解析；`id()` 與 Manifest 重複。提供型別化設定、derive 或 schema 產生器、測試輔助工具。
 - [ ] `R-20` **`wgt dev` / `wgt test` / 單檔套件格式**［證］（L）：監看檔案的多尺寸深淺色預覽、離屏 PNG 快照測試、`.dkwidget` 單檔；`--audit-layout` 搬到 `wgt`。（對應 `P3-01`）
 - [ ] `R-21` **發佈 `deskkit-sdk` 到 crates.io 並鎖定工具鏈版本**［證］（M）：目前開發者須複製整份原始碼；`rust-toolchain.toml` 為浮動的 `stable`。
 - [ ] `R-22` **多語系**［證］（L）：`locale()` 寫死、`i18n_get` 原樣回傳鍵值，宿主與 Manifest 字串全為繁中。字串資源表、Manifest 多語欄位、跟隨系統語系。（對應 `P2-05`）
 - [ ] `R-23` **無障礙**［證］（L）：UIA 只有一個 Pane 名稱，按鈕未暴露；管理中心鍵盤只處理 Esc 與 Enter。實作 Fragment 樹、Invoke pattern、Tab 焦點環，並以 Narrator / NVDA 實測。
+  - 進度（2026-12-12）：**已實作並實測：** 以 PowerShell `System.Windows.Automation` 從另一個行程走訪管理中心 UIA 樹（Window → 關閉、側邊欄 Tab 23 個 TabItem、內容 Pane；名稱、ControlType、IsEnabled、IsOffscreen、Pattern 正確），`TogglePattern.Toggle()` 使「鎖定小工具位置」Off→On→Off、`SelectionItemPattern.Select()` 切到「套件與診斷」且內容 Pane 名稱與子節點隨之更新、`FromPoint`／`FocusedElement`／RuntimeId 正常；桌面卡片列出子 Button 並可 `Invoke()`（前景視窗未被搶走）；焦點環預覽圖（深色、淺色、高對比黑）目視確認。鍵盤焦點模型與 UIA 樹建構有單元測試。**仍缺：** 實機鍵盤操作（Tab／方向鍵／Space）只有單元測試、未在真實視窗按鍵實測；Narrator、NVDA、Accessibility Insights 未實測；`Ctrl+Alt+W` 未實機按過；卡片之間沒有鍵盤導覽（刻意取捨：卡片不搶焦點）。
 - [ ] `R-24` **單次呼叫牆鐘上限降到文件宣稱的等級**［證上限；卡頓為推論］（M）：WASM 在 UI 執行緒同步執行，上限實為 1 秒；epoch 執行緒在鎖定與睡眠時暫停。
 - [ ] `R-25` **行事曆內建公用 OAuth 用戶端（PKCE），機密改走 DPAPI**［證 Manifest；明文存放為推論］（M）：目前要使用者自備 `client_id` / `client_secret`。
 - [ ] `R-26` **AI 用量的風險告知、一鍵清除與失效偵測**［證設計；風險為推論］（M）：依賴網頁工作階段，網站改版即失效，尚未以真實帳號驗證。
 - [ ] `R-27` **使用者功能缺口**［證］（各 M）：Smart Stack 互動、虛擬桌面釘選、App 啟動器（`BW-10`）、佈局匯出／匯入與情境模式、設定搜尋、小工具庫預覽圖、同一小工具多實例［推］。
+  - 小工具庫預覽圖：已實作並實測：debug 建置、暫存 `LOCALAPPDATA` 與信任紀錄副本下，以另一個 PowerShell 行程透過 `System.Windows.Automation` 走訪小工具庫（151 個節點、0 個無名稱；75 個預覽 Button、21 個 Group、1 個 Edit），Invoke 一個未加入的預覽後 0.7 秒內出現新的小工具視窗、該預覽變為「已在桌面」；開啟到第一個畫格 50–105 ms、到 75 張預覽全部完成約 4.3–4.5 秒、記憶體增加約 64 MB（debug）。正式版建置的時間與記憶體、Narrator／NVDA 實際朗讀未實測。
+  - 設定搜尋（小工具庫搜尋欄，依名稱／說明／套件 ID 篩選）：已實作、未實機驗證（注音、倉頡輸入法與 `Ctrl+F`／直接打字／`Esc` 只有單元測試與預覽圖，未在實機操作）。
 - [ ] `R-28` **實機驗證矩陣**［證：`BASE_WIDGETS_CHECKLIST.md`］（M）：`BW-18`～`BW-25`、實體顯示卡、多螢幕熱插拔、高 DPI、非遠端桌面顯示、框選桌面圖示（`P0-01`），逐項安排環境。
 
 #### 長期
@@ -256,9 +279,33 @@ flowchart LR
   - `uninstall.ps1`：安裝目錄、捷徑、登錄項目皆移除。
   - 過程中修正：在安裝目錄內執行 `install.ps1` 會把自己當成來源而失敗（且已先刪掉 `packages`）；現在這種情況改為下載最新版。
   - 固定指令集基準後，`deskkit-runtime` 單元測試（7 個）通過，重新預編譯的 21 個套件由無 JIT 主程式載入通過。
+- **已實測（GitHub，2026-12-11）**：
+  - PR #1 的 CI 首次在 GitHub Actions 執行並通過（`check-all.ps1`、全部套件 AOT、無 JIT `--dry-run`、`cargo-deny`）。過程中修正兩個從未在 CI 上跑過才出現的問題：`cargo-deny` action 只能在 Linux 執行；工作區內部路徑相依被判為萬用字元版本（全部 crate 標為 `publish = false` 並開啟 `allow-wildcard-paths`）。
+  - 推送 `v0.1.0` 標籤後 `release.yml` 全部步驟成功，Release 含 zip、`.sha256`、`install.ps1`、`uninstall.ps1`。
+  - 以 `install.ps1`（帶 `GITHUB_TOKEN`）從該 Release 查詢版本、下載、SHA-256 校驗、安裝到暫存目錄；**在 GitHub runner 上預編譯的 21 個 `.cwasm` 於本機載入通過**（`--dry-run`），之後移除乾淨。
 - **未驗證**：
-  - `release.yml` 沒有在 GitHub Actions 上跑過（尚未推送任何標籤）。
-  - 從 GitHub Releases 下載的路徑（`irm … | iex`、版本查詢、SHA-256 校驗失敗時中止）：目前沒有任何 Release 可下載。
+  - 匿名下載與 `irm … | iex` 一行安裝：儲存庫為私人，匿名存取被拒，無法測試。SHA-256 不符時中止的分支也未實際觸發過。
   - `-Autostart`、安裝後實際啟動（未加 `-NoLaunch`）、預設安裝位置 `%LOCALAPPDATA%\Programs\DeskKit`、「設定 → 應用程式」內的移除按鈕。
   - 在另一台電腦（尤其是較舊的 CPU）載入本機打包的 `.cwasm`；沒有乾淨的 Windows 11 環境可測。
   - 儲存庫目前為私人，外部使用者無法下載（見 `docs/RELEASING.md`）。
+
+---
+
+## 2026-12-12 更新：`0.2.0`（安全與可靠性強化、管理中心鍵盤與無障礙、小工具庫）
+
+本次開發採「開發 → 驗收 → 獨立評審」循環，共九批變更、四輪獨立評審（總分 5.3 → 6.1 → 6.0 → 6.1，滿分 10 = 與 Apple 同級）。各 `R-xx` 項目的狀態已在上文逐項加註；**本次沒有任何項目因此打勾**，理由是多數變更只有單元測試與離屏預覽，沒有實機驗收。尚未完成的項目、做法與排程集中寫在 [`FUTURE_PLAN.md`](./FUTURE_PLAN.md)。
+
+- **已實作並在本機以自動化測試驗證**（逐 crate 執行 `cargo test`；`--dry-run` 載入 21 個套件並通過信任驗證；`--audit-layout` 205 個版面跑版 0、偏緊 0、截斷 0）：
+  - `.cwasm` 信任驗證（雜湊綁定 Manifest）、逐項宿主動作權限與使用者手勢限制、外部連結網域白名單、安裝同意面板。
+  - 小工具 ID 逐段驗證（擋尾點別名與 Windows 裝置名）、繪製輸出上限、慢呼叫計入熔斷、宿主連線的位址檢查與轉址逐跳檢查、使用者安裝套件的連線設定不採用 Manifest 預設值。
+  - 版面與設定檔的同步原子寫入、設定檔備份與截斷回復、版面備份輪替去抖動、KV 備份與損毀回復。
+  - 單一實例、開機自動啟動、輪替日誌、診斷匯出、正常結束（`--quit`、登出與關機訊息）、雙視窗熔斷器。
+  - 管理中心：首次啟動歡迎卡、右鍵選單、可復原的移除、自動深淺色、高對比、鍵盤巡覽、UI Automation、小工具庫與即時縮圖、搜尋、設定預覽。
+- **由獨立審查者以除錯版實機量測**（隔離的資料夾、單一 2560×1392 螢幕、3 個預設小工具；**不可對照 SLA**）：冷啟動 450–573 ms；Private Bytes 基線 29.9 MiB、管理中心開啟 89.2 MiB、關閉 45 秒後 37.9 MiB；閒置 60 秒 CPU 203 ms；`--quit` 約 1.1 秒正常結束；管理中心 UIA 樹 153 個節點可操作。
+- **未驗證**：
+  - 正式版建置下的冷啟動、記憶體與閒置 CPU（`R-13` 未完成）。
+  - 真實鍵盤操作、輸入法、Narrator／NVDA 朗讀、右鍵選單與系統匣選單的實機互動、即時主題切換。
+  - 真實的登出與關機、管理中心開啟時鎖定螢幕或休眠、Explorer 重啟、GPU 裝置遺失、多螢幕與 DPI 切換。
+  - 從管理中心安裝、移除、復原第三方套件的圖形流程；`uninstall.ps1` 完整執行；從 `0.1.0` 升級。
+  - `scripts\check-all.ps1` 在開發機（8 GB 記憶體）無法跑完，本次以逐 crate 指令代替。
+- **已知未完成**（詳見 `FUTURE_PLAN.md` 第 3 節）：模態迴圈中登出時的同步存檔、高對比進度條與螢幕閱讀器細節、小工具庫縮圖尺寸與對齊、「解除安裝」用詞統一。

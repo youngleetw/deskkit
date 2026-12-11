@@ -16,3 +16,8 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+
+# 預編譯 .cwasm 信任紀錄的 SHA-256（只在原生宿主目標使用，不進入小工具 WASM）
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sha2.workspace = true
+url.workspace = true

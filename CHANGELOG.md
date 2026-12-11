@@ -6,6 +6,270 @@
 
 ## [未發佈]
 
+## [0.2.0] - 2026-12-12
+
+安全、可靠性與管理中心體驗的大幅更新：預編譯檔信任驗證、逐項宿主動作權限、鍵盤與螢幕閱讀器支援、小工具庫。
+這一版仍未做到的項目與後續計畫見 [docs/FUTURE_PLAN.md](./docs/FUTURE_PLAN.md)。
+
+### 安全
+
+- 小工具 ID 改為逐段檢查：以 `.` 分段、至少兩段、最長 128 字元，每段只能是小寫英數與 `-`、`_` 且首尾為英數，
+  任何一段都不能是 Windows 保留裝置名稱（`con`、`nul`、`com1`…）。Windows 會去掉路徑結尾的點，
+  以前 `a.b.` 會落在 `a.b` 的資料夾而覆蓋另一個套件（已以測試確認）。安裝時目的資料夾若屬於另一個 ID 的套件也會拒絕。
+- `on_render` 輸出設上限：512 個節點、文字合計 64 KiB、單一字串 4 KiB、走勢圖 1024 點；
+  超過時整次輸出作廢並記一次故障（不截斷）。每次呼叫往宿主傳的資料以 wasmtime hostcall fuel 限制在 1 MiB。
+  `host_request_wakeup` 夾在 100 ms–60 秒之後。
+- 成功但太慢的呼叫也記一次故障：`on_render`、`on_telemetry`、`on_wakeup` 等常態呼叫超過 50 ms，
+  `on_init`、`on_config_changed`、`on_action` 超過 500 ms。常態呼叫的牆鐘上限由約 1 秒縮短為 2 跳（約 100–200 ms）。
+- 行事曆同步不再使用 Manifest 預設值連線：使用者自行安裝的套件，只有使用者在管理中心輸入過的設定
+  （設定檔記錄 `user_set`）才會交給連線工作。同意面板的 `calendar.sync` 說明改為「會連線到你設定的行事曆網址…」。
+- 所有對外連線（ICS、股價、天氣、行事曆 OAuth）共用位址檢查：只允許 https、不允許帳密與自訂連接埠，
+  送出前解析網域並拒絕本機、私有網段、link-local（含 `169.254.169.254`）、CGNAT、多播、IPv6 ULA 與 IPv4 對映位址；
+  關閉 WinHTTP 自動轉址，改為逐次檢查後最多跟隨 3 次。殘餘風險：檢查與實際連線各自解析 DNS（未釘選 IP），
+  見 `deskkit_common::net_guard` 文件。
+
+### 可靠性
+
+- `layout.json` 與 `configs\<id>.toml` 改為「寫入暫存檔 → `sync_all` → 原子取代」。設定檔另存 `.bak`，
+  主檔損毀或被截斷（以結尾標記判斷）時由備份還原，損毀檔另存為 `.corrupt-<秒>`。
+  版面備份輪替加上去抖動：內容相同不寫入、距上次輪替不滿 60 秒只更新主檔。
+- 儲存失敗會寫入警告日誌，並在管理中心顯示一次提示。
+- 管理中心開啟期間，鎖定畫面、睡眠／喚醒、電源與裝置變動照常立即處理（與主迴圈共用同一段程式）。
+- 收到結束或登出時會先關閉開著的選單（`EndMenu`），讓主迴圈盡快寫入資料。
+
+- 主程式只載入可信來源的 `widget.cwasm`：在這台電腦由 `widget.wasm` 編譯出來的（雜湊記在
+  `%LOCALAPPDATA%\DeskKit\trusted-packages.sha256`），或隨主程式發行、列在 `deskkit-app.exe` 同目錄
+  `bundled-packages.sha256` 的官方小工具。其他 `.cwasm` 在反序列化之前就會被拒絕，管理中心會標示「未經本機編譯」。
+- 安裝套件（管理中心或 `wgt install`）改為從 `widget.wasm` 在本機重新編譯，來源資料夾裡的 `.cwasm` 一律不使用。
+- `deskkit-action://` 宿主動作改為逐類授權：Manifest 新增 `[permissions] host_actions = [...]`
+  （`media.control`、`audio.control`、`power.lock`、`system.task_manager`、`devices.copy_report`、`notes.storage`、
+  `weather.sync`、`stocks.sync`、`calendar.sync`、`calendar.accounts`、`ai.usage`）。`open_uri` 只代表開啟外部連結。
+  沙盒與主程式分派時都會以呼叫者的 Manifest 檢查，未授權的請求會被拒絕並記錄。
+- 安裝同意視窗以白話列出每一類宿主動作與外部連結權限，並提醒作者名稱與 `com.deskkit.` 識別碼未經驗證。
+- 行事曆的登入憑證改為每個小工具各自保存；其他小工具無法使用或刪除官方行事曆的帳號。
+- `com.deskkit.` 改為官方保留的 ID 前綴：管理中心與 `wgt install` 拒絕安裝使用這個前綴的套件，`wgt new` 拒絕建立；
+  使用者套件目錄內已有的這類套件在探索與載入時都會被略過（`wgt list` 會列出原因）。內建與開發建置（`target\packages`）不受影響。
+- 管理中心在顯示同意視窗前記下 `manifest.toml` 與 `widget.wasm` 的 SHA-256，安裝時再比對；同意後檔案被換掉就中止安裝。
+  `wgt install` / `upgrade` 新增 `--expect-manifest-sha256`、`--expect-wasm-sha256`。
+- 信任紀錄改為同時綁定 `widget.cwasm` 與 `manifest.toml` 的 SHA-256（每行三欄）。安裝後改動 Manifest（例如偷加權限）
+  會讓該套件以「未經本機編譯」拒絕載入，需重新安裝並再次同意；`bundled-packages.sha256` 同樣改為三欄。
+- 有副作用的宿主動作只接受使用者點擊小工具（`on-action`）當次送出的請求：鎖定電腦、開啟工作管理員、寫入剪貼簿、
+  開啟外部連結、連結／中斷行事曆帳號、登入／登出 AI 網站、控制媒體與音量、新增便條。`on-wakeup`、`on-telemetry`
+  等背景回呼送出的這類請求會被丟棄並記錄。天氣、股價、行事曆、AI 用量的同步仍可在背景送出，但同一小工具同一動作
+  至少間隔 30 秒，期間的請求合併成最新一筆延後送出（點擊「立即同步」不受限）。
+- 外部連結只接受 `https://`（以前也接受 `http://`），沙盒、主程式授權與實際開啟三處使用同一條規則。
+- 小工具 ID 只能用小寫英數與 `.`、`-`、`_`；`name`／`author`／`description` 限 64／64／200 字元，且不得含換行、
+  控制字元或改變文字方向的 Unicode 字元（同意視窗是系統訊息框，這些字元可用來偽裝內容）。
+- 小工具的 `log-info`／`log-warn`：每筆最多 512 字元、換行與控制字元轉義成單行、每個小工具每分鐘最多 60 筆
+  （超過的只計數，下一分鐘記一行「已抑制 N 筆」）；這些行帶 `deskkit::widget_log` 標記，匯出診斷包時一律排除。
+- 正式版（release 建置）未指定 `--packages-dir` 時只掃描使用者套件目錄與主程式旁的 `packages`，不再依目前目錄
+  或 `target\packages` 載入「內建」套件；除錯建置維持原行為。
+- `wgt install` / `upgrade` / `build --install` 顯示權限說明後，互動式終端機必須輸入 `y` 才會安裝；非互動環境需
+  `--yes`，或同時提供 `--expect-manifest-sha256` 與 `--expect-wasm-sha256`（管理中心的呼叫方式），否則不寫入任何檔案。
+- 一次點擊（一次 `on-action`）每個小工具最多開啟 1 個外部連結、寫入 1 次剪貼簿（會寫剪貼簿的宿主動作，例如複製電量報告，
+  算在同一個額度）；多出的請求丟棄並記錄。
+- 宿主動作 URI 與剪貼簿內容的長度上限為 16 KiB（`deskkit_runtime::MAX_HOST_ACTION_BYTES`），超過的請求拒絕並記錄。
+- Manifest `[permissions]` 新增 `open_uri_domains = ["example.com", "*.example.com"]`：宣告後外部連結只能開到這些網域
+  （完全相同，或 `*.` 的子網域，不含網域本身）。網址改以 WHATWG URL 解析器（`url` crate）解析：拒絕帳密（`user@`）、
+  IP 位址、反斜線、空白與控制字元；主機名稱轉小寫、去掉結尾的點、國際化網域轉為 `xn--`；實際開啟的是正規化後的網址。
+  沒有宣告網域時，同意面板顯示「可開啟任何網站」並標為「較高風險」，每個網域另列一項。
+- `http-fetch` 在此版本不會連網：一律回報「此版本尚未開放連網」，也不再先扣配額。同意面板與 `wgt` 說明的連網權限
+  改為註明「此版本尚未開放連網，這項權限目前不會生效」。
+
+### 新增
+
+- 管理中心新增「小工具庫」（側邊欄第一個分頁；首次啟動說明之後的預設頁面），以 macOS「編輯小工具」為基準：
+  每個已安裝的小工具一個區塊，列出圖示、名稱、一行說明，以及**每個支援尺寸的實際預覽圖**（與桌面相同的繪製管線、
+  目前主題、固定示意資料，等比例縮小並保留圓角與陰影），下方標示尺寸名稱，已在桌面的尺寸有勾選徽章。按一下預覽即以
+  該尺寸加入桌面（已在桌面則改成該尺寸），桌面立即出現、狀態列顯示結果；已在桌面的小工具有「從桌面移除」，每個區塊
+  有「設定…」。載入失敗或不相容的套件顯示原因而不是空白預覽。
+- 小工具庫搜尋：原生 `EDIT` 搜尋欄（字型、DPI、深淺色與高對比與管理中心一致，可用注音、倉頡等輸入法），依名稱、
+  說明與套件 ID 即時篩選（不分大小寫；全形、半形與繁體中文照字面比對），沒有結果時顯示說明。`Ctrl+F` 或在小工具庫
+  直接打字即開始搜尋，`Esc` 清除並回到清單。
+- 預覽圖在 UI 執行緒分批產生（每批約 24 ms，有輸入就讓出），開啟時先畫骨架佔位框、可見的先做；縮圖使用**獨立的沙盒實例**
+  （不設資料目錄、不寫入小工具的 KV），不影響桌面上的小工具。主題、高對比配色、設定或套件內容改變時重新產生，
+  關閉管理中心時釋放所有位圖與實例。完成後在日誌記錄開啟到第一個畫格、到全部完成的時間與記憶體增加量。
+- 每個小工具的設定頁頂端顯示目前尺寸的預覽，改設定後隨即更新（與小工具庫共用同一份縮圖快取）。
+- 側邊欄的小工具分成「顯示中」與「未顯示」兩組，各組依 Windows 地區設定排序（`CompareStringEx`，zh-TW）；
+  清單超出時上下緣顯示捲動提示。
+- 小工具庫的鍵盤與 UI Automation：搜尋欄、每個預覽與按鈕都在焦點順序中；同一個小工具的預覽是一個焦點群組
+  （方向鍵切換尺寸、`Enter`／`Space` 加入）。預覽對應 Button（例如「天氣預報，中型 4×2，加入桌面」或「…，已在桌面」），
+  搜尋欄對應 Edit，每個區塊對應 Group。
+- 管理中心可完全用鍵盤操作（R-23）：`Tab`／`Shift+Tab` 依畫面順序移動，方向鍵在側邊欄與分段選項內移動，
+  `Space`／`Enter` 啟動開關、按鈕、分段選項與側邊欄分頁，`Home`／`End`、`PageUp`／`PageDown` 捲動；只在使用鍵盤時
+  顯示 macOS 風格的強調色焦點框（高對比使用系統色、寬 2–3 DIP），焦點會自動捲入可視範圍。安裝同意面板會把焦點
+  限制在面板內、預設停在「取消」，關閉後焦點回到原本的按鈕；停用的控制項會被跳過。
+- 管理中心提供 UI Automation 節點樹：側邊欄（Tab／TabItem + SelectionItem）、開關（Toggle）、按鈕（Invoke）、
+  分段選項（RadioButton + SelectionItem，群組有 Selection）、已安裝清單、可捲動區域（Scroll）與同意面板（IsDialog）；
+  焦點、開關與選取狀態、頁面內容切換與操作結果訊息（LiveRegion）都會發出事件。
+- 桌面小工具卡片上的每個按鈕都成為 UI Automation 的 Button（Invoke 與滑鼠點擊走同一條路徑）；卡片仍不接受鍵盤焦點。
+  只有圖示的按鈕在沒有文字時，以常見圖示的通用名稱朗讀（例如 `refresh` →「重新整理」）。
+- 全域快捷鍵 `Ctrl+Alt+W` 開啟管理中心（已開啟時帶到最前面）。
+- Manifest 新增 `widget.wit_version`（小工具編譯時使用的 `deskkit:widget` 介面版本）。安裝與載入時會檢查
+  `min_host_version` 與 `wit_version`，不相容的套件會以清楚的訊息拒絕。
+- `wgt install` / `upgrade` 新增 `--packages-root`、`--trust-store`、`--yes`；`wgt pack` 新增 `--trust-manifest`；
+  `wgt list` 會列出因不相容被略過的套件；`deskkit-app` 新增 `--trust-store`。
+- `package-release.ps1` 產生 `bundled-packages.sha256`，並只憑這份清單再載入一次組裝結果做自檢。
+- DeskKit 同時只執行一份：再次啟動會請已在執行的那一份開啟管理中心（無法聯繫時顯示說明）後結束；
+  `--dry-run`、`--audit-layout`、`--render-preview`、`--benchmark` 不受限制。
+- 管理中心「外觀與螢幕」新增「登入時自動啟動」開關，寫入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `DeskKit` 值；
+  開關狀態每次都從登錄檔讀回。
+- 不需 `--debug` 也會寫日誌：`%LOCALAPPDATA%\DeskKit\logs\deskkit.log`，每份 1 MiB、最多保留 5 份，預設等級 info；
+  寫檔在背景執行緒進行，佇列滿時丟棄並記錄筆數，不會卡住畫面。
+- 管理中心「套件與診斷」新增「匯出診斷包」：把日誌、版本、Windows 組建、已安裝套件與載入失敗原因匯出成資料夾。
+  診斷包不含權杖、`secrets`、便條內容、小工具設定值與版面；含敏感關鍵字的日誌行會被遮蔽，使用者路徑改寫為 `%USERPROFILE%`。
+  匯出完成後自動開啟該資料夾。
+- 第一次啟動自動開啟管理中心，顯示簡短說明（如何加入、移動、調整大小、再次開啟管理中心）；按「知道了」後不再出現。
+- 小工具卡片的右鍵選單：調整大小（只列出支援的尺寸，位置鎖定時停用）、設定此小工具（開啟管理中心的該頁）、
+  從桌面移除（停用，不刪除套件與設定）、開啟管理中心。只有卡片本體收得到右鍵，圓角外的透明區域仍交給桌面。
+- 管理中心的安裝同意改為視窗內的面板：名稱、版本、作者（標示未經驗證）、來源資料夾、每項權限的白話說明
+  （原始識別字為次要文字），升級時顯示「取代 vA → vB」並標出新增權限。預設按鈕為「取消」，Esc 取消。
+  `wgt install` 的終端機說明使用同一份資料。
+- 外觀新增「自動（跟隨系統）」，新安裝預設使用；Windows 切換深色／淺色時小工具與管理中心即時跟著切換。
+  Windows 開啟高對比時外觀選項停用並顯示「由系統高對比控制」。系統匣選單也有同一個選項。
+- 管理中心移除自行安裝的小工具後，數秒內可按「復原」。逾時、DeskKit 結束或下次啟動時才刪除套件，並一併刪除該小工具的
+  設定檔、`widget-data` 資料夾、行事曆登入資料與本機信任紀錄。
+- 載入失敗的小工具在「套件與診斷」提供「重試」與「開啟日誌資料夾」。
+- Manifest 的 `[[actions]]` 新增選填的 `button_label`（最多 6 字），管理中心的動作按鈕顯示它，不再一律寫「執行」；
+  官方小工具都已填入動詞。
+- Manifest 的 `[[actions]]` 新增選填的 `mirrors_setting`（填同一個 Manifest 的 `[[config]]` 鍵）：表示這個動作只是在卡片上
+  快速切換某個設定，管理中心的動作區不再重複顯示它（卡片上的按鈕不受影響）。官方小工具已標註。
+- 正式版 `deskkit-app.exe` 內嵌圖示、版本資訊與應用程式資訊清單（Per-Monitor V2 DPI、Common Controls v6、
+  Windows 10/11 `supportedOS`）。建置時需要 Windows SDK 的 `rc.exe`（見 `docs/RELEASING.md`）。
+- 「登入時自動啟動」已開啟、但使用者在 Windows「設定 → 應用程式 → 啟動」（或工作管理員）關掉 DeskKit 時，
+  管理中心顯示「已在 Windows 的啟動設定中停用」與「開啟 Windows 啟動設定」按鈕。DeskKit 只讀取這項設定，不會改寫。
+- Windows 高對比：管理中心改用系統色（`GetSysColor`），卡片與控制項加上 1 DIP 實線框，不用半透明與陰影；
+  選取項目除了顏色另有外框或粗體。
+- 載入失敗的小工具在名稱下方以白話說明原因（未經本機編譯、版本不相容、檔案損毀）。
+- `--render-preview` 另外輸出淺色的歡迎、空狀態、載入失敗畫面，以及復原列、安裝中、自動啟動被 Windows 停用，
+  和高對比（黑、白）的管理中心截圖。高對比另輸出同意面板、歡迎、載入失敗、復原、安裝中、自動啟動被停用、
+  卡片切換過設定與按下狀態（`manager_high_contrast_{black,white}_<狀態>.png`）。
+- `deskkit-app --quit`：請正在執行的 DeskKit 正常結束（儲存版面、設定與小工具資料，完成待刪除的套件）並等它結束；
+  成功結束代碼 0，沒有在執行時代碼 0 並說明，逾時代碼 1。`install.ps1`、`uninstall.ps1` 先用它請舊版結束，
+  最多等 5 秒，仍未結束才強制終止並顯示警告。
+- 系統登出／關機（`WM_QUERYENDSESSION`／`WM_ENDSESSION`）時先儲存版面、設定與小工具 KV；系統匣「結束」、`--quit`
+  與關機走同一段結束流程，管理中心開著時也會先關閉再儲存。
+- SDK：`deskkit_sdk::ConfigMemory`，記住上一次收到的設定值，只回傳真的改變的鍵；用於卡片上可切換、又鏡射成設定的值。
+- 熔斷器另計 1 小時內的故障次數：1 小時內 10 次故障即暫停至少 30 分鐘（短時間內的規則不變）。1 小時內故障 3 次以上的
+  小工具在管理中心標示「不穩定：1 小時內故障 N 次」。
+- 載入失敗的小工具另有「重新安裝…」與「移除」按鈕。
+- 管理中心在卡片上切換過的設定（例如番茄鐘階段、AI 用量的服務）旁註明「已在卡片上切換過」，在管理中心改這個設定後消失。
+- 番茄鐘的計時狀態（階段、剩餘時間、是否計時中）存進小工具 KV，重新啟動 DeskKit 後接續。
+
+### 修正
+
+- 高對比時停用的「外觀」分段選項不再畫出已選取的那一段（由系統高對比決定，不代表任何選項）。
+- 處理器核心小工具（走勢風格）在 4×4／6×4 最多排 3 列含編號的逐核心橫條，再多就改用精簡橫條：
+  先前 16 個邏輯處理器在 6×4（8 個在 4×4）會排 4 列，最後一列超出卡片底緣。修正在原始碼；
+  已建置的 `target\packages` 需重新執行 `scripts\build-widgets-aot.ps1` 才會套用。
+- 隱藏全部、工作階段鎖定、睡眠或全螢幕暫停時，主迴圈不再每 2 ms 醒來空轉（到期的喚醒預約在暫停期間不會前進）；
+  被全螢幕覆蓋的螢幕上的小工具也不再列入等待時間計算。解除暫停（顯示、解鎖、喚醒、離開全螢幕）時所有小工具
+  立即喚醒並重繪，不會停在暫停前的畫面。
+- 同 ID、同版本重新安裝內容不同的套件時，執行中的小工具會改用新程式碼：元件快取改以 `.cwasm` 內容雜湊為鍵，
+  安裝與移除時清除該 ID 的快取，執行中的實例也會比對 Manifest 與 `.cwasm` 雜湊決定是否重建。
+- 小工具發生 WASM 陷阱（Fuel／Epoch 逾時、`unreachable` 等）後，wasmtime 不允許再進入同一個實例，以前因此
+  熔斷器冷卻後的重試與管理中心的「重新啟用」都不會真的恢復。現在下一次被允許的呼叫會在新的沙盒實例中重建，
+  並以最近的設定重跑 `on-init`。
+- 設定檔、小工具 KV 與隔離檔案改為以 `rename` 直接覆蓋寫入，不再先刪除舊檔（當機時不會兩份都沒有）。
+- 安裝在兩次改名之間被中斷時，下次啟動會把殘留的 `.<id>.bak` 還原（或在新版已就位時刪除），並刪除殘留的
+  `.<id>.staging`；安裝、移除與本機信任紀錄的讀改寫都以鎖檔跨行程排他。
+- 日誌佇列除了筆數上限，另以總位元組（1 MiB）設限。
+- 管理中心可以把小工具全部關閉（以前會強制保留第一個）；此時顯示「尚未啟用任何小工具」與加入方式，重新啟動後仍維持空白。
+- 安裝、相容性與信任驗證失敗的訊息改為中文並說明下一步（英文細節仍寫入日誌）；`wgt` 失敗時另輸出一行
+  `deskkit-user-message:` 供管理中心顯示。
+- 熔斷器改為計算 60 秒內的故障次數（以前一次成功就歸零，偶發故障的小工具會無限重建）：60 秒內 3 次故障即暫停，
+  冷卻後只放行一次試探呼叫，再失敗則冷卻加倍（最長 10 分鐘）。陷阱後重建實例也會退避（最長 30 秒）。
+  暫停中的小工具在管理中心標示原因。
+- 小工具 `kv-set` 不再每次都寫檔：只標記有變更，回呼結束時最多寫一次，且兩次寫檔至少間隔 2 秒；暫停、重建、移除與
+  DeskKit 結束前一律寫入。
+- 移除自行安裝的小工具後，即使已真正刪除，ID 仍留在「已移除的內建小工具」清單，造成「還原」按鈕計數錯誤；
+  現在刪除時（含下次啟動才刪除的殘留）若沒有同 ID 的內建套件就一併移除。
+- 安裝同意面板的投影改用 Direct2D 陰影效果（高斯模糊），不再出現一圈圈的環紋；按鈕改為左「取消」、右「安裝」，
+  預設按鈕仍為「取消」，Enter 與 Esc 都是取消。
+- GPU 裝置遺失後重建失敗時改為退避重試並記錄，不再直接結束；系統匣建立失敗或圖示加入失敗會定期重試
+  （Explorer 重新啟動時也會補回圖示），期間仍會處理「啟動時開啟管理中心」。
+- 官方小工具的設定與動作說明統一用「你」與口語用詞。
+- 宿主重送內容不變的設定時，卡片上切換過的值（番茄鐘階段、AI 用量的服務、時鐘的秒數與 24 小時制、各小工具的樣式等）
+  不再被設定值蓋回：官方小工具只在設定值與上一次收到的不同時才套用。以前短休息計時中改其他設定，會被重設回專注。
+- 小工具 KV 寫入前先 `sync_all`，並把上一版保留為 `kv.json.bak`；`kv.json` 損毀時改用備份並記錄警告，損毀的檔案另存為
+  `kv.json.corrupt-<時間>`，不再直接清空。管理中心開著時也會照常定時寫入。
+- 管理中心的按鈕改為放開滑鼠時才觸發，而且要在按下的同一個控制項上放開；按住時顯示按下狀態，拖出去再放開不會觸發。
+  視窗移到不同縮放比例的螢幕（`WM_DPICHANGED`）時依系統建議的位置與大小重建。
+- 同意面板的權限標題最多兩行、說明最多三行，列高依實際行數調整；原始識別字不再顯示；清單超出時底部提示還有幾項。
+- 自動啟動被 Windows 停用時，開關改顯示為關閉，說明以警示色顯示；點開關會開啟 Windows 啟動設定。
+- 小工具卡片的高對比配色改由系統高對比色推導（以前使用固定的黑白配色）。
+- 電池 2×2 的裝置列圖示由 40 改為 32 DIP，「Keychron K3 Pro」這類名稱不再被截斷（`--audit-layout` 截斷 0 處）。
+- 處理程序排行：清單加上名次（從 2 開始），標題的第一名與清單的關係更清楚。
+
+### 變更
+
+- 管理中心的側邊欄改為「小工具庫」「外觀與螢幕」「套件與診斷」三個固定分頁；首次啟動說明與「桌面上還沒有小工具」
+  的提示移到小工具庫。
+- `--audit-layout` 改用固定的示意資料與時間（不取樣本機遙測、音訊裝置），每次執行的結果相同。
+- 管理中心按 `Enter` 不再關閉視窗，改為啟動目前焦點所在的控制項（`Esc` 仍關閉）。
+- 小工具卡片的螢幕閱讀器摘要不再包含按鈕文字（按鈕改為卡片底下獨立的元素）。
+- 管理中心安裝套件時，預編譯（開發版的 JIT 編譯或正式版的 `wgt.exe`）改在背景執行，管理中心顯示「處理中…」，
+  完成後才重新整理清單並啟用新的小工具；關閉管理中心也會在背景完成並套用。
+- `install.ps1 -Autostart` 改寫入 Run 值（與管理中心的開關相同），舊版「啟動」資料夾的 `DeskKit.lnk` 會轉換並刪除；
+  `uninstall.ps1` 會移除指向該份安裝的 Run 值。安裝時若別處另有一份 DeskKit 在執行會顯示警告。
+- `docs/GENERAL_GUIDELINES.md` 的 CI 關卡改為照實描述：CI 目前沒有執行 `wasm-tools validate` 與 `cargo-machete`。
+- `uninstall.ps1` 預設刪除 `%LOCALAPPDATA%\DeskKit` 下的 `secrets`（行事曆權杖）與 `webview-profile`（AI 網站登入狀態），
+  保留版面與小工具設定；`-RemoveUserData` 仍刪除全部。新增 `-UserDataDir` 參數。
+- 正式版 `deskkit-app.exe` 改為 GUI 子系統：雙擊或開機啟動不再閃出主控台視窗。`--dry-run`、`--audit-layout`、
+  `--render-preview`、`--benchmark`、`--help`、`--debug` 從終端機執行時會附著到該終端機輸出；啟動失敗時（沒有終端機）
+  改以對話框說明。
+
+### 移除
+
+- 移除已無使用者的舊 core-wasm 執行期（`WasmSandboxRuntime`、`SandboxedWasmWidget`、`call_i32_hook`）。
+  隨之移除的三個測試只驗證那套舊引擎；元件宿主改以手寫 WAT 元件（`crates/deskkit-runtime/tests/fixtures/limits_widget.wat`）
+  補上 Fuel、Epoch、8 MiB 記憶體上限、連續三次故障熔斷與冷卻後恢復的測試。
+- `wgt pack --trust-id` 改為 `--trust-manifest <manifest.toml>`（信任紀錄需要 Manifest 雜湊）。
+
+### 不相容變更
+
+- `deskkit_desktop::uia::handle_wm_getobject` 與 `WidgetUiaProvider` 改為以共用快照（`WidgetA11yRef`）建立；
+  新增 `AccessibleButton`、`accessible_button_name` 與 `WidgetWindow::set_accessible_buttons`。
+- 以前用 `wgt install` 或管理中心安裝的第三方套件沒有本機信任紀錄，升級後會被拒絕載入；
+  請用含 `widget.wasm` 的套件資料夾重新安裝一次。只含 `widget.cwasm` 的套件不再能安裝。
+- 只宣告 `open_uri = true` 就呼叫 `deskkit-action://` 的第三方小工具會失去這些動作，需改宣告對應的 `host_actions`。
+- 未填 `wit_version` 的 Manifest 視為 `0.2.0`。
+- 不符合新 ID 規則的套件（例如結尾有點、含 `..`、段落以 `-` 開頭、含 `con` 等保留名稱）無法安裝也不會載入。
+- `deskkit_connect::ActionContext` 新增 `connection_config` 欄位（由 `deskkit_common::widget_config::connection_settings` 產生）。
+- 使用者自行安裝的行事曆類小工具，升級後需要在管理中心重新輸入一次 ICS 網址（舊設定檔沒有 `user_set` 紀錄）。
+- `SandboxLimits` 新增 `frequent_epoch_ticks`、`frequent_slow_fault_us`、`occasional_slow_fault_us`、`max_hostcall_bytes`。
+- 舊版共用的行事曆憑證只會轉給官方行事曆（`com.deskkit.calendar`）。
+- `deskkit_common::package::install_or_upgrade_package`（新增 `expected: &ExpectedSourceDigests`）、`WasmComponentHost::preload_precompiled`、
+  `deskkit_connect::ActionContext` 的簽章有變更。
+- 以前裝進使用者套件目錄、ID 以 `com.deskkit.` 開頭的套件不再載入，請改用自己的 ID 重新打包安裝。
+- 信任紀錄格式改為三欄：舊的兩欄項目一律視為不受信任。開發環境請重新執行 `scripts\build-widgets-aot.ps1`；
+  以前安裝的第三方套件請重新安裝一次。
+- ID 含大寫字母的套件、`name`／`author`／`description` 過長或含控制字元的套件不再能安裝或載入。
+- 在背景回呼（`on-wakeup` 等）中開啟連結、寫入剪貼簿或執行鎖定等動作的小工具會失去這些行為，需改為在使用者點擊時呼叫；
+  `http://` 連結不再開啟。
+- 正式版不再從目前目錄或 `target\packages` 載入套件，請改用 `--packages-dir`。
+- `deskkit_render` 管理中心的分頁編號改變：0 為小工具庫、1 為外觀與螢幕、2 為套件與診斷，小工具從
+  `MANAGER_FIRST_WIDGET_TAB`（3）開始（新增 `MANAGER_TAB_*` 常數）；`render_manager_preview_png*` 的 `tab` 參數、
+  `ManagerPreviewFocus::Sidebar(n)` 都依新編號。`ManagerWidgetEntry` 新增 `content_tag`；`ManagerHostEvent` 新增
+  `RenderThumbnail`、`ThumbnailsSettled`（`match` 需處理）；`ManagerPreviewOverlay` 新增欄位並不再實作 `Eq`。
+- PowerShell 不會等待 GUI 子系統的程式結束：腳本呼叫正式版 `deskkit-app.exe` 並需要結束代碼時，請接 `| Out-Host`
+  （或 `Start-Process -Wait -PassThru`），否則 `$LASTEXITCODE` 不正確。
+- API：`deskkit_render::AutostartView` 新增 `blocked_by_windows`、`ManagerCenterInput` 新增 `high_contrast_palette`、
+  `ManagerHostEvent` 新增 `OpenStartupSettings`、`deskkit_common::WidgetActionDecl` 新增 `mirrors_setting`。
+- 非互動執行 `wgt install` 需加 `--yes`（或兩個 `--expect-*-sha256`）。
+- API：`WasmComponentHost::instantiate_precompiled` / `instantiate_precompiled_cached` / `preload_precompiled` /
+  `trust_artifact`、`SandboxedComponentWidget::take_host_actions`（改回傳 `QueuedHostAction`）、
+  `deskkit_common::trust::{record_local_trust, TrustedArtifacts::insert, is_trusted}` 新增 Manifest 雜湊參數；
+  `InstalledWidgetPackage` 新增 `manifest_sha256` 欄位。
+- 主程式只開啟正規化後的外部連結：網址的主機名稱大小寫、結尾的點與正規化結果不同的請求（例如 `https://EXAMPLE.com`）
+  會被拒絕，請送出正規化的網址。
+- 同意紀錄中 `open_uri` 的項目改為 `open_uri:any` 或 `open_uri:<網域>`，升級時會被視為新增權限再問一次。
+- 管理中心按鈕改為放開時觸發（以前按下即觸發）。
+- 自動啟動被 Windows 停用時，`AutostartView.enabled` 回報為 `false`。
+- API：`deskkit_render::RenderPacket` 新增 `high_contrast`、`ManagerWidgetEntry` 新增 `card_changed_settings`、
+  `ManagerPreviewOverlay` 新增 `pressed_install_button`、`ManagerHostEvent` 新增 `ExitPending`、`TrayCommand` 新增
+  `SessionEnding`；`deskkit_common::ManifestPermissionsSection` 新增 `open_uri_domains`；元件宿主不再保存 HTTP 配額。
+
 ## [0.1.0] - 2026-12-11
 
 第一個可安裝的版本。

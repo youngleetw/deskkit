@@ -1,0 +1,2150 @@
+//! 管理中心的無障礙模型（純邏輯，不呼叫任何 Win32 API）。
+//!
+//! 每次重繪後由「命中區清單 + 介面狀態」產生：
+//! 1. [`A11yItem`]：每個可互動或有資訊的區域（名稱、角色、狀態、視覺範圍、焦點環形狀），
+//!    同時是鍵盤焦點模型（[`crate::focus`]）的輸入；
+//! 2. [`A11yTree`]：UI Automation 節點樹的快照（視窗為根），由 `uia` 模組提供給輔助技術。
+//!
+//! 同意面板開啟時只產生面板內的項目：焦點因此被限制在面板內，UIA 樹也只剩面板（背景內容不可互動）。
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashSet;
+
+use deskkit_common::consent::{AUTHOR_UNVERIFIED_NOTE, OFFICIAL_ID_WARNING};
+
+use super::gallery::{self, SidebarRow};
+use super::gallery_paint::{GALLERY_LIST_TOP, SEARCH_KEY, SEARCH_RADIUS};
+use super::{
+    CARD_PAD, DESKTOP_TOGGLE_ROWS, HitId, HitZone, MANAGER_FIRST_WIDGET_TAB, MANAGER_HEIGHT_DIP,
+    MANAGER_TAB_GALLERY, MANAGER_WIDTH_DIP, ManagerConsentView, ManagerUiState,
+    SIDEBAR_LIST_BOTTOM_INSET, SIDEBAR_LIST_TOP, SIDEBAR_LIST_VIEW_H, SIDEBAR_PILL_RADIUS,
+    SIDEBAR_ROW_H, SIDEBAR_WIDTH_DIP, STEPPER_H, SYS_NAV_LABELS, THEME_SEG_LABELS, TOGGLE_H,
+    TOGGLE_W, compute_max_content_scroll, compute_max_sidebar_scroll, is_sensitive_config_key,
+    manager_action_indices, sidebar_sys_y, size_label_zh, split_label_unit, theme_to_seg_index,
+};
+use crate::focus::{FocusItem, FocusRect, sort_reading_order};
+
+/// 同意面板「取消」按鈕的識別碼（面板開啟時的預設焦點）。
+pub const CONSENT_CANCEL_KEY: &str = "consent:cancel";
+/// 鍵盤捲動時，聚焦項目與可視範圍邊緣保留的距離（DIP）。
+pub const SCROLL_MARGIN_DIP: f32 = 12.0;
+
+/// 項目的角色（決定 UIA 控制類型與支援的 Pattern）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// 按鈕（Invoke）
+    Button,
+    /// 開關（以 Toggle Pattern 呈現的按鈕）
+    Toggle,
+    /// 分段控制的選項（`RadioButton` + `SelectionItem`）
+    Radio,
+    /// 側邊欄分頁（`TabItem` + `SelectionItem`）
+    TabItem,
+    /// 清單列（ListItem + Invoke：進入該小工具的設定頁）
+    ListItem,
+    /// 文字輸入欄位（UIA `Edit`；小工具庫的搜尋欄，由原生 `EDIT` 代管值與文字模式）
+    Edit,
+    /// 純資訊文字
+    Text,
+}
+
+/// 容器種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerKind {
+    /// 側邊欄分頁清單（Tab + Selection）
+    TabList,
+    /// 分段控制（Group + Selection）
+    RadioGroup,
+    /// 清單（List）
+    List,
+    /// 一般群組（UIA `Group`；小工具庫的每個套件區塊）
+    Group,
+}
+
+/// 項目所屬的容器。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Container {
+    /// 識別碼
+    pub key: String,
+    /// 名稱
+    pub name: String,
+    /// 種類
+    pub kind: ContainerKind,
+}
+
+/// 項目所在的區域（決定可視範圍與捲動方式）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Region {
+    /// 視窗按鈕
+    Chrome,
+    /// 側邊欄固定分頁
+    Sidebar,
+    /// 側邊欄可捲動的小工具清單
+    SidebarList,
+    /// 右側內容（可捲動）
+    Content,
+    /// 小工具庫的清單（與內容一起捲動，但上緣被固定的頁首與搜尋欄遮住）
+    GalleryList,
+    /// 安裝同意面板
+    Dialog,
+}
+
+/// 焦點環形狀。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RingShape {
+    /// 畫在控制項外圍（與控制項留 1 DIP 間隙），圓角為控制項圓角
+    Outset {
+        /// 控制項圓角
+        radius: f32,
+    },
+    /// 畫在控制項內側（相鄰項目緊貼時使用：側邊欄列、分段選項、清單列）
+    Inset {
+        /// 控制項圓角
+        radius: f32,
+    },
+    /// 數字增減器的一半：外框圍住整個增減器，並標示聚焦的一半
+    StepperHalf {
+        /// 整個增減器的範圍
+        stepper: FocusRect,
+    },
+}
+
+/// 繪製時另外記錄的資訊區域（狀態訊息、同意面板的文字）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct InfoZone {
+    /// 識別碼
+    pub key: String,
+    /// 朗讀的文字
+    pub name: String,
+    /// 補充說明
+    pub help: String,
+    /// 範圍
+    pub rect: FocusRect,
+    /// 內容改變時是否主動朗讀（LiveRegion）
+    pub live: bool,
+}
+
+/// 一個可互動或有資訊的區域。
+#[derive(Debug, Clone, PartialEq)]
+pub struct A11yItem {
+    /// 穩定識別碼（UIA `AutomationId` 與焦點鍵）
+    pub key: String,
+    /// 啟動時觸發的命中區（純文字為 `None`）
+    pub hit: Option<HitId>,
+    /// 角色
+    pub role: Role,
+    /// 名稱（使用者看得到的文字）
+    pub name: String,
+    /// 補充說明（副標）
+    pub help: String,
+    /// 控制項本身的視覺範圍（焦點環依此繪製）
+    pub rect: FocusRect,
+    /// 可點擊範圍（UIA 的 `BoundingRectangle`；開關列是整列）
+    pub bounds: FocusRect,
+    /// 是否可用
+    pub enabled: bool,
+    /// 是否可取得鍵盤焦點
+    pub focusable: bool,
+    /// 開關狀態
+    pub toggled: Option<bool>,
+    /// 選取狀態
+    pub selected: Option<bool>,
+    /// 所屬容器
+    pub container: Option<Container>,
+    /// 鍵盤分組（方向鍵在組內移動，整組一個 Tab 停駐點）；通常與容器相同，小工具庫的縮圖另成一組
+    /// （同一區塊的「設定…」等按鈕仍是各自的停駐點）
+    pub focus_group: Option<String>,
+    /// 所在區域
+    pub region: Region,
+    /// 焦點環形狀
+    pub ring: RingShape,
+    /// 內容改變時主動朗讀
+    pub live: bool,
+}
+
+/// 名稱、說明、角色與狀態。
+struct Description {
+    role: Role,
+    name: String,
+    help: String,
+    toggled: Option<bool>,
+    selected: Option<bool>,
+    container: Option<Container>,
+    /// 不同於容器的鍵盤分組（`None` = 依容器分組）
+    focus_group: Option<String>,
+}
+
+impl Description {
+    fn new(role: Role, name: impl Into<String>, help: impl Into<String>) -> Self {
+        Self {
+            role,
+            name: name.into(),
+            help: help.into(),
+            toggled: None,
+            selected: None,
+            container: None,
+            focus_group: None,
+        }
+    }
+
+    fn button(name: impl Into<String>, help: impl Into<String>) -> Self {
+        Self::new(Role::Button, name, help)
+    }
+
+    fn toggle(name: impl Into<String>, help: impl Into<String>, on: bool) -> Self {
+        Self {
+            toggled: Some(on),
+            ..Self::new(Role::Toggle, name, help)
+        }
+    }
+
+    fn radio(name: impl Into<String>, selected: bool, container: Container) -> Self {
+        Self {
+            selected: Some(selected),
+            container: Some(container),
+            ..Self::new(Role::Radio, name, "")
+        }
+    }
+}
+
+fn radio_group(key: String, name: &str) -> Container {
+    Container {
+        key,
+        name: name.to_string(),
+        kind: ContainerKind::RadioGroup,
+    }
+}
+
+fn to_rect(r: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F) -> FocusRect {
+    FocusRect::new(r.left, r.top, r.right, r.bottom)
+}
+
+/// 命中區的穩定識別碼（同一個識別碼出現多次時由 [`dedupe_keys`] 加上序號）。
+fn hit_key(hit: &HitId) -> String {
+    match hit {
+        HitId::CloseButton => "close".to_string(),
+        HitId::TitleDrag => "title".to_string(),
+        HitId::NavTab(tab) => format!("row:{tab}"),
+        HitId::ThemeSeg(i) => format!("theme:{i}"),
+        HitId::ToggleLocked => "locked".to_string(),
+        HitId::ToggleHidden => "hidden".to_string(),
+        HitId::ToggleSonomaFade => "fade".to_string(),
+        HitId::ToggleAutostart => "autostart".to_string(),
+        HitId::BtnResetLayout => "reset-layout".to_string(),
+        HitId::BtnInstallPackage => "install".to_string(),
+        HitId::BtnRestoreBundled => "restore-bundled".to_string(),
+        HitId::BtnExportDiagnostics => "export".to_string(),
+        HitId::WidgetEnabledToggle(w) => format!("w{w}:enabled"),
+        HitId::WidgetSizeSeg(w, s) => format!("w{w}:size:{s}"),
+        HitId::ConfigBool(w, k) => format!("w{w}:cfg:{k}"),
+        HitId::ConfigChoice(w, k, o) => format!("w{w}:cfg:{k}:{o}"),
+        HitId::ConfigNumberDec(w, k) => format!("w{w}:cfg:{k}:dec"),
+        HitId::ConfigNumberInc(w, k) => format!("w{w}:cfg:{k}:inc"),
+        HitId::ConfigTextEdit(w, k) => format!("w{w}:cfg:{k}:edit"),
+        HitId::WidgetAction(w, a) => format!("w{w}:action:{a}"),
+        HitId::WidgetUninstall(w) => format!("w{w}:uninstall"),
+        HitId::WelcomeDismiss => "welcome".to_string(),
+        HitId::RetryWidget(w) => format!("w{w}:retry"),
+        HitId::ReinstallWidget(w) => format!("w{w}:reinstall"),
+        HitId::OpenLogFolder => "logs".to_string(),
+        HitId::OpenStartupSettings => "startup-settings".to_string(),
+        HitId::UndoRemoval => "undo".to_string(),
+        HitId::ConsentInstall => "consent:install".to_string(),
+        HitId::ConsentCancel => CONSENT_CANCEL_KEY.to_string(),
+        HitId::GalleryAdd(w, s) => format!("g{w}:size:{s}"),
+        HitId::GallerySettings(w) => format!("g{w}:settings"),
+        HitId::GalleryRemove(w) => format!("g{w}:remove"),
+        HitId::GallerySearch => SEARCH_KEY.to_string(),
+    }
+}
+
+/// 小工具庫區塊（UIA `Group`，名稱為小工具名稱）。
+fn gallery_block(ui: &ManagerUiState, w: usize) -> Container {
+    Container {
+        key: format!("g{w}:block"),
+        name: widget_name(ui, w),
+        kind: ContainerKind::Group,
+    }
+}
+
+/// 小工具庫的控制項：縮圖（加入或切換尺寸）、設定、從桌面移除與搜尋欄。
+fn describe_gallery(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
+    let d = match hit {
+        HitId::GalleryAdd(w, s) => {
+            let entry = ui.widgets.get(*w)?;
+            let size = *entry.manifest.widget.sizes.get(*s)?;
+            let state = if entry.enabled && entry.selected_size == size {
+                "已在桌面"
+            } else if entry.enabled {
+                "改用此尺寸"
+            } else {
+                "加入桌面"
+            };
+            Description {
+                container: Some(gallery_block(ui, *w)),
+                focus_group: Some(format!("g{w}:sizes")),
+                ..Description::button(
+                    format!(
+                        "{}，{}，{state}",
+                        entry.manifest.widget.name,
+                        gallery::size_name(size)
+                    ),
+                    entry.manifest.widget.description.clone(),
+                )
+            }
+        }
+        HitId::GallerySettings(w) => Description {
+            container: Some(gallery_block(ui, *w)),
+            ..Description::button(
+                format!("「{}」設定…", widget_name(ui, *w)),
+                "開啟這個小工具的設定頁",
+            )
+        },
+        HitId::GalleryRemove(w) => Description {
+            container: Some(gallery_block(ui, *w)),
+            ..Description::button(format!("從桌面移除「{}」", widget_name(ui, *w)), "")
+        },
+        HitId::GallerySearch => Description::new(
+            Role::Edit,
+            "搜尋小工具",
+            "依名稱、說明或套件 ID 篩選；Esc 清除",
+        ),
+        _ => return None,
+    };
+    Some(d)
+}
+
+fn widget_name(ui: &ManagerUiState, w: usize) -> String {
+    ui.widgets
+        .get(w)
+        .map_or_else(|| "小工具".to_string(), |e| e.manifest.widget.name.clone())
+}
+
+/// 設定欄位目前的值（未設定時為預設值）。
+fn config_value<'a>(ui: &'a ManagerUiState, w: usize, key: &str) -> Option<&'a str> {
+    let entry = ui.widgets.get(w)?;
+    let field = entry.manifest.config.iter().find(|f| f.key == key)?;
+    Some(
+        entry
+            .config_values
+            .get(key)
+            .map_or(field.default.as_str(), String::as_str),
+    )
+}
+
+fn config_label(ui: &ManagerUiState, w: usize, key: &str) -> (String, String) {
+    ui.widgets
+        .get(w)
+        .and_then(|e| e.manifest.config.iter().find(|f| f.key == key))
+        .map_or_else(
+            || (key.to_string(), String::new()),
+            |f| (f.label.clone(), f.description.clone()),
+        )
+}
+
+/// 桌面與自動啟動開關的描述。
+fn describe_system_toggle(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
+    if let Some((_, title, caption)) = DESKTOP_TOGGLE_ROWS.iter().find(|(id, _, _)| id == hit) {
+        let on = match hit {
+            HitId::ToggleLocked => ui.locked,
+            HitId::ToggleHidden => ui.hidden_all,
+            _ => ui.sonoma_fade,
+        };
+        return Some(Description::toggle(*title, *caption, on));
+    }
+    (hit == &HitId::ToggleAutostart).then(|| {
+        let caption = if ui.autostart.caption.is_empty() {
+            super::AUTOSTART_DEFAULT_CAPTION
+        } else {
+            ui.autostart.caption.as_str()
+        };
+        // 被 Windows 擋住時開關顯示關閉，按下後開啟 Windows 的啟動設定
+        let on = ui.autostart.enabled && !ui.autostart.blocked_by_windows;
+        Description::toggle("登入時自動啟動", caption, on)
+    })
+}
+
+/// 套件與診斷頁、歡迎說明與載入失敗列的按鈕。
+fn describe_package_button(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
+    let busy = ui.busy_task.as_deref();
+    let d = match hit {
+        HitId::BtnResetLayout => Description::button(
+            if ui.reset_layout {
+                "已排入重新排列"
+            } else {
+                "重新排列小工具"
+            },
+            "依目前的螢幕重新排列所有小工具",
+        ),
+        HitId::BtnInstallPackage => Description::button(
+            format!(
+                "安裝小工具：{}",
+                busy.map_or(super::INSTALL_BUTTON_LABEL, |_| "處理中…")
+            ),
+            busy.unwrap_or(super::INSTALL_CAPTION),
+        ),
+        HitId::BtnRestoreBundled => Description::button(
+            format!("還原內建小工具（{}）", ui.removed_bundled_count),
+            "",
+        ),
+        HitId::BtnExportDiagnostics => Description::button(
+            format!("診斷包：{}", busy.map_or("匯出…", |_| "處理中…")),
+            super::DIAGNOSTICS_CAPTION,
+        ),
+        HitId::WelcomeDismiss => Description::button("知道了", "關閉「歡迎使用 DeskKit」說明"),
+        HitId::RetryWidget(w) => {
+            Description::button(format!("重試載入「{}」", widget_name(ui, *w)), "")
+        }
+        HitId::ReinstallWidget(w) => {
+            Description::button(format!("重新安裝「{}」…", widget_name(ui, *w)), "")
+        }
+        HitId::OpenLogFolder => Description::button("開啟日誌資料夾", ""),
+        HitId::OpenStartupSettings => {
+            Description::button("開啟 Windows 啟動設定", "在那裡把 DeskKit 切換為「開啟」")
+        }
+        HitId::UndoRemoval => Description::button(
+            ui.undo
+                .as_ref()
+                .map_or_else(|| "復原".to_string(), |u| format!("復原移除「{}」", u.name)),
+            "",
+        ),
+        HitId::ConsentInstall => Description::button("安裝", "只安裝你信任的來源"),
+        HitId::ConsentCancel => Description::button("取消", "不安裝，關閉此面板"),
+        HitId::CloseButton => Description::button("關閉", "關閉管理中心（Esc）"),
+        HitId::NavTab(tab) => {
+            let w = tab.saturating_sub(MANAGER_FIRST_WIDGET_TAB);
+            let help = ui
+                .widgets
+                .get(w)
+                .map(|e| {
+                    e.status_note
+                        .clone()
+                        .filter(|_| e.enabled)
+                        .unwrap_or_else(|| format!("版本 {}", e.manifest.widget.version))
+                })
+                .unwrap_or_default();
+            Description {
+                container: Some(Container {
+                    key: "list:installed".to_string(),
+                    name: "已安裝".to_string(),
+                    kind: ContainerKind::List,
+                }),
+                ..Description::new(Role::ListItem, widget_name(ui, w), help)
+            }
+        }
+        _ => return None,
+    };
+    Some(d)
+}
+
+/// 小工具設定頁上的控制項。
+fn describe_widget_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
+    let d = match hit {
+        HitId::WidgetEnabledToggle(w) => {
+            let entry = ui.widgets.get(*w)?;
+            let help = entry
+                .status_note
+                .clone()
+                .filter(|_| entry.enabled)
+                .unwrap_or_else(|| entry.manifest.widget.description.clone());
+            Description::toggle("顯示在桌面", help, entry.enabled)
+        }
+        HitId::WidgetSizeSeg(w, s) => {
+            let entry = ui.widgets.get(*w)?;
+            let size = *entry.manifest.widget.sizes.get(*s)?;
+            Description::radio(
+                size_label_zh(size),
+                entry.selected_size == size,
+                radio_group(format!("w{w}:size"), "尺寸"),
+            )
+        }
+        HitId::ConfigBool(w, k) => {
+            let (label, caption) = config_label(ui, *w, k);
+            let on = config_value(ui, *w, k).is_some_and(|v| v == "true" || v == "1");
+            Description::toggle(label, caption, on)
+        }
+        HitId::ConfigChoice(w, k, o) => {
+            let field = ui
+                .widgets
+                .get(*w)?
+                .manifest
+                .config
+                .iter()
+                .find(|f| &f.key == k)?;
+            let option = field.options.get(*o)?;
+            let current = config_value(ui, *w, k).unwrap_or_default();
+            let selected_idx = field
+                .options
+                .iter()
+                .position(|opt| opt.value == current)
+                .unwrap_or(0);
+            Description::radio(
+                option.label.clone(),
+                selected_idx == *o,
+                radio_group(format!("w{w}:choice:{k}"), &field.label),
+            )
+        }
+        HitId::ConfigNumberDec(w, k) | HitId::ConfigNumberInc(w, k) => {
+            let (label, _) = config_label(ui, *w, k);
+            let (name, unit) = split_label_unit(&label);
+            let value = config_value(ui, *w, k).unwrap_or_default();
+            let verb = if matches!(hit, HitId::ConfigNumberInc(..)) {
+                "增加"
+            } else {
+                "減少"
+            };
+            let help = if unit.is_empty() {
+                format!("目前 {value}")
+            } else {
+                format!("目前 {value} {unit}")
+            };
+            Description::button(format!("{verb}「{name}」"), help)
+        }
+        HitId::ConfigTextEdit(w, k) => {
+            let (label, _) = config_label(ui, *w, k);
+            let value = config_value(ui, *w, k).unwrap_or_default().trim();
+            // 密鑰與私人網址不朗讀內容（與畫面上的遮罩一致）
+            let shown = if value.is_empty() {
+                "未設定"
+            } else if is_sensitive_config_key(k) {
+                "已設定"
+            } else {
+                value
+            };
+            Description::button(format!("{label}：編輯…"), shown)
+        }
+        HitId::WidgetAction(w, a) => {
+            let manifest = &ui.widgets.get(*w)?.manifest;
+            let (_, act) = manager_action_indices(manifest)
+                .into_iter()
+                .find(|(idx, _)| idx == a)?;
+            let row = act.label.trim_end_matches(['…', '.']);
+            let button = act.effective_button_label();
+            let name = if row == button.trim_end_matches(['…', '.']) {
+                button.to_string()
+            } else {
+                format!("{row}：{button}")
+            };
+            Description::button(name, "")
+        }
+        HitId::WidgetUninstall(w) => {
+            let name = widget_name(ui, *w);
+            if ui.active_tab == MANAGER_FIRST_WIDGET_TAB + w {
+                Description::button("移除小工具", format!("從桌面與清單移除「{name}」"))
+            } else {
+                Description::button(format!("移除「{name}」"), "")
+            }
+        }
+        _ => return None,
+    };
+    Some(d)
+}
+
+/// 命中區的名稱、角色與狀態。
+fn describe(ui: &ManagerUiState, hit: &HitId) -> Description {
+    if let HitId::ThemeSeg(i) = hit {
+        let selected = theme_to_seg_index(ui.theme_follows_system, ui.preferred_theme) == *i;
+        let mut d = Description::radio(
+            THEME_SEG_LABELS.get(*i).copied().unwrap_or("外觀"),
+            selected,
+            radio_group("group:theme".to_string(), "外觀"),
+        );
+        if ui.system_high_contrast {
+            d.help = "由系統高對比控制".to_string();
+        }
+        return d;
+    }
+    describe_system_toggle(ui, hit)
+        .or_else(|| describe_gallery(ui, hit))
+        .or_else(|| describe_package_button(ui, hit))
+        .or_else(|| describe_widget_control(ui, hit))
+        .unwrap_or_else(|| Description::button(hit_key(hit), ""))
+}
+
+/// 控制項的視覺範圍與焦點環形狀（由命中區推算：開關列的命中區是整列、分段與增減器的命中區比圖形大）。
+fn visual_and_ring(hit: &HitId, bounds: FocusRect, role: Role) -> (FocusRect, RingShape) {
+    match (hit, role) {
+        (HitId::ConfigNumberDec(..), _) => {
+            let half = FocusRect::new(
+                bounds.left + 6.0,
+                bounds.top,
+                bounds.right,
+                bounds.bottom - 6.0,
+            );
+            let stepper = FocusRect::new(
+                half.left,
+                half.top - STEPPER_H * 0.5,
+                half.right,
+                half.bottom,
+            );
+            (half, RingShape::StepperHalf { stepper })
+        }
+        (HitId::ConfigNumberInc(..), _) => {
+            let half = FocusRect::new(
+                bounds.left + 6.0,
+                bounds.top + 6.0,
+                bounds.right,
+                bounds.bottom,
+            );
+            let stepper = FocusRect::new(
+                half.left,
+                half.top,
+                half.right,
+                half.bottom + STEPPER_H * 0.5,
+            );
+            (half, RingShape::StepperHalf { stepper })
+        }
+        (_, Role::Toggle) => {
+            let right = bounds.right - CARD_PAD;
+            let top = bounds.top + (bounds.height() - TOGGLE_H) * 0.5;
+            (
+                FocusRect::new(right - TOGGLE_W, top, right, top + TOGGLE_H),
+                RingShape::Outset {
+                    radius: TOGGLE_H * 0.5,
+                },
+            )
+        }
+        (_, Role::Radio) => (
+            FocusRect::new(
+                bounds.left + 2.0,
+                bounds.top + 4.0,
+                bounds.right - 2.0,
+                bounds.bottom - 4.0,
+            ),
+            RingShape::Inset { radius: 5.0 },
+        ),
+        (_, Role::TabItem) => (
+            bounds,
+            RingShape::Inset {
+                radius: SIDEBAR_PILL_RADIUS,
+            },
+        ),
+        (_, Role::ListItem) => (bounds, RingShape::Inset { radius: 8.0 }),
+        (HitId::CloseButton, _) => (bounds, RingShape::Outset { radius: 10.0 }),
+        // 縮圖的焦點環沿著縮小後的卡片圓角
+        (HitId::GalleryAdd(..), _) => (
+            bounds,
+            RingShape::Outset {
+                radius: deskkit_common::CARD_CORNER_RADIUS_DIP * gallery::THUMB_SCALE,
+            },
+        ),
+        (HitId::GallerySearch, _) => (
+            bounds,
+            RingShape::Outset {
+                radius: SEARCH_RADIUS,
+            },
+        ),
+        _ => (bounds, RingShape::Outset { radius: 6.0 }),
+    }
+}
+
+fn hit_item(ui: &ManagerUiState, zone: &HitZone, region: Region, enabled: bool) -> A11yItem {
+    let d = describe(ui, &zone.id);
+    let bounds = to_rect(zone.rect);
+    let (rect, ring) = visual_and_ring(&zone.id, bounds, d.role);
+    A11yItem {
+        key: hit_key(&zone.id),
+        hit: Some(zone.id.clone()),
+        role: d.role,
+        name: d.name,
+        help: d.help,
+        rect,
+        bounds,
+        enabled,
+        focusable: zone.id != HitId::CloseButton,
+        toggled: d.toggled,
+        selected: d.selected,
+        // 一般群組（小工具庫區塊）只是結構：裡面的按鈕各自是停駐點，不依容器分組
+        focus_group: d.focus_group.or_else(|| {
+            d.container
+                .as_ref()
+                .filter(|c| c.kind != ContainerKind::Group)
+                .map(|c| c.key.clone())
+        }),
+        container: d.container,
+        region,
+        ring,
+        live: false,
+    }
+}
+
+/// 內容區的命中區所在的區域：小工具庫清單內的項目被固定頁首遮住的部分不可見。
+fn content_region(ui: &ManagerUiState, hit: &HitId) -> Region {
+    if ui.in_gallery_list(hit) {
+        Region::GalleryList
+    } else {
+        Region::Content
+    }
+}
+
+fn text_item(zone: &InfoZone, region: Region) -> A11yItem {
+    A11yItem {
+        key: zone.key.clone(),
+        hit: None,
+        role: Role::Text,
+        name: zone.name.clone(),
+        help: zone.help.clone(),
+        rect: zone.rect,
+        bounds: zone.rect,
+        enabled: true,
+        focusable: false,
+        toggled: None,
+        selected: None,
+        container: None,
+        focus_group: None,
+        region,
+        ring: RingShape::Outset { radius: 0.0 },
+        live: zone.live,
+    }
+}
+
+/// 側邊欄頂端（進場位移）。
+fn slide_y(ui: &ManagerUiState) -> f32 {
+    (1.0 - ui.entrance.current) * 10.0
+}
+
+/// 側邊欄：固定分頁 + 每個小工具一頁（依「顯示中」「未顯示」分組排序，分組小標為文字；
+/// 包含捲出可視範圍的列，鍵盤才能到達）。
+fn sidebar_items(ui: &ManagerUiState) -> Vec<A11yItem> {
+    let slide = slide_y(ui);
+    let container = Container {
+        key: "sidebar".to_string(),
+        name: "側邊欄".to_string(),
+        kind: ContainerKind::TabList,
+    };
+    let tab_item = |tab: usize, rect: FocusRect, region: Region| {
+        let (name, help) = if let Some(label) = SYS_NAV_LABELS.get(tab) {
+            ((*label).to_string(), String::new())
+        } else {
+            let w = tab - MANAGER_FIRST_WIDGET_TAB;
+            (
+                widget_name(ui, w),
+                if ui.widgets.get(w).is_some_and(|e| e.enabled) {
+                    "顯示在桌面上".to_string()
+                } else {
+                    String::new()
+                },
+            )
+        };
+        A11yItem {
+            key: format!("nav:{tab}"),
+            hit: Some(HitId::NavTab(tab)),
+            role: Role::TabItem,
+            name,
+            help,
+            rect,
+            bounds: rect,
+            enabled: true,
+            focusable: true,
+            toggled: None,
+            selected: Some(ui.active_tab == tab),
+            container: Some(container.clone()),
+            focus_group: Some(container.key.clone()),
+            region,
+            ring: RingShape::Inset {
+                radius: SIDEBAR_PILL_RADIUS,
+            },
+            live: false,
+        }
+    };
+    let mut items: Vec<A11yItem> = (0..MANAGER_FIRST_WIDGET_TAB)
+        .map(|tab| {
+            let top = sidebar_sys_y(tab) + slide;
+            let rect = FocusRect::new(10.0, top, SIDEBAR_WIDTH_DIP - 10.0, top + SIDEBAR_ROW_H);
+            tab_item(tab, rect, Region::Sidebar)
+        })
+        .collect();
+    let list_top = SIDEBAR_LIST_TOP + slide - ui.sidebar_scroll.current;
+    for &(row, local_y) in &ui.sidebar.rows {
+        let top = list_top + local_y;
+        match row {
+            SidebarRow::Widget(w) => {
+                let rect = FocusRect::new(10.0, top, SIDEBAR_WIDTH_DIP - 10.0, top + SIDEBAR_ROW_H);
+                items.push(tab_item(
+                    MANAGER_FIRST_WIDGET_TAB + w,
+                    rect,
+                    Region::SidebarList,
+                ));
+            }
+            SidebarRow::Header(group) => {
+                let rect = FocusRect::new(
+                    18.0,
+                    top + 6.0,
+                    SIDEBAR_WIDTH_DIP - 10.0,
+                    top + gallery::SIDEBAR_HEADER_H - 2.0,
+                );
+                let zone = InfoZone {
+                    key: format!("sidebar:{}", group.label()),
+                    name: group.label().to_string(),
+                    help: String::new(),
+                    rect,
+                    live: false,
+                };
+                items.push(text_item(&zone, Region::SidebarList));
+            }
+        }
+    }
+    items
+}
+
+/// 依閱讀順序排序項目（以控制項的視覺範圍為準）。
+fn sort_items(items: &mut Vec<A11yItem>) {
+    let mut order: Vec<FocusItem<usize>> = items
+        .iter()
+        .enumerate()
+        .map(|(i, it)| FocusItem {
+            key: i,
+            group: None,
+            // 同一列的縮圖高矮不一、底部對齊：以底緣排序，閱讀與方向鍵順序才會由左到右
+            rect: if matches!(it.hit, Some(HitId::GalleryAdd(..))) {
+                FocusRect::new(
+                    it.rect.left,
+                    it.rect.bottom - 1.0,
+                    it.rect.right,
+                    it.rect.bottom,
+                )
+            } else {
+                it.rect
+            },
+            enabled: true,
+            selected: false,
+        })
+        .collect();
+    sort_reading_order(&mut order);
+    let mut taken: Vec<Option<A11yItem>> = items.drain(..).map(Some).collect();
+    items.extend(
+        order
+            .iter()
+            .filter_map(|o| taken.get_mut(o.key).and_then(Option::take)),
+    );
+}
+
+/// 同一個識別碼出現多次（例如每個載入失敗列都有「日誌」）時，第二個起加上序號。
+fn dedupe_keys(items: &mut [A11yItem]) {
+    let mut seen: HashSet<String> = HashSet::with_capacity(items.len());
+    for item in items {
+        if seen.insert(item.key.clone()) {
+            continue;
+        }
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("{}#{n}", item.key);
+            if seen.insert(candidate.clone()) {
+                item.key = candidate;
+                break;
+            }
+            n += 1;
+        }
+    }
+}
+
+/// 由最近一次繪製的命中區與介面狀態產生全部項目（依焦點順序：視窗按鈕 → 側邊欄 → 內容由上到下、由左到右）。
+pub fn collect_items(ui: &ManagerUiState) -> Vec<A11yItem> {
+    let mut out: Vec<A11yItem> = Vec::with_capacity(ui.hits.len() + ui.widgets.len() + 4);
+    if ui.consent.is_some() {
+        out.extend(ui.info_zones.iter().map(|z| text_item(z, Region::Dialog)));
+        out.extend(
+            ui.hits
+                .iter()
+                .filter(|z| matches!(z.id, HitId::ConsentCancel | HitId::ConsentInstall))
+                .map(|z| hit_item(ui, z, Region::Dialog, true)),
+        );
+        sort_items(&mut out);
+        dedupe_keys(&mut out);
+        return out;
+    }
+    if let Some(close) = ui.hits.iter().find(|z| z.id == HitId::CloseButton) {
+        out.push(hit_item(ui, close, Region::Chrome, true));
+    }
+    out.extend(sidebar_items(ui));
+    let mut content: Vec<A11yItem> = ui
+        .hits
+        .iter()
+        .filter(|z| match z.id {
+            HitId::TitleDrag | HitId::CloseButton => false,
+            // 側邊欄的列已由狀態產生（含捲出範圍的列）
+            HitId::NavTab(_) => z.rect.left >= SIDEBAR_WIDTH_DIP,
+            _ => true,
+        })
+        .map(|z| hit_item(ui, z, content_region(ui, &z.id), true))
+        .chain(
+            ui.inert_hits
+                .iter()
+                .map(|z| hit_item(ui, z, Region::Content, false)),
+        )
+        .chain(ui.info_zones.iter().map(|z| {
+            // 小工具庫清單內的文字（載入失敗原因、找不到結果）隨清單捲動
+            let in_list = ui.active_tab == MANAGER_TAB_GALLERY && z.key.starts_with('g');
+            text_item(
+                z,
+                if in_list {
+                    Region::GalleryList
+                } else {
+                    Region::Content
+                },
+            )
+        }))
+        .collect();
+    sort_items(&mut content);
+    out.extend(content);
+    dedupe_keys(&mut out);
+    out
+}
+
+/// 鍵盤焦點模型的輸入：可聚焦的項目；同一容器（側邊欄、分段控制、清單）為同一分組。
+pub fn focus_items(items: &[A11yItem]) -> Vec<FocusItem<String>> {
+    let mut groups: Vec<&str> = Vec::new();
+    items
+        .iter()
+        .filter(|i| i.focusable)
+        .map(|i| {
+            let group = i.focus_group.as_deref().map(|key| {
+                let idx = groups.iter().position(|g| *g == key).unwrap_or_else(|| {
+                    groups.push(key);
+                    groups.len() - 1
+                });
+                u32::try_from(idx).unwrap_or(u32::MAX)
+            });
+            FocusItem {
+                key: i.key.clone(),
+                group,
+                rect: i.rect,
+                enabled: i.enabled,
+                selected: i.selected.unwrap_or(false),
+            }
+        })
+        .collect()
+}
+
+/// 重繪後更新項目清單並同步焦點（同意面板開啟時焦點移到「取消」並限制在面板內）。
+pub fn refresh(ui: &mut ManagerUiState) {
+    ui.a11y_items = collect_items(ui);
+    let items = focus_items(&ui.a11y_items);
+    let dialog_default = ui.consent.is_some().then(|| CONSENT_CANCEL_KEY.to_string());
+    let _ = ui.focus.sync(&items, dialog_default.as_ref());
+}
+
+/// 視窗座標中的可視範圍：側邊欄小工具清單與右側內容會捲動，超出的部分被裁掉。
+pub fn region_viewport(region: Region) -> FocusRect {
+    match region {
+        Region::SidebarList => FocusRect::new(
+            0.0,
+            SIDEBAR_LIST_TOP,
+            SIDEBAR_WIDTH_DIP,
+            MANAGER_HEIGHT_DIP - SIDEBAR_LIST_BOTTOM_INSET,
+        ),
+        Region::Content => FocusRect::new(
+            SIDEBAR_WIDTH_DIP + 1.0,
+            0.0,
+            MANAGER_WIDTH_DIP,
+            MANAGER_HEIGHT_DIP,
+        ),
+        Region::GalleryList => FocusRect::new(
+            SIDEBAR_WIDTH_DIP + 1.0,
+            GALLERY_LIST_TOP,
+            MANAGER_WIDTH_DIP,
+            MANAGER_HEIGHT_DIP,
+        ),
+        Region::Chrome | Region::Sidebar | Region::Dialog => {
+            FocusRect::new(0.0, 0.0, MANAGER_WIDTH_DIP, MANAGER_HEIGHT_DIP)
+        }
+    }
+}
+
+/// 要讓 `rect` 完整出現在 `viewport` 內（上下各留 `margin`）需要捲動的距離（正值往下捲）；已在範圍內時為 0。
+pub fn scroll_delta_into_view(rect: FocusRect, viewport: FocusRect, margin: f32) -> f32 {
+    let top = viewport.top + margin;
+    let bottom = viewport.bottom - margin;
+    if rect.top < top {
+        rect.top - top
+    } else if rect.bottom > bottom {
+        // 比可視範圍還高的項目：對齊上緣
+        (rect.bottom - bottom).min(rect.top - top)
+    } else {
+        0.0
+    }
+}
+
+/// 同意面板開頭的說明（版本、作者、來源與警告）；畫面與螢幕閱讀器共用。
+pub fn consent_detail_lines(view: &ManagerConsentView) -> Vec<String> {
+    let summary = &view.summary;
+    let mut lines = vec![
+        summary
+            .replace_line()
+            .unwrap_or_else(|| format!("版本 v{}（全新安裝）", summary.version)),
+        match &summary.author {
+            Some(author) => format!("作者：{author}（{AUTHOR_UNVERIFIED_NOTE}）"),
+            None => format!("作者：未署名（{AUTHOR_UNVERIFIED_NOTE}）"),
+        },
+        format!("來源：{}", view.source_dir),
+    ];
+    if summary.claims_official_id {
+        lines.push(OFFICIAL_ID_WARNING.to_string());
+    }
+    lines
+}
+
+/// 同意面板的標題。
+pub fn consent_title(view: &ManagerConsentView) -> String {
+    format!("要安裝「{}」嗎？", view.summary.name)
+}
+
+/// 同意面板繪製後的資訊區域：標題（含版本、作者、來源）與每一列權限。
+///
+/// `row_heights` 為每列高度，`list_top` 為清單頂端（未捲動），`list_view` 為清單可見高度。
+pub fn consent_info_zones(
+    view: &ManagerConsentView,
+    sheet: FocusRect,
+    row_heights: &[f32],
+    list_top: f32,
+    list_view: f32,
+    scroll: f32,
+) -> Vec<InfoZone> {
+    let mut zones = vec![InfoZone {
+        key: "consent:title".to_string(),
+        name: consent_title(view),
+        help: consent_detail_lines(view).join("；"),
+        rect: FocusRect::new(
+            sheet.left + 22.0,
+            sheet.top + 20.0,
+            sheet.right - 22.0,
+            sheet.top + 42.0,
+        ),
+        live: false,
+    }];
+    let summary = &view.summary;
+    zones.push(InfoZone {
+        key: "consent:section".to_string(),
+        name: super::consent_section_title(summary),
+        help: String::new(),
+        rect: FocusRect::new(
+            sheet.left + 22.0,
+            list_top - 24.0,
+            sheet.right - 22.0,
+            list_top - 6.0,
+        ),
+        live: false,
+    });
+    let mut top = list_top - scroll;
+    for (i, (item, h)) in summary.items.iter().zip(row_heights).enumerate() {
+        let mut help = item.detail.clone();
+        if item.high_risk {
+            help = format!("{}；{help}", deskkit_common::consent::HIGH_RISK_MARK);
+        }
+        if item.newly_added {
+            help = format!("新增；{help}");
+        }
+        let rect = FocusRect::new(sheet.left + 14.0, top, sheet.right - 14.0, top + h);
+        // 捲出清單範圍的列仍提供（螢幕閱讀器可逐項朗讀），範圍裁到清單內
+        let visible = FocusRect::new(rect.left, list_top, rect.right, list_top + list_view);
+        zones.push(InfoZone {
+            key: format!("consent:permission:{i}"),
+            name: item.title.clone(),
+            help: help.trim_end_matches('；').to_string(),
+            rect: rect
+                .intersect(&visible)
+                .unwrap_or_else(|| FocusRect::new(rect.left, rect.top, rect.right, rect.top)),
+            live: false,
+        });
+        top += h;
+    }
+    if !summary.removed_titles.is_empty() {
+        let y = list_top + list_view + 6.0;
+        zones.push(InfoZone {
+            key: "consent:removed".to_string(),
+            name: format!("不再需要：{}", summary.removed_titles.join("、")),
+            help: String::new(),
+            rect: FocusRect::new(sheet.left + 22.0, y, sheet.right - 22.0, y + 18.0),
+            live: false,
+        });
+    }
+    zones
+}
+
+// ---------------------------------------------------------------------------------------------
+// UI Automation 節點樹快照
+// ---------------------------------------------------------------------------------------------
+
+/// UIA 節點的角色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeRole {
+    /// 視窗（根；名稱與控制類型由視窗本身提供）
+    Root,
+    /// 右側內容（Pane，可捲動）
+    Pane,
+    /// 安裝同意面板（Pane + `IsDialog`）
+    Dialog,
+    /// 項目容器
+    Container(ContainerKind),
+    /// 一般項目
+    Item(Role),
+}
+
+/// 捲動狀態（DIP）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollInfo {
+    /// 目前捲動位移
+    pub offset: f32,
+    /// 可捲動的最大值
+    pub max: f32,
+    /// 可視高度
+    pub view: f32,
+}
+
+/// UIA 節點。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeNode {
+    /// 穩定識別碼（`RuntimeId` 與 `AutomationId` 由此產生）
+    pub key: String,
+    /// 父節點索引（根為 `None`）
+    pub parent: Option<usize>,
+    /// 子節點索引（依閱讀順序）
+    pub children: Vec<usize>,
+    /// 角色
+    pub role: NodeRole,
+    /// 名稱
+    pub name: String,
+    /// 補充說明
+    pub help: String,
+    /// 範圍（視窗用戶區 DIP）
+    pub bounds: FocusRect,
+    /// 可視範圍（超出者為 Offscreen）
+    pub viewport: FocusRect,
+    /// 是否可用
+    pub enabled: bool,
+    /// 是否可取得鍵盤焦點
+    pub focusable: bool,
+    /// 開關狀態
+    pub toggled: Option<bool>,
+    /// 選取狀態
+    pub selected: Option<bool>,
+    /// 內容改變時主動朗讀
+    pub live: bool,
+    /// 捲動狀態（可捲動的容器）
+    pub scroll: Option<ScrollInfo>,
+    /// 由原生子視窗代管的節點（搜尋欄）：該子視窗的視窗代碼，UIA 會合併它的原生提供者（值與文字模式）
+    pub hosted_hwnd: isize,
+}
+
+impl TreeNode {
+    fn new(key: &str, role: NodeRole, name: String) -> Self {
+        Self {
+            key: key.to_string(),
+            parent: None,
+            children: Vec::new(),
+            role,
+            name,
+            help: String::new(),
+            bounds: FocusRect::default(),
+            viewport: FocusRect::new(0.0, 0.0, MANAGER_WIDTH_DIP, MANAGER_HEIGHT_DIP),
+            enabled: true,
+            focusable: false,
+            toggled: None,
+            selected: None,
+            live: false,
+            scroll: None,
+            hosted_hwnd: 0,
+        }
+    }
+
+    fn from_item(item: &A11yItem) -> Self {
+        Self {
+            help: item.help.clone(),
+            bounds: item.bounds,
+            viewport: region_viewport(item.region),
+            enabled: item.enabled,
+            focusable: item.focusable && item.enabled,
+            toggled: item.toggled,
+            selected: item.selected,
+            live: item.live,
+            ..Self::new(&item.key, NodeRole::Item(item.role), item.name.clone())
+        }
+    }
+
+    /// 可視部分（完全捲出可視範圍時為 `None`）。
+    #[must_use]
+    pub fn visible_bounds(&self) -> Option<FocusRect> {
+        self.bounds.intersect(&self.viewport)
+    }
+
+    /// 是否支援 Invoke。
+    #[must_use]
+    pub const fn invokable(&self) -> bool {
+        matches!(self.role, NodeRole::Item(Role::Button | Role::ListItem))
+    }
+
+    /// 是否支援 `SelectionItem`。
+    #[must_use]
+    pub const fn selectable(&self) -> bool {
+        matches!(self.role, NodeRole::Item(Role::Radio | Role::TabItem))
+    }
+
+    /// 是否支援 Selection（選項容器）。
+    #[must_use]
+    pub const fn selection_container(&self) -> bool {
+        matches!(
+            self.role,
+            NodeRole::Container(ContainerKind::TabList | ContainerKind::RadioGroup)
+        )
+    }
+}
+
+/// UIA 節點樹快照（索引 0 為根）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct A11yTree {
+    /// 全部節點
+    pub nodes: Vec<TreeNode>,
+    /// 鍵盤焦點所在節點的識別碼
+    pub focus: Option<String>,
+    /// 視窗是否在前景（不在前景時沒有節點擁有鍵盤焦點）
+    pub window_active: bool,
+    /// DIP → 實體像素倍率
+    pub scale: f32,
+}
+
+impl Default for A11yTree {
+    fn default() -> Self {
+        Self {
+            nodes: vec![TreeNode::new("root", NodeRole::Root, String::new())],
+            focus: None,
+            window_active: true,
+            scale: 1.0,
+        }
+    }
+}
+
+impl A11yTree {
+    /// 依識別碼找節點。
+    #[must_use]
+    pub fn find(&self, key: &str) -> Option<usize> {
+        self.nodes.iter().position(|n| n.key == key)
+    }
+
+    fn push(&mut self, parent: usize, mut node: TreeNode) -> usize {
+        node.parent = Some(parent);
+        let idx = self.nodes.len();
+        self.nodes.push(node);
+        if let Some(p) = self.nodes.get_mut(parent) {
+            p.children.push(idx);
+        }
+        idx
+    }
+
+    /// 由項目清單建立節點樹。
+    #[must_use]
+    pub fn build(items: &[A11yItem], context: &TreeContext) -> Self {
+        let mut tree = Self {
+            focus: context.focus.clone(),
+            window_active: context.window_active,
+            scale: context.scale,
+            ..Self::default()
+        };
+        if let Some(dialog) = &context.dialog {
+            let mut node = TreeNode::new("dialog", NodeRole::Dialog, dialog.name.clone());
+            node.help.clone_from(&dialog.help);
+            node.scroll = dialog.scroll;
+            let d = tree.push(0, node);
+            for item in items {
+                tree.push(d, TreeNode::from_item(item));
+            }
+            tree.finish_bounds();
+            return tree;
+        }
+        let mut sidebar: Option<usize> = None;
+        let mut pane_idx: Option<usize> = None;
+        let mut containers: Vec<(String, usize)> = Vec::new();
+        for item in items {
+            let parent = match item.region {
+                Region::Chrome | Region::Dialog => 0,
+                Region::Sidebar | Region::SidebarList => *sidebar.get_or_insert_with(|| {
+                    let mut node = TreeNode::new(
+                        "sidebar",
+                        NodeRole::Container(ContainerKind::TabList),
+                        "側邊欄".to_string(),
+                    );
+                    node.scroll = Some(context.sidebar_scroll);
+                    tree.push(0, node)
+                }),
+                Region::Content | Region::GalleryList => {
+                    let pane = *pane_idx.get_or_insert_with(|| {
+                        let mut node =
+                            TreeNode::new("content", NodeRole::Pane, context.page_title.clone());
+                        node.scroll = Some(context.content_scroll);
+                        node.viewport = region_viewport(Region::Content);
+                        tree.push(0, node)
+                    });
+                    match &item.container {
+                        Some(c) => {
+                            if let Some((_, idx)) = containers.iter().find(|(k, _)| *k == c.key) {
+                                *idx
+                            } else {
+                                let mut node = TreeNode::new(
+                                    &c.key,
+                                    NodeRole::Container(c.kind),
+                                    c.name.clone(),
+                                );
+                                node.viewport = region_viewport(Region::Content);
+                                let idx = tree.push(pane, node);
+                                containers.push((c.key.clone(), idx));
+                                idx
+                            }
+                        }
+                        None => pane,
+                    }
+                }
+            };
+            let mut node = TreeNode::from_item(item);
+            if item.key == SEARCH_KEY {
+                node.hosted_hwnd = context.search_hwnd;
+            }
+            tree.push(parent, node);
+        }
+        tree.finish_bounds();
+        tree
+    }
+
+    /// 容器的範圍為子節點範圍的聯集（由下往上）。
+    fn finish_bounds(&mut self) {
+        for idx in (1..self.nodes.len()).rev() {
+            let Some(node) = self.nodes.get(idx) else {
+                continue;
+            };
+            if node.children.is_empty() {
+                continue;
+            }
+            let union = node
+                .children
+                .iter()
+                .filter_map(|&c| self.nodes.get(c).map(|n| n.bounds))
+                .reduce(|a, b| {
+                    FocusRect::new(
+                        a.left.min(b.left),
+                        a.top.min(b.top),
+                        a.right.max(b.right),
+                        a.bottom.max(b.bottom),
+                    )
+                });
+            if let (Some(union), Some(node)) = (union, self.nodes.get_mut(idx)) {
+                if matches!(node.role, NodeRole::Pane) {
+                    // 內容窗格的範圍就是它的可視範圍
+                    node.bounds = node.viewport;
+                } else {
+                    node.bounds = union;
+                }
+            }
+        }
+    }
+
+    /// 包含點 `(x, y)`（DIP）的最深節點；只看可見的部分。點不在任何節點內時回傳根（0）。
+    #[must_use]
+    pub fn hit_test(&self, x: f32, y: f32) -> usize {
+        let mut current = 0usize;
+        loop {
+            let Some(node) = self.nodes.get(current) else {
+                return 0;
+            };
+            let next = node.children.iter().rev().copied().find(|&c| {
+                self.nodes
+                    .get(c)
+                    .and_then(TreeNode::visible_bounds)
+                    .is_some_and(|b| b.contains(x, y))
+            });
+            match next {
+                Some(c) => current = c,
+                None => return current,
+            }
+        }
+    }
+}
+
+/// 建立節點樹時需要的頁面資訊。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeContext {
+    /// 目前頁面標題（內容窗格的名稱）
+    pub page_title: String,
+    /// 同意面板（開啟時）
+    pub dialog: Option<DialogInfo>,
+    /// 內容捲動狀態
+    pub content_scroll: ScrollInfo,
+    /// 側邊欄捲動狀態
+    pub sidebar_scroll: ScrollInfo,
+    /// 鍵盤焦點
+    pub focus: Option<String>,
+    /// 視窗是否在前景
+    pub window_active: bool,
+    /// DIP → 實體像素倍率
+    pub scale: f32,
+    /// 原生搜尋欄的視窗代碼（0 = 沒有）
+    pub search_hwnd: isize,
+}
+
+/// 同意面板節點的資訊。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DialogInfo {
+    /// 標題
+    pub name: String,
+    /// 說明
+    pub help: String,
+    /// 權限清單的捲動狀態
+    pub scroll: Option<ScrollInfo>,
+}
+
+/// 由介面狀態產生節點樹的頁面資訊。
+pub fn tree_context(ui: &ManagerUiState, scale: f32) -> TreeContext {
+    let page_title = match ui.active_tab {
+        tab if tab < MANAGER_FIRST_WIDGET_TAB => SYS_NAV_LABELS
+            .get(tab)
+            .copied()
+            .unwrap_or_default()
+            .to_string(),
+        tab => widget_name(ui, tab - MANAGER_FIRST_WIDGET_TAB),
+    };
+    let list_view = SIDEBAR_LIST_VIEW_H;
+    TreeContext {
+        page_title,
+        dialog: ui.consent.as_ref().map(|view| DialogInfo {
+            name: consent_title(view),
+            help: consent_detail_lines(view).join("；"),
+            scroll: (ui.consent_scroll_max > 0.0).then_some(ScrollInfo {
+                offset: ui.consent_scroll,
+                max: ui.consent_scroll_max,
+                view: ui.consent_list_view,
+            }),
+        }),
+        content_scroll: ScrollInfo {
+            offset: ui.content_scroll.current,
+            max: compute_max_content_scroll(ui),
+            view: MANAGER_HEIGHT_DIP,
+        },
+        sidebar_scroll: ScrollInfo {
+            offset: ui.sidebar_scroll.current,
+            max: compute_max_sidebar_scroll(&ui.sidebar),
+            view: list_view,
+        },
+        focus: ui.focus.current.clone(),
+        window_active: ui.window_active,
+        scale,
+        search_hwnd: ui.search_hwnd,
+    }
+}
+
+/// 預覽圖要示範焦點環的控制項。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewFocusTarget {
+    /// 側邊欄第 n 列
+    Sidebar(usize),
+    /// 小工具庫第一個區塊的第 n 個縮圖
+    GalleryThumbnail(usize),
+    /// 頁面上第一個開關
+    FirstToggle,
+    /// 頁面上第一個按鈕
+    FirstButton,
+    /// 頁面上第一個分段控制的第 n 段
+    Segment(usize),
+    /// 同意面板的「取消」
+    ConsentCancel,
+}
+
+/// 預覽用：找出要聚焦的項目。
+pub fn resolve_preview_focus(items: &[A11yItem], target: PreviewFocusTarget) -> Option<String> {
+    let found = match target {
+        PreviewFocusTarget::Sidebar(tab) => {
+            let key = format!("nav:{tab}");
+            items.iter().find(|i| i.key == key)
+        }
+        PreviewFocusTarget::GalleryThumbnail(n) => {
+            let group = items
+                .iter()
+                .find(|i| matches!(i.hit, Some(HitId::GalleryAdd(..))))
+                .and_then(|i| i.focus_group.as_ref())?;
+            items
+                .iter()
+                .filter(|i| i.focus_group.as_ref() == Some(group))
+                .nth(n)
+        }
+        PreviewFocusTarget::FirstToggle => items
+            .iter()
+            .find(|i| i.role == Role::Toggle && i.region == Region::Content),
+        PreviewFocusTarget::FirstButton => items
+            .iter()
+            .find(|i| i.role == Role::Button && i.focusable && i.region == Region::Content),
+        PreviewFocusTarget::Segment(n) => {
+            let first_group = items
+                .iter()
+                .find(|i| i.role == Role::Radio && i.enabled)
+                .and_then(|i| i.container.as_ref())?;
+            items
+                .iter()
+                .filter(|i| i.container.as_ref() == Some(first_group))
+                .nth(n)
+        }
+        PreviewFocusTarget::ConsentCancel => items.iter().find(|i| i.key == CONSENT_CANCEL_KEY),
+    };
+    found.map(|i| i.key.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use deskkit_common::package::PackageSource;
+    use deskkit_common::{ThemeMode, WidgetManifest, WidgetSize, build_consent_summary};
+    use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+
+    use super::super::{
+        AutostartView, MANAGER_TAB_APPEARANCE, ManagerCenterInput, ManagerWidgetEntry,
+    };
+    use super::*;
+    use crate::focus::{TabDirection, next_tab_stop};
+
+    fn manifest() -> WidgetManifest {
+        WidgetManifest::from_toml_str(
+            r#"
+[widget]
+id = "com.example.weather"
+name = "天氣"
+version = "1.2.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2", "medium_4x2"]
+default_size = "small_2x2"
+description = "目前天氣"
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 60000
+
+[permissions]
+network_http = ["api.example.com"]
+
+[[config]]
+key = "show_feels"
+label = "顯示體感溫度"
+description = "在溫度下方顯示體感溫度"
+type = "bool"
+default = "true"
+
+[[config]]
+key = "units"
+label = "單位"
+type = "choice"
+default = "c"
+options = [{ value = "c", label = "攝氏" }, { value = "f", label = "華氏" }]
+
+[[config]]
+key = "interval"
+label = "更新間隔（分鐘）"
+type = "number"
+default = "15"
+min = 5
+max = 60
+step = 5
+
+[[config]]
+key = "api_token"
+label = "API 權杖"
+type = "text"
+default = ""
+"#,
+        )
+        .expect("manifest")
+    }
+
+    fn input() -> ManagerCenterInput {
+        let manifest = manifest();
+        let mut values = BTreeMap::new();
+        values.insert("api_token".to_string(), "secret-value".to_string());
+        values.insert("units".to_string(), "f".to_string());
+        ManagerCenterInput {
+            theme: ThemeMode::Dark,
+            theme_follows_system: false,
+            system_light: false,
+            system_high_contrast: false,
+            high_contrast_palette: None,
+            show_welcome: false,
+            initial_widget_id: None,
+            pending_consent: None,
+            locked: true,
+            hidden_all: false,
+            sonoma_fade: false,
+            topology_summary: String::new(),
+            health_summary: String::new(),
+            wireless_summary: String::new(),
+            widgets: vec![ManagerWidgetEntry {
+                manifest,
+                source: PackageSource::Bundled,
+                enabled: true,
+                selected_size: WidgetSize::Medium4x2,
+                config_values: values,
+                status_note: None,
+                load_failed: false,
+                card_changed_settings: Vec::new(),
+                content_tag: String::new(),
+            }],
+            removed_bundled_count: 0,
+            autostart: AutostartView {
+                enabled: true,
+                caption: String::new(),
+                blocked_by_windows: false,
+            },
+        }
+    }
+
+    fn zone(id: HitId, left: f32, top: f32, right: f32, bottom: f32) -> HitZone {
+        HitZone {
+            id,
+            rect: D2D_RECT_F {
+                left,
+                top,
+                right,
+                bottom,
+            },
+        }
+    }
+
+    /// 外觀頁繪製後的命中區（與實際繪製的順序與範圍一致的縮小版）。
+    fn appearance_page() -> ManagerUiState {
+        let mut ui = ManagerUiState::from_input(&input(), false, MANAGER_TAB_APPEARANCE);
+        ui.hits = vec![
+            zone(HitId::TitleDrag, 0.0, 0.0, 820.0, 44.0),
+            zone(HitId::CloseButton, 10.0, 10.0, 30.0, 30.0),
+            zone(HitId::NavTab(0), 10.0, 44.0, 214.0, 70.0),
+            zone(HitId::NavTab(1), 10.0, 72.0, 214.0, 98.0),
+            zone(HitId::NavTab(2), 10.0, 130.0, 214.0, 156.0),
+        ];
+        for i in 0..4 {
+            #[allow(clippy::cast_precision_loss)]
+            let left = 500.0 + 70.0 * i as f32;
+            ui.hits
+                .push(zone(HitId::ThemeSeg(i), left, 64.0, left + 70.0, 96.0));
+        }
+        ui.hits
+            .push(zone(HitId::BtnResetLayout, 640.0, 150.0, 782.0, 174.0));
+        for (i, id) in [
+            HitId::ToggleLocked,
+            HitId::ToggleSonomaFade,
+            HitId::ToggleHidden,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            #[allow(clippy::cast_precision_loss)]
+            let top = 230.0 + 54.0 * i as f32;
+            ui.hits.push(zone(id, 248.0, top, 796.0, top + 54.0));
+        }
+        ui.hits
+            .push(zone(HitId::ToggleAutostart, 248.0, 420.0, 796.0, 474.0));
+        refresh(&mut ui);
+        ui
+    }
+
+    fn widget_page() -> ManagerUiState {
+        let mut ui = ManagerUiState::from_input(&input(), false, MANAGER_FIRST_WIDGET_TAB);
+        ui.hits = vec![
+            zone(HitId::CloseButton, 10.0, 10.0, 30.0, 30.0),
+            zone(HitId::WidgetEnabledToggle(0), 248.0, 54.0, 796.0, 108.0),
+            zone(HitId::WidgetSizeSeg(0, 0), 600.0, 112.0, 690.0, 144.0),
+            zone(HitId::WidgetSizeSeg(0, 1), 690.0, 112.0, 782.0, 144.0),
+            zone(
+                HitId::ConfigBool(0, "show_feels".into()),
+                248.0,
+                200.0,
+                796.0,
+                254.0,
+            ),
+            zone(
+                HitId::ConfigChoice(0, "units".into(), 0),
+                640.0,
+                258.0,
+                710.0,
+                290.0,
+            ),
+            zone(
+                HitId::ConfigChoice(0, "units".into(), 1),
+                710.0,
+                258.0,
+                782.0,
+                290.0,
+            ),
+            zone(
+                HitId::ConfigNumberDec(0, "interval".into()),
+                761.0,
+                311.0,
+                782.0,
+                328.0,
+            ),
+            zone(
+                HitId::ConfigNumberInc(0, "interval".into()),
+                761.0,
+                294.0,
+                782.0,
+                311.0,
+            ),
+            zone(
+                HitId::ConfigTextEdit(0, "api_token".into()),
+                720.0,
+                350.0,
+                782.0,
+                374.0,
+            ),
+            zone(HitId::WidgetUninstall(0), 690.0, 600.0, 796.0, 624.0),
+        ];
+        refresh(&mut ui);
+        ui
+    }
+
+    fn item<'a>(ui: &'a ManagerUiState, key: &str) -> &'a A11yItem {
+        ui.a11y_items
+            .iter()
+            .find(|i| i.key == key)
+            .expect("a11y item")
+    }
+
+    #[test]
+    fn every_item_has_a_name_and_the_right_role() {
+        for ui in [appearance_page(), widget_page()] {
+            for item in &ui.a11y_items {
+                assert!(!item.name.trim().is_empty(), "{} 沒有名稱", item.key);
+            }
+        }
+        let ui = appearance_page();
+        assert_eq!(item(&ui, "close").role, Role::Button);
+        assert!(!item(&ui, "close").focusable);
+        assert_eq!(item(&ui, "nav:0").role, Role::TabItem);
+        assert_eq!(item(&ui, "nav:0").name, "小工具庫");
+        assert_eq!(item(&ui, "nav:1").selected, Some(true));
+        assert_eq!(item(&ui, "nav:3").name, "天氣");
+        // 側邊欄的分組小標是文字（不可聚焦）
+        assert_eq!(item(&ui, "sidebar:顯示中").role, Role::Text);
+        assert_eq!(item(&ui, "theme:1").role, Role::Radio);
+        assert_eq!(item(&ui, "theme:1").name, "深色");
+        assert_eq!(item(&ui, "theme:1").selected, Some(true));
+        assert_eq!(item(&ui, "locked").role, Role::Toggle);
+        assert_eq!(item(&ui, "locked").name, "鎖定小工具位置");
+        assert_eq!(item(&ui, "locked").toggled, Some(true));
+        assert_eq!(item(&ui, "fade").toggled, Some(false));
+        assert_eq!(
+            item(&ui, "autostart").help,
+            super::super::AUTOSTART_DEFAULT_CAPTION
+        );
+        assert_eq!(item(&ui, "reset-layout").name, "重新排列小工具");
+
+        let ui = widget_page();
+        assert_eq!(item(&ui, "w0:enabled").name, "顯示在桌面");
+        assert_eq!(item(&ui, "w0:size:1").selected, Some(true));
+        assert_eq!(
+            item(&ui, "w0:cfg:show_feels").help,
+            "在溫度下方顯示體感溫度"
+        );
+        assert_eq!(item(&ui, "w0:cfg:units:1").selected, Some(true));
+        assert_eq!(item(&ui, "w0:cfg:units:1").name, "華氏");
+        assert_eq!(
+            item(&ui, "w0:cfg:units:1")
+                .container
+                .as_ref()
+                .map(|c| c.name.as_str()),
+            Some("單位")
+        );
+        assert_eq!(item(&ui, "w0:cfg:interval:inc").name, "增加「更新間隔」");
+        assert_eq!(item(&ui, "w0:cfg:interval:inc").help, "目前 15 分鐘");
+        // 權杖不朗讀內容
+        assert_eq!(item(&ui, "w0:cfg:api_token:edit").help, "已設定");
+        assert_eq!(item(&ui, "w0:uninstall").name, "移除小工具");
+    }
+
+    #[test]
+    fn toggle_focus_ring_hugs_the_switch_not_the_whole_row() {
+        let ui = appearance_page();
+        let locked = item(&ui, "locked");
+        assert!((locked.rect.width() - TOGGLE_W).abs() < 0.01);
+        assert!((locked.rect.right - (796.0 - CARD_PAD)).abs() < 0.01);
+        assert!(locked.bounds.width() > 500.0);
+        // 分段：視覺範圍比命中區小
+        let seg = item(&ui, "theme:0");
+        assert!(seg.rect.height() < seg.bounds.height());
+    }
+
+    #[test]
+    fn focus_order_is_sidebar_then_content_top_to_bottom() {
+        let ui = appearance_page();
+        let items = focus_items(&ui.a11y_items);
+        let mut order = Vec::new();
+        let mut current: Option<String> = None;
+        for _ in 0..8 {
+            current = next_tab_stop(&items, current.as_ref(), TabDirection::Forward);
+            order.push(current.clone().unwrap_or_default());
+        }
+        assert_eq!(
+            order,
+            [
+                "nav:1",
+                "theme:1",
+                "reset-layout",
+                "locked",
+                "fade",
+                "hidden",
+                "autostart",
+                "nav:1"
+            ]
+        );
+    }
+
+    #[test]
+    fn disabled_theme_selector_is_exposed_but_skipped() {
+        let mut ui = appearance_page();
+        ui.system_high_contrast = true;
+        let segs: Vec<HitZone> = ui
+            .hits
+            .iter()
+            .filter(|z| matches!(z.id, HitId::ThemeSeg(_)))
+            .cloned()
+            .collect();
+        ui.hits.retain(|z| !matches!(z.id, HitId::ThemeSeg(_)));
+        ui.inert_hits = segs;
+        refresh(&mut ui);
+        let seg = item(&ui, "theme:0");
+        assert!(!seg.enabled);
+        assert_eq!(seg.help, "由系統高對比控制");
+        let items = focus_items(&ui.a11y_items);
+        let next = next_tab_stop(&items, Some(&"nav:1".to_string()), TabDirection::Forward);
+        assert_eq!(next.as_deref(), Some("reset-layout"));
+    }
+
+    #[test]
+    fn duplicate_hits_get_unique_keys() {
+        let mut ui = appearance_page();
+        ui.hits
+            .push(zone(HitId::OpenLogFolder, 700.0, 500.0, 740.0, 524.0));
+        ui.hits
+            .push(zone(HitId::OpenLogFolder, 700.0, 540.0, 740.0, 564.0));
+        refresh(&mut ui);
+        let keys: Vec<&str> = ui.a11y_items.iter().map(|i| i.key.as_str()).collect();
+        assert!(keys.contains(&"logs"));
+        assert!(keys.contains(&"logs#2"));
+        let unique: HashSet<&str> = keys.iter().copied().collect();
+        assert_eq!(unique.len(), keys.len());
+    }
+
+    #[test]
+    fn tree_has_sidebar_content_and_radio_groups_with_correct_relations() {
+        let ui = widget_page();
+        let tree = A11yTree::build(&ui.a11y_items, &tree_context(&ui, 1.5));
+        let root = &tree.nodes[0];
+        assert_eq!(root.role, NodeRole::Root);
+        let child_keys: Vec<&str> = root
+            .children
+            .iter()
+            .map(|&c| tree.nodes[c].key.as_str())
+            .collect();
+        assert_eq!(child_keys, ["close", "sidebar", "content"]);
+        let content = tree.find("content").expect("content");
+        assert_eq!(tree.nodes[content].name, "天氣");
+        assert!(tree.nodes[content].scroll.is_some());
+        let group = tree.find("w0:choice:units").expect("units group");
+        assert_eq!(tree.nodes[group].parent, Some(content));
+        assert!(tree.nodes[group].selection_container());
+        let kids: Vec<&str> = tree.nodes[group]
+            .children
+            .iter()
+            .map(|&c| tree.nodes[c].key.as_str())
+            .collect();
+        assert_eq!(kids, ["w0:cfg:units:0", "w0:cfg:units:1"]);
+        // 每個節點：父節點的子清單包含自己、兄弟依序排列
+        for (idx, node) in tree.nodes.iter().enumerate().skip(1) {
+            let parent = node.parent.expect("parent");
+            assert!(tree.nodes[parent].children.contains(&idx));
+            assert!(!node.name.trim().is_empty(), "{} 沒有名稱", node.key);
+        }
+        // 側邊欄：每個分頁都是 TabItem，選中的是目前頁
+        let sidebar = tree.find("sidebar").expect("sidebar");
+        // 三個固定分頁 +「顯示中」小標 + 一個小工具
+        assert_eq!(tree.nodes[sidebar].children.len(), 5);
+        let selected: Vec<&str> = tree.nodes[sidebar]
+            .children
+            .iter()
+            .filter(|&&c| tree.nodes[c].selected == Some(true))
+            .map(|&c| tree.nodes[c].key.as_str())
+            .collect();
+        assert_eq!(selected, ["nav:3"]);
+        // 點選測試：開關列的任何位置都對應到開關
+        assert_eq!(tree.nodes[tree.hit_test(300.0, 80.0)].key, "w0:enabled");
+        assert_eq!(tree.nodes[tree.hit_test(100.0, 170.0)].key, "nav:3");
+        assert_eq!(tree.hit_test(-5.0, -5.0), 0);
+    }
+
+    #[test]
+    fn consent_dialog_traps_focus_and_reshapes_the_tree() {
+        let mut ui = appearance_page();
+        ui.focus.set(Some("locked".to_string()));
+        let summary = build_consent_summary(&manifest(), None);
+        let view = ManagerConsentView {
+            summary,
+            source_dir: r"C:\pkg".to_string(),
+        };
+        let sheet = FocusRect::new(170.0, 100.0, 650.0, 480.0);
+        ui.info_zones = consent_info_zones(&view, sheet, &[42.0], 250.0, 42.0, 0.0);
+        ui.consent = Some(view);
+        ui.hits.retain(|z| z.id == HitId::TitleDrag);
+        ui.hits
+            .push(zone(HitId::ConsentInstall, 550.0, 440.0, 628.0, 464.0));
+        ui.hits
+            .push(zone(HitId::ConsentCancel, 464.0, 440.0, 540.0, 464.0));
+        refresh(&mut ui);
+        assert_eq!(ui.focus.current.as_deref(), Some(CONSENT_CANCEL_KEY));
+        let items = focus_items(&ui.a11y_items);
+        assert_eq!(items.len(), 2);
+        let next = next_tab_stop(&items, ui.focus.current.as_ref(), TabDirection::Forward);
+        assert_eq!(next.as_deref(), Some("consent:install"));
+
+        let tree = A11yTree::build(&ui.a11y_items, &tree_context(&ui, 1.0));
+        assert_eq!(tree.nodes[0].children.len(), 1);
+        let dialog = &tree.nodes[tree.nodes[0].children[0]];
+        assert_eq!(dialog.role, NodeRole::Dialog);
+        assert_eq!(dialog.name, "要安裝「天氣」嗎？");
+        let kids: Vec<&str> = dialog
+            .children
+            .iter()
+            .map(|&c| tree.nodes[c].key.as_str())
+            .collect();
+        assert_eq!(
+            kids,
+            [
+                "consent:title",
+                "consent:section",
+                "consent:permission:0",
+                CONSENT_CANCEL_KEY,
+                "consent:install"
+            ]
+        );
+        assert!(tree.find("sidebar").is_none());
+
+        // 面板關閉：焦點回到開啟前的控制項
+        ui.consent = None;
+        ui.info_zones.clear();
+        ui.hits = appearance_page().hits;
+        refresh(&mut ui);
+        assert_eq!(ui.focus.current.as_deref(), Some("locked"));
+    }
+
+    #[test]
+    fn scrolling_brings_items_into_view_with_a_margin() {
+        let view = FocusRect::new(0.0, 0.0, 100.0, 500.0);
+        assert!(
+            scroll_delta_into_view(FocusRect::new(0.0, 100.0, 10.0, 140.0), view, 12.0).abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (scroll_delta_into_view(FocusRect::new(0.0, 520.0, 10.0, 560.0), view, 12.0) - 72.0)
+                .abs()
+                < 0.01
+        );
+        assert!(
+            (scroll_delta_into_view(FocusRect::new(0.0, -30.0, 10.0, 0.0), view, 12.0) + 42.0)
+                .abs()
+                < 0.01
+        );
+        // 比可視範圍高：對齊上緣
+        assert!(
+            (scroll_delta_into_view(FocusRect::new(0.0, 600.0, 10.0, 1400.0), view, 12.0) - 588.0)
+                .abs()
+                < 0.01
+        );
+    }
+
+    #[test]
+    fn sidebar_rows_scrolled_out_of_view_are_still_reachable_but_offscreen() {
+        let mut ui = appearance_page();
+        ui.sidebar_scroll = super::super::SpringVal::new(200.0);
+        refresh(&mut ui);
+        let row = item(&ui, "nav:3");
+        assert_eq!(row.region, Region::SidebarList);
+        assert!(
+            row.rect
+                .intersect(&region_viewport(Region::SidebarList))
+                .is_none()
+        );
+        let tree = A11yTree::build(&ui.a11y_items, &tree_context(&ui, 1.0));
+        let idx = tree.find("nav:3").expect("row");
+        assert!(tree.nodes[idx].visible_bounds().is_none());
+    }
+
+    /// 小工具庫頁繪製後的命中區：搜尋欄、區塊按鈕與兩個尺寸的縮圖（`scroll` 為清單往下捲的距離）。
+    fn gallery_page(enabled: bool, scroll: f32) -> ManagerUiState {
+        let mut data = input();
+        data.widgets[0].enabled = enabled;
+        let mut ui = ManagerUiState::from_input(&data, false, MANAGER_TAB_GALLERY);
+        ui.list_clip_top = GALLERY_LIST_TOP;
+        ui.search_hwnd = 0x1234;
+        ui.hits = vec![
+            zone(HitId::TitleDrag, 0.0, 0.0, 820.0, 44.0),
+            zone(HitId::CloseButton, 10.0, 10.0, 30.0, 30.0),
+            zone(HitId::GallerySearch, 248.0, 42.0, 796.0, 70.0),
+            zone(
+                HitId::GallerySettings(0),
+                716.0,
+                100.0 - scroll,
+                782.0,
+                124.0 - scroll,
+            ),
+            // 小型比中型矮、底部對齊（與實際版面相同）
+            zone(
+                HitId::GalleryAdd(0, 0),
+                262.0,
+                186.0 - scroll,
+                334.0,
+                222.0 - scroll,
+            ),
+            zone(
+                HitId::GalleryAdd(0, 1),
+                356.0,
+                150.0 - scroll,
+                507.0,
+                222.0 - scroll,
+            ),
+        ];
+        if enabled {
+            ui.hits.push(zone(
+                HitId::GalleryRemove(0),
+                610.0,
+                100.0 - scroll,
+                708.0,
+                124.0 - scroll,
+            ));
+        }
+        refresh(&mut ui);
+        ui
+    }
+
+    #[test]
+    fn gallery_controls_have_names_roles_and_groups() {
+        for enabled in [true, false] {
+            let ui = gallery_page(enabled, 0.0);
+            for item in &ui.a11y_items {
+                assert!(!item.name.trim().is_empty(), "{} 沒有名稱", item.key);
+            }
+            let search = item(&ui, SEARCH_KEY);
+            assert_eq!(search.role, Role::Edit);
+            assert_eq!(search.name, "搜尋小工具");
+            assert!(search.focusable);
+            assert_eq!(search.region, Region::Content);
+            let thumb = item(&ui, "g0:size:0");
+            assert_eq!(thumb.role, Role::Button);
+            assert_eq!(thumb.region, Region::GalleryList);
+            let block = thumb.container.as_ref().expect("block");
+            assert_eq!(block.kind, ContainerKind::Group);
+            assert_eq!(block.name, "天氣");
+            assert_eq!(item(&ui, "g0:settings").name, "「天氣」設定…");
+        }
+        // 未加入：縮圖都是「加入桌面」
+        let ui = gallery_page(false, 0.0);
+        assert_eq!(item(&ui, "g0:size:0").name, "天氣，小型 2×2，加入桌面");
+        assert_eq!(item(&ui, "g0:size:1").name, "天氣，中型 4×2，加入桌面");
+        assert!(!ui.a11y_items.iter().any(|i| i.key == "g0:remove"));
+        // 已在桌面（中型）：中型是「已在桌面」，小型可切換
+        let ui = gallery_page(true, 0.0);
+        assert_eq!(item(&ui, "g0:size:1").name, "天氣，中型 4×2，已在桌面");
+        assert_eq!(item(&ui, "g0:size:0").name, "天氣，小型 2×2，改用此尺寸");
+        assert_eq!(item(&ui, "g0:remove").name, "從桌面移除「天氣」");
+    }
+
+    #[test]
+    fn gallery_thumbnails_are_one_tab_stop_with_arrow_keys_between_sizes() {
+        let ui = gallery_page(true, 0.0);
+        let items = focus_items(&ui.a11y_items);
+        let mut order = Vec::new();
+        let mut current: Option<String> = None;
+        for _ in 0..6 {
+            current = next_tab_stop(&items, current.as_ref(), TabDirection::Forward);
+            order.push(current.clone().unwrap_or_default());
+        }
+        assert_eq!(
+            order,
+            [
+                "nav:0",
+                SEARCH_KEY,
+                "g0:remove",
+                "g0:settings",
+                "g0:size:0",
+                "nav:0"
+            ]
+        );
+        assert_eq!(
+            crate::focus::step_in_group(&items, &"g0:size:0".to_string(), 1).as_deref(),
+            Some("g0:size:1")
+        );
+        // 區塊的按鈕不與縮圖同組（各自是停駐點）
+        assert_eq!(
+            crate::focus::step_in_group(&items, &"g0:settings".to_string(), 1),
+            None
+        );
+        assert_eq!(
+            resolve_preview_focus(&ui.a11y_items, PreviewFocusTarget::GalleryThumbnail(1))
+                .as_deref(),
+            Some("g0:size:1")
+        );
+    }
+
+    #[test]
+    fn gallery_tree_has_edit_and_block_groups_and_hides_rows_under_the_header() {
+        let ui = gallery_page(true, 0.0);
+        let tree = A11yTree::build(&ui.a11y_items, &tree_context(&ui, 1.0));
+        let content = tree.find("content").expect("content");
+        assert_eq!(tree.nodes[content].name, "小工具庫");
+        let search = tree.find(SEARCH_KEY).expect("search");
+        assert_eq!(tree.nodes[search].role, NodeRole::Item(Role::Edit));
+        assert_eq!(tree.nodes[search].parent, Some(content));
+        // 原生搜尋欄由 UIA 代管（值與文字模式來自原生 EDIT）
+        assert_eq!(tree.nodes[search].hosted_hwnd, 0x1234);
+        let block = tree.find("g0:block").expect("block");
+        assert_eq!(
+            tree.nodes[block].role,
+            NodeRole::Container(ContainerKind::Group)
+        );
+        assert_eq!(tree.nodes[block].parent, Some(content));
+        let kids: Vec<&str> = tree.nodes[block]
+            .children
+            .iter()
+            .map(|&c| tree.nodes[c].key.as_str())
+            .collect();
+        assert_eq!(kids, ["g0:remove", "g0:settings", "g0:size:0", "g0:size:1"]);
+        assert!(!tree.nodes[block].focusable);
+        // 捲到頁首底下的項目：仍可由鍵盤與螢幕閱讀器到達，但不在可見範圍
+        let scrolled = gallery_page(true, 120.0);
+        let tree = A11yTree::build(&scrolled.a11y_items, &tree_context(&scrolled, 1.0));
+        let idx = tree.find("g0:settings").expect("settings");
+        assert!(tree.nodes[idx].visible_bounds().is_none());
+        let thumb = tree.find("g0:size:0").expect("thumb");
+        let visible = tree.nodes[thumb].visible_bounds().expect("partly visible");
+        assert!((visible.top - GALLERY_LIST_TOP).abs() < 0.01);
+        // 滑鼠：被頁首遮住的清單項目不接受點擊，頁首上的搜尋欄與清單內露出的部分可以
+        assert_eq!(scrolled.hit_at(720.0, 60.0), Some(HitId::GallerySearch));
+        assert_eq!(scrolled.hit_at(270.0, 76.0), None);
+        assert_eq!(scrolled.hit_at(270.0, 90.0), Some(HitId::GalleryAdd(0, 0)));
+    }
+
+    #[test]
+    fn preview_focus_targets_resolve() {
+        let ui = appearance_page();
+        let items = &ui.a11y_items;
+        assert_eq!(
+            resolve_preview_focus(items, PreviewFocusTarget::Sidebar(1)).as_deref(),
+            Some("nav:1")
+        );
+        assert_eq!(
+            resolve_preview_focus(items, PreviewFocusTarget::FirstToggle).as_deref(),
+            Some("locked")
+        );
+        assert_eq!(
+            resolve_preview_focus(items, PreviewFocusTarget::FirstButton).as_deref(),
+            Some("reset-layout")
+        );
+        assert_eq!(
+            resolve_preview_focus(items, PreviewFocusTarget::Segment(2)).as_deref(),
+            Some("theme:2")
+        );
+        assert_eq!(
+            resolve_preview_focus(items, PreviewFocusTarget::ConsentCancel),
+            None
+        );
+    }
+}
