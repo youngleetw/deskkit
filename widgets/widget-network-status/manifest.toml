@@ -56,15 +56,18 @@ label = "統計摘要"
 [[actions]]
 id = "cycle_style"
 label = "切換網路顯示樣式"
+button_label = "切換"
 description = "在雙線走勢、分欄速度與統計摘要之間輪替"
 
 [[actions]]
 id = "toggle_unit"
 label = "切換速率單位 (MiB/s ↔ Mbps)"
+button_label = "切換"
 description = "即時切換二進位與十進位網速顯示"
 
 [[actions]]
 id = "copy_ip"
 label = "複製本機內網 IP"
+button_label = "複製"
 description = "將目前主網卡 IPv4 位址複製至系統剪貼簿"
 primary = true

@@ -22,6 +22,10 @@ pub mod consent;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod trust;
 
+/// 給使用者看的繁體中文錯誤訊息（套件錯誤的白話與可行動說明；僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod user_messages;
+
 /// 跨行程排他鎖檔（信任紀錄與套件安裝的讀改寫；僅於原生宿主目標編譯）。
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fs_lock;
@@ -29,7 +33,10 @@ pub mod fs_lock;
 /// Manifest 的版本欄位使用的 `semver` crate（重新匯出，讓下游不必另外相依）。
 pub use semver;
 
-pub use consent::format_permission_consent_text;
+pub use consent::{
+    ConsentSummary, PermissionCategory, PermissionItem, build_consent_summary,
+    format_consent_summary_text, format_permission_consent_text,
+};
 pub use host_actions::{
     HOST_ACTION_SCHEME, HostActionDenied, HostActionPermission, KNOWN_HOST_ACTION_PERMISSIONS,
 };
@@ -309,6 +316,30 @@ pub enum ThemeMode {
     Tinted,
     /// Windows 高對比無障礙模式
     HighContrast,
+}
+
+/// 依外觀偏好與系統狀態決定實際使用的主題（純函式；宿主與管理中心共用）。
+///
+/// 系統高對比優先於一切設定；其次為「自動（跟隨系統）」（依 Windows 應用程式模式選深色或淺色）；
+/// 否則使用 `preferred`。
+#[must_use]
+pub const fn resolve_effective_theme(
+    follows_system: bool,
+    preferred: ThemeMode,
+    system_light: bool,
+    system_high_contrast: bool,
+) -> ThemeMode {
+    if system_high_contrast {
+        ThemeMode::HighContrast
+    } else if follows_system {
+        if system_light {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        }
+    } else {
+        preferred
+    }
 }
 
 /// 語意色彩（對應 `wit/widget.wit` `semantic-color`）。
@@ -1508,6 +1539,27 @@ pub struct WidgetActionDecl {
     /// 是否以強調主按鈕（Apple Blue）呈現
     #[serde(default)]
     pub primary: bool,
+    /// 管理中心按鈕上的動詞（例如「登入」「同步」「切換」）；省略時顯示 [`DEFAULT_ACTION_BUTTON_LABEL`]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub button_label: String,
+}
+
+/// 動作未宣告 `button_label` 時，管理中心按鈕顯示的文字。
+pub const DEFAULT_ACTION_BUTTON_LABEL: &str = "執行";
+/// `[[actions]].button_label` 的長度上限（字元）：按鈕寬度固定，過長會被截斷。
+pub const MAX_ACTION_BUTTON_LABEL_CHARS: usize = 6;
+
+impl WidgetActionDecl {
+    /// 管理中心按鈕實際顯示的文字（未宣告或只有空白時使用 [`DEFAULT_ACTION_BUTTON_LABEL`]）。
+    #[must_use]
+    pub fn effective_button_label(&self) -> &str {
+        let label = self.button_label.trim();
+        if label.is_empty() {
+            DEFAULT_ACTION_BUTTON_LABEL
+        } else {
+            label
+        }
+    }
 }
 
 /// `manifest.toml` `[widget]` 區段。
@@ -1695,6 +1747,13 @@ impl WidgetManifest {
                 )));
             }
         }
+        for action in &self.actions {
+            check_display_text(
+                "actions.button_label",
+                &action.button_label,
+                MAX_ACTION_BUTTON_LABEL_CHARS,
+            )?;
+        }
         Ok(())
     }
 
@@ -1836,6 +1895,42 @@ mod tests {
             let err = manifest_with_widget_fields(bad, "").expect_err(bad);
             assert!(err.to_string().contains("widget.id"), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn action_button_label_defaults_and_is_length_limited() {
+        let with_actions = |actions: &str| {
+            WidgetManifest::from_toml_str(&format!(
+                "[widget]\nid = \"com.example.x\"\nname = \"N\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n\n{actions}"
+            ))
+        };
+        let parsed = with_actions(
+            "[[actions]]\nid = \"a\"\nlabel = \"A\"\n\n[[actions]]\nid = \"b\"\nlabel = \"B\"\nbutton_label = \"登入\"\n\n[[actions]]\nid = \"c\"\nlabel = \"C\"\nbutton_label = \"  \"",
+        )
+        .expect("valid actions");
+        let labels: Vec<&str> = parsed
+            .actions
+            .iter()
+            .map(WidgetActionDecl::effective_button_label)
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                DEFAULT_ACTION_BUTTON_LABEL,
+                "登入",
+                DEFAULT_ACTION_BUTTON_LABEL
+            ]
+        );
+        let too_long = with_actions(&format!(
+            "[[actions]]\nid = \"a\"\nlabel = \"A\"\nbutton_label = \"{}\"",
+            "長".repeat(MAX_ACTION_BUTTON_LABEL_CHARS + 1)
+        ));
+        assert!(
+            too_long
+                .expect_err("label too long")
+                .to_string()
+                .contains("actions.button_label")
+        );
     }
 
     #[test]

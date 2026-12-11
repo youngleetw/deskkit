@@ -241,10 +241,15 @@ pub fn record_local_trust(
         }
     }
 
+    write_entries_atomic(path, &kept)
+}
+
+/// 以同目錄暫存檔再 `rename` 的方式重寫信任紀錄（呼叫端須已持有鎖）。
+fn write_entries_atomic(path: &Path, entries: &[&TrustEntry]) -> io::Result<()> {
     let mut text = String::from(
         "# DeskKit 本機信任紀錄：只列出這台電腦從 widget.wasm 預編譯出的 widget.cwasm\n# 格式：<widget.cwasm SHA-256>  <manifest.toml SHA-256>  <widget-id>\n",
     );
-    for e in kept {
+    for e in entries {
         let _ = writeln!(
             text,
             "{}  {}  {}",
@@ -254,6 +259,40 @@ pub fn record_local_trust(
     let tmp = path.with_extension("sha256.tmp");
     fs::write(&tmp, text)?;
     fs::rename(&tmp, path)
+}
+
+/// 從本機信任紀錄移除指定小工具的全部項目（移除第三方套件時呼叫）；回傳移除了幾筆。
+///
+/// 檔案不存在或沒有該 ID 的項目時不寫檔、回傳 `0`。
+///
+/// # Errors
+/// ID 格式不符、等待鎖逾時或檔案寫入失敗時回傳 [`io::Error`]。
+pub fn remove_local_trust(path: &Path, widget_id: &str) -> io::Result<usize> {
+    if !is_valid_widget_id(widget_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid widget id for trust record",
+        ));
+    }
+    if !path.is_file() {
+        return Ok(0);
+    }
+    let _lock = FileLock::acquire(
+        &lock_path_for(path),
+        TRUST_LOCK_TIMEOUT,
+        TRUST_LOCK_STALE_AFTER,
+    )?;
+    let existing = fs::read_to_string(path)?;
+    let entries = parse_entries(&existing);
+    let kept: Vec<&TrustEntry> = entries
+        .iter()
+        .filter(|e| e.widget_id != widget_id)
+        .collect();
+    let removed = entries.len() - kept.len();
+    if removed > 0 {
+        write_entries_atomic(path, &kept)?;
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -299,6 +338,35 @@ mod tests {
         let loaded = TrustedArtifacts::load_file(&path);
         assert_eq!(loaded.len(), 1);
         assert!(loaded.is_trusted("com.example.legacy", HASH_A, HASH_M));
+        assert!(!lock_path_for(&path).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_drops_only_the_given_widget() {
+        let dir = env::temp_dir().join(format!("deskkit-trust-remove-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join(LOCAL_TRUST_FILE);
+        assert_eq!(
+            remove_local_trust(&path, "com.example.a").expect("no file"),
+            0
+        );
+        record_local_trust(&path, "com.example.a", HASH_A, HASH_M).expect("a");
+        let other = sha256_hex(b"other");
+        record_local_trust(&path, "com.example.a", &other, HASH_M).expect("a2");
+        record_local_trust(&path, "com.example.b", HASH_A, HASH_M).expect("b");
+        assert!(remove_local_trust(&path, "../evil").is_err());
+        assert_eq!(
+            remove_local_trust(&path, "com.example.a").expect("remove"),
+            2
+        );
+        let loaded = TrustedArtifacts::load_file(&path);
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded.is_trusted("com.example.b", HASH_A, HASH_M));
+        assert_eq!(
+            remove_local_trust(&path, "com.example.a").expect("again"),
+            0
+        );
         assert!(!lock_path_for(&path).exists());
         let _ = fs::remove_dir_all(&dir);
     }

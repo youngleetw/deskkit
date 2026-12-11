@@ -70,9 +70,11 @@ label = "專注控制台"
 [[actions]]
 id = "switch_phase"
 label = "切換專注／休息階段"
+button_label = "切換"
 description = "在專注、短休息與長休息之間循環切換"
 
 [[actions]]
 id = "reset"
 label = "重置目前計時"
+button_label = "重置"
 description = "停止計時並回復本階段初始時間"

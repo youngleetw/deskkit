@@ -28,8 +28,9 @@ pub use layout::{
 };
 pub use manager_center::{
     AutostartView, MANAGER_WINDOW_CLASS_NAME, ManagerActionTrigger, ManagerCenterInput,
-    ManagerCenterResult, ManagerHostCallbacks, ManagerHostEvent, ManagerTaskStatus,
-    ManagerWidgetEntry, ManagerWidgetUpdate, render_manager_preview_png, show_manager_center,
+    ManagerCenterResult, ManagerConsentView, ManagerHostCallbacks, ManagerHostEvent,
+    ManagerTaskStatus, ManagerWidgetEntry, ManagerWidgetUpdate, UNDO_REMOVAL_WINDOW,
+    render_manager_preview_png, show_manager_center,
 };
 pub use painter::{OffscreenRenderer, PaintResourceCache, WidgetSurface};
 pub use theme::ThemePalette;

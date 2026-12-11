@@ -302,7 +302,7 @@ fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
 標記，使用者匯出診斷包時一律不收，所以不要依賴它們回報問題。
 
 宿主動作（`deskkit-action://<類別>/<動作>`）逐類授權：`open_uri` 不包含任何宿主動作。沙盒在佇列請求時、
-主程式在執行前都會以呼叫者的 Manifest 檢查，未宣告的動作會回傳錯誤並寫入日誌。每一類都會以白話列在安裝同意視窗。
+主程式在執行前都會以呼叫者的 Manifest 檢查，未宣告的動作會回傳錯誤並寫入日誌。每一類都會以白話列在安裝同意面板。
 
 | `host_actions` 權限 | 允許的動作 | 觸發 | 說明 |
 | :--- | :--- | :--- | :--- |
@@ -404,7 +404,8 @@ step = 1
 
 [[actions]]                           # 管理中心設定頁裡的按鈕
 id = "reset"                          # 按下後呼叫 on_action("reset")
-label = "重設計數"
+label = "重設計數"                    # 這一列的標題
+button_label = "重設"                 # 按鈕上的動詞（選填，最多 6 字；省略時顯示「執行」）
 description = ""
 primary = false                       # true 時以強調色呈現
 prompt_text = false                   # true 時先跳出文字輸入框，內容經 on_action_with_payload 傳入
@@ -412,13 +413,16 @@ prompt_title = ""
 ```
 
 `wgt verify manifest.toml` 會檢查語法、ID 格式、版本號、尺寸、頻道名稱、宿主動作權限、設定項目，
-以及 `min_host_version` / `wit_version` 與目前 DeskKit 是否相容。`name`、`author`、`description` 會顯示在安裝同意視窗
-（系統訊息框），因此除了長度上限，也不得含換行、控制字元或改變文字方向的 Unicode 字元（例如 U+202E）。
+以及 `min_host_version` / `wit_version` 與目前 DeskKit 是否相容。`name`、`author`、`description` 會顯示在管理中心的
+安裝同意面板與 `wgt install` 的權限說明，因此除了長度上限，也不得含換行、控制字元或改變文字方向的 Unicode 字元（例如 U+202E）；
+`[[actions]].button_label` 同樣受此限制。
 
 介面版本相容規則：主版號相同；`0.x` 期間次版號也必須相同；且小工具的版本不能比主程式的介面版本新。
 `min_host_version` 只比較 `主.次.修`（忽略 `-beta` 等預先發行標記）。
 
-安裝第三方套件時，管理中心會列出它宣告的權限並請使用者同意；之後才會載入。名稱與作者是套件自行填寫的，未經驗證。
+安裝第三方套件時，管理中心會在視窗內的同意面板列出名稱、版本、作者（標示「作者為自行填寫、未經驗證」）、來源資料夾，
+以及每項權限的白話說明（原始識別字以次要文字顯示）；升級時顯示「取代 vA → vB」並標出新增的權限。預設按鈕是「取消」（Esc 也是取消），
+要按「安裝」才會開始。`wgt install` 在終端機輸出同一份內容。
 
 `com.deskkit.` 是官方小工具保留的 ID 前綴：使用者安裝目錄（`%LOCALAPPDATA%\DeskKit\packages`）內的套件若使用這個前綴，
 管理中心與 `wgt install` 會拒絕安裝，`wgt new` 會拒絕建立專案，啟動時探索與載入也會略過並在 `wgt list` 列出原因。
@@ -426,7 +430,7 @@ prompt_title = ""
 屬於「內建」來源，不受影響。判斷依據是套件所在的目錄（來源），不是任何命令列旗標：旗標可以被任何人加上，
 而使用者安裝目錄只有安裝流程會寫入。
 
-管理中心會在顯示同意視窗**之前**計算 `manifest.toml` 與 `widget.wasm` 的 SHA-256，安裝時再比對一次；
+管理中心會在顯示同意面板**之前**計算 `manifest.toml` 與 `widget.wasm` 的 SHA-256，安裝時再比對一次；
 使用者同意之後檔案若被換掉，安裝會中止並要求重新檢視。正式版交給 `wgt.exe` 安裝時以
 `--expect-manifest-sha256` / `--expect-wasm-sha256` 傳入同一組雜湊。
 

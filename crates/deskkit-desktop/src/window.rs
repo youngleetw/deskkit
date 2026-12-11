@@ -23,8 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS,
     WM_CAPTURECHANGED, WM_DPICHANGED, WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
-    WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -107,6 +108,8 @@ struct WindowState {
     outset_px: i32,
     pending_resize: Option<PendingResize>,
     last_click_dip: Option<(f32, f32)>,
+    /// 在卡片本體按下右鍵後放開的螢幕座標（實體像素），等待宿主顯示右鍵選單
+    context_menu_at: Option<(i32, i32)>,
     accessible_widget_id: String,
     accessible_summary: String,
 }
@@ -201,6 +204,7 @@ impl WidgetWindow {
                 outset_px: 0,
                 pending_resize: None,
                 last_click_dip: None,
+                context_menu_at: None,
                 accessible_widget_id: String::new(),
                 accessible_summary: String::new(),
             });
@@ -354,6 +358,21 @@ impl WidgetWindow {
                 None
             } else {
                 (*self.state_ptr).last_click_dip.take()
+            }
+        }
+    }
+
+    /// 取出並清除待顯示的右鍵選單位置（螢幕實體像素）。
+    ///
+    /// 只有在卡片本體上按右鍵才會產生：圓角外與投影外擴邊在 `WM_NCHITTEST` 已回傳 `HTTRANSPARENT`，
+    /// 右鍵訊息會直接送到桌面，不會進入本視窗。
+    pub fn take_context_menu_request(&mut self) -> Option<(i32, i32)> {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且由 UI 執行緒獨佔存取。
+        unsafe {
+            if self.state_ptr.is_null() {
+                None
+            } else {
+                (*self.state_ptr).context_menu_at.take()
             }
         }
     }
@@ -919,6 +938,22 @@ unsafe extern "system" fn widget_wnd_proc(
                             if near_press {
                                 state.last_click_dip = Some(state.press_client_dip);
                             }
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+
+            // 右鍵：只在卡片本體才會收到（圓角外與外擴邊已透傳給桌面）。按下時不做事，放開時記錄位置，
+            // 由宿主在下一輪顯示右鍵選單；拖移中不處理。回傳 0 而不交給 DefWindowProcW，避免產生 WM_CONTEXTMENU。
+            WM_RBUTTONDOWN => LRESULT(0),
+            WM_RBUTTONUP => {
+                if !state_ptr.is_null() {
+                    let state = &mut *state_ptr;
+                    if !state.pointer_down && !state.dragging {
+                        let mut pt = POINT::default();
+                        if GetCursorPos(&raw mut pt).is_ok() {
+                            state.context_menu_at = Some((pt.x, pt.y));
                         }
                     }
                 }

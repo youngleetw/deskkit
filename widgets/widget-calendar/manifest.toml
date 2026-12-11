@@ -91,31 +91,37 @@ default = ""
 [[actions]]
 id = "cycle_style"
 label = "切換行事曆顯示樣式"
+button_label = "切換"
 description = "在經典雙欄、滿版月曆與今日焦點風格間輪替"
 
 [[actions]]
 id = "sync_calendar"
 label = "立即同步行程"
+button_label = "立即同步"
 description = "重新抓取 ICS 訂閱與已連結帳號的近期行程"
 
 [[actions]]
 id = "connect_google"
 label = "連結 Google 日曆"
+button_label = "連結帳號"
 description = "以系統預設瀏覽器登入並授權唯讀存取（需先填入 Google 用戶端 ID 與密鑰）"
 primary = true
 
 [[actions]]
 id = "disconnect_google"
 label = "中斷 Google 日曆連結"
+button_label = "中斷連結"
 description = "刪除保存在本機的 Google 權杖"
 
 [[actions]]
 id = "connect_microsoft"
 label = "連結 Microsoft 365 行事曆"
+button_label = "連結帳號"
 description = "以系統預設瀏覽器登入並授權唯讀存取（需先填入 Microsoft 應用程式 ID）"
 primary = true
 
 [[actions]]
 id = "disconnect_microsoft"
 label = "中斷 Microsoft 365 連結"
+button_label = "中斷連結"
 description = "刪除保存在本機的 Microsoft 權杖"

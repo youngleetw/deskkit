@@ -98,13 +98,21 @@ impl Default for WidgetPreferences {
 
 /// 依螢幕拓撲指紋分類之完整桌面佈局配置檔。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct PersistedLayout {
     /// Schema 版本
     pub schema_version: u32,
     /// 是否鎖定佈局（鎖定時停用拖移，僅保留按鈕互動）
     pub locked: bool,
-    /// 偏好主題模式
+    /// 偏好主題模式（[`Self::theme_follows_system`] 為 `true` 時不使用）
     pub theme: ThemeMode,
+    /// 外觀「自動（跟隨系統）」：依 Windows 應用程式模式切換深色／淺色。
+    /// 新安裝預設開啟；舊版設定檔沒有此欄位時為 `false`，維持原本選擇的主題。
+    #[serde(default)]
+    pub theme_follows_system: bool,
+    /// 首次啟動的歡迎說明尚未被使用者關閉（關閉後永不再顯示）
+    #[serde(default)]
+    pub welcome_pending: bool,
     /// 已啟用的小工具套件 ID 清單（明確清單；首次啟動前為空，由宿主填入起始組合）
     #[serde(default)]
     pub enabled_widgets: Vec<String>,
@@ -140,6 +148,8 @@ impl Default for PersistedLayout {
             schema_version: LAYOUT_SCHEMA_VERSION,
             locked: false,
             theme: ThemeMode::Dark,
+            theme_follows_system: true,
+            welcome_pending: false,
             enabled_widgets: Vec::new(),
             removed_bundled: Vec::new(),
             widget_sizes: HashMap::new(),
@@ -152,6 +162,9 @@ impl Default for PersistedLayout {
         }
     }
 }
+
+/// 依外觀偏好與系統狀態決定實際使用的主題（實作在 `deskkit-common`，管理中心共用同一份）。
+pub use deskkit_common::resolve_effective_theme;
 
 /// 產生穩定螢幕拓撲指紋（結合工作區邏輯解析度與螢幕識別字串）。
 #[must_use]
@@ -326,6 +339,35 @@ mod tests {
         if let Some(dir) = path.parent() {
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn existing_theme_choice_is_kept_and_new_installs_follow_system() {
+        use ThemeMode::{Dark, HighContrast, Light, Tinted};
+
+        // 舊設定檔沒有 theme_follows_system：維持原本選的主題，不會突然改成跟隨系統
+        let old = r#"{"schema_version": 3, "locked": false, "theme": "light"}"#;
+        let parsed = parse_and_migrate_layout(old).expect("v3 parses");
+        assert!(!parsed.theme_follows_system);
+        assert!(!parsed.welcome_pending);
+        assert_eq!(parsed.theme, ThemeMode::Light);
+        assert!(PersistedLayout::default().theme_follows_system);
+
+        let saved = serde_json::to_string(&PersistedLayout::default()).expect("serialize");
+        let round = parse_and_migrate_layout(&saved).expect("round trip");
+        assert!(round.theme_follows_system);
+
+        assert_eq!(resolve_effective_theme(true, Dark, true, false), Light);
+        assert_eq!(resolve_effective_theme(true, Light, false, false), Dark);
+        assert_eq!(resolve_effective_theme(false, Tinted, true, false), Tinted);
+        assert_eq!(
+            resolve_effective_theme(true, Dark, true, true),
+            HighContrast
+        );
+        assert_eq!(
+            resolve_effective_theme(false, Light, false, true),
+            HighContrast
+        );
     }
 
     #[test]

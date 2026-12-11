@@ -1,7 +1,11 @@
-﻿# DeskKit 移除腳本。預設保留小工具設定與版面（%LOCALAPPDATA%\DeskKit）；加上 -RemoveUserData 才一併刪除。
+﻿# DeskKit 移除腳本。
+# 預設刪除帳號登入資料（%LOCALAPPDATA%\DeskKit\secrets 的行事曆權杖、webview-profile 的 AI 用量登入狀態），
+# 保留小工具設定與版面（layout.json、configs 等）；加上 -RemoveUserData 才刪除整個 %LOCALAPPDATA%\DeskKit。
+# -UserDataDir 可改用其他資料目錄（測試用；預設為 %LOCALAPPDATA%\DeskKit）。
 param(
     [string]$InstallDir = "",
-    [switch]$RemoveUserData
+    [switch]$RemoveUserData,
+    [string]$UserDataDir = ""
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
@@ -56,9 +60,17 @@ if ($runValue) {
 }
 Remove-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$appName" -Recurse -Force -ErrorAction SilentlyContinue
 
+if (-not $UserDataDir) { $UserDataDir = Join-Path $env:LOCALAPPDATA $appName }
+$userData = [IO.Path]::GetFullPath($UserDataDir)
 if ($RemoveUserData) {
-    $userData = Join-Path $env:LOCALAPPDATA $appName
-    if (Test-Path $userData) { Remove-Item -Recurse -Force $userData }
+    if (Test-Path -LiteralPath $userData) { Remove-Item -LiteralPath $userData -Recurse -Force }
+}
+else {
+    # 登入憑證不隨設定保留：移除 DeskKit 後不應留下可用的帳號權杖或瀏覽器登入狀態
+    foreach ($sensitive in @("secrets", "webview-profile")) {
+        $path = Join-Path $userData $sensitive
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+    }
 }
 
 if (Test-Path $installFull) {
@@ -71,6 +83,6 @@ if (Test-Path $installFull) {
 
 Write-Host "DeskKit 已移除。" -ForegroundColor Green
 if (-not $RemoveUserData) {
-    $kept = Join-Path $env:LOCALAPPDATA $appName
-    Write-Host "小工具設定與版面仍保留在 $kept；要一併刪除請加上 -RemoveUserData。"
+    Write-Host "已刪除帳號登入資料（secrets、webview-profile）。"
+    Write-Host "小工具設定與版面仍保留在 $userData；要一併刪除請加上 -RemoveUserData。"
 }

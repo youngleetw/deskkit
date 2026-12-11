@@ -48,9 +48,11 @@ label = "極簡格狀"
 [[actions]]
 id = "toggle_metric"
 label = "切換已用／剩餘空間"
+button_label = "切換"
 description = "在顯示剩餘空間與已用空間間切換"
 
 [[actions]]
 id = "cycle_style"
 label = "切換磁碟風格"
+button_label = "切換"
 description = "在圓環主視覺、條狀清單與極簡格狀之間輪替"

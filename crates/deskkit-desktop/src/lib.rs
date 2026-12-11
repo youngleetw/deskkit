@@ -18,16 +18,19 @@ pub mod runtime_loop;
 pub mod single_instance;
 pub mod tray;
 pub mod uia;
+pub mod widget_menu;
 pub mod window;
 
 use thiserror::Error;
 
 pub use actions::{
-    format_permission_consent_text, lock_workstation, open_safe_external_uri, open_task_manager,
-    pick_folder_dialog, pick_package_folder_dialog, show_error_dialog, show_note_input_dialog,
-    show_permission_consent_dialog, write_clipboard_text,
+    format_permission_consent_text, lock_workstation, open_folder_in_explorer,
+    open_safe_external_uri, open_task_manager, pick_folder_dialog, pick_package_folder_dialog,
+    show_error_dialog, show_note_input_dialog, write_clipboard_text,
 };
-pub use autostart::{AutostartState, RegistryValueLocation, query_autostart, set_autostart};
+pub use autostart::{
+    AutostartState, RegistryValueLocation, is_system_light_theme, query_autostart, set_autostart,
+};
 pub use desktop_icons::{
     DesktopIconLayout, desktop_icon_fingerprint, enumerate_desktop_icon_rects, icon_cell_rect,
     inflate_icon_rect, query_desktop_icon_layout,
@@ -48,7 +51,7 @@ pub use host::{
 pub use layout_store::{
     LAYOUT_SCHEMA_VERSION, PersistedLayout, SmartStackGroup, WidgetPlacement, WidgetPreferences,
     build_monitor_fingerprint, default_layout_path, load_layout, parse_and_migrate_layout,
-    save_layout_atomic,
+    resolve_effective_theme, save_layout_atomic,
 };
 pub use manager_dialog::{
     MANAGER_WIDGET_ITEMS, ManagerDialogInput, ManagerDialogResult, show_manager_dialog,
@@ -70,6 +73,9 @@ pub use single_instance::{
 };
 pub use tray::{MANAGER_WINDOW_CLASS_NAME, SystemTrayHost, TrayCommand};
 pub use uia::build_accessible_summary;
+pub use widget_menu::{
+    WidgetMenuCommand, WidgetMenuEntry, build_widget_menu_entries, show_widget_context_menu,
+};
 pub use window::{
     BackdropMode, PendingResize, WidgetWindow, WidgetWindowConfig, point_inside_rounded_rect,
 };

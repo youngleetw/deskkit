@@ -309,6 +309,23 @@ fn connection_state_follows_secret_store() {
 }
 
 #[test]
+fn forgetting_a_widget_removes_only_its_tokens() {
+    let dir = std::env::temp_dir().join(format!("deskkit-oauth-forget-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let removed = "com.example.removed";
+    for provider in [Provider::Google, Provider::Microsoft] {
+        secret_store::save(&dir, &provider.secret_name(removed).unwrap(), "rt").unwrap();
+        secret_store::save(&dir, &provider.secret_name(OWNER).unwrap(), "rt").unwrap();
+    }
+    forget_widget_tokens(removed, &dir);
+    for provider in [Provider::Google, Provider::Microsoft] {
+        assert!(!is_connected(removed, provider, &dir));
+        assert!(is_connected(OWNER, provider, &dir));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn secret_names_are_isolated_per_widget_and_injective() {
     let a = Provider::Google.secret_name("com.example.a_b").unwrap();
     let b = Provider::Google.secret_name("com.example.a.b").unwrap();

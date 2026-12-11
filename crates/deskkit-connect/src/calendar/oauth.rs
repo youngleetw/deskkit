@@ -577,6 +577,16 @@ pub(crate) fn disconnect(widget_id: &str, provider: Provider, data_dir: &Path) {
     clear_cached_token(widget_id, provider);
 }
 
+/// 刪除指定小工具在本機保存的全部行事曆權杖（不連網撤銷；移除第三方套件時清理資料用）。
+pub(crate) fn forget_widget_tokens(widget_id: &str, data_dir: &Path) {
+    for provider in [Provider::Google, Provider::Microsoft] {
+        if let Some(name) = provider.secret_name(widget_id) {
+            secret_store::delete(data_dir, &name);
+        }
+        clear_cached_token(widget_id, provider);
+    }
+}
+
 struct FlowGuard;
 
 impl Drop for FlowGuard {

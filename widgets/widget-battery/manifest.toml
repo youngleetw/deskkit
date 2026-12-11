@@ -74,4 +74,5 @@ label = "精簡總覽"
 [[actions]]
 id = "copy_report"
 label = "複製裝置電量報告"
+button_label = "複製"
 description = "將目前偵測到的全部無線週邊電量與協定資訊複製至剪貼簿"

@@ -1,8 +1,14 @@
-//! 安裝同意視窗的權限白話說明。
+//! 安裝同意的權限白話說明。
+//!
+//! 權限先整理成結構化清單（[`ConsentSummary`]），再由兩個地方各自呈現：
+//! 管理中心的自繪同意面板，以及 `wgt install` 的終端機文字（[`format_consent_summary_text`]）。
+//! 兩者讀同一份資料，因此文字永遠一致。
 
 #![forbid(unsafe_code)]
 
 use std::fmt::Write as _;
+
+use semver::Version;
 
 use crate::host_actions::host_action_permission_by_name;
 use crate::{FilesystemPermission, WidgetManifest};
@@ -10,102 +16,291 @@ use crate::{FilesystemPermission, WidgetManifest};
 /// 官方小工具使用的 ID 命名空間；使用者自行安裝的套件使用此前綴時，同意視窗會特別提醒。
 pub const OFFICIAL_ID_PREFIX: &str = "com.deskkit.";
 
-/// 產生小工具安裝權限確認摘要文字（純函式，供管理中心安裝對話框與 `wgt install` 共用）。
+/// 作者欄位旁固定附上的提醒。
+pub const AUTHOR_UNVERIFIED_NOTE: &str = "作者為自行填寫、未經驗證";
+
+/// 使用官方 ID 的第三方套件會顯示的警告。
+pub const OFFICIAL_ID_WARNING: &str = "此套件使用 DeskKit 官方小工具的 ID，但並非隨主程式發行；安裝後會取代同 ID 的官方小工具。只有在確定來源時才安裝。";
+
+/// 權限的類別（決定面板上的分組與圖示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionCategory {
+    /// 讀取系統狀態（遙測頻道）
+    SystemInfo,
+    /// 連線到網路
+    Network,
+    /// 在本機保存資料
+    Storage,
+    /// 寫入剪貼簿
+    Clipboard,
+    /// 開啟外部連結
+    ExternalLink,
+    /// 請 DeskKit 代為執行的系統動作
+    HostAction,
+}
+
+/// 一項權限的白話說明。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionItem {
+    /// 穩定鍵值（比較升級前後新增了哪些權限時使用），例如 `telemetry:cpu.utility`
+    pub key: String,
+    /// 類別
+    pub category: PermissionCategory,
+    /// 白話標題（主要文字）
+    pub title: String,
+    /// 白話補充說明（次要文字，可為空）
+    pub detail: String,
+    /// 原始識別字（只當作次要資訊顯示，例如 `cpu.utility`、網域名稱）
+    pub raw_id: String,
+    /// 升級時：已安裝版本沒有這項權限
+    pub newly_added: bool,
+}
+
+/// 同意畫面所需的全部資料（面板與終端機文字共用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsentSummary {
+    /// 小工具 ID
+    pub widget_id: String,
+    /// 顯示名稱
+    pub name: String,
+    /// 即將安裝的版本
+    pub version: Version,
+    /// 作者（未填寫時為 `None`）
+    pub author: Option<String>,
+    /// 升級時，目前已安裝的版本
+    pub replaces_version: Option<Version>,
+    /// 第三方套件宣告了官方保留 ID
+    pub claims_official_id: bool,
+    /// 權限清單（未要求任何權限時為空）
+    pub items: Vec<PermissionItem>,
+    /// 升級時：新版本不再要求的權限（白話標題）
+    pub removed_titles: Vec<String>,
+}
+
+impl ConsentSummary {
+    /// 「取代 vA → vB」字樣（非升級時為 `None`）。
+    #[must_use]
+    pub fn replace_line(&self) -> Option<String> {
+        self.replaces_version
+            .as_ref()
+            .map(|old| format!("取代 v{old} → v{}", self.version))
+    }
+
+    /// 升級時新增的權限數量。
+    #[must_use]
+    pub fn added_count(&self) -> usize {
+        self.items.iter().filter(|i| i.newly_added).count()
+    }
+
+    /// 作者顯示文字（含未驗證提醒）。
+    #[must_use]
+    pub fn author_line(&self) -> String {
+        match &self.author {
+            Some(author) => format!("{author}（{AUTHOR_UNVERIFIED_NOTE}）"),
+            None => "未署名開發者".to_string(),
+        }
+    }
+}
+
+/// 遙測頻道的白話說明 `(標題, 說明)`；未知頻道回傳 `None`。
 #[must_use]
-pub fn format_permission_consent_text(manifest: &WidgetManifest) -> String {
-    let mut out = String::with_capacity(768);
-    let author = if manifest.widget.author.trim().is_empty() {
-        "未署名開發者"
-    } else {
-        manifest.widget.author.trim()
+pub fn telemetry_channel_description_zh(channel: &str) -> Option<(&'static str, &'static str)> {
+    Some(match channel {
+        "cpu.utility" => ("處理器使用率", "整體 CPU 使用百分比"),
+        "cpu.cores" => ("各核心使用率", "每個處理器核心各自的使用百分比"),
+        "memory.summary" => ("記憶體用量", "已使用與總記憶體容量"),
+        "memory.detail" => ("記憶體詳細資訊", "已認可、快取、分頁檔等記憶體細項"),
+        "network.throughput" => ("網路傳輸速度", "目前的上傳與下載速度，不含連線內容"),
+        "network.interfaces" => ("網路介面卡", "網卡名稱、連線狀態與本機 IP 位址"),
+        "network.wifi" => ("Wi‑Fi 狀態", "目前連線的 Wi‑Fi 名稱與訊號強度"),
+        "network.latency" => ("網路延遲", "對外連線的延遲時間"),
+        "power.battery" => ("電池狀態", "電量百分比與是否正在充電"),
+        "power.wireless_devices" => ("無線裝置電量", "藍牙耳機、滑鼠、鍵盤等裝置的名稱與電量"),
+        "gpu.engine" => ("顯示卡使用率", "顯示卡各引擎的使用百分比"),
+        "gpu.detail" => ("顯示卡詳細資訊", "顯示卡型號與顯示記憶體用量"),
+        "disk.io" => ("磁碟讀寫速度", "目前的磁碟讀取與寫入速度"),
+        "disk.space" => ("磁碟空間", "各磁碟機的名稱、容量與剩餘空間"),
+        "audio.volume" => ("系統音量", "目前的音量大小與是否靜音"),
+        "media.now_playing" => ("正在播放的媒體", "歌曲名稱、演出者、專輯封面與播放進度"),
+        "system.uptime" => ("開機時間", "這台電腦已連續開機多久"),
+        "process.top" => ("執行中的程式", "佔用最多資源的程式名稱與用量"),
+        "sensors.thermal" => ("溫度感測器", "處理器等元件的溫度讀數"),
+        _ => return None,
+    })
+}
+
+/// 把 Manifest 宣告的權限整理成白話清單（未要求的權限不列出）。
+#[must_use]
+pub fn permission_items(manifest: &WidgetManifest) -> Vec<PermissionItem> {
+    let perms = &manifest.permissions;
+    let mut items = Vec::new();
+    let mut push = |key: String, category, title: String, detail: &str, raw_id: &str| {
+        items.push(PermissionItem {
+            key,
+            category,
+            title,
+            detail: detail.to_string(),
+            raw_id: raw_id.to_string(),
+            newly_added: false,
+        });
     };
+    for channel in &perms.telemetry {
+        let (title, detail) =
+            telemetry_channel_description_zh(channel).unwrap_or(("未知的系統資訊", ""));
+        push(
+            format!("telemetry:{channel}"),
+            PermissionCategory::SystemInfo,
+            format!("讀取{title}"),
+            detail,
+            channel,
+        );
+    }
+    for domain in &perms.network_http {
+        push(
+            format!("network:{domain}"),
+            PermissionCategory::Network,
+            format!("連線到 {domain}"),
+            "小工具可以和這個網站交換資料",
+            domain,
+        );
+    }
+    if perms.filesystem == FilesystemPermission::IsolatedData {
+        push(
+            "filesystem:isolated_data".to_string(),
+            PermissionCategory::Storage,
+            "在本機保存自己的資料".to_string(),
+            "只能存取此小工具專屬的資料夾（有容量上限），看不到你的其他檔案",
+            "isolated_data",
+        );
+    }
+    if perms.clipboard_write {
+        push(
+            "clipboard_write".to_string(),
+            PermissionCategory::Clipboard,
+            "把文字複製到剪貼簿".to_string(),
+            "只在你點擊小工具時；無法讀取剪貼簿",
+            "clipboard_write",
+        );
+    }
+    if perms.open_uri {
+        push(
+            "open_uri".to_string(),
+            PermissionCategory::ExternalLink,
+            "在瀏覽器開啟外部連結".to_string(),
+            "只接受 https:// 連結，且只在你點擊小工具時",
+            "open_uri",
+        );
+    }
+    for name in &perms.host_actions {
+        let title =
+            host_action_permission_by_name(name).map_or("（未知動作）", |p| p.description_zh);
+        push(
+            format!("host_action:{name}"),
+            PermissionCategory::HostAction,
+            title.to_string(),
+            "由 DeskKit 代為執行；同步資料以外的動作只在你點擊小工具時執行",
+            name,
+        );
+    }
+    items
+}
+
+/// 建立同意畫面資料；`installed` 為目前已安裝的版本（升級時提供，用來標出新增的權限）。
+#[must_use]
+pub fn build_consent_summary(
+    candidate: &WidgetManifest,
+    installed: Option<&WidgetManifest>,
+) -> ConsentSummary {
+    let mut items = permission_items(candidate);
+    let mut removed_titles = Vec::new();
+    if let Some(old) = installed {
+        let old_items = permission_items(old);
+        for item in &mut items {
+            item.newly_added = !old_items.iter().any(|o| o.key == item.key);
+        }
+        removed_titles = old_items
+            .into_iter()
+            .filter(|o| !items.iter().any(|i| i.key == o.key))
+            .map(|o| o.title)
+            .collect();
+    }
+    let author = candidate.widget.author.trim();
+    ConsentSummary {
+        widget_id: candidate.widget.id.clone(),
+        name: candidate.widget.name.clone(),
+        version: candidate.widget.version.clone(),
+        author: (!author.is_empty()).then(|| author.to_string()),
+        replaces_version: installed.map(|m| m.widget.version.clone()),
+        claims_official_id: candidate.widget.id.starts_with(OFFICIAL_ID_PREFIX),
+        items,
+        removed_titles,
+    }
+}
+
+/// 以終端機／純文字呈現同意畫面（`wgt install` 使用；與管理中心面板讀同一份資料）。
+#[must_use]
+pub fn format_consent_summary_text(summary: &ConsentSummary) -> String {
+    let mut out = String::with_capacity(768);
     let _ = writeln!(
         out,
         "即將安裝／升級小工具套件：{} (v{})",
-        manifest.widget.name, manifest.widget.version
+        summary.name, summary.version
     );
-    let _ = writeln!(out, "套件 ID：{}", manifest.widget.id);
-    let _ = writeln!(out, "開發者：{author}（自行填寫，未經驗證）");
-    if manifest.widget.id.starts_with(OFFICIAL_ID_PREFIX) {
+    if let Some(line) = summary.replace_line() {
+        let _ = writeln!(out, "{line}");
+    }
+    let _ = writeln!(out, "套件 ID：{}", summary.widget_id);
+    let _ = writeln!(out, "開發者：{}", summary.author_line());
+    if summary.claims_official_id {
+        let _ = writeln!(out, "⚠ {OFFICIAL_ID_WARNING}");
+    }
+    if summary.items.is_empty() {
         let _ = writeln!(
             out,
-            "⚠ 此套件使用 DeskKit 官方小工具的 ID，但並非隨主程式發行；安裝後會取代同 ID 的官方小工具。只有在確定來源時才安裝。"
+            "\n此套件不要求任何權限：只能顯示畫面，無法連網、讀取系統資訊或執行系統動作。"
         );
-    }
-    let _ = writeln!(out, "\n此套件要求以下權限：");
-
-    if manifest.permissions.telemetry.is_empty() {
-        let _ = writeln!(out, "• 系統遙測：無");
     } else {
-        let _ = writeln!(
-            out,
-            "• 系統遙測：{}",
-            manifest.permissions.telemetry.join(", ")
-        );
-    }
-
-    if manifest.permissions.network_http.is_empty() {
-        let _ = writeln!(out, "• 網路連線：完全離線（無白名單網域）");
-    } else {
-        let _ = writeln!(
-            out,
-            "• 網路白名單：{}",
-            manifest.permissions.network_http.join(", ")
-        );
-    }
-
-    let fs_label = match manifest.permissions.filesystem {
-        FilesystemPermission::None => "禁止本機檔案存取",
-        FilesystemPermission::IsolatedData => "僅限該小工具專屬隔離資料目錄（含容量配額）",
-    };
-    let _ = writeln!(out, "• 檔案系統：{fs_label}");
-    let _ = writeln!(
-        out,
-        "• 剪貼簿寫入：{}",
-        if manifest.permissions.clipboard_write {
-            "允許（只在你點擊小工具時）"
-        } else {
-            "禁止"
+        let _ = writeln!(out, "\n此套件要求以下權限：");
+        for item in &summary.items {
+            let mark = if item.newly_added { "［新增］" } else { "" };
+            let _ = write!(out, "• {mark}{}", item.title);
+            if !item.detail.is_empty() {
+                let _ = write!(out, "：{}", item.detail);
+            }
+            let _ = writeln!(out, "（{}）", item.raw_id);
         }
-    );
-    let _ = writeln!(
-        out,
-        "• 開啟外部連結：{}",
-        if manifest.permissions.open_uri {
-            "允許（只接受 https:// 連結，且只在你點擊小工具時）"
-        } else {
-            "禁止"
+    }
+    if summary.replaces_version.is_some() {
+        if summary.added_count() == 0 {
+            let _ = writeln!(out, "與已安裝版本相比沒有新增權限。");
         }
-    );
-
-    if manifest.permissions.host_actions.is_empty() {
-        let _ = writeln!(out, "• 請 DeskKit 代為執行的系統動作：無");
-    } else {
-        let _ = writeln!(
-            out,
-            "• 請 DeskKit 代為執行的系統動作（同步資料以外的動作只在你點擊小工具時執行）："
-        );
-        for name in &manifest.permissions.host_actions {
-            let description = host_action_permission_by_name(name)
-                .map_or("（未知動作）", |p| p.description_zh);
-            let _ = writeln!(out, "    – {description}［{name}］");
+        for title in &summary.removed_titles {
+            let _ = writeln!(out, "• ［不再需要］{title}");
         }
     }
     let _ = write!(out, "\n確認信任此來源並授予上述權限？");
     out
 }
 
+/// 產生小工具安裝權限確認摘要文字（全新安裝；與 [`format_consent_summary_text`] 相同格式）。
+#[must_use]
+pub fn format_permission_consent_text(manifest: &WidgetManifest) -> String {
+    format_consent_summary_text(&build_consent_summary(manifest, None))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::KNOWN_TELEMETRY_CHANNELS;
+    use crate::host_actions::KNOWN_HOST_ACTION_PERMISSIONS;
 
-    fn parse(permissions: &str, id: &str) -> WidgetManifest {
+    fn parse_with_version(permissions: &str, id: &str, version: &str) -> WidgetManifest {
         WidgetManifest::from_toml_str(&format!(
             r#"
 [widget]
 id = "{id}"
 name = "天氣預報"
-version = "1.0.0"
+version = "{version}"
 min_host_version = "0.1.0"
 sizes = ["small_2x2"]
 default_size = "small_2x2"
@@ -122,6 +317,25 @@ preferred_interval_ms = 60000
         .expect("valid manifest")
     }
 
+    fn parse(permissions: &str, id: &str) -> WidgetManifest {
+        parse_with_version(permissions, id, "1.0.0")
+    }
+
+    #[test]
+    fn every_known_channel_and_host_action_has_plain_language() {
+        for channel in KNOWN_TELEMETRY_CHANNELS {
+            let described = telemetry_channel_description_zh(channel);
+            assert!(described.is_some(), "missing description for {channel}");
+            let (title, detail) = described.unwrap_or_default();
+            assert!(!title.is_empty() && !detail.is_empty(), "{channel}");
+            assert!(!title.contains('.'), "{channel} title leaks raw id");
+        }
+        for perm in KNOWN_HOST_ACTION_PERMISSIONS {
+            assert!(!perm.description_zh.is_empty(), "{}", perm.name);
+        }
+        assert!(telemetry_channel_description_zh("made.up").is_none());
+    }
+
     #[test]
     fn lists_every_host_action_in_plain_language() {
         let manifest = parse(
@@ -134,12 +348,13 @@ host_actions = ["power.lock", "audio.control"]"#,
         );
         let summary = format_permission_consent_text(&manifest);
         assert!(summary.contains("com.example.weather"));
-        assert!(summary.contains("Example Studio"));
-        assert!(summary.contains("network.throughput"));
-        assert!(summary.contains("api.open-meteo.com"));
-        assert!(summary.contains("隔離資料目錄"));
-        assert!(summary.contains("剪貼簿寫入：允許（只在你點擊小工具時）"));
-        assert!(summary.contains("開啟外部連結：禁止"));
+        assert!(summary.contains("Example Studio（作者為自行填寫、未經驗證）"));
+        assert!(summary.contains("讀取網路傳輸速度"));
+        assert!(summary.contains("（network.throughput）"));
+        assert!(summary.contains("連線到 api.open-meteo.com"));
+        assert!(summary.contains("專屬的資料夾"));
+        assert!(summary.contains("把文字複製到剪貼簿：只在你點擊小工具時"));
+        assert!(!summary.contains("外部連結"));
         assert!(summary.contains("只在你點擊小工具時執行"));
         let links = parse("open_uri = true", "com.example.links");
         assert!(
@@ -149,6 +364,15 @@ host_actions = ["power.lock", "audio.control"]"#,
         assert!(summary.contains("立即鎖定這台電腦"));
         assert!(summary.contains("切換預設音訊輸出裝置"));
         assert!(!summary.contains("官方小工具的 ID"));
+        assert!(!summary.contains("取代 v"));
+    }
+
+    #[test]
+    fn package_without_permissions_says_so() {
+        let manifest = parse("telemetry = []", "com.example.plain");
+        let summary = build_consent_summary(&manifest, None);
+        assert_eq!(summary.items, Vec::new());
+        assert!(format_consent_summary_text(&summary).contains("不要求任何權限"));
     }
 
     #[test]
@@ -156,6 +380,43 @@ host_actions = ["power.lock", "audio.control"]"#,
         let manifest = parse("telemetry = []", "com.deskkit.calendar");
         let summary = format_permission_consent_text(&manifest);
         assert!(summary.contains("官方小工具的 ID"));
-        assert!(summary.contains("系統動作：無"));
+    }
+
+    #[test]
+    fn upgrade_marks_new_and_removed_permissions() {
+        let old = parse_with_version(
+            r#"telemetry = ["cpu.utility", "disk.space"]
+clipboard_write = true"#,
+            "com.example.w",
+            "1.0.0",
+        );
+        let new = parse_with_version(
+            r#"telemetry = ["cpu.utility"]
+clipboard_write = true
+network_http = ["example.com"]"#,
+            "com.example.w",
+            "1.2.0",
+        );
+        let summary = build_consent_summary(&new, Some(&old));
+        assert_eq!(
+            summary.replace_line().as_deref(),
+            Some("取代 v1.0.0 → v1.2.0")
+        );
+        let added: Vec<&str> = summary
+            .items
+            .iter()
+            .filter(|i| i.newly_added)
+            .map(|i| i.key.as_str())
+            .collect();
+        assert_eq!(added, ["network:example.com"]);
+        assert_eq!(summary.removed_titles, ["讀取磁碟空間"]);
+        let text = format_consent_summary_text(&summary);
+        assert!(text.contains("取代 v1.0.0 → v1.2.0"));
+        assert!(text.contains("［新增］連線到 example.com"));
+        assert!(text.contains("［不再需要］讀取磁碟空間"));
+
+        let same = build_consent_summary(&old, Some(&old));
+        assert_eq!(same.added_count(), 0);
+        assert!(format_consent_summary_text(&same).contains("沒有新增權限"));
     }
 }

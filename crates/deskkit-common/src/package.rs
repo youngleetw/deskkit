@@ -55,6 +55,8 @@ const INSTALL_LOCK_STALE_AFTER: Duration = Duration::from_secs(60);
 const STAGING_SUFFIX: &str = ".staging";
 /// 換版時舊版備份目錄的副檔名（`.<id>.bak`）。
 const BACKUP_SUFFIX: &str = ".bak";
+/// 可復原移除期間的目錄副檔名（`.<id>.removed`）。
+const REMOVED_SUFFIX: &str = ".removed";
 
 /// 套件內標準 Manifest 檔名。
 pub const PACKAGE_MANIFEST_FILE: &str = "manifest.toml";
@@ -785,6 +787,114 @@ pub fn uninstall_package(widget_id: &str, user_packages_root: &Path) -> Result<b
     Ok(true)
 }
 
+/// 待刪除（可復原）的套件目錄名稱：`.<id>.removed`。以 `.` 開頭，探索時不會被當成套件。
+fn staged_removal_dir(widget_id: &str, user_packages_root: &Path) -> PathBuf {
+    user_packages_root.join(format!(".{widget_id}{REMOVED_SUFFIX}"))
+}
+
+fn check_plain_id(widget_id: &str) -> Result<(), PackageError> {
+    if is_plain_widget_dir_name(widget_id) {
+        Ok(())
+    } else {
+        Err(PackageError::Incomplete(format!(
+            "invalid widget id for removal: '{widget_id}'"
+        )))
+    }
+}
+
+/// 可復原的移除，第一步：把 `<id>` 改名為 `.<id>.removed`（小工具立即消失，但檔案仍在）。
+///
+/// 之後呼叫 [`restore_staged_removal`] 復原，或 [`finalize_staged_removal`] 真正刪除。
+/// 目錄不存在時回傳 `false`。
+///
+/// # Errors
+/// ID 不合法、等待安裝鎖逾時或改名失敗時回傳錯誤（失敗時套件保持原狀）。
+pub fn stage_package_removal(
+    widget_id: &str,
+    user_packages_root: &Path,
+) -> Result<bool, PackageError> {
+    check_plain_id(widget_id)?;
+    let target = user_packages_root.join(widget_id);
+    if !target.is_dir() {
+        return Ok(false);
+    }
+    let _lock = FileLock::acquire(
+        &user_packages_root.join(INSTALL_LOCK_FILE),
+        INSTALL_LOCK_TIMEOUT,
+        INSTALL_LOCK_STALE_AFTER,
+    )?;
+    let staged = staged_removal_dir(widget_id, user_packages_root);
+    if staged.exists() {
+        fs::remove_dir_all(&staged)?;
+    }
+    fs::rename(&target, &staged)?;
+    Ok(true)
+}
+
+/// 復原 [`stage_package_removal`]：把 `.<id>.removed` 改回 `<id>`。
+///
+/// 沒有待刪除的目錄，或同 ID 已重新安裝（`<id>` 已存在）時不做任何事並回傳 `false`。
+///
+/// # Errors
+/// ID 不合法、等待安裝鎖逾時或改名失敗時回傳錯誤。
+pub fn restore_staged_removal(
+    widget_id: &str,
+    user_packages_root: &Path,
+) -> Result<bool, PackageError> {
+    check_plain_id(widget_id)?;
+    let staged = staged_removal_dir(widget_id, user_packages_root);
+    let target = user_packages_root.join(widget_id);
+    if !staged.is_dir() || target.exists() {
+        return Ok(false);
+    }
+    let _lock = FileLock::acquire(
+        &user_packages_root.join(INSTALL_LOCK_FILE),
+        INSTALL_LOCK_TIMEOUT,
+        INSTALL_LOCK_STALE_AFTER,
+    )?;
+    fs::rename(&staged, &target)?;
+    Ok(true)
+}
+
+/// 完成 [`stage_package_removal`]：刪除 `.<id>.removed`；目錄不存在時回傳 `false`。
+///
+/// # Errors
+/// ID 不合法或刪除失敗時回傳錯誤。
+pub fn finalize_staged_removal(
+    widget_id: &str,
+    user_packages_root: &Path,
+) -> Result<bool, PackageError> {
+    check_plain_id(widget_id)?;
+    let staged = staged_removal_dir(widget_id, user_packages_root);
+    if !staged.is_dir() {
+        return Ok(false);
+    }
+    fs::remove_dir_all(&staged)?;
+    Ok(true)
+}
+
+/// 列出上次結束前未完成刪除的套件 ID（`.<id>.removed`；例如程式被強制結束）。
+///
+/// 探索套件時**不會**自動清除這些目錄（否則復原視窗期間重新整理清單就會把檔案刪掉）；
+/// 宿主應在啟動時呼叫本函式，再對每個 ID 呼叫 [`finalize_staged_removal`] 並清除其資料。
+#[must_use]
+pub fn pending_staged_removals(user_packages_root: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(user_packages_root) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let id = name.strip_prefix('.')?.strip_suffix(REMOVED_SUFFIX)?;
+            is_plain_widget_dir_name(id).then(|| id.to_string())
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
 /// 取得使用者預設獨立套件安裝根目錄（`%LOCALAPPDATA%\DeskKit\packages`）。
 #[must_use]
 pub fn default_user_packages_dir() -> PathBuf {
@@ -1384,6 +1494,45 @@ default = "true"
         ] {
             assert!(!user.join(leftover).exists(), "{leftover} should be gone");
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staged_removal_can_be_restored_or_finalized() {
+        let root = std::env::temp_dir().join(format!("deskkit_pkg_stage_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let user = root.join("user");
+        let dirs = [(user.clone(), PackageSource::UserInstalled)];
+        write_sample_package(&user.join("com.example.a"), "com.example.a", "1.0.0");
+        assert!(stage_package_removal("../x", &user).is_err());
+        assert!(!stage_package_removal("com.example.none", &user).expect("absent"));
+
+        // 移除後立即從探索結果消失，且探索（含殘留復原）不會刪掉待刪除目錄
+        assert!(stage_package_removal("com.example.a", &user).expect("stage"));
+        assert!(
+            PackageRegistry::discover(&dirs)
+                .get("com.example.a")
+                .is_none()
+        );
+        assert!(user.join(".com.example.a.removed").is_dir());
+        assert_eq!(pending_staged_removals(&user), ["com.example.a"]);
+
+        // 復原
+        assert!(restore_staged_removal("com.example.a", &user).expect("restore"));
+        assert!(
+            PackageRegistry::discover(&dirs)
+                .get("com.example.a")
+                .is_some()
+        );
+        assert_eq!(pending_staged_removals(&user), Vec::<String>::new());
+        assert!(!restore_staged_removal("com.example.a", &user).expect("nothing to restore"));
+
+        // 真正刪除
+        assert!(stage_package_removal("com.example.a", &user).expect("stage again"));
+        assert!(finalize_staged_removal("com.example.a", &user).expect("finalize"));
+        assert!(!user.join(".com.example.a.removed").exists());
+        assert!(!user.join("com.example.a").exists());
+        assert!(!finalize_staged_removal("com.example.a", &user).expect("already gone"));
         let _ = fs::remove_dir_all(&root);
     }
 

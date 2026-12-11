@@ -35,11 +35,13 @@ use anyhow::{Context, Result, bail};
 use deskkit_common::package::{
     ExpectedSourceDigests, PACKAGE_CWASM_FILE, PACKAGE_MANIFEST_FILE, PACKAGE_WASM_FILE,
     PackageRegistry, PackageSource, check_installable, default_user_packages_dir,
-    install_or_upgrade_package, is_reserved_widget_id, load_package_source_dir, uninstall_package,
+    install_or_upgrade_package, is_reserved_widget_id, load_package_dir, load_package_source_dir,
+    uninstall_package,
 };
 use deskkit_common::trust::{default_local_trust_path, record_local_trust, sha256_hex};
 use deskkit_common::{
-    WidgetManifest, format_permission_consent_text, host_version, host_wit_version,
+    WidgetManifest, build_consent_summary, format_consent_summary_text, host_version,
+    host_wit_version,
 };
 use deskkit_runtime::{SandboxLimits, WasmComponentHost};
 
@@ -49,6 +51,20 @@ fn trust_store_path(args: &[String]) -> PathBuf {
 }
 
 fn main() -> Result<()> {
+    let result = run();
+    if let Err(ref err) = result {
+        // 給管理中心顯示的中文說明（英文細節仍由下方錯誤鏈輸出，供日誌與除錯）
+        if let Some(message) = deskkit_common::user_messages::user_message_for_chain(err.chain()) {
+            eprintln!(
+                "{}{message}",
+                deskkit_common::user_messages::USER_MESSAGE_PREFIX
+            );
+        }
+    }
+    result
+}
+
+fn run() -> Result<()> {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("new") => {
@@ -235,13 +251,18 @@ fn install_or_upgrade_cli_with(
     let candidate = load_package_source_dir(pkg_dir)
         .with_context(|| format!("候選套件驗證失敗: {}", pkg_dir.display()))?;
     check_installable(&candidate).with_context(|| format!("拒絕安裝: {}", pkg_dir.display()))?;
-    println!(
-        "[權限審核]\n{}\n",
-        format_permission_consent_text(&candidate.manifest)
-    );
-    confirm_install_consent(args, interactive, read_answer)?;
     let user_root =
         flag_value(args, "--packages-root").map_or_else(default_user_packages_dir, PathBuf::from);
+    // 升級時與已安裝版本比較，標出新增的權限（與管理中心同意面板同一份資料）
+    let installed = load_package_dir(
+        &user_root.join(&candidate.manifest.widget.id),
+        PackageSource::UserInstalled,
+    )
+    .ok();
+    let summary =
+        build_consent_summary(&candidate.manifest, installed.as_ref().map(|p| &p.manifest));
+    println!("[權限審核]\n{}\n", format_consent_summary_text(&summary));
+    confirm_install_consent(args, interactive, read_answer)?;
     let trust = trust_store_path(args);
     let host = WasmComponentHost::new(SandboxLimits::default())
         .context("無法初始化 WASM Component AOT 預編譯引擎")?;

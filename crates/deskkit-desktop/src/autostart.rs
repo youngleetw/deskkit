@@ -28,6 +28,7 @@ const REG_SZ: u32 = 1;
 const RRF_RT_REG_SZ: u32 = 0x0000_0002;
 const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004;
 const RRF_NOEXPAND: u32 = 0x1000_0000;
+const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
 const ERROR_SUCCESS: u32 = 0;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_MORE_DATA: u32 = 234;
@@ -207,6 +208,43 @@ pub fn read_registry_string(loc: &RegistryValueLocation) -> Result<Option<String
     Err(win32_error(ERROR_MORE_DATA))
 }
 
+/// 讀取 `REG_DWORD` 值；不存在或讀取失敗時回傳 `None`。
+#[must_use]
+pub fn read_registry_dword(loc: &RegistryValueLocation) -> Option<u32> {
+    let subkey = wide(&loc.subkey);
+    let name = wide(&loc.value_name);
+    let mut value: u32 = 0;
+    let mut len_bytes = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
+    // SAFETY: `subkey`、`name` 為以 NUL 結尾的 UTF-16 緩衝區並存活至呼叫返回；`value` 為 4 位元組
+    // 且以 `len_bytes = 4` 傳入，`RRF_RT_REG_DWORD` 保證 API 只寫入 4 位元組；`value_type` 傳空指標。
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut value).cast::<c_void>(),
+            &raw mut len_bytes,
+        )
+    };
+    (status == ERROR_SUCCESS).then_some(value)
+}
+
+/// Windows「選擇您的應用程式模式」所在的子機碼（`AppsUseLightTheme`：`1` 淺色、`0` 深色）。
+pub const PERSONALIZE_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+
+/// 系統的應用程式模式是否為淺色（讀不到時視為深色，與 Windows 11 預設的 DeskKit 深色外觀一致）。
+#[must_use]
+pub fn is_system_light_theme() -> bool {
+    read_registry_dword(&RegistryValueLocation {
+        subkey: PERSONALIZE_SUBKEY.to_string(),
+        value_name: "AppsUseLightTheme".to_string(),
+    })
+    .is_some_and(|v| v != 0)
+}
+
 /// 寫入（或覆寫）字串值；子機碼不存在時一併建立。
 ///
 /// # Errors
@@ -375,6 +413,8 @@ mod tests {
         );
         // 指向別處的值：開啟時改寫為目前路徑
         write_registry_string(&loc, r#""D:\Old\deskkit-app.exe""#).expect("write other");
+        // 型別不符（字串值）時 DWORD 讀取回傳 None，不會讀出垃圾值
+        assert_eq!(read_registry_dword(&loc), None);
         assert!(matches!(
             query_autostart(&loc, &exe).expect("query"),
             AutostartState::OtherLocation(_)
