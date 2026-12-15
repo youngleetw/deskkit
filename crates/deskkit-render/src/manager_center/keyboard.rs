@@ -71,8 +71,33 @@ pub enum ScrollTarget {
 }
 
 impl WindowRuntime<'_, '_> {
+    /// 焦點位於色調滑桿時，以方向鍵／Home／End／`PageUp`／`PageDown` 微調數值。
+    ///
+    /// 方向鍵與翻頁鍵走純記憶體 `TonePreview`（30 Hz 長按零磁碟 I/O），放開按鍵（`WM_KEYUP`）或焦點移開時統一落盤一次。
+    fn try_slider_nav_key(&mut self, hwnd: HWND, key: NavKey) -> bool {
+        let Some(HitId::ToneSlider(target, kind)) = self.focused_item().and_then(|i| i.hit.clone())
+        else {
+            return false;
+        };
+        match key {
+            NavKey::Previous | NavKey::Down => {
+                self.step_tone_slider_preview(hwnd, target, kind, -5);
+            }
+            NavKey::Next | NavKey::Up => self.step_tone_slider_preview(hwnd, target, kind, 5),
+            NavKey::PageUp => self.step_tone_slider_preview(hwnd, target, kind, 15),
+            NavKey::PageDown => self.step_tone_slider_preview(hwnd, target, kind, -15),
+            NavKey::Home => self.set_tone_slider_ratio(hwnd, target, kind, 0.0),
+            NavKey::End => self.set_tone_slider_ratio(hwnd, target, kind, 1.0),
+            _ => return false,
+        }
+        true
+    }
+
     /// 處理一個按鍵；有處理時回傳 `true`。
     pub(super) fn handle_nav_key(&mut self, hwnd: HWND, key: NavKey, repeat: bool) -> bool {
+        if self.try_slider_nav_key(hwnd, key) {
+            return true;
+        }
         let consent_open = self.ui.consent.is_some();
         match key {
             NavKey::Escape => {
@@ -183,6 +208,7 @@ impl WindowRuntime<'_, '_> {
         if key.is_none() {
             return;
         }
+        self.flush_slider_dirty();
         self.ui.focus.set(key);
         self.ui.focus.visible = true;
         self.scroll_focus_into_view();

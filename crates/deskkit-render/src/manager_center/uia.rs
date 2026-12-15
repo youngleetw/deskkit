@@ -26,10 +26,11 @@ use windows::Win32::UI::Accessibility::{
     IRawElementProviderSimple, StructureChangeType_ChildrenInvalidated, ToggleState_Off,
     ToggleState_On, UIA_AutomationFocusChangedEventId, UIA_EVENT_ID, UIA_IsEnabledPropertyId,
     UIA_LiveRegionChangedEventId, UIA_NamePropertyId, UIA_PROPERTY_ID,
-    UIA_SelectionItem_ElementSelectedEventId, UIA_SelectionItemIsSelectedPropertyId,
-    UIA_ToggleToggleStatePropertyId, UiaAppendRuntimeId, UiaClientsAreListening,
-    UiaDisconnectProvider, UiaRaiseAutomationEvent, UiaRaiseAutomationPropertyChangedEvent,
-    UiaRaiseStructureChangedEvent, UiaReturnRawElementProvider, UiaRootObjectId,
+    UIA_RangeValueValuePropertyId, UIA_SelectionItem_ElementSelectedEventId,
+    UIA_SelectionItemIsSelectedPropertyId, UIA_ToggleToggleStatePropertyId, UiaAppendRuntimeId,
+    UiaClientsAreListening, UiaDisconnectProvider, UiaRaiseAutomationEvent,
+    UiaRaiseAutomationPropertyChangedEvent, UiaRaiseStructureChangedEvent,
+    UiaReturnRawElementProvider, UiaRootObjectId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PostMessageW, WM_APP};
 
@@ -49,6 +50,8 @@ pub enum UiaRequest {
     Focus(String),
     /// 捲動
     Scroll(ScrollTarget, ScrollRequest),
+    /// 設定滑桿數值（`IRangeValueProvider::SetValue`）
+    SetRangeValue(String, f64),
 }
 
 /// 提供者與 UI 執行緒共用的狀態。
@@ -166,26 +169,27 @@ mod providers {
     use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
     use windows::Win32::System::Variant::{VARIANT, VT_UNKNOWN};
     use windows::Win32::UI::Accessibility::{
-        IInvokeProvider, IInvokeProvider_Impl, IRawElementProviderFragment,
-        IRawElementProviderFragment_Impl, IRawElementProviderFragmentRoot,
-        IRawElementProviderFragmentRoot_Impl, IRawElementProviderSimple,
-        IRawElementProviderSimple_Impl, IScrollProvider, IScrollProvider_Impl,
-        ISelectionItemProvider, ISelectionItemProvider_Impl, ISelectionProvider,
-        ISelectionProvider_Impl, IToggleProvider, IToggleProvider_Impl, NavigateDirection,
-        NavigateDirection_FirstChild, NavigateDirection_LastChild, NavigateDirection_NextSibling,
-        NavigateDirection_Parent, NavigateDirection_PreviousSibling, ProviderOptions,
-        ProviderOptions_ServerSideProvider, ScrollAmount, ScrollAmount_LargeDecrement,
-        ScrollAmount_LargeIncrement, ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement,
-        ToggleState, ToggleState_Off, ToggleState_On, UIA_AutomationIdPropertyId,
-        UIA_ButtonControlTypeId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
-        UIA_EditControlTypeId, UIA_FrameworkIdPropertyId, UIA_GroupControlTypeId,
-        UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
-        UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsDialogPropertyId,
-        UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
-        UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_LiveSettingPropertyId,
-        UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID,
-        UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollPatternId,
-        UIA_ScrollPatternNoScroll, UIA_SelectionItemPatternId, UIA_SelectionPatternId,
+        IInvokeProvider, IInvokeProvider_Impl, IRangeValueProvider, IRangeValueProvider_Impl,
+        IRawElementProviderFragment, IRawElementProviderFragment_Impl,
+        IRawElementProviderFragmentRoot, IRawElementProviderFragmentRoot_Impl,
+        IRawElementProviderSimple, IRawElementProviderSimple_Impl, IScrollProvider,
+        IScrollProvider_Impl, ISelectionItemProvider, ISelectionItemProvider_Impl,
+        ISelectionProvider, ISelectionProvider_Impl, IToggleProvider, IToggleProvider_Impl,
+        NavigateDirection, NavigateDirection_FirstChild, NavigateDirection_LastChild,
+        NavigateDirection_NextSibling, NavigateDirection_Parent, NavigateDirection_PreviousSibling,
+        ProviderOptions, ProviderOptions_ServerSideProvider, ScrollAmount,
+        ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_SmallDecrement,
+        ScrollAmount_SmallIncrement, ToggleState, ToggleState_Off, ToggleState_On,
+        UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId, UIA_ClassNamePropertyId,
+        UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_FrameworkIdPropertyId,
+        UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId,
+        UIA_InvokePatternId, UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId,
+        UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
+        UIA_IsOffscreenPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+        UIA_LiveSettingPropertyId, UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId,
+        UIA_PATTERN_ID, UIA_PROPERTY_ID, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
+        UIA_RangeValuePatternId, UIA_ScrollPatternId, UIA_ScrollPatternNoScroll,
+        UIA_SelectionItemPatternId, UIA_SelectionPatternId, UIA_SliderControlTypeId,
         UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
         UiaHostProviderFromHwnd, UiaRect,
     };
@@ -216,7 +220,8 @@ mod providers {
         IToggleProvider,
         ISelectionItemProvider,
         ISelectionProvider,
-        IScrollProvider
+        IScrollProvider,
+        IRangeValueProvider
     )]
     pub struct NodeProvider {
         pub shared: SharedRef,
@@ -309,6 +314,7 @@ mod providers {
             NodeRole::Item(Role::ListItem) => UIA_ListItemControlTypeId.0,
             NodeRole::Item(Role::Text) => UIA_TextControlTypeId.0,
             NodeRole::Item(Role::Edit) => UIA_EditControlTypeId.0,
+            NodeRole::Item(Role::Slider) => UIA_SliderControlTypeId.0,
         }
     }
 
@@ -325,6 +331,7 @@ mod providers {
                     UIA_SelectionItemPatternId => node.selectable(),
                     UIA_SelectionPatternId => node.selection_container(),
                     UIA_ScrollPatternId => node.scroll.is_some_and(|s| s.max > 0.0),
+                    UIA_RangeValuePatternId => node.range.is_some(),
                     _ => false,
                 })
             })?;
@@ -336,6 +343,7 @@ mod providers {
                 UIA_TogglePatternId => self.to_interface::<IToggleProvider>().into(),
                 UIA_SelectionItemPatternId => self.to_interface::<ISelectionItemProvider>().into(),
                 UIA_SelectionPatternId => self.to_interface::<ISelectionProvider>().into(),
+                UIA_RangeValuePatternId => self.to_interface::<IRangeValueProvider>().into(),
                 _ => self.to_interface::<IScrollProvider>().into(),
             };
             Ok(unknown)
@@ -616,6 +624,59 @@ mod providers {
         }
     }
 
+    impl IRangeValueProvider_Impl for NodeProvider_Impl {
+        fn SetValue(&self, val: f64) -> Result<()> {
+            let (enabled, range) = self.with_node(|_, _, node| {
+                let range = node.range.ok_or_else(invalid_operation)?;
+                Ok((node.enabled, range))
+            })?;
+            if !enabled {
+                return Err(not_enabled());
+            }
+            if !val.is_finite() || val < range.min || val > range.max {
+                return Err(Error::from_hresult(
+                    windows::Win32::Foundation::E_INVALIDARG,
+                ));
+            }
+            enqueue(
+                &self.shared,
+                UiaRequest::SetRangeValue(self.key.clone(), val),
+            )
+        }
+
+        fn Value(&self) -> Result<f64> {
+            self.with_node(|_, _, node| node.range.map(|r| r.value).ok_or_else(invalid_operation))
+        }
+
+        fn IsReadOnly(&self) -> Result<BOOL> {
+            self.with_node(|_, _, node| Ok(BOOL::from(!node.enabled)))
+        }
+
+        fn Maximum(&self) -> Result<f64> {
+            self.with_node(|_, _, node| node.range.map(|r| r.max).ok_or_else(invalid_operation))
+        }
+
+        fn Minimum(&self) -> Result<f64> {
+            self.with_node(|_, _, node| node.range.map(|r| r.min).ok_or_else(invalid_operation))
+        }
+
+        fn LargeChange(&self) -> Result<f64> {
+            self.with_node(|_, _, node| {
+                node.range
+                    .map(|r| r.large_step)
+                    .ok_or_else(invalid_operation)
+            })
+        }
+
+        fn SmallChange(&self) -> Result<f64> {
+            self.with_node(|_, _, node| {
+                node.range
+                    .map(|r| r.small_step)
+                    .ok_or_else(invalid_operation)
+            })
+        }
+    }
+
     impl IRawElementProviderSimple_Impl for RootProvider_Impl {
         fn ProviderOptions(&self) -> Result<ProviderOptions> {
             Ok(ProviderOptions_ServerSideProvider)
@@ -753,65 +814,83 @@ enum PendingEvent {
     Structure(String),
 }
 
+/// 比對單一節點前後快照的屬性變化並填入事件清單。
+fn diff_node_properties(
+    prev: &super::a11y::TreeNode,
+    node: &super::a11y::TreeNode,
+    events: &mut Vec<PendingEvent>,
+) {
+    if prev.toggled != node.toggled {
+        if let (Some(a), Some(b)) = (prev.toggled, node.toggled) {
+            let state = |on: bool| {
+                VARIANT::from(if on {
+                    ToggleState_On.0
+                } else {
+                    ToggleState_Off.0
+                })
+            };
+            events.push(PendingEvent::Property {
+                key: node.key.clone(),
+                property: UIA_ToggleToggleStatePropertyId,
+                old: state(a),
+                new: state(b),
+            });
+        }
+    }
+    if prev.selected != node.selected {
+        events.push(PendingEvent::Property {
+            key: node.key.clone(),
+            property: UIA_SelectionItemIsSelectedPropertyId,
+            old: VARIANT::from(prev.selected == Some(true)),
+            new: VARIANT::from(node.selected == Some(true)),
+        });
+        if node.selected == Some(true) {
+            events.push(PendingEvent::Automation(
+                node.key.clone(),
+                UIA_SelectionItem_ElementSelectedEventId,
+            ));
+        }
+    }
+    if prev.enabled != node.enabled {
+        events.push(PendingEvent::Property {
+            key: node.key.clone(),
+            property: UIA_IsEnabledPropertyId,
+            old: VARIANT::from(prev.enabled),
+            new: VARIANT::from(node.enabled),
+        });
+    }
+    if prev.name != node.name {
+        events.push(PendingEvent::Property {
+            key: node.key.clone(),
+            property: UIA_NamePropertyId,
+            old: VARIANT::from(windows::core::BSTR::from(prev.name.as_str())),
+            new: VARIANT::from(windows::core::BSTR::from(node.name.as_str())),
+        });
+        if node.live {
+            events.push(PendingEvent::Automation(
+                node.key.clone(),
+                UIA_LiveRegionChangedEventId,
+            ));
+        }
+    }
+    if let (Some(a), Some(b)) = (prev.range, node.range) {
+        if (a.value - b.value).abs() > f64::EPSILON {
+            events.push(PendingEvent::Property {
+                key: node.key.clone(),
+                property: UIA_RangeValueValuePropertyId,
+                old: VARIANT::from(a.value),
+                new: VARIANT::from(b.value),
+            });
+        }
+    }
+}
+
 /// 比對前後兩份快照，產生要發出的事件。
 fn diff_events(old: &A11yTree, new: &A11yTree) -> Vec<PendingEvent> {
     let mut events = Vec::new();
     for node in new.nodes.iter().skip(1) {
-        let Some(prev) = old.find(&node.key).and_then(|i| old.nodes.get(i)) else {
-            continue;
-        };
-        if prev.toggled != node.toggled {
-            if let (Some(a), Some(b)) = (prev.toggled, node.toggled) {
-                let state = |on: bool| {
-                    VARIANT::from(if on {
-                        ToggleState_On.0
-                    } else {
-                        ToggleState_Off.0
-                    })
-                };
-                events.push(PendingEvent::Property {
-                    key: node.key.clone(),
-                    property: UIA_ToggleToggleStatePropertyId,
-                    old: state(a),
-                    new: state(b),
-                });
-            }
-        }
-        if prev.selected != node.selected {
-            events.push(PendingEvent::Property {
-                key: node.key.clone(),
-                property: UIA_SelectionItemIsSelectedPropertyId,
-                old: VARIANT::from(prev.selected == Some(true)),
-                new: VARIANT::from(node.selected == Some(true)),
-            });
-            if node.selected == Some(true) {
-                events.push(PendingEvent::Automation(
-                    node.key.clone(),
-                    UIA_SelectionItem_ElementSelectedEventId,
-                ));
-            }
-        }
-        if prev.enabled != node.enabled {
-            events.push(PendingEvent::Property {
-                key: node.key.clone(),
-                property: UIA_IsEnabledPropertyId,
-                old: VARIANT::from(prev.enabled),
-                new: VARIANT::from(node.enabled),
-            });
-        }
-        if prev.name != node.name {
-            events.push(PendingEvent::Property {
-                key: node.key.clone(),
-                property: UIA_NamePropertyId,
-                old: VARIANT::from(windows::core::BSTR::from(prev.name.as_str())),
-                new: VARIANT::from(windows::core::BSTR::from(node.name.as_str())),
-            });
-            if node.live {
-                events.push(PendingEvent::Automation(
-                    node.key.clone(),
-                    UIA_LiveRegionChangedEventId,
-                ));
-            }
+        if let Some(prev) = old.find(&node.key).and_then(|i| old.nodes.get(i)) {
+            diff_node_properties(prev, node, &mut events);
         }
     }
     // 新出現的 LiveRegion（例如操作結果訊息）
@@ -1013,6 +1092,7 @@ mod tests {
             focusable: true,
             toggled: None,
             selected: None,
+            range: None,
             live: false,
             scroll: None,
             hosted_hwnd: 0,
@@ -1058,5 +1138,30 @@ mod tests {
         );
         // 沒有變化：沒有事件
         assert!(diff_events(&b, &b.clone()).is_empty());
+    }
+
+    #[test]
+    fn diff_reports_slider_range_value_changes() {
+        use crate::manager_center::a11y::RangeInfo;
+        let make = |val: f64| {
+            let mut t = A11yTree::default();
+            let mut s = node("tone:slider:hue", Some(0), NodeRole::Item(Role::Slider));
+            s.range = Some(RangeInfo {
+                value: val,
+                min: 0.0,
+                max: 360.0,
+                small_step: 5.0,
+                large_step: 15.0,
+            });
+            t.nodes.push(s);
+            t.nodes[0].children.push(1);
+            t
+        };
+        let events = diff_events(&make(211.0), &make(280.0));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            PendingEvent::Property { key, property, .. }
+            if key == "tone:slider:hue" && *property == UIA_RangeValueValuePropertyId
+        )));
     }
 }

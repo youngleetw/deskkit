@@ -101,7 +101,7 @@ jobs:
           $notes.Add('在 PowerShell 執行（不需要系統管理員權限）：')
           $notes.Add("")
           $notes.Add('```powershell')
-          $notes.Add("irm https://github.com/$($env:GITHUB_REPOSITORY)/releases/latest/download/install.ps1 | iex")
+          $notes.Add("irm https://github.com/$($env:GITHUB_REPOSITORY)/releases/latest/download/bootstrap.ps1 | iex")
           $notes.Add('```')
           $notes.Add("")
           $notes.Add("或下載 zip、解壓縮後執行資料夾內的 ``install.ps1``。需要 Windows 11 22H2 以上（x64）。")
@@ -118,6 +118,7 @@ jobs:
           $files = @(
             "dist/DeskKit-$version-windows-x64.zip",
             "dist/DeskKit-$version-windows-x64.zip.sha256",
+            "scripts/bootstrap.ps1",
             "scripts/install.ps1",
             "scripts/uninstall.ps1"
           )

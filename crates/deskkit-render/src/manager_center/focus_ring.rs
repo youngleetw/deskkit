@@ -47,10 +47,20 @@ fn ring_color(colors: &ManagerColors, item: &A11yItem) -> ColorRgba {
 }
 
 /// 焦點環的外框（中心線）矩形、圓角與線寬。
-fn ring_geometry(item: &A11yItem) -> (FocusRect, f32, f32) {
+fn ring_geometry(item: &A11yItem, high_contrast: bool) -> (FocusRect, f32, f32) {
     match item.ring {
         RingShape::Outset { radius } => {
             let d = RING_GAP + OUTSET_RING_WIDTH * 0.5;
+            (item.rect.inflate(d), radius + d, OUTSET_RING_WIDTH)
+        }
+        RingShape::CompactOutset { radius } => {
+            let w = 2.0;
+            let d = RING_GAP + w * 0.5;
+            (item.rect.inflate(d), radius + d, w)
+        }
+        RingShape::Inset { radius } if high_contrast && item.role == Role::Radio => {
+            // 高對比分段控制：焦點環外擴於選取框之外，避免與選取色塊重疊
+            let d = 2.0 + OUTSET_RING_WIDTH * 0.5;
             (item.rect.inflate(d), radius + d, OUTSET_RING_WIDTH)
         }
         RingShape::Inset { radius } => {
@@ -69,6 +79,8 @@ fn ring_geometry(item: &A11yItem) -> (FocusRect, f32, f32) {
 }
 
 /// 在目前聚焦的控制項上畫焦點環（沒有焦點、未顯示或焦點項目已捲出可視範圍時不畫）。
+///
+/// # Safety
 /// 呼叫端必須位於 `ctx` 有效的 `BeginDraw`/`EndDraw` 區間內。
 pub unsafe fn paint_focus_ring(
     ctx: &ID2D1DeviceContext,
@@ -103,7 +115,7 @@ unsafe fn draw_ring(
     colors: &ManagerColors,
     item: &A11yItem,
 ) -> Result<(), RenderError> {
-    let (rect, radius, width) = ring_geometry(item);
+    let (rect, radius, width) = ring_geometry(item, colors.high_contrast);
     // SAFETY: 呼叫端保證位於有效的 `BeginDraw`/`EndDraw` 區間。
     unsafe {
         if let RingShape::StepperHalf { .. } = item.ring {
@@ -117,13 +129,21 @@ unsafe fn draw_ring(
             )?;
             ctx.FillRectangle(&d2d(item.rect), &tint);
         }
-        let brush = solid(ctx, ring_color(colors, item))?;
         let rr = D2D1_ROUNDED_RECT {
             rect: d2d(rect),
             radiusX: radius,
             radiusY: radius,
         };
-        ctx.DrawRoundedRectangle(&raw const rr, &brush, width, None);
+        if colors.high_contrast && item.role == Role::Radio {
+            // 內外雙圈高對比：先以視窗底色畫加寬隔離框，再以 Highlight/文字色畫內圈，與選取塊零混淆
+            let halo = solid(ctx, colors.window_bg)?;
+            ctx.DrawRoundedRectangle(&raw const rr, &halo, width + 2.0, None);
+            let outer = solid(ctx, colors.text_primary)?;
+            ctx.DrawRoundedRectangle(&raw const rr, &outer, width, None);
+        } else {
+            let brush = solid(ctx, ring_color(colors, item))?;
+            ctx.DrawRoundedRectangle(&raw const rr, &brush, width, None);
+        }
     }
     Ok(())
 }
@@ -146,6 +166,7 @@ mod tests {
             focusable: true,
             toggled: None,
             selected: None,
+            range: None,
             container: None,
             focus_group: None,
             region: Region::Content,
@@ -157,7 +178,8 @@ mod tests {
     #[test]
     fn outset_ring_leaves_a_gap_and_stays_within_four_dip() {
         let r = FocusRect::new(100.0, 100.0, 180.0, 124.0);
-        let (ring, radius, width) = ring_geometry(&item(RingShape::Outset { radius: 6.0 }, r));
+        let (ring, radius, width) =
+            ring_geometry(&item(RingShape::Outset { radius: 6.0 }, r), false);
         // 外緣 = 控制項 + 間隙 + 線寬；按鈕之間至少相隔 8 DIP，兩個焦點環不會相碰
         let outer = ring.inflate(width * 0.5);
         assert!((r.left - outer.left - (RING_GAP + OUTSET_RING_WIDTH)).abs() < 0.01);
@@ -171,11 +193,36 @@ mod tests {
     #[test]
     fn inset_ring_stays_inside_the_row() {
         let r = FocusRect::new(10.0, 44.0, 214.0, 70.0);
-        let (ring, radius, width) = ring_geometry(&item(RingShape::Inset { radius: 6.0 }, r));
+        let (ring, radius, width) =
+            ring_geometry(&item(RingShape::Inset { radius: 6.0 }, r), false);
         let outer = ring.inflate(width * 0.5);
         assert!(outer.left >= r.left && outer.top >= r.top);
         assert!(outer.right <= r.right && outer.bottom <= r.bottom);
         assert!(radius >= 1.0);
         assert!(width >= 2.0);
+    }
+
+    #[test]
+    fn compact_outset_ring_for_adjacent_swatches_never_overlaps() {
+        use crate::manager_center::tone_model::{SWATCH_DIAMETER, SWATCH_PITCH};
+        let r = SWATCH_DIAMETER * 0.5;
+        let left_swatch = FocusRect::new(100.0 - r, 50.0 - r, 100.0 + r, 50.0 + r);
+        let right_swatch = FocusRect::new(
+            100.0 + SWATCH_PITCH - r,
+            50.0 - r,
+            100.0 + SWATCH_PITCH + r,
+            50.0 + r,
+        );
+        let (ring_l, _, w_l) = ring_geometry(
+            &item(RingShape::CompactOutset { radius: r }, left_swatch),
+            false,
+        );
+        let (ring_r, _, w_r) = ring_geometry(
+            &item(RingShape::CompactOutset { radius: r }, right_swatch),
+            false,
+        );
+        let outer_l = ring_l.inflate(w_l * 0.5);
+        let outer_r = ring_r.inflate(w_r * 0.5);
+        assert!(outer_l.right < outer_r.left);
     }
 }

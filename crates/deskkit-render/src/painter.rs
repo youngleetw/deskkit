@@ -48,7 +48,7 @@ use windows::core::HSTRING;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::device::{SharedGpuDevice, classify_dx_error};
-use crate::icons::{draw_vector_icon, split_inline_icon};
+use crate::icons::{IconSurface, draw_vector_icon_on, split_inline_icon};
 use crate::layout::{
     DrawPrimitive, LayoutEngine, LayoutIssue, PrimitiveKind, TextMeasurer,
     audit_primitives_with_padding,
@@ -773,7 +773,9 @@ unsafe fn draw_packet_into_context(
             wallpaper.map(WallpaperBlurCache::dominant_tint),
         )
     };
-    let palette = base_palette.apply_sonoma_fade(packet.sonoma_fade);
+    let palette = base_palette
+        .apply_widget_tone(packet.theme, packet.tone)
+        .apply_sonoma_fade(packet.sonoma_fade);
 
     // SAFETY: 呼叫端保證位於有效的 `BeginDraw` / `EndDraw` 區間內。
     unsafe {
@@ -1009,6 +1011,16 @@ unsafe fn draw_packet_into_context(
     }
 }
 
+/// 由卡片調色盤推導圖示繪製表面語境（高對比強制單色；淺色卡自動調整雲朵對比）。
+fn icon_surface_for(palette: &ThemePalette) -> IconSurface {
+    let luma =
+        palette.surface_bg.r * 0.299 + palette.surface_bg.g * 0.587 + palette.surface_bg.b * 0.114;
+    IconSurface {
+        high_contrast: palette.high_contrast,
+        light_surface: !palette.high_contrast && luma > 0.55,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 unsafe fn draw_primitive(
     ctx: &ID2D1DeviceContext,
@@ -1018,6 +1030,7 @@ unsafe fn draw_primitive(
     palette: &ThemePalette,
     button_states: &[ButtonVisualState],
 ) -> Result<(), RenderError> {
+    let icon_surface = icon_surface_for(palette);
     // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
     unsafe {
         match &primitive.kind {
@@ -1137,7 +1150,7 @@ unsafe fn draw_primitive(
                     if let Some(icon_name) = icon_opt {
                         let icon_sz = inline_icon_size(*size);
                         let iy = primitive.y + (primitive.height - icon_sz).max(0.0) * 0.5;
-                        draw_vector_icon(
+                        draw_vector_icon_on(
                             ctx,
                             gpu,
                             resources.round_stroke.as_ref(),
@@ -1149,6 +1162,7 @@ unsafe fn draw_primitive(
                                 bottom: iy + icon_sz,
                             },
                             col,
+                            icon_surface,
                         )?;
                         left_x += icon_sz + INLINE_ICON_GAP;
                     }
@@ -1206,7 +1220,7 @@ unsafe fn draw_primitive(
                 let (icon_opt, label_text) = split_inline_icon(label);
                 let mut label_x = primitive.x;
                 if let Some(icon_name) = icon_opt {
-                    draw_vector_icon(
+                    draw_vector_icon_on(
                         ctx,
                         gpu,
                         resources.round_stroke.as_ref(),
@@ -1218,6 +1232,7 @@ unsafe fn draw_primitive(
                             bottom: primitive.y + 14.0,
                         },
                         sem_col,
+                        icon_surface,
                     )?;
                     label_x += 18.0;
                 }
@@ -1254,7 +1269,7 @@ unsafe fn draw_primitive(
                 }
                 if let Some(v_icon) = val_icon {
                     let icon_x = (val_left - val_icon_w).max(label_x);
-                    draw_vector_icon(
+                    draw_vector_icon_on(
                         ctx,
                         gpu,
                         resources.round_stroke.as_ref(),
@@ -1266,6 +1281,7 @@ unsafe fn draw_primitive(
                             bottom: primitive.y + 13.5,
                         },
                         sem_col,
+                        icon_surface,
                     )?;
                 }
                 draw_text(
@@ -1305,8 +1321,24 @@ unsafe fn draw_primitive(
                     radiusX: bar_r,
                     radiusY: bar_r,
                 };
-                let track_brush = make_brush(ctx, palette.gauge_track)?;
-                ctx.FillRoundedRectangle(&raw const track, &track_brush);
+                if palette.high_contrast {
+                    // 高對比：軌道僅畫前景色外框（與背景清楚區隔，避免兩個飽和實心色黏在一起）
+                    let outline = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: primitive.x + 0.5,
+                            top: bar_y + 0.5,
+                            right: (primitive.x + primitive.width - 0.5).max(primitive.x + 1.5),
+                            bottom: (bar_y + bar_h - 0.5).max(bar_y + 1.5),
+                        },
+                        radiusX: (bar_r - 0.5).max(1.0),
+                        radiusY: (bar_r - 0.5).max(1.0),
+                    };
+                    let outline_brush = make_brush(ctx, palette.text_primary)?;
+                    ctx.DrawRoundedRectangle(&raw const outline, &outline_brush, 1.0, None);
+                } else {
+                    let track_brush = make_brush(ctx, palette.gauge_track)?;
+                    ctx.FillRoundedRectangle(&raw const track, &track_brush);
+                }
 
                 if *ratio > 0.005 {
                     let fill_w = (primitive.width * ratio.clamp(0.0, 1.0)).max(bar_h);
@@ -1459,7 +1491,7 @@ unsafe fn draw_primitive(
                         };
                         let ix = primitive.x + (primitive.width - sz) * 0.5;
                         let iy = primitive.y + (primitive.height - sz) * 0.5;
-                        draw_vector_icon(
+                        draw_vector_icon_on(
                             ctx,
                             gpu,
                             resources.round_stroke.as_ref(),
@@ -1471,12 +1503,13 @@ unsafe fn draw_primitive(
                                 bottom: iy + sz,
                             },
                             icon_col,
+                            icon_surface,
                         )?;
                     } else {
                         let sz = (primitive.height * 0.48).clamp(11.0, 15.0);
                         let ix = primitive.x + 12.0;
                         let iy = primitive.y + (primitive.height - sz) * 0.5;
-                        draw_vector_icon(
+                        draw_vector_icon_on(
                             ctx,
                             gpu,
                             resources.round_stroke.as_ref(),
@@ -1488,6 +1521,7 @@ unsafe fn draw_primitive(
                                 bottom: iy + sz,
                             },
                             icon_col,
+                            icon_surface,
                         )?;
                         draw_text(
                             ctx,
@@ -1559,7 +1593,7 @@ unsafe fn draw_primitive(
                     // 放大作為主視覺時加大內距，圖示不至於撐滿整塊色塊
                     let side = primitive.width.min(primitive.height);
                     let pad = (side * if side > 60.0 { 0.30 } else { 0.20 }).max(2.0);
-                    draw_vector_icon(
+                    draw_vector_icon_on(
                         ctx,
                         gpu,
                         resources.round_stroke.as_ref(),
@@ -1571,6 +1605,7 @@ unsafe fn draw_primitive(
                             bottom: primitive.y + primitive.height - pad,
                         },
                         sem_col,
+                        icon_surface,
                     )?;
                 } else {
                     let brush = make_brush(ctx, palette.button_bg)?;
@@ -1609,16 +1644,24 @@ unsafe fn draw_radial_gauge(
     // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
     unsafe {
         let sem_color = palette.resolve_semantic(color);
-        // 軌道採同色相低透明度（而非中性灰），讓圓環色彩語意在 0% 時仍一眼可辨
-        let track_brush = make_brush(
-            ctx,
-            ColorRgba::new(
-                sem_color.r,
-                sem_color.g,
-                sem_color.b,
-                sem_color.a * palette.gauge_track_tint_alpha,
-            ),
-        )?;
+        // 高對比不用半透明：以細線前景色描出軌道，已用弧段維持粗線 Highlight 色，比例一眼可辨
+        let (track_brush, track_w) = if palette.high_contrast {
+            (make_brush(ctx, palette.text_primary)?, 1.5_f32)
+        } else {
+            // 軌道採同色相低透明度（而非中性灰），讓圓環色彩語意在 0% 時仍一眼可辨
+            (
+                make_brush(
+                    ctx,
+                    ColorRgba::new(
+                        sem_color.r,
+                        sem_color.g,
+                        sem_color.b,
+                        sem_color.a * palette.gauge_track_tint_alpha,
+                    ),
+                )?,
+                stroke_w,
+            )
+        };
         let accent_brush = make_brush(ctx, sem_color)?;
 
         let (start_angle, max_sweep) = if open_arc {
@@ -1637,7 +1680,7 @@ unsafe fn draw_radial_gauge(
                 radius,
                 start_angle,
                 max_sweep,
-                stroke_w,
+                track_w,
                 &track_brush,
             )?;
         } else {
@@ -1646,7 +1689,7 @@ unsafe fn draw_radial_gauge(
                 radiusX: radius,
                 radiusY: radius,
             };
-            ctx.DrawEllipse(&raw const ellipse, &track_brush, stroke_w, None);
+            ctx.DrawEllipse(&raw const ellipse, &track_brush, track_w, None);
         }
 
         if ratio > 0.004 {
@@ -1674,11 +1717,12 @@ unsafe fn draw_radial_gauge(
             }
         }
 
+        let icon_surface = icon_surface_for(palette);
         let (val_icon, val_text) = split_inline_icon(value_text);
         if let Some(icon_name) = val_icon {
             if val_text.is_empty() {
                 let isz = (radius * 0.92).clamp(16.0, 34.0);
-                draw_vector_icon(
+                draw_vector_icon_on(
                     ctx,
                     gpu,
                     resources.round_stroke.as_ref(),
@@ -1690,6 +1734,7 @@ unsafe fn draw_radial_gauge(
                         bottom: cy + isz * 0.5,
                     },
                     sem_color,
+                    icon_surface,
                 )?;
             } else {
                 draw_gauge_value(
@@ -1723,7 +1768,7 @@ unsafe fn draw_radial_gauge(
         if let Some(icon_name) = lbl_icon {
             if lbl_text.is_empty() {
                 let isz = 14.0_f32;
-                draw_vector_icon(
+                draw_vector_icon_on(
                     ctx,
                     gpu,
                     resources.round_stroke.as_ref(),
@@ -1735,12 +1780,13 @@ unsafe fn draw_radial_gauge(
                         bottom: lbl_top + isz,
                     },
                     sem_color,
+                    icon_surface,
                 )?;
             } else {
                 let isz = 12.5_f32;
                 let approx_w = text_width(gpu, resources, lbl_text, 11.5, 500, false) + isz + 4.0;
                 let start_x = (cx - approx_w * 0.5).max(primitive.x);
-                draw_vector_icon(
+                draw_vector_icon_on(
                     ctx,
                     gpu,
                     resources.round_stroke.as_ref(),
@@ -1752,6 +1798,7 @@ unsafe fn draw_radial_gauge(
                         bottom: lbl_top + 0.5 + isz,
                     },
                     sem_color,
+                    icon_surface,
                 )?;
                 draw_text(
                     ctx,
