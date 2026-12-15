@@ -11,19 +11,18 @@ Windows 11 的原生桌面小工具。小工具直接放在桌面上，不遮住
   自動避開桌面圖示與其他小工具。
 - **沙盒與權限**：小工具以 WebAssembly Component 執行，只能拿到 `manifest.toml` 宣告並經使用者同意的資料。
 
-需求：**Windows 11 22H2 以上、x64**。目前版本為 `0.2.0`（早期版本，介面仍可能調整）。
+需求：**Windows 11 22H2 以上、x64**。目前版本為 `0.2.1`（早期版本，介面仍可能調整）。
 
 ---
 
 ## 安裝
 
-> 目前儲存庫若仍設為私人，下面的下載連結只有具備存取權的帳號能使用（見[發佈說明](./docs/RELEASING.md)）。
-> 執行檔還沒有數位簽章，Windows SmartScreen 可能出現警告。
+> 執行檔目前還沒有數位簽章，Windows SmartScreen 可能出現警告；建議下載 zip 後以同頁的 `.sha256` 檔核對。
 
 **方法一：一行指令**（不需要系統管理員權限，只安裝給目前使用者）
 
 ```powershell
-irm https://github.com/youngleetw/deskkit/releases/latest/download/install.ps1 | iex
+irm https://github.com/youngleetw/deskkit/releases/latest/download/bootstrap.ps1 | iex
 ```
 
 **方法二：手動下載**
@@ -42,7 +41,7 @@ irm https://github.com/youngleetw/deskkit/releases/latest/download/install.ps1 |
 | :--- | :--- |
 | 登入時自動啟動 | 管理中心「外觀與螢幕 → 啟動 → 登入時自動啟動」，或安裝時加上 `-Autostart`（兩者寫入同一個 `HKCU\…\CurrentVersion\Run` 的 `DeskKit` 值；移除 DeskKit 時一併清除）。若在 Windows「設定 → 應用程式 → 啟動」關掉了 DeskKit，管理中心會顯示「已在 Windows 的啟動設定中停用」並提供「開啟 Windows 啟動設定」 |
 | 更新到新版 | 再執行一次安裝指令（設定與版面會保留） |
-| 安裝指定版本 | `.\install.ps1 -Version 0.2.0` |
+| 安裝指定版本 | `.\install.ps1 -Version 0.2.1` |
 | 移除 | 「設定 → 應用程式 → DeskKit」，或執行安裝目錄內的 `uninstall.ps1`（會刪除帳號登入資料 `secrets` 與 `webview-profile`，以及含連線網址或憑證的小工具設定檔——例如行事曆的私人 ICS 網址；保留版面與其他小工具設定） |
 | 移除並刪除所有設定 | `uninstall.ps1 -RemoveUserData`（刪除整個 `%LOCALAPPDATA%\DeskKit`） |
 
@@ -57,7 +56,7 @@ irm https://github.com/youngleetw/deskkit/releases/latest/download/install.ps1 |
   - 上方的搜尋欄依名稱、說明或套件 ID 篩選（`Ctrl+F` 或在小工具庫直接打字即可開始，`Esc` 清除）。
   - 側邊欄依「顯示中」「未顯示」列出所有小工具；點進去可調整尺寸與該小工具自己的設定，頂端的預覽會跟著設定即時更新。
     可以全部移除，桌面上就不顯示任何小工具。
-  - 「外觀」可選「自動」（跟隨 Windows 的深色／淺色，新安裝的預設值）、深色、淺色或桌布著色；Windows 開啟高對比時由系統決定。
+  - 「外觀」可選「自動」（跟隨 Windows 的深色／淺色，新安裝的預設值）、深色、淺色或桌布著色，並可在「小工具色調」調整全域色盤、色相、著色強度與玻璃不透明度（單一小工具設定頁亦可獨立覆寫）；Windows 開啟高對比時由系統決定。
   - 「套件與診斷」可以用「選擇資料夾…」安裝別人給你的小工具套件（安裝前會列出它要求的權限，預設焦點在「取消」，Esc 也是取消），或還原被移除的內建小工具。
     移除自行安裝的小工具後幾秒內可按「復原」；之後才會刪除套件，並一併刪除它的設定、資料夾、行事曆登入資料與信任紀錄。
     載入失敗的小工具會在名稱下方說明原因，並可以直接「重試」或「開啟日誌資料夾」。

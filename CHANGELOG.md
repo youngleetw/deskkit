@@ -6,6 +6,10 @@
 
 ## [未發佈]
 
+## [0.2.1] - 2026-12-15
+
+小工具色調自訂（全域＋單一卡片覆寫）、Apple 級 SF Symbols 與天氣向量圖示打磨、零卡頓即時調色熱路徑、無障礙與高對比強化、無 BOM 純 ASCII 安裝啟動腳本，以及專案正式轉為公開開源。
+
 ### 新增
 
 - **小工具色調自訂（全域＋單一卡片覆寫）**：
@@ -25,6 +29,8 @@
   - 高對比進度條改用前景色外框軌道、圓環儀表改用 1.5 DIP 前景軌道、分段控制改採內外雙圈隔離焦點環、高對比常駐捲軸與側邊欄裁切、陰影視窗命名為「DeskKit 視窗陰影」、卡片朗讀自動轉譯 `[cloud]` 等圖示標記為中文並去除括號。
   - `ThemePalette::apply_sonoma_fade` 與桌面主迴圈同步加入高對比防護，前景淡化不再影響系統高對比文字對比度。
   - 小工具庫縮圖比例提升至 `0.62`（2×2 與 4×2 並列等高、各列左緣對齊）、載入失敗卡直接內嵌「重新安裝…」「解除安裝」按鈕、設定頁預覽卡自適應尺寸，並統一管理中心與系統匣「解除安裝」／外觀／「重新排列小工具」用詞。
+
+- **未來規劃擴充**：於 `docs/FUTURE_PLAN.md` 納入動態全玻璃（Liquid Glass）高透明模式與純白色調（`FP-29a`）、自訂與匯入開源／網路字型（`FP-29b`）、以及 AI／行事曆直接呼叫 Chrome／Edge 等外部瀏覽器登入升級（`FP-29c`）。
 
 ## [0.2.0] - 2026-12-12
 
@@ -325,5 +331,7 @@
 - 介面文字只有繁體中文。
 - 尚未驗證的項目（高 DPI、多螢幕、非遠端桌面下的材質效果等）列在 `docs/ROADMAP_AND_PROGRESS.md`。
 
-[未發佈]: https://github.com/youngleetw/deskkit/compare/v0.1.0...HEAD
+[未發佈]: https://github.com/youngleetw/deskkit/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/youngleetw/deskkit/releases/tag/v0.2.1
+[0.2.0]: https://github.com/youngleetw/deskkit/releases/tag/v0.2.0
 [0.1.0]: https://github.com/youngleetw/deskkit/releases/tag/v0.1.0
