@@ -596,13 +596,72 @@ pub fn disconnect(hwnd: HWND, shared: &WidgetA11yRef, root: Option<IRawElementPr
     }
 }
 
-/// 自 WIT 0.2 扁平 UI 節點清單組合螢幕閱讀器友善之單行無障礙摘要（去重並限制長度）。
+/// 將行內圖示標記（例如 `"[cloud_sun] 多雲時晴"`、`"[mouse] MX Master 3S"`）整理為螢幕閱讀器友善的繁中文字，
+/// 避免朗讀程式唸出 `[cloud]` 等內部代碼。
+#[must_use]
+pub fn sanitize_accessible_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw.trim();
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(']') else {
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        };
+        let tag = after_open[..close].trim();
+        let spoken = match tag {
+            "sun" => "晴天",
+            "cloud" => "多雲",
+            "cloud_sun" => "晴時多雲",
+            "rain" => "降雨",
+            "storm" => "雷雨",
+            "snow" => "降雪",
+            "wind" => "微風",
+            "bolt" => "充電中",
+            "battery" => "電量",
+            "mouse" => "滑鼠",
+            "keyboard" => "鍵盤",
+            "headset" => "耳機",
+            "gamepad" => "控制器",
+            "laptop" => "筆電",
+            "wifi" => "Wi-Fi",
+            "ethernet" => "乙太網路",
+            "down" => "下載",
+            "up" => "上傳",
+            "check" => "已完成",
+            "circle" => "未完成",
+            "speaker" => "音量",
+            "speaker_mute" => "靜音",
+            "music" => "音樂",
+            // 版面裝飾／純排版語意標記與未知代碼直接濾除
+            _ => "",
+        };
+        let tail = after_open[close + 1..].trim_start();
+        // 若後方文字已包含該語意（例如 "[cloud_sun] 多雲時晴"）就不重複唸兩次
+        if !spoken.is_empty() && !tail.contains(spoken) {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            out.push_str(spoken);
+            if !tail.is_empty() {
+                out.push(' ');
+            }
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 自 WIT 0.2 扁平 UI 節點清單組合螢幕閱讀器友善之單行無障礙摘要（去重、清理圖示代碼並限制長度）。
 #[must_use]
 pub fn build_accessible_summary(widget_display_name: &str, nodes: &[FlatUiNode]) -> String {
-    let mut parts: Vec<&str> = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
     let trimmed_title = widget_display_name.trim();
     if !trimmed_title.is_empty() {
-        parts.push(trimmed_title);
+        parts.push(trimmed_title.to_string());
     }
 
     for node in nodes {
@@ -613,7 +672,7 @@ pub fn build_accessible_summary(widget_display_name: &str, nodes: &[FlatUiNode])
         let Some(ref raw) = node.accessible_label else {
             continue;
         };
-        let label = raw.trim();
+        let label = sanitize_accessible_label(raw);
         if label.is_empty() || label == "歷史走勢圖" {
             continue;
         }
@@ -753,5 +812,23 @@ mod tests {
         let summary = build_accessible_summary("媒體", &nodes);
         assert!(summary.contains("曲目：晴天"));
         assert!(!summary.contains("播放"));
+    }
+
+    #[test]
+    fn sanitize_accessible_label_replaces_known_icons_and_strips_brackets() {
+        assert_eq!(sanitize_accessible_label("[cloud]"), "多雲");
+        assert_eq!(sanitize_accessible_label("[rain] 陣雨"), "降雨 陣雨");
+        assert_eq!(
+            sanitize_accessible_label("[mouse] MX Master 3S"),
+            "滑鼠 MX Master 3S"
+        );
+        assert_eq!(sanitize_accessible_label("[today] 14"), "14");
+        assert_eq!(sanitize_accessible_label("[unknown_xyz] 狀態"), "狀態");
+        let summary = build_accessible_summary(
+            "天氣",
+            &UiNode::text("[cloud] 26°", 14.0, false).to_flat_nodes(),
+        );
+        assert!(!summary.contains('['));
+        assert!(summary.contains("多雲"));
     }
 }

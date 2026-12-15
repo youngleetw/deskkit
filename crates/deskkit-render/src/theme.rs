@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use deskkit_common::{ColorRgba, SemanticColor, ThemeMode};
+use deskkit_common::{ColorRgba, SemanticColor, ThemeMode, WidgetToneConfig, hsl_to_rgba};
 
 use crate::manager_center::HighContrastPalette;
 
@@ -51,6 +51,8 @@ pub struct ThemePalette {
     pub warning: ColorRgba,
     /// 高負載 / 危險（Apple System Red）
     pub danger: ColorRgba,
+    /// 是否為系統高對比模式（進度條改以實線外框軌道取代雙飽和實心色）
+    pub high_contrast: bool,
 }
 
 impl ThemePalette {
@@ -87,6 +89,7 @@ impl ThemePalette {
                 success: ColorRgba::new(0.204, 0.78, 0.349, 1.0),
                 warning: ColorRgba::new(1.0, 0.584, 0.0, 1.0),
                 danger: ColorRgba::new(1.0, 0.231, 0.188, 1.0),
+                high_contrast: false,
             },
             ThemeMode::Dark => Self {
                 surface_bg: ColorRgba::new(0.105, 0.105, 0.118, 0.975),
@@ -110,6 +113,7 @@ impl ThemePalette {
                 success: ColorRgba::new(0.188, 0.82, 0.345, 1.0),
                 warning: ColorRgba::new(1.0, 0.624, 0.039, 1.0),
                 danger: ColorRgba::new(1.0, 0.271, 0.227, 1.0),
+                high_contrast: false,
             },
             ThemeMode::Tinted => {
                 let (bg_r, bg_g, bg_b) = match wallpaper_tint {
@@ -138,6 +142,7 @@ impl ThemePalette {
                     success: ColorRgba::new(0.80, 0.96, 0.85, 0.94),
                     warning: ColorRgba::new(0.99, 0.90, 0.72, 0.94),
                     danger: ColorRgba::new(0.99, 0.76, 0.76, 0.94),
+                    high_contrast: false,
                 }
             }
             // 沒有系統色可用時（例如 const 情境）的後備：等同 Windows「高對比黑」。
@@ -181,6 +186,7 @@ impl ThemePalette {
             success: sys.highlight,
             warning: sys.hot_light,
             danger: sys.hot_light,
+            high_contrast: true,
         }
     }
 
@@ -208,11 +214,144 @@ impl ThemePalette {
         )
     }
 
+    /// 套用使用者自訂的小工具色調（色盤色相、飽和度、著色強度與卡片玻璃不透明度）。
+    ///
+    /// 高對比模式下固定不覆寫任何色彩，維持 Windows 系統無障礙規格。
+    #[must_use]
+    pub fn apply_widget_tone(self, mode: ThemeMode, tone: WidgetToneConfig) -> Self {
+        if self.high_contrast || matches!(mode, ThemeMode::HighContrast) {
+            return self;
+        }
+        let tone = tone.sanitized();
+        if tone.is_neutral() {
+            return self;
+        }
+
+        let opacity = tone.opacity_factor();
+        let strength = tone.effective_strength();
+        let mut out = self;
+        if opacity < 0.999 {
+            if matches!(mode, ThemeMode::Tinted) {
+                // 桌布著色模式預設不透明度為 0.50：在 55%..=100% 區間單調映射至 0.28..=0.50，杜絕下段死區
+                let t = ((opacity - 0.55) / 0.45).clamp(0.0, 1.0);
+                out.surface_bg.a = 0.28 + (out.surface_bg.a - 0.28) * t;
+            } else {
+                out.surface_bg.a = (out.surface_bg.a * opacity).clamp(0.32, 1.0);
+            }
+            out.surface_bg_fallback.a =
+                (out.surface_bg_fallback.a * (0.35 + 0.65 * opacity)).clamp(0.45, 1.0);
+            out.shadow_alpha *= 0.65 + 0.35 * opacity;
+        }
+        if strength <= 0.001 {
+            return out;
+        }
+        out.apply_tint_hue(mode, tone, strength)
+    }
+
+    fn apply_tint_hue(mut self, mode: ThemeMode, tone: WidgetToneConfig, strength: f32) -> Self {
+        let hue = f32::from(tone.hue_deg);
+        let sat = f32::from(tone.saturation_pct) / 100.0;
+        let is_graphite = tone.is_graphite();
+
+        match mode {
+            ThemeMode::Light => {
+                let surface_target = if is_graphite {
+                    ColorRgba::new(0.89, 0.895, 0.91, 1.0)
+                } else {
+                    hsl_to_rgba(hue, sat * 0.46, 0.91, 1.0)
+                };
+                let rim_target = if is_graphite {
+                    ColorRgba::new(0.98, 0.98, 0.99, 1.0)
+                } else {
+                    hsl_to_rgba(hue, sat * 0.40, 0.97, 1.0)
+                };
+                let accent_target = if is_graphite {
+                    ColorRgba::new(0.38, 0.38, 0.42, 1.0)
+                } else {
+                    hsl_to_rgba(hue, (sat * 0.92).max(0.54), 0.44, 1.0)
+                };
+                let bg_mix = strength * 0.48;
+                self.surface_bg = mix_rgb(self.surface_bg, surface_target, bg_mix);
+                self.surface_bg_fallback =
+                    mix_rgb(self.surface_bg_fallback, surface_target, bg_mix);
+                self.surface_border = mix_rgb(self.surface_border, rim_target, strength * 0.55);
+                self.surface_top_sheen =
+                    mix_rgb(self.surface_top_sheen, rim_target, strength * 0.45);
+                self.button_bg = mix_rgb(self.button_bg, accent_target, strength * 0.28);
+                self.button_hover_bg =
+                    mix_rgb(self.button_hover_bg, accent_target, strength * 0.34);
+                self.gauge_track = mix_rgb(self.gauge_track, accent_target, strength * 0.22);
+                self.accent = mix_rgb(self.accent, accent_target, (strength * 1.15).min(1.0));
+            }
+            ThemeMode::Dark => {
+                let surface_target = if is_graphite {
+                    ColorRgba::new(0.18, 0.185, 0.20, 1.0)
+                } else {
+                    hsl_to_rgba(hue, sat * 0.56, 0.18, 1.0)
+                };
+                let rim_target = if is_graphite {
+                    ColorRgba::new(0.86, 0.87, 0.90, 1.0)
+                } else {
+                    hsl_to_rgba(hue, sat * 0.62, 0.76, 1.0)
+                };
+                let accent_target = if is_graphite {
+                    ColorRgba::new(0.72, 0.73, 0.77, 1.0)
+                } else {
+                    hsl_to_rgba(hue, (sat * 0.95).max(0.62), 0.58, 1.0)
+                };
+                let bg_mix = strength * 0.62;
+                self.surface_bg = mix_rgb(self.surface_bg, surface_target, bg_mix);
+                self.surface_bg_fallback =
+                    mix_rgb(self.surface_bg_fallback, surface_target, bg_mix);
+                self.surface_border = mix_rgb_add_alpha(
+                    self.surface_border,
+                    rim_target,
+                    strength * 0.70,
+                    strength * 0.10,
+                    0.42,
+                );
+                self.surface_top_sheen = mix_rgb_add_alpha(
+                    self.surface_top_sheen,
+                    rim_target,
+                    strength * 0.65,
+                    strength * 0.04,
+                    0.16,
+                );
+                self.button_bg = mix_rgb(self.button_bg, rim_target, strength * 0.26);
+                self.button_hover_bg = mix_rgb(self.button_hover_bg, rim_target, strength * 0.32);
+                self.gauge_track = mix_rgb(self.gauge_track, rim_target, strength * 0.24);
+                self.accent = mix_rgb(self.accent, accent_target, (strength * 1.15).min(1.0));
+            }
+            ThemeMode::Tinted => {
+                let surface_target = if is_graphite {
+                    ColorRgba::new(0.20, 0.21, 0.23, 1.0)
+                } else {
+                    hsl_to_rgba(hue, sat * 0.55, 0.22, 1.0)
+                };
+                let accent_target = if is_graphite {
+                    ColorRgba::new(0.88, 0.89, 0.92, 0.96)
+                } else {
+                    hsl_to_rgba(hue, sat * 0.45, 0.84, 0.96)
+                };
+                let bg_mix = strength.powf(0.85);
+                self.surface_bg = mix_rgb(self.surface_bg, surface_target, bg_mix);
+                self.surface_bg_fallback =
+                    mix_rgb(self.surface_bg_fallback, surface_target, bg_mix);
+                self.surface_border = mix_rgb(self.surface_border, accent_target, strength * 0.55);
+                self.accent = mix_rgb(self.accent, accent_target, strength);
+            }
+            ThemeMode::HighContrast => {}
+        }
+        self
+    }
+
     /// 套用 macOS Sonoma 前景視窗淡化／單色低干擾過渡（`factor` 為 `0.0` 鮮明原色 → `1.0` 柔和單色低干擾）。
+    ///
+    /// 高對比模式下固定不淡化、不去飽和，維持 Windows 系統無障礙對比度。
     #[must_use]
     pub fn apply_sonoma_fade(self, factor: f32) -> Self {
         let t = factor.clamp(0.0, 1.0);
-        if t <= 0.001 {
+        if self.high_contrast || t <= 0.001 {
             return self;
         }
         let desat = |c: ColorRgba, alpha_mul: f32| -> ColorRgba {
@@ -256,6 +395,94 @@ impl ThemePalette {
     }
 }
 
+/// 依比例線性混合兩個色彩的 RGB（保留基底的 Alpha）。
+fn mix_rgb(base: ColorRgba, target: ColorRgba, t: f32) -> ColorRgba {
+    let t = t.clamp(0.0, 1.0);
+    ColorRgba::new(
+        base.r + (target.r - base.r) * t,
+        base.g + (target.g - base.g) * t,
+        base.b + (target.b - base.b) * t,
+        base.a,
+    )
+}
+
+/// 混合 RGB 並同步微幅提升不透明度（供深色玻璃邊緣高光使用）。
+fn mix_rgb_add_alpha(
+    base: ColorRgba,
+    target: ColorRgba,
+    t: f32,
+    alpha_add: f32,
+    alpha_max: f32,
+) -> ColorRgba {
+    let mixed = mix_rgb(base, target, t);
+    ColorRgba::new(
+        mixed.r,
+        mixed.g,
+        mixed.b,
+        (base.a + alpha_add).clamp(0.0, alpha_max),
+    )
+}
+
+/// 計算兩個不透明 sRGB 色彩的 WCAG 2.1 相對亮度對比度（1.0..=21.0）。
+#[must_use]
+pub fn wcag_contrast_ratio(a: ColorRgba, b: ColorRgba) -> f32 {
+    fn rel_luma(c: ColorRgba) -> f32 {
+        let lin = |v: f32| {
+            let v = v.clamp(0.0, 1.0);
+            if v <= 0.040_45 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    }
+    let l1 = rel_luma(a);
+    let l2 = rel_luma(b);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// 驗證高對比黑／白卡片調色盤的 WCAG 2.1 對比度與不可覆寫不變式（供 `--audit-layout` 與單元測試共用）。
+///
+/// 回傳所有違規項目說明；空向量表示全數通過。
+#[must_use]
+pub fn verify_high_contrast_palettes() -> Vec<String> {
+    let mut issues = Vec::new();
+    let sample_tone = WidgetToneConfig {
+        enabled: true,
+        hue_deg: 280,
+        saturation_pct: 90,
+        strength_pct: 100,
+        opacity_pct: 60,
+    };
+    for (name, sys) in [
+        ("高對比黑", HighContrastPalette::high_contrast_black()),
+        ("高對比白", HighContrastPalette::high_contrast_white()),
+    ] {
+        let pal = ThemePalette::high_contrast_from(&sys)
+            .apply_widget_tone(ThemeMode::HighContrast, sample_tone)
+            .apply_sonoma_fade(1.0);
+        let text_cr = wcag_contrast_ratio(pal.text_primary, pal.surface_bg_fallback);
+        if text_cr < 7.0 {
+            issues.push(format!("{name} 主文字對比度不足：{text_cr:.2}:1 (< 7.0:1)"));
+        }
+        let accent_cr = wcag_contrast_ratio(pal.accent, pal.surface_bg_fallback);
+        if accent_cr < 3.0 {
+            issues.push(format!(
+                "{name} 強調色／進度條填色對比度不足：{accent_cr:.2}:1 (< 3.0:1)"
+            ));
+        }
+        let border_cr = wcag_contrast_ratio(pal.surface_border, pal.surface_bg_fallback);
+        if border_cr < 3.0 {
+            issues.push(format!(
+                "{name} 邊框／進度條軌道對比度不足：{border_cr:.2}:1 (< 3.0:1)"
+            ));
+        }
+    }
+    issues
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,5 +509,81 @@ mod tests {
         assert_eq!(card.text_primary, custom.window_text);
         assert!((card.surface_bg.b - 0.3).abs() < f32::EPSILON);
         assert!(card.shadow_alpha.abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn widget_tone_never_alters_high_contrast_or_neutral() {
+        let hc = ThemePalette::high_contrast_from(&HighContrastPalette::high_contrast_black());
+        let strong = WidgetToneConfig {
+            enabled: true,
+            hue_deg: 280,
+            saturation_pct: 90,
+            strength_pct: 100,
+            opacity_pct: 60,
+        };
+        let hc_after = hc.apply_widget_tone(ThemeMode::HighContrast, strong);
+        assert_eq!(hc_after.surface_bg, hc.surface_bg);
+        assert_eq!(hc_after.accent, hc.accent);
+        assert!(hc_after.high_contrast);
+
+        // 高對比模式下 Sonoma 前景淡化也不得改動任何文字、強調或背景色
+        let hc_faded = hc.apply_sonoma_fade(1.0);
+        assert_eq!(hc_faded.text_primary, hc.text_primary);
+        assert_eq!(hc_faded.accent, hc.accent);
+        assert_eq!(hc_faded.surface_bg, hc.surface_bg);
+
+        let dark = ThemePalette::for_mode(ThemeMode::Dark);
+        let unchanged = dark.apply_widget_tone(ThemeMode::Dark, WidgetToneConfig::default());
+        assert_eq!(unchanged.surface_bg, dark.surface_bg);
+        assert_eq!(unchanged.accent, dark.accent);
+
+        let tinted_dark = dark.apply_widget_tone(ThemeMode::Dark, strong);
+        assert!(tinted_dark.surface_bg.a < dark.surface_bg.a);
+        assert_ne!(tinted_dark.accent, dark.accent);
+        assert!(tinted_dark.surface_bg.r > dark.surface_bg.r);
+    }
+
+    #[test]
+    fn tinted_mode_opacity_is_strictly_monotonic_and_strength_is_continuous() {
+        let base = ThemePalette::for_mode(ThemeMode::Tinted);
+        let at_opacity = |pct: u8| {
+            base.apply_widget_tone(
+                ThemeMode::Tinted,
+                WidgetToneConfig {
+                    opacity_pct: pct,
+                    ..WidgetToneConfig::default()
+                },
+            )
+            .surface_bg
+            .a
+        };
+        let a55 = at_opacity(55);
+        let a60 = at_opacity(60);
+        let a75 = at_opacity(75);
+        let a100 = at_opacity(100);
+        assert!(a55 < a60 && a60 < a75 && a75 < a100);
+
+        // 0% → 1% 不應出現突兀跳變
+        let s0 = base.apply_widget_tone(ThemeMode::Tinted, WidgetToneConfig::default());
+        let s1 = base.apply_widget_tone(
+            ThemeMode::Tinted,
+            WidgetToneConfig {
+                enabled: true,
+                hue_deg: 280,
+                saturation_pct: 80,
+                strength_pct: 1,
+                opacity_pct: 100,
+            },
+        );
+        let max_delta = (s1.surface_bg.r - s0.surface_bg.r)
+            .abs()
+            .max((s1.surface_bg.g - s0.surface_bg.g).abs())
+            .max((s1.surface_bg.b - s0.surface_bg.b).abs());
+        assert!(max_delta < 0.04, "1% 著色不應有突兀跳變：{max_delta}");
+    }
+
+    #[test]
+    fn high_contrast_wcag_audit_passes_with_zero_issues() {
+        assert_eq!(verify_high_contrast_palettes(), Vec::<String>::new());
     }
 }

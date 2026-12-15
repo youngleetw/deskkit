@@ -70,6 +70,7 @@ pub fn manager_thumbnail_requests(
                     size,
                     theme: ui.theme,
                     high_contrast: palette,
+                    tone: entry.tone_override.unwrap_or(ui.widget_tone),
                     pixels_per_dip: THUMB_SCALE * ui.dpi_scale,
                     outset_dip: THUMB_OUTSET_DIP,
                     config_values: entry.config_values.clone(),
@@ -412,9 +413,9 @@ impl WindowRuntime<'_, '_> {
         }
     }
 
-    /// 產生一批縮圖（UI 執行緒；每批最多約一個畫格，有輸入就讓出），完成的縮圖立即重繪上去。
+    /// 產生一批縮圖（UI 執行緒；每批最多約一個畫格，有輸入就讓出；滑桿拖曳期間暫緩，放開即刷新）。
     pub(super) fn pump_thumbnails(&mut self, hwnd: HWND) {
-        if !self.ui.thumbnails_outstanding() {
+        if self.ui.dragging_slider.is_some() || !self.ui.thumbnails_outstanding() {
             return;
         }
         let start = Instant::now();
@@ -466,6 +467,7 @@ impl WindowRuntime<'_, '_> {
             size: want.size,
             theme: self.ui.theme,
             high_contrast: gallery_paint::thumb_palette(&self.ui),
+            tone: entry.tone_override.unwrap_or(self.ui.widget_tone),
             pixels_per_dip: THUMB_SCALE * self.ui.dpi_scale.max(0.5),
             outset_dip: THUMB_OUTSET_DIP,
             config_values: entry.config_values.clone(),

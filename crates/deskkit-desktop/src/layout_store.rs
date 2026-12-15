@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use deskkit_common::atomic_file::{commit_replace, sibling_with_suffix, write_synced};
-use deskkit_common::{ThemeMode, WidgetSize};
+use deskkit_common::{ThemeMode, WidgetSize, WidgetToneConfig};
 use serde::{Deserialize, Serialize};
 
 /// 持久化佈局格式版本號。
@@ -142,6 +142,12 @@ pub struct PersistedLayout {
     /// 便條 / 待辦清單持久化項目（供 `widget-notes` 重啟後自動還原）
     #[serde(default)]
     pub notes: Vec<String>,
+    /// 全域小工具色調自訂（色盤色相、飽和度、著色強度與卡片不透明度）
+    #[serde(default)]
+    pub widget_tone: WidgetToneConfig,
+    /// 單一小工具色調覆寫（依 `widget.id` 索引；未列出的小工具跟隨 [`Self::widget_tone`]）
+    #[serde(default)]
+    pub widget_tones: HashMap<String, WidgetToneConfig>,
 }
 
 impl Default for PersistedLayout {
@@ -161,7 +167,21 @@ impl Default for PersistedLayout {
             onboarding_completed: false,
             smart_stacks: Vec::new(),
             notes: Vec::new(),
+            widget_tone: WidgetToneConfig::default(),
+            widget_tones: HashMap::new(),
         }
+    }
+}
+
+impl PersistedLayout {
+    /// 取得指定小工具實際生效的色調（有單獨覆寫時用覆寫，否則沿用全域色調）。
+    #[must_use]
+    pub fn effective_tone_for(&self, widget_id: &str) -> WidgetToneConfig {
+        self.widget_tones
+            .get(widget_id)
+            .copied()
+            .unwrap_or(self.widget_tone)
+            .sanitized()
     }
 }
 

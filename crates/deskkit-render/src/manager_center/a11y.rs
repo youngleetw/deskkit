@@ -11,10 +11,12 @@
 
 use std::collections::HashSet;
 
+use deskkit_common::TINT_SWATCHES;
 use deskkit_common::consent::{AUTHOR_UNVERIFIED_NOTE, OFFICIAL_ID_WARNING};
 
 use super::gallery::{self, SidebarRow};
 use super::gallery_paint::{GALLERY_LIST_TOP, SEARCH_KEY, SEARCH_RADIUS};
+use super::tone_model::{SWATCH_DIAMETER, ToneTarget};
 use super::{
     CARD_PAD, DESKTOP_TOGGLE_ROWS, HitId, HitZone, MANAGER_FIRST_WIDGET_TAB, MANAGER_HEIGHT_DIP,
     MANAGER_TAB_GALLERY, MANAGER_WIDTH_DIP, ManagerConsentView, ManagerUiState,
@@ -45,8 +47,25 @@ pub enum Role {
     ListItem,
     /// 文字輸入欄位（UIA `Edit`；小工具庫的搜尋欄，由原生 `EDIT` 代管值與文字模式）
     Edit,
+    /// 滑桿（UIA `Slider` + `RangeValuePattern`：色相、著色強度、玻璃不透明度）
+    Slider,
     /// 純資訊文字
     Text,
+}
+
+/// 滑桿的數值與範圍（供 UIA `RangeValuePattern` 讀取與設定）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RangeInfo {
+    /// 目前數值
+    pub value: f64,
+    /// 最小值
+    pub min: f64,
+    /// 最大值
+    pub max: f64,
+    /// 方向鍵微調步距
+    pub small_step: f64,
+    /// `PageUp` / `PageDown` 大步距
+    pub large_step: f64,
 }
 
 /// 容器種類。
@@ -95,6 +114,11 @@ pub enum Region {
 pub enum RingShape {
     /// 畫在控制項外圍（與控制項留 1 DIP 間隙），圓角為控制項圓角
     Outset {
+        /// 控制項圓角
+        radius: f32,
+    },
+    /// 緊湊外圍焦點環（2 DIP 線寬 + 1 DIP 間隙，供密集排列的圓形色盤圓點避免相鄰重疊）
+    CompactOutset {
         /// 控制項圓角
         radius: f32,
     },
@@ -150,6 +174,8 @@ pub struct A11yItem {
     pub toggled: Option<bool>,
     /// 選取狀態
     pub selected: Option<bool>,
+    /// 滑桿範圍資訊（`Role::Slider`）
+    pub range: Option<RangeInfo>,
     /// 所屬容器
     pub container: Option<Container>,
     /// 鍵盤分組（方向鍵在組內移動，整組一個 Tab 停駐點）；通常與容器相同，小工具庫的縮圖另成一組
@@ -170,6 +196,7 @@ struct Description {
     help: String,
     toggled: Option<bool>,
     selected: Option<bool>,
+    range: Option<RangeInfo>,
     container: Option<Container>,
     /// 不同於容器的鍵盤分組（`None` = 依容器分組）
     focus_group: Option<String>,
@@ -183,6 +210,7 @@ impl Description {
             help: help.into(),
             toggled: None,
             selected: None,
+            range: None,
             container: None,
             focus_group: None,
         }
@@ -256,6 +284,15 @@ fn hit_key(hit: &HitId) -> String {
         HitId::GallerySettings(w) => format!("g{w}:settings"),
         HitId::GalleryRemove(w) => format!("g{w}:remove"),
         HitId::GallerySearch => SEARCH_KEY.to_string(),
+        HitId::ToneSwatch(ToneTarget::Global, i) => format!("tone:swatch:{i}"),
+        HitId::ToneSwatch(ToneTarget::Widget(w), i) => format!("w{w}:tone:swatch:{i}"),
+        HitId::ToneSlider(ToneTarget::Global, k) => format!("tone:slider:{}", k.key_suffix()),
+        HitId::ToneSlider(ToneTarget::Widget(w), k) => {
+            format!("w{w}:tone:slider:{}", k.key_suffix())
+        }
+        HitId::ToneReset(ToneTarget::Global) => "tone:reset".to_string(),
+        HitId::ToneReset(ToneTarget::Widget(w)) => format!("w{w}:tone:reset"),
+        HitId::WidgetToneMode(w, m) => format!("w{w}:tone:mode:{m}"),
     }
 }
 
@@ -531,11 +568,79 @@ fn describe_widget_control(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
         HitId::WidgetUninstall(w) => {
             let name = widget_name(ui, *w);
             if ui.active_tab == MANAGER_FIRST_WIDGET_TAB + w {
-                Description::button("移除小工具", format!("從桌面與清單移除「{name}」"))
+                Description::button("解除安裝小工具", format!("解除安裝並移除「{name}」"))
             } else {
-                Description::button(format!("移除「{name}」"), "")
+                Description::button(format!("解除安裝「{name}」"), "")
             }
         }
+        _ => return None,
+    };
+    Some(d)
+}
+
+/// 色調自訂控制項（色盤、滑桿、還原與來源切換）。
+fn describe_tone_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
+    let d = match hit {
+        HitId::WidgetToneMode(w, m) => {
+            let custom = ui
+                .widgets
+                .get(*w)
+                .is_some_and(|e| e.tone_override.is_some());
+            let label = if *m == 0 { "跟隨全域" } else { "自訂" };
+            let selected = (*m == 1) == custom;
+            Description::radio(
+                label,
+                selected,
+                radio_group(format!("w{w}:tone-mode"), "色調來源"),
+            )
+        }
+        HitId::ToneSwatch(target, idx) => {
+            let tone = match target {
+                ToneTarget::Global => ui.widget_tone,
+                ToneTarget::Widget(w) => ui
+                    .widgets
+                    .get(*w)
+                    .and_then(|e| e.tone_override)
+                    .unwrap_or(ui.widget_tone),
+            };
+            let group_key = match target {
+                ToneTarget::Global => "tone:swatches".to_string(),
+                ToneTarget::Widget(w) => format!("w{w}:tone:swatches"),
+            };
+            let name = TINT_SWATCHES.get(*idx).map_or("色調", |s| s.name);
+            Description::radio(
+                format!("色盤：{name}"),
+                tone.matched_swatch() == Some(*idx),
+                radio_group(group_key, "精選色盤"),
+            )
+        }
+        HitId::ToneSlider(target, kind) => {
+            let tone = match target {
+                ToneTarget::Global => ui.widget_tone,
+                ToneTarget::Widget(w) => ui
+                    .widgets
+                    .get(*w)
+                    .and_then(|e| e.tone_override)
+                    .unwrap_or(ui.widget_tone),
+            };
+            let val = kind.format_value(tone);
+            let (value, min, max, small_step, large_step) = kind.range_bounds(tone);
+            Description {
+                range: Some(RangeInfo {
+                    value,
+                    min,
+                    max,
+                    small_step,
+                    large_step,
+                }),
+                ..Description::new(
+                    Role::Slider,
+                    kind.label(),
+                    format!("目前 {val}；使用左右方向鍵、Home／End 或拖曳滑桿調整"),
+                )
+            }
+        }
+        HitId::ToneReset(_) => Description::button("還原預設色調", "恢復外觀預設色調與不透明度"),
         _ => return None,
     };
     Some(d)
@@ -559,6 +664,7 @@ fn describe(ui: &ManagerUiState, hit: &HitId) -> Description {
         .or_else(|| describe_gallery(ui, hit))
         .or_else(|| describe_package_button(ui, hit))
         .or_else(|| describe_widget_control(ui, hit))
+        .or_else(|| describe_tone_control(ui, hit))
         .unwrap_or_else(|| Description::button(hit_key(hit), ""))
 }
 
@@ -605,6 +711,16 @@ fn visual_and_ring(hit: &HitId, bounds: FocusRect, role: Role) -> (FocusRect, Ri
                 },
             )
         }
+        (HitId::ToneSwatch(..), _) => {
+            let cx = f32::midpoint(bounds.left, bounds.right);
+            let cy = f32::midpoint(bounds.top, bounds.bottom);
+            let r = SWATCH_DIAMETER * 0.5;
+            (
+                FocusRect::new(cx - r, cy - r, cx + r, cy + r),
+                RingShape::CompactOutset { radius: r },
+            )
+        }
+        (HitId::ToneSlider(..), _) => (bounds, RingShape::Outset { radius: 8.0 }),
         (_, Role::Radio) => (
             FocusRect::new(
                 bounds.left + 2.0,
@@ -655,6 +771,7 @@ fn hit_item(ui: &ManagerUiState, zone: &HitZone, region: Region, enabled: bool) 
         focusable: zone.id != HitId::CloseButton,
         toggled: d.toggled,
         selected: d.selected,
+        range: d.range,
         // 一般群組（小工具庫區塊）只是結構：裡面的按鈕各自是停駐點，不依容器分組
         focus_group: d.focus_group.or_else(|| {
             d.container
@@ -691,6 +808,7 @@ fn text_item(zone: &InfoZone, region: Region) -> A11yItem {
         focusable: false,
         toggled: None,
         selected: None,
+        range: None,
         container: None,
         focus_group: None,
         region,
@@ -739,6 +857,7 @@ fn sidebar_items(ui: &ManagerUiState) -> Vec<A11yItem> {
             focusable: true,
             toggled: None,
             selected: Some(ui.active_tab == tab),
+            range: None,
             container: Some(container.clone()),
             focus_group: Some(container.key.clone()),
             region,
@@ -1119,6 +1238,8 @@ pub struct TreeNode {
     pub toggled: Option<bool>,
     /// 選取狀態
     pub selected: Option<bool>,
+    /// 滑桿數值範圍（`Role::Slider`）
+    pub range: Option<RangeInfo>,
     /// 內容改變時主動朗讀
     pub live: bool,
     /// 捲動狀態（可捲動的容器）
@@ -1142,6 +1263,7 @@ impl TreeNode {
             focusable: false,
             toggled: None,
             selected: None,
+            range: None,
             live: false,
             scroll: None,
             hosted_hwnd: 0,
@@ -1157,6 +1279,7 @@ impl TreeNode {
             focusable: item.focusable && item.enabled,
             toggled: item.toggled,
             selected: item.selected,
+            range: item.range,
             live: item.live,
             ..Self::new(&item.key, NodeRole::Item(item.role), item.name.clone())
         }
@@ -1580,6 +1703,7 @@ default = ""
                 load_failed: false,
                 card_changed_settings: Vec::new(),
                 content_tag: String::new(),
+                tone_override: None,
             }],
             removed_bundled_count: 0,
             autostart: AutostartView {
@@ -1587,6 +1711,7 @@ default = ""
                 caption: String::new(),
                 blocked_by_windows: false,
             },
+            widget_tone: deskkit_common::WidgetToneConfig::default(),
         }
     }
 
@@ -1749,7 +1874,7 @@ default = ""
         assert_eq!(item(&ui, "w0:cfg:interval:inc").help, "目前 15 分鐘");
         // 權杖不朗讀內容
         assert_eq!(item(&ui, "w0:cfg:api_token:edit").help, "已設定");
-        assert_eq!(item(&ui, "w0:uninstall").name, "移除小工具");
+        assert_eq!(item(&ui, "w0:uninstall").name, "解除安裝小工具");
     }
 
     #[test]
@@ -2146,5 +2271,54 @@ default = ""
             resolve_preview_focus(items, PreviewFocusTarget::ConsentCancel),
             None
         );
+    }
+
+    #[test]
+    fn tone_sliders_expose_slider_role_and_range_info_and_compact_swatch_rings() {
+        use super::super::tone_model::{SWATCH_DIAMETER, ToneSliderKind, ToneTarget};
+        let mut ui = appearance_page();
+        ui.hits.push(HitZone {
+            id: HitId::ToneSwatch(ToneTarget::Global, 1),
+            rect: D2D_RECT_F {
+                left: 500.0,
+                top: 200.0,
+                right: 523.0,
+                bottom: 224.0,
+            },
+        });
+        ui.hits.push(HitZone {
+            id: HitId::ToneSlider(ToneTarget::Global, ToneSliderKind::Hue),
+            rect: D2D_RECT_F {
+                left: 500.0,
+                top: 250.0,
+                right: 720.0,
+                bottom: 282.0,
+            },
+        });
+        refresh(&mut ui);
+        let swatch = ui
+            .a11y_items
+            .iter()
+            .find(|i| i.key == "tone:swatch:1")
+            .expect("swatch");
+        assert!((swatch.rect.width() - SWATCH_DIAMETER).abs() < 0.01);
+        assert!(matches!(swatch.ring, RingShape::CompactOutset { .. }));
+
+        let slider = ui
+            .a11y_items
+            .iter()
+            .find(|i| i.key == "tone:slider:hue")
+            .expect("slider");
+        assert_eq!(slider.role, Role::Slider);
+        let range = slider.range.expect("range");
+        assert_eq!(range.min, 0.0);
+        assert_eq!(range.max, 360.0);
+        assert_eq!(range.small_step, 5.0);
+        assert_eq!(range.large_step, 15.0);
+
+        let tree = A11yTree::build(&ui.a11y_items, &tree_context(&ui, 1.0));
+        let idx = tree.find("tone:slider:hue").expect("tree slider");
+        assert_eq!(tree.nodes[idx].role, NodeRole::Item(Role::Slider));
+        assert_eq!(tree.nodes[idx].range, Some(range));
     }
 }
