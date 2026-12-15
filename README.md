@@ -13,15 +13,21 @@
 [![Native](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Direct2D-orange?style=flat-square&logo=rust&logoColor=white)](#為什麼選擇-deskkit)
 [![License](https://img.shields.io/badge/License-Apache%202.0-34C759?style=flat-square)](./LICENSE)
 
-[立即安裝](#快速安裝) · [畫面預覽](#產品操作畫面) · [內建 21 款小工具](#內建-21-款精選小工具) · [未來規劃](./docs/FUTURE_PLAN.md) · [小工具開發](./docs/WIDGET_DEVELOPMENT.md)
+[立即安裝](#快速安裝) · [動態展示](#動態實景展示) · [畫面預覽](#產品操作畫面) · [內建 21 款小工具](#內建-21-款精選小工具) · [未來規劃](./docs/FUTURE_PLAN.md) · [小工具開發](./docs/WIDGET_DEVELOPMENT.md)
 
 </div>
 
 ---
 
-## 桌面實景預覽
+## 動態實景展示
 
-![DeskKit 桌面小工具實景展示](./docs/images/desktop-widgets-showcase.png)
+<div align="center">
+
+![DeskKit 動態實景與色調自訂展示](./docs/images/deskkit-demo.gif)
+
+<sub>桌面毛玻璃小工具登場 · 小工具庫實機預覽 · 11 色盤與 360° 光譜調色 · 深淺色雙重美學</sub>
+
+</div>
 
 ---
 
@@ -53,6 +59,11 @@
 ---
 
 ## 產品操作畫面
+
+### 桌面實景 — 11 款原生毛玻璃小工具同屏展示
+所有小工具皆自動對齊網格並智慧避開桌面圖示，圓角外透明區域不干擾點擊操作。
+
+![DeskKit 桌面小工具實景展示](./docs/images/desktop-widgets-showcase.png)
 
 ### 小工具庫 — 即時預覽，一鍵放上桌面
 提供各尺寸實機渲染預覽與即時搜尋，點一下想要的尺寸就能立即加入桌面或切換大小。
