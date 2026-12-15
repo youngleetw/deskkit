@@ -117,7 +117,7 @@ BEGIN
             VALUE "FileDescription", "DeskKit"
             VALUE "FileVersion", "{version}"
             VALUE "InternalName", "deskkit-app"
-            VALUE "LegalCopyright", "MIT OR Apache-2.0"
+            VALUE "LegalCopyright", "Apache-2.0"
             VALUE "OriginalFilename", "deskkit-app.exe"
             VALUE "ProductName", "DeskKit"
             VALUE "ProductVersion", "{version}"

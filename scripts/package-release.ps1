@@ -102,7 +102,7 @@ try {
     if (Test-Path $emptyTrust) { Remove-Item -Force $emptyTrust }
     Copy-Item (Join-Path $repoRoot "scripts\install.ps1") $stage
     Copy-Item (Join-Path $repoRoot "scripts\uninstall.ps1") $stage
-    foreach ($doc in @("LICENSE-MIT", "LICENSE-APACHE", "CHANGELOG.md")) {
+    foreach ($doc in @("LICENSE", "CHANGELOG.md")) {
         $path = Join-Path $repoRoot $doc
         if (Test-Path $path) { Copy-Item $path $stage }
     }

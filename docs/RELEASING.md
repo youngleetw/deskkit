@@ -60,7 +60,7 @@ DeskKit-<版本>-windows-x64/
 ├── packages/<widget-id>/  # 內建小工具（manifest.toml + widget.cwasm）
 ├── bundled-packages.sha256  # 內建小工具的信任清單（三欄，見上）
 ├── install.ps1 / uninstall.ps1
-├── LICENSE-MIT / LICENSE-APACHE / CHANGELOG.md
+├── LICENSE / CHANGELOG.md
 └── VERSION
 ```
 
@@ -137,7 +137,7 @@ Windows 10/11 `supportedOS`、`asInvoker`）編進執行檔，不需要任何額
 
 ## 公開發佈與開源說明
 
-- 儲存庫已改為公開開源（MIT OR Apache-2.0），Release 檔案可直接匿名下載，README 內的 `bootstrap.ps1` 一行安裝指令對所有使用者皆有效。
+- 儲存庫已改為公開開源（Apache-2.0），Release 檔案可直接匿名下載，README 內的 `bootstrap.ps1` 一行安裝指令對所有使用者皆有效。
 - 每次發佈前仍應確認提交歷史與打包產物不含任何私密金鑰、個人憑證或敏感測試資料。
 
 ## 尚未完成
