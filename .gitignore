@@ -10,8 +10,17 @@
 
 # Local Logs & Runtime Data
 *.log
+*.dmp
 /logs/
 /userdata/
+webview-profile/
+
+# Secrets & Certificates
+.env*
+*.pem
+*.key
+*.pfx
+secrets/
 
 # IDEs & Editors
 .vscode/*
