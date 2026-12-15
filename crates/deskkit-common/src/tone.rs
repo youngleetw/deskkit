@@ -1,0 +1,417 @@
+//! 小工具卡片色調自訂模型（色盤預設、HSL 色相與著色強度、卡片不透明度）。
+//!
+//! 本模組為純資料與色彩數學，不依賴任何 Win32 API，可於宿主、渲染層與 WASM 目標共用。
+
+#![forbid(unsafe_code)]
+
+use serde::{Deserialize, Serialize};
+
+use crate::ColorRgba;
+
+/// 預設色相角（Apple System Blue 211°）。
+pub const DEFAULT_TINT_HUE_DEG: u16 = 211;
+/// 預設飽和度百分比。
+pub const DEFAULT_TINT_SATURATION_PCT: u8 = 84;
+/// 啟用自訂色調時的預設著色強度百分比。
+pub const DEFAULT_TINT_STRENGTH_PCT: u8 = 42;
+/// 預設卡片不透明度百分比（100% = 完全沿用主題預設值）。
+pub const DEFAULT_CARD_OPACITY_PCT: u8 = 100;
+/// 卡片不透明度下限百分比（確保文字在明亮桌布上仍具足夠可讀性）。
+pub const MIN_CARD_OPACITY_PCT: u8 = 55;
+/// 石墨灰（中性無彩度）的最大飽和度百分比閾值（色盤、調色盤與滑桿統一使用此常數）。
+pub const GRAPHITE_MAX_SATURATION_PCT: u8 = 6;
+
+const fn default_hue_deg() -> u16 {
+    DEFAULT_TINT_HUE_DEG
+}
+
+const fn default_saturation_pct() -> u8 {
+    DEFAULT_TINT_SATURATION_PCT
+}
+
+const fn default_strength_pct() -> u8 {
+    DEFAULT_TINT_STRENGTH_PCT
+}
+
+const fn default_opacity_pct() -> u8 {
+    DEFAULT_CARD_OPACITY_PCT
+}
+
+/// Apple 風格精選色盤項目。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TintSwatch {
+    /// 顯示名稱（供介面與螢幕閱讀器朗讀）
+    pub name: &'static str,
+    /// `None` 表示「原色／自動（關閉自訂色調）」；`Some((hue_deg, saturation_pct))` 為預設色調
+    pub hs: Option<(u16, u8)>,
+    /// 色盤圓點顯示的參考色（sRGB 0..=255）
+    pub preview_rgb: (u8, u8, u8),
+}
+
+/// 精選色盤（對齊 Apple System Settings Accent / Widget Tint 調色語言）。
+pub const TINT_SWATCHES: [TintSwatch; 11] = [
+    TintSwatch {
+        name: "原色",
+        hs: None,
+        preview_rgb: (142, 142, 147),
+    },
+    TintSwatch {
+        name: "海藍",
+        hs: Some((211, 95)),
+        preview_rgb: (10, 132, 255),
+    },
+    TintSwatch {
+        name: "靛藍",
+        hs: Some((241, 74)),
+        preview_rgb: (94, 92, 230),
+    },
+    TintSwatch {
+        name: "紫羅蘭",
+        hs: Some((280, 72)),
+        preview_rgb: (191, 90, 242),
+    },
+    TintSwatch {
+        name: "莓紅",
+        hs: Some((349, 92)),
+        preview_rgb: (255, 55, 95),
+    },
+    TintSwatch {
+        name: "珊瑚紅",
+        hs: Some((4, 92)),
+        preview_rgb: (255, 69, 58),
+    },
+    TintSwatch {
+        name: "琥珀橙",
+        hs: Some((34, 96)),
+        preview_rgb: (255, 159, 10),
+    },
+    TintSwatch {
+        name: "暖陽黃",
+        hs: Some((48, 96)),
+        preview_rgb: (255, 214, 10),
+    },
+    TintSwatch {
+        name: "翠綠",
+        hs: Some((135, 68)),
+        preview_rgb: (48, 209, 88),
+    },
+    TintSwatch {
+        name: "湖水青",
+        hs: Some((192, 74)),
+        preview_rgb: (64, 200, 224),
+    },
+    TintSwatch {
+        name: "石墨灰",
+        hs: Some((210, 0)),
+        preview_rgb: (142, 142, 147),
+    },
+];
+
+/// 小工具卡片色調自訂設定（整數化量化欄位：支援 `Eq`/`Hash`、零浮點誤差、向下相容 `layout.json`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct WidgetToneConfig {
+    /// 是否啟用自訂著色色調（`false` = 維持主題原色／桌布取色）
+    #[serde(default)]
+    pub enabled: bool,
+    /// 色相角（0..=360 度）
+    #[serde(default = "default_hue_deg")]
+    pub hue_deg: u16,
+    /// 飽和度百分比（0..=100；石墨灰為 0）
+    #[serde(default = "default_saturation_pct")]
+    pub saturation_pct: u8,
+    /// 著色強度百分比（0..=100）
+    #[serde(default = "default_strength_pct")]
+    pub strength_pct: u8,
+    /// 卡片玻璃不透明度百分比（55..=100；100 = 沿用主題預設不透明度）
+    #[serde(default = "default_opacity_pct")]
+    pub opacity_pct: u8,
+}
+
+impl Default for WidgetToneConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hue_deg: DEFAULT_TINT_HUE_DEG,
+            saturation_pct: DEFAULT_TINT_SATURATION_PCT,
+            strength_pct: DEFAULT_TINT_STRENGTH_PCT,
+            opacity_pct: DEFAULT_CARD_OPACITY_PCT,
+        }
+    }
+}
+
+impl WidgetToneConfig {
+    /// 將所有欄位收斂至合法範圍（從外部設定檔讀入或調整滑桿時使用）。
+    #[must_use]
+    pub const fn sanitized(self) -> Self {
+        let hue = if self.hue_deg > 360 {
+            self.hue_deg % 360
+        } else {
+            self.hue_deg
+        };
+        let sat = if self.saturation_pct > 100 {
+            100
+        } else {
+            self.saturation_pct
+        };
+        let strength = if self.strength_pct > 100 {
+            100
+        } else {
+            self.strength_pct
+        };
+        let opacity = if self.opacity_pct < MIN_CARD_OPACITY_PCT {
+            MIN_CARD_OPACITY_PCT
+        } else if self.opacity_pct > 100 {
+            100
+        } else {
+            self.opacity_pct
+        };
+        Self {
+            enabled: self.enabled,
+            hue_deg: hue,
+            saturation_pct: sat,
+            strength_pct: strength,
+            opacity_pct: opacity,
+        }
+    }
+
+    /// 是否完全等同未自訂的預設外觀（著色關閉或強度為 0，且不透明度為 100%）。
+    #[must_use]
+    pub const fn is_neutral(self) -> bool {
+        let s = self.sanitized();
+        (!s.enabled || s.strength_pct == 0) && s.opacity_pct == DEFAULT_CARD_OPACITY_PCT
+    }
+
+    /// 套用精選色盤項目；若從「原色」切換到彩色且目前強度為 0，會自動設為預設強度。
+    #[must_use]
+    pub const fn with_swatch(self, swatch_index: usize) -> Self {
+        if swatch_index >= TINT_SWATCHES.len() {
+            return self.sanitized();
+        }
+        let s = self.sanitized();
+        match TINT_SWATCHES[swatch_index].hs {
+            None => Self {
+                enabled: false,
+                strength_pct: 0,
+                ..s
+            },
+            Some((hue_deg, saturation_pct)) => Self {
+                enabled: true,
+                hue_deg,
+                saturation_pct,
+                strength_pct: if !s.enabled || s.strength_pct == 0 {
+                    DEFAULT_TINT_STRENGTH_PCT
+                } else {
+                    s.strength_pct
+                },
+                opacity_pct: s.opacity_pct,
+            },
+        }
+    }
+
+    /// 是否為石墨灰（低於中性無彩度閾值）。
+    #[must_use]
+    pub const fn is_graphite(self) -> bool {
+        self.sanitized().saturation_pct <= GRAPHITE_MAX_SATURATION_PCT
+    }
+
+    /// 回傳目前色調最接近的精選色盤索引（用於色盤選中圓環高亮）。
+    #[must_use]
+    pub fn matched_swatch(self) -> Option<usize> {
+        let s = self.sanitized();
+        if !s.enabled || s.strength_pct == 0 {
+            return Some(0);
+        }
+        if s.is_graphite() {
+            return Some(TINT_SWATCHES.len() - 1);
+        }
+        let mut best: Option<(usize, u16)> = None;
+        for (idx, sw) in TINT_SWATCHES.iter().enumerate().skip(1) {
+            let Some((h, sat)) = sw.hs else {
+                continue;
+            };
+            if sat == 0 {
+                continue;
+            }
+            let diff = hue_distance(s.hue_deg, h);
+            if diff <= 12 && best.is_none_or(|(_, d)| diff < d) {
+                best = Some((idx, diff));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    /// 以目前色相與飽和度計算出鮮明代表色（用於色相滑桿拇指、著色強度軌道與預覽點）。
+    #[must_use]
+    pub fn representative_color(self) -> ColorRgba {
+        let s = self.sanitized();
+        let sat = f32::from(s.saturation_pct) / 100.0;
+        hsl_to_rgba(f32::from(s.hue_deg), sat, 0.54, 1.0)
+    }
+
+    /// 著色強度（0.0..=1.0；未啟用時為 0.0）。
+    #[must_use]
+    pub fn effective_strength(self) -> f32 {
+        let s = self.sanitized();
+        if s.enabled {
+            f32::from(s.strength_pct) / 100.0
+        } else {
+            0.0
+        }
+    }
+
+    /// 卡片不透明度倍率（0.55..=1.0）。
+    #[must_use]
+    pub fn opacity_factor(self) -> f32 {
+        f32::from(self.sanitized().opacity_pct) / 100.0
+    }
+
+    /// 供縮圖快取鍵使用的固定摘要位元（確保色調改變時縮圖自動刷新，且 `0°` 與 `360°` 正規化為同一快取鍵）。
+    #[must_use]
+    pub const fn cache_bits(self) -> [u8; 6] {
+        let s = self.sanitized();
+        let hue = (s.hue_deg % 360).to_le_bytes();
+        [
+            if s.enabled { 1 } else { 0 },
+            hue[0],
+            hue[1],
+            s.saturation_pct,
+            s.strength_pct,
+            s.opacity_pct,
+        ]
+    }
+}
+
+/// 計算色環上兩個色相角的最短距離（0..=180）。
+#[must_use]
+pub const fn hue_distance(a: u16, b: u16) -> u16 {
+    let a = a % 360;
+    let b = b % 360;
+    let d = a.abs_diff(b);
+    if d > 180 { 360 - d } else { d }
+}
+
+/// HSL（色相 `0..=360`、飽和度 `0..=1`、明度 `0..=1`）轉換至線性範圍 `0..=1` 的 [`ColorRgba`]。
+#[must_use]
+pub fn hsl_to_rgba(hue_deg: f32, saturation: f32, lightness: f32, alpha: f32) -> ColorRgba {
+    let hue = hue_deg.rem_euclid(360.0);
+    let sat = saturation.clamp(0.0, 1.0);
+    let light = lightness.clamp(0.0, 1.0);
+    let alpha = alpha.clamp(0.0, 1.0);
+
+    let chroma = (1.0 - (2.0 * light - 1.0).abs()) * sat;
+    let secondary = chroma * (1.0 - ((hue / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let match_val = light - chroma * 0.5;
+
+    let (r1, g1, b1) = if hue < 60.0 {
+        (chroma, secondary, 0.0)
+    } else if hue < 120.0 {
+        (secondary, chroma, 0.0)
+    } else if hue < 180.0 {
+        (0.0, chroma, secondary)
+    } else if hue < 240.0 {
+        (0.0, secondary, chroma)
+    } else if hue < 300.0 {
+        (secondary, 0.0, chroma)
+    } else {
+        (chroma, 0.0, secondary)
+    };
+
+    ColorRgba::new(
+        (r1 + match_val).clamp(0.0, 1.0),
+        (g1 + match_val).clamp(0.0, 1.0),
+        (b1 + match_val).clamp(0.0, 1.0),
+        alpha,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_tone_is_neutral_and_matches_original_swatch() {
+        let tone = WidgetToneConfig::default();
+        assert!(tone.is_neutral());
+        assert_eq!(tone.matched_swatch(), Some(0));
+        assert!(tone.effective_strength().abs() < f32::EPSILON);
+        assert!((tone.opacity_factor() - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn swatch_selection_and_sanitization_work() {
+        let blue = WidgetToneConfig::default().with_swatch(1);
+        assert!(blue.enabled);
+        assert!(!blue.is_neutral());
+        assert_eq!(blue.matched_swatch(), Some(1));
+
+        let graphite = WidgetToneConfig::default().with_swatch(TINT_SWATCHES.len() - 1);
+        assert!(graphite.enabled);
+        assert_eq!(graphite.saturation_pct, 0);
+        assert_eq!(graphite.matched_swatch(), Some(TINT_SWATCHES.len() - 1));
+
+        // 切回原色會清零殘留強度，再選彩色會從預設柔和強度開始而非跳回 90%
+        let strong = WidgetToneConfig {
+            enabled: true,
+            hue_deg: 280,
+            saturation_pct: 80,
+            strength_pct: 90,
+            opacity_pct: 75,
+        };
+        let back_original = strong.with_swatch(0);
+        assert!(!back_original.enabled);
+        assert_eq!(back_original.strength_pct, 0);
+        assert_eq!(back_original.opacity_pct, 75);
+        assert_eq!(back_original.matched_swatch(), Some(0));
+        let re_enabled = back_original.with_swatch(1);
+        assert!(re_enabled.enabled);
+        assert_eq!(re_enabled.strength_pct, DEFAULT_TINT_STRENGTH_PCT);
+        assert_eq!(re_enabled.opacity_pct, 75);
+
+        // 0° 與 360° 視覺等同，快取摘要應完全一致
+        let red0 = WidgetToneConfig {
+            enabled: true,
+            hue_deg: 0,
+            ..WidgetToneConfig::default()
+        };
+        let red360 = WidgetToneConfig {
+            hue_deg: 360,
+            ..red0
+        };
+        assert_eq!(red0.cache_bits(), red360.cache_bits());
+
+        let dirty = WidgetToneConfig {
+            enabled: true,
+            hue_deg: 725,
+            saturation_pct: 200,
+            strength_pct: 150,
+            opacity_pct: 10,
+        }
+        .sanitized();
+        assert_eq!(dirty.hue_deg, 5);
+        assert_eq!(dirty.saturation_pct, 100);
+        assert_eq!(dirty.strength_pct, 100);
+        assert_eq!(dirty.opacity_pct, MIN_CARD_OPACITY_PCT);
+    }
+
+    #[test]
+    fn hsl_primaries_match_expected_rgb() {
+        let red = hsl_to_rgba(0.0, 1.0, 0.5, 1.0);
+        assert!((red.r - 1.0).abs() < 1e-4 && red.g < 1e-4 && red.b < 1e-4);
+        let green = hsl_to_rgba(120.0, 1.0, 0.5, 1.0);
+        assert!(green.r < 1e-4 && (green.g - 1.0).abs() < 1e-4 && green.b < 1e-4);
+        let blue = hsl_to_rgba(240.0, 1.0, 0.5, 1.0);
+        assert!(blue.r < 1e-4 && blue.g < 1e-4 && (blue.b - 1.0).abs() < 1e-4);
+        let gray = hsl_to_rgba(211.0, 0.0, 0.5, 1.0);
+        assert!((gray.r - 0.5).abs() < 1e-4 && (gray.g - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn json_roundtrip_and_missing_fields_default_cleanly() {
+        let from_empty: WidgetToneConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty, WidgetToneConfig::default());
+        let custom = WidgetToneConfig::default().with_swatch(3);
+        let raw = serde_json::to_string(&custom).unwrap();
+        let back: WidgetToneConfig = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back, custom);
+    }
+}

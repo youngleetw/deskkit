@@ -582,7 +582,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
                     MF_UNCHECKED
                 },
             CMD_THEME_AUTO,
-            w!("主題：自動（跟隨系統）"),
+            w!("外觀：自動（跟隨系統）"),
         );
         let _ = AppendMenuW(
             menu,
@@ -593,7 +593,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
                     MF_UNCHECKED
                 },
             CMD_THEME_DARK,
-            w!("主題：深色毛玻璃 (Dark)"),
+            w!("外觀：深色"),
         );
         let _ = AppendMenuW(
             menu,
@@ -604,7 +604,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
                     MF_UNCHECKED
                 },
             CMD_THEME_LIGHT,
-            w!("主題：淺色毛玻璃 (Light)"),
+            w!("外觀：淺色"),
         );
         let _ = AppendMenuW(
             menu,
@@ -615,7 +615,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
                     MF_UNCHECKED
                 },
             CMD_THEME_TINTED,
-            w!("主題：低干擾單色 (Tinted)"),
+            w!("外觀：桌布著色"),
         );
         let _ = AppendMenuW(
             menu,
@@ -626,11 +626,11 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
                     MF_UNCHECKED
                 },
             CMD_THEME_HIGH_CONTRAST,
-            w!("主題：高對比無障礙 (High Contrast)"),
+            w!("外觀：高對比"),
         );
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, CMD_RESET_LAYOUT, w!("重設預設網格排版"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_RESET_LAYOUT, w!("重新排列小工具"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("結束 DeskKit"));
 
         let mut pt = POINT::default();

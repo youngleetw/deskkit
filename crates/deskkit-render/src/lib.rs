@@ -19,7 +19,7 @@ pub mod wallpaper;
 
 use std::borrow::Cow;
 
-use deskkit_common::{FlatUiNode, ThemeMode, UiNode};
+use deskkit_common::{FlatUiNode, ThemeMode, UiNode, WidgetToneConfig};
 use thiserror::Error;
 
 pub use animator::WidgetAnimator;
@@ -38,7 +38,7 @@ pub use manager_center::{
     render_manager_preview_png, render_manager_preview_png_with, show_manager_center,
 };
 pub use painter::{OffscreenRenderer, PaintResourceCache, WidgetSurface};
-pub use theme::ThemePalette;
+pub use theme::{ThemePalette, verify_high_contrast_palettes, wcag_contrast_ratio};
 pub use typography::FontSystem;
 pub use wallpaper::WallpaperBlurCache;
 
@@ -88,6 +88,8 @@ pub struct RenderPacket<'a> {
     /// 高對比主題使用的系統色：`None` 表示繪製時讀取目前 Windows 的系統色（實機），
     /// 預覽與測試可注入固定配色（與管理中心的 `high_contrast_palette` 相同）
     pub high_contrast: Option<HighContrastPalette>,
+    /// 使用者自訂之小工具卡片色調（色盤色相、著色強度、玻璃不透明度）
+    pub tone: WidgetToneConfig,
 }
 
 /// 單一按鈕的互動視覺狀態（由 [`WidgetAnimator`] 以彈簧平滑推進）。
@@ -127,6 +129,7 @@ impl RenderPacket<'_> {
             lift: 0.0,
             button_states: Vec::new(),
             high_contrast: None,
+            tone: WidgetToneConfig::default(),
         }
     }
 }

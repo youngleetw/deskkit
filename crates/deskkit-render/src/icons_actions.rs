@@ -208,10 +208,12 @@ pub(crate) unsafe fn draw_action_icon(pen: &IconPen<'_>, name: &str) -> Result<b
                 pen.line(0.0, -0.62, 0.0, 0.62);
             }
             "refresh" => {
-                // 順時針箭頭：缺口在右側，箭頭位於弧線終點（右上）並沿切線方向指向右下
-                // 缺口約 95°、箭頭加大，小尺寸下不會被看成字母「C」
-                pen.arc(0.66, 35.0, 300.0)?;
-                pen.triangle([(0.76, -0.32), (0.51, -0.88), (0.15, -0.26)])?;
+                // Apple SF Symbols arrow.clockwise：290° 順時針圓弧 + 弧端無縫銜接的俐落 V 形箭頭
+                pen.arc(0.68, 30.0, 315.0)?;
+                let tip_x = 0.68 * (315.0_f32).to_radians().cos();
+                let tip_y = 0.68 * (315.0_f32).to_radians().sin();
+                pen.line(tip_x - 0.34, tip_y + 0.04, tip_x + 0.04, tip_y + 0.02);
+                pen.line(tip_x + 0.02, tip_y - 0.34, tip_x + 0.04, tip_y + 0.02);
             }
             "lock" => {
                 pen.round_rect(-0.58, -0.08, 0.58, 0.80, 0.20, true);

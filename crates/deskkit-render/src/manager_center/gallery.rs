@@ -15,12 +15,13 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
-use deskkit_common::{ThemeMode, WidgetSize};
+use deskkit_common::{ThemeMode, WidgetSize, WidgetToneConfig};
 
 use crate::focus::FocusRect;
 
 /// 縮圖相對於桌面實際大小的比例（所有尺寸共用，縮圖之間的大小關係與桌面上相同）。
-pub const THUMB_SCALE: f32 = 0.45;
+/// 0.62 使 2×2 達 ~99 DIP（100% 縮放下文字清楚可讀），並讓同高的 2×2 與 4×2 恰好並列第一列、4×4 獨立換列左對齊。
+pub const THUMB_SCALE: f32 = 0.62;
 /// 縮圖渲染時保留給陰影的外擴邊（卡片 DIP；縮小前）。
 pub const THUMB_OUTSET_DIP: f32 = 16.0;
 /// 區塊（卡片）的內距。
@@ -28,17 +29,17 @@ pub const BLOCK_PAD: f32 = 14.0;
 /// 區塊標題列（圖示、名稱、一句說明與按鈕）的高度。
 pub const BLOCK_HEADER_H: f32 = 54.0;
 /// 縮圖之間的水平間距。
-pub const THUMB_GAP_X: f32 = 22.0;
+pub const THUMB_GAP_X: f32 = 18.0;
 /// 縮圖列之間的垂直間距。
-pub const THUMB_GAP_Y: f32 = 10.0;
+pub const THUMB_GAP_Y: f32 = 14.0;
 /// 縮圖下方尺寸名稱的高度（縮圖與名稱間另留 [`THUMB_LABEL_GAP`]）。
 pub const THUMB_LABEL_H: f32 = 18.0;
 /// 縮圖與尺寸名稱之間的距離。
 pub const THUMB_LABEL_GAP: f32 = 8.0;
 /// 每個縮圖格的最小寬度（尺寸名稱「已在桌面」等文字放得下）。
 pub const THUMB_CELL_MIN_W: f32 = 88.0;
-/// 載入失敗或不相容的區塊：原因說明的高度（取代縮圖列）。
-pub const FAILED_BODY_H: f32 = 44.0;
+/// 載入失敗或不相容的區塊：原因說明與按鈕列的高度（取代縮圖列）。
+pub const FAILED_BODY_H: f32 = 76.0;
 /// 區塊之間的距離。
 pub const BLOCK_GAP: f32 = 12.0;
 /// 側邊欄分組小標的高度。
@@ -275,7 +276,7 @@ fn by_area(sizes: &[WidgetSize]) -> Vec<(usize, WidgetSize)> {
     v
 }
 
-/// 縮圖格：由左到右排列、放不下換行；同一列底部對齊（尺寸名稱在同一條基線上）。
+/// 縮圖格：由左到右排列、放不下換行；同一列垂直置中且各列左緣對齊，尺寸名稱在同一條基線上。
 fn layout_cells(sizes: &[WidgetSize], width: f32) -> (Vec<ThumbCell>, f32) {
     // 每格：(在 sizes 中的索引, 尺寸, 格左緣, 格寬, 縮圖高)
     type Pending = (usize, WidgetSize, f32, f32, f32);
@@ -299,13 +300,14 @@ fn layout_cells(sizes: &[WidgetSize], width: f32) -> (Vec<ThumbCell>, f32) {
         x += cell_w + THUMB_GAP_X;
     }
     let mut cells = Vec::with_capacity(sizes.len());
-    let mut y = BLOCK_HEADER_H;
+    let mut y = BLOCK_HEADER_H + 4.0;
     for (r, row) in rows.iter().enumerate() {
         let row_h = row.iter().map(|c| c.4).fold(0.0_f32, f32::max);
         for &(size_idx, size, cell_x, cell_w, th) in row {
             let (tw, _) = thumb_dims(size);
+            // 各列左緣對齊：第一格靠左起算，同列若高度不同則垂直置中
             let card_left = cell_x + (cell_w - tw) * 0.5;
-            let card_top = y + row_h - th;
+            let card_top = y + (row_h - th) * 0.5;
             let label_top = y + row_h + THUMB_LABEL_GAP;
             cells.push(ThumbCell {
                 size_idx,
@@ -528,9 +530,13 @@ pub fn config_signature(values: &BTreeMap<String, String>) -> u64 {
     })
 }
 
-/// 外觀的摘要：主題，以及高對比時的系統色（切換高對比黑／白時縮圖要重畫）。
+/// 外觀的摘要：主題、色調自訂，以及高對比時的系統色（任一改變時縮圖要重畫）。
 #[must_use]
-pub fn look_signature(theme: ThemeMode, high_contrast_colors: Option<&[f32]>) -> u64 {
+pub fn look_signature(
+    theme: ThemeMode,
+    tone: WidgetToneConfig,
+    high_contrast_colors: Option<&[f32]>,
+) -> u64 {
     let tag: u8 = match theme {
         ThemeMode::Dark => 1,
         ThemeMode::Light => 2,
@@ -538,6 +544,7 @@ pub fn look_signature(theme: ThemeMode, high_contrast_colors: Option<&[f32]>) ->
         ThemeMode::HighContrast => 4,
     };
     let h = fnv1a([tag], FNV_OFFSET);
+    let h = fnv1a(tone.cache_bits(), h);
     high_contrast_colors.map_or(h, |colors| {
         colors
             .iter()
@@ -731,10 +738,13 @@ mod tests {
                 assert!(a.label.intersect(&b.label).is_none());
             }
         }
-        // 放不下時換行：寬型在第二列
+        // 放不下時換行：大型 4×4 與寬型 6×4 各自換列，各列左緣精確對齊
+        assert!(first.cells[2].card.top > first.cells[0].label.bottom);
         assert!(first.cells[3].card.top > first.cells[2].label.bottom);
-        // 同一列底部對齊（尺寸名稱同一條基線）
-        assert!((first.cells[0].card.bottom - first.cells[2].card.bottom).abs() < 0.01);
+        assert!((first.cells[0].card.left - first.cells[2].card.left).abs() < 0.01);
+        assert!((first.cells[0].card.left - first.cells[3].card.left).abs() < 0.01);
+        // 同一列（2×2 與 4×2）垂直置中對齊且尺寸名稱在同一條基線上
+        assert!((first.cells[0].card.bottom - first.cells[1].card.bottom).abs() < 0.01);
         assert!((first.cells[0].label.top - first.cells[1].label.top).abs() < 0.01);
         // 區塊高度涵蓋所有縮圖與名稱；失敗區塊以原因說明取代縮圖
         assert!(first.height >= first.cells[3].label.bottom + BLOCK_PAD - 0.01);
@@ -821,18 +831,24 @@ mod tests {
         let mut c = BTreeMap::new();
         c.insert("stylering".to_string(), String::new());
         assert_ne!(config_signature(&a), config_signature(&c));
+        let neutral = WidgetToneConfig::default();
+        let tinted = neutral.with_swatch(1);
         assert_ne!(
-            look_signature(ThemeMode::Dark, None),
-            look_signature(ThemeMode::Light, None)
+            look_signature(ThemeMode::Dark, neutral, None),
+            look_signature(ThemeMode::Light, neutral, None)
+        );
+        assert_ne!(
+            look_signature(ThemeMode::Dark, neutral, None),
+            look_signature(ThemeMode::Dark, tinted, None)
         );
         let black = [0.0_f32, 1.0];
         let white = [1.0_f32, 0.0];
         assert_ne!(
-            look_signature(ThemeMode::HighContrast, Some(&black)),
-            look_signature(ThemeMode::HighContrast, Some(&white))
+            look_signature(ThemeMode::HighContrast, neutral, Some(&black)),
+            look_signature(ThemeMode::HighContrast, neutral, Some(&white))
         );
-        assert_eq!(density_milli(1.5), 675);
-        assert_eq!(density_milli(1.0), 450);
+        assert_eq!(density_milli(1.5), 930);
+        assert_eq!(density_milli(1.0), 620);
     }
 
     #[test]

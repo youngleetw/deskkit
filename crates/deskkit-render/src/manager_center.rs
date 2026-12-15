@@ -7,7 +7,7 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -16,7 +16,7 @@ use deskkit_common::consent::{OFFICIAL_ID_WARNING, permission_items};
 use deskkit_common::package::PackageSource;
 use deskkit_common::{
     ColorRgba, ConfigFieldType, ConsentSummary, ThemeMode, WidgetActionDecl, WidgetManifest,
-    WidgetSize, resolve_effective_theme,
+    WidgetSize, WidgetToneConfig, resolve_effective_theme,
 };
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -64,7 +64,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE,
     WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_GETOBJECT,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
     WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN,
     WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT, WS_POPUP,
@@ -74,7 +74,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::composition_host::{CompositionHost, EXIT_MS, HostMetrics, system_transparency_enabled};
 use crate::device::{SharedGpuDevice, classify_dx_error};
-use crate::icons::draw_vector_icon;
+use crate::icons::{IconSurface, draw_vector_icon_on};
 use crate::painter::{OffscreenFrame, WidgetSurface};
 use crate::typography::{FontSystem, soften_weight};
 use crate::{RenderError, WallpaperBlurCache};
@@ -87,6 +87,8 @@ mod gallery_paint;
 mod gallery_runtime;
 mod keyboard;
 mod search_field;
+mod tone_model;
+mod tone_ui;
 mod uia;
 
 pub use gallery_runtime::manager_thumbnail_requests;
@@ -94,6 +96,7 @@ pub use gallery_runtime::manager_thumbnail_requests;
 use gallery::{SidebarLayout, ThumbCache, ThumbKey, ThumbState};
 use gallery_paint::ThumbWant;
 use keyboard::NavKey;
+use tone_ui::{ToneSliderKind, ToneTarget};
 use uia::{ManagerUia, UiaRequest, WM_APP_MANAGER_UIA};
 
 const MANAGER_CLASS: PCWSTR = w!("DeskKitMacOSManagerWindowClass");
@@ -200,6 +203,8 @@ pub struct ManagerWidgetEntry {
     pub card_changed_settings: Vec<String>,
     /// 套件內容標記（例如版本與檔案雜湊）：改變時（重新安裝、升級）小工具庫的縮圖快取失效
     pub content_tag: String,
+    /// 該小工具的個別色調覆寫（`None` = 跟隨全域色調）
+    pub tone_override: Option<WidgetToneConfig>,
 }
 
 /// 宿主為小工具庫與設定頁預覽產生的縮圖（以獨立的沙盒實例離屏渲染，不影響桌面上的實例）。
@@ -226,6 +231,8 @@ pub struct ManagerThumbnailRequest {
     pub theme: ThemeMode,
     /// 高對比時的系統色
     pub high_contrast: Option<HighContrastPalette>,
+    /// 渲染此縮圖時實際生效的小工具色調（個別覆寫或全域色調）
+    pub tone: WidgetToneConfig,
     /// 每個卡片 DIP 對應的像素數（縮圖比例 × 管理中心縮放比）
     pub pixels_per_dip: f32,
     /// 卡片四周保留給陰影的外擴邊（卡片 DIP）
@@ -295,6 +302,10 @@ pub struct ManagerWidgetUpdate {
     pub selected_size: WidgetSize,
     /// 更新後的該小工具專屬獨立設定鍵值對
     pub config_values: BTreeMap<String, String>,
+    /// 本次即時更新是否真的修改過該小工具的 `[[config]]` 欄位（宿主藉此避免對未改動套件執行多餘磁碟讀寫）
+    pub config_dirty: bool,
+    /// 該小工具的個別色調覆寫（`None` = 跟隨全域色調）
+    pub tone_override: Option<WidgetToneConfig>,
 }
 
 /// 使用者於某個小工具獨立設定頁點擊的專屬動作事件。
@@ -347,6 +358,8 @@ pub struct ManagerCenterInput {
     pub removed_bundled_count: usize,
     /// 「登入時自動啟動」目前的實際狀態（宿主每次從登錄檔讀回）
     pub autostart: AutostartView,
+    /// 全域小工具色調自訂設定（精選色盤、色相、著色強度、不透明度）
+    pub widget_tone: WidgetToneConfig,
 }
 
 /// 「登入時自動啟動」開關的顯示狀態（由宿主從登錄檔讀回，管理中心不另存）。
@@ -402,6 +415,8 @@ pub struct ManagerCenterResult {
     pub uninstall_widget_ids: Vec<String>,
     /// 是否要求還原所有已移除的內建小工具
     pub restore_bundled: bool,
+    /// 更新後的全域小工具色調自訂設定
+    pub widget_tone: WidgetToneConfig,
 }
 
 /// 管理中心向桌面宿主發出的即時事件（設定變更或背景影格推進）。
@@ -409,6 +424,13 @@ pub struct ManagerCenterResult {
 pub enum ManagerHostEvent<'a> {
     /// 使用者在管理中心即時變更主題、開關、尺寸、細項設定或安裝/移除套件
     LiveChange(&'a ManagerCenterResult),
+    /// 滑桿拖曳期間的純記憶體色調即時預覽（零磁碟 I/O、零 `on_config_changed`、零佈局存檔，僅重繪受影響卡片）
+    TonePreview {
+        /// 全域小工具色調
+        global: WidgetToneConfig,
+        /// 單一小工具覆寫更新 `(widget_id, tone_override)`；全域拖曳時為 `None`
+        widget_override: Option<(String, Option<WidgetToneConfig>)>,
+    },
     /// 管理中心開啟期間的背景桌面影格推進（持續執行拖移落點預覽、磁吸自動歸位、彈簧滑移、懸停與遙測更新）
     DesktopTick,
     /// 套件清單改變（安裝、移除或還原）後向宿主索取最新狀態；宿主把新的輸入填入此欄位
@@ -517,6 +539,14 @@ enum HitId {
     GalleryRemove(usize),
     /// 小工具庫的搜尋欄（原生 `EDIT` 子視窗位於其上）
     GallerySearch,
+    /// 精選色盤圓點 `(目標, 色盤索引)`
+    ToneSwatch(ToneTarget, usize),
+    /// 色調滑桿 `(目標, 滑桿種類)`
+    ToneSlider(ToneTarget, ToneSliderKind),
+    /// 還原預設色調
+    ToneReset(ToneTarget),
+    /// 單一小工具色調來源切換 `(小工具索引, 0 = 跟隨全域 / 1 = 自訂)`
+    WidgetToneMode(usize, usize),
 }
 
 /// 剛移除、仍可復原的小工具。
@@ -614,19 +644,19 @@ fn widget_sidebar_icon(widget_id: &str) -> &'static str {
     if widget_id.contains("calendar") {
         "calendar"
     } else if widget_id.contains("countdown") {
-        "uptime"
+        "stopwatch"
     } else if widget_id.contains("time-progress") {
-        "sun"
+        "hourglass"
     } else if widget_id.contains("gpu") {
         "gpu"
     } else if widget_id.contains("memory") {
         "ram"
     } else if widget_id.contains("top-processes") {
-        "bolt"
+        "processes"
     } else if widget_id.contains("disk-activity") {
-        "swap"
+        "disk_io"
     } else if widget_id.contains("stocks") {
-        "up"
+        "stocks"
     } else if widget_id.contains("system-usage") {
         "activity"
     } else if widget_id.contains("device-battery") {
@@ -758,6 +788,16 @@ struct ManagerUiState {
     dpi_scale: f32,
     /// 最近一次繪製是否使用側邊欄材質（原生搜尋欄的配色與繪製一致）
     material: bool,
+    /// 全域小工具色調設定
+    widget_tone: WidgetToneConfig,
+    /// 正在拖曳中的色調滑桿 `(目標, 種類, 軌道矩形)`
+    dragging_slider: Option<(ToneTarget, ToneSliderKind, D2D_RECT_F)>,
+    /// 拖曳滑桿期間是否已修改色調（放開滑鼠／放開按鍵時才寫檔持久化一次）
+    slider_dirty: bool,
+    /// 本次尚未送出給宿主的設定異動套件 ID 清單（避免純色調／開關更新掃描 21 份 TOML）
+    config_dirty_widgets: HashSet<String>,
+    /// 本幀繪製的所有色調滑桿精確軌道矩形（供點擊與拖曳換算數值）
+    slider_tracks: HashMap<(ToneTarget, ToneSliderKind), D2D_RECT_F>,
 }
 
 /// 按下／放開的點擊判定（與 macOS 相同：按下時顯示按下狀態，放開在同一個控制項上才觸發；
@@ -945,7 +985,12 @@ impl ManagerUiState {
             inert_hits: Vec::new(),
             info_zones: Vec::new(),
             a11y_items: Vec::new(),
-            focus: crate::focus::FocusState::default(),
+            // 開啟管理中心時焦點預設落在目前作用中的側邊欄分頁（焦點環維持隱藏，按下鍵盤才顯現）
+            focus: {
+                let mut focus = crate::focus::FocusState::default();
+                focus.set(Some(format!("nav:{tab}")));
+                focus
+            },
             window_active: true,
             consent_list_view: 0.0,
             last_frame: Instant::now(),
@@ -962,6 +1007,11 @@ impl ManagerUiState {
             list_clip_top: 0.0,
             dpi_scale: 1.0,
             material: false,
+            widget_tone: input.widget_tone.sanitized(),
+            dragging_slider: None,
+            slider_dirty: false,
+            config_dirty_widgets: HashSet::new(),
+            slider_tracks: HashMap::new(),
         }
     }
 
@@ -1009,6 +1059,8 @@ impl ManagerUiState {
                 HitId::GalleryAdd(..)
                     | HitId::GallerySettings(_)
                     | HitId::GalleryRemove(_)
+                    | HitId::ReinstallWidget(_)
+                    | HitId::WidgetUninstall(_)
                     | HitId::WelcomeDismiss
             )
     }
@@ -1070,6 +1122,16 @@ impl ManagerUiState {
                 .entry(format!("w_sz:{i}"))
                 .or_insert_with(|| SpringVal::new(sz_f))
                 .set(sz_f);
+
+            let tone_mode = if entry.tone_override.is_some() {
+                1.0
+            } else {
+                0.0
+            };
+            self.springs
+                .entry(format!("w_tone_mode:{i}"))
+                .or_insert_with(|| SpringVal::new(tone_mode))
+                .set(tone_mode);
 
             for field in &entry.manifest.config {
                 let val = entry
@@ -1151,6 +1213,8 @@ impl ManagerUiState {
                 enabled: w.enabled,
                 selected_size: w.selected_size,
                 config_values: w.config_values.clone(),
+                config_dirty: self.config_dirty_widgets.contains(&w.manifest.widget.id),
+                tone_override: w.tone_override,
             })
             .collect();
         ManagerCenterResult {
@@ -1164,6 +1228,7 @@ impl ManagerUiState {
             triggered_actions: self.triggered_actions.clone(),
             uninstall_widget_ids: self.uninstall_widget_ids.clone(),
             restore_bundled: self.restore_bundled,
+            widget_tone: self.widget_tone.sanitized(),
         }
     }
 }
@@ -1378,7 +1443,29 @@ impl WindowRuntime<'_, '_> {
                 UiaRequest::Activate(key) => self.activate(hwnd, &key),
                 UiaRequest::Focus(key) => self.move_focus(hwnd, Some(key)),
                 UiaRequest::Scroll(target, amount) => self.scroll(hwnd, target, amount),
+                UiaRequest::SetRangeValue(key, val) => self.set_uia_range_value(hwnd, &key, val),
             }
+        }
+    }
+
+    /// 處理 UIA `IRangeValueProvider::SetValue`（滑桿精準數值設定）。
+    fn set_uia_range_value(&mut self, hwnd: HWND, key: &str, val: f64) {
+        if self.ui.system_high_contrast {
+            return;
+        }
+        let hit = self
+            .ui
+            .a11y_items
+            .iter()
+            .find(|i| i.key == key && i.enabled)
+            .and_then(|i| i.hit.clone());
+        let Some(HitId::ToneSlider(target, kind)) = hit else {
+            return;
+        };
+        let next = kind.apply_numeric_value(self.current_tone_for(target), val);
+        if self.apply_tone_for(target, next) {
+            self.emit_live_change();
+            self.after_input(hwnd);
         }
     }
 
@@ -1540,6 +1627,7 @@ impl WindowRuntime<'_, '_> {
         let _ = (self.callbacks.on_event)(ManagerHostEvent::LiveChange(&snapshot));
         self.ui.reset_layout = false;
         self.ui.triggered_actions.clear();
+        self.ui.config_dirty_widgets.clear();
         // 安裝在宿主背景執行，完成時才透過 `PollTask` 回報清單改變；這裡只處理同步完成的移除與還原
         let packages_changed = !self.ui.uninstall_widget_ids.is_empty() || self.ui.restore_bundled;
         self.ui.uninstall_widget_ids.clear();
@@ -1840,6 +1928,9 @@ impl WindowRuntime<'_, '_> {
                     entry
                         .config_values
                         .insert(key, if cur { "false" } else { "true" }.to_string());
+                    self.ui
+                        .config_dirty_widgets
+                        .insert(entry.manifest.widget.id.clone());
                     self.ui.animating = true;
                     live_changed = true;
                 }
@@ -1852,6 +1943,9 @@ impl WindowRuntime<'_, '_> {
                                 entry.card_changed_settings.retain(|k| *k != key);
                             }
                             entry.config_values.insert(key, opt.value.clone());
+                            self.ui
+                                .config_dirty_widgets
+                                .insert(entry.manifest.widget.id.clone());
                             self.ui.animating = true;
                             live_changed = true;
                         }
@@ -1876,6 +1970,9 @@ impl WindowRuntime<'_, '_> {
                 if let Some(text) = (self.callbacks.prompt_text)(&title) {
                     if let Some(entry) = self.ui.widgets.get_mut(w_idx) {
                         entry.config_values.insert(key, text.trim().to_string());
+                        self.ui
+                            .config_dirty_widgets
+                            .insert(entry.manifest.widget.id.clone());
                         live_changed = true;
                     }
                 }
@@ -1937,6 +2034,53 @@ impl WindowRuntime<'_, '_> {
                 self.ui.status_banner = Some("已還原內建小工具".to_string());
                 live_changed = true;
             }
+            HitId::ToneSwatch(target, idx) => {
+                if self.ui.system_high_contrast {
+                    return;
+                }
+                let next = self.current_tone_for(target).with_swatch(idx);
+                if self.apply_tone_for(target, next) {
+                    live_changed = true;
+                }
+            }
+            HitId::ToneSlider(target, kind) => {
+                if self.ui.system_high_contrast {
+                    return;
+                }
+                // 鍵盤 Space/Enter 啟動滑桿時往前微調一格
+                let next = tone_ui::step_slider(self.current_tone_for(target), kind, 5);
+                if self.apply_tone_for(target, next) {
+                    live_changed = true;
+                }
+            }
+            HitId::ToneReset(target) => {
+                if self.ui.system_high_contrast {
+                    return;
+                }
+                if self.apply_tone_for(target, WidgetToneConfig::default()) {
+                    self.ui.status_banner = Some("已還原預設色調".to_string());
+                    live_changed = true;
+                }
+            }
+            HitId::WidgetToneMode(w_idx, mode) => {
+                if self.ui.system_high_contrast {
+                    return;
+                }
+                if let Some(entry) = self.ui.widgets.get_mut(w_idx) {
+                    let changed = if mode == 0 {
+                        entry.tone_override.take().is_some()
+                    } else if entry.tone_override.is_none() {
+                        entry.tone_override = Some(self.ui.widget_tone);
+                        true
+                    } else {
+                        false
+                    };
+                    if changed {
+                        self.ui.animating = true;
+                        live_changed = true;
+                    }
+                }
+            }
             HitId::TitleDrag => {}
         }
         if live_changed {
@@ -1944,6 +2088,124 @@ impl WindowRuntime<'_, '_> {
         }
         self.ui.last_frame = Instant::now();
         self.redraw(hwnd);
+    }
+
+    /// 取得目標目前的色調設定。
+    fn current_tone_for(&self, target: ToneTarget) -> WidgetToneConfig {
+        match target {
+            ToneTarget::Global => self.ui.widget_tone,
+            ToneTarget::Widget(w) => self
+                .ui
+                .widgets
+                .get(w)
+                .and_then(|e| e.tone_override)
+                .unwrap_or(self.ui.widget_tone),
+        }
+    }
+
+    /// 套用新色調至目標；數值有實際改變時回傳 `true`。
+    fn apply_tone_for(&mut self, target: ToneTarget, next: WidgetToneConfig) -> bool {
+        let next = next.sanitized();
+        match target {
+            ToneTarget::Global => {
+                if self.ui.widget_tone == next {
+                    return false;
+                }
+                self.ui.widget_tone = next;
+                true
+            }
+            ToneTarget::Widget(w) => {
+                let Some(entry) = self.ui.widgets.get_mut(w) else {
+                    return false;
+                };
+                if entry.tone_override == Some(next) {
+                    return false;
+                }
+                entry.tone_override = Some(next);
+                true
+            }
+        }
+    }
+
+    /// 鍵盤調整色調滑桿（純記憶體預覽；長按方向鍵 30 Hz 零磁碟 I/O，於 `WM_KEYUP` 或焦點移開時落盤一次）。
+    pub(super) fn step_tone_slider_preview(
+        &mut self,
+        hwnd: HWND,
+        target: ToneTarget,
+        kind: ToneSliderKind,
+        delta: i32,
+    ) {
+        if self.ui.system_high_contrast {
+            return;
+        }
+        let next = tone_ui::step_slider(self.current_tone_for(target), kind, delta);
+        if self.apply_tone_for(target, next) {
+            self.ui.slider_dirty = true;
+            self.emit_tone_preview(target);
+            self.after_input(hwnd);
+        }
+    }
+
+    /// 若滑桿有尚未持久化的色調預覽，立即寫入一次 `LiveChange`。
+    pub(super) fn flush_slider_dirty(&mut self) {
+        if std::mem::take(&mut self.ui.slider_dirty) {
+            self.emit_live_change();
+        }
+    }
+
+    /// 鍵盤調整色調滑桿（Home / End 至端點）。
+    pub(super) fn set_tone_slider_ratio(
+        &mut self,
+        hwnd: HWND,
+        target: ToneTarget,
+        kind: ToneSliderKind,
+        ratio: f32,
+    ) {
+        if self.ui.system_high_contrast {
+            return;
+        }
+        let next = tone_ui::apply_slider_ratio(self.current_tone_for(target), kind, ratio);
+        if self.apply_tone_for(target, next) {
+            self.emit_live_change();
+            self.after_input(hwnd);
+        }
+    }
+
+    /// 發出純記憶體色調即時預覽（零磁碟 I/O、零側邊欄重建、零 `on_config_changed`）。
+    fn emit_tone_preview(&mut self, target: ToneTarget) {
+        let widget_override = match target {
+            ToneTarget::Global => None,
+            ToneTarget::Widget(w) => self
+                .ui
+                .widgets
+                .get(w)
+                .map(|e| (e.manifest.widget.id.clone(), e.tone_override)),
+        };
+        let _ = (self.callbacks.on_event)(ManagerHostEvent::TonePreview {
+            global: self.ui.widget_tone,
+            widget_override,
+        });
+    }
+
+    /// 滑鼠點擊或拖曳色調滑桿：依 X 座標即時更新色調，拖曳中僅做純記憶體 GPU 重繪（放開時才落盤一次）。
+    fn update_slider_from_x(
+        &mut self,
+        hwnd: HWND,
+        target: ToneTarget,
+        kind: ToneSliderKind,
+        track: D2D_RECT_F,
+        x_dip: f32,
+    ) {
+        if self.ui.system_high_contrast {
+            return;
+        }
+        let next = tone_ui::tone_from_pointer_x(self.current_tone_for(target), kind, track, x_dip);
+        if self.apply_tone_for(target, next) {
+            self.ui.slider_dirty = true;
+            self.emit_tone_preview(target);
+            self.ui.last_frame = Instant::now();
+            self.redraw(hwnd);
+        }
     }
 
     /// 切換分頁（側邊欄、清單列與小工具庫的「設定…」共用）：內容淡入微升，側邊欄選中列滑到新位置。
@@ -2042,6 +2304,9 @@ impl WindowRuntime<'_, '_> {
                 entry
                     .config_values
                     .insert(key.to_string(), next.to_string());
+                self.ui
+                    .config_dirty_widgets
+                    .insert(entry.manifest.widget.id.clone());
             }
         }
     }
@@ -2110,7 +2375,7 @@ pub fn show_manager_center(
                 | WS_EX_TOOLWINDOW
                 | WS_EX_NOACTIVATE,
             SHADOW_CLASS,
-            w!(""),
+            w!("DeskKit 視窗陰影"),
             WS_POPUP,
             x,
             y,
@@ -2254,7 +2519,7 @@ pub fn show_manager_center(
             runtime.pump_thumbnails(hwnd);
             let wait_ms = if desktop_busy || runtime.ui.animating || runtime.dragging {
                 8
-            } else if runtime.ui.thumbnails_outstanding() {
+            } else if runtime.ui.dragging_slider.is_none() && runtime.ui.thumbnails_outstanding() {
                 0
             } else {
                 120
@@ -2747,6 +3012,10 @@ unsafe extern "system" fn manager_wndproc(
                     return LRESULT(0);
                 }
                 let (dx, dy) = lparam_to_dip(lparam, rt.dpi_scale);
+                if let Some((target, kind, track)) = rt.ui.dragging_slider {
+                    rt.update_slider_from_x(hwnd, target, kind, track, dx);
+                    return LRESULT(0);
+                }
                 let new_hover = rt.ui.hit_at(dx, dy);
                 let press_changed = rt.ui.press.moved(new_hover.as_ref());
                 if new_hover != rt.ui.hovered || press_changed {
@@ -2767,7 +3036,16 @@ unsafe extern "system" fn manager_wndproc(
                 let (dx, dy) = lparam_to_dip(lparam, rt.dpi_scale);
                 // 滑鼠操作：隱藏焦點環，焦點移到按下的控制項
                 rt.focus_from_pointer(dx, dy);
-                match rt.ui.press.press(rt.ui.hit_at(dx, dy)) {
+                let hit = rt.ui.hit_at(dx, dy);
+                if let Some(HitId::ToneSlider(target, kind)) = hit {
+                    if let Some(&track) = rt.ui.slider_tracks.get(&(target, kind)) {
+                        rt.ui.dragging_slider = Some((target, kind, track));
+                        let _ = SetCapture(hwnd);
+                        rt.update_slider_from_x(hwnd, target, kind, track, dx);
+                        return LRESULT(0);
+                    }
+                }
+                match rt.ui.press.press(hit) {
                     PressStart::BeginDrag => {
                         let mut cur = POINT::default();
                         let mut wr = RECT::default();
@@ -2790,6 +3068,14 @@ unsafe extern "system" fn manager_wndproc(
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
+                if rt.ui.dragging_slider.take().is_some() {
+                    let _ = ReleaseCapture();
+                    if std::mem::take(&mut rt.ui.slider_dirty) {
+                        rt.emit_live_change();
+                    }
+                    rt.redraw(hwnd);
+                    return LRESULT(0);
+                }
                 if rt.dragging {
                     rt.dragging = false;
                     let _ = ReleaseCapture();
@@ -2808,7 +3094,11 @@ unsafe extern "system" fn manager_wndproc(
             }
             WM_CAPTURECHANGED => {
                 rt.dragging = false;
-                if rt.ui.press.cancel() {
+                let was_slider = rt.ui.dragging_slider.take().is_some();
+                if was_slider && std::mem::take(&mut rt.ui.slider_dirty) {
+                    rt.emit_live_change();
+                }
+                if rt.ui.press.cancel() || was_slider {
                     rt.redraw(hwnd);
                 }
                 LRESULT(0)
@@ -2841,6 +3131,13 @@ unsafe extern "system" fn manager_wndproc(
                     _ => DefWindowProcW(hwnd, msg, wparam, lparam),
                 }
             }
+            WM_KEYUP => {
+                if rt.ui.dragging_slider.is_none() && rt.ui.slider_dirty {
+                    rt.flush_slider_dirty();
+                    rt.redraw(hwnd);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_GETOBJECT => match rt.answer_uia(hwnd, wparam, lparam) {
                 Some(result) => result,
                 None => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -2871,6 +3168,7 @@ unsafe extern "system" fn manager_wndproc(
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_CLOSE => {
+                rt.flush_slider_dirty();
                 rt.done = true;
                 LRESULT(0)
             }
@@ -3084,12 +3382,12 @@ impl ManagerColors {
             let _ = material;
             let sb_alpha = 1.0;
             Self {
-                window_bg: ColorRgba::new(0.937, 0.937, 0.937, 1.0),
-                sidebar_bg: ColorRgba::new(0.916, 0.916, 0.925, sb_alpha),
-                card_bg: ColorRgba::new(0.0, 0.0, 0.0, 0.022),
-                card_border: ColorRgba::new(0.0, 0.0, 0.0, 0.045),
-                hairline: ColorRgba::new(0.0, 0.0, 0.0, 0.09),
-                sidebar_divider: ColorRgba::new(0.0, 0.0, 0.0, 0.10),
+                window_bg: ColorRgba::new(0.957, 0.957, 0.965, 1.0),
+                sidebar_bg: ColorRgba::new(0.922, 0.922, 0.933, sb_alpha),
+                card_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.88),
+                card_border: ColorRgba::new(0.0, 0.0, 0.0, 0.068),
+                hairline: ColorRgba::new(0.0, 0.0, 0.0, 0.075),
+                sidebar_divider: ColorRgba::new(0.0, 0.0, 0.0, 0.095),
                 text_primary: ColorRgba::new(0.0, 0.0, 0.0, 0.88),
                 text_secondary: ColorRgba::new(0.0, 0.0, 0.0, 0.55),
                 text_muted: ColorRgba::new(0.0, 0.0, 0.0, 0.40),
@@ -3173,6 +3471,7 @@ unsafe fn paint_manager_window(
     ui.inert_hits.clear();
     ui.info_zones.clear();
     ui.thumb_wants.clear();
+    ui.slider_tracks.clear();
     ui.material = material;
     let palette = ui
         .hc_palette
@@ -3522,7 +3821,7 @@ unsafe fn paint_manager_window(
             gallery::scroll_hints(ui.sidebar_scroll.current, max_sidebar),
             colors.sidebar_bg,
             colors,
-        )?;
+        );
         ctx.PopAxisAlignedClip();
         draw_overlay_scrollbar(
             ctx,
@@ -4098,6 +4397,8 @@ enum ButtonKind {
     Primary,
     /// 破壞性動作（紅色文字）
     Destructive,
+    /// 停用狀態（不可點擊）
+    Disabled,
 }
 
 /// 「已安裝」清單一列的高度：載入失敗的列在名稱下方多兩行原因。
@@ -4130,6 +4431,7 @@ unsafe fn paint_tab_appearance(
     unsafe {
         let mut y = page.header(SYS_NAV_LABELS[MANAGER_TAB_APPEARANCE], ui)?;
         y = paint_theme_row(page, ui, y)? + GROUP_GAP;
+        y = tone_ui::paint_global_tone_group(page, ui, y)? + GROUP_GAP;
 
         y = page.group_header("螢幕", y)?;
         let screens = screen_rows(&ui.topology_summary);
@@ -4547,7 +4849,11 @@ unsafe fn paint_tab_packages_and_health(
                 if failed {
                     let mut right = page.x1 - CARD_PAD;
                     for (id, label, kind) in [
-                        (HitId::WidgetUninstall(i), "移除", ButtonKind::Destructive),
+                        (
+                            HitId::WidgetUninstall(i),
+                            "解除安裝",
+                            ButtonKind::Destructive,
+                        ),
                         (HitId::ReinstallWidget(i), "重新安裝…", ButtonKind::Normal),
                         (HitId::RetryWidget(i), "重試", ButtonKind::Normal),
                         (HitId::OpenLogFolder, "日誌", ButtonKind::Normal),
@@ -4781,6 +5087,9 @@ unsafe fn paint_tab_widget_detail(
             y += size_h;
         }
         y += GROUP_GAP;
+
+        // 卡片 A2：單一小工具色調覆寫（跟隨全域或自訂色盤／滑桿）
+        y = tone_ui::paint_widget_tone_group(page, ui, w_idx, y)? + GROUP_GAP;
 
         // 卡片 B：小工具自己的選項（依 `[[config]]` 生成對應控制項）
         if !manifest.config.is_empty() {
@@ -5099,7 +5408,7 @@ unsafe fn paint_tab_widget_detail(
             page.x1,
             y,
             CONTROL_H,
-            "移除小工具",
+            "解除安裝小工具",
             ButtonKind::Destructive,
             ui.hovered == Some(HitId::WidgetUninstall(w_idx)),
         )?;
@@ -5123,7 +5432,7 @@ unsafe fn draw_widget_badge(
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
         draw_squircle_badge(ctx, rect, 5.5, manifest.accent_rgba(), colors)?;
-        let _ = draw_vector_icon(
+        let _ = draw_vector_icon_on(
             ctx,
             gpu,
             stroke,
@@ -5135,6 +5444,10 @@ unsafe fn draw_widget_badge(
                 bottom: rect.bottom - 3.5,
             },
             colors.badge_glyph(),
+            IconSurface {
+                high_contrast: colors.high_contrast,
+                light_surface: false,
+            },
         );
     }
     Ok(())
@@ -5170,63 +5483,72 @@ unsafe fn draw_sidebar_glyph(
                 ctx.FillRoundedRectangle(&raw const tile, &white);
             }
         } else if tab_idx == MANAGER_TAB_APPEARANCE {
+            // Apple Studio Display 顯示器輪廓 + 支架頸部 + 底座
             let scr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: cx - 6.0,
-                    top: cy - 5.0,
+                    top: cy - 5.4,
                     right: cx + 6.0,
-                    bottom: cy + 3.0,
+                    bottom: cy + 2.4,
                 },
-                radiusX: 1.5,
-                radiusY: 1.5,
+                radiusX: 1.6,
+                radiusY: 1.6,
             };
-            ctx.DrawRoundedRectangle(&raw const scr, &white, 1.4, None);
+            ctx.DrawRoundedRectangle(&raw const scr, &white, 1.45, None);
+            ctx.DrawLine(
+                Vector2 { X: cx, Y: cy + 2.4 },
+                Vector2 { X: cx, Y: cy + 5.4 },
+                &white,
+                1.45,
+                None,
+            );
             ctx.DrawLine(
                 Vector2 {
-                    X: cx - 3.0,
-                    Y: cy + 5.5,
+                    X: cx - 3.4,
+                    Y: cy + 5.6,
                 },
                 Vector2 {
-                    X: cx + 3.0,
-                    Y: cy + 5.5,
+                    X: cx + 3.4,
+                    Y: cy + 5.6,
                 },
                 &white,
-                1.4,
+                1.45,
                 None,
             );
         } else {
-            // 套件方塊圖示
-            let box_rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: cx - 5.5,
-                    top: cy - 5.5,
-                    right: cx + 5.5,
-                    bottom: cy + 5.5,
-                },
-                radiusX: 2.0,
-                radiusY: 2.0,
+            // Apple SF Symbols shippingbox 3D 等角立體套件方塊
+            let top = Vector2 { X: cx, Y: cy - 6.0 };
+            let tr = Vector2 {
+                X: cx + 5.4,
+                Y: cy - 3.0,
             };
-            ctx.DrawRoundedRectangle(&raw const box_rr, &white, 1.4, None);
-            ctx.DrawLine(
-                Vector2 {
-                    X: cx - 5.0,
-                    Y: cy - 1.0,
-                },
-                Vector2 {
-                    X: cx + 5.0,
-                    Y: cy - 1.0,
-                },
-                &white,
-                1.2,
-                None,
-            );
-            ctx.DrawLine(
-                Vector2 { X: cx, Y: cy - 1.0 },
-                Vector2 { X: cx, Y: cy + 5.0 },
-                &white,
-                1.2,
-                None,
-            );
+            let br = Vector2 {
+                X: cx + 5.4,
+                Y: cy + 3.0,
+            };
+            let bot = Vector2 { X: cx, Y: cy + 6.0 };
+            let bl = Vector2 {
+                X: cx - 5.4,
+                Y: cy + 3.0,
+            };
+            let tl = Vector2 {
+                X: cx - 5.4,
+                Y: cy - 3.0,
+            };
+            let mid = Vector2 { X: cx, Y: cy };
+            for (a, b) in [
+                (top, tr),
+                (tr, br),
+                (br, bot),
+                (bot, bl),
+                (bl, tl),
+                (tl, top),
+                (tl, mid),
+                (tr, mid),
+                (mid, bot),
+            ] {
+                ctx.DrawLine(a, b, &white, 1.35, None);
+            }
         }
         Ok(())
     }
@@ -5785,6 +6107,18 @@ unsafe fn draw_mac_button(
             },
             colors.accent_text,
         ),
+        ButtonKind::Disabled => (
+            if colors.high_contrast {
+                colors.window_bg
+            } else {
+                scale_alpha(colors.control_bg, 0.55)
+            },
+            if colors.high_contrast {
+                colors.disabled_text
+            } else {
+                colors.text_muted
+            },
+        ),
         ButtonKind::Normal | ButtonKind::Destructive => (
             if hovered {
                 colors.control_hover
@@ -5804,7 +6138,7 @@ unsafe fn draw_mac_button(
 
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
-        if kind != ButtonKind::Primary {
+        if kind != ButtonKind::Primary && kind != ButtonKind::Disabled {
             draw_control_shadow(ctx, rect, colors)?;
         }
         let bg = solid(ctx, bg_col)?;
@@ -5816,7 +6150,16 @@ unsafe fn draw_mac_button(
             } else {
                 1.0
             };
-            stroke_inset_rounded(ctx, rect, 6.0, colors.control_border, width)?;
+            let border = if kind == ButtonKind::Disabled {
+                if colors.high_contrast {
+                    colors.disabled_text
+                } else {
+                    scale_alpha(colors.control_border, 0.6)
+                }
+            } else {
+                colors.control_border
+            };
+            stroke_inset_rounded(ctx, rect, 6.0, border, width)?;
         }
         draw_ui_text(ctx, dwrite, label, 13.0, 400, rect, text_col, 1)
     }
@@ -6854,8 +7197,12 @@ unsafe fn draw_scroll_hints(
     (more_above, more_below): (bool, bool),
     background: ColorRgba,
     colors: &ManagerColors,
-) -> Result<(), RenderError> {
+) {
     const FADE_H: f32 = 18.0;
+    if colors.high_contrast {
+        // 高對比不用漸層也不在清單文字上畫線，直接以裁切界線呈現
+        return;
+    }
     let D2D_RECT_F {
         left,
         top,
@@ -6868,18 +7215,6 @@ unsafe fn draw_scroll_hints(
         }
         // SAFETY: 呼叫端保證位於有效繪製階段；筆刷與漸層皆在此建立並立即使用。
         unsafe {
-            if colors.high_contrast {
-                let line = solid(ctx, colors.text_muted)?;
-                let y = edge + 0.5 * dir;
-                ctx.DrawLine(
-                    Vector2 { X: left, Y: y },
-                    Vector2 { X: right, Y: y },
-                    &line,
-                    1.0,
-                    None,
-                );
-                continue;
-            }
             let stops = [
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
@@ -6923,7 +7258,6 @@ unsafe fn draw_scroll_hints(
             }
         }
     }
-    Ok(())
 }
 
 fn compute_max_content_scroll(ui: &ManagerUiState) -> f32 {
@@ -6940,7 +7274,11 @@ unsafe fn draw_overlay_scrollbar(
     max_scroll: f32,
     colors: &ManagerColors,
 ) -> Result<(), RenderError> {
-    let alpha = ((scroll.current - scroll.target).abs() / 6.0).clamp(0.0, 1.0);
+    let alpha = if colors.high_contrast {
+        1.0
+    } else {
+        ((scroll.current - scroll.target).abs() / 6.0).clamp(0.0, 1.0)
+    };
     if max_scroll <= 1.0 || track_h <= 20.0 || alpha < 0.02 {
         return Ok(());
     }
@@ -6958,9 +7296,14 @@ unsafe fn draw_overlay_scrollbar(
         radiusX: 2.5,
         radiusY: 2.5,
     };
+    let bar_col = if colors.high_contrast {
+        colors.text_primary
+    } else {
+        scale_alpha(colors.text_muted, alpha)
+    };
     // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
     unsafe {
-        let b = solid(ctx, scale_alpha(colors.text_muted, alpha))?;
+        let b = solid(ctx, bar_col)?;
         ctx.FillRoundedRectangle(&raw const thumb_rect, &b);
     }
     Ok(())
@@ -7104,6 +7447,7 @@ mod tests {
             load_failed: false,
             card_changed_settings: Vec::new(),
             content_tag: String::new(),
+            tone_override: None,
         };
         assert!((installed_row_height(&entry) - ROW_H).abs() < f32::EPSILON);
         entry.load_failed = true;
@@ -7311,6 +7655,7 @@ default = "true"
                 load_failed: false,
                 card_changed_settings: Vec::new(),
                 content_tag: String::new(),
+                tone_override: None,
             }],
             removed_bundled_count: 2,
             autostart: AutostartView {
@@ -7318,6 +7663,7 @@ default = "true"
                 caption: "登入 Windows 後自動開啟 DeskKit".to_string(),
                 blocked_by_windows: false,
             },
+            widget_tone: WidgetToneConfig::default(),
         };
         let out = std::env::temp_dir().join("deskkit_dynamic_manager_test.png");
         // 小工具庫、外觀（含「登入時自動啟動」開關）、套件與診斷（含匯出診斷包）、小工具設定頁
@@ -7381,6 +7727,7 @@ default = "true"
                 load_failed: false,
                 card_changed_settings: Vec::new(),
                 content_tag: String::new(),
+                tone_override: None,
             }
         };
         let widgets = vec![entry("com.example.a", false), entry("com.example.b", false)];
@@ -7404,6 +7751,7 @@ default = "true"
             widgets,
             removed_bundled_count: 0,
             autostart: AutostartView::default(),
+            widget_tone: WidgetToneConfig::default(),
         };
         assert_eq!(initial_tab_for(&input), MANAGER_FIRST_WIDGET_TAB + 1);
         let mut missing = input.clone();

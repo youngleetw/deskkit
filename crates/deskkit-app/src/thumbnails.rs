@@ -13,10 +13,10 @@ use std::path::{Path, PathBuf};
 use deskkit_common::package::{InstalledWidgetPackage, PackageRegistry, serialize_config_kv};
 use deskkit_common::{
     AudioSnapshot, BatterySnapshot, CpuCoreSample, CpuCoresSnapshot, CpuSnapshot, DiskIoDevice,
-    DiskIoSnapshot, DiskSnapshot, DiskVolumeSnapshot, GpuDetailSnapshot, GpuEngineUsage,
-    GpuSnapshot, MaskedTelemetryBatch, MediaSnapshot, MemoryDetailSnapshot, MemorySnapshot,
-    NetworkSnapshot, PerformanceBatch, ProcessSample, ProcessSnapshot, SystemSnapshot, ThermalZone,
-    WidgetSize, WirelessDeviceBattery, WirelessDeviceKind,
+    DiskIoSnapshot, DiskSnapshot, DiskVolumeSnapshot, FlatUiNode, GpuDetailSnapshot,
+    GpuEngineUsage, GpuSnapshot, MaskedTelemetryBatch, MediaSnapshot, MemoryDetailSnapshot,
+    MemorySnapshot, NetworkSnapshot, PerformanceBatch, ProcessSample, ProcessSnapshot,
+    SystemSnapshot, ThemeMode, ThermalZone, WidgetSize, WirelessDeviceBattery, WirelessDeviceKind,
 };
 use deskkit_render::{
     ManagerCenterInput, ManagerThumbnail, ManagerThumbnailRequest, OffscreenRenderer, RenderPacket,
@@ -217,10 +217,11 @@ pub fn demo_performance_batch() -> PerformanceBatch {
     }
 }
 
-/// 一個縮圖用的沙盒實例與它目前套用的設定。
+/// 一個縮圖用的沙盒實例、它目前套用的設定，以及依 `(尺寸, 主題)` 快取的 UI 節點（僅色調改變時免重跑 WASM）。
 struct ThumbInstance {
     sandbox: SandboxedComponentWidget,
     config: BTreeMap<String, String>,
+    cached_nodes: HashMap<(WidgetSize, ThemeMode), Vec<FlatUiNode>>,
 }
 
 /// 管理中心一次開啟期間的縮圖產生器（開啟時建立、關閉時整組釋放）。
@@ -294,6 +295,7 @@ impl ThumbnailHost {
                 .sandbox
                 .on_config_changed(&serialize_config_kv(&req.config_values));
             instance.config.clone_from(&req.config_values);
+            instance.cached_nodes.clear();
             // 設定改變後重新餵示意資料（部分小工具在設定改變時清掉即時狀態）
             crate::feed_preview_samples(
                 &mut instance.sandbox,
@@ -305,21 +307,29 @@ impl ThumbnailHost {
             );
         }
         let (width_dip, height_dip) = req.size.dip_dimensions();
-        let (nodes, _) = instance
-            .sandbox
-            .on_render(ComponentFrameContext {
-                size: req.size,
-                width_dip,
-                height_dip,
-                dpi_scale: req.pixels_per_dip,
-                theme: req.theme,
-                accent_rgba: 0x0A84_FFFF,
-                timestamp_ms: now_ms,
-            })
-            .map_err(|err| {
-                tracing::warn!(id = %pkg.id(), error = %err, "產生小工具預覽失敗");
-                "這個小工具目前無法產生預覽".to_string()
-            })?;
+        // 若僅色調或高對比配色改變（尺寸、主題與設定皆同），直接重用快取 UI 節點，跳過 WASM on_render
+        let cache_key = (req.size, req.theme);
+        let nodes = if let Some(cached) = instance.cached_nodes.get(&cache_key) {
+            cached.clone()
+        } else {
+            let (fresh, _) = instance
+                .sandbox
+                .on_render(ComponentFrameContext {
+                    size: req.size,
+                    width_dip,
+                    height_dip,
+                    dpi_scale: req.pixels_per_dip,
+                    theme: req.theme,
+                    accent_rgba: 0x0A84_FFFF,
+                    timestamp_ms: now_ms,
+                })
+                .map_err(|err| {
+                    tracing::warn!(id = %pkg.id(), error = %err, "產生小工具預覽失敗");
+                    "這個小工具目前無法產生預覽".to_string()
+                })?;
+            instance.cached_nodes.insert(cache_key, fresh.clone());
+            fresh
+        };
         let packet = RenderPacket {
             width_dip,
             height_dip,
@@ -335,6 +345,7 @@ impl ThumbnailHost {
             lift: 0.0,
             button_states: Vec::new(),
             high_contrast: req.high_contrast,
+            tone: req.tone,
         };
         let frame = self
             .offscreen
@@ -393,11 +404,12 @@ impl PreviewThumbnails {
                     Err(reason)
                 } else {
                     let key = format!(
-                        "{}|{:?}|{:?}|{:?}|{:?}|{}",
+                        "{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
                         req.widget_id,
                         req.size,
                         req.theme,
                         req.high_contrast,
+                        req.tone,
                         req.config_values,
                         req.pixels_per_dip
                     );
@@ -432,7 +444,11 @@ fn load_instance(
             crate::load_failure_note(&err)
         })?;
     crate::feed_preview_samples(&mut sandbox, pkg, telemetry, performance, now_ms, false);
-    Ok(ThumbInstance { sandbox, config })
+    Ok(ThumbInstance {
+        sandbox,
+        config,
+        cached_nodes: HashMap::new(),
+    })
 }
 
 #[cfg(test)]
