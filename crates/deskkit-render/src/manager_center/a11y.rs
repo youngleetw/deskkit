@@ -303,6 +303,24 @@ fn hit_key(hit: &HitId) -> String {
         HitId::WidgetAddCategory(w) => format!("w{w}:cat:add"),
         HitId::RenameCustomCategory(id) => format!("cat:rename:{id}"),
         HitId::DeleteCustomCategory(id) => format!("cat:del:{id}"),
+        HitId::GlobalFont(fam) => {
+            if fam.is_empty() {
+                "font:global:default".to_string()
+            } else {
+                format!("font:global:{fam}")
+            }
+        }
+        HitId::ImportFontFile => "font:import".to_string(),
+        HitId::RemoveImportedFont(name) => format!("font:remove:{name}"),
+        HitId::OpenRecommendedFont(idx) => format!("font:rec:{idx}"),
+        HitId::WidgetFontMode(w, m) => format!("w{w}:font:mode:{m}"),
+        HitId::WidgetFont(w, fam) => {
+            if fam.is_empty() {
+                format!("w{w}:font:default")
+            } else {
+                format!("w{w}:font:{fam}")
+            }
+        }
     }
 }
 
@@ -424,6 +442,96 @@ fn describe_category_control(ui: &ManagerUiState, hit: &HitId) -> Option<Descrip
             Description::button(
                 format!("刪除類別「{name}」"),
                 "刪除這個自訂類別，原有小工具會退回預設類別",
+            )
+        }
+        _ => return describe_font_control(ui, hit),
+    };
+    Some(d)
+}
+
+/// 字型選項的無障礙名稱：顯示名稱，匯入的字型加註「（已匯入）」以與內建字型區分。
+fn font_choice_label(ui: &ManagerUiState, family: &str) -> String {
+    if family.is_empty() {
+        return "系統預設".to_string();
+    }
+    let name = deskkit_common::font_display_name(family);
+    if super::font_ui::is_imported_family(ui, family) {
+        format!("{name}（已匯入）")
+    } else {
+        name.to_string()
+    }
+}
+
+/// 全域／單一小工具自訂字型、匯入／刪除字型檔與開源字型導引的無障礙說明。
+fn describe_font_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
+    let d = match hit {
+        HitId::GlobalFont(fam) => {
+            let selected = if fam.is_empty() {
+                ui.widget_font.is_empty()
+            } else {
+                ui.widget_font.eq_ignore_ascii_case(fam)
+            };
+            let label = font_choice_label(ui, fam);
+            Description::radio(
+                label,
+                selected,
+                radio_group("font:global".to_string(), "全域小工具字型"),
+            )
+        }
+        HitId::ImportFontFile => Description::button(
+            "匯入字型…",
+            "從本機匯入 .ttf、.otf 或 .ttc 字型檔，只供 DeskKit 使用，不會安裝到 Windows",
+        ),
+        HitId::RemoveImportedFont(file_name) => {
+            let fam = ui
+                .imported_fonts
+                .iter()
+                .find(|e| e.file_name == *file_name)
+                .map_or(file_name.as_str(), |e| e.family_name.as_str());
+            let in_use = super::font_ui::font_usage_count(ui, fam) > 0;
+            Description::button(
+                format!("移除「{fam}」{}", if in_use { "…" } else { "" }),
+                "刪除這個匯入的字型檔；仍有小工具使用時會先確認，那些小工具會改用系統預設字型",
+            )
+        }
+        HitId::OpenRecommendedFont(idx) => {
+            let rec = deskkit_common::RECOMMENDED_OPEN_SOURCE_FONTS.get(*idx);
+            let name = rec.map_or("開源字型", |r| r.display_name);
+            let sub = rec.map_or("", |r| r.subtitle);
+            Description::button(
+                format!("下載 {name}"),
+                format!("{sub}。在瀏覽器開啟官方下載頁"),
+            )
+        }
+        HitId::WidgetFontMode(w, m) => {
+            let is_custom = ui
+                .widgets
+                .get(*w)
+                .is_some_and(|e| e.font_override.is_some());
+            let label = if *m == 1 { "自訂" } else { "跟隨全域" };
+            let selected = if *m == 1 { is_custom } else { !is_custom };
+            Description::radio(
+                label,
+                selected,
+                radio_group(format!("w{w}:font:mode"), "卡片字型來源"),
+            )
+        }
+        HitId::WidgetFont(w, fam) => {
+            let current = ui
+                .widgets
+                .get(*w)
+                .and_then(|e| e.font_override.as_deref())
+                .unwrap_or_default();
+            let selected = if fam.is_empty() {
+                current.is_empty()
+            } else {
+                current.eq_ignore_ascii_case(fam)
+            };
+            let label = font_choice_label(ui, fam);
+            Description::radio(
+                label,
+                selected,
+                radio_group(format!("w{w}:font:family"), "單一小工具自訂字型"),
             )
         }
         _ => return None,
@@ -764,6 +872,11 @@ fn is_category_pill_hit(hit: &HitId, bounds: FocusRect) -> bool {
             | HitId::GalleryAddCategory
             | HitId::GalleryDeleteCategory(_)
             | HitId::WidgetAddCategory(_)
+            | HitId::GlobalFont(_)
+            | HitId::ImportFontFile
+            | HitId::RemoveImportedFont(_)
+            | HitId::OpenRecommendedFont(_)
+            | HitId::WidgetFont(..)
     ) || (matches!(hit, HitId::RenameCustomCategory(_))
         && (bounds.height() - CAT_PILL_RADIUS * 2.0).abs() < 1.0)
 }
@@ -1848,6 +1961,7 @@ default = ""
                 content_tag: String::new(),
                 tone_override: None,
                 category_id: "life".to_string(),
+                font_override: None,
             }],
             removed_bundled_count: 0,
             autostart: AutostartView {
@@ -1857,6 +1971,9 @@ default = ""
             },
             widget_tone: deskkit_common::WidgetToneConfig::default(),
             custom_categories: Vec::new(),
+            widget_font: String::new(),
+            imported_fonts: Vec::new(),
+            fonts_dir: None,
         }
     }
 

@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime};
 use deskkit_common::atomic_file::{commit_replace, sibling_with_suffix, write_synced};
 use deskkit_common::{
     CustomCategory, ThemeMode, WidgetSize, WidgetToneConfig, effective_category_id,
-    sanitize_categories,
+    sanitize_categories, sanitize_font_family,
 };
 use serde::{Deserialize, Serialize};
 
@@ -157,6 +157,12 @@ pub struct PersistedLayout {
     /// 單一小工具的類別覆寫（依 `widget.id` 索引；值為內建鍵或 `custom:*` ID）
     #[serde(default)]
     pub widget_categories: HashMap<String, String>,
+    /// 全域小工具自訂字族名稱（空字串代表使用系統預設 Apple 風格字體）
+    #[serde(default)]
+    pub widget_font: String,
+    /// 單一小工具字族覆寫（依 `widget.id` 索引；未列出則跟隨 [`Self::widget_font`]）
+    #[serde(default)]
+    pub widget_fonts: HashMap<String, String>,
 }
 
 impl Default for PersistedLayout {
@@ -180,6 +186,8 @@ impl Default for PersistedLayout {
             widget_tones: HashMap::new(),
             custom_categories: Vec::new(),
             widget_categories: HashMap::new(),
+            widget_font: String::new(),
+            widget_fonts: HashMap::new(),
         }
     }
 }
@@ -208,6 +216,27 @@ impl PersistedLayout {
             &self.custom_categories,
             &self.widget_categories,
         )
+    }
+
+    /// 取得指定小工具實際生效的自訂字族名稱（`None` 代表系統預設）。
+    #[must_use]
+    pub fn effective_font_for(&self, widget_id: &str) -> Option<&str> {
+        if let Some(override_font) = self.widget_fonts.get(widget_id) {
+            let trimmed = override_font.trim();
+            return (!trimmed.is_empty()).then_some(trimmed);
+        }
+        let global = self.widget_font.trim();
+        (!global.is_empty()).then_some(global)
+    }
+
+    /// 清理全域與單一小工具字型覆寫（過濾控制字元／雙向字元／超長字串）。
+    ///
+    /// 單一小工具的空字串覆寫代表「強制系統預設」（即使全域有自訂字型），必須保留。
+    pub fn sanitize_fonts(&mut self) {
+        self.widget_font = sanitize_font_family(&self.widget_font);
+        for fam in self.widget_fonts.values_mut() {
+            *fam = sanitize_font_family(fam);
+        }
     }
 }
 
@@ -266,10 +295,12 @@ pub fn parse_and_migrate_layout(raw: &str) -> Option<PersistedLayout> {
             parsed.onboarding_completed = !parsed.enabled_widgets.is_empty();
             parsed.schema_version = LAYOUT_SCHEMA_VERSION;
             sanitize_categories(&mut parsed.custom_categories, &mut parsed.widget_categories);
+            parsed.sanitize_fonts();
             Some(parsed)
         }
         v if v == LAYOUT_SCHEMA_VERSION => {
             sanitize_categories(&mut parsed.custom_categories, &mut parsed.widget_categories);
+            parsed.sanitize_fonts();
             Some(parsed)
         }
         _ => None,
@@ -386,6 +417,22 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    #[test]
+    fn empty_font_override_forces_system_default_and_survives_reload() {
+        let mut layout = PersistedLayout {
+            widget_font: "Consolas".into(),
+            ..PersistedLayout::default()
+        };
+        layout.widget_fonts.insert("a".into(), String::new());
+        layout.widget_fonts.insert("b".into(), "Inter".into());
+        let raw = serde_json::to_string(&layout).expect("json");
+        let reloaded = parse_and_migrate_layout(&raw).expect("parse");
+        assert_eq!(reloaded.widget_fonts.get("a").map(String::as_str), Some(""));
+        assert_eq!(reloaded.effective_font_for("a"), None);
+        assert_eq!(reloaded.effective_font_for("b"), Some("Inter"));
+        assert_eq!(reloaded.effective_font_for("c"), Some("Consolas"));
+    }
 
     fn unique_test_file(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()

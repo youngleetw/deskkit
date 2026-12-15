@@ -58,9 +58,10 @@ use crate::typography::{FontSystem, soften_weight};
 use crate::wallpaper::WallpaperBlurCache;
 use crate::{ButtonVisualState, RenderError, RenderPacket};
 
-/// 快取之 `IDWriteTextFormat` 查表鍵。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// 快取之 `IDWriteTextFormat` 查表鍵（含選配自訂字族，切換字型即時生效）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TextFormatKey {
+    family: String,
     size_tenths: u32,
     weight: u16,
     align: u8,
@@ -69,8 +70,9 @@ struct TextFormatKey {
 
 impl TextFormatKey {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn new(size: f32, weight: u16, align: u8, ellipsis: bool) -> Self {
+    fn new(family: Option<&str>, size: f32, weight: u16, align: u8, ellipsis: bool) -> Self {
         Self {
+            family: family.unwrap_or_default().to_string(),
             size_tenths: (clamp_font_size(size) * 10.0).round() as u32,
             weight: soften_weight(weight.clamp(100, 900)),
             align,
@@ -87,21 +89,23 @@ const fn clamp_font_size(size: f32) -> f32 {
 type FormatCache = std::cell::RefCell<HashMap<TextFormatKey, IDWriteTextFormat>>;
 
 /// 取得或建立快取的 `IDWriteTextFormat`（量測與繪製共用同一份快取，確保排版與實際筆畫完全一致）。
+#[allow(clippy::too_many_arguments)]
 fn cached_text_format(
     dwrite: &IDWriteFactory,
     fonts: &FontSystem,
     formats: &FormatCache,
+    family: Option<&str>,
     size: f32,
     weight: u16,
     align: u8,
     ellipsis: bool,
 ) -> Result<IDWriteTextFormat, RenderError> {
-    let key = TextFormatKey::new(size, weight, align, ellipsis);
+    let key = TextFormatKey::new(family, size, weight, align, ellipsis);
     if let Some(cached) = formats.borrow().get(&key) {
         return Ok(cached.clone());
     }
     let format = fonts
-        .create_format(dwrite, clamp_font_size(size), key.weight)
+        .create_format_for_family(dwrite, family, clamp_font_size(size), key.weight)
         .map_err(|e| RenderError::DeviceInit(format!("CreateTextFormat: {e}")))?;
     // SAFETY: `format` 為剛建立之有效文字格式，僅設定對齊與省略號截斷屬性。
     unsafe {
@@ -127,7 +131,11 @@ fn cached_text_format(
             }
         }
     }
-    formats.borrow_mut().insert(key, format.clone());
+    let mut cache = formats.borrow_mut();
+    if cache.len() >= 128 {
+        cache.clear();
+    }
+    cache.insert(key, format.clone());
     Ok(format)
 }
 
@@ -143,6 +151,21 @@ pub struct PaintResourceCache {
     squircles: HashMap<[i32; 5], ID2D1PathGeometry1>,
     /// 本幀動態全玻璃模式下的文字輕量對比微陰影強度（0.0 = 關閉，高對比恆為 0.0）
     text_shadow_alpha: std::cell::Cell<f32>,
+    /// 本幀作用中的自訂字族名稱（空字串代表系統預設）
+    active_font_family: std::cell::RefCell<String>,
+    /// 自訂字型縮放後的字級快取（見 [`fit_custom_font_size`]）
+    fitted_sizes: std::cell::RefCell<HashMap<FitKey, f32>>,
+}
+
+/// [`fit_custom_font_size`] 的快取鍵。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FitKey {
+    family: String,
+    content: String,
+    size_tenths: i32,
+    weight: u16,
+    tabular_nums: bool,
+    avail_tenths: i32,
 }
 
 impl PaintResourceCache {
@@ -198,15 +221,88 @@ impl PaintResourceCache {
             layout_engine: LayoutEngine::new(),
             squircles: HashMap::with_capacity(8),
             text_shadow_alpha: std::cell::Cell::new(0.0),
+            active_font_family: std::cell::RefCell::new(String::new()),
+            fitted_sizes: std::cell::RefCell::new(HashMap::new()),
         }
+    }
+
+    /// 重新載入使用者免安裝字型檔並清空文字格式快取，使新匯入或刪除的字型立即於下一幀生效。
+    pub fn reload_custom_fonts(&mut self, font_files: &[std::path::PathBuf]) {
+        self.formats.borrow_mut().clear();
+        self.fitted_sizes.borrow_mut().clear();
+        self.fonts.reload_custom_fonts(font_files);
+    }
+
+    /// 查詢指定字族目前是否可供繪製使用（記憶體內已匯入字型或系統字型）。
+    #[must_use]
+    pub fn has_font_family(&self, family: &str) -> bool {
+        self.fonts.has_family(family)
+    }
+
+    /// 查詢指定字族是否已由 DirectWrite 成功載入於使用者匯入字型集合（不含系統字型）。
+    ///
+    /// 匯入後以此確認檔案真的能被 DirectWrite 使用，避免偽造或損毀檔被當成「已套用」。
+    #[must_use]
+    pub fn has_custom_font_family(&self, family: &str) -> bool {
+        self.fonts.has_custom_family(family)
     }
 }
 
+/// 自訂字型比系統字型寬時，繪製階段最多縮小到原字級的這個比例；再放不下才省略。
+const CUSTOM_FONT_MIN_FIT_SCALE: f32 = 0.78;
+
 /// 真實 DirectWrite 文字寬高量測器（複用快取之 `IDWriteTextFormat`，同步考量行內向量圖示寬度）。
+///
+/// **排版一律以系統字型度量**：卡片版面是依系統字型設計的，使用者換字型不應改變版面；
+/// 自訂字型在繪製時才縮放放入同一位置（見 [`draw_text`]）。`audit_family` 只供版面稽核：
+/// 回報「自訂字型縮到下限後」與系統字型兩者較寬的寬度，用來找出縮放後仍放不下的文字。
 struct DirectWriteMeasurer<'a> {
     dwrite: &'a IDWriteFactory,
     formats: &'a FormatCache,
     fonts: &'a FontSystem,
+    audit_family: Option<&'a str>,
+}
+
+impl DirectWriteMeasurer<'_> {
+    /// 以指定字族量測單行文字（`None` 為系統預設字型）；失敗回傳 `None`。
+    fn measure_with(
+        &self,
+        family: Option<&str>,
+        wide: &[u16],
+        size: f32,
+        weight: u16,
+        tabular_nums: bool,
+        avail_w: f32,
+    ) -> Option<(f32, f32)> {
+        let fmt = cached_text_format(
+            self.dwrite,
+            self.fonts,
+            self.formats,
+            family,
+            size,
+            weight,
+            0,
+            false,
+        )
+        .ok()?;
+        // SAFETY: `wide` 生命週期涵蓋 `CreateTextLayout` 與 `GetMetrics` 呼叫；`formats` 僅於單一 UI 執行緒借用。
+        unsafe {
+            let layout = self
+                .dwrite
+                .CreateTextLayout(wide, &fmt, avail_w, 256.0)
+                .ok()?;
+            self.fonts
+                .refine_layout(&layout, wide.len(), clamp_font_size(size), tabular_nums);
+            if family.is_some_and(|f| !f.is_empty()) {
+                self.fonts
+                    .refine_custom_layout(&layout, wide, clamp_font_size(size), tabular_nums);
+            }
+            self.fonts.soften_cjk_runs(&layout, wide, weight);
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&raw mut metrics).ok()?;
+            Some((metrics.widthIncludingTrailingWhitespace, metrics.height))
+        }
+    }
 }
 
 impl TextMeasurer for DirectWriteMeasurer<'_> {
@@ -250,37 +346,28 @@ impl TextMeasurer for DirectWriteMeasurer<'_> {
         let avail_w = max_width
             .filter(|w| w.is_finite() && *w > 0.0)
             .map_or(2048.0, |w| (w - icon_extra_w).max(1.0));
-        let Ok(fmt) = cached_text_format(
-            self.dwrite,
-            self.fonts,
-            self.formats,
-            size,
-            weight,
-            0,
-            false,
-        ) else {
+        let Some((mut width, height)) =
+            self.measure_with(None, &wide, size, weight, tabular_nums, avail_w)
+        else {
             return approx;
         };
-        // SAFETY: `wide` 生命週期涵蓋 `CreateTextLayout` 與 `GetMetrics` 呼叫；`formats` 僅於單一 UI 執行緒借用。
-        unsafe {
-            let Ok(layout) = self.dwrite.CreateTextLayout(&wide, &fmt, avail_w, 256.0) else {
-                return approx;
-            };
-            self.fonts
-                .refine_layout(&layout, wide.len(), clamp_font_size(size), tabular_nums);
-            self.fonts.soften_cjk_runs(&layout, &wide, weight);
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            if layout.GetMetrics(&raw mut metrics).is_ok() {
-                (
-                    (icon_extra_w + metrics.widthIncludingTrailingWhitespace)
-                        .ceil()
-                        .max(1.0),
-                    metrics.height.ceil().max(size * 1.24),
-                )
-            } else {
-                approx
-            }
+        // 繪製時最壞縮到下限字級：直接以下限字級量測（字級連動字距讓小字較鬆，不能用線性比例估算）
+        if let Some((floor_w, _)) = self.audit_family.and_then(|fam| {
+            self.measure_with(
+                Some(fam),
+                &wide,
+                size * CUSTOM_FONT_MIN_FIT_SCALE,
+                weight,
+                tabular_nums,
+                4096.0,
+            )
+        }) {
+            width = width.max(floor_w);
         }
+        (
+            (icon_extra_w + width).ceil().max(1.0),
+            height.ceil().max(size * 1.24),
+        )
     }
 }
 
@@ -404,6 +491,7 @@ impl WidgetSurface {
             dwrite: &gpu.dwrite_factory,
             formats: &resources.formats,
             fonts: &resources.fonts,
+            audit_family: None,
         };
         let primitives = resources.layout_engine.compute_flat(
             &packet.nodes,
@@ -588,7 +676,14 @@ impl OffscreenRenderer {
         }
     }
 
+    /// 重新載入使用者免安裝字型檔（供縮圖與離屏預覽同步使用自訂字型）。
+    pub fn reload_custom_fonts(&mut self, font_files: &[std::path::PathBuf]) {
+        self.resources.reload_custom_fonts(font_files);
+    }
+
     /// 以實際的 `DirectWrite` 文字量測排版並稽核：回報溢出卡片、被壓扁、重疊或被截斷的內容。
+    ///
+    /// `font_family` 為卡片字型覆寫（`None` 為系統預設），自訂字型的字寬不同，必須分別稽核。
     ///
     /// # Errors
     /// 排版失敗時回傳 [`RenderError`]。
@@ -598,11 +693,13 @@ impl OffscreenRenderer {
         nodes: &[deskkit_common::FlatUiNode],
         width_dip: f32,
         height_dip: f32,
+        font_family: Option<&str>,
     ) -> Result<Vec<LayoutIssue>, RenderError> {
         let measurer = DirectWriteMeasurer {
             dwrite: &gpu.dwrite_factory,
             formats: &self.resources.formats,
             fonts: &self.resources.fonts,
+            audit_family: font_family,
         };
         let primitives = self
             .resources
@@ -647,6 +744,7 @@ impl OffscreenRenderer {
             dwrite: &gpu.dwrite_factory,
             formats: &self.resources.formats,
             fonts: &self.resources.fonts,
+            audit_family: None,
         };
         let primitives = self.resources.layout_engine.compute_flat(
             &packet.nodes,
@@ -778,6 +876,13 @@ unsafe fn draw_packet_into_context(
     let palette = base_palette
         .apply_widget_tone_with_backdrop(packet.theme, packet.tone, backdrop_luma)
         .apply_sonoma_fade(packet.sonoma_fade);
+    {
+        let mut active = resources.active_font_family.borrow_mut();
+        active.clear();
+        if let Some(fam) = packet.font_family.as_deref() {
+            active.push_str(fam);
+        }
+    }
 
     // SAFETY: 呼叫端保證位於有效的 `BeginDraw` / `EndDraw` 區間內。
     unsafe {
@@ -2110,15 +2215,44 @@ unsafe fn draw_text(
         return Ok(());
     }
     let wide: Vec<u16> = content.encode_utf16().collect();
+    let active_family = resources.active_font_family.borrow();
+    let family_opt = (!active_family.is_empty()).then_some(active_family.as_str());
+    // 版面依系統字型度量：自訂字型較寬時縮小字級放入同一位置（下限 78%），維持置中
+    let rect_w = (rect.right - rect.left).max(1.0);
+    let fitted_size = family_opt.map_or(font_size, |fam| {
+        fit_custom_font_size(
+            gpu,
+            resources,
+            fam,
+            content,
+            font_size,
+            weight,
+            tabular_nums,
+            rect_w,
+        )
+    });
+    // 置中對齊（`align == 1`）的格式已垂直置中，縮小後不需再下移
+    let rect = if align == 1 {
+        rect
+    } else {
+        D2D_RECT_F {
+            top: rect.top + (font_size - fitted_size) * 0.6,
+            ..rect
+        }
+    };
+    let font_size = fitted_size;
     let format = cached_text_format(
         &gpu.dwrite_factory,
         &resources.fonts,
         &resources.formats,
+        family_opt,
         font_size,
         weight,
         align,
         ellipsis,
     )?;
+    let is_custom = family_opt.is_some();
+    drop(active_family);
 
     // SAFETY: `wide` 生命週期涵蓋 `CreateTextLayout` 與 `DrawTextLayout` 完整呼叫。
     unsafe {
@@ -2137,6 +2271,14 @@ unsafe fn draw_text(
             clamp_font_size(font_size),
             tabular_nums,
         );
+        if is_custom {
+            resources.fonts.refine_custom_layout(
+                &layout,
+                &wide,
+                clamp_font_size(font_size),
+                tabular_nums,
+            );
+        }
         resources.fonts.soften_cjk_runs(&layout, &wide, weight);
 
         let shadow_alpha = resources.text_shadow_alpha.get();
@@ -2241,10 +2383,89 @@ unsafe fn draw_shadow_layer(
     Ok(())
 }
 
+/// 自訂字型放入依系統字型排定的寬度 `avail_w`：回傳實際使用的字級（下限為原字級的 78%）。
+///
+/// - 系統字型本身就放不下（需要省略號的長文字）時，只縮到與系統字型同寬，其餘交給省略號，
+///   不會因此一律縮到下限而比旁邊的文字小一號；
+/// - 字級連動字距會讓縮小後的文字相對變鬆，因此每次縮小後重新量測，最多四輪；
+/// - 結果依（字族、內容、字級、字重、寬度）快取，並取 0.5 DIP 級距，逐秒重繪不再重複量測，
+///   也不會讓文字格式快取被連續字級塞滿。
+#[allow(clippy::too_many_arguments)]
+fn fit_custom_font_size(
+    gpu: &SharedGpuDevice,
+    resources: &PaintResourceCache,
+    family: &str,
+    content: &str,
+    font_size: f32,
+    weight: u16,
+    tabular_nums: bool,
+    avail_w: f32,
+) -> f32 {
+    #[allow(clippy::cast_possible_truncation)]
+    let key = FitKey {
+        family: family.to_string(),
+        content: content.to_string(),
+        size_tenths: (font_size * 10.0).round() as i32,
+        weight,
+        tabular_nums,
+        avail_tenths: (avail_w * 10.0).round() as i32,
+    };
+    if let Some(&cached) = resources.fitted_sizes.borrow().get(&key) {
+        return cached;
+    }
+    let measure = |fam: Option<&str>, size: f32| {
+        text_width_with(gpu, resources, fam, content, size, weight, tabular_nums)
+    };
+    let floor = font_size * CUSTOM_FONT_MIN_FIT_SCALE;
+    let mut size = font_size;
+    let mut width = measure(Some(family), size);
+    if width > avail_w + 0.5 {
+        // 系統字型也放不下時，目標寬度放寬為系統字型寬度（之後由省略號處理）
+        let target = avail_w.max(measure(None, font_size));
+        for _ in 0..4 {
+            if width <= target + 0.5 || size <= floor {
+                break;
+            }
+            // 多縮 1% 吸收字距與取整誤差，再取 0.5 DIP 級距（向下取，確保放得下）
+            size = ((size * (target / width) * 0.99 * 2.0).floor() / 2.0).max(floor);
+            width = measure(Some(family), size);
+        }
+    }
+    let mut cache = resources.fitted_sizes.borrow_mut();
+    if cache.len() >= 512 {
+        cache.clear();
+    }
+    cache.insert(key, size);
+    size
+}
+
 /// 以實際字型量測單行文字寬度（DIP）；失敗時退回保守估算。
 fn text_width(
     gpu: &SharedGpuDevice,
     resources: &PaintResourceCache,
+    content: &str,
+    font_size: f32,
+    weight: u16,
+    tabular_nums: bool,
+) -> f32 {
+    let active_family = resources.active_font_family.borrow();
+    let family_opt = (!active_family.is_empty()).then_some(active_family.as_str());
+    text_width_with(
+        gpu,
+        resources,
+        family_opt,
+        content,
+        font_size,
+        weight,
+        tabular_nums,
+    )
+}
+
+/// 以指定字族（`None` 為系統預設）量測單行文字寬度（DIP）；失敗時退回保守估算。
+fn text_width_with(
+    gpu: &SharedGpuDevice,
+    resources: &PaintResourceCache,
+    family: Option<&str>,
     content: &str,
     font_size: f32,
     weight: u16,
@@ -2259,6 +2480,7 @@ fn text_width(
         &gpu.dwrite_factory,
         &resources.fonts,
         &resources.formats,
+        family,
         font_size,
         weight,
         0,
@@ -2281,6 +2503,14 @@ fn text_width(
             clamp_font_size(font_size),
             tabular_nums,
         );
+        if family.is_some_and(|f| !f.is_empty()) {
+            resources.fonts.refine_custom_layout(
+                &layout,
+                &wide,
+                clamp_font_size(font_size),
+                tabular_nums,
+            );
+        }
         resources.fonts.soften_cjk_runs(&layout, &wide, weight);
         let mut metrics = DWRITE_TEXT_METRICS::default();
         if layout.GetMetrics(&raw mut metrics).is_ok() {

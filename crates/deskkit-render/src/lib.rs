@@ -90,6 +90,8 @@ pub struct RenderPacket<'a> {
     pub high_contrast: Option<HighContrastPalette>,
     /// 使用者自訂之小工具卡片色調（色盤色相、著色強度、玻璃不透明度）
     pub tone: WidgetToneConfig,
+    /// 使用者自訂之小工具字族名稱（`None` 或空字串代表使用系統預設 Apple 排印字體）
+    pub font_family: Option<String>,
 }
 
 /// 單一按鈕的互動視覺狀態（由 [`WidgetAnimator`] 以彈簧平滑推進）。
@@ -130,6 +132,7 @@ impl RenderPacket<'_> {
             button_states: Vec::new(),
             high_contrast: None,
             tone: WidgetToneConfig::default(),
+            font_family: None,
         }
     }
 }

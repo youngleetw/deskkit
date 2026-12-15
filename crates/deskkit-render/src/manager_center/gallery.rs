@@ -657,6 +657,20 @@ pub fn look_signature(
     })
 }
 
+/// 結合自訂字族與已匯入字型簽章的外觀雜湊（變更字型或重新匯入字型檔時自動失效受影響縮圖）。
+#[must_use]
+pub fn look_signature_with_font(
+    theme: ThemeMode,
+    tone: WidgetToneConfig,
+    high_contrast_colors: Option<&[f32]>,
+    font_family: &str,
+    fonts_sig: &str,
+) -> u64 {
+    let base = look_signature(theme, tone, high_contrast_colors);
+    let h = fnv1a(font_family.bytes(), base);
+    fnv1a(fonts_sig.bytes(), h)
+}
+
 /// 縮圖像素密度（DIP → 像素倍率）× 1000，取整數作為鍵的一部分。
 #[must_use]
 pub fn density_milli(dpi_scale: f32) -> u32 {

@@ -107,10 +107,21 @@ pub fn thumb_key(ui: &ManagerUiState, widget: usize, size: WidgetSize) -> Option
     let entry = ui.widgets.get(widget)?;
     let palette = thumb_palette(ui).map(|p| palette_floats(&p));
     let tone = entry.tone_override.unwrap_or(ui.widget_tone);
+    let eff_font = entry
+        .font_override
+        .as_deref()
+        .unwrap_or(ui.widget_font.as_str());
+    let fonts_sig = super::font_ui::imported_fonts_signature(&ui.imported_fonts);
     Some(ThumbKey {
         widget_id: entry.manifest.widget.id.clone(),
         size,
-        look: gallery::look_signature(ui.theme, tone, palette.as_deref()),
+        look: gallery::look_signature_with_font(
+            ui.theme,
+            tone,
+            palette.as_deref(),
+            eff_font,
+            &fonts_sig,
+        ),
         config: gallery::config_signature(&entry.config_values),
         content: entry.content_tag.clone(),
         density_milli: gallery::density_milli(ui.dpi_scale),

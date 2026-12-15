@@ -27,6 +27,203 @@ use crate::package::{PackageError, PackageSource};
 
 /// 設定檔最後一行的結尾標記：缺少時代表檔案可能被截斷。
 pub const CONFIG_END_MARKER: &str = "# deskkit-config-end";
+/// 機密設定值經 Windows DPAPI 加密落地後的版本前綴（`FP-26`）。
+pub const DPAPI_VALUE_PREFIX: &str = "dpapi:v1:";
+
+/// 判斷設定鍵是否屬於敏感機密（密鑰、權杖、密碼、私人訂閱網址與 Cookie），全庫唯一真相來源。
+///
+/// 管理中心設定頁會對這些鍵遮罩顯示，宿主寫入 `configs/<widget-id>.toml` 時以 DPAPI 加密落地。
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn is_sensitive_config_key(key: &str) -> bool {
+    // 依分隔符號與駝峰大小寫切成「詞」（`clientSecret` → client / secret），逐詞比對：
+    // 避免 `max_tokens`、`show_token_count` 之類的一般設定被誤判，又不漏掉第三方套件的駝峰命名
+    let mut words: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut prev_lower = false;
+    for ch in key.chars() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && prev_lower && !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+        }
+        prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        current.push(ch.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    // 第一個詞是「顯示／使用／上下限」、最後一個詞是數量或模式時是一般設定
+    // （例如 `show_token_count`、`max_tokens`、`password_length`、`secret_mode`）
+    if matches!(
+        words.first().map(String::as_str),
+        Some("show" | "use" | "max" | "min" | "enable" | "hide")
+    ) || matches!(
+        words.last().map(String::as_str),
+        Some(
+            "count"
+                | "length"
+                | "len"
+                | "limit"
+                | "per"
+                | "minute"
+                | "minutes"
+                | "mode"
+                | "size"
+                | "interval"
+                | "enabled"
+                | "visible"
+                | "style"
+        )
+    ) {
+        return false;
+    }
+    // 已知名詞的複數視同單數（`api_tokens`）；其他字尾的 s 保留（`access`、`ics`）
+    let words: Vec<&str> = words
+        .iter()
+        .map(|w| match w.strip_suffix('s') {
+            Some(base)
+                if matches!(
+                    base,
+                    "token"
+                        | "secret"
+                        | "password"
+                        | "key"
+                        | "apikey"
+                        | "credential"
+                        | "cookie"
+                        | "webhook"
+                        | "url"
+                        | "link"
+                ) =>
+            {
+                base
+            }
+            _ => w.as_str(),
+        })
+        .collect();
+    let single = words.iter().any(|w| {
+        matches!(
+            *w,
+            "secret"
+                | "token"
+                | "password"
+                | "passwd"
+                | "pwd"
+                | "passphrase"
+                | "cookie"
+                | "apikey"
+                | "credential"
+                | "authorization"
+                | "bearer"
+                | "webhook"
+                | "icsurl"
+        ) || ["secret", "token", "password", "apikey"]
+            .iter()
+            .any(|suffix| w.len() > suffix.len() && w.ends_with(suffix))
+    });
+    let pair = words.windows(2).any(|w| {
+        matches!(
+            (w[0], w[1]),
+            (
+                "api"
+                    | "private"
+                    | "access"
+                    | "secret"
+                    | "signing"
+                    | "subscription"
+                    | "license"
+                    | "ssh"
+                    | "app"
+                    | "auth"
+                    | "master"
+                    | "encryption",
+                "key"
+            ) | ("session", "id")
+                | ("auth", "header")
+                | (
+                    "ics" | "ical" | "webcal" | "calendar" | "feed",
+                    "url" | "link"
+                )
+        )
+    });
+    single || pair
+}
+
+/// 設定值是否為「尚未加密的明文機密」（敏感鍵、非空、沒有 DPAPI 前綴）。
+fn is_plaintext_secret(key: &str, value: &str) -> bool {
+    is_sensitive_config_key(key)
+        && !value.trim().is_empty()
+        && value != REDACTED_VALUE
+        && !value.starts_with(DPAPI_VALUE_PREFIX)
+}
+
+fn has_plaintext_secret(values: &BTreeMap<String, String>) -> bool {
+    values.iter().any(|(k, v)| is_plaintext_secret(k, v))
+}
+
+/// 把 TOML 文字中「敏感鍵 = 明文」的行改成 `"<redacted>"`（供無法解析的損毀檔使用，不需加密器）。
+fn redact_plaintext_secret_lines(raw: &str) -> Option<String> {
+    const MULTILINE_DELIMS: [&str; 2] = ["\"\"\"", "'''"];
+    let mut changed = false;
+    let mut out = String::with_capacity(raw.len());
+    // 敏感鍵的 TOML 多行字串：整段遮蔽到結尾分隔符號為止
+    let mut in_multiline: Option<&str> = None;
+    for line in raw.lines() {
+        if let Some(delim) = in_multiline {
+            changed = true;
+            if line.contains(delim) {
+                in_multiline = None;
+            }
+            continue;
+        }
+        let redacted = line.split_once('=').and_then(|(k, v)| {
+            let key = k.trim().trim_matches('"');
+            if !is_sensitive_config_key(key) {
+                return None;
+            }
+            let raw_value = v.trim();
+            for delim in MULTILINE_DELIMS {
+                if let Some(rest) = raw_value.strip_prefix(delim) {
+                    if !rest.contains(delim) {
+                        in_multiline = Some(delim);
+                    }
+                    return Some(format!("{} = \"{REDACTED_VALUE}\"", k.trim_end()));
+                }
+            }
+            let value = raw_value.trim_matches(|c| c == '"' || c == '\'');
+            (is_plaintext_secret(key, value) && value != REDACTED_VALUE)
+                .then(|| format!("{} = \"{REDACTED_VALUE}\"", k.trim_end()))
+        });
+        match redacted {
+            Some(line) => {
+                changed = true;
+                out.push_str(&line);
+            }
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    changed.then_some(out)
+}
+
+const REDACTED_VALUE: &str = "<redacted>";
+
+/// 敏感設定值的加解密介面（純安全 `deskkit-common` 定義契約，由 `deskkit-desktop` 以 Windows DPAPI 實作）。
+pub trait ConfigSecretCipher {
+    /// 將明文加密為帶有 [`DPAPI_VALUE_PREFIX`] 前綴的儲存字串。
+    ///
+    /// # Errors
+    /// 底層系統加密失敗時回傳可讀錯誤訊息。
+    fn protect(&self, plaintext: &str) -> Result<String, String>;
+    /// 解密帶有 [`DPAPI_VALUE_PREFIX`] 前綴的儲存字串；格式不符或無法解密時回傳 `None`。
+    fn unprotect(&self, stored: &str) -> Option<String>;
+}
 
 /// 單一小工具獨立設定檔結構。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -116,7 +313,15 @@ fn set_aside_corrupt(path: &Path) {
         })
         .find(|candidate| !candidate.exists());
     if let Some(aside) = aside {
-        let _ = fs::rename(path, aside);
+        if fs::rename(path, &aside).is_ok() {
+            // 損毀檔只供診斷：不讓其中的明文機密留在磁碟上
+            if let Some(redacted) = fs::read_to_string(&aside)
+                .ok()
+                .and_then(|raw| redact_plaintext_secret_lines(&raw))
+            {
+                let _ = write_atomic(&aside, redacted.as_bytes(), false);
+            }
+        }
     }
 }
 
@@ -126,11 +331,30 @@ pub fn load_widget_config_state(
     configs_root: &Path,
     manifest: &WidgetManifest,
 ) -> LoadedWidgetConfig {
+    load_widget_config_state_with_cipher(configs_root, manifest, None)
+}
+
+/// 讀取指定小工具的設定，並使用 `cipher` 解密帶有 [`DPAPI_VALUE_PREFIX`] 的敏感設定值（舊版明文向下相容）。
+#[must_use]
+pub fn load_widget_config_state_with_cipher(
+    configs_root: &Path,
+    manifest: &WidgetManifest,
+    cipher: Option<&dyn ConfigSecretCipher>,
+) -> LoadedWidgetConfig {
     let mut values = manifest.default_config_map();
     let (persisted, outcome) = read_persisted(&config_path(configs_root, &manifest.widget.id));
+    if let Some(cipher) = cipher {
+        if let Some(file) = persisted.as_ref() {
+            migrate_plaintext_secrets(configs_root, &manifest.widget.id, file, cipher);
+        }
+        scrub_backup(&config_path(configs_root, &manifest.widget.id), cipher);
+    }
     let user_set = match persisted {
         Some(file) => {
-            values.extend(file.values);
+            for (k, v) in file.values {
+                let decoded = decrypt_stored_value(&k, &v, cipher);
+                values.insert(k, decoded);
+            }
             file.user_set
         }
         None => BTreeSet::new(),
@@ -151,10 +375,212 @@ pub fn load_widget_config(
     load_widget_config_state(configs_root, manifest).values
 }
 
+/// 讀取並解密指定小工具的獨立設定檔（含 Manifest 預設鍵值補齊）。
+#[must_use]
+pub fn load_widget_config_with_cipher(
+    configs_root: &Path,
+    manifest: &WidgetManifest,
+    cipher: Option<&dyn ConfigSecretCipher>,
+) -> BTreeMap<String, String> {
+    load_widget_config_state_with_cipher(configs_root, manifest, cipher).values
+}
+
+fn decrypt_stored_value(
+    key: &str,
+    stored: &str,
+    cipher: Option<&dyn ConfigSecretCipher>,
+) -> String {
+    if stored.starts_with(DPAPI_VALUE_PREFIX) {
+        return cipher.and_then(|c| c.unprotect(stored)).unwrap_or_default();
+    }
+    // 遮蔽標記不是真正的值（防禦：任何殘留的遮蔽值都視為空白，讓使用者重新輸入）
+    if is_sensitive_config_key(key) && stored == REDACTED_VALUE {
+        return String::new();
+    }
+    stored.to_string()
+}
+
+/// 舊版明文機密遷移：讀到明文敏感值時立即以加密後的內容重寫主檔（`FP-26`）。
+fn migrate_plaintext_secrets(
+    configs_root: &Path,
+    widget_id: &str,
+    file: &PersistedWidgetConfigFile,
+    cipher: &dyn ConfigSecretCipher,
+) {
+    if !has_plaintext_secret(&file.values) {
+        return;
+    }
+    if let Ok(values) = encrypt_values_for_disk(&file.values, &file.values, Some(cipher)) {
+        let migrated = PersistedWidgetConfigFile {
+            user_set: file.user_set.clone(),
+            values,
+        };
+        let _ = write_file(configs_root, widget_id, &migrated, Some(cipher));
+    }
+}
+
+/// `.bak` 中若仍有明文機密，改寫為加密版本（無法解析時改為遮蔽），維持備份可用又不留明文。
+fn scrub_backup(path: &Path, cipher: &dyn ConfigSecretCipher) {
+    scrub_file(&backup_path(path), cipher, false);
+}
+
+/// 把單一設定檔（主檔或 `.bak`）中的明文機密改寫為加密版本。
+///
+/// 只有原本就有結尾標記的檔案才會帶標記寫回（被截斷的備份不能因此變成「可還原」）；
+/// 無法解析或加密失敗時改為遮蔽，遮蔽後的檔案不帶結尾標記，永遠不會被當成備份還原。
+fn scrub_file(path: &Path, cipher: &dyn ConfigSecretCipher, is_main: bool) {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return;
+    };
+    let Some(file) = parse(&raw) else {
+        // 無法解析的主檔交給讀取流程另存；備份則遮蔽（不帶結尾標記，永遠不會被還原）
+        if !is_main {
+            if let Some(redacted) = redact_plaintext_secret_lines(&raw) {
+                let _ = write_atomic(path, strip_end_marker(&redacted).as_bytes(), false);
+            }
+        }
+        return;
+    };
+    if !has_plaintext_secret(&file.values) {
+        return;
+    }
+    let encrypted = encrypt_values_for_disk(&file.values, &file.values, Some(cipher))
+        .ok()
+        .and_then(|values| {
+            let file = PersistedWidgetConfigFile {
+                user_set: file.user_set,
+                values,
+            };
+            toml::to_string_pretty(&file).ok()
+        })
+        .map(|body| {
+            if has_end_marker(&raw) {
+                format!("{}\n{CONFIG_END_MARKER}\n", body.trim_end())
+            } else {
+                body
+            }
+        });
+    let replacement = match encrypted {
+        Some(text) => Some(text),
+        // 加密暫時失敗：主檔保持原狀待下次啟動重試（不能讓一次失敗清空所有設定）；
+        // 備份改為遮蔽且不帶結尾標記
+        None if is_main => None,
+        None => redact_plaintext_secret_lines(&raw).map(|redacted| strip_end_marker(&redacted)),
+    };
+    if let Some(replacement) = replacement {
+        let _ = write_atomic(path, replacement.as_bytes(), false);
+    }
+}
+
+fn strip_end_marker(raw: &str) -> String {
+    raw.lines()
+        .filter(|l| l.trim_end() != CONFIG_END_MARKER)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 啟動時清掃整個設定目錄（`FP-26`）：主檔與 `.bak` 中的舊版明文機密改為加密，
+/// `.corrupt-*` 另存檔改為遮蔽；包含目前沒有載入的套件與舊版程式留下的檔案。
+pub fn sweep_plaintext_secrets(configs_root: &Path, cipher: &dyn ConfigSecretCipher) {
+    let Ok(entries) = fs::read_dir(configs_root) else {
+        return;
+    };
+    let ext_is = |p: &Path, want: &str| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(want));
+    let (mut mains, mut baks, mut corrupt, mut temps) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let stem_is = |want: &str| {
+            path.file_stem()
+                .is_some_and(|stem| ext_is(Path::new(stem), want))
+        };
+        if ext_is(&path, "toml") {
+            mains.push(path);
+        } else if ext_is(&path, "bak") && stem_is("toml") {
+            baks.push(path);
+        } else if ext_is(&path, "tmp") && (stem_is("toml") || stem_is("bak")) {
+            temps.push(path);
+        } else if name.contains(".toml.corrupt-") {
+            corrupt.push(path);
+        }
+    }
+    // 寫到一半留下的暫存檔：沒有任何流程會讀取，舊版的可能是明文，直接刪除
+    for path in temps {
+        let _ = fs::remove_file(path);
+    }
+    // 主檔先照一般讀取流程處理（截斷時由 `.bak` 還原，無備份時另存為遮蔽過的 `.corrupt-*`），
+    // 不就地遮蔽：被遮蔽成「看似有效」的設定會把 `<redacted>` 當成真正的值使用
+    for path in &mains {
+        let _ = read_persisted(path);
+        scrub_file(path, cipher, true);
+    }
+    for path in &baks {
+        scrub_file(path, cipher, false);
+    }
+    for path in corrupt {
+        if let Some(redacted) = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| redact_plaintext_secret_lines(&raw))
+        {
+            let _ = write_atomic(&path, redacted.as_bytes(), false);
+        }
+    }
+}
+
+fn encrypt_values_for_disk(
+    incoming: &BTreeMap<String, String>,
+    existing_raw: &BTreeMap<String, String>,
+    cipher: Option<&dyn ConfigSecretCipher>,
+) -> Result<BTreeMap<String, String>, PackageError> {
+    let Some(cipher) = cipher else {
+        return Ok(incoming.clone());
+    };
+    let mut out = BTreeMap::new();
+    for (key, plain) in incoming {
+        // 解密失敗（例如設定檔被複製到其他使用者或電腦）時載入值為空：保留原密文，不以空值覆蓋
+        if is_sensitive_config_key(key) && plain.trim().is_empty() {
+            if let Some(prev_raw) = existing_raw.get(key) {
+                if prev_raw.starts_with(DPAPI_VALUE_PREFIX) && cipher.unprotect(prev_raw).is_none()
+                {
+                    out.insert(key.clone(), prev_raw.clone());
+                    continue;
+                }
+            }
+        }
+        if is_sensitive_config_key(key) && !plain.trim().is_empty() {
+            if plain.starts_with(DPAPI_VALUE_PREFIX) {
+                out.insert(key.clone(), plain.clone());
+                continue;
+            }
+            // 若磁碟原值已是加密密文且解密結果與本次明文完全相同，沿用原密文避免 DPAPI 隨機鹽導致無謂重寫檔
+            if let Some(prev_raw) = existing_raw.get(key) {
+                if prev_raw.starts_with(DPAPI_VALUE_PREFIX)
+                    && cipher.unprotect(prev_raw).as_deref() == Some(plain.as_str())
+                {
+                    out.insert(key.clone(), prev_raw.clone());
+                    continue;
+                }
+            }
+            let protected = cipher.protect(plain).map_err(|e| {
+                PackageError::Incomplete(format!("protect sensitive config '{key}': {e}"))
+            })?;
+            out.insert(key.clone(), protected);
+        } else {
+            out.insert(key.clone(), plain.clone());
+        }
+    }
+    Ok(out)
+}
+
 fn write_file(
     configs_root: &Path,
     widget_id: &str,
     file: &PersistedWidgetConfigFile,
+    cipher: Option<&dyn ConfigSecretCipher>,
 ) -> Result<(), PackageError> {
     let serialized = toml::to_string_pretty(file)
         .map_err(|e| PackageError::Incomplete(format!("serialize widget config: {e}")))?;
@@ -166,6 +592,10 @@ fn write_file(
     }
     // 備份失敗不阻止寫入：主檔仍是原子取代
     write_atomic(&path, payload.as_bytes(), true)?;
+    // 取代前的主檔被保留為 `.bak`：若其中是舊版明文機密，立即改寫為加密版本
+    if let Some(cipher) = cipher {
+        scrub_backup(&path, cipher);
+    }
     Ok(())
 }
 
@@ -194,11 +624,30 @@ pub fn save_widget_config(
     widget_id: &str,
     values: &BTreeMap<String, String>,
 ) -> Result<(), PackageError> {
+    save_widget_config_with_cipher(configs_root, widget_id, values, None)
+}
+
+/// 儲存單一小工具的獨立設定檔，並以 `cipher` 加密所有敏感鍵（保留既有 `user_set` 標記）。
+///
+/// # Errors
+/// 加密、序列化或檔案系統寫入失敗時回傳 [`PackageError`]。
+pub fn save_widget_config_with_cipher(
+    configs_root: &Path,
+    widget_id: &str,
+    values: &BTreeMap<String, String>,
+    cipher: Option<&dyn ConfigSecretCipher>,
+) -> Result<(), PackageError> {
+    let path = config_path(configs_root, widget_id);
+    let current = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| parse(&raw))
+        .unwrap_or_default();
+    let encoded_values = encrypt_values_for_disk(values, &current.values, cipher)?;
     let file = PersistedWidgetConfigFile {
-        user_set: current_user_set(configs_root, widget_id),
-        values: values.clone(),
+        user_set: current.user_set,
+        values: encoded_values,
     };
-    write_file(configs_root, widget_id, &file)
+    write_file(configs_root, widget_id, &file, cipher)
 }
 
 /// 儲存使用者在管理中心編輯後的設定：值與目前生效值（設定檔內容，沒有時為 `defaults`）不同的鍵
@@ -212,13 +661,29 @@ pub fn save_user_edited_widget_config(
     defaults: &BTreeMap<String, String>,
     values: &BTreeMap<String, String>,
 ) -> Result<Vec<String>, PackageError> {
+    save_user_edited_widget_config_with_cipher(configs_root, widget_id, defaults, values, None)
+}
+
+/// 儲存使用者在管理中心編輯後的設定，並以 `cipher` 加密所有敏感鍵後原子落盤（`FP-26`）。
+///
+/// # Errors
+/// 加密、序列化或檔案系統寫入失敗時回傳 [`PackageError`]。
+pub fn save_user_edited_widget_config_with_cipher(
+    configs_root: &Path,
+    widget_id: &str,
+    defaults: &BTreeMap<String, String>,
+    values: &BTreeMap<String, String>,
+    cipher: Option<&dyn ConfigSecretCipher>,
+) -> Result<Vec<String>, PackageError> {
     let path = config_path(configs_root, widget_id);
     let current = fs::read_to_string(&path)
         .ok()
         .and_then(|raw| parse(&raw))
         .unwrap_or_default();
     let mut effective = defaults.clone();
-    effective.extend(current.values);
+    for (k, v) in &current.values {
+        effective.insert(k.clone(), decrypt_stored_value(k, v, cipher));
+    }
     let mut user_set = current.user_set;
     let mut newly = Vec::new();
     for (key, value) in values {
@@ -226,11 +691,12 @@ pub fn save_user_edited_widget_config(
             newly.push(key.clone());
         }
     }
+    let encoded_values = encrypt_values_for_disk(values, &current.values, cipher)?;
     let file = PersistedWidgetConfigFile {
         user_set,
-        values: values.clone(),
+        values: encoded_values,
     };
-    write_file(configs_root, widget_id, &file)?;
+    write_file(configs_root, widget_id, &file, cipher)?;
     Ok(newly)
 }
 
@@ -278,6 +744,201 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect()
+    }
+
+    /// 測試用可逆「加密器」：`dpapi:v1:` + 反轉字串；`fail` 時解密一律失敗（模擬換使用者）。
+    struct FakeCipher {
+        fail: bool,
+    }
+
+    impl ConfigSecretCipher for FakeCipher {
+        fn protect(&self, plaintext: &str) -> Result<String, String> {
+            Ok(format!(
+                "{DPAPI_VALUE_PREFIX}{}",
+                plaintext.chars().rev().collect::<String>()
+            ))
+        }
+        fn unprotect(&self, stored: &str) -> Option<String> {
+            if self.fail {
+                return None;
+            }
+            stored
+                .strip_prefix(DPAPI_VALUE_PREFIX)
+                .map(|s| s.chars().rev().collect())
+        }
+    }
+
+    fn no_plaintext_anywhere(root: &Path, secret: &str) -> bool {
+        fs::read_dir(root)
+            .expect("dir")
+            .flatten()
+            .all(|e| !fs::read_to_string(e.path()).is_ok_and(|raw| raw.contains(secret)))
+    }
+
+    #[test]
+    fn sensitive_keys_match_whole_segments_only() {
+        for key in [
+            "google_client_secret",
+            "ics_url",
+            "api_key",
+            "openai-api-key",
+            "access_token",
+            "session_cookie",
+            "password",
+            "private_key",
+            "clientSecret",
+            "accessToken",
+            "api_tokens",
+            "authtoken",
+            "userPassword",
+            "API_KEY",
+            "access_key",
+            "subscription_key",
+            "passphrase",
+            "webhook_url",
+            "ical_url",
+            "calendar_url",
+            "session_id",
+        ] {
+            assert!(is_sensitive_config_key(key), "{key}");
+        }
+        for key in [
+            "max_tokens",
+            "show_token_count",
+            "google_client_id",
+            "city",
+            "keyword",
+            "secretary_name",
+            "token_count",
+            "tokens_per_minute",
+            "password_length",
+            "secret_mode",
+        ] {
+            assert!(!is_sensitive_config_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn legacy_plaintext_secrets_are_migrated_on_load_and_never_left_in_backups() {
+        let root = temp_root("migrate");
+        let id = "com.example.cfg";
+        let m = manifest("");
+        let cipher = FakeCipher { fail: false };
+        // 舊版：兩次明文寫入，`.bak` 也是明文
+        save_widget_config(&root, id, &map(&[("ics_url", "legacy-plain-secret-1")])).expect("1");
+        save_widget_config(&root, id, &map(&[("ics_url", "legacy-plain-secret-2")])).expect("2");
+        let loaded = load_widget_config_state_with_cipher(&root, &m, Some(&cipher));
+        assert_eq!(
+            loaded.values.get("ics_url").map(String::as_str),
+            Some("legacy-plain-secret-2")
+        );
+        assert!(no_plaintext_anywhere(&root, "legacy-plain-secret"));
+        // 加密後再次讀取值不變
+        let again = load_widget_config_with_cipher(&root, &m, Some(&cipher));
+        assert_eq!(
+            again.get("ics_url").map(String::as_str),
+            Some("legacy-plain-secret-2")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn startup_sweep_cleans_files_of_unloaded_packages_and_old_corrupt_copies() {
+        let root = temp_root("sweep");
+        fs::create_dir_all(&root).expect("root");
+        let cipher = FakeCipher { fail: false };
+        // 已解除安裝套件的舊版明文主檔與備份
+        fs::write(
+            root.join("com.gone.widget.toml"),
+            "[values]\nclientSecret = \"gone-plain-1\"\n# deskkit-config-end\n",
+        )
+        .expect("main");
+        // 被截斷（沒有結尾標記）的備份：加密後也不能變成可還原
+        fs::write(
+            root.join("com.gone.widget.toml.bak"),
+            "[values]\nclientSecret = \"gone-plain-2\"\n",
+        )
+        .expect("bak");
+        // 舊版程式留下的損毀另存檔，含多行私鑰
+        fs::write(
+            root.join("com.gone.widget.toml.corrupt-1"),
+            "[values]\nprivate_key = \"\"\"\n-----BEGIN-----\ngone-plain-3\n-----END-----\n\"\"\"\nbroken = [",
+        )
+        .expect("corrupt");
+        sweep_plaintext_secrets(&root, &cipher);
+        assert!(no_plaintext_anywhere(&root, "gone-plain"));
+        let bak = fs::read_to_string(root.join("com.gone.widget.toml.bak")).expect("bak");
+        assert!(!has_end_marker(&bak), "{bak}");
+        let main = fs::read_to_string(root.join("com.gone.widget.toml")).expect("main");
+        assert!(
+            has_end_marker(&main) && main.contains(DPAPI_VALUE_PREFIX),
+            "{main}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sweep_never_turns_a_truncated_secret_into_a_valid_value() {
+        let root = temp_root("sweep-trunc");
+        fs::create_dir_all(&root).expect("root");
+        let cipher = FakeCipher { fail: false };
+        // 截斷在機密字串中間、沒有備份
+        fs::write(
+            root.join("com.example.cfg.toml"),
+            "[values]\nics_url = \"https://cal.example/trunc-plain",
+        )
+        .expect("main");
+        // 舊版寫到一半留下的暫存檔
+        fs::write(
+            root.join("com.example.cfg.toml.tmp"),
+            "[values]\ntoken = \"tmp-plain\"\n",
+        )
+        .expect("tmp");
+        sweep_plaintext_secrets(&root, &cipher);
+        assert!(no_plaintext_anywhere(&root, "trunc-plain"));
+        assert!(no_plaintext_anywhere(&root, "tmp-plain"));
+        let m = manifest("");
+        let loaded = load_widget_config_state_with_cipher(&root, &m, Some(&cipher));
+        assert_eq!(loaded.outcome, ConfigLoadOutcome::Fresh);
+        assert!(!loaded.values.contains_key("ics_url"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_copies_are_redacted() {
+        let root = temp_root("redact");
+        let id = "com.example.cfg";
+        fs::create_dir_all(&root).expect("root");
+        fs::write(
+            root.join(format!("{id}.toml")),
+            b"[values]\nics_url = \"plain-corrupt-secret\"\ncity = \"Taipei\"\nbroken = [",
+        )
+        .expect("corrupt");
+        let cipher = FakeCipher { fail: false };
+        let _ = load_widget_config_state_with_cipher(&root, &manifest(""), Some(&cipher));
+        assert!(no_plaintext_anywhere(&root, "plain-corrupt-secret"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undecryptable_secret_is_not_overwritten_by_an_empty_value() {
+        let root = temp_root("undecryptable");
+        let id = "com.example.cfg";
+        let m = manifest("");
+        let good = FakeCipher { fail: false };
+        save_widget_config_with_cipher(&root, id, &map(&[("ics_url", "s3cret")]), Some(&good))
+            .expect("save");
+        let blob = format!("{DPAPI_VALUE_PREFIX}terc3s");
+        let broken = FakeCipher { fail: true };
+        let loaded = load_widget_config_with_cipher(&root, &m, Some(&broken));
+        assert_eq!(loaded.get("ics_url").map(String::as_str), Some(""));
+        // 使用者改了別的欄位後儲存：原密文必須保留
+        let mut edited = loaded;
+        edited.insert("city".into(), "Tainan".into());
+        save_widget_config_with_cipher(&root, id, &edited, Some(&broken)).expect("resave");
+        let raw = fs::read_to_string(root.join(format!("{id}.toml"))).expect("raw");
+        assert!(raw.contains(&blob), "{raw}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

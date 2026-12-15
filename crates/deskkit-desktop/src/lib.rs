@@ -7,6 +7,7 @@ pub mod actions;
 pub mod app_icon;
 pub mod autostart;
 pub mod desktop_icons;
+pub mod dpapi;
 pub mod drop_preview;
 pub mod grid;
 pub mod health_monitor;
@@ -27,7 +28,8 @@ use thiserror::Error;
 pub use actions::{
     format_permission_consent_text, lock_workstation, open_folder_in_explorer,
     open_safe_external_uri, open_task_manager, open_windows_startup_settings, pick_folder_dialog,
-    pick_package_folder_dialog, show_error_dialog, show_note_input_dialog, write_clipboard_text,
+    pick_font_file_dialog, pick_package_folder_dialog, show_error_dialog, show_note_input_dialog,
+    show_text_input_dialog, write_clipboard_text,
 };
 pub use autostart::{
     AutostartState, RegistryValueLocation, StartupApproval, is_system_light_theme, query_autostart,
@@ -37,6 +39,7 @@ pub use desktop_icons::{
     DesktopIconLayout, desktop_icon_fingerprint, enumerate_desktop_icon_rects, icon_cell_rect,
     inflate_icon_rect, query_desktop_icon_layout,
 };
+pub use dpapi::WindowsDpapiCipher;
 pub use drop_preview::DropPreviewWindow;
 pub use grid::{
     GridConfig, RectI32, effective_scale_for_monitor, quantize_scale, resolve_drag_position,

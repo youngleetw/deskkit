@@ -57,9 +57,11 @@ pub fn manager_thumbnail_requests(
     let mut ui = super::ManagerUiState::from_input(input, false, MANAGER_TAB_GALLERY);
     ui.dpi_scale = dpi_scale.max(0.5);
     let palette = gallery_paint::thumb_palette(&ui);
+    let global_font = (!ui.widget_font.is_empty()).then(|| ui.widget_font.clone());
     ui.widgets
         .iter()
         .flat_map(|entry| {
+            let eff_font = entry.font_override.clone().or_else(|| global_font.clone());
             entry
                 .manifest
                 .widget
@@ -71,6 +73,7 @@ pub fn manager_thumbnail_requests(
                     theme: ui.theme,
                     high_contrast: palette,
                     tone: entry.tone_override.unwrap_or(ui.widget_tone),
+                    font_family: eff_font.clone(),
                     pixels_per_dip: THUMB_SCALE * ui.dpi_scale,
                     outset_dip: THUMB_OUTSET_DIP,
                     config_values: entry.config_values.clone(),
@@ -468,6 +471,10 @@ impl WindowRuntime<'_, '_> {
             theme: self.ui.theme,
             high_contrast: gallery_paint::thumb_palette(&self.ui),
             tone: entry.tone_override.unwrap_or(self.ui.widget_tone),
+            font_family: entry
+                .font_override
+                .clone()
+                .or_else(|| (!self.ui.widget_font.is_empty()).then(|| self.ui.widget_font.clone())),
             pixels_per_dip: THUMB_SCALE * self.ui.dpi_scale.max(0.5),
             outset_dip: THUMB_OUTSET_DIP,
             config_values: entry.config_values.clone(),

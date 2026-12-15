@@ -36,12 +36,12 @@ const DEFAULT_ICON_CELL_W: i32 = 76;
 const DEFAULT_ICON_CELL_H: i32 = 96;
 
 /// RAII 封裝 COM STA 初始化，僅在本次呼叫實際初始化成功時於離開作用域呼叫 `CoUninitialize`。
-struct ComScopeGuard {
+pub(crate) struct ComScopeGuard {
     should_uninit: bool,
 }
 
 impl ComScopeGuard {
-    fn enter_sta() -> Option<Self> {
+    pub(crate) fn enter_sta() -> Option<Self> {
         // SAFETY: 呼叫標準 COM STA 初始化；若執行緒已初始化為相容/不相容模式皆正確分類處理。
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         if hr.is_ok() {

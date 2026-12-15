@@ -249,6 +249,11 @@ impl ThumbnailHost {
         }
     }
 
+    /// 重新載入使用者免安裝字型檔，使縮圖離屏渲染立即同步自訂字型。
+    pub fn reload_custom_fonts(&mut self, font_files: &[std::path::PathBuf]) {
+        self.offscreen.reload_custom_fonts(font_files);
+    }
+
     /// 已載入的沙盒實例數。
     pub fn instance_count(&self) -> usize {
         self.instances.values().filter(|i| i.is_ok()).count()
@@ -346,6 +351,7 @@ impl ThumbnailHost {
             button_states: Vec::new(),
             high_contrast: req.high_contrast,
             tone: req.tone,
+            font_family: req.font_family.clone(),
         };
         let frame = self
             .offscreen
@@ -404,12 +410,13 @@ impl PreviewThumbnails {
                     Err(reason)
                 } else {
                     let key = format!(
-                        "{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
+                        "{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
                         req.widget_id,
                         req.size,
                         req.theme,
                         req.high_contrast,
                         req.tone,
+                        req.font_family,
                         req.config_values,
                         req.pixels_per_dip
                     );

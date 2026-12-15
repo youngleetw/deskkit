@@ -15,10 +15,11 @@ use std::time::{Duration, Instant};
 use deskkit_common::consent::{OFFICIAL_ID_WARNING, permission_items};
 use deskkit_common::package::PackageSource;
 use deskkit_common::{
-    ColorRgba, ConfigFieldType, ConsentSummary, CustomCategory, HOST_VERSION, ThemeMode,
-    WidgetActionDecl, WidgetManifest, WidgetSize, WidgetToneConfig, add_custom_category,
-    all_category_descriptors, default_category_for, hsl_to_rgba, remove_custom_category,
-    rename_custom_category, resolve_category_descriptor, resolve_effective_theme,
+    ColorRgba, ConfigFieldType, ConsentSummary, CustomCategory, HOST_VERSION, ImportedFontEntry,
+    RECOMMENDED_OPEN_SOURCE_FONTS, ThemeMode, WidgetActionDecl, WidgetManifest, WidgetSize,
+    WidgetToneConfig, add_custom_category, all_category_descriptors, default_category_for,
+    hsl_to_rgba, is_sensitive_config_key, remove_custom_category, rename_custom_category,
+    resolve_category_descriptor, resolve_effective_theme, sanitize_font_family,
 };
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -60,15 +61,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DeferWindowPos,
     DestroyWindow, DispatchMessageW, EndDeferWindowPos, GWLP_USERDATA, GetCursorPos,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTCLIENT, IDC_ARROW, KillTimer, LWA_ALPHA,
-    LoadCursorW, LoadIconW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW,
-    QS_ALLINPUT, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE,
-    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_GETOBJECT,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN,
-    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTCLIENT, IDC_ARROW, IDOK, KillTimer,
+    LWA_ALPHA, LoadCursorW, LoadIconW, MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL, MSG,
+    MessageBoxW, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
+    RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE, WM_ACTIVATE,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_GETOBJECT, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST,
+    WM_PAINT, WM_QUIT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
@@ -84,6 +86,7 @@ use crate::{RenderError, WallpaperBlurCache};
 mod a11y;
 mod collate;
 mod focus_ring;
+mod font_ui;
 mod gallery;
 mod gallery_paint;
 mod gallery_runtime;
@@ -212,6 +215,8 @@ pub struct ManagerWidgetEntry {
     pub tone_override: Option<WidgetToneConfig>,
     /// 該小工具目前生效的類別識別鍵（內建如 `"system"` 或自訂如 `"custom:1"`）
     pub category_id: String,
+    /// 該小工具的個別字族覆寫（`None` = 跟隨全域字型，`Some("")` = 強制系統預設）
+    pub font_override: Option<String>,
 }
 
 /// 宿主為小工具庫與設定頁預覽產生的縮圖（以獨立的沙盒實例離屏渲染，不影響桌面上的實例）。
@@ -240,6 +245,8 @@ pub struct ManagerThumbnailRequest {
     pub high_contrast: Option<HighContrastPalette>,
     /// 渲染此縮圖時實際生效的小工具色調（個別覆寫或全域色調）
     pub tone: WidgetToneConfig,
+    /// 渲染此縮圖時實際生效的自訂字族（`None` 代表系統預設）
+    pub font_family: Option<String>,
     /// 每個卡片 DIP 對應的像素數（縮圖比例 × 管理中心縮放比）
     pub pixels_per_dip: f32,
     /// 卡片四周保留給陰影的外擴邊（卡片 DIP）
@@ -315,6 +322,8 @@ pub struct ManagerWidgetUpdate {
     pub tone_override: Option<WidgetToneConfig>,
     /// 該小工具更新後的類別識別鍵
     pub category_id: String,
+    /// 該小工具更新後的個別字族覆寫（`None` = 跟隨全域字型）
+    pub font_override: Option<String>,
 }
 
 /// 使用者於某個小工具獨立設定頁點擊的專屬動作事件。
@@ -371,6 +380,12 @@ pub struct ManagerCenterInput {
     pub widget_tone: WidgetToneConfig,
     /// 使用者自訂的小工具類別清單
     pub custom_categories: Vec<CustomCategory>,
+    /// 全域小工具自訂字族名稱（空字串代表系統預設）
+    pub widget_font: String,
+    /// 使用者字型庫中已匯入的字型檔清單
+    pub imported_fonts: Vec<ImportedFontEntry>,
+    /// 使用者免安裝字型庫目錄路徑（供即時字樣預覽載入記憶體內字型）
+    pub fonts_dir: Option<PathBuf>,
 }
 
 /// 「登入時自動啟動」開關的顯示狀態（由宿主從登錄檔讀回，管理中心不另存）。
@@ -430,6 +445,8 @@ pub struct ManagerCenterResult {
     pub widget_tone: WidgetToneConfig,
     /// 更新後的使用者自訂小工具類別清單
     pub custom_categories: Vec<CustomCategory>,
+    /// 更新後的全域小工具自訂字族名稱（空字串代表系統預設）
+    pub widget_font: String,
 }
 
 /// 管理中心向桌面宿主發出的即時事件（設定變更或背景影格推進）。
@@ -496,6 +513,22 @@ pub enum ManagerHostEvent<'a> {
     RenderThumbnail(&'a mut ManagerThumbnailRequest),
     /// 一輪縮圖全部完成（開啟時與每次設定改變後各一次），供宿主記錄量測結果
     ThumbnailsSettled(ManagerThumbnailStats),
+    /// 使用者點選「+ 匯入字型檔…」：宿主開啟原生檔案選擇器並驗證匯入，結果填入 `result`（取消時保持 `None`）
+    ImportFont {
+        /// 管理中心視窗代碼：檔案選擇器以它為擁有者（模態），避免重入
+        owner_hwnd: isize,
+        /// 匯入結果（取消時保持 `None`）
+        outcome: &'a mut Option<Result<ImportedFontEntry, String>>,
+    },
+    /// 使用者要求刪除使用者字型庫中指定的匯入字型檔；宿主刪除並重載字型集合後回填 `removed`
+    RemoveFont {
+        /// `fonts/` 目錄下的純檔名
+        file_name: &'a str,
+        /// 是否成功刪除
+        removed: &'a mut bool,
+    },
+    /// 開啟經安全驗證的外部 `https://` 連結（例如精選開源字型官方下載頁）
+    OpenExternalUrl(&'a str),
 }
 
 /// 移除後可「復原」的時間（提示列至少顯示這麼久，讓使用者有時間看到並反應）。
@@ -593,6 +626,18 @@ enum HitId {
     RenameCustomCategory(String),
     /// 「套件與診斷」刪除自訂類別
     DeleteCustomCategory(String),
+    /// 全域小工具字型選擇（空字串 = 系統預設）
+    GlobalFont(String),
+    /// 匯入本機 `.ttf` / `.otf` / `.ttc` 字型檔
+    ImportFontFile,
+    /// 刪除已匯入字型檔（參數為安全純檔名）
+    RemoveImportedFont(String),
+    /// 開啟精選開源字型官方下載連結（索引對應 `RECOMMENDED_OPEN_SOURCE_FONTS`）
+    OpenRecommendedFont(usize),
+    /// 單一小工具字型來源切換 `(小工具索引, 0 = 跟隨全域 / 1 = 自訂)`
+    WidgetFontMode(usize, usize),
+    /// 單一小工具指定字族 `(小工具索引, 字族名稱；空字串 = 系統預設)`
+    WidgetFont(usize, String),
 }
 
 /// 剛移除、仍可復原的小工具。
@@ -875,6 +920,14 @@ struct ManagerUiState {
     custom_categories: Vec<CustomCategory>,
     /// 小工具庫目前選中的類別篩選（`None` = 全部）
     gallery_category: Option<String>,
+    /// 全域小工具字族名稱（空字串 = 系統預設）
+    widget_font: String,
+    /// 使用者已匯入字型清單
+    imported_fonts: Vec<ImportedFontEntry>,
+    /// 使用者字型庫路徑
+    fonts_dir: Option<PathBuf>,
+    /// 管理中心即時字樣預覽快取 `(已匯入字型簽章, FontSystem)`
+    specimen_fonts: Option<(String, FontSystem)>,
 }
 
 /// 按下／放開的點擊判定（與 macOS 相同：按下時顯示按下狀態，放開在同一個控制項上才觸發；
@@ -997,6 +1050,7 @@ fn initial_widget_springs(widgets: &[ManagerWidgetEntry]) -> HashMap<String, Spr
 }
 
 impl ManagerUiState {
+    #[allow(clippy::too_many_lines)]
     fn from_input(input: &ManagerCenterInput, animate_entrance: bool, initial_tab: usize) -> Self {
         let mut entrance = SpringVal::new(if animate_entrance { 0.0 } else { 1.0 });
         entrance.set(1.0);
@@ -1097,6 +1151,10 @@ impl ManagerUiState {
             sidebar_group_mode: gallery::SidebarGroupMode::Status,
             custom_categories: input.custom_categories.clone(),
             gallery_category: None,
+            widget_font: sanitize_font_family(&input.widget_font),
+            imported_fonts: input.imported_fonts.clone(),
+            fonts_dir: input.fonts_dir.clone(),
+            specimen_fonts: None,
         }
     }
 
@@ -1305,6 +1363,7 @@ impl ManagerUiState {
                 config_dirty: self.config_dirty_widgets.contains(&w.manifest.widget.id),
                 tone_override: w.tone_override,
                 category_id: w.category_id.clone(),
+                font_override: w.font_override.clone(),
             })
             .collect();
         ManagerCenterResult {
@@ -1320,6 +1379,7 @@ impl ManagerUiState {
             restore_bundled: self.restore_bundled,
             widget_tone: self.widget_tone.sanitized(),
             custom_categories: self.custom_categories.clone(),
+            widget_font: sanitize_font_family(&self.widget_font),
         }
     }
 }
@@ -2206,6 +2266,14 @@ impl WindowRuntime<'_, '_> {
             | HitId::UndoCategoryDelete => {
                 live_changed = self.handle_category_click(hwnd, hit);
             }
+            HitId::GlobalFont(_)
+            | HitId::ImportFontFile
+            | HitId::RemoveImportedFont(_)
+            | HitId::OpenRecommendedFont(_)
+            | HitId::WidgetFontMode(..)
+            | HitId::WidgetFont(..) => {
+                live_changed = self.handle_font_click(hwnd, hit);
+            }
             HitId::TitleDrag => {}
         }
         if live_changed {
@@ -2404,6 +2472,189 @@ impl WindowRuntime<'_, '_> {
         }
         self.ui.status_banner = Some(format!("已復原類別「{}」", undo.category.name));
         self.ui.rebuild_sidebar();
+        true
+    }
+
+    /// 處理全域／單一小工具字型切換、免安裝匯入／刪除字型檔與開源字型官方連結。
+    fn handle_font_click(&mut self, hwnd: HWND, hit: HitId) -> bool {
+        match hit {
+            HitId::GlobalFont(family) => {
+                let clean = sanitize_font_family(&family);
+                if self.ui.widget_font == clean {
+                    return false;
+                }
+                self.ui.widget_font.clone_from(&clean);
+                self.ui.status_banner = Some(if clean.is_empty() {
+                    "已還原系統預設字型".to_string()
+                } else {
+                    format!("已套用全域字型「{clean}」")
+                });
+                true
+            }
+            HitId::ImportFontFile => self.handle_import_font_click(hwnd),
+            HitId::RemoveImportedFont(file_name) => self.handle_remove_font_click(hwnd, &file_name),
+            HitId::OpenRecommendedFont(idx) => {
+                if let Some(rec) = RECOMMENDED_OPEN_SOURCE_FONTS.get(idx) {
+                    let _ = (self.callbacks.on_event)(ManagerHostEvent::OpenExternalUrl(
+                        rec.download_url,
+                    ));
+                    self.ui.status_banner = Some(format!(
+                        "已在瀏覽器開啟「{}」下載頁，取得 .ttf / .otf 後點「+ 匯入字型檔…」",
+                        rec.display_name
+                    ));
+                }
+                false
+            }
+            HitId::WidgetFontMode(w_idx, mode) => {
+                let Some(entry) = self.ui.widgets.get_mut(w_idx) else {
+                    return false;
+                };
+                if mode == 0 {
+                    if entry.font_override.is_none() {
+                        return false;
+                    }
+                    entry.font_override = None;
+                    self.ui.animating = true;
+                    true
+                } else {
+                    if entry.font_override.is_some() {
+                        return false;
+                    }
+                    entry.font_override = Some(self.ui.widget_font.clone());
+                    self.ui.animating = true;
+                    true
+                }
+            }
+            HitId::WidgetFont(w_idx, family) => {
+                let Some(entry) = self.ui.widgets.get_mut(w_idx) else {
+                    return false;
+                };
+                let clean = sanitize_font_family(&family);
+                if entry.font_override.as_deref() == Some(clean.as_str()) {
+                    return false;
+                }
+                let widget_name = entry.manifest.widget.name.clone();
+                entry.font_override = Some(clean.clone());
+                self.ui.status_banner = Some(if clean.is_empty() {
+                    format!("「{widget_name}」已改為系統預設字型")
+                } else {
+                    format!("已將「{widget_name}」字型設為「{clean}」")
+                });
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_import_font_click(&mut self, hwnd: HWND) -> bool {
+        let mut outcome: Option<Result<ImportedFontEntry, String>> = None;
+        let _ = (self.callbacks.on_event)(ManagerHostEvent::ImportFont {
+            owner_hwnd: hwnd.0 as isize,
+            outcome: &mut outcome,
+        });
+        // SAFETY: 原生檔案選擇對話框關閉後取回管理中心前景焦點。
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+        }
+        match outcome {
+            Some(Ok(entry)) => {
+                if !self
+                    .ui
+                    .imported_fonts
+                    .iter()
+                    .any(|e| e.sha256 == entry.sha256)
+                {
+                    self.ui.imported_fonts.push(entry.clone());
+                    self.ui.imported_fonts.sort_by(|a, b| {
+                        a.family_name
+                            .to_ascii_lowercase()
+                            .cmp(&b.family_name.to_ascii_lowercase())
+                    });
+                }
+                self.ui.specimen_fonts = None;
+                self.ui.widget_font.clone_from(&entry.family_name);
+                self.ui.status_banner = Some(format!("已匯入並套用字型「{}」", entry.family_name));
+                true
+            }
+            Some(Err(msg)) => {
+                self.ui.status_banner = Some(msg);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn handle_remove_font_click(&mut self, hwnd: HWND, file_name: &str) -> bool {
+        let removed_family = self
+            .ui
+            .imported_fonts
+            .iter()
+            .find(|e| e.file_name == file_name)
+            .map(|e| e.family_name.clone());
+        // 仍有小工具使用此字型時先確認（標準 Win32 確認視窗，以管理中心為擁有者，用完即關）
+        if let Some(fam) = removed_family.as_deref() {
+            let uses = font_ui::font_usage_count(&self.ui, fam);
+            let same_family_files = self
+                .ui
+                .imported_fonts
+                .iter()
+                .filter(|e| e.family_name.eq_ignore_ascii_case(fam))
+                .count();
+            if uses > 0 && same_family_files <= 1 {
+                let text = windows::core::HSTRING::from(format!(
+                    "有 {uses} 個小工具正在使用「{fam}」。\n移除後這些小工具會改用系統預設字型。"
+                ));
+                let title = windows::core::HSTRING::from(format!("要移除「{fam}」嗎？"));
+                // SAFETY: `hwnd` 為管理中心視窗；字串為 NUL 結尾 `HSTRING`，存活至呼叫返回。
+                let answer = unsafe {
+                    MessageBoxW(
+                        Some(hwnd),
+                        &text,
+                        &title,
+                        MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
+                    )
+                };
+                // SAFETY: 確認視窗關閉後取回管理中心前景焦點。
+                unsafe {
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                if answer != IDOK {
+                    return false;
+                }
+            }
+        }
+        let mut removed = false;
+        let _ = (self.callbacks.on_event)(ManagerHostEvent::RemoveFont {
+            file_name,
+            removed: &mut removed,
+        });
+        if !removed {
+            return false;
+        }
+        self.ui.imported_fonts.retain(|e| e.file_name != file_name);
+        self.ui.specimen_fonts = None;
+        if let Some(fam) = removed_family {
+            let still_exists = self
+                .ui
+                .imported_fonts
+                .iter()
+                .any(|e| e.family_name.eq_ignore_ascii_case(&fam));
+            if !still_exists {
+                if self.ui.widget_font.eq_ignore_ascii_case(&fam) {
+                    self.ui.widget_font.clear();
+                }
+                for w in &mut self.ui.widgets {
+                    if w.font_override
+                        .as_deref()
+                        .is_some_and(|f| f.eq_ignore_ascii_case(&fam))
+                    {
+                        // 強制系統預設（空字串覆寫），不改成跟隨全域：全域可能是另一個自訂字型
+                        w.font_override = Some(String::new());
+                    }
+                }
+            }
+            self.ui.status_banner = Some(format!("已移除字型「{fam}」"));
+        }
         true
     }
 
@@ -3143,14 +3394,6 @@ fn friendly_health_summary(raw: &str) -> String {
         Some(mem) if !mem.is_empty() => format!("運作正常 · 使用記憶體 {mem}"),
         _ => "運作正常".to_string(),
     }
-}
-
-/// 判斷設定鍵是否屬於敏感內容（密鑰、權杖、私人訂閱網址），設定頁以遮罩顯示。
-fn is_sensitive_config_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    ["secret", "token", "password", "api_key", "ics_url"]
-        .iter()
-        .any(|needle| key.contains(needle))
 }
 
 /// 視窗外形完全由自己繪製的 16 DIP 圓角矩形決定，圓角外的像素保持透明。
@@ -4789,6 +5032,65 @@ impl PageCtx<'_> {
         Ok(zones)
     }
 
+    /// [`Self::choice_row_captioned`] 的列高（有說明文字且分段控制項放得下同一列時較高）。
+    fn choice_row_height_captioned(&self, title: &str, caption: &str, labels: &[&str]) -> f32 {
+        let layout = self.choice_layout(title, labels, 0.0);
+        if layout.inline && !caption.is_empty() {
+            ROW_H_CAPTION
+        } else {
+            layout.height
+        }
+    }
+
+    /// 標題下方帶一行說明文字的選項列（例如「目前使用：Consolas」）；回傳各段的點擊範圍。
+    ///
+    /// 分段控制項放不下同一列時退回 [`Self::choice_row`]（不顯示說明）。
+    unsafe fn choice_row_captioned(
+        &self,
+        y: f32,
+        title: &str,
+        caption: &str,
+        labels: &[&str],
+        anim: f32,
+    ) -> Result<Vec<D2D_RECT_F>, RenderError> {
+        let layout = self.choice_layout(title, labels, 0.0);
+        if caption.is_empty() || !layout.inline {
+            // SAFETY: 呼叫端保證位於有效繪製階段。
+            return unsafe { self.choice_row(y, title, labels, anim, 0.0) };
+        }
+        let right = self.x1 - CARD_PAD;
+        let seg = D2D_RECT_F {
+            left: right - layout.seg_width,
+            top: y + (ROW_H_CAPTION - CONTROL_H) * 0.5,
+            right,
+            bottom: y + (ROW_H_CAPTION - CONTROL_H) * 0.5 + CONTROL_H,
+        };
+        // SAFETY: 呼叫端保證位於有效繪製階段。
+        unsafe {
+            self.row_label(
+                y,
+                ROW_H_CAPTION,
+                seg.left - 12.0,
+                title,
+                caption,
+                self.colors.text_secondary,
+            )?;
+            draw_segmented_control(self.ctx, self.dwrite(), seg, labels, anim, self.colors)?;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let seg_w = (seg.right - seg.left) / (labels.len().max(1) as f32);
+        #[allow(clippy::cast_precision_loss)]
+        let zones = (0..labels.len())
+            .map(|i| D2D_RECT_F {
+                left: seg.left + (i as f32) * seg_w,
+                top: seg.top - 4.0,
+                right: seg.left + ((i + 1) as f32) * seg_w,
+                bottom: seg.bottom + 4.0,
+            })
+            .collect();
+        Ok(zones)
+    }
+
     /// 依標籤決定寬度的按鈕，右緣對齊 `right`、垂直置中於列內；回傳按鈕範圍。
     unsafe fn button_right(
         &self,
@@ -4873,6 +5175,7 @@ unsafe fn paint_tab_appearance(
         let mut y = page.header(SYS_NAV_LABELS[MANAGER_TAB_APPEARANCE], ui)?;
         y = paint_theme_row(page, ui, y)? + GROUP_GAP;
         y = tone_ui::paint_global_tone_group(page, ui, y)? + GROUP_GAP;
+        y = font_ui::paint_global_font_group(page, ui, y)? + GROUP_GAP;
 
         y = page.group_header("螢幕", y)?;
         let screens = screen_rows(&ui.topology_summary);
@@ -5762,6 +6065,9 @@ unsafe fn paint_tab_widget_detail(
 
         // 卡片 A2：單一小工具色調覆寫（跟隨全域或自訂色盤／滑桿）
         y = tone_ui::paint_widget_tone_group(page, ui, w_idx, y)? + GROUP_GAP;
+
+        // 卡片 A3：單一小工具字型覆寫（跟隨全域或自訂字族）
+        y = font_ui::paint_widget_font_group(page, ui, w_idx, y)? + GROUP_GAP;
 
         // 卡片 B：小工具自己的選項（依 `[[config]]` 生成對應控制項）
         if !manifest.config.is_empty() {
@@ -8121,6 +8427,7 @@ mod tests {
             content_tag: String::new(),
             tone_override: None,
             category_id: "other".to_string(),
+            font_override: None,
         };
         assert!((installed_row_height(&entry) - ROW_H).abs() < f32::EPSILON);
         entry.load_failed = true;
@@ -8330,6 +8637,7 @@ default = "true"
                 content_tag: String::new(),
                 tone_override: None,
                 category_id: "time".to_string(),
+                font_override: None,
             }],
             removed_bundled_count: 2,
             autostart: AutostartView {
@@ -8339,6 +8647,9 @@ default = "true"
             },
             widget_tone: WidgetToneConfig::default(),
             custom_categories: Vec::new(),
+            widget_font: String::new(),
+            imported_fonts: Vec::new(),
+            fonts_dir: None,
         };
         let out = std::env::temp_dir().join("deskkit_dynamic_manager_test.png");
         // 小工具庫、外觀（含「登入時自動啟動」開關）、套件與診斷（含匯出診斷包）、小工具設定頁
@@ -8404,6 +8715,7 @@ default = "true"
                 content_tag: String::new(),
                 tone_override: None,
                 category_id: "other".to_string(),
+                font_override: None,
             }
         };
         let widgets = vec![entry("com.example.a", false), entry("com.example.b", false)];
@@ -8429,6 +8741,9 @@ default = "true"
             autostart: AutostartView::default(),
             widget_tone: WidgetToneConfig::default(),
             custom_categories: Vec::new(),
+            widget_font: String::new(),
+            imported_fonts: Vec::new(),
+            fonts_dir: None,
         };
         assert_eq!(initial_tab_for(&input), MANAGER_FIRST_WIDGET_TAB + 1);
         let mut missing = input.clone();

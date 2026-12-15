@@ -517,6 +517,44 @@ unsafe extern "system" fn note_dialog_wnd_proc(
     }
 }
 
+/// 彈出 Windows 11 原生檔案選擇器，供使用者挑選 `.ttf`/`.otf`/`.ttc` 字型檔免安裝匯入至 DeskKit。
+///
+/// `owner_hwnd` 為管理中心視窗：對話框以它為擁有者顯示，期間停用擁有者，
+/// 避免對話框的訊息迴圈讓管理中心在處理點擊的途中再次進入視窗程序。
+#[must_use]
+pub fn pick_font_file_dialog(owner_hwnd: isize) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+    };
+
+    let title_w = HSTRING::from("匯入字型");
+    let owner = (owner_hwnd != 0).then_some(HWND(owner_hwnd as *mut c_void));
+    let _com = crate::desktop_icons::ComScopeGuard::enter_sta()?;
+    let specs = [COMDLG_FILTERSPEC {
+        pszName: w!("TrueType / OpenType 字型檔 (*.ttf;*.otf;*.ttc)"),
+        pszSpec: w!("*.ttf;*.otf;*.ttc"),
+    }];
+    // SAFETY: 標準 COM `IFileOpenDialog` 檔案選擇對話框（COM 由 `_com` 初始化並於結束時成對釋放），
+    // `specs` 與 `title_w` 存活至函式結束，取得之 `PWSTR` 以 `CoTaskMemFree` 釋放；
+    // `owner` 為呼叫端傳入的有效視窗代碼或 `None`。
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        if let Ok(opts) = dialog.GetOptions() {
+            let _ = dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+        }
+        let _ = dialog.SetFileTypes(&specs);
+        let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+        dialog.Show(owner).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0.cast()));
+        path_str.map(std::path::PathBuf::from)
+    }
+}
+
 /// 彈出 Windows 11 原生資料夾選擇器，供使用者挑選獨立小工具套件目錄進行安裝或升級。
 #[must_use]
 pub fn pick_package_folder_dialog() -> Option<std::path::PathBuf> {
@@ -526,18 +564,16 @@ pub fn pick_package_folder_dialog() -> Option<std::path::PathBuf> {
 /// 彈出 Windows 11 原生資料夾選擇器（標題由呼叫端指定）；取消時回傳 `None`。
 #[must_use]
 pub fn pick_folder_dialog(title: &str) -> Option<std::path::PathBuf> {
-    use windows::Win32::System::Com::{
-        CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    };
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
     use windows::Win32::UI::Shell::{
         FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
     };
 
     let title_w = HSTRING::from(title);
-    // SAFETY: 標準 COM `IFileOpenDialog` 資料夾選擇對話框流程，取得之 `PWSTR` 以 `CoTaskMemFree` 釋放；
-    // `title_w` 存活至函式結束。
+    let _com = crate::desktop_icons::ComScopeGuard::enter_sta()?;
+    // SAFETY: 標準 COM `IFileOpenDialog` 資料夾選擇對話框流程（COM 由 `_com` 成對初始化／釋放），
+    // 取得之 `PWSTR` 以 `CoTaskMemFree` 釋放；`title_w` 存活至函式結束。
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
         if let Ok(opts) = dialog.GetOptions() {
             let _ = dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);

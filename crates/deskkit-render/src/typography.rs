@@ -8,14 +8,21 @@
 
 #![allow(unsafe_code)]
 
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::PathBuf;
+
+use deskkit_common::{MAX_FONT_FILE_BYTES, parse_font_names, sanitize_font_family};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, DWRITE_FONT_AXIS_TAG_WEIGHT, DWRITE_FONT_AXIS_VALUE,
-    DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC, DWRITE_FONT_FEATURE,
-    DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_TEXT_RANGE, DWRITE_UNICODE_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP,
-    IDWriteFactory, IDWriteFactory2, IDWriteFactory6, IDWriteFontCollection2, IDWriteFontFallback,
-    IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout, IDWriteTextLayout1,
-    IDWriteTypography,
+    DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG,
+    DWRITE_FONT_FEATURE_TAG_LINING_FIGURES, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_TEXT_RANGE,
+    DWRITE_UNICODE_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteFactory, IDWriteFactory2,
+    IDWriteFactory5, IDWriteFactory6, IDWriteFontCollection, IDWriteFontCollection1,
+    IDWriteFontCollection2, IDWriteFontFallback, IDWriteFontFileLoader,
+    IDWriteInMemoryFontFileLoader, IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout,
+    IDWriteTextLayout1, IDWriteTypography,
 };
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
@@ -80,14 +87,46 @@ struct VariableFace {
     max_optical_pt: f32,
 }
 
-/// 共用字體系統：拉丁 Display / Text 光學尺寸字族、CJK 後備鏈與等寬數字 Typography。
+/// 共用字體系統：拉丁 Display / Text 光學尺寸字族、CJK 後備鏈、等寬數字 Typography，
+/// 以及 `FP-29b` 執行期記憶體內免安裝自訂字型集合（`IDWriteFactory5::CreateInMemoryFontFileLoader`）。
 pub struct FontSystem {
+    dwrite: IDWriteFactory,
     display_family: HSTRING,
     text_family: HSTRING,
     /// 可變字型通道（`wght` + `opsz` 軸）：存在時可取得真正的 Medium (500) 字重與連續光學尺寸
     variable: Option<VariableFace>,
     fallback: Option<IDWriteFontFallback>,
     tabular: Option<IDWriteTypography>,
+    /// 自訂字型用：等高數字（`lnum`）
+    lining: Option<IDWriteTypography>,
+    /// 自訂字型用：等高＋等寬數字（`lnum` + `tnum`）
+    lining_tabular: Option<IDWriteTypography>,
+    /// 系統字型集合（自訂字型排版中把分隔符號換回系統字型時使用）
+    system_collection: Option<IDWriteFontCollection>,
+    /// 執行期記憶體內載入的使用者自訂字型載入器（銷毀時自動自 `dwrite` 反註冊）
+    custom_loader: Option<IDWriteInMemoryFontFileLoader>,
+    /// 由已匯入字型建置的記憶體內 DirectWrite 字型集合（免管理員權限、免系統安裝）
+    custom_collection: Option<IDWriteFontCollection1>,
+    /// 排版字族（小寫，`nameID = 16`）→ 自訂集合實際比對用的 WWS 字族名稱（`nameID = 21`／`1`）。
+    ///
+    /// 只匯入單一非 RIBBI 字重（例如 `Inter-SemiBold.otf`）時，DirectWrite 的 WWS 集合只認得
+    /// `Inter SemiBold`，介面儲存的卻是 `Inter`；查找時經此表轉換才不會悄悄退回系統字型。
+    custom_aliases: HashMap<String, HSTRING>,
+}
+
+impl Drop for FontSystem {
+    fn drop(&mut self) {
+        self.custom_collection = None;
+        if let Some(loader) = self.custom_loader.take() {
+            if let Ok(base_loader) = loader.cast::<IDWriteFontFileLoader>() {
+                // SAFETY: `self.dwrite` 有效且 `base_loader` 先前已註冊於同一工廠；
+                // `custom_collection` 已先釋放，不再持有字型檔參考。
+                unsafe {
+                    let _ = self.dwrite.UnregisterFontFileLoader(&base_loader);
+                }
+            }
+        }
+    }
 }
 
 impl FontSystem {
@@ -134,16 +173,170 @@ impl FontSystem {
             });
             (fallback, tabular)
         };
+        let make_typography = |tags: &[DWRITE_FONT_FEATURE_TAG]| {
+            // SAFETY: `dwrite` 為有效共享工廠。
+            unsafe { dwrite.CreateTypography() }.ok().inspect(|t| {
+                for &tag in tags {
+                    // SAFETY: `t` 為剛建立的有效排印物件。
+                    let _ = unsafe {
+                        t.AddFontFeature(DWRITE_FONT_FEATURE {
+                            nameTag: tag,
+                            parameter: 1,
+                        })
+                    };
+                }
+            })
+        };
+        let lining = make_typography(&[DWRITE_FONT_FEATURE_TAG_LINING_FIGURES]);
+        let lining_tabular = make_typography(&[
+            DWRITE_FONT_FEATURE_TAG_LINING_FIGURES,
+            DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+        ]);
+        let mut system_collection: Option<IDWriteFontCollection> = None;
+        // SAFETY: 唯讀取得系統字型集合，輸出指標為本地變數。
+        let _ = unsafe { dwrite.GetSystemFontCollection(&raw mut system_collection, false) };
 
         // SAFETY: 唯讀查詢排印字族模型之系統字型集合。
         let variable = unsafe { detect_variable_face(dwrite) };
 
         Self {
+            dwrite: dwrite.clone(),
             display_family,
             text_family,
             variable,
             fallback,
             tabular,
+            lining,
+            lining_tabular,
+            system_collection,
+            custom_loader: None,
+            custom_collection: None,
+            custom_aliases: HashMap::new(),
+        }
+    }
+
+    /// 重新載入使用者免安裝字型庫中的 `.ttf`/`.otf`/`.ttc` 檔案至 DirectWrite 記憶體內字型集合。
+    ///
+    /// 每個檔案均先經 32 MiB 有上限讀取與 OpenType 魔數驗證；損毀檔自動略過，不影響其餘字型或系統預設字體。
+    pub fn reload_custom_fonts(&mut self, font_files: &[PathBuf]) {
+        self.custom_collection = None;
+        self.custom_aliases.clear();
+        if let Some(prev) = self.custom_loader.take() {
+            if let Ok(base_loader) = prev.cast::<IDWriteFontFileLoader>() {
+                // SAFETY: 反註冊先前由此 `FontSystem` 註冊於同一工廠的載入器。
+                unsafe {
+                    let _ = self.dwrite.UnregisterFontFileLoader(&base_loader);
+                }
+            }
+        }
+        if font_files.is_empty() {
+            return;
+        }
+        // SAFETY: `IDWriteFactory5` 由有效 `self.dwrite` 轉換；`CreateInMemoryFontFileReference`
+        // 傳入 `ownerObject = None` 時由 DirectWrite 自行複製位元組緩衝區，不依賴呼叫端切片存活。
+        unsafe {
+            let Ok(factory5) = self.dwrite.cast::<IDWriteFactory5>() else {
+                return;
+            };
+            let Ok(loader) = factory5.CreateInMemoryFontFileLoader() else {
+                return;
+            };
+            let Ok(base_loader) = loader.cast::<IDWriteFontFileLoader>() else {
+                return;
+            };
+            if self.dwrite.RegisterFontFileLoader(&base_loader).is_err() {
+                return;
+            }
+            let Ok(builder) = factory5.CreateFontSetBuilder() else {
+                let _ = self.dwrite.UnregisterFontFileLoader(&base_loader);
+                return;
+            };
+            let mut added = 0usize;
+            for path in font_files {
+                let Ok(bytes) = read_bounded_font_file(path) else {
+                    continue;
+                };
+                let Ok(names) = parse_font_names(&bytes) else {
+                    continue;
+                };
+                let Ok(len) = u32::try_from(bytes.len()) else {
+                    continue;
+                };
+                if let Ok(font_file) = loader.CreateInMemoryFontFileReference(
+                    &self.dwrite,
+                    bytes.as_ptr().cast(),
+                    len,
+                    None,
+                ) {
+                    if builder.AddFontFile(&font_file).is_ok() {
+                        added += 1;
+                        let key = names.family.to_lowercase();
+                        // 同一字族有多個檔案時，優先採用 WWS 名稱與排版名稱相同的那一個（通常是 Regular）
+                        let exact = names.wws_family.eq_ignore_ascii_case(&names.family);
+                        if exact || !self.custom_aliases.contains_key(&key) {
+                            self.custom_aliases
+                                .insert(key, HSTRING::from(names.wws_family.as_str()));
+                        }
+                    }
+                }
+            }
+            if added == 0 {
+                let _ = self.dwrite.UnregisterFontFileLoader(&base_loader);
+                return;
+            }
+            if let Ok(font_set) = builder.CreateFontSet() {
+                if let Ok(collection) = factory5.CreateFontCollectionFromFontSet(&font_set) {
+                    self.custom_loader = Some(loader);
+                    self.custom_collection = Some(collection);
+                    return;
+                }
+            }
+            let _ = self.dwrite.UnregisterFontFileLoader(&base_loader);
+            self.custom_aliases.clear();
+        }
+    }
+
+    /// 在自訂集合中找出字族實際的比對名稱（直接命中或經排版字族別名轉換）。
+    fn resolve_custom_family(&self, family: &str) -> Option<HSTRING> {
+        let direct = HSTRING::from(family);
+        if self.find_in_custom_collection(&direct) {
+            return Some(direct);
+        }
+        self.custom_aliases
+            .get(&family.to_lowercase())
+            .filter(|wws| self.find_in_custom_collection(wws))
+            .cloned()
+    }
+
+    /// 判斷指定字族是否已載入於記憶體內自訂字型集合（不含系統字型）。
+    #[must_use]
+    pub fn has_custom_family(&self, family: &str) -> bool {
+        let clean = sanitize_font_family(family);
+        !clean.is_empty() && self.resolve_custom_family(&clean).is_some()
+    }
+
+    /// 判斷指定字族是否已載入於記憶體內自訂字型集合或 Windows 系統字型集合。
+    #[must_use]
+    pub fn has_family(&self, family: &str) -> bool {
+        let clean = sanitize_font_family(family);
+        if clean.is_empty() {
+            return false;
+        }
+        self.resolve_custom_family(&clean).is_some()
+            || find_in_system_collection(&self.dwrite, &HSTRING::from(clean))
+    }
+
+    fn find_in_custom_collection(&self, family: &HSTRING) -> bool {
+        let Some(col) = self.custom_collection.as_ref() else {
+            return false;
+        };
+        let mut idx = 0u32;
+        let mut exists = windows::core::BOOL(0);
+        // SAFETY: `col` 為有效字型集合，`family` 為 NUL 結尾 UTF-16 字串。
+        unsafe {
+            col.FindFamilyName(family, &raw mut idx, &raw mut exists)
+                .is_ok()
+                && exists.as_bool()
         }
     }
 
@@ -154,6 +347,56 @@ impl FontSystem {
             &self.display_family
         } else {
             &self.text_family
+        }
+    }
+
+    /// 建立已套用指定自訂字族（優先自訂記憶體集合、其次系統集合，找不到時安全退回預設）與 CJK 後備鏈的 `IDWriteTextFormat`。
+    ///
+    /// # Errors
+    /// DirectWrite 建立格式失敗時回傳底層 `windows::core::Error`。
+    pub fn create_format_for_family(
+        &self,
+        dwrite: &IDWriteFactory,
+        family: Option<&str>,
+        size: f32,
+        weight: u16,
+    ) -> windows::core::Result<IDWriteTextFormat> {
+        let Some(clean) = family
+            .map(sanitize_font_family)
+            .filter(|name| !name.is_empty())
+        else {
+            return self.create_format(dwrite, size, weight);
+        };
+        let (wide, custom_col) = if let Some(resolved) = self.resolve_custom_family(&clean) {
+            let col = self
+                .custom_collection
+                .as_ref()
+                .and_then(|c| c.cast::<IDWriteFontCollection>().ok());
+            (resolved, col)
+        } else if find_in_system_collection(dwrite, &HSTRING::from(clean.as_str())) {
+            (HSTRING::from(clean), None)
+        } else {
+            return self.create_format(dwrite, size, weight);
+        };
+
+        // SAFETY: `dwrite` 有效；`wide` 與選配 `custom_col` 生命週期涵蓋 `CreateTextFormat` 呼叫。
+        unsafe {
+            let format = dwrite.CreateTextFormat(
+                &wide,
+                custom_col.as_ref(),
+                DWRITE_FONT_WEIGHT(i32::from(weight)),
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("zh-TW"),
+            )?;
+            let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            if let Some(fb) = self.fallback.as_ref() {
+                if let Ok(format1) = format.cast::<IDWriteTextFormat1>() {
+                    let _ = format1.SetFontFallback(fb);
+                }
+            }
+            Ok(format)
         }
     }
 
@@ -243,6 +486,56 @@ impl FontSystem {
         }
     }
 
+    /// 自訂字型的排版修正（只在套用使用者字型時呼叫，系統預設字型不受影響）：
+    ///
+    /// 1. **等高數字**（`lnum`，必要時加 `tnum`）：Georgia 等舊式數字字型的「06」不會掉到基線下、
+    ///    看成「o6」，數據卡的數字維持整齊；
+    /// 2. **分隔符號用系統字型**：空白、「·」與時間的「:」改以系統內文字型繪製，等寬字型的寬空白
+    ///    不會把「12/15 週二 · 冬月初七」撐成三格寬的空洞，「23:34」的冒號也不會左右各空一格。
+    pub fn refine_custom_layout(
+        &self,
+        layout: &IDWriteTextLayout,
+        wide: &[u16],
+        size: f32,
+        tabular_nums: bool,
+    ) {
+        let full = DWRITE_TEXT_RANGE {
+            startPosition: 0,
+            length: u32::try_from(wide.len()).unwrap_or(0),
+        };
+        let typography = if tabular_nums {
+            self.lining_tabular.as_ref()
+        } else {
+            self.lining.as_ref()
+        };
+        // SAFETY: `layout` 為有效排版物件，所有範圍皆在文字長度內；字族字串於呼叫期間有效。
+        unsafe {
+            if let Some(typo) = typography {
+                let _ = layout.SetTypography(typo, full);
+            }
+            let family = self.family_for_size(size);
+            let mut start: Option<usize> = None;
+            for idx in 0..=wide.len() {
+                let is_sep = wide.get(idx).is_some_and(|u| {
+                    matches!(*u, 0x0020 | 0x003A | 0x00A0 | 0x00B7 | 0x2009 | 0x2022)
+                });
+                match (is_sep, start) {
+                    (true, None) => start = Some(idx),
+                    (false, Some(s)) => {
+                        let range = DWRITE_TEXT_RANGE {
+                            startPosition: u32::try_from(s).unwrap_or(0),
+                            length: u32::try_from(idx - s).unwrap_or(0),
+                        };
+                        let _ = layout.SetFontCollection(self.system_collection.as_ref(), range);
+                        let _ = layout.SetFontFamilyName(family, range);
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     /// 把 CJK 字元區段的粗字重降一級（600 → 500），讓中文與同列拉丁字的視覺黑度一致。
     ///
     /// 漢字筆畫密度高，相同字重數值下看起來比拉丁字母黑一級；Apple 的中文排版同樣以
@@ -303,6 +596,43 @@ pub fn tracking_for_size(size: f32) -> f32 {
 #[must_use]
 pub const fn soften_weight(weight: u16) -> u16 {
     if weight >= 680 { 600 } else { weight }
+}
+
+/// 有上限讀取字型檔位元組（`Read::take(MAX_FONT_FILE_BYTES + 1)`）。
+fn read_bounded_font_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(MAX_FONT_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_FONT_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "font file exceeds 32 MiB limit",
+        ));
+    }
+    Ok(buf)
+}
+
+/// 查詢指定字族名稱是否存在於 Windows 系統字型集合。
+fn find_in_system_collection(dwrite: &IDWriteFactory, family: &HSTRING) -> bool {
+    // SAFETY: 唯讀查詢 DirectWrite 系統字型集合。
+    unsafe {
+        let mut collection = None;
+        if dwrite
+            .GetSystemFontCollection(&raw mut collection, false)
+            .is_ok()
+        {
+            if let Some(col) = collection {
+                let mut idx = 0u32;
+                let mut exists = windows::core::BOOL(0);
+                return col
+                    .FindFamilyName(family, &raw mut idx, &raw mut exists)
+                    .is_ok()
+                    && exists.as_bool();
+            }
+        }
+    }
+    false
 }
 
 /// 自系統字型集合依序挑選第一個已安裝之字族；皆未安裝時回傳 `fallback`。

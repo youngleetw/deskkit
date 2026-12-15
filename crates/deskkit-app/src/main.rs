@@ -39,10 +39,13 @@ use deskkit_common::package::install_or_upgrade_package;
 use deskkit_common::package::{
     ExpectedSourceDigests, InstalledWidgetPackage, PackageRegistry, PackageSource,
     WidgetPackageSource, check_installable, default_user_packages_dir, default_widget_configs_dir,
-    load_package_source_dir, load_widget_config, save_user_edited_widget_config,
-    save_widget_config, serialize_config_kv, stage_package_removal,
+    load_package_source_dir, serialize_config_kv, stage_package_removal,
 };
 use deskkit_common::trust::{TrustedArtifacts, default_local_trust_path, sha256_hex};
+use deskkit_common::widget_config::{
+    LoadedWidgetConfig, load_widget_config_state_with_cipher, load_widget_config_with_cipher,
+    save_user_edited_widget_config_with_cipher, save_widget_config_with_cipher,
+};
 use deskkit_common::{
     CARD_SHADOW_OUTSET_DIP, ConfigFieldType, FlatUiNode, HOST_ACTION_SCHEME, MaskedTelemetryBatch,
     MediaSnapshot, RefreshMode, ThemeMode, WidgetManifest, WidgetSize, WidgetToneConfig,
@@ -54,17 +57,18 @@ use deskkit_desktop::{
     DropPreviewWindow, GridConfig, HealthStatus, InstanceClaim, MonitorDescriptor, MonitorId,
     PersistedLayout, ProcessHealthLimits, ProcessMetricsSnapshot, RectI32, RegistryValueLocation,
     SINGLE_INSTANCE_MUTEX_NAME, StartupApproval, SystemTrayHost, TrayCommand, WidgetMenuCommand,
-    WidgetPlacement, WidgetWindow, WidgetWindowConfig, Win32Hwnd, accessible_button_name,
-    attach_parent_console, build_accessible_summary, build_widget_menu_entries,
-    claim_single_instance, compute_topology_fingerprint, default_layout_path,
-    desktop_icon_fingerprint, enable_per_monitor_dpi_v2, enumerate_desktop_icon_rects,
-    enumerate_monitors, evaluate_process_health, find_monitor_for_rect, format_topology_summary,
-    install_crash_diagnostics_hook, is_desktop_foreground, is_monitor_covered_by_fullscreen,
-    is_standalone_console, is_system_high_contrast, is_system_light_theme, load_layout,
-    locate_desktop_shell, lock_workstation, monitor_id_for_window, notify_running_instance,
-    open_folder_in_explorer, open_safe_external_uri, open_task_manager,
-    open_windows_startup_settings, pick_folder_dialog, pick_package_folder_dialog,
-    primary_monitor_work_area, pump_pending_messages, query_autostart, query_desktop_icon_layout,
+    WidgetPlacement, WidgetWindow, WidgetWindowConfig, Win32Hwnd, WindowsDpapiCipher,
+    accessible_button_name, attach_parent_console, build_accessible_summary,
+    build_widget_menu_entries, claim_single_instance, compute_topology_fingerprint,
+    default_layout_path, desktop_icon_fingerprint, enable_per_monitor_dpi_v2,
+    enumerate_desktop_icon_rects, enumerate_monitors, evaluate_process_health,
+    find_monitor_for_rect, format_topology_summary, install_crash_diagnostics_hook,
+    is_desktop_foreground, is_monitor_covered_by_fullscreen, is_standalone_console,
+    is_system_high_contrast, is_system_light_theme, load_layout, locate_desktop_shell,
+    lock_workstation, monitor_id_for_window, notify_running_instance, open_folder_in_explorer,
+    open_safe_external_uri, open_task_manager, open_windows_startup_settings, pick_folder_dialog,
+    pick_font_file_dialog, pick_package_folder_dialog, primary_monitor_work_area,
+    pump_pending_messages, query_autostart, query_desktop_icon_layout,
     query_fullscreen_pause_state, query_startup_approval, query_windows_build_number,
     request_running_instance_quit, resolve_effective_theme, sample_process_health,
     save_layout_atomic, set_autostart, show_error_dialog, show_note_input_dialog,
@@ -204,6 +208,119 @@ struct ActiveWidget {
     tone: WidgetToneConfig,
     /// 上次實際繪製於 GPU 的色調（色調變更時直接重用 `last_nodes` 走純 GPU 重繪，零 WASM 開銷）
     last_painted_tone: Option<WidgetToneConfig>,
+    /// 該小工具目前實際生效的自訂字族名稱（`None` = 系統預設）
+    font_family: Option<String>,
+    /// 上次實際繪製於 GPU 的字族名稱（`None` = 尚未繪製、`Some("")` = 系統預設）
+    last_painted_font: Option<String>,
+}
+
+/// 敏感設定一律經 Windows DPAPI 加解密落盤（`FP-26`）。
+fn load_widget_config_state_dpapi(
+    configs_dir: &Path,
+    manifest: &WidgetManifest,
+) -> LoadedWidgetConfig {
+    let cipher = WindowsDpapiCipher;
+    load_widget_config_state_with_cipher(configs_dir, manifest, Some(&cipher))
+}
+
+fn load_widget_config_dpapi(
+    configs_dir: &Path,
+    manifest: &WidgetManifest,
+) -> BTreeMap<String, String> {
+    let cipher = WindowsDpapiCipher;
+    load_widget_config_with_cipher(configs_dir, manifest, Some(&cipher))
+}
+
+fn save_widget_config_dpapi(
+    configs_dir: &Path,
+    widget_id: &str,
+    values: &BTreeMap<String, String>,
+) -> Result<(), deskkit_common::package::PackageError> {
+    let cipher = WindowsDpapiCipher;
+    save_widget_config_with_cipher(configs_dir, widget_id, values, Some(&cipher))
+}
+
+fn save_user_edited_widget_config_dpapi(
+    configs_dir: &Path,
+    widget_id: &str,
+    defaults: &BTreeMap<String, String>,
+    values: &BTreeMap<String, String>,
+) -> Result<Vec<String>, deskkit_common::package::PackageError> {
+    let cipher = WindowsDpapiCipher;
+    save_user_edited_widget_config_with_cipher(
+        configs_dir,
+        widget_id,
+        defaults,
+        values,
+        Some(&cipher),
+    )
+}
+
+/// 取得使用者免安裝字型庫路徑（`%LOCALAPPDATA%\DeskKit\fonts`）。
+fn fonts_root_for(configs_dir: &Path) -> PathBuf {
+    configs_dir.parent().map_or_else(
+        || deskkit_common::fonts_dir(configs_dir),
+        deskkit_common::fonts_dir,
+    )
+}
+
+/// 列出目前使用者字型庫中所有已匯入字型檔的完整路徑（供 DirectWrite 記憶體內載入）。
+fn imported_font_paths(fonts_root: &Path) -> Vec<PathBuf> {
+    deskkit_common::list_imported_fonts(fonts_root)
+        .into_iter()
+        .map(|e| fonts_root.join(e.file_name))
+        .collect()
+}
+
+/// 常駐桌面卡片實際用到的已匯入字型檔：只有啟用中小工具實際生效的字族才載入，
+/// 匯入但未使用的字型不佔常駐程序記憶體（DirectWrite 記憶體內載入會複製整個檔案）。
+fn referenced_font_paths(fonts_root: &Path, persisted: &PersistedLayout) -> Vec<PathBuf> {
+    // 只看「顯示在桌面」的小工具實際生效的字型：停用小工具的覆寫與沒人跟隨的全域字型都不載入
+    let mut families: Vec<String> = persisted
+        .enabled_widgets
+        .iter()
+        .filter_map(|id| persisted.effective_font_for(id))
+        .map(str::to_lowercase)
+        .collect();
+    families.sort();
+    families.dedup();
+    if families.is_empty() {
+        return Vec::new();
+    }
+    deskkit_common::list_imported_fonts(fonts_root)
+        .into_iter()
+        .filter(|e| families.contains(&e.family_name.to_lowercase()))
+        .map(|e| fonts_root.join(e.file_name))
+        .collect()
+}
+
+/// 讓常駐繪圖資源只載入目前被引用的自訂字型；清單沒變時不做事（`loaded = None` 代表強制重載）。
+///
+/// 重載後每張卡片都重繪：字族名稱不變但字重檔案增減時，舊字形也必須換掉。
+fn sync_desktop_fonts(
+    fonts_root: &Path,
+    persisted: &PersistedLayout,
+    paint_resources: &mut PaintResourceCache,
+    loaded: &mut Option<Vec<PathBuf>>,
+    widgets: &mut [ActiveWidget],
+) {
+    let wanted = referenced_font_paths(fonts_root, persisted);
+    if loaded.as_ref() == Some(&wanted) {
+        return;
+    }
+    paint_resources.reload_custom_fonts(&wanted);
+    *loaded = Some(wanted);
+    for w in widgets {
+        w.last_painted_font = None;
+        w.dirty = true;
+    }
+}
+
+/// 以獨立的暫時字型系統確認字型檔能被 DirectWrite 載入並找到 `family`（用完即釋放，不留常駐記憶體）。
+fn font_file_loads_in_directwrite(gpu: &SharedGpuDevice, path: &Path, family: &str) -> bool {
+    let mut probe = deskkit_render::FontSystem::new(&gpu.dwrite_factory);
+    probe.reload_custom_fonts(&[path.to_path_buf()]);
+    probe.has_custom_family(family)
 }
 
 /// 卡片上點擊的動作若宣告了 `mirrors_setting`，回傳它對應的設定鍵。
@@ -1440,8 +1557,7 @@ fn load_package_sandbox(
     // 使用者安裝目錄內的套件不得使用官方保留的 `com.deskkit.` ID（探索時已排除，這裡再擋一次）
     pkg.check_source_allowed()
         .with_context(|| format!("無法載入獨立小工具套件 {}", pkg.id()))?;
-    let loaded =
-        deskkit_common::widget_config::load_widget_config_state(configs_dir, &pkg.manifest);
+    let loaded = load_widget_config_state_dpapi(configs_dir, &pkg.manifest);
     match loaded.outcome {
         deskkit_common::widget_config::ConfigLoadOutcome::RestoredFromBackup => tracing::warn!(
             widget_id = pkg.id(),
@@ -1555,6 +1671,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
 
     let layout_path = default_layout_path();
     let configs_dir = default_widget_configs_dir();
+    // 舊版明文機密（含已解除安裝套件與舊損毀另存檔）一次清掃為加密／遮蔽（`FP-26`）
+    deskkit_common::sweep_plaintext_secrets(&configs_dir, &WindowsDpapiCipher);
     let user_packages_dir = default_user_packages_dir();
     let mut persisted = load_layout(&layout_path);
     // 上次在「復原」期間結束（或異常終止）時尚未刪除的套件：現在完成刪除並清除其本機資料
@@ -1654,12 +1772,22 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     for w in &mut widgets {
         w.window.set_locked(locked);
         w.tone = persisted.effective_tone_for(w.id());
+        w.font_family = persisted.effective_font_for(w.id()).map(str::to_string);
     }
     sync_all_widget_exclusions(&mut widgets, &desktop_icons);
     let mut last_unplaced_retry = Instant::now();
 
     // 先完成首幀繪製與單次全域 Commit()，再啟動背景遙測執行緒
+    let fonts_root = fonts_root_for(&configs_dir);
     let mut paint_resources = PaintResourceCache::new(&gpu);
+    let mut desktop_fonts_loaded: Option<Vec<PathBuf>> = None;
+    sync_desktop_fonts(
+        &fonts_root,
+        &persisted,
+        &mut paint_resources,
+        &mut desktop_fonts_loaded,
+        &mut widgets,
+    );
     let now_ms = current_unix_ms();
     let mut dummy_w = Vec::new();
     let mut dummy_d = Vec::new();
@@ -2251,9 +2379,12 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     if thumb_host.is_none() {
                                         match new_wasm_host(opts, None) {
                                             Ok(host) => {
-                                                thumb_host = Some(thumbnails::ThumbnailHost::new(
-                                                    &gpu, host,
+                                                let mut th =
+                                                    thumbnails::ThumbnailHost::new(&gpu, host);
+                                                th.reload_custom_fonts(&imported_font_paths(
+                                                    &fonts_root,
                                                 ));
+                                                thumb_host = Some(th);
                                             }
                                             Err(err) => {
                                                 tracing::warn!(error = %err, "無法建立縮圖用的沙盒");
@@ -2278,6 +2409,81 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         private_at_open,
                                         private_now,
                                     );
+                                    false
+                                }
+                                ManagerHostEvent::ImportFont {
+                                    owner_hwnd,
+                                    outcome,
+                                } => {
+                                    if let Some(src) = pick_font_file_dialog(owner_hwnd) {
+                                        match deskkit_common::import_font_file(&src, &fonts_root) {
+                                            Ok(entry)
+                                                if font_file_loads_in_directwrite(
+                                                    &gpu,
+                                                    &fonts_root.join(&entry.file_name),
+                                                    &entry.family_name,
+                                                ) =>
+                                            {
+                                                if let Some(th) = thumb_host.as_mut() {
+                                                    th.reload_custom_fonts(&imported_font_paths(
+                                                        &fonts_root,
+                                                    ));
+                                                }
+                                                desktop_fonts_loaded = None;
+                                                sync_desktop_fonts(
+                                                    &fonts_root,
+                                                    &persisted,
+                                                    &mut paint_resources,
+                                                    &mut desktop_fonts_loaded,
+                                                    &mut widgets,
+                                                );
+                                                *outcome = Some(Ok(entry));
+                                            }
+                                            Ok(entry) => {
+                                                // 通過檔頭檢查但 DirectWrite 無法使用：移除，不讓介面誤報「已套用」
+                                                let _ = deskkit_common::remove_imported_font(
+                                                    &fonts_root,
+                                                    &entry.file_name,
+                                                );
+                                                *outcome = Some(Err(
+                                                    "Windows 無法讀取這個字型檔，它可能已損毀或不是完整的字型。"
+                                                        .to_string(),
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                *outcome = Some(Err(err.to_string()));
+                                            }
+                                        }
+                                    }
+                                    false
+                                }
+                                ManagerHostEvent::RemoveFont { file_name, removed } => {
+                                    if matches!(
+                                        deskkit_common::remove_imported_font(
+                                            &fonts_root,
+                                            file_name,
+                                        ),
+                                        Ok(true)
+                                    ) {
+                                        if let Some(th) = thumb_host.as_mut() {
+                                            th.reload_custom_fonts(&imported_font_paths(
+                                                &fonts_root,
+                                            ));
+                                        }
+                                        desktop_fonts_loaded = None;
+                                        sync_desktop_fonts(
+                                            &fonts_root,
+                                            &persisted,
+                                            &mut paint_resources,
+                                            &mut desktop_fonts_loaded,
+                                            &mut widgets,
+                                        );
+                                        *removed = true;
+                                    }
+                                    false
+                                }
+                                ManagerHostEvent::OpenExternalUrl(url) => {
+                                    let _ = open_safe_external_uri(url);
                                     false
                                 }
                                 ManagerHostEvent::TonePreview {
@@ -2385,6 +2591,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     persisted.locked = locked;
                                     persisted.sonoma_fade = sonoma_fade;
                                     persisted.widget_tone = res.widget_tone.sanitized();
+                                    persisted.widget_font =
+                                        deskkit_common::sanitize_font_family(&res.widget_font);
                                     persisted
                                         .custom_categories
                                         .clone_from(&res.custom_categories);
@@ -2393,6 +2601,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         if res.uninstall_widget_ids.contains(&wu.widget_id) {
                                             persisted.widget_tones.remove(&wu.widget_id);
                                             persisted.widget_categories.remove(&wu.widget_id);
+                                            persisted.widget_fonts.remove(&wu.widget_id);
                                             continue;
                                         }
                                         if wu.enabled {
@@ -2432,6 +2641,17 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                                 persisted.widget_tones.remove(&wu.widget_id);
                                             }
                                         }
+                                        match &wu.font_override {
+                                            Some(fam) => {
+                                                persisted.widget_fonts.insert(
+                                                    wu.widget_id.clone(),
+                                                    deskkit_common::sanitize_font_family(fam),
+                                                );
+                                            }
+                                            None => {
+                                                persisted.widget_fonts.remove(&wu.widget_id);
+                                            }
+                                        }
                                         // 僅對本次真正修改過設定欄位的套件寫檔，純色調／開關／尺寸更新零 TOML 磁碟讀寫
                                         if wu.config_dirty {
                                             let defaults = registry
@@ -2440,7 +2660,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                                 .unwrap_or_default();
                                             save_status::check_config(
                                                 &wu.widget_id,
-                                                save_user_edited_widget_config(
+                                                save_user_edited_widget_config_dpapi(
                                                     &configs_dir,
                                                     &wu.widget_id,
                                                     &defaults,
@@ -2454,6 +2674,15 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     deskkit_common::sanitize_categories(
                                         &mut persisted.custom_categories,
                                         &mut persisted.widget_categories,
+                                    );
+                                    persisted.sanitize_fonts();
+                                    // 全域／單一小工具字型改變時，常駐程序只載入被引用的字型檔
+                                    sync_desktop_fonts(
+                                        &fonts_root,
+                                        &persisted,
+                                        &mut paint_resources,
+                                        &mut desktop_fonts_loaded,
+                                        &mut widgets,
                                     );
 
                                     // C. 若啟用清單、卡片尺寸或套件版本改變，立即熱重載實例
@@ -2540,6 +2769,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     for w in &mut widgets {
                                         w.window.set_locked(locked);
                                         w.tone = persisted.effective_tone_for(w.id());
+                                        w.font_family = persisted
+                                            .effective_font_for(w.id())
+                                            .map(str::to_string);
                                         if hidden_all {
                                             w.window.hide();
                                         } else {
@@ -2872,6 +3104,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             if widgets.len() > first_new {
                 for w in &mut widgets[first_new..] {
                     w.tone = persisted.effective_tone_for(w.id());
+                    w.font_family = persisted.effective_font_for(w.id()).map(str::to_string);
                 }
                 worker = spawn_telemetry_worker_for_widgets(&widgets);
                 last_telemetry_ts = 0;
@@ -2932,6 +3165,15 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 Ok((new_gpu, new_paint, new_wallpaper)) => {
                     gpu = new_gpu;
                     paint_resources = new_paint;
+                    // 新的繪圖資源快取沒有任何自訂字型：重新載入，否則卡片會悄悄退回系統字型
+                    desktop_fonts_loaded = None;
+                    sync_desktop_fonts(
+                        &fonts_root,
+                        &persisted,
+                        &mut paint_resources,
+                        &mut desktop_fonts_loaded,
+                        &mut widgets,
+                    );
                     wallpaper = new_wallpaper;
                     gpu_lost = None;
                     gpu_retry.record_success();
@@ -3474,7 +3716,7 @@ fn build_manager_input(
                 .filter(|s| pkg.manifest.widget.sizes.contains(s))
                 .unwrap_or(pkg.manifest.widget.default_size);
             let config_values = active.map_or_else(
-                || load_widget_config(configs_dir, &pkg.manifest),
+                || load_widget_config_dpapi(configs_dir, &pkg.manifest),
                 |w| w.config_values.clone(),
             );
             let status_note = widget_notes.get(pkg.id()).cloned().or_else(|| {
@@ -3497,9 +3739,12 @@ fn build_manager_input(
                 category_id: persisted
                     .effective_category_for(pkg.id(), &pkg.manifest.widget.category)
                     .to_string(),
+                font_override: persisted.widget_fonts.get(pkg.id()).cloned(),
             }
         })
         .collect();
+    let fonts_dir = fonts_root_for(configs_dir);
+    let imported_fonts = deskkit_common::list_imported_fonts(&fonts_dir);
 
     ManagerCenterInput {
         // 管理中心顯示使用者手動選的主題與「跟隨系統」設定，實際套用的主題由它依系統狀態計算
@@ -3522,6 +3767,9 @@ fn build_manager_input(
         autostart: current_autostart_view(),
         widget_tone: persisted.widget_tone,
         custom_categories: persisted.custom_categories.clone(),
+        widget_font: persisted.widget_font.clone(),
+        imported_fonts,
+        fonts_dir: Some(fonts_dir),
     }
 }
 
@@ -3852,7 +4100,11 @@ fn execute_host_actions(
                             .insert("notes_raw".to_string(), payload.to_string());
                         save_status::check_config(
                             widget.id(),
-                            save_widget_config(configs_dir, widget.id(), &widget.config_values),
+                            save_widget_config_dpapi(
+                                configs_dir,
+                                widget.id(),
+                                &widget.config_values,
+                            ),
                         );
                         continue;
                     }
@@ -4317,6 +4569,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                 button_states: Vec::new(),
                 high_contrast: None,
                 tone: WidgetToneConfig::default(),
+                font_family: None,
             };
             let backdrop = if glass {
                 preview_wallpaper.as_ref()
@@ -4383,6 +4636,20 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                         .join("variants")
                         .join("com_deskkit_weather_hc_white.png"),
                 )?;
+            } else if pkg.id() == "com.deskkit.clock"
+                && !glass
+                && size == pkg.manifest.widget.default_size
+            {
+                // 額外輸出時鐘卡片套用自訂等寬字型（Consolas）的 150% DPI 視覺驗證快照（FP-29b）
+                let mut font_pkt = packet;
+                font_pkt.font_family = Some("Consolas".to_string());
+                let font_frame =
+                    offscreen.render_to_frame(&gpu, &font_pkt, preview_wallpaper.as_ref())?;
+                font_frame.save_png(
+                    &out_dir
+                        .join("variants")
+                        .join("com_deskkit_clock_custom_font.png"),
+                )?;
             }
             println!(
                 "[PREVIEW] 已輸出 {} v{} -> {} ({}x{} px @ 150% DPI)",
@@ -4437,6 +4704,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                         button_states: Vec::new(),
                         high_contrast: None,
                         tone: WidgetToneConfig::default(),
+                        font_family: None,
                     };
                     let frame =
                         offscreen.render_to_frame(&gpu, &packet, preview_wallpaper.as_ref())?;
@@ -4489,7 +4757,7 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
             source: pkg.source,
             enabled: idx % 3 == 0,
             selected_size: pkg.manifest.widget.default_size,
-            config_values: load_widget_config(configs_dir, &pkg.manifest),
+            config_values: load_widget_config_dpapi(configs_dir, &pkg.manifest),
             status_note: None,
             load_failed: false,
             card_changed_settings: Vec::new(),
@@ -4501,6 +4769,7 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
                 &[],
             )
             .to_string(),
+            font_override: None,
         })
         .collect();
     ManagerCenterInput {
@@ -4530,6 +4799,9 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
         },
         widget_tone: WidgetToneConfig::default(),
         custom_categories: Vec::new(),
+        widget_font: String::new(),
+        imported_fonts: Vec::new(),
+        fonts_dir: None,
     }
 }
 
@@ -4833,6 +5105,24 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
             MANAGER_TAB_APPEARANCE,
             "manager_tab_appearance_frost_liquid",
         );
+        let mut custom_font_base = base.clone();
+        custom_font_base.widget_font = "Consolas".to_string();
+        custom_font_base.imported_fonts = vec![deskkit_common::ImportedFontEntry {
+            file_name: "inter-sample.ttf".to_string(),
+            family_name: "Inter".to_string(),
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+            size_bytes: 348_160,
+        }];
+        let font_scroll = ManagerPreviewOverlay {
+            content_scroll: 320.0,
+            ..ManagerPreviewOverlay::default()
+        };
+        push(
+            &custom_font_base,
+            &font_scroll,
+            MANAGER_TAB_APPEARANCE,
+            "manager_tab_appearance_fonts",
+        );
         let mut custom_cat_base = base.clone();
         custom_cat_base.custom_categories = vec![deskkit_common::CustomCategory {
             id: "custom:1".to_string(),
@@ -4885,6 +5175,42 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
             &none,
             MANAGER_FIRST_WIDGET_TAB,
             "manager_widget0_custom_tone",
+        );
+        // 選中已匯入字型：顯示「移除」按鈕，且已匯入的 Inter 不再出現在下載連結
+        let mut imported_font_base = custom_font_base.clone();
+        imported_font_base.widget_font = "Inter".to_string();
+        push(
+            &imported_font_base,
+            &font_scroll,
+            MANAGER_TAB_APPEARANCE,
+            "manager_tab_appearance_fonts_imported",
+        );
+        // 單一小工具：跟隨全域（說明實際字型）與自訂字型
+        push(
+            &custom_font_base,
+            &none,
+            MANAGER_FIRST_WIDGET_TAB,
+            "manager_widget0_font_follow",
+        );
+        let mut widget_font_base = custom_font_base.clone();
+        if let Some(first) = widget_font_base.widgets.first_mut() {
+            first.font_override = Some("Georgia".to_string());
+        }
+        let detail_bottom = ManagerPreviewOverlay {
+            content_scroll: 400.0,
+            ..ManagerPreviewOverlay::default()
+        };
+        push(
+            &widget_font_base,
+            &detail_bottom,
+            MANAGER_FIRST_WIDGET_TAB,
+            "manager_widget0_font_custom",
+        );
+        push(
+            &widget_font_base,
+            &none,
+            MANAGER_FIRST_WIDGET_TAB,
+            "manager_widget0_font_custom_hero",
         );
         push(base, &none, MANAGER_TAB_PACKAGES, "manager_tab_packages");
         for (widget_idx, name) in [
@@ -5042,6 +5368,10 @@ const PERFORMANCE_CHANNELS: [TelemetryChannel; 6] = [
 /// 版面稽核輸出 PNG 時使用的縮放比（100% ~ 300%）。
 const AUDIT_SCALES: [f32; 7] = [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
 
+/// 版面稽核額外使用的自訂字型（Windows 內建）：字寬最寬的等寬字型與粗體偏寬的襯線字型，
+/// 代表使用者匯入字型的最壞情況。
+const AUDIT_ALT_FONTS: [&str; 2] = ["Consolas", "Georgia"];
+
 /// `--audit-layout`：回報目前顯示器的適配結果，並以實際文字量測稽核所有小工具 × 尺寸 × 樣式。
 ///
 /// 小工具版面以 DIP 計算、與解析度無關；卡片像素尺寸 = DIP × 有效縮放比。因此「內容是否放得下」
@@ -5172,28 +5502,37 @@ fn run_layout_audit(
                     accent_rgba: 0x0A84_FFFF,
                     timestamp_ms: now_ms,
                 })?;
-                cases += 1;
-                for issue in offscreen.audit_layout(&gpu, &nodes, w_dip, h_dip)? {
-                    let tag = if issue.kind.is_breakage() {
-                        broken += 1;
-                        "跑版"
-                    } else if matches!(
-                        issue.kind,
-                        deskkit_render::LayoutIssueKind::Squeezed
-                            | deskkit_render::LayoutIssueKind::PaddingIntrusion
-                    ) {
-                        squeezed += 1;
-                        "偏緊"
-                    } else {
-                        truncated += 1;
-                        "截斷"
-                    };
-                    println!(
-                        "[AUDIT] {tag} {} {cols}x{rows} [{style_name}] {:?}: {}",
-                        pkg.id(),
-                        issue.kind,
-                        issue.detail
-                    );
+                // 預設樣式另以 Windows 內建的寬字型各稽核一次，涵蓋自訂字型（`FP-29b`）
+                let audit_fonts: &[Option<&str>] = if style_name == "預設" {
+                    &[None, Some(AUDIT_ALT_FONTS[0]), Some(AUDIT_ALT_FONTS[1])]
+                } else {
+                    &[None]
+                };
+                for &audit_font in audit_fonts {
+                    cases += 1;
+                    let font_tag = audit_font.map_or_else(String::new, |f| format!(" [字型 {f}]"));
+                    for issue in offscreen.audit_layout(&gpu, &nodes, w_dip, h_dip, audit_font)? {
+                        let tag = if issue.kind.is_breakage() {
+                            broken += 1;
+                            "跑版"
+                        } else if matches!(
+                            issue.kind,
+                            deskkit_render::LayoutIssueKind::Squeezed
+                                | deskkit_render::LayoutIssueKind::PaddingIntrusion
+                        ) {
+                            squeezed += 1;
+                            "偏緊"
+                        } else {
+                            truncated += 1;
+                            "截斷"
+                        };
+                        println!(
+                            "[AUDIT] {tag} {} {cols}x{rows} [{style_name}]{font_tag} {:?}: {}",
+                            pkg.id(),
+                            issue.kind,
+                            issue.detail
+                        );
+                    }
                 }
                 if let Some(dir) = png_dir {
                     // 預設樣式輸出全部縮放比；其他樣式只輸出 100%
@@ -5225,6 +5564,7 @@ fn run_layout_audit(
                             button_states: Vec::new(),
                             high_contrast: None,
                             tone: WidgetToneConfig::default(),
+                            font_family: None,
                         };
                         let frame = offscreen.render_to_frame(&gpu, &packet, None)?;
                         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -5517,7 +5857,7 @@ fn run_headless_pipeline_check(opts: &CliOptions, registry: &PackageRegistry) ->
             "獨立套件無頭管線驗證通過"
         );
         // 每種回呼多跑幾次：耗時分佈與 on-render 回傳量（確認沙盒期限與上限不會誤殺正常小工具）
-        let init_kv = serialize_config_kv(&load_widget_config(&configs_dir, &pkg.manifest));
+        let init_kv = serialize_config_kv(&load_widget_config_dpapi(&configs_dir, &pkg.manifest));
         let profile =
             callback_timing::profile_widget(&mut sandbox, &init_kv, &snap, &performance, now_ms)?;
         let faults = sandbox
@@ -5805,6 +6145,8 @@ fn mount_widget(
         card_changed_settings: BTreeSet::new(),
         tone: WidgetToneConfig::default(),
         last_painted_tone: None,
+        font_family: None,
+        last_painted_font: None,
     })
 }
 
@@ -5929,7 +6271,7 @@ fn merge_widget_notes(
 
 /// 重新讀取小工具的設定檔，並保留執行期由宿主注入、不在設定檔內的鍵值（即時天氣、帳號同步結果等）。
 fn refreshed_widget_config(w: &ActiveWidget, configs_dir: &Path) -> BTreeMap<String, String> {
-    let mut fresh = load_widget_config(configs_dir, &w.pkg.manifest);
+    let mut fresh = load_widget_config_dpapi(configs_dir, &w.pkg.manifest);
     for (key, value) in &w.config_values {
         fresh.entry(key.clone()).or_insert_with(|| value.clone());
     }
@@ -6369,14 +6711,16 @@ fn render_dirty_widgets(
         let glass_moved = wallpaper.is_some()
             && !w.last_nodes.is_empty()
             && w.last_paint_origin != Some((rect.x, rect.y));
-        // 色調變更時直接以既有 `last_nodes` 走純 GPU 重繪，免重跑 WASM `on_render` 與重建 UIA 摘要
+        // 色調或自訂字型變更時直接以既有 `last_nodes` 走純 GPU 重繪，免重跑 WASM `on_render` 與重建 UIA 摘要
         let tone_changed = !w.last_nodes.is_empty() && w.last_painted_tone != Some(w.tone);
+        let font_changed = !w.last_nodes.is_empty()
+            && w.last_painted_font.as_deref() != Some(w.font_family.as_deref().unwrap_or(""));
         // 熔斷開路（或冷卻後恢復）時立即換成隔離卡片／正常畫面，不必等小工具下次標記 dirty
         let isolated = w.sandbox.circuit_breaker().is_open();
         if isolated != w.isolated_shown {
             w.dirty = true;
         }
-        if !w.dirty && !was_animating && !glass_moved && !tone_changed {
+        if !w.dirty && !was_animating && !glass_moved && !tone_changed && !font_changed {
             continue;
         }
         let need_wasm = w.dirty || w.last_nodes.is_empty();
@@ -6410,7 +6754,7 @@ fn render_dirty_widgets(
             wasm_us_out.push(wasm_us);
 
             let changed = w.diff_cache.needs_redraw_flat(&nodes, w_dip, h_dip);
-            if !changed && !was_animating && !glass_moved && !tone_changed {
+            if !changed && !was_animating && !glass_moved && !tone_changed && !font_changed {
                 continue;
             }
             let summary = build_accessible_summary(&w.pkg.manifest.widget.name, &nodes);
@@ -6426,6 +6770,7 @@ fn render_dirty_widgets(
         };
         w.last_paint_origin = Some((rect.x, rect.y));
         w.last_painted_tone = Some(w.tone);
+        w.last_painted_font = Some(w.font_family.clone().unwrap_or_default());
         let packet = RenderPacket {
             width_dip: w_dip,
             height_dip: h_dip,
@@ -6442,6 +6787,7 @@ fn render_dirty_widgets(
             button_states: w.animator.button_states(),
             high_contrast: None,
             tone: w.tone,
+            font_family: w.font_family.clone(),
         };
 
         let draw_started = Instant::now();

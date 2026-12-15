@@ -51,6 +51,10 @@ pub mod tone;
 /// 小工具類別標籤與使用者自訂類別模型（內建類別、Manifest 標籤、自訂類別與單一卡片覆寫）。
 pub mod category;
 
+/// 小工具自訂字型與開源字型免安裝管理（`FP-29b`：魔數與 `name` 表驗證、去重匯入與官方導引；僅於原生宿主編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod font;
+
 /// Manifest 的版本欄位使用的 `semver` crate（重新匯出，讓下游不必另外相依）。
 pub use semver;
 
@@ -62,11 +66,21 @@ pub use category::{
     remove_custom_category, rename_custom_category, resolve_category_descriptor,
     sanitize_categories, validate_category_name,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use font::{
+    BUILTIN_ALTERNATE_FONTS, FontError, FontNames, ImportedFontEntry, MAX_FONT_FAMILY_CHARS,
+    MAX_FONT_FILE_BYTES, MAX_IMPORTED_FONTS, OpenSourceFontRecommendation,
+    RECOMMENDED_OPEN_SOURCE_FONTS, font_display_name, fonts_dir, import_font_file,
+    is_safe_font_file_name, list_imported_fonts, parse_font_family_name, parse_font_names,
+    remove_imported_font, sanitize_font_family,
+};
 pub use tone::{
     DEFAULT_CARD_OPACITY_PCT, DEFAULT_TINT_HUE_DEG, DEFAULT_TINT_SATURATION_PCT,
     DEFAULT_TINT_STRENGTH_PCT, LIQUID_GLASS_THRESHOLD_PCT, MIN_CARD_OPACITY_PCT, TINT_SWATCHES,
     TintSwatch, WidgetToneConfig, hsl_to_rgba,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use widget_config::{is_sensitive_config_key, sweep_plaintext_secrets};
 
 pub use consent::{
     ConsentSummary, PermissionCategory, PermissionItem, build_consent_summary,
