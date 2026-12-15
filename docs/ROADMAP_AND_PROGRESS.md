@@ -309,3 +309,25 @@ flowchart LR
   - 從管理中心安裝、移除、復原第三方套件的圖形流程；`uninstall.ps1` 完整執行；從 `0.1.0` 升級。
   - `scripts\check-all.ps1` 在開發機（8 GB 記憶體）無法跑完，本次以逐 crate 指令代替。
 - **已知未完成**（詳見 `FUTURE_PLAN.md` 第 3 節）：模態迴圈中登出時的同步存檔、高對比進度條與螢幕閱讀器細節、小工具庫縮圖尺寸與對齊、「解除安裝」用詞統一。
+
+---
+
+## 2026-12-15 更新：`0.2.1` 打磨（小工具色調自訂、Apple 級向量圖示與三輪獨立審查收斂）
+
+本次開發嚴格執行「開發 → 獨立審查 → 修正 → 複審」三輪循環（三輪皆派出全新獨立審查代理實地讀碼並像素檢視 150% DPI 離屏截圖，10 分 = Apple macOS Sequoia 原生標準）：**Round 1 `5.96` → Round 2 `7.54` → Round 3 `8.04 / 10`**（UI/UX **8.6**、性能 **8.5**、品質 **8.4**、使用者體驗 **7.4**、功能 **7.3**；0 個 P0、0 個本任務範圍內 P1）。**本次同樣不對需實機驗證的 DoD 打勾**，所有實測範圍誠實記錄如下：
+
+- **已實作並通過單元測試、Clippy（`-D warnings`）、`--audit-layout`（205 個版面 0 跑版／0 偏緊／0 截斷）與 150% DPI 離屏視覺驗證**：
+  - **小工具色調自訂（全域＋單一卡片覆寫）**：
+    - 純資料模型 `crates/deskkit-common/src/tone.rs`（`#![forbid(unsafe_code)]`，11 顆 Apple 精選色盤、整數量化色相／飽和度／著色強度／玻璃不透明度、`GRAPHITE_MAX_SATURATION_PCT = 6`、`0°/360°` 快取正規化，向下相容 `layout.json`）。
+    - `ThemePalette::apply_widget_tone`（淺色／深色／桌布著色單調無死區與連續強度曲線、高對比永不覆寫）與 `ThemePalette::apply_sonoma_fade` 高對比雙層防護。
+    - 管理中心「外觀與螢幕」全域色調群組與單一小工具「卡片色調（跟隨全域／自訂）」覆寫群組（純邏輯分離於 `#![forbid(unsafe_code)]` `tone_model.rs`；精選色盤含淺色原色深灰中心點、未啟用柔化色相光譜滑桿、著色強度與玻璃不透明度滑桿、即時桌布毛玻璃預覽卡與「還原預設」列；小工具設定頁頂端加入柔和桌布漸層預覽舞台）。
+    - **零卡頓調色熱路徑**：滑鼠拖曳與鍵盤長按方向鍵皆走純記憶體 `ManagerHostEvent::TonePreview`（零磁碟 I/O、零 `fsync`、零 `on_config_changed`、桌面卡片以 `last_painted_tone` 重用 `last_nodes` 零 WASM 純 GPU 重繪、拖曳中暫停 `pump_thumbnails`）；放開按鍵／滑鼠或失焦／關閉視窗才落盤一次；`LiveChange` 改為 `config_dirty` 精準寫檔；`ThumbInstance::cached_nodes` 改為 `HashMap<(WidgetSize, ThemeMode), Vec<FlatUiNode>>` 使小工具庫切換色調免重跑 WASM。
+    - **無障礙完整化**：色調滑桿升級為 UIA `Role::Slider`（`UIA_SliderControlTypeId`）並實作 `IRangeValueProvider` 與 `UIA_RangeValueValuePropertyId` 事件；色盤改用 `CompactOutset` 焦點環（24.0 < 25.5 DIP 零重疊）。
+  - **Apple SF Symbols 向量圖示重繪與表面語境化**：
+    - 導入顯式 `IconSurface { high_contrast, light_surface }`：`icons_weather.rs` 改採單一封閉三次貝茲平滑雲朵（零圓形接縫）、深色與自訂色調卡片維持潔白雲色、淺色卡採沉穩銀灰雲色（杜絕白底白雲）、高對比模式強制單色且 `cloud_sun` 以空心太陽環分離層次；刪除 `icons.rs` 208 行不可達天氣死碼。
+    - 重繪 5 枚 20 DIP 側邊欄徽章圖示（`ram` 三顆粒 DIMM + 缺口金手指、`disk_io` SSD + 完整雙翼 `↓↑`、`devices` 等筆重空心筆電＋手機、`gpu` L 型 PCIe 檔板＋三葉渦輪、`flame` 不對稱鏤空火舌）與圓角播放鍵、`arrow.clockwise` 重整鈕、Studio Display 與 3D 套件方塊。
+  - **`0.2.1` 收尾細項（部分落地，待實機最終驗收）**：
+    - `FP-02`：高對比進度條改外框軌道、圓環改 1.5 DIP 前景軌道、分段控制雙圈隔離焦點環、高對比常駐捲軸與側邊欄裁切、陰影視窗命名 `DeskKit 視窗陰影`、`uia.rs` `sanitize_accessible_label` 去除 `[cloud]` 等括號標記。
+    - `FP-03` / `FP-04`：小工具庫縮圖比例 `0.45 → 0.62`、載入失敗卡直接內嵌「重新安裝…」「解除安裝」按鈕、設定頁預覽卡依選中尺寸自適應、統一「解除安裝」與系統匣外觀／重排用詞。
+- **尚未實機驗證（維持未打勾）**：
+  - 真實桌面滑鼠／鍵盤拖曳色調滑桿之實測影格率與 ETW 磁碟寫入驗證、Narrator／NVDA 實機朗讀 UIA Slider `RangeValue`、`FP-01` 登出同步存檔、`FP-05` 發行安裝腳本實測，以及 `0.3.0`～`1.0.0` 跨里程碑項目（詳見 `FUTURE_PLAN.md`）。
