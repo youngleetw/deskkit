@@ -20,4 +20,4 @@ serde_json.workspace = true
 windows.workspace = true
 windows-core.workspace = true
 # 本程式唯一的第三方新增相依：WebView2 COM 綁定（0.38.x 對應 workspace 的 windows 0.61）
-webview2-com = "0.38.2"
+webview2-com = "0.39.1"
