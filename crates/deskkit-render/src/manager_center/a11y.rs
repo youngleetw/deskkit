@@ -11,11 +11,11 @@
 
 use std::collections::HashSet;
 
-use deskkit_common::TINT_SWATCHES;
 use deskkit_common::consent::{AUTHOR_UNVERIFIED_NOTE, OFFICIAL_ID_WARNING};
+use deskkit_common::{TINT_SWATCHES, resolve_category_descriptor};
 
 use super::gallery::{self, SidebarRow};
-use super::gallery_paint::{GALLERY_LIST_TOP, SEARCH_KEY, SEARCH_RADIUS};
+use super::gallery_paint::{CAT_PILL_RADIUS, GALLERY_LIST_TOP, SEARCH_KEY, SEARCH_RADIUS};
 use super::tone_model::{SWATCH_DIAMETER, ToneTarget};
 use super::{
     CARD_PAD, DESKTOP_TOGGLE_ROWS, HitId, HitZone, MANAGER_FIRST_WIDGET_TAB, MANAGER_HEIGHT_DIP,
@@ -278,6 +278,7 @@ fn hit_key(hit: &HitId) -> String {
         HitId::OpenLogFolder => "logs".to_string(),
         HitId::OpenStartupSettings => "startup-settings".to_string(),
         HitId::UndoRemoval => "undo".to_string(),
+        HitId::UndoCategoryDelete => "undo:category".to_string(),
         HitId::ConsentInstall => "consent:install".to_string(),
         HitId::ConsentCancel => CONSENT_CANCEL_KEY.to_string(),
         HitId::GalleryAdd(w, s) => format!("g{w}:size:{s}"),
@@ -293,6 +294,15 @@ fn hit_key(hit: &HitId) -> String {
         HitId::ToneReset(ToneTarget::Global) => "tone:reset".to_string(),
         HitId::ToneReset(ToneTarget::Widget(w)) => format!("w{w}:tone:reset"),
         HitId::WidgetToneMode(w, m) => format!("w{w}:tone:mode:{m}"),
+        HitId::SidebarGroupMode(m) => format!("sidebar:group:{m}"),
+        HitId::GalleryCategory(None) => "gallery:cat:all".to_string(),
+        HitId::GalleryCategory(Some(id)) => format!("gallery:cat:{id}"),
+        HitId::GalleryAddCategory => "gallery:cat:add".to_string(),
+        HitId::GalleryDeleteCategory(id) => format!("gallery:cat:del:{id}"),
+        HitId::WidgetCategory(w, id) => format!("w{w}:cat:{id}"),
+        HitId::WidgetAddCategory(w) => format!("w{w}:cat:add"),
+        HitId::RenameCustomCategory(id) => format!("cat:rename:{id}"),
+        HitId::DeleteCustomCategory(id) => format!("cat:del:{id}"),
     }
 }
 
@@ -345,8 +355,77 @@ fn describe_gallery(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
         HitId::GallerySearch => Description::new(
             Role::Edit,
             "搜尋小工具",
-            "依名稱、說明或套件 ID 篩選；Esc 清除",
+            "依名稱、類別、說明或套件 ID 篩選；Esc 清除",
         ),
+        _ => return None,
+    };
+    Some(d)
+}
+
+/// 類別篩選、側邊欄分組、單一小工具類別指派與自訂類別管理按鈕的無障礙說明。
+fn describe_category_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
+    let d = match hit {
+        HitId::GalleryCategory(cat) => {
+            let selected = ui.gallery_category == *cat;
+            let label = match cat.as_deref() {
+                None => format!("全部類別（{}）", ui.widgets.len()),
+                Some(id) => resolve_category_descriptor(id, &ui.custom_categories).name,
+            };
+            Description::radio(
+                label,
+                selected,
+                radio_group("gallery:categories".to_string(), "小工具類別篩選"),
+            )
+        }
+        HitId::GalleryAddCategory => {
+            Description::button("新增小工具類別", "建立一個自訂類別標籤以分類小工具")
+        }
+        HitId::GalleryDeleteCategory(id) => {
+            let name = resolve_category_descriptor(id, &ui.custom_categories).name;
+            Description::button(
+                format!("刪除類別「{name}」"),
+                "移除這個自訂類別，原有小工具會退回預設類別",
+            )
+        }
+        HitId::SidebarGroupMode(m) => {
+            let selected = match ui.sidebar_group_mode {
+                gallery::SidebarGroupMode::Status => *m == 0,
+                gallery::SidebarGroupMode::Category => *m == 1,
+            };
+            let label = if *m == 1 {
+                "依類別分組"
+            } else {
+                "依狀態分組"
+            };
+            Description::radio(
+                label,
+                selected,
+                radio_group("sidebar:group-mode".to_string(), "側邊欄分組方式"),
+            )
+        }
+        HitId::WidgetCategory(w, id) => {
+            let selected = ui.widgets.get(*w).is_some_and(|e| e.category_id == *id);
+            let name = resolve_category_descriptor(id, &ui.custom_categories).name;
+            Description::radio(
+                name,
+                selected,
+                radio_group(format!("w{w}:categories"), "類別標籤"),
+            )
+        }
+        HitId::WidgetAddCategory(_) => {
+            Description::button("新增並套用類別", "建立新自訂類別並指派給此小工具")
+        }
+        HitId::RenameCustomCategory(id) => {
+            let name = resolve_category_descriptor(id, &ui.custom_categories).name;
+            Description::button(format!("重新命名類別「{name}」"), "")
+        }
+        HitId::DeleteCustomCategory(id) => {
+            let name = resolve_category_descriptor(id, &ui.custom_categories).name;
+            Description::button(
+                format!("刪除類別「{name}」"),
+                "刪除這個自訂類別，原有小工具會退回預設類別",
+            )
+        }
         _ => return None,
     };
     Some(d)
@@ -444,6 +523,13 @@ fn describe_package_button(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
             ui.undo
                 .as_ref()
                 .map_or_else(|| "復原".to_string(), |u| format!("復原移除「{}」", u.name)),
+            "",
+        ),
+        HitId::UndoCategoryDelete => Description::button(
+            ui.undo_category.as_ref().map_or_else(
+                || "復原".to_string(),
+                |u| format!("復原刪除類別「{}」", u.category.name),
+            ),
             "",
         ),
         HitId::ConsentInstall => Description::button("安裝", "只安裝你信任的來源"),
@@ -662,14 +748,36 @@ fn describe(ui: &ManagerUiState, hit: &HitId) -> Description {
     }
     describe_system_toggle(ui, hit)
         .or_else(|| describe_gallery(ui, hit))
+        .or_else(|| describe_category_control(ui, hit))
         .or_else(|| describe_package_button(ui, hit))
         .or_else(|| describe_widget_control(ui, hit))
         .or_else(|| describe_tone_control(ui, hit))
         .unwrap_or_else(|| Description::button(hit_key(hit), ""))
 }
 
+/// 判斷是否為圓角類別膠囊（小工具庫與單一卡片頁的膠囊皆採 `CompactOutset` 避免 8 DIP 間距內碰撞）。
+fn is_category_pill_hit(hit: &HitId, bounds: FocusRect) -> bool {
+    matches!(
+        hit,
+        HitId::GalleryCategory(..)
+            | HitId::WidgetCategory(..)
+            | HitId::GalleryAddCategory
+            | HitId::GalleryDeleteCategory(_)
+            | HitId::WidgetAddCategory(_)
+    ) || (matches!(hit, HitId::RenameCustomCategory(_))
+        && (bounds.height() - CAT_PILL_RADIUS * 2.0).abs() < 1.0)
+}
+
 /// 控制項的視覺範圍與焦點環形狀（由命中區推算：開關列的命中區是整列、分段與增減器的命中區比圖形大）。
 fn visual_and_ring(hit: &HitId, bounds: FocusRect, role: Role) -> (FocusRect, RingShape) {
+    if is_category_pill_hit(hit, bounds) {
+        return (
+            bounds,
+            RingShape::CompactOutset {
+                radius: CAT_PILL_RADIUS,
+            },
+        );
+    }
     match (hit, role) {
         (HitId::ConfigNumberDec(..), _) => {
             let half = FocusRect::new(
@@ -721,6 +829,7 @@ fn visual_and_ring(hit: &HitId, bounds: FocusRect, role: Role) -> (FocusRect, Ri
             )
         }
         (HitId::ToneSlider(..), _) => (bounds, RingShape::Outset { radius: 8.0 }),
+        (HitId::SidebarGroupMode(_), _) => (bounds, RingShape::Inset { radius: 4.5 }),
         (_, Role::Radio) => (
             FocusRect::new(
                 bounds.left + 2.0,
@@ -824,7 +933,7 @@ fn slide_y(ui: &ManagerUiState) -> f32 {
 
 /// 側邊欄：固定分頁 + 每個小工具一頁（依「顯示中」「未顯示」分組排序，分組小標為文字；
 /// 包含捲出可視範圍的列，鍵盤才能到達）。
-fn sidebar_items(ui: &ManagerUiState) -> Vec<A11yItem> {
+fn sidebar_items(ui: &ManagerUiState) -> (Vec<A11yItem>, Vec<A11yItem>) {
     let slide = slide_y(ui);
     let container = Container {
         key: "sidebar".to_string(),
@@ -867,21 +976,22 @@ fn sidebar_items(ui: &ManagerUiState) -> Vec<A11yItem> {
             live: false,
         }
     };
-    let mut items: Vec<A11yItem> = (0..MANAGER_FIRST_WIDGET_TAB)
+    let fixed_tabs: Vec<A11yItem> = (0..MANAGER_FIRST_WIDGET_TAB)
         .map(|tab| {
             let top = sidebar_sys_y(tab) + slide;
             let rect = FocusRect::new(10.0, top, SIDEBAR_WIDTH_DIP - 10.0, top + SIDEBAR_ROW_H);
             tab_item(tab, rect, Region::Sidebar)
         })
         .collect();
+    let mut list_items = Vec::new();
     let list_top = SIDEBAR_LIST_TOP + slide - ui.sidebar_scroll.current;
-    for &(row, local_y) in &ui.sidebar.rows {
-        let top = list_top + local_y;
+    for (row, local_y) in &ui.sidebar.rows {
+        let top = list_top + *local_y;
         match row {
             SidebarRow::Widget(w) => {
                 let rect = FocusRect::new(10.0, top, SIDEBAR_WIDTH_DIP - 10.0, top + SIDEBAR_ROW_H);
-                items.push(tab_item(
-                    MANAGER_FIRST_WIDGET_TAB + w,
+                list_items.push(tab_item(
+                    MANAGER_FIRST_WIDGET_TAB + *w,
                     rect,
                     Region::SidebarList,
                 ));
@@ -894,17 +1004,17 @@ fn sidebar_items(ui: &ManagerUiState) -> Vec<A11yItem> {
                     top + gallery::SIDEBAR_HEADER_H - 2.0,
                 );
                 let zone = InfoZone {
-                    key: format!("sidebar:{}", group.label()),
-                    name: group.label().to_string(),
+                    key: format!("sidebar:{}", group.label),
+                    name: group.label.clone(),
                     help: String::new(),
                     rect,
                     live: false,
                 };
-                items.push(text_item(&zone, Region::SidebarList));
+                list_items.push(text_item(&zone, Region::SidebarList));
             }
         }
     }
-    items
+    (fixed_tabs, list_items)
 }
 
 /// 依閱讀順序排序項目（以控制項的視覺範圍為準）。
@@ -976,12 +1086,21 @@ pub fn collect_items(ui: &ManagerUiState) -> Vec<A11yItem> {
     if let Some(close) = ui.hits.iter().find(|z| z.id == HitId::CloseButton) {
         out.push(hit_item(ui, close, Region::Chrome, true));
     }
-    out.extend(sidebar_items(ui));
+    let (fixed_tabs, list_items) = sidebar_items(ui);
+    out.extend(fixed_tabs);
+    // 依視覺由上到下順序：「依狀態／依類別」位於固定分頁之下、小工具清單之上
+    out.extend(
+        ui.hits
+            .iter()
+            .filter(|z| matches!(z.id, HitId::SidebarGroupMode(_)))
+            .map(|z| hit_item(ui, z, Region::Sidebar, true)),
+    );
+    out.extend(list_items);
     let mut content: Vec<A11yItem> = ui
         .hits
         .iter()
         .filter(|z| match z.id {
-            HitId::TitleDrag | HitId::CloseButton => false,
+            HitId::TitleDrag | HitId::CloseButton | HitId::SidebarGroupMode(_) => false,
             // 側邊欄的列已由狀態產生（含捲出範圍的列）
             HitId::NavTab(_) => z.rect.left >= SIDEBAR_WIDTH_DIP,
             _ => true,
@@ -1045,7 +1164,9 @@ pub fn refresh(ui: &mut ManagerUiState) {
 }
 
 /// 視窗座標中的可視範圍：側邊欄小工具清單與右側內容會捲動，超出的部分被裁掉。
-pub fn region_viewport(region: Region) -> FocusRect {
+///
+/// `gallery_list_top` 為當幀小工具庫類別列下方的動態裁切上緣（多列換行時會大於 [`GALLERY_LIST_TOP`]）。
+pub fn region_viewport(region: Region, gallery_list_top: f32) -> FocusRect {
     match region {
         Region::SidebarList => FocusRect::new(
             0.0,
@@ -1061,7 +1182,7 @@ pub fn region_viewport(region: Region) -> FocusRect {
         ),
         Region::GalleryList => FocusRect::new(
             SIDEBAR_WIDTH_DIP + 1.0,
-            GALLERY_LIST_TOP,
+            gallery_list_top.max(GALLERY_LIST_TOP),
             MANAGER_WIDTH_DIP,
             MANAGER_HEIGHT_DIP,
         ),
@@ -1270,11 +1391,11 @@ impl TreeNode {
         }
     }
 
-    fn from_item(item: &A11yItem) -> Self {
+    fn from_item(item: &A11yItem, gallery_list_top: f32) -> Self {
         Self {
             help: item.help.clone(),
             bounds: item.bounds,
-            viewport: region_viewport(item.region),
+            viewport: region_viewport(item.region, gallery_list_top),
             enabled: item.enabled,
             focusable: item.focusable && item.enabled,
             toggled: item.toggled,
@@ -1363,13 +1484,14 @@ impl A11yTree {
             scale: context.scale,
             ..Self::default()
         };
+        let gallery_top = context.gallery_list_top.max(GALLERY_LIST_TOP);
         if let Some(dialog) = &context.dialog {
             let mut node = TreeNode::new("dialog", NodeRole::Dialog, dialog.name.clone());
             node.help.clone_from(&dialog.help);
             node.scroll = dialog.scroll;
             let d = tree.push(0, node);
             for item in items {
-                tree.push(d, TreeNode::from_item(item));
+                tree.push(d, TreeNode::from_item(item, gallery_top));
             }
             tree.finish_bounds();
             return tree;
@@ -1380,21 +1502,39 @@ impl A11yTree {
         for item in items {
             let parent = match item.region {
                 Region::Chrome | Region::Dialog => 0,
-                Region::Sidebar | Region::SidebarList => *sidebar.get_or_insert_with(|| {
-                    let mut node = TreeNode::new(
-                        "sidebar",
-                        NodeRole::Container(ContainerKind::TabList),
-                        "側邊欄".to_string(),
-                    );
-                    node.scroll = Some(context.sidebar_scroll);
-                    tree.push(0, node)
-                }),
+                Region::Sidebar | Region::SidebarList => {
+                    if let Some(c) = item
+                        .container
+                        .as_ref()
+                        .filter(|c| c.kind == ContainerKind::RadioGroup)
+                    {
+                        if let Some((_, idx)) = containers.iter().find(|(k, _)| *k == c.key) {
+                            *idx
+                        } else {
+                            let node =
+                                TreeNode::new(&c.key, NodeRole::Container(c.kind), c.name.clone());
+                            let idx = tree.push(0, node);
+                            containers.push((c.key.clone(), idx));
+                            idx
+                        }
+                    } else {
+                        *sidebar.get_or_insert_with(|| {
+                            let mut node = TreeNode::new(
+                                "sidebar",
+                                NodeRole::Container(ContainerKind::TabList),
+                                "側邊欄".to_string(),
+                            );
+                            node.scroll = Some(context.sidebar_scroll);
+                            tree.push(0, node)
+                        })
+                    }
+                }
                 Region::Content | Region::GalleryList => {
                     let pane = *pane_idx.get_or_insert_with(|| {
                         let mut node =
                             TreeNode::new("content", NodeRole::Pane, context.page_title.clone());
                         node.scroll = Some(context.content_scroll);
-                        node.viewport = region_viewport(Region::Content);
+                        node.viewport = region_viewport(Region::Content, gallery_top);
                         tree.push(0, node)
                     });
                     match &item.container {
@@ -1407,7 +1547,7 @@ impl A11yTree {
                                     NodeRole::Container(c.kind),
                                     c.name.clone(),
                                 );
-                                node.viewport = region_viewport(Region::Content);
+                                node.viewport = region_viewport(Region::Content, gallery_top);
                                 let idx = tree.push(pane, node);
                                 containers.push((c.key.clone(), idx));
                                 idx
@@ -1417,7 +1557,7 @@ impl A11yTree {
                     }
                 }
             };
-            let mut node = TreeNode::from_item(item);
+            let mut node = TreeNode::from_item(item, gallery_top);
             if item.key == SEARCH_KEY {
                 node.hosted_hwnd = context.search_hwnd;
             }
@@ -1500,6 +1640,8 @@ pub struct TreeContext {
     pub scale: f32,
     /// 原生搜尋欄的視窗代碼（0 = 沒有）
     pub search_hwnd: isize,
+    /// 小工具庫動態清單上緣（多列類別膠囊換行時會大於 [`GALLERY_LIST_TOP`]）
+    pub gallery_list_top: f32,
 }
 
 /// 同意面板節點的資訊。
@@ -1549,6 +1691,7 @@ pub fn tree_context(ui: &ManagerUiState, scale: f32) -> TreeContext {
         window_active: ui.window_active,
         scale,
         search_hwnd: ui.search_hwnd,
+        gallery_list_top: ui.list_clip_top.max(GALLERY_LIST_TOP),
     }
 }
 
@@ -1704,6 +1847,7 @@ default = ""
                 card_changed_settings: Vec::new(),
                 content_tag: String::new(),
                 tone_override: None,
+                category_id: "life".to_string(),
             }],
             removed_bundled_count: 0,
             autostart: AutostartView {
@@ -1712,6 +1856,7 @@ default = ""
                 blocked_by_windows: false,
             },
             widget_tone: deskkit_common::WidgetToneConfig::default(),
+            custom_categories: Vec::new(),
         }
     }
 
@@ -1993,7 +2138,7 @@ default = ""
         assert_eq!(selected, ["nav:3"]);
         // 點選測試：開關列的任何位置都對應到開關
         assert_eq!(tree.nodes[tree.hit_test(300.0, 80.0)].key, "w0:enabled");
-        assert_eq!(tree.nodes[tree.hit_test(100.0, 170.0)].key, "nav:3");
+        assert_eq!(tree.nodes[tree.hit_test(100.0, 200.0)].key, "nav:3");
         assert_eq!(tree.hit_test(-5.0, -5.0), 0);
     }
 
@@ -2085,7 +2230,7 @@ default = ""
         assert_eq!(row.region, Region::SidebarList);
         assert!(
             row.rect
-                .intersect(&region_viewport(Region::SidebarList))
+                .intersect(&region_viewport(Region::SidebarList, GALLERY_LIST_TOP))
                 .is_none()
         );
         let tree = A11yTree::build(&ui.a11y_items, &tree_context(&ui, 1.0));
@@ -2107,33 +2252,33 @@ default = ""
             zone(
                 HitId::GallerySettings(0),
                 716.0,
-                100.0 - scroll,
+                130.0 - scroll,
                 782.0,
-                124.0 - scroll,
+                154.0 - scroll,
             ),
             // 小型比中型矮、底部對齊（與實際版面相同）
             zone(
                 HitId::GalleryAdd(0, 0),
                 262.0,
-                186.0 - scroll,
+                216.0 - scroll,
                 334.0,
-                222.0 - scroll,
+                252.0 - scroll,
             ),
             zone(
                 HitId::GalleryAdd(0, 1),
                 356.0,
-                150.0 - scroll,
+                180.0 - scroll,
                 507.0,
-                222.0 - scroll,
+                252.0 - scroll,
             ),
         ];
         if enabled {
             ui.hits.push(zone(
                 HitId::GalleryRemove(0),
                 610.0,
-                100.0 - scroll,
+                130.0 - scroll,
                 708.0,
-                124.0 - scroll,
+                154.0 - scroll,
             ));
         }
         refresh(&mut ui);
@@ -2243,8 +2388,8 @@ default = ""
         assert!((visible.top - GALLERY_LIST_TOP).abs() < 0.01);
         // 滑鼠：被頁首遮住的清單項目不接受點擊，頁首上的搜尋欄與清單內露出的部分可以
         assert_eq!(scrolled.hit_at(720.0, 60.0), Some(HitId::GallerySearch));
-        assert_eq!(scrolled.hit_at(270.0, 76.0), None);
-        assert_eq!(scrolled.hit_at(270.0, 90.0), Some(HitId::GalleryAdd(0, 0)));
+        assert_eq!(scrolled.hit_at(270.0, 106.0), None);
+        assert_eq!(scrolled.hit_at(270.0, 120.0), Some(HitId::GalleryAdd(0, 0)));
     }
 
     #[test]
@@ -2320,5 +2465,61 @@ default = ""
         let idx = tree.find("tone:slider:hue").expect("tree slider");
         assert_eq!(tree.nodes[idx].role, NodeRole::Item(Role::Slider));
         assert_eq!(tree.nodes[idx].range, Some(range));
+    }
+
+    #[test]
+    fn sidebar_group_mode_and_wrapped_gallery_clip_match_uia_and_focus_order() {
+        let mut ui = gallery_page(true, 0.0);
+        // 類別膠囊換行成兩列時，list_clip_top 下移至 150.0 DIP
+        ui.list_clip_top = 150.0;
+        ui.hits
+            .push(zone(HitId::SidebarGroupMode(0), 10.0, 136.0, 114.0, 160.0));
+        ui.hits
+            .push(zone(HitId::SidebarGroupMode(1), 114.0, 136.0, 218.0, 160.0));
+        ui.hits.push(zone(
+            HitId::GalleryCategory(None),
+            248.0,
+            78.0,
+            308.0,
+            102.0,
+        ));
+        refresh(&mut ui);
+
+        // 類別膠囊採 CompactOutset 避免 8 DIP 間距內重疊
+        let pill = item(&ui, "gallery:cat:all");
+        assert!(matches!(pill.ring, RingShape::CompactOutset { .. }));
+
+        // SidebarGroupMode 位於固定分頁與右側搜尋欄之間（視覺由上到下 Tab 順序）
+        let focus = focus_items(&ui.a11y_items);
+        let first = next_tab_stop(&focus, None, TabDirection::Forward);
+        assert_eq!(first.as_deref(), Some("nav:0"));
+        let second = next_tab_stop(&focus, first.as_ref(), TabDirection::Forward);
+        assert_eq!(second.as_deref(), Some("sidebar:group:0"));
+
+        // UIA 樹中「側邊欄分組方式」為獨立 RadioGroup（不可塞在 sidebar TabList 之下）
+        let tree = A11yTree::build(&ui.a11y_items, &tree_context(&ui, 1.0));
+        let grp_idx = tree
+            .find("sidebar:group-mode")
+            .expect("sidebar group radio group");
+        assert_eq!(
+            tree.nodes[grp_idx].role,
+            NodeRole::Container(ContainerKind::RadioGroup)
+        );
+        assert_eq!(tree.nodes[grp_idx].parent, Some(0));
+        let status_idx = tree.find("sidebar:group:0").expect("status radio");
+        assert_eq!(tree.nodes[status_idx].parent, Some(grp_idx));
+
+        // GalleryList 的可視區上緣跟隨動態 list_clip_top (150.0)，而非硬編碼 GALLERY_LIST_TOP (112.0)
+        let settings_idx = tree.find("g0:settings").expect("gallery settings");
+        assert!((tree.nodes[settings_idx].viewport.top - 150.0).abs() < 0.01);
+        assert!(tree.nodes[settings_idx].visible_bounds().is_some());
+        // 捲到 120..144 的列位於 150.0 之上，必須回報為 Offscreen (visible_bounds == None)
+        let mut scrolled_ui = gallery_page(true, 10.0);
+        scrolled_ui.list_clip_top = 150.0;
+        refresh(&mut scrolled_ui);
+        let scrolled_tree =
+            A11yTree::build(&scrolled_ui.a11y_items, &tree_context(&scrolled_ui, 1.0));
+        let hidden_idx = scrolled_tree.find("g0:settings").expect("hidden settings");
+        assert!(scrolled_tree.nodes[hidden_idx].visible_bounds().is_none());
     }
 }

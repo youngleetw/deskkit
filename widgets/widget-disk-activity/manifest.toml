@@ -9,6 +9,7 @@ default_size = "medium_4x2"
 description = "顯示實體磁碟的活動時間比例與即時讀取、寫入速率，找出磁碟忙碌的時刻"
 author = "DeskKit Official"
 accent_color = "#8E8E93"
+category = "system"
 
 [permissions]
 telemetry = ["disk.io"]

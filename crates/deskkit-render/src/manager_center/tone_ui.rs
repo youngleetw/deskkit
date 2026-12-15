@@ -300,7 +300,14 @@ unsafe fn draw_swatch_dot(
                 radiusY: radius,
             };
             ctx.FillEllipse(&raw const dot, &solid(ctx, fill_col)?);
-            let rim_col = if dark_ui {
+            let is_frost = TINT_SWATCHES.get(idx).is_some_and(|s| s.frost_white);
+            let rim_col = if is_frost {
+                if dark_ui {
+                    ColorRgba::new(1.0, 1.0, 1.0, 0.42)
+                } else {
+                    ColorRgba::new(0.0, 0.0, 0.0, 0.24)
+                }
+            } else if dark_ui {
                 ColorRgba::new(1.0, 1.0, 1.0, 0.16)
             } else {
                 ColorRgba::new(0.0, 0.0, 0.0, 0.13)
@@ -310,11 +317,17 @@ unsafe fn draw_swatch_dot(
                 radiusX: radius - 0.4,
                 radiusY: radius - 0.4,
             };
-            ctx.DrawEllipse(&raw const rim, &solid(ctx, rim_col)?, 0.8, None);
+            ctx.DrawEllipse(
+                &raw const rim,
+                &solid(ctx, rim_col)?,
+                if is_frost { 1.0 } else { 0.8 },
+                None,
+            );
         }
 
         if is_selected {
-            let dark_center = idx == 0 && !dark_ui;
+            let is_frost = TINT_SWATCHES.get(idx).is_some_and(|s| s.frost_white);
+            let dark_center = (idx == 0 && !dark_ui) || is_frost;
             let shadow = D2D1_ELLIPSE {
                 point: Vector2 { X: cx, Y: cy + 0.4 },
                 radiusX: 3.7,
@@ -342,7 +355,7 @@ unsafe fn draw_swatch_dot(
     Ok(())
 }
 
-/// 繪製精選色盤列（左側標題 + 右側 11 顆 Apple 圓點色盤）。
+/// 繪製精選色盤列（左側標題 + 右側 12 顆 Apple 圓點色盤）。
 unsafe fn paint_swatch_row(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
@@ -684,7 +697,14 @@ unsafe fn paint_slider_row(
     let ratio = kind.normalized(tone);
     let thumb_x = track_left + (track_right - track_left) * ratio;
     let dark_ui = colors.window_bg.r < 0.5;
-    let active_col = if tone.enabled {
+    let active_col = if tone.is_frost_white() {
+        if dark_ui {
+            ColorRgba::new(0.86, 0.90, 0.96, 1.0)
+        } else {
+            // 淺色模式下避免白字白軌隱形：改用清透冷銀藍 Slate，維持 Apple 質感與高辨識度
+            ColorRgba::new(0.36, 0.46, 0.60, 1.0)
+        }
+    } else if tone.enabled {
         tone.representative_color()
     } else {
         colors.accent
@@ -714,7 +734,10 @@ unsafe fn paint_slider_row(
                 track_rect,
                 track_r,
                 dark_ui,
-                tone.enabled && tone.strength_pct > 0,
+                tone.enabled
+                    && tone.strength_pct > 0
+                    && !tone.is_frost_white()
+                    && !tone.is_graphite(),
             )?,
             ToneSliderKind::Strength => {
                 let rr = D2D1_ROUNDED_RECT {
@@ -997,7 +1020,16 @@ unsafe fn draw_mini_preview_card(
         }
         stroke_inset_rounded(ctx, preview_rect, 10.0, page.colors.card_border, 1.0)?;
 
-        let card_pal = ThemePalette::for_mode(theme).apply_widget_tone(theme, tone);
+        let preview_back_luma = Some(if page.colors.window_bg.r < 0.5 {
+            0.24
+        } else {
+            0.62
+        });
+        let card_pal = ThemePalette::for_mode(theme).apply_widget_tone_with_backdrop(
+            theme,
+            tone,
+            preview_back_luma,
+        );
         let mini = D2D_RECT_F {
             left: preview_rect.left + 8.0,
             top: preview_rect.top + 6.0,
@@ -1010,6 +1042,22 @@ unsafe fn draw_mini_preview_card(
             radiusY: 8.5,
         };
         ctx.FillRoundedRectangle(&raw const mini_rr, &solid(ctx, card_pal.surface_bg)?);
+        if card_pal.surface_top_sheen.a > 0.01 {
+            let sheen_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: mini.left + 1.0,
+                    top: mini.top + 1.0,
+                    right: mini.right - 1.0,
+                    bottom: mini.top + (mini.bottom - mini.top) * 0.44,
+                },
+                radiusX: 7.5,
+                radiusY: 7.5,
+            };
+            ctx.FillRoundedRectangle(
+                &raw const sheen_rr,
+                &solid(ctx, card_pal.surface_top_sheen)?,
+            );
+        }
         stroke_inset_rounded(ctx, mini, 8.5, card_pal.surface_border, 1.0)?;
 
         let center = Vector2 {

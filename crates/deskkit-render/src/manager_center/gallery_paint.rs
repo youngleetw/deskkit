@@ -7,7 +7,10 @@
 
 #![allow(unsafe_code)]
 
-use deskkit_common::{CARD_CORNER_RADIUS_DIP, ColorRgba, ThemeMode, WidgetSize};
+use deskkit_common::{
+    CARD_CORNER_RADIUS_DIP, ColorRgba, ThemeMode, WidgetSize, all_category_descriptors,
+    hsl_to_rgba, resolve_category_descriptor,
+};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
 };
@@ -27,8 +30,8 @@ use super::gallery::{
 use super::{
     ButtonKind, CARD_PAD, GROUP_GAP, HitId, HitZone, MANAGER_HEIGHT_DIP, MANAGER_TAB_GALLERY,
     ManagerColors, ManagerUiState, ManagerWidgetEntry, PageCtx, SYS_NAV_LABELS, draw_ui_paragraph,
-    draw_ui_text, draw_widget_badge, no_widget_enabled, paint_empty_state_card, paint_welcome_card,
-    solid, stroke_inset_rounded,
+    draw_ui_text, draw_widget_badge, measure_ui_text, no_widget_enabled, paint_empty_state_card,
+    paint_welcome_card, solid, stroke_inset_rounded,
 };
 use crate::RenderError;
 use crate::focus::FocusRect;
@@ -43,9 +46,19 @@ pub const SEARCH_RADIUS: f32 = 7.0;
 pub const SEARCH_TEXT_INSET_LEFT: f32 = 28.0;
 /// 搜尋欄右側留白。
 pub const SEARCH_TEXT_INSET_RIGHT: f32 = 10.0;
-/// 清單（可捲動）相對於頁面頂端的上緣。
-const LIST_OFFSET: f32 = 74.0;
-/// 小工具庫清單在視窗中的上緣（未含進場位移）：清單內的項目在此之上被頁首遮住。
+/// 類別篩選膠囊列相對於頁面頂端的起點（位於搜尋欄下方）。
+pub const CAT_BAR_OFFSET: f32 = 70.0;
+/// 類別膠囊高度與圓角（DIP）。
+pub const CAT_PILL_H: f32 = 24.0;
+/// 類別膠囊圓角半徑（DIP）。
+pub const CAT_PILL_RADIUS: f32 = 12.0;
+/// 類別膠囊水平／垂直間距（DIP；確保 `CompactOutset` 焦點環與高對比雙環絕不重疊）。
+pub const CAT_PILL_GAP_X: f32 = 8.0;
+/// 類別膠囊換列垂直間距（DIP）。
+pub const CAT_PILL_GAP_Y: f32 = 8.0;
+/// 單列類別列時的預設清單上緣（動態多列時會依實際高度向下順移）。
+const LIST_OFFSET: f32 = 104.0;
+/// 小工具庫清單在視窗中的預設上緣（未含進場位移）：清單內的項目在此之上被頁首遮住。
 pub const GALLERY_LIST_TOP: f32 = 8.0 + LIST_OFFSET;
 /// 清單頂端與第一個項目之間的距離。
 const LIST_LEAD: f32 = 4.0;
@@ -268,37 +281,38 @@ unsafe fn draw_on_desktop_mark(page: &PageCtx<'_>, card: FocusRect) -> Result<()
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
         let accent = solid(ctx, colors.accent)?;
+        // 內縮至卡片圓角內側，確保鍵盤外擴焦點環完整包覆縮圖而不切割勾選徽章
         let center = Vector2 {
-            X: card.right - 1.0,
-            Y: card.top + 1.0,
+            X: card.right - 9.0,
+            Y: card.top + 9.0,
         };
         let back = solid(ctx, colors.card_bg_opaque())?;
-        let outer = circle(center, 10.0);
+        let outer = circle(center, 8.8);
         ctx.FillEllipse(&raw const outer, &back);
-        let inner = circle(center, 8.0);
+        let inner = circle(center, 7.0);
         ctx.FillEllipse(&raw const inner, &accent);
         let glyph = solid(ctx, colors.accent_text)?;
         ctx.DrawLine(
             Vector2 {
-                X: center.X - 3.6,
+                X: center.X - 3.2,
                 Y: center.Y + 0.2,
             },
             Vector2 {
-                X: center.X - 1.0,
-                Y: center.Y + 2.8,
+                X: center.X - 0.8,
+                Y: center.Y + 2.5,
             },
             &glyph,
-            1.8,
+            1.7,
             page.stroke,
         );
         ctx.DrawLine(
             Vector2 {
-                X: center.X - 1.0,
-                Y: center.Y + 2.8,
+                X: center.X - 0.8,
+                Y: center.Y + 2.5,
             },
             Vector2 {
-                X: center.X + 3.8,
-                Y: center.Y - 2.6,
+                X: center.X + 3.4,
+                Y: center.Y - 2.4,
             },
             &glyph,
             1.8,
@@ -362,18 +376,28 @@ unsafe fn draw_add_badge(page: &PageCtx<'_>, card: FocusRect) -> Result<(), Rend
     Ok(())
 }
 
-/// 小工具庫的區塊（依名稱排序並套用搜尋）與版面。
+/// 小工具庫的區塊（依名稱排序，同時套用類別篩選與搜尋）與版面。
 pub fn gallery_layout(ui: &ManagerUiState, width: f32) -> GalleryLayout {
     let terms = gallery::query_terms(&ui.gallery_query);
-    let shown = gallery::filter_gallery(&ui.gallery_order, &terms, |i| {
-        ui.widgets.get(i).map(|w| {
-            (
-                w.manifest.widget.name.as_str(),
-                w.manifest.widget.description.as_str(),
-                w.manifest.widget.id.as_str(),
-            )
-        })
-    });
+    let selected_cat = ui.gallery_category.as_deref();
+    let cat_names: Vec<String> = ui
+        .widgets
+        .iter()
+        .map(|w| resolve_category_descriptor(&w.category_id, &ui.custom_categories).name)
+        .collect();
+    let shown =
+        gallery::filter_gallery_with_category(&ui.gallery_order, selected_cat, &terms, |i| {
+            ui.widgets.get(i).map(|w| {
+                let cat_name = cat_names.get(i).map_or("", String::as_str);
+                (
+                    w.manifest.widget.name.as_str(),
+                    w.manifest.widget.description.as_str(),
+                    w.manifest.widget.id.as_str(),
+                    w.category_id.as_str(),
+                    cat_name,
+                )
+            })
+        });
     let items: Vec<GalleryItem> = shown
         .iter()
         .filter_map(|&i| {
@@ -385,6 +409,237 @@ pub fn gallery_layout(ui: &ManagerUiState, width: f32) -> GalleryLayout {
         })
         .collect();
     gallery::layout_gallery(&items, width)
+}
+
+/// 單一類別膠囊項目（供小工具庫篩選列與單一小工具設定頁共用排版與繪製）。
+pub struct CategoryPillSpec {
+    /// 顯示文字
+    pub label: String,
+    /// 可選 6 DIP 彩色標籤圓點色相角（`None` 不畫或中性）
+    pub dot_hue: Option<u16>,
+    /// 是否為目前選中狀態
+    pub selected: bool,
+    /// 是否為次要動作鈕（例如「+ 新增類別」／「刪除類別」）
+    pub is_action: bool,
+    /// 是否為破壞性動作（例如「刪除類別」）
+    pub is_danger: bool,
+    /// 命中區識別碼
+    pub hit: HitId,
+}
+
+/// 計算一組類別膠囊在給定寬度 `max_w` 內的自動換列排版，回傳 `(各膠囊矩形, 總高度)`。
+pub fn layout_category_pills(
+    dwrite: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
+    pills: &[CategoryPillSpec],
+    left: f32,
+    top: f32,
+    max_w: f32,
+) -> (Vec<FocusRect>, f32) {
+    let mut rects = Vec::with_capacity(pills.len());
+    let mut x = left;
+    let mut y = top;
+    let right_limit = left + max_w.max(60.0);
+    for pill in pills {
+        let dot_w = if pill.dot_hue.is_some() { 11.0 } else { 0.0 };
+        let weight = if pill.selected { 600 } else { 400 };
+        let text_w = measure_ui_text(dwrite, &pill.label, 11.5, weight);
+        let w = (text_w + dot_w + 18.0).clamp(44.0, max_w.max(44.0));
+        if x > left && x + w > right_limit + 0.5 {
+            x = left;
+            y += CAT_PILL_H + CAT_PILL_GAP_Y;
+        }
+        rects.push(FocusRect::new(x, y, x + w, y + CAT_PILL_H));
+        x += w + CAT_PILL_GAP_X;
+    }
+    let total_h = if rects.is_empty() {
+        0.0
+    } else {
+        (y + CAT_PILL_H) - top
+    };
+    (rects, total_h)
+}
+
+/// 計算單顆類別膠囊的 `(背景, 外框, 文字, 標籤圓點)` 配色（同時處理一般深淺色、懸停、破壞性與高對比）。
+fn category_pill_colors(
+    colors: &ManagerColors,
+    pill: &CategoryPillSpec,
+    hovered: bool,
+) -> (ColorRgba, ColorRgba, ColorRgba, ColorRgba) {
+    if colors.high_contrast {
+        return if pill.selected {
+            (
+                colors.accent,
+                colors.text_primary,
+                colors.selected_text,
+                colors.selected_text,
+            )
+        } else {
+            (
+                colors.window_bg,
+                colors.text_primary,
+                if pill.is_danger {
+                    colors.danger_text
+                } else {
+                    colors.text_primary
+                },
+                colors.accent,
+            )
+        };
+    }
+    if pill.selected {
+        return (
+            colors.accent,
+            ColorRgba::new(1.0, 1.0, 1.0, 0.18),
+            colors.selected_text,
+            ColorRgba::new(1.0, 1.0, 1.0, 0.96),
+        );
+    }
+    if pill.is_danger {
+        let d = colors.danger_text;
+        let fill = ColorRgba::new(d.r, d.g, d.b, if hovered { 0.18 } else { 0.10 });
+        return (fill, ColorRgba::new(d.r, d.g, d.b, 0.28), d, d);
+    }
+    let fill = if hovered {
+        colors.control_hover
+    } else {
+        colors.control_bg
+    };
+    let border_col = if pill.is_action {
+        ColorRgba::new(colors.accent.r, colors.accent.g, colors.accent.b, 0.36)
+    } else {
+        colors.hairline
+    };
+    let txt = if pill.is_action {
+        colors.link_text
+    } else {
+        colors.text_primary
+    };
+    let dot = pill.dot_hue.map_or(colors.text_muted, |h| {
+        hsl_to_rgba(f32::from(h), 0.78, 0.56, 1.0)
+    });
+    (fill, border_col, txt, dot)
+}
+
+/// 繪製一顆 Apple 風格類別標籤膠囊（支援彩色圓點、選中強調色、懸停微亮與高對比模式）。
+///
+/// # Safety
+/// 呼叫端必須確保 `page.ctx` 位於有效的 Direct2D `BeginDraw`/`EndDraw` 區間內。
+pub unsafe fn draw_category_pill(
+    page: &PageCtx<'_>,
+    pill: &CategoryPillSpec,
+    bounds: FocusRect,
+    hovered: bool,
+) -> Result<(), RenderError> {
+    let ctx = page.ctx;
+    let colors = page.colors;
+    let (bg, border, text_col, dot_col) = category_pill_colors(colors, pill, hovered);
+
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: rect(bounds),
+            radiusX: CAT_PILL_RADIUS,
+            radiusY: CAT_PILL_RADIUS,
+        };
+        ctx.FillRoundedRectangle(&raw const rr, &solid(ctx, bg)?);
+        stroke_inset_rounded(
+            ctx,
+            rect(bounds),
+            CAT_PILL_RADIUS,
+            border,
+            if colors.high_contrast { 1.5 } else { 1.0 },
+        )?;
+        let mut text_left = bounds.left + 9.0;
+        if pill.dot_hue.is_some() {
+            let dot_el = circle(
+                Vector2 {
+                    X: bounds.left + 11.5,
+                    Y: f32::midpoint(bounds.top, bounds.bottom),
+                },
+                3.0,
+            );
+            ctx.FillEllipse(&raw const dot_el, &solid(ctx, dot_col)?);
+            text_left = bounds.left + 18.5;
+        }
+        draw_ui_text(
+            ctx,
+            page.dwrite(),
+            &pill.label,
+            11.5,
+            if pill.selected { 600 } else { 400 },
+            D2D_RECT_F {
+                left: text_left,
+                top: bounds.top,
+                right: bounds.right - 7.0,
+                bottom: bounds.bottom,
+            },
+            text_col,
+            u8::from(pill.dot_hue.is_none()),
+        )?;
+    }
+    Ok(())
+}
+
+/// 建構小工具庫頁首的類別篩選膠囊清單（「全部」＋內建／自訂類別＋「+ 新增類別」＋選中自訂類別時的「刪除類別」）。
+fn gallery_category_pills(ui: &ManagerUiState) -> Vec<CategoryPillSpec> {
+    let mut pills = Vec::new();
+    pills.push(CategoryPillSpec {
+        label: format!("全部 {}", ui.widgets.len()),
+        dot_hue: None,
+        selected: ui.gallery_category.is_none(),
+        is_action: false,
+        is_danger: false,
+        hit: HitId::GalleryCategory(None),
+    });
+    for desc in all_category_descriptors(&ui.custom_categories) {
+        let count = ui
+            .widgets
+            .iter()
+            .filter(|w| w.category_id == desc.id)
+            .count();
+        // 內建空類別（如無第三方時的「未分類」）不佔空間；使用者自訂類別一律顯示方便檢視與管理
+        if !desc.custom && count == 0 && ui.gallery_category.as_deref() != Some(desc.id.as_str()) {
+            continue;
+        }
+        let selected = ui.gallery_category.as_deref() == Some(desc.id.as_str());
+        pills.push(CategoryPillSpec {
+            label: desc.name,
+            dot_hue: desc.color_hue,
+            selected,
+            is_action: false,
+            is_danger: false,
+            hit: HitId::GalleryCategory(Some(desc.id)),
+        });
+    }
+    pills.push(CategoryPillSpec {
+        label: "+ 新增類別".to_string(),
+        dot_hue: None,
+        selected: false,
+        is_action: true,
+        is_danger: false,
+        hit: HitId::GalleryAddCategory,
+    });
+    if let Some(sel_id) = ui.gallery_category.as_deref() {
+        if ui.custom_categories.iter().any(|c| c.id == sel_id) {
+            pills.push(CategoryPillSpec {
+                label: "重新命名…".to_string(),
+                dot_hue: None,
+                selected: false,
+                is_action: true,
+                is_danger: false,
+                hit: HitId::RenameCustomCategory(sel_id.to_string()),
+            });
+            pills.push(CategoryPillSpec {
+                label: "刪除類別".to_string(),
+                dot_hue: None,
+                selected: false,
+                is_action: true,
+                is_danger: true,
+                hit: HitId::GalleryDeleteCategory(sel_id.to_string()),
+            });
+        }
+    }
+    pills
 }
 
 /// 「小工具庫」分頁。回傳內容底端的 Y 座標。
@@ -400,7 +655,15 @@ pub unsafe fn paint_tab_gallery(
     let ctx = page.ctx;
     let colors = page.colors;
     let fixed_top = page.top + ui.content_scroll.current;
-    let list_clip = fixed_top + LIST_OFFSET;
+    let pills = gallery_category_pills(ui);
+    let (pill_rects, cat_bar_h) = layout_category_pills(
+        page.dwrite(),
+        &pills,
+        page.x0,
+        fixed_top + CAT_BAR_OFFSET,
+        page.x1 - page.x0,
+    );
+    let list_clip = fixed_top + CAT_BAR_OFFSET + cat_bar_h + 10.0;
     ui.list_clip_top = list_clip;
     let list_page = PageCtx {
         ctx: page.ctx,
@@ -413,7 +676,7 @@ pub unsafe fn paint_tab_gallery(
     };
     // SAFETY: 呼叫端確保位於有效繪製階段；裁切區間成對推入與彈出。
     unsafe {
-        // 1. 可捲動的清單（裁在搜尋欄下緣）
+        // 1. 可捲動的清單（裁在類別列下緣）
         ctx.PushAxisAlignedClip(
             &D2D_RECT_F {
                 left: page.x0 - 8.0,
@@ -447,6 +710,16 @@ pub unsafe fn paint_tab_gallery(
             id: HitId::GallerySearch,
             rect: rect(field),
         });
+
+        // 4. 類別篩選膠囊列
+        for (pill, bounds) in pills.iter().zip(pill_rects.iter()) {
+            let hovered = ui.hovered.as_ref() == Some(&pill.hit);
+            draw_category_pill(page, pill, *bounds, hovered)?;
+            ui.hits.push(HitZone {
+                id: pill.hit.clone(),
+                rect: rect(*bounds),
+            });
+        }
 
         // 清單捲動後，頁首下緣出現一條分隔線（與 macOS 工具列相同）
         if ui.content_scroll.current > 0.5 {
@@ -585,7 +858,13 @@ unsafe fn paint_no_results(
     let (title, caption) = if searching {
         (
             format!("找不到符合「{}」的小工具", ui.gallery_query.trim()),
-            "請試試其他名稱、說明或套件 ID；按 Esc 清除搜尋。",
+            "請試試其他名稱、類別、說明或套件 ID；按 Esc 清除搜尋。",
+        )
+    } else if let Some(cat_id) = ui.gallery_category.as_deref() {
+        let cat = resolve_category_descriptor(cat_id, &ui.custom_categories);
+        (
+            format!("「{}」目前沒有小工具", cat.name),
+            "點選任一小工具的「設定…」，即可將它指派到此類別。",
         )
     } else {
         (
@@ -715,40 +994,141 @@ unsafe fn paint_block_header(
             text_right = remove.left - 12.0;
         }
         if visible_block {
-            let text_left = page.x0 + CARD_PAD + 40.0;
-            draw_ui_text(
-                ctx,
-                page.dwrite(),
-                &manifest.widget.name,
-                13.0,
-                600,
-                D2D_RECT_F {
-                    left: text_left,
-                    top: top + 11.0,
-                    right: text_right,
-                    bottom: top + 29.0,
-                },
-                colors.text_primary,
-                0,
-            )?;
-            draw_ui_text(
-                ctx,
-                page.dwrite(),
-                &manifest.widget.description,
-                12.0,
-                400,
-                D2D_RECT_F {
-                    left: text_left,
-                    top: top + 28.0,
-                    right: text_right,
-                    bottom: top + 44.0,
-                },
-                colors.text_secondary,
-                0,
-            )?;
+            paint_block_header_text(page, ui, entry, top, text_right)?;
         }
     }
     Ok(())
+}
+
+/// 繪製小工具庫區塊標題列的名稱、內嵌類別標籤與單行說明。
+unsafe fn paint_block_header_text(
+    page: &PageCtx<'_>,
+    ui: &ManagerUiState,
+    entry: &ManagerWidgetEntry,
+    top: f32,
+    text_right: f32,
+) -> Result<(), RenderError> {
+    let ctx = page.ctx;
+    let colors = page.colors;
+    let manifest = &entry.manifest;
+    let text_left = page.x0 + CARD_PAD + 40.0;
+    let name_w = measure_ui_text(page.dwrite(), &manifest.widget.name, 13.0, 600);
+    let cat_desc = resolve_category_descriptor(&entry.category_id, &ui.custom_categories);
+    let tag_text_w = measure_ui_text(page.dwrite(), &cat_desc.name, 10.0, 400);
+    let tag_dot_w = if cat_desc.color_hue.is_some() {
+        9.0
+    } else {
+        0.0
+    };
+    let tag_w = tag_text_w + tag_dot_w + 12.0;
+    let tag_left = text_left + name_w + 8.0;
+    let show_tag = tag_left + tag_w <= text_right;
+    let name_right = if show_tag {
+        (tag_left - 6.0).max(text_left + 20.0)
+    } else {
+        text_right
+    };
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        draw_ui_text(
+            ctx,
+            page.dwrite(),
+            &manifest.widget.name,
+            13.0,
+            600,
+            D2D_RECT_F {
+                left: text_left,
+                top: top + 11.0,
+                right: name_right,
+                bottom: top + 29.0,
+            },
+            colors.text_primary,
+            0,
+        )?;
+        if show_tag {
+            draw_inline_category_badge(page, &cat_desc, tag_left, top + 12.0, tag_w)?;
+        }
+        draw_ui_text(
+            ctx,
+            page.dwrite(),
+            &manifest.widget.description,
+            12.0,
+            400,
+            D2D_RECT_F {
+                left: text_left,
+                top: top + 28.0,
+                right: text_right,
+                bottom: top + 44.0,
+            },
+            colors.text_secondary,
+            0,
+        )
+    }
+}
+
+/// 繪製小工具庫區塊標題旁的小巧類別標籤徽章。
+unsafe fn draw_inline_category_badge(
+    page: &PageCtx<'_>,
+    cat_desc: &deskkit_common::CategoryDescriptor,
+    left: f32,
+    top: f32,
+    width: f32,
+) -> Result<(), RenderError> {
+    let ctx = page.ctx;
+    let colors = page.colors;
+    let tag_rect = D2D_RECT_F {
+        left,
+        top,
+        right: left + width,
+        bottom: top + 16.0,
+    };
+    let tag_rr = D2D1_ROUNDED_RECT {
+        rect: tag_rect,
+        radiusX: 8.0,
+        radiusY: 8.0,
+    };
+    let (tag_bg, tag_border, tag_txt) = if colors.high_contrast {
+        (colors.window_bg, colors.text_primary, colors.text_primary)
+    } else {
+        (colors.control_bg, colors.hairline, colors.text_secondary)
+    };
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        ctx.FillRoundedRectangle(&raw const tag_rr, &solid(ctx, tag_bg)?);
+        stroke_inset_rounded(ctx, tag_rect, 8.0, tag_border, 0.8)?;
+        let mut t_left = tag_rect.left + 6.0;
+        if let Some(hue) = cat_desc.color_hue {
+            let dot_col = if colors.high_contrast {
+                colors.accent
+            } else {
+                hsl_to_rgba(f32::from(hue), 0.78, 0.56, 1.0)
+            };
+            let dot = circle(
+                Vector2 {
+                    X: tag_rect.left + 8.5,
+                    Y: f32::midpoint(tag_rect.top, tag_rect.bottom),
+                },
+                2.5,
+            );
+            ctx.FillEllipse(&raw const dot, &solid(ctx, dot_col)?);
+            t_left = tag_rect.left + 14.0;
+        }
+        draw_ui_text(
+            ctx,
+            page.dwrite(),
+            &cat_desc.name,
+            10.0,
+            400,
+            D2D_RECT_F {
+                left: t_left,
+                top: tag_rect.top,
+                right: tag_rect.right - 4.0,
+                bottom: tag_rect.bottom,
+            },
+            tag_txt,
+            0,
+        )
+    }
 }
 
 /// 載入失敗或不相容：顯示原因，並直接附上「重新安裝…」與「解除安裝」按鈕（不畫空白縮圖）。

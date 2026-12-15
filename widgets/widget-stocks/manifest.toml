@@ -9,6 +9,7 @@ default_size = "medium_4x2"
 description = "台股與美股報價、漲跌幅與走勢"
 author = "DeskKit Official"
 accent_color = "#30D158"
+category = "life"
 
 [permissions]
 telemetry = []

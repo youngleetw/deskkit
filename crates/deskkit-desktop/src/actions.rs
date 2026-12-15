@@ -6,26 +6,34 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
+use std::os::windows::ffi::OsStringExt;
 
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DEFAULT_GUI_FONT,
+    DEFAULT_PITCH, DeleteObject, FF_DONTCARE, FW_NORMAL, GetStockObject, OUT_DEFAULT_PRECIS,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND,
-    MB_TOPMOST, MSG, MessageBoxW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNORMAL,
-    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CLOSE,
-    WM_COMMAND, WM_NCCREATE, WM_SETFONT, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_POPUPWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, MB_ICONERROR, MB_OK,
+    MB_SETFOREGROUND, MB_TOPMOST, MSG, MessageBoxW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN,
+    SW_SHOWNORMAL, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, WM_CLOSE, WM_COMMAND, WM_NCCREATE, WM_SETFONT,
+    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_POPUPWINDOW,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -74,15 +82,36 @@ pub fn lock_workstation() -> bool {
     unsafe { LockWorkStation().is_ok() }
 }
 
-/// 以標準使用者權限安全開啟 Windows 工作管理員。
+/// 解析 `%SystemRoot%\System32\taskmgr.exe` 的絕對路徑（避免相對名稱受 `PATH` 或目前目錄劫持）。
+#[must_use]
+fn system_task_manager_path() -> Option<std::path::PathBuf> {
+    let mut buf = [0u16; 260];
+    // SAFETY: `buf` 為有效可寫的 UTF-16 緩衝區；`GetSystemDirectoryW` 最多寫入 `buf.len()` 個元素。
+    let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    let sys_dir = if len > 0 && len < buf.len() {
+        std::path::PathBuf::from(OsString::from_wide(&buf[..len]))
+    } else if let Ok(root) = std::env::var("SystemRoot") {
+        std::path::PathBuf::from(root).join("System32")
+    } else {
+        std::path::PathBuf::from(r"C:\Windows\System32")
+    };
+    let candidate = sys_dir.join("taskmgr.exe");
+    candidate.is_file().then_some(candidate)
+}
+
+/// 以標準使用者權限安全開啟 Windows 工作管理員（強制以 `System32` 絕對路徑啟動，防止 PATH 劫持）。
 #[must_use]
 pub fn open_task_manager() -> bool {
-    // SAFETY: 呼叫 `ShellExecuteW` 啟動系統內建 `taskmgr.exe`。
+    let Some(path) = system_task_manager_path() else {
+        return false;
+    };
+    let wide = HSTRING::from(path.as_os_str());
+    // SAFETY: `wide` 為已驗證存在於系統目錄的絕對路徑（NUL 結尾 UTF-16），存活至 `ShellExecuteW` 返回。
     let res = unsafe {
         ShellExecuteW(
             None,
             w!("open"),
-            w!("taskmgr.exe"),
+            PCWSTR(wide.as_ptr()),
             PCWSTR::null(),
             PCWSTR::null(),
             SW_SHOWNORMAL,
@@ -162,9 +191,23 @@ struct NoteDialogState {
 
 /// 彈出非常駐 Windows 標準 `EDIT` 輸入視窗（完整支援中文 IME、選取與 Enter/Esc），送出後立即銷毀釋放全部資源。
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn show_note_input_dialog(title: &str) -> Option<String> {
-    // SAFETY: 建立獨立模態輸入對話框並在迴圈結束前 `DestroyWindow` 與釋放 `Box<NoteDialogState>`。
+    show_text_input_dialog(0, title, "", "新增 (Enter)", false)
+}
+
+/// 彈出 DPI 感知的非常駐文字輸入視窗（支援預填文字、自訂送出按鈕文案、父視窗置中與深色標題列），
+/// 適用於新增待辦、建立自訂類別或重新命名既有類別；送出或取消後立即銷毀釋放全部資源。
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn show_text_input_dialog(
+    owner_hwnd: isize,
+    title: &str,
+    initial_text: &str,
+    confirm_label: &str,
+    dark_mode: bool,
+) -> Option<String> {
+    const EM_SETSEL: u32 = 0x00B1;
+    // SAFETY: 建立獨立模態輸入對話框並在迴圈結束前 `DestroyWindow`、釋放自訂字型與 `Box<NoteDialogState>`。
     unsafe {
         let hinstance = GetModuleHandleW(PCWSTR::null()).ok()?;
         let wc = WNDCLASSEXW {
@@ -183,22 +226,23 @@ pub fn show_note_input_dialog(title: &str) -> Option<String> {
         });
         let state_ptr = Box::into_raw(state);
 
-        let dlg_w = 400;
-        let dlg_h = 140;
-        let x = (GetSystemMetrics(SM_CXSCREEN) - dlg_w) / 2;
-        let y = (GetSystemMetrics(SM_CYSCREEN) - dlg_h) / 2;
+        let owner = if owner_hwnd != 0 {
+            Some(HWND(owner_hwnd as *mut c_void))
+        } else {
+            None
+        };
         let title_w = HSTRING::from(title);
 
         let hwnd = match CreateWindowExW(
             WS_EX_TOPMOST,
             NOTE_DIALOG_CLASS,
             PCWSTR(title_w.as_ptr()),
-            WS_POPUPWINDOW | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-            x,
-            y,
-            dlg_w,
-            dlg_h,
-            None,
+            WS_POPUPWINDOW | WS_CAPTION | WS_SYSMENU,
+            0,
+            0,
+            400,
+            140,
+            owner,
             None,
             Some(hinstance.into()),
             Some(state_ptr.cast::<c_void>()),
@@ -210,7 +254,81 @@ pub fn show_note_input_dialog(title: &str) -> Option<String> {
             }
         };
 
-        let font = GetStockObject(DEFAULT_GUI_FONT);
+        if dark_mode {
+            let enabled: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&raw const enabled).cast::<c_void>(),
+                u32::try_from(std::mem::size_of::<i32>()).unwrap_or(4),
+            );
+        }
+
+        let dpi = {
+            let d = GetDpiForWindow(hwnd);
+            if d == 0 { 96 } else { d }
+        };
+        let scale = |dip: i32| -> i32 {
+            let scaled = (i64::from(dip) * i64::from(dpi) + 48)
+                .div_euclid(96)
+                .clamp(1, i64::from(i32::MAX));
+            i32::try_from(scaled).unwrap_or(dip)
+        };
+
+        let dlg_w = scale(420);
+        let dlg_h = scale(146);
+        let (x, y) = if let Some(owner_h) = owner {
+            let mut rc = RECT::default();
+            if GetWindowRect(owner_h, &raw mut rc).is_ok() {
+                (
+                    rc.left + ((rc.right - rc.left) - dlg_w) / 2,
+                    rc.top + ((rc.bottom - rc.top) - dlg_h) / 2,
+                )
+            } else {
+                (
+                    (GetSystemMetrics(SM_CXSCREEN) - dlg_w) / 2,
+                    (GetSystemMetrics(SM_CYSCREEN) - dlg_h) / 2,
+                )
+            }
+        } else {
+            (
+                (GetSystemMetrics(SM_CXSCREEN) - dlg_w) / 2,
+                (GetSystemMetrics(SM_CYSCREEN) - dlg_h) / 2,
+            )
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x.max(0),
+            y.max(0),
+            dlg_w,
+            dlg_h,
+            windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+        );
+
+        let custom_font = CreateFontW(
+            -scale(14),
+            0,
+            0,
+            0,
+            i32::try_from(FW_NORMAL.0).unwrap_or(400),
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
+            w!("Segoe UI"),
+        );
+        let font_handle = if custom_font.0.is_null() {
+            GetStockObject(DEFAULT_GUI_FONT).0 as usize
+        } else {
+            custom_font.0 as usize
+        };
+
         if let Ok(edit) = CreateWindowExW(
             WS_EX_CLIENTEDGE,
             w!("EDIT"),
@@ -222,10 +340,10 @@ pub fn show_note_input_dialog(title: &str) -> Option<String> {
                 | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
                     u32::try_from(ES_AUTOHSCROLL).unwrap_or(0),
                 ),
-            16,
-            18,
-            352,
-            28,
+            scale(16),
+            scale(18),
+            scale(372),
+            scale(30),
             Some(hwnd),
             Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
                 ID_EDIT_NOTE as *mut c_void,
@@ -233,30 +351,31 @@ pub fn show_note_input_dialog(title: &str) -> Option<String> {
             Some(hinstance.into()),
             None,
         ) {
-            let _ = SendMessageW(
-                edit,
-                WM_SETFONT,
-                Some(WPARAM(font.0 as usize)),
-                Some(LPARAM(1)),
-            );
+            let _ = SendMessageW(edit, WM_SETFONT, Some(WPARAM(font_handle)), Some(LPARAM(1)));
+            if !initial_text.is_empty() {
+                let init_w = HSTRING::from(initial_text);
+                let _ = SetWindowTextW(edit, PCWSTR(init_w.as_ptr()));
+                let _ = SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            }
             (*state_ptr).edit_hwnd = edit;
             let _ = SetFocus(Some(edit));
         }
 
+        let ok_w = HSTRING::from(confirm_label);
         if let Ok(ok_btn) = CreateWindowExW(
             windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE::default(),
             w!("BUTTON"),
-            w!("新增 (Enter)"),
+            PCWSTR(ok_w.as_ptr()),
             WS_CHILD
                 | WS_VISIBLE
                 | WS_TABSTOP
                 | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
                     u32::try_from(BS_DEFPUSHBUTTON).unwrap_or(1),
                 ),
-            184,
-            58,
-            92,
-            30,
+            scale(194),
+            scale(60),
+            scale(98),
+            scale(32),
             Some(hwnd),
             Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
                 ID_BTN_OK as *mut c_void,
@@ -267,7 +386,7 @@ pub fn show_note_input_dialog(title: &str) -> Option<String> {
             let _ = SendMessageW(
                 ok_btn,
                 WM_SETFONT,
-                Some(WPARAM(font.0 as usize)),
+                Some(WPARAM(font_handle)),
                 Some(LPARAM(1)),
             );
         }
@@ -282,10 +401,10 @@ pub fn show_note_input_dialog(title: &str) -> Option<String> {
                 | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
                     u32::try_from(BS_PUSHBUTTON).unwrap_or(0),
                 ),
-            284,
-            58,
-            84,
-            30,
+            scale(300),
+            scale(60),
+            scale(88),
+            scale(32),
             Some(hwnd),
             Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
                 ID_BTN_CANCEL as *mut c_void,
@@ -296,7 +415,7 @@ pub fn show_note_input_dialog(title: &str) -> Option<String> {
             let _ = SendMessageW(
                 cancel_btn,
                 WM_SETFONT,
-                Some(WPARAM(font.0 as usize)),
+                Some(WPARAM(font_handle)),
                 Some(LPARAM(1)),
             );
         }
@@ -304,6 +423,9 @@ pub fn show_note_input_dialog(title: &str) -> Option<String> {
         let _ = EnableWindow(hwnd, true);
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(hwnd);
+        if !(*state_ptr).edit_hwnd.0.is_null() {
+            let _ = SetFocus(Some((*state_ptr).edit_hwnd));
+        }
 
         let mut msg = MSG::default();
         while !(*state_ptr).done && GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
@@ -331,6 +453,9 @@ pub fn show_note_input_dialog(title: &str) -> Option<String> {
         let result = (*state_ptr).submitted.take();
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
+        if !custom_font.0.is_null() {
+            let _ = DeleteObject(custom_font.into());
+        }
         drop(Box::from_raw(state_ptr));
         result
     }

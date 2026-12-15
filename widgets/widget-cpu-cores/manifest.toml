@@ -9,6 +9,7 @@ default_size = "medium_4x2"
 description = "逐一顯示每個處理器核心的即時負載與目前頻率，一眼看出是單一核心滿載還是整體忙碌"
 author = "DeskKit Official"
 accent_color = "#0A84FF"
+category = "system"
 
 [permissions]
 telemetry = ["cpu.utility", "cpu.cores", "sensors.thermal"]

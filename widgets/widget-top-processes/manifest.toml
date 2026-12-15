@@ -9,6 +9,7 @@ default_size = "medium_4x2"
 description = "列出目前最耗處理器或記憶體的應用程式，同一個程式的多個處理序會合併計算"
 author = "DeskKit Official"
 accent_color = "#FF9F0A"
+category = "system"
 
 [permissions]
 telemetry = ["process.top", "memory.detail"]

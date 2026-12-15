@@ -141,6 +141,8 @@ pub struct PaintResourceCache {
     /// 卡片外形幾何快取（鍵為矩形與半徑的 1/4 DIP 量化值）；幾何與裝置無關，
     /// 拖移或動畫期間逐幀重繪時不必重建貝茲路徑
     squircles: HashMap<[i32; 5], ID2D1PathGeometry1>,
+    /// 本幀動態全玻璃模式下的文字輕量對比微陰影強度（0.0 = 關閉，高對比恆為 0.0）
+    text_shadow_alpha: std::cell::Cell<f32>,
 }
 
 impl PaintResourceCache {
@@ -195,6 +197,7 @@ impl PaintResourceCache {
             round_stroke,
             layout_engine: LayoutEngine::new(),
             squircles: HashMap::with_capacity(8),
+            text_shadow_alpha: std::cell::Cell::new(0.0),
         }
     }
 }
@@ -761,6 +764,7 @@ unsafe fn draw_packet_into_context(
     wallpaper: Option<&WallpaperBlurCache>,
 ) -> Result<(), RenderError> {
     // 高對比：卡片與管理中心同樣取自 Windows 的系統色（預覽可注入固定配色）
+    let dominant_tint = wallpaper.map(WallpaperBlurCache::dominant_tint);
     let base_palette = if packet.theme == deskkit_common::ThemeMode::HighContrast {
         ThemePalette::high_contrast_from(
             &packet
@@ -768,13 +772,11 @@ unsafe fn draw_packet_into_context(
                 .unwrap_or_else(crate::HighContrastPalette::from_system),
         )
     } else {
-        ThemePalette::for_mode_with_tint(
-            packet.theme,
-            wallpaper.map(WallpaperBlurCache::dominant_tint),
-        )
+        ThemePalette::for_mode_with_tint(packet.theme, dominant_tint)
     };
+    let backdrop_luma = dominant_tint.map(|c| c.r * 0.299 + c.g * 0.587 + c.b * 0.114);
     let palette = base_palette
-        .apply_widget_tone(packet.theme, packet.tone)
+        .apply_widget_tone_with_backdrop(packet.theme, packet.tone, backdrop_luma)
         .apply_sonoma_fade(packet.sonoma_fade);
 
     // SAFETY: 呼叫端保證位於有效的 `BeginDraw` / `EndDraw` 區間內。
@@ -976,17 +978,28 @@ unsafe fn draw_packet_into_context(
             ctx.DrawGeometry(&rim_shape, &border_brush, 1.0, None);
         }
 
-        // 4. 逐一繪製排版後的扁平原語
-        for primitive in primitives {
-            draw_primitive(
-                ctx,
-                gpu,
-                resources,
-                primitive,
-                &palette,
-                &packet.button_states,
-            )?;
-        }
+        // 4. 逐一繪製排版後的扁平原語（動態全玻璃模式啟用輕量單偏移文字對比微陰影，零模糊著色器成本）
+        let shadow_alpha = if palette.high_contrast {
+            0.0
+        } else {
+            palette.text_shadow_alpha
+        };
+        resources.text_shadow_alpha.set(shadow_alpha);
+        let draw_result: Result<(), RenderError> = (|| {
+            for primitive in primitives {
+                draw_primitive(
+                    ctx,
+                    gpu,
+                    resources,
+                    primitive,
+                    &palette,
+                    &packet.button_states,
+                )?;
+            }
+            Ok(())
+        })();
+        resources.text_shadow_alpha.set(0.0);
+        draw_result?;
 
         // 5. 若屬於 Smart Stack 堆疊，於卡片右側邊緣繪製 Apple 風格極簡垂直圓點指示器
         if let Some((active_idx, total)) = packet.stack_indicator {
@@ -1011,13 +1024,14 @@ unsafe fn draw_packet_into_context(
     }
 }
 
-/// 由卡片調色盤推導圖示繪製表面語境（高對比強制單色；淺色卡自動調整雲朵對比）。
+/// 由卡片調色盤推導圖示繪製表面語境（高對比強制單色；淺色／高霧白卡自動切換深對比雲色）。
 fn icon_surface_for(palette: &ThemePalette) -> IconSurface {
-    let luma =
-        palette.surface_bg.r * 0.299 + palette.surface_bg.g * 0.587 + palette.surface_bg.b * 0.114;
+    let text_luma = palette.text_primary.r * 0.299
+        + palette.text_primary.g * 0.587
+        + palette.text_primary.b * 0.114;
     IconSurface {
         high_contrast: palette.high_contrast,
-        light_surface: !palette.high_contrast && luma > 0.55,
+        light_surface: !palette.high_contrast && text_luma < 0.45,
     }
 }
 
@@ -2124,6 +2138,25 @@ unsafe fn draw_text(
             tabular_nums,
         );
         resources.fonts.soften_cjk_runs(&layout, &wide, weight);
+
+        let shadow_alpha = resources.text_shadow_alpha.get();
+        if shadow_alpha > 0.01 {
+            let text_luma = color.r * 0.299 + color.g * 0.587 + color.b * 0.114;
+            if text_luma >= 0.48 {
+                let shadow_col =
+                    ColorRgba::new(0.0, 0.0, 0.0, (shadow_alpha * color.a).clamp(0.0, 0.28));
+                let shadow_brush = make_brush(ctx, shadow_col)?;
+                ctx.DrawTextLayout(
+                    Vector2 {
+                        X: rect.left,
+                        Y: rect.top + 0.75,
+                    },
+                    &layout,
+                    &shadow_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+        }
 
         let brush = make_brush(ctx, color)?;
         ctx.DrawTextLayout(

@@ -9,6 +9,7 @@ default_size = "small_2x2"
 description = "今天、本週、本月、今年各自過了多少，還剩多少"
 author = "DeskKit Official"
 accent_color = "#FF9500"
+category = "time"
 
 [permissions]
 telemetry = []

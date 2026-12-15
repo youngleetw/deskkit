@@ -8,19 +8,19 @@
 /dist/
 /out/
 
-# Local Logs & Runtime Data
+# Local Logs, Runtime Data & Secrets
 *.log
 *.dmp
 /logs/
 /userdata/
-webview-profile/
-
-# Secrets & Certificates
-.env*
+/secrets/
+/webview-profile/
+.env
+.env.*
 *.pem
 *.key
 *.pfx
-secrets/
+*.p12
 
 # IDEs & Editors
 .vscode/*

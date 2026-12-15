@@ -9,6 +9,7 @@ default_size = "medium_4x2"
 description = "即時上傳、下載速度與走勢"
 author = "DeskKit Official"
 accent_color = "#32ADE6"
+category = "system"
 
 [permissions]
 telemetry = ["network.throughput", "network.interfaces", "network.wifi", "network.latency"]

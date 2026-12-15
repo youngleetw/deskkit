@@ -9,6 +9,7 @@ default_size = "medium_4x2"
 description = "專注與休息的倒數計時"
 author = "DeskKit Official"
 accent_color = "#FF453A"
+category = "time"
 
 [permissions]
 telemetry = []

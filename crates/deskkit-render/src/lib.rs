@@ -34,7 +34,7 @@ pub use manager_center::{
     ManagerCenterInput, ManagerCenterResult, ManagerConsentView, ManagerHostCallbacks,
     ManagerHostEvent, ManagerPreviewFocus, ManagerPreviewOverlay, ManagerTaskStatus,
     ManagerThumbnail, ManagerThumbnailRequest, ManagerThumbnailStats, ManagerWidgetEntry,
-    ManagerWidgetUpdate, UNDO_REMOVAL_WINDOW, manager_thumbnail_requests,
+    ManagerWidgetUpdate, TextPromptRequest, UNDO_REMOVAL_WINDOW, manager_thumbnail_requests,
     render_manager_preview_png, render_manager_preview_png_with, show_manager_center,
 };
 pub use painter::{OffscreenRenderer, PaintResourceCache, WidgetSurface};

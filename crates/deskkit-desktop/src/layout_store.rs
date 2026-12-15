@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use deskkit_common::atomic_file::{commit_replace, sibling_with_suffix, write_synced};
-use deskkit_common::{ThemeMode, WidgetSize, WidgetToneConfig};
+use deskkit_common::{
+    CustomCategory, ThemeMode, WidgetSize, WidgetToneConfig, effective_category_id,
+    sanitize_categories,
+};
 use serde::{Deserialize, Serialize};
 
 /// 持久化佈局格式版本號。
@@ -148,6 +151,12 @@ pub struct PersistedLayout {
     /// 單一小工具色調覆寫（依 `widget.id` 索引；未列出的小工具跟隨 [`Self::widget_tone`]）
     #[serde(default)]
     pub widget_tones: HashMap<String, WidgetToneConfig>,
+    /// 使用者自訂的小工具類別清單
+    #[serde(default)]
+    pub custom_categories: Vec<CustomCategory>,
+    /// 單一小工具的類別覆寫（依 `widget.id` 索引；值為內建鍵或 `custom:*` ID）
+    #[serde(default)]
+    pub widget_categories: HashMap<String, String>,
 }
 
 impl Default for PersistedLayout {
@@ -169,6 +178,8 @@ impl Default for PersistedLayout {
             notes: Vec::new(),
             widget_tone: WidgetToneConfig::default(),
             widget_tones: HashMap::new(),
+            custom_categories: Vec::new(),
+            widget_categories: HashMap::new(),
         }
     }
 }
@@ -182,6 +193,21 @@ impl PersistedLayout {
             .copied()
             .unwrap_or(self.widget_tone)
             .sanitized()
+    }
+
+    /// 取得指定小工具目前生效的類別 ID（有使用者覆寫時優先使用，否則依 Manifest 或內建映射推斷）。
+    #[must_use]
+    pub fn effective_category_for<'a>(
+        &'a self,
+        widget_id: &str,
+        manifest_category: &str,
+    ) -> &'a str {
+        effective_category_id(
+            widget_id,
+            manifest_category,
+            &self.custom_categories,
+            &self.widget_categories,
+        )
     }
 }
 
@@ -239,9 +265,13 @@ pub fn parse_and_migrate_layout(raw: &str) -> Option<PersistedLayout> {
             // 故改回尚未引導的狀態，由宿主在下次啟動時填入起始組合。已有明確清單者維持原樣。
             parsed.onboarding_completed = !parsed.enabled_widgets.is_empty();
             parsed.schema_version = LAYOUT_SCHEMA_VERSION;
+            sanitize_categories(&mut parsed.custom_categories, &mut parsed.widget_categories);
             Some(parsed)
         }
-        v if v == LAYOUT_SCHEMA_VERSION => Some(parsed),
+        v if v == LAYOUT_SCHEMA_VERSION => {
+            sanitize_categories(&mut parsed.custom_categories, &mut parsed.widget_categories);
+            Some(parsed)
+        }
         _ => None,
     }
 }

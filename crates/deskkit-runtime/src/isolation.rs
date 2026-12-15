@@ -571,19 +571,11 @@ impl HttpTrafficQuota {
     }
 }
 
-/// 檢查目標主機名稱是否屬於本機回環或雲端中繼資料位址（防範 SSRF）。
+/// 檢查目標主機名稱是否屬於本機回環、內網、私有網段或雲端中繼資料位址（防範 SSRF；
+/// 直接委派予 [`deskkit_common::net_guard::is_blocked_host_literal`] 統一規則）。
 #[must_use]
 pub fn is_blocked_ssrf_host(host: &str) -> bool {
-    let lower = host.trim().to_ascii_lowercase();
-    lower == "localhost"
-        || lower == "::1"
-        || lower == "[::1]"
-        || lower.starts_with("127.")
-        || lower.starts_with("169.254.")
-        || lower == "0.0.0.0"
-        || Path::new(&lower)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("local"))
+    deskkit_common::net_guard::is_blocked_host_literal(host)
 }
 
 #[cfg(test)]

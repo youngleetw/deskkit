@@ -27,7 +27,7 @@ pub enum ToneSliderKind {
     Hue,
     /// 著色強度（0%..=100%）
     Strength,
-    /// 卡片玻璃不透明度（55%..=100%）
+    /// 卡片玻璃不透明度（18%..=100%）
     Opacity,
 }
 
@@ -117,7 +117,8 @@ impl ToneSliderKind {
                 let was_enabled = next.enabled;
                 next.hue_deg = value.clamp(0.0, 360.0).round() as u16;
                 next.enabled = true;
-                if next.is_graphite() {
+                if next.is_frost_white() || next.is_graphite() {
+                    next.frost_white = false;
                     next.saturation_pct = DEFAULT_TINT_SATURATION_PCT;
                 }
                 if !was_enabled || next.strength_pct == 0 {
@@ -145,9 +146,9 @@ pub const SLIDER_ROW_H: f32 = 40.0;
 /// 即時質感預覽列高度（DIP）。
 pub const PREVIEW_ROW_H: f32 = 62.0;
 
-/// 色盤圓點直徑與中心距（DIP；`18 + 2*(1+2) = 24.0 < 25.5`，確保相鄰焦點環零重疊）。
+/// 色盤圓點直徑與中心距（DIP；12 顆：`18 + 2*(1+2) = 24.0 < 25.0`，確保相鄰焦點環零重疊）。
 pub const SWATCH_DIAMETER: f32 = 18.0;
-pub const SWATCH_PITCH: f32 = 25.5;
+pub const SWATCH_PITCH: f32 = 25.0;
 
 /// 依軌道上的水平比例 `0.0..=1.0` 更新 [`WidgetToneConfig`]。
 #[must_use]
@@ -164,7 +165,8 @@ pub fn apply_slider_ratio(
             let was_enabled = next.enabled;
             next.hue_deg = (r * 360.0).round() as u16;
             next.enabled = true;
-            if next.is_graphite() {
+            if next.is_frost_white() || next.is_graphite() {
+                next.frost_white = false;
                 next.saturation_pct = DEFAULT_TINT_SATURATION_PCT;
             }
             if !was_enabled || next.strength_pct == 0 {
@@ -194,7 +196,8 @@ pub fn step_slider(tone: WidgetToneConfig, kind: ToneSliderKind, delta: i32) -> 
             let v = (i32::from(next.hue_deg) + delta).clamp(0, 360);
             next.hue_deg = u16::try_from(v).unwrap_or(0);
             next.enabled = true;
-            if next.is_graphite() {
+            if next.is_frost_white() || next.is_graphite() {
+                next.frost_white = false;
                 next.saturation_pct = DEFAULT_TINT_SATURATION_PCT;
             }
             if !was_enabled || next.strength_pct == 0 {
@@ -234,15 +237,17 @@ pub fn tone_summary_text(tone: WidgetToneConfig) -> String {
             .map_or_else(|| format!("色相 {}°", s.hue_deg), |sw| sw.name.to_string()),
         None => format!("自訂 {}°", s.hue_deg),
     };
+    let opacity_text = if s.is_liquid_glass() {
+        format!("動態全玻璃 {}%", s.opacity_pct)
+    } else {
+        format!("不透明度 {}%", s.opacity_pct)
+    };
     if !s.enabled || s.strength_pct == 0 {
-        format!("原色 · 不透明度 {}%", s.opacity_pct)
+        format!("原色 · {opacity_text}")
     } else if s.opacity_pct == DEFAULT_CARD_OPACITY_PCT {
         format!("{color_label} · 強度 {}%", s.strength_pct)
     } else {
-        format!(
-            "{color_label} · 強度 {}% · 不透明度 {}%",
-            s.strength_pct, s.opacity_pct
-        )
+        format!("{color_label} · 強度 {}% · {opacity_text}", s.strength_pct)
     }
 }
 
@@ -292,6 +297,7 @@ mod tests {
             saturation_pct: 90,
             strength_pct: 95,
             opacity_pct: 100,
+            frost_white: false,
         };
         let next = apply_slider_ratio(stale, ToneSliderKind::Hue, 0.25);
         assert!(next.enabled);
@@ -319,7 +325,7 @@ mod tests {
 
     #[test]
     fn swatch_pitch_clears_compact_focus_ring_without_overlap() {
-        // 18 DIP 圓點 + 兩側 (1.0 gap + 2.0 ring) = 24.0 DIP，嚴格小於 25.5 DIP 中心距
+        // 18 DIP 圓點 + 兩側 (1.0 gap + 2.0 ring) = 24.0 DIP，嚴格小於 25.0 DIP 中心距
         let outer_diameter = SWATCH_DIAMETER + 2.0 * (1.0 + 2.0);
         assert!(outer_diameter < SWATCH_PITCH);
     }

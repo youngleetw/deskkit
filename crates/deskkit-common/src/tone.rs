@@ -16,8 +16,10 @@ pub const DEFAULT_TINT_SATURATION_PCT: u8 = 84;
 pub const DEFAULT_TINT_STRENGTH_PCT: u8 = 42;
 /// 預設卡片不透明度百分比（100% = 完全沿用主題預設值）。
 pub const DEFAULT_CARD_OPACITY_PCT: u8 = 100;
-/// 卡片不透明度下限百分比（確保文字在明亮桌布上仍具足夠可讀性）。
-pub const MIN_CARD_OPACITY_PCT: u8 = 55;
+/// 卡片不透明度下限百分比（18% = 動態全玻璃 Liquid Glass 極致通透檔位）。
+pub const MIN_CARD_OPACITY_PCT: u8 = 18;
+/// 進入「動態全玻璃（Liquid Glass）」增強折射與文字微陰影保護的不透明度閾值百分比。
+pub const LIQUID_GLASS_THRESHOLD_PCT: u8 = 52;
 /// 石墨灰（中性無彩度）的最大飽和度百分比閾值（色盤、調色盤與滑桿統一使用此常數）。
 pub const GRAPHITE_MAX_SATURATION_PCT: u8 = 6;
 
@@ -44,65 +46,84 @@ pub struct TintSwatch {
     pub name: &'static str,
     /// `None` 表示「原色／自動（關閉自訂色調）」；`Some((hue_deg, saturation_pct))` 為預設色調
     pub hs: Option<(u16, u8)>,
+    /// 是否為純白／霧白（Frost White）無彩色高明度玻璃色票
+    pub frost_white: bool,
     /// 色盤圓點顯示的參考色（sRGB 0..=255）
     pub preview_rgb: (u8, u8, u8),
 }
 
-/// 精選色盤（對齊 Apple System Settings Accent / Widget Tint 調色語言）。
-pub const TINT_SWATCHES: [TintSwatch; 11] = [
+/// 精選色盤（12 顆，對齊 Apple System Settings Accent / Liquid Glass 調色語言，含「純白」霧白玻璃）。
+pub const TINT_SWATCHES: [TintSwatch; 12] = [
     TintSwatch {
         name: "原色",
         hs: None,
+        frost_white: false,
         preview_rgb: (142, 142, 147),
+    },
+    TintSwatch {
+        name: "純白",
+        hs: Some((210, 0)),
+        frost_white: true,
+        preview_rgb: (248, 250, 255),
     },
     TintSwatch {
         name: "海藍",
         hs: Some((211, 95)),
+        frost_white: false,
         preview_rgb: (10, 132, 255),
     },
     TintSwatch {
         name: "靛藍",
         hs: Some((241, 74)),
+        frost_white: false,
         preview_rgb: (94, 92, 230),
     },
     TintSwatch {
         name: "紫羅蘭",
         hs: Some((280, 72)),
+        frost_white: false,
         preview_rgb: (191, 90, 242),
     },
     TintSwatch {
         name: "莓紅",
         hs: Some((349, 92)),
+        frost_white: false,
         preview_rgb: (255, 55, 95),
     },
     TintSwatch {
         name: "珊瑚紅",
         hs: Some((4, 92)),
+        frost_white: false,
         preview_rgb: (255, 69, 58),
     },
     TintSwatch {
         name: "琥珀橙",
         hs: Some((34, 96)),
+        frost_white: false,
         preview_rgb: (255, 159, 10),
     },
     TintSwatch {
         name: "暖陽黃",
         hs: Some((48, 96)),
+        frost_white: false,
         preview_rgb: (255, 214, 10),
     },
     TintSwatch {
         name: "翠綠",
         hs: Some((135, 68)),
+        frost_white: false,
         preview_rgb: (48, 209, 88),
     },
     TintSwatch {
         name: "湖水青",
         hs: Some((192, 74)),
+        frost_white: false,
         preview_rgb: (64, 200, 224),
     },
     TintSwatch {
         name: "石墨灰",
         hs: Some((210, 0)),
+        frost_white: false,
         preview_rgb: (142, 142, 147),
     },
 ];
@@ -116,15 +137,18 @@ pub struct WidgetToneConfig {
     /// 色相角（0..=360 度）
     #[serde(default = "default_hue_deg")]
     pub hue_deg: u16,
-    /// 飽和度百分比（0..=100；石墨灰為 0）
+    /// 飽和度百分比（0..=100；石墨灰與純白為 0）
     #[serde(default = "default_saturation_pct")]
     pub saturation_pct: u8,
     /// 著色強度百分比（0..=100）
     #[serde(default = "default_strength_pct")]
     pub strength_pct: u8,
-    /// 卡片玻璃不透明度百分比（55..=100；100 = 沿用主題預設不透明度）
+    /// 卡片玻璃不透明度百分比（18..=100；100 = 沿用主題預設不透明度，<= 52 進入動態全玻璃區間）
     #[serde(default = "default_opacity_pct")]
     pub opacity_pct: u8,
+    /// 是否為「純白／霧白（Frost White）」高明度無彩玻璃著色（向下相容，舊設定檔預設 `false`）
+    #[serde(default)]
+    pub frost_white: bool,
 }
 
 impl Default for WidgetToneConfig {
@@ -135,6 +159,7 @@ impl Default for WidgetToneConfig {
             saturation_pct: DEFAULT_TINT_SATURATION_PCT,
             strength_pct: DEFAULT_TINT_STRENGTH_PCT,
             opacity_pct: DEFAULT_CARD_OPACITY_PCT,
+            frost_white: false,
         }
     }
 }
@@ -171,6 +196,7 @@ impl WidgetToneConfig {
             saturation_pct: sat,
             strength_pct: strength,
             opacity_pct: opacity,
+            frost_white: self.enabled && self.frost_white,
         }
     }
 
@@ -181,17 +207,25 @@ impl WidgetToneConfig {
         (!s.enabled || s.strength_pct == 0) && s.opacity_pct == DEFAULT_CARD_OPACITY_PCT
     }
 
-    /// 套用精選色盤項目；若從「原色」切換到彩色且目前強度為 0，會自動設為預設強度。
+    /// 是否處於「動態全玻璃（Liquid Glass）」高通透不透明度區間。
+    #[must_use]
+    pub const fn is_liquid_glass(self) -> bool {
+        self.sanitized().opacity_pct <= LIQUID_GLASS_THRESHOLD_PCT
+    }
+
+    /// 套用精選色盤項目；若從「原色」切換到其他色票且目前強度為 0，會自動設為預設強度。
     #[must_use]
     pub const fn with_swatch(self, swatch_index: usize) -> Self {
         if swatch_index >= TINT_SWATCHES.len() {
             return self.sanitized();
         }
         let s = self.sanitized();
-        match TINT_SWATCHES[swatch_index].hs {
+        let sw = TINT_SWATCHES[swatch_index];
+        match sw.hs {
             None => Self {
                 enabled: false,
                 strength_pct: 0,
+                frost_white: false,
                 ..s
             },
             Some((hue_deg, saturation_pct)) => Self {
@@ -204,14 +238,23 @@ impl WidgetToneConfig {
                     s.strength_pct
                 },
                 opacity_pct: s.opacity_pct,
+                frost_white: sw.frost_white,
             },
         }
     }
 
-    /// 是否為石墨灰（低於中性無彩度閾值）。
+    /// 是否為「純白／霧白（Frost White）」高明度無彩玻璃色調。
+    #[must_use]
+    pub const fn is_frost_white(self) -> bool {
+        let s = self.sanitized();
+        s.enabled && s.frost_white
+    }
+
+    /// 是否為石墨灰（非純白且低於中性無彩度閾值）。
     #[must_use]
     pub const fn is_graphite(self) -> bool {
-        self.sanitized().saturation_pct <= GRAPHITE_MAX_SATURATION_PCT
+        let s = self.sanitized();
+        !s.frost_white && s.saturation_pct <= GRAPHITE_MAX_SATURATION_PCT
     }
 
     /// 回傳目前色調最接近的精選色盤索引（用於色盤選中圓環高亮）。
@@ -221,11 +264,17 @@ impl WidgetToneConfig {
         if !s.enabled || s.strength_pct == 0 {
             return Some(0);
         }
+        if s.is_frost_white() {
+            return TINT_SWATCHES.iter().position(|sw| sw.frost_white);
+        }
         if s.is_graphite() {
             return Some(TINT_SWATCHES.len() - 1);
         }
         let mut best: Option<(usize, u16)> = None;
         for (idx, sw) in TINT_SWATCHES.iter().enumerate().skip(1) {
+            if sw.frost_white {
+                continue;
+            }
             let Some((h, sat)) = sw.hs else {
                 continue;
             };
@@ -244,6 +293,9 @@ impl WidgetToneConfig {
     #[must_use]
     pub fn representative_color(self) -> ColorRgba {
         let s = self.sanitized();
+        if s.is_frost_white() {
+            return ColorRgba::new(0.95, 0.96, 0.99, 1.0);
+        }
         let sat = f32::from(s.saturation_pct) / 100.0;
         hsl_to_rgba(f32::from(s.hue_deg), sat, 0.54, 1.0)
     }
@@ -259,7 +311,7 @@ impl WidgetToneConfig {
         }
     }
 
-    /// 卡片不透明度倍率（0.55..=1.0）。
+    /// 卡片不透明度倍率（0.18..=1.0）。
     #[must_use]
     pub fn opacity_factor(self) -> f32 {
         f32::from(self.sanitized().opacity_pct) / 100.0
@@ -267,7 +319,7 @@ impl WidgetToneConfig {
 
     /// 供縮圖快取鍵使用的固定摘要位元（確保色調改變時縮圖自動刷新，且 `0°` 與 `360°` 正規化為同一快取鍵）。
     #[must_use]
-    pub const fn cache_bits(self) -> [u8; 6] {
+    pub const fn cache_bits(self) -> [u8; 7] {
         let s = self.sanitized();
         let hue = (s.hue_deg % 360).to_le_bytes();
         [
@@ -277,6 +329,7 @@ impl WidgetToneConfig {
             s.saturation_pct,
             s.strength_pct,
             s.opacity_pct,
+            if s.frost_white { 1 } else { 0 },
         ]
     }
 }
@@ -339,15 +392,25 @@ mod tests {
 
     #[test]
     fn swatch_selection_and_sanitization_work() {
-        let blue = WidgetToneConfig::default().with_swatch(1);
+        let frost = WidgetToneConfig::default().with_swatch(1);
+        assert!(frost.enabled);
+        assert!(frost.is_frost_white());
+        assert!(!frost.is_graphite());
+        assert_eq!(frost.matched_swatch(), Some(1));
+
+        let blue = WidgetToneConfig::default().with_swatch(2);
         assert!(blue.enabled);
         assert!(!blue.is_neutral());
-        assert_eq!(blue.matched_swatch(), Some(1));
+        assert!(!blue.is_frost_white());
+        assert_eq!(blue.matched_swatch(), Some(2));
 
         let graphite = WidgetToneConfig::default().with_swatch(TINT_SWATCHES.len() - 1);
         assert!(graphite.enabled);
+        assert!(graphite.is_graphite());
+        assert!(!graphite.is_frost_white());
         assert_eq!(graphite.saturation_pct, 0);
         assert_eq!(graphite.matched_swatch(), Some(TINT_SWATCHES.len() - 1));
+        assert_ne!(frost.cache_bits(), graphite.cache_bits());
 
         // 切回原色會清零殘留強度，再選彩色會從預設柔和強度開始而非跳回 90%
         let strong = WidgetToneConfig {
@@ -356,13 +419,14 @@ mod tests {
             saturation_pct: 80,
             strength_pct: 90,
             opacity_pct: 75,
+            frost_white: false,
         };
         let back_original = strong.with_swatch(0);
         assert!(!back_original.enabled);
         assert_eq!(back_original.strength_pct, 0);
         assert_eq!(back_original.opacity_pct, 75);
         assert_eq!(back_original.matched_swatch(), Some(0));
-        let re_enabled = back_original.with_swatch(1);
+        let re_enabled = back_original.with_swatch(2);
         assert!(re_enabled.enabled);
         assert_eq!(re_enabled.strength_pct, DEFAULT_TINT_STRENGTH_PCT);
         assert_eq!(re_enabled.opacity_pct, 75);
@@ -385,12 +449,14 @@ mod tests {
             saturation_pct: 200,
             strength_pct: 150,
             opacity_pct: 10,
+            frost_white: false,
         }
         .sanitized();
         assert_eq!(dirty.hue_deg, 5);
         assert_eq!(dirty.saturation_pct, 100);
         assert_eq!(dirty.strength_pct, 100);
         assert_eq!(dirty.opacity_pct, MIN_CARD_OPACITY_PCT);
+        assert!(dirty.is_liquid_glass());
     }
 
     #[test]

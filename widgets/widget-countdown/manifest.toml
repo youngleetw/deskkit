@@ -9,6 +9,7 @@ default_size = "small_2x2"
 description = "距離重要日子還有幾天；未設定日期時自動倒數到下一個元旦"
 author = "DeskKit Official"
 accent_color = "#FF375F"
+category = "time"
 
 [permissions]
 telemetry = []

@@ -146,6 +146,25 @@ pub fn check_host_is_public(host: &str) -> Result<Vec<IpAddr>, OutboundDenied> {
     Ok(addrs)
 }
 
+/// 不執行 DNS 查詢的快速主機檢查：若主機字面值屬於本機／內網名稱或非公開 IP 位址則回傳 `true`。
+///
+/// 供 `deskkit-runtime` 在沙盒層攔截顯性 SSRF 目標時共用同一套規則（消除重複實作）。
+#[must_use]
+pub fn is_blocked_host_literal(host: &str) -> bool {
+    let bare = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if bare.is_empty() {
+        return true;
+    }
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return is_forbidden_ip(ip);
+    }
+    is_internal_name(bare)
+}
+
 /// 主機名稱本身就代表本機或區域網路（不必查詢 DNS）。
 fn is_internal_name(name: &str) -> bool {
     const INTERNAL_SUFFIXES: [&str; 4] = [".localhost", ".local", ".internal", ".home.arpa"];

@@ -9,6 +9,7 @@ default_size = "medium_4x2"
 description = "目前天氣與未來 5 天預報"
 author = "DeskKit Official"
 accent_color = "#38BDF8"
+category = "life"
 
 [permissions]
 telemetry = []

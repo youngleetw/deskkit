@@ -9,6 +9,7 @@ default_size = "medium_4x2"
 description = "處理器、顯示卡與記憶體使用率"
 author = "DeskKit Official"
 accent_color = "#0A84FF"
+category = "system"
 
 [permissions]
 telemetry = ["cpu.utility", "memory.summary", "gpu.engine", "disk.io", "power.battery"]

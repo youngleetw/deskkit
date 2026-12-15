@@ -48,13 +48,24 @@ pub mod widget_id;
 /// 小工具卡片色調自訂模型（色盤預設、HSL 色相、著色強度與卡片不透明度）。
 pub mod tone;
 
+/// 小工具類別標籤與使用者自訂類別模型（內建類別、Manifest 標籤、自訂類別與單一卡片覆寫）。
+pub mod category;
+
 /// Manifest 的版本欄位使用的 `semver` crate（重新匯出，讓下游不必另外相依）。
 pub use semver;
 
+pub use category::{
+    BUILTIN_CATEGORIES, BuiltinCategory, CATEGORY_LIFE, CATEGORY_OTHER, CATEGORY_POWER,
+    CATEGORY_SYSTEM, CATEGORY_TIME, CategoryDescriptor, CategoryError, CustomCategory,
+    MAX_CATEGORY_NAME_CHARS, MAX_CUSTOM_CATEGORIES, add_custom_category, all_category_descriptors,
+    default_category_for, effective_category_id, find_builtin_category, infer_builtin_category,
+    remove_custom_category, rename_custom_category, resolve_category_descriptor,
+    sanitize_categories, validate_category_name,
+};
 pub use tone::{
     DEFAULT_CARD_OPACITY_PCT, DEFAULT_TINT_HUE_DEG, DEFAULT_TINT_SATURATION_PCT,
-    DEFAULT_TINT_STRENGTH_PCT, MIN_CARD_OPACITY_PCT, TINT_SWATCHES, TintSwatch, WidgetToneConfig,
-    hsl_to_rgba,
+    DEFAULT_TINT_STRENGTH_PCT, LIQUID_GLASS_THRESHOLD_PCT, MIN_CARD_OPACITY_PCT, TINT_SWATCHES,
+    TintSwatch, WidgetToneConfig, hsl_to_rgba,
 };
 
 pub use consent::{
@@ -1624,6 +1635,10 @@ pub struct ManifestWidgetSection {
     /// 管理中心側邊欄識別色（十六進位 `#RRGGBB`，未填預設 Apple Blue）
     #[serde(default)]
     pub accent_color: String,
+    /// 小工具預設類別標籤（內建鍵如 `"system"`、`"power"`、`"time"`、`"life"`，或簡短顯示名稱；
+    /// 省略時依官方套件 ID 推斷，第三方套件歸類於「未分類」）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub category: String,
 }
 
 /// `manifest.toml` `[permissions]` 區段。
@@ -1768,6 +1783,11 @@ impl WidgetManifest {
             &self.widget.description,
             MAX_WIDGET_DESCRIPTION_CHARS,
         )?;
+        check_display_text(
+            "widget.category",
+            &self.widget.category,
+            MAX_CATEGORY_NAME_CHARS,
+        )?;
         if self.widget.sizes.is_empty() {
             return Err(ManifestError::Validation(
                 "widget.sizes must contain at least one supported size".to_string(),
@@ -1895,9 +1915,12 @@ pub const MAX_WIDGET_AUTHOR_CHARS: usize = 64;
 /// `widget.description` 的長度上限（字元）。
 pub const MAX_WIDGET_DESCRIPTION_CHARS: usize = 200;
 
-/// 會改變文字顯示方向、可用來偽裝同意視窗內容的 Unicode 雙向控制字元。
-fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+/// 會改變文字顯示方向、可用來偽裝同意視窗或類別名稱內容的 Unicode 雙向控制字元。
+pub(crate) fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 /// 檢查顯示在同意視窗與管理中心的文字欄位：長度上限與不得含控制字元（含換行）。

@@ -15,8 +15,10 @@ use std::time::{Duration, Instant};
 use deskkit_common::consent::{OFFICIAL_ID_WARNING, permission_items};
 use deskkit_common::package::PackageSource;
 use deskkit_common::{
-    ColorRgba, ConfigFieldType, ConsentSummary, ThemeMode, WidgetActionDecl, WidgetManifest,
-    WidgetSize, WidgetToneConfig, resolve_effective_theme,
+    ColorRgba, ConfigFieldType, ConsentSummary, CustomCategory, HOST_VERSION, ThemeMode,
+    WidgetActionDecl, WidgetManifest, WidgetSize, WidgetToneConfig, add_custom_category,
+    all_category_descriptors, default_category_for, hsl_to_rgba, remove_custom_category,
+    rename_custom_category, resolve_category_descriptor, resolve_effective_theme,
 };
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -124,8 +126,11 @@ const SIDEBAR_NAV_TOP: f32 = 44.0;
 const SIDEBAR_ROW_PITCH: f32 = 28.0;
 const SIDEBAR_ROW_H: f32 = 26.0;
 const SIDEBAR_PILL_RADIUS: f32 = 6.0;
-/// 側邊欄小工具清單（含「顯示中」「未顯示」小標，可捲動）的頂端與底部留白。
-const SIDEBAR_LIST_TOP: f32 = 136.0;
+/// 側邊欄分組切換器（「依狀態」／「依類別」）的頂端與高度。
+const SIDEBAR_GROUP_BAR_Y: f32 = 136.0;
+const SIDEBAR_GROUP_BAR_H: f32 = 22.0;
+/// 側邊欄小工具清單（含分組小標，可捲動）的頂端與底部留白。
+const SIDEBAR_LIST_TOP: f32 = 166.0;
 const SIDEBAR_LIST_BOTTOM_INSET: f32 = 10.0;
 /// 側邊欄小工具清單的可見高度。
 const SIDEBAR_LIST_VIEW_H: f32 = MANAGER_HEIGHT_DIP - SIDEBAR_LIST_BOTTOM_INSET - SIDEBAR_LIST_TOP;
@@ -205,6 +210,8 @@ pub struct ManagerWidgetEntry {
     pub content_tag: String,
     /// 該小工具的個別色調覆寫（`None` = 跟隨全域色調）
     pub tone_override: Option<WidgetToneConfig>,
+    /// 該小工具目前生效的類別識別鍵（內建如 `"system"` 或自訂如 `"custom:1"`）
+    pub category_id: String,
 }
 
 /// 宿主為小工具庫與設定頁預覽產生的縮圖（以獨立的沙盒實例離屏渲染，不影響桌面上的實例）。
@@ -306,6 +313,8 @@ pub struct ManagerWidgetUpdate {
     pub config_dirty: bool,
     /// 該小工具的個別色調覆寫（`None` = 跟隨全域色調）
     pub tone_override: Option<WidgetToneConfig>,
+    /// 該小工具更新後的類別識別鍵
+    pub category_id: String,
 }
 
 /// 使用者於某個小工具獨立設定頁點擊的專屬動作事件。
@@ -360,6 +369,8 @@ pub struct ManagerCenterInput {
     pub autostart: AutostartView,
     /// 全域小工具色調自訂設定（精選色盤、色相、著色強度、不透明度）
     pub widget_tone: WidgetToneConfig,
+    /// 使用者自訂的小工具類別清單
+    pub custom_categories: Vec<CustomCategory>,
 }
 
 /// 「登入時自動啟動」開關的顯示狀態（由宿主從登錄檔讀回，管理中心不另存）。
@@ -417,6 +428,8 @@ pub struct ManagerCenterResult {
     pub restore_bundled: bool,
     /// 更新後的全域小工具色調自訂設定
     pub widget_tone: WidgetToneConfig,
+    /// 更新後的使用者自訂小工具類別清單
+    pub custom_categories: Vec<CustomCategory>,
 }
 
 /// 管理中心向桌面宿主發出的即時事件（設定變更或背景影格推進）。
@@ -488,10 +501,25 @@ pub enum ManagerHostEvent<'a> {
 /// 移除後可「復原」的時間（提示列至少顯示這麼久，讓使用者有時間看到並反應）。
 pub const UNDO_REMOVAL_WINDOW: Duration = Duration::from_secs(20);
 
+/// 原生文字輸入對話框請求（支援預填文字、自訂按鈕文案、DPI 感知與深色標題列）。
+#[derive(Debug, Clone, Copy)]
+pub struct TextPromptRequest<'a> {
+    /// 父視窗代碼（供對話框置中對齊；0 表示依螢幕置中）
+    pub owner_hwnd: isize,
+    /// 視窗標題
+    pub title: &'a str,
+    /// 預填內容（重新命名或編輯既有設定時自動全選）
+    pub initial_text: &'a str,
+    /// 確認按鈕文字（例如 `"新增 (Enter)"` 或 `"儲存 (Enter)"`）
+    pub confirm_label: &'a str,
+    /// 是否套用深色視窗標題列
+    pub dark_mode: bool,
+}
+
 /// 管理中心外部原生對話框與即時套用回呼（所有修改無需按下套用即刻同步桌面，全由宿主透過標準介面提供）。
 pub struct ManagerHostCallbacks<'a> {
-    /// 彈出原生中文 IME 文字輸入框（帶入標題，回傳使用者輸入字串）
-    pub prompt_text: &'a mut dyn FnMut(&str) -> Option<String>,
+    /// 彈出原生中文 IME 文字輸入框（帶入標題、預填文字、確認按鈕文案與主題，回傳使用者輸入字串）
+    pub prompt_text: &'a mut dyn FnMut(&TextPromptRequest<'_>) -> Option<String>,
     /// 彈出原生 Windows 資料夾選擇器以挑選小工具套件目錄
     pub pick_package_folder: &'a mut dyn FnMut() -> Option<PathBuf>,
     /// 處理管理中心即時變更與桌面背景影格推進（`DesktopTick` 回傳 `true` 表示有拖移或彈簧動畫進行中）
@@ -529,6 +557,8 @@ enum HitId {
     OpenLogFolder,
     OpenStartupSettings,
     UndoRemoval,
+    /// 20 秒內復原剛刪除的自訂類別與其小工具指派
+    UndoCategoryDelete,
     ConsentInstall,
     ConsentCancel,
     /// 小工具庫的縮圖：以該尺寸加入桌面（已在桌面則切換成該尺寸）`(小工具, 尺寸索引)`
@@ -547,6 +577,22 @@ enum HitId {
     ToneReset(ToneTarget),
     /// 單一小工具色調來源切換 `(小工具索引, 0 = 跟隨全域 / 1 = 自訂)`
     WidgetToneMode(usize, usize),
+    /// 側邊欄分組模式切換 `(0 = 依狀態 / 1 = 依類別)`
+    SidebarGroupMode(usize),
+    /// 小工具庫類別篩選膠囊（`None` = 全部，`Some(cat_id)` = 指定類別）
+    GalleryCategory(Option<String>),
+    /// 小工具庫「+ 新增類別」按鈕
+    GalleryAddCategory,
+    /// 小工具庫刪除目前選中的自訂類別
+    GalleryDeleteCategory(String),
+    /// 單一小工具設定頁指派類別 `(小工具索引, 類別 ID)`
+    WidgetCategory(usize, String),
+    /// 單一小工具設定頁「+ 新增」並直接指派給此小工具
+    WidgetAddCategory(usize),
+    /// 「套件與診斷」重新命名自訂類別
+    RenameCustomCategory(String),
+    /// 「套件與診斷」刪除自訂類別
+    DeleteCustomCategory(String),
 }
 
 /// 剛移除、仍可復原的小工具。
@@ -621,13 +667,28 @@ fn sidebar_widget_local_y(layout: &SidebarLayout, tab: usize) -> f32 {
         .unwrap_or(0.0)
 }
 
-/// 側邊欄清單的版面（「顯示中」在前、「未顯示」在後，各自依 Windows 繁中語系排序）。
-fn build_sidebar_layout(widgets: &[ManagerWidgetEntry]) -> SidebarLayout {
-    let entries: Vec<(&str, bool)> = widgets
+/// 側邊欄清單的版面（支援「依狀態」或「依類別」分組，各自依 Windows 繁中語系排序）。
+fn build_sidebar_layout(
+    widgets: &[ManagerWidgetEntry],
+    mode: gallery::SidebarGroupMode,
+    custom_categories: &[CustomCategory],
+) -> SidebarLayout {
+    let entries: Vec<(&str, bool, &str)> = widgets
         .iter()
-        .map(|w| (w.manifest.widget.name.as_str(), w.enabled))
+        .map(|w| {
+            (
+                w.manifest.widget.name.as_str(),
+                w.enabled,
+                w.category_id.as_str(),
+            )
+        })
         .collect();
-    SidebarLayout::build(&entries, &collate::compare_display_names)
+    SidebarLayout::build_grouped(
+        &entries,
+        mode,
+        custom_categories,
+        &collate::compare_display_names,
+    )
 }
 
 /// 小工具庫的顯示順序：依顯示名稱（Windows 繁中語系排序），加入桌面後位置不變。
@@ -688,6 +749,14 @@ fn widget_sidebar_icon(widget_id: &str) -> &'static str {
     }
 }
 
+/// 剛刪除、於 20 秒內可一鍵復原的自訂類別與原本歸屬的小工具 ID 清單。
+#[derive(Debug, Clone)]
+struct PendingCategoryUndo {
+    category: CustomCategory,
+    affected_widget_ids: Vec<String>,
+    until: Instant,
+}
+
 /// 管理中心執行期互動與動畫狀態。
 #[allow(clippy::struct_excessive_bools)]
 struct ManagerUiState {
@@ -710,6 +779,8 @@ struct ManagerUiState {
     consent_scroll_max: f32,
     /// 剛移除、仍可復原的小工具
     undo: Option<PendingUndo>,
+    /// 剛刪除、仍可復原的自訂類別
+    undo_category: Option<PendingCategoryUndo>,
     locked: bool,
     hidden_all: bool,
     sonoma_fade: bool,
@@ -798,6 +869,12 @@ struct ManagerUiState {
     config_dirty_widgets: HashSet<String>,
     /// 本幀繪製的所有色調滑桿精確軌道矩形（供點擊與拖曳換算數值）
     slider_tracks: HashMap<(ToneTarget, ToneSliderKind), D2D_RECT_F>,
+    /// 側邊欄小工具分組模式（依狀態／依類別）
+    sidebar_group_mode: gallery::SidebarGroupMode,
+    /// 使用者自訂的小工具類別清單
+    custom_categories: Vec<CustomCategory>,
+    /// 小工具庫目前選中的類別篩選（`None` = 全部）
+    gallery_category: Option<String>,
 }
 
 /// 按下／放開的點擊判定（與 macOS 相同：按下時顯示按下狀態，放開在同一個控制項上才觸發；
@@ -927,7 +1004,11 @@ impl ManagerUiState {
         let max_tab = MANAGER_FIRST_WIDGET_TAB - 1 + input.widgets.len();
         let tab = initial_tab.min(max_tab);
         let springs = initial_widget_springs(&input.widgets);
-        let sidebar = build_sidebar_layout(&input.widgets);
+        let sidebar = build_sidebar_layout(
+            &input.widgets,
+            gallery::SidebarGroupMode::Status,
+            &input.custom_categories,
+        );
         let effective = resolve_effective_theme(
             input.theme_follows_system,
             input.theme,
@@ -947,6 +1028,7 @@ impl ManagerUiState {
             consent_scroll: 0.0,
             consent_scroll_max: 0.0,
             undo: None,
+            undo_category: None,
             locked: input.locked,
             hidden_all: input.hidden_all,
             sonoma_fade: input.sonoma_fade,
@@ -1012,12 +1094,19 @@ impl ManagerUiState {
             slider_dirty: false,
             config_dirty_widgets: HashSet::new(),
             slider_tracks: HashMap::new(),
+            sidebar_group_mode: gallery::SidebarGroupMode::Status,
+            custom_categories: input.custom_categories.clone(),
+            gallery_category: None,
         }
     }
 
-    /// 啟用狀態改變後重新排列側邊欄（「顯示中」在前），選中列的底色跟著移到新位置。
+    /// 啟用狀態或類別改變後重新排列側邊欄，選中列的底色跟著移到新位置。
     fn rebuild_sidebar(&mut self) {
-        self.sidebar = build_sidebar_layout(&self.widgets);
+        self.sidebar = build_sidebar_layout(
+            &self.widgets,
+            self.sidebar_group_mode,
+            &self.custom_categories,
+        );
         if self.active_tab >= MANAGER_FIRST_WIDGET_TAB {
             self.sidebar_widget_pill_y
                 .set(sidebar_widget_local_y(&self.sidebar, self.active_tab));
@@ -1215,6 +1304,7 @@ impl ManagerUiState {
                 config_values: w.config_values.clone(),
                 config_dirty: self.config_dirty_widgets.contains(&w.manifest.widget.id),
                 tone_override: w.tone_override,
+                category_id: w.category_id.clone(),
             })
             .collect();
         ManagerCenterResult {
@@ -1229,6 +1319,7 @@ impl ManagerUiState {
             uninstall_widget_ids: self.uninstall_widget_ids.clone(),
             restore_bundled: self.restore_bundled,
             widget_tone: self.widget_tone.sanitized(),
+            custom_categories: self.custom_categories.clone(),
         }
     }
 }
@@ -1670,12 +1761,15 @@ impl WindowRuntime<'_, '_> {
         let banner = self.ui.status_banner.take();
         let busy = self.ui.busy_task.take();
         let undo = self.ui.undo.take();
+        let undo_category = self.ui.undo_category.take();
         let consent = self.ui.consent.take();
         let sidebar_scroll = self.ui.sidebar_scroll;
         let content_scroll = self.ui.content_scroll;
         let focus = std::mem::take(&mut self.ui.focus);
         let window_active = self.ui.window_active;
         let query = std::mem::take(&mut self.ui.gallery_query);
+        let group_mode = self.ui.sidebar_group_mode;
+        let gallery_category = self.ui.gallery_category.take();
         let mut thumbs = std::mem::take(&mut self.ui.thumbs);
         let mut bitmaps = std::mem::take(&mut self.ui.thumb_bitmaps);
         let (search_focused, search_hwnd, dpi_scale) = (
@@ -1696,6 +1790,7 @@ impl WindowRuntime<'_, '_> {
         self.ui.status_banner = banner;
         self.ui.busy_task = busy;
         self.ui.undo = undo;
+        self.ui.undo_category = undo_category;
         self.ui.consent = consent;
         self.ui.sidebar_scroll = sidebar_scroll;
         if tab == MANAGER_TAB_GALLERY {
@@ -1705,6 +1800,9 @@ impl WindowRuntime<'_, '_> {
         self.ui.focus = focus;
         self.ui.window_active = window_active;
         self.ui.gallery_query = query;
+        self.ui.sidebar_group_mode = group_mode;
+        self.ui.gallery_category = gallery_category;
+        self.ui.rebuild_sidebar();
         self.ui.thumbs = thumbs;
         self.ui.thumb_bitmaps = bitmaps;
         self.ui.search_focused = search_focused;
@@ -1715,13 +1813,24 @@ impl WindowRuntime<'_, '_> {
 
     /// 復原期限已過時收起「復原」按鈕與訊息；有改變時回傳 `true`（需要重繪）。
     fn expire_undo(&mut self, now: Instant) -> bool {
+        let mut changed = false;
         if self.ui.undo.as_ref().is_some_and(|u| now >= u.until) {
             self.ui.undo = None;
-            self.ui.status_banner = None;
-            true
-        } else {
-            false
+            changed = true;
         }
+        if self
+            .ui
+            .undo_category
+            .as_ref()
+            .is_some_and(|u| now >= u.until)
+        {
+            self.ui.undo_category = None;
+            changed = true;
+        }
+        if changed && self.ui.undo.is_none() && self.ui.undo_category.is_none() {
+            self.ui.status_banner = None;
+        }
+        changed
     }
 
     /// 關閉同意面板並把使用者的選擇告訴宿主。
@@ -1961,13 +2070,26 @@ impl WindowRuntime<'_, '_> {
                 live_changed = true;
             }
             HitId::ConfigTextEdit(w_idx, key) => {
-                let title = self
-                    .ui
-                    .widgets
-                    .get(w_idx)
-                    .and_then(|e| e.manifest.config.iter().find(|f| f.key == key))
-                    .map_or_else(|| "編輯設定".to_string(), |f| f.label.clone());
-                if let Some(text) = (self.callbacks.prompt_text)(&title) {
+                let (title, current_val) = self.ui.widgets.get(w_idx).map_or_else(
+                    || ("編輯設定".to_string(), String::new()),
+                    |e| {
+                        let label = e
+                            .manifest
+                            .config
+                            .iter()
+                            .find(|f| f.key == key)
+                            .map_or_else(|| "編輯設定".to_string(), |f| f.label.clone());
+                        let initial = if is_sensitive_config_key(&key) {
+                            String::new()
+                        } else {
+                            e.config_values.get(&key).cloned().unwrap_or_default()
+                        };
+                        (label, initial)
+                    },
+                );
+                if let Some(text) =
+                    self.prompt_text_dialog(hwnd, &title, &current_val, "儲存 (Enter)")
+                {
                     if let Some(entry) = self.ui.widgets.get_mut(w_idx) {
                         entry.config_values.insert(key, text.trim().to_string());
                         self.ui
@@ -1975,10 +2097,6 @@ impl WindowRuntime<'_, '_> {
                             .insert(entry.manifest.widget.id.clone());
                         live_changed = true;
                     }
-                }
-                // SAFETY: 對話框關閉後取回前景焦點。
-                unsafe {
-                    let _ = SetForegroundWindow(hwnd);
                 }
             }
             HitId::WidgetAction(w_idx, a_idx) => {
@@ -1991,11 +2109,7 @@ impl WindowRuntime<'_, '_> {
                             } else {
                                 act.prompt_title.as_str()
                             };
-                            let entered = (self.callbacks.prompt_text)(title);
-                            // SAFETY: 對話框關閉後取回前景焦點。
-                            unsafe {
-                                let _ = SetForegroundWindow(hwnd);
-                            }
+                            let entered = self.prompt_text_dialog(hwnd, title, "", "送出 (Enter)");
                             let Some(val) = entered.filter(|s| !s.trim().is_empty()) else {
                                 return;
                             };
@@ -2081,6 +2195,17 @@ impl WindowRuntime<'_, '_> {
                     }
                 }
             }
+            HitId::SidebarGroupMode(_)
+            | HitId::GalleryCategory(_)
+            | HitId::GalleryAddCategory
+            | HitId::GalleryDeleteCategory(_)
+            | HitId::WidgetCategory(..)
+            | HitId::WidgetAddCategory(_)
+            | HitId::RenameCustomCategory(_)
+            | HitId::DeleteCustomCategory(_)
+            | HitId::UndoCategoryDelete => {
+                live_changed = self.handle_category_click(hwnd, hit);
+            }
             HitId::TitleDrag => {}
         }
         if live_changed {
@@ -2088,6 +2213,198 @@ impl WindowRuntime<'_, '_> {
         }
         self.ui.last_frame = Instant::now();
         self.redraw(hwnd);
+    }
+
+    /// 透過 DPI 感知的原生輸入框取得文字，並於關閉後取回管理中心前景焦點。
+    fn prompt_text_dialog(
+        &mut self,
+        hwnd: HWND,
+        title: &str,
+        initial_text: &str,
+        confirm_label: &str,
+    ) -> Option<String> {
+        let req = TextPromptRequest {
+            owner_hwnd: hwnd.0 as isize,
+            title,
+            initial_text,
+            confirm_label,
+            dark_mode: !matches!(self.ui.theme, ThemeMode::Light),
+        };
+        let prompted = (self.callbacks.prompt_text)(&req);
+        // SAFETY: 原生輸入對話框關閉後取回前景焦點。
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+        }
+        prompted
+    }
+
+    /// 處理側邊欄分組切換、小工具庫類別篩選、單一卡片指派與自訂類別的新增／改名／刪除。
+    fn handle_category_click(&mut self, hwnd: HWND, hit: HitId) -> bool {
+        match hit {
+            HitId::SidebarGroupMode(idx) => {
+                let next = if idx == 1 {
+                    gallery::SidebarGroupMode::Category
+                } else {
+                    gallery::SidebarGroupMode::Status
+                };
+                if self.ui.sidebar_group_mode != next {
+                    self.ui.sidebar_group_mode = next;
+                    self.ui.sidebar_scroll = SpringVal::new(0.0);
+                    self.ui.rebuild_sidebar();
+                    self.ui.animating = true;
+                }
+                false
+            }
+            HitId::GalleryCategory(cat_id) => {
+                if self.ui.gallery_category != cat_id {
+                    self.ui.gallery_category = cat_id;
+                    self.ui.content_scroll = SpringVal::new(0.0);
+                }
+                false
+            }
+            HitId::GalleryAddCategory => self.handle_add_custom_category(hwnd, None),
+            HitId::WidgetAddCategory(w_idx) => self.handle_add_custom_category(hwnd, Some(w_idx)),
+            HitId::WidgetCategory(w_idx, cat_id) => {
+                let Some(entry) = self.ui.widgets.get_mut(w_idx) else {
+                    return false;
+                };
+                if entry.category_id == cat_id {
+                    return false;
+                }
+                let widget_name = entry.manifest.widget.name.clone();
+                entry.category_id.clone_from(&cat_id);
+                let desc = resolve_category_descriptor(&cat_id, &self.ui.custom_categories);
+                self.ui.status_banner = Some(format!("已將「{widget_name}」歸入「{}」", desc.name));
+                self.ui.rebuild_sidebar();
+                true
+            }
+            HitId::RenameCustomCategory(cat_id) => {
+                self.handle_rename_custom_category(hwnd, &cat_id)
+            }
+            HitId::GalleryDeleteCategory(cat_id) | HitId::DeleteCustomCategory(cat_id) => {
+                self.handle_delete_custom_category(&cat_id)
+            }
+            HitId::UndoCategoryDelete => self.handle_undo_category_delete(),
+            _ => false,
+        }
+    }
+
+    fn handle_add_custom_category(&mut self, hwnd: HWND, assign_widget: Option<usize>) -> bool {
+        let Some(raw) =
+            self.prompt_text_dialog(hwnd, "新增小工具類別（最多 16 字）", "", "新增 (Enter)")
+        else {
+            return false;
+        };
+        match add_custom_category(&mut self.ui.custom_categories, &raw) {
+            Ok(created) => {
+                self.ui.undo_category = None;
+                if let Some(w_idx) = assign_widget {
+                    if let Some(entry) = self.ui.widgets.get_mut(w_idx) {
+                        entry.category_id.clone_from(&created.id);
+                        self.ui.status_banner = Some(format!(
+                            "已新增並將「{}」歸入「{}」",
+                            entry.manifest.widget.name, created.name
+                        ));
+                    }
+                } else {
+                    self.ui.status_banner = Some(format!(
+                        "已新增類別「{}」— 可於各小工具設定頁指派",
+                        created.name
+                    ));
+                }
+                self.ui.rebuild_sidebar();
+                true
+            }
+            Err(err) => {
+                self.ui.status_banner = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    fn handle_rename_custom_category(&mut self, hwnd: HWND, cat_id: &str) -> bool {
+        let current_name = resolve_category_descriptor(cat_id, &self.ui.custom_categories).name;
+        let title = format!("重新命名類別「{current_name}」（最多 16 字）");
+        let Some(raw) = self.prompt_text_dialog(hwnd, &title, &current_name, "儲存 (Enter)")
+        else {
+            return false;
+        };
+        match rename_custom_category(&mut self.ui.custom_categories, cat_id, &raw) {
+            Ok(()) => {
+                self.ui.undo_category = None;
+                let next_name =
+                    resolve_category_descriptor(cat_id, &self.ui.custom_categories).name;
+                self.ui.status_banner = Some(format!("已將類別改名為「{next_name}」"));
+                self.ui.rebuild_sidebar();
+                true
+            }
+            Err(err) => {
+                self.ui.status_banner = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    fn handle_delete_custom_category(&mut self, cat_id: &str) -> bool {
+        let Some(removed_cat) = self
+            .ui
+            .custom_categories
+            .iter()
+            .find(|c| c.id == cat_id)
+            .cloned()
+        else {
+            return false;
+        };
+        let mut dummy_overrides = HashMap::new();
+        if !remove_custom_category(&mut self.ui.custom_categories, &mut dummy_overrides, cat_id) {
+            return false;
+        }
+        let mut affected_widget_ids = Vec::new();
+        for w in &mut self.ui.widgets {
+            if w.category_id == cat_id {
+                affected_widget_ids.push(w.manifest.widget.id.clone());
+                w.category_id = default_category_for(
+                    &w.manifest.widget.id,
+                    &w.manifest.widget.category,
+                    &self.ui.custom_categories,
+                )
+                .to_string();
+            }
+        }
+        if self.ui.gallery_category.as_deref() == Some(cat_id) {
+            self.ui.gallery_category = None;
+        }
+        self.ui.status_banner = Some(format!("已刪除自訂類別「{}」", removed_cat.name));
+        self.ui.undo_category = Some(PendingCategoryUndo {
+            category: removed_cat,
+            affected_widget_ids,
+            until: Instant::now() + UNDO_REMOVAL_WINDOW,
+        });
+        self.ui.rebuild_sidebar();
+        true
+    }
+
+    fn handle_undo_category_delete(&mut self) -> bool {
+        let Some(undo) = self.ui.undo_category.take() else {
+            return false;
+        };
+        if !self
+            .ui
+            .custom_categories
+            .iter()
+            .any(|c| c.id == undo.category.id || c.name.eq_ignore_ascii_case(&undo.category.name))
+            && self.ui.custom_categories.len() < deskkit_common::MAX_CUSTOM_CATEGORIES
+        {
+            self.ui.custom_categories.push(undo.category.clone());
+        }
+        for w in &mut self.ui.widgets {
+            if undo.affected_widget_ids.contains(&w.manifest.widget.id) {
+                w.category_id.clone_from(&undo.category.id);
+            }
+        }
+        self.ui.status_banner = Some(format!("已復原類別「{}」", undo.category.name));
+        self.ui.rebuild_sidebar();
+        true
     }
 
     /// 取得目標目前的色調設定。
@@ -2522,7 +2839,7 @@ pub fn show_manager_center(
             } else if runtime.ui.dragging_slider.is_none() && runtime.ui.thumbnails_outstanding() {
                 0
             } else {
-                120
+                250
             };
             let _ = MsgWaitForMultipleObjects(None, false, wait_ms, QS_ALLINPUT);
         }
@@ -2607,6 +2924,10 @@ pub struct ManagerPreviewOverlay {
     pub thumbnails: Vec<(String, WidgetSize, Result<ManagerThumbnail, String>)>,
     /// 小工具庫往下捲動的距離（DIP）
     pub content_scroll: f32,
+    /// 側邊欄是否以「依類別」分組呈現（`false` = 預設「依狀態」）
+    pub sidebar_group_by_category: bool,
+    /// 小工具庫選中的類別篩選（`None` = 全部）
+    pub gallery_category: Option<String>,
 }
 
 /// 預覽圖要示範鍵盤焦點環的控制項。
@@ -2649,6 +2970,11 @@ fn preview_ui_state(
     let mut ui = ManagerUiState::from_input(input, false, tab);
     ui.dpi_scale = dpi_scale;
     ui.gallery_query.clone_from(&overlay.gallery_query);
+    ui.gallery_category.clone_from(&overlay.gallery_category);
+    if overlay.sidebar_group_by_category {
+        ui.sidebar_group_mode = gallery::SidebarGroupMode::Category;
+        ui.rebuild_sidebar();
+    }
     ui.content_scroll = SpringVal::new(overlay.content_scroll.max(0.0));
     for (widget_id, size, result) in &overlay.thumbnails {
         let Some(w_idx) = ui
@@ -3688,6 +4014,99 @@ unsafe fn paint_manager_window(
             });
         }
 
+        // 側邊欄分組切換器（「依狀態」／「依類別」），macOS 極簡緊湊分段膠囊
+        {
+            let bar_y = SIDEBAR_GROUP_BAR_Y + slide_y;
+            let bar_rect = D2D_RECT_F {
+                left: pill_left,
+                top: bar_y,
+                right: pill_right,
+                bottom: bar_y + SIDEBAR_GROUP_BAR_H,
+            };
+            let track_bg = if colors.high_contrast {
+                colors.window_bg
+            } else {
+                colors.seg_track
+            };
+            let track_rr = D2D1_ROUNDED_RECT {
+                rect: bar_rect,
+                radiusX: 6.0,
+                radiusY: 6.0,
+            };
+            ctx.FillRoundedRectangle(&raw const track_rr, &solid(ctx, track_bg)?);
+            if colors.high_contrast {
+                stroke_inset_rounded(ctx, bar_rect, 6.0, colors.text_primary, 1.0)?;
+            }
+            let seg_w = (pill_right - pill_left) * 0.5;
+            let active_idx = match ui.sidebar_group_mode {
+                gallery::SidebarGroupMode::Status => 0usize,
+                gallery::SidebarGroupMode::Category => 1usize,
+            };
+            let labels = ["依狀態", "依類別"];
+            let light_ui = colors.window_bg.r > 0.5 && !colors.high_contrast;
+            for (s_idx, label) in labels.into_iter().enumerate() {
+                #[allow(clippy::cast_precision_loss)]
+                let seg_left = pill_left + (s_idx as f32) * seg_w;
+                let seg_rect = D2D_RECT_F {
+                    left: seg_left,
+                    top: bar_y,
+                    right: seg_left + seg_w,
+                    bottom: bar_y + SIDEBAR_GROUP_BAR_H,
+                };
+                if s_idx == active_idx {
+                    let thumb = D2D_RECT_F {
+                        left: seg_rect.left + 2.0,
+                        top: seg_rect.top + 2.0,
+                        right: seg_rect.right - 2.0,
+                        bottom: seg_rect.bottom - 2.0,
+                    };
+                    let thumb_rr = D2D1_ROUNDED_RECT {
+                        rect: thumb,
+                        radiusX: 4.5,
+                        radiusY: 4.5,
+                    };
+                    let thumb_col = if colors.high_contrast {
+                        colors.accent
+                    } else {
+                        colors.seg_thumb
+                    };
+                    ctx.FillRoundedRectangle(&raw const thumb_rr, &solid(ctx, thumb_col)?);
+                    if light_ui {
+                        stroke_inset_rounded(
+                            ctx,
+                            thumb,
+                            4.5,
+                            ColorRgba::new(0.0, 0.0, 0.0, 0.08),
+                            0.8,
+                        )?;
+                    }
+                }
+                let txt_col = if s_idx == active_idx {
+                    if colors.high_contrast {
+                        colors.selected_text
+                    } else {
+                        colors.text_primary
+                    }
+                } else {
+                    colors.text_secondary
+                };
+                draw_ui_text(
+                    ctx,
+                    dwrite,
+                    label,
+                    11.0,
+                    if s_idx == active_idx { 600 } else { 400 },
+                    seg_rect,
+                    txt_col,
+                    1,
+                )?;
+                ui.hits.push(HitZone {
+                    id: HitId::SidebarGroupMode(s_idx),
+                    rect: seg_rect,
+                });
+            }
+        }
+
         ctx.PushAxisAlignedClip(
             &D2D_RECT_F {
                 left: 0.0,
@@ -3712,23 +4131,41 @@ unsafe fn paint_manager_window(
                 )?;
             }
         }
-        for &(row, local_y) in &ui.sidebar.rows {
-            let y = list_top + local_y - ui.sidebar_scroll.current;
+        for (row, local_y) in &ui.sidebar.rows {
+            let y = list_top + *local_y - ui.sidebar_scroll.current;
             if y + SIDEBAR_ROW_H < list_top || y > list_bottom {
                 continue;
             }
             let i = match row {
-                gallery::SidebarRow::Widget(i) => i,
+                gallery::SidebarRow::Widget(i) => *i,
                 gallery::SidebarRow::Header(group) => {
-                    // 分組小標：與 macOS 側邊欄的區段標題相同，小字、次要色、貼近下方的列
+                    // 分組小標：與 macOS 側邊欄的區段標題相同；類別分組時加 5.5 DIP 彩色識別點
+                    let mut text_left = 18.0;
+                    if let Some(hue) = group.color_hue {
+                        let dot_col = if colors.high_contrast {
+                            colors.accent
+                        } else {
+                            hsl_to_rgba(f32::from(hue), 0.78, 0.56, 1.0)
+                        };
+                        let dot = D2D1_ELLIPSE {
+                            point: Vector2 {
+                                X: 21.0,
+                                Y: y + gallery::SIDEBAR_HEADER_H * 0.5 + 1.5,
+                            },
+                            radiusX: 2.8,
+                            radiusY: 2.8,
+                        };
+                        ctx.FillEllipse(&raw const dot, &solid(ctx, dot_col)?);
+                        text_left = 29.0;
+                    }
                     draw_ui_text(
                         ctx,
                         dwrite,
-                        group.label(),
+                        &group.label,
                         11.0,
                         600,
                         D2D_RECT_F {
-                            left: 18.0,
+                            left: text_left,
                             top: y + 6.0,
                             right: pill_right,
                             bottom: y + gallery::SIDEBAR_HEADER_H - 2.0,
@@ -4012,19 +4449,23 @@ impl PageCtx<'_> {
         // SAFETY: 呼叫端保證位於有效繪製階段。
         unsafe {
             let mut status_right = self.x1 - CARD_PAD;
-            if ui.undo.is_some() {
+            let undo_hit = if ui.undo.is_some() {
+                Some(HitId::UndoRemoval)
+            } else if ui.undo_category.is_some() {
+                Some(HitId::UndoCategoryDelete)
+            } else {
+                None
+            };
+            if let Some(hit_id) = undo_hit {
                 let rect = self.button_right(
                     self.x1 - CARD_PAD,
                     self.top,
                     24.0,
                     "復原",
                     ButtonKind::Normal,
-                    ui.hovered == Some(HitId::UndoRemoval),
+                    ui.hovered.as_ref() == Some(&hit_id),
                 )?;
-                ui.hits.push(HitZone {
-                    id: HitId::UndoRemoval,
-                    rect,
-                });
+                ui.hits.push(HitZone { id: hit_id, rect });
                 status_right = rect.left - 10.0;
             }
             let status = ui.status_banner.clone();
@@ -4819,6 +5260,9 @@ unsafe fn paint_tab_packages_and_health(
         )?;
         y += ROW_H_CAPTION + GROUP_GAP;
 
+        // 自訂類別管理（置於「已安裝」清單上方，無須捲過 20+ 套件即可即時新增／改名／刪除）
+        y = paint_custom_categories_card(page, ui, y)?;
+
         // 已安裝
         if !ui.widgets.is_empty() {
             y = page.group_header("已安裝", y)?;
@@ -5008,8 +5452,167 @@ unsafe fn paint_tab_packages_and_health(
             DIAGNOSTICS_CAPTION,
             page.colors.text_secondary,
         )?;
+        y += ROW_H_CAPTION + GROUP_GAP;
+
+        // 關於 DeskKit（FP-24：版本、開源授權與日誌捷徑）
+        y = page.group_header("關於 DeskKit", y)?;
+        page.card(y, INFO_ROW_H + ROW_H_CAPTION)?;
+        page.value_row(y, "版本", &format!("v{HOST_VERSION} · Apache-2.0 開源"))?;
+        y += INFO_ROW_H;
+        page.divider(y)?;
+        let log_btn = page.button_right(
+            page.x1 - CARD_PAD,
+            y,
+            ROW_H_CAPTION,
+            "開啟日誌資料夾",
+            ButtonKind::Normal,
+            ui.hovered == Some(HitId::OpenLogFolder),
+        )?;
+        ui.hits.push(HitZone {
+            id: HitId::OpenLogFolder,
+            rect: log_btn,
+        });
+        page.row_label(
+            y,
+            ROW_H_CAPTION,
+            log_btn.left - 12.0,
+            "原生 Rust + Direct2D 桌面小工具",
+            "零 WebView2 常駐渲染 · WebAssembly 沙盒外掛架構",
+            page.colors.text_secondary,
+        )?;
         y += ROW_H_CAPTION;
         Ok(y)
+    }
+}
+
+/// 繪製「套件與診斷」頂端的「自訂類別」管理卡片（支援新增、重新命名與刪除，無須捲過已安裝清單）。
+unsafe fn paint_custom_categories_card(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    mut y: f32,
+) -> Result<f32, RenderError> {
+    if ui.custom_categories.is_empty() {
+        return Ok(y);
+    }
+    let cats = ui.custom_categories.clone();
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        y = page.group_header("自訂類別", y)?;
+        #[allow(clippy::cast_precision_loss)]
+        let cat_card_h = ((cats.len() + 1) as f32) * ROW_H;
+        page.card(y, cat_card_h)?;
+        for (idx, cat) in cats.iter().enumerate() {
+            if idx > 0 {
+                page.divider(y)?;
+            }
+            paint_custom_category_row(page, ui, cat, y)?;
+            y += ROW_H;
+        }
+        page.divider(y)?;
+        let add_btn = page.button_right(
+            page.x1 - CARD_PAD,
+            y,
+            ROW_H,
+            "+ 新增類別",
+            ButtonKind::Normal,
+            ui.hovered == Some(HitId::GalleryAddCategory),
+        )?;
+        ui.hits.push(HitZone {
+            id: HitId::GalleryAddCategory,
+            rect: add_btn,
+        });
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            "新增自訂分類標籤",
+            13.0,
+            400,
+            D2D_RECT_F {
+                left: page.x0 + CARD_PAD,
+                top: y,
+                right: (add_btn.left - 12.0).max(page.x0 + CARD_PAD + 60.0),
+                bottom: y + ROW_H,
+            },
+            page.colors.text_secondary,
+            0,
+        )?;
+        y += ROW_H + GROUP_GAP;
+        Ok(y)
+    }
+}
+
+/// 繪製單一自訂類別列（色點、名稱與套用計數、重新命名與刪除按鈕）。
+unsafe fn paint_custom_category_row(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    cat: &CustomCategory,
+    y: f32,
+) -> Result<(), RenderError> {
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        let del_id = HitId::DeleteCustomCategory(cat.id.clone());
+        let del_btn = page.button_right(
+            page.x1 - CARD_PAD,
+            y,
+            ROW_H,
+            "刪除",
+            ButtonKind::Destructive,
+            ui.hovered.as_ref() == Some(&del_id),
+        )?;
+        ui.hits.push(HitZone {
+            id: del_id,
+            rect: del_btn,
+        });
+        let ren_id = HitId::RenameCustomCategory(cat.id.clone());
+        let ren_btn = page.button_right(
+            del_btn.left - 8.0,
+            y,
+            ROW_H,
+            "重新命名…",
+            ButtonKind::Normal,
+            ui.hovered.as_ref() == Some(&ren_id),
+        )?;
+        ui.hits.push(HitZone {
+            id: ren_id,
+            rect: ren_btn,
+        });
+        let dot_col = if page.colors.high_contrast {
+            page.colors.accent
+        } else {
+            hsl_to_rgba(f32::from(cat.color_hue), 0.78, 0.56, 1.0)
+        };
+        let dot = D2D1_ELLIPSE {
+            point: Vector2 {
+                X: page.x0 + CARD_PAD + 5.0,
+                Y: y + ROW_H * 0.5,
+            },
+            radiusX: 4.0,
+            radiusY: 4.0,
+        };
+        page.ctx
+            .FillEllipse(&raw const dot, &solid(page.ctx, dot_col)?);
+        let count = ui
+            .widgets
+            .iter()
+            .filter(|w| w.category_id == cat.id)
+            .count();
+        let label = format!("{}（{count}）", cat.name);
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            &label,
+            13.0,
+            400,
+            D2D_RECT_F {
+                left: page.x0 + CARD_PAD + 16.0,
+                top: y,
+                right: (ren_btn.left - 12.0).max(page.x0 + CARD_PAD + 40.0),
+                bottom: y + ROW_H,
+            },
+            page.colors.text_primary,
+            0,
+        )?;
+        Ok(())
     }
 }
 
@@ -5033,7 +5636,7 @@ unsafe fn paint_tab_widget_detail(
         // 預覽：目前尺寸與設定的實際外觀（與小工具庫共用縮圖管線與快取）
         y = gallery_paint::paint_detail_preview(page, ui, w_idx, y)? + GROUP_GAP;
 
-        // 卡片 A：顯示開關 + 尺寸
+        // 卡片 A：顯示開關 + 尺寸 + 類別標籤
         let note = entry.status_note.as_deref().filter(|_| entry.enabled);
         let (caption, caption_color) = match note {
             Some(note) => (note, colors.danger_text),
@@ -5050,8 +5653,40 @@ unsafe fn paint_tab_widget_detail(
         } else {
             page.choice_layout("尺寸", &size_labels, 0.0).height
         };
+        let cat_pills: Vec<gallery_paint::CategoryPillSpec> = {
+            let mut pills: Vec<gallery_paint::CategoryPillSpec> =
+                all_category_descriptors(&ui.custom_categories)
+                    .into_iter()
+                    .map(|desc| {
+                        let selected = entry.category_id == desc.id;
+                        gallery_paint::CategoryPillSpec {
+                            label: desc.name,
+                            dot_hue: desc.color_hue,
+                            selected,
+                            is_action: false,
+                            is_danger: false,
+                            hit: HitId::WidgetCategory(w_idx, desc.id),
+                        }
+                    })
+                    .collect();
+            pills.push(gallery_paint::CategoryPillSpec {
+                label: "+ 新增".to_string(),
+                dot_hue: None,
+                selected: false,
+                is_action: true,
+                is_danger: false,
+                hit: HitId::WidgetAddCategory(w_idx),
+            });
+            pills
+        };
+        let cat_pills_left = page.x0 + CARD_PAD;
+        let cat_pills_w = (page.x1 - CARD_PAD) - cat_pills_left;
+        let (cat_rel_rects, cat_pills_h) =
+            gallery_paint::layout_category_pills(page.dwrite(), &cat_pills, 0.0, 0.0, cat_pills_w);
+        let cat_row_h = 30.0 + cat_pills_h + 12.0;
+
         let enable_h = row_height(caption);
-        page.card(y, enable_h + size_h)?;
+        page.card(y, enable_h + size_h + cat_row_h)?;
         let en_anim = ui.spring_value(
             &format!("w_en:{w_idx}"),
             if entry.enabled { 1.0 } else { 0.0 },
@@ -5086,6 +5721,43 @@ unsafe fn paint_tab_widget_detail(
             }
             y += size_h;
         }
+        page.divider(y)?;
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            "類別標籤",
+            13.0,
+            400,
+            D2D_RECT_F {
+                left: page.x0 + CARD_PAD,
+                top: y + 8.0,
+                right: page.x1 - CARD_PAD,
+                bottom: y + 26.0,
+            },
+            colors.text_primary,
+            0,
+        )?;
+        let pills_top = y + 30.0;
+        for (pill, rel) in cat_pills.iter().zip(cat_rel_rects.iter()) {
+            let bounds = crate::focus::FocusRect::new(
+                cat_pills_left + rel.left,
+                pills_top + rel.top,
+                cat_pills_left + rel.right,
+                pills_top + rel.bottom,
+            );
+            let hovered = ui.hovered.as_ref() == Some(&pill.hit);
+            gallery_paint::draw_category_pill(page, pill, bounds, hovered)?;
+            ui.hits.push(HitZone {
+                id: pill.hit.clone(),
+                rect: D2D_RECT_F {
+                    left: bounds.left,
+                    top: bounds.top,
+                    right: bounds.right,
+                    bottom: bounds.bottom,
+                },
+            });
+        }
+        y += cat_row_h;
         y += GROUP_GAP;
 
         // 卡片 A2：單一小工具色調覆寫（跟隨全域或自訂色盤／滑桿）
@@ -7448,6 +8120,7 @@ mod tests {
             card_changed_settings: Vec::new(),
             content_tag: String::new(),
             tone_override: None,
+            category_id: "other".to_string(),
         };
         assert!((installed_row_height(&entry) - ROW_H).abs() < f32::EPSILON);
         entry.load_failed = true;
@@ -7656,6 +8329,7 @@ default = "true"
                 card_changed_settings: Vec::new(),
                 content_tag: String::new(),
                 tone_override: None,
+                category_id: "time".to_string(),
             }],
             removed_bundled_count: 2,
             autostart: AutostartView {
@@ -7664,6 +8338,7 @@ default = "true"
                 blocked_by_windows: false,
             },
             widget_tone: WidgetToneConfig::default(),
+            custom_categories: Vec::new(),
         };
         let out = std::env::temp_dir().join("deskkit_dynamic_manager_test.png");
         // 小工具庫、外觀（含「登入時自動啟動」開關）、套件與診斷（含匯出診斷包）、小工具設定頁
@@ -7728,6 +8403,7 @@ default = "true"
                 card_changed_settings: Vec::new(),
                 content_tag: String::new(),
                 tone_override: None,
+                category_id: "other".to_string(),
             }
         };
         let widgets = vec![entry("com.example.a", false), entry("com.example.b", false)];
@@ -7752,6 +8428,7 @@ default = "true"
             removed_bundled_count: 0,
             autostart: AutostartView::default(),
             widget_tone: WidgetToneConfig::default(),
+            custom_categories: Vec::new(),
         };
         assert_eq!(initial_tab_for(&input), MANAGER_FIRST_WIDGET_TAB + 1);
         let mut missing = input.clone();

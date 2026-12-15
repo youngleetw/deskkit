@@ -15,7 +15,9 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
-use deskkit_common::{ThemeMode, WidgetSize, WidgetToneConfig};
+use deskkit_common::{
+    CustomCategory, ThemeMode, WidgetSize, WidgetToneConfig, all_category_descriptors,
+};
 
 use crate::focus::FocusRect;
 
@@ -77,9 +79,22 @@ pub fn query_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// 一個小工具是否符合搜尋：每個詞都要出現在名稱、說明或 ID 其中之一（不分大小寫）。沒有搜尋詞時全部符合。
+/// 一個小工具是否符合搜尋：每個詞都要出現在名稱、說明、ID 或類別名稱其中之一（不分大小寫）。沒有搜尋詞時全部符合。
+#[cfg(test)]
 #[must_use]
 pub fn matches_query(terms: &[String], name: &str, description: &str, id: &str) -> bool {
+    matches_query_with_category(terms, name, description, id, "")
+}
+
+/// 一個小工具是否符合搜尋（同時比對名稱、說明、套件 ID 與類別名稱）。
+#[must_use]
+pub fn matches_query_with_category(
+    terms: &[String],
+    name: &str,
+    description: &str,
+    id: &str,
+    category_name: &str,
+) -> bool {
     if terms.is_empty() {
         return true;
     }
@@ -87,6 +102,7 @@ pub fn matches_query(terms: &[String], name: &str, description: &str, id: &str) 
         name.to_lowercase(),
         description.to_lowercase(),
         id.to_lowercase(),
+        category_name.to_lowercase(),
     ];
     terms
         .iter()
@@ -94,6 +110,7 @@ pub fn matches_query(terms: &[String], name: &str, description: &str, id: &str) 
 }
 
 /// 小工具庫要列出的套件（`order` 為顯示順序中的索引），依搜尋詞篩選後的結果。
+#[cfg(test)]
 #[must_use]
 pub fn filter_gallery<'a>(
     order: &[usize],
@@ -106,6 +123,28 @@ pub fn filter_gallery<'a>(
         .filter(|&i| {
             fields(i)
                 .is_some_and(|(name, description, id)| matches_query(terms, name, description, id))
+        })
+        .collect()
+}
+
+/// 小工具庫要列出的套件，依「選中類別 + 搜尋詞」雙重篩選後的結果。
+///
+/// `fields` 回傳 `(名稱, 說明, ID, 目前類別 ID, 目前類別名稱)`。
+#[must_use]
+pub fn filter_gallery_with_category<'a>(
+    order: &[usize],
+    selected_category: Option<&str>,
+    terms: &[String],
+    fields: impl Fn(usize) -> Option<(&'a str, &'a str, &'a str, &'a str, &'a str)>,
+) -> Vec<usize> {
+    order
+        .iter()
+        .copied()
+        .filter(|&i| {
+            fields(i).is_some_and(|(name, description, id, cat_id, cat_name)| {
+                let cat_ok = selected_category.is_none_or(|want| want == cat_id);
+                cat_ok && matches_query_with_category(terms, name, description, id, cat_name)
+            })
         })
         .collect()
 }
@@ -124,6 +163,16 @@ pub fn sorted_by_name(names: &[&str], cmp: &dyn Fn(&str, &str) -> Ordering) -> V
 // ---------------------------------------------------------------------------------------------
 // 側邊欄
 // ---------------------------------------------------------------------------------------------
+
+/// 側邊欄小工具清單的分組模式。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SidebarGroupMode {
+    /// 依啟用狀態分組（「顯示中」／「未顯示」）
+    #[default]
+    Status,
+    /// 依小工具類別標籤分組（內建與使用者自訂類別）
+    Category,
+}
 
 /// 側邊欄小工具清單的分組。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,11 +194,20 @@ impl SidebarGroup {
     }
 }
 
+/// 側邊欄分組小標資訊（統一支援狀態分組與類別分組）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarHeader {
+    /// 顯示文字（如「顯示中」「系統監測」「工作儀表板」）
+    pub label: String,
+    /// 可選類別識別色相角（`None` 表示狀態小標或中性灰）
+    pub color_hue: Option<u16>,
+}
+
 /// 側邊欄小工具清單的一列。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarRow {
     /// 分組小標
-    Header(SidebarGroup),
+    Header(SidebarHeader),
     /// 小工具（`ui.widgets` 的索引）
     Widget(usize),
 }
@@ -164,27 +222,74 @@ pub struct SidebarLayout {
 }
 
 impl SidebarLayout {
-    /// 由每個小工具的 `(顯示名稱, 是否已加入桌面)` 建立；空的分組不顯示小標。
+    /// 由每個小工具的 `(顯示名稱, 是否已加入桌面)` 建立「依狀態」側邊欄版面；空的分組不顯示小標。
+    #[cfg(test)]
     #[must_use]
     pub fn build(entries: &[(&str, bool)], cmp: &dyn Fn(&str, &str) -> Ordering) -> Self {
-        let names: Vec<&str> = entries.iter().map(|(n, _)| *n).collect();
+        let with_cat: Vec<(&str, bool, &str)> = entries.iter().map(|&(n, e)| (n, e, "")).collect();
+        Self::build_grouped(&with_cat, SidebarGroupMode::Status, &[], cmp)
+    }
+
+    /// 由每個小工具的 `(顯示名稱, 是否已加入桌面, 目前類別 ID)` 建立側邊欄版面（支援「依狀態」與「依類別」）。
+    #[must_use]
+    pub fn build_grouped(
+        entries: &[(&str, bool, &str)],
+        mode: SidebarGroupMode,
+        custom_categories: &[CustomCategory],
+        cmp: &dyn Fn(&str, &str) -> Ordering,
+    ) -> Self {
+        let names: Vec<&str> = entries.iter().map(|(n, _, _)| *n).collect();
         let order = sorted_by_name(&names, cmp);
         let mut layout = Self::default();
         let mut y = 0.0_f32;
-        for (group, shown) in [(SidebarGroup::Shown, true), (SidebarGroup::Hidden, false)] {
-            let members: Vec<usize> = order
-                .iter()
-                .copied()
-                .filter(|&i| entries.get(i).is_some_and(|(_, e)| *e == shown))
-                .collect();
-            if members.is_empty() {
-                continue;
+        match mode {
+            SidebarGroupMode::Status => {
+                for (group, shown) in [(SidebarGroup::Shown, true), (SidebarGroup::Hidden, false)] {
+                    let members: Vec<usize> = order
+                        .iter()
+                        .copied()
+                        .filter(|&i| entries.get(i).is_some_and(|(_, e, _)| *e == shown))
+                        .collect();
+                    if members.is_empty() {
+                        continue;
+                    }
+                    layout.rows.push((
+                        SidebarRow::Header(SidebarHeader {
+                            label: group.label().to_string(),
+                            color_hue: None,
+                        }),
+                        y,
+                    ));
+                    y += SIDEBAR_HEADER_H;
+                    for i in members {
+                        layout.rows.push((SidebarRow::Widget(i), y));
+                        y += super::SIDEBAR_ROW_PITCH;
+                    }
+                }
             }
-            layout.rows.push((SidebarRow::Header(group), y));
-            y += SIDEBAR_HEADER_H;
-            for i in members {
-                layout.rows.push((SidebarRow::Widget(i), y));
-                y += super::SIDEBAR_ROW_PITCH;
+            SidebarGroupMode::Category => {
+                for desc in all_category_descriptors(custom_categories) {
+                    let members: Vec<usize> = order
+                        .iter()
+                        .copied()
+                        .filter(|&i| entries.get(i).is_some_and(|(_, _, cat)| *cat == desc.id))
+                        .collect();
+                    if members.is_empty() {
+                        continue;
+                    }
+                    layout.rows.push((
+                        SidebarRow::Header(SidebarHeader {
+                            label: desc.name,
+                            color_hue: desc.color_hue,
+                        }),
+                        y,
+                    ));
+                    y += SIDEBAR_HEADER_H;
+                    for i in members {
+                        layout.rows.push((SidebarRow::Widget(i), y));
+                        y += super::SIDEBAR_ROW_PITCH;
+                    }
+                }
             }
         }
         layout.height = y;
@@ -640,14 +745,20 @@ mod tests {
     fn sidebar_puts_shown_widgets_first_each_sorted_by_name_with_headers() {
         let entries = [("C", false), ("A", true), ("B", false), ("D", true)];
         let layout = SidebarLayout::build(&entries, &code_point);
-        let rows: Vec<SidebarRow> = layout.rows.iter().map(|(r, _)| *r).collect();
+        let rows: Vec<SidebarRow> = layout.rows.iter().map(|(r, _)| r.clone()).collect();
         assert_eq!(
             rows,
             [
-                SidebarRow::Header(SidebarGroup::Shown),
+                SidebarRow::Header(SidebarHeader {
+                    label: "顯示中".to_string(),
+                    color_hue: None,
+                }),
                 SidebarRow::Widget(1),
                 SidebarRow::Widget(3),
-                SidebarRow::Header(SidebarGroup::Hidden),
+                SidebarRow::Header(SidebarHeader {
+                    label: "未顯示".to_string(),
+                    color_hue: None,
+                }),
                 SidebarRow::Widget(2),
                 SidebarRow::Widget(0),
             ]
@@ -667,12 +778,74 @@ mod tests {
         // 空的分組不顯示小標
         let all_hidden = SidebarLayout::build(&[("A", false)], &code_point);
         assert_eq!(
-            all_hidden.rows.first().map(|(r, _)| *r),
-            Some(SidebarRow::Header(SidebarGroup::Hidden))
+            all_hidden.rows.first().map(|(r, _)| r.clone()),
+            Some(SidebarRow::Header(SidebarHeader {
+                label: "未顯示".to_string(),
+                color_hue: None,
+            }))
         );
         assert_eq!(all_hidden.rows.len(), 2);
         // 同名：依原始順序
         assert_eq!(sorted_by_name(&["X", "X"], &code_point), [0, 1]);
+    }
+
+    #[test]
+    fn sidebar_category_grouping_and_gallery_category_filter_work() {
+        let custom = vec![CustomCategory {
+            id: "custom:1".to_string(),
+            name: "工作必看".to_string(),
+            color_hue: 192,
+        }];
+        let entries = [
+            ("天氣", true, "custom:1"),
+            ("系統使用量", true, "system"),
+            ("時鐘", false, "time"),
+            ("記憶體", false, "system"),
+        ];
+        let layout = SidebarLayout::build_grouped(
+            &entries,
+            SidebarGroupMode::Category,
+            &custom,
+            &code_point,
+        );
+        let labels: Vec<&str> = layout
+            .rows
+            .iter()
+            .filter_map(|(r, _)| match r {
+                SidebarRow::Header(h) => Some(h.label.as_str()),
+                SidebarRow::Widget(_) => None,
+            })
+            .collect();
+        assert_eq!(labels, ["系統監測", "時間效率", "工作必看"]);
+        assert_eq!(layout.rows.len(), 7);
+
+        let order = [0, 1, 2, 3];
+        let meta = [
+            (
+                "天氣",
+                "目前天氣",
+                "com.deskkit.weather",
+                "custom:1",
+                "工作必看",
+            ),
+            (
+                "系統使用量",
+                "CPU",
+                "com.deskkit.system-usage",
+                "system",
+                "系統監測",
+            ),
+            ("時鐘", "數位", "com.deskkit.clock", "time", "時間效率"),
+            ("記憶體", "RAM", "com.deskkit.memory", "system", "系統監測"),
+        ];
+        let filtered =
+            filter_gallery_with_category(&order, Some("system"), &[], |i| meta.get(i).copied());
+        assert_eq!(filtered, [1, 3]);
+        let by_cat_search =
+            filter_gallery_with_category(&order, None, &query_terms("工作必看"), |i| {
+                meta.get(i).copied()
+            });
+        assert_eq!(by_cat_search, [0]);
     }
 
     #[test]

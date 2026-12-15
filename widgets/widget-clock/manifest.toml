@@ -9,6 +9,7 @@ default_size = "small_2x2"
 description = "數位時鐘、世界時鐘與農曆"
 author = "DeskKit Official"
 accent_color = "#FF9F0A"
+category = "time"
 
 [permissions]
 telemetry = []

@@ -6,8 +6,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,22 @@ use crate::isolation::{WidgetStorageIsolation, is_blocked_ssrf_host};
 use crate::link_policy::{authorize_external_link, parse_https_url};
 use crate::widget_log::{WidgetLogLevel, WidgetLogLimiter, emit_widget_log};
 use crate::{CircuitState, ExecutionMetrics, RuntimeError, SandboxLimits, WidgetCircuitBreaker};
+
+/// 有上限讀取檔案（`Read::take(max_bytes + 1)`），防範竄改超大 `.cwasm` 於驗證前耗盡記憶體。
+fn read_bounded_file(path: &std::path::Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes} byte limit"),
+        ));
+    }
+    Ok(buf)
+}
 
 /// 共用元件快取的鍵：`(widget-id, .cwasm SHA-256)`。以內容雜湊為鍵，同 ID 同版本但內容不同的
 /// `.cwasm`（例如重新安裝同版本的修正建置）不會誤用舊的已載入程式碼。
@@ -344,6 +360,68 @@ fn http_fetch_target_host(manifest: &WidgetManifest, url: &str) -> Result<String
     Ok(link.host)
 }
 
+/// 按需喚醒的 Epoch 計時閘道（`FP-11`）：
+/// 沒有任何 WASM 呼叫進行時，背景執行緒無限期阻塞於 [`Condvar`]（**閒置／鎖屏 0 次喚醒／秒**）；
+/// 僅在有呼叫進入期間每 [`crate::EPOCH_TICK`] 推進一次 wasmtime epoch 確保牆鐘上限。
+struct EpochGate {
+    state: Mutex<EpochGateState>,
+    cvar: Condvar,
+}
+
+struct EpochGateState {
+    active_calls: usize,
+    sleeping: bool,
+    stop: bool,
+}
+
+impl EpochGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(EpochGateState {
+                active_calls: 0,
+                sleeping: false,
+                stop: false,
+            }),
+            cvar: Condvar::new(),
+        })
+    }
+
+    /// 標記一筆 WASM 呼叫進入；僅於背景執行緒確實休眠時才發送喚醒（避免連發短呼叫造成冗餘系統喚醒）。
+    fn enter(self: &Arc<Self>) -> EpochCallGuard {
+        if let Ok(mut st) = self.state.lock() {
+            st.active_calls = st.active_calls.saturating_add(1);
+            if st.sleeping {
+                st.sleeping = false;
+                self.cvar.notify_one();
+            }
+        }
+        EpochCallGuard {
+            gate: Arc::clone(self),
+        }
+    }
+
+    fn stop(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.stop = true;
+            st.sleeping = false;
+            self.cvar.notify_all();
+        }
+    }
+}
+
+/// 單次 WASM 呼叫的 RAII 計時守衛（離開作用域自動遞減 `active_calls`）。
+struct EpochCallGuard {
+    gate: Arc<EpochGate>,
+}
+
+impl Drop for EpochCallGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.gate.state.lock() {
+            st.active_calls = st.active_calls.saturating_sub(1);
+        }
+    }
+}
+
 /// 共享 WASM Component Model 宿主引擎（支援 AOT `.cwasm` 零 JIT 毫秒載入、共享元件快取、隔離儲存與 Fuel/Epoch 雙重保護）。
 pub struct WasmComponentHost {
     engine: Engine,
@@ -353,7 +431,7 @@ pub struct WasmComponentHost {
     component_cache: Mutex<HashMap<ComponentCacheKey, Component>>,
     /// 允許反序列化的 `.cwasm`（`(widget-id, .cwasm SHA-256, manifest SHA-256)`）；預設為空，即拒絕所有 `.cwasm`
     trusted: Mutex<TrustedArtifacts>,
-    epoch_stop: Arc<AtomicBool>,
+    epoch_gate: Arc<EpochGate>,
     epoch_thread: Option<JoinHandle<()>>,
 }
 
@@ -526,19 +604,52 @@ impl WasmComponentHost {
         )
         .map_err(|e| RuntimeError::WasmEngine(e.to_string()))?;
 
-        // 每 100ms 遞增一次 Epoch（僅 10Hz，幾乎 0.00% CPU；Fuel 已於 <0.5ms 攔截無窮迴圈，Epoch 負責牆鐘保底）
-        let epoch_stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&epoch_stop);
+        // 按需喚醒的 Epoch 執行緒（FP-11）：閒置時無限期休眠於 Condvar（0 次喚醒／秒），
+        // 僅在有 WASM 呼叫進行期間每 100ms 遞增一次 Epoch 作為牆鐘保底。
+        let epoch_gate = EpochGate::new();
+        let gate_for_thread = Arc::clone(&epoch_gate);
         let engine_for_epoch = engine.clone();
-        let epoch_thread = thread::Builder::new()
+        let epoch_thread = match thread::Builder::new()
             .name("deskkit-wasm-epoch".to_string())
             .spawn(move || {
-                while !stop_flag.load(Ordering::Relaxed) {
-                    thread::sleep(crate::EPOCH_TICK);
-                    engine_for_epoch.increment_epoch();
+                let Ok(mut st) = gate_for_thread.state.lock() else {
+                    return;
+                };
+                loop {
+                    while st.active_calls == 0 && !st.stop {
+                        st.sleeping = true;
+                        let Ok(next) = gate_for_thread.cvar.wait(st) else {
+                            return;
+                        };
+                        st = next;
+                        st.sleeping = false;
+                    }
+                    if st.stop {
+                        break;
+                    }
+                    let Ok((next, wait_res)) =
+                        gate_for_thread.cvar.wait_timeout(st, crate::EPOCH_TICK)
+                    else {
+                        return;
+                    };
+                    st = next;
+                    if st.stop {
+                        break;
+                    }
+                    if wait_res.timed_out() && st.active_calls > 0 {
+                        engine_for_epoch.increment_epoch();
+                    }
                 }
-            })
-            .ok();
+            }) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "failed to spawn deskkit-wasm-epoch thread; wall-clock epoch guard unavailable"
+                );
+                None
+            }
+        };
 
         Ok(Self {
             engine,
@@ -547,7 +658,7 @@ impl WasmComponentHost {
             data_root,
             component_cache: Mutex::new(HashMap::new()),
             trusted: Mutex::new(TrustedArtifacts::new()),
-            epoch_stop,
+            epoch_gate,
             epoch_thread,
         })
     }
@@ -635,9 +746,10 @@ impl WasmComponentHost {
                 .iter()
                 .map(|(widget_id, manifest_sha256, path)| {
                     scope.spawn(move || {
-                        // 讀入記憶體後再驗證與反序列化（不以檔案對映載入，避免執行期間鎖住套件檔而擋下升級／移除，
-                        // 也確保驗證與載入的是同一份位元組）。
-                        let bytes = std::fs::read(path).ok()?;
+                        // 讀入記憶體後再驗證與反序列化（以有上限串流讀取防止竄改超大檔耗盡記憶體，
+                        // 不以檔案對映載入以免執行期間鎖住套件檔，也確保驗證與載入的是同一份位元組）。
+                        const MAX_CWASM_PRELOAD_BYTES: u64 = 64 * 1024 * 1024;
+                        let bytes = read_bounded_file(path, MAX_CWASM_PRELOAD_BYTES).ok()?;
                         let key = (widget_id.clone(), sha256_hex(&bytes));
                         if already_cached.contains(&key) {
                             return None;
@@ -757,9 +869,11 @@ impl WasmComponentHost {
             manifest: manifest.clone(),
         };
         let mut store = factory.new_store()?;
-        let bindings = pre
-            .instantiate(&mut store)
-            .map_err(|e| classify_component_error(&e))?;
+        let bindings = {
+            let _epoch = self.epoch_gate.enter();
+            pre.instantiate(&mut store)
+                .map_err(|e| classify_component_error(&e))?
+        };
 
         let breaker = WidgetCircuitBreaker::with_cooldown(
             manifest.widget.id.clone(),
@@ -773,6 +887,7 @@ impl WasmComponentHost {
             bindings,
             pre,
             factory,
+            epoch_gate: Arc::clone(&self.epoch_gate),
             poisoned: false,
             last_config: None,
             limits: self.limits,
@@ -849,7 +964,7 @@ impl StoreFactory {
 
 impl Drop for WasmComponentHost {
     fn drop(&mut self) {
-        self.epoch_stop.store(true, Ordering::Relaxed);
+        self.epoch_gate.stop();
         if let Some(handle) = self.epoch_thread.take() {
             let _ = handle.join();
         }
@@ -868,6 +983,7 @@ pub struct SandboxedComponentWidget {
     bindings: wit_host::Widget,
     pre: wit_host::WidgetPre<ComponentStoreState>,
     factory: StoreFactory,
+    epoch_gate: Arc<EpochGate>,
     /// 上一次呼叫發生陷阱，實例已不可再進入，下一次呼叫前須重建
     poisoned: bool,
     /// 最近一次 `on-init` / `on-config-changed` 的設定字串（重建時重跑 `on-init` 用）
@@ -992,16 +1108,20 @@ impl SandboxedComponentWidget {
         self.clock_skew += by;
     }
 
-    fn prepare_call(&mut self, kind: CallKind) -> Result<(), RuntimeError> {
+    fn prepare_call(&mut self, kind: CallKind) -> Result<EpochCallGuard, RuntimeError> {
         self.prepare_call_with(true, kind)
     }
 
     /// 熔斷器檢查、必要時重建實例（`replay_init` 為 `true` 時以最近的設定重跑 `on-init`）、
-    /// 依呼叫類別重設 Fuel 與 Epoch 期限。
+    /// 依呼叫類別重設 Fuel 與 Epoch 期限，並回傳按需喚醒的 [`EpochCallGuard`]。
     ///
     /// 熔斷開路、半開探測進行中，或陷阱後的重建退避尚未到期時回傳 [`RuntimeError::CircuitOpen`]
     /// （不計為新的故障）。
-    fn prepare_call_with(&mut self, replay_init: bool, kind: CallKind) -> Result<(), RuntimeError> {
+    fn prepare_call_with(
+        &mut self,
+        replay_init: bool,
+        kind: CallKind,
+    ) -> Result<EpochCallGuard, RuntimeError> {
         let now = self.now();
         let Some(state) = self.breaker.begin_call_at(now) else {
             return Err(RuntimeError::CircuitOpen(self.manifest.widget.id.clone()));
@@ -1020,7 +1140,7 @@ impl SandboxedComponentWidget {
             self.record_fault(err.to_string());
             return Err(err);
         }
-        Ok(())
+        Ok(self.epoch_gate.enter())
     }
 
     /// 這類呼叫的牆鐘期限（epoch tick）。
@@ -1063,6 +1183,7 @@ impl SandboxedComponentWidget {
         let prior_writes = self.kv_disk_writes();
         let mut store = self.factory.new_store()?;
         store.data_mut().storage.carry_disk_writes(prior_writes);
+        let _epoch = self.epoch_gate.enter();
         let bindings = self
             .pre
             .instantiate(&mut store)
@@ -1167,10 +1288,11 @@ impl SandboxedComponentWidget {
     /// 沙盒限額超限、熔斷或小工具初始化回傳錯誤時回傳 [`RuntimeError`]。
     pub fn on_init(&mut self, config_toml: &str) -> Result<ExecutionMetrics, RuntimeError> {
         self.last_config = Some(config_toml.to_string());
-        self.prepare_call_with(false, CallKind::Occasional)?;
+        let epoch = self.prepare_call_with(false, CallKind::Occasional)?;
         let config_toml = self.with_host_context(config_toml);
         let started = Instant::now();
         let res = self.bindings.call_on_init(&mut self.store, &config_toml);
+        drop(epoch);
         let (inner, metrics) = self.finish_call(CallKind::Occasional, started, res)?;
         inner.map_err(RuntimeError::WasmEngine)?;
         Ok(metrics)
@@ -1185,12 +1307,13 @@ impl SandboxedComponentWidget {
         config_toml: &str,
     ) -> Result<ExecutionMetrics, RuntimeError> {
         self.last_config = Some(config_toml.to_string());
-        self.prepare_call(CallKind::Occasional)?;
+        let epoch = self.prepare_call(CallKind::Occasional)?;
         let config_toml = self.with_host_context(config_toml);
         let started = Instant::now();
         let res = self
             .bindings
             .call_on_config_changed(&mut self.store, &config_toml);
+        drop(epoch);
         let (inner, metrics) = self.finish_call(CallKind::Occasional, started, res)?;
         inner.map_err(RuntimeError::WasmEngine)?;
         Ok(metrics)
@@ -1217,12 +1340,13 @@ impl SandboxedComponentWidget {
         full_batch: &MaskedTelemetryBatch,
         full_performance: &PerformanceBatch,
     ) -> Result<(bool, ExecutionMetrics), RuntimeError> {
-        self.prepare_call(CallKind::Frequent)?;
+        let epoch = self.prepare_call(CallKind::Frequent)?;
         let masked = full_batch.mask_for_manifest(&self.manifest);
         let masked_performance = full_performance.mask_for_manifest(&self.manifest);
         let wit_batch = to_wit_batch(&masked, &masked_performance);
         let started = Instant::now();
         let res = self.bindings.call_on_telemetry(&mut self.store, &wit_batch);
+        drop(epoch);
         self.finish_call(CallKind::Frequent, started, res)
     }
 
@@ -1234,9 +1358,10 @@ impl SandboxedComponentWidget {
         &mut self,
         timestamp_ms: u64,
     ) -> Result<(bool, ExecutionMetrics), RuntimeError> {
-        self.prepare_call(CallKind::Frequent)?;
+        let epoch = self.prepare_call(CallKind::Frequent)?;
         let started = Instant::now();
         let res = self.bindings.call_on_wakeup(&mut self.store, timestamp_ms);
+        drop(epoch);
         self.finish_call(CallKind::Frequent, started, res)
     }
 
@@ -1252,7 +1377,7 @@ impl SandboxedComponentWidget {
         action_id: &str,
         payload: Option<&str>,
     ) -> Result<(bool, ExecutionMetrics), RuntimeError> {
-        self.prepare_call(CallKind::Occasional)?;
+        let epoch = self.prepare_call(CallKind::Occasional)?;
         let event = wit_types::ActionEvent {
             action_id: action_id.to_string(),
             payload: payload.map(str::to_string),
@@ -1261,6 +1386,7 @@ impl SandboxedComponentWidget {
         self.store.data_mut().begin_user_action();
         let res = self.bindings.call_on_action(&mut self.store, &event);
         self.store.data_mut().in_user_action = false;
+        drop(epoch);
         self.finish_call(CallKind::Occasional, started, res)
     }
 
@@ -1276,10 +1402,11 @@ impl SandboxedComponentWidget {
         &mut self,
         ctx: ComponentFrameContext,
     ) -> Result<(Vec<FlatUiNode>, ExecutionMetrics), RuntimeError> {
-        self.prepare_call(CallKind::Frequent)?;
+        let epoch = self.prepare_call(CallKind::Frequent)?;
         let wit_ctx = to_wit_ctx(ctx);
         let started = Instant::now();
         let res = self.bindings.call_on_render(&mut self.store, wit_ctx);
+        drop(epoch);
         self.finish_call_checked(CallKind::Frequent, started, res, |wit_nodes| {
             // 先檢查數量再轉換：超量的清單不再額外配置一份
             if wit_nodes.len() > MAX_RENDER_NODES {
@@ -1295,9 +1422,10 @@ impl SandboxedComponentWidget {
 
     /// 通知小工具進入休眠（之後立即把尚未寫入的隔離 KV 寫入磁碟）。
     pub fn on_suspend(&mut self) {
-        if self.prepare_call(CallKind::Frequent).is_ok() {
+        if let Ok(epoch) = self.prepare_call(CallKind::Frequent) {
             let started = Instant::now();
             let res = self.bindings.call_on_suspend(&mut self.store);
+            drop(epoch);
             let _ = self.finish_call(CallKind::Frequent, started, res);
         }
         self.flush_storage();
@@ -1305,9 +1433,10 @@ impl SandboxedComponentWidget {
 
     /// 通知小工具自休眠恢復。
     pub fn on_resume(&mut self) {
-        if self.prepare_call(CallKind::Frequent).is_ok() {
+        if let Ok(epoch) = self.prepare_call(CallKind::Frequent) {
             let started = Instant::now();
             let res = self.bindings.call_on_resume(&mut self.store);
+            drop(epoch);
             let _ = self.finish_call(CallKind::Frequent, started, res);
         }
     }

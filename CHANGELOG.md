@@ -6,6 +6,21 @@
 
 ## [未發佈]
 
+### 新增
+
+- **小工具類別標籤與自訂類別管理**：
+  - 全 21 個官方小工具 `manifest.toml` 補齊 `category` 欄位（`system` 系統監測、`power` 電力裝置、`time` 時間效率、`life` 生活與工作，外加 `other` 未分類），純邏輯模組 `deskkit_common::category`（`#![forbid(unsafe_code)]`）支援最多 12 個使用者自訂類別（單調遞增 `custom:N` ID、自動分配不撞色 Apple 識別色相、防 Bidi 與控制字元驗證），並向下相容持久化於 `layout.json`（載入與存檔皆自動清理殘留覆寫）。
+  - 管理中心側邊欄新增「依狀態／依類別」分段切換（深／淺／高對比三模式完全對齊 macOS 視覺，獨立 UIA `RadioGroup` 與由上到下 Tab 順序）；小工具庫新增自動換行類別膠囊篩選列（含色點、`+ 新增類別`、`重新命名…`、`刪除類別`）、卡片標題旁行內類別徽章、以及支援動態換行高度的裁切與鍵盤捲動。
+  - 單一小工具設定頁新增「類別標籤」膠囊挑選與「+ 新增」即時指派；「套件與診斷」頂端新增「自訂類別」管理卡片與刪除後 **20 秒一鍵「復原」** 橫幅（連同受影響小工具原類別一併復原），底部新增「關於 DeskKit」卡片（`FP-24`：即時版本號、Apache-2.0 授權與「開啟日誌資料夾」捷徑）。
+- **Apple 動態全玻璃（Liquid Glass）高透明模式與「純白／霧白（Frost White）」色調（`FP-29a`）**：
+  - 卡片玻璃不透明度下限自 `55%` 擴展至 `18%`（`<= 52%` 進入「動態全玻璃」高光邊框、次要文字補亮與零模糊著色器成本的柔和文字微陰影保護）；精選色盤擴充至 12 顆新增「純白」，依據實際桌布亮度與合成背景亮度自動切換深墨／亮白文字極性，高對比模式維持零覆寫。
+
+### 改善
+
+- **按需喚醒零閒置 `EpochGate`（`FP-11` 部分）**：`WasmComponentHost` 的背景 epoch 執行緒改採 `Condvar` 按需喚醒＋`sleeping` 狀態旗標與 RAII `EpochCallGuard`（閒置／鎖屏期間 0 次喚醒／秒、連續呼叫不重複喚醒），並於執行緒啟動失敗時記錄錯誤日誌；管理中心閒置輪詢降頻至 250 ms。
+- **安全性與可靠性強化（`FP-19` 部分）**：`deskkit-runtime` 的 `is_blocked_ssrf_host` 統一改呼叫 `deskkit_common::net_guard::is_blocked_host_literal`；`open_task_manager` 改透過 `GetSystemDirectoryW`（`OsString::from_wide`）以 `%SystemRoot%\System32\taskmgr.exe` 絕對路徑啟動；封鎖 `ExpectedSourceDigests::of_source`、`existing_package_id`、`install_or_upgrade_package` 與 `preload_precompiled` 的無上限讀檔（全面改用 TOCTOU-free `Read::take(limit + 1)`）；共用 `is_bidi_control` 涵蓋 `\u{061C}`；`.gitignore` 補齊憑證／金鑰／dump 保護規則。
+- **DPI 感知原生文字輸入對話框與焦點環細節**：升級非常駐文字輸入視窗（`show_text_input_dialog`）支援 DPI 縮放與 `Segoe UI` 字型、父視窗置中、深色標題列（`DWMWA_USE_IMMERSIVE_DARK_MODE`）、重新命名／編輯設定時自動預填並全選、自訂送出按鈕文案；小工具庫縮圖勾選徽章內縮以完全避開鍵盤外擴焦點環，類別膠囊間距調至 8 DIP 並採 `CompactOutset` 焦點環。
+
 ## [0.2.1] - 2026-12-15
 
 小工具色調自訂（全域＋單一卡片覆寫）、Apple 級 SF Symbols 與天氣向量圖示打磨、零卡頓即時調色熱路徑、無障礙與高對比強化、無 BOM 純 ASCII 安裝啟動腳本，以及專案正式轉為公開開源。

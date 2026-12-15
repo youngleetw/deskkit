@@ -221,7 +221,15 @@ impl WindowRuntime<'_, '_> {
             return;
         };
         let (rect, region) = (item.rect, item.region);
-        let delta = scroll_delta_into_view(rect, region_viewport(region), SCROLL_MARGIN_DIP);
+        let gallery_top = self
+            .ui
+            .list_clip_top
+            .max(super::gallery_paint::GALLERY_LIST_TOP);
+        let delta = scroll_delta_into_view(
+            rect,
+            region_viewport(region, gallery_top),
+            SCROLL_MARGIN_DIP,
+        );
         if delta.abs() < 0.5 {
             return;
         }

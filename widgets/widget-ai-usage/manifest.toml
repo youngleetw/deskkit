@@ -9,6 +9,7 @@ default_size = "medium_4x2"
 description = "登入後顯示 Codex 與 Claude 官方的已用量、剩餘量與重置時間"
 author = "DeskKit Official"
 accent_color = "#5E5CE6"
+category = "life"
 
 [permissions]
 telemetry = []

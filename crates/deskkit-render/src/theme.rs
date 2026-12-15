@@ -53,6 +53,8 @@ pub struct ThemePalette {
     pub danger: ColorRgba,
     /// 是否為系統高對比模式（進度條改以實線外框軌道取代雙飽和實心色）
     pub high_contrast: bool,
+    /// 動態全玻璃（低不透明度）模式下的文字輕量對比微陰影強度（`0.0` = 停用，高對比恆為 `0.0`）
+    pub text_shadow_alpha: f32,
 }
 
 impl ThemePalette {
@@ -90,6 +92,7 @@ impl ThemePalette {
                 warning: ColorRgba::new(1.0, 0.584, 0.0, 1.0),
                 danger: ColorRgba::new(1.0, 0.231, 0.188, 1.0),
                 high_contrast: false,
+                text_shadow_alpha: 0.0,
             },
             ThemeMode::Dark => Self {
                 surface_bg: ColorRgba::new(0.105, 0.105, 0.118, 0.975),
@@ -114,6 +117,7 @@ impl ThemePalette {
                 warning: ColorRgba::new(1.0, 0.624, 0.039, 1.0),
                 danger: ColorRgba::new(1.0, 0.271, 0.227, 1.0),
                 high_contrast: false,
+                text_shadow_alpha: 0.0,
             },
             ThemeMode::Tinted => {
                 let (bg_r, bg_g, bg_b) = match wallpaper_tint {
@@ -143,6 +147,7 @@ impl ThemePalette {
                     warning: ColorRgba::new(0.99, 0.90, 0.72, 0.94),
                     danger: ColorRgba::new(0.99, 0.76, 0.76, 0.94),
                     high_contrast: false,
+                    text_shadow_alpha: 0.0,
                 }
             }
             // 沒有系統色可用時（例如 const 情境）的後備：等同 Windows「高對比黑」。
@@ -187,6 +192,7 @@ impl ThemePalette {
             warning: sys.hot_light,
             danger: sys.hot_light,
             high_contrast: true,
+            text_shadow_alpha: 0.0,
         }
     }
 
@@ -219,6 +225,17 @@ impl ThemePalette {
     /// 高對比模式下固定不覆寫任何色彩，維持 Windows 系統無障礙規格。
     #[must_use]
     pub fn apply_widget_tone(self, mode: ThemeMode, tone: WidgetToneConfig) -> Self {
+        self.apply_widget_tone_with_backdrop(mode, tone, None)
+    }
+
+    /// 套用使用者自訂的小工具色調，並可傳入實機桌布平均亮度（`0.0..=1.0`）以精準判斷純白動態玻璃的文字極性。
+    #[must_use]
+    pub fn apply_widget_tone_with_backdrop(
+        self,
+        mode: ThemeMode,
+        tone: WidgetToneConfig,
+        backdrop_luma: Option<f32>,
+    ) -> Self {
         if self.high_contrast || matches!(mode, ThemeMode::HighContrast) {
             return self;
         }
@@ -231,27 +248,71 @@ impl ThemePalette {
         let strength = tone.effective_strength();
         let mut out = self;
         if opacity < 0.999 {
+            let min_op = f32::from(deskkit_common::MIN_CARD_OPACITY_PCT) / 100.0;
+            let norm = ((opacity - min_op) / (1.0 - min_op)).clamp(0.0, 1.0);
             if matches!(mode, ThemeMode::Tinted) {
-                // 桌布著色模式預設不透明度為 0.50：在 55%..=100% 區間單調映射至 0.28..=0.50，杜絕下段死區
-                let t = ((opacity - 0.55) / 0.45).clamp(0.0, 1.0);
-                out.surface_bg.a = 0.28 + (out.surface_bg.a - 0.28) * t;
+                // 桌布著色模式預設不透明度 0.50：在 18%..=100% 區間單調映射至 0.12..=0.50
+                out.surface_bg.a = 0.12 + (out.surface_bg.a - 0.12) * norm;
             } else {
-                out.surface_bg.a = (out.surface_bg.a * opacity).clamp(0.32, 1.0);
+                // 深色／淺色模式在 18%..=100% 區間單調映射至 0.13..=原不透明度（18% 達 Apple Liquid Glass 通透感）
+                out.surface_bg.a = 0.13 + (out.surface_bg.a - 0.13) * norm;
             }
             out.surface_bg_fallback.a =
-                (out.surface_bg_fallback.a * (0.35 + 0.65 * opacity)).clamp(0.45, 1.0);
-            out.shadow_alpha *= 0.65 + 0.35 * opacity;
+                (out.surface_bg_fallback.a * (0.28 + 0.72 * norm)).clamp(0.26, 1.0);
+            out.shadow_alpha *= 0.45 + 0.55 * norm;
+
+            // 進入「動態全玻璃（Liquid Glass）」區間（<= LIQUID_GLASS_THRESHOLD_PCT）：
+            // 強化折射高光邊緣、提升次要文字不透明度，並以柔和文字微陰影維持可讀性（零模糊著色器成本）
+            let liquid_threshold = f32::from(deskkit_common::LIQUID_GLASS_THRESHOLD_PCT) / 100.0;
+            let glass_boost =
+                ((liquid_threshold - opacity) / (liquid_threshold - min_op)).clamp(0.0, 1.0);
+            if glass_boost > 0.001 {
+                out.surface_border = mix_rgb_add_alpha(
+                    out.surface_border,
+                    ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+                    glass_boost * 0.55,
+                    glass_boost * 0.24,
+                    0.68,
+                );
+                out.surface_border_bottom = mix_rgb_add_alpha(
+                    out.surface_border_bottom,
+                    ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+                    glass_boost * 0.40,
+                    glass_boost * 0.12,
+                    0.34,
+                );
+                out.surface_top_sheen = mix_rgb_add_alpha(
+                    out.surface_top_sheen,
+                    ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+                    glass_boost * 0.50,
+                    glass_boost * 0.14,
+                    0.28,
+                );
+                out.text_secondary.a = out.text_secondary.a.max(0.76 + 0.12 * glass_boost);
+                out.text_shadow_alpha = glass_boost * 0.24;
+            }
         }
         if strength <= 0.001 {
             return out;
         }
-        out.apply_tint_hue(mode, tone, strength)
+        out.apply_tint_hue(mode, tone, strength, backdrop_luma)
     }
 
-    fn apply_tint_hue(mut self, mode: ThemeMode, tone: WidgetToneConfig, strength: f32) -> Self {
+    fn apply_tint_hue(
+        mut self,
+        mode: ThemeMode,
+        tone: WidgetToneConfig,
+        strength: f32,
+        backdrop_luma: Option<f32>,
+    ) -> Self {
         let hue = f32::from(tone.hue_deg);
         let sat = f32::from(tone.saturation_pct) / 100.0;
+        let is_frost_white = tone.is_frost_white();
         let is_graphite = tone.is_graphite();
+
+        if is_frost_white {
+            return self.apply_frost_white_tint(mode, strength, backdrop_luma);
+        }
 
         match mode {
             ThemeMode::Light => {
@@ -339,6 +400,94 @@ impl ThemePalette {
                     mix_rgb(self.surface_bg_fallback, surface_target, bg_mix);
                 self.surface_border = mix_rgb(self.surface_border, accent_target, strength * 0.55);
                 self.accent = mix_rgb(self.accent, accent_target, strength);
+            }
+            ThemeMode::HighContrast => {}
+        }
+        self
+    }
+
+    /// 套用「純白／霧白（Frost White）」高明度無彩玻璃著色；依實際合成背景亮度自動切換深墨或亮白文字確保可讀性。
+    fn apply_frost_white_tint(
+        mut self,
+        mode: ThemeMode,
+        strength: f32,
+        backdrop_luma: Option<f32>,
+    ) -> Self {
+        let pure_white = ColorRgba::new(0.985, 0.99, 1.0, 1.0);
+        // 純白霧玻璃外緣收斂為清透淡影，避免深灰外框破壞通透質感
+        self.surface_edge_shadow.a = self.surface_edge_shadow.a.min(0.09);
+        match mode {
+            ThemeMode::Light => {
+                self.surface_bg = mix_rgb(self.surface_bg, pure_white, (strength * 0.85).min(1.0));
+                self.surface_bg_fallback = mix_rgb(
+                    self.surface_bg_fallback,
+                    pure_white,
+                    (strength * 0.85).min(1.0),
+                );
+                self.surface_border =
+                    mix_rgb_add_alpha(self.surface_border, pure_white, 0.85, strength * 0.22, 0.95);
+                self.surface_top_sheen = mix_rgb_add_alpha(
+                    self.surface_top_sheen,
+                    pure_white,
+                    0.9,
+                    strength * 0.14,
+                    0.32,
+                );
+                self.accent = mix_rgb(
+                    self.accent,
+                    ColorRgba::new(0.18, 0.44, 0.88, 1.0),
+                    strength * 0.35,
+                );
+                self.text_shadow_alpha = 0.0;
+            }
+            ThemeMode::Dark | ThemeMode::Tinted => {
+                // 純白／霧白（Frost White）：於標準強度呈現純淨 Apple 霧白珍珠玻璃；
+                // 依據「桌布亮度 × (1 - alpha) + 玻璃亮度 × alpha」判斷合成背景亮度，
+                // 亮／中性背景自動切換深墨文字（停用文字陰影），深暗桌布極低不透明度則保留高亮度白字。
+                let bg_mix = if matches!(mode, ThemeMode::Tinted) {
+                    (0.55 + strength * 0.40).min(0.95)
+                } else {
+                    (0.60 + strength * 0.38).min(0.98)
+                };
+                self.surface_bg = mix_rgb(self.surface_bg, pure_white, bg_mix);
+                self.surface_bg_fallback = mix_rgb(self.surface_bg_fallback, pure_white, bg_mix);
+                self.surface_border =
+                    mix_rgb_add_alpha(self.surface_border, pure_white, 0.90, strength * 0.35, 0.86);
+                self.surface_top_sheen = mix_rgb_add_alpha(
+                    self.surface_top_sheen,
+                    pure_white,
+                    0.90,
+                    strength * 0.16,
+                    0.34,
+                );
+                let bg_luma = self.surface_bg.r * 0.299
+                    + self.surface_bg.g * 0.587
+                    + self.surface_bg.b * 0.114;
+                let eff_alpha = if backdrop_luma.is_some() {
+                    self.surface_bg.a
+                } else {
+                    self.surface_bg_fallback.a
+                };
+                let back_luma = backdrop_luma.unwrap_or(0.55).clamp(0.0, 1.0);
+                let composited_luma = back_luma * (1.0 - eff_alpha) + bg_luma * eff_alpha;
+                if composited_luma >= 0.44 {
+                    self.text_primary = ColorRgba::new(0.06, 0.07, 0.10, 0.96);
+                    self.text_secondary = ColorRgba::new(0.16, 0.18, 0.23, 0.86);
+                    self.separator = ColorRgba::new(0.14, 0.16, 0.20, 0.18);
+                    self.button_bg = ColorRgba::new(0.12, 0.14, 0.19, 0.12);
+                    self.button_hover_bg = ColorRgba::new(0.12, 0.14, 0.19, 0.22);
+                    self.button_pressed_bg = ColorRgba::new(0.12, 0.14, 0.19, 0.32);
+                    self.gauge_track = ColorRgba::new(0.18, 0.20, 0.26, 0.20);
+                    self.accent = ColorRgba::new(0.0, 0.44, 0.94, 1.0);
+                    self.success = ColorRgba::new(0.14, 0.64, 0.28, 1.0);
+                    self.warning = ColorRgba::new(0.84, 0.45, 0.0, 1.0);
+                    self.danger = ColorRgba::new(0.86, 0.16, 0.14, 1.0);
+                    self.text_shadow_alpha = 0.0;
+                } else {
+                    self.text_primary = ColorRgba::new(1.0, 1.0, 1.0, 0.98);
+                    self.text_secondary = ColorRgba::new(0.92, 0.94, 0.98, 0.86);
+                    self.accent = mix_rgb(self.accent, pure_white, strength * 0.28);
+                }
             }
             ThemeMode::HighContrast => {}
         }
@@ -454,7 +603,8 @@ pub fn verify_high_contrast_palettes() -> Vec<String> {
         hue_deg: 280,
         saturation_pct: 90,
         strength_pct: 100,
-        opacity_pct: 60,
+        opacity_pct: 20,
+        frost_white: true,
     };
     for (name, sys) in [
         ("高對比黑", HighContrastPalette::high_contrast_black()),
@@ -520,6 +670,7 @@ mod tests {
             saturation_pct: 90,
             strength_pct: 100,
             opacity_pct: 60,
+            frost_white: false,
         };
         let hc_after = hc.apply_widget_tone(ThemeMode::HighContrast, strong);
         assert_eq!(hc_after.surface_bg, hc.surface_bg);
@@ -557,11 +708,61 @@ mod tests {
             .surface_bg
             .a
         };
+        let a18 = at_opacity(18);
+        let a35 = at_opacity(35);
         let a55 = at_opacity(55);
-        let a60 = at_opacity(60);
         let a75 = at_opacity(75);
         let a100 = at_opacity(100);
-        assert!(a55 < a60 && a60 < a75 && a75 < a100);
+        assert!(a18 < a35 && a35 < a55 && a55 < a75 && a75 < a100);
+
+        // 動態全玻璃（<= 52%）啟用高光邊框、次要文字補亮與柔和微陰影保護，高對比模式固定停用
+        let liquid = ThemePalette::for_mode(ThemeMode::Dark).apply_widget_tone(
+            ThemeMode::Dark,
+            WidgetToneConfig {
+                opacity_pct: 22,
+                ..WidgetToneConfig::default()
+            },
+        );
+        assert!(liquid.surface_bg.a < 0.25);
+        assert!(liquid.text_shadow_alpha > 0.15 && liquid.text_shadow_alpha <= 0.28);
+        assert!(liquid.text_secondary.a >= 0.80);
+        assert!(liquid.surface_border.a > ThemePalette::for_mode(ThemeMode::Dark).surface_border.a);
+
+        // 純白／霧白在中性／亮背景（含動態全玻璃）自動切換深墨文字、停用暗陰影並收斂外框；
+        // 深暗桌布極低不透明度則保留高亮度白字。
+        let frost = ThemePalette::for_mode(ThemeMode::Dark)
+            .apply_widget_tone(ThemeMode::Dark, WidgetToneConfig::default().with_swatch(1));
+        assert!(frost.surface_bg.r > 0.35);
+        assert!(frost.surface_edge_shadow.a <= 0.10);
+        assert!(frost.text_shadow_alpha <= 0.001);
+        assert!(
+            wcag_contrast_ratio(frost.text_primary, frost.surface_bg_fallback) >= 4.5,
+            "純白霧玻璃文字對比度需足夠清晰"
+        );
+        let frost_liquid_light_bg = ThemePalette::for_mode(ThemeMode::Dark)
+            .apply_widget_tone_with_backdrop(
+                ThemeMode::Dark,
+                WidgetToneConfig {
+                    opacity_pct: 26,
+                    ..WidgetToneConfig::default().with_swatch(1)
+                },
+                Some(0.65),
+            );
+        assert!(frost_liquid_light_bg.text_primary.r < 0.2);
+        assert!(frost_liquid_light_bg.text_secondary.a >= 0.84);
+        assert!(frost_liquid_light_bg.text_shadow_alpha <= 0.001);
+
+        let frost_liquid_dark_bg = ThemePalette::for_mode(ThemeMode::Dark)
+            .apply_widget_tone_with_backdrop(
+                ThemeMode::Dark,
+                WidgetToneConfig {
+                    opacity_pct: 26,
+                    ..WidgetToneConfig::default().with_swatch(1)
+                },
+                Some(0.12),
+            );
+        assert!(frost_liquid_dark_bg.text_primary.r > 0.9);
+        assert!(frost_liquid_dark_bg.text_secondary.a >= 0.84);
 
         // 0% → 1% 不應出現突兀跳變
         let s0 = base.apply_widget_tone(ThemeMode::Tinted, WidgetToneConfig::default());
@@ -573,6 +774,7 @@ mod tests {
                 saturation_pct: 80,
                 strength_pct: 1,
                 opacity_pct: 100,
+                frost_white: false,
             },
         );
         let max_delta = (s1.surface_bg.r - s0.surface_bg.r)

@@ -96,7 +96,8 @@ pub unsafe fn paint_focus_ring(
     let Some(item) = ui.a11y_items.iter().find(|i| i.key == key) else {
         return Ok(());
     };
-    let viewport = region_viewport(item.region);
+    let gallery_top = ui.list_clip_top.max(super::gallery_paint::GALLERY_LIST_TOP);
+    let viewport = region_viewport(item.region, gallery_top);
     if item.rect.intersect(&viewport).is_none() {
         return Ok(());
     }

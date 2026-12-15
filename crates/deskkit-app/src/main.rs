@@ -1957,7 +1957,15 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         // 小工具庫縮圖：管理中心開啟期間的獨立沙盒實例（關閉時整組釋放）
                         let mut thumb_host: Option<thumbnails::ThumbnailHost> = None;
                         let private_at_open = sample_process_health().private_bytes;
-                        let mut prompt_cb = |title: &str| show_note_input_dialog(title);
+                        let mut prompt_cb = |req: &deskkit_render::TextPromptRequest<'_>| {
+                            deskkit_desktop::actions::show_text_input_dialog(
+                                req.owner_hwnd,
+                                req.title,
+                                req.initial_text,
+                                req.confirm_label,
+                                req.dark_mode,
+                            )
+                        };
                         let mut folder_cb = pick_package_folder_dialog;
                         let mut event_cb = |ev: ManagerHostEvent<'_>| -> bool {
                             match ev {
@@ -2377,10 +2385,14 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     persisted.locked = locked;
                                     persisted.sonoma_fade = sonoma_fade;
                                     persisted.widget_tone = res.widget_tone.sanitized();
+                                    persisted
+                                        .custom_categories
+                                        .clone_from(&res.custom_categories);
                                     persisted.enabled_widgets.clear();
                                     for wu in &res.widgets {
                                         if res.uninstall_widget_ids.contains(&wu.widget_id) {
                                             persisted.widget_tones.remove(&wu.widget_id);
+                                            persisted.widget_categories.remove(&wu.widget_id);
                                             continue;
                                         }
                                         if wu.enabled {
@@ -2389,6 +2401,27 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         persisted
                                             .widget_sizes
                                             .insert(wu.widget_id.clone(), wu.selected_size);
+                                        let default_cat = registry.get(&wu.widget_id).map_or_else(
+                                            || deskkit_common::CATEGORY_OTHER.to_string(),
+                                            |p| {
+                                                deskkit_common::default_category_for(
+                                                    &wu.widget_id,
+                                                    &p.manifest.widget.category,
+                                                    &persisted.custom_categories,
+                                                )
+                                                .to_string()
+                                            },
+                                        );
+                                        if wu.category_id.is_empty()
+                                            || wu.category_id == default_cat
+                                        {
+                                            persisted.widget_categories.remove(&wu.widget_id);
+                                        } else {
+                                            persisted.widget_categories.insert(
+                                                wu.widget_id.clone(),
+                                                wu.category_id.clone(),
+                                            );
+                                        }
                                         match wu.tone_override {
                                             Some(tone) => {
                                                 persisted
@@ -2417,6 +2450,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             );
                                         }
                                     }
+                                    // 清理指向已刪除自訂類別的殘留覆寫（含暫時未載入套件）
+                                    deskkit_common::sanitize_categories(
+                                        &mut persisted.custom_categories,
+                                        &mut persisted.widget_categories,
+                                    );
 
                                     // C. 若啟用清單、卡片尺寸或套件版本改變，立即熱重載實例
                                     let next_specs = resolve_active_packages(&registry, &persisted);
@@ -3456,6 +3494,9 @@ fn build_manager_input(
                     .unwrap_or_default(),
                 content_tag: package_content_tag(pkg),
                 tone_override: persisted.widget_tones.get(pkg.id()).copied(),
+                category_id: persisted
+                    .effective_category_for(pkg.id(), &pkg.manifest.widget.category)
+                    .to_string(),
             }
         })
         .collect();
@@ -3480,6 +3521,7 @@ fn build_manager_input(
         removed_bundled_count: persisted.removed_bundled.len(),
         autostart: current_autostart_view(),
         widget_tone: persisted.widget_tone,
+        custom_categories: persisted.custom_categories.clone(),
     }
 }
 
@@ -4296,7 +4338,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                 && !glass
                 && size == pkg.manifest.widget.default_size
             {
-                // 額外輸出天氣卡於「自訂紫羅蘭色調」與「高對比白」的驗證快照（檢驗雲朵與太陽對比度）
+                // 額外輸出天氣卡於「自訂紫羅蘭色調」、「純白動態全玻璃」與「高對比白」的驗證快照
                 let mut purple_pkt = packet.clone();
                 purple_pkt.tone = WidgetToneConfig {
                     enabled: true,
@@ -4304,6 +4346,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                     saturation_pct: 78,
                     strength_pct: 64,
                     opacity_pct: 84,
+                    frost_white: false,
                 };
                 let purple_frame =
                     offscreen.render_to_frame(&gpu, &purple_pkt, preview_wallpaper.as_ref())?;
@@ -4311,6 +4354,23 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                     &out_dir
                         .join("variants")
                         .join("com_deskkit_weather_purple_tint.png"),
+                )?;
+
+                let mut frost_pkt = packet.clone();
+                frost_pkt.tone = WidgetToneConfig {
+                    enabled: true,
+                    hue_deg: 210,
+                    saturation_pct: 0,
+                    strength_pct: 52,
+                    opacity_pct: 26,
+                    frost_white: true,
+                };
+                let frost_frame =
+                    offscreen.render_to_frame(&gpu, &frost_pkt, preview_wallpaper.as_ref())?;
+                frost_frame.save_png(
+                    &out_dir
+                        .join("variants")
+                        .join("com_deskkit_weather_frost_liquid.png"),
                 )?;
 
                 let mut hc_white_pkt = packet;
@@ -4435,6 +4495,12 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
             card_changed_settings: Vec::new(),
             content_tag: package_content_tag(pkg),
             tone_override: None,
+            category_id: deskkit_common::default_category_for(
+                pkg.id(),
+                &pkg.manifest.widget.category,
+                &[],
+            )
+            .to_string(),
         })
         .collect();
     ManagerCenterInput {
@@ -4463,6 +4529,7 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
             blocked_by_windows: false,
         },
         widget_tone: WidgetToneConfig::default(),
+        custom_categories: Vec::new(),
     }
 }
 
@@ -4743,12 +4810,64 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
             saturation_pct: 95,
             strength_pct: 58,
             opacity_pct: 84,
+            frost_white: false,
         };
         push(
             &custom_tone_base,
             &none,
             MANAGER_TAB_APPEARANCE,
             "manager_tab_appearance_tinted",
+        );
+        let mut frost_liquid_base = base.clone();
+        frost_liquid_base.widget_tone = WidgetToneConfig {
+            enabled: true,
+            hue_deg: 210,
+            saturation_pct: 0,
+            strength_pct: 48,
+            opacity_pct: 28,
+            frost_white: true,
+        };
+        push(
+            &frost_liquid_base,
+            &none,
+            MANAGER_TAB_APPEARANCE,
+            "manager_tab_appearance_frost_liquid",
+        );
+        let mut custom_cat_base = base.clone();
+        custom_cat_base.custom_categories = vec![deskkit_common::CustomCategory {
+            id: "custom:1".to_string(),
+            name: "工作儀表板".to_string(),
+            color_hue: 192,
+        }];
+        if let Some(first) = custom_cat_base.widgets.first_mut() {
+            first.category_id = "custom:1".to_string();
+        }
+        let cat_overlay = ManagerPreviewOverlay {
+            sidebar_group_by_category: true,
+            gallery_category: Some("custom:1".to_string()),
+            ..ManagerPreviewOverlay::default()
+        };
+        push(
+            &custom_cat_base,
+            &cat_overlay,
+            MANAGER_TAB_GALLERY,
+            "manager_gallery_categories",
+        );
+        push(
+            &custom_cat_base,
+            &none,
+            MANAGER_TAB_PACKAGES,
+            "manager_packages_custom_cats",
+        );
+        let packages_bottom = ManagerPreviewOverlay {
+            content_scroll: 860.0,
+            ..ManagerPreviewOverlay::default()
+        };
+        push(
+            &custom_cat_base,
+            &packages_bottom,
+            MANAGER_TAB_PACKAGES,
+            "manager_packages_about",
         );
         let mut detail_tinted = base.clone();
         if let Some(first) = detail_tinted.widgets.first_mut() {
@@ -4758,6 +4877,7 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
                 saturation_pct: 72,
                 strength_pct: 64,
                 opacity_pct: 88,
+                frost_white: false,
             });
         }
         push(

@@ -31,7 +31,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -96,7 +96,11 @@ impl ExpectedSourceDigests {
     /// # Errors
     /// 讀取 `widget.wasm` 失敗時回傳 [`PackageError::Io`]。
     pub fn of_source(candidate: &WidgetPackageSource) -> Result<Self, PackageError> {
-        let wasm = fs::read(&candidate.wasm_path)?;
+        let wasm = read_bounded_bytes(
+            &candidate.wasm_path,
+            MAX_WASM_PACKAGE_BYTES,
+            PACKAGE_WASM_FILE,
+        )?;
         Ok(Self {
             manifest_sha256: Some(candidate.manifest_sha256.clone()),
             wasm_sha256: Some(sha256_hex(&wasm)),
@@ -479,7 +483,11 @@ pub fn load_package_dir(
             dir.display()
         )));
     }
-    let raw = fs::read_to_string(&manifest_path)?;
+    let raw = read_bounded_string(
+        &manifest_path,
+        MAX_MANIFEST_FILE_BYTES,
+        PACKAGE_MANIFEST_FILE,
+    )?;
     let manifest = WidgetManifest::from_toml_str(&raw)?;
     Ok(InstalledWidgetPackage {
         manifest,
@@ -552,7 +560,12 @@ fn is_plain_widget_dir_name(id: &str) -> bool {
 /// 目的資料夾若已有套件，讀出其 Manifest 宣告的 ID（只取 `widget.id`，不做完整驗證，
 /// 因此即使舊套件已不符合目前規則也讀得到）。資料夾或 Manifest 不存在、無法解析時回傳 `None`。
 fn existing_package_id(dest_dir: &Path) -> Option<String> {
-    let raw = fs::read_to_string(dest_dir.join(PACKAGE_MANIFEST_FILE)).ok()?;
+    let raw = read_bounded_string(
+        &dest_dir.join(PACKAGE_MANIFEST_FILE),
+        MAX_MANIFEST_FILE_BYTES,
+        PACKAGE_MANIFEST_FILE,
+    )
+    .ok()?;
     let value: toml::Value = toml::from_str(&raw).ok()?;
     value.get("widget")?.get("id")?.as_str().map(str::to_string)
 }
@@ -569,6 +582,32 @@ fn check_destination_owner(dest_dir: &Path, widget_id: &str) -> Result<(), Packa
         }),
         _ => Ok(()),
     }
+}
+
+/// 安裝時 `manifest.toml` 的檔案大小上限（256 KiB；防範惡意超大檔案造成記憶體耗盡）。
+pub const MAX_MANIFEST_FILE_BYTES: u64 = 256 * 1024;
+/// 安裝時 `widget.wasm` 的檔案大小上限（32 MiB；防範惡意超大套件造成記憶體耗盡）。
+pub const MAX_WASM_PACKAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// 讀取檔案並強制套用位元組上限（以 `Read::take(limit + 1)` 讀取，杜絕 `metadata` 與讀取之間的 TOCTOU 競態）。
+fn read_bounded_bytes(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, PackageError> {
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(PackageError::Incomplete(format!(
+            "{label} exceeds the {max_bytes}-byte size limit"
+        )));
+    }
+    Ok(buf)
+}
+
+/// 以位元組上限讀取 UTF-8 文字檔。
+fn read_bounded_string(path: &Path, max_bytes: u64, label: &str) -> Result<String, PackageError> {
+    let bytes = read_bounded_bytes(path, max_bytes, label)?;
+    String::from_utf8(bytes)
+        .map_err(|_| PackageError::Incomplete(format!("{label} is not valid UTF-8")))
 }
 
 /// 載入並驗證待安裝的散佈格式套件（`manifest.toml` + `widget.wasm`），並檢查與目前宿主的相容性。
@@ -599,7 +638,11 @@ pub fn load_package_source_dir(dir: &Path) -> Result<WidgetPackageSource, Packag
             dir.display()
         )));
     }
-    let raw = fs::read_to_string(&manifest_path)?;
+    let raw = read_bounded_string(
+        &manifest_path,
+        MAX_MANIFEST_FILE_BYTES,
+        PACKAGE_MANIFEST_FILE,
+    )?;
     let manifest = WidgetManifest::from_toml_str(&raw)?;
     manifest.check_host_compatibility()?;
     let manifest_sha256 = sha256_hex(raw.as_bytes());
@@ -657,8 +700,13 @@ pub fn install_or_upgrade_package(
         expected.manifest_sha256.as_ref(),
         &candidate.manifest_sha256,
     )?;
-    // 之後只使用這份記憶體內的位元組（雜湊比對、編譯與寫入安裝目錄皆同一份），不存在比對後被替換的空窗
-    let wasm_bytes = fs::read(&candidate.wasm_path)?;
+    // 之後只使用這份記憶體內的位元組（雜湊比對、編譯與寫入安裝目錄皆同一份），不存在比對後被替換的空窗；
+    // 同步強制檔案大小上限防範惡意超大套件 OOM（FP-19）。
+    let wasm_bytes = read_bounded_bytes(
+        &candidate.wasm_path,
+        MAX_WASM_PACKAGE_BYTES,
+        PACKAGE_WASM_FILE,
+    )?;
     verify_digest(
         PACKAGE_WASM_FILE,
         expected.wasm_sha256.as_ref(),
