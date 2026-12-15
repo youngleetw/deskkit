@@ -3,9 +3,9 @@
 DeskKit 以 GitHub Releases 發佈。推送一個 `v*` 標籤，GitHub Actions 就會建置、打包並建立 Release；
 使用者以安裝腳本或手動下載 zip 安裝。
 
-> 現況（2026-12-11）：`v0.1.0` 已經由這套流程發佈，並實測過以 `install.ps1` 從該 Release 下載、校驗、安裝與移除；
+> 現況（2026-12-15）：儲存庫已轉為公開開源，`v0.2.1` 經由本流程發佈（含 `bootstrap.ps1` 無 BOM 純 ASCII 啟動腳本）；
 > 驗證範圍與尚未驗證的項目記錄在 [ROADMAP_AND_PROGRESS.md](./ROADMAP_AND_PROGRESS.md)。
-> 儲存庫仍為私人，匿名下載與一行安裝指令尚未能測試。執行檔沒有數位簽章，也還沒有 MSIX。
+> 執行檔目前仍沒有數位簽章，也還沒有 MSIX。
 
 ## 發佈一個新版本
 
@@ -21,8 +21,8 @@ DeskKit 以 GitHub Releases 發佈。推送一個 `v*` 標籤，GitHub Actions �
    git push origin v0.2.0
    ```
 
-6. 到 Actions 頁面確認「DeskKit Release」成功，Release 頁面有四個檔案：
-   `DeskKit-<版本>-windows-x64.zip`、同名的 `.sha256`、`install.ps1`、`uninstall.ps1`。
+6. 到 Actions 頁面確認「DeskKit Release」成功，Release 頁面有五個檔案：
+   `DeskKit-<版本>-windows-x64.zip`、同名的 `.sha256`、`bootstrap.ps1`、`install.ps1`、`uninstall.ps1`。
 7. 在一台乾淨的 Windows 11 上用安裝指令實際安裝一次。
 
 標籤版本與 `Cargo.toml` 不一致時，流程會直接失敗。帶後綴的版本（例如 `v0.2.0-rc.1`）會標成預發行，
@@ -135,14 +135,10 @@ Windows 10/11 `supportedOS`、`asInvoker`）編進執行檔，不需要任何額
 
 參數：`-Version <版本>`、`-InstallDir <目錄>`、`-ZipPath <本機 zip>`、`-Repo <owner/name>`、`-Autostart`、`-NoLaunch`。
 
-## 讓別人下載得到
+## 公開發佈與開源說明
 
-- **儲存庫是私人的時候，Release 的檔案只有具存取權的帳號能下載**，README 裡的一行安裝指令對外人無效。
-  要公開發佈，需要把儲存庫改為公開（Settings → General → Change repository visibility），
-  或另外找一個公開的地方放 zip、`.sha256` 與 `install.ps1`。
-- 私人儲存庫的成員可以這樣安裝：設定環境變數 `GITHUB_TOKEN`（具 `repo` 讀取權限）後執行本機的 `install.ps1`，
-  或手動下載 zip、解壓縮後執行裡面的 `install.ps1`。
-- 公開之前，請再檢查一次提交歷史裡沒有不該公開的內容。
+- 儲存庫已改為公開開源（MIT OR Apache-2.0），Release 檔案可直接匿名下載，README 內的 `bootstrap.ps1` 一行安裝指令對所有使用者皆有效。
+- 每次發佈前仍應確認提交歷史與打包產物不含任何私密金鑰、個人憑證或敏感測試資料。
 
 ## 尚未完成
 
