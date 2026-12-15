@@ -45,8 +45,8 @@ use deskkit_common::package::{
 use deskkit_common::trust::{TrustedArtifacts, default_local_trust_path, sha256_hex};
 use deskkit_common::{
     CARD_SHADOW_OUTSET_DIP, ConfigFieldType, FlatUiNode, HOST_ACTION_SCHEME, MaskedTelemetryBatch,
-    MediaSnapshot, RefreshMode, ThemeMode, WidgetManifest, WidgetSize, WirelessDeviceBattery,
-    WirelessDeviceKind, build_consent_summary,
+    MediaSnapshot, RefreshMode, ThemeMode, WidgetManifest, WidgetSize, WidgetToneConfig,
+    WirelessDeviceBattery, WirelessDeviceKind, build_consent_summary,
 };
 use deskkit_connect::LiveUpdate;
 use deskkit_desktop::{
@@ -200,6 +200,10 @@ struct ActiveWidget {
     /// 使用者在卡片上以快速切換動作（`mirrors_setting`）改過的設定鍵：卡片顯示可能與儲存的設定不同，
     /// 管理中心據此在設定下方提示；使用者在管理中心改了那個設定後清除
     card_changed_settings: BTreeSet<String>,
+    /// 該小工具目前實際生效的色調（個別覆寫或全域色調）
+    tone: WidgetToneConfig,
+    /// 上次實際繪製於 GPU 的色調（色調變更時直接重用 `last_nodes` 走純 GPU 重繪，零 WASM 開銷）
+    last_painted_tone: Option<WidgetToneConfig>,
 }
 
 /// 卡片上點擊的動作若宣告了 `mirrors_setting`，回傳它對應的設定鍵。
@@ -1649,6 +1653,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     );
     for w in &mut widgets {
         w.window.set_locked(locked);
+        w.tone = persisted.effective_tone_for(w.id());
     }
     sync_all_widget_exclusions(&mut widgets, &desktop_icons);
     let mut last_unplaced_retry = Instant::now();
@@ -2267,6 +2272,48 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     );
                                     false
                                 }
+                                ManagerHostEvent::TonePreview {
+                                    global,
+                                    widget_override,
+                                } => {
+                                    // 滑桿拖曳期間純記憶體即時重繪：零磁碟讀寫、零 fsync、零 WASM on_config_changed
+                                    persisted.widget_tone = global.sanitized();
+                                    if let Some((wid, ov)) = widget_override {
+                                        match ov {
+                                            Some(tone) => {
+                                                persisted
+                                                    .widget_tones
+                                                    .insert(wid, tone.sanitized());
+                                            }
+                                            None => {
+                                                persisted.widget_tones.remove(&wid);
+                                            }
+                                        }
+                                    }
+                                    let mut any_dirty = false;
+                                    for w in &mut widgets {
+                                        let next_tone = persisted.effective_tone_for(w.id());
+                                        if w.tone != next_tone {
+                                            w.tone = next_tone;
+                                            any_dirty = true;
+                                        }
+                                    }
+                                    if any_dirty && !hidden_all {
+                                        dummy_w.clear();
+                                        dummy_d.clear();
+                                        let _ = render_dirty_widgets(
+                                            &gpu,
+                                            &mut paint_resources,
+                                            &mut widgets,
+                                            wallpaper.as_ref(),
+                                            active_theme,
+                                            current_unix_ms(),
+                                            &mut dummy_w,
+                                            &mut dummy_d,
+                                        );
+                                    }
+                                    false
+                                }
                                 ManagerHostEvent::LiveChange(res) => {
                                     // A. 移除或還原套件並重新探索註冊表（安裝改由同意面板的 ConfirmInstall 開始）
                                     let mut packages_reloaded = false;
@@ -2329,9 +2376,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     sonoma_fade = res.sonoma_fade;
                                     persisted.locked = locked;
                                     persisted.sonoma_fade = sonoma_fade;
+                                    persisted.widget_tone = res.widget_tone.sanitized();
                                     persisted.enabled_widgets.clear();
                                     for wu in &res.widgets {
                                         if res.uninstall_widget_ids.contains(&wu.widget_id) {
+                                            persisted.widget_tones.remove(&wu.widget_id);
                                             continue;
                                         }
                                         if wu.enabled {
@@ -2340,21 +2389,33 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         persisted
                                             .widget_sizes
                                             .insert(wu.widget_id.clone(), wu.selected_size);
-                                        // 與目前生效值不同的鍵記為「使用者輸入過」（連線設定只採用這些）
-                                        let defaults = registry
-                                            .get(&wu.widget_id)
-                                            .map(|p| p.manifest.default_config_map())
-                                            .unwrap_or_default();
-                                        save_status::check_config(
-                                            &wu.widget_id,
-                                            save_user_edited_widget_config(
-                                                &configs_dir,
+                                        match wu.tone_override {
+                                            Some(tone) => {
+                                                persisted
+                                                    .widget_tones
+                                                    .insert(wu.widget_id.clone(), tone.sanitized());
+                                            }
+                                            None => {
+                                                persisted.widget_tones.remove(&wu.widget_id);
+                                            }
+                                        }
+                                        // 僅對本次真正修改過設定欄位的套件寫檔，純色調／開關／尺寸更新零 TOML 磁碟讀寫
+                                        if wu.config_dirty {
+                                            let defaults = registry
+                                                .get(&wu.widget_id)
+                                                .map(|p| p.manifest.default_config_map())
+                                                .unwrap_or_default();
+                                            save_status::check_config(
                                                 &wu.widget_id,
-                                                &defaults,
-                                                &wu.config_values,
-                                            )
-                                            .map(|_| ()),
-                                        );
+                                                save_user_edited_widget_config(
+                                                    &configs_dir,
+                                                    &wu.widget_id,
+                                                    &defaults,
+                                                    &wu.config_values,
+                                                )
+                                                .map(|_| ()),
+                                            );
+                                        }
                                     }
 
                                     // C. 若啟用清單、卡片尺寸或套件版本改變，立即熱重載實例
@@ -2395,8 +2456,18 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         last_telemetry_ts = 0;
                                     } else {
                                         for w in &mut widgets {
+                                            let is_cfg_dirty = res.widgets.iter().any(|wu| {
+                                                wu.config_dirty && wu.widget_id == w.id()
+                                            });
+                                            if !is_cfg_dirty {
+                                                continue;
+                                            }
                                             // 保留執行期由宿主注入的鍵值（音訊裝置、即時天氣、帳號同步結果等）
                                             let fresh = refreshed_widget_config(w, &configs_dir);
+                                            // 僅於設定實際變更時才跨 WASM 邊界呼叫 on_config_changed
+                                            if fresh == w.config_values {
+                                                continue;
+                                            }
                                             let kv = serialize_config_kv(&fresh);
                                             let _ = w.sandbox.on_config_changed(&kv);
                                             w.next_wakeup_due_ms = 0;
@@ -2430,6 +2501,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
 
                                     for w in &mut widgets {
                                         w.window.set_locked(locked);
+                                        w.tone = persisted.effective_tone_for(w.id());
                                         if hidden_all {
                                             w.window.hide();
                                         } else {
@@ -2760,6 +2832,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             );
             merge_widget_notes(&mut widget_notes, fresh_notes, &widgets, &active_specs);
             if widgets.len() > first_new {
+                for w in &mut widgets[first_new..] {
+                    w.tone = persisted.effective_tone_for(w.id());
+                }
                 worker = spawn_telemetry_worker_for_widgets(&widgets);
                 last_telemetry_ts = 0;
                 activate_new_widgets(
@@ -3175,8 +3250,11 @@ fn step_desktop_widgets_frame(
         }
     }
 
-    // 5. 每幀按 MonitorId 快取全螢幕檢查、套用 Sonoma 前景淡化與按鈕懸停微互動
-    let should_sonoma_fade = sonoma_fade && !peeking && !is_desktop_foreground();
+    // 5. 每幀按 MonitorId 快取全螢幕檢查、套用 Sonoma 前景淡化與按鈕懸停微互動（高對比永不淡化）
+    let should_sonoma_fade = sonoma_fade
+        && !peeking
+        && active_theme != ThemeMode::HighContrast
+        && !is_desktop_foreground();
     let mut fullscreen_cache: Vec<(MonitorId, bool)> = Vec::with_capacity(monitors.len());
     let mut trigger_worker_refresh = false;
     for w in widgets.iter_mut() {
@@ -3377,6 +3455,7 @@ fn build_manager_input(
                     .map(|w| w.card_changed_settings.iter().cloned().collect())
                     .unwrap_or_default(),
                 content_tag: package_content_tag(pkg),
+                tone_override: persisted.widget_tones.get(pkg.id()).copied(),
             }
         })
         .collect();
@@ -3400,6 +3479,7 @@ fn build_manager_input(
         widgets,
         removed_bundled_count: persisted.removed_bundled.len(),
         autostart: current_autostart_view(),
+        widget_tone: persisted.widget_tone,
     }
 }
 
@@ -4194,6 +4274,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                 lift: 0.0,
                 button_states: Vec::new(),
                 high_contrast: None,
+                tone: WidgetToneConfig::default(),
             };
             let backdrop = if glass {
                 preview_wallpaper.as_ref()
@@ -4211,6 +4292,38 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                 out_dir.join(format!("{safe_name}.png"))
             };
             frame.save_png(&path)?;
+            if pkg.id() == "com.deskkit.weather"
+                && !glass
+                && size == pkg.manifest.widget.default_size
+            {
+                // 額外輸出天氣卡於「自訂紫羅蘭色調」與「高對比白」的驗證快照（檢驗雲朵與太陽對比度）
+                let mut purple_pkt = packet.clone();
+                purple_pkt.tone = WidgetToneConfig {
+                    enabled: true,
+                    hue_deg: 280,
+                    saturation_pct: 78,
+                    strength_pct: 64,
+                    opacity_pct: 84,
+                };
+                let purple_frame =
+                    offscreen.render_to_frame(&gpu, &purple_pkt, preview_wallpaper.as_ref())?;
+                purple_frame.save_png(
+                    &out_dir
+                        .join("variants")
+                        .join("com_deskkit_weather_purple_tint.png"),
+                )?;
+
+                let mut hc_white_pkt = packet;
+                hc_white_pkt.theme = ThemeMode::HighContrast;
+                hc_white_pkt.high_contrast = Some(HighContrastPalette::high_contrast_white());
+                hc_white_pkt.tone = WidgetToneConfig::default();
+                let hc_frame = offscreen.render_to_frame(&gpu, &hc_white_pkt, None)?;
+                hc_frame.save_png(
+                    &out_dir
+                        .join("variants")
+                        .join("com_deskkit_weather_hc_white.png"),
+                )?;
+            }
             println!(
                 "[PREVIEW] 已輸出 {} v{} -> {} ({}x{} px @ 150% DPI)",
                 pkg.id(),
@@ -4263,6 +4376,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                         lift: 0.0,
                         button_states: Vec::new(),
                         high_contrast: None,
+                        tone: WidgetToneConfig::default(),
                     };
                     let frame =
                         offscreen.render_to_frame(&gpu, &packet, preview_wallpaper.as_ref())?;
@@ -4320,6 +4434,7 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
             load_failed: false,
             card_changed_settings: Vec::new(),
             content_tag: package_content_tag(pkg),
+            tone_override: None,
         })
         .collect();
     ManagerCenterInput {
@@ -4347,6 +4462,7 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
             caption: AUTOSTART_CAPTION.to_string(),
             blocked_by_windows: false,
         },
+        widget_tone: WidgetToneConfig::default(),
     }
 }
 
@@ -4562,6 +4678,7 @@ fn state_preview_shots(
 }
 
 /// 深色與淺色各一組的預覽：各分頁、空狀態，以及 [`state_preview_shots`] 的各種狀態。
+#[allow(clippy::too_many_lines)]
 fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -> Vec<PreviewShot> {
     let mut empty = base.clone();
     for entry in &mut empty.widgets {
@@ -4618,6 +4735,36 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
             &none,
             MANAGER_TAB_APPEARANCE,
             "manager_tab_appearance",
+        );
+        let mut custom_tone_base = base.clone();
+        custom_tone_base.widget_tone = WidgetToneConfig {
+            enabled: true,
+            hue_deg: 211,
+            saturation_pct: 95,
+            strength_pct: 58,
+            opacity_pct: 84,
+        };
+        push(
+            &custom_tone_base,
+            &none,
+            MANAGER_TAB_APPEARANCE,
+            "manager_tab_appearance_tinted",
+        );
+        let mut detail_tinted = base.clone();
+        if let Some(first) = detail_tinted.widgets.first_mut() {
+            first.tone_override = Some(WidgetToneConfig {
+                enabled: true,
+                hue_deg: 280,
+                saturation_pct: 72,
+                strength_pct: 64,
+                opacity_pct: 88,
+            });
+        }
+        push(
+            &detail_tinted,
+            &none,
+            MANAGER_FIRST_WIDGET_TAB,
+            "manager_widget0_custom_tone",
         );
         push(base, &none, MANAGER_TAB_PACKAGES, "manager_tab_packages");
         for (widget_idx, name) in [
@@ -4957,6 +5104,7 @@ fn run_layout_audit(
                             lift: 0.0,
                             button_states: Vec::new(),
                             high_contrast: None,
+                            tone: WidgetToneConfig::default(),
                         };
                         let frame = offscreen.render_to_frame(&gpu, &packet, None)?;
                         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -4974,6 +5122,15 @@ fn run_layout_audit(
         "[AUDIT] 已稽核 {cases} 個版面（{} 個套件 × 支援尺寸 × 樣式，示意資料）：跑版 {broken} 處，內容偏緊 {squeezed} 處，省略號截斷 {truncated} 處",
         registry.len()
     );
+    let hc_issues = deskkit_render::verify_high_contrast_palettes();
+    if hc_issues.is_empty() {
+        println!("[AUDIT] 高對比黑／白色彩對比檢查通過（主文字 >= 7:1、強調與軌道 >= 3:1）");
+    } else {
+        for issue in &hc_issues {
+            println!("[AUDIT] 高對比色彩不合格：{issue}");
+        }
+        bail!("高對比色彩對比檢查發現 {} 項不合格", hc_issues.len());
+    }
     if broken > 0 {
         bail!("版面稽核發現 {broken} 處跑版");
     }
@@ -5526,6 +5683,8 @@ fn mount_widget(
         action_gate: HostActionThrottle::new(),
         isolated_shown: false,
         card_changed_settings: BTreeSet::new(),
+        tone: WidgetToneConfig::default(),
+        last_painted_tone: None,
     })
 }
 
@@ -6090,12 +6249,14 @@ fn render_dirty_widgets(
         let glass_moved = wallpaper.is_some()
             && !w.last_nodes.is_empty()
             && w.last_paint_origin != Some((rect.x, rect.y));
+        // 色調變更時直接以既有 `last_nodes` 走純 GPU 重繪，免重跑 WASM `on_render` 與重建 UIA 摘要
+        let tone_changed = !w.last_nodes.is_empty() && w.last_painted_tone != Some(w.tone);
         // 熔斷開路（或冷卻後恢復）時立即換成隔離卡片／正常畫面，不必等小工具下次標記 dirty
         let isolated = w.sandbox.circuit_breaker().is_open();
         if isolated != w.isolated_shown {
             w.dirty = true;
         }
-        if !w.dirty && !was_animating && !glass_moved {
+        if !w.dirty && !was_animating && !glass_moved && !tone_changed {
             continue;
         }
         let need_wasm = w.dirty || w.last_nodes.is_empty();
@@ -6129,7 +6290,7 @@ fn render_dirty_widgets(
             wasm_us_out.push(wasm_us);
 
             let changed = w.diff_cache.needs_redraw_flat(&nodes, w_dip, h_dip);
-            if !changed && !was_animating && !glass_moved {
+            if !changed && !was_animating && !glass_moved && !tone_changed {
                 continue;
             }
             let summary = build_accessible_summary(&w.pkg.manifest.widget.name, &nodes);
@@ -6144,6 +6305,7 @@ fn render_dirty_widgets(
             &w.last_nodes
         };
         w.last_paint_origin = Some((rect.x, rect.y));
+        w.last_painted_tone = Some(w.tone);
         let packet = RenderPacket {
             width_dip: w_dip,
             height_dip: h_dip,
@@ -6159,6 +6321,7 @@ fn render_dirty_widgets(
             lift: w.animator.lift(),
             button_states: w.animator.button_states(),
             high_contrast: None,
+            tone: w.tone,
         };
 
         let draw_started = Instant::now();

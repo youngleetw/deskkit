@@ -45,8 +45,17 @@ pub mod net_guard;
 /// 小工具 ID 格式規則（擋 Win32 尾點別名與保留裝置名）。
 pub mod widget_id;
 
+/// 小工具卡片色調自訂模型（色盤預設、HSL 色相、著色強度與卡片不透明度）。
+pub mod tone;
+
 /// Manifest 的版本欄位使用的 `semver` crate（重新匯出，讓下游不必另外相依）。
 pub use semver;
+
+pub use tone::{
+    DEFAULT_CARD_OPACITY_PCT, DEFAULT_TINT_HUE_DEG, DEFAULT_TINT_SATURATION_PCT,
+    DEFAULT_TINT_STRENGTH_PCT, MIN_CARD_OPACITY_PCT, TINT_SWATCHES, TintSwatch, WidgetToneConfig,
+    hsl_to_rgba,
+};
 
 pub use consent::{
     ConsentSummary, PermissionCategory, PermissionItem, build_consent_summary,

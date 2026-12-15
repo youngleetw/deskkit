@@ -89,14 +89,15 @@ pub fn thumb_palette(ui: &ManagerUiState) -> Option<super::HighContrastPalette> 
     })
 }
 
-/// 某小工具某尺寸目前外觀的快取鍵（主題、高對比系統色、設定、套件內容與像素密度）。
+/// 某小工具某尺寸目前外觀的快取鍵（主題、色調、高對比系統色、設定、套件內容與像素密度）。
 pub fn thumb_key(ui: &ManagerUiState, widget: usize, size: WidgetSize) -> Option<ThumbKey> {
     let entry = ui.widgets.get(widget)?;
     let palette = thumb_palette(ui).map(|p| palette_floats(&p));
+    let tone = entry.tone_override.unwrap_or(ui.widget_tone);
     Some(ThumbKey {
         widget_id: entry.manifest.widget.id.clone(),
         size,
-        look: gallery::look_signature(ui.theme, palette.as_deref()),
+        look: gallery::look_signature(ui.theme, tone, palette.as_deref()),
         config: gallery::config_signature(&entry.config_values),
         content: entry.content_tag.clone(),
         density_milli: gallery::density_milli(ui.dpi_scale),
@@ -387,6 +388,9 @@ pub fn gallery_layout(ui: &ManagerUiState, width: f32) -> GalleryLayout {
 }
 
 /// 「小工具庫」分頁。回傳內容底端的 Y 座標。
+///
+/// # Safety
+/// 呼叫端必須確保 `page.ctx` 位於有效的 Direct2D `BeginDraw`/`EndDraw` 區間內。
 pub unsafe fn paint_tab_gallery(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
@@ -747,7 +751,7 @@ unsafe fn paint_block_header(
     Ok(())
 }
 
-/// 載入失敗或不相容：顯示原因，不畫空白縮圖。
+/// 載入失敗或不相容：顯示原因，並直接附上「重新安裝…」與「解除安裝」按鈕（不畫空白縮圖）。
 unsafe fn paint_block_failure(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
@@ -760,15 +764,18 @@ unsafe fn paint_block_failure(
         .status_note
         .clone()
         .unwrap_or_else(|| "這個小工具無法載入，暫時無法預覽或加入桌面。".to_string());
+    let text_left = page.x0 + CARD_PAD + 40.0;
     let reason_rect = FocusRect::new(
-        page.x0 + CARD_PAD + 40.0,
+        text_left,
         top + gallery::BLOCK_HEADER_H,
         page.x1 - CARD_PAD,
-        top + gallery::BLOCK_HEADER_H + gallery::FAILED_BODY_H,
+        top + gallery::BLOCK_HEADER_H + 40.0,
     );
-    if visible_block {
-        // SAFETY: 呼叫端確保位於有效繪製階段。
-        unsafe {
+    let btn_y = top + gallery::BLOCK_HEADER_H + 44.0;
+    let busy = ui.busy_task.is_some();
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        if visible_block {
             draw_ui_paragraph(
                 page.ctx,
                 page.dwrite(),
@@ -777,6 +784,52 @@ unsafe fn paint_block_failure(
                 rect(reason_rect),
                 page.colors.danger_text,
             )?;
+        }
+        let uninstall = page.button_right(
+            page.x1 - CARD_PAD,
+            btn_y,
+            24.0,
+            "解除安裝",
+            if busy {
+                ButtonKind::Disabled
+            } else {
+                ButtonKind::Normal
+            },
+            !busy && ui.hovered == Some(HitId::WidgetUninstall(w)),
+        )?;
+        if busy {
+            ui.inert_hits.push(HitZone {
+                id: HitId::WidgetUninstall(w),
+                rect: uninstall,
+            });
+        } else {
+            ui.hits.push(HitZone {
+                id: HitId::WidgetUninstall(w),
+                rect: uninstall,
+            });
+        }
+        let reinstall = page.button_right(
+            uninstall.left - 8.0,
+            btn_y,
+            24.0,
+            "重新安裝…",
+            if busy {
+                ButtonKind::Disabled
+            } else {
+                ButtonKind::Normal
+            },
+            !busy && ui.hovered == Some(HitId::ReinstallWidget(w)),
+        )?;
+        if busy {
+            ui.inert_hits.push(HitZone {
+                id: HitId::ReinstallWidget(w),
+                rect: reinstall,
+            });
+        } else {
+            ui.hits.push(HitZone {
+                id: HitId::ReinstallWidget(w),
+                rect: reinstall,
+            });
         }
     }
     ui.info_zones.push(InfoZone {
@@ -837,7 +890,11 @@ unsafe fn paint_block_cells(
                     draw_add_badge(page, card)?;
                 }
                 let (label_color, weight) = if on_desktop {
-                    (colors.link_text, 600)
+                    if colors.high_contrast {
+                        (colors.accent, 700)
+                    } else {
+                        (colors.link_text, 600)
+                    }
                 } else {
                     (colors.text_secondary, 400)
                 };
@@ -862,6 +919,9 @@ unsafe fn paint_block_cells(
 }
 
 /// 設定頁頂端的預覽：目前尺寸與設定的實際外觀（與小工具庫共用縮圖與快取）。回傳卡片底端的 Y 座標。
+///
+/// # Safety
+/// 呼叫端必須確保 `page.ctx` 位於有效的 Direct2D `BeginDraw`/`EndDraw` 區間內。
 pub unsafe fn paint_detail_preview(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
@@ -874,17 +934,10 @@ pub unsafe fn paint_detail_preview(
     if entry.load_failed {
         return Ok(y - GROUP_GAP);
     }
-    // 卡片高度取所有支援尺寸中最高者：切換尺寸時下方的設定不會上下跳動
-    let tallest = entry
-        .manifest
-        .widget
-        .sizes
-        .iter()
-        .map(|&s| gallery::thumb_dims(s).1)
-        .fold(0.0_f32, f32::max);
-    let pad = 18.0;
-    let card_h = tallest + 2.0 * pad + THUMB_LABEL_GAP + THUMB_LABEL_H;
+    // 卡片高度依目前選取尺寸調整，避免小尺寸出現過多上下空白
     let (tw, th) = gallery::thumb_dims(entry.selected_size);
+    let pad = 12.0;
+    let card_h = th + 2.0 * pad + THUMB_LABEL_GAP + THUMB_LABEL_H;
     let center_x = f32::midpoint(page.x0, page.x1);
     // 縮圖與尺寸名稱作為一組，在卡片內垂直置中
     let group_h = th + THUMB_LABEL_GAP + THUMB_LABEL_H;
@@ -904,6 +957,16 @@ pub unsafe fn paint_detail_preview(
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
         page.card(y, card_h)?;
+        // 柔和桌布漸層舞台（高對比不畫）：讓使用者拉動「玻璃不透明度」滑桿時一眼看見透出質感
+        if !page.colors.high_contrast {
+            let stage_rect = D2D_RECT_F {
+                left: page.x0 + 6.0,
+                top: y + 6.0,
+                right: page.x1 - 6.0,
+                bottom: thumb_bottom + 6.0,
+            };
+            super::tone_ui::draw_preview_wallpaper_stage(page.ctx, ui.theme, stage_rect, 8.0);
+        }
         if let Some(key) = thumb_key(ui, w_idx, entry.selected_size) {
             ui.thumb_wants.push(ThumbWant {
                 key: key.clone(),
