@@ -30,6 +30,8 @@ pub struct PendingRemoval {
     pub was_hidden_bundled: bool,
     /// 移除前是否顯示在桌面（復原時恢復）
     pub was_enabled: bool,
+    /// 移除前在桌面上的其他實例鍵（`套件 ID#n`，`FP-30`；復原時一併放回）
+    pub extra_instances: Vec<String>,
     /// 逾時後真正刪除
     pub deadline: Instant,
 }
@@ -47,6 +49,7 @@ impl PendingRemoval {
             staged_package,
             was_hidden_bundled,
             was_enabled,
+            extra_instances: Vec::new(),
             deadline: Instant::now() + UNDO_REMOVAL_WINDOW + FINALIZE_MARGIN,
         }
     }
@@ -142,10 +145,10 @@ fn remove_dir_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
-/// 刪除小工具的設定檔、隔離資料夾、行事曆權杖與信任紀錄（任一步失敗只記錄，繼續其餘步驟）。
-pub fn purge_widget_user_data(widget_id: &str, paths: &RemovalPaths) {
-    let Some(data) = widget_user_data(widget_id, paths) else {
-        tracing::warn!(id = %widget_id, "小工具 ID 不安全，略過清除本機資料");
+/// 刪除單一實例的設定檔（含暫存、備份與損毀另存檔）與隔離資料夾（`FP-30`：關閉「天氣預報 2」時使用）。
+pub fn purge_instance_data(instance_key: &str, paths: &RemovalPaths) {
+    let Some(data) = widget_user_data(instance_key, paths) else {
+        tracing::warn!(id = %instance_key, "實例鍵不安全，略過清除本機資料");
         return;
     };
     for file in &data.config_files {
@@ -154,7 +157,7 @@ pub fn purge_widget_user_data(widget_id: &str, paths: &RemovalPaths) {
         }
     }
     // 讀取時另存的損毀設定檔（`<id>.toml.corrupt-<秒>`）
-    let corrupt_prefix = format!("{widget_id}.toml.corrupt-");
+    let corrupt_prefix = format!("{instance_key}.toml.corrupt-");
     if let Ok(entries) = fs::read_dir(&paths.configs_dir) {
         for entry in entries.flatten() {
             if entry
@@ -168,6 +171,60 @@ pub fn purge_widget_user_data(widget_id: &str, paths: &RemovalPaths) {
     }
     if let Err(err) = remove_dir_if_present(&data.data_dir) {
         tracing::warn!(path = %data.data_dir.display(), error = %err, "刪除小工具資料夾失敗");
+    }
+}
+
+/// 清除已移除（不在啟用清單中）的額外實例留下的設定檔與資料夾（`FP-30`：移除後可在管理中心
+/// 「復原」，所以等到下次啟動才清除）。回傳清除的實例鍵。
+pub fn sweep_removed_instances(enabled: &[String], paths: &RemovalPaths) -> Vec<String> {
+    let mut stale: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for dir in [&paths.configs_dir, &paths.data_root] {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.contains(deskkit_common::instance::INSTANCE_SEPARATOR) {
+                continue;
+            }
+            // `<key>.toml`、`<key>.toml.tmp`、`<key>.toml.bak`、`<key>.toml.bak.tmp`、
+            // `<key>.toml.corrupt-*` 或資料夾 `<key>`（套件 ID 本身可能含有 `.toml` 字樣，從尾端剝除）
+            let key = name
+                .rsplit_once(".toml.corrupt-")
+                .map(|(k, _)| k)
+                .or_else(|| {
+                    [".toml.bak.tmp", ".toml.bak", ".toml.tmp", ".toml"]
+                        .iter()
+                        .find_map(|suffix| name.strip_suffix(suffix))
+                })
+                .unwrap_or(name.as_str());
+            if let Some(key) = deskkit_common::InstanceKey::parse(key).filter(|k| !k.is_primary()) {
+                let key = key.to_string();
+                if !enabled.contains(&key) {
+                    stale.insert(key);
+                }
+            }
+        }
+    }
+    for key in &stale {
+        purge_instance_data(key, paths);
+    }
+    stale.into_iter().collect()
+}
+
+/// 刪除小工具所有實例的設定檔與隔離資料夾，以及行事曆權杖與信任紀錄（任一步失敗只記錄，繼續其餘步驟）。
+pub fn purge_widget_user_data(widget_id: &str, paths: &RemovalPaths) {
+    // 只接受套件 ID（第一個實例的鍵）：權杖與信任紀錄屬於套件
+    let is_package = deskkit_common::InstanceKey::parse(widget_id).is_some_and(|k| k.is_primary());
+    if !is_package || widget_user_data(widget_id, paths).is_none() {
+        tracing::warn!(id = %widget_id, "小工具 ID 不安全，略過清除本機資料");
+        return;
+    }
+    purge_instance_data(widget_id, paths);
+    for index in 2..=deskkit_common::MAX_INSTANCES_PER_WIDGET {
+        if let Some(key) = deskkit_common::InstanceKey::new(widget_id, index) {
+            purge_instance_data(&key.to_string(), paths);
+        }
     }
     if let Some(app_data) = paths.configs_dir.parent() {
         deskkit_connect::calendar::forget_widget_tokens(widget_id, app_data);
@@ -257,6 +314,42 @@ mod tests {
     }
 
     #[test]
+    fn sweeping_removes_only_disabled_extra_instances() {
+        let root = std::env::temp_dir().join(format!("deskkit-sweep-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = paths_in(&root);
+        fs::create_dir_all(&paths.configs_dir).expect("configs");
+        for name in [
+            "com.example.a.toml",
+            "com.example.a#2.toml",
+            "com.example.a#3.toml",
+            "com.example.a#3.toml.bak",
+            // 套件 ID 本身含有 `.toml` 字樣
+            "com.toml.kit#2.toml.corrupt-17",
+        ] {
+            fs::write(paths.configs_dir.join(name), "x").expect("write");
+        }
+        fs::create_dir_all(paths.data_root.join("com.example.a#3")).expect("data");
+        let enabled = vec!["com.example.a#2".to_string()];
+        assert_eq!(
+            sweep_removed_instances(&enabled, &paths),
+            vec!["com.example.a#3".to_string(), "com.toml.kit#2".to_string()]
+        );
+        assert!(
+            !paths
+                .configs_dir
+                .join("com.toml.kit#2.toml.corrupt-17")
+                .exists()
+        );
+        assert!(paths.configs_dir.join("com.example.a.toml").exists());
+        assert!(paths.configs_dir.join("com.example.a#2.toml").exists());
+        assert!(!paths.configs_dir.join("com.example.a#3.toml").exists());
+        assert!(!paths.configs_dir.join("com.example.a#3.toml.bak").exists());
+        assert!(!paths.data_root.join("com.example.a#3").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn queue_keeps_latest_and_releases_due_items() {
         let mut queue = RemovalQueue::default();
         let now = Instant::now();
@@ -286,6 +379,9 @@ mod tests {
         fs::write(paths.configs_dir.join(format!("{id}.toml.bak")), "x").expect("backup");
         fs::write(paths.configs_dir.join(format!("{id}.toml.corrupt-1")), "x").expect("aside");
         fs::write(paths.configs_dir.join("com.example.other.toml"), "y").expect("other");
+        // 同一小工具的第二個實例（`FP-30`）也要一起清除
+        fs::write(paths.configs_dir.join(format!("{id}#2.toml")), "x").expect("instance config");
+        fs::create_dir_all(paths.data_root.join(format!("{id}#2"))).expect("instance data");
 
         assert!(finalize_removal(
             &PendingRemoval::new(id, true, false, true),
@@ -302,6 +398,8 @@ mod tests {
                 .exists()
         );
         assert!(paths.configs_dir.join("com.example.other.toml").exists());
+        assert!(!paths.configs_dir.join(format!("{id}#2.toml")).exists());
+        assert!(!paths.data_root.join(format!("{id}#2")).exists());
 
         // 等待期間重新安裝：只刪暫存資料夾，保留新安裝的設定
         fs::create_dir_all(&staged).expect("staged again");

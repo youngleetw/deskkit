@@ -241,6 +241,10 @@ const DIAGNOSTICS_CAPTION: &str = "日誌、版本與套件清單；不含權杖
 pub struct ManagerWidgetEntry {
     /// 該套件的完整 Manifest（含版本、權限、`[[config]]` 與 `[[actions]]`）
     pub manifest: WidgetManifest,
+    /// 實例鍵（`FP-30`；第一個實例即套件 ID，其餘為 `套件 ID#n`）。設定、位置、色調等以它回報宿主
+    pub instance_key: String,
+    /// 實例序號（1 為第一個；2 以上只在桌面上有該實例時出現，小工具庫與「已安裝」只列第一個）
+    pub instance_index: u16,
     /// 套件來源（內建或使用者獨立安裝/升級）
     pub source: PackageSource,
     /// 目前是否於桌面啟用
@@ -356,7 +360,7 @@ pub struct ManagerConsentView {
 /// 管理中心回傳之單一小工具獨立設定與啟用狀態更新。
 #[derive(Debug, Clone)]
 pub struct ManagerWidgetUpdate {
-    /// 套件唯一 ID
+    /// 實例鍵（第一個實例即套件 ID，其餘為 `套件 ID#n`；`FP-30`）
     pub widget_id: String,
     /// 是否於桌面啟用
     pub enabled: bool,
@@ -374,10 +378,33 @@ pub struct ManagerWidgetUpdate {
     pub font_override: Option<String>,
 }
 
+impl ManagerWidgetEntry {
+    /// 給使用者看的名稱：第一個實例為小工具名稱，其餘加上序號（「天氣預報 2」）。
+    ///
+    /// 第一個實例直接借用名稱，不配置（側邊欄每一幀都會呼叫）。
+    #[must_use]
+    pub fn display_name(&self) -> std::borrow::Cow<'_, str> {
+        if self.instance_index <= 1 {
+            std::borrow::Cow::Borrowed(self.manifest.widget.name.as_str())
+        } else {
+            std::borrow::Cow::Owned(format!(
+                "{} {}",
+                self.manifest.widget.name, self.instance_index
+            ))
+        }
+    }
+
+    /// 是否為套件的第一個實例（小工具庫區塊、「已安裝」列與縮圖只對第一個實例顯示）。
+    #[must_use]
+    pub const fn is_primary_instance(&self) -> bool {
+        self.instance_index <= 1
+    }
+}
+
 /// 使用者於某個小工具獨立設定頁點擊的專屬動作事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagerActionTrigger {
-    /// 目標小工具套件 ID
+    /// 目標小工具實例鍵（`FP-30`）
     pub widget_id: String,
     /// 宣告於 `[[actions]]` 的動作 ID
     pub action_id: String,
@@ -516,6 +543,8 @@ pub struct ManagerCenterResult {
     pub uninstall_widget_ids: Vec<String>,
     /// 是否要求還原所有已移除的內建小工具
     pub restore_bundled: bool,
+    /// 要在桌面上「再加入一個」的小工具（套件 ID, 尺寸；`FP-30`）：宿主配置新的實例鍵
+    pub add_instances: Vec<(String, WidgetSize)>,
     /// 更新後的全域小工具色調自訂設定
     pub widget_tone: WidgetToneConfig,
     /// 更新後的使用者自訂小工具類別清單
@@ -740,6 +769,8 @@ enum HitId {
     ConsentCancel,
     /// 小工具庫的縮圖：以該尺寸加入桌面（已在桌面則切換成該尺寸）`(小工具, 尺寸索引)`
     GalleryAdd(usize, usize),
+    /// 已在桌面的縮圖左上角的「+」：在桌面上再放一個 `(小工具, 尺寸索引)`（`FP-30`）
+    GalleryAddAnother(usize, usize),
     /// 小工具庫區塊的「設定…」
     GallerySettings(usize),
     /// 小工具庫區塊的「從桌面移除」
@@ -878,15 +909,15 @@ fn build_sidebar_layout(
     mode: gallery::SidebarGroupMode,
     custom_categories: &[CustomCategory],
 ) -> SidebarLayout {
+    // 同一小工具的其他實例以「名稱 2」區分（`FP-30`），排序時緊接在第一個實例之後
+    let names: Vec<std::borrow::Cow<'_, str>> = widgets
+        .iter()
+        .map(ManagerWidgetEntry::display_name)
+        .collect();
     let entries: Vec<(&str, bool, &str)> = widgets
         .iter()
-        .map(|w| {
-            (
-                w.manifest.widget.name.as_str(),
-                w.enabled,
-                w.category_id.as_str(),
-            )
-        })
+        .zip(&names)
+        .map(|(w, name)| (name.as_ref(), w.enabled, w.category_id.as_str()))
         .collect();
     SidebarLayout::build_grouped(
         &entries,
@@ -896,13 +927,85 @@ fn build_sidebar_layout(
     )
 }
 
+/// 類別屬於套件：改了其中一個實例的類別，同套件的其他實例一起改（`FP-30`）。
+fn set_package_category(widgets: &mut [ManagerWidgetEntry], w_idx: usize, cat_id: &str) {
+    let Some(package) = widgets.get(w_idx).map(|w| w.manifest.widget.id.clone()) else {
+        return;
+    };
+    for w in widgets
+        .iter_mut()
+        .filter(|w| w.manifest.widget.id == package)
+    {
+        cat_id.clone_into(&mut w.category_id);
+    }
+}
+
+/// 移除額外實例時原分頁跟著消失：復原列改以落腳的分頁為原分頁（停留期間不會自動消失）。
+fn rebase_instance_undo(mut undo: PendingUndo, tab: usize) -> PendingUndo {
+    if undo
+        .widget_id
+        .contains(deskkit_common::instance::INSTANCE_SEPARATOR)
+    {
+        undo.origin_tab = tab;
+    }
+    undo
+}
+
+/// 安全模式暫停中的小工具，每個套件一列（取該套件第一個已啟用的實例，第一個實例已移除時取其他實例）。
+fn paused_package_rows(
+    widgets: &[ManagerWidgetEntry],
+    keep: impl Fn(&ManagerWidgetEntry) -> bool,
+) -> Vec<usize> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut rows = Vec::new();
+    for (i, e) in widgets.iter().enumerate() {
+        if e.safe_mode_paused
+            && e.enabled
+            && keep(e)
+            && !seen.contains(&e.manifest.widget.id.as_str())
+        {
+            seen.push(e.manifest.widget.id.as_str());
+            rows.push(i);
+        }
+    }
+    rows
+}
+
+/// 同一小工具已占用的實例數（第一個的位置永遠保留；與桌面右鍵選單同一規則，`FP-30`）。
+fn instance_count(ui: &ManagerUiState, package_id: &str) -> usize {
+    deskkit_common::slots_in_use(
+        ui.widgets
+            .iter()
+            .filter(|w| w.enabled)
+            .map(|w| w.instance_key.as_str()),
+        package_id,
+    )
+}
+
+/// 同一小工具目前在桌面上（已啟用）的實例數。
+fn on_desktop_count(ui: &ManagerUiState, package_id: &str) -> usize {
+    ui.widgets
+        .iter()
+        .filter(|w| w.enabled && w.manifest.widget.id == package_id)
+        .count()
+}
+
 /// 小工具庫的顯示順序：依顯示名稱（Windows 繁中語系排序），加入桌面後位置不變。
+///
+/// 小工具庫每個套件只列一個區塊：同一小工具的其他實例不另列（以「再加入一個」新增）。
 fn gallery_name_order(widgets: &[ManagerWidgetEntry]) -> Vec<usize> {
     let names: Vec<&str> = widgets
         .iter()
         .map(|w| w.manifest.widget.name.as_str())
         .collect();
     gallery::sorted_by_name(&names, &collate::compare_display_names)
+        .into_iter()
+        .filter(|&i| {
+            widgets
+                .get(i)
+                .is_some_and(ManagerWidgetEntry::is_primary_instance)
+        })
+        .collect()
 }
 
 /// 依套件 ID 自動映射對應之 Apple SF Symbols 向量圖示名稱（主程式零小工具硬編碼相依）。
@@ -1058,6 +1161,10 @@ struct ManagerUiState {
     triggered_actions: Vec<ManagerActionTrigger>,
     uninstall_widget_ids: Vec<String>,
     restore_bundled: bool,
+    /// 「再加入一個」的待送出要求（`FP-30`）
+    add_instances: Vec<(String, WidgetSize)>,
+    /// 上一次按「+」再放一個的時間（連按兩下只算一次）
+    last_instance_add: Option<Instant>,
     removed_bundled_count: usize,
     autostart: AutostartView,
     /// 宿主背景工作進行中時的說明；期間停用安裝與匯出按鈕
@@ -1327,6 +1434,8 @@ impl ManagerUiState {
             triggered_actions: Vec::new(),
             uninstall_widget_ids: Vec::new(),
             restore_bundled: false,
+            add_instances: Vec::new(),
+            last_instance_add: None,
             removed_bundled_count: input.removed_bundled_count,
             autostart: input.autostart.clone(),
             busy_task: None,
@@ -1486,6 +1595,7 @@ impl ManagerUiState {
             && matches!(
                 id,
                 HitId::GalleryAdd(..)
+                    | HitId::GalleryAddAnother(..)
                     | HitId::GallerySettings(_)
                     | HitId::GalleryRemove(_)
                     | HitId::ReinstallWidget(_)
@@ -1661,11 +1771,11 @@ impl ManagerUiState {
             .widgets
             .iter()
             .map(|w| ManagerWidgetUpdate {
-                widget_id: w.manifest.widget.id.clone(),
+                widget_id: w.instance_key.clone(),
                 enabled: w.enabled,
                 selected_size: w.selected_size,
                 config_values: w.config_values.clone(),
-                config_dirty: self.config_dirty_widgets.contains(&w.manifest.widget.id),
+                config_dirty: self.config_dirty_widgets.contains(&w.instance_key),
                 tone_override: w.tone_override,
                 category_id: w.category_id.clone(),
                 font_override: w.font_override.clone(),
@@ -1682,6 +1792,7 @@ impl ManagerUiState {
             triggered_actions: self.triggered_actions.clone(),
             uninstall_widget_ids: self.uninstall_widget_ids.clone(),
             restore_bundled: self.restore_bundled,
+            add_instances: self.add_instances.clone(),
             widget_tone: self.widget_tone.sanitized(),
             custom_categories: self.custom_categories.clone(),
             widget_font: sanitize_font_family(&self.widget_font),
@@ -1746,12 +1857,7 @@ fn initial_tab_for(input: &ManagerCenterInput) -> usize {
     input
         .initial_widget_id
         .as_deref()
-        .and_then(|id| {
-            input
-                .widgets
-                .iter()
-                .position(|w| w.manifest.widget.id == id)
-        })
+        .and_then(|id| input.widgets.iter().position(|w| w.instance_key == id))
         .map_or(MANAGER_TAB_GALLERY, |i| i + MANAGER_FIRST_WIDGET_TAB)
 }
 
@@ -2486,9 +2592,19 @@ impl WindowRuntime<'_, '_> {
         self.ui.triggered_actions.clear();
         self.ui.config_dirty_widgets.clear();
         // 安裝在宿主背景執行，完成時才透過 `PollTask` 回報清單改變；這裡只處理同步完成的移除與還原
-        let packages_changed = !self.ui.uninstall_widget_ids.is_empty() || self.ui.restore_bundled;
+        // 增減實例也會改變清單（新實例要有自己的設定頁；關閉的實例要從側邊欄消失）
+        let instances_changed = !self.ui.add_instances.is_empty()
+            || self
+                .ui
+                .widgets
+                .iter()
+                .any(|w| !w.is_primary_instance() && !w.enabled);
+        let packages_changed = !self.ui.uninstall_widget_ids.is_empty()
+            || self.ui.restore_bundled
+            || instances_changed;
         self.ui.uninstall_widget_ids.clear();
         self.ui.restore_bundled = false;
+        self.ui.add_instances.clear();
         if packages_changed {
             self.refresh_from_host();
         } else {
@@ -2497,7 +2613,7 @@ impl WindowRuntime<'_, '_> {
             let mut notes: BTreeMap<String, String> = BTreeMap::new();
             let _ = (self.on_event)(ManagerHostEvent::QueryNotes(&mut notes));
             for entry in &mut self.ui.widgets {
-                entry.status_note = notes.get(&entry.manifest.widget.id).cloned();
+                entry.status_note = notes.get(&entry.instance_key).cloned();
             }
         }
     }
@@ -2509,7 +2625,8 @@ impl WindowRuntime<'_, '_> {
         let Some(input) = fresh else {
             return;
         };
-        // 小工具分頁的索引在清單改變後可能不再對應同一個套件：依 ID 找回；套件已不存在時回到「套件與診斷」
+        // 小工具分頁的索引在清單改變後可能不再對應同一個實例：依實例鍵找回；實例已移除時回到同一套件的
+        // 第一個實例，套件也不存在時回到「套件與診斷」
         let tab = if self.ui.active_tab >= MANAGER_FIRST_WIDGET_TAB {
             self.ui
                 .widgets
@@ -2518,7 +2635,13 @@ impl WindowRuntime<'_, '_> {
                     input
                         .widgets
                         .iter()
-                        .position(|w| w.manifest.widget.id == old.manifest.widget.id)
+                        .position(|w| w.instance_key == old.instance_key)
+                        .or_else(|| {
+                            input.widgets.iter().position(|w| {
+                                w.is_primary_instance()
+                                    && w.manifest.widget.id == old.manifest.widget.id
+                            })
+                        })
                 })
                 .map_or(MANAGER_TAB_PACKAGES, |i| i + MANAGER_FIRST_WIDGET_TAB)
         } else {
@@ -2530,6 +2653,9 @@ impl WindowRuntime<'_, '_> {
         let undo_category = self.ui.undo_category.take();
         let undo_font = self.ui.undo_font.take();
         let undo_layout = self.ui.undo_layout.take();
+        // 「+」的連按防護與目前的滑過狀態：重新整理後保留（否則連按兩下的第二下會再放一個）
+        let last_instance_add = self.ui.last_instance_add;
+        let hovered = self.ui.hovered.take();
         let font_links_expanded = self.ui.font_links_expanded;
         let consent = self.ui.consent.take();
         let sidebar_scroll = self.ui.sidebar_scroll;
@@ -2565,10 +2691,12 @@ impl WindowRuntime<'_, '_> {
         self.ui = ManagerUiState::from_input(&input, false, tab);
         self.ui.status_banner = banner;
         self.ui.busy_task = busy;
-        self.ui.undo = undo;
+        self.ui.undo = undo.map(|u| rebase_instance_undo(u, tab));
         self.ui.undo_category = undo_category;
         self.ui.undo_font = undo_font;
         self.ui.undo_layout = undo_layout;
+        self.ui.last_instance_add = last_instance_add;
+        self.ui.hovered = hovered;
         self.ui.font_links_expanded = font_links_expanded;
         self.ui.consent = consent;
         self.ui.sidebar_scroll = sidebar_scroll;
@@ -2739,6 +2867,7 @@ impl WindowRuntime<'_, '_> {
             }
             HitId::NavTab(tab) => self.switch_tab(tab),
             HitId::GalleryAdd(..)
+            | HitId::GalleryAddAnother(..)
             | HitId::GallerySettings(_)
             | HitId::GalleryRemove(_)
             | HitId::GallerySearch => {
@@ -2839,8 +2968,12 @@ impl WindowRuntime<'_, '_> {
             HitId::WidgetEnabledToggle(idx) => {
                 if let Some(entry) = self.ui.widgets.get_mut(idx) {
                     entry.enabled = !entry.enabled;
+                    let removed_copy = !entry.enabled && !entry.is_primary_instance();
                     self.ui.animating = true;
                     live_changed = true;
+                    if removed_copy {
+                        self.arm_instance_undo(idx);
+                    }
                 }
             }
             HitId::WidgetSizeSeg(w_idx, s_idx) => {
@@ -2866,7 +2999,7 @@ impl WindowRuntime<'_, '_> {
                         .insert(key, if cur { "false" } else { "true" }.to_string());
                     self.ui
                         .config_dirty_widgets
-                        .insert(entry.manifest.widget.id.clone());
+                        .insert(entry.instance_key.clone());
                     self.ui.animating = true;
                     live_changed = true;
                 }
@@ -2881,7 +3014,7 @@ impl WindowRuntime<'_, '_> {
                             entry.config_values.insert(key, opt.value.clone());
                             self.ui
                                 .config_dirty_widgets
-                                .insert(entry.manifest.widget.id.clone());
+                                .insert(entry.instance_key.clone());
                             self.ui.animating = true;
                             live_changed = true;
                         }
@@ -2924,7 +3057,7 @@ impl WindowRuntime<'_, '_> {
                                 Some(PendingModal::ActionPrompt { w_idx, action: act });
                             return;
                         }
-                        let widget_id = entry.manifest.widget.id.clone();
+                        let widget_id = entry.instance_key.clone();
                         self.ui.status_banner = Some(format!("已執行「{}」", act.label));
                         self.ui.triggered_actions.push(ManagerActionTrigger {
                             widget_id,
@@ -3119,7 +3252,7 @@ impl WindowRuntime<'_, '_> {
         entry.config_values.insert(edit.key, trimmed.clone());
         self.ui
             .config_dirty_widgets
-            .insert(entry.manifest.widget.id.clone());
+            .insert(entry.instance_key.clone());
         self.ui.status_banner = Some(if trimmed.is_empty() {
             "已清除設定".to_string()
         } else {
@@ -3304,7 +3437,7 @@ impl WindowRuntime<'_, '_> {
                     return false;
                 }
                 let widget_name = entry.manifest.widget.name.clone();
-                entry.category_id.clone_from(&cat_id);
+                set_package_category(&mut self.ui.widgets, w_idx, &cat_id);
                 let desc = resolve_category_descriptor(&cat_id, &self.ui.custom_categories);
                 self.ui.status_banner = Some(format!("已將「{widget_name}」歸入「{}」", desc.name));
                 self.ui.rebuild_sidebar();
@@ -3327,8 +3460,8 @@ impl WindowRuntime<'_, '_> {
             Ok(created) => {
                 self.ui.undo_category = None;
                 if let Some(w_idx) = assign_widget {
-                    if let Some(entry) = self.ui.widgets.get_mut(w_idx) {
-                        entry.category_id.clone_from(&created.id);
+                    set_package_category(&mut self.ui.widgets, w_idx, &created.id);
+                    if let Some(entry) = self.ui.widgets.get(w_idx) {
                         self.ui.status_banner = Some(format!(
                             "已新增並將「{}」歸入「{}」",
                             entry.manifest.widget.name, created.name
@@ -3588,7 +3721,7 @@ impl WindowRuntime<'_, '_> {
             .ui
             .widgets
             .iter()
-            .map(|w| (w.manifest.widget.id.clone(), w.font_override.clone()))
+            .map(|w| (w.instance_key.clone(), w.font_override.clone()))
             .collect();
 
         let mut removed = false;
@@ -3666,12 +3799,7 @@ impl WindowRuntime<'_, '_> {
         self.ui.specimen_fonts = None;
         self.ui.widget_font = undo.prev_global_font;
         for (wid, prev) in undo.prev_widget_overrides {
-            if let Some(w) = self
-                .ui
-                .widgets
-                .iter_mut()
-                .find(|w| w.manifest.widget.id == wid)
-            {
+            if let Some(w) = self.ui.widgets.iter_mut().find(|w| w.instance_key == wid) {
                 w.font_override = prev;
             }
         }
@@ -3768,7 +3896,7 @@ impl WindowRuntime<'_, '_> {
                 .ui
                 .widgets
                 .get(w)
-                .map(|e| (e.manifest.widget.id.clone(), e.tone_override)),
+                .map(|e| (e.instance_key.clone(), e.tone_override)),
         };
         let _ = (self.on_event)(ManagerHostEvent::TonePreview {
             global: self.ui.widget_tone,
@@ -3858,18 +3986,10 @@ impl WindowRuntime<'_, '_> {
             Some(ManagerRecoveryNotice::SafeMode { suspect, .. }) => suspect.clone(),
             _ => None,
         };
-        let targets: Vec<usize> = self
-            .ui
-            .widgets
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| {
-                e.safe_mode_paused
-                    && e.enabled
-                    && suspect.as_deref() != Some(e.manifest.widget.id.as_str())
-            })
-            .map(|(i, _)| i)
-            .collect();
+        // 安全模式以套件為單位：每個套件只送一次（同套件的其他實例一起載入）
+        let targets = paused_package_rows(&self.ui.widgets, |e| {
+            suspect.as_deref() != Some(e.manifest.widget.id.as_str())
+        });
         for idx in targets {
             self.handle_feedback_click(&HitId::RetryWidget(idx));
         }
@@ -3907,7 +4027,7 @@ impl WindowRuntime<'_, '_> {
                 let mut notes: BTreeMap<String, String> = BTreeMap::new();
                 let _ = (self.on_event)(ManagerHostEvent::QueryNotes(&mut notes));
                 for entry in &mut self.ui.widgets {
-                    entry.status_note = notes.get(&entry.manifest.widget.id).cloned();
+                    entry.status_note = notes.get(&entry.instance_key).cloned();
                     entry.load_failed = entry.load_failed && entry.status_note.is_some();
                     entry.safe_mode_paused = false;
                 }
@@ -3937,11 +4057,11 @@ impl WindowRuntime<'_, '_> {
                 let _ = (self.on_event)(ManagerHostEvent::QueryNotes(&mut notes));
                 let mut still_failed = false;
                 for entry in &mut self.ui.widgets {
-                    entry.status_note = notes.get(&entry.manifest.widget.id).cloned();
+                    entry.status_note = notes.get(&entry.instance_key).cloned();
                     if entry.manifest.widget.id == id {
                         entry.load_failed = entry.load_failed && entry.status_note.is_some();
                         entry.safe_mode_paused = false;
-                        still_failed = entry.load_failed;
+                        still_failed |= entry.load_failed;
                     }
                 }
                 self.ui.status_banner = Some(if still_failed {
@@ -3971,6 +4091,24 @@ impl WindowRuntime<'_, '_> {
         }
     }
 
+    /// 額外的實例關閉後就從清單消失：提供與解除安裝相同的浮動「復原」（宿主在復原期間保留它的設定）。
+    pub(super) fn arm_instance_undo(&mut self, w_idx: usize) {
+        let Some(entry) = self.ui.widgets.get(w_idx) else {
+            return;
+        };
+        let name = entry.display_name().into_owned();
+        let widget_id = entry.instance_key.clone();
+        self.clear_all_undos();
+        self.ui.status_banner = Some(format!("已從桌面移除「{name}」"));
+        self.ui.undo = Some(PendingUndo {
+            widget_id,
+            name,
+            origin_tab: self.ui.active_tab,
+            left_origin: false,
+            until: Instant::now() + UNDO_REMOVAL_WINDOW,
+        });
+    }
+
     fn step_number_config(&mut self, w_idx: usize, key: &str, is_inc: bool) {
         if let Some(entry) = self.ui.widgets.get_mut(w_idx) {
             if let Some(field) = entry.manifest.config.iter().find(|f| f.key == key) {
@@ -3992,7 +4130,7 @@ impl WindowRuntime<'_, '_> {
                     .insert(key.to_string(), next.to_string());
                 self.ui
                     .config_dirty_widgets
-                    .insert(entry.manifest.widget.id.clone());
+                    .insert(entry.instance_key.clone());
             }
         }
     }
@@ -4419,11 +4557,8 @@ pub fn show_manager_center(
                         let _ = SetForegroundWindow(hwnd);
                         let mut rt = slot.runtime.borrow_mut();
                         if let Some(val) = entered.filter(|s| !s.trim().is_empty()) {
-                            if let Some(widget_id) = rt
-                                .ui
-                                .widgets
-                                .get(w_idx)
-                                .map(|e| e.manifest.widget.id.clone())
+                            if let Some(widget_id) =
+                                rt.ui.widgets.get(w_idx).map(|e| e.instance_key.clone())
                             {
                                 rt.ui.status_banner = Some(format!("已執行「{}」", action.label));
                                 rt.ui.triggered_actions.push(ManagerActionTrigger {
@@ -4643,16 +4778,19 @@ fn preview_ui_state(
         ui.rebuild_sidebar();
     }
     ui.content_scroll = SpringVal::new(overlay.content_scroll.max(0.0));
+    // 同一小工具的每個實例都用這張縮圖（預覽用的示意資料，各實例設定相同）
     for (widget_id, size, result) in &overlay.thumbnails {
-        let Some(w_idx) = ui
+        let indices: Vec<usize> = ui
             .widgets
             .iter()
-            .position(|w| &w.manifest.widget.id == widget_id)
-        else {
-            continue;
-        };
-        if let Some(key) = gallery_paint::thumb_key(&ui, w_idx, *size) {
-            ui.store_thumbnail(key, gallery_runtime::thumb_state_from(result.clone()));
+            .enumerate()
+            .filter(|(_, w)| &w.manifest.widget.id == widget_id)
+            .map(|(i, _)| i)
+            .collect();
+        for w_idx in indices {
+            if let Some(key) = gallery_paint::thumb_key(&ui, w_idx, *size) {
+                ui.store_thumbnail(key, gallery_runtime::thumb_state_from(result.clone()));
+            }
         }
     }
     if let Some((ref widget_id, size)) = overlay.hover_gallery_preview {
@@ -6031,7 +6169,7 @@ unsafe fn paint_manager_window(
             draw_ui_text(
                 ctx,
                 dwrite,
-                &entry.manifest.widget.name,
+                &entry.display_name(),
                 13.0,
                 400,
                 D2D_RECT_F {
@@ -8486,13 +8624,7 @@ unsafe fn paint_tab_packages_and_health(
         let mut y = page.header(SYS_NAV_LABELS[MANAGER_TAB_PACKAGES], ui)?;
 
         // 安全模式（`FP-18`）：被暫停的第三方小工具集中在頁首一組，逐一載入或全部載入並結束安全模式
-        let paused: Vec<usize> = ui
-            .widgets
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.safe_mode_paused && e.enabled)
-            .map(|(i, _)| i)
-            .collect();
+        let paused = paused_package_rows(&ui.widgets, |_| true);
         if !paused.is_empty() {
             y = paint_paused_group(page, ui, &paused, y)?;
         }
@@ -8552,8 +8684,15 @@ unsafe fn paint_tab_packages_and_health(
         y = paint_custom_categories_card(page, ui, y)?;
 
         // 已安裝（安全模式暫停的第三方小工具另成一組，排在頁首，見上方）
+        // 每個套件只列一次（同一小工具的其他實例在側邊欄各自有設定頁，`FP-30`）
         let installed: Vec<usize> = (0..ui.widgets.len())
-            .filter(|i| !paused.contains(i))
+            .filter(|i| {
+                !paused.contains(i)
+                    && ui
+                        .widgets
+                        .get(*i)
+                        .is_some_and(ManagerWidgetEntry::is_primary_instance)
+            })
             .collect();
         if !installed.is_empty() {
             y = page.group_header("已安裝", y)?;
@@ -8774,7 +8913,7 @@ unsafe fn paint_tab_widget_detail(
 
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        let mut y = page.header(&manifest.widget.name, ui)?;
+        let mut y = page.header(&entry.display_name(), ui)?;
 
         // 預覽：目前尺寸與設定的實際外觀（與小工具庫共用縮圖管線與快取）
         y = gallery_paint::paint_detail_preview(page, ui, w_idx, y)? + GROUP_GAP;
@@ -8782,10 +8921,16 @@ unsafe fn paint_tab_widget_detail(
         // 卡片 A：顯示開關 + 尺寸 + 類別標籤
         let note = entry.status_note.as_deref().filter(|_| entry.enabled);
         let paused = entry.safe_mode_paused && entry.enabled;
+        // 額外的實例：說明它是第幾個，以及關閉就是移除這一個（可在 20 秒內復原）
+        let copy_caption = format!(
+            "「{}」的第 {} 個 · 關閉即從桌面移除這一個",
+            manifest.widget.name, entry.instance_index
+        );
         let (caption, caption_color) = match note {
             // 安全模式暫停是刻意的狀態，不是錯誤：次要文字色，旁邊直接提供「載入」
             _ if paused => ("安全模式：已暫停載入", colors.text_secondary),
             Some(note) => (note, colors.danger_text),
+            None if !entry.is_primary_instance() => (copy_caption.as_str(), colors.text_secondary),
             None => (manifest.widget.description.as_str(), colors.text_secondary),
         };
         let size_labels: Vec<&str> = manifest
@@ -8915,6 +9060,25 @@ unsafe fn paint_tab_widget_detail(
             colors.text_primary,
             0,
         )?;
+        // 類別屬於整個小工具：額外的實例註明與第一個共用（尺寸、外觀與設定則各自獨立）
+        if !entry.is_primary_instance() {
+            let label_w = measure_ui_text(page.dwrite(), "類別標籤", 13.0, 400);
+            draw_ui_text(
+                page.ctx,
+                page.dwrite(),
+                &format!("與「{}」共用", manifest.widget.name),
+                12.0,
+                400,
+                D2D_RECT_F {
+                    left: page.x0 + CARD_PAD + label_w + 8.0,
+                    top: y + 9.0,
+                    right: page.x1 - CARD_PAD,
+                    bottom: y + 26.0,
+                },
+                colors.text_secondary,
+                0,
+            )?;
+        }
         let pills_top = y + 30.0;
         for (pill, rel) in cat_pills.iter().zip(cat_rel_rects.iter()) {
             let bounds = crate::focus::FocusRect::new(
@@ -9414,18 +9578,27 @@ unsafe fn paint_tab_widget_detail(
             }
         }
 
-        // 破壞性動作放在最底、靠右，與資訊卡片分開
+        // 破壞性動作放在最底、靠右，與資訊卡片分開。額外的實例（「天氣預報 2」）只移除這一個，
+        // 解除安裝整個小工具留在第一個實例的頁面（`FP-30`）
         y += 14.0;
+        let (hit, label) = if entry.is_primary_instance() {
+            (
+                HitId::WidgetUninstall(w_idx),
+                deskkit_common::ui_copy::LABEL_UNINSTALL_WIDGET,
+            )
+        } else {
+            (HitId::GalleryRemove(w_idx), "從桌面移除這一個")
+        };
         let un_rect = page.button_right(
             page.x1,
             y,
             CONTROL_H,
-            deskkit_common::ui_copy::LABEL_UNINSTALL_WIDGET,
+            label,
             ButtonKind::Destructive,
-            ui.hovered == Some(HitId::WidgetUninstall(w_idx)),
+            ui.hovered.as_ref() == Some(&hit),
         )?;
         ui.hits.push(HitZone {
-            id: HitId::WidgetUninstall(w_idx),
+            id: hit,
             rect: un_rect,
         });
         Ok(y + CONTROL_H)
@@ -11479,6 +11652,8 @@ mod tests {
         )
         .expect("manifest");
         let mut entry = ManagerWidgetEntry {
+            instance_key: manifest.widget.id.clone(),
+            instance_index: 1,
             manifest,
             source: PackageSource::UserInstalled,
             enabled: false,
@@ -12074,6 +12249,8 @@ default = "true"
                 .to_string(),
             wireless_summary: "無線週邊：MX Master 3S 78%".to_string(),
             widgets: vec![ManagerWidgetEntry {
+                instance_key: manifest.widget.id.clone(),
+                instance_index: 1,
                 manifest,
                 source: PackageSource::UserInstalled,
                 enabled: true,
@@ -12155,6 +12332,8 @@ default = "true"
             let mut m = manifest.clone();
             m.widget.id = id.to_string();
             ManagerWidgetEntry {
+                instance_key: m.widget.id.clone(),
+                instance_index: 1,
                 manifest: m,
                 source: PackageSource::Bundled,
                 enabled,

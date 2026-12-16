@@ -392,7 +392,10 @@ fn fetch_ics(
 
 /// 一次背景工作所需的設定快照（不含任何權杖）。
 struct Job {
+    /// 套件 ID：帳號權杖以套件為單位共用（同一套件的多個實例連結同一個帳號）
     widget_id: String,
+    /// 實例鍵：結果送回這個實例，同時進行中的同步也以實例為單位去重
+    target: String,
     data_dir: PathBuf,
     config: BTreeMap<String, String>,
     tx: Sender<LiveUpdate>,
@@ -403,7 +406,7 @@ static SYNCING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 impl Job {
     fn send(&self, key: &str, value: String) {
         let _ = self.tx.send(LiveUpdate {
-            widget_id: self.widget_id.clone(),
+            widget_id: self.target.clone(),
             key: key.to_string(),
             value,
         });
@@ -468,16 +471,16 @@ impl Job {
             let mut active = SYNCING
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if active.contains(&self.widget_id) {
+            if active.contains(&self.target) {
                 return;
             }
-            active.push(self.widget_id.clone());
+            active.push(self.target.clone());
         }
         self.sync_now();
         SYNCING
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|id| id != &self.widget_id);
+            .retain(|id| id != &self.target);
     }
 
     fn sync_now(&self) {
@@ -597,6 +600,7 @@ pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<Liv
     }
     let job = Job {
         widget_id: ctx.widget_id.to_string(),
+        target: ctx.instance_key.to_string(),
         data_dir: ctx.data_dir.to_path_buf(),
         // 網址與用戶端憑證會決定連線目標與身分：只取宿主核可的連線設定（使用者安裝的套件
         // 只有使用者自己輸入過的值，Manifest 預設值不會被拿去連線）；只保留本模組用得到的鍵

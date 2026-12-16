@@ -22,6 +22,8 @@ pub enum WidgetMenuCommand {
     Resize(WidgetSize),
     /// 開啟管理中心並切到此小工具的設定頁
     Configure,
+    /// 在桌面上再放一個同樣的小工具（沿用這一個的設定；`FP-30`）
+    Duplicate,
     /// 從桌面移除（停用；不刪除套件）
     RemoveFromDesktop,
     /// 開啟管理中心
@@ -74,15 +76,17 @@ pub const fn size_menu_label(size: WidgetSize) -> &'static str {
 
 /// 產生右鍵選單項目：小工具支援多種尺寸時先列出尺寸（目前尺寸打勾），接著是設定、移除與管理中心。
 ///
-/// `can_resize` 為 `false`（例如位置已鎖定）時尺寸項目變成灰色。
+/// `can_resize` 為 `false`（例如位置已鎖定）時尺寸項目變成灰色；`can_duplicate` 為 `false`
+/// （同一小工具已達數量上限）時「再放一個」變成灰色。
 #[must_use]
 pub fn build_widget_menu_entries(
     widget_name: &str,
     sizes: &[WidgetSize],
     current: WidgetSize,
     can_resize: bool,
+    can_duplicate: bool,
 ) -> Vec<WidgetMenuEntry> {
-    let mut entries = Vec::with_capacity(sizes.len() + 6);
+    let mut entries = Vec::with_capacity(sizes.len() + 7);
     if sizes.len() > 1 {
         for &size in sizes {
             entries.push(WidgetMenuEntry {
@@ -104,6 +108,10 @@ pub fn build_widget_menu_entries(
         configure,
         WidgetMenuCommand::Configure,
     ));
+    entries.push(WidgetMenuEntry {
+        enabled: can_duplicate,
+        ..WidgetMenuEntry::item("再放一個到桌面", WidgetMenuCommand::Duplicate)
+    });
     entries.push(WidgetMenuEntry::item(
         deskkit_common::ui_copy::LABEL_REMOVE_FROM_DESKTOP,
         WidgetMenuCommand::RemoveFromDesktop,
@@ -182,6 +190,7 @@ mod tests {
             &[WidgetSize::Small2x2, WidgetSize::Medium4x2],
             WidgetSize::Medium4x2,
             true,
+            true,
         );
         assert_eq!(
             commands(&entries),
@@ -190,6 +199,7 @@ mod tests {
                 Some(WidgetMenuCommand::Resize(WidgetSize::Medium4x2)),
                 None,
                 Some(WidgetMenuCommand::Configure),
+                Some(WidgetMenuCommand::Duplicate),
                 Some(WidgetMenuCommand::RemoveFromDesktop),
                 None,
                 Some(WidgetMenuCommand::OpenManager),
@@ -204,8 +214,20 @@ mod tests {
 
     #[test]
     fn single_size_widget_has_no_size_items_and_locked_greys_sizes() {
-        let single =
-            build_widget_menu_entries("  ", &[WidgetSize::Small2x2], WidgetSize::Small2x2, true);
+        let single = build_widget_menu_entries(
+            "  ",
+            &[WidgetSize::Small2x2],
+            WidgetSize::Small2x2,
+            true,
+            false,
+        );
+        // 已達數量上限：「再放一個」變灰色
+        assert!(
+            single
+                .iter()
+                .filter(|e| e.command == Some(WidgetMenuCommand::Duplicate))
+                .all(|e| !e.enabled)
+        );
         assert_eq!(single[0].command, Some(WidgetMenuCommand::Configure));
         assert_eq!(single[0].label, "設定此小工具…");
         assert!(
@@ -219,6 +241,7 @@ mod tests {
             &[WidgetSize::Small2x2, WidgetSize::Large4x4],
             WidgetSize::Small2x2,
             false,
+            true,
         );
         assert!(
             locked

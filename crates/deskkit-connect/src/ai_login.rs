@@ -269,7 +269,7 @@ pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<Liv
     };
     let Some(helper) = helper_path() else {
         tracing::debug!("找不到 deskkit-login.exe（需與宿主執行檔位於同一目錄）");
-        publish(tx, ctx.widget_id, ctx.data_dir, "helper_missing");
+        publish(tx, ctx.instance_key, ctx.data_dir, "helper_missing");
         return true;
     };
     if matches!(job, Job::Fetch(_)) && !fetch_allowed_now() {
@@ -278,7 +278,7 @@ pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<Liv
     let Some(guard) = BusyGuard::acquire() else {
         return true;
     };
-    let widget_id = ctx.widget_id.to_string();
+    let widget_id = ctx.instance_key.to_string();
     let data_dir = ctx.data_dir.to_path_buf();
     let tx = tx.clone();
     spawn_job("ai-login", move || {
@@ -309,6 +309,7 @@ mod tests {
     fn ctx<'a>(widget_id: &'a str, config: &'a BTreeMap<String, String>) -> ActionContext<'a> {
         ActionContext {
             widget_id,
+            instance_key: widget_id,
             config,
             connection_config: config,
             data_dir: Path::new("."),
@@ -321,6 +322,7 @@ mod tests {
         let cfg = config(&[]);
         let denied = ActionContext {
             widget_id: WIDGET_ID,
+            instance_key: WIDGET_ID,
             config: &cfg,
             connection_config: &cfg,
             data_dir: Path::new("."),

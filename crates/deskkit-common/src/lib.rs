@@ -45,6 +45,9 @@ pub mod net_guard;
 /// 小工具 ID 格式規則（擋 Win32 尾點別名與保留裝置名）。
 pub mod widget_id;
 
+/// 同一小工具的多個實例：實例鍵格式與驗證（`FP-30`）。
+pub mod instance;
+
 /// 小工具卡片色調自訂模型（色盤預設、HSL 色相、著色強度與卡片不透明度）。
 pub mod tone;
 
@@ -59,6 +62,7 @@ pub mod ui_copy;
 pub mod font;
 
 /// Manifest 的版本欄位使用的 `semver` crate（重新匯出，讓下游不必另外相依）。
+pub use instance::{InstanceKey, MAX_INSTANCES_PER_WIDGET, package_of, slots_in_use};
 pub use semver;
 
 pub use category::{

@@ -445,8 +445,8 @@ fn load_instance(
     performance: &PerformanceBatch,
     now_ms: u64,
 ) -> Result<ThumbInstance, String> {
-    let (mut sandbox, config) =
-        crate::load_package_sandbox(wasm_host, pkg, defaults_dir).map_err(|err| {
+    let (mut sandbox, config) = crate::load_package_sandbox(wasm_host, pkg, pkg.id(), defaults_dir)
+        .map_err(|err| {
             tracing::info!(id = %pkg.id(), error = %err, "小工具庫無法載入套件預覽");
             crate::load_failure_note(&err)
         })?;

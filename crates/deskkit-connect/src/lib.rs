@@ -19,7 +19,7 @@ use std::sync::mpsc::Sender;
 /// 背景連結工作完成後回寫給小工具的一筆即時資料。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveUpdate {
-    /// 目標小工具 ID
+    /// 目標實例鍵（`FP-30`；第一個實例即套件 ID，其餘為 `套件 ID#n`）：只送給這一個實例
     pub widget_id: String,
     /// 要寫入的設定鍵（例如 `stocks_live_state`）
     pub key: String,
@@ -33,8 +33,11 @@ pub struct LiveUpdate {
 /// 不得取自動作內容；連結層以它們隔離資料並再次檢查權限。
 #[derive(Debug, Clone, Copy)]
 pub struct ActionContext<'a> {
-    /// 發出動作的小工具 ID
+    /// 發出動作的小工具**套件** ID（權限、權杖、帳號等以套件為單位的資料使用這個）
     pub widget_id: &'a str,
+    /// 發出動作的實例鍵（`FP-30`；第一個實例即套件 ID）：結果以 [`LiveUpdate`] 送回這個實例，
+    /// 同步節流也以實例為單位（兩個不同城市或代號的實例互不影響）
+    pub instance_key: &'a str,
     /// 該小工具目前的設定值（顯示用的偏好，例如開關；**不得**拿來決定連線目標或身分）
     pub config: &'a BTreeMap<String, String>,
     /// 可拿去連線或當憑證的設定（網址、用戶端 ID、密鑰…），由宿主以

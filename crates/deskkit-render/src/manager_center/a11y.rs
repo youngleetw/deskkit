@@ -293,6 +293,7 @@ fn hit_key(hit: &HitId) -> String {
         HitId::ConsentInstall => "consent:install".to_string(),
         HitId::ConsentCancel => CONSENT_CANCEL_KEY.to_string(),
         HitId::GalleryAdd(w, s) => format!("g{w}:size:{s}"),
+        HitId::GalleryAddAnother(w, s) => format!("g{w}:another:{s}"),
         HitId::GallerySettings(w) => format!("g{w}:settings"),
         HitId::GalleryRemove(w) => format!("g{w}:remove"),
         HitId::GallerySearch => SEARCH_KEY.to_string(),
@@ -371,6 +372,22 @@ fn describe_gallery(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
                 )
             }
         }
+        HitId::GalleryAddAnother(w, s) => {
+            let entry = ui.widgets.get(*w)?;
+            let size = *entry.manifest.widget.sizes.get(*s)?;
+            Description {
+                container: Some(gallery_block(ui, *w)),
+                focus_group: Some(format!("g{w}:sizes")),
+                ..Description::button(
+                    format!(
+                        "再放一個{}到桌面，{}",
+                        entry.manifest.widget.name,
+                        gallery::size_name(size)
+                    ),
+                    String::new(),
+                )
+            }
+        }
         HitId::GallerySettings(w) => Description {
             container: Some(gallery_block(ui, *w)),
             ..Description::button(
@@ -378,8 +395,9 @@ fn describe_gallery(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
                 "開啟這個小工具的設定頁",
             )
         },
+        // 額外實例設定頁底部的「從桌面移除這一個」也用這個命中：只有在小工具庫才屬於區塊群組
         HitId::GalleryRemove(w) => Description {
-            container: Some(gallery_block(ui, *w)),
+            container: (ui.active_tab == MANAGER_TAB_GALLERY).then(|| gallery_block(ui, *w)),
             ..Description::button(format!("從桌面移除「{}」", widget_name(ui, *w)), "")
         },
         HitId::GallerySearch => Description::new(
@@ -571,7 +589,7 @@ fn describe_font_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description
 fn widget_name(ui: &ManagerUiState, w: usize) -> String {
     ui.widgets
         .get(w)
-        .map_or_else(|| "小工具".to_string(), |e| e.manifest.widget.name.clone())
+        .map_or_else(|| "小工具".to_string(), |e| e.display_name().into_owned())
 }
 
 /// 設定欄位目前的值（未設定時為預設值）。
@@ -2067,6 +2085,8 @@ default = ""
             health_summary: String::new(),
             wireless_summary: String::new(),
             widgets: vec![ManagerWidgetEntry {
+                instance_key: manifest.widget.id.clone(),
+                instance_index: 1,
                 manifest,
                 source: PackageSource::Bundled,
                 enabled: true,

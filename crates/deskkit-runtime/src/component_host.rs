@@ -713,7 +713,8 @@ impl WasmComponentHost {
                 cwasm_bytes,
             )?
         };
-        self.instantiate_loaded_component(manifest, &component, cwasm_sha256)
+        let storage_key = manifest.widget.id.clone();
+        self.instantiate_loaded_component(manifest, &component, cwasm_sha256, &storage_key)
     }
 
     /// 以多執行緒平行驗證並反序列化多個 AOT `.cwasm` 元件放入快取（冷啟動加速）。
@@ -790,6 +791,36 @@ impl WasmComponentHost {
     where
         F: FnOnce() -> Result<Vec<u8>, RuntimeError>,
     {
+        let storage_key = manifest.widget.id.clone();
+        self.instantiate_precompiled_instance(manifest, manifest_sha256, &storage_key, load_cwasm)
+    }
+
+    /// 與 [`Self::instantiate_precompiled_cached`] 相同，但隔離 KV 與檔案資料改以實例鍵
+    /// （`storage_key`，見 [`deskkit_common::InstanceKey::storage_name`]）分開存放（`FP-30`）。
+    /// 信任驗證與元件快取仍以套件 ID 為鍵：同一套件的所有實例共用同一份已驗證的程式碼。
+    ///
+    /// # Errors
+    /// 與 [`Self::instantiate_precompiled_cached`] 相同；`storage_key` 不是該套件的合法實例鍵時
+    /// 回傳 [`RuntimeError::PermissionDenied`]。
+    pub fn instantiate_precompiled_instance<F>(
+        &self,
+        manifest: WidgetManifest,
+        manifest_sha256: &str,
+        storage_key: &str,
+        load_cwasm: F,
+    ) -> Result<SandboxedComponentWidget, RuntimeError>
+    where
+        F: FnOnce() -> Result<Vec<u8>, RuntimeError>,
+    {
+        // 實例鍵必須屬於這個套件：不可借用其他套件的資料夾
+        if deskkit_common::package_of(storage_key) != manifest.widget.id
+            || deskkit_common::InstanceKey::parse(storage_key).is_none()
+        {
+            return Err(RuntimeError::PermissionDenied(format!(
+                "instance key '{storage_key}' does not belong to widget '{}'",
+                manifest.widget.id
+            )));
+        }
         let bytes = load_cwasm()?;
         let cwasm_sha256 = sha256_hex(&bytes);
         let key: ComponentCacheKey = (manifest.widget.id.clone(), cwasm_sha256.clone());
@@ -811,7 +842,12 @@ impl WasmComponentHost {
             .ok()
             .and_then(|guard| guard.get(&key).cloned());
         if let Some(component) = cached {
-            return self.instantiate_loaded_component(manifest, &component, cwasm_sha256);
+            return self.instantiate_loaded_component(
+                manifest,
+                &component,
+                cwasm_sha256,
+                storage_key,
+            );
         }
 
         let (component, cwasm_sha256) = {
@@ -829,7 +865,8 @@ impl WasmComponentHost {
         };
         drop(bytes);
 
-        let widget = self.instantiate_loaded_component(manifest, &component, cwasm_sha256)?;
+        let widget =
+            self.instantiate_loaded_component(manifest, &component, cwasm_sha256, storage_key)?;
         if let Ok(mut guard) = self.component_cache.lock() {
             guard.insert(key, component);
         }
@@ -848,7 +885,13 @@ impl WasmComponentHost {
     ) -> Result<SandboxedComponentWidget, RuntimeError> {
         let component = Component::new(&self.engine, wasm_bytes)
             .map_err(|e| RuntimeError::WasmEngine(format!("Component::new failed: {e}")))?;
-        self.instantiate_loaded_component(manifest, &component, sha256_hex(wasm_bytes))
+        let storage_key = manifest.widget.id.clone();
+        self.instantiate_loaded_component(
+            manifest,
+            &component,
+            sha256_hex(wasm_bytes),
+            &storage_key,
+        )
     }
 
     fn instantiate_loaded_component(
@@ -856,6 +899,7 @@ impl WasmComponentHost {
         manifest: WidgetManifest,
         component: &Component,
         code_sha256: String,
+        storage_key: &str,
     ) -> Result<SandboxedComponentWidget, RuntimeError> {
         let pre = self
             .linker
@@ -867,6 +911,7 @@ impl WasmComponentHost {
             limits: self.limits,
             data_root: self.data_root.clone(),
             manifest: manifest.clone(),
+            storage_key: storage_key.to_string(),
         };
         let mut store = factory.new_store()?;
         let bindings = {
@@ -876,7 +921,7 @@ impl WasmComponentHost {
         };
 
         let breaker = WidgetCircuitBreaker::with_cooldown(
-            manifest.widget.id.clone(),
+            storage_key.to_string(),
             self.limits.max_consecutive_faults,
             Duration::from_millis(self.limits.circuit_cooldown_ms),
         );
@@ -906,6 +951,8 @@ struct StoreFactory {
     limits: SandboxLimits,
     data_root: Option<PathBuf>,
     manifest: WidgetManifest,
+    /// 隔離 KV／檔案資料的實例鍵（第一個實例即套件 ID）
+    storage_key: String,
 }
 
 impl StoreFactory {
@@ -924,14 +971,14 @@ impl StoreFactory {
         let storage = match self.data_root.as_deref() {
             Some(root) => WidgetStorageIsolation::with_data_root(
                 root,
-                &manifest.widget.id,
+                &self.storage_key,
                 manifest.permissions.filesystem,
                 self.limits.max_kv_bytes,
                 self.limits.max_isolated_dir_bytes,
             )
             .map_err(RuntimeError::PermissionDenied)?,
             None => WidgetStorageIsolation::in_memory(
-                manifest.widget.id.clone(),
+                self.storage_key.clone(),
                 manifest.permissions.filesystem,
                 self.limits.max_kv_bytes,
             ),
@@ -1790,6 +1837,42 @@ mod tests {
             Err(RuntimeError::UntrustedArtifact(_))
         ));
         assert!(host.precompiler().precompile(b"not a component").is_err());
+    }
+
+    #[test]
+    fn instance_keys_must_belong_to_the_widget_before_any_bytes_are_read() {
+        let host = WasmComponentHost::new(SandboxLimits::default()).expect("host");
+        for bad in [
+            "com.example.other",
+            "com.example.other#2",
+            "com.example.untrusted#1",
+            "com.example.untrusted#10",
+            "com.example.untrusted#2/..",
+        ] {
+            let mut read = false;
+            let result = host.instantiate_precompiled_instance(
+                manifest("telemetry = []"),
+                "sha",
+                bad,
+                || {
+                    read = true;
+                    Ok(Vec::new())
+                },
+            );
+            assert!(
+                matches!(result, Err(RuntimeError::PermissionDenied(_))),
+                "{bad}"
+            );
+            assert!(!read, "{bad}: 不應讀取 .cwasm");
+        }
+        // 合法的實例鍵通過檢查後才讀檔（空內容在信任檢查時被拒）
+        let result = host.instantiate_precompiled_instance(
+            manifest("telemetry = []"),
+            "sha",
+            "com.example.untrusted#2",
+            || Ok(Vec::new()),
+        );
+        assert!(matches!(result, Err(RuntimeError::UntrustedArtifact(_))));
     }
 
     fn manifest(permissions: &str) -> WidgetManifest {

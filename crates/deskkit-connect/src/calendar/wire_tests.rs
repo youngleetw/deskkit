@@ -295,6 +295,7 @@ fn manifest_default_ics_url_of_a_user_installed_package_never_reaches_the_sync_j
     let granted = vec![deskkit_common::host_actions::PERM_CALENDAR_SYNC.to_string()];
     let ctx = ActionContext {
         widget_id: "com.example.reader",
+        instance_key: "com.example.reader",
         config: &defaults,
         connection_config: &connection,
         data_dir: &dir,
@@ -321,6 +322,7 @@ fn handle_claims_only_calendar_actions() {
     ];
     let ctx = ActionContext {
         widget_id: "com.deskkit.calendar",
+        instance_key: "com.deskkit.calendar",
         config: &config,
         connection_config: &config,
         data_dir: &dir,
@@ -363,6 +365,7 @@ fn handle_rejects_calendar_actions_without_matching_permission() {
     // 完全沒有行事曆權限：受理（不交給其他模組）但不執行、不回寫
     let none = ActionContext {
         widget_id: "com.example.intruder",
+        instance_key: "com.example.intruder",
         config: &config,
         connection_config: &config,
         data_dir: &dir,
@@ -376,6 +379,7 @@ fn handle_rejects_calendar_actions_without_matching_permission() {
     let sync_only_perm = vec![deskkit_common::host_actions::PERM_CALENDAR_SYNC.to_string()];
     let sync_only = ActionContext {
         widget_id: "com.example.reader",
+        instance_key: "com.example.reader",
         config: &config,
         connection_config: &config,
         data_dir: &dir,

@@ -59,8 +59,8 @@ pub use host::{
 };
 pub use layout_store::{
     LAYOUT_SCHEMA_VERSION, PersistedLayout, SmartStackGroup, WidgetPlacement, WidgetPreferences,
-    build_monitor_fingerprint, default_layout_path, load_layout, parse_and_migrate_layout,
-    resolve_effective_theme, save_layout_atomic,
+    build_monitor_fingerprint, default_layout_path, load_layout, load_layout_checked,
+    parse_and_migrate_layout, resolve_effective_theme, save_layout_atomic,
 };
 pub use manager_dialog::{
     MANAGER_WIDGET_ITEMS, ManagerDialogInput, ManagerDialogResult, show_manager_dialog,
