@@ -3,7 +3,7 @@
 DeskKit 以 GitHub Releases 發佈。推送一個 `v*` 標籤，GitHub Actions 就會建置、打包並建立 Release；
 使用者以安裝腳本或手動下載 zip 安裝。
 
-> 現況（2026-12-16）：儲存庫已轉為公開開源，`v0.3.0` 經由本流程發佈（含 `bootstrap.ps1` 無 BOM 純 ASCII 啟動腳本）；
+> 現況（2026-12-17）：儲存庫已轉為公開開源，`v0.4.0` 經由本流程發佈（含 `bootstrap.ps1` 無 BOM 純 ASCII 啟動腳本）；
 > 驗證範圍與尚未驗證的項目記錄在 [ROADMAP_AND_PROGRESS.md](./ROADMAP_AND_PROGRESS.md)。
 > 執行檔目前仍沒有數位簽章，也還沒有 MSIX。
 
