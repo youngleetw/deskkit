@@ -97,10 +97,19 @@ pub fn percent_encode(input: &str) -> String {
 /// `GET` 最多跟隨的轉址次數（每一跳都重新做位址檢查）。
 pub const MAX_REDIRECTS: usize = 3;
 
-/// 單次連線的結果：狀態碼、本文與 `Location` 標頭（轉址時）。
+/// HTTPS 二進位回應（供下載字型檔等二進位資產使用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpBytesResponse {
+    /// HTTP 狀態碼
+    pub status: u32,
+    /// 原始回應位元組（不經 UTF-8 轉碼）
+    pub body: Vec<u8>,
+}
+
+/// 單次連線的結果：狀態碼、原始位元組本文與 `Location` 標頭（轉址時）。
 struct RawResponse {
     status: u32,
-    body: String,
+    body: Vec<u8>,
     location: Option<String>,
 }
 
@@ -114,6 +123,18 @@ struct RawResponse {
 /// # Errors
 /// 位址不允許、連線失敗、逾時、標頭含換行、轉址過多或回應超過上限時回傳錯誤訊息（不含任何憑證內容）。
 pub fn send(req: &HttpRequest<'_>) -> Result<HttpResponse, String> {
+    let resp = send_bytes(req)?;
+    Ok(HttpResponse {
+        status: resp.status,
+        body: String::from_utf8_lossy(&resp.body).into_owned(),
+    })
+}
+
+/// 同 [`send`]，但保留原始二進位位元組（不經 UTF-8 轉碼，供 `.ttf`/`.otf` 等檔案下載與 SHA-256 校驗使用）。
+///
+/// # Errors
+/// 位址不允許、連線失敗、逾時、標頭含換行、轉址過多或回應超過上限時回傳錯誤訊息。
+pub fn send_bytes(req: &HttpRequest<'_>) -> Result<HttpBytesResponse, String> {
     if req
         .headers
         .iter()
@@ -144,7 +165,7 @@ pub fn send(req: &HttpRequest<'_>) -> Result<HttpResponse, String> {
                 path = target.path_and_query;
             }
             _ => {
-                return Ok(HttpResponse {
+                return Ok(HttpBytesResponse {
                     status: raw.status,
                     body: raw.body,
                 });
@@ -152,6 +173,23 @@ pub fn send(req: &HttpRequest<'_>) -> Result<HttpResponse, String> {
         }
     }
     Err("轉址次數過多".to_string())
+}
+
+/// 便利函式：以完整安全 `https://` 網址下載二進位資料（驗證公開位址、逐跳檢查轉址並嚴格限制大小上限）。
+///
+/// # Errors
+/// 網址不合法、非公開位址、連線失敗、超過 `max_bytes` 或 HTTP 狀態非 2xx。
+pub fn download_https_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let target = deskkit_common::net_guard::parse_outbound_url(url)
+        .map_err(|denied| format!("已拒絕下載網址：{denied}"))?;
+    let mut req = HttpRequest::get(&target.host, &target.path_and_query);
+    req.max_body_bytes = max_bytes;
+    let resp = send_bytes(&req)?;
+    if (200..300).contains(&resp.status) {
+        Ok(resp.body)
+    } else {
+        Err(format!("{} 回應 HTTP {}", target.host, resp.status))
+    }
 }
 
 /// 讀取 `Location` 標頭（沒有或過長時回傳 `None`）。
@@ -244,7 +282,7 @@ fn send_once(req: &HttpRequest<'_>, host: &str, path: &str) -> Result<RawRespons
         if (300..400).contains(&status) {
             return Ok(RawResponse {
                 status,
-                body: String::new(),
+                body: Vec::new(),
                 location: query_location(request.0),
             });
         }
@@ -279,7 +317,7 @@ fn send_once(req: &HttpRequest<'_>, host: &str, path: &str) -> Result<RawRespons
         }
         Ok(RawResponse {
             status,
-            body: String::from_utf8_lossy(&bytes).into_owned(),
+            body: bytes,
             location: None,
         })
     }
@@ -327,5 +365,19 @@ mod tests {
     #[test]
     fn percent_encodes_components() {
         assert_eq!(percent_encode("a b&c=台"), "a%20b%26c%3D%E5%8F%B0");
+    }
+
+    #[test]
+    fn download_https_bytes_blocks_http_and_private_hosts() {
+        assert!(
+            download_https_bytes("http://example.com/font.ttf", 1024)
+                .expect_err("http must be refused")
+                .contains("已拒絕下載網址")
+        );
+        assert!(
+            download_https_bytes("https://127.0.0.1/font.ttf", 1024)
+                .expect_err("loopback must be refused")
+                .contains("已拒絕")
+        );
     }
 }

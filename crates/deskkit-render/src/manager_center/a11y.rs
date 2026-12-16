@@ -20,9 +20,9 @@ use super::tone_model::{SWATCH_DIAMETER, ToneTarget};
 use super::{
     CARD_PAD, DESKTOP_TOGGLE_ROWS, HitId, HitZone, MANAGER_FIRST_WIDGET_TAB, MANAGER_HEIGHT_DIP,
     MANAGER_TAB_GALLERY, MANAGER_WIDTH_DIP, ManagerConsentView, ManagerUiState,
-    SIDEBAR_LIST_BOTTOM_INSET, SIDEBAR_LIST_TOP, SIDEBAR_LIST_VIEW_H, SIDEBAR_PILL_RADIUS,
-    SIDEBAR_ROW_H, SIDEBAR_WIDTH_DIP, STEPPER_H, SYS_NAV_LABELS, THEME_SEG_LABELS, TOGGLE_H,
-    TOGGLE_W, compute_max_content_scroll, compute_max_sidebar_scroll, is_sensitive_config_key,
+    SIDEBAR_LIST_BOTTOM_INSET, SIDEBAR_LIST_TOP, SIDEBAR_PILL_RADIUS, SIDEBAR_ROW_H,
+    SIDEBAR_WIDTH_DIP, STEPPER_H, SYS_NAV_LABELS, THEME_SEG_LABELS, TOGGLE_H, TOGGLE_W,
+    compute_max_content_scroll, compute_max_sidebar_scroll, is_sensitive_config_key,
     manager_action_indices, sidebar_sys_y, size_label_zh, split_label_unit, theme_to_seg_index,
 };
 use crate::focus::{FocusItem, FocusRect, sort_reading_order};
@@ -252,6 +252,8 @@ fn to_rect(r: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F) -> FocusRe
 fn hit_key(hit: &HitId) -> String {
     match hit {
         HitId::CloseButton => "close".to_string(),
+        HitId::MinimizeButton => "minimize".to_string(),
+        HitId::MaximizeButton => "maximize".to_string(),
         HitId::TitleDrag => "title".to_string(),
         HitId::NavTab(tab) => format!("row:{tab}"),
         HitId::ThemeSeg(i) => format!("theme:{i}"),
@@ -511,10 +513,20 @@ fn describe_font_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description
             let rec = deskkit_common::RECOMMENDED_OPEN_SOURCE_FONTS.get(*idx);
             let name = rec.map_or("開源字型", |r| r.display_name);
             let sub = rec.map_or("", |r| r.subtitle);
-            Description::button(
-                format!("下載 {name}"),
-                format!("{sub}。在瀏覽器開啟官方下載頁"),
-            )
+            if let Some(dl) = rec.and_then(|r| r.direct_download) {
+                Description::button(
+                    format!("一鍵下載 {name}"),
+                    format!(
+                        "{sub}（{} · 應用程式內下載並驗證 SHA-256 後自動匯入）",
+                        dl.size_hint
+                    ),
+                )
+            } else {
+                Description::button(
+                    format!("下載 {name}"),
+                    format!("{sub}。在瀏覽器開啟官方下載頁"),
+                )
+            }
         }
         HitId::WidgetFontMode(w, m) => {
             let is_custom = ui
@@ -603,6 +615,7 @@ fn describe_system_toggle(ui: &ManagerUiState, hit: &HitId) -> Option<Descriptio
 }
 
 /// 套件與診斷頁、歡迎說明與載入失敗列的按鈕。
+#[allow(clippy::too_many_lines)]
 fn describe_package_button(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
     let busy = ui.busy_task.as_deref();
     let d = match hit {
@@ -629,7 +642,9 @@ fn describe_package_button(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
             format!("診斷包：{}", busy.map_or("匯出…", |_| "處理中…")),
             super::DIAGNOSTICS_CAPTION,
         ),
-        HitId::WelcomeDismiss => Description::button("知道了", "關閉「歡迎使用 DeskKit」說明"),
+        HitId::WelcomeDismiss => {
+            Description::button("開始使用", "完成首次引導並啟用連網小工具同步")
+        }
         HitId::RetryWidget(w) => {
             Description::button(format!("重試載入「{}」", widget_name(ui, *w)), "")
         }
@@ -680,6 +695,15 @@ fn describe_package_button(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
         HitId::ConsentInstall => Description::button("安裝", "只安裝你信任的來源"),
         HitId::ConsentCancel => Description::button("取消", "不安裝，關閉此面板"),
         HitId::CloseButton => Description::button("關閉", "關閉管理中心（Esc）"),
+        HitId::MinimizeButton => Description::button("最小化", "將管理中心縮至工作列"),
+        HitId::MaximizeButton => Description::button(
+            if ui.window_maximized {
+                "還原大小"
+            } else {
+                "最大化"
+            },
+            "切換管理中心最大化或還原視窗尺寸",
+        ),
         HitId::NavTab(tab) => {
             let w = tab.saturating_sub(MANAGER_FIRST_WIDGET_TAB);
             let help = ui
@@ -1001,7 +1025,9 @@ fn visual_and_ring(hit: &HitId, bounds: FocusRect, role: Role) -> (FocusRect, Ri
         (HitId::ToggleFontLinks, _) | (_, Role::ListItem) => {
             (bounds, RingShape::Inset { radius: 8.0 })
         }
-        (HitId::CloseButton, _) => (bounds, RingShape::Outset { radius: 10.0 }),
+        (HitId::CloseButton | HitId::MinimizeButton | HitId::MaximizeButton, _) => {
+            (bounds, RingShape::Outset { radius: 10.0 })
+        }
         // 縮圖的焦點環沿著縮小後的卡片圓角
         (HitId::GalleryAdd(..), _) => (
             bounds,
@@ -1032,7 +1058,10 @@ fn hit_item(ui: &ManagerUiState, zone: &HitZone, region: Region, enabled: bool) 
         rect,
         bounds,
         enabled,
-        focusable: zone.id != HitId::CloseButton,
+        focusable: !matches!(
+            zone.id,
+            HitId::CloseButton | HitId::MinimizeButton | HitId::MaximizeButton
+        ),
         toggled: d.toggled,
         selected: d.selected,
         range: d.range,
@@ -1238,8 +1267,14 @@ pub fn collect_items(ui: &ManagerUiState) -> Vec<A11yItem> {
         dedupe_keys(&mut out);
         return out;
     }
-    if let Some(close) = ui.hits.iter().find(|z| z.id == HitId::CloseButton) {
-        out.push(hit_item(ui, close, Region::Chrome, true));
+    for chrome_id in [
+        HitId::CloseButton,
+        HitId::MinimizeButton,
+        HitId::MaximizeButton,
+    ] {
+        if let Some(btn) = ui.hits.iter().find(|z| z.id == chrome_id) {
+            out.push(hit_item(ui, btn, Region::Chrome, true));
+        }
     }
     let (fixed_tabs, list_items) = sidebar_items(ui);
     out.extend(fixed_tabs);
@@ -1255,7 +1290,11 @@ pub fn collect_items(ui: &ManagerUiState) -> Vec<A11yItem> {
         .hits
         .iter()
         .filter(|z| match z.id {
-            HitId::TitleDrag | HitId::CloseButton | HitId::SidebarGroupMode(_) => false,
+            HitId::TitleDrag
+            | HitId::CloseButton
+            | HitId::MinimizeButton
+            | HitId::MaximizeButton
+            | HitId::SidebarGroupMode(_) => false,
             // 側邊欄的列已由狀態產生（含捲出範圍的列）
             HitId::NavTab(_) => z.rect.left >= SIDEBAR_WIDTH_DIP,
             _ => true,
@@ -1320,30 +1359,24 @@ pub fn refresh(ui: &mut ManagerUiState) {
 
 /// 視窗座標中的可視範圍：側邊欄小工具清單與右側內容會捲動，超出的部分被裁掉。
 ///
-/// `gallery_list_top` 為當幀小工具庫類別列下方的動態裁切上緣（多列換行時會大於 [`GALLERY_LIST_TOP`]）。
-pub fn region_viewport(region: Region, gallery_list_top: f32) -> FocusRect {
+/// `gallery_list_top` 為當幀小工具庫類別列下方的動態裁切上緣（多列換行時會大於 [`GALLERY_LIST_TOP`]）；
+/// `win_w` / `win_h` 為目前管理中心視窗 DIP 寬高（支援縮放，對應 B1）。
+pub fn region_viewport(region: Region, gallery_list_top: f32, win_w: f32, win_h: f32) -> FocusRect {
     match region {
         Region::SidebarList => FocusRect::new(
             0.0,
             SIDEBAR_LIST_TOP,
             SIDEBAR_WIDTH_DIP,
-            MANAGER_HEIGHT_DIP - SIDEBAR_LIST_BOTTOM_INSET,
+            (win_h - SIDEBAR_LIST_BOTTOM_INSET).max(SIDEBAR_LIST_TOP + 1.0),
         ),
-        Region::Content => FocusRect::new(
-            SIDEBAR_WIDTH_DIP + 1.0,
-            0.0,
-            MANAGER_WIDTH_DIP,
-            MANAGER_HEIGHT_DIP,
-        ),
+        Region::Content => FocusRect::new(SIDEBAR_WIDTH_DIP + 1.0, 0.0, win_w, win_h),
         Region::GalleryList => FocusRect::new(
             SIDEBAR_WIDTH_DIP + 1.0,
             gallery_list_top.max(GALLERY_LIST_TOP),
-            MANAGER_WIDTH_DIP,
-            MANAGER_HEIGHT_DIP,
+            win_w,
+            win_h,
         ),
-        Region::Chrome | Region::Sidebar | Region::Dialog => {
-            FocusRect::new(0.0, 0.0, MANAGER_WIDTH_DIP, MANAGER_HEIGHT_DIP)
-        }
+        Region::Chrome | Region::Sidebar | Region::Dialog => FocusRect::new(0.0, 0.0, win_w, win_h),
     }
 }
 
@@ -1546,11 +1579,11 @@ impl TreeNode {
         }
     }
 
-    fn from_item(item: &A11yItem, gallery_list_top: f32) -> Self {
+    fn from_item(item: &A11yItem, gallery_list_top: f32, win_w: f32, win_h: f32) -> Self {
         Self {
             help: item.help.clone(),
             bounds: item.bounds,
-            viewport: region_viewport(item.region, gallery_list_top),
+            viewport: region_viewport(item.region, gallery_list_top, win_w, win_h),
             enabled: item.enabled,
             focusable: item.focusable && item.enabled,
             toggled: item.toggled,
@@ -1640,13 +1673,19 @@ impl A11yTree {
             ..Self::default()
         };
         let gallery_top = context.gallery_list_top.max(GALLERY_LIST_TOP);
+        let win_w = context.window_width_dip.max(MANAGER_WIDTH_DIP * 0.5);
+        let win_h = context.window_height_dip.max(MANAGER_HEIGHT_DIP * 0.5);
+        if let Some(root) = tree.nodes.first_mut() {
+            root.viewport = FocusRect::new(0.0, 0.0, win_w, win_h);
+        }
         if let Some(dialog) = &context.dialog {
             let mut node = TreeNode::new("dialog", NodeRole::Dialog, dialog.name.clone());
+            node.viewport = FocusRect::new(0.0, 0.0, win_w, win_h);
             node.help.clone_from(&dialog.help);
             node.scroll = dialog.scroll;
             let d = tree.push(0, node);
             for item in items {
-                tree.push(d, TreeNode::from_item(item, gallery_top));
+                tree.push(d, TreeNode::from_item(item, gallery_top, win_w, win_h));
             }
             tree.finish_bounds();
             return tree;
@@ -1666,8 +1705,9 @@ impl A11yTree {
                         if let Some((_, idx)) = containers.iter().find(|(k, _)| *k == c.key) {
                             *idx
                         } else {
-                            let node =
+                            let mut node =
                                 TreeNode::new(&c.key, NodeRole::Container(c.kind), c.name.clone());
+                            node.viewport = FocusRect::new(0.0, 0.0, win_w, win_h);
                             let idx = tree.push(0, node);
                             containers.push((c.key.clone(), idx));
                             idx
@@ -1679,6 +1719,7 @@ impl A11yTree {
                                 NodeRole::Container(ContainerKind::TabList),
                                 "側邊欄".to_string(),
                             );
+                            node.viewport = FocusRect::new(0.0, 0.0, win_w, win_h);
                             node.scroll = Some(context.sidebar_scroll);
                             tree.push(0, node)
                         })
@@ -1689,7 +1730,7 @@ impl A11yTree {
                         let mut node =
                             TreeNode::new("content", NodeRole::Pane, context.page_title.clone());
                         node.scroll = Some(context.content_scroll);
-                        node.viewport = region_viewport(Region::Content, gallery_top);
+                        node.viewport = region_viewport(Region::Content, gallery_top, win_w, win_h);
                         tree.push(0, node)
                     });
                     match &item.container {
@@ -1702,7 +1743,8 @@ impl A11yTree {
                                     NodeRole::Container(c.kind),
                                     c.name.clone(),
                                 );
-                                node.viewport = region_viewport(Region::Content, gallery_top);
+                                node.viewport =
+                                    region_viewport(Region::Content, gallery_top, win_w, win_h);
                                 let idx = tree.push(pane, node);
                                 containers.push((c.key.clone(), idx));
                                 idx
@@ -1712,7 +1754,7 @@ impl A11yTree {
                     }
                 }
             };
-            let mut node = TreeNode::from_item(item, gallery_top);
+            let mut node = TreeNode::from_item(item, gallery_top, win_w, win_h);
             if item.key == SEARCH_KEY {
                 node.hosted_hwnd = context.search_hwnd;
             }
@@ -1797,6 +1839,10 @@ pub struct TreeContext {
     pub search_hwnd: isize,
     /// 小工具庫動態清單上緣（多列類別膠囊換行時會大於 [`GALLERY_LIST_TOP`]）
     pub gallery_list_top: f32,
+    /// 目前管理中心視窗寬度（DIP）
+    pub window_width_dip: f32,
+    /// 目前管理中心視窗高度（DIP）
+    pub window_height_dip: f32,
 }
 
 /// 同意面板節點的資訊。
@@ -1820,7 +1866,7 @@ pub fn tree_context(ui: &ManagerUiState, scale: f32) -> TreeContext {
             .to_string(),
         tab => widget_name(ui, tab - MANAGER_FIRST_WIDGET_TAB),
     };
-    let list_view = SIDEBAR_LIST_VIEW_H;
+    let list_view = ui.sidebar_list_view_h();
     TreeContext {
         page_title,
         dialog: ui.consent.as_ref().map(|view| DialogInfo {
@@ -1835,11 +1881,11 @@ pub fn tree_context(ui: &ManagerUiState, scale: f32) -> TreeContext {
         content_scroll: ScrollInfo {
             offset: ui.content_scroll.current,
             max: compute_max_content_scroll(ui),
-            view: MANAGER_HEIGHT_DIP,
+            view: ui.window_height_dip,
         },
         sidebar_scroll: ScrollInfo {
             offset: ui.sidebar_scroll.current,
-            max: compute_max_sidebar_scroll(&ui.sidebar),
+            max: compute_max_sidebar_scroll(ui),
             view: list_view,
         },
         focus: ui.focus.current.clone(),
@@ -1847,6 +1893,8 @@ pub fn tree_context(ui: &ManagerUiState, scale: f32) -> TreeContext {
         scale,
         search_hwnd: ui.search_hwnd,
         gallery_list_top: ui.list_clip_top.max(GALLERY_LIST_TOP),
+        window_width_dip: ui.window_width_dip,
+        window_height_dip: ui.window_height_dip,
     }
 }
 
@@ -2016,6 +2064,7 @@ default = ""
             widget_font: String::new(),
             imported_fonts: Vec::new(),
             fonts_dir: None,
+            window_size_dip: None,
         }
     }
 
@@ -2389,7 +2438,12 @@ default = ""
         assert_eq!(row.region, Region::SidebarList);
         assert!(
             row.rect
-                .intersect(&region_viewport(Region::SidebarList, GALLERY_LIST_TOP))
+                .intersect(&region_viewport(
+                    Region::SidebarList,
+                    GALLERY_LIST_TOP,
+                    MANAGER_WIDTH_DIP,
+                    MANAGER_HEIGHT_DIP,
+                ))
                 .is_none()
         );
         let tree = A11yTree::build(&ui.a11y_items, &tree_context(&ui, 1.0));

@@ -51,7 +51,9 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT,
-    COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor, HDC, SYS_COLOR_INDEX, SetBkColor, SetTextColor,
+    COLOR_WINDOW, COLOR_WINDOWTEXT, GetMonitorInfoW, GetSysColor, HDC, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromPoint, MonitorFromWindow, SYS_COLOR_INDEX, ScreenToClient, SetBkColor,
+    SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -63,16 +65,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DeferWindowPos,
     DestroyWindow, DispatchMessageW, EndDeferWindowPos, GWLP_USERDATA, GetCursorPos,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTCLIENT, IDC_ARROW, KillTimer, LWA_ALPHA,
-    LoadCursorW, LoadIconW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW,
-    QS_ALLINPUT, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE,
-    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_GETOBJECT,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN,
-    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IsIconic,
+    IsZoomed, KillTimer, LWA_ALPHA, LoadCursorW, LoadIconW, MINMAXINFO, MSG,
+    MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
+    RegisterClassExW, SIZE_MINIMIZED, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_COMMAND, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+    WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
+    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, w};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -118,14 +124,29 @@ const SHADOW_MARGIN_DIP: f32 = 72.0;
 const ANIM_TIMER_ID: usize = 9001;
 /// 原生系統檔案／資料夾選擇器開啟期間持續推進桌面小工具的計時器（避免時鐘等卡片停住，對應 A1）。
 const DESKTOP_TICK_TIMER_ID: usize = 9002;
+/// 小工具庫緊湊縮圖懸停停留 260 ms 後觸發 Quick Look 放大預覽的單次計時器（避免掃過誤彈，對應 P1-2）。
+const HOVER_PREVIEW_TIMER_ID: usize = 9003;
+const HOVER_PREVIEW_DWELL_MS: u32 = 260;
 /// `DWMSBT_NONE`：不要系統背景材質。
 const DWMSBT_NONE: u32 = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-/// 管理中心視窗邏輯寬度 (DIP)。
+/// 管理中心預設邏輯寬度 (DIP)。
 pub const MANAGER_WIDTH_DIP: f32 = 820.0;
-/// 管理中心視窗邏輯高度 (DIP)。
+/// 管理中心預設邏輯高度 (DIP)。
 pub const MANAGER_HEIGHT_DIP: f32 = 580.0;
+/// 管理中心最小寬度 (DIP；確保側邊欄與內容卡片不擠壓)。
+pub const MANAGER_MIN_WIDTH_DIP: f32 = 740.0;
+/// 管理中心最小高度 (DIP)。
+pub const MANAGER_MIN_HEIGHT_DIP: f32 = 480.0;
+/// 管理中心持久化寬度上限 (DIP)。
+pub const MANAGER_MAX_WIDTH_DIP: f32 = 2400.0;
+/// 管理中心持久化高度上限 (DIP)。
+pub const MANAGER_MAX_HEIGHT_DIP: f32 = 1600.0;
+/// 無框視窗四邊可拖曳縮放感應區寬度 (DIP)。
+const RESIZE_BORDER_DIP: f32 = 6.0;
+/// 無框視窗四角可對角縮放感應區寬度 (DIP)。
+const RESIZE_CORNER_DIP: f32 = 12.0;
 const SIDEBAR_WIDTH_DIP: f32 = 224.0;
 /// 側邊欄第一個分頁列的頂端。
 const SIDEBAR_NAV_TOP: f32 = 44.0;
@@ -139,8 +160,18 @@ const SIDEBAR_GROUP_BAR_H: f32 = 22.0;
 /// 側邊欄小工具清單（含分組小標，可捲動）的頂端與底部留白。
 const SIDEBAR_LIST_TOP: f32 = 166.0;
 const SIDEBAR_LIST_BOTTOM_INSET: f32 = 10.0;
-/// 側邊欄小工具清單的可見高度。
-const SIDEBAR_LIST_VIEW_H: f32 = MANAGER_HEIGHT_DIP - SIDEBAR_LIST_BOTTOM_INSET - SIDEBAR_LIST_TOP;
+
+/// 將任意管理中心視窗尺寸（DIP）夾在安全範圍內（無效數值退回預設值）。
+#[must_use]
+pub fn clamp_manager_window_dip(size: Option<(f32, f32)>) -> (f32, f32) {
+    match size {
+        Some((w, h)) if w.is_finite() && h.is_finite() => (
+            w.clamp(MANAGER_MIN_WIDTH_DIP, MANAGER_MAX_WIDTH_DIP),
+            h.clamp(MANAGER_MIN_HEIGHT_DIP, MANAGER_MAX_HEIGHT_DIP),
+        ),
+        _ => (MANAGER_WIDTH_DIP, MANAGER_HEIGHT_DIP),
+    }
+}
 
 /// 分頁：小工具庫（側邊欄第一列，開啟管理中心時的預設頁）。
 pub const MANAGER_TAB_GALLERY: usize = 0;
@@ -390,6 +421,8 @@ pub struct ManagerCenterInput {
     pub imported_fonts: Vec<ImportedFontEntry>,
     /// 使用者免安裝字型庫目錄路徑（供即時字樣預覽載入記憶體內字型）
     pub fonts_dir: Option<PathBuf>,
+    /// 上次儲存的管理中心視窗大小（DIP `(寬, 高)`；`None` 使用預設 820×580，對應 B1）
+    pub window_size_dip: Option<(f32, f32)>,
 }
 
 /// 「登入時自動啟動」開關的顯示狀態（由宿主從登錄檔讀回，管理中心不另存）。
@@ -451,6 +484,8 @@ pub struct ManagerCenterResult {
     pub custom_categories: Vec<CustomCategory>,
     /// 更新後的全域小工具自訂字族名稱（空字串代表系統預設）
     pub widget_font: String,
+    /// 使用者調整後的管理中心視窗大小（非最大化狀態之 DIP `(寬, 高)`，供持久化還原，對應 B1）
+    pub window_size_dip: Option<(u32, u32)>,
 }
 
 /// 管理中心向桌面宿主發出的即時事件（設定變更或背景影格推進）。
@@ -557,6 +592,13 @@ pub enum ManagerHostEvent<'a> {
     UndoResetLayout,
     /// 開啟經安全驗證的外部 `https://` 連結（例如精選開源字型官方下載頁）
     OpenExternalUrl(&'a str),
+    /// 在應用程式內下載精選開源字型並以固定 SHA-256 校驗後自動匯入（背景執行，不阻塞 UI，對應 C8）
+    DownloadRecommendedFont {
+        /// 對應 `RECOMMENDED_OPEN_SOURCE_FONTS` 的索引
+        index: usize,
+        /// 啟動結果（`Ok(())` = 背景下載已開始，由 `PollTask` 回報完成；`Err` = 立即顯示錯誤橫幅）
+        started: &'a mut Result<(), String>,
+    },
 }
 
 /// 移除後可「復原」的時間（提示列至少顯示這麼久，讓使用者有時間看到並反應）。
@@ -597,6 +639,8 @@ pub struct ManagerHostCallbacks<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HitId {
     CloseButton,
+    MinimizeButton,
+    MaximizeButton,
     TitleDrag,
     NavTab(usize),
     ThemeSeg(usize),
@@ -1053,6 +1097,18 @@ struct ManagerUiState {
     inline_visible: bool,
     /// 本幀浮動底部提示／復原膠囊的邊界（用於攔截膠囊文字區指標事件，避免穿透誤觸底層列，對應 P1-R2-1）
     floating_toast_rect: Option<D2D_RECT_F>,
+    /// 目前管理中心視窗寬度（DIP，可縮放，對應 B1）
+    window_width_dip: f32,
+    /// 目前管理中心視窗高度（DIP，可縮放，對應 B1）
+    window_height_dip: f32,
+    /// 管理中心目前是否處於最大化狀態（最大化時隱藏外陰影並取消圓角）
+    window_maximized: bool,
+    /// 最近一次非最大化狀態下的視窗大小（DIP），供關閉或還原時持久化記憶
+    restored_window_dip: (f32, f32),
+    /// 本幀小工具庫中被懸停或鍵盤聚焦的縮圖 `(widget_idx, size, anchor_rect)`（供繪製放大預覽彈層，對應 B2）
+    gallery_hover_card: Option<(usize, WidgetSize, crate::focus::FocusRect)>,
+    /// 游標停留在緊湊縮圖已達停留門檻（260 ms），可顯示 Quick Look 放大預覽（對應 P1-2）
+    hover_preview_ready: bool,
 }
 
 /// 按下／放開的點擊判定（與 macOS 相同：按下時顯示按下狀態，放開在同一個控制項上才觸發；
@@ -1180,6 +1236,7 @@ impl ManagerUiState {
         let mut entrance = SpringVal::new(if animate_entrance { 0.0 } else { 1.0 });
         entrance.set(1.0);
 
+        let (init_win_w, init_win_h) = clamp_manager_window_dip(input.window_size_dip);
         let max_tab = MANAGER_FIRST_WIDGET_TAB - 1 + input.widgets.len();
         let tab = initial_tab.min(max_tab);
         let springs = initial_widget_springs(&input.widgets);
@@ -1287,7 +1344,18 @@ impl ManagerUiState {
             inline_hwnd: 0,
             inline_visible: false,
             floating_toast_rect: None,
+            window_width_dip: init_win_w,
+            window_height_dip: init_win_h,
+            window_maximized: false,
+            restored_window_dip: (init_win_w, init_win_h),
+            gallery_hover_card: None,
+            hover_preview_ready: false,
         }
+    }
+
+    /// 側邊欄小工具清單目前的可見高度（DIP，隨視窗縮放動態調整）。
+    fn sidebar_list_view_h(&self) -> f32 {
+        (self.window_height_dip - SIDEBAR_LIST_BOTTOM_INSET - SIDEBAR_LIST_TOP).max(60.0)
     }
 
     /// 啟用狀態或類別改變後重新排列側邊欄，選中列的底色跟著移到新位置。
@@ -1528,6 +1596,11 @@ impl ManagerUiState {
             widget_tone: self.widget_tone.sanitized(),
             custom_categories: self.custom_categories.clone(),
             widget_font: sanitize_font_family(&self.widget_font),
+            window_size_dip: {
+                let (rw, rh) = clamp_manager_window_dip(Some(self.restored_window_dip));
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                Some((rw.round() as u32, rh.round() as u32))
+            },
         }
     }
 }
@@ -1632,10 +1705,16 @@ struct DpiLayout {
     margin: i32,
 }
 
-/// 依 `WM_DPICHANGED` 的新 DPI 與系統建議的矩形計算新版面：位置採用系統建議（讓視窗留在
-/// 游標所在的螢幕上），大小由固定的 DIP 尺寸換算（避免建議矩形的四捨五入和繪圖表面差 1 像素）。
+/// 依 `WM_DPICHANGED` 的新 DPI、目前 DIP 視窗尺寸與系統建議的矩形計算新版面：位置採用系統建議
+/// （讓視窗留在游標所在的螢幕上），大小由目前的 DIP 尺寸換算（避免建議矩形四捨五入與繪圖表面差 1 像素）。
 /// 沒有建議矩形時保留目前位置。
-fn dpi_change_layout(new_dpi: u32, suggested: Option<RECT>, current: RECT) -> DpiLayout {
+fn dpi_change_layout(
+    new_dpi: u32,
+    suggested: Option<RECT>,
+    current: RECT,
+    width_dip: f32,
+    height_dip: f32,
+) -> DpiLayout {
     #[allow(clippy::cast_precision_loss)]
     let scale = if new_dpi >= 48 {
         (new_dpi as f32) / 96.0
@@ -1649,10 +1728,64 @@ fn dpi_change_layout(new_dpi: u32, suggested: Option<RECT>, current: RECT) -> Dp
         scale,
         x: origin.left,
         y: origin.top,
-        width: px(MANAGER_WIDTH_DIP),
-        height: px(MANAGER_HEIGHT_DIP),
+        width: px(width_dip),
+        height: px(height_dip),
         margin: px(SHADOW_MARGIN_DIP),
     }
+}
+
+/// 判斷無框可縮放管理中心於用戶端座標 `(dx, dy)`（DIP）應回傳的 `WM_NCHITTEST` 區域碼（對應 B1）：
+/// - 非最大化時四邊與四角回傳對應 `HT*` 縮放邊界；
+/// - 標題列空白處（非同意面板、非互動控制項）回傳 `HTCAPTION` 以支援 Windows 原生貼齊（Aero Snap）與雙擊最大化；
+/// - 其餘回傳 `HTCLIENT`。
+#[must_use]
+fn classify_window_nchittest(
+    dx: f32,
+    dy: f32,
+    width_dip: f32,
+    height_dip: f32,
+    maximized: bool,
+    has_interactive_hit: bool,
+    consent_open: bool,
+) -> u32 {
+    if !maximized {
+        let near_l = (-1.0..RESIZE_BORDER_DIP).contains(&dx);
+        let near_r = dx > width_dip - RESIZE_BORDER_DIP && dx <= width_dip + 1.0;
+        let near_t = (-1.0..RESIZE_BORDER_DIP).contains(&dy);
+        let near_b = dy > height_dip - RESIZE_BORDER_DIP && dy <= height_dip + 1.0;
+        let corner_l = (-1.0..RESIZE_CORNER_DIP).contains(&dx);
+        let corner_r = dx > width_dip - RESIZE_CORNER_DIP && dx <= width_dip + 1.0;
+        let corner_t = (-1.0..RESIZE_CORNER_DIP).contains(&dy);
+        let corner_b = dy > height_dip - RESIZE_CORNER_DIP && dy <= height_dip + 1.0;
+        if (near_l && corner_t) || (near_t && corner_l) {
+            return HTTOPLEFT;
+        }
+        if (near_r && corner_t) || (near_t && corner_r) {
+            return HTTOPRIGHT;
+        }
+        if (near_l && corner_b) || (near_b && corner_l) {
+            return HTBOTTOMLEFT;
+        }
+        if (near_r && corner_b) || (near_b && corner_r) {
+            return HTBOTTOMRIGHT;
+        }
+        if near_l {
+            return HTLEFT;
+        }
+        if near_r {
+            return HTRIGHT;
+        }
+        if near_t {
+            return HTTOP;
+        }
+        if near_b {
+            return HTBOTTOM;
+        }
+    }
+    if !consent_open && !has_interactive_hit && (0.0..=44.0).contains(&dy) {
+        return HTCAPTION;
+    }
+    HTCLIENT
 }
 
 /// 原生分層 `EDIT`（搜尋欄與列內編輯欄）的無鎖色彩表：存於 `WindowRuntime` 之外，
@@ -1712,6 +1845,8 @@ struct WindowRuntime<'a, 'b> {
     /// 共用的無鎖 `EDIT` 色彩快照表（供 `sync_search_field` 與 `sync_inline_field` 即時更新）
     edit_colors: Rc<EditColorTable>,
     dragging: bool,
+    /// 使用者正在拖曳視窗邊框縮放中（期間暫緩重繪 48 層外陰影，放開後於 `WM_EXITSIZEMOVE` 一次重繪，對應 P2-1）
+    resizing: bool,
     drag_start_cursor: POINT,
     drag_start_win: RECT,
     tracking_mouse: bool,
@@ -1830,11 +1965,19 @@ impl WindowRuntime<'_, '_> {
         unsafe {
             let _ = GetWindowRect(hwnd, &raw mut current);
         }
-        let layout = dpi_change_layout(new_dpi, suggested, current);
+        let layout = dpi_change_layout(
+            new_dpi,
+            suggested,
+            current,
+            self.ui.window_width_dip,
+            self.ui.window_height_dip,
+        );
         #[allow(clippy::float_cmp)]
         let same_scale = layout.scale == self.dpi_scale;
         self.dpi_scale = layout.scale;
         self.metrics.scale = layout.scale;
+        self.metrics.card_width = self.ui.window_width_dip;
+        self.metrics.card_height = self.ui.window_height_dip;
         // SAFETY: 兩個視窗皆為本執行緒建立的有效頂層視窗。
         unsafe {
             let _ = SetWindowPos(
@@ -1891,6 +2034,111 @@ impl WindowRuntime<'_, '_> {
         self.presenter = presenter.unwrap_or(Presenter::Pending);
         self.ui.hits.clear();
         self.redraw(hwnd);
+    }
+
+    /// 同步陰影視窗與主視窗的位置／大小；最大化或最小化時隱藏陰影，避免貼齊邊緣露出殘影。
+    fn sync_shadow_window(&self, hwnd: HWND) {
+        let Some(shadow) = self.shadow_hwnd else {
+            return;
+        };
+        // SAFETY: `hwnd` 與 `shadow` 均為本執行緒建立的有效視窗。
+        unsafe {
+            if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(shadow, SW_HIDE);
+                return;
+            }
+            let mut wr = RECT::default();
+            if GetWindowRect(hwnd, &raw mut wr).is_err() {
+                return;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let margin_px = (SHADOW_MARGIN_DIP * self.dpi_scale).round() as i32;
+            let _ = SetWindowPos(
+                shadow,
+                None,
+                wr.left - margin_px,
+                wr.top - margin_px,
+                (wr.right - wr.left) + 2 * margin_px,
+                (wr.bottom - wr.top) + 2 * margin_px,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(shadow, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    /// 處理 `WM_SIZE`：更新視窗 DIP 尺寸、原地縮放合成表面（零閃爍）、夾緊捲動偏移並重繪（對應 B1）。
+    fn apply_resize(&mut self, hwnd: HWND, width_px: u32, height_px: u32, maximized: bool) {
+        if width_px == 0 || height_px == 0 {
+            return;
+        }
+        let scale = self.dpi_scale.max(0.5);
+        #[allow(clippy::cast_precision_loss)]
+        let new_w = (width_px as f32 / scale).max(MANAGER_MIN_WIDTH_DIP);
+        #[allow(clippy::cast_precision_loss)]
+        let new_h = (height_px as f32 / scale).max(MANAGER_MIN_HEIGHT_DIP);
+        let size_changed = (new_w - self.ui.window_width_dip).abs() > 0.25
+            || (new_h - self.ui.window_height_dip).abs() > 0.25
+            || maximized != self.ui.window_maximized;
+        self.ui.window_width_dip = new_w;
+        self.ui.window_height_dip = new_h;
+        self.ui.window_maximized = maximized;
+        if !maximized {
+            self.ui.restored_window_dip = clamp_manager_window_dip(Some((new_w, new_h)));
+        }
+        self.metrics.card_width = new_w;
+        self.metrics.card_height = new_h;
+        self.metrics.radius = if maximized { 0.0 } else { MANAGER_RADIUS_DIP };
+
+        if size_changed {
+            let resized_ok = match &mut self.presenter {
+                Presenter::Composition(host) => host
+                    .resize(
+                        self.metrics,
+                        self.shadow_alpha,
+                        !self.resizing && !maximized,
+                    )
+                    .is_ok(),
+                Presenter::Legacy(_) => {
+                    self.presenter = Presenter::Pending;
+                    if let Ok(surface) = WidgetSurface::attach(self.gpu, hwnd, width_px, height_px)
+                    {
+                        self.presenter = Presenter::Legacy(surface);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Presenter::Pending => true,
+            };
+            if !resized_ok {
+                // 後備：原地縮放失敗時重建承載層
+                self.presenter = Presenter::Pending;
+                if let Ok(host) = CompositionHost::attach(
+                    self.gpu,
+                    hwnd,
+                    self.shadow_hwnd,
+                    self.metrics,
+                    self.want_material,
+                    self.shadow_alpha,
+                ) {
+                    self.presenter = Presenter::Composition(host);
+                } else if let Ok(surface) =
+                    WidgetSurface::attach(self.gpu, hwnd, width_px, height_px)
+                {
+                    self.presenter = Presenter::Legacy(surface);
+                }
+            }
+            let max_sb = compute_max_sidebar_scroll(&self.ui);
+            self.ui.sidebar_scroll.current = self.ui.sidebar_scroll.current.clamp(0.0, max_sb);
+            self.ui.sidebar_scroll.target = self.ui.sidebar_scroll.target.clamp(0.0, max_sb);
+            let max_ct = compute_max_content_scroll(&self.ui);
+            self.ui.content_scroll.current = self.ui.content_scroll.current.clamp(0.0, max_ct);
+            self.ui.content_scroll.target = self.ui.content_scroll.target.clamp(0.0, max_ct);
+            self.sync_shadow_window(hwnd);
+            self.redraw(hwnd);
+        } else {
+            self.sync_shadow_window(hwnd);
+        }
     }
 
     fn ensure_anim_timer(&mut self, hwnd: HWND) {
@@ -2044,6 +2292,12 @@ impl WindowRuntime<'_, '_> {
             self.ui.inline_hwnd,
             self.ui.dpi_scale,
         );
+        let (win_w, win_h, win_max, restored_win) = (
+            self.ui.window_width_dip,
+            self.ui.window_height_dip,
+            self.ui.window_maximized,
+            self.ui.restored_window_dip,
+        );
         // 縮圖快取：已移除的套件與內容改變（重新安裝、升級）的套件失效，其餘沿用
         let mut gone =
             thumbs.retain_widgets(|id| input.widgets.iter().any(|w| w.manifest.widget.id == id));
@@ -2063,7 +2317,7 @@ impl WindowRuntime<'_, '_> {
         self.ui.font_links_expanded = font_links_expanded;
         self.ui.consent = consent;
         self.ui.sidebar_scroll = sidebar_scroll;
-        if tab == MANAGER_TAB_GALLERY {
+        if tab == MANAGER_TAB_GALLERY || tab == MANAGER_TAB_APPEARANCE {
             self.ui.content_scroll = content_scroll;
         }
         // 鍵盤焦點保留（項目消失時由焦點模型改到鄰近的項目）
@@ -2079,6 +2333,10 @@ impl WindowRuntime<'_, '_> {
         self.ui.search_hwnd = search_hwnd;
         self.ui.inline_hwnd = inline_hwnd;
         self.ui.dpi_scale = dpi_scale;
+        self.ui.window_width_dip = win_w;
+        self.ui.window_height_dip = win_h;
+        self.ui.window_maximized = win_max;
+        self.ui.restored_window_dip = restored_win;
         self.ui.animating = true;
     }
 
@@ -2204,6 +2462,25 @@ impl WindowRuntime<'_, '_> {
                 // SAFETY: 請求關閉管理中心（所有修改皆已即時生效）。
                 unsafe {
                     let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                return;
+            }
+            HitId::MinimizeButton => {
+                // SAFETY: `hwnd` 為本執行緒擁有的有效視窗。
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                }
+                return;
+            }
+            HitId::MaximizeButton => {
+                // SAFETY: `hwnd` 為本執行緒擁有的有效視窗。
+                unsafe {
+                    let cmd = if IsZoomed(hwnd).as_bool() {
+                        SW_RESTORE
+                    } else {
+                        SW_MAXIMIZE
+                    };
+                    let _ = ShowWindow(hwnd, cmd);
                 }
                 return;
             }
@@ -2540,7 +2817,7 @@ impl WindowRuntime<'_, '_> {
         self.redraw(hwnd);
         // 若展開後輸入框超出視窗底部或頂部，立即捲動使其完整進入可見區並重新定位原生 `EDIT`（P0-3）
         if let Some(rect) = self.ui.inline_edit.as_ref().and_then(|e| e.field_rect) {
-            let margin_bottom = MANAGER_HEIGHT_DIP - 22.0;
+            let margin_bottom = self.ui.window_height_dip - 22.0;
             let margin_top = 42.0;
             let delta = if rect.bottom > margin_bottom {
                 rect.bottom - margin_bottom
@@ -2620,7 +2897,7 @@ impl WindowRuntime<'_, '_> {
             self.ui.active_tab == expected_tab
                 && self.ui.consent.is_none()
                 && r.top >= 4.0
-                && r.bottom <= MANAGER_HEIGHT_DIP - 4.0
+                && r.bottom <= self.ui.window_height_dip - 4.0
         });
         let Some(field_rect) = visible_rect else {
             if let Some(field) = self.inline_field.as_mut() {
@@ -2926,11 +3203,36 @@ impl WindowRuntime<'_, '_> {
             }
             HitId::OpenRecommendedFont(idx) => {
                 if let Some(rec) = RECOMMENDED_OPEN_SOURCE_FONTS.get(idx) {
-                    let _ = (self.on_event)(ManagerHostEvent::OpenExternalUrl(rec.download_url));
-                    self.ui.status_banner = Some(format!(
-                        "已在瀏覽器開啟「{}」下載頁，取得 .ttf / .otf 後點「匯入字型…」",
-                        rec.display_name
-                    ));
+                    if rec.direct_download.is_some() {
+                        if self.ui.busy_task.is_some() {
+                            self.ui.status_banner =
+                                Some("目前已有背景工作進行中，請稍候完成後再下載字型".to_string());
+                            return false;
+                        }
+                        let mut started: Result<(), String> =
+                            Err("此宿主模式不支援背景下載字型".to_string());
+                        let _ = (self.on_event)(ManagerHostEvent::DownloadRecommendedFont {
+                            index: idx,
+                            started: &mut started,
+                        });
+                        match started {
+                            Ok(()) => {
+                                let label = format!("正在下載並校驗「{}」…", rec.display_name);
+                                self.ui.busy_task = Some(label.clone());
+                                self.ui.status_banner = Some(label);
+                            }
+                            Err(msg) => {
+                                self.ui.status_banner = Some(msg);
+                            }
+                        }
+                    } else {
+                        let _ =
+                            (self.on_event)(ManagerHostEvent::OpenExternalUrl(rec.download_url));
+                        self.ui.status_banner = Some(format!(
+                            "已在瀏覽器開啟「{}」下載頁，取得 .ttf / .otf 後點「匯入字型…」",
+                            rec.display_name
+                        ));
+                    }
                 }
                 false
             }
@@ -3405,6 +3707,7 @@ pub fn show_manager_center(
     // 1. `WM_CTLCOLOREDIT` 無鎖回應，即使同步重入也不會白底黑字閃爍；
     // 2. `manager_wndproc` 永遠只透過 `try_borrow_mut()` 取得唯一可變參考，徹底消除 Rust `&mut` 重入別名風險；
     // 3. 系統檔案／資料夾／輸入對話框開啟期間由 `DESKTOP_TICK_TIMER_ID` 持續喚醒桌面小工具，時鐘與遙測不凍結。
+    let (init_win_w, init_win_h) = clamp_manager_window_dip(input.window_size_dip);
     let slot = Box::new(ManagerWindowSlot {
         edit_colors: Rc::clone(&edit_colors),
         runtime: RefCell::new(WindowRuntime {
@@ -3412,8 +3715,8 @@ pub fn show_manager_center(
             presenter: Presenter::Pending,
             shadow_hwnd: None,
             metrics: HostMetrics {
-                card_width: MANAGER_WIDTH_DIP,
-                card_height: MANAGER_HEIGHT_DIP,
+                card_width: init_win_w,
+                card_height: init_win_h,
                 margin: SHADOW_MARGIN_DIP,
                 radius: MANAGER_RADIUS_DIP,
                 scale: 1.0,
@@ -3423,6 +3726,7 @@ pub fn show_manager_center(
             on_event,
             edit_colors,
             dragging: false,
+            resizing: false,
             drag_start_cursor: POINT::default(),
             drag_start_win: RECT::default(),
             tracking_mouse: false,
@@ -3442,15 +3746,35 @@ pub fn show_manager_center(
     // SAFETY: 建立非常駐的卡片視窗與陰影視窗，並保證離開函式前 `DestroyWindow`。
     unsafe {
         let hinst = GetModuleHandleW(None).ok()?;
-        let screen_w = GetSystemMetrics(SM_CXSCREEN);
-        let screen_h = GetSystemMetrics(SM_CYSCREEN);
+        // 取得游標所在螢幕的工作區，確保管理中心永遠開在目前操作中的螢幕並完整容納於工作區內（B1）
+        let work_area = {
+            let mut cursor = POINT::default();
+            let _ = GetCursorPos(&raw mut cursor);
+            let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(0),
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &raw mut info).as_bool() {
+                info.rcWork
+            } else {
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: GetSystemMetrics(SM_CXSCREEN),
+                    bottom: GetSystemMetrics(SM_CYSCREEN),
+                }
+            }
+        };
+        let work_w = (work_area.right - work_area.left).max(640);
+        let work_h = (work_area.bottom - work_area.top).max(480);
 
         #[allow(clippy::cast_possible_truncation)]
-        let init_w = MANAGER_WIDTH_DIP as i32;
+        let init_w = (init_win_w.round() as i32).min(work_w - 24).max(320);
         #[allow(clippy::cast_possible_truncation)]
-        let init_h = MANAGER_HEIGHT_DIP as i32;
-        let x = ((screen_w - init_w) / 2).max(20);
-        let y = ((screen_h - init_h) / 2).max(20);
+        let init_h = (init_win_h.round() as i32).min(work_h - 24).max(240);
+        let x = work_area.left + ((work_w - init_w) / 2).max(12);
+        let y = work_area.top + ((work_h - init_h) / 2).max(12);
 
         // 陰影視窗：滑鼠完全穿透、不搶焦點、不出現在工作列。它是卡片視窗的擁有者，
         // 因此永遠緊貼在卡片視窗正下方，並隨卡片視窗一起被帶到前景。
@@ -3482,7 +3806,12 @@ pub fn show_manager_center(
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_APPWINDOW,
             MANAGER_CLASS,
             w!("DeskKit 管理中心"),
-            WS_POPUP | WS_CLIPCHILDREN,
+            WS_POPUP
+                | WS_THICKFRAME
+                | WS_MAXIMIZEBOX
+                | WS_MINIMIZEBOX
+                | WS_SYSMENU
+                | WS_CLIPCHILDREN,
             x,
             y,
             init_w,
@@ -3501,16 +3830,32 @@ pub fn show_manager_center(
         let dpi = GetDpiForWindow(hwnd);
         #[allow(clippy::cast_precision_loss)]
         let dpi_scale = if dpi >= 48 { (dpi as f32) / 96.0 } else { 1.0 };
+        #[allow(clippy::cast_precision_loss)]
+        let max_dip_w = ((work_w - 24).max(320) as f32 / dpi_scale).max(MANAGER_MIN_WIDTH_DIP);
+        #[allow(clippy::cast_precision_loss)]
+        let max_dip_h = ((work_h - 24).max(240) as f32 / dpi_scale).max(MANAGER_MIN_HEIGHT_DIP);
+        let fit_width_dip = init_win_w.min(max_dip_w);
+        let fit_height_dip = init_win_h.min(max_dip_h);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let width_px = (MANAGER_WIDTH_DIP * dpi_scale).round().max(1.0) as u32;
+        let width_px = (fit_width_dip * dpi_scale).round().max(1.0) as u32;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let height_px = (MANAGER_HEIGHT_DIP * dpi_scale).round().max(1.0) as u32;
+        let height_px = (fit_height_dip * dpi_scale).round().max(1.0) as u32;
         let w_i32 = i32::try_from(width_px).unwrap_or(init_w);
         let h_i32 = i32::try_from(height_px).unwrap_or(init_h);
         #[allow(clippy::cast_possible_truncation)]
         let margin_px = (SHADOW_MARGIN_DIP * dpi_scale).round() as i32;
-        let cx = ((screen_w - w_i32) / 2).max(16);
-        let cy = ((screen_h - h_i32) / 2).max(16);
+        let cx = work_area.left + ((work_w - w_i32) / 2).max(12);
+        let cy = work_area.top + ((work_h - h_i32) / 2).max(12);
+        {
+            let mut rt = slot.runtime.borrow_mut();
+            rt.ui.window_width_dip = fit_width_dip;
+            rt.ui.window_height_dip = fit_height_dip;
+            rt.ui.restored_window_dip = (fit_width_dip, fit_height_dip);
+            rt.metrics.card_width = fit_width_dip;
+            rt.metrics.card_height = fit_height_dip;
+            rt.dpi_scale = dpi_scale;
+            rt.metrics.scale = dpi_scale;
+        }
         let _ = SetWindowPos(hwnd, None, cx, cy, w_i32, h_i32, SWP_NOZORDER);
         if let Some(shadow) = shadow_hwnd {
             let _ = SetWindowPos(
@@ -3816,6 +4161,8 @@ pub fn show_manager_center(
                 runtime.timer_running = false;
             }
             let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
+            let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
+            runtime.ui.hover_preview_ready = false;
             // 同意面板開著就關閉視窗 = 取消安裝（宿主丟棄待安裝工作）
             if runtime.ui.consent.is_some() {
                 runtime.ui.consent = None;
@@ -3868,8 +4215,9 @@ pub fn show_manager_center(
     }
     release_ui_fonts();
 
+    // 管理中心所有設定皆已即時生效，無論透過紅燈、Esc、Alt+F4 或工作列關閉皆回傳最終視窗狀態以保存縮放尺寸（P1-1）
     let runtime = slot.runtime.into_inner();
-    runtime.accepted.then(|| runtime.ui.to_result())
+    Some(runtime.ui.to_result())
 }
 
 /// 離屏輸出「DeskKit 管理中心」指定分頁之高 DPI PNG 預覽圖（分頁編號見 [`MANAGER_TAB_GALLERY`]、
@@ -3921,6 +4269,10 @@ pub struct ManagerPreviewOverlay {
     pub inline_edit_key: Option<String>,
     /// 預覽底部浮動「復原」膠囊橫幅（移除字型後於捲動位置下方即時可見，對應 P0-1 / B5）
     pub undo_font_family: Option<String>,
+    /// 預覽自訂管理中心視窗大小（DIP `(寬, 高)`；`None` 採用 `input.window_size_dip` 或預設 820×580，對應 B1）
+    pub window_size_dip: Option<(f32, f32)>,
+    /// 預覽小工具庫懸停放大預覽彈層 `(widget_id, size)`（對應 B2）
+    pub hover_gallery_preview: Option<(String, WidgetSize)>,
 }
 
 /// 預覽圖要示範鍵盤焦點環的控制項。
@@ -3979,6 +4331,24 @@ fn preview_ui_state(
         };
         if let Some(key) = gallery_paint::thumb_key(&ui, w_idx, *size) {
             ui.store_thumbnail(key, gallery_runtime::thumb_state_from(result.clone()));
+        }
+    }
+    if let Some((ref widget_id, size)) = overlay.hover_gallery_preview {
+        if let Some(w_idx) = ui
+            .widgets
+            .iter()
+            .position(|w| &w.manifest.widget.id == widget_id)
+        {
+            if let Some(s_idx) = ui.widgets[w_idx]
+                .manifest
+                .widget
+                .sizes
+                .iter()
+                .position(|&s| s == size)
+            {
+                ui.hovered = Some(HitId::GalleryAdd(w_idx, s_idx));
+                ui.hover_preview_ready = true;
+            }
         }
     }
     ui.busy_task.clone_from(&overlay.busy_task);
@@ -4055,13 +4425,18 @@ pub fn render_manager_preview_png_with(
     path: &Path,
 ) -> Result<(), RenderError> {
     let scale = dpi_scale.max(0.5);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let width_px = (MANAGER_WIDTH_DIP * scale).round().max(1.0) as u32;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let height_px = (MANAGER_HEIGHT_DIP * scale).round().max(1.0) as u32;
-    let dpi = scale * 96.0;
-
     let mut ui = preview_ui_state(input, overlay, tab, scale);
+    if let Some(sz) = overlay.window_size_dip {
+        let (rw, rh) = clamp_manager_window_dip(Some(sz));
+        ui.window_width_dip = rw;
+        ui.window_height_dip = rh;
+        ui.restored_window_dip = (rw, rh);
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let width_px = (ui.window_width_dip * scale).round().max(1.0) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let height_px = (ui.window_height_dip * scale).round().max(1.0) as u32;
+    let dpi = scale * 96.0;
 
     // SAFETY: 於共用 `d2d_device` 建立離屏目標位圖並回讀寫入 PNG。
     unsafe {
@@ -4309,7 +4684,101 @@ unsafe extern "system" fn manager_wndproc(
         let rt = &mut *rt_guard;
 
         match msg {
-            WM_NCHITTEST => LRESULT(isize::try_from(HTCLIENT).unwrap_or(1)),
+            WM_NCCALCSIZE => {
+                // `WM_GETMINMAXINFO` 已將最大化範圍精準對齊 `rcWork`，這裡直接回傳 0 讓用戶端區域
+                // 與視窗座標完全 1:1 對齊（避免雙重內縮導致 8–12px 指標偏移與右／下黑邊，對應 P0-1）。
+                if wparam.0 != 0 {
+                    return LRESULT(0);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_GETMINMAXINFO => {
+                if let Some(mmi) = (lparam.0 as *mut MINMAXINFO).as_mut() {
+                    let dpi = GetDpiForWindow(hwnd);
+                    #[allow(clippy::cast_precision_loss)]
+                    let scale = if dpi >= 48 {
+                        (dpi as f32) / 96.0
+                    } else {
+                        rt.dpi_scale.max(0.5)
+                    };
+                    #[allow(clippy::cast_possible_truncation)]
+                    let min_w = (MANAGER_MIN_WIDTH_DIP * scale).round() as i32;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let min_h = (MANAGER_MIN_HEIGHT_DIP * scale).round() as i32;
+                    mmi.ptMinTrackSize.x = min_w;
+                    mmi.ptMinTrackSize.y = min_h;
+                    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut info = MONITORINFO {
+                        cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(0),
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(monitor, &raw mut info).as_bool() {
+                        mmi.ptMaxPosition.x = info.rcWork.left - info.rcMonitor.left;
+                        mmi.ptMaxPosition.y = info.rcWork.top - info.rcMonitor.top;
+                        mmi.ptMaxSize.x = info.rcWork.right - info.rcWork.left;
+                        mmi.ptMaxSize.y = info.rcWork.bottom - info.rcWork.top;
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_NCHITTEST => {
+                let raw = lparam.0;
+                #[allow(clippy::cast_possible_truncation)]
+                let sx = i32::from((raw & 0xFFFF) as i16);
+                #[allow(clippy::cast_possible_truncation)]
+                let sy = i32::from(((raw >> 16) & 0xFFFF) as i16);
+                let mut pt = POINT { x: sx, y: sy };
+                let _ = ScreenToClient(hwnd, &raw mut pt);
+                let scale = rt.dpi_scale.max(0.5);
+                #[allow(clippy::cast_precision_loss)]
+                let (dx, dy) = (pt.x as f32 / scale, pt.y as f32 / scale);
+                let has_interactive = rt
+                    .ui
+                    .hit_at(dx, dy)
+                    .is_some_and(|h| !matches!(h, HitId::TitleDrag));
+                let code = classify_window_nchittest(
+                    dx,
+                    dy,
+                    rt.ui.window_width_dip,
+                    rt.ui.window_height_dip,
+                    rt.ui.window_maximized,
+                    has_interactive,
+                    rt.ui.consent.is_some(),
+                );
+                LRESULT(isize::try_from(code).unwrap_or(1))
+            }
+            WM_SIZE => {
+                if wparam.0 == SIZE_MINIMIZED as usize {
+                    rt.sync_shadow_window(hwnd);
+                    return LRESULT(0);
+                }
+                let w_px = u32::try_from(lparam.0 & 0xFFFF).unwrap_or(0);
+                let h_px = u32::try_from((lparam.0 >> 16) & 0xFFFF).unwrap_or(0);
+                let zoomed = IsZoomed(hwnd).as_bool();
+                rt.apply_resize(hwnd, w_px, h_px, zoomed);
+                LRESULT(0)
+            }
+            WM_ENTERSIZEMOVE => {
+                rt.resizing = true;
+                let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
+                rt.ui.hover_preview_ready = false;
+                LRESULT(0)
+            }
+            WM_EXITSIZEMOVE => {
+                rt.resizing = false;
+                if !rt.ui.window_maximized {
+                    if let Presenter::Composition(ref mut host) = rt.presenter {
+                        let _ = host.resize(rt.metrics, rt.shadow_alpha, true);
+                    }
+                    rt.sync_shadow_window(hwnd);
+                    rt.redraw(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_WINDOWPOSCHANGED => {
+                rt.sync_shadow_window(hwnd);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_PAINT => {
                 rt.redraw(hwnd);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -4323,7 +4792,21 @@ unsafe extern "system" fn manager_wndproc(
                 let _ = (rt.on_event)(ManagerHostEvent::DesktopTick);
                 LRESULT(0)
             }
+            WM_TIMER if wparam.0 == HOVER_PREVIEW_TIMER_ID => {
+                let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
+                if rt.ui.window_active
+                    && matches!(rt.ui.hovered, Some(HitId::GalleryAdd(..)))
+                    && rt.ui.active_tab == MANAGER_TAB_GALLERY
+                    && rt.ui.consent.is_none()
+                {
+                    rt.ui.hover_preview_ready = true;
+                    rt.redraw(hwnd);
+                }
+                LRESULT(0)
+            }
             WM_MOUSEWHEEL => {
+                let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
+                rt.ui.hover_preview_ready = false;
                 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                 let delta = f32::from(((wparam.0 >> 16) & 0xFFFF) as i16);
                 let step = -(delta / 120.0) * 32.0;
@@ -4345,7 +4828,7 @@ unsafe extern "system" fn manager_wndproc(
                     false
                 };
                 if in_sidebar {
-                    let max_sb = compute_max_sidebar_scroll(&rt.ui.sidebar);
+                    let max_sb = compute_max_sidebar_scroll(&rt.ui);
                     let next = (rt.ui.sidebar_scroll.target + step).clamp(0.0, max_sb);
                     rt.ui.sidebar_scroll.set(next);
                 } else {
@@ -4386,6 +4869,28 @@ unsafe extern "system" fn manager_wndproc(
                 let new_hover = rt.ui.hit_at(dx, dy);
                 let press_changed = rt.ui.press.moved(new_hover.as_ref());
                 if new_hover != rt.ui.hovered || press_changed {
+                    if new_hover != rt.ui.hovered {
+                        let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
+                        rt.ui.hover_preview_ready = false;
+                        if let Some(HitId::GalleryAdd(w_idx, s_idx)) = new_hover {
+                            let is_compact = rt
+                                .ui
+                                .widgets
+                                .get(w_idx)
+                                .and_then(|e| e.manifest.widget.sizes.get(s_idx))
+                                .is_some_and(|s| {
+                                    matches!(s, WidgetSize::Small2x2 | WidgetSize::Medium4x2)
+                                });
+                            if is_compact {
+                                let _ = SetTimer(
+                                    Some(hwnd),
+                                    HOVER_PREVIEW_TIMER_ID,
+                                    HOVER_PREVIEW_DWELL_MS,
+                                    None,
+                                );
+                            }
+                        }
+                    }
                     rt.ui.hovered = new_hover;
                     rt.redraw(hwnd);
                 }
@@ -4393,13 +4898,17 @@ unsafe extern "system" fn manager_wndproc(
             }
             WM_MOUSELEAVE => {
                 rt.tracking_mouse = false;
-                if rt.ui.hovered.is_some() {
-                    rt.ui.hovered = None;
+                let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
+                let had_hover = rt.ui.hovered.take().is_some()
+                    || std::mem::take(&mut rt.ui.hover_preview_ready);
+                if had_hover {
                     rt.redraw(hwnd);
                 }
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
+                let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
+                rt.ui.hover_preview_ready = false;
                 let (dx, dy) = lparam_to_dip(lparam, rt.dpi_scale);
                 // 滑鼠操作：隱藏焦點環，焦點移到按下的控制項
                 rt.focus_from_pointer(dx, dy);
@@ -4530,8 +5039,12 @@ unsafe extern "system" fn manager_wndproc(
                 }
             }
             WM_ACTIVATE => {
-                // 視窗離開前景時隱藏焦點環（macOS 與 Windows 慣例），回到前景時再出現
+                // 視窗離開前景時隱藏焦點環與 Quick Look 浮層（macOS 與 Windows 慣例），回到前景時再出現
                 let active = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(0) != WA_INACTIVE;
+                if !active {
+                    let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
+                    rt.ui.hover_preview_ready = false;
+                }
                 if active != rt.ui.window_active {
                     rt.ui.window_active = active;
                     rt.redraw(hwnd);
@@ -4540,6 +5053,7 @@ unsafe extern "system" fn manager_wndproc(
             }
             WM_CLOSE => {
                 rt.flush_slider_dirty();
+                rt.accepted = true;
                 rt.done = true;
                 LRESULT(0)
             }
@@ -4844,13 +5358,19 @@ unsafe fn paint_manager_window(
     ui.thumb_wants.clear();
     ui.slider_tracks.clear();
     ui.floating_toast_rect = None;
+    ui.gallery_hover_card = None;
     ui.material = material;
     let palette = ui
         .hc_palette
         .unwrap_or_else(HighContrastPalette::from_system);
     let colors = &ManagerColors::resolve(ui.theme, material, &palette);
-    let w = MANAGER_WIDTH_DIP;
-    let h = MANAGER_HEIGHT_DIP;
+    let w = ui.window_width_dip;
+    let h = ui.window_height_dip;
+    let corner_r = if ui.window_maximized {
+        0.0
+    } else {
+        MANAGER_RADIUS_DIP
+    };
     let slide_y = (1.0 - ui.entrance.current) * 10.0;
 
     // SAFETY: 呼叫端保證位於有效的 `BeginDraw`/`EndDraw` 區間。
@@ -4872,8 +5392,8 @@ unsafe fn paint_manager_window(
                 right: w,
                 bottom: h,
             },
-            radiusX: MANAGER_RADIUS_DIP,
-            radiusY: MANAGER_RADIUS_DIP,
+            radiusX: corner_r,
+            radiusY: corner_r,
         };
         let win_brush = solid(ctx, scale_alpha(colors.window_bg, ui.entrance.current))?;
         let sb_brush = solid(ctx, scale_alpha(colors.sidebar_bg, ui.entrance.current))?;
@@ -4919,18 +5439,35 @@ unsafe fn paint_manager_window(
             },
         });
 
-        // 2. 視窗按鈕（左上角）：關閉為紅色；本視窗不可縮小或縮放，另外兩顆為停用的灰色
-        let lights_hovered = ui.hovered == Some(HitId::CloseButton);
+        // 2. macOS 風格視窗交通燈（左上角）：紅＝關閉、黃＝最小化、綠＝最大化／還原（非前景時轉柔和灰，對應 B1）
+        let lights_hovered = matches!(
+            ui.hovered,
+            Some(HitId::CloseButton | HitId::MinimizeButton | HitId::MaximizeButton)
+        );
         let (light_y, light_r) = (20.0 + slide_y, 6.0);
         let inactive = if matches!(ui.theme, ThemeMode::Light) {
-            ColorRgba::new(0.0, 0.0, 0.0, 0.10)
+            ColorRgba::new(0.0, 0.0, 0.0, 0.12)
         } else {
-            ColorRgba::new(1.0, 1.0, 1.0, 0.21)
+            ColorRgba::new(1.0, 1.0, 1.0, 0.22)
         };
-        for (i, color) in [ColorRgba::new(1.0, 0.373, 0.341, 1.0), inactive, inactive]
-            .into_iter()
-            .enumerate()
-        {
+        let active_colors = [
+            (
+                ColorRgba::new(1.0, 0.373, 0.341, 1.0),
+                ColorRgba::new(0.30, 0.0, 0.0, 0.85),
+                HitId::CloseButton,
+            ),
+            (
+                ColorRgba::new(0.996, 0.737, 0.180, 1.0),
+                ColorRgba::new(0.42, 0.27, 0.0, 0.85),
+                HitId::MinimizeButton,
+            ),
+            (
+                ColorRgba::new(0.157, 0.784, 0.251, 1.0),
+                ColorRgba::new(0.0, 0.32, 0.06, 0.85),
+                HitId::MaximizeButton,
+            ),
+        ];
+        for (i, (active_col, active_glyph, hit_id)) in active_colors.into_iter().enumerate() {
             #[allow(clippy::cast_precision_loss)]
             let center_x = 20.0 + 20.0 * (i as f32);
             let dot = D2D1_ELLIPSE {
@@ -4941,24 +5478,19 @@ unsafe fn paint_manager_window(
                 radiusX: light_r,
                 radiusY: light_r,
             };
-            // 高對比：不用紅黃綠，關閉鈕是一圈實線加常駐的 ×，另外兩顆是停用色的空心圓
+            // 高對比：不用紅黃綠，三顆皆以實線外框與常駐符號表達操作意義
             let (fill_col, rim_col, glyph_col) = if colors.high_contrast {
-                let rim = if i == 0 {
-                    colors.text_primary
-                } else {
-                    colors.text_muted
-                };
-                (colors.window_bg, rim, colors.text_primary)
+                (colors.window_bg, colors.text_primary, colors.text_primary)
             } else {
-                (
-                    color,
-                    ColorRgba::new(0.0, 0.0, 0.0, if i == 0 { 0.16 } else { 0.08 }),
-                    ColorRgba::new(0.30, 0.0, 0.0, 0.85),
-                )
+                let col = if ui.window_active || lights_hovered {
+                    active_col
+                } else {
+                    inactive
+                };
+                (col, ColorRgba::new(0.0, 0.0, 0.0, 0.16), active_glyph)
             };
             let fill = solid(ctx, fill_col)?;
             ctx.FillEllipse(&raw const dot, &fill);
-            // 每顆按鈕內緣一圈略深的細線，讓圓點在淺色底上有清楚的邊界
             let rim = solid(ctx, rim_col)?;
             let rim_dot = D2D1_ELLIPSE {
                 radiusX: light_r - 0.5,
@@ -4966,34 +5498,97 @@ unsafe fn paint_manager_window(
                 ..dot
             };
             ctx.DrawEllipse(&raw const rim_dot, &rim, 1.0, None);
-            if i == 0 && (lights_hovered || colors.high_contrast) {
+            if lights_hovered || colors.high_contrast {
                 let glyph = solid(ctx, glyph_col)?;
-                for dir in [1.0_f32, -1.0] {
-                    ctx.DrawLine(
-                        Vector2 {
-                            X: center_x - 2.6,
-                            Y: light_y - 2.6 * dir,
-                        },
-                        Vector2 {
-                            X: center_x + 2.6,
-                            Y: light_y + 2.6 * dir,
-                        },
-                        &glyph,
-                        1.3,
-                        round_stroke.as_ref(),
-                    );
+                match i {
+                    0 => {
+                        // × 關閉
+                        for dir in [1.0_f32, -1.0] {
+                            ctx.DrawLine(
+                                Vector2 {
+                                    X: center_x - 2.6,
+                                    Y: light_y - 2.6 * dir,
+                                },
+                                Vector2 {
+                                    X: center_x + 2.6,
+                                    Y: light_y + 2.6 * dir,
+                                },
+                                &glyph,
+                                1.3,
+                                round_stroke.as_ref(),
+                            );
+                        }
+                    }
+                    1 => {
+                        // − 最小化
+                        ctx.DrawLine(
+                            Vector2 {
+                                X: center_x - 3.0,
+                                Y: light_y,
+                            },
+                            Vector2 {
+                                X: center_x + 3.0,
+                                Y: light_y,
+                            },
+                            &glyph,
+                            1.3,
+                            round_stroke.as_ref(),
+                        );
+                    }
+                    _ => {
+                        // ⤢ 最大化／還原（對角微箭頭）
+                        ctx.DrawLine(
+                            Vector2 {
+                                X: center_x - 2.3,
+                                Y: light_y + 2.3,
+                            },
+                            Vector2 {
+                                X: center_x + 2.3,
+                                Y: light_y - 2.3,
+                            },
+                            &glyph,
+                            1.3,
+                            round_stroke.as_ref(),
+                        );
+                        ctx.DrawLine(
+                            Vector2 {
+                                X: center_x + 0.1,
+                                Y: light_y - 2.3,
+                            },
+                            Vector2 {
+                                X: center_x + 2.3,
+                                Y: light_y - 2.3,
+                            },
+                            &glyph,
+                            1.2,
+                            round_stroke.as_ref(),
+                        );
+                        ctx.DrawLine(
+                            Vector2 {
+                                X: center_x + 2.3,
+                                Y: light_y - 2.3,
+                            },
+                            Vector2 {
+                                X: center_x + 2.3,
+                                Y: light_y - 0.1,
+                            },
+                            &glyph,
+                            1.2,
+                            round_stroke.as_ref(),
+                        );
+                    }
                 }
             }
+            ui.hits.push(HitZone {
+                id: hit_id,
+                rect: D2D_RECT_F {
+                    left: center_x - 10.0,
+                    top: 10.0 + slide_y,
+                    right: center_x + 10.0,
+                    bottom: 30.0 + slide_y,
+                },
+            });
         }
-        ui.hits.push(HitZone {
-            id: HitId::CloseButton,
-            rect: D2D_RECT_F {
-                left: 10.0,
-                top: 10.0 + slide_y,
-                right: 30.0,
-                bottom: 30.0 + slide_y,
-            },
-        });
 
         // 3. 側邊欄：固定分頁 + 可捲動的小工具清單（「顯示中」「未顯示」兩組，所有列同高、同字級）
         let pill_left = 10.0;
@@ -5291,7 +5886,7 @@ unsafe fn paint_manager_window(
                 rect: row_rect,
             });
         }
-        let max_sidebar = compute_max_sidebar_scroll(&ui.sidebar);
+        let max_sidebar = compute_max_sidebar_scroll(ui);
         // 清單超出可見範圍：上下緣淡出提示還有更多（捲軸只在捲動時出現，靜止時靠這個提示）
         draw_scroll_hints(
             ctx,
@@ -5396,6 +5991,8 @@ unsafe fn paint_manager_window(
             compute_max_content_scroll(ui),
             colors,
         )?;
+        // 小工具庫縮圖懸停／聚焦放大預覽彈層（繪於捲動裁切之外、浮動復原膠囊之下，對應 B2）
+        gallery_paint::paint_gallery_hover_preview(ctx, gpu, ui, colors)?;
         // 浮動底部狀態／復原膠囊（位於捲動裁切之外：無論捲動深度皆即時可見且點擊優先於底層卡片，對應 P0-1）
         if use_floating_toast(ui) {
             paint_floating_undo_toast(
@@ -5426,8 +6023,8 @@ unsafe fn paint_manager_window(
                 right: w - 0.5,
                 bottom: h - 0.5,
             },
-            radiusX: MANAGER_RADIUS_DIP - 0.5,
-            radiusY: MANAGER_RADIUS_DIP - 0.5,
+            radiusX: (corner_r - 0.5).max(0.0),
+            radiusY: (corner_r - 0.5).max(0.0),
         };
         ctx.DrawRoundedRectangle(&raw const edge_rr, &edge_brush, 1.0, None);
 
@@ -6222,28 +6819,34 @@ unsafe fn paint_tab_appearance(
     }
 }
 
-/// 首次使用的歡迎說明（按「知道了」後不再出現）。回傳卡片底端的 Y 座標。
+/// 首次使用的 Apple 風格 3 步驟視覺化引導卡片（按「開始使用」後不再出現，對應 B7）。回傳卡片底端的 Y 座標。
+#[allow(clippy::too_many_lines)]
 unsafe fn paint_welcome_card(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
     y: f32,
 ) -> Result<f32, RenderError> {
-    const LINES: [&str; 4] = [
-        "加入小工具：在下方按一下想要的尺寸預覽，就會出現在桌面上。",
-        "移動與調整：直接拖移卡片；在卡片上按右鍵可改大小或移除。",
-        "再次開啟這個視窗：按一下系統匣（螢幕右下角）的 DeskKit 圖示。",
-        "天氣（Open-Meteo）、股價等小工具會連網；按「知道了」後才開始連線。",
+    const STEPS: [(&str, &str, &str); 3] = [
+        ("1", "加入小工具", "點選下方任一尺寸預覽，立即放上桌面"),
+        ("2", "拖移調整", "直接拖曳卡片位置，自動避開桌面圖示"),
+        ("3", "右鍵設定", "隨時切換尺寸、自訂色調與字型風格"),
     ];
-    #[allow(clippy::cast_precision_loss)]
-    let card_h = 16.0 + 22.0 + 20.0 * LINES.len() as f32 + 14.0;
+    let pad = CARD_PAD;
+    let inner_w = (page.x1 - page.x0 - 2.0 * pad).max(240.0);
+    let step_gap = 10.0;
+    let step_w = ((inner_w - 2.0 * step_gap) / 3.0).max(110.0);
+    let step_h = 74.0;
+    let header_h = 46.0;
+    let footer_h = 30.0;
+    let card_h = header_h + step_h + 12.0 + footer_h;
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
         page.card(y, card_h)?;
         let btn = page.button_right(
-            page.x1 - CARD_PAD,
-            y + card_h - 14.0 - CONTROL_H,
+            page.x1 - pad,
+            y + 12.0,
             CONTROL_H,
-            "知道了",
+            "開始使用",
             ButtonKind::Primary,
             ui.hovered == Some(HitId::WelcomeDismiss),
         )?;
@@ -6251,60 +6854,195 @@ unsafe fn paint_welcome_card(
             id: HitId::WelcomeDismiss,
             rect: btn,
         });
-        let left = page.x0 + CARD_PAD;
+        let left = page.x0 + pad;
         draw_ui_text(
             page.ctx,
             page.dwrite(),
             "歡迎使用 DeskKit",
-            13.0,
+            14.0,
             600,
             D2D_RECT_F {
                 left,
-                top: y + 14.0,
-                right: page.x1 - CARD_PAD,
-                bottom: y + 34.0,
+                top: y + 10.0,
+                right: btn.left - 12.0,
+                bottom: y + 29.0,
             },
             page.colors.text_primary,
             0,
         )?;
-        for (i, line) in LINES.iter().enumerate() {
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            "三步驟開始打造你的 Windows 桌面儀表板",
+            11.5,
+            400,
+            D2D_RECT_F {
+                left,
+                top: y + 28.0,
+                right: btn.left - 12.0,
+                bottom: y + 44.0,
+            },
+            page.colors.text_secondary,
+            0,
+        )?;
+
+        // 3 欄流式步驟卡
+        let steps_top = y + header_h + 4.0;
+        for (i, (num, title, desc)) in STEPS.iter().enumerate() {
             #[allow(clippy::cast_precision_loss)]
-            let top = y + 38.0 + 20.0 * i as f32;
+            let sx = left + (step_w + step_gap) * (i as f32);
+            let sr = D2D_RECT_F {
+                left: sx,
+                top: steps_top,
+                right: sx + step_w,
+                bottom: steps_top + step_h,
+            };
+            let srr = D2D1_ROUNDED_RECT {
+                rect: sr,
+                radiusX: 10.0,
+                radiusY: 10.0,
+            };
+            let tile_bg = if page.colors.high_contrast {
+                page.colors.window_bg
+            } else {
+                page.colors.control_bg
+            };
+            page.ctx
+                .FillRoundedRectangle(&raw const srr, &solid(page.ctx, tile_bg)?);
+            if page.colors.high_contrast {
+                stroke_inset_rounded(page.ctx, sr, 10.0, page.colors.card_border, 1.0)?;
+            }
+            // 圓形強調色步驟編號徽章
+            let badge_r = 9.0;
+            let bx = sx + 10.0 + badge_r;
+            let by = steps_top + 10.0 + badge_r;
+            let badge = D2D1_ELLIPSE {
+                point: Vector2 { X: bx, Y: by },
+                radiusX: badge_r,
+                radiusY: badge_r,
+            };
+            page.ctx
+                .FillEllipse(&raw const badge, &solid(page.ctx, page.colors.accent)?);
             draw_ui_text(
                 page.ctx,
                 page.dwrite(),
-                line,
-                12.0,
-                400,
+                num,
+                11.0,
+                700,
                 D2D_RECT_F {
-                    left,
-                    top,
-                    right: btn.left - 12.0,
-                    bottom: top + 20.0,
+                    left: bx - badge_r,
+                    top: by - badge_r,
+                    right: bx + badge_r,
+                    bottom: by + badge_r,
                 },
-                page.colors.text_secondary,
+                page.colors.selected_text,
+                1,
+            )?;
+            draw_ui_text(
+                page.ctx,
+                page.dwrite(),
+                title,
+                12.0,
+                600,
+                D2D_RECT_F {
+                    left: bx + badge_r + 7.0,
+                    top: steps_top + 10.0,
+                    right: sr.right - 8.0,
+                    bottom: steps_top + 28.0,
+                },
+                page.colors.text_primary,
                 0,
             )?;
+            draw_ui_paragraph(
+                page.ctx,
+                page.dwrite(),
+                desc,
+                11.0,
+                D2D_RECT_F {
+                    left: sx + 10.0,
+                    top: steps_top + 33.0,
+                    right: sr.right - 10.0,
+                    bottom: sr.bottom - 6.0,
+                },
+                page.colors.text_secondary,
+            )?;
         }
+
+        // 底部隱私與系統匣提示
+        let foot_top = steps_top + step_h + 8.0;
+        page.divider(foot_top)?;
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            "連網小工具於「開始使用」後開始同步 · 隨時可從系統匣重開管理中心",
+            11.0,
+            400,
+            D2D_RECT_F {
+                left,
+                top: foot_top + 4.0,
+                right: page.x1 - pad,
+                bottom: y + card_h - 4.0,
+            },
+            page.colors.text_muted,
+            0,
+        )?;
     }
     Ok(y + card_h)
 }
 
-/// 沒有任何小工具顯示在桌面時的說明。回傳卡片底端的 Y 座標。
+/// 沒有任何小工具顯示在桌面時的空狀態引導卡片（對應 B7）。回傳卡片底端的 Y 座標。
 unsafe fn paint_empty_state_card(page: &PageCtx<'_>, y: f32) -> Result<f32, RenderError> {
+    let card_h = ROW_H_CAPTION + 10.0;
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        page.card(y, ROW_H_CAPTION + 6.0)?;
-        page.row_label(
-            y + 3.0,
-            ROW_H_CAPTION,
-            page.x1 - CARD_PAD,
+        page.card(y, card_h)?;
+        let badge_rect = D2D_RECT_F {
+            left: page.x0 + CARD_PAD,
+            top: y + (card_h - 32.0) * 0.5,
+            right: page.x0 + CARD_PAD + 32.0,
+            bottom: y + f32::midpoint(card_h, 32.0),
+        };
+        draw_squircle_badge(page.ctx, badge_rect, 8.0, page.colors.accent, page.colors)?;
+        draw_sidebar_glyph(
+            page.ctx,
+            MANAGER_TAB_GALLERY,
+            f32::midpoint(badge_rect.left, badge_rect.right),
+            f32::midpoint(badge_rect.top, badge_rect.bottom),
+            page.colors.badge_glyph(),
+        )?;
+        let text_left = badge_rect.right + 12.0;
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
             "桌面上還沒有小工具",
-            "在下方按一下任一個預覽，即可以該尺寸加入桌面。",
+            13.0,
+            600,
+            D2D_RECT_F {
+                left: text_left,
+                top: y + 12.0,
+                right: page.x1 - CARD_PAD,
+                bottom: y + 31.0,
+            },
+            page.colors.text_primary,
+            0,
+        )?;
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            "在下方小工具庫挑選喜歡的卡片與尺寸，按一下即可立即加入桌面。",
+            11.5,
+            400,
+            D2D_RECT_F {
+                left: text_left,
+                top: y + 32.0,
+                right: page.x1 - CARD_PAD,
+                bottom: y + 52.0,
+            },
             page.colors.text_secondary,
+            0,
         )?;
     }
-    Ok(y + ROW_H_CAPTION + 6.0)
+    Ok(y + card_h)
 }
 
 /// 外觀列：自動／深色／淺色／桌布著色。系統高對比開啟時停用並說明原因。回傳卡片底端的 Y 座標。
@@ -8626,7 +9364,12 @@ fn consent_tags(item: &deskkit_common::PermissionItem) -> Vec<(&'static str, boo
 }
 
 impl SheetGeom {
-    fn for_summary(summary: &ConsentSummary, rows: &[ConsentRowLayout]) -> Self {
+    fn for_summary(
+        summary: &ConsentSummary,
+        rows: &[ConsentRowLayout],
+        win_w: f32,
+        win_h: f32,
+    ) -> Self {
         let header_h = consent_header_height(summary);
         let list_full: f32 = rows.iter().map(|r| r.height).sum();
         let removed_h = if summary.removed_titles.is_empty() {
@@ -8634,13 +9377,13 @@ impl SheetGeom {
         } else {
             26.0
         };
-        let max_sheet_h = MANAGER_HEIGHT_DIP - 2.0 * SHEET_MARGIN_Y;
+        let max_sheet_h = win_h - 2.0 * SHEET_MARGIN_Y;
         let list_view = list_full
             .min(max_sheet_h - header_h - removed_h - SHEET_FOOTER_H - 8.0)
             .max(0.0);
         let sheet_h = header_h + list_view + removed_h + SHEET_FOOTER_H + 8.0;
-        let left = (MANAGER_WIDTH_DIP - SHEET_W) * 0.5;
-        let top = ((MANAGER_HEIGHT_DIP - sheet_h) * 0.5).max(SHEET_MARGIN_Y);
+        let left = (win_w - SHEET_W) * 0.5;
+        let top = ((win_h - sheet_h) * 0.5).max(SHEET_MARGIN_Y);
         Self {
             left,
             right: left + SHEET_W,
@@ -8668,13 +9411,31 @@ unsafe fn paint_consent_sheet(
         return Ok(());
     };
     let rows = consent_row_layouts(dwrite, &view.summary);
-    let geom = SheetGeom::for_summary(&view.summary, &rows);
+    let geom = SheetGeom::for_summary(
+        &view.summary,
+        &rows,
+        ui.window_width_dip,
+        ui.window_height_dip,
+    );
     ui.consent_scroll_max = (geom.list_full - geom.list_view).max(0.0);
     ui.consent_scroll = ui.consent_scroll.clamp(0.0, ui.consent_scroll_max);
     let light = matches!(ui.theme, ThemeMode::Light);
+    let corner_r = if ui.window_maximized {
+        0.0
+    } else {
+        MANAGER_RADIUS_DIP
+    };
     // SAFETY: 呼叫端保證位於有效的 `BeginDraw`/`EndDraw` 區間。
     unsafe {
-        paint_sheet_backdrop(ctx, &geom, light, colors)?;
+        paint_sheet_backdrop(
+            ctx,
+            &geom,
+            ui.window_width_dip,
+            ui.window_height_dip,
+            corner_r,
+            light,
+            colors,
+        )?;
         let y = paint_consent_header(ctx, dwrite, colors, &geom, &view)?;
         let list = ConsentList {
             summary: &view.summary,
@@ -8749,13 +9510,16 @@ fn smooth_shadow_layers(extent: f32, max_alpha: f32, steps: u16) -> Vec<(f32, f3
 unsafe fn paint_sheet_backdrop(
     ctx: &ID2D1DeviceContext,
     geom: &SheetGeom,
+    win_w: f32,
+    win_h: f32,
+    corner_r: f32,
     light: bool,
     colors: &ManagerColors,
 ) -> Result<(), RenderError> {
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
         if !colors.high_contrast {
-            paint_sheet_scrim_and_shadow(ctx, geom, light)?;
+            paint_sheet_scrim_and_shadow(ctx, geom, win_w, win_h, corner_r, light)?;
         }
         let sheet_rr = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
@@ -8854,6 +9618,9 @@ unsafe fn draw_gaussian_shadow(
 unsafe fn paint_sheet_scrim_and_shadow(
     ctx: &ID2D1DeviceContext,
     geom: &SheetGeom,
+    win_w: f32,
+    win_h: f32,
+    corner_r: f32,
     light: bool,
 ) -> Result<(), RenderError> {
     // SAFETY: 呼叫端保證位於有效繪製階段。
@@ -8866,11 +9633,11 @@ unsafe fn paint_sheet_scrim_and_shadow(
             rect: D2D_RECT_F {
                 left: 0.0,
                 top: 0.0,
-                right: MANAGER_WIDTH_DIP,
-                bottom: MANAGER_HEIGHT_DIP,
+                right: win_w,
+                bottom: win_h,
             },
-            radiusX: MANAGER_RADIUS_DIP,
-            radiusY: MANAGER_RADIUS_DIP,
+            radiusX: corner_r,
+            radiusY: corner_r,
         };
         ctx.FillRoundedRectangle(&raw const scrim_rr, &scrim);
         let max_alpha = if light {
@@ -9300,8 +10067,8 @@ fn consent_footer_buttons(
 }
 
 /// 側邊欄小工具清單（含分組小標）可捲動的最大距離。
-fn compute_max_sidebar_scroll(layout: &SidebarLayout) -> f32 {
-    gallery::max_sidebar_scroll(layout.height, SIDEBAR_LIST_VIEW_H)
+fn compute_max_sidebar_scroll(ui: &ManagerUiState) -> f32 {
+    gallery::max_sidebar_scroll(ui.sidebar.height, ui.sidebar_list_view_h())
 }
 
 /// 可捲動清單上下緣「還有更多」的提示：一般外觀為漸層淡出到底色，高對比為實線（不靠半透明）。
@@ -9375,7 +10142,7 @@ unsafe fn draw_scroll_hints(
 }
 
 fn compute_max_content_scroll(ui: &ManagerUiState) -> f32 {
-    (ui.content_extent - MANAGER_HEIGHT_DIP).max(0.0)
+    (ui.content_extent - ui.window_height_dip).max(0.0)
 }
 
 /// 繪製覆蓋式捲軸：只在捲動進行中出現，停下後隨捲動慣性一起淡出。
@@ -9692,16 +10459,95 @@ mod tests {
             right: 2000 + 1291,
             bottom: 150 + 900,
         };
-        let layout = dpi_change_layout(144, Some(suggested), current);
+        let layout = dpi_change_layout(
+            144,
+            Some(suggested),
+            current,
+            MANAGER_WIDTH_DIP,
+            MANAGER_HEIGHT_DIP,
+        );
         assert!((layout.scale - 1.5).abs() < f32::EPSILON);
         assert_eq!((layout.x, layout.y), (2000, 150));
         #[allow(clippy::cast_possible_truncation)]
         let expected_w = (MANAGER_WIDTH_DIP * 1.5).round() as i32;
         assert_eq!(layout.width, expected_w);
         // 沒有建議矩形：留在原位；異常的 DPI 視為 100%
-        let fallback = dpi_change_layout(0, None, current);
+        let fallback = dpi_change_layout(0, None, current, MANAGER_WIDTH_DIP, MANAGER_HEIGHT_DIP);
         assert!((fallback.scale - 1.0).abs() < f32::EPSILON);
         assert_eq!((fallback.x, fallback.y), (100, 80));
+        // B1：非預設縮放尺寸（如 1120×720）跨螢幕移動時維持使用者縮放後的 DIP 尺寸
+        let wide = dpi_change_layout(144, Some(suggested), current, 1120.0, 720.0);
+        assert_eq!(wide.width, 1680);
+        assert_eq!(wide.height, 1080);
+    }
+
+    #[test]
+    fn nchittest_classifies_resize_edges_caption_and_client_cleanly() {
+        let (w, h) = (1000.0, 680.0);
+        // 四角與四邊縮放感應區
+        assert_eq!(
+            classify_window_nchittest(2.0, 2.0, w, h, false, false, false),
+            HTTOPLEFT
+        );
+        assert_eq!(
+            classify_window_nchittest(998.0, 2.0, w, h, false, false, false),
+            HTTOPRIGHT
+        );
+        assert_eq!(
+            classify_window_nchittest(2.0, 678.0, w, h, false, false, false),
+            HTBOTTOMLEFT
+        );
+        assert_eq!(
+            classify_window_nchittest(998.0, 678.0, w, h, false, false, false),
+            HTBOTTOMRIGHT
+        );
+        assert_eq!(
+            classify_window_nchittest(2.0, 300.0, w, h, false, false, false),
+            HTLEFT
+        );
+        assert_eq!(
+            classify_window_nchittest(998.0, 300.0, w, h, false, false, false),
+            HTRIGHT
+        );
+        assert_eq!(
+            classify_window_nchittest(400.0, 2.0, w, h, false, false, false),
+            HTTOP
+        );
+        assert_eq!(
+            classify_window_nchittest(400.0, 678.0, w, h, false, false, false),
+            HTBOTTOM
+        );
+        // 標題列空白區回 HTCAPTION（支援 Aero Snap）；有互動按鈕（交通燈等）或同意面板開啟時回 HTCLIENT
+        assert_eq!(
+            classify_window_nchittest(400.0, 20.0, w, h, false, false, false),
+            HTCAPTION
+        );
+        assert_eq!(
+            classify_window_nchittest(20.0, 20.0, w, h, false, true, false),
+            HTCLIENT
+        );
+        assert_eq!(
+            classify_window_nchittest(400.0, 20.0, w, h, false, false, true),
+            HTCLIENT
+        );
+        // 最大化時停用縮放邊界（邊緣回 HTCAPTION 或 HTCLIENT）
+        assert_eq!(
+            classify_window_nchittest(2.0, 300.0, w, h, true, false, false),
+            HTCLIENT
+        );
+        // 視窗大小夾緊檢查
+        assert_eq!(
+            clamp_manager_window_dip(None),
+            (MANAGER_WIDTH_DIP, MANAGER_HEIGHT_DIP)
+        );
+        assert_eq!(
+            clamp_manager_window_dip(Some((200.0, 100.0))),
+            (MANAGER_MIN_WIDTH_DIP, MANAGER_MIN_HEIGHT_DIP)
+        );
+        assert_eq!(
+            clamp_manager_window_dip(Some((1120.0, 720.0))),
+            (1120.0, 720.0)
+        );
     }
 
     #[test]
@@ -9786,6 +10632,7 @@ default = "true"
             widget_font: String::new(),
             imported_fonts: Vec::new(),
             fonts_dir: None,
+            window_size_dip: None,
         };
         let out = std::env::temp_dir().join("deskkit_dynamic_manager_test.png");
         // 小工具庫、外觀（含「登入時自動啟動」開關）、套件與診斷（含匯出診斷包）、小工具設定頁
@@ -9880,6 +10727,7 @@ default = "true"
             widget_font: String::new(),
             imported_fonts: Vec::new(),
             fonts_dir: None,
+            window_size_dip: None,
         };
         assert_eq!(initial_tab_for(&input), MANAGER_FIRST_WIDGET_TAB + 1);
         let mut missing = input.clone();
@@ -10010,6 +10858,7 @@ default = "true"
                 widget_font: String::new(),
                 imported_fonts: Vec::new(),
                 fonts_dir: None,
+                window_size_dip: None,
             },
             false,
             MANAGER_TAB_APPEARANCE,

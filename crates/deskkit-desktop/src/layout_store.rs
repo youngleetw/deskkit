@@ -163,6 +163,9 @@ pub struct PersistedLayout {
     /// 單一小工具字族覆寫（依 `widget.id` 索引；未列出則跟隨 [`Self::widget_font`]）
     #[serde(default)]
     pub widget_fonts: HashMap<String, String>,
+    /// 管理中心上次儲存的視窗大小（DIP `[寬, 高]`，對應 `FP-21`／B1；`None` 代表使用預設尺寸）
+    #[serde(default)]
+    pub manager_window_dip: Option<[u32; 2]>,
 }
 
 impl Default for PersistedLayout {
@@ -188,6 +191,7 @@ impl Default for PersistedLayout {
             widget_categories: HashMap::new(),
             widget_font: String::new(),
             widget_fonts: HashMap::new(),
+            manager_window_dip: None,
         }
     }
 }

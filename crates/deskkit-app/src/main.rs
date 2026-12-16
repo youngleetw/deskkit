@@ -785,6 +785,57 @@ fn task_done_message(done: &HostTaskDone) -> (String, bool) {
             (format!("診斷包已匯出到 {}", path.display()), false)
         }
         HostTaskDone::ExportDiagnostics(Err(err)) => (format!("匯出診斷包失敗：{err}"), false),
+        HostTaskDone::DownloadFont(Ok(entry)) => (
+            format!(
+                "已下載並校驗「{}」（SHA-256 通過），可直接選用",
+                entry.family_name
+            ),
+            true,
+        ),
+        HostTaskDone::DownloadFont(Err(err)) => (format!("下載字型失敗：{err}"), false),
+    }
+}
+
+/// 驗證背景下載完成的開源字型檔是否可由 DirectWrite 載入，失敗時立即移除磁碟檔案並回傳錯誤；
+/// 成功時同步重載縮圖與桌面小工具字型集合（管理中心開啟中與關閉後共用，對應 P1-4）。
+#[allow(clippy::too_many_arguments)]
+fn finalize_downloaded_font(
+    done: HostTaskDone,
+    gpu: &SharedGpuDevice,
+    fonts_root: &Path,
+    persisted: &PersistedLayout,
+    paint_resources: &mut PaintResourceCache,
+    desktop_fonts_loaded: &mut Option<Vec<PathBuf>>,
+    widgets: &mut [ActiveWidget],
+    thumb_host: Option<&mut thumbnails::ThumbnailHost>,
+) -> HostTaskDone {
+    match done {
+        HostTaskDone::DownloadFont(Ok(entry)) => {
+            if font_file_loads_in_directwrite(
+                gpu,
+                &fonts_root.join(&entry.file_name),
+                &entry.family_name,
+            ) {
+                if let Some(th) = thumb_host {
+                    th.reload_custom_fonts(&imported_font_paths(fonts_root));
+                }
+                *desktop_fonts_loaded = None;
+                sync_desktop_fonts(
+                    fonts_root,
+                    persisted,
+                    paint_resources,
+                    desktop_fonts_loaded,
+                    widgets,
+                );
+                HostTaskDone::DownloadFont(Ok(entry))
+            } else {
+                let _ = deskkit_common::remove_imported_font(fonts_root, &entry.file_name);
+                HostTaskDone::DownloadFont(Err(
+                    "Windows DirectWrite 無法讀取下載的字型檔，已自動移除".to_string(),
+                ))
+            }
+        }
+        other => other,
     }
 }
 
@@ -806,6 +857,16 @@ fn finish_host_task(done: &HostTaskDone, apply_install: impl FnOnce(&str)) -> Ma
         HostTaskDone::ExportDiagnostics(Err(err)) => {
             tracing::warn!(error = %err, "匯出診斷包失敗");
         }
+        HostTaskDone::DownloadFont(Ok(entry)) => {
+            tracing::info!(
+                family = %entry.family_name,
+                file = %entry.file_name,
+                "已於應用程式內下載、驗證 SHA-256 並匯入開源字型"
+            );
+        }
+        HostTaskDone::DownloadFont(Err(err)) => {
+            tracing::warn!(error = %err, "應用程式內下載字型失敗");
+        }
     }
     ManagerTaskStatus::Finished {
         message,
@@ -819,6 +880,8 @@ enum HostTask {
     Install(BackgroundTask<InstallOutcome>),
     /// 匯出診斷包（成功時為輸出資料夾）
     ExportDiagnostics(BackgroundTask<Result<PathBuf, String>>),
+    /// 下載精選開源字型並校驗 SHA-256（對應 C8）
+    DownloadFont(BackgroundTask<Result<deskkit_common::ImportedFontEntry, String>>),
 }
 
 impl HostTask {
@@ -826,6 +889,7 @@ impl HostTask {
         match self {
             Self::Install(task) => &task.label,
             Self::ExportDiagnostics(task) => &task.label,
+            Self::DownloadFont(task) => &task.label,
         }
     }
 }
@@ -834,6 +898,7 @@ impl HostTask {
 enum HostTaskDone {
     Install(InstallOutcome),
     ExportDiagnostics(Result<PathBuf, String>),
+    DownloadFont(Result<deskkit_common::ImportedFontEntry, String>),
 }
 
 /// 非阻塞查詢背景工作；完成（或工作執行緒異常結束）時取出結果並清空 `slot`。
@@ -848,6 +913,11 @@ fn poll_host_task(slot: &mut Option<HostTask>) -> Option<HostTaskDone> {
             TaskPoll::Pending => return None,
             TaskPoll::Done(result) => HostTaskDone::ExportDiagnostics(result),
             TaskPoll::Lost => HostTaskDone::ExportDiagnostics(Err("匯出工作意外中止".to_string())),
+        },
+        HostTask::DownloadFont(task) => match task.poll() {
+            TaskPoll::Pending => return None,
+            TaskPoll::Done(result) => HostTaskDone::DownloadFont(result),
+            TaskPoll::Lost => HostTaskDone::DownloadFont(Err("字型下載工作意外中止".to_string())),
         },
     };
     *slot = None;
@@ -1942,6 +2012,16 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             if let Some(ref mut preview) = drop_preview {
                 preview.hide();
             }
+            let done = finalize_downloaded_font(
+                done,
+                &gpu,
+                &fonts_root,
+                &persisted,
+                &mut paint_resources,
+                &mut desktop_fonts_loaded,
+                &mut widgets,
+                None,
+            );
             let ctx = SpawnContext {
                 gpu: &gpu,
                 wasm_host: &wasm_host,
@@ -2351,6 +2431,16 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     if let Some(ref mut preview) = drop_preview {
                                         preview.hide();
                                     }
+                                    let done = finalize_downloaded_font(
+                                        done,
+                                        &gpu,
+                                        &fonts_root,
+                                        &persisted,
+                                        &mut paint_resources,
+                                        &mut desktop_fonts_loaded,
+                                        &mut widgets,
+                                        thumb_host.as_mut(),
+                                    );
                                     *status = finish_host_task(&done, |widget_id| {
                                         apply_installed_package(
                                             ctx,
@@ -2540,6 +2630,62 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     let _ = open_safe_external_uri(url);
                                     false
                                 }
+                                ManagerHostEvent::DownloadRecommendedFont { index, started } => {
+                                    if host_task.is_some() {
+                                        *started =
+                                            Err("目前已有背景工作進行中，請稍候完成後再試"
+                                                .to_string());
+                                        return false;
+                                    }
+                                    let Some(rec) =
+                                        deskkit_common::RECOMMENDED_OPEN_SOURCE_FONTS.get(index)
+                                    else {
+                                        *started = Err("找不到指定的開源字型項目".to_string());
+                                        return false;
+                                    };
+                                    let Some(dl) = rec.direct_download else {
+                                        let _ = open_safe_external_uri(rec.download_url);
+                                        *started = Err(format!(
+                                            "已在瀏覽器開啟「{}」官方下載頁",
+                                            rec.display_name
+                                        ));
+                                        return false;
+                                    };
+                                    let fonts_dir_bg = fonts_root.clone();
+                                    let label = format!("正在下載並校驗「{}」…", rec.display_name);
+                                    let max_bytes =
+                                        usize::try_from(deskkit_common::MAX_FONT_FILE_BYTES)
+                                            .unwrap_or(32 * 1024 * 1024);
+                                    match BackgroundTask::spawn(
+                                        "deskkit-font-dl",
+                                        label,
+                                        move || {
+                                            let bytes =
+                                                deskkit_connect::http::download_https_bytes(
+                                                    dl.url, max_bytes,
+                                                )?;
+                                            deskkit_common::verify_and_import_font_bytes(
+                                                &fonts_dir_bg,
+                                                dl.file_name,
+                                                &bytes,
+                                                Some(dl.sha256),
+                                            )
+                                            .map_err(|e| e.to_string())
+                                        },
+                                    ) {
+                                        Ok(task) => {
+                                            host_task = Some(HostTask::DownloadFont(task));
+                                            *started = Ok(());
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(error = %err, "無法啟動背景字型下載工作");
+                                            *started =
+                                                Err("系統資源不足，無法啟動字型下載。請稍後再試。"
+                                                    .to_string());
+                                        }
+                                    }
+                                    false
+                                }
                                 ManagerHostEvent::TonePreview {
                                     global,
                                     widget_override,
@@ -2647,6 +2793,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     persisted.widget_tone = res.widget_tone.sanitized();
                                     persisted.widget_font =
                                         deskkit_common::sanitize_font_family(&res.widget_font);
+                                    if let Some((w, h)) = res.window_size_dip {
+                                        persisted.manager_window_dip = Some([w, h]);
+                                    }
                                     persisted
                                         .custom_categories
                                         .clone_from(&res.custom_categories);
@@ -2902,8 +3051,18 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             pick_export_folder: &mut export_folder_cb,
                             on_event: &mut event_cb,
                         };
-                        let _ =
-                            show_manager_center(&gpu, wallpaper.as_ref(), &center_input, callbacks);
+                        if let Some(final_res) =
+                            show_manager_center(&gpu, wallpaper.as_ref(), &center_input, callbacks)
+                        {
+                            if let Some((w, h)) = final_res.window_size_dip {
+                                if persisted.manager_window_dip != Some([w, h]) {
+                                    persisted.manager_window_dip = Some([w, h]);
+                                    if let Err(err) = save_layout_atomic(&layout_path, &persisted) {
+                                        tracing::warn!(%err, "儲存管理中心視窗大小失敗");
+                                    }
+                                }
+                            }
+                        }
                         // 管理中心關閉後清理所有已放棄復原的暫存移除字型檔（B5）
                         deskkit_common::purge_staged_removed_fonts(&fonts_root);
                         // 使用者已看過歡迎說明（關閉管理中心）：保留的連網同步照常送出
@@ -3867,6 +4026,12 @@ fn build_manager_input(
         widget_font: persisted.widget_font.clone(),
         imported_fonts,
         fonts_dir: Some(fonts_dir),
+        window_size_dip: persisted.manager_window_dip.map(|[w, h]| {
+            (
+                f32::from(u16::try_from(w).unwrap_or(u16::MAX)),
+                f32::from(u16::try_from(h).unwrap_or(u16::MAX)),
+            )
+        }),
     }
 }
 
@@ -4899,6 +5064,7 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
         widget_font: String::new(),
         imported_fonts: Vec::new(),
         fonts_dir: None,
+        window_size_dip: None,
     }
 }
 
@@ -5165,6 +5331,28 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
             &scrolled,
             MANAGER_TAB_GALLERY,
             "manager_gallery_scrolled",
+        );
+        // Wave 5 B1：放大縮放後的寬版管理中心（1120×720 DIP 流式排版 + 紅黃綠三顆可用交通燈）
+        let wide_overlay = ManagerPreviewOverlay {
+            window_size_dip: Some((1120.0, 720.0)),
+            ..ManagerPreviewOverlay::default()
+        };
+        push(
+            base,
+            &wide_overlay,
+            MANAGER_TAB_GALLERY,
+            "manager_gallery_wide",
+        );
+        // Wave 5 B2：小工具庫縮圖懸停放大預覽彈層（Quick Look 0.90x 清晰大圖）
+        let hover_overlay = ManagerPreviewOverlay {
+            hover_gallery_preview: Some(("com.deskkit.ai-usage".to_string(), WidgetSize::Small2x2)),
+            ..ManagerPreviewOverlay::default()
+        };
+        push(
+            base,
+            &hover_overlay,
+            MANAGER_TAB_GALLERY,
+            "manager_gallery_hover_preview",
         );
         push(
             base,

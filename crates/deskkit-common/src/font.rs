@@ -29,7 +29,20 @@ pub const MAX_FONT_FAMILY_CHARS: usize = 80;
 /// 最多可於使用者目錄保留的自訂匯入字型檔案數。
 pub const MAX_IMPORTED_FONTS: usize = 32;
 
-/// 精選開源字型官方導引項目（使用者可於瀏覽器下載 `.ttf`/`.otf` 後免安裝直接匯入 DeskKit）。
+/// 支援應用程式內一鍵下載的固定版本精選字型描述（下載後強制比對固定 SHA-256 才寫入字型庫，對應 C8）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectFontDownload {
+    /// 固定版本官方安全 `https://` 直連字型檔網址
+    pub url: &'static str,
+    /// 對應純字型檔名（決定副檔名並驗證安全性）
+    pub file_name: &'static str,
+    /// 預期內容 SHA-256（64 位小寫十六進位，不符即中止匯入）
+    pub sha256: &'static str,
+    /// 介面顯示用的檔案大小提示
+    pub size_hint: &'static str,
+}
+
+/// 精選開源字型官方導引項目（支援釘選 SHA-256 一鍵下載或開啟瀏覽器下載頁）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenSourceFontRecommendation {
     /// 對應字族名稱
@@ -40,6 +53,8 @@ pub struct OpenSourceFontRecommendation {
     pub subtitle: &'static str,
     /// 官方安全 `https://` 下載頁
     pub download_url: &'static str,
+    /// 選配：已釘選官方版本與 SHA-256 之應用程式內一鍵下載來源
+    pub direct_download: Option<DirectFontDownload>,
 }
 
 /// 精選開源字型清單（高質感繁中／拉丁／等寬字體，一律採官方安全 HTTPS 來源）。
@@ -49,30 +64,40 @@ pub const RECOMMENDED_OPEN_SOURCE_FONTS: &[OpenSourceFontRecommendation] = &[
         display_name: "Noto Sans TC",
         subtitle: "思源黑體繁中 · 完整字重",
         download_url: "https://fonts.google.com/noto/specimen/Noto+Sans+TC",
+        direct_download: None,
     },
     OpenSourceFontRecommendation {
         family: "Inter",
         display_name: "Inter",
         subtitle: "Apple SF 風格幾何無襯線",
         download_url: "https://rsms.me/inter/",
+        direct_download: None,
     },
     OpenSourceFontRecommendation {
         family: "LXGW WenKai TC",
         display_name: "霞鶩文楷 TC",
         subtitle: "溫潤手寫楷體 · 繁中完整",
         download_url: "https://github.com/lxgw/LxgwWenkaiTC/releases",
+        direct_download: None,
     },
     OpenSourceFontRecommendation {
         family: "JetBrains Mono",
         display_name: "JetBrains Mono",
         subtitle: "俐落等寬數字 · 監測與時鐘",
         download_url: "https://www.jetbrains.com/lp/mono/",
+        direct_download: Some(DirectFontDownload {
+            url: "https://raw.githubusercontent.com/JetBrains/JetBrainsMono/v2.304/fonts/ttf/JetBrainsMono-Regular.ttf",
+            file_name: "JetBrainsMono-Regular.ttf",
+            sha256: "a0bf60ef0f83c5ed4d7a75d45838548b1f6873372dfac88f71804491898d138f",
+            size_hint: "~268 KB",
+        }),
     },
     OpenSourceFontRecommendation {
         family: "Geist",
         display_name: "Geist",
         subtitle: "極簡現代介面無襯線",
         download_url: "https://vercel.com/font",
+        direct_download: None,
     },
 ];
 
@@ -123,6 +148,9 @@ pub enum FontError {
     /// 檔名無效（含路徑分隔符或 `..`）
     #[error("字型檔名不合法")]
     InvalidFileName,
+    /// 下載字型檔的 SHA-256 摘要與預期不符（已拒絕寫入磁碟）
+    #[error("字型檔 SHA-256 校驗不符，已中止匯入")]
+    DigestMismatch,
     /// 檔案讀寫失敗
     #[error("讀取或寫入字型檔失敗：{0}")]
     Io(#[from] io::Error),
@@ -492,8 +520,45 @@ pub fn import_font_file(
         .ok_or(FontError::UnsupportedExtension)?;
 
     let bytes = read_bounded_font_bytes(src_path)?;
-    let family_name = parse_font_family_name(&bytes)?;
-    let sha = sha256_hex(&bytes);
+    let file_name = format!("import.{ext}");
+    verify_and_import_font_bytes(fonts_root, &file_name, &bytes, None)
+}
+
+/// 驗證記憶體中字型位元組（大小上限、選配 SHA-256 校驗、OpenType 結構與字族解析）並原子寫入使用者字型庫（對應 C8）。
+///
+/// 若 `expected_sha256` 為 `Some`，必須完全吻合（忽略大小寫）才允許寫入磁碟；不符時回傳 [`FontError::DigestMismatch`]。
+///
+/// # Errors
+/// 檔名或副檔名不合法、大小超過 32 MiB、SHA-256 不符、字型格式損毀、超過數量上限或磁碟寫入失敗時回傳 [`FontError`]。
+pub fn verify_and_import_font_bytes(
+    fonts_root: &Path,
+    file_name: &str,
+    bytes: &[u8],
+    expected_sha256: Option<&str>,
+) -> Result<ImportedFontEntry, FontError> {
+    if file_name.is_empty()
+        || file_name.len() > 128
+        || file_name.contains(['/', '\\', ':', '\0'])
+        || file_name.contains("..")
+    {
+        return Err(FontError::InvalidFileName);
+    }
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| is_supported_font_ext(e))
+        .map(str::to_ascii_lowercase)
+        .ok_or(FontError::UnsupportedExtension)?;
+    if bytes.len() as u64 > MAX_FONT_FILE_BYTES {
+        return Err(FontError::FileTooLarge);
+    }
+    let sha = sha256_hex(bytes);
+    if let Some(expected) = expected_sha256 {
+        if expected.len() != 64 || !sha.eq_ignore_ascii_case(expected) {
+            return Err(FontError::DigestMismatch);
+        }
+    }
+    let family_name = parse_font_family_name(bytes)?;
 
     let existing = list_imported_fonts(fonts_root);
     if let Some(found) = existing.iter().find(|e| e.sha256 == sha) {
@@ -506,12 +571,12 @@ pub fn import_font_file(
     fs::create_dir_all(fonts_root)?;
     let slug = slugify_family_for_file(&family_name);
     let short_hash = &sha[..8];
-    let file_name = format!("{slug}-{short_hash}.{ext}");
-    let dest = fonts_root.join(&file_name);
-    write_atomic(&dest, &bytes, false)?;
+    let dest_name = format!("{slug}-{short_hash}.{ext}");
+    let dest = fonts_root.join(&dest_name);
+    write_atomic(&dest, bytes, false)?;
 
     Ok(ImportedFontEntry {
-        file_name,
+        file_name: dest_name,
         family_name,
         sha256: sha,
         size_bytes: bytes.len() as u64,
@@ -810,6 +875,52 @@ mod tests {
                 "recommended font URL must be safe https: {}",
                 rec.download_url
             );
+            if let Some(dl) = rec.direct_download {
+                assert!(
+                    crate::host_actions::is_safe_external_uri(dl.url),
+                    "direct font download URL must be safe https: {}",
+                    dl.url
+                );
+                assert!(is_safe_font_file_name(dl.file_name));
+                assert_eq!(dl.sha256.len(), 64);
+                assert!(dl.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
         }
+    }
+
+    #[test]
+    fn verify_and_import_font_bytes_enforces_sha256_before_disk_write() {
+        let root = std::env::temp_dir().join(format!("deskkit_font_c8_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let fonts_root = fonts_dir(&root);
+
+        let bytes = build_synthetic_ttf(None, "JetBrains Mono", 0);
+        let good_sha = sha256_hex(&bytes);
+        let bad_sha = "0".repeat(64);
+
+        // SHA-256 不符：直接拒絕且絕不寫入任何檔案
+        let err = verify_and_import_font_bytes(
+            &fonts_root,
+            "JetBrainsMono-Regular.ttf",
+            &bytes,
+            Some(&bad_sha),
+        )
+        .expect_err("digest mismatch must fail");
+        assert!(matches!(err, FontError::DigestMismatch));
+        assert_eq!(list_imported_fonts(&fonts_root), Vec::new());
+
+        // SHA-256 吻合：原子匯入成功且可列舉
+        let entry = verify_and_import_font_bytes(
+            &fonts_root,
+            "JetBrainsMono-Regular.ttf",
+            &bytes,
+            Some(&good_sha),
+        )
+        .expect("matching digest must succeed");
+        assert_eq!(entry.family_name, "JetBrains Mono");
+        assert_eq!(entry.sha256, good_sha);
+        assert_eq!(list_imported_fonts(&fonts_root).len(), 1);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

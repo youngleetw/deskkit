@@ -25,12 +25,23 @@ use super::search_field::{
 };
 use super::{
     HitId, MANAGER_FIRST_WIDGET_TAB, MANAGER_TAB_GALLERY, ManagerColors, ManagerHostEvent,
-    ManagerThumbnail, ManagerThumbnailRequest, ManagerThumbnailStats, SIDEBAR_LIST_VIEW_H,
-    SpringVal, WindowRuntime, compute_max_sidebar_scroll,
+    ManagerThumbnail, ManagerThumbnailRequest, ManagerThumbnailStats, SpringVal, WindowRuntime,
+    compute_max_sidebar_scroll,
 };
 
 /// 每批產生縮圖的時間上限（約一個畫格）：超過就先讓訊息迴圈處理輸入與重繪。
 pub const THUMB_BATCH_BUDGET: Duration = Duration::from_millis(24);
+
+/// 縮圖渲染像素密度：`2×2` 小卡（160×160 DIP）採 `0.90x` 密度，讓小工具庫與 Quick Look 放大預覽皆銳利清晰（對應 P2-2）。
+#[must_use]
+fn thumb_pixels_per_dip(size: deskkit_common::WidgetSize, dpi_scale: f32) -> f32 {
+    let base = if size == deskkit_common::WidgetSize::Small2x2 {
+        0.90
+    } else {
+        THUMB_SCALE
+    };
+    base * dpi_scale.max(0.5)
+}
 
 /// 宿主回傳的結果 → 快取狀態（像素留在 CPU 端，第一次繪製時上傳 GPU 後釋放）。
 pub fn thumb_state_from(result: Result<ManagerThumbnail, String>) -> ThumbState {
@@ -74,7 +85,7 @@ pub fn manager_thumbnail_requests(
                     high_contrast: palette,
                     tone: entry.tone_override.unwrap_or(ui.widget_tone),
                     font_family: eff_font.clone(),
-                    pixels_per_dip: THUMB_SCALE * ui.dpi_scale,
+                    pixels_per_dip: thumb_pixels_per_dip(size, ui.dpi_scale),
                     outset_dip: THUMB_OUTSET_DIP,
                     config_values: entry.config_values.clone(),
                     result: None,
@@ -228,14 +239,15 @@ impl WindowRuntime<'_, '_> {
         };
         let bottom = top + super::SIDEBAR_ROW_H;
         let scroll = self.ui.sidebar_scroll.target;
+        let view_h = self.ui.sidebar_list_view_h();
         let next = if top < scroll {
             top
-        } else if bottom > scroll + SIDEBAR_LIST_VIEW_H {
-            bottom - SIDEBAR_LIST_VIEW_H
+        } else if bottom > scroll + view_h {
+            bottom - view_h
         } else {
             return;
         };
-        let max = compute_max_sidebar_scroll(&self.ui.sidebar);
+        let max = compute_max_sidebar_scroll(&self.ui);
         self.ui.sidebar_scroll.set(next.clamp(0.0, max));
         self.ui.animating = true;
     }
@@ -480,7 +492,7 @@ impl WindowRuntime<'_, '_> {
                 .font_override
                 .clone()
                 .or_else(|| (!self.ui.widget_font.is_empty()).then(|| self.ui.widget_font.clone())),
-            pixels_per_dip: THUMB_SCALE * self.ui.dpi_scale.max(0.5),
+            pixels_per_dip: thumb_pixels_per_dip(want.size, self.ui.dpi_scale),
             outset_dip: THUMB_OUTSET_DIP,
             config_values: entry.config_values.clone(),
             result: None,

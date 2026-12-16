@@ -176,13 +176,20 @@ fn build_recommended_font_links(ui: &ManagerUiState) -> Vec<CategoryPillSpec> {
                 .iter()
                 .any(|e| e.family_name.eq_ignore_ascii_case(rec.family))
         })
-        .map(|(idx, rec)| CategoryPillSpec {
-            label: format!("{} ↗", rec.display_name),
-            dot_hue: None,
-            selected: false,
-            is_action: false,
-            is_danger: false,
-            hit: HitId::OpenRecommendedFont(idx),
+        .map(|(idx, rec)| {
+            let label = if rec.direct_download.is_some() {
+                format!("{} ↓", rec.display_name)
+            } else {
+                format!("{} ↗", rec.display_name)
+            };
+            CategoryPillSpec {
+                label,
+                dot_hue: None,
+                selected: false,
+                is_action: false,
+                is_danger: false,
+                hit: HitId::OpenRecommendedFont(idx),
+            }
         })
         .collect()
 }
@@ -801,9 +808,9 @@ pub unsafe fn paint_global_font_group(
                 toggle_rect.left - 12.0,
                 "取得更多字型…",
                 if links_expanded {
-                    "下載後再按「匯入字型…」加入"
+                    "帶「↓」可應用程式內一鍵下載（SHA-256 校驗自動匯入）；其餘開啟官網下載頁"
                 } else {
-                    "檢視精選開源字型官方下載頁"
+                    "一鍵下載或檢視精選開源字型官方來源"
                 },
                 page.colors.text_secondary,
             )?;

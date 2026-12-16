@@ -71,12 +71,12 @@ pub use category::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use font::{
-    BUILTIN_ALTERNATE_FONTS, FontError, FontNames, ImportedFontEntry, MAX_FONT_FAMILY_CHARS,
-    MAX_FONT_FILE_BYTES, MAX_IMPORTED_FONTS, OpenSourceFontRecommendation,
+    BUILTIN_ALTERNATE_FONTS, DirectFontDownload, FontError, FontNames, ImportedFontEntry,
+    MAX_FONT_FAMILY_CHARS, MAX_FONT_FILE_BYTES, MAX_IMPORTED_FONTS, OpenSourceFontRecommendation,
     RECOMMENDED_OPEN_SOURCE_FONTS, font_display_name, fonts_dir, import_font_file,
     is_safe_font_file_name, list_imported_fonts, parse_font_family_name, parse_font_names,
     purge_staged_removed_fonts, remove_imported_font, restore_removed_font, sanitize_font_family,
-    stage_remove_imported_font,
+    stage_remove_imported_font, verify_and_import_font_bytes,
 };
 pub use tone::{
     DEFAULT_CARD_OPACITY_PCT, DEFAULT_TINT_HUE_DEG, DEFAULT_TINT_SATURATION_PCT,

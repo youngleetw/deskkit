@@ -24,8 +24,8 @@ use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    CompositionDrawingSurface, CompositionGraphicsDevice, CompositionStretch, Compositor,
-    ContainerVisual, Visual,
+    CompositionDrawingSurface, CompositionGraphicsDevice, CompositionRoundedRectangleGeometry,
+    CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual, SpriteVisual, Visual,
 };
 use windows::UI::ViewManagement::UISettings;
 use windows::Win32::Foundation::{HWND, POINT};
@@ -92,11 +92,17 @@ pub(crate) fn system_transparency_enabled() -> bool {
 pub(crate) struct CompositionHost {
     // 欄位依釋放順序排列：先放掉視覺樹與目標，最後才是合成器與佇列
     surface: CompositionDrawingSurface,
+    content_brush: CompositionSurfaceBrush,
+    content_sprite: SpriteVisual,
+    card: ContainerVisual,
+    geometry: CompositionRoundedRectangleGeometry,
     card_stage: ContainerVisual,
+    shadow_brush: Option<CompositionSurfaceBrush>,
+    shadow_sprite: Option<SpriteVisual>,
     shadow_stage: Option<ContainerVisual>,
     _card_target: DesktopWindowTarget,
     _shadow_target: Option<DesktopWindowTarget>,
-    _graphics: CompositionGraphicsDevice,
+    graphics: CompositionGraphicsDevice,
     compositor: Compositor,
     _queue: Option<DispatcherQueueController>,
     /// 是否有視窗後方內容的材質層
@@ -203,12 +209,16 @@ impl CompositionHost {
         }
 
         let surface = Self::create_surface(&graphics, card_w, card_h)?;
-        let content = Self::surface_sprite(&compositor, &surface, card_size)?;
+        let (content_brush, content_sprite) =
+            Self::surface_sprite_parts(&compositor, &surface, card_size)?;
+        let content: Visual = wrap("sprite cast", content_sprite.cast())?;
         wrap("insert content", card_children.InsertAtTop(&content))?;
 
         // ── 陰影視窗 ──
         let mut shadow_target = None;
         let mut shadow_stage = None;
+        let mut shadow_brush = None;
+        let mut shadow_sprite = None;
         if let Some(shadow_hwnd) = shadow_hwnd {
             let margin = metrics.px(metrics.margin);
             let (full_w, full_h) = (card_w + 2.0 * margin, card_h + 2.0 * margin);
@@ -229,25 +239,98 @@ impl CompositionHost {
 
             let shadow_surface = Self::create_surface(&graphics, full_w, full_h)?;
             Self::paint_shadow(&shadow_surface, metrics, shadow_alpha)?;
-            let sprite =
-                Self::surface_sprite(&compositor, &shadow_surface, Vector2::new(full_w, full_h))?;
+            let (s_brush, s_sprite) = Self::surface_sprite_parts(
+                &compositor,
+                &shadow_surface,
+                Vector2::new(full_w, full_h),
+            )?;
+            let sprite: Visual = wrap("shadow sprite cast", s_sprite.cast())?;
             wrap("shadow children", stage.Children())
                 .and_then(|children| wrap("insert shadow", children.InsertAtTop(&sprite)))?;
             shadow_target = Some(target);
             shadow_stage = Some(stage);
+            shadow_brush = Some(s_brush);
+            shadow_sprite = Some(s_sprite);
         }
 
         Ok(Self {
             surface,
+            content_brush,
+            content_sprite,
+            card,
+            geometry,
             card_stage,
+            shadow_brush,
+            shadow_sprite,
             shadow_stage,
             _card_target: card_target,
             _shadow_target: shadow_target,
-            _graphics: graphics,
+            graphics,
             compositor,
             _queue: queue,
             has_material,
         })
+    }
+
+    /// 原地調整合成表面與圓角幾何尺寸（視窗拖曳縮放／最大化時不拆解合成目標，零閃爍）。
+    ///
+    /// # Errors
+    /// 建立新尺寸表面或更新合成視覺尺寸失敗時回傳 [`RenderError`]。
+    pub(crate) fn resize(
+        &mut self,
+        metrics: HostMetrics,
+        shadow_alpha: f32,
+        repaint_shadow: bool,
+    ) -> Result<(), RenderError> {
+        let card_w = metrics.px(metrics.card_width).max(1.0);
+        let card_h = metrics.px(metrics.card_height).max(1.0);
+        let card_size = Vector2::new(card_w, card_h);
+        let radius = metrics.radius * metrics.scale;
+
+        let new_surface = Self::create_surface(&self.graphics, card_w, card_h)?;
+        wrap("card stage size", self.card_stage.SetSize(card_size))?;
+        wrap(
+            "card stage center",
+            self.card_stage
+                .SetCenterPoint(Vector3::new(card_w / 2.0, card_h / 2.0, 0.0)),
+        )?;
+        wrap("card size", self.card.SetSize(card_size))?;
+        wrap("geometry size", self.geometry.SetSize(card_size))?;
+        wrap(
+            "geometry radius",
+            self.geometry.SetCornerRadius(Vector2::new(radius, radius)),
+        )?;
+        wrap(
+            "content sprite size",
+            self.content_sprite.SetSize(card_size),
+        )?;
+        wrap(
+            "content brush surface",
+            self.content_brush.SetSurface(&new_surface),
+        )?;
+        self.surface = new_surface;
+
+        if repaint_shadow {
+            if let (Some(stage), Some(brush), Some(sprite)) = (
+                self.shadow_stage.as_ref(),
+                self.shadow_brush.as_ref(),
+                self.shadow_sprite.as_ref(),
+            ) {
+                let margin = metrics.px(metrics.margin);
+                let (full_w, full_h) = (card_w + 2.0 * margin, card_h + 2.0 * margin);
+                let full_size = Vector2::new(full_w, full_h);
+                let shadow_surface = Self::create_surface(&self.graphics, full_w, full_h)?;
+                Self::paint_shadow(&shadow_surface, metrics, shadow_alpha)?;
+                wrap("shadow stage size", stage.SetSize(full_size))?;
+                wrap(
+                    "shadow stage center",
+                    stage.SetCenterPoint(Vector3::new(full_w / 2.0, full_h / 2.0, 0.0)),
+                )?;
+                wrap("shadow sprite size", sprite.SetSize(full_size))?;
+                wrap("shadow brush surface", brush.SetSurface(&shadow_surface))?;
+            }
+        }
+        Ok(())
     }
 
     fn create_surface(
@@ -268,11 +351,11 @@ impl CompositionHost {
         )
     }
 
-    fn surface_sprite(
+    fn surface_sprite_parts(
         compositor: &Compositor,
         surface: &CompositionDrawingSurface,
         size: Vector2,
-    ) -> Result<Visual, RenderError> {
+    ) -> Result<(CompositionSurfaceBrush, SpriteVisual), RenderError> {
         let brush = wrap(
             "surface brush",
             compositor.CreateSurfaceBrushWithSurface(surface),
@@ -281,7 +364,7 @@ impl CompositionHost {
         let sprite = wrap("sprite", compositor.CreateSpriteVisual())?;
         wrap("sprite size", sprite.SetSize(size))?;
         wrap("sprite brush", sprite.SetBrush(&brush))?;
-        wrap("sprite cast", sprite.cast())
+        Ok((brush, sprite))
     }
 
     /// 在表面上開始繪製：回傳已套用 DPI、圖集位移與裁切範圍的繪圖內容（座標單位為 DIP）。

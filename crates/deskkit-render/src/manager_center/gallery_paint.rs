@@ -28,9 +28,9 @@ use super::gallery::{
     ThumbLookup, ThumbState,
 };
 use super::{
-    ButtonKind, CARD_PAD, GROUP_GAP, HitId, HitZone, MANAGER_HEIGHT_DIP, MANAGER_TAB_GALLERY,
-    ManagerColors, ManagerUiState, ManagerWidgetEntry, PageCtx, SYS_NAV_LABELS, draw_ui_paragraph,
-    draw_ui_text, draw_widget_badge, measure_ui_text, no_widget_enabled, paint_empty_state_card,
+    ButtonKind, CARD_PAD, GROUP_GAP, HitId, HitZone, MANAGER_TAB_GALLERY, ManagerColors,
+    ManagerUiState, ManagerWidgetEntry, PageCtx, SYS_NAV_LABELS, draw_ui_paragraph, draw_ui_text,
+    draw_widget_badge, measure_ui_text, no_widget_enabled, paint_empty_state_card,
     paint_welcome_card, solid, stroke_inset_rounded,
 };
 use crate::RenderError;
@@ -693,7 +693,7 @@ pub unsafe fn paint_tab_gallery(
                 left: page.x0 - 8.0,
                 top: list_clip,
                 right: page.x1 + 8.0,
-                bottom: MANAGER_HEIGHT_DIP,
+                bottom: ui.window_height_dip,
             },
             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
         );
@@ -741,7 +741,7 @@ pub unsafe fn paint_tab_gallery(
                     Y: list_clip - 0.5,
                 },
                 Vector2 {
-                    X: super::MANAGER_WIDTH_DIP,
+                    X: ui.window_width_dip,
                     Y: list_clip - 0.5,
                 },
                 &line,
@@ -852,7 +852,7 @@ unsafe fn paint_gallery_list(
         }
         for block in &layout.blocks {
             let top = y + block.top;
-            let visible_block = top + block.height >= list_clip && top <= MANAGER_HEIGHT_DIP;
+            let visible_block = top + block.height >= list_clip && top <= ui.window_height_dip;
             paint_block(page, ui, block, top, list_clip, visible_block)?;
         }
         Ok(y + layout.height)
@@ -1263,7 +1263,7 @@ unsafe fn paint_block_cells(
             let Some(key) = thumb_key(ui, w, cell.size) else {
                 continue;
             };
-            let visible = card.bottom >= list_clip && card.top <= MANAGER_HEIGHT_DIP;
+            let visible = card.bottom >= list_clip && card.top <= ui.window_height_dip;
             ui.thumb_wants.push(ThumbWant {
                 key: key.clone(),
                 widget: w,
@@ -1273,12 +1273,29 @@ unsafe fn paint_block_cells(
             let hit = HitId::GalleryAdd(w, cell.size_idx);
             let on_desktop = entry.enabled && entry.selected_size == cell.size;
             let hovered = ui.hovered.as_ref() == Some(&hit);
+            let focused_thumb = ui.focus.visible
+                && ui
+                    .focus
+                    .current
+                    .as_deref()
+                    .is_some_and(|k| k == format!("g:add:{w}:{}", cell.size_idx));
             if visible {
                 draw_thumbnail(page, ui, &key, card)?;
                 if on_desktop {
                     draw_on_desktop_mark(page, card)?;
                 } else if hovered {
                     draw_add_badge(page, card)?;
+                }
+                let compact_size =
+                    matches!(cell.size, WidgetSize::Small2x2 | WidgetSize::Medium4x2);
+                let scroll_settled =
+                    (ui.content_scroll.current - ui.content_scroll.target).abs() <= 1.0;
+                if compact_size
+                    && scroll_settled
+                    && ((hovered && ui.hover_preview_ready) || focused_thumb)
+                    && ui.consent.is_none()
+                {
+                    ui.gallery_hover_card = Some((w, cell.size, card));
                 }
                 let (label_color, weight) = if on_desktop {
                     if colors.high_contrast {
@@ -1395,6 +1412,168 @@ pub unsafe fn paint_detail_preview(
         });
     }
     Ok(y + card_h)
+}
+
+/// 繪製小工具庫縮圖的 Apple Quick Look 風格放大預覽彈層（對應 B2，繪於捲動裁切之外、不搶指標事件）。
+///
+/// 僅在該縮圖 GPU 位圖已就緒時呈現，以近 `0.90x` 實機比例清晰呈現文字細節，底部附上名稱、尺寸與點擊提示。
+///
+/// # Safety
+/// 呼叫端必須確保 `ctx` 位於有效的 Direct2D `BeginDraw`/`EndDraw` 區間內。
+#[allow(clippy::too_many_lines)]
+pub unsafe fn paint_gallery_hover_preview(
+    ctx: &ID2D1DeviceContext,
+    gpu: &crate::device::SharedGpuDevice,
+    ui: &mut ManagerUiState,
+    colors: &ManagerColors,
+) -> Result<(), RenderError> {
+    if ui.active_tab != MANAGER_TAB_GALLERY || ui.consent.is_some() {
+        return Ok(());
+    }
+    let Some((w_idx, size, anchor)) = ui.gallery_hover_card else {
+        return Ok(());
+    };
+    let Some(entry) = ui.widgets.get(w_idx).cloned() else {
+        return Ok(());
+    };
+    let Some(key) = thumb_key(ui, w_idx, size) else {
+        return Ok(());
+    };
+    let (image_key, outset_thumb) = match ui.thumbs.lookup(&key) {
+        ThumbLookup::Exact(ThumbState::Ready(img)) => (key.clone(), img.outset_dip),
+        ThumbLookup::Stale(old, ThumbState::Ready(img)) => (old.clone(), img.outset_dip),
+        _ => return Ok(()),
+    };
+    let Some(bmp) = bitmap_for(ctx, ui, &image_key) else {
+        return Ok(());
+    };
+
+    let bottom_reserve = if super::use_floating_toast(ui) {
+        58.0
+    } else {
+        0.0
+    };
+    let viewport = FocusRect::new(
+        super::SIDEBAR_WIDTH_DIP + 1.0,
+        0.0,
+        ui.window_width_dip,
+        (ui.window_height_dip - bottom_reserve).max(160.0),
+    );
+    let layout = gallery::compute_hover_preview_layout(anchor, size, viewport);
+    let pop_rect = rect(layout.popover);
+    let radius = 16.0;
+    let dark_ui = !matches!(ui.theme, ThemeMode::Light);
+    let (bg_col, border_col, border_w) = if colors.high_contrast {
+        (colors.window_bg, colors.text_primary, 2.0)
+    } else if dark_ui {
+        (
+            ColorRgba::new(0.145, 0.15, 0.17, 0.97),
+            ColorRgba::new(1.0, 1.0, 1.0, 0.16),
+            1.0,
+        )
+    } else {
+        (
+            ColorRgba::new(0.995, 0.995, 1.0, 0.98),
+            ColorRgba::new(0.0, 0.0, 0.0, 0.12),
+            1.0,
+        )
+    };
+
+    let scale_ratio = layout.card.width() / gallery::thumb_dims(size).0.max(1.0);
+    let dest = rect(layout.card.inflate(outset_thumb * scale_ratio));
+    let on_desktop = entry.enabled && entry.selected_size == size;
+    let title = format!(
+        "{} · {}",
+        entry.manifest.widget.name,
+        gallery::size_name(size)
+    );
+    // 三態精準提示文案（對應 P1-1，與 handle_gallery_click 實際行為完全一致）
+    let hint = if on_desktop {
+        "目前已顯示於桌面"
+    } else if entry.enabled {
+        "按一下切換為此尺寸"
+    } else {
+        "按一下立即加入桌面"
+    };
+
+    // SAFETY: 呼叫端保證位於有效的 Direct2D `BeginDraw`/`EndDraw` 區間。
+    unsafe {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: pop_rect,
+            radiusX: radius,
+            radiusY: radius,
+        };
+        if !colors.high_contrast {
+            let max_alpha = if dark_ui { 0.44 } else { 0.18 };
+            if !super::draw_gaussian_shadow(ctx, &rr, 10.0, max_alpha, 6.0) {
+                for (spread, alpha) in super::smooth_shadow_layers(14.0, max_alpha, 14) {
+                    let sh_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: pop_rect.left - spread,
+                            top: pop_rect.top - spread + 6.0,
+                            right: pop_rect.right + spread,
+                            bottom: pop_rect.bottom + spread + 6.0,
+                        },
+                        radiusX: radius + spread,
+                        radiusY: radius + spread,
+                    };
+                    ctx.FillRoundedRectangle(
+                        &raw const sh_rr,
+                        &solid(ctx, ColorRgba::new(0.0, 0.0, 0.0, alpha))?,
+                    );
+                }
+            }
+        }
+        ctx.FillRoundedRectangle(&raw const rr, &solid(ctx, bg_col)?);
+        stroke_inset_rounded(ctx, pop_rect, radius, border_col, border_w)?;
+
+        // 放大後的實際卡片預覽圖（高階雙三次插值）
+        ctx.DrawBitmap(
+            &bmp,
+            Some(&raw const dest),
+            1.0,
+            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+            None,
+            None,
+        );
+
+        let dwrite = &gpu.dwrite_factory;
+        draw_ui_text(
+            ctx,
+            dwrite,
+            &title,
+            12.0,
+            600,
+            D2D_RECT_F {
+                left: layout.footer.left,
+                top: layout.footer.top,
+                right: layout.footer.right,
+                bottom: layout.footer.top + 17.0,
+            },
+            colors.text_primary,
+            1,
+        )?;
+        draw_ui_text(
+            ctx,
+            dwrite,
+            hint,
+            11.0,
+            400,
+            D2D_RECT_F {
+                left: layout.footer.left,
+                top: layout.footer.top + 17.0,
+                right: layout.footer.right,
+                bottom: layout.footer.bottom,
+            },
+            if on_desktop {
+                colors.link_text
+            } else {
+                colors.text_secondary
+            },
+            1,
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

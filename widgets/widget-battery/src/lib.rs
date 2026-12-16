@@ -985,4 +985,67 @@ mod tests {
                 .any(|n| matches!(&n.kind, FlatNodeKind::ProgressBar { .. }))
         );
     }
+
+    #[test]
+    fn device_names_are_never_self_truncated_with_ellipsis_in_any_size() {
+        let mut widget = BatteryWidget::default();
+        let mut batch = sample_batch();
+        batch.wireless_devices = Some(vec![
+            WirelessDeviceBattery {
+                name: "Keychron K3 Pro".into(),
+                kind: WirelessDeviceKind::Keyboard,
+                percent: 54,
+                charging: true,
+                protocol: "BLE".into(),
+            },
+            WirelessDeviceBattery {
+                name: "MX Master 3S".into(),
+                kind: WirelessDeviceKind::Mouse,
+                percent: 78,
+                charging: false,
+                protocol: "HID++".into(),
+            },
+            WirelessDeviceBattery {
+                name: "AirPods Pro".into(),
+                kind: WirelessDeviceKind::Headset,
+                percent: 12,
+                charging: false,
+                protocol: "Bluetooth".into(),
+            },
+            WirelessDeviceBattery {
+                name: "DualSense Edge".into(),
+                kind: WirelessDeviceKind::Gamepad,
+                percent: 66,
+                charging: false,
+                protocol: "HID".into(),
+            },
+        ]);
+        widget.on_telemetry(&batch);
+        for size in [
+            WidgetSize::Small2x2,
+            WidgetSize::Medium4x2,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ] {
+            let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+            let flat = widget.on_render(&ctx).to_flat_nodes();
+            let texts: Vec<&str> = flat
+                .iter()
+                .filter_map(|n| match &n.kind {
+                    FlatNodeKind::Text { content, .. } => Some(content.as_str()),
+                    FlatNodeKind::ProgressBar { label, .. }
+                    | FlatNodeKind::RingGauge { label, .. } => Some(label.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                texts.iter().any(|t| t.contains("Keychron K3 Pro")),
+                "size={size:?} should keep full Keychron K3 Pro name, got {texts:?}"
+            );
+            assert!(
+                texts.iter().all(|t| !t.contains('…') && !t.contains("...")),
+                "size={size:?} must not self-truncate device names, got {texts:?}"
+            );
+        }
+    }
 }

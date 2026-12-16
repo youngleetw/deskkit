@@ -97,7 +97,12 @@ pub unsafe fn paint_focus_ring(
         return Ok(());
     };
     let gallery_top = ui.list_clip_top.max(super::gallery_paint::GALLERY_LIST_TOP);
-    let viewport = region_viewport(item.region, gallery_top);
+    let viewport = region_viewport(
+        item.region,
+        gallery_top,
+        ui.window_width_dip,
+        ui.window_height_dip,
+    );
     if item.rect.intersect(&viewport).is_none() {
         return Ok(());
     }

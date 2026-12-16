@@ -12,10 +12,7 @@ use windows::Win32::Foundation::HWND;
 use super::a11y::{
     A11yItem, Region, Role, SCROLL_MARGIN_DIP, focus_items, region_viewport, scroll_delta_into_view,
 };
-use super::{
-    HitId, MANAGER_HEIGHT_DIP, SIDEBAR_LIST_VIEW_H, WindowRuntime, compute_max_content_scroll,
-    compute_max_sidebar_scroll,
-};
+use super::{HitId, WindowRuntime, compute_max_content_scroll, compute_max_sidebar_scroll};
 use crate::focus::{TabDirection, group_edge, next_tab_stop, step_in_group};
 
 /// 與鍵盤操作有關的按鍵（由視窗程序把虛擬鍵碼轉換而來）。
@@ -109,7 +106,7 @@ impl WindowRuntime<'_, '_> {
                     self.close_consent(false);
                     self.after_input(hwnd);
                 } else {
-                    self.request_close(hwnd, false);
+                    self.request_close(hwnd, true);
                 }
                 true
             }
@@ -167,8 +164,8 @@ impl WindowRuntime<'_, '_> {
                 let target = self.page_scroll_target();
                 let page = match target {
                     ScrollTarget::Consent => self.ui.consent_list_view.max(40.0) - 20.0,
-                    ScrollTarget::Sidebar => SIDEBAR_LIST_VIEW_H - 40.0,
-                    ScrollTarget::Content => MANAGER_HEIGHT_DIP - 80.0,
+                    ScrollTarget::Sidebar => (self.ui.sidebar_list_view_h() - 40.0).max(40.0),
+                    ScrollTarget::Content => (self.ui.window_height_dip - 80.0).max(80.0),
                 };
                 self.scroll(hwnd, target, ScrollRequest::By(sign * page));
                 true
@@ -231,7 +228,12 @@ impl WindowRuntime<'_, '_> {
             .max(super::gallery_paint::GALLERY_LIST_TOP);
         let delta = scroll_delta_into_view(
             rect,
-            region_viewport(region, gallery_top),
+            region_viewport(
+                region,
+                gallery_top,
+                self.ui.window_width_dip,
+                self.ui.window_height_dip,
+            ),
             SCROLL_MARGIN_DIP,
         );
         if delta.abs() < 0.5 {
@@ -244,7 +246,7 @@ impl WindowRuntime<'_, '_> {
                 self.ui.content_scroll.set(next);
             }
             Region::SidebarList => {
-                let max = compute_max_sidebar_scroll(&self.ui.sidebar);
+                let max = compute_max_sidebar_scroll(&self.ui);
                 let next = (self.ui.sidebar_scroll.current + delta).clamp(0.0, max);
                 self.ui.sidebar_scroll.set(next);
             }
@@ -269,7 +271,7 @@ impl WindowRuntime<'_, '_> {
                     let max = compute_max_content_scroll(&self.ui);
                     (&mut self.ui.content_scroll, max)
                 } else {
-                    let max = compute_max_sidebar_scroll(&self.ui.sidebar);
+                    let max = compute_max_sidebar_scroll(&self.ui);
                     (&mut self.ui.sidebar_scroll, max)
                 };
                 let next = match request {

@@ -1118,6 +1118,22 @@ pub fn audit_primitives_with_padding(
                 });
             }
         }
+        // 檢查小工具是否在內容字串內自行塞入省略號截斷（對應 A6：應交由版面引擎依實際寬度省略）
+        let label_text = match &prim.kind {
+            PrimitiveKind::Text { content, .. } => Some(content.as_str()),
+            PrimitiveKind::RingGauge { label, .. }
+            | PrimitiveKind::ArcGauge { label, .. }
+            | PrimitiveKind::ProgressBar { label, .. } => Some(label.as_str()),
+            _ => None,
+        };
+        if let Some(raw) = label_text {
+            if looks_like_widget_self_truncation(raw) {
+                issues.push(LayoutIssue {
+                    kind: LayoutIssueKind::TextTruncated,
+                    detail: format!("{what} 疑似由小工具自行以省略號截斷，請改由版面引擎處理省略"),
+                });
+            }
+        }
         if let PrimitiveKind::Text {
             content,
             size,
@@ -1185,6 +1201,35 @@ pub fn audit_primitives_with_padding(
         }
     }
     issues
+}
+
+/// 判斷小工具送出的文字是否疑似「小工具自行以省略號截斷」（而非合理的進行中／按鈕提示詞）。
+///
+/// 例如 `"Keychron K3…"` 或 `"會議記錄 2026..."` 會回傳 `true`；
+/// `"同步中…"`、`"載入中…"`、`"設定…"` 等狀態／動作後綴則回傳 `false`。
+#[must_use]
+pub fn looks_like_widget_self_truncation(text: &str) -> bool {
+    let trimmed = text.trim_end();
+    let stem = trimmed
+        .strip_suffix('…')
+        .or_else(|| trimmed.strip_suffix("..."));
+    let Some(prefix) = stem else {
+        return false;
+    };
+    let prefix = prefix.trim_end();
+    if prefix.is_empty() {
+        return false;
+    }
+    // 常見狀態進行中（「同步中…」「載入中…」「更新中…」）與動作提示（「設定…」「更多…」）屬刻意文案，不算截字
+    if prefix.ends_with('中')
+        || prefix.ends_with("設定")
+        || prefix.ends_with("更多")
+        || prefix.ends_with("載入")
+        || prefix.ends_with("重新安裝")
+    {
+        return false;
+    }
+    true
 }
 
 /// 便捷函式：以估算量測器計算樹狀 [`UiNode`] 排版。
@@ -1312,6 +1357,14 @@ mod tests {
         assert!(!LayoutIssueKind::Squeezed.is_breakage());
         assert!(LayoutIssueKind::Collapsed.is_breakage());
         assert!(!LayoutIssueKind::TextTruncated.is_breakage());
+        // A6：小工具自行在文字結尾塞入「…」會被版面稽核抓出；「同步中…」這類進行中文案不會誤報
+        assert!(looks_like_widget_self_truncation("Keychron K3…"));
+        assert!(looks_like_widget_self_truncation("Long device name..."));
+        assert!(!looks_like_widget_self_truncation("同步中…"));
+        assert!(!looks_like_widget_self_truncation("載入中..."));
+        assert!(!looks_like_widget_self_truncation("設定…"));
+        let self_cut = text_prim("Keychron K3…", 16.0, 16.0, 120.0, true);
+        assert_eq!(kinds(&[self_cut]), vec![LayoutIssueKind::TextTruncated]);
     }
 
     /// 計數每次實際文字量測，用來確認快取命中時完全沒有重新排版。

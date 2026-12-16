@@ -8,6 +8,7 @@
 
 #![allow(unsafe_code)]
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
@@ -17,10 +18,10 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, DWRITE_FONT_AXIS_TAG_WEIGHT, DWRITE_FONT_AXIS_VALUE,
     DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG,
     DWRITE_FONT_FEATURE_TAG_LINING_FIGURES, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_TEXT_RANGE,
-    DWRITE_UNICODE_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteFactory, IDWriteFactory2,
-    IDWriteFactory5, IDWriteFactory6, IDWriteFontCollection, IDWriteFontCollection1,
-    IDWriteFontCollection2, IDWriteFontFallback, IDWriteFontFileLoader,
+    DWRITE_FONT_SIMULATIONS_BOLD, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT, DWRITE_TEXT_RANGE, DWRITE_UNICODE_RANGE, DWRITE_WORD_WRAPPING_NO_WRAP,
+    IDWriteFactory, IDWriteFactory2, IDWriteFactory5, IDWriteFactory6, IDWriteFontCollection,
+    IDWriteFontCollection1, IDWriteFontCollection2, IDWriteFontFallback, IDWriteFontFileLoader,
     IDWriteInMemoryFontFileLoader, IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout,
     IDWriteTextLayout1, IDWriteTypography,
 };
@@ -112,6 +113,8 @@ pub struct FontSystem {
     /// 只匯入單一非 RIBBI 字重（例如 `Inter-SemiBold.otf`）時，DirectWrite 的 WWS 集合只認得
     /// `Inter SemiBold`，介面儲存的卻是 `Inter`；查找時經此表轉換才不會悄悄退回系統字型。
     custom_aliases: HashMap<String, HSTRING>,
+    /// `(是否自訂集合, 小寫字族名)` → 該字族是否具備真正 Medium／Semibold 字重（無則於 500–600 改用 400，避免 Georgia 跳成 Bold 700，對應 B6）
+    semibold_cache: RefCell<HashMap<(bool, String), bool>>,
 }
 
 impl Drop for FontSystem {
@@ -212,6 +215,7 @@ impl FontSystem {
             custom_loader: None,
             custom_collection: None,
             custom_aliases: HashMap::new(),
+            semibold_cache: RefCell::new(HashMap::new()),
         }
     }
 
@@ -221,6 +225,7 @@ impl FontSystem {
     pub fn reload_custom_fonts(&mut self, font_files: &[PathBuf]) {
         self.custom_collection = None;
         self.custom_aliases.clear();
+        self.semibold_cache.borrow_mut().clear();
         if let Some(prev) = self.custom_loader.take() {
             if let Ok(base_loader) = prev.cast::<IDWriteFontFileLoader>() {
                 // SAFETY: 反註冊先前由此 `FontSystem` 註冊於同一工廠的載入器。
@@ -340,6 +345,56 @@ impl FontSystem {
         }
     }
 
+    /// 檢查目標字族在對應字型集合中是否真的有 Medium／Semibold 字重（非跳到 Bold 700、亦非合成粗體）。
+    fn family_has_true_semibold(
+        &self,
+        custom_col: Option<&IDWriteFontCollection>,
+        family: &HSTRING,
+        family_lower: &str,
+        is_custom: bool,
+    ) -> bool {
+        let cache_key = (is_custom, family_lower.to_string());
+        if let Some(&cached) = self.semibold_cache.borrow().get(&cache_key) {
+            return cached;
+        }
+        let col = if is_custom {
+            custom_col
+        } else {
+            self.system_collection.as_ref()
+        };
+        let has_semibold = col.is_some_and(|collection| {
+            let mut idx = 0u32;
+            let mut exists = windows::core::BOOL(0);
+            // SAFETY: `collection` 與 `family` 均有效，唯讀查詢該字族最接近 Semibold (600) 的實際字重與模擬旗標。
+            unsafe {
+                if collection
+                    .FindFamilyName(family, &raw mut idx, &raw mut exists)
+                    .is_err()
+                    || !exists.as_bool()
+                {
+                    return false;
+                }
+                let Ok(fam) = collection.GetFontFamily(idx) else {
+                    return false;
+                };
+                let Ok(font) = fam.GetFirstMatchingFont(
+                    DWRITE_FONT_WEIGHT(600),
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                ) else {
+                    return false;
+                };
+                let matched_weight = font.GetWeight().0;
+                let simulated_bold = (font.GetSimulations() & DWRITE_FONT_SIMULATIONS_BOLD).0 != 0;
+                resolve_custom_font_weight(600, matched_weight, simulated_bold) == 600
+            }
+        });
+        self.semibold_cache
+            .borrow_mut()
+            .insert(cache_key, has_semibold);
+        has_semibold
+    }
+
     /// 依字級回傳對應光學尺寸之拉丁字族名稱。
     #[must_use]
     pub fn family_for_size(&self, size: f32) -> &HSTRING {
@@ -347,6 +402,49 @@ impl FontSystem {
             &self.display_family
         } else {
             &self.text_family
+        }
+    }
+
+    /// 計算指定字族在要求 `weight` 時實際生效的字重（對應 B6：沒有真正 Semibold 的字族於 `480..=650` 退回 `400`）。
+    ///
+    /// 供 `create_format_for_family` 與 `soften_cjk_runs` 共用，確保 CJK 後處理不會在降級後反向升回 500。
+    #[must_use]
+    pub fn effective_weight_for_family(&self, family: Option<&str>, weight: u16) -> u16 {
+        let Some(clean) = family
+            .map(sanitize_font_family)
+            .filter(|name| !name.is_empty())
+        else {
+            return weight;
+        };
+        if !(480..=650).contains(&weight) {
+            return weight;
+        }
+        let lower = clean.to_lowercase();
+        let custom_resolved = self.resolve_custom_family(&clean);
+        let is_custom = custom_resolved.is_some();
+        // 快取命中時直接回傳，免去每次量測／繪製都做 DirectWrite 系統字型集合 COM 查詢（P2-2）
+        if let Some(&has_semibold) = self
+            .semibold_cache
+            .borrow()
+            .get(&(is_custom, lower.clone()))
+        {
+            return if has_semibold { weight } else { 400 };
+        }
+        let (wide, custom_col) = if let Some(resolved) = custom_resolved {
+            let col = self
+                .custom_collection
+                .as_ref()
+                .and_then(|c| c.cast::<IDWriteFontCollection>().ok());
+            (resolved, col)
+        } else if find_in_system_collection(&self.dwrite, &HSTRING::from(clean.as_str())) {
+            (HSTRING::from(clean.as_str()), None)
+        } else {
+            return weight;
+        };
+        if self.family_has_true_semibold(custom_col.as_ref(), &wide, &lower, is_custom) {
+            weight
+        } else {
+            400
         }
     }
 
@@ -367,16 +465,31 @@ impl FontSystem {
         else {
             return self.create_format(dwrite, size, weight);
         };
-        let (wide, custom_col) = if let Some(resolved) = self.resolve_custom_family(&clean) {
-            let col = self
-                .custom_collection
-                .as_ref()
-                .and_then(|c| c.cast::<IDWriteFontCollection>().ok());
-            (resolved, col)
-        } else if find_in_system_collection(dwrite, &HSTRING::from(clean.as_str())) {
-            (HSTRING::from(clean), None)
+        let (wide, custom_col, is_custom) =
+            if let Some(resolved) = self.resolve_custom_family(&clean) {
+                let col = self
+                    .custom_collection
+                    .as_ref()
+                    .and_then(|c| c.cast::<IDWriteFontCollection>().ok());
+                (resolved, col, true)
+            } else if find_in_system_collection(dwrite, &HSTRING::from(clean.as_str())) {
+                (HSTRING::from(clean.as_str()), None, false)
+            } else {
+                return self.create_format(dwrite, size, weight);
+            };
+
+        // B6：沒有真正 Semibold／Medium 字重的字族（如 Georgia、Consolas 或單字重匯入字型）在要求 500–600 時改用 Regular (400)，
+        // 避免 DirectWrite 跳升到 Bold 700 或合成粗體造成卡片小標題顯得過粗。
+        let effective_weight = if (480..=650).contains(&weight)
+            && !self.family_has_true_semibold(
+                custom_col.as_ref(),
+                &wide,
+                &clean.to_lowercase(),
+                is_custom,
+            ) {
+            400
         } else {
-            return self.create_format(dwrite, size, weight);
+            weight
         };
 
         // SAFETY: `dwrite` 有效；`wide` 與選配 `custom_col` 生命週期涵蓋 `CreateTextFormat` 呼叫。
@@ -384,7 +497,7 @@ impl FontSystem {
             let format = dwrite.CreateTextFormat(
                 &wide,
                 custom_col.as_ref(),
-                DWRITE_FONT_WEIGHT(i32::from(weight)),
+                DWRITE_FONT_WEIGHT(i32::from(effective_weight)),
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 size,
@@ -598,6 +711,25 @@ pub const fn soften_weight(weight: u16) -> u16 {
     if weight >= 680 { 600 } else { weight }
 }
 
+/// 依字型實際配對到的字重與模擬旗標決定自訂字族的實際字重（對應 B6）。
+///
+/// 當要求 Medium／Semibold（`480..=650`）但字族只配對到 Bold（`>= 680`）或啟用了合成粗體時，
+/// 退回 Regular（`400`），避免 Georgia 等只有 Regular + Bold 的字型在卡片小標題上顯得過粗。
+#[must_use]
+pub const fn resolve_custom_font_weight(
+    requested_weight: u16,
+    matched_weight: i32,
+    has_bold_simulation: bool,
+) -> u16 {
+    if requested_weight >= 480
+        && requested_weight <= 650
+        && (has_bold_simulation || matched_weight >= 680)
+    {
+        return 400;
+    }
+    requested_weight
+}
+
 /// 有上限讀取字型檔位元組（`Read::take(MAX_FONT_FILE_BYTES + 1)`）。
 fn read_bounded_font_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     let file = std::fs::File::open(path)?;
@@ -739,5 +871,20 @@ mod tests {
         assert_eq!(soften_weight(700), 600);
         assert_eq!(soften_weight(600), 600);
         assert_eq!(soften_weight(400), 400);
+    }
+
+    #[test]
+    fn custom_font_without_semibold_falls_back_to_regular() {
+        // Georgia / Consolas 類只有 Regular(400) + Bold(700) 的字型：要求 Semibold(600) 時改用 Regular(400)
+        assert_eq!(resolve_custom_font_weight(600, 700, false), 400);
+        assert_eq!(resolve_custom_font_weight(500, 700, false), 400);
+        // 單字重字型靠合成粗體模擬：一樣改用 Regular(400)
+        assert_eq!(resolve_custom_font_weight(600, 400, true), 400);
+        // 真正擁有 Semibold / Medium 的字型：保留原請求字重
+        assert_eq!(resolve_custom_font_weight(600, 600, false), 600);
+        assert_eq!(resolve_custom_font_weight(500, 500, false), 500);
+        // Regular 與明確要求 Bold 的情況原樣保留
+        assert_eq!(resolve_custom_font_weight(400, 400, false), 400);
+        assert_eq!(resolve_custom_font_weight(700, 700, false), 700);
     }
 }

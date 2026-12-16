@@ -8,6 +8,12 @@
 
 ### 新增
 
+- **Wave 5 小工具庫與首次體驗（B1、B2、B7、A6、B6、C8）**：
+  - **可縮放與可貼齊的流式管理中心（B1 / `FP-21`）**：管理中心支援無框自由縮放（最小 740×480 DIP）、Windows 原生 Aero Snap 貼齊（`Win+←`／`→` 與拖移標題列貼邊）、可用紅黃綠三顆 macOS 交通燈（關閉／最小化／最大化還原）、`CompositionHost::resize` 原地零閃爍縮放（拖曳期間暫緩重繪外陰影）、自動置中於游標所在螢幕，且無論以紅燈、`Esc`、`Alt+F4` 或工作列關閉皆持久記憶視窗大小（`layout.json` `manager_window_dip`）；全分頁、小工具庫縮圖列、同意面板與無障礙視區皆改為流式排版。
+  - **小工具庫 Quick Look 放大預覽與銳利縮圖（B2）**：`2×2` 縮圖改採 `0.90x` 高密度渲染；游標於緊湊縮圖（`2×2`／`4×2`）停留 260 ms 或鍵盤聚焦時，於捲動裁切之外呈現帶真高斯模糊柔邊陰影的 Quick Look 放大預覽彈層（捲動中抑制、自動避讓底部浮動復原膠囊與視窗邊緣，並顯示與點擊行為 1:1 一致的三態提示文案）。
+  - **Apple 風格 3 步驟首次引導與空狀態卡片（B7）**：首次啟動顯示 3 欄視覺化步驟引導（加入小工具 → 拖移調整 → 右鍵設定，附透明連網時機說明與「開始使用」按鈕，按過即不再出現），無啟用卡片時呈現圖示徽章空狀態卡片。
+  - **應用程式內 SHA-256 校驗下載開源字型（C8）**：新增原生 WinHTTP 二進位下載（`download_https_bytes`：強制 HTTPS、SSRF 阻斷、逐跳轉址檢查、32 MiB 上限）與寫前 SHA-256 驗證匯入（`verify_and_import_font_bytes`），支援背景一鍵下載精選開源字型（首批釘選 `JetBrains Mono v2.304` `↓`），管理中心於下載途中關閉亦會於主迴圈完成 DirectWrite 載入驗證、損毀檔清理與字型重載。
+  - **無 Semibold 字型自動降級與版面自行截字稽核（B6、A6）**：`FontSystem::effective_weight_for_family` 自動偵測字族是否具備真正 Medium／Semibold（快取免重複 COM 查詢），Georgia／Consolas 或單字重匯入字型於 480–650 退回 Regular 400 並同步避免 `soften_cjk_runs` 反向升回 500；`--audit-layout` 新增 `looks_like_widget_self_truncation` 規則偵測小工具自行塞入省略號，並為 `widget-battery` 補齊全尺寸完整裝置名稱單元測試。
 - **小工具類別標籤與自訂類別管理**：
   - 全 21 個官方小工具 `manifest.toml` 補齊 `category` 欄位（`system` 系統監測、`power` 電力裝置、`time` 時間效率、`life` 生活與工作，外加 `other` 未分類），純邏輯模組 `deskkit_common::category`（`#![forbid(unsafe_code)]`）支援最多 12 個使用者自訂類別（單調遞增 `custom:N` ID、自動分配不撞色 Apple 識別色相、防 Bidi 與控制字元驗證），並向下相容持久化於 `layout.json`（載入與存檔皆自動清理殘留覆寫）。
   - 管理中心側邊欄新增「依狀態／依類別」分段切換（深／淺／高對比三模式完全對齊 macOS 視覺，獨立 UIA `RadioGroup` 與由上到下 Tab 順序）；小工具庫新增自動換行類別膠囊篩選列（含色點、`+ 新增類別`、`重新命名…`、`刪除類別`）、卡片標題旁行內類別徽章、以及支援動態換行高度的裁切與鍵盤捲動。

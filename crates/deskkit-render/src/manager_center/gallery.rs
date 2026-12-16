@@ -65,6 +65,91 @@ pub fn thumb_dims(size: WidgetSize) -> (f32, f32) {
     (w * THUMB_SCALE, h * THUMB_SCALE)
 }
 
+/// 懸停／鍵盤聚焦放大預覽彈層的幾何配置（對應 B2）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HoverPreviewLayout {
+    /// 彈層外框（DIP，保證完全落在 `viewport` 內）
+    pub popover: FocusRect,
+    /// 內部放大卡片區域（DIP，不含陰影外擴）
+    pub card: FocusRect,
+    /// 下方標題與提示列區域（DIP）
+    pub footer: FocusRect,
+}
+
+/// 計算小工具庫懸停／聚焦放大預覽彈層的位置與大小：
+/// 目標以 `0.90x` 原始卡片比例顯示（約比 `0.62x` 縮圖放大 1.45 倍），優先放於縮圖右側，
+/// 空間不足時依序翻轉至左側、上方、下方，並嚴格夾在 `viewport` 內不裁切、不遮擋目標縮圖。
+#[must_use]
+pub fn compute_hover_preview_layout(
+    anchor: FocusRect,
+    size: WidgetSize,
+    viewport: FocusRect,
+) -> HoverPreviewLayout {
+    const PAD: f32 = 16.0;
+    const FOOTER_H: f32 = 34.0;
+    const FOOTER_GAP: f32 = 16.0;
+    const GAP: f32 = 14.0;
+    const MARGIN: f32 = 12.0;
+
+    let (nat_w, nat_h) = size.dip_dimensions();
+    let max_card_w = (viewport.width() - 2.0 * (MARGIN + PAD)).max(120.0);
+    let max_card_h = (viewport.height() - 2.0 * (MARGIN + PAD) - FOOTER_GAP - FOOTER_H).max(100.0);
+    let scale = 0.90_f32.min(max_card_w / nat_w).min(max_card_h / nat_h);
+    let card_w = (nat_w * scale).max(100.0);
+    let card_h = (nat_h * scale).max(100.0);
+    let pop_w = (card_w + 2.0 * PAD).max(196.0);
+    let pop_h = card_h + 2.0 * PAD + FOOTER_GAP + FOOTER_H;
+
+    let min_x = viewport.left + MARGIN;
+    let max_x = (viewport.right - MARGIN - pop_w).max(min_x);
+    let min_y = viewport.top + MARGIN;
+    let max_y = (viewport.bottom - MARGIN - pop_h).max(min_y);
+
+    let center_y = (f32::midpoint(anchor.top, anchor.bottom) - pop_h * 0.5).clamp(min_y, max_y);
+    let center_x = (f32::midpoint(anchor.left, anchor.right) - pop_w * 0.5).clamp(min_x, max_x);
+
+    let (pop_x, pop_y) = if anchor.right + GAP + pop_w <= viewport.right - MARGIN {
+        // 優先：縮圖右側
+        (anchor.right + GAP, center_y)
+    } else if anchor.left - GAP - pop_w >= viewport.left + MARGIN {
+        // 次選：縮圖左側
+        (anchor.left - GAP - pop_w, center_y)
+    } else if anchor.top - GAP - pop_h >= viewport.top + MARGIN {
+        // 三選：縮圖上方
+        (center_x, anchor.top - GAP - pop_h)
+    } else if anchor.bottom + GAP + pop_h <= viewport.bottom - MARGIN {
+        // 四選：縮圖下方
+        (center_x, anchor.bottom + GAP)
+    } else {
+        // 極窄視窗保底：貼近較寬一側並嚴格留在可視範圍內
+        let right_space = viewport.right - anchor.right;
+        let left_space = anchor.left - viewport.left;
+        let x = if right_space >= left_space {
+            max_x
+        } else {
+            min_x
+        };
+        (x, center_y)
+    };
+
+    let popover = FocusRect::new(pop_x, pop_y, pop_x + pop_w, pop_y + pop_h);
+    let card_left = pop_x + (pop_w - card_w) * 0.5;
+    let card_top = pop_y + PAD;
+    let card = FocusRect::new(card_left, card_top, card_left + card_w, card_top + card_h);
+    let footer_top = card.bottom + FOOTER_GAP;
+    let footer = FocusRect::new(
+        pop_x + PAD,
+        footer_top,
+        pop_x + pop_w - PAD,
+        footer_top + FOOTER_H,
+    );
+    HoverPreviewLayout {
+        popover,
+        card,
+        footer,
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // 搜尋
 // ---------------------------------------------------------------------------------------------
@@ -1058,5 +1143,31 @@ mod tests {
         let (w, h) = thumb_dims(WidgetSize::Small2x2);
         assert!((w - 160.0 * THUMB_SCALE).abs() < 0.01);
         assert!((h - w).abs() < 0.01);
+    }
+
+    #[test]
+    fn hover_preview_places_beside_anchor_and_stays_inside_viewport() {
+        let viewport = FocusRect::new(224.0, 0.0, 820.0, 580.0);
+        // 1. 靠左的 2×2 縮圖：優先開在右側，不蓋住縮圖且卡片比縮圖明顯放大
+        let left_anchor = FocusRect::new(260.0, 200.0, 359.0, 299.0);
+        let right_pop = compute_hover_preview_layout(left_anchor, WidgetSize::Small2x2, viewport);
+        assert!(right_pop.popover.left >= left_anchor.right);
+        assert!(right_pop.popover.right <= viewport.right);
+        assert!(right_pop.card.width() > left_anchor.width() * 1.3);
+
+        // 2. 靠右的 2×2 縮圖：右側空間不足自動翻轉到左側
+        let right_anchor = FocusRect::new(660.0, 200.0, 759.0, 299.0);
+        let left_pop = compute_hover_preview_layout(right_anchor, WidgetSize::Small2x2, viewport);
+        assert!(left_pop.popover.right <= right_anchor.left);
+        assert!(left_pop.popover.left >= viewport.left);
+
+        // 3. 大尺寸 6×4 在小視窗（740×480）下仍嚴格留在可視範圍內不溢位
+        let tight_vp = FocusRect::new(224.0, 0.0, 740.0, 480.0);
+        let xl_anchor = FocusRect::new(260.0, 220.0, 560.0, 420.0);
+        let xl_pop = compute_hover_preview_layout(xl_anchor, WidgetSize::XLarge6x4, tight_vp);
+        assert!(xl_pop.popover.left >= tight_vp.left);
+        assert!(xl_pop.popover.right <= tight_vp.right + 0.5);
+        assert!(xl_pop.popover.top >= tight_vp.top);
+        assert!(xl_pop.popover.bottom <= tight_vp.bottom + 0.5);
     }
 }

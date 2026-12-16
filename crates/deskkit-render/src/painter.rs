@@ -297,7 +297,8 @@ impl DirectWriteMeasurer<'_> {
                 self.fonts
                     .refine_custom_layout(&layout, wide, clamp_font_size(size), tabular_nums);
             }
-            self.fonts.soften_cjk_runs(&layout, wide, weight);
+            let eff_weight = self.fonts.effective_weight_for_family(family, weight);
+            self.fonts.soften_cjk_runs(&layout, wide, eff_weight);
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&raw mut metrics).ok()?;
             Some((metrics.widthIncludingTrailingWhitespace, metrics.height))
@@ -2251,6 +2252,9 @@ unsafe fn draw_text(
         align,
         ellipsis,
     )?;
+    let eff_weight = resources
+        .fonts
+        .effective_weight_for_family(family_opt, weight);
     let is_custom = family_opt.is_some();
     drop(active_family);
 
@@ -2279,7 +2283,7 @@ unsafe fn draw_text(
                 tabular_nums,
             );
         }
-        resources.fonts.soften_cjk_runs(&layout, &wide, weight);
+        resources.fonts.soften_cjk_runs(&layout, &wide, eff_weight);
 
         let shadow_alpha = resources.text_shadow_alpha.get();
         if shadow_alpha > 0.01 {
@@ -2511,7 +2515,8 @@ fn text_width_with(
                 tabular_nums,
             );
         }
-        resources.fonts.soften_cjk_runs(&layout, &wide, weight);
+        let eff_weight = resources.fonts.effective_weight_for_family(family, weight);
+        resources.fonts.soften_cjk_runs(&layout, &wide, eff_weight);
         let mut metrics = DWRITE_TEXT_METRICS::default();
         if layout.GetMetrics(&raw mut metrics).is_ok() {
             metrics.widthIncludingTrailingWhitespace.ceil()
