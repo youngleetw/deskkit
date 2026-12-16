@@ -105,7 +105,7 @@ pub fn build_widget_menu_entries(
         WidgetMenuCommand::Configure,
     ));
     entries.push(WidgetMenuEntry::item(
-        "從桌面移除",
+        deskkit_common::ui_copy::LABEL_REMOVE_FROM_DESKTOP,
         WidgetMenuCommand::RemoveFromDesktop,
     ));
     entries.push(WidgetMenuEntry::separator());

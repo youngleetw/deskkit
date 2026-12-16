@@ -28,7 +28,8 @@ use thiserror::Error;
 pub use actions::{
     format_permission_consent_text, lock_workstation, open_folder_in_explorer,
     open_safe_external_uri, open_task_manager, open_windows_startup_settings, pick_folder_dialog,
-    pick_font_file_dialog, pick_package_folder_dialog, show_error_dialog, show_note_input_dialog,
+    pick_folder_dialog_owned, pick_font_file_dialog, pick_package_folder_dialog,
+    pick_package_folder_dialog_owned, show_error_dialog, show_note_input_dialog,
     show_text_input_dialog, write_clipboard_text,
 };
 pub use autostart::{
@@ -86,7 +87,8 @@ pub use widget_menu::{
     WidgetMenuCommand, WidgetMenuEntry, build_widget_menu_entries, show_widget_context_menu,
 };
 pub use window::{
-    BackdropMode, PendingResize, WidgetWindow, WidgetWindowConfig, point_inside_rounded_rect,
+    BackdropMode, DragZOrderOp, PendingResize, WidgetWindow, WidgetWindowConfig,
+    plan_drag_end_z_order, plan_drag_start_z_order, point_inside_rounded_rect,
 };
 pub use windows::Win32::Foundation::HWND as Win32Hwnd;
 

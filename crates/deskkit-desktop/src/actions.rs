@@ -420,6 +420,10 @@ pub fn show_text_input_dialog(
             );
         }
 
+        if let Some(ow) = owner {
+            // 真正停用父視窗避免對話框開啟期間背後可點擊或重覆觸發（P1-1）
+            let _ = EnableWindow(ow, false);
+        }
         let _ = EnableWindow(hwnd, true);
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(hwnd);
@@ -451,6 +455,9 @@ pub fn show_text_input_dialog(
         }
 
         let result = (*state_ptr).submitted.take();
+        if let Some(ow) = owner {
+            let _ = EnableWindow(ow, true);
+        }
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
         if !custom_font.0.is_null() {
@@ -558,12 +565,27 @@ pub fn pick_font_file_dialog(owner_hwnd: isize) -> Option<std::path::PathBuf> {
 /// 彈出 Windows 11 原生資料夾選擇器，供使用者挑選獨立小工具套件目錄進行安裝或升級。
 #[must_use]
 pub fn pick_package_folder_dialog() -> Option<std::path::PathBuf> {
-    pick_folder_dialog("選擇 DeskKit 小工具套件目錄（含 manifest.toml 與 widget.wasm）")
+    pick_package_folder_dialog_owned(0)
+}
+
+/// 彈出以 `owner_hwnd` 為擁有者的原生小工具套件資料夾選擇器（防止背景管理中心被點選重入，對應 P1-1）。
+#[must_use]
+pub fn pick_package_folder_dialog_owned(owner_hwnd: isize) -> Option<std::path::PathBuf> {
+    pick_folder_dialog_owned(
+        "選擇 DeskKit 小工具套件目錄（含 manifest.toml 與 widget.wasm）",
+        owner_hwnd,
+    )
 }
 
 /// 彈出 Windows 11 原生資料夾選擇器（標題由呼叫端指定）；取消時回傳 `None`。
 #[must_use]
 pub fn pick_folder_dialog(title: &str) -> Option<std::path::PathBuf> {
+    pick_folder_dialog_owned(title, 0)
+}
+
+/// 彈出以 `owner_hwnd` 為擁有者的 Windows 11 原生資料夾選擇器；取消時回傳 `None`。
+#[must_use]
+pub fn pick_folder_dialog_owned(title: &str, owner_hwnd: isize) -> Option<std::path::PathBuf> {
     use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
     use windows::Win32::UI::Shell::{
         FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
@@ -571,6 +593,7 @@ pub fn pick_folder_dialog(title: &str) -> Option<std::path::PathBuf> {
 
     let title_w = HSTRING::from(title);
     let _com = crate::desktop_icons::ComScopeGuard::enter_sta()?;
+    let owner = (owner_hwnd != 0).then_some(HWND(owner_hwnd as *mut c_void));
     // SAFETY: 標準 COM `IFileOpenDialog` 資料夾選擇對話框流程（COM 由 `_com` 成對初始化／釋放），
     // 取得之 `PWSTR` 以 `CoTaskMemFree` 釋放；`title_w` 存活至函式結束。
     unsafe {
@@ -579,7 +602,7 @@ pub fn pick_folder_dialog(title: &str) -> Option<std::path::PathBuf> {
             let _ = dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
         }
         let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
-        dialog.Show(None).ok()?;
+        dialog.Show(owner).ok()?;
         let item = dialog.GetResult().ok()?;
         let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
         let path_str = pwstr.to_string().ok();

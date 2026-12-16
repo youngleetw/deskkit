@@ -4,20 +4,27 @@
 
 #![allow(unsafe_code)]
 
-use deskkit_common::{ColorRgba, TINT_SWATCHES, ThemeMode, WidgetToneConfig, hsl_to_rgba};
+use deskkit_common::{
+    ColorRgba, TINT_SWATCHES, ThemeMode, WidgetToneConfig, font_display_name, hsl_to_rgba,
+    sanitize_font_family,
+};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-    ID2D1DeviceContext, ID2D1RenderTarget,
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1DeviceContext, ID2D1RenderTarget,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows_numerics::Vector2;
 
+use super::font_ui;
 pub use super::tone_model::{
     PREVIEW_ROW_H, SLIDER_ROW_H, SWATCH_DIAMETER, SWATCH_PITCH, SWATCH_ROW_H, ToneSliderKind,
-    ToneTarget, apply_slider_ratio, step_slider, tone_summary_text, widget_tone_card_height,
+    ToneTarget, apply_slider_ratio, step_slider, tone_summary_text,
 };
 use super::{
     ButtonKind, CARD_PAD, CONTROL_H, HitId, HitZone, ManagerUiState, PageCtx, ROW_H, ROW_H_CAPTION,
@@ -25,6 +32,7 @@ use super::{
 };
 use crate::RenderError;
 use crate::theme::ThemePalette;
+use crate::typography::FontSystem;
 
 /// 滑桿軌道寬度（DIP）與右側等寬讀數寬度（DIP）。
 const SLIDER_TRACK_W: f32 = 216.0;
@@ -110,11 +118,15 @@ pub unsafe fn paint_global_tone_group(
     }
 }
 
-/// 繪製單一小工具設定頁的「卡片色調」群組（支援「跟隨全域」與「自訂」獨立覆寫）。
+/// 繪製單一小工具設定頁合併後的「卡片外觀」群組（色調覆寫 + 字型覆寫 + 區塊內即時預覽，對應 B3）。
+///
+/// 合併原「卡片色調」與「卡片字型」兩個獨立區塊為單一卡片，並將即時質感與字型預覽固定在區塊底部，
+/// 讓調整滑桿與切換字型時不必捲回頁首即可一眼看到兩者疊加效果。
 ///
 /// # Safety
 /// 呼叫端必須確保 `page.ctx` 位於有效的 Direct2D `BeginDraw`/`EndDraw` 區間內。
-pub unsafe fn paint_widget_tone_group(
+#[allow(clippy::too_many_lines)]
+pub unsafe fn paint_widget_appearance_group(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
     w_idx: usize,
@@ -123,137 +135,158 @@ pub unsafe fn paint_widget_tone_group(
     let Some(entry) = ui.widgets.get(w_idx).cloned() else {
         return Ok(y);
     };
-    let custom = entry.tone_override.is_some();
+    let tone_custom = !ui.system_high_contrast && entry.tone_override.is_some();
     let effective_tone = entry.tone_override.unwrap_or(ui.widget_tone);
+    let font_custom_family = entry.font_override.clone();
+    let font_custom = font_custom_family.is_some();
+    let effective_font = font_custom_family
+        .as_deref()
+        .unwrap_or(ui.widget_font.as_str())
+        .to_string();
+
+    let inner_left = page.x0 + CARD_PAD;
+    let right = page.x1 - CARD_PAD;
+    let inner_w = (right - inner_left).max(120.0);
+
+    let _ = font_ui::ensure_specimen_fonts(page, ui);
+    let specimen = ui.specimen_fonts.take();
+    let fonts = specimen.as_ref().map(|(_, f)| f);
+
+    let tone_section_h = if ui.system_high_contrast {
+        ROW_H_CAPTION
+    } else if tone_custom {
+        ROW_H + SWATCH_ROW_H + SLIDER_ROW_H * 3.0
+    } else {
+        ROW_H
+    };
+
+    let (font_pills, font_rel, font_pills_h) = if let Some(fam) = font_custom_family.as_deref() {
+        let pills = font_ui::build_font_pills(ui, fam, Some(w_idx));
+        let (rel, h) = font_ui::layout_font_pills(page, fonts, &pills, inner_w);
+        (pills, rel, h + font_ui::PILL_BLOCK_PAD_Y * 2.0)
+    } else {
+        (Vec::new(), Vec::new(), 0.0)
+    };
+    let font_caption = font_ui::widget_font_caption(ui, font_custom_family.as_deref());
+    let mode_labels = ["跟隨全域", "自訂"];
+    let font_source_h = page.choice_row_height_captioned("字型來源", &font_caption, &mode_labels);
+    let show_inline_preview = tone_custom || font_custom;
+    let preview_h = if show_inline_preview {
+        PREVIEW_ROW_H
+    } else {
+        0.0
+    };
+    let card_h = tone_section_h + font_source_h + font_pills_h + preview_h;
 
     // SAFETY: 呼叫端確保位於有效 Direct2D 繪製階段。
-    unsafe {
-        let y = page.group_header("卡片色調", y)?;
+    let result = unsafe {
+        let mut cur_y = page.group_header("卡片外觀", y)?;
+        page.card(cur_y, card_h)?;
+
+        // 上半部：色調來源（與色盤／滑桿）
         if ui.system_high_contrast {
-            page.card(y, ROW_H_CAPTION)?;
             page.row_label(
-                y,
+                cur_y,
                 ROW_H_CAPTION,
-                page.x1 - CARD_PAD,
-                "個別色調覆寫",
+                right,
+                "色調來源",
                 "由系統高對比控制",
                 page.colors.text_secondary,
             )?;
-            return Ok(y + ROW_H_CAPTION);
+            cur_y += ROW_H_CAPTION;
+        } else {
+            let tone_anim = ui.spring_value(
+                &format!("w_tone_mode:{w_idx}"),
+                if tone_custom { 1.0 } else { 0.0 },
+            );
+            let zones = page.choice_row(cur_y, "色調來源", &mode_labels, tone_anim, 0.0)?;
+            for (i, rect) in zones.into_iter().enumerate() {
+                ui.hits.push(HitZone {
+                    id: HitId::WidgetToneMode(w_idx, i),
+                    rect,
+                });
+            }
+            cur_y += ROW_H;
+            if tone_custom {
+                let target = ToneTarget::Widget(w_idx);
+                page.divider(cur_y)?;
+                paint_swatch_row(page, ui, target, effective_tone, cur_y)?;
+                cur_y += SWATCH_ROW_H;
+                page.divider(cur_y)?;
+                paint_slider_row(page, ui, target, ToneSliderKind::Hue, effective_tone, cur_y)?;
+                cur_y += SLIDER_ROW_H;
+                page.divider(cur_y)?;
+                paint_slider_row(
+                    page,
+                    ui,
+                    target,
+                    ToneSliderKind::Strength,
+                    effective_tone,
+                    cur_y,
+                )?;
+                cur_y += SLIDER_ROW_H;
+                page.divider(cur_y)?;
+                paint_slider_row(
+                    page,
+                    ui,
+                    target,
+                    ToneSliderKind::Opacity,
+                    effective_tone,
+                    cur_y,
+                )?;
+                cur_y += SLIDER_ROW_H;
+            }
         }
 
-        let card_h = widget_tone_card_height(custom, false);
-        page.card(y, card_h)?;
-
-        let mode_labels = ["跟隨全域", "自訂"];
-        let mode_anim = ui.spring_value(
-            &format!("w_tone_mode:{w_idx}"),
-            if custom { 1.0 } else { 0.0 },
+        // 中半部：字型來源（與自訂字型膠囊）
+        page.divider(cur_y)?;
+        let font_anim = ui.spring_value(
+            &format!("w_font_mode:{w_idx}"),
+            if font_custom { 1.0 } else { 0.0 },
         );
-        let zones = page.choice_row(y, "色調來源", &mode_labels, mode_anim, 0.0)?;
-        for (i, rect) in zones.into_iter().enumerate() {
+        let font_zones =
+            page.choice_row_captioned(cur_y, "字型來源", &font_caption, &mode_labels, font_anim)?;
+        for (m_i, rect) in font_zones.into_iter().enumerate() {
             ui.hits.push(HitZone {
-                id: HitId::WidgetToneMode(w_idx, i),
+                id: HitId::WidgetFontMode(w_idx, m_i),
                 rect,
             });
         }
+        cur_y += font_source_h;
 
-        if !custom {
-            return Ok(y + card_h);
+        if font_custom {
+            page.divider(cur_y)?;
+            font_ui::draw_font_pill_block(
+                page,
+                ui,
+                fonts,
+                &font_pills,
+                &font_rel,
+                inner_left,
+                cur_y + font_ui::PILL_BLOCK_PAD_Y,
+            )?;
+            cur_y += font_pills_h;
         }
 
-        let target = ToneTarget::Widget(w_idx);
-        let mut cy = y + ROW_H;
-        page.divider(cy)?;
-        paint_swatch_row(page, ui, target, effective_tone, cy)?;
-        cy += SWATCH_ROW_H;
-        page.divider(cy)?;
-        paint_slider_row(page, ui, target, ToneSliderKind::Hue, effective_tone, cy)?;
-        cy += SLIDER_ROW_H;
-        page.divider(cy)?;
-        paint_slider_row(
-            page,
-            ui,
-            target,
-            ToneSliderKind::Strength,
-            effective_tone,
-            cy,
-        )?;
-        cy += SLIDER_ROW_H;
-        page.divider(cy)?;
-        paint_slider_row(
-            page,
-            ui,
-            target,
-            ToneSliderKind::Opacity,
-            effective_tone,
-            cy,
-        )?;
-        cy += SLIDER_ROW_H;
-        page.divider(cy)?;
-        paint_widget_tone_reset_row(page, ui, target, effective_tone, cy)?;
-        Ok(y + card_h)
-    }
-}
-
-/// 繪製單一小工具色調覆寫卡片底部的摘要與「還原預設」列。
-unsafe fn paint_widget_tone_reset_row(
-    page: &PageCtx<'_>,
-    ui: &mut ManagerUiState,
-    target: ToneTarget,
-    tone: WidgetToneConfig,
-    y: f32,
-) -> Result<(), RenderError> {
-    let is_neutral = tone.is_neutral();
-    let reset_id = HitId::ToneReset(target);
-    // SAFETY: 呼叫端確保位於有效 Direct2D 繪製階段。
-    unsafe {
-        let btn_rect = if is_neutral {
-            let btn = page.button_right(
-                page.x1 - CARD_PAD,
-                y + (ROW_H - CONTROL_H) * 0.5,
-                CONTROL_H,
-                "還原預設",
-                ButtonKind::Disabled,
-                false,
+        // 下半部：固定在區塊內的即時外觀預覽（同時呈現目前色調與字型）
+        if show_inline_preview {
+            page.divider(cur_y)?;
+            paint_live_preview_row_for(
+                page,
+                ui,
+                ToneTarget::Widget(w_idx),
+                effective_tone,
+                fonts,
+                &effective_font,
+                tone_custom,
+                cur_y,
             )?;
-            ui.inert_hits.push(HitZone {
-                id: reset_id,
-                rect: btn,
-            });
-            btn
-        } else {
-            let btn = page.button_right(
-                page.x1 - CARD_PAD,
-                y + (ROW_H - CONTROL_H) * 0.5,
-                CONTROL_H,
-                "還原預設",
-                ButtonKind::Normal,
-                ui.hovered.as_ref() == Some(&reset_id),
-            )?;
-            ui.hits.push(HitZone {
-                id: reset_id,
-                rect: btn,
-            });
-            btn
-        };
-        let summary = tone_summary_text(tone);
-        draw_ui_text(
-            page.ctx,
-            page.dwrite(),
-            &summary,
-            12.0,
-            400,
-            D2D_RECT_F {
-                left: page.x0 + CARD_PAD,
-                top: y,
-                right: (btn_rect.left - 12.0).max(page.x0 + CARD_PAD + 20.0),
-                bottom: y + ROW_H,
-            },
-            page.colors.text_secondary,
-            0,
-        )
-    }
+            cur_y += preview_h;
+        }
+        Ok(cur_y)
+    };
+    ui.specimen_fonts = specimen;
+    result
 }
 
 /// 繪製單一精選色盤圓點（含懸停微環、原色稜鏡漸層與選中白點）。
@@ -747,6 +780,13 @@ unsafe fn paint_slider_row(
                 };
                 ctx.FillRoundedRectangle(&raw const rr, &solid(ctx, colors.seg_track)?);
                 if ratio > 0.005 {
+                    let fill_col = if tone.enabled {
+                        active_col
+                    } else if dark_ui {
+                        ColorRgba::new(0.58, 0.60, 0.66, 0.45)
+                    } else {
+                        ColorRgba::new(0.52, 0.54, 0.60, 0.42)
+                    };
                     let fill_rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: track_left,
@@ -757,7 +797,7 @@ unsafe fn paint_slider_row(
                         radiusX: track_r,
                         radiusY: track_r,
                     };
-                    ctx.FillRoundedRectangle(&raw const fill_rr, &solid(ctx, active_col)?);
+                    ctx.FillRoundedRectangle(&raw const fill_rr, &solid(ctx, fill_col)?);
                 }
             }
             ToneSliderKind::Opacity => {
@@ -951,12 +991,14 @@ pub unsafe fn draw_preview_wallpaper_stage(
     }
 }
 
-/// 繪製迷你桌布背景與其上的色調小工具卡片縮影。
+/// 繪製迷你桌布背景與其上的色調＋字型小工具卡片縮影。
 #[allow(clippy::too_many_lines)]
 unsafe fn draw_mini_preview_card(
     page: &PageCtx<'_>,
     theme: ThemeMode,
     tone: WidgetToneConfig,
+    fonts: Option<&FontSystem>,
+    font_family: &str,
     preview_rect: D2D_RECT_F,
 ) -> Result<(), RenderError> {
     let ctx = page.ctx;
@@ -1107,21 +1149,59 @@ unsafe fn draw_mini_preview_card(
             }
         }
 
-        draw_ui_text(
-            ctx,
-            page.dwrite(),
-            "72%",
-            10.5,
-            600,
-            D2D_RECT_F {
-                left: mini.left + 30.0,
-                top: mini.top + 3.0,
-                right: mini.right - 8.0,
-                bottom: mini.top + 18.0,
-            },
-            card_pal.text_primary,
-            0,
-        )?;
+        let label_rect = D2D_RECT_F {
+            left: mini.left + 30.0,
+            top: mini.top + 3.0,
+            right: mini.right - 8.0,
+            bottom: mini.top + 19.0,
+        };
+        let clean_fam = sanitize_font_family(font_family);
+        let fam_opt = (!clean_fam.is_empty()).then_some(clean_fam.as_str());
+        let drew_custom = if let (Some(fs), Some(fam)) = (fonts, fam_opt) {
+            if let Ok(format) =
+                fs.create_format_for_family(&page.gpu.dwrite_factory, Some(fam), 11.0, 600)
+            {
+                let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let wide: Vec<u16> = "Aa 72%".encode_utf16().collect();
+                if let Ok(layout) = page.gpu.dwrite_factory.CreateTextLayout(
+                    &wide,
+                    &format,
+                    (label_rect.right - label_rect.left).max(1.0),
+                    (label_rect.bottom - label_rect.top).max(1.0),
+                ) {
+                    fs.refine_custom_layout(&layout, &wide, 11.0, true);
+                    ctx.DrawTextLayout(
+                        Vector2 {
+                            X: label_rect.left,
+                            Y: label_rect.top,
+                        },
+                        &layout,
+                        &solid(ctx, card_pal.text_primary)?,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !drew_custom {
+            draw_ui_text(
+                ctx,
+                page.dwrite(),
+                "Aa 72%",
+                11.0,
+                600,
+                label_rect,
+                card_pal.text_primary,
+                0,
+            )?;
+        }
         let bar_y = mini.bottom - 9.0;
         let bar_track = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
@@ -1149,11 +1229,44 @@ unsafe fn draw_mini_preview_card(
     Ok(())
 }
 
-/// 繪製底部即時毛玻璃質感預覽列（迷你桌布背景 + 實際套用 `ThemePalette::apply_widget_tone` 的卡片 + 還原預設按鈕）。
+/// 繪製底部即時毛玻璃質感與字型預覽列（供全域「小工具色調」呼叫）。
 unsafe fn paint_live_preview_row(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
     tone: WidgetToneConfig,
+    y: f32,
+) -> Result<(), RenderError> {
+    let font_family = ui.widget_font.clone();
+    let _ = font_ui::ensure_specimen_fonts(page, ui);
+    let specimen = ui.specimen_fonts.take();
+    let fonts = specimen.as_ref().map(|(_, f)| f);
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    let res = unsafe {
+        paint_live_preview_row_for(
+            page,
+            ui,
+            ToneTarget::Global,
+            tone,
+            fonts,
+            &font_family,
+            true,
+            y,
+        )
+    };
+    ui.specimen_fonts = specimen;
+    res
+}
+
+/// 繪製全域或單一小工具即時外觀預覽列（同時套用色調、不透明度與目前生效字型）。
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+unsafe fn paint_live_preview_row_for(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    target: ToneTarget,
+    tone: WidgetToneConfig,
+    fonts: Option<&FontSystem>,
+    font_family: &str,
+    show_reset: bool,
     y: f32,
 ) -> Result<(), RenderError> {
     let ctx = page.ctx;
@@ -1167,47 +1280,73 @@ unsafe fn paint_live_preview_row(
 
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        draw_mini_preview_card(page, ui.theme, tone, preview_rect)?;
+        draw_mini_preview_card(page, ui.theme, tone, fonts, font_family, preview_rect)?;
 
-        let is_neutral = tone.is_neutral();
-        let reset_id = HitId::ToneReset(ToneTarget::Global);
-        let btn_rect = if is_neutral {
-            let btn = page.button_right(
-                page.x1 - CARD_PAD,
-                y + (PREVIEW_ROW_H - CONTROL_H) * 0.5,
-                CONTROL_H,
-                "還原預設",
-                ButtonKind::Disabled,
-                false,
-            )?;
-            ui.inert_hits.push(HitZone {
-                id: reset_id,
-                rect: btn,
-            });
-            btn
+        let reset_left = if show_reset {
+            let is_neutral = tone.is_neutral();
+            let reset_id = HitId::ToneReset(target);
+            let btn_rect = if is_neutral {
+                let btn = page.button_right(
+                    page.x1 - CARD_PAD,
+                    y + (PREVIEW_ROW_H - CONTROL_H) * 0.5,
+                    CONTROL_H,
+                    "還原預設",
+                    ButtonKind::Disabled,
+                    false,
+                )?;
+                ui.inert_hits.push(HitZone {
+                    id: reset_id,
+                    rect: btn,
+                });
+                btn
+            } else {
+                let btn = page.button_right(
+                    page.x1 - CARD_PAD,
+                    y + (PREVIEW_ROW_H - CONTROL_H) * 0.5,
+                    CONTROL_H,
+                    "還原預設",
+                    ButtonKind::Normal,
+                    ui.hovered.as_ref() == Some(&reset_id),
+                )?;
+                ui.hits.push(HitZone {
+                    id: reset_id,
+                    rect: btn,
+                });
+                btn
+            };
+            btn_rect.left - 12.0
         } else {
-            let btn = page.button_right(
-                page.x1 - CARD_PAD,
-                y + (PREVIEW_ROW_H - CONTROL_H) * 0.5,
-                CONTROL_H,
-                "還原預設",
-                ButtonKind::Normal,
-                ui.hovered.as_ref() == Some(&reset_id),
-            )?;
-            ui.hits.push(HitZone {
-                id: reset_id,
-                rect: btn,
-            });
-            btn
+            page.x1 - CARD_PAD
         };
 
-        let summary = tone_summary_text(tone);
+        let clean_font = sanitize_font_family(font_family);
+        let font_label = if clean_font.is_empty() {
+            "系統預設".to_string()
+        } else {
+            font_display_name(&clean_font).to_string()
+        };
+        let is_widget = matches!(target, ToneTarget::Widget(_));
+        let heading = if is_widget {
+            "即時外觀預覽"
+        } else {
+            "即時質感預覽"
+        };
+        let summary = if is_widget {
+            let short_tone = if tone.is_neutral() {
+                "預設色調".to_string()
+            } else {
+                tone_summary_text(tone)
+            };
+            format!("{short_tone} · 字型：{font_label}")
+        } else {
+            tone_summary_text(tone)
+        };
         let text_left = preview_rect.right + 14.0;
-        let text_right = (btn_rect.left - 12.0).max(text_left + 20.0);
+        let text_right = reset_left.max(text_left + 20.0);
         draw_ui_text(
             ctx,
             page.dwrite(),
-            "即時質感預覽",
+            heading,
             12.5,
             600,
             D2D_RECT_F {

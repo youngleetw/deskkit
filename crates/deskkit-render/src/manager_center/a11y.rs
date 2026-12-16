@@ -270,6 +270,9 @@ fn hit_key(hit: &HitId) -> String {
         HitId::ConfigNumberDec(w, k) => format!("w{w}:cfg:{k}:dec"),
         HitId::ConfigNumberInc(w, k) => format!("w{w}:cfg:{k}:inc"),
         HitId::ConfigTextEdit(w, k) => format!("w{w}:cfg:{k}:edit"),
+        HitId::InlineEditReveal => "inline:reveal".to_string(),
+        HitId::InlineEditCommit => "inline:commit".to_string(),
+        HitId::InlineEditCancel => "inline:cancel".to_string(),
         HitId::WidgetAction(w, a) => format!("w{w}:action:{a}"),
         HitId::WidgetUninstall(w) => format!("w{w}:uninstall"),
         HitId::WelcomeDismiss => "welcome".to_string(),
@@ -279,6 +282,8 @@ fn hit_key(hit: &HitId) -> String {
         HitId::OpenStartupSettings => "startup-settings".to_string(),
         HitId::UndoRemoval => "undo".to_string(),
         HitId::UndoCategoryDelete => "undo:category".to_string(),
+        HitId::UndoFontRemove => "undo:font".to_string(),
+        HitId::UndoResetLayout => "undo:layout".to_string(),
         HitId::ConsentInstall => "consent:install".to_string(),
         HitId::ConsentCancel => CONSENT_CANCEL_KEY.to_string(),
         HitId::GalleryAdd(w, s) => format!("g{w}:size:{s}"),
@@ -312,6 +317,7 @@ fn hit_key(hit: &HitId) -> String {
         }
         HitId::ImportFontFile => "font:import".to_string(),
         HitId::RemoveImportedFont(name) => format!("font:remove:{name}"),
+        HitId::ToggleFontLinks => "font:links:toggle".to_string(),
         HitId::OpenRecommendedFont(idx) => format!("font:rec:{idx}"),
         HitId::WidgetFontMode(w, m) => format!("w{w}:font:mode:{m}"),
         HitId::WidgetFont(w, fam) => {
@@ -488,12 +494,19 @@ fn describe_font_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description
                 .iter()
                 .find(|e| e.file_name == *file_name)
                 .map_or(file_name.as_str(), |e| e.family_name.as_str());
-            let in_use = super::font_ui::font_usage_count(ui, fam) > 0;
             Description::button(
-                format!("移除「{fam}」{}", if in_use { "…" } else { "" }),
-                "刪除這個匯入的字型檔；仍有小工具使用時會先確認，那些小工具會改用系統預設字型",
+                format!("移除「{fam}」"),
+                "移除這個匯入的字型檔（可於底部提示一鍵復原）",
             )
         }
+        HitId::ToggleFontLinks => Description::button(
+            if ui.font_links_expanded {
+                "收合精選開源字型下載頁"
+            } else {
+                "展開取得更多字型…"
+            },
+            "檢視或隱藏精選開源字型官方下載連結",
+        ),
         HitId::OpenRecommendedFont(idx) => {
             let rec = deskkit_common::RECOMMENDED_OPEN_SOURCE_FONTS.get(*idx);
             let name = rec.map_or("開源字型", |r| r.display_name);
@@ -628,9 +641,10 @@ fn describe_package_button(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
             Description::button("開啟 Windows 啟動設定", "在那裡把 DeskKit 切換為「開啟」")
         }
         HitId::UndoRemoval => Description::button(
-            ui.undo
-                .as_ref()
-                .map_or_else(|| "復原".to_string(), |u| format!("復原移除「{}」", u.name)),
+            ui.undo.as_ref().map_or_else(
+                || "復原".to_string(),
+                |u| format!("復原解除安裝「{}」", u.name),
+            ),
             "",
         ),
         HitId::UndoCategoryDelete => Description::button(
@@ -640,6 +654,29 @@ fn describe_package_button(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
             ),
             "",
         ),
+        HitId::UndoFontRemove => Description::button(
+            ui.undo_font.as_ref().map_or_else(
+                || "復原".to_string(),
+                |u| format!("復原字型「{}」", u.entry.family_name),
+            ),
+            "",
+        ),
+        HitId::UndoResetLayout => {
+            Description::button("復原重新排列小工具", "將桌面小工具還原到重新排列前的位置")
+        }
+        HitId::InlineEditReveal => {
+            let revealed = ui.inline_edit.as_ref().is_some_and(|e| e.revealed);
+            Description::button(
+                if revealed {
+                    "隱藏密鑰"
+                } else {
+                    "顯示密鑰"
+                },
+                "切換輸入欄位中的遮罩顯示",
+            )
+        }
+        HitId::InlineEditCommit => Description::button("儲存設定", "儲存目前輸入的內容（Enter）"),
+        HitId::InlineEditCancel => Description::button("取消編輯", "放棄修改並關閉輸入欄（Esc）"),
         HitId::ConsentInstall => Description::button("安裝", "只安裝你信任的來源"),
         HitId::ConsentCancel => Description::button("取消", "不安裝，關閉此面板"),
         HitId::CloseButton => Description::button("關閉", "關閉管理中心（Esc）"),
@@ -717,20 +754,7 @@ fn describe_widget_control(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
             )
         }
         HitId::ConfigNumberDec(w, k) | HitId::ConfigNumberInc(w, k) => {
-            let (label, _) = config_label(ui, *w, k);
-            let (name, unit) = split_label_unit(&label);
-            let value = config_value(ui, *w, k).unwrap_or_default();
-            let verb = if matches!(hit, HitId::ConfigNumberInc(..)) {
-                "增加"
-            } else {
-                "減少"
-            };
-            let help = if unit.is_empty() {
-                format!("目前 {value}")
-            } else {
-                format!("目前 {value} {unit}")
-            };
-            Description::button(format!("{verb}「{name}」"), help)
+            describe_number_config(ui, *w, k, matches!(hit, HitId::ConfigNumberInc(..)))
         }
         HitId::ConfigTextEdit(w, k) => {
             let (label, _) = config_label(ui, *w, k);
@@ -743,7 +767,7 @@ fn describe_widget_control(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
             } else {
                 value
             };
-            Description::button(format!("{label}：編輯…"), shown)
+            Description::button(format!("{label}：編輯"), shown)
         }
         HitId::WidgetAction(w, a) => {
             let manifest = &ui.widgets.get(*w)?.manifest;
@@ -762,7 +786,10 @@ fn describe_widget_control(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
         HitId::WidgetUninstall(w) => {
             let name = widget_name(ui, *w);
             if ui.active_tab == MANAGER_FIRST_WIDGET_TAB + w {
-                Description::button("解除安裝小工具", format!("解除安裝並移除「{name}」"))
+                Description::button(
+                    deskkit_common::ui_copy::LABEL_UNINSTALL_WIDGET,
+                    format!("解除安裝「{name}」"),
+                )
             } else {
                 Description::button(format!("解除安裝「{name}」"), "")
             }
@@ -770,6 +797,19 @@ fn describe_widget_control(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
         _ => return None,
     };
     Some(d)
+}
+
+fn describe_number_config(ui: &ManagerUiState, w: usize, k: &str, is_inc: bool) -> Description {
+    let (label, _) = config_label(ui, w, k);
+    let (name, unit) = split_label_unit(&label);
+    let value = config_value(ui, w, k).unwrap_or_default();
+    let verb = if is_inc { "增加" } else { "減少" };
+    let help = if unit.is_empty() {
+        format!("目前 {value}")
+    } else {
+        format!("目前 {value} {unit}")
+    };
+    Description::button(format!("{verb}「{name}」"), help)
 }
 
 /// 色調自訂控制項（色盤、滑桿、還原與來源切換）。
@@ -958,7 +998,9 @@ fn visual_and_ring(hit: &HitId, bounds: FocusRect, role: Role) -> (FocusRect, Ri
                 radius: SIDEBAR_PILL_RADIUS,
             },
         ),
-        (_, Role::ListItem) => (bounds, RingShape::Inset { radius: 8.0 }),
+        (HitId::ToggleFontLinks, _) | (_, Role::ListItem) => {
+            (bounds, RingShape::Inset { radius: 8.0 })
+        }
         (HitId::CloseButton, _) => (bounds, RingShape::Outset { radius: 10.0 }),
         // 縮圖的焦點環沿著縮小後的卡片圓角
         (HitId::GalleryAdd(..), _) => (

@@ -393,6 +393,8 @@ impl WindowRuntime<'_, '_> {
             background: gallery_paint::search_fill(&colors),
             text: colors.text_primary,
         });
+        // 在 `place()` / `focus()` 觸發同步 `WM_CTLCOLOREDIT` 前先同步無鎖色彩表（對應 P0-2）
+        self.edit_colors.set_search(field.color_snapshot());
         #[allow(clippy::cast_precision_loss)]
         let line_dip = (field.line_px() as f32) / scale;
         let text = gallery_paint::search_text_rect(field_rect, line_dip + 2.0 / scale);
@@ -409,9 +411,12 @@ impl WindowRuntime<'_, '_> {
         }
         let wants_focus = self.ui.focus.current.as_deref() == Some(SEARCH_KEY);
         if wants_focus && !field.has_focus() {
+            // 同步更新 `search_focused`：避免 `SetFocus` 觸發重入 `EN_SETFOCUS` 被 `try_borrow_mut` 略過（對應 P0-2）
+            self.ui.search_focused = true;
             field.focus();
             field.select_all();
         } else if !wants_focus && field.has_focus() {
+            self.ui.search_focused = false;
             search_field::focus_window(hwnd);
         }
     }
@@ -455,7 +460,7 @@ impl WindowRuntime<'_, '_> {
             if let Some(mut stats) = self.thumb_clock.settle(Instant::now(), count, bytes) {
                 stats.cached = self.ui.thumbs.len();
                 stats.cpu_bytes = self.ui.thumbs.cpu_bytes();
-                let _ = (self.callbacks.on_event)(ManagerHostEvent::ThumbnailsSettled(stats));
+                let _ = (self.on_event)(ManagerHostEvent::ThumbnailsSettled(stats));
             }
         }
     }
@@ -480,7 +485,7 @@ impl WindowRuntime<'_, '_> {
             config_values: entry.config_values.clone(),
             result: None,
         };
-        let _ = (self.callbacks.on_event)(ManagerHostEvent::RenderThumbnail(&mut request));
+        let _ = (self.on_event)(ManagerHostEvent::RenderThumbnail(&mut request));
         thumb_state_from(
             request
                 .result

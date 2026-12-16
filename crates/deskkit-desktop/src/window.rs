@@ -451,6 +451,38 @@ impl WidgetWindow {
         }
     }
 
+    /// 將此小工具視窗壓回桌面底層（非 Peek 模式下位於所有一般應用程式之下）。
+    pub fn send_to_bottom(&self) {
+        // SAFETY: `self.hwnd` 於 `Self` 存活期間有效。
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_BOTTOM),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// Peek 模式下將正在拖移的視窗置於同層最前，確保不會滑到其他偷看中的卡片底下。
+    pub fn raise_in_peek(&self) {
+        // SAFETY: `self.hwnd` 於 `Self` 存活期間有效。
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     /// 設定是否鎖定佈局（鎖定時禁止滑鼠拖移，保留所有按鈕點擊互動）。
     pub fn set_locked(&mut self, locked: bool) {
         // SAFETY: `self.state_ptr` 在 `self` 存活期間保證有效。
@@ -510,7 +542,7 @@ impl WidgetWindow {
         }
     }
 
-    /// 以零重繪方式將卡片移動至指定矩形（卡片座標；並依需要重新壓回 `HWND_BOTTOM`）。
+    /// 以零重繪方式將卡片移動至指定矩形（卡片座標；非 Peek 模式壓回 `HWND_BOTTOM`，Peek 模式維持 `HWND_TOPMOST`）。
     pub fn move_to(&self, rect: RectI32) {
         let o = self.outset_px();
         let rect = RectI32::new(
@@ -521,12 +553,17 @@ impl WidgetWindow {
         );
         // SAFETY: `self.hwnd` 於 `Self` 存活期間有效。
         unsafe {
+            let z_after = if !self.state_ptr.is_null() && (*self.state_ptr).peeking {
+                HWND_TOPMOST
+            } else {
+                HWND_BOTTOM
+            };
             if !self.state_ptr.is_null() {
                 (*self.state_ptr).current_win_rect = rect;
             }
             let _ = SetWindowPos(
                 self.hwnd,
-                Some(HWND_BOTTOM),
+                Some(z_after),
                 rect.x,
                 rect.y,
                 rect.width,
@@ -1057,6 +1094,63 @@ unsafe extern "system" fn widget_wnd_proc(
     }
 }
 
+/// 拖移開始／結束時的確定性 Z-Order 調整動作（純資料指令，便於單元測試驗證疊放不變式）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragZOrderOp {
+    /// 將指定索引的小工具視窗壓至桌面底層（`HWND_BOTTOM`）
+    SendWidgetToBottom(usize),
+    /// Peek 模式下將指定索引的小工具視窗置於同層最前（`HWND_TOPMOST`）
+    RaiseWidgetInPeek(usize),
+    /// 將落點預覽框固定插在被拖移卡片的正下方（`SetWindowPos(preview, dragged_hwnd, ...)`）
+    PlacePreviewAfterDragged(usize),
+    /// 將落點預覽框壓回桌面底層（`HWND_BOTTOM`）
+    SendPreviewToBottom,
+}
+
+/// 規劃「開始拖移第 `dragged_idx` 張卡片」時的確定性 Z-Order 序列：
+///
+/// - **一般模式（`!peeking`）**：先將被拖移卡片壓至底層（保證低於所有一般應用程式），
+///   再將落點預覽框緊插於被拖移卡片正下方，最後將其餘 DeskKit 卡片逐一壓至更底層。
+///   最終由上而下疊放順序必為：`一般應用程式 > 被拖移卡片 > 落點預覽框 > 其他 DeskKit 卡片`。
+/// - **Peek 模式（`peeking`）**：將被拖移卡片提至 `HWND_TOPMOST` 同層最前，再將預覽框緊插其正下方。
+#[must_use]
+pub fn plan_drag_start_z_order(
+    widget_count: usize,
+    dragged_idx: usize,
+    peeking: bool,
+) -> Vec<DragZOrderOp> {
+    if dragged_idx >= widget_count {
+        return Vec::new();
+    }
+    let mut ops = Vec::with_capacity(widget_count + 1);
+    if peeking {
+        ops.push(DragZOrderOp::RaiseWidgetInPeek(dragged_idx));
+        ops.push(DragZOrderOp::PlacePreviewAfterDragged(dragged_idx));
+    } else {
+        ops.push(DragZOrderOp::SendWidgetToBottom(dragged_idx));
+        ops.push(DragZOrderOp::PlacePreviewAfterDragged(dragged_idx));
+        for idx in 0..widget_count {
+            if idx != dragged_idx {
+                ops.push(DragZOrderOp::SendWidgetToBottom(idx));
+            }
+        }
+    }
+    ops
+}
+
+/// 規劃「結束拖移並落定」時的 Z-Order 還原序列（一般模式將卡片與預覽框一併壓回底層）。
+#[must_use]
+pub fn plan_drag_end_z_order(dragged_idx: usize, peeking: bool) -> Vec<DragZOrderOp> {
+    if peeking {
+        vec![DragZOrderOp::SendPreviewToBottom]
+    } else {
+        vec![
+            DragZOrderOp::SendWidgetToBottom(dragged_idx),
+            DragZOrderOp::SendPreviewToBottom,
+        ]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1073,5 +1167,60 @@ mod tests {
         assert!(point_inside_rounded_rect(80.0, 80.0, 160.0, 160.0, 20.0));
         assert!(point_inside_rounded_rect(80.0, 2.0, 160.0, 160.0, 20.0));
         assert!(point_inside_rounded_rect(10.0, 10.0, 160.0, 160.0, 20.0));
+    }
+
+    #[test]
+    fn drag_start_z_order_places_dragged_above_preview_and_siblings_below_normal_apps() {
+        // 模擬視窗堆疊（index 0 = 最上層，尾端 = 最底層）：
+        // 初始：一般 App 在最上層，後面是 3 張卡片與落點預覽框（故意把預覽框放最上面測試重排）
+        let mut stack = vec!["app", "preview", "w2", "w1", "w0"];
+        let apply = |stack: &mut Vec<&str>, op: DragZOrderOp| match op {
+            DragZOrderOp::SendWidgetToBottom(i) => {
+                let name = ["w0", "w1", "w2"][i];
+                stack.retain(|&s| s != name);
+                stack.push(name);
+            }
+            DragZOrderOp::RaiseWidgetInPeek(i) => {
+                let name = ["w0", "w1", "w2"][i];
+                stack.retain(|&s| s != name);
+                stack.insert(0, name);
+            }
+            DragZOrderOp::PlacePreviewAfterDragged(i) => {
+                let name = ["w0", "w1", "w2"][i];
+                stack.retain(|&s| s != "preview");
+                if let Some(pos) = stack.iter().position(|&s| s == name) {
+                    stack.insert(pos + 1, "preview");
+                }
+            }
+            DragZOrderOp::SendPreviewToBottom => {
+                stack.retain(|&s| s != "preview");
+                stack.push("preview");
+            }
+        };
+
+        for op in plan_drag_start_z_order(3, 0, false) {
+            apply(&mut stack, op);
+        }
+        // 一般 App 必仍在最上層，接著依序為被拖移卡片 w0 → 預覽框 → 其他卡片
+        assert_eq!(stack[0], "app");
+        assert_eq!(stack[1], "w0");
+        assert_eq!(stack[2], "preview");
+        assert_eq!(&stack[3..], &["w1", "w2"]);
+
+        for op in plan_drag_end_z_order(0, false) {
+            apply(&mut stack, op);
+        }
+        assert_eq!(stack[0], "app");
+        assert_eq!(stack.last(), Some(&"preview"));
+
+        // Peek 模式：被拖移卡片提至最上層，預覽框緊接其正下方
+        assert_eq!(
+            plan_drag_start_z_order(3, 1, true),
+            vec![
+                DragZOrderOp::RaiseWidgetInPeek(1),
+                DragZOrderOp::PlacePreviewAfterDragged(1),
+            ]
+        );
+        assert_eq!(plan_drag_start_z_order(2, 5, false), Vec::new());
     }
 }

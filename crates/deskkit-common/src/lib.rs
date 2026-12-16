@@ -51,6 +51,9 @@ pub mod tone;
 /// 小工具類別標籤與使用者自訂類別模型（內建類別、Manifest 標籤、自訂類別與單一卡片覆寫）。
 pub mod category;
 
+/// 全程式共用的介面用詞常數與外觀主題顯示名稱。
+pub mod ui_copy;
+
 /// 小工具自訂字型與開源字型免安裝管理（`FP-29b`：魔數與 `name` 表驗證、去重匯入與官方導引；僅於原生宿主編譯）。
 #[cfg(not(target_arch = "wasm32"))]
 pub mod font;
@@ -72,7 +75,8 @@ pub use font::{
     MAX_FONT_FILE_BYTES, MAX_IMPORTED_FONTS, OpenSourceFontRecommendation,
     RECOMMENDED_OPEN_SOURCE_FONTS, font_display_name, fonts_dir, import_font_file,
     is_safe_font_file_name, list_imported_fonts, parse_font_family_name, parse_font_names,
-    remove_imported_font, sanitize_font_family,
+    purge_staged_removed_fonts, remove_imported_font, restore_removed_font, sanitize_font_family,
+    stage_remove_imported_font,
 };
 pub use tone::{
     DEFAULT_CARD_OPACITY_PCT, DEFAULT_TINT_HUE_DEG, DEFAULT_TINT_SATURATION_PCT,

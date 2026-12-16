@@ -196,7 +196,7 @@ impl WidgetToneConfig {
             saturation_pct: sat,
             strength_pct: strength,
             opacity_pct: opacity,
-            frost_white: self.enabled && self.frost_white,
+            frost_white: self.frost_white,
         }
     }
 
@@ -213,7 +213,10 @@ impl WidgetToneConfig {
         self.sanitized().opacity_pct <= LIQUID_GLASS_THRESHOLD_PCT
     }
 
-    /// 套用精選色盤項目；若從「原色」切換到其他色票且目前強度為 0，會自動設為預設強度。
+    /// 套用精選色盤項目：每次操作只改動色相、飽和度與著色開關，完整保留使用者的著色強度與不透明度。
+    ///
+    /// 選「原色」時僅關閉著色（`enabled = false`），不歸零 `strength_pct`，再次選回任何色票時
+    /// 直接沿用使用者原本設定的著色強度與玻璃不透明度。
     #[must_use]
     pub const fn with_swatch(self, swatch_index: usize) -> Self {
         if swatch_index >= TINT_SWATCHES.len() {
@@ -224,19 +227,13 @@ impl WidgetToneConfig {
         match sw.hs {
             None => Self {
                 enabled: false,
-                strength_pct: 0,
-                frost_white: false,
                 ..s
             },
             Some((hue_deg, saturation_pct)) => Self {
                 enabled: true,
                 hue_deg,
                 saturation_pct,
-                strength_pct: if !s.enabled || s.strength_pct == 0 {
-                    DEFAULT_TINT_STRENGTH_PCT
-                } else {
-                    s.strength_pct
-                },
+                strength_pct: s.strength_pct,
                 opacity_pct: s.opacity_pct,
                 frost_white: sw.frost_white,
             },
@@ -261,7 +258,7 @@ impl WidgetToneConfig {
     #[must_use]
     pub fn matched_swatch(self) -> Option<usize> {
         let s = self.sanitized();
-        if !s.enabled || s.strength_pct == 0 {
+        if !s.enabled {
             return Some(0);
         }
         if s.is_frost_white() {
@@ -329,7 +326,7 @@ impl WidgetToneConfig {
             s.saturation_pct,
             s.strength_pct,
             s.opacity_pct,
-            if s.frost_white { 1 } else { 0 },
+            if s.enabled && s.frost_white { 1 } else { 0 },
         ]
     }
 }
@@ -412,7 +409,7 @@ mod tests {
         assert_eq!(graphite.matched_swatch(), Some(TINT_SWATCHES.len() - 1));
         assert_ne!(frost.cache_bits(), graphite.cache_bits());
 
-        // 切回原色會清零殘留強度，再選彩色會從預設柔和強度開始而非跳回 90%
+        // 切回原色只關閉著色、保留使用者原本的著色強度與不透明度，再選其他色票不重設數值
         let strong = WidgetToneConfig {
             enabled: true,
             hue_deg: 280,
@@ -423,13 +420,53 @@ mod tests {
         };
         let back_original = strong.with_swatch(0);
         assert!(!back_original.enabled);
-        assert_eq!(back_original.strength_pct, 0);
+        assert_eq!(back_original.strength_pct, 90);
         assert_eq!(back_original.opacity_pct, 75);
+        assert!(back_original.effective_strength().abs() < f32::EPSILON);
         assert_eq!(back_original.matched_swatch(), Some(0));
         let re_enabled = back_original.with_swatch(2);
         assert!(re_enabled.enabled);
-        assert_eq!(re_enabled.strength_pct, DEFAULT_TINT_STRENGTH_PCT);
+        assert_eq!(re_enabled.strength_pct, 90);
         assert_eq!(re_enabled.opacity_pct, 75);
+
+        // 任意色票來回切換（含原色、純白、石墨灰、各彩色）都不得改動透明度與著色強度
+        for strength in [0_u8, 15, 42, 78, 100] {
+            for opacity in [MIN_CARD_OPACITY_PCT, 40, 72, 100] {
+                let mut cur = WidgetToneConfig {
+                    enabled: true,
+                    hue_deg: 211,
+                    saturation_pct: 95,
+                    strength_pct: strength,
+                    opacity_pct: opacity,
+                    frost_white: false,
+                };
+                for from in 0..TINT_SWATCHES.len() {
+                    cur = cur.with_swatch(from);
+                    assert_eq!(cur.strength_pct, strength);
+                    assert_eq!(cur.opacity_pct, opacity);
+                    assert_eq!(cur.matched_swatch(), Some(from));
+                    for to in 0..TINT_SWATCHES.len() {
+                        let next = cur.with_swatch(to);
+                        assert_eq!(next.strength_pct, strength);
+                        assert_eq!(next.opacity_pct, opacity);
+                        assert_eq!(next.matched_swatch(), Some(to));
+                    }
+                }
+            }
+        }
+
+        // 純白 → 原色 → 重新啟用著色（例如拖曳強度滑桿）：保留純白標記，絕不誤變石墨灰（P1-3）
+        let frost_then_orig = WidgetToneConfig::default().with_swatch(1).with_swatch(0);
+        assert!(!frost_then_orig.enabled);
+        assert!(frost_then_orig.frost_white);
+        assert!(!frost_then_orig.is_graphite());
+        let frost_restored = WidgetToneConfig {
+            enabled: true,
+            ..frost_then_orig
+        };
+        assert!(frost_restored.is_frost_white());
+        assert!(!frost_restored.is_graphite());
+        assert_eq!(frost_restored.matched_swatch(), Some(1));
 
         // 0° 與 360° 視覺等同，快取摘要應完全一致
         let red0 = WidgetToneConfig {

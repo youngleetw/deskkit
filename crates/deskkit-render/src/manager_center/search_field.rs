@@ -211,6 +211,17 @@ impl SearchField {
         }
     }
 
+    /// 供父視窗無鎖回應 `WM_CTLCOLOREDIT` 使用的唯讀色彩快照 `(hwnd, text_color, back_color, brush)`（對應 P0-2）。
+    #[must_use]
+    pub fn color_snapshot(&self) -> (isize, u32, u32, isize) {
+        (
+            self.hwnd_value(),
+            self.text_color.0,
+            self.back_color.0,
+            self.brush.0 as isize,
+        )
+    }
+
     /// 視窗代碼（UI Automation 代管與比對 `WM_COMMAND` 來源用）。
     pub fn hwnd_value(&self) -> isize {
         self.hwnd.0 as isize

@@ -550,7 +550,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
             menu,
             MF_STRING,
             CMD_OPEN_MANAGER,
-            w!("開啟 DeskKit 管理中心..."),
+            w!("開啟 DeskKit 管理中心…"),
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
@@ -573,6 +573,29 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
+        let auto_label = windows::core::HSTRING::from(format!(
+            "外觀：{}",
+            deskkit_common::ui_copy::THEME_AUTO_LABEL
+        ));
+        let dark_label = windows::core::HSTRING::from(format!(
+            "外觀：{}",
+            deskkit_common::ui_copy::theme_mode_label(ThemeMode::Dark)
+        ));
+        let light_label = windows::core::HSTRING::from(format!(
+            "外觀：{}",
+            deskkit_common::ui_copy::theme_mode_label(ThemeMode::Light)
+        ));
+        let tinted_label = windows::core::HSTRING::from(format!(
+            "外觀：{}",
+            deskkit_common::ui_copy::theme_mode_label(ThemeMode::Tinted)
+        ));
+        let hc_label = windows::core::HSTRING::from(format!(
+            "外觀：{}",
+            deskkit_common::ui_copy::theme_mode_label(ThemeMode::HighContrast)
+        ));
+        let rearrange_label =
+            windows::core::HSTRING::from(deskkit_common::ui_copy::LABEL_REARRANGE_WIDGETS);
+
         let _ = AppendMenuW(
             menu,
             MF_STRING
@@ -582,7 +605,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
                     MF_UNCHECKED
                 },
             CMD_THEME_AUTO,
-            w!("外觀：自動（跟隨系統）"),
+            &auto_label,
         );
         let _ = AppendMenuW(
             menu,
@@ -593,7 +616,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
                     MF_UNCHECKED
                 },
             CMD_THEME_DARK,
-            w!("外觀：深色"),
+            &dark_label,
         );
         let _ = AppendMenuW(
             menu,
@@ -604,7 +627,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
                     MF_UNCHECKED
                 },
             CMD_THEME_LIGHT,
-            w!("外觀：淺色"),
+            &light_label,
         );
         let _ = AppendMenuW(
             menu,
@@ -615,7 +638,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
                     MF_UNCHECKED
                 },
             CMD_THEME_TINTED,
-            w!("外觀：桌布著色"),
+            &tinted_label,
         );
         let _ = AppendMenuW(
             menu,
@@ -626,11 +649,11 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
                     MF_UNCHECKED
                 },
             CMD_THEME_HIGH_CONTRAST,
-            w!("外觀：高對比"),
+            &hc_label,
         );
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, CMD_RESET_LAYOUT, w!("重新排列小工具"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_RESET_LAYOUT, &rearrange_label);
         let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("結束 DeskKit"));
 
         let mut pt = POINT::default();

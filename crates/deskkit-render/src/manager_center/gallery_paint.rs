@@ -994,7 +994,7 @@ unsafe fn paint_block_header(
                 settings.left - 8.0,
                 header_y,
                 24.0,
-                "從桌面移除",
+                deskkit_common::ui_copy::LABEL_REMOVE_FROM_DESKTOP,
                 ButtonKind::Normal,
                 ui.hovered == Some(HitId::GalleryRemove(w)),
             )?;
@@ -1180,7 +1180,7 @@ unsafe fn paint_block_failure(
             page.x1 - CARD_PAD,
             btn_y,
             24.0,
-            "解除安裝",
+            deskkit_common::ui_copy::LABEL_UNINSTALL,
             if busy {
                 ButtonKind::Disabled
             } else {
@@ -1203,7 +1203,7 @@ unsafe fn paint_block_failure(
             uninstall.left - 8.0,
             btn_y,
             24.0,
-            "重新安裝…",
+            deskkit_common::ui_copy::LABEL_REINSTALL,
             if busy {
                 ButtonKind::Disabled
             } else {
@@ -1325,9 +1325,9 @@ pub unsafe fn paint_detail_preview(
     if entry.load_failed {
         return Ok(y - GROUP_GAP);
     }
-    // 卡片高度依目前選取尺寸調整，避免小尺寸出現過多上下空白
+    // 卡片高度依目前選取尺寸緊密調整，避免小尺寸出現過多上下空白（B8）
     let (tw, th) = gallery::thumb_dims(entry.selected_size);
-    let pad = 12.0;
+    let pad = 10.0;
     let card_h = th + 2.0 * pad + THUMB_LABEL_GAP + THUMB_LABEL_H;
     let center_x = f32::midpoint(page.x0, page.x1);
     // 縮圖與尺寸名稱作為一組，在卡片內垂直置中

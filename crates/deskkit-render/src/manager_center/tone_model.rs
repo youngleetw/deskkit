@@ -5,11 +5,9 @@
 #![forbid(unsafe_code)]
 
 use deskkit_common::{
-    DEFAULT_CARD_OPACITY_PCT, DEFAULT_TINT_SATURATION_PCT, DEFAULT_TINT_STRENGTH_PCT,
-    MIN_CARD_OPACITY_PCT, TINT_SWATCHES, WidgetToneConfig,
+    DEFAULT_CARD_OPACITY_PCT, DEFAULT_TINT_SATURATION_PCT, MIN_CARD_OPACITY_PCT, TINT_SWATCHES,
+    WidgetToneConfig,
 };
-
-use super::{ROW_H, ROW_H_CAPTION};
 
 /// 色調設定目標（全域或單一小工具覆寫）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,13 +56,7 @@ impl ToneSliderKind {
         let s = tone.sanitized();
         match self {
             Self::Hue => f32::from(s.hue_deg) / 360.0,
-            Self::Strength => {
-                if s.enabled {
-                    f32::from(s.strength_pct) / 100.0
-                } else {
-                    0.0
-                }
-            }
+            Self::Strength => f32::from(s.strength_pct) / 100.0,
             Self::Opacity => {
                 let span = f32::from(100 - MIN_CARD_OPACITY_PCT);
                 (f32::from(s.opacity_pct.saturating_sub(MIN_CARD_OPACITY_PCT)) / span)
@@ -78,8 +70,14 @@ impl ToneSliderKind {
     pub fn format_value(self, tone: WidgetToneConfig) -> String {
         let s = tone.sanitized();
         match self {
-            Self::Hue => format!("{}°", s.hue_deg),
-            Self::Strength => format!("{}%", if s.enabled { s.strength_pct } else { 0 }),
+            Self::Hue => {
+                if !s.enabled || s.is_frost_white() || s.is_graphite() {
+                    "—".to_string()
+                } else {
+                    format!("{}°", s.hue_deg)
+                }
+            }
+            Self::Strength => format!("{}%", s.strength_pct),
             Self::Opacity => format!("{}%", s.opacity_pct),
         }
     }
@@ -90,13 +88,7 @@ impl ToneSliderKind {
         let s = tone.sanitized();
         match self {
             Self::Hue => (f64::from(s.hue_deg), 0.0, 360.0, 5.0, 15.0),
-            Self::Strength => (
-                f64::from(if s.enabled { s.strength_pct } else { 0 }),
-                0.0,
-                100.0,
-                5.0,
-                15.0,
-            ),
+            Self::Strength => (f64::from(s.strength_pct), 0.0, 100.0, 5.0, 15.0),
             Self::Opacity => (
                 f64::from(s.opacity_pct),
                 f64::from(MIN_CARD_OPACITY_PCT),
@@ -114,21 +106,19 @@ impl ToneSliderKind {
         let mut next = tone.sanitized();
         match self {
             Self::Hue => {
-                let was_enabled = next.enabled;
                 next.hue_deg = value.clamp(0.0, 360.0).round() as u16;
                 next.enabled = true;
                 if next.is_frost_white() || next.is_graphite() {
                     next.frost_white = false;
                     next.saturation_pct = DEFAULT_TINT_SATURATION_PCT;
                 }
-                if !was_enabled || next.strength_pct == 0 {
-                    next.strength_pct = DEFAULT_TINT_STRENGTH_PCT;
-                }
             }
             Self::Strength => {
                 let pct = value.clamp(0.0, 100.0).round() as u8;
                 next.strength_pct = pct;
-                next.enabled = pct > 0;
+                if pct > 0 {
+                    next.enabled = true;
+                }
             }
             Self::Opacity => {
                 let pct = value.clamp(f64::from(MIN_CARD_OPACITY_PCT), 100.0).round() as u8;
@@ -162,21 +152,19 @@ pub fn apply_slider_ratio(
     let mut next = tone.sanitized();
     match kind {
         ToneSliderKind::Hue => {
-            let was_enabled = next.enabled;
             next.hue_deg = (r * 360.0).round() as u16;
             next.enabled = true;
             if next.is_frost_white() || next.is_graphite() {
                 next.frost_white = false;
                 next.saturation_pct = DEFAULT_TINT_SATURATION_PCT;
             }
-            if !was_enabled || next.strength_pct == 0 {
-                next.strength_pct = DEFAULT_TINT_STRENGTH_PCT;
-            }
         }
         ToneSliderKind::Strength => {
             let pct = (r * 100.0).round() as u8;
             next.strength_pct = pct;
-            next.enabled = pct > 0;
+            if pct > 0 {
+                next.enabled = true;
+            }
         }
         ToneSliderKind::Opacity => {
             let span = f32::from(100 - MIN_CARD_OPACITY_PCT);
@@ -192,7 +180,6 @@ pub fn step_slider(tone: WidgetToneConfig, kind: ToneSliderKind, delta: i32) -> 
     let mut next = tone.sanitized();
     match kind {
         ToneSliderKind::Hue => {
-            let was_enabled = next.enabled;
             let v = (i32::from(next.hue_deg) + delta).clamp(0, 360);
             next.hue_deg = u16::try_from(v).unwrap_or(0);
             next.enabled = true;
@@ -200,19 +187,13 @@ pub fn step_slider(tone: WidgetToneConfig, kind: ToneSliderKind, delta: i32) -> 
                 next.frost_white = false;
                 next.saturation_pct = DEFAULT_TINT_SATURATION_PCT;
             }
-            if !was_enabled || next.strength_pct == 0 {
-                next.strength_pct = DEFAULT_TINT_STRENGTH_PCT;
-            }
         }
         ToneSliderKind::Strength => {
-            let base = if next.enabled {
-                i32::from(next.strength_pct)
-            } else {
-                0
-            };
-            let v = (base + delta).clamp(0, 100);
+            let v = (i32::from(next.strength_pct) + delta).clamp(0, 100);
             next.strength_pct = u8::try_from(v).unwrap_or(0);
-            next.enabled = next.strength_pct > 0;
+            if next.strength_pct > 0 {
+                next.enabled = true;
+            }
         }
         ToneSliderKind::Opacity => {
             let v =
@@ -251,18 +232,6 @@ pub fn tone_summary_text(tone: WidgetToneConfig) -> String {
     }
 }
 
-/// 計算單一小工具「卡片色調」群組高度（`跟隨全域` 單列；`自訂` 展開色盤、三道滑桿與還原列）。
-#[must_use]
-pub fn widget_tone_card_height(custom: bool, high_contrast: bool) -> f32 {
-    if high_contrast {
-        ROW_H_CAPTION
-    } else if custom {
-        ROW_H + SWATCH_ROW_H + SLIDER_ROW_H * 3.0 + ROW_H
-    } else {
-        ROW_H
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,11 +242,11 @@ mod tests {
         let h = apply_slider_ratio(base, ToneSliderKind::Hue, 0.5);
         assert!(h.enabled);
         assert_eq!(h.hue_deg, 180);
-        assert_eq!(h.strength_pct, DEFAULT_TINT_STRENGTH_PCT);
+        assert_eq!(h.strength_pct, base.strength_pct);
 
         let s0 = apply_slider_ratio(h, ToneSliderKind::Strength, 0.0);
-        assert!(!s0.enabled);
         assert_eq!(s0.strength_pct, 0);
+        assert!(s0.effective_strength().abs() < f32::EPSILON);
 
         let s75 = apply_slider_ratio(s0, ToneSliderKind::Strength, 0.75);
         assert!(s75.enabled);
@@ -290,19 +259,26 @@ mod tests {
     }
 
     #[test]
-    fn dragging_hue_from_disabled_resets_stale_strength_to_default() {
-        let stale = WidgetToneConfig {
+    fn dragging_hue_from_disabled_preserves_user_strength_and_opacity() {
+        let preserved = WidgetToneConfig {
             enabled: false,
             hue_deg: 211,
             saturation_pct: 90,
-            strength_pct: 95,
-            opacity_pct: 100,
+            strength_pct: 85,
+            opacity_pct: 64,
             frost_white: false,
         };
-        let next = apply_slider_ratio(stale, ToneSliderKind::Hue, 0.25);
+        let next = apply_slider_ratio(preserved, ToneSliderKind::Hue, 0.25);
         assert!(next.enabled);
         assert_eq!(next.hue_deg, 90);
-        assert_eq!(next.strength_pct, DEFAULT_TINT_STRENGTH_PCT);
+        assert_eq!(next.strength_pct, 85);
+        assert_eq!(next.opacity_pct, 64);
+        // 純白 → 原色 → 拖曳強度滑桿：維持純白，不誤變成石墨灰（P1-3）
+        let frost_orig = WidgetToneConfig::default().with_swatch(1).with_swatch(0);
+        let after_strength = apply_slider_ratio(frost_orig, ToneSliderKind::Strength, 0.7);
+        assert!(after_strength.is_frost_white());
+        assert!(!after_strength.is_graphite());
+        assert_eq!(after_strength.strength_pct, 70);
     }
 
     #[test]
@@ -310,7 +286,10 @@ mod tests {
         let t = WidgetToneConfig::default();
         let t = step_slider(t, ToneSliderKind::Strength, 10);
         assert!(t.enabled);
-        assert_eq!(t.strength_pct, 10);
+        assert_eq!(
+            t.strength_pct,
+            WidgetToneConfig::default().strength_pct + 10
+        );
         let t = step_slider(t, ToneSliderKind::Opacity, -200);
         assert_eq!(t.opacity_pct, MIN_CARD_OPACITY_PCT);
 

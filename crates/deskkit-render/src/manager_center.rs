@@ -7,9 +7,11 @@
 
 #![allow(unsafe_code)]
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use deskkit_common::consent::{OFFICIAL_ID_WARNING, permission_items};
@@ -49,7 +51,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT,
-    COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor, SYS_COLOR_INDEX,
+    COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor, HDC, SYS_COLOR_INDEX, SetBkColor, SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -61,16 +63,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DeferWindowPos,
     DestroyWindow, DispatchMessageW, EndDeferWindowPos, GWLP_USERDATA, GetCursorPos,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTCLIENT, IDC_ARROW, IDOK, KillTimer,
-    LWA_ALPHA, LoadCursorW, LoadIconW, MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL, MSG,
-    MessageBoxW, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
-    RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE, WM_ACTIVATE,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_GETOBJECT, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST,
-    WM_PAINT, WM_QUIT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTCLIENT, IDC_ARROW, KillTimer, LWA_ALPHA,
+    LoadCursorW, LoadIconW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW,
+    QS_ALLINPUT, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_GETOBJECT,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
+    WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
@@ -90,6 +91,7 @@ mod font_ui;
 mod gallery;
 mod gallery_paint;
 mod gallery_runtime;
+mod inline_field;
 mod keyboard;
 mod search_field;
 mod tone_model;
@@ -114,6 +116,8 @@ const MANAGER_RADIUS_DIP: f32 = 16.0;
 /// 卡片四周保留給陰影的外距 (DIP)。
 const SHADOW_MARGIN_DIP: f32 = 72.0;
 const ANIM_TIMER_ID: usize = 9001;
+/// 原生系統檔案／資料夾選擇器開啟期間持續推進桌面小工具的計時器（避免時鐘等卡片停住，對應 A1）。
+const DESKTOP_TICK_TIMER_ID: usize = 9002;
 /// `DWMSBT_NONE`：不要系統背景材質。
 const DWMSBT_NONE: u32 = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -476,25 +480,40 @@ pub enum ManagerHostEvent<'a> {
         /// 宿主讀回的實際狀態
         result: &'a mut Option<AutostartView>,
     },
-    /// 使用者要求匯出診斷包（宿主負責詢問存放位置並在背景執行）
-    ExportDiagnostics,
-    /// 使用者選了套件資料夾：宿主驗證、計算同意當下的雜湊並保留待安裝工作，把同意面板資料填入 `consent`
-    /// （驗證失敗時宿主已向使用者說明原因，`consent` 保持 `None`）
+    /// 使用者已選擇診斷包存放資料夾；宿主於背景匯出，若啟動失敗將訊息填入 `error` 以狀態橫幅顯示
+    ExportDiagnostics {
+        /// 目標資料夾路徑
+        dir: &'a Path,
+        /// 啟動匯出失敗時的白話錯誤訊息
+        error: &'a mut Option<String>,
+    },
+    /// 使用者選了套件資料夾：宿主驗證、計算同意當下的雜湊並保留待安裝工作，把同意面板資料填入 `consent`；
+    /// 驗證失敗時將白話原因填入 `error`（由管理中心橫幅呈現，不於回呼內彈出模態 `MessageBoxW`）
     ReviewInstall {
         /// 使用者選擇的資料夾
         dir: &'a Path,
         /// 同意面板資料
         consent: &'a mut Option<ConsentSummary>,
+        /// 驗證失敗時的白話錯誤訊息
+        error: &'a mut Option<String>,
     },
-    /// 使用者在同意面板的選擇（`true` = 安裝；`false` = 取消，宿主丟棄待安裝工作）
-    ConfirmInstall(bool),
+    /// 使用者在同意面板的選擇（`install = true` 安裝；`false` 取消）；無法啟動背景工作時將原因填入 `error`
+    ConfirmInstall {
+        /// 是否確認安裝
+        install: bool,
+        /// 啟動背景安裝失敗時的白話錯誤訊息
+        error: &'a mut Option<String>,
+    },
     /// 使用者關閉首次使用的歡迎說明
     DismissWelcome,
     /// 每個影格詢問宿主是否有等待處理的結束或登出（`true` 時管理中心立即關閉、不播退場動畫，
     /// 讓宿主寫入資料並結束）
     ExitPending(&'a mut bool),
-    /// 開啟日誌資料夾
-    OpenLogFolder,
+    /// 開啟日誌資料夾；目錄尚未建立或開啟失敗時將白話原因填入 `error`
+    OpenLogFolder {
+        /// 開啟失敗時的提示訊息
+        error: &'a mut Option<String>,
+    },
     /// 開啟 Windows 的「啟動」設定頁（`ms-settings:startupapps`）
     OpenStartupSettings,
     /// 重試載入失敗的小工具
@@ -513,20 +532,29 @@ pub enum ManagerHostEvent<'a> {
     RenderThumbnail(&'a mut ManagerThumbnailRequest),
     /// 一輪縮圖全部完成（開啟時與每次設定改變後各一次），供宿主記錄量測結果
     ThumbnailsSettled(ManagerThumbnailStats),
-    /// 使用者點選「+ 匯入字型檔…」：宿主開啟原生檔案選擇器並驗證匯入，結果填入 `result`（取消時保持 `None`）
+    /// 使用者點選「匯入字型…」並選取本機檔案後，由宿主驗證匯入，結果填入 `outcome`
     ImportFont {
-        /// 管理中心視窗代碼：檔案選擇器以它為擁有者（模態），避免重入
-        owner_hwnd: isize,
-        /// 匯入結果（取消時保持 `None`）
+        /// 使用者選取的字型檔路徑
+        path: &'a Path,
+        /// 匯入結果
         outcome: &'a mut Option<Result<ImportedFontEntry, String>>,
     },
-    /// 使用者要求刪除使用者字型庫中指定的匯入字型檔；宿主刪除並重載字型集合後回填 `removed`
+    /// 使用者要求移除已匯入字型檔（宿主暫存移除以供復原並重載字型集合後回填 `removed`）
     RemoveFont {
         /// `fonts/` 目錄下的純檔名
         file_name: &'a str,
-        /// 是否成功刪除
+        /// 是否成功暫存移除
         removed: &'a mut bool,
     },
+    /// 復原剛移除的字型檔（宿主自暫存還原並重載字型集合後回填 `restored`）
+    UndoRemoveFont {
+        /// `fonts/` 目錄下的純檔名
+        file_name: &'a str,
+        /// 是否成功還原
+        restored: &'a mut bool,
+    },
+    /// 復原剛剛執行的「重新排列小工具」，將全部小工具移回重排前的螢幕與位置
+    UndoResetLayout,
     /// 開啟經安全驗證的外部 `https://` 連結（例如精選開源字型官方下載頁）
     OpenExternalUrl(&'a str),
 }
@@ -550,11 +578,17 @@ pub struct TextPromptRequest<'a> {
 }
 
 /// 管理中心外部原生對話框與即時套用回呼（所有修改無需按下套用即刻同步桌面，全由宿主透過標準介面提供）。
+///
+/// 原生模態檔案／資料夾／文字挑選器皆與 `on_event` 分離，使管理中心得以於 `WndProc` 外執行並在期間維持桌面小工具運作。
 pub struct ManagerHostCallbacks<'a> {
     /// 彈出原生中文 IME 文字輸入框（帶入標題、預填文字、確認按鈕文案與主題，回傳使用者輸入字串）
     pub prompt_text: &'a mut dyn FnMut(&TextPromptRequest<'_>) -> Option<String>,
-    /// 彈出原生 Windows 資料夾選擇器以挑選小工具套件目錄
-    pub pick_package_folder: &'a mut dyn FnMut() -> Option<PathBuf>,
+    /// 彈出原生 Windows 資料夾選擇器以挑選小工具套件目錄（帶入父視窗代碼確保模態鎖定）
+    pub pick_package_folder: &'a mut dyn FnMut(isize) -> Option<PathBuf>,
+    /// 彈出原生 Windows 檔案選擇器以挑選 `.ttf`/`.otf`/`.ttc` 字型檔（帶入父視窗代碼）
+    pub pick_font_file: &'a mut dyn FnMut(isize) -> Option<PathBuf>,
+    /// 彈出原生 Windows 資料夾選擇器以挑選診斷包存放位置（帶入父視窗代碼確保模態鎖定）
+    pub pick_export_folder: &'a mut dyn FnMut(isize) -> Option<PathBuf>,
     /// 處理管理中心即時變更與桌面背景影格推進（`DesktopTick` 回傳 `true` 表示有拖移或彈簧動畫進行中）
     pub on_event: &'a mut dyn FnMut(ManagerHostEvent<'_>) -> bool,
 }
@@ -581,6 +615,12 @@ enum HitId {
     ConfigNumberDec(usize, String),
     ConfigNumberInc(usize, String),
     ConfigTextEdit(usize, String),
+    /// 列內文字編輯：切換機密欄位的顯示／遮罩狀態
+    InlineEditReveal,
+    /// 列內文字編輯：儲存目前輸入內容
+    InlineEditCommit,
+    /// 列內文字編輯：取消並關閉列內編輯
+    InlineEditCancel,
     WidgetAction(usize, usize),
     WidgetUninstall(usize),
     WelcomeDismiss,
@@ -590,8 +630,12 @@ enum HitId {
     OpenLogFolder,
     OpenStartupSettings,
     UndoRemoval,
-    /// 20 秒內復原剛刪除的自訂類別與其小工具指派
+    /// 復原剛刪除的自訂類別與其小工具指派
     UndoCategoryDelete,
+    /// 復原剛移除的字型檔與先前套用該字型的設定
+    UndoFontRemove,
+    /// 復原剛執行的「重新排列小工具」
+    UndoResetLayout,
     ConsentInstall,
     ConsentCancel,
     /// 小工具庫的縮圖：以該尺寸加入桌面（已在桌面則切換成該尺寸）`(小工具, 尺寸索引)`
@@ -632,6 +676,8 @@ enum HitId {
     ImportFontFile,
     /// 刪除已匯入字型檔（參數為安全純檔名）
     RemoveImportedFont(String),
+    /// 展開／收合「取得更多字型…」精選開源字型下載清單
+    ToggleFontLinks,
     /// 開啟精選開源字型官方下載連結（索引對應 `RECOMMENDED_OPEN_SOURCE_FONTS`）
     OpenRecommendedFont(usize),
     /// 單一小工具字型來源切換 `(小工具索引, 0 = 跟隨全域 / 1 = 自訂)`
@@ -640,12 +686,26 @@ enum HitId {
     WidgetFont(usize, String),
 }
 
-/// 剛移除、仍可復原的小工具。
+/// 剛解除安裝、仍可復原的小工具。
 #[derive(Debug, Clone)]
 struct PendingUndo {
     widget_id: String,
     name: String,
+    origin_tab: usize,
+    left_origin: bool,
     until: Instant,
+}
+
+/// 復原橫幅到期判斷（A8）：停留於原分頁期間永不自動消失；離開原分頁後至少保留 `UNDO_REMOVAL_WINDOW`（20 秒）。
+#[must_use]
+fn should_expire_undo(
+    origin_tab: usize,
+    left_origin: bool,
+    until: Instant,
+    active_tab: usize,
+    now: Instant,
+) -> bool {
+    now >= until && (left_origin || active_tab != origin_tab)
 }
 
 #[derive(Debug, Clone)]
@@ -794,12 +854,63 @@ fn widget_sidebar_icon(widget_id: &str) -> &'static str {
     }
 }
 
-/// 剛刪除、於 20 秒內可一鍵復原的自訂類別與原本歸屬的小工具 ID 清單。
+/// 剛刪除、可一鍵復原的自訂類別與原本歸屬的小工具 ID 清單。
 #[derive(Debug, Clone)]
 struct PendingCategoryUndo {
     category: CustomCategory,
     affected_widget_ids: Vec<String>,
+    origin_tab: usize,
+    left_origin: bool,
     until: Instant,
+}
+
+/// 剛移除、可一鍵復原的匯入字型與原本套用的設定快照（B5）。
+#[derive(Debug, Clone)]
+struct PendingFontUndo {
+    entry: ImportedFontEntry,
+    prev_global_font: String,
+    prev_widget_overrides: Vec<(String, Option<String>)>,
+    origin_tab: usize,
+    left_origin: bool,
+    until: Instant,
+}
+
+/// 剛執行的「重新排列小工具」，可一鍵復原為原本的桌面卡片配置（A9）。
+#[derive(Debug, Clone, Copy)]
+struct PendingLayoutUndo {
+    origin_tab: usize,
+    left_origin: bool,
+    until: Instant,
+}
+
+/// 單一小工具設定列內的就地文字編輯狀態（A3）。
+#[derive(Debug, Clone)]
+struct InlineEditState {
+    w_idx: usize,
+    key: String,
+    sensitive: bool,
+    revealed: bool,
+    draft: String,
+    /// 本幀繪製之輸入框 DIP 範圍（供原生分層 `EDIT` 子視窗定位）
+    field_rect: Option<crate::focus::FocusRect>,
+}
+
+/// 需呼叫系統模態檔案／資料夾／輸入對話框的延遲工作（於 `WndProc` 外執行，避免重入別名並維持桌面小工具運作，對應 A1）。
+#[derive(Debug, Clone)]
+enum PendingModal {
+    InstallPackage,
+    ImportFont,
+    ExportDiagnostics,
+    AddCategory {
+        assign_widget: Option<usize>,
+    },
+    RenameCategory {
+        cat_id: String,
+    },
+    ActionPrompt {
+        w_idx: usize,
+        action: WidgetActionDecl,
+    },
 }
 
 /// 管理中心執行期互動與動畫狀態。
@@ -826,6 +937,10 @@ struct ManagerUiState {
     undo: Option<PendingUndo>,
     /// 剛刪除、仍可復原的自訂類別
     undo_category: Option<PendingCategoryUndo>,
+    /// 剛移除、仍可復原的已匯入字型
+    undo_font: Option<PendingFontUndo>,
+    /// 剛執行的「重新排列小工具」復原視窗
+    undo_layout: Option<PendingLayoutUndo>,
     locked: bool,
     hidden_all: bool,
     sonoma_fade: bool,
@@ -928,6 +1043,16 @@ struct ManagerUiState {
     fonts_dir: Option<PathBuf>,
     /// 管理中心即時字樣預覽快取 `(已匯入字型簽章, FontSystem)`
     specimen_fonts: Option<(String, FontSystem)>,
+    /// 「小工具字型」卡片底部的「取得更多字型…」是否展開（預設收合，對應 B4）
+    font_links_expanded: bool,
+    /// 目前作用中的列內就地文字編輯狀態（對應 A3）
+    inline_edit: Option<InlineEditState>,
+    /// 實機視窗中原生列內文字編輯欄的視窗代碼（0 = 離屏預覽模式）
+    inline_hwnd: isize,
+    /// 原生列內 `EDIT` 本幀是否處於可見狀態（被捲出視區隱藏時改由 Direct2D 補繪內容避免空白框，對應 P0-3）
+    inline_visible: bool,
+    /// 本幀浮動底部提示／復原膠囊的邊界（用於攔截膠囊文字區指標事件，避免穿透誤觸底層列，對應 P1-R2-1）
+    floating_toast_rect: Option<D2D_RECT_F>,
 }
 
 /// 按下／放開的點擊判定（與 macOS 相同：按下時顯示按下狀態，放開在同一個控制項上才觸發；
@@ -1083,6 +1208,8 @@ impl ManagerUiState {
             consent_scroll_max: 0.0,
             undo: None,
             undo_category: None,
+            undo_font: None,
+            undo_layout: None,
             locked: input.locked,
             hidden_all: input.hidden_all,
             sonoma_fade: input.sonoma_fade,
@@ -1155,6 +1282,11 @@ impl ManagerUiState {
             imported_fonts: input.imported_fonts.clone(),
             fonts_dir: input.fonts_dir.clone(),
             specimen_fonts: None,
+            font_links_expanded: false,
+            inline_edit: None,
+            inline_hwnd: 0,
+            inline_visible: false,
+            floating_toast_rect: None,
         }
     }
 
@@ -1188,8 +1320,24 @@ impl ManagerUiState {
         self.thumb_wants.clear();
     }
 
-    /// 點 `(x, y)`（DIP）上的控制項：捲到小工具庫頁首（搜尋欄）底下的清單項目不接受點擊。
+    /// 點 `(x, y)`（DIP）上的控制項：
+    /// - 浮動底部提示／復原膠囊遮擋底層捲動列，只允許命中膠囊內的復原按鈕（避免穿透誤觸）；
+    /// - 捲到小工具庫頁首（搜尋欄）底下的清單項目不接受點擊。
     fn hit_at(&self, x: f32, y: f32) -> Option<HitId> {
+        if self.consent.is_none() {
+            if let Some(toast) = self.floating_toast_rect {
+                if x >= toast.left && x <= toast.right && y >= toast.top && y <= toast.bottom {
+                    let undo_id = active_undo_hit(self)?;
+                    return self.hits.iter().rev().find_map(|hz| {
+                        let inside = x >= hz.rect.left
+                            && x <= hz.rect.right
+                            && y >= hz.rect.top
+                            && y <= hz.rect.bottom;
+                        (inside && hz.id == undo_id).then(|| hz.id.clone())
+                    });
+                }
+            }
+        }
         self.hits.iter().rev().find_map(|hz| {
             let inside =
                 x >= hz.rect.left && x <= hz.rect.right && y >= hz.rect.top && y <= hz.rect.bottom;
@@ -1402,8 +1550,13 @@ fn apply_task_status(
     }
 }
 
-/// 外觀分段控制的標籤（索引 0 為「自動」）。
-const THEME_SEG_LABELS: [&str; 4] = ["自動", "深色", "淺色", "桌布著色"];
+/// 外觀分段控制的標籤（索引 0 為「自動」；深色／淺色／桌布著色統一取自 `ui_copy::theme_mode_label`）。
+const THEME_SEG_LABELS: [&str; 4] = [
+    "自動",
+    deskkit_common::ui_copy::theme_mode_label(ThemeMode::Dark),
+    deskkit_common::ui_copy::theme_mode_label(ThemeMode::Light),
+    deskkit_common::ui_copy::theme_mode_label(ThemeMode::Tinted),
+];
 
 const fn theme_to_seg_index(follows_system: bool, preferred: ThemeMode) -> usize {
     if follows_system {
@@ -1502,6 +1655,49 @@ fn dpi_change_layout(new_dpi: u32, suggested: Option<RECT>, current: RECT) -> Dp
     }
 }
 
+/// 原生分層 `EDIT`（搜尋欄與列內編輯欄）的無鎖色彩表：存於 `WindowRuntime` 之外，
+/// 讓 `WM_CTLCOLOREDIT` 在 `RefCell<WindowRuntime>` 借用期間同步重入時仍可正確回傳深／淺色筆刷（對應 P0-2）。
+#[derive(Default)]
+pub(super) struct EditColorTable {
+    search: Cell<(isize, u32, u32, isize)>,
+    inline: Cell<(isize, u32, u32, isize)>,
+}
+
+impl EditColorTable {
+    pub(super) fn set_search(&self, entry: (isize, u32, u32, isize)) {
+        self.search.set(entry);
+    }
+
+    pub(super) fn set_inline(&self, entry: (isize, u32, u32, isize)) {
+        self.inline.set(entry);
+    }
+
+    fn answer_ctl_color(&self, hdc_wparam: WPARAM, source_lparam: LPARAM) -> Option<LRESULT> {
+        let src = source_lparam.0;
+        if src == 0 {
+            return None;
+        }
+        for (hwnd, text_col, back_col, brush) in [self.inline.get(), self.search.get()] {
+            if hwnd == src && brush != 0 {
+                let hdc = HDC(hdc_wparam.0 as *mut _);
+                // SAFETY: `hdc` 為系統於 `WM_CTLCOLOREDIT` 傳入之有效裝置內容，`brush` 與對應 `EDIT` 欄位同壽。
+                unsafe {
+                    let _ = SetTextColor(hdc, COLORREF(text_col));
+                    let _ = SetBkColor(hdc, COLORREF(back_col));
+                }
+                return Some(LRESULT(brush));
+            }
+        }
+        None
+    }
+}
+
+/// 存放於 `GWLP_USERDATA` 的視窗根容器：無鎖 `edit_colors` 與 `RefCell<WindowRuntime>` 分離。
+struct ManagerWindowSlot<'a, 'b> {
+    edit_colors: Rc<EditColorTable>,
+    runtime: RefCell<WindowRuntime<'a, 'b>>,
+}
+
 /// 視窗訊息迴圈所持有的執行期狀態。
 #[allow(clippy::struct_excessive_bools)]
 struct WindowRuntime<'a, 'b> {
@@ -1512,7 +1708,9 @@ struct WindowRuntime<'a, 'b> {
     metrics: HostMetrics,
     ui: ManagerUiState,
     dpi_scale: f32,
-    callbacks: ManagerHostCallbacks<'b>,
+    on_event: &'b mut dyn FnMut(ManagerHostEvent<'_>) -> bool,
+    /// 共用的無鎖 `EDIT` 色彩快照表（供 `sync_search_field` 與 `sync_inline_field` 即時更新）
+    edit_colors: Rc<EditColorTable>,
     dragging: bool,
     drag_start_cursor: POINT,
     drag_start_win: RECT,
@@ -1527,6 +1725,10 @@ struct WindowRuntime<'a, 'b> {
     uia: Option<ManagerUia>,
     /// 小工具庫的原生搜尋欄（第一次顯示小工具庫時建立，關閉管理中心時銷毀）
     search: Option<search_field::SearchField>,
+    /// 設定列內的原生就地文字輸入欄（第一次點選編輯時建立，關閉管理中心時銷毀）
+    inline_field: Option<inline_field::InlineTextField>,
+    /// 待於 `WndProc` 外執行的系統模態對話框工作（確保零 Rust `&mut` 重入別名且桌面卡片不停住）
+    pending_modal: Option<PendingModal>,
     /// 縮圖產生的計時（量測開啟到第一畫格、到全部縮圖完成）
     thumb_clock: gallery_runtime::ThumbClock,
 }
@@ -1744,6 +1946,7 @@ impl WindowRuntime<'_, '_> {
             }
         }
         self.sync_search_field(hwnd);
+        self.sync_inline_field(hwnd);
         self.thumb_clock.frame_drawn();
         self.sync_uia();
         self.ensure_anim_timer(hwnd);
@@ -1775,7 +1978,7 @@ impl WindowRuntime<'_, '_> {
     /// 即時將目前設定與動作同步至桌面宿主（免按「套用」即刻生效），並清空已執行之一次性事件。
     fn emit_live_change(&mut self) {
         let snapshot = self.ui.to_result();
-        let _ = (self.callbacks.on_event)(ManagerHostEvent::LiveChange(&snapshot));
+        let _ = (self.on_event)(ManagerHostEvent::LiveChange(&snapshot));
         self.ui.reset_layout = false;
         self.ui.triggered_actions.clear();
         self.ui.config_dirty_widgets.clear();
@@ -1789,7 +1992,7 @@ impl WindowRuntime<'_, '_> {
             self.ui.rebuild_sidebar();
             // 啟用、停用或改尺寸後，哪些小工具放不下可能已經改變
             let mut notes: BTreeMap<String, String> = BTreeMap::new();
-            let _ = (self.callbacks.on_event)(ManagerHostEvent::QueryNotes(&mut notes));
+            let _ = (self.on_event)(ManagerHostEvent::QueryNotes(&mut notes));
             for entry in &mut self.ui.widgets {
                 entry.status_note = notes.get(&entry.manifest.widget.id).cloned();
             }
@@ -1799,7 +2002,7 @@ impl WindowRuntime<'_, '_> {
     /// 套件清單改變後向宿主索取最新的小工具清單，並保留目前分頁與狀態列訊息。
     fn refresh_from_host(&mut self) {
         let mut fresh: Option<ManagerCenterInput> = None;
-        let _ = (self.callbacks.on_event)(ManagerHostEvent::Refresh(&mut fresh));
+        let _ = (self.on_event)(ManagerHostEvent::Refresh(&mut fresh));
         let Some(input) = fresh else {
             return;
         };
@@ -1822,6 +2025,9 @@ impl WindowRuntime<'_, '_> {
         let busy = self.ui.busy_task.take();
         let undo = self.ui.undo.take();
         let undo_category = self.ui.undo_category.take();
+        let undo_font = self.ui.undo_font.take();
+        let undo_layout = self.ui.undo_layout.take();
+        let font_links_expanded = self.ui.font_links_expanded;
         let consent = self.ui.consent.take();
         let sidebar_scroll = self.ui.sidebar_scroll;
         let content_scroll = self.ui.content_scroll;
@@ -1832,9 +2038,10 @@ impl WindowRuntime<'_, '_> {
         let gallery_category = self.ui.gallery_category.take();
         let mut thumbs = std::mem::take(&mut self.ui.thumbs);
         let mut bitmaps = std::mem::take(&mut self.ui.thumb_bitmaps);
-        let (search_focused, search_hwnd, dpi_scale) = (
+        let (search_focused, search_hwnd, inline_hwnd, dpi_scale) = (
             self.ui.search_focused,
             self.ui.search_hwnd,
+            self.ui.inline_hwnd,
             self.ui.dpi_scale,
         );
         // 縮圖快取：已移除的套件與內容改變（重新安裝、升級）的套件失效，其餘沿用
@@ -1851,6 +2058,9 @@ impl WindowRuntime<'_, '_> {
         self.ui.busy_task = busy;
         self.ui.undo = undo;
         self.ui.undo_category = undo_category;
+        self.ui.undo_font = undo_font;
+        self.ui.undo_layout = undo_layout;
+        self.ui.font_links_expanded = font_links_expanded;
         self.ui.consent = consent;
         self.ui.sidebar_scroll = sidebar_scroll;
         if tab == MANAGER_TAB_GALLERY {
@@ -1867,14 +2077,29 @@ impl WindowRuntime<'_, '_> {
         self.ui.thumb_bitmaps = bitmaps;
         self.ui.search_focused = search_focused;
         self.ui.search_hwnd = search_hwnd;
+        self.ui.inline_hwnd = inline_hwnd;
         self.ui.dpi_scale = dpi_scale;
         self.ui.animating = true;
     }
 
-    /// 復原期限已過時收起「復原」按鈕與訊息；有改變時回傳 `true`（需要重繪）。
+    /// 清除全部進行中的復原狀態（當使用者執行新的可復原操作時，只保留最新一筆復原橫幅）。
+    fn clear_all_undos(&mut self) {
+        self.ui.undo = None;
+        self.ui.undo_category = None;
+        self.ui.undo_font = None;
+        self.ui.undo_layout = None;
+    }
+
+    /// 復原期限已過（且已離開原分頁）時收起「復原」按鈕與訊息；有改變時回傳 `true`（需要重繪）。
     fn expire_undo(&mut self, now: Instant) -> bool {
+        let tab = self.ui.active_tab;
         let mut changed = false;
-        if self.ui.undo.as_ref().is_some_and(|u| now >= u.until) {
+        if self
+            .ui
+            .undo
+            .as_ref()
+            .is_some_and(|u| should_expire_undo(u.origin_tab, u.left_origin, u.until, tab, now))
+        {
             self.ui.undo = None;
             changed = true;
         }
@@ -1882,12 +2107,35 @@ impl WindowRuntime<'_, '_> {
             .ui
             .undo_category
             .as_ref()
-            .is_some_and(|u| now >= u.until)
+            .is_some_and(|u| should_expire_undo(u.origin_tab, u.left_origin, u.until, tab, now))
         {
             self.ui.undo_category = None;
             changed = true;
         }
-        if changed && self.ui.undo.is_none() && self.ui.undo_category.is_none() {
+        if self
+            .ui
+            .undo_font
+            .as_ref()
+            .is_some_and(|u| should_expire_undo(u.origin_tab, u.left_origin, u.until, tab, now))
+        {
+            self.ui.undo_font = None;
+            changed = true;
+        }
+        if self
+            .ui
+            .undo_layout
+            .as_ref()
+            .is_some_and(|u| should_expire_undo(u.origin_tab, u.left_origin, u.until, tab, now))
+        {
+            self.ui.undo_layout = None;
+            changed = true;
+        }
+        if changed
+            && self.ui.undo.is_none()
+            && self.ui.undo_category.is_none()
+            && self.ui.undo_font.is_none()
+            && self.ui.undo_layout.is_none()
+        {
             self.ui.status_banner = None;
         }
         changed
@@ -1899,8 +2147,14 @@ impl WindowRuntime<'_, '_> {
             return;
         }
         self.ui.consent_scroll = 0.0;
-        let _ = (self.callbacks.on_event)(ManagerHostEvent::ConfirmInstall(install));
-        if install {
+        let mut error: Option<String> = None;
+        let _ = (self.on_event)(ManagerHostEvent::ConfirmInstall {
+            install,
+            error: &mut error,
+        });
+        if let Some(err) = error {
+            self.ui.status_banner = Some(err);
+        } else if install {
             let _ = self.poll_host_task();
         } else {
             self.ui.status_banner = Some("已取消安裝，未變更任何小工具".to_string());
@@ -1911,7 +2165,7 @@ impl WindowRuntime<'_, '_> {
     fn refresh_system_appearance(&mut self, hwnd: HWND) {
         let mut light = self.ui.system_light;
         let mut high_contrast = self.ui.system_high_contrast;
-        let _ = (self.callbacks.on_event)(ManagerHostEvent::SystemAppearance {
+        let _ = (self.on_event)(ManagerHostEvent::SystemAppearance {
             light: &mut light,
             high_contrast: &mut high_contrast,
         });
@@ -1927,7 +2181,7 @@ impl WindowRuntime<'_, '_> {
     /// 向宿主查詢背景工作狀態並更新畫面；狀態有變化時回傳 `true`（需要重繪）。
     fn poll_host_task(&mut self) -> bool {
         let mut status = ManagerTaskStatus::Idle;
-        let _ = (self.callbacks.on_event)(ManagerHostEvent::PollTask(&mut status));
+        let _ = (self.on_event)(ManagerHostEvent::PollTask(&mut status));
         let (busy, banner, refresh) = apply_task_status(self.ui.busy_task.as_deref(), status);
         let changed = busy != self.ui.busy_task || banner.is_some() || refresh;
         self.ui.busy_task = busy;
@@ -1977,6 +2231,7 @@ impl WindowRuntime<'_, '_> {
             | HitId::OpenLogFolder
             | HitId::OpenStartupSettings
             | HitId::UndoRemoval
+            | HitId::UndoResetLayout
             | HitId::ConsentInstall
             | HitId::ConsentCancel => {
                 self.handle_feedback_click(&hit);
@@ -1998,61 +2253,38 @@ impl WindowRuntime<'_, '_> {
             }
             HitId::BtnResetLayout => {
                 self.ui.reset_layout = true;
+                self.clear_all_undos();
+                self.ui.undo_layout = Some(PendingLayoutUndo {
+                    origin_tab: self.ui.active_tab,
+                    left_origin: false,
+                    until: Instant::now() + UNDO_REMOVAL_WINDOW,
+                });
                 self.ui.status_banner = Some("已重新排列小工具".to_string());
                 live_changed = true;
             }
-            // 載入失敗列的「重新安裝…」與「安裝套件」同一個流程：選資料夾 → 同意面板 → 背景安裝
+            // 載入失敗列的「重新安裝…」與「安裝套件」延遲至 WndProc 外開啟資料夾選擇器（A1：零重入別名且桌面不停住）
             HitId::BtnInstallPackage | HitId::ReinstallWidget(_) => {
                 if self.ui.busy_task.is_some() {
                     return;
                 }
-                if let Some(dir) = (self.callbacks.pick_package_folder)() {
-                    self.ui.status_banner = None;
-                    // 宿主驗證並計算雜湊後回傳同意面板資料；使用者在面板按「安裝」才開始背景安裝
-                    let mut consent: Option<ConsentSummary> = None;
-                    let _ = (self.callbacks.on_event)(ManagerHostEvent::ReviewInstall {
-                        dir: &dir,
-                        consent: &mut consent,
-                    });
-                    match consent {
-                        Some(summary) => {
-                            self.ui.consent = Some(ManagerConsentView {
-                                summary,
-                                source_dir: dir.display().to_string(),
-                            });
-                            self.ui.consent_scroll = 0.0;
-                        }
-                        None => {
-                            self.ui.status_banner =
-                                Some("沒有安裝任何小工具（套件無效）".to_string());
-                        }
-                    }
-                }
-                // SAFETY: 對話框關閉後取回前景焦點。
-                unsafe {
-                    let _ = SetForegroundWindow(hwnd);
-                }
+                self.pending_modal = Some(PendingModal::InstallPackage);
+                return;
             }
             HitId::BtnExportDiagnostics => {
                 if self.ui.busy_task.is_some() {
                     return;
                 }
-                // 宿主詢問存放位置並在背景匯出
-                let _ = (self.callbacks.on_event)(ManagerHostEvent::ExportDiagnostics);
-                let _ = self.poll_host_task();
-                // SAFETY: 對話框關閉後取回前景焦點。
-                unsafe {
-                    let _ = SetForegroundWindow(hwnd);
-                }
+                self.pending_modal = Some(PendingModal::ExportDiagnostics);
+                return;
             }
             HitId::ToggleAutostart if self.ui.autostart.blocked_by_windows => {
                 // Windows 的啟動設定擋住了 DeskKit：DeskKit 不能（也不該）改寫那個設定，改帶使用者過去
-                let _ = (self.callbacks.on_event)(ManagerHostEvent::OpenStartupSettings);
+                let _ = (self.on_event)(ManagerHostEvent::OpenStartupSettings);
             }
             HitId::ToggleAutostart => {
                 let mut result: Option<AutostartView> = None;
                 let enable = !self.ui.autostart.enabled;
-                let _ = (self.callbacks.on_event)(ManagerHostEvent::SetAutostart {
+                let _ = (self.on_event)(ManagerHostEvent::SetAutostart {
                     enable,
                     result: &mut result,
                 });
@@ -2130,58 +2362,39 @@ impl WindowRuntime<'_, '_> {
                 live_changed = true;
             }
             HitId::ConfigTextEdit(w_idx, key) => {
-                let (title, current_val) = self.ui.widgets.get(w_idx).map_or_else(
-                    || ("編輯設定".to_string(), String::new()),
-                    |e| {
-                        let label = e
-                            .manifest
-                            .config
-                            .iter()
-                            .find(|f| f.key == key)
-                            .map_or_else(|| "編輯設定".to_string(), |f| f.label.clone());
-                        let initial = if is_sensitive_config_key(&key) {
-                            String::new()
-                        } else {
-                            e.config_values.get(&key).cloned().unwrap_or_default()
-                        };
-                        (label, initial)
-                    },
-                );
-                if let Some(text) =
-                    self.prompt_text_dialog(hwnd, &title, &current_val, "儲存 (Enter)")
-                {
-                    if let Some(entry) = self.ui.widgets.get_mut(w_idx) {
-                        entry.config_values.insert(key, text.trim().to_string());
-                        self.ui
-                            .config_dirty_widgets
-                            .insert(entry.manifest.widget.id.clone());
-                        live_changed = true;
+                self.open_inline_edit(hwnd, w_idx, &key);
+            }
+            HitId::InlineEditReveal => {
+                if let Some(edit) = self.ui.inline_edit.as_mut() {
+                    if edit.sensitive {
+                        edit.revealed = !edit.revealed;
+                        if let Some(field) = self.inline_field.as_mut() {
+                            field.set_masked(!edit.revealed);
+                            field.focus();
+                        }
                     }
                 }
+            }
+            HitId::InlineEditCommit => {
+                live_changed = self.commit_inline_edit(hwnd);
+            }
+            HitId::InlineEditCancel => {
+                self.cancel_inline_edit(hwnd);
             }
             HitId::WidgetAction(w_idx, a_idx) => {
                 if let Some(entry) = self.ui.widgets.get(w_idx) {
                     if let Some(act) = entry.manifest.actions.get(a_idx).cloned() {
+                        if act.prompt_text {
+                            self.pending_modal =
+                                Some(PendingModal::ActionPrompt { w_idx, action: act });
+                            return;
+                        }
                         let widget_id = entry.manifest.widget.id.clone();
-                        let payload = if act.prompt_text {
-                            let title = if act.prompt_title.is_empty() {
-                                act.label.as_str()
-                            } else {
-                                act.prompt_title.as_str()
-                            };
-                            let entered = self.prompt_text_dialog(hwnd, title, "", "送出 (Enter)");
-                            let Some(val) = entered.filter(|s| !s.trim().is_empty()) else {
-                                return;
-                            };
-                            Some(val)
-                        } else {
-                            None
-                        };
                         self.ui.status_banner = Some(format!("已執行「{}」", act.label));
                         self.ui.triggered_actions.push(ManagerActionTrigger {
                             widget_id,
                             action_id: act.id,
-                            payload,
+                            payload: None,
                         });
                         live_changed = true;
                     }
@@ -2194,10 +2407,13 @@ impl WindowRuntime<'_, '_> {
                     if !self.ui.uninstall_widget_ids.contains(&id) {
                         self.ui.uninstall_widget_ids.push(id.clone());
                     }
-                    self.ui.status_banner = Some(format!("已移除「{name}」"));
+                    self.clear_all_undos();
+                    self.ui.status_banner = Some(format!("已解除安裝「{name}」"));
                     self.ui.undo = Some(PendingUndo {
                         widget_id: id,
                         name,
+                        origin_tab: self.ui.active_tab,
+                        left_origin: false,
                         until: Instant::now() + UNDO_REMOVAL_WINDOW,
                     });
                     live_changed = true;
@@ -2269,10 +2485,12 @@ impl WindowRuntime<'_, '_> {
             HitId::GlobalFont(_)
             | HitId::ImportFontFile
             | HitId::RemoveImportedFont(_)
+            | HitId::UndoFontRemove
+            | HitId::ToggleFontLinks
             | HitId::OpenRecommendedFont(_)
             | HitId::WidgetFontMode(..)
             | HitId::WidgetFont(..) => {
-                live_changed = self.handle_font_click(hwnd, hit);
+                live_changed = self.handle_font_click(hit);
             }
             HitId::TitleDrag => {}
         }
@@ -2283,31 +2501,233 @@ impl WindowRuntime<'_, '_> {
         self.redraw(hwnd);
     }
 
-    /// 透過 DPI 感知的原生輸入框取得文字，並於關閉後取回管理中心前景焦點。
-    fn prompt_text_dialog(
+    /// 開啟指定文字設定列的就地編輯欄位（預填現值，機密欄位預設以 `•` 遮罩；若靠近視區底端則自動捲入視野，對應 A3 / P0-3）。
+    fn open_inline_edit(&mut self, hwnd: HWND, w_idx: usize, key: &str) {
+        let Some(entry) = self.ui.widgets.get(w_idx) else {
+            return;
+        };
+        let field_label = entry
+            .manifest
+            .config
+            .iter()
+            .find(|f| f.key == key)
+            .map_or_else(|| key.to_string(), |f| f.label.clone());
+        let sensitive = is_sensitive_config_key(key);
+        let initial = entry.config_values.get(key).cloned().unwrap_or_default();
+        self.ui.inline_edit = Some(InlineEditState {
+            w_idx,
+            key: key.to_string(),
+            sensitive,
+            revealed: false,
+            draft: initial.clone(),
+            field_rect: None,
+        });
+        if self.inline_field.is_none() {
+            self.inline_field = inline_field::InlineTextField::create(hwnd);
+        }
+        if let Some(field) = self.inline_field.as_mut() {
+            self.ui.inline_hwnd = field.hwnd_value();
+            field.set_accessible_name(&field_label);
+            field.set_masked(sensitive);
+            field.set_placeholder(if sensitive {
+                "輸入密鑰或私人網址（留空儲存可清除）"
+            } else {
+                "輸入內容（留空儲存可清除）"
+            });
+            field.set_text(&initial);
+            field.select_all();
+        }
+        self.redraw(hwnd);
+        // 若展開後輸入框超出視窗底部或頂部，立即捲動使其完整進入可見區並重新定位原生 `EDIT`（P0-3）
+        if let Some(rect) = self.ui.inline_edit.as_ref().and_then(|e| e.field_rect) {
+            let margin_bottom = MANAGER_HEIGHT_DIP - 22.0;
+            let margin_top = 42.0;
+            let delta = if rect.bottom > margin_bottom {
+                rect.bottom - margin_bottom
+            } else if rect.top < margin_top {
+                rect.top - margin_top
+            } else {
+                0.0
+            };
+            if delta.abs() > 0.5 {
+                let max_scroll = compute_max_content_scroll(&self.ui);
+                let target = (self.ui.content_scroll.current + delta).clamp(0.0, max_scroll);
+                self.ui.content_scroll = SpringVal::new(target);
+                self.redraw(hwnd);
+            }
+        }
+        if self.ui.inline_visible {
+            if let Some(field) = self.inline_field.as_ref() {
+                field.focus();
+                field.select_all();
+            }
+        }
+    }
+
+    /// 儲存列內編輯的文字設定（允許清空）並收合輸入框。
+    fn commit_inline_edit(&mut self, hwnd: HWND) -> bool {
+        let Some(edit) = self.ui.inline_edit.take() else {
+            return false;
+        };
+        let raw = self
+            .inline_field
+            .as_ref()
+            .map_or(edit.draft, inline_field::InlineTextField::text);
+        if let Some(field) = self.inline_field.as_mut() {
+            field.hide();
+        }
+        self.ui.inline_visible = false;
+        search_field::focus_window(hwnd);
+        let trimmed = raw.trim().to_string();
+        let Some(entry) = self.ui.widgets.get_mut(edit.w_idx) else {
+            return false;
+        };
+        entry.config_values.insert(edit.key, trimmed.clone());
+        self.ui
+            .config_dirty_widgets
+            .insert(entry.manifest.widget.id.clone());
+        self.ui.status_banner = Some(if trimmed.is_empty() {
+            "已清除設定".to_string()
+        } else {
+            "已更新設定".to_string()
+        });
+        true
+    }
+
+    /// 取消列內編輯並恢復焦點至管理中心。
+    fn cancel_inline_edit(&mut self, hwnd: HWND) {
+        if self.ui.inline_edit.take().is_none() {
+            return;
+        }
+        if let Some(field) = self.inline_field.as_mut() {
+            field.hide();
+        }
+        self.ui.inline_visible = false;
+        search_field::focus_window(hwnd);
+    }
+
+    /// 重繪後將原生列內 `EDIT` 定位到本幀自繪輸入框內（離開原分頁或被捲出視區時自動隱藏）。
+    fn sync_inline_field(&mut self, hwnd: HWND) {
+        let Some(edit) = self.ui.inline_edit.as_ref() else {
+            if let Some(field) = self.inline_field.as_mut() {
+                field.hide();
+            }
+            self.ui.inline_visible = false;
+            return;
+        };
+        let expected_tab = MANAGER_FIRST_WIDGET_TAB + edit.w_idx;
+        let visible_rect = edit.field_rect.filter(|r| {
+            self.ui.active_tab == expected_tab
+                && self.ui.consent.is_none()
+                && r.top >= 4.0
+                && r.bottom <= MANAGER_HEIGHT_DIP - 4.0
+        });
+        let Some(field_rect) = visible_rect else {
+            if let Some(field) = self.inline_field.as_mut() {
+                field.hide();
+            }
+            self.ui.inline_visible = false;
+            return;
+        };
+        if self.inline_field.is_none() {
+            self.inline_field = inline_field::InlineTextField::create(hwnd);
+        }
+        let Some(field) = self.inline_field.as_mut() else {
+            self.ui.inline_hwnd = 0;
+            self.ui.inline_visible = false;
+            return;
+        };
+        self.ui.inline_hwnd = field.hwnd_value();
+        field.set_masked(edit.sensitive && !edit.revealed);
+        let palette = self
+            .ui
+            .hc_palette
+            .unwrap_or_else(HighContrastPalette::from_system);
+        let colors = ManagerColors::resolve(self.ui.theme, self.ui.material, &palette);
+        let scale = self.dpi_scale.max(0.5);
+        #[allow(clippy::cast_possible_truncation)]
+        let font_px = (13.0 * scale).round() as i32;
+        field.apply_style(search_field::SearchStyle {
+            font_px,
+            background: gallery_paint::search_fill(&colors),
+            text: colors.text_primary,
+        });
+        // 在 `place()` 觸發同步 `WM_CTLCOLOREDIT` 前更新無鎖色彩表（對應 P0-2）
+        self.edit_colors.set_inline(field.color_snapshot());
+        #[allow(clippy::cast_precision_loss)]
+        let line_dip = (field.line_px() as f32) / scale;
+        let text = inline_field::inline_edit_text_rect(field_rect, line_dip + 2.0 / scale);
+        #[allow(clippy::cast_possible_truncation)]
+        let px = |v: f32| (v * scale).round() as i32;
+        field.place(RECT {
+            left: px(text.left),
+            top: px(text.top),
+            right: px(text.right),
+            bottom: px(text.bottom),
+        });
+        self.ui.inline_visible = true;
+    }
+
+    /// 處理原生列內編輯欄的 `WM_COMMAND`、`WM_CTLCOLOREDIT` 與 `WM_APP_INLINE_KEY`。
+    fn handle_inline_message(
         &mut self,
         hwnd: HWND,
-        title: &str,
-        initial_text: &str,
-        confirm_label: &str,
-    ) -> Option<String> {
-        let req = TextPromptRequest {
-            owner_hwnd: hwnd.0 as isize,
-            title,
-            initial_text,
-            confirm_label,
-            dark_mode: !matches!(self.ui.theme, ThemeMode::Light),
-        };
-        let prompted = (self.callbacks.prompt_text)(&req);
-        // SAFETY: 原生輸入對話框關閉後取回前景焦點。
-        unsafe {
-            let _ = SetForegroundWindow(hwnd);
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<LRESULT> {
+        match msg {
+            WM_COMMAND => {
+                let field = self.inline_field.as_ref()?;
+                if !field.is(lparam.0) {
+                    return None;
+                }
+                let code = u32::try_from((wparam.0 >> 16) & 0xFFFF).unwrap_or(0);
+                if code == search_field::EN_CHANGE {
+                    let latest = field.text();
+                    if let Some(edit) = self.ui.inline_edit.as_mut() {
+                        edit.draft = latest;
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            search_field::WM_CTLCOLOREDIT => self.inline_field.as_ref()?.ctl_color(wparam, lparam),
+            inline_field::WM_APP_INLINE_KEY => {
+                let vk = u16::try_from(wparam.0).unwrap_or(0);
+                if vk == VK_RETURN.0 {
+                    if self.commit_inline_edit(hwnd) {
+                        self.emit_live_change();
+                    }
+                    self.redraw(hwnd);
+                } else if vk == VK_ESCAPE.0 {
+                    self.cancel_inline_edit(hwnd);
+                    self.redraw(hwnd);
+                } else if vk == VK_TAB.0 {
+                    // Tab 在列內編輯按鈕間順暢導覽（不意外提前提交，對應 P1-2）
+                    let shift = lparam.0 != 0;
+                    search_field::focus_window(hwnd);
+                    let sensitive = self.ui.inline_edit.as_ref().is_some_and(|e| e.sensitive);
+                    let first_btn = if sensitive {
+                        "inline:reveal"
+                    } else {
+                        "inline:commit"
+                    };
+                    if shift {
+                        // 先將焦點對齊至列內第一個按鈕再往回一步，避免因原「編輯」鍵已隱藏而折返頁尾
+                        self.ui.focus.set(Some(first_btn.to_string()));
+                        self.handle_nav_key(hwnd, NavKey::Tab { shift: true }, false);
+                    } else {
+                        self.move_focus(hwnd, Some(first_btn.to_string()));
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            _ => None,
         }
-        prompted
     }
 
     /// 處理側邊欄分組切換、小工具庫類別篩選、單一卡片指派與自訂類別的新增／改名／刪除。
-    fn handle_category_click(&mut self, hwnd: HWND, hit: HitId) -> bool {
+    fn handle_category_click(&mut self, _hwnd: HWND, hit: HitId) -> bool {
         match hit {
             HitId::SidebarGroupMode(idx) => {
                 let next = if idx == 1 {
@@ -2330,8 +2750,18 @@ impl WindowRuntime<'_, '_> {
                 }
                 false
             }
-            HitId::GalleryAddCategory => self.handle_add_custom_category(hwnd, None),
-            HitId::WidgetAddCategory(w_idx) => self.handle_add_custom_category(hwnd, Some(w_idx)),
+            HitId::GalleryAddCategory => {
+                self.pending_modal = Some(PendingModal::AddCategory {
+                    assign_widget: None,
+                });
+                false
+            }
+            HitId::WidgetAddCategory(w_idx) => {
+                self.pending_modal = Some(PendingModal::AddCategory {
+                    assign_widget: Some(w_idx),
+                });
+                false
+            }
             HitId::WidgetCategory(w_idx, cat_id) => {
                 let Some(entry) = self.ui.widgets.get_mut(w_idx) else {
                     return false;
@@ -2347,7 +2777,8 @@ impl WindowRuntime<'_, '_> {
                 true
             }
             HitId::RenameCustomCategory(cat_id) => {
-                self.handle_rename_custom_category(hwnd, &cat_id)
+                self.pending_modal = Some(PendingModal::RenameCategory { cat_id });
+                false
             }
             HitId::GalleryDeleteCategory(cat_id) | HitId::DeleteCustomCategory(cat_id) => {
                 self.handle_delete_custom_category(&cat_id)
@@ -2357,13 +2788,8 @@ impl WindowRuntime<'_, '_> {
         }
     }
 
-    fn handle_add_custom_category(&mut self, hwnd: HWND, assign_widget: Option<usize>) -> bool {
-        let Some(raw) =
-            self.prompt_text_dialog(hwnd, "新增小工具類別（最多 16 字）", "", "新增 (Enter)")
-        else {
-            return false;
-        };
-        match add_custom_category(&mut self.ui.custom_categories, &raw) {
+    fn apply_add_custom_category(&mut self, assign_widget: Option<usize>, raw: &str) -> bool {
+        match add_custom_category(&mut self.ui.custom_categories, raw) {
             Ok(created) => {
                 self.ui.undo_category = None;
                 if let Some(w_idx) = assign_widget {
@@ -2390,14 +2816,8 @@ impl WindowRuntime<'_, '_> {
         }
     }
 
-    fn handle_rename_custom_category(&mut self, hwnd: HWND, cat_id: &str) -> bool {
-        let current_name = resolve_category_descriptor(cat_id, &self.ui.custom_categories).name;
-        let title = format!("重新命名類別「{current_name}」（最多 16 字）");
-        let Some(raw) = self.prompt_text_dialog(hwnd, &title, &current_name, "儲存 (Enter)")
-        else {
-            return false;
-        };
-        match rename_custom_category(&mut self.ui.custom_categories, cat_id, &raw) {
+    fn apply_rename_custom_category(&mut self, cat_id: &str, raw: &str) -> bool {
+        match rename_custom_category(&mut self.ui.custom_categories, cat_id, raw) {
             Ok(()) => {
                 self.ui.undo_category = None;
                 let next_name =
@@ -2442,10 +2862,13 @@ impl WindowRuntime<'_, '_> {
         if self.ui.gallery_category.as_deref() == Some(cat_id) {
             self.ui.gallery_category = None;
         }
+        self.clear_all_undos();
         self.ui.status_banner = Some(format!("已刪除自訂類別「{}」", removed_cat.name));
         self.ui.undo_category = Some(PendingCategoryUndo {
             category: removed_cat,
             affected_widget_ids,
+            origin_tab: self.ui.active_tab,
+            left_origin: false,
             until: Instant::now() + UNDO_REMOVAL_WINDOW,
         });
         self.ui.rebuild_sidebar();
@@ -2475,8 +2898,8 @@ impl WindowRuntime<'_, '_> {
         true
     }
 
-    /// 處理全域／單一小工具字型切換、免安裝匯入／刪除字型檔與開源字型官方連結。
-    fn handle_font_click(&mut self, hwnd: HWND, hit: HitId) -> bool {
+    /// 處理全域／單一小工具字型切換、免安裝匯入／可復原移除字型檔、收合連結與開源字型官方連結。
+    fn handle_font_click(&mut self, hit: HitId) -> bool {
         match hit {
             HitId::GlobalFont(family) => {
                 let clean = sanitize_font_family(&family);
@@ -2491,15 +2914,21 @@ impl WindowRuntime<'_, '_> {
                 });
                 true
             }
-            HitId::ImportFontFile => self.handle_import_font_click(hwnd),
-            HitId::RemoveImportedFont(file_name) => self.handle_remove_font_click(hwnd, &file_name),
+            HitId::ImportFontFile => {
+                self.pending_modal = Some(PendingModal::ImportFont);
+                false
+            }
+            HitId::RemoveImportedFont(file_name) => self.handle_remove_font_click(&file_name),
+            HitId::UndoFontRemove => self.handle_undo_font_remove(),
+            HitId::ToggleFontLinks => {
+                self.ui.font_links_expanded = !self.ui.font_links_expanded;
+                false
+            }
             HitId::OpenRecommendedFont(idx) => {
                 if let Some(rec) = RECOMMENDED_OPEN_SOURCE_FONTS.get(idx) {
-                    let _ = (self.callbacks.on_event)(ManagerHostEvent::OpenExternalUrl(
-                        rec.download_url,
-                    ));
+                    let _ = (self.on_event)(ManagerHostEvent::OpenExternalUrl(rec.download_url));
                     self.ui.status_banner = Some(format!(
-                        "已在瀏覽器開啟「{}」下載頁，取得 .ttf / .otf 後點「+ 匯入字型檔…」",
+                        "已在瀏覽器開啟「{}」下載頁，取得 .ttf / .otf 後點「匯入字型…」",
                         rec.display_name
                     ));
                 }
@@ -2546,16 +2975,12 @@ impl WindowRuntime<'_, '_> {
         }
     }
 
-    fn handle_import_font_click(&mut self, hwnd: HWND) -> bool {
+    fn apply_import_font_path(&mut self, path: &Path) -> bool {
         let mut outcome: Option<Result<ImportedFontEntry, String>> = None;
-        let _ = (self.callbacks.on_event)(ManagerHostEvent::ImportFont {
-            owner_hwnd: hwnd.0 as isize,
+        let _ = (self.on_event)(ManagerHostEvent::ImportFont {
+            path,
             outcome: &mut outcome,
         });
-        // SAFETY: 原生檔案選擇對話框關閉後取回管理中心前景焦點。
-        unsafe {
-            let _ = SetForegroundWindow(hwnd);
-        }
         match outcome {
             Some(Ok(entry)) => {
                 if !self
@@ -2571,6 +2996,8 @@ impl WindowRuntime<'_, '_> {
                             .cmp(&b.family_name.to_ascii_lowercase())
                     });
                 }
+                // 匯入新字型成功後清除舊的字型復原橫幅，避免覆寫新選擇或衝突重命名（P1-6）
+                self.ui.undo_font = None;
                 self.ui.specimen_fonts = None;
                 self.ui.widget_font.clone_from(&entry.family_name);
                 self.ui.status_banner = Some(format!("已匯入並套用字型「{}」", entry.family_name));
@@ -2584,47 +3011,29 @@ impl WindowRuntime<'_, '_> {
         }
     }
 
-    fn handle_remove_font_click(&mut self, hwnd: HWND, file_name: &str) -> bool {
-        let removed_family = self
+    /// 移除已匯入字型檔（免彈出模態確認框，以可一鍵復原的狀態橫幅取代，對應 B5）。
+    fn handle_remove_font_click(&mut self, file_name: &str) -> bool {
+        let Some(removed_entry) = self
             .ui
             .imported_fonts
             .iter()
             .find(|e| e.file_name == file_name)
-            .map(|e| e.family_name.clone());
-        // 仍有小工具使用此字型時先確認（標準 Win32 確認視窗，以管理中心為擁有者，用完即關）
-        if let Some(fam) = removed_family.as_deref() {
-            let uses = font_ui::font_usage_count(&self.ui, fam);
-            let same_family_files = self
-                .ui
-                .imported_fonts
-                .iter()
-                .filter(|e| e.family_name.eq_ignore_ascii_case(fam))
-                .count();
-            if uses > 0 && same_family_files <= 1 {
-                let text = windows::core::HSTRING::from(format!(
-                    "有 {uses} 個小工具正在使用「{fam}」。\n移除後這些小工具會改用系統預設字型。"
-                ));
-                let title = windows::core::HSTRING::from(format!("要移除「{fam}」嗎？"));
-                // SAFETY: `hwnd` 為管理中心視窗；字串為 NUL 結尾 `HSTRING`，存活至呼叫返回。
-                let answer = unsafe {
-                    MessageBoxW(
-                        Some(hwnd),
-                        &text,
-                        &title,
-                        MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
-                    )
-                };
-                // SAFETY: 確認視窗關閉後取回管理中心前景焦點。
-                unsafe {
-                    let _ = SetForegroundWindow(hwnd);
-                }
-                if answer != IDOK {
-                    return false;
-                }
-            }
-        }
+            .cloned()
+        else {
+            return false;
+        };
+        let fam = removed_entry.family_name.clone();
+        let uses = font_ui::font_usage_count(&self.ui, &fam);
+        let prev_global_font = self.ui.widget_font.clone();
+        let prev_widget_overrides: Vec<(String, Option<String>)> = self
+            .ui
+            .widgets
+            .iter()
+            .map(|w| (w.manifest.widget.id.clone(), w.font_override.clone()))
+            .collect();
+
         let mut removed = false;
-        let _ = (self.callbacks.on_event)(ManagerHostEvent::RemoveFont {
+        let _ = (self.on_event)(ManagerHostEvent::RemoveFont {
             file_name,
             removed: &mut removed,
         });
@@ -2633,28 +3042,81 @@ impl WindowRuntime<'_, '_> {
         }
         self.ui.imported_fonts.retain(|e| e.file_name != file_name);
         self.ui.specimen_fonts = None;
-        if let Some(fam) = removed_family {
-            let still_exists = self
-                .ui
-                .imported_fonts
-                .iter()
-                .any(|e| e.family_name.eq_ignore_ascii_case(&fam));
-            if !still_exists {
-                if self.ui.widget_font.eq_ignore_ascii_case(&fam) {
-                    self.ui.widget_font.clear();
-                }
-                for w in &mut self.ui.widgets {
-                    if w.font_override
-                        .as_deref()
-                        .is_some_and(|f| f.eq_ignore_ascii_case(&fam))
-                    {
-                        // 強制系統預設（空字串覆寫），不改成跟隨全域：全域可能是另一個自訂字型
-                        w.font_override = Some(String::new());
-                    }
+        let still_exists = self
+            .ui
+            .imported_fonts
+            .iter()
+            .any(|e| e.family_name.eq_ignore_ascii_case(&fam));
+        if !still_exists {
+            if self.ui.widget_font.eq_ignore_ascii_case(&fam) {
+                self.ui.widget_font.clear();
+            }
+            for w in &mut self.ui.widgets {
+                if w.font_override
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case(&fam))
+                {
+                    // 強制系統預設（空字串覆寫），不改成跟隨全域：全域可能是另一個自訂字型
+                    w.font_override = Some(String::new());
                 }
             }
-            self.ui.status_banner = Some(format!("已移除字型「{fam}」"));
         }
+        self.clear_all_undos();
+        self.ui.undo_font = Some(PendingFontUndo {
+            entry: removed_entry,
+            prev_global_font,
+            prev_widget_overrides,
+            origin_tab: self.ui.active_tab,
+            left_origin: false,
+            until: Instant::now() + UNDO_REMOVAL_WINDOW,
+        });
+        self.ui.status_banner = Some(if uses > 0 && !still_exists {
+            format!("已移除字型「{fam}」（{uses} 個小工具改用系統預設）")
+        } else {
+            format!("已移除字型「{fam}」")
+        });
+        true
+    }
+
+    fn handle_undo_font_remove(&mut self) -> bool {
+        let Some(undo) = self.ui.undo_font.take() else {
+            return false;
+        };
+        let mut restored = false;
+        let _ = (self.on_event)(ManagerHostEvent::UndoRemoveFont {
+            file_name: &undo.entry.file_name,
+            restored: &mut restored,
+        });
+        if !restored {
+            self.ui.status_banner = Some(format!("無法復原字型「{}」", undo.entry.family_name));
+            return false;
+        }
+        if !self
+            .ui
+            .imported_fonts
+            .iter()
+            .any(|e| e.file_name == undo.entry.file_name)
+        {
+            self.ui.imported_fonts.push(undo.entry.clone());
+            self.ui.imported_fonts.sort_by(|a, b| {
+                a.family_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.family_name.to_ascii_lowercase())
+            });
+        }
+        self.ui.specimen_fonts = None;
+        self.ui.widget_font = undo.prev_global_font;
+        for (wid, prev) in undo.prev_widget_overrides {
+            if let Some(w) = self
+                .ui
+                .widgets
+                .iter_mut()
+                .find(|w| w.manifest.widget.id == wid)
+            {
+                w.font_override = prev;
+            }
+        }
+        self.ui.status_banner = Some(format!("已復原字型「{}」", undo.entry.family_name));
         true
     }
 
@@ -2749,7 +3211,7 @@ impl WindowRuntime<'_, '_> {
                 .get(w)
                 .map(|e| (e.manifest.widget.id.clone(), e.tone_override)),
         };
-        let _ = (self.callbacks.on_event)(ManagerHostEvent::TonePreview {
+        let _ = (self.on_event)(ManagerHostEvent::TonePreview {
             global: self.ui.widget_tone,
             widget_override,
         });
@@ -2782,6 +3244,32 @@ impl WindowRuntime<'_, '_> {
             return;
         }
         let prev_tab = self.ui.active_tab;
+        // 離開原分頁時標記復原橫幅已離開（A8：停留原分頁期間不消失，離開後至少保留 20 秒）
+        if let Some(u) = self.ui.undo.as_mut() {
+            if u.origin_tab == prev_tab {
+                u.left_origin = true;
+            }
+        }
+        if let Some(u) = self.ui.undo_category.as_mut() {
+            if u.origin_tab == prev_tab {
+                u.left_origin = true;
+            }
+        }
+        if let Some(u) = self.ui.undo_font.as_mut() {
+            if u.origin_tab == prev_tab {
+                u.left_origin = true;
+            }
+        }
+        if let Some(u) = self.ui.undo_layout.as_mut() {
+            if u.origin_tab == prev_tab {
+                u.left_origin = true;
+            }
+        }
+        // 切頁時收合列內編輯並隱藏原生輸入欄
+        self.ui.inline_edit = None;
+        if let Some(field) = self.inline_field.as_mut() {
+            field.hide();
+        }
         self.ui.active_tab = tab;
         self.ui.content_scroll = SpringVal::new(0.0);
         self.ui.content_alpha = SpringVal::new(0.0);
@@ -2803,18 +3291,22 @@ impl WindowRuntime<'_, '_> {
         self.ui.animating = true;
     }
 
-    /// 歡迎說明、載入失敗、復原移除與安裝同意面板的按鈕。
+    /// 歡迎說明、載入失敗、復原解除安裝／重排與安裝同意面板的按鈕。
     fn handle_feedback_click(&mut self, hit: &HitId) {
         match hit {
             HitId::WelcomeDismiss => {
                 self.ui.show_welcome = false;
-                let _ = (self.callbacks.on_event)(ManagerHostEvent::DismissWelcome);
+                let _ = (self.on_event)(ManagerHostEvent::DismissWelcome);
             }
             HitId::OpenLogFolder => {
-                let _ = (self.callbacks.on_event)(ManagerHostEvent::OpenLogFolder);
+                let mut error: Option<String> = None;
+                let _ = (self.on_event)(ManagerHostEvent::OpenLogFolder { error: &mut error });
+                if let Some(err) = error {
+                    self.ui.status_banner = Some(err);
+                }
             }
             HitId::OpenStartupSettings => {
-                let _ = (self.callbacks.on_event)(ManagerHostEvent::OpenStartupSettings);
+                let _ = (self.on_event)(ManagerHostEvent::OpenStartupSettings);
             }
             HitId::RetryWidget(idx) => {
                 let Some(entry) = self.ui.widgets.get(*idx) else {
@@ -2822,9 +3314,9 @@ impl WindowRuntime<'_, '_> {
                 };
                 let id = entry.manifest.widget.id.clone();
                 let name = entry.manifest.widget.name.clone();
-                let _ = (self.callbacks.on_event)(ManagerHostEvent::RetryWidget(&id));
+                let _ = (self.on_event)(ManagerHostEvent::RetryWidget(&id));
                 let mut notes: BTreeMap<String, String> = BTreeMap::new();
-                let _ = (self.callbacks.on_event)(ManagerHostEvent::QueryNotes(&mut notes));
+                let _ = (self.on_event)(ManagerHostEvent::QueryNotes(&mut notes));
                 let mut still_failed = false;
                 for entry in &mut self.ui.widgets {
                     entry.status_note = notes.get(&entry.manifest.widget.id).cloned();
@@ -2843,9 +3335,16 @@ impl WindowRuntime<'_, '_> {
                 let Some(undo) = self.ui.undo.take() else {
                     return;
                 };
-                let _ = (self.callbacks.on_event)(ManagerHostEvent::UndoRemoval(&undo.widget_id));
+                let _ = (self.on_event)(ManagerHostEvent::UndoRemoval(&undo.widget_id));
                 self.ui.status_banner = Some(format!("已復原「{}」", undo.name));
                 self.refresh_from_host();
+            }
+            HitId::UndoResetLayout => {
+                if self.ui.undo_layout.take().is_none() {
+                    return;
+                }
+                let _ = (self.on_event)(ManagerHostEvent::UndoResetLayout);
+                self.ui.status_banner = Some("已復原原本的小工具排列".to_string());
             }
             HitId::ConsentInstall => self.close_consent(true),
             HitId::ConsentCancel => self.close_consent(false),
@@ -2892,33 +3391,52 @@ pub fn show_manager_center(
     register_manager_class();
 
     let _ = wallpaper;
+    let ManagerHostCallbacks {
+        prompt_text,
+        pick_package_folder,
+        pick_font_file,
+        pick_export_folder,
+        on_event,
+    } = callbacks;
+
     let thumb_clock = gallery_runtime::ThumbClock::new(Instant::now());
-    let mut runtime = Box::new(WindowRuntime {
-        gpu,
-        presenter: Presenter::Pending,
-        shadow_hwnd: None,
-        metrics: HostMetrics {
-            card_width: MANAGER_WIDTH_DIP,
-            card_height: MANAGER_HEIGHT_DIP,
-            margin: SHADOW_MARGIN_DIP,
-            radius: MANAGER_RADIUS_DIP,
-            scale: 1.0,
-        },
-        ui: ManagerUiState::from_input(input, true, initial_tab_for(input)),
-        dpi_scale: 1.0,
-        callbacks,
-        dragging: false,
-        drag_start_cursor: POINT::default(),
-        drag_start_win: RECT::default(),
-        tracking_mouse: false,
-        timer_running: false,
-        accepted: false,
-        done: false,
-        want_material: false,
-        shadow_alpha: 0.36,
-        uia: None,
-        search: None,
-        thumb_clock,
+    let edit_colors = Rc::new(EditColorTable::default());
+    // 以 `ManagerWindowSlot`（無鎖 `edit_colors` + `RefCell<WindowRuntime>`）封裝執行期狀態（A1 / P0-2）：
+    // 1. `WM_CTLCOLOREDIT` 無鎖回應，即使同步重入也不會白底黑字閃爍；
+    // 2. `manager_wndproc` 永遠只透過 `try_borrow_mut()` 取得唯一可變參考，徹底消除 Rust `&mut` 重入別名風險；
+    // 3. 系統檔案／資料夾／輸入對話框開啟期間由 `DESKTOP_TICK_TIMER_ID` 持續喚醒桌面小工具，時鐘與遙測不凍結。
+    let slot = Box::new(ManagerWindowSlot {
+        edit_colors: Rc::clone(&edit_colors),
+        runtime: RefCell::new(WindowRuntime {
+            gpu,
+            presenter: Presenter::Pending,
+            shadow_hwnd: None,
+            metrics: HostMetrics {
+                card_width: MANAGER_WIDTH_DIP,
+                card_height: MANAGER_HEIGHT_DIP,
+                margin: SHADOW_MARGIN_DIP,
+                radius: MANAGER_RADIUS_DIP,
+                scale: 1.0,
+            },
+            ui: ManagerUiState::from_input(input, true, initial_tab_for(input)),
+            dpi_scale: 1.0,
+            on_event,
+            edit_colors,
+            dragging: false,
+            drag_start_cursor: POINT::default(),
+            drag_start_win: RECT::default(),
+            tracking_mouse: false,
+            timer_running: false,
+            accepted: false,
+            done: false,
+            want_material: false,
+            shadow_alpha: 0.36,
+            uia: None,
+            search: None,
+            inline_field: None,
+            pending_modal: None,
+            thumb_clock,
+        }),
     });
 
     // SAFETY: 建立非常駐的卡片視窗與陰影視窗，並保證離開函式前 `DestroyWindow`。
@@ -2959,7 +3477,7 @@ pub fn show_manager_center(
             let _ = SetLayeredWindowAttributes(shadow, COLORREF(0), 255, LWA_ALPHA);
         }
 
-        let rt_ptr: *mut WindowRuntime<'_, '_> = &raw mut *runtime;
+        let slot_ptr: *const ManagerWindowSlot<'_, '_> = &raw const *slot;
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_APPWINDOW,
             MANAGER_CLASS,
@@ -2972,7 +3490,7 @@ pub fn show_manager_center(
             shadow_hwnd,
             None,
             Some(hinst.into()),
-            Some(rt_ptr.cast::<c_void>()),
+            Some(slot_ptr.cast::<c_void>()),
         ) else {
             if let Some(shadow) = shadow_hwnd {
                 let _ = DestroyWindow(shadow);
@@ -2983,8 +3501,6 @@ pub fn show_manager_center(
         let dpi = GetDpiForWindow(hwnd);
         #[allow(clippy::cast_precision_loss)]
         let dpi_scale = if dpi >= 48 { (dpi as f32) / 96.0 } else { 1.0 };
-        runtime.dpi_scale = dpi_scale;
-        runtime.metrics.scale = dpi_scale;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let width_px = (MANAGER_WIDTH_DIP * dpi_scale).round().max(1.0) as u32;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -3008,55 +3524,66 @@ pub fn show_manager_center(
             );
         }
 
-        let dark = !matches!(runtime.ui.theme, ThemeMode::Light);
-        apply_dwm_chrome(hwnd, dark);
-
-        // 材質只在系統開啟透明效果時使用；DESKKIT_MANAGER_MATERIAL=on/off 可強制覆寫（診斷用）
         let want_material = match std::env::var("DESKKIT_MANAGER_MATERIAL").as_deref() {
             Ok("on") => true,
             Ok("off") => false,
             _ => system_transparency_enabled(),
         };
-        let shadow_alpha = if dark { 0.62 } else { 0.36 };
-        runtime.want_material = want_material;
-        runtime.shadow_alpha = shadow_alpha;
-        if let Ok(host) = CompositionHost::attach(
-            gpu,
-            hwnd,
-            shadow_hwnd,
-            runtime.metrics,
-            want_material,
-            shadow_alpha,
-        ) {
-            // 進場由合成器的縮放與淡入負責，內容本身不再做進場位移
-            runtime.ui.entrance = SpringVal::new(1.0);
-            runtime.shadow_hwnd = shadow_hwnd;
-            runtime.presenter = Presenter::Composition(host);
-        } else {
-            if let Some(shadow) = shadow_hwnd {
-                let _ = DestroyWindow(shadow);
-            }
-            if let Ok(surface) = WidgetSurface::attach(gpu, hwnd, width_px, height_px) {
-                runtime.presenter = Presenter::Legacy(surface);
+        let attach_ok = {
+            let mut runtime = slot.runtime.borrow_mut();
+            runtime.dpi_scale = dpi_scale;
+            runtime.metrics.scale = dpi_scale;
+            let dark = !matches!(runtime.ui.theme, ThemeMode::Light);
+            apply_dwm_chrome(hwnd, dark);
+            let shadow_alpha = if dark { 0.62 } else { 0.36 };
+            runtime.want_material = want_material;
+            runtime.shadow_alpha = shadow_alpha;
+            if let Ok(host) = CompositionHost::attach(
+                gpu,
+                hwnd,
+                shadow_hwnd,
+                runtime.metrics,
+                want_material,
+                shadow_alpha,
+            ) {
+                runtime.ui.entrance = SpringVal::new(1.0);
+                runtime.shadow_hwnd = shadow_hwnd;
+                runtime.presenter = Presenter::Composition(host);
+                true
             } else {
-                let _ = DestroyWindow(hwnd);
-                return None;
+                if let Some(shadow) = shadow_hwnd {
+                    let _ = DestroyWindow(shadow);
+                }
+                if let Ok(surface) = WidgetSurface::attach(gpu, hwnd, width_px, height_px) {
+                    runtime.presenter = Presenter::Legacy(surface);
+                    true
+                } else {
+                    false
+                }
             }
+        };
+        if !attach_ok {
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(hwnd);
+            return None;
         }
 
-        runtime.redraw(hwnd);
-        if let Presenter::Composition(host) = &runtime.presenter {
-            host.play_entrance();
-        }
-        if let Some(shadow) = runtime.shadow_hwnd {
-            let _ = ShowWindow(shadow, SW_SHOWNOACTIVATE);
+        {
+            let mut runtime = slot.runtime.borrow_mut();
+            runtime.redraw(hwnd);
+            if let Presenter::Composition(host) = &runtime.presenter {
+                host.play_entrance();
+            }
+            if let Some(shadow) = runtime.shadow_hwnd {
+                let _ = ShowWindow(shadow, SW_SHOWNOACTIVATE);
+            }
         }
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(hwnd);
 
         let mut msg = MSG::default();
         let mut skip_exit_animation = false;
-        while !runtime.done {
+        while !slot.runtime.borrow().done {
             let mut quit_seen = false;
             while PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
@@ -3066,73 +3593,282 @@ pub fn show_manager_center(
                 let _ = TranslateMessage(&raw const msg);
                 DispatchMessageW(&raw const msg);
             }
-            if quit_seen || runtime.done {
+            if quit_seen || slot.runtime.borrow().done {
                 break;
             }
-            // 系統匣「結束」、`--quit` 或登出／關機：立即關閉（不播退場動畫），由宿主寫入資料並結束
-            let mut exit_pending = false;
-            let _ = (runtime.callbacks.on_event)(ManagerHostEvent::ExitPending(&mut exit_pending));
+            // 在 `WndProc` 外執行系統模態挑選器：此時 `slot.runtime` 完全未被借用，且由計時器維持桌面小工具運作（A1）
+            let pending_modal = slot.runtime.borrow_mut().pending_modal.take();
+            if let Some(modal) = pending_modal {
+                let _ = SetTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID, 100, None);
+                match modal {
+                    PendingModal::InstallPackage => {
+                        let picked = pick_package_folder(hwnd.0 as isize);
+                        let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
+                        if slot.runtime.borrow().done {
+                            break;
+                        }
+                        let _ = SetForegroundWindow(hwnd);
+                        let mut rt = slot.runtime.borrow_mut();
+                        if let Some(dir) = picked {
+                            rt.ui.status_banner = None;
+                            let mut consent: Option<ConsentSummary> = None;
+                            let mut error: Option<String> = None;
+                            let _ = (rt.on_event)(ManagerHostEvent::ReviewInstall {
+                                dir: &dir,
+                                consent: &mut consent,
+                                error: &mut error,
+                            });
+                            match consent {
+                                Some(summary) => {
+                                    rt.ui.consent = Some(ManagerConsentView {
+                                        summary,
+                                        source_dir: dir.display().to_string(),
+                                    });
+                                    rt.ui.consent_scroll = 0.0;
+                                }
+                                None => {
+                                    rt.ui.status_banner = Some(error.unwrap_or_else(|| {
+                                        "沒有安裝任何小工具（套件無效）".to_string()
+                                    }));
+                                }
+                            }
+                        }
+                        rt.ui.last_frame = Instant::now();
+                        rt.redraw(hwnd);
+                    }
+                    PendingModal::ImportFont => {
+                        let picked = pick_font_file(hwnd.0 as isize);
+                        let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
+                        if slot.runtime.borrow().done {
+                            break;
+                        }
+                        let _ = SetForegroundWindow(hwnd);
+                        let mut rt = slot.runtime.borrow_mut();
+                        if let Some(path) = picked {
+                            if rt.apply_import_font_path(&path) {
+                                rt.emit_live_change();
+                            }
+                        }
+                        rt.ui.last_frame = Instant::now();
+                        rt.redraw(hwnd);
+                    }
+                    PendingModal::ExportDiagnostics => {
+                        let picked = pick_export_folder(hwnd.0 as isize);
+                        let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
+                        if slot.runtime.borrow().done {
+                            break;
+                        }
+                        let _ = SetForegroundWindow(hwnd);
+                        let mut rt = slot.runtime.borrow_mut();
+                        if let Some(dir) = picked {
+                            let mut error: Option<String> = None;
+                            let _ = (rt.on_event)(ManagerHostEvent::ExportDiagnostics {
+                                dir: &dir,
+                                error: &mut error,
+                            });
+                            if let Some(err) = error {
+                                rt.ui.status_banner = Some(format!("匯出診斷包失敗：{err}"));
+                            } else {
+                                let _ = rt.poll_host_task();
+                            }
+                        }
+                        rt.ui.last_frame = Instant::now();
+                        rt.redraw(hwnd);
+                    }
+                    PendingModal::AddCategory { assign_widget } => {
+                        let dark_mode = !matches!(slot.runtime.borrow().ui.theme, ThemeMode::Light);
+                        let req = TextPromptRequest {
+                            owner_hwnd: hwnd.0 as isize,
+                            title: "新增小工具類別（最多 16 字）",
+                            initial_text: "",
+                            confirm_label: "新增 (Enter)",
+                            dark_mode,
+                        };
+                        let raw = prompt_text(&req);
+                        let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
+                        if slot.runtime.borrow().done {
+                            break;
+                        }
+                        let _ = SetForegroundWindow(hwnd);
+                        let mut rt = slot.runtime.borrow_mut();
+                        if let Some(text) = raw {
+                            if rt.apply_add_custom_category(assign_widget, &text) {
+                                rt.emit_live_change();
+                            }
+                        }
+                        rt.ui.last_frame = Instant::now();
+                        rt.redraw(hwnd);
+                    }
+                    PendingModal::RenameCategory { cat_id } => {
+                        let (current_name, dark_mode) = {
+                            let rt = slot.runtime.borrow();
+                            (
+                                resolve_category_descriptor(&cat_id, &rt.ui.custom_categories).name,
+                                !matches!(rt.ui.theme, ThemeMode::Light),
+                            )
+                        };
+                        let title = format!("重新命名類別「{current_name}」（最多 16 字）");
+                        let req = TextPromptRequest {
+                            owner_hwnd: hwnd.0 as isize,
+                            title: &title,
+                            initial_text: &current_name,
+                            confirm_label: "儲存 (Enter)",
+                            dark_mode,
+                        };
+                        let raw = prompt_text(&req);
+                        let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
+                        if slot.runtime.borrow().done {
+                            break;
+                        }
+                        let _ = SetForegroundWindow(hwnd);
+                        let mut rt = slot.runtime.borrow_mut();
+                        if let Some(text) = raw {
+                            if rt.apply_rename_custom_category(&cat_id, &text) {
+                                rt.emit_live_change();
+                            }
+                        }
+                        rt.ui.last_frame = Instant::now();
+                        rt.redraw(hwnd);
+                    }
+                    PendingModal::ActionPrompt { w_idx, action } => {
+                        let dark_mode = !matches!(slot.runtime.borrow().ui.theme, ThemeMode::Light);
+                        let title = if action.prompt_title.is_empty() {
+                            action.label.as_str()
+                        } else {
+                            action.prompt_title.as_str()
+                        };
+                        let req = TextPromptRequest {
+                            owner_hwnd: hwnd.0 as isize,
+                            title,
+                            initial_text: "",
+                            confirm_label: "送出 (Enter)",
+                            dark_mode,
+                        };
+                        let entered = prompt_text(&req);
+                        let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
+                        if slot.runtime.borrow().done {
+                            break;
+                        }
+                        let _ = SetForegroundWindow(hwnd);
+                        let mut rt = slot.runtime.borrow_mut();
+                        if let Some(val) = entered.filter(|s| !s.trim().is_empty()) {
+                            if let Some(widget_id) = rt
+                                .ui
+                                .widgets
+                                .get(w_idx)
+                                .map(|e| e.manifest.widget.id.clone())
+                            {
+                                rt.ui.status_banner = Some(format!("已執行「{}」", action.label));
+                                rt.ui.triggered_actions.push(ManagerActionTrigger {
+                                    widget_id,
+                                    action_id: action.id,
+                                    payload: Some(val),
+                                });
+                                rt.emit_live_change();
+                            }
+                        }
+                        rt.ui.last_frame = Instant::now();
+                        rt.redraw(hwnd);
+                    }
+                }
+                continue;
+            }
+            let (exit_pending, wait_ms) = {
+                let mut runtime = slot.runtime.borrow_mut();
+                // 系統匣「結束」、`--quit` 或登出／關機：立即關閉（不播退場動畫），由宿主寫入資料並結束
+                let mut exit_pending = false;
+                let _ = (runtime.on_event)(ManagerHostEvent::ExitPending(&mut exit_pending));
+                if exit_pending {
+                    (true, 0)
+                } else {
+                    // 管理中心開啟期間同步推進桌面小工具的拖移落點預覽、自動磁吸歸位、彈簧動畫與遙測刷新
+                    let desktop_busy = (runtime.on_event)(ManagerHostEvent::DesktopTick);
+                    // 背景工作（安裝、匯出診斷包）進度與復原橫幅到期檢查
+                    if runtime.poll_host_task() | runtime.expire_undo(Instant::now()) {
+                        runtime.ui.last_frame = Instant::now();
+                        runtime.redraw(hwnd);
+                    }
+                    // 縮圖：每批最多約一個畫格的時間，批次之間回到上面處理訊息（輸入一到就讓出）
+                    runtime.pump_thumbnails(hwnd);
+                    let wait = if desktop_busy || runtime.ui.animating || runtime.dragging {
+                        8
+                    } else if runtime.ui.dragging_slider.is_none()
+                        && runtime.ui.thumbnails_outstanding()
+                    {
+                        0
+                    } else {
+                        250
+                    };
+                    (false, wait)
+                }
+            };
             if exit_pending {
                 skip_exit_animation = true;
                 break;
             }
-            // 管理中心開啟期間同步推進桌面小工具的拖移落點預覽、自動磁吸歸位、彈簧動畫與遙測刷新
-            let desktop_busy = (runtime.callbacks.on_event)(ManagerHostEvent::DesktopTick);
-            // 背景工作（安裝、匯出診斷包）進度：只查詢通道，不阻塞訊息迴圈
-            if runtime.poll_host_task() | runtime.expire_undo(Instant::now()) {
-                runtime.ui.last_frame = Instant::now();
-                runtime.redraw(hwnd);
-            }
-            // 縮圖：每批最多約一個畫格的時間，批次之間回到上面處理訊息（輸入一到就讓出）
-            runtime.pump_thumbnails(hwnd);
-            let wait_ms = if desktop_busy || runtime.ui.animating || runtime.dragging {
-                8
-            } else if runtime.ui.dragging_slider.is_none() && runtime.ui.thumbnails_outstanding() {
-                0
-            } else {
-                250
-            };
             let _ = MsgWaitForMultipleObjects(None, false, wait_ms, QS_ALLINPUT);
         }
 
-        if runtime.timer_running {
-            let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
-            runtime.timer_running = false;
-        }
-        // 同意面板開著就關閉視窗 = 取消安裝（宿主丟棄待安裝工作）
-        if runtime.ui.consent.is_some() {
-            runtime.ui.consent = None;
-            let _ = (runtime.callbacks.on_event)(ManagerHostEvent::ConfirmInstall(false));
-        }
+        let play_exit = {
+            let mut runtime = slot.runtime.borrow_mut();
+            if runtime.timer_running {
+                let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
+                runtime.timer_running = false;
+            }
+            let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
+            // 同意面板開著就關閉視窗 = 取消安裝（宿主丟棄待安裝工作）
+            if runtime.ui.consent.is_some() {
+                runtime.ui.consent = None;
+                let mut ignored_err = None;
+                let _ = (runtime.on_event)(ManagerHostEvent::ConfirmInstall {
+                    install: false,
+                    error: &mut ignored_err,
+                });
+            }
+            if let (false, Presenter::Composition(host)) = (skip_exit_animation, &runtime.presenter)
+            {
+                host.play_exit();
+                true
+            } else {
+                false
+            }
+        };
         // 退場：縮小並淡出。動畫在合成器執行緒上推進，這裡只需讓訊息佇列繼續運轉到動畫結束
-        if let (false, Presenter::Composition(host)) = (skip_exit_animation, &runtime.presenter) {
-            host.play_exit();
+        if play_exit {
             let exit_end = Instant::now() + Duration::from_millis(EXIT_MS);
             while Instant::now() < exit_end {
                 while PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     let _ = TranslateMessage(&raw const msg);
                     DispatchMessageW(&raw const msg);
                 }
-                let _ = (runtime.callbacks.on_event)(ManagerHostEvent::DesktopTick);
+                let _ = (slot.runtime.borrow_mut().on_event)(ManagerHostEvent::DesktopTick);
                 let _ = MsgWaitForMultipleObjects(None, false, 8, QS_ALLINPUT);
             }
         }
-        // 視窗銷毀前中斷 UI Automation 提供者（之後的查詢一律回傳「元素已不存在」）
-        if let Some(provider) = runtime.uia.take() {
-            provider.disconnect(hwnd);
+        {
+            let mut runtime = slot.runtime.borrow_mut();
+            // 視窗銷毀前中斷 UI Automation 提供者（之後的查詢一律回傳「元素已不存在」）
+            if let Some(provider) = runtime.uia.take() {
+                provider.disconnect(hwnd);
+            }
+            // 搜尋欄、列內輸入欄與縮圖（CPU 像素與 GPU 位圖）隨管理中心一起釋放（先清零色彩快取避免懸空控制代碼）
+            runtime.edit_colors.set_search((0, 0, 0, 0));
+            runtime.edit_colors.set_inline((0, 0, 0, 0));
+            runtime.search = None;
+            runtime.inline_field = None;
+            runtime.ui.release_thumbnails();
+            runtime.presenter = Presenter::Pending;
         }
-        // 搜尋欄與縮圖（CPU 像素與 GPU 位圖）隨管理中心一起釋放
-        runtime.search = None;
-        runtime.ui.release_thumbnails();
-        runtime.presenter = Presenter::Pending;
+        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = gpu.commit();
         let _ = DestroyWindow(hwnd);
-        if let Some(shadow) = runtime.shadow_hwnd.take() {
+        if let Some(shadow) = slot.runtime.borrow_mut().shadow_hwnd.take() {
             let _ = DestroyWindow(shadow);
         }
     }
     release_ui_fonts();
 
+    let runtime = slot.runtime.into_inner();
     runtime.accepted.then(|| runtime.ui.to_result())
 }
 
@@ -3179,6 +3915,12 @@ pub struct ManagerPreviewOverlay {
     pub sidebar_group_by_category: bool,
     /// 小工具庫選中的類別篩選（`None` = 全部）
     pub gallery_category: Option<String>,
+    /// 預覽「小工具字型」卡片展開「取得更多字型…」連結列
+    pub expand_font_links: bool,
+    /// 預覽單一小工具設定頁的列內文字編輯狀態（指定 `config` 欄位鍵名）
+    pub inline_edit_key: Option<String>,
+    /// 預覽底部浮動「復原」膠囊橫幅（移除字型後於捲動位置下方即時可見，對應 P0-1 / B5）
+    pub undo_font_family: Option<String>,
 }
 
 /// 預覽圖要示範鍵盤焦點環的控制項。
@@ -3249,12 +3991,53 @@ fn preview_ui_state(
             .iter()
             .find(|w| &w.manifest.widget.id == id)
             .map_or_else(|| id.clone(), |w| w.manifest.widget.name.clone());
-        ui.status_banner = Some(format!("已移除「{name}」"));
+        ui.status_banner = Some(format!("已解除安裝「{name}」"));
         ui.undo = Some(PendingUndo {
             widget_id: id.clone(),
             name,
+            origin_tab: tab,
+            left_origin: false,
             until: Instant::now() + UNDO_REMOVAL_WINDOW,
         });
+    }
+    if let Some(fam) = &overlay.undo_font_family {
+        ui.status_banner = Some(format!("已移除字型「{fam}」（7 個小工具改用系統預設）"));
+        ui.undo_font = Some(PendingFontUndo {
+            entry: ImportedFontEntry {
+                file_name: "inter-preview.ttf".to_string(),
+                family_name: fam.clone(),
+                sha256: "preview".to_string(),
+                size_bytes: 348_160,
+            },
+            prev_global_font: fam.clone(),
+            prev_widget_overrides: Vec::new(),
+            origin_tab: tab,
+            left_origin: false,
+            until: Instant::now() + UNDO_REMOVAL_WINDOW,
+        });
+    }
+    ui.font_links_expanded = overlay.expand_font_links;
+    if let Some(edit_key) = &overlay.inline_edit_key {
+        if tab >= MANAGER_FIRST_WIDGET_TAB {
+            let w_idx = tab - MANAGER_FIRST_WIDGET_TAB;
+            if let Some(entry) = ui.widgets.get(w_idx) {
+                let sensitive = is_sensitive_config_key(edit_key);
+                let draft = entry
+                    .config_values
+                    .get(edit_key)
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| "https://calendar.example/private.ics".to_string());
+                ui.inline_edit = Some(InlineEditState {
+                    w_idx,
+                    key: edit_key.clone(),
+                    sensitive,
+                    revealed: false,
+                    draft,
+                    field_rect: None,
+                });
+            }
+        }
     }
     ui
 }
@@ -3509,10 +4292,21 @@ unsafe extern "system" fn manager_wndproc(
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowRuntime<'_, '_>;
-        let Some(rt) = ptr.as_mut() else {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ManagerWindowSlot<'_, '_>;
+        let Some(slot) = ptr.as_ref() else {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
+        // `WM_CTLCOLOREDIT` 由無鎖色彩表直接回應，即使 `WindowRuntime` 借用期間同步重入也絕不閃白（對應 P0-2）
+        if msg == search_field::WM_CTLCOLOREDIT {
+            if let Some(res) = slot.edit_colors.answer_ctl_color(wparam, lparam) {
+                return res;
+            }
+        }
+        let Ok(mut rt_guard) = slot.runtime.try_borrow_mut() else {
+            // 若處於非預期重入則直接安全退回預設處理，絕不產生 Rust `&mut` 別名未定義行為
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
+        let rt = &mut *rt_guard;
 
         match msg {
             WM_NCHITTEST => LRESULT(isize::try_from(HTCLIENT).unwrap_or(1)),
@@ -3523,6 +4317,10 @@ unsafe extern "system" fn manager_wndproc(
             WM_TIMER if wparam.0 == ANIM_TIMER_ID => {
                 rt.ui.step_animations(Instant::now());
                 rt.redraw(hwnd);
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == DESKTOP_TICK_TIMER_ID => {
+                let _ = (rt.on_event)(ManagerHostEvent::DesktopTick);
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
@@ -3721,10 +4519,14 @@ unsafe extern "system" fn manager_wndproc(
             WM_COMMAND
             | WM_CHAR
             | search_field::WM_CTLCOLOREDIT
-            | search_field::WM_APP_SEARCH_KEY => {
-                match rt.handle_search_message(hwnd, msg, wparam, lparam) {
-                    Some(result) => result,
-                    None => DefWindowProcW(hwnd, msg, wparam, lparam),
+            | search_field::WM_APP_SEARCH_KEY
+            | inline_field::WM_APP_INLINE_KEY => {
+                if let Some(result) = rt.handle_inline_message(hwnd, msg, wparam, lparam) {
+                    result
+                } else if let Some(result) = rt.handle_search_message(hwnd, msg, wparam, lparam) {
+                    result
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
             }
             WM_ACTIVATE => {
@@ -4041,6 +4843,7 @@ unsafe fn paint_manager_window(
     ui.info_zones.clear();
     ui.thumb_wants.clear();
     ui.slider_tracks.clear();
+    ui.floating_toast_rect = None;
     ui.material = material;
     let palette = ui
         .hc_palette
@@ -4564,6 +5367,9 @@ unsafe fn paint_manager_window(
         };
         ui.list_clip_top = 0.0;
         ui.search_rect = None;
+        if let Some(edit) = ui.inline_edit.as_mut() {
+            edit.field_rect = None;
+        }
         let tab_res = match ui.active_tab {
             MANAGER_TAB_GALLERY => gallery_paint::paint_tab_gallery(&page, ui, slide_y),
             MANAGER_TAB_APPEARANCE => paint_tab_appearance(&page, ui),
@@ -4590,6 +5396,19 @@ unsafe fn paint_manager_window(
             compute_max_content_scroll(ui),
             colors,
         )?;
+        // 浮動底部狀態／復原膠囊（位於捲動裁切之外：無論捲動深度皆即時可見且點擊優先於底層卡片，對應 P0-1）
+        if use_floating_toast(ui) {
+            paint_floating_undo_toast(
+                ctx,
+                gpu,
+                round_stroke.as_ref(),
+                ui,
+                colors,
+                content_x,
+                content_right,
+                h,
+            )?;
+        }
 
         // 5. 視窗邊緣的內側細線：深色主題是一圈微亮的高光，淺色主題是一圈極淡的描邊
         let edge_color = if colors.high_contrast {
@@ -4625,6 +5444,162 @@ unsafe fn paint_manager_window(
         focus_ring::paint_focus_ring(ctx, colors, ui)?;
         Ok(())
     }
+}
+
+/// 目前作用中的可復原操作識別碼（供頁首與底部浮動復原膠囊共用）。
+fn active_undo_hit(ui: &ManagerUiState) -> Option<HitId> {
+    if ui.undo.is_some() {
+        Some(HitId::UndoRemoval)
+    } else if ui.undo_category.is_some() {
+        Some(HitId::UndoCategoryDelete)
+    } else if ui.undo_font.is_some() {
+        Some(HitId::UndoFontRemove)
+    } else if ui.undo_layout.is_some() {
+        Some(HitId::UndoResetLayout)
+    } else {
+        None
+    }
+}
+
+/// 是否由底部浮動膠囊呈現狀態與「復原」按鈕（任何復原視窗作用中，或已捲離頁首且有操作結果提示時啟用，對應 P0-1）。
+fn use_floating_toast(ui: &ManagerUiState) -> bool {
+    if ui.consent.is_some() {
+        return false;
+    }
+    active_undo_hit(ui).is_some()
+        || (ui.active_tab != MANAGER_TAB_GALLERY
+            && ui.content_scroll.current > 28.0
+            && ui.status_banner.is_some())
+}
+
+/// 繪製 Apple 風格底部浮動狀態／復原膠囊（置中於內容區底端，無論捲動多深皆立即可見且不與頁首重複）。
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+unsafe fn paint_floating_undo_toast(
+    ctx: &ID2D1DeviceContext,
+    gpu: &SharedGpuDevice,
+    stroke: Option<&ID2D1StrokeStyle>,
+    ui: &mut ManagerUiState,
+    colors: &ManagerColors,
+    content_x: f32,
+    content_right: f32,
+    window_h: f32,
+) -> Result<(), RenderError> {
+    let undo_hit = active_undo_hit(ui);
+    let message = ui.status_banner.clone().unwrap_or_default();
+    if undo_hit.is_none() && message.is_empty() {
+        return Ok(());
+    }
+    let dwrite = &gpu.dwrite_factory;
+    let pad_x = 16.0;
+    let btn_w = if undo_hit.is_some() { 54.0 } else { 0.0 };
+    let btn_gap = if undo_hit.is_some() { 12.0 } else { 0.0 };
+    let msg_w = measure_ui_text(dwrite, &message, 12.0, 500);
+    let max_w = (content_right - content_x - 24.0).max(220.0);
+    let pill_w = (pad_x * 2.0 + msg_w + btn_gap + btn_w).clamp(180.0, max_w);
+    let pill_h = 38.0;
+    let center_x = f32::midpoint(content_x, content_right);
+    let rect = D2D_RECT_F {
+        left: center_x - pill_w * 0.5,
+        top: window_h - 16.0 - pill_h,
+        right: center_x + pill_w * 0.5,
+        bottom: window_h - 16.0,
+    };
+    ui.floating_toast_rect = Some(rect);
+    let radius = pill_h * 0.5;
+    let dark_ui = !matches!(ui.theme, ThemeMode::Light);
+    let (bg_col, border_col, border_w) = if colors.high_contrast {
+        (colors.window_bg, colors.text_primary, 2.0)
+    } else if dark_ui {
+        (
+            ColorRgba::new(0.16, 0.165, 0.185, 0.96),
+            ColorRgba::new(1.0, 1.0, 1.0, 0.18),
+            1.0,
+        )
+    } else {
+        (
+            ColorRgba::new(0.99, 0.99, 1.0, 0.97),
+            ColorRgba::new(0.0, 0.0, 0.0, 0.12),
+            1.0,
+        )
+    };
+    // SAFETY: 呼叫端確保位於有效 Direct2D `BeginDraw`/`EndDraw` 區間。
+    unsafe {
+        if !colors.high_contrast {
+            let shadow_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: rect.left,
+                    top: rect.top + 3.0,
+                    right: rect.right,
+                    bottom: rect.bottom + 5.0,
+                },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            ctx.FillRoundedRectangle(
+                &raw const shadow_rr,
+                &solid(
+                    ctx,
+                    ColorRgba::new(0.0, 0.0, 0.0, if dark_ui { 0.42 } else { 0.14 }),
+                )?,
+            );
+        }
+        let rr = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: radius,
+            radiusY: radius,
+        };
+        ctx.FillRoundedRectangle(&raw const rr, &solid(ctx, bg_col)?);
+        stroke_inset_rounded(ctx, rect, radius, border_col, border_w)?;
+
+        let mut text_right = rect.right - pad_x;
+        if let Some(hit_id) = undo_hit {
+            let page = PageCtx {
+                ctx,
+                gpu,
+                stroke,
+                colors,
+                x0: rect.left,
+                x1: rect.right,
+                top: rect.top,
+            };
+            let btn_rect = page.button_right(
+                rect.right - 10.0,
+                rect.top + (pill_h - CONTROL_H) * 0.5,
+                CONTROL_H,
+                "復原",
+                ButtonKind::Primary,
+                ui.hovered.as_ref() == Some(&hit_id),
+            )?;
+            ui.hits.push(HitZone {
+                id: hit_id,
+                rect: btn_rect,
+            });
+            text_right = btn_rect.left - btn_gap;
+        }
+        draw_ui_text(
+            ctx,
+            dwrite,
+            &message,
+            12.0,
+            500,
+            D2D_RECT_F {
+                left: rect.left + pad_x,
+                top: rect.top,
+                right: text_right.max(rect.left + pad_x + 40.0),
+                bottom: rect.bottom,
+            },
+            colors.text_primary,
+            0,
+        )?;
+    }
+    ui.info_zones.push(a11y::InfoZone {
+        key: "status".to_string(),
+        name: message,
+        help: String::new(),
+        rect: crate::focus::FocusRect::new(rect.left, rect.top, rect.right, rect.bottom),
+        live: true,
+    });
+    Ok(())
 }
 
 /// 目前要顯示按下狀態的控制項範圍（最後一次繪製產生的命中區域）。
@@ -4687,31 +5662,29 @@ impl PageCtx<'_> {
         &self.gpu.dwrite_factory
     }
 
-    /// 頁面標題（左）與一次性的操作結果訊息（右；剛移除小工具時附「復原」按鈕）；回傳第一張卡片的頂端。
+    /// 頁面標題（左）與一次性的操作結果訊息（右）；當浮動底部膠囊接管復原／捲動後提示時標題列保持潔淨。
     unsafe fn header(&self, title: &str, ui: &mut ManagerUiState) -> Result<f32, RenderError> {
+        let delegated_to_toast = use_floating_toast(ui);
         // SAFETY: 呼叫端保證位於有效繪製階段。
         unsafe {
             let mut status_right = self.x1 - CARD_PAD;
-            let undo_hit = if ui.undo.is_some() {
-                Some(HitId::UndoRemoval)
-            } else if ui.undo_category.is_some() {
-                Some(HitId::UndoCategoryDelete)
-            } else {
-                None
-            };
-            if let Some(hit_id) = undo_hit {
-                let rect = self.button_right(
-                    self.x1 - CARD_PAD,
-                    self.top,
-                    24.0,
-                    "復原",
-                    ButtonKind::Normal,
-                    ui.hovered.as_ref() == Some(&hit_id),
-                )?;
-                ui.hits.push(HitZone { id: hit_id, rect });
-                status_right = rect.left - 10.0;
+            if !delegated_to_toast {
+                if let Some(hit_id) = active_undo_hit(ui) {
+                    let rect = self.button_right(
+                        self.x1 - CARD_PAD,
+                        self.top,
+                        24.0,
+                        "復原",
+                        ButtonKind::Normal,
+                        ui.hovered.as_ref() == Some(&hit_id),
+                    )?;
+                    ui.hits.push(HitZone { id: hit_id, rect });
+                    status_right = rect.left - 10.0;
+                }
             }
-            let status = ui.status_banner.clone();
+            let status = (!delegated_to_toast)
+                .then(|| ui.status_banner.clone())
+                .flatten();
             let title_w = measure_ui_text(self.dwrite(), title, 16.0, 600);
             draw_ui_text(
                 self.ctx,
@@ -5189,7 +6162,7 @@ unsafe fn paint_tab_appearance(
             if ui.reset_layout {
                 "已排入重新排列"
             } else {
-                "重新排列小工具"
+                deskkit_common::ui_copy::LABEL_REARRANGE_WIDGETS
             },
             ButtonKind::Normal,
             ui.hovered == Some(HitId::BtnResetLayout),
@@ -5598,10 +6571,14 @@ unsafe fn paint_tab_packages_and_health(
                     for (id, label, kind) in [
                         (
                             HitId::WidgetUninstall(i),
-                            "解除安裝",
+                            deskkit_common::ui_copy::LABEL_UNINSTALL,
                             ButtonKind::Destructive,
                         ),
-                        (HitId::ReinstallWidget(i), "重新安裝…", ButtonKind::Normal),
+                        (
+                            HitId::ReinstallWidget(i),
+                            deskkit_common::ui_copy::LABEL_REINSTALL,
+                            ButtonKind::Normal,
+                        ),
                         (HitId::RetryWidget(i), "重試", ButtonKind::Normal),
                         (HitId::OpenLogFolder, "日誌", ButtonKind::Normal),
                     ] {
@@ -6063,11 +7040,8 @@ unsafe fn paint_tab_widget_detail(
         y += cat_row_h;
         y += GROUP_GAP;
 
-        // 卡片 A2：單一小工具色調覆寫（跟隨全域或自訂色盤／滑桿）
-        y = tone_ui::paint_widget_tone_group(page, ui, w_idx, y)? + GROUP_GAP;
-
-        // 卡片 A3：單一小工具字型覆寫（跟隨全域或自訂字族）
-        y = font_ui::paint_widget_font_group(page, ui, w_idx, y)? + GROUP_GAP;
+        // 卡片 A2：合併後的單一小工具「卡片外觀」（色調覆寫 + 字型覆寫 + 區塊內即時預覽，對應 B3）
+        y = tone_ui::paint_widget_appearance_group(page, ui, w_idx, y)? + GROUP_GAP;
 
         // 卡片 B：小工具自己的選項（依 `[[config]]` 生成對應控制項）
         if !manifest.config.is_empty() {
@@ -6094,7 +7068,13 @@ unsafe fn paint_tab_widget_detail(
                             .height
                     }
                     ConfigFieldType::Bool | ConfigFieldType::Number => row_height(&f.description),
-                    ConfigFieldType::Text => ROW_H_CAPTION,
+                    ConfigFieldType::Text => {
+                        let editing = ui
+                            .inline_edit
+                            .as_ref()
+                            .is_some_and(|e| e.w_idx == w_idx && e.key == f.key);
+                        if editing { 78.0 } else { ROW_H_CAPTION }
+                    }
                 })
                 .collect();
             page.card(y, row_heights.iter().sum())?;
@@ -6233,36 +7213,192 @@ unsafe fn paint_tab_widget_detail(
                         });
                     }
                     ConfigFieldType::Text => {
-                        // 密鑰與私人訂閱網址不在設定頁明文顯示（避免螢幕分享或旁人窺見）
-                        let shown_val =
-                            if is_sensitive_config_key(&field.key) && !cur_val.trim().is_empty() {
-                                "已設定"
+                        let editing_here = ui
+                            .inline_edit
+                            .as_ref()
+                            .is_some_and(|e| e.w_idx == w_idx && e.key == field.key);
+                        if editing_here {
+                            let is_sensitive = ui.inline_edit.as_ref().is_some_and(|e| e.sensitive);
+                            let is_revealed = ui.inline_edit.as_ref().is_some_and(|e| e.revealed);
+                            let draft_preview = ui
+                                .inline_edit
+                                .as_ref()
+                                .map(|e| e.draft.clone())
+                                .unwrap_or_default();
+                            // 上排：依實際提示寬度動態分割左右區域，避免較長欄位標題與提示互相重疊（P1-5）
+                            let hint = if is_sensitive {
+                                "機密會加密保存 · Enter 儲存 · Esc 取消"
+                            } else {
+                                "Enter 儲存 · Esc 取消（留空可清除）"
+                            };
+                            let hint_w = measure_ui_text(page.dwrite(), hint, 11.0, 400) + 4.0;
+                            let hint_left = (right - hint_w).max(page.x0 + CARD_PAD + 140.0);
+                            draw_ui_text(
+                                page.ctx,
+                                page.dwrite(),
+                                &field.label,
+                                13.0,
+                                500,
+                                D2D_RECT_F {
+                                    left: page.x0 + CARD_PAD,
+                                    top: y + 8.0,
+                                    right: (hint_left - 10.0).max(page.x0 + CARD_PAD + 60.0),
+                                    bottom: y + 26.0,
+                                },
+                                colors.text_primary,
+                                0,
+                            )?;
+                            draw_ui_text(
+                                page.ctx,
+                                page.dwrite(),
+                                hint,
+                                11.0,
+                                400,
+                                D2D_RECT_F {
+                                    left: hint_left,
+                                    top: y + 8.0,
+                                    right,
+                                    bottom: y + 26.0,
+                                },
+                                colors.text_secondary,
+                                2,
+                            )?;
+                            // 下排：就地輸入框 + [顯示/隱藏] + [儲存] + [取消]
+                            let ctrl_top = y + 34.0;
+                            let ctrl_h = 30.0;
+                            let cancel_r = page.button_right(
+                                right,
+                                ctrl_top,
+                                ctrl_h,
+                                "取消",
+                                ButtonKind::Normal,
+                                ui.hovered == Some(HitId::InlineEditCancel),
+                            )?;
+                            ui.hits.push(HitZone {
+                                id: HitId::InlineEditCancel,
+                                rect: cancel_r,
+                            });
+                            let save_r = page.button_right(
+                                cancel_r.left - 8.0,
+                                ctrl_top,
+                                ctrl_h,
+                                "儲存",
+                                ButtonKind::Primary,
+                                ui.hovered == Some(HitId::InlineEditCommit),
+                            )?;
+                            ui.hits.push(HitZone {
+                                id: HitId::InlineEditCommit,
+                                rect: save_r,
+                            });
+                            let field_right = if is_sensitive {
+                                let reveal_r = page.button_right(
+                                    save_r.left - 8.0,
+                                    ctrl_top,
+                                    ctrl_h,
+                                    if is_revealed { "隱藏" } else { "顯示" },
+                                    ButtonKind::Normal,
+                                    ui.hovered == Some(HitId::InlineEditReveal),
+                                )?;
+                                ui.hits.push(HitZone {
+                                    id: HitId::InlineEditReveal,
+                                    rect: reveal_r,
+                                });
+                                reveal_r.left - 8.0
+                            } else {
+                                save_r.left - 8.0
+                            };
+                            let field_rect = D2D_RECT_F {
+                                left: page.x0 + CARD_PAD,
+                                top: ctrl_top,
+                                right: field_right.max(page.x0 + CARD_PAD + 90.0),
+                                bottom: ctrl_top + ctrl_h,
+                            };
+                            let fill = gallery_paint::search_fill(colors);
+                            let rr = D2D1_ROUNDED_RECT {
+                                rect: field_rect,
+                                radiusX: 7.0,
+                                radiusY: 7.0,
+                            };
+                            page.ctx
+                                .FillRoundedRectangle(&raw const rr, &solid(page.ctx, fill)?);
+                            stroke_inset_rounded(page.ctx, field_rect, 7.0, colors.accent, 1.5)?;
+                            if let Some(edit) = ui.inline_edit.as_mut() {
+                                edit.field_rect = Some(crate::focus::FocusRect::new(
+                                    field_rect.left,
+                                    field_rect.top,
+                                    field_rect.right,
+                                    field_rect.bottom,
+                                ));
+                            }
+                            // 離屏預覽或原生 EDIT 因捲出視區暫時隱藏時，直接由 Direct2D 繪出遮罩或文字避免空白框（P0-3 / P1-5）
+                            if ui.inline_hwnd == 0 || !ui.inline_visible {
+                                let is_empty = draft_preview.is_empty();
+                                let shown = if is_empty {
+                                    if is_sensitive {
+                                        "輸入密鑰或私人網址"
+                                    } else {
+                                        "輸入內容"
+                                    }
+                                    .to_string()
+                                } else if is_sensitive && !is_revealed {
+                                    "•".repeat(draft_preview.chars().count().clamp(8, 20))
+                                } else {
+                                    draft_preview
+                                };
+                                let col = if is_empty {
+                                    colors.text_muted
+                                } else {
+                                    colors.text_primary
+                                };
+                                draw_ui_text(
+                                    page.ctx,
+                                    page.dwrite(),
+                                    &shown,
+                                    13.0,
+                                    400,
+                                    D2D_RECT_F {
+                                        left: field_rect.left + inline_field::INLINE_TEXT_INSET_X,
+                                        top: field_rect.top,
+                                        right: field_rect.right - inline_field::INLINE_TEXT_INSET_X,
+                                        bottom: field_rect.bottom,
+                                    },
+                                    col,
+                                    0,
+                                )?;
+                            }
+                        } else {
+                            // 機密與私人訂閱網址不在設定頁明文顯示（避免螢幕分享或旁人窺見）
+                            let shown_val = if is_sensitive_config_key(&field.key)
+                                && !cur_val.trim().is_empty()
+                            {
+                                "••••••••（已設定）"
                             } else if cur_val.trim().is_empty() {
                                 "未設定"
                             } else {
                                 cur_val
                             };
-                        let edit_id = HitId::ConfigTextEdit(w_idx, field.key.clone());
-                        let edit_r = page.button_right(
-                            right,
-                            y,
-                            rh,
-                            "編輯…",
-                            ButtonKind::Normal,
-                            ui.hovered.as_ref() == Some(&edit_id),
-                        )?;
-                        page.row_label(
-                            y,
-                            rh,
-                            edit_r.left - 12.0,
-                            &field.label,
-                            shown_val,
-                            colors.text_secondary,
-                        )?;
-                        ui.hits.push(HitZone {
-                            id: edit_id,
-                            rect: edit_r,
-                        });
+                            let edit_id = HitId::ConfigTextEdit(w_idx, field.key.clone());
+                            let edit_r = page.button_right(
+                                right,
+                                y,
+                                rh,
+                                "編輯",
+                                ButtonKind::Normal,
+                                ui.hovered.as_ref() == Some(&edit_id),
+                            )?;
+                            page.row_label(
+                                y,
+                                rh,
+                                edit_r.left - 12.0,
+                                &field.label,
+                                shown_val,
+                                colors.text_secondary,
+                            )?;
+                            ui.hits.push(HitZone {
+                                id: edit_id,
+                                rect: edit_r,
+                            });
+                        }
                     }
                 }
                 y += rh;
@@ -6386,7 +7522,7 @@ unsafe fn paint_tab_widget_detail(
             page.x1,
             y,
             CONTROL_H,
-            "解除安裝小工具",
+            deskkit_common::ui_copy::LABEL_UNINSTALL_WIDGET,
             ButtonKind::Destructive,
             ui.hovered == Some(HitId::WidgetUninstall(w_idx)),
         )?;
@@ -8802,5 +9938,121 @@ default = "true"
             apply_task_status(Some("x"), ManagerTaskStatus::Idle),
             (None, None, false)
         );
+    }
+
+    #[test]
+    fn undo_banner_persists_until_leaving_page_or_at_least_twenty_seconds() {
+        let start = Instant::now();
+        let until = start + UNDO_REMOVAL_WINDOW;
+        // 1. 停留在原分頁超過 20 秒：仍保留復原橫幅，不讓使用者被計時器催促
+        assert!(!should_expire_undo(
+            MANAGER_TAB_APPEARANCE,
+            false,
+            until,
+            MANAGER_TAB_APPEARANCE,
+            until + Duration::from_secs(60),
+        ));
+        // 2. 離開原分頁後未滿 20 秒（即使切走再切回）：仍保留復原橫幅
+        assert!(!should_expire_undo(
+            MANAGER_TAB_APPEARANCE,
+            true,
+            until,
+            MANAGER_TAB_GALLERY,
+            start + Duration::from_secs(10),
+        ));
+        assert!(!should_expire_undo(
+            MANAGER_TAB_APPEARANCE,
+            true,
+            until,
+            MANAGER_TAB_APPEARANCE,
+            start + Duration::from_secs(12),
+        ));
+        // 3. 已離開原分頁且滿 20 秒：正常到期收起
+        assert!(should_expire_undo(
+            MANAGER_TAB_APPEARANCE,
+            true,
+            until,
+            MANAGER_TAB_GALLERY,
+            until,
+        ));
+        assert!(should_expire_undo(
+            MANAGER_TAB_APPEARANCE,
+            false,
+            until,
+            MANAGER_TAB_PACKAGES,
+            until,
+        ));
+    }
+
+    #[test]
+    fn floating_toast_absorbs_body_hits_and_keeps_undo_button_clickable() {
+        let mut ui = ManagerUiState::from_input(
+            &ManagerCenterInput {
+                theme: ThemeMode::Dark,
+                theme_follows_system: false,
+                system_light: false,
+                system_high_contrast: false,
+                high_contrast_palette: None,
+                show_welcome: false,
+                initial_widget_id: None,
+                pending_consent: None,
+                locked: false,
+                hidden_all: false,
+                sonoma_fade: false,
+                topology_summary: String::new(),
+                health_summary: String::new(),
+                wireless_summary: String::new(),
+                widgets: Vec::new(),
+                removed_bundled_count: 0,
+                autostart: AutostartView::default(),
+                widget_tone: WidgetToneConfig::default(),
+                custom_categories: Vec::new(),
+                widget_font: String::new(),
+                imported_fonts: Vec::new(),
+                fonts_dir: None,
+            },
+            false,
+            MANAGER_TAB_APPEARANCE,
+        );
+        ui.undo_layout = Some(PendingLayoutUndo {
+            until: Instant::now() + UNDO_REMOVAL_WINDOW,
+            origin_tab: MANAGER_TAB_APPEARANCE,
+            left_origin: false,
+        });
+        let toast_rect = D2D_RECT_F {
+            left: 340.0,
+            top: 526.0,
+            right: 680.0,
+            bottom: 564.0,
+        };
+        let btn_rect = D2D_RECT_F {
+            left: 616.0,
+            top: 533.0,
+            right: 670.0,
+            bottom: 557.0,
+        };
+        ui.floating_toast_rect = Some(toast_rect);
+        // 底層被浮動提示遮住的卡片按鈕
+        ui.hits.push(HitZone {
+            id: HitId::ToggleAutostart,
+            rect: D2D_RECT_F {
+                left: 260.0,
+                top: 510.0,
+                right: 780.0,
+                bottom: 570.0,
+            },
+        });
+        // 膠囊內的復原按鈕
+        ui.hits.push(HitZone {
+            id: HitId::UndoResetLayout,
+            rect: btn_rect,
+        });
+
+        // 1. 點在膠囊文字區：被浮動膠囊吸收（回傳 None），不會穿透誤觸底層 ToggleAutostart
+        assert_eq!(ui.hit_at(450.0, 545.0), None);
+        // 2. 點在膠囊內的復原按鈕：正常命中 UndoResetLayout
+        assert_eq!(ui.hit_at(640.0, 545.0), Some(HitId::UndoResetLayout));
+        // 3. 點在膠囊外側：正常命中底層控制項
+        assert_eq!(ui.hit_at(300.0, 545.0), Some(HitId::ToggleAutostart));
     }
 }

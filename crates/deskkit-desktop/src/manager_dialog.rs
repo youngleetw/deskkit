@@ -221,10 +221,10 @@ pub fn show_manager_dialog(input: &ManagerDialogInput) -> Option<ManagerDialogRe
 
         let theme_combo = create_combo(hwnd, hinst_opt, font, ID_COMBO_THEME, 104, 56, 210, 140);
         for item in [
-            "深色毛玻璃 (Dark)",
-            "淺色毛玻璃 (Light)",
-            "低干擾單色 (Tinted)",
-            "高對比無障礙 (High Contrast)",
+            deskkit_common::ui_copy::theme_mode_label(ThemeMode::Dark),
+            deskkit_common::ui_copy::theme_mode_label(ThemeMode::Light),
+            deskkit_common::ui_copy::theme_mode_label(ThemeMode::Tinted),
+            deskkit_common::ui_copy::theme_mode_label(ThemeMode::HighContrast),
         ] {
             let w_item = HSTRING::from(item);
             let _ = SendMessageW(

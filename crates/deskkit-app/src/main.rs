@@ -54,11 +54,11 @@ use deskkit_common::{
 use deskkit_connect::LiveUpdate;
 use deskkit_desktop::{
     AccessibleButton, AutostartState, BackdropMode, DesktopError, DesktopShellHandles,
-    DropPreviewWindow, GridConfig, HealthStatus, InstanceClaim, MonitorDescriptor, MonitorId,
-    PersistedLayout, ProcessHealthLimits, ProcessMetricsSnapshot, RectI32, RegistryValueLocation,
-    SINGLE_INSTANCE_MUTEX_NAME, StartupApproval, SystemTrayHost, TrayCommand, WidgetMenuCommand,
-    WidgetPlacement, WidgetWindow, WidgetWindowConfig, Win32Hwnd, WindowsDpapiCipher,
-    accessible_button_name, attach_parent_console, build_accessible_summary,
+    DragZOrderOp, DropPreviewWindow, GridConfig, HealthStatus, InstanceClaim, MonitorDescriptor,
+    MonitorId, PersistedLayout, ProcessHealthLimits, ProcessMetricsSnapshot, RectI32,
+    RegistryValueLocation, SINGLE_INSTANCE_MUTEX_NAME, StartupApproval, SystemTrayHost,
+    TrayCommand, WidgetMenuCommand, WidgetPlacement, WidgetWindow, WidgetWindowConfig, Win32Hwnd,
+    WindowsDpapiCipher, accessible_button_name, attach_parent_console, build_accessible_summary,
     build_widget_menu_entries, claim_single_instance, compute_topology_fingerprint,
     default_layout_path, desktop_icon_fingerprint, enable_per_monitor_dpi_v2,
     enumerate_desktop_icon_rects, enumerate_monitors, evaluate_process_health,
@@ -66,8 +66,9 @@ use deskkit_desktop::{
     is_desktop_foreground, is_monitor_covered_by_fullscreen, is_standalone_console,
     is_system_high_contrast, is_system_light_theme, load_layout, locate_desktop_shell,
     lock_workstation, monitor_id_for_window, notify_running_instance, open_folder_in_explorer,
-    open_safe_external_uri, open_task_manager, open_windows_startup_settings, pick_folder_dialog,
-    pick_font_file_dialog, pick_package_folder_dialog, primary_monitor_work_area,
+    open_safe_external_uri, open_task_manager, open_windows_startup_settings,
+    pick_folder_dialog_owned, pick_font_file_dialog, pick_package_folder_dialog_owned,
+    plan_drag_end_z_order, plan_drag_start_z_order, primary_monitor_work_area,
     pump_pending_messages, query_autostart, query_desktop_icon_layout,
     query_fullscreen_pause_state, query_startup_approval, query_windows_build_number,
     request_running_instance_quit, resolve_effective_theme, sample_process_health,
@@ -748,53 +749,38 @@ fn review_package_install(
     pkg_dir: &Path,
     user_packages_dir: &Path,
     registry: &PackageRegistry,
-) -> Option<(InstallJob, deskkit_common::ConsentSummary)> {
+) -> Result<(InstallJob, deskkit_common::ConsentSummary), String> {
     // 散佈格式為 manifest.toml + widget.wasm；先驗證、檢查宿主版本相容性與保留 ID
-    let candidate = match load_package_source_dir(pkg_dir) {
-        Ok(candidate) => candidate,
-        Err(err) => {
-            tracing::warn!(error = %err, "候選套件目錄驗證失敗");
-            show_error_dialog(
-                "DeskKit 無法安裝小工具",
-                &deskkit_common::user_messages::package_error_zh(&err),
-            );
-            return None;
-        }
-    };
+    let candidate = load_package_source_dir(pkg_dir).map_err(|err| {
+        tracing::warn!(error = %err, "候選套件目錄驗證失敗");
+        deskkit_common::user_messages::package_error_zh(&err)
+    })?;
     // 先計算雜湊再顯示同意面板：安裝時比對的是使用者看到的那一份檔案
-    let job = match prepare_install_job(opts, wasm_host, &candidate, user_packages_dir) {
-        Ok(job) => job,
-        Err(err) => {
+    let job =
+        prepare_install_job(opts, wasm_host, &candidate, user_packages_dir).map_err(|err| {
             tracing::warn!(id = %candidate.id(), error = %format!("{err:#}"), "拒絕安裝小工具套件");
-            show_error_dialog("DeskKit 無法安裝小工具", &install_error_zh(&err));
-            return None;
-        }
-    };
+            install_error_zh(&err)
+        })?;
     let installed = registry.get(candidate.id()).map(|pkg| &pkg.manifest);
     let summary = build_consent_summary(&candidate.manifest, installed);
-    Some((job, summary))
+    Ok((job, summary))
 }
 
-/// 使用者同意後，在背景執行緒預編譯並安裝；無法建立背景工作時顯示原因並回傳 `None`。
-fn spawn_install_job(job: InstallJob, widget_name: &str) -> Option<HostTask> {
+/// 使用者同意後，在背景執行緒預編譯並安裝；無法建立背景工作時回傳白話錯誤字串（由管理中心橫幅呈現，零 `MessageBoxW`）。
+fn spawn_install_job(job: InstallJob, widget_name: &str) -> Result<HostTask, String> {
     let label = format!("正在安裝「{widget_name}」…");
-    match BackgroundTask::spawn("deskkit-install", label, move || run_install_job(job)) {
-        Ok(task) => Some(HostTask::Install(task)),
-        Err(err) => {
+    BackgroundTask::spawn("deskkit-install", label, move || run_install_job(job))
+        .map(HostTask::Install)
+        .map_err(|err| {
             tracing::warn!(error = %err, "無法建立安裝背景工作");
-            show_error_dialog(
-                "DeskKit 無法安裝小工具",
-                "系統資源不足，無法開始安裝。請關閉一些程式後再試一次。",
-            );
-            None
-        }
-    }
+            "系統資源不足，無法開始安裝。請關閉一些程式後再試一次。".to_string()
+        })
 }
 /// 背景工作結果要顯示給使用者的訊息，以及小工具清單是否改變。
 fn task_done_message(done: &HostTaskDone) -> (String, bool) {
     match done {
         HostTaskDone::Install(Ok(id)) => (format!("已安裝並啟用 {id}"), true),
-        HostTaskDone::Install(Err(_)) => ("安裝失敗，未變更任何小工具".to_string(), false),
+        HostTaskDone::Install(Err(err)) => (format!("安裝失敗：{err}"), false),
         HostTaskDone::ExportDiagnostics(Ok(path)) => {
             (format!("診斷包已匯出到 {}", path.display()), false)
         }
@@ -802,13 +788,13 @@ fn task_done_message(done: &HostTaskDone) -> (String, bool) {
     }
 }
 
-/// 在 UI 執行緒處理已完成的背景工作：安裝成功時呼叫 `apply_install` 套用到桌面，失敗時顯示原因。
+/// 在 UI 執行緒處理已完成的背景工作：安裝成功時呼叫 `apply_install` 套用到桌面，失敗時透過管理中心橫幅回報原因（零 `MessageBoxW`）。
 fn finish_host_task(done: &HostTaskDone, apply_install: impl FnOnce(&str)) -> ManagerTaskStatus {
     let (message, packages_changed) = task_done_message(done);
     match done {
         HostTaskDone::Install(Ok(id)) => apply_install(id),
         HostTaskDone::Install(Err(err)) => {
-            show_error_dialog("DeskKit 無法安裝小工具", err);
+            tracing::warn!(error = %err, "安裝小工具套件失敗");
         }
         HostTaskDone::ExportDiagnostics(Ok(path)) => {
             tracing::info!(path = %path.display(), "已匯出診斷包");
@@ -819,7 +805,6 @@ fn finish_host_task(done: &HostTaskDone, apply_install: impl FnOnce(&str)) -> Ma
         }
         HostTaskDone::ExportDiagnostics(Err(err)) => {
             tracing::warn!(error = %err, "匯出診斷包失敗");
-            show_error_dialog("DeskKit 無法匯出診斷包", err);
         }
     }
     ManagerTaskStatus::Finished {
@@ -1062,25 +1047,20 @@ const fn build_flavor() -> &'static str {
     }
 }
 
-/// 詢問存放位置並在背景匯出診斷包；使用者取消時回傳 `None`。
-fn start_diagnostics_export(report: DiagnosticsReport) -> Option<HostTask> {
-    let dest = pick_folder_dialog("選擇診斷包的存放位置")?;
+/// 於背景將診斷包匯出至指定資料夾；啟動失敗時回傳白話錯誤字串交由管理中心橫幅呈現（零 `MessageBoxW`）。
+fn start_diagnostics_export(report: DiagnosticsReport, dest: PathBuf) -> Result<HostTask, String> {
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let (stamp, _) =
         diagnostics::local_timestamp(now_secs, deskkit_connect::local_utc_offset_minutes());
-    match BackgroundTask::spawn(
+    BackgroundTask::spawn(
         "deskkit-diagnostics",
         "正在匯出診斷包…",
         move || diagnostics::export_bundle(&report, &dest, &stamp).map_err(|e| e.to_string()),
-    ) {
-        Ok(task) => Some(HostTask::ExportDiagnostics(task)),
-        Err(err) => {
-            show_error_dialog("DeskKit 無法匯出診斷包", &err.to_string());
-            None
-        }
-    }
+    )
+    .map(HostTask::ExportDiagnostics)
+    .map_err(|err| err.to_string())
 }
 /// 依環境與執行檔路徑決定 `--debug` 預設日誌檔案位置。
 fn resolve_default_debug_log_path() -> PathBuf {
@@ -1752,6 +1732,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     let mut last_icon_poll = Instant::now();
 
     let desktop_owner = shell.map(|s| s.def_view_host);
+    if let (Some(owner), Some(preview)) = (desktop_owner, drop_preview.as_ref()) {
+        preview.attach_desktop_owner(owner);
+    }
     let mut widgets: Vec<ActiveWidget> = Vec::with_capacity(active_specs.len());
     // 已啟用卻未顯示的小工具與原因（桌面已無空位、載入失敗），顯示於管理中心
     let mut widget_notes = spawn_missing_widgets(
@@ -1779,6 +1762,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
 
     // 先完成首幀繪製與單次全域 Commit()，再啟動背景遙測執行緒
     let fonts_root = fonts_root_for(&configs_dir);
+    // 清理上次管理中心關閉或異常終止前尚未清理的暫存移除字型檔（B5）
+    deskkit_common::purge_staged_removed_fonts(&fonts_root);
     let mut paint_resources = PaintResourceCache::new(&gpu);
     let mut desktop_fonts_loaded: Option<Vec<PathBuf>> = None;
     sync_desktop_fonts(
@@ -2094,7 +2079,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 req.dark_mode,
                             )
                         };
-                        let mut folder_cb = pick_package_folder_dialog;
+                        let mut folder_cb = pick_package_folder_dialog_owned;
+                        let mut font_file_cb = pick_font_file_dialog;
+                        let mut export_folder_cb = |owner_hwnd: isize| {
+                            pick_folder_dialog_owned("選擇診斷包的存放位置", owner_hwnd)
+                        };
+                        // 「重新排列小工具」前的位置快照（供 A9 一鍵復原使用）
+                        let mut pre_reset_snapshot: Option<Vec<(String, String, RectI32)>> = None;
                         let mut event_cb = |ev: ManagerHostEvent<'_>| -> bool {
                             match ev {
                                 ManagerHostEvent::DesktopTick => {
@@ -2170,26 +2161,36 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     ));
                                     false
                                 }
-                                ManagerHostEvent::ReviewInstall { dir, consent } => {
+                                ManagerHostEvent::ReviewInstall {
+                                    dir,
+                                    consent,
+                                    error,
+                                } => {
                                     pending_install = None;
                                     if host_task.is_none() {
-                                        if let Some((job, summary)) = review_package_install(
+                                        match review_package_install(
                                             opts,
                                             &wasm_host,
                                             dir,
                                             &user_packages_dir,
                                             &registry,
                                         ) {
-                                            pending_install = Some((job, summary.name.clone()));
-                                            *consent = Some(summary);
+                                            Ok((job, summary)) => {
+                                                pending_install = Some((job, summary.name.clone()));
+                                                *consent = Some(summary);
+                                            }
+                                            Err(msg) => *error = Some(msg),
                                         }
                                     }
                                     false
                                 }
-                                ManagerHostEvent::ConfirmInstall(install) => {
+                                ManagerHostEvent::ConfirmInstall { install, error } => {
                                     if let Some((job, name)) = pending_install.take() {
                                         if install && host_task.is_none() {
-                                            host_task = spawn_install_job(job, &name);
+                                            match spawn_install_job(job, &name) {
+                                                Ok(task) => host_task = Some(task),
+                                                Err(msg) => *error = Some(msg),
+                                            }
                                         } else {
                                             tracing::info!(
                                                 id = %job.widget_id,
@@ -2217,13 +2218,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         tray.as_ref().is_some_and(SystemTrayHost::has_pending_exit);
                                     false
                                 }
-                                ManagerHostEvent::OpenLogFolder => {
+                                ManagerHostEvent::OpenLogFolder { error } => {
                                     let dir = logging::default_log_dir();
                                     if !open_folder_in_explorer(&dir) {
-                                        show_error_dialog(
-                                            "DeskKit 無法開啟日誌資料夾",
-                                            &format!("日誌資料夾尚未建立：{}", dir.display()),
-                                        );
+                                        *error =
+                                            Some(format!("日誌資料夾尚未建立：{}", dir.display()));
                                     }
                                     false
                                 }
@@ -2311,14 +2310,17 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     *result = Some(toggle_autostart(enable));
                                     false
                                 }
-                                ManagerHostEvent::ExportDiagnostics => {
+                                ManagerHostEvent::ExportDiagnostics { dir, error } => {
                                     if host_task.is_none() {
                                         let report = build_diagnostics_report(
                                             &registry,
                                             &widget_notes,
                                             os_build,
                                         );
-                                        host_task = start_diagnostics_export(report);
+                                        match start_diagnostics_export(report, dir.to_path_buf()) {
+                                            Ok(task) => host_task = Some(task),
+                                            Err(msg) => *error = Some(msg),
+                                        }
                                     }
                                     false
                                 }
@@ -2411,55 +2413,50 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     );
                                     false
                                 }
-                                ManagerHostEvent::ImportFont {
-                                    owner_hwnd,
-                                    outcome,
-                                } => {
-                                    if let Some(src) = pick_font_file_dialog(owner_hwnd) {
-                                        match deskkit_common::import_font_file(&src, &fonts_root) {
-                                            Ok(entry)
-                                                if font_file_loads_in_directwrite(
-                                                    &gpu,
-                                                    &fonts_root.join(&entry.file_name),
-                                                    &entry.family_name,
-                                                ) =>
-                                            {
-                                                if let Some(th) = thumb_host.as_mut() {
-                                                    th.reload_custom_fonts(&imported_font_paths(
-                                                        &fonts_root,
-                                                    ));
-                                                }
-                                                desktop_fonts_loaded = None;
-                                                sync_desktop_fonts(
+                                ManagerHostEvent::ImportFont { path, outcome } => {
+                                    match deskkit_common::import_font_file(path, &fonts_root) {
+                                        Ok(entry)
+                                            if font_file_loads_in_directwrite(
+                                                &gpu,
+                                                &fonts_root.join(&entry.file_name),
+                                                &entry.family_name,
+                                            ) =>
+                                        {
+                                            if let Some(th) = thumb_host.as_mut() {
+                                                th.reload_custom_fonts(&imported_font_paths(
                                                     &fonts_root,
-                                                    &persisted,
-                                                    &mut paint_resources,
-                                                    &mut desktop_fonts_loaded,
-                                                    &mut widgets,
-                                                );
-                                                *outcome = Some(Ok(entry));
-                                            }
-                                            Ok(entry) => {
-                                                // 通過檔頭檢查但 DirectWrite 無法使用：移除，不讓介面誤報「已套用」
-                                                let _ = deskkit_common::remove_imported_font(
-                                                    &fonts_root,
-                                                    &entry.file_name,
-                                                );
-                                                *outcome = Some(Err(
-                                                    "Windows 無法讀取這個字型檔，它可能已損毀或不是完整的字型。"
-                                                        .to_string(),
                                                 ));
                                             }
-                                            Err(err) => {
-                                                *outcome = Some(Err(err.to_string()));
-                                            }
+                                            desktop_fonts_loaded = None;
+                                            sync_desktop_fonts(
+                                                &fonts_root,
+                                                &persisted,
+                                                &mut paint_resources,
+                                                &mut desktop_fonts_loaded,
+                                                &mut widgets,
+                                            );
+                                            *outcome = Some(Ok(entry));
+                                        }
+                                        Ok(entry) => {
+                                            // 通過檔頭檢查但 DirectWrite 無法使用：移除，不讓介面誤報「已套用」
+                                            let _ = deskkit_common::remove_imported_font(
+                                                &fonts_root,
+                                                &entry.file_name,
+                                            );
+                                            *outcome = Some(Err(
+                                                "Windows 無法讀取這個字型檔，它可能已損毀或不是完整的字型。"
+                                                    .to_string(),
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            *outcome = Some(Err(err.to_string()));
                                         }
                                     }
                                     false
                                 }
                                 ManagerHostEvent::RemoveFont { file_name, removed } => {
                                     if matches!(
-                                        deskkit_common::remove_imported_font(
+                                        deskkit_common::stage_remove_imported_font(
                                             &fonts_root,
                                             file_name,
                                         ),
@@ -2479,6 +2476,63 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             &mut widgets,
                                         );
                                         *removed = true;
+                                    }
+                                    false
+                                }
+                                ManagerHostEvent::UndoRemoveFont {
+                                    file_name,
+                                    restored,
+                                } => {
+                                    if matches!(
+                                        deskkit_common::restore_removed_font(
+                                            &fonts_root,
+                                            file_name,
+                                        ),
+                                        Ok(true)
+                                    ) {
+                                        if let Some(th) = thumb_host.as_mut() {
+                                            th.reload_custom_fonts(&imported_font_paths(
+                                                &fonts_root,
+                                            ));
+                                        }
+                                        desktop_fonts_loaded = None;
+                                        sync_desktop_fonts(
+                                            &fonts_root,
+                                            &persisted,
+                                            &mut paint_resources,
+                                            &mut desktop_fonts_loaded,
+                                            &mut widgets,
+                                        );
+                                        *restored = true;
+                                    }
+                                    false
+                                }
+                                ManagerHostEvent::UndoResetLayout => {
+                                    if let Some(saved) = pre_reset_snapshot.take() {
+                                        for (wid, mon_dev, rect) in saved {
+                                            if let Some(w) =
+                                                widgets.iter_mut().find(|w| w.id() == wid)
+                                            {
+                                                if let Some(mon) = monitors
+                                                    .iter()
+                                                    .find(|m| m.device_name == mon_dev)
+                                                    .or_else(|| {
+                                                        find_monitor_for_rect(&monitors, rect)
+                                                    })
+                                                    .or_else(|| monitors.first())
+                                                {
+                                                    move_widget_to(&gpu, w, mon, rect, (0.0, 0.0));
+                                                }
+                                            }
+                                        }
+                                        sync_all_widget_exclusions(&mut widgets, &desktop_icons);
+                                        persist_widget_positions(
+                                            &layout_path,
+                                            &mut persisted,
+                                            &monitor_fp,
+                                            &widgets,
+                                            &monitors,
+                                        );
                                     }
                                     false
                                 }
@@ -2784,6 +2838,21 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     worker.set_suspended(hidden_all);
 
                                     if res.reset_layout {
+                                        pre_reset_snapshot = Some(
+                                            widgets
+                                                .iter()
+                                                .map(|w| {
+                                                    (
+                                                        w.id().to_string(),
+                                                        w.monitor_device.clone(),
+                                                        w.glide.map_or_else(
+                                                            || w.window.screen_rect(),
+                                                            |g| g.target,
+                                                        ),
+                                                    )
+                                                })
+                                                .collect(),
+                                        );
                                         desktop_icons = enumerate_desktop_icon_rects(shell);
                                         last_icon_fp = desktop_icon_fingerprint(&desktop_icons);
                                         let evicted = relayout_widgets_multi_monitor(
@@ -2829,10 +2898,14 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         let callbacks = ManagerHostCallbacks {
                             prompt_text: &mut prompt_cb,
                             pick_package_folder: &mut folder_cb,
+                            pick_font_file: &mut font_file_cb,
+                            pick_export_folder: &mut export_folder_cb,
                             on_event: &mut event_cb,
                         };
                         let _ =
                             show_manager_center(&gpu, wallpaper.as_ref(), &center_input, callbacks);
+                        // 管理中心關閉後清理所有已放棄復原的暫存移除字型檔（B5）
+                        deskkit_common::purge_staged_removed_fonts(&fonts_root);
                         // 使用者已看過歡迎說明（關閉管理中心）：保留的連網同步照常送出
                         release_first_run_network(&mut widgets, &configs_dir, &weather_tx);
                         if let Some(ref mut preview) = drop_preview {
@@ -2951,6 +3024,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     }
                     TrayCommand::ExplorerRestarted => {
                         if let Ok(re_shell) = locate_desktop_shell() {
+                            if let Some(preview) = drop_preview.as_ref() {
+                                preview.attach_desktop_owner(re_shell.def_view_host);
+                            }
                             for w in &widgets {
                                 w.window.reattach_desktop_owner(re_shell.def_view_host);
                             }
@@ -3405,20 +3481,22 @@ fn step_desktop_widgets_frame(
     let performance = batch.as_ref().map(|_| worker.latest_performance_snapshot());
     let ts = current_unix_ms();
 
-    // 1. 若有小工具正在拖移，即時刷新禁區並於目標磁吸網格顯示 Apple 風格半透明落點預覽框
-    let mut any_drag_started = false;
+    // 1. 若有小工具正在拖移，立即整理 Z-Order（被拖移卡片 > 落點預覽框 > 其他卡片，且全體低於一般應用程式）
+    let mut drag_started_idx: Option<usize> = None;
     let mut dragging_idx: Option<usize> = None;
     for (idx, w) in widgets.iter_mut().enumerate() {
         if w.window.take_drag_started() {
             w.glide = None;
-            any_drag_started = true;
+            drag_started_idx = Some(idx);
             let _ = w.animator.set_lifted(true);
         }
         if w.window.is_dragging() {
             dragging_idx = Some(idx);
         }
     }
-    if any_drag_started {
+    if let Some(started_idx) = drag_started_idx {
+        let ops = plan_drag_start_z_order(widgets.len(), started_idx, peeking);
+        apply_drag_z_order_ops(widgets, drop_preview.as_mut(), &ops, peeking);
         *desktop_icons = enumerate_desktop_icon_rects(shell);
         *last_icon_fp = desktop_icon_fingerprint(desktop_icons);
         sync_all_widget_exclusions(widgets, desktop_icons);
@@ -3428,13 +3506,14 @@ fn step_desktop_widgets_frame(
     let mut any_drag_snapped = false;
     let current_rects: Vec<RectI32> = widgets.iter().map(|w| w.window.screen_rect()).collect();
     if let Some(d_idx) = dragging_idx {
+        let dragged_hwnd = widgets[d_idx].window.hwnd();
         if let Some(preview) = drop_preview.as_mut() {
             let others = occupied_rects(widgets, Some(d_idx));
             let anchor = PlacementAnchor::Near {
                 device: "",
                 rect: current_rects[d_idx],
             };
-            // 預覽框顯示放開後實際會落下的位置；整個桌面都沒有空位時顯示原位（放開會回到原位）
+            // 預覽框顯示放開後實際會落下的位置，並固定插在被拖移卡片正下方（含 Peek 置頂帶）
             match find_free_placement(
                 monitors,
                 anchor,
@@ -3442,8 +3521,15 @@ fn step_desktop_widgets_frame(
                 &others,
                 desktop_icons,
             ) {
-                Some((mon, slot)) => preview.show_at(slot, grid_for(mon).scale()),
-                None => preview.show_at(widgets[d_idx].home, widgets[d_idx].window.dpi_scale()),
+                Some((mon, slot)) => {
+                    preview.show_at(slot, grid_for(mon).scale(), Some(dragged_hwnd), peeking);
+                }
+                None => preview.show_at(
+                    widgets[d_idx].home,
+                    widgets[d_idx].window.dpi_scale(),
+                    Some(dragged_hwnd),
+                    peeking,
+                ),
             }
         }
     } else if let Some(preview) = drop_preview.as_mut() {
@@ -3480,6 +3566,11 @@ fn step_desktop_widgets_frame(
                     move_widget_to(gpu, &mut widgets[idx], mon, home, (0.0, 0.0));
                 }
             }
+            // 若沒有啟動彈簧滑移（已直接到位），立即將卡片與預覽框壓回底層
+            if widgets[idx].glide.is_none() {
+                let ops = plan_drag_end_z_order(idx, peeking);
+                apply_drag_z_order_ops(widgets, drop_preview.as_mut(), &ops, peeking);
+            }
         }
     }
     if any_drag_snapped {
@@ -3490,7 +3581,7 @@ fn step_desktop_widgets_frame(
     // 3. 推進零重繪彈簧滑移（純 DComp 視窗位移動畫，0% Direct2D CPU 重繪開銷）
     let frame_now = Instant::now();
     let mut any_glide_settled = false;
-    for w in widgets.iter_mut() {
+    for (idx, w) in widgets.iter_mut().enumerate() {
         if let Some(mut glide) = w.glide {
             let ((nx, ny), settled) = glide.step(frame_now);
             if settled {
@@ -3499,6 +3590,7 @@ fn step_desktop_widgets_frame(
                 w.diff_cache = FrameDiffCache::default();
                 w.dirty = true;
                 any_glide_settled = true;
+                let _ = idx;
             } else {
                 w.window.glide_to_pos(nx, ny);
                 w.glide = Some(glide);
@@ -3506,6 +3598,11 @@ fn step_desktop_widgets_frame(
         }
     }
     if any_glide_settled {
+        if let Some(preview) = drop_preview.as_mut() {
+            if dragging_idx.is_none() {
+                preview.send_to_bottom();
+            }
+        }
         sync_all_widget_exclusions(widgets, desktop_icons);
     }
 
@@ -5176,7 +5273,7 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
             MANAGER_FIRST_WIDGET_TAB,
             "manager_widget0_custom_tone",
         );
-        // 選中已匯入字型：顯示「移除」按鈕，且已匯入的 Inter 不再出現在下載連結
+        // 選中已匯入字型：顯示內縮「Aa」子項、預設收合「取得更多字型…」，並另出一張展開態對照（B4）
         let mut imported_font_base = custom_font_base.clone();
         imported_font_base.widget_font = "Inter".to_string();
         push(
@@ -5185,6 +5282,49 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
             MANAGER_TAB_APPEARANCE,
             "manager_tab_appearance_fonts_imported",
         );
+        let font_expanded_scroll = ManagerPreviewOverlay {
+            content_scroll: 480.0,
+            expand_font_links: true,
+            ..ManagerPreviewOverlay::default()
+        };
+        push(
+            &imported_font_base,
+            &font_expanded_scroll,
+            MANAGER_TAB_APPEARANCE,
+            "manager_tab_appearance_fonts_expanded",
+        );
+        // 捲動至底部且移除字型後的浮動「復原」膠囊預覽（驗證 P0-1 / B5）
+        let font_undo_scroll = ManagerPreviewOverlay {
+            content_scroll: 480.0,
+            undo_font_family: Some("Inter".to_string()),
+            ..ManagerPreviewOverlay::default()
+        };
+        push(
+            &imported_font_base,
+            &font_undo_scroll,
+            MANAGER_TAB_APPEARANCE,
+            "manager_tab_appearance_font_undo",
+        );
+        // 單一小工具就地文字編輯（機密遮罩＋顯示切換＋儲存／取消，對應 A3）
+        if let Some((cal_idx, cal_key)) = base.widgets.iter().enumerate().find_map(|(i, w)| {
+            w.manifest
+                .config
+                .iter()
+                .find(|f| matches!(f.field_type, deskkit_common::ConfigFieldType::Text))
+                .map(|f| (i, f.key.clone()))
+        }) {
+            let inline_overlay = ManagerPreviewOverlay {
+                content_scroll: 320.0,
+                inline_edit_key: Some(cal_key),
+                ..ManagerPreviewOverlay::default()
+            };
+            push(
+                base,
+                &inline_overlay,
+                MANAGER_FIRST_WIDGET_TAB + cal_idx,
+                "manager_widget_inline_edit",
+            );
+        }
         // 單一小工具：跟隨全域（說明實際字型）與自訂字型
         push(
             &custom_font_base,
@@ -6568,6 +6708,39 @@ fn replace_widgets_with(
     }
     *widgets = kept;
     notes
+}
+
+/// 依確定性 Z-Order 計畫序列調整被拖移卡片、落點預覽框與其他卡片的疊放順序。
+fn apply_drag_z_order_ops(
+    widgets: &[ActiveWidget],
+    mut drop_preview: Option<&mut DropPreviewWindow>,
+    ops: &[DragZOrderOp],
+    peeking: bool,
+) {
+    for &op in ops {
+        match op {
+            DragZOrderOp::SendWidgetToBottom(i) => {
+                if let Some(w) = widgets.get(i) {
+                    w.window.send_to_bottom();
+                }
+            }
+            DragZOrderOp::RaiseWidgetInPeek(i) => {
+                if let Some(w) = widgets.get(i) {
+                    w.window.raise_in_peek();
+                }
+            }
+            DragZOrderOp::PlacePreviewAfterDragged(i) => {
+                if let (Some(w), Some(preview)) = (widgets.get(i), drop_preview.as_deref_mut()) {
+                    preview.place_below(w.window.hwnd(), peeking);
+                }
+            }
+            DragZOrderOp::SendPreviewToBottom => {
+                if let Some(preview) = drop_preview.as_deref_mut() {
+                    preview.send_to_bottom();
+                }
+            }
+        }
+    }
 }
 
 /// 「重新排列」：全部小工具由右上往左下重新排入空位。

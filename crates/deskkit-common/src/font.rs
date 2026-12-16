@@ -518,6 +518,66 @@ pub fn import_font_file(
     })
 }
 
+/// 暫存移除字型檔（重命名為 `.<file_name>.removed`，不耗額外記憶體且可於復原視窗內原子還原）。
+///
+/// # Errors
+/// 檔名無效或檔案系統重命名失敗時回傳 [`FontError`]。
+pub fn stage_remove_imported_font(fonts_root: &Path, file_name: &str) -> Result<bool, FontError> {
+    if !is_safe_font_file_name(file_name) {
+        return Err(FontError::InvalidFileName);
+    }
+    let target = fonts_root.join(file_name);
+    if !target.is_file() {
+        return Ok(false);
+    }
+    let staged = staged_removed_font_path(fonts_root, file_name);
+    if staged.is_file() {
+        let _ = fs::remove_file(&staged);
+    }
+    fs::rename(&target, &staged)?;
+    Ok(true)
+}
+
+/// 復原先前以 [`stage_remove_imported_font`] 暫存移除的字型檔。
+///
+/// # Errors
+/// 檔名無效或檔案系統重命名失敗時回傳 [`FontError`]。
+pub fn restore_removed_font(fonts_root: &Path, file_name: &str) -> Result<bool, FontError> {
+    if !is_safe_font_file_name(file_name) {
+        return Err(FontError::InvalidFileName);
+    }
+    let staged = staged_removed_font_path(fonts_root, file_name);
+    if !staged.is_file() {
+        return Ok(false);
+    }
+    let dest = fonts_root.join(file_name);
+    fs::rename(&staged, &dest)?;
+    Ok(true)
+}
+
+/// 清除字型目錄中已超過復原期限（或管理中心關閉後殘留）的 `.removed` 暫存字型檔。
+pub fn purge_staged_removed_fonts(fonts_root: &Path) {
+    let Ok(read_dir) = fs::read_dir(fonts_root) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') && name.ends_with(".removed") {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn staged_removed_font_path(fonts_root: &Path, file_name: &str) -> std::path::PathBuf {
+    fonts_root.join(format!(".{file_name}.removed"))
+}
+
 /// 刪除使用者字型庫中指定的已匯入字型檔（僅允許單一安全檔名，防止路徑穿越）。
 ///
 /// # Errors
@@ -728,6 +788,16 @@ mod tests {
         assert!(remove_imported_font(&fonts_root, "../evil.ttf").is_err());
         assert!(remove_imported_font(&fonts_root, &first.file_name).expect("remove"));
         assert_eq!(list_imported_fonts(&fonts_root), Vec::new());
+
+        // 暫存移除 → 清單不可見 → 原子復原 → 再次可見 → 暫存移除後清理
+        let re = import_font_file(&src_file, &fonts_root).expect("re-import");
+        assert!(stage_remove_imported_font(&fonts_root, &re.file_name).expect("stage"));
+        assert_eq!(list_imported_fonts(&fonts_root), Vec::new());
+        assert!(restore_removed_font(&fonts_root, &re.file_name).expect("restore"));
+        assert_eq!(list_imported_fonts(&fonts_root).len(), 1);
+        assert!(stage_remove_imported_font(&fonts_root, &re.file_name).expect("stage2"));
+        purge_staged_removed_fonts(&fonts_root);
+        assert!(!restore_removed_font(&fonts_root, &re.file_name).expect("restore after purge"));
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -19,6 +19,13 @@
 
 ### 改善
 
+- **Wave 4 管理中心好用度與實機回報修正（A13、A14、A1、A3、A4、A5、A7、A8、A9、B3、B4、B5、B8）**：
+  - **色調單一變數控制（A13）**：切換精選色票不再重設著色強度與玻璃不透明度，選「原色」僅關閉著色並保留強度與純白狀態；純白著色強度改為連續平滑插值（消除 0%→1% 跳變）並依 WCAG 對比自動切換墨色；無彩／停用狀態下色相讀數顯示「—」。
+  - **決定性拖移 Z-order（A14）**：開始拖移時固定將被拖移卡片置於其他 DeskKit 卡片與落點預覽框之上（仍低於一般應用程式視窗；Peek 模式同步升入置頂帶），落點預覽框緊貼於被拖移卡片正下方，拖移結束或 Peek 切換時一併降回底層。
+  - **消除管理中心重入別名與阻塞（A1）**：管理中心執行期改採 `RefCell` 隔離＋無鎖 `EditColorTable` 回應同步 `WM_CTLCOLOREDIT`；所有 OS 選擇器改於 `WndProc` 外以 `PendingModal` + owned parent 執行並透過 100 ms `DESKTOP_TICK_TIMER_ID` 維持桌面小工具即時更新；管理中心內零 `MessageBoxW`（錯誤一律呈現於狀態提示）。
+  - **列內就地文字編輯（A3）**：文字設定改以原生分層 `EDIT` 直接於設定列就地編輯（免跳舊式對話框），支援預填、清空、機密欄位圓點遮罩與「顯示／隱藏」切換、開啟時自動捲動進視區、`Enter` 儲存／`Esc` 取消不關視窗／`Tab` 與 `Shift+Tab` 順暢導覽，以及 `IAccPropServices` 無障礙名稱。
+  - **底部浮動復原提示與防誤操（A8、A9、B5）**：所有復原提示改為置中於內容區底端的 Apple 風格浮動膠囊（深／淺／高對比清晰分層且攔截膠囊本體點擊不穿透底層列），停留在原分頁時不自動消失、離開原分頁後至少保留 20 秒；「重新排列小工具」與「移除已匯入字型」（`.removed` 原子暫存）均改為無確認框即時執行＋一鍵復原。
+  - **介面收斂與用詞單一來源（A4、A5、A7、B3、B4、B8）**：新增 `deskkit_common::ui_copy` 統一系統匣、右鍵選單與管理中心全部動作／外觀用詞；單一小工具設定頁合併「卡片外觀」（色調＋字型＋區塊內即時外觀預覽）並收緊預覽框留白；外觀頁「即時質感預覽」同步套用作用中字型；「小工具字型」的「取得更多字型…」預設收合、已匯入字型改為內縮子列並以自有字型顯示「Aa」徽章。
 - **按需喚醒零閒置 `EpochGate`（`FP-11` 部分）**：`WasmComponentHost` 的背景 epoch 執行緒改採 `Condvar` 按需喚醒＋`sleeping` 狀態旗標與 RAII `EpochCallGuard`（閒置／鎖屏期間 0 次喚醒／秒、連續呼叫不重複喚醒），並於執行緒啟動失敗時記錄錯誤日誌；管理中心閒置輪詢降頻至 250 ms。
 - **安全性與可靠性強化（`FP-19` 部分）**：`deskkit-runtime` 的 `is_blocked_ssrf_host` 統一改呼叫 `deskkit_common::net_guard::is_blocked_host_literal`；`open_task_manager` 改透過 `GetSystemDirectoryW`（`OsString::from_wide`）以 `%SystemRoot%\System32\taskmgr.exe` 絕對路徑啟動；封鎖 `ExpectedSourceDigests::of_source`、`existing_package_id`、`install_or_upgrade_package` 與 `preload_precompiled` 的無上限讀檔（全面改用 TOCTOU-free `Read::take(limit + 1)`）；共用 `is_bidi_control` 涵蓋 `\u{061C}`；`.gitignore` 補齊憑證／金鑰／dump 保護規則。
 - **DPI 感知原生文字輸入對話框與焦點環細節**：升級非常駐文字輸入視窗（`show_text_input_dialog`）支援 DPI 縮放與 `Segoe UI` 字型、父視窗置中、深色標題列（`DWMWA_USE_IMMERSIVE_DARK_MODE`）、重新命名／編輯設定時自動預填並全選、自訂送出按鈕文案；小工具庫縮圖勾選徽章內縮以完全避開鍵盤外擴焦點環，類別膠囊間距調至 8 DIP 並採 `CompactOutset` 焦點環。

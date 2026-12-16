@@ -21,10 +21,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_BOTTOM, RegisterClassExW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow, ULW_ALPHA,
-    UpdateLayeredWindow, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_HWNDPARENT, HWND_BOTTOM, HWND_NOTOPMOST,
+    HWND_TOPMOST, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -97,11 +97,16 @@ impl Drop for PreviewBitmap {
 }
 
 /// 拖移磁吸落點預覽視窗（RAII 自動銷毀視窗與 GDI 資源，零洩漏）。
+#[allow(clippy::struct_excessive_bools)]
 pub struct DropPreviewWindow {
     hwnd: HWND,
     bitmap: Option<PreviewBitmap>,
     shown: bool,
     wanted: bool,
+    /// 目前固定插在其正下方的被拖移卡片視窗代碼（`None` 表示壓回 `HWND_BOTTOM`）
+    insert_after: Option<HWND>,
+    /// 目前是否處於 Peek 置頂階層（需先升至 `HWND_TOPMOST` 才能緊插於置頂卡片正下方，對應 P1-4）
+    peeking: bool,
     x: Spring,
     y: Spring,
     alpha: Spring,
@@ -150,6 +155,8 @@ impl DropPreviewWindow {
                 bitmap: None,
                 shown: false,
                 wanted: false,
+                insert_after: None,
+                peeking: false,
                 x: Spring::at(0.0),
                 y: Spring::at(0.0),
                 alpha: Spring::at(0.0),
@@ -159,9 +166,113 @@ impl DropPreviewWindow {
         }
     }
 
-    /// 指定落點預覽框的目標磁吸網格矩形：首次出現時原地淡入，之後於網格間以彈簧平滑滑動。
+    /// 將預覽視窗掛載到與桌面小工具相同的桌面宿主 Owner，使兩者位於同一 Win32 Z-Order 群組。
+    pub fn attach_desktop_owner(&self, owner: HWND) {
+        // SAFETY: `self.hwnd` 於 `Self` 存活期間有效，`owner` 來自最新 `locate_desktop_shell()`。
+        unsafe {
+            let _ = SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, owner.0 as isize);
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_BOTTOM),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// 立即將落點預覽框固定插在被拖移卡片的正下方（`SetWindowPos` 以該卡片為插入點）。
+    /// Peek 模式下會先升入 `HWND_TOPMOST` 帶再插入被拖移卡片正下方，避免被一般視窗與其他 Peek 卡片遮住。
+    pub fn place_below(&mut self, dragged_hwnd: HWND, peeking: bool) {
+        self.insert_after = Some(dragged_hwnd);
+        let was_peeking = self.peeking;
+        self.peeking = peeking;
+        // SAFETY: `self.hwnd` 有效，`dragged_hwnd` 為當前存活的小工具視窗控制代碼。
+        unsafe {
+            if peeking {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            } else if was_peeking {
+                // 拖移途中若關閉 Peek 模式，先從置頂帶降回一般層再插到被拖移卡片正下方
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(dragged_hwnd),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// 將落點預覽框退回一般非置頂層並壓回桌面底層（拖移結束或淡出完成時呼叫）。
+    pub fn send_to_bottom(&mut self) {
+        self.insert_after = None;
+        let was_peeking = std::mem::take(&mut self.peeking);
+        // SAFETY: `self.hwnd` 於 `Self` 存活期間有效。
+        unsafe {
+            if was_peeking {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_BOTTOM),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    /// 指定落點預覽框的目標磁吸網格矩形與應緊隨其後的被拖移卡片：
+    /// 首次出現時原地淡入並固定於被拖移卡片正下方，之後於網格間以彈簧平滑滑動。
     #[allow(clippy::cast_precision_loss)]
-    pub fn show_at(&mut self, rect: RectI32, dpi_scale: f32) {
+    pub fn show_at(
+        &mut self,
+        rect: RectI32,
+        dpi_scale: f32,
+        below_hwnd: Option<HWND>,
+        peeking: bool,
+    ) {
+        if let Some(target_hwnd) = below_hwnd {
+            let changed = self.insert_after != Some(target_hwnd) || self.peeking != peeking;
+            if changed && self.shown {
+                self.place_below(target_hwnd, peeking);
+            } else {
+                self.insert_after = Some(target_hwnd);
+                self.peeking = peeking;
+            }
+        }
         let size_changed = self
             .bitmap
             .as_ref()
@@ -239,8 +350,29 @@ impl DropPreviewWindow {
             if opacity <= 0.004 && !self.wanted {
                 if self.shown {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    if std::mem::take(&mut self.peeking) {
+                        let _ = SetWindowPos(
+                            self.hwnd,
+                            Some(HWND_NOTOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        Some(HWND_BOTTOM),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
                     self.shown = false;
                 }
+                self.insert_after = None;
                 return;
             }
             let dst = POINT {
@@ -270,9 +402,21 @@ impl DropPreviewWindow {
                 ULW_ALPHA,
             );
             if !self.shown {
+                if self.peeking {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+                let z_after = self.insert_after.unwrap_or(HWND_BOTTOM);
                 let _ = SetWindowPos(
                     self.hwnd,
-                    Some(HWND_BOTTOM),
+                    Some(z_after),
                     0,
                     0,
                     0,

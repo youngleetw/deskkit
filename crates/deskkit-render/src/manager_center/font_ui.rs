@@ -12,7 +12,7 @@ use deskkit_common::{
     sanitize_font_family,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP;
+use windows::Win32::Graphics::Direct2D::{D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ROUNDED_RECT};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
@@ -25,7 +25,7 @@ use super::gallery_paint::{
 };
 use super::{
     ButtonKind, CARD_PAD, HitId, HitZone, ManagerUiState, PageCtx, ROW_H_CAPTION, draw_ui_text,
-    measure_ui_text, solid,
+    measure_ui_text, solid, stroke_inset_rounded,
 };
 use crate::RenderError;
 use crate::focus::FocusRect;
@@ -36,7 +36,13 @@ const SPECIMEN_TEXT: &str = "Aa 12:30 · 台北 26°";
 const SPECIMEN_SIZE: f32 = 17.0;
 /// 字樣預覽最寬（DIP）；實際寬度依字型量測，靠右對齊
 const SPECIMEN_MAX_W: f32 = 280.0;
-const PILL_BLOCK_PAD_Y: f32 = 12.0;
+pub(super) const PILL_BLOCK_PAD_Y: f32 = 12.0;
+/// 已匯入字型子列左內縮距離（DIP，表現從屬層次）。
+const IMPORTED_INDENT_X: f32 = 16.0;
+/// 已匯入字型子列左側「Aa」字樣徽章尺寸（DIP）。
+const AA_BADGE_W: f32 = 34.0;
+const AA_BADGE_H: f32 = 28.0;
+const AA_BADGE_GAP: f32 = 10.0;
 
 /// 取得使用者字型庫的內容簽章，用以判斷是否需要重新載入記憶體內字型集合。
 pub(super) fn imported_fonts_signature(fonts: &[ImportedFontEntry]) -> String {
@@ -49,7 +55,10 @@ pub(super) fn imported_fonts_signature(fonts: &[ImportedFontEntry]) -> String {
 }
 
 /// 確保管理中心預覽用的 `FontSystem` 已與最新匯入字型同步（無變更時零重載成本）。
-fn ensure_specimen_fonts<'a>(page: &PageCtx<'_>, ui: &'a mut ManagerUiState) -> &'a FontSystem {
+pub(super) fn ensure_specimen_fonts<'a>(
+    page: &PageCtx<'_>,
+    ui: &'a mut ManagerUiState,
+) -> &'a FontSystem {
     let sig = imported_fonts_signature(&ui.imported_fonts);
     let needs_reload = ui
         .specimen_fonts
@@ -74,7 +83,7 @@ fn ensure_specimen_fonts<'a>(page: &PageCtx<'_>, ui: &'a mut ManagerUiState) -> 
 }
 
 /// 產生全域或單一小工具字型挑選膠囊清單（只有選項，動作按鈕另列）。
-fn build_font_pills(
+pub(super) fn build_font_pills(
     ui: &ManagerUiState,
     selected_family: &str,
     widget_idx: Option<usize>,
@@ -313,7 +322,7 @@ fn measure_in_family(
 }
 
 /// 字型膠囊的自動換列排版（標籤寬度以各自字型量測），回傳 `(各膠囊矩形, 總高度)`。
-fn layout_font_pills(
+pub(super) fn layout_font_pills(
     page: &PageCtx<'_>,
     fonts: Option<&FontSystem>,
     pills: &[CategoryPillSpec],
@@ -349,7 +358,7 @@ fn layout_font_pills(
 const FONT_PILL_H: f32 = 28.0;
 
 /// 繪製字型膠囊並註冊命中區：外框與底色沿用類別膠囊，標籤改以各自字型繪製。
-unsafe fn draw_font_pill_block(
+pub(super) unsafe fn draw_font_pill_block(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
     fonts: Option<&FontSystem>,
@@ -502,10 +511,76 @@ unsafe fn draw_link_block(
     Ok(())
 }
 
+/// 以指定字族在圓角小徽章中繪製「Aa」字樣（供已匯入字型內縮子列快速辨識字形風格）。
+unsafe fn draw_imported_aa_badge(
+    page: &PageCtx<'_>,
+    fonts: Option<&FontSystem>,
+    family: &str,
+    left: f32,
+    center_y: f32,
+) -> Result<(), RenderError> {
+    let rect = D2D_RECT_F {
+        left,
+        top: center_y - AA_BADGE_H * 0.5,
+        right: left + AA_BADGE_W,
+        bottom: center_y + AA_BADGE_H * 0.5,
+    };
+    let rr = D2D1_ROUNDED_RECT {
+        rect,
+        radiusX: 6.5,
+        radiusY: 6.5,
+    };
+    // SAFETY: 呼叫端確保位於有效 Direct2D 繪製階段；`wide` 生命週期涵蓋排版與繪製。
+    unsafe {
+        page.ctx
+            .FillRoundedRectangle(&raw const rr, &solid(page.ctx, page.colors.control_bg)?);
+        stroke_inset_rounded(page.ctx, rect, 6.5, page.colors.control_border, 1.0)?;
+        let custom = fonts.and_then(|fs| {
+            fs.create_format_for_family(&page.gpu.dwrite_factory, Some(family), 14.0, 500)
+                .ok()
+        });
+        match custom {
+            Some(format) => {
+                let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let wide: Vec<u16> = "Aa".encode_utf16().collect();
+                if let Ok(layout) = page
+                    .gpu
+                    .dwrite_factory
+                    .CreateTextLayout(&wide, &format, AA_BADGE_W, AA_BADGE_H)
+                {
+                    page.ctx.DrawTextLayout(
+                        Vector2 {
+                            X: rect.left,
+                            Y: rect.top,
+                        },
+                        &layout,
+                        &solid(page.ctx, page.colors.text_primary)?,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                }
+            }
+            None => {
+                draw_ui_text(
+                    page.ctx,
+                    page.dwrite(),
+                    "Aa",
+                    14.0,
+                    500,
+                    rect,
+                    page.colors.text_primary,
+                    1,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 繪製「外觀與螢幕」的全域「小工具字型」群組卡片。
 ///
-/// 列 1 目前字型（右側以該字型繪製的字樣）；列 2 字型選項；列 3 匯入／刪除字型檔按鈕；
-/// 列 4 尚未匯入的開源字型下載連結。
+/// 列 1 目前字型（右側以該字型繪製的字樣）；列 2 字型選項；列 3 已匯入字型（內縮子項附「Aa」字樣與可復原移除）；
+/// 列 4 可收合「取得更多字型…」列（預設收合以保持版面俐落，展開後顯示精選開源字型連結）。
 ///
 /// # Safety
 /// 呼叫端必須確保 `page.ctx` 位於有效的 Direct2D `BeginDraw`/`EndDraw` 區間內。
@@ -521,7 +596,7 @@ pub unsafe fn paint_global_font_group(
     let right = page.x1 - CARD_PAD;
     let inner_w = (right - inner_left).max(120.0);
 
-    // 預覽用字型系統（含已匯入字型）：膠囊標籤與字樣都以實際字型繪製；繪製期間暫時取出以免借用衝突
+    // 預覽用字型系統（含已匯入字型）：膠囊標籤、字樣與已匯入「Aa」都以實際字型繪製；繪製期間暫時取出以免借用衝突
     let _ = ensure_specimen_fonts(page, ui);
     let specimen = ui.specimen_fonts.take();
     let fonts = specimen.as_ref().map(|(_, f)| f);
@@ -531,14 +606,21 @@ pub unsafe fn paint_global_font_group(
     let pills_row_h = font_pills_h + PILL_BLOCK_PAD_Y * 2.0;
 
     let links = build_recommended_font_links(ui);
-    let (link_rel, links_h) = layout_category_pills(page.dwrite(), &links, 0.0, 0.0, inner_w);
+    let links_expanded = ui.font_links_expanded && !links.is_empty();
+    let (link_rel, links_h) = if links_expanded {
+        layout_category_pills(page.dwrite(), &links, 0.0, 0.0, inner_w)
+    } else {
+        (Vec::new(), 0.0)
+    };
     let links_row_h = if links.is_empty() {
         0.0
-    } else {
+    } else if links_expanded {
         ROW_H_CAPTION + links_h + PILL_BLOCK_PAD_Y
+    } else {
+        ROW_H_CAPTION
     };
 
-    let imported_rows: Vec<(String, String, String, bool)> = ui
+    let imported_rows: Vec<(String, String, String)> = ui
         .imported_fonts
         .iter()
         .map(|e| {
@@ -548,7 +630,7 @@ pub unsafe fn paint_global_font_group(
             } else {
                 format!("未使用 · {}", size_label(e.size_bytes))
             };
-            (e.file_name.clone(), e.family_name.clone(), status, uses > 0)
+            (e.file_name.clone(), e.family_name.clone(), status)
         })
         .collect();
     #[allow(clippy::cast_precision_loss)]
@@ -557,7 +639,7 @@ pub unsafe fn paint_global_font_group(
     let card_h = ROW_H_CAPTION + pills_row_h + ROW_H_CAPTION + imported_h + links_row_h;
 
     // SAFETY: 呼叫端確保位於有效繪製階段。
-    unsafe {
+    let result = unsafe {
         let mut cur_y = page.group_header("小工具字型", y)?;
         page.card(cur_y, card_h)?;
 
@@ -596,9 +678,8 @@ pub unsafe fn paint_global_font_group(
             cur_y + PILL_BLOCK_PAD_Y,
         )?;
         cur_y += pills_row_h;
-        ui.specimen_fonts = specimen;
 
-        // 列 3：已匯入的字型（標題列 + 匯入按鈕，其下每個字型檔一列，各自可移除）
+        // 列 3：已匯入的字型（標題列 + 匯入按鈕；其下為內縮子項，各自附該字型「Aa」與移除按鈕）
         page.divider(cur_y)?;
         let import_rect = page.button_right(
             right,
@@ -625,15 +706,23 @@ pub unsafe fn paint_global_font_group(
             page.colors.text_secondary,
         )?;
         cur_y += ROW_H_CAPTION;
-        for (file_name, family, status, in_use) in imported_rows {
-            page.divider(cur_y)?;
+        for (file_name, family, status) in imported_rows {
+            // 內縮分隔線強化父子層次（Apple 系統設定階層風格）
+            let line = D2D_RECT_F {
+                left: inner_left + IMPORTED_INDENT_X,
+                top: cur_y,
+                right: page.x1 - CARD_PAD,
+                bottom: cur_y + 1.0,
+            };
+            page.ctx
+                .FillRectangle(&raw const line, &solid(page.ctx, page.colors.hairline)?);
+
             let hit = HitId::RemoveImportedFont(file_name);
-            // 「…」只在會先跳出確認視窗（仍有小工具使用）時出現
             let remove_rect = page.button_right(
                 right,
                 cur_y,
                 ROW_H_CAPTION,
-                if in_use { "移除…" } else { "移除" },
+                "移除",
                 ButtonKind::Destructive,
                 ui.hovered.as_ref() == Some(&hit),
             )?;
@@ -641,45 +730,104 @@ pub unsafe fn paint_global_font_group(
                 id: hit,
                 rect: remove_rect,
             });
-            page.row_label(
-                cur_y,
-                ROW_H_CAPTION,
-                remove_rect.left - 12.0,
+            let badge_left = inner_left + IMPORTED_INDENT_X;
+            draw_imported_aa_badge(
+                page,
+                fonts,
                 &family,
+                badge_left,
+                cur_y + ROW_H_CAPTION * 0.5,
+            )?;
+            let text_left = badge_left + AA_BADGE_W + AA_BADGE_GAP;
+            let text_right = (remove_rect.left - 12.0).max(text_left + 40.0);
+            draw_ui_text(
+                page.ctx,
+                page.dwrite(),
+                &family,
+                13.0,
+                400,
+                D2D_RECT_F {
+                    left: text_left,
+                    top: cur_y + 8.0,
+                    right: text_right,
+                    bottom: cur_y + 27.0,
+                },
+                page.colors.text_primary,
+                0,
+            )?;
+            draw_ui_text(
+                page.ctx,
+                page.dwrite(),
                 &status,
+                11.5,
+                400,
+                D2D_RECT_F {
+                    left: text_left,
+                    top: cur_y + 27.0,
+                    right: text_right,
+                    bottom: cur_y + 44.0,
+                },
                 page.colors.text_secondary,
+                0,
             )?;
             cur_y += ROW_H_CAPTION;
         }
 
-        // 列 4：取得開源字型（尚未匯入的官方下載連結，只在使用者點擊時開啟瀏覽器）
+        // 列 4：取得更多字型…（預設收合為一列，點擊展開精選開源字型官方下載連結）
         if !links.is_empty() {
             page.divider(cur_y)?;
+            let toggle_hit = HitId::ToggleFontLinks;
+            let toggle_label = if links_expanded { "收合" } else { "展開" };
+            let toggle_rect = page.button_right(
+                right,
+                cur_y,
+                ROW_H_CAPTION,
+                toggle_label,
+                ButtonKind::Normal,
+                ui.hovered.as_ref() == Some(&toggle_hit),
+            )?;
+            ui.hits.push(HitZone {
+                id: toggle_hit,
+                rect: D2D_RECT_F {
+                    left: page.x0,
+                    top: cur_y,
+                    right: page.x1,
+                    bottom: cur_y + ROW_H_CAPTION,
+                },
+            });
             page.row_label(
                 cur_y,
                 ROW_H_CAPTION,
-                right,
-                "取得開源字型",
-                "下載後再按「匯入字型…」加入",
+                toggle_rect.left - 12.0,
+                "取得更多字型…",
+                if links_expanded {
+                    "下載後再按「匯入字型…」加入"
+                } else {
+                    "檢視精選開源字型官方下載頁"
+                },
                 page.colors.text_secondary,
             )?;
-            draw_link_block(
-                page,
-                ui,
-                &links,
-                &link_rel,
-                inner_left,
-                cur_y + ROW_H_CAPTION - 6.0,
-            )?;
+            if links_expanded {
+                draw_link_block(
+                    page,
+                    ui,
+                    &links,
+                    &link_rel,
+                    inner_left,
+                    cur_y + ROW_H_CAPTION - 6.0,
+                )?;
+            }
             cur_y += links_row_h;
         }
 
         Ok(cur_y)
-    }
+    };
+    ui.specimen_fonts = specimen;
+    result
 }
 
 /// 單一小工具字型來源列的說明：實際生效的字型與來源（兩種狀態都顯示，列高不跳動）。
-fn widget_font_caption(ui: &ManagerUiState, override_family: Option<&str>) -> String {
+pub(super) fn widget_font_caption(ui: &ManagerUiState, override_family: Option<&str>) -> String {
     let name = |family: &str| {
         let clean = sanitize_font_family(family);
         if clean.is_empty() {
@@ -692,101 +840,4 @@ fn widget_font_caption(ui: &ManagerUiState, override_family: Option<&str>) -> St
         Some(fam) => format!("目前使用：{}（自訂）", name(fam)),
         None => format!("目前使用：{}（跟隨全域）", name(&ui.widget_font)),
     }
-}
-
-/// 繪製單一小工具設定頁的「卡片字型」群組（跟隨全域／自訂字族覆寫）。
-///
-/// # Safety
-/// 呼叫端必須確保 `page.ctx` 位於有效的 Direct2D `BeginDraw`/`EndDraw` 區間內。
-pub unsafe fn paint_widget_font_group(
-    page: &PageCtx<'_>,
-    ui: &mut ManagerUiState,
-    w_idx: usize,
-    y: f32,
-) -> Result<f32, RenderError> {
-    let Some(entry) = ui.widgets.get(w_idx) else {
-        return Ok(y);
-    };
-    let custom_family = entry.font_override.clone();
-    let is_custom = custom_family.is_some();
-    let inner_left = page.x0 + CARD_PAD;
-    let right = page.x1 - CARD_PAD;
-    let inner_w = (right - inner_left).max(120.0);
-
-    let _ = ensure_specimen_fonts(page, ui);
-    let specimen = ui.specimen_fonts.take();
-    let fonts = specimen.as_ref().map(|(_, f)| f);
-
-    let (pills, rel_rects, pills_h) = if let Some(fam) = custom_family.as_deref() {
-        let pills = build_font_pills(ui, fam, Some(w_idx));
-        let (rel, h) = layout_font_pills(page, fonts, &pills, inner_w);
-        (pills, rel, h + PILL_BLOCK_PAD_Y * 2.0)
-    } else {
-        (Vec::new(), Vec::new(), 0.0)
-    };
-    // 自訂時在選項下方直接預覽，不必捲回頁首看卡片
-    let preview_h = if is_custom { ROW_H_CAPTION } else { 0.0 };
-    let caption = widget_font_caption(ui, custom_family.as_deref());
-    let source_labels = ["跟隨全域", "自訂"];
-    let source_row_h = page.choice_row_height_captioned("字型來源", &caption, &source_labels);
-    let card_h = source_row_h + pills_h + preview_h;
-
-    // SAFETY: 呼叫端確保位於有效繪製階段。
-    let result = unsafe {
-        let mut cur_y = page.group_header("卡片字型", y)?;
-        page.card(cur_y, card_h)?;
-
-        let mode_anim = ui.spring_value(
-            &format!("w_font_mode:{w_idx}"),
-            if is_custom { 1.0 } else { 0.0 },
-        );
-        let zones =
-            page.choice_row_captioned(cur_y, "字型來源", &caption, &source_labels, mode_anim)?;
-        for (m_i, rect) in zones.into_iter().enumerate() {
-            ui.hits.push(HitZone {
-                id: HitId::WidgetFontMode(w_idx, m_i),
-                rect,
-            });
-        }
-        cur_y += source_row_h;
-
-        if let Some(fam) = custom_family.as_deref() {
-            page.divider(cur_y)?;
-            draw_font_pill_block(
-                page,
-                ui,
-                fonts,
-                &pills,
-                &rel_rects,
-                inner_left,
-                cur_y + PILL_BLOCK_PAD_Y,
-            )?;
-            cur_y += pills_h;
-
-            page.divider(cur_y)?;
-            let specimen_w = match fonts {
-                Some(fonts) => draw_font_specimen(
-                    page,
-                    fonts,
-                    fam,
-                    right,
-                    cur_y + ROW_H_CAPTION * 0.5,
-                    SPECIMEN_MAX_W.min(inner_w * 0.55),
-                )?,
-                None => 0.0,
-            };
-            page.row_label(
-                cur_y,
-                ROW_H_CAPTION,
-                right - specimen_w - 16.0,
-                "預覽",
-                "",
-                page.colors.text_secondary,
-            )?;
-            cur_y += preview_h;
-        }
-        Ok(cur_y)
-    };
-    ui.specimen_fonts = specimen;
-    result
 }

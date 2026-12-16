@@ -101,7 +101,11 @@ impl WindowRuntime<'_, '_> {
         let consent_open = self.ui.consent.is_some();
         match key {
             NavKey::Escape => {
-                if consent_open {
+                if self.ui.inline_edit.is_some() {
+                    // 列內編輯進行中按 Esc 優先取消編輯，不關閉整個管理中心（P1-2）
+                    self.cancel_inline_edit(hwnd);
+                    self.after_input(hwnd);
+                } else if consent_open {
                     self.close_consent(false);
                     self.after_input(hwnd);
                 } else {
