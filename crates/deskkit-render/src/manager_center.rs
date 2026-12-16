@@ -45,8 +45,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -63,22 +64,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BeginDeferWindowPos, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DeferWindowPos,
-    DestroyWindow, DispatchMessageW, EndDeferWindowPos, GWLP_USERDATA, GetCursorPos,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IsIconic,
-    IsZoomed, KillTimer, LWA_ALPHA, LoadCursorW, LoadIconW, MINMAXINFO, MSG,
-    MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
-    RegisterClassExW, SIZE_MINIMIZED, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-    WM_COMMAND, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
-    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
+    GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW,
+    IsIconic, IsWindowVisible, IsZoomed, KillTimer, LWA_ALPHA, LoadCursorW, LoadIconW, MINMAXINFO,
+    MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
+    RegisterClassExW, SHOW_WINDOW_CMD, SIZE_MINIMIZED, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE, WM_ACTIVATE,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_ENTERSIZEMOVE,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
+    WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
+    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, w};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -150,6 +151,16 @@ const RESIZE_CORNER_DIP: f32 = 12.0;
 const SIDEBAR_WIDTH_DIP: f32 = 224.0;
 /// 側邊欄第一個分頁列的頂端。
 const SIDEBAR_NAV_TOP: f32 = 44.0;
+/// 右上角 Windows 風格視窗控制鈕幾何常數（DIP，對應 B12）。
+const CAPTION_BTN_W: f32 = 36.0;
+const CAPTION_BTN_H: f32 = 28.0;
+const CAPTION_BTN_GAP: f32 = 4.0;
+const CAPTION_BTN_RIGHT_INSET: f32 = 8.0;
+const CAPTION_BTN_TOP: f32 = 6.0;
+const CAPTION_BTN_RADIUS: f32 = 7.0;
+/// 標題列右側為三顆視窗控制鈕保留的安全寬度（3×36 + 2×4 + 8 右留白 + 12 左間距 = 136 DIP）。
+const CAPTION_CONTROLS_RESERVE_DIP: f32 =
+    CAPTION_BTN_W * 3.0 + CAPTION_BTN_GAP * 2.0 + CAPTION_BTN_RIGHT_INSET + 12.0;
 /// 側邊欄列距與列高（所有列一致）。
 const SIDEBAR_ROW_PITCH: f32 = 28.0;
 const SIDEBAR_ROW_H: f32 = 26.0;
@@ -641,7 +652,6 @@ enum HitId {
     CloseButton,
     MinimizeButton,
     MaximizeButton,
-    TitleDrag,
     NavTab(usize),
     ThemeSeg(usize),
     ToggleLocked,
@@ -1097,6 +1107,8 @@ struct ManagerUiState {
     inline_visible: bool,
     /// 本幀浮動底部提示／復原膠囊的邊界（用於攔截膠囊文字區指標事件，避免穿透誤觸底層列，對應 P1-R2-1）
     floating_toast_rect: Option<D2D_RECT_F>,
+    /// 本幀捲動後右上角視窗控制鈕承托底囊的邊界（攔截三鍵間隙指標事件，避免穿透誤觸底層按鈕，對應 P1-1）
+    caption_pill_rect: Option<D2D_RECT_F>,
     /// 目前管理中心視窗寬度（DIP，可縮放，對應 B1）
     window_width_dip: f32,
     /// 目前管理中心視窗高度（DIP，可縮放，對應 B1）
@@ -1121,34 +1133,16 @@ struct PressTracker {
     inside: bool,
 }
 
-/// 按下滑鼠時的處理方式。
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PressStart {
-    /// 標題列：開始拖移視窗（拖移照舊，不經點擊判定）
-    BeginDrag,
-    /// 控制項：記下按下位置，等放開
-    Pressed,
-    /// 空白處：什麼都不做
-    Ignored,
-}
-
 impl PressTracker {
-    /// 滑鼠按下：`hit` 為按下位置的控制項。
-    fn press(&mut self, hit: Option<HitId>) -> PressStart {
-        match hit {
-            Some(HitId::TitleDrag) => {
-                *self = Self::default();
-                PressStart::BeginDrag
-            }
-            Some(id) => {
-                self.pressed = Some(id);
-                self.inside = true;
-                PressStart::Pressed
-            }
-            None => {
-                *self = Self::default();
-                PressStart::Ignored
-            }
+    /// 滑鼠按下：`hit` 為按下位置的控制項；回傳是否已進入按下狀態（需擷取滑鼠）。
+    fn press(&mut self, hit: Option<HitId>) -> bool {
+        if let Some(id) = hit {
+            self.pressed = Some(id);
+            self.inside = true;
+            true
+        } else {
+            *self = Self::default();
+            false
         }
     }
 
@@ -1344,6 +1338,7 @@ impl ManagerUiState {
             inline_hwnd: 0,
             inline_visible: false,
             floating_toast_rect: None,
+            caption_pill_rect: None,
             window_width_dip: init_win_w,
             window_height_dip: init_win_h,
             window_maximized: false,
@@ -1390,9 +1385,25 @@ impl ManagerUiState {
 
     /// 點 `(x, y)`（DIP）上的控制項：
     /// - 浮動底部提示／復原膠囊遮擋底層捲動列，只允許命中膠囊內的復原按鈕（避免穿透誤觸）；
+    /// - 捲動後右上角視窗控制鈕承托底囊遮擋底層按鈕，只允許命中三顆視窗控制鈕（避免點擊間隙穿透誤觸）；
     /// - 捲到小工具庫頁首（搜尋欄）底下的清單項目不接受點擊。
     fn hit_at(&self, x: f32, y: f32) -> Option<HitId> {
         if self.consent.is_none() {
+            if let Some(pill) = self.caption_pill_rect {
+                if x >= pill.left && x <= pill.right && y >= pill.top && y <= pill.bottom {
+                    return self.hits.iter().rev().find_map(|hz| {
+                        let inside = x >= hz.rect.left
+                            && x <= hz.rect.right
+                            && y >= hz.rect.top
+                            && y <= hz.rect.bottom;
+                        let is_chrome = matches!(
+                            hz.id,
+                            HitId::MinimizeButton | HitId::MaximizeButton | HitId::CloseButton
+                        );
+                        (inside && is_chrome).then(|| hz.id.clone())
+                    });
+                }
+            }
             if let Some(toast) = self.floating_toast_rect {
                 if x >= toast.left && x <= toast.right && y >= toast.top && y <= toast.bottom {
                     let undo_id = active_undo_hit(self)?;
@@ -1701,8 +1712,6 @@ struct DpiLayout {
     /// 卡片視窗大小（由 DIP 尺寸換算，與繪圖表面完全一致）
     width: i32,
     height: i32,
-    /// 陰影視窗外距
-    margin: i32,
 }
 
 /// 依 `WM_DPICHANGED` 的新 DPI、目前 DIP 視窗尺寸與系統建議的矩形計算新版面：位置採用系統建議
@@ -1730,7 +1739,106 @@ fn dpi_change_layout(
         y: origin.top,
         width: px(width_dip),
         height: px(height_dip),
-        margin: px(SHADOW_MARGIN_DIP),
+    }
+}
+
+/// 右上角三顆 Windows 視窗控制鈕的視覺與命中區域（由左至右：最小化、最大化／還原、關閉，對應 B12）。
+#[derive(Debug, Clone, Copy)]
+struct WindowCaptionControls {
+    minimize_visual: D2D_RECT_F,
+    maximize_visual: D2D_RECT_F,
+    close_visual: D2D_RECT_F,
+    minimize_hit: D2D_RECT_F,
+    maximize_hit: D2D_RECT_F,
+    close_hit: D2D_RECT_F,
+    cluster_pill: D2D_RECT_F,
+}
+
+/// 計算右上角三顆視窗控制鈕的精確座標：
+/// - 垂直中心 `20.0 + slide_y` 與側邊欄品牌字標及右側頁首標題嚴格齊平；
+/// - 非最大化時四邊留出 ≥ `RESIZE_BORDER_DIP`（6 DIP），不與縮放邊界重疊；
+/// - 最大化時命中區向上與向右延伸至視窗邊緣（Fitts's Law 角落一鍵關閉）。
+#[must_use]
+fn layout_window_caption_controls(
+    window_width_dip: f32,
+    slide_y: f32,
+    maximized: bool,
+) -> WindowCaptionControls {
+    let top = CAPTION_BTN_TOP + slide_y;
+    let bottom = top + CAPTION_BTN_H;
+    let close_right = window_width_dip - CAPTION_BTN_RIGHT_INSET;
+    let close_left = close_right - CAPTION_BTN_W;
+    let max_right = close_left - CAPTION_BTN_GAP;
+    let max_left = max_right - CAPTION_BTN_W;
+    let min_right = max_left - CAPTION_BTN_GAP;
+    let min_left = min_right - CAPTION_BTN_W;
+
+    let minimize_visual = D2D_RECT_F {
+        left: min_left,
+        top,
+        right: min_right,
+        bottom,
+    };
+    let maximize_visual = D2D_RECT_F {
+        left: max_left,
+        top,
+        right: max_right,
+        bottom,
+    };
+    let close_visual = D2D_RECT_F {
+        left: close_left,
+        top,
+        right: close_right,
+        bottom,
+    };
+    let hit_top = if maximized { slide_y } else { top };
+    let minimize_hit = D2D_RECT_F {
+        top: hit_top,
+        ..minimize_visual
+    };
+    let maximize_hit = D2D_RECT_F {
+        top: hit_top,
+        ..maximize_visual
+    };
+    let close_hit = D2D_RECT_F {
+        top: hit_top,
+        right: if maximized {
+            window_width_dip
+        } else {
+            close_right
+        },
+        ..close_visual
+    };
+    let cluster_pill = D2D_RECT_F {
+        left: min_left - 3.0,
+        top: top - 2.0,
+        right: close_right + 3.0,
+        bottom: bottom + 2.0,
+    };
+    WindowCaptionControls {
+        minimize_visual,
+        maximize_visual,
+        close_visual,
+        minimize_hit,
+        maximize_hit,
+        close_hit,
+        cluster_pill,
+    }
+}
+
+/// 依視窗寬度與最大化狀態回傳指定視窗控制鈕的視覺矩形（供無障礙焦點環與測試共用，不隨 Fitts's Law 延伸變形）。
+#[must_use]
+fn window_caption_visual_rect(
+    hit: &HitId,
+    window_width_dip: f32,
+    maximized: bool,
+) -> Option<D2D_RECT_F> {
+    let layout = layout_window_caption_controls(window_width_dip, 0.0, maximized);
+    match hit {
+        HitId::MinimizeButton => Some(layout.minimize_visual),
+        HitId::MaximizeButton => Some(layout.maximize_visual),
+        HitId::CloseButton => Some(layout.close_visual),
+        _ => None,
     }
 }
 
@@ -1825,6 +1933,89 @@ impl EditColorTable {
     }
 }
 
+/// 判斷 `manager_wndproc` 是否需要借用 `RefCell<WindowRuntime>` 才能處理該訊息。
+///
+/// 凡是不在此白名單內的系統訊息（特別是會進入作業系統模態拖移／縮放迴圈的
+/// `WM_NCLBUTTONDOWN`、`WM_NCLBUTTONDBLCLK`、`WM_SYSCOMMAND`）一律不借用 `runtime` 直接轉交
+/// `DefWindowProcW`，確保拖曳與貼齊期間重入的 `WM_WINDOWPOSCHANGED`／`WM_SIZE`／`WM_EXITSIZEMOVE`
+/// 絕不會因 `RefCell` 已借用而被略過（徹底根除 A15 移動後陰影／玻璃殘影）。
+#[must_use]
+const fn should_borrow_runtime_for_message(msg: u32) -> bool {
+    matches!(
+        msg,
+        WM_GETMINMAXINFO
+            | WM_NCHITTEST
+            | WM_SIZE
+            | WM_ENTERSIZEMOVE
+            | WM_EXITSIZEMOVE
+            | WM_WINDOWPOSCHANGED
+            | WM_PAINT
+            | WM_TIMER
+            | WM_MOUSEWHEEL
+            | WM_MOUSEMOVE
+            | WM_MOUSELEAVE
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_CAPTURECHANGED
+            | WM_DPICHANGED
+            | WM_SETTINGCHANGE
+            | WM_KEYDOWN
+            | WM_KEYUP
+            | WM_GETOBJECT
+            | WM_APP_MANAGER_UIA
+            | search_field::WM_APP_SEARCH_GETOBJECT
+            | WM_COMMAND
+            | WM_CHAR
+            | search_field::WM_CTLCOLOREDIT
+            | search_field::WM_APP_SEARCH_KEY
+            | inline_field::WM_APP_INLINE_KEY
+            | WM_ACTIVATE
+            | WM_CLOSE
+    )
+}
+
+/// 陰影視窗同步計畫（純邏輯，供 `sync_shadow_window` 與單元測試共用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShadowSyncPlan {
+    Hide,
+    ShowAt {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+}
+
+/// 主視窗目前狀態快照（供 [`compute_shadow_sync_plan`] 判斷是否顯示或隱藏陰影）。
+#[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
+struct ShadowWindowState {
+    visible: bool,
+    minimized: bool,
+    maximized: bool,
+    shadow_dirty: bool,
+}
+
+/// 依主視窗位置與狀態決定陰影視窗應隱藏或同步對齊的螢幕座標（對應 A15）。
+#[must_use]
+fn compute_shadow_sync_plan(
+    window_rect: RECT,
+    margin_px: i32,
+    state: ShadowWindowState,
+) -> ShadowSyncPlan {
+    if !state.visible || state.minimized || state.maximized || state.shadow_dirty {
+        return ShadowSyncPlan::Hide;
+    }
+    let w = (window_rect.right - window_rect.left).max(1);
+    let h = (window_rect.bottom - window_rect.top).max(1);
+    ShadowSyncPlan::ShowAt {
+        x: window_rect.left - margin_px,
+        y: window_rect.top - margin_px,
+        width: w + 2 * margin_px,
+        height: h + 2 * margin_px,
+    }
+}
+
 /// 存放於 `GWLP_USERDATA` 的視窗根容器：無鎖 `edit_colors` 與 `RefCell<WindowRuntime>` 分離。
 struct ManagerWindowSlot<'a, 'b> {
     edit_colors: Rc<EditColorTable>,
@@ -1836,7 +2027,7 @@ struct ManagerWindowSlot<'a, 'b> {
 struct WindowRuntime<'a, 'b> {
     gpu: &'a SharedGpuDevice,
     presenter: Presenter,
-    /// 陰影視窗（位於卡片視窗正下方、滑鼠穿透）；拖移時與卡片視窗同步移動
+    /// 陰影視窗（位於卡片視窗正下方、滑鼠穿透）；隨主視窗移動／縮放即時同步
     shadow_hwnd: Option<HWND>,
     metrics: HostMetrics,
     ui: ManagerUiState,
@@ -1844,11 +2035,10 @@ struct WindowRuntime<'a, 'b> {
     on_event: &'b mut dyn FnMut(ManagerHostEvent<'_>) -> bool,
     /// 共用的無鎖 `EDIT` 色彩快照表（供 `sync_search_field` 與 `sync_inline_field` 即時更新）
     edit_colors: Rc<EditColorTable>,
-    dragging: bool,
-    /// 使用者正在拖曳視窗邊框縮放中（期間暫緩重繪 48 層外陰影，放開後於 `WM_EXITSIZEMOVE` 一次重繪，對應 P2-1）
+    /// 使用者正在拖曳視窗邊框移動或縮放中（僅實際改變尺寸時暫緩重繪 48 層外陰影，放開後一次重繪）
     resizing: bool,
-    drag_start_cursor: POINT,
-    drag_start_win: RECT,
+    /// 拖曳縮放期間尺寸已變動、陰影表面待 `WM_EXITSIZEMOVE` 重繪（單純移動視窗時維持 `false`）
+    shadow_dirty: bool,
     tracking_mouse: bool,
     timer_running: bool,
     accepted: bool,
@@ -1862,6 +2052,8 @@ struct WindowRuntime<'a, 'b> {
     search: Option<search_field::SearchField>,
     /// 設定列內的原生就地文字輸入欄（第一次點選編輯時建立，關閉管理中心時銷毀）
     inline_field: Option<inline_field::InlineTextField>,
+    /// 待於釋放 `RefCell` 借用後才呼叫 `ShowWindow` 的視窗命令（避免同步重入 `WM_SIZE` 被阻擋）
+    pending_window_cmd: Option<SHOW_WINDOW_CMD>,
     /// 待於 `WndProc` 外執行的系統模態對話框工作（確保零 Rust `&mut` 重入別名且桌面卡片不停住）
     pending_modal: Option<PendingModal>,
     /// 縮圖產生的計時（量測開啟到第一畫格、到全部縮圖完成）
@@ -1957,9 +2149,14 @@ impl WindowRuntime<'_, '_> {
         }
     }
 
-    /// `WM_DPICHANGED`：移到系統建議的位置、依新縮放調整視窗大小，並重建繪圖表面（字型與筆刷以 DIP 為單位，
-    /// 每次繪製都會依新的倍率設定，不需另外重建）。
-    fn apply_dpi_change(&mut self, hwnd: HWND, new_dpi: u32, suggested: Option<RECT>) {
+    /// `WM_DPICHANGED` 第一階段：計算新位置／縮放並更新執行期倍率；回傳 `(layout, same_scale)` 供釋放
+    /// `RefCell` 借用後呼叫 `SetWindowPos`（避免同步重入 `WM_WINDOWPOSCHANGED`/`WM_SIZE` 被阻擋）。
+    fn prepare_dpi_change(
+        &mut self,
+        hwnd: HWND,
+        new_dpi: u32,
+        suggested: Option<RECT>,
+    ) -> (DpiLayout, bool) {
         let mut current = RECT::default();
         // SAFETY: `hwnd` 為本執行緒建立的有效視窗。
         unsafe {
@@ -1978,30 +2175,13 @@ impl WindowRuntime<'_, '_> {
         self.metrics.scale = layout.scale;
         self.metrics.card_width = self.ui.window_width_dip;
         self.metrics.card_height = self.ui.window_height_dip;
-        // SAFETY: 兩個視窗皆為本執行緒建立的有效頂層視窗。
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                layout.x,
-                layout.y,
-                layout.width,
-                layout.height,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            if let Some(shadow) = self.shadow_hwnd {
-                let _ = SetWindowPos(
-                    shadow,
-                    None,
-                    layout.x - layout.margin,
-                    layout.y - layout.margin,
-                    layout.width + 2 * layout.margin,
-                    layout.height + 2 * layout.margin,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-            }
-        }
+        (layout, same_scale)
+    }
+
+    /// `WM_DPICHANGED` 第二階段（於 `SetWindowPos` 完成後執行）：必要時依新倍率重建繪圖表面並重繪。
+    fn finish_dpi_change(&mut self, hwnd: HWND, layout: DpiLayout, same_scale: bool) {
         if same_scale {
+            self.sync_shadow_window(hwnd);
             self.redraw(hwnd);
             return;
         }
@@ -2032,37 +2212,55 @@ impl WindowRuntime<'_, '_> {
         // 無法重建繪圖表面：關閉管理中心（宿主照常運作，可再次開啟）
         self.done |= presenter.is_none();
         self.presenter = presenter.unwrap_or(Presenter::Pending);
+        self.shadow_dirty = false;
         self.ui.hits.clear();
+        self.sync_shadow_window(hwnd);
         self.redraw(hwnd);
     }
 
-    /// 同步陰影視窗與主視窗的位置／大小；最大化或最小化時隱藏陰影，避免貼齊邊緣露出殘影。
+    /// 同步陰影視窗與主視窗的位置／大小與 Z-order；最大化、最小化、隱藏或縮放中陰影過期時即時隱藏，
+    /// 防止移動或貼齊後原地殘留半透明陰影／玻璃外框（對應 A15）。
     fn sync_shadow_window(&self, hwnd: HWND) {
         let Some(shadow) = self.shadow_hwnd else {
             return;
         };
         // SAFETY: `hwnd` 與 `shadow` 均為本執行緒建立的有效視窗。
         unsafe {
-            if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
-                let _ = ShowWindow(shadow, SW_HIDE);
-                return;
-            }
             let mut wr = RECT::default();
             if GetWindowRect(hwnd, &raw mut wr).is_err() {
                 return;
             }
             #[allow(clippy::cast_possible_truncation)]
             let margin_px = (SHADOW_MARGIN_DIP * self.dpi_scale).round() as i32;
-            let _ = SetWindowPos(
-                shadow,
-                None,
-                wr.left - margin_px,
-                wr.top - margin_px,
-                (wr.right - wr.left) + 2 * margin_px,
-                (wr.bottom - wr.top) + 2 * margin_px,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            let _ = ShowWindow(shadow, SW_SHOWNOACTIVATE);
+            match compute_shadow_sync_plan(
+                wr,
+                margin_px,
+                ShadowWindowState {
+                    visible: IsWindowVisible(hwnd).as_bool(),
+                    minimized: IsIconic(hwnd).as_bool(),
+                    maximized: IsZoomed(hwnd).as_bool(),
+                    shadow_dirty: self.shadow_dirty,
+                },
+            ) {
+                ShadowSyncPlan::Hide => {
+                    if IsWindowVisible(shadow).as_bool() {
+                        let _ = ShowWindow(shadow, SW_HIDE);
+                    }
+                }
+                ShadowSyncPlan::ShowAt {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    // 加上 `SWP_NOOWNERZORDER` 防止移動 Owner `shadow_hwnd` 時 User32 同步重入調整 Owned `hwnd` 的 Z-order（P1-3）
+                    let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+                    if !IsWindowVisible(shadow).as_bool() {
+                        flags |= SWP_SHOWWINDOW;
+                    }
+                    let _ = SetWindowPos(shadow, Some(hwnd), x, y, width, height, flags);
+                }
+            }
         }
     }
 
@@ -2090,13 +2288,15 @@ impl WindowRuntime<'_, '_> {
         self.metrics.radius = if maximized { 0.0 } else { MANAGER_RADIUS_DIP };
 
         if size_changed {
+            let repaint_shadow = !self.resizing && !maximized;
+            if self.resizing && !maximized {
+                self.shadow_dirty = true;
+            } else if repaint_shadow || maximized {
+                self.shadow_dirty = false;
+            }
             let resized_ok = match &mut self.presenter {
                 Presenter::Composition(host) => host
-                    .resize(
-                        self.metrics,
-                        self.shadow_alpha,
-                        !self.resizing && !maximized,
-                    )
+                    .resize(self.metrics, self.shadow_alpha, repaint_shadow)
                     .is_ok(),
                 Presenter::Legacy(_) => {
                     self.presenter = Presenter::Pending;
@@ -2198,29 +2398,6 @@ impl WindowRuntime<'_, '_> {
         self.thumb_clock.frame_drawn();
         self.sync_uia();
         self.ensure_anim_timer(hwnd);
-    }
-
-    /// 把卡片視窗移到螢幕座標 `(x, y)`；陰影視窗在同一次交易內一起移動，兩者不會錯開。
-    fn move_to(&self, hwnd: HWND, x: i32, y: i32) {
-        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
-        #[allow(clippy::cast_possible_truncation)]
-        let margin = (self.metrics.margin * self.metrics.scale).round() as i32;
-        // SAFETY: 兩個視窗皆為本執行緒建立的有效頂層視窗。
-        unsafe {
-            if let Some(shadow) = self.shadow_hwnd {
-                let moved = BeginDeferWindowPos(2)
-                    .and_then(|batch| DeferWindowPos(batch, hwnd, None, x, y, 0, 0, flags))
-                    .and_then(|batch| {
-                        DeferWindowPos(batch, shadow, None, x - margin, y - margin, 0, 0, flags)
-                    })
-                    .and_then(|batch| EndDeferWindowPos(batch));
-                if moved.is_ok() {
-                    return;
-                }
-                let _ = SetWindowPos(shadow, None, x - margin, y - margin, 0, 0, flags);
-            }
-            let _ = SetWindowPos(hwnd, None, x, y, 0, 0, flags);
-        }
     }
 
     /// 即時將目前設定與動作同步至桌面宿主（免按「套用」即刻生效），並清空已執行之一次性事件。
@@ -2466,22 +2643,20 @@ impl WindowRuntime<'_, '_> {
                 return;
             }
             HitId::MinimizeButton => {
-                // SAFETY: `hwnd` 為本執行緒擁有的有效視窗。
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
-                }
+                // 延後至釋放 `RefCell` 借用後再呼叫 `ShowWindow`，確保同步送達的 `WM_SIZE`／`WM_WINDOWPOSCHANGED` 不被阻擋
+                self.pending_window_cmd = Some(SW_MINIMIZE);
                 return;
             }
             HitId::MaximizeButton => {
                 // SAFETY: `hwnd` 為本執行緒擁有的有效視窗。
-                unsafe {
-                    let cmd = if IsZoomed(hwnd).as_bool() {
+                let cmd = unsafe {
+                    if IsZoomed(hwnd).as_bool() {
                         SW_RESTORE
                     } else {
                         SW_MAXIMIZE
-                    };
-                    let _ = ShowWindow(hwnd, cmd);
-                }
+                    }
+                };
+                self.pending_window_cmd = Some(cmd);
                 return;
             }
             HitId::NavTab(tab) => self.switch_tab(tab),
@@ -2769,7 +2944,6 @@ impl WindowRuntime<'_, '_> {
             | HitId::WidgetFont(..) => {
                 live_changed = self.handle_font_click(hit);
             }
-            HitId::TitleDrag => {}
         }
         if live_changed {
             self.emit_live_change();
@@ -3725,10 +3899,8 @@ pub fn show_manager_center(
             dpi_scale: 1.0,
             on_event,
             edit_colors,
-            dragging: false,
             resizing: false,
-            drag_start_cursor: POINT::default(),
-            drag_start_win: RECT::default(),
+            shadow_dirty: false,
             tracking_mouse: false,
             timer_running: false,
             accepted: false,
@@ -3738,6 +3910,7 @@ pub fn show_manager_center(
             uia: None,
             search: None,
             inline_field: None,
+            pending_window_cmd: None,
             pending_modal: None,
             thumb_clock,
         }),
@@ -3896,8 +4069,10 @@ pub fn show_manager_center(
                 runtime.presenter = Presenter::Composition(host);
                 true
             } else {
+                // `shadow_hwnd` 是 `hwnd` 的 Owner：絕不可在 `hwnd` 存活期間先呼叫 `DestroyWindow(shadow)`，
+                // 否則 Win32 會連帶銷毀 `hwnd`；改為隱藏並留至結束銷毀 `hwnd` 後再一併釋放。
                 if let Some(shadow) = shadow_hwnd {
-                    let _ = DestroyWindow(shadow);
+                    let _ = ShowWindow(shadow, SW_HIDE);
                 }
                 if let Ok(surface) = WidgetSurface::attach(gpu, hwnd, width_px, height_px) {
                     runtime.presenter = Presenter::Legacy(surface);
@@ -3910,6 +4085,9 @@ pub fn show_manager_center(
         if !attach_ok {
             let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
+            if let Some(shadow) = shadow_hwnd {
+                let _ = DestroyWindow(shadow);
+            }
             return None;
         }
 
@@ -3919,12 +4097,13 @@ pub fn show_manager_center(
             if let Presenter::Composition(host) = &runtime.presenter {
                 host.play_entrance();
             }
-            if let Some(shadow) = runtime.shadow_hwnd {
-                let _ = ShowWindow(shadow, SW_SHOWNOACTIVATE);
-            }
         }
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(hwnd);
+        {
+            let runtime = slot.runtime.borrow();
+            runtime.sync_shadow_window(hwnd);
+        }
 
         let mut msg = MSG::default();
         let mut skip_exit_animation = false;
@@ -4135,7 +4314,7 @@ pub fn show_manager_center(
                     }
                     // 縮圖：每批最多約一個畫格的時間，批次之間回到上面處理訊息（輸入一到就讓出）
                     runtime.pump_thumbnails(hwnd);
-                    let wait = if desktop_busy || runtime.ui.animating || runtime.dragging {
+                    let wait = if desktop_busy || runtime.ui.animating {
                         8
                     } else if runtime.ui.dragging_slider.is_none()
                         && runtime.ui.thumbnails_outstanding()
@@ -4209,13 +4388,13 @@ pub fn show_manager_center(
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = gpu.commit();
         let _ = DestroyWindow(hwnd);
-        if let Some(shadow) = slot.runtime.borrow_mut().shadow_hwnd.take() {
+        if let Some(shadow) = slot.runtime.borrow_mut().shadow_hwnd.take().or(shadow_hwnd) {
             let _ = DestroyWindow(shadow);
         }
     }
     release_ui_fonts();
 
-    // 管理中心所有設定皆已即時生效，無論透過紅燈、Esc、Alt+F4 或工作列關閉皆回傳最終視窗狀態以保存縮放尺寸（P1-1）
+    // 管理中心所有設定皆已即時生效，無論透過關閉鈕、Esc、Alt+F4 或工作列關閉皆回傳最終視窗狀態以保存縮放尺寸（P1-1）
     let runtime = slot.runtime.into_inner();
     Some(runtime.ui.to_result())
 }
@@ -4561,8 +4740,9 @@ fn friendly_health_summary(raw: &str) -> String {
 fn apply_dwm_chrome(hwnd: HWND, dark: bool) {
     let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND;
     let backdrop: u32 = DWMSBT_NONE;
+    let border_none: u32 = DWMWA_COLOR_NONE;
     let dark_flag: i32 = i32::from(dark);
-    // SAFETY: 呼叫 Windows 11 DWM API 關閉系統圓角與系統背景材質，並設定深淺色框架。
+    // SAFETY: 呼叫 Windows 11 DWM API 關閉系統圓角、系統背景材質與 1px 系統視窗外框，並設定深淺色框架。
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -4574,6 +4754,12 @@ fn apply_dwm_chrome(hwnd: HWND, dark: bool) {
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE,
             (&raw const backdrop).cast(),
+            u32::try_from(std::mem::size_of::<u32>()).unwrap_or(0),
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&raw const border_none).cast(),
             u32::try_from(std::mem::size_of::<u32>()).unwrap_or(0),
         );
         let _ = DwmSetWindowAttribute(
@@ -4671,393 +4857,406 @@ unsafe extern "system" fn manager_wndproc(
         let Some(slot) = ptr.as_ref() else {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
+        // `WM_NCCALCSIZE`（移除標準非用戶端框）與 `WM_ERASEBKGND`（由 DirectComposition 繪製）不需借用
+        // `slot.runtime`，提前直返確保重入時也絕不會退回系統框或閃爍。
+        if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+            return LRESULT(0);
+        }
+        if msg == WM_ERASEBKGND {
+            return LRESULT(1);
+        }
         // `WM_CTLCOLOREDIT` 由無鎖色彩表直接回應，即使 `WindowRuntime` 借用期間同步重入也絕不閃白（對應 P0-2）
         if msg == search_field::WM_CTLCOLOREDIT {
             if let Some(res) = slot.edit_colors.answer_ctl_color(wparam, lparam) {
                 return res;
             }
         }
-        let Ok(mut rt_guard) = slot.runtime.try_borrow_mut() else {
-            // 若處於非預期重入則直接安全退回預設處理，絕不產生 Rust `&mut` 別名未定義行為
+        // 未處理的訊息（含 `WM_NCLBUTTONDOWN`/`WM_SYSCOMMAND` 等會進入系統模態移動／縮放迴圈的訊息）
+        // 不借用 `slot.runtime` 直接轉交 `DefWindowProcW`，確保重入的 `WM_WINDOWPOSCHANGED`/`WM_SIZE`
+        // 永遠可正常同步陰影與版面（徹底修正 A15）。
+        if !should_borrow_runtime_for_message(msg) {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
-        };
-        let rt = &mut *rt_guard;
+        }
 
-        match msg {
-            WM_NCCALCSIZE => {
-                // `WM_GETMINMAXINFO` 已將最大化範圍精準對齊 `rcWork`，這裡直接回傳 0 讓用戶端區域
-                // 與視窗座標完全 1:1 對齊（避免雙重內縮導致 8–12px 指標偏移與右／下黑邊，對應 P0-1）。
-                if wparam.0 != 0 {
-                    return LRESULT(0);
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_GETMINMAXINFO => {
-                if let Some(mmi) = (lparam.0 as *mut MINMAXINFO).as_mut() {
-                    let dpi = GetDpiForWindow(hwnd);
-                    #[allow(clippy::cast_precision_loss)]
-                    let scale = if dpi >= 48 {
-                        (dpi as f32) / 96.0
-                    } else {
-                        rt.dpi_scale.max(0.5)
-                    };
-                    #[allow(clippy::cast_possible_truncation)]
-                    let min_w = (MANAGER_MIN_WIDTH_DIP * scale).round() as i32;
-                    #[allow(clippy::cast_possible_truncation)]
-                    let min_h = (MANAGER_MIN_HEIGHT_DIP * scale).round() as i32;
-                    mmi.ptMinTrackSize.x = min_w;
-                    mmi.ptMinTrackSize.y = min_h;
-                    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                    let mut info = MONITORINFO {
-                        cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(0),
-                        ..Default::default()
-                    };
-                    if GetMonitorInfoW(monitor, &raw mut info).as_bool() {
-                        mmi.ptMaxPosition.x = info.rcWork.left - info.rcMonitor.left;
-                        mmi.ptMaxPosition.y = info.rcWork.top - info.rcMonitor.top;
-                        mmi.ptMaxSize.x = info.rcWork.right - info.rcWork.left;
-                        mmi.ptMaxSize.y = info.rcWork.bottom - info.rcWork.top;
-                    }
-                }
-                LRESULT(0)
-            }
-            WM_NCHITTEST => {
-                let raw = lparam.0;
-                #[allow(clippy::cast_possible_truncation)]
-                let sx = i32::from((raw & 0xFFFF) as i16);
-                #[allow(clippy::cast_possible_truncation)]
-                let sy = i32::from(((raw >> 16) & 0xFFFF) as i16);
-                let mut pt = POINT { x: sx, y: sy };
-                let _ = ScreenToClient(hwnd, &raw mut pt);
-                let scale = rt.dpi_scale.max(0.5);
-                #[allow(clippy::cast_precision_loss)]
-                let (dx, dy) = (pt.x as f32 / scale, pt.y as f32 / scale);
-                let has_interactive = rt
-                    .ui
-                    .hit_at(dx, dy)
-                    .is_some_and(|h| !matches!(h, HitId::TitleDrag));
-                let code = classify_window_nchittest(
-                    dx,
-                    dy,
-                    rt.ui.window_width_dip,
-                    rt.ui.window_height_dip,
-                    rt.ui.window_maximized,
-                    has_interactive,
-                    rt.ui.consent.is_some(),
-                );
-                LRESULT(isize::try_from(code).unwrap_or(1))
-            }
-            WM_SIZE => {
-                if wparam.0 == SIZE_MINIMIZED as usize {
-                    rt.sync_shadow_window(hwnd);
-                    return LRESULT(0);
-                }
-                let w_px = u32::try_from(lparam.0 & 0xFFFF).unwrap_or(0);
-                let h_px = u32::try_from((lparam.0 >> 16) & 0xFFFF).unwrap_or(0);
-                let zoomed = IsZoomed(hwnd).as_bool();
-                rt.apply_resize(hwnd, w_px, h_px, zoomed);
-                LRESULT(0)
-            }
-            WM_ENTERSIZEMOVE => {
-                rt.resizing = true;
-                let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-                rt.ui.hover_preview_ready = false;
-                LRESULT(0)
-            }
-            WM_EXITSIZEMOVE => {
-                rt.resizing = false;
-                if !rt.ui.window_maximized {
-                    if let Presenter::Composition(ref mut host) = rt.presenter {
-                        let _ = host.resize(rt.metrics, rt.shadow_alpha, true);
-                    }
-                    rt.sync_shadow_window(hwnd);
-                    rt.redraw(hwnd);
-                }
-                LRESULT(0)
-            }
-            WM_WINDOWPOSCHANGED => {
-                rt.sync_shadow_window(hwnd);
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_PAINT => {
-                rt.redraw(hwnd);
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_TIMER if wparam.0 == ANIM_TIMER_ID => {
-                rt.ui.step_animations(Instant::now());
-                rt.redraw(hwnd);
-                LRESULT(0)
-            }
-            WM_TIMER if wparam.0 == DESKTOP_TICK_TIMER_ID => {
-                let _ = (rt.on_event)(ManagerHostEvent::DesktopTick);
-                LRESULT(0)
-            }
-            WM_TIMER if wparam.0 == HOVER_PREVIEW_TIMER_ID => {
-                let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-                if rt.ui.window_active
-                    && matches!(rt.ui.hovered, Some(HitId::GalleryAdd(..)))
-                    && rt.ui.active_tab == MANAGER_TAB_GALLERY
-                    && rt.ui.consent.is_none()
-                {
-                    rt.ui.hover_preview_ready = true;
-                    rt.redraw(hwnd);
-                }
-                LRESULT(0)
-            }
-            WM_MOUSEWHEEL => {
-                let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-                rt.ui.hover_preview_ready = false;
-                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                let delta = f32::from(((wparam.0 >> 16) & 0xFFFF) as i16);
-                let step = -(delta / 120.0) * 32.0;
-                if rt.ui.consent.is_some() {
-                    rt.ui.consent_scroll =
-                        (rt.ui.consent_scroll + step).clamp(0.0, rt.ui.consent_scroll_max);
-                    rt.redraw(hwnd);
-                    return LRESULT(0);
-                }
-                let mut pt = POINT::default();
-                let mut wr = RECT::default();
-                let in_sidebar = if GetCursorPos(&raw mut pt).is_ok()
-                    && GetWindowRect(hwnd, &raw mut wr).is_ok()
-                {
-                    #[allow(clippy::cast_precision_loss)]
-                    let rel_x = ((pt.x - wr.left) as f32) / rt.dpi_scale;
-                    rel_x < SIDEBAR_WIDTH_DIP
-                } else {
-                    false
+        // `WM_DPICHANGED` 需在釋放 `RefCell` 借用後呼叫 `SetWindowPos`，再重新借用重建繪圖表面
+        if msg == WM_DPICHANGED {
+            let new_dpi = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(96);
+            let suggested = (lparam.0 as *const RECT).as_ref().copied();
+            let prepared = {
+                let Ok(mut rt_guard) = slot.runtime.try_borrow_mut() else {
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
                 };
-                if in_sidebar {
-                    let max_sb = compute_max_sidebar_scroll(&rt.ui);
-                    let next = (rt.ui.sidebar_scroll.target + step).clamp(0.0, max_sb);
-                    rt.ui.sidebar_scroll.set(next);
-                } else {
-                    let max_ct = compute_max_content_scroll(&rt.ui);
-                    let next = (rt.ui.content_scroll.target + step).clamp(0.0, max_ct);
-                    rt.ui.content_scroll.set(next);
-                }
-                rt.ui.animating = true;
-                rt.ui.last_frame = Instant::now();
-                rt.redraw(hwnd);
-                LRESULT(0)
+                rt_guard.prepare_dpi_change(hwnd, new_dpi, suggested)
+            };
+            let (layout, same_scale) = prepared;
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                layout.x,
+                layout.y,
+                layout.width,
+                layout.height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if let Ok(mut rt_guard) = slot.runtime.try_borrow_mut() {
+                rt_guard.finish_dpi_change(hwnd, layout, same_scale);
             }
-            WM_MOUSEMOVE => {
-                if !rt.tracking_mouse {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: u32::try_from(std::mem::size_of::<TRACKMOUSEEVENT>()).unwrap_or(0),
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    let _ = TrackMouseEvent(&raw mut tme);
-                    rt.tracking_mouse = true;
-                }
-                if rt.dragging {
-                    let mut pt = POINT::default();
-                    if GetCursorPos(&raw mut pt).is_ok() {
-                        let nx = rt.drag_start_win.left + (pt.x - rt.drag_start_cursor.x);
-                        let ny = rt.drag_start_win.top + (pt.y - rt.drag_start_cursor.y);
-                        rt.move_to(hwnd, nx, ny);
-                    }
-                    return LRESULT(0);
-                }
-                let (dx, dy) = lparam_to_dip(lparam, rt.dpi_scale);
-                if let Some((target, kind, track)) = rt.ui.dragging_slider {
-                    rt.update_slider_from_x(hwnd, target, kind, track, dx);
-                    return LRESULT(0);
-                }
-                let new_hover = rt.ui.hit_at(dx, dy);
-                let press_changed = rt.ui.press.moved(new_hover.as_ref());
-                if new_hover != rt.ui.hovered || press_changed {
-                    if new_hover != rt.ui.hovered {
-                        let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-                        rt.ui.hover_preview_ready = false;
-                        if let Some(HitId::GalleryAdd(w_idx, s_idx)) = new_hover {
-                            let is_compact = rt
-                                .ui
-                                .widgets
-                                .get(w_idx)
-                                .and_then(|e| e.manifest.widget.sizes.get(s_idx))
-                                .is_some_and(|s| {
-                                    matches!(s, WidgetSize::Small2x2 | WidgetSize::Medium4x2)
-                                });
-                            if is_compact {
-                                let _ = SetTimer(
-                                    Some(hwnd),
-                                    HOVER_PREVIEW_TIMER_ID,
-                                    HOVER_PREVIEW_DWELL_MS,
-                                    None,
-                                );
-                            }
+            return LRESULT(0);
+        }
+
+        let mut capture_op: Option<bool> = None;
+        let (handled, pending_window_cmd): (Option<LRESULT>, Option<SHOW_WINDOW_CMD>) = {
+            let Ok(mut rt_guard) = slot.runtime.try_borrow_mut() else {
+                // 若處於非預期重入則直接安全退回預設處理，絕不產生 Rust `&mut` 別名未定義行為
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            };
+            let rt = &mut *rt_guard;
+            let result = match msg {
+                WM_GETMINMAXINFO => {
+                    if let Some(mmi) = (lparam.0 as *mut MINMAXINFO).as_mut() {
+                        let dpi = GetDpiForWindow(hwnd);
+                        #[allow(clippy::cast_precision_loss)]
+                        let scale = if dpi >= 48 {
+                            (dpi as f32) / 96.0
+                        } else {
+                            rt.dpi_scale.max(0.5)
+                        };
+                        #[allow(clippy::cast_possible_truncation)]
+                        let min_w = (MANAGER_MIN_WIDTH_DIP * scale).round() as i32;
+                        #[allow(clippy::cast_possible_truncation)]
+                        let min_h = (MANAGER_MIN_HEIGHT_DIP * scale).round() as i32;
+                        mmi.ptMinTrackSize.x = min_w;
+                        mmi.ptMinTrackSize.y = min_h;
+                        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                        let mut info = MONITORINFO {
+                            cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(0),
+                            ..Default::default()
+                        };
+                        if GetMonitorInfoW(monitor, &raw mut info).as_bool() {
+                            mmi.ptMaxPosition.x = info.rcWork.left - info.rcMonitor.left;
+                            mmi.ptMaxPosition.y = info.rcWork.top - info.rcMonitor.top;
+                            mmi.ptMaxSize.x = info.rcWork.right - info.rcWork.left;
+                            mmi.ptMaxSize.y = info.rcWork.bottom - info.rcWork.top;
                         }
                     }
-                    rt.ui.hovered = new_hover;
-                    rt.redraw(hwnd);
+                    Some(LRESULT(0))
                 }
-                LRESULT(0)
-            }
-            WM_MOUSELEAVE => {
-                rt.tracking_mouse = false;
-                let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-                let had_hover = rt.ui.hovered.take().is_some()
-                    || std::mem::take(&mut rt.ui.hover_preview_ready);
-                if had_hover {
-                    rt.redraw(hwnd);
+                WM_NCHITTEST => {
+                    let raw = lparam.0;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let sx = i32::from((raw & 0xFFFF) as i16);
+                    #[allow(clippy::cast_possible_truncation)]
+                    let sy = i32::from(((raw >> 16) & 0xFFFF) as i16);
+                    let mut pt = POINT { x: sx, y: sy };
+                    let _ = ScreenToClient(hwnd, &raw mut pt);
+                    let scale = rt.dpi_scale.max(0.5);
+                    #[allow(clippy::cast_precision_loss)]
+                    let (dx, dy) = (pt.x as f32 / scale, pt.y as f32 / scale);
+                    let has_interactive = rt.ui.hit_at(dx, dy).is_some();
+                    let code = classify_window_nchittest(
+                        dx,
+                        dy,
+                        rt.ui.window_width_dip,
+                        rt.ui.window_height_dip,
+                        rt.ui.window_maximized,
+                        has_interactive,
+                        rt.ui.consent.is_some(),
+                    );
+                    Some(LRESULT(isize::try_from(code).unwrap_or(1)))
                 }
-                LRESULT(0)
-            }
-            WM_LBUTTONDOWN => {
-                let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-                rt.ui.hover_preview_ready = false;
-                let (dx, dy) = lparam_to_dip(lparam, rt.dpi_scale);
-                // 滑鼠操作：隱藏焦點環，焦點移到按下的控制項
-                rt.focus_from_pointer(dx, dy);
-                let hit = rt.ui.hit_at(dx, dy);
-                if let Some(HitId::ToneSlider(target, kind)) = hit {
-                    if let Some(&track) = rt.ui.slider_tracks.get(&(target, kind)) {
-                        rt.ui.dragging_slider = Some((target, kind, track));
-                        let _ = SetCapture(hwnd);
-                        rt.update_slider_from_x(hwnd, target, kind, track, dx);
-                        return LRESULT(0);
+                WM_SIZE => {
+                    if wparam.0 == SIZE_MINIMIZED as usize {
+                        rt.sync_shadow_window(hwnd);
+                    } else {
+                        let w_px = u32::try_from(lparam.0 & 0xFFFF).unwrap_or(0);
+                        let h_px = u32::try_from((lparam.0 >> 16) & 0xFFFF).unwrap_or(0);
+                        let zoomed = IsZoomed(hwnd).as_bool();
+                        rt.apply_resize(hwnd, w_px, h_px, zoomed);
                     }
+                    Some(LRESULT(0))
                 }
-                match rt.ui.press.press(hit) {
-                    PressStart::BeginDrag => {
-                        let mut cur = POINT::default();
-                        let mut wr = RECT::default();
-                        if GetCursorPos(&raw mut cur).is_ok()
-                            && GetWindowRect(hwnd, &raw mut wr).is_ok()
-                        {
-                            rt.dragging = true;
-                            rt.drag_start_cursor = cur;
-                            rt.drag_start_win = wr;
-                            let _ = SetCapture(hwnd);
-                        }
-                    }
-                    PressStart::Pressed => {
-                        // 擷取滑鼠：拖出視窗外放開也收得到 WM_LBUTTONUP（屆時不觸發）
-                        let _ = SetCapture(hwnd);
-                        rt.redraw(hwnd);
-                    }
-                    PressStart::Ignored => {}
-                }
-                LRESULT(0)
-            }
-            WM_LBUTTONUP => {
-                if rt.ui.dragging_slider.take().is_some() {
-                    let _ = ReleaseCapture();
-                    if std::mem::take(&mut rt.ui.slider_dirty) {
-                        rt.emit_live_change();
-                    }
-                    rt.redraw(hwnd);
-                    return LRESULT(0);
-                }
-                if rt.dragging {
-                    rt.dragging = false;
-                    let _ = ReleaseCapture();
-                    return LRESULT(0);
-                }
-                let (dx, dy) = lparam_to_dip(lparam, rt.dpi_scale);
-                let released_on = rt.ui.hit_at(dx, dy);
-                let clicked = rt.ui.press.release(released_on.as_ref());
-                // ReleaseCapture 會送出 WM_CAPTURECHANGED；按下狀態已在上面清除，那裡不會再取消什麼
-                let _ = ReleaseCapture();
-                match clicked {
-                    Some(hit) => rt.handle_click(hwnd, hit),
-                    None => rt.redraw(hwnd),
-                }
-                LRESULT(0)
-            }
-            WM_CAPTURECHANGED => {
-                rt.dragging = false;
-                let was_slider = rt.ui.dragging_slider.take().is_some();
-                if was_slider && std::mem::take(&mut rt.ui.slider_dirty) {
-                    rt.emit_live_change();
-                }
-                if rt.ui.press.cancel() || was_slider {
-                    rt.redraw(hwnd);
-                }
-                LRESULT(0)
-            }
-            WM_DPICHANGED => {
-                // 拖到不同縮放比例的螢幕：採用系統建議的位置、依新的縮放重建繪圖表面
-                let new_dpi = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(96);
-                let suggested = (lparam.0 as *const RECT).as_ref().copied();
-                rt.apply_dpi_change(hwnd, new_dpi, suggested);
-                LRESULT(0)
-            }
-            WM_SETTINGCHANGE => {
-                // 深淺色（ImmersiveColorSet）或高對比切換：跟隨系統時即時改變配色
-                rt.refresh_system_appearance(hwnd);
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_KEYDOWN => {
-                let vk = u16::try_from(wparam.0).unwrap_or(0);
-                // lParam 第 30 位元：按鍵在這則訊息之前已經按著（自動重複）
-                let repeat = (lparam.0 >> 30) & 1 == 1;
-                // GetKeyState 的最高位元（負值）表示按住
-                let shift = GetKeyState(i32::from(VK_SHIFT.0)) < 0;
-                // Ctrl+F：搜尋小工具（必要時先切到小工具庫）
-                if vk == u16::from(b'F') && GetKeyState(i32::from(VK_CONTROL.0)) < 0 {
-                    rt.focus_search(hwnd);
-                    return LRESULT(0);
-                }
-                match nav_key(vk, shift) {
-                    Some(key) if rt.handle_nav_key(hwnd, key, repeat) => LRESULT(0),
-                    _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-                }
-            }
-            WM_KEYUP => {
-                if rt.ui.dragging_slider.is_none() && rt.ui.slider_dirty {
-                    rt.flush_slider_dirty();
-                    rt.redraw(hwnd);
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_GETOBJECT => match rt.answer_uia(hwnd, wparam, lparam) {
-                Some(result) => result,
-                None => DefWindowProcW(hwnd, msg, wparam, lparam),
-            },
-            WM_APP_MANAGER_UIA => {
-                rt.process_uia_requests(hwnd);
-                LRESULT(0)
-            }
-            search_field::WM_APP_SEARCH_GETOBJECT => rt
-                .answer_search_uia(hwnd, wparam, lparam)
-                .unwrap_or(LRESULT(0)),
-            WM_COMMAND
-            | WM_CHAR
-            | search_field::WM_CTLCOLOREDIT
-            | search_field::WM_APP_SEARCH_KEY
-            | inline_field::WM_APP_INLINE_KEY => {
-                if let Some(result) = rt.handle_inline_message(hwnd, msg, wparam, lparam) {
-                    result
-                } else if let Some(result) = rt.handle_search_message(hwnd, msg, wparam, lparam) {
-                    result
-                } else {
-                    DefWindowProcW(hwnd, msg, wparam, lparam)
-                }
-            }
-            WM_ACTIVATE => {
-                // 視窗離開前景時隱藏焦點環與 Quick Look 浮層（macOS 與 Windows 慣例），回到前景時再出現
-                let active = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(0) != WA_INACTIVE;
-                if !active {
+                WM_ENTERSIZEMOVE => {
+                    rt.resizing = true;
+                    rt.shadow_dirty = false;
                     let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
                     rt.ui.hover_preview_ready = false;
+                    Some(LRESULT(0))
                 }
-                if active != rt.ui.window_active {
-                    rt.ui.window_active = active;
+                WM_EXITSIZEMOVE => {
+                    rt.resizing = false;
+                    let need_shadow_repaint = std::mem::take(&mut rt.shadow_dirty);
+                    if need_shadow_repaint && !rt.ui.window_maximized {
+                        if let Presenter::Composition(ref mut host) = rt.presenter {
+                            let _ = host.resize(rt.metrics, rt.shadow_alpha, true);
+                        }
+                        rt.sync_shadow_window(hwnd);
+                        rt.redraw(hwnd);
+                    } else {
+                        rt.sync_shadow_window(hwnd);
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_WINDOWPOSCHANGED => {
+                    rt.sync_shadow_window(hwnd);
+                    None
+                }
+                WM_PAINT => {
                     rt.redraw(hwnd);
+                    None
                 }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
+                WM_TIMER if wparam.0 == ANIM_TIMER_ID => {
+                    rt.ui.step_animations(Instant::now());
+                    rt.redraw(hwnd);
+                    Some(LRESULT(0))
+                }
+                WM_TIMER if wparam.0 == DESKTOP_TICK_TIMER_ID => {
+                    let _ = (rt.on_event)(ManagerHostEvent::DesktopTick);
+                    Some(LRESULT(0))
+                }
+                WM_TIMER if wparam.0 == HOVER_PREVIEW_TIMER_ID => {
+                    let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
+                    if rt.ui.window_active
+                        && matches!(rt.ui.hovered, Some(HitId::GalleryAdd(..)))
+                        && rt.ui.active_tab == MANAGER_TAB_GALLERY
+                        && rt.ui.consent.is_none()
+                    {
+                        rt.ui.hover_preview_ready = true;
+                        rt.redraw(hwnd);
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_MOUSEWHEEL => {
+                    let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
+                    rt.ui.hover_preview_ready = false;
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                    let delta = f32::from(((wparam.0 >> 16) & 0xFFFF) as i16);
+                    let step = -(delta / 120.0) * 32.0;
+                    if rt.ui.consent.is_some() {
+                        rt.ui.consent_scroll =
+                            (rt.ui.consent_scroll + step).clamp(0.0, rt.ui.consent_scroll_max);
+                        rt.redraw(hwnd);
+                    } else {
+                        let mut pt = POINT::default();
+                        let mut wr = RECT::default();
+                        let in_sidebar = if GetCursorPos(&raw mut pt).is_ok()
+                            && GetWindowRect(hwnd, &raw mut wr).is_ok()
+                        {
+                            #[allow(clippy::cast_precision_loss)]
+                            let rel_x = ((pt.x - wr.left) as f32) / rt.dpi_scale;
+                            rel_x < SIDEBAR_WIDTH_DIP
+                        } else {
+                            false
+                        };
+                        if in_sidebar {
+                            let max_sb = compute_max_sidebar_scroll(&rt.ui);
+                            let next = (rt.ui.sidebar_scroll.target + step).clamp(0.0, max_sb);
+                            rt.ui.sidebar_scroll.set(next);
+                        } else {
+                            let max_ct = compute_max_content_scroll(&rt.ui);
+                            let next = (rt.ui.content_scroll.target + step).clamp(0.0, max_ct);
+                            rt.ui.content_scroll.set(next);
+                        }
+                        rt.ui.animating = true;
+                        rt.ui.last_frame = Instant::now();
+                        rt.redraw(hwnd);
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_MOUSEMOVE => {
+                    if !rt.tracking_mouse {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: u32::try_from(std::mem::size_of::<TRACKMOUSEEVENT>())
+                                .unwrap_or(0),
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&raw mut tme);
+                        rt.tracking_mouse = true;
+                    }
+                    let (dx, dy) = lparam_to_dip(lparam, rt.dpi_scale);
+                    if let Some((target, kind, track)) = rt.ui.dragging_slider {
+                        rt.update_slider_from_x(hwnd, target, kind, track, dx);
+                    } else {
+                        let new_hover = rt.ui.hit_at(dx, dy);
+                        let press_changed = rt.ui.press.moved(new_hover.as_ref());
+                        if new_hover != rt.ui.hovered || press_changed {
+                            if new_hover != rt.ui.hovered {
+                                let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
+                                rt.ui.hover_preview_ready = false;
+                                if let Some(HitId::GalleryAdd(w_idx, s_idx)) = new_hover {
+                                    let is_compact = rt
+                                        .ui
+                                        .widgets
+                                        .get(w_idx)
+                                        .and_then(|e| e.manifest.widget.sizes.get(s_idx))
+                                        .is_some_and(|s| {
+                                            matches!(
+                                                s,
+                                                WidgetSize::Small2x2 | WidgetSize::Medium4x2
+                                            )
+                                        });
+                                    if is_compact {
+                                        let _ = SetTimer(
+                                            Some(hwnd),
+                                            HOVER_PREVIEW_TIMER_ID,
+                                            HOVER_PREVIEW_DWELL_MS,
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                            rt.ui.hovered = new_hover;
+                            rt.redraw(hwnd);
+                        }
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_MOUSELEAVE => {
+                    rt.tracking_mouse = false;
+                    let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
+                    let had_hover = rt.ui.hovered.take().is_some()
+                        || std::mem::take(&mut rt.ui.hover_preview_ready);
+                    if had_hover {
+                        rt.redraw(hwnd);
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_LBUTTONDOWN => {
+                    let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
+                    rt.ui.hover_preview_ready = false;
+                    let (dx, dy) = lparam_to_dip(lparam, rt.dpi_scale);
+                    // 滑鼠操作：隱藏焦點環，焦點移到按下的控制項
+                    rt.focus_from_pointer(dx, dy);
+                    let hit = rt.ui.hit_at(dx, dy);
+                    if let Some(HitId::ToneSlider(target, kind)) = hit {
+                        if let Some(&track) = rt.ui.slider_tracks.get(&(target, kind)) {
+                            rt.ui.dragging_slider = Some((target, kind, track));
+                            capture_op = Some(true);
+                            rt.update_slider_from_x(hwnd, target, kind, track, dx);
+                        }
+                    } else if rt.ui.press.press(hit) {
+                        // 擷取滑鼠：拖出視窗外放開也收得到 WM_LBUTTONUP（屆時不觸發）
+                        capture_op = Some(true);
+                        rt.redraw(hwnd);
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_LBUTTONUP => {
+                    if rt.ui.dragging_slider.take().is_some() {
+                        capture_op = Some(false);
+                        if std::mem::take(&mut rt.ui.slider_dirty) {
+                            rt.emit_live_change();
+                        }
+                        rt.redraw(hwnd);
+                    } else {
+                        let (dx, dy) = lparam_to_dip(lparam, rt.dpi_scale);
+                        let released_on = rt.ui.hit_at(dx, dy);
+                        let clicked = rt.ui.press.release(released_on.as_ref());
+                        capture_op = Some(false);
+                        match clicked {
+                            Some(hit) => rt.handle_click(hwnd, hit),
+                            None => rt.redraw(hwnd),
+                        }
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_CAPTURECHANGED => {
+                    let was_slider = rt.ui.dragging_slider.take().is_some();
+                    if was_slider && std::mem::take(&mut rt.ui.slider_dirty) {
+                        rt.emit_live_change();
+                    }
+                    if rt.ui.press.cancel() || was_slider {
+                        rt.redraw(hwnd);
+                    }
+                    Some(LRESULT(0))
+                }
+                WM_SETTINGCHANGE => {
+                    // 深淺色（ImmersiveColorSet）或高對比切換：跟隨系統時即時改變配色
+                    rt.refresh_system_appearance(hwnd);
+                    None
+                }
+                WM_KEYDOWN => {
+                    let vk = u16::try_from(wparam.0).unwrap_or(0);
+                    // lParam 第 30 位元：按鍵在這則訊息之前已經按著（自動重複）
+                    let repeat = (lparam.0 >> 30) & 1 == 1;
+                    // GetKeyState 的最高位元（負值）表示按住
+                    let shift = GetKeyState(i32::from(VK_SHIFT.0)) < 0;
+                    // Ctrl+F：搜尋小工具（必要時先切到小工具庫）
+                    if vk == u16::from(b'F') && GetKeyState(i32::from(VK_CONTROL.0)) < 0 {
+                        rt.focus_search(hwnd);
+                        Some(LRESULT(0))
+                    } else {
+                        match nav_key(vk, shift) {
+                            Some(key) if rt.handle_nav_key(hwnd, key, repeat) => Some(LRESULT(0)),
+                            _ => None,
+                        }
+                    }
+                }
+                WM_KEYUP => {
+                    if rt.ui.dragging_slider.is_none() && rt.ui.slider_dirty {
+                        rt.flush_slider_dirty();
+                        rt.redraw(hwnd);
+                    }
+                    None
+                }
+                WM_GETOBJECT => rt.answer_uia(hwnd, wparam, lparam),
+                WM_APP_MANAGER_UIA => {
+                    rt.process_uia_requests(hwnd);
+                    Some(LRESULT(0))
+                }
+                search_field::WM_APP_SEARCH_GETOBJECT => Some(
+                    rt.answer_search_uia(hwnd, wparam, lparam)
+                        .unwrap_or(LRESULT(0)),
+                ),
+                WM_COMMAND
+                | WM_CHAR
+                | search_field::WM_CTLCOLOREDIT
+                | search_field::WM_APP_SEARCH_KEY
+                | inline_field::WM_APP_INLINE_KEY => rt
+                    .handle_inline_message(hwnd, msg, wparam, lparam)
+                    .or_else(|| rt.handle_search_message(hwnd, msg, wparam, lparam)),
+                WM_ACTIVATE => {
+                    // 視窗離開前景時隱藏焦點環與 Quick Look 浮層，回到前景時再出現
+                    let active = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(0) != WA_INACTIVE;
+                    if !active {
+                        let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
+                        rt.ui.hover_preview_ready = false;
+                    }
+                    if active != rt.ui.window_active {
+                        rt.ui.window_active = active;
+                        rt.redraw(hwnd);
+                    }
+                    None
+                }
+                WM_CLOSE => {
+                    rt.flush_slider_dirty();
+                    rt.accepted = true;
+                    rt.done = true;
+                    Some(LRESULT(0))
+                }
+                _ => None,
+            };
+            let window_cmd = rt.pending_window_cmd.take();
+            (result, window_cmd)
+        };
+
+        // 以下呼叫皆在釋放 `RefCell<WindowRuntime>` 借用後執行，確保同步送達的重入訊息一律可正常處理
+        match capture_op {
+            Some(true) => {
+                let _ = SetCapture(hwnd);
             }
-            WM_CLOSE => {
-                rt.flush_slider_dirty();
-                rt.accepted = true;
-                rt.done = true;
-                LRESULT(0)
+            Some(false) => {
+                let _ = ReleaseCapture();
             }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            None => {}
+        }
+        if let Some(cmd) = pending_window_cmd {
+            let _ = ShowWindow(hwnd, cmd);
+        }
+        match handled {
+            Some(res) => res,
+            None => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
     }
 }
@@ -5358,6 +5557,7 @@ unsafe fn paint_manager_window(
     ui.thumb_wants.clear();
     ui.slider_tracks.clear();
     ui.floating_toast_rect = None;
+    ui.caption_pill_rect = None;
     ui.gallery_hover_card = None;
     ui.material = material;
     let palette = ui
@@ -5429,166 +5629,8 @@ unsafe fn paint_manager_window(
             None,
         );
 
-        ui.hits.push(HitZone {
-            id: HitId::TitleDrag,
-            rect: D2D_RECT_F {
-                left: 0.0,
-                top: 0.0,
-                right: w,
-                bottom: 44.0,
-            },
-        });
-
-        // 2. macOS 風格視窗交通燈（左上角）：紅＝關閉、黃＝最小化、綠＝最大化／還原（非前景時轉柔和灰，對應 B1）
-        let lights_hovered = matches!(
-            ui.hovered,
-            Some(HitId::CloseButton | HitId::MinimizeButton | HitId::MaximizeButton)
-        );
-        let (light_y, light_r) = (20.0 + slide_y, 6.0);
-        let inactive = if matches!(ui.theme, ThemeMode::Light) {
-            ColorRgba::new(0.0, 0.0, 0.0, 0.12)
-        } else {
-            ColorRgba::new(1.0, 1.0, 1.0, 0.22)
-        };
-        let active_colors = [
-            (
-                ColorRgba::new(1.0, 0.373, 0.341, 1.0),
-                ColorRgba::new(0.30, 0.0, 0.0, 0.85),
-                HitId::CloseButton,
-            ),
-            (
-                ColorRgba::new(0.996, 0.737, 0.180, 1.0),
-                ColorRgba::new(0.42, 0.27, 0.0, 0.85),
-                HitId::MinimizeButton,
-            ),
-            (
-                ColorRgba::new(0.157, 0.784, 0.251, 1.0),
-                ColorRgba::new(0.0, 0.32, 0.06, 0.85),
-                HitId::MaximizeButton,
-            ),
-        ];
-        for (i, (active_col, active_glyph, hit_id)) in active_colors.into_iter().enumerate() {
-            #[allow(clippy::cast_precision_loss)]
-            let center_x = 20.0 + 20.0 * (i as f32);
-            let dot = D2D1_ELLIPSE {
-                point: Vector2 {
-                    X: center_x,
-                    Y: light_y,
-                },
-                radiusX: light_r,
-                radiusY: light_r,
-            };
-            // 高對比：不用紅黃綠，三顆皆以實線外框與常駐符號表達操作意義
-            let (fill_col, rim_col, glyph_col) = if colors.high_contrast {
-                (colors.window_bg, colors.text_primary, colors.text_primary)
-            } else {
-                let col = if ui.window_active || lights_hovered {
-                    active_col
-                } else {
-                    inactive
-                };
-                (col, ColorRgba::new(0.0, 0.0, 0.0, 0.16), active_glyph)
-            };
-            let fill = solid(ctx, fill_col)?;
-            ctx.FillEllipse(&raw const dot, &fill);
-            let rim = solid(ctx, rim_col)?;
-            let rim_dot = D2D1_ELLIPSE {
-                radiusX: light_r - 0.5,
-                radiusY: light_r - 0.5,
-                ..dot
-            };
-            ctx.DrawEllipse(&raw const rim_dot, &rim, 1.0, None);
-            if lights_hovered || colors.high_contrast {
-                let glyph = solid(ctx, glyph_col)?;
-                match i {
-                    0 => {
-                        // × 關閉
-                        for dir in [1.0_f32, -1.0] {
-                            ctx.DrawLine(
-                                Vector2 {
-                                    X: center_x - 2.6,
-                                    Y: light_y - 2.6 * dir,
-                                },
-                                Vector2 {
-                                    X: center_x + 2.6,
-                                    Y: light_y + 2.6 * dir,
-                                },
-                                &glyph,
-                                1.3,
-                                round_stroke.as_ref(),
-                            );
-                        }
-                    }
-                    1 => {
-                        // − 最小化
-                        ctx.DrawLine(
-                            Vector2 {
-                                X: center_x - 3.0,
-                                Y: light_y,
-                            },
-                            Vector2 {
-                                X: center_x + 3.0,
-                                Y: light_y,
-                            },
-                            &glyph,
-                            1.3,
-                            round_stroke.as_ref(),
-                        );
-                    }
-                    _ => {
-                        // ⤢ 最大化／還原（對角微箭頭）
-                        ctx.DrawLine(
-                            Vector2 {
-                                X: center_x - 2.3,
-                                Y: light_y + 2.3,
-                            },
-                            Vector2 {
-                                X: center_x + 2.3,
-                                Y: light_y - 2.3,
-                            },
-                            &glyph,
-                            1.3,
-                            round_stroke.as_ref(),
-                        );
-                        ctx.DrawLine(
-                            Vector2 {
-                                X: center_x + 0.1,
-                                Y: light_y - 2.3,
-                            },
-                            Vector2 {
-                                X: center_x + 2.3,
-                                Y: light_y - 2.3,
-                            },
-                            &glyph,
-                            1.2,
-                            round_stroke.as_ref(),
-                        );
-                        ctx.DrawLine(
-                            Vector2 {
-                                X: center_x + 2.3,
-                                Y: light_y - 2.3,
-                            },
-                            Vector2 {
-                                X: center_x + 2.3,
-                                Y: light_y - 0.1,
-                            },
-                            &glyph,
-                            1.2,
-                            round_stroke.as_ref(),
-                        );
-                    }
-                }
-            }
-            ui.hits.push(HitZone {
-                id: hit_id,
-                rect: D2D_RECT_F {
-                    left: center_x - 10.0,
-                    top: 10.0 + slide_y,
-                    right: center_x + 10.0,
-                    bottom: 30.0 + slide_y,
-                },
-            });
-        }
+        // 2. 側邊欄頂部品牌標誌（取代 macOS 三色燈，維持整條頂部可拖曳；視覺中心 20.0 與右側標題／視窗鈕齊平）
+        paint_sidebar_brand_header(ctx, dwrite, colors, slide_y, ui.window_active)?;
 
         // 3. 側邊欄：固定分頁 + 可捲動的小工具清單（「顯示中」「未顯示」兩組，所有列同高、同字級）
         let pill_left = 10.0;
@@ -5980,7 +6022,8 @@ unsafe fn paint_manager_window(
         let content_bar_top = if ui.list_clip_top > 0.0 {
             ui.list_clip_top + 2.0
         } else {
-            8.0 + slide_y
+            // 留出右上角視窗控制鈕高度（6 + 28 + 6 = 40 DIP），避免捲動條與關閉鈕／承托底囊碰撞（P1-1）
+            40.0 + slide_y
         };
         draw_overlay_scrollbar(
             ctx,
@@ -6006,6 +6049,9 @@ unsafe fn paint_manager_window(
                 h,
             )?;
         }
+
+        // 4.5 右上角 Windows 原生感視窗控制鈕（繪於捲動內容與命中區之後，永遠置頂可點且不被捲動卡片遮擋，對應 B12）
+        paint_window_caption_controls(ctx, round_stroke.as_ref(), ui, colors, w, slide_y)?;
 
         // 5. 視窗邊緣的內側細線：深色主題是一圈微亮的高光，淺色主題是一圈極淡的描邊
         let edge_color = if colors.high_contrast {
@@ -6041,6 +6087,366 @@ unsafe fn paint_manager_window(
         focus_ring::paint_focus_ring(ctx, colors, ui)?;
         Ok(())
     }
+}
+
+/// 側邊欄頂部的極簡品牌標記（四格圓角小工具圖徽＋低彩度「DeskKit」字標，垂直中心固定於 `20.0 + slide_y`）。
+unsafe fn paint_sidebar_brand_header(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    colors: &ManagerColors,
+    slide_y: f32,
+    window_active: bool,
+) -> Result<(), RenderError> {
+    let cy = 20.0 + slide_y;
+    let icon_x = 18.0;
+    let icon_y = cy - 6.0;
+    let tile = 5.0;
+    let gap = 2.0;
+    let alpha_scale = if window_active || colors.high_contrast {
+        1.0
+    } else {
+        0.55
+    };
+    let primary_tile = if colors.high_contrast {
+        colors.text_primary
+    } else {
+        scale_alpha(colors.accent, 0.90 * alpha_scale)
+    };
+    let muted_tile = if colors.high_contrast {
+        colors.text_primary
+    } else {
+        scale_alpha(colors.text_secondary, 0.55 * alpha_scale)
+    };
+    // SAFETY: 呼叫端保證位於有效的 `BeginDraw`/`EndDraw` 繪製區間。
+    unsafe {
+        let primary_brush = solid(ctx, primary_tile)?;
+        let muted_brush = solid(ctx, muted_tile)?;
+        for (idx, (dx, dy)) in [
+            (0.0, 0.0),
+            (tile + gap, 0.0),
+            (0.0, tile + gap),
+            (tile + gap, tile + gap),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: icon_x + dx,
+                    top: icon_y + dy,
+                    right: icon_x + dx + tile,
+                    bottom: icon_y + dy + tile,
+                },
+                radiusX: 1.4,
+                radiusY: 1.4,
+            };
+            ctx.FillRoundedRectangle(
+                &raw const rr,
+                if idx == 0 {
+                    &primary_brush
+                } else {
+                    &muted_brush
+                },
+            );
+        }
+        let label_col = if colors.high_contrast {
+            colors.text_primary
+        } else {
+            scale_alpha(colors.text_secondary, alpha_scale)
+        };
+        draw_ui_text(
+            ctx,
+            dwrite,
+            "DeskKit",
+            13.0,
+            600,
+            D2D_RECT_F {
+                left: icon_x + 18.0,
+                top: cy - 9.0,
+                right: SIDEBAR_WIDTH_DIP - 12.0,
+                bottom: cy + 9.0,
+            },
+            label_col,
+            0,
+        )?;
+    }
+    Ok(())
+}
+
+/// 繪製單顆右上角視窗控制鈕的細線幾何符號（最小化 `−`、最大化 `□`／還原 `❐`、關閉 `×`）。
+unsafe fn paint_window_caption_glyph(
+    ctx: &ID2D1DeviceContext,
+    stroke: Option<&ID2D1StrokeStyle>,
+    hit_id: &HitId,
+    visual: D2D_RECT_F,
+    glyph_col: ColorRgba,
+    maximized: bool,
+) -> Result<(), RenderError> {
+    let cx = f32::midpoint(visual.left, visual.right);
+    let cy = f32::midpoint(visual.top, visual.bottom);
+    // SAFETY: 呼叫端保證位於有效的 `BeginDraw`/`EndDraw` 繪製區間。
+    unsafe {
+        let glyph = solid(ctx, glyph_col)?;
+        match hit_id {
+            HitId::MinimizeButton => {
+                ctx.DrawLine(
+                    Vector2 {
+                        X: cx - 5.0,
+                        Y: cy + 0.5,
+                    },
+                    Vector2 {
+                        X: cx + 5.0,
+                        Y: cy + 0.5,
+                    },
+                    &glyph,
+                    1.2,
+                    stroke,
+                );
+            }
+            HitId::MaximizeButton if maximized => {
+                // ❐ 還原：雙層錯位圓角方框
+                let front = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 4.8,
+                        top: cy - 2.6,
+                        right: cx + 2.6,
+                        bottom: cy + 4.8,
+                    },
+                    radiusX: 1.4,
+                    radiusY: 1.4,
+                };
+                ctx.DrawRoundedRectangle(&raw const front, &glyph, 1.15, stroke);
+                ctx.DrawLine(
+                    Vector2 {
+                        X: cx - 2.4,
+                        Y: cy - 4.8,
+                    },
+                    Vector2 {
+                        X: cx + 4.6,
+                        Y: cy - 4.8,
+                    },
+                    &glyph,
+                    1.15,
+                    stroke,
+                );
+                ctx.DrawLine(
+                    Vector2 {
+                        X: cx + 4.8,
+                        Y: cy - 4.6,
+                    },
+                    Vector2 {
+                        X: cx + 4.8,
+                        Y: cy + 2.4,
+                    },
+                    &glyph,
+                    1.15,
+                    stroke,
+                );
+            }
+            HitId::MaximizeButton => {
+                // □ 最大化：精緻圓角方框
+                let box_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 4.6,
+                        top: cy - 4.6,
+                        right: cx + 4.6,
+                        bottom: cy + 4.6,
+                    },
+                    radiusX: 1.6,
+                    radiusY: 1.6,
+                };
+                ctx.DrawRoundedRectangle(&raw const box_rr, &glyph, 1.15, stroke);
+            }
+            HitId::CloseButton => {
+                for dir in [1.0_f32, -1.0] {
+                    ctx.DrawLine(
+                        Vector2 {
+                            X: cx - 4.4,
+                            Y: cy - 4.4 * dir,
+                        },
+                        Vector2 {
+                            X: cx + 4.4,
+                            Y: cy + 4.4 * dir,
+                        },
+                        &glyph,
+                        1.2,
+                        stroke,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// 單顆右上角視窗控制鈕的視覺狀態（供 [`caption_button_colors`] 計算底色與前景色）。
+#[derive(Debug, Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
+struct CaptionButtonVisualState {
+    window_active: bool,
+    hovered: bool,
+    pressed: bool,
+    is_close: bool,
+}
+
+/// 計算單顆右上角視窗控制鈕的底色（`None` 表示透明）與圖示前景色（兼顧深／淺／高對比、失焦與按下態）。
+#[must_use]
+fn caption_button_colors(
+    colors: &ManagerColors,
+    theme: ThemeMode,
+    state: CaptionButtonVisualState,
+) -> (Option<ColorRgba>, ColorRgba) {
+    if colors.high_contrast {
+        return if state.hovered || state.pressed {
+            (Some(colors.accent), colors.selected_text)
+        } else {
+            (Some(colors.window_bg), colors.text_primary)
+        };
+    }
+    let light = matches!(theme, ThemeMode::Light);
+    let bg = if state.pressed {
+        Some(if state.is_close {
+            ColorRgba::new(0.769, 0.169, 0.110, 0.96)
+        } else if light {
+            ColorRgba::new(0.0, 0.0, 0.0, 0.115)
+        } else {
+            ColorRgba::new(1.0, 1.0, 1.0, 0.16)
+        })
+    } else if state.hovered {
+        Some(if state.is_close {
+            ColorRgba::new(0.898, 0.224, 0.208, 0.92)
+        } else if light {
+            ColorRgba::new(0.0, 0.0, 0.0, 0.065)
+        } else {
+            ColorRgba::new(1.0, 1.0, 1.0, 0.10)
+        })
+    } else {
+        None
+    };
+    let fg = if (state.hovered || state.pressed) && state.is_close {
+        ColorRgba::new(1.0, 1.0, 1.0, 0.98)
+    } else if state.hovered || state.pressed {
+        colors.text_primary
+    } else if state.window_active {
+        scale_alpha(colors.text_primary, 0.78)
+    } else {
+        scale_alpha(colors.text_muted, 0.72)
+    };
+    (bg, fg)
+}
+
+/// 右上角 Windows 習慣之「最小化／最大化還原／關閉」三鍵（柔和圓角微互動玻璃質感，對應 B12）。
+/// 刻意採 `HTCLIENT`（不回傳 `HTMAXBUTTON`）以維持一致的自繪懸停／按下／高對比／UIA 行為，避免 Windows 傳統 NC 按鈕殘影。
+unsafe fn paint_window_caption_controls(
+    ctx: &ID2D1DeviceContext,
+    stroke: Option<&ID2D1StrokeStyle>,
+    ui: &mut ManagerUiState,
+    colors: &ManagerColors,
+    window_width_dip: f32,
+    slide_y: f32,
+) -> Result<(), RenderError> {
+    let layout = layout_window_caption_controls(window_width_dip, slide_y, ui.window_maximized);
+    let scrolled_under = ui.active_tab != MANAGER_TAB_GALLERY && ui.content_scroll.current > 4.0;
+    let light = matches!(ui.theme, ThemeMode::Light);
+    let buttons = [
+        (
+            HitId::MinimizeButton,
+            layout.minimize_visual,
+            layout.minimize_hit,
+        ),
+        (
+            HitId::MaximizeButton,
+            layout.maximize_visual,
+            layout.maximize_hit,
+        ),
+        (HitId::CloseButton, layout.close_visual, layout.close_hit),
+    ];
+
+    // SAFETY: 呼叫端保證位於有效的 `BeginDraw`/`EndDraw` 繪製區間。
+    unsafe {
+        if scrolled_under {
+            // 記錄承托底囊邊界，讓 `hit_at()` 攔截三鍵間隙避免穿透誤觸底層捲過來的按鈕（P1-1）
+            ui.caption_pill_rect = Some(layout.cluster_pill);
+            if colors.high_contrast {
+                let pill_rr = D2D1_ROUNDED_RECT {
+                    rect: layout.cluster_pill,
+                    radiusX: 9.0,
+                    radiusY: 9.0,
+                };
+                let bg_brush = solid(ctx, colors.window_bg)?;
+                ctx.FillRoundedRectangle(&raw const pill_rr, &bg_brush);
+            } else {
+                // 精簡兩層微投影（不碰觸視窗 16 DIP 外框）＋ 100% 不透明承托底囊，杜絕任何底層透字
+                for (expand, dy, alpha) in [(1.5_f32, 1.5_f32, 0.14_f32), (0.75, 0.75, 0.16)] {
+                    let shadow_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: layout.cluster_pill.left - expand,
+                            top: layout.cluster_pill.top - expand + dy,
+                            right: layout.cluster_pill.right + expand,
+                            bottom: layout.cluster_pill.bottom + expand + dy,
+                        },
+                        radiusX: 9.0 + expand,
+                        radiusY: 9.0 + expand,
+                    };
+                    let shadow_brush = solid(ctx, ColorRgba::new(0.0, 0.0, 0.0, alpha))?;
+                    ctx.FillRoundedRectangle(&raw const shadow_rr, &shadow_brush);
+                }
+                let pill_bg = if light {
+                    ColorRgba::new(0.975, 0.978, 0.990, 1.0)
+                } else {
+                    ColorRgba::new(0.145, 0.153, 0.180, 1.0)
+                };
+                let pill_rr = D2D1_ROUNDED_RECT {
+                    rect: layout.cluster_pill,
+                    radiusX: 9.0,
+                    radiusY: 9.0,
+                };
+                let bg_brush = solid(ctx, pill_bg)?;
+                ctx.FillRoundedRectangle(&raw const pill_rr, &bg_brush);
+                stroke_inset_rounded(ctx, layout.cluster_pill, 9.0, colors.hairline, 1.0)?;
+            }
+        }
+
+        for (hit_id, visual, hit_rect) in buttons {
+            let hovered = ui.hovered.as_ref() == Some(&hit_id);
+            let pressed = ui.press.shown() == Some(&hit_id);
+            let is_close = matches!(hit_id, HitId::CloseButton);
+            let (bg, fg) = caption_button_colors(
+                colors,
+                ui.theme,
+                CaptionButtonVisualState {
+                    window_active: ui.window_active,
+                    hovered,
+                    pressed,
+                    is_close,
+                },
+            );
+            if let Some(fill_col) = bg {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: visual,
+                    radiusX: CAPTION_BTN_RADIUS,
+                    radiusY: CAPTION_BTN_RADIUS,
+                };
+                let fill = solid(ctx, fill_col)?;
+                ctx.FillRoundedRectangle(&raw const rr, &fill);
+            }
+            if colors.high_contrast {
+                let (border_col, border_w) = if pressed {
+                    (colors.accent, 2.0)
+                } else {
+                    (colors.text_primary, 1.0)
+                };
+                stroke_inset_rounded(ctx, visual, CAPTION_BTN_RADIUS, border_col, border_w)?;
+            }
+            paint_window_caption_glyph(ctx, stroke, &hit_id, visual, fg, ui.window_maximized)?;
+            ui.hits.push(HitZone {
+                id: hit_id,
+                rect: hit_rect,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// 目前作用中的可復原操作識別碼（供頁首與底部浮動復原膠囊共用）。
@@ -6202,6 +6608,13 @@ unsafe fn paint_floating_undo_toast(
 /// 目前要顯示按下狀態的控制項範圍（最後一次繪製產生的命中區域）。
 fn pressed_overlay_rect(ui: &ManagerUiState) -> Option<D2D_RECT_F> {
     let pressed = ui.press.shown()?;
+    // 右上角視窗控制鈕已於 `paint_window_caption_controls` 直接以視覺矩形繪製專屬按下態（避免最大化 Fitts's Law 延伸區爆框，P1-2）
+    if matches!(
+        pressed,
+        HitId::MinimizeButton | HitId::MaximizeButton | HitId::CloseButton
+    ) {
+        return None;
+    }
     ui.hits
         .iter()
         .rev()
@@ -6262,13 +6675,15 @@ impl PageCtx<'_> {
     /// 頁面標題（左）與一次性的操作結果訊息（右）；當浮動底部膠囊接管復原／捲動後提示時標題列保持潔淨。
     unsafe fn header(&self, title: &str, ui: &mut ManagerUiState) -> Result<f32, RenderError> {
         let delegated_to_toast = use_floating_toast(ui);
+        let controls_left = ui.window_width_dip - CAPTION_CONTROLS_RESERVE_DIP;
+        let header_right = (self.x1 - CARD_PAD).min(controls_left);
         // SAFETY: 呼叫端保證位於有效繪製階段。
         unsafe {
-            let mut status_right = self.x1 - CARD_PAD;
+            let mut status_right = header_right;
             if !delegated_to_toast {
                 if let Some(hit_id) = active_undo_hit(ui) {
                     let rect = self.button_right(
-                        self.x1 - CARD_PAD,
+                        header_right,
                         self.top,
                         24.0,
                         "復原",
@@ -6292,7 +6707,7 @@ impl PageCtx<'_> {
                 D2D_RECT_F {
                     left: self.x0 + CARD_PAD,
                     top: self.top,
-                    right: self.x1,
+                    right: status_right.max(self.x0 + CARD_PAD + 80.0),
                     bottom: self.top + 24.0,
                 },
                 self.colors.text_primary,
@@ -9455,8 +9870,8 @@ unsafe fn paint_consent_sheet(
             geom.list_view,
             ui.consent_scroll,
         );
-        // 面板開啟期間只接受面板按鈕（與標題列拖移）
-        ui.hits.retain(|z| z.id == HitId::TitleDrag);
+        // 面板開啟期間只接受面板按鈕
+        ui.hits.clear();
         ui.hits.push(HitZone {
             id: HitId::ConsentInstall,
             rect: install,
@@ -10380,7 +10795,7 @@ mod tests {
         let b = HitId::NavTab(2);
         // 按下 → 放開（同一個控制項）：觸發
         let mut t = PressTracker::default();
-        assert_eq!(t.press(Some(a.clone())), PressStart::Pressed);
+        assert!(t.press(Some(a.clone())));
         assert_eq!(t.shown(), Some(&a));
         assert_eq!(t.release(Some(&a)), Some(a.clone()));
         assert_eq!(t.shown(), None);
@@ -10405,12 +10820,8 @@ mod tests {
         assert_eq!(t.release(Some(&a)), Some(a.clone()));
         // 沒按下就放開（例如按在空白處）：不觸發
         let mut t = PressTracker::default();
-        assert_eq!(t.press(None), PressStart::Ignored);
+        assert!(!t.press(None));
         assert_eq!(t.release(Some(&a)), None);
-        // 標題列：開始拖移視窗，不經點擊判定
-        let mut t = PressTracker::default();
-        assert_eq!(t.press(Some(HitId::TitleDrag)), PressStart::BeginDrag);
-        assert_eq!(t.release(Some(&HitId::TitleDrag)), None);
         // 失去擷取：取消，不觸發
         let mut t = PressTracker::default();
         t.press(Some(a.clone()));
@@ -10517,22 +10928,26 @@ mod tests {
             classify_window_nchittest(400.0, 678.0, w, h, false, false, false),
             HTBOTTOM
         );
-        // 標題列空白區回 HTCAPTION（支援 Aero Snap）；有互動按鈕（交通燈等）或同意面板開啟時回 HTCLIENT
+        // 標題列空白區回 HTCAPTION（支援 Aero Snap）；有互動按鈕（右上角視窗控制鈕等）或同意面板開啟時回 HTCLIENT
         assert_eq!(
             classify_window_nchittest(400.0, 20.0, w, h, false, false, false),
             HTCAPTION
         );
         assert_eq!(
-            classify_window_nchittest(20.0, 20.0, w, h, false, true, false),
+            classify_window_nchittest(w - 8.0, 6.0, w, h, false, true, false),
             HTCLIENT
         );
         assert_eq!(
             classify_window_nchittest(400.0, 20.0, w, h, false, false, true),
             HTCLIENT
         );
-        // 最大化時停用縮放邊界（邊緣回 HTCAPTION 或 HTCLIENT）
+        // 最大化時停用縮放邊界；最右上角 (w-1, 0) 命中關閉鈕回 HTCLIENT（Fitts's Law）
         assert_eq!(
             classify_window_nchittest(2.0, 300.0, w, h, true, false, false),
+            HTCLIENT
+        );
+        assert_eq!(
+            classify_window_nchittest(w - 1.0, 0.0, w, h, true, true, false),
             HTCLIENT
         );
         // 視窗大小夾緊檢查
@@ -10548,6 +10963,310 @@ mod tests {
             clamp_manager_window_dip(Some((1120.0, 720.0))),
             (1120.0, 720.0)
         );
+    }
+
+    #[test]
+    fn wndproc_borrow_policy_never_blocks_modal_move_or_resize_loops() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WM_MOVE, WM_MOVING, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSEMOVE, WM_SETCURSOR,
+            WM_SIZING, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING,
+        };
+        // A15 核心不變量：系統模態拖移／縮放入口訊息絕不可借用 `RefCell<WindowRuntime>`，
+        // 否則重入的 `WM_WINDOWPOSCHANGED` / `WM_SIZE` / `WM_EXITSIZEMOVE` 會全部被跳過
+        for non_borrowing in [
+            WM_NCLBUTTONDOWN,
+            WM_NCLBUTTONDBLCLK,
+            WM_NCMOUSEMOVE,
+            WM_SYSCOMMAND,
+            WM_NCCALCSIZE,
+            WM_ERASEBKGND,
+            WM_MOVE,
+            WM_MOVING,
+            WM_SIZING,
+            WM_WINDOWPOSCHANGING,
+            WM_SETCURSOR,
+        ] {
+            assert!(
+                !should_borrow_runtime_for_message(non_borrowing),
+                "message 0x{non_borrowing:X} must NOT borrow runtime"
+            );
+        }
+        // 需要同步陰影與重算版面的重入訊息必須在白名單內
+        for handled in [
+            WM_WINDOWPOSCHANGED,
+            WM_SIZE,
+            WM_ENTERSIZEMOVE,
+            WM_EXITSIZEMOVE,
+            WM_GETMINMAXINFO,
+            WM_NCHITTEST,
+            WM_DPICHANGED,
+        ] {
+            assert!(
+                should_borrow_runtime_for_message(handled),
+                "message 0x{handled:X} must be handled"
+            );
+        }
+    }
+
+    #[test]
+    fn shadow_sync_plan_tracks_window_moves_and_hides_when_stale_or_maximized() {
+        let initial = RECT {
+            left: 100,
+            top: 120,
+            right: 920,
+            bottom: 700,
+        };
+        let moved = RECT {
+            left: 480,
+            top: 260,
+            right: 1300,
+            bottom: 840,
+        };
+        let margin = 108;
+        let normal = ShadowWindowState {
+            visible: true,
+            minimized: false,
+            maximized: false,
+            shadow_dirty: false,
+        };
+        assert_eq!(
+            compute_shadow_sync_plan(initial, margin, normal),
+            ShadowSyncPlan::ShowAt {
+                x: -8,
+                y: 12,
+                width: 820 + 2 * margin,
+                height: 580 + 2 * margin,
+            }
+        );
+        // 視窗移動後陰影必須精準跟隨至新座標，不殘留在舊位置
+        assert_eq!(
+            compute_shadow_sync_plan(moved, margin, normal),
+            ShadowSyncPlan::ShowAt {
+                x: 480 - margin,
+                y: 260 - margin,
+                width: 820 + 2 * margin,
+                height: 580 + 2 * margin,
+            }
+        );
+        // 隱藏、最小化、最大化或拖曳縮放中陰影尺寸尚未重繪時，一律隱藏避免殘影
+        assert_eq!(
+            compute_shadow_sync_plan(
+                moved,
+                margin,
+                ShadowWindowState {
+                    visible: false,
+                    ..normal
+                }
+            ),
+            ShadowSyncPlan::Hide
+        );
+        assert_eq!(
+            compute_shadow_sync_plan(
+                moved,
+                margin,
+                ShadowWindowState {
+                    minimized: true,
+                    ..normal
+                }
+            ),
+            ShadowSyncPlan::Hide
+        );
+        assert_eq!(
+            compute_shadow_sync_plan(
+                moved,
+                margin,
+                ShadowWindowState {
+                    maximized: true,
+                    ..normal
+                }
+            ),
+            ShadowSyncPlan::Hide
+        );
+        assert_eq!(
+            compute_shadow_sync_plan(
+                moved,
+                margin,
+                ShadowWindowState {
+                    shadow_dirty: true,
+                    ..normal
+                }
+            ),
+            ShadowSyncPlan::Hide
+        );
+    }
+
+    #[test]
+    fn top_right_window_controls_align_with_header_and_respect_resize_and_fitts() {
+        for w in [MANAGER_MIN_WIDTH_DIP, MANAGER_WIDTH_DIP, 1280.0] {
+            let restored = layout_window_caption_controls(w, 0.0, false);
+            // Windows 慣例由左至右：最小化 < 最大化 < 關閉，且位於右上角
+            assert!(restored.minimize_visual.right < restored.maximize_visual.left);
+            assert!(restored.maximize_visual.right < restored.close_visual.left);
+            assert!(restored.minimize_visual.left > SIDEBAR_WIDTH_DIP);
+            // 與標題列中心 20.0 DIP 精準對齊
+            let cy = f32::midpoint(restored.close_visual.top, restored.close_visual.bottom);
+            assert!((cy - 20.0).abs() < 0.01);
+            // 非最大化時不侵占 6 DIP 上／右縮放邊界
+            assert!(restored.close_hit.top >= RESIZE_BORDER_DIP);
+            assert!(restored.close_hit.right <= w - RESIZE_BORDER_DIP);
+            // 標題保留區不與最左側最小化按鈕重疊
+            assert!(w - CAPTION_CONTROLS_RESERVE_DIP <= restored.minimize_visual.left);
+
+            // 最大化時啟用 Fitts's Law 角落延伸命中區（頂緣 0、右緣貼邊 w）
+            let maxed = layout_window_caption_controls(w, 0.0, true);
+            assert!((maxed.minimize_hit.top - 0.0).abs() < f32::EPSILON);
+            assert!((maxed.maximize_hit.top - 0.0).abs() < f32::EPSILON);
+            assert!((maxed.close_hit.top - 0.0).abs() < f32::EPSILON);
+            assert!((maxed.close_hit.right - w).abs() < f32::EPSILON);
+        }
+
+        // 深／淺／高對比、關閉鈕懸停與按下態色彩檢查（P1-2）
+        let dark = ManagerColors::for_theme(ThemeMode::Dark, false);
+        let light = ManagerColors::for_theme(ThemeMode::Light, false);
+        let hc = ManagerColors::high_contrast(&HighContrastPalette::high_contrast_black());
+        let (idle_fill, idle_glyph) = caption_button_colors(
+            &dark,
+            ThemeMode::Dark,
+            CaptionButtonVisualState {
+                window_active: true,
+                hovered: false,
+                pressed: false,
+                is_close: false,
+            },
+        );
+        assert!(idle_fill.is_none());
+        let (_, inactive_glyph) = caption_button_colors(
+            &dark,
+            ThemeMode::Dark,
+            CaptionButtonVisualState {
+                window_active: false,
+                hovered: false,
+                pressed: false,
+                is_close: false,
+            },
+        );
+        assert!(inactive_glyph.a < idle_glyph.a);
+        let (close_hover_fill, close_hover_glyph) = caption_button_colors(
+            &dark,
+            ThemeMode::Dark,
+            CaptionButtonVisualState {
+                window_active: true,
+                hovered: true,
+                pressed: false,
+                is_close: true,
+            },
+        );
+        let close_hover_fill = close_hover_fill.expect("close hover fill");
+        assert!(close_hover_fill.r > 0.8 && close_hover_fill.g < 0.3 && close_hover_glyph.r > 0.95);
+        let (close_press_fill, _) = caption_button_colors(
+            &dark,
+            ThemeMode::Dark,
+            CaptionButtonVisualState {
+                window_active: true,
+                hovered: true,
+                pressed: true,
+                is_close: true,
+            },
+        );
+        let close_press_fill = close_press_fill.expect("close press fill");
+        assert!(close_press_fill.r < close_hover_fill.r, "關閉鈕按下應加深");
+        let (light_hover_fill, _) = caption_button_colors(
+            &light,
+            ThemeMode::Light,
+            CaptionButtonVisualState {
+                window_active: true,
+                hovered: true,
+                pressed: false,
+                is_close: false,
+            },
+        );
+        assert!(light_hover_fill.is_some());
+        let (hc_idle_fill, hc_idle_glyph) = caption_button_colors(
+            &hc,
+            ThemeMode::Dark,
+            CaptionButtonVisualState {
+                window_active: true,
+                hovered: false,
+                pressed: false,
+                is_close: false,
+            },
+        );
+        assert!(hc_idle_fill.is_some());
+        assert_eq!(hc_idle_glyph, hc.text_primary);
+        let (hc_press_fill, hc_press_glyph) = caption_button_colors(
+            &hc,
+            ThemeMode::Dark,
+            CaptionButtonVisualState {
+                window_active: true,
+                hovered: false,
+                pressed: true,
+                is_close: true,
+            },
+        );
+        assert_eq!(hc_press_fill, Some(hc.accent));
+        assert_eq!(hc_press_glyph, hc.selected_text);
+    }
+
+    #[test]
+    fn scrolled_caption_pill_blocks_gap_clickthrough_and_skips_generic_press_overlay() {
+        // P1-1 / P1-2：捲動承托底囊攔截三鍵間隙不穿透底層按鈕，且三鍵跳過通用 pressed_overlay_rect
+        let mut ui = ManagerUiState::from_input(
+            &ManagerCenterInput {
+                theme: ThemeMode::Dark,
+                theme_follows_system: true,
+                system_light: false,
+                system_high_contrast: false,
+                high_contrast_palette: None,
+                show_welcome: false,
+                initial_widget_id: None,
+                pending_consent: None,
+                locked: false,
+                hidden_all: false,
+                sonoma_fade: false,
+                topology_summary: String::new(),
+                health_summary: String::new(),
+                wireless_summary: String::new(),
+                widgets: Vec::new(),
+                removed_bundled_count: 0,
+                autostart: AutostartView::default(),
+                widget_tone: WidgetToneConfig::default(),
+                custom_categories: Vec::new(),
+                widget_font: String::new(),
+                imported_fonts: Vec::new(),
+                fonts_dir: None,
+                window_size_dip: None,
+            },
+            false,
+            MANAGER_TAB_APPEARANCE,
+        );
+        ui.window_maximized = true;
+        let layout = layout_window_caption_controls(ui.window_width_dip, 0.0, true);
+        ui.caption_pill_rect = Some(layout.cluster_pill);
+        // 底層被承托底囊遮住的按鈕（例如「還原預設」）
+        ui.hits.push(HitZone {
+            id: HitId::ToneReset(ToneTarget::Global),
+            rect: layout.cluster_pill,
+        });
+        ui.hits.push(HitZone {
+            id: HitId::MaximizeButton,
+            rect: layout.maximize_hit,
+        });
+        ui.hits.push(HitZone {
+            id: HitId::CloseButton,
+            rect: layout.close_hit,
+        });
+        // 點擊最大化與關閉之間 4 DIP 間隙：必須回傳 None，絕不可穿透觸發底層 ToneReset
+        let gap_x = f32::midpoint(layout.maximize_hit.right, layout.close_hit.left);
+        let gap_y = f32::midpoint(layout.close_visual.top, layout.close_visual.bottom);
+        assert_eq!(ui.hit_at(gap_x, gap_y), None);
+        // 點擊關閉鈕角落（Fitts's Law）：精準命中 CloseButton
+        assert_eq!(
+            ui.hit_at(ui.window_width_dip - 1.0, 0.0),
+            Some(HitId::CloseButton)
+        );
+        // 按下三鍵時 pressed_overlay_rect 必須回傳 None（由專屬視覺矩形繪製，不產生拉伸白框）
+        ui.press.press(Some(HitId::CloseButton));
+        assert_eq!(pressed_overlay_rect(&ui), None);
     }
 
     #[test]

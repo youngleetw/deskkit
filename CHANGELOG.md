@@ -25,6 +25,9 @@
 
 ### 改善
 
+- **Wave 5.5 管理中心移動殘影根治與右上角 Windows 視窗控制鈕（A15、B12）**：
+  - **根治管理中心移動後原地殘留半透明陰影／玻璃外框（A15）**：重構 `manager_wndproc` 借用邊界（`should_borrow_runtime_for_message` 白名單、提前直返 `WM_NCCALCSIZE`／`WM_ERASEBKGND`、所有 `DefWindowProcW`／`ShowWindow`／`SetWindowPos`／`SetCapture`／`ReleaseCapture` 一律於釋放 `RefCell<WindowRuntime>` 借用後執行），徹底消除系統模態拖移／縮放迴圈阻斷 `WM_WINDOWPOSCHANGED`／`WM_SIZE`／`WM_EXITSIZEMOVE` 的問題；同步補上 `SWP_NOOWNERZORDER`、`DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE`、`shadow_dirty` 精準控管與 Legacy 降級路徑 Owner 銷毀順序修補，並移除舊版手寫拖曳死碼（`HitId::TitleDrag`、`PressStart`、`dragging`、`move_to`）。
+  - **右上角 Windows 美感視窗控制鈕與側邊欄品牌標誌（B12）**：移除左上角 macOS 三色燈，改為四格圓角 DeskKit 極簡品牌標記與右上角 Windows 習慣之「最小化 `−`／最大化還原 `□`·`❐`／關閉 `×`」三鍵（與頁首標題嚴格齊平於 `cy = 20.0 DIP`）；包含深／淺／高對比懸停與按下專屬過渡色、非小工具庫捲動時 100% 不透明承托底囊（攔截三鍵間隙不穿透底層按鈕）、右側捲動條下移至 40 DIP 防碰撞、最大化 Fitts's Law 角落延伸命中區與 36×28 視覺／UIA 焦點環精準分離，以及 Windows 慣例之 `minimize → maximize → close` 無障礙順序。
 - **Wave 4 管理中心好用度與實機回報修正（A13、A14、A1、A3、A4、A5、A7、A8、A9、B3、B4、B5、B8）**：
   - **色調單一變數控制（A13）**：切換精選色票不再重設著色強度與玻璃不透明度，選「原色」僅關閉著色並保留強度與純白狀態；純白著色強度改為連續平滑插值（消除 0%→1% 跳變）並依 WCAG 對比自動切換墨色；無彩／停用狀態下色相讀數顯示「—」。
   - **決定性拖移 Z-order（A14）**：開始拖移時固定將被拖移卡片置於其他 DeskKit 卡片與落點預覽框之上（仍低於一般應用程式視窗；Peek 模式同步升入置頂帶），落點預覽框緊貼於被拖移卡片正下方，拖移結束或 Peek 切換時一併降回底層。

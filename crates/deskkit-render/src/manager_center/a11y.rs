@@ -254,7 +254,6 @@ fn hit_key(hit: &HitId) -> String {
         HitId::CloseButton => "close".to_string(),
         HitId::MinimizeButton => "minimize".to_string(),
         HitId::MaximizeButton => "maximize".to_string(),
-        HitId::TitleDrag => "title".to_string(),
         HitId::NavTab(tab) => format!("row:{tab}"),
         HitId::ThemeSeg(i) => format!("theme:{i}"),
         HitId::ToggleLocked => "locked".to_string(),
@@ -1026,7 +1025,7 @@ fn visual_and_ring(hit: &HitId, bounds: FocusRect, role: Role) -> (FocusRect, Ri
             (bounds, RingShape::Inset { radius: 8.0 })
         }
         (HitId::CloseButton | HitId::MinimizeButton | HitId::MaximizeButton, _) => {
-            (bounds, RingShape::Outset { radius: 10.0 })
+            (bounds, RingShape::Outset { radius: 7.0 })
         }
         // 縮圖的焦點環沿著縮小後的卡片圓角
         (HitId::GalleryAdd(..), _) => (
@@ -1048,7 +1047,13 @@ fn visual_and_ring(hit: &HitId, bounds: FocusRect, role: Role) -> (FocusRect, Ri
 fn hit_item(ui: &ManagerUiState, zone: &HitZone, region: Region, enabled: bool) -> A11yItem {
     let d = describe(ui, &zone.id);
     let bounds = to_rect(zone.rect);
-    let (rect, ring) = visual_and_ring(&zone.id, bounds, d.role);
+    let (mut rect, ring) = visual_and_ring(&zone.id, bounds, d.role);
+    // 右上角三顆視窗控制鈕在最大化時 `bounds` 向上／向右延伸支援 Fitts's Law，焦點環仍貼齊視覺按鈕（P1-2）
+    if let Some(vis) =
+        super::window_caption_visual_rect(&zone.id, ui.window_width_dip, ui.window_maximized)
+    {
+        rect = to_rect(vis);
+    }
     A11yItem {
         key: hit_key(&zone.id),
         hit: Some(zone.id.clone()),
@@ -1267,10 +1272,11 @@ pub fn collect_items(ui: &ManagerUiState) -> Vec<A11yItem> {
         dedupe_keys(&mut out);
         return out;
     }
+    // 依 Windows 右上角視覺順序（由左至右：最小化 → 最大化／還原 → 關閉，對應 B12）
     for chrome_id in [
-        HitId::CloseButton,
         HitId::MinimizeButton,
         HitId::MaximizeButton,
+        HitId::CloseButton,
     ] {
         if let Some(btn) = ui.hits.iter().find(|z| z.id == chrome_id) {
             out.push(hit_item(ui, btn, Region::Chrome, true));
@@ -1290,8 +1296,7 @@ pub fn collect_items(ui: &ManagerUiState) -> Vec<A11yItem> {
         .hits
         .iter()
         .filter(|z| match z.id {
-            HitId::TitleDrag
-            | HitId::CloseButton
+            HitId::CloseButton
             | HitId::MinimizeButton
             | HitId::MaximizeButton
             | HitId::SidebarGroupMode(_) => false,
@@ -2084,8 +2089,9 @@ default = ""
     fn appearance_page() -> ManagerUiState {
         let mut ui = ManagerUiState::from_input(&input(), false, MANAGER_TAB_APPEARANCE);
         ui.hits = vec![
-            zone(HitId::TitleDrag, 0.0, 0.0, 820.0, 44.0),
-            zone(HitId::CloseButton, 10.0, 10.0, 30.0, 30.0),
+            zone(HitId::MinimizeButton, 696.0, 6.0, 732.0, 34.0),
+            zone(HitId::MaximizeButton, 736.0, 6.0, 772.0, 34.0),
+            zone(HitId::CloseButton, 776.0, 6.0, 812.0, 34.0),
             zone(HitId::NavTab(0), 10.0, 44.0, 214.0, 70.0),
             zone(HitId::NavTab(1), 10.0, 72.0, 214.0, 98.0),
             zone(HitId::NavTab(2), 10.0, 130.0, 214.0, 156.0),
@@ -2119,7 +2125,7 @@ default = ""
     fn widget_page() -> ManagerUiState {
         let mut ui = ManagerUiState::from_input(&input(), false, MANAGER_FIRST_WIDGET_TAB);
         ui.hits = vec![
-            zone(HitId::CloseButton, 10.0, 10.0, 30.0, 30.0),
+            zone(HitId::CloseButton, 776.0, 6.0, 812.0, 34.0),
             zone(HitId::WidgetEnabledToggle(0), 248.0, 54.0, 796.0, 108.0),
             zone(HitId::WidgetSizeSeg(0, 0), 600.0, 112.0, 690.0, 144.0),
             zone(HitId::WidgetSizeSeg(0, 1), 690.0, 112.0, 782.0, 144.0),
@@ -2186,6 +2192,33 @@ default = ""
             }
         }
         let ui = appearance_page();
+        let chrome_keys: Vec<&str> = ui
+            .a11y_items
+            .iter()
+            .filter(|i| i.region == Region::Chrome)
+            .map(|i| i.key.as_str())
+            .collect();
+        assert_eq!(chrome_keys, ["minimize", "maximize", "close"]);
+        for key in chrome_keys {
+            assert_eq!(item(&ui, key).ring, RingShape::Outset { radius: 7.0 });
+        }
+        // 最大化時 `bounds` 延伸至視窗頂緣與右緣（Fitts's Law），但焦點環用的 `rect` 仍嚴格貼齊 36×28 視覺按鈕
+        let mut maxed = appearance_page();
+        maxed.window_maximized = true;
+        maxed.hits.retain(|z| !matches!(z.id, HitId::CloseButton));
+        maxed.hits.push(zone(
+            HitId::CloseButton,
+            776.0,
+            0.0,
+            maxed.window_width_dip,
+            34.0,
+        ));
+        refresh(&mut maxed);
+        let close_max = item(&maxed, "close");
+        assert!((close_max.bounds.top - 0.0).abs() < f32::EPSILON);
+        assert!((close_max.bounds.right - maxed.window_width_dip).abs() < f32::EPSILON);
+        assert!((close_max.rect.top - 6.0).abs() < f32::EPSILON);
+        assert!((close_max.rect.right - (maxed.window_width_dip - 8.0)).abs() < f32::EPSILON);
         assert_eq!(item(&ui, "close").role, Role::Button);
         assert!(!item(&ui, "close").focusable);
         assert_eq!(item(&ui, "nav:0").role, Role::TabItem);
@@ -2362,7 +2395,7 @@ default = ""
         let sheet = FocusRect::new(170.0, 100.0, 650.0, 480.0);
         ui.info_zones = consent_info_zones(&view, sheet, &[42.0], 250.0, 42.0, 0.0);
         ui.consent = Some(view);
-        ui.hits.retain(|z| z.id == HitId::TitleDrag);
+        ui.hits.clear();
         ui.hits
             .push(zone(HitId::ConsentInstall, 550.0, 440.0, 628.0, 464.0));
         ui.hits
@@ -2459,8 +2492,7 @@ default = ""
         ui.list_clip_top = GALLERY_LIST_TOP;
         ui.search_hwnd = 0x1234;
         ui.hits = vec![
-            zone(HitId::TitleDrag, 0.0, 0.0, 820.0, 44.0),
-            zone(HitId::CloseButton, 10.0, 10.0, 30.0, 30.0),
+            zone(HitId::CloseButton, 776.0, 6.0, 812.0, 34.0),
             zone(HitId::GallerySearch, 248.0, 42.0, 796.0, 70.0),
             zone(
                 HitId::GallerySettings(0),
