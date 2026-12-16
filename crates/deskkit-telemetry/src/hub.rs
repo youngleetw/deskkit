@@ -208,6 +208,30 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
         }
     }
 
+    /// 以一份完整清單取代目前的訂閱（`FP-14`：常駐單一遙測執行緒，增刪小工具時就地調整頻道）。
+    ///
+    /// 清單外的頻道停止採集並清除其採集時間戳；清單內原本就在採集的頻道保留時間戳，
+    /// 不會因為其他小工具的增刪而被迫重新取樣。
+    pub fn set_channels(&mut self, channels: &[TelemetryChannel]) {
+        self.ref_counts.retain(|ch, _| channels.contains(ch));
+        self.last_sampled_ms.retain(|ch, _| channels.contains(ch));
+        for &ch in channels {
+            self.ref_counts.entry(ch).or_insert(1);
+        }
+    }
+
+    /// 是否至少訂閱了一個頻道（工作執行緒據此在沒有頻道時停止計時器）。
+    #[must_use]
+    pub fn has_channels(&self) -> bool {
+        !self.ref_counts.is_empty()
+    }
+
+    /// 目前至少有一個訂閱者的頻道（順序不固定）。
+    #[must_use]
+    pub fn active_channels(&self) -> Vec<TelemetryChannel> {
+        self.ref_counts.keys().copied().collect()
+    }
+
     /// 查詢指定頻道目前是否至少有一個訂閱者。
     #[must_use]
     pub fn is_active(&self, channel: TelemetryChannel) -> bool {
@@ -604,5 +628,30 @@ preferred_interval_ms = 10000
         .expect("manifest");
         let masked = hub.latest_masked_for(&permitted);
         assert_eq!(masked.wireless_devices.as_ref().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn set_channels_replaces_subscriptions_and_keeps_surviving_timestamps() {
+        let mut hub = TelemetryHub::new(CountingMockProvider::default());
+        hub.subscribe(TelemetryChannel::CpuUtility);
+        hub.subscribe(TelemetryChannel::CpuUtility);
+        hub.subscribe(TelemetryChannel::MemorySummary);
+        let _ = hub.tick(1_000);
+        assert_eq!(hub.provider.cpu, 1);
+
+        hub.set_channels(&[TelemetryChannel::CpuUtility, TelemetryChannel::DiskSpace]);
+        assert!(hub.is_active(TelemetryChannel::CpuUtility));
+        assert!(hub.is_active(TelemetryChannel::DiskSpace));
+        assert!(!hub.is_active(TelemetryChannel::MemorySummary));
+        assert_eq!(hub.active_channels().len(), 2);
+
+        // CPU 在 1 秒間隔內不重新取樣（保留原時間戳），新加入的磁碟立即取樣
+        let _ = hub.tick(1_200);
+        assert_eq!(hub.provider.cpu, 1);
+        assert_eq!(hub.provider.disk, 1);
+        assert_eq!(hub.provider.mem, 1);
+
+        hub.set_channels(&[]);
+        assert_eq!(hub.active_channels().len(), 0);
     }
 }

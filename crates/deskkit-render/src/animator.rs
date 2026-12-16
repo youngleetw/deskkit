@@ -138,7 +138,36 @@ pub struct WidgetAnimator {
     scratch: Vec<FlatUiNode>,
     /// 本幀需要回填的儀表：`(節點索引, 目前比例)`
     overrides: Vec<(usize, f32)>,
+    /// Smart Stack（`FP-31`）：拖移中的卡片正對準這張卡片（往下沉、變淡，表示「放開就疊上來」）
+    stack_target: SmoothScalar,
+    /// 拖移中的卡片顯示「放開以疊成堆疊」提示膠囊
+    drop_hint: SmoothScalar,
+    /// 頁碼圓點整組不透明度
+    indicator_alpha: SmoothScalar,
+    /// 頁碼圓點作用中膠囊的位置（成員索引 / [`INDICATOR_POSITION_SPAN`]）
+    indicator_position: SmoothScalar,
+    /// 換堆疊成員時的內容轉場：(開始時間, 方向：+1 下一個、-1 上一個)
+    content_transition: Option<(Instant, f32, bool)>,
+    /// 內容轉場目前的垂直位移 (DIP)
+    content_offset: f32,
+    /// 內容轉場目前的內容不透明度
+    content_alpha: f32,
+    /// 內容轉場正在收起上一個成員的內容（繪製時用舊節點）
+    content_outgoing: bool,
 }
+
+/// 頁碼位置正規化的分母（堆疊最多 10 個成員）。
+const INDICATOR_POSITION_SPAN: f32 = 9.0;
+/// 內容轉場：舊內容收起的時間。
+const CONTENT_OUT: Duration = Duration::from_millis(90);
+/// 內容轉場：新內容進入的時間。
+const CONTENT_IN: Duration = Duration::from_millis(210);
+/// 內容轉場的垂直位移 (DIP)：沿捲動方向滑動，與 iOS／macOS 堆疊相同。
+const CONTENT_SHIFT_DIP: f32 = 14.0;
+/// 到底回彈的時間。
+const CONTENT_BOUNCE: Duration = Duration::from_millis(180);
+/// 到底回彈的位移 (DIP)。
+const BOUNCE_SHIFT_DIP: f32 = 4.0;
 
 impl Default for WidgetAnimator {
     fn default() -> Self {
@@ -172,13 +201,181 @@ impl WidgetAnimator {
             active: fade_in,
             scratch: Vec::new(),
             overrides: Vec::new(),
+            stack_target: SmoothScalar::new(0.0),
+            drop_hint: SmoothScalar::new(0.0),
+            indicator_alpha: SmoothScalar::new(0.0),
+            indicator_position: SmoothScalar::new(0.0),
+            content_transition: None,
+            content_offset: 0.0,
+            content_alpha: 1.0,
+            content_outgoing: false,
         }
+    }
+
+    /// 設定拖移中的卡片是否正對準這張卡片（放開就疊成 Smart Stack）；改變時回傳 `true`。
+    pub fn set_stack_target(&mut self, targeted: bool) -> bool {
+        Self::retarget(
+            &mut self.stack_target,
+            targeted,
+            &mut self.active,
+            &mut self.last_tick,
+        )
+    }
+
+    /// 設定是否顯示「放開以疊成堆疊」提示膠囊；改變時回傳 `true`。
+    pub fn set_drop_hint(&mut self, shown: bool) -> bool {
+        Self::retarget(
+            &mut self.drop_hint,
+            shown,
+            &mut self.active,
+            &mut self.last_tick,
+        )
+    }
+
+    /// 提示膠囊目前的不透明度。
+    #[must_use]
+    pub const fn drop_hint_alpha(&self) -> f32 {
+        self.drop_hint.current
+    }
+
+    /// 設定頁碼圓點是否顯示與作用中的成員索引（換頁時膠囊以彈簧移過去）；改變時回傳 `true`。
+    /// `snap` 為 `true` 時直接就位（繞回第一個時不讓膠囊掃過整排）。
+    pub fn set_stack_indicator(&mut self, visible: bool, index: usize, snap: bool) -> bool {
+        #[allow(clippy::cast_precision_loss)]
+        let position = (index as f32 / INDICATOR_POSITION_SPAN).clamp(0.0, 1.0);
+        let mut changed = Self::retarget(
+            &mut self.indicator_alpha,
+            visible,
+            &mut self.active,
+            &mut self.last_tick,
+        );
+        if (self.indicator_position.target - position).abs() > 0.0001 {
+            if snap || self.indicator_alpha.current <= 0.001 {
+                // 隱形時直接就位，下次出現不從舊位置滑過來
+                self.indicator_position = SmoothScalar::new(position);
+            } else {
+                self.indicator_position.set_target(position);
+                self.wake();
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    /// 頁碼圓點目前的 (位置, 不透明度)；位置是成員索引（可為小數）。
+    #[must_use]
+    pub fn stack_indicator(&self) -> (f32, f32) {
+        (
+            self.indicator_position.current * INDICATOR_POSITION_SPAN,
+            self.indicator_alpha.current,
+        )
+    }
+
+    /// 開始換堆疊成員的內容轉場：舊內容沿方向滑出淡出，新內容從另一側滑入（卡片外框與陰影不動）。
+    pub fn start_content_transition(&mut self, direction: i32) {
+        let dir = if direction < 0 { -1.0 } else { 1.0 };
+        self.content_transition = Some((Instant::now(), dir, false));
+        self.content_outgoing = true;
+        self.wake();
+    }
+
+    /// 堆疊已到底：內容沿方向輕推 4 DIP 再回彈（不換成員，告訴使用者「沒有下一個了」）。
+    pub fn start_content_bounce(&mut self, direction: i32) {
+        let dir = if direction < 0 { -1.0 } else { 1.0 };
+        self.content_transition = Some((Instant::now(), dir, true));
+        self.content_outgoing = false;
+        self.wake();
+    }
+
+    /// 換成另一個堆疊成員：清除上一個成員的儀表彈簧與按鈕懸停／按下狀態，
+    /// 新成員的儀表直接落在自己的數值，不從上一個成員的數值彈過去。
+    pub fn reset_content_state(&mut self) {
+        self.ratios.clear();
+        self.buttons.clear();
+        self.overrides.clear();
+        self.scratch.clear();
+        self.hovered_action = None;
+        self.pressed_action = None;
+    }
+
+    /// 內容轉場目前的 (垂直位移 DIP, 內容不透明度, 是否仍在顯示舊內容)。
+    #[must_use]
+    pub const fn content_transition(&self) -> (f32, f32, bool) {
+        (
+            self.content_offset,
+            self.content_alpha,
+            self.content_outgoing,
+        )
+    }
+
+    fn retarget(
+        scalar: &mut SmoothScalar,
+        on: bool,
+        active: &mut bool,
+        last_tick: &mut Instant,
+    ) -> bool {
+        let target = if on { 1.0 } else { 0.0 };
+        if (scalar.target - target).abs() < 0.001 {
+            return false;
+        }
+        scalar.set_target(target);
+        if !*active {
+            *last_tick = Instant::now();
+        }
+        *active = true;
+        true
+    }
+
+    /// 推進內容轉場；回傳是否仍在進行。
+    fn advance_content_transition(&mut self, now: Instant) -> bool {
+        let Some((start, dir, bounce)) = self.content_transition else {
+            return false;
+        };
+        let reduce = REDUCE_MOTION.load(Ordering::Relaxed);
+        let shift = if reduce { 0.0 } else { CONTENT_SHIFT_DIP };
+        let elapsed = now.saturating_duration_since(start);
+        if bounce {
+            let t = elapsed.as_secs_f32() / CONTENT_BOUNCE.as_secs_f32();
+            if t >= 1.0 || reduce {
+                self.content_transition = None;
+                self.content_offset = 0.0;
+                return false;
+            }
+            // 推出去後柔和地落回原位（結尾速度趨近 0，不像撞牆）
+            self.content_offset =
+                -dir * BOUNCE_SHIFT_DIP * (std::f32::consts::PI * t).sin() * (1.0 - t).sqrt();
+            self.content_alpha = 1.0;
+            return true;
+        }
+        if elapsed < CONTENT_OUT {
+            let u = elapsed.as_secs_f32() / CONTENT_OUT.as_secs_f32();
+            let eased = u * u;
+            self.content_offset = -dir * shift * eased;
+            self.content_alpha = 1.0 - eased;
+            self.content_outgoing = true;
+            return true;
+        }
+        let v = elapsed.saturating_sub(CONTENT_OUT).as_secs_f32() / CONTENT_IN.as_secs_f32();
+        if v >= 1.0 {
+            self.content_transition = None;
+            self.content_offset = 0.0;
+            self.content_alpha = 1.0;
+            self.content_outgoing = false;
+            return false;
+        }
+        let eased = 1.0 - (1.0 - v).powi(3);
+        self.content_offset = dir * shift * (1.0 - eased);
+        // 新內容從 15% 起淡入：舊內容淡出後不會有一瞬間的空卡
+        self.content_alpha = 0.15 + 0.85 * eased;
+        self.content_outgoing = false;
+        true
     }
 
     /// 取得目前卡片整體進場透明度 (`0.0..=1.0`)。
     #[must_use]
-    pub const fn opacity(&self) -> f32 {
-        self.entrance.current
+    pub fn opacity(&self) -> f32 {
+        // 被當成疊放目標時變淡，讓疊上來的卡片與落點框更清楚
+        self.entrance.current * (1.0 - STACK_TARGET_FADE * self.stack_target.current)
     }
 
     /// 取得目前整卡縮放係數（合併進場浮現與拖移拿起回饋）。
@@ -189,7 +386,9 @@ impl WidgetAnimator {
         }
         let entrance_scale =
             ENTRANCE_START_SCALE + (1.0 - ENTRANCE_START_SCALE) * self.entrance.current;
-        entrance_scale * (1.0 + LIFT_SCALE_DELTA * self.lift.current)
+        entrance_scale
+            * (1.0 + LIFT_SCALE_DELTA * self.lift.current)
+            * (1.0 - STACK_TARGET_SINK * self.stack_target.current)
     }
 
     /// 取得目前拿起進度 (`0.0..=1.0`)，供投影加深使用。
@@ -347,6 +546,11 @@ impl WidgetAnimator {
             self.entrance.current < 1.0
         };
         still_animating |= self.sonoma_fade.advance(dt, 14.0);
+        still_animating |= self.stack_target.advance(dt, STACK_FEEDBACK_OMEGA);
+        still_animating |= self.drop_hint.advance(dt, STACK_FEEDBACK_OMEGA);
+        still_animating |= self.indicator_alpha.advance(dt, HOVER_OMEGA);
+        still_animating |= self.indicator_position.advance(dt, STACK_FEEDBACK_OMEGA);
+        still_animating |= self.advance_content_transition(now);
         still_animating |= self.lift.advance_bouncy(dt, LIFT_OMEGA, LIFT_DAMPING_RATIO);
 
         for springs in self.buttons.values_mut() {
@@ -437,6 +641,12 @@ impl WidgetAnimator {
     }
 }
 
+/// 疊放目標下沉的縮小幅度。
+const STACK_TARGET_SINK: f32 = 0.05;
+/// 疊放目標變淡的幅度。
+const STACK_TARGET_FADE: f32 = 0.25;
+/// 疊放回饋與頁碼膠囊移動的彈簧角頻率（約 250ms 收斂）。
+const STACK_FEEDBACK_OMEGA: f32 = 20.0;
 /// 卡片進場彈簧角頻率（約 350ms 收斂）。
 const ENTRANCE_OMEGA: f32 = 15.0;
 /// 拖移拿起／放下彈簧角頻率。

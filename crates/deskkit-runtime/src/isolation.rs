@@ -44,14 +44,17 @@ pub fn default_widget_data_root() -> PathBuf {
 ///
 /// # Errors
 /// ID 不符合 [`deskkit_common::widget_id::check_widget_id`] 時回傳錯誤訊息。
+///
+/// 也接受實例鍵（`套件 ID#n`，`FP-30`）：套件 ID 部分同樣驗證，後綴只能是 2..=9 的數字。
 pub fn sanitize_widget_dir_name(widget_id: &str) -> Result<String, String> {
-    deskkit_common::widget_id::check_widget_id(widget_id)
-        .map(|()| widget_id.to_string())
-        .map_err(|reason| {
-            format!(
-                "unsafe widget id for storage isolation: '{widget_id}' ({})",
-                reason.describe()
-            )
+    deskkit_common::InstanceKey::parse(widget_id)
+        .map(|key| key.storage_name())
+        .ok_or_else(|| {
+            let reason =
+                deskkit_common::widget_id::check_widget_id(deskkit_common::package_of(widget_id))
+                    .err()
+                    .map_or("invalid instance suffix", |r| r.describe());
+            format!("unsafe widget id for storage isolation: '{widget_id}' ({reason})")
         })
 }
 

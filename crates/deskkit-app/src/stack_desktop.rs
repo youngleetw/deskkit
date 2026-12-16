@@ -1,0 +1,1331 @@
+//! Smart Stack 的桌面行為（`FP-31`）：滾輪／點圓點換成員、拖移疊放、移出堆疊、自動輪替。
+//!
+//! - 換成員在**同一個視窗**內進行：卡片外框與陰影不動，只有內容沿捲動方向滑動（與 iOS／macOS 相同）。
+//! - 剛換走的成員暫存（最多 [`MAX_PARKED`] 個、[`PARK_TTL`] 後釋放）：來回切換不重新載入、不重新連網，
+//!   宿主動作的頻率限制與即時資料（天氣等）都跟著保留。暫存期間不喚醒、不訂閱遙測。
+//! - 純資料規則在 [`crate::smart_stack`]；這裡是視窗、沙盒與主迴圈的部分。
+
+#![forbid(unsafe_code)]
+
+use super::*;
+use crate::smart_stack;
+use deskkit_render::{StackIndicator, StackVisual};
+
+/// 滾輪累積到一格（`WHEEL_DELTA`）才換成員；觸控板一次只送很小的量，累積後同樣是一格一個。
+const STACK_WHEEL_STEP: i32 = 120;
+/// 換成員後忽略滾輪的時間；冷卻期間持續收到滾輪（觸控板慣性）就延長，滾輪停下來才再開放。
+const STACK_SWITCH_COOLDOWN: Duration = Duration::from_millis(280);
+/// 冷卻期間每收到一次滾輪延長的時間。
+const STACK_INERTIA_EXTEND: Duration = Duration::from_millis(160);
+/// 開啟「自動輪替」的堆疊多久換下一個。
+pub(super) const STACK_AUTO_ROTATE_INTERVAL: Duration =
+    Duration::from_secs(deskkit_common::ui_copy::STACK_AUTO_ROTATE_MINUTES * 60);
+/// 各堆疊自動輪替的錯開間隔（不會所有堆疊在同一秒一起換）。
+const STACK_ROTATE_STAGGER: Duration = Duration::from_secs(37);
+/// 游標停在堆疊上時自動輪替延後的時間。
+const STACK_ROTATE_HOVER_DELAY: Duration = Duration::from_secs(60);
+/// 換成員後頁碼圓點停留的時間（自動輪替與滾輪都讓使用者知道「換到第幾個」）。
+const STACK_REVEAL: Duration = Duration::from_millis(1200);
+/// 拖移時對準另一個小工具多久才進入「疊放」（避免想擠開別人時誤疊）。
+const STACK_DROP_DWELL: Duration = Duration::from_millis(380);
+/// 最多暫存幾個剛換走的成員。
+const MAX_PARKED: usize = 2;
+/// 暫存成員多久後釋放。
+const PARK_TTL: Duration = Duration::from_secs(90);
+/// 換成員後版面檔延後寫入的時間（連續捲動只寫一次）。
+pub(super) const STACK_SAVE_DELAY: Duration = Duration::from_secs(3);
+/// 超過這段時間沒有滾輪，累積量歸零（觸控板隔很久的兩次小量滑動不會湊成一次切換）。
+const STACK_WHEEL_IDLE_RESET: Duration = Duration::from_millis(400);
+
+/// 小工具在 Smart Stack 中的桌面互動狀態。
+/// 各個布林值是互相獨立的瞬時旗標（不是狀態機），保持平鋪較清楚。
+#[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
+pub(super) struct StackUi {
+    /// 頁碼：(顯示中成員的位置, 可用成員數)；不在堆疊中為 `None`
+    pub(super) indicator: Option<(usize, usize)>,
+    /// 新建立或堆疊改變，頁碼尚未重算（主迴圈看到就重算）
+    pub(super) stale: bool,
+    /// 游標停在卡片上
+    pub(super) hovered: bool,
+    /// 累積中的滾輪量
+    wheel_accum: i32,
+    /// 上一次收到滾輪的時間
+    last_wheel_at: Option<Instant>,
+    /// 下一次頁碼位置直接就位（自動輪替繞回第一個時）
+    snap_indicator: bool,
+    /// 目前交給視窗的頁碼點擊區（卡片外側；避免每幀重設）
+    dot_hit_rect: Option<(f32, f32, f32, f32)>,
+    /// 拖移中對準的小工具已在堆疊中（提示改為「放開以加入堆疊」）
+    drop_joins: bool,
+    /// 提示畫在卡片上方（下方到工作區底不夠放）
+    drop_hint_above: bool,
+    /// 這個時間之前的滾輪不換成員
+    cooldown_until: Option<Instant>,
+    /// 等待主迴圈處理的要求
+    pub(super) request: Option<StackRequest>,
+    /// 換成員轉場中正在收起的上一個成員的內容
+    pub(super) outgoing: Vec<FlatUiNode>,
+    /// 剛換走的成員（同一個堆疊；換回來時直接沿用）
+    parked: Vec<ParkedMember>,
+    /// 頁碼圓點顯示到這個時間（換成員後）
+    reveal_until: Option<Instant>,
+    /// 下一次自動輪替的時間（堆疊開啟自動輪替時）
+    next_rotate_at: Option<Instant>,
+    /// 拖移中：正對準的小工具與開始對準的時間
+    drop_target: Option<(String, Instant)>,
+}
+
+impl StackUi {
+    /// 剛建立的小工具：頁碼待主迴圈重算。
+    pub(super) fn for_new_widget() -> Self {
+        Self {
+            stale: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// 桌面上產生、交給主迴圈處理的 Smart Stack 要求。
+pub(super) enum StackRequest {
+    /// 滾輪：換到下一個（正）或上一個（負）成員；到兩端時回彈，不繞回
+    Step(i32),
+    /// 自動輪替：換到下一個，最後一個之後繞回第一個
+    Rotate,
+    /// 頁碼圓點：顯示可用成員中的第 n 個
+    ShowAvailable(usize),
+    /// 右鍵「顯示 ▸」：顯示指定的成員
+    Show(String),
+    /// 把這個小工具疊到另一個實例上（拖移放開、右鍵「與…疊成堆疊」）
+    Onto(String),
+}
+
+/// 剛換走、暫存中的成員。
+struct ParkedMember {
+    pkg: InstalledWidgetPackage,
+    instance_key: String,
+    sandbox: SandboxedComponentWidget,
+    config_values: BTreeMap<String, String>,
+    action_gate: HostActionThrottle<HostActionRequest>,
+    last_nodes: Vec<FlatUiNode>,
+    card_changed_settings: BTreeSet<String>,
+    parked_at: Instant,
+}
+
+/// 可以顯示在桌面上的實例鍵（已啟用、套件存在、沒有被安全模式暫停），不論是否在堆疊中被蓋住。
+/// 不複製套件資料（每次換成員都會用到）。
+pub(super) fn available_instance_keys(
+    registry: &PackageRegistry,
+    persisted: &PersistedLayout,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for entry in &persisted.enabled_widgets {
+        let Some(key) = deskkit_common::InstanceKey::parse(entry) else {
+            continue;
+        };
+        let Some(pkg) = registry.get(key.package()) else {
+            continue;
+        };
+        if pkg.source == PackageSource::UserInstalled && crash_recovery::safe_mode_blocks(pkg.id())
+        {
+            continue;
+        }
+        if !out.iter().any(|k| k == entry) {
+            out.push(entry.clone());
+        }
+    }
+    out
+}
+
+/// 所有暫存中成員的沙盒（KV 定期寫入、結束前寫入與「有沒有未寫入資料」都要算進去，
+/// 否則暫存期間的寫入只會在釋放時才落盤）。
+pub(super) fn parked_sandboxes_mut(
+    widgets: &mut [ActiveWidget],
+) -> impl Iterator<Item = &mut SandboxedComponentWidget> {
+    widgets
+        .iter_mut()
+        .flat_map(|w| w.stack.parked.iter_mut().map(|p| &mut p.sandbox))
+}
+
+/// 暫存成員是否還該留著：仍可用、仍與顯示它的卡片在**同一個**堆疊中，而且沒有被另一張卡片顯示
+/// （同一個實例鍵同時只能有一個活的沙盒，否則兩邊各自寫 KV 會互相覆蓋）。
+fn keep_parked(
+    stacks: &[deskkit_desktop::SmartStackGroup],
+    parked_key: &str,
+    host_key: &str,
+    available: &impl Fn(&str) -> bool,
+    mounted: &impl Fn(&str) -> bool,
+) -> bool {
+    let stack = smart_stack::stack_index_of(stacks, parked_key);
+    available(parked_key)
+        && stack.is_some()
+        && stack == smart_stack::stack_index_of(stacks, host_key)
+        && !mounted(parked_key)
+}
+
+/// 釋放已不該留著的暫存成員（見 [`keep_parked`]）；`drop_all` 時全部釋放（套件重新探索後，
+/// 暫存成員可能在跑舊版程式碼）。釋放時先寫入 KV。
+fn release_parked_where(
+    persisted: &PersistedLayout,
+    widgets: &mut [ActiveWidget],
+    is_available: &impl Fn(&str) -> bool,
+    drop_all: bool,
+) {
+    if widgets.iter().all(|w| w.stack.parked.is_empty()) {
+        return;
+    }
+    let mounted: Vec<String> = widgets.iter().map(|w| w.id().to_string()).collect();
+    let is_mounted = |k: &str| mounted.iter().any(|m| m == k);
+    for w in widgets.iter_mut() {
+        let host = w.instance_key.clone();
+        w.stack.parked.retain_mut(|p| {
+            let keep = !drop_all
+                && keep_parked(
+                    &persisted.smart_stacks,
+                    &p.instance_key,
+                    &host,
+                    is_available,
+                    &is_mounted,
+                );
+            if !keep {
+                p.sandbox.flush_storage();
+            }
+            keep
+        });
+    }
+}
+
+/// 管理中心套用、安裝或移除套件後、**重建小工具之前**同步呼叫：重建可能為同一個實例建立新沙盒
+/// 或清除它的資料，舊的暫存沙盒必須先釋放，同一個實例鍵同時只有一個活沙盒。
+pub(super) fn release_orphan_parked(
+    registry: &PackageRegistry,
+    persisted: &PersistedLayout,
+    widgets: &mut [ActiveWidget],
+    drop_all: bool,
+) {
+    let available = available_instance_keys(registry, persisted);
+    release_parked_where(
+        persisted,
+        widgets,
+        &|k: &str| available.iter().any(|a| a == k),
+        drop_all,
+    );
+}
+
+/// 卡片又被抓起來拖移：之前「滑到對方位置後疊放」的要求作廢。
+pub(super) fn cancel_pending_stack_drop(w: &mut ActiveWidget) {
+    if matches!(w.stack.request, Some(StackRequest::Onto(_))) {
+        w.stack.request = None;
+    }
+}
+
+/// 重新計算頁碼、自動輪替時間，並釋放已不可用（停用、解除安裝）的暫存成員。
+pub(super) fn refresh_stack_indicators(
+    registry: &PackageRegistry,
+    persisted: &PersistedLayout,
+    widgets: &mut [ActiveWidget],
+    notes: &WidgetNotes,
+) {
+    let available = if persisted.smart_stacks.is_empty() {
+        Vec::new()
+    } else {
+        available_instance_keys(registry, persisted)
+    };
+    let is_available = |k: &str| available.iter().any(|a| a == k);
+    release_parked_where(persisted, widgets, &is_available, false);
+    // 頁碼不畫這次工作階段已載入失敗的成員（點了也換不過去）
+    let is_available = |k: &str| is_available(k) && !failed_to_load(notes, k);
+    let now = Instant::now();
+    for w in widgets.iter_mut() {
+        w.stack.indicator =
+            smart_stack::indicator_for(&persisted.smart_stacks, w.id(), &is_available);
+        let rotating = smart_stack::stack_index_of(&persisted.smart_stacks, w.id())
+            .filter(|&i| persisted.smart_stacks[i].auto_rotate && w.stack.indicator.is_some());
+        w.stack.next_rotate_at = match (rotating, w.stack.next_rotate_at) {
+            (None, _) => None,
+            (Some(_), Some(at)) => Some(at),
+            (Some(i), None) => Some(now + STACK_AUTO_ROTATE_INTERVAL + stagger(i)),
+        };
+        w.stack.stale = false;
+    }
+}
+
+/// 第 `i` 個堆疊的自動輪替錯開時間。
+fn stagger(i: usize) -> Duration {
+    STACK_ROTATE_STAGGER * u32::try_from(i % 16).unwrap_or(0)
+}
+
+/// 在堆疊中、目前沒有顯示在桌面上的已啟用實例與它在堆疊中的位置 (第幾個, 共幾個)。
+pub(super) fn stacked_out_of_view<'a>(
+    persisted: &'a PersistedLayout,
+    widgets: &'a [ActiveWidget],
+) -> impl Iterator<Item = (&'a String, usize, usize)> {
+    persisted.smart_stacks.iter().flat_map(move |s| {
+        let n = s.widget_ids.len();
+        s.widget_ids.iter().enumerate().filter_map(move |(i, k)| {
+            (persisted.enabled_widgets.contains(k) && !widgets.iter().any(|w| w.id() == *k))
+                .then_some((k, i + 1, n))
+        })
+    })
+}
+
+/// 管理中心對堆疊中沒有顯示在最上面的實例的說明。
+pub(super) fn in_stack_note(position: usize, total: usize) -> String {
+    format!("堆疊中第 {position} 個（共 {total} 個）· 在桌面上捲動或點圓點即可切換")
+}
+
+/// 堆疊相關、主迴圈要準時醒來處理的最近時間（自動輪替、頁碼圓點收起、延後的版面寫入）。
+/// 暫停中（隱藏、鎖定、睡眠、全螢幕）不列入：那時不會處理，列入只會讓主迴圈空轉。
+pub(super) fn stack_wait_ms(
+    paused: bool,
+    widgets: &[ActiveWidget],
+    save_due: Option<Instant>,
+    now: Instant,
+) -> Option<u32> {
+    earliest_wait_ms(
+        paused,
+        widgets
+            .iter()
+            .flat_map(|w| [w.stack.next_rotate_at, w.stack.reveal_until])
+            .chain([save_due])
+            .flatten(),
+        now,
+    )
+}
+
+/// 最近的到期時間距現在幾毫秒（至少 1）；暫停中或沒有到期時間時 `None`。
+fn earliest_wait_ms(
+    paused: bool,
+    deadlines: impl Iterator<Item = Instant>,
+    now: Instant,
+) -> Option<u32> {
+    if paused {
+        return None;
+    }
+    deadlines.min().map(|due| {
+        u32::try_from(due.saturating_duration_since(now).as_millis())
+            .unwrap_or(u32::MAX)
+            .max(1)
+    })
+}
+
+/// 到期的自動輪替排入「換下一個」。暫停中（隱藏、鎖定、睡眠）、游標停在上面、正在拖移或被
+/// 全螢幕蓋住時延後（暫停中不呼叫小工具）；無論換不換，下一次的時間都往後推，因此不會反覆到期
+/// 而讓主迴圈空轉。
+pub(super) fn queue_auto_rotation(widgets: &mut [ActiveWidget], now: Instant, paused: bool) {
+    for w in widgets.iter_mut() {
+        let Some(due) = w.stack.next_rotate_at else {
+            continue;
+        };
+        if now < due {
+            continue;
+        }
+        if paused || w.stack.hovered || w.covered || w.window.is_dragging() || w.glide.is_some() {
+            w.stack.next_rotate_at = Some(now + STACK_ROTATE_HOVER_DELAY);
+        } else {
+            w.stack.request = Some(StackRequest::Rotate);
+            w.stack.next_rotate_at = Some(now + STACK_AUTO_ROTATE_INTERVAL);
+        }
+    }
+}
+
+/// 把滾輪量累積到堆疊上：滿一格就要求換成員（往下捲換下一個，與 macOS 堆疊相同）。
+/// 冷卻期間持續捲動（觸控板慣性）只延長冷卻，滾輪停下來後下一次捲動才再換。
+pub(super) fn accumulate_stack_wheel(w: &mut ActiveWidget, delta: i16) {
+    if delta == 0 || w.stack.indicator.is_none() {
+        return;
+    }
+    let now = Instant::now();
+    if w.stack
+        .last_wheel_at
+        .is_some_and(|at| now.duration_since(at) > STACK_WHEEL_IDLE_RESET)
+    {
+        w.stack.wheel_accum = 0;
+    }
+    w.stack.last_wheel_at = Some(now);
+    if let Some(until) = w.stack.cooldown_until {
+        if now < until {
+            w.stack.wheel_accum = 0;
+            w.stack.cooldown_until = Some(until.max(now + STACK_INERTIA_EXTEND));
+            return;
+        }
+    }
+    w.stack.wheel_accum += i32::from(delta);
+    if w.stack.wheel_accum.abs() >= STACK_WHEEL_STEP {
+        w.stack.request = Some(StackRequest::Step(-w.stack.wheel_accum.signum()));
+        w.stack.wheel_accum = 0;
+        w.stack.cooldown_until = Some(now + STACK_SWITCH_COOLDOWN);
+    }
+}
+
+/// 點在頁碼圓點上（卡片外側、圓點顯示中）時回傳要顯示的是第幾個可用成員；點在目前這一個上為 `None`。
+/// 圓點在卡片外側，因此不會搶走小工具自己的按鈕。
+pub(super) fn stack_dot_click(w: &ActiveWidget, x: f32, y: f32) -> Option<usize> {
+    let (current, total) = w.stack.indicator?;
+    let (position, alpha) = w.animator.stack_indicator();
+    if alpha < 0.5 {
+        return None;
+    }
+    let (w_dip, h_dip) = w.size.dip_dimensions();
+    deskkit_render::stack_dots::member_at(w_dip, h_dip, total, position, x, y)
+        .filter(|&m| m != current)
+}
+
+/// 頁碼顯示中時，卡片外側要接收滑鼠的範圍（襯底左右各多 3 DIP）。
+#[allow(clippy::many_single_char_names)]
+fn dot_hit_rect(w: &ActiveWidget, shown: bool) -> Option<(f32, f32, f32, f32)> {
+    let (current, total) = w.stack.indicator?;
+    if !shown {
+        return None;
+    }
+    let (w_dip, h_dip) = w.size.dip_dimensions();
+    #[allow(clippy::cast_precision_loss)]
+    let (l, t, r, b) = deskkit_render::stack_dots::platter(w_dip, h_dip, total, current as f32);
+    Some((l - 3.0, t, r + 3.0, b))
+}
+
+/// 每幀更新卡片的堆疊視覺：頁碼圓點顯示與位置、換成員後的停留、轉場結束後釋放舊內容、
+/// 釋放逾時的暫存成員。
+pub(super) fn update_stack_visual(w: &mut ActiveWidget, now: Instant) {
+    if w.stack.reveal_until.is_some_and(|until| now >= until) {
+        w.stack.reveal_until = None;
+    }
+    let showing = w.stack.hovered || w.stack.reveal_until.is_some();
+    let index = w.stack.indicator.map_or(0, |(i, _)| i);
+    let snap = std::mem::take(&mut w.stack.snap_indicator);
+    let _ = w
+        .animator
+        .set_stack_indicator(showing && w.stack.indicator.is_some(), index, snap);
+    // 圓點在卡片外側：只在顯示時讓那一小塊接收滑鼠，其餘時間外擴邊照常透傳給桌面
+    // 自動輪替後的短暫顯示（游標不在）不開點擊區：不會吞掉桌面上的點擊
+    // 與點擊判定同一個門檻（不透明度 ≥ 0.5）：淡入初期的點擊照常透傳給桌面
+    let mut open = w.stack.hovered && w.animator.stack_indicator().1 >= 0.5;
+    // 失效保護（「不影響桌面圖示」底線）：要開放卡片外的點擊區前，以游標實際位置複核懸停；
+    // 懸停狀態卡住（例如拖移後沒有收到 `WM_MOUSELEAVE`）時清掉，點擊區照常關閉
+    if open && w.stack.dot_hit_rect.is_none() && !w.window.cursor_over_window() {
+        w.stack.hovered = false;
+        open = false;
+    }
+    let hit = dot_hit_rect(w, open);
+    if hit != w.stack.dot_hit_rect {
+        w.stack.dot_hit_rect = hit;
+        w.window.set_extra_hit_rect_dip(hit);
+    }
+    if !w.stack.outgoing.is_empty() && !w.animator.content_transition().2 {
+        w.stack.outgoing = Vec::new();
+    }
+    if w.stack
+        .parked
+        .iter()
+        .any(|p| now.duration_since(p.parked_at) >= PARK_TTL)
+    {
+        w.stack
+            .parked
+            .retain(|p| now.duration_since(p.parked_at) < PARK_TTL);
+    }
+}
+
+/// 游標離開堆疊：延後自動輪替（剛看過的不會馬上被換走）。
+pub(super) fn on_stack_hover_end(w: &mut ActiveWidget) {
+    if w.stack.next_rotate_at.is_some() {
+        w.stack.next_rotate_at = Some(Instant::now() + STACK_ROTATE_HOVER_DELAY);
+    }
+}
+
+/// 這一幀要繪製的堆疊視覺，以及換成員轉場中要畫的節點（`None` = 照常畫最新的節點）。
+pub(super) fn stack_visual(w: &ActiveWidget) -> (StackVisual, bool) {
+    let (offset, alpha, outgoing) = w.animator.content_transition();
+    let indicator = w.stack.indicator.and_then(|(_, total)| {
+        let (position, a) = w.animator.stack_indicator();
+        (a > 0.004).then_some(StackIndicator {
+            position,
+            total,
+            alpha: a,
+        })
+    });
+    (
+        StackVisual {
+            indicator,
+            content_offset_dip: offset,
+            content_alpha: alpha,
+            drop_hint_alpha: w.animator.drop_hint_alpha(),
+            drop_hint_joins: w.stack.drop_joins,
+            drop_hint_above: w.stack.drop_hint_above,
+        },
+        outgoing && !w.stack.outgoing.is_empty(),
+    )
+}
+
+/// 天氣等背景結果送到暫存中的成員（換回來時直接是最新資料）。回傳是否有送達。
+pub(super) fn deliver_to_parked(widgets: &mut [ActiveWidget], update: &LiveUpdate) -> bool {
+    let mut delivered = false;
+    for p in widgets
+        .iter_mut()
+        .flat_map(|w| w.stack.parked.iter_mut())
+        .filter(|p| p.instance_key == update.widget_id)
+    {
+        p.config_values
+            .insert(update.key.clone(), update.value.clone());
+        let kv = serialize_config_kv(&p.config_values);
+        let _ = p.sandbox.on_config_changed(&kv);
+        delivered = true;
+    }
+    delivered
+}
+
+/// 拖移中的小工具正對準另一個同尺寸的小工具（中心落在對方中央一半的範圍內）時回傳對方的索引。
+/// 拖移的小工具本身已在堆疊中（整組一起搬）、對方正在滑移或對方的堆疊已滿時不疊。
+fn stack_drop_target(
+    widgets: &[ActiveWidget],
+    stacks: &[deskkit_desktop::SmartStackGroup],
+    dragged: usize,
+) -> Option<usize> {
+    let d = widgets.get(dragged)?;
+    if smart_stack::stack_index_of(stacks, d.id()).is_some() {
+        return None;
+    }
+    let r = d.window.screen_rect();
+    let (cx, cy) = (r.x + r.width / 2, r.y + r.height / 2);
+    widgets.iter().enumerate().position(|(i, w)| {
+        if i == dragged || w.size != d.size || w.glide.is_some() {
+            return false;
+        }
+        let t = w.window.screen_rect();
+        let centered = cx >= t.x + t.width / 4
+            && cx <= t.x + t.width * 3 / 4
+            && cy >= t.y + t.height / 4
+            && cy <= t.y + t.height * 3 / 4;
+        centered
+            && smart_stack::stack_index_of(stacks, w.id())
+                .is_none_or(|s| stacks[s].widget_ids.len() < smart_stack::MAX_STACK_MEMBERS)
+    })
+}
+
+/// 拖移中每幀：對準同一個小工具超過 [`STACK_DROP_DWELL`] 才進入「疊放」，並讓對方下沉變淡、
+/// 拖移的卡片出現「放開以疊成堆疊」提示。回傳進入疊放的對象索引。
+pub(super) fn update_stack_drop_dwell(
+    widgets: &mut [ActiveWidget],
+    stacks: &[deskkit_desktop::SmartStackGroup],
+    dragged: usize,
+    monitors: &[MonitorDescriptor],
+) -> Option<usize> {
+    let candidate = stack_drop_target(widgets, stacks, dragged);
+    // 卡片下方到工作區底不足 40 DIP（提示 8＋26 再留一點）時，提示改畫在卡片上方
+    let r = widgets[dragged].window.screen_rect();
+    let scale = widgets[dragged].window.dpi_scale();
+    widgets[dragged].stack.drop_hint_above = find_monitor_for_rect(monitors, r).is_some_and(|m| {
+        let room = m.work_area.y + m.work_area.height - (r.y + r.height);
+        #[allow(clippy::cast_precision_loss)]
+        let room_dip = room as f32 / scale.max(0.5);
+        room_dip < 40.0
+    });
+    let now = Instant::now();
+    // 對準同一個時不重新配置字串（拖移中每幀呼叫）
+    let same = match (&widgets[dragged].stack.drop_target, candidate) {
+        (Some((current, _)), Some(t)) => current == widgets[t].id(),
+        _ => false,
+    };
+    if !same {
+        widgets[dragged].stack.drop_target = candidate.map(|t| (widgets[t].id().to_string(), now));
+    }
+    let since = widgets[dragged]
+        .stack
+        .drop_target
+        .as_ref()
+        .map_or(now, |(_, since)| *since);
+    widgets[dragged].stack.drop_joins =
+        candidate.is_some_and(|t| smart_stack::stack_index_of(stacks, widgets[t].id()).is_some());
+    let armed = candidate.filter(|_| now.duration_since(since) >= STACK_DROP_DWELL);
+    for (i, w) in widgets.iter_mut().enumerate() {
+        if i != dragged {
+            let _ = w.animator.set_stack_target(Some(i) == armed);
+        }
+    }
+    let _ = widgets[dragged].animator.set_drop_hint(armed.is_some());
+    armed
+}
+
+/// 拖移放開：回傳已進入疊放的對象索引（並清掉提示）；沒有時讓所有卡片恢復原狀。
+pub(super) fn take_armed_drop_target(
+    widgets: &mut [ActiveWidget],
+    dragged: usize,
+) -> Option<usize> {
+    let armed = widgets[dragged]
+        .stack
+        .drop_target
+        .take()
+        .filter(|(_, since)| since.elapsed() >= STACK_DROP_DWELL)
+        .and_then(|(key, _)| widgets.iter().position(|w| w.id() == key))
+        .filter(|&t| t != dragged);
+    let _ = widgets[dragged].animator.set_drop_hint(false);
+    for (i, w) in widgets.iter_mut().enumerate() {
+        if i != dragged {
+            let _ = w.animator.set_stack_target(Some(i) == armed);
+        }
+    }
+    armed
+}
+
+/// 右鍵「與…疊成堆疊」的候選：桌面上同尺寸、離這一個最近的三個（這一個已在堆疊中時沒有）。
+pub(super) fn stack_menu_candidates(
+    widgets: &[ActiveWidget],
+    stacks: &[deskkit_desktop::SmartStackGroup],
+    idx: usize,
+) -> Vec<(String, String, bool)> {
+    let Some(me) = widgets.get(idx) else {
+        return Vec::new();
+    };
+    if smart_stack::stack_index_of(stacks, me.id()).is_some() {
+        return Vec::new();
+    }
+    let r = me.window.screen_rect();
+    let mut found: Vec<(i64, String, String, bool)> = widgets
+        .iter()
+        .enumerate()
+        .filter(|(i, w)| *i != idx && w.size == me.size && w.monitor_device == me.monitor_device)
+        .filter_map(|(_, w)| {
+            let stacked = smart_stack::stack_index_of(stacks, w.id());
+            if stacked.is_some_and(|s| stacks[s].widget_ids.len() >= smart_stack::MAX_STACK_MEMBERS)
+            {
+                return None;
+            }
+            let t = w.window.screen_rect();
+            let dx = i64::from(t.x - r.x);
+            let dy = i64::from(t.y - r.y);
+            // 只列附近的（兩張卡片寬以內）：不會選到螢幕另一頭的卡片然後整張滑過去
+            let reach = i64::from(r.width.max(r.height)) * 2;
+            if dx * dx + dy * dy > reach * reach {
+                return None;
+            }
+            Some((
+                dx * dx + dy * dy,
+                w.id().to_string(),
+                w.display_name(),
+                stacked.is_some(),
+            ))
+        })
+        .collect();
+    found.sort_by_key(|(d, ..)| *d);
+    found
+        .into_iter()
+        .take(3)
+        .map(|(_, key, name, stacked)| (key, name, stacked))
+        .collect()
+}
+
+/// 右鍵「與…疊成堆疊」：這一個滑到對方的位置，滑到之後主迴圈疊成一組。
+pub(super) fn stack_with(
+    gpu: &SharedGpuDevice,
+    widgets: &mut [ActiveWidget],
+    monitors: &[MonitorDescriptor],
+    key: &str,
+    target: &str,
+) {
+    let (Some(idx), Some(t)) = (
+        widgets.iter().position(|w| w.id() == key),
+        widgets.iter().position(|w| w.id() == target),
+    ) else {
+        return;
+    };
+    let rect = widgets[t].window.screen_rect();
+    let Some(mon) = monitors
+        .iter()
+        .find(|m| m.device_name == widgets[t].monitor_device)
+        .or_else(|| find_monitor_for_rect(monitors, rect))
+    else {
+        return;
+    };
+    let _ = widgets[t].animator.set_stack_target(true);
+    move_widget_to(gpu, &mut widgets[idx], mon, rect, (0.0, 0.0));
+    widgets[idx].stack.request = Some(StackRequest::Onto(target.to_string()));
+}
+
+/// 換成員的結果。
+enum SwitchOutcome {
+    /// 已換成
+    Switched,
+    /// 暫時不能換（已顯示在別處、尺寸不符、套件暫時找不到）：不算載入失敗
+    Skipped,
+    /// 沙盒載入失敗：記住，這次工作階段不再嘗試
+    LoadFailed,
+}
+
+/// 為一個成員建立新的沙盒與設定（未暫存時）。
+fn load_member(
+    ctx: SpawnContext<'_>,
+    registry: &PackageRegistry,
+    persisted: &PersistedLayout,
+    key: &str,
+    size: WidgetSize,
+) -> Result<ParkedMember, SwitchOutcome> {
+    let Some((pkg, member_size, _)) = resolve_enabled_instances(registry, persisted, true)
+        .into_iter()
+        .find(|(_, _, k)| k == key)
+    else {
+        return Err(SwitchOutcome::Skipped);
+    };
+    if member_size != size {
+        return Err(SwitchOutcome::Skipped);
+    }
+    let (mut sandbox, mut config_values) =
+        match load_package_sandbox(ctx.wasm_host, &pkg, key, ctx.configs_dir) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                tracing::warn!(id = key, error = %format!("{err:#}"), "堆疊成員載入失敗");
+                return Err(SwitchOutcome::LoadFailed);
+            }
+        };
+    inject_audio_devices(&pkg, &mut sandbox, &mut config_values);
+    Ok(ParkedMember {
+        pkg,
+        instance_key: key.to_string(),
+        sandbox,
+        config_values,
+        action_gate: HostActionThrottle::new(),
+        last_nodes: Vec::new(),
+        card_changed_settings: BTreeSet::new(),
+        parked_at: Instant::now(),
+    })
+}
+
+/// 把 `widgets[idx]` 就地換成堆疊中的 `next`：同一個視窗與表面，只換沙盒與設定；
+/// 舊成員暫存起來，內容沿方向滑出、新內容滑入。
+fn switch_stack_member(
+    ctx: SpawnContext<'_>,
+    state: &mut InstalledApplyState<'_>,
+    env_: &InstalledApplyEnv<'_>,
+    idx: usize,
+    next: &str,
+    direction: i32,
+) -> SwitchOutcome {
+    let Some(w) = state.widgets.get(idx) else {
+        return SwitchOutcome::Skipped;
+    };
+    // 同一個實例鍵只能有一個活的沙盒：已顯示在另一張卡片上時不換
+    if state.widgets.iter().any(|x| x.id() == next) {
+        return SwitchOutcome::Skipped;
+    }
+    let size = w.size;
+    let parked_pos = w.stack.parked.iter().position(|p| p.instance_key == next);
+    let incoming = match parked_pos {
+        Some(pos) => {
+            let mut member = state.widgets[idx].stack.parked.remove(pos);
+            // 暫存期間在管理中心改過的設定：換回來時套用（保留執行期注入的即時資料）
+            let fresh = merge_runtime_config(
+                load_widget_config_dpapi(ctx.configs_dir, &member.pkg.manifest, next),
+                &member.config_values,
+            );
+            if fresh != member.config_values {
+                let _ = member
+                    .sandbox
+                    .on_config_changed(&serialize_config_kv(&fresh));
+                member.config_values = fresh;
+            }
+            member
+        }
+        None => match load_member(ctx, state.registry, state.persisted, next, size) {
+            Ok(member) => member,
+            Err(outcome) => return outcome,
+        },
+    };
+    let w = &mut state.widgets[idx];
+    let old_key = std::mem::replace(&mut w.instance_key, incoming.instance_key);
+    w.stack.outgoing.clone_from(&w.last_nodes);
+    let outgoing = ParkedMember {
+        pkg: std::mem::replace(&mut w.pkg, incoming.pkg),
+        instance_key: old_key.clone(),
+        sandbox: std::mem::replace(&mut w.sandbox, incoming.sandbox),
+        config_values: std::mem::replace(&mut w.config_values, incoming.config_values),
+        action_gate: std::mem::replace(&mut w.action_gate, incoming.action_gate),
+        last_nodes: std::mem::replace(&mut w.last_nodes, incoming.last_nodes),
+        card_changed_settings: std::mem::replace(
+            &mut w.card_changed_settings,
+            incoming.card_changed_settings,
+        ),
+        parked_at: Instant::now(),
+    };
+    // 暫存前先把 KV 寫入：暫存期間沒有人會因為「最小寫入間隔到期」而替它寫
+    let mut outgoing = outgoing;
+    outgoing.sandbox.flush_storage();
+    w.stack.parked.insert(0, outgoing);
+    w.stack.parked.truncate(MAX_PARKED);
+    // 上一個成員的儀表彈簧與按鈕狀態不帶到新成員
+    w.animator.reset_content_state();
+    w.diff_cache = FrameDiffCache::default();
+    w.last_primitives.clear();
+    w.isolated_shown = false;
+    w.next_wakeup_due_ms = 0;
+    w.tone = state.persisted.effective_tone_for(next);
+    w.font_family = state.persisted.effective_font_for(next).map(str::to_string);
+    let now = Instant::now();
+    w.stack.cooldown_until = Some(
+        w.stack
+            .cooldown_until
+            .map_or(now + STACK_SWITCH_COOLDOWN, |c| {
+                c.max(now + STACK_SWITCH_COOLDOWN)
+            }),
+    );
+    w.stack.reveal_until = Some(now + STACK_REVEAL);
+    if w.stack.next_rotate_at.is_some() {
+        w.stack.next_rotate_at = Some(now + STACK_AUTO_ROTATE_INTERVAL);
+    }
+    w.animator.start_content_transition(direction);
+    activate_widget(
+        w,
+        env_.locked,
+        env_.hidden_all,
+        &state.worker.latest_snapshot(),
+        ctx.configs_dir,
+        env_.weather_tx,
+    );
+    let new_spec = (w.pkg.clone(), size, next.to_string());
+    // 原地替換：`active_specs` 的順序不變，管理中心下次存檔不會誤判為「清單改變」而整批重建
+    if let Some(spec) = state.active_specs.iter_mut().find(|s| s.2 == old_key) {
+        *spec = new_spec;
+    } else {
+        state.active_specs.push(new_spec);
+    }
+    SwitchOutcome::Switched
+}
+
+/// 這一個工作階段中載入失敗、暫時不再嘗試的成員（管理中心的說明已寫上「無法載入」）。
+fn failed_to_load(notes: &WidgetNotes, key: &str) -> bool {
+    notes.get(key).is_some_and(|n| n == NOTE_LOAD_FAILED)
+}
+
+/// 依序嘗試換成 `candidates` 中的成員，第一個載入成功的就是新的最上面一個。
+/// 載入失敗的寫上說明並跳過（之後不再嘗試），不會卡在壞掉的成員上。回傳換到的成員。
+fn switch_to_first_loadable(
+    ctx: SpawnContext<'_>,
+    state: &mut InstalledApplyState<'_>,
+    env_: &InstalledApplyEnv<'_>,
+    idx: usize,
+    from: &str,
+    candidates: &[String],
+) -> Option<String> {
+    for next in candidates {
+        if failed_to_load(state.widget_notes, next) {
+            continue;
+        }
+        let direction = smart_stack::direction_between(&state.persisted.smart_stacks, from, next);
+        match switch_stack_member(ctx, state, env_, idx, next, direction) {
+            SwitchOutcome::Switched => {
+                smart_stack::set_active(&mut state.persisted.smart_stacks, next);
+                return Some(next.clone());
+            }
+            SwitchOutcome::Skipped => {}
+            SwitchOutcome::LoadFailed => {
+                state
+                    .widget_notes
+                    .insert(next.clone(), NOTE_LOAD_FAILED.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 換成員的要求轉成依序嘗試的候選。回傳 (候選, 是否為「到底回彈」的方向)。
+fn switch_candidates(
+    request: &StackRequest,
+    stacks: &[deskkit_desktop::SmartStackGroup],
+    key: &str,
+    available: &impl Fn(&str) -> bool,
+) -> (Vec<String>, Option<i32>) {
+    match request {
+        StackRequest::Step(delta) => {
+            let c = smart_stack::next_members(stacks, key, *delta, available, false);
+            let bounce = c.is_empty().then_some(*delta);
+            (c, bounce)
+        }
+        StackRequest::Rotate => (
+            smart_stack::next_members(stacks, key, 1, available, true),
+            None,
+        ),
+        StackRequest::ShowAvailable(i) => (
+            smart_stack::available_member_at(stacks, key, *i, available)
+                .filter(|k| k != key)
+                .into_iter()
+                .collect(),
+            None,
+        ),
+        StackRequest::Show(target) => (
+            (target != key && available(target))
+                .then(|| target.clone())
+                .into_iter()
+                .collect(),
+            None,
+        ),
+        StackRequest::Onto(_) => (Vec::new(), None),
+    }
+}
+
+/// 處理桌面上的 Smart Stack 要求。回傳 (堆疊或桌面是否改變, 是否只需延後寫入版面檔)。
+pub(super) fn process_stack_requests(
+    ctx: SpawnContext<'_>,
+    state: &mut InstalledApplyState<'_>,
+    env_: &InstalledApplyEnv<'_>,
+) -> (bool, bool) {
+    let mut changed = false;
+    let mut save_now = false;
+    let mut save_later = false;
+    // 疊放等滑移到位、而且沒有又被抓起來拖移時才處理；換成員優先於疊放
+    let ready = |w: &ActiveWidget| match &w.stack.request {
+        Some(StackRequest::Onto(_)) => w.glide.is_none() && !w.window.is_dragging(),
+        Some(_) => true,
+        None => false,
+    };
+    let is_switch = |w: &ActiveWidget| {
+        w.stack.request.is_some() && !matches!(w.stack.request, Some(StackRequest::Onto(_)))
+    };
+    while let Some(idx) = state
+        .widgets
+        .iter()
+        .position(is_switch)
+        .or_else(|| state.widgets.iter().position(ready))
+    {
+        let Some(request) = state.widgets[idx].stack.request.take() else {
+            continue;
+        };
+        let key = state.widgets[idx].id().to_string();
+        if let StackRequest::Onto(target) = request {
+            stack_dropped_widget(ctx, state, env_, idx, &key, &target);
+            changed = true;
+            save_now = true;
+            continue;
+        }
+        let available = available_instance_keys(state.registry, state.persisted);
+        let notes = &*state.widget_notes;
+        // 這次工作階段已載入失敗的成員不算可用（點了也換不過去）
+        let is_available = |k: &str| available.iter().any(|a| a == k) && !failed_to_load(notes, k);
+        let (candidates, bounce) =
+            switch_candidates(&request, &state.persisted.smart_stacks, &key, &is_available);
+        if let Some(direction) = bounce {
+            // 到底了：內容輕推回彈、圓點亮一下，告訴使用者沒有下一個
+            let w = &mut state.widgets[idx];
+            w.animator.start_content_bounce(direction);
+            w.stack.reveal_until = Some(Instant::now() + STACK_REVEAL);
+            continue;
+        }
+        let rotating = matches!(request, StackRequest::Rotate);
+        if let Some(next) = switch_to_first_loadable(ctx, state, env_, idx, &key, &candidates) {
+            // 自動輪替從最後一個繞回第一個：頁碼直接就位，不讓膠囊反向掃過整排
+            if rotating
+                && smart_stack::direction_between(&state.persisted.smart_stacks, &key, &next) < 0
+            {
+                state.widgets[idx].stack.snap_indicator = true;
+            }
+            changed = true;
+            save_later = true;
+        }
+    }
+    if changed {
+        sync_telemetry_worker(state.worker, state.widgets);
+        *state.last_telemetry_ts = 0;
+        sync_all_widget_exclusions(state.widgets, env_.desktop_icons);
+    }
+    if save_now {
+        persist_widget_positions(
+            env_.layout_path,
+            state.persisted,
+            env_.monitor_fp,
+            state.widgets,
+            env_.monitors,
+        );
+    }
+    (changed, save_later && !save_now)
+}
+
+/// 拖移（或右鍵「與…疊成堆疊」）的卡片已滑到對方的位置：疊成一組。被蓋住的對方不卸載，
+/// 而是暫存在新的最上面一個裡（它是最可能被換回來的，換回來不必重新載入）。
+/// 對方已不在桌面上（例如剛被換走）時滑到旁邊的空位，不疊在別人上面。
+fn stack_dropped_widget(
+    ctx: SpawnContext<'_>,
+    state: &mut InstalledApplyState<'_>,
+    env_: &InstalledApplyEnv<'_>,
+    idx: usize,
+    key: &str,
+    target: &str,
+) {
+    // 對方仍在原地（沒有被拖走或正在滑移），而且這一張確實落在對方上面，才疊放
+    let target_idx = state
+        .widgets
+        .iter()
+        .position(|w| w.id() == target)
+        .filter(|&t| {
+            let tw = &state.widgets[t];
+            let r = state.widgets[idx].window.screen_rect();
+            let tr = tw.window.screen_rect();
+            let (cx, cy) = (r.x + r.width / 2, r.y + r.height / 2);
+            !tw.window.is_dragging()
+                && tw.glide.is_none()
+                && cx >= tr.x + tr.width / 4
+                && cx <= tr.x + tr.width * 3 / 4
+                && cy >= tr.y + tr.height / 4
+                && cy <= tr.y + tr.height * 3 / 4
+        });
+    let stacked = target_idx.is_some()
+        && smart_stack::stack_onto(&mut state.persisted.smart_stacks, key, target);
+    let (true, Some(t)) = (stacked, target_idx) else {
+        replace_on_free_spot(ctx.gpu, state.widgets, env_, idx);
+        if let Some(t) = state.widgets.iter().position(|w| w.id() == target) {
+            let _ = state.widgets[t].animator.set_stack_target(false);
+        }
+        return;
+    };
+    let covered = state.widgets.remove(t);
+    let me = if t < idx { idx - 1 } else { idx };
+    let ActiveWidget {
+        pkg,
+        instance_key,
+        mut sandbox,
+        config_values,
+        action_gate,
+        last_nodes,
+        card_changed_settings,
+        stack,
+        ..
+    } = covered;
+    sandbox.flush_storage();
+    let mut parked = vec![ParkedMember {
+        pkg,
+        instance_key,
+        sandbox,
+        config_values,
+        action_gate,
+        last_nodes,
+        card_changed_settings,
+        parked_at: Instant::now(),
+    }];
+    // 它原本暫存的成員（原本就是堆疊）也交給新的最上面一個
+    parked.extend(stack.parked);
+    let top = &mut state.widgets[me].stack;
+    top.parked.extend(parked);
+    top.parked.truncate(MAX_PARKED);
+    top.reveal_until = Some(Instant::now() + STACK_REVEAL);
+    state.active_specs.retain(|(_, _, k)| *k != target);
+}
+
+/// Smart Stack 的每輪維護（主迴圈與管理中心開啟時的 `DesktopTick` 共用）：
+/// 自動輪替、處理滾輪／圓點／疊放要求、延後寫入版面檔、重算頁碼。
+pub(super) fn run_stack_upkeep(
+    ctx: SpawnContext<'_>,
+    state: &mut InstalledApplyState<'_>,
+    env_: &InstalledApplyEnv<'_>,
+    save_due: &mut Option<Instant>,
+    paused: bool,
+) {
+    queue_auto_rotation(state.widgets, Instant::now(), paused);
+    if state.widgets.iter().any(|w| w.stack.request.is_some()) {
+        let (changed, save_later) = process_stack_requests(ctx, state, env_);
+        if changed {
+            for w in state.widgets.iter_mut() {
+                w.stack.stale = true;
+            }
+        }
+        // 換成員只改了顯示中的是哪一個：連續捲動時延後一次寫入
+        if save_later {
+            save_due.get_or_insert_with(|| Instant::now() + STACK_SAVE_DELAY);
+        }
+    }
+    if save_due.is_some_and(|due| Instant::now() >= due) {
+        *save_due = None;
+        save_status::check_layout(save_layout_atomic(env_.layout_path, state.persisted));
+    }
+    if state.widgets.iter().any(|w| w.stack.stale) {
+        refresh_stack_indicators(
+            state.registry,
+            state.persisted,
+            state.widgets,
+            state.widget_notes,
+        );
+    }
+}
+
+/// 把 `widgets[idx]` 移到它附近的空位（找不到時留在原地）。
+fn replace_on_free_spot(
+    gpu: &SharedGpuDevice,
+    widgets: &mut [ActiveWidget],
+    env_: &InstalledApplyEnv<'_>,
+    idx: usize,
+) {
+    let rect = widgets[idx].window.screen_rect();
+    let others = occupied_rects(widgets, Some(idx));
+    if let Some((mon, slot)) = find_free_placement(
+        env_.monitors,
+        PlacementAnchor::Near { device: "", rect },
+        widgets[idx].size,
+        &others,
+        env_.desktop_icons,
+    ) {
+        move_widget_to(gpu, &mut widgets[idx], mon, slot, (0.0, 0.0));
+    }
+}
+
+/// 在堆疊的位置載入一個成員（新的視窗；色調、字型、首幀喚醒與遙測一併套上），並加入 `active_specs`。
+fn mount_stack_member(
+    ctx: SpawnContext<'_>,
+    state: &mut InstalledApplyState<'_>,
+    env_: &InstalledApplyEnv<'_>,
+    key: &str,
+    size: WidgetSize,
+    rect: RectI32,
+    monitor_device: &str,
+) -> Option<ActiveWidget> {
+    let (pkg, member_size, _) = resolve_enabled_instances(state.registry, state.persisted, true)
+        .into_iter()
+        .find(|(_, _, k)| k == key)?;
+    if member_size != size {
+        return None;
+    }
+    let mon = env_
+        .monitors
+        .iter()
+        .find(|m| m.device_name == monitor_device)
+        .or_else(|| find_monitor_for_rect(env_.monitors, rect))
+        .or_else(|| env_.monitors.first())?;
+    let mut w = match mount_widget(
+        ctx,
+        &pkg,
+        key,
+        size,
+        mon,
+        rect,
+        WidgetAnimator::new_with_entrance(true),
+    ) {
+        Ok(w) => w,
+        Err(err) => {
+            tracing::warn!(id = key, error = %format!("{err:#}"), "堆疊成員載入失敗");
+            return None;
+        }
+    };
+    w.tone = state.persisted.effective_tone_for(key);
+    w.font_family = state.persisted.effective_font_for(key).map(str::to_string);
+    activate_widget(
+        &mut w,
+        env_.locked,
+        env_.hidden_all,
+        &state.worker.latest_snapshot(),
+        ctx.configs_dir,
+        env_.weather_tx,
+    );
+    state.active_specs.push((pkg, size, key.to_string()));
+    Some(w)
+}
+
+/// 右鍵「移出堆疊」的結果。
+pub(super) enum UnstackOutcome {
+    /// 已移出
+    Done,
+    /// 桌面上沒有空位，沒有移出
+    NoRoom,
+    /// 不在堆疊中
+    NotStacked,
+}
+
+/// 右鍵「移出堆疊」：這個小工具滑到旁邊的空位，堆疊中的下一個（可用的）出現在原來的位置；
+/// 接替者載入失敗時依序改用其他成員。
+pub(super) fn unstack_widget(
+    ctx: SpawnContext<'_>,
+    state: &mut InstalledApplyState<'_>,
+    env_: &InstalledApplyEnv<'_>,
+    key: &str,
+) -> UnstackOutcome {
+    let Some(idx) = state.widgets.iter().position(|w| w.id() == key) else {
+        return UnstackOutcome::NotStacked;
+    };
+    if smart_stack::stack_index_of(&state.persisted.smart_stacks, key).is_none() {
+        return UnstackOutcome::NotStacked;
+    }
+    let w = &state.widgets[idx];
+    let rect = w.glide.map_or_else(|| w.window.screen_rect(), |g| g.target);
+    let (size, device) = (w.size, w.monitor_device.clone());
+    // 原位置留給接替的成員
+    let mut occupied = occupied_rects(state.widgets, Some(idx));
+    occupied.push(rect);
+    let Some((mon, slot)) = find_free_placement(
+        env_.monitors,
+        PlacementAnchor::Near { device: "", rect },
+        size,
+        &occupied,
+        env_.desktop_icons,
+    ) else {
+        return UnstackOutcome::NoRoom;
+    };
+    let available = available_instance_keys(state.registry, state.persisted);
+    let is_available = |k: &str| available.iter().any(|a| a == k);
+    let candidates =
+        smart_stack::remove_member(&mut state.persisted.smart_stacks, key, &is_available);
+    move_widget_to(ctx.gpu, &mut state.widgets[idx], mon, slot, (0.0, 0.0));
+    let mut parked = std::mem::take(&mut state.widgets[idx].stack.parked);
+    state.widgets[idx].stack.indicator = None;
+    // 暫存成員先寫入 KV 並釋放：接替者重新載入時讀到的是最新資料，同一個實例鍵不會有兩個活沙盒
+    for p in &mut parked {
+        p.sandbox.flush_storage();
+    }
+    drop(parked);
+    let candidates: Vec<String> = candidates
+        .into_iter()
+        .filter(|k| is_available(k) && !failed_to_load(state.widget_notes, k))
+        .collect();
+    for successor in &candidates {
+        if let Some(next) = mount_stack_member(ctx, state, env_, successor, size, rect, &device) {
+            smart_stack::set_active(&mut state.persisted.smart_stacks, successor);
+            state.widgets.push(next);
+            break;
+        }
+        state
+            .widget_notes
+            .insert(successor.clone(), NOTE_LOAD_FAILED.to_string());
+    }
+    sync_telemetry_worker(state.worker, state.widgets);
+    *state.last_telemetry_ts = 0;
+    sync_all_widget_exclusions(state.widgets, env_.desktop_icons);
+    persist_widget_positions(
+        env_.layout_path,
+        state.persisted,
+        env_.monitor_fp,
+        state.widgets,
+        env_.monitors,
+    );
+    UnstackOutcome::Done
+}
+
+/// 右鍵「解散堆疊」：最上面的成員依序滑到附近的空位，最後一個留在原位。
+/// 桌面上沒有空位時停下（已移出的保留），回傳 [`UnstackOutcome::NoRoom`]。
+pub(super) fn dissolve_stack(
+    ctx: SpawnContext<'_>,
+    state: &mut InstalledApplyState<'_>,
+    env_: &InstalledApplyEnv<'_>,
+    key: &str,
+) -> UnstackOutcome {
+    let Some(stack) = smart_stack::stack_index_of(&state.persisted.smart_stacks, key) else {
+        return UnstackOutcome::NotStacked;
+    };
+    let stack_id = state.persisted.smart_stacks[stack].stack_id.clone();
+    // 先確認每個要移出的成員都有空位：不夠時整個不做，不會拆到一半
+    // 只為可用的成員找空位（安全模式暫停中的不會出現在桌面上）
+    let available = available_instance_keys(state.registry, state.persisted);
+    let members = state.persisted.smart_stacks[stack]
+        .widget_ids
+        .iter()
+        .filter(|k| available.contains(k))
+        .count();
+    let Some(top) = state.widgets.iter().position(|w| {
+        state.persisted.smart_stacks[stack]
+            .widget_ids
+            .iter()
+            .any(|k| k == w.id())
+    }) else {
+        return UnstackOutcome::NotStacked;
+    };
+    let w = &state.widgets[top];
+    let rect = w.glide.map_or_else(|| w.window.screen_rect(), |g| g.target);
+    let mut occupied = occupied_rects(state.widgets, None);
+    for _ in 1..members {
+        let Some((_, slot)) = find_free_placement(
+            env_.monitors,
+            PlacementAnchor::Near { device: "", rect },
+            w.size,
+            &occupied,
+            env_.desktop_icons,
+        ) else {
+            return UnstackOutcome::NoRoom;
+        };
+        occupied.push(slot);
+    }
+    // 每移出一個，接替者就出現在原位；堆疊剩一個時自動解散
+    for _ in 0..smart_stack::MAX_STACK_MEMBERS {
+        let Some(top) = state
+            .persisted
+            .smart_stacks
+            .iter()
+            .find(|s| s.stack_id == stack_id)
+            .and_then(|s| {
+                state
+                    .widgets
+                    .iter()
+                    .find(|w| s.widget_ids.iter().any(|k| k == w.id()))
+            })
+            .map(|w| w.id().to_string())
+        else {
+            break;
+        };
+        match unstack_widget(ctx, state, env_, &top) {
+            UnstackOutcome::Done => {}
+            other => return other,
+        }
+    }
+    // 剩下暫停中的成員也一併離開堆疊：之後恢復時各自單獨出現，不會以堆疊的形式回來
+    state
+        .persisted
+        .smart_stacks
+        .retain(|s| s.stack_id != stack_id);
+    save_status::check_layout(save_layout_atomic(env_.layout_path, state.persisted));
+    UnstackOutcome::Done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parked_members_never_shadow_a_mounted_or_unstacked_instance() {
+        use deskkit_desktop::SmartStackGroup;
+        let stacks = vec![SmartStackGroup {
+            stack_id: "stack-1".into(),
+            widget_ids: vec!["a.b.c".into(), "a.b.d".into()],
+            active_index: 0,
+            auto_rotate: false,
+        }];
+        let all = |_: &str| true;
+        let none = |_: &str| false;
+        assert!(keep_parked(&stacks, "a.b.d", "a.b.c", &all, &none));
+        // 已顯示在另一張卡片上：釋放（同一個實例鍵只能有一個活沙盒）
+        assert!(!keep_parked(&stacks, "a.b.d", "a.b.c", &all, &all));
+        // 堆疊解散後兩邊都不在堆疊中：釋放（以前 None == None 會被留下）
+        assert!(!keep_parked(&[], "a.b.d", "a.b.c", &all, &none));
+        // 停用或解除安裝：釋放
+        assert!(!keep_parked(&stacks, "a.b.d", "a.b.c", &none, &none));
+    }
+
+    #[test]
+    fn paused_hosts_never_spin_on_overdue_stack_deadlines() {
+        let now = Instant::now();
+        let overdue = now.checked_sub(Duration::from_secs(5)).unwrap_or(now);
+        // 全螢幕等暫停中：到期的自動輪替不列入等待，主迴圈不會以 1 ms 空轉
+        assert_eq!(earliest_wait_ms(true, [overdue].into_iter(), now), None);
+        assert_eq!(earliest_wait_ms(false, [overdue].into_iter(), now), Some(1));
+        assert_eq!(
+            earliest_wait_ms(
+                false,
+                [now + Duration::from_secs(2), now + Duration::from_secs(9)].into_iter(),
+                now
+            ),
+            Some(2000)
+        );
+        assert_eq!(earliest_wait_ms(false, std::iter::empty(), now), None);
+    }
+
+    #[test]
+    fn the_auto_rotate_label_matches_the_interval() {
+        let minutes = STACK_AUTO_ROTATE_INTERVAL.as_secs() / 60;
+        assert!(
+            deskkit_common::ui_copy::LABEL_AUTO_ROTATE_STACK
+                .contains(&format!("每 {minutes} 分鐘"))
+        );
+    }
+
+    #[test]
+    fn rotation_staggers_stacks() {
+        assert_eq!(stagger(0), Duration::ZERO);
+        assert_eq!(stagger(2), Duration::from_secs(74));
+    }
+
+    #[test]
+    fn in_stack_note_names_the_position() {
+        assert_eq!(
+            in_stack_note(2, 3),
+            "堆疊中第 2 個（共 3 個）· 在桌面上捲動或點圓點即可切換"
+        );
+    }
+}

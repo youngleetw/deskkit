@@ -9,7 +9,7 @@
 use deskkit_desktop::TrayCommand;
 use deskkit_telemetry::TelemetryWorker;
 
-use crate::{ActiveWidget, spawn_telemetry_worker_for_widgets, wake_all_widgets};
+use crate::{ActiveWidget, wake_all_widgets};
 
 /// 是否為兩個迴圈共用處理的系統狀態指令。
 #[must_use]
@@ -126,8 +126,8 @@ pub fn apply_lifecycle_command(cmd: TrayCommand, t: &mut LifecycleTargets<'_>) -
             t.worker.trigger_refresh();
         }
         LifecycleEffect::RebuildTelemetryAndResume => {
-            // SC-22：系統自睡眠/休眠喚醒後重建背景遙測執行緒與 PDH/網路控制代碼
-            *t.worker = spawn_telemetry_worker_for_widgets(t.widgets);
+            // SC-22：系統自睡眠/休眠喚醒後，在同一條遙測執行緒上就地重建 PDH/網路控制代碼
+            t.worker.rebuild_provider();
             t.worker.set_suspended(flags.telemetry_suspended());
             for w in t.widgets.iter_mut() {
                 w.sandbox.on_resume();

@@ -555,6 +555,8 @@ pub fn layout_gallery(items: &[GalleryItem], width: f32) -> GalleryLayout {
 pub struct ThumbKey {
     /// 套件 ID
     pub widget_id: String,
+    /// 實例鍵（`FP-30`）：同一小工具的不同實例各自保留縮圖，不互相取代或沿用對方的舊縮圖
+    pub instance: String,
     /// 尺寸
     pub size: WidgetSize,
     /// 外觀（主題、高對比系統色）的摘要
@@ -615,7 +617,7 @@ impl ThumbCache {
         }
         self.entries
             .iter()
-            .find(|(k, _)| k.widget_id == key.widget_id && k.size == key.size)
+            .find(|(k, _)| k.instance == key.instance && k.size == key.size)
             .map_or(ThumbLookup::Missing, |(k, s)| ThumbLookup::Stale(k, s))
     }
 
@@ -630,7 +632,7 @@ impl ThumbCache {
         let replaced: Vec<ThumbKey> = self
             .entries
             .keys()
-            .filter(|k| k.widget_id == key.widget_id && k.size == key.size && **k != key)
+            .filter(|k| k.instance == key.instance && k.size == key.size && **k != key)
             .cloned()
             .collect();
         for k in &replaced {
@@ -1029,6 +1031,7 @@ mod tests {
     fn key(id: &str, size: WidgetSize, config: u64) -> ThumbKey {
         ThumbKey {
             widget_id: id.to_string(),
+            instance: id.to_string(),
             size,
             look: 1,
             config,

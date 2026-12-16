@@ -277,6 +277,11 @@ fn hit_key(hit: &HitId) -> String {
         HitId::WidgetAction(w, a) => format!("w{w}:action:{a}"),
         HitId::WidgetUninstall(w) => format!("w{w}:uninstall"),
         HitId::WelcomeDismiss => "welcome".to_string(),
+        HitId::RecoveryDismiss => "recovery:dismiss".to_string(),
+        HitId::RecoveryOpenReports => "recovery:reports".to_string(),
+        HitId::RecoveryExitSafeMode => "recovery:safe-mode".to_string(),
+        HitId::RecoveryReviewWidgets => "recovery:review".to_string(),
+        HitId::RecoveryLoadOthers => "recovery:load-others".to_string(),
         HitId::RetryWidget(w) => format!("w{w}:retry"),
         HitId::ReinstallWidget(w) => format!("w{w}:reinstall"),
         HitId::OpenLogFolder => "logs".to_string(),
@@ -288,6 +293,7 @@ fn hit_key(hit: &HitId) -> String {
         HitId::ConsentInstall => "consent:install".to_string(),
         HitId::ConsentCancel => CONSENT_CANCEL_KEY.to_string(),
         HitId::GalleryAdd(w, s) => format!("g{w}:size:{s}"),
+        HitId::GalleryAddAnother(w, s) => format!("g{w}:another:{s}"),
         HitId::GallerySettings(w) => format!("g{w}:settings"),
         HitId::GalleryRemove(w) => format!("g{w}:remove"),
         HitId::GallerySearch => SEARCH_KEY.to_string(),
@@ -366,6 +372,22 @@ fn describe_gallery(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
                 )
             }
         }
+        HitId::GalleryAddAnother(w, s) => {
+            let entry = ui.widgets.get(*w)?;
+            let size = *entry.manifest.widget.sizes.get(*s)?;
+            Description {
+                container: Some(gallery_block(ui, *w)),
+                focus_group: Some(format!("g{w}:sizes")),
+                ..Description::button(
+                    format!(
+                        "再放一個{}到桌面，{}",
+                        entry.manifest.widget.name,
+                        gallery::size_name(size)
+                    ),
+                    String::new(),
+                )
+            }
+        }
         HitId::GallerySettings(w) => Description {
             container: Some(gallery_block(ui, *w)),
             ..Description::button(
@@ -373,8 +395,9 @@ fn describe_gallery(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
                 "開啟這個小工具的設定頁",
             )
         },
+        // 額外實例設定頁底部的「從桌面移除這一個」也用這個命中：只有在小工具庫才屬於區塊群組
         HitId::GalleryRemove(w) => Description {
-            container: Some(gallery_block(ui, *w)),
+            container: (ui.active_tab == MANAGER_TAB_GALLERY).then(|| gallery_block(ui, *w)),
             ..Description::button(format!("從桌面移除「{}」", widget_name(ui, *w)), "")
         },
         HitId::GallerySearch => Description::new(
@@ -566,7 +589,7 @@ fn describe_font_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description
 fn widget_name(ui: &ManagerUiState, w: usize) -> String {
     ui.widgets
         .get(w)
-        .map_or_else(|| "小工具".to_string(), |e| e.manifest.widget.name.clone())
+        .map_or_else(|| "小工具".to_string(), |e| e.display_name().into_owned())
 }
 
 /// 設定欄位目前的值（未設定時為預設值）。
@@ -644,8 +667,24 @@ fn describe_package_button(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
         HitId::WelcomeDismiss => {
             Description::button("開始使用", "完成首次引導並啟用連網小工具同步")
         }
+        HitId::RecoveryDismiss => Description::button("知道了", "關閉意外結束的說明"),
+        HitId::RecoveryOpenReports => {
+            Description::button("顯示報告", "開啟意外結束紀錄與傾印檔所在的資料夾")
+        }
+        HitId::RecoveryExitSafeMode => {
+            Description::button("結束安全模式", "載入所有暫停的小工具並結束安全模式")
+        }
+        HitId::RecoveryReviewWidgets => {
+            Description::button("逐一檢查…", "前往套件與診斷，逐一載入被暫停的小工具")
+        }
+        HitId::RecoveryLoadOthers => Description::button(
+            "載入其餘小工具",
+            "載入其他暫停的小工具；可能導致意外結束的那一個維持暫停",
+        ),
         HitId::RetryWidget(w) => {
-            Description::button(format!("重試載入「{}」", widget_name(ui, *w)), "")
+            let paused = ui.widgets.get(*w).is_some_and(|e| e.safe_mode_paused);
+            let verb = if paused { "載入" } else { "重試載入" };
+            Description::button(format!("{verb}「{}」", widget_name(ui, *w)), "")
         }
         HitId::ReinstallWidget(w) => {
             Description::button(format!("重新安裝「{}」…", widget_name(ui, *w)), "")
@@ -2036,6 +2075,7 @@ default = ""
             system_high_contrast: false,
             high_contrast_palette: None,
             show_welcome: false,
+            recovery_notice: None,
             initial_widget_id: None,
             pending_consent: None,
             locked: true,
@@ -2045,6 +2085,8 @@ default = ""
             health_summary: String::new(),
             wireless_summary: String::new(),
             widgets: vec![ManagerWidgetEntry {
+                instance_key: manifest.widget.id.clone(),
+                instance_index: 1,
                 manifest,
                 source: PackageSource::Bundled,
                 enabled: true,
@@ -2052,6 +2094,7 @@ default = ""
                 config_values: values,
                 status_note: None,
                 load_failed: false,
+                safe_mode_paused: false,
                 card_changed_settings: Vec::new(),
                 content_tag: String::new(),
                 tone_override: None,

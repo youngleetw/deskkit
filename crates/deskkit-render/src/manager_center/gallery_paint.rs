@@ -31,7 +31,7 @@ use super::{
     ButtonKind, CARD_PAD, GROUP_GAP, HitId, HitZone, MANAGER_TAB_GALLERY, ManagerColors,
     ManagerUiState, ManagerWidgetEntry, PageCtx, SYS_NAV_LABELS, draw_ui_paragraph, draw_ui_text,
     draw_widget_badge, measure_ui_text, no_widget_enabled, paint_empty_state_card,
-    paint_welcome_card, solid, stroke_inset_rounded,
+    paint_recovery_card, paint_welcome_card, solid, stroke_inset_rounded,
 };
 use crate::RenderError;
 use crate::focus::FocusRect;
@@ -114,6 +114,7 @@ pub fn thumb_key(ui: &ManagerUiState, widget: usize, size: WidgetSize) -> Option
     let fonts_sig = super::font_ui::imported_fonts_signature(&ui.imported_fonts);
     Some(ThumbKey {
         widget_id: entry.manifest.widget.id.clone(),
+        instance: entry.instance_key.clone(),
         size,
         look: gallery::look_signature_with_font(
             ui.theme,
@@ -284,14 +285,69 @@ unsafe fn draw_thumbnail(
     Ok(())
 }
 
+/// 縮圖上的徽章：已在桌面的勾選（只有其他實例用這個尺寸時淡化）、尚未加入時滑過的「加入」、
+/// 已在桌面時的「再放一個」（`FP-30`）。
+unsafe fn draw_cell_badges(
+    page: &PageCtx<'_>,
+    ui: &ManagerUiState,
+    entry: &ManagerWidgetEntry,
+    card: FocusRect,
+    size: WidgetSize,
+    hovered: bool,
+    show_another: bool,
+) -> Result<(), RenderError> {
+    let on_desktop = entry.enabled && entry.selected_size == size;
+    // 只有其他實例用這個尺寸時也打勾（淡化），與標題的「桌面上 N 個」一致
+    let copy_on_size = !on_desktop
+        && ui.widgets.iter().any(|e| {
+            e.enabled && e.selected_size == size && e.manifest.widget.id == entry.manifest.widget.id
+        });
+    // SAFETY: 呼叫端保證位於有效繪製階段。
+    unsafe {
+        if copy_on_size {
+            draw_on_desktop_mark(page, card, true)?;
+            if hovered {
+                draw_add_badge(page, card)?;
+            }
+        } else if on_desktop {
+            draw_on_desktop_mark(page, card, entry.safe_mode_paused)?;
+            if show_another {
+                draw_add_badge_at(page, another_badge_center(card), 0.88)?;
+            }
+        } else if hovered {
+            draw_add_badge(page, card)?;
+        }
+    }
+    Ok(())
+}
+
+/// 「再放一個」徽章的點擊範圍：以徽章圓心為中心 24×24 DIP（比徽章大，容易按中）。
+fn add_badge_hit_rect(card: FocusRect) -> D2D_RECT_F {
+    let c = another_badge_center(card);
+    D2D_RECT_F {
+        left: c.X - 12.0,
+        top: c.Y - 12.0,
+        right: c.X + 12.0,
+        bottom: c.Y + 12.0,
+    }
+}
+
 /// 已在桌面的尺寸：右上角的勾選徽章。
-unsafe fn draw_on_desktop_mark(page: &PageCtx<'_>, card: FocusRect) -> Result<(), RenderError> {
+///
+/// `dimmed`：安全模式暫停中（已選用此尺寸但目前不在桌面上）——勾選徽章以 40% 不透明度顯示。
+unsafe fn draw_on_desktop_mark(
+    page: &PageCtx<'_>,
+    card: FocusRect,
+    dimmed: bool,
+) -> Result<(), RenderError> {
     let ctx = page.ctx;
     let colors = page.colors;
+    let alpha = if dimmed { 0.4 } else { 1.0 };
+    let fade = |c: ColorRgba| ColorRgba::new(c.r, c.g, c.b, c.a * alpha);
     // 只畫勾選徽章（加上強調色的尺寸名稱）：外框留給鍵盤焦點環，兩者才不會混淆
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
-        let accent = solid(ctx, colors.accent)?;
+        let accent = solid(ctx, fade(colors.accent))?;
         // 內縮至卡片圓角內側，確保鍵盤外擴焦點環完整包覆縮圖而不切割勾選徽章
         let center = Vector2 {
             X: card.right - 9.0,
@@ -302,7 +358,7 @@ unsafe fn draw_on_desktop_mark(page: &PageCtx<'_>, card: FocusRect) -> Result<()
         ctx.FillEllipse(&raw const outer, &back);
         let inner = circle(center, 7.0);
         ctx.FillEllipse(&raw const inner, &accent);
-        let glyph = solid(ctx, colors.accent_text)?;
+        let glyph = solid(ctx, fade(colors.accent_text))?;
         ctx.DrawLine(
             Vector2 {
                 X: center.X - 3.2,
@@ -335,16 +391,40 @@ unsafe fn draw_on_desktop_mark(page: &PageCtx<'_>, card: FocusRect) -> Result<()
 
 /// 滑鼠停在未加入的縮圖上：左上角的「加入」徽章（與 macOS 編輯小工具相同的提示）。
 unsafe fn draw_add_badge(page: &PageCtx<'_>, card: FocusRect) -> Result<(), RenderError> {
+    // SAFETY: 呼叫端保證位於有效繪製階段。
+    unsafe {
+        draw_add_badge_at(
+            page,
+            Vector2 {
+                X: card.left + 1.0,
+                Y: card.top + 1.0,
+            },
+            1.0,
+        )
+    }
+}
+
+/// 已在桌面的縮圖上「再放一個」的「+」圓心：與右上角的勾選徽章左右對稱、同樣內縮在卡片圓角內，
+/// 鍵盤焦點環（外擴）不會切到它。
+fn another_badge_center(card: FocusRect) -> Vector2 {
+    Vector2 {
+        X: card.left + 9.0,
+        Y: card.top + 9.0,
+    }
+}
+
+/// `scale`：1.0 為跨在卡片角上的「加入」徽章；內縮的「再放一個」用 0.88（與勾選徽章同大）。
+unsafe fn draw_add_badge_at(
+    page: &PageCtx<'_>,
+    center: Vector2,
+    scale: f32,
+) -> Result<(), RenderError> {
     let ctx = page.ctx;
     let colors = page.colors;
-    let center = Vector2 {
-        X: card.left + 1.0,
-        Y: card.top + 1.0,
-    };
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
         let back = solid(ctx, colors.card_bg_opaque())?;
-        let outer = circle(center, 10.0);
+        let outer = circle(center, 10.0 * scale);
         ctx.FillEllipse(&raw const outer, &back);
         let fill = solid(
             ctx,
@@ -354,16 +434,16 @@ unsafe fn draw_add_badge(page: &PageCtx<'_>, card: FocusRect) -> Result<(), Rend
                 colors.toggle_on
             },
         )?;
-        let inner = circle(center, 8.0);
+        let inner = circle(center, 8.0 * scale);
         ctx.FillEllipse(&raw const inner, &fill);
         let glyph = solid(ctx, colors.accent_text)?;
         ctx.DrawLine(
             Vector2 {
-                X: center.X - 4.0,
+                X: center.X - 4.0 * scale,
                 Y: center.Y,
             },
             Vector2 {
-                X: center.X + 4.0,
+                X: center.X + 4.0 * scale,
                 Y: center.Y,
             },
             &glyph,
@@ -373,11 +453,11 @@ unsafe fn draw_add_badge(page: &PageCtx<'_>, card: FocusRect) -> Result<(), Rend
         ctx.DrawLine(
             Vector2 {
                 X: center.X,
-                Y: center.Y - 4.0,
+                Y: center.Y - 4.0 * scale,
             },
             Vector2 {
                 X: center.X,
-                Y: center.Y + 4.0,
+                Y: center.Y + 4.0 * scale,
             },
             &glyph,
             1.8,
@@ -595,7 +675,7 @@ pub unsafe fn draw_category_pill(
 fn gallery_category_pills(ui: &ManagerUiState) -> Vec<CategoryPillSpec> {
     let mut pills = Vec::new();
     pills.push(CategoryPillSpec {
-        label: format!("全部 {}", ui.widgets.len()),
+        label: format!("全部 {}", ui.gallery_order.len()),
         dot_hue: None,
         selected: ui.gallery_category.is_none(),
         is_action: false,
@@ -606,7 +686,7 @@ fn gallery_category_pills(ui: &ManagerUiState) -> Vec<CategoryPillSpec> {
         let count = ui
             .widgets
             .iter()
-            .filter(|w| w.category_id == desc.id)
+            .filter(|w| w.is_primary_instance() && w.category_id == desc.id)
             .count();
         // 內建空類別（如無第三方時的「未分類」）不佔空間；使用者自訂類別一律顯示方便檢視與管理
         if !desc.custom && count == 0 && ui.gallery_category.as_deref() != Some(desc.id.as_str()) {
@@ -839,7 +919,20 @@ unsafe fn paint_gallery_list(
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
         if !searching {
-            if ui.show_welcome {
+            // 暫時取出提示（不複製字串）：收合動畫結束時不放回
+            if let Some(notice) = ui.recovery_notice.take() {
+                let painted = paint_recovery_card(page, ui, &notice, y);
+                if !matches!(painted, Ok((_, false))) {
+                    ui.recovery_notice = Some(notice);
+                }
+                y = painted?.0;
+            }
+            // 已經在復原說明：不再疊一張歡迎說明（兩張資訊卡片會把內容推得太遠）
+            let recovered = matches!(
+                ui.recovery_notice,
+                Some(super::ManagerRecoveryNotice::Recovered { .. })
+            );
+            if ui.show_welcome && !recovered {
                 y = paint_welcome_card(page, ui, y)? + GROUP_GAP;
             }
             if no_widget_enabled(&ui.widgets) {
@@ -989,12 +1082,34 @@ unsafe fn paint_block_header(
             rect: settings,
         });
         let mut text_right = settings.left - 12.0;
-        if entry.enabled {
+        if entry.enabled && entry.safe_mode_paused {
+            // 安全模式暫停中（`FP-18`）：還不在桌面上，所以提供「載入」而非「從桌面移除」
+            let load = page.button_right(
+                settings.left - 8.0,
+                header_y,
+                24.0,
+                "載入",
+                ButtonKind::Normal,
+                ui.hovered == Some(HitId::RetryWidget(w)),
+            )?;
+            ui.hits.push(HitZone {
+                id: HitId::RetryWidget(w),
+                rect: load,
+            });
+            text_right = load.left - 12.0;
+        } else if entry.enabled {
+            // 桌面上還有其他實例時，這顆按鈕只移除第一個：直接寫在按鈕上（`FP-30`）
+            // 以側邊欄上的名稱指明是哪一個
+            let label = if super::on_desktop_count(ui, &manifest.widget.id) > 1 {
+                std::borrow::Cow::Owned(format!("移除「{}」", manifest.widget.name))
+            } else {
+                std::borrow::Cow::Borrowed(deskkit_common::ui_copy::LABEL_REMOVE_FROM_DESKTOP)
+            };
             let remove = page.button_right(
                 settings.left - 8.0,
                 header_y,
                 24.0,
-                deskkit_common::ui_copy::LABEL_REMOVE_FROM_DESKTOP,
+                &label,
                 ButtonKind::Normal,
                 ui.hovered == Some(HitId::GalleryRemove(w)),
             )?;
@@ -1059,10 +1174,19 @@ unsafe fn paint_block_header_text(
         if show_tag {
             draw_inline_category_badge(page, &cat_desc, tag_left, top + 12.0, tag_w)?;
         }
+        // 桌面上有幾個（`FP-30`）：放了不只一個，或第一個已移除但其他實例仍在時，寫在說明前面
+        let on_desktop = super::on_desktop_count(ui, &manifest.widget.id);
+        let description = if entry.enabled && entry.safe_mode_paused {
+            "已暫停 · 安全模式".to_string()
+        } else if on_desktop > 1 || (on_desktop == 1 && !entry.enabled) {
+            format!("桌面上 {on_desktop} 個 · {}", manifest.widget.description)
+        } else {
+            manifest.widget.description.clone()
+        };
         draw_ui_text(
             ctx,
             page.dwrite(),
-            &manifest.widget.description,
+            &description,
             12.0,
             400,
             D2D_RECT_F {
@@ -1271,21 +1395,29 @@ unsafe fn paint_block_cells(
                 visible,
             });
             let hit = HitId::GalleryAdd(w, cell.size_idx);
+            let another = HitId::GalleryAddAnother(w, cell.size_idx);
             let on_desktop = entry.enabled && entry.selected_size == cell.size;
             let hovered = ui.hovered.as_ref() == Some(&hit);
-            let focused_thumb = ui.focus.visible
-                && ui
-                    .focus
-                    .current
-                    .as_deref()
-                    .is_some_and(|k| k == format!("g:add:{w}:{}", cell.size_idx));
+            // 已在桌面的尺寸：滑鼠移上去時左上角出現「+」（與尚未加入時同一個位置與樣式），按它再放一個
+            let can_add_another = on_desktop
+                && !entry.safe_mode_paused
+                && super::instance_count(ui, &entry.manifest.widget.id)
+                    < usize::from(deskkit_common::MAX_INSTANCES_PER_WIDGET);
+            // 鍵盤焦點的鍵與 `a11y::hit_key` 相同（縮圖 `g{w}:size:{s}`、「+」`g{w}:another:{s}`）
+            let focus_key = ui.focus.current.as_deref().filter(|_| ui.focus.visible);
+            let focused_thumb =
+                focus_key.is_some_and(|k| k == format!("g{w}:size:{}", cell.size_idx));
+            let focused_another =
+                focus_key.is_some_and(|k| k == format!("g{w}:another:{}", cell.size_idx));
+            // 鍵盤焦點在縮圖或「+」上時也顯示「+」並登記，Tab 可以走到它
+            let show_another = can_add_another
+                && (hovered
+                    || ui.hovered.as_ref() == Some(&another)
+                    || focused_thumb
+                    || focused_another);
             if visible {
                 draw_thumbnail(page, ui, &key, card)?;
-                if on_desktop {
-                    draw_on_desktop_mark(page, card)?;
-                } else if hovered {
-                    draw_add_badge(page, card)?;
-                }
+                draw_cell_badges(page, ui, entry, card, cell.size, hovered, show_another)?;
                 let compact_size =
                     matches!(cell.size, WidgetSize::Small2x2 | WidgetSize::Medium4x2);
                 let scroll_settled =
@@ -1297,7 +1429,9 @@ unsafe fn paint_block_cells(
                 {
                     ui.gallery_hover_card = Some((w, cell.size, card));
                 }
-                let (label_color, weight) = if on_desktop {
+                let (label_color, weight) = if on_desktop && entry.safe_mode_paused {
+                    (colors.text_secondary, 600)
+                } else if on_desktop {
                     if colors.high_contrast {
                         (colors.accent, 700)
                     } else {
@@ -1321,6 +1455,13 @@ unsafe fn paint_block_cells(
                 id: hit,
                 rect: rect(card),
             });
+            // 後登記者優先於整張縮圖
+            if show_another {
+                ui.hits.push(HitZone {
+                    id: another,
+                    rect: add_badge_hit_rect(card),
+                });
+            }
         }
     }
     Ok(())
@@ -1488,8 +1629,18 @@ pub unsafe fn paint_gallery_hover_preview(
         gallery::size_name(size)
     );
     // 三態精準提示文案（對應 P1-1，與 handle_gallery_click 實際行為完全一致）
-    let hint = if on_desktop {
-        "目前已顯示於桌面"
+    let at_limit = super::instance_count(ui, &entry.manifest.widget.id)
+        >= usize::from(deskkit_common::MAX_INSTANCES_PER_WIDGET);
+    let limit_hint = format!(
+        "已在桌面 · 已達上限（{} 個）",
+        deskkit_common::MAX_INSTANCES_PER_WIDGET
+    );
+    let hint = if on_desktop && entry.safe_mode_paused {
+        "已在桌面"
+    } else if on_desktop && at_limit {
+        limit_hint.as_str()
+    } else if on_desktop {
+        "已在桌面 · 按縮圖左上角的 + 再放一個"
     } else if entry.enabled {
         "按一下切換為此尺寸"
     } else {

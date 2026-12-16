@@ -109,6 +109,8 @@ struct WindowState {
     outset_px: i32,
     pending_resize: Option<PendingResize>,
     last_click_dip: Option<(f32, f32)>,
+    /// 卡片本體以外也要接收滑鼠的區域（卡片座標 DIP：左, 上, 右, 下），例如卡片外側的堆疊頁碼
+    extra_hit_dip: Option<(f32, f32, f32, f32)>,
     /// 在卡片本體按下右鍵後放開的螢幕座標（實體像素），等待宿主顯示右鍵選單
     context_menu_at: Option<(i32, i32)>,
     /// UI Automation 共用快照（卡片名稱與按鈕）
@@ -207,6 +209,7 @@ impl WidgetWindow {
                 outset_px: 0,
                 pending_resize: None,
                 last_click_dip: None,
+                extra_hit_dip: None,
                 context_menu_at: None,
                 a11y: uia::new_shared(HWND(std::ptr::null_mut())),
                 uia_root: None,
@@ -441,6 +444,17 @@ impl WidgetWindow {
         }
     }
 
+    /// 設定卡片本體以外也接收滑鼠的區域（卡片座標 DIP：左, 上, 右, 下；`None` 取消）。
+    /// 只在需要時（例如堆疊頁碼顯示中）設定，其餘時間外擴邊一律透傳給桌面。
+    pub fn set_extra_hit_rect_dip(&mut self, rect: Option<(f32, f32, f32, f32)>) {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間保證有效且獨佔可變存取。
+        unsafe {
+            if !self.state_ptr.is_null() {
+                (*self.state_ptr).extra_hit_dip = rect;
+            }
+        }
+    }
+
     /// 切換是否處於拖移狀態（拖移時暫時放寬 `HWND_BOTTOM` 鎖定以利流暢移動）。
     pub fn set_dragging(&mut self, dragging: bool) {
         // SAFETY: `self.state_ptr` 在 `self` 存活期間保證有效且獨佔可變存取。
@@ -505,6 +519,23 @@ impl WidgetWindow {
             } else {
                 std::mem::take(&mut (*self.state_ptr).drag_started)
             }
+        }
+    }
+
+    /// 游標此刻是否在這個視窗的矩形內（含投影外擴邊）。用來複核懸停狀態：
+    /// 卡片外的額外點擊區不能只靠 `WM_MOUSELEAVE`（拖移後可能沒有重新登記）。
+    #[must_use]
+    pub fn cursor_over_window(&self) -> bool {
+        let mut pt = POINT::default();
+        let mut r = RECT::default();
+        // SAFETY: `self.hwnd` 於 `Self` 存活期間有效；兩個輸出參數都是本函式的區域變數。
+        unsafe {
+            GetCursorPos(&raw mut pt).is_ok()
+                && GetWindowRect(self.hwnd, &raw mut r).is_ok()
+                && pt.x >= r.left
+                && pt.x < r.right
+                && pt.y >= r.top
+                && pt.y < r.bottom
         }
     }
 
@@ -805,7 +836,17 @@ unsafe extern "system" fn widget_wnd_proc(
                             radius_px,
                         );
                         if !inside {
-                            return LRESULT(HTTRANSPARENT as isize);
+                            #[allow(clippy::cast_precision_loss)]
+                            let extra = !state_ptr.is_null()
+                                && (*state_ptr).extra_hit_dip.is_some_and(|(l, t, r, b)| {
+                                    let scale = (dpi as f32 / 96.0).max(0.5);
+                                    let x = (pt.x - o) as f32 / scale;
+                                    let y = (pt.y - o) as f32 / scale;
+                                    x >= l && x <= r && y >= t && y <= b
+                                });
+                            if !extra {
+                                return LRESULT(HTTRANSPARENT as isize);
+                            }
                         }
                         return LRESULT(isize::try_from(HTCLIENT).unwrap_or(1));
                     }

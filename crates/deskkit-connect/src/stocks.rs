@@ -624,10 +624,10 @@ pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<Liv
         return true;
     }
     let targets = parse_symbols(raw);
-    if !admit(ctx.widget_id, &targets) {
+    if !admit(ctx.instance_key, &targets) {
         return true;
     }
-    let widget_id = ctx.widget_id.to_string();
+    let widget_id = ctx.instance_key.to_string();
     let tx = tx.clone();
     spawn_job("stocks", move || {
         let rows = collect_quotes(&targets);
@@ -816,6 +816,7 @@ mod tests {
         let granted = vec![deskkit_common::host_actions::PERM_STOCKS_SYNC.to_string()];
         let ctx = ActionContext {
             widget_id: "test.widget.throttle",
+            instance_key: "test.widget.throttle",
             config: &config,
             connection_config: &config,
             data_dir: std::path::Path::new("."),
@@ -832,6 +833,7 @@ mod tests {
         let config = BTreeMap::new();
         let ctx = ActionContext {
             widget_id: "test.widget.no-permission",
+            instance_key: "test.widget.no-permission",
             config: &config,
             connection_config: &config,
             data_dir: std::path::Path::new("."),

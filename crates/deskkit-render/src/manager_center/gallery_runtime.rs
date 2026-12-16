@@ -178,6 +178,9 @@ fn starts_search(ch: usize) -> bool {
     code > 0x20 && code != 0x7F && char::from_u32(code).is_some_and(|c| !c.is_control())
 }
 
+/// 「+」連按的忽略間隔（Windows 預設雙擊間隔 500 ms）：連按兩下不會一次放兩個。
+const INSTANCE_ADD_DEBOUNCE: Duration = Duration::from_millis(500);
+
 impl WindowRuntime<'_, '_> {
     /// 小工具庫的按鈕：以某尺寸加入（或切換尺寸）、設定、從桌面移除、搜尋欄。回傳是否需要通知宿主（即時生效）。
     pub(super) fn handle_gallery_click(&mut self, hwnd: HWND, hit: &HitId) -> bool {
@@ -192,7 +195,16 @@ impl WindowRuntime<'_, '_> {
                 let name = entry.manifest.widget.name.clone();
                 let size_name = gallery::size_name(size);
                 if entry.enabled && entry.selected_size == size {
-                    self.ui.status_banner = Some(format!("「{name}」已在桌面（{size_name}）"));
+                    // 已在桌面的尺寸：按縮圖本身不做事（連按兩下也不會多放一個），再放一個要按左上角的「+」
+                    let paused = entry.safe_mode_paused;
+                    let package = entry.manifest.widget.id.clone();
+                    let full = super::instance_count(&self.ui, &package)
+                        >= usize::from(deskkit_common::MAX_INSTANCES_PER_WIDGET);
+                    self.ui.status_banner = Some(if full || paused {
+                        format!("「{name}」已在桌面（{size_name}）")
+                    } else {
+                        format!("「{name}」已在桌面（{size_name}）· 按左上角的 + 可再放一個")
+                    });
                     return false;
                 }
                 let was_enabled = entry.enabled;
@@ -209,13 +221,21 @@ impl WindowRuntime<'_, '_> {
                 });
                 false
             }
+            HitId::GalleryAddAnother(w, s) => {
+                self.add_another_instance(w, s);
+                false
+            }
             HitId::GalleryRemove(w) => {
                 let Some(entry) = self.ui.widgets.get_mut(w) else {
                     return false;
                 };
                 entry.enabled = false;
-                let name = entry.manifest.widget.name.clone();
+                let name = entry.display_name();
+                let copy = !entry.is_primary_instance();
                 self.ui.status_banner = Some(format!("已從桌面移除「{name}」"));
+                if copy {
+                    self.arm_instance_undo(w);
+                }
                 self.ui.animating = true;
                 true
             }
@@ -475,6 +495,60 @@ impl WindowRuntime<'_, '_> {
                 let _ = (self.on_event)(ManagerHostEvent::ThumbnailsSettled(stats));
             }
         }
+    }
+
+    /// 「+」：在桌面上再放一個同樣的小工具（`FP-30`）。連按兩下（系統雙擊間隔內）只算一次。
+    fn add_another_instance(&mut self, w: usize, s: usize) {
+        let now = Instant::now();
+        if self
+            .ui
+            .last_instance_add
+            .is_some_and(|t| now.duration_since(t) < INSTANCE_ADD_DEBOUNCE)
+        {
+            return;
+        }
+        let Some(entry) = self.ui.widgets.get(w) else {
+            return;
+        };
+        let Some(&size) = entry.manifest.widget.sizes.get(s) else {
+            return;
+        };
+        let name = entry.manifest.widget.name.clone();
+        let package = entry.manifest.widget.id.clone();
+        if super::instance_count(&self.ui, &package)
+            >= usize::from(deskkit_common::MAX_INSTANCES_PER_WIDGET)
+        {
+            self.ui.status_banner = Some(format!(
+                "「{name}」已達上限（{} 個）",
+                deskkit_common::MAX_INSTANCES_PER_WIDGET
+            ));
+            return;
+        }
+        self.ui.last_instance_add = Some(now);
+        let before: Vec<String> = self
+            .ui
+            .widgets
+            .iter()
+            .map(|e| e.instance_key.clone())
+            .collect();
+        self.clear_all_undos();
+        self.ui.add_instances.push((package, size));
+        self.ui.animating = true;
+        self.emit_live_change();
+        // 清單重新整理後多出來的那一個就是新實例：回報放置結果
+        let size_name = gallery::size_name(size);
+        let added = self
+            .ui
+            .widgets
+            .iter()
+            .find(|e| !before.contains(&e.instance_key));
+        self.ui.status_banner = Some(match added {
+            Some(e) => match &e.status_note {
+                Some(note) => format!("「{}」：{note}", e.display_name()),
+                None => format!("已加入「{}」（{size_name}）", e.display_name()),
+            },
+            None => format!("無法再放一個「{name}」"),
+        });
     }
 
     /// 請宿主產生一張縮圖。

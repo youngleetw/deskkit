@@ -537,6 +537,9 @@ pub(crate) fn is_connected(widget_id: &str, provider: Provider, data_dir: &Path)
         .is_some()
 }
 
+/// 權杖換發的序列化鎖（見 [`access_token`]）。換發很少發生，全部共用一把鎖即可。
+static TOKEN_REFRESH: Mutex<()> = Mutex::new(());
+
 /// 取得指定小工具可用的 access token（必要時以它自己的 refresh token 換新；輪替後重新保存）。
 pub(crate) fn access_token(
     widget_id: &str,
@@ -544,6 +547,15 @@ pub(crate) fn access_token(
     client: &ClientConfig,
     data_dir: &Path,
 ) -> Result<String, AuthError> {
+    if let Some(token) = cached_token(widget_id, provider, client) {
+        return Ok(token);
+    }
+    // 同一小工具的多個實例（`FP-30`）共用帳號權杖：換發依序進行。Microsoft 每次換發都會給新的
+    // refresh token，同時拿舊的去換會讓後到的一方失敗（整個帳號變成「已中斷連結」）。
+    // 拿到鎖後再查一次快取：前一個實例剛換好的 access token 直接沿用
+    let _refreshing = TOKEN_REFRESH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(token) = cached_token(widget_id, provider, client) {
         return Ok(token);
     }

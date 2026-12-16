@@ -7,6 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use deskkit_common::ThemeMode;
@@ -24,20 +25,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, EndMenu, FindWindowW, GWLP_USERDATA, GetCursorPos,
-    GetWindowLongPtrW, GetWindowThreadProcessId, HICON, ICONINFO, IDI_APPLICATION, LoadIconW,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PBT_APMPOWERSTATUSCHANGE,
+    GetWindowLongPtrW, GetWindowThreadProcessId, HICON, ICONINFO, IDI_APPLICATION, IsIconic,
+    LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PBT_APMPOWERSTATUSCHANGE,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, RegisterClassExW,
-    RegisterWindowMessageW, SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST, SetForegroundWindow,
-    SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, WM_APP, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK,
-    WTS_SESSION_UNLOCK,
+    RegisterWindowMessageW, SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST, SW_RESTORE,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_DEVICECHANGE, WM_DISPLAYCHANGE,
+    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -108,6 +110,8 @@ pub enum TrayCommand {
     /// Windows 詢問是否可以登出／關機（`WM_QUERYENDSESSION`）：立即寫入所有資料，但繼續執行
     /// （使用者或其他程式可能取消登出）
     SessionEnding,
+    /// 登出或關機被取消（`WM_ENDSESSION` 且 `wParam` 為假）：繼續執行
+    SessionEndCanceled,
     /// 結束 DeskKit（系統匣「結束」、`deskkit-app --quit` 的正常結束訊息，或 `WM_ENDSESSION` 確定登出／關機）
     Quit,
 }
@@ -156,7 +160,7 @@ pub const fn exit_signal_response(signal: ExitSignal) -> (Option<TrayCommand>, i
     match signal {
         ExitSignal::SessionEnding => (Some(TrayCommand::SessionEnding), 1),
         ExitSignal::SessionEnded | ExitSignal::QuitRequested => (Some(TrayCommand::Quit), 0),
-        ExitSignal::SessionEndCanceled => (None, 0),
+        ExitSignal::SessionEndCanceled => (Some(TrayCommand::SessionEndCanceled), 0),
     }
 }
 
@@ -202,7 +206,15 @@ pub struct SystemTrayHost {
     wts_registered: bool,
     /// 上一次補註冊系統匣圖示的時間
     last_icon_attempt: Option<Instant>,
+    /// 圖示尚未註冊成功時暫存的通知（標題、內文、要求時間），圖示註冊後立即顯示（過時的捨棄）
+    pending_notification: Option<(String, String, Instant)>,
 }
+
+/// 暫存的通知最多保留多久：圖示很晚才註冊成功時，不再跳出已經過時的通知。
+const PENDING_NOTIFICATION_TTL: Duration = Duration::from_secs(120);
+
+/// 系統匣提示文字是否標示安全模式（`FP-18`；圖示重新註冊時沿用）。
+static SAFE_MODE_TIP: AtomicBool = AtomicBool::new(false);
 
 impl SystemTrayHost {
     /// 建立系統匣控制視窗、註冊系統匣圖示與 `Ctrl+Alt+H` 全域隱藏快捷鍵。
@@ -289,6 +301,7 @@ impl SystemTrayHost {
                 open_manager_hotkey_registered,
                 wts_registered,
                 last_icon_attempt: Some(Instant::now()),
+                pending_notification: None,
             })
         }
     }
@@ -389,7 +402,50 @@ impl SystemTrayHost {
             }
             let added = add_tray_icon(self.hwnd, self.custom_icon);
             (*self.state_ptr).icon_added.set(added);
+            if added {
+                if let Some((title, body, at)) = self.pending_notification.take() {
+                    if at.elapsed() <= PENDING_NOTIFICATION_TTL {
+                        let _ = self.show_notification(&title, &body);
+                    }
+                }
+            }
             added
+        }
+    }
+
+    /// 顯示一則系統通知（Windows 11 以通知橫幅呈現；遵守「專注輔助」與首次登入安靜時段）。
+    /// 使用者點擊通知會開啟管理中心。系統匣圖示尚未註冊時先暫存，註冊成功後再顯示。
+    pub fn show_notification(&mut self, title: &str, body: &str) -> bool {
+        if !self.is_tray_active() {
+            self.pending_notification = Some((title.to_string(), body.to_string(), Instant::now()));
+            return false;
+        }
+        // SAFETY: `self.hwnd` 是本物件建立的有效系統匣視窗；結構在呼叫期間有效。
+        unsafe {
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: u32::try_from(std::mem::size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
+                hWnd: self.hwnd,
+                uID: TRAY_UID,
+                uFlags: NIF_INFO,
+                dwInfoFlags: NIIF_INFO | NIIF_RESPECT_QUIET_TIME,
+                ..Default::default()
+            };
+            copy_truncated_utf16(&mut nid.szInfoTitle, title);
+            copy_truncated_utf16(&mut nid.szInfo, body);
+            Shell_NotifyIconW(NIM_MODIFY, &raw const nid).as_bool()
+        }
+    }
+
+    /// 在系統匣提示文字標示（或取消標示）安全模式。
+    pub fn set_safe_mode_indicator(&mut self, on: bool) {
+        if SAFE_MODE_TIP.swap(on, Ordering::AcqRel) == on || !self.is_tray_active() {
+            return;
+        }
+        // SAFETY: `self.hwnd` 是本物件建立的有效系統匣視窗；結構在呼叫期間有效。
+        unsafe {
+            let mut nid = build_tray_nid(self.hwnd, self.custom_icon);
+            nid.uFlags = NIF_TIP;
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &raw const nid);
         }
     }
 
@@ -490,6 +546,24 @@ unsafe fn create_deskkit_apple_hicon() -> Option<HICON> {
     }
 }
 
+/// 把字串複製到固定長度的 UTF-16 欄位：保留結尾 NUL，超出時在字元邊界截斷（不切開代理對）。
+fn copy_truncated_utf16(dst: &mut [u16], src: &str) {
+    let capacity = dst.len().saturating_sub(1);
+    let mut written = 0;
+    for ch in src.chars() {
+        let mut buf = [0u16; 2];
+        let units = ch.encode_utf16(&mut buf);
+        if written + units.len() > capacity {
+            break;
+        }
+        dst[written..written + units.len()].copy_from_slice(units);
+        written += units.len();
+    }
+    if let Some(end) = dst.get_mut(written) {
+        *end = 0;
+    }
+}
+
 unsafe fn build_tray_nid(hwnd: HWND, custom_icon: HICON) -> NOTIFYICONDATAW {
     let mut nid = NOTIFYICONDATAW {
         cbSize: u32::try_from(std::mem::size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
@@ -505,7 +579,11 @@ unsafe fn build_tray_nid(hwnd: HWND, custom_icon: HICON) -> NOTIFYICONDATAW {
         // SAFETY: 系統預設圖示作為最後備援。
         nid.hIcon = icon;
     }
-    let tip = "DeskKit（點擊開啟管理中心 / Ctrl+Alt+H 隱藏）";
+    let tip = if SAFE_MODE_TIP.load(Ordering::Acquire) {
+        "DeskKit — 安全模式（按一下以查看）"
+    } else {
+        "DeskKit（點擊開啟管理中心 / Ctrl+Alt+H 隱藏）"
+    };
     for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
         *dst = src;
     }
@@ -705,6 +783,10 @@ fn bring_own_manager_to_front() -> bool {
         if pid != GetCurrentProcessId() {
             return false;
         }
+        // 已最小化：先還原，否則前景切換後使用者什麼也看不到
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
         let _ = SetForegroundWindow(hwnd);
         true
     }
@@ -762,8 +844,11 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             if msg == WM_TRAY_ICON {
                 let evt = u32::try_from(lparam.0 & 0xFFFF).unwrap_or(0);
-                if evt == WM_LBUTTONUP || evt == WM_LBUTTONDBLCLK {
-                    state.queue.borrow_mut().push_back(TrayCommand::OpenManager);
+                if evt == WM_LBUTTONUP || evt == WM_LBUTTONDBLCLK || evt == NIN_BALLOONUSERCLICK {
+                    // 點擊圖示，或點擊 DeskKit 送出的通知（例如意外結束後的復原說明）
+                    if !bring_own_manager_to_front() {
+                        state.queue.borrow_mut().push_back(TrayCommand::OpenManager);
+                    }
                     return LRESULT(0);
                 }
                 if evt == WM_RBUTTONUP {
@@ -899,7 +984,7 @@ mod tests {
         );
         assert_eq!(
             exit_signal_response(ExitSignal::SessionEndCanceled),
-            (None, 0)
+            (Some(TrayCommand::SessionEndCanceled), 0)
         );
         // --quit 的註冊訊息
         assert_eq!(
@@ -921,5 +1006,23 @@ mod tests {
         assert!(exit_signal_cancels_menus(ExitSignal::SessionEnding));
         assert!(exit_signal_cancels_menus(ExitSignal::SessionEnded));
         assert!(!exit_signal_cancels_menus(ExitSignal::SessionEndCanceled));
+    }
+
+    #[test]
+    fn notification_text_is_truncated_on_char_boundaries_with_nul() {
+        let mut short = [0xFFFFu16; 8];
+        copy_truncated_utf16(&mut short, "DeskKit 已復原");
+        // 7 個 UTF-16 單位 + 結尾 NUL
+        assert_eq!(short[7], 0);
+        assert_eq!(String::from_utf16_lossy(&short[..7]), "DeskKit");
+
+        // 代理對（emoji）放不下時整個捨棄，不留下半個代理
+        let mut tiny = [0xFFFFu16; 3];
+        copy_truncated_utf16(&mut tiny, "a😀");
+        assert_eq!(tiny, [u16::from(b'a'), 0, 0xFFFF]);
+
+        let mut exact = [0xFFFFu16; 4];
+        copy_truncated_utf16(&mut exact, "abc");
+        assert_eq!(exact, [97, 98, 99, 0]);
     }
 }

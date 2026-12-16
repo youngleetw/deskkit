@@ -107,6 +107,8 @@ pub struct DropPreviewWindow {
     insert_after: Option<HWND>,
     /// 目前是否處於 Peek 置頂階層（需先升至 `HWND_TOPMOST` 才能緊插於置頂卡片正下方，對應 P1-4）
     peeking: bool,
+    /// 目前位圖是否為「疊放」樣式
+    stack_style: bool,
     x: Spring,
     y: Spring,
     alpha: Spring,
@@ -157,6 +159,7 @@ impl DropPreviewWindow {
                 wanted: false,
                 insert_after: None,
                 peeking: false,
+                stack_style: false,
                 x: Spring::at(0.0),
                 y: Spring::at(0.0),
                 alpha: Spring::at(0.0),
@@ -256,6 +259,7 @@ impl DropPreviewWindow {
 
     /// 指定落點預覽框的目標磁吸網格矩形與應緊隨其後的被拖移卡片：
     /// 首次出現時原地淡入並固定於被拖移卡片正下方，之後於網格間以彈簧平滑滑動。
+    /// `stack_style` 為 `true` 時改用強調色的「疊放」樣式（放開會疊成 Smart Stack）。
     #[allow(clippy::cast_precision_loss)]
     pub fn show_at(
         &mut self,
@@ -263,6 +267,7 @@ impl DropPreviewWindow {
         dpi_scale: f32,
         below_hwnd: Option<HWND>,
         peeking: bool,
+        stack_style: bool,
     ) {
         if let Some(target_hwnd) = below_hwnd {
             let changed = self.insert_after != Some(target_hwnd) || self.peeking != peeking;
@@ -277,8 +282,9 @@ impl DropPreviewWindow {
             .bitmap
             .as_ref()
             .is_none_or(|b| b.width != rect.width || b.height != rect.height);
-        if size_changed {
-            self.bitmap = render_preview_bitmap(rect.width, rect.height, dpi_scale);
+        if size_changed || self.stack_style != stack_style {
+            self.bitmap = render_preview_bitmap(rect.width, rect.height, dpi_scale, stack_style);
+            self.stack_style = stack_style;
         }
 
         let (tx, ty) = (rect.x as f32, rect.y as f32);
@@ -447,6 +453,21 @@ const SQUIRCLE_REACH: f32 = 1.28;
 /// 超橢圓指數（2 為正圓；越大越方）。
 const SQUIRCLE_EXPONENT: f32 = 2.6;
 
+/// 像素到落點外形邊緣的有號距離（內部為負）。一般與疊放兩種樣式共用，每個像素只算一次。
+fn squircle_dist(px: f32, py: f32, width: f32, height: f32, radius: f32) -> f32 {
+    // 形狀向內縮 1px，讓外緣髮絲線與反鋸齒留在視窗範圍內
+    let half_w = width * 0.5 - 1.0;
+    let half_h = height * 0.5 - 1.0;
+    // 連續曲率圓角（超橢圓近似）：轉角起點比正圓更早（1.28 倍半徑）、指數 2.6，
+    // 對角線內縮量與半徑 `radius` 的正圓一致，外形與卡片本體的 squircle 吻合
+    let r = (radius * SQUIRCLE_REACH).clamp(0.0, half_w.min(half_h).max(0.0));
+    let qx = (px - width * 0.5).abs() - (half_w - r);
+    let qy = (py - height * 0.5).abs() - (half_h - r);
+    let outside = (qx.max(0.0).powf(SQUIRCLE_EXPONENT) + qy.max(0.0).powf(SQUIRCLE_EXPONENT))
+        .powf(1.0 / SQUIRCLE_EXPONENT);
+    outside + qx.max(qy).min(0.0) - r
+}
+
 /// 以圓角矩形有號距離場計算單一像素的預乘 BGRA 值（純函式，供位圖繪製與單元測試共用）。
 ///
 /// 由外而內依序為：1px 暗色外緣髮絲線、1.5 DIP 亮色內緣描邊、半透明白色填充。
@@ -460,24 +481,8 @@ pub(crate) fn preview_pixel(
     radius: f32,
     stroke: f32,
 ) -> [u8; 4] {
-    // 形狀向內縮 1px，讓外緣髮絲線與反鋸齒留在視窗範圍內
-    let half_w = width * 0.5 - 1.0;
-    let half_h = height * 0.5 - 1.0;
-    // 連續曲率圓角（超橢圓近似）：轉角起點比正圓更早（1.28 倍半徑）、指數 2.6，
-    // 對角線內縮量與半徑 `radius` 的正圓一致，外形與卡片本體的 squircle 吻合
-    let r = (radius * SQUIRCLE_REACH).clamp(0.0, half_w.min(half_h).max(0.0));
-    let qx = (px - width * 0.5).abs() - (half_w - r);
-    let qy = (py - height * 0.5).abs() - (half_h - r);
-    let outside = (qx.max(0.0).powf(SQUIRCLE_EXPONENT) + qy.max(0.0).powf(SQUIRCLE_EXPONENT))
-        .powf(1.0 / SQUIRCLE_EXPONENT);
-    let dist = outside + qx.max(qy).min(0.0) - r;
-
-    let coverage = |edge: f32| (0.5 - edge).clamp(0.0, 1.0);
-    let inside = coverage(dist);
-    let band = |from: f32, to: f32| (coverage(dist - to) - coverage(dist - from)).max(0.0);
-    let outline = band(0.0, 1.0);
-    let stroke_cov = band(-stroke, 0.0);
-
+    let dist = squircle_dist(px, py, width, height, radius);
+    let (inside, outline, stroke_cov) = coverages(dist, stroke);
     let white = inside * FILL_ALPHA + stroke_cov * (STROKE_ALPHA - FILL_ALPHA);
     let black = outline * OUTLINE_ALPHA;
     let alpha = (white + black).clamp(0.0, 1.0);
@@ -490,15 +495,70 @@ pub(crate) fn preview_pixel(
     ]
 }
 
+/// 由有號距離計算 (內部, 外緣髮絲線, 內緣描邊) 的覆蓋率。
+fn coverages(dist: f32, stroke: f32) -> (f32, f32, f32) {
+    let coverage = |edge: f32| (0.5 - edge).clamp(0.0, 1.0);
+    let band = |from: f32, to: f32| (coverage(dist - to) - coverage(dist - from)).max(0.0);
+    (coverage(dist), band(0.0, 1.0), band(-stroke, 0.0))
+}
+
+/// 疊放落點（Smart Stack，`FP-31`）的強調色：系統藍。
+const STACK_ACCENT: (f32, f32, f32) = (10.0 / 255.0, 132.0 / 255.0, 1.0);
+/// 疊放落點的填色不透明度。
+const STACK_FILL_ALPHA: f32 = 0.14;
+/// 疊放落點的描邊不透明度。
+const STACK_STROKE_ALPHA: f32 = 0.95;
+
+/// 疊放落點樣式的單一像素（強調色填色與 2 DIP 強調色描邊，與一般落點一眼可分）。
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub(crate) fn stack_preview_pixel(
+    px: f32,
+    py: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+    stroke: f32,
+) -> [u8; 4] {
+    // 與一般落點共用外形（距離只算一次）；只換顏色
+    let dist = squircle_dist(px, py, width, height, radius);
+    let (inside, outline, stroke_cov) = coverages(dist, stroke);
+    let accent = (inside * STACK_FILL_ALPHA + stroke_cov * (STACK_STROKE_ALPHA - STACK_FILL_ALPHA))
+        .clamp(0.0, 1.0);
+    let black = outline * OUTLINE_ALPHA;
+    let alpha = (accent + black).clamp(0.0, 1.0);
+    let channel = |c: f32| (c * accent * 255.0).round() as u8;
+    [
+        channel(STACK_ACCENT.2),
+        channel(STACK_ACCENT.1),
+        channel(STACK_ACCENT.0),
+        (alpha * 255.0).round() as u8,
+    ]
+}
+
 /// 建立並繪製落點框之預乘 32bpp DIB 位圖。
 #[allow(clippy::cast_precision_loss)]
-fn render_preview_bitmap(width: i32, height: i32, dpi_scale: f32) -> Option<PreviewBitmap> {
+fn render_preview_bitmap(
+    width: i32,
+    height: i32,
+    dpi_scale: f32,
+    stack: bool,
+) -> Option<PreviewBitmap> {
     if width < 4 || height < 4 {
         return None;
     }
     let scale = dpi_scale.max(0.5);
     let radius = CARD_CORNER_RADIUS_DIP * scale - 1.0;
-    let stroke = (1.5 * scale).max(1.0);
+    let stroke = if stack {
+        (2.0 * scale).max(1.0)
+    } else {
+        (1.5 * scale).max(1.0)
+    };
+    let pixel = if stack {
+        stack_preview_pixel
+    } else {
+        preview_pixel
+    };
 
     // SAFETY: 建立由上而下的 32bpp DIB Section；`bits` 指向 `width * height * 4` 位元組、
     // 與位圖同生命週期的像素緩衝區，僅於本函式內寫入一次。
@@ -542,7 +602,7 @@ fn render_preview_bitmap(width: i32, height: i32, dpi_scale: f32) -> Option<Prev
         let pixels = std::slice::from_raw_parts_mut(bits.cast::<u8>(), w * h * 4);
         for (row, line) in pixels.chunks_exact_mut(w * 4).enumerate() {
             for (col, px) in line.chunks_exact_mut(4).enumerate() {
-                px.copy_from_slice(&preview_pixel(
+                px.copy_from_slice(&pixel(
                     col as f32 + 0.5,
                     row as f32 + 0.5,
                     width as f32,

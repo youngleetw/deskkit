@@ -9,9 +9,9 @@
 use deskkit_common::WidgetSize;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SetForegroundWindow, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, HMENU, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SetForegroundWindow, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenuEx,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -22,15 +22,29 @@ pub enum WidgetMenuCommand {
     Resize(WidgetSize),
     /// 開啟管理中心並切到此小工具的設定頁
     Configure,
+    /// 在桌面上再放一個同樣的小工具（沿用這一個的設定；`FP-30`）
+    Duplicate,
     /// 從桌面移除（停用；不刪除套件）
     RemoveFromDesktop,
+    /// 移出 Smart Stack：這一個回到桌面上單獨顯示（`FP-31`）
+    Unstack,
+    /// 開關 Smart Stack 的自動輪替（`FP-31`）
+    ToggleAutoRotate,
+    /// 顯示堆疊中的第 n 個成員（「顯示」子選單；沒有滾輪的裝置也能切換；`FP-31`）
+    ShowInStack(u8),
+    /// 解散整組堆疊：成員各自回到桌面上（`FP-31`）
+    DissolveStack,
+    /// 與桌面上第 n 個候選小工具疊成堆疊（候選清單由呼叫端提供；`FP-31`）
+    StackWith(u8),
     /// 開啟管理中心
     OpenManager,
 }
 
-/// 一個選單項目；`command` 為 `None` 表示分隔線。
+/// 一個選單項目；`command` 為 `None` 且沒有子選單時表示分隔線。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WidgetMenuEntry {
+    /// 子選單項目（非空時這一項是子選單，`command` 為 `None`）
+    pub submenu: Vec<WidgetMenuEntry>,
     /// 顯示文字
     pub label: String,
     /// 指令（分隔線為 `None`）
@@ -44,6 +58,7 @@ pub struct WidgetMenuEntry {
 impl WidgetMenuEntry {
     fn item(label: impl Into<String>, command: WidgetMenuCommand) -> Self {
         Self {
+            submenu: Vec::new(),
             label: label.into(),
             command: Some(command),
             checked: false,
@@ -53,6 +68,7 @@ impl WidgetMenuEntry {
 
     fn separator() -> Self {
         Self {
+            submenu: Vec::new(),
             label: String::new(),
             command: None,
             checked: false,
@@ -72,29 +88,72 @@ pub const fn size_menu_label(size: WidgetSize) -> &'static str {
     }
 }
 
-/// 產生右鍵選單項目：小工具支援多種尺寸時先列出尺寸（目前尺寸打勾），接著是設定、移除與管理中心。
+/// 產生右鍵選單所需的狀態。
+#[derive(Debug, Clone, Copy)]
+pub struct WidgetMenuSpec<'a> {
+    /// 小工具顯示名稱（額外的實例為「名稱 2」）
+    pub widget_name: &'a str,
+    /// 支援的尺寸
+    pub sizes: &'a [WidgetSize],
+    /// 目前尺寸
+    pub current: WidgetSize,
+    /// 版面未鎖定（可改尺寸、疊放、移出堆疊）
+    pub can_rearrange: bool,
+    /// 未達同一小工具的數量上限（可「再放一個」）
+    pub can_duplicate: bool,
+    /// 在 Smart Stack 中時為 `Some(是否自動輪替)`
+    pub stack_auto_rotate: Option<bool>,
+    /// 堆疊成員：(顯示名稱, 可以顯示)，依堆疊順序
+    pub stack_members: &'a [(String, bool)],
+    /// 顯示中的是 `stack_members` 的第幾個
+    pub stack_current: usize,
+    /// 堆疊中有成員不支援的尺寸：(尺寸, 不支援的成員名稱)；這些尺寸變灰並註明原因
+    pub size_blockers: &'a [(WidgetSize, String)],
+    /// 可以一起疊成堆疊的鄰近小工具：(顯示名稱, 對方已在堆疊中)，依距離排序
+    pub stack_candidates: &'a [(String, bool)],
+}
+
+/// 產生右鍵選單項目，依「這一個 → 堆疊 → 移除 → 管理中心」分組：
 ///
-/// `can_resize` 為 `false`（例如位置已鎖定）時尺寸項目變成灰色。
+/// - 尺寸（目前尺寸打勾）；在堆疊中時改稱「堆疊大小」，整組一起改。
+/// - 設定與「再放一個」。
+/// - 堆疊：在堆疊中時「顯示 ▸（成員清單）」「自動輪替」「將「X」移出堆疊」「解散堆疊」；不在堆疊中時列出可以
+///   一起疊成堆疊的鄰近小工具。
+/// - 「從桌面移除」（在堆疊中時寫出是哪一個）。
 #[must_use]
-pub fn build_widget_menu_entries(
-    widget_name: &str,
-    sizes: &[WidgetSize],
-    current: WidgetSize,
-    can_resize: bool,
-) -> Vec<WidgetMenuEntry> {
-    let mut entries = Vec::with_capacity(sizes.len() + 6);
-    if sizes.len() > 1 {
-        for &size in sizes {
+#[allow(clippy::too_many_lines)]
+pub fn build_widget_menu_entries(spec: &WidgetMenuSpec<'_>) -> Vec<WidgetMenuEntry> {
+    let mut entries = Vec::with_capacity(spec.sizes.len() + 12);
+    let name = spec.widget_name.trim();
+    let stacked = spec.stack_auto_rotate.is_some();
+    if spec.sizes.len() > 1 {
+        let prefix = if stacked {
+            deskkit_common::ui_copy::LABEL_STACK_SIZE
+        } else {
+            "大小"
+        };
+        for &size in spec.sizes {
+            let blocker = spec
+                .size_blockers
+                .iter()
+                .find(|(s, _)| *s == size)
+                .map(|(_, who)| who.as_str());
+            let label = match blocker {
+                Some(who) => format!(
+                    "{prefix}：{}{}",
+                    size_menu_label(size),
+                    deskkit_common::ui_copy::LABEL_SIZE_UNSUPPORTED_BY.replace("{name}", who)
+                ),
+                None => format!("{prefix}：{}", size_menu_label(size)),
+            };
             entries.push(WidgetMenuEntry {
-                label: format!("大小：{}", size_menu_label(size)),
-                command: Some(WidgetMenuCommand::Resize(size)),
-                checked: size == current,
-                enabled: can_resize && size != current,
+                checked: size == spec.current,
+                enabled: spec.can_rearrange && size != spec.current && blocker.is_none(),
+                ..WidgetMenuEntry::item(label, WidgetMenuCommand::Resize(size))
             });
         }
         entries.push(WidgetMenuEntry::separator());
     }
-    let name = widget_name.trim();
     let configure = if name.is_empty() {
         "設定此小工具…".to_string()
     } else {
@@ -104,8 +163,93 @@ pub fn build_widget_menu_entries(
         configure,
         WidgetMenuCommand::Configure,
     ));
+    entries.push(WidgetMenuEntry {
+        enabled: spec.can_duplicate,
+        ..WidgetMenuEntry::item("再放一個到桌面", WidgetMenuCommand::Duplicate)
+    });
+    if let Some(auto_rotate) = spec.stack_auto_rotate {
+        entries.push(WidgetMenuEntry::separator());
+        let members: Vec<WidgetMenuEntry> = spec
+            .stack_members
+            .iter()
+            .enumerate()
+            .map(|(i, (member, available))| WidgetMenuEntry {
+                // 目前這一個可選並打勾（選了不做事，與 macOS 慣例相同）；無法顯示的變灰並寫原因
+                checked: i == spec.stack_current,
+                enabled: *available,
+                ..WidgetMenuEntry::item(
+                    if *available {
+                        member.clone()
+                    } else {
+                        deskkit_common::ui_copy::LABEL_MEMBER_UNAVAILABLE.replace("{name}", member)
+                    },
+                    WidgetMenuCommand::ShowInStack(u8::try_from(i).unwrap_or(u8::MAX)),
+                )
+            })
+            .collect();
+        if !members.is_empty() {
+            entries.push(WidgetMenuEntry {
+                submenu: members,
+                label: deskkit_common::ui_copy::LABEL_SHOW_IN_STACK.to_string(),
+                command: None,
+                checked: false,
+                enabled: true,
+            });
+        }
+        entries.push(WidgetMenuEntry {
+            checked: auto_rotate,
+            ..WidgetMenuEntry::item(
+                deskkit_common::ui_copy::LABEL_AUTO_ROTATE_STACK,
+                WidgetMenuCommand::ToggleAutoRotate,
+            )
+        });
+        entries.push(WidgetMenuEntry {
+            enabled: spec.can_rearrange,
+            ..WidgetMenuEntry::item(
+                if name.is_empty() {
+                    "移出堆疊".to_string()
+                } else {
+                    deskkit_common::ui_copy::LABEL_UNSTACK_NAMED.replace("{name}", name)
+                },
+                WidgetMenuCommand::Unstack,
+            )
+        });
+        entries.push(WidgetMenuEntry {
+            enabled: spec.can_rearrange,
+            ..WidgetMenuEntry::item(
+                deskkit_common::ui_copy::LABEL_DISSOLVE_STACK,
+                WidgetMenuCommand::DissolveStack,
+            )
+        });
+    } else if !spec.stack_candidates.is_empty() {
+        entries.push(WidgetMenuEntry::separator());
+        for (i, (other, other_stacked)) in spec.stack_candidates.iter().take(3).enumerate() {
+            let template = if *other_stacked {
+                deskkit_common::ui_copy::LABEL_JOIN_STACK_OF
+            } else {
+                deskkit_common::ui_copy::LABEL_STACK_WITH
+            };
+            let label = template.replace("{name}", other);
+            entries.push(WidgetMenuEntry {
+                enabled: spec.can_rearrange,
+                ..WidgetMenuEntry::item(
+                    label,
+                    WidgetMenuCommand::StackWith(u8::try_from(i).unwrap_or(0)),
+                )
+            });
+        }
+    }
+    entries.push(WidgetMenuEntry::separator());
+    let remove = if stacked && !name.is_empty() {
+        format!(
+            "{}「{name}」",
+            deskkit_common::ui_copy::LABEL_REMOVE_FROM_DESKTOP
+        )
+    } else {
+        deskkit_common::ui_copy::LABEL_REMOVE_FROM_DESKTOP.to_string()
+    };
     entries.push(WidgetMenuEntry::item(
-        deskkit_common::ui_copy::LABEL_REMOVE_FROM_DESKTOP,
+        remove,
         WidgetMenuCommand::RemoveFromDesktop,
     ));
     entries.push(WidgetMenuEntry::separator());
@@ -131,7 +275,49 @@ pub fn show_widget_context_menu(
     // `SetForegroundWindow` 是 `TrackPopupMenu` 文件要求的步驟（否則點選單外不會關閉選單）。
     unsafe {
         let menu = CreatePopupMenu().ok()?;
-        for (idx, entry) in entries.iter().enumerate() {
+        // 指令 ID 從 1 開始（0 代表沒有選擇），依「攤平後」的順序編號，子選單項目也有自己的 ID
+        let mut flat: Vec<&WidgetMenuEntry> = Vec::new();
+        append_menu_entries(menu, entries, &mut flat);
+        let _ = SetForegroundWindow(owner);
+        let chosen = TrackPopupMenuEx(
+            menu,
+            (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD).0,
+            x,
+            y,
+            owner,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        let idx = usize::try_from(chosen.0).ok()?.checked_sub(1)?;
+        flat.get(idx).filter(|e| e.enabled).and_then(|e| e.command)
+    }
+}
+
+/// 把項目加入選單（子選單遞迴建立）；`flat` 依 ID 順序收集可選的項目。
+///
+/// # Safety
+/// `menu` 必須是有效的選單控制代碼。
+unsafe fn append_menu_entries<'a>(
+    menu: HMENU,
+    entries: &'a [WidgetMenuEntry],
+    flat: &mut Vec<&'a WidgetMenuEntry>,
+) {
+    for entry in entries {
+        let label = HSTRING::from(entry.label.as_str());
+        // SAFETY: `menu` 由呼叫端保證有效；字串在 `AppendMenuW` 返回前存活；子選單交給父選單擁有，
+        // 父選單 `DestroyMenu` 時一併銷毀。
+        unsafe {
+            if !entry.submenu.is_empty() {
+                let Ok(sub) = CreatePopupMenu() else {
+                    continue;
+                };
+                append_menu_entries(sub, &entry.submenu, flat);
+                if AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(label.as_ptr())).is_err() {
+                    // 沒有交給父選單擁有：自己銷毀，不外洩
+                    let _ = DestroyMenu(sub);
+                }
+                continue;
+            }
             if entry.command.is_none() {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 continue;
@@ -145,25 +331,9 @@ pub fn show_widget_context_menu(
             if !entry.enabled {
                 flags |= MF_GRAYED;
             }
-            let label = HSTRING::from(entry.label.as_str());
-            // 指令 ID 從 1 開始（0 代表沒有選擇）
-            let _ = AppendMenuW(menu, flags, idx + 1, PCWSTR(label.as_ptr()));
+            flat.push(entry);
+            let _ = AppendMenuW(menu, flags, flat.len(), PCWSTR(label.as_ptr()));
         }
-        let _ = SetForegroundWindow(owner);
-        let chosen = TrackPopupMenuEx(
-            menu,
-            (TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD).0,
-            x,
-            y,
-            owner,
-            None,
-        );
-        let _ = DestroyMenu(menu);
-        let idx = usize::try_from(chosen.0).ok()?.checked_sub(1)?;
-        entries
-            .get(idx)
-            .filter(|e| e.enabled)
-            .and_then(|e| e.command)
     }
 }
 
@@ -175,14 +345,34 @@ mod tests {
         entries.iter().map(|e| e.command).collect()
     }
 
+    fn spec<'a>(
+        name: &'a str,
+        sizes: &'a [WidgetSize],
+        current: WidgetSize,
+        candidates: &'a [(String, bool)],
+    ) -> WidgetMenuSpec<'a> {
+        WidgetMenuSpec {
+            widget_name: name,
+            sizes,
+            current,
+            can_rearrange: true,
+            can_duplicate: true,
+            stack_auto_rotate: None,
+            stack_members: &[],
+            stack_current: 0,
+            size_blockers: &[],
+            stack_candidates: candidates,
+        }
+    }
+
     #[test]
     fn lists_supported_sizes_with_current_checked() {
-        let entries = build_widget_menu_entries(
+        let entries = build_widget_menu_entries(&spec(
             "時鐘",
             &[WidgetSize::Small2x2, WidgetSize::Medium4x2],
             WidgetSize::Medium4x2,
-            true,
-        );
+            &[],
+        ));
         assert_eq!(
             commands(&entries),
             [
@@ -190,6 +380,8 @@ mod tests {
                 Some(WidgetMenuCommand::Resize(WidgetSize::Medium4x2)),
                 None,
                 Some(WidgetMenuCommand::Configure),
+                Some(WidgetMenuCommand::Duplicate),
+                None,
                 Some(WidgetMenuCommand::RemoveFromDesktop),
                 None,
                 Some(WidgetMenuCommand::OpenManager),
@@ -204,8 +396,17 @@ mod tests {
 
     #[test]
     fn single_size_widget_has_no_size_items_and_locked_greys_sizes() {
-        let single =
-            build_widget_menu_entries("  ", &[WidgetSize::Small2x2], WidgetSize::Small2x2, true);
+        let single = build_widget_menu_entries(&WidgetMenuSpec {
+            can_duplicate: false,
+            ..spec("  ", &[WidgetSize::Small2x2], WidgetSize::Small2x2, &[])
+        });
+        // 已達數量上限：「再放一個」變灰色
+        assert!(
+            single
+                .iter()
+                .filter(|e| e.command == Some(WidgetMenuCommand::Duplicate))
+                .all(|e| !e.enabled)
+        );
         assert_eq!(single[0].command, Some(WidgetMenuCommand::Configure));
         assert_eq!(single[0].label, "設定此小工具…");
         assert!(
@@ -214,24 +415,111 @@ mod tests {
                 .all(|e| !matches!(e.command, Some(WidgetMenuCommand::Resize(_))))
         );
 
-        let locked = build_widget_menu_entries(
-            "X",
-            &[WidgetSize::Small2x2, WidgetSize::Large4x4],
-            WidgetSize::Small2x2,
-            false,
-        );
+        let candidates = [("天氣".to_string(), false)];
+        let locked = build_widget_menu_entries(&WidgetMenuSpec {
+            can_rearrange: false,
+            ..spec(
+                "X",
+                &[WidgetSize::Small2x2, WidgetSize::Large4x4],
+                WidgetSize::Small2x2,
+                &candidates,
+            )
+        });
+        // 鎖定時尺寸與疊放都變灰色；移除與管理中心不受影響
         assert!(
             locked
                 .iter()
-                .filter(|e| matches!(e.command, Some(WidgetMenuCommand::Resize(_))))
+                .filter(|e| matches!(
+                    e.command,
+                    Some(WidgetMenuCommand::Resize(_) | WidgetMenuCommand::StackWith(_))
+                ))
                 .all(|e| !e.enabled)
         );
-        // 移除與管理中心不受鎖定影響
         assert!(
             locked
                 .iter()
                 .filter(|e| e.command == Some(WidgetMenuCommand::RemoveFromDesktop))
                 .all(|e| e.enabled)
         );
+    }
+
+    #[test]
+    fn stacked_widgets_group_stack_actions_and_name_the_member() {
+        let members = [
+            ("時鐘".to_string(), true),
+            ("天氣".to_string(), true),
+            ("行事曆".to_string(), false),
+        ];
+        let blockers = [(WidgetSize::Medium4x2, "時鐘".to_string())];
+        let entries = build_widget_menu_entries(&WidgetMenuSpec {
+            stack_auto_rotate: Some(true),
+            stack_members: &members,
+            stack_current: 1,
+            size_blockers: &blockers,
+            ..spec(
+                "天氣",
+                &[WidgetSize::Small2x2, WidgetSize::Medium4x2],
+                WidgetSize::Small2x2,
+                &[],
+            )
+        });
+        assert_eq!(
+            commands(&entries),
+            [
+                Some(WidgetMenuCommand::Resize(WidgetSize::Small2x2)),
+                Some(WidgetMenuCommand::Resize(WidgetSize::Medium4x2)),
+                None,
+                Some(WidgetMenuCommand::Configure),
+                Some(WidgetMenuCommand::Duplicate),
+                None,
+                None,
+                Some(WidgetMenuCommand::ToggleAutoRotate),
+                Some(WidgetMenuCommand::Unstack),
+                Some(WidgetMenuCommand::DissolveStack),
+                None,
+                Some(WidgetMenuCommand::RemoveFromDesktop),
+                None,
+                Some(WidgetMenuCommand::OpenManager),
+            ]
+        );
+        // 有成員不支援的尺寸變灰並註明是誰
+        assert_eq!(entries[1].label, "堆疊大小：中（4×2）·「時鐘」不支援");
+        assert!(!entries[1].enabled);
+        // 「顯示」子選單：目前的打勾、不可用的變灰
+        let show = &entries[6];
+        assert_eq!(show.label, "顯示");
+        assert_eq!(
+            commands(&show.submenu),
+            [
+                Some(WidgetMenuCommand::ShowInStack(0)),
+                Some(WidgetMenuCommand::ShowInStack(1)),
+                Some(WidgetMenuCommand::ShowInStack(2)),
+            ]
+        );
+        assert!(show.submenu[0].enabled && !show.submenu[0].checked);
+        assert!(show.submenu[1].checked && show.submenu[1].enabled);
+        assert!(!show.submenu[2].enabled);
+        assert_eq!(show.submenu[2].label, "行事曆（目前無法顯示）");
+        assert!(entries[7].checked);
+        assert_eq!(entries[8].label, "將「天氣」移出堆疊");
+        assert_eq!(entries[9].label, "解散堆疊");
+        assert_eq!(entries[11].label, "從桌面移除「天氣」");
+    }
+
+    #[test]
+    fn unstacked_widgets_offer_nearby_widgets_to_stack_with() {
+        let candidates = [("天氣".to_string(), false), ("行事曆 2".to_string(), true)];
+        let entries = build_widget_menu_entries(&spec(
+            "時鐘",
+            &[WidgetSize::Small2x2],
+            WidgetSize::Small2x2,
+            &candidates,
+        ));
+        let labels: Vec<&str> = entries
+            .iter()
+            .filter(|e| matches!(e.command, Some(WidgetMenuCommand::StackWith(_))))
+            .map(|e| e.label.as_str())
+            .collect();
+        assert_eq!(labels, ["與「天氣」疊成堆疊", "加入「行事曆 2」所在的堆疊"]);
     }
 }

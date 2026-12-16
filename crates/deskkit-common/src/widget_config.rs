@@ -259,6 +259,8 @@ pub struct LoadedWidgetConfig {
     pub outcome: ConfigLoadOutcome,
 }
 
+/// 實例設定檔的路徑。`widget_id` 必須是驗證過的實例鍵（[`crate::InstanceKey`]：套件 ID 或
+/// `套件 ID#n`），宿主只傳入解析過的鍵，因此不會出現路徑分隔字元。
 fn config_path(configs_root: &Path, widget_id: &str) -> PathBuf {
     configs_root.join(format!("{widget_id}.toml"))
 }
@@ -341,13 +343,25 @@ pub fn load_widget_config_state_with_cipher(
     manifest: &WidgetManifest,
     cipher: Option<&dyn ConfigSecretCipher>,
 ) -> LoadedWidgetConfig {
+    load_instance_config_state(configs_root, manifest, &manifest.widget.id, cipher)
+}
+
+/// 讀取指定**實例**的設定（`storage_key` 為 [`crate::InstanceKey::storage_name`]；第一個實例即套件 ID），
+/// 以 Manifest 預設值補齊並解密敏感設定值。
+#[must_use]
+pub fn load_instance_config_state(
+    configs_root: &Path,
+    manifest: &WidgetManifest,
+    storage_key: &str,
+    cipher: Option<&dyn ConfigSecretCipher>,
+) -> LoadedWidgetConfig {
     let mut values = manifest.default_config_map();
-    let (persisted, outcome) = read_persisted(&config_path(configs_root, &manifest.widget.id));
+    let (persisted, outcome) = read_persisted(&config_path(configs_root, storage_key));
     if let Some(cipher) = cipher {
         if let Some(file) = persisted.as_ref() {
-            migrate_plaintext_secrets(configs_root, &manifest.widget.id, file, cipher);
+            migrate_plaintext_secrets(configs_root, storage_key, file, cipher);
         }
-        scrub_backup(&config_path(configs_root, &manifest.widget.id), cipher);
+        scrub_backup(&config_path(configs_root, storage_key), cipher);
     }
     let user_set = match persisted {
         Some(file) => {

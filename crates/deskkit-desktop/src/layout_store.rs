@@ -28,16 +28,20 @@ use serde::{Deserialize, Serialize};
 ///   並新增 `removed_bundled`（使用者移除的內建小工具，可還原）。
 pub const LAYOUT_SCHEMA_VERSION: u32 = 3;
 
-/// 同格小工具堆疊組（Smart Stack，預留支援同一網格滾輪切換多個小工具）。
+/// 同格小工具堆疊組（Smart Stack，`FP-31`）：同尺寸的實例疊在同一個位置，桌面上只載入最上面的一個，
+/// 以滾輪切換。成員為實例鍵（`套件 ID` 或 `套件 ID#n`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmartStackGroup {
     /// 堆疊組唯一識別碼
     pub stack_id: String,
-    /// 依序排列的小工具套件 ID 清單
+    /// 依序排列的成員實例鍵
     pub widget_ids: Vec<String>,
     /// 目前最上層顯示的小工具索引
     #[serde(default)]
     pub active_index: usize,
+    /// 自動輪替（每隔一段時間換到下一個；滑鼠停在上面時不換，`FP-31`）
+    #[serde(default)]
+    pub auto_rotate: bool,
 }
 
 /// 單一小工具之邏輯網格放置資訊（儲存所屬螢幕與邏輯網格 `(col, row)`，與 DPI 無關）。
@@ -271,6 +275,13 @@ pub fn default_layout_path() -> PathBuf {
 /// 並自動將舊版 Schema（v1）無縫升級至目前 [`LAYOUT_SCHEMA_VERSION`]。
 #[must_use]
 pub fn load_layout(path: &Path) -> PersistedLayout {
+    load_layout_checked(path).0
+}
+
+/// 同 [`load_layout`]，另外回報是否真的讀到佈局檔（主檔或備份）。`false` 表示回傳的是預設值
+/// （首次執行、檔案全部損毀或為不支援的新版 schema）：呼叫端不可據此清除「不在啟用清單中」的資料。
+#[must_use]
+pub fn load_layout_checked(path: &Path) -> (PersistedLayout, bool) {
     let mut candidates = vec![path.to_path_buf()];
     for idx in 1..=3 {
         candidates.push(backup_path(path, idx));
@@ -279,12 +290,12 @@ pub fn load_layout(path: &Path) -> PersistedLayout {
     for candidate in candidates {
         if let Ok(raw) = fs::read_to_string(&candidate) {
             if let Some(migrated) = parse_and_migrate_layout(&raw) {
-                return migrated;
+                return (migrated, true);
             }
         }
     }
 
-    PersistedLayout::default()
+    (PersistedLayout::default(), false)
 }
 
 /// 解析並執行向前相容之佈局 Schema 遷移（支援 v1／v2 → v3，並拒絕不支援的未來版本）。
@@ -421,6 +432,26 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    #[test]
+    fn checked_load_reports_whether_a_layout_file_was_read() {
+        let dir =
+            std::env::temp_dir().join(format!("deskkit-layout-checked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("layout.json");
+        // 不存在、損毀：回傳預設值且回報沒讀到（呼叫端不可據此清除資料）
+        assert!(!load_layout_checked(&path).1);
+        std::fs::write(&path, "{ not json").expect("write");
+        assert!(!load_layout_checked(&path).1);
+        std::fs::write(
+            &path,
+            serde_json::to_string(&PersistedLayout::default()).expect("json"),
+        )
+        .expect("write");
+        assert!(load_layout_checked(&path).1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn empty_font_override_forces_system_default_and_survives_reload() {

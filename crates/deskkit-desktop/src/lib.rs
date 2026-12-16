@@ -37,8 +37,9 @@ pub use autostart::{
     query_startup_approval, set_autostart,
 };
 pub use desktop_icons::{
-    DesktopIconLayout, desktop_icon_fingerprint, enumerate_desktop_icon_rects, icon_cell_rect,
-    inflate_icon_rect, query_desktop_icon_layout,
+    DesktopIconLayout, DesktopIconWatcher, WM_APP_DESKTOP_ICONS, desktop_icon_fingerprint,
+    enumerate_desktop_icon_rects, icon_cell_rect, inflate_icon_rect, next_icon_poll_interval,
+    query_desktop_icon_layout,
 };
 pub use dpapi::WindowsDpapiCipher;
 pub use drop_preview::DropPreviewWindow;
@@ -47,7 +48,9 @@ pub use grid::{
 };
 pub use health_monitor::{
     HealthStatus, ProcessHealthLimits, ProcessHealthSnapshot, evaluate_process_health,
-    format_crash_log, install_crash_diagnostics_hook, sample_process_health,
+    format_crash_log, install_crash_diagnostics_hook, install_unhandled_exception_filter,
+    register_application_restart, sample_process_health, set_session_marker,
+    unregister_application_restart,
 };
 pub use host::{
     DesktopShellHandles, attach_parent_console, client_area_animations_enabled,
@@ -56,8 +59,8 @@ pub use host::{
 };
 pub use layout_store::{
     LAYOUT_SCHEMA_VERSION, PersistedLayout, SmartStackGroup, WidgetPlacement, WidgetPreferences,
-    build_monitor_fingerprint, default_layout_path, load_layout, parse_and_migrate_layout,
-    resolve_effective_theme, save_layout_atomic,
+    build_monitor_fingerprint, default_layout_path, load_layout, load_layout_checked,
+    parse_and_migrate_layout, resolve_effective_theme, save_layout_atomic,
 };
 pub use manager_dialog::{
     MANAGER_WIDGET_ITEMS, ManagerDialogInput, ManagerDialogResult, show_manager_dialog,
@@ -84,7 +87,8 @@ pub use tray::{
 };
 pub use uia::{AccessibleButton, accessible_button_name, build_accessible_summary};
 pub use widget_menu::{
-    WidgetMenuCommand, WidgetMenuEntry, build_widget_menu_entries, show_widget_context_menu,
+    WidgetMenuCommand, WidgetMenuEntry, WidgetMenuSpec, build_widget_menu_entries,
+    show_widget_context_menu,
 };
 pub use window::{
     BackdropMode, DragZOrderOp, PendingResize, WidgetWindow, WidgetWindowConfig,
