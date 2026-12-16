@@ -277,6 +277,11 @@ fn hit_key(hit: &HitId) -> String {
         HitId::WidgetAction(w, a) => format!("w{w}:action:{a}"),
         HitId::WidgetUninstall(w) => format!("w{w}:uninstall"),
         HitId::WelcomeDismiss => "welcome".to_string(),
+        HitId::RecoveryDismiss => "recovery:dismiss".to_string(),
+        HitId::RecoveryOpenReports => "recovery:reports".to_string(),
+        HitId::RecoveryExitSafeMode => "recovery:safe-mode".to_string(),
+        HitId::RecoveryReviewWidgets => "recovery:review".to_string(),
+        HitId::RecoveryLoadOthers => "recovery:load-others".to_string(),
         HitId::RetryWidget(w) => format!("w{w}:retry"),
         HitId::ReinstallWidget(w) => format!("w{w}:reinstall"),
         HitId::OpenLogFolder => "logs".to_string(),
@@ -644,8 +649,24 @@ fn describe_package_button(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
         HitId::WelcomeDismiss => {
             Description::button("開始使用", "完成首次引導並啟用連網小工具同步")
         }
+        HitId::RecoveryDismiss => Description::button("知道了", "關閉意外結束的說明"),
+        HitId::RecoveryOpenReports => {
+            Description::button("顯示報告", "開啟意外結束紀錄與傾印檔所在的資料夾")
+        }
+        HitId::RecoveryExitSafeMode => {
+            Description::button("結束安全模式", "載入所有暫停的小工具並結束安全模式")
+        }
+        HitId::RecoveryReviewWidgets => {
+            Description::button("逐一檢查…", "前往套件與診斷，逐一載入被暫停的小工具")
+        }
+        HitId::RecoveryLoadOthers => Description::button(
+            "載入其餘小工具",
+            "載入其他暫停的小工具；可能導致意外結束的那一個維持暫停",
+        ),
         HitId::RetryWidget(w) => {
-            Description::button(format!("重試載入「{}」", widget_name(ui, *w)), "")
+            let paused = ui.widgets.get(*w).is_some_and(|e| e.safe_mode_paused);
+            let verb = if paused { "載入" } else { "重試載入" };
+            Description::button(format!("{verb}「{}」", widget_name(ui, *w)), "")
         }
         HitId::ReinstallWidget(w) => {
             Description::button(format!("重新安裝「{}」…", widget_name(ui, *w)), "")
@@ -2036,6 +2057,7 @@ default = ""
             system_high_contrast: false,
             high_contrast_palette: None,
             show_welcome: false,
+            recovery_notice: None,
             initial_widget_id: None,
             pending_consent: None,
             locked: true,
@@ -2052,6 +2074,7 @@ default = ""
                 config_values: values,
                 status_note: None,
                 load_failed: false,
+                safe_mode_paused: false,
                 card_changed_settings: Vec::new(),
                 content_tag: String::new(),
                 tone_override: None,

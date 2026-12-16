@@ -23,6 +23,7 @@ pub fn is_action_icon(name: &str) -> bool {
     matches!(
         name,
         "plus"
+            | "checkmark"
             | "refresh"
             | "lock"
             | "copy"
@@ -206,6 +207,11 @@ pub(crate) unsafe fn draw_action_icon(pen: &IconPen<'_>, name: &str) -> Result<b
             "plus" => {
                 pen.line(-0.62, 0.0, 0.62, 0.0);
                 pen.line(0.0, -0.62, 0.0, 0.62);
+            }
+            "checkmark" => {
+                // Apple SF Symbols checkmark：短邊與長邊在左下方圓角相接，視覺重心略偏下
+                pen.line(-0.58, 0.04, -0.18, 0.46);
+                pen.line(-0.18, 0.46, 0.60, -0.42);
             }
             "refresh" => {
                 // Apple SF Symbols arrow.clockwise：290° 順時針圓弧 + 弧端無縫銜接的俐落 V 形箭頭

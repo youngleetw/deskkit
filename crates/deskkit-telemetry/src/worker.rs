@@ -6,7 +6,10 @@
 //! - 毫秒級優雅停止（`Drop` 立即喚醒並 `join()`，零執行緒與控制代碼洩漏）
 //! - 系統喚醒 / 電源變更即時強制刷新（[`TelemetryWorker::trigger_refresh`]）
 //! - 省電模式自適應降頻（[`TelemetryWorker::set_power_saver_mode`]：1s → 3s）
-//! - 透過 `PostMessageW(WM_APP_TELEMETRY)` 零忙等喚醒 UI 執行緒
+//! - 透過 `PostThreadMessageW(WM_APP_TELEMETRY)` 零忙等喚醒建立者（UI）執行緒（不依賴任何視窗存活）
+//! - 常駐單一執行緒（`FP-14`）：增刪小工具以 [`TelemetryWorker::set_channels`] 就地調整頻道，
+//!   睡眠喚醒以 [`TelemetryWorker::rebuild_provider`] 就地重建採集器，不再整條執行緒重建
+//! - 暫停時零喚醒（`FP-11`）：休眠期間取消合併計時器，只等待停止／喚醒事件
 
 #![allow(unsafe_code)]
 
@@ -16,12 +19,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use deskkit_common::{MaskedTelemetryBatch, PerformanceBatch};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateWaitableTimerExW, INFINITE, SetEvent, SetWaitableTimerEx, TIMER_ALL_ACCESS,
-    WaitForMultipleObjects,
+    CancelWaitableTimer, CreateEventW, CreateWaitableTimerExW, GetCurrentThreadId, INFINITE,
+    SetEvent, SetWaitableTimerEx, TIMER_ALL_ACCESS, WaitForMultipleObjects,
 };
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
 use windows::core::PCWSTR;
 
 use crate::collectors::WindowsTelemetryProvider;
@@ -39,8 +42,8 @@ pub struct TelemetryWorkerConfig {
     pub tolerable_delay_ms: i32,
     /// 初始訂閱的頻道清單
     pub channels: Vec<TelemetryChannel>,
-    /// 選配的 UI 通知目標視窗控制代碼（以 `isize` 傳遞確保 `Send`）
-    pub notify_hwnd: Option<isize>,
+    /// 每次採集後以執行緒訊息 `WM_APP_TELEMETRY` 喚醒建立者（呼叫 `spawn` 的 UI）執行緒
+    pub notify_ui_thread: bool,
 }
 
 impl Default for TelemetryWorkerConfig {
@@ -60,7 +63,7 @@ impl Default for TelemetryWorkerConfig {
                 TelemetryChannel::GpuEngine,
                 TelemetryChannel::MediaNowPlaying,
             ],
-            notify_hwnd: None,
+            notify_ui_thread: false,
         }
     }
 }
@@ -143,6 +146,14 @@ impl WaitableTimerGuard {
         }
     }
 
+    /// 取消計時器（暫停期間不再週期性喚醒工作執行緒；之後以 [`Self::arm_coalesced`] 重新啟動）。
+    fn cancel(&self) {
+        // SAFETY: `self.0` 為有效計時器控制代碼；取消未啟動的計時器同樣安全。
+        unsafe {
+            let _ = CancelWaitableTimer(self.0);
+        }
+    }
+
     const fn raw(&self) -> HANDLE {
         self.0
     }
@@ -167,6 +178,9 @@ pub struct TelemetryWorker {
     suspended: Arc<AtomicBool>,
     power_saver: Arc<AtomicBool>,
     force_refresh: Arc<AtomicBool>,
+    rebuild_provider: Arc<AtomicBool>,
+    pending_channels: Arc<Mutex<Option<Vec<TelemetryChannel>>>>,
+    notify_enabled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     stop_event: Option<Arc<SharedEventGuard>>,
     wake_event: Option<Arc<SharedEventGuard>>,
@@ -183,6 +197,12 @@ impl TelemetryWorker {
         let suspended = Arc::new(AtomicBool::new(false));
         let power_saver = Arc::new(AtomicBool::new(false));
         let force_refresh = Arc::new(AtomicBool::new(false));
+        let rebuild_provider = Arc::new(AtomicBool::new(false));
+        let pending_channels: Arc<Mutex<Option<Vec<TelemetryChannel>>>> =
+            Arc::new(Mutex::new(None));
+        let notify_enabled = Arc::new(AtomicBool::new(config.notify_ui_thread));
+        // SAFETY: 無參數查詢目前（建立者）執行緒 ID。
+        let ui_thread_id = unsafe { GetCurrentThreadId() };
         let stop = Arc::new(AtomicBool::new(false));
         let stop_event = SharedEventGuard::create(true).map(Arc::new);
         let wake_event = SharedEventGuard::create(false).map(Arc::new);
@@ -192,6 +212,9 @@ impl TelemetryWorker {
         let suspended_bg = Arc::clone(&suspended);
         let power_saver_bg = Arc::clone(&power_saver);
         let force_refresh_bg = Arc::clone(&force_refresh);
+        let rebuild_provider_bg = Arc::clone(&rebuild_provider);
+        let pending_channels_bg = Arc::clone(&pending_channels);
+        let notify_enabled_bg = Arc::clone(&notify_enabled);
         let stop_bg = Arc::clone(&stop);
         let stop_ev_bg = stop_event.clone();
         let wake_ev_bg = wake_event.clone();
@@ -207,9 +230,20 @@ impl TelemetryWorker {
                 let timer = WaitableTimerGuard::create();
                 let base_period_ms = config.period_ms.max(250);
                 let mut current_power_saver = false;
-                if let Some(ref t) = timer {
-                    let _ = t.arm_coalesced(base_period_ms, config.tolerable_delay_ms);
-                }
+                // 計時器目前是否在跑；暫停期間取消，恢復時重新啟動
+                let mut timer_armed = timer
+                    .as_ref()
+                    .is_some_and(|t| t.arm_coalesced(base_period_ms, config.tolerable_delay_ms));
+                let period_for = |power_saver: bool| {
+                    if power_saver {
+                        (
+                            base_period_ms.saturating_mul(3).max(3000),
+                            config.tolerable_delay_ms.max(150),
+                        )
+                    } else {
+                        (base_period_ms, config.tolerable_delay_ms)
+                    }
+                };
 
                 while !stop_bg.load(Ordering::Acquire) {
                     if let (Some(stop_ev), Some(wake_ev), Some(t)) =
@@ -231,29 +265,40 @@ impl TelemetryWorker {
                         break;
                     }
 
-                    // 依省電模式動態調整合併計時器週期（正常 1s ↔ 省電模式 3s）
-                    let next_power_saver = power_saver_bg.load(Ordering::Acquire);
-                    if next_power_saver != current_power_saver {
-                        current_power_saver = next_power_saver;
-                        let target_period = if current_power_saver {
-                            base_period_ms.saturating_mul(3).max(3000)
-                        } else {
-                            base_period_ms
-                        };
-                        let target_tol = if current_power_saver {
-                            config.tolerable_delay_ms.max(150)
-                        } else {
-                            config.tolerable_delay_ms
-                        };
-                        if let Some(ref t) = timer {
-                            let _ = t.arm_coalesced(target_period, target_tol);
-                        }
+                    // 睡眠喚醒後就地重建採集器（PDH 查詢、網路介面表等控制代碼），保留目前的頻道
+                    if rebuild_provider_bg.swap(false, Ordering::AcqRel) {
+                        let channels = hub.active_channels();
+                        hub = TelemetryHub::new(WindowsTelemetryProvider::new());
+                        hub.set_channels(&channels);
+                    }
+                    // 增刪小工具後的新頻道清單（只取最後一次設定）
+                    let next_channels = pending_channels_bg.lock().ok().and_then(|mut g| g.take());
+                    if let Some(channels) = next_channels {
+                        hub.set_channels(&channels);
                     }
 
                     let is_suspended = suspended_bg.load(Ordering::Acquire);
                     hub.set_suspended(is_suspended);
-                    if is_suspended {
+                    if is_suspended || !hub.has_channels() {
+                        // 暫停中（隱藏、鎖定、睡眠、全螢幕）或沒有任何頻道：取消計時器，
+                        // 之後只被停止／喚醒事件（恢復、`set_channels`）叫醒
+                        if timer_armed {
+                            if let Some(ref t) = timer {
+                                t.cancel();
+                            }
+                            timer_armed = false;
+                        }
                         continue;
+                    }
+
+                    // 依省電模式動態調整合併計時器週期（正常 1s ↔ 省電模式 3s）；暫停後恢復時重新啟動
+                    let next_power_saver = power_saver_bg.load(Ordering::Acquire);
+                    if next_power_saver != current_power_saver || !timer_armed {
+                        current_power_saver = next_power_saver;
+                        let (period, tolerance) = period_for(current_power_saver);
+                        if let Some(ref t) = timer {
+                            timer_armed = t.arm_coalesced(period, tolerance);
+                        }
                     }
 
                     if force_refresh_bg.swap(false, Ordering::AcqRel) {
@@ -276,18 +321,15 @@ impl TelemetryWorker {
                         *guard = batch;
                     }
 
-                    if let Some(raw_hwnd) = config.notify_hwnd {
-                        let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
-                        if !hwnd.0.is_null() {
-                            // SAFETY: `PostMessageW` 為執行緒安全非同步投遞；若目標視窗已關閉會安全忽略錯誤。
-                            unsafe {
-                                let _ = PostMessageW(
-                                    Some(hwnd),
-                                    WM_APP_TELEMETRY,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
+                    if notify_enabled_bg.load(Ordering::Acquire) {
+                        // SAFETY: 投遞到建立者執行緒的訊息佇列（執行緒安全、非同步）；執行緒已結束時失敗並被忽略。
+                        unsafe {
+                            let _ = PostThreadMessageW(
+                                ui_thread_id,
+                                WM_APP_TELEMETRY,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
                         }
                     }
                 }
@@ -300,6 +342,9 @@ impl TelemetryWorker {
             suspended,
             power_saver,
             force_refresh,
+            rebuild_provider,
+            pending_channels,
+            notify_enabled,
             stop,
             stop_event,
             wake_event,
@@ -332,6 +377,28 @@ impl TelemetryWorker {
         if let Some(ref wake) = self.wake_event {
             wake.signal();
         }
+    }
+
+    /// 以完整清單取代訂閱頻道（增刪小工具時呼叫；不重建執行緒、不清空最新快照）。
+    /// 只喚醒工作執行緒：新頻道沒有採集時間戳會立即採集，既有頻道沿用原本的週期（不重跑昂貴的採集器）。
+    pub fn set_channels(&self, channels: Vec<TelemetryChannel>) {
+        if let Ok(mut guard) = self.pending_channels.lock() {
+            *guard = Some(channels);
+        }
+        if let Some(ref wake) = self.wake_event {
+            wake.signal();
+        }
+    }
+
+    /// 開關每次採集後對建立者執行緒的 `WM_APP_TELEMETRY` 通知（沒有小工具時關閉）。
+    pub fn set_notify_ui_thread(&self, enabled: bool) {
+        self.notify_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// 在工作執行緒上就地重建系統採集器（睡眠／休眠喚醒後 PDH 與網路控制代碼可能失效），並立即採集一次。
+    pub fn rebuild_provider(&self) {
+        self.rebuild_provider.store(true, Ordering::Release);
+        self.trigger_refresh();
     }
 
     /// 取得目前最新採集到的遙測分段快照副本。
@@ -384,7 +451,7 @@ mod tests {
             period_ms: 5000,
             tolerable_delay_ms: 50,
             channels: Vec::new(),
-            notify_hwnd: None,
+            notify_ui_thread: false,
         });
         worker.set_power_saver_mode(true);
         worker.trigger_refresh();

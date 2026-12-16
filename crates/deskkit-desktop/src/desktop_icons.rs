@@ -8,20 +8,26 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::Foundation::{POINT, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Gdi::MapWindowPoints;
 use windows::Win32::System::Com::{
-    CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    CoUninitialize, IServiceProvider,
+    CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, IServiceProvider,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     CSIDL_DESKTOP, FOLDERVIEWMODE, IFolderView, IFolderView2, IShellBrowser, IShellWindows,
     SID_STopLevelBrowser, SVGIO_ALLVIEW, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
 };
-use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, PostThreadMessageW, WM_APP};
 use windows::core::{Interface, PCWSTR, w};
 
 use crate::grid::RectI32;
@@ -35,15 +41,24 @@ const ICON_SAFE_MARGIN_PX: i32 = 6;
 const DEFAULT_ICON_CELL_W: i32 = 76;
 const DEFAULT_ICON_CELL_H: i32 = 96;
 
-/// RAII 封裝 COM STA 初始化，僅在本次呼叫實際初始化成功時於離開作用域呼叫 `CoUninitialize`。
+/// RAII 封裝 COM 初始化（STA 或 MTA），僅在本次呼叫實際初始化成功時於離開作用域呼叫 `CoUninitialize`。
 pub(crate) struct ComScopeGuard {
     should_uninit: bool,
 }
 
 impl ComScopeGuard {
     pub(crate) fn enter_sta() -> Option<Self> {
-        // SAFETY: 呼叫標準 COM STA 初始化；若執行緒已初始化為相容/不相容模式皆正確分類處理。
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self::enter(COINIT_APARTMENTTHREADED)
+    }
+
+    /// 背景執行緒使用 MTA：不需要訊息迴圈（STA 執行緒若不處理訊息，會拖住對它廣播的其他行程）。
+    pub(crate) fn enter_mta() -> Option<Self> {
+        Self::enter(COINIT_MULTITHREADED)
+    }
+
+    fn enter(model: windows::Win32::System::Com::COINIT) -> Option<Self> {
+        // SAFETY: 呼叫標準 COM 初始化；若執行緒已初始化為相容/不相容模式皆正確分類處理。
+        let hr = unsafe { CoInitializeEx(None, model) };
         if hr.is_ok() {
             Some(Self {
                 should_uninit: true,
@@ -268,9 +283,297 @@ pub fn query_desktop_icon_layout(shell: Option<DesktopShellHandles>) -> Option<D
     }
 }
 
+/// 背景圖示查詢有新結果時投遞給 UI 執行緒的執行緒訊息（`WM_APP + 0x102`），只用來喚醒主迴圈。
+pub const WM_APP_DESKTOP_ICONS: u32 = WM_APP + 0x102;
+
+/// 桌面圖示變動偵測的基本輪詢間隔。
+const ICON_POLL_BASE: Duration = Duration::from_millis(2500);
+/// 長時間沒有變動時的最長輪詢間隔（指數退避上限）。使用者操作（拖移、重新排列、螢幕改變、
+/// 恢復顯示）都會立即查詢，因此閒置時拉長到 30 秒不影響反應速度，只減少對 Explorer 的跨行程呼叫。
+const ICON_POLL_MAX: Duration = Duration::from_secs(30);
+/// 連續幾次沒有變動後開始拉長間隔。
+const STABLE_POLLS_BEFORE_BACKOFF: u32 = 4;
+/// 結束時等待查詢執行緒的上限；Explorer 卡住時不等它（行程結束時系統回收）。
+const WATCHER_STOP_GRACE: Duration = Duration::from_millis(300);
+
+/// 下一次輪詢間隔：有變動時回到基本間隔，連續沒有變動時逐步加倍到上限（純函式，可單元測試）。
+#[must_use]
+pub fn next_icon_poll_interval(current: Duration, changed: bool, stable_polls: u32) -> Duration {
+    if changed {
+        ICON_POLL_BASE
+    } else if stable_polls >= STABLE_POLLS_BEFORE_BACKOFF {
+        current.saturating_mul(2).min(ICON_POLL_MAX)
+    } else {
+        current
+    }
+}
+
+#[derive(Default)]
+struct WatcherState {
+    stop: bool,
+    paused: bool,
+    /// 明確要求重新查詢的累計次數（拖移開始、重新排列、螢幕改變）
+    requested: u64,
+    /// 已完成的最後一次要求編號
+    completed: u64,
+    /// 尚未被 UI 執行緒取走的新結果（只在內容改變時產生）
+    pending: Option<Vec<RectI32>>,
+    /// 最近一次成功查詢的結果
+    latest: Vec<RectI32>,
+    /// 最近一次查詢是否成功（失敗時 `latest` 是較舊的結果，不能當成「最新」交給呼叫端）
+    last_query_ok: bool,
+    last_fp: Option<u64>,
+}
+
+struct WatcherShared {
+    state: Mutex<WatcherState>,
+    cv: Condvar,
+    /// `state.pending` 有值（讓 UI 執行緒每一幀免取鎖就能判斷）
+    has_pending: AtomicBool,
+}
+
+impl WatcherShared {
+    fn lock(&self) -> MutexGuard<'_, WatcherState> {
+        // 狀態只含純資料：即使另一端在持鎖時 panic，資料仍一致，繼續使用
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// 在背景執行緒查詢桌面圖示位置（`FP-13`／`A10`）。
+///
+/// Shell COM 是跨行程呼叫，Explorer 忙碌或卡住時可能阻塞數秒；過去在 UI 執行緒每 2.5 秒查詢一次，
+/// 會讓拖移小工具一起卡住。現在由獨立的 MTA 背景執行緒負責：
+/// - 定期輪詢（沒有變動時由 2.5 秒逐步退到 30 秒），只在內容改變時通知 UI 執行緒；
+/// - 暫停（隱藏、鎖定、睡眠、全螢幕）時完全不輪詢；
+/// - UI 執行緒只讀取快取結果，需要最新結果的使用者操作以 [`Self::refresh_blocking`] 設定等待上限。
+pub struct DesktopIconWatcher {
+    shared: Arc<WatcherShared>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl DesktopIconWatcher {
+    /// 在呼叫端（UI）執行緒上建立；新結果以 [`WM_APP_DESKTOP_ICONS`] 執行緒訊息喚醒呼叫端。
+    #[must_use]
+    pub fn spawn() -> Self {
+        // SAFETY: 無參數查詢目前執行緒 ID。
+        let ui_thread_id = unsafe { GetCurrentThreadId() };
+        let shared = Arc::new(WatcherShared {
+            state: Mutex::new(WatcherState::default()),
+            cv: Condvar::new(),
+            has_pending: AtomicBool::new(false),
+        });
+        let shared_bg = Arc::clone(&shared);
+        let handle = thread::Builder::new()
+            .name("deskkit-desktop-icons".to_string())
+            .spawn(move || watcher_loop(&shared_bg, ui_thread_id))
+            .ok();
+        if handle.is_none() {
+            tracing::warn!("無法建立桌面圖示查詢執行緒；小工具將不會自動避開桌面圖示");
+        }
+        Self { shared, handle }
+    }
+
+    /// 要求盡快重新查詢一次（不等待結果；結果改變時由 [`Self::take_update`] 取得）。
+    pub fn request_refresh(&self) {
+        let mut st = self.shared.lock();
+        st.requested = st.requested.wrapping_add(1);
+        drop(st);
+        self.shared.cv.notify_all();
+    }
+
+    /// 要求重新查詢並最多等待 `timeout`。回傳（目前已知的圖示矩形, 是否在時限內取得最新結果）。
+    /// Explorer 卡住時逾時並回傳上一次的結果，UI 執行緒最多停頓 `timeout`。
+    #[must_use]
+    pub fn refresh_blocking(&self, timeout: Duration) -> (Vec<RectI32>, bool) {
+        let mut st = self.shared.lock();
+        st.requested = st.requested.wrapping_add(1);
+        let target = st.requested;
+        self.shared.cv.notify_all();
+        if self.handle.is_none() {
+            return (st.latest.clone(), false);
+        }
+        let deadline = Instant::now() + timeout;
+        while st.completed < target && !st.stop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            st = self
+                .shared
+                .cv
+                .wait_timeout(st, deadline - now)
+                .map_or_else(|e| e.into_inner().0, |(guard, _)| guard);
+        }
+        let fresh = st.completed >= target && st.last_query_ok;
+        // 這次結果已直接交給呼叫端；不必再由主迴圈當作「變動」處理一次
+        if fresh {
+            st.pending = None;
+            self.shared.has_pending.store(false, Ordering::Release);
+        }
+        (st.latest.clone(), fresh)
+    }
+
+    /// 取走上次取用後的新結果（只在桌面圖示實際改變時有值）。
+    #[must_use]
+    pub fn take_update(&self) -> Option<Vec<RectI32>> {
+        // 每一幀都會呼叫：沒有新結果時不取鎖
+        if !self.shared.has_pending.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut st = self.shared.lock();
+        self.shared.has_pending.store(false, Ordering::Release);
+        st.pending.take()
+    }
+
+    /// 暫停或恢復定期輪詢；恢復時立即查詢一次（暫停期間圖示可能已改變）。
+    pub fn set_paused(&self, paused: bool) {
+        let mut st = self.shared.lock();
+        if st.paused == paused {
+            return;
+        }
+        st.paused = paused;
+        if !paused {
+            st.requested = st.requested.wrapping_add(1);
+        }
+        drop(st);
+        self.shared.cv.notify_all();
+    }
+}
+
+impl Drop for DesktopIconWatcher {
+    fn drop(&mut self) {
+        self.shared.lock().stop = true;
+        self.shared.cv.notify_all();
+        if let Some(handle) = self.handle.take() {
+            let started = Instant::now();
+            while !handle.is_finished() && started.elapsed() < WATCHER_STOP_GRACE {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                tracing::warn!("桌面圖示查詢仍在等待 Explorer 回應；不等待它結束");
+            }
+        }
+    }
+}
+
+fn watcher_loop(shared: &WatcherShared, ui_thread_id: u32) {
+    // 整條執行緒維持一個 MTA（不需訊息迴圈），避免每次查詢重新載入 COM；
+    // `query_desktop_icon_layout` 內的 STA 初始化會得到 `RPC_E_CHANGED_MODE` 並沿用此 MTA
+    let _com = ComScopeGuard::enter_mta();
+    let mut interval = ICON_POLL_BASE;
+    let mut stable_polls: u32 = 0;
+    // 下一次定期查詢的時間點：無關的喚醒（暫停切換、其他通知）不會把它往後推
+    let mut next_poll_at = Instant::now() + interval;
+    loop {
+        let target = {
+            let mut st = shared.lock();
+            loop {
+                if st.stop {
+                    return;
+                }
+                if st.requested != st.completed {
+                    break;
+                }
+                if st.paused {
+                    st = shared
+                        .cv
+                        .wait(st)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    continue;
+                }
+                let now = Instant::now();
+                if now >= next_poll_at {
+                    break;
+                }
+                let (guard, _) = shared
+                    .cv
+                    .wait_timeout(st, next_poll_at - now)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st = guard;
+            }
+            st.requested
+        };
+
+        // 可能阻塞（Explorer 忙碌）：只阻塞這條執行緒
+        let layout = query_desktop_icon_layout(None);
+
+        let mut st = shared.lock();
+        st.completed = target;
+        st.last_query_ok = layout.is_some();
+        let mut changed = false;
+        if let Some(layout) = layout {
+            let rects = layout.occupied_rects();
+            let fp = desktop_icon_fingerprint(&rects);
+            if st.last_fp != Some(fp) {
+                changed = true;
+                st.last_fp = Some(fp);
+                st.latest.clone_from(&rects);
+                st.pending = Some(rects);
+                shared.has_pending.store(true, Ordering::Release);
+            }
+        }
+        drop(st);
+        shared.cv.notify_all();
+        if changed {
+            // SAFETY: 投遞到建立者（UI）執行緒的訊息佇列；執行緒已結束時呼叫失敗並被忽略。
+            unsafe {
+                let _ =
+                    PostThreadMessageW(ui_thread_id, WM_APP_DESKTOP_ICONS, WPARAM(0), LPARAM(0));
+            }
+        }
+        stable_polls = if changed {
+            0
+        } else {
+            stable_polls.saturating_add(1)
+        };
+        interval = next_icon_poll_interval(interval, changed, stable_polls);
+        next_poll_at = Instant::now() + interval;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_interval_backs_off_when_stable_and_resets_on_change() {
+        let mut interval = ICON_POLL_BASE;
+        for polls in 1..STABLE_POLLS_BEFORE_BACKOFF {
+            interval = next_icon_poll_interval(interval, false, polls);
+            assert_eq!(interval, ICON_POLL_BASE);
+        }
+        interval = next_icon_poll_interval(interval, false, STABLE_POLLS_BEFORE_BACKOFF);
+        assert_eq!(interval, ICON_POLL_BASE * 2);
+        for polls in 0..10 {
+            interval =
+                next_icon_poll_interval(interval, false, STABLE_POLLS_BEFORE_BACKOFF + polls);
+        }
+        assert_eq!(interval, ICON_POLL_MAX);
+        assert_eq!(next_icon_poll_interval(interval, true, 0), ICON_POLL_BASE);
+    }
+
+    #[test]
+    fn watcher_answers_blocking_refresh_and_stops_promptly() {
+        let watcher = DesktopIconWatcher::spawn();
+        // 無頭 CI 上查詢失敗也必須在時限內回覆，不得卡住
+        let started = Instant::now();
+        let (rects, _fresh) = watcher.refresh_blocking(Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(6));
+        for r in &rects {
+            assert!(r.width > 0 && r.height > 0);
+        }
+        watcher.set_paused(true);
+        watcher.request_refresh();
+        watcher.set_paused(false);
+        let _ = watcher.take_update();
+        let stop_started = Instant::now();
+        drop(watcher);
+        assert!(stop_started.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn inflates_icon_rect_and_computes_stable_fingerprint() {

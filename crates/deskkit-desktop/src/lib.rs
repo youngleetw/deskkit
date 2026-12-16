@@ -37,8 +37,9 @@ pub use autostart::{
     query_startup_approval, set_autostart,
 };
 pub use desktop_icons::{
-    DesktopIconLayout, desktop_icon_fingerprint, enumerate_desktop_icon_rects, icon_cell_rect,
-    inflate_icon_rect, query_desktop_icon_layout,
+    DesktopIconLayout, DesktopIconWatcher, WM_APP_DESKTOP_ICONS, desktop_icon_fingerprint,
+    enumerate_desktop_icon_rects, icon_cell_rect, inflate_icon_rect, next_icon_poll_interval,
+    query_desktop_icon_layout,
 };
 pub use dpapi::WindowsDpapiCipher;
 pub use drop_preview::DropPreviewWindow;
@@ -47,7 +48,9 @@ pub use grid::{
 };
 pub use health_monitor::{
     HealthStatus, ProcessHealthLimits, ProcessHealthSnapshot, evaluate_process_health,
-    format_crash_log, install_crash_diagnostics_hook, sample_process_health,
+    format_crash_log, install_crash_diagnostics_hook, install_unhandled_exception_filter,
+    register_application_restart, sample_process_health, set_session_marker,
+    unregister_application_restart,
 };
 pub use host::{
     DesktopShellHandles, attach_parent_console, client_area_animations_enabled,

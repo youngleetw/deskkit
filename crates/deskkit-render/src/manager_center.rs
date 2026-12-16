@@ -253,6 +253,8 @@ pub struct ManagerWidgetEntry {
     pub status_note: Option<String>,
     /// 已啟用但載入失敗（可重試）；管理中心在該列提供「重試」與「開啟日誌資料夾」
     pub load_failed: bool,
+    /// 安全模式暫停載入的第三方小工具（`FP-18`）：「套件與診斷」該列提供「載入」逐一啟用，側邊欄圓點轉灰
+    pub safe_mode_paused: bool,
     /// 使用者在卡片上以快速切換動作（`mirrors_setting`）改過、因此卡片目前顯示可能與下方儲存值不同的設定鍵
     pub card_changed_settings: Vec<String>,
     /// 套件內容標記（例如版本與檔案雜湊）：改變時（重新安裝、升級）小工具庫的縮圖快取失效
@@ -434,6 +436,31 @@ pub struct ManagerCenterInput {
     pub fonts_dir: Option<PathBuf>,
     /// 上次儲存的管理中心視窗大小（DIP `(寬, 高)`；`None` 使用預設 820×580，對應 B1）
     pub window_size_dip: Option<(f32, f32)>,
+    /// 意外結束後的復原說明或安全模式提示（`FP-18`；`None` 不顯示）
+    pub recovery_notice: Option<ManagerRecoveryNotice>,
+}
+
+/// 小工具庫頂端的復原提示卡片內容（`FP-18`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagerRecoveryNotice {
+    /// 上一次執行意外結束；`when` 為給使用者看的發生時間（例如「今天 14:32」）
+    Recovered {
+        /// 發生時間
+        when: String,
+        /// 由 Windows 自動重新開啟（否則為使用者自行開啟）
+        auto_restarted: bool,
+        /// 當機資料夾有可開啟的報告（沒有就不顯示「顯示報告」）
+        has_reports: bool,
+    },
+    /// 連續意外結束，這次以安全模式啟動（暫停載入使用者安裝的第三方小工具）
+    SafeMode {
+        /// 連續意外結束的次數
+        crashes: u32,
+        /// 當機資料夾有可開啟的報告
+        has_reports: bool,
+        /// 安全模式中逐一載入後又意外結束時，最後載入的那個小工具 ID（保持暫停並標示「可能導致意外結束」）
+        suspect: Option<String>,
+    },
 }
 
 /// 「登入時自動啟動」開關的顯示狀態（由宿主從登錄檔讀回，管理中心不另存）。
@@ -552,6 +579,15 @@ pub enum ManagerHostEvent<'a> {
     },
     /// 使用者關閉首次使用的歡迎說明
     DismissWelcome,
+    /// 使用者關閉意外結束後的復原說明（`FP-18`）
+    DismissRecoveryNotice,
+    /// 開啟當機報告資料夾；資料夾不存在或開啟失敗時將白話原因填入 `error`
+    OpenCrashReports {
+        /// 開啟失敗時的提示訊息
+        error: &'a mut Option<String>,
+    },
+    /// 離開安全模式：重新載入使用者安裝的第三方小工具
+    ExitSafeMode,
     /// 每個影格詢問宿主是否有等待處理的結束或登出（`true` 時管理中心立即關閉、不播退場動畫，
     /// 讓宿主寫入資料並結束）
     ExitPending(&'a mut bool),
@@ -678,6 +714,16 @@ enum HitId {
     WidgetAction(usize, usize),
     WidgetUninstall(usize),
     WelcomeDismiss,
+    /// 復原提示卡片：「知道了」
+    RecoveryDismiss,
+    /// 復原提示卡片：「顯示報告」（開啟當機紀錄資料夾）
+    RecoveryOpenReports,
+    /// 安全模式提示卡片：「全部重新啟用」第三方小工具
+    RecoveryExitSafeMode,
+    /// 安全模式卡片「逐一載入…」：前往「套件與診斷」
+    RecoveryReviewWidgets,
+    /// 安全模式：載入可疑小工具以外的其餘暫停中小工具
+    RecoveryLoadOthers,
     RetryWidget(usize),
     /// 載入失敗列的「重新安裝…」（開啟資料夾選擇器）
     ReinstallWidget(usize),
@@ -981,6 +1027,12 @@ struct ManagerUiState {
     /// 注入的高對比系統色（`None` = 讀取系統）
     hc_palette: Option<HighContrastPalette>,
     show_welcome: bool,
+    /// 小工具庫頂端的復原或安全模式提示
+    recovery_notice: Option<ManagerRecoveryNotice>,
+    /// 復原提示正在播放關閉的收合動畫（結束後清除 `recovery_notice`）
+    recovery_dismissing: bool,
+    /// 收合動畫期間凍結的安全模式卡片資訊（見 `begin_recovery_dismiss`）
+    recovery_progress_frozen: Option<SafeModeProgress>,
     /// 顯示中的安裝同意面板
     consent: Option<ManagerConsentView>,
     /// 同意面板權限清單的捲動位移（DIP）
@@ -1254,6 +1306,9 @@ impl ManagerUiState {
             system_high_contrast: input.system_high_contrast,
             hc_palette: input.high_contrast_palette,
             show_welcome: input.show_welcome,
+            recovery_notice: input.recovery_notice.clone(),
+            recovery_dismissing: false,
+            recovery_progress_frozen: None,
             consent: input.pending_consent.clone(),
             consent_scroll: 0.0,
             consent_scroll_max: 0.0,
@@ -1436,6 +1491,11 @@ impl ManagerUiState {
                     | HitId::ReinstallWidget(_)
                     | HitId::WidgetUninstall(_)
                     | HitId::WelcomeDismiss
+                    | HitId::RecoveryDismiss
+                    | HitId::RecoveryOpenReports
+                    | HitId::RecoveryExitSafeMode
+                    | HitId::RecoveryReviewWidgets
+                    | HitId::RecoveryLoadOthers
             )
     }
 
@@ -1541,6 +1601,24 @@ impl ManagerUiState {
                 }
             }
         }
+    }
+
+    /// 開始關閉復原提示：淡出後收合（`paint_recovery_card` 在動畫結束時清除提示）。
+    fn begin_recovery_dismiss(&mut self) {
+        if self.recovery_notice.is_none() || self.recovery_dismissing {
+            return;
+        }
+        self.recovery_dismissing = true;
+        // 收合期間凍結卡片內容：「全部載入」會立即清除各列的暫停狀態，卡片不應在淡出途中換成別的文案
+        let suspect = match &self.recovery_notice {
+            Some(ManagerRecoveryNotice::SafeMode { suspect, .. }) => suspect.clone(),
+            _ => None,
+        };
+        self.recovery_progress_frozen = Some(safe_mode_progress(self, suspect.as_deref()));
+        let mut spring = SpringVal::new(1.0);
+        spring.set(0.0);
+        self.springs.insert(RECOVERY_SPRING.to_string(), spring);
+        self.animating = true;
     }
 
     fn step_animations(&mut self, now: Instant) -> bool {
@@ -2679,6 +2757,11 @@ impl WindowRuntime<'_, '_> {
                 live_changed = true;
             }
             HitId::WelcomeDismiss
+            | HitId::RecoveryDismiss
+            | HitId::RecoveryOpenReports
+            | HitId::RecoveryExitSafeMode
+            | HitId::RecoveryReviewWidgets
+            | HitId::RecoveryLoadOthers
             | HitId::RetryWidget(_)
             | HitId::OpenLogFolder
             | HitId::OpenStartupSettings
@@ -3767,12 +3850,71 @@ impl WindowRuntime<'_, '_> {
         self.ui.animating = true;
     }
 
+    /// 安全模式「載入其餘小工具」：逐一以「載入」的同一路徑允許並載入暫停中的小工具，
+    /// 可疑的那一個維持暫停。
+    fn load_paused_except_suspect(&mut self) {
+        // 逐一以「載入」的同一路徑允許並載入（可疑的那一個維持暫停）
+        let suspect = match &self.ui.recovery_notice {
+            Some(ManagerRecoveryNotice::SafeMode { suspect, .. }) => suspect.clone(),
+            _ => None,
+        };
+        let targets: Vec<usize> = self
+            .ui
+            .widgets
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                e.safe_mode_paused
+                    && e.enabled
+                    && suspect.as_deref() != Some(e.manifest.widget.id.as_str())
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for idx in targets {
+            self.handle_feedback_click(&HitId::RetryWidget(idx));
+        }
+        self.ui.status_banner =
+            Some("已載入其餘小工具；可能導致意外結束的那一個維持暫停。".to_string());
+    }
+
     /// 歡迎說明、載入失敗、復原解除安裝／重排與安裝同意面板的按鈕。
     fn handle_feedback_click(&mut self, hit: &HitId) {
         match hit {
             HitId::WelcomeDismiss => {
                 self.ui.show_welcome = false;
                 let _ = (self.on_event)(ManagerHostEvent::DismissWelcome);
+            }
+            HitId::RecoveryDismiss => {
+                self.ui.begin_recovery_dismiss();
+                let _ = (self.on_event)(ManagerHostEvent::DismissRecoveryNotice);
+            }
+            HitId::RecoveryReviewWidgets => {
+                // 「套件與診斷」的已安裝清單：被暫停的列各有「載入」按鈕
+                self.switch_tab(MANAGER_TAB_PACKAGES);
+            }
+            HitId::RecoveryLoadOthers => self.load_paused_except_suspect(),
+            HitId::RecoveryOpenReports => {
+                let mut error: Option<String> = None;
+                let _ = (self.on_event)(ManagerHostEvent::OpenCrashReports { error: &mut error });
+                if let Some(err) = error {
+                    self.ui.status_banner = Some(err);
+                }
+            }
+            HitId::RecoveryExitSafeMode => {
+                self.ui.begin_recovery_dismiss();
+                let _ = (self.on_event)(ManagerHostEvent::ExitSafeMode);
+                // 第三方小工具重新載入後，更新各列的「安全模式暫停」說明
+                let mut notes: BTreeMap<String, String> = BTreeMap::new();
+                let _ = (self.on_event)(ManagerHostEvent::QueryNotes(&mut notes));
+                for entry in &mut self.ui.widgets {
+                    entry.status_note = notes.get(&entry.manifest.widget.id).cloned();
+                    entry.load_failed = entry.load_failed && entry.status_note.is_some();
+                    entry.safe_mode_paused = false;
+                }
+                self.ui.status_banner = Some(
+                    "已載入所有小工具。若 10 分鐘內再次意外結束，DeskKit 會自動回到安全模式。"
+                        .to_string(),
+                );
             }
             HitId::OpenLogFolder => {
                 let mut error: Option<String> = None;
@@ -3798,6 +3940,7 @@ impl WindowRuntime<'_, '_> {
                     entry.status_note = notes.get(&entry.manifest.widget.id).cloned();
                     if entry.manifest.widget.id == id {
                         entry.load_failed = entry.load_failed && entry.status_note.is_some();
+                        entry.safe_mode_paused = false;
                         still_failed = entry.load_failed;
                     }
                 }
@@ -5917,6 +6060,9 @@ unsafe fn paint_manager_window(
                     ctx,
                     if selected {
                         colors.selected_text
+                    } else if entry.safe_mode_paused {
+                        // 安全模式暫停載入：灰色圓點（已啟用、但目前不在桌面上）
+                        colors.text_muted
                     } else {
                         colors.toggle_on
                     },
@@ -7405,6 +7551,425 @@ unsafe fn paint_welcome_card(
     Ok(y + card_h)
 }
 
+/// 復原提示卡片的最小高度（與歡迎說明以外的單列卡片同高）。
+const RECOVERY_CARD_MIN_H: f32 = 74.0;
+/// 復原提示卡片的徽章邊長：與小工具庫各列的徽章同尺寸，文字左緣與下方各列對齊。
+const RECOVERY_BADGE: f32 = 28.0;
+/// 標題列與說明每行的高度（13 pt 標題、11.5 pt 說明）。
+const RECOVERY_TITLE_LINE_H: f32 = 19.0;
+const RECOVERY_BODY_LINE_H: f32 = 16.0;
+/// 按鈕放在文字右側時，文字欄至少要有的寬度；不足時按鈕改排在說明下方（窄視窗）。
+const RECOVERY_MIN_TEXT_W: f32 = 240.0;
+/// 關閉時收合動畫的彈簧鍵。
+const RECOVERY_SPRING: &str = "recovery";
+/// 卡片高度的彈簧鍵（內容改變時平滑過渡）。
+const RECOVERY_HEIGHT_SPRING: &str = "recovery_h";
+
+/// 平滑插值：`x` 在 `[e0, e1]` 間由 0 平滑升到 1（兩端斜率為 0）。
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 復原提示徽章色：Apple systemOrange（深色主題用較亮的版本）。
+fn recovery_badge_color(colors: &ManagerColors) -> ColorRgba {
+    let dark_window = colors.window_bg.r + colors.window_bg.g + colors.window_bg.b < 1.5;
+    if colors.high_contrast {
+        colors.text_primary
+    } else if dark_window {
+        ColorRgba::new(1.0, 0.624, 0.039, 1.0)
+    } else {
+        ColorRgba::new(1.0, 0.584, 0.0, 1.0)
+    }
+}
+
+/// 安全模式已可結束時的徽章色：Apple systemGreen（深色主題用較亮的版本）。
+fn recovery_done_badge_color(colors: &ManagerColors) -> ColorRgba {
+    let dark_window = colors.window_bg.r + colors.window_bg.g + colors.window_bg.b < 1.5;
+    if colors.high_contrast {
+        colors.text_primary
+    } else if dark_window {
+        ColorRgba::new(0.188, 0.820, 0.345, 1.0)
+    } else {
+        ColorRgba::new(0.204, 0.780, 0.349, 1.0)
+    }
+}
+
+/// 復原提示卡片的文案、符號與按鈕（由右至左：最右為主要動作）。
+struct RecoveryCardContent {
+    title: &'static str,
+    body: String,
+    glyph: &'static str,
+    /// 徽章用綠色（已完成）而非橘色（需要注意）
+    badge_done: bool,
+    buttons: Vec<(HitId, &'static str, ButtonKind)>,
+}
+
+/// 安全模式卡片需要的即時資訊（由目前的小工具清單算出：使用者逐一載入後立即更新）。
+#[derive(Debug, Clone, Default)]
+struct SafeModeProgress {
+    /// 仍被暫停的已啟用第三方小工具數
+    paused: usize,
+    /// 上次載入後又意外結束的小工具名稱
+    suspect_name: Option<String>,
+}
+
+fn safe_mode_progress(ui: &ManagerUiState, suspect: Option<&str>) -> SafeModeProgress {
+    SafeModeProgress {
+        paused: ui
+            .widgets
+            .iter()
+            .filter(|e| e.safe_mode_paused && e.enabled)
+            .count(),
+        suspect_name: suspect.and_then(|id| {
+            ui.widgets
+                .iter()
+                .find(|e| e.manifest.widget.id == id && e.safe_mode_paused)
+                .map(|e| e.manifest.widget.name.clone())
+        }),
+    }
+}
+
+fn recovery_card_content(
+    notice: &ManagerRecoveryNotice,
+    progress: &SafeModeProgress,
+) -> RecoveryCardContent {
+    match notice {
+        ManagerRecoveryNotice::Recovered {
+            when,
+            auto_restarted,
+            has_reports,
+        } => {
+            // 純告知：「知道了」用一般按鈕，避免與歡迎說明的「開始使用」搶主要動作
+            let mut buttons = vec![(HitId::RecoveryDismiss, "知道了", ButtonKind::Normal)];
+            if *has_reports {
+                buttons.push((HitId::RecoveryOpenReports, "顯示報告", ButtonKind::Normal));
+            }
+            RecoveryCardContent {
+                title: if *auto_restarted {
+                    "DeskKit 已自動重新開啟"
+                } else {
+                    "DeskKit 已恢復運作"
+                },
+                body: format!("{when} 意外結束。\n桌面版面與所有設定都已保留。"),
+                glyph: "refresh",
+                badge_done: false,
+                buttons,
+            }
+        }
+        // 全部都已逐一載入：剩下的就是結束安全模式
+        ManagerRecoveryNotice::SafeMode { has_reports, .. } if progress.paused == 0 => {
+            let mut buttons = vec![(
+                HitId::RecoveryExitSafeMode,
+                "結束安全模式",
+                ButtonKind::Primary,
+            )];
+            if *has_reports {
+                buttons.push((HitId::RecoveryOpenReports, "顯示報告", ButtonKind::Normal));
+            }
+            RecoveryCardContent {
+                title: "所有小工具都已載入",
+                body: "結束安全模式後，DeskKit 會再觀察 10 分鐘；\n期間若意外結束，會自動回到安全模式。"
+                    .to_string(),
+                glyph: "checkmark",
+                badge_done: true,
+                buttons,
+            }
+        }
+        ManagerRecoveryNotice::SafeMode {
+            crashes,
+            has_reports,
+            ..
+        } => {
+            // 主要動作是安全的「逐一檢查…」；「全部載入」是可能重現問題的選擇，只做一般按鈕
+            // 已找出可疑的小工具：「全部載入」會把它一起載入而可能再當機——改為只載入其餘的
+            let load_all = if progress.suspect_name.is_some() {
+                (
+                    HitId::RecoveryLoadOthers,
+                    "載入其餘小工具",
+                    ButtonKind::Normal,
+                )
+            } else {
+                (HitId::RecoveryExitSafeMode, "全部載入", ButtonKind::Normal)
+            };
+            let mut buttons = vec![
+                (
+                    HitId::RecoveryReviewWidgets,
+                    "逐一檢查…",
+                    ButtonKind::Primary,
+                ),
+                load_all,
+            ];
+            if *has_reports {
+                buttons.push((HitId::RecoveryOpenReports, "顯示報告", ButtonKind::Normal));
+            }
+            let n = progress.paused;
+            let body = match &progress.suspect_name {
+                Some(name) => {
+                    format!("載入「{name}」後又意外結束，已讓它維持暫停。\n內建小工具照常運作。")
+                }
+                None => format!(
+                    "因連續 {crashes} 次意外結束，已暫停你另外安裝的 {n} 個小工具。\n內建小工具照常運作。"
+                ),
+            };
+            RecoveryCardContent {
+                title: "DeskKit 正在安全模式中執行",
+                body,
+                glyph: "pause",
+                badge_done: false,
+                buttons,
+            }
+        }
+    }
+}
+
+/// 意外結束後的復原說明，或安全模式提示（`FP-18`）。位於小工具庫頂端；回傳下一個區塊的 Y 座標
+/// （已含卡片間距）與卡片是否仍要保留（關閉的收合動畫結束後為 `false`）。
+///
+/// 版面：左側 28 DIP 橘色徽章（復原：順時針箭頭；安全模式：暫停），文字左緣與下方各列對齊；
+/// 按鈕在右側垂直置中，文字欄不足 240 DIP 時（窄視窗）改排在說明下方靠右。卡片高度依說明
+/// 實際換行行數計算，任何寬度都不會裁切文字。關閉時先淡出再收合，下方內容平滑上移。
+#[allow(clippy::too_many_lines)]
+unsafe fn paint_recovery_card(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    notice: &ManagerRecoveryNotice,
+    y: f32,
+) -> Result<(f32, bool), RenderError> {
+    let reveal = if ui.recovery_dismissing {
+        ui.spring_value(RECOVERY_SPRING, 1.0).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if reveal < 0.01 {
+        ui.recovery_dismissing = false;
+        ui.recovery_progress_frozen = None;
+        ui.springs.remove(RECOVERY_SPRING);
+        ui.springs.remove(RECOVERY_HEIGHT_SPRING);
+        return Ok((y, false));
+    }
+    let suspect = match notice {
+        ManagerRecoveryNotice::SafeMode { suspect, .. } => suspect.as_deref(),
+        ManagerRecoveryNotice::Recovered { .. } => None,
+    };
+    let progress = ui
+        .recovery_progress_frozen
+        .clone()
+        .unwrap_or_else(|| safe_mode_progress(ui, suspect));
+    let content = recovery_card_content(notice, &progress);
+    let text_left = page.x0 + CARD_PAD + RECOVERY_BADGE + 12.0;
+    let button_widths: f32 = content
+        .buttons
+        .iter()
+        .map(|(_, label, _)| button_width(page.dwrite(), label) + 8.0)
+        .sum::<f32>()
+        - 8.0;
+    let inline_text_right = page.x1 - CARD_PAD - button_widths - 16.0;
+    let buttons_inline = inline_text_right - text_left >= RECOVERY_MIN_TEXT_W;
+    let text_right = if buttons_inline {
+        inline_text_right
+    } else {
+        page.x1 - CARD_PAD
+    };
+    let body_lines = content
+        .body
+        .split('\n')
+        .map(|line| {
+            measure_wrapped_lines(page.dwrite(), line, 11.5, 400, text_right - text_left).max(1)
+        })
+        .sum::<u32>();
+    #[allow(clippy::cast_precision_loss)]
+    let body_h = body_lines as f32 * RECOVERY_BODY_LINE_H;
+    let text_h = RECOVERY_TITLE_LINE_H + 2.0 + body_h;
+    let button_row_h = if buttons_inline {
+        0.0
+    } else {
+        10.0 + CONTROL_H
+    };
+    let target_h = (text_h + button_row_h + 2.0 * CARD_PAD).max(RECOVERY_CARD_MIN_H);
+    // 內容改變（例如最後一個小工具載入後按鈕改為並排）時高度平滑過渡，下方內容不跳動
+    let card_h = {
+        let spring = ui
+            .springs
+            .entry(RECOVERY_HEIGHT_SPRING.to_string())
+            .or_insert_with(|| SpringVal::new(target_h));
+        if (spring.target - target_h).abs() > 0.25 {
+            spring.set(target_h);
+            ui.animating = true;
+        }
+        spring.current
+    };
+    let resizing = (card_h - target_h).abs() > 0.25;
+    // 兩段式關閉：前 35% 只淡出，30% 之後才收合高度（下方內容在卡片幾乎透明後才上移）
+    let progress_out = 1.0 - reveal;
+    let opacity = 1.0 - smoothstep(0.0, 0.35, progress_out);
+    let height_k = 1.0 - smoothstep(0.3, 1.0, progress_out);
+    let shown_h = card_h * height_k;
+    // 文字區塊（與並排的按鈕）在按鈕列以外的高度內垂直置中；-0.5 DIP 補償字型上方留白的光學偏低
+    let text_top = y + (card_h - button_row_h - text_h) * 0.5 - 0.5;
+
+    // SAFETY: 呼叫端確保位於有效繪製階段；`PushLayer`/`PushAxisAlignedClip` 與下方的 `Pop` 成對。
+    unsafe {
+        let animating = reveal < 0.999 || resizing;
+        if animating {
+            let bounds = D2D_RECT_F {
+                left: page.x0 - 2.0,
+                top: y - 2.0,
+                right: page.x1 + 2.0,
+                bottom: y + shown_h + 2.0,
+            };
+            page.ctx
+                .PushAxisAlignedClip(&raw const bounds, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: bounds,
+                geometricMask: std::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            page.ctx.PushLayer(&raw const params, None);
+            let mut owned = params;
+            std::mem::ManuallyDrop::drop(&mut owned.geometricMask);
+            std::mem::ManuallyDrop::drop(&mut owned.opacityBrush);
+        }
+        let painted = paint_recovery_card_body(
+            page,
+            ui,
+            &content,
+            RecoveryCardGeometry {
+                y,
+                card_h,
+                text_left,
+                text_right,
+                text_top,
+                body_h,
+                buttons_inline,
+                interactive: !ui.recovery_dismissing,
+            },
+        );
+        if animating {
+            page.ctx.PopLayer();
+            page.ctx.PopAxisAlignedClip();
+        }
+        painted?;
+    }
+    Ok((y + shown_h + GROUP_GAP * height_k, true))
+}
+
+/// 復原提示卡片的排版結果（[`paint_recovery_card`] 算好後交給 [`paint_recovery_card_body`]）。
+#[derive(Debug, Clone, Copy)]
+struct RecoveryCardGeometry {
+    y: f32,
+    card_h: f32,
+    text_left: f32,
+    text_right: f32,
+    text_top: f32,
+    body_h: f32,
+    buttons_inline: bool,
+    /// 收合動畫期間不接受點擊
+    interactive: bool,
+}
+
+unsafe fn paint_recovery_card_body(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    content: &RecoveryCardContent,
+    g: RecoveryCardGeometry,
+) -> Result<(), RenderError> {
+    let y = g.y;
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        page.card(y, g.card_h)?;
+        // 徽章與文字區塊（標題列）同一垂直中心；按鈕排在下方時徽章對齊文字區塊
+        let text_h = RECOVERY_TITLE_LINE_H + 2.0 + g.body_h;
+        let badge_cy = g.text_top + text_h * 0.5;
+        let badge_rect = D2D_RECT_F {
+            left: page.x0 + CARD_PAD,
+            top: badge_cy - RECOVERY_BADGE * 0.5,
+            right: page.x0 + CARD_PAD + RECOVERY_BADGE,
+            bottom: badge_cy + RECOVERY_BADGE * 0.5,
+        };
+        draw_squircle_badge(
+            page.ctx,
+            badge_rect,
+            7.0,
+            if content.badge_done {
+                recovery_done_badge_color(page.colors)
+            } else {
+                recovery_badge_color(page.colors)
+            },
+            page.colors,
+        )?;
+        // 18 DIP 符號置於 28 DIP 徽章內（與側邊欄、各列徽章的光學比例一致）
+        let glyph_rect = D2D_RECT_F {
+            left: badge_rect.left + 5.0,
+            top: badge_rect.top + 5.0,
+            right: badge_rect.right - 5.0,
+            bottom: badge_rect.bottom - 5.0,
+        };
+        crate::icons::draw_vector_icon(
+            page.ctx,
+            page.gpu,
+            page.stroke,
+            content.glyph,
+            glyph_rect,
+            page.colors.badge_glyph(),
+        )?;
+
+        // 按鈕：主要動作在最右，其餘依序往左（與 macOS 對話框順序一致）
+        let btn_top = if g.buttons_inline {
+            badge_cy - CONTROL_H * 0.5
+        } else {
+            y + g.card_h - CARD_PAD - CONTROL_H
+        };
+        let mut right = page.x1 - CARD_PAD;
+        for (id, label, kind) in &content.buttons {
+            let hovered = g.interactive && ui.hovered.as_ref() == Some(id);
+            let rect = page.button_right(right, btn_top, CONTROL_H, label, *kind, hovered)?;
+            right = rect.left - 8.0;
+            if g.interactive {
+                ui.hits.push(HitZone {
+                    id: id.clone(),
+                    rect,
+                });
+            }
+        }
+
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            content.title,
+            13.0,
+            600,
+            D2D_RECT_F {
+                left: g.text_left,
+                top: g.text_top,
+                right: g.text_right,
+                bottom: g.text_top + RECOVERY_TITLE_LINE_H,
+            },
+            page.colors.text_primary,
+            0,
+        )?;
+        let body_top = g.text_top + RECOVERY_TITLE_LINE_H + 2.0;
+        draw_ui_paragraph(
+            page.ctx,
+            page.dwrite(),
+            &content.body,
+            11.5,
+            D2D_RECT_F {
+                left: g.text_left,
+                top: body_top,
+                right: g.text_right,
+                bottom: body_top + g.body_h,
+            },
+            page.colors.text_secondary,
+        )?;
+    }
+    Ok(())
+}
+
 /// 沒有任何小工具顯示在桌面時的空狀態引導卡片（對應 B7）。回傳卡片底端的 Y 座標。
 unsafe fn paint_empty_state_card(page: &PageCtx<'_>, y: f32) -> Result<f32, RenderError> {
     let card_h = ROW_H_CAPTION + 10.0;
@@ -7628,6 +8193,288 @@ unsafe fn paint_autostart_group(
         Ok(y + ROW_H)
     }
 }
+/// 「套件與診斷」的小工具列（`indices` 為 `ui.widgets` 的索引，依序排在同一張卡片內）。
+/// 回傳卡片底端的 Y 座標（加上 `footer_h` 預留給呼叫端在卡片底部繪製的內容）。
+#[allow(clippy::too_many_lines)]
+unsafe fn paint_installed_rows(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    indices: &[usize],
+    mut y: f32,
+    footer_h: f32,
+) -> Result<f32, RenderError> {
+    let list_h: f32 = indices
+        .iter()
+        .filter_map(|&i| ui.widgets.get(i))
+        .map(installed_row_height)
+        .sum();
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        page.card(y, list_h + footer_h)?;
+        let chevron_x = page.x1 - CARD_PAD - 3.0;
+        let chevron_b = solid(page.ctx, page.colors.text_muted)?;
+        for (n, &i) in indices.iter().enumerate() {
+            let Some(entry) = ui.widgets.get(i) else {
+                continue;
+            };
+            draw_widget_badge(
+                page.ctx,
+                page.gpu,
+                page.stroke,
+                &entry.manifest,
+                D2D_RECT_F {
+                    left: page.x0 + CARD_PAD,
+                    top: y + 10.0,
+                    right: page.x0 + CARD_PAD + 20.0,
+                    bottom: y + 30.0,
+                },
+                page.colors,
+            )?;
+            // 列尾：無法顯示時說明原因，否則顯示版本；整列點擊後進入該小工具的設定頁。
+            // 載入失敗時改為「移除」「重新安裝…」「重試」與「日誌」按鈕（點擊範圍後加入，優先於整列），
+            // 原因寫在名稱下方，指向的就是這一列上的按鈕
+            let failed = entry.load_failed && entry.enabled;
+            // 安全模式中上次載入後又意外結束的那一個：保持暫停並提醒，提供「仍要載入」與「解除安裝」
+            let suspect =
+                entry.safe_mode_paused && is_recovery_suspect(ui, &entry.manifest.widget.id);
+            let mut row_buttons: Vec<HitZone> = Vec::new();
+            let mut trailing_right = chevron_x - 14.0;
+            if suspect {
+                // 列仍可點擊進入設定頁：按鈕排在 chevron 左側
+                let mut right = chevron_x - 14.0;
+                for (id, label, kind) in [
+                    (
+                        HitId::WidgetUninstall(i),
+                        deskkit_common::ui_copy::LABEL_UNINSTALL,
+                        ButtonKind::Destructive,
+                    ),
+                    (HitId::RetryWidget(i), "仍要載入", ButtonKind::Normal),
+                ] {
+                    let hovered = ui.hovered.as_ref() == Some(&id);
+                    let rect = page.button_right(right, y, ROW_H, label, kind, hovered)?;
+                    right = rect.left - 8.0;
+                    row_buttons.push(HitZone { id, rect });
+                }
+                trailing_right = right - 2.0;
+            } else if failed {
+                let mut right = page.x1 - CARD_PAD;
+                for (id, label, kind) in [
+                    (
+                        HitId::WidgetUninstall(i),
+                        deskkit_common::ui_copy::LABEL_UNINSTALL,
+                        ButtonKind::Destructive,
+                    ),
+                    (
+                        HitId::ReinstallWidget(i),
+                        deskkit_common::ui_copy::LABEL_REINSTALL,
+                        ButtonKind::Normal,
+                    ),
+                    (HitId::RetryWidget(i), "重試", ButtonKind::Normal),
+                    (HitId::OpenLogFolder, "日誌", ButtonKind::Normal),
+                ] {
+                    let hovered = ui.hovered.as_ref() == Some(&id);
+                    let rect = page.button_right(right, y, ROW_H, label, kind, hovered)?;
+                    right = rect.left - 8.0;
+                    row_buttons.push(HitZone { id, rect });
+                }
+                trailing_right = right - 2.0;
+            } else if entry.safe_mode_paused && entry.enabled {
+                // 安全模式：逐一載入第三方小工具（找出造成意外結束的那一個）
+                let id = HitId::RetryWidget(i);
+                let hovered = ui.hovered.as_ref() == Some(&id);
+                // 列仍可點擊進入設定頁：按鈕放在 chevron 左側，保留導覽提示
+                let rect = page.button_right(
+                    chevron_x - 14.0,
+                    y,
+                    ROW_H,
+                    "載入",
+                    ButtonKind::Normal,
+                    hovered,
+                )?;
+                trailing_right = rect.left - 10.0;
+                row_buttons.push(HitZone { id, rect });
+            }
+            let note = entry.status_note.as_deref().filter(|_| entry.enabled);
+            let (trailing, trailing_color) = match note {
+                Some(_) if failed => ("載入失敗".to_string(), page.colors.danger_text),
+                // 提醒用橘色（紅色只留給「解除安裝」這個破壞性動作）
+                _ if suspect => (
+                    "可能導致意外結束".to_string(),
+                    recovery_badge_color(page.colors),
+                ),
+                // 安全模式暫停是刻意的狀態，不是錯誤：用次要文字色（組名已說明是安全模式）
+                _ if entry.safe_mode_paused && entry.enabled => {
+                    ("已暫停".to_string(), page.colors.text_secondary)
+                }
+                Some(note) => (note.to_string(), page.colors.danger_text),
+                None => (
+                    entry.manifest.widget.version.to_string(),
+                    page.colors.text_secondary,
+                ),
+            };
+            let name_w = measure_ui_text(page.dwrite(), &entry.manifest.widget.name, 13.0, 400);
+            let name_left = page.x0 + CARD_PAD + 30.0;
+            draw_ui_text(
+                page.ctx,
+                page.dwrite(),
+                &entry.manifest.widget.name,
+                13.0,
+                400,
+                D2D_RECT_F {
+                    left: name_left,
+                    top: y,
+                    right: trailing_right - 2.0,
+                    bottom: y + ROW_H,
+                },
+                page.colors.text_primary,
+                0,
+            )?;
+            let row_h = installed_row_height(entry);
+            if failed {
+                // 載入失敗的白話原因（不受信任、版本不相容、檔案損毀…）顯示在名稱下方，最多兩行
+                if let Some(reason) = note {
+                    draw_ui_paragraph(
+                        page.ctx,
+                        page.dwrite(),
+                        reason,
+                        11.5,
+                        D2D_RECT_F {
+                            left: name_left,
+                            top: y + ROW_H - 8.0,
+                            right: page.x1 - CARD_PAD,
+                            bottom: y + row_h - 6.0,
+                        },
+                        page.colors.text_secondary,
+                    )?;
+                }
+            }
+            draw_ui_text(
+                page.ctx,
+                page.dwrite(),
+                &trailing,
+                13.0,
+                400,
+                D2D_RECT_F {
+                    left: name_left + name_w + 16.0,
+                    top: y,
+                    right: trailing_right,
+                    bottom: y + ROW_H,
+                },
+                trailing_color,
+                2,
+            )?;
+            if !failed {
+                let mid = y + ROW_H * 0.5;
+                for dir in [-1.0_f32, 1.0] {
+                    page.ctx.DrawLine(
+                        Vector2 {
+                            X: chevron_x - 4.0,
+                            Y: mid + 4.0 * dir,
+                        },
+                        Vector2 {
+                            X: chevron_x,
+                            Y: mid,
+                        },
+                        &chevron_b,
+                        1.4,
+                        page.stroke,
+                    );
+                }
+            }
+            ui.hits.push(HitZone {
+                id: HitId::NavTab(MANAGER_FIRST_WIDGET_TAB + i),
+                rect: D2D_RECT_F {
+                    left: page.x0,
+                    top: y,
+                    right: page.x1,
+                    bottom: y + row_h,
+                },
+            });
+            ui.hits.extend(row_buttons);
+            y += row_h;
+            if n + 1 < indices.len() {
+                let hb = solid(page.ctx, page.colors.hairline)?;
+                page.ctx.DrawLine(
+                    Vector2 {
+                        X: name_left,
+                        Y: y - 0.5,
+                    },
+                    Vector2 {
+                        X: page.x1 - CARD_PAD,
+                        Y: y - 0.5,
+                    },
+                    &hb,
+                    1.0,
+                    None,
+                );
+            }
+        }
+    }
+    Ok(y)
+}
+
+/// 安全模式的「已暫停（N）」群組：被暫停的第三方小工具各自可「載入」，卡片底部說明內建小工具
+/// 照常運作，並提供「全部載入並結束安全模式」。回傳下一個區塊的 Y 座標（已含群組間距）。
+unsafe fn paint_paused_group(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    paused: &[usize],
+    y: f32,
+) -> Result<f32, RenderError> {
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        let y = page.group_header(&format!("已暫停（{}）", paused.len()), y)?;
+        let rows_bottom = paint_installed_rows(page, ui, paused, y, ROW_H_CAPTION)?;
+        page.divider(rows_bottom)?;
+        // 可疑的小工具已找出時只載入其餘的（避免一鍵重現當機）；否則全部載入並結束安全模式
+        let suspect_listed = paused
+            .iter()
+            .filter_map(|&i| ui.widgets.get(i))
+            .any(|e| is_recovery_suspect(ui, &e.manifest.widget.id));
+        let (id, label, title, caption) = if suspect_listed {
+            (
+                HitId::RecoveryLoadOthers,
+                "載入其餘",
+                "載入其餘小工具",
+                "可能導致意外結束的小工具會維持暫停",
+            )
+        } else {
+            (
+                HitId::RecoveryExitSafeMode,
+                "全部載入",
+                "結束安全模式",
+                "載入所有暫停的小工具；10 分鐘內若再意外結束會自動回到安全模式",
+            )
+        };
+        let btn = page.button_right(
+            page.x1 - CARD_PAD,
+            rows_bottom,
+            ROW_H_CAPTION,
+            label,
+            ButtonKind::Normal,
+            ui.hovered.as_ref() == Some(&id),
+        )?;
+        ui.hits.push(HitZone { id, rect: btn });
+        page.row_label(
+            rows_bottom,
+            ROW_H_CAPTION,
+            btn.left - 12.0,
+            title,
+            caption,
+            page.colors.text_secondary,
+        )?;
+        Ok(rows_bottom + ROW_H_CAPTION + GROUP_GAP)
+    }
+}
+
+/// 安全模式中，這個小工具是否就是上次載入後又意外結束的那一個。
+fn is_recovery_suspect(ui: &ManagerUiState, widget_id: &str) -> bool {
+    matches!(
+        &ui.recovery_notice,
+        Some(ManagerRecoveryNotice::SafeMode { suspect: Some(id), .. }) if id == widget_id
+    )
+}
+
 /// 分頁 1：套件安裝、已安裝清單與診斷。回傳內容底端的 Y 座標。
 #[allow(clippy::too_many_lines)]
 unsafe fn paint_tab_packages_and_health(
@@ -7637,6 +8484,18 @@ unsafe fn paint_tab_packages_and_health(
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
         let mut y = page.header(SYS_NAV_LABELS[MANAGER_TAB_PACKAGES], ui)?;
+
+        // 安全模式（`FP-18`）：被暫停的第三方小工具集中在頁首一組，逐一載入或全部載入並結束安全模式
+        let paused: Vec<usize> = ui
+            .widgets
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.safe_mode_paused && e.enabled)
+            .map(|(i, _)| i)
+            .collect();
+        if !paused.is_empty() {
+            y = paint_paused_group(page, ui, &paused, y)?;
+        }
 
         // 安裝（背景工作進行中時按鈕顯示進度且不接受點擊）
         let busy = ui.busy_task.is_some();
@@ -7692,162 +8551,13 @@ unsafe fn paint_tab_packages_and_health(
         // 自訂類別管理（置於「已安裝」清單上方，無須捲過 20+ 套件即可即時新增／改名／刪除）
         y = paint_custom_categories_card(page, ui, y)?;
 
-        // 已安裝
-        if !ui.widgets.is_empty() {
+        // 已安裝（安全模式暫停的第三方小工具另成一組，排在頁首，見上方）
+        let installed: Vec<usize> = (0..ui.widgets.len())
+            .filter(|i| !paused.contains(i))
+            .collect();
+        if !installed.is_empty() {
             y = page.group_header("已安裝", y)?;
-            let list_h: f32 = ui.widgets.iter().map(installed_row_height).sum();
-            page.card(y, list_h)?;
-            let chevron_x = page.x1 - CARD_PAD - 3.0;
-            let chevron_b = solid(page.ctx, page.colors.text_muted)?;
-            for (i, entry) in ui.widgets.iter().enumerate() {
-                draw_widget_badge(
-                    page.ctx,
-                    page.gpu,
-                    page.stroke,
-                    &entry.manifest,
-                    D2D_RECT_F {
-                        left: page.x0 + CARD_PAD,
-                        top: y + 10.0,
-                        right: page.x0 + CARD_PAD + 20.0,
-                        bottom: y + 30.0,
-                    },
-                    page.colors,
-                )?;
-                // 列尾：無法顯示時說明原因，否則顯示版本；整列點擊後進入該小工具的設定頁。
-                // 載入失敗時改為「移除」「重新安裝…」「重試」與「日誌」按鈕（點擊範圍後加入，優先於整列），
-                // 原因寫在名稱下方，指向的就是這一列上的按鈕
-                let failed = entry.load_failed && entry.enabled;
-                let mut row_buttons: Vec<HitZone> = Vec::new();
-                let mut trailing_right = chevron_x - 14.0;
-                if failed {
-                    let mut right = page.x1 - CARD_PAD;
-                    for (id, label, kind) in [
-                        (
-                            HitId::WidgetUninstall(i),
-                            deskkit_common::ui_copy::LABEL_UNINSTALL,
-                            ButtonKind::Destructive,
-                        ),
-                        (
-                            HitId::ReinstallWidget(i),
-                            deskkit_common::ui_copy::LABEL_REINSTALL,
-                            ButtonKind::Normal,
-                        ),
-                        (HitId::RetryWidget(i), "重試", ButtonKind::Normal),
-                        (HitId::OpenLogFolder, "日誌", ButtonKind::Normal),
-                    ] {
-                        let hovered = ui.hovered.as_ref() == Some(&id);
-                        let rect = page.button_right(right, y, ROW_H, label, kind, hovered)?;
-                        right = rect.left - 8.0;
-                        row_buttons.push(HitZone { id, rect });
-                    }
-                    trailing_right = right - 2.0;
-                }
-                let note = entry.status_note.as_deref().filter(|_| entry.enabled);
-                let (trailing, trailing_color) = match note {
-                    Some(_) if failed => ("載入失敗".to_string(), page.colors.danger_text),
-                    Some(note) => (note.to_string(), page.colors.danger_text),
-                    None => (
-                        entry.manifest.widget.version.to_string(),
-                        page.colors.text_secondary,
-                    ),
-                };
-                let name_w = measure_ui_text(page.dwrite(), &entry.manifest.widget.name, 13.0, 400);
-                let name_left = page.x0 + CARD_PAD + 30.0;
-                draw_ui_text(
-                    page.ctx,
-                    page.dwrite(),
-                    &entry.manifest.widget.name,
-                    13.0,
-                    400,
-                    D2D_RECT_F {
-                        left: name_left,
-                        top: y,
-                        right: trailing_right - 2.0,
-                        bottom: y + ROW_H,
-                    },
-                    page.colors.text_primary,
-                    0,
-                )?;
-                let row_h = installed_row_height(entry);
-                if failed {
-                    // 載入失敗的白話原因（不受信任、版本不相容、檔案損毀…）顯示在名稱下方，最多兩行
-                    if let Some(reason) = note {
-                        draw_ui_paragraph(
-                            page.ctx,
-                            page.dwrite(),
-                            reason,
-                            11.5,
-                            D2D_RECT_F {
-                                left: name_left,
-                                top: y + ROW_H - 8.0,
-                                right: page.x1 - CARD_PAD,
-                                bottom: y + row_h - 6.0,
-                            },
-                            page.colors.text_secondary,
-                        )?;
-                    }
-                }
-                draw_ui_text(
-                    page.ctx,
-                    page.dwrite(),
-                    &trailing,
-                    13.0,
-                    400,
-                    D2D_RECT_F {
-                        left: name_left + name_w + 16.0,
-                        top: y,
-                        right: trailing_right,
-                        bottom: y + ROW_H,
-                    },
-                    trailing_color,
-                    2,
-                )?;
-                if !failed {
-                    let mid = y + ROW_H * 0.5;
-                    for dir in [-1.0_f32, 1.0] {
-                        page.ctx.DrawLine(
-                            Vector2 {
-                                X: chevron_x - 4.0,
-                                Y: mid + 4.0 * dir,
-                            },
-                            Vector2 {
-                                X: chevron_x,
-                                Y: mid,
-                            },
-                            &chevron_b,
-                            1.4,
-                            page.stroke,
-                        );
-                    }
-                }
-                ui.hits.push(HitZone {
-                    id: HitId::NavTab(MANAGER_FIRST_WIDGET_TAB + i),
-                    rect: D2D_RECT_F {
-                        left: page.x0,
-                        top: y,
-                        right: page.x1,
-                        bottom: y + row_h,
-                    },
-                });
-                ui.hits.extend(row_buttons);
-                y += row_h;
-                if i + 1 < ui.widgets.len() {
-                    let hb = solid(page.ctx, page.colors.hairline)?;
-                    page.ctx.DrawLine(
-                        Vector2 {
-                            X: name_left,
-                            Y: y - 0.5,
-                        },
-                        Vector2 {
-                            X: page.x1 - CARD_PAD,
-                            Y: y - 0.5,
-                        },
-                        &hb,
-                        1.0,
-                        None,
-                    );
-                }
-            }
+            y = paint_installed_rows(page, ui, &installed, y, 0.0)?;
             y += GROUP_GAP;
         }
 
@@ -8071,7 +8781,10 @@ unsafe fn paint_tab_widget_detail(
 
         // 卡片 A：顯示開關 + 尺寸 + 類別標籤
         let note = entry.status_note.as_deref().filter(|_| entry.enabled);
+        let paused = entry.safe_mode_paused && entry.enabled;
         let (caption, caption_color) = match note {
+            // 安全模式暫停是刻意的狀態，不是錯誤：次要文字色，旁邊直接提供「載入」
+            _ if paused => ("安全模式：已暫停載入", colors.text_secondary),
             Some(note) => (note, colors.danger_text),
             None => (manifest.widget.description.as_str(), colors.text_secondary),
         };
@@ -8124,7 +8837,37 @@ unsafe fn paint_tab_widget_detail(
             &format!("w_en:{w_idx}"),
             if entry.enabled { 1.0 } else { 0.0 },
         );
-        page.toggle_row(y, "顯示在桌面", caption, caption_color, en_anim)?;
+        let load_btn = if paused {
+            let toggle_x = page.x1 - CARD_PAD - TOGGLE_W;
+            let id = HitId::RetryWidget(w_idx);
+            let btn = page.button_right(
+                toggle_x - 12.0,
+                y,
+                enable_h,
+                "載入",
+                ButtonKind::Normal,
+                ui.hovered.as_ref() == Some(&id),
+            )?;
+            page.row_label(
+                y,
+                enable_h,
+                btn.left - 12.0,
+                "顯示在桌面",
+                caption,
+                caption_color,
+            )?;
+            draw_mac_toggle(
+                page.ctx,
+                toggle_x,
+                y + (enable_h - TOGGLE_H) * 0.5,
+                en_anim,
+                colors,
+            )?;
+            Some(HitZone { id, rect: btn })
+        } else {
+            page.toggle_row(y, "顯示在桌面", caption, caption_color, en_anim)?;
+            None
+        };
         ui.hits.push(HitZone {
             id: HitId::WidgetEnabledToggle(w_idx),
             rect: D2D_RECT_F {
@@ -8134,6 +8877,8 @@ unsafe fn paint_tab_widget_detail(
                 bottom: y + enable_h,
             },
         });
+        // 後加入的命中區優先：「載入」按鈕蓋過整列的開關
+        ui.hits.extend(load_btn);
         y += enable_h;
         if !size_labels.is_empty() {
             page.divider(y)?;
@@ -10741,6 +11486,7 @@ mod tests {
             config_values: BTreeMap::new(),
             status_note: None,
             load_failed: false,
+            safe_mode_paused: false,
             card_changed_settings: Vec::new(),
             content_tag: String::new(),
             tone_override: None,
@@ -11235,6 +11981,7 @@ mod tests {
                 imported_fonts: Vec::new(),
                 fonts_dir: None,
                 window_size_dip: None,
+                recovery_notice: None,
             },
             false,
             MANAGER_TAB_APPEARANCE,
@@ -11334,6 +12081,7 @@ default = "true"
                 config_values: values,
                 status_note: Some("桌面已無空位，暫未顯示".to_string()),
                 load_failed: false,
+                safe_mode_paused: false,
                 card_changed_settings: Vec::new(),
                 content_tag: String::new(),
                 tone_override: None,
@@ -11352,6 +12100,7 @@ default = "true"
             imported_fonts: Vec::new(),
             fonts_dir: None,
             window_size_dip: None,
+            recovery_notice: None,
         };
         let out = std::env::temp_dir().join("deskkit_dynamic_manager_test.png");
         // 小工具庫、外觀（含「登入時自動啟動」開關）、套件與診斷（含匯出診斷包）、小工具設定頁
@@ -11413,6 +12162,7 @@ default = "true"
                 config_values: BTreeMap::new(),
                 status_note: None,
                 load_failed: false,
+                safe_mode_paused: false,
                 card_changed_settings: Vec::new(),
                 content_tag: String::new(),
                 tone_override: None,
@@ -11447,6 +12197,7 @@ default = "true"
             imported_fonts: Vec::new(),
             fonts_dir: None,
             window_size_dip: None,
+            recovery_notice: None,
         };
         assert_eq!(initial_tab_for(&input), MANAGER_FIRST_WIDGET_TAB + 1);
         let mut missing = input.clone();
@@ -11578,6 +12329,7 @@ default = "true"
                 imported_fonts: Vec::new(),
                 fonts_dir: None,
                 window_size_dip: None,
+                recovery_notice: None,
             },
             false,
             MANAGER_TAB_APPEARANCE,

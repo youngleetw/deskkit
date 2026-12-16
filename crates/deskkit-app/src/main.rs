@@ -13,6 +13,7 @@
 
 mod background;
 mod callback_timing;
+mod crash_recovery;
 mod diagnostics;
 mod first_run_network;
 mod host_lifecycle;
@@ -53,28 +54,28 @@ use deskkit_common::{
 };
 use deskkit_connect::LiveUpdate;
 use deskkit_desktop::{
-    AccessibleButton, AutostartState, BackdropMode, DesktopError, DesktopShellHandles,
-    DragZOrderOp, DropPreviewWindow, GridConfig, HealthStatus, InstanceClaim, MonitorDescriptor,
-    MonitorId, PersistedLayout, ProcessHealthLimits, ProcessMetricsSnapshot, RectI32,
-    RegistryValueLocation, SINGLE_INSTANCE_MUTEX_NAME, StartupApproval, SystemTrayHost,
-    TrayCommand, WidgetMenuCommand, WidgetPlacement, WidgetWindow, WidgetWindowConfig, Win32Hwnd,
-    WindowsDpapiCipher, accessible_button_name, attach_parent_console, build_accessible_summary,
+    AccessibleButton, AutostartState, BackdropMode, DesktopError, DesktopIconWatcher, DragZOrderOp,
+    DropPreviewWindow, GridConfig, HealthStatus, InstanceClaim, MonitorDescriptor, MonitorId,
+    PersistedLayout, ProcessHealthLimits, ProcessMetricsSnapshot, RectI32, RegistryValueLocation,
+    SINGLE_INSTANCE_MUTEX_NAME, StartupApproval, SystemTrayHost, TrayCommand, WidgetMenuCommand,
+    WidgetPlacement, WidgetWindow, WidgetWindowConfig, Win32Hwnd, WindowsDpapiCipher,
+    accessible_button_name, attach_parent_console, build_accessible_summary,
     build_widget_menu_entries, claim_single_instance, compute_topology_fingerprint,
-    default_layout_path, desktop_icon_fingerprint, enable_per_monitor_dpi_v2,
-    enumerate_desktop_icon_rects, enumerate_monitors, evaluate_process_health,
-    find_monitor_for_rect, format_topology_summary, install_crash_diagnostics_hook,
-    is_desktop_foreground, is_monitor_covered_by_fullscreen, is_standalone_console,
-    is_system_high_contrast, is_system_light_theme, load_layout, locate_desktop_shell,
-    lock_workstation, monitor_id_for_window, notify_running_instance, open_folder_in_explorer,
+    default_layout_path, enable_per_monitor_dpi_v2, enumerate_desktop_icon_rects,
+    enumerate_monitors, evaluate_process_health, find_monitor_for_rect, format_topology_summary,
+    install_crash_diagnostics_hook, install_unhandled_exception_filter, is_desktop_foreground,
+    is_monitor_covered_by_fullscreen, is_standalone_console, is_system_high_contrast,
+    is_system_light_theme, load_layout, locate_desktop_shell, lock_workstation,
+    monitor_id_for_window, notify_running_instance, open_folder_in_explorer,
     open_safe_external_uri, open_task_manager, open_windows_startup_settings,
     pick_folder_dialog_owned, pick_font_file_dialog, pick_package_folder_dialog_owned,
     plan_drag_end_z_order, plan_drag_start_z_order, primary_monitor_work_area,
     pump_pending_messages, query_autostart, query_desktop_icon_layout,
     query_fullscreen_pause_state, query_startup_approval, query_windows_build_number,
-    request_running_instance_quit, resolve_effective_theme, sample_process_health,
-    save_layout_atomic, set_autostart, show_error_dialog, show_note_input_dialog,
-    show_widget_context_menu, wait_for_dwm_vsync, wait_for_instance_exit, wait_for_ui_event,
-    write_clipboard_text,
+    register_application_restart, request_running_instance_quit, resolve_effective_theme,
+    sample_process_health, save_layout_atomic, set_autostart, show_error_dialog,
+    show_note_input_dialog, show_widget_context_menu, wait_for_dwm_vsync, wait_for_instance_exit,
+    wait_for_ui_event, write_clipboard_text,
 };
 use deskkit_render::layout::{PrimitiveKind, hit_test_action};
 use deskkit_render::{
@@ -431,6 +432,8 @@ struct CliOptions {
     open_manager: bool,
     /// `--quit`：請正在執行的實例正常結束並等待它結束（安裝／解除安裝腳本使用）
     quit: bool,
+    /// `--restarted`：Windows 在當機或無回應後自動重新啟動（`FP-18`；只影響意外結束的判斷與提示）
+    restarted: bool,
     packages_dir: Option<PathBuf>,
     /// 覆寫本機 `.cwasm` 信任紀錄位置（測試與發行自檢用；預設 `%LOCALAPPDATA%\DeskKit\trusted-packages.sha256`）
     trust_store: Option<PathBuf>,
@@ -457,6 +460,7 @@ impl CliOptions {
             audit_png_dir: None,
             open_manager: false,
             quit: false,
+            restarted: false,
             packages_dir: None,
             trust_store: None,
             widget_count: 10,
@@ -490,6 +494,7 @@ impl CliOptions {
                 }
                 "--open-manager" => opts.open_manager = true,
                 "--quit" => opts.quit = true,
+                crash_recovery::RESTARTED_ARG => opts.restarted = true,
                 "--audit-layout" => {
                     opts.audit_layout = true;
                     if let Some(dir) = args.get(i + 1).filter(|a| !a.starts_with('-')) {
@@ -1055,6 +1060,10 @@ fn finalize_removal_and_forget(
 /// 把新安裝的套件 ID 從「已移除的內建套件」清單移除並加入啟用清單（剛安裝的小工具直接啟用）。
 fn enable_newly_installed(persisted: &mut PersistedLayout, widget_id: &str) {
     persisted.removed_bundled.retain(|id| id != widget_id);
+    // 安全模式中親自安裝（或重新安裝）的小工具：視同逐一允許載入
+    if crash_recovery::safe_mode_blocks(widget_id) {
+        crash_recovery::allow_in_safe_mode(widget_id);
+    }
     if !persisted.enabled_widgets.iter().any(|id| id == widget_id) {
         persisted.enabled_widgets.push(widget_id.to_string());
     }
@@ -1381,10 +1390,10 @@ fn main() -> ExitCode {
     let log_path = logging_setup.debug_log_path.clone();
 
     // 安裝 P1-07 本機當機診斷與 MiniDumpWriteDump Hook
-    let crash_dir = default_layout_path()
-        .parent()
-        .map_or_else(|| PathBuf::from("crashes"), |p| p.join("crashes"));
-    install_crash_diagnostics_hook(crash_dir);
+    let crash_dir = default_crash_dir();
+    install_crash_diagnostics_hook(crash_dir.clone());
+    // 原生例外（存取違規等）也寫出傾印與當機紀錄，再交給 Windows 錯誤回報（`FP-18`）
+    install_unhandled_exception_filter(crash_dir);
 
     for unknown in &opts.unknown_args {
         tracing::warn!(arg = %unknown, "忽略未識別命令列參數");
@@ -1663,6 +1672,11 @@ fn resolve_active_packages(
         let Some(pkg) = matched else {
             continue;
         };
+        // 安全模式：暫停載入使用者安裝的第三方小工具（`FP-18`）
+        if pkg.source == PackageSource::UserInstalled && crash_recovery::safe_mode_blocks(pkg.id())
+        {
+            continue;
+        }
         if out.iter().any(|(existing, _)| existing.id() == pkg.id()) {
             continue;
         }
@@ -1678,7 +1692,8 @@ fn resolve_active_packages(
 }
 
 /// 依活躍套件清單動態計算所有需訂閱之遙測頻道並啟動背景工作執行緒。
-fn spawn_telemetry_worker_for_widgets(widgets: &[ActiveWidget]) -> TelemetryWorker {
+/// 桌面上所有小工具宣告的遙測頻道（去重）。
+fn telemetry_channels_for(widgets: &[ActiveWidget]) -> Vec<TelemetryChannel> {
     let mut active_channels: Vec<TelemetryChannel> = Vec::new();
     for w in widgets {
         for perm in &w.pkg.manifest.permissions.telemetry {
@@ -1689,19 +1704,132 @@ fn spawn_telemetry_worker_for_widgets(widgets: &[ActiveWidget]) -> TelemetryWork
             }
         }
     }
-    let notify_hwnd = widgets.first().map(|w| w.window.hwnd().0 as isize);
+    active_channels
+}
+
+/// 啟動整個工作階段共用的背景遙測執行緒（之後只以 [`sync_telemetry_worker`] 就地調整）。
+fn spawn_telemetry_worker_for_widgets(widgets: &[ActiveWidget]) -> TelemetryWorker {
     TelemetryWorker::spawn(TelemetryWorkerConfig {
         period_ms: 1000,
         tolerable_delay_ms: 50,
-        channels: active_channels,
-        notify_hwnd,
+        channels: telemetry_channels_for(widgets),
+        // 以執行緒訊息喚醒主迴圈：不依賴任何小工具視窗存活（避讓、重排時視窗可能被重建）
+        notify_ui_thread: !widgets.is_empty(),
     })
+}
+
+/// 小工具增刪後就地調整遙測頻道與通知視窗（`FP-14`：不重建執行緒、不 `join`、不推空快照）。
+fn sync_telemetry_worker(worker: &TelemetryWorker, widgets: &[ActiveWidget]) {
+    worker.set_notify_ui_thread(!widgets.is_empty());
+    worker.set_channels(telemetry_channels_for(widgets));
+}
+
+/// DeskKit 資料根目錄（`%LOCALAPPDATA%\\DeskKit`，與 `layout.json` 同層）。
+fn default_data_dir() -> PathBuf {
+    default_layout_path()
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+}
+
+/// 當機紀錄與傾印檔資料夾。
+fn default_crash_dir() -> PathBuf {
+    default_data_dir().join("crashes")
+}
+
+/// Windows 自動重新啟動時的命令列：沿用這次的參數（套件資料夾、信任清單、主題、日誌…），
+/// 去掉一次性的動作參數，再加上 [`crash_recovery::RESTARTED_ARG`]。依 Windows 命令列規則加上引號。
+fn restart_command_line(args: &[String]) -> String {
+    let mut parts: Vec<String> = args
+        .iter()
+        .filter(|a| {
+            !matches!(
+                a.as_str(),
+                "--open-manager" | "--quit" | crash_recovery::RESTARTED_ARG
+            )
+        })
+        .map(|a| quote_windows_arg(a))
+        .collect();
+    parts.push(crash_recovery::RESTARTED_ARG.to_string());
+    parts.join(" ")
+}
+
+/// 依 `CommandLineToArgvW` 規則為一個參數加上引號（不含空白與引號時原樣保留）。
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.push_str(&"\\".repeat(backslashes));
+                out.push(ch);
+                backslashes = 0;
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// 主迴圈檢查「已穩定執行」的間隔（`FP-18`）。
+const STABLE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// 安全模式下暫停載入的第三方小工具在管理中心的說明。
+const NOTE_SAFE_MODE: &str = "安全模式：暫停載入";
+
+/// 是否為使用者另外安裝的第三方小工具（安全模式只暫停、只逐一允許這一類）。
+fn is_user_installed(registry: &PackageRegistry, widget_id: &str) -> bool {
+    registry
+        .get(widget_id)
+        .is_some_and(|pkg| pkg.source == PackageSource::UserInstalled)
+}
+
+/// 安全模式下被略過的已啟用第三方小工具（顯示於管理中心）。
+fn safe_mode_skipped_ids<'a>(
+    registry: &'a PackageRegistry,
+    persisted: &'a PersistedLayout,
+) -> impl Iterator<Item = &'a str> + 'a {
+    let active = crash_recovery::safe_mode_active();
+    persisted
+        .enabled_widgets
+        .iter()
+        .filter(move |_| active)
+        .filter_map(move |id| registry.get(id))
+        .filter(|pkg| {
+            pkg.source == PackageSource::UserInstalled && crash_recovery::safe_mode_blocks(pkg.id())
+        })
+        .map(InstalledWidgetPackage::id)
 }
 
 /// 實機桌面宿主主迴圈（純 API 框架 + 動態獨立套件熱重載 + macOS 毛玻璃管理中心）。
 #[allow(clippy::too_many_lines)]
 fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<()> {
     enable_per_monitor_dpi_v2();
+
+    // 意外結束偵測與安全模式（`FP-18`）：只在一般常駐執行時啟用（限時量測不留下工作階段標記）
+    let tracks_session = opts.duration_secs.is_none() && !opts.benchmark;
+    let mut pending_recovery_notification = if tracks_session {
+        let note = crash_recovery::begin(&default_data_dir(), &default_crash_dir(), opts.restarted);
+        // 執行超過 60 秒後的當機或無回應：Windows 以 `--restarted` 自動重新啟動 DeskKit
+        // （不因更新或重開機啟動）；下次啟動據此確認上一次確實當機
+        let restart_args: Vec<String> = std::env::args().skip(1).collect();
+        if !register_application_restart(&restart_command_line(&restart_args)) {
+            tracing::warn!("無法向 Windows 註冊當機後自動重新啟動");
+        }
+        note
+    } else {
+        None
+    };
+    let mut last_stable_check = Instant::now();
 
     let shell = match locate_desktop_shell() {
         Ok(handles) => Some(handles),
@@ -1766,6 +1894,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     };
     if let Some(ref mut tray_host) = tray {
         tray_host.set_theme_follows_system(theme_follows_system(opts, &persisted));
+        if let Some((title, body)) = pending_recovery_notification.take() {
+            let _ = tray_host.show_notification(title, body);
+        }
     }
     // GPU 裝置遺失後重建失敗時不結束主迴圈：依退避重試
     let mut gpu_lost: Option<String> = None;
@@ -1797,9 +1928,23 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         .get(&monitor_fp)
         .map(Vec::as_slice);
 
-    let mut desktop_icons = enumerate_desktop_icon_rects(shell);
-    let mut last_icon_fp = desktop_icon_fingerprint(&desktop_icons);
-    let mut last_icon_poll = Instant::now();
+    // 桌面圖示位置改由背景執行緒查詢（`FP-13`）。每個小工具都有儲存的位置時不等待（首幀不受
+    // Explorer 忙碌影響；結果送達後若有重疊再避讓）；首次執行或有新小工具要找空位時才最多等待一次
+    let icon_watcher = DesktopIconWatcher::spawn();
+    let needs_icons_for_placement = saved_placements.is_none_or(|saved| {
+        active_specs
+            .iter()
+            .any(|(pkg, _)| !saved.iter().any(|p| p.stem == pkg.id()))
+    });
+    let mut desktop_icons = if needs_icons_for_placement {
+        icon_watcher.refresh_blocking(STARTUP_ICON_QUERY_TIMEOUT).0
+    } else {
+        icon_watcher.request_refresh();
+        Vec::new()
+    };
+    // 圖示在拖移或滑移期間改變：等卡片停下後再避讓
+    let mut icons_pending_dodge = false;
+    let mut icon_watcher_paused = false;
 
     let desktop_owner = shell.map(|s| s.def_view_host);
     if let (Some(owner), Some(preview)) = (desktop_owner, drop_preview.as_ref()) {
@@ -1987,6 +2132,19 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             }
         }
 
+        // 穩定執行滿 5 分鐘（離開安全模式後為 10 分鐘觀察期）：連續意外結束次數歸零（`FP-18`）
+        if tracks_session && last_stable_check.elapsed() >= STABLE_CHECK_INTERVAL {
+            last_stable_check = Instant::now();
+            crash_recovery::note_stable(last_stable_check);
+        }
+
+        // 隱藏、鎖定、睡眠或全螢幕時不輪詢桌面圖示（恢復時自動重新查詢一次）
+        let icons_paused = hidden_all || session_locked || power_suspended || last_suspended;
+        if icons_paused != icon_watcher_paused {
+            icon_watcher_paused = icons_paused;
+            icon_watcher.set_paused(icons_paused);
+        }
+
         let mut got_telemetry = false;
         if !pump_pending_messages(WM_APP_TELEMETRY, &mut got_telemetry) {
             break;
@@ -2103,9 +2261,12 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         let mut quit_requested = false;
         if tray.is_none() && tray_retry.due(Instant::now()) {
             match SystemTrayHost::create(locked, active_theme) {
-                Ok(host) => {
+                Ok(mut host) => {
                     tray_retry.record_success();
                     tracing::info!("已重新建立系統匣");
+                    if let Some((title, body)) = pending_recovery_notification.take() {
+                        let _ = host.show_notification(title, body);
+                    }
                     tray = Some(host);
                 }
                 Err(err) => {
@@ -2122,6 +2283,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         if let Some(tray_host) = tray.as_mut() {
             // 圖示註冊失敗（Explorer 尚未就緒）時補註冊；Explorer 重啟由 TaskbarCreated 處理
             tray_host.ensure_icon();
+            // 安全模式在提示文字標示（只在狀態改變時更新系統匣）
+            tray_host.set_safe_mode_indicator(crash_recovery::safe_mode_active());
         }
         {
             let commands = pending_tray_commands(
@@ -2205,10 +2368,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         &mut widget_notes,
                                         &mut drop_preview,
                                         &monitors,
-                                        shell,
+                                        &icon_watcher,
                                         &mut desktop_icons,
-                                        &mut last_icon_fp,
-                                        &mut last_icon_poll,
+                                        &mut icons_pending_dodge,
                                         &mut persisted,
                                         &layout_path,
                                         &monitor_fp,
@@ -2293,6 +2455,51 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     );
                                     false
                                 }
+                                ManagerHostEvent::DismissRecoveryNotice => {
+                                    crash_recovery::dismiss_notice();
+                                    false
+                                }
+                                ManagerHostEvent::OpenCrashReports { error } => {
+                                    let dir = default_crash_dir();
+                                    if !open_folder_in_explorer(&dir) {
+                                        *error = Some("目前沒有可開啟的當機報告".to_string());
+                                    }
+                                    false
+                                }
+                                ManagerHostEvent::ExitSafeMode => {
+                                    crash_recovery::exit_safe_mode();
+                                    if let Some(ref mut preview) = drop_preview {
+                                        preview.hide();
+                                    }
+                                    reload_and_rebuild(
+                                        SpawnContext {
+                                            gpu: &gpu,
+                                            wasm_host: &wasm_host,
+                                            desktop_owner,
+                                            opts,
+                                            configs_dir: &configs_dir,
+                                        },
+                                        &mut InstalledApplyState {
+                                            registry: &mut registry,
+                                            persisted: &mut persisted,
+                                            active_specs: &mut active_specs,
+                                            widgets: &mut widgets,
+                                            widget_notes: &mut widget_notes,
+                                            worker: &mut worker,
+                                            last_telemetry_ts: &mut last_telemetry_ts,
+                                        },
+                                        &InstalledApplyEnv {
+                                            monitors: &monitors,
+                                            desktop_icons: &desktop_icons,
+                                            monitor_fp: &monitor_fp,
+                                            layout_path: &layout_path,
+                                            weather_tx: &weather_tx,
+                                            locked,
+                                            hidden_all,
+                                        },
+                                    );
+                                    false
+                                }
                                 ManagerHostEvent::ExitPending(pending) => {
                                     *pending =
                                         tray.as_ref().is_some_and(SystemTrayHost::has_pending_exit);
@@ -2330,6 +2537,12 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 | ManagerHostEvent::UndoRemoval(id) => {
                                     let is_retry = matches!(ev, ManagerHostEvent::RetryWidget(_));
                                     if is_retry {
+                                        // 安全模式中的「載入」：逐一允許這個第三方小工具（內建的本來就不暫停）
+                                        if is_user_installed(&registry, id)
+                                            && crash_recovery::safe_mode_blocks(id)
+                                        {
+                                            crash_recovery::allow_in_safe_mode(id);
+                                        }
                                         // 重新讀取信任紀錄並丟棄快取的程式碼，再重新嘗試載入
                                         wasm_host.set_trusted_artifacts(load_host_trust(opts));
                                         wasm_host.evict_widget(id);
@@ -2376,6 +2589,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 }
                                 ManagerHostEvent::QueryNotes(notes) => {
                                     notes.clone_from(&widget_notes);
+                                    for id in safe_mode_skipped_ids(&registry, &persisted) {
+                                        notes.insert(id.to_string(), NOTE_SAFE_MODE.to_string());
+                                    }
                                     let now = Instant::now();
                                     for w in &widgets {
                                         if let Some(note) =
@@ -2799,7 +3015,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     persisted
                                         .custom_categories
                                         .clone_from(&res.custom_categories);
-                                    persisted.enabled_widgets.clear();
+                                    let previously_enabled =
+                                        std::mem::take(&mut persisted.enabled_widgets);
                                     for wu in &res.widgets {
                                         if res.uninstall_widget_ids.contains(&wu.widget_id) {
                                             persisted.widget_tones.remove(&wu.widget_id);
@@ -2808,6 +3025,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             continue;
                                         }
                                         if wu.enabled {
+                                            // 安全模式中使用者親自打開的第三方小工具：視同逐一允許載入
+                                            if !previously_enabled.contains(&wu.widget_id)
+                                                && is_user_installed(&registry, &wu.widget_id)
+                                                && crash_recovery::safe_mode_blocks(&wu.widget_id)
+                                            {
+                                                crash_recovery::allow_in_safe_mode(&wu.widget_id);
+                                            }
                                             persisted.enabled_widgets.push(wu.widget_id.clone());
                                         }
                                         persisted
@@ -2907,7 +3131,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             .monitor_layouts
                                             .get(&monitor_fp)
                                             .map(Vec::as_slice);
-                                        worker = rebuild_widgets_for_specs(
+                                        rebuild_widgets_for_specs(
+                                            &worker,
                                             SpawnContext {
                                                 gpu: &gpu,
                                                 wasm_host: &wasm_host,
@@ -3002,8 +3227,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                                 })
                                                 .collect(),
                                         );
-                                        desktop_icons = enumerate_desktop_icon_rects(shell);
-                                        last_icon_fp = desktop_icon_fingerprint(&desktop_icons);
+                                        // 與系統匣「重新排列」一致：暫時不在桌面上的小工具不保留舊位置
+                                        persisted.monitor_layouts.remove(&monitor_fp);
+                                        desktop_icons = icon_watcher
+                                            .refresh_blocking(USER_ACTION_ICON_QUERY_TIMEOUT)
+                                            .0;
                                         let evicted = relayout_widgets_multi_monitor(
                                             &gpu,
                                             &mut widgets,
@@ -3134,8 +3362,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     TrayCommand::ResetLayout => {
                         monitors = usable_monitors();
                         monitor_fp = compute_topology_fingerprint(&monitors);
-                        desktop_icons = enumerate_desktop_icon_rects(shell);
-                        last_icon_fp = desktop_icon_fingerprint(&desktop_icons);
+                        desktop_icons = icon_watcher
+                            .refresh_blocking(USER_ACTION_ICON_QUERY_TIMEOUT)
+                            .0;
                         let evicted = relayout_widgets_multi_monitor(
                             &gpu,
                             &mut widgets,
@@ -3148,6 +3377,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             .checked_sub(UNPLACED_RETRY_INTERVAL)
                             .unwrap_or_else(Instant::now);
                         sync_all_widget_exclusions(&mut widgets, &desktop_icons);
+                        // 重新排列是全新開始：暫時不在桌面上的小工具（安全模式暫停等）不保留舊位置，
+                        // 之後載入時與其他小工具一起找空位
+                        persisted.monitor_layouts.remove(&monitor_fp);
                         persist_widget_positions(
                             &layout_path,
                             &mut persisted,
@@ -3159,8 +3391,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     TrayCommand::DisplayTopologyChanged => {
                         monitors = usable_monitors();
                         monitor_fp = compute_topology_fingerprint(&monitors);
-                        desktop_icons = enumerate_desktop_icon_rects(shell);
-                        last_icon_fp = desktop_icon_fingerprint(&desktop_icons);
+                        desktop_icons = icon_watcher
+                            .refresh_blocking(USER_ACTION_ICON_QUERY_TIMEOUT)
+                            .0;
                         let evicted = adapt_widgets_to_monitors(
                             &gpu,
                             &mut widgets,
@@ -3236,10 +3469,16 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         );
                     }
                     TrayCommand::Quit => quit_requested = true,
+                    TrayCommand::SessionEndCanceled => {
+                        tracing::info!("登出或關機已取消：繼續執行");
+                        crash_recovery::mark_session_resumed();
+                    }
                     TrayCommand::SessionEnding => {
                         // 登出／關機詢問：在 WM_ENDSESSION 分派之前（下一次取訊息前）寫完所有資料；
                         // 登出可能被取消，所以繼續執行
                         tracing::info!("Windows 即將登出或關機：已寫入所有資料");
+                        // 之後若來不及正常結束就被系統終止，下次啟動也不算意外結束
+                        crash_recovery::mark_session_ending();
                         save_state_for_exit(
                             &mut widgets,
                             &mut removals,
@@ -3341,7 +3580,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     w.tone = persisted.effective_tone_for(w.id());
                     w.font_family = persisted.effective_font_for(w.id()).map(str::to_string);
                 }
-                worker = spawn_telemetry_worker_for_widgets(&widgets);
+                sync_telemetry_worker(&worker, &widgets);
                 last_telemetry_ts = 0;
                 activate_new_widgets(
                     &mut widgets,
@@ -3371,10 +3610,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             &mut widget_notes,
             &mut drop_preview,
             &monitors,
-            shell,
+            &icon_watcher,
             &mut desktop_icons,
-            &mut last_icon_fp,
-            &mut last_icon_poll,
+            &mut icons_pending_dodge,
             &mut persisted,
             &layout_path,
             &monitor_fp,
@@ -3427,7 +3665,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         }
     }
 
-    drop(worker);
+    // 先寫入所有資料再停止背景執行緒（`FP-14`：停止遙測執行緒若被系統呼叫卡住，資料也已落盤）
     save_state_for_exit(
         &mut widgets,
         &mut removals,
@@ -3440,6 +3678,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         },
         &mut persisted,
     );
+    // 資料都已寫入：先清除工作階段標記，之後停止背景執行緒即使卡住被強制結束，也不會被誤判為意外結束
+    crash_recovery::end_clean();
+    drop(worker);
     tracing::info!("DeskKit 已寫入所有資料並正常結束");
     Ok(())
 }
@@ -3483,6 +3724,11 @@ fn save_state_for_exit(
         );
     }
 }
+
+/// 啟動時等待第一次桌面圖示查詢的上限（Explorer 未就緒時不拖慢首幀太久）。
+const STARTUP_ICON_QUERY_TIMEOUT: Duration = Duration::from_millis(800);
+/// 使用者操作（重新排列、螢幕改變）等待最新桌面圖示的上限。
+const USER_ACTION_ICON_QUERY_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// 系統匣建立失敗後第一次重試的等待時間。
 const TRAY_RETRY_BASE: Duration = Duration::from_secs(2);
@@ -3596,10 +3842,9 @@ fn step_desktop_widgets_frame(
     widget_notes: &mut WidgetNotes,
     drop_preview: &mut Option<DropPreviewWindow>,
     monitors: &[MonitorDescriptor],
-    shell: Option<DesktopShellHandles>,
+    icon_watcher: &DesktopIconWatcher,
     desktop_icons: &mut Vec<RectI32>,
-    last_icon_fp: &mut u64,
-    last_icon_poll: &mut Instant,
+    icons_pending_dodge: &mut bool,
     persisted: &mut PersistedLayout,
     layout_path: &Path,
     monitor_fp: &str,
@@ -3656,9 +3901,8 @@ fn step_desktop_widgets_frame(
     if let Some(started_idx) = drag_started_idx {
         let ops = plan_drag_start_z_order(widgets.len(), started_idx, peeking);
         apply_drag_z_order_ops(widgets, drop_preview.as_mut(), &ops, peeking);
-        *desktop_icons = enumerate_desktop_icon_rects(shell);
-        *last_icon_fp = desktop_icon_fingerprint(desktop_icons);
-        sync_all_widget_exclusions(widgets, desktop_icons);
+        // 背景重新查詢桌面圖示（不阻塞拖移）；拖移期間收到的結果用於預覽與放開後的落點
+        icon_watcher.request_refresh();
     }
 
     // 2. 處理拖移中即時落點預覽與放開後的多螢幕 DPI 適配、桌面圖示避讓與零重繪彈簧磁吸滑移
@@ -3698,10 +3942,6 @@ fn step_desktop_widgets_frame(
     for idx in 0..widgets.len() {
         if widgets[idx].window.take_drag_finished() {
             let _ = widgets[idx].animator.set_lifted(false);
-            if !any_drag_snapped {
-                *desktop_icons = enumerate_desktop_icon_rects(shell);
-                *last_icon_fp = desktop_icon_fingerprint(desktop_icons);
-            }
             any_drag_snapped = true;
             let others = occupied_rects(widgets, Some(idx));
             let anchor = PlacementAnchor::Near {
@@ -3765,24 +4005,23 @@ fn step_desktop_widgets_frame(
         sync_all_widget_exclusions(widgets, desktop_icons);
     }
 
-    // 4. 低開銷背景桌面圖示變動守護
+    // 4. 套用背景執行緒查到的桌面圖示變動（UI 執行緒不做跨行程 COM 呼叫）
+    if let Some(latest_icons) = icon_watcher.take_update() {
+        *desktop_icons = latest_icons;
+        *icons_pending_dodge = true;
+        sync_all_widget_exclusions(widgets, desktop_icons);
+    }
     let any_busy = widgets
         .iter()
         .any(|w| w.window.is_dragging() || w.glide.is_some());
-    if !any_busy && last_icon_poll.elapsed() >= Duration::from_millis(2500) {
-        *last_icon_poll = Instant::now();
-        let latest_icons = enumerate_desktop_icon_rects(shell);
-        let fp = desktop_icon_fingerprint(&latest_icons);
-        if fp != *last_icon_fp {
-            *last_icon_fp = fp;
-            *desktop_icons = latest_icons;
-            let (moved, evicted) =
-                dodge_overlapping_desktop_icons(gpu, widgets, monitors, desktop_icons);
-            widget_notes.extend(evicted);
+    if *icons_pending_dodge && !any_busy {
+        *icons_pending_dodge = false;
+        let (moved, evicted) =
+            dodge_overlapping_desktop_icons(gpu, widgets, monitors, desktop_icons);
+        widget_notes.extend(evicted);
+        if moved {
             sync_all_widget_exclusions(widgets, desktop_icons);
-            if moved {
-                persist_widget_positions(layout_path, persisted, monitor_fp, widgets, monitors);
-            }
+            persist_widget_positions(layout_path, persisted, monitor_fp, widgets, monitors);
         }
     }
 
@@ -3917,6 +4156,30 @@ fn step_desktop_widgets_frame(
     (active_motion, device_lost)
 }
 
+/// 安全模式暫停載入此已啟用的第三方小工具（`FP-18`；已逐一允許的不算）。
+fn safe_mode_paused(pkg: &InstalledWidgetPackage, enabled: bool) -> bool {
+    enabled
+        && pkg.source == PackageSource::UserInstalled
+        && crash_recovery::safe_mode_blocks(pkg.id())
+}
+
+/// 管理中心清單列尾的狀態說明：未顯示原因 → 安全模式暫停 → 熔斷器狀態。
+fn widget_status_note(
+    pkg: &InstalledWidgetPackage,
+    enabled: bool,
+    active: Option<&ActiveWidget>,
+    widget_notes: &WidgetNotes,
+) -> Option<String> {
+    let safe_mode_skipped = safe_mode_paused(pkg, enabled);
+    widget_notes
+        .get(pkg.id())
+        .cloned()
+        .or_else(|| safe_mode_skipped.then(|| NOTE_SAFE_MODE.to_string()))
+        .or_else(|| {
+            active.and_then(|w| runtime_status_note(w.sandbox.circuit_breaker(), Instant::now()))
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_manager_input(
     registry: &PackageRegistry,
@@ -3975,10 +4238,7 @@ fn build_manager_input(
                 || load_widget_config_dpapi(configs_dir, &pkg.manifest),
                 |w| w.config_values.clone(),
             );
-            let status_note = widget_notes.get(pkg.id()).cloned().or_else(|| {
-                active
-                    .and_then(|w| runtime_status_note(w.sandbox.circuit_breaker(), Instant::now()))
-            });
+            let status_note = widget_status_note(pkg, enabled, active, widget_notes);
             ManagerWidgetEntry {
                 manifest: pkg.manifest.clone(),
                 source: pkg.source,
@@ -3986,6 +4246,7 @@ fn build_manager_input(
                 selected_size,
                 config_values,
                 load_failed: status_note.as_deref().is_some_and(is_load_failure_note),
+                safe_mode_paused: safe_mode_paused(pkg, enabled),
                 status_note,
                 card_changed_settings: active
                     .map(|w| w.card_changed_settings.iter().cloned().collect())
@@ -4032,6 +4293,7 @@ fn build_manager_input(
                 f32::from(u16::try_from(h).unwrap_or(u16::MAX)),
             )
         }),
+        recovery_notice: crash_recovery::manager_notice(),
     }
 }
 
@@ -5022,6 +5284,7 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
             config_values: load_widget_config_dpapi(configs_dir, &pkg.manifest),
             status_note: None,
             load_failed: false,
+            safe_mode_paused: false,
             card_changed_settings: Vec::new(),
             content_tag: package_content_tag(pkg),
             tone_override: None,
@@ -5065,6 +5328,7 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
         imported_fonts: Vec::new(),
         fonts_dir: None,
         window_size_dip: None,
+        recovery_notice: None,
     }
 }
 
@@ -5166,6 +5430,96 @@ fn preview_failed_input(base: &ManagerCenterInput) -> ManagerCenterInput {
     failed
 }
 
+/// 意外結束的復原說明與安全模式（`FP-18`）的預覽：復原說明疊在歡迎說明之上、安全模式
+/// （一般寬度與最小視窗寬度）以及安全模式下的「套件與診斷」。
+fn recovery_preview_shots(
+    base: &ManagerCenterInput,
+    welcome: &ManagerCenterInput,
+) -> Vec<(
+    ManagerCenterInput,
+    ManagerPreviewOverlay,
+    usize,
+    &'static str,
+)> {
+    let none = ManagerPreviewOverlay::default();
+    let mut recovered = welcome.clone();
+    recovered.recovery_notice = Some(deskkit_render::ManagerRecoveryNotice::Recovered {
+        when: "今天 14:32".to_string(),
+        auto_restarted: true,
+        has_reports: true,
+    });
+    let notice = |suspect: Option<String>| {
+        Some(deskkit_render::ManagerRecoveryNotice::SafeMode {
+            crashes: crash_recovery::SAFE_MODE_CRASH_THRESHOLD,
+            has_reports: true,
+            suspect,
+        })
+    };
+    // 全部都已逐一載入：卡片改為「結束安全模式」
+    let mut safe_mode_done = base.clone();
+    safe_mode_done.recovery_notice = notice(None);
+    // 安全模式：兩個已啟用的小工具被暫停（小工具庫改顯示「載入」、勾選轉淡；「套件與診斷」集中成一組）
+    let mut safe_mode = base.clone();
+    let mut paused_ids = Vec::new();
+    for entry in safe_mode.widgets.iter_mut().filter(|e| e.enabled).take(2) {
+        entry.safe_mode_paused = true;
+        entry.status_note = Some(NOTE_SAFE_MODE.to_string());
+        paused_ids.push(entry.manifest.widget.id.clone());
+    }
+    safe_mode.recovery_notice = notice(None);
+    // 安全模式中載入後又意外結束：該小工具標示「可能導致意外結束」
+    let mut safe_mode_suspect = safe_mode.clone();
+    safe_mode_suspect.recovery_notice = notice(paused_ids.first().cloned());
+    vec![
+        (
+            recovered,
+            none.clone(),
+            MANAGER_TAB_GALLERY,
+            "manager_recovered",
+        ),
+        (
+            safe_mode.clone(),
+            none.clone(),
+            MANAGER_TAB_GALLERY,
+            "manager_safe_mode",
+        ),
+        // 最小視窗寬度：按鈕改排在說明下方，文字不裁切
+        (
+            safe_mode.clone(),
+            ManagerPreviewOverlay {
+                window_size_dip: Some((740.0, 480.0)),
+                ..ManagerPreviewOverlay::default()
+            },
+            MANAGER_TAB_GALLERY,
+            "manager_safe_mode_narrow",
+        ),
+        (
+            safe_mode,
+            none.clone(),
+            MANAGER_TAB_PACKAGES,
+            "manager_safe_mode_packages",
+        ),
+        (
+            safe_mode_suspect.clone(),
+            none.clone(),
+            MANAGER_TAB_GALLERY,
+            "manager_safe_mode_suspect",
+        ),
+        (
+            safe_mode_suspect,
+            none.clone(),
+            MANAGER_TAB_PACKAGES,
+            "manager_safe_mode_suspect_packages",
+        ),
+        (
+            safe_mode_done,
+            none,
+            MANAGER_TAB_GALLERY,
+            "manager_safe_mode_done",
+        ),
+    ]
+}
+
 /// 狀態類預覽（歡迎、載入失敗、復原、安裝中、被 Windows 停用的自動啟動、同意面板）：
 /// `(輸入, 執行期狀態, 分頁, 名稱)`；深淺色與高對比共用同一組。
 fn state_preview_shots(
@@ -5220,6 +5574,7 @@ fn state_preview_shots(
             entry.card_changed_settings = vec![key];
             Some(idx)
         });
+    let recovery_shots = recovery_preview_shots(base, &welcome);
     let mut shots = vec![
         (
             welcome,
@@ -5253,6 +5608,7 @@ fn state_preview_shots(
             "manager_autostart_blocked",
         ),
     ];
+    shots.extend(recovery_shots);
     if let Some(idx) = mirrored {
         shots.push((
             card_changed,
@@ -6607,9 +6963,10 @@ fn refreshed_widget_config(w: &ActiveWidget, configs_dir: &Path) -> BTreeMap<Str
 }
 
 /// 套件或啟用清單改變後：差異重建小工具、重新評估「未顯示」原因與互斥區，
-/// 重啟背景遙測並送出首幀喚醒與遙測。回傳新的遙測執行緒（呼叫端取代舊的並重設時間戳）。
+/// 就地調整背景遙測頻道並送出首幀喚醒與最新遙測（呼叫端重設遙測時間戳）。
 #[allow(clippy::too_many_arguments)]
 fn rebuild_widgets_for_specs(
+    worker: &TelemetryWorker,
     ctx: SpawnContext<'_>,
     widgets: &mut Vec<ActiveWidget>,
     active_specs: &[(InstalledWidgetPackage, WidgetSize)],
@@ -6618,7 +6975,7 @@ fn rebuild_widgets_for_specs(
     saved_placements: Option<&[WidgetPlacement]>,
     widget_notes: &mut WidgetNotes,
     weather_tx: &mpsc::Sender<LiveUpdate>,
-) -> TelemetryWorker {
+) {
     let configs_dir = ctx.configs_dir;
     let fresh_notes = reconcile_widgets_live(
         ctx,
@@ -6632,7 +6989,7 @@ fn rebuild_widgets_for_specs(
     widget_notes.clear();
     merge_widget_notes(widget_notes, fresh_notes, widgets, active_specs);
     sync_all_widget_exclusions(widgets, desktop_icons);
-    let worker = spawn_telemetry_worker_for_widgets(widgets);
+    sync_telemetry_worker(worker, widgets);
     let ts_now = current_unix_ms();
     let snap = worker.latest_snapshot();
     for w in widgets.iter_mut() {
@@ -6645,7 +7002,6 @@ fn rebuild_widgets_for_specs(
             let _ = dispatch_host_actions(w, &init_actions, configs_dir, Some(weather_tx));
         }
     }
-    worker
 }
 
 /// 背景安裝完成時，在 UI 執行緒套用到桌面所需的狀態。
@@ -6700,7 +7056,8 @@ fn reload_and_rebuild(
         .monitor_layouts
         .get(env_.monitor_fp)
         .map(Vec::as_slice);
-    *state.worker = rebuild_widgets_for_specs(
+    rebuild_widgets_for_specs(
+        state.worker,
         ctx,
         state.widgets,
         state.active_specs,
@@ -6728,6 +7085,45 @@ fn reload_and_rebuild(
         state.widgets,
         env_.monitors,
     );
+}
+
+/// 檔案內容雜湊的記憶快取鍵：長度、修改與建立時間（任何一項改變就重新讀檔雜湊）。
+type FileDigestKey = (u64, Option<SystemTime>, Option<SystemTime>);
+
+/// 雜湊快取的項目上限（約為已安裝套件數的數倍；超過時整個清空，避免解除安裝後的路徑無限累積）。
+const FILE_DIGEST_CACHE_MAX: usize = 128;
+
+thread_local! {
+    /// `.cwasm` 內容雜湊快取（`FP-14`：每次增刪小工具不再重新讀取並雜湊每個保留中的套件）。
+    /// 只用來判斷「套件是否換過」以決定是否重建實例；**不可**用於信任驗證（複製檔案可能保留時間戳），
+    /// 信任驗證一律由 `deskkit-runtime` 載入時重新雜湊。
+    static FILE_DIGESTS: std::cell::RefCell<std::collections::HashMap<PathBuf, (FileDigestKey, String)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// 讀取檔案的 SHA-256；檔案的長度與時間戳未變時直接回傳上次的結果。
+fn cached_file_sha256(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    let key: FileDigestKey = (meta.len(), meta.modified().ok(), meta.created().ok());
+    let hit = FILE_DIGESTS.with(|cache| {
+        cache
+            .borrow()
+            .get(path)
+            .filter(|(cached_key, _)| *cached_key == key)
+            .map(|(_, digest)| digest.clone())
+    });
+    if hit.is_some() {
+        return hit;
+    }
+    let digest = sha256_hex(&fs::read(path).ok()?);
+    FILE_DIGESTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= FILE_DIGEST_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(path.to_path_buf(), (key, digest.clone()));
+    });
+    Some(digest)
 }
 
 /// 管理中心即時增刪或調整尺寸時的增量差異更新：
@@ -6760,10 +7156,7 @@ fn reconcile_widgets_live(
                     pkg.version(),
                     &pkg.manifest_sha256,
                     *size,
-                    fs::read(&pkg.cwasm_path)
-                        .ok()
-                        .map(|bytes| sha256_hex(&bytes))
-                        .as_deref(),
+                    cached_file_sha256(&pkg.cwasm_path).as_deref(),
                 )
         })
     });
@@ -7045,10 +7438,36 @@ fn persist_widget_positions(
             }
         })
         .collect();
+    let merged = merge_dormant_placements(
+        placements,
+        persisted.monitor_layouts.get(monitor_fp),
+        &persisted.enabled_widgets,
+    );
     persisted
         .monitor_layouts
-        .insert(monitor_fp.to_string(), placements);
+        .insert(monitor_fp.to_string(), merged);
     save_status::check_layout(save_layout_atomic(layout_path, persisted));
+}
+
+/// 合併這次要儲存的位置與先前儲存的位置：已啟用、但目前沒有在桌面上的小工具（安全模式暫停、
+/// 載入失敗、套件暫時找不到）保留原本的位置，之後重新載入時回到使用者擺放的地方（`FP-18`）。
+fn merge_dormant_placements(
+    active: Vec<WidgetPlacement>,
+    previous: Option<&Vec<WidgetPlacement>>,
+    enabled: &[String],
+) -> Vec<WidgetPlacement> {
+    let mut merged = active;
+    let Some(previous) = previous else {
+        return merged;
+    };
+    let dormant: Vec<WidgetPlacement> = previous
+        .iter()
+        .filter(|old| !merged.iter().any(|p| p.stem == old.stem))
+        .filter(|old| enabled.iter().any(|id| id == &old.stem))
+        .cloned()
+        .collect();
+    merged.extend(dormant);
+    merged
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7212,6 +7631,64 @@ fn bytes_to_mib(bytes: u64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restart_command_line_keeps_options_and_quotes_paths() {
+        let args: Vec<String> = [
+            "--packages-dir",
+            r"C:\My Widgets\",
+            "--theme",
+            "dark",
+            "--open-manager",
+            "--restarted",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        assert_eq!(
+            restart_command_line(&args),
+            r#"--packages-dir "C:\My Widgets\\" --theme dark --restarted"#
+        );
+        assert_eq!(restart_command_line(&[]), "--restarted");
+        assert_eq!(quote_windows_arg(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(quote_windows_arg(""), r#""""#);
+    }
+
+    #[test]
+    fn persisting_keeps_positions_of_enabled_but_dormant_widgets() {
+        let place = |stem: &str, col: i32| WidgetPlacement {
+            stem: stem.to_string(),
+            size: WidgetSize::Small2x2,
+            monitor_device: "DISPLAY1".to_string(),
+            grid_col: col,
+            grid_row: 0,
+        };
+        let previous = vec![
+            place("builtin", 1),
+            place("third-party", 5),
+            place("disabled", 9),
+        ];
+        let enabled = vec!["builtin".to_string(), "third-party".to_string()];
+        // 安全模式：第三方小工具沒有載入；內建的被移到第 2 欄
+        let merged = merge_dormant_placements(vec![place("builtin", 2)], Some(&previous), &enabled);
+        assert_eq!(merged.len(), 2);
+        assert!(
+            merged
+                .iter()
+                .any(|p| p.stem == "builtin" && p.grid_col == 2)
+        );
+        assert!(
+            merged
+                .iter()
+                .any(|p| p.stem == "third-party" && p.grid_col == 5)
+        );
+        // 已停用的小工具不保留
+        assert!(!merged.iter().any(|p| p.stem == "disabled"));
+        assert_eq!(
+            merge_dormant_placements(vec![place("a", 0)], None, &enabled).len(),
+            1
+        );
+    }
+
     use super::*;
 
     fn manifest_with_permissions(permissions: &str) -> WidgetManifest {

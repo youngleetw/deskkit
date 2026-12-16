@@ -31,7 +31,7 @@ use super::{
     ButtonKind, CARD_PAD, GROUP_GAP, HitId, HitZone, MANAGER_TAB_GALLERY, ManagerColors,
     ManagerUiState, ManagerWidgetEntry, PageCtx, SYS_NAV_LABELS, draw_ui_paragraph, draw_ui_text,
     draw_widget_badge, measure_ui_text, no_widget_enabled, paint_empty_state_card,
-    paint_welcome_card, solid, stroke_inset_rounded,
+    paint_recovery_card, paint_welcome_card, solid, stroke_inset_rounded,
 };
 use crate::RenderError;
 use crate::focus::FocusRect;
@@ -285,13 +285,21 @@ unsafe fn draw_thumbnail(
 }
 
 /// 已在桌面的尺寸：右上角的勾選徽章。
-unsafe fn draw_on_desktop_mark(page: &PageCtx<'_>, card: FocusRect) -> Result<(), RenderError> {
+///
+/// `dimmed`：安全模式暫停中（已選用此尺寸但目前不在桌面上）——勾選徽章以 40% 不透明度顯示。
+unsafe fn draw_on_desktop_mark(
+    page: &PageCtx<'_>,
+    card: FocusRect,
+    dimmed: bool,
+) -> Result<(), RenderError> {
     let ctx = page.ctx;
     let colors = page.colors;
+    let alpha = if dimmed { 0.4 } else { 1.0 };
+    let fade = |c: ColorRgba| ColorRgba::new(c.r, c.g, c.b, c.a * alpha);
     // 只畫勾選徽章（加上強調色的尺寸名稱）：外框留給鍵盤焦點環，兩者才不會混淆
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
-        let accent = solid(ctx, colors.accent)?;
+        let accent = solid(ctx, fade(colors.accent))?;
         // 內縮至卡片圓角內側，確保鍵盤外擴焦點環完整包覆縮圖而不切割勾選徽章
         let center = Vector2 {
             X: card.right - 9.0,
@@ -302,7 +310,7 @@ unsafe fn draw_on_desktop_mark(page: &PageCtx<'_>, card: FocusRect) -> Result<()
         ctx.FillEllipse(&raw const outer, &back);
         let inner = circle(center, 7.0);
         ctx.FillEllipse(&raw const inner, &accent);
-        let glyph = solid(ctx, colors.accent_text)?;
+        let glyph = solid(ctx, fade(colors.accent_text))?;
         ctx.DrawLine(
             Vector2 {
                 X: center.X - 3.2,
@@ -839,7 +847,20 @@ unsafe fn paint_gallery_list(
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
         if !searching {
-            if ui.show_welcome {
+            // 暫時取出提示（不複製字串）：收合動畫結束時不放回
+            if let Some(notice) = ui.recovery_notice.take() {
+                let painted = paint_recovery_card(page, ui, &notice, y);
+                if !matches!(painted, Ok((_, false))) {
+                    ui.recovery_notice = Some(notice);
+                }
+                y = painted?.0;
+            }
+            // 已經在復原說明：不再疊一張歡迎說明（兩張資訊卡片會把內容推得太遠）
+            let recovered = matches!(
+                ui.recovery_notice,
+                Some(super::ManagerRecoveryNotice::Recovered { .. })
+            );
+            if ui.show_welcome && !recovered {
                 y = paint_welcome_card(page, ui, y)? + GROUP_GAP;
             }
             if no_widget_enabled(&ui.widgets) {
@@ -989,7 +1010,22 @@ unsafe fn paint_block_header(
             rect: settings,
         });
         let mut text_right = settings.left - 12.0;
-        if entry.enabled {
+        if entry.enabled && entry.safe_mode_paused {
+            // 安全模式暫停中（`FP-18`）：還不在桌面上，所以提供「載入」而非「從桌面移除」
+            let load = page.button_right(
+                settings.left - 8.0,
+                header_y,
+                24.0,
+                "載入",
+                ButtonKind::Normal,
+                ui.hovered == Some(HitId::RetryWidget(w)),
+            )?;
+            ui.hits.push(HitZone {
+                id: HitId::RetryWidget(w),
+                rect: load,
+            });
+            text_right = load.left - 12.0;
+        } else if entry.enabled {
             let remove = page.button_right(
                 settings.left - 8.0,
                 header_y,
@@ -1059,10 +1095,15 @@ unsafe fn paint_block_header_text(
         if show_tag {
             draw_inline_category_badge(page, &cat_desc, tag_left, top + 12.0, tag_w)?;
         }
+        let description = if entry.enabled && entry.safe_mode_paused {
+            "已暫停 · 安全模式"
+        } else {
+            manifest.widget.description.as_str()
+        };
         draw_ui_text(
             ctx,
             page.dwrite(),
-            &manifest.widget.description,
+            description,
             12.0,
             400,
             D2D_RECT_F {
@@ -1282,7 +1323,7 @@ unsafe fn paint_block_cells(
             if visible {
                 draw_thumbnail(page, ui, &key, card)?;
                 if on_desktop {
-                    draw_on_desktop_mark(page, card)?;
+                    draw_on_desktop_mark(page, card, entry.safe_mode_paused)?;
                 } else if hovered {
                     draw_add_badge(page, card)?;
                 }
@@ -1297,7 +1338,9 @@ unsafe fn paint_block_cells(
                 {
                     ui.gallery_hover_card = Some((w, cell.size, card));
                 }
-                let (label_color, weight) = if on_desktop {
+                let (label_color, weight) = if on_desktop && entry.safe_mode_paused {
+                    (colors.text_secondary, 600)
+                } else if on_desktop {
                     if colors.high_contrast {
                         (colors.accent, 700)
                     } else {

@@ -32,10 +32,11 @@ pub use manager_center::{
     AutostartView, HighContrastPalette, MANAGER_FIRST_WIDGET_TAB, MANAGER_TAB_APPEARANCE,
     MANAGER_TAB_GALLERY, MANAGER_TAB_PACKAGES, MANAGER_WINDOW_CLASS_NAME, ManagerActionTrigger,
     ManagerCenterInput, ManagerCenterResult, ManagerConsentView, ManagerHostCallbacks,
-    ManagerHostEvent, ManagerPreviewFocus, ManagerPreviewOverlay, ManagerTaskStatus,
-    ManagerThumbnail, ManagerThumbnailRequest, ManagerThumbnailStats, ManagerWidgetEntry,
-    ManagerWidgetUpdate, TextPromptRequest, UNDO_REMOVAL_WINDOW, manager_thumbnail_requests,
-    render_manager_preview_png, render_manager_preview_png_with, show_manager_center,
+    ManagerHostEvent, ManagerPreviewFocus, ManagerPreviewOverlay, ManagerRecoveryNotice,
+    ManagerTaskStatus, ManagerThumbnail, ManagerThumbnailRequest, ManagerThumbnailStats,
+    ManagerWidgetEntry, ManagerWidgetUpdate, TextPromptRequest, UNDO_REMOVAL_WINDOW,
+    manager_thumbnail_requests, render_manager_preview_png, render_manager_preview_png_with,
+    show_manager_center,
 };
 pub use painter::{OffscreenRenderer, PaintResourceCache, WidgetSurface};
 pub use theme::{ThemePalette, verify_high_contrast_palettes, wcag_contrast_ratio};
