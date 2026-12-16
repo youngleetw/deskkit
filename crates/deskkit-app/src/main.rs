@@ -21,6 +21,8 @@ mod logging;
 mod policy;
 mod removal;
 mod save_status;
+mod smart_stack;
+mod stack_desktop;
 mod thumbnails;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,15 +60,15 @@ use deskkit_desktop::{
     DropPreviewWindow, GridConfig, HealthStatus, InstanceClaim, MonitorDescriptor, MonitorId,
     PersistedLayout, ProcessHealthLimits, ProcessMetricsSnapshot, RectI32, RegistryValueLocation,
     SINGLE_INSTANCE_MUTEX_NAME, StartupApproval, SystemTrayHost, TrayCommand, WidgetMenuCommand,
-    WidgetPlacement, WidgetWindow, WidgetWindowConfig, Win32Hwnd, WindowsDpapiCipher,
-    accessible_button_name, attach_parent_console, build_accessible_summary,
+    WidgetMenuSpec, WidgetPlacement, WidgetWindow, WidgetWindowConfig, Win32Hwnd,
+    WindowsDpapiCipher, accessible_button_name, attach_parent_console, build_accessible_summary,
     build_widget_menu_entries, claim_single_instance, compute_topology_fingerprint,
     default_layout_path, enable_per_monitor_dpi_v2, enumerate_desktop_icon_rects,
     enumerate_monitors, evaluate_process_health, find_monitor_for_rect, format_topology_summary,
     install_crash_diagnostics_hook, install_unhandled_exception_filter, is_desktop_foreground,
     is_monitor_covered_by_fullscreen, is_standalone_console, is_system_high_contrast,
-    is_system_light_theme, load_layout, load_layout_checked, locate_desktop_shell,
-    lock_workstation, monitor_id_for_window, notify_running_instance, open_folder_in_explorer,
+    is_system_light_theme, load_layout_checked, locate_desktop_shell, lock_workstation,
+    monitor_id_for_window, notify_running_instance, open_folder_in_explorer,
     open_safe_external_uri, open_task_manager, open_windows_startup_settings,
     pick_folder_dialog_owned, pick_font_file_dialog, pick_package_folder_dialog_owned,
     plan_drag_end_z_order, plan_drag_start_z_order, primary_monitor_work_area,
@@ -110,6 +112,13 @@ use crate::policy::{
     instance_is_current, package_search_dirs,
 };
 use crate::removal::{PendingRemoval, RemovalPaths, RemovalQueue};
+use crate::stack_desktop::{
+    StackRequest, StackUi, UnstackOutcome, accumulate_stack_wheel, cancel_pending_stack_drop,
+    deliver_to_parked, dissolve_stack, in_stack_note, on_stack_hover_end, parked_sandboxes_mut,
+    release_orphan_parked, run_stack_upkeep, stack_dot_click, stack_menu_candidates, stack_visual,
+    stack_wait_ms, stack_with, stacked_out_of_view, take_armed_drop_target, unstack_widget,
+    update_stack_drop_dwell, update_stack_visual,
+};
 use crate::thumbnails::PreviewThumbnails;
 
 /// 零重繪臨界阻尼彈簧視窗滑移狀態（拖移放開磁吸或閃避桌面圖示時純 GPU `DComp` 位移，0% Direct2D 重繪開銷）。
@@ -217,6 +226,8 @@ struct ActiveWidget {
     font_family: Option<String>,
     /// 上次實際繪製於 GPU 的字族名稱（`None` = 尚未繪製、`Some("")` = 系統預設）
     last_painted_font: Option<String>,
+    /// Smart Stack 的桌面互動狀態（`FP-31`）
+    stack: StackUi,
 }
 
 /// 讀取一個實例的設定（`instance_key` 為實例鍵；第一個實例即套件 ID）。
@@ -387,12 +398,7 @@ impl ActiveWidget {
 
     /// 給使用者看的名稱：第一個實例為小工具名稱，其餘加上序號（「天氣預報 2」；與管理中心一致）。
     fn display_name(&self) -> String {
-        match deskkit_common::InstanceKey::parse(&self.instance_key) {
-            Some(key) if !key.is_primary() => {
-                format!("{} {}", self.pkg.manifest.widget.name, key.index())
-            }
-            _ => self.pkg.manifest.widget.name.clone(),
-        }
+        instance_display_name(&self.pkg.manifest.widget.name, &self.instance_key)
     }
 
     /// 所屬套件 ID（信任、元件快取、安全模式、套件移除使用）。
@@ -968,12 +974,21 @@ const fn theme_follows_system(opts: &CliOptions, persisted: &PersistedLayout) ->
     opts.theme_explicit.is_none() && persisted.theme_follows_system
 }
 
+/// 實例的顯示名稱：額外的實例為「名稱 2」（與管理中心側邊欄、設定頁標題一致）。
+fn instance_display_name(widget_name: &str, instance_key: &str) -> String {
+    match deskkit_common::InstanceKey::parse(instance_key) {
+        Some(key) if !key.is_primary() => format!("{widget_name} {}", key.index()),
+        _ => widget_name.to_string(),
+    }
+}
+
 /// 取出小工具卡片上的右鍵要求並顯示選單；回傳被右鍵的小工具 ID 與使用者選的指令。
 fn poll_widget_context_menu(
     widgets: &mut [ActiveWidget],
+    registry: &PackageRegistry,
     persisted: &PersistedLayout,
     locked: bool,
-) -> Option<(String, WidgetMenuCommand)> {
+) -> Option<(String, WidgetMenuCommand, Vec<String>)> {
     let mut request = None;
     for (idx, w) in widgets.iter_mut().enumerate() {
         if let Some(point) = w.window.take_context_menu_request() {
@@ -987,9 +1002,68 @@ fn poll_widget_context_menu(
         < usize::from(deskkit_common::MAX_INSTANCES_PER_WIDGET);
     // 額外的實例用「名稱 2」：與管理中心側邊欄、設定頁標題一致
     let name = w.display_name();
-    let entries = build_widget_menu_entries(&name, &widget.sizes, w.size, !locked, can_duplicate);
+    let stack_index = smart_stack::stack_index_of(&persisted.smart_stacks, w.id());
+    let stack = stack_index.map(|i| persisted.smart_stacks[i].auto_rotate);
+    // 堆疊成員（「顯示 ▸」子選單）與成員不支援的尺寸（整組改尺寸時變灰並註明是誰）
+    let available = if stack_index.is_some() {
+        stack_desktop::available_instance_keys(registry, persisted)
+    } else {
+        Vec::new()
+    };
+    let mut stack_members: Vec<(String, bool)> = Vec::new();
+    let mut size_blockers: Vec<(WidgetSize, String)> = Vec::new();
+    let mut stack_current = 0;
+    if let Some(i) = stack_index {
+        for (pos, key) in persisted.smart_stacks[i].widget_ids.iter().enumerate() {
+            if key == w.id() {
+                stack_current = pos;
+            }
+            let pkg =
+                deskkit_common::InstanceKey::parse(key).and_then(|k| registry.get(k.package()));
+            let member_name = pkg.map_or_else(
+                || key.clone(),
+                |p| instance_display_name(&p.manifest.widget.name, key),
+            );
+            let member_name = if key == w.id() {
+                name.clone()
+            } else {
+                member_name
+            };
+            if let Some(p) = pkg {
+                for &size in &widget.sizes {
+                    if !p.manifest.widget.sizes.contains(&size)
+                        && !size_blockers.iter().any(|(s, _)| *s == size)
+                    {
+                        size_blockers.push((size, member_name.clone()));
+                    }
+                }
+            }
+            stack_members.push((member_name, available.iter().any(|a| a == key)));
+        }
+    }
+    let candidates = stack_menu_candidates(widgets, &persisted.smart_stacks, idx);
+    let stack_names: Vec<(String, bool)> = candidates
+        .iter()
+        .map(|(_, name, stacked)| (name.clone(), *stacked))
+        .collect();
+    let entries = build_widget_menu_entries(&WidgetMenuSpec {
+        widget_name: &name,
+        sizes: &widget.sizes,
+        current: w.size,
+        can_rearrange: !locked,
+        can_duplicate,
+        stack_auto_rotate: stack,
+        stack_members: &stack_members,
+        stack_current,
+        size_blockers: &size_blockers,
+        stack_candidates: &stack_names,
+    });
     let command = show_widget_context_menu(w.window.hwnd(), &entries, x, y)?;
-    Some((w.id().to_string(), command))
+    Some((
+        w.id().to_string(),
+        command,
+        candidates.into_iter().map(|(key, ..)| key).collect(),
+    ))
 }
 
 /// 把啟用清單中舊版的 stem（`widget_system_usage`）換成對應的套件 ID。回傳是否有改變。
@@ -1070,14 +1144,28 @@ fn apply_widget_menu_layout_change(
 ) {
     match command {
         WidgetMenuCommand::Resize(size) => {
-            persisted.widget_sizes.insert(widget_id.to_string(), size);
+            // 在堆疊上改尺寸就是整組一起改（選單只開放所有成員都支援的尺寸；萬一仍有不支援的成員，
+            // 由 `sanitize` 移出堆疊、回到桌面上單獨顯示）
+            let members: Vec<String> =
+                smart_stack::stack_index_of(&persisted.smart_stacks, widget_id).map_or_else(
+                    || vec![widget_id.to_string()],
+                    |i| persisted.smart_stacks[i].widget_ids.clone(),
+                );
+            for key in members {
+                persisted.widget_sizes.insert(key, size);
+            }
         }
         WidgetMenuCommand::RemoveFromDesktop => {
             persisted.enabled_widgets.retain(|id| id != widget_id);
         }
         WidgetMenuCommand::Configure
         | WidgetMenuCommand::OpenManager
-        | WidgetMenuCommand::Duplicate => {}
+        | WidgetMenuCommand::Duplicate
+        | WidgetMenuCommand::Unstack
+        | WidgetMenuCommand::ToggleAutoRotate
+        | WidgetMenuCommand::ShowInStack(_)
+        | WidgetMenuCommand::DissolveStack
+        | WidgetMenuCommand::StackWith(_) => {}
     }
 }
 
@@ -1803,15 +1891,35 @@ fn load_package_sandbox(
 /// 桌面上應顯示的一個小工具實例：套件、尺寸與實例鍵（`FP-30`）。
 type ActiveSpec = (InstalledWidgetPackage, WidgetSize, String);
 
-/// 決定目前應啟用的小工具實例與尺寸清單。
+/// 決定目前應顯示在桌面上的小工具實例與尺寸清單。
 ///
 /// `enabled_widgets` 是明確清單：空清單就是「一個都不顯示」。清單中已不存在的套件
 /// （已移除或尚未安裝）直接略過。同一套件可出現多次（實例鍵 `套件 ID#n`，`FP-30`）。
+/// Smart Stack 只載入最上面的成員（`FP-31`）；同時整理堆疊：移除已停用的成員、尺寸與其他成員
+/// 不同的成員回到桌面上單獨顯示。
 fn resolve_active_packages(
     registry: &PackageRegistry,
-    persisted: &PersistedLayout,
+    persisted: &mut PersistedLayout,
 ) -> Vec<ActiveSpec> {
-    resolve_enabled_instances(registry, persisted, true)
+    if !persisted.smart_stacks.is_empty() {
+        let all = resolve_enabled_instances(registry, persisted, false);
+        let size_of = |k: &str| {
+            all.iter()
+                .find(|(_, _, key)| key == k)
+                .map(|(_, size, _)| *size)
+        };
+        // 以標準化的實例鍵比對（舊版 stem 形式的啟用鍵不會讓堆疊被誤解散）；
+        // 套件暫時找不到的原始鍵也保留
+        let mut enabled: Vec<String> = all.iter().map(|(_, _, key)| key.clone()).collect();
+        enabled.extend(persisted.enabled_widgets.iter().cloned());
+        let _ = smart_stack::sanitize(&mut persisted.smart_stacks, &enabled, &size_of);
+    }
+    let mut specs = resolve_enabled_instances(registry, persisted, true);
+    let hidden = smart_stack::hidden_members(&persisted.smart_stacks, &|k: &str| {
+        specs.iter().any(|(_, _, key)| key == k)
+    });
+    specs.retain(|(_, _, key)| !hidden.contains(key));
+    specs
 }
 
 /// 使用者啟用清單對應的實例（`skip_safe_mode_paused` 為 `false` 時連安全模式暫停的也列出，
@@ -2114,7 +2222,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         // 首次啟動只擺上起始組合；其餘套件由使用者在管理中心自行啟用
         persisted.enabled_widgets = starter_widget_ids(&registry);
     }
-    let mut active_specs = resolve_active_packages(&registry, &persisted);
+    let mut active_specs = resolve_active_packages(&registry, &mut persisted);
     let saved_placements = persisted
         .monitor_layouts
         .get(&monitor_fp)
@@ -2166,6 +2274,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     }
     sync_all_widget_exclusions(&mut widgets, &desktop_icons);
     let mut last_unplaced_retry = Instant::now();
+    // 換堆疊成員後延後寫入版面檔的時間（結束時一定寫入）
+    let mut stack_save_due: Option<Instant> = None;
 
     // 先完成首幀繪製與單次全域 Commit()，再啟動背景遙測執行緒
     let fonts_root = fonts_root_for(&configs_dir);
@@ -2298,12 +2408,16 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             let needs_tick = !removals.is_empty()
                 || gpu_lost.is_some()
                 || !tray.as_ref().is_some_and(SystemTrayHost::is_tray_active)
-                || widgets.iter().any(|w| w.sandbox.has_unsaved_storage());
+                || widgets.iter().any(|w| w.sandbox.has_unsaved_storage())
+                || parked_sandboxes_mut(&mut widgets).any(|s| s.has_unsaved_storage());
             let wait_ms = if needs_tick {
                 wait_ms.min(1000)
             } else {
                 wait_ms
             };
+            // 堆疊的自動輪替、頁碼圓點收起與延後寫入準時處理（暫停中不列入，避免空轉）
+            let wait_ms = stack_wait_ms(paused, &widgets, stack_save_due, Instant::now())
+                .map_or(wait_ms, |due| wait_ms.min(due));
             wait_for_ui_event(wait_ms);
         }
 
@@ -2356,6 +2470,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         for w in &mut widgets {
             w.sandbox.flush_storage_if_due();
         }
+        for parked in parked_sandboxes_mut(&mut widgets) {
+            parked.flush_storage_if_due();
+        }
 
         // 管理中心在背景工作完成前就被關閉時，結果在這裡於 UI 執行緒套用（最多延遲一個等待週期）
         if let Some(done) = poll_host_task(&mut host_task) {
@@ -2406,14 +2523,98 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         }
 
         // 小工具卡片上的右鍵選單（調整大小、設定、從桌面移除、開啟管理中心）
-        if let Some((widget_id, command)) =
-            poll_widget_context_menu(&mut widgets, &persisted, locked)
+        if let Some((widget_id, command, stack_targets)) =
+            poll_widget_context_menu(&mut widgets, &registry, &persisted, locked)
         {
             match command {
                 WidgetMenuCommand::OpenManager => open_manager_on_start = true,
                 WidgetMenuCommand::Configure => {
                     manager_focus = Some(widget_id);
                     open_manager_on_start = true;
+                }
+                WidgetMenuCommand::ToggleAutoRotate => {
+                    if smart_stack::toggle_auto_rotate(&mut persisted.smart_stacks, &widget_id)
+                        .is_some()
+                    {
+                        for w in &mut widgets {
+                            w.stack.stale = true;
+                        }
+                        save_status::check_layout(save_layout_atomic(&layout_path, &persisted));
+                    }
+                }
+                WidgetMenuCommand::ShowInStack(i) => {
+                    let target = smart_stack::stack_index_of(&persisted.smart_stacks, &widget_id)
+                        .and_then(|s| {
+                            persisted.smart_stacks[s]
+                                .widget_ids
+                                .get(usize::from(i))
+                                .cloned()
+                        });
+                    if let (Some(target), Some(w)) =
+                        (target, widgets.iter_mut().find(|w| w.id() == widget_id))
+                    {
+                        w.stack.request = Some(StackRequest::Show(target));
+                    }
+                }
+                WidgetMenuCommand::StackWith(i) => {
+                    if let Some(target) = stack_targets.get(usize::from(i)) {
+                        stack_with(&gpu, &mut widgets, &monitors, &widget_id, target);
+                    }
+                }
+                WidgetMenuCommand::Unstack | WidgetMenuCommand::DissolveStack => {
+                    let run = if command == WidgetMenuCommand::DissolveStack {
+                        dissolve_stack
+                    } else {
+                        unstack_widget
+                    };
+                    let outcome = run(
+                        SpawnContext {
+                            gpu: &gpu,
+                            wasm_host: &wasm_host,
+                            desktop_owner,
+                            opts,
+                            configs_dir: &configs_dir,
+                        },
+                        &mut InstalledApplyState {
+                            registry: &mut registry,
+                            persisted: &mut persisted,
+                            active_specs: &mut active_specs,
+                            widgets: &mut widgets,
+                            widget_notes: &mut widget_notes,
+                            worker: &mut worker,
+                            last_telemetry_ts: &mut last_telemetry_ts,
+                        },
+                        &InstalledApplyEnv {
+                            monitors: &monitors,
+                            desktop_icons: &desktop_icons,
+                            monitor_fp: &monitor_fp,
+                            layout_path: &layout_path,
+                            weather_tx: &weather_tx,
+                            locked,
+                            hidden_all,
+                        },
+                        &widget_id,
+                    );
+                    match outcome {
+                        UnstackOutcome::Done => {
+                            for w in &mut widgets {
+                                w.stack.stale = true;
+                            }
+                        }
+                        UnstackOutcome::NoRoom => {
+                            if let Some(host) = tray.as_mut() {
+                                let _ = host.show_notification(
+                                    if command == WidgetMenuCommand::DissolveStack {
+                                        "無法解散堆疊"
+                                    } else {
+                                        "無法移出堆疊"
+                                    },
+                                    "桌面上沒有空位。請先移開或縮小其他小工具，再試一次。",
+                                );
+                            }
+                        }
+                        UnstackOutcome::NotStacked => {}
+                    }
                 }
                 WidgetMenuCommand::Resize(_)
                 | WidgetMenuCommand::RemoveFromDesktop
@@ -2427,6 +2628,12 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         );
                     } else {
                         apply_widget_menu_layout_change(&mut persisted, &widget_id, command);
+                        // 堆疊整組改尺寸時，不支援這個尺寸的成員不留下無效的尺寸紀錄
+                        persisted.widget_sizes.retain(|key, size| {
+                            registry
+                                .get(deskkit_common::package_of(key))
+                                .is_none_or(|p| p.manifest.widget.sizes.contains(size))
+                        });
                     }
                     if let Some(ref mut preview) = drop_preview {
                         preview.hide();
@@ -2542,6 +2749,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         let _ = w.window.take_context_menu_request();
                                         w.sandbox.flush_storage_if_due();
                                     }
+                                    for parked in parked_sandboxes_mut(&mut widgets) {
+                                        parked.flush_storage_if_due();
+                                    }
                                     // 鎖定、睡眠等系統狀態指令每個影格都處理（與主迴圈共用），
                                     // 其餘指令留在佇列等管理中心關閉
                                     let lifecycle = tray.as_mut().map_or_else(Vec::new, |t| {
@@ -2589,7 +2799,42 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         &mut dummy_w,
                                         &mut dummy_d,
                                     );
+                                    // 管理中心開著時桌面上的堆疊照常運作（滾輪換成員、拖移疊放不會卡住）
+                                    run_stack_upkeep(
+                                        SpawnContext {
+                                            gpu: &gpu,
+                                            wasm_host: &wasm_host,
+                                            desktop_owner,
+                                            opts,
+                                            configs_dir: &configs_dir,
+                                        },
+                                        &mut InstalledApplyState {
+                                            registry: &mut registry,
+                                            persisted: &mut persisted,
+                                            active_specs: &mut active_specs,
+                                            widgets: &mut widgets,
+                                            widget_notes: &mut widget_notes,
+                                            worker: &mut worker,
+                                            last_telemetry_ts: &mut last_telemetry_ts,
+                                        },
+                                        &InstalledApplyEnv {
+                                            monitors: &monitors,
+                                            desktop_icons: &desktop_icons,
+                                            monitor_fp: &monitor_fp,
+                                            layout_path: &layout_path,
+                                            weather_tx: &weather_tx,
+                                            locked,
+                                            hidden_all,
+                                        },
+                                        &mut stack_save_due,
+                                        false,
+                                    );
+                                    // 換成員的轉場與頁碼是在上面的維護中才開始：一併回報，
+                                    // 管理中心才不會以閒置間隔（250 ms）等待而讓轉場卡住
                                     active_motion
+                                        || widgets.iter().any(|w| {
+                                            w.animator.is_animating() || w.stack.request.is_some()
+                                        })
                                 }
                                 ManagerHostEvent::Refresh(slot) => {
                                     *slot = Some(build_manager_input(
@@ -2817,6 +3062,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         {
                                             notes.entry(w.id().to_string()).or_insert(note);
                                         }
+                                    }
+                                    for (key, position, total) in
+                                        stacked_out_of_view(&persisted, &widgets)
+                                    {
+                                        notes
+                                            .entry(key.clone())
+                                            .or_insert_with(|| in_stack_note(position, total));
                                     }
                                     false
                                 }
@@ -3255,6 +3507,14 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             &configs_dir,
                                         );
                                     }
+                                    // 新增實例可能重用序號並清除舊資料：先釋放停用的暫存成員（寫回 KV
+                                    // 發生在清除之前，舊資料不會復活）
+                                    release_orphan_parked(
+                                        &registry,
+                                        &persisted,
+                                        &mut widgets,
+                                        false,
+                                    );
                                     for (package, size) in &res.add_instances {
                                         if let Some(key) = add_widget_instance(
                                             &mut persisted,
@@ -3281,13 +3541,28 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     );
 
                                     // C. 若啟用清單、卡片尺寸或套件版本改變，立即熱重載實例
-                                    let next_specs = resolve_active_packages(&registry, &persisted);
+                                    let next_specs =
+                                        resolve_active_packages(&registry, &mut persisted);
+                                    for w in &mut widgets {
+                                        w.stack.stale = true;
+                                    }
+                                    // 重建（可能為同一實例建立新沙盒、清除資料）之前，先釋放已不屬於
+                                    // 同一堆疊的暫存成員：同一個實例鍵同時只有一個活沙盒
+                                    release_orphan_parked(
+                                        &registry,
+                                        &persisted,
+                                        &mut widgets,
+                                        packages_reloaded,
+                                    );
+                                    // 以實例鍵比對、不看順序：堆疊換成員是原地替換，順序可能與啟用清單不同
                                     let specs_changed = packages_reloaded
                                         || next_specs.len() != active_specs.len()
-                                        || next_specs.iter().zip(&active_specs).any(|(a, b)| {
-                                            a.2 != b.2
-                                                || a.0.version() != b.0.version()
-                                                || a.1 != b.1
+                                        || next_specs.iter().any(|a| {
+                                            !active_specs.iter().any(|b| {
+                                                a.2 == b.2
+                                                    && a.0.version() == b.0.version()
+                                                    && a.1 == b.1
+                                            })
                                         });
 
                                     if specs_changed {
@@ -3795,6 +4070,36 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             &mut dummy_w,
             &mut dummy_d,
         );
+        // Smart Stack（`FP-31`）：自動輪替、滾輪／圓點換成員與拖移疊放；之後重算頁碼圓點
+        run_stack_upkeep(
+            SpawnContext {
+                gpu: &gpu,
+                wasm_host: &wasm_host,
+                desktop_owner,
+                opts,
+                configs_dir: &configs_dir,
+            },
+            &mut InstalledApplyState {
+                registry: &mut registry,
+                persisted: &mut persisted,
+                active_specs: &mut active_specs,
+                widgets: &mut widgets,
+                widget_notes: &mut widget_notes,
+                worker: &mut worker,
+                last_telemetry_ts: &mut last_telemetry_ts,
+            },
+            &InstalledApplyEnv {
+                monitors: &monitors,
+                desktop_icons: &desktop_icons,
+                monitor_fp: &monitor_fp,
+                layout_path: &layout_path,
+                weather_tx: &weather_tx,
+                locked,
+                hidden_all,
+            },
+            &mut stack_save_due,
+            hidden_all || session_locked || power_suspended,
+        );
         if let Some(reason) = device_lost {
             if gpu_lost.is_none() {
                 tracing::warn!(reason = %reason, "偵測到 GPU 裝置遺失，開始重建所有表面");
@@ -3872,6 +4177,9 @@ fn save_state_for_exit(
 ) {
     for w in widgets.iter_mut() {
         w.sandbox.flush_storage();
+    }
+    for parked in parked_sandboxes_mut(widgets) {
+        parked.flush_storage();
     }
     if !widgets.is_empty() {
         persist_widget_positions(
@@ -4029,6 +4337,8 @@ fn step_desktop_widgets_frame(
 ) -> (bool, Option<String>) {
     // 0. 接收背景 WinHTTP 天氣同步結果並寫入對應小工具設定通道（零 UI 阻塞）
     while let Ok(update) = weather_rx.try_recv() {
+        // 堆疊中暫存的成員也收到（換回來時直接是最新資料，不必重新連網）
+        let _ = deliver_to_parked(widgets, &update);
         for w in widgets.iter_mut().filter(|w| w.id() == update.widget_id) {
             w.config_values
                 .insert(update.key.clone(), update.value.clone());
@@ -4060,6 +4370,8 @@ fn step_desktop_widgets_frame(
         if w.window.take_drag_started() {
             w.glide = None;
             drag_started_idx = Some(idx);
+            // 又被抓起來：之前「滑到對方位置後疊放」的要求作廢（使用者改變主意了）
+            cancel_pending_stack_drop(w);
             let _ = w.animator.set_lifted(true);
         }
         if w.window.is_dragging() {
@@ -4078,7 +4390,18 @@ fn step_desktop_widgets_frame(
     let current_rects: Vec<RectI32> = widgets.iter().map(|w| w.window.screen_rect()).collect();
     if let Some(d_idx) = dragging_idx {
         let dragged_hwnd = widgets[d_idx].window.hwnd();
-        if let Some(preview) = drop_preview.as_mut() {
+        let stack_target =
+            update_stack_drop_dwell(widgets, &persisted.smart_stacks, d_idx, monitors);
+        if let (Some(preview), Some(t)) = (drop_preview.as_mut(), stack_target) {
+            // 對準另一個同尺寸的小工具一會兒：強調色的疊放落點蓋在它上面，放開就疊成一組（`FP-31`）
+            preview.show_at(
+                current_rects[t],
+                widgets[t].window.dpi_scale(),
+                Some(dragged_hwnd),
+                peeking,
+                true,
+            );
+        } else if let Some(preview) = drop_preview.as_mut() {
             let others = occupied_rects(widgets, Some(d_idx));
             let anchor = PlacementAnchor::Near {
                 device: "",
@@ -4093,13 +4416,20 @@ fn step_desktop_widgets_frame(
                 desktop_icons,
             ) {
                 Some((mon, slot)) => {
-                    preview.show_at(slot, grid_for(mon).scale(), Some(dragged_hwnd), peeking);
+                    preview.show_at(
+                        slot,
+                        grid_for(mon).scale(),
+                        Some(dragged_hwnd),
+                        peeking,
+                        false,
+                    );
                 }
                 None => preview.show_at(
                     widgets[d_idx].home,
                     widgets[d_idx].window.dpi_scale(),
                     Some(dragged_hwnd),
                     peeking,
+                    false,
                 ),
             }
         }
@@ -4117,7 +4447,19 @@ fn step_desktop_widgets_frame(
                 rect: current_rects[idx],
             };
             let throw = widgets[idx].window.take_drag_release_velocity();
-            if let Some((mon, snapped)) =
+            let stack_target = take_armed_drop_target(widgets, idx).and_then(|t| {
+                let rect = current_rects[t];
+                let mon = monitors
+                    .iter()
+                    .find(|m| m.device_name == widgets[t].monitor_device)
+                    .or_else(|| find_monitor_for_rect(monitors, rect))?;
+                Some((mon, rect, widgets[t].id().to_string()))
+            });
+            if let Some((mon, rect, target_key)) = stack_target {
+                // 疊到對方上面：滑進它的位置，主迴圈接著把被疊住的那一個收起來
+                move_widget_to(gpu, &mut widgets[idx], mon, rect, throw);
+                widgets[idx].stack.request = Some(StackRequest::Onto(target_key));
+            } else if let Some((mon, snapped)) =
                 find_free_placement(monitors, anchor, widgets[idx].size, &others, desktop_icons)
             {
                 move_widget_to(gpu, &mut widgets[idx], mon, snapped, throw);
@@ -4205,6 +4547,10 @@ fn step_desktop_widgets_frame(
             w.dirty = true;
         }
         if let Some(hover_opt) = w.window.take_hover_change() {
+            if w.stack.hovered && hover_opt.is_none() {
+                on_stack_hover_end(w);
+            }
+            w.stack.hovered = hover_opt.is_some();
             let hovered_id =
                 hover_opt.and_then(|(hx, hy)| hit_test_action(&w.last_primitives, hx, hy));
             let _ = w.animator.set_hovered_action(hovered_id);
@@ -4214,7 +4560,9 @@ fn step_desktop_widgets_frame(
                 press_opt.and_then(|(px, py)| hit_test_action(&w.last_primitives, px, py));
             let _ = w.animator.set_pressed_action(pressed_id);
         }
-        let _wheel_delta = w.window.take_wheel_delta();
+        let wheel = w.window.take_wheel_delta();
+        accumulate_stack_wheel(w, wheel);
+        update_stack_visual(w, frame_now);
 
         if let Some(resize) = w.window.take_pending_resize() {
             let _ = w.surface.resize(gpu, resize.width_px, resize.height_px);
@@ -4223,7 +4571,10 @@ fn step_desktop_widgets_frame(
         }
 
         if let Some((cx, cy)) = w.window.take_last_click_dip() {
-            if let Some(action_id) = hit_test_action(&w.last_primitives, cx, cy) {
+            // 點堆疊的頁碼圓點（卡片外側）：直接跳到那一個（沒有滾輪的裝置也能切換）
+            if let Some(member) = stack_dot_click(w, cx, cy) {
+                w.stack.request = Some(StackRequest::ShowAvailable(member));
+            } else if let Some(action_id) = hit_test_action(&w.last_primitives, cx, cy) {
                 if action_id == "retry_widget" && w.sandbox.circuit_breaker().is_open() {
                     w.sandbox.reset_circuit_breaker();
                     w.diff_cache = FrameDiffCache::default();
@@ -4513,7 +4864,12 @@ fn manager_entry_for(
         || load_widget_config_dpapi(env.configs_dir, &pkg.manifest, key),
         |w| w.config_values.clone(),
     );
-    let status_note = widget_status_note(pkg, key, enabled, active, env.widget_notes);
+    let status_note =
+        widget_status_note(pkg, key, enabled, active, env.widget_notes).or_else(|| {
+            stacked_out_of_view(env.persisted, env.active_widgets)
+                .find(|(k, ..)| *k == key)
+                .map(|(_, position, total)| in_stack_note(position, total))
+        });
     ManagerWidgetEntry {
         manifest: pkg.manifest.clone(),
         instance_key: key.to_string(),
@@ -5443,7 +5799,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                 nodes: nodes.into(),
                 opacity: 1.0,
                 sonoma_fade: 0.0,
-                stack_indicator: None,
+                stack: deskkit_render::StackVisual::default(),
                 scale: 1.0,
                 outset_dip: CARD_SHADOW_OUTSET_DIP,
                 lift: 0.0,
@@ -5484,6 +5840,17 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                 };
                 let purple_frame =
                     offscreen.render_to_frame(&gpu, &purple_pkt, preview_wallpaper.as_ref())?;
+                render_stack_shots(
+                    &gpu,
+                    &mut offscreen,
+                    &mut sandbox,
+                    &packet,
+                    &pkg.manifest.widget.sizes,
+                    size,
+                    preview_wallpaper.as_ref(),
+                    &out_dir.join("variants"),
+                    now_ms,
+                )?;
                 purple_frame.save_png(
                     &out_dir
                         .join("variants")
@@ -5578,7 +5945,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                         nodes: nodes.into(),
                         opacity: 1.0,
                         sonoma_fade: 0.0,
-                        stack_indicator: None,
+                        stack: deskkit_render::StackVisual::default(),
                         scale: 1.0,
                         outset_dip: CARD_SHADOW_OUTSET_DIP,
                         lift: 0.0,
@@ -6648,7 +7015,7 @@ fn run_layout_audit(
                             nodes: nodes.clone().into(),
                             opacity: 1.0,
                             sonoma_fade: 0.0,
-                            stack_indicator: None,
+                            stack: deskkit_render::StackVisual::default(),
                             scale: 1.0,
                             outset_dip: CARD_SHADOW_OUTSET_DIP,
                             lift: 0.0,
@@ -7204,17 +7571,7 @@ fn mount_widget(
         sandbox_ms = spawn_started.elapsed().as_millis(),
         "小工具啟動分段（累計毫秒）"
     );
-    if pkg.manifest.has_telemetry_permission("audio.volume") {
-        let devs = enumerate_audio_output_devices();
-        if !devs.is_empty() {
-            config_values.insert(
-                "audio_devices_state".to_string(),
-                serialize_audio_devices_state(&devs),
-            );
-            let kv = serialize_config_kv(&config_values);
-            let _ = sandbox.on_config_changed(&kv);
-        }
-    }
+    inject_audio_devices(pkg, &mut sandbox, &mut config_values);
     let monitor = monitor_id_for_window(window.hwnd());
 
     Ok(ActiveWidget {
@@ -7244,7 +7601,116 @@ fn mount_widget(
         last_painted_tone: None,
         font_family: None,
         last_painted_font: None,
+        stack: StackUi::for_new_widget(),
     })
+}
+
+/// Smart Stack 的離屏驗證圖（`FP-31`）：頁碼圓點（深淺兩色、2×2 與目前尺寸、10 個成員的移動視窗）、
+/// 拖移時的「放開以疊成堆疊」提示、換成員轉場的前後半段。
+#[allow(clippy::too_many_arguments)]
+fn render_stack_shots(
+    gpu: &SharedGpuDevice,
+    offscreen: &mut OffscreenRenderer,
+    sandbox: &mut SandboxedComponentWidget,
+    base: &RenderPacket<'_>,
+    sizes: &[WidgetSize],
+    current: WidgetSize,
+    wallpaper: Option<&WallpaperBlurCache>,
+    dir: &Path,
+    now_ms: u64,
+) -> Result<()> {
+    use deskkit_render::{StackIndicator, StackVisual};
+    let dots = |position: f32, total: usize| StackVisual {
+        indicator: Some(StackIndicator {
+            position,
+            total,
+            alpha: 1.0,
+        }),
+        ..StackVisual::default()
+    };
+    let mut shots: Vec<(WidgetSize, ThemeMode, StackVisual, String)> = Vec::new();
+    for size in [WidgetSize::Small2x2, current] {
+        if !sizes.contains(&size) {
+            continue;
+        }
+        let (cols, rows) = size.grid_span();
+        for (theme, tag) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
+            shots.push((
+                size,
+                theme,
+                dots(1.0, 3),
+                format!("stack_{cols}x{rows}_{tag}"),
+            ));
+        }
+    }
+    shots.push((
+        current,
+        ThemeMode::Dark,
+        dots(6.0, 10),
+        "stack_many_dark".into(),
+    ));
+    shots.push((
+        current,
+        ThemeMode::Dark,
+        StackVisual {
+            drop_hint_alpha: 1.0,
+            ..StackVisual::default()
+        },
+        "stack_drop_hint_dark".into(),
+    ));
+    for (offset, alpha, tag) in [(-7.0, 0.5, "out"), (7.0, 0.55, "in")] {
+        shots.push((
+            current,
+            ThemeMode::Dark,
+            StackVisual {
+                content_offset_dip: offset,
+                content_alpha: alpha,
+                ..dots(1.4, 3)
+            },
+            format!("stack_transition_{tag}_dark"),
+        ));
+    }
+    for (size, theme, visual, name) in shots {
+        let (w_dip, h_dip) = size.dip_dimensions();
+        let (nodes, _) = sandbox.on_render(ComponentFrameContext {
+            size,
+            width_dip: w_dip,
+            height_dip: h_dip,
+            dpi_scale: 1.5,
+            theme,
+            accent_rgba: 0x0A84_FFFF,
+            timestamp_ms: now_ms,
+        })?;
+        let mut packet = base.clone();
+        packet.width_dip = w_dip;
+        packet.height_dip = h_dip;
+        packet.theme = theme;
+        packet.nodes = nodes.into();
+        packet.stack = visual;
+        offscreen
+            .render_to_frame(gpu, &packet, wallpaper)?
+            .save_png(&dir.join(format!("com_deskkit_weather_{name}.png")))?;
+    }
+    Ok(())
+}
+
+/// 宣告音量權限的小工具：把目前的音訊輸出裝置清單放進設定（裝置選單用）。
+fn inject_audio_devices(
+    pkg: &InstalledWidgetPackage,
+    sandbox: &mut SandboxedComponentWidget,
+    config_values: &mut BTreeMap<String, String>,
+) {
+    if pkg.manifest.has_telemetry_permission("audio.volume") {
+        let devs = enumerate_audio_output_devices();
+        if !devs.is_empty() {
+            config_values.insert(
+                "audio_devices_state".to_string(),
+                serialize_audio_devices_state(&devs),
+            );
+            let kv = serialize_config_kv(config_values);
+            let _ = sandbox.on_config_changed(&kv);
+        }
+    }
 }
 
 /// 為 `specs` 中尚未顯示的小工具找空位並建立；回傳這次沒能顯示者與原因。
@@ -7369,8 +7835,18 @@ fn merge_widget_notes(
 
 /// 重新讀取小工具的設定檔，並保留執行期由宿主注入、不在設定檔內的鍵值（即時天氣、帳號同步結果等）。
 fn refreshed_widget_config(w: &ActiveWidget, configs_dir: &Path) -> BTreeMap<String, String> {
-    let mut fresh = load_widget_config_dpapi(configs_dir, &w.pkg.manifest, w.id());
-    for (key, value) in &w.config_values {
+    merge_runtime_config(
+        load_widget_config_dpapi(configs_dir, &w.pkg.manifest, w.id()),
+        &w.config_values,
+    )
+}
+
+/// 從磁碟重新讀到的設定，補上執行期注入、沒有寫進設定檔的值（即時天氣、音訊裝置等）。
+fn merge_runtime_config(
+    mut fresh: BTreeMap<String, String>,
+    current: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    for (key, value) in current {
         fresh.entry(key.clone()).or_insert_with(|| value.clone());
     }
     fresh
@@ -7465,6 +7941,11 @@ fn reload_and_rebuild(
     *state.registry =
         PackageRegistry::discover_excluding_bundled(&dirs, &state.persisted.removed_bundled);
     *state.active_specs = resolve_active_packages(state.registry, state.persisted);
+    for w in state.widgets.iter_mut() {
+        w.stack.stale = true;
+    }
+    // 套件重新探索過：暫存成員可能在跑舊版程式碼，一律釋放（重建前，見 `release_orphan_parked`）
+    release_orphan_parked(state.registry, state.persisted, state.widgets, true);
     let saved = state
         .persisted
         .monitor_layouts
@@ -7604,21 +8085,32 @@ fn activate_new_widgets(
     configs_dir: &Path,
     weather_tx: &mpsc::Sender<LiveUpdate>,
 ) {
-    let now_ms = current_unix_ms();
     for w in widgets.iter_mut().skip(first_new) {
-        w.window.set_locked(locked);
-        if w.uses_wakeup_timer() {
-            let _ = w.sandbox.on_wakeup(now_ms);
-        }
-        let _ = w.sandbox.on_telemetry(snapshot);
-        let init_actions = w.sandbox.take_host_actions();
-        if !init_actions.is_empty() {
-            let _ = dispatch_host_actions(w, &init_actions, configs_dir, Some(weather_tx));
-        }
-        w.dirty = true;
-        if !hidden_all {
-            w.window.show_no_activate();
-        }
+        activate_widget(w, locked, hidden_all, snapshot, configs_dir, weather_tx);
+    }
+}
+
+/// 讓一個剛建立的小工具進入運作狀態（見 [`activate_new_widgets`]）。
+fn activate_widget(
+    w: &mut ActiveWidget,
+    locked: bool,
+    hidden_all: bool,
+    snapshot: &MaskedTelemetryBatch,
+    configs_dir: &Path,
+    weather_tx: &mpsc::Sender<LiveUpdate>,
+) {
+    w.window.set_locked(locked);
+    if w.uses_wakeup_timer() {
+        let _ = w.sandbox.on_wakeup(current_unix_ms());
+    }
+    let _ = w.sandbox.on_telemetry(snapshot);
+    let init_actions = w.sandbox.take_host_actions();
+    if !init_actions.is_empty() {
+        let _ = dispatch_host_actions(w, &init_actions, configs_dir, Some(weather_tx));
+    }
+    w.dirty = true;
+    if !hidden_all {
+        w.window.show_no_activate();
     }
 }
 
@@ -7852,11 +8344,15 @@ fn persist_widget_positions(
             }
         })
         .collect();
-    let merged = merge_dormant_placements(
+    let mut merged = merge_dormant_placements(
         placements,
         persisted.monitor_layouts.get(monitor_fp),
         &persisted.enabled_widgets,
     );
+    // 堆疊的成員都記在顯示中那一個的位置：之後換成哪一個都出現在同一個地方（`FP-31`）
+    smart_stack::sync_member_placements(&mut merged, &persisted.smart_stacks, &|k: &str| {
+        widgets.iter().any(|w| w.id() == k)
+    });
     persisted
         .monitor_layouts
         .insert(monitor_fp.to_string(), merged);
@@ -7914,7 +8410,8 @@ fn render_dirty_widgets(
         if isolated != w.isolated_shown {
             w.dirty = true;
         }
-        if !w.dirty && !was_animating && !glass_moved && !tone_changed && !font_changed {
+        let gpu_only = was_animating || glass_moved || tone_changed || font_changed;
+        if !w.dirty && !gpu_only {
             continue;
         }
         let need_wasm = w.dirty || w.last_nodes.is_empty();
@@ -7948,7 +8445,7 @@ fn render_dirty_widgets(
             wasm_us_out.push(wasm_us);
 
             let changed = w.diff_cache.needs_redraw_flat(&nodes, w_dip, h_dip);
-            if !changed && !was_animating && !glass_moved && !tone_changed && !font_changed {
+            if !changed && !gpu_only {
                 continue;
             }
             let summary = build_accessible_summary(&w.pkg.manifest.widget.name, &nodes);
@@ -7965,16 +8462,23 @@ fn render_dirty_widgets(
         w.last_paint_origin = Some((rect.x, rect.y));
         w.last_painted_tone = Some(w.tone);
         w.last_painted_font = Some(w.font_family.clone().unwrap_or_default());
+        // Smart Stack 換成員：轉場前半段畫上一個成員的內容（沿方向滑出），後半段畫新的
+        let (stack_look, show_outgoing) = stack_visual(w);
+        let nodes_to_draw: &[FlatUiNode] = if show_outgoing {
+            &w.stack.outgoing
+        } else {
+            animated_nodes
+        };
         let packet = RenderPacket {
             width_dip: w_dip,
             height_dip: h_dip,
             dpi_scale,
             theme,
             screen_origin_px: (rect.x, rect.y),
-            nodes: animated_nodes.into(),
+            nodes: nodes_to_draw.into(),
             opacity: w.animator.opacity(),
             sonoma_fade: w.animator.sonoma_fade_factor(),
-            stack_indicator: None,
+            stack: stack_look,
             scale: w.animator.scale(),
             outset_dip: CARD_SHADOW_OUTSET_DIP,
             lift: w.animator.lift(),
@@ -8645,7 +9149,7 @@ label = "開始／暫停"
             vec!["com.deskkit.clock".to_string()]
         );
         assert_eq!(
-            load_layout(&layout_path).removed_bundled,
+            deskkit_desktop::load_layout(&layout_path).removed_bundled,
             vec!["com.deskkit.clock".to_string()],
             "清單變更要存檔"
         );
@@ -8666,7 +9170,7 @@ label = "開始／暫停"
             vec!["com.deskkit.clock".to_string()]
         );
         assert_eq!(
-            load_layout(&layout_path).removed_bundled,
+            deskkit_desktop::load_layout(&layout_path).removed_bundled,
             vec!["com.deskkit.clock".to_string()]
         );
         let _ = fs::remove_dir_all(&root);
@@ -8977,7 +9481,7 @@ preferred_interval_ms = 60000
     #[test]
     fn resolves_each_instance_with_its_own_size_and_skips_bad_keys() {
         let (root, registry) = instance_test_registry("resolve");
-        let persisted = PersistedLayout {
+        let mut persisted = PersistedLayout {
             enabled_widgets: vec![
                 "com.example.multi".into(),
                 "com.example.multi#3".into(),
@@ -8990,7 +9494,7 @@ preferred_interval_ms = 60000
                 .collect(),
             ..PersistedLayout::default()
         };
-        let specs = resolve_active_packages(&registry, &persisted);
+        let specs = resolve_active_packages(&registry, &mut persisted);
         let keys: Vec<(&str, WidgetSize)> = specs
             .iter()
             .map(|(_, size, key)| (key.as_str(), *size))
@@ -9003,6 +9507,80 @@ preferred_interval_ms = 60000
             ]
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stacks_load_only_their_top_member_and_drop_removed_or_resized_members() {
+        let (root, registry) = instance_test_registry("stack");
+        let mut persisted = PersistedLayout {
+            enabled_widgets: vec![
+                "com.example.multi".into(),
+                "com.example.multi#2".into(),
+                "com.example.multi#3".into(),
+            ],
+            smart_stacks: vec![deskkit_desktop::SmartStackGroup {
+                stack_id: "stack-1".into(),
+                widget_ids: vec![
+                    "com.example.multi".into(),
+                    "com.example.multi#2".into(),
+                    "com.example.multi#3".into(),
+                ],
+                active_index: 1,
+                auto_rotate: false,
+            }],
+            ..PersistedLayout::default()
+        };
+        let keys = |specs: &[ActiveSpec]| -> Vec<String> {
+            specs.iter().map(|(_, _, k)| k.clone()).collect()
+        };
+        assert_eq!(
+            keys(&resolve_active_packages(&registry, &mut persisted)),
+            ["com.example.multi#2"]
+        );
+        // 在管理中心改了顯示中那一個的尺寸：它單獨回到桌面，堆疊中的下一個接著顯示
+        persisted
+            .widget_sizes
+            .insert("com.example.multi#2".into(), WidgetSize::Medium4x2);
+        assert_eq!(
+            keys(&resolve_active_packages(&registry, &mut persisted)),
+            ["com.example.multi", "com.example.multi#2"]
+        );
+        assert_eq!(
+            persisted.smart_stacks[0].widget_ids,
+            ["com.example.multi", "com.example.multi#3"]
+        );
+        // 停用到只剩一個成員：堆疊解散
+        persisted
+            .enabled_widgets
+            .retain(|k| k != "com.example.multi#3");
+        assert_eq!(
+            keys(&resolve_active_packages(&registry, &mut persisted)),
+            ["com.example.multi", "com.example.multi#2"]
+        );
+        assert_eq!(persisted.smart_stacks, Vec::new());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resizing_a_stack_from_the_desktop_resizes_every_member() {
+        let mut layout = PersistedLayout {
+            smart_stacks: vec![deskkit_desktop::SmartStackGroup {
+                stack_id: "stack-1".into(),
+                widget_ids: vec!["com.example.a".into(), "com.example.b".into()],
+                active_index: 0,
+                auto_rotate: false,
+            }],
+            ..PersistedLayout::default()
+        };
+        apply_widget_menu_layout_change(
+            &mut layout,
+            "com.example.a",
+            WidgetMenuCommand::Resize(WidgetSize::Medium4x2),
+        );
+        assert_eq!(
+            layout.widget_sizes.get("com.example.b"),
+            Some(&WidgetSize::Medium4x2)
+        );
     }
 
     #[test]
@@ -9147,8 +9725,8 @@ preferred_interval_ms = 60000
     #[test]
     fn empty_enabled_list_means_no_widgets() {
         let registry = PackageRegistry::default();
-        let persisted = PersistedLayout::default();
-        assert_eq!(resolve_active_packages(&registry, &persisted).len(), 0);
+        let mut persisted = PersistedLayout::default();
+        assert_eq!(resolve_active_packages(&registry, &mut persisted).len(), 0);
         assert_eq!(starter_widget_ids(&registry), Vec::<String>::new());
     }
 

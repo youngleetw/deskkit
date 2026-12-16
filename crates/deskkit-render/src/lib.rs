@@ -13,6 +13,7 @@ pub mod icons_weather;
 pub mod layout;
 pub mod manager_center;
 pub mod painter;
+pub mod stack_dots;
 pub mod theme;
 pub mod typography;
 pub mod wallpaper;
@@ -76,8 +77,8 @@ pub struct RenderPacket<'a> {
     pub opacity: f32,
     /// macOS Sonoma 前景視窗開啟時的單色低干擾淡化係數（`0.0` 原色 → `1.0` 單色低干擾）
     pub sonoma_fade: f32,
-    /// Smart Stack 小工具堆疊指示器 `(active_index, total_count)`（非堆疊時為 `None`）
-    pub stack_indicator: Option<(usize, usize)>,
+    /// Smart Stack 的視覺狀態（頁碼圓點、換成員的內容轉場、疊放提示；`FP-31`）
+    pub stack: StackVisual,
     /// 整卡縮放係數（進場浮現與拖移拿起的彈簧回饋，`1.0` 為原尺寸）
     pub scale: f32,
     /// 卡片四周透明外擴邊（DIP）；繪圖表面尺寸 = 卡片尺寸 + 2 × 外擴邊，`0.0` 表示不繪製投影
@@ -93,6 +94,47 @@ pub struct RenderPacket<'a> {
     pub tone: WidgetToneConfig,
     /// 使用者自訂之小工具字族名稱（`None` 或空字串代表使用系統預設 Apple 排印字體）
     pub font_family: Option<String>,
+}
+
+/// Smart Stack 頁碼圓點（`FP-31`）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StackIndicator {
+    /// 作用中膠囊的位置（成員索引；換頁時以彈簧移動，可為小數）
+    pub position: f32,
+    /// 可用成員數
+    pub total: usize,
+    /// 整組不透明度（懸停或剛換頁時淡入）
+    pub alpha: f32,
+}
+
+/// Smart Stack 的卡片視覺狀態（`FP-31`）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StackVisual {
+    /// 頁碼圓點（不在堆疊中或完全隱形時為 `None`）
+    pub indicator: Option<StackIndicator>,
+    /// 換成員時內容的垂直位移 (DIP)；卡片外框與陰影不動
+    pub content_offset_dip: f32,
+    /// 換成員時內容的不透明度
+    pub content_alpha: f32,
+    /// 「放開以疊成堆疊」提示膠囊的不透明度（`0.0` 不繪製）
+    pub drop_hint_alpha: f32,
+    /// 疊放對象已在堆疊中（提示改為「放開以加入堆疊」）
+    pub drop_hint_joins: bool,
+    /// 提示畫在卡片上方（卡片在最下面一排、下方會被工作列擋住時）
+    pub drop_hint_above: bool,
+}
+
+impl Default for StackVisual {
+    fn default() -> Self {
+        Self {
+            indicator: None,
+            content_offset_dip: 0.0,
+            content_alpha: 1.0,
+            drop_hint_alpha: 0.0,
+            drop_hint_joins: false,
+            drop_hint_above: false,
+        }
+    }
 }
 
 /// 單一按鈕的互動視覺狀態（由 [`WidgetAnimator`] 以彈簧平滑推進）。
@@ -126,7 +168,7 @@ impl RenderPacket<'_> {
             nodes: Cow::Owned(root.to_flat_nodes()),
             opacity: 1.0,
             sonoma_fade: 0.0,
-            stack_indicator: None,
+            stack: StackVisual::default(),
             scale: 1.0,
             outset_dip: 0.0,
             lift: 0.0,

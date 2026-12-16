@@ -87,7 +87,8 @@ pub use tray::{
 };
 pub use uia::{AccessibleButton, accessible_button_name, build_accessible_summary};
 pub use widget_menu::{
-    WidgetMenuCommand, WidgetMenuEntry, build_widget_menu_entries, show_widget_context_menu,
+    WidgetMenuCommand, WidgetMenuEntry, WidgetMenuSpec, build_widget_menu_entries,
+    show_widget_context_menu,
 };
 pub use window::{
     BackdropMode, DragZOrderOp, PendingResize, WidgetWindow, WidgetWindowConfig,

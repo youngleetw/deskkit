@@ -28,16 +28,20 @@ use serde::{Deserialize, Serialize};
 ///   並新增 `removed_bundled`（使用者移除的內建小工具，可還原）。
 pub const LAYOUT_SCHEMA_VERSION: u32 = 3;
 
-/// 同格小工具堆疊組（Smart Stack，預留支援同一網格滾輪切換多個小工具）。
+/// 同格小工具堆疊組（Smart Stack，`FP-31`）：同尺寸的實例疊在同一個位置，桌面上只載入最上面的一個，
+/// 以滾輪切換。成員為實例鍵（`套件 ID` 或 `套件 ID#n`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmartStackGroup {
     /// 堆疊組唯一識別碼
     pub stack_id: String,
-    /// 依序排列的小工具套件 ID 清單
+    /// 依序排列的成員實例鍵
     pub widget_ids: Vec<String>,
     /// 目前最上層顯示的小工具索引
     #[serde(default)]
     pub active_index: usize,
+    /// 自動輪替（每隔一段時間換到下一個；滑鼠停在上面時不換，`FP-31`）
+    #[serde(default)]
+    pub auto_rotate: bool,
 }
 
 /// 單一小工具之邏輯網格放置資訊（儲存所屬螢幕與邏輯網格 `(col, row)`，與 DPI 無關）。

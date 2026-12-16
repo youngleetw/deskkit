@@ -344,7 +344,7 @@ impl ThumbnailHost {
             nodes: nodes.into(),
             opacity: 1.0,
             sonoma_fade: 0.0,
-            stack_indicator: None,
+            stack: deskkit_render::StackVisual::default(),
             scale: 1.0,
             outset_dip: req.outset_dip,
             lift: 0.0,

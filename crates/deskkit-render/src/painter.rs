@@ -1091,6 +1091,28 @@ unsafe fn draw_packet_into_context(
             palette.text_shadow_alpha
         };
         resources.text_shadow_alpha.set(shadow_alpha);
+        // Smart Stack 換成員：只有內容沿捲動方向滑動淡入淡出（裁在卡片外形內），外框與陰影不動
+        let content_alpha = packet.stack.content_alpha.clamp(0.0, 1.0);
+        let content_offset = packet.stack.content_offset_dip;
+        let content_layer = content_alpha < 0.999 || content_offset.abs() > 0.01;
+        let mut content_base = Matrix3x2::identity();
+        if content_layer {
+            ctx.GetTransform(&raw mut content_base);
+            let layer_params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: card_rect,
+                geometricMask: std::mem::ManuallyDrop::new(Some(card_shape.clone().into())),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: content_alpha,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
+            };
+            ctx.PushLayer(&raw const layer_params, None);
+            let mut owned = layer_params;
+            std::mem::ManuallyDrop::drop(&mut owned.geometricMask);
+            std::mem::ManuallyDrop::drop(&mut owned.opacityBrush);
+            ctx.SetTransform(&(Matrix3x2::translation(0.0, content_offset) * content_base));
+        }
         let draw_result: Result<(), RenderError> = (|| {
             for primitive in primitives {
                 draw_primitive(
@@ -1105,20 +1127,36 @@ unsafe fn draw_packet_into_context(
             Ok(())
         })();
         resources.text_shadow_alpha.set(0.0);
+        if content_layer {
+            ctx.SetTransform(&raw const content_base);
+            ctx.PopLayer();
+        }
         draw_result?;
 
-        // 5. 若屬於 Smart Stack 堆疊，於卡片右側邊緣繪製 Apple 風格極簡垂直圓點指示器
-        if let Some((active_idx, total)) = packet.stack_indicator {
-            if total > 1 {
+        // 5. Smart Stack：右側留白正中的頁碼圓點，以及拖移時「放開以疊成堆疊」提示膠囊
+        if let Some(indicator) = packet.stack.indicator {
+            if indicator.total > 1 && indicator.alpha > 0.004 {
                 draw_smart_stack_indicator(
                     ctx,
                     packet.width_dip,
                     packet.height_dip,
-                    active_idx,
-                    total,
-                    &palette,
+                    packet.dpi_scale,
+                    indicator,
                 )?;
             }
+        }
+        if packet.stack.drop_hint_alpha > 0.004 {
+            draw_stack_drop_hint(
+                ctx,
+                gpu,
+                resources,
+                packet.width_dip,
+                packet.height_dip,
+                packet.dpi_scale,
+                packet.stack.drop_hint_alpha,
+                packet.stack.drop_hint_joins,
+                packet.stack.drop_hint_above,
+            )?;
         }
 
         ctx.SetTransform(&raw const base_transform);
@@ -2621,73 +2659,148 @@ unsafe fn draw_gauge_value(
     }
 }
 
-/// 繪製 Apple Smart Stack 卡片右側極簡垂直頁碼膠囊指示器。
-#[allow(clippy::cast_precision_loss)]
+/// 對齊裝置像素。
+fn snap_px(value: f32, scale: f32) -> f32 {
+    (value * scale).round() / scale
+}
+
+/// 繪製 Smart Stack 頁碼：卡片外側右方的半透明深色襯底與白色圓點（作用中為膠囊），
+/// 任何桌布與卡片色調上對比都一致；版面見 [`crate::stack_dots`]。
 unsafe fn draw_smart_stack_indicator(
     ctx: &ID2D1DeviceContext,
     width_dip: f32,
     height_dip: f32,
-    active_index: usize,
-    total: usize,
-    palette: &ThemePalette,
+    dpi_scale: f32,
+    indicator: crate::StackIndicator,
 ) -> Result<(), RenderError> {
-    let count = total.min(6);
-    let dot_r = 2.0_f32;
-    let active_h = 8.0_f32;
-    let gap = 4.5_f32;
-    let total_h = (count.saturating_sub(1) as f32) * (dot_r * 2.0 + gap) + active_h;
-    let cx = (width_dip - 7.0).max(8.0);
-    let mut y = ((height_dip - total_h) * 0.5).max(16.0);
-
+    let scale = dpi_scale.max(0.5);
+    let alpha = indicator.alpha.clamp(0.0, 1.0);
+    let layout =
+        crate::stack_dots::layout(width_dip, height_dip, indicator.total, indicator.position);
+    let cx = snap_px(layout.center_x, scale);
+    let (_, top, _, bottom) = layout.platter;
+    // 襯底寬度與圓點直徑的像素數同奇偶：圓點左右留白相等（不差半個像素）
+    let dot_px = (4.0 * scale).round();
+    let mut platter_px = (crate::stack_dots::PLATTER_WIDTH * scale).round();
+    if (platter_px - dot_px).rem_euclid(2.0) > 0.5 {
+        platter_px += 1.0;
+    }
+    let half_w = platter_px / scale * 0.5;
     // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
     unsafe {
-        let active_brush = make_brush(
-            ctx,
-            ColorRgba::new(
-                palette.text_primary.r,
-                palette.text_primary.g,
-                palette.text_primary.b,
-                0.85,
-            ),
-        )?;
-        let inactive_brush = make_brush(
-            ctx,
-            ColorRgba::new(
-                palette.text_secondary.r,
-                palette.text_secondary.g,
-                palette.text_secondary.b,
-                0.38,
-            ),
-        )?;
-        for idx in 0..count {
-            if idx == active_index % count {
-                let pill = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: cx - dot_r,
-                        top: y,
-                        right: cx + dot_r,
-                        bottom: y + active_h,
-                    },
-                    radiusX: dot_r,
-                    radiusY: dot_r,
-                };
-                ctx.FillRoundedRectangle(&raw const pill, &active_brush);
-                y += active_h + gap;
-            } else {
-                let dot = D2D1_ELLIPSE {
-                    point: Vector2 {
-                        X: cx,
-                        Y: y + dot_r,
-                    },
-                    radiusX: dot_r,
-                    radiusY: dot_r,
-                };
-                ctx.FillEllipse(&raw const dot, &inactive_brush);
-                y += dot_r * 2.0 + gap;
-            }
+        // 淺色桌布上也看得清楚：襯底黑色 48%＋0.5 DIP 內描邊，一般圓點白色 62%
+        let platter_brush = make_brush(ctx, ColorRgba::new(0.0, 0.0, 0.0, 0.48 * alpha))?;
+        let platter = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: cx - half_w,
+                top: snap_px(top, scale),
+                right: cx + half_w,
+                bottom: snap_px(bottom, scale),
+            },
+            radiusX: half_w,
+            radiusY: half_w,
+        };
+        ctx.FillRoundedRectangle(&raw const platter, &platter_brush);
+        // 白色 10% 細線：深色桌布上也看得出襯底輪廓
+        let stroke_brush = make_brush(ctx, ColorRgba::new(1.0, 1.0, 1.0, 0.10 * alpha))?;
+        let inset = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: platter.rect.left + 0.25,
+                top: platter.rect.top + 0.25,
+                right: platter.rect.right - 0.25,
+                bottom: platter.rect.bottom - 0.25,
+            },
+            radiusX: half_w - 0.25,
+            radiusY: half_w - 0.25,
+        };
+        ctx.DrawRoundedRectangle(&raw const inset, &stroke_brush, 0.5, None);
+        // 所有圓點共用一支筆刷，逐顆換不透明度
+        let brush = make_brush(ctx, ColorRgba::new(1.0, 1.0, 1.0, 1.0))?;
+        for dot in &layout.dots {
+            // 一般圓點白色 62%，作用中 95%；兩端「還有更多」的圓點縮小並以整數像素直徑繪製
+            let a = (0.62 + 0.33 * dot.emphasis) * dot.alpha * alpha;
+            brush.SetOpacity(a);
+            let diameter_px = (4.0 * dot.scale * scale).round().max(2.0);
+            let r = diameter_px / scale * 0.5;
+            let h = (dot.height - 4.0).max(0.0) + r * 2.0;
+            let top = snap_px(dot.center_y - h * 0.5, scale);
+            let pill = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: cx - r,
+                    top,
+                    right: cx + r,
+                    bottom: top + snap_px(h, scale),
+                },
+                radiusX: r,
+                radiusY: r,
+            };
+            ctx.FillRoundedRectangle(&raw const pill, &brush);
         }
     }
     Ok(())
+}
+
+/// 拖移時「放開以疊成堆疊」提示膠囊：卡片正下方外側置中（不蓋住內容；位於投影外擴邊內），
+/// 深色半透明材質白字，任何桌布上都清楚。
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_stack_drop_hint(
+    ctx: &ID2D1DeviceContext,
+    gpu: &SharedGpuDevice,
+    resources: &PaintResourceCache,
+    width_dip: f32,
+    height_dip: f32,
+    dpi_scale: f32,
+    alpha: f32,
+    joins_stack: bool,
+    above: bool,
+) -> Result<(), RenderError> {
+    let scale = dpi_scale.max(0.5);
+    let alpha = alpha.clamp(0.0, 1.0);
+    let text = if joins_stack {
+        deskkit_common::ui_copy::HINT_DROP_TO_JOIN_STACK
+    } else {
+        deskkit_common::ui_copy::HINT_DROP_TO_STACK
+    };
+    // 寬度依字數（12 DIP 全形字）加左右各 16 DIP 內距
+    #[allow(clippy::cast_precision_loss)]
+    let w = text.chars().count() as f32 * 12.0 + 32.0;
+    let h = 26.0_f32;
+    let left = snap_px((width_dip - w) * 0.5, scale);
+    // 卡片下方到工作區底的空間不夠（最下面一排，會被工作列擋住）時改畫在卡片上方
+    let top = if above {
+        snap_px(-8.0 - h, scale)
+    } else {
+        snap_px(height_dip + 8.0, scale)
+    };
+    let rect = D2D_RECT_F {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    };
+    // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
+    unsafe {
+        let fill = make_brush(ctx, ColorRgba::new(0.0, 0.0, 0.0, 0.62 * alpha))?;
+        let capsule = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: h * 0.5,
+            radiusY: h * 0.5,
+        };
+        ctx.FillRoundedRectangle(&raw const capsule, &fill);
+        draw_text(
+            ctx,
+            gpu,
+            resources,
+            text,
+            12.0,
+            590,
+            false,
+            false,
+            rect,
+            ColorRgba::new(1.0, 1.0, 1.0, alpha),
+            1,
+        )
+    }
 }
 
 /// 按鈕文字字級 (DIP)。
