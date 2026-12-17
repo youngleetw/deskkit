@@ -4700,6 +4700,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             registry: &registry,
                             configs_dir: &configs_dir,
                         });
+                        notifier.flush();
                     }
                 }
             }
@@ -4726,6 +4727,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     registry: &registry,
                     configs_dir: &configs_dir,
                 });
+                notifier.flush();
             }
             if let Some(tray_host) = tray.as_mut() {
                 tray_host.set_theme_follows_system(theme_follows_system(opts, &persisted));
@@ -5014,6 +5016,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         registry: &registry,
         configs_dir: &configs_dir,
     });
+    notifier.flush();
     // 資料都已寫入：先清除工作階段標記，之後停止背景執行緒即使卡住被強制結束，也不會被誤判為意外結束
     crash_recovery::end_clean();
     drop(worker);

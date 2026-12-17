@@ -565,14 +565,28 @@ fn toast_tag(instance_key: &str) -> String {
     format!("{:016x}", std::hash::Hasher::finish(&hasher))
 }
 
-impl Drop for Notifier {
-    /// 結束時寫入還在合併等待中的排程變更。
-    fn drop(&mut self) {
-        let pending = self.center.lock().take_save(u64::MAX);
-        if let Some(store) = pending {
-            self.save(&store);
-        }
+impl Notifier {
+    /// 立即寫入還在合併等待中的排程變更（結束、登出與關機時，與版面和情境一起寫入；
+    /// `WM_ENDSESSION` 之後 Windows 可能直接終止程式，不能只靠 `Drop`）。
+    pub(super) fn flush(&self) {
+        flush_pending(&mut self.center.lock(), &self.path);
     }
+}
+
+impl Drop for Notifier {
+    /// 結束時寫入還在合併等待中的排程變更（正常情況下 [`Notifier::flush`] 已寫完，這裡不會再寫）。
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// 不等合併、立即寫入尚未寫入的變更；回傳是否寫了檔。
+fn flush_pending(center: &mut NotifyCenter, path: &Path) -> bool {
+    let Some(store) = center.take_save(u64::MAX) else {
+        return false;
+    };
+    save_store(path, &store);
+    true
 }
 
 fn save_store(path: &Path, store: &NotifyStore) {
@@ -905,6 +919,34 @@ mod tests {
             None,
             "nothing scheduled: no wakeups"
         );
+    }
+
+    #[test]
+    fn exit_flush_writes_a_debounced_schedule_at_once() {
+        let t0 = crate::current_unix_ms();
+        let h = handle(t0);
+        assert!(
+            h.schedule(
+                origin("com.deskkit.pomodoro"),
+                "phase-end",
+                t0 + 60_000,
+                note("專注結束")
+            )
+            .is_ok()
+        );
+        // 還在 2 秒合併期間：一般的寫檔時機不會寫
+        assert!(h.lock().take_save(t0 + 1).is_none());
+        let dir =
+            std::env::temp_dir().join(format!("deskkit-notify-flush-{}-{t0}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(NOTIFY_FILE_NAME);
+        assert!(flush_pending(&mut h.lock(), &path), "結束時立即寫入");
+        let raw = std::fs::read_to_string(&path).expect("written");
+        let (saved, _) = NotifyStore::load_json(&raw);
+        assert_eq!(saved.to_json(), h.lock().to_store().to_json());
+        assert!(raw.contains("phase-end"));
+        assert!(!flush_pending(&mut h.lock(), &path), "沒有變更時不再寫");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
