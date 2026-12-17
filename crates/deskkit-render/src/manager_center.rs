@@ -7229,6 +7229,9 @@ unsafe fn paint_manager_window(
                 };
                 let dot_col = if ui.active_tab == idx {
                     colors.selected_text
+                } else if colors.system_accent {
+                    // 圓點旁沒有底色可依靠：系統強調色時用對側邊欄至少 3:1 的元件色（`FP-23`）
+                    colors.accent_ui
                 } else {
                     colors.accent
                 };
