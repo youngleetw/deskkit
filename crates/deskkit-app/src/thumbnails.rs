@@ -244,6 +244,7 @@ const DAY_INDEPENDENT_PACKAGES: &[&str] = &[
     "com.deskkit.device-battery",
     "com.deskkit.disk-activity",
     "com.deskkit.gpu-monitor",
+    "com.deskkit.launcher",
     "com.deskkit.media-player",
     "com.deskkit.memory",
     "com.deskkit.network-status",
