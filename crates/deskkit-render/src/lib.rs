@@ -16,6 +16,8 @@ pub mod painter;
 pub mod stack_dots;
 pub mod theme;
 pub mod toast;
+mod toast_crop;
+pub mod toast_gesture;
 pub mod typography;
 pub mod wallpaper;
 

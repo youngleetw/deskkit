@@ -21,6 +21,7 @@ pub mod single_instance;
 pub mod toast_window;
 pub mod tray;
 pub mod uia;
+pub mod undo_key;
 pub mod widget_menu;
 pub mod window;
 
@@ -84,7 +85,8 @@ pub use single_instance::{
     notify_running_instance_install, request_running_instance_quit, wait_for_instance_exit,
 };
 pub use toast_window::{
-    ToastShape, ToastWindow, ToastZ, toast_body_contains, toast_rejects_z_change, toast_z_policy,
+    ToastPointerRelease, ToastShape, ToastWindow, ToastZ, toast_body_contains,
+    toast_rejects_z_change, toast_z_policy,
 };
 pub use tray::{
     ExitSignal, MANAGER_WINDOW_CLASS_NAME, SystemTrayHost, TrayCommand, classify_exit_message,

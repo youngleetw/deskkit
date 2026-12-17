@@ -1112,7 +1112,7 @@ fn poll_widget_context_menu(
     widgets: &mut [ActiveWidget],
     registry: &PackageRegistry,
     persisted: &PersistedLayout,
-    locked: bool,
+    (locked, stack_undo): (bool, (Option<stack_ops::LastUndo>, &[String])),
 ) -> Option<(String, WidgetMenuCommand, Vec<String>)> {
     let mut request = None;
     for (idx, w) in widgets.iter_mut().enumerate() {
@@ -1182,6 +1182,12 @@ fn poll_widget_context_menu(
         stack_current,
         size_blockers: &size_blockers,
         stack_candidates: &stack_names,
+        // 「復原…」只列在堆疊中的卡片與這個操作涉及的卡片（例如剛解散、移出的成員）
+        stack_undo: stack_ops::menu_undo_label(
+            stack_undo.0,
+            stack.is_some(),
+            stack_undo.1.iter().any(|k| k == w.id()),
+        ),
     });
     let command = show_widget_context_menu(w.window.hwnd(), &entries, x, y)?;
     Some((
@@ -1290,7 +1296,8 @@ fn apply_widget_menu_layout_change(
         | WidgetMenuCommand::ToggleAutoRotate
         | WidgetMenuCommand::ShowInStack(_)
         | WidgetMenuCommand::DissolveStack
-        | WidgetMenuCommand::StackWith(_) => {}
+        | WidgetMenuCommand::StackWith(_)
+        | WidgetMenuCommand::UndoStackOp => {}
     }
 }
 
@@ -2902,10 +2909,18 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             });
         }
 
-        // 小工具卡片上的右鍵選單（調整大小、設定、從桌面移除、開啟管理中心）
-        if let Some((widget_id, command, stack_targets)) =
-            poll_widget_context_menu(&mut widgets, &registry, &persisted, locked)
-        {
+        // 小工具卡片上的右鍵選單（調整大小、設定、從桌面移除、開啟管理中心）；開啟選單時可復原的
+        // 堆疊操作（`FP-95`）
+        let menu_undo = stack_ops.last_undo_entry(Instant::now());
+        if let Some((widget_id, command, stack_targets)) = poll_widget_context_menu(
+            &mut widgets,
+            &registry,
+            &persisted,
+            (
+                locked,
+                (menu_undo, stack_ops.watched_members().unwrap_or_default()),
+            ),
+        ) {
             match command {
                 WidgetMenuCommand::OpenManager => open_manager_on_start = true,
                 WidgetMenuCommand::Configure => {
@@ -2946,6 +2961,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 }
                 WidgetMenuCommand::DissolveStack => {
                     stack_ops.push(QueuedStackOp::Dissolve(widget_id));
+                }
+                // 提示消失後 60 秒內仍可復原上一個堆疊操作（`FP-95`）；選單開著時已失效則由
+                // `run_undo` 拒絕並說明「無法復原」
+                WidgetMenuCommand::UndoStackOp => {
+                    if let Some(op_id) = menu_undo.map(|e| e.op_id).filter(|_| !locked) {
+                        stack_ops.push(QueuedStackOp::Undo(op_id));
+                    }
                 }
                 // 從桌面移除堆疊中的成員：走堆疊佇列（下一個成員在原位接手，可一步復原，`FP-69`）
                 WidgetMenuCommand::RemoveFromDesktop
@@ -3035,6 +3057,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             tray_host.ensure_icon();
             // 安全模式在提示文字標示（只在狀態改變時更新系統匣）
             tray_host.set_safe_mode_indicator(crash_recovery::safe_mode_active());
+            // 系統匣「復原…」（`FP-95`；不需要卡片取得焦點）：只在能復原時列出，版面鎖定時變灰
+            let undo = stack_ops
+                .last_undo_entry(Instant::now())
+                .map(|e| (stack_ops::undo_label(e.kind), e.expires, e.op_id));
+            tray_host.set_stack_undo(undo);
         }
         {
             let mut commands = pending_tray_commands(
@@ -4303,6 +4330,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         invalidate_all_widgets(&mut widgets);
                         save_status::check_layout(save_layout_atomic(&layout_path, &persisted));
                     }
+                    // 系統匣「復原…」（`FP-95`）：選單開啟時的操作識別，與提示上的「復原」相同的路徑
+                    // （`take_undo` 檢查操作識別；選單開著時已失效則說明「無法復原」）
+                    TrayCommand::UndoStackOp(op_id) => {
+                        if !locked {
+                            stack_ops.push(QueuedStackOp::Undo(op_id));
+                        }
+                    }
                     TrayCommand::ResetLayout => {
                         monitors = usable_monitors();
                         monitor_fp = compute_topology_fingerprint(&monitors);
@@ -4645,6 +4679,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 hidden_all || session_locked || power_suspended,
                 &mut stack_ops,
             );
+            // 提示的材質跟著卡片實際的主題（`FP-97`；不是 Windows 的應用程式模式）
+            stack_toast.toast.set_card_theme(active_theme);
             run_stack_feedback(
                 ctx,
                 &paint_resources,
@@ -8623,86 +8659,203 @@ fn render_stack_shots(
     render_toast_shots(gpu, offscreen, wallpaper, dir)
 }
 
-/// 桌面輕量提示的驗證圖（`FP-69`）：「已疊成堆疊 · 復原」、懸停在「復原」、第一次疊放的說明與高對比。
+/// 一張提示驗證圖：主文字、說明、懸停、高對比、材質、拖曳量 (DIP) 與檔名。
+struct ToastShot {
+    message: &'static str,
+    detail: Option<&'static str>,
+    hover: bool,
+    /// 按住「復原」（懸停與按住的對比都 ≥ 4.5:1）
+    pressed: bool,
+    high_contrast: bool,
+    material: deskkit_render::toast::ToastMaterial,
+    drag: (f32, f32),
+    name: &'static str,
+}
+
+/// 提示驗證圖的清單：深色、淺色（`FP-97`）、降低飽和度前的對照（`FP-110`）與拖曳關閉途中（`FP-105`）。
+fn toast_shots() -> Vec<ToastShot> {
+    use deskkit_common::ui_copy;
+    use deskkit_render::toast::{DARK, LIGHT, ToastMaterial};
+    let shot = |message, detail, material, name| ToastShot {
+        message,
+        detail,
+        hover: false,
+        pressed: false,
+        high_contrast: false,
+        material,
+        drag: (0.0, 0.0),
+        name,
+    };
+    // 降低飽和度之前（Wave 9：原圖、0.86）：與 `toast_stacked` 對照材質是否中性
+    let before = ToastMaterial {
+        saturation: 1.0,
+        tint_over_wallpaper: deskkit_common::ColorRgba {
+            a: 0.86,
+            ..DARK.tint_over_wallpaper
+        },
+        ..DARK
+    };
+    // 上一輪的飽和度 0.4：與 0.2 對照
+    let round1 = ToastMaterial {
+        saturation: 0.4,
+        ..DARK
+    };
+    let tip = Some(ui_copy::TOAST_FIRST_STACK_TIP);
+    vec![
+        shot(ui_copy::TOAST_STACKED, None, DARK, "toast_stacked"),
+        ToastShot {
+            hover: true,
+            ..shot(ui_copy::TOAST_STACKED, None, DARK, "toast_stacked_hover")
+        },
+        shot(ui_copy::TOAST_STACKED, tip, DARK, "toast_first_stack_tip"),
+        ToastShot {
+            hover: true,
+            ..shot(
+                ui_copy::TOAST_STACKED,
+                tip,
+                DARK,
+                "toast_first_stack_tip_hover",
+            )
+        },
+        ToastShot {
+            high_contrast: true,
+            ..shot(ui_copy::TOAST_DISSOLVED, None, DARK, "toast_high_contrast")
+        },
+        shot(
+            ui_copy::TOAST_REMOVED_NAMED,
+            None,
+            DARK,
+            "toast_long_message",
+        ),
+        shot(ui_copy::TOAST_STACKED, None, LIGHT, "toast_stacked_light"),
+        ToastShot {
+            hover: true,
+            ..shot(
+                ui_copy::TOAST_STACKED,
+                None,
+                LIGHT,
+                "toast_stacked_light_hover",
+            )
+        },
+        ToastShot {
+            hover: true,
+            pressed: true,
+            ..shot(
+                ui_copy::TOAST_STACKED,
+                None,
+                LIGHT,
+                "toast_stacked_light_pressed",
+            )
+        },
+        ToastShot {
+            hover: true,
+            pressed: true,
+            ..shot(ui_copy::TOAST_STACKED, None, DARK, "toast_stacked_pressed")
+        },
+        shot(
+            ui_copy::TOAST_STACKED,
+            tip,
+            LIGHT,
+            "toast_first_stack_tip_light",
+        ),
+        shot(
+            ui_copy::TOAST_STACKED,
+            None,
+            before,
+            "toast_stacked_saturated_before",
+        ),
+        shot(
+            ui_copy::TOAST_STACKED,
+            None,
+            round1,
+            "toast_stacked_saturation_0_4",
+        ),
+        ToastShot {
+            drag: (0.0, deskkit_render::toast_gesture::DRAG_DISMISS),
+            ..shot(ui_copy::TOAST_STACKED, None, DARK, "toast_drag_dismiss")
+        },
+    ]
+}
+
+/// 桌面輕量提示的驗證圖（`FP-69`）：見 [`toast_shots`]。另外量測材質的彩度（`FP-110`）寫入
+/// `toast_material_measure.txt`。
 fn render_toast_shots(
     gpu: &SharedGpuDevice,
     offscreen: &mut OffscreenRenderer,
     wallpaper: Option<&WallpaperBlurCache>,
     dir: &Path,
 ) -> Result<()> {
+    let mut measure = String::new();
+    for shot in toast_shots() {
+        let frame = render_toast_shot(gpu, offscreen, wallpaper, &shot)?;
+        frame.save_png(&dir.join(format!("{}.png", shot.name)))?;
+        if let Some(line) = toast_fill_chroma(&frame, shot.name) {
+            measure.push_str(&line);
+        }
+    }
+    std::fs::write(dir.join("toast_material_measure.txt"), measure)?;
+    Ok(())
+}
+
+/// 畫一張提示驗證圖。
+fn render_toast_shot(
+    gpu: &SharedGpuDevice,
+    offscreen: &mut OffscreenRenderer,
+    wallpaper: Option<&WallpaperBlurCache>,
+    shot: &ToastShot,
+) -> Result<deskkit_render::painter::OffscreenFrame> {
     use deskkit_common::ui_copy;
     use deskkit_render::toast::{
         self, ACTION_WEIGHT, DETAIL_SIZE, MESSAGE_SIZE, MESSAGE_WEIGHT, ToastPacket,
     };
-    let shots = [
-        (ui_copy::TOAST_STACKED, None, false, false, "toast_stacked"),
-        (
-            ui_copy::TOAST_STACKED,
-            None,
-            true,
-            false,
-            "toast_stacked_hover",
-        ),
-        (
-            ui_copy::TOAST_STACKED,
-            Some(ui_copy::TOAST_FIRST_STACK_TIP),
-            false,
-            false,
-            "toast_first_stack_tip",
-        ),
-        (
-            ui_copy::TOAST_DISSOLVED,
-            None,
-            false,
-            true,
-            "toast_high_contrast",
-        ),
-        (
-            ui_copy::TOAST_REMOVED_NAMED,
-            None,
-            false,
-            false,
-            "toast_long_message",
-        ),
-    ];
     // 名稱很長時主文字最寬 280 DIP，以省略號結尾
     let long_name = "全球主要城市天氣預報與空氣品質即時資訊 3";
-    for (message, detail, hover, high_contrast, name) in shots {
-        let message = deskkit_common::ui_copy::with_name(message, long_name);
-        let message = message.as_str();
-        let layout = toast::layout(
-            offscreen.measure_text_width(gpu, message, MESSAGE_SIZE, MESSAGE_WEIGHT),
-            Some(offscreen.measure_text_width(
-                gpu,
-                ui_copy::TOAST_UNDO,
-                MESSAGE_SIZE,
-                ACTION_WEIGHT,
-            )),
-            detail.map(|d| {
-                offscreen.measure_balanced_wrap(gpu, d, DETAIL_SIZE, 400, toast::DETAIL_MAX_W)
-            }),
-        );
-        let packet = ToastPacket {
-            layout: &layout,
-            message,
-            action: Some(ui_copy::TOAST_UNDO),
-            detail,
-            dpi_scale: 1.5,
-            screen_origin_px: (900, 640),
-            alpha: 1.0,
-            offset_y: 0.0,
-            scale: 1.0,
-            action_hover: hover,
-            action_pressed: false,
-            high_contrast: high_contrast
-                .then(deskkit_render::HighContrastPalette::high_contrast_black),
-            cache: None,
-        };
-        offscreen
-            .render_toast_to_frame(gpu, &packet, wallpaper)?
-            .save_png(&dir.join(format!("{name}.png")))?;
-    }
-    Ok(())
+    let message = ui_copy::with_name(shot.message, long_name);
+    let layout = toast::layout(
+        offscreen.measure_text_width(gpu, &message, MESSAGE_SIZE, MESSAGE_WEIGHT),
+        Some(offscreen.measure_text_width(gpu, ui_copy::TOAST_UNDO, MESSAGE_SIZE, ACTION_WEIGHT)),
+        shot.detail.map(|d| {
+            offscreen.measure_balanced_wrap(gpu, d, DETAIL_SIZE, 400, toast::DETAIL_MAX_W)
+        }),
+    );
+    // 拖曳途中只淡化：實際拖曳時移動的是視窗本身（位移不畫在表面內）
+    let fade = deskkit_render::toast_gesture::drag_alpha(shot.drag, (0.0, 1.0));
+    let packet = ToastPacket {
+        layout: &layout,
+        message: &message,
+        action: Some(ui_copy::TOAST_UNDO),
+        detail: shot.detail,
+        dpi_scale: 1.5,
+        screen_origin_px: (900, 640),
+        alpha: fade,
+        offset_x: 0.0,
+        offset_y: 0.0,
+        scale: 1.0,
+        action_hover: shot.hover,
+        action_pressed: shot.pressed,
+        material: shot.material,
+        high_contrast: shot
+            .high_contrast
+            .then(deskkit_render::HighContrastPalette::high_contrast_black),
+        cache: None,
+    };
+    Ok(offscreen.render_toast_to_frame(gpu, &packet, wallpaper)?)
+}
+
+/// 量測提示本體左側沒有文字處的填色彩度（RGB 最大減最小，0–255；`FP-110`）。
+fn toast_fill_chroma(
+    frame: &deskkit_render::painter::OffscreenFrame,
+    name: &str,
+) -> Option<String> {
+    let scale = 1.5;
+    let outset = deskkit_render::toast::SHADOW_OUTSET;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let sample_x = ((outset + 9.0) * scale) as u32;
+    let (blue, green, red, _) = frame.pixel_bgra(sample_x, frame.height_px / 2)?;
+    let chroma = red.max(green).max(blue) - red.min(green).min(blue);
+    Some(format!(
+        "{name}: 填色 rgb({red}, {green}, {blue})，彩度 {chroma}/255\n"
+    ))
 }
 
 /// 宣告音量權限的小工具：把目前的音訊輸出裝置清單放進設定（裝置選單用）。

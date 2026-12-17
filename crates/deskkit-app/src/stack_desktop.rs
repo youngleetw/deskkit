@@ -1300,7 +1300,14 @@ pub(super) fn run_stack_feedback(
         toast.toast.dismiss();
     }
     if let Some(notice) = ops.take_notices().pop() {
-        show_stack_notice(ctx, resources, state, env_, (notice, ops), toast);
+        show_stack_notice(
+            ctx,
+            (resources, wallpaper),
+            state,
+            env_,
+            (notice, ops),
+            toast,
+        );
     }
     if toast.toast.is_active() && toast_should_fade(state.widgets, env_, ops, toast) {
         toast.toast.dismiss();
@@ -1309,6 +1316,20 @@ pub(super) fn run_stack_feedback(
         .toast
         .tick(ctx.gpu, resources, wallpaper, Instant::now())
     {
+        ops.push(QueuedStackOp::Undo(op_id));
+    }
+    // 卡片或提示有鍵盤焦點時的 Ctrl+Z（`FP-91`；不註冊全域快速鍵）：每個視窗的旗標都要取走
+    let mut pressed = toast.toast.take_undo_key();
+    for w in state.widgets.iter_mut() {
+        pressed |= w.window.take_undo_key();
+    }
+    let toast_op = toast.toast.action_payload().copied();
+    let last = ops.last_undo(Instant::now());
+    if let Some(op_id) = stack_ops::route_undo_key(pressed, !env_.locked, toast_op, last) {
+        if toast_op == Some(op_id) {
+            // 與按「復原」相同：提示交出操作並淡出（第二次 Ctrl+Z 不會再排入同一個復原）
+            toast.toast.take_action();
+        }
         ops.push(QueuedStackOp::Undo(op_id));
     }
 }
@@ -1509,7 +1530,7 @@ fn notice_content(
 /// 一則結果的提示文字與顯示位置。
 fn show_stack_notice(
     ctx: SpawnContext<'_>,
-    resources: &PaintResourceCache,
+    (resources, wallpaper): (&PaintResourceCache, Option<&WallpaperBlurCache>),
     state: &mut InstalledApplyState<'_>,
     env_: &InstalledApplyEnv<'_>,
     (notice, ops): (StackNotice, &mut StackOps),
@@ -1547,8 +1568,7 @@ fn show_stack_notice(
         deskkit_render::toast::LIFETIME
     };
     let shown = toast.toast.show(
-        ctx.gpu,
-        resources,
+        (ctx.gpu, resources, wallpaper),
         content,
         ToastAnchor {
             window: anchor.window,

@@ -32,10 +32,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, EndMenu, FindWindowW, GWLP_USERDATA, GetCursorPos,
     GetWindowLongPtrW, GetWindowThreadProcessId, HICON, ICONINFO, IDI_APPLICATION, IsIconic,
-    LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PBT_APMPOWERSTATUSCHANGE,
-    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, RegisterClassExW,
-    RegisterWindowMessageW, SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST, SW_RESTORE,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    LoadIconW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+    RegisterClassExW, RegisterWindowMessageW, SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST,
+    SW_RESTORE, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_DEVICECHANGE, WM_DISPLAYCHANGE,
     WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
@@ -71,6 +71,7 @@ const CMD_THEME_LIGHT: usize = 1011;
 const CMD_THEME_TINTED: usize = 1012;
 const CMD_THEME_HIGH_CONTRAST: usize = 1013;
 const CMD_RESET_LAYOUT: usize = 1020;
+const CMD_UNDO_STACK: usize = 1030;
 const CMD_QUIT: usize = 1099;
 
 /// 系統匣選單、全域快捷鍵、`WM_DISPLAYCHANGE` 或 `TaskbarCreated` 產生的控制事件。
@@ -90,6 +91,9 @@ pub enum TrayCommand {
     SetThemeAuto,
     /// 重設所有小工具至預設網格位置
     ResetLayout,
+    /// 復原上一個堆疊操作（`FP-95`；不需要卡片取得焦點）：選單開啟時的操作識別（之後已失效時由宿主
+    /// 說明「無法復原」，不會默默不做事）
+    UndoStackOp(u64),
     /// 偵測到顯示器解析度、縮放比或多螢幕拓撲變更（`WM_DISPLAYCHANGE`）
     DisplayTopologyChanged,
     /// 偵測到 `explorer.exe` 重啟（系統匣已自動重新掛載，通知宿主重建小工具桌面 Owner）
@@ -199,6 +203,8 @@ struct TrayState {
     locked: bool,
     theme: ThemeMode,
     theme_auto: bool,
+    /// 可復原的堆疊操作：(選單文字, 到期時間, 操作識別)（`FP-95`；`None` = 沒有）
+    stack_undo: Option<(String, Instant, u64)>,
     custom_icon: HICON,
     /// 系統匣圖示目前是否已註冊（`TaskbarCreated` 重新註冊時更新）
     icon_added: Cell<bool>,
@@ -261,6 +267,7 @@ impl SystemTrayHost {
                 locked: initial_locked,
                 theme: initial_theme,
                 theme_auto: false,
+                stack_undo: None,
                 custom_icon,
                 icon_added: Cell::new(false),
                 notification_opens_updates: Cell::new(false),
@@ -337,6 +344,27 @@ impl SystemTrayHost {
                 (*self.state_ptr).peeking = peeking;
                 (*self.state_ptr).locked = locked;
                 (*self.state_ptr).theme = theme;
+            }
+        }
+    }
+
+    /// 同步可復原的堆疊操作（`FP-95`）：`Some((選單文字, 到期時間, 操作識別))`；沒有或已失效時 `None`
+    /// （版面鎖定時照常傳入，選單依鎖定狀態變灰）。選單開啟時才比對到期時間。
+    pub fn set_stack_undo(&mut self, undo: Option<(&str, Instant, u64)>) {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
+        unsafe {
+            if !self.state_ptr.is_null() {
+                let state = &mut *self.state_ptr;
+                let same = match (&state.stack_undo, undo) {
+                    (Some((label, at, op)), Some((new_label, new_at, new_op))) => {
+                        label == new_label && *at == new_at && *op == new_op
+                    }
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same {
+                    state.stack_undo = undo.map(|(label, at, op)| (label.to_string(), at, op));
+                }
             }
         }
     }
@@ -671,6 +699,27 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
             windows::core::HSTRING::from(deskkit_common::ui_copy::TRAY_CHECK_UPDATES);
         let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_UPDATES, &updates_label);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        // 復原上一個堆疊操作（`FP-95`）：不需要卡片取得焦點；只在能復原時列出（與卡片的右鍵選單
+        // 相同），版面鎖定時變灰。選了就交回選單開啟時的操作識別
+        let undo = tray_undo_item(
+            state
+                .stack_undo
+                .as_ref()
+                .map(|(label, at, op)| (label.as_str(), *at, *op)),
+            Instant::now(),
+            state.locked,
+        );
+        let undo_op = undo.map(|(_, _, op)| op);
+        if let Some((label, enabled, _)) = undo {
+            let label = HSTRING::from(label);
+            let flags = if enabled {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            let _ = AppendMenuW(menu, flags, CMD_UNDO_STACK, &label);
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
         let _ = AppendMenuW(
             menu,
             peek_flags,
@@ -799,6 +848,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
             CMD_THEME_TINTED => Some(TrayCommand::SetTheme(ThemeMode::Tinted)),
             CMD_THEME_HIGH_CONTRAST => Some(TrayCommand::SetTheme(ThemeMode::HighContrast)),
             CMD_RESET_LAYOUT => Some(TrayCommand::ResetLayout),
+            CMD_UNDO_STACK => undo_op.map(TrayCommand::UndoStackOp),
             CMD_QUIT => Some(TrayCommand::Quit),
             _ => None,
         };
@@ -806,6 +856,18 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
             state.queue.borrow_mut().push_back(c);
         }
     }
+}
+
+/// 系統匣「復原」項目的 (文字, 可點選, 操作識別)（純函式）：還沒到期時為宿主給的文字（「復原解散堆疊」
+/// 等），版面鎖定時變灰；沒有或已到期時 `None`（不列出，與卡片的右鍵選單相同）。
+#[must_use]
+pub fn tray_undo_item(
+    undo: Option<(&str, Instant, u64)>,
+    now: Instant,
+    locked: bool,
+) -> Option<(&str, bool, u64)> {
+    undo.filter(|&(_, expires, _)| now <= expires)
+        .map(|(label, _, op)| (label, !locked, op))
 }
 
 /// 若本行程已開啟管理中心視窗，把它帶到前景並回傳 `true`。
@@ -1003,6 +1065,27 @@ unsafe extern "system" fn tray_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tray_undo_item_is_listed_only_until_it_expires() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(60);
+        assert_eq!(
+            tray_undo_item(Some(("復原解散堆疊", later, 7)), now, false),
+            Some(("復原解散堆疊", true, 7))
+        );
+        // 版面鎖定：列出但變灰
+        assert_eq!(
+            tray_undo_item(Some(("復原解散堆疊", later, 7)), now, true),
+            Some(("復原解散堆疊", false, 7))
+        );
+        // 已到期或沒有：不列出
+        assert_eq!(
+            tray_undo_item(Some(("復原解散堆疊", now, 7)), later, false),
+            None
+        );
+        assert_eq!(tray_undo_item(None, now, false), None);
+    }
 
     #[test]
     fn tray_class_constant_matches_registered_class_name() {

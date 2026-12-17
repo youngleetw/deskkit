@@ -12,18 +12,136 @@ use std::time::Duration;
 
 use deskkit_common::ColorRgba;
 
-/// 提示材質：自模糊桌布上蓋的中性深灰（`G3`：0.86，鮮豔桌布上也維持中性；降低飽和度見 `FP-110`）。
-pub const TINT_OVER_WALLPAPER: ColorRgba = ColorRgba::new(0.09, 0.09, 0.10, 0.86);
-/// 沒有桌布快取時的不透明底色。
-pub const TINT_SOLID: ColorRgba = ColorRgba::new(0.12, 0.12, 0.13, 0.90);
-/// 主文字。
-pub const TEXT: ColorRgba = ColorRgba::new(1.0, 1.0, 1.0, 0.94);
-/// 一次性說明。
-pub const DETAIL_TEXT: ColorRgba = ColorRgba::new(1.0, 1.0, 1.0, 0.70);
-/// 「復原」的強調色：深色材質上的系統藍，比 macOS 深色 `systemBlue`（0.25, 0.61, 1.0）略亮，
-/// 讓最壞情況（純白桌布）下對比仍 ≥ 4.5:1（有測試）。管理中心的「復原」在管理中心自己的
-/// 淺色／深色底上，沿用管理中心主題的強調色（不同材質，`G7`）。
-pub const ACCENT: ColorRgba = ColorRgba::new(0.35, 0.68, 1.0, 1.0);
+/// 提示的材質與文字顏色（`FP-97`：依系統的淺色／深色模式選擇，見 [`material`]）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToastMaterial {
+    /// 自模糊（並降低飽和度的）桌布上蓋的中性色
+    pub tint_over_wallpaper: ColorRgba,
+    /// 沒有桌布快取時的不透明底色
+    pub tint_solid: ColorRgba,
+    /// 主文字
+    pub text: ColorRgba,
+    /// 一次性說明
+    pub detail: ColorRgba,
+    /// 「復原」的強調色
+    pub accent: ColorRgba,
+    /// 游標停在「復原」上時的強調色：膠囊讓底色往文字的方向靠近，文字往反方向移一些，對比維持
+    /// ≥ 4.5:1（[`action_colors`]，有測試）
+    pub accent_hover: ColorRgba,
+    /// 按住「復原」時的強調色（膠囊更濃，文字再往反方向移）
+    pub accent_pressed: ColorRgba,
+    /// 外緣髮絲線（淺色桌布上的輪廓）
+    pub edge: ColorRgba,
+    /// 內緣細線（深色桌布上的輪廓）
+    pub rim: ColorRgba,
+    /// 游標停在「復原」上時的膠囊底色（按住時不透明度 ×[`PILL_PRESSED_GAIN`]）
+    pub pill: ColorRgba,
+    /// 投影的整體濃度倍率（淺色材質的投影較淡）
+    pub shadow: f32,
+    /// 底下桌布裁切的飽和度（[`WALLPAPER_SATURATION`]；1 = 不處理）
+    pub saturation: f32,
+}
+
+/// 深色材質：自模糊桌布（飽和度 [`WALLPAPER_SATURATION`]）上蓋 0.84 的中性深灰。不透明度的下限由純白桌布上
+/// 「復原」的對比決定（≥ 4.5:1 需要 ≥ 0.835，有測試），降低飽和度後鮮豔桌布上也維持中性（`FP-110`）。
+pub const DARK: ToastMaterial = ToastMaterial {
+    tint_over_wallpaper: ColorRgba::new(0.09, 0.09, 0.10, 0.84),
+    tint_solid: ColorRgba::new(0.12, 0.12, 0.13, 0.90),
+    text: ColorRgba::new(1.0, 1.0, 1.0, 0.94),
+    detail: ColorRgba::new(1.0, 1.0, 1.0, 0.70),
+    // 深色材質上的系統藍：比 macOS 深色 `systemBlue`（0.25, 0.61, 1.0）略亮，讓最壞情況（純白桌布）下
+    // 對比仍 ≥ 4.5:1（有測試）。管理中心的「復原」在管理中心自己的底上，沿用管理中心主題的強調色（`G7`）。
+    accent: ColorRgba::new(0.35, 0.68, 1.0, 1.0),
+    // 膠囊把底色提亮：文字跟著再亮一些（純白桌布上懸停 4.99:1、按住 4.75:1）
+    accent_hover: ColorRgba::new(0.60, 0.82, 1.0, 1.0),
+    accent_pressed: ColorRgba::new(0.70, 0.87, 1.0, 1.0),
+    edge: ColorRgba::new(0.0, 0.0, 0.0, 0.28),
+    rim: ColorRgba::new(1.0, 1.0, 1.0, 0.12),
+    pill: ColorRgba::new(1.0, 1.0, 1.0, 0.10),
+    shadow: 1.0,
+    saturation: WALLPAPER_SATURATION,
+};
+
+/// 淺色材質（`FP-97`）：自模糊桌布上蓋 0.86 的近白、深色字。強調色比 macOS 淺色 `systemBlue`
+/// （0, 0.48, 1.0）深，讓最壞情況（純黑桌布）下「復原」的對比仍 ≥ 4.5:1；不透明度的下限也由它決定
+/// （0.85 只有 4.48:1，有測試）。
+pub const LIGHT: ToastMaterial = ToastMaterial {
+    tint_over_wallpaper: ColorRgba::new(0.98, 0.98, 0.985, 0.86),
+    tint_solid: ColorRgba::new(0.96, 0.96, 0.97, 0.94),
+    text: ColorRgba::new(0.0, 0.0, 0.0, 0.88),
+    detail: ColorRgba::new(0.0, 0.0, 0.0, 0.62),
+    accent: ColorRgba::new(0.0, 0.34, 0.78, 1.0),
+    // 膠囊把底色壓暗：文字跟著再深一些（純黑桌布上懸停 5.28:1、按住 5.90:1）
+    accent_hover: ColorRgba::new(0.0, 0.27, 0.64, 1.0),
+    accent_pressed: ColorRgba::new(0.0, 0.22, 0.54, 1.0),
+    edge: ColorRgba::new(0.0, 0.0, 0.0, 0.14),
+    rim: ColorRgba::new(1.0, 1.0, 1.0, 0.55),
+    pill: ColorRgba::new(0.0, 0.0, 0.0, 0.07),
+    shadow: 0.7,
+    saturation: WALLPAPER_SATURATION,
+};
+
+/// 按住「復原」時膠囊不透明度的倍率。
+pub const PILL_PRESSED_GAIN: f32 = 1.6;
+
+/// 「復原」這一幀的 (膠囊底色, 文字色)（純函式；繪製與對比測試共用）。沒有懸停也沒有按住時沒有膠囊、
+/// 文字為 [`ToastMaterial::accent`]；懸停與按住時膠囊與文字一起改變，對比都 ≥ 4.5:1（有測試）。
+#[must_use]
+pub fn action_colors(
+    m: &ToastMaterial,
+    hover: bool,
+    pressed: bool,
+) -> (Option<ColorRgba>, ColorRgba) {
+    if pressed {
+        let pill = ColorRgba {
+            a: (m.pill.a * PILL_PRESSED_GAIN).min(1.0),
+            ..m.pill
+        };
+        (Some(pill), m.accent_pressed)
+    } else if hover {
+        (Some(m.pill), m.accent_hover)
+    } else {
+        (None, m.accent)
+    }
+}
+
+/// 依系統的淺色／深色模式選擇材質（純函式；高對比時繪製端改用系統色，不使用這裡的顏色）。
+#[must_use]
+pub const fn material(system_light: bool) -> ToastMaterial {
+    if system_light { LIGHT } else { DARK }
+}
+
+/// 提示底下自模糊桌布裁切的飽和度（`FP-110`；1 = 原圖，0 = 灰階）。每次顯示以 Direct2D 飽和度效果
+/// 處理一次並快取，之後每幀只畫快取的點陣圖。
+pub const WALLPAPER_SATURATION: f32 = 0.2;
+
+/// 以 Direct2D 飽和度效果的矩陣（亮度權重 0.213／0.715／0.072）降低飽和度（純函式；測試與量測用，
+/// 繪製端由 `CLSID_D2D1Saturation` 計算）。
+#[must_use]
+pub fn desaturate(c: ColorRgba, saturation: f32) -> ColorRgba {
+    let s = saturation.clamp(0.0, 1.0);
+    let luma = 0.072_f32.mul_add(c.b, 0.213_f32.mul_add(c.r, 0.715 * c.g));
+    let mix = |v: f32| (v - luma).mul_add(s, luma).clamp(0.0, 1.0);
+    ColorRgba::new(mix(c.r), mix(c.g), mix(c.b), c.a)
+}
+
+/// 色彩的彩度（RGB 最大值減最小值，0 = 完全中性；材質中性程度的量測用）。
+#[must_use]
+pub fn chroma(c: ColorRgba) -> f32 {
+    c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b)
+}
+
+/// `top` 以它的不透明度疊在不透明的 `under` 上（材質量測用）。
+#[must_use]
+pub fn over(top: ColorRgba, under: ColorRgba) -> ColorRgba {
+    let mix = |a: f32, b: f32| (a - b).mul_add(top.a, b);
+    ColorRgba::new(
+        mix(top.r, under.r),
+        mix(top.g, under.g),
+        mix(top.b, under.b),
+        1.0,
+    )
+}
 
 /// 主文字字級 (DIP)。
 pub const MESSAGE_SIZE: f32 = 13.0;
@@ -37,8 +155,13 @@ pub const DETAIL_SIZE: f32 = 12.0;
 pub const SINGLE_LINE_HEIGHT: f32 = 34.0;
 /// 左右內距 (DIP)。
 pub const PAD_X: f32 = 16.0;
-/// 主文字與分隔線、分隔線與動作之間的距離 (DIP)。
+/// 主文字與分隔線之間的距離 (DIP)。
 pub const DIVIDER_GAP: f32 = 12.0;
+/// 分隔線與動作之間的距離 (DIP)：等於左右內距，懸停時的膠囊（四周內縮 [`PILL_INSET`]）左右對稱、
+/// 「復原」置中，膠囊與分隔線之間也留 5 DIP。
+pub const ACTION_GAP: f32 = PAD_X;
+/// 懸停膠囊與本體上、下、右緣的距離 (DIP)：與本體同心（半徑 = 本體半徑 − 5）。
+pub const PILL_INSET: f32 = 5.0;
 /// 主文字最寬 (DIP)；超過時以省略號結尾（`DWRITE_TRIMMING`）。
 pub const MESSAGE_MAX_W: f32 = 280.0;
 /// 提示與工作區邊緣至少保留的距離 (DIP)。
@@ -144,6 +267,8 @@ pub struct ToastPacket<'a> {
     pub screen_origin_px: (i32, i32),
     /// 整體不透明度（淡入淡出）
     pub alpha: f32,
+    /// 進場與退場的水平位移 (DIP；正值向右)：提示在卡片側邊時使用
+    pub offset_x: f32,
     /// 進場與退場位移 (DIP；正值向下)：提示在卡片下方時由下往上滑到定位、退場時再往下漂移
     pub offset_y: f32,
     /// 進場縮放（0.97 → 1，以本體中心為準）
@@ -152,6 +277,8 @@ pub struct ToastPacket<'a> {
     pub action_hover: bool,
     /// 正在按住動作
     pub action_pressed: bool,
+    /// 材質與文字顏色（[`material`]，依系統的淺色／深色模式）
+    pub material: ToastMaterial,
     /// 高對比時的系統色（`None` = 一般外觀）：不透明底色、`COLOR_WINDOW`／`COLOR_WINDOWTEXT`／`COLOR_HOTLIGHT`
     pub high_contrast: Option<crate::HighContrastPalette>,
     /// 這則提示的幾何與文字版面快取（每次顯示建立一個；`None` = 每幀重建，離屏預覽用）
@@ -165,7 +292,7 @@ pub struct ToastPacket<'a> {
 pub fn layout(message_w: f32, action_w: Option<f32>, detail: Option<(f32, u32)>) -> ToastLayout {
     let message_w = message_w.clamp(0.0, MESSAGE_MAX_W).ceil();
     let action_w = action_w.map(|w| w.max(0.0).ceil());
-    let line_w = message_w + action_w.map_or(0.0, |a| 2.0 * DIVIDER_GAP + 1.0 + a);
+    let line_w = message_w + action_w.map_or(0.0, |a| DIVIDER_GAP + 1.0 + ACTION_GAP + a);
     #[allow(clippy::cast_precision_loss)]
     let detail_lines = detail.map(|(_, lines)| lines.clamp(1, 6) as f32);
     let detail_box_w = detail.map(|(w, _)| w.clamp(0.0, DETAIL_MAX_W).ceil());
@@ -189,12 +316,12 @@ pub fn layout(message_w: f32, action_w: Option<f32>, detail: Option<(f32, u32)>)
         right: PAD_X + message_w,
         bottom: line_top + line_h,
     };
-    // 單行：動作緊接在分隔線後；有說明的卡片：動作靠右對齊，分隔線在它左邊 12 DIP
+    // 單行：動作在分隔線後 16 DIP；有說明的卡片：動作靠右對齊（不畫分隔線）
     let action = action_w.map(|a| {
         let left = if detail_lines.is_some() {
             width - PAD_X - a
         } else {
-            message.right + 2.0 * DIVIDER_GAP + 1.0
+            message.right + DIVIDER_GAP + 1.0 + ACTION_GAP
         };
         ToastRect {
             left,
@@ -205,9 +332,9 @@ pub fn layout(message_w: f32, action_w: Option<f32>, detail: Option<(f32, u32)>)
     });
     let divider_x = action
         .filter(|_| detail_lines.is_none())
-        .map(|a| a.left - DIVIDER_GAP - 0.5);
+        .map(|a| a.left - ACTION_GAP - 0.5);
     let action_hit = action.map(|a| ToastRect {
-        left: a.left - DIVIDER_GAP,
+        left: a.left - ACTION_GAP,
         top: 0.0,
         right: width,
         bottom: if detail_lines.is_some() {
@@ -236,6 +363,31 @@ pub fn layout(message_w: f32, action_w: Option<f32>, detail: Option<(f32, u32)>)
         action_hit,
         detail,
     }
+}
+
+/// 游標停在「復原」上時的膠囊 (矩形, 圓角半徑)（純函式；繪製用）：與本體同心——上、右緣內縮
+/// [`PILL_INSET`]，左右對稱讓「復原」置中；單行時下緣同樣內縮（半徑 = 本體半徑 − 5），有說明的卡片
+/// 以第一行為中心上下對稱（半徑 = 卡片圓角 − 5）。
+#[must_use]
+pub fn action_pill(l: &ToastLayout) -> Option<(ToastRect, f32)> {
+    let a = l.action?;
+    let right = l.width - PILL_INSET;
+    let left = a.left - (right - a.right);
+    let top = PILL_INSET;
+    let bottom = if l.detail.is_some() {
+        a.top + a.bottom - top
+    } else {
+        l.height - PILL_INSET
+    };
+    Some((
+        ToastRect {
+            left,
+            top,
+            right,
+            bottom,
+        },
+        (l.radius - PILL_INSET).max(0.0),
+    ))
 }
 
 /// 提示本體在螢幕上的左上角（實體像素）：卡片正下方置中、隔 [`CARD_GAP`]；下方到工作區底（內縮
@@ -287,6 +439,53 @@ pub fn place_near_card(
         (cy + ch - gap - th).clamp(top, (bottom - th).max(top))
     };
     (x, y)
+}
+
+/// 一幀的進退場動態：整體不透明度、位移 (DIP) 與以本體中心為準的縮放。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToastMotion {
+    /// 整體不透明度
+    pub alpha: f32,
+    /// 位移 (DIP)
+    pub offset: (f32, f32),
+    /// 縮放（0.97 → 1）
+    pub scale: f32,
+}
+
+/// 依時間軸求出這一幀的動態（純函式）：進場時從遠離卡片 [`ENTRANCE_SHIFT`] 的位置滑到定位並由
+/// [`ENTRANCE_SCALE`] 放大到 1，退場時往遠離卡片的方向漂移 [`EXIT_DRIFT`]。`motion` 為系統的
+/// 「動畫效果」（關閉時只淡入淡出）；`away` 見 [`crate::toast_gesture::away_from_card`]。
+#[must_use]
+pub fn motion(timeline: &ToastTimeline, motion: bool, away: (f32, f32)) -> ToastMotion {
+    let (rest, drift) = if motion {
+        (1.0 - timeline.entrance(), EXIT_DRIFT * timeline.exit())
+    } else {
+        (0.0, 0.0)
+    };
+    let shift = ENTRANCE_SHIFT.mul_add(rest, drift);
+    ToastMotion {
+        alpha: timeline.alpha(),
+        offset: (away.0 * shift, away.1 * shift),
+        scale: (ENTRANCE_SCALE - 1.0).mul_add(rest, 1.0),
+    }
+}
+
+/// DirectComposition 視覺物件的 2D 轉換（實體像素，`[m11, m12, m21, m22, dx, dy]`；純函式）：以提示本體
+/// 中心縮放、再位移（`FP-100`）。`body` 為本體大小 (DIP)，表面四周有 [`SHADOW_OUTSET`]。
+#[must_use]
+pub fn composition_matrix(m: ToastMotion, body: (f32, f32), dpi_scale: f32) -> [f32; 6] {
+    let d = dpi_scale.max(0.5);
+    let cx = (SHADOW_OUTSET + body.0 * 0.5) * d;
+    let cy = (SHADOW_OUTSET + body.1 * 0.5) * d;
+    let s = m.scale.clamp(0.5, 1.0);
+    [
+        s,
+        0.0,
+        0.0,
+        s,
+        cx.mul_add(1.0 - s, m.offset.0 * d),
+        cy.mul_add(1.0 - s, m.offset.1 * d),
+    ]
 }
 
 /// 提示的時間軸：淡入、倒數（懸停時暫停）、淡出。以經過時間推進（純資料，可測試）。
@@ -415,29 +614,177 @@ mod tests {
         0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
     }
 
-    /// `top` 以它的不透明度疊在不透明的 `under` 上。
-    fn over(top: ColorRgba, under: ColorRgba) -> ColorRgba {
-        let mix = |a: f32, b: f32| a * top.a + b * (1.0 - top.a);
-        ColorRgba::new(
-            mix(top.r, under.r),
-            mix(top.g, under.g),
-            mix(top.b, under.b),
-            1.0,
-        )
+    fn ratio(a: ColorRgba, b: ColorRgba) -> f32 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    /// 材質在 `wallpaper`（模糊後、降低飽和度前）上的每段文字對比。
+    fn contrasts(m: ToastMaterial, wallpaper: ColorRgba) -> [(&'static str, f32); 5] {
+        let bg = over(m.tint_over_wallpaper, desaturate(wallpaper, m.saturation));
+        // 「復原」在懸停與按住時：膠囊疊在底色上，文字換成對應的強調色
+        let action = |hover: bool, pressed: bool| {
+            let (pill, accent) = action_colors(&m, hover, pressed);
+            let under = pill.map_or(bg, |p| over(p, bg));
+            ratio(over(accent, under), under)
+        };
+        [
+            ("主文字", ratio(over(m.text, bg), bg)),
+            ("復原", action(false, false)),
+            ("說明", ratio(over(m.detail, bg), bg)),
+            ("復原（懸停）", action(true, false)),
+            ("復原（按住）", action(true, true)),
+        ]
+    }
+
+    const WHITE: ColorRgba = ColorRgba::new(1.0, 1.0, 1.0, 1.0);
+    const BLACK: ColorRgba = ColorRgba::new(0.0, 0.0, 0.0, 1.0);
+    /// 鮮豔的桌布（深藍、洋紅、綠、橘）
+    const VIVID: [ColorRgba; 4] = [
+        ColorRgba::new(0.05, 0.15, 0.60, 1.0),
+        ColorRgba::new(0.85, 0.10, 0.55, 1.0),
+        ColorRgba::new(0.10, 0.75, 0.25, 1.0),
+        ColorRgba::new(0.95, 0.55, 0.05, 1.0),
+    ];
+
+    #[test]
+    fn both_materials_keep_their_contrast_on_any_wallpaper() {
+        // `G3`：最壞情況（純白、純黑與鮮豔桌布）下主文字、「復原」與說明都 ≥ 4.5:1
+        for (mode, m) in [("深色", DARK), ("淺色", LIGHT)] {
+            for wp in [WHITE, BLACK].into_iter().chain(VIVID) {
+                for (name, r) in contrasts(m, wp) {
+                    assert!(r >= 4.5, "{mode}材質 {name} 在 {wp:?} 上對比 {r:.2}");
+                }
+            }
+        }
     }
 
     #[test]
-    fn toast_text_keeps_its_contrast_on_a_white_wallpaper() {
-        // `G3`：最壞情況（模糊後的純白桌布）下主文字、「復原」與說明都 ≥ 4.5:1
-        let ratio = |a: ColorRgba, b: ColorRgba| {
-            let (la, lb) = (luminance(a), luminance(b));
-            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    fn the_dark_tint_cannot_drop_to_0_78_without_losing_contrast_on_white() {
+        // `FP-110`：降低飽和度讓材質中性，但純白桌布上「復原」的對比決定不透明度的下限（約 0.835），
+        // 因此不能退回 0.78
+        let at = |alpha: f32| ToastMaterial {
+            tint_over_wallpaper: ColorRgba {
+                a: alpha,
+                ..DARK.tint_over_wallpaper
+            },
+            ..DARK
         };
-        let bg = over(TINT_OVER_WALLPAPER, ColorRgba::new(1.0, 1.0, 1.0, 1.0));
-        for (name, fg) in [("主文字", TEXT), ("復原", ACCENT), ("說明", DETAIL_TEXT)] {
-            let r = ratio(over(fg, bg), bg);
-            assert!(r >= 4.5, "{name} 對比 {r:.2}");
+        assert!(contrasts(at(0.78), WHITE)[1].1 < 4.5);
+        assert!(contrasts(at(0.83), WHITE)[1].1 < 4.5);
+        assert!(contrasts(DARK, WHITE)[1].1 >= 4.5);
+    }
+
+    #[test]
+    fn desaturating_the_wallpaper_keeps_the_material_neutral() {
+        // `FP-110`：鮮豔桌布上，降低飽和度後的填色比原本（0.86、不降低飽和度）更中性
+        let before = ColorRgba {
+            a: 0.86,
+            ..DARK.tint_over_wallpaper
+        };
+        for wp in VIVID {
+            let old = chroma(over(before, wp));
+            let new = chroma(over(
+                DARK.tint_over_wallpaper,
+                desaturate(wp, WALLPAPER_SATURATION),
+            ));
+            assert!(new < old, "{wp:?}: {new:.3} vs {old:.3}");
+            assert!(new < 0.10, "{wp:?}: 彩度 {new:.3}");
         }
+        // 灰階不變、飽和度 1 為原圖
+        let grey = ColorRgba::new(0.4, 0.4, 0.4, 1.0);
+        assert!(chroma(desaturate(grey, 0.4)) < 1e-6);
+        let c = VIVID[0];
+        assert!((desaturate(c, 1.0).b - c.b).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_light_tint_cannot_drop_below_0_86_without_losing_contrast_on_black() {
+        // 淺色材質：純黑桌布上「復原」的對比決定不透明度的下限（0.82 只有 4.16:1）
+        let at = |alpha: f32| ToastMaterial {
+            tint_over_wallpaper: ColorRgba {
+                a: alpha,
+                ..LIGHT.tint_over_wallpaper
+            },
+            ..LIGHT
+        };
+        assert!(contrasts(at(0.82), BLACK)[1].1 < 4.5);
+        assert!(contrasts(at(0.85), BLACK)[1].1 < 4.5);
+        assert!(contrasts(LIGHT, BLACK)[1].1 >= 4.5);
+    }
+
+    #[test]
+    fn the_hover_pill_is_concentric_and_centres_the_action() {
+        for detail in [None, Some((DETAIL_MAX_W - 4.0, 2))] {
+            let l = layout(70.0, Some(26.0), detail);
+            let a = l.action.unwrap_or(l.message);
+            let pill = action_pill(&l);
+            assert!(pill.is_some(), "有動作就有膠囊");
+            let Some((pill, radius)) = pill else {
+                continue;
+            };
+            assert!(
+                (l.width - pill.right - PILL_INSET).abs() < 1e-4,
+                "右緣內縮 5"
+            );
+            assert!((pill.top - PILL_INSET).abs() < 1e-4, "上緣內縮 5");
+            assert!((radius - (l.radius - PILL_INSET)).abs() < 1e-4, "同心");
+            assert!(
+                ((a.left - pill.left) - (pill.right - a.right)).abs() < 1e-4,
+                "「復原」左右置中"
+            );
+            let mid = f32::midpoint(a.top, a.bottom);
+            assert!((f32::midpoint(pill.top, pill.bottom) - mid).abs() < 1e-4);
+            if let Some(divider) = l.divider_x {
+                assert!(
+                    pill.left - divider >= PILL_INSET - 0.5 - 1e-4,
+                    "不碰到分隔線"
+                );
+                assert!((l.height - pill.bottom - PILL_INSET).abs() < 1e-4);
+            }
+        }
+        assert!(action_pill(&layout(70.0, None, None)).is_none());
+    }
+
+    #[test]
+    fn the_material_follows_the_system_theme() {
+        assert_eq!(material(true), LIGHT);
+        assert_eq!(material(false), DARK);
+        // 淺色材質是深色字、深色材質是白字
+        assert!(luminance(LIGHT.text) < 0.01 && luminance(DARK.text) > 0.9);
+        assert!(luminance(LIGHT.tint_over_wallpaper) > luminance(DARK.tint_over_wallpaper));
+    }
+
+    #[test]
+    fn composition_motion_scales_about_the_body_centre() {
+        let mut t = ToastTimeline::new(LIFETIME);
+        let m = motion(&t, true, (0.0, 1.0));
+        assert!(m.alpha < 0.001);
+        assert!(
+            (m.offset.1 - ENTRANCE_SHIFT).abs() < 1e-4,
+            "從遠離卡片的位置進場"
+        );
+        assert!((m.scale - ENTRANCE_SCALE).abs() < 1e-4);
+        // 系統關閉動畫效果：只淡入淡出
+        let still = motion(&t, false, (0.0, 1.0));
+        assert_eq!((still.offset, still.scale), ((0.0, 0.0), 1.0));
+        t.advance(FADE_IN, false);
+        let m = motion(&t, true, (1.0, 0.0));
+        assert_eq!((m.offset, m.scale), ((0.0, 0.0), 1.0));
+        assert_eq!(
+            composition_matrix(m, (200.0, 34.0), 1.5),
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        );
+        // 縮放時本體中心不動
+        let half = ToastMotion {
+            alpha: 1.0,
+            offset: (0.0, 4.0),
+            scale: 0.5,
+        };
+        let [m11, _, _, m22, dx, dy] = composition_matrix(half, (100.0, 40.0), 2.0);
+        let (cx, cy) = ((SHADOW_OUTSET + 50.0) * 2.0, (SHADOW_OUTSET + 20.0) * 2.0);
+        assert!((cx.mul_add(m11, dx) - cx).abs() < 1e-3);
+        assert!((cy.mul_add(m22, dy) - (cy + 8.0)).abs() < 1e-3);
     }
 
     const MS: fn(u64) -> Duration = Duration::from_millis;
@@ -447,7 +794,9 @@ mod tests {
         let l = layout(70.0, Some(26.0), None);
         assert!((l.height - SINGLE_LINE_HEIGHT).abs() < 0.001);
         assert!((l.radius - l.height * 0.5).abs() < 0.001);
-        assert!((l.width - (70.0 + 2.0 * DIVIDER_GAP + 1.0 + 26.0 + 2.0 * PAD_X)).abs() < 0.001);
+        assert!(
+            (l.width - (70.0 + DIVIDER_GAP + 1.0 + ACTION_GAP + 26.0 + 2.0 * PAD_X)).abs() < 0.001
+        );
         let action = l.action.unwrap_or(l.message);
         let divider = l.divider_x.unwrap_or_default();
         assert!(divider > l.message.right && divider < action.left);

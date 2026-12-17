@@ -49,6 +49,16 @@ pub const TOAST_DISSOLVED: &str = "已解散堆疊";
 pub const TOAST_REMOVED_NAMED: &str = "已從桌面移除「{name}」";
 /// 桌面輕量提示的復原按鈕。
 pub const TOAST_UNDO: &str = "復原";
+/// 螢幕閱讀器朗讀有「復原」的提示時接在主文字後的提示（`FP-91`）。
+pub const TOAST_UNDO_SPOKEN_HINT: &str = "可按「復原」還原這個操作";
+/// 右鍵選單與系統匣（`FP-95`）：60 秒內復原上一個疊放（疊成堆疊、加入堆疊）。
+pub const LABEL_UNDO_STACKED: &str = "復原疊放";
+/// 右鍵選單與系統匣：復原上一個移出堆疊。
+pub const LABEL_UNDO_UNSTACKED: &str = "復原移出堆疊";
+/// 右鍵選單與系統匣：復原上一個解散堆疊。
+pub const LABEL_UNDO_DISSOLVED: &str = "復原解散堆疊";
+/// 右鍵選單與系統匣：復原上一個從桌面移除堆疊成員。
+pub const LABEL_UNDO_REMOVED: &str = "復原移除";
 /// 第一次疊成堆疊時附帶的一次性說明（之後不再顯示）。每句一行（`\n`），不從句中斷行。
 pub const TOAST_FIRST_STACK_TIP: &str =
     "將游標停在卡片上並捲動滾輪即可切換小工具。\n按右鍵可移出或解散堆疊。";

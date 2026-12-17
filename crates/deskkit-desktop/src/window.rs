@@ -23,9 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_BOTTOM,
     HWND_TOPMOST, MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS,
-    WM_CAPTURECHANGED, WM_DPICHANGED, WM_GETOBJECT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
+    WM_CAPTURECHANGED, WM_DPICHANGED, WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
@@ -115,6 +115,8 @@ struct WindowState {
     extra_hit_dip: Option<(f32, f32, f32, f32)>,
     /// 在卡片本體按下右鍵後放開的螢幕座標（實體像素），等待宿主顯示右鍵選單
     context_menu_at: Option<(i32, i32)>,
+    /// 卡片取得鍵盤焦點時按了 Ctrl+Z（`FP-91`），等待宿主取走
+    undo_key: bool,
     /// UI Automation 共用快照（卡片名稱與按鈕）
     a11y: WidgetA11yRef,
     /// 已交給 UI Automation 的根提供者（視窗銷毀前中斷）
@@ -213,6 +215,7 @@ impl WidgetWindow {
                 last_click_dip: None,
                 extra_hit_dip: None,
                 context_menu_at: None,
+                undo_key: false,
                 a11y: uia::new_shared(HWND(std::ptr::null_mut())),
                 uia_root: None,
             });
@@ -385,6 +388,12 @@ impl WidgetWindow {
                 (*self.state_ptr).context_menu_at.take()
             }
         }
+    }
+
+    /// 取出「卡片有鍵盤焦點時按了 Ctrl+Z」（`FP-91`；宿主據此復原上一個堆疊操作）。
+    pub fn take_undo_key(&mut self) -> bool {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且由 UI 執行緒獨佔存取。
+        unsafe { !self.state_ptr.is_null() && std::mem::take(&mut (*self.state_ptr).undo_key) }
     }
 
     /// 檢查並取出滑鼠懸停狀態變更（`Some(Some((x, y)))` = 游標停於卡片內 DIP 座標，`Some(None)` = 離開卡片，`None` = 無變動）。
@@ -1052,6 +1061,14 @@ unsafe extern "system" fn widget_wnd_proc(
                             }
                         }
                     }
+                }
+                LRESULT(0)
+            }
+
+            // 卡片有鍵盤焦點（右鍵選單關閉後）時的 Ctrl+Z：交給宿主復原上一個堆疊操作（`FP-91`）
+            WM_KEYDOWN if crate::undo_key::undo_chord_pressed(wparam) => {
+                if !state_ptr.is_null() {
+                    (*state_ptr).undo_key = true;
                 }
                 LRESULT(0)
             }
