@@ -249,6 +249,9 @@ fn to_rect(r: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F) -> FocusRe
 }
 
 /// 命中區的穩定識別碼（同一個識別碼出現多次時由 [`dedupe_keys`] 加上序號）。
+// 每個命中區一列、刻意保持窮舉（不用 `_`）：新增 `HitId` 時編譯器要求補上 UIA 識別碼，
+// 不會悄悄得到空字串
+#[allow(clippy::too_many_lines)]
 fn hit_key(hit: &HitId) -> String {
     match hit {
         HitId::CloseButton => "close".to_string(),
@@ -343,13 +346,6 @@ fn hit_key(hit: &HitId) -> String {
         HitId::NotifyWidget(i) => format!("notify:{i}"),
         HitId::OpenNotifySettings => "notify:windows-settings".to_string(),
         // 堆疊與情境群組
-        _ => stack_or_scene_key(hit),
-    }
-}
-
-/// 「外觀與螢幕」頁堆疊（`FP-70`）與情境（`R-27`）群組的命中區識別碼（[`hit_key`] 的一部分）。
-fn stack_or_scene_key(hit: &HitId) -> String {
-    match hit {
         HitId::StackMoveUp(s, m) => format!("stack{s}:m{m}:up"),
         HitId::StackMoveDown(s, m) => format!("stack{s}:m{m}:down"),
         HitId::StackShowOnTop(s, m) => format!("stack{s}:m{m}:top"),
@@ -364,8 +360,6 @@ fn stack_or_scene_key(hit: &HitId) -> String {
         HitId::SceneImport => "scenes:import".to_string(),
         HitId::SceneSheet(choice) => scene_sheet_key(*choice),
         HitId::SceneUndo => "undo:scene".to_string(),
-        // `hit_key` 已處理其餘的命中區
-        _ => String::new(),
     }
 }
 

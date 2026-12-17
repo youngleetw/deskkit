@@ -72,7 +72,7 @@ pub enum ManagerSceneMessage {
 
 /// 宿主回報的最新「情境」清單（版本與管理中心看過的不同時才有）。
 #[allow(clippy::struct_excessive_bools)] // 各自獨立的狀態旗標（可新增、忙碌、兩種復原）
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagerScenesView {
     /// 清單版本（下次查詢時送回）
     pub revision: u64,
@@ -178,6 +178,23 @@ pub(super) struct SceneUiState {
     pub sheet: Option<ManagerImportPrompt>,
     /// 可復原的操作
     pub undo: Option<PendingSceneUndo>,
+}
+
+impl Default for ManagerScenesView {
+    /// 還沒有任何情境：可以新增（不是「已達上限」）。
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            scenes: Vec::new(),
+            can_add: true,
+            busy: false,
+            import_prompt: None,
+            message: None,
+            desktop_revision: 0,
+            can_undo_delete: false,
+            can_undo_import: false,
+        }
+    }
 }
 
 impl ManagerScenesView {
@@ -1249,5 +1266,11 @@ mod tests {
         let rows = vec![row("a", "情境 2", false)];
         assert_eq!(default_scene_name(&rows), "情境 3");
         assert_eq!(SHEET_CHOICES[0], ManagerImportChoice::ReplaceDesktop);
+    }
+
+    #[test]
+    fn an_empty_view_can_add_a_scene() {
+        let view = ManagerScenesView::default();
+        assert!(view.scenes.is_empty() && view.can_add && !view.busy);
     }
 }
