@@ -6,6 +6,8 @@
 
 ## [未發佈]
 
+## [0.5.0] - 2026-12-17
+
 Wave 9（堆疊的復原、管理與頁碼位置）。**已通過單元測試、Clippy、`--dry-run`、`--audit-layout` 與離屏視覺驗證，尚未於實體硬體驗證。**
 
 ### 新增
@@ -427,7 +429,8 @@ Wave 8（Smart Stack）、Wave 7（同一小工具放多個）與 Wave 6（穩�
 - 介面文字只有繁體中文。
 - 尚未驗證的項目（高 DPI、多螢幕、非遠端桌面下的材質效果等）列在 `docs/ROADMAP_AND_PROGRESS.md`。
 
-[未發佈]: https://github.com/youngleetw/deskkit/compare/v0.4.0...HEAD
+[未發佈]: https://github.com/youngleetw/deskkit/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/youngleetw/deskkit/releases/tag/v0.5.0
 [0.4.0]: https://github.com/youngleetw/deskkit/releases/tag/v0.4.0
 [0.3.0]: https://github.com/youngleetw/deskkit/releases/tag/v0.3.0
 [0.2.1]: https://github.com/youngleetw/deskkit/releases/tag/v0.2.1
