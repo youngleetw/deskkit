@@ -23,7 +23,7 @@
 
 ![DeskKit 動態展示](./docs/images/deskkit-demo.gif)
 
-<sub>桌面小工具 · 小工具庫 · 通知 · 跟隨系統強調色（皆為 DeskKit 渲染器的實際輸出）</sub>
+<sub>桌面小工具 · 小工具庫 · 情境與通知 · 軟體更新 · 跟隨系統強調色（皆為 DeskKit 渲染器的實際輸出）</sub>
 
 </div>
 
@@ -90,16 +90,17 @@
 
 ![管理中心 — 小工具庫](./docs/images/manager-gallery-dark.png)
 
+### 情境、通知與軟體更新
+
+| 情境與通知 · 一鍵切換桌面、逐一選擇提醒 | 軟體更新 · 檢查、下載並安裝 |
+| :---: | :---: |
+| ![情境與通知](./docs/images/manager-scenes-dark.png) | ![軟體更新](./docs/images/manager-update-light.png) |
+
 ### 外觀
 
 | 跟隨 Windows 強調色 | 單一卡片獨立調色 |
 | :---: | :---: |
 | ![跟隨系統強調色](./docs/images/manager-appearance-accent-light.png) | ![單一卡片色調](./docs/images/manager-widget-tone-dark.png) |
-
-### 小工具通知
-逐一選擇哪些小工具可以提醒你，也能一個開關全部關閉。
-
-![小工具通知](./docs/images/manager-notifications-dark.png)
 
 ---
 
