@@ -15,6 +15,7 @@ pub mod manager_center;
 pub mod painter;
 pub mod stack_dots;
 pub mod theme;
+pub mod toast;
 pub mod typography;
 pub mod wallpaper;
 
@@ -34,12 +35,13 @@ pub use manager_center::{
     MANAGER_TAB_GALLERY, MANAGER_TAB_PACKAGES, MANAGER_WINDOW_CLASS_NAME, ManagerActionTrigger,
     ManagerCenterInput, ManagerCenterResult, ManagerConsentView, ManagerHostCallbacks,
     ManagerHostEvent, ManagerPreviewFocus, ManagerPreviewOverlay, ManagerRecoveryNotice,
-    ManagerTaskStatus, ManagerThumbnail, ManagerThumbnailRequest, ManagerThumbnailStats,
-    ManagerWidgetEntry, ManagerWidgetUpdate, TextPromptRequest, UNDO_REMOVAL_WINDOW,
-    manager_thumbnail_requests, render_manager_preview_png, render_manager_preview_png_with,
-    show_manager_center,
+    ManagerStackEdit, ManagerStackMember, ManagerStackNotice, ManagerStackNoticeKind,
+    ManagerStackUndo, ManagerStackView, ManagerStacksUpdate, ManagerTaskStatus, ManagerThumbnail,
+    ManagerThumbnailRequest, ManagerThumbnailStats, ManagerWidgetEntry, ManagerWidgetUpdate,
+    TextPromptRequest, UNDO_REMOVAL_WINDOW, manager_thumbnail_requests, render_manager_preview_png,
+    render_manager_preview_png_with, show_manager_center,
 };
-pub use painter::{OffscreenRenderer, PaintResourceCache, WidgetSurface};
+pub use painter::{OffscreenRenderer, PaintResourceCache, ToastDrawCache, WidgetSurface};
 pub use theme::{ThemePalette, verify_high_contrast_palettes, wcag_contrast_ratio};
 pub use typography::FontSystem;
 pub use wallpaper::WallpaperBlurCache;
@@ -105,6 +107,8 @@ pub struct StackIndicator {
     pub total: usize,
     /// 整組不透明度（懸停或剛換頁時淡入）
     pub alpha: f32,
+    /// 畫在卡片的哪一側（`FP-83`；繪製與點擊判定共用）
+    pub side: stack_dots::DotSide,
 }
 
 /// Smart Stack 的卡片視覺狀態（`FP-31`）。

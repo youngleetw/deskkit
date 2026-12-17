@@ -38,7 +38,9 @@ use crate::uia::{self, AccessibleButton, WM_APP_WIDGET_INVOKE, WidgetA11yRef};
 const DWMSBT_TRANSIENTWINDOW: u32 = 3;
 /// Windows 11 關閉系統 Backdrop 常數值（`DWMSBT_NONE = 1`），用於自模糊桌布主方案避免 8px DWM 圓角衝突。
 const DWMSBT_NONE: u32 = 1;
-const WIDGET_WINDOW_CLASS: PCWSTR = w!("DeskKitWidgetWindowClass");
+pub(crate) const WIDGET_WINDOW_CLASS: PCWSTR = w!("DeskKitWidgetWindowClass");
+/// 小工具卡片視窗的類別名稱（前景判斷用，見 `occlusion::classify_foreground`）。
+pub const WIDGET_WINDOW_CLASS_NAME: &str = "DeskKitWidgetWindowClass";
 /// Win32 `WM_MOUSELEAVE` (`0x02A3`)：游標離開小工具視窗客戶區時由 `TrackMouseEvent(TME_LEAVE)` 投遞。
 const WM_MOUSELEAVE: u32 = 0x02A3;
 

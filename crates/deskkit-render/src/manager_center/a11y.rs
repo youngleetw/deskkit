@@ -334,7 +334,64 @@ fn hit_key(hit: &HitId) -> String {
                 format!("w{w}:font:{fam}")
             }
         }
+        HitId::StackMoveUp(s, m) => format!("stack{s}:m{m}:up"),
+        HitId::StackMoveDown(s, m) => format!("stack{s}:m{m}:down"),
+        HitId::StackShowOnTop(s, m) => format!("stack{s}:m{m}:top"),
+        HitId::StackAutoRotate(s) => format!("stack{s}:rotate"),
+        HitId::StackDissolve(s) => format!("stack{s}:dissolve"),
+        HitId::StackUndo => "stack:undo".to_string(),
     }
+}
+
+/// 「堆疊」群組的控制項（`FP-70`）：名稱帶上成員名稱，螢幕閱讀器不必看畫面也知道在操作哪一個。
+fn describe_stack_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
+    use deskkit_common::ui_copy;
+    // 成員名稱帶上狀態（「目前顯示」只以藍點標示，螢幕閱讀器由名稱得知）
+    let member = |s: usize, m: usize| {
+        let Some(st) = ui.stacks.get(s) else {
+            return String::new();
+        };
+        let name = st
+            .members
+            .get(m)
+            .map(|x| x.name.clone())
+            .unwrap_or_default();
+        match super::stack_ui::member_status(st, m) {
+            Some(status) => format!("{name}（{status}）"),
+            None => name,
+        }
+    };
+    let heading = |s: usize| {
+        ui.stacks
+            .get(s)
+            .map(super::stack_ui::stack_heading)
+            .unwrap_or_default()
+    };
+    let d = match hit {
+        HitId::StackMoveUp(s, m) => Description::button(
+            format!("{}：{}", ui_copy::MANAGER_STACK_MOVE_UP, member(*s, *m)),
+            heading(*s),
+        ),
+        HitId::StackMoveDown(s, m) => Description::button(
+            format!("{}：{}", ui_copy::MANAGER_STACK_MOVE_DOWN, member(*s, *m)),
+            heading(*s),
+        ),
+        HitId::StackShowOnTop(s, m) => Description::button(
+            format!("{}：{}", ui_copy::MANAGER_STACK_SHOW_ON_TOP, member(*s, *m)),
+            heading(*s),
+        ),
+        HitId::StackAutoRotate(s) => Description::toggle(
+            ui_copy::LABEL_AUTO_ROTATE_STACK,
+            heading(*s),
+            ui.stacks.get(*s).is_some_and(|st| st.auto_rotate),
+        ),
+        HitId::StackDissolve(s) => {
+            Description::button(ui_copy::MANAGER_STACK_DISSOLVE, heading(*s))
+        }
+        HitId::StackUndo => Description::button(ui_copy::TOAST_UNDO, ui_copy::TOAST_DISSOLVED),
+        _ => return None,
+    };
+    Some(d)
 }
 
 /// 小工具庫區塊（UIA `Group`，名稱為小工具名稱）。
@@ -962,6 +1019,7 @@ fn describe(ui: &ManagerUiState, hit: &HitId) -> Description {
         .or_else(|| describe_package_button(ui, hit))
         .or_else(|| describe_widget_control(ui, hit))
         .or_else(|| describe_tone_control(ui, hit))
+        .or_else(|| describe_stack_control(ui, hit))
         .unwrap_or_else(|| Description::button(hit_key(hit), ""))
 }
 
@@ -2076,6 +2134,8 @@ default = ""
             high_contrast_palette: None,
             show_welcome: false,
             recovery_notice: None,
+            stacks: Vec::new(),
+            stack_undo: None,
             initial_widget_id: None,
             pending_consent: None,
             locked: true,

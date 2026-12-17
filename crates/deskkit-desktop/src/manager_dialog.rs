@@ -28,7 +28,9 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::layout_store::WidgetPreferences;
 
-const MANAGER_WINDOW_CLASS: PCWSTR = w!("DeskKitManagerWindowClass");
+pub(crate) const MANAGER_WINDOW_CLASS: PCWSTR = w!("DeskKitManagerWindowClass");
+/// 舊版管理對話框視窗的類別名稱（前景判斷用，見 `occlusion::classify_foreground`）。
+pub const MANAGER_DIALOG_CLASS_NAME: &str = "DeskKitManagerWindowClass";
 const BST_CHECKED_VAL: usize = 1;
 
 const ID_COMBO_THEME: usize = 3001;

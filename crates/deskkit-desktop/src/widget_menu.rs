@@ -142,7 +142,10 @@ pub fn build_widget_menu_entries(spec: &WidgetMenuSpec<'_>) -> Vec<WidgetMenuEnt
                 Some(who) => format!(
                     "{prefix}：{}{}",
                     size_menu_label(size),
-                    deskkit_common::ui_copy::LABEL_SIZE_UNSUPPORTED_BY.replace("{name}", who)
+                    deskkit_common::ui_copy::with_name(
+                        deskkit_common::ui_copy::LABEL_SIZE_UNSUPPORTED_BY,
+                        who
+                    )
                 ),
                 None => format!("{prefix}：{}", size_menu_label(size)),
             };
@@ -181,7 +184,10 @@ pub fn build_widget_menu_entries(spec: &WidgetMenuSpec<'_>) -> Vec<WidgetMenuEnt
                     if *available {
                         member.clone()
                     } else {
-                        deskkit_common::ui_copy::LABEL_MEMBER_UNAVAILABLE.replace("{name}", member)
+                        deskkit_common::ui_copy::with_name(
+                            deskkit_common::ui_copy::LABEL_MEMBER_UNAVAILABLE,
+                            member,
+                        )
                     },
                     WidgetMenuCommand::ShowInStack(u8::try_from(i).unwrap_or(u8::MAX)),
                 )
@@ -209,7 +215,10 @@ pub fn build_widget_menu_entries(spec: &WidgetMenuSpec<'_>) -> Vec<WidgetMenuEnt
                 if name.is_empty() {
                     "移出堆疊".to_string()
                 } else {
-                    deskkit_common::ui_copy::LABEL_UNSTACK_NAMED.replace("{name}", name)
+                    deskkit_common::ui_copy::with_name(
+                        deskkit_common::ui_copy::LABEL_UNSTACK_NAMED,
+                        name,
+                    )
                 },
                 WidgetMenuCommand::Unstack,
             )
@@ -229,7 +238,7 @@ pub fn build_widget_menu_entries(spec: &WidgetMenuSpec<'_>) -> Vec<WidgetMenuEnt
             } else {
                 deskkit_common::ui_copy::LABEL_STACK_WITH
             };
-            let label = template.replace("{name}", other);
+            let label = deskkit_common::ui_copy::with_name(template, other);
             entries.push(WidgetMenuEntry {
                 enabled: spec.can_rearrange,
                 ..WidgetMenuEntry::item(

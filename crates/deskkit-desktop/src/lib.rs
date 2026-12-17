@@ -18,6 +18,7 @@ pub mod monitors;
 pub mod occlusion;
 pub mod runtime_loop;
 pub mod single_instance;
+pub mod toast_window;
 pub mod tray;
 pub mod uia;
 pub mod widget_menu;
@@ -70,8 +71,9 @@ pub use monitors::{
     format_topology_summary,
 };
 pub use occlusion::{
-    MonitorId, PauseReason, is_desktop_foreground, is_monitor_covered_by_fullscreen,
-    monitor_id_for_window, query_fullscreen_pause_state,
+    ForegroundCover, MonitorId, PauseReason, classify_foreground, foreground_cover,
+    is_desktop_foreground, is_monitor_covered_by_fullscreen, monitor_id_for_window,
+    query_fullscreen_pause_state,
 };
 pub use runtime_loop::{
     ProcessMetricsSnapshot, pump_pending_messages, wait_for_dwm_vsync, wait_for_ui_event,
@@ -80,6 +82,9 @@ pub use single_instance::{
     InstanceClaim, QUIT_MESSAGE_NAME, SINGLE_INSTANCE_MUTEX_NAME, SingleInstanceGuard,
     claim_single_instance, notify_running_instance, request_running_instance_quit,
     wait_for_instance_exit,
+};
+pub use toast_window::{
+    ToastShape, ToastWindow, ToastZ, toast_body_contains, toast_rejects_z_change, toast_z_policy,
 };
 pub use tray::{
     ExitSignal, MANAGER_WINDOW_CLASS_NAME, SystemTrayHost, TrayCommand, classify_exit_message,

@@ -101,6 +101,7 @@ mod gallery_runtime;
 mod inline_field;
 mod keyboard;
 mod search_field;
+mod stack_ui;
 mod tone_model;
 mod tone_ui;
 mod uia;
@@ -465,6 +466,10 @@ pub struct ManagerCenterInput {
     pub window_size_dip: Option<(f32, f32)>,
     /// 意外結束後的復原說明或安全模式提示（`FP-18`；`None` 不顯示）
     pub recovery_notice: Option<ManagerRecoveryNotice>,
+    /// 桌面上的 Smart Stack（「外觀與螢幕」的「堆疊」群組，`FP-70`）
+    pub stacks: Vec<ManagerStackView>,
+    /// 開啟時仍可復原、由管理中心解散的堆疊（重新開啟管理中心時「已解散堆疊 · 復原」仍在）
+    pub stack_undo: Option<ManagerStackUndo>,
 }
 
 /// 小工具庫頂端的復原提示卡片內容（`FP-18`）。
@@ -553,6 +558,8 @@ pub struct ManagerCenterResult {
     pub widget_font: String,
     /// 使用者調整後的管理中心視窗大小（非最大化狀態之 DIP `(寬, 高)`，供持久化還原，對應 B1）
     pub window_size_dip: Option<(u32, u32)>,
+    /// 「堆疊」群組的變更（`FP-70`；一次性，宿主依序排入堆疊操作佇列）
+    pub stack_edits: Vec<ManagerStackEdit>,
 }
 
 /// 管理中心向桌面宿主發出的即時事件（設定變更或背景影格推進）。
@@ -573,6 +580,9 @@ pub enum ManagerHostEvent<'a> {
     Refresh(&'a mut Option<ManagerCenterInput>),
     /// 每次即時變更後向宿主索取「已啟用卻未顯示」的小工具與原因（套件 ID → 原因）
     QueryNotes(&'a mut BTreeMap<String, String>),
+    /// 定期向宿主索取桌面上目前的堆疊（`FP-90`）。第一個值為管理中心看過的清單版本：宿主只在版本
+    /// 不同時填入（沒變時不複製內容）；有尚未套用的堆疊變更時保持 `None`
+    QueryStacks(u64, &'a mut Option<ManagerStacksUpdate>),
     /// 查詢宿主背景工作（安裝、匯出診斷包）的狀態；宿主在完成時於 UI 執行緒套用結果後回報 `Finished`
     PollTask(&'a mut ManagerTaskStatus),
     /// 使用者切換「登入時自動啟動」；宿主寫入登錄檔後讀回實際狀態填入 `result`（失敗時保持 `None`）
@@ -711,6 +721,11 @@ pub struct ManagerHostCallbacks<'a> {
     pub on_event: &'a mut dyn FnMut(ManagerHostEvent<'_>) -> bool,
 }
 
+pub use stack_ui::{
+    ManagerStackEdit, ManagerStackMember, ManagerStackNotice, ManagerStackNoticeKind,
+    ManagerStackUndo, ManagerStackView, ManagerStacksUpdate,
+};
+
 /// 互動命中區域識別碼。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HitId {
@@ -815,6 +830,18 @@ enum HitId {
     WidgetFontMode(usize, usize),
     /// 單一小工具指定字族 `(小工具索引, 字族名稱；空字串 = 系統預設)`
     WidgetFont(usize, String),
+    /// 「堆疊」群組：成員上移 `(堆疊, 成員)`（`FP-70`）
+    StackMoveUp(usize, usize),
+    /// 「堆疊」群組：成員下移 `(堆疊, 成員)`
+    StackMoveDown(usize, usize),
+    /// 「堆疊」群組：顯示在最上面 `(堆疊, 成員)`
+    StackShowOnTop(usize, usize),
+    /// 「堆疊」群組：自動輪替開關
+    StackAutoRotate(usize),
+    /// 「堆疊」群組：解散堆疊
+    StackDissolve(usize),
+    /// 「堆疊」群組：「已解散堆疊 · 復原」
+    StackUndo,
 }
 
 /// 剛解除安裝、仍可復原的小工具。
@@ -1163,6 +1190,16 @@ struct ManagerUiState {
     restore_bundled: bool,
     /// 「再加入一個」的待送出要求（`FP-30`）
     add_instances: Vec<(String, WidgetSize)>,
+    /// 桌面上的 Smart Stack（`FP-70`；操作後先就地更新）
+    stacks: Vec<ManagerStackView>,
+    /// 「堆疊」群組待送出的變更
+    stack_edits: Vec<ManagerStackEdit>,
+    /// 「已解散堆疊 · 復原」橫幅的到期時間
+    stack_banner: Option<stack_ui::StackUndoBanner>,
+    /// 已顯示過「已解散堆疊 · 復原」的操作（同一個只顯示一次）
+    stack_banner_seen: stack_ui::BannerSeen,
+    /// 看過的「堆疊」清單版本（`QueryStacks`）
+    stacks_revision: u64,
     /// 上一次按「+」再放一個的時間（連按兩下只算一次）
     last_instance_add: Option<Instant>,
     removed_bundled_count: usize,
@@ -1435,6 +1472,17 @@ impl ManagerUiState {
             uninstall_widget_ids: Vec::new(),
             restore_bundled: false,
             add_instances: Vec::new(),
+            stacks: input.stacks.clone(),
+            stack_edits: Vec::new(),
+            stack_banner: input.stack_undo.as_ref().map(|u| {
+                stack_ui::StackUndoBanner::for_undo(
+                    u,
+                    &mut stack_ui::BannerSeen::default(),
+                    Instant::now(),
+                )
+            }),
+            stack_banner_seen: stack_ui::BannerSeen::with_undo(input.stack_undo.as_ref()),
+            stacks_revision: 0,
             last_instance_add: None,
             removed_bundled_count: input.removed_bundled_count,
             autostart: input.autostart.clone(),
@@ -1793,6 +1841,7 @@ impl ManagerUiState {
             uninstall_widget_ids: self.uninstall_widget_ids.clone(),
             restore_bundled: self.restore_bundled,
             add_instances: self.add_instances.clone(),
+            stack_edits: self.stack_edits.clone(),
             widget_tone: self.widget_tone.sanitized(),
             custom_categories: self.custom_categories.clone(),
             widget_font: sanitize_font_family(&self.widget_font),
@@ -2605,6 +2654,7 @@ impl WindowRuntime<'_, '_> {
         self.ui.uninstall_widget_ids.clear();
         self.ui.restore_bundled = false;
         self.ui.add_instances.clear();
+        self.ui.stack_edits.clear();
         if packages_changed {
             self.refresh_from_host();
         } else {
@@ -2732,6 +2782,42 @@ impl WindowRuntime<'_, '_> {
     }
 
     /// 復原期限已過（且已離開原分頁）時收起「復原」按鈕與訊息；有改變時回傳 `true`（需要重繪）。
+    /// 「堆疊」群組與桌面同步（`FP-90`）：桌面上疊放、移出或解散後把最新的清單換上；
+    /// 「已解散堆疊 · 復原」到期時收起。回傳是否需要重畫。
+    fn poll_stacks(&mut self, now: Instant) -> bool {
+        let mut fresh: Option<ManagerStacksUpdate> = None;
+        let _ = (self.on_event)(ManagerHostEvent::QueryStacks(
+            self.ui.stacks_revision,
+            &mut fresh,
+        ));
+        let mut changed = false;
+        if let Some(update) = fresh.as_mut() {
+            self.ui.stacks_revision = update.revision;
+            if update.stacks != self.ui.stacks {
+                self.ui.stacks = std::mem::take(&mut update.stacks);
+                changed = true;
+            }
+        }
+        if stack_ui::advance_banner(
+            &mut self.ui.stack_banner,
+            &mut self.ui.stack_banner_seen,
+            fresh.as_ref(),
+            now,
+        ) {
+            changed = true;
+        }
+        if self
+            .ui
+            .stack_banner
+            .as_ref()
+            .is_some_and(|b| b.collapsing_from.is_some())
+        {
+            // 收合動畫逐幀推進
+            self.ui.animating = true;
+        }
+        changed
+    }
+
     fn expire_undo(&mut self, now: Instant) -> bool {
         let tab = self.ui.active_tab;
         let mut changed = false;
@@ -3159,6 +3245,30 @@ impl WindowRuntime<'_, '_> {
             | HitId::WidgetFontMode(..)
             | HitId::WidgetFont(..) => {
                 live_changed = self.handle_font_click(hit);
+            }
+            HitId::StackMoveUp(..)
+            | HitId::StackMoveDown(..)
+            | HitId::StackShowOnTop(..)
+            | HitId::StackAutoRotate(_)
+            | HitId::StackDissolve(_) => {
+                if let Some(edit) = stack_ui::apply_local(&mut self.ui.stacks, &hit) {
+                    self.ui.stack_edits.push(edit);
+                    self.ui.animating = true;
+                    live_changed = true;
+                }
+            }
+            HitId::StackUndo => {
+                let Some(banner) = self.ui.stack_banner.as_mut() else {
+                    return;
+                };
+                // 送出後立即收合（宿主確認後清單會換成復原後的內容）
+                banner.collapsing_from.get_or_insert_with(Instant::now);
+                let Some(op_id) = banner.undo else {
+                    return;
+                };
+                self.ui.stack_edits.push(ManagerStackEdit::Undo { op_id });
+                self.ui.animating = true;
+                live_changed = true;
             }
         }
         if live_changed {
@@ -4586,7 +4696,10 @@ pub fn show_manager_center(
                     // 管理中心開啟期間同步推進桌面小工具的拖移落點預覽、自動磁吸歸位、彈簧動畫與遙測刷新
                     let desktop_busy = (runtime.on_event)(ManagerHostEvent::DesktopTick);
                     // 背景工作（安裝、匯出診斷包）進度與復原橫幅到期檢查
-                    if runtime.poll_host_task() | runtime.expire_undo(Instant::now()) {
+                    if runtime.poll_host_task()
+                        | runtime.expire_undo(Instant::now())
+                        | runtime.poll_stacks(Instant::now())
+                    {
                         runtime.ui.last_frame = Instant::now();
                         runtime.redraw(hwnd);
                     }
@@ -7105,7 +7218,27 @@ impl PageCtx<'_> {
     ) -> Result<(), RenderError> {
         // SAFETY: 呼叫端保證位於有效繪製階段。
         unsafe {
-            let left = self.x0 + CARD_PAD;
+            self.row_label_from(
+                self.x0 + CARD_PAD,
+                (y, h, right),
+                title,
+                caption,
+                caption_color,
+            )
+        }
+    }
+
+    /// 同 [`Self::row_label`]，文字從 `left` 開始（左側有圖示時）。
+    unsafe fn row_label_from(
+        &self,
+        left: f32,
+        (y, h, right): (f32, f32, f32),
+        title: &str,
+        caption: &str,
+        caption_color: ColorRgba,
+    ) -> Result<(), RenderError> {
+        // SAFETY: 呼叫端保證位於有效繪製階段。
+        unsafe {
             if caption.is_empty() {
                 return draw_ui_text(
                     self.ctx,
@@ -7370,12 +7503,54 @@ impl PageCtx<'_> {
         kind: ButtonKind,
         hovered: bool,
     ) -> Result<D2D_RECT_F, RenderError> {
+        // SAFETY: 呼叫端保證位於有效繪製階段。
+        unsafe { self.button_right_sized(right, (y, h, CONTROL_H), label, kind, hovered) }
+    }
+
+    /// 無框的系統藍文字按鈕（與桌面提示的「復原」一致），垂直置中於 `(y, h)` 列內；懸停時改用較深的
+    /// 強調色。**光學對齊**（`G1`）：字形的右緣就是內容邊緣 `right`（與上方卡片的文字、按鈕右緣對齊），
+    /// 點擊範圍再往外延伸 `overhang`（可超出內容邊緣，不影響視覺）。回傳點擊範圍。
+    unsafe fn text_button_right(
+        &self,
+        right: f32,
+        (y, h): (f32, f32),
+        label: &str,
+        (hovered, overhang): (bool, f32),
+    ) -> Result<D2D_RECT_F, RenderError> {
+        let (rect, glyphs) = text_button_rects(
+            measure_ui_text(self.dwrite(), label, 13.0, 500),
+            right,
+            (y, h),
+            overhang,
+        );
+        let color = if hovered {
+            self.colors.accent_hover
+        } else {
+            self.colors.accent
+        };
+        // SAFETY: 呼叫端保證位於有效繪製階段。
+        unsafe {
+            draw_ui_text(self.ctx, self.dwrite(), label, 13.0, 500, glyphs, color, 2)?;
+        }
+        Ok(rect)
+    }
+
+    /// 同 [`Self::button_right`]，按鈕高度為 `control_h`（與同列的圖示按鈕等高時用）。
+    unsafe fn button_right_sized(
+        &self,
+        right: f32,
+        (y, h, control_h): (f32, f32, f32),
+        label: &str,
+        kind: ButtonKind,
+        hovered: bool,
+    ) -> Result<D2D_RECT_F, RenderError> {
         let width = button_width(self.dwrite(), label);
+        let top = y + (h - control_h) * 0.5;
         let rect = D2D_RECT_F {
             left: right - width,
-            top: y + (h - CONTROL_H) * 0.5,
+            top,
             right,
-            bottom: y + (h - CONTROL_H) * 0.5 + CONTROL_H,
+            bottom: top + control_h,
         };
         // SAFETY: 呼叫端保證位於有效繪製階段。
         unsafe {
@@ -7391,6 +7566,31 @@ impl PageCtx<'_> {
         }
         Ok(rect)
     }
+}
+
+/// 無框文字按鈕的 `(點擊範圍, 字形範圍)`（純函式，`G1`）：字形的右緣在 `right`，點擊範圍左右各多
+/// 6 DIP、右側再延伸到 `right + overhang`，高度為 [`CONTROL_H`]、垂直置中於 `(y, h)` 列內。
+fn text_button_rects(
+    text_w: f32,
+    right: f32,
+    (y, h): (f32, f32),
+    overhang: f32,
+) -> (D2D_RECT_F, D2D_RECT_F) {
+    let width = text_w.ceil();
+    let top = y + (h - CONTROL_H) * 0.5;
+    let hit = D2D_RECT_F {
+        left: right - width - 6.0,
+        top,
+        right: right + overhang.max(0.0),
+        bottom: top + CONTROL_H,
+    };
+    let glyphs = D2D_RECT_F {
+        left: right - width - 1.0,
+        top: y,
+        right,
+        bottom: y + h,
+    };
+    (hit, glyphs)
 }
 
 /// 選項列的版面結果。
@@ -7514,6 +7714,7 @@ unsafe fn paint_tab_appearance(
         }
         y += GROUP_GAP;
 
+        y = stack_ui::paint_stacks_group(page, ui, y)?;
         paint_autostart_group(page, ui, y)
     }
 }
@@ -11561,6 +11762,16 @@ fn lerp_color(a: ColorRgba, b: ColorRgba, t: f32) -> ColorRgba {
 mod tests {
     use super::*;
 
+    #[test]
+    fn text_buttons_end_their_glyphs_at_the_content_edge() {
+        // `G1`：字形右緣＝內容邊緣；點擊範圍可延伸到邊緣之外
+        let (hit, glyphs) = text_button_rects(26.3, 500.0, (100.0, 40.0), 8.0);
+        assert!((glyphs.right - 500.0).abs() < f32::EPSILON);
+        assert!((hit.right - 508.0).abs() < f32::EPSILON);
+        assert!(hit.left < glyphs.left + 1.0 && hit.left <= 500.0 - 27.0 - 6.0 + 0.01);
+        assert!((hit.bottom - hit.top - CONTROL_H).abs() < f32::EPSILON);
+    }
+
     /// WCAG 2.x 相對亮度。
     fn relative_luminance(c: ColorRgba) -> f32 {
         let lin = |v: f32| {
@@ -12157,6 +12368,8 @@ mod tests {
                 fonts_dir: None,
                 window_size_dip: None,
                 recovery_notice: None,
+                stacks: Vec::new(),
+                stack_undo: None,
             },
             false,
             MANAGER_TAB_APPEARANCE,
@@ -12278,6 +12491,8 @@ default = "true"
             fonts_dir: None,
             window_size_dip: None,
             recovery_notice: None,
+            stacks: Vec::new(),
+            stack_undo: None,
         };
         let out = std::env::temp_dir().join("deskkit_dynamic_manager_test.png");
         // 小工具庫、外觀（含「登入時自動啟動」開關）、套件與診斷（含匯出診斷包）、小工具設定頁
@@ -12377,6 +12592,8 @@ default = "true"
             fonts_dir: None,
             window_size_dip: None,
             recovery_notice: None,
+            stacks: Vec::new(),
+            stack_undo: None,
         };
         assert_eq!(initial_tab_for(&input), MANAGER_FIRST_WIDGET_TAB + 1);
         let mut missing = input.clone();
@@ -12509,6 +12726,8 @@ default = "true"
                 fonts_dir: None,
                 window_size_dip: None,
                 recovery_notice: None,
+                stacks: Vec::new(),
+                stack_undo: None,
             },
             false,
             MANAGER_TAB_APPEARANCE,
