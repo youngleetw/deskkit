@@ -5888,6 +5888,63 @@ pub struct ManagerPreviewOverlay {
     pub scene_hover_row: Option<usize>,
     /// 預覽第 n 個情境正在列內改名
     pub scene_rename_row: Option<usize>,
+    /// 捲到指定群組的標題（依實際版面計算，覆寫 `content_scroll`；例如 README 的示意圖）
+    pub scroll_to_section: Option<ManagerPreviewSection>,
+}
+
+/// 預覽圖要捲到的群組：群組標題放在視窗頂端（[`PREVIEW_SECTION_MARGIN`]），上方不露出前一張卡片。
+/// 頁尾的群組捲不到頂端時，改把它前一個群組的標題放在頂端（必要時把視窗高度縮短到放得下，
+/// 不低於最小高度），頂端一律是群組的分界。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagerPreviewSection {
+    /// 「外觀與螢幕」的「情境」
+    Scenes,
+    /// 「套件與診斷」的「軟體更新」
+    Updates,
+}
+
+impl ManagerPreviewSection {
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Scenes => deskkit_common::ui_copy::SCENES_TITLE,
+            Self::Updates => deskkit_common::ui_copy::UPDATE_TITLE,
+        }
+    }
+}
+
+/// 捲到群組時，群組標題離視窗頂端的距離（DIP；小於群組間距，前一張卡片的底緣不會露出）。
+const PREVIEW_SECTION_MARGIN: f32 = 16.0;
+
+thread_local! {
+    /// 預覽量測：這一次繪製畫出的群組標題（文字、視窗座標的 Y）。只在計算「捲到群組」時開啟。
+    static PREVIEW_GROUP_TOPS: RefCell<Option<Vec<(String, f32)>>> = const { RefCell::new(None) };
+}
+
+/// 預覽：依實際版面決定「捲到群組」的捲動位置（與必要時的視窗高度）。`tops` 為捲動位置 `scroll`
+/// 時畫出的群組標題；回傳（捲動位置, 視窗高度）。
+fn preview_section_scroll(
+    tops: &[(String, f32)],
+    scroll: f32,
+    section: ManagerPreviewSection,
+    content_extent: f32,
+    window_h: f32,
+) -> Option<(f32, f32)> {
+    let index = tops.iter().position(|(text, _)| text == section.title())?;
+    let target = tops[index].1 + scroll;
+    let fits = |at: f32, h: f32| at <= (content_extent - h).max(0.0) + 0.5;
+    // 先試目標群組本身，再試它前面的群組（目標群組的標題仍要在畫面內）；視窗可縮短到最小高度
+    for (_, y) in tops[..=index].iter().rev() {
+        let at = (y + scroll - PREVIEW_SECTION_MARGIN).max(0.0);
+        let shown = |h: f32| target - at + ROW_H <= h;
+        if fits(at, window_h) && shown(window_h) {
+            return Some((at, window_h));
+        }
+        let h = (content_extent - at).ceil();
+        if h >= MANAGER_MIN_HEIGHT_DIP && h <= window_h && shown(h) {
+            return Some((at, h));
+        }
+    }
+    None
 }
 
 /// 預覽圖要示範鍵盤焦點環的控制項。
@@ -6074,6 +6131,125 @@ unsafe fn paint_preview_frame(
     Ok(())
 }
 
+#[cfg(test)]
+mod preview_section_tests {
+    use super::*;
+
+    fn tops(list: &[(&str, f32)]) -> Vec<(String, f32)> {
+        list.iter().map(|(t, y)| ((*t).to_string(), *y)).collect()
+    }
+
+    #[test]
+    fn a_section_in_the_middle_moves_its_header_to_the_top() {
+        let t = tops(&[("堆疊", 100.0), (ui_copy_scenes(), 500.0), ("通知", 900.0)]);
+        let got = preview_section_scroll(&t, 0.0, ManagerPreviewSection::Scenes, 2000.0, 580.0);
+        assert_eq!(got, Some((500.0 - PREVIEW_SECTION_MARGIN, 580.0)));
+        // 量測時已經捲動過：換算成內容座標
+        let got = preview_section_scroll(&t, 200.0, ManagerPreviewSection::Scenes, 2000.0, 580.0);
+        assert_eq!(got, Some((700.0 - PREVIEW_SECTION_MARGIN, 580.0)));
+    }
+
+    #[test]
+    fn a_section_near_the_end_starts_at_the_previous_section_boundary() {
+        let t = tops(&[
+            ("診斷", 790.0),
+            (deskkit_common::ui_copy::UPDATE_TITLE, 1000.0),
+            ("關於 DeskKit", 1250.0),
+        ]);
+        // 「軟體更新」捲不到頂端、視窗也不能縮到放得下：改把「診斷」放在頂端並把視窗縮短到剛好
+        let at = 790.0 - PREVIEW_SECTION_MARGIN;
+        let got = preview_section_scroll(&t, 0.0, ManagerPreviewSection::Updates, 1340.0, 580.0);
+        assert_eq!(got, Some((at, (1340.0_f32 - at).ceil())));
+        // 內容夠長時不縮短
+        let got = preview_section_scroll(&t, 0.0, ManagerPreviewSection::Updates, 1600.0, 580.0);
+        assert_eq!(got, Some((1000.0 - PREVIEW_SECTION_MARGIN, 580.0)));
+        assert_eq!(
+            preview_section_scroll(&t, 0.0, ManagerPreviewSection::Scenes, 1600.0, 580.0),
+            None,
+            "沒有畫出的群組"
+        );
+    }
+
+    fn ui_copy_scenes() -> &'static str {
+        deskkit_common::ui_copy::SCENES_TITLE
+    }
+}
+
+/// 預覽「捲到群組」：先在離屏位圖上畫一次並記錄群組標題的位置，再決定捲動位置與視窗高度
+/// （見 [`preview_section_scroll`]）。找不到群組時維持原本的捲動位置。
+///
+/// # Safety
+/// 使用共用的 `d2d_device` 建立暫時的裝置內容與位圖（與 [`render_manager_preview_png_with`] 相同的前提）。
+unsafe fn measure_preview_section(
+    gpu: &SharedGpuDevice,
+    ui: &mut ManagerUiState,
+    section: ManagerPreviewSection,
+    scale: f32,
+) -> Result<(), RenderError> {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let width_px = (ui.window_width_dip * scale).round().max(1.0) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let height_px = (ui.window_height_dip * scale).round().max(1.0) as u32;
+    let dpi = scale * 96.0;
+    // SAFETY: 呼叫端保證前提；位圖只在這個函式內使用。
+    let tops = unsafe {
+        let ctx = gpu
+            .d2d_device
+            .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+            .map_err(|e| classify_dx_error("CreateDeviceContext(preview measure)", &e))?;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            ..Default::default()
+        };
+        let bmp = ctx
+            .CreateBitmap(
+                D2D_SIZE_U {
+                    width: width_px,
+                    height: height_px,
+                },
+                None,
+                0,
+                &raw const props,
+            )
+            .map_err(|e| classify_dx_error("CreateBitmap(preview measure)", &e))?;
+        ctx.SetTarget(&bmp);
+        ctx.SetDpi(dpi, dpi);
+        PREVIEW_GROUP_TOPS.with(|t| *t.borrow_mut() = Some(Vec::new()));
+        ctx.BeginDraw();
+        let painted = paint_manager_window(&ctx, gpu, ui, false);
+        let ended = ctx
+            .EndDraw(None, None)
+            .map_err(|e| classify_dx_error("EndDraw(preview measure)", &e));
+        let tops = PREVIEW_GROUP_TOPS
+            .with(|t| t.borrow_mut().take())
+            .unwrap_or_default();
+        painted?;
+        ended?;
+        tops
+    };
+    if let Some((scroll, height)) = preview_section_scroll(
+        &tops,
+        ui.content_scroll.current,
+        section,
+        ui.content_extent,
+        ui.window_height_dip,
+    ) {
+        if (height - ui.window_height_dip).abs() > 0.5 {
+            ui.window_height_dip = height;
+            ui.restored_window_dip = (ui.window_width_dip, height);
+            ui.preferred_window_dip = (ui.window_width_dip, height);
+        }
+        ui.content_scroll = SpringVal::new(scroll);
+    }
+    Ok(())
+}
+
 /// `--render-preview`：單一小工具設定頁的列內文字編輯（指定 `config` 欄位鍵名）。
 fn preview_inline_edit(ui: &mut ManagerUiState, edit_key: &str, tab: usize) {
     if tab < MANAGER_FIRST_WIDGET_TAB {
@@ -6120,6 +6296,10 @@ pub fn render_manager_preview_png_with(
         ui.window_height_dip = rh;
         ui.restored_window_dip = (rw, rh);
         ui.preferred_window_dip = (rw, rh);
+    }
+    if let Some(section) = overlay.scroll_to_section {
+        // SAFETY: 量測用的離屏繪製，前提與下方相同（共用 `d2d_device`、繪製後即丟棄）。
+        unsafe { measure_preview_section(gpu, &mut ui, section, scale)? };
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let width_px = (ui.window_width_dip * scale).round().max(1.0) as u32;
@@ -8540,6 +8720,11 @@ impl PageCtx<'_> {
 
     /// 卡片外的群組標題；回傳卡片頂端。
     unsafe fn group_header(&self, text: &str, y: f32) -> Result<f32, RenderError> {
+        PREVIEW_GROUP_TOPS.with(|tops| {
+            if let Some(tops) = tops.borrow_mut().as_mut() {
+                tops.push((text.to_string(), y));
+            }
+        });
         // SAFETY: 呼叫端保證位於有效繪製階段。
         unsafe {
             draw_ui_text(

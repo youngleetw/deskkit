@@ -665,7 +665,10 @@ pub(super) fn handle_click(
 }
 
 /// 管理中心「通知」群組的一列：說明取自清單的 `notifications_usage`（安裝時已驗證；仍清理並限長）。
-fn notify_row(manifest: &deskkit_common::WidgetManifest, enabled: bool) -> ManagerNotifyRow {
+pub(super) fn notify_row(
+    manifest: &deskkit_common::WidgetManifest,
+    enabled: bool,
+) -> ManagerNotifyRow {
     ManagerNotifyRow {
         widget_id: manifest.widget.id.clone(),
         name: manifest.widget.name.clone(),

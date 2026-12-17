@@ -7401,7 +7401,95 @@ fn render_manager_previews(
             tab_idx
         );
     }
-    render_system_prefs_previews(gpu, registry, &base, &mut thumbs, out_dir)
+    render_system_prefs_previews(gpu, registry, &base, &mut thumbs, out_dir)?;
+    render_readme_previews(gpu, &base, out_dir)
+}
+
+/// README 的示意圖：「情境」群組（三個情境與「通知」群組）與「軟體更新」（有新版 v0.7.0）。
+/// 捲動位置依實際版面計算（[`ManagerPreviewSection`]），版面改變時群組標題仍在頂端附近。
+fn render_readme_previews(
+    gpu: &SharedGpuDevice,
+    base: &ManagerCenterInput,
+    out_dir: &Path,
+) -> Result<()> {
+    for (input, overlay, tab, name) in readme_preview_shots(base) {
+        let path = out_dir.join(format!("{name}.png"));
+        render_manager_preview_png_with(gpu, &input, &overlay, tab, 1.5, &path)?;
+        println!(
+            "[PREVIEW] 已輸出 {} (分頁 {tab} @ 150% 倍率)",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// [`render_readme_previews`] 的輸入：沒有任何載入失敗的列；淺色與深色各一張。
+fn readme_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
+    let mut clean = base.clone();
+    for entry in &mut clean.widgets {
+        entry.status_note = None;
+        entry.load_failed = false;
+    }
+    // 「情境」：工作（作用中，6 個小工具）、居家、簡報模式；下方「通知」列出倒數日與專注番茄鐘
+    let mut rows: Vec<deskkit_render::ManagerNotifyRow> = clean
+        .widgets
+        .iter()
+        .filter(|e| e.is_primary_instance() && e.manifest.permissions.notifications)
+        .map(|e| notifications::notify_row(&e.manifest, true))
+        .collect();
+    rows.sort_by_key(|row| !row.widget_id.contains("countdown"));
+    let mut scenes_input = clean.clone();
+    scenes_input.notify = deskkit_render::ManagerNotifyView {
+        global_enabled: true,
+        system: deskkit_render::ManagerNotifySystem::Allowed,
+        rows,
+        reset_notice: false,
+    };
+    let scenes_overlay = ManagerPreviewOverlay {
+        scenes: Some(scenes::preview_view(scenes::preview_rows())),
+        scroll_to_section: Some(deskkit_render::ManagerPreviewSection::Scenes),
+        ..ManagerPreviewOverlay::default()
+    };
+    // 「軟體更新」：目前 v0.6.0，有新版 v0.7.0
+    let current = deskkit_common::semver::Version::new(0, 6, 0);
+    let next = deskkit_common::semver::Version::new(0, 7, 0);
+    let mut info = preview_release_info(&next);
+    info.notes_summary = "情境與版面匯出／匯入、小工具通知；閒置與全部隱藏時更省電".to_string();
+    let mut update_input = clean;
+    update_input.update = updater::update_view(
+        &updater::UpdateState::Available(info),
+        &updater::ViewContext {
+            current: Some(&current),
+            can_install: true,
+            now: 1_800_000_000,
+            ..updater::ViewContext::default()
+        },
+    );
+    let update_overlay = ManagerPreviewOverlay {
+        about_version: Some(current.to_string()),
+        scroll_to_section: Some(deskkit_render::ManagerPreviewSection::Updates),
+        ..ManagerPreviewOverlay::default()
+    };
+    let mut shots = Vec::new();
+    for (theme, tag) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
+        let mut scenes_shot = scenes_input.clone();
+        scenes_shot.theme = theme;
+        shots.push((
+            scenes_shot,
+            scenes_overlay.clone(),
+            MANAGER_TAB_APPEARANCE,
+            format!("manager_readme_scenes_{tag}"),
+        ));
+        let mut update_shot = update_input.clone();
+        update_shot.theme = theme;
+        shots.push((
+            update_shot,
+            update_overlay.clone(),
+            MANAGER_TAB_PACKAGES,
+            format!("manager_readme_update_{tag}"),
+        ));
+    }
+    shots
 }
 
 /// 一張系統偏好預覽：檔名、Windows 強調色與淺一階（`AccentLight1`）、使用者是否選「跟隨系統」、
