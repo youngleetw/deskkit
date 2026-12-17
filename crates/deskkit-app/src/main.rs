@@ -22,6 +22,7 @@ mod host_lifecycle;
 mod launcher_host;
 mod launcher_preview;
 mod logging;
+mod notifications;
 mod package_file;
 mod policy;
 mod removal;
@@ -2624,6 +2625,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     };
 
     let wasm_host = new_wasm_host(opts, Some(default_widget_data_root()))?;
+    // 小工具通知（`FP-34`）：宿主保存的排程與送出；只有桌面上的宿主會送出通知
+    let mut notifier = notifications::Notifier::start(&wasm_host, &layout_path, current_unix_ms());
     let is_first_run = !persisted.onboarding_completed;
     if is_first_run && persisted.enabled_widgets.is_empty() {
         // 首次啟動只擺上起始組合；其餘套件由使用者在管理中心自行啟用
@@ -2899,6 +2902,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 .wait_ms(Instant::now())
                 .filter(|_| !(hidden_all || session_locked || power_suspended))
                 .map_or(wait_ms, |due| wait_ms.min(due));
+            // 通知排程準時送出；沒有排程時不多醒一次
+            let wait_ms = notifier
+                .wait_ms(now_ms)
+                .map_or(wait_ms, |due| wait_ms.min(due));
             wait_for_ui_event(wait_ms);
         }
 
@@ -3012,6 +3019,22 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         if let Some(widget_id) = launcher_configure {
             manager_focus = Some(widget_id);
             open_manager_on_start = true;
+        }
+
+        // 小工具通知（`FP-34`）：送出到期的排程；使用者點了通知時顯示那個小工具（或在管理中心開啟它）
+        notifier.tick(notifications::NotifyTick {
+            now_ms: current_unix_ms(),
+            registry: &registry,
+            persisted: &persisted,
+            tray: tray.as_mut(),
+        });
+        for (key, action) in notifier.take_clicks() {
+            if let Some(focus) =
+                notifications::handle_click(&mut widgets, &persisted, hidden_all, &key, action)
+            {
+                manager_focus = Some(focus);
+                open_manager_on_start = true;
+            }
         }
 
         // 小工具卡片上的右鍵選單（調整大小、設定、從桌面移除、開啟管理中心）；開啟選單時可復原的
@@ -3209,6 +3232,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         );
                         center_input.initial_widget_id = manager_focus.take();
                         center_input.update = updates.view();
+                        center_input.notify = notifier.manager_view(&registry);
+                        notifier.refresh_system_setting();
                         // 小工具庫縮圖：管理中心開啟期間與桌面共用引擎的暫時性沙盒與磁碟快取（關閉時整組釋放）
                         let mut thumb_host: Option<thumbnails::ThumbnailHost> = None;
                         let private_at_open = sample_process_health().private_bytes;
@@ -3260,6 +3285,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             },
                                         );
                                     }
+                                    // 管理中心開著時通知照常送出（點擊留到管理中心關閉後處理）
+                                    notifier.tick(notifications::NotifyTick {
+                                        now_ms: current_unix_ms(),
+                                        registry: &registry,
+                                        persisted: &persisted,
+                                        tray: tray.as_mut(),
+                                    });
                                     if hidden_all || session_locked || power_suspended {
                                         return false;
                                     }
@@ -3584,6 +3616,16 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 ManagerHostEvent::OpenStartupSettings => {
                                     if !open_windows_startup_settings() {
                                         tracing::warn!("無法開啟 Windows 啟動設定");
+                                    }
+                                    false
+                                }
+                                ManagerHostEvent::SetNotifications { widget_id, enabled } => {
+                                    notifier.set_enabled(widget_id, enabled);
+                                    false
+                                }
+                                ManagerHostEvent::OpenNotificationSettings => {
+                                    if !deskkit_desktop::open_windows_notification_settings() {
+                                        tracing::warn!("無法開啟 Windows 通知設定");
                                     }
                                     false
                                 }
@@ -4627,6 +4669,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         manager_focus = Some(deskkit_render::MANAGER_FOCUS_APPEARANCE.to_string());
                         open_manager_on_start = true;
                     }
+                    TrayCommand::NotificationClicked(token) => notifier.tray_clicked(token),
                     TrayCommand::SessionEndCanceled => {
                         tracing::info!("登出或關機已取消：繼續執行");
                         crash_recovery::mark_session_resumed();
@@ -5828,6 +5871,7 @@ fn build_manager_input(
         // 重新開啟管理中心時的「已解散堆疊 · 復原」由第一次 `QueryStacks` 帶入
         stack_undo: None,
         update: deskkit_render::ManagerUpdateView::default(),
+        notify: deskkit_render::ManagerNotifyView::default(),
     }
 }
 
@@ -6761,6 +6805,20 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
             );
         }
 
+        // 番茄鐘專注結束後的卡片（`FP-34`）
+        if pkg.id() == "com.deskkit.pomodoro" {
+            notifications::render_pomodoro_finished_preview(
+                &gpu,
+                &mut offscreen,
+                &wasm_host,
+                pkg,
+                &configs_dir,
+                preview_wallpaper.as_ref(),
+                out_dir,
+                now_ms,
+            )?;
+        }
+
         // 每個「顯示風格」選項 × 全部支援尺寸（基準主題、帶自模糊桌布），供逐一檢視各種樣式組合
         for field in pkg.manifest.config.iter().filter(|f| {
             f.field_type == ConfigFieldType::Choice
@@ -6951,6 +7009,7 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
         stacks: preview_stack_views(registry),
         stack_undo: None,
         update: deskkit_render::ManagerUpdateView::default(),
+        notify: deskkit_render::ManagerNotifyView::default(),
     }
 }
 
@@ -7740,6 +7799,8 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
     }
     let mut states = state_preview_shots(base, registry);
     states.extend(update_preview_shots(base));
+    // 「通知」群組的四種狀態（`FP-34`）
+    states.extend(notifications::preview_states(base));
     let none = ManagerPreviewOverlay::default();
     let searching = |query: &str| ManagerPreviewOverlay {
         gallery_query: query.to_string(),
@@ -8095,7 +8156,10 @@ fn high_contrast_preview_shots(
                 format!("manager_high_contrast_{tag}{suffix}"),
             ));
         }
-        for (input, overlay, tab, name) in state_preview_shots(base, registry) {
+        let states = state_preview_shots(base, registry)
+            .into_iter()
+            .chain(notifications::preview_states(base));
+        for (input, overlay, tab, name) in states {
             let state = name.trim_start_matches("manager_");
             shots.push((
                 with_hc(&input),

@@ -6,12 +6,15 @@
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
 pub mod config_memory;
+#[cfg(not(feature = "wasm-component"))]
+pub mod notify_stub;
 pub mod time;
 #[cfg(feature = "wasm-component")]
 #[doc(hidden)]
 pub mod wit_guest;
 
 pub use config_memory::ConfigMemory;
+pub use deskkit_common::notify_policy::{ClickAction, Notification, NotifyError, Urgency};
 pub use deskkit_common::{
     AlignMode, AudioSnapshot, BatterySnapshot, CARD_CORNER_RADIUS_DIP, ColorRgba, CpuSnapshot,
     DiskSnapshot, DiskVolumeSnapshot, FlatNodeKind, FlatUiNode, GRID_CELL_DIP, GRID_GAP_DIP,
@@ -63,6 +66,79 @@ pub fn host_request_wakeup(at_ms: u64) -> Result<(), String> {
     {
         let _ = at_ms;
         Ok(())
+    }
+}
+
+/// 立即送出一則通知（需於 `manifest.toml` 宣告 `[permissions] notifications = true`，WIT 0.2.1）。
+///
+/// 宿主一律以「DeskKit · 小工具名稱」署名，並套用頻率上限（每個小工具連發 3 則、每 10 分鐘回補 1 則、
+/// 每天 20 則）。使用者關閉通知時仍回傳 `Ok`。計時類小工具請改用 [`host_schedule_notification`]：
+/// 排程由宿主保存，小工具被收進堆疊或卸載時照樣準時提醒。
+///
+/// # Errors
+/// 未宣告權限、內容無效或超出頻率上限時回傳 [`NotifyError`]。
+pub fn host_notify(n: &Notification) -> Result<(), NotifyError> {
+    #[cfg(feature = "wasm-component")]
+    {
+        wit_guest::notifications::notify(&wit_guest::to_wit_notification(n))
+            .map_err(wit_guest::from_wit_notify_error)
+    }
+    #[cfg(not(feature = "wasm-component"))]
+    {
+        notify_stub::record_notify(n)
+    }
+}
+
+/// 預約在 `at_ms`（UNIX ms）送出通知；同一個 `id` 覆寫前一個排程。
+///
+/// 時間已過時，還在逾時（`expires_after_secs`）之內就立即送出，超過逾時則直接丟掉。
+/// 內容與現有排程完全相同時不做任何事；變更排程有額度（連續 20 次、每 15 秒回補 1 次）。
+/// `id` 為 1 到 64 個 ASCII 可見字元；每個實例最多 8 個排程。
+///
+/// # Errors
+/// 未宣告權限、內容或 id 無效、排程已滿、變更排程的額度用完時回傳 [`NotifyError`]。
+pub fn host_schedule_notification(
+    id: &str,
+    at_ms: u64,
+    n: &Notification,
+) -> Result<(), NotifyError> {
+    #[cfg(feature = "wasm-component")]
+    {
+        wit_guest::notifications::schedule_notification(
+            id,
+            at_ms,
+            &wit_guest::to_wit_notification(n),
+        )
+        .map_err(wit_guest::from_wit_notify_error)
+    }
+    #[cfg(not(feature = "wasm-component"))]
+    {
+        notify_stub::record_schedule(id, at_ms, n)
+    }
+}
+
+/// 取消一個排程；回傳是否真的有取消。
+#[must_use]
+pub fn host_cancel_notification(id: &str) -> bool {
+    #[cfg(feature = "wasm-component")]
+    {
+        wit_guest::notifications::cancel_notification(id)
+    }
+    #[cfg(not(feature = "wasm-component"))]
+    {
+        notify_stub::record_cancel(id)
+    }
+}
+
+/// 取消這個實例的所有排程。
+pub fn host_cancel_all_notifications() {
+    #[cfg(feature = "wasm-component")]
+    {
+        wit_guest::notifications::cancel_all_notifications();
+    }
+    #[cfg(not(feature = "wasm-component"))]
+    {
+        notify_stub::record_cancel_all();
     }
 }
 

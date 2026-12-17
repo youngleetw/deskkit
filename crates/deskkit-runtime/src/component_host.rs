@@ -24,6 +24,7 @@ use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiVie
 use crate::call_budget::{CallKind, MAX_RENDER_NODES, check_render_output, slow_call_fault};
 use crate::isolation::{WidgetStorageIsolation, is_blocked_ssrf_host};
 use crate::link_policy::{authorize_external_link, parse_https_url};
+use crate::notify_sink::{NotifyOrigin, NotifySink, check_notification, check_scheduled};
 use crate::widget_log::{WidgetLogLevel, WidgetLogLimiter, emit_widget_log};
 use crate::{CircuitState, ExecutionMetrics, RuntimeError, SandboxLimits, WidgetCircuitBreaker};
 
@@ -55,7 +56,9 @@ mod wit_host {
     });
 }
 
-use wit_host::deskkit::widget::{host_api, telemetry as wit_telemetry, types as wit_types};
+use wit_host::deskkit::widget::{
+    host_api, notifications as wit_notify, telemetry as wit_telemetry, types as wit_types,
+};
 
 /// 宿主目前的本機時區偏移（相對 UTC 的分鐘數，已含日光節約）；由組裝層定期更新。
 static HOST_UTC_OFFSET_MINUTES: AtomicI32 = AtomicI32::new(0);
@@ -145,9 +148,20 @@ struct ComponentStoreState {
     /// 這次點擊已放行的剪貼簿寫入數
     gesture_clipboard: u8,
     log_limiter: WidgetLogLimiter,
+    /// 實例鍵（第一個實例即套件 ID）
+    instance_key: String,
+    /// 宿主的通知處理（縮圖等離屏實例沒有，通知在權限與內容檢查後靜默丟棄）
+    notify_sink: Option<Arc<dyn NotifySink>>,
 }
 
 impl ComponentStoreState {
+    fn notify_origin(&self) -> NotifyOrigin<'_> {
+        NotifyOrigin {
+            widget_id: &self.manifest.widget.id,
+            instance_key: &self.instance_key,
+        }
+    }
+
     /// 開始處理一次使用者點擊：重設這次點擊的動作預算。
     fn begin_user_action(&mut self) {
         self.in_user_action = true;
@@ -230,6 +244,102 @@ impl WasiView for ComponentStoreState {
 }
 
 impl wit_types::Host for ComponentStoreState {}
+
+impl wit_notify::Host for ComponentStoreState {
+    fn notify(&mut self, n: wit_notify::Notification) -> Result<(), wit_notify::NotifyError> {
+        let n = check_notification(&self.manifest, from_wit_notification(n))
+            .map_err(|e| self.reject_notification("notify", e))?;
+        match &self.notify_sink {
+            Some(sink) => sink
+                .notify(self.notify_origin(), n)
+                .map_err(to_wit_notify_error),
+            None => Ok(()),
+        }
+    }
+
+    fn schedule_notification(
+        &mut self,
+        id: String,
+        at_ms: u64,
+        n: wit_notify::Notification,
+    ) -> Result<(), wit_notify::NotifyError> {
+        let n = check_scheduled(&self.manifest, &id, from_wit_notification(n))
+            .map_err(|e| self.reject_notification("schedule-notification", e))?;
+        match &self.notify_sink {
+            Some(sink) => sink
+                .schedule(self.notify_origin(), &id, at_ms, n)
+                .map_err(to_wit_notify_error),
+            None => Ok(()),
+        }
+    }
+
+    fn cancel_notification(&mut self, id: String) -> bool {
+        self.manifest.permissions.notifications
+            && self
+                .notify_sink
+                .as_ref()
+                .is_some_and(|sink| sink.cancel(self.notify_origin(), &id))
+    }
+
+    fn cancel_all_notifications(&mut self) {
+        if !self.manifest.permissions.notifications {
+            return;
+        }
+        if let Some(sink) = &self.notify_sink {
+            sink.cancel_all(self.notify_origin());
+        }
+    }
+}
+
+impl ComponentStoreState {
+    /// 記錄沙盒端拒絕的通知並轉成 WIT 錯誤。
+    fn reject_notification(
+        &self,
+        call: &'static str,
+        err: deskkit_common::notify_policy::NotifyError,
+    ) -> wit_notify::NotifyError {
+        tracing::warn!(
+            widget_id = %self.manifest.widget.id,
+            call,
+            reason = %err,
+            "已拒絕小工具的通知請求"
+        );
+        to_wit_notify_error(err)
+    }
+}
+
+fn from_wit_notification(
+    n: wit_notify::Notification,
+) -> deskkit_common::notify_policy::Notification {
+    use deskkit_common::notify_policy::{ClickAction, Notification, Urgency};
+    Notification {
+        title: n.title,
+        body: n.body,
+        urgency: match n.urgency {
+            wit_notify::Urgency::Passive => Urgency::Passive,
+            wit_notify::Urgency::Normal => Urgency::Normal,
+            wit_notify::Urgency::TimeSensitive => Urgency::TimeSensitive,
+        },
+        on_click: match n.on_click {
+            wit_notify::ClickAction::None => ClickAction::None,
+            wit_notify::ClickAction::RevealWidget => ClickAction::RevealWidget,
+            wit_notify::ClickAction::OpenSettings => ClickAction::OpenSettings,
+        },
+        expires_after_secs: n.expires_after_secs,
+    }
+}
+
+const fn to_wit_notify_error(
+    err: deskkit_common::notify_policy::NotifyError,
+) -> wit_notify::NotifyError {
+    use deskkit_common::notify_policy::NotifyError;
+    match err {
+        NotifyError::PermissionDenied => wit_notify::NotifyError::PermissionDenied,
+        NotifyError::Invalid => wit_notify::NotifyError::Invalid,
+        NotifyError::RateLimited => wit_notify::NotifyError::RateLimited,
+        NotifyError::QuotaExceeded => wit_notify::NotifyError::QuotaExceeded,
+    }
+}
 impl wit_telemetry::Host for ComponentStoreState {}
 
 impl host_api::Host for ComponentStoreState {
@@ -433,6 +543,8 @@ pub struct WasmComponentHost {
     trusted: Mutex<TrustedArtifacts>,
     epoch_gate: Arc<EpochGate>,
     epoch_thread: Option<JoinHandle<()>>,
+    /// 交給之後實例化的小工具的通知處理（[`Self::set_notify_sink`]）
+    notify_sink: Mutex<Option<Arc<dyn NotifySink>>>,
 }
 
 /// 與 [`WasmComponentHost`] 共用引擎組態的 AOT 預編譯器；`Send + Sync`，可移到背景執行緒使用。
@@ -516,6 +628,14 @@ impl WasmComponentHost {
     pub fn trust_artifact(&self, widget_id: &str, cwasm_sha256: &str, manifest_sha256: &str) {
         if let Ok(mut guard) = self.trusted.lock() {
             guard.insert(widget_id, cwasm_sha256, manifest_sha256);
+        }
+    }
+
+    /// 掛上宿主的通知處理：之後實例化（含陷阱後重建）的小工具，其 `notifications` 呼叫在權限與內容
+    /// 檢查後交給它。未掛上時（縮圖等離屏實例）通知在檢查後靜默丟棄。
+    pub fn set_notify_sink(&self, sink: Arc<dyn NotifySink>) {
+        if let Ok(mut guard) = self.notify_sink.lock() {
+            *guard = Some(sink);
         }
     }
 
@@ -660,6 +780,7 @@ impl WasmComponentHost {
             trusted: Mutex::new(TrustedArtifacts::new()),
             epoch_gate,
             epoch_thread,
+            notify_sink: Mutex::new(None),
         })
     }
 
@@ -981,6 +1102,7 @@ impl WasmComponentHost {
             },
             manifest: manifest.clone(),
             storage_key: storage_key.to_string(),
+            notify_sink: self.notify_sink.lock().ok().and_then(|guard| guard.clone()),
         };
         let mut store = factory.new_store()?;
         let bindings = {
@@ -1032,6 +1154,8 @@ struct StoreFactory {
     manifest: WidgetManifest,
     /// 隔離 KV／檔案資料的實例鍵（第一個實例即套件 ID）
     storage_key: String,
+    /// 宿主的通知處理
+    notify_sink: Option<Arc<dyn NotifySink>>,
 }
 
 impl StoreFactory {
@@ -1074,6 +1198,8 @@ impl StoreFactory {
             gesture_links: 0,
             gesture_clipboard: 0,
             log_limiter: WidgetLogLimiter::default(),
+            instance_key: self.storage_key.clone(),
+            notify_sink: self.notify_sink.clone(),
         };
 
         let mut store = Store::new(&self.engine, state);
@@ -2013,6 +2139,8 @@ preferred_interval_ms = 1000
             gesture_links: 0,
             gesture_clipboard: 0,
             log_limiter: WidgetLogLimiter::default(),
+            instance_key: String::new(),
+            notify_sink: None,
         }
     }
 
@@ -2237,5 +2365,180 @@ preferred_interval_ms = 1000
                 .is_ok_and(|cache| cache.is_empty())
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 記錄收到的通知呼叫（同步回答：排程上限 2 個）。
+    #[derive(Default)]
+    struct RecordingSink {
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl NotifySink for RecordingSink {
+        fn notify(
+            &self,
+            origin: NotifyOrigin<'_>,
+            n: deskkit_common::notify_policy::Notification,
+        ) -> Result<(), deskkit_common::notify_policy::NotifyError> {
+            if let Ok(mut c) = self.calls.lock() {
+                c.push(format!(
+                    "notify {} {}|{}",
+                    origin.instance_key, n.title, n.body
+                ));
+            }
+            Ok(())
+        }
+
+        fn schedule(
+            &self,
+            origin: NotifyOrigin<'_>,
+            id: &str,
+            at_ms: u64,
+            _n: deskkit_common::notify_policy::Notification,
+        ) -> Result<(), deskkit_common::notify_policy::NotifyError> {
+            let mut c = self
+                .calls
+                .lock()
+                .map_err(|_| deskkit_common::notify_policy::NotifyError::Invalid)?;
+            if c.iter().filter(|x| x.starts_with("schedule")).count() >= 2 {
+                return Err(deskkit_common::notify_policy::NotifyError::QuotaExceeded);
+            }
+            c.push(format!("schedule {} {id} {at_ms}", origin.instance_key));
+            Ok(())
+        }
+
+        fn cancel(&self, _origin: NotifyOrigin<'_>, id: &str) -> bool {
+            id == "known"
+        }
+
+        fn cancel_all(&self, origin: NotifyOrigin<'_>) {
+            if let Ok(mut c) = self.calls.lock() {
+                c.push(format!("cancel-all {}", origin.instance_key));
+            }
+        }
+    }
+
+    fn wit_note(title: &str, body: &str) -> wit_notify::Notification {
+        wit_notify::Notification {
+            title: title.to_string(),
+            body: body.to_string(),
+            urgency: wit_notify::Urgency::TimeSensitive,
+            on_click: wit_notify::ClickAction::RevealWidget,
+            expires_after_secs: Some(600),
+        }
+    }
+
+    fn notifying_state(permissions: &str) -> (ComponentStoreState, Arc<RecordingSink>) {
+        let sink = Arc::new(RecordingSink::default());
+        let mut state = store_state(manifest(permissions));
+        state.instance_key = "com.example.untrusted#2".to_string();
+        state.notify_sink = Some(sink.clone());
+        (state, sink)
+    }
+
+    #[test]
+    fn notifications_require_the_permission() {
+        let (mut state, sink) = notifying_state("");
+        assert_eq!(
+            wit_notify::Host::notify(&mut state, wit_note("t", "b")),
+            Err(wit_notify::NotifyError::PermissionDenied)
+        );
+        assert_eq!(
+            wit_notify::Host::schedule_notification(&mut state, "x".into(), 1, wit_note("t", "b")),
+            Err(wit_notify::NotifyError::PermissionDenied)
+        );
+        assert!(!wit_notify::Host::cancel_notification(
+            &mut state,
+            "known".into()
+        ));
+        wit_notify::Host::cancel_all_notifications(&mut state);
+        assert!(sink.calls.lock().is_ok_and(|c| c.is_empty()));
+    }
+
+    #[test]
+    fn notification_text_is_sanitized_before_it_reaches_the_host() {
+        let (mut state, sink) = notifying_state("notifications = true");
+        let long_title = "標".repeat(100);
+        let long_body = "x".repeat(1000);
+        assert!(wit_notify::Host::notify(&mut state, wit_note(&long_title, &long_body)).is_ok());
+        assert!(
+            wit_notify::Host::notify(
+                &mut state,
+                wit_note("專注\u{7}結束\u{202E}", "做得好\r\n休息")
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            wit_notify::Host::notify(&mut state, wit_note("\u{1}\u{2}", "only controls")),
+            Err(wit_notify::NotifyError::Invalid)
+        );
+        let calls = sink.calls.lock().map(|c| c.clone()).unwrap_or_default();
+        assert_eq!(calls.len(), 2);
+        let (title, body) = calls[0]
+            .trim_start_matches("notify com.example.untrusted#2 ")
+            .split_once('|')
+            .unwrap_or_default();
+        assert_eq!(title.chars().count(), 64);
+        assert_eq!(body.chars().count(), 200);
+        assert_eq!(
+            calls[1],
+            "notify com.example.untrusted#2 專注結束|做得好 休息"
+        );
+    }
+
+    #[test]
+    fn schedules_check_ids_and_pass_host_answers_back_to_the_widget() {
+        let (mut state, sink) = notifying_state("notifications = true");
+        for bad in ["", "has space", &"a".repeat(65)] {
+            assert_eq!(
+                wit_notify::Host::schedule_notification(
+                    &mut state,
+                    bad.into(),
+                    1,
+                    wit_note("t", "")
+                ),
+                Err(wit_notify::NotifyError::Invalid),
+                "{bad:?}"
+            );
+        }
+        for id in ["a", "b"] {
+            assert!(
+                wit_notify::Host::schedule_notification(
+                    &mut state,
+                    id.into(),
+                    5,
+                    wit_note("t", "")
+                )
+                .is_ok()
+            );
+        }
+        assert_eq!(
+            wit_notify::Host::schedule_notification(&mut state, "c".into(), 5, wit_note("t", "")),
+            Err(wit_notify::NotifyError::QuotaExceeded)
+        );
+        assert!(wit_notify::Host::cancel_notification(
+            &mut state,
+            "known".into()
+        ));
+        assert!(!wit_notify::Host::cancel_notification(
+            &mut state,
+            "other".into()
+        ));
+        wit_notify::Host::cancel_all_notifications(&mut state);
+        let calls = sink.calls.lock().map(|c| c.clone()).unwrap_or_default();
+        assert_eq!(
+            calls,
+            vec![
+                "schedule com.example.untrusted#2 a 5",
+                "schedule com.example.untrusted#2 b 5",
+                "cancel-all com.example.untrusted#2",
+            ]
+        );
+        // 沒有宿主處理（縮圖等離屏實例）：檢查通過就回 ok，不送出
+        let mut offscreen = store_state(manifest("notifications = true"));
+        assert!(wit_notify::Host::notify(&mut offscreen, wit_note("t", "b")).is_ok());
+        assert!(!wit_notify::Host::cancel_notification(
+            &mut offscreen,
+            "known".into()
+        ));
     }
 }

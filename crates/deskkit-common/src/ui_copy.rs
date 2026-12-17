@@ -231,6 +231,40 @@ pub const LAYOUT_IMPORT_SHEET_REMOVES: &str = "取代後，目前桌面上的 {c
 pub const LAYOUT_UNPLACED: &str = "有 {count} 個小工具在這台電腦的螢幕上放不下。";
 /// 匯出或匯入進行中。
 pub const LAYOUT_BUSY: &str = "正在處理版面檔案，請稍候…";
+/// 小工具通知（`FP-34`）：安裝同意面板的權限標題。
+pub const PERM_NOTIFICATIONS_TITLE: &str = "傳送通知";
+/// 小工具通知：安裝同意面板的權限說明。
+pub const PERM_NOTIFICATIONS_DETAIL: &str = "在計時結束或日期到來時提醒你";
+/// 通知的署名（`{name}` 為小工具名稱）：宿主一律加上，小工具無法冒充其他程式。
+pub const NOTIFY_ATTRIBUTION: &str = "DeskKit · {name}";
+/// 通知中心與 Windows 通知設定中顯示的程式名稱。
+pub const NOTIFY_APP_DISPLAY_NAME: &str = "DeskKit";
+/// 管理中心「通知」群組的標題。
+pub const MANAGER_NOTIFY_TITLE: &str = "通知";
+/// 管理中心：全域通知開關。
+pub const MANAGER_NOTIFY_GLOBAL: &str = "允許小工具傳送通知";
+/// 管理中心：全域通知開關的說明。
+pub const MANAGER_NOTIFY_GLOBAL_CAPTION: &str = "關閉後，所有小工具都不會提醒你。";
+/// 管理中心：各小工具通知開關的說明（小工具清單沒有填 `notifications_usage` 時）。
+pub const MANAGER_NOTIFY_WIDGET_CAPTION: &str = "這個小工具可以傳送通知";
+/// 管理中心：沒有小工具宣告通知權限。
+pub const MANAGER_NOTIFY_EMPTY: &str = "目前沒有會傳送通知的小工具";
+/// 管理中心：Windows 關閉了 DeskKit 的通知。
+pub const MANAGER_NOTIFY_BLOCKED: &str = "Windows 已關閉 DeskKit 的通知";
+/// 管理中心：Windows 關閉通知時的說明。
+pub const MANAGER_NOTIFY_BLOCKED_CAPTION: &str =
+    "小工具的提醒不會出現，在 Windows 設定中重新開啟即可。";
+/// 管理中心：Windows 通知無法使用、改用系統匣通知。
+pub const MANAGER_NOTIFY_FALLBACK: &str = "改用系統匣通知提醒你";
+/// 管理中心：改用系統匣通知時的說明。
+pub const MANAGER_NOTIFY_FALLBACK_CAPTION: &str = "Windows 通知目前無法使用，提醒仍會照常出現。";
+/// 管理中心：通知設定檔讀不懂，全域開關先關閉（本次執行期間、使用者重新切換全域開關前顯示）。
+pub const MANAGER_NOTIFY_RESET: &str = "通知已暫時關閉";
+/// 管理中心：通知設定檔讀不懂時的說明。
+pub const MANAGER_NOTIFY_RESET_CAPTION: &str =
+    "通知設定無法讀取，已先關閉並備份原檔；需要時請重新開啟。";
+/// 管理中心：開啟 Windows 通知設定的按鈕。
+pub const MANAGER_NOTIFY_OPEN_SETTINGS: &str = "開啟 Windows 通知設定";
 
 /// 代入文案範本的名稱最多幾個字（超過以「…」結尾，範本的「」等標點保持完整）。
 pub const NAME_IN_TEMPLATE_MAX_CHARS: usize = 12;

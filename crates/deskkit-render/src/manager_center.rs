@@ -101,6 +101,7 @@ mod gallery_paint;
 mod gallery_runtime;
 mod inline_field;
 mod keyboard;
+mod notify_ui;
 mod scene_ui;
 mod search_field;
 mod stack_ui;
@@ -497,6 +498,8 @@ pub struct ManagerCenterInput {
     pub stack_undo: Option<ManagerStackUndo>,
     /// 「關於 DeskKit」的軟體更新列（`FP-24`；之後以 [`ManagerHostEvent::QueryUpdate`] 更新）
     pub update: ManagerUpdateView,
+    /// 「外觀與螢幕」的「通知」群組（`FP-34`）
+    pub notify: ManagerNotifyView,
 }
 
 /// 小工具庫頂端的復原提示卡片內容（`FP-18`）。
@@ -674,6 +677,15 @@ pub enum ManagerHostEvent<'a> {
     },
     /// 開啟 Windows 的「啟動」設定頁（`ms-settings:startupapps`）
     OpenStartupSettings,
+    /// 「通知」群組切換開關（`widget_id` 為 `None` 時是全域開關；`FP-34`）：宿主立即套用並寫入
+    SetNotifications {
+        /// 小工具（套件）ID；`None` = 「允許小工具傳送通知」
+        widget_id: Option<&'a str>,
+        /// 新狀態
+        enabled: bool,
+    },
+    /// 開啟 Windows 的通知設定頁（`ms-settings:notifications`）
+    OpenNotificationSettings,
     /// 重試載入失敗的小工具
     RetryWidget(&'a str),
     /// 復原剛剛的移除
@@ -778,6 +790,7 @@ pub struct ManagerHostCallbacks<'a> {
     pub on_event: &'a mut dyn FnMut(ManagerHostEvent<'_>) -> bool,
 }
 
+pub use notify_ui::{ManagerNotifyRow, ManagerNotifySystem, ManagerNotifyView};
 pub use scene_ui::{
     ManagerImportChoice, ManagerImportPrompt, ManagerSceneCommand, ManagerSceneMessage,
     ManagerSceneRow, ManagerScenesView,
@@ -929,6 +942,12 @@ enum HitId {
     SceneSheet(ManagerImportChoice),
     /// 刪除情境或匯入後的「復原」
     SceneUndo,
+    /// 「通知」群組：允許小工具傳送通知（`FP-34`）
+    NotifyGlobal,
+    /// 「通知」群組：單一小工具的開關（`ui.notify.rows` 的索引）
+    NotifyWidget(usize),
+    /// 「通知」群組：開啟 Windows 通知設定
+    OpenNotifySettings,
 }
 
 /// 剛解除安裝、仍可復原的小工具。
@@ -1321,6 +1340,8 @@ struct ManagerUiState {
     stack_banner_seen: stack_ui::BannerSeen,
     /// 看過的「堆疊」清單版本（`QueryStacks`）
     stacks_revision: u64,
+    /// 「通知」群組（`FP-34`；切換後先就地更新）
+    notify: ManagerNotifyView,
     /// 上一次按「+」再放一個的時間（連按兩下只算一次）
     last_instance_add: Option<Instant>,
     removed_bundled_count: usize,
@@ -1626,6 +1647,7 @@ impl ManagerUiState {
             restore_bundled: false,
             add_instances: Vec::new(),
             stacks: input.stacks.clone(),
+            notify: input.notify.clone(),
             stack_edits: Vec::new(),
             stack_banner: input.stack_undo.as_ref().map(|u| {
                 stack_ui::StackUndoBanner::for_undo(
@@ -1883,6 +1905,7 @@ impl ManagerUiState {
             .set(if self.autostart.enabled { 1.0 } else { 0.0 });
         self.toggle_auto_update_anim
             .set(if self.update.auto_check { 1.0 } else { 0.0 });
+        notify_ui::sync_springs(self);
 
         for (i, entry) in self.widgets.iter().enumerate() {
             let en_val = if entry.enabled { 1.0 } else { 0.0 };
@@ -3942,6 +3965,18 @@ impl WindowRuntime<'_, '_> {
                 }
                 self.pending_modal = Some(PendingModal::ExportDiagnostics);
                 return;
+            }
+            HitId::NotifyGlobal | HitId::NotifyWidget(_) => {
+                if let Some((widget_id, enabled)) = notify_ui::apply_local(&mut self.ui, &hit) {
+                    let _ = (self.on_event)(ManagerHostEvent::SetNotifications {
+                        widget_id: widget_id.as_deref(),
+                        enabled,
+                    });
+                    self.ui.animating = true;
+                }
+            }
+            HitId::OpenNotifySettings => {
+                let _ = (self.on_event)(ManagerHostEvent::OpenNotificationSettings);
             }
             HitId::ToggleAutostart if self.ui.autostart.blocked_by_windows => {
                 // Windows 的啟動設定擋住了 DeskKit：DeskKit 不能（也不該）改寫那個設定，改帶使用者過去
@@ -9041,6 +9076,7 @@ unsafe fn paint_tab_appearance(
 
         y = stack_ui::paint_stacks_group(page, ui, y)?;
         y = scene_ui::paint_scenes_group(page, ui, y)?;
+        y = notify_ui::paint_notify_group(page, ui, y)?;
         paint_autostart_group(page, ui, y)
     }
 }
@@ -12481,6 +12517,7 @@ const fn permission_dot_color(category: deskkit_common::PermissionCategory) -> C
         C::Clipboard => ColorRgba::new(0.69, 0.42, 0.94, 1.0),
         C::ExternalLink => ColorRgba::new(0.37, 0.36, 0.90, 1.0),
         C::HostAction => ColorRgba::new(1.0, 0.27, 0.23, 1.0),
+        C::Notification => ColorRgba::new(1.0, 0.80, 0.0, 1.0),
     }
 }
 
@@ -13904,6 +13941,7 @@ mod tests {
             stack_undo: None,
             recovery_notice: None,
             update: ManagerUpdateView::default(),
+            notify: ManagerNotifyView::default(),
         };
         let mut ui = ManagerUiState::from_input(&input, true, MANAGER_TAB_GALLERY);
         // 切頁滑入、開關、強調色分段同時在動
@@ -14374,6 +14412,7 @@ mod tests {
                 stacks: Vec::new(),
                 stack_undo: None,
                 update: crate::manager_center::ManagerUpdateView::default(),
+                notify: ManagerNotifyView::default(),
             },
             false,
             MANAGER_TAB_APPEARANCE,
@@ -14499,6 +14538,7 @@ default = "true"
             stacks: Vec::new(),
             stack_undo: None,
             update: crate::manager_center::ManagerUpdateView::default(),
+            notify: ManagerNotifyView::default(),
         };
         let out = std::env::temp_dir().join("deskkit_dynamic_manager_test.png");
         // 小工具庫、外觀（含「登入時自動啟動」開關）、套件與診斷（含匯出診斷包）、小工具設定頁
@@ -14602,6 +14642,7 @@ default = "true"
             stacks: Vec::new(),
             stack_undo: None,
             update: crate::manager_center::ManagerUpdateView::default(),
+            notify: ManagerNotifyView::default(),
         };
         assert_eq!(initial_tab_for(&input), MANAGER_FIRST_WIDGET_TAB + 1);
         let mut missing = input.clone();
@@ -14738,6 +14779,7 @@ default = "true"
                 stacks: Vec::new(),
                 stack_undo: None,
                 update: crate::manager_center::ManagerUpdateView::default(),
+                notify: ManagerNotifyView::default(),
             },
             false,
             MANAGER_TAB_APPEARANCE,

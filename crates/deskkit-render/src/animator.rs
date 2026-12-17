@@ -152,7 +152,16 @@ pub struct WidgetAnimator {
     content_alpha: f32,
     /// 內容轉場正在收起上一個成員的內容（繪製時用舊節點）
     content_outgoing: bool,
+    /// 使用者點了這張卡片的通知（`FP-34`）：輕輕浮起一次再落回
+    attention: SmoothScalar,
 }
+
+/// 通知提示浮起時的放大量（減少動態效果時只加深投影）。
+const ATTENTION_SCALE_DELTA: f32 = 0.03;
+/// 通知提示浮起時的投影深度（相當於拿起的比例）。
+const ATTENTION_LIFT: f32 = 0.6;
+/// 通知提示的彈簧角頻率（約 0.6 秒來回）。
+const ATTENTION_OMEGA: f32 = 16.0;
 
 /// 頁碼位置正規化的分母（堆疊最多 10 個成員）。
 const INDICATOR_POSITION_SPAN: f32 = 9.0;
@@ -207,7 +216,22 @@ impl WidgetAnimator {
             content_offset: 0.0,
             content_alpha: 1.0,
             content_outgoing: false,
+            attention: SmoothScalar::new(0.0),
         }
+    }
+
+    /// 播放一次「在這裡」的提示：卡片輕輕浮起再落回（使用者點了這個小工具的通知）。
+    pub fn start_attention_pulse(&mut self) {
+        self.attention.set_target(1.0);
+        self.wake();
+    }
+
+    /// 推進通知提示；浮到頂後自動落回。回傳是否仍在進行。
+    fn advance_attention(&mut self, dt: f32) -> bool {
+        if self.attention.target > 0.5 && self.attention.current > 0.9 {
+            self.attention.set_target(0.0);
+        }
+        self.attention.advance(dt, ATTENTION_OMEGA)
     }
 
     /// 設定拖移中的卡片是否正對準這張卡片（放開就疊成 Smart Stack）；改變時回傳 `true`。
@@ -393,13 +417,17 @@ impl WidgetAnimator {
         entrance_scale
             * (1.0 + LIFT_SCALE_DELTA * self.lift.current)
             * (1.0 - STACK_TARGET_SINK * self.stack_target.current)
+            * (1.0 + ATTENTION_SCALE_DELTA * self.attention.current.clamp(0.0, 1.0))
     }
 
     /// 取得目前拿起進度 (`0.0..=1.0`)，供投影加深使用。
     #[must_use]
-    pub const fn lift(&self) -> f32 {
+    pub fn lift(&self) -> f32 {
         // 回彈期間彈簧會短暫越過端點；投影只取 0..=1
-        self.lift.current.clamp(0.0, 1.0)
+        self.lift
+            .current
+            .max(self.attention.current * ATTENTION_LIFT)
+            .clamp(0.0, 1.0)
     }
 
     /// 取得目前 macOS Sonoma 前景淡化係數 (`0.0` = 全彩鮮明，`1.0` = 單色低干擾)。
@@ -570,6 +598,7 @@ impl WidgetAnimator {
         still_animating |= self.indicator_position.advance(dt, STACK_FEEDBACK_OMEGA);
         still_animating |= self.advance_content_transition(now);
         still_animating |= self.lift.advance_bouncy(dt, LIFT_OMEGA, LIFT_DAMPING_RATIO);
+        still_animating |= self.advance_attention(dt);
 
         for springs in self.buttons.values_mut() {
             still_animating |= springs.hover.advance(dt, HOVER_OMEGA);
@@ -896,5 +925,22 @@ mod tests {
             let _ = anim.apply_to_nodes(&[], t);
         }
         assert!((anim.scale() - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn attention_pulse_rises_once_then_settles() {
+        let mut t = Instant::now();
+        let mut anim = WidgetAnimator::new_with_entrance(false);
+        anim.start_attention_pulse();
+        let mut peak_lift = 0.0f32;
+        let mut animating = true;
+        for _ in 0..120 {
+            t += Duration::from_millis(16);
+            animating = anim.advance(&[], t);
+            peak_lift = peak_lift.max(anim.lift());
+        }
+        assert!(peak_lift > 0.5, "the card visibly lifts: {peak_lift}");
+        assert!(anim.lift() < 0.01, "and settles back");
+        assert!(!animating, "then stops asking for frames");
     }
 }

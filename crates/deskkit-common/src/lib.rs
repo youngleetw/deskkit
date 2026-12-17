@@ -70,6 +70,9 @@ pub mod launcher;
 /// 按鈕的「圖示磚」外觀編碼（`Button.icon` 以 `tile:` 開頭時宿主畫成 App 圖示磚）。
 pub mod tile_icon;
 
+/// 小工具通知（`FP-34`）：內容清理、頻率上限、宿主保存的排程與 `notifications.json` 格式。
+pub mod notify_policy;
+
 /// 小工具自訂字型與開源字型免安裝管理（`FP-29b`：魔數與 `name` 表驗證、去重匯入與官方導引；僅於原生宿主編譯）。
 #[cfg(not(target_arch = "wasm32"))]
 pub mod font;
@@ -1702,6 +1705,12 @@ pub struct ManifestPermissionsSection {
     /// （必須存在於 [`host_actions::KNOWN_HOST_ACTION_PERMISSIONS`]）
     #[serde(default)]
     pub host_actions: Vec<String>,
+    /// 是否可以傳送通知（WIT 0.2.1 `notifications` 介面；`FP-34`）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub notifications: bool,
+    /// 什麼時候會提醒（顯示在管理中心「通知」群組該小工具的開關下方；留空時用通用說明）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications_usage: Option<String>,
 }
 
 /// `manifest.toml` `[refresh]` 區段。
@@ -1762,6 +1771,25 @@ impl ManifestPermissionsSection {
                 return Err(ManifestError::Validation(format!(
                     "network_http whitelist entry must be bare domain name, got '{domain}'"
                 )));
+            }
+        }
+        if let Some(usage) = &self.notifications_usage {
+            if !self.notifications {
+                return Err(ManifestError::Validation(
+                    "notifications_usage requires notifications = true".to_string(),
+                ));
+            }
+            check_display_text(
+                "permissions.notifications_usage",
+                usage,
+                MAX_NOTIFICATIONS_USAGE_CHARS,
+            )?;
+            // 看不見的字元（零寬、標籤字元等）可讓說明在管理中心看起來與實際內容不同
+            if usage.chars().any(notify_policy::is_stripped) {
+                return Err(ManifestError::Validation(
+                    "permissions.notifications_usage must not contain invisible characters"
+                        .to_string(),
+                ));
             }
         }
         if !self.open_uri_domains.is_empty() && !self.open_uri {
@@ -1949,6 +1977,8 @@ pub const MAX_WIDGET_NAME_CHARS: usize = 64;
 pub const MAX_WIDGET_AUTHOR_CHARS: usize = 64;
 /// `widget.description` 的長度上限（字元）。
 pub const MAX_WIDGET_DESCRIPTION_CHARS: usize = 200;
+/// `permissions.notifications_usage` 的長度上限（字元）：管理中心「通知」群組一列的說明。
+pub const MAX_NOTIFICATIONS_USAGE_CHARS: usize = 40;
 
 /// 會改變文字顯示方向、可用來偽裝同意視窗或類別名稱內容的 Unicode 雙向控制字元。
 pub(crate) fn is_bidi_control(c: char) -> bool {
@@ -2515,5 +2545,67 @@ preferred_interval_ms = 1000
             &Version::new(1, 5, 0),
             &Version::new(1, 4, 0)
         ));
+    }
+
+    #[test]
+    fn wit_0_2_1_host_loads_0_2_0_widgets_but_not_the_reverse() {
+        // 通知介面（FP-34）把 WIT 升到 0.2.1：舊小工具照常載入，新小工具不能裝到舊宿主
+        assert_eq!(host_wit_version(), Version::new(0, 2, 1));
+        assert!(is_wit_version_compatible(
+            &Version::new(0, 2, 0),
+            &host_wit_version()
+        ));
+        assert!(!is_wit_version_compatible(
+            &Version::new(0, 2, 1),
+            &Version::new(0, 2, 0)
+        ));
+    }
+
+    #[test]
+    fn manifests_without_the_notifications_permission_still_parse() {
+        let m = versioned_manifest("0.1.0", Some("0.2.0"));
+        assert!(!m.permissions.notifications);
+        let raw = "[widget]\nid = \"com.example.n\"\nname = \"N\"\nversion = \"0.1.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[permissions]\nnotifications = true\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n";
+        let m = WidgetManifest::from_toml_str(raw).expect("valid manifest");
+        assert!(m.permissions.notifications);
+        assert_eq!(m.permissions.notifications_usage, None);
+        let raw = raw.replace(
+            "notifications = true\n",
+            "notifications = true\nnotifications_usage = \"專注結束時提醒你\"\n",
+        );
+        let m = WidgetManifest::from_toml_str(&raw).expect("valid manifest");
+        assert_eq!(
+            m.permissions.notifications_usage.as_deref(),
+            Some("專注結束時提醒你")
+        );
+        // 說明過長、含換行或看不見的字元，或沒有宣告通知權限：安裝時就拒絕
+        for bad in [
+            "notifications = true\nnotifications_usage = \"一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十多\"\n",
+            "notifications = true\nnotifications_usage = \"專注結束\\n時提醒你\"\n",
+            "notifications = true\nnotifications_usage = \"專注\\u200B結束時提醒你\"\n",
+            "notifications = true\nnotifications_usage = \"專注\\u202E結束時提醒你\"\n",
+            "notifications = false\nnotifications_usage = \"專注結束時提醒你\"\n",
+        ] {
+            let raw = raw_base(bad);
+            assert!(
+                matches!(
+                    WidgetManifest::from_toml_str(&raw),
+                    Err(ManifestError::Validation(_))
+                ),
+                "{bad}"
+            );
+        }
+        let forty = "一".repeat(MAX_NOTIFICATIONS_USAGE_CHARS);
+        let ok = raw_base(&format!(
+            "notifications = true\nnotifications_usage = \"{forty}\"\n"
+        ));
+        assert!(WidgetManifest::from_toml_str(&ok).is_ok());
+    }
+
+    /// 只有 `[permissions]` 內容不同的清單。
+    fn raw_base(permissions: &str) -> String {
+        format!(
+            "[widget]\nid = \"com.example.n\"\nname = \"N\"\nversion = \"0.1.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[permissions]\n{permissions}\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n"
+        )
     }
 }

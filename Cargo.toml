@@ -84,6 +84,7 @@ windows-numerics = "0.2"
 
 # Windows Native API (Direct2D / DirectWrite / DirectComposition / Win32 / Shell / PDH / IPHelper)
 windows = { version = "0.61", features = [
+    "Data_Xml_Dom",
     "Foundation",
     "Foundation_Numerics",
     "Graphics",
@@ -93,6 +94,7 @@ windows = { version = "0.61", features = [
     "UI",
     "UI_Composition",
     "UI_Composition_Desktop",
+    "UI_Notifications",
     "UI_ViewManagement",
     "Wdk_Graphics_Direct3D",
     "Wdk_System_SystemInformation",

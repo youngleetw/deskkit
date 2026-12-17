@@ -28,8 +28,40 @@ wit_bindgen::generate!({
 });
 
 pub use deskkit::widget::host_api;
+pub use deskkit::widget::notifications;
 pub use deskkit::widget::telemetry as wit_telemetry;
 pub use deskkit::widget::types as wit_types;
+
+/// 將 SDK 通知轉為 WIT `notifications.notification`。
+#[must_use]
+pub fn to_wit_notification(n: &crate::Notification) -> notifications::Notification {
+    notifications::Notification {
+        title: n.title.clone(),
+        body: n.body.clone(),
+        urgency: match n.urgency {
+            crate::Urgency::Passive => notifications::Urgency::Passive,
+            crate::Urgency::Normal => notifications::Urgency::Normal,
+            crate::Urgency::TimeSensitive => notifications::Urgency::TimeSensitive,
+        },
+        on_click: match n.on_click {
+            crate::ClickAction::None => notifications::ClickAction::None,
+            crate::ClickAction::RevealWidget => notifications::ClickAction::RevealWidget,
+            crate::ClickAction::OpenSettings => notifications::ClickAction::OpenSettings,
+        },
+        expires_after_secs: n.expires_after_secs,
+    }
+}
+
+/// 將 WIT `notify-error` 轉為 SDK [`crate::NotifyError`]。
+#[must_use]
+pub fn from_wit_notify_error(e: notifications::NotifyError) -> crate::NotifyError {
+    match e {
+        notifications::NotifyError::PermissionDenied => crate::NotifyError::PermissionDenied,
+        notifications::NotifyError::Invalid => crate::NotifyError::Invalid,
+        notifications::NotifyError::RateLimited => crate::NotifyError::RateLimited,
+        notifications::NotifyError::QuotaExceeded => crate::NotifyError::QuotaExceeded,
+    }
+}
 
 /// 將 WIT `frame-context` 轉為 SDK [`SdkFrameContext`]。
 #[must_use]

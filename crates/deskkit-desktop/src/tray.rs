@@ -140,6 +140,8 @@ pub enum TrayCommand {
     InstallRequest,
     /// 開啟管理中心的「軟體更新」（系統匣「檢查更新…」或點擊更新通知，`FP-24`）
     OpenUpdates,
+    /// 使用者點了以 [`SystemTrayHost::show_notification_for`] 送出、帶有點擊目標的通知（小工具通知的備援，`FP-34`）
+    NotificationClicked(u64),
     /// 使用者從系統匣選單按「結束」：唯一會在結束時安裝已下載更新（`FP-24`）的結束方式
     Quit,
     /// 不是使用者主動要求的結束（`deskkit-app --quit`——安裝與移除腳本用——或 `WM_ENDSESSION` 確定
@@ -237,6 +239,8 @@ struct TrayState {
     /// 系統匣圖示目前是否已註冊（`TaskbarCreated` 重新註冊時更新）
     icon_added: Cell<bool>,
     queue: RefCell<VecDeque<TrayCommand>>,
+    /// 最近一則通知的點擊目標（`None` = 點擊時開啟管理中心）
+    balloon_target: Cell<Option<u64>>,
 }
 
 /// 系統匣圖示註冊失敗後，兩次補註冊之間的最短間隔。
@@ -388,6 +392,7 @@ impl SystemTrayHost {
                 icon_added: Cell::new(false),
                 notification_opens_updates: Cell::new(false),
                 queue: RefCell::new(VecDeque::new()),
+                balloon_target: Cell::new(None),
             });
             let state_ptr = Box::into_raw(state);
 
@@ -594,20 +599,28 @@ impl SystemTrayHost {
     /// 顯示一則系統通知（Windows 11 以通知橫幅呈現；遵守「專注輔助」與首次登入安靜時段）。
     /// 使用者點擊通知會開啟管理中心。系統匣圖示尚未註冊時先暫存，註冊成功後再顯示。
     pub fn show_notification(&mut self, title: &str, body: &str) -> bool {
-        self.set_notification_target(false);
-        self.show_notification_inner(title, body)
+        self.show_notification_for(title, body, None)
     }
 
     /// 同 [`Self::show_notification`]，但點擊通知開啟管理中心的「軟體更新」（`FP-24`）。
     pub fn show_update_notification(&mut self, title: &str, body: &str) -> bool {
-        self.set_notification_target(true);
+        self.set_notification_target(true, None);
         self.show_notification_inner(title, body)
     }
 
-    fn set_notification_target(&self, updates: bool) {
+    /// 顯示一則系統通知；`target` 不為 `None` 時，使用者點擊通知會產生
+    /// [`TrayCommand::NotificationClicked`]（只記得最近一則的目標，小工具通知的備援，`FP-34`）。
+    pub fn show_notification_for(&mut self, title: &str, body: &str, target: Option<u64>) -> bool {
+        self.set_notification_target(false, target);
+        self.show_notification_inner(title, body)
+    }
+
+    /// 記下最近一則通知被點擊時要做什麼：開啟「軟體更新」，或交回小工具通知的點擊目標。
+    fn set_notification_target(&self, updates: bool, target: Option<u64>) {
         // SAFETY: `state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
         if let Some(state) = unsafe { self.state_ptr.as_ref() } {
             state.notification_opens_updates.set(updates);
+            state.balloon_target.set(target);
         }
     }
 
@@ -1143,6 +1156,15 @@ unsafe extern "system" fn tray_wnd_proc(
                     let _ = bring_own_manager_to_front();
                     state.queue.borrow_mut().push_back(TrayCommand::OpenUpdates);
                     return LRESULT(0);
+                }
+                if evt == NIN_BALLOONUSERCLICK {
+                    if let Some(target) = state.balloon_target.take() {
+                        state
+                            .queue
+                            .borrow_mut()
+                            .push_back(TrayCommand::NotificationClicked(target));
+                        return LRESULT(0);
+                    }
                 }
                 if evt == WM_LBUTTONUP || evt == WM_LBUTTONDBLCLK || evt == NIN_BALLOONUSERCLICK {
                     // 點擊圖示，或點擊 DeskKit 送出的通知（例如意外結束後的復原說明）

@@ -6,6 +6,7 @@ pub mod call_budget;
 pub mod component_host;
 pub mod isolation;
 pub mod link_policy;
+pub mod notify_sink;
 pub mod widget_log;
 
 #[cfg(test)]
@@ -36,6 +37,7 @@ pub use isolation::{
     is_blocked_ssrf_host, sanitize_widget_dir_name,
 };
 pub use link_policy::{ExternalLink, authorize_external_link, parse_https_url};
+pub use notify_sink::{NotifyOrigin, NotifySink};
 pub use widget_log::{WIDGET_LOG_PREFIX, WIDGET_LOG_TARGET};
 
 /// 宿主 epoch 執行緒遞增一次的間隔（牆鐘期限的刻度）。

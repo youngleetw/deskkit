@@ -339,6 +339,9 @@ fn hit_key(hit: &HitId) -> String {
                 format!("w{w}:font:{fam}")
             }
         }
+        HitId::NotifyGlobal => "notify:global".to_string(),
+        HitId::NotifyWidget(i) => format!("notify:{i}"),
+        HitId::OpenNotifySettings => "notify:windows-settings".to_string(),
         // 堆疊與情境群組
         _ => stack_or_scene_key(hit),
     }
@@ -462,6 +465,36 @@ fn describe_stack_control(ui: &ManagerUiState, hit: &HitId) -> Option<Descriptio
             Description::button(ui_copy::MANAGER_STACK_DISSOLVE, heading(*s))
         }
         HitId::StackUndo => Description::button(ui_copy::TOAST_UNDO, ui_copy::TOAST_DISSOLVED),
+        _ => return None,
+    };
+    Some(d)
+}
+
+/// 「通知」群組的控制項（`FP-34`）。
+fn describe_notify_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
+    use deskkit_common::ui_copy;
+    let d = match hit {
+        HitId::NotifyGlobal => Description::toggle(
+            ui_copy::MANAGER_NOTIFY_GLOBAL,
+            if ui.notify.reset_notice && !ui.notify.global_enabled {
+                ui_copy::MANAGER_NOTIFY_RESET_CAPTION
+            } else {
+                ui_copy::MANAGER_NOTIFY_GLOBAL_CAPTION
+            },
+            ui.notify.global_enabled,
+        ),
+        HitId::NotifyWidget(i) => {
+            let row = ui.notify.rows.get(*i)?;
+            Description::toggle(
+                format!("{}：{}", ui_copy::MANAGER_NOTIFY_TITLE, row.name),
+                row.caption_text(),
+                row.enabled,
+            )
+        }
+        HitId::OpenNotifySettings => Description::button(
+            ui_copy::MANAGER_NOTIFY_OPEN_SETTINGS,
+            ui_copy::MANAGER_NOTIFY_BLOCKED,
+        ),
         _ => return None,
     };
     Some(d)
@@ -1139,6 +1172,7 @@ fn describe(ui: &ManagerUiState, hit: &HitId) -> Description {
         .or_else(|| describe_tone_control(ui, hit))
         .or_else(|| describe_stack_control(ui, hit))
         .or_else(|| describe_scene_control(ui, hit))
+        .or_else(|| describe_notify_control(ui, hit))
         .unwrap_or_else(|| Description::button(hit_key(hit), ""))
 }
 
@@ -2296,6 +2330,7 @@ default = ""
             stacks: Vec::new(),
             stack_undo: None,
             update: crate::manager_center::ManagerUpdateView::default(),
+            notify: crate::ManagerNotifyView::default(),
             initial_widget_id: None,
             pending_consent: None,
             locked: true,
