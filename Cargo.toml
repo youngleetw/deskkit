@@ -32,6 +32,7 @@ members = [
     "widgets/widget-memory",
     "widgets/widget-countdown",
     "widgets/widget-time-progress",
+    "widgets/widget-launcher",
 ]
 
 [workspace.package]

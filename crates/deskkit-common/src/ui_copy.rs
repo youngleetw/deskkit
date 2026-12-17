@@ -147,6 +147,76 @@ pub const THUMB_PACKAGE_MISSING: &str = "找不到這個小工具套件";
 pub const THUMB_SIZE_UNSUPPORTED: &str = "這個小工具不支援此尺寸";
 /// 小工具庫縮圖：沙盒或離屏繪製失敗。
 pub const THUMB_RENDER_FAILED: &str = "這個小工具目前無法產生預覽";
+/// 啟動器：新增項目輸入框的標題。
+pub const LAUNCHER_ADD_TITLE: &str = "加入啟動器";
+/// 啟動器：新增項目輸入框的提示文字（輸入框空白時顯示）。
+pub const LAUNCHER_ADD_PLACEHOLDER: &str = "網址或路徑";
+/// 啟動器：新增項目輸入框的送出按鈕。
+pub const LAUNCHER_ADD_CONFIRM: &str = "加入";
+/// 啟動器：新增項目輸入框的取消按鈕。
+pub const LAUNCHER_ADD_CANCEL: &str = "取消";
+/// 啟動器：新增項目輸入框中開啟檔案選擇器的按鈕。
+pub const LAUNCHER_BROWSE_LABEL: &str = "選擇檔案…";
+/// 啟動器：新增項目輸入框中開啟資料夾選擇器的按鈕。
+pub const LAUNCHER_FOLDER_LABEL: &str = "選擇資料夾…";
+/// 啟動器：驗證中（輸入框下方的狀態文字）。
+pub const LAUNCHER_CHECKING: &str = "正在檢查…";
+/// 啟動器：檔案選擇器的標題。
+pub const LAUNCHER_PICK_TITLE: &str = "選擇要加入啟動器的 App、捷徑或檔案";
+/// 啟動器：資料夾選擇器的標題。
+pub const LAUNCHER_PICK_FOLDER_TITLE: &str = "選擇要加入啟動器的資料夾";
+/// 啟動器：檔案選擇器的「App 與捷徑」篩選。
+pub const LAUNCHER_FILTER_APPS: &str = "App 與捷徑 (*.exe;*.lnk)";
+/// 啟動器：檔案選擇器的「所有檔案」篩選。
+pub const LAUNCHER_FILTER_ALL: &str = "所有檔案 (*.*)";
+/// 啟動器：項目已滿（桌面提示）。
+pub const LAUNCHER_FULL: &str = "啟動器已有 16 個項目";
+/// 啟動器：項目已滿時的說明（桌面提示第二行）。
+pub const LAUNCHER_FULL_DETAIL: &str = "請先在管理中心的小工具設定清除不用的項目";
+/// 啟動器：沒有名稱、也推不出名稱的項目（桌面提示中代替名稱）。
+pub const LAUNCHER_UNNAMED_ITEM: &str = "這個項目";
+/// 啟動器：點了項目但無法開啟（桌面提示主文字；`{name}` 為項目名稱）。
+pub const LAUNCHER_OPEN_FAILED_NAMED: &str = "無法開啟「{name}」";
+/// 啟動器：Windows 拒絕開啟（找不到關聯的 App 等）。
+pub const LAUNCHER_ERR_SHELL: &str = "Windows 無法開啟它，可能沒有可開啟這種檔案的 App";
+/// 啟動器目標錯誤：沒有填目標。
+pub const LAUNCHER_ERR_EMPTY: &str = "請輸入網址或路徑";
+/// 啟動器目標錯誤：太長。
+pub const LAUNCHER_ERR_TOO_LONG: &str = "網址或路徑太長";
+/// 啟動器目標錯誤：含有不允許的字元。
+pub const LAUNCHER_ERR_INVALID_CHARS: &str = "含有路徑不允許的字元，或名稱以句點、空白結尾";
+/// 啟動器目標錯誤：不支援的協定。
+pub const LAUNCHER_ERR_SCHEME: &str = "只支援 https://、http://、mailto: 與本機路徑";
+/// 啟動器目標錯誤：網址格式不正確。
+pub const LAUNCHER_ERR_URL: &str = "網址格式不正確";
+/// 啟動器目標錯誤：電子郵件格式不正確。
+pub const LAUNCHER_ERR_MAIL: &str = "電子郵件地址格式不正確，或含有不支援的欄位";
+/// 啟動器目標錯誤：不是完整路徑。
+pub const LAUNCHER_ERR_RELATIVE: &str =
+    "請填完整路徑，例如 C:\\Users\\你\\Downloads 或 %USERPROFILE%\\Desktop";
+/// 啟動器目標錯誤：網路位置。
+pub const LAUNCHER_ERR_NETWORK: &str = "不支援網路位置（網路共用資料夾或網路磁碟機）";
+/// 啟動器目標錯誤：指令碼、安裝程式或系統設定檔。
+pub const LAUNCHER_ERR_SCRIPT: &str = "指令碼、安裝程式與系統設定檔不能從啟動器開啟";
+/// 啟動器目標錯誤：不在可開啟清單中的檔案類型。
+pub const LAUNCHER_ERR_FILE_TYPE: &str =
+    "啟動器不開啟這種檔案類型（可開啟 App、捷徑、資料夾與常見文件、圖片、影音）";
+/// 啟動器目標錯誤：捷徑指向不允許的目標。
+pub const LAUNCHER_ERR_SHORTCUT: &str =
+    "這個捷徑指向網路位置、指令碼或帶參數的命令列工具，無法開啟";
+/// 啟動器目標錯誤：捷徑指向 Windows 內建程式又帶參數。
+pub const LAUNCHER_ERR_SYSTEM_ARGS: &str =
+    "Windows 內建程式的捷徑不能帶參數；請直接釘選要開啟的檔案";
+/// 啟動器目標錯誤：DeskKit 自己的資料或套件資料夾。
+pub const LAUNCHER_ERR_PROTECTED: &str = "不能開啟 DeskKit 自己的資料或套件資料夾裡的項目";
+/// 啟動器目標錯誤：路徑中有 Windows 保留的裝置名稱。
+pub const LAUNCHER_ERR_RESERVED_NAME: &str = "路徑中有 Windows 保留的名稱（例如 CON、NUL、COM1）";
+/// 啟動器目標錯誤：殼層命名空間資料夾。
+pub const LAUNCHER_ERR_SHELL_FOLDER: &str = "這是由系統元件接管的特殊資料夾，啟動器不開啟";
+/// 啟動器目標錯誤：環境變數不存在。
+pub const LAUNCHER_ERR_VARIABLE: &str = "路徑開頭的 %環境變數% 不存在";
+/// 啟動器目標錯誤：檔案或資料夾不存在。
+pub const LAUNCHER_ERR_NOT_FOUND: &str = "找不到這個檔案或資料夾";
 
 /// 取得 [`ThemeMode`] 的統一繁體中文顯示名稱。
 #[must_use]

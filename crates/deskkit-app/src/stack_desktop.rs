@@ -1280,6 +1280,21 @@ fn anchor_of(w: &ActiveWidget) -> NoticeAnchor {
     }
 }
 
+/// 啟動器的提示（項目無法開啟、項目已滿）：顯示在那張卡片旁；卡片已不在桌面上時略過。
+pub(super) fn notify_launcher(
+    widgets: &[ActiveWidget],
+    ops: &mut StackOps,
+    notice: crate::launcher_host::LauncherNotice,
+) {
+    if let Some(w) = widgets.iter().find(|w| w.id() == notice.widget_id) {
+        ops.notify(StackNotice::Info {
+            message: notice.message,
+            detail: notice.detail,
+            anchor: anchor_of(w),
+        });
+    }
+}
+
 /// 提示多久檢查一次全螢幕與前景視窗（`K7`）。
 const TOAST_COVER_CHECK: Duration =
     Duration::from_millis(crate::desktop_toast::COVER_CHECK_MS as u64);
@@ -1518,6 +1533,11 @@ fn notice_content(
             anchor,
             None,
         ),
+        StackNotice::Info {
+            message,
+            detail,
+            anchor,
+        } => (message_only(&message, detail.as_deref()), anchor, None),
         StackNotice::UndoStale(anchor) => {
             // 沒有卡片可依附時沿用上一則提示的位置
             let anchor = anchor.or(last_anchor)?;
@@ -2481,6 +2501,24 @@ mod tests {
         assert!(
             reused
                 .is_some_and(|(c, a, id, _)| a.rect.x == 40 && id.is_none() && c.action.is_none())
+        );
+        // 只有文字的提示（啟動器）：沒有復原、不附第一次的說明
+        let info = notice_content(
+            StackNotice::Info {
+                message: "無法開啟「工作」".to_string(),
+                detail: Some("找不到".to_string()),
+                anchor: anchor_at(12),
+            },
+            false,
+            None,
+        );
+        assert!(
+            info.is_some_and(|(c, a, id, tip)| c.message == "無法開啟「工作」"
+                && c.detail.as_deref() == Some("找不到")
+                && c.action.is_none()
+                && a.rect.x == 12
+                && id.is_none()
+                && !tip)
         );
     }
 

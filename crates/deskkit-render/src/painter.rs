@@ -58,6 +58,8 @@ use crate::typography::{FontSystem, soften_weight};
 use crate::wallpaper::WallpaperBlurCache;
 use crate::{ButtonVisualState, RenderError, RenderPacket};
 
+mod tile_paint;
+
 /// 快取之 `IDWriteTextFormat` 查表鍵（含選配自訂字族，切換字型即時生效）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TextFormatKey {
@@ -155,6 +157,8 @@ pub struct PaintResourceCache {
     active_font_family: std::cell::RefCell<String>,
     /// 自訂字型縮放後的字級快取（見 [`fit_custom_font_size`]）
     fitted_sizes: std::cell::RefCell<HashMap<FitKey, f32>>,
+    /// 圖示磚點陣圖示的 GPU 點陣圖快取（見 `tile_paint`）
+    tile_bitmaps: std::cell::RefCell<tile_paint::TileBitmapCache>,
 }
 
 /// [`fit_custom_font_size`] 的快取鍵。
@@ -223,6 +227,7 @@ impl PaintResourceCache {
             text_shadow_alpha: std::cell::Cell::new(0.0),
             active_font_family: std::cell::RefCell::new(String::new()),
             fitted_sizes: std::cell::RefCell::new(HashMap::new()),
+            tile_bitmaps: std::cell::RefCell::new(tile_paint::TileBitmapCache::default()),
         }
     }
 
@@ -1426,6 +1431,7 @@ unsafe fn draw_packet_into_context(
                     primitive,
                     &palette,
                     &packet.button_states,
+                    packet.tile_images.as_deref(),
                 )?;
             }
             Ok(())
@@ -1472,6 +1478,16 @@ unsafe fn draw_packet_into_context(
     }
 }
 
+/// 按鈕目前的 `(懸停, 按壓)` 進度（`0.0..=1.0`）；沒有互動狀態時為 `(0, 0)`。
+fn button_visual_state(button_states: &[ButtonVisualState], action_id: &str) -> (f32, f32) {
+    button_states
+        .iter()
+        .find(|b| b.action_id == action_id)
+        .map_or((0.0, 0.0), |b| {
+            (b.hover.clamp(0.0, 1.0), b.press.clamp(0.0, 1.0))
+        })
+}
+
 /// 由卡片調色盤推導圖示繪製表面語境（高對比強制單色；淺色／高霧白卡自動切換深對比雲色）。
 fn icon_surface_for(palette: &ThemePalette) -> IconSurface {
     let text_luma = palette.text_primary.r * 0.299
@@ -1491,8 +1507,30 @@ unsafe fn draw_primitive(
     primitive: &DrawPrimitive,
     palette: &ThemePalette,
     button_states: &[ButtonVisualState],
+    tile_images: Option<&crate::TileImages>,
 ) -> Result<(), RenderError> {
     let icon_surface = icon_surface_for(palette);
+    // 圖示磚按鈕（啟動器等 App 圖示網格）由獨立模組繪製
+    if let PrimitiveKind::Button {
+        action_id,
+        label,
+        icon: Some(icon),
+    } = &primitive.kind
+    {
+        if let Some(tile) = deskkit_common::tile_icon::TileIcon::parse(icon) {
+            let (hover, press) = button_visual_state(button_states, action_id);
+            let draw = tile_paint::TileDraw {
+                primitive,
+                tile: &tile,
+                label,
+                hover,
+                press,
+                image: tile_images.and_then(|images| images.get(action_id)),
+            };
+            // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
+            return unsafe { tile_paint::draw_tile(ctx, gpu, resources, palette, &draw) };
+        }
+    }
     // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
     unsafe {
         match &primitive.kind {
@@ -1873,12 +1911,7 @@ unsafe fn draw_primitive(
                 label,
                 icon,
             } => {
-                let (hover, press) = button_states
-                    .iter()
-                    .find(|b| b.action_id == *action_id)
-                    .map_or((0.0, 0.0), |b| {
-                        (b.hover.clamp(0.0, 1.0), b.press.clamp(0.0, 1.0))
-                    });
+                let (hover, press) = button_visual_state(button_states, action_id);
                 // 按壓時整顆按鈕等比縮到 0.96（Apple 觸控回饋），無描邊純填色
                 let shrink_x = press * primitive.width * 0.02;
                 let shrink_y = press * primitive.height * 0.02;

@@ -77,6 +77,15 @@ pub(super) enum StackNotice {
     UndoNoRoom(NoticeAnchor),
     /// 不是最後一個操作、已過期或之後桌面上有其他變更，不再復原（沒有位置時沿用上一則提示的位置）
     UndoStale(Option<NoticeAnchor>),
+    /// 與堆疊無關、只顯示文字的提示（例如啟動器的項目無法開啟）：沒有復原，版面世代不前進
+    Info {
+        /// 主文字
+        message: String,
+        /// 第二行說明
+        detail: Option<String>,
+        /// 提示的位置
+        anchor: NoticeAnchor,
+    },
 }
 
 /// 右鍵選單與系統匣可以復原的上一個操作（[`StackOps::last_undo_entry`]）。

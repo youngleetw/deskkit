@@ -2084,6 +2084,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "widget-launcher"
+version = "0.5.0"
+dependencies = [
+ "deskkit-sdk",
+]
+
+[[package]]
 name = "widget-media-player"
 version = "0.5.0"
 dependencies = [

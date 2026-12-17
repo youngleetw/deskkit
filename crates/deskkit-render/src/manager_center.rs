@@ -1110,6 +1110,8 @@ fn gallery_name_order(widgets: &[ManagerWidgetEntry]) -> Vec<usize> {
 fn widget_sidebar_icon(widget_id: &str) -> &'static str {
     if widget_id.contains("calendar") {
         "calendar"
+    } else if widget_id.contains("launcher") {
+        "app_grid"
     } else if widget_id.contains("countdown") {
         "stopwatch"
     } else if widget_id.contains("time-progress") {

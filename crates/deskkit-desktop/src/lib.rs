@@ -12,6 +12,7 @@ pub mod drop_preview;
 pub mod grid;
 pub mod health_monitor;
 pub mod host;
+pub mod launcher_shell;
 pub mod layout_store;
 pub mod manager_dialog;
 pub mod monitors;
@@ -29,10 +30,11 @@ pub mod window;
 use thiserror::Error;
 
 pub use actions::{
-    format_permission_consent_text, free_disk_bytes, lock_workstation, open_folder_in_explorer,
-    open_safe_external_uri, open_task_manager, open_windows_startup_settings, pick_folder_dialog,
-    pick_folder_dialog_owned, pick_font_file_dialog, pick_package_file_dialog,
-    pick_package_folder_dialog, pick_package_folder_dialog_owned, show_error_dialog,
+    LaunchValidator, format_permission_consent_text, free_disk_bytes, lock_workstation,
+    open_folder_in_explorer, open_safe_external_uri, open_task_manager,
+    open_windows_startup_settings, pick_folder_dialog, pick_folder_dialog_owned,
+    pick_font_file_dialog, pick_package_file_dialog, pick_package_folder_dialog,
+    pick_package_folder_dialog_owned, show_error_dialog, show_launch_target_dialog,
     show_note_input_dialog, show_text_input_dialog, write_clipboard_text,
 };
 pub use autostart::{
@@ -60,6 +62,10 @@ pub use host::{
     enable_per_monitor_dpi_v2, is_standalone_console, is_system_high_contrast,
     locate_desktop_shell, primary_monitor_work_area, query_windows_build_number, read_system_prefs,
     refresh_system_prefs,
+};
+pub use launcher_shell::{
+    DesktopLaunchEnv, IconPixels, IconSource, LaunchPolicy, VettedLaunch, WM_APP_LAUNCHER,
+    current_thread_id, icon_pixels, launch_vetted, resolve_and_vet, wake_thread,
 };
 pub use layout_store::{
     LAYOUT_SCHEMA_VERSION, PersistedLayout, SmartStackGroup, WidgetPlacement, WidgetPreferences,

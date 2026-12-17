@@ -64,6 +64,12 @@ pub mod ui_copy;
 /// Windows 系統偏好（強調色、減少動態、文字大小）的快取與純邏輯（`FP-23`）。
 pub mod system_prefs;
 
+/// 啟動器小工具的項目格式、目標驗證與分類（小工具與宿主共用；檔案系統檢查僅於原生宿主編譯）。
+pub mod launcher;
+
+/// 按鈕的「圖示磚」外觀編碼（`Button.icon` 以 `tile:` 開頭時宿主畫成 App 圖示磚）。
+pub mod tile_icon;
+
 /// 小工具自訂字型與開源字型免安裝管理（`FP-29b`：魔數與 `name` 表驗證、去重匯入與官方導引；僅於原生宿主編譯）。
 #[cfg(not(target_arch = "wasm32"))]
 pub mod font;
@@ -2145,7 +2151,7 @@ mod tests {
             }
             checked += 1;
         }
-        assert_eq!(checked, 21);
+        assert_eq!(checked, 22);
     }
 
     #[test]

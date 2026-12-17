@@ -688,6 +688,7 @@ impl ThumbnailHost {
             high_contrast: req.high_contrast,
             tone: req.tone,
             font_family: req.font_family.clone(),
+            tile_images: None,
         };
         let frame = self
             .offscreen

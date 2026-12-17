@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -1004,6 +1004,7 @@ impl WasmComponentHost {
             epoch_gate: Arc::clone(&self.epoch_gate),
             poisoned: false,
             last_config: None,
+            config_generation: next_config_generation(),
             limits: self.limits,
             breaker,
             code_sha256,
@@ -1113,6 +1114,9 @@ pub struct SandboxedComponentWidget {
     poisoned: bool,
     /// 最近一次 `on-init` / `on-config-changed` 的設定字串（重建時重跑 `on-init` 用）
     last_config: Option<String>,
+    /// 設定世代：建立與每次 `on-init` / `on-config-changed` 時取得行程內唯一的新值，宿主據此
+    /// 判斷設定是否改變，不必每一輪重新比對設定內容
+    config_generation: u64,
     limits: SandboxLimits,
     breaker: WidgetCircuitBreaker,
     /// 實際載入的程式碼（`.cwasm`；開發模式為 `.wasm`）之 SHA-256
@@ -1125,7 +1129,21 @@ pub struct SandboxedComponentWidget {
     clock_skew: Duration,
 }
 
+/// 行程內遞增的設定世代來源（不同實例的世代也不會重複）。
+static CONFIG_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_config_generation() -> u64 {
+    CONFIG_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
 impl SandboxedComponentWidget {
+    /// 設定世代：建立實例與每次送出設定（`on-init`、`on-config-changed`）時改變，且在整個行程內
+    /// 不重複。值相同代表小工具看到的設定沒有變。
+    #[must_use]
+    pub const fn config_generation(&self) -> u64 {
+        self.config_generation
+    }
+
     /// 此實例實際載入的程式碼之 SHA-256（AOT 模式即 `widget.cwasm` 內容雜湊）。
     /// 宿主用來判斷磁碟上的套件內容是否已變更、需要重建實例。
     #[must_use]
@@ -1413,6 +1431,7 @@ impl SandboxedComponentWidget {
     /// 沙盒限額超限、熔斷或小工具初始化回傳錯誤時回傳 [`RuntimeError`]。
     pub fn on_init(&mut self, config_toml: &str) -> Result<ExecutionMetrics, RuntimeError> {
         self.last_config = Some(config_toml.to_string());
+        self.config_generation = next_config_generation();
         let epoch = self.prepare_call_with(false, CallKind::Occasional)?;
         let config_toml = self.with_host_context(config_toml);
         let started = Instant::now();
@@ -1432,6 +1451,7 @@ impl SandboxedComponentWidget {
         config_toml: &str,
     ) -> Result<ExecutionMetrics, RuntimeError> {
         self.last_config = Some(config_toml.to_string());
+        self.config_generation = next_config_generation();
         let epoch = self.prepare_call(CallKind::Occasional)?;
         let config_toml = self.with_host_context(config_toml);
         let started = Instant::now();

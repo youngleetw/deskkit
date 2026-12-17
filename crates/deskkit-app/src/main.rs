@@ -19,6 +19,8 @@ mod desktop_toast;
 mod diagnostics;
 mod first_run_network;
 mod host_lifecycle;
+mod launcher_host;
+mod launcher_preview;
 mod logging;
 mod package_file;
 mod policy;
@@ -2987,6 +2989,17 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     },
                 );
             });
+        }
+
+        // 啟動器（`BW-10`）：背景取得的系統圖示、無法開啟的提示與「其他 N 個」（開啟設定）
+        let (launcher_notices, launcher_configure) =
+            launcher_host::poll(&mut widgets, &configs_dir);
+        for notice in launcher_notices {
+            stack_desktop::notify_launcher(&widgets, &mut stack_ops, notice);
+        }
+        if let Some(widget_id) = launcher_configure {
+            manager_focus = Some(widget_id);
+            open_manager_on_start = true;
         }
 
         // 小工具卡片上的右鍵選單（調整大小、設定、從桌面移除、開啟管理中心）；開啟選單時可復原的
@@ -6102,6 +6115,9 @@ fn execute_host_actions(
                             continue;
                         }
                     }
+                    if launcher_host::handle(widget, action_path, configs_dir) {
+                        continue;
+                    }
                     if handle_audio_host_action(widget, action_path) {
                         needs_telemetry_refresh = true;
                         continue;
@@ -6528,6 +6544,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                 high_contrast: None,
                 tone: WidgetToneConfig::default(),
                 font_family: None,
+                tile_images: None,
             };
             let backdrop = if glass {
                 preview_wallpaper.as_ref()
@@ -6674,6 +6691,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                         high_contrast: None,
                         tone: WidgetToneConfig::default(),
                         font_family: None,
+                        tile_images: None,
                     };
                     let frame =
                         offscreen.render_to_frame(&gpu, &packet, preview_wallpaper.as_ref())?;
@@ -6685,6 +6703,20 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                 }
             }
             let _ = sandbox.on_config_changed(&serialize_config_kv(&preview_config));
+        }
+        if pkg.id() == deskkit_common::launcher::LAUNCHER_WIDGET_ID {
+            launcher_preview::render_samples(
+                &mut launcher_preview::PreviewTarget {
+                    gpu: &gpu,
+                    offscreen: &mut offscreen,
+                    wallpaper: preview_wallpaper.as_ref(),
+                    out_dir,
+                    now_ms,
+                },
+                &mut sandbox,
+                &pkg.manifest.widget.sizes,
+                &preview_config,
+            )?;
         }
     }
 
@@ -8232,6 +8264,7 @@ fn run_layout_audit(
                 styles.push((format!("{}={}", field.key, option.value), variant));
             }
         }
+        styles.extend(launcher_preview::audit_styles(pkg.id(), &base_config));
         for (style_name, style_config) in &styles {
             let _ = sandbox.on_config_changed(&serialize_config_kv(style_config));
             feed_preview_samples(
@@ -8317,6 +8350,7 @@ fn run_layout_audit(
                             high_contrast: None,
                             tone: WidgetToneConfig::default(),
                             font_family: None,
+                            tile_images: None,
                         };
                         let frame = offscreen.render_to_frame(&gpu, &packet, None)?;
                         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -10076,12 +10110,12 @@ fn render_dirty_widgets(
             high_contrast: None,
             tone: w.tone,
             font_family: w.font_family.clone(),
+            tile_images: launcher_host::tile_images(w),
         };
 
         let draw_started = Instant::now();
         let prims = w.surface.draw_frame(gpu, resources, &packet, wallpaper)?;
-        let draw_us = u64::try_from(draw_started.elapsed().as_micros()).unwrap_or(0);
-        draw_us_out.push(draw_us);
+        draw_us_out.push(u64::try_from(draw_started.elapsed().as_micros()).unwrap_or(0));
         // 螢幕閱讀器：卡片上每個可點擊的按鈕（與滑鼠命中測試相同的範圍）
         w.window
             .set_accessible_buttons(accessible_buttons(&prims, &w.last_nodes));
