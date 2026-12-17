@@ -3637,6 +3637,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     *high_contrast = is_system_high_contrast();
                                     // 強調色、動畫效果與文字大小（`FP-23`）一併重讀
                                     deskkit_desktop::refresh_system_prefs();
+                                    // 顯示中的堆疊復原提示換材質與強調色（與系統匣的系統設定變更相同）
+                                    stack_toast.toast.refresh_system_colors();
                                     // 管理中心開啟期間主迴圈暫停：桌面小工具在這裡同步切換主題
                                     let next = effective_theme(opts, &persisted);
                                     if next != active_theme {
@@ -4180,6 +4182,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     deskkit_common::system_prefs::set_accent_follows_system(
                                         res.accent_follows_system,
                                     );
+                                    // 「強調色」切換：顯示中的堆疊復原提示的「復原」立即換色
+                                    stack_toast.toast.refresh_system_colors();
                                     persisted.widget_tone = res.widget_tone.sanitized();
                                     persisted.widget_font =
                                         deskkit_common::sanitize_font_family(&res.widget_font);
