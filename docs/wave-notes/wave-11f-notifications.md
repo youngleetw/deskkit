@@ -266,7 +266,7 @@ Round 2 通過（沒有 P1／P2），以下 P3 在合併前修正：
 
 ## 發行前檢查（Release checklist）
 
-- [ ] 發行 0.6.0 時，把 `widgets/widget-pomodoro/manifest.toml` 與 `widgets/widget-countdown/manifest.toml` 的 `min_host_version` 改為 `"0.6.0"`，並與版本號一起更新（清單內有註解，也對應 `FP-11F-6`）。改完後重新打包，並以 0.6.0 宿主跑 `--dry-run`。
+- [x] 發行 0.6.0 時，把 `widgets/widget-pomodoro/manifest.toml` 與 `widgets/widget-countdown/manifest.toml` 的 `min_host_version` 改為 `"0.6.0"`，並與版本號一起更新（清單內有註解，也對應 `FP-11F-6`）。改完後重新打包，並以 0.6.0 宿主跑 `--dry-run`。
 - [x] 確認使用者已核准頻率上限的偏離（每 5 分鐘回補、每日 96 則，見「與 brief 不同之處」第 10 點）：2026-12-17 已核准。
 
 ## Known weaknesses
