@@ -439,9 +439,9 @@ flowchart LR
   - [ ] 拖放、更新檢查期間桌面圖示的點擊與框選不受影響；閒置時 CPU 0%。
 - **未完成**：程式碼簽章（`FP-123`）、下載剩餘時間（`FP-126` 其餘部分）、拖放懸停提示（`FP-127`）、檔案關聯即時生效（`FP-128`）、解壓縮器模糊測試（`FP-132`）、套件檔來源（`FP-133`）、回到上一版（`FP-134`）、串流解壓縮（`FP-135`）。
 
-## 2026-12-17 更新：Wave 11 復原提示的後續、虛擬桌面、跟隨系統偏好、小工具庫效能、啟動器、情境與版面匯出／匯入（`BW-10`、`R-27` C6、`FP-23`、`FP-15` 部分、`SC-08`、`FP-91` 部分、`FP-95`、`FP-97`、`FP-100`、`FP-105`、`FP-110`、`FP-122`）
+## 2026-12-17 更新：Wave 11 復原提示的後續、虛擬桌面、跟隨系統偏好、小工具庫效能、啟動器、情境與版面匯出／匯入、小工具通知（`BW-10`、`R-27` C6、`FP-34` 通知 API 部分、`FP-75`、`FP-23`、`FP-15` 部分、`SC-08`、`FP-91` 部分、`FP-95`、`FP-97`、`FP-100`、`FP-105`、`FP-110`、`FP-122`）
 
-細節、整合時的調整與新缺口（`FP-11A-*`、`FP-11B-*`、`FP-11C-*`、`FP-11D-*`、`FP-wave-11e-layouts-scenes-*`、`FP-wave-11g-virtual-desktops-*`）見 [FUTURE_PLAN.md](./FUTURE_PLAN.md) 的「Wave 11」。六條軌各自通過 Fable 獨立審查後整合到 Wave 10 之上。
+細節、整合時的調整與新缺口（`FP-11A-*`、`FP-11B-*`、`FP-11C-*`、`FP-11D-*`、`FP-wave-11e-layouts-scenes-*`、`FP-wave-11f-notifications-*`、`FP-wave-11g-virtual-desktops-*`）見 [FUTURE_PLAN.md](./FUTURE_PLAN.md) 的「Wave 11」。七條軌各自通過 Fable 獨立審查後整合到 Wave 10 之上。
 
 - **已實作並通過單元測試、工作區 Clippy（`-D warnings`，含 `--all-targets`）、`cargo fmt`、`--dry-run`、`--audit-layout`（含 `--text-scale 150`）與離屏預覽**：
   - 11D：`stack_ops`（`last_undo_entry`、`menu_undo_label`、`route_undo_key`）、`deskkit-render::toast_gesture`（點擊、拖曳、甩出、彈簧）、`toast`（材質、對比、合成矩陣）、`toast_crop`、`deskkit-desktop::undo_key`、提示的 UIA。
@@ -450,6 +450,7 @@ flowchart LR
   - 11C：`thumb_disk_cache`（壓縮、校驗、LRU、失效）、`thumbnails`（共用引擎、可見範圍排程、裝置遺失重建）、`thumb_bench`。
   - 11A：`deskkit-common::launcher`（項目格式、目標驗證）、`deskkit-desktop::launcher_shell`（最終路徑、捷徑目標、圖示、`ShellExecuteExW`）、`deskkit-app::launcher_host`、`tile_icon` 與 `painter::tile_paint`、`widgets/widget-launcher`。
   - 11E：`deskkit-desktop::layout_bundle`（匯出、強化的匯入、螢幕重新對應）、`scene_store`、`deskkit-app::scenes`／`scenes_apply`、系統匣「情境」子選單、管理中心 `scene_ui`。
+  - 11F：`deskkit-common::notify_policy`（內容清理、頻率上限、排程、`notifications.json`）、`deskkit-runtime::notify_sink`、`deskkit-desktop::system_toast`、`deskkit-app::notifications`、管理中心 `notify_ui`、WIT `deskkit:widget@0.2.1`。
 - **尚未實機驗證（維持未打勾）**：
   - **11D 堆疊復原提示**
     - [ ] 右鍵 → 移出堆疊後立即按 Ctrl+Z：復原；連按兩次只復原一次、不出現「無法復原」；版面鎖定時 Ctrl+Z 不做事；在桌面（檔案總管）上按 Ctrl+Z：DeskKit 不攔截，檔案總管的復原照常。
@@ -521,4 +522,25 @@ flowchart LR
     - [ ] 系統匣「情境」子選單：單選勾選、尚無情境、儲存與管理都正常；匯出的對話框預設檔名含今天的日期。
     - [ ] 125%／150%／200% DPI 與高對比下的「情境」群組與匯入工作表。
     - [ ] 開著情境時，系統匣選單的「復原…」（11D）、「檢查更新…」（Wave 10）與「情境」子選單同時正常（整合時的調整）。
-- **未完成**：提示的鍵盤焦點（`FP-11D-1`）、單一虛擬桌面釘選（`FP-wave-11g-virtual-desktops-1`）、其他非常駐介面跟隨文字大小（`FP-11B-1`）、冷快取縮圖離開 UI 執行緒（`FP-11C-1`，下一波最優先）、網站圖示與卡片上直接編輯（`FP-11A-1`、`FP-11A-2`）、只改設定時的情境自動擷取（`FP-wave-11e-layouts-scenes-4`）。
+  - **11F 小工具通知**（頻率上限的調整待使用者核准）
+    - [ ] 番茄鐘專注結束時跳出一次 Windows 通知，並有預設音效；署名為「DeskKit · 專注番茄鐘」。
+    - [ ] 番茄鐘在堆疊中被換到其他成員時，到時仍提醒一次；點通知後堆疊換回番茄鐘，卡片浮起一次。
+    - [ ] 番茄鐘被暫存逾時卸載後，到時仍提醒一次。
+    - [ ] 計時中結束 DeskKit，在到期後 10 分鐘內重新啟動：啟動約 5 秒後補提醒一次；超過 10 分鐘則不提醒。
+    - [ ] 專注模式（勿擾）開啟時不跳橫幅，通知只進通知中心，結束後也不再跳出。
+    - [ ] 全螢幕遊戲或簡報時不跳橫幅。
+    - [ ] 管理中心關閉「允許小工具傳送通知」後立即生效；重新啟動後仍為關閉。
+    - [ ] 番茄鐘提醒跳出後立即以工作管理員強制結束 DeskKit，再重新啟動：不會再提醒一次。
+    - [ ] 倒數日目標日當天 09:00 提醒後，把 Windows 時區改成 UTC-8：不會再提醒一次。
+    - [ ] 在 Windows 設定關閉 DeskKit 通知後，管理中心「通知」群組顯示提示，按鈕能開啟 Windows 通知設定。
+    - [ ] 倒數日設定為今天且現在早於 09:00 時，09:00 提醒一次；設定時已過 09:00 不提醒。
+    - [ ] 倒數日的目標日當天 09:00 電腦關著，10:00 開機：啟動約 5 秒後補提醒一次，之後不再重複。
+    - [ ] 同一個番茄鐘連續兩次階段結束：通知中心只留最新一則，點它能回到番茄鐘；逾時（10 分鐘）後那一則自動從通知中心消失。
+    - [ ] 番茄鐘階段結束後點通知：卡片標題顯示「專注完成」與「接下來：短休息 5 分鐘」，按下開始後恢復成「短休息」。
+    - [ ] 手動把 `notifications.json` 改成亂碼後重新啟動：全域開關顯示為關閉，資料夾內多一個 `notifications.json.bad`；「通知」群組頂端顯示「通知已暫時關閉」提示，重新開啟全域開關後提示消失，再次重新啟動也不再出現。
+    - [ ] 沒有任何排程時，工作管理員中 DeskKit 的 CPU 喚醒次數與未實作前相同。
+    - [ ] 解除安裝腳本執行後，`HKCU\Software\Classes\AppUserModelId\DeskKit.Desktop` 與 `...\Notifications\Settings\DeskKit.Desktop` 都已刪除。
+    - [ ] 125%／150%／200% DPI 與高對比黑、白下，「通知」群組排版正確，且能以鍵盤操作。
+    - [ ] 小工具通知改用系統匣通知時點擊回到那個小工具；之後 Wave 10 的更新通知點擊仍開到「軟體更新」（兩者共用系統匣通知，整合時的調整）。
+    - [ ] 以主 repo 既有的 0.2.0 套件（WIT 0.2.0）啟動整合後的宿主：所有小工具照常載入與更新。
+- **未完成**：提示的鍵盤焦點（`FP-11D-1`）、單一虛擬桌面釘選（`FP-wave-11g-virtual-desktops-1`）、其他非常駐介面跟隨文字大小（`FP-11B-1`）、冷快取縮圖離開 UI 執行緒（`FP-11C-1`，下一波最優先）、網站圖示與卡片上直接編輯（`FP-11A-1`、`FP-11A-2`）、只改設定時的情境自動擷取（`FP-wave-11e-layouts-scenes-4`）、管理中心開著時點通知（`FP-wave-11f-notifications-2`）、通知的「稍後提醒」按鈕（`FP-wave-11f-notifications-1`）、發行 0.6.0 時番茄鐘與倒數日的 `min_host_version`（`FP-wave-11f-notifications-6`）。
