@@ -7180,11 +7180,27 @@ fn render_system_prefs_previews(
     thumbs: &mut PreviewThumbnails,
     out_dir: &Path,
 ) -> Result<()> {
-    use deskkit_common::system_prefs::{SystemPrefs, store};
-    let shots = system_prefs_preview_shots();
+    use deskkit_common::system_prefs::store;
     let saved = deskkit_common::system_prefs::current();
     let saved_follow = deskkit_common::system_prefs::accent_follows_system();
-    for shot in shots {
+    // 不論成功或失敗都還原系統偏好快取（錯誤提早返回時也不影響之後的預覽）
+    let result = render_system_prefs_shots(gpu, registry, base, thumbs, out_dir)
+        .and_then(|()| render_accent_feature_previews(gpu, base, out_dir));
+    store(saved);
+    deskkit_common::system_prefs::set_accent_follows_system(saved_follow);
+    result
+}
+
+/// [`render_system_prefs_previews`] 的表列預覽（呼叫端負責還原系統偏好快取）。
+fn render_system_prefs_shots(
+    gpu: &SharedGpuDevice,
+    registry: &PackageRegistry,
+    base: &ManagerCenterInput,
+    thumbs: &mut PreviewThumbnails,
+    out_dir: &Path,
+) -> Result<()> {
+    use deskkit_common::system_prefs::{SystemPrefs, store};
+    for shot in system_prefs_preview_shots() {
         let SystemPrefsShot {
             name,
             accent,
@@ -7233,8 +7249,62 @@ fn render_system_prefs_previews(
             scale * 100.0
         );
     }
-    store(saved);
-    deskkit_common::system_prefs::set_accent_follows_system(saved_follow);
+    Ok(())
+}
+
+/// 跟隨系統強調色（黃色，最難讀的情況）時的「軟體更新」卡片（Wave 10：連結與進度條）與
+/// 「情境」列（11E：作用中的打勾與改名欄外框）：都要用守門後的強調色（`FP-23`）。
+/// 呼叫端負責還原系統偏好快取。
+fn render_accent_feature_previews(
+    gpu: &SharedGpuDevice,
+    base: &ManagerCenterInput,
+    out_dir: &Path,
+) -> Result<()> {
+    use deskkit_common::system_prefs::{SystemPrefs, color_from_argb_bytes as argb, store};
+    deskkit_common::system_prefs::set_accent_follows_system(true);
+    store(SystemPrefs {
+        reduce_motion: false,
+        system_accent: Some(argb(255, 0xFF, 0xB9, 0x00)),
+        system_accent_light: Some(argb(255, 0xFF, 0xCB, 0x3D)),
+        text_scale: 1.0,
+    });
+    let updates = update_preview_shots(base)
+        .into_iter()
+        .filter(|(_, _, _, name)| *name == "manager_update_downloading")
+        .flat_map(|(input, overlay, tab, _)| {
+            [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")].map(|(theme, tag)| {
+                let mut input = input.clone();
+                input.theme = theme;
+                (
+                    input,
+                    overlay.clone(),
+                    tab,
+                    format!("manager_accent_yellow_update_downloading_{tag}"),
+                )
+            })
+        });
+    let scene_rows =
+        scenes::preview_shots(base)
+            .into_iter()
+            .filter_map(|(input, overlay, tab, name)| {
+                let tag = name.strip_prefix("manager_tab_appearance_scenes_rename_")?;
+                Some((
+                    input,
+                    overlay,
+                    tab,
+                    format!("manager_accent_yellow_scenes_rename_{tag}"),
+                ))
+            });
+    for (mut input, overlay, tab, name) in updates.chain(scene_rows) {
+        input.theme_follows_system = false;
+        input.accent_follows_system = true;
+        let path = out_dir.join(format!("{name}.png"));
+        render_manager_preview_png_with(gpu, &input, &overlay, tab, 1.5, &path)?;
+        println!(
+            "[PREVIEW] 已輸出 {} (分頁 {tab} @ 150% 倍率)",
+            path.display()
+        );
+    }
     Ok(())
 }
 
