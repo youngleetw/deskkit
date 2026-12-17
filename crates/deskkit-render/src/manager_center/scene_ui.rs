@@ -491,7 +491,7 @@ unsafe fn paint_rename_field(
             &raw const rr,
             &solid(page.ctx, gallery_paint::search_fill(page.colors))?,
         );
-        stroke_inset_rounded(page.ctx, field, 7.0, page.colors.accent, 1.5)?;
+        stroke_inset_rounded(page.ctx, field, 7.0, page.colors.accent_ui, 1.5)?;
         let draft = ui
             .inline_edit
             .as_mut()
@@ -554,11 +554,11 @@ unsafe fn paint_row_hover(page: &PageCtx<'_>, row: D2D_RECT_F) -> Result<(), Ren
     Ok(())
 }
 
-/// 作用中情境的打勾（系統強調色，與 macOS 選單的勾選一致）。
+/// 作用中情境的打勾（強調色的元件版本：跟隨系統強調色時對卡片至少 3:1，`FP-23`；與 macOS 選單的勾選一致）。
 unsafe fn paint_check(page: &PageCtx<'_>, left: f32, mid_y: f32) -> Result<(), RenderError> {
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        let brush = solid(page.ctx, page.colors.accent)?;
+        let brush = solid(page.ctx, page.colors.accent_ui)?;
         let a = Vector2 {
             X: left + 1.0,
             Y: mid_y,
