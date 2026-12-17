@@ -105,6 +105,10 @@ impl WindowRuntime<'_, '_> {
                 } else if consent_open {
                     self.close_consent(false);
                     self.after_input(hwnd);
+                } else if self.ui.scenes.sheet.is_some() {
+                    // 匯入工作表：Esc = 取消
+                    self.close_import_sheet(super::ManagerImportChoice::Cancel);
+                    self.after_input(hwnd);
                 } else {
                     self.request_close(hwnd, true);
                 }

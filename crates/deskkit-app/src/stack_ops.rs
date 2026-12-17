@@ -386,6 +386,12 @@ impl StackOps {
         self.last = None;
     }
 
+    /// 切換情境或匯入取代桌面（`R-27`）：先前的堆疊操作不能再復原，管理中心的堆疊清單重新同步。
+    pub(super) fn clear_undo(&mut self) {
+        self.invalidate();
+        self.force_view_refresh();
+    }
+
     /// 讓管理中心下次查詢一定拿到最新的清單（變更被拒絕後面板與桌面不同步，`X1`）。
     pub(super) fn force_view_refresh(&mut self) {
         self.view_key = None;

@@ -114,6 +114,124 @@ pub const MANAGER_STACK_REASON_PAUSED: &str = "安全模式暫停中";
 /// 無法顯示的原因：套件已不在電腦上。
 pub const MANAGER_STACK_REASON_MISSING: &str = "套件已移除";
 
+/// 情境（`R-27`）：系統匣子選單與管理中心群組的標題。
+pub const SCENES_TITLE: &str = "情境";
+/// 情境：沒有任何情境（系統匣停用項目與管理中心空狀態的標題）。
+pub const SCENES_EMPTY_TITLE: &str = "尚無情境";
+/// 情境：管理中心空狀態的說明。
+pub const SCENES_EMPTY_BODY: &str =
+    "把目前的桌面儲存為情境，之後就能在「工作」與「居家」之間一鍵切換。";
+/// 情境：系統匣「將目前桌面儲存為情境…」。
+pub const SCENES_SAVE_DESKTOP: &str = "將目前桌面儲存為情境…";
+/// 情境：系統匣「管理情境…」。
+pub const SCENES_MANAGE: &str = "管理情境…";
+/// 情境：每列的小工具數（`{count}`）。
+pub const SCENE_WIDGET_COUNT: &str = "{count} 個小工具";
+/// 情境：列上的「刪除」。
+pub const SCENE_DELETE: &str = "刪除";
+/// 情境：列上的「重新命名」。
+pub const SCENE_RENAME: &str = "重新命名";
+/// 情境：「新增情境」。
+pub const SCENE_ADD: &str = "新增情境…";
+/// 情境：「匯出版面…」。
+pub const SCENE_EXPORT: &str = "匯出版面…";
+/// 情境：「匯入版面…」。
+pub const SCENE_IMPORT: &str = "匯入版面…";
+/// 情境：新增情境的名稱輸入框標題。
+pub const SCENE_NAME_PROMPT_TITLE: &str = "情境名稱";
+/// 情境：列內改名輸入框的無障礙名稱。
+pub const SCENE_RENAME_FIELD: &str = "情境名稱";
+/// 情境：列內改名輸入框的提示文字（空白時）。
+pub const SCENE_RENAME_PLACEHOLDER: &str = "輸入情境名稱";
+/// 情境：列內改名的「儲存」。
+pub const SCENE_RENAME_SAVE: &str = "儲存";
+/// 情境：列內改名的「取消」。
+pub const SCENE_RENAME_CANCEL: &str = "取消";
+/// 情境：列內改名「儲存」的無障礙名稱與說明。
+pub const SCENE_RENAME_SAVE_A11Y: &str = "儲存情境名稱";
+/// 情境：列內改名「儲存」的無障礙說明。
+pub const SCENE_RENAME_SAVE_HELP: &str = "儲存目前輸入的名稱（Enter）";
+/// 情境：列內改名「取消」的無障礙名稱。
+pub const SCENE_RENAME_CANCEL_A11Y: &str = "取消重新命名";
+/// 情境：列內改名「取消」的無障礙說明。
+pub const SCENE_RENAME_CANCEL_HELP: &str = "保留原本的名稱（Esc）";
+/// 情境：輸入框確認按鈕。
+pub const SCENE_NAME_CONFIRM: &str = "儲存 (Enter)";
+/// 情境：預設的新情境名稱（`{n}` 為序號）。
+pub const SCENE_DEFAULT_NAME: &str = "情境 {n}";
+/// 情境：匯入檔案沒有名稱時的預設名稱。
+pub const SCENE_IMPORTED_DEFAULT_NAME: &str = "匯入的版面";
+/// 情境：已切換（`{name}`）。
+pub const SCENE_SWITCHED_NAMED: &str = "已切換到「{name}」";
+/// 情境：已儲存為新情境（`{name}`）。
+pub const SCENE_SAVED_NAMED: &str = "已將目前的桌面儲存為「{name}」";
+/// 情境：已改名（`{name}`）。
+pub const SCENE_RENAMED_NAMED: &str = "已將情境改名為「{name}」";
+/// 情境：已刪除（`{name}`；橫幅附「復原」）。
+pub const SCENE_DELETED_NAMED: &str = "已刪除情境「{name}」";
+/// 情境：已復原刪除。
+pub const SCENE_RESTORED: &str = "已復原情境";
+/// 情境：已達上限。
+pub const SCENE_LIMIT_REACHED: &str = "最多可以建立 12 個情境。請先刪除不需要的情境。";
+/// 情境：設定寫入太久、取消了切換或匯入（桌面維持原狀）。
+pub const SCENE_APPLY_TIMED_OUT: &str = "寫入小工具設定花了太久，已取消套用。桌面維持原本的樣子。";
+/// 情境：已達上限時「新增情境…」旁的說明。
+pub const SCENE_LIMIT_CAPTION: &str = "最多 12 個情境";
+/// 情境：名稱是空的。
+pub const SCENE_NAME_EMPTY: &str = "請輸入情境名稱。";
+/// 情境：已經有同名的情境。
+pub const SCENE_NAME_DUPLICATE: &str = "已經有同名的情境。";
+/// 匯出成功。
+pub const LAYOUT_EXPORTED: &str = "已匯出版面。密碼與帳號連線不會匯出，需要在新電腦上重新登入。";
+/// 匯出：「另存新檔」對話框標題。
+pub const LAYOUT_EXPORT_DIALOG_TITLE: &str = "匯出 DeskKit 版面";
+/// 匯入：「開啟」對話框標題。
+pub const LAYOUT_IMPORT_DIALOG_TITLE: &str = "匯入 DeskKit 版面";
+/// 檔案類型篩選的名稱。
+pub const LAYOUT_FILE_TYPE: &str = "DeskKit 版面 (*.deskkitlayout)";
+/// 匯出的預設檔名（`{date}` 為 `YYYY-MM-DD`）。
+pub const LAYOUT_DEFAULT_FILE_NAME: &str = "DeskKit 版面 {date}.deskkitlayout";
+/// 匯入工作表標題（`{name}`）。
+pub const LAYOUT_IMPORT_SHEET_TITLE: &str = "要匯入「{name}」嗎？";
+/// 匯入工作表說明（`{count}`）。
+pub const LAYOUT_IMPORT_SHEET_BODY: &str = "包含 {count} 個小工具。";
+/// 匯入工作表說明的第二句：取代後可以復原、密碼不會匯入。
+pub const LAYOUT_IMPORT_SHEET_NOTE: &str =
+    "取代目前的桌面後可以復原。密碼與帳號連線需要在這台電腦上重新登入。";
+/// 匯入工作表：取消。
+pub const LAYOUT_IMPORT_CANCEL: &str = "取消";
+/// 匯入工作表：加入為情境。
+pub const LAYOUT_IMPORT_AS_SCENE: &str = "加入為情境";
+/// 匯入工作表：取代目前的桌面（預設按鈕）。
+pub const LAYOUT_IMPORT_REPLACE: &str = "取代目前的桌面";
+/// 已以匯入的版面取代桌面（橫幅附「復原」）。
+pub const SCENE_IMPORTED: &str = "已匯入版面";
+/// 已把匯入的版面加入為情境（`{name}`）。
+pub const LAYOUT_IMPORTED_AS_SCENE_NAMED: &str = "已將「{name}」加入為情境";
+/// 已復原匯入。
+pub const LAYOUT_IMPORT_UNDONE: &str = "已復原匯入前的桌面";
+/// 匯入錯誤：無法讀取或格式錯誤。
+pub const LAYOUT_ERROR_UNREADABLE: &str =
+    "無法讀取這個版面檔案。檔案可能已損毀，或不是 DeskKit 的版面檔案。";
+/// 匯入錯誤：檔案太大。
+pub const LAYOUT_ERROR_TOO_LARGE: &str = "這個版面檔案太大，無法匯入。";
+/// 匯入錯誤：較新版本。
+pub const LAYOUT_ERROR_NEWER: &str = "這個版面是用較新版本的 DeskKit 建立的。請先更新 DeskKit。";
+/// 匯出錯誤：無法寫入。
+pub const LAYOUT_ERROR_WRITE: &str = "無法儲存版面檔案。請確認你可以寫入該資料夾。";
+/// 匯入補充：有 3 個以內的小工具尚未安裝（`{count}`、`{names}` 以「、」分隔）。
+pub const LAYOUT_MISSING_FEW: &str = "有 {count} 個小工具尚未安裝：{names}。";
+/// 匯入補充：超過 3 個小工具尚未安裝（`{names}` 為前 3 個，`{count}` 為總數）。
+pub const LAYOUT_MISSING_MANY: &str = "{names}等 {count} 個小工具尚未安裝。";
+/// 名稱清單的分隔符號。
+pub const NAME_LIST_SEPARATOR: &str = "、";
+/// 匯入工作表：取代後會移除目前桌面上的小工具（`{count}`）。
+pub const LAYOUT_IMPORT_SHEET_REMOVES: &str = "取代後，目前桌面上的 {count} 個小工具會移除。";
+/// 匯入補充：有小工具放不下（`{count}`）。
+pub const LAYOUT_UNPLACED: &str = "有 {count} 個小工具在這台電腦的螢幕上放不下。";
+/// 匯出或匯入進行中。
+pub const LAYOUT_BUSY: &str = "正在處理版面檔案，請稍候…";
+
 /// 代入文案範本的名稱最多幾個字（超過以「…」結尾，範本的「」等標點保持完整）。
 pub const NAME_IN_TEMPLATE_MAX_CHARS: usize = 12;
 

@@ -19,10 +19,10 @@ use super::gallery_paint::{CAT_PILL_RADIUS, GALLERY_LIST_TOP, SEARCH_KEY, SEARCH
 use super::tone_model::{SWATCH_DIAMETER, ToneTarget};
 use super::{
     CARD_PAD, DESKTOP_TOGGLE_ROWS, HitId, HitZone, MANAGER_FIRST_WIDGET_TAB, MANAGER_HEIGHT_DIP,
-    MANAGER_TAB_GALLERY, MANAGER_WIDTH_DIP, ManagerConsentView, ManagerUiState,
-    SIDEBAR_LIST_BOTTOM_INSET, SIDEBAR_LIST_TOP, SIDEBAR_PILL_RADIUS, SIDEBAR_ROW_H,
-    SIDEBAR_WIDTH_DIP, STEPPER_H, SYS_NAV_LABELS, THEME_SEG_LABELS, TOGGLE_H, TOGGLE_W,
-    compute_max_content_scroll, compute_max_sidebar_scroll, is_sensitive_config_key,
+    MANAGER_TAB_GALLERY, MANAGER_WIDTH_DIP, ManagerConsentView, ManagerImportChoice,
+    ManagerUiState, SIDEBAR_LIST_BOTTOM_INSET, SIDEBAR_LIST_TOP, SIDEBAR_PILL_RADIUS,
+    SIDEBAR_ROW_H, SIDEBAR_WIDTH_DIP, STEPPER_H, SYS_NAV_LABELS, THEME_SEG_LABELS, TOGGLE_H,
+    TOGGLE_W, compute_max_content_scroll, compute_max_sidebar_scroll, is_sensitive_config_key,
     manager_action_indices, sidebar_sys_y, size_label_zh, split_label_unit, theme_to_seg_index,
 };
 use crate::focus::{FocusItem, FocusRect, sort_reading_order};
@@ -345,7 +345,65 @@ fn hit_key(hit: &HitId) -> String {
         HitId::StackAutoRotate(s) => format!("stack{s}:rotate"),
         HitId::StackDissolve(s) => format!("stack{s}:dissolve"),
         HitId::StackUndo => "stack:undo".to_string(),
+        HitId::SceneSwitch(i) => format!("scene{i}"),
+        HitId::SceneRename(i) => format!("scene{i}:rename"),
+        HitId::SceneDelete(i) => format!("scene{i}:delete"),
+        HitId::SceneAdd => "scenes:add".to_string(),
+        HitId::SceneExport => "scenes:export".to_string(),
+        HitId::SceneImport => "scenes:import".to_string(),
+        HitId::SceneSheet(choice) => scene_sheet_key(*choice),
+        HitId::SceneUndo => "undo:scene".to_string(),
     }
+}
+
+/// 列內編輯的是情境名稱（`R-27`），不是小工具設定。
+fn renaming_scene(ui: &ManagerUiState) -> bool {
+    ui.inline_edit.as_ref().is_some_and(|e| e.scene.is_some())
+}
+
+/// 匯入工作表按鈕的焦點鍵。
+fn scene_sheet_key(choice: ManagerImportChoice) -> String {
+    match choice {
+        ManagerImportChoice::Cancel => "scene-sheet:cancel",
+        ManagerImportChoice::AddAsScene => "scene-sheet:add",
+        ManagerImportChoice::ReplaceDesktop => "scene-sheet:replace",
+    }
+    .to_string()
+}
+
+/// 「情境」群組與匯入工作表的控制項（`R-27`）：名稱帶上情境名稱。
+fn describe_scene_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
+    use deskkit_common::ui_copy;
+    let scene = |i: usize| ui.scenes.view.scenes.get(i);
+    let name = |i: usize| scene(i).map(|s| s.name.clone()).unwrap_or_default();
+    let d = match hit {
+        HitId::SceneSwitch(i) => {
+            let row = scene(*i)?;
+            let mut d = Description::radio(
+                row.name.clone(),
+                row.active,
+                radio_group("group:scenes".to_string(), ui_copy::SCENES_TITLE),
+            );
+            d.help = super::ManagerScenesView::count_caption(row.widget_count);
+            d
+        }
+        HitId::SceneRename(i) => {
+            Description::button(format!("{}：{}", ui_copy::SCENE_RENAME, name(*i)), "")
+        }
+        HitId::SceneDelete(i) => {
+            Description::button(format!("{}：{}", ui_copy::SCENE_DELETE, name(*i)), "")
+        }
+        HitId::SceneAdd => Description::button(ui_copy::SCENE_ADD, ui_copy::SCENES_SAVE_DESKTOP),
+        HitId::SceneExport => Description::button(ui_copy::SCENE_EXPORT, ""),
+        HitId::SceneImport => Description::button(ui_copy::SCENE_IMPORT, ""),
+        HitId::SceneSheet(choice) => Description::button(choice.label(), ""),
+        HitId::SceneUndo => Description::button(
+            ui_copy::TOAST_UNDO,
+            ui.status_banner.clone().unwrap_or_default(),
+        ),
+        _ => return None,
+    };
+    Some(d)
 }
 
 /// 「堆疊」群組的控制項（`FP-70`）：名稱帶上成員名稱，螢幕閱讀器不必看畫面也知道在操作哪一個。
@@ -815,6 +873,14 @@ fn describe_package_button(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
                 "切換輸入欄位中的遮罩顯示",
             )
         }
+        HitId::InlineEditCommit if renaming_scene(ui) => Description::button(
+            deskkit_common::ui_copy::SCENE_RENAME_SAVE_A11Y,
+            deskkit_common::ui_copy::SCENE_RENAME_SAVE_HELP,
+        ),
+        HitId::InlineEditCancel if renaming_scene(ui) => Description::button(
+            deskkit_common::ui_copy::SCENE_RENAME_CANCEL_A11Y,
+            deskkit_common::ui_copy::SCENE_RENAME_CANCEL_HELP,
+        ),
         HitId::InlineEditCommit => Description::button("儲存設定", "儲存目前輸入的內容（Enter）"),
         HitId::InlineEditCancel => Description::button("取消編輯", "放棄修改並關閉輸入欄（Esc）"),
         HitId::ConsentInstall => Description::button("安裝", "只安裝你信任的來源"),
@@ -1062,6 +1128,7 @@ fn describe(ui: &ManagerUiState, hit: &HitId) -> Description {
         .or_else(|| describe_widget_control(ui, hit))
         .or_else(|| describe_tone_control(ui, hit))
         .or_else(|| describe_stack_control(ui, hit))
+        .or_else(|| describe_scene_control(ui, hit))
         .unwrap_or_else(|| Description::button(hit_key(hit), ""))
 }
 
@@ -1411,6 +1478,19 @@ pub fn collect_items(ui: &ManagerUiState) -> Vec<A11yItem> {
         dedupe_keys(&mut out);
         return out;
     }
+    if ui.scenes.sheet.is_some() {
+        // 匯入工作表（`R-27`）：與同意面板一樣，焦點限制在工作表內
+        out.extend(ui.info_zones.iter().map(|z| text_item(z, Region::Dialog)));
+        out.extend(
+            ui.hits
+                .iter()
+                .filter(|z| matches!(z.id, HitId::SceneSheet(_)))
+                .map(|z| hit_item(ui, z, Region::Dialog, true)),
+        );
+        sort_items(&mut out);
+        dedupe_keys(&mut out);
+        return out;
+    }
     // 依 Windows 右上角視覺順序（由左至右：最小化 → 最大化／還原 → 關閉，對應 B12）
     for chrome_id in [
         HitId::MinimizeButton,
@@ -1497,7 +1577,15 @@ pub fn focus_items(items: &[A11yItem]) -> Vec<FocusItem<String>> {
 pub fn refresh(ui: &mut ManagerUiState) {
     ui.a11y_items = collect_items(ui);
     let items = focus_items(&ui.a11y_items);
-    let dialog_default = ui.consent.is_some().then(|| CONSENT_CANCEL_KEY.to_string());
+    let dialog_default = if ui.consent.is_some() {
+        Some(CONSENT_CANCEL_KEY.to_string())
+    } else {
+        // 匯入工作表的預設按鈕是「取代目前的桌面」（可復原）
+        ui.scenes
+            .sheet
+            .is_some()
+            .then(|| scene_sheet_key(ManagerImportChoice::ReplaceDesktop))
+    };
     let _ = ui.focus.sync(&items, dialog_default.as_ref());
 }
 
@@ -1560,6 +1648,25 @@ pub fn consent_detail_lines(view: &ManagerConsentView) -> Vec<String> {
 /// 同意面板的標題。
 pub fn consent_title(view: &ManagerConsentView) -> String {
     format!("要安裝「{}」嗎？", view.summary.name)
+}
+
+/// 匯入工作表的標題與說明（螢幕閱讀器朗讀）。
+pub fn scene_sheet_info_zones(title: &str, body: &str, sheet: FocusRect) -> Vec<InfoZone> {
+    vec![InfoZone {
+        key: "scene-sheet:title".to_string(),
+        name: title.to_string(),
+        help: format!(
+            "{body}{}",
+            deskkit_common::ui_copy::LAYOUT_IMPORT_SHEET_NOTE
+        ),
+        rect: FocusRect::new(
+            sheet.left + 22.0,
+            sheet.top + 20.0,
+            sheet.right - 22.0,
+            sheet.top + 42.0,
+        ),
+        live: false,
+    }]
 }
 
 /// 同意面板繪製後的資訊區域：標題（含版本、作者、來源）與每一列權限。

@@ -87,6 +87,11 @@ const CMD_THEME_HIGH_CONTRAST: usize = 1013;
 const CMD_RESET_LAYOUT: usize = 1020;
 const CMD_UNDO_STACK: usize = 1030;
 const CMD_QUIT: usize = 1099;
+/// 情境（`R-27`）：子選單中的第 n 個情境為 `CMD_SCENE_FIRST + n`（最多 12 個）。
+const CMD_SCENE_FIRST: usize = 1200;
+const CMD_SCENE_LAST: usize = 1211;
+const CMD_SCENE_SAVE_DESKTOP: usize = 1214;
+const CMD_SCENE_MANAGE: usize = 1215;
 
 /// 系統匣選單、全域快捷鍵、`WM_DISPLAYCHANGE` 或 `TaskbarCreated` 產生的控制事件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +145,12 @@ pub enum TrayCommand {
     /// 不是使用者主動要求的結束（`deskkit-app --quit`——安裝與移除腳本用——或 `WM_ENDSESSION` 確定
     /// 登出／關機）：寫入資料後結束，**絕不**交給更新程式
     QuitForMaintenance,
+    /// 切換到「情境」子選單中的第 n 個情境（`R-27`）
+    SwitchScene(u8),
+    /// 「將目前桌面儲存為情境…」
+    SaveSceneFromDesktop,
+    /// 「管理情境…」：開啟管理中心的「外觀與螢幕」
+    OpenScenes,
 }
 
 /// 與結束相關的視窗訊息分類（純邏輯，便於測試）。
@@ -220,6 +231,9 @@ struct TrayState {
     /// 可復原的堆疊操作：(選單文字, 到期時間, 操作識別)（`FP-95`；`None` = 沒有）
     stack_undo: Option<(String, Instant, u64)>,
     custom_icon: HICON,
+    /// 情境名稱（子選單）與作用中的索引（`R-27`）
+    scenes: Vec<String>,
+    active_scene: Option<usize>,
     /// 系統匣圖示目前是否已註冊（`TaskbarCreated` 重新註冊時更新）
     icon_added: Cell<bool>,
     queue: RefCell<VecDeque<TrayCommand>>,
@@ -369,6 +383,8 @@ impl SystemTrayHost {
                 theme_auto: false,
                 stack_undo: None,
                 custom_icon,
+                scenes: Vec::new(),
+                active_scene: None,
                 icon_added: Cell::new(false),
                 notification_opens_updates: Cell::new(false),
                 queue: RefCell::new(VecDeque::new()),
@@ -466,6 +482,20 @@ impl SystemTrayHost {
                 if !same {
                     state.stack_undo = undo.map(|(label, at, op)| (label.to_string(), at, op));
                 }
+            }
+        }
+    }
+
+    /// 同步「情境」子選單（名稱與作用中的索引；沒變時不改）。
+    pub fn set_scenes(&mut self, names: &[String], active: Option<usize>) {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
+        unsafe {
+            if !self.state_ptr.is_null() {
+                let state = &mut *self.state_ptr;
+                if state.scenes != names {
+                    state.scenes = names.to_vec();
+                }
+                state.active_scene = active;
             }
         }
     }
@@ -924,6 +954,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
         );
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let scenes_menu = append_scenes_submenu(menu, state);
         let _ = AppendMenuW(menu, MF_STRING, CMD_RESET_LAYOUT, &rearrange_label);
         let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("結束 DeskKit"));
 
@@ -938,6 +969,8 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
             hwnd,
             None,
         );
+        // 子選單隨父選單一起銷毀（`DestroyMenu` 遞迴銷毀子選單）
+        let _ = scenes_menu;
         let _ = DestroyMenu(menu);
 
         let cmd = match usize::try_from(chosen.0).unwrap_or(0) {
@@ -954,6 +987,11 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
             CMD_RESET_LAYOUT => Some(TrayCommand::ResetLayout),
             CMD_UNDO_STACK => undo_op.map(TrayCommand::UndoStackOp),
             CMD_QUIT => Some(TrayCommand::Quit),
+            id @ CMD_SCENE_FIRST..=CMD_SCENE_LAST => u8::try_from(id - CMD_SCENE_FIRST)
+                .ok()
+                .map(TrayCommand::SwitchScene),
+            CMD_SCENE_SAVE_DESKTOP => Some(TrayCommand::SaveSceneFromDesktop),
+            CMD_SCENE_MANAGE => Some(TrayCommand::OpenScenes),
             _ => None,
         };
         if let Some(c) = cmd {
@@ -972,6 +1010,55 @@ pub fn tray_undo_item(
 ) -> Option<(&str, bool, u64)> {
     undo.filter(|&(_, expires, _)| now <= expires)
         .map(|(label, _, op)| (label, !locked, op))
+}
+
+/// 附加「情境」子選單（`R-27`）：情境名稱為單選項目（作用中者打勾），沒有情境時為停用的「尚無情境」，
+/// 分隔線後是「將目前桌面儲存為情境…」與「管理情境…」。回傳子選單（建立失敗時為 `None`）。
+unsafe fn append_scenes_submenu(
+    menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+    state: &TrayState,
+) -> Option<windows::Win32::UI::WindowsAndMessaging::HMENU> {
+    use deskkit_common::ui_copy;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CheckMenuRadioItem, MF_BYCOMMAND, MF_GRAYED, MF_POPUP,
+    };
+    // SAFETY: 子選單附加到 `menu` 後由父選單擁有，`DestroyMenu(menu)` 時一併銷毀；字串存活至呼叫返回。
+    unsafe {
+        let sub = CreatePopupMenu().ok()?;
+        if state.scenes.is_empty() {
+            let empty = HSTRING::from(ui_copy::SCENES_EMPTY_TITLE);
+            let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &empty);
+        }
+        let last = CMD_SCENE_LAST - CMD_SCENE_FIRST;
+        for (i, name) in state.scenes.iter().enumerate().take(last + 1) {
+            // `&` 在選單中是快速鍵標記：名稱中的 `&` 以 `&&` 顯示原字
+            let label = HSTRING::from(name.replace('&', "&&"));
+            let _ = AppendMenuW(sub, MF_STRING, CMD_SCENE_FIRST + i, &label);
+        }
+        if let Some(active) = state.active_scene.filter(|a| *a <= last) {
+            let first = u32::try_from(CMD_SCENE_FIRST).unwrap_or(0);
+            let count = u32::try_from(state.scenes.len().min(last + 1)).unwrap_or(0);
+            let _ = CheckMenuRadioItem(
+                sub,
+                first,
+                first + count.saturating_sub(1),
+                first + u32::try_from(active).unwrap_or(0),
+                MF_BYCOMMAND.0,
+            );
+        }
+        let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+        let save = HSTRING::from(ui_copy::SCENES_SAVE_DESKTOP);
+        let manage = HSTRING::from(ui_copy::SCENES_MANAGE);
+        let _ = AppendMenuW(sub, MF_STRING, CMD_SCENE_SAVE_DESKTOP, &save);
+        let _ = AppendMenuW(sub, MF_STRING, CMD_SCENE_MANAGE, &manage);
+        let title = HSTRING::from(ui_copy::SCENES_TITLE);
+        if AppendMenuW(menu, MF_POPUP, sub.0 as usize, &title).is_err() {
+            // 沒有掛上父選單：不會隨父選單銷毀，自己釋放
+            let _ = DestroyMenu(sub);
+            return None;
+        }
+        Some(sub)
+    }
 }
 
 /// 若本行程已開啟管理中心視窗，把它帶到前景並回傳 `true`。

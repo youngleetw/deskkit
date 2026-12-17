@@ -101,6 +101,7 @@ mod gallery_paint;
 mod gallery_runtime;
 mod inline_field;
 mod keyboard;
+mod scene_ui;
 mod search_field;
 mod stack_ui;
 mod tone_model;
@@ -730,7 +731,14 @@ pub enum ManagerHostEvent<'a> {
     PollInstallRequest(&'a mut Option<PathBuf>),
     /// 詢問宿主是否要求顯示「軟體更新」（系統匣「檢查更新…」或點擊更新通知）；為真時切到「套件與診斷」並捲到該卡片
     PollShowUpdates(&'a mut bool),
+    /// 定期向宿主索取「情境」清單（`R-27`）。第一個值為管理中心看過的版本：宿主只在版本不同時填入
+    QueryScenes(u64, &'a mut Option<ManagerScenesView>),
+    /// 使用者對情境的操作（切換、新增、改名、刪除、匯出、匯入與復原；結果以下次 `QueryScenes` 回報）
+    SceneCommand(ManagerSceneCommand),
 }
+
+/// 以 [`ManagerCenterInput::initial_widget_id`] 指定此值時開啟「外觀與螢幕」（系統匣「管理情境…」）。
+pub const MANAGER_FOCUS_APPEARANCE: &str = "@appearance";
 
 /// 移除後可「復原」的時間（提示列至少顯示這麼久，讓使用者有時間看到並反應）。
 pub const UNDO_REMOVAL_WINDOW: Duration = Duration::from_secs(20);
@@ -764,10 +772,16 @@ pub struct ManagerHostCallbacks<'a> {
     pub pick_font_file: &'a mut dyn FnMut(isize) -> Option<PathBuf>,
     /// 彈出原生 Windows 資料夾選擇器以挑選診斷包存放位置（帶入父視窗代碼確保模態鎖定）
     pub pick_export_folder: &'a mut dyn FnMut(isize) -> Option<PathBuf>,
+    /// 彈出原生 Windows「另存新檔」（`true`，匯出版面）或「開啟」（`false`，匯入版面）對話框（`R-27`）
+    pub pick_layout_file: &'a mut dyn FnMut(isize, bool) -> Option<PathBuf>,
     /// 處理管理中心即時變更與桌面背景影格推進（`DesktopTick` 回傳 `true` 表示有拖移或彈簧動畫進行中）
     pub on_event: &'a mut dyn FnMut(ManagerHostEvent<'_>) -> bool,
 }
 
+pub use scene_ui::{
+    ManagerImportChoice, ManagerImportPrompt, ManagerSceneCommand, ManagerSceneMessage,
+    ManagerSceneRow, ManagerScenesView,
+};
 pub use stack_ui::{
     ManagerStackEdit, ManagerStackMember, ManagerStackNotice, ManagerStackNoticeKind,
     ManagerStackUndo, ManagerStackView, ManagerStacksUpdate,
@@ -899,6 +913,22 @@ enum HitId {
     StackDissolve(usize),
     /// 「堆疊」群組：「已解散堆疊 · 復原」
     StackUndo,
+    /// 「情境」群組：切換到第 n 個情境（`R-27`）
+    SceneSwitch(usize),
+    /// 「情境」群組：重新命名第 n 個情境
+    SceneRename(usize),
+    /// 「情境」群組：刪除第 n 個情境
+    SceneDelete(usize),
+    /// 「情境」群組：新增情境（把目前的桌面存成情境）
+    SceneAdd,
+    /// 「情境」群組：匯出版面…
+    SceneExport,
+    /// 「情境」群組：匯入版面…
+    SceneImport,
+    /// 匯入工作表的按鈕
+    SceneSheet(ManagerImportChoice),
+    /// 刪除情境或匯入後的「復原」
+    SceneUndo,
 }
 
 /// 剛解除安裝、仍可復原的小工具。
@@ -1196,6 +1226,8 @@ struct InlineEditState {
     draft: String,
     /// 本幀繪製之輸入框 DIP 範圍（供原生分層 `EDIT` 子視窗定位）
     field_rect: Option<crate::focus::FocusRect>,
+    /// 正在列內改名的情境 ID（`R-27`；此時 `w_idx`／`key` 不使用）
+    scene: Option<String>,
 }
 
 /// 需呼叫系統模態檔案／資料夾／輸入對話框的延遲工作（於 `WndProc` 外執行，避免重入別名並維持桌面小工具運作，對應 A1）。
@@ -1217,6 +1249,14 @@ enum PendingModal {
     ActionPrompt {
         w_idx: usize,
         action: WidgetActionDecl,
+    },
+    /// 新增情境：輸入名稱（預填不重複的預設名稱）
+    AddScene {
+        name: String,
+    },
+    /// 匯出（`save = true`）或匯入版面的系統檔案對話框
+    PickLayout {
+        save: bool,
     },
 }
 
@@ -1254,6 +1294,8 @@ struct ManagerUiState {
     undo_font: Option<PendingFontUndo>,
     /// 剛執行的「重新排列小工具」復原視窗
     undo_layout: Option<PendingLayoutUndo>,
+    /// 「情境」群組、匯入工作表與它們的「復原」（`R-27`）
+    scenes: scene_ui::SceneUiState,
     locked: bool,
     hidden_all: bool,
     sonoma_fade: bool,
@@ -1569,6 +1611,7 @@ impl ManagerUiState {
             undo_category: None,
             undo_font: None,
             undo_layout: None,
+            scenes: scene_ui::SceneUiState::default(),
             locked: input.locked,
             hidden_all: input.hidden_all,
             sonoma_fade: input.sonoma_fade,
@@ -2180,6 +2223,9 @@ const fn seg_index_to_theme(idx: usize, current: ThemeMode) -> (bool, ThemeMode)
 
 /// 開啟時的分頁：指定了小工具且存在時切到它的設定頁，否則為小工具庫（歡迎說明也在那裡）。
 fn initial_tab_for(input: &ManagerCenterInput) -> usize {
+    if input.initial_widget_id.as_deref() == Some(MANAGER_FOCUS_APPEARANCE) {
+        return MANAGER_TAB_APPEARANCE;
+    }
     input
         .initial_widget_id
         .as_deref()
@@ -3397,6 +3443,7 @@ impl WindowRuntime<'_, '_> {
         let undo_category = self.ui.undo_category.take();
         let undo_font = self.ui.undo_font.take();
         let undo_layout = self.ui.undo_layout.take();
+        let scenes = std::mem::take(&mut self.ui.scenes);
         // 「+」的連按防護與目前的滑過狀態：重新整理後保留（否則連按兩下的第二下會再放一個）
         let last_instance_add = self.ui.last_instance_add;
         let hovered = self.ui.hovered.take();
@@ -3440,6 +3487,7 @@ impl WindowRuntime<'_, '_> {
         self.ui.undo_category = undo_category;
         self.ui.undo_font = undo_font;
         self.ui.undo_layout = undo_layout;
+        self.ui.scenes = scenes;
         self.ui.last_instance_add = last_instance_add;
         self.ui.hovered = hovered;
         self.ui.font_links_expanded = font_links_expanded;
@@ -3475,6 +3523,7 @@ impl WindowRuntime<'_, '_> {
         self.ui.undo_category = None;
         self.ui.undo_font = None;
         self.ui.undo_layout = None;
+        self.ui.scenes.undo = None;
     }
 
     /// 復原期限已過（且已離開原分頁）時收起「復原」按鈕與訊息；有改變時回傳 `true`（需要重繪）。
@@ -3553,11 +3602,22 @@ impl WindowRuntime<'_, '_> {
             self.ui.undo_layout = None;
             changed = true;
         }
+        if self
+            .ui
+            .scenes
+            .undo
+            .as_ref()
+            .is_some_and(|u| should_expire_undo(u.origin_tab, u.left_origin, u.until, tab, now))
+        {
+            self.ui.scenes.undo = None;
+            changed = true;
+        }
         if changed
             && self.ui.undo.is_none()
             && self.ui.undo_category.is_none()
             && self.ui.undo_font.is_none()
             && self.ui.undo_layout.is_none()
+            && self.ui.scenes.undo.is_none()
         {
             self.ui.status_banner = None;
         }
@@ -3803,6 +3863,14 @@ impl WindowRuntime<'_, '_> {
             | HitId::ConsentCancel => {
                 self.handle_feedback_click(&hit);
             }
+            HitId::SceneRename(i) => self.open_scene_rename(hwnd, i),
+            HitId::SceneSwitch(_)
+            | HitId::SceneDelete(_)
+            | HitId::SceneAdd
+            | HitId::SceneExport
+            | HitId::SceneImport
+            | HitId::SceneSheet(_)
+            | HitId::SceneUndo => self.handle_scene_click(&hit),
             HitId::ToggleLocked => {
                 self.ui.locked = !self.ui.locked;
                 self.ui.animating = true;
@@ -4146,6 +4214,7 @@ impl WindowRuntime<'_, '_> {
             revealed: false,
             draft: initial.clone(),
             field_rect: None,
+            scene: None,
         });
         if self.inline_field.is_none() {
             self.inline_field = inline_field::InlineTextField::create(hwnd);
@@ -4203,6 +4272,10 @@ impl WindowRuntime<'_, '_> {
         }
         self.ui.inline_visible = false;
         search_field::focus_window(hwnd);
+        if let Some(scene_id) = edit.scene {
+            self.commit_scene_rename(scene_id, &raw);
+            return false;
+        }
         let trimmed = raw.trim().to_string();
         let Some(entry) = self.ui.widgets.get_mut(edit.w_idx) else {
             return false;
@@ -4240,7 +4313,11 @@ impl WindowRuntime<'_, '_> {
             self.ui.inline_visible = false;
             return;
         };
-        let expected_tab = MANAGER_FIRST_WIDGET_TAB + edit.w_idx;
+        let expected_tab = if edit.scene.is_some() {
+            MANAGER_TAB_APPEARANCE
+        } else {
+            MANAGER_FIRST_WIDGET_TAB + edit.w_idx
+        };
         let visible_rect = edit.field_rect.filter(|r| {
             self.ui.active_tab == expected_tab
                 && self.ui.consent.is_none()
@@ -4910,6 +4987,11 @@ impl WindowRuntime<'_, '_> {
                 u.left_origin = true;
             }
         }
+        if let Some(u) = self.ui.scenes.undo.as_mut() {
+            if u.origin_tab == prev_tab {
+                u.left_origin = true;
+            }
+        }
         // 切頁時收合列內編輯並隱藏原生輸入欄
         self.ui.inline_edit = None;
         if let Some(field) = self.inline_field.as_mut() {
@@ -5112,6 +5194,7 @@ pub fn show_manager_center(
         pick_package_file,
         pick_font_file,
         pick_export_folder,
+        pick_layout_file,
         on_event,
     } = callbacks;
 
@@ -5345,6 +5428,8 @@ pub fn show_manager_center(
 
         {
             let mut runtime = slot.runtime.borrow_mut();
+            // 第一個畫格就有情境清單（不先閃過空狀態）
+            let _ = runtime.poll_scenes(Instant::now());
             runtime.redraw(hwnd);
             if let Presenter::Composition(host) = &runtime.presenter {
                 host.play_entrance();
@@ -5529,6 +5614,26 @@ pub fn show_manager_center(
                         rt.ui.last_frame = Instant::now();
                         rt.redraw(hwnd);
                     }
+                    modal @ (PendingModal::AddScene { .. } | PendingModal::PickLayout { .. }) => {
+                        let dark_mode = !matches!(slot.runtime.borrow().ui.theme, ThemeMode::Light);
+                        let result = scene_ui::run_scene_modal(
+                            modal,
+                            (hwnd.0 as isize, dark_mode),
+                            &mut *prompt_text,
+                            &mut *pick_layout_file,
+                        );
+                        let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
+                        if slot.runtime.borrow().done {
+                            break;
+                        }
+                        let _ = SetForegroundWindow(hwnd);
+                        let mut rt = slot.runtime.borrow_mut();
+                        if let Some(result) = result {
+                            rt.apply_scene_modal(result);
+                        }
+                        rt.ui.last_frame = Instant::now();
+                        rt.redraw(hwnd);
+                    }
                 }
                 continue;
             }
@@ -5549,6 +5654,7 @@ pub fn show_manager_center(
                         | runtime.poll_update()
                         | runtime.expire_undo(Instant::now())
                         | runtime.poll_stacks(Instant::now())
+                        | runtime.poll_scenes(Instant::now())
                     {
                         runtime.ui.last_frame = Instant::now();
                         runtime.redraw(hwnd);
@@ -5581,6 +5687,8 @@ pub fn show_manager_center(
             let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
             runtime.ui.hover_preview_ready = false;
             // 同意面板開著就關閉視窗 = 取消安裝（宿主丟棄待安裝工作）
+            // 匯入工作表開著就關閉視窗 = 取消匯入
+            runtime.close_import_sheet(ManagerImportChoice::Cancel);
             if runtime.ui.consent.is_some() {
                 runtime.ui.consent = None;
                 let mut ignored_err = None;
@@ -5698,6 +5806,12 @@ pub struct ManagerPreviewOverlay {
     pub hover_gallery_preview: Option<(String, WidgetSize)>,
     /// 預覽縮圖剛產生、在骨架佔位框上淡入到這個進度（0–1；`None` 為已完成，`FP-15`）
     pub thumb_fade: Option<f32>,
+    /// 預覽「情境」群組（`R-27`）：宿主回報的清單、匯入工作表與訊息
+    pub scenes: Option<ManagerScenesView>,
+    /// 預覽滑鼠停在第 n 個情境上（顯示「重新命名」與「刪除」）
+    pub scene_hover_row: Option<usize>,
+    /// 預覽第 n 個情境正在列內改名
+    pub scene_rename_row: Option<usize>,
 }
 
 /// 預覽圖要示範鍵盤焦點環的控制項。
@@ -5847,26 +5961,7 @@ fn preview_ui_state(
     }
     ui.font_links_expanded = overlay.expand_font_links;
     if let Some(edit_key) = &overlay.inline_edit_key {
-        if tab >= MANAGER_FIRST_WIDGET_TAB {
-            let w_idx = tab - MANAGER_FIRST_WIDGET_TAB;
-            if let Some(entry) = ui.widgets.get(w_idx) {
-                let sensitive = is_sensitive_config_key(edit_key);
-                let draft = entry
-                    .config_values
-                    .get(edit_key)
-                    .filter(|s| !s.trim().is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| "https://calendar.example/private.ics".to_string());
-                ui.inline_edit = Some(InlineEditState {
-                    w_idx,
-                    key: edit_key.clone(),
-                    sensitive,
-                    revealed: false,
-                    draft,
-                    field_rect: None,
-                });
-            }
-        }
+        preview_inline_edit(&mut ui, edit_key, tab);
     }
     ui
 }
@@ -5903,6 +5998,31 @@ unsafe fn paint_preview_frame(
     Ok(())
 }
 
+/// `--render-preview`：單一小工具設定頁的列內文字編輯（指定 `config` 欄位鍵名）。
+fn preview_inline_edit(ui: &mut ManagerUiState, edit_key: &str, tab: usize) {
+    if tab < MANAGER_FIRST_WIDGET_TAB {
+        return;
+    }
+    let w_idx = tab - MANAGER_FIRST_WIDGET_TAB;
+    if let Some(entry) = ui.widgets.get(w_idx) {
+        let draft = entry
+            .config_values
+            .get(edit_key)
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| "https://calendar.example/private.ics".to_string());
+        ui.inline_edit = Some(InlineEditState {
+            w_idx,
+            key: edit_key.to_string(),
+            sensitive: is_sensitive_config_key(edit_key),
+            revealed: false,
+            draft,
+            field_rect: None,
+            scene: None,
+        });
+    }
+}
+
 /// 同 [`render_manager_preview_png`]，另外套用 `overlay` 指定的執行期狀態（復原橫幅、安裝進行中）。
 ///
 /// # Errors
@@ -5917,6 +6037,7 @@ pub fn render_manager_preview_png_with(
 ) -> Result<(), RenderError> {
     let scale = dpi_scale.max(0.5);
     let mut ui = preview_ui_state(input, overlay, tab, scale);
+    scene_ui::apply_preview_overlay(&mut ui, overlay, tab);
     if let Some(sz) = overlay.window_size_dip {
         let (rw, rh) = clamp_manager_window_dip(Some(sz));
         ui.window_width_dip = rw;
@@ -6372,7 +6493,7 @@ unsafe extern "system" fn manager_wndproc(
                         rt.ui.window_height_dip,
                         rt.ui.window_maximized,
                         has_interactive,
-                        rt.ui.consent.is_some(),
+                        rt.ui.consent.is_some() || rt.ui.scenes.sheet.is_some(),
                     );
                     Some(LRESULT(isize::try_from(code).unwrap_or(1)))
                 }
@@ -7665,6 +7786,9 @@ unsafe fn paint_manager_window(
         // 6. 安裝同意面板：蓋在整個視窗上，期間只接受面板內的按鈕
         if ui.consent.is_some() {
             paint_consent_sheet(ctx, dwrite, colors, ui)?;
+        } else if ui.scenes.sheet.is_some() {
+            // 匯入版面的工作表（`R-27`）：同樣蓋在整個視窗上
+            scene_ui::paint_import_sheet(ctx, dwrite, colors, ui)?;
         }
         // 7. 按下狀態：滑鼠按住的控制項（游標仍在上面時）蓋一層變暗／變亮，放開才觸發
         if let Some(rect) = pressed_overlay_rect(ui) {
@@ -8047,6 +8171,8 @@ fn active_undo_hit(ui: &ManagerUiState) -> Option<HitId> {
         Some(HitId::UndoFontRemove)
     } else if ui.undo_layout.is_some() {
         Some(HitId::UndoResetLayout)
+    } else if ui.scenes.undo.is_some() {
+        Some(HitId::SceneUndo)
     } else {
         None
     }
@@ -8914,6 +9040,7 @@ unsafe fn paint_tab_appearance(
         y = paint_desktop_footnote(page, ui, y)? + GROUP_GAP;
 
         y = stack_ui::paint_stacks_group(page, ui, y)?;
+        y = scene_ui::paint_scenes_group(page, ui, y)?;
         paint_autostart_group(page, ui, y)
     }
 }

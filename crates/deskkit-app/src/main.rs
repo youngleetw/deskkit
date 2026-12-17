@@ -26,6 +26,7 @@ mod package_file;
 mod policy;
 mod removal;
 mod save_status;
+mod scenes;
 mod smart_stack;
 mod stack_desktop;
 mod stack_ops;
@@ -2549,8 +2550,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     // 上次移除的額外實例（`FP-30`）：復原時限已過，清除它們的設定、資料與外觀覆寫
     // 只在真的讀到佈局檔時清除：讀不到（損毀、不支援的新版）時啟用清單是空的預設值，
     // 清除會把所有副本的設定與資料當成已移除而永久刪掉
+    // 情境（`R-27`）：其他情境用到的額外實例不在啟用清單中，但設定與資料不可被清除
+    let mut scenes = scenes::SceneHost::load();
     let swept = if layout_loaded {
-        removal::sweep_removed_instances(&persisted.enabled_widgets, &removal_paths)
+        removal::sweep_removed_instances(
+            &scenes.keep_keys(&persisted.enabled_widgets),
+            &removal_paths,
+        )
     } else {
         Vec::new()
     };
@@ -2583,6 +2589,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     // 系統匣建立失敗（例如開機時 Explorer 尚未就緒）不結束程式：主迴圈依退避定期重試，
     // 期間啟動時開啟管理中心照常處理
     let mut tray_retry = RetryBackoff::new(TRAY_RETRY_BASE, TRAY_RETRY_MAX);
+    // 系統匣「情境」子選單已同步到的情境版本（系統匣重建後重新同步）
+    let mut tray_scene_rev = 0_u64;
     let mut tray = match SystemTrayHost::create(locked, active_theme) {
         Ok(host) => Some(host),
         Err(err) => {
@@ -2681,6 +2689,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     let mut stack_ops = StackOps::default();
     // 堆疊操作後卡片旁的「已疊成堆疊 · 復原」提示（`FP-69`）
     let mut stack_toast = StackToast::new(desktop_owner);
+    // 匯入「取代目前的桌面」或其復原改了全域外觀：重新套用主題與淡化設定
+    let mut scenes_appearance = false;
 
     // 先完成首幀繪製與單次全域 Commit()，再啟動背景遙測執行緒
     let fonts_root = fonts_root_for(&configs_dir);
@@ -2842,7 +2852,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 .as_ref()
                 .is_some_and(DropPreviewWindow::is_animating)
             || stack_toast.toast.is_animating()
-            || stack_ops.has_pending();
+            || stack_ops.has_pending()
+            || scenes.needs_frames();
         if any_animating {
             // 僅於主動動畫／拖移／彈簧滑移期間鎖定 DWM VSync（60/120/144Hz 零抖動絲滑幀步調）
             wait_for_dwm_vsync();
@@ -2864,7 +2875,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 || gpu_lost.is_some()
                 || !tray.as_ref().is_some_and(SystemTrayHost::is_tray_active)
                 || widgets.iter().any(|w| w.sandbox.has_unsaved_storage())
-                || parked_sandboxes_mut(&mut widgets).any(|s| s.has_unsaved_storage());
+                || parked_sandboxes_mut(&mut widgets).any(|s| s.has_unsaved_storage())
+                || scenes.needs_tick();
             let wait_ms = if needs_tick {
                 wait_ms.min(1000)
             } else {
@@ -3133,6 +3145,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         let _ = host.show_notification(title, body);
                     }
                     tray = Some(host);
+                    tray_scene_rev = 0;
                 }
                 Err(err) => {
                     let wait = tray_retry.record_failure(Instant::now());
@@ -3319,11 +3332,32 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             &mut stack_ops,
                                             &mut stack_toast,
                                         );
+                                        // 情境（`R-27`）：管理中心的操作、待切換的情境與自動擷取
+                                        scenes_appearance |= scenes.tick(&mut scenes::SceneCtx {
+                                            ctx,
+                                            state: &mut state,
+                                            env: &env_,
+                                            ops: &mut stack_ops,
+                                        });
                                     }
+                                    if std::mem::take(&mut scenes_appearance) {
+                                        active_theme = effective_theme(opts, &persisted);
+                                        sonoma_fade = persisted.sonoma_fade;
+                                        invalidate_all_widgets(&mut widgets);
+                                    }
+                                    // 切換情境時被移除的卡片淡出
+                                    let retiring = scenes.step_retiring(
+                                        &gpu,
+                                        &mut paint_resources,
+                                        wallpaper.as_ref(),
+                                        active_theme,
+                                    );
                                     // 換成員的轉場與頁碼是在上面的維護中才開始：一併回報，
                                     // 管理中心才不會以閒置間隔（250 ms）等待而讓轉場卡住；
                                     // 提示的淡入淡出與排隊中的堆疊變更也一樣
                                     active_motion
+                                        || retiring
+                                        || scenes.has_queued_work()
                                         || stack_toast.toast.is_animating()
                                         || stack_ops.has_pending()
                                         || widgets.iter().any(|w| {
@@ -3653,6 +3687,15 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         );
                                     }
                                     false
+                                }
+                                ManagerHostEvent::QueryScenes(seen, slot) => {
+                                    *slot = scenes.view(seen);
+                                    false
+                                }
+                                ManagerHostEvent::SceneCommand(cmd) => {
+                                    // 下一個 `DesktopTick` 於桌面維護中處理（需要桌面狀態）
+                                    scenes.enqueue(cmd);
+                                    true
                                 }
                                 ManagerHostEvent::QueryNotes(notes) => {
                                     notes.clone_from(&widget_notes);
@@ -4324,12 +4367,14 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             }
                         };
 
+                        let mut layout_file_cb = scenes::pick_layout_file;
                         let callbacks = ManagerHostCallbacks {
                             prompt_text: &mut prompt_cb,
                             pick_package_folder: &mut folder_cb,
                             pick_package_file: &mut package_file_cb,
                             pick_font_file: &mut font_file_cb,
                             pick_export_folder: &mut export_folder_cb,
+                            pick_layout_file: &mut layout_file_cb,
                             on_event: &mut event_cb,
                         };
                         if let Some(final_res) =
@@ -4561,6 +4606,27 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     }
                     // 已在上方轉為開啟管理中心
                     TrayCommand::InstallRequest | TrayCommand::OpenUpdates => {}
+                    TrayCommand::SwitchScene(index) => {
+                        scenes.request_switch_index(usize::from(index));
+                    }
+                    TrayCommand::SaveSceneFromDesktop => {
+                        let name = deskkit_desktop::actions::show_text_input_dialog(
+                            0,
+                            deskkit_common::ui_copy::SCENE_NAME_PROMPT_TITLE,
+                            &scenes.default_new_name(),
+                            deskkit_common::ui_copy::SCENE_NAME_CONFIRM,
+                            matches!(active_theme, ThemeMode::Dark),
+                        );
+                        if let Some(name) = name {
+                            scenes.enqueue_from_tray(deskkit_render::ManagerSceneCommand::Add {
+                                name,
+                            });
+                        }
+                    }
+                    TrayCommand::OpenScenes => {
+                        manager_focus = Some(deskkit_render::MANAGER_FOCUS_APPEARANCE.to_string());
+                        open_manager_on_start = true;
+                    }
                     TrayCommand::SessionEndCanceled => {
                         tracing::info!("登出或關機已取消：繼續執行");
                         crash_recovery::mark_session_resumed();
@@ -4583,6 +4649,14 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             },
                             &mut persisted,
                         );
+                        scenes.capture_for_exit(&scenes::CaptureEnv {
+                            persisted: &persisted,
+                            monitor_fp: &monitor_fp,
+                            monitors: &monitors,
+                            widgets: &widgets,
+                            registry: &registry,
+                            configs_dir: &configs_dir,
+                        });
                     }
                 }
             }
@@ -4601,10 +4675,28 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     },
                     &mut persisted,
                 );
+                scenes.capture_for_exit(&scenes::CaptureEnv {
+                    persisted: &persisted,
+                    monitor_fp: &monitor_fp,
+                    monitors: &monitors,
+                    widgets: &widgets,
+                    registry: &registry,
+                    configs_dir: &configs_dir,
+                });
             }
             if let Some(tray_host) = tray.as_mut() {
                 tray_host.set_theme_follows_system(theme_follows_system(opts, &persisted));
                 tray_host.sync_menu_state(hidden_all, peeking, locked, active_theme);
+                if tray_scene_rev != scenes.revision() {
+                    tray_scene_rev = scenes.revision();
+                    let (names, active) = scenes.tray_items();
+                    tray_host.set_scenes(&names, active);
+                }
+                // 從系統匣儲存或切換情境的結果（管理中心沒開時看不到橫幅）
+                if let Some(body) = scenes.take_tray_notice() {
+                    let _ =
+                        tray_host.show_notification(deskkit_common::ui_copy::SCENES_TITLE, &body);
+                }
             }
         }
         if let Some(finish) = swap_finish.as_mut() {
@@ -4756,6 +4848,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             &mut dummy_w,
             &mut dummy_d,
         );
+        // 切換情境時被移除的卡片淡出（`R-27`）
+        scenes.step_retiring(&gpu, &mut paint_resources, wallpaper.as_ref(), active_theme);
         // Smart Stack（`FP-31`）：自動輪替、滾輪／圓點換成員與拖移疊放；之後重算頁碼圓點。
         // 接著顯示堆疊操作的提示（`FP-69`），按了「復原」時排入下一輪
         {
@@ -4803,6 +4897,18 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 &mut stack_ops,
                 &mut stack_toast,
             );
+            // 情境（`R-27`）：系統匣的切換、背景匯出與匯入的結果、版面變更後的自動擷取
+            scenes_appearance |= scenes.tick(&mut scenes::SceneCtx {
+                ctx,
+                state: &mut state,
+                env: &env_,
+                ops: &mut stack_ops,
+            });
+        }
+        if std::mem::take(&mut scenes_appearance) {
+            active_theme = effective_theme(opts, &persisted);
+            sonoma_fade = persisted.sonoma_fade;
+            invalidate_all_widgets(&mut widgets);
         }
         if let Some(reason) = device_lost {
             if gpu_lost.is_none() {
@@ -4857,6 +4963,14 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         },
         &mut persisted,
     );
+    scenes.capture_for_exit(&scenes::CaptureEnv {
+        persisted: &persisted,
+        monitor_fp: &monitor_fp,
+        monitors: &monitors,
+        widgets: &widgets,
+        registry: &registry,
+        configs_dir: &configs_dir,
+    });
     // 資料都已寫入：先清除工作階段標記，之後停止背景執行緒即使卡住被強制結束，也不會被誤判為意外結束
     crash_recovery::end_clean();
     drop(worker);
@@ -6890,6 +7004,8 @@ fn render_manager_previews(
     let mut shots = themed_preview_shots(&base, registry);
     shots.extend(high_contrast_preview_shots(&base, registry));
     shots.extend(focus_preview_shots(&base, registry));
+    // 「情境」群組、匯入工作表與訊息（`R-27`；淺色、深色與高對比）
+    shots.extend(scenes::preview_shots(&base));
     // 小工具庫與設定頁的縮圖：與實機相同，以獨立的沙盒實例與固定示意資料產生
     let mut thumbs = PreviewThumbnails::new(gpu, new_wasm_host(opts, None)?);
     for (input, mut overlay, tab_idx, name) in shots {
@@ -9932,6 +10048,17 @@ fn persist_widget_positions(
     widgets: &[ActiveWidget],
     monitors: &[MonitorDescriptor],
 ) {
+    update_widget_placements(persisted, monitor_fp, widgets, monitors);
+    save_status::check_layout(save_layout_atomic(layout_path, persisted));
+}
+
+/// 把目前位置（滑移中的以終點計）寫進記憶體中的版面，不存檔（見 [`persist_widget_positions`]）。
+fn update_widget_placements(
+    persisted: &mut PersistedLayout,
+    monitor_fp: &str,
+    widgets: &[ActiveWidget],
+    monitors: &[MonitorDescriptor],
+) {
     let placements: Vec<WidgetPlacement> = widgets
         .iter()
         .map(|w| {
@@ -9951,7 +10078,6 @@ fn persist_widget_positions(
     persisted
         .monitor_layouts
         .insert(monitor_fp.to_string(), merged);
-    save_status::check_layout(save_layout_atomic(layout_path, persisted));
 }
 
 /// 卡片矩形（螢幕實體像素）換算成存檔用的邏輯網格位置。

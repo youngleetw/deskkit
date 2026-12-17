@@ -13,11 +13,13 @@ pub mod grid;
 pub mod health_monitor;
 pub mod host;
 pub mod launcher_shell;
+pub mod layout_bundle;
 pub mod layout_store;
 pub mod manager_dialog;
 pub mod monitors;
 pub mod occlusion;
 pub mod runtime_loop;
+pub mod scene_store;
 pub mod single_instance;
 pub mod toast_window;
 pub mod tray;
@@ -49,7 +51,8 @@ pub use desktop_icons::{
 pub use dpapi::WindowsDpapiCipher;
 pub use drop_preview::{DropPreviewWindow, stack_drop_preview_bgra};
 pub use grid::{
-    GridConfig, RectI32, effective_scale_for_monitor, quantize_scale, resolve_drag_position,
+    GridConfig, RectI32, effective_scale_for_monitor, grid_extent, quantize_scale,
+    resolve_drag_position,
 };
 pub use health_monitor::{
     HealthStatus, ProcessHealthLimits, ProcessHealthSnapshot, evaluate_process_health,

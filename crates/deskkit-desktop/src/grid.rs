@@ -351,6 +351,16 @@ impl GridConfig {
     }
 }
 
+/// 工作區可容納的網格範圍 `(cols, rows)`：寬 `span` 格的小工具在欄 `col` 放得下，當且僅當
+/// `col + span <= cols`（與 [`GridConfig::snap_to_work_area`] 的邊界一致）。版面匯出與螢幕對應
+/// （`R-27`）以它描述每個螢幕的網格大小，不記錄解析度或裝置名稱。
+#[must_use]
+pub fn grid_extent(work_area: RectI32, cfg: GridConfig) -> (i32, i32) {
+    let step = (cfg.cell_px + cfg.gap_px).max(1);
+    let usable = |len: i32| ((len - 2 * cfg.margin_px + cfg.gap_px) / step).max(0);
+    (usable(work_area.width), usable(work_area.height))
+}
+
 /// 即時拖移防碰撞解算：阻止小工具覆蓋桌面圖示或其他小工具，並沿無阻礙軸順滑側移。
 #[must_use]
 pub fn resolve_drag_position(
@@ -430,6 +440,27 @@ pub fn resolve_drag_position(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_extent_matches_the_last_slot_that_still_fits() {
+        let grid = GridConfig::for_dpi_scale(1.0);
+        let area = RectI32::new(0, 0, 1920, 1040);
+        let (cols, rows) = grid_extent(area, grid);
+        assert_eq!((cols, rows), (21, 11));
+        // 2×2 放在最後一欄（cols - 2）剛好不被夾回；再往右一欄就會被夾回同一個位置
+        let last = grid.grid_coords_to_rect(cols - 2, rows - 2, WidgetSize::Small2x2, area);
+        assert_eq!(
+            grid.rect_to_grid_coords(last, area),
+            (cols - 2, rows - 2),
+            "最後一格放得下"
+        );
+        assert!(last.right() <= area.right() - grid.margin_px);
+        // 再往右下一格就超出安全邊距（只會被夾回工作區內，不在網格上）
+        let step = grid.cell_px + grid.gap_px;
+        assert!(last.right() + step > area.right() - grid.margin_px);
+        assert!(last.bottom() + step > area.bottom() - grid.margin_px);
+        assert_eq!(grid_extent(RectI32::new(0, 0, 10, 10), grid), (0, 0));
+    }
 
     #[test]
     fn pixel_sizes_at_100pct_dpi_match_common_dip_truth() {

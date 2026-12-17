@@ -1252,6 +1252,105 @@ fn pick_launch_file_dialog(owner: HWND) -> Option<std::path::PathBuf> {
     }
 }
 
+/// 單一副檔名的檔案類型篩選（`IFileSaveDialog`／`IFileOpenDialog` 用）。
+#[derive(Debug, Clone, Copy)]
+pub struct FileTypeFilter<'a> {
+    /// 顯示名稱（例如「DeskKit 版面 (*.deskkitlayout)」）
+    pub label: &'a str,
+    /// 副檔名（不含點，例如 `deskkitlayout`）
+    pub extension: &'a str,
+}
+
+/// 彈出 Windows 11 原生「另存新檔」對話框（`IFileSaveDialog`，`R-27` 版面匯出）；取消時回傳 `None`。
+///
+/// 預設檔名為 `default_name`；使用者沒有輸入副檔名時自動加上 `filter.extension`，
+/// 覆寫既有檔案時由系統詢問確認。
+#[must_use]
+pub fn save_file_dialog(
+    owner_hwnd: isize,
+    title: &str,
+    default_name: &str,
+    filter: FileTypeFilter<'_>,
+) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_STRICTFILETYPES, FileSaveDialog,
+        IFileSaveDialog, SIGDN_FILESYSPATH,
+    };
+
+    let title_w = HSTRING::from(title);
+    let name_w = HSTRING::from(default_name);
+    let ext_w = HSTRING::from(filter.extension);
+    let label_w = HSTRING::from(filter.label);
+    let spec_w = HSTRING::from(format!("*.{}", filter.extension));
+    let owner = (owner_hwnd != 0).then_some(HWND(owner_hwnd as *mut c_void));
+    let _com = crate::desktop_icons::ComScopeGuard::enter_sta()?;
+    let specs = [COMDLG_FILTERSPEC {
+        pszName: PCWSTR(label_w.as_ptr()),
+        pszSpec: PCWSTR(spec_w.as_ptr()),
+    }];
+    // SAFETY: 標準 COM `IFileSaveDialog` 流程（COM 由 `_com` 成對初始化／釋放）；`specs` 與各 `HSTRING`
+    // 存活至函式結束；取得之 `PWSTR` 以 `CoTaskMemFree` 釋放；`owner` 為呼叫端的有效視窗或 `None`。
+    unsafe {
+        let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_ALL).ok()?;
+        if let Ok(opts) = dialog.GetOptions() {
+            let _ = dialog
+                .SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT | FOS_STRICTFILETYPES);
+        }
+        let _ = dialog.SetFileTypes(&specs);
+        let _ = dialog.SetDefaultExtension(PCWSTR(ext_w.as_ptr()));
+        let _ = dialog.SetFileName(PCWSTR(name_w.as_ptr()));
+        let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+        dialog.Show(owner).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0.cast()));
+        path_str.map(std::path::PathBuf::from)
+    }
+}
+
+/// 彈出 Windows 11 原生「開啟」對話框挑選單一檔案（`R-27` 版面匯入）；取消時回傳 `None`。
+#[must_use]
+pub fn pick_file_dialog(
+    owner_hwnd: isize,
+    title: &str,
+    filter: FileTypeFilter<'_>,
+) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+    };
+
+    let title_w = HSTRING::from(title);
+    let label_w = HSTRING::from(filter.label);
+    let spec_w = HSTRING::from(format!("*.{}", filter.extension));
+    let owner = (owner_hwnd != 0).then_some(HWND(owner_hwnd as *mut c_void));
+    let _com = crate::desktop_icons::ComScopeGuard::enter_sta()?;
+    let specs = [COMDLG_FILTERSPEC {
+        pszName: PCWSTR(label_w.as_ptr()),
+        pszSpec: PCWSTR(spec_w.as_ptr()),
+    }];
+    // SAFETY: 同 [`save_file_dialog`]：COM 成對初始化／釋放，字串與篩選陣列存活至函式結束，
+    // `PWSTR` 以 `CoTaskMemFree` 釋放。
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        if let Ok(opts) = dialog.GetOptions() {
+            let _ = dialog.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+        }
+        let _ = dialog.SetFileTypes(&specs);
+        let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+        dialog.Show(owner).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0.cast()));
+        path_str.map(std::path::PathBuf::from)
+    }
+}
+
 /// 彈出 Windows 11 原生資料夾選擇器，供使用者挑選獨立小工具套件目錄進行安裝或升級。
 #[must_use]
 pub fn pick_package_folder_dialog() -> Option<std::path::PathBuf> {

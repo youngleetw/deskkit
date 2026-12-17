@@ -439,6 +439,20 @@ impl WidgetAnimator {
         self.last_tick = self.entrance_start;
     }
 
+    /// 開始退場：進場的反向（淡出並略為縮小；「減少動態效果」時只淡出）。卡片從桌面移除前播放，
+    /// [`Self::exit_finished`] 為 `true` 後即可銷毀視窗。
+    pub fn start_exit(&mut self) {
+        self.entrance.set_target(0.0);
+        self.entrance_start = Instant::now();
+        self.wake();
+    }
+
+    /// 退場淡出已完成（幾乎看不見）。
+    #[must_use]
+    pub fn exit_finished(&self) -> bool {
+        self.entrance.target <= 0.0 && self.entrance.current <= 0.02
+    }
+
     /// 取得目前滑鼠懸停的按鈕 `action_id`。
     #[must_use]
     pub fn hovered_action(&self) -> Option<&str> {
@@ -820,6 +834,24 @@ mod tests {
         assert!((anim.opacity() - 1.0).abs() < 0.001);
         assert!((anim.scale() - 1.0).abs() < 0.001);
         assert!(!anim.is_animating());
+    }
+
+    #[test]
+    fn exit_fades_out_within_a_scene_switch() {
+        let mut anim = WidgetAnimator::new_with_entrance(false);
+        anim.start_exit();
+        assert!(anim.is_animating());
+        assert!(!anim.exit_finished());
+        let mut t = Instant::now();
+        let mut frames = 0;
+        while !anim.exit_finished() && frames < 60 {
+            t += Duration::from_millis(16);
+            let _ = anim.apply_to_nodes(&[], t);
+            frames += 1;
+        }
+        // 約 450 ms 內幾乎看不見（主機另有上限，到期一律銷毀）
+        assert!(frames <= 28, "退場花了 {frames} 個畫格");
+        assert!(anim.opacity() <= 0.02);
     }
 
     #[test]
