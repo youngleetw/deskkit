@@ -296,16 +296,20 @@ fn save_user_edited_widget_config_dpapi(
     // 同步寫入繞過延後寫入佇列：同一次持鎖內先寫出延後中的內容、寫入、再忘記佇列記住的雜湊
     // （之後相同內容的延後寫入不會被誤判略過）
     let path = deskkit_common::widget_config::widget_config_path(configs_dir, widget_id);
-    persist::write_through(&path, || {
-        let cipher = WindowsDpapiCipher;
-        save_user_edited_widget_config_with_cipher(
-            configs_dir,
-            widget_id,
-            defaults,
-            values,
-            Some(&cipher),
-        )
-    })
+    persist::write_through(
+        &path,
+        || {
+            let cipher = WindowsDpapiCipher;
+            save_user_edited_widget_config_with_cipher(
+                configs_dir,
+                widget_id,
+                defaults,
+                values,
+                Some(&cipher),
+            )
+        },
+        Result::is_ok,
+    )
 }
 
 /// 取得使用者免安裝字型庫路徑（`%LOCALAPPDATA%\DeskKit\fonts`）。
@@ -2862,6 +2866,15 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     );
 
     // `--perf-report`：暖機後量測，結束時間由記錄器決定（`FP-10`）
+    if let Some(p) = &opts.perf {
+        if p.scenario == perf_report::PerfScenario::HiddenAfterWrite
+            && !perf_report::write_scenario_allowed(&layout_path, &std::env::temp_dir())
+        {
+            bail!(
+                "--perf-scenario hidden-write 會改寫版面檔，只能在暫存資料夾的資料上執行（請用 scripts/perf-baseline.ps1）"
+            );
+        }
+    }
     let mut perf = opts
         .perf
         .clone()
@@ -2946,7 +2959,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             Some(perf_report::ScenarioAction::OpenManager) => open_manager_on_start = true,
             Some(perf_report::ScenarioAction::HideAll) => perf_hide_pending = true,
             Some(perf_report::ScenarioAction::WriteThenHide) => {
-                // 只用於量測的暫存資料夾：切換一次性提示旗標，讓版面內容真的改變而落盤
+                // 只在暫存資料夾的資料上執行（啟動時已檢查）：切換一次性提示旗標，讓版面內容真的改變而落盤
                 persisted.stack_tip_shown = !persisted.stack_tip_shown;
                 save_status::check_layout(persist::save_layout_debounced(&layout_path, &persisted));
                 perf_hide_pending = true;
@@ -3796,6 +3809,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     let now = Instant::now();
                                     *paused = hidden_all || session_locked || power_suspended;
                                     let desk_paused = *paused || last_suspended;
+                                    // 只有全螢幕時 `DesktopTick` 仍執行情境的維護：情境期限只依 `*paused` 過濾
+                                    let scenes_due =
+                                        (!*paused).then(|| scenes.next_due(now)).flatten();
                                     let desk = wake_plan::desktop_inputs(
                                         now,
                                         desk_paused,
@@ -3822,10 +3838,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         updates.next_due(now, true),
                                         WakeReason::Update,
                                     ));
-                                    inputs.push(WakeInput::active(
-                                        scenes.next_due(now),
-                                        WakeReason::Scenes,
-                                    ));
+                                    inputs.push(WakeInput::always(scenes_due, WakeReason::Scenes));
                                     inputs.push(WakeInput::always(
                                         wake_plan::after_ms(
                                             now,

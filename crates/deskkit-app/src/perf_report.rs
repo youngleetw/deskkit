@@ -531,6 +531,20 @@ pub struct PerfReport {
     pub io: IoStats,
 }
 
+/// `hidden-write` 會改寫版面檔：只允許在暫存資料夾裡的資料（`scripts/perf-baseline.ps1` 把
+/// `%LOCALAPPDATA%` 指到 `%TEMP%` 下的沙盒），不改到使用者真正的版面。比對不分大小寫。
+#[must_use]
+pub fn write_scenario_allowed(layout_path: &Path, temp_dir: &Path) -> bool {
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase().replace('/', "\\");
+    let temp = lower(temp_dir);
+    let temp = temp.trim_end_matches('\\');
+    let layout = lower(layout_path);
+    !temp.is_empty()
+        && layout
+            .strip_prefix(temp)
+            .is_some_and(|rest| rest.starts_with('\\'))
+}
+
 /// 寫出報告（JSON，經暫存檔原子取代）。
 ///
 /// # Errors
@@ -556,6 +570,27 @@ mod tests {
             assert_eq!(PerfScenario::parse(s.as_str()), Some(s));
         }
         assert_eq!(PerfScenario::parse("busy"), None);
+    }
+
+    #[test]
+    fn hidden_write_only_runs_on_data_under_the_temp_dir() {
+        let temp = Path::new(r"C:\Users\me\AppData\Local\Temp\");
+        assert!(write_scenario_allowed(
+            Path::new(r"c:\users\ME\AppData\Local\Temp\deskkit-perf-1\DeskKit\layout.json"),
+            temp
+        ));
+        assert!(!write_scenario_allowed(
+            Path::new(r"C:\Users\me\AppData\Local\DeskKit\layout.json"),
+            temp
+        ));
+        assert!(!write_scenario_allowed(
+            Path::new(r"C:\Users\me\AppData\Local\TempX\layout.json"),
+            temp
+        ));
+        assert!(!write_scenario_allowed(
+            Path::new(r"C:\layout.json"),
+            Path::new("")
+        ));
     }
 
     #[test]

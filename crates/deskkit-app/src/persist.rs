@@ -189,6 +189,25 @@ impl PersistQueue {
         self.last_written.remove(path);
     }
 
+    /// 見 [`write_through`]：先寫出延後中的內容，再執行同步寫入 `write`，最後忘記雜湊。
+    /// 先寫出失敗時舊內容仍在佇列（稍後重試）；`succeeded` 判定同步寫入成功時把它丟掉，
+    /// 否則重試時會以舊內容蓋掉剛寫入的新內容。
+    pub fn write_through<T>(
+        &mut self,
+        path: &Path,
+        now: Instant,
+        write: impl FnOnce() -> T,
+        succeeded: impl FnOnce(&T) -> bool,
+    ) -> T {
+        let _ = self.flush_path(path, now);
+        let out = write();
+        if succeeded(&out) {
+            self.pending.remove(path);
+        }
+        self.forget(path);
+        out
+    }
+
     /// 忘記全部內容雜湊（刪除整批資料，例如移除小工具後呼叫）。
     pub fn forget_all(&mut self) {
         self.last_written.clear();
@@ -287,13 +306,14 @@ pub fn flush_path(path: &Path) {
 
 /// 同步改寫一個檔案（任何執行緒）：持鎖期間先寫出它延後中的內容、再執行 `write`（通常是讀取、合併後
 /// 寫回），最後忘記佇列記住的雜湊。整段在同一次持鎖內，期間 UI 執行緒排入的新內容不會先落盤再被
-/// 這次寫入蓋掉，也不會被誤判為「沒有變更」。`write` 內不可再呼叫本模組的函式（鎖不可重入）。
-pub fn write_through<T>(path: &Path, write: impl FnOnce() -> T) -> T {
-    let mut q = lock();
-    let _ = q.flush_path(path, Instant::now());
-    let out = write();
-    q.forget(path);
-    out
+/// 這次寫入蓋掉，也不會被誤判為「沒有變更」。延後中的內容寫出失敗而 `succeeded` 判定這次寫入成功時，
+/// 丟掉那份舊內容（不再重試）。`write` 內不可再呼叫本模組的函式（鎖不可重入）。
+pub fn write_through<T>(
+    path: &Path,
+    write: impl FnOnce() -> T,
+    succeeded: impl FnOnce(&T) -> bool,
+) -> T {
+    lock().write_through(path, Instant::now(), write, succeeded)
 }
 
 /// 刪除了一批資料（例如移除小工具）：忘記全部雜湊，之後的寫入一律重新比對磁碟。
@@ -528,6 +548,35 @@ mod tests {
         q.submit(&bad, b"x".to_vec(), cfg(), now);
         assert_eq!(q.flush_due(now + MAX_DELAY), 0);
         assert_eq!(q.next_due(), Some(now + MAX_DELAY + RETRY_AFTER_FAILURE));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_successful_write_through_drops_the_pending_write_whose_flush_failed() {
+        let root = temp_root("through");
+        let file = root.join("a.toml");
+        // 先讓延後中的舊內容寫不出去（路徑是資料夾）
+        fs::create_dir_all(&file).expect("dir");
+        let mut q = PersistQueue::default();
+        let now = Instant::now();
+        q.submit(&file, b"old".to_vec(), cfg(), now);
+        let wrote = q.write_through(
+            &file,
+            now,
+            || fs::remove_dir_all(&file).and_then(|()| fs::write(&file, b"new")),
+            Result::is_ok,
+        );
+        assert!(wrote.is_ok());
+        assert_eq!(q.next_due(), None, "舊內容不再重試");
+        assert_eq!(fs::read(&file).expect("read"), b"new");
+
+        // 同步寫入失敗時舊內容保留，稍後重試
+        let bad = root.join("b.toml");
+        fs::create_dir_all(&bad).expect("dir");
+        q.submit(&bad, b"old".to_vec(), cfg(), now);
+        let failed = q.write_through(&bad, now, || fs::write(&bad, b"new"), Result::is_ok);
+        assert!(failed.is_err());
+        assert_eq!(q.next_due(), Some(now + RETRY_AFTER_FAILURE));
         let _ = fs::remove_dir_all(&root);
     }
 
