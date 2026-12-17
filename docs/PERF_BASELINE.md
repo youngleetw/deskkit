@@ -127,6 +127,33 @@
   - 管理中心不經 `wait_for_ui_event`，所以 `ui_total` 兩邊都是 0，以 `manager_tick` 為準。
   - `private_mib_growth` 約 −50 MiB 是暖機期間開啟管理中心產生的縮圖記憶體被釋放，兩邊相同。
 
+## Wave 11 整合後（release，2026-12-18）
+
+八條軌（Wave 10 與 Wave 11A～11H）整合後的 `wave11-integration`（提交 `2d53b63`，執行檔 SHA-256 前 16 碼 `0a550a89397c6ce6`，`RUSTFLAGS=--cfg deskkit_wave11d`）。`scripts/perf-baseline.ps1 -Exe <整合版> -Scenarios idle,hidden -Runs 5 -Seconds 60 -Compare docs\perf\baseline-v1.json`，套件為 22 個以 WIT 0.2.1 預編譯的官方 `.cwasm`，預設 3 個小工具（時鐘、系統使用率、天氣）。摘要存於 `docs/perf/wave11-integrated.json`。
+
+- 這是**不同工作階段**與 11H 改動後（`baseline-v1.json`）的比較，沒有交錯量測，只供參考；同一台機器上仍有其他工作。
+- 整合時把其他各軌原本依賴「每秒固定喚醒」的到期時間都明確列入喚醒計畫（軟體更新、情境、通知、虛擬桌面重試、換版、堆疊延後寫入；見 `FUTURE_PLAN.md` 的 Wave 11「整合時的調整」）。量測期間這些來源都沒有觸發喚醒：`by_reason` 只有 `run_deadline`（每次 1 次；第 4 次閒置另有 1 次每 15 分鐘的 `timezone`）。
+
+| 情境 | 指標 | 11H 改動後 中位數（最小–最大） | 整合後 中位數（最小–最大） | SLA | 結果 |
+| :--- | :--- | ---: | ---: | :---: | :---: |
+| idle | `wakeups_per_min.ui_total` | 61 (61 – 61.01) | 61 (61 – 62.01) | <= 65 | 通過 |
+| idle | `wakeups_per_min.ui_vsync` | 0 (0 – 0) | 0 (0 – 0) | — | — |
+| idle | `frames_per_min` | 55 (50 – 60) | 54 (49 – 59) | — | — |
+| idle | `cycles_per_min_m` | 1298.59 (1181.68 – 1430.43) | 1245.58 (1189.08 – 1360.65) | — | — |
+| idle | `context_switches_per_sec` | 78.91 (56.76 – 101.05) | 88.94 (85.71 – 91.53) | — | — |
+| idle | `private_mib_growth` | -1.69 (-2.58 – -1.18) | -0.71 (-1.26 – -0.48) | <= 0.5 | 通過 |
+| idle | `objects.threads` | 20 (19 – 21) | 19 (19 – 20) | — | — |
+| hidden | `wakeups_per_min.ui_total` | 1 (1 – 1) | 1 (1 – 1) | <= 2 | 通過 |
+| hidden | `wakeups_per_min.ui_vsync` | 0 (0 – 0) | 0 (0 – 0) | <= 2 | 通過 |
+| hidden | `frames_per_min` | 0 (0 – 0) | 0 (0 – 0) | — | — |
+| hidden | `cycles_per_min_m` | 10.81 (10.36 – 11.19) | 10.9 (10.31 – 11.53) | — | — |
+| hidden | `context_switches_per_sec` | 10.09 (6.58 – 12.76) | 13.19 (12.07 – 17.34) | < 2 | **未達** |
+| hidden | `objects.threads` | 14 (14 – 15) | 15 (15 – 16) | — | — |
+
+- 閒置的喚醒、VSync、畫格與週期數與 11H 改動後相同（週期數在雜訊內）。
+- 全部隱藏時整個行程的內容切換仍**未達 < 2**（`FP-11` DoD，見 `FP-11H-1`）。腳本以「退步超過 15 %」標出 10.09 → 13.19，但這是跨工作階段的比較：之後另外兩次單獨量測（逐執行緒，60 秒、暖機 12 秒後取樣 40 秒）整個行程是 9.4 與 10.4，在 11H 的範圍內。逐執行緒：`deskkit-icon-events` 約 3.6、`deskkit-telemetry-worker` 約 1.5、11F 的 `deskkit-toast`（系統通知執行緒，阻塞在通道上）約 0.8，其餘為沒有名稱的系統執行緒；主迴圈（`main`）、`deskkit-wake-relay`、`deskkit-wasm-epoch` 都是 0。整合後多出的一條執行緒就是 `deskkit-toast`。
+- 要確認是否真的退步，需要與 11H 的執行檔在同一工作階段交錯量測（`-BaselineExe`），或以 ETW 驗收（ROADMAP 的 11H 檢查清單）。
+
 ## 其他量測（改動後，release）
 
 | 項目 | 方法 | 結果 | 目標 |
@@ -144,6 +171,7 @@
 | :--- | :--- | :--- |
 | 2026-12-17 | round 1 | 作廢：改動前執行檔建置自含有部分改動的 WIP 提交，且沒有 VSync 計數，前後不能比 |
 | 2026-12-17 | round 2 | 改動前 `docs/perf/before-11h.json`、改動後 `docs/perf/baseline-v1.json`，同一工作階段交錯量測 |
+| 2026-12-18 | Wave 11 整合 | `docs/perf/wave11-integrated.json`（`2d53b63`，閒置與全部隱藏），與 `baseline-v1.json` 跨工作階段比較 |
 
 ## 未驗證／需要 ETW
 

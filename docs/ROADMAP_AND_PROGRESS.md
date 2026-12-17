@@ -439,9 +439,9 @@ flowchart LR
   - [ ] 拖放、更新檢查期間桌面圖示的點擊與框選不受影響；閒置時 CPU 0%。
 - **未完成**：程式碼簽章（`FP-123`）、下載剩餘時間（`FP-126` 其餘部分）、拖放懸停提示（`FP-127`）、檔案關聯即時生效（`FP-128`）、解壓縮器模糊測試（`FP-132`）、套件檔來源（`FP-133`）、回到上一版（`FP-134`）、串流解壓縮（`FP-135`）。
 
-## 2026-12-17 更新：Wave 11 復原提示的後續、虛擬桌面、跟隨系統偏好、小工具庫效能、啟動器、情境與版面匯出／匯入、小工具通知（`BW-10`、`R-27` C6、`FP-34` 通知 API 部分、`FP-75`、`FP-23`、`FP-15` 部分、`SC-08`、`FP-91` 部分、`FP-95`、`FP-97`、`FP-100`、`FP-105`、`FP-110`、`FP-122`）
+## 2026-12-17 更新：Wave 11 復原提示的後續、虛擬桌面、跟隨系統偏好、小工具庫效能、啟動器、情境與版面匯出／匯入、小工具通知、效能收尾（`BW-10`、`R-27` C6、`FP-34` 通知 API 部分、`FP-75`、`FP-23`、`FP-15` 部分、`SC-08`、`FP-91` 部分、`FP-95`、`FP-97`、`FP-100`、`FP-105`、`FP-110`、`FP-122`、`FP-11`（DoD 未達）、`FP-14`、`FP-13` 部分、`FP-10` 部分）
 
-細節、整合時的調整與新缺口（`FP-11A-*`、`FP-11B-*`、`FP-11C-*`、`FP-11D-*`、`FP-11E-*`、`FP-11F-*`、`FP-11G-*`）見 [FUTURE_PLAN.md](./FUTURE_PLAN.md) 的「Wave 11」。七條軌各自通過 Fable 獨立審查後整合到 Wave 10 之上。
+細節、整合時的調整與新缺口（`FP-11A-*`、`FP-11B-*`、`FP-11C-*`、`FP-11D-*`、`FP-11E-*`、`FP-11F-*`、`FP-11G-*`、`FP-11H-*`）見 [FUTURE_PLAN.md](./FUTURE_PLAN.md) 的「Wave 11」；效能數字見 [PERF_BASELINE.md](./PERF_BASELINE.md)。八條軌（含 11H 效能收尾）各自通過 Fable 獨立審查後整合到 Wave 10 之上。
 
 - **已實作並通過單元測試、工作區 Clippy（`-D warnings`，含 `--all-targets`）、`cargo fmt`、`--dry-run`、`--audit-layout`（含 `--text-scale 150`）與離屏預覽**：
   - 11D：`stack_ops`（`last_undo_entry`、`menu_undo_label`、`route_undo_key`）、`deskkit-render::toast_gesture`（點擊、拖曳、甩出、彈簧）、`toast`（材質、對比、合成矩陣）、`toast_crop`、`deskkit-desktop::undo_key`、提示的 UIA。
@@ -451,6 +451,7 @@ flowchart LR
   - 11A：`deskkit-common::launcher`（項目格式、目標驗證）、`deskkit-desktop::launcher_shell`（最終路徑、捷徑目標、圖示、`ShellExecuteExW`）、`deskkit-app::launcher_host`、`tile_icon` 與 `painter::tile_paint`、`widgets/widget-launcher`。
   - 11E：`deskkit-desktop::layout_bundle`（匯出、強化的匯入、螢幕重新對應）、`scene_store`、`deskkit-app::scenes`／`scenes_apply`、系統匣「情境」子選單、管理中心 `scene_ui`。
   - 11F：`deskkit-common::notify_policy`（內容清理、頻率上限、排程、`notifications.json`）、`deskkit-runtime::notify_sink`、`deskkit-desktop::system_toast`、`deskkit-app::notifications`、管理中心 `notify_ui`、WIT `deskkit:widget@0.2.1`。
+  - 11H：`wake_plan`（喚醒計畫、`SpinGuard`、`needs_vsync`）、`persist`（延後合併寫入、失敗重試、雜湊失效）、`perf_report`、`deskkit-desktop::desktop_icon_events`（事件來源、`EventCoalescer`、暫停時解除）、遙測整秒相位、儀表直接跳與 30 Hz 步進；整合後的 `UpdateService::next_due`、`SceneHost::next_due`。
 - **尚未實機驗證（維持未打勾）**：
   - **11D 堆疊復原提示**
     - [ ] 右鍵 → 移出堆疊後立即按 Ctrl+Z：復原；連按兩次只復原一次、不出現「無法復原」；版面鎖定時 Ctrl+Z 不做事；在桌面（檔案總管）上按 Ctrl+Z：DeskKit 不攔截，檔案總管的復原照常。
@@ -544,4 +545,20 @@ flowchart LR
     - [ ] 125%／150%／200% DPI 與高對比黑、白下，「通知」群組排版正確，且能以鍵盤操作。
     - [ ] 小工具通知改用系統匣通知時點擊回到那個小工具；之後 Wave 10 的更新通知點擊仍開到「軟體更新」（兩者共用系統匣通知，整合時的調整）。
     - [ ] 以主 repo 既有的 0.2.0 套件（WIT 0.2.0）啟動整合後的宿主：所有小工具照常載入與更新。
+  - **11H 效能收尾**（`FP-11` 的內容切換 DoD **未達**，不得打勾）
+    - [ ] ETW（`xperf` / WPR）確認：全部隱藏與鎖定時，整個行程每分鐘 ≤ 2 次喚醒、每秒 < 2 次內容切換（`FP-11` DoD）。
+    - [ ] 實機手動確認：**拖移**桌面圖示到卡片下方，`LOCATIONCHANGE` 或 `REORDER` 觸發，卡片 1 s 內避開（`FP-13`）。
+    - [ ] 實機手動確認：**自動排列**、**依名稱排序**、**變更圖示大小**都會觸發事件並在 1 s 內避開。
+    - [ ] 實機手動確認：在桌面新增檔案，1 s 內避開（`FP-11H-3`）。
+    - [ ] 實機確認 `LOCATIONCHANGE` 掛勾的滑鼠成本（`FP-11H-2`）：在沒有視窗遮住的桌面上，以 `SetCursorPos` 每 16 ms 把游標移到清單檢視的空白點（以 UI Automation `FromPoint` 確認是 `SysListView32` 本身、不是圖示），持續 60 秒；同時以 `--perf-report --perf-scenario idle --seconds 60` 讀 `io.icon_raw_win_events`，並以逐執行緒計數器讀 `deskkit-icon-events` 的內容切換。不點擊、不拖移、不送任何其他輸入。
+    - [ ] Explorer 重新啟動後事件自動重新註冊（`TaskbarCreated`），且保險查詢維持 30 秒。
+    - [ ] 鎖定、睡眠、全螢幕後恢復：事件重新註冊，並查詢一次。
+    - [ ] 管理中心連續切換 10 次開關：版面檔最多寫入 2 次；沒有變更的點擊 0 次寫入；點擊處理 < 16 ms。
+    - [ ] 登出、關機、睡眠時延後中的版面寫入都有完成；登出被取消後仍會寫出。
+    - [ ] 系統設定「動畫效果」關閉時，儀表直接跳到新值。
+    - [ ] 在沒有其他建置工作的機器上重跑 `scripts/perf-baseline.ps1 -BaselineExe <改動前> -UpdateDoc`。
+    - [ ] 閒置（沒有固定喚醒）時：啟動 90 秒後自動檢查更新、管理中心開著時下載進度平順前進並在完成時立即顯示「已可安裝」（整合時的調整）。
+    - [ ] 閒置時拖移一張卡片：約 2.5 秒後作用中的情境自動擷取（重新啟動後情境內容是拖移後的位置）；切換情境時淡出中的卡片在全部隱藏後不殘留（整合時的調整）。
+    - [ ] 閒置時番茄鐘與倒數日的通知準時跳出；全部隱藏時照常提醒（整合時的調整）。
+    - [ ] 便條輸入後立刻切換到另一個情境再切回：便條內容是最新的（延後寫入與情境的設定寫入不互相覆蓋，整合時的調整）。
 - **未完成**：提示的鍵盤焦點（`FP-11D-1`）、單一虛擬桌面釘選（`FP-11G-1`）、其他非常駐介面跟隨文字大小（`FP-11B-1`）、冷快取縮圖離開 UI 執行緒（`FP-11C-1`，下一波最優先）、網站圖示與卡片上直接編輯（`FP-11A-1`、`FP-11A-2`）、只改設定時的情境自動擷取（`FP-11E-4`）、管理中心開著時點通知（`FP-11F-2`）、通知的「稍後提醒」按鈕（`FP-11F-1`）、發行 0.6.0 時番茄鐘與倒數日的 `min_host_version`（`FP-11F-6`）。
