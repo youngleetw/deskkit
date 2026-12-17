@@ -546,6 +546,10 @@ enum PathSource {
     /// 使用者輸入的文字：開頭以外不能有 `%變數%`（只展開開頭一個，中間的看起來像變數卻不會展開）
     UserInput,
     /// 已展開變數，或檔案系統、捷徑回報的路徑：`%` 是名稱的一部分（`100% done`）
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(dead_code, reason = "只有宿主端（非 wasm32）會驗證已展開的路徑")
+    )]
     Resolved,
 }
 
