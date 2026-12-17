@@ -8,7 +8,10 @@
 //!   [`MAX_DELAY`]（持續拖移或連續點擊也不會一直不寫）；
 //! - 結束、登出、鎖定、睡眠前一律 [`flush_all`]；面板當機（panic）時盡力寫出。
 //!
-//! 只有 UI 執行緒使用佇列（系統匣的登出攔截與 panic hook 也在 UI 執行緒上，以 `try_lock` 避免重入死結）。
+//! 佇列在全域鎖之後。延後寫入（[`submit`]）、到期寫出與 [`flush_all`] 都在 UI 執行緒上；系統匣的登出攔截
+//! 與 panic hook 也在 UI 執行緒上，以 `try_lock` 避免重入死結。其他執行緒（情境的背景寫入）要同步改寫
+//! 同一個檔案時用 [`write_through`]：在同一次持鎖期間寫出延後中的舊內容、執行寫入並忘記雜湊，
+//! UI 執行緒排入的新內容只會排在這次寫入之後。
 
 #![forbid(unsafe_code)]
 
@@ -282,9 +285,15 @@ pub fn flush_path(path: &Path) {
     let _ = lock().flush_path(path, Instant::now());
 }
 
-/// 別的寫入者（同步設定寫入、刪除）改動了這個檔案：忘記它上一次寫入的雜湊。
-pub fn forget(path: &Path) {
-    lock().forget(path);
+/// 同步改寫一個檔案（任何執行緒）：持鎖期間先寫出它延後中的內容、再執行 `write`（通常是讀取、合併後
+/// 寫回），最後忘記佇列記住的雜湊。整段在同一次持鎖內，期間 UI 執行緒排入的新內容不會先落盤再被
+/// 這次寫入蓋掉，也不會被誤判為「沒有變更」。`write` 內不可再呼叫本模組的函式（鎖不可重入）。
+pub fn write_through<T>(path: &Path, write: impl FnOnce() -> T) -> T {
+    let mut q = lock();
+    let _ = q.flush_path(path, Instant::now());
+    let out = write();
+    q.forget(path);
+    out
 }
 
 /// 刪除了一批資料（例如移除小工具）：忘記全部雜湊，之後的寫入一律重新比對磁碟。

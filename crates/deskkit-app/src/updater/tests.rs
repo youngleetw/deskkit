@@ -443,6 +443,13 @@ fn next_due_covers_auto_check_progress_and_the_minute_label() {
         svc.next_due(now, false),
         Some(svc.started + AUTO_CHECK_STARTUP_DELAY)
     );
+    // 背景執行緒建立失敗後退避 5 分鐘（不在每次喚醒時重試而空轉）
+    svc.auto_retry_at = Some(now + AUTO_CHECK_SPAWN_BACKOFF);
+    assert_eq!(
+        svc.next_due(now, false),
+        Some(now + AUTO_CHECK_SPAWN_BACKOFF)
+    );
+    svc.auto_retry_at = None;
     // 剛檢查過：約 24 小時後
     svc.prefs.last_check_unix = now_unix();
     let due = svc.next_due(now, false).expect("daily check");

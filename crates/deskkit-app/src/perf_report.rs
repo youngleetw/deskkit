@@ -34,6 +34,8 @@ pub enum PerfScenario {
     Hidden,
     /// 管理中心開啟中
     Manager,
+    /// 版面剛寫入（延後寫入在暫停後才落盤）就全部隱藏：暫停中到期的寫入不能讓主迴圈空轉
+    HiddenAfterWrite,
 }
 
 impl PerfScenario {
@@ -44,6 +46,7 @@ impl PerfScenario {
             "idle" => Some(Self::Idle),
             "hidden" => Some(Self::Hidden),
             "manager" => Some(Self::Manager),
+            "hidden-write" => Some(Self::HiddenAfterWrite),
             _ => None,
         }
     }
@@ -55,6 +58,7 @@ impl PerfScenario {
             Self::Idle => "idle",
             Self::Hidden => "hidden",
             Self::Manager => "manager",
+            Self::HiddenAfterWrite => "hidden-write",
         }
     }
 }
@@ -77,6 +81,8 @@ pub enum ScenarioAction {
     HideAll,
     /// 開啟管理中心
     OpenManager,
+    /// 改一個不影響畫面的版面欄位並排入延後寫入，同一輪全部隱藏
+    WriteThenHide,
 }
 
 /// 依原因累計的主迴圈喚醒次數（全域，主迴圈每次逾時醒來時記一筆）。
@@ -210,6 +216,7 @@ impl PerfRecorder {
             PerfScenario::Idle => None,
             PerfScenario::Hidden => Some(ScenarioAction::HideAll),
             PerfScenario::Manager => Some(ScenarioAction::OpenManager),
+            PerfScenario::HiddenAfterWrite => Some(ScenarioAction::WriteThenHide),
         }
     }
 
@@ -544,6 +551,7 @@ mod tests {
             PerfScenario::Idle,
             PerfScenario::Hidden,
             PerfScenario::Manager,
+            PerfScenario::HiddenAfterWrite,
         ] {
             assert_eq!(PerfScenario::parse(s.as_str()), Some(s));
         }

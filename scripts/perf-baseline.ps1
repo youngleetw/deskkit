@@ -95,6 +95,7 @@ $Sla = @{
     "hidden"  = [ordered]@{ "wakeups_per_min.ui_total" = "<= 2"; "wakeups_per_min.ui_vsync" = "<= 2"; "cpu_ms_per_min" = "<= 15";
         "context_switches_per_sec" = "< 2"; "private_mib_growth" = "<= 0.5" }
     "manager" = [ordered]@{ "private_mib_growth" = "<= 0.5" }
+    "hidden-write" = [ordered]@{ "wakeups_per_min.ui_total" = "<= 2"; "wakeups_per_min.ui_vsync" = "<= 2"; "cpu_ms_per_min" = "<= 15" }
 }
 
 # 退步判斷：低於這些絕對值的差異視為雜訊（例如每分鐘多醒 1 次、多寫 1 個檔）

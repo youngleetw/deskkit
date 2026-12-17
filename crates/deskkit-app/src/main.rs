@@ -271,24 +271,20 @@ fn load_widget_config_dpapi(
     load_widget_config_state_dpapi(configs_dir, manifest, instance_key).values
 }
 
-/// 同步寫入一個實例的設定（情境的背景寫入執行緒使用）：先寫出同一個檔案延後中的內容，寫完後忘記
-/// 延後寫入佇列記住的雜湊（`FP-14`），延後中的舊內容不會在之後蓋掉這次寫入。
+/// 同步寫入一個實例的設定（不經延後寫入佇列；呼叫端以 [`persist::write_through`] 包住讀取與寫入，
+/// 或像測試一樣沒有延後中的內容）。
 fn save_widget_config_dpapi(
     configs_dir: &Path,
     widget_id: &str,
     values: &BTreeMap<String, String>,
 ) -> Result<(), deskkit_common::package::PackageError> {
-    let path = deskkit_common::widget_config::widget_config_path(configs_dir, widget_id);
-    persist::flush_path(&path);
     let cipher = WindowsDpapiCipher;
-    let saved = deskkit_common::widget_config::save_widget_config_with_cipher(
+    deskkit_common::widget_config::save_widget_config_with_cipher(
         configs_dir,
         widget_id,
         values,
         Some(&cipher),
-    );
-    persist::forget(&path);
-    saved
+    )
 }
 
 fn save_user_edited_widget_config_dpapi(
@@ -297,24 +293,19 @@ fn save_user_edited_widget_config_dpapi(
     defaults: &BTreeMap<String, String>,
     values: &BTreeMap<String, String>,
 ) -> Result<Vec<String>, deskkit_common::package::PackageError> {
-    persist::flush_path(&deskkit_common::widget_config::widget_config_path(
-        configs_dir,
-        widget_id,
-    ));
-    let cipher = WindowsDpapiCipher;
-    let saved = save_user_edited_widget_config_with_cipher(
-        configs_dir,
-        widget_id,
-        defaults,
-        values,
-        Some(&cipher),
-    );
-    // 同步寫入繞過延後寫入佇列：忘記佇列記住的內容雜湊，之後相同內容的延後寫入不會被誤判略過
-    persist::forget(&deskkit_common::widget_config::widget_config_path(
-        configs_dir,
-        widget_id,
-    ));
-    saved
+    // 同步寫入繞過延後寫入佇列：同一次持鎖內先寫出延後中的內容、寫入、再忘記佇列記住的雜湊
+    // （之後相同內容的延後寫入不會被誤判略過）
+    let path = deskkit_common::widget_config::widget_config_path(configs_dir, widget_id);
+    persist::write_through(&path, || {
+        let cipher = WindowsDpapiCipher;
+        save_user_edited_widget_config_with_cipher(
+            configs_dir,
+            widget_id,
+            defaults,
+            values,
+            Some(&cipher),
+        )
+    })
 }
 
 /// 取得使用者免安裝字型庫路徑（`%LOCALAPPDATA%\DeskKit\fonts`）。
@@ -1774,7 +1765,7 @@ fn print_usage() {
         "      --perf-report <檔案.json>  量測閒置效能並寫出 JSON 報告（暖機 5 秒 + --seconds，預設 60）"
     );
     println!(
-        "      --perf-scenario <情境>  效能量測情境：idle（預設）、hidden（全部隱藏）、manager（開著管理中心）"
+        "      --perf-scenario <情境>  效能量測情境：idle（預設）、hidden（全部隱藏）、manager（開著管理中心）、hidden-write（寫入版面後立即全部隱藏）"
     );
     println!("      --render-preview <目錄> 輸出所有已安裝套件與管理中心之離屏 PNG 預覽");
     println!(
@@ -2954,6 +2945,12 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         match perf.as_mut().and_then(|p| p.on_loop(Instant::now())) {
             Some(perf_report::ScenarioAction::OpenManager) => open_manager_on_start = true,
             Some(perf_report::ScenarioAction::HideAll) => perf_hide_pending = true,
+            Some(perf_report::ScenarioAction::WriteThenHide) => {
+                // 只用於量測的暫存資料夾：切換一次性提示旗標，讓版面內容真的改變而落盤
+                persisted.stack_tip_shown = !persisted.stack_tip_shown;
+                save_status::check_layout(persist::save_layout_debounced(&layout_path, &persisted));
+                perf_hide_pending = true;
+            }
             None => {}
         }
 
@@ -3063,8 +3060,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     WakeReason::Notification,
                 ),
                 // 情境（`R-27`）：套用與背景檔案工作每秒檢查一次（前一秒的套用以垂直同步推進，見
-                // `needs_frames`），自動擷取、淡出銷毀與復原期限準時處理；暫停中照常（系統匣可切換情境）
-                WakeInput::always(scenes.next_due(now), WakeReason::Scenes),
+                // `needs_frames`），自動擷取、淡出銷毀與復原期限準時處理。暫停中（隱藏、鎖定、睡眠、
+                // 全螢幕）情境的維護不執行、不列入：系統匣的切換與進行中的套用在恢復後繼續，
+                // 淡出中的卡片在進入暫停時就銷毀（`SceneHost::pause_upkeep`）
+                WakeInput::active(scenes.next_due(now), WakeReason::Scenes),
             ];
             let (planned, throttled) = spin_guard.apply(wake_plan::next_wait(now, paused, &inputs));
             if throttled {
@@ -3481,6 +3480,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         tray: tray.as_mut(),
                                     });
                                     if hidden_all || session_locked || power_suspended {
+                                        scenes.pause_upkeep(Instant::now());
                                         return false;
                                     }
                                     let (active_motion, _) = step_desktop_widgets_frame(
@@ -3822,7 +3822,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         updates.next_due(now, true),
                                         WakeReason::Update,
                                     ));
-                                    inputs.push(WakeInput::always(
+                                    inputs.push(WakeInput::active(
                                         scenes.next_due(now),
                                         WakeReason::Scenes,
                                     ));
@@ -5048,6 +5048,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             icon_watcher.set_paused(icons_paused);
         }
         if hidden_all || session_locked || power_suspended {
+            // 暫停中情境的維護不執行：只銷毀淡出中的卡片、讓到期的「復原」失效（不需要喚醒）
+            scenes.pause_upkeep(Instant::now());
             continue;
         }
         let vd_targets = virtual_desktops::GuardTargets {
@@ -5075,6 +5077,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             }
         }
         if should_suspend {
+            scenes.pause_upkeep(Instant::now());
             continue;
         }
 

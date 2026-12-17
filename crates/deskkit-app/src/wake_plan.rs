@@ -181,8 +181,11 @@ pub fn wait_ms(wait: Option<Duration>) -> u32 {
 const SPIN_STREAK_LIMIT: u32 = 3;
 /// 節流時的最短等待。
 pub const SPIN_BACKOFF: Duration = Duration::from_millis(50);
+/// 不超過這個長度的等待也視為零等待（通知排程至少等 1 ms、小工具喚醒至少等 2 ms，
+/// 卡住的到期時間會以這些下限反覆醒來，而不是剛好 0）。
+const SPIN_NEAR_ZERO: Duration = Duration::from_millis(2);
 
-/// 防止空轉：同一個原因連續多次回傳零等待（呼叫端沒有消化那個過期的到期時間）時，
+/// 防止空轉：同一個原因連續多次回傳零（或近乎零）等待（呼叫端沒有消化那個過期的到期時間）時，
 /// 改為最少等待 [`SPIN_BACKOFF`]，並回報一次以便記錄。
 #[derive(Debug, Default, Clone)]
 pub struct SpinGuard {
@@ -201,7 +204,7 @@ impl SpinGuard {
             self.reset();
             return (None, false);
         };
-        if !wait.is_zero() {
+        if wait > SPIN_NEAR_ZERO {
             self.reset();
             return (planned, false);
         }
@@ -397,6 +400,43 @@ mod tests {
         let later = Some((Duration::from_millis(10), WakeReason::Stack));
         assert_eq!(guard.apply(later), (later, false));
         assert_eq!(guard.apply(planned), (planned, false));
+    }
+
+    #[test]
+    fn the_spin_guard_also_throttles_one_and_two_millisecond_floors() {
+        for ms in [1, 2] {
+            let planned = Some((Duration::from_millis(ms), WakeReason::Notification));
+            let mut guard = SpinGuard::default();
+            for _ in 0..SPIN_STREAK_LIMIT {
+                assert_eq!(guard.apply(planned), (planned, false));
+            }
+            assert_eq!(
+                guard.apply(planned),
+                (Some((SPIN_BACKOFF, WakeReason::Notification)), true),
+                "{ms} ms"
+            );
+        }
+        let mut guard = SpinGuard::default();
+        let three = Some((Duration::from_millis(3), WakeReason::Notification));
+        for _ in 0..10 {
+            assert_eq!(guard.apply(three), (three, false));
+        }
+    }
+
+    /// 暫停中（隱藏、鎖定、睡眠、全螢幕）情境的維護不執行：版面剛存檔（存檔次數與情境看過的不同）
+    /// 也不能讓主迴圈以零等待空轉（整合審查 P1）。
+    #[test]
+    fn a_paused_desktop_ignores_the_scenes_deadline() {
+        let now = Instant::now();
+        let inputs = [
+            WakeInput::active(Some(now), WakeReason::Scenes),
+            WakeInput::always(None, WakeReason::Persist),
+        ];
+        assert_eq!(next_wait(now, true, &inputs), None);
+        assert_eq!(
+            next_wait(now, false, &inputs),
+            Some((Duration::ZERO, WakeReason::Scenes))
+        );
     }
 
     #[test]

@@ -40,6 +40,8 @@ pub const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const AUTO_CHECK_STARTUP_DELAY: Duration = Duration::from_secs(90);
 /// 下載進度最多每隔這麼久讓畫面更新一次（約每秒 4 次）。
 const PROGRESS_REFRESH: Duration = Duration::from_millis(250);
+/// 無法建立自動檢查的背景執行緒（資源不足）後多久再試：不讓主迴圈每次喚醒都重試而空轉。
+const AUTO_CHECK_SPAWN_BACKOFF: Duration = Duration::from_secs(5 * 60);
 /// 下載前要求的剩餘空間：安裝包本身、解開後的內容與換版時的複製各一份。
 const DISK_SPACE_FACTOR: u64 = 3;
 /// 偏好設定檔名（`%LOCALAPPDATA%\DeskKit`）。
@@ -225,6 +227,8 @@ pub struct UpdateService {
     /// 上次更新沒有完成（啟動時在系統匣通知一次）
     last_update_failed: bool,
     exit_requested: bool,
+    /// 自動檢查的背景執行緒建立失敗後，到這個時間之前不再自動檢查
+    auto_retry_at: Option<Instant>,
 }
 
 impl UpdateService {
@@ -288,6 +292,7 @@ impl UpdateService {
             auto_allowed,
             started: Instant::now(),
             exit_requested: false,
+            auto_retry_at: None,
         }
     }
 
@@ -483,7 +488,9 @@ impl UpdateService {
             }
             Err(err) => {
                 tracing::warn!(error = %err, "無法建立檢查更新的背景工作");
-                if !auto {
+                if auto {
+                    self.auto_retry_at = Some(Instant::now() + AUTO_CHECK_SPAWN_BACKOFF);
+                } else {
                     self.set_state(UpdateState::Failed(
                         ui_copy::UPDATE_ERROR_NO_RESOURCES.to_string(),
                     ));
@@ -554,7 +561,9 @@ impl UpdateService {
                 (self.prefs.last_check_unix + AUTO_CHECK_INTERVAL.as_secs())
                     .saturating_sub(now_unix)
             };
-            (now + Duration::from_secs(left)).max(self.started + AUTO_CHECK_STARTUP_DELAY)
+            let due =
+                (now + Duration::from_secs(left)).max(self.started + AUTO_CHECK_STARTUP_DELAY);
+            self.auto_retry_at.map_or(due, |retry| due.max(retry))
         });
         let minute = (manager_open && matches!(self.state, UpdateState::UpToDate { .. }))
             .then(|| now + Duration::from_secs(60 - now_unix % 60));
@@ -597,6 +606,9 @@ impl UpdateService {
             && self.prefs.auto_check
             && matches!(self.state, UpdateState::Idle | UpdateState::UpToDate { .. })
             && self.started.elapsed() >= AUTO_CHECK_STARTUP_DELAY
+            && self
+                .auto_retry_at
+                .is_none_or(|retry| Instant::now() >= retry)
             && auto_check_due(self.prefs.last_check_unix, now_unix())
         {
             self.start_check(true);

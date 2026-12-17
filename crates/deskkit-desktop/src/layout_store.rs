@@ -342,12 +342,11 @@ pub const LAYOUT_BACKUP_MIN_INTERVAL: Duration = Duration::from_secs(60);
 /// # Errors
 /// 磁碟目錄建立、寫入或檔案替換失敗時回傳 [`io::Error`]。
 pub fn save_layout_atomic(path: &Path, layout: &PersistedLayout) -> io::Result<()> {
-    let result = save_layout_atomic_at(path, layout, SystemTime::now());
-    SAVE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    result
+    // 存檔次數由 `write_layout_bytes` 在真的寫入時遞增
+    save_layout_atomic_at(path, layout, SystemTime::now())
 }
 
-/// 每次呼叫 [`save_layout_atomic`]、[`write_layout_bytes`] 真的寫入時都會遞增（情境據此得知版面可能變了，不必每個畫格比對整份版面）。
+/// [`write_layout_bytes`]（含 [`save_layout_atomic`]）真的寫入時遞增（情境據此得知版面可能變了，不必每個畫格比對整份版面）。
 static SAVE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 版面儲存的次數（見 [`save_layout_atomic`]；只用來判斷「有沒有變」，數值本身沒有意義）。

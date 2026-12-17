@@ -553,7 +553,18 @@ impl SceneHost {
         }
     }
 
-    /// 下一次需要維護的時間（主迴圈的喚醒計畫，`FP-11`）：操作、套用與背景檔案工作每秒檢查一次
+    /// 暫停中（隱藏、鎖定、睡眠、全螢幕）每次喚醒的維護：套用、切換、背景工作的結果與自動擷取都等恢復後
+    /// 才處理（系統匣的切換在恢復後套用）；這裡只銷毀淡出中的卡片（暫停時沒有畫格推進淡出，留著會停在
+    /// 桌面上）並讓到期的「復原」失效。不呼叫小工具、不寫檔。
+    pub(super) fn pause_upkeep(&mut self, now: Instant) {
+        if !self.retiring.is_empty() {
+            self.retiring.clear();
+            self.retire_until = None;
+        }
+        self.expire_undos(now);
+    }
+
+    /// 下一次需要維護的時間（主迴圈的喚醒計畫，`FP-11`；暫停中不列入，見 [`Self::pause_upkeep`]）：操作、套用與背景檔案工作每秒檢查一次
     /// （前一秒的套用以垂直同步推進，見 [`Self::needs_frames`]）；版面剛存檔時立即檢查（排定自動擷取）；
     /// 其餘為擷取、淡出銷毀與「復原」的確切期限。已過期卻還沒處理（等桌面靜止）的每秒再看一次。
     pub(super) fn next_due(&self, now: Instant) -> Option<Instant> {
@@ -1405,7 +1416,7 @@ fn preview_row(i: usize, name: &str, widget_count: usize) -> ManagerSceneRow {
     }
 }
 
-fn preview_rows() -> Vec<ManagerSceneRow> {
+pub(super) fn preview_rows() -> Vec<ManagerSceneRow> {
     vec![
         preview_row(1, "工作", 6),
         preview_row(2, "居家", 4),
@@ -1413,7 +1424,7 @@ fn preview_rows() -> Vec<ManagerSceneRow> {
     ]
 }
 
-fn preview_view(scenes: Vec<ManagerSceneRow>) -> ManagerScenesView {
+pub(super) fn preview_view(scenes: Vec<ManagerSceneRow>) -> ManagerScenesView {
     ManagerScenesView {
         revision: 1,
         can_add: scenes.len() < scene_store::MAX_SCENES,

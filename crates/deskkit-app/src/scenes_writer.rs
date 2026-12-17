@@ -184,22 +184,30 @@ fn write_configs(dir: &Path, jobs: Vec<ConfigJob>, snapshot: bool) -> ConfigOutc
         let declared: BTreeSet<String> =
             job.manifest.config.iter().map(|f| f.key.clone()).collect();
         let (incoming, _) = layout_bundle::exportable_config(&job.incoming, Some(&declared));
-        let existing = load_widget_config_state_dpapi(dir, &job.manifest, &job.storage).values;
-        let merged = merge_scene_config(&existing, &incoming);
-        if merged == existing {
+        let path = config_file_path(dir, &job.storage);
+        // 讀取、合併、保留原始檔與寫入在同一次持鎖內（`FP-14`）：延後中的便條內容先落盤並一起合併，
+        // 之後排入的新內容也不會在這次寫入前落盤而被蓋掉
+        let written = crate::persist::write_through(&path, || {
+            let cipher = WindowsDpapiCipher;
+            let existing =
+                load_instance_config_state(dir, &job.manifest, &job.storage, Some(&cipher)).values;
+            let merged = merge_scene_config(&existing, &incoming);
+            if merged == existing {
+                return None;
+            }
+            let raw = snapshot.then(|| fs::read(&path).ok());
+            let saved = save_widget_config_dpapi(dir, &job.storage, &merged);
+            Some((merged, raw, saved))
+        });
+        let Some((merged, raw, saved)) = written else {
             continue;
-        }
-        if snapshot {
-            let path = config_file_path(dir, &job.storage);
+        };
+        if let Some(raw) = raw {
             if !out.snapshots.iter().any(|(p, _)| *p == path) {
-                let raw = fs::read(&path).ok();
                 out.snapshots.push((path, raw));
             }
         }
-        save_status::check_config(
-            &job.storage,
-            save_widget_config_dpapi(dir, &job.storage, &merged),
-        );
+        save_status::check_config(&job.storage, saved);
         out.merged.push((job.storage, merged));
     }
     out
@@ -208,9 +216,8 @@ fn write_configs(dir: &Path, jobs: Vec<ConfigJob>, snapshot: bool) -> ConfigOutc
 /// 把設定檔還原成匯入前的原始內容（不存在的刪除）。
 pub(super) fn restore_config_files(files: &[(PathBuf, Option<Vec<u8>>)]) {
     for (path, raw) in files {
-        // 延後中的舊內容先寫出（`FP-14`），之後不會蓋掉還原的內容
-        crate::persist::flush_path(path);
-        let restored = match raw {
+        // 延後中的舊內容先寫出、還原、忘記雜湊都在同一次持鎖內（`FP-14`），之後不會蓋掉還原的內容
+        let restored = crate::persist::write_through(path, || match raw {
             Some(bytes) => {
                 deskkit_common::atomic_file::write_atomic(path, bytes, false).map(|_| ())
             }
@@ -218,8 +225,7 @@ pub(super) fn restore_config_files(files: &[(PathBuf, Option<Vec<u8>>)]) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
                 _ => Ok(()),
             },
-        };
-        crate::persist::forget(path);
+        });
         if let Err(err) = restored {
             save_status::record_config_failure(&path.display().to_string(), &err);
         }
