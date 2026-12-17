@@ -457,6 +457,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 新版寫出、舊版不認得的欄位（更新後還原舊版時會遇到）：舊版照常讀取，不重設佈局（`FP-24`）。
+    #[test]
+    fn unknown_fields_from_a_newer_build_are_ignored() {
+        let layout = PersistedLayout {
+            locked: true,
+            notes: vec!["保留".to_string()],
+            ..PersistedLayout::default()
+        };
+        let mut value = serde_json::to_value(&layout).expect("json");
+        if let Some(map) = value.as_object_mut() {
+            map.insert("future_field".into(), serde_json::json!({"nested": [1, 2]}));
+            map.insert("another_future_flag".into(), serde_json::json!(true));
+        }
+        let reloaded =
+            parse_and_migrate_layout(&serde_json::to_string(&value).expect("json")).expect("parse");
+        assert!(reloaded.locked);
+        assert_eq!(reloaded.notes, vec!["保留".to_string()]);
+    }
+
     #[test]
     fn empty_font_override_forces_system_default_and_survives_reload() {
         let mut layout = PersistedLayout {

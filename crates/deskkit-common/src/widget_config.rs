@@ -955,6 +955,26 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// 新版寫出、舊版不認得的欄位（更新後還原舊版時會遇到）：舊版照常讀取，不視為損毀（`FP-24`）。
+    #[test]
+    fn unknown_fields_from_a_newer_build_are_ignored() {
+        let root = temp_root("unknown-fields");
+        let m = manifest("");
+        fs::create_dir_all(&root).expect("dir");
+        fs::write(
+            root.join("com.example.cfg.toml"),
+            format!(
+                "schema_hint = 9\nuser_set = [\"note\"]\n\n[values]\nnote = \"kept\"\n\n[future_table]\nx = 1\n{CONFIG_END_MARKER}\n"
+            ),
+        )
+        .expect("write");
+        let loaded = load_widget_config_state(&root, &m);
+        assert_eq!(loaded.outcome, ConfigLoadOutcome::Loaded);
+        assert_eq!(loaded.values.get("note").map(String::as_str), Some("kept"));
+        assert!(loaded.user_set.contains("note"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn truncated_config_is_restored_from_backup() {
         let root = temp_root("truncated");

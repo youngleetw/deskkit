@@ -61,6 +61,7 @@ const HOTKEY_OPEN_MANAGER_ID: i32 = 0x444D; // "DM"
 const VK_W: u32 = 0x57;
 
 const CMD_OPEN_MANAGER: usize = 1000;
+const CMD_OPEN_UPDATES: usize = 1004;
 const CMD_TOGGLE_HIDE: usize = 1001;
 const CMD_TOGGLE_LOCK: usize = 1002;
 const CMD_TOGGLE_PEEK: usize = 1003;
@@ -112,8 +113,15 @@ pub enum TrayCommand {
     SessionEnding,
     /// 登出或關機被取消（`WM_ENDSESSION` 且 `wParam` 為假）：繼續執行
     SessionEndCanceled,
-    /// 結束 DeskKit（系統匣「結束」、`deskkit-app --quit` 的正常結束訊息，或 `WM_ENDSESSION` 確定登出／關機）
+    /// 收件匣有 `.dkwidget` 安裝要求（第二個實例的 `--install <檔案>`，`FP-33`）：開啟管理中心並顯示同意面板
+    InstallRequest,
+    /// 開啟管理中心的「軟體更新」（系統匣「檢查更新…」或點擊更新通知，`FP-24`）
+    OpenUpdates,
+    /// 使用者從系統匣選單按「結束」：唯一會在結束時安裝已下載更新（`FP-24`）的結束方式
     Quit,
+    /// 不是使用者主動要求的結束（`deskkit-app --quit`——安裝與移除腳本用——或 `WM_ENDSESSION` 確定
+    /// 登出／關機）：寫入資料後結束，**絕不**交給更新程式
+    QuitForMaintenance,
 }
 
 /// 與結束相關的視窗訊息分類（純邏輯，便於測試）。
@@ -159,7 +167,9 @@ pub const fn classify_exit_message(msg: u32, wparam: usize, quit_msg: u32) -> Op
 pub const fn exit_signal_response(signal: ExitSignal) -> (Option<TrayCommand>, isize) {
     match signal {
         ExitSignal::SessionEnding => (Some(TrayCommand::SessionEnding), 1),
-        ExitSignal::SessionEnded | ExitSignal::QuitRequested => (Some(TrayCommand::Quit), 0),
+        ExitSignal::SessionEnded | ExitSignal::QuitRequested => {
+            (Some(TrayCommand::QuitForMaintenance), 0)
+        }
         ExitSignal::SessionEndCanceled => (Some(TrayCommand::SessionEndCanceled), 0),
     }
 }
@@ -180,6 +190,10 @@ struct TrayState {
     activate_msg: u32,
     /// `deskkit-app --quit` 要求正常結束的註冊訊息
     quit_msg: u32,
+    /// `deskkit-app --install <檔案>` 要求處理收件匣安裝要求的註冊訊息（`FP-33`）
+    install_msg: u32,
+    /// 最近一則通知被點擊時要開啟「軟體更新」（而不是一般的管理中心）
+    notification_opens_updates: Cell<bool>,
     hidden_all: bool,
     peeking: bool,
     locked: bool,
@@ -241,6 +255,7 @@ impl SystemTrayHost {
                 taskbar_created_msg,
                 activate_msg,
                 quit_msg: crate::single_instance::quit_message_id(),
+                install_msg: crate::single_instance::install_message_id(),
                 hidden_all: false,
                 peeking: false,
                 locked: initial_locked,
@@ -248,6 +263,7 @@ impl SystemTrayHost {
                 theme_auto: false,
                 custom_icon,
                 icon_added: Cell::new(false),
+                notification_opens_updates: Cell::new(false),
                 queue: RefCell::new(VecDeque::new()),
             });
             let state_ptr = Box::into_raw(state);
@@ -367,11 +383,14 @@ impl SystemTrayHost {
         // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
         unsafe {
             !self.state_ptr.is_null()
-                && (*self.state_ptr)
-                    .queue
-                    .borrow()
-                    .iter()
-                    .any(|c| matches!(c, TrayCommand::Quit | TrayCommand::SessionEnding))
+                && (*self.state_ptr).queue.borrow().iter().any(|c| {
+                    matches!(
+                        c,
+                        TrayCommand::Quit
+                            | TrayCommand::QuitForMaintenance
+                            | TrayCommand::SessionEnding
+                    )
+                })
         }
     }
 
@@ -405,7 +424,7 @@ impl SystemTrayHost {
             if added {
                 if let Some((title, body, at)) = self.pending_notification.take() {
                     if at.elapsed() <= PENDING_NOTIFICATION_TTL {
-                        let _ = self.show_notification(&title, &body);
+                        let _ = self.show_notification_inner(&title, &body);
                     }
                 }
             }
@@ -416,6 +435,24 @@ impl SystemTrayHost {
     /// 顯示一則系統通知（Windows 11 以通知橫幅呈現；遵守「專注輔助」與首次登入安靜時段）。
     /// 使用者點擊通知會開啟管理中心。系統匣圖示尚未註冊時先暫存，註冊成功後再顯示。
     pub fn show_notification(&mut self, title: &str, body: &str) -> bool {
+        self.set_notification_target(false);
+        self.show_notification_inner(title, body)
+    }
+
+    /// 同 [`Self::show_notification`]，但點擊通知開啟管理中心的「軟體更新」（`FP-24`）。
+    pub fn show_update_notification(&mut self, title: &str, body: &str) -> bool {
+        self.set_notification_target(true);
+        self.show_notification_inner(title, body)
+    }
+
+    fn set_notification_target(&self, updates: bool) {
+        // SAFETY: `state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
+        if let Some(state) = unsafe { self.state_ptr.as_ref() } {
+            state.notification_opens_updates.set(updates);
+        }
+    }
+
+    fn show_notification_inner(&mut self, title: &str, body: &str) -> bool {
         if !self.is_tray_active() {
             self.pending_notification = Some((title.to_string(), body.to_string(), Instant::now()));
             return false;
@@ -630,6 +667,9 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
             CMD_OPEN_MANAGER,
             w!("開啟 DeskKit 管理中心…"),
         );
+        let updates_label =
+            windows::core::HSTRING::from(deskkit_common::ui_copy::TRAY_CHECK_UPDATES);
+        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_UPDATES, &updates_label);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
             menu,
@@ -749,6 +789,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
 
         let cmd = match usize::try_from(chosen.0).unwrap_or(0) {
             CMD_OPEN_MANAGER => Some(TrayCommand::OpenManager),
+            CMD_OPEN_UPDATES => Some(TrayCommand::OpenUpdates),
             CMD_TOGGLE_PEEK => Some(TrayCommand::TogglePeek),
             CMD_TOGGLE_HIDE => Some(TrayCommand::ToggleHideAll),
             CMD_TOGGLE_LOCK => Some(TrayCommand::ToggleLockLayout),
@@ -844,6 +885,12 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             if msg == WM_TRAY_ICON {
                 let evt = u32::try_from(lparam.0 & 0xFFFF).unwrap_or(0);
+                if evt == NIN_BALLOONUSERCLICK && state.notification_opens_updates.get() {
+                    // 點擊更新通知：開啟（或切到）「軟體更新」
+                    let _ = bring_own_manager_to_front();
+                    state.queue.borrow_mut().push_back(TrayCommand::OpenUpdates);
+                    return LRESULT(0);
+                }
                 if evt == WM_LBUTTONUP || evt == WM_LBUTTONDBLCLK || evt == NIN_BALLOONUSERCLICK {
                     // 點擊圖示，或點擊 DeskKit 送出的通知（例如意外結束後的復原說明）
                     if !bring_own_manager_to_front() {
@@ -930,6 +977,15 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            if state.install_msg != 0 && msg == state.install_msg {
+                // 管理中心已開啟時帶到前景，並由它查詢收件匣；未開啟時由主迴圈開啟
+                let _ = bring_own_manager_to_front();
+                state
+                    .queue
+                    .borrow_mut()
+                    .push_back(TrayCommand::InstallRequest);
+                return LRESULT(0);
+            }
             if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
                 state.icon_added.set(add_tray_icon(hwnd, state.custom_icon));
                 state
@@ -975,7 +1031,7 @@ mod tests {
         );
         assert_eq!(
             exit_signal_response(ExitSignal::SessionEnded),
-            (Some(TrayCommand::Quit), 0)
+            (Some(TrayCommand::QuitForMaintenance), 0)
         );
         // 取消登出：繼續執行
         assert_eq!(
@@ -993,7 +1049,7 @@ mod tests {
         );
         assert_eq!(
             exit_signal_response(ExitSignal::QuitRequested),
-            (Some(TrayCommand::Quit), 0)
+            (Some(TrayCommand::QuitForMaintenance), 0)
         );
         // 註冊失敗（0）時不把一般訊息誤判成結束
         assert_eq!(classify_exit_message(0, 0, 0), None);

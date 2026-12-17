@@ -25,6 +25,12 @@ pub fn set_reduce_motion(reduce: bool) {
     REDUCE_MOTION.store(reduce, Ordering::Relaxed);
 }
 
+/// 是否減少動態效果（管理中心的轉圈與進度動畫據此改為靜態）。
+#[must_use]
+pub fn reduce_motion() -> bool {
+    REDUCE_MOTION.load(Ordering::Relaxed)
+}
+
 /// 單一數值通道之二階解析臨界阻尼彈簧狀態。
 #[derive(Debug, Clone, Copy)]
 struct SmoothScalar {

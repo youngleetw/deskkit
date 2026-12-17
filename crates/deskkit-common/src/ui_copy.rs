@@ -136,6 +136,231 @@ pub const fn theme_mode_label(mode: ThemeMode) -> &'static str {
     }
 }
 
+// ---- 軟體更新（`FP-24`；「套件與診斷」→「關於 DeskKit」）----
+
+/// 更新列的預設標題。
+pub const UPDATE_TITLE: &str = "軟體更新";
+/// 「軟體更新」卡片內狀態列的標題（一般狀態；卡片標題已是「軟體更新」）
+pub const UPDATE_ROW_TITLE: &str = "DeskKit v{version}";
+/// 檢查更新按鈕。
+pub const UPDATE_BUTTON_CHECK: &str = "檢查更新";
+/// 檢查進行中的停用按鈕。
+pub const UPDATE_BUTTON_CHECKING: &str = "檢查中…";
+/// 失敗後重試的按鈕。
+pub const UPDATE_BUTTON_RETRY: &str = "再試一次";
+/// 有新版本時的主要動作。
+pub const UPDATE_BUTTON_INSTALL: &str = "下載並安裝";
+/// 下載進行中的停用按鈕。
+pub const UPDATE_BUTTON_DOWNLOADING: &str = "下載中…";
+/// 尚未檢查過。
+pub const UPDATE_NEVER_CHECKED: &str = "尚未檢查";
+/// 檢查進行中的說明。
+pub const UPDATE_CHECKING: &str = "正在檢查更新…";
+/// 已是最新版本（`{version}` 為目前版本，`{when}` 為「剛剛」「3 小時前」）。
+pub const UPDATE_UP_TO_DATE: &str = "v{version} · {when}檢查";
+/// 有新版本的標題（`{version}` 為新版本）。
+pub const UPDATE_AVAILABLE_TITLE: &str = "有新版本 v{version}";
+/// 新版本沒有版本說明時的說明。
+pub const UPDATE_AVAILABLE_NO_NOTES: &str = "包含錯誤修正與改進；版面與設定會保留";
+/// 下載中的標題（`{version}` 為新版本）。
+pub const UPDATE_DOWNLOADING_TITLE: &str = "正在下載 v{version}";
+/// 下載中的說明。
+pub const UPDATE_DOWNLOADING: &str = "下載完成後可選擇何時安裝";
+/// 交給更新程式後的標題（`{version}` 為新版本）。
+pub const UPDATE_INSTALLING_TITLE: &str = "正在安裝 v{version}";
+/// 交給更新程式後的說明。
+pub const UPDATE_INSTALLING: &str = "DeskKit 即將關閉，並以新版本重新開啟";
+/// 離線或無法連線。
+pub const UPDATE_OFFLINE_TITLE: &str = "無法連線到更新伺服器";
+/// 離線的說明。
+pub const UPDATE_OFFLINE: &str = "請確認網路連線後再試一次";
+/// 雜湊不符。
+pub const UPDATE_HASH_MISMATCH_TITLE: &str = "下載的檔案校驗碼不符";
+/// 雜湊不符的說明。
+pub const UPDATE_HASH_MISMATCH: &str =
+    "檔案可能在傳輸中損毀或遭到竄改，已刪除且沒有安裝。請稍後再試";
+/// 其他失敗的標題（說明為原因）。
+pub const UPDATE_FAILED_TITLE: &str = "無法完成更新";
+/// 不是由安裝程式安裝（開發版），不能在應用程式內更新。
+pub const UPDATE_UNSUPPORTED: &str = "這份 DeskKit 無法自動更新，請到下載頁取得新版本";
+/// 上次更新成功（`{version}` 為新版本）。
+pub const UPDATE_RESULT_UPDATED: &str = "已更新到 v{version}";
+/// 上次更新失敗並已還原（`{version}` 為目前版本，`{reason}` 為原因）。
+pub const UPDATE_RESULT_ROLLED_BACK: &str = "已還原為 v{version}。{reason}";
+/// 上次更新沒有完成時更新列的標題（警示）
+pub const UPDATE_RESULT_FAILED_TITLE: &str = "更新沒有完成";
+/// 更新沒有完成的原因（每個都附下一步）
+pub const UPDATE_REASON_NOT_NEWER: &str = "新版本不比目前的版本新，已停止更新。";
+/// 更新沒有完成的原因
+pub const UPDATE_REASON_INCOMPLETE: &str = "下載的新版本不完整。請再按一次「檢查更新」重新下載。";
+/// 更新沒有完成的原因
+pub const UPDATE_REASON_NOT_INSTALLED: &str =
+    "這份 DeskKit 不是以安裝程式安裝的。請重新執行安裝腳本來更新。";
+/// 更新沒有完成的原因
+pub const UPDATE_REASON_FOREIGN_FOLDER: &str = "安裝資料夾旁有不屬於 DeskKit 的同名資料夾，為了安全沒有更動。請移走「DeskKit.previous」後再試。";
+/// 更新沒有完成的原因
+pub const UPDATE_REASON_IN_USE: &str =
+    "安裝資料夾正被其他程式使用（例如檔案總管或防毒軟體）。請關閉後再試。";
+/// 更新沒有完成的原因
+pub const UPDATE_REASON_MOVE_FAILED: &str =
+    "無法放入新版本（磁碟空間不足或沒有權限）。請確認磁碟空間後再試。";
+/// 更新沒有完成的原因
+pub const UPDATE_REASON_LAUNCH_FAILED: &str = "新版本無法啟動，請稍後再試";
+/// 更新沒有完成的原因
+pub const UPDATE_REASON_NOT_READY: &str = "新版本沒有在時限內完成啟動，請稍後再試";
+/// 更新沒有完成的原因
+pub const UPDATE_REASON_APP_DID_NOT_EXIT: &str =
+    "DeskKit 沒有在時限內結束，更新已取消。請重新開啟 DeskKit 後再試。";
+/// 更新沒有完成的原因
+pub const UPDATE_REASON_INTERRUPTED: &str = "更新途中電腦關機或程式中斷，已自動還原。請再試一次。";
+/// 更新沒有完成的原因
+pub const UPDATE_REASON_RESTORE_FAILED: &str = "無法自動還原。請重新執行安裝腳本修復 DeskKit。";
+/// 換版前無法備份設定與版面
+pub const UPDATE_REASON_DATA_SNAPSHOT: &str =
+    "無法在更新前備份設定與版面（磁碟空間可能不足）。請清出空間後再試。";
+/// 更新沒有完成：無法寫入換版記錄（沒有變更任何檔案）
+pub const UPDATE_REASON_JOURNAL: &str =
+    "無法寫入更新記錄，沒有變更任何檔案。請確認磁碟空間後再試一次。";
+/// 更新沒有完成：另一個更新正在進行
+pub const UPDATE_REASON_BUSY: &str = "另一個更新正在進行，這次沒有變更任何檔案。請稍後再試。";
+/// 更新沒有完成的原因：換版前 DeskKit 又被開啟
+pub const UPDATE_REASON_APP_RUNNING: &str =
+    "更新途中 DeskKit 又被開啟，這次沒有變更任何檔案。請稍後再試。";
+/// 資料超過快照上限：更新照常進行，但沒有還原用的資料備份
+pub const UPDATE_REASON_SNAPSHOT_SKIPPED: &str = "資料超過 64 MB，這次沒有建立還原用的備份";
+/// 還原舊版、但沒有換版前的資料快照（超過上限）：設定與版面沒有一起還原
+pub const UPDATE_ROLLBACK_DATA_NOT_RESTORED: &str =
+    "設定與版面沒有一起還原（資料超過 64 MB，沒有換版前的備份）";
+/// 還原舊版、但寫回換版前的資料快照失敗：設定與版面維持目前的檔案
+pub const UPDATE_ROLLBACK_DATA_RESTORE_FAILED: &str =
+    "設定與版面沒能一起還原，目前的檔案保留在 DeskKit 資料夾";
+/// 背景工作無法建立
+pub const UPDATE_ERROR_NO_RESOURCES: &str = "系統資源不足。請關閉一些程式後再試。";
+/// 背景工作意外中止
+pub const UPDATE_ERROR_JOB_ABORTED: &str = "更新工作意外中止。請重新開啟 DeskKit 後再試。";
+/// 新版自我檢查沒有通過
+pub const UPDATE_ERROR_SELF_CHECK: &str =
+    "新版本的自我檢查沒有通過，已停止更新。請稍後再試，或回報問題。";
+/// 新版自我檢查逾時
+pub const UPDATE_ERROR_SELF_CHECK_TIMEOUT: &str = "新版本的自我檢查逾時，已停止更新。請稍後再試。";
+/// 更新程式無法啟動
+pub const UPDATE_ERROR_UPDATER: &str = "無法啟動更新程式。請重新開啟 DeskKit 後再試。";
+/// 檢查更新：還沒有正式版
+pub const UPDATE_ERROR_NO_RELEASE: &str = "目前還沒有已發佈的正式版本。請稍後再檢查。";
+/// 檢查更新：GitHub 限制查詢次數
+pub const UPDATE_ERROR_RATE_LIMITED: &str = "GitHub 暫時限制查詢次數。請過一段時間再試。";
+/// 檢查更新：伺服器錯誤（`{status}`）
+pub const UPDATE_ERROR_SERVER: &str = "更新伺服器暫時無法使用（HTTP {status}）。請稍後再試。";
+/// 版本資訊格式不符
+pub const UPDATE_ERROR_BAD_INFO: &str = "無法取得正確的版本資訊，已停止更新。請稍後再試。";
+/// 下載失敗
+pub const UPDATE_ERROR_DOWNLOAD: &str = "下載失敗。請確認網路連線後再試。";
+/// 安裝包內容不正確
+pub const UPDATE_ERROR_BUNDLE: &str = "安裝包內容不正確或已損毀，已停止更新。請稍後再試。";
+/// 無法寫入暫存資料夾
+pub const UPDATE_ERROR_DISK: &str = "無法寫入暫存資料夾。請確認磁碟空間後再試。";
+/// 「版本說明」文字按鈕
+pub const UPDATE_BUTTON_NOTES: &str = "版本說明";
+/// 「略過此版本」文字按鈕
+pub const UPDATE_BUTTON_SKIP: &str = "略過此版本";
+/// 下載中的「取消」按鈕
+pub const UPDATE_BUTTON_CANCEL: &str = "取消";
+/// 下載進度（MB，小數一位）
+pub const UPDATE_PROGRESS: &str = "{done} / {total} MB";
+/// 下載進度的剩餘時間（`{eta}`：「20 秒」「3 分鐘」，已平滑）
+pub const UPDATE_PROGRESS_ETA: &str = " · 約剩 {eta}";
+/// 下載完成、正在校驗與自我檢查
+pub const UPDATE_VERIFYING: &str = "正在驗證…";
+/// 剛更新完成的標題（`{version}` 為新版本）
+pub const UPDATE_UPDATED_TITLE: &str = "已更新到 v{version}";
+/// 剛更新完成的說明
+pub const UPDATE_UPDATED_CAPTION: &str = "版面與設定都已保留";
+/// 更新沒有完成時的文字按鈕：開啟日誌資料夾
+pub const UPDATE_BUTTON_OPEN_LOGS: &str = "開啟日誌資料夾";
+/// 更新沒有完成時的文字按鈕：回報問題（開啟儲存庫的新問題頁）
+pub const UPDATE_BUTTON_REPORT: &str = "回報問題";
+/// 已略過的版本（手動檢查時仍顯示）
+pub const UPDATE_SKIPPED_CAPTION: &str = "已略過這個版本，不會再自動通知；仍可手動下載並安裝";
+/// 換版重新啟動前的系統匣訊息
+pub const UPDATE_RESTARTING_TITLE: &str = "DeskKit 正在更新";
+/// 換版重新啟動前的系統匣訊息
+pub const UPDATE_RESTARTING_BODY: &str = "馬上回來";
+/// 已是最新版本時狀態列的標題
+pub const UPDATE_LATEST_TITLE: &str = "DeskKit 已是最新版本";
+/// 有新版時標題後的下載大小（「 · 48 MB」）
+pub const UPDATE_SIZE_SUFFIX: &str = " · {size} MB";
+/// 開發建置看到新版時的標題（不能在 DeskKit 裡安裝）
+pub const UPDATE_DOWNLOADABLE_TITLE: &str = "v{version} 可供下載";
+/// 開發建置的按鈕：開啟發行頁
+pub const UPDATE_BUTTON_OPEN_DOWNLOADS: &str = "前往下載頁";
+/// 已下載並校驗、等使用者同意重新啟動
+pub const UPDATE_READY_TITLE: &str = "v{version} 已可安裝";
+/// 已可安裝的說明
+pub const UPDATE_READY_CAPTION: &str = "重新啟動 DeskKit 即可完成更新，版面與設定都會保留";
+/// 使用者按了「稍後」之後的說明
+pub const UPDATE_READY_DEFERRED_CAPTION: &str = "結束 DeskKit 時會自動安裝；也可以現在重新啟動";
+/// 「重新啟動以更新」
+pub const UPDATE_BUTTON_RESTART: &str = "重新啟動以更新";
+/// 「稍後」
+pub const UPDATE_BUTTON_LATER: &str = "稍後";
+/// 已可安裝的系統匣通知標題
+pub const UPDATE_READY_NOTIFY_TITLE: &str = "DeskKit v{version} 已可安裝";
+/// 已可安裝的系統匣通知內文
+pub const UPDATE_READY_NOTIFY_BODY: &str = "按一下開啟「軟體更新」，重新啟動即可完成更新。";
+/// 磁碟空間不足以下載與解開更新
+pub const UPDATE_ERROR_DISK_SPACE: &str = "磁碟空間不足（需要約 {need} MB）。請清出空間後再試。";
+/// 系統匣選單：開啟管理中心的軟體更新
+pub const TRAY_CHECK_UPDATES: &str = "檢查更新…";
+/// 「自動檢查更新」開關。
+pub const UPDATE_AUTO_CHECK_LABEL: &str = "自動檢查更新";
+/// 「自動檢查更新」開關的說明。
+pub const UPDATE_AUTO_CHECK_CAPTION: &str =
+    "每天最多檢查一次，有新版本時在系統匣通知一次；不會自動安裝";
+/// 自動檢查找到新版本時的系統匣通知標題。
+pub const UPDATE_NOTIFY_TITLE: &str = "DeskKit 有新版本";
+/// 自動檢查找到新版本時的系統匣通知內文（`{version}` 為新版本）。
+pub const UPDATE_NOTIFY_BODY: &str = "v{version} 已推出，可在管理中心「套件與診斷」下載並安裝。";
+/// 更新失敗並已還原時的系統匣通知標題。
+pub const UPDATE_ROLLED_BACK_NOTIFY_TITLE: &str = "DeskKit 更新沒有完成";
+
+// ---- `.dkwidget` 單檔套件（`FP-33`）----
+
+/// 「安裝套件檔…」按鈕（在「選擇資料夾…」旁）。
+pub const LABEL_INSTALL_PACKAGE_FILE: &str = "安裝套件檔…";
+/// 「安裝小工具」列的說明。
+pub const INSTALL_PACKAGE_CAPTION: &str = "選擇 .dkwidget 套件檔或資料夾，也可直接拖進這個視窗";
+/// 一次拖進多個檔案（`{name}`：實際開啟的檔名）
+pub const INSTALL_ONLY_ONE_PACKAGE: &str = "一次只能安裝一個套件，已開啟「{name}」";
+/// 背景解開 `.dkwidget` 時的進度說明（`FP-33`）
+pub const PACKAGE_FILE_STAGING: &str = "正在解開套件檔…";
+/// 從網路位置（UNC、WebDAV）安裝套件檔
+pub const PACKAGE_FILE_NETWORK_PATH: &str =
+    "無法從網路位置安裝套件檔。請先把 .dkwidget 複製到這台電腦（例如「下載」資料夾）後再安裝。";
+/// `.dkwidget` 錯誤：副檔名不對
+pub const PACKAGE_FILE_WRONG_TYPE: &str =
+    "只能安裝副檔名為 .dkwidget 的套件檔。請向作者索取 .dkwidget 檔，或改用「選擇資料夾…」。";
+/// `.dkwidget` 錯誤：無法建立暫存資料夾
+pub const PACKAGE_FILE_NO_STAGING: &str = "無法建立暫存資料夾。請確認磁碟空間後再試。";
+/// `.dkwidget` 錯誤：太大或內容過多
+pub const PACKAGE_FILE_TOO_LARGE: &str =
+    "套件檔太大或內容過多，為了安全已拒絕安裝。請向作者確認檔案是否正確。";
+/// `.dkwidget` 錯誤：不安全的路徑或連結
+pub const PACKAGE_FILE_UNSAFE: &str =
+    "套件檔內含不安全的路徑或連結，為了安全已拒絕安裝。請只安裝來源可信的套件。";
+/// `.dkwidget` 錯誤：解壓縮時磁碟錯誤
+pub const PACKAGE_FILE_IO: &str = "無法解開套件檔。請確認磁碟空間與權限後再試。";
+/// `.dkwidget` 錯誤：損毀或不是 zip
+pub const PACKAGE_FILE_CORRUPT: &str =
+    "這不是有效的 .dkwidget 套件檔（檔案可能已損毀）。請重新下載後再試。";
+/// `.dkwidget` 錯誤：含有多餘的檔案（`{name}`）
+pub const PACKAGE_FILE_EXTRA: &str = "套件檔只能包含 manifest.toml 與 widget.wasm，卻含有「{name}」。請向作者索取以 wgt pack-dkwidget 產生的套件檔。";
+/// `.dkwidget` 錯誤：缺少檔案
+pub const PACKAGE_FILE_MISSING: &str =
+    "套件檔缺少 manifest.toml 或 widget.wasm。請向作者索取完整的套件檔。";
+/// `.dkwidget` 錯誤：找不到檔案（`{path}`）
+pub const PACKAGE_FILE_NOT_FOUND: &str =
+    "找不到 .dkwidget 套件檔：{path}。請確認檔案仍在原處後再試。";
+
 #[cfg(test)]
 mod tests {
     use super::*;

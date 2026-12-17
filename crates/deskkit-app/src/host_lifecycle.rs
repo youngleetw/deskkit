@@ -11,6 +11,31 @@ use deskkit_telemetry::TelemetryWorker;
 
 use crate::{ActiveWidget, wake_all_widgets};
 
+/// 結束指令的來源（`FP-24`：只有使用者主動結束才會在結束時安裝已下載的更新）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuitSource {
+    /// 使用者從系統匣選單按「結束」
+    User,
+    /// 安裝／移除腳本的 `--quit`，或 Windows 登出／關機
+    Maintenance,
+}
+
+/// 這個指令是否要求結束，以及來源。
+#[must_use]
+pub const fn quit_source(cmd: TrayCommand) -> Option<QuitSource> {
+    match cmd {
+        TrayCommand::Quit => Some(QuitSource::User),
+        TrayCommand::QuitForMaintenance => Some(QuitSource::Maintenance),
+        _ => None,
+    }
+}
+
+/// 結束時是否可以交給更新程式安裝已下載的更新：只有使用者主動結束。
+#[must_use]
+pub const fn quit_may_install_update(source: QuitSource) -> bool {
+    matches!(source, QuitSource::User)
+}
+
 /// 是否為兩個迴圈共用處理的系統狀態指令。
 #[must_use]
 pub const fn is_lifecycle_command(cmd: TrayCommand) -> bool {
@@ -142,6 +167,26 @@ pub fn apply_lifecycle_command(cmd: TrayCommand, t: &mut LifecycleTargets<'_>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_explicit_user_quit_installs_a_pending_update() {
+        use deskkit_desktop::{ExitSignal, exit_signal_response};
+        assert_eq!(quit_source(TrayCommand::Quit), Some(QuitSource::User));
+        assert!(quit_may_install_update(QuitSource::User));
+        // 登出／關機與腳本的 --quit 都不交給更新程式
+        for signal in [ExitSignal::SessionEnded, ExitSignal::QuitRequested] {
+            let (cmd, _) = exit_signal_response(signal);
+            let source = cmd.and_then(quit_source);
+            assert_eq!(source, Some(QuitSource::Maintenance), "{signal:?}");
+            assert!(!source.is_some_and(quit_may_install_update));
+        }
+        // 登出詢問與取消不是結束
+        for signal in [ExitSignal::SessionEnding, ExitSignal::SessionEndCanceled] {
+            let (cmd, _) = exit_signal_response(signal);
+            assert_eq!(cmd.and_then(quit_source), None);
+        }
+        assert_eq!(quit_source(TrayCommand::OpenManager), None);
+    }
 
     #[test]
     fn locking_while_the_manager_is_open_pauses_at_once() {

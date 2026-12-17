@@ -262,6 +262,10 @@ fn hit_key(hit: &HitId) -> String {
         HitId::ToggleAutostart => "autostart".to_string(),
         HitId::BtnResetLayout => "reset-layout".to_string(),
         HitId::BtnInstallPackage => "install".to_string(),
+        HitId::BtnInstallPackageFile => "install-file".to_string(),
+        HitId::UpdateAction => "update".to_string(),
+        HitId::UpdateLink(idx) => format!("update:link:{idx}"),
+        HitId::ToggleAutoUpdate => "update:auto".to_string(),
         HitId::BtnRestoreBundled => "restore-bundled".to_string(),
         HitId::BtnExportDiagnostics => "export".to_string(),
         HitId::WidgetEnabledToggle(w) => format!("w{w}:enabled"),
@@ -681,6 +685,13 @@ fn describe_system_toggle(ui: &ManagerUiState, hit: &HitId) -> Option<Descriptio
         };
         return Some(Description::toggle(*title, *caption, on));
     }
+    if hit == &HitId::ToggleAutoUpdate {
+        return Some(Description::toggle(
+            deskkit_common::ui_copy::UPDATE_AUTO_CHECK_LABEL,
+            deskkit_common::ui_copy::UPDATE_AUTO_CHECK_CAPTION,
+            ui.update.auto_check,
+        ));
+    }
     (hit == &HitId::ToggleAutostart).then(|| {
         let caption = if ui.autostart.caption.is_empty() {
             super::AUTOSTART_DEFAULT_CAPTION
@@ -712,6 +723,24 @@ fn describe_package_button(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
                 busy.map_or(super::INSTALL_BUTTON_LABEL, |_| "處理中…")
             ),
             busy.unwrap_or(super::INSTALL_CAPTION),
+        ),
+        HitId::BtnInstallPackageFile => Description::button(
+            format!(
+                "安裝小工具：{}",
+                busy.map_or(super::INSTALL_FILE_BUTTON_LABEL, |_| "處理中…")
+            ),
+            busy.unwrap_or(super::INSTALL_CAPTION),
+        ),
+        HitId::UpdateAction => {
+            let (name, caption) = super::update_ui::describe_update_button(&ui.update);
+            Description::button(name, caption)
+        }
+        HitId::UpdateLink(idx) => Description::button(
+            ui.update
+                .links
+                .get(*idx)
+                .map_or_else(String::new, |(label, _)| label.clone()),
+            ui.update.title.as_str(),
         ),
         HitId::BtnRestoreBundled => Description::button(
             format!("還原內建小工具（{}）", ui.removed_bundled_count),
@@ -2136,6 +2165,7 @@ default = ""
             recovery_notice: None,
             stacks: Vec::new(),
             stack_undo: None,
+            update: crate::manager_center::ManagerUpdateView::default(),
             initial_widget_id: None,
             pending_consent: None,
             locked: true,

@@ -146,7 +146,7 @@ Windows 10/11 `supportedOS`、`asInvoker`）編進執行檔，不需要任何額
 | :--- | :--- |
 | 程式碼簽章（Azure Trusted Signing） | 沒有簽章時 SmartScreen 會警告，部分公司電腦會直接擋下 |
 | MSIX / Sparse 套件身分 | 目前以腳本安裝，沒有 Microsoft Store 或 winget 管道 |
-| 應用程式內自動更新 | 目前要重新執行安裝腳本 |
+| 應用程式內更新的信任根 | 已可在管理中心檢查並安裝更新（Wave 10），但 `.sha256` 與安裝包同源、發行檔沒有簽章；見 `FP-123` |
 | 小工具套件簽章 | `.cwasm` 載入時沒有驗證來源 |
 | ARM64 版本 | 只有 x64 |
 

@@ -64,6 +64,9 @@ serde_json = "1.0"
 semver = { version = "1.0", features = ["serde"] }
 toml = "0.8"
 sha2 = "0.10"
+# 強化的 zip 讀寫（`.dkwidget` 與更新安裝包；兩者皆已是 wasmtime 相依樹的一員，不新增下載）
+miniz_oxide = "0.9"
+crc32fast = "1.5"
 # 外部連結與 http-fetch 目標的 WHATWG URL 解析（宿主端；小工具不依賴）
 url = "2.5"
 

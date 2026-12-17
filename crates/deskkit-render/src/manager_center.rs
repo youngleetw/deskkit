@@ -45,9 +45,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-    DwmSetWindowAttribute,
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_DONOTROUND, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -73,13 +73,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
     SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE, WM_ACTIVATE,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_ENTERSIZEMOVE,
-    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
-    WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
-    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_DROPFILES,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+    WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE,
+    WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, w};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -105,8 +105,13 @@ mod stack_ui;
 mod tone_model;
 mod tone_ui;
 mod uia;
+mod update_ui;
 
 pub use gallery_runtime::manager_thumbnail_requests;
+pub use update_ui::{
+    ManagerUpdateAction, ManagerUpdateActivity, ManagerUpdateCommand, ManagerUpdateProgress,
+    ManagerUpdateTone, ManagerUpdateView,
+};
 
 use gallery::{SidebarLayout, ThumbCache, ThumbKey, ThumbState};
 use gallery_paint::ThumbWant;
@@ -124,6 +129,8 @@ const MANAGER_RADIUS_DIP: f32 = 16.0;
 /// 卡片四周保留給陰影的外距 (DIP)。
 const SHADOW_MARGIN_DIP: f32 = 72.0;
 const ANIM_TIMER_ID: usize = 9001;
+/// 一次性的喚醒（不需要逐格重畫、但之後要再看一次的狀態）。
+const WAKE_TIMER_ID: usize = 9005;
 /// 原生系統檔案／資料夾選擇器開啟期間持續推進桌面小工具的計時器（避免時鐘等卡片停住，對應 A1）。
 const DESKTOP_TICK_TIMER_ID: usize = 9002;
 /// 小工具庫緊湊縮圖懸停停留 260 ms 後觸發 Quick Look 放大預覽的單次計時器（避免掃過誤彈，對應 P1-2）。
@@ -198,6 +205,8 @@ const CARD_PAD: f32 = 14.0;
 const ROW_H: f32 = 40.0;
 const ROW_H_CAPTION: f32 = 54.0;
 const INFO_ROW_H: f32 = 36.0;
+/// 捲到「軟體更新」時卡片標題離視窗頂端的距離（DIP）。
+const UPDATE_SCROLL_TOP: f32 = 64.0;
 const GROUP_GAP: f32 = 22.0;
 /// 按鈕與分段控制的高度；開關的尺寸。
 const CONTROL_H: f32 = 24.0;
@@ -233,7 +242,9 @@ const DESKTOP_TOGGLE_ROWS: [(HitId, &str, &str); 3] = [
 const AUTOSTART_DEFAULT_CAPTION: &str = "登入 Windows 後自動開啟 DeskKit";
 /// 「安裝小工具」按鈕與說明。
 const INSTALL_BUTTON_LABEL: &str = "選擇資料夾…";
-const INSTALL_CAPTION: &str = "從資料夾安裝或升級小工具套件";
+const INSTALL_CAPTION: &str = deskkit_common::ui_copy::INSTALL_PACKAGE_CAPTION;
+/// 「安裝套件檔…」按鈕（`FP-33`）。
+const INSTALL_FILE_BUTTON_LABEL: &str = deskkit_common::ui_copy::LABEL_INSTALL_PACKAGE_FILE;
 /// 「診斷包」列的說明。
 const DIAGNOSTICS_CAPTION: &str = "日誌、版本與套件清單；不含權杖、便條與小工具設定";
 
@@ -470,6 +481,8 @@ pub struct ManagerCenterInput {
     pub stacks: Vec<ManagerStackView>,
     /// 開啟時仍可復原、由管理中心解散的堆疊（重新開啟管理中心時「已解散堆疊 · 復原」仍在）
     pub stack_undo: Option<ManagerStackUndo>,
+    /// 「關於 DeskKit」的軟體更新列（`FP-24`；之後以 [`ManagerHostEvent::QueryUpdate`] 更新）
+    pub update: ManagerUpdateView,
 }
 
 /// 小工具庫頂端的復原提示卡片內容（`FP-18`）。
@@ -520,6 +533,14 @@ pub enum ManagerTaskStatus {
         message: String,
         /// 小工具清單是否因此改變（需要重新向宿主索取清單）
         packages_changed: bool,
+    },
+    /// 小工具剛安裝完成：「安裝小工具」卡片的說明列顯示綠色勾號與結果約 6 秒，「已安裝」清單中
+    /// 標出新的那一列（標題列的橫幅只是次要提示）
+    Installed {
+        /// 顯示給使用者的結果（「已安裝並啟用「番茄鐘」」）
+        message: String,
+        /// 剛安裝的套件 ID
+        widget_id: String,
     },
 }
 
@@ -602,7 +623,7 @@ pub enum ManagerHostEvent<'a> {
     /// 使用者選了套件資料夾：宿主驗證、計算同意當下的雜湊並保留待安裝工作，把同意面板資料填入 `consent`；
     /// 驗證失敗時將白話原因填入 `error`（由管理中心橫幅呈現，不於回呼內彈出模態 `MessageBoxW`）
     ReviewInstall {
-        /// 使用者選擇的資料夾
+        /// 使用者選擇的資料夾，或 `.dkwidget` 單檔套件（`FP-33`；宿主解到暫存資料夾後走相同流程）
         dir: &'a Path,
         /// 同意面板資料
         consent: &'a mut Option<ConsentSummary>,
@@ -685,6 +706,15 @@ pub enum ManagerHostEvent<'a> {
         /// 啟動結果（`Ok(())` = 背景下載已開始，由 `PollTask` 回報完成；`Err` = 立即顯示錯誤橫幅）
         started: &'a mut Result<(), String>,
     },
+    /// 定期向宿主查詢軟體更新列（`FP-24`）。第一個值為管理中心看過的版本號：宿主只在不同時填入
+    QueryUpdate(u64, &'a mut Option<ManagerUpdateView>),
+    /// 使用者按下更新列的按鈕或切換「自動檢查更新」（宿主在背景執行，結果經 `QueryUpdate` 回報）
+    UpdateCommand(ManagerUpdateCommand),
+    /// 詢問宿主是否有待處理的 `.dkwidget` 安裝要求（`deskkit-app --install`，`FP-33`）；有時填入檔案路徑，
+    /// 管理中心切到「套件與診斷」並走與「安裝套件檔…」相同的同意流程
+    PollInstallRequest(&'a mut Option<PathBuf>),
+    /// 詢問宿主是否要求顯示「軟體更新」（系統匣「檢查更新…」或點擊更新通知）；為真時切到「套件與診斷」並捲到該卡片
+    PollShowUpdates(&'a mut bool),
 }
 
 /// 移除後可「復原」的時間（提示列至少顯示這麼久，讓使用者有時間看到並反應）。
@@ -713,6 +743,8 @@ pub struct ManagerHostCallbacks<'a> {
     pub prompt_text: &'a mut dyn FnMut(&TextPromptRequest<'_>) -> Option<String>,
     /// 彈出原生 Windows 資料夾選擇器以挑選小工具套件目錄（帶入父視窗代碼確保模態鎖定）
     pub pick_package_folder: &'a mut dyn FnMut(isize) -> Option<PathBuf>,
+    /// 彈出原生 Windows 檔案選擇器以挑選 `.dkwidget` 單檔套件（`FP-33`；帶入父視窗代碼）
+    pub pick_package_file: &'a mut dyn FnMut(isize) -> Option<PathBuf>,
     /// 彈出原生 Windows 檔案選擇器以挑選 `.ttf`/`.otf`/`.ttc` 字型檔（帶入父視窗代碼）
     pub pick_font_file: &'a mut dyn FnMut(isize) -> Option<PathBuf>,
     /// 彈出原生 Windows 資料夾選擇器以挑選診斷包存放位置（帶入父視窗代碼確保模態鎖定）
@@ -740,6 +772,14 @@ enum HitId {
     ToggleAutostart,
     BtnResetLayout,
     BtnInstallPackage,
+    /// 「安裝套件檔…」（`.dkwidget`，`FP-33`）
+    BtnInstallPackageFile,
+    /// 軟體更新列的按鈕（`FP-24`）
+    UpdateAction,
+    /// 軟體更新列的文字按鈕（「略過此版本」「版本說明」）
+    UpdateLink(usize),
+    /// 「自動檢查更新」開關
+    ToggleAutoUpdate,
     BtnRestoreBundled,
     BtnExportDiagnostics,
     WidgetEnabledToggle(usize),
@@ -1129,6 +1169,10 @@ struct InlineEditState {
 #[derive(Debug, Clone)]
 enum PendingModal {
     InstallPackage,
+    /// 「安裝套件檔…」：開啟 `.dkwidget` 檔案選擇器
+    InstallPackageFile,
+    /// 直接審閱一個路徑（拖放的套件檔、`--install` 收件匣的要求）
+    ReviewPath(PathBuf),
     ImportFont,
     ExportDiagnostics,
     AddCategory {
@@ -1207,6 +1251,23 @@ struct ManagerUiState {
     /// 宿主背景工作進行中時的說明；期間停用安裝與匯出按鈕
     busy_task: Option<String>,
     status_banner: Option<String>,
+    /// 剛安裝完成的回饋（說明列的綠色勾號、標出新的那一列）
+    install_feedback: Option<InstallFeedback>,
+    /// 「關於 DeskKit」顯示的版本（只有預覽會指定）
+    about_version: Option<String>,
+    /// 「軟體更新」卡片切換狀態前的內容（交叉淡入淡出時畫在下層）
+    update_prev: Option<ManagerUpdateView>,
+    /// 新內容的不透明度（0 → 1）
+    update_fade: SpringVal,
+    /// 狀態列的高度（約 200 ms 緩動到新的高度）；`update_height_ready` 為假時直接採用目標值
+    update_height: SpringVal,
+    update_height_ready: bool,
+    /// 進度條的填滿比例（每個影格向目標緩動）
+    update_progress: SpringVal,
+    /// 這個影格畫了轉圈或不定進度條（只有看得到時才持續重畫）
+    activity_visible: bool,
+    /// 轉圈動畫的起點
+    activity_epoch: Instant,
     /// 目前分頁內容的總高度（由繪製結果回填，用來決定可捲動範圍）
     content_extent: f32,
 
@@ -1224,6 +1285,11 @@ struct ManagerUiState {
     toggle_hidden_anim: SpringVal,
     toggle_sonoma_anim: SpringVal,
     toggle_autostart_anim: SpringVal,
+    toggle_auto_update_anim: SpringVal,
+    /// 軟體更新列（`FP-24`）
+    update: ManagerUpdateView,
+    /// 下一次繪製時捲到「軟體更新」卡片
+    scroll_to_updates: bool,
     /// 動態鍵值動畫表（涵蓋所有小工具開關、尺寸分段滑塊與各小工具獨立設定開關/分段）
     springs: HashMap<String, SpringVal>,
 
@@ -1488,6 +1554,21 @@ impl ManagerUiState {
             autostart: input.autostart.clone(),
             busy_task: None,
             status_banner: None,
+            install_feedback: None,
+            about_version: None,
+            update_prev: None,
+            update_fade: SpringVal::new(1.0),
+            update_height: SpringVal::new(0.0),
+            update_height_ready: false,
+            update_progress: SpringVal::new(
+                input
+                    .update
+                    .progress
+                    .as_ref()
+                    .map_or(0.0, |p| f32::from(p.permille.min(1000)) / 1000.0),
+            ),
+            activity_visible: false,
+            activity_epoch: Instant::now(),
             content_extent: 0.0,
             sidebar_scroll: SpringVal::new(0.0),
             content_scroll: SpringVal::new(0.0),
@@ -1504,6 +1585,13 @@ impl ManagerUiState {
             toggle_hidden_anim: SpringVal::new(if input.hidden_all { 1.0 } else { 0.0 }),
             toggle_sonoma_anim: SpringVal::new(if input.sonoma_fade { 1.0 } else { 0.0 }),
             toggle_autostart_anim: SpringVal::new(if input.autostart.enabled { 1.0 } else { 0.0 }),
+            toggle_auto_update_anim: SpringVal::new(if input.update.auto_check {
+                1.0
+            } else {
+                0.0
+            }),
+            update: input.update.clone(),
+            scroll_to_updates: false,
             springs,
             hovered: None,
             press: PressTracker::default(),
@@ -1693,6 +1781,8 @@ impl ManagerUiState {
             .set(if self.sonoma_fade { 1.0 } else { 0.0 });
         self.toggle_autostart_anim
             .set(if self.autostart.enabled { 1.0 } else { 0.0 });
+        self.toggle_auto_update_anim
+            .set(if self.update.auto_check { 1.0 } else { 0.0 });
 
         for (i, entry) in self.widgets.iter().enumerate() {
             let en_val = if entry.enabled { 1.0 } else { 0.0 };
@@ -1806,11 +1896,47 @@ impl ManagerUiState {
         active |= self.toggle_hidden_anim.step(dt, 24.0);
         active |= self.toggle_sonoma_anim.step(dt, 24.0);
         active |= self.toggle_autostart_anim.step(dt, 24.0);
+        active |= self.toggle_auto_update_anim.step(dt, 24.0);
+        // 軟體更新卡片：高度約 200 ms、交叉淡入淡出、進度條緩動；轉圈只在畫面上看得到時持續重畫
+        active |= self.update_height.step(dt, 24.0);
+        if !self.update_fade.step(dt, 22.0) && self.update_prev.is_some() {
+            self.update_prev = None;
+        }
+        active |= self.update_prev.is_some();
+        active |= self.update_progress.step(dt, 6.0);
+        active |= std::mem::take(&mut self.activity_visible) && !crate::animator::reduce_motion();
+        // 安裝完成的回饋：只在最後淡出的 1.5 秒、而且畫過時才逐格重畫；其餘時間由一次性的計時器喚醒
+        if let Some(feedback) = &self.install_feedback {
+            if now >= feedback.until {
+                self.install_feedback = None;
+                active = true;
+            } else if feedback.painted
+                && now >= feedback.fade_start()
+                && !crate::animator::reduce_motion()
+            {
+                active = true;
+            }
+        }
         for sp in self.springs.values_mut() {
             active |= sp.step(dt, 24.0);
         }
         self.animating = active;
         active
+    }
+
+    /// 不需要逐格重畫、但之後某個時間點要再看一次（安裝完成回饋開始淡出或到期）。
+    fn pending_wake(&self, now: Instant) -> Option<Duration> {
+        let feedback = self.install_feedback.as_ref()?;
+        let fade = feedback.fade_start();
+        let at = if now < fade && !crate::animator::reduce_motion() {
+            fade
+        } else {
+            feedback.until
+        };
+        Some(
+            at.saturating_duration_since(now)
+                .max(Duration::from_millis(16)),
+        )
     }
 
     fn to_result(&self) -> ManagerCenterResult {
@@ -1869,6 +1995,49 @@ fn apply_task_status(
             message,
             packages_changed,
         } => (None, Some(message), packages_changed),
+        ManagerTaskStatus::Installed { message, .. } => (None, Some(message), true),
+    }
+}
+
+/// 安裝完成的回饋顯示多久（`FP-33`）。
+const INSTALL_FEEDBACK_FOR: Duration = Duration::from_secs(6);
+
+/// 剛安裝完成的回饋：說明列的綠色勾號與「已安裝」清單中標出的那一列。
+#[derive(Debug, Clone)]
+struct InstallFeedback {
+    message: String,
+    widget_id: String,
+    until: Instant,
+    /// 畫過了（使用者看得到時才需要淡出動畫；看不到就只等時間到）
+    painted: bool,
+}
+
+/// 安裝完成回饋最後淡出的時間。
+const INSTALL_FEEDBACK_FADE: Duration = Duration::from_millis(1500);
+
+impl InstallFeedback {
+    fn new(message: String, widget_id: String, now: Instant) -> Self {
+        Self {
+            message,
+            widget_id,
+            until: now + INSTALL_FEEDBACK_FOR,
+            painted: false,
+        }
+    }
+
+    fn fade_start(&self) -> Instant {
+        self.until
+            .checked_sub(INSTALL_FEEDBACK_FADE)
+            .unwrap_or(self.until)
+    }
+
+    /// 標示的強度：最後 1.5 秒淡出（減少動態效果時維持到時間到才消失）。
+    fn strength(&self, now: Instant) -> f32 {
+        let left = self.until.saturating_duration_since(now).as_secs_f32();
+        if crate::animator::reduce_motion() {
+            return if left > 0.0 { 1.0 } else { 0.0 };
+        }
+        (left / INSTALL_FEEDBACK_FADE.as_secs_f32()).clamp(0.0, 1.0)
     }
 }
 
@@ -2172,6 +2341,37 @@ impl EditColorTable {
 /// `WM_NCLBUTTONDOWN`、`WM_NCLBUTTONDBLCLK`、`WM_SYSCOMMAND`）一律不借用 `runtime` 直接轉交
 /// `DefWindowProcW`，確保拖曳與貼齊期間重入的 `WM_WINDOWPOSCHANGED`／`WM_SIZE`／`WM_EXITSIZEMOVE`
 /// 絕不會因 `RefCell` 已借用而被略過（徹底根除 A15 移動後陰影／玻璃殘影）。
+/// 視窗目前看不看得到。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowVisibility {
+    Shown,
+    /// 被 DWM 遮蔽（在其他虛擬桌面）
+    Cloaked,
+    /// 最小化或隱藏
+    Hidden,
+}
+
+/// 視窗是否看得到：最小化、隱藏，或被 DWM 遮蔽（在其他虛擬桌面）時動畫不重畫。
+fn window_visibility(hwnd: HWND) -> WindowVisibility {
+    let mut cloaked = 0u32;
+    // SAFETY: 有效視窗；`DWMWA_CLOAKED` 寫入一個 `u32`，緩衝區大小正確且在呼叫期間存活。
+    unsafe {
+        let cloak = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4),
+        );
+        if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            WindowVisibility::Hidden
+        } else if cloak.is_ok() && cloaked != 0 {
+            WindowVisibility::Cloaked
+        } else {
+            WindowVisibility::Shown
+        }
+    }
+}
+
 #[must_use]
 const fn should_borrow_runtime_for_message(msg: u32) -> bool {
     matches!(
@@ -2184,6 +2384,7 @@ const fn should_borrow_runtime_for_message(msg: u32) -> bool {
             | WM_WINDOWPOSCHANGED
             | WM_PAINT
             | WM_TIMER
+            | WM_SHOWWINDOW
             | WM_MOUSEWHEEL
             | WM_MOUSEMOVE
             | WM_MOUSELEAVE
@@ -2274,6 +2475,8 @@ struct WindowRuntime<'a, 'b> {
     shadow_dirty: bool,
     tracking_mouse: bool,
     timer_running: bool,
+    /// 看不到視窗時動畫照常推進但沒有重畫：畫面停在舊的一格，再次看得到時重畫一次
+    stale_while_hidden: bool,
     accepted: bool,
     done: bool,
     /// 建立合成承載層時的材質與陰影參數（縮放改變重建時沿用）
@@ -2575,6 +2778,22 @@ impl WindowRuntime<'_, '_> {
     }
 
     fn ensure_anim_timer(&mut self, hwnd: HWND) {
+        // 一次性的喚醒（安裝完成回饋開始淡出或到期）：只在沒有逐格動畫時需要
+        let wake = (!self.ui.animating)
+            .then(|| self.ui.pending_wake(Instant::now()))
+            .flatten();
+        // SAFETY: 有效視窗；同一個計時器編號重設或停用。
+        unsafe {
+            match wake {
+                Some(after) => {
+                    let ms = u32::try_from(after.as_millis()).unwrap_or(u32::MAX);
+                    let _ = SetTimer(Some(hwnd), WAKE_TIMER_ID, ms, None);
+                }
+                None => {
+                    let _ = KillTimer(Some(hwnd), WAKE_TIMER_ID);
+                }
+            }
+        }
         if self.ui.animating && !self.timer_running {
             // SAFETY: 有效視窗啟動 8ms (120Hz) 高滑順度彈簧計時器，收斂即停維持 0% 待機 CPU。
             unsafe {
@@ -2587,6 +2806,17 @@ impl WindowRuntime<'_, '_> {
                 let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
             }
             self.timer_running = false;
+        }
+    }
+
+    /// 看不到時推進過動畫而沒有重畫：現在看得到了就重畫一次（並讓動畫再走一格，進行中的動畫接著播）。
+    fn redraw_if_stale(&mut self, hwnd: HWND) {
+        if self.stale_while_hidden && window_visibility(hwnd) == WindowVisibility::Shown {
+            self.stale_while_hidden = false;
+            self.ui.animating = true;
+            self.redraw(hwnd);
+        } else {
+            self.ensure_anim_timer(hwnd);
         }
     }
 
@@ -2906,16 +3136,127 @@ impl WindowRuntime<'_, '_> {
     }
 
     /// 向宿主查詢背景工作狀態並更新畫面；狀態有變化時回傳 `true`（需要重繪）。
+    /// 把使用者選的資料夾或 `.dkwidget` 檔交給宿主驗證；成功時顯示同意面板，失敗時以橫幅說明原因。
+    fn review_install_path(&mut self, path: &Path) {
+        self.ui.status_banner = None;
+        let mut consent: Option<ConsentSummary> = None;
+        let mut error: Option<String> = None;
+        let _ = (self.on_event)(ManagerHostEvent::ReviewInstall {
+            dir: path,
+            consent: &mut consent,
+            error: &mut error,
+        });
+        match consent {
+            Some(summary) => {
+                self.ui.consent = Some(ManagerConsentView {
+                    summary,
+                    source_dir: path.display().to_string(),
+                });
+                self.ui.consent_scroll = 0.0;
+            }
+            None => {
+                self.ui.status_banner =
+                    Some(error.unwrap_or_else(|| "沒有安裝任何小工具（套件無效）".to_string()));
+            }
+        }
+    }
+
+    /// 向宿主查詢軟體更新列（版本號相同時宿主不複製內容）。畫面需要更新時回傳 `true`。
+    fn poll_update(&mut self) -> bool {
+        let mut fresh: Option<ManagerUpdateView> = None;
+        let _ = (self.on_event)(ManagerHostEvent::QueryUpdate(
+            self.ui.update.revision,
+            &mut fresh,
+        ));
+        let Some(view) = fresh else {
+            return false;
+        };
+        if view == self.ui.update {
+            return false;
+        }
+        let reduce = crate::animator::reduce_motion();
+        if let Some(progress) = &view.progress {
+            let target = f32::from(progress.permille.min(1000)) / 1000.0;
+            if self.ui.update.progress.is_none() || reduce {
+                self.ui.update_progress = SpringVal::new(target);
+            } else {
+                self.ui.update_progress.set(target);
+            }
+        }
+        // 狀態改變（不是同一狀態內的文字或進度更新）：舊內容淡出、新內容淡入
+        if !reduce && update_ui::state_changed(&self.ui.update, &view) {
+            self.ui.update_prev = Some(std::mem::replace(&mut self.ui.update, view));
+            self.ui.update_fade = SpringVal::new(0.0);
+            self.ui.update_fade.set(1.0);
+        } else {
+            self.ui.update = view;
+        }
+        self.ui.sync_targets();
+        self.ui.animating = true;
+        true
+    }
+
+    /// 有待處理的 `.dkwidget` 安裝要求時切到「套件與診斷」並排入審閱（同意面板開著或背景工作進行中時等下一輪）。
+    fn poll_install_request(&mut self) {
+        if self.pending_modal.is_some() || self.ui.consent.is_some() || self.ui.busy_task.is_some()
+        {
+            return;
+        }
+        let mut request: Option<PathBuf> = None;
+        let _ = (self.on_event)(ManagerHostEvent::PollInstallRequest(&mut request));
+        if let Some(path) = request {
+            self.request_review(path);
+        }
+    }
+
+    /// 宿主要求顯示「軟體更新」時切到「套件與診斷」並在下一次繪製時捲到該卡片。畫面需要更新時回傳 `true`。
+    fn poll_show_updates(&mut self) -> bool {
+        let mut show = false;
+        let _ = (self.on_event)(ManagerHostEvent::PollShowUpdates(&mut show));
+        if !show {
+            return false;
+        }
+        if self.ui.active_tab != MANAGER_TAB_PACKAGES {
+            self.switch_tab(MANAGER_TAB_PACKAGES);
+        }
+        self.ui.scroll_to_updates = true;
+        self.ui.animating = true;
+        true
+    }
+
+    /// 審閱一個套件路徑（拖放、收件匣）：切到「套件與診斷」，在 `WndProc` 外開始同意流程。
+    fn request_review(&mut self, path: PathBuf) {
+        if self.ui.busy_task.is_some() {
+            self.ui.status_banner = Some("另一項工作正在進行，請稍後再安裝".to_string());
+            return;
+        }
+        if self.ui.active_tab != MANAGER_TAB_PACKAGES {
+            self.switch_tab(MANAGER_TAB_PACKAGES);
+        }
+        self.pending_modal = Some(PendingModal::ReviewPath(path));
+    }
+
     fn poll_host_task(&mut self) -> bool {
         let mut status = ManagerTaskStatus::Idle;
         let _ = (self.on_event)(ManagerHostEvent::PollTask(&mut status));
+        let installed = if let ManagerTaskStatus::Installed { message, widget_id } = &status {
+            self.ui.install_feedback = Some(InstallFeedback::new(
+                message.clone(),
+                widget_id.clone(),
+                Instant::now(),
+            ));
+            true
+        } else {
+            false
+        };
         let (busy, banner, refresh) = apply_task_status(self.ui.busy_task.as_deref(), status);
         let changed = busy != self.ui.busy_task || banner.is_some() || refresh;
         self.ui.busy_task = busy;
         if refresh {
             self.refresh_from_host();
         }
-        if let Some(text) = banner {
+        // 安裝完成的回饋在「安裝小工具」列上；標題列不再重複同一句
+        if let Some(text) = banner.filter(|_| !installed) {
             self.ui.status_banner = Some(text);
         }
         changed
@@ -3019,6 +3360,37 @@ impl WindowRuntime<'_, '_> {
                 }
                 self.pending_modal = Some(PendingModal::InstallPackage);
                 return;
+            }
+            HitId::BtnInstallPackageFile => {
+                if self.ui.busy_task.is_some() {
+                    return;
+                }
+                self.pending_modal = Some(PendingModal::InstallPackageFile);
+                return;
+            }
+            HitId::UpdateAction => {
+                if let Some(action) = self.ui.update.action {
+                    let _ = (self.on_event)(ManagerHostEvent::UpdateCommand(
+                        ManagerUpdateCommand::Run(action),
+                    ));
+                    let _ = self.poll_update();
+                }
+            }
+            HitId::UpdateLink(idx) => {
+                if let Some((_, action)) = self.ui.update.links.get(idx).cloned() {
+                    let _ = (self.on_event)(ManagerHostEvent::UpdateCommand(
+                        ManagerUpdateCommand::Run(action),
+                    ));
+                    let _ = self.poll_update();
+                }
+            }
+            HitId::ToggleAutoUpdate => {
+                let enable = !self.ui.update.auto_check;
+                let _ = (self.on_event)(ManagerHostEvent::UpdateCommand(
+                    ManagerUpdateCommand::SetAutoCheck(enable),
+                ));
+                let _ = self.poll_update();
+                self.ui.animating = true;
             }
             HitId::BtnExportDiagnostics => {
                 if self.ui.busy_task.is_some() {
@@ -4261,6 +4633,7 @@ pub fn show_manager_center(
     let ManagerHostCallbacks {
         prompt_text,
         pick_package_folder,
+        pick_package_file,
         pick_font_file,
         pick_export_folder,
         on_event,
@@ -4294,6 +4667,7 @@ pub fn show_manager_center(
             shadow_dirty: false,
             tracking_mouse: false,
             timer_running: false,
+            stale_while_hidden: false,
             accepted: false,
             done: false,
             want_material: false,
@@ -4421,6 +4795,8 @@ pub fn show_manager_center(
             rt.metrics.scale = dpi_scale;
         }
         let _ = SetWindowPos(hwnd, None, cx, cy, w_i32, h_i32, SWP_NOZORDER);
+        // 接受拖放的 `.dkwidget` 單檔套件（`FP-33`，見 `WM_DROPFILES`）
+        windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
         if let Some(shadow) = shadow_hwnd {
             let _ = SetWindowPos(
                 shadow,
@@ -4516,37 +4892,23 @@ pub fn show_manager_center(
             if let Some(modal) = pending_modal {
                 let _ = SetTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID, 100, None);
                 match modal {
-                    PendingModal::InstallPackage => {
-                        let picked = pick_package_folder(hwnd.0 as isize);
+                    modal @ (PendingModal::InstallPackage
+                    | PendingModal::InstallPackageFile
+                    | PendingModal::ReviewPath(_)) => {
+                        let picked = match modal {
+                            PendingModal::InstallPackage => pick_package_folder(hwnd.0 as isize),
+                            PendingModal::InstallPackageFile => pick_package_file(hwnd.0 as isize),
+                            PendingModal::ReviewPath(path) => Some(path),
+                            _ => None,
+                        };
                         let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
                         if slot.runtime.borrow().done {
                             break;
                         }
                         let _ = SetForegroundWindow(hwnd);
                         let mut rt = slot.runtime.borrow_mut();
-                        if let Some(dir) = picked {
-                            rt.ui.status_banner = None;
-                            let mut consent: Option<ConsentSummary> = None;
-                            let mut error: Option<String> = None;
-                            let _ = (rt.on_event)(ManagerHostEvent::ReviewInstall {
-                                dir: &dir,
-                                consent: &mut consent,
-                                error: &mut error,
-                            });
-                            match consent {
-                                Some(summary) => {
-                                    rt.ui.consent = Some(ManagerConsentView {
-                                        summary,
-                                        source_dir: dir.display().to_string(),
-                                    });
-                                    rt.ui.consent_scroll = 0.0;
-                                }
-                                None => {
-                                    rt.ui.status_banner = Some(error.unwrap_or_else(|| {
-                                        "沒有安裝任何小工具（套件無效）".to_string()
-                                    }));
-                                }
-                            }
+                        if let Some(path) = picked {
+                            rt.review_install_path(&path);
                         }
                         rt.ui.last_frame = Instant::now();
                         rt.redraw(hwnd);
@@ -4696,7 +5058,10 @@ pub fn show_manager_center(
                     // 管理中心開啟期間同步推進桌面小工具的拖移落點預覽、自動磁吸歸位、彈簧動畫與遙測刷新
                     let desktop_busy = (runtime.on_event)(ManagerHostEvent::DesktopTick);
                     // 背景工作（安裝、匯出診斷包）進度與復原橫幅到期檢查
-                    if runtime.poll_host_task()
+                    runtime.poll_install_request();
+                    if runtime.poll_show_updates()
+                        | runtime.poll_host_task()
+                        | runtime.poll_update()
                         | runtime.expire_undo(Instant::now())
                         | runtime.poll_stacks(Instant::now())
                     {
@@ -4819,8 +5184,14 @@ pub struct ManagerPreviewOverlay {
     pub undo_widget_id: Option<String>,
     /// 宿主背景工作進行中時的說明（例如「正在安裝…」；安裝按鈕顯示「處理中…」）
     pub busy_task: Option<String>,
-    /// 示範按下狀態：「選擇資料夾…」按鈕正被按住（放開前的外觀）
+    /// 示範按下狀態：「安裝套件檔…」按鈕正被按住（放開前的外觀）
     pub pressed_install_button: bool,
+    /// 頁首的狀態橫幅（例如「已安裝並啟用…」「一次只能安裝一個套件…」）
+    pub status_banner: Option<String>,
+    /// 剛安裝完成的回饋 `(訊息, 套件 ID)`：說明列的綠色勾號與標出的那一列
+    pub installed_widget: Option<(String, String)>,
+    /// 「關於 DeskKit」顯示的版本（預覽「已更新到 v…」時與新版一致；`None` 為目前的版本）
+    pub about_version: Option<String>,
     /// 示範鍵盤焦點環：聚焦在指定的控制項上（與按 Tab 後的外觀相同）
     pub focus: Option<ManagerPreviewFocus>,
     /// 小工具庫搜尋欄的內容
@@ -4876,6 +5247,42 @@ impl ManagerPreviewFocus {
 }
 
 /// 預覽用的介面狀態：在 `input` 的初始狀態上套用 `overlay` 指定的執行期狀態。
+/// 預覽：頁首橫幅與安裝完成的回饋。
+fn apply_preview_notices(ui: &mut ManagerUiState, overlay: &ManagerPreviewOverlay) {
+    ui.status_banner = overlay.status_banner.clone().or(ui.status_banner.take());
+    ui.about_version.clone_from(&overlay.about_version);
+    if let Some((message, widget_id)) = &overlay.installed_widget {
+        ui.install_feedback = Some(InstallFeedback::new(
+            message.clone(),
+            widget_id.clone(),
+            Instant::now(),
+        ));
+        // 與正式執行相同：安裝完成的回饋期間標題列不重複顯示
+        ui.status_banner = None;
+    }
+}
+
+/// 預覽：滑鼠停在小工具庫某個尺寸的「加入」上（顯示放大預覽）。
+fn preview_hover_gallery(ui: &mut ManagerUiState, widget_id: &str, size: WidgetSize) {
+    let Some(w_idx) = ui
+        .widgets
+        .iter()
+        .position(|w| w.manifest.widget.id == widget_id)
+    else {
+        return;
+    };
+    if let Some(s_idx) = ui.widgets[w_idx]
+        .manifest
+        .widget
+        .sizes
+        .iter()
+        .position(|&s| s == size)
+    {
+        ui.hovered = Some(HitId::GalleryAdd(w_idx, s_idx));
+        ui.hover_preview_ready = true;
+    }
+}
+
 fn preview_ui_state(
     input: &ManagerCenterInput,
     overlay: &ManagerPreviewOverlay,
@@ -4906,27 +5313,13 @@ fn preview_ui_state(
             }
         }
     }
-    if let Some((ref widget_id, size)) = overlay.hover_gallery_preview {
-        if let Some(w_idx) = ui
-            .widgets
-            .iter()
-            .position(|w| &w.manifest.widget.id == widget_id)
-        {
-            if let Some(s_idx) = ui.widgets[w_idx]
-                .manifest
-                .widget
-                .sizes
-                .iter()
-                .position(|&s| s == size)
-            {
-                ui.hovered = Some(HitId::GalleryAdd(w_idx, s_idx));
-                ui.hover_preview_ready = true;
-            }
-        }
+    if let Some((widget_id, size)) = &overlay.hover_gallery_preview {
+        preview_hover_gallery(&mut ui, widget_id, *size);
     }
     ui.busy_task.clone_from(&overlay.busy_task);
+    apply_preview_notices(&mut ui, overlay);
     if overlay.pressed_install_button {
-        let _ = ui.press.press(Some(HitId::BtnInstallPackage));
+        let _ = ui.press.press(Some(HitId::BtnInstallPackageFile));
     }
     if let Some(id) = &overlay.undo_widget_id {
         let name = input
@@ -4983,6 +5376,38 @@ fn preview_ui_state(
         }
     }
     ui
+}
+
+/// 預覽的一個畫面：第一次繪製後才知道內容高度與命中區，必要時夾住捲動位移、設定焦點後重畫
+/// （重畫會先清除畫面）。
+///
+/// # Safety
+/// `ctx` 必須正在 `BeginDraw` 與 `EndDraw` 之間。
+unsafe fn paint_preview_frame(
+    ctx: &ID2D1DeviceContext,
+    gpu: &SharedGpuDevice,
+    ui: &mut ManagerUiState,
+    overlay: &ManagerPreviewOverlay,
+) -> Result<(), RenderError> {
+    // SAFETY: 呼叫端保證 `ctx` 在繪製期間（同 `paint_manager_window` 的前提）。
+    unsafe {
+        paint_manager_window(ctx, gpu, ui, false)?;
+        // 捲動位移超過內容高度（例如「捲到頁尾」的預覽）
+        let max_scroll = compute_max_content_scroll(ui);
+        if ui.content_scroll.current > max_scroll {
+            ui.content_scroll = SpringVal::new(max_scroll);
+            paint_manager_window(ctx, gpu, ui, false)?;
+        }
+        // 焦點環：產生命中區後才知道要聚焦哪個控制項
+        if let Some(target) = overlay.focus {
+            if let Some(key) = a11y::resolve_preview_focus(&ui.a11y_items, target.target()) {
+                ui.focus.set(Some(key));
+                ui.focus.visible = true;
+                paint_manager_window(ctx, gpu, ui, false)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 同 [`render_manager_preview_png`]，另外套用 `overlay` 指定的執行期狀態（復原橫幅、安裝進行中）。
@@ -5043,15 +5468,7 @@ pub fn render_manager_preview_png_with(
         ctx.SetTarget(&target_bmp);
         ctx.SetDpi(dpi, dpi);
         ctx.BeginDraw();
-        let mut draw_res = paint_manager_window(&ctx, gpu, &mut ui, false);
-        // 焦點環：第一次繪製產生命中區後才知道要聚焦哪個控制項，聚焦後重畫一次（第二次會先清除畫面）
-        if let (Ok(()), Some(target)) = (&draw_res, overlay.focus) {
-            if let Some(key) = a11y::resolve_preview_focus(&ui.a11y_items, target.target()) {
-                ui.focus.set(Some(key));
-                ui.focus.visible = true;
-                draw_res = paint_manager_window(&ctx, gpu, &mut ui, false);
-            }
-        }
+        let draw_res = paint_preview_frame(&ctx, gpu, &mut ui, overlay);
         let end_res = ctx
             .EndDraw(None, None)
             .map_err(|e| classify_dx_error("EndDraw(manager preview)", &e));
@@ -5230,6 +5647,31 @@ fn lparam_to_dip(lparam: LPARAM, dpi_scale: f32) -> (f32, f32) {
     (x / dpi_scale, y / dpi_scale)
 }
 
+/// 拖放項目中的第一個路徑（`WM_DROPFILES`）。
+///
+/// # Safety
+/// `hdrop` 必須是 `WM_DROPFILES` 傳入、尚未 `DragFinish` 的控制代碼。
+unsafe fn first_dropped_path(hdrop: windows::Win32::UI::Shell::HDROP) -> Option<(PathBuf, u32)> {
+    use windows::Win32::UI::Shell::DragQueryFileW;
+    // SAFETY: 呼叫端保證 `hdrop` 有效；先以 `None` 查詢字元數，再配置含結尾 NUL 的緩衝區讀取。
+    unsafe {
+        let count = DragQueryFileW(hdrop, u32::MAX, None);
+        if count == 0 {
+            return None;
+        }
+        let len = usize::try_from(DragQueryFileW(hdrop, 0, None)).ok()?;
+        if len == 0 || len > 32_767 {
+            return None;
+        }
+        let mut buf = vec![0u16; len + 1];
+        let copied = usize::try_from(DragQueryFileW(hdrop, 0, Some(&mut buf))).ok()?;
+        buf.truncate(copied.min(len));
+        String::from_utf16(&buf)
+            .ok()
+            .map(|path| (PathBuf::from(path), count))
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 unsafe extern "system" fn manager_wndproc(
     hwnd: HWND,
@@ -5306,6 +5748,29 @@ unsafe extern "system" fn manager_wndproc(
             };
             let rt = &mut *rt_guard;
             let result = match msg {
+                WM_DROPFILES => {
+                    // 拖放 `.dkwidget` 或套件資料夾（`FP-33`）：只取第一個項目，與「安裝套件檔…」走同一條同意流程
+                    let hdrop = windows::Win32::UI::Shell::HDROP(wparam.0 as *mut c_void);
+                    let dropped = first_dropped_path(hdrop);
+                    windows::Win32::UI::Shell::DragFinish(hdrop);
+                    if let Some((path, count)) = dropped {
+                        let _ = SetForegroundWindow(hwnd);
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        rt.request_review(path);
+                        if count > 1 && rt.pending_modal.is_some() {
+                            rt.ui.status_banner = Some(
+                                deskkit_common::ui_copy::INSTALL_ONLY_ONE_PACKAGE
+                                    .replace("{name}", &name),
+                            );
+                        }
+                        rt.ui.last_frame = Instant::now();
+                        rt.redraw(hwnd);
+                    }
+                    Some(LRESULT(0))
+                }
                 WM_GETMINMAXINFO => {
                     if let Some(mmi) = (lparam.0 as *mut MINMAXINFO).as_mut() {
                         let dpi = GetDpiForWindow(hwnd);
@@ -5366,6 +5831,8 @@ unsafe extern "system" fn manager_wndproc(
                         let h_px = u32::try_from((lparam.0 >> 16) & 0xFFFF).unwrap_or(0);
                         let zoomed = IsZoomed(hwnd).as_bool();
                         rt.apply_resize(hwnd, w_px, h_px, zoomed);
+                        // 從最小化還原：重畫錯過的畫面，恢復被暫停的動畫
+                        rt.redraw_if_stale(hwnd);
                     }
                     Some(LRESULT(0))
                 }
@@ -5398,10 +5865,35 @@ unsafe extern "system" fn manager_wndproc(
                     rt.redraw(hwnd);
                     None
                 }
-                WM_TIMER if wparam.0 == ANIM_TIMER_ID => {
+                WM_TIMER if wparam.0 == ANIM_TIMER_ID || wparam.0 == WAKE_TIMER_ID => {
+                    if wparam.0 == WAKE_TIMER_ID {
+                        let _ = KillTimer(Some(hwnd), WAKE_TIMER_ID);
+                        rt.ui.animating = true;
+                    }
                     rt.ui.step_animations(Instant::now());
-                    rt.redraw(hwnd);
+                    match window_visibility(hwnd) {
+                        WindowVisibility::Shown => rt.redraw(hwnd),
+                        WindowVisibility::Cloaked => {
+                            // 被 DWM 遮蔽（其他虛擬桌面）：動畫照常推進但不重畫，收斂時停掉計時器；
+                            // 再次看得到（回到前景或顯示）時重畫一次
+                            rt.stale_while_hidden = true;
+                            rt.ensure_anim_timer(hwnd);
+                        }
+                        WindowVisibility::Hidden => {
+                            // 最小化或隱藏：停掉計時器；還原、顯示或回到前景時重畫並重新開始
+                            rt.stale_while_hidden = true;
+                            let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
+                            rt.timer_running = false;
+                        }
+                    }
                     Some(LRESULT(0))
+                }
+                WM_SHOWWINDOW => {
+                    // 再次顯示：重畫看不到時錯過的畫面，恢復動畫
+                    if wparam.0 != 0 {
+                        rt.redraw_if_stale(hwnd);
+                    }
+                    None
                 }
                 WM_TIMER if wparam.0 == DESKTOP_TICK_TIMER_ID => {
                     let _ = (rt.on_event)(ManagerHostEvent::DesktopTick);
@@ -5621,6 +6113,8 @@ unsafe extern "system" fn manager_wndproc(
                         rt.ui.window_active = active;
                         rt.redraw(hwnd);
                     }
+                    // 回到前景（例如切回這個虛擬桌面）：重畫看不到時錯過的畫面，恢復動畫
+                    rt.redraw_if_stale(hwnd);
                     None
                 }
                 WM_CLOSE => {
@@ -6085,6 +6579,23 @@ unsafe fn paint_manager_window(
                 },
                 0,
             )?;
+            // 有新版本時「套件與診斷」右側的藍點（`FP-24`）
+            if idx == MANAGER_TAB_PACKAGES && ui.update.badge {
+                let dot = D2D1_ELLIPSE {
+                    point: Vector2 {
+                        X: pill_right - 12.0,
+                        Y: y + SIDEBAR_ROW_H * 0.5,
+                    },
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                };
+                let dot_col = if ui.active_tab == idx {
+                    colors.selected_text
+                } else {
+                    colors.accent
+                };
+                ctx.FillEllipse(&raw const dot, &solid(ctx, dot_col)?);
+            }
             ui.hits.push(HitZone {
                 id: HitId::NavTab(idx),
                 rect: row_rect,
@@ -7518,7 +8029,7 @@ impl PageCtx<'_> {
         (hovered, overhang): (bool, f32),
     ) -> Result<D2D_RECT_F, RenderError> {
         let (rect, glyphs) = text_button_rects(
-            measure_ui_text(self.dwrite(), label, 13.0, 500),
+            measure_ui_text(self.dwrite(), label, 13.0, 400),
             right,
             (y, h),
             overhang,
@@ -7530,7 +8041,7 @@ impl PageCtx<'_> {
         };
         // SAFETY: 呼叫端保證位於有效繪製階段。
         unsafe {
-            draw_ui_text(self.ctx, self.dwrite(), label, 13.0, 500, glyphs, color, 2)?;
+            draw_ui_text(self.ctx, self.dwrite(), label, 13.0, 400, glyphs, color, 2)?;
         }
         Ok(rect)
     }
@@ -8532,6 +9043,69 @@ unsafe fn paint_autostart_group(
         Ok(y + ROW_H)
     }
 }
+/// 「安裝小工具」列：標題與「✓ 已安裝並啟用「…」」（勾號為綠色，`FP-33`）。
+unsafe fn paint_install_success_label(
+    page: &PageCtx<'_>,
+    (y, right): (f32, f32),
+    message: &str,
+    high_contrast: bool,
+) -> Result<(), RenderError> {
+    let mid = y + ROW_H_CAPTION * 0.5;
+    let left = page.x0 + CARD_PAD;
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            "安裝小工具",
+            13.0,
+            400,
+            D2D_RECT_F {
+                left,
+                top: mid - 19.0,
+                right,
+                bottom: mid,
+            },
+            page.colors.text_primary,
+            0,
+        )?;
+        update_ui::paint_check_badge(page, left + 6.0, mid + 9.5, high_contrast)?;
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            message,
+            12.0,
+            400,
+            D2D_RECT_F {
+                left: left + 18.0,
+                top: mid + 1.0,
+                right,
+                bottom: mid + 18.0,
+            },
+            page.colors.text_secondary,
+            0,
+        )
+    }
+}
+
+/// 剛安裝的那一列在 `indices` 中的位置與標示強度（並記下回饋已畫過）。
+fn installed_highlight(ui: &mut ManagerUiState, indices: &[usize]) -> Option<(usize, f32)> {
+    let feedback = ui.install_feedback.as_ref()?;
+    let strength = feedback.strength(Instant::now());
+    let n = indices.iter().position(|&i| {
+        ui.widgets
+            .get(i)
+            .is_some_and(|e| e.manifest.widget.id == feedback.widget_id)
+    })?;
+    if strength <= 0.0 {
+        return None;
+    }
+    if let Some(f) = ui.install_feedback.as_mut() {
+        f.painted = true;
+    }
+    Some((n, strength))
+}
+
 /// 「套件與診斷」的小工具列（`indices` 為 `ui.widgets` 的索引，依序排在同一張卡片內）。
 /// 回傳卡片底端的 Y 座標（加上 `footer_h` 預留給呼叫端在卡片底部繪製的內容）。
 #[allow(clippy::too_many_lines)]
@@ -8552,10 +9126,30 @@ unsafe fn paint_installed_rows(
         page.card(y, list_h + footer_h)?;
         let chevron_x = page.x1 - CARD_PAD - 3.0;
         let chevron_b = solid(page.ctx, page.colors.text_muted)?;
+        let highlight = installed_highlight(ui, indices);
         for (n, &i) in indices.iter().enumerate() {
             let Some(entry) = ui.widgets.get(i) else {
                 continue;
             };
+            // 剛安裝的那一列：淡淡的強調色底，幾秒後淡出
+            if let Some((_, strength)) = highlight.filter(|(hn, _)| *hn == n) {
+                {
+                    let mut tint = page.colors.accent;
+                    tint.a *= 0.14 * strength;
+                    let row = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: page.x0 + 4.0,
+                            top: y + 2.0,
+                            right: page.x1 - 4.0,
+                            bottom: y + installed_row_height(entry) - 2.0,
+                        },
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    };
+                    page.ctx
+                        .FillRoundedRectangle(&raw const row, &solid(page.ctx, tint)?);
+                }
+            }
             draw_widget_badge(
                 page.ctx,
                 page.gpu,
@@ -8732,7 +9326,14 @@ unsafe fn paint_installed_rows(
             ui.hits.extend(row_buttons);
             y += row_h;
             if n + 1 < indices.len() {
-                let hb = solid(page.ctx, page.colors.hairline)?;
+                // 標示中的那一列上下的分隔線跟著淡出（不切過圓角底色）
+                let mut hairline = page.colors.hairline;
+                if let Some((hn, strength)) = highlight {
+                    if hn == n || hn == n + 1 {
+                        hairline.a *= 1.0 - strength;
+                    }
+                }
+                let hb = solid(page.ctx, hairline)?;
                 page.ctx.DrawLine(
                     Vector2 {
                         X: name_left,
@@ -8830,35 +9431,58 @@ unsafe fn paint_tab_packages_and_health(
             y = paint_paused_group(page, ui, &paused, y)?;
         }
 
-        // 安裝（背景工作進行中時按鈕顯示進度且不接受點擊）
+        // 安裝（背景工作進行中時，按鈕位置改為轉圈，說明列顯示進度）
         let busy = ui.busy_task.is_some();
         page.card(y, ROW_H_CAPTION)?;
-        let inst_btn = page.button_right(
-            page.x1 - CARD_PAD,
-            y,
-            ROW_H_CAPTION,
-            if busy {
-                "處理中…"
-            } else {
-                INSTALL_BUTTON_LABEL
-            },
-            ButtonKind::Normal,
-            !busy && ui.hovered == Some(HitId::BtnInstallPackage),
-        )?;
-        let inst_zone = HitZone {
-            id: HitId::BtnInstallPackage,
-            rect: inst_btn,
-        };
-        // 處理中：不接受點擊，但螢幕閱讀器讀得到「已停用」
-        if busy {
-            ui.inert_hits.push(inst_zone);
+        let file_btn = if busy {
+            // 處理中：轉圈取代停用的按鈕；螢幕閱讀器仍讀得到「已停用」的按鈕
+            let size = update_ui::SPINNER_SIZE;
+            let rect = D2D_RECT_F {
+                left: page.x1 - CARD_PAD - size,
+                top: y + (ROW_H_CAPTION - size) * 0.5,
+                right: page.x1 - CARD_PAD,
+                bottom: y + f32::midpoint(ROW_H_CAPTION, size),
+            };
+            update_ui::paint_spinner(page, ui, rect, y..y + ROW_H_CAPTION)?;
+            ui.inert_hits.push(HitZone {
+                id: HitId::BtnInstallPackageFile,
+                rect,
+            });
+            rect
         } else {
-            ui.hits.push(inst_zone);
+            // 「安裝套件檔…」（`.dkwidget`，`FP-33`）是預設按鈕
+            let rect = page.button_right(
+                page.x1 - CARD_PAD,
+                y,
+                ROW_H_CAPTION,
+                INSTALL_FILE_BUTTON_LABEL,
+                ButtonKind::Primary,
+                ui.hovered == Some(HitId::BtnInstallPackageFile),
+            )?;
+            ui.hits.push(HitZone {
+                id: HitId::BtnInstallPackageFile,
+                rect,
+            });
+            rect
+        };
+        // 「選擇資料夾…」（開發者與解開的套件）降為文字按鈕，放在預設按鈕左側；處理中時不顯示
+        let mut label_right = file_btn.left - 12.0;
+        if !busy {
+            let inst_btn = page.text_button_right(
+                file_btn.left - 14.0,
+                (y, ROW_H_CAPTION),
+                INSTALL_BUTTON_LABEL,
+                (ui.hovered == Some(HitId::BtnInstallPackage), 6.0),
+            )?;
+            ui.hits.push(HitZone {
+                id: HitId::BtnInstallPackage,
+                rect: inst_btn,
+            });
+            label_right = inst_btn.left - 12.0;
         }
-        let mut label_right = inst_btn.left - 12.0;
         if ui.removed_bundled_count > 0 {
             let restore_btn = page.button_right(
-                inst_btn.left - 8.0,
+                label_right + 4.0,
                 y,
                 ROW_H_CAPTION,
                 &format!("還原內建小工具（{}）", ui.removed_bundled_count),
@@ -8871,14 +9495,26 @@ unsafe fn paint_tab_packages_and_health(
             });
             label_right = restore_btn.left - 12.0;
         }
-        page.row_label(
-            y,
-            ROW_H_CAPTION,
-            label_right,
-            "安裝小工具",
-            ui.busy_task.as_deref().unwrap_or(INSTALL_CAPTION),
-            page.colors.text_secondary,
-        )?;
+        let feedback = ui
+            .install_feedback
+            .as_ref()
+            .filter(|_| !busy)
+            .map(|f| f.message.clone());
+        if let Some(message) = feedback {
+            if let Some(f) = ui.install_feedback.as_mut() {
+                f.painted = true;
+            }
+            paint_install_success_label(page, (y, label_right), &message, ui.system_high_contrast)?;
+        } else {
+            page.row_label(
+                y,
+                ROW_H_CAPTION,
+                label_right,
+                "安裝小工具",
+                ui.busy_task.as_deref().unwrap_or(INSTALL_CAPTION),
+                page.colors.text_secondary,
+            )?;
+        }
         y += ROW_H_CAPTION + GROUP_GAP;
 
         // 自訂類別管理（置於「已安裝」清單上方，無須捲過 20+ 套件即可即時新增／改名／刪除）
@@ -8937,10 +9573,25 @@ unsafe fn paint_tab_packages_and_health(
         )?;
         y += ROW_H_CAPTION + GROUP_GAP;
 
+        // 軟體更新（`FP-24`）：狀態列與「自動檢查更新」
+        if ui.scroll_to_updates {
+            // 系統匣「檢查更新…」或點擊更新通知：把這張卡片捲到內容頂端附近
+            ui.scroll_to_updates = false;
+            let target = (ui.content_scroll.current + y - UPDATE_SCROLL_TOP).max(0.0);
+            ui.content_scroll.set(target);
+            ui.animating = true;
+        }
+        y = page.group_header(deskkit_common::ui_copy::UPDATE_TITLE, y)?;
+        let card_h = update_ui::update_card_height(page, ui);
+        page.card(y, card_h)?;
+        y = update_ui::paint_update_rows(page, ui, y)?;
+        y += GROUP_GAP;
+
         // 關於 DeskKit（FP-24：版本、開源授權與日誌捷徑）
         y = page.group_header("關於 DeskKit", y)?;
         page.card(y, INFO_ROW_H + ROW_H_CAPTION)?;
-        page.value_row(y, "版本", &format!("v{HOST_VERSION} · Apache-2.0 開源"))?;
+        let version = ui.about_version.as_deref().unwrap_or(HOST_VERSION);
+        page.value_row(y, "版本", &format!("v{version} · Apache-2.0 開源"))?;
         y += INFO_ROW_H;
         page.divider(y)?;
         let log_btn = page.button_right(
@@ -9692,6 +10343,7 @@ unsafe fn paint_tab_widget_detail(
                         weight: 400,
                         align: 0,
                         wrap: true,
+                        top: false,
                     },
                     note_r,
                     colors.text_secondary,
@@ -10669,6 +11321,7 @@ unsafe fn draw_ui_text(
                 weight,
                 align,
                 wrap: false,
+                top: false,
             },
             rect,
             color,
@@ -10696,6 +11349,7 @@ unsafe fn draw_ui_paragraph(
                 weight: 400,
                 align: 0,
                 wrap: true,
+                top: false,
             },
             rect,
             color,
@@ -10703,13 +11357,80 @@ unsafe fn draw_ui_paragraph(
     }
 }
 
-/// 文字樣式：字級、字重、對齊（0 靠左、1 置中、2 靠右）與是否自動換行。
+/// 同 [`draw_ui_paragraph`]，但第一行貼齊 `rect` 頂端（多行說明的列高由
+/// [`measure_paragraph_lines`] 決定，行數少於預留時不會在上方留空）。
+unsafe fn draw_ui_paragraph_top(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    text: &str,
+    size: f32,
+    rect: D2D_RECT_F,
+    color: ColorRgba,
+) -> Result<(), RenderError> {
+    // SAFETY: 呼叫端保證位於有效繪製階段。
+    unsafe {
+        draw_ui_text_in(
+            ctx,
+            dwrite,
+            text,
+            TextStyle {
+                size,
+                weight: 400,
+                align: 0,
+                wrap: true,
+                top: true,
+            },
+            rect,
+            color,
+        )
+    }
+}
+
+/// 以 `DirectWrite` 量測一段文字在 `width` 內自動換行後的行數（無法量測時以字寬估算）。
+fn measure_paragraph_lines(dwrite: &IDWriteFactory, text: &str, size: f32, width: f32) -> u32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let estimate = || {
+        let total = measure_ui_text(dwrite, text, size, 400);
+        // 估算值只用來決定列高，取整後至少一行
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let lines = (total / width.max(1.0)).ceil().max(1.0) as u32;
+        lines
+    };
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: `wide` 的生命週期涵蓋 `CreateTextLayout` 與 `GetMetrics` 呼叫。
+    unsafe {
+        let Ok(format) = with_ui_fonts(dwrite, |fonts| {
+            fonts.create_format(dwrite, size, soften_weight(400))
+        }) else {
+            return estimate();
+        };
+        let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        let Ok(layout) = dwrite.CreateTextLayout(&wide, &format, width.max(1.0), 4096.0) else {
+            return estimate();
+        };
+        with_ui_fonts(dwrite, |fonts| {
+            fonts.refine_layout(&layout, wide.len(), size, true);
+            fonts.soften_cjk_runs(&layout, &wide, 400);
+        });
+        let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+        if layout.GetMetrics(&raw mut metrics).is_ok() {
+            metrics.lineCount.max(1)
+        } else {
+            estimate()
+        }
+    }
+}
+
+/// 文字樣式：字級、字重、對齊（0 靠左、1 置中、2 靠右）、是否自動換行，以及是否靠上（預設垂直置中）。
 #[derive(Debug, Clone, Copy)]
 struct TextStyle {
     size: f32,
     weight: u16,
     align: u8,
     wrap: bool,
+    top: bool,
 }
 
 unsafe fn draw_ui_text_in(
@@ -10725,6 +11446,7 @@ unsafe fn draw_ui_text_in(
         weight,
         align,
         wrap,
+        top,
     } = style;
     if text.is_empty() {
         return Ok(());
@@ -10742,7 +11464,11 @@ unsafe fn draw_ui_text_in(
             2 => DWRITE_TEXT_ALIGNMENT_TRAILING,
             _ => DWRITE_TEXT_ALIGNMENT_LEADING,
         });
-        let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        let _ = format.SetParagraphAlignment(if top {
+            windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+        } else {
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+        });
         if wrap {
             let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
         }
@@ -11487,6 +12213,7 @@ unsafe fn paint_consent_row(
                 weight: 500,
                 align: 0,
                 wrap: true,
+                top: false,
             },
             D2D_RECT_F {
                 left: text_l,
@@ -11512,6 +12239,7 @@ unsafe fn paint_consent_row(
                 weight: 400,
                 align: 0,
                 wrap: true,
+                top: false,
             },
             D2D_RECT_F {
                 left: text_l,
@@ -12370,6 +13098,7 @@ mod tests {
                 recovery_notice: None,
                 stacks: Vec::new(),
                 stack_undo: None,
+                update: crate::manager_center::ManagerUpdateView::default(),
             },
             false,
             MANAGER_TAB_APPEARANCE,
@@ -12493,6 +13222,7 @@ default = "true"
             recovery_notice: None,
             stacks: Vec::new(),
             stack_undo: None,
+            update: crate::manager_center::ManagerUpdateView::default(),
         };
         let out = std::env::temp_dir().join("deskkit_dynamic_manager_test.png");
         // 小工具庫、外觀（含「登入時自動啟動」開關）、套件與診斷（含匯出診斷包）、小工具設定頁
@@ -12594,6 +13324,7 @@ default = "true"
             recovery_notice: None,
             stacks: Vec::new(),
             stack_undo: None,
+            update: crate::manager_center::ManagerUpdateView::default(),
         };
         assert_eq!(initial_tab_for(&input), MANAGER_FIRST_WIDGET_TAB + 1);
         let mut missing = input.clone();
@@ -12728,6 +13459,7 @@ default = "true"
                 recovery_notice: None,
                 stacks: Vec::new(),
                 stack_undo: None,
+                update: crate::manager_center::ManagerUpdateView::default(),
             },
             false,
             MANAGER_TAB_APPEARANCE,

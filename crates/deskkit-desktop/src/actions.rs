@@ -122,6 +122,21 @@ pub fn open_task_manager() -> bool {
     (res.0 as usize) > 32
 }
 
+/// 路徑所在磁碟可供目前使用者使用的剩餘空間（位元組）；無法查詢時回傳 `None`。
+#[must_use]
+pub fn free_disk_bytes(path: &std::path::Path) -> Option<u64> {
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    // 資料夾可能還不存在：往上找到存在的那一層
+    let existing = path.ancestors().find(|p| p.exists())?;
+    let wide = HSTRING::from(existing.as_os_str());
+    let mut free_avail: u64 = 0;
+    // SAFETY: `wide` 為有效的 NUL 結尾 UTF-16 路徑，生命週期涵蓋呼叫；輸出指標指向有效的堆疊變數。
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&raw mut free_avail), None, None).is_ok()
+    };
+    ok.then_some(free_avail)
+}
+
 /// 僅允許 `https://` 外部連結（規則見 [`deskkit_common::host_actions::is_safe_external_uri`]），
 /// 交給系統預設瀏覽器開啟；其他協定（含 `http://`、`file:`、`ms-settings:` 等）一律拒絕。
 #[must_use]
@@ -532,22 +547,50 @@ unsafe extern "system" fn note_dialog_wnd_proc(
 /// 避免對話框的訊息迴圈讓管理中心在處理點擊的途中再次進入視窗程序。
 #[must_use]
 pub fn pick_font_file_dialog(owner_hwnd: isize) -> Option<std::path::PathBuf> {
+    pick_single_file_dialog(
+        owner_hwnd,
+        "匯入字型",
+        "TrueType / OpenType 字型檔 (*.ttf;*.otf;*.ttc)",
+        "*.ttf;*.otf;*.ttc",
+    )
+}
+
+/// 彈出原生檔案選擇器挑選 `.dkwidget` 單檔小工具套件（`FP-33`；擁有者規則同 [`pick_font_file_dialog`]）。
+#[must_use]
+pub fn pick_package_file_dialog(owner_hwnd: isize) -> Option<std::path::PathBuf> {
+    pick_single_file_dialog(
+        owner_hwnd,
+        "安裝小工具套件檔",
+        "DeskKit 小工具套件 (*.dkwidget)",
+        "*.dkwidget",
+    )
+}
+
+/// 以 `IFileOpenDialog` 挑選單一檔案（只允許一種檔案類型）。
+fn pick_single_file_dialog(
+    owner_hwnd: isize,
+    title: &str,
+    filter_name: &str,
+    filter_spec: &str,
+) -> Option<std::path::PathBuf> {
     use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
         FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
     };
 
-    let title_w = HSTRING::from("匯入字型");
+    let title_w = HSTRING::from(title);
+    let name_w = HSTRING::from(filter_name);
+    let spec_w = HSTRING::from(filter_spec);
     let owner = (owner_hwnd != 0).then_some(HWND(owner_hwnd as *mut c_void));
     let _com = crate::desktop_icons::ComScopeGuard::enter_sta()?;
     let specs = [COMDLG_FILTERSPEC {
-        pszName: w!("TrueType / OpenType 字型檔 (*.ttf;*.otf;*.ttc)"),
-        pszSpec: w!("*.ttf;*.otf;*.ttc"),
+        pszName: PCWSTR(name_w.as_ptr()),
+        pszSpec: PCWSTR(spec_w.as_ptr()),
     }];
     // SAFETY: 標準 COM `IFileOpenDialog` 檔案選擇對話框（COM 由 `_com` 初始化並於結束時成對釋放），
-    // `specs` 與 `title_w` 存活至函式結束，取得之 `PWSTR` 以 `CoTaskMemFree` 釋放；
-    // `owner` 為呼叫端傳入的有效視窗代碼或 `None`。
+    // `specs` 指向的 `name_w`／`spec_w` 與 `title_w` 存活至函式結束，取得之 `PWSTR` 以 `CoTaskMemFree`
+    // 釋放；`owner` 為呼叫端傳入的有效視窗代碼或 `None`。
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
         if let Ok(opts) = dialog.GetOptions() {

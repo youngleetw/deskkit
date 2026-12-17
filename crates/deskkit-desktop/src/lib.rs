@@ -27,11 +27,11 @@ pub mod window;
 use thiserror::Error;
 
 pub use actions::{
-    format_permission_consent_text, lock_workstation, open_folder_in_explorer,
+    format_permission_consent_text, free_disk_bytes, lock_workstation, open_folder_in_explorer,
     open_safe_external_uri, open_task_manager, open_windows_startup_settings, pick_folder_dialog,
-    pick_folder_dialog_owned, pick_font_file_dialog, pick_package_folder_dialog,
-    pick_package_folder_dialog_owned, show_error_dialog, show_note_input_dialog,
-    show_text_input_dialog, write_clipboard_text,
+    pick_folder_dialog_owned, pick_font_file_dialog, pick_package_file_dialog,
+    pick_package_folder_dialog, pick_package_folder_dialog_owned, show_error_dialog,
+    show_note_input_dialog, show_text_input_dialog, write_clipboard_text,
 };
 pub use autostart::{
     AutostartState, RegistryValueLocation, StartupApproval, is_system_light_theme, query_autostart,
@@ -80,8 +80,8 @@ pub use runtime_loop::{
 };
 pub use single_instance::{
     InstanceClaim, QUIT_MESSAGE_NAME, SINGLE_INSTANCE_MUTEX_NAME, SingleInstanceGuard,
-    claim_single_instance, notify_running_instance, request_running_instance_quit,
-    wait_for_instance_exit,
+    claim_single_instance, instance_exists, notify_running_instance,
+    notify_running_instance_install, request_running_instance_quit, wait_for_instance_exit,
 };
 pub use toast_window::{
     ToastShape, ToastWindow, ToastZ, toast_body_contains, toast_rejects_z_change, toast_z_policy,

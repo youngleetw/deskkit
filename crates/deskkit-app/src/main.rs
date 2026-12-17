@@ -11,6 +11,7 @@
 // 從終端執行自檢、預覽、稽核等模式時由 `attach_parent_console` 接回父主控台輸出。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod apply_update;
 mod background;
 mod callback_timing;
 mod crash_recovery;
@@ -19,6 +20,7 @@ mod diagnostics;
 mod first_run_network;
 mod host_lifecycle;
 mod logging;
+mod package_file;
 mod policy;
 mod removal;
 mod save_status;
@@ -26,6 +28,7 @@ mod smart_stack;
 mod stack_desktop;
 mod stack_ops;
 mod thumbnails;
+mod updater;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -70,16 +73,16 @@ use deskkit_desktop::{
     install_crash_diagnostics_hook, install_unhandled_exception_filter, is_desktop_foreground,
     is_monitor_covered_by_fullscreen, is_standalone_console, is_system_high_contrast,
     is_system_light_theme, load_layout_checked, locate_desktop_shell, lock_workstation,
-    monitor_id_for_window, notify_running_instance, open_folder_in_explorer,
-    open_safe_external_uri, open_task_manager, open_windows_startup_settings,
-    pick_folder_dialog_owned, pick_font_file_dialog, pick_package_folder_dialog_owned,
-    plan_drag_end_z_order, plan_drag_start_z_order, primary_monitor_work_area,
-    pump_pending_messages, query_autostart, query_desktop_icon_layout,
-    query_fullscreen_pause_state, query_startup_approval, query_windows_build_number,
-    register_application_restart, request_running_instance_quit, resolve_effective_theme,
-    sample_process_health, save_layout_atomic, set_autostart, show_error_dialog,
-    show_note_input_dialog, show_widget_context_menu, wait_for_dwm_vsync, wait_for_instance_exit,
-    wait_for_ui_event, write_clipboard_text,
+    monitor_id_for_window, notify_running_instance, notify_running_instance_install,
+    open_folder_in_explorer, open_safe_external_uri, open_task_manager,
+    open_windows_startup_settings, pick_folder_dialog_owned, pick_font_file_dialog,
+    pick_package_file_dialog, pick_package_folder_dialog_owned, plan_drag_end_z_order,
+    plan_drag_start_z_order, primary_monitor_work_area, pump_pending_messages, query_autostart,
+    query_desktop_icon_layout, query_fullscreen_pause_state, query_startup_approval,
+    query_windows_build_number, register_application_restart, request_running_instance_quit,
+    resolve_effective_theme, sample_process_health, save_layout_atomic, set_autostart,
+    show_error_dialog, show_note_input_dialog, show_widget_context_menu, wait_for_dwm_vsync,
+    wait_for_instance_exit, wait_for_ui_event, write_clipboard_text,
 };
 use deskkit_render::layout::{PrimitiveKind, hit_test_action};
 use deskkit_render::{
@@ -463,6 +466,12 @@ struct CliOptions {
     open_manager: bool,
     /// `--quit`：請正在執行的實例正常結束並等待它結束（安裝／解除安裝腳本使用）
     quit: bool,
+    /// `--install <檔案>`：安裝 `.dkwidget` 單檔套件（檔案關聯的開啟命令；交給正在執行的實例顯示同意面板，`FP-33`）
+    install_file: Option<PathBuf>,
+    /// `--recover`：依換版日誌復原中斷的更新（`RunOnce` 在登入時執行，`FP-24`）
+    recover_update: bool,
+    /// `--apply-update <新版資料夾> --install-dir <目錄> --expect-version <版本>`：更新程式模式（`FP-24`）
+    apply: ApplyUpdateArgs,
     /// `--restarted`：Windows 在當機或無回應後自動重新啟動（`FP-18`；只影響意外結束的判斷與提示）
     restarted: bool,
     packages_dir: Option<PathBuf>,
@@ -476,7 +485,45 @@ struct CliOptions {
     unknown_args: Vec<String>,
 }
 
+/// `--theme` 的值（無法辨識時為深色）。
+fn parse_theme_arg(value: &str) -> ThemeMode {
+    match value {
+        "light" => ThemeMode::Light,
+        "tinted" => ThemeMode::Tinted,
+        "high-contrast" => ThemeMode::HighContrast,
+        _ => ThemeMode::Dark,
+    }
+}
+
+/// `--apply-update` 模式的參數（`FP-24`）。
+#[derive(Debug, Clone, Default)]
+#[allow(clippy::struct_field_names)]
+struct ApplyUpdateArgs {
+    staged: Option<PathBuf>,
+    install_dir: Option<PathBuf>,
+    expect_version: Option<String>,
+    /// `--after-update`：由更新程式或復原啟動的新版（換版進行中仍可啟動）
+    after_update: bool,
+    /// `--exit-when-ready`：結束 DeskKit 時安裝，新版寫入就緒標記後自行結束
+    exit_when_ready: bool,
+}
+
 impl CliOptions {
+    /// 帶一個值的選項（路徑或版本號）。
+    fn set_value_flag(&mut self, flag: &str, value: &str) {
+        let path = Some(PathBuf::from(value));
+        match flag {
+            "--log-file" => self.log_file = path,
+            "--render-preview" => self.render_preview_dir = path,
+            "--trust-store" => self.trust_store = path,
+            "--install" => self.install_file = path,
+            apply_update::APPLY_UPDATE_ARG => self.apply.staged = path,
+            apply_update::INSTALL_DIR_ARG => self.apply.install_dir = path,
+            apply_update::EXPECT_VERSION_ARG => self.apply.expect_version = Some(value.to_string()),
+            _ => self.packages_dir = path,
+        }
+    }
+
     fn parse(args: &[String]) -> Self {
         let env_debug = env::var("DESKKIT_DEBUG").is_ok_and(|v| is_truthy_env(&v));
         let mut opts = Self {
@@ -491,6 +538,9 @@ impl CliOptions {
             audit_png_dir: None,
             open_manager: false,
             quit: false,
+            install_file: None,
+            recover_update: false,
+            apply: ApplyUpdateArgs::default(),
             restarted: false,
             packages_dir: None,
             trust_store: None,
@@ -510,21 +560,25 @@ impl CliOptions {
                 "--benchmark" => opts.benchmark = true,
                 "-d" | "--debug" => opts.debug = true,
                 "--pause-on-exit" => opts.pause_on_exit = true,
-                flag @ ("--log-file" | "--render-preview" | "--packages-dir" | "--aot-dir"
-                | "--trust-store") => {
-                    if let Some(path) = args.get(i + 1) {
-                        let path = Some(PathBuf::from(path));
-                        match flag {
-                            "--log-file" => opts.log_file = path,
-                            "--render-preview" => opts.render_preview_dir = path,
-                            "--trust-store" => opts.trust_store = path,
-                            _ => opts.packages_dir = path,
-                        }
+                flag @ ("--log-file"
+                | "--render-preview"
+                | "--packages-dir"
+                | "--aot-dir"
+                | "--trust-store"
+                | "--install"
+                | apply_update::APPLY_UPDATE_ARG
+                | apply_update::INSTALL_DIR_ARG
+                | apply_update::EXPECT_VERSION_ARG) => {
+                    if let Some(value) = args.get(i + 1) {
+                        opts.set_value_flag(flag, value);
                         i += 1;
                     }
                 }
                 "--open-manager" => opts.open_manager = true,
                 "--quit" => opts.quit = true,
+                apply_update::RECOVER_ARG => opts.recover_update = true,
+                apply_update::AFTER_UPDATE_ARG => opts.apply.after_update = true,
+                apply_update::EXIT_WHEN_READY_ARG => opts.apply.exit_when_ready = true,
                 crash_recovery::RESTARTED_ARG => opts.restarted = true,
                 "--audit-layout" => {
                     opts.audit_layout = true;
@@ -547,12 +601,7 @@ impl CliOptions {
                 }
                 "--theme" => {
                     if let Some(t) = args.get(i + 1) {
-                        let parsed = match t.as_str() {
-                            "light" => ThemeMode::Light,
-                            "tinted" => ThemeMode::Tinted,
-                            "high-contrast" => ThemeMode::HighContrast,
-                            _ => ThemeMode::Dark,
-                        };
+                        let parsed = parse_theme_arg(t);
                         opts.theme = parsed;
                         opts.theme_explicit = Some(parsed);
                         i += 1;
@@ -635,14 +684,25 @@ struct InstallJob {
     trust_path: PathBuf,
     /// 使用者同意時看到的檔案雜湊；安裝時檔案若已被換掉即中止
     expected: ExpectedSourceDigests,
+    /// `.dkwidget` 解開的暫存資料夾（`FP-33`）：工作結束或取消時隨之刪除
+    staging: Option<package_file::StagedPackage>,
     #[cfg(feature = "jit")]
     precompiler: deskkit_runtime::ComponentPrecompiler,
     #[cfg(not(feature = "jit"))]
     wgt_exe: PathBuf,
 }
 
-/// 背景安裝工作的結果：成功時為套件 ID，失敗時為給使用者看的原因。
-type InstallOutcome = Result<String, String>;
+/// 安裝完成的小工具。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstalledWidget {
+    /// 套件 ID
+    id: String,
+    /// 顯示名稱（完成橫幅用）
+    name: String,
+}
+
+/// 背景安裝工作的結果：成功時為安裝的小工具，失敗時為給使用者看的原因。
+type InstallOutcome = Result<InstalledWidget, String>;
 
 /// 正式版（無 JIT）交給 `wgt.exe install` 時的參數；同意當下的雜湊一併傳入，由 `wgt` 在安裝前比對。
 #[cfg_attr(feature = "jit", allow(dead_code))]
@@ -675,7 +735,7 @@ fn wgt_install_args(
 ///
 /// 含 JIT 的建置以本程序的編譯器處理；正式版（無 JIT）交給同目錄的 `wgt.exe`，由它在本機編譯並寫入
 /// 信任紀錄。兩者都不使用來源資料夾內的 `.cwasm`，並且都在安裝前比對使用者同意時看到的雜湊。
-fn run_install_job(job: InstallJob) -> InstallOutcome {
+fn run_install_job(job: InstallJob) -> Result<String, String> {
     #[cfg(feature = "jit")]
     {
         let precompiler = job.precompiler;
@@ -760,6 +820,7 @@ fn prepare_install_job(
         user_packages_dir: user_packages_dir.to_path_buf(),
         trust_path: local_trust_path(opts),
         expected,
+        staging: None,
         #[cfg(feature = "jit")]
         precompiler,
         #[cfg(not(feature = "jit"))]
@@ -802,20 +863,74 @@ fn review_package_install(
     Ok((job, summary))
 }
 
+/// 另一項背景工作進行中時的說明。
+const BUSY_TASK_MESSAGE: &str = "另一項工作正在進行，請稍候再安裝。";
+
+/// 在背景把 `.dkwidget` 解到暫存資料夾（`FP-33`；解壓縮不在 UI 執行緒）。
+fn spawn_stage_job(
+    file: &Path,
+) -> Result<BackgroundTask<Result<package_file::StagedPackage, String>>, String> {
+    let file = file.to_path_buf();
+    let staging_root = default_data_dir().join("staging");
+    BackgroundTask::spawn(
+        "deskkit-stage-package",
+        deskkit_common::ui_copy::PACKAGE_FILE_STAGING,
+        move || package_file::stage_package_file(&file, &staging_root),
+    )
+    .map_err(|err| {
+        tracing::warn!(error = %err, "無法建立解開套件檔的背景工作");
+        "系統資源不足，無法開始安裝。請關閉一些程式後再試一次。".to_string()
+    })
+}
+
+/// 查詢背景解開 `.dkwidget` 的工作：進行中回報 `Running`；成功時記下結果並讓 `PollInstallRequest`
+/// 再交給管理中心審閱同一個檔案；失敗時回報原因。沒有這項工作時回傳 `None`。
+fn poll_stage_job(
+    job: &mut Option<(
+        PathBuf,
+        BackgroundTask<Result<package_file::StagedPackage, String>>,
+    )>,
+    ready: &mut Option<(PathBuf, package_file::StagedPackage)>,
+    review: &mut Option<PathBuf>,
+) -> Option<ManagerTaskStatus> {
+    let (file, task) = job.as_ref()?;
+    let outcome = match task.poll() {
+        TaskPoll::Pending => return Some(ManagerTaskStatus::Running(task.label.clone())),
+        TaskPoll::Done(outcome) => outcome,
+        TaskPoll::Lost => Err(deskkit_common::ui_copy::PACKAGE_FILE_IO.to_string()),
+    };
+    let file = file.clone();
+    *job = None;
+    match outcome {
+        Ok(staged) => {
+            *ready = Some((file.clone(), staged));
+            *review = Some(file);
+            Some(ManagerTaskStatus::Idle)
+        }
+        Err(message) => Some(ManagerTaskStatus::Finished {
+            message,
+            packages_changed: false,
+        }),
+    }
+}
+
 /// 使用者同意後，在背景執行緒預編譯並安裝；無法建立背景工作時回傳白話錯誤字串（由管理中心橫幅呈現，零 `MessageBoxW`）。
 fn spawn_install_job(job: InstallJob, widget_name: &str) -> Result<HostTask, String> {
     let label = format!("正在安裝「{widget_name}」…");
-    BackgroundTask::spawn("deskkit-install", label, move || run_install_job(job))
-        .map(HostTask::Install)
-        .map_err(|err| {
-            tracing::warn!(error = %err, "無法建立安裝背景工作");
-            "系統資源不足，無法開始安裝。請關閉一些程式後再試一次。".to_string()
-        })
+    let name = widget_name.to_string();
+    BackgroundTask::spawn("deskkit-install", label, move || {
+        run_install_job(job).map(|id| InstalledWidget { id, name })
+    })
+    .map(HostTask::Install)
+    .map_err(|err| {
+        tracing::warn!(error = %err, "無法建立安裝背景工作");
+        "系統資源不足，無法開始安裝。請關閉一些程式後再試一次。".to_string()
+    })
 }
 /// 背景工作結果要顯示給使用者的訊息，以及小工具清單是否改變。
 fn task_done_message(done: &HostTaskDone) -> (String, bool) {
     match done {
-        HostTaskDone::Install(Ok(id)) => (format!("已安裝並啟用 {id}"), true),
+        HostTaskDone::Install(Ok(widget)) => (format!("已安裝並啟用「{}」", widget.name), true),
         HostTaskDone::Install(Err(err)) => (format!("安裝失敗：{err}"), false),
         HostTaskDone::ExportDiagnostics(Ok(path)) => {
             (format!("診斷包已匯出到 {}", path.display()), false)
@@ -879,7 +994,7 @@ fn finalize_downloaded_font(
 fn finish_host_task(done: &HostTaskDone, apply_install: impl FnOnce(&str)) -> ManagerTaskStatus {
     let (message, packages_changed) = task_done_message(done);
     match done {
-        HostTaskDone::Install(Ok(id)) => apply_install(id),
+        HostTaskDone::Install(Ok(widget)) => apply_install(&widget.id),
         HostTaskDone::Install(Err(err)) => {
             tracing::warn!(error = %err, "安裝小工具套件失敗");
         }
@@ -903,6 +1018,13 @@ fn finish_host_task(done: &HostTaskDone, apply_install: impl FnOnce(&str)) -> Ma
         HostTaskDone::DownloadFont(Err(err)) => {
             tracing::warn!(error = %err, "應用程式內下載字型失敗");
         }
+    }
+    // 小工具安裝完成：管理中心在「安裝小工具」列顯示綠色勾號，並標出「已安裝」中的新列
+    if let HostTaskDone::Install(Ok(widget)) = done {
+        return ManagerTaskStatus::Installed {
+            message,
+            widget_id: widget.id.clone(),
+        };
     }
     ManagerTaskStatus::Finished {
         message,
@@ -1538,6 +1660,9 @@ fn print_usage() {
     );
     println!("      --open-manager          啟動後直接開啟管理中心");
     println!(
+        "      --install <檔案>        安裝 .dkwidget 單檔小工具套件（在管理中心顯示權限並等待同意）"
+    );
+    println!(
         "      --quit                  請正在執行的 DeskKit 儲存資料後結束，並等待它結束（最多 5 秒）"
     );
     println!(
@@ -1677,6 +1802,8 @@ const fn is_resident_mode(opts: &CliOptions) -> bool {
         && !opts.audit_layout
         && !opts.benchmark
         && !opts.quit
+        && opts.apply.staged.is_none()
+        && !opts.recover_update
 }
 
 /// 第二個實例通知既有實例的等待上限（既有實例可能正在啟動，系統匣視窗稍後才建立）。
@@ -1741,7 +1868,112 @@ fn quit_running_instance() -> Result<()> {
     }
 }
 
+/// `--apply-update`：組出請求並交給更新程式（參數不完整時拒絕，不動任何檔案）。
+fn run_apply_update(opts: &CliOptions) -> Result<()> {
+    let (Some(staged), Some(install_dir), Some(version)) = (
+        opts.apply.staged.clone(),
+        opts.apply.install_dir.clone(),
+        opts.apply.expect_version.as_deref(),
+    ) else {
+        bail!("--apply-update 需要 --install-dir 與 --expect-version");
+    };
+    let expect = deskkit_common::semver::Version::parse(version)
+        .with_context(|| format!("無效的版本號：{version}"))?;
+    let request = apply_update::ApplyRequest {
+        staged,
+        install_dir,
+        expect,
+        exit_when_ready: opts.apply.exit_when_ready,
+    };
+    apply_update::run(&request, &default_data_dir().join("updates"));
+    Ok(())
+}
+
+/// `.dkwidget` 安裝要求的收件匣（`%LOCALAPPDATA%\DeskKit\inbox`）。
+fn install_inbox_dir() -> PathBuf {
+    default_data_dir().join("inbox")
+}
+
+/// 一般啟動時遇到正在進行的換版：處理完 `--install` 後回傳 `true`（這次啟動應結束）。
+/// 換版正在進行（有換版日誌且更新程式持有鎖；只探測不建立）時由更新程式啟動新版或舊版；要安裝的套件
+/// 放進收件匣，下次開啟的 DeskKit 會處理。
+fn yields_to_running_swap(opts: &CliOptions) -> bool {
+    let updates_dir = default_data_dir().join("updates");
+    let swapping =
+        |dir: &Path| apply_update::swap_in_progress_at_start(dir, Duration::from_secs(3));
+    let install = opts
+        .install_file
+        .as_deref()
+        .map(|file| (install_inbox_dir(), file));
+    let handled = yield_to_running_swap(
+        &updates_dir,
+        swapping,
+        install
+            .as_ref()
+            .map(|(inbox, file)| (inbox.as_path(), *file)),
+    );
+    if let Some(Err(msg)) = &handled {
+        show_error_dialog("無法安裝小工具", msg);
+    }
+    handled.is_some()
+}
+
+/// 一般啟動遇到正在換版時：要安裝的套件 `(收件匣, 檔案)` 先放進收件匣，回傳 `Some`（這次啟動應結束；
+/// `Err` 是無法放進收件匣的說明）。沒有在換版時回傳 `None`，照常啟動。
+fn yield_to_running_swap(
+    updates_dir: &Path,
+    swapping: impl FnOnce(&Path) -> bool,
+    install: Option<(&Path, &Path)>,
+) -> Option<std::result::Result<(), String>> {
+    if !swapping(updates_dir) {
+        return None;
+    }
+    let queued = install.map_or(Ok(()), |(inbox, file)| {
+        package_file::write_install_request(inbox, file)
+    });
+    tracing::info!("更新進行中，套件會在下次開啟 DeskKit 時安裝");
+    Some(queued)
+}
+
+/// 第二個實例：把 `--install` 的檔案交給既有實例；否則請它開啟管理中心。
+fn hand_over_to_running_instance(opts: &CliOptions) {
+    if let Some(file) = &opts.install_file {
+        match package_file::write_install_request(&install_inbox_dir(), file) {
+            Ok(()) if notify_running_instance_install(NOTIFY_RUNNING_INSTANCE_TIMEOUT) => {
+                tracing::info!("DeskKit 已在執行：已把套件檔交給既有實例");
+                return;
+            }
+            Ok(()) => {}
+            Err(msg) => {
+                show_error_dialog("無法安裝小工具", &msg);
+                return;
+            }
+        }
+    } else if notify_running_instance(NOTIFY_RUNNING_INSTANCE_TIMEOUT) {
+        tracing::info!("DeskKit 已在執行：已請既有實例開啟管理中心，本實例結束");
+        return;
+    }
+    tracing::warn!("DeskKit 已在執行，但找不到它的系統匣視窗，無法開啟管理中心");
+    show_error_dialog(
+        "DeskKit 已在執行",
+        "DeskKit 已經在執行中，但目前無法與它通訊（可能仍在啟動或正在結束）。\n請稍候再試，或從系統匣圖示開啟管理中心。",
+    );
+}
+
 fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
+    if opts.apply.staged.is_some() {
+        return run_apply_update(opts);
+    }
+    if opts.recover_update {
+        apply_update::run_recover(
+            &default_data_dir().join("updates"),
+            opts.apply.install_dir.as_deref(),
+        );
+        return Ok(());
+    }
+    if is_resident_mode(opts) && !opts.apply.after_update && yields_to_running_swap(opts) {
+        return Ok(());
+    }
     if opts.quit {
         return quit_running_instance();
     }
@@ -1750,15 +1982,7 @@ fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
         match claim_single_instance(SINGLE_INSTANCE_MUTEX_NAME) {
             Ok(InstanceClaim::Primary(guard)) => Some(guard),
             Ok(InstanceClaim::AlreadyRunning) => {
-                if notify_running_instance(NOTIFY_RUNNING_INSTANCE_TIMEOUT) {
-                    tracing::info!("DeskKit 已在執行：已請既有實例開啟管理中心，本實例結束");
-                } else {
-                    tracing::warn!("DeskKit 已在執行，但找不到它的系統匣視窗，無法開啟管理中心");
-                    show_error_dialog(
-                        "DeskKit 已在執行",
-                        "DeskKit 已經在執行中，但目前無法與它通訊（可能仍在啟動或正在結束）。\n請稍候再試，或從系統匣圖示開啟管理中心。",
-                    );
-                }
+                hand_over_to_running_instance(opts);
                 return Ok(());
             }
             Err(err) => {
@@ -2018,16 +2242,25 @@ fn default_crash_dir() -> PathBuf {
 /// Windows 自動重新啟動時的命令列：沿用這次的參數（套件資料夾、信任清單、主題、日誌…），
 /// 去掉一次性的動作參數，再加上 [`crash_recovery::RESTARTED_ARG`]。依 Windows 命令列規則加上引號。
 fn restart_command_line(args: &[String]) -> String {
-    let mut parts: Vec<String> = args
-        .iter()
-        .filter(|a| {
-            !matches!(
-                a.as_str(),
-                "--open-manager" | "--quit" | crash_recovery::RESTARTED_ARG
-            )
-        })
-        .map(|a| quote_windows_arg(a))
-        .collect();
+    let mut parts: Vec<String> = Vec::with_capacity(args.len() + 1);
+    let mut skip_value = false;
+    for arg in args {
+        if std::mem::take(&mut skip_value) {
+            continue;
+        }
+        match arg.as_str() {
+            // 一次性的旗標：更新程式啟動新版時的 `--after-update`／`--exit-when-ready` 也不能帶到重新啟動
+            // （否則當機重啟的 DeskKit 會略過換版檢查，或就緒後立刻結束）
+            "--open-manager"
+            | "--quit"
+            | crash_recovery::RESTARTED_ARG
+            | apply_update::AFTER_UPDATE_ARG
+            | apply_update::EXIT_WHEN_READY_ARG => {}
+            // 一次性的安裝要求（`FP-33`）連同檔案路徑一起去掉
+            "--install" => skip_value = true,
+            _ => parts.push(quote_windows_arg(arg)),
+        }
+    }
     parts.push(crash_recovery::RESTARTED_ARG.to_string());
     parts.join(" ")
 }
@@ -2093,10 +2326,92 @@ fn safe_mode_skipped_ids<'a>(
         .map(String::as_str)
 }
 
+/// 「介面就緒後完成換版」的排程（`FP-24`）：就緒約 4 秒後在背景執行緒做一次（鎖、刪除快照與登錄都不在
+/// 介面執行緒），更新程式或復原持有鎖時每 4 秒再試，最多 5 次。
+struct SwapFinish {
+    at: Instant,
+    attempts: u32,
+    worker: Option<std::thread::JoinHandle<bool>>,
+}
+
+impl SwapFinish {
+    const DELAY: Duration = Duration::from_secs(4);
+    const MAX_ATTEMPTS: u32 = 5;
+    /// 背景執行緒進行中時多久看一次結果。
+    const POLL: Duration = Duration::from_millis(250);
+
+    fn new(now: Instant) -> Self {
+        Self {
+            at: now + Self::DELAY,
+            attempts: 0,
+            worker: None,
+        }
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        now >= self.at
+    }
+
+    /// 主迴圈最多再等多久（毫秒）就要回來處理。
+    fn wait_ms(&self, now: Instant) -> u32 {
+        let wait = if self.worker.is_some() {
+            Self::POLL
+        } else {
+            self.at.saturating_duration_since(now)
+        };
+        u32::try_from(wait.as_millis()).unwrap_or(u32::MAX)
+    }
+
+    /// 記下一次嘗試；回傳是否還要再試。
+    fn retry_after(&mut self, busy: bool, now: Instant) -> bool {
+        self.attempts += 1;
+        if busy && self.attempts < Self::MAX_ATTEMPTS {
+            self.at = now + Self::DELAY;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 主迴圈每次醒來呼叫：到期時在背景開始一次，背景做完時決定是否再試。回傳是否還要繼續排程。
+    fn poll(
+        &mut self,
+        now: Instant,
+        start: impl FnOnce() -> std::thread::JoinHandle<bool>,
+    ) -> bool {
+        match self.worker.take() {
+            Some(worker) if worker.is_finished() => {
+                let busy = worker.join().unwrap_or(false);
+                self.retry_after(busy, now)
+            }
+            Some(worker) => {
+                self.worker = Some(worker);
+                true
+            }
+            None => {
+                if self.due(now) {
+                    self.worker = Some(start());
+                }
+                true
+            }
+        }
+    }
+}
+
 /// 實機桌面宿主主迴圈（純 API 框架 + 動態獨立套件熱重載 + macOS 毛玻璃管理中心）。
 #[allow(clippy::too_many_lines)]
 fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<()> {
     enable_per_monitor_dpi_v2();
+
+    // 中斷的更新（`FP-24`）：還原資料快照必須在讀取版面與設定之前。平常沒有換版日誌，只是一次檔案查詢；
+    // 由更新程式啟動的新版（`--after-update`）不碰，交給持有鎖的更新程式
+    let recovers_updates =
+        !opts.apply.after_update && opts.duration_secs.is_none() && !opts.benchmark;
+    let finish_swap_when_ready = recovers_updates
+        && updater::recover_before_load(
+            &default_data_dir().join("updates"),
+            updater::current_install_dir().as_deref(),
+        ) == apply_update::StartRecovery::FinishWhenReady;
 
     // 意外結束偵測與安全模式（`FP-18`）：只在一般常駐執行時啟用（限時量測不留下工作階段標記）
     let tracks_session = opts.duration_secs.is_none() && !opts.benchmark;
@@ -2366,9 +2681,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         "DeskKit framework active with independent WASM AOT widget packages"
     );
 
-    let deadline = opts
-        .duration_secs
-        .map(|s| Instant::now() + Duration::from_secs(s));
+    // 「結束時安裝」的新版：寫入就緒標記後立即正常結束
+    let deadline = if opts.apply.exit_when_ready {
+        Some(Instant::now())
+    } else {
+        opts.duration_secs
+            .map(|s| Instant::now() + Duration::from_secs(s))
+    };
     let mut last_suspended = false;
     let mut last_tz_check = Instant::now();
     // 首次啟動自動開啟管理中心（自動化量測與限時執行除外，避免互動視窗擋住流程）
@@ -2378,9 +2697,52 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     let mut manager_focus: Option<String> = None;
     // 等待使用者確認的安裝（同意面板開啟中）
     let mut pending_install: Option<(InstallJob, String)> = None;
+    // `.dkwidget` 在背景解開（`FP-33`）：解開後由 `PollInstallRequest` 再交給管理中心審閱同一個檔案
+    let mut stage_job: Option<(
+        PathBuf,
+        BackgroundTask<Result<package_file::StagedPackage, String>>,
+    )> = None;
+    let mut staged_ready: Option<(PathBuf, package_file::StagedPackage)> = None;
+    let mut review_ready: Option<PathBuf> = None;
+    // 系統匣「檢查更新…」或點擊更新通知：開啟管理中心時捲到「軟體更新」
+    let mut show_updates_pending = false;
     // 背景工作（安裝套件、匯出診斷包）；管理中心開啟時由它查詢，關閉後由主迴圈收尾
     let mut host_task: Option<HostTask> = None;
+    // 應用程式內更新（`FP-24`）：限時執行與壓測不自動檢查
+    let mut updates = updater::UpdateService::new(
+        &default_data_dir(),
+        deskkit_common::host_version(),
+        Arc::new(deskkit_connect::updates::GitHubReleaseSource::default()),
+        updater::current_install_dir(),
+        tracks_session,
+    );
+    // 上次更新沒有完成並已還原：通知一次（管理中心的更新列另有說明）
+    if let (Some((title, body)), Some(tray_host)) = (updates.startup_notice(), tray.as_mut()) {
+        let _ = tray_host.show_update_notification(&title, &body);
+    }
+    // `.dkwidget` 安裝要求（`FP-33`）：本實例以 `--install` 啟動，或上一個實例還沒處理的請求
+    let install_inbox = install_inbox_dir();
+    if let Some(file) = &opts.install_file {
+        if let Err(msg) = package_file::write_install_request(&install_inbox, file) {
+            show_error_dialog("無法安裝小工具", &msg);
+        }
+    }
+    let mut install_inbox_pending = package_file::has_install_request(&install_inbox);
+    if install_inbox_pending && opts.duration_secs.is_none() && !opts.benchmark {
+        open_manager_on_start = true;
+    }
     let os_build = shell.map_or_else(query_windows_build_number, |s| s.os_build);
+    // 更新後的新版已進入主迴圈：通知更新程式（只在換版日誌存在時寫入，`FP-24`）
+    apply_update::mark_ready(
+        &default_data_dir().join("updates"),
+        &deskkit_common::host_version(),
+    );
+    // 主程式就是中斷換版的新版（使用者自己開啟），或由更新程式啟動的新版（更新程式在途中被結束時由這裡
+    // 完成）：介面就緒約 4 秒後才完成換版；更新程式或復原正持有鎖時稍後再試（最多幾次，之後交給下次
+    // 登入的 `--recover`）。沒有日誌時什麼都不做
+    let mut swap_finish = (finish_swap_when_ready
+        || (opts.apply.after_update && !opts.apply.exit_when_ready))
+        .then(|| SwapFinish::new(Instant::now()));
 
     loop {
         if let Some(end) = deadline {
@@ -2432,6 +2794,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 .toast
                 .wait_ms()
                 .map_or(wait_ms, |due| wait_ms.min(due));
+            // 介面就緒後完成換版：準時開始，背景做完時盡快收結果
+            let wait_ms = swap_finish
+                .as_ref()
+                .map_or(wait_ms, |f| wait_ms.min(f.wait_ms(Instant::now())));
             wait_for_ui_event(wait_ms);
         }
 
@@ -2671,10 +3037,26 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             tray_host.set_safe_mode_indicator(crash_recovery::safe_mode_active());
         }
         {
-            let commands = pending_tray_commands(
+            let mut commands = pending_tray_commands(
                 tray.as_mut().map(SystemTrayHost::drain_commands),
                 std::mem::take(&mut open_manager_on_start),
             );
+            // `.dkwidget` 安裝要求（`FP-33`）：開啟管理中心，由它查詢收件匣並顯示同意面板
+            if commands.contains(&TrayCommand::InstallRequest) {
+                install_inbox_pending = true;
+                commands.retain(|c| *c != TrayCommand::InstallRequest);
+                if !commands.contains(&TrayCommand::OpenManager) {
+                    commands.insert(0, TrayCommand::OpenManager);
+                }
+            }
+            // 系統匣「檢查更新…」或點擊更新通知：開啟管理中心並捲到「軟體更新」
+            if commands.contains(&TrayCommand::OpenUpdates) {
+                show_updates_pending = true;
+                commands.retain(|c| *c != TrayCommand::OpenUpdates);
+                if !commands.contains(&TrayCommand::OpenManager) {
+                    commands.insert(0, TrayCommand::OpenManager);
+                }
+            }
             for cmd in commands {
                 match cmd {
                     TrayCommand::OpenManager => {
@@ -2693,6 +3075,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             &latest_snap,
                         );
                         center_input.initial_widget_id = manager_focus.take();
+                        center_input.update = updates.view();
                         // 小工具庫縮圖：管理中心開啟期間的獨立沙盒實例（關閉時整組釋放）
                         let mut thumb_host: Option<thumbnails::ThumbnailHost> = None;
                         let private_at_open = sample_process_health().private_bytes;
@@ -2706,6 +3089,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             )
                         };
                         let mut folder_cb = pick_package_folder_dialog_owned;
+                        let mut package_file_cb = pick_package_file_dialog;
                         let mut font_file_cb = pick_font_file_dialog;
                         let mut export_folder_cb = |owner_hwnd: isize| {
                             pick_folder_dialog_owned("選擇診斷包的存放位置", owner_hwnd)
@@ -2827,7 +3211,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         })
                                 }
                                 ManagerHostEvent::Refresh(slot) => {
-                                    *slot = Some(build_manager_input(
+                                    let mut fresh = build_manager_input(
                                         &registry,
                                         &widgets,
                                         &widget_notes,
@@ -2838,7 +3222,62 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         sonoma_fade,
                                         &monitors,
                                         &worker.latest_snapshot(),
-                                    ));
+                                    );
+                                    fresh.update = updates.view();
+                                    *slot = Some(fresh);
+                                    false
+                                }
+                                ManagerHostEvent::QueryUpdate(seen, slot) => {
+                                    match updates.tick() {
+                                        Some(updater::UpdateEvent::Notify(title, body)) => {
+                                            tracing::info!(%title, %body, "更新通知（管理中心開啟中，不另顯示系統匣通知）");
+                                        }
+                                        Some(updater::UpdateEvent::Restarting(title, body)) => {
+                                            if let Some(tray_host) = tray.as_mut() {
+                                                let _ = tray_host.show_notification(&title, &body);
+                                            }
+                                        }
+                                        None => {}
+                                    }
+                                    if updates.revision() != seen {
+                                        *slot = Some(updates.view());
+                                    }
+                                    false
+                                }
+                                ManagerHostEvent::UpdateCommand(cmd) => {
+                                    if let Some(updater::UpdateEvent::Restarting(title, body)) =
+                                        updates.command(cmd)
+                                    {
+                                        if let Some(tray_host) = tray.as_mut() {
+                                            let _ = tray_host.show_notification(&title, &body);
+                                        }
+                                    }
+                                    false
+                                }
+                                ManagerHostEvent::PollShowUpdates(show) => {
+                                    if tray.as_mut().is_some_and(|t| {
+                                        !t.drain_matching(|c| *c == TrayCommand::OpenUpdates)
+                                            .is_empty()
+                                    }) {
+                                        show_updates_pending = true;
+                                    }
+                                    *show = std::mem::take(&mut show_updates_pending);
+                                    false
+                                }
+                                ManagerHostEvent::PollInstallRequest(slot) => {
+                                    if let Some(path) = review_ready.take() {
+                                        *slot = Some(path);
+                                        return false;
+                                    }
+                                    if tray.as_mut().is_some_and(|t| {
+                                        !t.drain_matching(|c| *c == TrayCommand::InstallRequest)
+                                            .is_empty()
+                                    }) {
+                                        install_inbox_pending = true;
+                                    }
+                                    if std::mem::take(&mut install_inbox_pending) {
+                                        *slot = package_file::take_install_request(&install_inbox);
+                                    }
                                     false
                                 }
                                 ManagerHostEvent::ReviewInstall {
@@ -2847,7 +3286,41 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     error,
                                 } => {
                                     pending_install = None;
-                                    if host_task.is_none() {
+                                    let staged = staged_ready
+                                        .take()
+                                        .filter(|(file, _)| file.as_path() == dir)
+                                        .map(|(_, staged)| staged);
+                                    if host_task.is_some() || stage_job.is_some() {
+                                        *error = Some(BUSY_TASK_MESSAGE.to_string());
+                                    } else if let Some(staged) = staged {
+                                        // 已在背景解開的 `.dkwidget`：審閱解開的資料夾
+                                        match review_package_install(
+                                            opts,
+                                            &wasm_host,
+                                            staged.dir(),
+                                            &user_packages_dir,
+                                            &registry,
+                                        ) {
+                                            Ok((mut job, summary)) => {
+                                                job.staging = Some(staged);
+                                                pending_install = Some((job, summary.name.clone()));
+                                                *consent = Some(summary);
+                                            }
+                                            Err(msg) => *error = Some(msg),
+                                        }
+                                    } else if package_file::is_network_path(dir) {
+                                        // 網路位置的檔案系統呼叫可能卡住數十秒：不在視窗執行緒碰它
+                                        *error = Some(
+                                            deskkit_common::ui_copy::PACKAGE_FILE_NETWORK_PATH
+                                                .to_string(),
+                                        );
+                                    } else if package_file::is_package_file(dir) {
+                                        // `.dkwidget`：在背景確認並解開（不阻塞視窗），完成後再審閱
+                                        match spawn_stage_job(dir) {
+                                            Ok(task) => stage_job = Some((dir.to_path_buf(), task)),
+                                            Err(msg) => *error = Some(msg),
+                                        }
+                                    } else {
                                         match review_package_install(
                                             opts,
                                             &wasm_host,
@@ -2939,8 +3412,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     false
                                 }
                                 ManagerHostEvent::ExitPending(pending) => {
-                                    *pending =
-                                        tray.as_ref().is_some_and(SystemTrayHost::has_pending_exit);
+                                    // 已交給更新程式（`FP-24`）時同樣立即關閉，讓宿主寫入資料並結束
+                                    *pending = updates.exit_requested()
+                                        || tray
+                                            .as_ref()
+                                            .is_some_and(SystemTrayHost::has_pending_exit);
                                     false
                                 }
                                 ManagerHostEvent::OpenLogFolder { error } => {
@@ -3097,6 +3573,14 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     false
                                 }
                                 ManagerHostEvent::PollTask(status) => {
+                                    if let Some(stage_status) = poll_stage_job(
+                                        &mut stage_job,
+                                        &mut staged_ready,
+                                        &mut review_ready,
+                                    ) {
+                                        *status = stage_status;
+                                        return false;
+                                    }
                                     let Some(done) = poll_host_task(&mut host_task) else {
                                         *status = match host_task.as_ref() {
                                             Some(task) => {
@@ -3728,6 +4212,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         let callbacks = ManagerHostCallbacks {
                             prompt_text: &mut prompt_cb,
                             pick_package_folder: &mut folder_cb,
+                            pick_package_file: &mut package_file_cb,
                             pick_font_file: &mut font_file_cb,
                             pick_export_folder: &mut export_folder_cb,
                             on_event: &mut event_cb,
@@ -3928,7 +4413,18 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             },
                         );
                     }
-                    TrayCommand::Quit => quit_requested = true,
+                    TrayCommand::Quit | TrayCommand::QuitForMaintenance => {
+                        // 只有使用者從系統匣按「結束」才在結束時安裝已下載的更新；登出、關機與
+                        // 安裝腳本的 --quit 一律直接結束（`FP-24`）
+                        let user_quit = host_lifecycle::quit_source(cmd)
+                            .is_some_and(host_lifecycle::quit_may_install_update);
+                        if user_quit && updates.install_on_exit() {
+                            tracing::info!("結束 DeskKit 時安裝更新");
+                        }
+                        quit_requested = true;
+                    }
+                    // 已在上方轉為開啟管理中心
+                    TrayCommand::InstallRequest | TrayCommand::OpenUpdates => {}
                     TrayCommand::SessionEndCanceled => {
                         tracing::info!("登出或關機已取消：繼續執行");
                         crash_recovery::mark_session_resumed();
@@ -3974,6 +4470,32 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 tray_host.set_theme_follows_system(theme_follows_system(opts, &persisted));
                 tray_host.sync_menu_state(hidden_all, peeking, locked, active_theme);
             }
+        }
+        if let Some(finish) = swap_finish.as_mut() {
+            let keep = finish.poll(Instant::now(), || {
+                let updates_dir = default_data_dir().join("updates");
+                let install_dir = updater::current_install_dir();
+                std::thread::spawn(move || {
+                    updater::finish_after_ready(&updates_dir, install_dir.as_deref())
+                })
+            });
+            if !keep {
+                swap_finish = None;
+            }
+        }
+        // 應用程式內更新（`FP-24`）：收背景結果、每天最多一次自動檢查；交給更新程式後結束
+        match (updates.tick(), tray.as_mut()) {
+            (Some(updater::UpdateEvent::Notify(title, body)), Some(tray_host)) => {
+                // 點擊通知開啟「軟體更新」
+                let _ = tray_host.show_update_notification(&title, &body);
+            }
+            (Some(updater::UpdateEvent::Restarting(title, body)), Some(tray_host)) => {
+                let _ = tray_host.show_notification(&title, &body);
+            }
+            _ => {}
+        }
+        if updates.exit_requested() {
+            quit_requested = true;
         }
         if quit_requested {
             break;
@@ -5039,6 +5561,7 @@ fn build_manager_input(
         stacks: stack_desktop::manager_stack_views(registry, persisted, widget_notes),
         // 重新開啟管理中心時的「已解散堆疊 · 復原」由第一次 `QueryStacks` 帶入
         stack_undo: None,
+        update: deskkit_render::ManagerUpdateView::default(),
     }
 }
 
@@ -6123,6 +6646,7 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
         recovery_notice: None,
         stacks: preview_stack_views(registry),
         stack_undo: None,
+        update: deskkit_render::ManagerUpdateView::default(),
     }
 }
 
@@ -6476,6 +7000,286 @@ fn state_preview_shots(
     shots
 }
 
+/// 「套件與診斷」捲到「關於 DeskKit」卡片的位移（更新列預覽，`FP-24`）。
+const PREVIEW_ABOUT_SCROLL: f32 = 2000.0;
+
+/// 上次更新的結果（已還原或剛更新完成）時的更新卡片（預覽用）。
+fn last_result_preview_view(
+    kind: apply_update::ApplyKind,
+    (current, next): (
+        &deskkit_common::semver::Version,
+        &deskkit_common::semver::Version,
+    ),
+    snapshot: apply_update::SnapshotState,
+) -> deskkit_render::ManagerUpdateView {
+    let updated = kind == apply_update::ApplyKind::Updated;
+    let record = apply_update::ApplyRecord {
+        kind,
+        from: current.to_string(),
+        to: next.to_string(),
+        reason: (!updated).then_some(apply_update::ApplyReason::NotReady),
+        detail: String::new(),
+        snapshot,
+    };
+    updater::update_view(
+        &updater::UpdateState::Idle,
+        &updater::ViewContext {
+            current: Some(if updated { next } else { current }),
+            can_install: true,
+            last_result: Some(&record),
+            ..updater::ViewContext::default()
+        },
+    )
+}
+
+/// 已下載、等使用者同意重新啟動的狀態（預覽用；路徑不會被使用）。
+fn ready_preview_state(
+    next: &deskkit_common::semver::Version,
+    deferred: bool,
+) -> updater::UpdateState {
+    updater::UpdateState::ReadyToInstall {
+        prepared: updater::PreparedHandoff {
+            staged: deskkit_connect::updates::StagedUpdate {
+                version: next.clone(),
+                root: PathBuf::new(),
+                work_dir: PathBuf::new(),
+            },
+            updater_exe: PathBuf::new(),
+        },
+        deferred,
+    }
+}
+
+/// 預覽用的新版資訊（48 MB、兩行版本說明）。
+fn preview_release_info(
+    next: &deskkit_common::semver::Version,
+) -> deskkit_connect::updates::ReleaseInfo {
+    deskkit_connect::updates::ReleaseInfo {
+        version: next.clone(),
+        tag: format!("v{next}"),
+        notes_summary: "新增應用程式內更新與 .dkwidget 單檔套件；修正多螢幕排列".to_string(),
+        bundle_url: String::new(),
+        bundle_name: deskkit_connect::updates::bundle_name(next),
+        bundle_size: 48 * 1_048_576,
+        checksum_url: String::new(),
+        notes_url: Some(format!(
+            "{}v{next}",
+            deskkit_connect::updates::release_page_prefix()
+        )),
+    }
+}
+
+/// 上次更新的結果（已還原、剛更新完成；資料超過快照上限時的說明）的預覽。
+fn last_result_preview_shots(
+    base: &ManagerCenterInput,
+    about: &ManagerPreviewOverlay,
+    (current, next): (
+        &deskkit_common::semver::Version,
+        &deskkit_common::semver::Version,
+    ),
+) -> Vec<(
+    ManagerCenterInput,
+    ManagerPreviewOverlay,
+    usize,
+    &'static str,
+)> {
+    let mut shots = Vec::new();
+    // 上次更新沒有完成、已還原（警告標記、固定原因）；資料超過快照上限時另註明設定沒有還原
+    for (kind, snapshot, name) in [
+        (
+            apply_update::ApplyKind::RolledBack,
+            apply_update::SnapshotState::Taken,
+            "manager_update_rolled_back",
+        ),
+        (
+            apply_update::ApplyKind::RolledBack,
+            apply_update::SnapshotState::Skipped,
+            "manager_update_rolled_back_no_snapshot",
+        ),
+        (
+            apply_update::ApplyKind::RolledBack,
+            apply_update::SnapshotState::RestoreFailed,
+            "manager_update_rolled_back_restore_failed",
+        ),
+        (
+            apply_update::ApplyKind::Updated,
+            apply_update::SnapshotState::Taken,
+            "manager_update_updated",
+        ),
+        (
+            apply_update::ApplyKind::Updated,
+            apply_update::SnapshotState::Skipped,
+            "manager_update_updated_no_snapshot",
+        ),
+    ] {
+        let mut input = base.clone();
+        input.update = last_result_preview_view(kind, (current, next), snapshot);
+        // 剛更新完成：「關於 DeskKit」顯示的也是新版
+        let overlay = ManagerPreviewOverlay {
+            about_version: (kind == apply_update::ApplyKind::Updated).then(|| next.to_string()),
+            ..about.clone()
+        };
+        shots.push((input, overlay, MANAGER_TAB_PACKAGES, name));
+    }
+    shots
+}
+
+/// 「關於 DeskKit」更新列的各種狀態（`FP-24`），以及「安裝套件檔…」入口（`FP-33`）。
+fn update_preview_shots(
+    base: &ManagerCenterInput,
+) -> Vec<(
+    ManagerCenterInput,
+    ManagerPreviewOverlay,
+    usize,
+    &'static str,
+)> {
+    use updater::{UpdateState, update_view};
+    let current = deskkit_common::host_version();
+    let next =
+        deskkit_common::semver::Version::new(current.major, current.minor.saturating_add(1), 0);
+    let info = preview_release_info(&next);
+    let now = 1_800_000_000;
+    let total = info.bundle_size;
+    let states: [(UpdateState, bool, &'static str); 12] = [
+        (UpdateState::Idle, true, "manager_update_idle"),
+        (UpdateState::Checking, true, "manager_update_checking"),
+        (
+            ready_preview_state(&next, false),
+            true,
+            "manager_update_ready",
+        ),
+        (
+            ready_preview_state(&next, true),
+            true,
+            "manager_update_ready_deferred",
+        ),
+        (
+            UpdateState::Installing(next.clone()),
+            true,
+            "manager_update_installing",
+        ),
+        (
+            UpdateState::Available(info.clone()),
+            true,
+            "manager_update_skipped",
+        ),
+        (
+            UpdateState::UpToDate {
+                checked_unix: now - 300,
+            },
+            true,
+            "manager_update_latest",
+        ),
+        (
+            UpdateState::Available(info.clone()),
+            true,
+            "manager_update_available",
+        ),
+        (
+            UpdateState::Available(info.clone()),
+            false,
+            "manager_update_unsupported",
+        ),
+        (
+            UpdateState::Downloading(info),
+            true,
+            "manager_update_downloading",
+        ),
+        (UpdateState::Offline, true, "manager_update_offline"),
+        (
+            UpdateState::HashMismatch,
+            true,
+            "manager_update_hash_mismatch",
+        ),
+    ];
+    let about = ManagerPreviewOverlay {
+        content_scroll: PREVIEW_ABOUT_SCROLL,
+        ..ManagerPreviewOverlay::default()
+    };
+    let mut shots: Vec<_> = states
+        .into_iter()
+        .map(|(state, can_install, name)| {
+            let mut input = base.clone();
+            let skipped = next.to_string();
+            let ctx = updater::ViewContext {
+                current: Some(&current),
+                can_install,
+                progress: Some((12_897_485, total)),
+                eta_secs: Some(18),
+                now,
+                skipped: (name == "manager_update_skipped").then_some(skipped.as_str()),
+                ..updater::ViewContext::default()
+            };
+            input.update = update_view(&state, &ctx);
+            (input, about.clone(), MANAGER_TAB_PACKAGES, name)
+        })
+        .collect();
+    shots.extend(last_result_preview_shots(base, &about, (&current, &next)));
+    shots.extend(install_preview_shots(base));
+    shots
+}
+
+/// 剛安裝完成：說明列的綠色勾號、「已安裝」中標出的那一列，以及次要的標題列橫幅。
+fn installed_feedback_overlay(base: &ManagerCenterInput) -> ManagerPreviewOverlay {
+    let (id, name) = base.widgets.get(1).map_or_else(
+        || (String::new(), "番茄鐘".to_string()),
+        |w| (w.manifest.widget.id.clone(), w.manifest.widget.name.clone()),
+    );
+    let message = format!("已安裝並啟用「{name}」");
+    ManagerPreviewOverlay {
+        status_banner: Some(message.clone()),
+        installed_widget: Some((message, id)),
+        ..ManagerPreviewOverlay::default()
+    }
+}
+
+/// 「安裝小工具」入口的各種狀態（`FP-33`）：一般、解開中、一次拖進多個檔案、安裝完成。
+fn install_preview_shots(
+    base: &ManagerCenterInput,
+) -> Vec<(
+    ManagerCenterInput,
+    ManagerPreviewOverlay,
+    usize,
+    &'static str,
+)> {
+    let banner = |text: String| ManagerPreviewOverlay {
+        status_banner: Some(text),
+        ..ManagerPreviewOverlay::default()
+    };
+    vec![
+        (
+            base.clone(),
+            ManagerPreviewOverlay::default(),
+            MANAGER_TAB_PACKAGES,
+            "manager_install_entry",
+        ),
+        (
+            base.clone(),
+            ManagerPreviewOverlay {
+                busy_task: Some(deskkit_common::ui_copy::PACKAGE_FILE_STAGING.to_string()),
+                ..ManagerPreviewOverlay::default()
+            },
+            MANAGER_TAB_PACKAGES,
+            "manager_install_staging",
+        ),
+        (
+            base.clone(),
+            banner(
+                deskkit_common::ui_copy::INSTALL_ONLY_ONE_PACKAGE
+                    .replace("{name}", "clock.dkwidget"),
+            ),
+            MANAGER_TAB_PACKAGES,
+            "manager_install_multi_drop",
+        ),
+        (
+            base.clone(),
+            installed_feedback_overlay(base),
+            MANAGER_TAB_PACKAGES,
+            "manager_install_installed_banner",
+        ),
+    ]
+}
+
 /// 深色與淺色各一組的預覽：各分頁、空狀態，以及 [`state_preview_shots`] 的各種狀態。
 #[allow(clippy::too_many_lines)]
 fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -> Vec<PreviewShot> {
@@ -6483,7 +7287,8 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
     for entry in &mut empty.widgets {
         entry.enabled = false;
     }
-    let states = state_preview_shots(base, registry);
+    let mut states = state_preview_shots(base, registry);
+    states.extend(update_preview_shots(base));
     let none = ManagerPreviewOverlay::default();
     let searching = |query: &str| ManagerPreviewOverlay {
         gallery_query: query.to_string(),
@@ -6821,6 +7626,27 @@ fn high_contrast_preview_shots(
                 tab,
                 format!("manager_high_contrast_{tag}_{state}"),
             ));
+        }
+        // 軟體更新卡片的代表狀態（`FP-24`）
+        for (input, overlay, tab, name) in update_preview_shots(base) {
+            if matches!(
+                name,
+                "manager_update_checking"
+                    | "manager_update_available"
+                    | "manager_update_downloading"
+                    | "manager_update_installing"
+                    | "manager_update_rolled_back"
+                    | "manager_update_updated"
+                    | "manager_install_installed_banner"
+            ) {
+                let state = name.trim_start_matches("manager_");
+                shots.push((
+                    with_hc(&input),
+                    overlay,
+                    tab,
+                    format!("manager_high_contrast_{tag}_{state}"),
+                ));
+            }
         }
     }
     shots
@@ -8754,6 +9580,8 @@ mod tests {
             "dark",
             "--open-manager",
             "--restarted",
+            apply_update::AFTER_UPDATE_ARG,
+            apply_update::EXIT_WHEN_READY_ARG,
         ]
         .iter()
         .map(ToString::to_string)
@@ -9454,8 +10282,11 @@ label = "開始／暫停"
 
     #[test]
     fn host_task_results_map_to_user_messages() {
-        let (msg, changed) = task_done_message(&HostTaskDone::Install(Ok("com.example.x".into())));
-        assert!(msg.contains("com.example.x"));
+        let (msg, changed) = task_done_message(&HostTaskDone::Install(Ok(InstalledWidget {
+            id: "com.example.x".into(),
+            name: "範例時鐘".into(),
+        })));
+        assert_eq!(msg, "已安裝並啟用「範例時鐘」");
         assert!(changed);
         let (msg, changed) = task_done_message(&HostTaskDone::Install(Err("digest".into())));
         assert!(msg.contains("安裝失敗"));
@@ -9474,7 +10305,10 @@ label = "開始／暫停"
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let task = BackgroundTask::spawn("test-install", "正在安裝…", move || {
             let _ = release_rx.recv();
-            Ok::<String, String>("com.example.x".into())
+            Ok::<InstalledWidget, String>(InstalledWidget {
+                id: "com.example.x".into(),
+                name: "X".into(),
+            })
         })
         .expect("spawn");
         let mut slot = Some(HostTask::Install(task));
@@ -9489,9 +10323,71 @@ label = "開始／暫停"
             assert!(Instant::now() < deadline, "task did not finish");
             std::thread::sleep(Duration::from_millis(5));
         };
-        assert!(matches!(done, HostTaskDone::Install(Ok(ref id)) if id == "com.example.x"));
+        assert!(matches!(done, HostTaskDone::Install(Ok(ref w)) if w.id == "com.example.x"));
         assert!(slot.is_none());
         assert!(poll_host_task(&mut slot).is_none());
+    }
+
+    #[test]
+    fn a_second_launch_during_a_real_swap_queues_the_package_and_exits() {
+        let root = std::env::temp_dir().join(format!(
+            "deskkit-yield-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let updates = root.join("updates");
+        std::fs::create_dir_all(&updates).unwrap();
+        let file = root.join("w.dkwidget");
+        std::fs::write(&file, b"x").unwrap();
+        let inbox = root.join("inbox");
+        let lock = format!("Local\\DeskKit.Test.Yield.{}", std::process::id());
+        let _held = apply_update::claim_lock(&lock).unwrap();
+        let swapping =
+            |dir: &Path| apply_update::swap_in_progress(dir, &lock, Duration::from_millis(50));
+        // 鎖被持有但沒有換版日誌（例如啟動時的清理）：照常啟動，套件交給這次啟動處理
+        assert!(yield_to_running_swap(&updates, swapping, Some((&inbox, &file))).is_none());
+        assert!(!package_file::has_install_request(&inbox));
+        // 真的在換版：套件放進收件匣後結束，`updates` 裡不多留任何標記
+        std::fs::write(updates.join(apply_update::JOURNAL_FILE_NAME), "id=x\n").unwrap();
+        assert_eq!(
+            yield_to_running_swap(&updates, swapping, Some((&inbox, &file))),
+            Some(Ok(()))
+        );
+        assert!(package_file::has_install_request(&inbox));
+        assert_eq!(std::fs::read_dir(&updates).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_swap_finishes_after_ready_and_retries_a_held_lock_a_few_times() {
+        let start = Instant::now();
+        let mut finish = SwapFinish::new(start);
+        assert!(!finish.due(start));
+        assert!(finish.due(start + SwapFinish::DELAY));
+        // 主迴圈的等待包含到期時間
+        assert!(finish.wait_ms(start) <= 4000 && finish.wait_ms(start) > 3900);
+        assert_eq!(finish.wait_ms(start + SwapFinish::DELAY), 0);
+        // 到期：在背景開始一次；背景做完（不忙）就結束排程
+        let later = start + SwapFinish::DELAY;
+        let mut polled = SwapFinish::new(start);
+        assert!(polled.poll(later, || std::thread::spawn(|| false)));
+        assert_eq!(polled.wait_ms(later), 250, "polls the worker");
+        while polled.worker.as_ref().is_some_and(|w| !w.is_finished()) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!polled.poll(later, || unreachable!("already started")));
+        // 不忙：做完就結束
+        assert!(!SwapFinish::new(start).retry_after(false, start));
+        // 鎖被持有：再試，最多 5 次
+        let mut tries = 1;
+        while finish.retry_after(true, start) {
+            tries += 1;
+            assert!(!finish.due(start));
+        }
+        assert_eq!(tries, SwapFinish::MAX_ATTEMPTS);
     }
 
     #[test]

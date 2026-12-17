@@ -38,6 +38,10 @@ pub mod widget_config;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod atomic_file;
 
+/// 強化的 zip 讀寫（`.dkwidget` 單檔套件與更新安裝包；僅於原生宿主目標編譯）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod archive;
+
 /// 宿主對外連線的位址檢查（只允許公開位址的 https；僅於原生宿主目標編譯）。
 #[cfg(not(target_arch = "wasm32"))]
 pub mod net_guard;
