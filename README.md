@@ -6,26 +6,24 @@
 
 **把 macOS 級的原生毛玻璃桌面小工具，帶到 Windows 11。**
 
-極致輕量、零 WebView2、絕不干擾桌面圖示。內建 21 款精選小工具，並開放自由擴充。
+極致輕量、零 WebView2、絕不干擾桌面圖示。內建 22 款小工具，開放自由擴充。
 
 [![Release](https://img.shields.io/github/v/release/youngleetw/deskkit?style=flat-square&color=0A84FF&label=Release)](https://github.com/youngleetw/deskkit/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows%2011-22H2%2B%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white)](#快速安裝)
 [![Native](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Direct2D-orange?style=flat-square&logo=rust&logoColor=white)](#為什麼選擇-deskkit)
 [![License](https://img.shields.io/badge/License-Apache%202.0-34C759?style=flat-square)](./LICENSE)
 
-[立即安裝](#快速安裝) · [動態展示](#動態實景展示) · [畫面預覽](#產品操作畫面) · [內建 21 款小工具](#內建-21-款精選小工具) · [未來規劃](./docs/FUTURE_PLAN.md) · [小工具開發](./docs/WIDGET_DEVELOPMENT.md)
+[立即安裝](#快速安裝) · [v0.6.0 新功能](#v060-新功能) · [畫面預覽](#產品畫面) · [內建小工具](#內建-22-款小工具) · [未來規劃](./docs/FUTURE_PLAN.md) · [小工具開發](./docs/WIDGET_DEVELOPMENT.md)
 
 </div>
 
 ---
 
-## 動態實景展示
-
 <div align="center">
 
-![DeskKit 動態實景與色調自訂展示](./docs/images/deskkit-demo.gif)
+![DeskKit 動態展示](./docs/images/deskkit-demo.gif)
 
-<sub>桌面毛玻璃小工具登場 · 小工具庫實機預覽 · 11 色盤與 360° 光譜調色 · 深淺色雙重美學</sub>
+<sub>桌面小工具 · 小工具庫 · 情境與通知 · 軟體更新 · 跟隨系統強調色（皆為 DeskKit 渲染器的實際輸出）</sub>
 
 </div>
 
@@ -36,98 +34,120 @@
 <table>
   <tr>
     <td width="50%">
-      <h3>✨ 原生毛玻璃美感與自由調色</h3>
-      以 <strong>Direct2D / DirectComposition</strong> 打造像素級整齊排版與絲滑圓角質感；支援跟隨系統深淺色、桌布著色，更內建 <strong>11 色精選色盤、360° 色相光譜與玻璃不透明度滑桿</strong>，全域與單一小工具皆可獨立微調。
+      <h3>✨ 原生毛玻璃與自由調色</h3>
+      以 <strong>Direct2D / DirectComposition</strong> 繪製，圓角、排版與動畫一致細緻。跟隨深淺色、桌布著色、Windows 強調色，也能為每張卡片單獨調色。
     </td>
     <td width="50%">
-      <h3>⚡ 真正零 WebView2，極致省資源</h3>
-      放棄笨重的 Electron 與常駐瀏覽器核心，以純 <strong>Rust</strong> 原生繪製。只在資訊真正變動時重繪，鎖定畫面或全螢幕遊戲／看影片時自動暫停，常駐桌面幾乎零存在感。
+      <h3>⚡ 零 WebView2，閒置幾乎不耗電</h3>
+      純 <strong>Rust</strong> 原生繪製，只在資訊變動時重繪；鎖定、全螢幕與全部隱藏時自動暫停。
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <h3>🖥️ 零干擾桌面圖示</h3>
-      每個小工具都是獨立浮動視窗，圓角外透明區滑鼠可直接穿透點擊桌面；拖曳放手即自動吸附網格，並智慧避開所有桌面圖示與其他卡片，怎麼擺都整齊。
+      <h3>🖥️ 不干擾桌面圖示</h3>
+      每張卡片都是獨立視窗，圓角外的透明區直接穿透；放開即對齊網格，並自動避開桌面圖示與其他卡片。
     </td>
     <td width="50%">
-      <h3>🧩 開放外掛與安全沙盒</h3>
-      所有小工具皆以獨立外掛運行於 <strong>WebAssembly 沙盒</strong> 中，安裝前清楚列出所需權限。官方 21 款小工具與社群第三方小工具完全同源，隨時自由安裝、一鍵移除。
+      <h3>🧩 安全沙盒，官方與第三方同源</h3>
+      每個小工具都在 <strong>WebAssembly 沙盒</strong>中執行，安裝前列出所需權限；官方小工具與第三方走同一條管線。
     </td>
   </tr>
 </table>
 
 ---
 
-## 產品操作畫面
+## v0.6.0 新功能
 
-### 桌面實景 — 11 款原生毛玻璃小工具同屏展示
-所有小工具皆自動對齊網格並智慧避開桌面圖示，圓角外透明區域不干擾點擊操作。
+| | |
+| :-- | :-- |
+| **軟體更新** | 在管理中心檢查、下載並安裝新版，不經同意不會重新啟動；校驗不符就不安裝，新版沒有正常開啟時自動還原舊版，版面與設定都保留。 |
+| **`.dkwidget` 單檔套件** | 一個檔案分享小工具：雙擊或拖到管理中心，先看權限再安裝。 |
+| **啟動器** | 把 App、資料夾、網址與郵件釘在桌面，顯示系統圖示，點一下開啟。 |
+| **情境與版面匯出／匯入** | 把桌面存成「工作」「居家」，從系統匣或管理中心一鍵切換；`.deskkitlayout` 可帶到另一台電腦，不含密碼與帳號。 |
+| **堆疊與復原** | 同尺寸小工具疊成堆疊，以滾輪切換；疊放、移出、解散後 60 秒內可從提示、右鍵或系統匣復原。 |
+| **小工具通知** | 番茄鐘結束、倒數日當天以 Windows 通知提醒，點通知直接找到那張卡片；可逐一關閉。 |
+| **跟隨 Windows** | 強調色、「減少動態」與「文字大小」即時套用；小工具顯示在每一個虛擬桌面。 |
+| **更省電** | 閒置時每秒只醒一次，全部隱藏時不再以螢幕更新頻率空轉。 |
 
-![DeskKit 桌面小工具實景展示](./docs/images/desktop-widgets-showcase.png)
+**閒置效率實測**（[`PERF_BASELINE.md`](./docs/PERF_BASELINE.md)；一台第 9 代 Intel 桌機、release 建置、3 個預設小工具、5 次 × 60 秒中位數，與 v0.5.0 在同一工作階段交錯量測）：
 
-### 小工具庫 — 即時預覽，一鍵放上桌面
-提供各尺寸實機渲染預覽與即時搜尋，點一下想要的尺寸就能立即加入桌面或切換大小。
+- 閒置：每分鐘喚醒 **61 次**（v0.5.0 為 121 次），CPU 週期約為 v0.5.0 的 **1/7**，私有記憶體約 **28 MiB**。
+- 全部隱藏：每分鐘喚醒 **1 次**，CPU 週期約為 v0.5.0 的 **1/30**。每秒仍有約 11–13 次內容切換，**尚未達到** < 2 的目標。
+
+> 0.6.0 的新功能都已通過自動化測試與離屏預覽，多數尚待在實體硬體上逐項驗證，進度見 [ROADMAP](./docs/ROADMAP_AND_PROGRESS.md)。
+
+---
+
+## 產品畫面
+
+### 桌面
+卡片對齊網格、避開桌面圖示；左側第二列是新的啟動器。
+
+![DeskKit 桌面小工具](./docs/images/desktop-widgets-showcase.png)
+
+### 小工具庫
+依類別瀏覽，各尺寸即時預覽，點一下放上桌面。
 
 ![管理中心 — 小工具庫](./docs/images/manager-gallery-dark.png)
 
-### 外觀與色調自訂 — 打造專屬於你的桌面氛圍
-拖曳色相、著色強度與玻璃不透明度時，桌面與預覽卡片即時絲滑連動，支援深色與淺色雙重美學。
+### 情境、通知與軟體更新
 
-| 深色模式 · 全域色調自訂 | 淺色模式 · 單一卡片獨立調色 |
+| 情境與通知 · 一鍵切換桌面、逐一選擇提醒 | 軟體更新 · 檢查、下載並安裝 |
 | :---: | :---: |
-| ![全域小工具色調自訂](./docs/images/manager-tone-customizer.png) | ![單一小工具獨立色調自訂](./docs/images/manager-widget-custom-light.png) |
+| ![情境與通知](./docs/images/manager-scenes-dark.png) | ![軟體更新](./docs/images/manager-update-light.png) |
+
+### 外觀
+
+| 跟隨 Windows 強調色 | 單一卡片獨立調色 |
+| :---: | :---: |
+| ![跟隨系統強調色](./docs/images/manager-appearance-accent-light.png) | ![單一卡片色調](./docs/images/manager-widget-tone-dark.png) |
 
 ---
 
 ## 快速安裝
 
-需求：**Windows 11 22H2 以上（64 位元）**。不需要系統管理員權限。
+需求：**Windows 11 22H2 以上（64 位元）**，不需要系統管理員權限。
 
-### 方式一：一行指令安裝（推薦）
-
-開啟 PowerShell 貼上並執行：
+**一行指令（推薦）**：在 PowerShell 執行
 
 ```powershell
 irm https://github.com/youngleetw/deskkit/releases/latest/download/bootstrap.ps1 | iex
 ```
 
-### 方式二：下載免安裝攜帶版（雙擊即可體驗）
+**免安裝**：從 [Releases](https://github.com/youngleetw/deskkit/releases/latest) 下載 `DeskKit-<版本>-windows-x64.zip`，解壓縮後雙擊 `deskkit-app.exe`。要加入開始功能表、開機啟動與 `.dkwidget` 檔案關聯，再執行資料夾內的 `install.ps1`。
 
-1. 前往 [Releases 頁面](https://github.com/youngleetw/deskkit/releases/latest) 下載 `DeskKit-<版本>-windows-x64.zip`。
-2. 解壓縮後，**直接雙擊 `deskkit-app.exe`** 即可立即體驗；若想安裝至開始功能表並支援開機啟動，再執行資料夾內的 `install.ps1` 即可。
-
-> **溫馨提醒**：本專案目前為開源早期版本，執行檔尚未購買商業數位簽章，初次執行時 Windows SmartScreen 可能出現提示；可搭配同頁的 `.sha256` 校驗碼核對檔案完整性。隨時可透過「設定 → 應用程式 → DeskKit」乾淨移除。
+> 執行檔目前**尚未數位簽章**，初次執行時 SmartScreen 可能提示；可用同頁的 `.sha256` 核對檔案。之後的版本可直接在管理中心「套件與診斷 › 軟體更新」安裝。可從「設定 → 應用程式 → DeskKit」移除。
 
 ---
 
-## 內建 21 款精選小工具
+## 內建 22 款小工具
 
-提供 `2×2`、`4×2`、`4×4`、`6×4` 多種比例，點擊即用：
+尺寸 `2×2`、`4×2`、`4×4`、`6×4`（依小工具而定），同一小工具可放多個。
 
-| 類別 | 包含小工具 |
+| 類別 | 小工具 |
 | :--- | :--- |
 | **系統監測** | 系統使用量 · 處理器核心 · 記憶體 · 顯示卡監測 · 磁碟活動 · 磁碟儲存空間 · 處理序排行 · 網路狀態 |
-| **電力裝置** | 電池與設備電量 · 單一設備電量（支援藍牙耳機、鍵鼠等） |
+| **電力裝置** | 電池與設備電量 · 單一設備電量（藍牙耳機、鍵鼠等） |
 | **時間效率** | 時鐘與農曆 · 行事曆 · 倒數日 · 時間進度 · 專注番茄鐘 |
-| **生活與工作** | 待辦便條 · 音量與混音器 · 媒體正在播放 · 天氣預報 · 股市資訊 · AI 使用量 |
+| **生活與工作** | 啟動器 · 待辦便條 · 音量與混音器 · 媒體正在播放 · 天氣預報 · 股市資訊 · AI 使用量 |
 
-### 快捷操作
-- **`Ctrl + Alt + W`**：隨時開啟管理中心（亦可點擊系統匣圖示）
-- **右鍵點擊卡片**：快速切換尺寸、開啟該小工具設定或從桌面移除
-- **拖曳卡片**：自由移動位置，放開自動對齊網格並避開桌面圖示
+**快捷操作**
+
+- `Ctrl + Alt + W`：開啟管理中心（或點系統匣圖示）
+- `Ctrl + Alt + H`：隱藏所有小工具；`Ctrl + Alt + P`：暫時顯示在最上層
+- 右鍵卡片：切換尺寸、設定、疊成堆疊、再放一個、從桌面移除
+- 拖曳卡片：放開自動對齊網格；拖到同尺寸卡片上停一下即疊成堆疊
 
 ---
 
-## 開發與開源社群
+## 開發與社群
 
-歡迎所有人一起打造更完美的 Windows 11 桌面體驗！
-
-- **打造你的專屬小工具**：透過 `wgt` 工具與 Rust SDK，幾分鐘就能寫出並分享自己的桌面小工具 → [小工具開發指南](./docs/WIDGET_DEVELOPMENT.md) ｜ [SDK 參考](./docs/SDK_GUIDE.md)
-- **看看我們接下來要做什麼**：動態全玻璃（Liquid Glass）高透明與純白色調、自訂匯入開源字型、外部瀏覽器登入升級、多實例與 Smart Stack → [未來開發規劃](./docs/FUTURE_PLAN.md)
-- **開發者文件**：[架構說明](./docs/ARCHITECTURE.md) · [版本發佈流程](./docs/RELEASING.md) · [變更紀錄](./CHANGELOG.md) · [專案開發守則](./AGENTS.md)
+- **寫自己的小工具**：`wgt` 工具與 Rust SDK，`wgt pack-dkwidget` 打包成單檔分享 → [小工具開發指南](./docs/WIDGET_DEVELOPMENT.md) ｜ [SDK 參考](./docs/SDK_GUIDE.md)
+- **接下來**：實機驗證衝刺、`deskkit://` 與命令列控制、資料夾同步、第三方連網 → [未來規劃](./docs/FUTURE_PLAN.md) ｜ [進度](./docs/ROADMAP_AND_PROGRESS.md)
+- **開發者文件**：[架構](./docs/ARCHITECTURE.md) · [效能基線](./docs/PERF_BASELINE.md) · [發佈流程](./docs/RELEASING.md) · [變更紀錄](./CHANGELOG.md) · [開發守則](./AGENTS.md)
 
 ---
 
 ## 開源授權
 
-本專案採用 **[Apache License 2.0](./LICENSE)** 開源授權釋出。
+本專案採用 **[Apache License 2.0](./LICENSE)** 授權。
