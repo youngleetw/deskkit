@@ -16,7 +16,7 @@
 | `SC-05` | **系統支援範圍：Windows 11 22H2+（正式放棄 Windows 10）** | P0 | Phase 0 | `[ ]` | Win10 與 ESU 均已 EOS，主力驗證 Win11 24H2+/26300+ |
 | `SC-06` | `explorer.exe` 崩潰/重啟自動恢復桌面宿主綁定與系統匣 | P0 | Phase 1 | `[ ]` | 監聽 `TaskbarCreated` |
 | `SC-07` | 桌面圖標座標感知與自動避讓（新增小工具自動尋找空白處放置） | P1 | Phase 2 | `[ ]` | 採合法 `IFolderView` COM 介面 |
-| `SC-08` | 虛擬桌面支援：小工具顯示於所有虛擬桌面，切換桌面時原位不動（前景切換自我檢查與自癒）；單一桌面釘選暫緩（工具視窗不受 `MoveWindowToDesktop` 管理，見 `FP-wave-11g-virtual-desktops-1`） | P1 | Phase 2 | `[ ]` | `EVENT_SYSTEM_FOREGROUND`（僅 `WINEVENT_OUTOFCONTEXT`）＋ Owner 存活與工具視窗樣式檢查（同處理序，不在 UI 執行緒呼叫 COM）；待實機切換驗證（含無閃爍錄影） |
+| `SC-08` | 虛擬桌面支援：小工具顯示於所有虛擬桌面，切換桌面時原位不動（前景切換自我檢查與自癒）；單一桌面釘選暫緩（工具視窗不受 `MoveWindowToDesktop` 管理，見 `FP-11G-1`） | P1 | Phase 2 | `[ ]` | `EVENT_SYSTEM_FOREGROUND`（僅 `WINEVENT_OUTOFCONTEXT`）＋ Owner 存活與工具視窗樣式檢查（同處理序，不在 UI 執行緒呼叫 COM）；待實機切換驗證（含無閃爍錄影） |
 | `SC-09` | 快速偷看模式（Peek 快捷鍵暫時將小工具浮現於最上層，鬆開退回底層） | P1 | Phase 2 | `[ ]` | |
 | `SC-09a` | **全域「暫時隱藏所有小工具」快捷鍵（直播、錄影、截圖專用）** | P1 | Phase 1 | `[ ]` | 審核新增：高頻剛需 |
 

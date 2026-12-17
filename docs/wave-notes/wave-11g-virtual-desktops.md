@@ -10,7 +10,7 @@
 - 一切正常時不碰任何視窗：不呼叫 `ShowWindow`／`SetWindowPos`，不重畫，不改 Z 順序；
 - 全螢幕暫停的重新評估本來就在主迴圈每一輪進行。前景事件會喚醒主迴圈，所以桌面 A 上的全螢幕 App 不會讓桌面 B 的卡片繼續暫停（之前暫停中最多要等 `IDLE_WAIT_MS` = 1 秒）。
 
-單一桌面釘選暫緩，原因見下方 `FP-wave-11g-virtual-desktops-1`。
+單一桌面釘選暫緩，原因見下方 `FP-11G-1`。
 
 ### Step 0：本機實測（Windows 11 build 26300，24H2+ Raised Desktop，單一虛擬桌面）
 
@@ -39,7 +39,7 @@
 
 | 項目 | 處理 |
 | --- | --- |
-| G1 | `VirtualDesktopProbe` 移出執行期路徑（工具視窗永遠回報「在目前桌面」，偵測不到異常，卻每張卡片約 0.3 ms 跨處理序 COM，Explorer 卡住時會拖住 UI 執行緒）。guard 只看 Owner 是否存在與延伸樣式。probe 保留給測試與日後的 `--diagnose`（`FP-wave-11g-virtual-desktops-4`；目前沒有這個旗標）。 |
+| G1 | `VirtualDesktopProbe` 移出執行期路徑（工具視窗永遠回報「在目前桌面」，偵測不到異常，卻每張卡片約 0.3 ms 跨處理序 COM，Explorer 卡住時會拖住 UI 執行緒）。guard 只看 Owner 是否存在與延伸樣式。probe 保留給測試與日後的 `--diagnose`（`FP-11G-4`；目前沒有這個旗標）。 |
 | G2 | Owner 還在但卡片不是工具視窗 → `GuardAction::ReportOnly`：只記錄一次，不重新掛上、不呼叫 `SetWindowPos`。 |
 | G3 | `LocateBackoff`：找不到桌面宿主後 5 秒起、每次加倍、上限 5 分鐘，退避期間不重找；找到後歸零。Peek 期間的 Explorer 重啟（強制檢查）會先清除退避。 |
 | G4 | 去抖動期間的訊號直接丟棄（`GateDecision::Debounced`），模組說明、`gate` 文件與 guard 註解一致。 |
@@ -77,7 +77,7 @@
 | P2-2 | guard 的待辦狀態轉移抽成純函式 `plan_tick`，表格測試涵蓋：強制檢查在 Peek／拖移期間保留、不受去抖動影響；延後的訊號被去抖動時丟棄；重試等退避到期。 |
 | P3 | 強制檢查與重試一定重新尋找桌面宿主並回傳 Owner（之後建立的小工具與提示都用新的宿主），沒有失效視窗時不寫修復日誌。 |
 | P3 | 找不到宿主時（含 Peek 之外 `ExplorerRestarted` 的失敗）留下 `Retry` 待辦，退避到期時重試；主迴圈的閒置等待以到期時間為上限，不另設計時器；隱藏、鎖定、睡眠時不列入，Peek／拖移期間不空轉。 |
-| P3 | `VirtualDesktopProbe` 與 `CardDesktopState` 改為只在測試中編譯，等 `--diagnose`（`FP-wave-11g-virtual-desktops-4`）再公開。 |
+| P3 | `VirtualDesktopProbe` 與 `CardDesktopState` 改為只在測試中編譯，等 `--diagnose`（`FP-11G-4`）再公開。 |
 | P3 | `SCOPE_CHECKLIST` 的 `SC-08` 列建議改寫，見下方「SCOPE_CHECKLIST update」。 |
 
 ## Implemented
@@ -154,19 +154,19 @@
 
 | ID | 項目 | 說明 | 規模 |
 | --- | --- | --- | --- |
-| `FP-wave-11g-virtual-desktops-1` | 單一虛擬桌面釘選（暫緩） | 只用公開 API 做不到。<br>• `MoveWindowToDesktop` 只作用於 App 視窗。<br>• 卡片若要成為 App 視窗，就得拿掉 `WS_EX_TOOLWINDOW` 與桌面宿主 Owner，代價是失去 `Win+D` 免疫，並且出現在工作列與 Alt+Tab。<br>• 另一條路是讀未公開的登錄機碼 `HKCU\…\VirtualDesktops\CurrentVirtualDesktop`，自己判斷目前在哪個桌面並隱藏或顯示卡片。這個值由 Explorer 延後寫入、格式未公開，也可能隨版本改變，切換時會晚一拍才出現或消失，違反「零閃爍」，所以不採用。<br>• `IVirtualDesktopManagerInternal` 等未公開 COM 介面會隨 build 改 IID，也不採用。<br>• 等 Windows 提供公開 API，例如工具視窗的桌面指派，再重新評估。 | L |
-| `FP-wave-11g-virtual-desktops-2` | guard 也涵蓋 Smart Stack 停放中的成員與管理中心開啟期間 | 停放成員沒有視窗，現在不需要。管理中心開啟時訊號會保留到關閉後才檢查，若要即時，需在 `DesktopTick` 加呼叫點。 | S |
-| `FP-wave-11g-virtual-desktops-3` | 比對 Owner 與目前的 `def_view_host`（限頻） | 現在只看 Owner 是否還存在。Explorer 重建桌面宿主但舊視窗未銷毀時（例如 `WorkerW` 重新產生），Owner 仍「存在」卻已不是桌面宿主。限頻（例如每 30 秒最多一次，只在前景訊號後）呼叫 `locate_desktop_shell()` 比對，不同才重新掛上；要先量測 `locate_desktop_shell()` 在 UI 執行緒的成本。 | S |
-| `FP-wave-11g-virtual-desktops-4` | `--diagnose` 輸出虛擬桌面一行 | 目前沒有 `--diagnose` 旗標。加上後輸出一行：每張卡片的 ex_style、Owner 是否存在、`VirtualDesktopProbe::card_state`（保留在程式庫中正是為了這裡與測試），方便使用者回報問題時附上。 | S |
-| `FP-wave-11g-virtual-desktops-5` | 節流日誌附上修復次數 | 日誌每 60 秒最多一筆，期間被吞掉的修復不會留下痕跡。在 guard 記錄累計修復／失敗次數，寫日誌時一併輸出（`repairs_since_last_log`），診斷包也能看出異常頻率。 | S |
-| `FP-wave-11g-virtual-desktops-6` | 實機確認切到「空白」虛擬桌面是否觸發 `EVENT_SYSTEM_FOREGROUND` | 切到沒有任何視窗的桌面時，前景可能直接落到桌面（`Progman`）或維持不變，不一定會產生前景事件。若實測不會觸發，評估加聽 `EVENT_OBJECT_CLOAKED`／`UNCLOAKED`（同樣 `WINEVENT_OUTOFCONTEXT`，回呼內先過濾）或在全螢幕暫停期間降低等待上限。 | S |
+| `FP-11G-1` | 單一虛擬桌面釘選（暫緩） | 只用公開 API 做不到。<br>• `MoveWindowToDesktop` 只作用於 App 視窗。<br>• 卡片若要成為 App 視窗，就得拿掉 `WS_EX_TOOLWINDOW` 與桌面宿主 Owner，代價是失去 `Win+D` 免疫，並且出現在工作列與 Alt+Tab。<br>• 另一條路是讀未公開的登錄機碼 `HKCU\…\VirtualDesktops\CurrentVirtualDesktop`，自己判斷目前在哪個桌面並隱藏或顯示卡片。這個值由 Explorer 延後寫入、格式未公開，也可能隨版本改變，切換時會晚一拍才出現或消失，違反「零閃爍」，所以不採用。<br>• `IVirtualDesktopManagerInternal` 等未公開 COM 介面會隨 build 改 IID，也不採用。<br>• 等 Windows 提供公開 API，例如工具視窗的桌面指派，再重新評估。 | L |
+| `FP-11G-2` | guard 也涵蓋 Smart Stack 停放中的成員與管理中心開啟期間 | 停放成員沒有視窗，現在不需要。管理中心開啟時訊號會保留到關閉後才檢查，若要即時，需在 `DesktopTick` 加呼叫點。 | S |
+| `FP-11G-3` | 比對 Owner 與目前的 `def_view_host`（限頻） | 現在只看 Owner 是否還存在。Explorer 重建桌面宿主但舊視窗未銷毀時（例如 `WorkerW` 重新產生），Owner 仍「存在」卻已不是桌面宿主。限頻（例如每 30 秒最多一次，只在前景訊號後）呼叫 `locate_desktop_shell()` 比對，不同才重新掛上；要先量測 `locate_desktop_shell()` 在 UI 執行緒的成本。 | S |
+| `FP-11G-4` | `--diagnose` 輸出虛擬桌面一行 | 目前沒有 `--diagnose` 旗標。加上後輸出一行：每張卡片的 ex_style、Owner 是否存在、`VirtualDesktopProbe::card_state`（保留在程式庫中正是為了這裡與測試），方便使用者回報問題時附上。 | S |
+| `FP-11G-5` | 節流日誌附上修復次數 | 日誌每 60 秒最多一筆，期間被吞掉的修復不會留下痕跡。在 guard 記錄累計修復／失敗次數，寫日誌時一併輸出（`repairs_since_last_log`），診斷包也能看出異常頻率。 | S |
+| `FP-11G-6` | 實機確認切到「空白」虛擬桌面是否觸發 `EVENT_SYSTEM_FOREGROUND` | 切到沒有任何視窗的桌面時，前景可能直接落到桌面（`Progman`）或維持不變，不一定會產生前景事件。若實測不會觸發，評估加聽 `EVENT_OBJECT_CLOAKED`／`UNCLOAKED`（同樣 `WINEVENT_OUTOFCONTEXT`，回呼內先過濾）或在全螢幕暫停期間降低等待上限。 | S |
 
 ## SCOPE_CHECKLIST update
 
 `docs/SCOPE_CHECKLIST.md` 的 `SC-08` 列（本軌不直接修改，合併時套用；仍不勾選）：
 
 ```markdown
-| `SC-08` | 虛擬桌面支援：小工具顯示於所有虛擬桌面，切換桌面時原位不動（前景切換自我檢查與自癒）；單一桌面釘選暫緩（工具視窗不受 `MoveWindowToDesktop` 管理，見 `FP-wave-11g-virtual-desktops-1`） | P1 | Phase 2 | `[ ]` | `EVENT_SYSTEM_FOREGROUND`（僅 `WINEVENT_OUTOFCONTEXT`）＋ Owner 存活與工具視窗樣式檢查（同處理序，不在 UI 執行緒呼叫 COM）；待實機切換驗證（含無閃爍錄影） |
+| `SC-08` | 虛擬桌面支援：小工具顯示於所有虛擬桌面，切換桌面時原位不動（前景切換自我檢查與自癒）；單一桌面釘選暫緩（工具視窗不受 `MoveWindowToDesktop` 管理，見 `FP-11G-1`） | P1 | Phase 2 | `[ ]` | `EVENT_SYSTEM_FOREGROUND`（僅 `WINEVENT_OUTOFCONTEXT`）＋ Owner 存活與工具視窗樣式檢查（同處理序，不在 UI 執行緒呼叫 COM）；待實機切換驗證（含無閃爍錄影） |
 ```
 
 ## ROADMAP hardware checks (unticked)
@@ -178,17 +178,17 @@
 - [ ] 在桌面 2 重新啟動 `explorer.exe`，所有桌面都會重新出現卡片（日誌出現「已將小工具重新掛上桌面宿主」或由 `TaskbarCreated` 處理）
 - [ ] Peek 期間切換桌面，Peek 狀態保持
 - [ ] Peek 期間重新啟動 `explorer.exe`：Peek 中卡片維持置頂，Peek 結束後卡片重新掛上新的桌面宿主
-- [ ] 切到沒有任何視窗的虛擬桌面時，是否觸發前景事件（`FP-wave-11g-virtual-desktops-6`；以 `--debug` 日誌或事件計數確認）
+- [ ] 切到沒有任何視窗的虛擬桌面時，是否觸發前景事件（`FP-11G-6`；以 `--debug` 日誌或事件計數確認）
 - [ ] 待機 CPU 不變（安裝 hook 前後各量 60 秒）
 - [ ] 桌面圖示不受影響
 - [ ] 工作檢視（`Win+Tab`）與 Alt+Tab 中看不到卡片、提示與落點預覽
 
 ## Known weaknesses
 
-- 執行期只看 Owner 是否存在與延伸樣式，所以這個 guard 實際能修的是「Owner 已失效」（`explorer.exe` 重啟而漏接 `TaskbarCreated`）。Owner 還存在但已不是桌面宿主的情況偵測不到（`FP-wave-11g-virtual-desktops-3`）。卡片樣式被改成 App 視窗只記錄一次、不修；樣式由回歸測試鎖住。
+- 執行期只看 Owner 是否存在與延伸樣式，所以這個 guard 實際能修的是「Owner 已失效」（`explorer.exe` 重啟而漏接 `TaskbarCreated`）。Owner 還存在但已不是桌面宿主的情況偵測不到（`FP-11G-3`）。卡片樣式被改成 App 視窗只記錄一次、不修；樣式由回歸測試鎖住。
 - 前景事件在每次切換 App 時都會喚醒主迴圈一次（`WINEVENT_OUTOFCONTEXT` 事件經訊息佇列送達，回呼內過濾也省不掉這次喚醒）。喚醒後只做一次原子讀取＋（去抖動後）每張卡片兩次同處理序查詢；全螢幕查詢在前景切換後才做。成本見上方 G5 量測。
 - 前景事件的回呼經訊息迴圈送達。管理中心開啟期間（它有自己的迴圈），訊號會保留到管理中心關閉後才檢查。
-- 虛擬桌面切換一定會觸發 `EVENT_SYSTEM_FOREGROUND` 這一點，只在單桌面上用其他前景切換驗證過；切到空白桌面是否觸發仍待實機確認（`FP-wave-11g-virtual-desktops-6`）。
+- 虛擬桌面切換一定會觸發 `EVENT_SYSTEM_FOREGROUND` 這一點，只在單桌面上用其他前景切換驗證過；切到空白桌面是否觸發仍待實機確認（`FP-11G-6`）。
 - 沒有前景切換時，全螢幕狀態只在距上次滿 0.5 秒後的下一次喚醒查詢。閒置時主迴圈約每秒醒來一次，所以 App 原地進入或離開全螢幕（例如 F11、按 Esc 離開全螢幕影片）時，卡片最多晚約一秒暫停或恢復，與之前相同。Round 1 版本的間隔與閒置等待同為 1 秒，差幾毫秒未到期的喚醒會再等一整輪，最多晚約 2 秒，已修正並加測試。
 - G5 量測用的是除錯建置，且同一台機器上有其他 cargo 建置在跑，CPU 數字只能看相對差異。
 - `main.rs` 淨增約 20 行，略高於 brief 建議的少於 15 行，多出的是 `desktop_owner` 與提示 Owner 的既有缺陷修正、Peek 期間的 Explorer 重啟延後，以及全螢幕查詢的節流。

@@ -402,7 +402,7 @@
 - **11C 小工具庫效能**（`FP-15` 部分、B10）：縮圖沙盒與桌面共用引擎（最多 3 個）、磁碟快取（32 MiB LRU）、只產生可見與預取範圍（每格 4 ms 預算）、GPU 裝置遺失後重建、關閉時釋放並 `HeapCompact`；`--bench-thumbnails`／`--bench-scenario`。
 - **11A 啟動器**（`BW-10`、C10）：新的官方套件 `com.deskkit.launcher`（共 22 個套件），`2×2`／`4×2`／`4×4` 分別 4／8／16 個項目，「+」、「其他 N 個」、無效項目與空白狀態；宿主動作權限 `launcher.open`（只開放給內建啟動器，小工具只送出第 N 個項目）；啟動前在背景驗證（副檔名允許清單、保留名稱、最終路徑、網路位置、捷徑目標、`AssocIsDangerous`），以 `ShellExecuteExW` 開啟；系統圖示只取自已驗證的目標；按鈕新增「圖示磚」外觀（`tile:` 編碼，WIT 不變）。
 - **11E 情境與版面匯出／匯入**（`R-27`、C6）：可攜的 `.deskkitlayout`（不含密鑰）、強化的匯入（1 MiB 上限、數量與版本檢查）與純函式螢幕重新對應；`scenes.json`（最多 12 個）；切換情境時卡片滑移或淡入淡出、作用中情境自動保存；系統匣「情境」子選單；管理中心「情境」群組、匯入工作表與刪除／匯入的復原。
-- **11F 小工具通知**（`FP-34` 通知 API 部分、`FP-75`、C9）：WIT 升到 `deskkit:widget@0.2.1`（新增 `notifications` 介面；以 0.2.0 建置的 `.cwasm` 照常載入）；權限 `notifications = true` 與選填的 `notifications_usage`；排程由宿主保存在 `notifications.json` 並到期送出（每個實例最多 8 則、逾時不送、遲到只補最新一則）；Windows 通知中心為主（AUMID `DeskKit.Desktop`，只登記在 `HKCU`），失敗時改用系統匣通知；管理中心「外觀與螢幕 → 通知」群組；番茄鐘與倒數日使用通知。頻率上限暫定為每個小工具連發 3 則、之後每 5 分鐘補 1 則、每日最多 96 則（原規劃為每 10 分鐘補 1 則、每日 20 則）；**這項調整待使用者核准**，不核准時改回原規劃的數值（見 `docs/wave-notes/wave-11f-notifications.md` 的「與 brief 不同之處」第 10 點）。
+- **11F 小工具通知**（`FP-34` 通知 API 部分、`FP-75`、C9）：WIT 升到 `deskkit:widget@0.2.1`（新增 `notifications` 介面；以 0.2.0 建置的 `.cwasm` 照常載入）；權限 `notifications = true` 與選填的 `notifications_usage`；排程由宿主保存在 `notifications.json` 並到期送出（每個實例最多 8 則、逾時不送、遲到只補最新一則）；Windows 通知中心為主（AUMID `DeskKit.Desktop`，只登記在 `HKCU`），失敗時改用系統匣通知；管理中心「外觀與螢幕 → 通知」群組；番茄鐘與倒數日使用通知。頻率上限為每個小工具連發 3 則、之後每 5 分鐘補 1 則、每日最多 96 則（2026-12-17 已核准，取代 brief 的每 10 分鐘、每日 20 則）。**核准紀錄（2026-12-17）**：頻率上限：每 5 分鐘回補、每日 96 則（已核准，取代 brief 的每 10 分鐘、每日 20 則）；理由見 `docs/wave-notes/wave-11f-notifications.md` 的「與 brief 不同之處」第 10 點。
 - **整合時的調整**：
   - 11B 的提示強調色原本只針對 Wave 9 的單一深色材質；整合後改為 `toast::with_system_accent`／`themed_material`，對 11D 的深色與淺色材質分別以最壞桌布（深色材質＋純白、淺色材質＋純黑）守門，懸停與按住的文字也各自守門並保留往遠離膠囊方向的回饋（有測試：四種強調色 × 兩種材質 × 六種桌布 × 平常／懸停／按住都 ≥ 4.5:1）。深色材質用 `AccentLight1`、淺色材質用強調色本身。預覽另輸出 `toast_accent_{orange,yellow}{,_hover,_pressed,_light,_light_hover,_light_pressed}`。
   - Wave 10「軟體更新」卡片的連結、進度條與側邊欄藍點原本直接用強調色填色；跟隨系統強調色時（例如黃色）連結在淺色卡片上讀不到，改用 11B 的連結色（≥ 4.5:1）與元件色（≥ 3:1）。卡片高度的彈簧在減少動態時與復原列的收合相同，改為約 80 ms 的短彈簧。
@@ -414,6 +414,13 @@
   - 11A 的啟動器清單比 11F 新，沒有跟著改 `wit_version`；整合後改為 `0.2.1`，與其他 21 個以 0.2.1 SDK 建置的官方清單一致（啟動器不使用通知）。
   - 11F 的番茄鐘「結束」預覽補上 11A 新增的 `RenderPacket::tile_images`（`None`）。
   - 11E 與 11F 各自把管理中心預覽的繪製步驟抽成函式（夾住捲動量、焦點環重畫），內容相同；保留 11E 的 `paint_preview_frame`。
+  - 整合審查（Fable）後的修正：
+    - 11A × 11E：版面檔的匯出與匯入一律去掉啟動器的 `item_*`（「名稱 | 目標」），避免分享的版面以可信的名稱夾帶釣魚網址；匯入工作表顯示「啟動器項目不會匯入（N 個）」；情境只留在這台電腦，不受影響。
+    - 11F：通知排程的 2 秒合併寫檔在結束、登出詢問與管理中心期間的結束三處，與版面和情境一起立即寫入（`Notifier::flush`），不再只靠 `Drop`（`WM_ENDSESSION` 後可能被直接終止）。
+    - 管理中心開啟期間切換主題或「強調色」時，顯示中的堆疊復原提示立即換材質與強調色。
+    - `a11y::hit_key` 恢復為窮舉的 `match`（新增命中區時編譯器要求補上 UIA 識別碼）；`ManagerScenesView` 的預設值改為可新增情境。
+    - 新增預覽：黃色系統強調色下的「軟體更新」下載中卡片與「情境」列內改名。
+    - Wave 11 新缺口的編號統一為 `FP-11X-n`（原 `FP-wave-11e-layouts-scenes-n`、`FP-wave-11f-notifications-n`、`FP-wave-11g-virtual-desktops-n` 改為 `FP-11E-n`、`FP-11F-n`、`FP-11G-n`）。
   - `animator::reduce_motion` 合併為一個公開函式，讀 11B 的共用快取（Wave 10 的轉圈與進度動畫也跟著即時更新）。
 
 **新缺口（11B）**：
@@ -448,12 +455,12 @@
 
 | ID | 項目 | 說明 | 規模 |
 | --- | --- | --- | --- |
-| `FP-wave-11g-virtual-desktops-1` | 單一虛擬桌面釘選（暫緩） | 只用公開 API 做不到。<br>• `MoveWindowToDesktop` 只作用於 App 視窗。<br>• 卡片若要成為 App 視窗，就得拿掉 `WS_EX_TOOLWINDOW` 與桌面宿主 Owner，代價是失去 `Win+D` 免疫，並且出現在工作列與 Alt+Tab。<br>• 另一條路是讀未公開的登錄機碼 `HKCU\…\VirtualDesktops\CurrentVirtualDesktop`，自己判斷目前在哪個桌面並隱藏或顯示卡片。這個值由 Explorer 延後寫入、格式未公開，也可能隨版本改變，切換時會晚一拍才出現或消失，違反「零閃爍」，所以不採用。<br>• `IVirtualDesktopManagerInternal` 等未公開 COM 介面會隨 build 改 IID，也不採用。<br>• 等 Windows 提供公開 API，例如工具視窗的桌面指派，再重新評估。 | L |
-| `FP-wave-11g-virtual-desktops-2` | guard 也涵蓋 Smart Stack 停放中的成員與管理中心開啟期間 | 停放成員沒有視窗，現在不需要。管理中心開啟時訊號會保留到關閉後才檢查，若要即時，需在 `DesktopTick` 加呼叫點。 | S |
-| `FP-wave-11g-virtual-desktops-3` | 比對 Owner 與目前的 `def_view_host`（限頻） | 現在只看 Owner 是否還存在。Explorer 重建桌面宿主但舊視窗未銷毀時（例如 `WorkerW` 重新產生），Owner 仍「存在」卻已不是桌面宿主。限頻（例如每 30 秒最多一次，只在前景訊號後）呼叫 `locate_desktop_shell()` 比對，不同才重新掛上；要先量測 `locate_desktop_shell()` 在 UI 執行緒的成本。 | S |
-| `FP-wave-11g-virtual-desktops-4` | `--diagnose` 輸出虛擬桌面一行 | 目前沒有 `--diagnose` 旗標。加上後輸出一行：每張卡片的 ex_style、Owner 是否存在、`VirtualDesktopProbe::card_state`（保留在程式庫中正是為了這裡與測試），方便使用者回報問題時附上。 | S |
-| `FP-wave-11g-virtual-desktops-5` | 節流日誌附上修復次數 | 日誌每 60 秒最多一筆，期間被吞掉的修復不會留下痕跡。在 guard 記錄累計修復／失敗次數，寫日誌時一併輸出（`repairs_since_last_log`），診斷包也能看出異常頻率。 | S |
-| `FP-wave-11g-virtual-desktops-6` | 實機確認切到「空白」虛擬桌面是否觸發 `EVENT_SYSTEM_FOREGROUND` | 切到沒有任何視窗的桌面時，前景可能直接落到桌面（`Progman`）或維持不變，不一定會產生前景事件。若實測不會觸發，評估加聽 `EVENT_OBJECT_CLOAKED`／`UNCLOAKED`（同樣 `WINEVENT_OUTOFCONTEXT`，回呼內先過濾）或在全螢幕暫停期間降低等待上限。 | S |
+| `FP-11G-1` | 單一虛擬桌面釘選（暫緩） | 只用公開 API 做不到。<br>• `MoveWindowToDesktop` 只作用於 App 視窗。<br>• 卡片若要成為 App 視窗，就得拿掉 `WS_EX_TOOLWINDOW` 與桌面宿主 Owner，代價是失去 `Win+D` 免疫，並且出現在工作列與 Alt+Tab。<br>• 另一條路是讀未公開的登錄機碼 `HKCU\…\VirtualDesktops\CurrentVirtualDesktop`，自己判斷目前在哪個桌面並隱藏或顯示卡片。這個值由 Explorer 延後寫入、格式未公開，也可能隨版本改變，切換時會晚一拍才出現或消失，違反「零閃爍」，所以不採用。<br>• `IVirtualDesktopManagerInternal` 等未公開 COM 介面會隨 build 改 IID，也不採用。<br>• 等 Windows 提供公開 API，例如工具視窗的桌面指派，再重新評估。 | L |
+| `FP-11G-2` | guard 也涵蓋 Smart Stack 停放中的成員與管理中心開啟期間 | 停放成員沒有視窗，現在不需要。管理中心開啟時訊號會保留到關閉後才檢查，若要即時，需在 `DesktopTick` 加呼叫點。 | S |
+| `FP-11G-3` | 比對 Owner 與目前的 `def_view_host`（限頻） | 現在只看 Owner 是否還存在。Explorer 重建桌面宿主但舊視窗未銷毀時（例如 `WorkerW` 重新產生），Owner 仍「存在」卻已不是桌面宿主。限頻（例如每 30 秒最多一次，只在前景訊號後）呼叫 `locate_desktop_shell()` 比對，不同才重新掛上；要先量測 `locate_desktop_shell()` 在 UI 執行緒的成本。 | S |
+| `FP-11G-4` | `--diagnose` 輸出虛擬桌面一行 | 目前沒有 `--diagnose` 旗標。加上後輸出一行：每張卡片的 ex_style、Owner 是否存在、`VirtualDesktopProbe::card_state`（保留在程式庫中正是為了這裡與測試），方便使用者回報問題時附上。 | S |
+| `FP-11G-5` | 節流日誌附上修復次數 | 日誌每 60 秒最多一筆，期間被吞掉的修復不會留下痕跡。在 guard 記錄累計修復／失敗次數，寫日誌時一併輸出（`repairs_since_last_log`），診斷包也能看出異常頻率。 | S |
+| `FP-11G-6` | 實機確認切到「空白」虛擬桌面是否觸發 `EVENT_SYSTEM_FOREGROUND` | 切到沒有任何視窗的桌面時，前景可能直接落到桌面（`Progman`）或維持不變，不一定會產生前景事件。若實測不會觸發，評估加聽 `EVENT_OBJECT_CLOAKED`／`UNCLOAKED`（同樣 `WINEVENT_OUTOFCONTEXT`，回呼內先過濾）或在全螢幕暫停期間降低等待上限。 | S |
 
 **新缺口（11A）**：原本規劃的 `FP-11A-4`（超出容量的項目）已在審查第 1 輪完成，不另立。
 
@@ -469,19 +476,19 @@
 
 **新缺口（11E）**：
 
-- `FP-wave-11e-layouts-scenes-1`：匯出時可選擇是否包含便條與小工具資料（需逐項同意，並與密鑰過濾分開處理）。
-- `FP-wave-11e-layouts-scenes-2`：`.deskkitlayout` 的檔案關聯（雙擊開啟匯入工作表）。
-- `FP-wave-11e-layouts-scenes-3`：情境的全域快速鍵與依時間或網路自動切換。
-- `FP-wave-11e-layouts-scenes-4`（只改設定時的自動擷取）：只改設定、沒有存版面時也觸發自動擷取（目前要等下一次版面存檔、切換、結束或登出）。
+- `FP-11E-1`：匯出時可選擇是否包含便條與小工具資料（需逐項同意，並與密鑰過濾分開處理）。
+- `FP-11E-2`：`.deskkitlayout` 的檔案關聯（雙擊開啟匯入工作表）。
+- `FP-11E-3`：情境的全域快速鍵與依時間或網路自動切換。
+- `FP-11E-4`（只改設定時的自動擷取）：只改設定、沒有存版面時也觸發自動擷取（目前要等下一次版面存檔、切換、結束或登出）。
 
-**新缺口（11F）**：頻率上限的調整仍待使用者核准（見上方 11F 說明）。
+**新缺口（11F）**：
 
-- `FP-wave-11f-notifications-1`：通知的「稍後提醒／停止」按鈕。需要 COM 啟動器或封裝，程式結束後才點得到。
-- `FP-wave-11f-notifications-2`（**11F 後續中最優先**）：管理中心開著時，點通知仍要等到管理中心關閉才處理。可改為直接在管理中心切到那個小工具。需要新增一個宿主事件，讓開著的管理中心切分頁並帶到前面。
-- `FP-wave-11f-notifications-3`：「Windows 已關閉通知」改為管理中心開啟期間即時更新（目前在開啟時非同步讀取）。
-- `FP-wave-11f-notifications-4`：UI 節點的圖示替代文字與 `VectorCanvas`，從 `FP-34` 拆出。
-- `FP-wave-11f-notifications-5`：第三方小工具的通知額度與用量在「套件與診斷」中顯示（目前只寫日誌）。
-- `FP-wave-11f-notifications-6`：發行 0.6.0 時，把番茄鐘與倒數日的 `min_host_version` 改為 `"0.6.0"`（清單內已有註解）。
+- `FP-11F-1`：通知的「稍後提醒／停止」按鈕。需要 COM 啟動器或封裝，程式結束後才點得到。
+- `FP-11F-2`（**11F 後續中最優先**）：管理中心開著時，點通知仍要等到管理中心關閉才處理。可改為直接在管理中心切到那個小工具。需要新增一個宿主事件，讓開著的管理中心切分頁並帶到前面。
+- `FP-11F-3`：「Windows 已關閉通知」改為管理中心開啟期間即時更新（目前在開啟時非同步讀取）。
+- `FP-11F-4`：UI 節點的圖示替代文字與 `VectorCanvas`，從 `FP-34` 拆出。
+- `FP-11F-5`：第三方小工具的通知額度與用量在「套件與診斷」中顯示（目前只寫日誌）。
+- `FP-11F-6`：發行 0.6.0 時，把番茄鐘與倒數日的 `min_host_version` 改為 `"0.6.0"`（清單內已有註解）。
 
 **新缺口（11C）**：**下一波最優先：`FP-11C-1`**（冷快取的沙盒渲染離開 UI 執行緒）。正式版冷快取單次最長仍是 70–145 ms、開啟增量 +27 MiB，是 `FP-15` 驗收中唯一明確不符合的部分；第一次開啟、套件升級後與日期相關套件換日後都會碰到。
 
@@ -695,7 +702,7 @@
 **狀態（2026-12-17，Wave 8）**：已實作（見上方 Wave 8 審查紀錄），待實機驗證；管理中心的堆疊管理、復原提示與智慧輪替拆成 `FP-69`～`FP-75`。
 **狀態（2026-12-17，Wave 9）**：`FP-69` 復原提示、`FP-78` 操作佇列與快照、`FP-70` 管理中心堆疊群組（部分）、`FP-83` 頁碼左右（部分）已實作，待實機驗證；缺口見 `FP-91`～`FP-122`（`FP-90`、`FP-101`、`FP-104` 已於審查修正完成；提示避開桌面圖示已於第 3 輪完成；提示的 Z 順序政策已於第 4 輪改為不使用 `HWND_TOP`）。
 
-**其他 `R-27` 功能缺口（各 M）**：虛擬桌面（Wave 11G：所有桌面顯示＋切換自我檢查，已實作，待實機驗證；單一桌面釘選暫緩，見 `FP-wave-11g-virtual-desktops-1`）、App 啟動器（`BW-10`，Wave 11A 已實作，待實機驗證）、版面匯出／匯入與情境模式（Wave 11E 已實作，待實機驗證）、設定搜尋的實機驗證。
+**其他 `R-27` 功能缺口（各 M）**：虛擬桌面（Wave 11G：所有桌面顯示＋切換自我檢查，已實作，待實機驗證；單一桌面釘選暫緩，見 `FP-11G-1`）、App 啟動器（`BW-10`，Wave 11A 已實作，待實機驗證）、版面匯出／匯入與情境模式（Wave 11E 已實作，待實機驗證）、設定搜尋的實機驗證。
 
 ### 4.4 `0.6.0`：開放生態
 
@@ -711,7 +718,7 @@
 
 **`FP-33` 單檔套件與雙擊安裝（`R-20` 的一部分，M）**（**Wave 10 已實作，待實機驗證**）：安裝原本只能「選擇資料夾…」。→ `.dkwidget` 單檔（zip 內含 `manifest.toml` 與 `widget.wasm`，解壓有大小上限與路徑檢查）、檔案關聯、拖放到管理中心、`deskkit-app --install <檔案>` 經單一實例通道交給同意面板。
 
-**`FP-34` 通知 API 與 UI 原語（`R-32`，M–L）**（**Wave 11F 已實作通知 API 的部分，待實機驗證**；UI 節點的圖示替代文字與 `VectorCanvas` 拆到 `FP-wave-11f-notifications-4`，未完成）：WIT 沒有通知能力，番茄鐘到時只是停下來。→ 新增 `notify` 宿主 API（權限、頻率上限、使用者開關；Toast 需要 AUMID，未封裝時的行為要先確認）；UI 節點增加圖示的替代文字、`VectorCanvas`。
+**`FP-34` 通知 API 與 UI 原語（`R-32`，M–L）**（**Wave 11F 已實作通知 API 的部分，待實機驗證**；UI 節點的圖示替代文字與 `VectorCanvas` 拆到 `FP-11F-4`，未完成）：WIT 沒有通知能力，番茄鐘到時只是停下來。→ 新增 `notify` 宿主 API（權限、頻率上限、使用者開關；Toast 需要 AUMID，未封裝時的行為要先確認）；UI 節點增加圖示的替代文字、`VectorCanvas`。
 
 **`FP-35` SDK 與工具鏈（`R-19`、`R-20`、`R-21`，L）**：型別化設定與 derive；`wgt dev`（監看檔案、多尺寸深淺色預覽）、`wgt test`（離屏 PNG 快照測試）、`--audit-layout` 搬到 `wgt`；`deskkit-sdk` 發佈到 crates.io（要先拿掉 `publish = false` 並補版本號）、鎖定工具鏈版本；小工具清單改為掃描 `widgets/*`（`R-18`）。
 
