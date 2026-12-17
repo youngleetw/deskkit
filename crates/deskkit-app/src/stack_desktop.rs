@@ -1183,9 +1183,12 @@ pub(super) fn run_stack_upkeep(
             save_due.get_or_insert_with(|| Instant::now() + STACK_SAVE_DELAY);
         }
     }
-    if save_due.is_some_and(|due| Instant::now() >= due) {
-        *save_due = None;
-        save_status::check_layout(save_layout_atomic(env_.layout_path, state.persisted));
+    // 延後寫入交給寫入佇列（`FP-14`）：連續換成員只在最後一次變更後 0.5 秒（最多 2 秒）寫一次
+    if save_due.take().is_some() {
+        save_status::check_layout(persist::save_layout_debounced(
+            env_.layout_path,
+            state.persisted,
+        ));
     }
     // 移出、解散、移除、復原與管理中心的變更：等轉場、滑移與拖移都結束才做，期間收到的依序排隊
     while let Some(op) = ops.next_ready(stack_motion_settled(state.widgets)) {
@@ -1622,7 +1625,10 @@ fn show_stack_notice(
         state.persisted.stack_tip_shown = true;
         // 這個疊放被復原時說明再出現一次（`V11`）
         ops.set_tip_op(payload);
-        save_status::check_layout(save_layout_atomic(env_.layout_path, state.persisted));
+        save_status::check_layout(persist::save_layout_debounced(
+            env_.layout_path,
+            state.persisted,
+        ));
     }
 }
 
@@ -1905,7 +1911,10 @@ fn run_undo(
     // 第一次疊成堆疊（附說明的那一次）被復原：之後再疊時說明再出現一次（`V11`）
     if ops.take_tip_op() == Some(op_id) && state.persisted.stack_tip_shown {
         state.persisted.stack_tip_shown = false;
-        save_status::check_layout(save_layout_atomic(env_.layout_path, state.persisted));
+        save_status::check_layout(persist::save_layout_debounced(
+            env_.layout_path,
+            state.persisted,
+        ));
     }
     if !complete {
         if let Some(position) = manager_position {
@@ -2451,7 +2460,10 @@ pub(super) fn dissolve_stack(
         .persisted
         .smart_stacks
         .retain(|s| s.stack_id != stack_id);
-    save_status::check_layout(save_layout_atomic(env_.layout_path, state.persisted));
+    save_status::check_layout(persist::save_layout_debounced(
+        env_.layout_path,
+        state.persisted,
+    ));
     UnstackOutcome::Done
 }
 

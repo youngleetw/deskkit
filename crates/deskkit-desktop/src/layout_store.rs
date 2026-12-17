@@ -347,7 +347,7 @@ pub fn save_layout_atomic(path: &Path, layout: &PersistedLayout) -> io::Result<(
     result
 }
 
-/// 每次呼叫 [`save_layout_atomic`] 都會遞增（情境據此得知版面可能變了，不必每個畫格比對整份版面）。
+/// 每次呼叫 [`save_layout_atomic`]、[`write_layout_bytes`] 真的寫入時都會遞增（情境據此得知版面可能變了，不必每個畫格比對整份版面）。
 static SAVE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 版面儲存的次數（見 [`save_layout_atomic`]；只用來判斷「有沒有變」，數值本身沒有意義）。
@@ -365,39 +365,82 @@ pub fn save_layout_atomic_at(
     layout: &PersistedLayout,
     now: SystemTime,
 ) -> io::Result<()> {
+    let serialized = serialize_layout(layout)?;
+    write_layout_bytes(path, serialized.as_bytes(), now, false).map(|_| ())
+}
+
+/// 把佈局序列化成要寫入 `layout.json` 的內容，並先反序列化自檢確保 JSON 合法（`FP-14`：
+/// 延後寫入在變更當下就序列化，寫入時不再需要宿主狀態）。
+///
+/// # Errors
+/// 序列化或自檢失敗時回傳 [`io::ErrorKind::InvalidData`]。
+pub fn serialize_layout(layout: &PersistedLayout) -> io::Result<String> {
+    let serialized = serde_json::to_string_pretty(layout)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let _verified: PersistedLayout = serde_json::from_str(&serialized)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(serialized)
+}
+
+/// 把已序列化的佈局寫入 `path`：暫存檔 → `sync_all` → 原子取代，並依 [`LAYOUT_BACKUP_MIN_INTERVAL`]
+/// 輪替 `.bak.1` ~ `.bak.3`。回傳是否真的寫入。
+///
+/// `known_changed` 為 `true` 表示呼叫端已確知內容與磁碟上不同（例如以雜湊比對過上一次寫入），
+/// 此時不再讀取正式檔比對內容；需要輪替備份時才讀取目前的正式檔。
+///
+/// # Errors
+/// 磁碟目錄建立、寫入或檔案替換失敗時回傳 [`io::Error`]（暫存檔已清除，正式檔保持原樣）。
+pub fn write_layout_bytes(
+    path: &Path,
+    bytes: &[u8],
+    now: SystemTime,
+    known_changed: bool,
+) -> io::Result<bool> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-
-    let serialized = serde_json::to_string_pretty(layout)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
-    // 寫入前先反序列化自檢確保 JSON 合法
-    let _verified: PersistedLayout = serde_json::from_str(&serialized)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-
-    let current = fs::read(path).ok();
-    if current.as_deref() == Some(serialized.as_bytes()) {
-        return Ok(());
+    let mut current = None;
+    if !known_changed {
+        current = fs::read(path).ok();
+        if current.as_deref() == Some(bytes) {
+            return Ok(false);
+        }
     }
 
     let tmp_path = sibling_with_suffix(path, ".tmp");
-    write_synced(&tmp_path, serialized.as_bytes()).inspect_err(|_| {
+    write_synced(&tmp_path, bytes).inspect_err(|_| {
         let _ = fs::remove_file(&tmp_path);
     })?;
 
-    if let Some(current) = current {
-        if should_rotate_backups(path, &current, now) {
-            // 備份失敗不阻止寫入正式檔（正式檔仍是原子取代）；下一次儲存會再嘗試輪替
-            if rotate_backups(path, &current).is_ok() {
-                stamp_rotation(path, now);
+    let rotate_due = backup_rotation_due(path, now);
+    if rotate_due {
+        let current = current.or_else(|| fs::read(path).ok());
+        if let Some(current) = current {
+            if should_rotate_backups(path, &current, now) {
+                // 備份失敗不阻止寫入正式檔（正式檔仍是原子取代）；下一次儲存會再嘗試輪替
+                if rotate_backups(path, &current).is_ok() {
+                    stamp_rotation(path, now);
+                }
             }
         }
     }
 
-    commit_replace(&tmp_path, path)
+    commit_replace(&tmp_path, path)?;
+    // 延後寫入（`FP-14`）落盤時同樣通知情境（`R-27`）版面變了
+    SAVE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(true)
+}
+
+/// 距上次輪替（`.bak.1` 的寫入時間）是否已滿 [`LAYOUT_BACKUP_MIN_INTERVAL`]（不讀任何檔案內容，
+/// 未滿時寫入路徑完全不必讀取正式檔）。
+fn backup_rotation_due(path: &Path, now: SystemTime) -> bool {
+    fs::metadata(backup_path(path, 1))
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|at| now.duration_since(at).ok())
+        .is_none_or(|elapsed| elapsed >= LAYOUT_BACKUP_MIN_INTERVAL)
 }
 
 /// 是否該把目前的正式檔輪替進備份：`.bak.1` 不存在、或內容不同且距上次輪替已滿

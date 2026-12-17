@@ -670,6 +670,13 @@ pub enum ManagerHostEvent<'a> {
     /// 每個影格詢問宿主是否有等待處理的結束或登出（`true` 時管理中心立即關閉、不播退場動畫，
     /// 讓宿主寫入資料並結束）
     ExitPending(&'a mut bool),
+    /// 閒置時向宿主索取下一個桌面期限（毫秒，`None` 表示沒有；`FP-11`）與桌面是否暫停中
+    IdleWait {
+        /// 距離下一個桌面期限的毫秒數
+        wait_ms: &'a mut Option<u32>,
+        /// 桌面小工具全部暫停（隱藏、鎖定、睡眠）：系統對話框期間不必計時喚醒
+        paused: &'a mut bool,
+    },
     /// 開啟日誌資料夾；目錄尚未建立或開啟失敗時將白話原因填入 `error`
     OpenLogFolder {
         /// 開啟失敗時的提示訊息
@@ -3684,7 +3691,6 @@ impl WindowRuntime<'_, '_> {
         self.redraw(hwnd);
     }
 
-    /// 向宿主查詢背景工作狀態並更新畫面；狀態有變化時回傳 `true`（需要重繪）。
     /// 把使用者選的資料夾或 `.dkwidget` 檔交給宿主驗證；成功時顯示同意面板，失敗時以橫幅說明原因。
     fn review_install_path(&mut self, path: &Path) {
         self.ui.status_banner = None;
@@ -3785,6 +3791,37 @@ impl WindowRuntime<'_, '_> {
         self.pending_modal = Some(PendingModal::ReviewPath(path));
     }
 
+    /// 閒置等待（`FP-11`）：背景工作進行中或復原橫幅顯示中每 250 ms 檢查一次，
+    /// 否則只等到宿主的下一個桌面期限（沒有就無限等待，由輸入或背景完成通知喚醒）。
+    fn idle_wait_ms(&mut self) -> u32 {
+        let polling = self.ui.busy_task.is_some()
+            || self.ui.undo.is_some()
+            || self.ui.undo_category.is_some()
+            || self.ui.undo_font.is_some()
+            || self.ui.undo_layout.is_some()
+            || self.ui.scenes.undo.is_some()
+            || self.ui.stack_banner.is_some();
+        let mut host: Option<u32> = None;
+        let mut paused = false;
+        let _ = (self.on_event)(ManagerHostEvent::IdleWait {
+            wait_ms: &mut host,
+            paused: &mut paused,
+        });
+        let fallback = if polling { 250 } else { u32::MAX };
+        host.map_or(fallback, |ms| ms.min(fallback))
+    }
+
+    fn desktop_paused(&mut self) -> bool {
+        let mut host: Option<u32> = None;
+        let mut paused = false;
+        let _ = (self.on_event)(ManagerHostEvent::IdleWait {
+            wait_ms: &mut host,
+            paused: &mut paused,
+        });
+        paused
+    }
+
+    /// 向宿主查詢背景工作狀態並更新畫面；狀態有變化時回傳 `true`（需要重繪）。
     fn poll_host_task(&mut self) -> bool {
         let mut status = ManagerTaskStatus::Idle;
         let _ = (self.on_event)(ManagerHostEvent::PollTask(&mut status));
@@ -5495,7 +5532,10 @@ pub fn show_manager_center(
             // 在 `WndProc` 外執行系統模態挑選器：此時 `slot.runtime` 完全未被借用，且由計時器維持桌面小工具運作（A1）
             let pending_modal = slot.runtime.borrow_mut().pending_modal.take();
             if let Some(modal) = pending_modal {
-                let _ = SetTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID, 100, None);
+                // 桌面暫停中（隱藏、鎖定、睡眠）不必在對話框期間喚醒（`FP-11`）
+                if !slot.runtime.borrow_mut().desktop_paused() {
+                    let _ = SetTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID, 100, None);
+                }
                 match modal {
                     modal @ (PendingModal::InstallPackage
                     | PendingModal::InstallPackageFile
@@ -5700,7 +5740,8 @@ pub fn show_manager_center(
                         gallery_runtime::ThumbPump::Busy => 0,
                         _ if desktop_busy || runtime.ui.animating => 8,
                         gallery_runtime::ThumbPump::Waiting => gallery_runtime::THUMB_POLL_WAIT_MS,
-                        gallery_runtime::ThumbPump::Idle => 250,
+                        // 閒置等待（`FP-11`）：只等到宿主的下一個期限或需要輪詢的狀態
+                        gallery_runtime::ThumbPump::Idle => runtime.idle_wait_ms(),
                     };
                     (false, wait)
                 }

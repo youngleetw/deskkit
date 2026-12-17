@@ -292,7 +292,6 @@ impl VirtualDesktopGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::IDLE_WAIT_MS;
     use deskkit_desktop::{PAUSE_REQUERY_MS, SWITCH_DEBOUNCE_MS};
 
     const NOW: u64 = 10_000;
@@ -403,11 +402,11 @@ mod tests {
         assert!(plan.run && plan.always_locate && plan.reset_backoff);
     }
 
-    /// 閒置時主迴圈約每 `IDLE_WAIT_MS` 醒來一次（可能早幾毫秒）：每一次都要重新查詢全螢幕狀態，
-    /// 否則離開全螢幕要多等一整輪（約 2 秒）才恢復更新。
+    /// 全螢幕暫停中主迴圈約每 `FULLSCREEN_POLL` 醒來一次（可能早幾毫秒，`FP-11`）：每一次都要重新
+    /// 查詢全螢幕狀態，否則離開全螢幕要多等一整輪才恢復更新。
     #[test]
     fn every_idle_wake_requeries_the_fullscreen_state() {
-        let idle = u64::from(IDLE_WAIT_MS);
+        let idle = u64::try_from(crate::FULLSCREEN_POLL.as_millis()).unwrap_or(u64::MAX);
         assert!(PAUSE_REQUERY_MS < idle);
         let mut last = Some(0);
         for wake in 1..=10 {

@@ -2,6 +2,7 @@
 
 use super::*;
 use deskkit_desktop::layout_bundle::{BundleInstance, BundleMonitor};
+use deskkit_desktop::save_layout_atomic;
 
 fn inst(key: &str, size: WidgetSize, col: i32, config: &[(&str, &str)]) -> BundleInstance {
     BundleInstance {
@@ -795,7 +796,12 @@ fn waiting_on_the_writer_stops_vsync_polling_after_a_second() {
     ));
     assert!(!host.needs_frames(), "等超過一秒：不再以垂直同步輪詢");
     assert!(!host.has_queued_work());
-    assert!(host.needs_tick(), "仍每秒醒來檢查一次");
+    let now = Instant::now();
+    assert_eq!(
+        host.next_due(now),
+        Some(now + MAINTENANCE_INTERVAL),
+        "仍每秒醒來檢查一次"
+    );
 }
 
 #[test]

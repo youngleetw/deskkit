@@ -129,8 +129,10 @@ impl WaitableTimerGuard {
     }
 
     fn arm_coalesced(&self, period_ms: i32, tolerable_delay_ms: i32) -> bool {
-        // 負值代表相對時間，單位為 100ns（1ms = 10_000 * 100ns）；立即於 10ms 後觸發首拍
-        let due_time: i64 = -100_000;
+        // 負值代表相對時間，單位為 100ns（1ms = 10_000 * 100ns）。首拍對齊下一個整秒之後
+        // [`SECOND_PHASE_MS`]，之後每一拍都落在整秒附近，與小工具預約的整秒喚醒合併成一次（`FP-11`）
+        let due_ms = ms_until_second_phase(current_unix_ms());
+        let due_time: i64 = -(i64::from(due_ms) * 10_000);
         // SAFETY: `self.0` 為有效計時器控制代碼，`due_time` 指標在呼叫期間有效。
         unsafe {
             SetWaitableTimerEx(
@@ -245,6 +247,10 @@ impl TelemetryWorker {
                     }
                 };
 
+                // 計時器的首拍對齊整秒：啟動時先立即採集一次，小工具不必等到下一秒
+                if let Some(wake) = wake_ev_bg.as_ref() {
+                    wake.signal();
+                }
                 while !stop_bg.load(Ordering::Acquire) {
                     if let (Some(stop_ev), Some(wake_ev), Some(t)) =
                         (stop_ev_bg.as_ref(), wake_ev_bg.as_ref(), timer.as_ref())
@@ -306,6 +312,14 @@ impl TelemetryWorker {
                     }
 
                     let now_ms = current_unix_ms();
+                    // 週期計時器跟系統時鐘會慢慢錯開（也可能被調整時間、睡眠打斷）：這一拍落在整秒之後
+                    // [`PHASE_TOLERANCE_MS`] 以外時重新對齊，否則 UI 執行緒的整秒喚醒會默默分成兩次
+                    if timer_armed && needs_rephase(now_ms) {
+                        if let Some(ref t) = timer {
+                            let (period, tolerance) = period_for(current_power_saver);
+                            timer_armed = t.arm_coalesced(period, tolerance);
+                        }
+                    }
                     let batch = hub.tick(now_ms).clone();
                     // 無進階效能頻道被訂閱時批次恆為空，不需每拍複製與上鎖
                     let performance = (!hub.latest_performance().is_empty())
@@ -358,6 +372,11 @@ impl TelemetryWorker {
         if prev && !suspended {
             // 自休眠恢復時立即觸發一次快照更新
             self.trigger_refresh();
+        } else if !prev && suspended {
+            // 進入暫停：立即叫醒工作執行緒取消計時器（不必再等一拍）
+            if let Some(ref wake) = self.wake_event {
+                wake.signal();
+            }
         }
     }
 
@@ -395,6 +414,15 @@ impl TelemetryWorker {
         self.notify_enabled.store(enabled, Ordering::Release);
     }
 
+    /// 是否每秒（整秒之後 [`SECOND_PHASE_MS`]）以 `WM_APP_TELEMETRY` 喚醒建立者執行緒
+    /// （有訂閱頻道、未暫停且開啟通知）；UI 執行緒據此把整秒的喚醒延到遙測送達時一起處理。
+    #[must_use]
+    pub fn paces_ui_thread(&self) -> bool {
+        self.notify_enabled.load(Ordering::Acquire)
+            && !self.suspended.load(Ordering::Acquire)
+            && !self.power_saver.load(Ordering::Acquire)
+    }
+
     /// 在工作執行緒上就地重建系統採集器（睡眠／休眠喚醒後 PDH 與網路控制代碼可能失效），並立即採集一次。
     pub fn rebuild_provider(&self) {
         self.rebuild_provider.store(true, Ordering::Release);
@@ -429,6 +457,31 @@ impl Drop for TelemetryWorker {
     }
 }
 
+/// 遙測採集落在每個整秒之後的毫秒數（UI 執行緒在整秒後稍等遙測，合併成一次喚醒）。
+pub const SECOND_PHASE_MS: u32 = 5;
+
+/// 每一拍允許落在整秒之後的範圍（相位 5 ms 加上合併計時器最多 50 ms 的延後，再留一點餘裕）；
+/// 超出時重新對齊。必須小於 UI 執行緒等待遙測的時間（75 ms）。
+pub const PHASE_TOLERANCE_MS: u32 = 60;
+
+/// 這一拍是否已偏離整秒之後的範圍、需要重新對齊（純函式）。
+#[must_use]
+pub fn needs_rephase(now_unix_ms: u64) -> bool {
+    u32::try_from(now_unix_ms % 1000).unwrap_or(0) > PHASE_TOLERANCE_MS
+}
+
+/// 距離下一個「整秒 + [`SECOND_PHASE_MS`]」的毫秒數（至少 1 ms；純函式）。
+#[must_use]
+pub fn ms_until_second_phase(now_unix_ms: u64) -> u32 {
+    let into_second = u32::try_from(now_unix_ms % 1000).unwrap_or(0);
+    let target = SECOND_PHASE_MS;
+    if into_second < target {
+        target - into_second
+    } else {
+        1000 - into_second + target
+    }
+}
+
 fn current_unix_ms() -> u64 {
     u64::try_from(
         SystemTime::now()
@@ -444,6 +497,52 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    /// 模擬週期計時器相對系統時鐘每拍漂移 `drift_ms`，回傳每一拍落在整秒之後的毫秒數。
+    fn simulate_ticks(drift_ms: u64, ticks: usize, rephase: bool) -> Vec<u64> {
+        let mut now = 1_000_000_123_u64;
+        now += u64::from(ms_until_second_phase(now));
+        let mut phases = Vec::with_capacity(ticks);
+        for _ in 0..ticks {
+            phases.push(now % 1000);
+            now = if rephase && needs_rephase(now) {
+                now + u64::from(ms_until_second_phase(now))
+            } else {
+                now + 1000 + drift_ms
+            };
+        }
+        phases
+    }
+
+    #[test]
+    fn drifting_timer_is_pulled_back_to_the_second() {
+        // 沒有重新對齊時，每拍慢 3 ms 的計時器幾十秒後就離開 UI 執行緒等待的 75 ms
+        assert!(simulate_ticks(3, 200, false).iter().any(|&p| p > 75));
+        for drift in [1, 3, 17, 40] {
+            let phases = simulate_ticks(drift, 2000, true);
+            assert!(
+                phases
+                    .iter()
+                    .all(|&p| p <= u64::from(PHASE_TOLERANCE_MS) + drift),
+                "drift {drift}: 每一拍都在整秒之後的範圍內（最多偵測到的那一拍多一個漂移量）"
+            );
+        }
+        // 時鐘被往後調整（跳到任意相位）：下一拍就回到整秒之後
+        let jumped = 2_000_000_517_u64;
+        assert!(needs_rephase(jumped));
+        assert_eq!(
+            (jumped + u64::from(ms_until_second_phase(jumped))) % 1000,
+            u64::from(SECOND_PHASE_MS)
+        );
+    }
+
+    #[test]
+    fn ticks_are_phased_just_after_the_wall_clock_second() {
+        assert_eq!(ms_until_second_phase(10_000), SECOND_PHASE_MS);
+        assert_eq!(ms_until_second_phase(10_003), 2);
+        assert_eq!(ms_until_second_phase(10_005), 1000);
+        assert_eq!(ms_until_second_phase(10_999), 6);
+    }
 
     #[test]
     fn worker_stops_cleanly_via_stop_event_without_waiting_full_period() {

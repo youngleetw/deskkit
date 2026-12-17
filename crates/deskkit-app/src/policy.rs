@@ -15,9 +15,6 @@ use deskkit_common::semver::Version;
 use deskkit_common::{HOST_ACTION_SCHEME, WidgetSize};
 use deskkit_runtime::HostActionRequest;
 
-/// 沒有更早的事情要做時，主迴圈最長的等待時間（任何視窗訊息都會提早喚醒）。
-pub const IDLE_WAIT_MS: u32 = 1_000;
-
 /// 預約喚醒到期後多等的毫秒數，確保醒來時已跨過預約時間（例如時鐘的下一個整秒）。
 const WAKE_SLACK_MS: u32 = 2;
 
@@ -34,15 +31,19 @@ pub struct WakeSlot {
     pub deferred_action_due_ms: Option<u64>,
 }
 
-/// 主迴圈閒置時的等待時間 (ms)。
+/// 小工具要求主迴圈多久後醒來 (ms)；`None` 表示小工具沒有任何預約（`FP-11`：不再有 1 秒上限）。
 ///
-/// - `paused`（全部隱藏、工作階段鎖定、系統睡眠、全螢幕暫停）：不呼叫任何小工具，固定等
-///   [`IDLE_WAIT_MS`]（或被視窗訊息提早喚醒），不因為到期的預約而空轉；
-/// - 否則取「未被覆蓋」的喚醒型小工具預約與延後中的同步請求中最早者；一秒內到期才提早醒來。
+/// - `paused`（全部隱藏、工作階段鎖定、系統睡眠、全螢幕暫停）：不呼叫任何小工具，回傳 `None`，
+///   不因為到期的預約而空轉；
+/// - 否則取「未被覆蓋」的喚醒型小工具預約與延後中的同步請求中最早者，加上 2 ms 餘裕。
 #[must_use]
-pub fn idle_wait_ms(now_ms: u64, paused: bool, slots: impl IntoIterator<Item = WakeSlot>) -> u32 {
+pub fn idle_wait_ms(
+    now_ms: u64,
+    paused: bool,
+    slots: impl IntoIterator<Item = WakeSlot>,
+) -> Option<u32> {
     if paused {
-        return IDLE_WAIT_MS;
+        return None;
     }
     slots
         .into_iter()
@@ -53,9 +54,10 @@ pub fn idle_wait_ms(now_ms: u64, paused: bool, slots: impl IntoIterator<Item = W
         })
         .map(|due| due.saturating_sub(now_ms))
         .min()
-        .filter(|wait| *wait < u64::from(IDLE_WAIT_MS))
-        .map_or(IDLE_WAIT_MS, |wait| {
-            u32::try_from(wait).unwrap_or(IDLE_WAIT_MS) + WAKE_SLACK_MS
+        .map(|wait| {
+            u32::try_from(wait)
+                .unwrap_or(u32::MAX - WAKE_SLACK_MS)
+                .saturating_add(WAKE_SLACK_MS)
         })
 }
 
@@ -166,13 +168,16 @@ mod tests {
     }
 
     #[test]
-    fn idle_wait_matches_previous_behaviour_when_running() {
+    fn idle_wait_follows_the_nearest_widget_deadline_without_a_cap() {
         let now = 10_000;
-        // 沒有喚醒型小工具：1 秒
-        assert_eq!(idle_wait_ms(now, false, []), 1_000);
-        assert_eq!(idle_wait_ms(now, false, [slot(false, false, 0)]), 1_000);
+        // 沒有喚醒型小工具：沒有預約（主迴圈可無限期等待）
+        assert_eq!(idle_wait_ms(now, false, []), None);
+        assert_eq!(idle_wait_ms(now, false, [slot(false, false, 0)]), None);
         // 下一個整秒在 300 ms 後：300 + 2
-        assert_eq!(idle_wait_ms(now, false, [slot(true, false, 10_300)]), 302);
+        assert_eq!(
+            idle_wait_ms(now, false, [slot(true, false, 10_300)]),
+            Some(302)
+        );
         // 取最早者
         assert_eq!(
             idle_wait_ms(
@@ -180,37 +185,43 @@ mod tests {
                 false,
                 [slot(true, false, 10_900), slot(true, false, 10_050)]
             ),
-            52
+            Some(52)
         );
         // 已到期：2 ms（立刻處理）
-        assert_eq!(idle_wait_ms(now, false, [slot(true, false, 0)]), 2);
-        // 預約在一秒以後：不為它多醒
-        assert_eq!(idle_wait_ms(now, false, [slot(true, false, 70_000)]), 1_000);
+        assert_eq!(idle_wait_ms(now, false, [slot(true, false, 0)]), Some(2));
+        // 預約在一分鐘後：一分鐘後才醒（不再每秒醒來檢查）
+        assert_eq!(
+            idle_wait_ms(now, false, [slot(true, false, 70_000)]),
+            Some(60_002)
+        );
         // 延後中的背景同步也會讓迴圈準時醒來
         let deferred = WakeSlot {
             deferred_action_due_ms: Some(10_400),
             ..slot(false, false, 0)
         };
-        assert_eq!(idle_wait_ms(now, false, [deferred]), 402);
+        assert_eq!(idle_wait_ms(now, false, [deferred]), Some(402));
     }
 
     #[test]
-    fn paused_or_covered_widgets_do_not_cause_busy_waiting() {
+    fn paused_or_covered_widgets_do_not_cause_wakeups() {
         let now = 10_000;
-        // 暫停時即使預約早已到期（due 不會前進），也至少等 1 秒，不再每 2 ms 空轉
-        assert!(idle_wait_ms(now, true, [slot(true, false, 0)]) >= 1_000);
-        assert!(idle_wait_ms(now, true, [slot(true, false, 9_000), slot(true, true, 0)]) >= 1_000);
+        // 暫停時即使預約早已到期（due 不會前進），也不為小工具醒來
+        assert_eq!(idle_wait_ms(now, true, [slot(true, false, 0)]), None);
+        assert_eq!(
+            idle_wait_ms(now, true, [slot(true, false, 9_000), slot(true, true, 0)]),
+            None
+        );
         // 被全螢幕覆蓋的小工具不參與計算
-        assert!(idle_wait_ms(now, false, [slot(true, true, 0)]) >= 1_000);
+        assert_eq!(idle_wait_ms(now, false, [slot(true, true, 0)]), None);
         let covered_with_deferred = WakeSlot {
             deferred_action_due_ms: Some(0),
             ..slot(true, true, 0)
         };
-        assert!(idle_wait_ms(now, false, [covered_with_deferred]) >= 1_000);
+        assert_eq!(idle_wait_ms(now, false, [covered_with_deferred]), None);
         // 覆蓋的與未覆蓋的混在一起：只看未覆蓋的
         assert_eq!(
             idle_wait_ms(now, false, [slot(true, true, 0), slot(true, false, 10_500)]),
-            502
+            Some(502)
         );
     }
 

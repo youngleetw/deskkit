@@ -1356,6 +1356,16 @@ impl SandboxedComponentWidget {
         self.store.data().storage.is_dirty()
     }
 
+    /// 尚未寫入的隔離 KV 下一次會寫入的時間（沒有未寫入的變更時 `None`）。
+    #[must_use]
+    pub fn storage_flush_due(&self) -> Option<Instant> {
+        self.store
+            .data()
+            .storage
+            .flush_due_at()
+            .map(|at| at.checked_sub(self.clock_skew).unwrap_or(at))
+    }
+
     /// 立即把尚未寫入的隔離 KV 寫入磁碟（暫停、程式結束、移除前呼叫）。
     pub fn flush_storage(&mut self) {
         self.store.data_mut().storage.flush_now();

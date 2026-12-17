@@ -26,7 +26,7 @@ use std::borrow::Cow;
 use deskkit_common::{FlatUiNode, ThemeMode, UiNode, WidgetToneConfig};
 use thiserror::Error;
 
-pub use animator::WidgetAnimator;
+pub use animator::{GAUGE_STEP, WidgetAnimator};
 pub use device::SharedGpuDevice;
 pub use layout::{
     ApproxTextMeasurer, DrawPrimitive, FrameDiffCache, LayoutEngine, LayoutIssue, LayoutIssueKind,

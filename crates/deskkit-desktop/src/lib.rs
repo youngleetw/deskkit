@@ -6,6 +6,7 @@
 pub mod actions;
 pub mod app_icon;
 pub mod autostart;
+pub mod desktop_icon_events;
 pub mod desktop_icons;
 pub mod dpapi;
 pub mod drop_preview;
@@ -47,8 +48,8 @@ pub use autostart::{
 };
 pub use desktop_icons::{
     DesktopIconLayout, DesktopIconWatcher, WM_APP_DESKTOP_ICONS, desktop_icon_fingerprint,
-    enumerate_desktop_icon_rects, icon_cell_rect, inflate_icon_rect, next_icon_poll_interval,
-    query_desktop_icon_layout,
+    enumerate_desktop_icon_rects, icon_cell_rect, icon_query_stats, inflate_icon_rect,
+    next_icon_poll_interval, query_desktop_icon_layout,
 };
 pub use dpapi::WindowsDpapiCipher;
 pub use drop_preview::{DropPreviewWindow, stack_drop_preview_bgra};
@@ -75,7 +76,8 @@ pub use launcher_shell::{
 pub use layout_store::{
     LAYOUT_SCHEMA_VERSION, PersistedLayout, SmartStackGroup, WidgetPlacement, WidgetPreferences,
     build_monitor_fingerprint, default_layout_path, load_layout, load_layout_checked,
-    parse_and_migrate_layout, resolve_effective_theme, save_layout_atomic,
+    parse_and_migrate_layout, resolve_effective_theme, save_layout_atomic, serialize_layout,
+    write_layout_bytes,
 };
 pub use manager_dialog::{
     MANAGER_WIDGET_ITEMS, ManagerDialogInput, ManagerDialogResult, show_manager_dialog,
@@ -90,7 +92,9 @@ pub use occlusion::{
     query_fullscreen_pause_state,
 };
 pub use runtime_loop::{
-    ProcessMetricsSnapshot, pump_pending_messages, wait_for_dwm_vsync, wait_for_ui_event,
+    ForegroundWakeHook, PerfProcessSample, ProcessMetricsSnapshot, WM_APP_WAKE,
+    foreground_event_count, pump_pending_messages, register_ui_thread, spawn_waking_relay,
+    ui_vsync_count, ui_wait_counts, wait_for_dwm_vsync, wait_for_ui_event, wake_ui_thread,
 };
 pub use single_instance::{
     InstanceClaim, QUIT_MESSAGE_NAME, SINGLE_INSTANCE_MUTEX_NAME, SingleInstanceGuard,

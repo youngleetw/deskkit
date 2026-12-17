@@ -469,6 +469,8 @@ impl UpdateService {
             .spawn(move || {
                 let outcome = check_for_update(source.as_ref(), &current);
                 let _ = tx.send(JobResult::Check { outcome, auto });
+                // 主迴圈沒有輪詢（`FP-11`）：完成時叫醒 UI 執行緒收結果
+                deskkit_desktop::wake_ui_thread();
             });
         match spawned {
             Ok(_) => {
@@ -516,6 +518,7 @@ impl UpdateService {
                     info: job.info,
                     outcome,
                 });
+                deskkit_desktop::wake_ui_thread();
             });
         match spawned {
             Ok(_) => {
@@ -532,6 +535,30 @@ impl UpdateService {
                 ));
             }
         }
+    }
+
+    /// 下一次需要 [`Self::tick`] 的時間（主迴圈與管理中心的喚醒計畫，`FP-11`）。背景的檢查、下載與
+    /// 啟動工作完成時自行叫醒 UI 執行緒，這裡只在管理中心開著且下載中時以 [`PROGRESS_REFRESH`] 更新
+    /// 進度；其餘為自動檢查的到期時間，與管理中心開著時「N 分鐘前」的下一個整分。
+    #[must_use]
+    pub fn next_due(&self, now: Instant, manager_open: bool) -> Option<Instant> {
+        if self.job.is_some() || self.startup.is_some() {
+            return (manager_open && self.progress.is_some()).then(|| now + PROGRESS_REFRESH);
+        }
+        let idle = matches!(self.state, UpdateState::Idle | UpdateState::UpToDate { .. });
+        let now_unix = now_unix();
+        let auto = (self.auto_allowed && self.prefs.auto_check && idle).then(|| {
+            let left = if now_unix < self.prefs.last_check_unix {
+                0
+            } else {
+                (self.prefs.last_check_unix + AUTO_CHECK_INTERVAL.as_secs())
+                    .saturating_sub(now_unix)
+            };
+            (now + Duration::from_secs(left)).max(self.started + AUTO_CHECK_STARTUP_DELAY)
+        });
+        let minute = (manager_open && matches!(self.state, UpdateState::UpToDate { .. }))
+            .then(|| now + Duration::from_secs(60 - now_unix % 60));
+        auto.into_iter().chain(minute).min()
     }
 
     /// 每輪主迴圈（與管理中心開啟期間）呼叫：收背景結果、更新進度與相對時間、到期時自動檢查。
@@ -781,6 +808,7 @@ fn spawn_startup(input: StartupInput) -> Option<Receiver<StartupResult>> {
         .name("deskkit-update-startup".into())
         .spawn(move || {
             let _ = tx.send(startup::run_startup(&input));
+            deskkit_desktop::wake_ui_thread();
         });
     match spawned {
         Ok(_) => Some(rx),

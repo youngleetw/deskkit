@@ -49,7 +49,7 @@ pub const fn is_lifecycle_command(cmd: TrayCommand) -> bool {
     )
 }
 
-/// 影響「是否暫停」的三個狀態。
+/// 影響「是否暫停」的四個狀態。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct PauseFlags {
@@ -59,13 +59,15 @@ pub struct PauseFlags {
     pub session_locked: bool,
     /// 系統睡眠中
     pub power_suspended: bool,
+    /// 全螢幕程式執行中（`SHQueryUserNotificationState`）
+    pub fullscreen: bool,
 }
 
 impl PauseFlags {
-    /// 背景遙測是否應暫停。
+    /// 背景遙測是否應暫停（四種暫停原因任一成立）。
     #[must_use]
     pub const fn telemetry_suspended(self) -> bool {
-        self.hidden_all || self.session_locked || self.power_suspended
+        self.hidden_all || self.session_locked || self.power_suspended || self.fullscreen
     }
 }
 
@@ -121,6 +123,8 @@ pub struct LifecycleTargets<'a> {
     pub session_locked: &'a mut bool,
     /// 系統睡眠中
     pub power_suspended: &'a mut bool,
+    /// 全螢幕暫停中（解除鎖定或喚醒時若仍在全螢幕，遙測維持暫停）
+    pub fullscreen: bool,
 }
 
 /// 兩個迴圈共用：處理一個系統狀態指令。回傳 `false` 表示這不是系統狀態指令（呼叫端自行處理）。
@@ -129,6 +133,7 @@ pub fn apply_lifecycle_command(cmd: TrayCommand, t: &mut LifecycleTargets<'_>) -
         hidden_all: t.hidden_all,
         session_locked: *t.session_locked,
         power_suspended: *t.power_suspended,
+        fullscreen: t.fullscreen,
     };
     let Some(effect) = lifecycle_effect(cmd, &mut flags) else {
         return false;
@@ -137,6 +142,8 @@ pub fn apply_lifecycle_command(cmd: TrayCommand, t: &mut LifecycleTargets<'_>) -
     *t.power_suspended = flags.power_suspended;
     match effect {
         LifecycleEffect::SuspendWidgets => {
+            // 鎖定或睡眠前寫出延後中的佈局與設定（`FP-14`）
+            let _ = crate::persist::flush_all();
             t.worker.set_suspended(flags.telemetry_suspended());
             for w in t.widgets.iter_mut() {
                 w.sandbox.on_suspend();
@@ -214,6 +221,9 @@ mod tests {
             Some(LifecycleEffect::ResumeWidgets)
         );
         assert!(!flags.telemetry_suspended());
+        // 解除鎖定時仍在全螢幕：遙測維持暫停
+        flags.fullscreen = true;
+        assert!(flags.telemetry_suspended());
     }
 
     #[test]

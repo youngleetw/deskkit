@@ -42,6 +42,8 @@ use crate::stack_ops::StackOps;
 
 /// 版面變更後多久擷取一次作用中的情境（連續拖移只擷取一次）。
 const AUTOSAVE_DELAY: Duration = Duration::from_secs(2);
+/// 有進行中的工作時多久檢查一次（垂直同步推進的第一秒之後）。
+pub(super) const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 /// 結束時等待情境檔寫完的上限。
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
 /// 切換時被移除的卡片淡出的上限：到期一律銷毀（即使沒有畫格推進淡出）。
@@ -551,15 +553,32 @@ impl SceneHost {
         }
     }
 
-    /// 有待切換、進行中的套用、背景工作或可復原的操作（主迴圈至少每秒醒來一次）。
-    pub(super) fn needs_tick(&self) -> bool {
-        self.has_queued_work()
-            || self.pending.is_some()
-            || self.task.is_some()
-            || self.capture_due.is_some()
-            || !self.retiring.is_empty()
-            || self.deleted.is_some()
-            || self.import_undo.is_some()
+    /// 下一次需要維護的時間（主迴圈的喚醒計畫，`FP-11`）：操作、套用與背景檔案工作每秒檢查一次
+    /// （前一秒的套用以垂直同步推進，見 [`Self::needs_frames`]）；版面剛存檔時立即檢查（排定自動擷取）；
+    /// 其餘為擷取、淡出銷毀與「復原」的確切期限。已過期卻還沒處理（等桌面靜止）的每秒再看一次。
+    pub(super) fn next_due(&self, now: Instant) -> Option<Instant> {
+        if self.has_queued_work() || self.pending.is_some() || self.task.is_some() {
+            return Some(now + MAINTENANCE_INTERVAL);
+        }
+        if deskkit_desktop::layout_store::layout_save_generation() != self.seen_generation {
+            return Some(now);
+        }
+        [
+            self.capture_due,
+            self.retire_until,
+            self.deleted.as_ref().map(|d| d.until),
+            self.import_undo.as_ref().map(|u| u.until),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|due| {
+            if due > now {
+                due
+            } else {
+                now + MAINTENANCE_INTERVAL
+            }
+        })
+        .min()
     }
 
     /// 有正在淡出的卡片或要以畫格速率推進的套用（主迴圈據此以垂直同步推進畫格）。等設定寫入
@@ -810,9 +829,10 @@ impl SceneCtx<'_, '_> {
         );
     }
 
-    /// 存版面（一次套用完成時只存一次）。
+    /// 存版面（一次套用完成時只存一次）。立即落盤並撤銷延後中的舊內容（`FP-14`）：之後寫入情境檔的
+    /// 作用中情境要對應磁碟上的版面，延後中的舊版面也不能在之後蓋掉它。
     fn save_layout(&self) {
-        save_status::check_layout(save_layout_atomic(
+        save_status::check_layout(persist::save_layout_now(
             self.env.layout_path,
             self.state.persisted,
         ));

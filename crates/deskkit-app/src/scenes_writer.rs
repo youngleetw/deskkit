@@ -208,6 +208,8 @@ fn write_configs(dir: &Path, jobs: Vec<ConfigJob>, snapshot: bool) -> ConfigOutc
 /// 把設定檔還原成匯入前的原始內容（不存在的刪除）。
 pub(super) fn restore_config_files(files: &[(PathBuf, Option<Vec<u8>>)]) {
     for (path, raw) in files {
+        // 延後中的舊內容先寫出（`FP-14`），之後不會蓋掉還原的內容
+        crate::persist::flush_path(path);
         let restored = match raw {
             Some(bytes) => {
                 deskkit_common::atomic_file::write_atomic(path, bytes, false).map(|_| ())
@@ -217,6 +219,7 @@ pub(super) fn restore_config_files(files: &[(PathBuf, Option<Vec<u8>>)]) {
                 _ => Ok(()),
             },
         };
+        crate::persist::forget(path);
         if let Err(err) = restored {
             save_status::record_config_failure(&path.display().to_string(), &err);
         }

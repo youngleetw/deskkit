@@ -7,6 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -166,6 +167,20 @@ pub enum ExitSignal {
     SessionEndCanceled,
     /// 註冊訊息 [`crate::single_instance::QUIT_MESSAGE_NAME`]：正常結束
     QuitRequested,
+}
+
+/// 登出／關機時在系統匣視窗程序內同步呼叫的函式（寫出延後中的資料，`FP-14`）。
+static END_SESSION_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// 設定登出／關機的同步寫出函式（只能設定一次；函式必須不阻塞，例如以 `try_lock` 取鎖）。
+pub fn set_end_session_hook(hook: fn()) {
+    let _ = END_SESSION_HOOK.set(hook);
+}
+
+fn run_end_session_hook() {
+    if let Some(hook) = END_SESSION_HOOK.get() {
+        hook();
+    }
 }
 
 const WM_QUERYENDSESSION_ID: u32 = 0x0011;
@@ -1119,6 +1134,9 @@ unsafe extern "system" fn tray_wnd_proc(
         if !state_ptr.is_null() {
             let state = &*state_ptr;
             if let Some(signal) = classify_exit_message(msg, wparam.0, state.quit_msg) {
+                if matches!(signal, ExitSignal::SessionEnding | ExitSignal::SessionEnded) {
+                    run_end_session_hook();
+                }
                 let (command, result) = exit_signal_response(signal);
                 if let Some(command) = command {
                     state.queue.borrow_mut().push_back(command);

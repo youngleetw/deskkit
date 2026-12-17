@@ -132,6 +132,8 @@ pub struct WidgetAnimator {
     pressed_action: Option<String>,
     last_tick: Instant,
     active: bool,
+    /// 進行中的只有儀表彈簧（宿主可用較低的步進頻率，不必鎖定垂直同步）
+    gauges_only: bool,
     /// 儀表彈簧進行中時的節點複本（跨幀重用配置；彈簧收斂後不再使用）
     scratch: Vec<FlatUiNode>,
     /// 本幀需要回填的儀表：`(節點索引, 目前比例)`
@@ -206,6 +208,7 @@ impl WidgetAnimator {
             pressed_action: None,
             last_tick: now,
             active: fade_in,
+            gauges_only: false,
             scratch: Vec::new(),
             overrides: Vec::new(),
             stack_target: SmoothScalar::new(0.0),
@@ -551,6 +554,7 @@ impl WidgetAnimator {
             self.last_tick = Instant::now();
         }
         self.active = true;
+        self.gauges_only = false;
     }
 
     /// 根據最新一幀的 [`FlatUiNode`] 更新所有儀表與進度條的目標比例，並同步推進全部彈簧一步。
@@ -617,6 +621,7 @@ impl WidgetAnimator {
         let entering = self.entrance.current < 0.999;
         let entrance_live = now >= self.entrance_start;
         self.overrides.clear();
+        let others_animating = still_animating;
         let mut gauge_count = 0usize;
         for (idx, node) in nodes.iter().enumerate() {
             if let FlatNodeKind::RingGauge { ratio, .. }
@@ -634,7 +639,15 @@ impl WidgetAnimator {
                     .ratios
                     .entry(node.id)
                     .or_insert_with(|| SmoothScalar::new(if entering { 0.0 } else { target }));
+                // 靜止中的儀表只變動一點點（每秒的遙測抖動）或系統要求減少動態效果時直接跳到新值：
+                // 閒置桌面不必為肉眼幾乎看不出的變化播放約 400 ms 的彈簧（`FP-11`）
+                let small_step = (target - entry.current).abs() < GAUGE_SNAP_DELTA
+                    && entry.velocity.abs() < GAUGE_REST_VELOCITY;
                 entry.set_target(target);
+                if !entering && (small_step || reduce_motion()) {
+                    entry.current = entry.target;
+                    entry.velocity = 0.0;
+                }
                 // 錯開進場尚未輪到這張卡片時維持在零，等卡片開始浮現才一起動
                 if entrance_live && entry.advance(dt, GAUGE_OMEGA) {
                     still_animating = true;
@@ -678,7 +691,15 @@ impl WidgetAnimator {
         }
 
         self.active = still_animating;
+        self.gauges_only = still_animating && !others_animating;
         overridden
+    }
+
+    /// 是否需要以垂直同步步進：進行中的動畫不只有儀表彈簧（懸停、按壓、進場、拿起等）。
+    /// 只有儀表在移動時宿主以 [`GAUGE_STEP`] 的間隔步進即可（數值過渡，不是跟手的互動）。
+    #[must_use]
+    pub const fn wants_vsync(&self) -> bool {
+        self.active && !self.gauges_only
     }
 
     /// 回傳目前是否仍有尚未收斂的微動畫（收斂後為 `false`，宿主應立即停止高頻計時器）。
@@ -708,6 +729,12 @@ const PRESS_DOWN_OMEGA: f32 = 60.0;
 const PRESS_UP_OMEGA: f32 = 24.0;
 /// 儀表與進度條數值彈簧角頻率（約 400ms 收斂，數值變化有重量感而不拖沓）。
 const GAUGE_OMEGA: f32 = 15.0;
+/// 只有儀表彈簧在移動時的步進間隔（約 30 Hz；`FP-11`）。
+pub const GAUGE_STEP: std::time::Duration = std::time::Duration::from_millis(33);
+/// 靜止中的儀表變動小於這個比例時直接跳到新值，不播放彈簧。
+const GAUGE_SNAP_DELTA: f32 = 0.02;
+/// 視為靜止的儀表速度。
+const GAUGE_REST_VELOCITY: f32 = 0.01;
 
 #[cfg(test)]
 mod tests {
@@ -761,6 +788,28 @@ mod tests {
             let _ = anim.apply_to_nodes(&[sample_ring(1, 0.9)], t);
         }
         assert!(!anim.is_animating());
+    }
+
+    #[test]
+    fn small_changes_to_a_resting_gauge_snap_without_animating() {
+        let t0 = Instant::now();
+        let mut anim = WidgetAnimator::new_with_entrance(false);
+        let _ = anim.apply_to_nodes(&[sample_ring(1, 0.40)], t0);
+        assert!(!anim.is_animating());
+        // 每秒的遙測抖動（1.5%）：直接跳到新值，不鎖 VSync
+        let next = anim.apply_to_nodes(&[sample_ring(1, 0.415)], t0 + Duration::from_secs(1));
+        assert!(!anim.is_animating());
+        assert!(matches!(
+            next[0].kind,
+            FlatNodeKind::RingGauge { ratio, .. } if (ratio - 0.415).abs() < 0.0001
+        ));
+        // 明顯的變化仍然以彈簧過渡，但只有儀表在動：不需要垂直同步
+        let _ = anim.apply_to_nodes(&[sample_ring(1, 0.6)], t0 + Duration::from_secs(2));
+        assert!(anim.is_animating());
+        assert!(!anim.wants_vsync());
+        // 懸停等互動仍以垂直同步步進
+        assert!(anim.set_hovered_action(Some("play")));
+        assert!(anim.wants_vsync());
     }
 
     #[test]
