@@ -533,14 +533,14 @@ impl CliOptions {
         }
     }
 
-    fn parse(args: &[String]) -> Self {
-        let env_debug = env::var("DESKKIT_DEBUG").is_ok_and(|v| is_truthy_env(&v));
-        let mut opts = Self {
+    /// 沒有任何旗標時的選項（`debug` 由 `DESKKIT_DEBUG` 環境變數決定）。
+    fn defaults(debug: bool) -> Self {
+        Self {
             dry_run: false,
             benchmark: false,
             bench_thumbnails: false,
             bench_scenario: None,
-            debug: env_debug,
+            debug,
             pause_on_exit: false,
             show_help: false,
             log_file: None,
@@ -562,7 +562,12 @@ impl CliOptions {
             backdrop: BackdropMode::SelfBlurredWallpaper,
             text_scale: None,
             unknown_args: Vec::new(),
-        };
+        }
+    }
+
+    fn parse(args: &[String]) -> Self {
+        let env_debug = env::var("DESKKIT_DEBUG").is_ok_and(|v| is_truthy_env(&v));
+        let mut opts = Self::defaults(env_debug);
 
         let mut i = 1usize;
         while i < args.len() {
