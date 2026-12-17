@@ -7,6 +7,8 @@
 
 use crate::ThemeMode;
 
+/// 管理中心「桌面」卡片下方的註腳（`SC-08`）。
+pub const NOTE_VIRTUAL_DESKTOPS: &str = "小工具會顯示在所有虛擬桌面。";
 /// 自動跟隨 Windows 系統外觀的顯示名稱。
 pub const THEME_AUTO_LABEL: &str = "自動（跟隨系統）";
 /// 「重新排列小工具」動作名稱（管理中心與系統匣共用）。

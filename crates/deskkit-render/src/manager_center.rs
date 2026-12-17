@@ -8223,11 +8223,47 @@ unsafe fn paint_tab_appearance(
                 page.divider(y)?;
             }
         }
-        y += GROUP_GAP;
+        y = paint_desktop_footnote(page, ui, y)? + GROUP_GAP;
 
         y = stack_ui::paint_stacks_group(page, ui, y)?;
         paint_autostart_group(page, ui, y)
     }
+}
+
+/// 「桌面」卡片下方的註腳（`SC-08`）：與其他卡片下方說明相同的 11 DIP 次要文字，不是停駐點；
+/// 螢幕閱讀器以一般文字朗讀。回傳註腳底端的 Y 座標。
+unsafe fn paint_desktop_footnote(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    y: f32,
+) -> Result<f32, RenderError> {
+    let rect = D2D_RECT_F {
+        left: page.x0 + CARD_PAD,
+        top: y + 6.0,
+        right: page.x1 - CARD_PAD,
+        bottom: y + 23.0,
+    };
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            deskkit_common::ui_copy::NOTE_VIRTUAL_DESKTOPS,
+            11.0,
+            400,
+            rect,
+            page.colors.text_secondary,
+            0,
+        )?;
+    }
+    ui.info_zones.push(a11y::InfoZone {
+        key: "virtual-desktops".to_string(),
+        name: deskkit_common::ui_copy::NOTE_VIRTUAL_DESKTOPS.to_string(),
+        help: String::new(),
+        rect: crate::focus::FocusRect::new(rect.left, rect.top, rect.right, rect.bottom),
+        live: false,
+    });
+    Ok(rect.bottom)
 }
 
 /// 首次使用的 Apple 風格 3 步驟視覺化引導卡片（按「開始使用」後不再出現，對應 B7）。回傳卡片底端的 Y 座標。

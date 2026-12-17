@@ -19,14 +19,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_HWNDPARENT, GWLP_USERDATA, GetClientRect,
-    GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT, HWND_BOTTOM,
-    HWND_TOPMOST, MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS,
-    WM_CAPTURECHANGED, WM_DPICHANGED, WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCHITTEST, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_HWNDPARENT, GWLP_USERDATA,
+    GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT,
+    HWND_BOTTOM, HWND_TOPMOST, MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WINDOW_EX_STYLE, WINDOWPOS, WM_CAPTURECHANGED, WM_DPICHANGED, WM_GETOBJECT,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCREATE, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
+    WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -41,6 +41,12 @@ const DWMSBT_NONE: u32 = 1;
 pub(crate) const WIDGET_WINDOW_CLASS: PCWSTR = w!("DeskKitWidgetWindowClass");
 /// 小工具卡片視窗的類別名稱（前景判斷用，見 `occlusion::classify_foreground`）。
 pub const WIDGET_WINDOW_CLASS_NAME: &str = "DeskKitWidgetWindowClass";
+/// 卡片視窗的基本延伸樣式（DirectComposition 模式另加 `WS_EX_NOREDIRECTIONBITMAP`）。
+///
+/// `WS_EX_TOOLWINDOW` 讓卡片不出現在工作列與 Alt+Tab，也不被虛擬桌面當成 App 視窗追蹤，
+/// 因此會顯示在每一個虛擬桌面（`SC-08`）；拿掉它會同時破壞 `Win+D` 免疫，見 `virtual_desktop.rs` 的回歸測試。
+pub(crate) const CARD_BASE_EX_STYLE: WINDOW_EX_STYLE =
+    WINDOW_EX_STYLE(WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0);
 /// Win32 `WM_MOUSELEAVE` (`0x02A3`)：游標離開小工具視窗客戶區時由 `TrackMouseEvent(TME_LEAVE)` 投遞。
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -180,7 +186,7 @@ impl WidgetWindow {
             };
             let _ = RegisterClassExW(&raw const wc);
 
-            let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let mut ex_style = CARD_BASE_EX_STYLE;
             if config.use_direct_composition {
                 ex_style |= WS_EX_NOREDIRECTIONBITMAP;
             }
@@ -689,6 +695,23 @@ impl WidgetWindow {
                 uia::notify_buttons_changed(state.uia_root.as_ref());
             }
         }
+    }
+
+    /// 目前實際生效的延伸樣式（`GWL_EXSTYLE`，供虛擬桌面自我檢查使用）。
+    #[must_use]
+    // 延伸樣式只佔低 32 位：截斷即保留低 32 位（不因高位元而整個變成 0）
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn ex_style(&self) -> u32 {
+        // SAFETY: `self.hwnd` 於 `Self` 存活期間有效；唯讀查詢視窗樣式。
+        let raw = unsafe { GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) };
+        raw as u32
+    }
+
+    /// 是否設有 Owner 視窗（`GWLP_HWNDPARENT`；正常情況為桌面宿主）。
+    #[must_use]
+    pub fn has_owner(&self) -> bool {
+        // SAFETY: `self.hwnd` 於 `Self` 存活期間有效；唯讀查詢 Owner 控制代碼。
+        unsafe { GetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT) != 0 }
     }
 
     /// 於 `explorer.exe` 重啟後重新掛載桌面宿主 Owner 並維持底層 Z-Order。

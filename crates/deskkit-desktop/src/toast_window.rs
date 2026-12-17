@@ -28,9 +28,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetCursorPos, GetWindow, GetWindowLongPtrW, GetWindowRect, HTCLIENT,
     HTTRANSPARENT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, MA_NOACTIVATE, RegisterClassExW, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS, WM_CAPTURECHANGED, WM_GETOBJECT,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE,
-    WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOWPOS, WM_CAPTURECHANGED,
+    WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCCREATE, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
@@ -182,6 +182,10 @@ pub struct ToastPointerRelease {
     pub travel: (i32, i32),
 }
 
+/// 提示視窗的延伸樣式：與卡片同為工具視窗（不進工作列、Alt+Tab，顯示在每一個虛擬桌面）。
+pub(crate) const TOAST_EX_STYLE: WINDOW_EX_STYLE =
+    WINDOW_EX_STYLE(WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_NOREDIRECTIONBITMAP.0);
+
 /// 桌面輕量提示視窗（RAII：離開作用域時銷毀視窗）。
 pub struct ToastWindow {
     hwnd: HWND,
@@ -223,7 +227,7 @@ impl ToastWindow {
                 uia_root: None,
             }));
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+                TOAST_EX_STYLE,
                 TOAST_WINDOW_CLASS,
                 w!("DeskKit Toast"),
                 WS_POPUP,
@@ -253,6 +257,14 @@ impl ToastWindow {
             (*state_ptr).a11y = uia::new_shared(hwnd);
             uia::set_live(&(*state_ptr).a11y, true);
             Ok(Self { hwnd, state_ptr })
+        }
+    }
+
+    /// 改掛到新的桌面宿主 Owner（`explorer.exe` 重啟後）；不改變 Z 順序（由 [`Self::restack`] 負責）。
+    pub fn set_owner(&self, owner: HWND) {
+        // SAFETY: `self.hwnd` 於 `Self` 存活期間有效，`owner` 來自最新 `locate_desktop_shell()`。
+        unsafe {
+            let _ = SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, owner.0 as isize);
         }
     }
 

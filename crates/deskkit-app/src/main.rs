@@ -29,6 +29,7 @@ mod stack_desktop;
 mod stack_ops;
 mod thumbnails;
 mod updater;
+mod virtual_desktops;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -2571,10 +2572,12 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     let mut icons_pending_dodge = false;
     let mut icon_watcher_paused = false;
 
-    let desktop_owner = shell.map(|s| s.def_view_host);
+    let mut desktop_owner = shell.map(|s| s.def_view_host);
     if let (Some(owner), Some(preview)) = (desktop_owner, drop_preview.as_ref()) {
         preview.attach_desktop_owner(owner);
     }
+    // 虛擬桌面（`SC-08`）：前景切換後確認小工具仍掛在桌面宿主上（UI 執行緒安裝與釋放）
+    let mut vd_guard = virtual_desktops::VirtualDesktopGuard::install();
     let mut widgets: Vec<ActiveWidget> = Vec::with_capacity(active_specs.len());
     // 已啟用卻未顯示的小工具與原因（桌面已無空位、載入失敗），顯示於管理中心
     let mut widget_notes = spawn_missing_widgets(
@@ -2696,6 +2699,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             .map(|s| Instant::now() + Duration::from_secs(s))
     };
     let mut last_suspended = false;
+    let mut global_pause = query_fullscreen_pause_state();
     let mut last_tz_check = Instant::now();
     // 首次啟動自動開啟管理中心（自動化量測與限時執行除外，避免互動視窗擋住流程）
     let mut open_manager_on_start =
@@ -2805,6 +2809,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             let wait_ms = swap_finish
                 .as_ref()
                 .map_or(wait_ms, |f| wait_ms.min(f.wait_ms(Instant::now())));
+            // 找不到桌面宿主後的重試在退避到期時進行（隱藏、鎖定、睡眠時主迴圈不檢查，不列入）
+            let wait_ms = vd_guard
+                .wait_ms(Instant::now())
+                .filter(|_| !(hidden_all || session_locked || power_suspended))
+                .map_or(wait_ms, |due| wait_ms.min(due));
             wait_for_ui_event(wait_ms);
         }
 
@@ -4393,13 +4402,21 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         );
                     }
                     TrayCommand::ExplorerRestarted => {
-                        if let Ok(re_shell) = locate_desktop_shell() {
+                        // Peek 中重新掛上會把卡片放回底層：交給虛擬桌面檢查在 Peek 結束後處理
+                        if peeking {
+                            vd_guard.request_check();
+                        } else if let Ok(re_shell) = locate_desktop_shell() {
                             if let Some(preview) = drop_preview.as_ref() {
                                 preview.attach_desktop_owner(re_shell.def_view_host);
                             }
                             for w in &widgets {
                                 w.window.reattach_desktop_owner(re_shell.def_view_host);
                             }
+                            stack_toast.toast.reattach_owner(re_shell.def_view_host);
+                            desktop_owner = Some(re_shell.def_view_host);
+                        } else {
+                            // 桌面宿主還沒建好：交給虛擬桌面檢查依退避重試
+                            vd_guard.request_check();
                         }
                     }
                     TrayCommand::WallpaperChanged => {
@@ -4537,9 +4554,20 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         if hidden_all || session_locked || power_suspended {
             continue;
         }
+        let vd_targets = virtual_desktops::GuardTargets {
+            widgets: &widgets,
+            drop_preview: drop_preview.as_ref(),
+            toast: &mut stack_toast.toast,
+            peeking,
+        };
+        if let Some(owner) = vd_guard.tick(Instant::now(), vd_targets) {
+            desktop_owner = Some(owner);
+        }
 
-        // 檢查全螢幕 / 鎖定暫停
-        let global_pause = query_fullscreen_pause_state();
+        // 檢查全螢幕 / 鎖定暫停：前景切換（含切換虛擬桌面）後同一輪立即重新評估，否則距上次滿 0.5 秒才查（閒置時每次喚醒都查）
+        if vd_guard.take_pause_query_due(Instant::now()) {
+            global_pause = query_fullscreen_pause_state();
+        }
         let should_suspend = global_pause.should_suspend();
         if should_suspend != last_suspended {
             worker.set_suspended(should_suspend);
@@ -7409,6 +7437,21 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
             MANAGER_TAB_APPEARANCE,
             "manager_tab_appearance_stacks",
         );
+        // 「桌面」群組的虛擬桌面說明列（`SC-08`）：預設寬度與最小寬度（說明換行）
+        for (name, size) in [
+            ("manager_tab_appearance_desktop", None),
+            (
+                "manager_tab_appearance_desktop_narrow",
+                Some((740.0, 580.0)),
+            ),
+        ] {
+            let overlay = ManagerPreviewOverlay {
+                content_scroll: 520.0,
+                window_size_dip: size,
+                ..ManagerPreviewOverlay::default()
+            };
+            push(base, &overlay, MANAGER_TAB_APPEARANCE, name);
+        }
         // 在管理中心解散一個堆疊後：原位的「已解散堆疊 · 復原」，其他堆疊不動
         let mut dissolved_base = base.clone();
         dissolved_base.stack_undo = Some(deskkit_render::ManagerStackUndo {

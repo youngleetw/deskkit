@@ -22,6 +22,7 @@ pub mod toast_window;
 pub mod tray;
 pub mod uia;
 pub mod undo_key;
+pub mod virtual_desktop;
 pub mod widget_menu;
 pub mod window;
 
@@ -93,6 +94,11 @@ pub use tray::{
     exit_signal_response,
 };
 pub use uia::{AccessibleButton, accessible_button_name, build_accessible_summary};
+pub use virtual_desktop::{
+    ForegroundWatch, GateDecision, GuardAction, LocateBackoff, PAUSE_REQUERY_MS,
+    SWITCH_DEBOUNCE_MS, gate, log_due, owner_is_live, pause_query_due, plan_guard_action,
+    window_is_view_candidate,
+};
 pub use widget_menu::{
     WidgetMenuCommand, WidgetMenuEntry, WidgetMenuSpec, build_widget_menu_entries,
     show_widget_context_menu,

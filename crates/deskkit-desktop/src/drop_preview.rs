@@ -24,7 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_HWNDPARENT, HWND_BOTTOM, HWND_NOTOPMOST,
     HWND_TOPMOST, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    WINDOW_EX_STYLE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -98,6 +99,11 @@ impl Drop for PreviewBitmap {
     }
 }
 
+/// 落點預覽視窗的延伸樣式：工具視窗（顯示在每一個虛擬桌面）＋點擊完全穿透。
+pub(crate) const DROP_PREVIEW_EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(
+    WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0,
+);
+
 /// 拖移磁吸落點預覽視窗（RAII 自動銷毀視窗與 GDI 資源，零洩漏）。
 #[allow(clippy::struct_excessive_bools)]
 pub struct DropPreviewWindow {
@@ -135,7 +141,7 @@ impl DropPreviewWindow {
             let _ = RegisterClassExW(&raw const wc);
 
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                DROP_PREVIEW_EX_STYLE,
                 DROP_PREVIEW_CLASS,
                 w!("DeskKit Drop Preview"),
                 WS_POPUP,
@@ -169,6 +175,12 @@ impl DropPreviewWindow {
                 animating: false,
             })
         }
+    }
+
+    /// 底層 `HWND`（虛擬桌面自我檢查用）。
+    #[must_use]
+    pub const fn hwnd(&self) -> HWND {
+        self.hwnd
     }
 
     /// 將預覽視窗掛載到與桌面小工具相同的桌面宿主 Owner，使兩者位於同一 Win32 Z-Order 群組。

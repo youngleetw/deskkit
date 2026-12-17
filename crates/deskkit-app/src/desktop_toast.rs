@@ -470,6 +470,19 @@ impl<T> DesktopToast<T> {
         false
     }
 
+    /// 已建立的提示視窗（虛擬桌面自我檢查用；尚未顯示過時為 `None`）。
+    pub fn window_hwnd(&self) -> Option<Win32Hwnd> {
+        self.window.as_ref().map(ToastWindow::hwnd)
+    }
+
+    /// 改掛到新的桌面宿主（`explorer.exe` 重啟或自我檢查發現 Owner 失效）；之後建立的視窗也用它。
+    pub fn reattach_owner(&mut self, owner: Win32Hwnd) {
+        self.owner = Some(owner);
+        if let Some(window) = self.window.as_ref() {
+            window.set_owner(owner);
+        }
+    }
+
     /// 立即收起（不淡出）；復原機會隨之失效。
     pub fn hide(&mut self) {
         if let Some(window) = self.window.as_mut() {
