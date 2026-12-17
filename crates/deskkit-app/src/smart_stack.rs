@@ -315,6 +315,243 @@ pub fn toggle_auto_rotate(stacks: &mut [SmartStackGroup], key: &str) -> Option<b
     Some(stack.auto_rotate)
 }
 
+/// 會改變堆疊組成、可以一步復原的操作（`FP-78`）。桌面上的疊放、移出、解散與從桌面移除都經過
+/// [`reduce`]，操作前先以 [`snapshot_before`] 記下資料，復原就是 [`restore`] 之後重新掛載。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StackOp {
+    /// 把 `dragged` 疊到 `target` 上
+    Onto {
+        /// 被拖過去的實例
+        dragged: String,
+        /// 被疊住的實例
+        target: String,
+    },
+    /// 把 `key` 移出堆疊（其餘成員留在原位）
+    Unstack(String),
+    /// 解散 `key` 所在的整個堆疊
+    Dissolve(String),
+    /// 把堆疊成員 `key` 從桌面移除（停用）
+    Remove(String),
+}
+
+/// 操作的種類（決定提示文字）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackOpKind {
+    /// 兩個小工具疊成新的堆疊
+    Stacked,
+    /// 加入既有的堆疊
+    Joined,
+    /// 移出堆疊
+    Unstacked,
+    /// 解散堆疊
+    Dissolved,
+    /// 從桌面移除堆疊成員
+    Removed,
+}
+
+/// 操作前的資料快照（一步復原用）：只記受影響的部分，其他堆疊在期間的變化（例如自動輪替）不會被蓋掉。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackSnapshot {
+    /// 操作種類
+    pub kind: StackOpKind,
+    /// 受影響的實例：被操作的實例與它們所在堆疊的全部成員
+    pub members: Vec<String>,
+    /// 受影響的堆疊在操作前的內容與在清單中的位置（含顯示中的是哪一個）
+    pub groups: Vec<(usize, SmartStackGroup)>,
+    /// 受影響實例在操作前的位置
+    pub placements: Vec<WidgetPlacement>,
+    /// 從桌面移除時：它在啟用清單中的位置與實例鍵
+    pub enabled_entry: Option<(usize, String)>,
+    /// 復原識別（`stack_ops::StackOps::notify` 填入操作完成後的版面世代）：提示與管理中心的「復原」
+    /// 都帶著它，宿主只復原識別相同、而且之後沒有其他變更的那一個操作
+    pub op_id: u64,
+}
+
+/// [`reduce`] 的結果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StackOutcome {
+    /// 堆疊資料是否改變
+    pub changed: bool,
+    /// 依序接替顯示在原位置的候選成員（移出、移除時）
+    pub successors: Vec<String>,
+}
+
+/// 操作直接涉及的實例。
+fn op_keys(op: &StackOp) -> Vec<&str> {
+    match op {
+        StackOp::Onto { dragged, target } => vec![dragged.as_str(), target.as_str()],
+        StackOp::Unstack(k) | StackOp::Dissolve(k) | StackOp::Remove(k) => vec![k.as_str()],
+    }
+}
+
+/// 操作前記下受影響的堆疊、位置與啟用清單位置。`placement_of` 回傳實例在操作前的位置
+/// （疊放時被拖過去的那一個要給拖移前的位置）。
+pub fn snapshot_before(
+    op: &StackOp,
+    stacks: &[SmartStackGroup],
+    enabled: &[String],
+    placement_of: &impl Fn(&str) -> Option<WidgetPlacement>,
+) -> StackSnapshot {
+    let keys = op_keys(op);
+    let mut groups: Vec<(usize, SmartStackGroup)> = Vec::new();
+    let mut members: Vec<String> = Vec::new();
+    for key in &keys {
+        if let Some(i) = stack_index_of(stacks, key) {
+            if !groups.iter().any(|(gi, _)| *gi == i) {
+                groups.push((i, stacks[i].clone()));
+            }
+        }
+        if !members.iter().any(|m| m == key) {
+            members.push((*key).to_string());
+        }
+    }
+    groups.sort_by_key(|(i, _)| *i);
+    for (_, g) in &groups {
+        for k in &g.widget_ids {
+            if !members.contains(k) {
+                members.push(k.clone());
+            }
+        }
+    }
+    let placements = members.iter().filter_map(|k| placement_of(k)).collect();
+    let kind = match op {
+        StackOp::Onto { target, .. } if stack_index_of(stacks, target).is_some() => {
+            StackOpKind::Joined
+        }
+        StackOp::Onto { .. } => StackOpKind::Stacked,
+        StackOp::Unstack(_) => StackOpKind::Unstacked,
+        StackOp::Dissolve(_) => StackOpKind::Dissolved,
+        StackOp::Remove(_) => StackOpKind::Removed,
+    };
+    let enabled_entry = match op {
+        StackOp::Remove(k) => enabled.iter().position(|e| e == k).map(|i| (i, k.clone())),
+        _ => None,
+    };
+    StackSnapshot {
+        op_id: 0,
+        kind,
+        members,
+        groups,
+        placements,
+        enabled_entry,
+    }
+}
+
+/// 套用一個堆疊操作（純資料）。桌面上的視窗與沙盒由宿主依結果處理。
+pub fn reduce(
+    stacks: &mut Vec<SmartStackGroup>,
+    op: &StackOp,
+    available: &impl Fn(&str) -> bool,
+) -> StackOutcome {
+    match op {
+        StackOp::Onto { dragged, target } => StackOutcome {
+            changed: stack_onto(stacks, dragged, target),
+            successors: Vec::new(),
+        },
+        StackOp::Unstack(key) | StackOp::Remove(key) => {
+            let before = stack_index_of(stacks, key).is_some();
+            StackOutcome {
+                changed: before,
+                successors: remove_member(stacks, key, available),
+            }
+        }
+        StackOp::Dissolve(key) => match stack_index_of(stacks, key) {
+            Some(i) => {
+                let group = stacks.remove(i);
+                StackOutcome {
+                    changed: true,
+                    successors: group.widget_ids,
+                }
+            }
+            None => StackOutcome::default(),
+        },
+    }
+}
+
+/// 一步復原：受影響的堆疊回到快照的內容（成員、順序、顯示中的成員、自動輪替），受影響實例回到原本的
+/// 位置，從桌面移除的實例回到啟用清單的原位置。期間受影響實例若加入了別的堆疊，會先從那裡移出。
+/// 回傳是否有改變。之後由宿主依新的資料重新掛載桌面上的卡片。
+pub fn restore(
+    snapshot: &StackSnapshot,
+    stacks: &mut Vec<SmartStackGroup>,
+    enabled: &mut Vec<String>,
+    placements: &mut Vec<WidgetPlacement>,
+) -> bool {
+    let before = (stacks.clone(), enabled.clone(), placements.clone());
+    // 以成員（而不是堆疊 ID）判斷：解散後 ID 可能被新的堆疊重用
+    for stack in stacks.iter_mut() {
+        let active = stack.widget_ids.get(stack.active_index).cloned();
+        stack.widget_ids.retain(|k| !snapshot.members.contains(k));
+        stack.active_index = active
+            .and_then(|a| stack.widget_ids.iter().position(|k| *k == a))
+            .unwrap_or(0);
+    }
+    stacks.retain(|s| s.widget_ids.len() >= 2);
+    // 期間建立、剛好重用了快照中堆疊 ID 的其他堆疊改用新的 ID
+    for i in 0..stacks.len() {
+        if snapshot
+            .groups
+            .iter()
+            .any(|(_, g)| g.stack_id == stacks[i].stack_id)
+        {
+            let mut taken: Vec<SmartStackGroup> = stacks.clone();
+            taken.extend(snapshot.groups.iter().map(|(_, g)| g.clone()));
+            stacks[i].stack_id = next_stack_id(&taken);
+        }
+    }
+    for (index, group) in &snapshot.groups {
+        let at = (*index).min(stacks.len());
+        stacks.insert(at, group.clone());
+    }
+    if let Some((index, key)) = &snapshot.enabled_entry {
+        if !enabled.contains(key) {
+            let at = (*index).min(enabled.len());
+            enabled.insert(at, key.clone());
+        }
+    }
+    for p in &snapshot.placements {
+        match placements.iter_mut().find(|x| x.stem == p.stem) {
+            Some(existing) => *existing = p.clone(),
+            None => placements.push(p.clone()),
+        }
+    }
+    (stacks.clone(), enabled.clone(), placements.clone()) != before
+}
+
+/// 成員與 `members` 完全相同（同樣的順序）的堆疊（管理中心的變更以面板看到的成員比對）。
+pub fn find_by_members(stacks: &[SmartStackGroup], members: &[String]) -> Option<usize> {
+    stacks.iter().position(|s| s.widget_ids == members)
+}
+
+/// 管理中心「上移／下移」：把堆疊中第 `from` 個成員移到第 `to` 個；顯示中的成員不變。
+pub fn move_member(stacks: &mut [SmartStackGroup], stack_id: &str, from: usize, to: usize) -> bool {
+    let Some(stack) = stacks.iter_mut().find(|s| s.stack_id == stack_id) else {
+        return false;
+    };
+    let n = stack.widget_ids.len();
+    if from >= n || to >= n || from == to {
+        return false;
+    }
+    let active = stack.widget_ids.get(stack.active_index).cloned();
+    let key = stack.widget_ids.remove(from);
+    stack.widget_ids.insert(to, key);
+    stack.active_index = active
+        .and_then(|a| stack.widget_ids.iter().position(|k| *k == a))
+        .unwrap_or(0);
+    true
+}
+
+/// 管理中心的自動輪替開關（以堆疊 ID 指定）；回傳是否有改變。
+pub fn set_auto_rotate(stacks: &mut [SmartStackGroup], stack_id: &str, on: bool) -> bool {
+    match stacks.iter_mut().find(|s| s.stack_id == stack_id) {
+        Some(stack) if stack.auto_rotate != on => {
+            stack.auto_rotate = on;
+            true
+        }
+        _ => false,
+    }
+}
+
 /// 新堆疊的識別碼（`stack-<n>`，不與既有的重複）。
 fn next_stack_id(stacks: &[SmartStackGroup]) -> String {
     let n = stacks
@@ -514,6 +751,209 @@ mod tests {
         assert_eq!(col_of("a.b.d"), Some(5));
         assert_eq!(col_of("x.y.z"), Some(9));
         assert_eq!(placements.len(), 3);
+    }
+
+    fn place(stem: &str, col: i32) -> WidgetPlacement {
+        WidgetPlacement {
+            stem: stem.to_string(),
+            size: WidgetSize::Small2x2,
+            monitor_device: "\\\\.\\DISPLAY1".to_string(),
+            grid_col: col,
+            grid_row: 0,
+        }
+    }
+
+    /// 以 `placements` 為操作前的位置做快照、套用操作、再復原，回傳復原後的 (堆疊, 啟用清單, 位置)。
+    fn round_trip(
+        op: &StackOp,
+        stacks: &[SmartStackGroup],
+        enabled: &[String],
+        before: &[WidgetPlacement],
+        after: &[WidgetPlacement],
+    ) -> (Vec<SmartStackGroup>, Vec<String>, Vec<WidgetPlacement>) {
+        let placement_of = |k: &str| before.iter().find(|p| p.stem == k).cloned();
+        let snap = snapshot_before(op, stacks, enabled, &placement_of);
+        let mut stacks = stacks.to_vec();
+        let mut enabled = enabled.to_vec();
+        let outcome = reduce(&mut stacks, op, &all);
+        assert!(outcome.changed, "{op:?}");
+        if let StackOp::Remove(k) = op {
+            enabled.retain(|e| e != k);
+        }
+        let mut placements = after.to_vec();
+        assert!(restore(&snap, &mut stacks, &mut enabled, &mut placements));
+        (stacks, enabled, placements)
+    }
+
+    fn keys(list: &[&str]) -> Vec<String> {
+        list.iter().map(|k| (*k).to_string()).collect()
+    }
+
+    #[test]
+    fn undoing_a_stack_restores_positions_and_drops_the_new_group() {
+        let stacks = vec![stack(&["x.y.z", "x.y.w"], 1)];
+        let enabled = keys(&["a.b.c", "a.b.d", "x.y.z", "x.y.w"]);
+        // a.b.c 從第 1 欄拖到第 5 欄的 a.b.d 上
+        let before = vec![place("a.b.c", 1), place("a.b.d", 5)];
+        let after = vec![place("a.b.c", 5), place("a.b.d", 5)];
+        let op = StackOp::Onto {
+            dragged: "a.b.c".into(),
+            target: "a.b.d".into(),
+        };
+        let snap = snapshot_before(&op, &stacks, &enabled, &|k: &str| {
+            before.iter().find(|p| p.stem == k).cloned()
+        });
+        assert_eq!(snap.kind, StackOpKind::Stacked);
+        let (restored, en, placements) = round_trip(&op, &stacks, &enabled, &before, &after);
+        assert_eq!(
+            restored, stacks,
+            "新堆疊移除、不相干的堆疊（含顯示中的成員）不變"
+        );
+        assert_eq!(en, enabled);
+        assert_eq!(placements, before);
+    }
+
+    #[test]
+    fn undoing_a_join_restores_the_previous_top_member() {
+        let stacks = vec![stack(&["a.b.d", "a.b.e"], 1)];
+        let enabled = keys(&["a.b.c", "a.b.d", "a.b.e"]);
+        let before = vec![place("a.b.c", 1), place("a.b.d", 5), place("a.b.e", 5)];
+        let op = StackOp::Onto {
+            dragged: "a.b.c".into(),
+            target: "a.b.e".into(),
+        };
+        let snap = snapshot_before(&op, &stacks, &enabled, &|_: &str| None);
+        assert_eq!(snap.kind, StackOpKind::Joined);
+        let (restored, _, mut placements) = round_trip(&op, &stacks, &enabled, &before, &[]);
+        assert_eq!(restored, stacks);
+        assert_eq!(restored[0].active_index, 1, "原本顯示中的成員回到最上面");
+        placements.sort_by(|a, b| a.stem.cmp(&b.stem));
+        assert_eq!(placements, before);
+    }
+
+    #[test]
+    fn undoing_an_unstack_puts_the_member_back_on_top() {
+        let mut s = stack(&["a.b.c", "a.b.d", "a.b.e"], 1);
+        s.auto_rotate = true;
+        let mut other = stack(&["x.y.z", "x.y.w"], 0);
+        other.stack_id = "stack-2".to_string();
+        let stacks = vec![other, s];
+        let enabled = keys(&["a.b.c", "a.b.d", "a.b.e", "x.y.z", "x.y.w"]);
+        let before = vec![place("a.b.c", 5), place("a.b.d", 5), place("a.b.e", 5)];
+        // 移出後 a.b.d 滑到第 9 欄
+        let after = vec![place("a.b.c", 5), place("a.b.d", 9), place("a.b.e", 5)];
+        let (restored, en, placements) = round_trip(
+            &StackOp::Unstack("a.b.d".into()),
+            &stacks,
+            &enabled,
+            &before,
+            &after,
+        );
+        assert_eq!(restored, stacks);
+        assert_eq!(en, enabled);
+        assert_eq!(placements, before);
+    }
+
+    #[test]
+    fn undo_renames_a_new_stack_that_reused_the_dissolved_id() {
+        let stacks = vec![stack(&["a.b.c", "a.b.d"], 1)];
+        let mut enabled = keys(&["a.b.c", "a.b.d", "x.y.z", "x.y.w"]);
+        let snap = snapshot_before(
+            &StackOp::Dissolve("a.b.c".into()),
+            &stacks,
+            &enabled,
+            &|_: &str| None,
+        );
+        let mut now = stacks.clone();
+        assert!(reduce(&mut now, &StackOp::Dissolve("a.b.c".into()), &all).changed);
+        // 解散後又疊了另一組，新的堆疊重用了同一個 ID
+        assert!(stack_onto(&mut now, "x.y.z", "x.y.w"));
+        assert_eq!(now[0].stack_id, stacks[0].stack_id, "ID 被重用");
+        let mut placements = Vec::new();
+        assert!(restore(&snap, &mut now, &mut enabled, &mut placements));
+        assert_eq!(now.len(), 2, "新的堆疊不會被當成舊的刪掉");
+        let restored = now
+            .iter()
+            .find(|s| s.widget_ids == keys(&["a.b.c", "a.b.d"]));
+        assert_eq!(restored.map(|s| s.active_index), Some(1));
+        let other = now
+            .iter()
+            .find(|s| s.widget_ids.contains(&"x.y.z".to_string()));
+        assert!(
+            other.is_some_and(|o| o.stack_id != stacks[0].stack_id),
+            "改用新的 ID"
+        );
+        assert_eq!(
+            find_by_members(&now, &keys(&["a.b.c", "a.b.d"])),
+            now.iter()
+                .position(|s| s.widget_ids == keys(&["a.b.c", "a.b.d"]))
+        );
+        assert_eq!(
+            find_by_members(&now, &keys(&["a.b.d", "a.b.c"])),
+            None,
+            "順序不同就不是同一個"
+        );
+    }
+
+    #[test]
+    fn undoing_a_dissolve_rebuilds_the_whole_stack() {
+        let stacks = vec![stack(&["a.b.c", "a.b.d", "a.b.e"], 2)];
+        let enabled = keys(&["a.b.c", "a.b.d", "a.b.e"]);
+        let before = vec![place("a.b.c", 5), place("a.b.d", 5), place("a.b.e", 5)];
+        let after = vec![place("a.b.c", 1), place("a.b.d", 9), place("a.b.e", 5)];
+        let (restored, _, placements) = round_trip(
+            &StackOp::Dissolve("a.b.d".into()),
+            &stacks,
+            &enabled,
+            &before,
+            &after,
+        );
+        assert_eq!(restored, stacks);
+        assert_eq!(placements, before);
+    }
+
+    #[test]
+    fn undoing_a_removal_re_enables_at_the_same_position() {
+        let stacks = vec![stack(&["a.b.c", "a.b.d"], 0)];
+        let enabled = keys(&["x.y.z", "a.b.c", "a.b.d"]);
+        let before = vec![place("a.b.c", 5), place("a.b.d", 5)];
+        let op = StackOp::Remove("a.b.c".into());
+        let snap = snapshot_before(&op, &stacks, &enabled, &|_: &str| None);
+        assert_eq!(snap.enabled_entry, Some((1, "a.b.c".to_string())));
+        let (restored, en, _) = round_trip(&op, &stacks, &enabled, &before, &[]);
+        assert_eq!(restored, stacks);
+        assert_eq!(en, enabled);
+    }
+
+    #[test]
+    fn undo_pulls_a_member_back_out_of_a_stack_it_joined_meanwhile() {
+        let stacks = vec![stack(&["a.b.c", "a.b.d"], 0)];
+        let enabled = keys(&["a.b.c", "a.b.d", "x.y.z", "x.y.w"]);
+        let op = StackOp::Unstack("a.b.c".into());
+        let snap = snapshot_before(&op, &stacks, &enabled, &|_: &str| None);
+        let mut now = stacks.clone();
+        let _ = reduce(&mut now, &op, &all);
+        // 移出後又疊到另一組上
+        assert!(stack_onto(&mut now, "a.b.c", "x.y.z"));
+        now[0].widget_ids.push("x.y.w".into());
+        let mut en = enabled.clone();
+        let mut placements = Vec::new();
+        assert!(restore(&snap, &mut now, &mut en, &mut placements));
+        assert_eq!(stack_index_of(&now, "a.b.c"), stack_index_of(&now, "a.b.d"));
+        let other = &now[stack_index_of(&now, "x.y.z").unwrap_or(0)];
+        assert_eq!(other.widget_ids, vec!["x.y.z", "x.y.w"]);
+    }
+
+    #[test]
+    fn manager_reorder_keeps_the_visible_member() {
+        let mut stacks = vec![stack(&["a.b.c", "a.b.d", "a.b.e"], 1)];
+        assert!(move_member(&mut stacks, "stack-1", 2, 0));
+        assert_eq!(stacks[0].widget_ids, vec!["a.b.e", "a.b.c", "a.b.d"]);
+        assert_eq!(stacks[0].active_index, 2);
+        assert!(!move_member(&mut stacks, "stack-1", 0, 3));
+        assert!(!move_member(&mut stacks, "stack-9", 0, 1));
+        assert!(set_auto_rotate(&mut stacks, "stack-1", true));
+        assert!(!set_auto_rotate(&mut stacks, "stack-1", true));
     }
 
     #[test]

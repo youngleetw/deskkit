@@ -38,7 +38,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 const CF_UNICODETEXT: u32 = 13;
-const NOTE_DIALOG_CLASS: PCWSTR = w!("DeskKitTransientNoteDialogClass");
+pub(crate) const NOTE_DIALOG_CLASS: PCWSTR = w!("DeskKitTransientNoteDialogClass");
+/// 便條輸入框視窗的類別名稱（前景判斷用，見 `occlusion::classify_foreground`）。
+pub const NOTE_DIALOG_CLASS_NAME: &str = "DeskKitTransientNoteDialogClass";
 const ID_EDIT_NOTE: usize = 2001;
 const ID_BTN_OK: usize = 1; // IDOK
 const ID_BTN_CANCEL: usize = 2; // IDCANCEL

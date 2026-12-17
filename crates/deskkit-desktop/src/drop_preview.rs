@@ -30,7 +30,9 @@ use windows::core::{PCWSTR, w};
 
 use crate::grid::RectI32;
 
-const DROP_PREVIEW_CLASS: PCWSTR = w!("DeskKitDropPreviewClass");
+pub(crate) const DROP_PREVIEW_CLASS: PCWSTR = w!("DeskKitDropPreviewClass");
+/// 拖移落點預覽視窗的類別名稱（前景判斷用，見 `occlusion::classify_foreground`）。
+pub const DROP_PREVIEW_CLASS_NAME: &str = "DeskKitDropPreviewClass";
 /// 落點框內部填色不透明度（中性白，於深淺桌布皆可辨識）。
 const FILL_ALPHA: f32 = 0.16;
 /// 落點框內緣亮邊不透明度。

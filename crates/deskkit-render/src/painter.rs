@@ -233,6 +233,102 @@ impl PaintResourceCache {
         self.fonts.reload_custom_fonts(font_files);
     }
 
+    /// 以系統字型量測單行文字寬度 (DIP)：與繪製同一套 DirectWrite 量測（桌面輕量提示的版面用）。
+    #[must_use]
+    pub fn measure_text_width(
+        &self,
+        gpu: &SharedGpuDevice,
+        text: &str,
+        size: f32,
+        weight: u16,
+    ) -> f32 {
+        let measurer = DirectWriteMeasurer {
+            dwrite: &gpu.dwrite_factory,
+            formats: &self.formats,
+            fonts: &self.fonts,
+            audit_family: None,
+        };
+        measurer.measure_text(text, size, weight, false, None).0
+    }
+
+    /// 以系統字型量測在 `max_width` 內換行後的 `(最寬一行, 行數)`（桌面輕量提示的說明文字）。
+    #[must_use]
+    pub fn measure_wrapped_text(
+        &self,
+        gpu: &SharedGpuDevice,
+        text: &str,
+        size: f32,
+        weight: u16,
+        max_width: f32,
+    ) -> (f32, u32) {
+        let Ok(layout) = wrapped_text_layout(gpu, self, text, size, weight, max_width) else {
+            return (max_width, 1);
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        // SAFETY: `layout` 為剛建立的有效文字版面；輸出參數為區域變數。
+        if unsafe { layout.GetMetrics(&raw mut metrics) }.is_err() {
+            return (max_width, 1);
+        }
+        (
+            metrics.widthIncludingTrailingWhitespace.min(max_width),
+            metrics.lineCount.max(1),
+        )
+    }
+
+    /// 與 [`Self::measure_wrapped_text`] 相同，但在需要換行時把各行寬度平均：先算出在 `max_width`
+    /// 內需要幾行，再以「總寬 ÷ 行數」（多留一個字）重新換行，最後一行不會只剩幾個字。
+    /// 行數變多時退回 `max_width` 的結果。文字自己用 `\n` 分行時照原樣換行（見 [`balance_wrap`]）。
+    #[must_use]
+    pub fn measure_balanced_wrap(
+        &self,
+        gpu: &SharedGpuDevice,
+        text: &str,
+        size: f32,
+        weight: u16,
+        max_width: f32,
+    ) -> (f32, u32) {
+        let greedy = self.measure_wrapped_text(gpu, text, size, weight, max_width);
+        if greedy.1 <= 1 || !balance_wrap(text) {
+            return greedy;
+        }
+        let total = self.measure_text_width(gpu, text, size, weight);
+        #[allow(clippy::cast_precision_loss)]
+        let target = (total / greedy.1 as f32 + size).ceil().min(max_width);
+        let balanced = self.measure_wrapped_text(gpu, text, size, weight, target);
+        if balanced.1 == greedy.1 {
+            balanced
+        } else {
+            greedy
+        }
+    }
+
+    /// 單行文字在 `max_width` 內以省略號截斷後實際的寬度 (DIP)：提示的主文字以它決定膠囊寬度，
+    /// 截斷後左右內距仍相等。
+    #[must_use]
+    pub fn measure_trimmed_width(
+        &self,
+        gpu: &SharedGpuDevice,
+        text: &str,
+        size: f32,
+        weight: u16,
+        max_width: f32,
+    ) -> f32 {
+        let full = self.measure_text_width(gpu, text, size, weight);
+        if full <= max_width {
+            return full;
+        }
+        let Ok(layout) = single_line_layout(gpu, self, text, (size, weight), (max_width, 100.0))
+        else {
+            return max_width;
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        // SAFETY: `layout` 為剛建立的有效文字版面；輸出參數為區域變數。
+        if unsafe { layout.GetMetrics(&raw mut metrics) }.is_err() {
+            return max_width;
+        }
+        metrics.width.clamp(0.0, max_width)
+    }
+
     /// 查詢指定字族目前是否可供繪製使用（記憶體內已匯入字型或系統字型）。
     #[must_use]
     pub fn has_font_family(&self, family: &str) -> bool {
@@ -536,6 +632,44 @@ impl WidgetSurface {
         }
     }
 
+    /// 繪製一幀桌面輕量提示（`FP-69`；**不呼叫 `Commit()`**）。表面尺寸應為提示本體加上
+    /// 四周 [`crate::toast::SHADOW_OUTSET`]。
+    ///
+    /// # Errors
+    /// Direct2D 繪製失敗或裝置遺失時回傳 [`RenderError`]。
+    pub fn draw_toast(
+        &mut self,
+        gpu: &SharedGpuDevice,
+        resources: &PaintResourceCache,
+        packet: &crate::toast::ToastPacket<'_>,
+        wallpaper: Option<&WallpaperBlurCache>,
+    ) -> Result<(), RenderError> {
+        let dpi_scale = packet.dpi_scale.max(0.5);
+        let dpi = dpi_scale * 96.0;
+        let mut offset = POINT::default();
+        // SAFETY: `BeginDraw` 與 `EndDraw` 成對執行；裝置內容在 `EndDraw` 前釋放。
+        unsafe {
+            let ctx: ID2D1DeviceContext = self
+                .dcomp_surface
+                .BeginDraw(None, &raw mut offset)
+                .map_err(|e| classify_dx_error("IDCompositionSurface::BeginDraw(toast)", &e))?;
+            ctx.SetDpi(dpi, dpi);
+            #[allow(clippy::cast_precision_loss)]
+            ctx.SetTransform(&Matrix3x2::translation(
+                offset.x as f32 / dpi_scale,
+                offset.y as f32 / dpi_scale,
+            ));
+            let draw_res = draw_toast_into(&ctx, gpu, resources, packet, wallpaper);
+            drop(ctx);
+            let end_res = self
+                .dcomp_surface
+                .EndDraw()
+                .map_err(|e| classify_dx_error("IDCompositionSurface::EndDraw(toast)", &e));
+            draw_res?;
+            end_res
+        }
+    }
+
     /// 取得目前表面像素尺寸 `(width_px, height_px)`。
     #[must_use]
     pub const fn pixel_size(&self) -> (u32, u32) {
@@ -754,101 +888,183 @@ impl OffscreenRenderer {
             &measurer,
         )?;
 
-        // SAFETY: 於共用 `d2d_device` 建立離屏目標位圖與 CPU-read 暫存位圖，成對呼叫 `BeginDraw`/`EndDraw` 與 `Map`/`Unmap`。
+        let resources = &mut self.resources;
+        // SAFETY: `capture_offscreen` 在有效的 `BeginDraw`/`EndDraw` 區間內呼叫繪製函式。
         unsafe {
-            let ctx = gpu
-                .d2d_device
-                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
-                .map_err(|e| classify_dx_error("CreateDeviceContext(offscreen)", &e))?;
-
-            let target_props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: dpi,
-                dpiY: dpi,
-                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
-                ..Default::default()
-            };
-            let target_bmp = ctx
-                .CreateBitmap(
-                    D2D_SIZE_U {
-                        width: width_px,
-                        height: height_px,
-                    },
-                    None,
-                    0,
-                    &raw const target_props,
-                )
-                .map_err(|e| classify_dx_error("CreateBitmap(target)", &e))?;
-
-            ctx.SetTarget(&target_bmp);
-            ctx.SetDpi(dpi, dpi);
-            ctx.BeginDraw();
-
-            let draw_res = draw_packet_into_context(
-                &ctx,
-                gpu,
-                &mut self.resources,
-                packet,
-                &primitives,
-                wallpaper,
-            );
-            let end_res = ctx
-                .EndDraw(None, None)
-                .map_err(|e| classify_dx_error("EndDraw(offscreen)", &e));
-
-            draw_res?;
-            end_res?;
-
-            let staging_props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: dpi,
-                dpiY: dpi,
-                bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                ..Default::default()
-            };
-            let staging = ctx
-                .CreateBitmap(
-                    D2D_SIZE_U {
-                        width: width_px,
-                        height: height_px,
-                    },
-                    None,
-                    0,
-                    &raw const staging_props,
-                )
-                .map_err(|e| classify_dx_error("CreateBitmap(staging)", &e))?;
-
-            staging
-                .CopyFromBitmap(None, &target_bmp, None)
-                .map_err(|e| classify_dx_error("CopyFromBitmap", &e))?;
-
-            let mapped = staging
-                .Map(D2D1_MAP_OPTIONS_READ)
-                .map_err(|e| classify_dx_error("Map staging bitmap", &e))?;
-
-            let row_bytes = (width_px * 4) as usize;
-            let pitch = mapped.pitch as usize;
-            let mut pixels = vec![0u8; row_bytes * (height_px as usize)];
-            let src_slice = std::slice::from_raw_parts(mapped.bits, pitch * (height_px as usize));
-            for y in 0..(height_px as usize) {
-                let src_row = &src_slice[y * pitch..y * pitch + row_bytes];
-                let dst_row = &mut pixels[y * row_bytes..(y + 1) * row_bytes];
-                dst_row.copy_from_slice(src_row);
-            }
-            let _ = staging.Unmap();
-
-            Ok(OffscreenFrame {
-                width_px,
-                height_px,
-                bgra_pixels: pixels,
+            capture_offscreen(gpu, width_px, height_px, dpi, &mut |ctx| {
+                draw_packet_into_context(ctx, gpu, resources, packet, &primitives, wallpaper)
             })
         }
+    }
+
+    /// 離屏繪製一張桌面輕量提示（`--render-preview` 的驗證圖，`FP-69`）；含四周投影外擴邊。
+    ///
+    /// # Errors
+    /// 繪製或 CPU 回讀失敗時回傳 [`RenderError`]。
+    pub fn render_toast_to_frame(
+        &mut self,
+        gpu: &SharedGpuDevice,
+        packet: &crate::toast::ToastPacket<'_>,
+        wallpaper: Option<&WallpaperBlurCache>,
+    ) -> Result<OffscreenFrame, RenderError> {
+        let scale = packet.dpi_scale.max(0.5);
+        let outset = crate::toast::SHADOW_OUTSET;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let width_px = ((packet.layout.width + 2.0 * outset) * scale)
+            .round()
+            .max(1.0) as u32;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let height_px = ((packet.layout.height + 2.0 * outset) * scale)
+            .round()
+            .max(1.0) as u32;
+        let resources = &self.resources;
+        // SAFETY: `capture_offscreen` 在有效的 `BeginDraw`/`EndDraw` 區間內呼叫繪製函式。
+        unsafe {
+            capture_offscreen(gpu, width_px, height_px, scale * 96.0, &mut |ctx| {
+                draw_toast_into(ctx, gpu, resources, packet, wallpaper)
+            })
+        }
+    }
+
+    /// 以系統字型量測單行文字寬度 (DIP)（桌面輕量提示的版面用）。
+    #[must_use]
+    pub fn measure_text_width(
+        &self,
+        gpu: &SharedGpuDevice,
+        text: &str,
+        size: f32,
+        weight: u16,
+    ) -> f32 {
+        self.resources.measure_text_width(gpu, text, size, weight)
+    }
+
+    /// 以系統字型量測換行後的 `(最寬一行, 行數)`（見 [`PaintResourceCache::measure_wrapped_text`]）。
+    #[must_use]
+    pub fn measure_wrapped_text(
+        &self,
+        gpu: &SharedGpuDevice,
+        text: &str,
+        size: f32,
+        weight: u16,
+        max_width: f32,
+    ) -> (f32, u32) {
+        self.resources
+            .measure_wrapped_text(gpu, text, size, weight, max_width)
+    }
+
+    /// 平均各行寬度的換行量測（見 [`PaintResourceCache::measure_balanced_wrap`]）。
+    #[must_use]
+    pub fn measure_balanced_wrap(
+        &self,
+        gpu: &SharedGpuDevice,
+        text: &str,
+        size: f32,
+        weight: u16,
+        max_width: f32,
+    ) -> (f32, u32) {
+        self.resources
+            .measure_balanced_wrap(gpu, text, size, weight, max_width)
+    }
+}
+
+/// 建立離屏目標位圖，呼叫 `draw` 繪製後回讀成 BGRA 像素。
+///
+/// # Safety
+/// `draw` 只能在傳入的裝置內容上繪製（呼叫期間位於 `BeginDraw`/`EndDraw` 區間內）。
+unsafe fn capture_offscreen(
+    gpu: &SharedGpuDevice,
+    width_px: u32,
+    height_px: u32,
+    dpi: f32,
+    draw: &mut dyn FnMut(&ID2D1DeviceContext) -> Result<(), RenderError>,
+) -> Result<OffscreenFrame, RenderError> {
+    // SAFETY: 於共用 `d2d_device` 建立離屏目標位圖與 CPU-read 暫存位圖，成對呼叫 `BeginDraw`/`EndDraw` 與 `Map`/`Unmap`。
+    unsafe {
+        let ctx = gpu
+            .d2d_device
+            .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+            .map_err(|e| classify_dx_error("CreateDeviceContext(offscreen)", &e))?;
+
+        let target_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            ..Default::default()
+        };
+        let target_bmp = ctx
+            .CreateBitmap(
+                D2D_SIZE_U {
+                    width: width_px,
+                    height: height_px,
+                },
+                None,
+                0,
+                &raw const target_props,
+            )
+            .map_err(|e| classify_dx_error("CreateBitmap(target)", &e))?;
+
+        ctx.SetTarget(&target_bmp);
+        ctx.SetDpi(dpi, dpi);
+        ctx.BeginDraw();
+
+        let draw_res = draw(&ctx);
+        let end_res = ctx
+            .EndDraw(None, None)
+            .map_err(|e| classify_dx_error("EndDraw(offscreen)", &e));
+
+        draw_res?;
+        end_res?;
+
+        let staging_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        let staging = ctx
+            .CreateBitmap(
+                D2D_SIZE_U {
+                    width: width_px,
+                    height: height_px,
+                },
+                None,
+                0,
+                &raw const staging_props,
+            )
+            .map_err(|e| classify_dx_error("CreateBitmap(staging)", &e))?;
+
+        staging
+            .CopyFromBitmap(None, &target_bmp, None)
+            .map_err(|e| classify_dx_error("CopyFromBitmap", &e))?;
+
+        let mapped = staging
+            .Map(D2D1_MAP_OPTIONS_READ)
+            .map_err(|e| classify_dx_error("Map staging bitmap", &e))?;
+
+        let row_bytes = (width_px * 4) as usize;
+        let pitch = mapped.pitch as usize;
+        let mut pixels = vec![0u8; row_bytes * (height_px as usize)];
+        let src_slice = std::slice::from_raw_parts(mapped.bits, pitch * (height_px as usize));
+        for y in 0..(height_px as usize) {
+            let src_row = &src_slice[y * pitch..y * pitch + row_bytes];
+            let dst_row = &mut pixels[y * row_bytes..(y + 1) * row_bytes];
+            dst_row.copy_from_slice(src_row);
+        }
+        let _ = staging.Unmap();
+
+        Ok(OffscreenFrame {
+            width_px,
+            height_px,
+            bgra_pixels: pixels,
+        })
     }
 }
 
@@ -2371,14 +2587,20 @@ unsafe fn draw_card_shadow(
     unsafe {
         draw_shadow_layer(
             ctx,
-            width,
-            height,
+            (width, height, CARD_CORNER_RADIUS_DIP),
             ambient_blur,
             8.0 + 6.0 * lift,
             base_alpha * 0.64 + 0.12 * lift,
             16,
         )?;
-        draw_shadow_layer(ctx, width, height, 4.0, 1.0, base_alpha * 0.5, 4)
+        draw_shadow_layer(
+            ctx,
+            (width, height, CARD_CORNER_RADIUS_DIP),
+            4.0,
+            1.0,
+            base_alpha * 0.5,
+            4,
+        )
     }
 }
 
@@ -2386,29 +2608,22 @@ unsafe fn draw_card_shadow(
 ///
 /// # Safety
 /// 呼叫端必須位於有效的 Direct2D `BeginDraw` / `EndDraw` 區間內。
-unsafe fn draw_shadow_layer(
-    ctx: &ID2D1DeviceContext,
-    width: f32,
-    height: f32,
+/// [`draw_shadow_layer`] 的各層（顏色與圓角矩形；提示以它建立快取）。
+fn shadow_layers(
+    (width, height, radius): (f32, f32, f32),
     blur: f32,
     offset_y: f32,
     total_alpha: f32,
     steps: u8,
-) -> Result<(), RenderError> {
-    // 各層權重向外線性遞減，疊加後的衰減曲線近似高斯尾部
+) -> Vec<(ColorRgba, D2D1_ROUNDED_RECT)> {
     let weight_sum: f32 = (0..steps)
         .map(|i| 1.0 - f32::from(i) / f32::from(steps))
         .sum();
-    // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
-    unsafe {
-        for i in 0..steps {
+    (0..steps)
+        .map(|i| {
             let t = f32::from(i + 1) / f32::from(steps);
             let spread = blur * t;
             let weight = 1.0 - f32::from(i) / f32::from(steps);
-            let brush = make_brush(
-                ctx,
-                ColorRgba::new(0.0, 0.0, 0.0, total_alpha * weight / weight_sum),
-            )?;
             let rr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: 1.0 - spread,
@@ -2416,9 +2631,30 @@ unsafe fn draw_shadow_layer(
                     right: width - 1.0 + spread,
                     bottom: height - 1.0 + spread + offset_y,
                 },
-                radiusX: CARD_CORNER_RADIUS_DIP + spread,
-                radiusY: CARD_CORNER_RADIUS_DIP + spread,
+                radiusX: radius + spread,
+                radiusY: radius + spread,
             };
+            (
+                ColorRgba::new(0.0, 0.0, 0.0, total_alpha * weight / weight_sum),
+                rr,
+            )
+        })
+        .collect()
+}
+
+unsafe fn draw_shadow_layer(
+    ctx: &ID2D1DeviceContext,
+    size: (f32, f32, f32),
+    blur: f32,
+    offset_y: f32,
+    total_alpha: f32,
+    steps: u8,
+) -> Result<(), RenderError> {
+    // 各層權重向外線性遞減，疊加後的衰減曲線近似高斯尾部
+    for (color, rr) in shadow_layers(size, blur, offset_y, total_alpha, steps) {
+        // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
+        unsafe {
+            let brush = make_brush(ctx, color)?;
             ctx.FillRoundedRectangle(&raw const rr, &brush);
         }
     }
@@ -2664,7 +2900,7 @@ fn snap_px(value: f32, scale: f32) -> f32 {
     (value * scale).round() / scale
 }
 
-/// 繪製 Smart Stack 頁碼：卡片外側右方的半透明深色襯底與白色圓點（作用中為膠囊），
+/// 繪製 Smart Stack 頁碼：卡片外側（右方，或依 `side` 改在左方）的半透明深色襯底與白色圓點（作用中為膠囊），
 /// 任何桌布與卡片色調上對比都一致；版面見 [`crate::stack_dots`]。
 unsafe fn draw_smart_stack_indicator(
     ctx: &ID2D1DeviceContext,
@@ -2675,8 +2911,13 @@ unsafe fn draw_smart_stack_indicator(
 ) -> Result<(), RenderError> {
     let scale = dpi_scale.max(0.5);
     let alpha = indicator.alpha.clamp(0.0, 1.0);
-    let layout =
-        crate::stack_dots::layout(width_dip, height_dip, indicator.total, indicator.position);
+    let layout = crate::stack_dots::layout_on(
+        width_dip,
+        height_dip,
+        indicator.total,
+        indicator.position,
+        indicator.side,
+    );
     let cx = snap_px(layout.center_x, scale);
     let (_, top, _, bottom) = layout.platter;
     // 襯底寬度與圓點直徑的像素數同奇偶：圓點左右留白相等（不差半個像素）
@@ -2800,6 +3041,540 @@ unsafe fn draw_stack_drop_hint(
             ColorRgba::new(1.0, 1.0, 1.0, alpha),
             1,
         )
+    }
+}
+
+/// 是否要平均各行寬度：文字自己以 `\n` 分行（每行一句）時照原樣換行，不另外平均
+/// （平均會把句子從中間拆開，例如「切／換」）。
+#[must_use]
+pub fn balance_wrap(text: &str) -> bool {
+    !text.contains('\n')
+}
+
+/// 一則桌面輕量提示的繪圖快取（`FP-69`）：本體的圓角幾何與三段文字版面，在這則提示顯示期間
+/// 不變，第一幀建立後每幀重用（淡入淡出、懸停只改顏色與不透明度）。每次顯示新的提示時換一個新的。
+#[derive(Default)]
+pub struct ToastDrawCache {
+    inner: std::cell::RefCell<Option<ToastCached>>,
+}
+
+/// [`ToastDrawCache`] 的內容。
+struct ToastCached {
+    shape: windows::Win32::Graphics::Direct2D::ID2D1RoundedRectangleGeometry,
+    message: windows::Win32::Graphics::DirectWrite::IDWriteTextLayout,
+    action: Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout>,
+    detail: Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout>,
+    /// 單行文字（主文字與動作）的垂直修正 (DIP)：讓字的 em 框置中，而不是行框（`Z3`）
+    line_dy: f32,
+    /// 筆刷（每一種用途一個，每幀只 `SetColor`，不重新建立；`F5`）
+    brushes: ToastBrushes,
+    /// 投影的各層（筆刷已含該層的不透明度與本體大小，每幀直接填）
+    shadow: Vec<(ID2D1SolidColorBrush, D2D1_ROUNDED_RECT)>,
+}
+
+/// 提示每幀用到的筆刷（顏色依高對比、懸停與按下在繪製時以 `SetColor` 設定）。
+struct ToastBrushes {
+    tint: ID2D1SolidColorBrush,
+    edge: ID2D1SolidColorBrush,
+    rim: ID2D1SolidColorBrush,
+    text: ID2D1SolidColorBrush,
+    divider: ID2D1SolidColorBrush,
+    pill: ID2D1SolidColorBrush,
+    accent: ID2D1SolidColorBrush,
+    detail: ID2D1SolidColorBrush,
+}
+
+/// 把筆刷改成 `color`（不重新建立）。
+///
+/// # Safety
+/// `brush` 必須是有效的 Direct2D 筆刷。
+unsafe fn set_brush(brush: &ID2D1SolidColorBrush, color: ColorRgba) -> &ID2D1SolidColorBrush {
+    // SAFETY: 呼叫端保證筆刷有效；只改顏色。
+    let c = to_d2d_color(color);
+    unsafe { brush.SetColor(&raw const c) };
+    brush
+}
+
+impl ToastDrawCache {
+    /// 空的快取（第一幀時建立內容）。
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for ToastDrawCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToastDrawCache")
+            .field("built", &self.inner.borrow().is_some())
+            .finish()
+    }
+}
+
+/// 建立提示的幾何與文字版面（見 [`ToastDrawCache`]）。
+fn build_toast_cached(
+    ctx: &ID2D1DeviceContext,
+    gpu: &SharedGpuDevice,
+    resources: &PaintResourceCache,
+    packet: &crate::toast::ToastPacket<'_>,
+) -> Result<ToastCached, RenderError> {
+    use crate::toast::{ACTION_WEIGHT, DETAIL_SIZE, MESSAGE_SIZE, MESSAGE_WEIGHT};
+    let l = packet.layout;
+    let body = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: l.width,
+            bottom: l.height,
+        },
+        radiusX: l.radius,
+        radiusY: l.radius,
+    };
+    // SAFETY: `body` 為區域變數；工廠方法只讀取它。
+    let shape = unsafe {
+        gpu.d2d_factory
+            .CreateRoundedRectangleGeometry(&raw const body)
+    }
+    .map_err(|e| classify_dx_error("CreateRoundedRectangleGeometry(toast)", &e))?;
+    let line = |text: &str, weight: u16, r: crate::toast::ToastRect| {
+        single_line_layout(
+            gpu,
+            resources,
+            text,
+            (MESSAGE_SIZE, weight),
+            (r.right - r.left, r.bottom - r.top),
+        )
+    };
+    let message = line(packet.message, MESSAGE_WEIGHT, l.message)?;
+    let line_dy = {
+        let mut metrics =
+            [windows::Win32::Graphics::DirectWrite::DWRITE_LINE_METRICS::default(); 1];
+        let mut count = 0;
+        // SAFETY: 輸出緩衝區為區域陣列；單行版面只有一行（失敗或多行時不修正）。
+        let ok = unsafe { message.GetLineMetrics(Some(&mut metrics), &raw mut count) }.is_ok();
+        if ok && count == 1 {
+            em_box_dy(
+                l.message.bottom - l.message.top,
+                metrics[0].height,
+                metrics[0].baseline,
+                MESSAGE_SIZE,
+            )
+        } else {
+            0.0
+        }
+    };
+    let action = match (packet.action, l.action) {
+        (Some(text), Some(r)) => Some(line(text, ACTION_WEIGHT, r)?),
+        _ => None,
+    };
+    let detail = match (packet.detail, l.detail) {
+        // 以說明框的寬度換行：與量測時相同，行數一致
+        (Some(text), Some(r)) => Some(wrapped_text_layout(
+            gpu,
+            resources,
+            text,
+            DETAIL_SIZE,
+            400,
+            r.right - r.left + 0.5,
+        )?),
+        _ => None,
+    };
+    let clear = ColorRgba::new(0.0, 0.0, 0.0, 0.0);
+    // SAFETY: `ctx` 為有效 Direct2D 裝置內容（筆刷屬於同一個裝置，提示的每個繪製內容都可用）。
+    let brush = || unsafe { make_brush(ctx, clear) };
+    let brushes = ToastBrushes {
+        tint: brush()?,
+        edge: brush()?,
+        rim: brush()?,
+        text: brush()?,
+        divider: brush()?,
+        pill: brush()?,
+        accent: brush()?,
+        detail: brush()?,
+    };
+    let mut shadow = Vec::new();
+    for (blur, offset_y, total_alpha, steps) in [(10.0, 3.0, 0.30, 10), (2.0, 0.5, 0.16, 3)] {
+        for (color, rr) in shadow_layers(
+            (l.width, l.height, l.radius),
+            blur,
+            offset_y,
+            total_alpha,
+            steps,
+        ) {
+            // SAFETY: 同上。
+            shadow.push((unsafe { make_brush(ctx, color) }?, rr));
+        }
+    }
+    Ok(ToastCached {
+        shape,
+        message,
+        action,
+        detail,
+        line_dy,
+        brushes,
+        shadow,
+    })
+}
+
+/// 表意字 em 框在基線以上所佔的比例（`OpenType` 的 ideographic em box：基線上 0.88、下 0.12）。
+const EM_BOX_ASCENT: f32 = 0.88;
+
+/// 在 `box_h` 高的框中、段落垂直置中的單行文字要再移動多少，字的 em 框才會置中（`Z3`）。
+/// 行框含行距與下伸部，置中行框時中文字會偏低約 1 DIP；`line_h`／`baseline` 來自 `GetLineMetrics`。
+fn em_box_dy(box_h: f32, line_h: f32, baseline: f32, size: f32) -> f32 {
+    let line_top = (box_h - line_h) * 0.5;
+    let em_center = line_top + baseline - size * (EM_BOX_ASCENT - 0.5);
+    box_h * 0.5 - em_center
+}
+
+/// 把 1 實體像素寬的直線的 X 座標（DIP）對齊實體像素中心（`Z4`）：`m11`／`m31` 為目前轉換的
+/// 水平縮放與位移（DIP → 實體像素）。回傳 `(對齊後的 X, 1 實體像素的線寬)`。
+fn snap_hairline(x: f32, m11: f32, m31: f32) -> (f32, f32) {
+    if m11 <= 0.0 {
+        return (x, 1.0);
+    }
+    let device = (x * m11 + m31).floor() + 0.5;
+    ((device - m31) / m11, 1.0 / m11)
+}
+
+/// 單行文字版面：在 `(寬, 高)` 內靠左、垂直置中、不換行，放不下時以省略號結尾（截斷後的寬度
+/// 由 [`PaintResourceCache::measure_trimmed_width`] 量測，版面寬度與它一致，左右內距相等）。
+fn single_line_layout(
+    gpu: &SharedGpuDevice,
+    resources: &PaintResourceCache,
+    text: &str,
+    (size, weight): (f32, u16),
+    (width, height): (f32, f32),
+) -> Result<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout, RenderError> {
+    let format = cached_text_format(
+        &gpu.dwrite_factory,
+        &resources.fonts,
+        &resources.formats,
+        None,
+        size,
+        weight,
+        0,
+        true,
+    )?;
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: `wide` 在呼叫期間有效；換行設定只作用於這個新建立的版面，不影響快取中的格式。
+    unsafe {
+        let layout = gpu
+            .dwrite_factory
+            .CreateTextLayout(&wide, &format, width.max(1.0), height.max(1.0))
+            .map_err(|e| RenderError::DeviceInit(format!("CreateTextLayout(line): {e}")))?;
+        let _ = layout
+            .SetWordWrapping(windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING_NO_WRAP);
+        let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        resources
+            .fonts
+            .refine_layout(&layout, wide.len(), clamp_font_size(size), false);
+        Ok(layout)
+    }
+}
+
+/// 繪製桌面輕量提示（`FP-69`）：柔和投影、自模糊桌布上的深色半透明膠囊、白字與強調色的「復原」。
+/// 原點為表面左上角；本體內縮 [`crate::toast::SHADOW_OUTSET`]（外擴邊只畫投影，命中測試一律透傳）。
+///
+/// # Safety
+/// 呼叫端必須位於有效的 `BeginDraw` / `EndDraw` 區間內。
+unsafe fn draw_toast_into(
+    ctx: &ID2D1DeviceContext,
+    gpu: &SharedGpuDevice,
+    resources: &PaintResourceCache,
+    packet: &crate::toast::ToastPacket<'_>,
+    wallpaper: Option<&WallpaperBlurCache>,
+) -> Result<(), RenderError> {
+    let l = packet.layout;
+    let alpha = packet.alpha.clamp(0.0, 1.0);
+    // 系統字型、沒有文字陰影（提示不跟隨小工具的自訂字型）
+    resources.active_font_family.borrow_mut().clear();
+    resources.text_shadow_alpha.set(0.0);
+    // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
+    unsafe {
+        ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        ctx.Clear(Some(&D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        }));
+        if alpha <= 0.004 {
+            return Ok(());
+        }
+        let mut base = Matrix3x2::identity();
+        ctx.GetTransform(&raw mut base);
+        let outset = crate::toast::SHADOW_OUTSET;
+        // 進場：以本體中心縮放（0.97 → 1）並朝最終位置位移
+        let (cx, cy) = (packet.layout.width * 0.5, packet.layout.height * 0.5);
+        let scale = packet.scale.clamp(0.5, 1.0);
+        let entrance = Matrix3x2::translation(-cx, -cy)
+            * Matrix3x2 {
+                M11: scale,
+                M12: 0.0,
+                M21: 0.0,
+                M22: scale,
+                M31: 0.0,
+                M32: 0.0,
+            }
+            * Matrix3x2::translation(cx, cy + packet.offset_y);
+        ctx.SetTransform(&(entrance * Matrix3x2::translation(outset, outset) * base));
+        let opacity_layer = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: D2D_RECT_F {
+                left: -outset,
+                top: -outset,
+                right: l.width + outset,
+                bottom: l.height + outset,
+            },
+            geometricMask: std::mem::ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: alpha,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
+        };
+        ctx.PushLayer(&raw const opacity_layer, None);
+        let result = draw_toast_body(ctx, gpu, resources, packet, wallpaper);
+        ctx.PopLayer();
+        ctx.SetTransform(&raw const base);
+        result
+    }
+}
+
+/// [`draw_toast_into`] 的本體（座標原點為提示本體左上角）。
+///
+/// # Safety
+/// 呼叫端必須位於有效的 `BeginDraw` / `EndDraw` 區間內。
+unsafe fn draw_toast_body(
+    ctx: &ID2D1DeviceContext,
+    gpu: &SharedGpuDevice,
+    resources: &PaintResourceCache,
+    packet: &crate::toast::ToastPacket<'_>,
+    wallpaper: Option<&WallpaperBlurCache>,
+) -> Result<(), RenderError> {
+    let l = packet.layout;
+    let body = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: l.width,
+            bottom: l.height,
+        },
+        radiusX: l.radius,
+        radiusY: l.radius,
+    };
+    // 幾何與文字版面：有快取時第一幀建立、之後重用；沒有快取（離屏預覽）時這一幀建立
+    let fresh;
+    let borrowed;
+    let cached: &ToastCached = if let Some(cache) = packet.cache {
+        if cache.inner.borrow().is_none() {
+            let built = build_toast_cached(ctx, gpu, resources, packet)?;
+            *cache.inner.borrow_mut() = Some(built);
+        }
+        borrowed = cache.inner.borrow();
+        match borrowed.as_ref() {
+            Some(c) => c,
+            None => return Ok(()),
+        }
+    } else {
+        fresh = build_toast_cached(ctx, gpu, resources, packet)?;
+        &fresh
+    };
+    let shape = &cached.shape;
+    // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
+    unsafe {
+        if packet.high_contrast.is_none() {
+            for (brush, rr) in &cached.shadow {
+                ctx.FillRoundedRectangle(rr, brush);
+            }
+        }
+        // 毛玻璃：自模糊桌布裁成提示的形狀，再蓋一層深色（任何桌布上白字都清楚）
+        let tint = if let Some(hc) = packet.high_contrast {
+            hc.window
+        } else if let Some(wp) = wallpaper {
+            let mask = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: body.rect,
+                geometricMask: std::mem::ManuallyDrop::new(Some(shape.clone().into())),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
+            };
+            ctx.PushLayer(&raw const mask, None);
+            let scale = packet.dpi_scale.max(0.5);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let src = wp.source_rect_for_window(
+                packet.screen_origin_px.0,
+                packet.screen_origin_px.1,
+                (l.width * scale).round().max(1.0) as u32,
+                (l.height * scale).round().max(1.0) as u32,
+            );
+            ctx.DrawBitmap(
+                wp.bitmap(),
+                Some(&raw const body.rect),
+                1.0,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                Some(&raw const src),
+                None,
+            );
+            ctx.PopLayer();
+            let mut owned = mask;
+            std::mem::ManuallyDrop::drop(&mut owned.geometricMask);
+            std::mem::ManuallyDrop::drop(&mut owned.opacityBrush);
+            // 鮮豔的桌布上也維持中性的深灰（不偏藍、偏紅）
+            crate::toast::TINT_OVER_WALLPAPER
+        } else {
+            crate::toast::TINT_SOLID
+        };
+        let b = &cached.brushes;
+        ctx.FillGeometry(shape, set_brush(&b.tint, tint), None);
+        // 外緣暗色髮絲線（淺色桌布上的輪廓）＋內緣白色細線（深色桌布上的輪廓）
+        let edge = if let Some(hc) = packet.high_contrast {
+            hc.window_text
+        } else {
+            ColorRgba::new(0.0, 0.0, 0.0, 0.28)
+        };
+        ctx.DrawRoundedRectangle(&raw const body, set_brush(&b.edge, edge), 1.0, None);
+        if packet.high_contrast.is_none() {
+            let inner = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 1.0,
+                    top: 1.0,
+                    right: l.width - 1.0,
+                    bottom: l.height - 1.0,
+                },
+                radiusX: (l.radius - 1.0).max(0.0),
+                radiusY: (l.radius - 1.0).max(0.0),
+            };
+            let rim = set_brush(&b.rim, ColorRgba::new(1.0, 1.0, 1.0, 0.12));
+            ctx.DrawRoundedRectangle(&raw const inner, rim, 0.5, None);
+        }
+        draw_toast_texts(ctx, packet, cached);
+        Ok(())
+    }
+}
+
+/// 提示的文字：主文字、分隔線（單行時）、強調色的動作（懸停時襯淡色膠囊）與一次性說明。
+///
+/// # Safety
+/// 呼叫端必須位於有效的 `BeginDraw` / `EndDraw` 區間內。
+unsafe fn draw_toast_texts(
+    ctx: &ID2D1DeviceContext,
+    packet: &crate::toast::ToastPacket<'_>,
+    cached: &ToastCached,
+) {
+    let l = packet.layout;
+    // 深色材質上的系統藍（macOS 深色模式 `systemBlue`）；高對比用系統的連結色。按住時文字變淡
+    let accent = match packet.high_contrast {
+        Some(hc) => hc.hot_light,
+        None => crate::toast::ACCENT,
+    };
+    let accent = if packet.action_pressed {
+        ColorRgba { a: 0.55, ..accent }
+    } else {
+        accent
+    };
+    let text = packet
+        .high_contrast
+        .map_or(crate::toast::TEXT, |hc| hc.window_text);
+    let brushes = &cached.brushes;
+    let at = |r: crate::toast::ToastRect| Vector2 {
+        X: r.left,
+        Y: r.top + cached.line_dy,
+    };
+    let none = windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE;
+    // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
+    unsafe {
+        // 主文字：版面寬度即量測寬度（最寬 280 DIP，超過以省略號結尾）、垂直置中
+        ctx.DrawTextLayout(
+            at(l.message),
+            &cached.message,
+            set_brush(&brushes.text, text),
+            none,
+        );
+        let mid = f32::midpoint(l.message.top, l.message.bottom);
+        if let Some(x) = l.divider_x {
+            // 對齊實體像素：150% 時不跨兩個像素而變糊（`Z4`）
+            let mut transform = Matrix3x2::default();
+            ctx.GetTransform(&raw mut transform);
+            let (x, w) = snap_hairline(x, transform.M11, transform.M31);
+            let line = set_brush(&brushes.divider, ColorRgba { a: 0.22, ..text });
+            ctx.DrawLine(
+                Vector2 { X: x, Y: mid - 8.0 },
+                Vector2 { X: x, Y: mid + 8.0 },
+                line,
+                w,
+                None,
+            );
+        }
+        if let (Some(action), Some(label)) = (l.action, cached.action.as_ref()) {
+            if (packet.action_hover || packet.action_pressed) && packet.high_contrast.is_none() {
+                let pill = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: action.left - 8.0,
+                        top: mid - 12.0,
+                        right: action.right + 8.0,
+                        bottom: mid + 12.0,
+                    },
+                    radiusX: 12.0,
+                    radiusY: 12.0,
+                };
+                let a = if packet.action_pressed { 0.16 } else { 0.10 };
+                ctx.FillRoundedRectangle(
+                    &raw const pill,
+                    set_brush(&brushes.pill, ColorRgba::new(1.0, 1.0, 1.0, a)),
+                );
+            }
+            ctx.DrawTextLayout(at(action), label, set_brush(&brushes.accent, accent), none);
+        }
+        if let (Some(detail), Some(layout)) = (l.detail, cached.detail.as_ref()) {
+            let color = packet
+                .high_contrast
+                .map_or(crate::toast::DETAIL_TEXT, |hc| hc.window_text);
+            // 說明是多行文字：不套單行的 em 框修正
+            let origin = Vector2 {
+                X: detail.left,
+                Y: detail.top,
+            };
+            ctx.DrawTextLayout(origin, layout, set_brush(&brushes.detail, color), none);
+        }
+    }
+}
+
+/// 以系統字型建立在 `max_width` 內換行的文字版面（提示的說明；量測與繪製共用，行數一致）。
+fn wrapped_text_layout(
+    gpu: &SharedGpuDevice,
+    resources: &PaintResourceCache,
+    text: &str,
+    size: f32,
+    weight: u16,
+    max_width: f32,
+) -> Result<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout, RenderError> {
+    let format = cached_text_format(
+        &gpu.dwrite_factory,
+        &resources.fonts,
+        &resources.formats,
+        None,
+        size,
+        weight,
+        0,
+        false,
+    )?;
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: `wide` 在呼叫期間有效；換行設定只作用於這個新建立的版面，不影響快取中的格式。
+    unsafe {
+        let layout = gpu
+            .dwrite_factory
+            .CreateTextLayout(&wide, &format, max_width.max(1.0), 1000.0)
+            .map_err(|e| RenderError::DeviceInit(format!("CreateTextLayout(wrapped): {e}")))?;
+        let _ = layout
+            .SetWordWrapping(windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING_WRAP);
+        resources
+            .fonts
+            .refine_layout(&layout, wide.len(), clamp_font_size(size), false);
+        Ok(layout)
     }
 }
 
@@ -2939,6 +3714,82 @@ mod tests {
     use deskkit_common::{ThemeMode, UiNode};
 
     use super::*;
+
+    #[test]
+    fn toast_hairlines_land_on_device_pixels() {
+        // `Z4`：150% 時分隔線的中心落在實體像素中心、寬 1 實體像素
+        for (m11, m31) in [(1.0, 0.0), (1.5, 0.0), (1.5, 10.5), (2.0, 3.0)] {
+            let (x, w) = snap_hairline(120.25, m11, m31);
+            let device = x * m11 + m31;
+            assert!(((device - 0.5).fract()).abs() < 1e-3, "{m11}: {device}");
+            assert!((w * m11 - 1.0).abs() < 1e-5);
+            assert!((x - 120.25).abs() * m11 <= 1.0, "移動不超過一個像素");
+        }
+    }
+
+    #[test]
+    fn single_line_toast_text_centres_its_em_box() {
+        // `Z3`：行框（含下伸部）置中時字偏低；修正後 em 框的中心在框的正中
+        let (box_h, line_h, baseline, size) = (34.0, 18.0, 14.0, 13.0);
+        let dy = em_box_dy(box_h, line_h, baseline, size);
+        let line_top = (box_h - line_h) * 0.5 + dy;
+        let em_top = line_top + baseline - size * EM_BOX_ASCENT;
+        assert!((em_top + size * 0.5 - box_h * 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_first_stack_tip_breaks_only_between_its_sentences() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let renderer = OffscreenRenderer::new(&gpu);
+        let tip = deskkit_common::ui_copy::TOAST_FIRST_STACK_TIP;
+        assert!(!balance_wrap(tip), "自行分行的文字不另外平均");
+        let (_, lines) = renderer.measure_balanced_wrap(
+            &gpu,
+            tip,
+            crate::toast::DETAIL_SIZE,
+            400,
+            crate::toast::DETAIL_MAX_W,
+        );
+        assert_eq!(lines, 2, "每句一行，各自放得下");
+        let layout = wrapped_text_layout(
+            &gpu,
+            &renderer.resources,
+            tip,
+            crate::toast::DETAIL_SIZE,
+            400,
+            crate::toast::DETAIL_MAX_W,
+        )
+        .expect("layout");
+        let mut metrics =
+            [windows::Win32::Graphics::DirectWrite::DWRITE_LINE_METRICS::default(); 4];
+        let mut count = 0;
+        // SAFETY: 輸出緩衝區為區域陣列。
+        let _ = unsafe { layout.GetLineMetrics(Some(&mut metrics), &raw mut count) };
+        let wide: Vec<u16> = tip.encode_utf16().collect();
+        let mut start = 0usize;
+        for m in metrics.iter().take(count as usize) {
+            let first = String::from_utf16_lossy(&wide[start..(start + 1).min(wide.len())]);
+            assert_ne!(first, "換", "不從「切換」中間斷行");
+            start += m.length as usize;
+        }
+    }
+
+    #[test]
+    fn trimmed_messages_report_the_visible_width() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let renderer = OffscreenRenderer::new(&gpu);
+        let long = "已從桌面移除「全球主要城市天氣預報與空氣品質即時資訊 3」";
+        let full = renderer.resources.measure_text_width(&gpu, long, 13.0, 500);
+        let trimmed = renderer.resources.measure_trimmed_width(
+            &gpu,
+            long,
+            13.0,
+            500,
+            crate::toast::MESSAGE_MAX_W,
+        );
+        assert!(full > crate::toast::MESSAGE_MAX_W);
+        assert!(trimmed <= crate::toast::MESSAGE_MAX_W && trimmed > 200.0);
+    }
 
     #[test]
     fn warp_offscreen_renders_rounded_card_with_transparent_corners_and_valid_png() {

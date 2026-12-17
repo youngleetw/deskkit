@@ -45,7 +45,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::DesktopError;
 
-const TRAY_WINDOW_CLASS: PCWSTR = w!("DeskKitTrayControlWindowClass");
+pub(crate) const TRAY_WINDOW_CLASS: PCWSTR = w!("DeskKitTrayControlWindowClass");
 /// 系統匣控制視窗的類別名稱（第二個實例以它找到既有實例，見 [`crate::single_instance`]）。
 pub const TRAY_WINDOW_CLASS_NAME: &str = "DeskKitTrayControlWindowClass";
 /// 管理中心視窗的類別名稱（定義於 `deskkit-render` 的 `manager_center.rs`；兩者由 `deskkit-app` 的測試確認一致）。

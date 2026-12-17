@@ -42,6 +42,53 @@ pub struct Dot {
     pub emphasis: f32,
 }
 
+/// 頁碼畫在卡片的哪一側（`FP-83`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DotSide {
+    /// 卡片右側外面（預設）
+    #[default]
+    Right,
+    /// 卡片左側外面（卡片在最右欄，或右側緊貼另一個堆疊時）
+    Left,
+}
+
+/// 右側緊貼另一個堆疊的判斷距離 (DIP)：兩組頁碼會擠在同一條間隙裡，看不出屬於哪一張。
+pub const NEIGHBOUR_STACK_DIP: f32 = 24.0;
+
+/// 圓點中心的 x（卡片座標）。
+fn center_x_for(width_dip: f32, side: DotSide) -> f32 {
+    match side {
+        DotSide::Right => width_dip + OUTSIDE_OFFSET,
+        DotSide::Left => -OUTSIDE_OFFSET,
+    }
+}
+
+/// 決定頁碼畫在哪一側（純函式，宿主每次位置改變時呼叫）。
+///
+/// - `room_right_dip`：卡片右緣到工作區右緣的距離；`column_dip` 是一欄（格子＋間隙）的寬度，
+///   右邊放不下另一欄就是「最右欄」。
+/// - `stack_right_dip` / `stack_left_dip`：右側／左側最近、垂直範圍重疊的**另一個堆疊**卡片的距離
+///   （沒有時 `None`）。
+///
+/// 卡片在最右欄、或右側 [`NEIGHBOUR_STACK_DIP`] 內有另一個堆疊時畫在左側；但左側同樣緊貼另一個
+/// 堆疊、而右側不是最右欄時仍畫在右側（兩邊都擠時維持預設，不讓頁碼跳來跳去）。
+#[must_use]
+pub fn choose_side(
+    room_right_dip: f32,
+    column_dip: f32,
+    stack_right_dip: Option<f32>,
+    stack_left_dip: Option<f32>,
+) -> DotSide {
+    let rightmost = room_right_dip < column_dip;
+    let crowded_right = stack_right_dip.is_some_and(|d| d < NEIGHBOUR_STACK_DIP);
+    let crowded_left = stack_left_dip.is_some_and(|d| d < NEIGHBOUR_STACK_DIP);
+    if rightmost || (crowded_right && !crowded_left) {
+        DotSide::Left
+    } else {
+        DotSide::Right
+    }
+}
+
 /// 頁碼整組的版面。
 #[derive(Debug, Clone, PartialEq)]
 pub struct DotLayout {
@@ -105,6 +152,23 @@ fn offset_at(index: f32, position: f32) -> f32 {
     clippy::cast_sign_loss
 )]
 pub fn layout(width_dip: f32, height_dip: f32, total: usize, position: f32) -> DotLayout {
+    layout_on(width_dip, height_dip, total, position, DotSide::Right)
+}
+
+/// [`layout`]，可指定畫在哪一側。
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+pub fn layout_on(
+    width_dip: f32,
+    height_dip: f32,
+    total: usize,
+    position: f32,
+    side: DotSide,
+) -> DotLayout {
     let total = total.max(1);
     let visible = total.min(VISIBLE_DOTS);
     let max_start = (total - visible) as f32;
@@ -116,7 +180,7 @@ pub fn layout(width_dip: f32, height_dip: f32, total: usize, position: f32) -> D
     let last_edge = offset_at(end, position) + height_at(end, position) * 0.5;
     let top = (height_dip - (last_edge - first_edge)) * 0.5;
     let base = first_edge;
-    let center_x = width_dip + OUTSIDE_OFFSET;
+    let center_x = center_x_for(width_dip, side);
     let first = start.floor().max(0.0) as usize;
     let last = (end.ceil() as usize + 1).min(total - 1);
     let mut dots = Vec::with_capacity(last + 1 - first);
@@ -173,6 +237,19 @@ pub fn platter(
     total: usize,
     position: f32,
 ) -> (f32, f32, f32, f32) {
+    platter_on(width_dip, height_dip, total, position, DotSide::Right)
+}
+
+/// [`platter`]，可指定畫在哪一側。
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn platter_on(
+    width_dip: f32,
+    height_dip: f32,
+    total: usize,
+    position: f32,
+    side: DotSide,
+) -> (f32, f32, f32, f32) {
     let total = total.max(1);
     let visible = total.min(VISIBLE_DOTS);
     let max_start = (total - visible) as f32;
@@ -181,7 +258,7 @@ pub fn platter(
     let first_edge = offset_at(start, position) - height_at(start, position) * 0.5;
     let last_edge = offset_at(end, position) + height_at(end, position) * 0.5;
     let top = (height_dip - (last_edge - first_edge)) * 0.5;
-    let center_x = width_dip + OUTSIDE_OFFSET;
+    let center_x = center_x_for(width_dip, side);
     (
         center_x - PLATTER_WIDTH * 0.5,
         top - PLATTER_PAD,
@@ -200,7 +277,21 @@ pub fn member_at(
     x: f32,
     y: f32,
 ) -> Option<usize> {
-    let l = layout(width_dip, height_dip, total, position);
+    member_at_on(width_dip, height_dip, total, position, DotSide::Right, x, y)
+}
+
+/// [`member_at`]，可指定頁碼在哪一側（與繪製用同一個 `side`）。
+#[must_use]
+pub fn member_at_on(
+    width_dip: f32,
+    height_dip: f32,
+    total: usize,
+    position: f32,
+    side: DotSide,
+    x: f32,
+    y: f32,
+) -> Option<usize> {
+    let l = layout_on(width_dip, height_dip, total, position, side);
     let (left, top, right, bottom) = l.platter;
     // 點擊範圍比襯底左右各寬 3 DIP，方便點中
     if x < left - 3.0 || x > right + 3.0 || y < top || y > bottom {
@@ -316,5 +407,46 @@ mod tests {
         assert_eq!(member_at(160.0, 160.0, 3, 0.0, 168.0, last), Some(2));
         assert_eq!(member_at(160.0, 160.0, 3, 0.0, 150.0, last), None);
         assert_eq!(member_at(160.0, 160.0, 3, 0.0, 168.0, 5.0), None);
+    }
+
+    #[test]
+    fn left_side_dots_mirror_the_right_side_and_stay_clickable() {
+        let right = layout(160.0, 160.0, 3, 1.0);
+        let left = layout_on(160.0, 160.0, 3, 1.0, DotSide::Left);
+        assert!((left.center_x + OUTSIDE_OFFSET).abs() < 0.001);
+        assert!((left.platter.2 - right.platter.2 + 160.0 + 2.0 * OUTSIDE_OFFSET).abs() < 0.001);
+        assert_eq!(left.dots, right.dots, "垂直排列與右側相同");
+        assert_eq!(
+            platter_on(160.0, 160.0, 3, 1.0, DotSide::Left),
+            left.platter
+        );
+        let y = left.dots[2].center_y;
+        assert_eq!(
+            member_at_on(160.0, 160.0, 3, 1.0, DotSide::Left, -6.0, y),
+            Some(2)
+        );
+        // 左側頁碼時右側不再接收點擊
+        assert_eq!(
+            member_at_on(160.0, 160.0, 3, 1.0, DotSide::Left, 166.0, y),
+            None
+        );
+    }
+
+    #[test]
+    fn dots_move_left_in_the_rightmost_column_or_next_to_another_stack() {
+        let column = 88.0;
+        assert_eq!(choose_side(300.0, column, None, None), DotSide::Right);
+        // 最右欄
+        assert_eq!(choose_side(20.0, column, None, None), DotSide::Left);
+        // 右側 16 DIP 有另一個堆疊
+        assert_eq!(choose_side(300.0, column, Some(16.0), None), DotSide::Left);
+        assert_eq!(choose_side(300.0, column, Some(40.0), None), DotSide::Right);
+        // 兩側都緊貼堆疊：維持右側
+        assert_eq!(
+            choose_side(300.0, column, Some(16.0), Some(16.0)),
+            DotSide::Right
+        );
+        // 最右欄一律左側
+        assert_eq!(choose_side(10.0, column, None, Some(16.0)), DotSide::Left);
     }
 }

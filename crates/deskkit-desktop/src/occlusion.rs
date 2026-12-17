@@ -12,8 +12,10 @@ use windows::Win32::UI::Shell::{
     QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowRect, IsWindowVisible,
+    GetClassNameW, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible,
 };
+
+use crate::grid::RectI32;
 
 /// 螢幕識別代碼（封裝 Win32 `HMONITOR` 數值，供單螢幕獨立休眠追蹤）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -139,5 +141,139 @@ pub fn is_desktop_foreground() -> bool {
                 | "DeskKitMacOSManagerWindowClass"
                 | "DeskKitTrayControlWindowClass"
         )
+    }
+}
+
+/// 前景視窗與某個螢幕矩形的關係（桌面輕量提示據此決定是否顯示，`FP-69`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForegroundCover {
+    /// 前景是桌面、工作列、DeskKit 的小工具，或其他程式的視窗沒有蓋到這個矩形
+    Clear,
+    /// 前景是 DeskKit 管理中心
+    Manager,
+    /// 其他程式的視窗蓋住（部分）這個矩形
+    OtherApp,
+}
+
+/// 依前景視窗的類別與矩形分類（純函式，可測試）。`fg_rect` 為前景視窗的螢幕矩形。
+#[must_use]
+pub fn classify_foreground(class_name: &str, fg_rect: RectI32, target: RectI32) -> ForegroundCover {
+    use crate::{actions, drop_preview, manager_dialog, toast_window, tray, window};
+    // DeskKit 自己的介面在前景：管理中心與便條輸入框是使用者正在操作的視窗（提示不浮在上面）；
+    // 卡片、提示、拖移落點預覽與系統匣控制視窗屬於桌面本身
+    if class_name == tray::MANAGER_WINDOW_CLASS_NAME
+        || class_name == manager_dialog::MANAGER_DIALOG_CLASS_NAME
+        || class_name == actions::NOTE_DIALOG_CLASS_NAME
+    {
+        return ForegroundCover::Manager;
+    }
+    let desktop_own = [
+        window::WIDGET_WINDOW_CLASS_NAME,
+        toast_window::TOAST_WINDOW_CLASS_NAME,
+        drop_preview::DROP_PREVIEW_CLASS_NAME,
+        tray::TRAY_WINDOW_CLASS_NAME,
+    ];
+    // Windows 桌面與工作列
+    let shell = [
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+    ];
+    if desktop_own.contains(&class_name) || shell.contains(&class_name) {
+        ForegroundCover::Clear
+    } else if fg_rect.intersects(target) {
+        ForegroundCover::OtherApp
+    } else {
+        ForegroundCover::Clear
+    }
+}
+
+/// 前景視窗是否蓋住 `target`（螢幕實體像素）：一次 `GetForegroundWindow` 加類別名稱與矩形查詢，
+/// 呼叫端自行節流（提示每 250 ms 檢查一次）。最小化或隱藏的前景視窗不算。
+#[must_use]
+pub fn foreground_cover(target: RectI32) -> ForegroundCover {
+    // SAFETY: 唯讀查詢前景視窗的類別、可見性與矩形，不修改系統狀態；緩衝區為區域變數。
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
+            return ForegroundCover::Clear;
+        }
+        let mut class_buf = [0u16; 64];
+        let len = GetClassNameW(fg, &mut class_buf);
+        let class_name =
+            String::from_utf16_lossy(&class_buf[..usize::try_from(len.max(0)).unwrap_or(0)]);
+        let mut r = RECT::default();
+        if GetWindowRect(fg, &raw mut r).is_err() {
+            return ForegroundCover::Clear;
+        }
+        let fg_rect = RectI32::new(r.left, r.top, r.right - r.left, r.bottom - r.top);
+        classify_foreground(&class_name, fg_rect, target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_other_apps_over_the_card_cover_it() {
+        let card = RectI32::new(100, 100, 200, 200);
+        let over = RectI32::new(0, 0, 800, 600);
+        let away = RectI32::new(1000, 0, 400, 400);
+        assert_eq!(
+            classify_foreground("Notepad", over, card),
+            ForegroundCover::OtherApp
+        );
+        assert_eq!(
+            classify_foreground("Notepad", away, card),
+            ForegroundCover::Clear
+        );
+        assert_eq!(
+            classify_foreground("WorkerW", over, card),
+            ForegroundCover::Clear
+        );
+        assert_eq!(
+            classify_foreground("DeskKitMacOSManagerWindowClass", away, card),
+            ForegroundCover::Manager
+        );
+        assert_eq!(
+            classify_foreground("DeskKitTransientNoteDialogClass", away, card),
+            ForegroundCover::Manager
+        );
+        assert_eq!(
+            classify_foreground("DeskKitDropPreviewClass", over, card),
+            ForegroundCover::Clear
+        );
+    }
+
+    #[test]
+    fn exported_class_names_match_the_registered_classes() {
+        use crate::{actions, drop_preview, manager_dialog, toast_window, tray, window};
+        let pairs = [
+            (
+                window::WIDGET_WINDOW_CLASS,
+                window::WIDGET_WINDOW_CLASS_NAME,
+            ),
+            (
+                toast_window::TOAST_WINDOW_CLASS,
+                toast_window::TOAST_WINDOW_CLASS_NAME,
+            ),
+            (tray::TRAY_WINDOW_CLASS, tray::TRAY_WINDOW_CLASS_NAME),
+            (
+                drop_preview::DROP_PREVIEW_CLASS,
+                drop_preview::DROP_PREVIEW_CLASS_NAME,
+            ),
+            (actions::NOTE_DIALOG_CLASS, actions::NOTE_DIALOG_CLASS_NAME),
+            (
+                manager_dialog::MANAGER_WINDOW_CLASS,
+                manager_dialog::MANAGER_DIALOG_CLASS_NAME,
+            ),
+        ];
+        for (registered, exported) in pairs {
+            // SAFETY: `w!` 產生的常數字串以 NUL 結尾，於整個程式期間有效。
+            let name = unsafe { registered.to_string() }.unwrap_or_default();
+            assert_eq!(name, exported);
+        }
     }
 }

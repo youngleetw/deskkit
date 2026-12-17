@@ -308,6 +308,12 @@ impl WidgetAnimator {
         )
     }
 
+    /// 換成員（或到底回彈）的內容轉場是否仍在進行（`FP-78`：轉場中收到的堆疊變更排隊到結束後）。
+    #[must_use]
+    pub const fn content_transition_active(&self) -> bool {
+        self.content_transition.is_some()
+    }
+
     fn retarget(
         scalar: &mut SmoothScalar,
         on: bool,

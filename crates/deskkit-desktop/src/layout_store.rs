@@ -146,6 +146,9 @@ pub struct PersistedLayout {
     /// 同格小工具堆疊組清單（`SC-14a` Smart Stack 持久化格式）
     #[serde(default)]
     pub smart_stacks: Vec<SmartStackGroup>,
+    /// 第一次疊成堆疊時的一次性操作說明是否已顯示過（`FP-69`）
+    #[serde(default)]
+    pub stack_tip_shown: bool,
     /// 便條 / 待辦清單持久化項目（供 `widget-notes` 重啟後自動還原）
     #[serde(default)]
     pub notes: Vec<String>,
@@ -188,6 +191,7 @@ impl Default for PersistedLayout {
             sonoma_fade: false,
             onboarding_completed: false,
             smart_stacks: Vec::new(),
+            stack_tip_shown: false,
             notes: Vec::new(),
             widget_tone: WidgetToneConfig::default(),
             widget_tones: HashMap::new(),
