@@ -427,3 +427,40 @@ fn remaining_time_is_smoothed_and_hidden_when_unknown() {
     let rate = super::smooth_rate(Some(1_000_000.0), 4_000_000.0);
     assert!((rate - 1_900_000.0).abs() < 1.0);
 }
+
+/// 喚醒計畫（`FP-11`）：主迴圈沒有固定喚醒，自動檢查、下載進度與「N 分鐘前」都要給出確切的到期時間。
+#[test]
+fn next_due_covers_auto_check_progress_and_the_minute_label() {
+    let root = temp_root("next-due");
+    let mut svc = service(&root, Fake::new(None, false), true);
+    let now = Instant::now();
+    // 限時執行與壓測（`auto_allowed = false`）：管理中心關著時沒有任何到期時間
+    assert_eq!(svc.next_due(now, false), None);
+    // 允許自動檢查、從沒檢查過：啟動 90 秒後才檢查
+    svc.auto_allowed = true;
+    svc.prefs.last_check_unix = 0;
+    assert_eq!(
+        svc.next_due(now, false),
+        Some(svc.started + AUTO_CHECK_STARTUP_DELAY)
+    );
+    // 剛檢查過：約 24 小時後
+    svc.prefs.last_check_unix = now_unix();
+    let due = svc.next_due(now, false).expect("daily check");
+    assert!(due + Duration::from_secs(2) >= now + AUTO_CHECK_INTERVAL);
+    // 關閉自動檢查：沒有到期時間；管理中心開著且顯示「剛剛檢查」時等到下一個整分
+    svc.prefs.auto_check = false;
+    assert_eq!(svc.next_due(now, false), None);
+    svc.state = UpdateState::UpToDate {
+        checked_unix: now_unix(),
+    };
+    let minute = svc.next_due(now, true).expect("minute label");
+    assert!(minute > now && minute <= now + Duration::from_secs(60));
+    // 背景工作中：結果由背景執行緒叫醒；只有管理中心開著且在下載時以進度間隔更新
+    let (_tx, rx) = mpsc::channel();
+    svc.job = Some(rx);
+    assert_eq!(svc.next_due(now, true), None);
+    svc.progress = Some(Arc::new(DownloadProgress::default()));
+    assert_eq!(svc.next_due(now, true), Some(now + PROGRESS_REFRESH));
+    assert_eq!(svc.next_due(now, false), None);
+    let _ = fs::remove_dir_all(&root);
+}
