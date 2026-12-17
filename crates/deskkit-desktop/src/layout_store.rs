@@ -140,6 +140,9 @@ pub struct PersistedLayout {
     /// 是否啟用 macOS Sonoma 行為：前景開啟應用程式視窗時自動柔和單色化小工具，回到桌面即恢復鮮明（`SC-16a`）
     #[serde(default)]
     pub sonoma_fade: bool,
+    /// 「強調色：跟隨系統」（預設）；`false` 為固定 DeskKit 藍（`FP-23`）
+    #[serde(default = "default_true")]
+    pub accent_follows_system: bool,
     /// 是否已完成首次啟動引導（`P1-04` / `SC-13`）
     #[serde(default)]
     pub onboarding_completed: bool,
@@ -189,6 +192,7 @@ impl Default for PersistedLayout {
             widget_prefs: WidgetPreferences::default(),
             monitor_layouts: HashMap::new(),
             sonoma_fade: false,
+            accent_follows_system: true,
             onboarding_completed: false,
             smart_stacks: Vec::new(),
             stack_tip_shown: false,
@@ -619,6 +623,22 @@ mod tests {
             resolve_effective_theme(false, Light, false, true),
             HighContrast
         );
+    }
+
+    #[test]
+    fn accent_choice_defaults_to_follow_system_and_round_trips() {
+        // FP-23：沒有 accent_follows_system 的 v3 設定檔讀成「跟隨系統」
+        let old = r#"{"schema_version": 3, "locked": false, "theme": "light"}"#;
+        let parsed = parse_and_migrate_layout(old).expect("v3 parses");
+        assert!(parsed.accent_follows_system);
+        // 選了「DeskKit 藍」存檔後讀回仍是 false
+        let chosen = PersistedLayout {
+            accent_follows_system: false,
+            ..PersistedLayout::default()
+        };
+        let saved = serde_json::to_string(&chosen).expect("serialize");
+        let round = parse_and_migrate_layout(&saved).expect("round trip");
+        assert!(!round.accent_follows_system);
     }
 
     #[test]

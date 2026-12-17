@@ -143,6 +143,96 @@ pub fn over(top: ColorRgba, under: ColorRgba) -> ColorRgba {
     )
 }
 
+/// 懸停時「復原」的文字往遠離膠囊的方向（深色材質提亮、淺色材質壓暗）混合的比例（跟隨 Windows
+/// 強調色時，比照 [`DARK`]／[`LIGHT`] 調校過的懸停色）。
+const ACCENT_HOVER_SHIFT: f32 = 0.35;
+/// 按住時的混合比例。
+const ACCENT_PRESSED_SHIFT: f32 = 0.5;
+
+/// 材質對比度最差的底色：深色材質疊在（模糊後的）純白桌布上，淺色材質疊在純黑桌布上。
+fn worst_case_backdrop(m: &ToastMaterial, light: bool) -> ColorRgba {
+    let wallpaper = if light {
+        ColorRgba::new(0.0, 0.0, 0.0, 1.0)
+    } else {
+        ColorRgba::new(1.0, 1.0, 1.0, 1.0)
+    };
+    over(m.tint_over_wallpaper, wallpaper)
+}
+
+/// 以 Windows 強調色取代材質的「復原」三種顏色（`FP-23` × `FP-97`，純函式）：平常、懸停、按住各自以
+/// 對比度守門只調整明度，在材質最壞的底色（含懸停與按住的膠囊）上仍 ≥ 4.5:1；懸停與按住時文字再往
+/// 遠離膠囊的方向移一些，與調校過的藍色相同有回饋。`system` 為 `None` 時原樣回傳。
+#[must_use]
+pub fn with_system_accent(
+    m: ToastMaterial,
+    light: bool,
+    system: Option<ColorRgba>,
+) -> ToastMaterial {
+    use deskkit_common::system_prefs::{MIN_TEXT_CONTRAST, ensure_contrast};
+    let Some(system) = system else {
+        return m;
+    };
+    let base = ColorRgba { a: 1.0, ..system };
+    let bg = worst_case_backdrop(&m, light);
+    let toward = if light {
+        ColorRgba::new(0.0, 0.0, 0.0, 1.0)
+    } else {
+        ColorRgba::new(1.0, 1.0, 1.0, 1.0)
+    };
+    let (hover_pill, _) = action_colors(&m, true, false);
+    let (pressed_pill, _) = action_colors(&m, true, true);
+    let shifted = |amount: f32, pill: Option<ColorRgba>| {
+        let under = pill.map_or(bg, |p| over(p, bg));
+        ensure_contrast(
+            over(
+                ColorRgba {
+                    a: amount,
+                    ..toward
+                },
+                base,
+            ),
+            under,
+            MIN_TEXT_CONTRAST,
+        )
+    };
+    ToastMaterial {
+        accent: ensure_contrast(base, bg, MIN_TEXT_CONTRAST),
+        accent_hover: shifted(ACCENT_HOVER_SHIFT, hover_pill),
+        accent_pressed: shifted(ACCENT_PRESSED_SHIFT, pressed_pill),
+        ..m
+    }
+}
+
+/// 卡片主題對應的材質，強調色跟隨系統且讀得到 Windows 強調色時「復原」改用它（深色材質用淺一階
+/// `AccentLight1`，與 Windows 深色外觀相同）；否則為調校過的 [`DARK`]／[`LIGHT`]。結果依系統偏好
+/// 版本號快取，提示的每個影格不重跑對比度搜尋（主迴圈只在顯示、換主題與系統偏好改變時取用）。
+#[must_use]
+pub fn themed_material(light: bool) -> ToastMaterial {
+    use deskkit_common::system_prefs;
+    thread_local! {
+        static CACHE: std::cell::Cell<[Option<(u64, ToastMaterial)>; 2]> =
+            const { std::cell::Cell::new([None, None]) };
+    }
+    let generation = system_prefs::generation();
+    let slot = usize::from(light);
+    if let Some((cached_gen, m)) = CACHE.with(std::cell::Cell::get)[slot] {
+        if cached_gen == generation {
+            return m;
+        }
+    }
+    let m = with_system_accent(
+        material(light),
+        light,
+        system_prefs::system_accent_for(!light),
+    );
+    CACHE.with(|c| {
+        let mut entries = c.get();
+        entries[slot] = Some((generation, m));
+        c.set(entries);
+    });
+    m
+}
+
 /// 主文字字級 (DIP)。
 pub const MESSAGE_SIZE: f32 = 13.0;
 /// 主文字字重。
@@ -785,6 +875,47 @@ mod tests {
         let (cx, cy) = ((SHADOW_OUTSET + 50.0) * 2.0, (SHADOW_OUTSET + 20.0) * 2.0);
         assert!((cx.mul_add(m11, dx) - cx).abs() < 1e-3);
         assert!((cy.mul_add(m22, dy) - (cy + 8.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn system_accent_on_either_material_keeps_every_contrast_on_any_wallpaper() {
+        // `FP-23` × `FP-97`：Windows 強調色（深藍、深綠、橘、黃）換上兩種材質後，「復原」的平常、
+        // 懸停與按住在純白、純黑與鮮豔桌布上仍 ≥ 4.5:1
+        assert_eq!(with_system_accent(DARK, false, None), DARK);
+        assert_eq!(with_system_accent(LIGHT, true, None), LIGHT);
+        for accent in [
+            ColorRgba::new(0.0, 0.12, 0.35, 1.0),
+            ColorRgba::new(0.06, 0.49, 0.06, 1.0),
+            ColorRgba::new(1.0, 0.55, 0.0, 1.0),
+            ColorRgba::new(1.0, 0.73, 0.0, 1.0),
+        ] {
+            for (mode, light, m) in [("深色", false, DARK), ("淺色", true, LIGHT)] {
+                let themed = with_system_accent(m, light, Some(accent));
+                // 只換「復原」的顏色，材質本身不變
+                assert_eq!(themed.tint_over_wallpaper, m.tint_over_wallpaper);
+                assert_eq!(themed.text, m.text);
+                for wp in [WHITE, BLACK].into_iter().chain(VIVID) {
+                    for (name, r) in contrasts(themed, wp) {
+                        assert!(
+                            r >= 4.49,
+                            "{mode}材質 {accent:?} {name} 在 {wp:?} 上對比 {r:.2}"
+                        );
+                    }
+                }
+                // 懸停與按住時文字往遠離膠囊的方向移（有回饋）
+                let lum = luminance;
+                if light {
+                    assert!(lum(themed.accent_hover) <= lum(themed.accent));
+                    assert!(lum(themed.accent_pressed) <= lum(themed.accent_hover));
+                } else {
+                    assert!(lum(themed.accent_hover) >= lum(themed.accent));
+                    assert!(lum(themed.accent_pressed) >= lum(themed.accent_hover));
+                }
+            }
+        }
+        // 深色材質上本來就夠亮的橘色維持原色
+        let orange = ColorRgba::new(1.0, 0.55, 0.0, 1.0);
+        assert_eq!(with_system_accent(DARK, false, Some(orange)).accent, orange);
     }
 
     const MS: fn(u64) -> Duration = Duration::from_millis;

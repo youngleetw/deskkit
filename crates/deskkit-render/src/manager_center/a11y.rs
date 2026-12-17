@@ -256,6 +256,7 @@ fn hit_key(hit: &HitId) -> String {
         HitId::MaximizeButton => "maximize".to_string(),
         HitId::NavTab(tab) => format!("row:{tab}"),
         HitId::ThemeSeg(i) => format!("theme:{i}"),
+        HitId::AccentSeg(i) => format!("accent:{i}"),
         HitId::ToggleLocked => "locked".to_string(),
         HitId::ToggleHidden => "hidden".to_string(),
         HitId::ToggleSonomaFade => "fade".to_string(),
@@ -1042,6 +1043,18 @@ fn describe(ui: &ManagerUiState, hit: &HitId) -> Description {
         }
         return d;
     }
+    if let HitId::AccentSeg(i) = hit {
+        let labels = &deskkit_common::ui_copy::ACCENT_CHOICE_LABELS;
+        let selected = (*i == 0) == ui.accent_follows_system;
+        return Description::radio(
+            labels.get(*i).copied().unwrap_or_default(),
+            selected,
+            radio_group(
+                "group:accent".to_string(),
+                deskkit_common::ui_copy::LABEL_ACCENT_COLOR,
+            ),
+        );
+    }
     describe_system_toggle(ui, hit)
         .or_else(|| describe_gallery(ui, hit))
         .or_else(|| describe_category_control(ui, hit))
@@ -1241,9 +1254,9 @@ fn text_item(zone: &InfoZone, region: Region) -> A11yItem {
     }
 }
 
-/// 側邊欄頂端（進場位移）。
+/// 側邊欄頂端（進場位移；與繪製共用，減少動態時為 0）。
 fn slide_y(ui: &ManagerUiState) -> f32 {
-    (1.0 - ui.entrance.current) * 10.0
+    super::entrance_slide_y(ui)
 }
 
 /// 側邊欄：固定分頁 + 每個小工具一頁（依「顯示中」「未顯示」分組排序，分組小標為文字；
@@ -2171,6 +2184,7 @@ default = ""
             locked: true,
             hidden_all: false,
             sonoma_fade: false,
+            accent_follows_system: true,
             topology_summary: String::new(),
             health_summary: String::new(),
             wireless_summary: String::new(),

@@ -53,8 +53,8 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT,
     COLOR_WINDOW, COLOR_WINDOWTEXT, GetMonitorInfoW, GetSysColor, HDC, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MonitorFromPoint, MonitorFromWindow, SYS_COLOR_INDEX, ScreenToClient, SetBkColor,
-    SetTextColor,
+    MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, SYS_COLOR_INDEX,
+    ScreenToClient, SetBkColor, SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -65,19 +65,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-    GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW,
-    IsIconic, IsWindowVisible, IsZoomed, KillTimer, LWA_ALPHA, LoadCursorW, LoadIconW, MINMAXINFO,
-    MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
-    RegisterClassExW, SHOW_WINDOW_CMD, SIZE_MINIMIZED, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE, WM_ACTIVATE,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DPICHANGED, WM_DROPFILES,
-    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
-    WM_NCCREATE, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE,
-    WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, IDC_ARROW, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LWA_ALPHA, LoadCursorW,
+    LoadIconW, MINMAXINFO, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, PostMessageW,
+    QS_ALLINPUT, RegisterClassExW, SHOW_WINDOW_CMD, SIZE_MINIMIZED, SM_CXSCREEN, SM_CYSCREEN,
+    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE,
+    SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
+    ShowWindow, TranslateMessage, WA_INACTIVE, WINDOWPLACEMENT, WM_ACTIVATE, WM_CAPTURECHANGED,
+    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
+    WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_TIMER,
+    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
@@ -136,6 +137,10 @@ const DESKTOP_TICK_TIMER_ID: usize = 9002;
 /// 小工具庫緊湊縮圖懸停停留 260 ms 後觸發 Quick Look 放大預覽的單次計時器（避免掃過誤彈，對應 P1-2）。
 const HOVER_PREVIEW_TIMER_ID: usize = 9003;
 const HOVER_PREVIEW_DWELL_MS: u32 = 260;
+/// 系統偏好／倍率變更遇到 `WindowRuntime` 借用中（重入）時的重試計時器（`FP-23`）：保留「已投遞」
+/// 旗標，稍後再投遞一次，不遺失這次變更，也不會在模態迴圈中忙碌重投。
+const PREFS_RETRY_TIMER_ID: usize = 9004;
+const PREFS_RETRY_MS: u32 = 50;
 /// `DWMSBT_NONE`：不要系統背景材質。
 const DWMSBT_NONE: u32 = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -451,6 +456,8 @@ pub struct ManagerCenterInput {
     pub hidden_all: bool,
     /// 是否啟用 macOS Sonoma 前景視窗開啟時自動淡化／單色低干擾行為
     pub sonoma_fade: bool,
+    /// 「強調色：跟隨系統」（`false` 為固定 DeskKit 藍；`FP-23`）
+    pub accent_follows_system: bool,
     /// 多螢幕拓撲與解析度摘要
     pub topology_summary: String,
     /// 引擎自我健康監控摘要
@@ -558,6 +565,8 @@ pub struct ManagerCenterResult {
     pub hidden_all: bool,
     /// 是否啟用 macOS Sonoma 前景自動淡化行為
     pub sonoma_fade: bool,
+    /// 「強調色：跟隨系統」（`false` 為固定 DeskKit 藍；`FP-23`）
+    pub accent_follows_system: bool,
     /// 是否要求依多螢幕重新排列
     pub reset_layout: bool,
     /// 各小工具獨立更新結果（各自寫回獨立設定檔 `configs/<widget-id>.toml`）
@@ -766,6 +775,8 @@ enum HitId {
     MaximizeButton,
     NavTab(usize),
     ThemeSeg(usize),
+    /// 「強調色」分段（0 跟隨系統、1 DeskKit 藍；`FP-23`）
+    AccentSeg(usize),
     ToggleLocked,
     ToggleHidden,
     ToggleSonomaFade,
@@ -933,6 +944,12 @@ impl SpringVal {
         self.target = target;
     }
 
+    /// 直接到位（減少動態時取代彈簧過渡）。
+    const fn snap(&mut self) {
+        self.current = self.target;
+        self.velocity = 0.0;
+    }
+
     fn step(&mut self, dt: f32, omega: f32) -> bool {
         let delta = self.current - self.target;
         if delta.abs() < 0.002 && self.velocity.abs() < 0.02 {
@@ -954,6 +971,14 @@ impl SpringVal {
             true
         }
     }
+}
+
+/// 減少動態時，開關與復原卡片淡出改用的彈簧角頻率（約 80 ms 內到位，不再是明顯的滑動）。
+const REDUCED_MOTION_OMEGA: f32 = 60.0;
+
+/// 減少動態時仍保留短暫過渡（不直接跳到位）的彈簧：小工具開關與復原卡片的淡出／收合。
+fn keeps_short_motion(key: &str) -> bool {
+    key.starts_with("w_en:") || key == RECOVERY_SPRING || key == RECOVERY_HEIGHT_SPRING
 }
 
 /// 計算系統固定區分頁（`0..MANAGER_FIRST_WIDGET_TAB`）的邏輯 Y 座標。
@@ -1224,6 +1249,8 @@ struct ManagerUiState {
     locked: bool,
     hidden_all: bool,
     sonoma_fade: bool,
+    /// 強調色跟隨 Windows（否則固定 DeskKit 藍；`FP-23`）
+    accent_follows_system: bool,
     reset_layout: bool,
     topology_summary: String,
     health_summary: String,
@@ -1281,6 +1308,7 @@ struct ManagerUiState {
     sidebar_sys_pill_y: SpringVal,
     sidebar_widget_pill_y: SpringVal,
     theme_seg_x: SpringVal,
+    accent_seg_x: SpringVal,
     toggle_locked_anim: SpringVal,
     toggle_hidden_anim: SpringVal,
     toggle_sonoma_anim: SpringVal,
@@ -1379,6 +1407,11 @@ struct ManagerUiState {
     window_maximized: bool,
     /// 最近一次非最大化狀態下的視窗大小（DIP），供關閉或還原時持久化記憶
     restored_window_dip: (f32, f32),
+    /// 使用者選的視窗大小（DIP；寫入設定檔）。文字大小放大後夾進工作區的大小只影響本次視窗，
+    /// 不會覆寫這個值，文字大小調回來時視窗回到原本的大小
+    preferred_window_dip: (f32, f32),
+    /// 目前的捲動是鍵盤移動焦點造成的（減少動態時直接到位；滑鼠滾輪的平滑捲動不受影響）
+    keyboard_scrolling: bool,
     /// 本幀小工具庫中被懸停或鍵盤聚焦的縮圖 `(widget_idx, size, anchor_rect)`（供繪製放大預覽彈層，對應 B2）
     gallery_hover_card: Option<(usize, WidgetSize, crate::focus::FocusRect)>,
     /// 游標停留在緊湊縮圖已達停留門檻（260 ms），可顯示 Quick Look 放大預覽（對應 P1-2）
@@ -1529,6 +1562,7 @@ impl ManagerUiState {
             locked: input.locked,
             hidden_all: input.hidden_all,
             sonoma_fade: input.sonoma_fade,
+            accent_follows_system: input.accent_follows_system,
             reset_layout: false,
             topology_summary: input.topology_summary.clone(),
             health_summary: input.health_summary.clone(),
@@ -1581,6 +1615,7 @@ impl ManagerUiState {
             theme_seg_x: SpringVal::new(
                 theme_to_seg_index(input.theme_follows_system, input.theme) as f32,
             ),
+            accent_seg_x: SpringVal::new(accent_to_seg_index(input.accent_follows_system)),
             toggle_locked_anim: SpringVal::new(if input.locked { 1.0 } else { 0.0 }),
             toggle_hidden_anim: SpringVal::new(if input.hidden_all { 1.0 } else { 0.0 }),
             toggle_sonoma_anim: SpringVal::new(if input.sonoma_fade { 1.0 } else { 0.0 }),
@@ -1643,6 +1678,8 @@ impl ManagerUiState {
             window_height_dip: init_win_h,
             window_maximized: false,
             restored_window_dip: (init_win_w, init_win_h),
+            preferred_window_dip: (init_win_w, init_win_h),
+            keyboard_scrolling: false,
             gallery_hover_card: None,
             hover_preview_ready: false,
         }
@@ -1773,6 +1810,8 @@ impl ManagerUiState {
         #[allow(clippy::cast_precision_loss)]
         self.theme_seg_x
             .set(theme_to_seg_index(self.theme_follows_system, self.preferred_theme) as f32);
+        self.accent_seg_x
+            .set(accent_to_seg_index(self.accent_follows_system));
         self.toggle_locked_anim
             .set(if self.locked { 1.0 } else { 0.0 });
         self.toggle_hidden_anim
@@ -1869,6 +1908,37 @@ impl ManagerUiState {
         self.animating = true;
     }
 
+    /// 系統關閉「動畫效果」（`FP-23`）：頁面滑入、側邊欄選取膠囊、分段滑塊、開關圓鈕與卡片
+    /// 收合全部直接到位；只保留淡入淡出（`entrance`／`content_alpha` 的透明度）與捲動。
+    ///
+    /// 開關圓鈕與復原卡片的淡出／收合不在此列：它們改以 [`REDUCED_MOTION_OMEGA`] 快速完成
+    /// （約 80 ms），保留「狀態改變了」的回饋而不產生明顯位移。
+    fn snap_motion(&mut self) {
+        for spring in [
+            &mut self.content_slide_y,
+            &mut self.theme_seg_x,
+            &mut self.accent_seg_x,
+        ] {
+            spring.snap();
+        }
+        // 側邊欄膠囊的目標在這裡才確定（`step_animations` 之後才會 `set`），直接建在目標位置
+        if self.active_tab < MANAGER_FIRST_WIDGET_TAB {
+            self.sidebar_sys_pill_y = SpringVal::new(sidebar_sys_y(self.active_tab));
+        } else {
+            self.sidebar_widget_pill_y =
+                SpringVal::new(sidebar_widget_local_y(&self.sidebar, self.active_tab));
+        }
+        for (key, spring) in &mut self.springs {
+            if !keeps_short_motion(key) {
+                spring.snap();
+            }
+        }
+        if self.keyboard_scrolling {
+            self.content_scroll.snap();
+            self.sidebar_scroll.snap();
+        }
+    }
+
     fn step_animations(&mut self, now: Instant) -> bool {
         let dt = now
             .saturating_duration_since(self.last_frame)
@@ -1876,13 +1946,19 @@ impl ManagerUiState {
             .clamp(0.001, 0.06);
         self.last_frame = now;
         self.sync_targets();
+        let reduce = deskkit_common::system_prefs::reduce_motion();
+        if reduce {
+            self.snap_motion();
+        }
+        let toggle_omega = if reduce { REDUCED_MOTION_OMEGA } else { 24.0 };
 
         let mut active = false;
         active |= self.entrance.step(dt, 20.0);
         active |= self.content_alpha.step(dt, 22.0);
         active |= self.content_slide_y.step(dt, 24.0);
-        active |= self.sidebar_scroll.step(dt, 28.0);
-        active |= self.content_scroll.step(dt, 28.0);
+        let scrolling = self.sidebar_scroll.step(dt, 28.0) | self.content_scroll.step(dt, 28.0);
+        self.keyboard_scrolling &= scrolling;
+        active |= scrolling;
         if self.active_tab < MANAGER_FIRST_WIDGET_TAB {
             self.sidebar_sys_pill_y.set(sidebar_sys_y(self.active_tab));
             active |= self.sidebar_sys_pill_y.step(dt, 28.0);
@@ -1892,13 +1968,15 @@ impl ManagerUiState {
             active |= self.sidebar_widget_pill_y.step(dt, 28.0);
         }
         active |= self.theme_seg_x.step(dt, 24.0);
-        active |= self.toggle_locked_anim.step(dt, 24.0);
-        active |= self.toggle_hidden_anim.step(dt, 24.0);
-        active |= self.toggle_sonoma_anim.step(dt, 24.0);
-        active |= self.toggle_autostart_anim.step(dt, 24.0);
-        active |= self.toggle_auto_update_anim.step(dt, 24.0);
-        // 軟體更新卡片：高度約 200 ms、交叉淡入淡出、進度條緩動；轉圈只在畫面上看得到時持續重畫
-        active |= self.update_height.step(dt, 24.0);
+        active |= self.accent_seg_x.step(dt, 24.0);
+        active |= self.toggle_locked_anim.step(dt, toggle_omega);
+        active |= self.toggle_hidden_anim.step(dt, toggle_omega);
+        active |= self.toggle_sonoma_anim.step(dt, toggle_omega);
+        active |= self.toggle_autostart_anim.step(dt, toggle_omega);
+        active |= self.toggle_auto_update_anim.step(dt, toggle_omega);
+        // 軟體更新卡片：高度約 200 ms、交叉淡入淡出、進度條緩動；轉圈只在畫面上看得到時持續重畫。
+        // 減少動態時高度與復原列的收合相同，改為約 80 ms 的短彈簧（`FP-23`）
+        active |= self.update_height.step(dt, toggle_omega);
         if !self.update_fade.step(dt, 22.0) && self.update_prev.is_some() {
             self.update_prev = None;
         }
@@ -1917,8 +1995,13 @@ impl ManagerUiState {
                 active = true;
             }
         }
-        for sp in self.springs.values_mut() {
-            active |= sp.step(dt, 24.0);
+        for (key, sp) in &mut self.springs {
+            let omega = if keeps_short_motion(key) {
+                toggle_omega
+            } else {
+                24.0
+            };
+            active |= sp.step(dt, omega);
         }
         self.animating = active;
         active
@@ -1961,6 +2044,7 @@ impl ManagerUiState {
             locked: self.locked,
             hidden_all: self.hidden_all,
             sonoma_fade: self.sonoma_fade,
+            accent_follows_system: self.accent_follows_system,
             reset_layout: self.reset_layout,
             widgets: updates,
             triggered_actions: self.triggered_actions.clone(),
@@ -1972,7 +2056,7 @@ impl ManagerUiState {
             custom_categories: self.custom_categories.clone(),
             widget_font: sanitize_font_family(&self.widget_font),
             window_size_dip: {
-                let (rw, rh) = clamp_manager_window_dip(Some(self.restored_window_dip));
+                let (rw, rh) = clamp_manager_window_dip(Some(self.preferred_window_dip));
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 Some((rw.round() as u32, rh.round() as u32))
             },
@@ -2049,6 +2133,11 @@ const THEME_SEG_LABELS: [&str; 4] = [
     deskkit_common::ui_copy::theme_mode_label(ThemeMode::Tinted),
 ];
 
+/// 「強調色」分段的位置（0 跟隨系統、1 DeskKit 藍）。
+const fn accent_to_seg_index(follows_system: bool) -> f32 {
+    if follows_system { 0.0 } else { 1.0 }
+}
+
 const fn theme_to_seg_index(follows_system: bool, preferred: ThemeMode) -> usize {
     if follows_system {
         return 0;
@@ -2121,17 +2210,19 @@ struct DpiLayout {
 /// 沒有建議矩形時保留目前位置。
 fn dpi_change_layout(
     new_dpi: u32,
+    ui_zoom: f32,
     suggested: Option<RECT>,
     current: RECT,
     width_dip: f32,
     height_dip: f32,
 ) -> DpiLayout {
     #[allow(clippy::cast_precision_loss)]
-    let scale = if new_dpi >= 48 {
+    let base = if new_dpi >= 48 {
         (new_dpi as f32) / 96.0
     } else {
         1.0
     };
+    let scale = base * ui_zoom.max(1.0);
     #[allow(clippy::cast_possible_truncation)]
     let px = |dip: f32| (dip * scale).round().max(1.0) as i32;
     let origin = suggested.unwrap_or(current);
@@ -2143,6 +2234,206 @@ fn dpi_change_layout(
         height: px(height_dip),
     }
 }
+
+/// 視窗所在螢幕的 DPI 倍率（`GetDpiForWindow / 96`；讀不到時為 1.0）。
+fn window_dpi_scale(hwnd: HWND) -> f32 {
+    // SAFETY: `GetDpiForWindow` 只讀取視窗屬性；無效視窗回傳 0。
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    #[allow(clippy::cast_precision_loss)]
+    if dpi >= 48 { (dpi as f32) / 96.0 } else { 1.0 }
+}
+
+/// 依目前快取的 Windows「文字大小」與工作區像素大小，計算管理中心的整體介面倍率。
+fn manager_ui_zoom(width_px: i32, height_px: i32, base_scale: f32) -> f32 {
+    manager_text_scale_layout(
+        deskkit_common::system_prefs::current().text_scale,
+        (width_px, height_px),
+        base_scale,
+        None,
+    )
+    .zoom
+}
+
+/// 管理中心在某個文字大小與螢幕下的版面（供 `--audit-layout` 與視窗建立共用）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ManagerTextScaleLayout {
+    /// 實際採用的介面倍率（Windows 文字大小，受工作區限制）
+    pub zoom: f32,
+    /// 開啟時的可視版面大小（DIP；已夾在工作區內）
+    pub viewport_dip: (f32, f32),
+    /// 可視版面不小於最小版面（740×480 DIP）：文字放大後版面不會被擠壞
+    pub fits: bool,
+}
+
+/// 計算管理中心在 `text_scale` 下、工作區 `work_px`（像素）與螢幕 DPI 倍率 `base_scale` 的版面：
+/// 介面倍率讓最小版面（740×480 DIP）放大後仍完整放進工作區（四邊各留 12 px）；
+/// `window_dip` 為上次儲存的視窗大小（`None` 為預設 820×580）。
+#[must_use]
+pub fn manager_text_scale_layout(
+    text_scale: f32,
+    work_px: (i32, i32),
+    base_scale: f32,
+    window_dip: Option<(f32, f32)>,
+) -> ManagerTextScaleLayout {
+    let base = base_scale.max(0.5);
+    #[allow(clippy::cast_precision_loss)]
+    let avail = (
+        (work_px.0 - 24).max(1) as f32 / base,
+        (work_px.1 - 24).max(1) as f32 / base,
+    );
+    let zoom = deskkit_common::system_prefs::fit_ui_scale(
+        text_scale,
+        avail,
+        (MANAGER_MIN_WIDTH_DIP, MANAGER_MIN_HEIGHT_DIP),
+    );
+    let (want_w, want_h) = clamp_manager_window_dip(window_dip);
+    let viewport_dip = (want_w.min(avail.0 / zoom), want_h.min(avail.1 / zoom));
+    ManagerTextScaleLayout {
+        zoom,
+        viewport_dip,
+        fits: viewport_dip.0 + 0.01 >= MANAGER_MIN_WIDTH_DIP
+            && viewport_dip.1 + 0.01 >= MANAGER_MIN_HEIGHT_DIP,
+    }
+}
+
+/// 依視窗目前所在螢幕的工作區重新計算介面倍率（文字大小改變、同 DPI 換螢幕、工作區改變、
+/// 借用失敗後重試的 DPI 變更；`FP-23`）。`previous_scale` 為目前實際的 DIP→像素倍率（螢幕 DPI ×
+/// 介面倍率）；不變時回傳 `None`，否則回傳以 `viewport_dip`（使用者選的大小）重排並夾進工作區的
+/// 新版面與新的介面倍率。
+fn refit_zoom_for_work(
+    text_scale: f32,
+    base_scale: f32,
+    previous_scale: f32,
+    current: RECT,
+    work: RECT,
+    viewport_dip: (f32, f32),
+    maximized: bool,
+) -> Option<(DpiLayout, f32)> {
+    let zoom = manager_text_scale_layout(
+        text_scale,
+        (work.right - work.left, work.bottom - work.top),
+        base_scale,
+        None,
+    )
+    .zoom;
+    if (base_scale * zoom - previous_scale).abs() < 0.001 {
+        return None;
+    }
+    let layout = zoom_change_layout(base_scale * zoom, current, work, viewport_dip, maximized);
+    Some((layout, zoom))
+}
+
+/// 介面倍率改變後的新視窗矩形：保留 DIP 版面大小並夾在工作區內（必要時往左上移）；
+/// 最大化時維持原本的像素矩形，只改變倍率。
+fn zoom_change_layout(
+    scale: f32,
+    current: RECT,
+    work: RECT,
+    viewport_dip: (f32, f32),
+    maximized: bool,
+) -> DpiLayout {
+    if maximized {
+        return DpiLayout {
+            scale,
+            x: current.left,
+            y: current.top,
+            width: (current.right - current.left).max(1),
+            height: (current.bottom - current.top).max(1),
+        };
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let px = |dip: f32| (dip * scale).round().max(1.0) as i32;
+    clamp_layout_to_work(
+        DpiLayout {
+            scale,
+            x: current.left,
+            y: current.top,
+            width: px(viewport_dip.0),
+            height: px(viewport_dip.1),
+        },
+        work,
+    )
+}
+
+/// 把版面夾進工作區：大小不超過工作區、位置往內移（必要時往左上）。
+fn clamp_layout_to_work(layout: DpiLayout, work: RECT) -> DpiLayout {
+    let width = layout.width.min((work.right - work.left).max(1));
+    let height = layout.height.min((work.bottom - work.top).max(1));
+    DpiLayout {
+        x: layout.x.min(work.right - width).max(work.left),
+        y: layout.y.min(work.bottom - height).max(work.top),
+        width,
+        height,
+        ..layout
+    }
+}
+
+/// `WM_DPICHANGED`（移到另一個螢幕）時依目標螢幕重新計算文字大小倍率並夾進該螢幕工作區：
+/// 從大螢幕移到小螢幕時倍率自動降到放得下的值，視窗不會超出螢幕。回傳 `(版面, 新倍率)`。
+fn refit_dpi_change(
+    new_dpi: u32,
+    text_scale: f32,
+    suggested: Option<RECT>,
+    current: RECT,
+    work: RECT,
+    viewport_dip: (f32, f32),
+) -> (DpiLayout, f32) {
+    #[allow(clippy::cast_precision_loss)]
+    let base = if new_dpi >= 48 {
+        (new_dpi as f32) / 96.0
+    } else {
+        1.0
+    };
+    let zoom = manager_text_scale_layout(
+        text_scale,
+        (work.right - work.left, work.bottom - work.top),
+        base,
+        None,
+    )
+    .zoom;
+    let layout = dpi_change_layout(
+        new_dpi,
+        zoom,
+        suggested,
+        current,
+        viewport_dip.0,
+        viewport_dip.1,
+    );
+    (clamp_layout_to_work(layout, work), zoom)
+}
+
+/// 最大化時改變倍率：還原後的視窗矩形依「還原大小（DIP）× 新倍率」重算（左上角不動，大小不超過
+/// 工作區），避免還原時沿用舊倍率的像素大小、把錯誤的大小寫回設定。
+fn zoomed_restore_rect(normal: RECT, restored_dip: (f32, f32), scale: f32, work: RECT) -> RECT {
+    #[allow(clippy::cast_possible_truncation)]
+    let px = |dip: f32| (dip * scale).round().max(1.0) as i32;
+    let width = px(restored_dip.0).min((work.right - work.left).max(1));
+    let height = px(restored_dip.1).min((work.bottom - work.top).max(1));
+    RECT {
+        left: normal.left,
+        top: normal.top,
+        right: normal.left + width,
+        bottom: normal.top + height,
+    }
+}
+
+/// 套用最大化時的還原矩形（只改 `rcNormalPosition`，視窗維持最大化）。
+fn apply_zoomed_restore_rect(hwnd: HWND, restored_dip: (f32, f32), scale: f32, work: RECT) {
+    let mut placement = WINDOWPLACEMENT {
+        length: u32::try_from(std::mem::size_of::<WINDOWPLACEMENT>()).unwrap_or(0),
+        ..Default::default()
+    };
+    // SAFETY: `hwnd` 為本執行緒建立的有效視窗；`placement` 為堆疊上已設定 `length` 的有效結構。
+    unsafe {
+        if GetWindowPlacement(hwnd, &raw mut placement).is_ok() {
+            placement.rcNormalPosition =
+                zoomed_restore_rect(placement.rcNormalPosition, restored_dip, scale, work);
+            let _ = SetWindowPlacement(hwnd, &raw const placement);
+        }
+    }
+}
+
+use deskkit_common::system_prefs::{WM_DWMCOLORIZATIONCOLORCHANGED, WM_SYSTEM_PREFS_CHANGED};
 
 /// 右上角三顆 Windows 視窗控制鈕的視覺與命中區域（由左至右：最小化、最大化／還原、關閉，對應 B12）。
 #[derive(Debug, Clone, Copy)]
@@ -2393,6 +2684,9 @@ const fn should_borrow_runtime_for_message(msg: u32) -> bool {
             | WM_CAPTURECHANGED
             | WM_DPICHANGED
             | WM_SETTINGCHANGE
+            | WM_DWMCOLORIZATIONCOLORCHANGED
+            | WM_DISPLAYCHANGE
+            | WM_SYSTEM_PREFS_CHANGED
             | WM_KEYDOWN
             | WM_KEYUP
             | WM_GETOBJECT
@@ -2453,7 +2747,60 @@ fn compute_shadow_sync_plan(
 /// 存放於 `GWLP_USERDATA` 的視窗根容器：無鎖 `edit_colors` 與 `RefCell<WindowRuntime>` 分離。
 struct ManagerWindowSlot<'a, 'b> {
     edit_colors: Rc<EditColorTable>,
+    /// 已投遞 [`WM_SYSTEM_PREFS_CHANGED`] 尚未處理：一連串系統設定廣播只重讀一次（`FP-23`）
+    prefs_dirty: Cell<bool>,
+    /// 視窗上次所在的螢幕（`HMONITOR` 數值；0 = 尚未得知）：同 DPI 換螢幕時 Windows 不送
+    /// `WM_DPICHANGED`，以此偵測換螢幕並重新計算文字大小倍率（`FP-23`）
+    monitor: Cell<isize>,
+    /// `SetWindowPos` 之後第二次借用失敗、尚未完成的倍率變更 `(版面, 倍率相同)`；重試時先完成它，
+    /// 避免 `zoom_resizing` 卡在 `true`
+    pending_zoom_finish: Cell<Option<(DpiLayout, bool)>>,
     runtime: RefCell<WindowRuntime<'a, 'b>>,
+}
+
+/// 同 DPI 換螢幕偵測（純邏輯）：已知上一個螢幕且與目前不同。
+const fn monitor_moved(previous: isize, current: isize) -> bool {
+    previous != 0 && previous != current
+}
+
+impl ManagerWindowSlot<'_, '_> {
+    /// 投遞一次 [`WM_SYSTEM_PREFS_CHANGED`]（已有一筆在佇列中時不重複投遞）。
+    fn post_prefs_changed(&self, hwnd: HWND) {
+        if !self.prefs_dirty.replace(true) {
+            // SAFETY: `hwnd` 為本執行緒建立的有效視窗；`PostMessageW` 只排入訊息佇列。
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_SYSTEM_PREFS_CHANGED, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    /// 借用中無法處理系統偏好變更：保留「已投遞」旗標，以計時器稍後重投（不忙碌重投）。
+    fn retry_prefs_later(&self, hwnd: HWND) {
+        self.prefs_dirty.set(true);
+        // SAFETY: `hwnd` 為本執行緒建立的有效視窗；同一 ID 重設只會延後觸發時間。
+        unsafe {
+            let _ = SetTimer(Some(hwnd), PREFS_RETRY_TIMER_ID, PREFS_RETRY_MS, None);
+        }
+    }
+
+    /// 視窗移到另一個螢幕（同 DPI 也算）時投遞重新計算倍率；記住目前的螢幕。
+    fn note_monitor(&self, hwnd: HWND) {
+        // SAFETY: `hwnd` 為本執行緒建立的有效視窗；`MonitorFromWindow` 只查詢。
+        let current = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize;
+        if monitor_moved(self.monitor.replace(current), current) {
+            self.post_prefs_changed(hwnd);
+        }
+    }
+
+    /// `SetWindowPos` 之後完成倍率變更；借用失敗時記下來稍後重試（`zoom_resizing` 不會卡住）。
+    fn finish_zoom_or_retry(&self, hwnd: HWND, layout: DpiLayout, same_scale: bool) {
+        if let Ok(mut rt) = self.runtime.try_borrow_mut() {
+            rt.finish_dpi_change(hwnd, layout, same_scale);
+        } else {
+            self.pending_zoom_finish.set(Some((layout, same_scale)));
+            self.retry_prefs_later(hwnd);
+        }
+    }
 }
 
 /// 視窗訊息迴圈所持有的執行期狀態。
@@ -2465,7 +2812,12 @@ struct WindowRuntime<'a, 'b> {
     shadow_hwnd: Option<HWND>,
     metrics: HostMetrics,
     ui: ManagerUiState,
+    /// 實際的 DIP→像素倍率：螢幕 DPI 倍率 × [`Self::ui_zoom`]
     dpi_scale: f32,
+    /// 依 Windows「文字大小」放大的整體介面倍率（`FP-23`；`1.0..=2.25`，受工作區大小限制）
+    ui_zoom: f32,
+    /// 正在套用倍率造成的視窗大小改變（夾進工作區的大小不是使用者選的，不寫回偏好大小）
+    zoom_resizing: bool,
     on_event: &'b mut dyn FnMut(ManagerHostEvent<'_>) -> bool,
     /// 共用的無鎖 `EDIT` 色彩快照表（供 `sync_search_field` 與 `sync_inline_field` 即時更新）
     edit_colors: Rc<EditColorTable>,
@@ -2594,28 +2946,113 @@ impl WindowRuntime<'_, '_> {
         suggested: Option<RECT>,
     ) -> (DpiLayout, bool) {
         let mut current = RECT::default();
-        // SAFETY: `hwnd` 為本執行緒建立的有效視窗。
-        unsafe {
+        let mut info = MONITORINFO {
+            cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(0),
+            ..Default::default()
+        };
+        // SAFETY: `hwnd` 為本執行緒建立的有效視窗；輸出結構皆為堆疊上的有效變數。
+        let work = unsafe {
             let _ = GetWindowRect(hwnd, &raw mut current);
-        }
-        let layout = dpi_change_layout(
+            // 目標螢幕：系統建議矩形所在的螢幕（沒有建議矩形時為視窗目前所在的螢幕）
+            let monitor = suggested.map_or_else(
+                || MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                |rect| MonitorFromRect(&raw const rect, MONITOR_DEFAULTTONEAREST),
+            );
+            if GetMonitorInfoW(monitor, &raw mut info).as_bool() {
+                info.rcWork
+            } else {
+                suggested.unwrap_or(current)
+            }
+        };
+        let (mut layout, zoom) = refit_dpi_change(
             new_dpi,
+            deskkit_common::system_prefs::current().text_scale,
             suggested,
             current,
-            self.ui.window_width_dip,
-            self.ui.window_height_dip,
+            work,
+            // 使用者選的大小（不是上一個螢幕夾小後的大小）：回到大螢幕時恢復原本的大小
+            self.ui.preferred_window_dip,
         );
+        if self.ui.window_maximized {
+            // 最大化：沿用系統建議的整個矩形（新螢幕的工作區），只更新倍率
+            if let Some(rect) = suggested {
+                layout.width = (rect.right - rect.left).max(1);
+                layout.height = (rect.bottom - rect.top).max(1);
+            }
+        }
+        self.ui_zoom = zoom;
+        self.apply_zoomed_layout(layout);
         #[allow(clippy::float_cmp)]
         let same_scale = layout.scale == self.dpi_scale;
         self.dpi_scale = layout.scale;
         self.metrics.scale = layout.scale;
+        (layout, same_scale)
+    }
+
+    /// Windows「文字大小」改變後重新計算介面倍率（`FP-23`）；倍率不變時回傳 `None`。
+    ///
+    /// 維持目前的 DIP 版面大小、只改變像素大小（放不下時夾在工作區內），回傳的版面交由
+    /// 釋放借用後的 `SetWindowPos` 與 [`Self::finish_dpi_change`] 套用。
+    ///
+    /// 最大化時另外回傳 `(還原大小 DIP, 新倍率, 工作區)`，供釋放借用後改寫還原矩形。
+    #[allow(clippy::type_complexity)]
+    fn prepare_zoom_change(
+        &mut self,
+        hwnd: HWND,
+    ) -> Option<(DpiLayout, Option<((f32, f32), f32, RECT)>)> {
+        let base = window_dpi_scale(hwnd);
+        let mut current = RECT::default();
+        let mut info = MONITORINFO {
+            cbSize: u32::try_from(std::mem::size_of::<MONITORINFO>()).unwrap_or(0),
+            ..Default::default()
+        };
+        // SAFETY: `hwnd` 為本執行緒建立的有效視窗；輸出結構皆為堆疊上的有效變數。
+        let work = unsafe {
+            let _ = GetWindowRect(hwnd, &raw mut current);
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if GetMonitorInfoW(monitor, &raw mut info).as_bool() {
+                info.rcWork
+            } else {
+                current
+            }
+        };
+        let (layout, zoom) = refit_zoom_for_work(
+            deskkit_common::system_prefs::current().text_scale,
+            base,
+            self.dpi_scale,
+            current,
+            work,
+            // 使用者選的大小（不是上一個螢幕夾小後的大小）：回到大螢幕時恢復原本的大小
+            self.ui.preferred_window_dip,
+            self.ui.window_maximized,
+        )?;
+        self.ui_zoom = zoom;
+        self.dpi_scale = layout.scale;
+        self.metrics.scale = layout.scale;
+        self.apply_zoomed_layout(layout);
+        let restore =
+            self.ui
+                .window_maximized
+                .then_some((self.ui.preferred_window_dip, layout.scale, work));
+        Some((layout, restore))
+    }
+
+    /// 倍率改變後更新視窗的 DIP 大小；接下來 `SetWindowPos` 造成的 `WM_SIZE` 不覆寫使用者選的大小。
+    fn apply_zoomed_layout(&mut self, layout: DpiLayout) {
+        let scale = layout.scale.max(0.5);
+        #[allow(clippy::cast_precision_loss)]
+        {
+            self.ui.window_width_dip = (layout.width as f32 / scale).max(MANAGER_MIN_WIDTH_DIP);
+            self.ui.window_height_dip = (layout.height as f32 / scale).max(MANAGER_MIN_HEIGHT_DIP);
+        }
         self.metrics.card_width = self.ui.window_width_dip;
         self.metrics.card_height = self.ui.window_height_dip;
-        (layout, same_scale)
+        self.zoom_resizing = true;
     }
 
     /// `WM_DPICHANGED` 第二階段（於 `SetWindowPos` 完成後執行）：必要時依新倍率重建繪圖表面並重繪。
     fn finish_dpi_change(&mut self, hwnd: HWND, layout: DpiLayout, same_scale: bool) {
+        self.zoom_resizing = false;
         if same_scale {
             self.sync_shadow_window(hwnd);
             self.redraw(hwnd);
@@ -2718,6 +3155,9 @@ impl WindowRuntime<'_, '_> {
         self.ui.window_maximized = maximized;
         if !maximized {
             self.ui.restored_window_dip = clamp_manager_window_dip(Some((new_w, new_h)));
+            if !self.zoom_resizing {
+                self.ui.preferred_window_dip = self.ui.restored_window_dip;
+            }
         }
         self.metrics.card_width = new_w;
         self.metrics.card_height = new_h;
@@ -2953,11 +3393,12 @@ impl WindowRuntime<'_, '_> {
             self.ui.inline_hwnd,
             self.ui.dpi_scale,
         );
-        let (win_w, win_h, win_max, restored_win) = (
+        let (win_w, win_h, win_max, restored_win, preferred_win) = (
             self.ui.window_width_dip,
             self.ui.window_height_dip,
             self.ui.window_maximized,
             self.ui.restored_window_dip,
+            self.ui.preferred_window_dip,
         );
         // 縮圖快取：已移除的套件與內容改變（重新安裝、升級）的套件失效，其餘沿用
         let mut gone =
@@ -3000,6 +3441,7 @@ impl WindowRuntime<'_, '_> {
         self.ui.window_height_dip = win_h;
         self.ui.window_maximized = win_max;
         self.ui.restored_window_dip = restored_win;
+        self.ui.preferred_window_dip = preferred_win;
         self.ui.animating = true;
     }
 
@@ -3299,6 +3741,16 @@ impl WindowRuntime<'_, '_> {
             | HitId::GalleryRemove(_)
             | HitId::GallerySearch => {
                 live_changed = self.handle_gallery_click(hwnd, &hit);
+            }
+            HitId::AccentSeg(idx) => {
+                let follow = idx == 0;
+                if follow != self.ui.accent_follows_system {
+                    self.ui.accent_follows_system = follow;
+                    // 落點框等常駐元件也讀同一個選擇
+                    deskkit_common::system_prefs::set_accent_follows_system(follow);
+                    self.ui.animating = true;
+                    live_changed = true;
+                }
             }
             HitId::ThemeSeg(idx) => {
                 if self.ui.system_high_contrast {
@@ -4648,6 +5100,9 @@ pub fn show_manager_center(
     let (init_win_w, init_win_h) = clamp_manager_window_dip(input.window_size_dip);
     let slot = Box::new(ManagerWindowSlot {
         edit_colors: Rc::clone(&edit_colors),
+        prefs_dirty: Cell::new(false),
+        monitor: Cell::new(0),
+        pending_zoom_finish: Cell::new(None),
         runtime: RefCell::new(WindowRuntime {
             gpu,
             presenter: Presenter::Pending,
@@ -4661,6 +5116,8 @@ pub fn show_manager_center(
             },
             ui: ManagerUiState::from_input(input, true, initial_tab_for(input)),
             dpi_scale: 1.0,
+            ui_zoom: 1.0,
+            zoom_resizing: false,
             on_event,
             edit_colors,
             resizing: false,
@@ -4765,9 +5222,10 @@ pub fn show_manager_center(
             return None;
         };
 
-        let dpi = GetDpiForWindow(hwnd);
-        #[allow(clippy::cast_precision_loss)]
-        let dpi_scale = if dpi >= 48 { (dpi as f32) / 96.0 } else { 1.0 };
+        let base_scale = window_dpi_scale(hwnd);
+        // Windows「文字大小」：整個管理中心等比放大（文字與列高一起長大，版面不會互相擠壓）
+        let ui_zoom = manager_ui_zoom(work_w, work_h, base_scale);
+        let dpi_scale = base_scale * ui_zoom;
         #[allow(clippy::cast_precision_loss)]
         let max_dip_w = ((work_w - 24).max(320) as f32 / dpi_scale).max(MANAGER_MIN_WIDTH_DIP);
         #[allow(clippy::cast_precision_loss)]
@@ -4792,9 +5250,12 @@ pub fn show_manager_center(
             rt.metrics.card_width = fit_width_dip;
             rt.metrics.card_height = fit_height_dip;
             rt.dpi_scale = dpi_scale;
+            rt.ui_zoom = ui_zoom;
             rt.metrics.scale = dpi_scale;
+            rt.zoom_resizing = true;
         }
         let _ = SetWindowPos(hwnd, None, cx, cy, w_i32, h_i32, SWP_NOZORDER);
+        slot.runtime.borrow_mut().zoom_resizing = false;
         // 接受拖放的 `.dkwidget` 單檔套件（`FP-33`，見 `WM_DROPFILES`）
         windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
         if let Some(shadow) = shadow_hwnd {
@@ -5429,6 +5890,7 @@ pub fn render_manager_preview_png_with(
         ui.window_width_dip = rw;
         ui.window_height_dip = rh;
         ui.restored_window_dip = (rw, rh);
+        ui.preferred_window_dip = (rw, rh);
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let width_px = (ui.window_width_dip * scale).round().max(1.0) as u32;
@@ -5714,12 +6176,71 @@ unsafe extern "system" fn manager_wndproc(
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
 
+        // 系統偏好改變（深淺色、高對比、強調色、動畫效果、文字大小；`FP-23`）：重讀後重繪，
+        // 文字大小改變時與 `WM_DPICHANGED` 相同，在釋放借用後才 `SetWindowPos` 並重建繪圖表面
+        // 一連串廣播只投遞一次 `WM_SYSTEM_PREFS_CHANGED`，與外觀無關的設定（環境變數等）直接略過
+        // 解析度或工作區改變但 DPI 不變（`WM_DISPLAYCHANGE`，`FP-11B-7`）也重新計算倍率並夾進工作區
+        if msg == WM_SETTINGCHANGE
+            || msg == WM_DWMCOLORIZATIONCOLORCHANGED
+            || msg == WM_DISPLAYCHANGE
+        {
+            let relevant = msg != WM_SETTINGCHANGE || {
+                // SAFETY: `WM_SETTINGCHANGE` 的非零 `lParam` 指向系統提供、以 NUL 結尾的 UTF-16 字串。
+                let area = (lparam.0 != 0)
+                    .then(|| PCWSTR(lparam.0 as *const u16).to_string().ok())
+                    .flatten();
+                deskkit_common::system_prefs::setting_change_affects_appearance(
+                    u32::try_from(wparam.0).unwrap_or(0),
+                    area.as_deref(),
+                )
+            };
+            if relevant {
+                slot.post_prefs_changed(hwnd);
+            }
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        if msg == WM_SYSTEM_PREFS_CHANGED {
+            let rezoom = {
+                let Ok(mut rt_guard) = slot.runtime.try_borrow_mut() else {
+                    // 借用中（重入）：不丟掉這次變更，保持「已投遞」並稍後重試
+                    slot.retry_prefs_later(hwnd);
+                    return LRESULT(0);
+                };
+                slot.prefs_dirty.set(false);
+                if let Some((layout, same_scale)) = slot.pending_zoom_finish.take() {
+                    rt_guard.finish_dpi_change(hwnd, layout, same_scale);
+                }
+                slot.monitor
+                    .set(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize);
+                rt_guard.refresh_system_appearance(hwnd);
+                rt_guard.prepare_zoom_change(hwnd)
+            };
+            if let Some((layout, restore)) = rezoom {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    layout.x,
+                    layout.y,
+                    layout.width,
+                    layout.height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                if let Some((restored_dip, scale, work)) = restore {
+                    apply_zoomed_restore_rect(hwnd, restored_dip, scale, work);
+                }
+                slot.finish_zoom_or_retry(hwnd, layout, false);
+            }
+            return LRESULT(0);
+        }
+
         // `WM_DPICHANGED` 需在釋放 `RefCell` 借用後呼叫 `SetWindowPos`，再重新借用重建繪圖表面
         if msg == WM_DPICHANGED {
             let new_dpi = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(96);
             let suggested = (lparam.0 as *const RECT).as_ref().copied();
             let prepared = {
                 let Ok(mut rt_guard) = slot.runtime.try_borrow_mut() else {
+                    // 借用中（重入）：稍後以 `WM_SYSTEM_PREFS_CHANGED` 依新 DPI 重新計算倍率並重排
+                    slot.retry_prefs_later(hwnd);
                     return DefWindowProcW(hwnd, msg, wparam, lparam);
                 };
                 rt_guard.prepare_dpi_change(hwnd, new_dpi, suggested)
@@ -5734,9 +6255,9 @@ unsafe extern "system" fn manager_wndproc(
                 layout.height,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            if let Ok(mut rt_guard) = slot.runtime.try_borrow_mut() {
-                rt_guard.finish_dpi_change(hwnd, layout, same_scale);
-            }
+            slot.finish_zoom_or_retry(hwnd, layout, same_scale);
+            slot.monitor
+                .set(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize);
             return LRESULT(0);
         }
 
@@ -5776,7 +6297,7 @@ unsafe extern "system" fn manager_wndproc(
                         let dpi = GetDpiForWindow(hwnd);
                         #[allow(clippy::cast_precision_loss)]
                         let scale = if dpi >= 48 {
-                            (dpi as f32) / 96.0
+                            (dpi as f32) / 96.0 * rt.ui_zoom
                         } else {
                             rt.dpi_scale.max(0.5)
                         };
@@ -5855,10 +6376,16 @@ unsafe extern "system" fn manager_wndproc(
                     } else {
                         rt.sync_shadow_window(hwnd);
                     }
+                    // 拖到另一個螢幕（同 DPI 時 Windows 不送 `WM_DPICHANGED`）：重新計算倍率
+                    slot.note_monitor(hwnd);
                     Some(LRESULT(0))
                 }
                 WM_WINDOWPOSCHANGED => {
                     rt.sync_shadow_window(hwnd);
+                    // 拖移迴圈外的換螢幕（Win+Shift+方向鍵、程式移動）；拖移中留給 `WM_EXITSIZEMOVE`
+                    if !rt.resizing {
+                        slot.note_monitor(hwnd);
+                    }
                     None
                 }
                 WM_PAINT => {
@@ -5894,6 +6421,11 @@ unsafe extern "system" fn manager_wndproc(
                         rt.redraw_if_stale(hwnd);
                     }
                     None
+                }
+                WM_TIMER if wparam.0 == PREFS_RETRY_TIMER_ID => {
+                    let _ = KillTimer(Some(hwnd), PREFS_RETRY_TIMER_ID);
+                    let _ = PostMessageW(Some(hwnd), WM_SYSTEM_PREFS_CHANGED, WPARAM(0), LPARAM(0));
+                    Some(LRESULT(0))
                 }
                 WM_TIMER if wparam.0 == DESKTOP_TICK_TIMER_ID => {
                     let _ = (rt.on_event)(ManagerHostEvent::DesktopTick);
@@ -6057,11 +6589,6 @@ unsafe extern "system" fn manager_wndproc(
                     }
                     Some(LRESULT(0))
                 }
-                WM_SETTINGCHANGE => {
-                    // 深淺色（ImmersiveColorSet）或高對比切換：跟隨系統時即時改變配色
-                    rt.refresh_system_appearance(hwnd);
-                    None
-                }
                 WM_KEYDOWN => {
                     let vk = u16::try_from(wparam.0).unwrap_or(0);
                     // lParam 第 30 位元：按鍵在這則訊息之前已經按著（自動重複）
@@ -6149,7 +6676,7 @@ unsafe extern "system" fn manager_wndproc(
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct ManagerColors {
     window_bg: ColorRgba,
     sidebar_bg: ColorRgba,
@@ -6165,8 +6692,18 @@ struct ManagerColors {
     seg_thumb: ColorRgba,
     toggle_off: ColorRgba,
     toggle_on: ColorRgba,
+    /// 開關開啟時的圓鈕（淺色強調色上改用深色，`FP-23`）
+    knob_on: ColorRgba,
+    /// 「顯示中」狀態點與「已在桌面」勾選徽章（固定綠色，不跟隨強調色）
+    status_on: ColorRgba,
+    /// 填色與卡片對比過低時，主要按鈕與選取膠囊的髮絲外框（`None` 不畫）
+    accent_border: Option<ColorRgba>,
+    /// 套用了 Windows 強調色：開關開啟軌道加 0.5 DIP 內緣髮絲，淺色強調色在白底上也有邊界
+    system_accent: bool,
     accent: ColorRgba,
     accent_hover: ColorRgba,
+    /// 強調色的元件版本（焦點環、輸入欄外框）：對所在卡片至少 3:1（`FP-23`）
+    accent_ui: ColorRgba,
     control_bg: ColorRgba,
     control_hover: ColorRgba,
     control_border: ColorRgba,
@@ -6286,8 +6823,13 @@ impl ManagerColors {
             seg_thumb: p.highlight,
             toggle_off: p.window,
             toggle_on: p.highlight,
+            knob_on: p.window_text,
+            status_on: p.highlight,
+            accent_border: None,
+            system_accent: false,
             accent: p.highlight,
             accent_hover: p.highlight,
+            accent_ui: p.highlight,
             control_bg: p.window,
             control_hover: p.window,
             control_border: p.button_text,
@@ -6347,7 +6889,61 @@ impl ManagerColors {
         }
     }
 
+    /// 依主題配色並套用目前生效的強調色（`FP-23`）。
+    ///
+    /// DeskKit 藍（使用者選擇，或讀不到 Windows 強調色）時原樣使用調校過的主題配色；只有真正的
+    /// Windows 強調色才經過對比度守門。結果依 (主題, 材質, 偏好版本) 快取，不在每次繪製時重算。
     fn for_theme(theme: ThemeMode, material: bool) -> Self {
+        let generation = deskkit_common::system_prefs::generation();
+        let key = (theme, material, generation);
+        if let Some(hit) = COLORS_CACHE.with(|c| c.get().filter(|(k, _)| *k == key)) {
+            return hit.1;
+        }
+        let dark = !matches!(theme, ThemeMode::Light);
+        let colors = Self::base_for_theme(theme, material)
+            .with_system_accent(deskkit_common::system_prefs::system_accent_for(dark));
+        COLORS_CACHE.with(|c| c.set(Some((key, colors))));
+        colors
+    }
+
+    /// 有 Windows 強調色時套用 [`Self::with_accent`]；`None`（DeskKit 藍）時原樣回傳。
+    fn with_system_accent(self, system: Option<ColorRgba>) -> Self {
+        system.map_or(self, |accent| self.with_accent(accent))
+    }
+
+    /// 以 Windows 強調色覆寫所有互動強調色（主要按鈕、選取列、開關、焦點環、連結），並通過對比度
+    /// 守門：填色上的文字至少 4.5:1、開關圓鈕對軌道至少 3:1、外框對卡片至少 3:1、連結至少 4.5:1。
+    fn with_accent(self, base: ColorRgba) -> Self {
+        use deskkit_common::system_prefs::{MIN_UI_CONTRAST, ensure_translucent_contrast};
+        let card = self.card_bg_opaque();
+        let set = deskkit_common::system_prefs::derive_accent_set(base, card);
+        // 焦點環以 90% 畫出：以實際疊在卡片上的顏色守門
+        let ring =
+            ensure_translucent_contrast(set.ui, focus_ring::RING_ALPHA, card, MIN_UI_CONTRAST);
+        let border = if self.high_contrast {
+            None
+        } else if matches!(self.window_bg, c if c.r > 0.5) {
+            Some(ColorRgba::new(0.0, 0.0, 0.0, 0.14))
+        } else {
+            Some(ColorRgba::new(1.0, 1.0, 1.0, 0.18))
+        };
+        Self {
+            pill_selected: set.fill,
+            accent: set.fill,
+            accent_hover: set.fill_hover,
+            accent_text: set.on_fill,
+            selected_text: set.on_fill,
+            toggle_on: set.fill,
+            knob_on: set.knob,
+            accent_ui: ring,
+            link_text: set.link,
+            accent_border: border.filter(|_| set.fill_needs_border),
+            system_accent: !self.high_contrast,
+            ..self
+        }
+    }
+
+    fn base_for_theme(theme: ThemeMode, material: bool) -> Self {
         if matches!(theme, ThemeMode::Light) {
             // 與 macOS 相同：內容區不透明，只有側邊欄透出後方內容
             // 淺色側邊欄不透出後方內容：深色桌面會把它染灰
@@ -6368,8 +6964,13 @@ impl ManagerColors {
                 seg_thumb: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
                 toggle_off: ColorRgba::new(0.0, 0.0, 0.0, 0.11),
                 toggle_on: ColorRgba::new(0.20, 0.78, 0.35, 1.0),
+                knob_on: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+                status_on: ColorRgba::new(0.20, 0.78, 0.35, 1.0),
+                accent_border: None,
+                system_accent: false,
                 accent: ColorRgba::new(0.0, 0.478, 1.0, 1.0),
                 accent_hover: ColorRgba::new(0.0, 0.42, 0.92, 1.0),
+                accent_ui: ColorRgba::new(0.0, 0.478, 1.0, 1.0),
                 control_bg: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
                 control_hover: ColorRgba::new(0.965, 0.965, 0.965, 1.0),
                 control_border: ColorRgba::new(0.0, 0.0, 0.0, 0.11),
@@ -6400,8 +7001,13 @@ impl ManagerColors {
                 seg_thumb: ColorRgba::new(1.0, 1.0, 1.0, 0.20),
                 toggle_off: ColorRgba::new(1.0, 1.0, 1.0, 0.16),
                 toggle_on: ColorRgba::new(0.19, 0.82, 0.35, 1.0),
+                knob_on: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+                status_on: ColorRgba::new(0.19, 0.82, 0.35, 1.0),
+                accent_border: None,
+                system_accent: false,
                 accent: ColorRgba::new(0.04, 0.52, 1.0, 1.0),
                 accent_hover: ColorRgba::new(0.14, 0.58, 1.0, 1.0),
+                accent_ui: ColorRgba::new(0.04, 0.52, 1.0, 1.0),
                 control_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.10),
                 control_hover: ColorRgba::new(1.0, 1.0, 1.0, 0.16),
                 control_border: ColorRgba::new(1.0, 1.0, 1.0, 0.04),
@@ -6417,6 +7023,38 @@ impl ManagerColors {
             }
         }
     }
+}
+
+/// 開啟時整個版面的進場位移（DIP）。減少動態時只淡入、不往上滑；繪製與 UIA 邊界共用，兩者一致
+/// （`FP-23`）。
+fn entrance_slide_y(ui: &ManagerUiState) -> f32 {
+    if deskkit_common::system_prefs::reduce_motion() {
+        0.0
+    } else {
+        (1.0 - ui.entrance.current) * 10.0
+    }
+}
+
+/// 連結文字的懸停色（`FP-23`）：往遠離底色的方向移動明度 0.08（淺色介面變深、深色介面變亮），
+/// 色相不變、對比度只會更高。
+fn link_hover_color(link: ColorRgba, dark_ui: bool) -> ColorRgba {
+    use deskkit_common::system_prefs::{hsl_to_rgb, rgb_to_hsl};
+    let (h, s, l) = rgb_to_hsl(link);
+    let l = if dark_ui {
+        (l + 0.08).min(1.0)
+    } else {
+        (l - 0.08).max(0.0)
+    };
+    hsl_to_rgb(h, s, l, link.a)
+}
+
+/// [`ManagerColors::for_theme`] 快取的鍵：(主題, 材質, 系統偏好版本)。
+type ColorsKey = (ThemeMode, bool, u64);
+
+thread_local! {
+    /// [`ManagerColors::for_theme`] 的單格快取。
+    static COLORS_CACHE: std::cell::Cell<Option<(ColorsKey, ManagerColors)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// 繪製整個管理中心介面（同時服務實機視窗與離屏 PNG 預覽）。
@@ -6459,7 +7097,7 @@ unsafe fn paint_manager_window(
     } else {
         MANAGER_RADIUS_DIP
     };
-    let slide_y = (1.0 - ui.entrance.current) * 10.0;
+    let slide_y = entrance_slide_y(ui);
 
     // SAFETY: 呼叫端保證位於有效的 `BeginDraw`/`EndDraw` 區間。
     unsafe {
@@ -6826,7 +7464,7 @@ unsafe fn paint_manager_window(
                         // 安全模式暫停載入：灰色圓點（已啟用、但目前不在桌面上）
                         colors.text_muted
                     } else {
-                        colors.toggle_on
+                        colors.status_on
                     },
                 )?;
                 ctx.FillEllipse(&raw const dot, &dot_b);
@@ -8034,7 +8672,15 @@ impl PageCtx<'_> {
             (y, h),
             overhang,
         );
-        let color = if hovered {
+        let color = if self.colors.system_accent {
+            // 系統強調色直接當文字色可能太淺（黃）：改用通過 4.5:1 的連結色；懸停時往遠離底色的方向
+            // 再移一點明度，保留懸停回饋且對比只會更好
+            if hovered {
+                link_hover_color(self.colors.link_text, self.colors.window_bg.r < 0.5)
+            } else {
+                self.colors.link_text
+            }
+        } else if hovered {
             self.colors.accent_hover
         } else {
             self.colors.accent
@@ -8992,7 +9638,14 @@ unsafe fn paint_theme_row(
             page.ctx.PopLayer();
             return Ok(y + ROW_H_CAPTION);
         }
-        page.card(y, ROW_H)?;
+        // 每段標籤前留出色點的位置（兩個 en space ≈ 12.5 DIP：8 DIP 色點 + 間距）
+        let padded =
+            deskkit_common::ui_copy::ACCENT_CHOICE_LABELS.map(|l| format!("\u{2002}\u{2002}{l}"));
+        let accent_labels = [padded[0].as_str(), padded[1].as_str()];
+        let accent_labels = &accent_labels;
+        let accent_title = deskkit_common::ui_copy::LABEL_ACCENT_COLOR;
+        let accent_h = page.choice_row_height_captioned(accent_title, "", accent_labels);
+        page.card(y, ROW_H + accent_h)?;
         let zones = page.choice_row(y, "外觀", &THEME_SEG_LABELS, ui.theme_seg_x.current, 0.0)?;
         for (i, rect) in zones.into_iter().enumerate() {
             ui.hits.push(HitZone {
@@ -9000,8 +9653,91 @@ unsafe fn paint_theme_row(
                 rect,
             });
         }
-        Ok(y + ROW_H)
+        // 強調色：跟隨 Windows 強調色，或固定 DeskKit 藍（`FP-23`）
+        let y = y + ROW_H;
+        page.divider(y)?;
+        let zones =
+            page.choice_row(y, accent_title, accent_labels, ui.accent_seg_x.current, 0.0)?;
+        paint_accent_swatches(page, &zones, accent_labels)?;
+        for (i, rect) in zones.into_iter().enumerate() {
+            ui.hits.push(HitZone {
+                id: HitId::AccentSeg(i),
+                rect,
+            });
+        }
+        Ok(y + accent_h)
     }
+}
+
+/// 「跟隨系統」色點的顏色：目前的 Windows 強調色經 [`derive_accent_set`] 守門後的填色；依（系統偏好
+/// 版本號、深淺色）快取，不在每次繪製時重算。讀不到系統強調色時為 `None`。
+///
+/// [`derive_accent_set`]: deskkit_common::system_prefs::derive_accent_set
+fn system_swatch_fill(dark: bool, card: ColorRgba) -> Option<ColorRgba> {
+    use deskkit_common::system_prefs as prefs;
+    type SwatchKey = (u64, bool);
+    thread_local! {
+        static CACHE: Cell<Option<(SwatchKey, Option<ColorRgba>)>> = const { Cell::new(None) };
+    }
+    let key = (prefs::generation(), dark);
+    if let Some((cached, fill)) = CACHE.with(Cell::get) {
+        if cached == key {
+            return fill;
+        }
+    }
+    let current = prefs::current();
+    let fill = prefs::resolve_system_accent(
+        true,
+        current.system_accent,
+        current.system_accent_light,
+        dark,
+    )
+    .map(|accent| prefs::derive_accent_set(accent, card).fill);
+    CACHE.with(|c| c.set(Some((key, fill))));
+    fill
+}
+
+/// 強調色分段前的 8 DIP 色點：「跟隨系統」畫按鈕與選取列實際會用的填色（Windows 強調色經對比度
+/// 守門後的顏色，與選「跟隨系統」後看到的一致；讀不到時畫 DeskKit 藍），「DeskKit 藍」畫 `#007AFF`
+/// （深色外觀 `#0A84FF`），外加一圈淡髮絲讓淺色點在白底上也有邊界。
+unsafe fn paint_accent_swatches(
+    page: &PageCtx<'_>,
+    zones: &[D2D_RECT_F],
+    labels: &[&str],
+) -> Result<(), RenderError> {
+    use deskkit_common::system_prefs as prefs;
+    let dark = page.colors.window_bg.r < 0.5;
+    let deskkit_blue = if dark {
+        prefs::DESKKIT_BLUE_DARK
+    } else {
+        prefs::DESKKIT_BLUE_LIGHT
+    };
+    let system = system_swatch_fill(dark, page.colors.card_bg_opaque()).unwrap_or(deskkit_blue);
+    let ring = if dark {
+        ColorRgba::new(1.0, 1.0, 1.0, 0.22)
+    } else {
+        ColorRgba::new(0.0, 0.0, 0.0, 0.16)
+    };
+    for ((zone, label), color) in zones.iter().zip(labels).zip([system, deskkit_blue]) {
+        let text_w = measure_ui_text(page.dwrite(), label, 12.5, 400);
+        let center = Vector2 {
+            X: f32::midpoint(zone.left, zone.right) - text_w * 0.5 + 4.0,
+            Y: f32::midpoint(zone.top, zone.bottom),
+        };
+        let dot = D2D1_ELLIPSE {
+            point: center,
+            radiusX: 4.0,
+            radiusY: 4.0,
+        };
+        // SAFETY: 呼叫端保證位於有效繪製階段。
+        unsafe {
+            let fill = solid(page.ctx, color)?;
+            page.ctx.FillEllipse(&raw const dot, &fill);
+            let edge = solid(page.ctx, ring)?;
+            page.ctx.DrawEllipse(&raw const dot, &edge, 0.5, None);
+        }
+    }
+    Ok(())
 }
 
 /// 「啟動」群組：登入時自動啟動。開關狀態一律是宿主從登錄檔讀回的實際值。回傳群組底端的 Y 座標。
@@ -10271,7 +11007,7 @@ unsafe fn paint_tab_widget_detail(
                             };
                             page.ctx
                                 .FillRoundedRectangle(&raw const rr, &solid(page.ctx, fill)?);
-                            stroke_inset_rounded(page.ctx, field_rect, 7.0, colors.accent, 1.5)?;
+                            stroke_inset_rounded(page.ctx, field_rect, 7.0, colors.accent_ui, 1.5)?;
                             if let Some(edit) = ui.inline_edit.as_mut() {
                                 edit.field_rect = Some(crate::focus::FocusRect::new(
                                     field_rect.left,
@@ -10643,6 +11379,9 @@ unsafe fn draw_sidebar_selection_pill(
     unsafe {
         let sb = solid(ctx, colors.pill_selected)?;
         ctx.FillRoundedRectangle(&raw const rr, &sb);
+        if let Some(hairline) = colors.accent_border {
+            stroke_inset_rounded(ctx, rect, SIDEBAR_PILL_RADIUS, hairline, 0.5)?;
+        }
         if colors.high_contrast {
             // 選取狀態不只靠顏色：高對比時選中列外側另加一圈實線框（畫在側邊欄底色上，必定看得見）
             let outer = D2D_RECT_F {
@@ -10968,7 +11707,17 @@ unsafe fn draw_mac_toggle(
                 radiusY: knob_r + 0.25,
             };
             ctx.FillEllipse(&raw const shadow, &shadow_b);
-            colors.knob
+            if colors.system_accent && clamped > 0.0 {
+                // 系統強調色軌道：0.5 DIP 內緣髮絲（隨開啟程度淡入）
+                stroke_inset_rounded(
+                    ctx,
+                    track_rr.rect,
+                    radius,
+                    ColorRgba::new(0.0, 0.0, 0.0, 0.10 * clamped),
+                    0.5,
+                )?;
+            }
+            lerp_color(colors.knob, colors.knob_on, clamped)
         };
 
         let knob_b = solid(ctx, knob_col)?;
@@ -11234,6 +11983,9 @@ unsafe fn draw_mac_button(
                 colors.control_border
             };
             stroke_inset_rounded(ctx, rect, 6.0, border, width)?;
+        } else if let Some(hairline) = colors.accent_border {
+            // 淺色強調色在卡片上看不出按鈕邊界：加髮絲外框（`FP-23`）
+            stroke_inset_rounded(ctx, rect, 6.0, hairline, 0.5)?;
         }
         draw_ui_text(ctx, dwrite, label, 13.0, 400, rect, text_col, 1)
     }
@@ -12768,6 +13520,7 @@ mod tests {
         };
         let layout = dpi_change_layout(
             144,
+            1.0,
             Some(suggested),
             current,
             MANAGER_WIDTH_DIP,
@@ -12779,13 +13532,327 @@ mod tests {
         let expected_w = (MANAGER_WIDTH_DIP * 1.5).round() as i32;
         assert_eq!(layout.width, expected_w);
         // 沒有建議矩形：留在原位；異常的 DPI 視為 100%
-        let fallback = dpi_change_layout(0, None, current, MANAGER_WIDTH_DIP, MANAGER_HEIGHT_DIP);
+        let fallback =
+            dpi_change_layout(0, 1.0, None, current, MANAGER_WIDTH_DIP, MANAGER_HEIGHT_DIP);
         assert!((fallback.scale - 1.0).abs() < f32::EPSILON);
         assert_eq!((fallback.x, fallback.y), (100, 80));
         // B1：非預設縮放尺寸（如 1120×720）跨螢幕移動時維持使用者縮放後的 DIP 尺寸
-        let wide = dpi_change_layout(144, Some(suggested), current, 1120.0, 720.0);
+        let wide = dpi_change_layout(144, 1.0, Some(suggested), current, 1120.0, 720.0);
         assert_eq!(wide.width, 1680);
         assert_eq!(wide.height, 1080);
+        // FP-23：文字大小 150% 時，換螢幕後仍保留同一個介面倍率（DPI × 文字倍率）
+        let zoomed = dpi_change_layout(144, 1.5, Some(suggested), current, 1000.0, 600.0);
+        assert!((zoomed.scale - 2.25).abs() < 1e-5);
+        assert_eq!((zoomed.width, zoomed.height), (2250, 1350));
+    }
+
+    #[test]
+    fn text_scale_zoom_keeps_viewport_and_stays_on_screen() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let current = RECT {
+            left: 1000,
+            top: 500,
+            right: 1820,
+            bottom: 1080,
+        };
+        // FP-23：文字大小 150%，DIP 版面不變、像素放大，超出工作區時往左上移
+        let layout = zoom_change_layout(1.5, current, work, (820.0, 580.0), false);
+        assert_eq!((layout.width, layout.height), (1230, 870));
+        assert_eq!((layout.x, layout.y), (690, 170));
+        // 最大化：像素矩形不變，只換倍率
+        let maxed = zoom_change_layout(1.5, current, work, (820.0, 580.0), true);
+        assert_eq!((maxed.x, maxed.width), (1000, 820));
+        assert!((maxed.scale - 1.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn same_dpi_monitor_move_refits_the_text_scale_zoom() {
+        // FP-23 / B1：150% 文字大小，從 1920×1080（100%）拖到 1366×768（100%）筆電。同 DPI 時
+        // Windows 不送 `WM_DPICHANGED`；拖移結束偵測到換螢幕後走 `refit_zoom_for_work`
+        assert!(monitor_moved(0x1001, 0x2002));
+        assert!(!monitor_moved(0x1001, 0x1001));
+        assert!(!monitor_moved(0, 0x1001), "first sighting is not a move");
+        let big_work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let on_big = refit_zoom_for_work(1.5, 1.0, 1.0, big_work, big_work, (820.0, 580.0), false);
+        let (_, big_zoom) = on_big.expect("150% text zooms the big monitor");
+        assert!((big_zoom - 1.5).abs() < 1e-5);
+        // 拖過去後的視窗：仍是 1230×870 px，底部超出 728 px 的工作區
+        let small_work = RECT {
+            left: 1920,
+            top: 0,
+            right: 1920 + 1366,
+            bottom: 728,
+        };
+        let dragged = RECT {
+            left: 2000,
+            top: 40,
+            right: 2000 + 1230,
+            bottom: 40 + 870,
+        };
+        let (layout, zoom) = refit_zoom_for_work(
+            1.5,
+            1.0,
+            big_zoom,
+            dragged,
+            small_work,
+            (820.0, 580.0),
+            false,
+        )
+        .expect("smaller work area lowers the zoom");
+        // 倍率降到最小版面（740×480）放得下的值，視窗完整留在新螢幕的工作區內
+        assert!((1.0..1.5).contains(&zoom), "{zoom}");
+        assert!(layout.x >= small_work.left && layout.x + layout.width <= small_work.right);
+        assert!(layout.y >= small_work.top && layout.y + layout.height <= small_work.bottom);
+        // 拖回大螢幕：倍率恢復 150%；同一螢幕再觸發一次則不重排
+        // 傳入的是使用者選的大小（820×580 DIP），不是在小螢幕上夾小後的大小，所以回到原本的像素大小
+        let back = refit_zoom_for_work(1.5, 1.0, zoom, dragged, big_work, (820.0, 580.0), false);
+        assert!(
+            back.is_some_and(|(l, z)| (z - 1.5).abs() < 1e-5 && (l.width, l.height) == (1230, 870))
+        );
+        // DPI 變更在借用中被延後重試：介面倍率不變但螢幕 DPI 變了（100% → 150%），仍要重排
+        let retried = refit_zoom_for_work(1.0, 1.5, 1.0, dragged, big_work, (820.0, 580.0), false);
+        assert!(retried.is_some_and(|(l, _)| (l.scale - 1.5).abs() < 1e-5));
+        assert!(
+            refit_zoom_for_work(1.5, 1.0, zoom, dragged, small_work, (820.0, 580.0), false)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn dpi_change_to_a_smaller_monitor_refits_the_text_scale_zoom() {
+        // FP-23 / C2：150% 文字大小，從 2560×1400 @150% DPI 移到 1366×728 @100% DPI 的螢幕
+        let small_work = RECT {
+            left: 2560,
+            top: 0,
+            right: 2560 + 1366,
+            bottom: 728,
+        };
+        let suggested = RECT {
+            left: 3000,
+            top: 100,
+            right: 3000 + 1230,
+            bottom: 100 + 870,
+        };
+        let (layout, zoom) = refit_dpi_change(
+            96,
+            1.5,
+            Some(suggested),
+            suggested,
+            small_work,
+            (820.0, 580.0),
+        );
+        assert!((1.0..1.5).contains(&zoom), "{zoom}");
+        assert!((layout.scale - zoom).abs() < 1e-5);
+        assert!(layout.x >= small_work.left && layout.x + layout.width <= small_work.right);
+        assert!(layout.y >= small_work.top && layout.y + layout.height <= small_work.bottom);
+    }
+
+    #[test]
+    fn maximized_zoom_change_rescales_the_restore_rect_from_the_restored_dip_size() {
+        // FP-23 / C4：最大化時文字大小 100% → 150%，還原矩形 = 還原大小 × 新倍率，左上角不動
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let normal = RECT {
+            left: 200,
+            top: 100,
+            right: 200 + 820,
+            bottom: 100 + 580,
+        };
+        let rect = zoomed_restore_rect(normal, (820.0, 580.0), 1.5, work);
+        assert_eq!((rect.left, rect.top), (200, 100));
+        assert_eq!(
+            (rect.right - rect.left, rect.bottom - rect.top),
+            (1230, 870)
+        );
+        // 放不下時不超過工作區
+        let huge = zoomed_restore_rect(normal, (1600.0, 900.0), 2.0, work);
+        assert!(huge.right - huge.left <= 1920 && huge.bottom - huge.top <= 1040);
+    }
+
+    #[test]
+    fn manager_text_scale_layout_never_squeezes_below_min_layout() {
+        for (work, dpi) in [((1920, 1040), 1.0), ((1366, 728), 1.0), ((2560, 1400), 1.5)] {
+            for text in [1.0, 1.5, 2.25] {
+                let layout = manager_text_scale_layout(text, work, dpi, None);
+                assert!(layout.fits, "{work:?} @ {dpi} text {text}: {layout:?}");
+                assert!(layout.zoom >= 1.0 && layout.zoom <= text + f32::EPSILON);
+                // 放大後的像素版面完整放進工作區
+                #[allow(clippy::cast_precision_loss)]
+                let fits_px =
+                    layout.viewport_dip.1 * layout.zoom * dpi <= (work.1 - 24) as f32 + 0.5;
+                assert!(fits_px);
+            }
+        }
+        let full = manager_text_scale_layout(1.5, (1920, 1040), 1.0, None);
+        assert!((full.zoom - 1.5).abs() < 1e-5);
+        assert_eq!(full.viewport_dip, (MANAGER_WIDTH_DIP, MANAGER_HEIGHT_DIP));
+        let small = manager_text_scale_layout(1.5, (1366, 728), 1.0, None);
+        assert!(small.zoom < 1.5, "small screens cap the zoom");
+    }
+
+    #[test]
+    fn reduce_motion_snaps_slides_and_segments_but_keeps_short_toggles() {
+        let input = ManagerCenterInput {
+            theme: ThemeMode::Dark,
+            theme_follows_system: false,
+            system_light: false,
+            system_high_contrast: false,
+            high_contrast_palette: None,
+            show_welcome: false,
+            initial_widget_id: None,
+            pending_consent: None,
+            locked: false,
+            hidden_all: false,
+            sonoma_fade: false,
+            accent_follows_system: true,
+            topology_summary: String::new(),
+            health_summary: String::new(),
+            wireless_summary: String::new(),
+            widgets: Vec::new(),
+            removed_bundled_count: 0,
+            autostart: AutostartView::default(),
+            widget_tone: WidgetToneConfig::default(),
+            custom_categories: Vec::new(),
+            widget_font: String::new(),
+            imported_fonts: Vec::new(),
+            fonts_dir: None,
+            window_size_dip: None,
+            stacks: Vec::new(),
+            stack_undo: None,
+            recovery_notice: None,
+            update: ManagerUpdateView::default(),
+        };
+        let mut ui = ManagerUiState::from_input(&input, true, MANAGER_TAB_GALLERY);
+        // 切頁滑入、開關、強調色分段同時在動
+        ui.content_slide_y = SpringVal::new(12.0);
+        ui.content_slide_y.set(0.0);
+        ui.content_alpha = SpringVal::new(0.0);
+        ui.content_alpha.set(1.0);
+        ui.locked = true;
+        ui.accent_follows_system = false;
+        ui.active_tab = MANAGER_TAB_APPEARANCE;
+        ui.springs.insert("w_en:0".into(), SpringVal::new(0.0));
+        if let Some(sp) = ui.springs.get_mut("w_en:0") {
+            sp.set(1.0);
+        }
+        ui.sync_targets();
+        ui.snap_motion();
+        assert!(ui.content_slide_y.current.abs() < f32::EPSILON);
+        assert!((ui.accent_seg_x.current - 1.0).abs() < f32::EPSILON);
+        assert!(
+            (ui.sidebar_sys_pill_y.current - sidebar_sys_y(MANAGER_TAB_APPEARANCE)).abs()
+                < f32::EPSILON
+        );
+        // 淡入淡出保留：透明度不跳
+        assert!(ui.content_alpha.current < 0.5);
+        // 開關不跳：以較快的彈簧在約 80 ms 內到位（5 個 16 ms 影格）
+        assert!(ui.toggle_locked_anim.current < 0.5);
+        assert!(ui.spring_value("w_en:0", 0.0) < 0.5);
+        for _ in 0..5 {
+            ui.toggle_locked_anim.step(0.016, REDUCED_MOTION_OMEGA);
+        }
+        assert!(
+            ui.toggle_locked_anim.current > 0.9,
+            "{}",
+            ui.toggle_locked_anim.current
+        );
+    }
+
+    #[test]
+    fn system_accent_link_keeps_hover_feedback_without_losing_contrast() {
+        // FP-23 / B6：系統強調色時連結懸停仍有回饋，且對比不降
+        use deskkit_common::system_prefs::{color_from_argb_bytes as argb, contrast_ratio};
+        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+            let c = ManagerColors::base_for_theme(theme, false)
+                .with_system_accent(Some(argb(255, 0xFF, 0x8C, 0x00)));
+            let card = c.card_bg_opaque();
+            let hover = link_hover_color(c.link_text, matches!(theme, ThemeMode::Dark));
+            assert_ne!(hover, c.link_text);
+            assert!(contrast_ratio(hover, card) >= contrast_ratio(c.link_text, card));
+        }
+    }
+
+    #[test]
+    fn focus_ring_and_search_ring_reach_three_to_one_as_painted() {
+        // FP-23 / B2：焦點環與搜尋欄聚焦外框以 90% 畫出，以疊在卡片上的實際顏色計算
+        use deskkit_common::system_prefs::{MIN_UI_CONTRAST, color_from_argb_bytes as argb};
+        let accents = [
+            None,
+            Some(argb(255, 0xFF, 0xB9, 0x00)),
+            Some(argb(255, 0xFF, 0x8C, 0x00)),
+            Some(argb(255, 0x00, 0xCC, 0x6A)),
+            Some(argb(255, 0x10, 0x7C, 0x10)),
+            Some(argb(255, 0x00, 0x32, 0x78)),
+            Some(argb(255, 0x00, 0x78, 0xD4)),
+        ];
+        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+            for material in [false, true] {
+                for accent in accents {
+                    let c =
+                        ManagerColors::base_for_theme(theme, material).with_system_accent(accent);
+                    let card = c.card_bg_opaque();
+                    let a = focus_ring::RING_ALPHA;
+                    let painted = ColorRgba::new(
+                        c.accent_ui.r * a + card.r * (1.0 - a),
+                        c.accent_ui.g * a + card.g * (1.0 - a),
+                        c.accent_ui.b * a + card.b * (1.0 - a),
+                        1.0,
+                    );
+                    let ratio = deskkit_common::system_prefs::contrast_ratio(painted, card);
+                    assert!(ratio >= MIN_UI_CONTRAST, "{theme:?} {accent:?}: {ratio}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn manager_accent_follows_choice_and_passes_contrast_guard() {
+        use deskkit_common::system_prefs::{MIN_TEXT_CONTRAST, MIN_UI_CONTRAST, contrast_ratio};
+        let orange = ColorRgba::new(1.0, 140.0 / 255.0, 0.0, 1.0);
+        let yellow = ColorRgba::new(1.0, 185.0 / 255.0, 0.0, 1.0);
+        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+            // DeskKit 藍（使用者選擇或讀不到系統色）：調校過的主題配色原封不動
+            let base = ManagerColors::base_for_theme(theme, false);
+            assert_eq!(base.with_system_accent(None), base);
+            for accent in [orange, yellow] {
+                let c = base.with_system_accent(Some(accent));
+                let card = c.card_bg_opaque();
+                // 開關軌道就是強調色本身；守門改在圓鈕對軌道
+                assert_eq!(c.toggle_on, c.accent);
+                assert!(contrast_ratio(c.knob_on, c.toggle_on) >= MIN_UI_CONTRAST - 0.01);
+                assert!(contrast_ratio(c.accent_ui, card) >= MIN_UI_CONTRAST - 0.01);
+                assert!(contrast_ratio(c.link_text, card) >= MIN_TEXT_CONTRAST - 0.01);
+                // 以實際畫出的（略透明）文字色計算
+                let a = c.accent_text.a;
+                let painted = ColorRgba::new(
+                    c.accent_text.r * a + c.accent.r * (1.0 - a),
+                    c.accent_text.g * a + c.accent.g * (1.0 - a),
+                    c.accent_text.b * a + c.accent.b * (1.0 - a),
+                    1.0,
+                );
+                assert!(contrast_ratio(painted, c.accent) >= MIN_TEXT_CONTRAST - 0.01);
+                assert_eq!(c.pill_selected, c.accent);
+                assert_eq!(c.selected_text, c.accent_text);
+                assert!(c.accent.r > 0.9, "hue is kept: {:?}", c.accent);
+                // 狀態點固定綠色，不跟隨強調色
+                assert_eq!(c.status_on, base.status_on);
+                assert!(c.status_on.g > 0.7 && c.status_on.r < 0.3);
+            }
+        }
     }
 
     #[test]
@@ -12896,6 +13963,8 @@ mod tests {
             WM_GETMINMAXINFO,
             WM_NCHITTEST,
             WM_DPICHANGED,
+            WM_DISPLAYCHANGE,
+            WM_SYSTEM_PREFS_CHANGED,
         ] {
             assert!(
                 should_borrow_runtime_for_message(handled),
@@ -13119,6 +14188,7 @@ mod tests {
                 locked: false,
                 hidden_all: false,
                 sonoma_fade: false,
+                accent_follows_system: true,
                 topology_summary: String::new(),
                 health_summary: String::new(),
                 wireless_summary: String::new(),
@@ -13222,6 +14292,7 @@ default = "true"
             locked: false,
             hidden_all: false,
             sonoma_fade: false,
+            accent_follows_system: true,
             topology_summary: "已偵測 1 個螢幕：主螢幕 2560×1392 @ 100%".to_string(),
             health_summary: "Handles: 256 · GDI: 0 · USER: 14 · 記憶體: 12.0 MiB（健康）"
                 .to_string(),
@@ -13345,6 +14416,7 @@ default = "true"
             locked: false,
             hidden_all: false,
             sonoma_fade: false,
+            accent_follows_system: true,
             topology_summary: String::new(),
             health_summary: String::new(),
             wireless_summary: String::new(),
@@ -13480,6 +14552,7 @@ default = "true"
                 locked: false,
                 hidden_all: false,
                 sonoma_fade: false,
+                accent_follows_system: true,
                 topology_summary: String::new(),
                 health_summary: String::new(),
                 wireless_summary: String::new(),

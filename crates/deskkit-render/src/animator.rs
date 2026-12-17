@@ -8,27 +8,19 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use deskkit_common::{FlatNodeKind, FlatUiNode};
 
 use crate::ButtonVisualState;
 
-/// 是否依系統「動畫效果」設定停用位移與縮放類動畫（僅保留淡入與數值過渡）。
-static REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
-
-/// 設定是否減少動態效果（對應 Windows「設定 › 協助工具 › 視覺效果 › 動畫效果」關閉時）。
-///
-/// 啟用後卡片進場與拖移拿起不再縮放，只保留淡入與投影變化。
-pub fn set_reduce_motion(reduce: bool) {
-    REDUCE_MOTION.store(reduce, Ordering::Relaxed);
-}
-
-/// 是否減少動態效果（管理中心的轉圈與進度動畫據此改為靜態）。
+/// 系統是否要求減少動態（讀 [`deskkit_common::system_prefs`] 的單一快取，宿主在
+/// `WM_SETTINGCHANGE` 時更新）：開啟時卡片不做位移與縮放，只保留淡入與數值過渡；管理中心的轉圈與
+/// 進度動畫也據此改為靜態。
+#[inline]
 #[must_use]
 pub fn reduce_motion() -> bool {
-    REDUCE_MOTION.load(Ordering::Relaxed)
+    deskkit_common::system_prefs::reduce_motion()
 }
 
 /// 單一數值通道之二階解析臨界阻尼彈簧狀態。
@@ -343,7 +335,7 @@ impl WidgetAnimator {
         let Some((start, dir, bounce)) = self.content_transition else {
             return false;
         };
-        let reduce = REDUCE_MOTION.load(Ordering::Relaxed);
+        let reduce = reduce_motion();
         let shift = if reduce { 0.0 } else { CONTENT_SHIFT_DIP };
         let elapsed = now.saturating_duration_since(start);
         if bounce {
@@ -393,7 +385,7 @@ impl WidgetAnimator {
     /// 取得目前整卡縮放係數（合併進場浮現與拖移拿起回饋）。
     #[must_use]
     pub fn scale(&self) -> f32 {
-        if REDUCE_MOTION.load(Ordering::Relaxed) {
+        if reduce_motion() {
             return 1.0;
         }
         let entrance_scale =

@@ -740,7 +740,8 @@ unsafe fn paint_slider_row(
     } else if tone.enabled {
         tone.representative_color()
     } else {
-        colors.accent
+        // 沒有文字的元件：用對卡片至少 3:1 的強調色（黃色在白底上不會淡到看不見；`FP-23`）
+        colors.accent_ui
     };
 
     // SAFETY: 呼叫端確保位於有效繪製階段。

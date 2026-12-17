@@ -45,7 +45,7 @@ pub use desktop_icons::{
     query_desktop_icon_layout,
 };
 pub use dpapi::WindowsDpapiCipher;
-pub use drop_preview::DropPreviewWindow;
+pub use drop_preview::{DropPreviewWindow, stack_drop_preview_bgra};
 pub use grid::{
     GridConfig, RectI32, effective_scale_for_monitor, quantize_scale, resolve_drag_position,
 };
@@ -58,7 +58,8 @@ pub use health_monitor::{
 pub use host::{
     DesktopShellHandles, attach_parent_console, client_area_animations_enabled,
     enable_per_monitor_dpi_v2, is_standalone_console, is_system_high_contrast,
-    locate_desktop_shell, primary_monitor_work_area, query_windows_build_number,
+    locate_desktop_shell, primary_monitor_work_area, query_windows_build_number, read_system_prefs,
+    refresh_system_prefs,
 };
 pub use layout_store::{
     LAYOUT_SCHEMA_VERSION, PersistedLayout, SmartStackGroup, WidgetPlacement, WidgetPreferences,

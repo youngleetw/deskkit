@@ -221,8 +221,8 @@ impl<T> DesktopToast<T> {
             anchor,
             cache: ToastDrawCache::new(),
             high_contrast: high_contrast_for(self.card_theme),
-            motion: deskkit_desktop::client_area_animations_enabled(),
-            material: toast::material(self.card_theme == ThemeMode::Light),
+            motion: !deskkit_common::system_prefs::reduce_motion(),
+            material: toast::themed_material(self.card_theme == ThemeMode::Light),
             drag: ToastDrag {
                 fade: 1.0,
                 ..ToastDrag::default()
@@ -491,13 +491,13 @@ impl<T> DesktopToast<T> {
         self.active = None;
     }
 
-    /// 系統的高對比設定、色彩或動畫效果改變（`WM_SETTINGCHANGE`），或卡片的主題改變：重新讀取並重畫。
+    /// 系統的高對比設定、色彩（含強調色，`FP-23`）或動畫效果改變，或卡片的主題改變：重新讀取並重畫。
     pub fn refresh_system_colors(&mut self) {
         let theme = self.card_theme;
         if let Some(active) = self.active.as_mut() {
             active.high_contrast = high_contrast_for(theme);
-            active.motion = deskkit_desktop::client_area_animations_enabled();
-            active.material = toast::material(theme == ThemeMode::Light);
+            active.motion = !deskkit_common::system_prefs::reduce_motion();
+            active.material = toast::themed_material(theme == ThemeMode::Light);
             // 投影的濃淡隨材質改變：快取重建
             active.cache = ToastDrawCache::new();
             active.last_content = None;

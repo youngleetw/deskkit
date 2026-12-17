@@ -483,6 +483,8 @@ struct CliOptions {
     theme: ThemeMode,
     theme_explicit: Option<ThemeMode>,
     backdrop: BackdropMode,
+    /// `--text-scale <百分比>`：`--audit-layout` 額外稽核的文字大小（`FP-23`；預設 150%）
+    text_scale: Option<f32>,
     unknown_args: Vec<String>,
 }
 
@@ -550,6 +552,7 @@ impl CliOptions {
             theme: ThemeMode::Dark,
             theme_explicit: None,
             backdrop: BackdropMode::SelfBlurredWallpaper,
+            text_scale: None,
             unknown_args: Vec::new(),
         };
 
@@ -585,6 +588,12 @@ impl CliOptions {
                     opts.audit_layout = true;
                     if let Some(dir) = args.get(i + 1).filter(|a| !a.starts_with('-')) {
                         opts.audit_png_dir = Some(PathBuf::from(dir));
+                        i += 1;
+                    }
+                }
+                "--text-scale" => {
+                    if let Some(scale) = parse_text_scale_arg(args.get(i + 1)) {
+                        opts.text_scale = Some(scale);
                         i += 1;
                     }
                 }
@@ -1666,6 +1675,9 @@ fn print_usage() {
     println!(
         "      --audit-layout [目錄]   稽核顯示器適配與所有小工具版面（給目錄時另輸出各縮放比 PNG）"
     );
+    println!(
+        "      --text-scale <百分比>   搭配 --audit-layout：另外稽核管理中心在此 Windows 文字大小（100–225，預設 150）"
+    );
     println!("      --open-manager          啟動後直接開啟管理中心");
     println!(
         "      --install <檔案>        安裝 .dkwidget 單檔小工具套件（在管理中心顯示權限並等待同意）"
@@ -2503,6 +2515,9 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     let mut hidden_all = false;
     let mut peeking = false;
     let mut sonoma_fade = persisted.sonoma_fade;
+    // 系統偏好（強調色、動畫效果、文字大小；`FP-23`）：啟動讀一次，之後只在系統通知時重讀
+    deskkit_desktop::refresh_system_prefs();
+    deskkit_common::system_prefs::set_accent_follows_system(persisted.accent_follows_system);
     let mut session_locked = false;
     let mut power_suspended = false;
     let mut drop_preview = DropPreviewWindow::try_create();
@@ -3475,6 +3490,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 } => {
                                     *light = is_system_light_theme();
                                     *high_contrast = is_system_high_contrast();
+                                    // 強調色、動畫效果與文字大小（`FP-23`）一併重讀
+                                    deskkit_desktop::refresh_system_prefs();
                                     // 管理中心開啟期間主迴圈暫停：桌面小工具在這裡同步切換主題
                                     let next = effective_theme(opts, &persisted);
                                     if next != active_theme {
@@ -4016,6 +4033,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     sonoma_fade = res.sonoma_fade;
                                     persisted.locked = locked;
                                     persisted.sonoma_fade = sonoma_fade;
+                                    persisted.accent_follows_system = res.accent_follows_system;
+                                    deskkit_common::system_prefs::set_accent_follows_system(
+                                        res.accent_follows_system,
+                                    );
                                     persisted.widget_tone = res.widget_tone.sanitized();
                                     persisted.widget_font =
                                         deskkit_common::sanitize_font_family(&res.widget_font);
@@ -4439,6 +4460,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         }
                     }
                     TrayCommand::SystemSettingsChanged => {
+                        // 強調色、動畫效果與文字大小（`FP-23`）：更新共用快取，動畫與落點框下次使用時即生效
+                        deskkit_desktop::refresh_system_prefs();
                         stack_toast.toast.refresh_system_colors();
                         // 系統深淺色（ImmersiveColorSet）或高對比改變：跟隨系統時即時切換
                         let next_theme = effective_theme(opts, &persisted);
@@ -5114,10 +5137,12 @@ fn step_desktop_widgets_frame(
     // 3. 推進零重繪彈簧滑移（純 DComp 視窗位移動畫，0% Direct2D CPU 重繪開銷）
     let frame_now = Instant::now();
     let mut any_glide_settled = false;
+    // 系統在滑移途中關掉「動畫效果」：進行中的滑移直接到位（`FP-23`）
+    let reduce_motion = deskkit_common::system_prefs::reduce_motion();
     for (idx, w) in widgets.iter_mut().enumerate() {
         if let Some(mut glide) = w.glide {
             let ((nx, ny), settled) = glide.step(frame_now);
-            if settled {
+            if settled || reduce_motion {
                 w.window.move_to(glide.target);
                 w.glide = None;
                 w.diff_cache = FrameDiffCache::default();
@@ -5604,6 +5629,7 @@ fn build_manager_input(
         locked,
         hidden_all,
         sonoma_fade,
+        accent_follows_system: persisted.accent_follows_system,
         topology_summary: format_topology_summary(monitors),
         health_summary,
         wireless_summary,
@@ -6688,6 +6714,7 @@ fn preview_manager_input(registry: &PackageRegistry, configs_dir: &Path) -> Mana
         locked: false,
         hidden_all: false,
         sonoma_fade: false,
+        accent_follows_system: deskkit_common::system_prefs::accent_follows_system(),
         topology_summary: format_topology_summary(&preview_monitors),
         health_summary: format!(
             "Handles: {} · GDI: {} · USER: {} · 記憶體: {priv_mib:.1} MiB（健康）",
@@ -6785,6 +6812,144 @@ fn render_manager_previews(
             tab_idx
         );
     }
+    render_system_prefs_previews(gpu, registry, &base, &mut thumbs, out_dir)
+}
+
+/// 一張系統偏好預覽：檔名、Windows 強調色與淺一階（`AccentLight1`）、使用者是否選「跟隨系統」、
+/// 文字倍率、主題、分頁、是否把外觀頁的開關全部打開並捲到「桌面」開關（檢查開關軌道與圓鈕的對比）。
+struct SystemPrefsShot {
+    name: &'static str,
+    accent: Option<(deskkit_common::ColorRgba, deskkit_common::ColorRgba)>,
+    follow_system: bool,
+    text_scale: f32,
+    theme: ThemeMode,
+    tab: usize,
+    toggles_on: bool,
+}
+
+/// 開關全開的預覽往下捲動的距離（DIP）：「桌面」開關卡片位於可視範圍頂端。
+const PREVIEW_TOGGLES_SCROLL_DIP: f32 = 760.0;
+
+/// 系統偏好預覽清單（`FP-23`）：Windows 預設藍、橘、綠、黃四種強調色（深色外觀用淺一階）、
+/// 開關全開的外觀頁，以及文字大小 150%。
+fn system_prefs_preview_shots() -> Vec<SystemPrefsShot> {
+    use deskkit_common::system_prefs::color_from_argb_bytes as argb;
+    // Windows 11 調色盤：(Accent, AccentLight1)；索引 0 為 DeskKit 藍（不跟隨系統色）
+    let palette = [
+        None,
+        Some((argb(255, 0x00, 0x78, 0xD4), argb(255, 0x00, 0x91, 0xF8))),
+        Some((argb(255, 0xFF, 0x8C, 0x00), argb(255, 0xFF, 0xA5, 0x3D))),
+        Some((argb(255, 0x10, 0x7C, 0x10), argb(255, 0x3C, 0x9C, 0x3C))),
+        Some((argb(255, 0xFF, 0xB9, 0x00), argb(255, 0xFF, 0xCB, 0x3D))),
+    ];
+    let (appearance, gallery, widget) = (
+        MANAGER_TAB_APPEARANCE,
+        MANAGER_TAB_GALLERY,
+        MANAGER_FIRST_WIDGET_TAB,
+    );
+    // (檔名, 強調色索引, 文字 150%, 深色, 分頁, 開關全開)；一列一張，表格保持單行
+    #[rustfmt::skip]
+    let rows = [
+        ("accent_stock_appearance_light", 1, false, false, appearance, false),
+        ("accent_stock_appearance_dark", 1, false, true, appearance, false),
+        ("accent_orange_appearance_dark", 2, false, true, appearance, false),
+        ("accent_orange_appearance_light", 2, false, false, appearance, false),
+        ("accent_orange_gallery_light", 2, false, false, gallery, false),
+        ("accent_green_appearance_dark", 3, false, true, appearance, false),
+        ("accent_green_widget_light", 3, false, false, widget, false),
+        ("accent_yellow_appearance_light", 4, false, false, appearance, false),
+        ("accent_yellow_appearance_dark", 4, false, true, appearance, false),
+        ("accent_yellow_toggles_light", 4, false, false, appearance, true),
+        ("accent_yellow_toggles_dark", 4, false, true, appearance, true),
+        // 選「DeskKit 藍」：Windows 強調色為橘，但所有元件維持 DeskKit 藍（綠色開關）
+        ("deskkit_blue_toggles_light", 2, false, false, appearance, true),
+        ("text150_appearance_light", 0, true, false, appearance, false),
+        ("text150_gallery_dark", 0, true, true, gallery, false),
+    ];
+    rows.into_iter()
+        .map(
+            |(name, accent, text150, dark, tab, toggles_on)| SystemPrefsShot {
+                name,
+                accent: palette.get(accent).copied().flatten(),
+                follow_system: !name.starts_with("deskkit_blue"),
+                text_scale: if text150 { 1.5 } else { 1.0 },
+                theme: if dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                },
+                tab,
+                toggles_on,
+            },
+        )
+        .collect()
+}
+
+/// 系統偏好預覽（`FP-23`）：Windows 強調色（預設藍、橘、綠、黃）、開關全開與 Windows 文字大小 150%。
+///
+/// 強調色與文字大小來自全程式共用的系統偏好快取；每組畫完即還原，不影響其他預覽。
+fn render_system_prefs_previews(
+    gpu: &SharedGpuDevice,
+    registry: &PackageRegistry,
+    base: &ManagerCenterInput,
+    thumbs: &mut PreviewThumbnails,
+    out_dir: &Path,
+) -> Result<()> {
+    use deskkit_common::system_prefs::{SystemPrefs, store};
+    let shots = system_prefs_preview_shots();
+    let saved = deskkit_common::system_prefs::current();
+    let saved_follow = deskkit_common::system_prefs::accent_follows_system();
+    for shot in shots {
+        let SystemPrefsShot {
+            name,
+            accent,
+            follow_system,
+            text_scale,
+            theme,
+            tab: tab_idx,
+            toggles_on,
+        } = shot;
+        deskkit_common::system_prefs::set_accent_follows_system(follow_system);
+        store(SystemPrefs {
+            reduce_motion: false,
+            system_accent: accent.map(|a| a.0),
+            system_accent_light: accent.map(|a| a.1),
+            text_scale,
+        });
+        let mut input = base.clone();
+        input.theme = theme;
+        input.theme_follows_system = false;
+        input.accent_follows_system = follow_system;
+        if toggles_on {
+            input.locked = true;
+            input.sonoma_fade = true;
+            input.autostart.enabled = true;
+        }
+        let overlay = ManagerPreviewOverlay {
+            thumbnails: if tab_idx == MANAGER_TAB_APPEARANCE {
+                Vec::new()
+            } else {
+                thumbs.for_input(gpu, registry, &input)
+            },
+            content_scroll: if toggles_on {
+                PREVIEW_TOGGLES_SCROLL_DIP
+            } else {
+                0.0
+            },
+            ..ManagerPreviewOverlay::default()
+        };
+        // 文字大小 150%：與實機相同，以 DPI 倍率 × 文字倍率整體放大
+        let scale = 1.5 * text_scale;
+        let path = out_dir.join(format!("manager_{name}.png"));
+        render_manager_preview_png_with(gpu, &input, &overlay, tab_idx, scale, &path)?;
+        println!(
+            "[PREVIEW] 已輸出 {} (分頁 {tab_idx} @ {:.0}% 倍率)",
+            path.display(),
+            scale * 100.0
+        );
+    }
+    store(saved);
+    deskkit_common::system_prefs::set_accent_follows_system(saved_follow);
     Ok(())
 }
 
@@ -7827,6 +7992,50 @@ const AUDIT_SCALES: [f32; 7] = [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
 /// 代表使用者匯入字型的最壞情況。
 const AUDIT_ALT_FONTS: [&str; 2] = ["Consolas", "Georgia"];
 
+/// `--text-scale` 的參數（`150` 或 `150%`）轉成倍率；不合法時回傳 `None`。
+fn parse_text_scale_arg(arg: Option<&String>) -> Option<f32> {
+    arg.and_then(|s| s.trim_end_matches('%').parse::<u32>().ok())
+        .and_then(deskkit_common::system_prefs::text_scale_from_percent)
+}
+
+/// `--audit-layout` 的管理中心文字大小稽核（`FP-23`）：100% 與 `--text-scale`（預設 150%）下，
+/// 每個螢幕的介面倍率與開啟時的可視版面是否仍不小於最小版面（文字放大不擠壞版面）。
+///
+/// 小工具卡片維持固定字級（卡片是固定格數的桌面物件，字級由版面稽核另外守住），不在此列。
+fn audit_manager_text_scale(opts: &CliOptions, monitors: &[MonitorDescriptor]) {
+    let extra = opts.text_scale.unwrap_or(1.5);
+    let system = deskkit_desktop::read_system_prefs().text_scale;
+    for mon in monitors {
+        for (label, scale) in [("100%", 1.0), ("指定", extra), ("目前系統", system)] {
+            let layout = deskkit_render::manager_text_scale_layout(
+                scale,
+                (mon.work_area.width, mon.work_area.height),
+                mon.dpi_scale,
+                None,
+            );
+            println!(
+                "[AUDIT] 管理中心 @ 文字大小 {:.0}%（{label}）螢幕 {}：介面倍率 {:.2}×，可視版面 {:.0}×{:.0} DIP {}",
+                scale * 100.0,
+                mon.device_name,
+                layout.zoom,
+                layout.viewport_dip.0,
+                layout.viewport_dip.1,
+                if layout.fits {
+                    "OK".to_string()
+                } else {
+                    "FAIL：小於最小版面".to_string()
+                }
+            );
+            if layout.zoom + 0.001 < scale {
+                println!(
+                    "[AUDIT]   ↳ 工作區不夠大，介面只放大到 {:.0}%（版面優先完整）",
+                    layout.zoom * 100.0
+                );
+            }
+        }
+    }
+}
+
 /// `--audit-layout`：回報目前顯示器的適配結果，並以實際文字量測稽核所有小工具 × 尺寸 × 樣式。
 ///
 /// 小工具版面以 DIP 計算、與解析度無關；卡片像素尺寸 = DIP × 有效縮放比。因此「內容是否放得下」
@@ -7889,6 +8098,8 @@ fn run_layout_audit(
             }
         );
     }
+
+    audit_manager_text_scale(opts, &monitors);
 
     // 2. 內容稽核
     let gpu = SharedGpuDevice::new().or_else(|_| SharedGpuDevice::new_warp())?;
@@ -8837,7 +9048,7 @@ fn render_toast_shots(
         }
     }
     std::fs::write(dir.join("toast_material_measure.txt"), measure)?;
-    Ok(())
+    render_accent_toast_and_stack_shots(gpu, offscreen, wallpaper, dir)
 }
 
 /// 畫一張提示驗證圖。
@@ -8899,6 +9110,83 @@ fn toast_fill_chroma(
     Some(format!(
         "{name}: 填色 rgb({red}, {green}, {blue})，彩度 {chroma}/255\n"
     ))
+}
+
+/// 強調色的桌面提示與疊放落點框驗證圖（`FP-23`）：Windows 強調色為橘、黃時兩種提示材質（`FP-97`）的
+/// 「復原」動作色與疊放外框（外框分別疊在深色與淺色桌布色上輸出）。畫完即還原系統偏好快取。
+fn render_accent_toast_and_stack_shots(
+    gpu: &SharedGpuDevice,
+    offscreen: &mut OffscreenRenderer,
+    wallpaper: Option<&WallpaperBlurCache>,
+    dir: &Path,
+) -> Result<()> {
+    use deskkit_common::system_prefs::{self, SystemPrefs, color_from_argb_bytes as argb};
+    use deskkit_common::ui_copy;
+    use deskkit_render::toast;
+    let saved = system_prefs::current();
+    let follow_changed = system_prefs::set_accent_follows_system(true);
+    let accents = [
+        ("orange", argb(255, 0xFF, 0x8C, 0x00)),
+        ("yellow", argb(255, 0xFF, 0xB9, 0x00)),
+    ];
+    for (tag, accent) in accents {
+        system_prefs::store(SystemPrefs {
+            system_accent: Some(accent),
+            system_accent_light: Some(accent),
+            ..saved
+        });
+        // 「復原」換成強調色的深色、淺色材質（含懸停與按住）
+        for (light, hover, pressed, suffix) in [
+            (false, false, false, ""),
+            (false, true, false, "_hover"),
+            (false, true, true, "_pressed"),
+            (true, false, false, "_light"),
+            (true, true, false, "_light_hover"),
+            (true, true, true, "_light_pressed"),
+        ] {
+            let name = format!("toast_accent_{tag}{suffix}");
+            let shot = ToastShot {
+                message: ui_copy::TOAST_STACKED,
+                detail: None,
+                hover,
+                pressed,
+                high_contrast: false,
+                material: toast::themed_material(light),
+                drag: (0.0, 0.0),
+                name: "",
+            };
+            render_toast_shot(gpu, offscreen, wallpaper, &shot)?
+                .save_png(&dir.join(format!("{name}.png")))?;
+        }
+        // 疊放落點框：4×2 中尺寸卡片 @ 150%，分別疊在深色、中間調與淺色桌布色上
+        let (w, h) = (480_i32, 228_i32);
+        let outline = deskkit_desktop::stack_drop_preview_bgra(w, h, 1.5);
+        for (backdrop_tag, backdrop) in [("dark", 38_u8), ("mid", 128_u8), ("light", 226_u8)] {
+            let bgra_pixels = outline
+                .chunks_exact(4)
+                .flat_map(|px| {
+                    // 預乘 alpha 疊在不透明底色上
+                    let inv = 255 - u16::from(px[3]);
+                    let over = |c: u8| {
+                        u8::try_from(u16::from(c) + (u16::from(backdrop) * inv + 127) / 255)
+                            .unwrap_or(u8::MAX)
+                    };
+                    [over(px[0]), over(px[1]), over(px[2]), 255]
+                })
+                .collect();
+            let frame = deskkit_render::painter::OffscreenFrame {
+                width_px: w.unsigned_abs(),
+                height_px: h.unsigned_abs(),
+                bgra_pixels,
+            };
+            frame.save_png(&dir.join(format!("stack_drop_accent_{tag}_{backdrop_tag}.png")))?;
+        }
+    }
+    system_prefs::store(saved);
+    if follow_changed {
+        system_prefs::set_accent_follows_system(false);
+    }
+    Ok(())
 }
 
 /// 宣告音量權限的小工具：把目前的音訊輸出裝置清單放進設定（裝置選單用）。
@@ -9003,8 +9291,6 @@ fn spawn_missing_widgets(
         count = preload.len(),
         "AOT 元件平行預載完成"
     );
-    // 尊重系統「動畫效果」設定：關閉時不做進場與拿起的縮放
-    deskkit_render::animator::set_reduce_motion(!deskkit_desktop::client_area_animations_enabled());
 
     for (order, (pkg, key, size, mon, rect)) in planned.into_iter().enumerate() {
         let animator = if staggered_entrance {
@@ -9338,8 +9624,9 @@ fn move_widget_to(
         let _ = w.surface.resize(gpu, surface_w, surface_h);
         w.diff_cache = FrameDiffCache::default();
         w.dirty = true;
-    } else if let Some(glide) =
-        WindowGlide::start_with_velocity(from, target, velocity.0, velocity.1)
+    } else if let Some(glide) = (!deskkit_common::system_prefs::reduce_motion())
+        .then(|| WindowGlide::start_with_velocity(from, target, velocity.0, velocity.1))
+        .flatten()
     {
         w.glide = Some(glide);
     } else {

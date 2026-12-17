@@ -38,12 +38,12 @@ pub use manager_center::{
     ManagerCenterInput, ManagerCenterResult, ManagerConsentView, ManagerHostCallbacks,
     ManagerHostEvent, ManagerPreviewFocus, ManagerPreviewOverlay, ManagerRecoveryNotice,
     ManagerStackEdit, ManagerStackMember, ManagerStackNotice, ManagerStackNoticeKind,
-    ManagerStackUndo, ManagerStackView, ManagerStacksUpdate, ManagerTaskStatus, ManagerThumbnail,
-    ManagerThumbnailRequest, ManagerThumbnailStats, ManagerUpdateAction, ManagerUpdateActivity,
-    ManagerUpdateCommand, ManagerUpdateProgress, ManagerUpdateTone, ManagerUpdateView,
-    ManagerWidgetEntry, ManagerWidgetUpdate, TextPromptRequest, UNDO_REMOVAL_WINDOW,
-    manager_thumbnail_requests, render_manager_preview_png, render_manager_preview_png_with,
-    show_manager_center,
+    ManagerStackUndo, ManagerStackView, ManagerStacksUpdate, ManagerTaskStatus,
+    ManagerTextScaleLayout, ManagerThumbnail, ManagerThumbnailRequest, ManagerThumbnailStats,
+    ManagerUpdateAction, ManagerUpdateActivity, ManagerUpdateCommand, ManagerUpdateProgress,
+    ManagerUpdateTone, ManagerUpdateView, ManagerWidgetEntry, ManagerWidgetUpdate,
+    TextPromptRequest, UNDO_REMOVAL_WINDOW, manager_text_scale_layout, manager_thumbnail_requests,
+    render_manager_preview_png, render_manager_preview_png_with, show_manager_center,
 };
 pub use painter::{OffscreenRenderer, PaintResourceCache, ToastDrawCache, WidgetSurface};
 pub use theme::{ThemePalette, verify_high_contrast_palettes, wcag_contrast_ratio};

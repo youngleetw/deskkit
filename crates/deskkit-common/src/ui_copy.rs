@@ -11,6 +11,10 @@ use crate::ThemeMode;
 pub const NOTE_VIRTUAL_DESKTOPS: &str = "小工具會顯示在所有虛擬桌面。";
 /// 自動跟隨 Windows 系統外觀的顯示名稱。
 pub const THEME_AUTO_LABEL: &str = "自動（跟隨系統）";
+/// 管理中心「強調色」設定列的標題（`FP-23`）。
+pub const LABEL_ACCENT_COLOR: &str = "強調色";
+/// 「強調色」分段控制：索引 0 跟隨 Windows 強調色，索引 1 固定使用 DeskKit 藍。
+pub const ACCENT_CHOICE_LABELS: [&str; 2] = ["跟隨系統", "DeskKit 藍"];
 /// 「重新排列小工具」動作名稱（管理中心與系統匣共用）。
 pub const LABEL_REARRANGE_WIDGETS: &str = "重新排列小工具";
 /// 將小工具自桌面隱藏（不刪除套件）的動作名稱。

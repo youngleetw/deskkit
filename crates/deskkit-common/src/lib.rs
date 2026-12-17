@@ -61,6 +61,9 @@ pub mod category;
 /// 全程式共用的介面用詞常數與外觀主題顯示名稱。
 pub mod ui_copy;
 
+/// Windows 系統偏好（強調色、減少動態、文字大小）的快取與純邏輯（`FP-23`）。
+pub mod system_prefs;
+
 /// 小工具自訂字型與開源字型免安裝管理（`FP-29b`：魔數與 `name` 表驗證、去重匯入與官方導引；僅於原生宿主編譯）。
 #[cfg(not(target_arch = "wasm32"))]
 pub mod font;

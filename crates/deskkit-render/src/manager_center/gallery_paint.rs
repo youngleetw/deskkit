@@ -42,6 +42,8 @@ pub const SEARCH_OFFSET: f32 = 34.0;
 pub const SEARCH_H: f32 = 28.0;
 /// 搜尋欄圓角。
 pub const SEARCH_RADIUS: f32 = 7.0;
+/// 搜尋欄聚焦外框的線寬（DIP；`FP-23`，原本 3 DIP 比 macOS 重）。
+pub const SEARCH_RING_WIDTH: f32 = 2.0;
 /// 搜尋欄左側放大鏡圖示佔用的寬度（原生 `EDIT` 從這裡開始）。
 pub const SEARCH_TEXT_INSET_LEFT: f32 = 28.0;
 /// 搜尋欄右側留白。
@@ -431,12 +433,20 @@ unsafe fn draw_add_badge_at(
             if colors.high_contrast {
                 colors.accent
             } else {
-                colors.toggle_on
+                colors.status_on
             },
         )?;
         let inner = circle(center, 8.0 * scale);
         ctx.FillEllipse(&raw const inner, &fill);
-        let glyph = solid(ctx, colors.accent_text)?;
+        // 綠色狀態徽章上一律白勾（不跟隨強調色的文字色）
+        let glyph = solid(
+            ctx,
+            if colors.high_contrast {
+                colors.accent_text
+            } else {
+                ColorRgba::new(1.0, 1.0, 1.0, 1.0)
+            },
+        )?;
         ctx.DrawLine(
             Vector2 {
                 X: center.X - 4.0 * scale,
@@ -857,14 +867,27 @@ unsafe fn paint_search_field(
         };
         stroke_inset_rounded(ctx, rect(field), SEARCH_RADIUS, border, 1.0)?;
         if ui.search_focused {
-            // 文字欄位擁有焦點時一律顯示外框（macOS 慣例，滑鼠點進去也一樣）
-            let ring = field.inflate(3.0);
+            // 文字欄位擁有焦點時一律顯示外框（macOS 慣例，滑鼠點進去也一樣）；與焦點環同色同不透明度，
+            // 對卡片至少 3:1（原本 55% 的柔和外框只有約 2:1）。2 DIP 緊貼欄位外緣，比 3 DIP 輕，
+            // 對比度只取決於顏色與不透明度，不受線寬影響
+            let ring = field.inflate(SEARCH_RING_WIDTH);
             let ring_color = if colors.high_contrast {
                 colors.accent
             } else {
-                ColorRgba::new(colors.accent.r, colors.accent.g, colors.accent.b, 0.55)
+                ColorRgba::new(
+                    colors.accent_ui.r,
+                    colors.accent_ui.g,
+                    colors.accent_ui.b,
+                    super::focus_ring::RING_ALPHA,
+                )
             };
-            stroke_inset_rounded(ctx, rect(ring), SEARCH_RADIUS + 3.0, ring_color, 3.0)?;
+            stroke_inset_rounded(
+                ctx,
+                rect(ring),
+                SEARCH_RADIUS + SEARCH_RING_WIDTH,
+                ring_color,
+                SEARCH_RING_WIDTH,
+            )?;
         }
         // 放大鏡
         let glyph = solid(ctx, colors.text_secondary)?;

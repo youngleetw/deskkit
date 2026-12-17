@@ -117,6 +117,8 @@ pub struct DropPreviewWindow {
     peeking: bool,
     /// 目前位圖是否為「疊放」樣式
     stack_style: bool,
+    /// 目前位圖繪製時的系統偏好版本（強調色改變後重繪疊放樣式）
+    prefs_generation: u64,
     x: Spring,
     y: Spring,
     alpha: Spring,
@@ -168,6 +170,7 @@ impl DropPreviewWindow {
                 insert_after: None,
                 peeking: false,
                 stack_style: false,
+                prefs_generation: 0,
                 x: Spring::at(0.0),
                 y: Spring::at(0.0),
                 alpha: Spring::at(0.0),
@@ -296,9 +299,12 @@ impl DropPreviewWindow {
             .bitmap
             .as_ref()
             .is_none_or(|b| b.width != rect.width || b.height != rect.height);
-        if size_changed || self.stack_style != stack_style {
+        let generation = deskkit_common::system_prefs::generation();
+        let accent_stale = stack_style && self.prefs_generation != generation;
+        if size_changed || self.stack_style != stack_style || accent_stale {
             self.bitmap = render_preview_bitmap(rect.width, rect.height, dpi_scale, stack_style);
             self.stack_style = stack_style;
+            self.prefs_generation = generation;
         }
 
         let (tx, ty) = (rect.x as f32, rect.y as f32);
@@ -343,6 +349,11 @@ impl DropPreviewWindow {
             .clamp(0.001, 0.05);
         self.last_tick = now;
 
+        if deskkit_common::system_prefs::reduce_motion() {
+            // 系統關閉動畫效果：落點框直接跳到新格子，只保留淡入淡出
+            self.x = Spring::at(self.x.target);
+            self.y = Spring::at(self.y.target);
+        }
         let mut active = self.x.step(dt, MOVE_OMEGA, 0.3);
         active |= self.y.step(dt, MOVE_OMEGA, 0.3);
         active |= self.alpha.step(dt, FADE_OMEGA, 0.004);
@@ -468,10 +479,10 @@ const SQUIRCLE_REACH: f32 = 1.28;
 const SQUIRCLE_EXPONENT: f32 = 2.6;
 
 /// 像素到落點外形邊緣的有號距離（內部為負）。一般與疊放兩種樣式共用，每個像素只算一次。
-fn squircle_dist(px: f32, py: f32, width: f32, height: f32, radius: f32) -> f32 {
-    // 形狀向內縮 1px，讓外緣髮絲線與反鋸齒留在視窗範圍內
-    let half_w = width * 0.5 - 1.0;
-    let half_h = height * 0.5 - 1.0;
+fn squircle_dist(px: f32, py: f32, width: f32, height: f32, radius: f32, inset: f32) -> f32 {
+    // 形狀向內縮 `inset`（外緣髮絲線的寬度），讓外緣髮絲線與反鋸齒留在視窗範圍內
+    let half_w = width * 0.5 - inset;
+    let half_h = height * 0.5 - inset;
     // 連續曲率圓角（超橢圓近似）：轉角起點比正圓更早（1.28 倍半徑）、指數 2.6，
     // 對角線內縮量與半徑 `radius` 的正圓一致，外形與卡片本體的 squircle 吻合
     let r = (radius * SQUIRCLE_REACH).clamp(0.0, half_w.min(half_h).max(0.0));
@@ -495,7 +506,7 @@ pub(crate) fn preview_pixel(
     radius: f32,
     stroke: f32,
 ) -> [u8; 4] {
-    let dist = squircle_dist(px, py, width, height, radius);
+    let dist = squircle_dist(px, py, width, height, radius, 1.0);
     let (inside, outline, stroke_cov) = coverages(dist, stroke);
     let white = inside * FILL_ALPHA + stroke_cov * (STROKE_ALPHA - FILL_ALPHA);
     let black = outline * OUTLINE_ALPHA;
@@ -516,14 +527,27 @@ fn coverages(dist: f32, stroke: f32) -> (f32, f32, f32) {
     (coverage(dist), band(0.0, 1.0), band(-stroke, 0.0))
 }
 
-/// 疊放落點（Smart Stack，`FP-31`）的強調色：系統藍。
+/// 疊放落點（Smart Stack，`FP-31`）的 DeskKit 藍（`#0A84FF`）。
 const STACK_ACCENT: (f32, f32, f32) = (10.0 / 255.0, 132.0 / 255.0, 1.0);
+
+/// 疊放落點的強調色：使用者選「跟隨系統」且讀得到 Windows 強調色時原樣使用它（不變暗、不變淡，
+/// 黃色仍是黃色），否則維持 DeskKit 藍。對比度由描邊兩側的髮絲線保證，與桌布顏色無關。
+fn stack_accent() -> (f32, f32, f32) {
+    deskkit_common::system_prefs::system_accent_for(true).map_or(STACK_ACCENT, |c| (c.r, c.g, c.b))
+}
 /// 疊放落點的填色不透明度。
 const STACK_FILL_ALPHA: f32 = 0.14;
 /// 疊放落點的描邊不透明度。
 const STACK_STROKE_ALPHA: f32 = 0.95;
+/// 疊放描邊外側 1px 暗色髮絲線的不透明度（`FP-23`）：亮色與中間調桌布上靠它分出邊界。
+const STACK_OUTER_HAIRLINE_ALPHA: f32 = 0.65;
+/// 疊放描邊內側 1px 亮色髮絲線的不透明度（`FP-23`）：暗色與中間調桌布上靠它分出邊界。
+/// 兩條髮絲線讓強調色描邊在任何均勻桌布（亮度 0–1）上至少有一圈對桌布達 3:1。
+const STACK_INNER_HAIRLINE_ALPHA: f32 = 0.70;
 
-/// 疊放落點樣式的單一像素（強調色填色與 2 DIP 強調色描邊，與一般落點一眼可分）。
+/// 疊放落點樣式的單一像素：由下而上為 14% 強調色填色、2 DIP 強調色描邊、描邊內側亮色髮絲線、
+/// 描邊外側暗色髮絲線（預乘 BGRA）。`(stroke, hairline)` 為描邊與髮絲線的實體像素寬度；髮絲線
+/// 隨 DPI 放大（1 DIP），200–300% 時不會細到看不見。
 #[must_use]
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub(crate) fn stack_preview_pixel(
@@ -532,22 +556,78 @@ pub(crate) fn stack_preview_pixel(
     width: f32,
     height: f32,
     radius: f32,
-    stroke: f32,
+    (stroke, hairline): (f32, f32),
+    accent_rgb: (f32, f32, f32),
 ) -> [u8; 4] {
-    // 與一般落點共用外形（距離只算一次）；只換顏色
-    let dist = squircle_dist(px, py, width, height, radius);
-    let (inside, outline, stroke_cov) = coverages(dist, stroke);
-    let accent = (inside * STACK_FILL_ALPHA + stroke_cov * (STACK_STROKE_ALPHA - STACK_FILL_ALPHA))
-        .clamp(0.0, 1.0);
-    let black = outline * OUTLINE_ALPHA;
-    let alpha = (accent + black).clamp(0.0, 1.0);
-    let channel = |c: f32| (c * accent * 255.0).round() as u8;
-    [
-        channel(STACK_ACCENT.2),
-        channel(STACK_ACCENT.1),
-        channel(STACK_ACCENT.0),
-        (alpha * 255.0).round() as u8,
-    ]
+    // 與一般落點共用外形（距離只算一次）；只換顏色。外形內縮髮絲線寬，外緣髮絲線留在位圖內
+    let dist = squircle_dist(px, py, width, height, radius, hairline);
+    let coverage = |edge: f32| (0.5 - edge).clamp(0.0, 1.0);
+    let band = |from: f32, to: f32| (coverage(dist - to) - coverage(dist - from)).max(0.0);
+    let inside = coverage(dist);
+    let outer = band(0.0, hairline);
+    let ring = band(-stroke, 0.0);
+    let inner = band(-stroke - hairline, -stroke);
+    // 預乘色彩的「疊在上面」：結果 = 上層 + 下層 × (1 − 上層 alpha)
+    let over = |under: [f32; 4], rgb: (f32, f32, f32), a: f32| {
+        [
+            rgb.0 * a + under[0] * (1.0 - a),
+            rgb.1 * a + under[1] * (1.0 - a),
+            rgb.2 * a + under[2] * (1.0 - a),
+            a + under[3] * (1.0 - a),
+        ]
+    };
+    let fill_a = inside * STACK_FILL_ALPHA;
+    let mut c = [
+        accent_rgb.0 * fill_a,
+        accent_rgb.1 * fill_a,
+        accent_rgb.2 * fill_a,
+        fill_a,
+    ];
+    c = over(c, accent_rgb, ring * STACK_STROKE_ALPHA);
+    c = over(c, (1.0, 1.0, 1.0), inner * STACK_INNER_HAIRLINE_ALPHA);
+    c = over(c, (0.0, 0.0, 0.0), outer * STACK_OUTER_HAIRLINE_ALPHA);
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    [byte(c[2]), byte(c[1]), byte(c[0]), byte(c[3])]
+}
+
+/// 以落點框樣式填滿由上而下的預乘 BGRA 像素緩衝區（`pixels` 長度須為 `width * height * 4`）。
+#[allow(clippy::cast_precision_loss)]
+fn fill_preview_pixels(pixels: &mut [u8], width: i32, height: i32, dpi_scale: f32, stack: bool) {
+    let scale = dpi_scale.max(0.5);
+    let radius = CARD_CORNER_RADIUS_DIP * scale - 1.0;
+    let stroke = if stack {
+        (2.0 * scale).max(1.0)
+    } else {
+        (1.5 * scale).max(1.0)
+    };
+    let accent = stack.then(stack_accent);
+    // 疊放外框的髮絲線：1 DIP（至少 1 實體像素）
+    let hairline = scale.max(1.0);
+    let (w, h) = (width as f32, height as f32);
+    let row_len = usize::try_from(width).unwrap_or(0) * 4;
+    if row_len == 0 {
+        return;
+    }
+    for (row, line) in pixels.chunks_exact_mut(row_len).enumerate() {
+        for (col, px) in line.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (col as f32 + 0.5, row as f32 + 0.5);
+            px.copy_from_slice(&match accent {
+                Some(rgb) => stack_preview_pixel(x, y, w, h, radius, (stroke, hairline), rgb),
+                None => preview_pixel(x, y, w, h, radius, stroke),
+            });
+        }
+    }
+}
+
+/// 疊放落點框（使用目前強調色）的預乘 BGRA 像素，供 `--render-preview` 輸出驗證圖。
+#[must_use]
+pub fn stack_drop_preview_bgra(width: i32, height: i32, dpi_scale: f32) -> Vec<u8> {
+    let len = usize::try_from(width.max(0)).unwrap_or(0)
+        * usize::try_from(height.max(0)).unwrap_or(0)
+        * 4;
+    let mut pixels = vec![0u8; len];
+    fill_preview_pixels(&mut pixels, width, height, dpi_scale, true);
+    pixels
 }
 
 /// 建立並繪製落點框之預乘 32bpp DIB 位圖。
@@ -561,19 +641,6 @@ fn render_preview_bitmap(
     if width < 4 || height < 4 {
         return None;
     }
-    let scale = dpi_scale.max(0.5);
-    let radius = CARD_CORNER_RADIUS_DIP * scale - 1.0;
-    let stroke = if stack {
-        (2.0 * scale).max(1.0)
-    } else {
-        (1.5 * scale).max(1.0)
-    };
-    let pixel = if stack {
-        stack_preview_pixel
-    } else {
-        preview_pixel
-    };
-
     // SAFETY: 建立由上而下的 32bpp DIB Section；`bits` 指向 `width * height * 4` 位元組、
     // 與位圖同生命週期的像素緩衝區，僅於本函式內寫入一次。
     unsafe {
@@ -614,18 +681,7 @@ fn render_preview_bitmap(
         let w = usize::try_from(width).unwrap_or(0);
         let h = usize::try_from(height).unwrap_or(0);
         let pixels = std::slice::from_raw_parts_mut(bits.cast::<u8>(), w * h * 4);
-        for (row, line) in pixels.chunks_exact_mut(w * 4).enumerate() {
-            for (col, px) in line.chunks_exact_mut(4).enumerate() {
-                px.copy_from_slice(&pixel(
-                    col as f32 + 0.5,
-                    row as f32 + 0.5,
-                    width as f32,
-                    height as f32,
-                    radius,
-                    stroke,
-                ));
-            }
-        }
+        fill_preview_pixels(pixels, width, height, dpi_scale, stack);
 
         let previous = SelectObject(dc, bitmap.into());
         Some(PreviewBitmap {
@@ -669,6 +725,87 @@ mod tests {
         // 預乘色彩不得超過 Alpha
         for sample in [center, edge] {
             assert!(sample[0] <= sample[3]);
+        }
+    }
+
+    #[test]
+    fn stack_outline_reaches_three_to_one_on_any_uniform_wallpaper() {
+        use deskkit_common::ColorRgba;
+        use deskkit_common::system_prefs::color_from_argb_bytes as argb;
+        // Windows 預設藍（AccentLight1）、橘、黃、綠、深藍、紫紅、灰，以及 DeskKit 藍
+        let accents = [
+            argb(255, 0x00, 0x91, 0xF8),
+            argb(255, 0xFF, 0xA5, 0x3D),
+            argb(255, 0xFF, 0xCB, 0x3D),
+            argb(255, 0x3C, 0x9C, 0x3C),
+            argb(255, 0x00, 0x63, 0xB1),
+            argb(255, 0xE3, 0x00, 0x8C),
+            argb(255, 0x99, 0x99, 0x99),
+            ColorRgba::new(STACK_ACCENT.0, STACK_ACCENT.1, STACK_ACCENT.2, 1.0),
+        ];
+        let (w, h, radius) = (480.0, 228.0, 20.0);
+        // 100%、150%、300% DPI：描邊 2 DIP、髮絲線 1 DIP（至少 1 實體像素）
+        for scale in [1.0_f32, 1.5, 3.0] {
+            let widths = (2.0 * scale, scale.max(1.0));
+            for accent in accents {
+                assert_outline_contrast(accent, widths, (w, h, radius));
+            }
+        }
+        // 300% 時髮絲線跟著變粗：最外側 3 個實體像素都是暗色髮絲線
+        let blue = (STACK_ACCENT.0, STACK_ACCENT.1, STACK_ACCENT.2);
+        for x in 0..3_u8 {
+            let px =
+                stack_preview_pixel(f32::from(x) + 0.5, h * 0.5, w, h, radius, (6.0, 3.0), blue);
+            assert!(
+                px[3] > 150 && px[2] < 10,
+                "outer hairline pixel {x}: {px:?}"
+            );
+        }
+        // 強調色原樣使用：描邊中心像素就是強調色本身（不變暗、不變淡）
+        let yellow = (1.0, f32::from(0xCB_u8) / 255.0, f32::from(0x3D_u8) / 255.0);
+        let mid = stack_preview_pixel(3.0, h * 0.5, w, h, radius, (3.0, 1.5), yellow);
+        assert!(mid[2] > 230 && mid[1] > 180, "{mid:?}");
+    }
+
+    /// 左邊緣橫切面上實際畫出的每個像素（預乘色疊在亮度 0–1 共 21 階的桌布上），
+    /// 至少一圈對桌布達 3:1。
+    fn assert_outline_contrast(
+        accent: deskkit_common::ColorRgba,
+        widths: (f32, f32),
+        (w, h, radius): (f32, f32, f32),
+    ) {
+        use deskkit_common::ColorRgba;
+        use deskkit_common::system_prefs::{MIN_UI_CONTRAST, contrast_ratio};
+        let rgb = (accent.r, accent.g, accent.b);
+        {
+            // 深色、中間調（sRGB 0.5）、淺色，以及整個 0–1 範圍
+            for step in 0..=20_u8 {
+                let g = f32::from(step) / 20.0;
+                let backdrop = ColorRgba::new(g, g, g, 1.0);
+                let best = (0..20_u8)
+                    .map(|x| {
+                        let px = stack_preview_pixel(
+                            f32::from(x) + 0.5,
+                            h * 0.5,
+                            w,
+                            h,
+                            radius,
+                            widths,
+                            rgb,
+                        );
+                        let a = f32::from(px[3]) / 255.0;
+                        let ch = |v: u8| f32::from(v) / 255.0 + g * (1.0 - a);
+                        contrast_ratio(
+                            ColorRgba::new(ch(px[2]), ch(px[1]), ch(px[0]), 1.0),
+                            backdrop,
+                        )
+                    })
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    best >= MIN_UI_CONTRAST,
+                    "{accent:?} {widths:?} on grey {g}: best ring {best}"
+                );
+            }
         }
     }
 

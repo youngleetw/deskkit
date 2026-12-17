@@ -252,6 +252,12 @@ impl WindowRuntime<'_, '_> {
             }
             Region::Chrome | Region::Sidebar | Region::Dialog => return,
         }
+        // 減少動態：鍵盤移動焦點時直接捲到位（途中才關掉動畫時由 `step_animations` 收尾）
+        self.ui.keyboard_scrolling = true;
+        if deskkit_common::system_prefs::reduce_motion() {
+            self.ui.content_scroll.snap();
+            self.ui.sidebar_scroll.snap();
+        }
         self.ui.animating = true;
     }
 

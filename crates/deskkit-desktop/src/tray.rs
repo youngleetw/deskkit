@@ -34,8 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowThreadProcessId, HICON, ICONINFO, IDI_APPLICATION, IsIconic,
     LoadIconW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
     PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
-    RegisterClassExW, RegisterWindowMessageW, SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST,
-    SW_RESTORE, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    PostMessageW, RegisterClassExW, RegisterWindowMessageW, SPI_SETDESKWALLPAPER, SW_RESTORE,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_DEVICECHANGE, WM_DISPLAYCHANGE,
     WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
@@ -51,6 +51,20 @@ pub const TRAY_WINDOW_CLASS_NAME: &str = "DeskKitTrayControlWindowClass";
 /// 管理中心視窗的類別名稱（定義於 `deskkit-render` 的 `manager_center.rs`；兩者由 `deskkit-app` 的測試確認一致）。
 pub const MANAGER_WINDOW_CLASS_NAME: &str = "DeskKitMacOSManagerWindowClass";
 const WM_TRAY_ICON: u32 = WM_APP + 0x201;
+/// `UISettings` 的 `TextScaleFactorChanged`／`ColorValuesChanged`（執行緒集區回呼）轉投到
+/// 系統匣視窗的私有訊息（`FP-23`）。
+const WM_UISETTINGS_CHANGED: u32 = WM_APP + 0x202;
+use deskkit_common::system_prefs::{
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_SYSTEM_PREFS_CHANGED, setting_change_affects_appearance,
+};
+
+/// 把「系統設定改變」排進佇列；佇列裡已經有一個時不重複排入（連續廣播合併成一次重讀）。
+fn queue_settings_changed(queue: &RefCell<VecDeque<TrayCommand>>) {
+    let mut queue = queue.borrow_mut();
+    if !queue.contains(&TrayCommand::SystemSettingsChanged) {
+        queue.push_back(TrayCommand::SystemSettingsChanged);
+    }
+}
 const TRAY_UID: u32 = 1;
 const HOTKEY_TOGGLE_HIDE_ID: i32 = 0x444B; // "DK"
 const HOTKEY_TOGGLE_PEEK_ID: i32 = 0x4450; // "DP"
@@ -228,6 +242,92 @@ pub struct SystemTrayHost {
     last_icon_attempt: Option<Instant>,
     /// 圖示尚未註冊成功時暫存的通知（標題、內文、要求時間），圖示註冊後立即顯示（過時的捨棄）
     pending_notification: Option<(String, String, Instant)>,
+    /// 「文字大小」、系統色與「動畫效果」變更事件的訂閱（`FP-23`；這些設定不一定廣播
+    /// `WM_SETTINGCHANGE`）
+    ui_settings_watch: Option<UiSettingsWatch>,
+}
+
+/// `UISettings` 事件訂閱與取消用的 token（`FP-23`）。
+struct UiSettingsWatch {
+    settings: windows::UI::ViewManagement::UISettings,
+    text: i64,
+    colors: Option<i64>,
+    /// `AnimationsEnabledChanged`（`IUISettings6`）：「動畫效果」開關不一定以
+    /// `SPI_SETCLIENTAREAANIMATION` 廣播 `WM_SETTINGCHANGE`
+    animations: Option<i64>,
+}
+
+impl UiSettingsWatch {
+    /// 取消所有訂閱。
+    fn unsubscribe(self) {
+        let _ = self.settings.RemoveTextScaleFactorChanged(self.text);
+        if let Some(token) = self.colors {
+            let _ = self.settings.RemoveColorValuesChanged(token);
+        }
+        if let Some(token) = self.animations {
+            let _ = self.settings.RemoveAnimationsEnabledChanged(token);
+        }
+    }
+}
+
+/// 訂閱 `UISettings` 的 `TextScaleFactorChanged`、`ColorValuesChanged` 與 `AnimationsEnabledChanged`：
+/// 事件在執行緒集區觸發，這裡只把它轉投成系統匣視窗的 [`WM_UISETTINGS_CHANGED`]，實際讀值與套用都在
+/// UI 執行緒進行。
+fn watch_ui_settings(hwnd: HWND) -> Option<UiSettingsWatch> {
+    let settings = windows::UI::ViewManagement::UISettings::new().ok()?;
+    // HWND 不是 `Send`：以整數保存，回呼中再還原
+    let target = hwnd.0 as isize;
+    let post = move || {
+        // SAFETY: `PostMessageW` 可從任何執行緒呼叫；視窗已銷毀時只會回傳錯誤。
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(target as *mut c_void)),
+                WM_UISETTINGS_CHANGED,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    };
+    let on_text = windows::Foundation::TypedEventHandler::new(move |_, _| {
+        post();
+        Ok(())
+    });
+    let text_token = settings.TextScaleFactorChanged(&on_text).ok()?;
+    let on_colors = windows::Foundation::TypedEventHandler::new(move |_, _| {
+        post();
+        Ok(())
+    });
+    let color_token = settings.ColorValuesChanged(&on_colors).ok();
+    let on_animations = windows::Foundation::TypedEventHandler::new(move |_, _| {
+        post();
+        Ok(())
+    });
+    let animations_token = settings.AnimationsEnabledChanged(&on_animations).ok();
+    Some(UiSettingsWatch {
+        settings,
+        text: text_token,
+        colors: color_token,
+        animations: animations_token,
+    })
+}
+
+/// 把系統偏好變更轉告本行程的管理中心視窗（它開著時宿主主迴圈暫停，需自行重讀並重排版）。
+fn forward_settings_change_to_manager() {
+    let class = HSTRING::from(MANAGER_WINDOW_CLASS_NAME);
+    // SAFETY: `class` 存活至呼叫返回；只投遞訊息給屬於本行程的視窗。
+    unsafe {
+        let Ok(hwnd) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) else {
+            return;
+        };
+        if hwnd.0.is_null() {
+            return;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
+        if pid == GetCurrentProcessId() {
+            let _ = PostMessageW(Some(hwnd), WM_SYSTEM_PREFS_CHANGED, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// 暫存的通知最多保留多久：圖示很晚才註冊成功時，不再跳出已經過時的通知。
@@ -325,6 +425,7 @@ impl SystemTrayHost {
                 wts_registered,
                 last_icon_attempt: Some(Instant::now()),
                 pending_notification: None,
+                ui_settings_watch: watch_ui_settings(hwnd),
             })
         }
     }
@@ -525,6 +626,9 @@ impl Drop for SystemTrayHost {
     fn drop(&mut self) {
         // SAFETY: 依序註銷工作階段通知、快捷鍵、移除系統匣圖示、清除 `GWLP_USERDATA`、銷毀視窗並釋放 `TrayState`。
         unsafe {
+            if let Some(watch) = self.ui_settings_watch.take() {
+                watch.unsubscribe();
+            }
             if self.wts_registered && !self.hwnd.0.is_null() {
                 let _ = WTSUnRegisterSessionNotification(self.hwnd);
             }
@@ -979,12 +1083,25 @@ unsafe extern "system" fn tray_wnd_proc(
                         .queue
                         .borrow_mut()
                         .push_back(TrayCommand::WallpaperChanged);
-                } else if spi_action == SPI_SETHIGHCONTRAST.0 || lparam.0 != 0 {
-                    state
-                        .queue
-                        .borrow_mut()
-                        .push_back(TrayCommand::SystemSettingsChanged);
+                } else {
+                    // `lParam` 是以 NUL 結尾的區段名稱（可能為空指標）
+                    // SAFETY: `WM_SETTINGCHANGE` 的非零 `lParam` 指向系統提供、以 NUL 結尾的 UTF-16 字串。
+                    let area = (lparam.0 != 0)
+                        .then(|| PCWSTR(lparam.0 as *const u16).to_string().ok())
+                        .flatten();
+                    if setting_change_affects_appearance(spi_action, area.as_deref()) {
+                        queue_settings_changed(&state.queue);
+                    }
                 }
+                return LRESULT(0);
+            }
+            if msg == WM_DWMCOLORIZATIONCOLORCHANGED {
+                queue_settings_changed(&state.queue);
+                return LRESULT(0);
+            }
+            if msg == WM_UISETTINGS_CHANGED {
+                queue_settings_changed(&state.queue);
+                forward_settings_change_to_manager();
                 return LRESULT(0);
             }
             if msg == WM_WTSSESSION_CHANGE {
@@ -1085,6 +1202,18 @@ mod tests {
             None
         );
         assert_eq!(tray_undo_item(None, now, false), None);
+    }
+
+    #[test]
+    fn bursts_of_setting_changes_coalesce_into_one_refresh() {
+        let queue = RefCell::new(VecDeque::new());
+        for _ in 0..5 {
+            queue_settings_changed(&queue);
+        }
+        assert_eq!(queue.borrow().len(), 1);
+        queue.borrow_mut().push_back(TrayCommand::Quit);
+        queue_settings_changed(&queue);
+        assert_eq!(queue.borrow().len(), 2);
     }
 
     #[test]
