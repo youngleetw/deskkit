@@ -714,7 +714,13 @@ impl WasmComponentHost {
             )?
         };
         let storage_key = manifest.widget.id.clone();
-        self.instantiate_loaded_component(manifest, &component, cwasm_sha256, &storage_key)
+        self.instantiate_loaded_component(
+            manifest,
+            &component,
+            cwasm_sha256,
+            &storage_key,
+            InstanceMode::Resident,
+        )
     }
 
     /// 以多執行緒平行驗證並反序列化多個 AOT `.cwasm` 元件放入快取（冷啟動加速）。
@@ -812,6 +818,55 @@ impl WasmComponentHost {
     where
         F: FnOnce() -> Result<Vec<u8>, RuntimeError>,
     {
+        self.instantiate_precompiled_with(
+            manifest,
+            manifest_sha256,
+            storage_key,
+            load_cwasm,
+            InstanceMode::Resident,
+        )
+    }
+
+    /// 暫時性的實例（小工具庫縮圖等用完即丟的預覽，`FP-15`）：與桌面實例共用同一個引擎、Linker
+    /// 與元件快取（快取命中時不再反序列化），但
+    /// - KV 與隔離檔案**一律只在記憶體**，不讀寫小工具在磁碟上的資料；
+    /// - 快取未命中時反序列化的元件**不放進共用快取**：實例釋放後程式碼頁隨之歸還，
+    ///   不會因為開過一次小工具庫就讓常駐記憶體多出沒在桌面上的小工具。
+    ///
+    /// 信任驗證與 [`Self::instantiate_precompiled_cached`] 完全相同（每次都比對 `.cwasm` 與 Manifest 雜湊）。
+    ///
+    /// # Errors
+    /// 與 [`Self::instantiate_precompiled_cached`] 相同。
+    pub fn instantiate_precompiled_ephemeral<F>(
+        &self,
+        manifest: WidgetManifest,
+        manifest_sha256: &str,
+        load_cwasm: F,
+    ) -> Result<SandboxedComponentWidget, RuntimeError>
+    where
+        F: FnOnce() -> Result<Vec<u8>, RuntimeError>,
+    {
+        let storage_key = manifest.widget.id.clone();
+        self.instantiate_precompiled_with(
+            manifest,
+            manifest_sha256,
+            &storage_key,
+            load_cwasm,
+            InstanceMode::Ephemeral,
+        )
+    }
+
+    fn instantiate_precompiled_with<F>(
+        &self,
+        manifest: WidgetManifest,
+        manifest_sha256: &str,
+        storage_key: &str,
+        load_cwasm: F,
+        mode: InstanceMode,
+    ) -> Result<SandboxedComponentWidget, RuntimeError>
+    where
+        F: FnOnce() -> Result<Vec<u8>, RuntimeError>,
+    {
         // 實例鍵必須屬於這個套件：不可借用其他套件的資料夾
         if deskkit_common::package_of(storage_key) != manifest.widget.id
             || deskkit_common::InstanceKey::parse(storage_key).is_none()
@@ -847,6 +902,7 @@ impl WasmComponentHost {
                 &component,
                 cwasm_sha256,
                 storage_key,
+                mode,
             );
         }
 
@@ -865,10 +921,17 @@ impl WasmComponentHost {
         };
         drop(bytes);
 
-        let widget =
-            self.instantiate_loaded_component(manifest, &component, cwasm_sha256, storage_key)?;
-        if let Ok(mut guard) = self.component_cache.lock() {
-            guard.insert(key, component);
+        let widget = self.instantiate_loaded_component(
+            manifest,
+            &component,
+            cwasm_sha256,
+            storage_key,
+            mode,
+        )?;
+        if mode == InstanceMode::Resident {
+            if let Ok(mut guard) = self.component_cache.lock() {
+                guard.insert(key, component);
+            }
         }
         Ok(widget)
     }
@@ -891,6 +954,7 @@ impl WasmComponentHost {
             &component,
             sha256_hex(wasm_bytes),
             &storage_key,
+            InstanceMode::Resident,
         )
     }
 
@@ -900,6 +964,7 @@ impl WasmComponentHost {
         component: &Component,
         code_sha256: String,
         storage_key: &str,
+        mode: InstanceMode,
     ) -> Result<SandboxedComponentWidget, RuntimeError> {
         let pre = self
             .linker
@@ -909,7 +974,11 @@ impl WasmComponentHost {
         let factory = StoreFactory {
             engine: self.engine.clone(),
             limits: self.limits,
-            data_root: self.data_root.clone(),
+            // 暫時性實例的 KV 只在記憶體：不讀寫桌面實例的資料檔
+            data_root: match mode {
+                InstanceMode::Resident => self.data_root.clone(),
+                InstanceMode::Ephemeral => None,
+            },
             manifest: manifest.clone(),
             storage_key: storage_key.to_string(),
         };
@@ -943,6 +1012,15 @@ impl WasmComponentHost {
             clock_skew: Duration::ZERO,
         })
     }
+}
+
+/// 實例的生命週期：常駐（桌面小工具）或暫時（預覽，見 [`WasmComponentHost::instantiate_precompiled_ephemeral`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstanceMode {
+    /// 依宿主的資料根目錄存放 KV；反序列化的元件放進共用快取
+    Resident,
+    /// KV 只在記憶體；快取未命中時元件不放進共用快取
+    Ephemeral,
 }
 
 /// 建立單一小工具 `Store` 所需的一切（首次實例化與陷阱後重建共用）。

@@ -7,6 +7,8 @@
 
 #![allow(unsafe_code)]
 
+use std::time::Instant;
+
 use deskkit_common::{
     CARD_CORNER_RADIUS_DIP, ColorRgba, ThemeMode, WidgetSize, all_category_descriptors,
     hsl_to_rgba, resolve_category_descriptor,
@@ -76,8 +78,8 @@ pub struct ThumbWant {
     pub widget: usize,
     /// 尺寸
     pub size: WidgetSize,
-    /// 是否在可見範圍內（優先產生）
-    pub visible: bool,
+    /// 相對於捲動視窗的位置（看得見的先做、較遠的不做）
+    pub priority: gallery::ThumbPriority,
 }
 
 /// 高對比系統色攤平成數列（外觀摘要用）。
@@ -194,7 +196,7 @@ fn bitmap_for(
         ThumbLookup::Exact(ThumbState::Ready(img)) => (img.width_px, img.height_px),
         _ => return None,
     };
-    let pixels = ui.thumbs.take_pixels(key)?;
+    let pixels = ui.thumbs.pixels(key)?;
     let expected = usize::try_from(u64::from(width) * u64::from(height) * 4).ok()?;
     if width == 0 || height == 0 || pixels.len() < expected {
         return None;
@@ -219,20 +221,22 @@ fn bitmap_for(
         )
     }
     .ok()?;
+    // 上傳成功才釋放 CPU 端像素（失敗時留著，下一個畫格再試）
+    let _ = ui.thumbs.take_pixels(key);
     ui.thumb_bitmaps.insert(key.clone(), bmp.clone());
     Some(bmp)
 }
 
 /// 畫一張縮圖（含佔位、失敗與舊縮圖暫代）；`card` 為縮圖卡片（不含陰影）。
+///
+/// 剛產生的縮圖在骨架佔位框上以約 150 ms 淡入（`FP-15`）；骨架的示意條同時以 `1 - 不透明度` 淡出，
+/// 不會從半透明的縮圖底下透出來。舊縮圖暫代時直接換上，不閃爍。
 unsafe fn draw_thumbnail(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
     key: &ThumbKey,
     card: FocusRect,
 ) -> Result<(), RenderError> {
-    let ctx = page.ctx;
-    let colors = page.colors;
-    let radius = thumb_radius();
     let (image_key, outset, failed) = match ui.thumbs.lookup(key) {
         ThumbLookup::Exact(ThumbState::Ready(img)) => (Some(key.clone()), img.outset_dip, None),
         ThumbLookup::Stale(old, ThumbState::Ready(img)) => {
@@ -241,29 +245,62 @@ unsafe fn draw_thumbnail(
         ThumbLookup::Exact(ThumbState::Failed(reason)) => (None, 0.0, Some(reason.clone())),
         _ => (None, 0.0, None),
     };
+    let bitmap = image_key.and_then(|k| bitmap_for(page.ctx, ui, &k));
+    let opacity = if bitmap.is_some() {
+        ui.thumb_progress.fade_alpha(key, Instant::now())
+    } else {
+        0.0
+    };
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
-        if let Some(image_key) = image_key {
-            if let Some(bmp) = bitmap_for(ctx, ui, &image_key) {
-                let dest = rect(card.inflate(outset));
-                ctx.DrawBitmap(
-                    &bmp,
-                    Some(&raw const dest),
-                    1.0,
-                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                    None,
-                    None,
-                );
-                return Ok(());
-            }
+        if opacity < 1.0 {
+            draw_thumb_skeleton(page, card, failed.is_some(), 1.0 - opacity)?;
         }
-        // 骨架佔位框（產生中）或無法預覽的說明
-        let rr = D2D1_ROUNDED_RECT {
-            rect: rect(card),
-            radiusX: radius,
-            radiusY: radius,
-        };
-        let fill = solid(ctx, colors.control_bg)?;
+        if let Some(bmp) = bitmap {
+            let dest = rect(card.inflate(outset));
+            page.ctx.DrawBitmap(
+                &bmp,
+                Some(&raw const dest),
+                opacity,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                None,
+                None,
+            );
+        } else if failed.is_some() {
+            draw_ui_text(
+                page.ctx,
+                page.dwrite(),
+                "無法預覽",
+                11.5,
+                400,
+                rect(card.inflate(-6.0)),
+                page.colors.text_secondary,
+                1,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// 骨架佔位框：與卡片同形、以小工具卡片表面色填滿的圓角底，加兩條低對比的「標題」與「數值」示意條
+/// （高對比與失敗時只畫外框）。`bars_alpha` 為示意條的不透明度倍率（縮圖淡入時跟著淡出）。
+unsafe fn draw_thumb_skeleton(
+    page: &PageCtx<'_>,
+    card: FocusRect,
+    failed: bool,
+    bars_alpha: f32,
+) -> Result<(), RenderError> {
+    let ctx = page.ctx;
+    let colors = page.colors;
+    let radius = thumb_radius();
+    let rr = D2D1_ROUNDED_RECT {
+        rect: rect(card),
+        radiusX: radius,
+        radiusY: radius,
+    };
+    // SAFETY: 呼叫端保證位於有效繪製階段。
+    unsafe {
+        let fill = solid(ctx, colors.thumb_surface)?;
         ctx.FillRoundedRectangle(&raw const rr, &fill);
         let border = if colors.high_contrast {
             colors.text_muted
@@ -271,20 +308,41 @@ unsafe fn draw_thumbnail(
             colors.hairline
         };
         stroke_inset_rounded(ctx, rect(card), radius, border, 1.0)?;
-        if failed.is_some() {
-            draw_ui_text(
-                ctx,
-                page.dwrite(),
-                "無法預覽",
-                11.5,
-                400,
-                rect(card.inflate(-6.0)),
-                colors.text_secondary,
-                1,
-            )?;
+        if failed || colors.high_contrast || bars_alpha <= 0.0 {
+            return Ok(());
+        }
+        let mut bar_color = colors.hairline;
+        bar_color.a *= bars_alpha.clamp(0.0, 1.0);
+        let bar = solid(ctx, bar_color)?;
+        for (left, top, width, height) in skeleton_bars(card) {
+            let r = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left,
+                    top,
+                    right: left + width,
+                    bottom: top + height,
+                },
+                radiusX: height * 0.5,
+                radiusY: height * 0.5,
+            };
+            ctx.FillRoundedRectangle(&raw const r, &bar);
         }
     }
     Ok(())
+}
+
+/// 骨架上的示意條（左上的標題列與其下較粗的數值列），位置隨卡片大小等比縮放。
+fn skeleton_bars(card: FocusRect) -> [(f32, f32, f32, f32); 2] {
+    let w = card.right - card.left;
+    let h = card.bottom - card.top;
+    let inset = (w.min(h) * 0.13).clamp(8.0, 18.0);
+    let line = (h * 0.065).clamp(5.0, 8.0);
+    let left = card.left + inset;
+    let top = card.top + inset;
+    [
+        (left, top, (w * 0.42).min(96.0), line),
+        (left, top + line * 2.2, (w * 0.28).min(72.0), line * 1.6),
+    ]
 }
 
 /// 縮圖上的徽章：已在桌面的勾選（只有其他實例用這個尺寸時淡化）、尚未加入時滑過的「加入」、
@@ -1410,12 +1468,14 @@ unsafe fn paint_block_cells(
             let Some(key) = thumb_key(ui, w, cell.size) else {
                 continue;
             };
-            let visible = card.bottom >= list_clip && card.top <= ui.window_height_dip;
+            let priority =
+                gallery::thumb_priority(card.top, card.bottom, list_clip, ui.window_height_dip);
+            let visible = priority == gallery::ThumbPriority::Visible;
             ui.thumb_wants.push(ThumbWant {
                 key: key.clone(),
                 widget: w,
                 size: cell.size,
-                visible,
+                priority,
             });
             let hit = HitId::GalleryAdd(w, cell.size_idx);
             let another = HitId::GalleryAddAnother(w, cell.size_idx);
@@ -1544,7 +1604,7 @@ pub unsafe fn paint_detail_preview(
                 key: key.clone(),
                 widget: w_idx,
                 size: entry.selected_size,
-                visible: true,
+                priority: gallery::ThumbPriority::Visible,
             });
             draw_thumbnail(page, ui, &key, card)?;
         }

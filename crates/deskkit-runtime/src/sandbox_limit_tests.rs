@@ -453,3 +453,49 @@ fn same_id_and_version_with_new_code_gets_a_fresh_component() {
         Err(RuntimeError::UntrustedArtifact(_))
     ));
 }
+
+#[test]
+fn ephemeral_instances_share_the_cache_but_never_add_to_it_or_touch_disk() {
+    let root = temp_data_root("ephemeral");
+    let host =
+        WasmComponentHost::with_data_root(SandboxLimits::default(), root.clone()).expect("host");
+    let msha = sha256_hex(b"manifest");
+    let wat = host_api_wat();
+    let cwasm = host
+        .precompile_component(wat.as_bytes())
+        .expect("precompile");
+    host.trust_artifact("com.example.hostapi", &sha256_hex(&cwasm), &msha);
+
+    // 快取未命中：可以用，但不放進共用快取（關閉小工具庫後程式碼頁隨實例歸還）
+    let mut preview = host
+        .instantiate_precompiled_ephemeral(host_api_manifest(), &msha, || Ok(cwasm.clone()))
+        .expect("ephemeral");
+    preview.on_init("").expect("init");
+    assert!(preview.on_wakeup(1000).expect("kv-set").0);
+    preview.on_suspend();
+    assert_eq!(preview.kv_disk_writes(), 0, "預覽的 KV 只在記憶體");
+    assert!(!root.join("com.example.hostapi").exists());
+    assert_eq!(host.cached_component_count("com.example.hostapi"), 0);
+    drop(preview);
+
+    // 桌面實例載入後放進快取；之後的預覽直接命中，不會多一份
+    let resident = host
+        .instantiate_precompiled_cached(host_api_manifest(), &msha, || Ok(cwasm.clone()))
+        .expect("resident");
+    assert_eq!(host.cached_component_count("com.example.hostapi"), 1);
+    let hit = host
+        .instantiate_precompiled_ephemeral(host_api_manifest(), &msha, || Ok(cwasm.clone()))
+        .expect("ephemeral hit");
+    assert_eq!(hit.code_sha256(), resident.code_sha256());
+    assert_eq!(host.cached_component_count("com.example.hostapi"), 1);
+
+    // 信任檢查一樣嚴格
+    assert!(matches!(
+        host.instantiate_precompiled_ephemeral(host_api_manifest(), &sha256_hex(b"x"), || Ok(
+            cwasm.clone()
+        )),
+        Err(RuntimeError::UntrustedArtifact(_))
+    ));
+    drop((hit, resident));
+    let _ = std::fs::remove_dir_all(&root);
+}

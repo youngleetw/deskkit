@@ -27,6 +27,8 @@ mod save_status;
 mod smart_stack;
 mod stack_desktop;
 mod stack_ops;
+mod thumb_bench;
+mod thumb_disk_cache;
 mod thumbnails;
 mod updater;
 mod virtual_desktops;
@@ -457,6 +459,10 @@ impl ActiveWidget {
 struct CliOptions {
     dry_run: bool,
     benchmark: bool,
+    /// `--bench-thumbnails`：量測小工具庫縮圖的記憶體與時間（`FP-15`）
+    bench_thumbnails: bool,
+    /// `--bench-scenario <cold|warm|legacy>`：只跑一個情境（每個情境各用一個程序量記憶體最準）
+    bench_scenario: Option<String>,
     debug: bool,
     pause_on_exit: bool,
     show_help: bool,
@@ -532,6 +538,8 @@ impl CliOptions {
         let mut opts = Self {
             dry_run: false,
             benchmark: false,
+            bench_thumbnails: false,
+            bench_scenario: None,
             debug: env_debug,
             pause_on_exit: false,
             show_help: false,
@@ -562,6 +570,14 @@ impl CliOptions {
                 "-h" | "--help" => opts.show_help = true,
                 "--dry-run" => opts.dry_run = true,
                 "--benchmark" => opts.benchmark = true,
+                "--bench-thumbnails" => opts.bench_thumbnails = true,
+                "--bench-scenario" => {
+                    if let Some(name) = args.get(i + 1) {
+                        opts.bench_thumbnails = true;
+                        opts.bench_scenario = Some(name.clone());
+                        i += 1;
+                    }
+                }
                 "-d" | "--debug" => opts.debug = true,
                 "--pause-on-exit" => opts.pause_on_exit = true,
                 flag @ ("--log-file"
@@ -1671,6 +1687,9 @@ fn print_usage() {
     println!("      --seconds <秒數>        執行指定秒數後自動退出");
     println!("      --dry-run               無頭端對端套件與沙盒管線自檢");
     println!("      --benchmark             執行 P0-06 實機效能基準壓測（--widgets <1-20>）");
+    println!(
+        "      --bench-thumbnails      量測小工具庫縮圖的記憶體與產生時間（舊做法／冷快取／熱快取）"
+    );
     println!("      --render-preview <目錄> 輸出所有已安裝套件與管理中心之離屏 PNG 預覽");
     println!(
         "      --audit-layout [目錄]   稽核顯示器適配與所有小工具版面（給目錄時另輸出各縮放比 PNG）"
@@ -1821,6 +1840,7 @@ const fn is_resident_mode(opts: &CliOptions) -> bool {
         && opts.render_preview_dir.is_none()
         && !opts.audit_layout
         && !opts.benchmark
+        && !opts.bench_thumbnails
         && !opts.quit
         && opts.apply.staged.is_none()
         && !opts.recover_update
@@ -2075,6 +2095,10 @@ fn dispatch(opts: &CliOptions, process_started: Instant) -> Result<()> {
         return Ok(());
     }
 
+    if opts.bench_thumbnails {
+        return thumb_bench::run(opts, &registry);
+    }
+
     run_live_desktop_host(opts, process_started)
 }
 
@@ -2087,6 +2111,26 @@ fn load_package_sandbox(
     pkg: &InstalledWidgetPackage,
     instance_key: &str,
     configs_dir: &Path,
+) -> Result<(SandboxedComponentWidget, BTreeMap<String, String>)> {
+    load_package_sandbox_as(wasm_host, pkg, instance_key, configs_dir, false)
+}
+
+/// 載入預覽用（小工具庫縮圖）的暫時性沙盒：與桌面共用引擎與元件快取，但 KV 只在記憶體、
+/// 未命中的元件不放進共用快取（`FP-15`，見 [`WasmComponentHost::instantiate_precompiled_ephemeral`]）。
+fn load_preview_sandbox(
+    wasm_host: &WasmComponentHost,
+    pkg: &InstalledWidgetPackage,
+    configs_dir: &Path,
+) -> Result<(SandboxedComponentWidget, BTreeMap<String, String>)> {
+    load_package_sandbox_as(wasm_host, pkg, pkg.id(), configs_dir, true)
+}
+
+fn load_package_sandbox_as(
+    wasm_host: &WasmComponentHost,
+    pkg: &InstalledWidgetPackage,
+    instance_key: &str,
+    configs_dir: &Path,
+    preview: bool,
 ) -> Result<(SandboxedComponentWidget, BTreeMap<String, String>)> {
     // 探索時已略過不相容套件；這裡再檢查一次，避免任何其他路徑載入不相容的套件
     pkg.manifest
@@ -2110,25 +2154,32 @@ fn load_package_sandbox(
     let config_values = loaded.values;
     let init_kv = serialize_config_kv(&config_values);
     let cwasm_path = pkg.cwasm_path.clone();
-    let mut sandbox = wasm_host
-        .instantiate_precompiled_instance(
+    let read_cwasm = move || {
+        fs::read(&cwasm_path)
+            .map_err(|e| RuntimeError::WasmEngine(format!("read {}: {e}", cwasm_path.display())))
+    };
+    let instantiated = if preview {
+        wasm_host.instantiate_precompiled_ephemeral(
+            pkg.manifest.clone(),
+            &pkg.manifest_sha256,
+            read_cwasm,
+        )
+    } else {
+        wasm_host.instantiate_precompiled_instance(
             pkg.manifest.clone(),
             &pkg.manifest_sha256,
             instance_key,
-            move || {
-                fs::read(&cwasm_path).map_err(|e| {
-                    RuntimeError::WasmEngine(format!("read {}: {e}", cwasm_path.display()))
-                })
-            },
+            read_cwasm,
         )
-        .with_context(|| {
-            format!(
-                "無法載入獨立小工具套件 {} v{} ({})",
-                pkg.id(),
-                pkg.version(),
-                pkg.cwasm_path.display()
-            )
-        })?;
+    };
+    let mut sandbox = instantiated.with_context(|| {
+        format!(
+            "無法載入獨立小工具套件 {} v{} ({})",
+            pkg.id(),
+            pkg.version(),
+            pkg.cwasm_path.display()
+        )
+    })?;
     sandbox
         .on_init(&init_kv)
         .with_context(|| format!("小工具 {} on_init 失敗", pkg.id()))?;
@@ -3127,7 +3178,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         );
                         center_input.initial_widget_id = manager_focus.take();
                         center_input.update = updates.view();
-                        // 小工具庫縮圖：管理中心開啟期間的獨立沙盒實例（關閉時整組釋放）
+                        // 小工具庫縮圖：管理中心開啟期間與桌面共用引擎的暫時性沙盒與磁碟快取（關閉時整組釋放）
                         let mut thumb_host: Option<thumbnails::ThumbnailHost> = None;
                         let private_at_open = sample_process_health().private_bytes;
                         let mut prompt_cb = |req: &deskkit_render::TextPromptRequest<'_>| {
@@ -3697,36 +3748,25 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     false
                                 }
                                 ManagerHostEvent::RenderThumbnail(request) => {
-                                    if thumb_host.is_none() {
-                                        match new_wasm_host(opts, None) {
-                                            Ok(host) => {
-                                                let mut th =
-                                                    thumbnails::ThumbnailHost::new(&gpu, host);
-                                                th.reload_custom_fonts(&imported_font_paths(
-                                                    &fonts_root,
-                                                ));
-                                                thumb_host = Some(th);
-                                            }
-                                            Err(err) => {
-                                                tracing::warn!(error = %err, "無法建立縮圖用的沙盒");
-                                                request.result =
-                                                    Some(Err("目前無法產生預覽".to_string()));
-                                                return false;
-                                            }
-                                        }
-                                    }
-                                    if let Some(host) = thumb_host.as_mut() {
-                                        host.render(&gpu, &registry, request);
-                                    }
+                                    let host = thumb_host.get_or_insert_with(|| {
+                                        let mut th = thumbnails::ThumbnailHost::new(
+                                            &gpu,
+                                            thumbnails::ThumbnailHostOptions::live(Some(
+                                                thumbnail_cache_dir(&configs_dir),
+                                            )),
+                                        );
+                                        th.reload_custom_fonts(&imported_font_paths(&fonts_root));
+                                        th.sweep_disk_cache(&registry);
+                                        th
+                                    });
+                                    host.render(&gpu, &wasm_host, &registry, request);
                                     false
                                 }
                                 ManagerHostEvent::ThumbnailsSettled(stats) => {
                                     let private_now = sample_process_health().private_bytes;
                                     log_thumbnail_stats(
                                         &stats,
-                                        thumb_host
-                                            .as_ref()
-                                            .map_or(0, thumbnails::ThumbnailHost::instance_count),
+                                        thumb_host.as_ref(),
                                         private_at_open,
                                         private_now,
                                     );
@@ -4288,6 +4328,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         }
                         // 管理中心關閉後清理所有已放棄復原的暫存移除字型檔（B5）
                         deskkit_common::purge_staged_removed_fonts(&fonts_root);
+                        // 小工具庫的縮圖沙盒、離屏資源與磁碟快取工作者在這裡釋放，
+                        // 再整理堆積，讓 Private Bytes 回到開啟前的水準（`FP-15`）
+                        drop(thumb_host);
+                        let _ = deskkit_desktop::health_monitor::compact_process_heap();
                         // 使用者已看過歡迎說明（關閉管理中心）：保留的連網同步照常送出
                         release_first_run_network(&mut widgets, &configs_dir, &weather_tx);
                         if let Some(ref mut preview) = drop_preview {
@@ -5658,10 +5702,14 @@ fn build_manager_input(
 /// 記錄一輪縮圖產生的量測結果（開啟到第一個畫格、到全部完成、記憶體增加量）。
 fn log_thumbnail_stats(
     stats: &deskkit_render::ManagerThumbnailStats,
-    instances: usize,
+    host: Option<&thumbnails::ThumbnailHost>,
     private_at_open: u64,
     private_now: u64,
 ) {
+    let instances = host.map_or(0, thumbnails::ThumbnailHost::instance_count);
+    let counts = host
+        .map(thumbnails::ThumbnailHost::stats)
+        .unwrap_or_default();
     #[allow(clippy::cast_precision_loss)]
     let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
     let delta = i128::from(private_now) - i128::from(private_at_open);
@@ -5670,9 +5718,14 @@ fn log_thumbnail_stats(
     tracing::info!(
         initial = stats.initial,
         open_to_first_frame_ms = stats.open_to_first_frame.as_millis(),
+        open_to_first_thumbnail_ms = ?stats.open_to_first_thumbnail.map(|d| d.as_millis()),
         pending_to_settled_ms = stats.pending_to_settled.as_millis(),
         rendered = stats.rendered,
         render_ms = stats.render_time.as_millis(),
+        longest_batch_ms = stats.longest_batch.as_millis(),
+        disk_hits = counts.disk_hits,
+        sandbox_renders = counts.sandbox_renders,
+        sandbox_loads = counts.sandbox_loads,
         gpu_bitmaps = stats.gpu_bitmaps,
         gpu_kib = stats.gpu_bytes / 1024,
         cached = stats.cached,
@@ -5682,6 +5735,15 @@ fn log_thumbnail_stats(
         private_delta_mib = format!("{delta_mib:+.1}"),
         "小工具庫縮圖已全部產生"
     );
+}
+
+/// 小工具庫縮圖的磁碟快取資料夾（`%LOCALAPPDATA%\DeskKit\cache\thumbnails`，與設定資料夾同層）。
+fn thumbnail_cache_dir(configs_dir: &Path) -> PathBuf {
+    configs_dir
+        .parent()
+        .unwrap_or(configs_dir)
+        .join("cache")
+        .join("thumbnails")
 }
 
 /// 套件內容標記（版本、`manifest.toml` 雜湊、`.cwasm` 大小與修改時間）：重新安裝或升級時改變，
@@ -6803,6 +6865,10 @@ fn render_manager_previews(
             && !name.contains("loading");
         if wants_thumbnails && overlay.thumbnails.is_empty() {
             overlay.thumbnails = thumbs.for_input(gpu, registry, &input);
+            // 「部分完成」：看得見的前幾張已經好了，其餘仍是骨架佔位框（`FP-15`）
+            if name.contains("partial") {
+                overlay.thumbnails.truncate(PREVIEW_PARTIAL_THUMBNAILS);
+            }
         }
         let path = out_dir.join(format!("{name}.png"));
         render_manager_preview_png_with(gpu, &input, &overlay, tab_idx, 1.5, &path)?;
@@ -6952,6 +7018,9 @@ fn render_system_prefs_previews(
     deskkit_common::system_prefs::set_accent_follows_system(saved_follow);
     Ok(())
 }
+
+/// 「部分完成」預覽圖中已產生的縮圖數（第一張卡片的小、中型已好，同一張卡片的大型仍是骨架，一眼看得到兩種狀態）。
+const PREVIEW_PARTIAL_THUMBNAILS: usize = 2;
 
 /// 一張管理中心預覽圖：輸入、執行期狀態、分頁與檔名（不含副檔名）。
 type PreviewShot = (ManagerCenterInput, ManagerPreviewOverlay, usize, String);
@@ -7557,6 +7626,17 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
             "manager_gallery_no_results",
         );
         push(base, &none, MANAGER_TAB_GALLERY, "manager_gallery_loading");
+        push(base, &none, MANAGER_TAB_GALLERY, "manager_gallery_partial");
+        let fading = ManagerPreviewOverlay {
+            thumb_fade: Some(0.45),
+            ..ManagerPreviewOverlay::default()
+        };
+        push(
+            base,
+            &fading,
+            MANAGER_TAB_GALLERY,
+            "manager_gallery_crossfade",
+        );
         push(
             base,
             &scrolled,
@@ -10443,6 +10523,7 @@ label = "開始／暫停"
         assert!(!is_resident_mode(&parse(&["--audit-layout"])));
         assert!(!is_resident_mode(&parse(&["--render-preview", "C:\\out"])));
         assert!(!is_resident_mode(&parse(&["--benchmark"])));
+        assert!(!is_resident_mode(&parse(&["--bench-thumbnails"])));
     }
 
     #[test]

@@ -162,6 +162,10 @@ deskkit-connect = { path = "crates/deskkit-connect" }
 deskkit-runtime = { path = "crates/deskkit-runtime" }
 deskkit-sdk = { path = "crates/deskkit-sdk" }
 
+# 除錯版也最佳化縮圖磁碟快取的 Deflate（未最佳化時解壓一張縮圖要數毫秒，量測失真）
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = "thin"

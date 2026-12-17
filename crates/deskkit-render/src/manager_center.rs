@@ -322,8 +322,10 @@ pub struct ManagerThumbnailRequest {
     pub outset_dip: f32,
     /// 以這組設定渲染（管理中心目前的設定值）
     pub config_values: BTreeMap<String, String>,
-    /// 宿主填入的結果；失敗時為顯示給使用者的原因（不填表示宿主不支援縮圖）
+    /// 宿主填入的結果；失敗時為顯示給使用者的原因（不填且 `pending` 為 `false` 表示宿主不支援縮圖）
     pub result: Option<Result<ManagerThumbnail, String>>,
+    /// 宿主正在背景準備（讀取磁碟快取）：`result` 留空，管理中心稍後再問（`FP-15`）
+    pub pending: bool,
 }
 
 /// 縮圖產生的量測結果（[`ManagerHostEvent::ThumbnailsSettled`]）。
@@ -333,10 +335,14 @@ pub struct ManagerThumbnailStats {
     pub open_to_first_frame: Duration,
     /// 這一輪縮圖從開始等待到全部完成（開啟時為開啟到全部完成）
     pub pending_to_settled: Duration,
+    /// 管理中心開啟到第一張縮圖完成（這次開啟還沒有任何縮圖時為 `None`）
+    pub open_to_first_thumbnail: Option<Duration>,
     /// 這一輪產生的縮圖數
     pub rendered: usize,
     /// 這一輪花在宿主渲染上的時間（不含期間處理的訊息）
     pub render_time: Duration,
+    /// 這一輪單一畫格中花在縮圖上的最長時間
+    pub longest_batch: Duration,
     /// 目前保存在 GPU 的縮圖位圖數
     pub gpu_bitmaps: usize,
     /// GPU 縮圖位圖的位元組數
@@ -1351,6 +1357,8 @@ struct ManagerUiState {
     thumb_bitmaps: HashMap<ThumbKey, windows::Win32::Graphics::Direct2D::ID2D1Bitmap1>,
     /// 這一幀需要的縮圖（繪製時回填；可見的優先產生）
     thumb_wants: Vec<ThumbWant>,
+    /// 縮圖的執行期進度：宿主背景讀取中的、淡入中的與每格時間預算（`FP-15`）
+    thumb_progress: gallery_runtime::ThumbProgress,
     /// 搜尋欄文字區在視窗中的範圍（DIP；小工具庫分頁以外為 `None`，原生 `EDIT` 子視窗據此定位）
     search_rect: Option<crate::focus::FocusRect>,
     /// 原生搜尋欄目前是否擁有鍵盤焦點
@@ -1650,6 +1658,7 @@ impl ManagerUiState {
             thumbs: ThumbCache::default(),
             thumb_bitmaps: HashMap::new(),
             thumb_wants: Vec::new(),
+            thumb_progress: gallery_runtime::ThumbProgress::default(),
             search_rect: None,
             search_focused: false,
             search_hwnd: 0,
@@ -1718,6 +1727,13 @@ impl ManagerUiState {
         self.thumbs.clear();
         self.thumb_bitmaps.clear();
         self.thumb_wants.clear();
+        self.thumb_progress.clear();
+    }
+
+    /// GPU 裝置遺失：舊裝置上的位圖全部作廢，已上傳的縮圖重新向宿主要（宿主從磁碟快取讀回）。
+    fn drop_gpu_thumbnails(&mut self) {
+        self.thumb_bitmaps.clear();
+        let _ = self.thumbs.forget_uploaded();
     }
 
     /// 點 `(x, y)`（DIP）上的控制項：
@@ -1782,11 +1798,11 @@ impl ManagerUiState {
             )
     }
 
-    /// 是否還有需要產生的縮圖。
+    /// 是否還有需要產生的縮圖（只算看得見的與預先產生範圍內的）。
     fn thumbnails_outstanding(&self) -> bool {
-        self.thumb_wants
-            .iter()
-            .any(|want| !self.thumbs.contains(&want.key))
+        self.thumb_wants.iter().any(|want| {
+            want.priority != gallery::ThumbPriority::Deferred && !self.thumbs.contains(&want.key)
+        })
     }
 
     fn spring_value(&self, key: &str, fallback: f32) -> f32 {
@@ -2003,6 +2019,7 @@ impl ManagerUiState {
             };
             active |= sp.step(dt, omega);
         }
+        active |= self.thumb_progress.step_fades(now);
         self.animating = active;
         active
     }
@@ -3267,11 +3284,13 @@ impl WindowRuntime<'_, '_> {
                 self.ui.dpi_scale = self.dpi_scale;
                 if let Ok(ctx) = host.begin_draw(self.metrics) {
                     // SAFETY: 位於承載層 `begin_draw` / `end_draw` 之間的有效繪製區間。
-                    unsafe {
-                        let _ =
-                            paint_manager_window(&ctx, self.gpu, &mut self.ui, host.has_material);
-                    }
+                    let painted = unsafe {
+                        paint_manager_window(&ctx, self.gpu, &mut self.ui, host.has_material)
+                    };
                     host.end_draw(&ctx);
+                    if matches!(painted, Err(RenderError::DeviceLost(_))) {
+                        self.ui.drop_gpu_thumbnails();
+                    }
                 }
             }
             Presenter::Legacy(surface) => {
@@ -3289,7 +3308,10 @@ impl WindowRuntime<'_, '_> {
                     #[allow(clippy::cast_precision_loss)]
                     let ty = (offset.y as f32) / self.dpi_scale;
                     ctx.SetTransform(&Matrix3x2::translation(tx, ty));
-                    let _ = paint_manager_window(&ctx, self.gpu, &mut self.ui, false);
+                    let painted = paint_manager_window(&ctx, self.gpu, &mut self.ui, false);
+                    if matches!(painted, Err(RenderError::DeviceLost(_))) {
+                        self.ui.drop_gpu_thumbnails();
+                    }
                     drop(ctx);
                     let _ = surface.end_draw_raw();
                     let _ = self.gpu.commit();
@@ -5529,16 +5551,13 @@ pub fn show_manager_center(
                         runtime.ui.last_frame = Instant::now();
                         runtime.redraw(hwnd);
                     }
-                    // 縮圖：每批最多約一個畫格的時間，批次之間回到上面處理訊息（輸入一到就讓出）
-                    runtime.pump_thumbnails(hwnd);
-                    let wait = if desktop_busy || runtime.ui.animating {
-                        8
-                    } else if runtime.ui.dragging_slider.is_none()
-                        && runtime.ui.thumbnails_outstanding()
-                    {
-                        0
-                    } else {
-                        250
+                    // 縮圖：每格最多 `THUMB_FRAME_BUDGET`，之間回到上面處理訊息（輸入一到就讓出）
+                    let thumbs = runtime.pump_thumbnails(hwnd);
+                    let wait = match thumbs {
+                        gallery_runtime::ThumbPump::Busy => 0,
+                        _ if desktop_busy || runtime.ui.animating => 8,
+                        gallery_runtime::ThumbPump::Waiting => gallery_runtime::THUMB_POLL_WAIT_MS,
+                        gallery_runtime::ThumbPump::Idle => 250,
                     };
                     (false, wait)
                 }
@@ -5675,6 +5694,8 @@ pub struct ManagerPreviewOverlay {
     pub window_size_dip: Option<(f32, f32)>,
     /// 預覽小工具庫懸停放大預覽彈層 `(widget_id, size)`（對應 B2）
     pub hover_gallery_preview: Option<(String, WidgetSize)>,
+    /// 預覽縮圖剛產生、在骨架佔位框上淡入到這個進度（0–1；`None` 為已完成，`FP-15`）
+    pub thumb_fade: Option<f32>,
 }
 
 /// 預覽圖要示範鍵盤焦點環的控制項。
@@ -5707,7 +5728,28 @@ impl ManagerPreviewFocus {
     }
 }
 
-/// 預覽用的介面狀態：在 `input` 的初始狀態上套用 `overlay` 指定的執行期狀態。
+/// 預覽圖的縮圖放進快取（`overlay.thumb_fade` 指定時同時開始淡入）。
+fn store_preview_thumbnails(ui: &mut ManagerUiState, overlay: &ManagerPreviewOverlay) {
+    // 同一小工具的每個實例都用這張縮圖（預覽用的示意資料，各實例設定相同）
+    for (widget_id, size, result) in &overlay.thumbnails {
+        let indices: Vec<usize> = ui
+            .widgets
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| &w.manifest.widget.id == widget_id)
+            .map(|(i, _)| i)
+            .collect();
+        for w_idx in indices {
+            if let Some(key) = gallery_paint::thumb_key(ui, w_idx, *size) {
+                if overlay.thumb_fade.is_some() && result.is_ok() {
+                    ui.thumb_progress.start_fade(key.clone(), Instant::now());
+                }
+                ui.store_thumbnail(key, gallery_runtime::thumb_state_from(result.clone()));
+            }
+        }
+    }
+}
+
 /// 預覽：頁首橫幅與安裝完成的回饋。
 fn apply_preview_notices(ui: &mut ManagerUiState, overlay: &ManagerPreviewOverlay) {
     ui.status_banner = overlay.status_banner.clone().or(ui.status_banner.take());
@@ -5744,6 +5786,7 @@ fn preview_hover_gallery(ui: &mut ManagerUiState, widget_id: &str, size: WidgetS
     }
 }
 
+/// 預覽用的介面狀態：在 `input` 的初始狀態上套用 `overlay` 指定的執行期狀態。
 fn preview_ui_state(
     input: &ManagerCenterInput,
     overlay: &ManagerPreviewOverlay,
@@ -5759,21 +5802,8 @@ fn preview_ui_state(
         ui.rebuild_sidebar();
     }
     ui.content_scroll = SpringVal::new(overlay.content_scroll.max(0.0));
-    // 同一小工具的每個實例都用這張縮圖（預覽用的示意資料，各實例設定相同）
-    for (widget_id, size, result) in &overlay.thumbnails {
-        let indices: Vec<usize> = ui
-            .widgets
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| &w.manifest.widget.id == widget_id)
-            .map(|(i, _)| i)
-            .collect();
-        for w_idx in indices {
-            if let Some(key) = gallery_paint::thumb_key(&ui, w_idx, *size) {
-                ui.store_thumbnail(key, gallery_runtime::thumb_state_from(result.clone()));
-            }
-        }
-    }
+    ui.thumb_progress.set_fade_override(overlay.thumb_fade);
+    store_preview_thumbnails(&mut ui, overlay);
     if let Some((widget_id, size)) = &overlay.hover_gallery_preview {
         preview_hover_gallery(&mut ui, widget_id, *size);
     }
@@ -6722,6 +6752,8 @@ struct ManagerColors {
     knob: ColorRgba,
     /// 安裝同意面板底色
     sheet_bg: ColorRgba,
+    /// 縮圖骨架的底色：小工具卡片本身的表面色（淡入時底色不變，不會亮→暗閃一下，`FP-15`）
+    thumb_surface: ColorRgba,
     /// 系統高對比：只用系統色、實線邊框、不畫半透明與陰影，選取狀態另加外框
     high_contrast: bool,
 }
@@ -6841,6 +6873,7 @@ impl ManagerColors {
             disabled_text: p.gray_text,
             knob: p.window_text,
             sheet_bg: p.window,
+            thumb_surface: p.window,
             high_contrast: true,
         }
     }
@@ -6982,6 +7015,8 @@ impl ManagerColors {
                 disabled_text: ColorRgba::new(0.5, 0.5, 0.5, 1.0),
                 knob: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
                 sheet_bg: ColorRgba::new(0.972, 0.972, 0.972, 1.0),
+                thumb_surface: crate::theme::ThemePalette::for_mode(ThemeMode::Light)
+                    .surface_bg_fallback,
                 high_contrast: false,
             }
         } else {
@@ -7019,6 +7054,8 @@ impl ManagerColors {
                 disabled_text: ColorRgba::new(0.5, 0.5, 0.5, 1.0),
                 knob: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
                 sheet_bg: ColorRgba::new(0.172, 0.172, 0.184, 1.0),
+                thumb_surface: crate::theme::ThemePalette::for_mode(ThemeMode::Dark)
+                    .surface_bg_fallback,
                 high_contrast: false,
             }
         }

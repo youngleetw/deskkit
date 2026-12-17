@@ -141,6 +141,13 @@ pub const LABEL_UNINSTALL_WIDGET: &str = "解除安裝小工具";
 /// 重新安裝套件的按鈕名稱。
 pub const LABEL_REINSTALL: &str = "重新安裝…";
 
+/// 小工具庫縮圖：套件已不存在（`FP-15`）。
+pub const THUMB_PACKAGE_MISSING: &str = "找不到這個小工具套件";
+/// 小工具庫縮圖：套件不支援要求的尺寸。
+pub const THUMB_SIZE_UNSUPPORTED: &str = "這個小工具不支援此尺寸";
+/// 小工具庫縮圖：沙盒或離屏繪製失敗。
+pub const THUMB_RENDER_FAILED: &str = "這個小工具目前無法產生預覽";
+
 /// 取得 [`ThemeMode`] 的統一繁體中文顯示名稱。
 #[must_use]
 pub const fn theme_mode_label(mode: ThemeMode) -> &'static str {

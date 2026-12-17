@@ -349,6 +349,7 @@ dependencies = [
  "deskkit-render",
  "deskkit-runtime",
  "deskkit-telemetry",
+ "miniz_oxide",
  "tracing",
  "tracing-subscriber",
 ]
