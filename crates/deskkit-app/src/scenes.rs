@@ -348,7 +348,7 @@ impl PostedMessage {
 /// 背景的檔案工作。
 enum SceneTask {
     Export(BackgroundTask<io::Result<()>>),
-    Import(BackgroundTask<Result<(LayoutBundle, usize), BundleError>>),
+    Import(BackgroundTask<Result<(LayoutBundle, layout_bundle::StrippedSettings), BundleError>>),
 }
 
 /// 等待確認的匯入。
@@ -935,11 +935,15 @@ impl SceneHost {
                     self.task = None;
                     tracing::info!(
                         instances = bundle.content.instance_count(),
-                        stripped,
+                        secrets = stripped.secrets,
+                        launcher_items = stripped.launcher_items,
                         "已讀取版面檔，等待使用者確認"
                     );
                     self.import_seq += 1;
-                    let details = import_details(&bundle.content, sc);
+                    let mut details = import_details(&bundle.content, sc);
+                    if let Some(line) = launcher_items_skipped_line(stripped.launcher_items) {
+                        details.push(line);
+                    }
                     self.pending_import = Some(PendingImport {
                         id: self.import_seq,
                         bundle,
@@ -1306,6 +1310,12 @@ fn import_details(content: &SceneContent, sc: &SceneCtx<'_, '_>) -> Vec<String> 
         &installed,
     );
     import_detail_lines(content, &current, &installed, &remap)
+}
+
+/// 匯入工作表的補充：啟動器的項目不會匯入（版面檔裡有幾個；沒有時不顯示）。
+pub(super) fn launcher_items_skipped_line(count: usize) -> Option<String> {
+    (count > 0)
+        .then(|| ui_copy::LAYOUT_LAUNCHER_ITEMS_SKIPPED.replace("{count}", &count.to_string()))
 }
 
 /// [`import_details`] 的純計算部分。

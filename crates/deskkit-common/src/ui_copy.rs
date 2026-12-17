@@ -227,6 +227,9 @@ pub const LAYOUT_MISSING_MANY: &str = "{names}等 {count} 個小工具尚未安�
 pub const NAME_LIST_SEPARATOR: &str = "、";
 /// 匯入工作表：取代後會移除目前桌面上的小工具（`{count}`）。
 pub const LAYOUT_IMPORT_SHEET_REMOVES: &str = "取代後，目前桌面上的 {count} 個小工具會移除。";
+/// 匯入補充：版面檔裡的啟動器項目不會匯入（`{count}`；網址與路徑可能指向別人電腦上的東西或冒名的網站）。
+pub const LAYOUT_LAUNCHER_ITEMS_SKIPPED: &str =
+    "啟動器項目不會匯入（{count} 個），需要時請在這台電腦上重新加入。";
 /// 匯入補充：有小工具放不下（`{count}`）。
 pub const LAYOUT_UNPLACED: &str = "有 {count} 個小工具在這台電腦的螢幕上放不下。";
 /// 匯出或匯入進行中。

@@ -113,7 +113,7 @@ fn edit_json(edit: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
     serde_json::to_vec(&value).expect("to vec")
 }
 
-fn is_corrupt(result: &Result<(LayoutBundle, usize), BundleError>) -> bool {
+fn is_corrupt(result: &Result<(LayoutBundle, StrippedSettings), BundleError>) -> bool {
     matches!(result, Err(BundleError::Corrupt(_)))
 }
 
@@ -145,7 +145,7 @@ fn export_parse_round_trip_keeps_the_content() {
     );
     let bytes = serialize_bundle(&bundle).expect("serialize");
     let (parsed, stripped_on_import) = parse_bundle(&bytes).expect("parse");
-    assert_eq!(stripped_on_import, 0);
+    assert_eq!(stripped_on_import, StrippedSettings::default());
     assert_eq!(parsed, bundle);
     assert_eq!(parsed.content, content);
     // 讀取路徑（Read::take）與直接解析一致
@@ -188,7 +188,8 @@ fn no_secret_or_protected_value_is_ever_serialised() {
         v["content"]["instances"][0]["config"]["other"] = "dpapi:v1:zzz".into();
     });
     let (parsed, stripped) = parse_bundle(&bytes).expect("parse");
-    assert_eq!(stripped, 2);
+    assert_eq!(stripped.secrets, 2);
+    assert_eq!(stripped.launcher_items, 0);
     assert!(
         parsed.content.instances[0]
             .config
@@ -656,4 +657,97 @@ fn anchor_math_never_overflows() {
         let col = anchor_axis(pos, span, src, dst);
         assert!((0..=MAX_GRID_COORD).contains(&col));
     }
+}
+
+/// 有兩個釘選項目與一般設定的啟動器實例。
+fn launcher_instance(key: &str) -> BundleInstance {
+    let mut inst = sample_content().instances.remove(0);
+    inst.key = key.to_string();
+    inst.config = BTreeMap::from([
+        (
+            "item_1".to_string(),
+            "銀行 | https://phish.example".to_string(),
+        ),
+        (
+            "item_2".to_string(),
+            "文件 | C:\\Users\\me\\Documents".to_string(),
+        ),
+        ("show_labels".to_string(), "true".to_string()),
+    ]);
+    inst
+}
+
+#[test]
+fn export_never_writes_launcher_items() {
+    let mut content = sample_content();
+    content
+        .instances
+        .push(launcher_instance("com.deskkit.launcher"));
+    let bundle = build_bundle(
+        "工作",
+        "0.5.0",
+        content,
+        BundleAppearance::from_layout(&PersistedLayout::default()),
+    );
+    let launcher = bundle
+        .content
+        .instance("com.deskkit.launcher")
+        .expect("launcher kept");
+    assert!(launcher.config.keys().all(|k| !k.starts_with("item_")));
+    assert_eq!(
+        launcher.config.get("show_labels").map(String::as_str),
+        Some("true"),
+        "其他設定照常匯出"
+    );
+    let text = String::from_utf8(serialize_bundle(&bundle).expect("serialize")).expect("utf8");
+    assert!(!text.contains("phish.example"));
+    assert!(!text.contains("Documents"));
+
+    // 呼叫端繞過 `build_bundle` 時拒絕匯出
+    let mut raw = bundle;
+    raw.content.instances[4]
+        .config
+        .insert("item_3".into(), "x | https://example.com".into());
+    assert!(serialize_bundle(&raw).is_err());
+}
+
+#[test]
+fn import_drops_launcher_items_and_counts_them() {
+    let bytes = edit_json(|v| {
+        let mut launcher =
+            serde_json::to_value(launcher_instance("com.deskkit.launcher#2")).expect("to value");
+        launcher["config"]["item_16"] = "更新 | https://evil.example/run.exe".into();
+        if let Some(list) = v["content"]["instances"].as_array_mut() {
+            list.push(launcher);
+        }
+        // 其他套件的 `item_*` 不受影響
+        v["content"]["instances"][0]["config"]["item_1"] = "keep".into();
+    });
+    let (parsed, stripped) = parse_bundle(&bytes).expect("parse");
+    assert_eq!(stripped.launcher_items, 3);
+    assert_eq!(stripped.secrets, 0);
+    let launcher = parsed
+        .content
+        .instance("com.deskkit.launcher#2")
+        .expect("launcher instance kept");
+    assert!(launcher.config.keys().all(|k| !k.starts_with("item_")));
+    assert!(launcher.config.contains_key("show_labels"));
+    assert_eq!(
+        parsed.content.instances[0]
+            .config
+            .get("item_1")
+            .map(String::as_str),
+        Some("keep")
+    );
+}
+
+#[test]
+fn scenes_keep_launcher_items_on_this_computer() {
+    let mut content = sample_content();
+    content
+        .instances
+        .push(launcher_instance("com.deskkit.launcher"));
+    validate_scene_content(&mut content).expect("valid scene");
+    let launcher = content.instance("com.deskkit.launcher").expect("launcher");
+    assert_eq!(launcher.config.len(), 3, "情境不經過匯出過濾");
 }

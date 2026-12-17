@@ -250,6 +250,38 @@ pub fn is_exportable_config_entry(key: &str, value: &str) -> bool {
     !is_sensitive_config_key(key) && !value.starts_with(DPAPI_VALUE_PREFIX)
 }
 
+/// 只屬於這台電腦、不能放進版面檔的設定：啟動器的項目（`item_N`，「名稱 | 目標」）。
+///
+/// 本機路徑換一台電腦就不存在；更重要的是別人分享的版面檔可能把釣魚網址藏在可信的名稱後面
+/// （例如「銀行 | https://…」），「取代目前的桌面」後點一下就會開啟。匯出與匯入都一律去掉。
+/// 情境只留在這台電腦，不經過這個過濾。
+#[must_use]
+pub fn is_machine_local_config_entry(package: &str, key: &str) -> bool {
+    package == deskkit_common::launcher::LAUNCHER_WIDGET_ID && key.starts_with("item_")
+}
+
+/// 從版面內容去掉只屬於這台電腦的設定（見 [`is_machine_local_config_entry`]）；回傳去掉的數量。
+pub fn strip_machine_local_config(content: &mut SceneContent) -> usize {
+    let mut removed = 0;
+    for inst in &mut content.instances {
+        let package = package_of(&inst.key).to_string();
+        let before = inst.config.len();
+        inst.config
+            .retain(|k, _| !is_machine_local_config_entry(&package, k));
+        removed += before - inst.config.len();
+    }
+    removed
+}
+
+/// 匯入時去掉的設定數量。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StrippedSettings {
+    /// 機密設定（密碼、權杖、DPAPI 密文…）
+    pub secrets: usize,
+    /// 啟動器的項目（見 [`is_machine_local_config_entry`]）
+    pub launcher_items: usize,
+}
+
 /// 只保留可匯出的設定（`declared` 為 `Some` 時另外只保留 Manifest 宣告的鍵）；回傳結果與被去掉的機密數。
 #[must_use]
 pub fn exportable_config(
@@ -503,14 +535,16 @@ pub fn capture_content(
     )
 }
 
-/// 建立版面檔內容。
+/// 建立版面檔內容（去掉只屬於這台電腦的設定，見 [`is_machine_local_config_entry`]）。
 #[must_use]
 pub fn build_bundle(
     name: &str,
     app_version: &str,
-    content: SceneContent,
+    mut content: SceneContent,
     appearance: BundleAppearance,
 ) -> LayoutBundle {
+    // 啟動器的項目不離開這台電腦（見 `is_machine_local_config_entry`）
+    strip_machine_local_config(&mut content);
     LayoutBundle {
         format: BUNDLE_FORMAT.to_string(),
         bundle_version: BUNDLE_VERSION,
@@ -528,9 +562,10 @@ pub fn build_bundle(
 /// 序列化失敗、內容超過上限或含機密時回傳 [`BundleError`]。
 pub fn serialize_bundle(bundle: &LayoutBundle) -> Result<Vec<u8>, BundleError> {
     let has_secret = bundle.content.instances.iter().any(|i| {
-        i.config
-            .iter()
-            .any(|(k, v)| !is_exportable_config_entry(k, v))
+        let package = package_of(&i.key);
+        i.config.iter().any(|(k, v)| {
+            !is_exportable_config_entry(k, v) || is_machine_local_config_entry(package, k)
+        })
     });
     if has_secret {
         return Err(corrupt("refusing to export a sensitive setting"));
@@ -551,7 +586,7 @@ pub fn serialize_bundle(bundle: &LayoutBundle) -> Result<Vec<u8>, BundleError> {
 ///
 /// # Errors
 /// 讀取失敗或內容不合法時回傳 [`BundleError`]。
-pub fn read_bundle(reader: impl Read) -> Result<(LayoutBundle, usize), BundleError> {
+pub fn read_bundle(reader: impl Read) -> Result<(LayoutBundle, StrippedSettings), BundleError> {
     let mut buf = Vec::new();
     reader.take(MAX_BUNDLE_BYTES + 1).read_to_end(&mut buf)?;
     parse_bundle(&buf)
@@ -565,7 +600,7 @@ struct BundleHeader {
     bundle_version: Option<u64>,
 }
 
-/// 解析並驗證不可信的版面檔。回傳清理後的內容與被去掉的機密設定數。
+/// 解析並驗證不可信的版面檔。回傳清理後的內容與被去掉的設定數（機密與啟動器項目）。
 ///
 /// 規則：檔案 ≤ 1 MiB；`format` 必須是 [`BUNDLE_FORMAT`]（否則 [`BundleError::NotALayout`]）；
 /// `bundle_version` 大於 [`BUNDLE_VERSION`] 時為 [`BundleError::NewerVersion`]；未知欄位一律忽略；
@@ -574,7 +609,7 @@ struct BundleHeader {
 ///
 /// # Errors
 /// 見上。
-pub fn parse_bundle(bytes: &[u8]) -> Result<(LayoutBundle, usize), BundleError> {
+pub fn parse_bundle(bytes: &[u8]) -> Result<(LayoutBundle, StrippedSettings), BundleError> {
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_BUNDLE_BYTES {
         return Err(BundleError::TooLarge);
     }
@@ -595,8 +630,8 @@ pub fn parse_bundle(bytes: &[u8]) -> Result<(LayoutBundle, usize), BundleError> 
     Ok((bundle, stripped))
 }
 
-/// 驗證並清理已反序列化的版面檔；回傳被去掉的機密設定數。
-fn validate_bundle(bundle: &mut LayoutBundle) -> Result<usize, BundleError> {
+/// 驗證並清理已反序列化的版面檔；回傳被去掉的設定數。
+fn validate_bundle(bundle: &mut LayoutBundle) -> Result<StrippedSettings, BundleError> {
     bundle.name = sanitize_scene_name(&bundle.name);
     bundle.app_version = bundle
         .app_version
@@ -605,10 +640,14 @@ fn validate_bundle(bundle: &mut LayoutBundle) -> Result<usize, BundleError> {
         .take(MAX_VERSION_CHARS)
         .collect();
     validate_monitors(&mut bundle.content.monitors)?;
-    let stripped = validate_instances(&mut bundle.content)?;
+    let secrets = validate_instances(&mut bundle.content)?;
+    let launcher_items = strip_machine_local_config(&mut bundle.content);
     validate_stacks(&mut bundle.content)?;
     validate_appearance(bundle);
-    Ok(stripped)
+    Ok(StrippedSettings {
+        secrets,
+        launcher_items,
+    })
 }
 
 fn validate_monitors(monitors: &mut [BundleMonitor]) -> Result<(), BundleError> {

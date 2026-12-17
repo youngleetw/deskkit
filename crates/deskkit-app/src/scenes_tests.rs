@@ -797,3 +797,11 @@ fn waiting_on_the_writer_stops_vsync_polling_after_a_second() {
     assert!(!host.has_queued_work());
     assert!(host.needs_tick(), "仍每秒醒來檢查一次");
 }
+
+#[test]
+fn import_sheet_says_how_many_launcher_items_were_left_out() {
+    assert_eq!(launcher_items_skipped_line(0), None);
+    let line = launcher_items_skipped_line(3).expect("line");
+    assert!(line.contains("3 個"), "{line}");
+    assert!(!line.contains("{count}"));
+}
