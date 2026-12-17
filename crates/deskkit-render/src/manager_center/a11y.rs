@@ -339,6 +339,14 @@ fn hit_key(hit: &HitId) -> String {
                 format!("w{w}:font:{fam}")
             }
         }
+        // 堆疊與情境群組
+        _ => stack_or_scene_key(hit),
+    }
+}
+
+/// 「外觀與螢幕」頁堆疊（`FP-70`）與情境（`R-27`）群組的命中區識別碼（[`hit_key`] 的一部分）。
+fn stack_or_scene_key(hit: &HitId) -> String {
+    match hit {
         HitId::StackMoveUp(s, m) => format!("stack{s}:m{m}:up"),
         HitId::StackMoveDown(s, m) => format!("stack{s}:m{m}:down"),
         HitId::StackShowOnTop(s, m) => format!("stack{s}:m{m}:top"),
@@ -353,6 +361,8 @@ fn hit_key(hit: &HitId) -> String {
         HitId::SceneImport => "scenes:import".to_string(),
         HitId::SceneSheet(choice) => scene_sheet_key(*choice),
         HitId::SceneUndo => "undo:scene".to_string(),
+        // `hit_key` 已處理其餘的命中區
+        _ => String::new(),
     }
 }
 
