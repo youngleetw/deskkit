@@ -29,6 +29,95 @@ $build = [Environment]::OSVersion.Version.Build
 if ($build -lt 22621) { throw "DeskKit 需要 Windows 11 22H2 以上（目前組建 $build）。" }
 if ($env:PROCESSOR_ARCHITECTURE -ne "AMD64") { throw "目前只提供 x64 版本（此電腦為 $($env:PROCESSOR_ARCHITECTURE)）。" }
 
+# 安裝目錄必須是空的或 DeskKit 自己的：有擁有權標記，或標記出現之前的安裝（deskkit-app.exe + VERSION）。
+# 別人的資料夾一律拒絕，避免日後更新或移除時動到不屬於 DeskKit 的檔案。
+$ownerMarker = ".deskkit-install"
+function Test-DeskKitFolder {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return $false }
+    if (Test-Path -LiteralPath (Join-Path $Path $ownerMarker)) { return $true }
+    return (Test-Path -LiteralPath (Join-Path $Path "deskkit-app.exe")) -and (Test-Path -LiteralPath (Join-Path $Path "VERSION"))
+}
+if (Test-Path -LiteralPath $InstallDir) {
+    if (-not (Test-Path -LiteralPath $InstallDir -PathType Container)) { throw "安裝位置 $InstallDir 是檔案，不是資料夾。請改用 -InstallDir 指定其他位置。" }
+    $hasItems = @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue).Count -gt 0
+    if ($hasItems -and -not (Test-DeskKitFolder $InstallDir)) {
+        throw "安裝位置 $InstallDir 已有其他檔案，且不是 DeskKit 的安裝資料夾。為了不動到別人的檔案，已中止。請改用 -InstallDir 指定空資料夾。"
+    }
+}
+
+# 應用程式內更新（FP-24）：換版中的更新程式最多等 30 秒，仍在執行就結束它（只結束 updates\updater-* 與
+# updates\recover\ 內的暫存複本），再清掉換版的殘留（已可安裝的更新、換版日誌、資料快照、登入時的復原登錄），
+# 避免之後被當成中斷的換版「復原」而蓋掉這次的安裝。
+# 換版日誌屬於另一份安裝時什麼都不動；重新安裝的正是換版前的版本（-InstallingVersion 等於日誌的 from）時
+# 保留日誌與資料快照，DeskKit 啟動時會把設定與版面還原成換版前的樣子。
+$script:foreignSwap = $false
+function Stop-DeskKitUpdater {
+    param([string]$DataRoot, [string]$InstallDir, [string]$InstallingVersion = "")
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $deadline) {
+        $mutex = $null
+        try { $mutex = [Threading.Mutex]::OpenExisting("Local\DeskKit.Updater") }
+        catch [Threading.WaitHandleCannotBeOpenedException] { break }
+        catch { }
+        if ($mutex) { $mutex.Dispose() }
+        Start-Sleep -Milliseconds 250
+    }
+    $updatesDir = Join-Path $DataRoot "updates"
+    $installFull = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+    $journalPath = Join-Path $updatesDir "swap-state.txt"
+    $journal = @{}
+    if (Test-Path -LiteralPath $journalPath -PathType Leaf) {
+        foreach ($line in @(Get-Content -LiteralPath $journalPath -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+            $pair = ([string]$line).Split('=', 2)
+            if ($pair.Count -eq 2) { $journal[$pair[0].Trim()] = $pair[1].Trim() }
+        }
+        $journalInstall = ""
+        if ($journal.ContainsKey("install_dir")) {
+            try { $journalInstall = [IO.Path]::GetFullPath($journal["install_dir"]).TrimEnd('\') } catch { $journalInstall = "" }
+        }
+        # 讀不出安裝目錄的日誌視為這一份的（不留下無法處理的殘留）
+        if ($journalInstall -and -not ($journalInstall -ieq $installFull)) {
+            Write-Host "換版記錄屬於另一份 DeskKit（$journalInstall），不更動。"
+            $script:foreignSwap = $true
+            return
+        }
+    }
+    # 更新程式（updates\updater-*）與登入時的復原（updates\recover\）都從 updates 內的複本執行
+    $updatesFull = [IO.Path]::GetFullPath($updatesDir).TrimEnd('\')
+    $copyPrefixes = @(($updatesFull + '\updater-'), ($updatesFull + '\recover\'))
+    $updaters = @(Get-Process -Name "deskkit-app" -ErrorAction SilentlyContinue | Where-Object {
+            $exe = $_.Path
+            $exe -and @($copyPrefixes | Where-Object { ([IO.Path]::GetFullPath($exe)).StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
+        })
+    if ($updaters.Count -gt 0) {
+        Write-Warning "DeskKit 更新程式仍在執行，改為強制結束。"
+        $updaters | Stop-Process -Force
+        $updaters | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+    }
+    $keepSwap = $InstallingVersion -and $journal.ContainsKey("from") -and ($journal["from"] -eq $InstallingVersion)
+    $files = @("pending-install.txt", "ready.txt")
+    $dirs = @("data-snapshot.tmp")
+    if ($keepSwap) {
+        Write-Host "重新安裝的是換版前的版本：保留換版記錄，DeskKit 啟動時會還原換版前的設定與版面。"
+    }
+    else {
+        $files += "swap-state.txt"
+        $dirs += "data-snapshot"
+    }
+    foreach ($name in $files) {
+        $path = Join-Path $updatesDir $name
+        if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+    }
+    foreach ($name in $dirs) {
+        $path = Join-Path $updatesDir $name
+        if (Test-Path -LiteralPath $path -PathType Container) { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    if (-not $keepSwap) {
+        Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce" -Name "DeskKitUpdateRecovery" -Force -ErrorAction SilentlyContinue
+    }
+}
+
 $temp = Join-Path ([IO.Path]::GetTempPath()) ("deskkit-install-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $temp | Out-Null
 try {
@@ -84,14 +173,17 @@ try {
     $versionFile = Join-Path $source "VERSION"
     if (Test-Path $versionFile) { $newVersion = (Get-Content $versionFile -Raw).Trim() }
 
-    # 2. 關閉正在執行的舊版（只關閉安裝目錄內的那一份）
+    # 2. 先處理應用程式內更新的更新程式與殘留，再關閉正在執行的舊版（只關閉安裝目錄內的那一份）
+    Stop-DeskKitUpdater -DataRoot (Join-Path $env:LOCALAPPDATA $appName) -InstallDir $InstallDir -InstallingVersion $newVersion
     $installFull = [IO.Path]::GetFullPath($InstallDir)
+    # 比對時以「安裝目錄\」為前綴：C:\Apps\DeskKit 不會誤認 C:\Apps\DeskKitOld 內的程式
+    $installPrefix = $installFull.TrimEnd('\') + '\'
     $running = @(Get-Process -Name "deskkit-app", "deskkit-login" -ErrorAction SilentlyContinue | Where-Object {
-            $_.Path -and ([IO.Path]::GetFullPath($_.Path)).StartsWith($installFull, [StringComparison]::OrdinalIgnoreCase)
+            $_.Path -and ([IO.Path]::GetFullPath($_.Path)).StartsWith($installPrefix, [StringComparison]::OrdinalIgnoreCase)
         })
     # DeskKit 只允許一個常駐實例：別處的另一份仍在執行時，新安裝的這份啟動後只會請它開啟管理中心
     $others = @(Get-Process -Name "deskkit-app" -ErrorAction SilentlyContinue | Where-Object {
-            $_.Path -and -not ([IO.Path]::GetFullPath($_.Path)).StartsWith($installFull, [StringComparison]::OrdinalIgnoreCase)
+            $_.Path -and -not ([IO.Path]::GetFullPath($_.Path)).StartsWith($installPrefix, [StringComparison]::OrdinalIgnoreCase)
         })
     if ($running.Count -gt 0) {
         Write-Step "關閉執行中的 DeskKit"
@@ -119,7 +211,14 @@ try {
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     $bundled = Join-Path $InstallDir "packages"
     if (Test-Path $bundled) { Remove-Item -Recurse -Force $bundled }
+    # 擁有權標記先寫入（複製到一半中斷時移除腳本仍認得這個資料夾）；完成標記先刪掉，全部複製完才寫回
+    # 應用程式內更新與移除程式只處理有擁有權標記（或主程式 + VERSION）的資料夾
+    Set-Content -LiteralPath (Join-Path $InstallDir $ownerMarker) -Value "DeskKit install folder. Do not delete." -Encoding ASCII
+    $completeMarker = Join-Path $InstallDir ".deskkit-complete"
+    if (Test-Path -LiteralPath $completeMarker) { Remove-Item -LiteralPath $completeMarker -Force }
     Copy-Item -Path (Join-Path $source "*") -Destination $InstallDir -Recurse -Force
+    # 完成標記最後寫入：應用程式內更新以它判斷安裝是否完整（複製到一半中斷的資料夾沒有它）
+    Set-Content -LiteralPath (Join-Path $InstallDir ".deskkit-complete") -Value "complete" -Encoding ASCII
     $appExe = Join-Path $InstallDir "deskkit-app.exe"
 
     # 4. 捷徑與「已安裝的應用程式」項目
@@ -159,6 +258,18 @@ try {
     Set-ItemProperty -Path $uninstallKey -Name "UninstallString" -Value $uninstallCmd
     Set-ItemProperty -Path $uninstallKey -Name "NoModify" -Value 1 -Type DWord
     Set-ItemProperty -Path $uninstallKey -Name "NoRepair" -Value 1 -Type DWord
+
+    # 5. .dkwidget 單檔套件的檔案關聯（只寫 HKCU\Software\Classes，不需系統管理員權限）：
+    #    雙擊後以 --install 交給 DeskKit，在管理中心顯示權限並等待使用者同意，不會直接安裝
+    $classes = "HKCU:\Software\Classes"
+    $progId = "DeskKit.WidgetPackage"
+    if (-not (Test-Path "$classes\.dkwidget")) { New-Item -Path "$classes\.dkwidget" | Out-Null }
+    Set-ItemProperty -Path "$classes\.dkwidget" -Name "(default)" -Value $progId
+    New-Item -Path "$classes\$progId\DefaultIcon" -Force | Out-Null
+    New-Item -Path "$classes\$progId\shell\open\command" -Force | Out-Null
+    Set-ItemProperty -Path "$classes\$progId" -Name "(default)" -Value "DeskKit 小工具套件"
+    Set-ItemProperty -Path "$classes\$progId\DefaultIcon" -Name "(default)" -Value "`"$appExe`",0"
+    Set-ItemProperty -Path "$classes\$progId\shell\open\command" -Name "(default)" -Value "`"$appExe`" --install `"%1`""
 
     Write-Host ""
     Write-Host "DeskKit $newVersion 安裝完成。" -ForegroundColor Green

@@ -1,0 +1,135 @@
+[widget]
+id = "com.deskkit.launcher"
+name = "啟動器"
+version = "0.1.0"
+min_host_version = "0.1.0"
+wit_version = "0.2.1"
+sizes = ["small_2x2", "medium_4x2", "large_4x4"]
+default_size = "medium_4x2"
+description = "把常用的 App、資料夾與網址釘在桌面，點一下就開啟"
+author = "DeskKit Official"
+accent_color = "#0A84FF"
+category = "life"
+
+[permissions]
+telemetry = []
+network_http = []
+filesystem = "none"
+host_actions = ["launcher.open"]
+
+# 畫面只隨設定與點擊改變：不訂閱任何遙測，也不用喚醒計時器（宿主不會定期叫醒它）
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 60000
+
+[[config]]
+key = "item_1"
+label = "項目 1"
+description = "寫成「名稱 | 目標」或只填目標（名稱自動取網站或檔名）。目標可以是 https:// 網址、mailto: 郵件，或本機資料夾、App（.exe、捷徑）與常見文件的完整路徑（可用 %USERPROFILE% 開頭）。卡片放不下的項目收在最後一格「其他 N 個」"
+type = "text"
+default = ""
+
+[[config]]
+key = "item_2"
+label = "項目 2"
+description = "同項目 1；留空表示不使用"
+type = "text"
+default = ""
+
+[[config]]
+key = "item_3"
+label = "項目 3"
+description = "同項目 1；留空表示不使用"
+type = "text"
+default = ""
+
+[[config]]
+key = "item_4"
+label = "項目 4"
+description = "同項目 1；留空表示不使用"
+type = "text"
+default = ""
+
+[[config]]
+key = "item_5"
+label = "項目 5"
+description = "同項目 1；留空表示不使用"
+type = "text"
+default = ""
+
+[[config]]
+key = "item_6"
+label = "項目 6"
+description = "同項目 1；留空表示不使用"
+type = "text"
+default = ""
+
+[[config]]
+key = "item_7"
+label = "項目 7"
+description = "同項目 1；留空表示不使用"
+type = "text"
+default = ""
+
+[[config]]
+key = "item_8"
+label = "項目 8"
+description = "同項目 1；留空表示不使用"
+type = "text"
+default = ""
+
+[[config]]
+key = "item_9"
+label = "項目 9"
+description = "同項目 1；留空表示不使用"
+type = "text"
+default = ""
+
+[[config]]
+key = "item_10"
+label = "項目 10"
+description = "同項目 1；留空表示不使用"
+type = "text"
+default = ""
+
+[[config]]
+key = "item_11"
+label = "項目 11"
+description = "同項目 1；留空表示不使用"
+type = "text"
+default = ""
+
+[[config]]
+key = "item_12"
+label = "項目 12"
+description = "同項目 1；留空表示不使用"
+type = "text"
+default = ""
+
+[[config]]
+key = "item_13"
+label = "項目 13"
+description = "同項目 1；留空表示不使用"
+type = "text"
+default = ""
+
+[[config]]
+key = "item_14"
+label = "項目 14"
+description = "同項目 1；留空表示不使用"
+type = "text"
+default = ""
+
+[[config]]
+key = "item_15"
+label = "項目 15"
+description = "同項目 1；留空表示不使用"
+type = "text"
+default = ""
+
+[[config]]
+key = "item_16"
+label = "項目 16"
+description = "同項目 1；留空表示不使用"
+type = "text"
+default = ""

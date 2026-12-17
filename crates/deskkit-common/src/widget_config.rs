@@ -596,9 +596,7 @@ fn write_file(
     file: &PersistedWidgetConfigFile,
     cipher: Option<&dyn ConfigSecretCipher>,
 ) -> Result<(), PackageError> {
-    let serialized = toml::to_string_pretty(file)
-        .map_err(|e| PackageError::Incomplete(format!("serialize widget config: {e}")))?;
-    let payload = format!("{}\n{CONFIG_END_MARKER}\n", serialized.trim_end());
+    let payload = config_payload(file)?;
     let path = config_path(configs_root, widget_id);
     // 內容沒變就不寫：管理中心每次即時變更會儲存每個小工具，不必每次都 sync 並輪替備份
     if fs::read(&path).is_ok_and(|current| current == payload.as_bytes()) {
@@ -611,6 +609,37 @@ fn write_file(
         scrub_backup(&path, cipher);
     }
     Ok(())
+}
+
+fn config_payload(file: &PersistedWidgetConfigFile) -> Result<String, PackageError> {
+    let serialized = toml::to_string_pretty(file)
+        .map_err(|e| PackageError::Incomplete(format!("serialize widget config: {e}")))?;
+    Ok(format!("{}\n{CONFIG_END_MARKER}\n", serialized.trim_end()))
+}
+
+/// 單一小工具獨立設定檔的路徑（`configs/<widget-id>.toml`）。
+#[must_use]
+pub fn widget_config_path(configs_root: &Path, widget_id: &str) -> PathBuf {
+    config_path(configs_root, widget_id)
+}
+
+/// 與 [`save_widget_config_with_cipher`] 相同的內容，但不寫檔：以 `current_raw`（目前設定檔內容，
+/// 含尚未落盤的延後寫入）為基礎產生要寫入的位元組，交給呼叫端的延後寫入佇列（`FP-14`）。
+///
+/// # Errors
+/// 加密或序列化失敗時回傳 [`PackageError`]。
+pub fn render_widget_config_with_cipher(
+    current_raw: Option<&str>,
+    values: &BTreeMap<String, String>,
+    cipher: Option<&dyn ConfigSecretCipher>,
+) -> Result<Vec<u8>, PackageError> {
+    let current = current_raw.and_then(parse).unwrap_or_default();
+    let encoded_values = encrypt_values_for_disk(values, &current.values, cipher)?;
+    let file = PersistedWidgetConfigFile {
+        user_set: current.user_set,
+        values: encoded_values,
+    };
+    Ok(config_payload(&file)?.into_bytes())
 }
 
 /// 目前設定檔裡記錄的「使用者輸入過」的鍵（讀不到時為空：寧可少給連線設定）。
@@ -952,6 +981,26 @@ mod tests {
         save_widget_config_with_cipher(&root, id, &edited, Some(&broken)).expect("resave");
         let raw = fs::read_to_string(root.join(format!("{id}.toml"))).expect("raw");
         assert!(raw.contains(&blob), "{raw}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 新版寫出、舊版不認得的欄位（更新後還原舊版時會遇到）：舊版照常讀取，不視為損毀（`FP-24`）。
+    #[test]
+    fn unknown_fields_from_a_newer_build_are_ignored() {
+        let root = temp_root("unknown-fields");
+        let m = manifest("");
+        fs::create_dir_all(&root).expect("dir");
+        fs::write(
+            root.join("com.example.cfg.toml"),
+            format!(
+                "schema_hint = 9\nuser_set = [\"note\"]\n\n[values]\nnote = \"kept\"\n\n[future_table]\nx = 1\n{CONFIG_END_MARKER}\n"
+            ),
+        )
+        .expect("write");
+        let loaded = load_widget_config_state(&root, &m);
+        assert_eq!(loaded.outcome, ConfigLoadOutcome::Loaded);
+        assert_eq!(loaded.values.get("note").map(String::as_str), Some("kept"));
+        assert!(loaded.user_set.contains("note"));
         let _ = fs::remove_dir_all(&root);
     }
 

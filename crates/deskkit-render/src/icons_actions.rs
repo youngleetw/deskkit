@@ -37,6 +37,9 @@ pub fn is_action_icon(name: &str) -> bool {
             | "more"
             | "activity"
             | "link"
+            | "folder"
+            | "envelope"
+            | "app_grid"
     )
 }
 
@@ -274,6 +277,22 @@ pub(crate) unsafe fn draw_action_icon(pen: &IconPen<'_>, name: &str) -> Result<b
                 pen.arc_at(-0.30, 0.30, 0.34, 45.0, 225.0)?;
                 pen.arc_at(0.30, -0.30, 0.34, 225.0, 405.0)?;
                 pen.line(-0.30, 0.30, 0.30, -0.30);
+            }
+            "folder" => {
+                // SF Symbols folder.fill：左上頁籤 + 圓角實心本體
+                pen.round_rect(-0.82, -0.66, -0.06, -0.26, 0.14, true);
+                pen.round_rect(-0.82, -0.44, 0.82, 0.66, 0.16, true);
+            }
+            "app_grid" => {
+                // SF Symbols square.grid.2x2：四個圓角方塊
+                for (l, t) in [(-0.78, -0.78), (0.10, -0.78), (-0.78, 0.10), (0.10, 0.10)] {
+                    pen.round_rect(l, t, l + 0.68, t + 0.68, 0.18, false);
+                }
+            }
+            "envelope" => {
+                pen.round_rect(-0.82, -0.56, 0.82, 0.56, 0.14, false);
+                pen.line(-0.74, -0.46, 0.0, 0.10);
+                pen.line(0.0, 0.10, 0.74, -0.46);
             }
             _ => return Ok(false),
         }

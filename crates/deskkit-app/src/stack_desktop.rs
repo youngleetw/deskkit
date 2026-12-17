@@ -1183,9 +1183,12 @@ pub(super) fn run_stack_upkeep(
             save_due.get_or_insert_with(|| Instant::now() + STACK_SAVE_DELAY);
         }
     }
-    if save_due.is_some_and(|due| Instant::now() >= due) {
-        *save_due = None;
-        save_status::check_layout(save_layout_atomic(env_.layout_path, state.persisted));
+    // 延後寫入交給寫入佇列（`FP-14`）：連續換成員只在最後一次變更後 0.5 秒（最多 2 秒）寫一次
+    if save_due.take().is_some() {
+        save_status::check_layout(persist::save_layout_debounced(
+            env_.layout_path,
+            state.persisted,
+        ));
     }
     // 移出、解散、移除、復原與管理中心的變更：等轉場、滑移與拖移都結束才做，期間收到的依序排隊
     while let Some(op) = ops.next_ready(stack_motion_settled(state.widgets)) {
@@ -1280,6 +1283,21 @@ fn anchor_of(w: &ActiveWidget) -> NoticeAnchor {
     }
 }
 
+/// 啟動器的提示（項目無法開啟、項目已滿）：顯示在那張卡片旁；卡片已不在桌面上時略過。
+pub(super) fn notify_launcher(
+    widgets: &[ActiveWidget],
+    ops: &mut StackOps,
+    notice: crate::launcher_host::LauncherNotice,
+) {
+    if let Some(w) = widgets.iter().find(|w| w.id() == notice.widget_id) {
+        ops.notify(StackNotice::Info {
+            message: notice.message,
+            detail: notice.detail,
+            anchor: anchor_of(w),
+        });
+    }
+}
+
 /// 提示多久檢查一次全螢幕與前景視窗（`K7`）。
 const TOAST_COVER_CHECK: Duration =
     Duration::from_millis(crate::desktop_toast::COVER_CHECK_MS as u64);
@@ -1300,7 +1318,14 @@ pub(super) fn run_stack_feedback(
         toast.toast.dismiss();
     }
     if let Some(notice) = ops.take_notices().pop() {
-        show_stack_notice(ctx, resources, state, env_, (notice, ops), toast);
+        show_stack_notice(
+            ctx,
+            (resources, wallpaper),
+            state,
+            env_,
+            (notice, ops),
+            toast,
+        );
     }
     if toast.toast.is_active() && toast_should_fade(state.widgets, env_, ops, toast) {
         toast.toast.dismiss();
@@ -1309,6 +1334,20 @@ pub(super) fn run_stack_feedback(
         .toast
         .tick(ctx.gpu, resources, wallpaper, Instant::now())
     {
+        ops.push(QueuedStackOp::Undo(op_id));
+    }
+    // 卡片或提示有鍵盤焦點時的 Ctrl+Z（`FP-91`；不註冊全域快速鍵）：每個視窗的旗標都要取走
+    let mut pressed = toast.toast.take_undo_key();
+    for w in state.widgets.iter_mut() {
+        pressed |= w.window.take_undo_key();
+    }
+    let toast_op = toast.toast.action_payload().copied();
+    let last = ops.last_undo(Instant::now());
+    if let Some(op_id) = stack_ops::route_undo_key(pressed, !env_.locked, toast_op, last) {
+        if toast_op == Some(op_id) {
+            // 與按「復原」相同：提示交出操作並淡出（第二次 Ctrl+Z 不會再排入同一個復原）
+            toast.toast.take_action();
+        }
         ops.push(QueuedStackOp::Undo(op_id));
     }
 }
@@ -1497,6 +1536,11 @@ fn notice_content(
             anchor,
             None,
         ),
+        StackNotice::Info {
+            message,
+            detail,
+            anchor,
+        } => (message_only(&message, detail.as_deref()), anchor, None),
         StackNotice::UndoStale(anchor) => {
             // 沒有卡片可依附時沿用上一則提示的位置
             let anchor = anchor.or(last_anchor)?;
@@ -1509,7 +1553,7 @@ fn notice_content(
 /// 一則結果的提示文字與顯示位置。
 fn show_stack_notice(
     ctx: SpawnContext<'_>,
-    resources: &PaintResourceCache,
+    (resources, wallpaper): (&PaintResourceCache, Option<&WallpaperBlurCache>),
     state: &mut InstalledApplyState<'_>,
     env_: &InstalledApplyEnv<'_>,
     (notice, ops): (StackNotice, &mut StackOps),
@@ -1547,8 +1591,7 @@ fn show_stack_notice(
         deskkit_render::toast::LIFETIME
     };
     let shown = toast.toast.show(
-        ctx.gpu,
-        resources,
+        (ctx.gpu, resources, wallpaper),
         content,
         ToastAnchor {
             window: anchor.window,
@@ -1582,7 +1625,10 @@ fn show_stack_notice(
         state.persisted.stack_tip_shown = true;
         // 這個疊放被復原時說明再出現一次（`V11`）
         ops.set_tip_op(payload);
-        save_status::check_layout(save_layout_atomic(env_.layout_path, state.persisted));
+        save_status::check_layout(persist::save_layout_debounced(
+            env_.layout_path,
+            state.persisted,
+        ));
     }
 }
 
@@ -1865,7 +1911,10 @@ fn run_undo(
     // 第一次疊成堆疊（附說明的那一次）被復原：之後再疊時說明再出現一次（`V11`）
     if ops.take_tip_op() == Some(op_id) && state.persisted.stack_tip_shown {
         state.persisted.stack_tip_shown = false;
-        save_status::check_layout(save_layout_atomic(env_.layout_path, state.persisted));
+        save_status::check_layout(persist::save_layout_debounced(
+            env_.layout_path,
+            state.persisted,
+        ));
     }
     if !complete {
         if let Some(position) = manager_position {
@@ -2411,7 +2460,10 @@ pub(super) fn dissolve_stack(
         .persisted
         .smart_stacks
         .retain(|s| s.stack_id != stack_id);
-    save_status::check_layout(save_layout_atomic(env_.layout_path, state.persisted));
+    save_status::check_layout(persist::save_layout_debounced(
+        env_.layout_path,
+        state.persisted,
+    ));
     UnstackOutcome::Done
 }
 
@@ -2461,6 +2513,24 @@ mod tests {
         assert!(
             reused
                 .is_some_and(|(c, a, id, _)| a.rect.x == 40 && id.is_none() && c.action.is_none())
+        );
+        // 只有文字的提示（啟動器）：沒有復原、不附第一次的說明
+        let info = notice_content(
+            StackNotice::Info {
+                message: "無法開啟「工作」".to_string(),
+                detail: Some("找不到".to_string()),
+                anchor: anchor_at(12),
+            },
+            false,
+            None,
+        );
+        assert!(
+            info.is_some_and(|(c, a, id, tip)| c.message == "無法開啟「工作」"
+                && c.detail.as_deref() == Some("找不到")
+                && c.action.is_none()
+                && a.rect.x == 12
+                && id.is_none()
+                && !tip)
         );
     }
 

@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "deskkit-app"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "deskkit-common",
@@ -349,13 +349,16 @@ dependencies = [
  "deskkit-render",
  "deskkit-runtime",
  "deskkit-telemetry",
+ "miniz_oxide",
+ "serde",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "deskkit-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "deskkit-common",
@@ -364,8 +367,10 @@ dependencies = [
 
 [[package]]
 name = "deskkit-common"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
+ "crc32fast",
+ "miniz_oxide",
  "semver",
  "serde",
  "serde_json",
@@ -377,17 +382,18 @@ dependencies = [
 
 [[package]]
 name = "deskkit-connect"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-common",
  "serde_json",
+ "sha2",
  "tracing",
  "windows",
 ]
 
 [[package]]
 name = "deskkit-desktop"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-common",
  "serde",
@@ -400,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "deskkit-login"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde_json",
  "webview2-com",
@@ -410,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "deskkit-render"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-common",
  "taffy",
@@ -422,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "deskkit-runtime"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-common",
  "serde_json",
@@ -435,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "deskkit-sdk"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-common",
  "wit-bindgen",
@@ -443,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "deskkit-telemetry"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-common",
  "serde_json",
@@ -2018,147 +2024,154 @@ dependencies = [
 
 [[package]]
 name = "widget-ai-usage"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-battery"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-calendar"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-clock"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-countdown"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-cpu-cores"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-device-battery"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-disk-activity"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-gpu-monitor"
-version = "0.5.0"
+version = "0.6.0"
+dependencies = [
+ "deskkit-sdk",
+]
+
+[[package]]
+name = "widget-launcher"
+version = "0.6.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-media-player"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-memory"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-network-status"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-notes"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-pomodoro"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-quick-actions"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-stocks"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-storage"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-system-usage"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-time-progress"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-top-processes"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-sdk",
 ]
 
 [[package]]
 name = "widget-weather"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "deskkit-sdk",
 ]

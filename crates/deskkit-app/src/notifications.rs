@@ -1,0 +1,1213 @@
+//! 小工具通知（`FP-34`）的宿主端：頻率上限、宿主保存的排程、使用者開關、送出與點擊。
+//!
+//! - **同步回答小工具**：[`NotifyCenter`] 以 [`deskkit_runtime::NotifySink`] 掛在沙盒宿主上，
+//!   `notify` / `schedule-notification` / `cancel-notification` 在呼叫當下就得到真實結果
+//!   （`rate-limited`、`quota-exceeded`、是否真的取消）；這裡只更新記憶體中的狀態與待送清單。
+//! - **排程不需要小工具活著**：排程存在 `notifications.json`（版面檔旁、原子寫入），由主迴圈到期送出。
+//!   被收進堆疊、暫存逾時卸載、程式重新啟動都不影響。主迴圈只把最近的到期時間併入既有的等待時間，
+//!   沒有排程時不多醒一次。
+//! - **補發**：啟動後先等約 5 秒；睡眠醒來或時鐘往前跳時，逾時的不送、晚到的每個小工具只補發一則。
+//! - **送出**：Windows 通知中心（[`SystemToast`]）為主，失敗時改用系統匣通知；全螢幕、簡報或忙碌時
+//!   系統匣通知先保留到狀態解除（或逾時）。兩者都不可用時只記錄一次。
+//! - **署名**：一律由宿主加上「DeskKit · 小工具名稱」，小工具無法冒充其他程式。
+
+#![forbid(unsafe_code)]
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use deskkit_common::notify_policy::{
+    Admit, ClickAction, Notification, NotifyError, NotifyLimiter, NotifySchedule, NotifyStore,
+    ScheduleChangeBudget, ScheduledNotification, StoreLoad, Urgency,
+};
+use deskkit_common::ui_copy;
+use deskkit_desktop::{
+    PauseReason, SystemToast, SystemTrayHost, ToastAvailability, ToastRequest, ToastSetting,
+    query_fullscreen_pause_state,
+};
+use deskkit_render::{
+    MANAGER_TAB_APPEARANCE, ManagerCenterInput, ManagerNotifyRow, ManagerNotifySystem,
+    ManagerNotifyView, ManagerPreviewOverlay,
+};
+use deskkit_runtime::{NotifyOrigin, NotifySink, WasmComponentHost};
+
+use super::{
+    ActiveWidget, CARD_SHADOW_OUTSET_DIP, ComponentFrameContext, HighContrastPalette,
+    InstalledWidgetPackage, OffscreenRenderer, PackageRegistry, PersistedLayout, RenderPacket,
+    SharedGpuDevice, StackRequest, ThemeMode, WallpaperBlurCache, WidgetToneConfig,
+    instance_display_name, load_package_sandbox, preview_theme_tag,
+};
+use crate::smart_stack;
+
+/// 啟動後多久才送出保存的排程（讓桌面先穩定，補發不會和啟動畫面擠在一起）。
+const STARTUP_HOLD_MS: u64 = 5_000;
+/// 排程變更後多久才寫檔（合併短時間內的多次變更，避免每次喚醒都寫一次磁碟）。
+const SAVE_DEBOUNCE_MS: u64 = 2_000;
+/// 記住多少則已送出的通知（點擊目標與送出失敗時的系統匣備援）。
+const RECENT_DELIVERIES: usize = 32;
+/// 通知設定檔名（版面檔旁）。
+pub(super) const NOTIFY_FILE_NAME: &str = "notifications.json";
+
+/// 待送出的一則通知。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Outgoing {
+    /// 實例鍵
+    pub instance_key: String,
+    /// 通知內容
+    pub notification: Notification,
+}
+
+/// 規則、排程與待送清單（純資料；檔案寫入由 [`Notifier`] 負責）。
+#[derive(Debug)]
+pub(super) struct NotifyCenter {
+    store: NotifyStore,
+    schedule: NotifySchedule,
+    limiter: NotifyLimiter,
+    change_budget: ScheduleChangeBudget,
+    outbox: Vec<Outgoing>,
+    /// 這個時間之前不送出排程（啟動穩定期）
+    hold_until_ms: u64,
+    /// 第一筆尚未寫入的變更發生的時間
+    dirty_since_ms: Option<u64>,
+    /// 尚未寫入的變更包含已送出或逾時移除的排程：不等合併，下一次 [`Self::take_save`] 就寫
+    save_now: bool,
+    /// 設定檔讀不懂、全域開關被保守地關閉：管理中心提示，使用者切換全域開關後消失
+    reset_notice: bool,
+}
+
+impl NotifyCenter {
+    /// 由保存的內容建立；`now_ms` 起算啟動穩定期。
+    pub(super) fn new(mut store: NotifyStore, now_ms: u64) -> Self {
+        let schedule = NotifySchedule::from_entries(std::mem::take(&mut store.scheduled));
+        Self {
+            store,
+            schedule,
+            limiter: NotifyLimiter::default(),
+            change_budget: ScheduleChangeBudget::default(),
+            outbox: Vec::new(),
+            hold_until_ms: now_ms.saturating_add(STARTUP_HOLD_MS),
+            dirty_since_ms: None,
+            save_now: false,
+            reset_notice: false,
+        }
+    }
+
+    /// 記下有變更要寫入（寫入時間由 [`Self::take_save`] 合併）。
+    fn mark_dirty(&mut self, now_ms: u64) {
+        self.dirty_since_ms.get_or_insert(now_ms);
+    }
+
+    /// 變更累積滿 [`SAVE_DEBOUNCE_MS`]（或時鐘往回調）時，取出要寫入的內容；
+    /// 已送出或逾時移除的排程不等合併（否則程式在合併期間被強制結束，重新啟動會再送一次）。
+    pub(super) fn take_save(&mut self, now_ms: u64) -> Option<NotifyStore> {
+        let since = self.dirty_since_ms?;
+        if !self.save_now && now_ms >= since && now_ms - since < SAVE_DEBOUNCE_MS {
+            return None;
+        }
+        self.dirty_since_ms = None;
+        self.save_now = false;
+        Some(self.to_store())
+    }
+
+    /// 小工具要求排程：內容一模一樣時什麼都不做（不計額度、不寫檔）；變更才扣額度。
+    fn schedule_entry(
+        &mut self,
+        entry: ScheduledNotification,
+        now_ms: u64,
+    ) -> Result<(), NotifyError> {
+        if self.schedule.contains(&entry) {
+            return Ok(());
+        }
+        if !self.change_budget.try_charge(entry.widget_id(), now_ms) {
+            return Err(NotifyError::RateLimited);
+        }
+        self.schedule.upsert(entry, now_ms)?;
+        self.mark_dirty(now_ms);
+        Ok(())
+    }
+
+    /// 取消一個排程（不計額度：拒絕取消會讓已暫停的計時照樣提醒）。
+    fn cancel_entry(&mut self, instance_key: &str, id: &str, now_ms: u64) -> bool {
+        let cancelled = self.schedule.cancel(instance_key, id);
+        if cancelled {
+            self.mark_dirty(now_ms);
+        }
+        cancelled
+    }
+
+    /// 取消一個實例的全部排程。
+    fn cancel_instance_entries(&mut self, instance_key: &str, now_ms: u64) {
+        if self.schedule.cancel_instance(instance_key) > 0 {
+            self.mark_dirty(now_ms);
+        }
+    }
+
+    /// 要寫入檔案的內容。
+    pub(super) fn to_store(&self) -> NotifyStore {
+        NotifyStore {
+            scheduled: self.schedule.entries().to_vec(),
+            ..self.store.clone()
+        }
+    }
+
+    fn send_now(
+        &mut self,
+        instance_key: &str,
+        n: Notification,
+        now_ms: u64,
+    ) -> Result<(), NotifyError> {
+        let widget_id = deskkit_common::package_of(instance_key);
+        if !self.store.allows(widget_id) {
+            // 使用者關閉了通知：照樣回報成功，小工具無法藉此偵測設定
+            return Ok(());
+        }
+        match self.limiter.admit(widget_id, &n, now_ms)? {
+            Admit::Deliver => self.outbox.push(Outgoing {
+                instance_key: instance_key.to_string(),
+                notification: n,
+            }),
+            Admit::Duplicate => {
+                tracing::debug!(widget_id, "60 秒內已送過相同內容的通知，略過");
+            }
+        }
+        Ok(())
+    }
+
+    /// 送出到期的排程（啟動穩定期內不送）。回傳是否改變了排程。
+    pub(super) fn poll(&mut self, now_ms: u64) -> bool {
+        if now_ms < self.hold_until_ms || self.schedule.next_due_ms().is_none_or(|due| due > now_ms)
+        {
+            return false;
+        }
+        let due = self.schedule.take_due(now_ms);
+        if due.expired + due.coalesced > 0 {
+            tracing::info!(
+                expired = due.expired,
+                coalesced = due.coalesced,
+                "略過逾時或重複的補發通知"
+            );
+        }
+        for entry in due.fire {
+            let ScheduledNotification {
+                instance_key,
+                notification,
+                ..
+            } = entry;
+            if let Err(err) = self.send_now(&instance_key, notification, now_ms) {
+                tracing::info!(instance = %instance_key, reason = %err, "排程通知超出頻率上限，未送出");
+            }
+        }
+        self.mark_dirty(now_ms);
+        self.save_now = true;
+        true
+    }
+
+    /// 只保留 `keep(實例鍵)` 的排程（小工具移除、解除安裝、更新後不再要求通知權限）。
+    pub(super) fn retain(&mut self, keep: impl Fn(&str) -> bool, now_ms: u64) {
+        let removed = self.schedule.retain_instances(keep);
+        if removed > 0 {
+            tracing::info!(removed, "已清除不再適用的通知排程");
+            self.mark_dirty(now_ms);
+        }
+    }
+
+    /// 取出待送清單。
+    pub(super) fn take_outbox(&mut self) -> Vec<Outgoing> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    /// 最近需要醒來處理的時間（UNIX ms）。
+    pub(super) fn next_wake_ms(&self) -> Option<u64> {
+        if !self.outbox.is_empty() {
+            return Some(0);
+        }
+        let due = self
+            .schedule
+            .next_due_ms()
+            .map(|due| due.max(self.hold_until_ms));
+        let save = self.dirty_since_ms.map(|since| {
+            if self.save_now {
+                since
+            } else {
+                since.saturating_add(SAVE_DEBOUNCE_MS)
+            }
+        });
+        due.into_iter().chain(save).min()
+    }
+
+    /// 開關（`widget_id` 為 `None` 時為全域開關）。
+    pub(super) fn set_enabled(&mut self, widget_id: Option<&str>, enabled: bool) {
+        match widget_id {
+            None => {
+                self.store.global_enabled = enabled;
+                self.reset_notice = false;
+            }
+            Some(id) => {
+                if enabled {
+                    self.store.per_widget.remove(id);
+                } else {
+                    self.store.per_widget.insert(id.to_string(), false);
+                }
+            }
+        }
+    }
+
+    /// 目前的開關。
+    pub(super) const fn store(&self) -> &NotifyStore {
+        &self.store
+    }
+}
+
+/// 掛在沙盒宿主上的同步通知處理。
+#[derive(Clone)]
+pub(super) struct CenterHandle(Arc<Mutex<NotifyCenter>>);
+
+impl CenterHandle {
+    fn lock(&self) -> MutexGuard<'_, NotifyCenter> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl NotifySink for CenterHandle {
+    fn notify(&self, origin: NotifyOrigin<'_>, n: Notification) -> Result<(), NotifyError> {
+        self.lock()
+            .send_now(origin.instance_key, n, crate::current_unix_ms())
+    }
+
+    fn schedule(
+        &self,
+        origin: NotifyOrigin<'_>,
+        id: &str,
+        at_ms: u64,
+        n: Notification,
+    ) -> Result<(), NotifyError> {
+        self.lock().schedule_entry(
+            ScheduledNotification {
+                instance_key: origin.instance_key.to_string(),
+                id: id.to_string(),
+                at_ms,
+                notification: n,
+            },
+            crate::current_unix_ms(),
+        )
+    }
+
+    fn cancel(&self, origin: NotifyOrigin<'_>, id: &str) -> bool {
+        self.lock()
+            .cancel_entry(origin.instance_key, id, crate::current_unix_ms())
+    }
+
+    fn cancel_all(&self, origin: NotifyOrigin<'_>) {
+        self.lock()
+            .cancel_instance_entries(origin.instance_key, crate::current_unix_ms());
+    }
+}
+
+/// 已送出的通知（點擊目標與送出失敗時改用系統匣）。
+#[derive(Debug, Clone)]
+struct Delivered {
+    token: u64,
+    instance_key: String,
+    on_click: ClickAction,
+    title: String,
+    body: String,
+    expires_at_ms: u64,
+}
+
+/// 主迴圈擁有的通知送出器。
+pub(super) struct Notifier {
+    center: CenterHandle,
+    path: PathBuf,
+    toast: SystemToast,
+    recent: VecDeque<Delivered>,
+    /// 全螢幕或簡報中、等待改用系統匣送出的通知
+    held_balloons: Vec<Delivered>,
+    clicks: Vec<u64>,
+    next_token: u64,
+    warned_no_channel: bool,
+}
+
+/// 這次主迴圈處理通知所需的桌面狀態。
+pub(super) struct NotifyTick<'a> {
+    pub now_ms: u64,
+    pub registry: &'a PackageRegistry,
+    pub persisted: &'a PersistedLayout,
+    pub tray: Option<&'a mut SystemTrayHost>,
+}
+
+impl Notifier {
+    /// 讀取 `notifications.json`、掛上沙盒宿主並啟動系統通知執行緒。
+    pub(super) fn start(wasm_host: &WasmComponentHost, layout_path: &Path, now_ms: u64) -> Self {
+        let path = layout_path.with_file_name(NOTIFY_FILE_NAME);
+        let (store, reset_notice) = load_store(&path);
+        let mut fresh = NotifyCenter::new(store, now_ms);
+        fresh.reset_notice = reset_notice;
+        if reset_notice {
+            // 立即寫回讀得懂的內容（原檔已備份）：提示只出現這一次，下次啟動不再重複
+            save_store(&path, &fresh.to_store());
+        }
+        let center = CenterHandle(Arc::new(Mutex::new(fresh)));
+        wasm_host.set_notify_sink(Arc::new(center.clone()));
+        let icon = layout_path.with_file_name("deskkit-notify.ico");
+        Self {
+            center,
+            path,
+            toast: SystemToast::spawn(Some(icon)),
+            recent: VecDeque::with_capacity(RECENT_DELIVERIES),
+            held_balloons: Vec::new(),
+            clicks: Vec::new(),
+            next_token: 1,
+            warned_no_channel: false,
+        }
+    }
+
+    /// 主迴圈（與管理中心開啟期間的桌面影格）每次呼叫：清除不再適用的排程、送出到期與待送的通知。
+    pub(super) fn tick(&mut self, ctx: NotifyTick<'_>) {
+        let NotifyTick {
+            now_ms,
+            registry,
+            persisted,
+            mut tray,
+        } = ctx;
+        let outgoing = {
+            let mut center = self.center.lock();
+            if !center.schedule.is_empty() {
+                center.retain(
+                    |key| {
+                        persisted.enabled_widgets.iter().any(|k| k == key)
+                            && registry
+                                .get(deskkit_common::package_of(key))
+                                .is_some_and(|p| p.manifest.permissions.notifications)
+                    },
+                    now_ms,
+                );
+            }
+            center.poll(now_ms);
+            if let Some(store) = center.take_save(now_ms) {
+                self.save(&store);
+            }
+            center.take_outbox()
+        };
+        for out in outgoing {
+            self.deliver(out, registry, now_ms, tray.as_deref_mut());
+        }
+        for token in self.toast.take_failures() {
+            if let Some(d) = self.recent.iter().find(|d| d.token == token).cloned() {
+                self.balloon(d, tray.as_deref_mut());
+            }
+        }
+        self.release_held_balloons(now_ms, tray);
+        self.clicks.extend(self.toast.take_activations());
+    }
+
+    fn save(&self, store: &NotifyStore) {
+        save_store(&self.path, store);
+    }
+
+    fn deliver(
+        &mut self,
+        out: Outgoing,
+        registry: &PackageRegistry,
+        now_ms: u64,
+        tray: Option<&mut SystemTrayHost>,
+    ) {
+        let name = registry
+            .get(deskkit_common::package_of(&out.instance_key))
+            .map_or_else(
+                || deskkit_common::package_of(&out.instance_key).to_string(),
+                |p| instance_display_name(&p.manifest.widget.name, &out.instance_key),
+            );
+        let token = self.next_token;
+        self.next_token += 1;
+        let n = out.notification;
+        let delivered = Delivered {
+            token,
+            instance_key: out.instance_key,
+            on_click: n.on_click,
+            title: n.title.clone(),
+            body: n.body.clone(),
+            expires_at_ms: now_ms.saturating_add(n.expires_ms()),
+        };
+        if self.recent.len() >= RECENT_DELIVERIES {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(delivered.clone());
+        let request = ToastRequest {
+            token,
+            title: n.title,
+            body: n.body,
+            attribution: ui_copy::NOTIFY_ATTRIBUTION.replace("{name}", &name),
+            passive: n.urgency == Urgency::Passive,
+            expires_at_ms: delivered.expires_at_ms,
+            tag: toast_tag(&delivered.instance_key),
+        };
+        if !self.toast.show(request) {
+            self.balloon(delivered, tray);
+        }
+    }
+
+    /// 改用系統匣通知；全螢幕、簡報或忙碌時先保留。
+    fn balloon(&mut self, d: Delivered, tray: Option<&mut SystemTrayHost>) {
+        if query_fullscreen_pause_state() != PauseReason::Active {
+            self.held_balloons.push(d);
+            return;
+        }
+        self.show_balloon(&d, tray);
+    }
+
+    fn show_balloon(&mut self, d: &Delivered, tray: Option<&mut SystemTrayHost>) {
+        let shown = tray.is_some_and(|t| {
+            let body = if d.body.is_empty() {
+                d.title.clone()
+            } else {
+                d.body.clone()
+            };
+            t.show_notification_for(&d.title, &body, Some(d.token))
+        });
+        if !shown && !self.warned_no_channel {
+            self.warned_no_channel = true;
+            tracing::warn!("Windows 通知與系統匣通知都無法使用，小工具通知未送出");
+        }
+    }
+
+    fn release_held_balloons(&mut self, now_ms: u64, mut tray: Option<&mut SystemTrayHost>) {
+        if self.held_balloons.is_empty() {
+            return;
+        }
+        self.held_balloons.retain(|d| d.expires_at_ms > now_ms);
+        if query_fullscreen_pause_state() != PauseReason::Active {
+            return;
+        }
+        for d in std::mem::take(&mut self.held_balloons) {
+            self.show_balloon(&d, tray.as_deref_mut());
+        }
+    }
+
+    /// 主迴圈最多等多久就要回來處理通知；沒有排程時為 `None`（不多醒一次）。
+    pub(super) fn wait_ms(&self, now_ms: u64) -> Option<u32> {
+        let due = self.center.lock().next_wake_ms()?;
+        Some(
+            u32::try_from(due.saturating_sub(now_ms))
+                .unwrap_or(u32::MAX)
+                .max(1),
+        )
+    }
+
+    /// 系統匣通知被點擊（[`deskkit_desktop::TrayCommand::NotificationClicked`]）。
+    pub(super) fn tray_clicked(&mut self, token: u64) {
+        self.clicks.push(token);
+    }
+
+    /// 取出使用者點擊的通知：(實例鍵, 點擊動作)。
+    pub(super) fn take_clicks(&mut self) -> Vec<(String, ClickAction)> {
+        let clicks = std::mem::take(&mut self.clicks);
+        clicks
+            .into_iter()
+            .filter_map(|token| {
+                self.recent
+                    .iter()
+                    .find(|d| d.token == token)
+                    .map(|d| (d.instance_key.clone(), d.on_click))
+            })
+            .collect()
+    }
+
+    /// 管理中心「通知」群組的內容。
+    pub(super) fn manager_view(&self, registry: &PackageRegistry) -> ManagerNotifyView {
+        let center = self.center.lock();
+        let store = center.store();
+        let mut rows: Vec<ManagerNotifyRow> = registry
+            .all()
+            .into_iter()
+            .filter(|p| p.manifest.permissions.notifications)
+            .map(|p| notify_row(&p.manifest, store.widget_enabled(p.id())))
+            .collect();
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        // Windows 關閉了通知才是「不會出現」；WinRT 不可用時系統匣通知照常提醒
+        let system = if self.toast.setting() == ToastSetting::Blocked {
+            ManagerNotifySystem::Blocked
+        } else if self.toast.availability() == ToastAvailability::Unavailable {
+            ManagerNotifySystem::TrayFallback
+        } else {
+            ManagerNotifySystem::Allowed
+        };
+        ManagerNotifyView {
+            global_enabled: store.global_enabled,
+            system,
+            rows,
+            reset_notice: center.reset_notice,
+        }
+    }
+
+    /// 管理中心切換開關（立即生效並寫入）。
+    pub(super) fn set_enabled(&self, widget_id: Option<&str>, enabled: bool) {
+        let mut center = self.center.lock();
+        center.set_enabled(widget_id, enabled);
+        // 開關立即寫入（連同尚未寫入的排程變更）
+        center.dirty_since_ms = None;
+        self.save(&center.to_store());
+    }
+
+    /// 重新讀取 Windows 的通知設定（開啟管理中心時；結果非同步更新）。
+    pub(super) fn refresh_system_setting(&self) {
+        self.toast.refresh_setting();
+    }
+}
+
+/// 通知中心的標籤：同一實例的新通知取代舊的。實例鍵超過 64 字元（Windows 的上限）時改用雜湊。
+fn toast_tag(instance_key: &str) -> String {
+    if instance_key.len() <= 64 {
+        return instance_key.to_string();
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(instance_key, &mut hasher);
+    format!("{:016x}", std::hash::Hasher::finish(&hasher))
+}
+
+impl Notifier {
+    /// 立即寫入還在合併等待中的排程變更（結束、登出與關機時，與版面和情境一起寫入；
+    /// `WM_ENDSESSION` 之後 Windows 可能直接終止程式，不能只靠 `Drop`）。
+    pub(super) fn flush(&self) {
+        flush_pending(&mut self.center.lock(), &self.path);
+    }
+}
+
+impl Drop for Notifier {
+    /// 結束時寫入還在合併等待中的排程變更（正常情況下 [`Notifier::flush`] 已寫完，這裡不會再寫）。
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// 不等合併、立即寫入尚未寫入的變更；回傳是否寫了檔。
+fn flush_pending(center: &mut NotifyCenter, path: &Path) -> bool {
+    let Some(store) = center.take_save(u64::MAX) else {
+        return false;
+    };
+    save_store(path, &store);
+    true
+}
+
+fn save_store(path: &Path, store: &NotifyStore) {
+    if let Err(err) =
+        deskkit_common::atomic_file::write_atomic(path, store.to_json().as_bytes(), false)
+    {
+        tracing::warn!(error = %err, "寫入通知設定失敗");
+    }
+}
+
+/// 讀取 `notifications.json`。檔案損壞或版本較新時先備份成 `.bad`（之後的寫入會覆寫原檔），
+/// 並沿用 [`NotifyStore::load_json`] 的保守結果（讀不懂時全域開關視為關閉）。
+/// 第二個值表示全域開關因此被關閉，管理中心要提示使用者（不讓通知無聲無息地停掉）。
+fn load_store(path: &Path) -> (NotifyStore, bool) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return (NotifyStore::default(), false);
+    };
+    let (store, state) = NotifyStore::load_json(&raw);
+    let reset_notice = state != StoreLoad::Intact && !store.global_enabled;
+    if state != StoreLoad::Intact {
+        let backup = path.with_extension("json.bad");
+        let copied = std::fs::copy(path, &backup);
+        tracing::warn!(
+            ?state,
+            global_enabled = store.global_enabled,
+            backup = %backup.display(),
+            backed_up = copied.is_ok(),
+            "通知設定檔損壞或版本較新：已備份，保留讀得懂的開關"
+        );
+    }
+    (store, reset_notice)
+}
+
+/// 使用者點了通知：`reveal-widget` 在桌面上顯示它（堆疊中換到它並輕輕提示一下）；
+/// 卡片被其他程式蓋住、已不在桌面上或要求 `open-settings` 時，回傳要在管理中心開啟的實例鍵。
+pub(super) fn handle_click(
+    widgets: &mut [ActiveWidget],
+    persisted: &PersistedLayout,
+    hidden_all: bool,
+    instance_key: &str,
+    action: ClickAction,
+) -> Option<String> {
+    match action {
+        ClickAction::None => None,
+        ClickAction::OpenSettings => Some(instance_key.to_string()),
+        ClickAction::RevealWidget => {
+            if hidden_all {
+                return Some(instance_key.to_string());
+            }
+            let stacks = &persisted.smart_stacks;
+            let members: Vec<String> = smart_stack::stack_index_of(stacks, instance_key)
+                .map_or_else(
+                    || vec![instance_key.to_string()],
+                    |i| stacks[i].widget_ids.clone(),
+                );
+            let Some(w) = widgets
+                .iter_mut()
+                .find(|w| members.iter().any(|k| k == w.id()))
+            else {
+                return Some(instance_key.to_string());
+            };
+            if deskkit_desktop::foreground_cover(w.window.screen_rect())
+                == deskkit_desktop::ForegroundCover::OtherApp
+            {
+                return Some(instance_key.to_string());
+            }
+            if w.id() != instance_key {
+                // 與點頁碼圓點相同的換成員路徑（轉場、暫存成員沿用）
+                w.stack.request = Some(StackRequest::Show(instance_key.to_string()));
+            }
+            w.animator.start_attention_pulse();
+            w.dirty = true;
+            None
+        }
+    }
+}
+
+/// 管理中心「通知」群組的一列：說明取自清單的 `notifications_usage`（安裝時已驗證；仍清理並限長）。
+pub(super) fn notify_row(
+    manifest: &deskkit_common::WidgetManifest,
+    enabled: bool,
+) -> ManagerNotifyRow {
+    ManagerNotifyRow {
+        widget_id: manifest.widget.id.clone(),
+        name: manifest.widget.name.clone(),
+        caption: manifest
+            .permissions
+            .notifications_usage
+            .as_deref()
+            .map(|usage| {
+                deskkit_common::notify_policy::sanitize_text(
+                    usage,
+                    deskkit_common::MAX_NOTIFICATIONS_USAGE_CHARS,
+                )
+            })
+            .unwrap_or_default(),
+        enabled,
+    }
+}
+
+/// `--render-preview`：番茄鐘專注結束後的卡片（深色、淺色、高對比黑）。提醒由宿主排程送出；
+/// 卡片切到休息階段等待開始，標題顯示「專注完成」與下一步。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_pomodoro_finished_preview(
+    gpu: &SharedGpuDevice,
+    offscreen: &mut OffscreenRenderer,
+    wasm_host: &WasmComponentHost,
+    pkg: &InstalledWidgetPackage,
+    configs_dir: &Path,
+    wallpaper: Option<&WallpaperBlurCache>,
+    out_dir: &Path,
+    now_ms: u64,
+) -> anyhow::Result<()> {
+    let default_size = pkg.manifest.widget.default_size;
+    let (mut finished, _) = load_package_sandbox(wasm_host, pkg, pkg.id(), configs_dir)?;
+    let _ = finished.on_action("start_pause", None);
+    let _ = finished.on_wakeup(now_ms);
+    let _ = finished.on_wakeup(now_ms + 3_600_000);
+    for (theme, palette) in [
+        (ThemeMode::Dark, None),
+        (ThemeMode::Light, None),
+        (
+            ThemeMode::HighContrast,
+            Some(HighContrastPalette::high_contrast_black()),
+        ),
+    ] {
+        let (w_dip, h_dip) = default_size.dip_dimensions();
+        let (nodes, _) = finished.on_render(ComponentFrameContext {
+            size: default_size,
+            width_dip: w_dip,
+            height_dip: h_dip,
+            dpi_scale: 1.5,
+            theme,
+            accent_rgba: 0x0A84_FFFF,
+            timestamp_ms: now_ms + 3_600_000,
+        })?;
+        let packet = RenderPacket {
+            width_dip: w_dip,
+            height_dip: h_dip,
+            dpi_scale: 1.5,
+            theme,
+            screen_origin_px: (360, 290),
+            nodes: nodes.into(),
+            opacity: 1.0,
+            sonoma_fade: 0.0,
+            stack: deskkit_render::StackVisual::default(),
+            scale: 1.0,
+            outset_dip: CARD_SHADOW_OUTSET_DIP,
+            lift: 0.0,
+            button_states: Vec::new(),
+            high_contrast: palette,
+            tone: WidgetToneConfig::default(),
+            font_family: None,
+            tile_images: None,
+        };
+        let backdrop = palette.map_or(wallpaper, |_| None);
+        let frame = offscreen.render_to_frame(gpu, &packet, backdrop)?;
+        frame.save_png(&out_dir.join("variants").join(format!(
+            "com_deskkit_pomodoro_finished_{}.png",
+            preview_theme_tag(theme)
+        )))?;
+    }
+    Ok(())
+}
+
+/// 「外觀與螢幕」捲到「通知」群組標題貼近頂端的位置（預覽圖用；堆疊清單清空後的版面）。
+const PREVIEW_NOTIFY_SCROLL: f32 = 1_050.0;
+
+/// `--render-preview` 的「通知」群組六種狀態：全部允許、設定檔讀不懂而先關閉（提示）、全域關閉
+/// （各列淡化）、Windows 關閉了通知（各列淡化）、改用系統匣通知、沒有會傳送通知的小工具。
+pub(super) fn preview_states(
+    base: &ManagerCenterInput,
+) -> Vec<(
+    ManagerCenterInput,
+    ManagerPreviewOverlay,
+    usize,
+    &'static str,
+)> {
+    let rows: Vec<ManagerNotifyRow> = base
+        .widgets
+        .iter()
+        .filter(|e| e.is_primary_instance() && e.manifest.permissions.notifications)
+        .map(|e| notify_row(&e.manifest, true))
+        .collect();
+    let with = |view: ManagerNotifyView| {
+        let mut input = base.clone();
+        input.stacks = Vec::new();
+        input.notify = view;
+        input
+    };
+    let overlay = ManagerPreviewOverlay {
+        content_scroll: PREVIEW_NOTIFY_SCROLL,
+        ..ManagerPreviewOverlay::default()
+    };
+    let mut mixed = rows.clone();
+    if let Some(last) = mixed.last_mut() {
+        last.enabled = false;
+    }
+    [
+        (
+            ManagerNotifyView {
+                global_enabled: true,
+                system: ManagerNotifySystem::Allowed,
+                rows: mixed,
+                reset_notice: false,
+            },
+            "manager_notify_on",
+        ),
+        (
+            ManagerNotifyView {
+                global_enabled: false,
+                system: ManagerNotifySystem::Allowed,
+                rows: rows.clone(),
+                reset_notice: true,
+            },
+            "manager_notify_reset",
+        ),
+        (
+            ManagerNotifyView {
+                global_enabled: false,
+                system: ManagerNotifySystem::Allowed,
+                rows: rows.clone(),
+                reset_notice: false,
+            },
+            "manager_notify_global_off",
+        ),
+        (
+            ManagerNotifyView {
+                global_enabled: true,
+                system: ManagerNotifySystem::Blocked,
+                rows: rows.clone(),
+                reset_notice: false,
+            },
+            "manager_notify_blocked",
+        ),
+        (
+            ManagerNotifyView {
+                global_enabled: true,
+                system: ManagerNotifySystem::TrayFallback,
+                rows,
+                reset_notice: false,
+            },
+            "manager_notify_fallback",
+        ),
+        (ManagerNotifyView::default(), "manager_notify_empty"),
+    ]
+    .into_iter()
+    .map(|(view, name)| (with(view), overlay.clone(), MANAGER_TAB_APPEARANCE, name))
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(title: &str) -> Notification {
+        Notification {
+            title: title.to_string(),
+            body: String::new(),
+            urgency: Urgency::TimeSensitive,
+            on_click: ClickAction::RevealWidget,
+            expires_after_secs: Some(600),
+        }
+    }
+
+    fn handle(now_ms: u64) -> CenterHandle {
+        CenterHandle(Arc::new(Mutex::new(NotifyCenter::new(
+            NotifyStore::default(),
+            now_ms,
+        ))))
+    }
+
+    fn origin(key: &str) -> NotifyOrigin<'_> {
+        NotifyOrigin {
+            widget_id: deskkit_common::package_of(key),
+            instance_key: key,
+        }
+    }
+
+    #[test]
+    fn switches_take_effect_immediately_and_hide_the_setting_from_widgets() {
+        let t0 = crate::current_unix_ms();
+        let h = handle(t0);
+        h.lock().set_enabled(Some("com.deskkit.pomodoro"), false);
+        assert_eq!(
+            h.lock().send_now("com.deskkit.pomodoro", note("a"), t0),
+            Ok(())
+        );
+        assert_eq!(h.lock().take_outbox().len(), 0);
+        h.lock().set_enabled(Some("com.deskkit.pomodoro"), true);
+        h.lock().set_enabled(None, false);
+        assert_eq!(
+            h.lock().send_now("com.deskkit.pomodoro#2", note("b"), t0),
+            Ok(())
+        );
+        assert_eq!(h.lock().take_outbox().len(), 0);
+        h.lock().set_enabled(None, true);
+        assert_eq!(
+            h.lock().send_now("com.deskkit.pomodoro#2", note("c"), t0),
+            Ok(())
+        );
+        assert_eq!(h.lock().take_outbox().len(), 1);
+        let saved = h.lock().to_store();
+        assert!(saved.global_enabled && saved.per_widget.is_empty());
+    }
+
+    #[test]
+    fn schedules_wait_for_the_startup_hold_then_fire_exactly_once() {
+        let t0 = crate::current_unix_ms();
+        let h = handle(t0);
+        assert!(
+            h.schedule(
+                origin("com.deskkit.pomodoro"),
+                "phase-end",
+                t0 + 1_000,
+                note("專注結束")
+            )
+            .is_ok()
+        );
+        // 排程變更合併寫檔（2 秒）比啟動穩定期（5 秒）早到期：先寫檔，再等穩定期
+        assert!(h.lock().next_wake_ms() < Some(t0 + STARTUP_HOLD_MS));
+        assert!(h.lock().take_save(u64::MAX).is_some());
+        assert_eq!(h.lock().next_wake_ms(), Some(t0 + STARTUP_HOLD_MS));
+        assert!(!h.lock().poll(t0 + 2_000), "startup hold");
+        assert!(h.lock().poll(t0 + STARTUP_HOLD_MS));
+        let out = h.lock().take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].instance_key, "com.deskkit.pomodoro");
+        assert!(!h.lock().poll(t0 + STARTUP_HOLD_MS + 1_000));
+        assert!(h.lock().take_save(u64::MAX).is_some(), "fired entry saved");
+        assert_eq!(
+            h.lock().next_wake_ms(),
+            None,
+            "nothing scheduled: no wakeups"
+        );
+    }
+
+    #[test]
+    fn exit_flush_writes_a_debounced_schedule_at_once() {
+        let t0 = crate::current_unix_ms();
+        let h = handle(t0);
+        assert!(
+            h.schedule(
+                origin("com.deskkit.pomodoro"),
+                "phase-end",
+                t0 + 60_000,
+                note("專注結束")
+            )
+            .is_ok()
+        );
+        // 還在 2 秒合併期間：一般的寫檔時機不會寫
+        assert!(h.lock().take_save(t0 + 1).is_none());
+        let dir =
+            std::env::temp_dir().join(format!("deskkit-notify-flush-{}-{t0}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join(NOTIFY_FILE_NAME);
+        assert!(flush_pending(&mut h.lock(), &path), "結束時立即寫入");
+        let raw = std::fs::read_to_string(&path).expect("written");
+        let (saved, _) = NotifyStore::load_json(&raw);
+        assert_eq!(saved.to_json(), h.lock().to_store().to_json());
+        assert!(raw.contains("phase-end"));
+        assert!(!flush_pending(&mut h.lock(), &path), "沒有變更時不再寫");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_inside_the_expiry_window_replays_from_the_saved_file() {
+        let t0 = crate::current_unix_ms();
+        let h = handle(t0);
+        assert!(
+            h.schedule(
+                origin("com.deskkit.pomodoro"),
+                "phase-end",
+                t0 + 60_000,
+                note("專注結束")
+            )
+            .is_ok()
+        );
+        let raw = h.lock().to_store().to_json();
+        // 程式在到期前結束、到期後 3 分鐘重新啟動
+        let restarted = CenterHandle(Arc::new(Mutex::new(NotifyCenter::new(
+            NotifyStore::from_json(&raw),
+            t0 + 240_000,
+        ))));
+        assert!(restarted.lock().poll(t0 + 240_000 + STARTUP_HOLD_MS));
+        assert_eq!(restarted.lock().take_outbox().len(), 1);
+        // 超過逾時（600 秒）才重新啟動：不補發
+        let late = CenterHandle(Arc::new(Mutex::new(NotifyCenter::new(
+            NotifyStore::from_json(&raw),
+            t0 + 3_600_000,
+        ))));
+        assert!(late.lock().poll(t0 + 3_600_000 + STARTUP_HOLD_MS));
+        assert_eq!(late.lock().take_outbox().len(), 0);
+    }
+
+    #[test]
+    fn sink_reports_quota_and_cancel_results_synchronously() {
+        let t0 = crate::current_unix_ms();
+        let h = handle(t0);
+        for i in 0..8 {
+            assert!(
+                h.schedule(
+                    origin("com.deskkit.countdown"),
+                    &format!("d{i}"),
+                    t0 + 10_000,
+                    note("x")
+                )
+                .is_ok()
+            );
+        }
+        assert_eq!(
+            h.schedule(
+                origin("com.deskkit.countdown"),
+                "d8",
+                t0 + 10_000,
+                note("x")
+            ),
+            Err(NotifyError::QuotaExceeded)
+        );
+        assert!(h.cancel(origin("com.deskkit.countdown"), "d0"));
+        assert!(!h.cancel(origin("com.deskkit.countdown"), "d0"));
+        h.cancel_all(origin("com.deskkit.countdown"));
+        assert!(h.lock().take_save(u64::MAX).is_some());
+        assert_eq!(h.lock().next_wake_ms(), None);
+        // 立即通知同樣走頻率上限
+        for i in 0..3 {
+            assert!(
+                h.notify(origin("com.deskkit.timer"), note(&format!("n{i}")))
+                    .is_ok()
+            );
+        }
+        assert_eq!(
+            h.notify(origin("com.deskkit.timer"), note("n3")),
+            Err(NotifyError::RateLimited)
+        );
+    }
+
+    #[test]
+    fn countdown_reminder_missed_while_off_fires_once_after_a_restart_at_ten() {
+        // 目標日 09:00 的提醒（逾時 86400 秒），電腦 09:00 關著、10:00 開機
+        let nine = 1_800_000_000_000;
+        let mut c = NotifyCenter::new(NotifyStore::default(), nine - 3_600_000);
+        let reminder = Notification {
+            title: "發表會就是今天".into(),
+            body: "你倒數的日子到了。".into(),
+            urgency: Urgency::Normal,
+            on_click: ClickAction::RevealWidget,
+            expires_after_secs: Some(86_400),
+        };
+        let saved = ScheduledNotification {
+            instance_key: "com.deskkit.countdown".into(),
+            id: "target-day".into(),
+            at_ms: nine,
+            notification: reminder,
+        };
+        assert!(c.schedule_entry(saved, nine - 3_600_000).is_ok());
+        let raw = c.to_store().to_json();
+        let ten = nine + 3_600_000;
+        let mut restarted = NotifyCenter::new(NotifyStore::from_json(&raw), ten);
+        // 小工具重新載入時不碰這一則（見倒數日的測試），啟動穩定期過後宿主補發一次
+        assert!(!restarted.poll(ten + 1_000));
+        assert!(restarted.poll(ten + STARTUP_HOLD_MS));
+        let out = restarted.take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].notification.title, "發表會就是今天");
+        assert!(!restarted.poll(ten + 60_000));
+        assert_eq!(restarted.take_outbox(), Vec::new(), "exactly once");
+    }
+
+    fn entry(id: &str, at_ms: u64, title: &str) -> ScheduledNotification {
+        ScheduledNotification {
+            instance_key: "com.deskkit.pomodoro".to_string(),
+            id: id.to_string(),
+            at_ms,
+            notification: note(title),
+        }
+    }
+
+    #[test]
+    fn fired_entries_are_saved_at_once_so_a_hard_kill_cannot_replay_them() {
+        let t0 = 1_800_000_000_000;
+        let mut c = NotifyCenter::new(NotifyStore::default(), t0);
+        assert!(
+            c.schedule_entry(entry("phase-end", t0 + 10_000, "a"), t0)
+                .is_ok()
+        );
+        assert!(c.take_save(t0 + SAVE_DEBOUNCE_MS).is_some());
+        let fire = t0 + 10_000;
+        assert!(c.poll(fire));
+        assert_eq!(c.take_outbox().len(), 1);
+        // 送出的同一輪就寫入（不等合併）：此時被強制結束，重新啟動也不會再送一次
+        assert_eq!(c.next_wake_ms(), Some(fire));
+        let saved = c.take_save(fire);
+        assert!(saved.is_some_and(|s| s.scheduled.is_empty()));
+        // 小工具造成的變更照常合併
+        assert!(
+            c.schedule_entry(entry("phase-end", fire + 60_000, "b"), fire)
+                .is_ok()
+        );
+        assert_eq!(c.take_save(fire + 1), None);
+    }
+
+    #[test]
+    fn unreadable_settings_turn_notifications_off_with_a_one_time_notice() {
+        let dir = std::env::temp_dir().join(format!(
+            "deskkit-notify-reset-{}-{}",
+            std::process::id(),
+            crate::current_unix_ms()
+        ));
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let path = dir.join(NOTIFY_FILE_NAME);
+        assert!(std::fs::write(&path, "").is_ok());
+        let (store, notice) = load_store(&path);
+        assert!(notice && !store.global_enabled);
+        assert!(path.with_extension("json.bad").exists());
+        // 使用者自己關掉的不提示
+        let off = NotifyStore {
+            global_enabled: false,
+            ..NotifyStore::default()
+        };
+        save_store(&path, &off);
+        assert_eq!(load_store(&path), (off, false));
+        assert!(std::fs::remove_file(&path).is_ok());
+        assert_eq!(
+            load_store(&path),
+            (NotifyStore::default(), false),
+            "missing file"
+        );
+        // 切換全域開關後提示消失
+        let mut c = NotifyCenter::new(store, 0);
+        c.reset_notice = true;
+        c.set_enabled(Some("com.deskkit.pomodoro"), false);
+        assert!(c.reset_notice);
+        c.set_enabled(None, true);
+        assert!(!c.reset_notice);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_identical_schedules_are_free_and_saves_are_debounced() {
+        let t0 = 1_800_000_000_000;
+        let mut c = NotifyCenter::new(NotifyStore::default(), t0);
+        assert_eq!(c.take_save(t0), None, "nothing changed");
+        assert!(
+            c.schedule_entry(entry("phase-end", t0 + 60_000, "a"), t0)
+                .is_ok()
+        );
+        // 合併等待期間不寫，主迴圈在到期時醒來寫一次
+        assert_eq!(c.take_save(t0 + SAVE_DEBOUNCE_MS - 1), None);
+        assert_eq!(c.next_wake_ms(), Some(t0 + SAVE_DEBOUNCE_MS));
+        // 每秒一次的相同排程：不扣額度、不寫檔
+        for s in 1..=120 {
+            assert!(
+                c.schedule_entry(entry("phase-end", t0 + 60_000, "a"), t0 + s * 1_000)
+                    .is_ok()
+            );
+            if s == 1 {
+                assert!(c.take_save(t0 + SAVE_DEBOUNCE_MS).is_some());
+            }
+        }
+        assert_eq!(
+            c.take_save(t0 + 200_000),
+            None,
+            "identical reschedules never write"
+        );
+        // 一秒內多次變更只寫一次
+        for i in 0..5 {
+            assert!(
+                c.schedule_entry(entry("phase-end", t0 + 90_000 + i, "a"), t0 + 300_000 + i)
+                    .is_ok()
+            );
+        }
+        assert!(c.cancel_entry("com.deskkit.pomodoro", "phase-end", t0 + 300_500));
+        assert!(!c.cancel_entry("com.deskkit.pomodoro", "phase-end", t0 + 300_600));
+        assert_eq!(c.take_save(t0 + 301_000), None);
+        let saved = c.take_save(t0 + 300_000 + SAVE_DEBOUNCE_MS);
+        assert!(saved.is_some_and(|s| s.scheduled.is_empty()));
+        assert_eq!(c.take_save(t0 + 400_000), None);
+        assert_eq!(c.next_wake_ms(), None, "nothing pending: no wakeups");
+    }
+
+    #[test]
+    fn schedule_churn_runs_out_of_budget_but_cancels_always_work() {
+        let t0 = 1_800_000_000_000;
+        let mut c = NotifyCenter::new(NotifyStore::default(), t0);
+        let mut granted = 0;
+        for s in 0..60u64 {
+            match c.schedule_entry(entry("tick", t0 + 600_000 + s, "a"), t0 + s * 100) {
+                Ok(()) => granted += 1,
+                Err(err) => assert_eq!(err, NotifyError::RateLimited),
+            }
+        }
+        assert_eq!(granted, 20);
+        assert!(c.cancel_entry("com.deskkit.pomodoro", "tick", t0 + 6_000));
+        // 額度用完時取消仍然有效；15 秒後可以再排
+        assert!(
+            c.schedule_entry(entry("tick", t0 + 700_000, "a"), t0 + 21_000)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn removed_or_unpermitted_instances_lose_their_schedules() {
+        let t0 = crate::current_unix_ms();
+        let h = handle(t0);
+        assert!(
+            h.schedule(origin("com.deskkit.pomodoro"), "a", t0 + 10_000, note("x"))
+                .is_ok()
+        );
+        assert!(
+            h.schedule(
+                origin("com.deskkit.pomodoro#2"),
+                "a",
+                t0 + 10_000,
+                note("x")
+            )
+            .is_ok()
+        );
+        h.lock().retain(|k| k == "com.deskkit.pomodoro", t0);
+        let saved = h.lock().to_store();
+        assert_eq!(saved.scheduled.len(), 1);
+        assert_eq!(saved.scheduled[0].instance_key, "com.deskkit.pomodoro");
+    }
+}

@@ -131,6 +131,84 @@ pub fn client_area_animations_enabled() -> bool {
     !ok || enabled.as_bool()
 }
 
+thread_local! {
+    /// 讀取系統偏好用的 `UISettings`（每個執行緒建立一次重複使用，不在每次通知時重建 WinRT 物件）
+    static UI_SETTINGS: Option<windows::UI::ViewManagement::UISettings> =
+        windows::UI::ViewManagement::UISettings::new().ok();
+}
+
+/// 讀取 `UISettings` 的某個系統色。
+fn ui_color(
+    settings: &windows::UI::ViewManagement::UISettings,
+    kind: windows::UI::ViewManagement::UIColorType,
+) -> Option<deskkit_common::ColorRgba> {
+    settings
+        .GetColorValue(kind)
+        .ok()
+        .map(|c| deskkit_common::system_prefs::color_from_argb_bytes(c.A, c.R, c.G, c.B))
+}
+
+/// 讀取 Windows 的強調色與淺一階（`UISettings` 的 `Accent`／`AccentLight1`）。
+///
+/// `UISettings` 不可用時改讀 `DwmGetColorizationColor`：那是 DWM 的著色色彩（可能已與透明度
+/// 混合），只是強調色的近似值，因此不提供淺一階。
+fn read_system_accent(
+    settings: Option<&windows::UI::ViewManagement::UISettings>,
+) -> (
+    Option<deskkit_common::ColorRgba>,
+    Option<deskkit_common::ColorRgba>,
+) {
+    use windows::UI::ViewManagement::UIColorType;
+    if let Some(accent) = settings.and_then(|s| ui_color(s, UIColorType::Accent)) {
+        let light = settings.and_then(|s| ui_color(s, UIColorType::AccentLight1));
+        return (Some(accent), light);
+    }
+    let mut argb = 0u32;
+    let mut opaque = BOOL(0);
+    // SAFETY: 兩個輸出指標都指向本函式堆疊上的有效變數。
+    let ok = unsafe {
+        windows::Win32::Graphics::Dwm::DwmGetColorizationColor(&raw mut argb, &raw mut opaque)
+    }
+    .is_ok();
+    (
+        ok.then(|| deskkit_common::system_prefs::color_from_dwm_argb(argb)),
+        None,
+    )
+}
+
+/// 一次讀取全部系統偏好（強調色、動畫效果、文字大小）。只在收到系統變更通知時呼叫。
+#[must_use]
+pub fn read_system_prefs() -> deskkit_common::system_prefs::SystemPrefs {
+    UI_SETTINGS.with(|settings| {
+        let settings = settings.as_ref();
+        let (system_accent, system_accent_light) = read_system_accent(settings);
+        let text_scale = settings
+            .and_then(|s| s.TextScaleFactor().ok())
+            .map_or(1.0, deskkit_common::system_prefs::sanitize_text_scale);
+        deskkit_common::system_prefs::SystemPrefs {
+            reduce_motion: !client_area_animations_enabled(),
+            system_accent,
+            system_accent_light,
+            text_scale,
+        }
+    })
+}
+
+/// 重新讀取系統偏好並更新全程式共用的快取；有改變時回傳 `true`。
+pub fn refresh_system_prefs() -> bool {
+    let prefs = read_system_prefs();
+    let changed = deskkit_common::system_prefs::store(prefs);
+    if changed {
+        tracing::info!(
+            reduce_motion = prefs.reduce_motion,
+            text_scale = prefs.text_scale,
+            has_accent = prefs.system_accent.is_some(),
+            "系統偏好已更新"
+        );
+    }
+    changed
+}
+
 /// 取得主螢幕工作區矩形（已排除工作列區域）。
 #[must_use]
 pub fn primary_monitor_work_area() -> RectI32 {

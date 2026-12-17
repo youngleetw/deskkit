@@ -11,6 +11,7 @@ pub mod http;
 mod local_time;
 pub mod secret_store;
 pub mod stocks;
+pub mod updates;
 
 use std::collections::BTreeMap;
 use std::path::Path;

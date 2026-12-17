@@ -32,10 +32,11 @@ members = [
     "widgets/widget-memory",
     "widgets/widget-countdown",
     "widgets/widget-time-progress",
+    "widgets/widget-launcher",
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 # 目前不發佈到 crates.io；cargo-deny 據此允許工作區內部的路徑相依不寫版本
 publish = false
 edition = "2024"
@@ -64,6 +65,9 @@ serde_json = "1.0"
 semver = { version = "1.0", features = ["serde"] }
 toml = "0.8"
 sha2 = "0.10"
+# 強化的 zip 讀寫（`.dkwidget` 與更新安裝包；兩者皆已是 wasmtime 相依樹的一員，不新增下載）
+miniz_oxide = "0.9"
+crc32fast = "1.5"
 # 外部連結與 http-fetch 目標的 WHATWG URL 解析（宿主端；小工具不依賴）
 url = "2.5"
 
@@ -80,6 +84,7 @@ windows-numerics = "0.2"
 
 # Windows Native API (Direct2D / DirectWrite / DirectComposition / Win32 / Shell / PDH / IPHelper)
 windows = { version = "0.61", features = [
+    "Data_Xml_Dom",
     "Foundation",
     "Foundation_Numerics",
     "Graphics",
@@ -89,6 +94,7 @@ windows = { version = "0.61", features = [
     "UI",
     "UI_Composition",
     "UI_Composition_Desktop",
+    "UI_Notifications",
     "UI_ViewManagement",
     "Wdk_Graphics_Direct3D",
     "Wdk_System_SystemInformation",
@@ -158,6 +164,10 @@ deskkit-telemetry = { path = "crates/deskkit-telemetry" }
 deskkit-connect = { path = "crates/deskkit-connect" }
 deskkit-runtime = { path = "crates/deskkit-runtime" }
 deskkit-sdk = { path = "crates/deskkit-sdk" }
+
+# 除錯版也最佳化縮圖磁碟快取的 Deflate（未最佳化時解壓一張縮圖要數毫秒，量測失真）
+[profile.dev.package.miniz_oxide]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

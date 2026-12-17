@@ -1,0 +1,272 @@
+{
+  "schema": 1,
+  "label": "Wave 11H round 2 (release)",
+  "git": "976849c+round2 (worktree)",
+  "exe": "deskkit-app-after7.exe (cargo build --release)",
+  "exe_sha256_16": "22e9cda079d317e7",
+  "runs": 5,
+  "seconds": 60,
+  "measured": "2026-12-17 23:44",
+  "interleaved_with": [
+    "bd4ef10+instrument-bd4ef10.py"
+  ],
+  "machine": {
+    "cpu": "Intel64 Family 6 Model 158 Stepping 13, GenuineIntel",
+    "os_build": 26300,
+    "monitors": 1,
+    "widgets": 3
+  },
+  "scenarios": {
+    "idle": {
+      "wakeups_per_min.ui_total": {
+        "median": 61,
+        "min": 61,
+        "max": 61.01
+      },
+      "wakeups_per_min.ui_timeout": {
+        "median": 1,
+        "min": 1,
+        "max": 1
+      },
+      "wakeups_per_min.ui_vsync": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "frames_per_min": {
+        "median": 55,
+        "min": 50,
+        "max": 60
+      },
+      "cpu_ms_per_min": {
+        "median": 171.88,
+        "min": 125.01,
+        "max": 296.93
+      },
+      "cycles_per_min_m": {
+        "median": 1298.59,
+        "min": 1181.68,
+        "max": 1430.43
+      },
+      "private_mib_end": {
+        "median": 28.32,
+        "min": 27.28,
+        "max": 31.35
+      },
+      "private_mib_growth": {
+        "median": -1.688,
+        "min": -2.578,
+        "max": -1.176
+      },
+      "frame_us.wasm_p95": {
+        "median": 66,
+        "min": 63,
+        "max": 99
+      },
+      "frame_us.draw_p95": {
+        "median": 1769,
+        "min": 1701,
+        "max": 2070
+      },
+      "cold_start_ms": {
+        "median": 148.82,
+        "min": 136.65,
+        "max": 179.3
+      },
+      "io.file_writes": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "io.icon_queries": {
+        "median": 2,
+        "min": 2,
+        "max": 2
+      },
+      "io.icon_raw_win_events": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "objects.threads": {
+        "median": 20,
+        "min": 19,
+        "max": 21
+      },
+      "context_switches_per_sec": {
+        "median": 78.91,
+        "min": 56.76,
+        "max": 101.05
+      }
+    },
+    "hidden": {
+      "wakeups_per_min.ui_total": {
+        "median": 1,
+        "min": 1,
+        "max": 1
+      },
+      "wakeups_per_min.ui_timeout": {
+        "median": 1,
+        "min": 1,
+        "max": 1
+      },
+      "wakeups_per_min.ui_vsync": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "frames_per_min": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "cpu_ms_per_min": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "cycles_per_min_m": {
+        "median": 10.81,
+        "min": 10.36,
+        "max": 11.19
+      },
+      "private_mib_end": {
+        "median": 29.23,
+        "min": 28.55,
+        "max": 29.47
+      },
+      "private_mib_growth": {
+        "median": -0.098,
+        "min": -0.098,
+        "max": -0.094
+      },
+      "frame_us.wasm_p95": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "frame_us.draw_p95": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "cold_start_ms": {
+        "median": 138.74,
+        "min": 135.12,
+        "max": 188.04
+      },
+      "io.file_writes": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "io.icon_queries": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "io.icon_raw_win_events": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "objects.threads": {
+        "median": 14,
+        "min": 14,
+        "max": 15
+      },
+      "context_switches_per_sec": {
+        "median": 10.09,
+        "min": 6.58,
+        "max": 12.76
+      }
+    },
+    "manager": {
+      "wakeups_per_min.ui_total": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "wakeups_per_min.ui_timeout": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "wakeups_per_min.ui_vsync": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "wakeups_per_min.manager_tick": {
+        "median": 64.37,
+        "min": 64.14,
+        "max": 64.41
+      },
+      "frames_per_min": {
+        "median": 57.3,
+        "min": 56.3,
+        "max": 59.4
+      },
+      "cpu_ms_per_min": {
+        "median": 172.86,
+        "min": 78.59,
+        "max": 314.13
+      },
+      "cycles_per_min_m": {
+        "median": 1333.83,
+        "min": 1319.32,
+        "max": 1376.49
+      },
+      "private_mib_end": {
+        "median": 48.57,
+        "min": 44.14,
+        "max": 59.86
+      },
+      "private_mib_growth": {
+        "median": -49.965,
+        "min": -55.805,
+        "max": -41.602
+      },
+      "frame_us.wasm_p95": {
+        "median": 78,
+        "min": 61,
+        "max": 97
+      },
+      "frame_us.draw_p95": {
+        "median": 1762,
+        "min": 1743,
+        "max": 1811
+      },
+      "cold_start_ms": {
+        "median": 147.49,
+        "min": 143.16,
+        "max": 158.96
+      },
+      "io.file_writes": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "io.icon_queries": {
+        "median": 2,
+        "min": 2,
+        "max": 2
+      },
+      "io.icon_raw_win_events": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "objects.threads": {
+        "median": 21,
+        "min": 20,
+        "max": 22
+      },
+      "context_switches_per_sec": {
+        "median": 108.37,
+        "min": 101.25,
+        "max": 117.01
+      }
+    }
+  }
+}

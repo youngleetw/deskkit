@@ -8,6 +8,16 @@
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// 行程啟動以來經 [`write_synced`] 落盤（`sync_all`）的檔案次數（效能報告 `io.file_writes` 使用）。
+static SYNCED_WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// 行程啟動以來經 [`write_synced`] 落盤的檔案次數（含暫存檔與備份；每次都是一次 `FlushFileBuffers`）。
+#[must_use]
+pub fn synced_write_count() -> u64 {
+    SYNCED_WRITES.load(Ordering::Relaxed)
+}
 
 /// 在 `path` 後面加上後綴（`a.toml` → `a.toml<suffix>`）。
 #[must_use]
@@ -28,6 +38,7 @@ pub fn backup_path(path: &Path) -> PathBuf {
 /// # Errors
 /// 建立、寫入或同步失敗時回傳 I/O 錯誤。
 pub fn write_synced(path: &Path, data: &[u8]) -> io::Result<()> {
+    SYNCED_WRITES.fetch_add(1, Ordering::Relaxed);
     let mut file = fs::File::create(path)?;
     file.write_all(data)?;
     file.sync_all()

@@ -58,6 +58,8 @@ use crate::typography::{FontSystem, soften_weight};
 use crate::wallpaper::WallpaperBlurCache;
 use crate::{ButtonVisualState, RenderError, RenderPacket};
 
+mod tile_paint;
+
 /// 快取之 `IDWriteTextFormat` 查表鍵（含選配自訂字族，切換字型即時生效）。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TextFormatKey {
@@ -155,6 +157,8 @@ pub struct PaintResourceCache {
     active_font_family: std::cell::RefCell<String>,
     /// 自訂字型縮放後的字級快取（見 [`fit_custom_font_size`]）
     fitted_sizes: std::cell::RefCell<HashMap<FitKey, f32>>,
+    /// 圖示磚點陣圖示的 GPU 點陣圖快取（見 `tile_paint`）
+    tile_bitmaps: std::cell::RefCell<tile_paint::TileBitmapCache>,
 }
 
 /// [`fit_custom_font_size`] 的快取鍵。
@@ -223,6 +227,7 @@ impl PaintResourceCache {
             text_shadow_alpha: std::cell::Cell::new(0.0),
             active_font_family: std::cell::RefCell::new(String::new()),
             fitted_sizes: std::cell::RefCell::new(HashMap::new()),
+            tile_bitmaps: std::cell::RefCell::new(tile_paint::TileBitmapCache::default()),
         }
     }
 
@@ -483,6 +488,18 @@ pub struct WidgetSurface {
     dcomp_surface: IDCompositionSurface,
     width_px: u32,
     height_px: u32,
+    /// 視覺物件的不透明度介面（[`Self::set_composition_motion`] 第一次使用時取得並快取）
+    motion: CompositionMotion,
+}
+
+/// [`WidgetSurface`] 的 DirectComposition 動態支援（第一次使用時判斷，之後沿用）。
+enum CompositionMotion {
+    /// 還沒用過
+    Unknown,
+    /// 可用：`IDCompositionVisual3`（`SetOpacity2`）
+    Ready(windows::Win32::Graphics::DirectComposition::IDCompositionVisual3),
+    /// 不支援或曾經失敗：呼叫端改以 Direct2D 逐幀重畫
+    Unsupported,
 }
 
 impl WidgetSurface {
@@ -530,6 +547,7 @@ impl WidgetSurface {
                 dcomp_surface,
                 width_px: w,
                 height_px: h,
+                motion: CompositionMotion::Unknown,
             })
         }
     }
@@ -569,6 +587,81 @@ impl WidgetSurface {
             self.height_px = h;
             Ok(())
         }
+    }
+
+    /// 以 DirectComposition 設定整個表面的不透明度與 2D 轉換（實體像素；**不呼叫 `Commit()`**）。
+    /// 桌面輕量提示的進場、退場以它做位移、縮放與淡入淡出，內容不必逐幀重畫（`FP-100`）。
+    ///
+    /// # Errors
+    /// 視覺物件不支援 `IDCompositionVisual3`（不透明度）或設定失敗時回傳 [`RenderError`]；呼叫端
+    /// 應改回以 Direct2D 逐幀重畫。
+    pub fn set_composition_motion(
+        &mut self,
+        opacity: f32,
+        transform: &Matrix3x2,
+    ) -> Result<(), RenderError> {
+        use windows::Win32::Graphics::DirectComposition::IDCompositionVisual3;
+        use windows::core::Interface;
+        if matches!(self.motion, CompositionMotion::Unknown) {
+            let visual3: windows::core::Result<IDCompositionVisual3> = self.dcomp_visual.cast();
+            self.motion = visual3.map_or(CompositionMotion::Unsupported, CompositionMotion::Ready);
+        }
+        let visual3 = match &self.motion {
+            CompositionMotion::Ready(v) => v.clone(),
+            CompositionMotion::Unknown | CompositionMotion::Unsupported => {
+                return Err(RenderError::DeviceInit(
+                    "IDCompositionVisual3 unavailable".to_string(),
+                ));
+            }
+        };
+        // SAFETY: `dcomp_visual` 與 `visual3`（同一個視覺物件）於 `self` 存活期間有效；只設定屬性，
+        // 下一次 `Commit()` 才生效。
+        let result = unsafe {
+            visual3
+                .SetOpacity2(opacity.clamp(0.0, 1.0))
+                .map_err(|e| classify_dx_error("SetOpacity2(toast)", &e))
+                .and_then(|()| {
+                    self.dcomp_visual
+                        .SetTransform2(std::ptr::from_ref(transform))
+                        .map_err(|e| classify_dx_error("SetTransform2(toast)", &e))
+                })
+        };
+        if result.is_err() {
+            // 盡量還原成不透明、沒有轉換（呼叫端改以 Direct2D 重畫），之後不再嘗試
+            let identity = IDENTITY_TRANSFORM;
+            // SAFETY: 同上；`identity` 在呼叫期間存活。
+            unsafe {
+                let _ = visual3.SetOpacity2(1.0);
+                let _ = self.dcomp_visual.SetTransform2(&raw const identity);
+            }
+            self.motion = CompositionMotion::Unsupported;
+        }
+        result
+    }
+
+    /// 桌面輕量提示這一幀的進退場動態（[`crate::toast::composition_matrix`]；**不呼叫 `Commit()`**）。
+    ///
+    /// # Errors
+    /// 見 [`Self::set_composition_motion`]。
+    pub fn apply_toast_motion(
+        &mut self,
+        motion: crate::toast::ToastMotion,
+        body: (f32, f32),
+        dpi_scale: f32,
+    ) -> Result<(), RenderError> {
+        let [m11, m12, m21, m22, m31, m32] =
+            crate::toast::composition_matrix(motion, body, dpi_scale);
+        self.set_composition_motion(
+            motion.alpha,
+            &Matrix3x2 {
+                M11: m11,
+                M12: m12,
+                M21: m21,
+                M22: m22,
+                M31: m31,
+                M32: m32,
+            },
+        )
     }
 
     /// 繪製單幀至 `IDCompositionSurface`（**不呼叫 `Commit()`**，由呼叫端畫完所有變動小工具後統一 `gpu.commit()`）。
@@ -1338,6 +1431,7 @@ unsafe fn draw_packet_into_context(
                     primitive,
                     &palette,
                     &packet.button_states,
+                    packet.tile_images.as_deref(),
                 )?;
             }
             Ok(())
@@ -1384,6 +1478,16 @@ unsafe fn draw_packet_into_context(
     }
 }
 
+/// 按鈕目前的 `(懸停, 按壓)` 進度（`0.0..=1.0`）；沒有互動狀態時為 `(0, 0)`。
+fn button_visual_state(button_states: &[ButtonVisualState], action_id: &str) -> (f32, f32) {
+    button_states
+        .iter()
+        .find(|b| b.action_id == action_id)
+        .map_or((0.0, 0.0), |b| {
+            (b.hover.clamp(0.0, 1.0), b.press.clamp(0.0, 1.0))
+        })
+}
+
 /// 由卡片調色盤推導圖示繪製表面語境（高對比強制單色；淺色／高霧白卡自動切換深對比雲色）。
 fn icon_surface_for(palette: &ThemePalette) -> IconSurface {
     let text_luma = palette.text_primary.r * 0.299
@@ -1403,8 +1507,30 @@ unsafe fn draw_primitive(
     primitive: &DrawPrimitive,
     palette: &ThemePalette,
     button_states: &[ButtonVisualState],
+    tile_images: Option<&crate::TileImages>,
 ) -> Result<(), RenderError> {
     let icon_surface = icon_surface_for(palette);
+    // 圖示磚按鈕（啟動器等 App 圖示網格）由獨立模組繪製
+    if let PrimitiveKind::Button {
+        action_id,
+        label,
+        icon: Some(icon),
+    } = &primitive.kind
+    {
+        if let Some(tile) = deskkit_common::tile_icon::TileIcon::parse(icon) {
+            let (hover, press) = button_visual_state(button_states, action_id);
+            let draw = tile_paint::TileDraw {
+                primitive,
+                tile: &tile,
+                label,
+                hover,
+                press,
+                image: tile_images.and_then(|images| images.get(action_id)),
+            };
+            // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
+            return unsafe { tile_paint::draw_tile(ctx, gpu, resources, palette, &draw) };
+        }
+    }
     // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
     unsafe {
         match &primitive.kind {
@@ -1785,12 +1911,7 @@ unsafe fn draw_primitive(
                 label,
                 icon,
             } => {
-                let (hover, press) = button_states
-                    .iter()
-                    .find(|b| b.action_id == *action_id)
-                    .map_or((0.0, 0.0), |b| {
-                        (b.hover.clamp(0.0, 1.0), b.press.clamp(0.0, 1.0))
-                    });
+                let (hover, press) = button_visual_state(button_states, action_id);
                 // 按壓時整顆按鈕等比縮到 0.96（Apple 觸控回饋），無描邊純填色
                 let shrink_x = press * primitive.width * 0.02;
                 let shrink_y = press * primitive.height * 0.02;
@@ -3051,11 +3172,23 @@ pub fn balance_wrap(text: &str) -> bool {
     !text.contains('\n')
 }
 
+/// 單位轉換（DirectComposition 動態失敗時還原用）。
+const IDENTITY_TRANSFORM: Matrix3x2 = Matrix3x2 {
+    M11: 1.0,
+    M12: 0.0,
+    M21: 0.0,
+    M22: 1.0,
+    M31: 0.0,
+    M32: 0.0,
+};
+
 /// 一則桌面輕量提示的繪圖快取（`FP-69`）：本體的圓角幾何與三段文字版面，在這則提示顯示期間
 /// 不變，第一幀建立後每幀重用（淡入淡出、懸停只改顏色與不透明度）。每次顯示新的提示時換一個新的。
 #[derive(Default)]
 pub struct ToastDrawCache {
     inner: std::cell::RefCell<Option<ToastCached>>,
+    /// 降低飽和度的桌布裁切（`FP-110`；第一幀建立，之後每幀重用）
+    crop: std::cell::RefCell<Option<crate::toast_crop::CachedCrop>>,
 }
 
 /// [`ToastDrawCache`] 的內容。
@@ -3107,6 +3240,10 @@ impl std::fmt::Debug for ToastDrawCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ToastDrawCache")
             .field("built", &self.inner.borrow().is_some())
+            .field(
+                "crop",
+                &self.crop.borrow().as_ref().map(|c| c.get().is_some()),
+            )
             .finish()
     }
 }
@@ -3193,12 +3330,13 @@ fn build_toast_cached(
         detail: brush()?,
     };
     let mut shadow = Vec::new();
+    let depth = packet.material.shadow;
     for (blur, offset_y, total_alpha, steps) in [(10.0, 3.0, 0.30, 10), (2.0, 0.5, 0.16, 3)] {
         for (color, rr) in shadow_layers(
             (l.width, l.height, l.radius),
             blur,
             offset_y,
-            total_alpha,
+            total_alpha * depth,
             steps,
         ) {
             // SAFETY: 同上。
@@ -3273,6 +3411,38 @@ fn single_line_layout(
     }
 }
 
+/// 提示本體在自模糊桌布快取中的來源矩形（快取像素）。
+fn toast_wallpaper_source(
+    wp: &WallpaperBlurCache,
+    packet: &crate::toast::ToastPacket<'_>,
+) -> D2D_RECT_F {
+    let scale = packet.dpi_scale.max(0.5);
+    let l = packet.layout;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    wp.source_rect_for_window(
+        packet.screen_origin_px.0,
+        packet.screen_origin_px.1,
+        (l.width * scale).round().max(1.0) as u32,
+        (l.height * scale).round().max(1.0) as u32,
+    )
+}
+
+/// 建立提示本體那一塊降低飽和度的桌布裁切（失敗時 `None`：改畫原本的裁切）。
+///
+/// # Safety
+/// 呼叫端必須位於有效的 `BeginDraw` / `EndDraw` 區間內，且沒有推入的圖層或裁切。
+unsafe fn toast_wallpaper_crop(
+    ctx: &ID2D1DeviceContext,
+    wp: &WallpaperBlurCache,
+    packet: &crate::toast::ToastPacket<'_>,
+) -> Option<crate::toast_crop::DesaturatedCrop> {
+    let src = toast_wallpaper_source(wp, packet);
+    // SAFETY: 呼叫端保證位於有效繪製區間且沒有推入圖層。
+    let crop =
+        unsafe { crate::toast_crop::desaturated_crop(ctx, wp, src, packet.material.saturation) };
+    crop.ok()
+}
+
 /// 繪製桌面輕量提示（`FP-69`）：柔和投影、自模糊桌布上的深色半透明膠囊、白字與強調色的「復原」。
 /// 原點為表面左上角；本體內縮 [`crate::toast::SHADOW_OUTSET`]（外擴邊只畫投影，命中測試一律透傳）。
 ///
@@ -3303,6 +3473,30 @@ unsafe fn draw_toast_into(
         if alpha <= 0.004 {
             return Ok(());
         }
+        // 降低飽和度的桌布裁切：要切換繪製目標，必須在推入任何圖層之前建立（每則提示一次）
+        let fresh_crop;
+        let borrowed_crop;
+        let crop = match (wallpaper, packet.high_contrast) {
+            (Some(wp), None) => {
+                if let Some(cache) = packet.cache {
+                    if cache.crop.borrow().is_none() {
+                        let built = toast_wallpaper_crop(ctx, wp, packet).map_or(
+                            crate::toast_crop::CachedCrop::Unavailable,
+                            crate::toast_crop::CachedCrop::Ready,
+                        );
+                        *cache.crop.borrow_mut() = Some(built);
+                    }
+                    borrowed_crop = cache.crop.borrow();
+                    borrowed_crop
+                        .as_ref()
+                        .and_then(crate::toast_crop::CachedCrop::get)
+                } else {
+                    fresh_crop = toast_wallpaper_crop(ctx, wp, packet);
+                    fresh_crop.as_ref()
+                }
+            }
+            _ => None,
+        };
         let mut base = Matrix3x2::identity();
         ctx.GetTransform(&raw mut base);
         let outset = crate::toast::SHADOW_OUTSET;
@@ -3318,7 +3512,7 @@ unsafe fn draw_toast_into(
                 M31: 0.0,
                 M32: 0.0,
             }
-            * Matrix3x2::translation(cx, cy + packet.offset_y);
+            * Matrix3x2::translation(cx + packet.offset_x, cy + packet.offset_y);
         ctx.SetTransform(&(entrance * Matrix3x2::translation(outset, outset) * base));
         let opacity_layer = D2D1_LAYER_PARAMETERS1 {
             contentBounds: D2D_RECT_F {
@@ -3335,7 +3529,7 @@ unsafe fn draw_toast_into(
             layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
         };
         ctx.PushLayer(&raw const opacity_layer, None);
-        let result = draw_toast_body(ctx, gpu, resources, packet, wallpaper);
+        let result = draw_toast_body(ctx, gpu, resources, packet, (wallpaper, crop));
         ctx.PopLayer();
         ctx.SetTransform(&raw const base);
         result
@@ -3351,7 +3545,10 @@ unsafe fn draw_toast_body(
     gpu: &SharedGpuDevice,
     resources: &PaintResourceCache,
     packet: &crate::toast::ToastPacket<'_>,
-    wallpaper: Option<&WallpaperBlurCache>,
+    (wallpaper, crop): (
+        Option<&WallpaperBlurCache>,
+        Option<&crate::toast_crop::DesaturatedCrop>,
+    ),
 ) -> Result<(), RenderError> {
     let l = packet.layout;
     let body = D2D1_ROUNDED_RECT {
@@ -3403,30 +3600,35 @@ unsafe fn draw_toast_body(
                 layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
             };
             ctx.PushLayer(&raw const mask, None);
-            let scale = packet.dpi_scale.max(0.5);
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let src = wp.source_rect_for_window(
-                packet.screen_origin_px.0,
-                packet.screen_origin_px.1,
-                (l.width * scale).round().max(1.0) as u32,
-                (l.height * scale).round().max(1.0) as u32,
-            );
-            ctx.DrawBitmap(
-                wp.bitmap(),
-                Some(&raw const body.rect),
-                1.0,
-                D2D1_INTERPOLATION_MODE_LINEAR,
-                Some(&raw const src),
-                None,
-            );
+            // 降低飽和度的裁切（`FP-110`）；建立失敗時退回原本的裁切
+            if let Some(crop) = crop {
+                ctx.DrawBitmap(
+                    &crop.bitmap,
+                    Some(&raw const body.rect),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    Some(&raw const crop.source),
+                    None,
+                );
+            } else {
+                let src = toast_wallpaper_source(wp, packet);
+                ctx.DrawBitmap(
+                    wp.bitmap(),
+                    Some(&raw const body.rect),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    Some(&raw const src),
+                    None,
+                );
+            }
             ctx.PopLayer();
             let mut owned = mask;
             std::mem::ManuallyDrop::drop(&mut owned.geometricMask);
             std::mem::ManuallyDrop::drop(&mut owned.opacityBrush);
-            // 鮮豔的桌布上也維持中性的深灰（不偏藍、偏紅）
-            crate::toast::TINT_OVER_WALLPAPER
+            // 鮮豔的桌布上也維持中性（不偏藍、偏紅）
+            packet.material.tint_over_wallpaper
         } else {
-            crate::toast::TINT_SOLID
+            packet.material.tint_solid
         };
         let b = &cached.brushes;
         ctx.FillGeometry(shape, set_brush(&b.tint, tint), None);
@@ -3434,7 +3636,7 @@ unsafe fn draw_toast_body(
         let edge = if let Some(hc) = packet.high_contrast {
             hc.window_text
         } else {
-            ColorRgba::new(0.0, 0.0, 0.0, 0.28)
+            packet.material.edge
         };
         ctx.DrawRoundedRectangle(&raw const body, set_brush(&b.edge, edge), 1.0, None);
         if packet.high_contrast.is_none() {
@@ -3448,7 +3650,7 @@ unsafe fn draw_toast_body(
                 radiusX: (l.radius - 1.0).max(0.0),
                 radiusY: (l.radius - 1.0).max(0.0),
             };
-            let rim = set_brush(&b.rim, ColorRgba::new(1.0, 1.0, 1.0, 0.12));
+            let rim = set_brush(&b.rim, packet.material.rim);
             ctx.DrawRoundedRectangle(&raw const inner, rim, 0.5, None);
         }
         draw_toast_texts(ctx, packet, cached);
@@ -3466,19 +3668,19 @@ unsafe fn draw_toast_texts(
     cached: &ToastCached,
 ) {
     let l = packet.layout;
-    // 深色材質上的系統藍（macOS 深色模式 `systemBlue`）；高對比用系統的連結色。按住時文字變淡
-    let accent = match packet.high_contrast {
-        Some(hc) => hc.hot_light,
-        None => crate::toast::ACCENT,
-    };
-    let accent = if packet.action_pressed {
-        ColorRgba { a: 0.55, ..accent }
-    } else {
-        accent
+    // 材質的強調色（懸停、按住時膠囊與文字一起改變，對比維持 ≥ 4.5:1，見 `toast::action_colors`）；
+    // 高對比用系統的連結色、不畫膠囊
+    let (pill, accent) = match packet.high_contrast {
+        Some(hc) => (None, hc.hot_light),
+        None => crate::toast::action_colors(
+            &packet.material,
+            packet.action_hover,
+            packet.action_pressed,
+        ),
     };
     let text = packet
         .high_contrast
-        .map_or(crate::toast::TEXT, |hc| hc.window_text);
+        .map_or(packet.material.text, |hc| hc.window_text);
     let brushes = &cached.brushes;
     let at = |r: crate::toast::ToastRect| Vector2 {
         X: r.left,
@@ -3510,29 +3712,26 @@ unsafe fn draw_toast_texts(
             );
         }
         if let (Some(action), Some(label)) = (l.action, cached.action.as_ref()) {
-            if (packet.action_hover || packet.action_pressed) && packet.high_contrast.is_none() {
+            if let (Some((r, radius)), Some(pill_color)) = (crate::toast::action_pill(l), pill) {
+                // 與本體同心的膠囊（上、下、右緣內縮 5 DIP），「復原」置中
                 let pill = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
-                        left: action.left - 8.0,
-                        top: mid - 12.0,
-                        right: action.right + 8.0,
-                        bottom: mid + 12.0,
+                        left: r.left,
+                        top: r.top,
+                        right: r.right,
+                        bottom: r.bottom,
                     },
-                    radiusX: 12.0,
-                    radiusY: 12.0,
+                    radiusX: radius,
+                    radiusY: radius,
                 };
-                let a = if packet.action_pressed { 0.16 } else { 0.10 };
-                ctx.FillRoundedRectangle(
-                    &raw const pill,
-                    set_brush(&brushes.pill, ColorRgba::new(1.0, 1.0, 1.0, a)),
-                );
+                ctx.FillRoundedRectangle(&raw const pill, set_brush(&brushes.pill, pill_color));
             }
             ctx.DrawTextLayout(at(action), label, set_brush(&brushes.accent, accent), none);
         }
         if let (Some(detail), Some(layout)) = (l.detail, cached.detail.as_ref()) {
             let color = packet
                 .high_contrast
-                .map_or(crate::toast::DETAIL_TEXT, |hc| hc.window_text);
+                .map_or(packet.material.detail, |hc| hc.window_text);
             // 說明是多行文字：不套單行的 em 框修正
             let origin = Vector2 {
                 X: detail.left,

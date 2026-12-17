@@ -1,9 +1,10 @@
 [widget]
 id = "com.deskkit.countdown"
 name = "倒數日"
-version = "0.1.0"
-min_host_version = "0.1.0"
-wit_version = "0.2.0"
+version = "0.2.0"
+# 需要 WIT 0.2.1（通知）：v0.6.0 是第一個內含它的版本，更早的 DeskKit 依 wit_version 拒絕載入。
+min_host_version = "0.6.0"
+wit_version = "0.2.1"
 sizes = ["small_2x2", "medium_4x2"]
 default_size = "small_2x2"
 description = "距離重要日子還有幾天；未設定日期時自動倒數到下一個元旦"
@@ -15,6 +16,8 @@ category = "time"
 telemetry = []
 network_http = []
 filesystem = "none"
+notifications = true
+notifications_usage = "目標日當天早上 9 點提醒你"
 
 [refresh]
 mode = "on_wakeup"

@@ -27,7 +27,7 @@ Invoke-Checked "[3/4] 執行單元與整合測試 (cargo test)..." {
     cargo test --workspace
 }
 
-Invoke-Checked "[4/4] 檢查 SDK 與全部 21 個官方小工具之 WASM 目標相容性..." {
+Invoke-Checked "[4/4] 檢查 SDK 與全部 22 個官方小工具之 WASM 目標相容性..." {
     cargo check `
         -p deskkit-common `
         -p deskkit-sdk `
@@ -52,6 +52,7 @@ Invoke-Checked "[4/4] 檢查 SDK 與全部 21 個官方小工具之 WASM 目標�
         -p widget-memory `
         -p widget-countdown `
         -p widget-time-progress `
+        -p widget-launcher `
         --target wasm32-unknown-unknown
 }
 

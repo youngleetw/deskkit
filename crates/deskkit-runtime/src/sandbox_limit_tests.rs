@@ -453,3 +453,73 @@ fn same_id_and_version_with_new_code_gets_a_fresh_component() {
         Err(RuntimeError::UntrustedArtifact(_))
     ));
 }
+
+#[test]
+fn ephemeral_instances_share_the_cache_but_never_add_to_it_or_touch_disk() {
+    let root = temp_data_root("ephemeral");
+    let host =
+        WasmComponentHost::with_data_root(SandboxLimits::default(), root.clone()).expect("host");
+    let msha = sha256_hex(b"manifest");
+    let wat = host_api_wat();
+    let cwasm = host
+        .precompile_component(wat.as_bytes())
+        .expect("precompile");
+    host.trust_artifact("com.example.hostapi", &sha256_hex(&cwasm), &msha);
+
+    // 快取未命中：可以用，但不放進共用快取（關閉小工具庫後程式碼頁隨實例歸還）
+    let mut preview = host
+        .instantiate_precompiled_ephemeral(host_api_manifest(), &msha, || Ok(cwasm.clone()))
+        .expect("ephemeral");
+    preview.on_init("").expect("init");
+    assert!(preview.on_wakeup(1000).expect("kv-set").0);
+    preview.on_suspend();
+    assert_eq!(preview.kv_disk_writes(), 0, "預覽的 KV 只在記憶體");
+    assert!(!root.join("com.example.hostapi").exists());
+    assert_eq!(host.cached_component_count("com.example.hostapi"), 0);
+    drop(preview);
+
+    // 桌面實例載入後放進快取；之後的預覽直接命中，不會多一份
+    let resident = host
+        .instantiate_precompiled_cached(host_api_manifest(), &msha, || Ok(cwasm.clone()))
+        .expect("resident");
+    assert_eq!(host.cached_component_count("com.example.hostapi"), 1);
+    let hit = host
+        .instantiate_precompiled_ephemeral(host_api_manifest(), &msha, || Ok(cwasm.clone()))
+        .expect("ephemeral hit");
+    assert_eq!(hit.code_sha256(), resident.code_sha256());
+    assert_eq!(host.cached_component_count("com.example.hostapi"), 1);
+
+    // 信任檢查一樣嚴格
+    assert!(matches!(
+        host.instantiate_precompiled_ephemeral(host_api_manifest(), &sha256_hex(b"x"), || Ok(
+            cwasm.clone()
+        )),
+        Err(RuntimeError::UntrustedArtifact(_))
+    ));
+    drop((hit, resident));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// WIT 0.2.1（`FP-34` 通知介面）之後，以 0.2.0 建置、AOT 預編譯成 `.cwasm` 的元件照常載入：
+/// 匯入 `deskkit:widget/host-api@0.2.0` 由 `wasmtime` 的 `SemVer` 相容比對交給宿主的 0.2.1 實作。
+#[test]
+fn widget_built_against_wit_0_2_0_still_loads_from_cwasm_on_the_0_2_1_host() {
+    assert!(HOST_API_HEAD.contains("deskkit:widget/host-api@0.2.0"));
+    assert_eq!(
+        deskkit_common::host_wit_version(),
+        deskkit_common::semver::Version::new(0, 2, 1)
+    );
+    let host = WasmComponentHost::new(SandboxLimits::default()).expect("host");
+    let cwasm = host
+        .precompile_component(host_api_wat().as_bytes())
+        .expect("AOT precompile of a 0.2.0 component");
+    let manifest = host_api_manifest();
+    let msha = sha256_hex(b"manifest");
+    host.trust_artifact(&manifest.widget.id, &sha256_hex(&cwasm), &msha);
+    let mut widget = host
+        .instantiate_precompiled(manifest, &msha, &cwasm)
+        .expect("0.2.0 .cwasm must instantiate on the 0.2.1 host");
+    widget.on_init("").expect("init");
+    // on-wakeup 呼叫 0.2.0 的 kv-set：匯入真的接到宿主實作
+    assert!(widget.on_wakeup(1).expect("wakeup").0);
+}

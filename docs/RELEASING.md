@@ -3,7 +3,7 @@
 DeskKit 以 GitHub Releases 發佈。推送一個 `v*` 標籤，GitHub Actions 就會建置、打包並建立 Release；
 使用者以安裝腳本或手動下載 zip 安裝。
 
-> 現況（2026-12-17）：儲存庫已轉為公開開源，`v0.5.0` 經由本流程發佈（含 `bootstrap.ps1` 無 BOM 純 ASCII 啟動腳本）；
+> 現況（2026-12-18）：儲存庫已轉為公開開源，`v0.6.0` 經由本流程發佈（含 `bootstrap.ps1` 無 BOM 純 ASCII 啟動腳本）；
 > 驗證範圍與尚未驗證的項目記錄在 [ROADMAP_AND_PROGRESS.md](./ROADMAP_AND_PROGRESS.md)。
 > 執行檔目前仍沒有數位簽章，也還沒有 MSIX。
 
@@ -146,7 +146,7 @@ Windows 10/11 `supportedOS`、`asInvoker`）編進執行檔，不需要任何額
 | :--- | :--- |
 | 程式碼簽章（Azure Trusted Signing） | 沒有簽章時 SmartScreen 會警告，部分公司電腦會直接擋下 |
 | MSIX / Sparse 套件身分 | 目前以腳本安裝，沒有 Microsoft Store 或 winget 管道 |
-| 應用程式內自動更新 | 目前要重新執行安裝腳本 |
+| 應用程式內更新的信任根 | 已可在管理中心檢查並安裝更新（Wave 10），但 `.sha256` 與安裝包同源、發行檔沒有簽章；見 `FP-123` |
 | 小工具套件簽章 | `.cwasm` 載入時沒有驗證來源 |
 | ARM64 版本 | 只有 x64 |
 

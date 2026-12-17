@@ -8,7 +8,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -30,6 +30,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, PostThreadMessageW, WM_APP};
 use windows::core::{Interface, PCWSTR, w};
 
+use crate::desktop_icon_events::{IconEventSource, request_paused, request_reregister};
 use crate::grid::RectI32;
 use crate::host::{DesktopShellHandles, locate_desktop_shell};
 
@@ -179,9 +180,41 @@ pub fn enumerate_desktop_icon_rects(shell: Option<DesktopShellHandles>) -> Vec<R
     query_desktop_icon_layout(shell).map_or_else(Vec::new, |layout| layout.occupied_rects())
 }
 
+/// 行程啟動以來的桌面圖示查詢次數（效能報告 `io.icon_queries`）。
+static ICON_QUERIES: AtomicU64 = AtomicU64::new(0);
+/// 行程啟動以來桌面圖示查詢的累計耗時（微秒）。
+static ICON_QUERY_US: AtomicU64 = AtomicU64::new(0);
+
+/// 行程啟動以來的桌面圖示查詢統計：（次數, 累計耗時微秒）。
+#[must_use]
+pub fn icon_query_stats() -> (u64, u64) {
+    (
+        ICON_QUERIES.load(Ordering::Relaxed),
+        ICON_QUERY_US.load(Ordering::Relaxed),
+    )
+}
+
 /// 查詢桌面圖示的原始排列資訊；無法取得桌面檢視時回傳 `None`。
 #[must_use]
 pub fn query_desktop_icon_layout(shell: Option<DesktopShellHandles>) -> Option<DesktopIconLayout> {
+    let started = Instant::now();
+    let layout = query_desktop_icon_layout_uncounted(shell);
+    ICON_QUERIES.fetch_add(1, Ordering::Relaxed);
+    tracing::trace!(
+        icons = layout.as_ref().map(|l| l.positions.len()),
+        elapsed_us = started.elapsed().as_micros(),
+        "桌面圖示查詢"
+    );
+    ICON_QUERY_US.fetch_add(
+        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    layout
+}
+
+fn query_desktop_icon_layout_uncounted(
+    shell: Option<DesktopShellHandles>,
+) -> Option<DesktopIconLayout> {
     let _com_guard = ComScopeGuard::enter_sta()?;
 
     let handles = shell.or_else(|| locate_desktop_shell().ok());
@@ -291,15 +324,28 @@ const ICON_POLL_BASE: Duration = Duration::from_millis(2500);
 /// 長時間沒有變動時的最長輪詢間隔（指數退避上限）。使用者操作（拖移、重新排列、螢幕改變、
 /// 恢復顯示）都會立即查詢，因此閒置時拉長到 30 秒不影響反應速度，只減少對 Explorer 的跨行程呼叫。
 const ICON_POLL_MAX: Duration = Duration::from_secs(30);
+/// 桌面圖示事件（`SHChangeNotify` + `WinEvent`）都註冊成功時的保險輪詢間隔（`FP-13`）：
+/// 變動由事件即時觸發，定期查詢只為了萬一漏掉的事件。拖移、自動排列、排序與圖示大小改變是否
+/// 都會送出 `LOCATIONCHANGE`／`REORDER` 尚未在實機確認前，維持與沒有事件時的退避上限相同（30 秒），
+/// 漏掉的移動最晚 30 秒內補上（與事件化之前相同）。
+pub const ICON_POLL_WITH_EVENTS: Duration = ICON_POLL_MAX;
 /// 連續幾次沒有變動後開始拉長間隔。
 const STABLE_POLLS_BEFORE_BACKOFF: u32 = 4;
 /// 結束時等待查詢執行緒的上限；Explorer 卡住時不等它（行程結束時系統回收）。
 const WATCHER_STOP_GRACE: Duration = Duration::from_millis(300);
 
 /// 下一次輪詢間隔：有變動時回到基本間隔，連續沒有變動時逐步加倍到上限（純函式，可單元測試）。
+/// 事件來源運作中（`events_active`）時固定為 [`ICON_POLL_WITH_EVENTS`]。
 #[must_use]
-pub fn next_icon_poll_interval(current: Duration, changed: bool, stable_polls: u32) -> Duration {
-    if changed {
+pub fn next_icon_poll_interval(
+    current: Duration,
+    changed: bool,
+    stable_polls: u32,
+    events_active: bool,
+) -> Duration {
+    if events_active {
+        ICON_POLL_WITH_EVENTS
+    } else if changed {
         ICON_POLL_BASE
     } else if stable_polls >= STABLE_POLLS_BEFORE_BACKOFF {
         current.saturating_mul(2).min(ICON_POLL_MAX)
@@ -330,9 +376,26 @@ struct WatcherShared {
     cv: Condvar,
     /// `state.pending` 有值（讓 UI 執行緒每一幀免取鎖就能判斷）
     has_pending: AtomicBool,
+    /// 事件來源的兩種註冊都成功（定期查詢退到 [`ICON_POLL_WITH_EVENTS`]）
+    events_active: Arc<AtomicBool>,
+    /// 事件來源執行緒 ID（查詢失敗時由輪詢執行緒要求它重新註冊）
+    events_thread: Arc<AtomicU32>,
+    /// 最新的暫停要求（事件執行緒啟動前的要求也不會遺失）
+    events_paused: Arc<AtomicBool>,
 }
 
 impl WatcherShared {
+    /// 事件觸發的查詢要求（暫停或停止中忽略）。
+    fn request_unless_paused(&self) {
+        let mut st = self.lock();
+        if st.paused || st.stop {
+            return;
+        }
+        st.requested = st.requested.wrapping_add(1);
+        drop(st);
+        self.cv.notify_all();
+    }
+
     fn lock(&self) -> MutexGuard<'_, WatcherState> {
         // 狀態只含純資料：即使另一端在持鎖時 panic，資料仍一致，繼續使用
         self.state
@@ -351,6 +414,7 @@ impl WatcherShared {
 pub struct DesktopIconWatcher {
     shared: Arc<WatcherShared>,
     handle: Option<JoinHandle<()>>,
+    events: Option<IconEventSource>,
 }
 
 impl DesktopIconWatcher {
@@ -363,7 +427,18 @@ impl DesktopIconWatcher {
             state: Mutex::new(WatcherState::default()),
             cv: Condvar::new(),
             has_pending: AtomicBool::new(false),
+            events_active: Arc::new(AtomicBool::new(false)),
+            events_thread: Arc::new(AtomicU32::new(0)),
+            events_paused: Arc::new(AtomicBool::new(false)),
         });
+        // 事件驅動（`FP-13`）：桌面圖示變動時才查詢；暫停中忽略（恢復時本來就會查詢一次）
+        let shared_events = Arc::clone(&shared);
+        let events = IconEventSource::spawn(
+            move || shared_events.request_unless_paused(),
+            Arc::clone(&shared.events_active),
+            Arc::clone(&shared.events_thread),
+            Arc::clone(&shared.events_paused),
+        );
         let shared_bg = Arc::clone(&shared);
         let handle = thread::Builder::new()
             .name("deskkit-desktop-icons".to_string())
@@ -372,7 +447,17 @@ impl DesktopIconWatcher {
         if handle.is_none() {
             tracing::warn!("無法建立桌面圖示查詢執行緒；小工具將不會自動避開桌面圖示");
         }
-        Self { shared, handle }
+        Self {
+            shared,
+            handle,
+            events,
+        }
+    }
+
+    /// 桌面圖示事件是否正在運作（兩種註冊都成功）。
+    #[must_use]
+    pub fn events_active(&self) -> bool {
+        self.shared.events_active.load(Ordering::Acquire)
     }
 
     /// 要求盡快重新查詢一次（不等待結果；結果改變時由 [`Self::take_update`] 取得）。
@@ -438,12 +523,19 @@ impl DesktopIconWatcher {
             st.requested = st.requested.wrapping_add(1);
         }
         drop(st);
+        // 暫停中解除事件註冊：Explorer 的事件不再喚醒事件執行緒（恢復時重新註冊，監看執行緒會查詢一次）
+        request_paused(
+            &self.shared.events_thread,
+            &self.shared.events_paused,
+            paused,
+        );
         self.shared.cv.notify_all();
     }
 }
 
 impl Drop for DesktopIconWatcher {
     fn drop(&mut self) {
+        drop(self.events.take());
         self.shared.lock().stop = true;
         self.shared.cv.notify_all();
         if let Some(handle) = self.handle.take() {
@@ -501,6 +593,10 @@ fn watcher_loop(shared: &WatcherShared, ui_thread_id: u32) {
         // 可能阻塞（Explorer 忙碌）：只阻塞這條執行緒
         let layout = query_desktop_icon_layout(None);
 
+        if layout.is_none() {
+            // Explorer 可能已重新啟動：事件來源重新註冊（下一次事件迴圈處理）
+            request_reregister(&shared.events_thread);
+        }
         let mut st = shared.lock();
         st.completed = target;
         st.last_query_ok = layout.is_some();
@@ -530,7 +626,12 @@ fn watcher_loop(shared: &WatcherShared, ui_thread_id: u32) {
         } else {
             stable_polls.saturating_add(1)
         };
-        interval = next_icon_poll_interval(interval, changed, stable_polls);
+        interval = next_icon_poll_interval(
+            interval,
+            changed,
+            stable_polls,
+            shared.events_active.load(Ordering::Acquire),
+        );
         next_poll_at = Instant::now() + interval;
     }
 }
@@ -543,17 +644,33 @@ mod tests {
     fn poll_interval_backs_off_when_stable_and_resets_on_change() {
         let mut interval = ICON_POLL_BASE;
         for polls in 1..STABLE_POLLS_BEFORE_BACKOFF {
-            interval = next_icon_poll_interval(interval, false, polls);
+            interval = next_icon_poll_interval(interval, false, polls, false);
             assert_eq!(interval, ICON_POLL_BASE);
         }
-        interval = next_icon_poll_interval(interval, false, STABLE_POLLS_BEFORE_BACKOFF);
+        interval = next_icon_poll_interval(interval, false, STABLE_POLLS_BEFORE_BACKOFF, false);
         assert_eq!(interval, ICON_POLL_BASE * 2);
         for polls in 0..10 {
-            interval =
-                next_icon_poll_interval(interval, false, STABLE_POLLS_BEFORE_BACKOFF + polls);
+            interval = next_icon_poll_interval(
+                interval,
+                false,
+                STABLE_POLLS_BEFORE_BACKOFF + polls,
+                false,
+            );
         }
         assert_eq!(interval, ICON_POLL_MAX);
-        assert_eq!(next_icon_poll_interval(interval, true, 0), ICON_POLL_BASE);
+        assert_eq!(
+            next_icon_poll_interval(interval, true, 0, false),
+            ICON_POLL_BASE
+        );
+        // 事件來源運作中：無論有無變動都只做保險查詢（變動由事件即時觸發）
+        assert_eq!(
+            next_icon_poll_interval(ICON_POLL_BASE, true, 0, true),
+            ICON_POLL_WITH_EVENTS
+        );
+        assert_eq!(
+            next_icon_poll_interval(ICON_POLL_MAX, false, 9, true),
+            ICON_POLL_WITH_EVENTS
+        );
     }
 
     #[test]

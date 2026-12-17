@@ -32,6 +32,7 @@ use std::process::Command;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use deskkit_common::archive::{ArchiveLimits, extract_file_to_new_dir, write_zip};
 use deskkit_common::package::{
     ExpectedSourceDigests, PACKAGE_CWASM_FILE, PACKAGE_MANIFEST_FILE, PACKAGE_WASM_FILE,
     PackageRegistry, PackageSource, check_installable, default_user_packages_dir,
@@ -131,13 +132,14 @@ fn run() -> Result<()> {
                 &trust_store_path(&args),
             )?;
         }
+        Some("pack-dkwidget") => pack_dkwidget_cli(&args)?,
         Some("install" | "upgrade") => {
             let Some(pkg_str) = args.get(2) else {
                 bail!(
-                    "用法: wgt install <pkg-dir> [--force] [--yes] [--packages-root <目錄>] [--trust-store <檔案>] [--expect-manifest-sha256 <雜湊>] [--expect-wasm-sha256 <雜湊>]"
+                    "用法: wgt install <pkg-dir|檔案.dkwidget> [--force] [--yes] [--packages-root <目錄>] [--trust-store <檔案>] [--expect-manifest-sha256 <雜湊>] [--expect-wasm-sha256 <雜湊>]"
                 );
             };
-            install_or_upgrade_cli(Path::new(pkg_str), &args)?;
+            install_source_cli(Path::new(pkg_str), &args)?;
         }
         Some("uninstall") => {
             let Some(id) = args.get(2) else {
@@ -172,7 +174,10 @@ fn print_usage() {
     println!("  wgt pack <widget.wasm> <output.cwasm>             AOT 預編譯為單一 .cwasm");
     println!("  wgt pack-pkg <wasm> <manifest.toml> <pkg-dir>     打包可散佈套件（widget.wasm）");
     println!(
-        "  wgt install <pkg-dir> [--force] [--yes]           在本機預編譯並安裝或升級小工具套件（需輸入 y 同意）"
+        "  wgt pack-dkwidget <pkg-dir> [輸出.dkwidget]       把套件資料夾打包成單一 .dkwidget 檔（雙擊即可安裝）"
+    );
+    println!(
+        "  wgt install <pkg-dir|.dkwidget> [--force] [--yes] 在本機預編譯並安裝或升級小工具套件（需輸入 y 同意）"
     );
     println!(
         "  wgt upgrade <pkg-dir> [--force] [--yes]           獨立升級已安裝套件（驗證 SemVer）"
@@ -403,6 +408,115 @@ fn pack_widget_package(
         out_dir.display()
     );
     Ok(())
+}
+
+/// `wgt pack-dkwidget <pkg-dir> [輸出.dkwidget]`
+fn pack_dkwidget_cli(args: &[String]) -> Result<()> {
+    let Some(pkg_str) = args.get(2) else {
+        bail!("用法: wgt pack-dkwidget <pkg-dir> [輸出.dkwidget]");
+    };
+    let out = args
+        .get(3)
+        .filter(|a| !a.starts_with("--"))
+        .map(PathBuf::from);
+    let written = pack_dkwidget(Path::new(pkg_str), out.as_deref())?;
+    println!(
+        "[OK] 已產生單檔套件 {}（使用者可雙擊或拖到管理中心安裝）",
+        written.display()
+    );
+    Ok(())
+}
+
+/// `wgt install` 的來源可以是套件資料夾或 `.dkwidget` 檔（先解到暫存資料夾，結束後刪除）。
+fn install_source_cli(source: &Path, args: &[String]) -> Result<()> {
+    if !source.is_file() {
+        return install_or_upgrade_cli(source, args);
+    }
+    let staged = unpack_dkwidget(source)?;
+    let result = install_or_upgrade_cli(&staged, args);
+    let _ = fs::remove_dir_all(&staged);
+    result
+}
+
+/// 單檔套件的副檔名。
+const DKWIDGET_EXTENSION: &str = "dkwidget";
+
+/// 把套件資料夾（`manifest.toml` + `widget.wasm`）打包成 `.dkwidget`（`FP-33`）。
+///
+/// 只放這兩個檔案：`widget.cwasm` 是本機原生碼，安裝端一律重新編譯；Manifest 逐位元組放入，
+/// 使用者在同意面板看到的雜湊與作者這份相同。未指定輸出時寫到目前目錄的 `<id>-<版本>.dkwidget`。
+fn pack_dkwidget(pkg_dir: &Path, out: Option<&Path>) -> Result<PathBuf> {
+    let source = load_package_source_dir(pkg_dir)
+        .with_context(|| format!("套件驗證失敗: {}", pkg_dir.display()))?;
+    let wasm = fs::read(&source.wasm_path)
+        .with_context(|| format!("無法讀取 {}", source.wasm_path.display()))?;
+    let limits = ArchiveLimits::WIDGET_PACKAGE;
+    if wasm.len() as u64 > limits.max_file_bytes {
+        bail!(
+            "{PACKAGE_WASM_FILE} 超過單檔套件上限（{} MiB）",
+            limits.max_file_bytes / (1024 * 1024)
+        );
+    }
+    let zip = write_zip(&[
+        (PACKAGE_MANIFEST_FILE, source.manifest_raw.as_bytes()),
+        (PACKAGE_WASM_FILE, &wasm),
+    ])
+    .context("無法產生 .dkwidget")?;
+    if zip.len() as u64 > limits.max_archive_bytes {
+        bail!("產生的 .dkwidget 超過安裝端的大小上限");
+    }
+    let out = out.map_or_else(
+        || {
+            PathBuf::from(format!(
+                "{}-{}.{DKWIDGET_EXTENSION}",
+                source.manifest.widget.id, source.manifest.widget.version
+            ))
+        },
+        Path::to_path_buf,
+    );
+    let is_dkwidget = out
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(DKWIDGET_EXTENSION));
+    if !is_dkwidget {
+        bail!(
+            "輸出檔名必須以 .{DKWIDGET_EXTENSION} 結尾: {}",
+            out.display()
+        );
+    }
+    fs::write(&out, &zip).with_context(|| format!("無法寫入 {}", out.display()))?;
+    Ok(out)
+}
+
+/// 把 `.dkwidget` 以與管理中心相同的限制解到全新的暫存資料夾（呼叫端負責刪除）。
+fn unpack_dkwidget(file: &Path) -> Result<PathBuf> {
+    let is_dkwidget = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(DKWIDGET_EXTENSION));
+    if !is_dkwidget {
+        bail!(
+            "只能安裝 .{DKWIDGET_EXTENSION} 檔或套件資料夾: {}",
+            file.display()
+        );
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = env::temp_dir().join(format!("wgt-dkwidget-{}-{nanos:x}", std::process::id()));
+    let entries = extract_file_to_new_dir(file, &dir, &ArchiveLimits::WIDGET_PACKAGE)
+        .with_context(|| format!("拒絕不安全或損毀的套件檔: {}", file.display()))?;
+    let unexpected = entries
+        .iter()
+        .find(|e| e.is_dir || (e.path != PACKAGE_MANIFEST_FILE && e.path != PACKAGE_WASM_FILE));
+    if let Some(extra) = unexpected {
+        let _ = fs::remove_dir_all(&dir);
+        bail!(
+            "套件檔只能包含 manifest.toml 與 widget.wasm，卻含有「{}」",
+            extra.path
+        );
+    }
+    Ok(dir)
 }
 
 fn list_packages() {
@@ -829,6 +943,47 @@ mod tests {
         );
         fs::write(dir.join(PACKAGE_MANIFEST_FILE), manifest).expect("manifest");
         fs::write(dir.join(PACKAGE_WASM_FILE), b"reviewed bytes").expect("wasm");
+    }
+
+    #[test]
+    fn dkwidget_pack_unpack_round_trip_keeps_bytes_and_drops_native_code() {
+        let root = env::temp_dir().join(format!("wgt-dkwidget-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let pkg = root.join("pkg");
+        write_source_package(&pkg, "com.example.roundtrip");
+        fs::write(pkg.join(PACKAGE_CWASM_FILE), b"native code").expect("cwasm");
+        let out = root.join("hello.dkwidget");
+        assert_eq!(pack_dkwidget(&pkg, Some(&out)).expect("pack"), out);
+        let unpacked = unpack_dkwidget(&out).expect("unpack");
+        for name in [PACKAGE_MANIFEST_FILE, PACKAGE_WASM_FILE] {
+            assert_eq!(
+                fs::read(unpacked.join(name)).expect("read"),
+                fs::read(pkg.join(name)).expect("read"),
+                "{name}"
+            );
+        }
+        assert!(
+            !unpacked.join(PACKAGE_CWASM_FILE).exists(),
+            "native code never packed"
+        );
+        let reloaded = load_package_source_dir(&unpacked).expect("valid package");
+        assert_eq!(reloaded.manifest.widget.id, "com.example.roundtrip");
+        // 錯誤的輸出副檔名、含額外檔案的套件檔都拒絕
+        assert!(pack_dkwidget(&pkg, Some(&root.join("x.zip"))).is_err());
+        let extra = root.join("extra.dkwidget");
+        fs::write(
+            &extra,
+            write_zip(&[
+                (PACKAGE_MANIFEST_FILE, b"x".as_slice()),
+                (PACKAGE_WASM_FILE, b"x".as_slice()),
+                ("run.bat", b"x".as_slice()),
+            ])
+            .expect("zip"),
+        )
+        .expect("write");
+        assert!(unpack_dkwidget(&extra).is_err());
+        let _ = fs::remove_dir_all(&unpacked);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

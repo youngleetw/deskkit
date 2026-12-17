@@ -502,6 +502,7 @@ fn post_form(host: &str, path: &str, form: &str) -> Result<(u32, String), AuthEr
         headers: &headers,
         body: Some(form.as_bytes()),
         max_body_bytes: 64 * 1024,
+        cancel: None,
     };
     let response = http::send(&request).map_err(|_| AuthError::Unavailable)?;
     Ok((response.status, response.body))

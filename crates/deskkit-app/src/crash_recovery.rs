@@ -513,6 +513,12 @@ pub fn note_stable(now: Instant) {
     });
 }
 
+/// 下一次需要 [`note_stable`] 的時間（一次性；已歸零或未追蹤工作階段時 `None`，`FP-11`）。
+#[must_use]
+pub fn stable_due() -> Option<Instant> {
+    with_runtime(|rt| rt.stable_after).flatten()
+}
+
 /// 正常結束：刪除工作階段標記並解除自動重新啟動的註冊（在資料寫入完成後、停止背景執行緒前呼叫）。
 pub fn end_clean() {
     let _ = with_runtime(|rt| end_clean_at(&rt.data_dir));

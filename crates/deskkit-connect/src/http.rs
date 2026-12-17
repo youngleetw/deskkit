@@ -32,6 +32,8 @@ pub struct HttpRequest<'a> {
     pub body: Option<&'a [u8]>,
     /// 回應本文上限（位元組）
     pub max_body_bytes: usize,
+    /// 取消旗標：讀取回應的每一輪都檢查（使用者按「取消」後不必等到下一次寫入）
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 impl<'a> HttpRequest<'a> {
@@ -45,6 +47,7 @@ impl<'a> HttpRequest<'a> {
             headers: &[],
             body: None,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            cancel: None,
         }
     }
 }
@@ -106,10 +109,9 @@ pub struct HttpBytesResponse {
     pub body: Vec<u8>,
 }
 
-/// 單次連線的結果：狀態碼、原始位元組本文與 `Location` 標頭（轉址時）。
+/// 單次連線的結果：狀態碼與 `Location` 標頭（轉址時）；本文已逐段交給呼叫端。
 struct RawResponse {
     status: u32,
-    body: Vec<u8>,
     location: Option<String>,
 }
 
@@ -135,6 +137,31 @@ pub fn send(req: &HttpRequest<'_>) -> Result<HttpResponse, String> {
 /// # Errors
 /// 位址不允許、連線失敗、逾時、標頭含換行、轉址過多或回應超過上限時回傳錯誤訊息。
 pub fn send_bytes(req: &HttpRequest<'_>) -> Result<HttpBytesResponse, String> {
+    send_bytes_allowlisted(req, &|_| true)
+}
+
+/// 同 [`send_bytes`]，另外要求每一跳（含轉址目標）的主機都通過 `allow_host`（例如只允許 GitHub）。
+///
+/// # Errors
+/// 同 [`send_bytes`]；主機不在允許清單時回傳「已拒絕連線」。
+pub fn send_bytes_allowlisted(
+    req: &HttpRequest<'_>,
+    allow_host: &dyn Fn(&str) -> bool,
+) -> Result<HttpBytesResponse, String> {
+    let mut body = Vec::new();
+    let status = send_streaming(req, allow_host, &mut |chunk| {
+        body.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok(HttpBytesResponse { status, body })
+}
+
+/// 送出請求並把 2xx 以外也一樣的回應本文逐段交給 `sink`（不整份放進記憶體）；回傳最後一跳的狀態碼。
+fn send_streaming(
+    req: &HttpRequest<'_>,
+    allow_host: &dyn Fn(&str) -> bool,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<u32, String> {
     if req
         .headers
         .iter()
@@ -147,7 +174,10 @@ pub fn send_bytes(req: &HttpRequest<'_>) -> Result<HttpBytesResponse, String> {
     for _ in 0..=MAX_REDIRECTS {
         deskkit_common::net_guard::check_host_is_public(&host)
             .map_err(|denied| format!("已拒絕連線：{denied}"))?;
-        let raw = send_once(req, &host, &path)?;
+        if !allow_host(&host) {
+            return Err(format!("已拒絕連線：{host} 不在允許的主機清單"));
+        }
+        let raw = send_once(req, &host, &path, sink)?;
         let follow = req.method.eq_ignore_ascii_case("GET")
             && matches!(raw.status, 301 | 302 | 303 | 307 | 308);
         match (follow, raw.location) {
@@ -164,15 +194,42 @@ pub fn send_bytes(req: &HttpRequest<'_>) -> Result<HttpBytesResponse, String> {
                 host = target.host;
                 path = target.path_and_query;
             }
-            _ => {
-                return Ok(HttpBytesResponse {
-                    status: raw.status,
-                    body: raw.body,
-                });
-            }
+            _ => return Ok(raw.status),
         }
     }
     Err("轉址次數過多".to_string())
+}
+
+/// 下載被取消時的錯誤訊息。
+pub const DOWNLOAD_CANCELED: &str = "下載已取消";
+
+/// 以完整的 `https://` 網址串流下載到 `out`（每一跳主機都必須通過 `allow_host`，總量不超過
+/// `max_bytes`）。回傳 `(狀態碼, 寫入的位元組數)`；狀態碼非 2xx 時本文仍會寫入，由呼叫端捨棄。
+///
+/// # Errors
+/// 網址不合法、主機不允許、連線失敗、逾時、超過上限或寫入失敗時回傳錯誤訊息。
+pub fn download_https_to_writer(
+    url: &str,
+    headers: &[(&str, &str)],
+    max_bytes: usize,
+    allow_host: &dyn Fn(&str) -> bool,
+    out: &mut dyn std::io::Write,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<(u32, u64), String> {
+    let target = deskkit_common::net_guard::parse_outbound_url(url)
+        .map_err(|denied| format!("已拒絕下載網址：{denied}"))?;
+    let mut req = HttpRequest::get(&target.host, &target.path_and_query);
+    req.headers = headers;
+    req.max_body_bytes = max_bytes;
+    req.cancel = cancel;
+    let mut written: u64 = 0;
+    let status = send_streaming(&req, allow_host, &mut |chunk| {
+        out.write_all(chunk)
+            .map_err(|e| format!("寫入下載檔失敗: {e}"))?;
+        written = written.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+        Ok(())
+    })?;
+    Ok((status, written))
 }
 
 /// 便利函式：以完整安全 `https://` 網址下載二進位資料（驗證公開位址、逐跳檢查轉址並嚴格限制大小上限）。
@@ -217,7 +274,18 @@ unsafe fn query_location(request: *mut c_void) -> Option<String> {
 }
 
 /// 對已檢查過的主機送出一次請求（停用 `WinHTTP` 自動轉址）。
-fn send_once(req: &HttpRequest<'_>, host: &str, path: &str) -> Result<RawResponse, String> {
+/// 呼叫端是否已要求取消。
+fn is_canceled(req: &HttpRequest<'_>) -> bool {
+    req.cancel
+        .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn send_once(
+    req: &HttpRequest<'_>,
+    host: &str,
+    path: &str,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<RawResponse, String> {
     let agent_w = wide("DeskKit/0.1 (Windows; WinHTTP)");
     let host_w = wide(host);
     let verb_w = wide(req.method);
@@ -282,13 +350,16 @@ fn send_once(req: &HttpRequest<'_>, host: &str, path: &str) -> Result<RawRespons
         if (300..400).contains(&status) {
             return Ok(RawResponse {
                 status,
-                body: Vec::new(),
                 location: query_location(request.0),
             });
         }
 
-        let mut bytes = Vec::new();
+        let mut total: usize = 0;
+        let mut chunk = vec![0u8; 32 * 1024];
         loop {
+            if is_canceled(req) {
+                return Err(DOWNLOAD_CANCELED.to_string());
+            }
             let mut avail: u32 = 0;
             WinHttpQueryDataAvailable(request.0, &raw mut avail)
                 .map_err(|e| format!("讀取回應失敗: {e}"))?;
@@ -297,10 +368,9 @@ fn send_once(req: &HttpRequest<'_>, host: &str, path: &str) -> Result<RawRespons
             }
             let to_read = avail.min(32 * 1024);
             let chunk_len = usize::try_from(to_read).unwrap_or(0);
-            if bytes.len().saturating_add(chunk_len) > req.max_body_bytes {
+            if total.saturating_add(chunk_len) > req.max_body_bytes {
                 return Err("回應超出安全上限".to_string());
             }
-            let mut chunk = vec![0u8; chunk_len];
             let mut read: u32 = 0;
             WinHttpReadData(
                 request.0,
@@ -313,11 +383,11 @@ fn send_once(req: &HttpRequest<'_>, host: &str, path: &str) -> Result<RawRespons
             if read_len == 0 {
                 break;
             }
-            bytes.extend_from_slice(&chunk[..read_len]);
+            total += read_len;
+            sink(&chunk[..read_len])?;
         }
         Ok(RawResponse {
             status,
-            body: bytes,
             location: None,
         })
     }

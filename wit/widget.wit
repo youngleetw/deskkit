@@ -1,4 +1,4 @@
-package deskkit:widget@0.2.0;
+package deskkit:widget@0.2.1;
 
 /// 基礎幾何、尺寸、主題與宣告式扁平 UI 樹型別（WIT 唯一真相來源）
 interface types {
@@ -388,11 +388,68 @@ interface host-api {
     log-warn: func(message: string);
 }
 
+/// 小工具通知（0.2.1 新增；需在 manifest `[permissions] notifications = true`）。
+///
+/// 宿主一律以「DeskKit · 小工具名稱」署名、依小工具套用頻率上限，並遵守 Windows 的專注模式與全螢幕設定。
+/// 使用者關閉通知時呼叫仍回傳 ok（通知被靜默丟棄），小工具無法偵測這個設定。
+interface notifications {
+    /// 緊急程度：passive 只進通知中心、不跳出橫幅；normal 跳出橫幅並播放預設音效；
+    /// time-sensitive 同 normal，只是不套用「60 秒內相同內容不重複」的規則（不會繞過其他上限）
+    enum urgency {
+        passive,
+        normal,
+        time-sensitive,
+    }
+
+    /// 使用者點擊通知時宿主要做的事
+    enum click-action {
+        none,
+        /// 顯示這個小工具（堆疊中會換到它，並輕輕提示一下）
+        reveal-widget,
+        /// 在管理中心開啟這個小工具的設定
+        open-settings,
+    }
+
+    record notification {
+        /// 標題（最多 64 字，控制字元會被移除）
+        title: string,
+        /// 內文（最多 200 字，控制字元會被移除）
+        body: string,
+        urgency: urgency,
+        on-click: click-action,
+        /// 逾時多久後不再補發（秒）；none = 900
+        expires-after-secs: option<u32>,
+    }
+
+    enum notify-error {
+        /// 未宣告 notifications 權限
+        permission-denied,
+        /// 內容無效（空標題、id 不是 1..=64 個 ASCII 可見字元）
+        invalid,
+        /// 超出頻率上限
+        rate-limited,
+        /// 這個實例的排程已達上限（8 個）
+        quota-exceeded,
+    }
+
+    /// 立即送出一則通知
+    notify: func(n: notification) -> result<_, notify-error>;
+    /// 同 id 覆寫；at-ms 為 UNIX ms。排程由宿主保存，小工具不必保持載入。
+    /// at-ms 已過去時：還在逾時（expires-after-secs）之內就立即送出，超過逾時則直接丟掉、不送出；
+    /// 內容與現有排程完全相同時不做任何事。變更排程有額度（連續 20 次、每 15 秒回補 1 次），用完回傳 rate-limited
+    schedule-notification: func(id: string, at-ms: u64, n: notification) -> result<_, notify-error>;
+    /// 取消這個實例的一個排程；回傳是否真的有取消
+    cancel-notification: func(id: string) -> bool;
+    /// 取消這個實例的所有排程
+    cancel-all-notifications: func();
+}
+
 /// 小工具必須匯出的標準生命週期介面（由 deskkit-sdk::export_widget! 巨集自動生成）
 world widget {
     import types;
     import telemetry;
     import host-api;
+    import notifications;
 
     use types.{frame-context, action-event, ui-node};
     use telemetry.{masked-telemetry-batch};
