@@ -1,6 +1,10 @@
 //! 官方內建小工具：磁碟儲存空間（對照 `MiniDock` 資源監視器磁碟模組；對應 `BW-03`）。
 //!
 //! 採 30 秒低頻 `disk.space` 遙測推送；已使用超過 95% 標記 `Danger`、85% 以上標記 `Warning`。
+//!
+//! 五狀態（`DESIGN_SYSTEM` §7）：遙測未到顯示「等待資料」（載入中）；宿主回報空清單顯示
+//! 「尚無磁碟資料」並說明原因（空）；磁碟分段連續缺席達 [`DEGRADED_MISSING_STREAK`] 次時
+//! 保留舊資料並標記「無法取得磁碟資料」（錯誤降級）。
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
@@ -17,6 +21,15 @@ enum StorageStyle {
     MinimalCards,
 }
 
+/// 沒有磁碟可顯示的原因：決定空狀態的文案（見 `DESIGN_SYSTEM` §7「載入中」與「空」是不同狀態）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StorageEmptyReason {
+    /// 第一批磁碟遙測尚未送達（載入中）。
+    AwaitingTelemetry,
+    /// 宿主已回報磁碟清單，但清單內沒有任何本機固定磁碟（真的沒有資料）。
+    NoVolumes,
+}
+
 /// 磁碟儲存空間小工具實例狀態。
 #[derive(Debug, Default)]
 pub struct StorageWidget {
@@ -25,6 +38,10 @@ pub struct StorageWidget {
     selected_idx: usize,
     show_free_space: bool,
     style: StorageStyle,
+    /// 已收過至少一次磁碟遙測分段：區分「載入中」（尚未收到）與「空」（收到但清單是空的）。
+    disk_seen: bool,
+    /// 磁碟遙測分段連續缺席次數：達 [`DEGRADED_MISSING_STREAK`] 時顯示降級提示。
+    disk_missing_streak: u32,
 }
 
 /// 可被卡片動作改變的設定鍵：只在設定值與上次收到的不同時才套用（見 `deskkit_sdk::ConfigMemory`），
@@ -33,6 +50,10 @@ const ACTION_MIRRORED_KEYS: &[&str] = &["show_free", "display_style"];
 
 /// 圓環中央百分比的語意標籤：各尺寸的圓環一律畫已使用比例，以此寫在環內百分比下方一行。
 const USED_LABEL: &str = "已使用";
+
+/// 磁碟遙測分段連續缺席的門檻次數：超過時保留舊資料並標記「無法取得」（`DESIGN_SYSTEM` §7「錯誤降級」）。
+/// 遙測約 30 秒推送一次，3 次約 90 秒，足以區分短暫缺席與資料源故障。
+const DEGRADED_MISSING_STREAK: u32 = 3;
 
 impl StorageWidget {
     /// 依磁碟已使用百分比判定語意警示色（超過 95% 紅、85% 至 95% 橘、其餘強調色）。
@@ -68,6 +89,21 @@ impl StorageWidget {
             let idx = self.selected_idx % self.volumes.len();
             self.volumes.get(idx)
         }
+    }
+
+    /// 沒有磁碟可顯示的原因（見 [`StorageEmptyReason`]）：未收過磁碟分段為載入中，
+    /// 收過但清單是空的為真的沒有資料。
+    fn empty_reason(&self) -> StorageEmptyReason {
+        if self.disk_seen {
+            StorageEmptyReason::NoVolumes
+        } else {
+            StorageEmptyReason::AwaitingTelemetry
+        }
+    }
+
+    /// 磁碟遙測是否已連續缺席達降級門檻（舊資料保留、卡面加警示提示）。
+    fn is_degraded(&self) -> bool {
+        !self.volumes.is_empty() && self.disk_missing_streak >= DEGRADED_MISSING_STREAK
     }
     fn apply_config(&mut self, config: &str) {
         let config = self
@@ -108,9 +144,17 @@ impl Widget for StorageWidget {
     }
 
     fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
-        let Some(ref disk) = batch.disk else {
-            return false;
+        let Some(disk) = &batch.disk else {
+            // 磁碟分段缺席：累計連續缺席次數；只有跨越降級門檻的這一次才需要重繪
+            let was_degraded = self.is_degraded();
+            self.disk_missing_streak = self.disk_missing_streak.saturating_add(1);
+            return was_degraded != self.is_degraded();
         };
+        let was_degraded = self.is_degraded();
+        self.disk_missing_streak = 0;
+        // 第一次收到磁碟分段（哪怕清單是空的）：空狀態文案從「等待資料」換成實際狀態
+        let first_disk = !self.disk_seen;
+        self.disk_seen = true;
         let changed = self.volumes.len() != disk.volumes.len()
             || self
                 .volumes
@@ -123,7 +167,8 @@ impl Widget for StorageWidget {
                 self.selected_idx %= self.volumes.len();
             }
         }
-        changed
+        // 內容沒變但空狀態文案或降級提示有變時，畫面仍有變化 → 需要重繪
+        changed || first_disk || was_degraded
     }
 
     fn on_action(&mut self, action_id: &str) -> bool {
@@ -154,18 +199,10 @@ impl Widget for StorageWidget {
 
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
         if self.volumes.is_empty() {
-            return UiNode::VStack {
-                gap: 6.0,
-                padding: 16.0,
-                children: vec![
-                    title_text("儲存空間"),
-                    UiNode::Spacer,
-                    UiNode::caption("--", 13.0, true),
-                ],
-            };
+            return self.render_empty_state(ctx.size);
         }
 
-        match ctx.size {
+        let layout = match ctx.size {
             WidgetSize::Small2x2 => self.render_small(),
             WidgetSize::Medium4x2 | WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => {
                 if self.style == StorageStyle::MinimalCards {
@@ -177,7 +214,8 @@ impl Widget for StorageWidget {
                     self.render_list(ctx.size)
                 }
             }
-        }
+        };
+        self.with_degraded_notice(layout)
     }
 }
 
@@ -251,6 +289,15 @@ fn estimated_width(text: &str, size: f32) -> f32 {
         * size
 }
 
+/// 水平置中的單行節點（左右彈性間隔夾住內容）：空狀態的說明文字用。
+fn centered(node: UiNode) -> UiNode {
+    UiNode::HStack {
+        gap: 0.0,
+        padding: 0.0,
+        children: vec![UiNode::Spacer, node, UiNode::Spacer],
+    }
+}
+
 /// 只佔內容高度的直欄：包在橫列內，不參與父直欄的剩餘空間分配。
 fn hug_column(gap: f32, children: Vec<UiNode>) -> UiNode {
     UiNode::HStack {
@@ -319,6 +366,87 @@ fn drive_title(vol: &DiskVolumeSnapshot) -> String {
 }
 
 impl StorageWidget {
+    /// 空／載入中狀態的文案：`(主文字, 次要說明)`。
+    ///
+    /// 2×2 內容寬只有 128 DIP，說明文字一律控制在單行以內（全形字約 1 個字級寬）。
+    fn empty_message(reason: StorageEmptyReason) -> (&'static str, &'static str) {
+        match reason {
+            StorageEmptyReason::AwaitingTelemetry => ("等待資料", "磁碟容量遙測尚未送達"),
+            StorageEmptyReason::NoVolumes => ("尚無磁碟資料", "系統未回報任何本機磁碟"),
+        }
+    }
+
+    /// 空／載入中狀態（見 [`Self::empty_reason`]）：標題照常，其下剩餘區域垂直置中顯示
+    /// 主文字（13 DIP / 600）與次要色說明（2×2 為 11 DIP、其餘 12 DIP）；
+    /// 四個尺寸同一版面結構，不用 0 或裸「--」冒充資料。
+    fn render_empty_state(&self, size: WidgetSize) -> UiNode {
+        let (headline, detail) = Self::empty_message(self.empty_reason());
+        let detail_size = if matches!(size, WidgetSize::Small2x2) {
+            11.0
+        } else {
+            12.0
+        };
+        UiNode::VStack {
+            gap: 6.0,
+            padding: 16.0,
+            children: vec![
+                title_text("儲存空間"),
+                UiNode::Spacer,
+                centered(UiNode::Text {
+                    content: headline.to_string(),
+                    size: 13.0,
+                    weight: 600,
+                    color: SemanticColor::Primary,
+                    tabular_nums: false,
+                    ellipsis: true,
+                }),
+                centered(UiNode::caption(detail, detail_size, false)),
+                UiNode::Spacer,
+            ],
+        }
+    }
+
+    /// 降級提示列：磁碟遙測連續缺席達門檻時，保留舊資料並標記「無法取得」（警示色）。
+    fn degraded_notice(&self) -> Option<UiNode> {
+        if !self.is_degraded() {
+            return None;
+        }
+        Some(UiNode::Text {
+            content: "無法取得磁碟資料".to_string(),
+            size: 11.0,
+            weight: 500,
+            color: SemanticColor::Warning,
+            tabular_nums: false,
+            ellipsis: true,
+        })
+    }
+
+    /// 把降級提示列疊在原有版面頂端：外層統一承載 16 DIP 內距，原版面自身的內距歸零，
+    /// 避免雙層內距疊成 32 DIP；無提示時原樣回傳。
+    fn with_degraded_notice(&self, layout: UiNode) -> UiNode {
+        let Some(notice) = self.degraded_notice() else {
+            return layout;
+        };
+        let inner = match layout {
+            UiNode::VStack { gap, children, .. } => UiNode::VStack {
+                gap,
+                padding: 0.0,
+                children,
+            },
+            UiNode::HStack { gap, children, .. } => UiNode::HStack {
+                gap,
+                padding: 0.0,
+                children,
+            },
+            other => other,
+        };
+        UiNode::VStack {
+            gap: 8.0,
+            padding: 16.0,
+            children: vec![notice, inner],
+        }
+    }
+
     /// 目前文字口徑名稱（預設「已使用」，可切換為「可用」）；圓環與橫條一律畫已使用比例。
     const fn metric_label(&self) -> &'static str {
         if self.show_free_space {
@@ -1112,5 +1240,216 @@ mod tests {
             )),
             "{texts:?}"
         );
+    }
+
+    /// 卡面上的全部文字內容（斷言空／降級狀態文案用）。
+    fn text_contents(widget: &StorageWidget, size: WidgetSize) -> Vec<String> {
+        widget
+            .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+            .to_flat_nodes()
+            .iter()
+            .filter_map(|n| match &n.kind {
+                deskkit_sdk::FlatNodeKind::Text { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 五狀態「載入中」：第一批遙測未到時四個尺寸都是完整版面——標題＋置中的
+    /// 「等待資料」說明，不用裸「--」冒充資料。
+    #[test]
+    fn loading_state_explains_waiting_before_first_telemetry() {
+        let widget = StorageWidget::default();
+        for size in [
+            WidgetSize::Small2x2,
+            WidgetSize::Medium4x2,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ] {
+            let texts = text_contents(&widget, size);
+            assert!(texts.iter().any(|t| t == "儲存空間"), "{size:?} {texts:?}");
+            assert!(texts.iter().any(|t| t == "等待資料"), "{size:?} {texts:?}");
+            assert!(
+                texts.iter().any(|t| t == "磁碟容量遙測尚未送達"),
+                "{size:?} {texts:?}"
+            );
+            assert!(!texts.iter().any(|t| t == "--"), "{size:?} {texts:?}");
+        }
+    }
+
+    /// 五狀態「空」：宿主回報空磁碟清單（資料真的到了但沒有磁碟）時，文案換成
+    /// 「尚無磁碟資料」並說明原因——與「等待資料」（載入中）是不同狀態；
+    /// 第一次收到分段需要重繪，之後同樣的空清單不重繪。
+    #[test]
+    fn empty_volume_list_explains_no_disks() {
+        let mut widget = StorageWidget::default();
+        assert!(widget.on_init("").is_ok());
+        let empty_batch = || MaskedTelemetryBatch {
+            timestamp_ms: 1_000,
+            disk: Some(DiskSnapshot {
+                volumes: Vec::new(),
+            }),
+            ..MaskedTelemetryBatch::default()
+        };
+        // 空狀態文案從「等待資料」換掉 → 需要重繪
+        assert!(widget.on_telemetry(&empty_batch()));
+        // 同樣的空清單再來一次：內容沒變不重繪
+        assert!(!widget.on_telemetry(&empty_batch()));
+
+        for size in [
+            WidgetSize::Small2x2,
+            WidgetSize::Medium4x2,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ] {
+            let texts = text_contents(&widget, size);
+            assert!(
+                texts.iter().any(|t| t == "尚無磁碟資料"),
+                "{size:?} {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|t| t == "系統未回報任何本機磁碟"),
+                "{size:?} {texts:?}"
+            );
+            assert!(!texts.iter().any(|t| t == "等待資料"), "{size:?} {texts:?}");
+        }
+    }
+
+    /// 有資料後正常：載入狀態消失，圓環與磁碟名稱如實出現。
+    #[test]
+    fn data_after_loading_renders_normally() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let mut widget = StorageWidget::default();
+        assert!(widget.on_init("").is_ok());
+        // 載入狀態下先確認是「等待資料」
+        assert!(
+            text_contents(&widget, WidgetSize::Small2x2)
+                .iter()
+                .any(|t| t == "等待資料")
+        );
+        assert!(widget.on_telemetry(&MaskedTelemetryBatch {
+            timestamp_ms: 1_000,
+            disk: Some(DiskSnapshot {
+                volumes: vec![DiskVolumeSnapshot {
+                    mount: "C:\\".to_string(),
+                    used_bytes: 69 * gib,
+                    total_bytes: 100 * gib,
+                    free_bytes: 31 * gib,
+                    used_pct: 69.0,
+                }],
+            }),
+            ..MaskedTelemetryBatch::default()
+        }));
+        let texts = text_contents(&widget, WidgetSize::Small2x2);
+        assert!(texts.iter().any(|t| t == "本機磁碟 (C:)"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "等待資料"), "{texts:?}");
+        assert!(
+            widget
+                .on_render(&FrameContext::for_size(
+                    WidgetSize::Small2x2,
+                    ThemeMode::Dark,
+                    1.0
+                ))
+                .to_flat_nodes()
+                .iter()
+                .any(|n| matches!(
+                    &n.kind,
+                    deskkit_sdk::FlatNodeKind::RingGauge { value_text, .. }
+                        if value_text == "69% 已使用"
+                ))
+        );
+    }
+
+    /// 五狀態「錯誤降級」：磁碟分段連續缺席達 [`DEGRADED_MISSING_STREAK`] 次時，
+    /// 保留舊資料並標記「無法取得磁碟資料」（警示色）；門檻前與門檻後的重複缺席不重繪，
+    /// 跨越門檻與分段恢復（內容沒變、提示消失）各重繪一次。
+    #[test]
+    fn degraded_notice_after_repeatedly_missing_disk_telemetry() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let mut widget = StorageWidget::default();
+        assert!(widget.on_init("").is_ok());
+        assert!(widget.on_telemetry(&MaskedTelemetryBatch {
+            timestamp_ms: 1_000,
+            disk: Some(DiskSnapshot {
+                volumes: vec![DiskVolumeSnapshot {
+                    mount: "C:\\".to_string(),
+                    used_bytes: 69 * gib,
+                    total_bytes: 100 * gib,
+                    free_bytes: 31 * gib,
+                    used_pct: 69.0,
+                }],
+            }),
+            ..MaskedTelemetryBatch::default()
+        }));
+        let missing = |at: u64| MaskedTelemetryBatch {
+            timestamp_ms: at,
+            disk: None,
+            ..MaskedTelemetryBatch::default()
+        };
+        // 門檻前：畫面沒變，不重繪
+        assert!(!widget.on_telemetry(&missing(31_000)));
+        assert!(!widget.on_telemetry(&missing(61_000)));
+        let flat = widget
+            .on_render(&FrameContext::for_size(
+                WidgetSize::Small2x2,
+                ThemeMode::Dark,
+                1.0,
+            ))
+            .to_flat_nodes();
+        assert!(
+            !flat.iter().any(|n| matches!(
+                &n.kind,
+                deskkit_sdk::FlatNodeKind::Text { content, .. }
+                    if content == "無法取得磁碟資料"
+            )),
+            "門檻前不應出現降級提示"
+        );
+        // 第 3 次缺席跨越門檻：重繪，舊資料保留＋警示色提示
+        //（四個尺寸都套用，同時覆蓋直欄與橫欄版面頂端疊提示兩條路徑）
+        assert!(widget.on_telemetry(&missing(91_000)));
+        for size in [
+            WidgetSize::Small2x2,
+            WidgetSize::Medium4x2,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ] {
+            let flat = widget
+                .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+                .to_flat_nodes();
+            assert!(
+                flat.iter().any(|n| matches!(
+                    &n.kind,
+                    deskkit_sdk::FlatNodeKind::Text { content, color, .. }
+                        if content == "無法取得磁碟資料" && *color == SemanticColor::Warning
+                )),
+                "{size:?} 降級提示應為警示色"
+            );
+            assert!(
+                flat.iter().any(|n| matches!(
+                    &n.kind,
+                    deskkit_sdk::FlatNodeKind::RingGauge { value_text, .. }
+                        if value_text == "69% 已使用"
+                )),
+                "{size:?} 舊資料應保留"
+            );
+        }
+        // 門檻後的重複缺席不重繪
+        assert!(!widget.on_telemetry(&missing(121_000)));
+        // 分段恢復且內容沒變：提示消失 → 重繪一次
+        assert!(widget.on_telemetry(&MaskedTelemetryBatch {
+            timestamp_ms: 151_000,
+            disk: Some(DiskSnapshot {
+                volumes: vec![DiskVolumeSnapshot {
+                    mount: "C:\\".to_string(),
+                    used_bytes: 69 * gib,
+                    total_bytes: 100 * gib,
+                    free_bytes: 31 * gib,
+                    used_pct: 69.0,
+                }],
+            }),
+            ..MaskedTelemetryBatch::default()
+        }));
+        let texts = text_contents(&widget, WidgetSize::Small2x2);
+        assert!(!texts.iter().any(|t| t == "無法取得磁碟資料"), "{texts:?}");
     }
 }

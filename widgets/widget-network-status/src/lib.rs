@@ -27,12 +27,27 @@ enum NetworkStyle {
     CompactCards,
 }
 
+/// 網路狀態：尚未取得（第一筆遙測前）、已連線、已斷線。
+///
+/// 初始為 [`NetState::Waiting`]：卡片在收到第一筆遙測前顯示「等待中」標題與次要色
+/// 「等待資料」提示，與遙測回報的「已斷線」（警示色）在文案與顏色上明確區分；
+/// 收到第一筆遙測後才進入連線／斷線渲染。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NetState {
+    /// 尚未取得網路狀態（第一筆遙測前，提示文案為「等待資料」）。
+    Waiting,
+    /// 已連線。
+    Connected,
+    /// 已斷線（遙測回報未連線）。
+    Disconnected,
+}
+
 /// 網路狀態小工具實例狀態。
 #[derive(Debug)]
 pub struct NetworkStatusWidget {
     config_memory: deskkit_sdk::ConfigMemory,
     interface_name: String,
-    connected: bool,
+    state: NetState,
     rx_bytes_per_sec: u64,
     tx_bytes_per_sec: u64,
     peak_rx_bps: u64,
@@ -56,7 +71,7 @@ impl Default for NetworkStatusWidget {
         Self {
             config_memory: deskkit_sdk::ConfigMemory::default(),
             interface_name: String::from("偵測中"),
-            connected: false,
+            state: NetState::Waiting,
             rx_bytes_per_sec: 0,
             tx_bytes_per_sec: 0,
             peak_rx_bps: 0,
@@ -117,6 +132,42 @@ impl NetworkStatusWidget {
             SpeedUnit::DecimalBitsPerSec => {
                 three_sig_rate(bytes * 8.0, 1000.0, ["Kbps", "Mbps", "Gbps"])
             }
+        }
+    }
+
+    /// 卡面上的速率顯示：等待中為 `--`（不用 0 冒充），其餘狀態為格式化速率。
+    fn speed_display(&self, bytes_per_sec: u64) -> String {
+        if self.state == NetState::Waiting {
+            "--".to_string()
+        } else {
+            self.format_speed(bytes_per_sec)
+        }
+    }
+
+    /// 大數字用的 `(數值, 單位)`：等待中為 `--`（無單位），其餘見 [`Self::compact_speed`]。
+    fn speed_or_waiting(&self, bytes_per_sec: u64) -> (String, &'static str) {
+        if self.state == NetState::Waiting {
+            ("--".to_string(), "")
+        } else {
+            self.compact_speed(bytes_per_sec)
+        }
+    }
+
+    /// 非連線狀態的提示小字：等待中為次要色「等待資料」（資料尚未抵達，不是錯誤，
+    /// 不用警示色），已斷線為警示色「已斷線」；已連線時為 `None`（同一位置改由峰值、
+    /// 延遲或 IP 小字佔用）。
+    fn state_caption(&self) -> Option<UiNode> {
+        match self.state {
+            NetState::Waiting => Some(UiNode::caption("等待資料", 11.0, true)),
+            NetState::Disconnected => Some(UiNode::Text {
+                content: "已斷線".to_string(),
+                size: 11.0,
+                weight: 500,
+                color: SemanticColor::Danger,
+                tabular_nums: false,
+                ellipsis: true,
+            }),
+            NetState::Connected => None,
         }
     }
 
@@ -204,14 +255,19 @@ impl Widget for NetworkStatusWidget {
             return false;
         };
 
-        let changed = self.connected != net.is_connected
+        let state = if net.is_connected {
+            NetState::Connected
+        } else {
+            NetState::Disconnected
+        };
+        let changed = self.state != state
             || self.rx_bytes_per_sec != net.rx_bytes_per_sec
             || self.tx_bytes_per_sec != net.tx_bytes_per_sec
             || self.interface_name != net.interface_name
             || self.local_ipv4 != net.local_ipv4
             || self.wifi_ssid != net.wifi_ssid;
 
-        self.connected = net.is_connected;
+        self.state = state;
         self.rx_bytes_per_sec = net.rx_bytes_per_sec;
         self.tx_bytes_per_sec = net.tx_bytes_per_sec;
         self.peak_rx_bps = self.peak_rx_bps.max(net.rx_bytes_per_sec);
@@ -583,22 +639,27 @@ impl NetworkStatusWidget {
 
     /// 標題，名稱超過 `max_chars` 個字元時截短並加「…」。
     fn title_clipped(&self, max_chars: usize) -> UiNode {
-        let lower = self.interface_name.to_ascii_lowercase();
-        let is_wifi = self.wifi_ssid.is_some()
-            || lower.contains("wi-fi")
-            || lower.contains("wifi")
-            || lower.contains("wlan")
-            || lower.contains("wireless");
-        let name = if !self.connected {
-            "未連線".to_string()
-        } else if let Some(ssid) = self.wifi_ssid.as_deref().filter(|s| !s.is_empty()) {
-            ssid.to_string()
-        } else if is_wifi {
-            "Wi-Fi".to_string()
-        } else if lower.contains("ethernet") || self.interface_name.contains("乙太") {
-            "乙太網路".to_string()
-        } else {
-            self.interface_name.clone()
+        // 等待中與已斷線各有獨立文案：第一筆遙測前標題為「等待中」，不預設成「未連線」
+        let name = match self.state {
+            NetState::Waiting => "等待中".to_string(),
+            NetState::Disconnected => "未連線".to_string(),
+            NetState::Connected => {
+                let lower = self.interface_name.to_ascii_lowercase();
+                let is_wifi = self.wifi_ssid.is_some()
+                    || lower.contains("wi-fi")
+                    || lower.contains("wifi")
+                    || lower.contains("wlan")
+                    || lower.contains("wireless");
+                if let Some(ssid) = self.wifi_ssid.as_deref().filter(|s| !s.is_empty()) {
+                    ssid.to_string()
+                } else if is_wifi {
+                    "Wi-Fi".to_string()
+                } else if lower.contains("ethernet") || self.interface_name.contains("乙太") {
+                    "乙太網路".to_string()
+                } else {
+                    self.interface_name.clone()
+                }
+            }
         };
         let content = if name.chars().count() > max_chars {
             let mut short: String = name.chars().take(max_chars.saturating_sub(1)).collect();
@@ -611,7 +672,7 @@ impl NetworkStatusWidget {
             content,
             size: 13.0,
             weight: 600,
-            color: if self.connected {
+            color: if self.state == NetState::Connected {
                 SemanticColor::Primary
             } else {
                 SemanticColor::Secondary
@@ -621,18 +682,18 @@ impl NetworkStatusWidget {
         }
     }
 
-    /// 2×2 貼底小字「延遲 12 ms」（11 DIP 次要色）；未連線或沒有延遲資料時回傳 `None`。
+    /// 2×2 貼底小字「延遲 12 ms」（11 DIP 次要色）；非已連線或沒有延遲資料時回傳 `None`。
     fn latency_caption(&self) -> Option<UiNode> {
-        if !self.connected {
+        if self.state != NetState::Connected {
             return None;
         }
         let ms = self.latency_ms?;
         Some(UiNode::caption(format!("延遲 {ms:.0} ms"), 11.0, true))
     }
 
-    /// 次要小字：本機 IP（隱私模式下遮蔽）；未連線或無位址時回傳 `None`。
+    /// 次要小字：本機 IP（隱私模式下遮蔽）；非已連線或無位址時回傳 `None`。
     fn ip_caption(&self) -> Option<UiNode> {
-        if !self.connected {
+        if self.state != NetState::Connected {
             return None;
         }
         let ip = self.local_ipv4.as_deref()?;
@@ -649,7 +710,7 @@ impl NetworkStatusWidget {
     fn xlarge_header_caption(&self) -> Option<UiNode> {
         let latency = self
             .latency_ms
-            .filter(|_| self.connected)
+            .filter(|_| self.state == NetState::Connected)
             .map(|ms| format!("延遲 {ms:.0} ms"));
         let ip = match self.ip_caption() {
             Some(UiNode::Text { content, .. }) => Some(content),
@@ -663,11 +724,11 @@ impl NetworkStatusWidget {
         Some(UiNode::caption(text, 11.0, true))
     }
 
-    /// 4×2 標題列：左為連線名稱，右上為走勢圖時間窗內的峰值（見 [`Self::peak_caption`]）；
-    /// IP 位址只在 4×4 以上顯示。
+    /// 4×2 標題列：左為連線名稱，右上為狀態提示（等待中／已斷線，見 [`Self::state_caption`]）
+    /// 或走勢圖時間窗內的峰值（見 [`Self::peak_caption`]）；IP 位址只在 4×4 以上顯示。
     fn header_row(&self) -> UiNode {
         let mut children = vec![self.title_node(), UiNode::Spacer];
-        children.extend(self.peak_caption());
+        children.extend(self.state_caption().or_else(|| self.peak_caption()));
         UiNode::HStack {
             gap: 8.0,
             padding: 0.0,
@@ -692,7 +753,7 @@ impl NetworkStatusWidget {
             children: vec![
                 direction_arrow(direction),
                 UiNode::Text {
-                    content: format!("{} {}", direction.label, self.format_speed(bytes_per_sec)),
+                    content: format!("{} {}", direction.label, self.speed_display(bytes_per_sec)),
                     size: 11.0,
                     weight: 500,
                     color: SemanticColor::Secondary,
@@ -704,14 +765,23 @@ impl NetworkStatusWidget {
         }
     }
 
-    /// 下載與上傳並列的速率列：兩欄等寬、同字級，數字落在同一條基線上。
+    /// 下載與上傳並列的速率列：兩欄等寬、同字級，數字落在同一條基線上；
+    /// 等待中兩欄皆為 `--`（不用 0 冒充）。
     fn speeds_row(&self, number_size: f32) -> UiNode {
         UiNode::HStack {
             gap: 16.0,
             padding: 0.0,
             children: vec![
-                Self::speed_block(DOWN, self.compact_speed(self.rx_bytes_per_sec), number_size),
-                Self::speed_block(UP, self.compact_speed(self.tx_bytes_per_sec), number_size),
+                Self::speed_block(
+                    DOWN,
+                    self.speed_or_waiting(self.rx_bytes_per_sec),
+                    number_size,
+                ),
+                Self::speed_block(
+                    UP,
+                    self.speed_or_waiting(self.tx_bytes_per_sec),
+                    number_size,
+                ),
             ],
         }
     }
@@ -728,8 +798,8 @@ impl NetworkStatusWidget {
 
     fn stat_rows(&self) -> Vec<UiNode> {
         let mut rows = vec![
-            stat_row("下載峰值", self.format_speed(self.peak_rx_bps)),
-            stat_row("上傳峰值", self.format_speed(self.peak_tx_bps)),
+            stat_row("下載峰值", self.speed_display(self.peak_rx_bps)),
+            stat_row("上傳峰值", self.speed_display(self.peak_tx_bps)),
         ];
         if let Some(ms) = self.latency_ms {
             rows.push(stat_row("延遲", format!("{ms:.0} ms")));
@@ -740,7 +810,7 @@ impl NetworkStatusWidget {
     /// 2×2：比照磁碟活動 2×2 的垂直節奏——標題下緊接方向標籤、下載大數字與上傳圖例，
     /// 延遲小字貼底；沒有延遲資料時改放本機 IP（4×2 右上改為峰值，IP 不再出現在 4×2）。
     fn render_small(&self) -> UiNode {
-        let (rx_number, rx_unit) = self.compact_speed(self.rx_bytes_per_sec);
+        let (rx_number, rx_unit) = self.speed_or_waiting(self.rx_bytes_per_sec);
         let mut children = vec![
             self.title_node(),
             direction_label(DOWN),
@@ -749,8 +819,12 @@ impl NetworkStatusWidget {
             self.rate_legend(UP, self.tx_bytes_per_sec),
             UiNode::Spacer,
         ];
-        // 有延遲資料時貼底顯示延遲，沒有時改放本機 IP，底部不留空
-        children.extend(self.latency_caption().or_else(|| self.ip_caption()));
+        // 等待中／已斷線時貼底顯示狀態提示；已連線時有延遲資料貼底顯示延遲，沒有時改放本機 IP
+        children.extend(
+            self.state_caption()
+                .or_else(|| self.latency_caption())
+                .or_else(|| self.ip_caption()),
+        );
         UiNode::VStack {
             gap: 4.0,
             padding: 16.0,
@@ -773,7 +847,7 @@ impl NetworkStatusWidget {
     /// 不各自縮放——否則較小的上傳線也會頂到圖頂，看起來像同樣達到峰值。
     fn render_medium_gauges(&self) -> UiNode {
         let lane = |direction: Direction, bps: u64, history: Vec<f32>| {
-            let (number, unit) = self.compact_speed(bps);
+            let (number, unit) = self.speed_or_waiting(bps);
             UiNode::VStack {
                 gap: 0.0,
                 padding: 0.0,
@@ -831,7 +905,7 @@ impl NetworkStatusWidget {
     /// 根直欄內距少 [`HEADER_LIFT`]，複製圓鍵與標題垂直置中；主體再包一層 [`HEADER_LIFT`] 內距。
     fn render_large(&self) -> UiNode {
         let mut title_area = vec![self.title_node(), UiNode::Spacer];
-        title_area.extend(self.ip_caption());
+        title_area.extend(self.state_caption().or_else(|| self.ip_caption()));
         // 下載、上傳同為 36 DIP：至多四個字元的數值加單位（如「1.76 MB/s」）放得進半張卡片
         let mut body = vec![self.speeds_row(36.0)];
         // 與磁碟活動一致：單圖雙線共用刻度，圖的右上方以一個「峰值」標示時間窗內兩序列的
@@ -871,14 +945,14 @@ impl NetworkStatusWidget {
         // 每條通道：方向標籤、速率大數字、該方向峰值小字，底端是定寬空白列（撐出半寬）。
         // 兩條通道內容同高（數值同字級），伸展後等高，與右欄兩張走勢圖一一對齊
         let lane = |direction: Direction, bps: u64, peak: u64| {
-            let (number, unit) = self.compact_speed(bps);
+            let (number, unit) = self.speed_or_waiting(bps);
             UiNode::VStack {
                 gap: 0.0,
                 padding: 0.0,
                 children: vec![
                     direction_label(direction),
                     speed_number(number, unit, XLARGE_SPEED_SIZE),
-                    UiNode::caption(format!("峰值 {}", self.format_speed(peak)), 11.0, true),
+                    UiNode::caption(format!("峰值 {}", self.speed_display(peak)), 11.0, true),
                     UiNode::Spacer,
                     width_strut(strut_width),
                 ],
@@ -900,7 +974,10 @@ impl NetworkStatusWidget {
         ];
 
         let mut header_area = vec![UiNode::Spacer];
-        header_area.extend(self.xlarge_header_caption());
+        header_area.extend(
+            self.state_caption()
+                .or_else(|| self.xlarge_header_caption()),
+        );
         // 下載、上傳各一張獨立走勢圖（皆有面積填色與端點圓點），等高、相隔一個通道間距
         let lane_chart = |history: Vec<f32>, color: SemanticColor| UiNode::VStack {
             gap: 0.0,
@@ -1603,5 +1680,177 @@ mod tests {
         assert!((gap_of(52.0) - 7.8).abs() < 0.01);
         assert!((gap_of(34.0) - 5.1).abs() < 0.01);
         assert!((gap_of(28.0) - 5.0).abs() < 0.01);
+    }
+
+    /// 指定尺寸卡面上的所有文字 `(內容, 顏色)`，供五狀態文案與語意色檢查。
+    fn text_colors(widget: &NetworkStatusWidget, size: WidgetSize) -> Vec<(String, SemanticColor)> {
+        widget
+            .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+            .to_flat_nodes()
+            .into_iter()
+            .filter_map(|n| match n.kind {
+                FlatNodeKind::Text { content, color, .. } => Some((content, color)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 一筆乙太網路遙測（`connected` 決定上線與否）；上線時帶流量與本機 IP。
+    fn ethernet_batch(connected: bool) -> MaskedTelemetryBatch {
+        MaskedTelemetryBatch {
+            timestamp_ms: 1000,
+            network: Some(NetworkSnapshot {
+                interface_name: "Ethernet".to_string(),
+                is_connected: connected,
+                rx_bytes_per_sec: u64::from(connected) * 2 * 1024 * 1024,
+                tx_bytes_per_sec: u64::from(connected) * 512 * 1024,
+                wifi_ssid: None,
+                wifi_signal_pct: None,
+                latency_ms: None,
+                local_ipv4: Some("192.168.1.50".to_string()),
+            }),
+            ..MaskedTelemetryBatch::default()
+        }
+    }
+
+    const ALL_SIZES: [WidgetSize; 4] = [
+        WidgetSize::Small2x2,
+        WidgetSize::Medium4x2,
+        WidgetSize::Large4x4,
+        WidgetSize::XLarge6x4,
+    ];
+
+    /// 五狀態「載入中」：第一筆遙測前，所有尺寸為「等待中」——標題「等待中」、次要色
+    /// 「等待資料」、速率以 `--` 呈現（不用 0 冒充），不出現「未連線／已斷線」
+    /// 文案，也不用警示色。
+    #[test]
+    fn initial_state_is_waiting_not_disconnected() {
+        let widget = NetworkStatusWidget::default();
+        for size in ALL_SIZES {
+            let texts = text_colors(&widget, size);
+            assert!(texts.iter().any(|(c, _)| c == "等待中"), "{size:?}");
+            assert!(
+                texts
+                    .iter()
+                    .any(|(c, col)| c == "等待資料" && *col == SemanticColor::Secondary),
+                "{size:?}: 等待狀態提示為次要色"
+            );
+            assert!(
+                !texts.iter().any(|(c, _)| c == "未連線" || c == "已斷線"),
+                "{size:?}: 等待中不該看起來像已斷線"
+            );
+            assert!(
+                !texts
+                    .iter()
+                    .any(|(_, color)| *color == SemanticColor::Danger),
+                "{size:?}: 等待中不是錯誤，不用警示色"
+            );
+            assert!(
+                texts.iter().any(|(c, _)| c == "--"),
+                "{size:?}: 速率不以 0 冒充"
+            );
+        }
+    }
+
+    /// 4×2 三種樣式（雙線走勢／分欄速度／統計摘要）都正確處理等待狀態：
+    /// 標題「等待中」、狀態提示小字、速率 `--`，無斷線文案與警示色。
+    #[test]
+    fn all_medium_styles_handle_the_waiting_state() {
+        let mut widget = NetworkStatusWidget::default();
+        for style in ["sparkline", "speed_gauges", "compact_cards"] {
+            assert!(
+                widget
+                    .on_config_changed(&format!("display_style = {style}"))
+                    .is_ok()
+            );
+            let texts = text_colors(&widget, WidgetSize::Medium4x2);
+            assert!(texts.iter().any(|(c, _)| c == "等待中"), "{style}");
+            assert!(
+                texts
+                    .iter()
+                    .any(|(c, col)| c == "等待資料" && *col == SemanticColor::Secondary),
+                "{style}"
+            );
+            assert!(
+                !texts
+                    .iter()
+                    .any(|(c, _)| c == "未連線" || c == "已斷線" || c == "0 KB/s"),
+                "{style}: 等待中不以 0 或斷線文案冒充"
+            );
+            assert!(
+                !texts
+                    .iter()
+                    .any(|(_, color)| *color == SemanticColor::Danger),
+                "{style}"
+            );
+        }
+    }
+
+    /// 收到第一筆上線遙測後才進入「已連線」渲染：標題為介面名稱、右上為峰值，
+    /// 等待與斷線文案消失、警示色不出現。
+    #[test]
+    fn first_telemetry_enters_connected_rendering() {
+        let mut widget = NetworkStatusWidget::default();
+        assert!(widget.on_telemetry(&ethernet_batch(true)));
+        for size in ALL_SIZES {
+            let texts = text_colors(&widget, size);
+            assert!(
+                !texts
+                    .iter()
+                    .any(|(c, _)| c == "等待中" || c == "等待資料" || c == "已斷線"),
+                "{size:?}: 上線後不殘留等待／斷線文案"
+            );
+            // 乙太介面命名：標題為「乙太網路」（主要色）
+            assert!(
+                texts
+                    .iter()
+                    .any(|(c, col)| c == "乙太網路" && *col == SemanticColor::Primary),
+                "{size:?}"
+            );
+        }
+        // 4×2：上線後右上角為走勢圖時間窗內的峰值
+        let texts = text_colors(&widget, WidgetSize::Medium4x2);
+        assert!(texts.iter().any(|(c, _)| c == "峰值 2.00 MB/s"));
+    }
+
+    /// 收到斷線遙測後進入「已斷線」渲染，並與等待狀態逐尺寸比對：標題文案不同
+    /// （「等待中」vs「未連線」）、狀態提示不同（次要色「等待資料」vs
+    /// 警示色「已斷線」），且等待不用警示色、斷線才有。
+    #[test]
+    fn disconnected_after_telemetry_differs_from_waiting() {
+        let waiting = NetworkStatusWidget::default();
+        let mut offline = NetworkStatusWidget::default();
+        assert!(offline.on_telemetry(&ethernet_batch(false)));
+        for size in ALL_SIZES {
+            let w = text_colors(&waiting, size);
+            let d = text_colors(&offline, size);
+            // 等待：次要色提示，無警示色
+            assert!(w.iter().any(|(c, _)| c == "等待中"), "{size:?}");
+            assert!(
+                w.iter()
+                    .any(|(c, col)| c == "等待資料" && *col == SemanticColor::Secondary),
+                "{size:?}"
+            );
+            assert!(
+                !w.iter().any(|(_, color)| *color == SemanticColor::Danger),
+                "{size:?}"
+            );
+            // 斷線：「未連線」標題＋警示色「已斷線」
+            assert!(d.iter().any(|(c, _)| c == "未連線"), "{size:?}");
+            assert!(
+                d.iter()
+                    .any(|(c, col)| c == "已斷線" && *col == SemanticColor::Danger),
+                "{size:?}"
+            );
+            // 兩者文案互不出現
+            assert!(
+                !w.iter().any(|(c, _)| c == "未連線" || c == "已斷線"),
+                "{size:?}"
+            );
+            assert!(
+                !d.iter().any(|(c, _)| c == "等待中" || c == "等待資料"),
+                "{size:?}"
+            );
+        }
     }
 }

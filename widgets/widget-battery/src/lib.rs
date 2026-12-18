@@ -423,6 +423,63 @@ impl BatteryWidget {
         }
     }
 
+    /// 是否為「等待資料」載入狀態：首筆遙測尚未到達（`has_sample` 為 false）
+    /// 且也沒有任何無線週邊資料。首筆樣本到達後（含桌機無電池的回報，
+    /// `percent` 為 `None`）即脫離載入狀態，依資料轉為正常或空狀態
+    /// （見 [`Self::render_empty`]，該狀態代表這台電腦沒有電池硬體）。
+    fn is_loading(&self) -> bool {
+        !self.has_sample && self.wireless_devices.is_empty()
+    }
+
+    /// 載入狀態的佔位圓環：淡色軌道、圓心「--」（資料未到，不用 0 冒充，
+    /// 與記憶體／CPU 小工具的「等待資料」模式一致）。
+    fn loading_ring() -> UiNode {
+        UiNode::RingGauge {
+            label: " ".to_string(),
+            ratio: 0.0,
+            value_text: "--".to_string(),
+            color: SemanticColor::Secondary,
+        }
+    }
+
+    /// 水平置中的單行內容（左右彈性間隔夾住，剩餘高度不分配給它）。
+    fn centered(content: UiNode) -> UiNode {
+        UiNode::HStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: vec![UiNode::Spacer, content, UiNode::Spacer],
+        }
+    }
+
+    /// 「等待資料」載入狀態（首筆遙測前）：與空狀態明確區分——
+    /// 圓環圓心為「--」而非裝置圖示，其下另有一行次要色「等待資料」說明；
+    /// 圓環網格佈局與 [`Self::render_empty`] 相同（2×2 一個、4×4 兩列、其餘一列四個）。
+    fn render_loading(size: WidgetSize) -> UiNode {
+        let (count, columns, gap) = match size {
+            WidgetSize::Small2x2 => (1usize, 1usize, 4.0f32),
+            WidgetSize::Large4x4 => (LARGE_MAX_RINGS, 2, 8.0),
+            WidgetSize::Medium4x2 | WidgetSize::XLarge6x4 => (LARGE_MAX_RINGS, 4, 8.0),
+        };
+        let mut body = Self::ring_rows(
+            std::iter::repeat_with(Self::loading_ring)
+                .take(count)
+                .collect(),
+            columns,
+            gap,
+        );
+        let caption_size = if matches!(size, WidgetSize::Small2x2) {
+            11.0
+        } else {
+            12.0
+        };
+        body.push(Self::centered(UiNode::caption(
+            "等待資料",
+            caption_size,
+            false,
+        )));
+        Self::titled_card(gap, body)
+    }
+
     fn detail_bar(&self, dev: &UnifiedDeviceRow, with_detail: bool) -> UiNode {
         let label = if with_detail {
             self.name_with_detail(dev.icon, dev)
@@ -1170,6 +1227,10 @@ impl Widget for BatteryWidget {
     }
 
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
+        // 首筆遙測前為「等待資料」載入狀態（見 [`BatteryWidget::is_loading`]）
+        if self.is_loading() {
+            return Self::render_loading(ctx.size);
+        }
         match ctx.size {
             WidgetSize::Small2x2 => self.render_small_2x2(),
             WidgetSize::Medium4x2 => self.render_medium_4x2(),
@@ -1951,6 +2012,143 @@ mod tests {
             assert!(
                 texts.iter().all(|t| !t.contains('…') && !t.contains("...")),
                 "size={size:?} must not self-truncate device names, got {texts:?}"
+            );
+        }
+    }
+
+    const ALL_SIZES: [WidgetSize; 4] = [
+        WidgetSize::Small2x2,
+        WidgetSize::Medium4x2,
+        WidgetSize::Large4x4,
+        WidgetSize::XLarge6x4,
+    ];
+
+    fn render_texts(nodes: &[deskkit_sdk::FlatUiNode]) -> Vec<String> {
+        nodes
+            .iter()
+            .filter_map(|n| match &n.kind {
+                FlatNodeKind::Text { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 初始狀態（首筆遙測前）：四個尺寸都是「等待資料」載入狀態——
+    /// 次要色說明文字 + 圓心「--」的佔位圓環，不以 0 或空值冒充，
+    /// 且與空狀態（裝置圖示佔位圓環、無說明文字）明確區分。
+    #[test]
+    fn initial_state_is_loading_until_first_telemetry() {
+        let widget = BatteryWidget::default();
+        for size in ALL_SIZES {
+            let nodes = widget
+                .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+                .to_flat_nodes();
+            assert_titled(&nodes);
+            let texts = render_texts(&nodes);
+            assert!(
+                texts.iter().any(|t| t == "等待資料"),
+                "size={size:?} should show loading caption, got {texts:?}"
+            );
+            let rings: Vec<&str> = nodes
+                .iter()
+                .filter_map(|n| match &n.kind {
+                    FlatNodeKind::RingGauge { value_text, .. } => Some(value_text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                rings.iter().all(|v| *v == "--"),
+                "size={size:?} loading rings must show '--', got {rings:?}"
+            );
+            assert!(
+                !rings.is_empty(),
+                "size={size:?} loading should have placeholder rings"
+            );
+        }
+    }
+
+    /// 首筆樣本到達後：四個尺寸恢復正常版面，「等待資料」消失、
+    /// 顯示實際電量百分比（2×2 只列電量最低的兩台，故以該兩台的百分比驗證）。
+    #[test]
+    fn normal_render_after_first_telemetry_sample() {
+        let mut widget = BatteryWidget::default();
+        assert!(widget.on_telemetry(&sample_batch()));
+        for size in ALL_SIZES {
+            let nodes = widget
+                .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+                .to_flat_nodes();
+            assert_titled(&nodes);
+            let texts = render_texts(&nodes);
+            assert!(
+                !texts.iter().any(|t| t == "等待資料"),
+                "size={size:?} should not still be loading, got {texts:?}"
+            );
+            assert!(
+                !nodes.iter().any(|n| matches!(
+                    &n.kind,
+                    FlatNodeKind::RingGauge { value_text, .. } if value_text == "--"
+                )),
+                "size={size:?} should not still show loading rings"
+            );
+            // sample_batch：本機 90%、滑鼠 12%、耳機 15%；任何尺寸都應出現實際百分比
+            let mut percents: Vec<String> =
+                texts.iter().filter(|t| t.ends_with('%')).cloned().collect();
+            percents.extend(nodes.iter().filter_map(|n| match &n.kind {
+                FlatNodeKind::RingGauge { value_text, .. }
+                | FlatNodeKind::ProgressBar { value_text, .. }
+                    if value_text.ends_with('%') =>
+                {
+                    Some(value_text.clone())
+                }
+                _ => None,
+            }));
+            assert!(
+                percents
+                    .iter()
+                    .any(|p| p == "12%" || p == "15%" || p == "90%"),
+                "size={size:?} should show real battery percents, got {texts:?}"
+            );
+        }
+    }
+
+    /// 遙測到達但這台電腦沒有電池（桌機 `percent: None`）且無無線週邊：
+    /// 空狀態（裝置圖示佔位圓環、無「等待資料」），與載入狀態明確區分。
+    #[test]
+    fn empty_state_when_telemetry_arrives_without_battery() {
+        let mut widget = BatteryWidget::default();
+        let batch = MaskedTelemetryBatch {
+            battery: Some(BatterySnapshot {
+                percent: None,
+                ..BatterySnapshot::default()
+            }),
+            wireless_devices: Some(Vec::new()),
+            ..MaskedTelemetryBatch::default()
+        };
+        assert!(widget.on_telemetry(&batch));
+        for size in ALL_SIZES {
+            let nodes = widget
+                .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+                .to_flat_nodes();
+            assert_titled(&nodes);
+            let texts = render_texts(&nodes);
+            assert!(
+                !texts.iter().any(|t| t == "等待資料"),
+                "size={size:?} should not be loading once telemetry arrived, got {texts:?}"
+            );
+            let rings: Vec<&str> = nodes
+                .iter()
+                .filter_map(|n| match &n.kind {
+                    FlatNodeKind::RingGauge { value_text, .. } => Some(value_text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                !rings.contains(&"--"),
+                "size={size:?} should not show loading rings, got {rings:?}"
+            );
+            assert!(
+                rings.iter().any(|v| v.starts_with('[')),
+                "size={size:?} should show empty-state device rings, got {rings:?}"
             );
         }
     }
