@@ -1,4 +1,4 @@
-//! 真正的 WASM Component Model (`wit/widget.wit` v0.2) 沙盒執行期與 AOT (`.cwasm`) 零 JIT 載入器。
+//! 真正的 WASM Component Model (`wit/widget.wit` v0.3) 沙盒執行期與 AOT (`.cwasm`) 零 JIT 載入器。
 //!
 //! 雙重時間防護（Fuel + Epoch Interruption）、8 MiB 記憶體硬上限與 `memory_reservation` 調校、
 //! 零權限 WASI p2 沙盒、以及 Manifest 強制權限遮罩。
@@ -64,7 +64,7 @@ use wit_host::deskkit::widget::{
 static HOST_UTC_OFFSET_MINUTES: AtomicI32 = AtomicI32::new(0);
 
 /// 宿主附加於設定字串之本機時區鍵名（僅提供給 `[refresh] local_time = true` 的小工具）。
-pub const HOST_TZ_CONFIG_KEY: &str = "host_tz_offset_min";
+pub(crate) const HOST_TZ_CONFIG_KEY: &str = "host_tz_offset_min";
 
 /// 更新宿主本機時區偏移（分鐘，東正西負）；回傳數值是否與先前不同。
 pub fn set_host_utc_offset_minutes(minutes: i32) -> bool {
@@ -114,12 +114,12 @@ pub struct QueuedHostAction {
 /// 每次回呼最多排隊的宿主動作數。
 const MAX_PENDING_ACTIONS: usize = 8;
 /// 一次點擊（一次 `on-action`）每個小工具最多放行的外部連結數。
-pub const MAX_EXTERNAL_LINKS_PER_GESTURE: u8 = 1;
+pub(crate) const MAX_EXTERNAL_LINKS_PER_GESTURE: u8 = 1;
 /// 一次點擊（一次 `on-action`）每個小工具最多放行的剪貼簿寫入數（含會寫入剪貼簿的宿主動作）。
-pub const MAX_CLIPBOARD_WRITES_PER_GESTURE: u8 = 1;
+pub(crate) const MAX_CLIPBOARD_WRITES_PER_GESTURE: u8 = 1;
 /// 宿主動作 URI 與剪貼簿內容的長度上限（位元組）。便條小工具最多 12 項，
 /// 整份清單即使每項數百個中文字也遠低於此值。
-pub const MAX_HOST_ACTION_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_HOST_ACTION_BYTES: usize = 16 * 1024;
 
 /// 宿主動作在「一次點擊」預算中的類別。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
