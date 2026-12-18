@@ -818,8 +818,9 @@ unsafe fn paint_member_row(
                 radiusX: r,
                 radiusY: r,
             };
+            // 圓點旁沒有底色可依靠：用對卡片至少 3:1 的強調色（`FP-23`）
             page.ctx
-                .FillEllipse(&raw const dot, &solid(page.ctx, page.colors.accent)?);
+                .FillEllipse(&raw const dot, &solid(page.ctx, page.colors.accent_ui)?);
         }
         let icon_left = left + DOT_SLOT;
         paint_member_icon(page, ui, &member.key, icon_left, mid - ICON * 0.5, ICON)?;

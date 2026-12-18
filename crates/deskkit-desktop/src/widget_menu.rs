@@ -36,6 +36,8 @@ pub enum WidgetMenuCommand {
     DissolveStack,
     /// 與桌面上第 n 個候選小工具疊成堆疊（候選清單由呼叫端提供；`FP-31`）
     StackWith(u8),
+    /// 復原上一個堆疊操作（提示消失後 60 秒內；`FP-95`）
+    UndoStackOp,
     /// 開啟管理中心
     OpenManager,
 }
@@ -111,10 +113,15 @@ pub struct WidgetMenuSpec<'a> {
     pub size_blockers: &'a [(WidgetSize, String)],
     /// 可以一起疊成堆疊的鄰近小工具：(顯示名稱, 對方已在堆疊中)，依距離排序
     pub stack_candidates: &'a [(String, bool)],
+    /// 「復原疊放」等（`FP-95`）：上一個堆疊操作還能復原、而且與這張卡片有關時為它的文字（由宿主依
+    /// 操作種類從 `ui_copy` 選擇）；`None` = 不列出
+    pub stack_undo: Option<&'a str>,
 }
 
-/// 產生右鍵選單項目，依「這一個 → 堆疊 → 移除 → 管理中心」分組：
+/// 產生右鍵選單項目，依「復原 → 這一個 → 堆疊 → 移除 → 管理中心」分組：
 ///
+/// - 能復原上一個堆疊操作時，第一項是「復原疊放」等（後接分隔線；版面鎖定時變灰），與 macOS「編輯」
+///   選單的「復原」相同位置。
 /// - 尺寸（目前尺寸打勾）；在堆疊中時改稱「堆疊大小」，整組一起改。
 /// - 設定與「再放一個」。
 /// - 堆疊：在堆疊中時「顯示 ▸（成員清單）」「自動輪替」「將「X」移出堆疊」「解散堆疊」；不在堆疊中時列出可以
@@ -126,6 +133,13 @@ pub fn build_widget_menu_entries(spec: &WidgetMenuSpec<'_>) -> Vec<WidgetMenuEnt
     let mut entries = Vec::with_capacity(spec.sizes.len() + 12);
     let name = spec.widget_name.trim();
     let stacked = spec.stack_auto_rotate.is_some();
+    if let Some(label) = spec.stack_undo {
+        entries.push(WidgetMenuEntry {
+            enabled: spec.can_rearrange,
+            ..WidgetMenuEntry::item(label, WidgetMenuCommand::UndoStackOp)
+        });
+        entries.push(WidgetMenuEntry::separator());
+    }
     if spec.sizes.len() > 1 {
         let prefix = if stacked {
             deskkit_common::ui_copy::LABEL_STACK_SIZE
@@ -371,6 +385,7 @@ mod tests {
             stack_current: 0,
             size_blockers: &[],
             stack_candidates: candidates,
+            stack_undo: None,
         }
     }
 
@@ -513,6 +528,49 @@ mod tests {
         assert_eq!(entries[8].label, "將「天氣」移出堆疊");
         assert_eq!(entries[9].label, "解散堆疊");
         assert_eq!(entries[11].label, "從桌面移除「天氣」");
+    }
+
+    #[test]
+    fn undo_is_the_first_entry_only_when_offered() {
+        // 能復原：第一項、後接分隔線
+        let entries = build_widget_menu_entries(&WidgetMenuSpec {
+            stack_undo: Some("復原解散堆疊"),
+            ..spec("時鐘", &[WidgetSize::Small2x2], WidgetSize::Small2x2, &[])
+        });
+        assert_eq!(
+            commands(&entries),
+            [
+                Some(WidgetMenuCommand::UndoStackOp),
+                None,
+                Some(WidgetMenuCommand::Configure),
+                Some(WidgetMenuCommand::Duplicate),
+                None,
+                Some(WidgetMenuCommand::RemoveFromDesktop),
+                None,
+                Some(WidgetMenuCommand::OpenManager),
+            ]
+        );
+        assert_eq!(entries[0].label, "復原解散堆疊");
+        assert!(entries[0].enabled);
+        // 版面鎖定：變灰
+        let locked = build_widget_menu_entries(&WidgetMenuSpec {
+            stack_undo: Some("復原移出堆疊"),
+            can_rearrange: false,
+            ..spec("時鐘", &[WidgetSize::Small2x2], WidgetSize::Small2x2, &[])
+        });
+        assert!(!locked[0].enabled);
+        // 不能復原：不出現
+        let plain = build_widget_menu_entries(&spec(
+            "時鐘",
+            &[WidgetSize::Small2x2],
+            WidgetSize::Small2x2,
+            &[],
+        ));
+        assert!(
+            plain
+                .iter()
+                .all(|e| e.command != Some(WidgetMenuCommand::UndoStackOp))
+        );
     }
 
     #[test]

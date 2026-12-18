@@ -81,9 +81,9 @@ impl RemovalQueue {
         due
     }
 
-    /// 是否沒有等待中的移除。
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+    /// 最早的移除到期時間（沒有等待中的移除時 `None`）。
+    pub fn next_due(&self) -> Option<Instant> {
+        self.items.iter().map(|p| p.deadline).min()
     }
 
     /// 取出全部（程式結束前完成刪除）。
@@ -147,6 +147,8 @@ fn remove_dir_if_present(path: &Path) -> io::Result<()> {
 
 /// 刪除單一實例的設定檔（含暫存、備份與損毀另存檔）與隔離資料夾（`FP-30`：關閉「天氣預報 2」時使用）。
 pub fn purge_instance_data(instance_key: &str, paths: &RemovalPaths) {
+    // 設定檔將被刪除：延後寫入佇列不能再以「上次寫過相同內容」略過之後的寫入（`FP-14`）
+    crate::persist::forget_all();
     let Some(data) = widget_user_data(instance_key, paths) else {
         tracing::warn!(id = %instance_key, "實例鍵不安全，略過清除本機資料");
         return;
@@ -214,6 +216,7 @@ pub fn sweep_removed_instances(enabled: &[String], paths: &RemovalPaths) -> Vec<
 
 /// 刪除小工具所有實例的設定檔與隔離資料夾，以及行事曆權杖與信任紀錄（任一步失敗只記錄，繼續其餘步驟）。
 pub fn purge_widget_user_data(widget_id: &str, paths: &RemovalPaths) {
+    crate::persist::forget_all();
     // 只接受套件 ID（第一個實例的鍵）：權杖與信任紀錄屬於套件
     let is_package = deskkit_common::InstanceKey::parse(widget_id).is_some_and(|k| k.is_primary());
     if !is_package || widget_user_data(widget_id, paths).is_none() {

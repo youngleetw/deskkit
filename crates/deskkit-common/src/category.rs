@@ -180,6 +180,7 @@ pub fn infer_builtin_category(widget_id: &str) -> &'static str {
         | "com.deskkit.pomodoro" => CATEGORY_TIME,
         "com.deskkit.notes-todo"
         | "com.deskkit.quick-actions"
+        | "com.deskkit.launcher"
         | "com.deskkit.media-player"
         | "com.deskkit.weather"
         | "com.deskkit.stocks"

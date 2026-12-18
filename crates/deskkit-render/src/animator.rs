@@ -9,27 +9,19 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use deskkit_common::{FlatNodeKind, FlatUiNode};
 
 use crate::ButtonVisualState;
 
-/// 是否依系統「動畫效果」設定停用位移與縮放類動畫（僅保留淡入與數值過渡）。
-static REDUCE_MOTION: AtomicBool = AtomicBool::new(false);
-
-/// 設定是否減少動態效果（對應 Windows「設定 › 協助工具 › 視覺效果 › 動畫效果」關閉時）。
-///
-/// 啟用後卡片進場與拖移拿起不再縮放，只保留淡入與投影變化。
-pub fn set_reduce_motion(reduce: bool) {
-    REDUCE_MOTION.store(reduce, Ordering::Relaxed);
-}
-
-/// 是否減少動態效果（管理中心的轉圈與進度動畫據此改為靜態）。
+/// 系統是否要求減少動態（讀 [`deskkit_common::system_prefs`] 的單一快取，宿主在
+/// `WM_SETTINGCHANGE` 時更新）：開啟時卡片不做位移與縮放，只保留淡入與數值過渡；管理中心的轉圈與
+/// 進度動畫也據此改為靜態。
+#[inline]
 #[must_use]
 pub fn reduce_motion() -> bool {
-    REDUCE_MOTION.load(Ordering::Relaxed)
+    deskkit_common::system_prefs::reduce_motion()
 }
 
 /// 單一數值通道之二階解析臨界阻尼彈簧狀態。
@@ -143,6 +135,8 @@ pub struct WidgetAnimator {
     pressed_action: Option<String>,
     last_tick: Instant,
     active: bool,
+    /// 進行中的只有儀表彈簧（宿主可用較低的步進頻率，不必鎖定垂直同步）
+    gauges_only: bool,
     /// 儀表彈簧進行中時的節點複本（跨幀重用配置；彈簧收斂後不再使用）
     scratch: Vec<FlatUiNode>,
     /// 本幀需要回填的儀表：`(節點索引, 目前比例)`
@@ -165,7 +159,16 @@ pub struct WidgetAnimator {
     content_alpha: f32,
     /// 內容轉場正在收起上一個成員的內容（繪製時用舊節點）
     content_outgoing: bool,
+    /// 使用者點了這張卡片的通知（`FP-34`）：輕輕浮起一次再落回
+    attention: SmoothScalar,
 }
+
+/// 通知提示浮起時的放大量（減少動態效果時只加深投影）。
+const ATTENTION_SCALE_DELTA: f32 = 0.03;
+/// 通知提示浮起時的投影深度（相當於拿起的比例）。
+const ATTENTION_LIFT: f32 = 0.6;
+/// 通知提示的彈簧角頻率（約 0.6 秒來回）。
+const ATTENTION_OMEGA: f32 = 16.0;
 
 /// 頁碼位置正規化的分母（堆疊最多 10 個成員）。
 const INDICATOR_POSITION_SPAN: f32 = 9.0;
@@ -211,6 +214,7 @@ impl WidgetAnimator {
             pressed_action: None,
             last_tick: now,
             active: fade_in,
+            gauges_only: false,
             scratch: Vec::new(),
             overrides: Vec::new(),
             count_overrides: Vec::new(),
@@ -222,7 +226,22 @@ impl WidgetAnimator {
             content_offset: 0.0,
             content_alpha: 1.0,
             content_outgoing: false,
+            attention: SmoothScalar::new(0.0),
         }
+    }
+
+    /// 播放一次「在這裡」的提示：卡片輕輕浮起再落回（使用者點了這個小工具的通知）。
+    pub fn start_attention_pulse(&mut self) {
+        self.attention.set_target(1.0);
+        self.wake();
+    }
+
+    /// 推進通知提示；浮到頂後自動落回。回傳是否仍在進行。
+    fn advance_attention(&mut self, dt: f32) -> bool {
+        if self.attention.target > 0.5 && self.attention.current > 0.9 {
+            self.attention.set_target(0.0);
+        }
+        self.attention.advance(dt, ATTENTION_OMEGA)
     }
 
     /// 設定拖移中的卡片是否正對準這張卡片（放開就疊成 Smart Stack）；改變時回傳 `true`。
@@ -350,7 +369,7 @@ impl WidgetAnimator {
         let Some((start, dir, bounce)) = self.content_transition else {
             return false;
         };
-        let reduce = REDUCE_MOTION.load(Ordering::Relaxed);
+        let reduce = reduce_motion();
         let shift = if reduce { 0.0 } else { CONTENT_SHIFT_DIP };
         let elapsed = now.saturating_duration_since(start);
         if bounce {
@@ -400,7 +419,7 @@ impl WidgetAnimator {
     /// 取得目前整卡縮放係數（合併進場浮現與拖移拿起回饋）。
     #[must_use]
     pub fn scale(&self) -> f32 {
-        if REDUCE_MOTION.load(Ordering::Relaxed) {
+        if reduce_motion() {
             return 1.0;
         }
         let entrance_scale =
@@ -408,13 +427,17 @@ impl WidgetAnimator {
         entrance_scale
             * (1.0 + LIFT_SCALE_DELTA * self.lift.current)
             * (1.0 - STACK_TARGET_SINK * self.stack_target.current)
+            * (1.0 + ATTENTION_SCALE_DELTA * self.attention.current.clamp(0.0, 1.0))
     }
 
     /// 取得目前拿起進度 (`0.0..=1.0`)，供投影加深使用。
     #[must_use]
-    pub const fn lift(&self) -> f32 {
+    pub fn lift(&self) -> f32 {
         // 回彈期間彈簧會短暫越過端點；投影只取 0..=1
-        self.lift.current.clamp(0.0, 1.0)
+        self.lift
+            .current
+            .max(self.attention.current * ATTENTION_LIFT)
+            .clamp(0.0, 1.0)
     }
 
     /// 取得目前 macOS Sonoma 前景淡化係數 (`0.0` = 全彩鮮明，`1.0` = 單色低干擾)。
@@ -452,6 +475,20 @@ impl WidgetAnimator {
         self.entrance = SmoothScalar::new(1.0);
         self.entrance_start = Instant::now();
         self.last_tick = self.entrance_start;
+    }
+
+    /// 開始退場：進場的反向（淡出並略為縮小；「減少動態效果」時只淡出）。卡片從桌面移除前播放，
+    /// [`Self::exit_finished`] 為 `true` 後即可銷毀視窗。
+    pub fn start_exit(&mut self) {
+        self.entrance.set_target(0.0);
+        self.entrance_start = Instant::now();
+        self.wake();
+    }
+
+    /// 退場淡出已完成（幾乎看不見）。
+    #[must_use]
+    pub fn exit_finished(&self) -> bool {
+        self.entrance.target <= 0.0 && self.entrance.current <= 0.02
     }
 
     /// 取得目前滑鼠懸停的按鈕 `action_id`。
@@ -524,6 +561,7 @@ impl WidgetAnimator {
             self.last_tick = Instant::now();
         }
         self.active = true;
+        self.gauges_only = false;
     }
 
     /// 根據最新一幀的 [`FlatUiNode`] 更新所有儀表與進度條的目標比例，並同步推進全部彈簧一步。
@@ -571,6 +609,7 @@ impl WidgetAnimator {
         still_animating |= self.indicator_position.advance(dt, STACK_FEEDBACK_OMEGA);
         still_animating |= self.advance_content_transition(now);
         still_animating |= self.lift.advance_bouncy(dt, LIFT_OMEGA, LIFT_DAMPING_RATIO);
+        still_animating |= self.advance_attention(dt);
 
         for springs in self.buttons.values_mut() {
             still_animating |= springs.hover.advance(dt, HOVER_OMEGA);
@@ -590,6 +629,7 @@ impl WidgetAnimator {
         let entrance_live = now >= self.entrance_start;
         self.overrides.clear();
         self.count_overrides.clear();
+        let others_animating = still_animating;
         let mut gauge_count = 0usize;
         let mut counter_count = 0usize;
         for (idx, node) in nodes.iter().enumerate() {
@@ -618,10 +658,16 @@ impl WidgetAnimator {
                     .ratios
                     .entry(node.id)
                     .or_insert_with(|| SmoothScalar::new(if entering { 0.0 } else { target }));
+                // 靜止中的儀表只變動一點點（每秒的遙測抖動）或系統要求減少動態效果時直接跳到新值：
+                // 閒置桌面不必為肉眼幾乎看不出的變化播放約 400 ms 的彈簧（`FP-11`）
+                let small_step = (target - entry.current).abs() < GAUGE_SNAP_DELTA
+                    && entry.velocity.abs() < GAUGE_REST_VELOCITY;
                 entry.set_target(target);
-                // 系統「減少動態效果」：圓環、儀表與進度條直接落在目標值，不掃入也不滑動
-                if reduce_motion() {
-                    *entry = SmoothScalar::new(target);
+                // 系統「減少動態效果」：圓環、儀表與進度條直接落在目標值，不掃入也不滑動；
+                // 非進場時的微小遙測抖動同樣直接到位（`FP-11`）
+                if reduce_motion() || (!entering && small_step) {
+                    entry.current = entry.target;
+                    entry.velocity = 0.0;
                 }
                 // 錯開進場尚未輪到這張卡片時維持在零，等卡片開始浮現才一起動
                 if entrance_live && entry.advance(dt, GAUGE_OMEGA) {
@@ -648,6 +694,7 @@ impl WidgetAnimator {
         let overridden = self.fill_scratch(nodes);
         self.prune_springs(nodes, gauge_count, counter_count);
         self.active = still_animating;
+        self.gauges_only = still_animating && !others_animating;
         overridden
     }
 
@@ -742,6 +789,13 @@ impl WidgetAnimator {
         moving
     }
 
+    /// 是否需要以垂直同步步進：進行中的動畫不只有儀表彈簧（懸停、按壓、進場、拿起等）。
+    /// 只有儀表在移動時宿主以 [`GAUGE_STEP`] 的間隔步進即可（數值過渡，不是跟手的互動）。
+    #[must_use]
+    pub const fn wants_vsync(&self) -> bool {
+        self.active && !self.gauges_only
+    }
+
     /// 回傳目前是否仍有尚未收斂的微動畫（收斂後為 `false`，宿主應立即停止高頻計時器）。
     #[must_use]
     pub const fn is_animating(&self) -> bool {
@@ -769,6 +823,12 @@ const PRESS_DOWN_OMEGA: f32 = 60.0;
 const PRESS_UP_OMEGA: f32 = 24.0;
 /// 儀表與進度條數值彈簧角頻率（約 400ms 收斂，數值變化有重量感而不拖沓）。
 const GAUGE_OMEGA: f32 = 15.0;
+/// 只有儀表彈簧在移動時的步進間隔（約 30 Hz；`FP-11`）。
+pub const GAUGE_STEP: std::time::Duration = std::time::Duration::from_millis(33);
+/// 靜止中的儀表變動小於這個比例時直接跳到新值，不播放彈簧。
+const GAUGE_SNAP_DELTA: f32 = 0.02;
+/// 視為靜止的儀表速度。
+const GAUGE_REST_VELOCITY: f32 = 0.01;
 /// 會隨數值滾動的大型百分比文字最小字級 (DIP)：只處理主數字，不動小字標籤。
 const COUNTER_MIN_FONT: f32 = 20.0;
 
@@ -908,6 +968,28 @@ mod tests {
     }
 
     #[test]
+    fn small_changes_to_a_resting_gauge_snap_without_animating() {
+        let t0 = Instant::now();
+        let mut anim = WidgetAnimator::new_with_entrance(false);
+        let _ = anim.apply_to_nodes(&[sample_ring(1, 0.40)], t0);
+        assert!(!anim.is_animating());
+        // 每秒的遙測抖動（1.5%）：直接跳到新值，不鎖 VSync
+        let next = anim.apply_to_nodes(&[sample_ring(1, 0.415)], t0 + Duration::from_secs(1));
+        assert!(!anim.is_animating());
+        assert!(matches!(
+            next[0].kind,
+            FlatNodeKind::RingGauge { ratio, .. } if (ratio - 0.415).abs() < 0.0001
+        ));
+        // 明顯的變化仍然以彈簧過渡，但只有儀表在動：不需要垂直同步
+        let _ = anim.apply_to_nodes(&[sample_ring(1, 0.6)], t0 + Duration::from_secs(2));
+        assert!(anim.is_animating());
+        assert!(!anim.wants_vsync());
+        // 懸停等互動仍以垂直同步步進
+        assert!(anim.set_hovered_action(Some("play")));
+        assert!(anim.wants_vsync());
+    }
+
+    #[test]
     fn hover_and_settled_gauges_need_no_node_copy() {
         let t0 = Instant::now();
         let mut anim = WidgetAnimator::new_with_entrance(false);
@@ -1007,6 +1089,24 @@ mod tests {
         assert!((anim.opacity() - 1.0).abs() < 0.001);
         assert!((anim.scale() - 1.0).abs() < 0.001);
         assert!(!anim.is_animating());
+    }
+
+    #[test]
+    fn exit_fades_out_within_a_scene_switch() {
+        let mut anim = WidgetAnimator::new_with_entrance(false);
+        anim.start_exit();
+        assert!(anim.is_animating());
+        assert!(!anim.exit_finished());
+        let mut t = Instant::now();
+        let mut frames = 0;
+        while !anim.exit_finished() && frames < 60 {
+            t += Duration::from_millis(16);
+            let _ = anim.apply_to_nodes(&[], t);
+            frames += 1;
+        }
+        // 約 450 ms 內幾乎看不見（主機另有上限，到期一律銷毀）
+        assert!(frames <= 28, "退場花了 {frames} 個畫格");
+        assert!(anim.opacity() <= 0.02);
     }
 
     #[test]
@@ -1220,5 +1320,22 @@ mod tests {
         for text in ["", "%", "1.76", "101%", "2.85%", "-3%", "1,000%", "x%"] {
             assert_eq!(parse_percent(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn attention_pulse_rises_once_then_settles() {
+        let mut t = Instant::now();
+        let mut anim = WidgetAnimator::new_with_entrance(false);
+        anim.start_attention_pulse();
+        let mut peak_lift = 0.0f32;
+        let mut animating = true;
+        for _ in 0..120 {
+            t += Duration::from_millis(16);
+            animating = anim.advance(&[], t);
+            peak_lift = peak_lift.max(anim.lift());
+        }
+        assert!(peak_lift > 0.5, "the card visibly lifts: {peak_lift}");
+        assert!(anim.lift() < 0.01, "and settles back");
+        assert!(!animating, "then stops asking for frames");
     }
 }

@@ -555,6 +555,11 @@ unsafe fn paint_links(
         let color = match (secondary, hovered) {
             (true, false) => page.colors.text_secondary,
             (true, true) => page.colors.text_primary,
+            // 系統強調色（例如黃）直接當文字色可能太淺：與其他連結相同改用通過 4.5:1 的連結色（`FP-23`）
+            (false, false) if page.colors.system_accent => page.colors.link_text,
+            (false, true) if page.colors.system_accent => {
+                super::link_hover_color(page.colors.link_text, page.colors.window_bg.r < 0.5)
+            }
             (false, false) => page.colors.accent,
             (false, true) => page.colors.accent_hover,
         };
@@ -1000,7 +1005,7 @@ unsafe fn paint_progress(
             .FillRoundedRectangle(&raw const track, &solid(page.ctx, page.colors.seg_track)?);
         if fraction > 0.0 {
             page.ctx
-                .FillRoundedRectangle(&raw const fill, &solid(page.ctx, page.colors.accent)?);
+                .FillRoundedRectangle(&raw const fill, &solid(page.ctx, progress_fill(page))?);
         }
         if high_contrast {
             stroke_track_for_high_contrast(page, &track)?;
@@ -1020,6 +1025,15 @@ unsafe fn paint_progress(
             page.colors.text_secondary,
             0,
         )
+    }
+}
+
+/// 進度條的填色：系統強調色時用對卡片至少 3:1 的元件色（與滑桿填色相同，`FP-23`），否則為強調色。
+fn progress_fill(page: &PageCtx<'_>) -> deskkit_common::ColorRgba {
+    if page.colors.system_accent {
+        page.colors.accent_ui
+    } else {
+        page.colors.accent
     }
 }
 
@@ -1054,13 +1068,13 @@ unsafe fn paint_indeterminate(
         page.ctx
             .FillRoundedRectangle(&raw const track, &solid(page.ctx, page.colors.seg_track)?);
         if reduce {
-            let mut tint = page.colors.accent;
+            let mut tint = progress_fill(page);
             tint.a *= 0.45;
             page.ctx
                 .FillRoundedRectangle(&raw const track, &solid(page.ctx, tint)?);
         } else {
             page.ctx
-                .FillRoundedRectangle(&raw const fill, &solid(page.ctx, page.colors.accent)?);
+                .FillRoundedRectangle(&raw const fill, &solid(page.ctx, progress_fill(page))?);
         }
         if ui.system_high_contrast {
             stroke_track_for_high_contrast(page, &track)?;

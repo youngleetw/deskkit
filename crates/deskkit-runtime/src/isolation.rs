@@ -286,6 +286,18 @@ impl WidgetStorageIsolation {
         self.dirty
     }
 
+    /// 有尚未寫入的變更時，[`Self::flush_if_due`] 會寫入的最早時間（主迴圈據此準時醒來，`FP-11`）。
+    #[must_use]
+    pub fn flush_due_at(&self) -> Option<Instant> {
+        if !self.dirty {
+            return None;
+        }
+        Some(
+            self.last_flush
+                .map_or_else(Instant::now, |at| at + KV_MIN_FLUSH_INTERVAL),
+        )
+    }
+
     /// 累計寫入磁碟的次數。
     #[must_use]
     pub const fn disk_writes(&self) -> u64 {

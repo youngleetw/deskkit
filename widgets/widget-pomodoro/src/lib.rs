@@ -5,18 +5,27 @@
 //!
 //! 計時以「結束時間點」為準，連同階段與完成數存在宿主的隔離 KV（[`STATE_KV_KEY`]）：
 //! 程式重新啟動或實例重建後從 KV 還原並繼續倒數；期間已過了結束時間點，就照常進入下一階段。
+//!
+//! 階段結束的提醒（`FP-34`）一律以**宿主排程**送出：計時開始時預約 `phase-end`，暫停、重置、
+//! 切換階段時取消。宿主保存排程，卡片被收進堆疊、卸載或程式重新啟動時照樣準時提醒；
+//! 小工具在階段結束時**不**另外呼叫 `notify`，排程是唯一來源，不會重複提醒。
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
 use deskkit_sdk::{
-    ConfigMemory, FlatNodeKind, FlatUiNode, FrameContext, SemanticColor, UiNode, Widget,
-    WidgetSize, host_kv_get, host_kv_set,
+    ClickAction, ConfigMemory, FlatNodeKind, FlatUiNode, FrameContext, Notification, SemanticColor,
+    UiNode, Urgency, Widget, WidgetSize, host_cancel_notification, host_kv_get, host_kv_set,
+    host_schedule_notification,
 };
 
 /// 計時狀態在隔離 KV 中的鍵名。
 pub const STATE_KV_KEY: &str = "pomodoro_state";
 /// 可被卡片動作改變的設定鍵：只在設定值與上次收到的不同時才套用。
 const ACTION_MIRRORED_KEYS: &[&str] = &["phase"];
+/// 階段結束提醒的排程 id。
+pub const PHASE_END_NOTIFICATION_ID: &str = "phase-end";
+/// 階段結束提醒逾時多久後不再補發（秒）：睡眠或關機超過 10 分鐘才回來，就不再提醒已經過去的階段。
+const PHASE_END_EXPIRES_SECS: u32 = 600;
 
 /// 番茄鐘階段模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +100,11 @@ pub struct PomodoroWidget {
     completed_sessions: u32,
     style: PomodoroStyle,
     config_memory: ConfigMemory,
+    /// 已向宿主預約的階段結束時間點（尚未預約或已交給宿主送出時為 `None`）
+    scheduled_end_ms: Option<u64>,
+    /// 剛結束的階段：使用者按下任何操作前，標題改為「專注完成」／「休息結束」，
+    /// 點通知回到卡片時一眼看得出剛剛發生了什麼
+    finished: Option<PomodoroPhase>,
 }
 
 impl Default for PomodoroWidget {
@@ -104,6 +118,8 @@ impl Default for PomodoroWidget {
             completed_sessions: 0,
             style: PomodoroStyle::RingFocus,
             config_memory: ConfigMemory::default(),
+            scheduled_end_ms: None,
+            finished: None,
         }
     }
 }
@@ -132,6 +148,25 @@ impl PomodoroWidget {
             PomodoroPhase::Focus => self.work_minutes * 60,
             PomodoroPhase::ShortBreak | PomodoroPhase::LongBreak => self.phase.duration_secs(),
         }
+    }
+
+    /// 標題：剛結束一個階段時是完成提示，否則是目前階段。
+    const fn title_text(&self) -> &'static str {
+        match self.finished {
+            Some(PomodoroPhase::Focus) => "專注完成",
+            Some(_) => "休息結束",
+            None => self.phase_title(),
+        }
+    }
+
+    /// 剛結束一個階段時的下一步說明（例如「接下來：短休息 5 分鐘」）。
+    fn up_next_caption(&self) -> Option<String> {
+        self.finished?;
+        Some(format!(
+            "接下來：{} {} 分鐘",
+            self.phase_title(),
+            self.current_phase_duration_secs() / 60
+        ))
     }
 
     const fn phase_title(&self) -> &'static str {
@@ -269,6 +304,10 @@ impl PomodoroWidget {
                             _ => PomodoroPhase::Focus,
                         };
                         if target != self.phase {
+                            if self.running {
+                                self.cancel_phase_end();
+                            }
+                            self.finished = None;
                             self.phase = target;
                             self.running = false;
                             self.remaining_secs = self.current_phase_duration_secs();
@@ -343,8 +382,57 @@ impl PomodoroWidget {
         let _ = host_kv_set(STATE_KV_KEY, &self.persisted_state());
     }
 
+    /// 目前階段結束時的提醒內容（專注結束後的休息長度依完成數決定）。
+    #[must_use]
+    pub fn phase_end_notification(&self) -> Notification {
+        let (title, body) = if self.phase == PomodoroPhase::Focus {
+            let next = if (self.completed_sessions + 1) % 4 == 0 {
+                PomodoroPhase::LongBreak
+            } else {
+                PomodoroPhase::ShortBreak
+            };
+            (
+                "專注結束".to_string(),
+                format!("做得好，休息 {} 分鐘吧。", next.duration_secs() / 60),
+            )
+        } else {
+            (
+                "休息結束".to_string(),
+                "準備好開始下一輪專注了嗎？".to_string(),
+            )
+        };
+        Notification {
+            title,
+            body,
+            urgency: Urgency::TimeSensitive,
+            on_click: ClickAction::RevealWidget,
+            expires_after_secs: Some(PHASE_END_EXPIRES_SECS),
+        }
+    }
+
+    /// 計時中、結束時間點還沒到：確定已向宿主預約（同一個時間點只預約一次）。
+    fn ensure_phase_end_scheduled(&mut self, now_ms: u64) {
+        let Some(end_ms) = self.end_ms.filter(|&end| self.running && end > now_ms) else {
+            return;
+        };
+        if self.scheduled_end_ms == Some(end_ms) {
+            return;
+        }
+        let note = self.phase_end_notification();
+        if host_schedule_notification(PHASE_END_NOTIFICATION_ID, end_ms, &note).is_ok() {
+            self.scheduled_end_ms = Some(end_ms);
+        }
+    }
+
+    /// 暫停、重置或切換階段：取消預約（還原後尚未對齊時也取消，宿主可能保存著上次的排程）。
+    fn cancel_phase_end(&mut self) {
+        self.scheduled_end_ms = None;
+        let _ = host_cancel_notification(PHASE_END_NOTIFICATION_ID);
+    }
+
     /// 目前階段結束：專注結束累計一顆番茄並進入休息，休息結束回到專注；停止計時。
     fn finish_phase(&mut self) {
+        self.finished = Some(self.phase);
         if self.phase == PomodoroPhase::Focus {
             self.completed_sessions = self.completed_sessions.saturating_add(1);
             self.phase = if self.completed_sessions % 4 == 0 {
@@ -369,9 +457,12 @@ impl Widget for PomodoroWidget {
     fn on_init(&mut self, config: &str) -> Result<(), String> {
         self.apply_config(config);
         // 上次執行留下的計時狀態優先於設定裡的起始階段（重新啟動或實例重建後繼續倒數）
+        // 還原後的排程在下一次喚醒（有目前時間）時對齊：結束時間點還沒到就重新預約（同鍵覆寫，
+        // 不會重複）；已經過了則照常進入下一階段，提醒交給宿主保存的排程，不在這裡補發
         if let Some(raw) = host_kv_get(STATE_KV_KEY) {
             let _ = self.restore_state(&raw);
         }
+        self.scheduled_end_ms = None;
         Ok(())
     }
 
@@ -387,16 +478,20 @@ impl Widget for PomodoroWidget {
             return false;
         }
         let Some(end_ms) = self.end_ms else {
-            // 剛按下開始：以這次喚醒的時間定出結束時間點
+            // 剛按下開始：以這次喚醒的時間定出結束時間點，並請宿主在那時提醒
             self.end_ms = Some(timestamp_ms + u64::from(self.remaining_secs) * 1_000);
             self.persist();
+            self.ensure_phase_end_scheduled(timestamp_ms);
             return false;
         };
         if timestamp_ms >= end_ms {
+            // 提醒由宿主的排程送出（已到期，宿主正在或已經送出）：只忘掉預約，不取消
+            self.scheduled_end_ms = None;
             self.finish_phase();
             self.persist();
             return true;
         }
+        self.ensure_phase_end_scheduled(timestamp_ms);
         let left = u32::try_from((end_ms - timestamp_ms).div_ceil(1_000)).unwrap_or(u32::MAX);
         let left = left.min(self.current_phase_duration_secs());
         if left == self.remaining_secs {
@@ -409,16 +504,25 @@ impl Widget for PomodoroWidget {
     fn on_action(&mut self, action_id: &str) -> bool {
         match action_id {
             "start_pause" => {
+                if self.running {
+                    self.cancel_phase_end();
+                }
                 self.running = !self.running;
                 // 開始：結束時間點由下一次喚醒決定；暫停：保留剩餘秒數
                 self.end_ms = None;
             }
             "reset" => {
+                if self.running {
+                    self.cancel_phase_end();
+                }
                 self.running = false;
                 self.remaining_secs = self.current_phase_duration_secs();
                 self.end_ms = None;
             }
             "switch_phase" => {
+                if self.running {
+                    self.cancel_phase_end();
+                }
                 self.running = false;
                 self.phase = self.phase.next();
                 self.remaining_secs = self.current_phase_duration_secs();
@@ -426,6 +530,8 @@ impl Widget for PomodoroWidget {
             }
             _ => return false,
         }
+        // 任何操作都表示使用者已看過完成提示
+        self.finished = None;
         self.persist();
         true
     }
@@ -512,7 +618,7 @@ impl PomodoroWidget {
     /// 階段標題（純文字、不帶前置圖示；13 / 600 主色，階段語意色只用在圓環與進度條）。
     fn title_node(&self) -> UiNode {
         UiNode::Text {
-            content: self.phase_title().to_string(),
+            content: self.title_text().to_string(),
             size: 13.0,
             weight: 600,
             color: SemanticColor::Primary,
@@ -601,7 +707,9 @@ impl PomodoroWidget {
         let mut dots = self.session_dot_nodes(18.0);
         dots.push(self.round_caption());
         let mut info = vec![leading(dots, 6.0)];
-        if self.style == PomodoroStyle::Dashboard {
+        if let Some(next) = self.up_next_caption() {
+            info.push(UiNode::caption(next, 11.0, true));
+        } else if self.style == PomodoroStyle::Dashboard {
             info.push(UiNode::caption(
                 format!("已完成 {} 顆番茄", self.completed_sessions),
                 11.0,
@@ -991,6 +1099,136 @@ mod tests {
 
     const SAVED_CONFIG: &str = "phase = work\nwork_minutes = 25\ndisplay_style = ring_focus";
 
+    use deskkit_sdk::notify_stub::{NotifyCall, pending_notification_ids, take_notify_calls};
+
+    fn schedules(calls: &[NotifyCall]) -> Vec<(u64, String)> {
+        calls
+            .iter()
+            .filter_map(|c| match c {
+                NotifyCall::Schedule {
+                    id,
+                    at_ms,
+                    notification,
+                } => {
+                    assert_eq!(id, PHASE_END_NOTIFICATION_ID);
+                    assert_eq!(notification.urgency, Urgency::TimeSensitive);
+                    assert_eq!(notification.on_click, ClickAction::RevealWidget);
+                    assert_eq!(notification.expires_after_secs, Some(600));
+                    Some((*at_ms, notification.title.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn starting_schedules_the_phase_end_and_pausing_cancels_it() {
+        let _ = take_notify_calls();
+        let mut p = PomodoroWidget::default();
+        assert!(p.on_init(SAVED_CONFIG).is_ok());
+        assert!(p.on_action("start_pause"));
+        assert!(!p.on_wakeup(1_000));
+        let end = 1_000 + 25 * 60 * 1_000;
+        assert_eq!(
+            schedules(&take_notify_calls()),
+            vec![(end, "專注結束".to_string())]
+        );
+        // 每秒的喚醒不再重複預約
+        assert!(p.on_wakeup(2_000));
+        assert!(p.on_wakeup(3_000));
+        assert_eq!(take_notify_calls().len(), 0);
+        // 暫停：取消；繼續：以新的結束時間點重新預約
+        assert!(p.on_action("start_pause"));
+        assert_eq!(
+            take_notify_calls(),
+            vec![NotifyCall::Cancel("phase-end".into())]
+        );
+        assert_eq!(pending_notification_ids().len(), 0);
+        assert!(p.on_action("start_pause"));
+        assert!(!p.on_wakeup(10_000));
+        let calls = take_notify_calls();
+        assert_eq!(schedules(&calls).len(), 1);
+        assert_eq!(
+            schedules(&calls)[0].0,
+            10_000 + u64::from(p.remaining_secs()) * 1_000
+        );
+        // 重置與切換階段都取消
+        assert!(p.on_action("reset"));
+        assert_eq!(
+            take_notify_calls(),
+            vec![NotifyCall::Cancel("phase-end".into())]
+        );
+        assert!(p.on_action("start_pause"));
+        assert!(!p.on_wakeup(20_000));
+        let _ = take_notify_calls();
+        assert!(p.on_action("switch_phase"));
+        assert_eq!(
+            take_notify_calls(),
+            vec![NotifyCall::Cancel("phase-end".into())]
+        );
+        // 管理中心改階段（計時中）也取消
+        assert!(p.on_action("start_pause"));
+        assert!(!p.on_wakeup(30_000));
+        let _ = take_notify_calls();
+        assert!(
+            p.on_config_changed("phase = long_break\nwork_minutes = 25")
+                .is_ok()
+        );
+        assert_eq!(
+            take_notify_calls(),
+            vec![NotifyCall::Cancel("phase-end".into())]
+        );
+    }
+
+    #[test]
+    fn finishing_a_phase_never_notifies_directly_and_keeps_the_host_schedule() {
+        let _ = take_notify_calls();
+        let mut p = PomodoroWidget::default();
+        assert!(p.on_init(SAVED_CONFIG).is_ok());
+        assert!(p.on_action("start_pause"));
+        assert!(!p.on_wakeup(0));
+        let _ = take_notify_calls();
+        assert!(p.on_wakeup(25 * 60 * 1_000));
+        assert_eq!(p.phase, PomodoroPhase::ShortBreak);
+        // 排程是唯一來源：結束時不呼叫 notify、也不取消（宿主正在送出）
+        assert_eq!(take_notify_calls().len(), 0);
+        // 休息開始：預約「休息結束」
+        assert!(p.on_action("start_pause"));
+        assert!(!p.on_wakeup(1_600_000));
+        let calls = take_notify_calls();
+        assert_eq!(schedules(&calls), vec![(1_900_000, "休息結束".to_string())]);
+        // 第 4 顆番茄之後是長休息
+        let mut q = PomodoroWidget {
+            completed_sessions: 3,
+            ..PomodoroWidget::default()
+        };
+        let note = q.phase_end_notification();
+        assert_eq!(note.title, "專注結束");
+        assert_eq!(note.body, "做得好，休息 15 分鐘吧。");
+        q.completed_sessions = 0;
+        assert_eq!(q.phase_end_notification().body, "做得好，休息 5 分鐘吧。");
+    }
+
+    #[test]
+    fn restoring_a_running_timer_reschedules_only_if_it_has_not_ended() {
+        let _ = take_notify_calls();
+        let saved = "v1;0;1;600;1600000;2";
+        let mut p = PomodoroWidget::default();
+        assert!(p.on_init(SAVED_CONFIG).is_ok());
+        assert!(p.restore_state(saved));
+        assert!(p.on_wakeup(1_100_000));
+        assert_eq!(
+            schedules(&take_notify_calls()),
+            vec![(1_600_000, "專注結束".to_string())]
+        );
+        // 關機期間已經結束：不補預約，也不直接提醒（宿主保存的排程負責）
+        let mut late = PomodoroWidget::default();
+        assert!(late.on_init(SAVED_CONFIG).is_ok());
+        assert!(late.restore_state(saved));
+        assert!(late.on_wakeup(1_700_000));
+        assert_eq!(take_notify_calls().len(), 0);
+    }
+
     #[test]
     fn unchanged_config_does_not_reset_a_running_short_break() {
         let mut p = PomodoroWidget::default();
@@ -1206,5 +1444,41 @@ mod tests {
                 .filter(|n| controls.is_some() && n.parent == controls)
                 .all(|n| matches!(n.kind, deskkit_sdk::FlatNodeKind::Grid { columns: 1 }))
         );
+    }
+
+    fn texts(p: &PomodoroWidget, size: WidgetSize) -> Vec<String> {
+        p.on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+            .to_flat_nodes()
+            .into_iter()
+            .filter_map(|n| match n.kind {
+                deskkit_sdk::FlatNodeKind::Text { content, .. } => Some(content),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn finished_phase_shows_an_acknowledgement_until_the_next_action() {
+        let mut p = PomodoroWidget::default();
+        assert!(p.on_init("").is_ok());
+        assert!(p.on_action("start_pause"));
+        let _ = p.on_wakeup(1_000);
+        assert!(p.on_wakeup(1_000 + 25 * 60 * 1_000));
+        let medium = texts(&p, WidgetSize::Medium4x2);
+        assert!(medium.iter().any(|t| t == "專注完成"), "{medium:?}");
+        assert!(
+            medium.iter().any(|t| t == "接下來：短休息 5 分鐘"),
+            "{medium:?}"
+        );
+        assert!(
+            texts(&p, WidgetSize::Small2x2)
+                .iter()
+                .any(|t| t == "專注完成")
+        );
+        // 任何操作之後回到一般標題
+        assert!(p.on_action("start_pause"));
+        let medium = texts(&p, WidgetSize::Medium4x2);
+        assert!(medium.iter().any(|t| t == "短休息"), "{medium:?}");
+        assert!(!medium.iter().any(|t| t.starts_with("接下來")));
     }
 }

@@ -22,6 +22,9 @@ pub const OUTSET_RING_WIDTH: f32 = 3.0;
 pub const INSET_RING_WIDTH: f32 = 2.0;
 /// 外圍焦點環與控制項之間的間隙（DIP）。
 pub const RING_GAP: f32 = 1.0;
+/// 焦點環（與搜尋欄的聚焦外框）的不透明度；`accent_ui` 以這個不透明度疊在卡片上的實際顏色
+/// 守門至少 3:1（`FP-23`）。
+pub const RING_ALPHA: f32 = 0.9;
 
 const fn d2d(r: FocusRect) -> D2D_RECT_F {
     D2D_RECT_F {
@@ -42,7 +45,7 @@ fn ring_color(colors: &ManagerColors, item: &A11yItem) -> ColorRgba {
     } else if colors.high_contrast {
         colors.accent
     } else {
-        scale_alpha(colors.accent, 0.9)
+        scale_alpha(colors.accent_ui, RING_ALPHA)
     }
 }
 

@@ -441,6 +441,24 @@ impl HealthStatus {
     }
 }
 
+/// 整理行程預設堆積：合併相鄰的空閒區塊並把大塊空閒記憶體歸還系統（`HeapCompact`）。
+///
+/// 用在大量暫時配置剛釋放之後（例如關閉小工具庫，`FP-15`），讓 Private Bytes 回到接近之前的水準。
+/// 回傳整理後最大的已提交空閒區塊位元組數（無法取得堆積時為 0）。
+#[must_use]
+pub fn compact_process_heap() -> usize {
+    // SAFETY: `GetProcessHeap` 回傳本行程預設堆積的有效代碼（不需釋放）；`HeapCompact` 只整理該堆積，
+    // 不使任何已配置的區塊失效，Rust 的全域配置器對此堆積的使用不受影響。
+    unsafe {
+        windows::Win32::System::Memory::GetProcessHeap().map_or(0, |heap| {
+            windows::Win32::System::Memory::HeapCompact(
+                heap,
+                windows::Win32::System::Memory::HEAP_FLAGS(0),
+            )
+        })
+    }
+}
+
 /// 採集目前行程之 Handle、GDI/USER 物件與記憶體指標。
 #[must_use]
 pub fn sample_process_health() -> ProcessHealthSnapshot {

@@ -172,6 +172,9 @@ if ($openCommand) {
         if ($extValue -eq "DeskKit.WidgetPackage") { Remove-Item -Path $extKey -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
+# 小工具通知（FP-34）：通知中心使用的 AppUserModelID 登記，以及 Windows 為它保存的通知設定
+Remove-Item -Path "HKCU:\Software\Classes\AppUserModelId\DeskKit.Desktop" -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\DeskKit.Desktop" -Recurse -Force -ErrorAction SilentlyContinue
 
 if (-not $UserDataDir) { $UserDataDir = Join-Path $env:LOCALAPPDATA $appName }
 $userData = [IO.Path]::GetFullPath($UserDataDir)

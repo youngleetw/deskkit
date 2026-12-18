@@ -2,6 +2,17 @@
 //!
 //! 未設定日期時自動倒數到下一個元旦，放上桌面即可使用，不需要任何設定。
 //! 預設每天只重繪一次；只有「天時分」風格才每分鐘更新。
+//!
+//! 使用者設定了日期時，請宿主在那天當地 09:00 提醒（`FP-34`，排程 id [`TARGET_DAY_NOTIFICATION_ID`]，
+//! 每年重複的日子加上年份，例如 `target-day-2027`）。設定當下已過了當天 09:00 就不提醒；
+//! 未設定日期（倒數到元旦）不提醒。
+//!
+//! 重新載入（開機、程式重新啟動）時若今天就是目標日且已過 09:00，宿主保存的提醒留給宿主補發，
+//! 小工具不取消也不覆寫它；每年重複的只另外預約明年那一則（不同 id）。
+//!
+//! 提醒的設定簽章與「已提醒過的目標日」存在宿主的隔離 KV（[`REMINDER_STATE_KV_KEY`]）：
+//! 小工具未載入時設定被改過（或改完立刻被強制結束），重新載入時視同設定改變，清掉過時的提醒；
+//! 已提醒過的那一天不再預約，時區往西移（同一天的 09:00 又變成未來）也不會再提醒一次。
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
@@ -9,7 +20,21 @@ use deskkit_sdk::time::{
     LocalDateTime, civil_from_days, config_pairs, days_from_civil, days_in_month, parse_date,
     parse_host_tz, weekday_from_days,
 };
-use deskkit_sdk::{FrameContext, SemanticColor, UiNode, Widget, WidgetSize};
+use deskkit_sdk::{
+    ClickAction, FrameContext, Notification, SemanticColor, UiNode, Urgency, Widget, WidgetSize,
+    host_cancel_all_notifications, host_kv_get, host_kv_set, host_schedule_notification,
+};
+
+/// 目標日提醒的排程 id。
+pub const TARGET_DAY_NOTIFICATION_ID: &str = "target-day";
+/// 提醒狀態（格式版本、已提醒過的目標日、設定簽章）在宿主 KV 的鍵。
+pub const REMINDER_STATE_KV_KEY: &str = "reminder_state";
+/// 提醒狀態的格式版本。
+const REMINDER_STATE_VERSION: &str = "1";
+/// 目標日當地幾點提醒。
+const REMIND_HOUR: i64 = 9;
+/// 目標日提醒逾時多久後不再補發（秒）：當天之內開機都還會提醒。
+const TARGET_DAY_EXPIRES_SECS: u32 = 86_400;
 
 const WEEKDAYS: [&str; 7] = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"];
 
@@ -47,6 +72,35 @@ pub struct CountdownWidget {
     local_offset_minutes: i32,
     last_timestamp_ms: u64,
     last_signature: Option<(i64, i64)>,
+    /// 已向宿主預約的提醒
+    scheduled: Option<Reminder>,
+    /// `scheduled` 與宿主保存的提醒是否一致
+    reminder_sync: ReminderSync,
+    /// 已經提醒過（或交給宿主補發）的目標日；不再預約同一天
+    last_passed_day: Option<i64>,
+    /// 最後一次寫進宿主 KV 的提醒狀態
+    persisted_state: Option<String>,
+}
+
+/// 一則向宿主預約的目標日提醒。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Reminder {
+    id: String,
+    at_ms: u64,
+    title: String,
+    /// 目標日（由 UNIX Epoch 起算的當地天數）
+    day: i64,
+}
+
+/// 提醒與宿主的對齊狀態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReminderSync {
+    /// 已對齊
+    Synced,
+    /// 剛載入（開機、重新啟動）：宿主可能保存著今天待補發的提醒
+    Reloaded,
+    /// 使用者改了與提醒有關的設定（日期、名稱、每年重複、時區）
+    Changed,
 }
 
 impl Default for CountdownWidget {
@@ -60,6 +114,10 @@ impl Default for CountdownWidget {
             local_offset_minutes: 8 * 60,
             last_timestamp_ms: 0,
             last_signature: None,
+            scheduled: None,
+            reminder_sync: ReminderSync::Reloaded,
+            last_passed_day: None,
+            persisted_state: None,
         }
     }
 }
@@ -90,6 +148,169 @@ impl CountdownWidget {
         }
         // 設定改變後下一次喚醒必定重繪
         self.last_signature = None;
+    }
+
+    /// 與提醒有關的設定；改變時提醒才需要重新對齊。
+    fn reminder_settings(&self) -> (Option<i64>, bool, bool, String, i32) {
+        (
+            self.target_day,
+            self.date_invalid,
+            self.repeat_yearly,
+            self.title.clone(),
+            self.local_offset_minutes,
+        )
+    }
+
+    /// 存進 KV 的設定簽章：不含時區（換時區的重新載入交給「已提醒過的目標日」處理）。
+    fn reminder_signature(&self) -> String {
+        format!(
+            "{:?}|{}|{}|{}",
+            self.target_day, self.date_invalid, self.repeat_yearly, self.title
+        )
+    }
+
+    /// 要存進宿主 KV 的提醒狀態：格式版本、已提醒過的目標日、設定簽章（各一行，簽章放最後）。
+    fn reminder_state(&self) -> String {
+        let passed = self
+            .last_passed_day
+            .map(|d| d.to_string())
+            .unwrap_or_default();
+        format!(
+            "{REMINDER_STATE_VERSION}\n{passed}\n{}",
+            self.reminder_signature()
+        )
+    }
+
+    /// 載入時還原提醒狀態：簽章與目前設定不同表示未載入時設定被改過，視同設定改變；
+    /// 沒有保存的狀態（第一次載入、舊版升級）或格式不認得時當作剛載入。
+    fn restore_reminder_state(&mut self, raw: Option<&str>) {
+        self.reminder_sync = ReminderSync::Reloaded;
+        self.last_passed_day = None;
+        self.persisted_state = None;
+        let Some(raw) = raw else { return };
+        let mut parts = raw.splitn(3, '\n');
+        if parts.next() != Some(REMINDER_STATE_VERSION) {
+            return;
+        }
+        self.last_passed_day = parts.next().and_then(|d| d.parse().ok());
+        if parts.next() != Some(self.reminder_signature().as_str()) {
+            self.reminder_sync = ReminderSync::Changed;
+        }
+        self.persisted_state = Some(raw.to_string());
+    }
+
+    /// 提醒狀態有變才寫進宿主 KV（寫入失敗下次再試）。
+    fn persist_reminder_state(&mut self) {
+        let state = self.reminder_state();
+        if self.persisted_state.as_deref() != Some(state.as_str())
+            && host_kv_set(REMINDER_STATE_KV_KEY, &state).is_ok()
+        {
+            self.persisted_state = Some(state);
+        }
+    }
+
+    /// 目標日 `epoch_day` 當地 09:00 的 UNIX ms（1970 年以前為 `None`）。
+    fn remind_at_ms(&self, epoch_day: i64) -> Option<u64> {
+        let secs =
+            epoch_day * 86_400 + REMIND_HOUR * 3_600 - i64::from(self.local_offset_minutes) * 60;
+        u64::try_from(secs).ok().map(|s| s * 1_000)
+    }
+
+    /// 今天（含）之後最近一次目標日（未設定或無效日期為 `None`）。
+    fn occurrence_from(&self, today: i64) -> Option<i64> {
+        let day = self.target_day.filter(|_| !self.date_invalid)?;
+        Some(if self.repeat_yearly {
+            Self::next_yearly_occurrence(day, today)
+        } else {
+            day
+        })
+    }
+
+    /// 今天就是目標日，而且當地 09:00 已過（宿主可能保存著今天待補發的提醒）。
+    fn today_reminder_passed(&self, now_ms: u64) -> bool {
+        let today = LocalDateTime::from_unix_ms(now_ms, self.local_offset_minutes).epoch_day;
+        self.occurrence_from(today) == Some(today)
+            && self.remind_at_ms(today).is_some_and(|at| at <= now_ms)
+    }
+
+    /// 某次目標日的排程 id：每年重複的加上年份，今年與明年的提醒互不覆寫。
+    fn occurrence_id(&self, day: i64) -> String {
+        if self.repeat_yearly {
+            format!("{TARGET_DAY_NOTIFICATION_ID}-{}", civil_from_days(day).0)
+        } else {
+            TARGET_DAY_NOTIFICATION_ID.to_string()
+        }
+    }
+
+    /// 應該預約的提醒：下一個還沒到、也還沒提醒過的目標日 09:00；
+    /// 已過了（或已提醒過）就不提醒，每年重複的改為下一次。
+    fn desired_reminder(&self, now_ms: u64) -> Option<Reminder> {
+        let today = LocalDateTime::from_unix_ms(now_ms, self.local_offset_minutes).epoch_day;
+        let upcoming = |day: i64| {
+            let at = self.remind_at_ms(day)?;
+            (at > now_ms && self.last_passed_day != Some(day)).then_some((day, at))
+        };
+        let first = self.occurrence_from(today)?;
+        let (day, at) = match upcoming(first) {
+            Some(found) => found,
+            None if self.repeat_yearly => upcoming(self.occurrence_from(first + 1)?)?,
+            None => return None,
+        };
+        Some(Reminder {
+            id: self.occurrence_id(day),
+            at_ms: at,
+            title: self.reminder().title,
+            day,
+        })
+    }
+
+    /// 目標日提醒的內容。
+    fn reminder(&self) -> Notification {
+        Notification {
+            title: format!("{}就是今天", self.display_title()),
+            body: "你倒數的日子到了。".to_string(),
+            urgency: Urgency::Normal,
+            on_click: ClickAction::RevealWidget,
+            expires_after_secs: Some(TARGET_DAY_EXPIRES_SECS),
+        }
+    }
+
+    /// 讓宿主保存的提醒與目前設定一致（只在需要時跨越沙盒邊界）。
+    ///
+    /// - 使用者改了設定：清掉舊的提醒再預約新的；設定當下今天的 09:00 已過就不補發。
+    /// - 剛載入：今天就是目標日且 09:00 已過時，不動宿主保存的提醒（由宿主在逾時前補發一次）；
+    ///   其他情況清掉可能過時的提醒（例如小工具未載入時改了日期）再預約。
+    /// - 已對齊後跨日：只預約新的一則，不取消舊的（舊的已到期，宿主正在或已經送出）。
+    ///
+    /// 時間已到的提醒記為「已提醒過的目標日」，之後不再預約同一天（時區往西移也一樣）。
+    fn sync_reminder(&mut self, now_ms: u64) {
+        if let Some(passed) = self.scheduled.as_ref().filter(|r| r.at_ms <= now_ms) {
+            self.last_passed_day = Some(passed.day);
+        }
+        let clear_first = match self.reminder_sync {
+            ReminderSync::Synced => false,
+            ReminderSync::Reloaded if self.today_reminder_passed(now_ms) => {
+                // 宿主保存的今天那一則留給宿主補發
+                self.last_passed_day =
+                    Some(LocalDateTime::from_unix_ms(now_ms, self.local_offset_minutes).epoch_day);
+                false
+            }
+            ReminderSync::Changed | ReminderSync::Reloaded => true,
+        };
+        let desired = self.desired_reminder(now_ms);
+        if self.reminder_sync != ReminderSync::Synced || self.scheduled != desired {
+            if clear_first {
+                host_cancel_all_notifications();
+            }
+            if let Some(r) = &desired {
+                if host_schedule_notification(&r.id, r.at_ms, &self.reminder()).is_err() {
+                    return;
+                }
+            }
+            self.scheduled = desired;
+            self.reminder_sync = ReminderSync::Synced;
+        }
+        self.persist_reminder_state();
     }
 
     /// 每年重複的日子：回傳今天（含）之後最近的一次。2 月 29 日於平年落在 2 月 28 日。
@@ -452,11 +673,16 @@ impl Widget for CountdownWidget {
 
     fn on_init(&mut self, config: &str) -> Result<(), String> {
         self.apply_config(config);
+        self.restore_reminder_state(host_kv_get(REMINDER_STATE_KV_KEY).as_deref());
         Ok(())
     }
 
     fn on_config_changed(&mut self, config: &str) -> Result<(), String> {
+        let before = self.reminder_settings();
         self.apply_config(config);
+        if self.reminder_settings() != before {
+            self.reminder_sync = ReminderSync::Changed;
+        }
         Ok(())
     }
 
@@ -464,6 +690,7 @@ impl Widget for CountdownWidget {
         // 畫面最快每分鐘才變一次：預約下一個整分，在那之前宿主不必再喚醒
         let _ = deskkit_sdk::host_request_wakeup((timestamp_ms / 60_000 + 1) * 60_000);
         self.last_timestamp_ms = timestamp_ms;
+        self.sync_reminder(timestamp_ms);
         let now = LocalDateTime::from_unix_ms(timestamp_ms, self.local_offset_minutes);
         let target = self.target_at(&now);
         // 只有畫面上看得見的數字改變才重繪：一般風格每天一次，「天時分」風格每分鐘一次
@@ -688,6 +915,262 @@ mod tests {
         let today = widget("display_style = ring\ntarget_date = 2026-12-10");
         let target = today.target_at(&now);
         assert!((CountdownWidget::remaining_ratio(&target) - 1.0).abs() < f32::EPSILON);
+    }
+
+    use deskkit_sdk::notify_stub::{NotifyCall, take_notify_calls};
+
+    /// 2026-12-10 當地 (UTC+8) 某時刻的 UNIX ms。
+    const fn local_ms(day: u64, hour: u64) -> u64 {
+        ((20_797 + day) * 86_400 + hour * 3_600 - 8 * 3_600) * 1_000
+    }
+
+    /// 預約呼叫的 (id, 時間, 標題)。
+    fn scheduled_ids(calls: &[NotifyCall]) -> Vec<(String, u64, String)> {
+        calls
+            .iter()
+            .filter_map(|c| match c {
+                NotifyCall::Schedule {
+                    id,
+                    at_ms,
+                    notification,
+                } => {
+                    assert!(id.starts_with(TARGET_DAY_NOTIFICATION_ID));
+                    assert_eq!(notification.body, "你倒數的日子到了。");
+                    assert_eq!(notification.expires_after_secs, Some(86_400));
+                    Some((id.clone(), *at_ms, notification.title.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 預約呼叫的 (時間, 標題)。
+    fn scheduled_at(calls: &[NotifyCall]) -> Vec<(u64, String)> {
+        scheduled_ids(calls)
+            .into_iter()
+            .map(|(_, at, title)| (at, title))
+            .collect()
+    }
+
+    fn init_at(config: &str, now_ms: u64) -> CountdownWidget {
+        let mut w = CountdownWidget::default();
+        assert!(
+            w.on_init(&format!("{config}\nhost_tz_offset_min=480"))
+                .is_ok()
+        );
+        let _ = w.on_wakeup(now_ms);
+        w
+    }
+
+    #[test]
+    fn reminds_at_nine_on_the_target_day_and_reschedules_on_change() {
+        let _ = take_notify_calls();
+        let mut w = widget("title = 發表會\ntarget_date = 2026-12-12");
+        assert_eq!(
+            scheduled_at(&take_notify_calls()),
+            vec![(local_ms(2, 9), "發表會就是今天".to_string())]
+        );
+        // 每分鐘的喚醒不重複預約；跨日也不變
+        assert!(!w.on_wakeup(NOW_MS + 60_000));
+        let _ = w.on_wakeup(local_ms(1, 1));
+        assert_eq!(take_notify_calls().len(), 0);
+        // 改名稱：內容不同，重新預約
+        assert!(
+            w.on_config_changed(
+                "title = 新品發表\ntarget_date = 2026-12-12\nhost_tz_offset_min=480"
+            )
+            .is_ok()
+        );
+        let _ = w.on_wakeup(local_ms(1, 2));
+        assert_eq!(
+            scheduled_at(&take_notify_calls()),
+            vec![(local_ms(2, 9), "新品發表就是今天".to_string())]
+        );
+        // 清空日期：取消
+        assert!(
+            w.on_config_changed("target_date = \nhost_tz_offset_min=480")
+                .is_ok()
+        );
+        let _ = w.on_wakeup(local_ms(1, 3));
+        assert_eq!(take_notify_calls(), vec![NotifyCall::CancelAll]);
+        // 只改外觀：不碰提醒
+        assert!(
+            w.on_config_changed("target_date = \ndisplay_style = ring\nhost_tz_offset_min=480")
+                .is_ok()
+        );
+        let _ = w.on_wakeup(local_ms(1, 4));
+        assert_eq!(take_notify_calls(), Vec::new());
+    }
+
+    #[test]
+    fn restart_on_the_target_day_after_nine_leaves_the_overdue_reminder_to_the_host() {
+        let _ = take_notify_calls();
+        // 12/10 09:00 電腦關著，10:00 開機：宿主保存的提醒要補發一次，小工具不能取消或覆寫它
+        let _today = init_at("title = 發表會\ntarget_date = 2026-12-10", local_ms(0, 10));
+        assert_eq!(take_notify_calls(), Vec::new());
+        // 每年重複：今年那一則照樣留給宿主，只另外預約明年（不同 id，不會覆寫今年的）
+        let mut yearly = init_at(
+            "title = 生日\ntarget_date = 1990-12-10\nrepeat_yearly = true",
+            local_ms(0, 10),
+        );
+        assert_eq!(
+            scheduled_ids(&take_notify_calls()),
+            vec![(
+                "target-day-2027".to_string(),
+                local_ms(365, 9),
+                "生日就是今天".to_string()
+            )]
+        );
+        // 之後每分鐘的喚醒不再動它
+        let _ = yearly.on_wakeup(local_ms(0, 11));
+        assert_eq!(take_notify_calls(), Vec::new());
+    }
+
+    #[test]
+    fn setting_today_after_nine_does_not_fire_but_yearly_repeat_moves_to_next_year() {
+        let _ = take_notify_calls();
+        // 使用者在今天 10:00 把日期改成今天：清掉舊的提醒，不補發今天的
+        let mut w = init_at("title = 發表會\ntarget_date = 2026-12-20", local_ms(0, 8));
+        let _ = take_notify_calls();
+        assert!(
+            w.on_config_changed("title = 發表會\ntarget_date = 2026-12-10\nhost_tz_offset_min=480")
+                .is_ok()
+        );
+        let _ = w.on_wakeup(local_ms(0, 10));
+        assert_eq!(take_notify_calls(), vec![NotifyCall::CancelAll]);
+        let _yearly = widget("title = 生日\ntarget_date = 1990-12-10\nrepeat_yearly = true");
+        assert_eq!(
+            scheduled_at(&take_notify_calls()),
+            vec![(local_ms(365, 9), "生日就是今天".to_string())]
+        );
+        // 今天 09:00 之前載入：今天提醒；09:00 到了之後跨過去，只預約明年，不取消今年那一則
+        let mut early = init_at(
+            "title = 生日\ntarget_date = 1990-12-10\nrepeat_yearly = true",
+            local_ms(0, 8),
+        );
+        assert_eq!(
+            scheduled_ids(&take_notify_calls()),
+            vec![(
+                "target-day-2026".to_string(),
+                local_ms(0, 9),
+                "生日就是今天".to_string()
+            )]
+        );
+        let _ = early.on_wakeup(local_ms(0, 9) + 60_000);
+        assert_eq!(
+            scheduled_ids(&take_notify_calls()),
+            vec![(
+                "target-day-2027".to_string(),
+                local_ms(365, 9),
+                "生日就是今天".to_string()
+            )]
+        );
+        // 未設定日期（倒數到元旦）與無效日期不提醒
+        let _ = widget("");
+        let _ = widget("target_date = 2026-02-30");
+        assert_eq!(scheduled_at(&take_notify_calls()).len(), 0);
+    }
+
+    /// 模擬重新載入：以 `config` 初始化並還原上一個實例保存在 KV 的提醒狀態。
+    fn reload_at(config: &str, tz: i32, state: Option<&str>, now_ms: u64) -> CountdownWidget {
+        let mut w = CountdownWidget::default();
+        assert!(
+            w.on_init(&format!("{config}\nhost_tz_offset_min={tz}"))
+                .is_ok()
+        );
+        w.restore_reminder_state(state);
+        let _ = w.on_wakeup(now_ms);
+        w
+    }
+
+    #[test]
+    fn settings_changed_while_unloaded_clear_the_stale_reminder_on_reload() {
+        let _ = take_notify_calls();
+        let old = init_at("title = 發表會\ntarget_date = 2026-12-10", local_ms(0, 8));
+        let _ = take_notify_calls();
+        let state = old.reminder_state();
+        // 設定沒變：今天 09:00 已過，宿主保存的那一則照樣留給宿主補發
+        let _same = reload_at(
+            "title = 發表會\ntarget_date = 2026-12-10",
+            480,
+            Some(&state),
+            local_ms(0, 10),
+        );
+        assert_eq!(take_notify_calls(), Vec::new());
+        // 未載入時改了名稱（或改完立刻被強制結束）：宿主保存的是舊提醒，清掉且今天不補發
+        let renamed = reload_at(
+            "title = 新品發表\ntarget_date = 2026-12-10",
+            480,
+            Some(&state),
+            local_ms(0, 10),
+        );
+        assert_eq!(take_notify_calls(), vec![NotifyCall::CancelAll]);
+        // 對齊之後保存新的簽章，再重新載入就不再當作設定改變
+        let _again = reload_at(
+            "title = 新品發表\ntarget_date = 2026-12-10",
+            480,
+            Some(&renamed.reminder_state()),
+            local_ms(0, 11),
+        );
+        assert_eq!(take_notify_calls(), Vec::new());
+        // 認不得的格式當作沒有保存
+        let _unknown = reload_at(
+            "title = 新品發表\ntarget_date = 2026-12-10",
+            480,
+            Some("9\nwhatever"),
+            local_ms(0, 11),
+        );
+        assert_eq!(take_notify_calls(), Vec::new());
+    }
+
+    #[test]
+    fn travelling_west_after_the_reminder_fired_does_not_fire_it_again() {
+        let _ = take_notify_calls();
+        let mut w = init_at("title = 發表會\ntarget_date = 2026-12-10", local_ms(0, 8));
+        assert_eq!(scheduled_at(&take_notify_calls()).len(), 1);
+        // 09:00 提醒送出後飛往 UTC-8：當地又回到 12/9 傍晚，12/10 09:00 變成未來，但不再預約
+        let _ = w.on_wakeup(local_ms(0, 9) + 60_000);
+        assert!(
+            w.on_config_changed(
+                "title = 發表會\ntarget_date = 2026-12-10\nhost_tz_offset_min=-480"
+            )
+            .is_ok()
+        );
+        let _ = w.on_wakeup(local_ms(0, 9) + 120_000);
+        assert_eq!(take_notify_calls(), vec![NotifyCall::CancelAll]);
+        // 重新開機後在 UTC-8 載入也一樣
+        let _ = reload_at(
+            "title = 發表會\ntarget_date = 2026-12-10",
+            -480,
+            Some(&w.reminder_state()),
+            local_ms(0, 10),
+        );
+        assert_eq!(take_notify_calls(), vec![NotifyCall::CancelAll]);
+        // 每年重複：跳過已提醒過的今年，改為明年
+        let mut yearly = init_at(
+            "title = 生日\ntarget_date = 1990-12-10\nrepeat_yearly = true",
+            local_ms(0, 8),
+        );
+        let _ = yearly.on_wakeup(local_ms(0, 9) + 60_000);
+        let _ = take_notify_calls();
+        assert!(
+            yearly
+                .on_config_changed(
+                    "title = 生日\ntarget_date = 1990-12-10\nrepeat_yearly = true\nhost_tz_offset_min=-480"
+                )
+                .is_ok()
+        );
+        let _ = yearly.on_wakeup(local_ms(0, 9) + 120_000);
+        let calls = take_notify_calls();
+        assert_eq!(calls.first(), Some(&NotifyCall::CancelAll));
+        assert_eq!(
+            scheduled_ids(&calls),
+            vec![(
+                "target-day-2027".to_string(),
+                local_ms(365, 9) + 16 * 3_600_000,
+                "生日就是今天".to_string()
+            )]
+        );
     }
 
     #[test]

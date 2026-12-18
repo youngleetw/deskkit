@@ -16,6 +16,8 @@ pub mod painter;
 pub mod stack_dots;
 pub mod theme;
 pub mod toast;
+mod toast_crop;
+pub mod toast_gesture;
 pub mod typography;
 pub mod wallpaper;
 
@@ -24,24 +26,27 @@ use std::borrow::Cow;
 use deskkit_common::{FlatUiNode, ThemeMode, UiNode, WidgetToneConfig};
 use thiserror::Error;
 
-pub use animator::WidgetAnimator;
+pub use animator::{GAUGE_STEP, WidgetAnimator};
 pub use device::SharedGpuDevice;
 pub use layout::{
     ApproxTextMeasurer, DrawPrimitive, FrameDiffCache, LayoutEngine, LayoutIssue, LayoutIssueKind,
     PrimitiveKind, TextMeasurer, audit_primitives, compute_layout, compute_layout_flat,
 };
 pub use manager_center::{
-    AutostartView, HighContrastPalette, MANAGER_FIRST_WIDGET_TAB, MANAGER_TAB_APPEARANCE,
-    MANAGER_TAB_GALLERY, MANAGER_TAB_PACKAGES, MANAGER_WINDOW_CLASS_NAME, ManagerActionTrigger,
-    ManagerCenterInput, ManagerCenterResult, ManagerConsentView, ManagerHostCallbacks,
-    ManagerHostEvent, ManagerPreviewFocus, ManagerPreviewOverlay, ManagerRecoveryNotice,
-    ManagerStackEdit, ManagerStackMember, ManagerStackNotice, ManagerStackNoticeKind,
-    ManagerStackUndo, ManagerStackView, ManagerStacksUpdate, ManagerTaskStatus, ManagerThumbnail,
+    AutostartView, HighContrastPalette, MANAGER_FIRST_WIDGET_TAB, MANAGER_FOCUS_APPEARANCE,
+    MANAGER_TAB_APPEARANCE, MANAGER_TAB_GALLERY, MANAGER_TAB_PACKAGES, MANAGER_WINDOW_CLASS_NAME,
+    ManagerActionTrigger, ManagerCenterInput, ManagerCenterResult, ManagerConsentView,
+    ManagerHostCallbacks, ManagerHostEvent, ManagerImportChoice, ManagerImportPrompt,
+    ManagerNotifyRow, ManagerNotifySystem, ManagerNotifyView, ManagerPreviewFocus,
+    ManagerPreviewOverlay, ManagerPreviewSection, ManagerRecoveryNotice, ManagerSceneCommand,
+    ManagerSceneMessage, ManagerSceneRow, ManagerScenesView, ManagerStackEdit, ManagerStackMember,
+    ManagerStackNotice, ManagerStackNoticeKind, ManagerStackUndo, ManagerStackView,
+    ManagerStacksUpdate, ManagerTaskStatus, ManagerTextScaleLayout, ManagerThumbnail,
     ManagerThumbnailRequest, ManagerThumbnailStats, ManagerUpdateAction, ManagerUpdateActivity,
     ManagerUpdateCommand, ManagerUpdateProgress, ManagerUpdateTone, ManagerUpdateView,
     ManagerWidgetEntry, ManagerWidgetUpdate, TextPromptRequest, UNDO_REMOVAL_WINDOW,
-    manager_thumbnail_requests, render_manager_preview_png, render_manager_preview_png_with,
-    show_manager_center,
+    manager_text_scale_layout, manager_thumbnail_requests, render_manager_preview_png,
+    render_manager_preview_png_with, show_manager_center,
 };
 pub use painter::{OffscreenRenderer, PaintResourceCache, ToastDrawCache, WidgetSurface};
 pub use theme::{ThemePalette, verify_high_contrast_palettes, wcag_contrast_ratio};
@@ -98,7 +103,59 @@ pub struct RenderPacket<'a> {
     pub tone: WidgetToneConfig,
     /// 使用者自訂之小工具字族名稱（`None` 或空字串代表使用系統預設 Apple 排印字體）
     pub font_family: Option<String>,
+    /// 宿主提供的圖示磚點陣圖示（依按鈕 `action_id`；例如啟動器的 App 圖示），`None` 為沒有
+    pub tile_images: Option<std::sync::Arc<TileImages>>,
 }
+
+/// 宿主提供給圖示磚的點陣圖示（BGRA、預乘 alpha、由上而下，每列 `width × 4` 位元組）。
+///
+/// 小工具（沙盒）看不到也指定不了這些像素：宿主依按鈕 `action_id` 對應，畫在圖示磚的位置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TileImage {
+    /// 寬（像素）
+    pub width: u32,
+    /// 高（像素）
+    pub height: u32,
+    /// `width × height × 4` 位元組；以 `Arc` 共用，繪圖端以它的位址快取 GPU 點陣圖
+    pub bgra: std::sync::Arc<[u8]>,
+}
+
+impl TileImage {
+    /// 尺寸與像素長度一致、且不超過 512×512 時回傳 `Some`。
+    #[must_use]
+    pub fn new(width: u32, height: u32, bgra: Vec<u8>) -> Option<Self> {
+        let expected = usize::try_from(width)
+            .ok()?
+            .checked_mul(usize::try_from(height).ok()?)?
+            .checked_mul(4)?;
+        (width > 0 && height > 0 && width <= 512 && height <= 512 && bgra.len() == expected).then(
+            || Self {
+                width,
+                height,
+                bgra: bgra.into(),
+            },
+        )
+    }
+
+    /// 四個角（各往內 1 像素）都幾乎不透明：滿版方形圖示（例如小算盤），繪製時要裁成圓角方形。
+    #[must_use]
+    pub fn has_opaque_corners(&self) -> bool {
+        let (w, h) = (self.width as usize, self.height as usize);
+        if w < 3 || h < 3 {
+            return false;
+        }
+        [(1, 1), (w - 2, 1), (1, h - 2), (w - 2, h - 2)]
+            .iter()
+            .all(|&(x, y)| {
+                self.bgra
+                    .get((y * w + x) * 4 + 3)
+                    .is_some_and(|a| *a >= 240)
+            })
+    }
+}
+
+/// 依按鈕 `action_id` 對應的圖示磚點陣圖示。
+pub type TileImages = std::collections::HashMap<String, TileImage>;
 
 /// Smart Stack 頁碼圓點（`FP-31`）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -182,6 +239,37 @@ impl RenderPacket<'_> {
             high_contrast: None,
             tone: WidgetToneConfig::default(),
             font_family: None,
+            tile_images: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tile_image_tests {
+    use super::TileImage;
+
+    #[test]
+    fn tile_images_check_their_size() {
+        assert!(TileImage::new(2, 2, vec![0; 16]).is_some());
+        assert!(TileImage::new(2, 2, vec![0; 15]).is_none());
+        assert!(TileImage::new(0, 0, Vec::new()).is_none());
+        assert!(TileImage::new(513, 1, vec![0; 513 * 4]).is_none());
+    }
+
+    #[test]
+    fn opaque_corners_are_detected() {
+        let opaque = TileImage::new(6, 6, vec![255; 144]);
+        assert!(opaque.is_some_and(|i| i.has_opaque_corners()));
+        // 透明外形（只有中央不透明）
+        let mut round = vec![0_u8; 144];
+        for (x, y) in [(2, 2), (3, 2), (2, 3), (3, 3)] {
+            round[(y * 6 + x) * 4 + 3] = 255;
+        }
+        assert!(TileImage::new(6, 6, round).is_some_and(|i| !i.has_opaque_corners()));
+        // 只有一個角透明也不算
+        let mut one = vec![255_u8; 144];
+        one[(4 * 6 + 4) * 4 + 3] = 0;
+        assert!(TileImage::new(6, 6, one).is_some_and(|i| !i.has_opaque_corners()));
+        assert!(TileImage::new(2, 2, vec![255; 16]).is_some_and(|i| !i.has_opaque_corners()));
     }
 }

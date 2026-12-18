@@ -45,6 +45,11 @@ pub const PERM_CALENDAR_SYNC: &str = "calendar.sync";
 pub const PERM_CALENDAR_ACCOUNTS: &str = "calendar.accounts";
 /// 權限名稱：登入 `ChatGPT` / Claude 網站並讀取用量。
 pub const PERM_AI_USAGE: &str = "ai.usage";
+/// 權限名稱：開啟使用者在此小工具設定中釘選的 App、資料夾與網址，並開啟新增項目的輸入框。
+///
+/// 小工具只送出項目序號（`launcher/open?slot=N`），實際目標一律由宿主從該實例的設定檔讀取，
+/// 沙盒無法指定任意路徑或網址（見 `crate::launcher`）。v1 只開放給內建套件（宿主另行檢查）。
+pub const PERM_LAUNCHER_OPEN: &str = "launcher.open";
 
 /// 單一宿主動作權限的定義。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +139,12 @@ pub const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
         name: PERM_AI_USAGE,
         description_zh: "開啟登入視窗登入 ChatGPT／Claude 網站，並讀取你的用量與額度",
         verbs: &["ai/fetch", "ai/login", "ai/logout"],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
+        name: PERM_LAUNCHER_OPEN,
+        description_zh: "開啟你在此小工具設定中釘選的 App、資料夾與網址（只能開啟你自己填入的項目）",
+        verbs: &["launcher/open", "launcher/add", "launcher/more"],
         requires_clipboard_write: false,
     },
 ];
@@ -598,6 +609,9 @@ preferred_interval_ms = 1000
             "media/play-pause",
             "audio/set-default?{dev}",
             "notes/add",
+            "launcher/open?slot=1",
+            "launcher/add",
+            "launcher/more",
             "unknown/verb",
         ] {
             let mut throttle = HostActionThrottle::new();

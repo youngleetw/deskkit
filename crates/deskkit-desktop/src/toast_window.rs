@@ -5,7 +5,11 @@
 //!   `HTCLIENT`，投影外擴邊與圓角外一律 `HTTRANSPARENT`，點擊與框選照常交給桌面。
 //! - `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`：不出現在工作列、點擊時不搶焦點。
 //! - 擁有者為桌面宿主（與小工具相同）：「顯示桌面」不會把它收起來。
-//! - 視窗只回報懸停、按下與點擊位置；點到哪個按鈕由宿主以共用的版面判斷。
+//! - 視窗只回報懸停、按下、拖曳與放開的位置；點到哪個按鈕、拖曳是否關閉由宿主以共用的版面與純函式
+//!   判斷（`FP-105`）。拖曳時由宿主移動視窗（[`ToastWindow::move_to`]），不重畫內容。
+//! - 無障礙（`FP-91`）：與卡片共用 `uia` 的提供者——根節點是即時區域（名稱為提示文字），「復原」是可
+//!   Invoke 的按鈕；顯示時以 [`ToastWindow::announce`] 朗讀。提示是 `WS_EX_NOACTIVATE`，平常不會取得
+//!   鍵盤焦點：Ctrl+Z 由卡片（右鍵選單關閉後是前景）轉給宿主；這裡的 `WM_KEYDOWN` 只是保險。
 
 #![allow(unsafe_code)]
 
@@ -14,6 +18,7 @@ use std::ffi::c_void;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::IRawElementProviderSimple;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
@@ -23,16 +28,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetCursorPos, GetWindow, GetWindowLongPtrW, GetWindowRect, HTCLIENT,
     HTTRANSPARENT, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, MA_NOACTIVATE, RegisterClassExW, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS, WM_CAPTURECHANGED, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_NCHITTEST, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOWPOS, WM_CAPTURECHANGED,
+    WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCCREATE, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::DesktopError;
 use crate::grid::RectI32;
+use crate::uia::{self, AccessibleButton, WM_APP_WIDGET_INVOKE, WidgetA11yRef};
 use crate::window::point_inside_rounded_rect;
+
+/// UI Automation 中提示的識別碼。
+const TOAST_AUTOMATION_ID: &str = "deskkit.toast";
+/// 「復原」按鈕的動作識別碼（UI Automation `AutomationId` 為 `deskkit.toast:undo`）。
+const TOAST_ACTION_ID: &str = "undo";
 
 pub(crate) const TOAST_WINDOW_CLASS: PCWSTR = w!("DeskKitToastWindowClass");
 /// 桌面輕量提示視窗的類別名稱（前景判斷用，見 `occlusion::classify_foreground`）。
@@ -137,17 +148,43 @@ pub fn toast_body_contains(shape: ToastShape, x: i32, y: i32) -> bool {
 }
 
 /// 視窗執行期狀態（存於 `GWLP_USERDATA`）。
+#[allow(clippy::struct_excessive_bools)]
 struct ToastState {
     shape: ToastShape,
     tracking: bool,
     /// 游標位置（本體座標，實體像素）
     hover: Option<(i32, i32)>,
     pressed: bool,
-    /// 放開時仍在本體內的點擊（本體座標，實體像素），等待宿主取走
-    click: Option<(i32, i32)>,
+    /// 按下時游標的螢幕座標（拖曳量 = 目前游標 − 這裡）
+    press_screen: Option<(i32, i32)>,
+    /// 放開的結果，等待宿主取走
+    release: Option<ToastPointerRelease>,
+    /// 螢幕閱讀器「按下」了「復原」，等待宿主取走
+    invoked: bool,
+    /// 提示有鍵盤焦點時按了 Ctrl+Z，等待宿主取走
+    undo_key: bool,
     /// 正在由 `place`／`restack` 調整 Z 順序（守衛放行）
     allow_z: bool,
+    /// UI Automation 共用快照（提示文字與「復原」按鈕）
+    a11y: WidgetA11yRef,
+    /// 已交給 UI Automation 的根提供者（視窗銷毀前中斷）
+    uia_root: Option<IRawElementProviderSimple>,
 }
+
+/// 在提示本體上按下後放開（`FP-105`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToastPointerRelease {
+    /// 放開的位置（本體座標，實體像素）
+    pub at: (i32, i32),
+    /// 放開的位置是否仍在本體內（按住後滑出本體再放開不算點擊，與系統按鈕相同）
+    pub inside: bool,
+    /// 按下到放開游標移動的距離（實體像素）
+    pub travel: (i32, i32),
+}
+
+/// 提示視窗的延伸樣式：與卡片同為工具視窗（不進工作列、Alt+Tab，顯示在每一個虛擬桌面）。
+pub(crate) const TOAST_EX_STYLE: WINDOW_EX_STYLE =
+    WINDOW_EX_STYLE(WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_NOREDIRECTIONBITMAP.0);
 
 /// 桌面輕量提示視窗（RAII：離開作用域時銷毀視窗）。
 pub struct ToastWindow {
@@ -181,11 +218,16 @@ impl ToastWindow {
                 tracking: false,
                 hover: None,
                 pressed: false,
-                click: None,
+                press_screen: None,
+                release: None,
+                invoked: false,
+                undo_key: false,
                 allow_z: false,
+                a11y: uia::new_shared(HWND(std::ptr::null_mut())),
+                uia_root: None,
             }));
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+                TOAST_EX_STYLE,
                 TOAST_WINDOW_CLASS,
                 w!("DeskKit Toast"),
                 WS_POPUP,
@@ -212,7 +254,17 @@ impl ToastWindow {
             if let Some(owner) = owner {
                 let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner.0 as isize);
             }
+            (*state_ptr).a11y = uia::new_shared(hwnd);
+            uia::set_live(&(*state_ptr).a11y, true);
             Ok(Self { hwnd, state_ptr })
+        }
+    }
+
+    /// 改掛到新的桌面宿主 Owner（`explorer.exe` 重啟後）；不改變 Z 順序（由 [`Self::restack`] 負責）。
+    pub fn set_owner(&self, owner: HWND) {
+        // SAFETY: `self.hwnd` 於 `Self` 存活期間有效，`owner` 來自最新 `locate_desktop_shell()`。
+        unsafe {
+            let _ = SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, owner.0 as isize);
         }
     }
 
@@ -297,18 +349,131 @@ impl ToastWindow {
         self.restack(above);
     }
 
-    /// 隱藏並清除懸停、按下與尚未取走的點擊。
+    /// 移動到 `(x, y)`（螢幕座標，含投影外擴邊；拖曳與彈回時），不改變大小與 Z 順序。
+    pub fn move_to(&self, x: i32, y: i32) {
+        // SAFETY: `self.hwnd` 於 `Self` 存活期間有效。
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+
+    /// 隱藏並清除懸停、按下與尚未取走的放開、Invoke 與按鍵。
     pub fn hide(&mut self) {
         // SAFETY: `self.hwnd` 與 `self.state_ptr` 於 `Self` 存活期間有效。
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             if !self.state_ptr.is_null() {
                 let state = &mut *self.state_ptr;
+                if state.pressed {
+                    let _ = ReleaseCapture();
+                }
                 state.hover = None;
                 state.pressed = false;
-                state.click = None;
+                state.press_screen = None;
+                state.release = None;
+                state.invoked = false;
+                state.undo_key = false;
+                // 收起後不再對輔助技術提供這則提示（舊的 Invoke 失效）
+                if uia::reset(&state.a11y) {
+                    uia::notify_buttons_changed(state.uia_root.as_ref());
+                }
             }
         }
+    }
+
+    /// 設定 UI Automation 的內容（顯示新的提示時）：根節點名稱為提示文字，有動作時加上一個可 Invoke
+    /// 的按鈕（`action` = (名稱, 左, 上, 寬, 高)，本體座標 DIP）。`scale` 為 DPI 縮放、`outset_px` 為投影外擴邊。
+    pub fn set_accessible(
+        &mut self,
+        name: &str,
+        action: Option<(&str, f32, f32, f32, f32)>,
+        scale: f32,
+        outset_px: i32,
+    ) {
+        // SAFETY: `self.state_ptr` 於 `Self` 存活期間有效；只在 UI 執行緒存取。
+        let state = unsafe {
+            if self.state_ptr.is_null() {
+                return;
+            }
+            &mut *self.state_ptr
+        };
+        // 每則提示一個新的世代：上一則提示尚未處理的 Invoke 不會按到這一則的「復原」
+        uia::reset(&state.a11y);
+        uia::set_info(&state.a11y, TOAST_AUTOMATION_ID, name);
+        uia::set_geometry(&state.a11y, scale, outset_px);
+        let buttons = action
+            .map(|(label, x, y, width, height)| AccessibleButton {
+                action_id: TOAST_ACTION_ID.to_string(),
+                name: label.to_string(),
+                x,
+                y,
+                width,
+                height,
+            })
+            .into_iter()
+            .collect();
+        if uia::set_buttons(&state.a11y, buttons) {
+            uia::notify_buttons_changed(state.uia_root.as_ref());
+        }
+    }
+
+    /// 請螢幕閱讀器朗讀 `text`（提示顯示時；沒有輔助技術在聽時不做事）。
+    pub fn announce(&mut self, text: &str) {
+        // SAFETY: `self.state_ptr` 於 `Self` 存活期間有效；只在 UI 執行緒存取。
+        unsafe {
+            if !self.state_ptr.is_null() {
+                let state = &mut *self.state_ptr;
+                uia::announce(&state.a11y, &mut state.uia_root, text);
+            }
+        }
+    }
+
+    /// 按住本體時游標移動的距離（實體像素；沒有按住時 `None`）。
+    #[must_use]
+    pub fn drag_px(&self) -> Option<(i32, i32)> {
+        let mut pt = POINT::default();
+        // SAFETY: `self.state_ptr` 於 `Self` 存活期間有效；輸出參數為區域變數。
+        unsafe {
+            if self.state_ptr.is_null() {
+                return None;
+            }
+            let state = &*self.state_ptr;
+            let (px, py) = state.press_screen.filter(|_| state.pressed)?;
+            GetCursorPos(&raw mut pt).ok()?;
+            Some((pt.x - px, pt.y - py))
+        }
+    }
+
+    /// 取走一次放開（`FP-105`）。
+    pub fn take_release(&mut self) -> Option<ToastPointerRelease> {
+        // SAFETY: `self.state_ptr` 於 `Self` 存活期間有效。
+        unsafe {
+            if self.state_ptr.is_null() {
+                None
+            } else {
+                (*self.state_ptr).release.take()
+            }
+        }
+    }
+
+    /// 取走「螢幕閱讀器按下了『復原』」（`FP-91`）。
+    pub fn take_invoke(&mut self) -> bool {
+        // SAFETY: `self.state_ptr` 於 `Self` 存活期間有效。
+        unsafe { !self.state_ptr.is_null() && std::mem::take(&mut (*self.state_ptr).invoked) }
+    }
+
+    /// 取走「提示有鍵盤焦點時按了 Ctrl+Z」（`FP-91`）。
+    pub fn take_undo_key(&mut self) -> bool {
+        // SAFETY: `self.state_ptr` 於 `Self` 存活期間有效。
+        unsafe { !self.state_ptr.is_null() && std::mem::take(&mut (*self.state_ptr).undo_key) }
     }
 
     /// 游標在本體上的位置（本體座標，實體像素）。以游標實際位置複核：沒有收到 `WM_MOUSELEAVE`
@@ -344,24 +509,17 @@ impl ToastWindow {
         // SAFETY: `self.state_ptr` 於 `Self` 存活期間有效。
         unsafe { !self.state_ptr.is_null() && (*self.state_ptr).pressed }
     }
-
-    /// 取走一次點擊（本體座標，實體像素）。
-    pub fn take_click_px(&mut self) -> Option<(i32, i32)> {
-        // SAFETY: `self.state_ptr` 於 `Self` 存活期間有效。
-        unsafe {
-            if self.state_ptr.is_null() {
-                None
-            } else {
-                (*self.state_ptr).click.take()
-            }
-        }
-    }
 }
 
 impl Drop for ToastWindow {
     fn drop(&mut self) {
-        // SAFETY: 先清除 `GWLP_USERDATA` 再銷毀視窗，最後釋放狀態，視窗程序不會存取已釋放的記憶體。
+        // SAFETY: 先中斷 UI Automation 提供者、清除 `GWLP_USERDATA` 再銷毀視窗，最後釋放狀態，
+        // 視窗程序不會存取已釋放的記憶體。
         unsafe {
+            if !self.state_ptr.is_null() {
+                let state = &mut *self.state_ptr;
+                uia::disconnect(self.hwnd, &state.a11y, state.uia_root.take());
+            }
             if !self.hwnd.0.is_null() {
                 let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(self.hwnd);
@@ -380,6 +538,43 @@ fn client_point(lparam: LPARAM) -> (i32, i32) {
     let x = (lparam.0 & 0xFFFF) as i16;
     let y = ((lparam.0 >> 16) & 0xFFFF) as i16;
     (i32::from(x), i32::from(y))
+}
+
+/// 在本體上按下：記下游標的螢幕座標並捕捉滑鼠（拖曳量以螢幕座標計算，視窗移動也不受影響）。
+///
+/// # Safety
+/// `hwnd` 必須是提示視窗；在視窗程序中呼叫。
+unsafe fn on_press(hwnd: HWND, state: &mut ToastState) {
+    state.pressed = true;
+    let mut pt = POINT::default();
+    // SAFETY: 輸出參數為區域變數；`hwnd` 由呼叫端保證有效。
+    unsafe {
+        state.press_screen = GetCursorPos(&raw mut pt).is_ok().then_some((pt.x, pt.y));
+        SetCapture(hwnd);
+    }
+}
+
+/// 放開：記下位置、是否仍在本體內與游標移動量，交給宿主判斷點擊、關閉或彈回（`FP-105`）。
+fn on_release(state: &mut ToastState, lparam: LPARAM) {
+    if !state.pressed {
+        return;
+    }
+    state.pressed = false;
+    let (x, y) = client_point(lparam);
+    let mut pt = POINT::default();
+    // SAFETY: 輸出參數為區域變數。
+    let cursor = unsafe { GetCursorPos(&raw mut pt) }.is_ok();
+    let travel = match state.press_screen.take() {
+        Some((px, py)) if cursor => (pt.x - px, pt.y - py),
+        _ => (0, 0),
+    };
+    state.release = Some(ToastPointerRelease {
+        at: (x - state.shape.body.x, y - state.shape.body.y),
+        inside: toast_body_contains(state.shape, x, y),
+        travel,
+    });
+    // SAFETY: 釋放本執行緒的滑鼠捕捉（`WM_CAPTURECHANGED` 同步送回，狀態已更新）。
+    let _ = unsafe { ReleaseCapture() };
 }
 
 unsafe extern "system" fn toast_wnd_proc(
@@ -435,24 +630,32 @@ unsafe extern "system" fn toast_wnd_proc(
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
-                state.pressed = true;
-                SetCapture(hwnd);
+                on_press(hwnd, state);
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                if state.pressed {
-                    state.pressed = false;
-                    let _ = ReleaseCapture();
-                    let (x, y) = client_point(lparam);
-                    // 按住後滑出本體再放開視為取消（與系統按鈕相同）
-                    if toast_body_contains(state.shape, x, y) {
-                        state.click = Some((x - state.shape.body.x, y - state.shape.body.y));
-                    }
+                on_release(state, lparam);
+                LRESULT(0)
+            }
+            // 拖曳中失去捕捉（例如系統對話框）：視為取消，宿主讓提示彈回原位
+            WM_CAPTURECHANGED => {
+                state.pressed = false;
+                state.press_screen = None;
+                LRESULT(0)
+            }
+            WM_GETOBJECT => {
+                uia::handle_wm_getobject(hwnd, wparam, lparam, &state.a11y, &mut state.uia_root)
+                    .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
+            }
+            // 螢幕閱讀器「按下」了「復原」（世代不符時不做事）
+            WM_APP_WIDGET_INVOKE => {
+                if uia::invoke_target(&state.a11y, wparam, lparam).is_some() {
+                    state.invoked = true;
                 }
                 LRESULT(0)
             }
-            WM_CAPTURECHANGED => {
-                state.pressed = false;
+            WM_KEYDOWN if crate::undo_key::undo_chord_pressed(wparam) => {
+                state.undo_key = true;
                 LRESULT(0)
             }
             // 右鍵不產生系統選單

@@ -105,6 +105,10 @@ impl WindowRuntime<'_, '_> {
                 } else if consent_open {
                     self.close_consent(false);
                     self.after_input(hwnd);
+                } else if self.ui.scenes.sheet.is_some() {
+                    // 匯入工作表：Esc = 取消
+                    self.close_import_sheet(super::ManagerImportChoice::Cancel);
+                    self.after_input(hwnd);
                 } else {
                     self.request_close(hwnd, true);
                 }
@@ -251,6 +255,12 @@ impl WindowRuntime<'_, '_> {
                 self.ui.sidebar_scroll.set(next);
             }
             Region::Chrome | Region::Sidebar | Region::Dialog => return,
+        }
+        // 減少動態：鍵盤移動焦點時直接捲到位（途中才關掉動畫時由 `step_animations` 收尾）
+        self.ui.keyboard_scrolling = true;
+        if deskkit_common::system_prefs::reduce_motion() {
+            self.ui.content_scroll.snap();
+            self.ui.sidebar_scroll.snap();
         }
         self.ui.animating = true;
     }

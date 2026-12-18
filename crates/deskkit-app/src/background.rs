@@ -43,6 +43,8 @@ impl<T: Send + 'static> BackgroundTask<T> {
             .name(thread_name.to_string())
             .spawn(move || {
                 let _ = tx.send(job());
+                // 主迴圈與管理中心閒置時可能無限期等待：完成時叫醒 UI 執行緒來收尾（`FP-11`）
+                deskkit_desktop::wake_ui_thread();
             })?;
         Ok(Self {
             label: label.into(),

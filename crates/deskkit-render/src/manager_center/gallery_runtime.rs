@@ -1,11 +1,16 @@
 //! 小工具庫的互動與縮圖排程（實機視窗）。
 //!
-//! ## 縮圖的執行緒模型
-//! 小工具是 WASM 元件，宿主的 `WasmComponentHost` 與沙盒實例都只在 UI 執行緒使用（不跨執行緒）。因此縮圖在
-//! **UI 執行緒分批**產生：管理中心的訊息迴圈每輪處理完所有訊息後呼叫 [`WindowRuntime::pump_thumbnails`]，
-//! 每批最多約 [`THUMB_BATCH_BUDGET`]，佇列中一有輸入就提早讓出；還有縮圖要做時迴圈不等待（0 ms），
-//! 否則照常等待訊息。開啟時第一個畫格只畫骨架佔位框，不等任何縮圖。
-//! 可見的縮圖先做，其餘依清單順序在背景補齊。
+//! ## 縮圖的執行緒模型與排程（`FP-15`）
+//! 小工具是 WASM 元件，宿主的沙盒實例與 Direct2D 離屏渲染都只在 UI 執行緒使用。宿主把**讀寫磁碟快取**
+//! （讀檔、解壓縮、壓縮、寫檔）放在背景執行緒：已快取的縮圖先回覆「處理中」（[`ManagerThumbnailRequest::pending`]），
+//! 背景讀好後下一次詢問就直接拿到，UI 執行緒只做 GPU 上傳。快取沒有時才在 UI 執行緒跑沙盒渲染。
+//!
+//! 管理中心的訊息迴圈每輪處理完所有訊息後呼叫 [`WindowRuntime::pump_thumbnails`]：
+//! - 只要**看得見的與上下半個視窗內**的縮圖（[`gallery::thumb_priority`]），看得見的先；較遠的捲到附近才要。
+//! - 每個畫格最多花 [`THUMB_FRAME_BUDGET`]：依過去的產生時間估計下一張，估計會超過就留到下一個畫格
+//!   （[`ThumbBudget`]；每格至少做一張，沙盒渲染本身無法切開）。佇列中一有輸入就讓出。
+//! - 只剩「處理中」的縮圖時迴圈短暫等待（[`THUMB_POLL_WAIT_MS`]），不空轉。
+//! - 新縮圖在骨架佔位框上淡入（[`THUMB_FADE`]）。
 
 #![forbid(unsafe_code)]
 
@@ -29,8 +34,137 @@ use super::{
     compute_max_sidebar_scroll,
 };
 
-/// 每批產生縮圖的時間上限（約一個畫格）：超過就先讓訊息迴圈處理輸入與重繪。
-pub const THUMB_BATCH_BUDGET: Duration = Duration::from_millis(24);
+/// 每個畫格花在縮圖上的時間上限：超過就先讓訊息迴圈處理輸入與重繪（120 Hz 一格約 8 ms 的一半）。
+pub const THUMB_FRAME_BUDGET: Duration = Duration::from_millis(4);
+/// 只剩等待宿主背景讀取的縮圖時，訊息迴圈的等待時間（毫秒）。
+pub const THUMB_POLL_WAIT_MS: u32 = 12;
+/// 新縮圖在骨架佔位框上淡入的時間。
+pub const THUMB_FADE: Duration = Duration::from_millis(150);
+
+/// 每個畫格的縮圖時間預算：以最近幾張的產生時間（指數平均）估計下一張要多久，
+/// 估計會超過預算就留到下一個畫格。每格至少做一張（否則一張比預算慢的縮圖永遠做不出來）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThumbBudget {
+    budget: Duration,
+    estimate: Option<Duration>,
+}
+
+impl ThumbBudget {
+    /// 每格上限 `budget`。
+    #[must_use]
+    pub const fn new(budget: Duration) -> Self {
+        Self {
+            budget,
+            estimate: None,
+        }
+    }
+
+    /// 這一格已花 `spent`、已做 `done` 張時，能不能再開始一張。
+    #[must_use]
+    pub fn may_start(&self, spent: Duration, done: usize) -> bool {
+        done == 0 || spent + self.estimate.unwrap_or_default() <= self.budget
+    }
+
+    /// 記錄一張縮圖實際花的時間（指數平均，新值佔一半：快取命中與沙盒渲染交錯時很快跟上）。
+    pub fn record(&mut self, took: Duration) {
+        self.estimate = Some(match self.estimate {
+            Some(prev) => (prev + took) / 2,
+            None => took,
+        });
+    }
+
+    /// 目前對下一張的估計。
+    #[cfg(test)]
+    #[must_use]
+    pub const fn estimate(&self) -> Option<Duration> {
+        self.estimate
+    }
+}
+
+/// 縮圖的執行期進度：宿主回覆「處理中」的鍵、淡入中的縮圖與時間預算（管理中心關閉時一併釋放）。
+#[derive(Debug, Clone)]
+pub struct ThumbProgress {
+    /// 宿主正在背景讀取的縮圖（每一格再問一次，拿到結果才移除）
+    pending: std::collections::HashSet<super::ThumbKey>,
+    /// 淡入開始的時間
+    fades: std::collections::HashMap<super::ThumbKey, Instant>,
+    /// 預覽圖固定的淡入進度（`--render-preview` 示範淡入中的外觀）
+    fade_override: Option<f32>,
+    budget: ThumbBudget,
+}
+
+impl Default for ThumbProgress {
+    fn default() -> Self {
+        Self {
+            pending: std::collections::HashSet::new(),
+            fades: std::collections::HashMap::new(),
+            fade_override: None,
+            budget: ThumbBudget::new(THUMB_FRAME_BUDGET),
+        }
+    }
+}
+
+impl ThumbProgress {
+    /// `key` 的縮圖在 `now` 的不透明度（0 → 1，緩出曲線；沒有淡入中的紀錄時為 1）。
+    #[must_use]
+    pub fn fade_alpha(&self, key: &super::ThumbKey, now: Instant) -> f32 {
+        if !self.fades.contains_key(key) {
+            return 1.0;
+        }
+        if let Some(fixed) = self.fade_override {
+            return fixed.clamp(0.0, 1.0);
+        }
+        self.fades.get(key).map_or(1.0, |start| {
+            let t = now.saturating_duration_since(*start).as_secs_f32() / THUMB_FADE.as_secs_f32();
+            let t = t.clamp(0.0, 1.0);
+            // easeOutCubic
+            1.0 - (1.0 - t).powi(3)
+        })
+    }
+
+    /// 開始淡入 `key`。
+    pub fn start_fade(&mut self, key: super::ThumbKey, now: Instant) {
+        self.fades.insert(key, now);
+    }
+
+    /// 移除已完成的淡入；還有淡入中的縮圖時回傳 `true`（動畫計時器繼續跑）。
+    pub fn step_fades(&mut self, now: Instant) -> bool {
+        if self.fade_override.is_some() {
+            return false;
+        }
+        self.fades
+            .retain(|_, start| now.saturating_duration_since(*start) < THUMB_FADE);
+        !self.fades.is_empty()
+    }
+
+    /// 預覽圖：把所有淡入固定在 `progress`。
+    pub fn set_fade_override(&mut self, progress: Option<f32>) {
+        self.fade_override = progress;
+    }
+
+    /// 是否正在等宿主背景讀取 `key`。
+    #[must_use]
+    pub fn is_pending(&self, key: &super::ThumbKey) -> bool {
+        self.pending.contains(key)
+    }
+
+    /// 全部清掉（管理中心關閉）。
+    pub fn clear(&mut self) {
+        self.pending.clear();
+        self.fades.clear();
+    }
+}
+
+/// 一輪縮圖排程的結果（決定訊息迴圈要等多久）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThumbPump {
+    /// 沒有要做的縮圖
+    Idle,
+    /// 還有可以馬上做的縮圖（不等待）
+    Busy,
+    /// 只剩宿主背景讀取中的縮圖（短暫等待）
+    Waiting,
+}
 
 /// 縮圖渲染像素密度：一律以設定頁預覽的顯示比例（[`gallery::DETAIL_PREVIEW_SCALE`]）產生，
 /// 小工具庫縮小顯示、設定頁與 Quick Look 放大預覽都銳利清晰（對應 P2-2）。
@@ -85,6 +219,7 @@ pub fn manager_thumbnail_requests(
                     outset_dip: THUMB_OUTSET_DIP,
                     config_values: entry.config_values.clone(),
                     result: None,
+                    pending: false,
                 })
         })
         .collect()
@@ -95,9 +230,11 @@ pub fn manager_thumbnail_requests(
 pub struct ThumbClock {
     opened: Instant,
     first_frame: Option<Duration>,
+    first_thumbnail: Option<Duration>,
     round_start: Option<Instant>,
     rendered: usize,
     render_time: Duration,
+    longest_batch: Duration,
     initial_done: bool,
 }
 
@@ -108,11 +245,25 @@ impl ThumbClock {
         Self {
             opened,
             first_frame: None,
+            first_thumbnail: None,
             round_start: None,
             rendered: 0,
             render_time: Duration::ZERO,
+            longest_batch: Duration::ZERO,
             initial_done: false,
         }
+    }
+
+    /// 第一張縮圖在 `now` 完成（只記錄第一次：開啟到第一張縮圖）。
+    pub fn thumbnail_ready_at(&mut self, now: Instant) {
+        if self.first_thumbnail.is_none() {
+            self.first_thumbnail = Some(now.saturating_duration_since(self.opened));
+        }
+    }
+
+    /// 記錄一個畫格中縮圖工作花的時間（量測「單批最長」）。
+    pub fn add_batch(&mut self, took: Duration) {
+        self.longest_batch = self.longest_batch.max(took);
     }
 
     /// 一個畫格畫完（只記錄第一個）。
@@ -150,9 +301,11 @@ impl ThumbClock {
         let start = self.round_start.take()?;
         let stats = ManagerThumbnailStats {
             open_to_first_frame: self.first_frame.unwrap_or_default(),
+            open_to_first_thumbnail: self.first_thumbnail,
             pending_to_settled: now.saturating_duration_since(start),
             rendered: self.rendered,
             render_time: self.render_time,
+            longest_batch: self.longest_batch,
             gpu_bitmaps,
             gpu_bytes,
             cached: 0,
@@ -162,6 +315,7 @@ impl ThumbClock {
         self.initial_done = true;
         self.rendered = 0;
         self.render_time = Duration::ZERO;
+        self.longest_batch = Duration::ZERO;
         Some(stats)
     }
 }
@@ -449,47 +603,94 @@ impl WindowRuntime<'_, '_> {
         }
     }
 
-    /// 產生一批縮圖（UI 執行緒；每批最多約一個畫格，有輸入就讓出；滑桿拖曳期間暫緩，放開即刷新）。
-    pub(super) fn pump_thumbnails(&mut self, hwnd: HWND) {
+    /// 這一個畫格的縮圖工作（UI 執行緒；見模組說明）：回傳訊息迴圈該不該等待。滑桿拖曳期間暫緩，放開即刷新。
+    pub(super) fn pump_thumbnails(&mut self, hwnd: HWND) -> ThumbPump {
         if self.ui.dragging_slider.is_some() || !self.ui.thumbnails_outstanding() {
-            return;
+            return ThumbPump::Idle;
         }
         let start = Instant::now();
         self.thumb_clock.round_started(start);
-        let mut rendered = 0usize;
-        loop {
-            let flags: Vec<(bool, bool)> = self
-                .ui
-                .thumb_wants
-                .iter()
-                .map(|w| (w.visible, self.ui.thumbs.contains(&w.key)))
-                .collect();
-            let Some(want) = gallery::next_thumb_to_render(&flags)
-                .and_then(|i| self.ui.thumb_wants.get(i).cloned())
-            else {
-                break;
+        let flags: Vec<(gallery::ThumbPriority, bool)> = self
+            .ui
+            .thumb_wants
+            .iter()
+            .map(|w| (w.priority, self.ui.thumbs.contains(&w.key)))
+            .collect();
+        let order = gallery::thumb_schedule(&flags);
+        let mut produced = 0usize;
+        let mut runnable_left = false;
+        for (pos, &index) in order.iter().enumerate() {
+            let Some(want) = self.ui.thumb_wants.get(index).cloned() else {
+                continue;
             };
-            let began = Instant::now();
-            let state = self.render_thumbnail(&want);
-            self.thumb_clock.add_render(began.elapsed());
-            self.ui.store_thumbnail(want.key, state);
-            rendered += 1;
-            if start.elapsed() >= THUMB_BATCH_BUDGET || search_field::input_pending() {
+            // 同一張縮圖可能在這一格稍早已完成（設定頁與清單重複要求）
+            if self.ui.thumbs.contains(&want.key) {
+                continue;
+            }
+            let spent = start.elapsed();
+            let out_of_time = !self.ui.thumb_progress.budget.may_start(spent, produced)
+                || (produced > 0 && search_field::input_pending());
+            if out_of_time {
+                // 處理中的縮圖之後再問；還沒開始的留到下一格
+                runnable_left = order.get(pos..).unwrap_or_default().iter().any(|&i| {
+                    self.ui
+                        .thumb_wants
+                        .get(i)
+                        .is_some_and(|w| !self.ui.thumb_progress.is_pending(&w.key))
+                });
                 break;
             }
-        }
-        if rendered == 0 {
-            return;
-        }
-        self.ui.last_frame = Instant::now();
-        self.redraw(hwnd);
-        if !self.ui.thumbnails_outstanding() {
-            let (count, bytes) = self.gpu_thumbnail_usage();
-            if let Some(mut stats) = self.thumb_clock.settle(Instant::now(), count, bytes) {
-                stats.cached = self.ui.thumbs.len();
-                stats.cpu_bytes = self.ui.thumbs.cpu_bytes();
-                let _ = (self.on_event)(ManagerHostEvent::ThumbnailsSettled(stats));
+            let began = Instant::now();
+            match self.render_thumbnail(&want) {
+                Some(state) => {
+                    let took = began.elapsed();
+                    self.thumb_clock.add_render(took);
+                    self.ui.thumb_progress.budget.record(took);
+                    self.ui.thumb_progress.pending.remove(&want.key);
+                    self.store_new_thumbnail(want.key, state);
+                    produced += 1;
+                }
+                None => {
+                    self.ui.thumb_progress.pending.insert(want.key);
+                }
             }
+        }
+        self.thumb_clock.add_batch(start.elapsed());
+        if produced > 0 {
+            self.ui.last_frame = Instant::now();
+            self.redraw(hwnd);
+        }
+        if !self.ui.thumbnails_outstanding() {
+            self.settle_thumbnails();
+            return ThumbPump::Idle;
+        }
+        if runnable_left || produced > 0 {
+            ThumbPump::Busy
+        } else {
+            ThumbPump::Waiting
+        }
+    }
+
+    /// 放入剛產生的縮圖：原本只顯示骨架（沒有舊縮圖暫代）時淡入。
+    fn store_new_thumbnail(&mut self, key: super::ThumbKey, state: ThumbState) {
+        let now = Instant::now();
+        if matches!(state, ThumbState::Ready(_)) {
+            self.thumb_clock.thumbnail_ready_at(now);
+            if matches!(self.ui.thumbs.lookup(&key), ThumbLookup::Missing) {
+                self.ui.thumb_progress.start_fade(key.clone(), now);
+                self.ui.animating = true;
+            }
+        }
+        self.ui.store_thumbnail(key, state);
+    }
+
+    /// 這一輪要的縮圖全部完成：回報量測結果給宿主（記錄在日誌）。
+    fn settle_thumbnails(&mut self) {
+        let (count, bytes) = self.gpu_thumbnail_usage();
+        if let Some(mut stats) = self.thumb_clock.settle(Instant::now(), count, bytes) {
+            stats.cached = self.ui.thumbs.len();
+            stats.cpu_bytes = self.ui.thumbs.cpu_bytes();
+            let _ = (self.on_event)(ManagerHostEvent::ThumbnailsSettled(stats));
         }
     }
 
@@ -547,10 +748,10 @@ impl WindowRuntime<'_, '_> {
         });
     }
 
-    /// 請宿主產生一張縮圖。
-    fn render_thumbnail(&mut self, want: &ThumbWant) -> ThumbState {
+    /// 請宿主產生一張縮圖；宿主還在背景讀取時回傳 `None`（之後再問）。
+    fn render_thumbnail(&mut self, want: &ThumbWant) -> Option<ThumbState> {
         let Some(entry) = self.ui.widgets.get(want.widget) else {
-            return ThumbState::Failed("小工具已不存在".to_string());
+            return Some(ThumbState::Failed("小工具已不存在".to_string()));
         };
         let mut request = ManagerThumbnailRequest {
             widget_id: entry.manifest.widget.id.clone(),
@@ -566,13 +767,15 @@ impl WindowRuntime<'_, '_> {
             outset_dip: THUMB_OUTSET_DIP,
             config_values: entry.config_values.clone(),
             result: None,
+            pending: false,
         };
         let _ = (self.on_event)(ManagerHostEvent::RenderThumbnail(&mut request));
-        thumb_state_from(
-            request
-                .result
-                .unwrap_or_else(|| Err("這個版本的 DeskKit 無法產生預覽".to_string())),
-        )
+        if request.pending && request.result.is_none() {
+            return None;
+        }
+        Some(thumb_state_from(request.result.unwrap_or_else(|| {
+            Err("這個版本的 DeskKit 無法產生預覽".to_string())
+        })))
     }
 
     /// GPU 上的縮圖位圖數與位元組數。
@@ -626,6 +829,57 @@ mod tests {
         assert!(!next.initial);
         assert_eq!(next.pending_to_settled, Duration::from_millis(30));
         assert_eq!(next.rendered, 1);
+    }
+
+    #[test]
+    fn budget_allows_one_item_then_stops_when_the_estimate_would_overrun() {
+        let mut budget = ThumbBudget::new(Duration::from_millis(4));
+        // 還沒有估計：第一張一定做；之後估計為 0 時只看已花的時間
+        assert!(budget.may_start(Duration::from_millis(50), 0));
+        assert!(budget.may_start(Duration::from_millis(3), 1));
+        assert!(!budget.may_start(Duration::from_millis(5), 1));
+        // 一張沙盒渲染 30 ms：之後每格只做一張
+        budget.record(Duration::from_millis(30));
+        assert_eq!(budget.estimate(), Some(Duration::from_millis(30)));
+        assert!(budget.may_start(Duration::ZERO, 0));
+        assert!(!budget.may_start(Duration::from_millis(1), 1));
+        // 快取命中（約 0.5 ms）連續幾張後估計很快降下來，一格又能做好幾張
+        for _ in 0..8 {
+            budget.record(Duration::from_micros(500));
+        }
+        let estimate = budget.estimate().unwrap_or_default();
+        assert!(estimate < Duration::from_millis(1), "{estimate:?}");
+        assert!(budget.may_start(Duration::from_millis(2), 3));
+        assert!(!budget.may_start(Duration::from_millis(4), 3));
+    }
+
+    #[test]
+    fn fades_ease_in_over_150_ms_and_expire() {
+        let key = super::super::ThumbKey {
+            widget_id: "a".into(),
+            instance: "a".into(),
+            size: deskkit_common::WidgetSize::Small2x2,
+            look: 0,
+            config: 0,
+            content: String::new(),
+            density_milli: 1000,
+        };
+        let mut progress = ThumbProgress::default();
+        let t0 = Instant::now();
+        assert!(
+            (progress.fade_alpha(&key, t0) - 1.0).abs() < 1e-6,
+            "沒有淡入紀錄時完全不透明"
+        );
+        progress.start_fade(key.clone(), t0);
+        assert!(progress.fade_alpha(&key, t0) < 0.01);
+        let mid = progress.fade_alpha(&key, t0 + Duration::from_millis(75));
+        assert!(mid > 0.5 && mid < 1.0, "緩出：一半時間已過半 {mid}");
+        assert!(progress.step_fades(t0 + Duration::from_millis(100)));
+        assert!(!progress.step_fades(t0 + THUMB_FADE));
+        assert!((progress.fade_alpha(&key, t0 + THUMB_FADE) - 1.0).abs() < 1e-6);
+        progress.start_fade(key.clone(), t0);
+        progress.set_fade_override(Some(0.4));
+        assert!((progress.fade_alpha(&key, t0 + THUMB_FADE * 4) - 0.4).abs() < 1e-6);
     }
 
     #[test]

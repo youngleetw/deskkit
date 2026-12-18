@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -24,6 +24,7 @@ use wasmtime_wasi::{ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiVie
 use crate::call_budget::{CallKind, MAX_RENDER_NODES, check_render_output, slow_call_fault};
 use crate::isolation::{WidgetStorageIsolation, is_blocked_ssrf_host};
 use crate::link_policy::{authorize_external_link, parse_https_url};
+use crate::notify_sink::{NotifyOrigin, NotifySink, check_notification, check_scheduled};
 use crate::widget_log::{WidgetLogLevel, WidgetLogLimiter, emit_widget_log};
 use crate::{CircuitState, ExecutionMetrics, RuntimeError, SandboxLimits, WidgetCircuitBreaker};
 
@@ -55,7 +56,9 @@ mod wit_host {
     });
 }
 
-use wit_host::deskkit::widget::{host_api, telemetry as wit_telemetry, types as wit_types};
+use wit_host::deskkit::widget::{
+    host_api, notifications as wit_notify, telemetry as wit_telemetry, types as wit_types,
+};
 
 /// 宿主目前的本機時區偏移（相對 UTC 的分鐘數，已含日光節約）；由組裝層定期更新。
 static HOST_UTC_OFFSET_MINUTES: AtomicI32 = AtomicI32::new(0);
@@ -145,9 +148,20 @@ struct ComponentStoreState {
     /// 這次點擊已放行的剪貼簿寫入數
     gesture_clipboard: u8,
     log_limiter: WidgetLogLimiter,
+    /// 實例鍵（第一個實例即套件 ID）
+    instance_key: String,
+    /// 宿主的通知處理（縮圖等離屏實例沒有，通知在權限與內容檢查後靜默丟棄）
+    notify_sink: Option<Arc<dyn NotifySink>>,
 }
 
 impl ComponentStoreState {
+    fn notify_origin(&self) -> NotifyOrigin<'_> {
+        NotifyOrigin {
+            widget_id: &self.manifest.widget.id,
+            instance_key: &self.instance_key,
+        }
+    }
+
     /// 開始處理一次使用者點擊：重設這次點擊的動作預算。
     fn begin_user_action(&mut self) {
         self.in_user_action = true;
@@ -230,6 +244,102 @@ impl WasiView for ComponentStoreState {
 }
 
 impl wit_types::Host for ComponentStoreState {}
+
+impl wit_notify::Host for ComponentStoreState {
+    fn notify(&mut self, n: wit_notify::Notification) -> Result<(), wit_notify::NotifyError> {
+        let n = check_notification(&self.manifest, from_wit_notification(n))
+            .map_err(|e| self.reject_notification("notify", e))?;
+        match &self.notify_sink {
+            Some(sink) => sink
+                .notify(self.notify_origin(), n)
+                .map_err(to_wit_notify_error),
+            None => Ok(()),
+        }
+    }
+
+    fn schedule_notification(
+        &mut self,
+        id: String,
+        at_ms: u64,
+        n: wit_notify::Notification,
+    ) -> Result<(), wit_notify::NotifyError> {
+        let n = check_scheduled(&self.manifest, &id, from_wit_notification(n))
+            .map_err(|e| self.reject_notification("schedule-notification", e))?;
+        match &self.notify_sink {
+            Some(sink) => sink
+                .schedule(self.notify_origin(), &id, at_ms, n)
+                .map_err(to_wit_notify_error),
+            None => Ok(()),
+        }
+    }
+
+    fn cancel_notification(&mut self, id: String) -> bool {
+        self.manifest.permissions.notifications
+            && self
+                .notify_sink
+                .as_ref()
+                .is_some_and(|sink| sink.cancel(self.notify_origin(), &id))
+    }
+
+    fn cancel_all_notifications(&mut self) {
+        if !self.manifest.permissions.notifications {
+            return;
+        }
+        if let Some(sink) = &self.notify_sink {
+            sink.cancel_all(self.notify_origin());
+        }
+    }
+}
+
+impl ComponentStoreState {
+    /// 記錄沙盒端拒絕的通知並轉成 WIT 錯誤。
+    fn reject_notification(
+        &self,
+        call: &'static str,
+        err: deskkit_common::notify_policy::NotifyError,
+    ) -> wit_notify::NotifyError {
+        tracing::warn!(
+            widget_id = %self.manifest.widget.id,
+            call,
+            reason = %err,
+            "已拒絕小工具的通知請求"
+        );
+        to_wit_notify_error(err)
+    }
+}
+
+fn from_wit_notification(
+    n: wit_notify::Notification,
+) -> deskkit_common::notify_policy::Notification {
+    use deskkit_common::notify_policy::{ClickAction, Notification, Urgency};
+    Notification {
+        title: n.title,
+        body: n.body,
+        urgency: match n.urgency {
+            wit_notify::Urgency::Passive => Urgency::Passive,
+            wit_notify::Urgency::Normal => Urgency::Normal,
+            wit_notify::Urgency::TimeSensitive => Urgency::TimeSensitive,
+        },
+        on_click: match n.on_click {
+            wit_notify::ClickAction::None => ClickAction::None,
+            wit_notify::ClickAction::RevealWidget => ClickAction::RevealWidget,
+            wit_notify::ClickAction::OpenSettings => ClickAction::OpenSettings,
+        },
+        expires_after_secs: n.expires_after_secs,
+    }
+}
+
+const fn to_wit_notify_error(
+    err: deskkit_common::notify_policy::NotifyError,
+) -> wit_notify::NotifyError {
+    use deskkit_common::notify_policy::NotifyError;
+    match err {
+        NotifyError::PermissionDenied => wit_notify::NotifyError::PermissionDenied,
+        NotifyError::Invalid => wit_notify::NotifyError::Invalid,
+        NotifyError::RateLimited => wit_notify::NotifyError::RateLimited,
+        NotifyError::QuotaExceeded => wit_notify::NotifyError::QuotaExceeded,
+    }
+}
 impl wit_telemetry::Host for ComponentStoreState {}
 
 impl host_api::Host for ComponentStoreState {
@@ -433,6 +543,8 @@ pub struct WasmComponentHost {
     trusted: Mutex<TrustedArtifacts>,
     epoch_gate: Arc<EpochGate>,
     epoch_thread: Option<JoinHandle<()>>,
+    /// 交給之後實例化的小工具的通知處理（[`Self::set_notify_sink`]）
+    notify_sink: Mutex<Option<Arc<dyn NotifySink>>>,
 }
 
 /// 與 [`WasmComponentHost`] 共用引擎組態的 AOT 預編譯器；`Send + Sync`，可移到背景執行緒使用。
@@ -516,6 +628,14 @@ impl WasmComponentHost {
     pub fn trust_artifact(&self, widget_id: &str, cwasm_sha256: &str, manifest_sha256: &str) {
         if let Ok(mut guard) = self.trusted.lock() {
             guard.insert(widget_id, cwasm_sha256, manifest_sha256);
+        }
+    }
+
+    /// 掛上宿主的通知處理：之後實例化（含陷阱後重建）的小工具，其 `notifications` 呼叫在權限與內容
+    /// 檢查後交給它。未掛上時（縮圖等離屏實例）通知在檢查後靜默丟棄。
+    pub fn set_notify_sink(&self, sink: Arc<dyn NotifySink>) {
+        if let Ok(mut guard) = self.notify_sink.lock() {
+            *guard = Some(sink);
         }
     }
 
@@ -660,6 +780,7 @@ impl WasmComponentHost {
             trusted: Mutex::new(TrustedArtifacts::new()),
             epoch_gate,
             epoch_thread,
+            notify_sink: Mutex::new(None),
         })
     }
 
@@ -714,7 +835,13 @@ impl WasmComponentHost {
             )?
         };
         let storage_key = manifest.widget.id.clone();
-        self.instantiate_loaded_component(manifest, &component, cwasm_sha256, &storage_key)
+        self.instantiate_loaded_component(
+            manifest,
+            &component,
+            cwasm_sha256,
+            &storage_key,
+            InstanceMode::Resident,
+        )
     }
 
     /// 以多執行緒平行驗證並反序列化多個 AOT `.cwasm` 元件放入快取（冷啟動加速）。
@@ -812,6 +939,55 @@ impl WasmComponentHost {
     where
         F: FnOnce() -> Result<Vec<u8>, RuntimeError>,
     {
+        self.instantiate_precompiled_with(
+            manifest,
+            manifest_sha256,
+            storage_key,
+            load_cwasm,
+            InstanceMode::Resident,
+        )
+    }
+
+    /// 暫時性的實例（小工具庫縮圖等用完即丟的預覽，`FP-15`）：與桌面實例共用同一個引擎、Linker
+    /// 與元件快取（快取命中時不再反序列化），但
+    /// - KV 與隔離檔案**一律只在記憶體**，不讀寫小工具在磁碟上的資料；
+    /// - 快取未命中時反序列化的元件**不放進共用快取**：實例釋放後程式碼頁隨之歸還，
+    ///   不會因為開過一次小工具庫就讓常駐記憶體多出沒在桌面上的小工具。
+    ///
+    /// 信任驗證與 [`Self::instantiate_precompiled_cached`] 完全相同（每次都比對 `.cwasm` 與 Manifest 雜湊）。
+    ///
+    /// # Errors
+    /// 與 [`Self::instantiate_precompiled_cached`] 相同。
+    pub fn instantiate_precompiled_ephemeral<F>(
+        &self,
+        manifest: WidgetManifest,
+        manifest_sha256: &str,
+        load_cwasm: F,
+    ) -> Result<SandboxedComponentWidget, RuntimeError>
+    where
+        F: FnOnce() -> Result<Vec<u8>, RuntimeError>,
+    {
+        let storage_key = manifest.widget.id.clone();
+        self.instantiate_precompiled_with(
+            manifest,
+            manifest_sha256,
+            &storage_key,
+            load_cwasm,
+            InstanceMode::Ephemeral,
+        )
+    }
+
+    fn instantiate_precompiled_with<F>(
+        &self,
+        manifest: WidgetManifest,
+        manifest_sha256: &str,
+        storage_key: &str,
+        load_cwasm: F,
+        mode: InstanceMode,
+    ) -> Result<SandboxedComponentWidget, RuntimeError>
+    where
+        F: FnOnce() -> Result<Vec<u8>, RuntimeError>,
+    {
         // 實例鍵必須屬於這個套件：不可借用其他套件的資料夾
         if deskkit_common::package_of(storage_key) != manifest.widget.id
             || deskkit_common::InstanceKey::parse(storage_key).is_none()
@@ -847,6 +1023,7 @@ impl WasmComponentHost {
                 &component,
                 cwasm_sha256,
                 storage_key,
+                mode,
             );
         }
 
@@ -865,10 +1042,17 @@ impl WasmComponentHost {
         };
         drop(bytes);
 
-        let widget =
-            self.instantiate_loaded_component(manifest, &component, cwasm_sha256, storage_key)?;
-        if let Ok(mut guard) = self.component_cache.lock() {
-            guard.insert(key, component);
+        let widget = self.instantiate_loaded_component(
+            manifest,
+            &component,
+            cwasm_sha256,
+            storage_key,
+            mode,
+        )?;
+        if mode == InstanceMode::Resident {
+            if let Ok(mut guard) = self.component_cache.lock() {
+                guard.insert(key, component);
+            }
         }
         Ok(widget)
     }
@@ -891,6 +1075,7 @@ impl WasmComponentHost {
             &component,
             sha256_hex(wasm_bytes),
             &storage_key,
+            InstanceMode::Resident,
         )
     }
 
@@ -900,6 +1085,7 @@ impl WasmComponentHost {
         component: &Component,
         code_sha256: String,
         storage_key: &str,
+        mode: InstanceMode,
     ) -> Result<SandboxedComponentWidget, RuntimeError> {
         let pre = self
             .linker
@@ -909,9 +1095,14 @@ impl WasmComponentHost {
         let factory = StoreFactory {
             engine: self.engine.clone(),
             limits: self.limits,
-            data_root: self.data_root.clone(),
+            // 暫時性實例的 KV 只在記憶體：不讀寫桌面實例的資料檔
+            data_root: match mode {
+                InstanceMode::Resident => self.data_root.clone(),
+                InstanceMode::Ephemeral => None,
+            },
             manifest: manifest.clone(),
             storage_key: storage_key.to_string(),
+            notify_sink: self.notify_sink.lock().ok().and_then(|guard| guard.clone()),
         };
         let mut store = factory.new_store()?;
         let bindings = {
@@ -935,6 +1126,7 @@ impl WasmComponentHost {
             epoch_gate: Arc::clone(&self.epoch_gate),
             poisoned: false,
             last_config: None,
+            config_generation: next_config_generation(),
             limits: self.limits,
             breaker,
             code_sha256,
@@ -945,6 +1137,15 @@ impl WasmComponentHost {
     }
 }
 
+/// 實例的生命週期：常駐（桌面小工具）或暫時（預覽，見 [`WasmComponentHost::instantiate_precompiled_ephemeral`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstanceMode {
+    /// 依宿主的資料根目錄存放 KV；反序列化的元件放進共用快取
+    Resident,
+    /// KV 只在記憶體；快取未命中時元件不放進共用快取
+    Ephemeral,
+}
+
 /// 建立單一小工具 `Store` 所需的一切（首次實例化與陷阱後重建共用）。
 struct StoreFactory {
     engine: Engine,
@@ -953,6 +1154,8 @@ struct StoreFactory {
     manifest: WidgetManifest,
     /// 隔離 KV／檔案資料的實例鍵（第一個實例即套件 ID）
     storage_key: String,
+    /// 宿主的通知處理
+    notify_sink: Option<Arc<dyn NotifySink>>,
 }
 
 impl StoreFactory {
@@ -995,6 +1198,8 @@ impl StoreFactory {
             gesture_links: 0,
             gesture_clipboard: 0,
             log_limiter: WidgetLogLimiter::default(),
+            instance_key: self.storage_key.clone(),
+            notify_sink: self.notify_sink.clone(),
         };
 
         let mut store = Store::new(&self.engine, state);
@@ -1035,6 +1240,9 @@ pub struct SandboxedComponentWidget {
     poisoned: bool,
     /// 最近一次 `on-init` / `on-config-changed` 的設定字串（重建時重跑 `on-init` 用）
     last_config: Option<String>,
+    /// 設定世代：建立與每次 `on-init` / `on-config-changed` 時取得行程內唯一的新值，宿主據此
+    /// 判斷設定是否改變，不必每一輪重新比對設定內容
+    config_generation: u64,
     limits: SandboxLimits,
     breaker: WidgetCircuitBreaker,
     /// 實際載入的程式碼（`.cwasm`；開發模式為 `.wasm`）之 SHA-256
@@ -1047,7 +1255,21 @@ pub struct SandboxedComponentWidget {
     clock_skew: Duration,
 }
 
+/// 行程內遞增的設定世代來源（不同實例的世代也不會重複）。
+static CONFIG_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_config_generation() -> u64 {
+    CONFIG_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
 impl SandboxedComponentWidget {
+    /// 設定世代：建立實例與每次送出設定（`on-init`、`on-config-changed`）時改變，且在整個行程內
+    /// 不重複。值相同代表小工具看到的設定沒有變。
+    #[must_use]
+    pub const fn config_generation(&self) -> u64 {
+        self.config_generation
+    }
+
     /// 此實例實際載入的程式碼之 SHA-256（AOT 模式即 `widget.cwasm` 內容雜湊）。
     /// 宿主用來判斷磁碟上的套件內容是否已變更、需要重建實例。
     #[must_use]
@@ -1132,6 +1354,16 @@ impl SandboxedComponentWidget {
     #[must_use]
     pub fn has_unsaved_storage(&self) -> bool {
         self.store.data().storage.is_dirty()
+    }
+
+    /// 尚未寫入的隔離 KV 下一次會寫入的時間（沒有未寫入的變更時 `None`）。
+    #[must_use]
+    pub fn storage_flush_due(&self) -> Option<Instant> {
+        self.store
+            .data()
+            .storage
+            .flush_due_at()
+            .map(|at| at.checked_sub(self.clock_skew).unwrap_or(at))
     }
 
     /// 立即把尚未寫入的隔離 KV 寫入磁碟（暫停、程式結束、移除前呼叫）。
@@ -1335,6 +1567,7 @@ impl SandboxedComponentWidget {
     /// 沙盒限額超限、熔斷或小工具初始化回傳錯誤時回傳 [`RuntimeError`]。
     pub fn on_init(&mut self, config_toml: &str) -> Result<ExecutionMetrics, RuntimeError> {
         self.last_config = Some(config_toml.to_string());
+        self.config_generation = next_config_generation();
         let epoch = self.prepare_call_with(false, CallKind::Occasional)?;
         let config_toml = self.with_host_context(config_toml);
         let started = Instant::now();
@@ -1354,6 +1587,7 @@ impl SandboxedComponentWidget {
         config_toml: &str,
     ) -> Result<ExecutionMetrics, RuntimeError> {
         self.last_config = Some(config_toml.to_string());
+        self.config_generation = next_config_generation();
         let epoch = self.prepare_call(CallKind::Occasional)?;
         let config_toml = self.with_host_context(config_toml);
         let started = Instant::now();
@@ -1915,6 +2149,8 @@ preferred_interval_ms = 1000
             gesture_links: 0,
             gesture_clipboard: 0,
             log_limiter: WidgetLogLimiter::default(),
+            instance_key: String::new(),
+            notify_sink: None,
         }
     }
 
@@ -2139,5 +2375,180 @@ preferred_interval_ms = 1000
                 .is_ok_and(|cache| cache.is_empty())
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 記錄收到的通知呼叫（同步回答：排程上限 2 個）。
+    #[derive(Default)]
+    struct RecordingSink {
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl NotifySink for RecordingSink {
+        fn notify(
+            &self,
+            origin: NotifyOrigin<'_>,
+            n: deskkit_common::notify_policy::Notification,
+        ) -> Result<(), deskkit_common::notify_policy::NotifyError> {
+            if let Ok(mut c) = self.calls.lock() {
+                c.push(format!(
+                    "notify {} {}|{}",
+                    origin.instance_key, n.title, n.body
+                ));
+            }
+            Ok(())
+        }
+
+        fn schedule(
+            &self,
+            origin: NotifyOrigin<'_>,
+            id: &str,
+            at_ms: u64,
+            _n: deskkit_common::notify_policy::Notification,
+        ) -> Result<(), deskkit_common::notify_policy::NotifyError> {
+            let mut c = self
+                .calls
+                .lock()
+                .map_err(|_| deskkit_common::notify_policy::NotifyError::Invalid)?;
+            if c.iter().filter(|x| x.starts_with("schedule")).count() >= 2 {
+                return Err(deskkit_common::notify_policy::NotifyError::QuotaExceeded);
+            }
+            c.push(format!("schedule {} {id} {at_ms}", origin.instance_key));
+            Ok(())
+        }
+
+        fn cancel(&self, _origin: NotifyOrigin<'_>, id: &str) -> bool {
+            id == "known"
+        }
+
+        fn cancel_all(&self, origin: NotifyOrigin<'_>) {
+            if let Ok(mut c) = self.calls.lock() {
+                c.push(format!("cancel-all {}", origin.instance_key));
+            }
+        }
+    }
+
+    fn wit_note(title: &str, body: &str) -> wit_notify::Notification {
+        wit_notify::Notification {
+            title: title.to_string(),
+            body: body.to_string(),
+            urgency: wit_notify::Urgency::TimeSensitive,
+            on_click: wit_notify::ClickAction::RevealWidget,
+            expires_after_secs: Some(600),
+        }
+    }
+
+    fn notifying_state(permissions: &str) -> (ComponentStoreState, Arc<RecordingSink>) {
+        let sink = Arc::new(RecordingSink::default());
+        let mut state = store_state(manifest(permissions));
+        state.instance_key = "com.example.untrusted#2".to_string();
+        state.notify_sink = Some(sink.clone());
+        (state, sink)
+    }
+
+    #[test]
+    fn notifications_require_the_permission() {
+        let (mut state, sink) = notifying_state("");
+        assert_eq!(
+            wit_notify::Host::notify(&mut state, wit_note("t", "b")),
+            Err(wit_notify::NotifyError::PermissionDenied)
+        );
+        assert_eq!(
+            wit_notify::Host::schedule_notification(&mut state, "x".into(), 1, wit_note("t", "b")),
+            Err(wit_notify::NotifyError::PermissionDenied)
+        );
+        assert!(!wit_notify::Host::cancel_notification(
+            &mut state,
+            "known".into()
+        ));
+        wit_notify::Host::cancel_all_notifications(&mut state);
+        assert!(sink.calls.lock().is_ok_and(|c| c.is_empty()));
+    }
+
+    #[test]
+    fn notification_text_is_sanitized_before_it_reaches_the_host() {
+        let (mut state, sink) = notifying_state("notifications = true");
+        let long_title = "標".repeat(100);
+        let long_body = "x".repeat(1000);
+        assert!(wit_notify::Host::notify(&mut state, wit_note(&long_title, &long_body)).is_ok());
+        assert!(
+            wit_notify::Host::notify(
+                &mut state,
+                wit_note("專注\u{7}結束\u{202E}", "做得好\r\n休息")
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            wit_notify::Host::notify(&mut state, wit_note("\u{1}\u{2}", "only controls")),
+            Err(wit_notify::NotifyError::Invalid)
+        );
+        let calls = sink.calls.lock().map(|c| c.clone()).unwrap_or_default();
+        assert_eq!(calls.len(), 2);
+        let (title, body) = calls[0]
+            .trim_start_matches("notify com.example.untrusted#2 ")
+            .split_once('|')
+            .unwrap_or_default();
+        assert_eq!(title.chars().count(), 64);
+        assert_eq!(body.chars().count(), 200);
+        assert_eq!(
+            calls[1],
+            "notify com.example.untrusted#2 專注結束|做得好 休息"
+        );
+    }
+
+    #[test]
+    fn schedules_check_ids_and_pass_host_answers_back_to_the_widget() {
+        let (mut state, sink) = notifying_state("notifications = true");
+        for bad in ["", "has space", &"a".repeat(65)] {
+            assert_eq!(
+                wit_notify::Host::schedule_notification(
+                    &mut state,
+                    bad.into(),
+                    1,
+                    wit_note("t", "")
+                ),
+                Err(wit_notify::NotifyError::Invalid),
+                "{bad:?}"
+            );
+        }
+        for id in ["a", "b"] {
+            assert!(
+                wit_notify::Host::schedule_notification(
+                    &mut state,
+                    id.into(),
+                    5,
+                    wit_note("t", "")
+                )
+                .is_ok()
+            );
+        }
+        assert_eq!(
+            wit_notify::Host::schedule_notification(&mut state, "c".into(), 5, wit_note("t", "")),
+            Err(wit_notify::NotifyError::QuotaExceeded)
+        );
+        assert!(wit_notify::Host::cancel_notification(
+            &mut state,
+            "known".into()
+        ));
+        assert!(!wit_notify::Host::cancel_notification(
+            &mut state,
+            "other".into()
+        ));
+        wit_notify::Host::cancel_all_notifications(&mut state);
+        let calls = sink.calls.lock().map(|c| c.clone()).unwrap_or_default();
+        assert_eq!(
+            calls,
+            vec![
+                "schedule com.example.untrusted#2 a 5",
+                "schedule com.example.untrusted#2 b 5",
+                "cancel-all com.example.untrusted#2",
+            ]
+        );
+        // 沒有宿主處理（縮圖等離屏實例）：檢查通過就回 ok，不送出
+        let mut offscreen = store_state(manifest("notifications = true"));
+        assert!(wit_notify::Host::notify(&mut offscreen, wit_note("t", "b")).is_ok());
+        assert!(!wit_notify::Host::cancel_notification(
+            &mut offscreen,
+            "known".into()
+        ));
     }
 }

@@ -644,6 +644,30 @@ impl ThumbCache {
         replaced
     }
 
+    /// 尚未上傳到 GPU 的像素（上傳成功後才以 [`Self::take_pixels`] 取出；上傳失敗時留著下次再試）。
+    #[must_use]
+    pub fn pixels(&self, key: &ThumbKey) -> Option<&[u8]> {
+        match self.entries.get(key) {
+            Some(ThumbState::Ready(img)) => img.pixels.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// GPU 裝置遺失：已上傳（CPU 端像素已釋放）的縮圖無法再畫，全部移除，讓排程器重新向宿主要
+    /// （宿主從磁碟快取讀回，不必重跑沙盒）。回傳被移除的鍵。
+    pub fn forget_uploaded(&mut self) -> Vec<ThumbKey> {
+        let gone: Vec<ThumbKey> = self
+            .entries
+            .iter()
+            .filter(|(_, s)| matches!(s, ThumbState::Ready(img) if img.pixels.is_none()))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &gone {
+            self.entries.remove(k);
+        }
+        gone
+    }
+
     /// 取出待上傳到 GPU 的像素（之後只保留尺寸資訊）。
     pub fn take_pixels(&mut self, key: &ThumbKey) -> Option<Vec<u8>> {
         match self.entries.get_mut(key) {
@@ -772,14 +796,52 @@ pub fn density_milli(dpi_scale: f32) -> u32 {
     value
 }
 
-/// 要求產生的縮圖排程：可見的先做，其次依清單順序。回傳下一個要產生的索引。
+/// 一張縮圖相對於捲動視窗的位置：決定要不要產生、先後順序（`FP-15`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ThumbPriority {
+    /// 看得見：先做
+    Visible,
+    /// 在看得見的範圍上下各半個視窗高以內（捲過去前先備好）
+    Prefetch,
+    /// 更遠：捲到附近才做（不佔記憶體、不跑沙盒）
+    Deferred,
+}
+
+/// 預先產生的範圍：看得見的範圍上下各延伸視窗高的這個比例。
+pub const THUMB_PREFETCH_VIEWPORTS: f32 = 0.5;
+
+/// 卡片 `[card_top, card_bottom]` 對於捲動視窗 `[view_top, view_bottom]`（同一座標系，DIP）的優先序。
 #[must_use]
-pub fn next_thumb_to_render(wants: &[(bool, bool)]) -> Option<usize> {
-    // (是否可見, 是否已有結果)
-    wants
+pub fn thumb_priority(
+    card_top: f32,
+    card_bottom: f32,
+    view_top: f32,
+    view_bottom: f32,
+) -> ThumbPriority {
+    if card_bottom >= view_top && card_top <= view_bottom {
+        return ThumbPriority::Visible;
+    }
+    let margin = (view_bottom - view_top).max(0.0) * THUMB_PREFETCH_VIEWPORTS;
+    if card_bottom >= view_top - margin && card_top <= view_bottom + margin {
+        ThumbPriority::Prefetch
+    } else {
+        ThumbPriority::Deferred
+    }
+}
+
+/// 這一輪要向宿主要的縮圖（`wants[i] = (優先序, 是否已有結果)`）：看得見的先、預先產生的其次，
+/// 同一優先序依清單順序；已有結果與較遠的不列入。回傳索引。
+#[must_use]
+pub fn thumb_schedule(wants: &[(ThumbPriority, bool)]) -> Vec<usize> {
+    let mut order: Vec<usize> = wants
         .iter()
-        .position(|&(visible, done)| visible && !done)
-        .or_else(|| wants.iter().position(|&(_, done)| !done))
+        .enumerate()
+        .filter(|(_, (priority, done))| !done && *priority != ThumbPriority::Deferred)
+        .map(|(i, _)| i)
+        .collect();
+    // 穩定排序：同一優先序保持清單順序
+    order.sort_by_key(|&i| wants.get(i).map(|w| w.0));
+    order
 }
 
 #[cfg(test)]
@@ -1097,6 +1159,23 @@ mod tests {
     }
 
     #[test]
+    fn device_loss_forgets_only_uploaded_thumbnails() {
+        let mut cache = ThumbCache::default();
+        let uploaded = key("a", WidgetSize::Small2x2, 1);
+        let waiting = key("b", WidgetSize::Small2x2, 1);
+        let failed = key("c", WidgetSize::Small2x2, 1);
+        cache.insert(uploaded.clone(), ready());
+        cache.insert(waiting.clone(), ready());
+        cache.insert(failed.clone(), ThumbState::Failed("x".into()));
+        assert_eq!(cache.pixels(&uploaded).map(<[u8]>::len), Some(400));
+        assert!(cache.take_pixels(&uploaded).is_some());
+        assert!(cache.pixels(&uploaded).is_none());
+        assert_eq!(cache.forget_uploaded(), vec![uploaded.clone()]);
+        assert!(!cache.contains(&uploaded));
+        assert!(cache.contains(&waiting) && cache.contains(&failed));
+    }
+
+    #[test]
     fn signatures_change_with_any_input_and_are_stable() {
         let mut a = BTreeMap::new();
         a.insert("style".to_string(), "ring".to_string());
@@ -1129,17 +1208,37 @@ mod tests {
     }
 
     #[test]
-    fn visible_thumbnails_are_rendered_first() {
+    fn visible_range_and_prefetch_margin() {
+        use ThumbPriority::{Deferred, Prefetch, Visible};
+        // 視窗 100..500（高 400）：上下各 200 DIP 為預先產生範圍
+        assert_eq!(thumb_priority(90.0, 120.0, 100.0, 500.0), Visible);
+        assert_eq!(thumb_priority(480.0, 600.0, 100.0, 500.0), Visible);
+        assert_eq!(thumb_priority(520.0, 600.0, 100.0, 500.0), Prefetch);
+        assert_eq!(thumb_priority(690.0, 800.0, 100.0, 500.0), Prefetch);
+        assert_eq!(thumb_priority(710.0, 800.0, 100.0, 500.0), Deferred);
+        assert_eq!(thumb_priority(-60.0, -40.0, 100.0, 500.0), Prefetch);
+        assert_eq!(thumb_priority(-200.0, -110.0, 100.0, 500.0), Deferred);
+        // 邊界相接也算看得見
+        assert_eq!(thumb_priority(500.0, 560.0, 100.0, 500.0), Visible);
+    }
+
+    #[test]
+    fn schedule_puts_visible_first_then_prefetch_and_skips_done_and_far() {
+        use ThumbPriority::{Deferred, Prefetch, Visible};
+        let wants = [
+            (Prefetch, false),
+            (Visible, true),
+            (Visible, false),
+            (Deferred, false),
+            (Prefetch, false),
+            (Visible, false),
+        ];
+        assert_eq!(thumb_schedule(&wants), vec![2, 5, 0, 4]);
         assert_eq!(
-            next_thumb_to_render(&[(false, false), (true, false)]),
-            Some(1)
+            thumb_schedule(&[(Deferred, false), (Visible, true)]),
+            Vec::<usize>::new()
         );
-        assert_eq!(
-            next_thumb_to_render(&[(false, false), (true, true)]),
-            Some(0)
-        );
-        assert_eq!(next_thumb_to_render(&[(true, true)]), None);
-        assert_eq!(next_thumb_to_render(&[]), None);
+        assert_eq!(thumb_schedule(&[]), Vec::<usize>::new());
     }
 
     #[test]

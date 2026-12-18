@@ -21,11 +21,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use deskkit_common::{FlatNodeKind, FlatUiNode};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Accessibility::{
-    IRawElementProviderSimple, StructureChangeType_ChildrenInvalidated, UiaClientsAreListening,
-    UiaDisconnectProvider, UiaRaiseStructureChangedEvent, UiaReturnRawElementProvider,
-    UiaRootObjectId,
+    IRawElementProviderSimple, NotificationKind_ActionCompleted,
+    NotificationProcessing_ImportantMostRecent, StructureChangeType_ChildrenInvalidated,
+    UiaClientsAreListening, UiaDisconnectProvider, UiaRaiseNotificationEvent,
+    UiaRaiseStructureChangedEvent, UiaReturnRawElementProvider, UiaRootObjectId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, WM_APP};
+use windows::core::BSTR;
 
 /// UI Automation `Invoke()` 通知 UI 執行緒的訊息（`wParam` = 按鈕索引，`lParam` = 按鈕清單世代）。
 pub const WM_APP_WIDGET_INVOKE: u32 = WM_APP + 0x0152;
@@ -112,6 +114,8 @@ pub struct WidgetA11y {
     alive: bool,
     scale: f32,
     outset_px: i32,
+    /// 即時區域（桌面輕量提示）：根節點回報 `LiveSetting = Polite`，內容改變時由 [`announce`] 朗讀
+    live: bool,
 }
 
 /// 共用狀態的參考。
@@ -133,6 +137,7 @@ pub fn new_shared(hwnd: HWND) -> WidgetA11yRef {
         alive: true,
         scale: 1.0,
         outset_px: 0,
+        live: false,
     }))
 }
 
@@ -145,6 +150,11 @@ pub fn set_info(shared: &WidgetA11yRef, widget_id: &str, name: &str) {
     if s.name != name {
         name.clone_into(&mut s.name);
     }
+}
+
+/// 標記為即時區域（桌面輕量提示，`FP-91`）：根節點回報 `LiveSetting = Polite`。
+pub fn set_live(shared: &WidgetA11yRef, live: bool) {
+    lock(shared).live = live;
 }
 
 /// 更新 DPI 縮放與投影外擴邊（DIP → 螢幕座標換算用）。
@@ -170,6 +180,17 @@ pub fn set_buttons(shared: &WidgetA11yRef, buttons: Vec<AccessibleButton>) -> bo
     }
     s.buttons = buttons;
     structural
+}
+
+/// 清空名稱與按鈕並讓世代前進（桌面輕量提示收起或換成下一則時）：之前的提供者與尚未處理的
+/// `Invoke()` 一律失效，不會按到下一則提示的「復原」。回傳是否原本有按鈕（需要通知結構變更）。
+pub fn reset(shared: &WidgetA11yRef) -> bool {
+    let mut s = lock(shared);
+    s.name.clear();
+    s.generation = s.generation.wrapping_add(1);
+    let had = !s.buttons.is_empty();
+    s.buttons.clear();
+    had
 }
 
 /// `Invoke()` 訊息 → 要模擬點擊的位置（DIP）；按鈕清單已改變（世代不符）時不做任何事。
@@ -226,12 +247,13 @@ mod provider_impl {
         IRawElementProviderFragmentRoot_Impl, IRawElementProviderSimple,
         IRawElementProviderSimple_Impl, NavigateDirection, NavigateDirection_FirstChild,
         NavigateDirection_LastChild, NavigateDirection_NextSibling, NavigateDirection_Parent,
-        NavigateDirection_PreviousSibling, ProviderOptions, ProviderOptions_ServerSideProvider,
-        UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
-        UIA_E_ELEMENTNOTAVAILABLE, UIA_FrameworkIdPropertyId, UIA_InvokePatternId,
-        UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId,
-        UIA_IsKeyboardFocusablePropertyId, UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID,
-        UIA_PaneControlTypeId, UiaAppendRuntimeId, UiaHostProviderFromHwnd, UiaRect,
+        NavigateDirection_PreviousSibling, Polite, ProviderOptions,
+        ProviderOptions_ServerSideProvider, UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId,
+        UIA_ControlTypePropertyId, UIA_E_ELEMENTNOTAVAILABLE, UIA_FrameworkIdPropertyId,
+        UIA_InvokePatternId, UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId,
+        UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_LiveSettingPropertyId,
+        UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID, UIA_PaneControlTypeId,
+        UiaAppendRuntimeId, UiaHostProviderFromHwnd, UiaRect,
     };
     use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
     use windows::core::{BSTR, Error, HRESULT, IUnknown, IUnknownImpl, Result, implement};
@@ -450,6 +472,7 @@ mod provider_impl {
                     VARIANT::from(true)
                 }
                 UIA_IsKeyboardFocusablePropertyId => VARIANT::from(false),
+                UIA_LiveSettingPropertyId if s.live => VARIANT::from(Polite.0),
                 _ => VARIANT::default(),
             })
         }
@@ -575,6 +598,32 @@ pub fn notify_buttons_changed(root: Option<&IRawElementProviderSimple>) {
                 0,
             );
         }
+    }
+}
+
+/// 朗讀即時區域的新內容（桌面輕量提示顯示時，`FP-91`）：以 `UiaRaiseNotificationEvent` 讓朗讀程式
+/// 立即唸出 `text`（取代尚未唸完的上一則）。只送這一個事件：再送 `LiveRegionChanged` 會讓朗讀程式
+/// 唸兩次。沒有輔助技術在聽時不做事；根提供者還沒建立時在這裡建立（與 [`handle_wm_getobject`] 共用）。
+pub fn announce(shared: &WidgetA11yRef, root: &mut Option<IRawElementProviderSimple>, text: &str) {
+    // SAFETY: 純查詢。
+    if !unsafe { UiaClientsAreListening() }.as_bool() {
+        return;
+    }
+    let provider = root.get_or_insert_with(|| {
+        WidgetUiaProvider {
+            shared: shared.clone(),
+        }
+        .into()
+    });
+    // SAFETY: 提供者有效；BSTR 在呼叫期間存活；呼叫時未持有共用狀態的鎖。
+    unsafe {
+        let _ = UiaRaiseNotificationEvent(
+            &*provider,
+            NotificationKind_ActionCompleted,
+            NotificationProcessing_ImportantMostRecent,
+            &BSTR::from(text),
+            &BSTR::from("DeskKit.Toast"),
+        );
     }
 }
 
@@ -799,6 +848,27 @@ mod tests {
         lock(&shared).alive = false;
         let current = LPARAM(isize::try_from(lock(&shared).generation).unwrap_or(0));
         assert_eq!(invoke_target(&shared, WPARAM(0), current), None);
+    }
+
+    #[test]
+    fn a_reset_invalidates_invokes_meant_for_the_previous_toast() {
+        let shared = new_shared(HWND(std::ptr::null_mut()));
+        set_info(&shared, "deskkit.toast", "已疊成堆疊");
+        assert!(set_buttons(&shared, vec![b("undo", "復原", 0.0)]));
+        let old = LPARAM(isize::try_from(lock(&shared).generation).unwrap_or(0));
+        assert!(invoke_target(&shared, WPARAM(0), old).is_some());
+        // 提示收起：名稱與按鈕清空，舊的 Invoke 失效
+        assert!(reset(&shared));
+        assert_eq!(lock(&shared).name, "");
+        assert_eq!(invoke_target(&shared, WPARAM(0), old), None);
+        // 下一則提示有同樣的「復原」：舊世代的 Invoke 仍然無效
+        set_buttons(&shared, vec![b("undo", "復原", 0.0)]);
+        assert_eq!(invoke_target(&shared, WPARAM(0), old), None);
+        let now = LPARAM(isize::try_from(lock(&shared).generation).unwrap_or(0));
+        assert!(invoke_target(&shared, WPARAM(0), now).is_some());
+        // 沒有按鈕時重設：不需要通知
+        assert!(reset(&shared));
+        assert!(!reset(&shared));
     }
 
     #[test]

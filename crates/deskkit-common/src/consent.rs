@@ -37,6 +37,8 @@ pub enum PermissionCategory {
     ExternalLink,
     /// 請 DeskKit 代為執行的系統動作
     HostAction,
+    /// 傳送通知（`FP-34`）
+    Notification,
 }
 
 /// 一項權限的白話說明。
@@ -222,6 +224,15 @@ pub fn permission_items(manifest: &WidgetManifest) -> Vec<PermissionItem> {
             name,
         );
     }
+    if perms.notifications {
+        push(
+            "notifications".to_string(),
+            PermissionCategory::Notification,
+            crate::ui_copy::PERM_NOTIFICATIONS_TITLE.to_string(),
+            crate::ui_copy::PERM_NOTIFICATIONS_DETAIL,
+            "notifications",
+        );
+    }
     if open_any_site {
         for item in items.iter_mut().filter(|i| i.key == "open_uri:any") {
             item.high_risk = true;
@@ -364,6 +375,24 @@ preferred_interval_ms = 60000
             assert!(!perm.description_zh.is_empty(), "{}", perm.name);
         }
         assert!(telemetry_channel_description_zh("made.up").is_none());
+    }
+
+    #[test]
+    fn notifications_permission_is_listed_and_flagged_when_an_update_adds_it() {
+        let old = parse("", "com.example.timer");
+        let new = parse_with_version("notifications = true", "com.example.timer", "1.1.0");
+        let summary = build_consent_summary(&new, Some(&old));
+        assert_eq!(summary.items.len(), 1);
+        let item = &summary.items[0];
+        assert_eq!(item.category, PermissionCategory::Notification);
+        assert_eq!(item.title, crate::ui_copy::PERM_NOTIFICATIONS_TITLE);
+        assert!(item.newly_added);
+        assert!(!item.high_risk);
+        assert!(
+            format_consent_summary_text(&summary)
+                .contains("傳送通知：在計時結束或日期到來時提醒你")
+        );
+        assert_eq!(permission_items(&old).len(), 0);
     }
 
     #[test]

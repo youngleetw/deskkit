@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use deskkit_common::tile_icon::TileIcon;
 use deskkit_common::{AlignMode, FlatNodeKind, FlatUiNode, JustifyMode, SemanticColor, UiNode};
 use taffy::prelude::*;
 
@@ -831,33 +832,38 @@ impl LayoutEngine {
                     label.is_empty() && crate::icons::button_style(icon.as_deref()).0.is_some();
                 // 勾選圈（待辦清單）：不畫膠囊，寬度僅容納 22 DIP 圓圈
                 let checkbox = icon_only && matches!(icon.as_deref(), Some("check" | "circle"));
-                let style = Style {
-                    size: if checkbox {
-                        Size {
-                            width: length(24.0_f32),
-                            height: auto(),
-                        }
-                    } else {
-                        Size::auto()
-                    },
-                    // 純圖示鈕於窄卡片可等比收窄（最小 30 DIP），文字鈕維持內容寬度
-                    flex_shrink: if icon_only && in_row { 1.0 } else { 0.0 },
-                    min_size: Size {
-                        width: length(if checkbox {
-                            24.0_f32
-                        } else if icon_only {
-                            30.0_f32
+                let tile = icon.as_deref().and_then(TileIcon::parse);
+                let style = if let Some(tile) = &tile {
+                    tile_button_style(tile, in_row)
+                } else {
+                    Style {
+                        size: if checkbox {
+                            Size {
+                                width: length(24.0_f32),
+                                height: auto(),
+                            }
                         } else {
-                            36.0_f32
-                        }),
-                        height: length(28.0_f32),
-                    },
-                    // Apple 小工具控制項高度上限（28–36pt），任何容器伸展都不得超過
-                    max_size: Size {
-                        width: auto(),
-                        height: length(if icon_only { 36.0_f32 } else { 32.0_f32 }),
-                    },
-                    ..Style::DEFAULT
+                            Size::auto()
+                        },
+                        // 純圖示鈕於窄卡片可等比收窄（最小 30 DIP），文字鈕維持內容寬度
+                        flex_shrink: if icon_only && in_row { 1.0 } else { 0.0 },
+                        min_size: Size {
+                            width: length(if checkbox {
+                                24.0_f32
+                            } else if icon_only {
+                                30.0_f32
+                            } else {
+                                36.0_f32
+                            }),
+                            height: length(28.0_f32),
+                        },
+                        // Apple 小工具控制項高度上限（28–36pt），任何容器伸展都不得超過
+                        max_size: Size {
+                            width: auto(),
+                            height: length(if icon_only { 36.0_f32 } else { 32.0_f32 }),
+                        },
+                        ..Style::DEFAULT
+                    }
                 };
                 self.tree
                     .new_leaf_with_context(
@@ -946,6 +952,13 @@ fn measure_leaf_context(
                 };
             }
             PrimitiveKind::Button { label, icon, .. } => {
+                if let Some(tile) = icon.as_deref().and_then(TileIcon::parse) {
+                    // 內容寬度只算圖示本身：格線欄位不會因文字空間被撐寬（橫列中另有固定寬度）
+                    return Size {
+                        width: known_dimensions.width.unwrap_or(f32::from(tile.side_dip)),
+                        height: known_dimensions.height.unwrap_or(tile.height_dip()),
+                    };
+                }
                 // 樣式後綴（`:primary`／`:plain`）不算圖示：純文字主要按鈕不預留圖示寬度
                 let icon = crate::icons::button_style(icon.as_deref()).0;
                 if label.is_empty() && icon.is_some() {
@@ -970,6 +983,36 @@ fn measure_leaf_context(
     Size {
         width: known_dimensions.width.unwrap_or(0.0),
         height: known_dimensions.height.unwrap_or(0.0),
+    }
+}
+
+/// 橫列中的圖示磚寬度：圖示邊長加上兩側各留給文字的空間 (DIP)。
+const TILE_ROW_SIDE_ROOM_DIP: f32 = 24.0;
+
+/// 圖示磚按鈕（`icon` 為 `tile:` 編碼）的版面：高度固定為圖示 + 一行文字；
+/// 在格線或直欄中伸展填滿格子寬度（同一網格每格位置一致），在橫列中為圖示加兩側文字空間的固定寬度。
+fn tile_button_style(tile: &TileIcon, in_row: bool) -> Style {
+    let height = length(tile.height_dip());
+    // 格線與直欄：寬度自動並伸展填滿所在的格子或欄（百分比會以整個容器計算，不能用）
+    let width = if in_row {
+        length(f32::from(tile.side_dip) + TILE_ROW_SIDE_ROOM_DIP)
+    } else {
+        auto()
+    };
+    Style {
+        size: Size { width, height },
+        justify_self: (!in_row).then_some(AlignItems::Stretch),
+        align_self: (!in_row).then_some(AlignItems::Stretch),
+        min_size: Size {
+            width: length(f32::from(tile.side_dip)),
+            height,
+        },
+        max_size: Size {
+            width: auto(),
+            height,
+        },
+        flex_shrink: 0.0,
+        ..Style::DEFAULT
     }
 }
 

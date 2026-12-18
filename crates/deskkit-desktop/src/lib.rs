@@ -6,32 +6,41 @@
 pub mod actions;
 pub mod app_icon;
 pub mod autostart;
+pub mod desktop_icon_events;
 pub mod desktop_icons;
 pub mod dpapi;
 pub mod drop_preview;
 pub mod grid;
 pub mod health_monitor;
 pub mod host;
+pub mod launcher_shell;
+pub mod layout_bundle;
 pub mod layout_store;
 pub mod manager_dialog;
 pub mod monitors;
 pub mod occlusion;
 pub mod runtime_loop;
+pub mod scene_store;
 pub mod single_instance;
+pub mod system_toast;
 pub mod toast_window;
 pub mod tray;
 pub mod uia;
+pub mod undo_key;
+pub mod virtual_desktop;
 pub mod widget_menu;
 pub mod window;
 
 use thiserror::Error;
 
 pub use actions::{
-    format_permission_consent_text, free_disk_bytes, lock_workstation, open_folder_in_explorer,
-    open_safe_external_uri, open_task_manager, open_windows_startup_settings, pick_folder_dialog,
+    LaunchValidator, format_permission_consent_text, free_disk_bytes, lock_workstation,
+    open_folder_in_explorer, open_safe_external_uri, open_task_manager,
+    open_windows_notification_settings, open_windows_startup_settings, pick_folder_dialog,
     pick_folder_dialog_owned, pick_font_file_dialog, pick_package_file_dialog,
     pick_package_folder_dialog, pick_package_folder_dialog_owned, show_error_dialog,
-    show_note_input_dialog, show_text_input_dialog, write_clipboard_text,
+    show_launch_target_dialog, show_note_input_dialog, show_text_input_dialog,
+    write_clipboard_text,
 };
 pub use autostart::{
     AutostartState, RegistryValueLocation, StartupApproval, is_system_light_theme, query_autostart,
@@ -39,13 +48,14 @@ pub use autostart::{
 };
 pub use desktop_icons::{
     DesktopIconLayout, DesktopIconWatcher, WM_APP_DESKTOP_ICONS, desktop_icon_fingerprint,
-    enumerate_desktop_icon_rects, icon_cell_rect, inflate_icon_rect, next_icon_poll_interval,
-    query_desktop_icon_layout,
+    enumerate_desktop_icon_rects, icon_cell_rect, icon_query_stats, inflate_icon_rect,
+    next_icon_poll_interval, query_desktop_icon_layout,
 };
 pub use dpapi::WindowsDpapiCipher;
-pub use drop_preview::DropPreviewWindow;
+pub use drop_preview::{DropPreviewWindow, stack_drop_preview_bgra};
 pub use grid::{
-    GridConfig, RectI32, effective_scale_for_monitor, quantize_scale, resolve_drag_position,
+    GridConfig, RectI32, effective_scale_for_monitor, grid_extent, quantize_scale,
+    resolve_drag_position,
 };
 pub use health_monitor::{
     HealthStatus, ProcessHealthLimits, ProcessHealthSnapshot, evaluate_process_health,
@@ -56,12 +66,18 @@ pub use health_monitor::{
 pub use host::{
     DesktopShellHandles, attach_parent_console, client_area_animations_enabled,
     enable_per_monitor_dpi_v2, is_standalone_console, is_system_high_contrast,
-    locate_desktop_shell, primary_monitor_work_area, query_windows_build_number,
+    locate_desktop_shell, primary_monitor_work_area, query_windows_build_number, read_system_prefs,
+    refresh_system_prefs,
+};
+pub use launcher_shell::{
+    DesktopLaunchEnv, IconPixels, IconSource, LaunchPolicy, VettedLaunch, WM_APP_LAUNCHER,
+    current_thread_id, icon_pixels, launch_vetted, resolve_and_vet, wake_thread,
 };
 pub use layout_store::{
     LAYOUT_SCHEMA_VERSION, PersistedLayout, SmartStackGroup, WidgetPlacement, WidgetPreferences,
     build_monitor_fingerprint, default_layout_path, load_layout, load_layout_checked,
-    parse_and_migrate_layout, resolve_effective_theme, save_layout_atomic,
+    parse_and_migrate_layout, resolve_effective_theme, save_layout_atomic, serialize_layout,
+    write_layout_bytes,
 };
 pub use manager_dialog::{
     MANAGER_WIDGET_ITEMS, ManagerDialogInput, ManagerDialogResult, show_manager_dialog,
@@ -76,21 +92,33 @@ pub use occlusion::{
     query_fullscreen_pause_state,
 };
 pub use runtime_loop::{
-    ProcessMetricsSnapshot, pump_pending_messages, wait_for_dwm_vsync, wait_for_ui_event,
+    ForegroundWakeHook, PerfProcessSample, ProcessMetricsSnapshot, WM_APP_WAKE,
+    foreground_event_count, pump_pending_messages, register_ui_thread, spawn_waking_relay,
+    ui_vsync_count, ui_wait_counts, wait_for_dwm_vsync, wait_for_ui_event, wake_ui_thread,
 };
 pub use single_instance::{
     InstanceClaim, QUIT_MESSAGE_NAME, SINGLE_INSTANCE_MUTEX_NAME, SingleInstanceGuard,
     claim_single_instance, instance_exists, notify_running_instance,
     notify_running_instance_install, request_running_instance_quit, wait_for_instance_exit,
 };
+pub use system_toast::{
+    DESKKIT_AUMID, SystemToast, ToastAvailability, ToastRequest, ToastSetting,
+    WM_APP_TOAST_ACTIVATED,
+};
 pub use toast_window::{
-    ToastShape, ToastWindow, ToastZ, toast_body_contains, toast_rejects_z_change, toast_z_policy,
+    ToastPointerRelease, ToastShape, ToastWindow, ToastZ, toast_body_contains,
+    toast_rejects_z_change, toast_z_policy,
 };
 pub use tray::{
     ExitSignal, MANAGER_WINDOW_CLASS_NAME, SystemTrayHost, TrayCommand, classify_exit_message,
     exit_signal_response,
 };
 pub use uia::{AccessibleButton, accessible_button_name, build_accessible_summary};
+pub use virtual_desktop::{
+    ForegroundWatch, GateDecision, GuardAction, LocateBackoff, PAUSE_REQUERY_MS,
+    SWITCH_DEBOUNCE_MS, gate, log_due, owner_is_live, pause_query_due, plan_guard_action,
+    window_is_view_candidate,
+};
 pub use widget_menu::{
     WidgetMenuCommand, WidgetMenuEntry, WidgetMenuSpec, build_widget_menu_entries,
     show_widget_context_menu,

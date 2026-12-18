@@ -40,6 +40,8 @@ pub const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const AUTO_CHECK_STARTUP_DELAY: Duration = Duration::from_secs(90);
 /// 下載進度最多每隔這麼久讓畫面更新一次（約每秒 4 次）。
 const PROGRESS_REFRESH: Duration = Duration::from_millis(250);
+/// 無法建立自動檢查的背景執行緒（資源不足）後多久再試：不讓主迴圈每次喚醒都重試而空轉。
+const AUTO_CHECK_SPAWN_BACKOFF: Duration = Duration::from_secs(5 * 60);
 /// 下載前要求的剩餘空間：安裝包本身、解開後的內容與換版時的複製各一份。
 const DISK_SPACE_FACTOR: u64 = 3;
 /// 偏好設定檔名（`%LOCALAPPDATA%\DeskKit`）。
@@ -225,6 +227,8 @@ pub struct UpdateService {
     /// 上次更新沒有完成（啟動時在系統匣通知一次）
     last_update_failed: bool,
     exit_requested: bool,
+    /// 自動檢查的背景執行緒建立失敗後，到這個時間之前不再自動檢查
+    auto_retry_at: Option<Instant>,
 }
 
 impl UpdateService {
@@ -288,6 +292,7 @@ impl UpdateService {
             auto_allowed,
             started: Instant::now(),
             exit_requested: false,
+            auto_retry_at: None,
         }
     }
 
@@ -469,6 +474,8 @@ impl UpdateService {
             .spawn(move || {
                 let outcome = check_for_update(source.as_ref(), &current);
                 let _ = tx.send(JobResult::Check { outcome, auto });
+                // 主迴圈沒有輪詢（`FP-11`）：完成時叫醒 UI 執行緒收結果
+                deskkit_desktop::wake_ui_thread();
             });
         match spawned {
             Ok(_) => {
@@ -481,7 +488,9 @@ impl UpdateService {
             }
             Err(err) => {
                 tracing::warn!(error = %err, "無法建立檢查更新的背景工作");
-                if !auto {
+                if auto {
+                    self.auto_retry_at = Some(Instant::now() + AUTO_CHECK_SPAWN_BACKOFF);
+                } else {
                     self.set_state(UpdateState::Failed(
                         ui_copy::UPDATE_ERROR_NO_RESOURCES.to_string(),
                     ));
@@ -516,6 +525,7 @@ impl UpdateService {
                     info: job.info,
                     outcome,
                 });
+                deskkit_desktop::wake_ui_thread();
             });
         match spawned {
             Ok(_) => {
@@ -532,6 +542,32 @@ impl UpdateService {
                 ));
             }
         }
+    }
+
+    /// 下一次需要 [`Self::tick`] 的時間（主迴圈與管理中心的喚醒計畫，`FP-11`）。背景的檢查、下載與
+    /// 啟動工作完成時自行叫醒 UI 執行緒，這裡只在管理中心開著且下載中時以 [`PROGRESS_REFRESH`] 更新
+    /// 進度；其餘為自動檢查的到期時間，與管理中心開著時「N 分鐘前」的下一個整分。
+    #[must_use]
+    pub fn next_due(&self, now: Instant, manager_open: bool) -> Option<Instant> {
+        if self.job.is_some() || self.startup.is_some() {
+            return (manager_open && self.progress.is_some()).then(|| now + PROGRESS_REFRESH);
+        }
+        let idle = matches!(self.state, UpdateState::Idle | UpdateState::UpToDate { .. });
+        let now_unix = now_unix();
+        let auto = (self.auto_allowed && self.prefs.auto_check && idle).then(|| {
+            let left = if now_unix < self.prefs.last_check_unix {
+                0
+            } else {
+                (self.prefs.last_check_unix + AUTO_CHECK_INTERVAL.as_secs())
+                    .saturating_sub(now_unix)
+            };
+            let due =
+                (now + Duration::from_secs(left)).max(self.started + AUTO_CHECK_STARTUP_DELAY);
+            self.auto_retry_at.map_or(due, |retry| due.max(retry))
+        });
+        let minute = (manager_open && matches!(self.state, UpdateState::UpToDate { .. }))
+            .then(|| now + Duration::from_secs(60 - now_unix % 60));
+        auto.into_iter().chain(minute).min()
     }
 
     /// 每輪主迴圈（與管理中心開啟期間）呼叫：收背景結果、更新進度與相對時間、到期時自動檢查。
@@ -570,6 +606,9 @@ impl UpdateService {
             && self.prefs.auto_check
             && matches!(self.state, UpdateState::Idle | UpdateState::UpToDate { .. })
             && self.started.elapsed() >= AUTO_CHECK_STARTUP_DELAY
+            && self
+                .auto_retry_at
+                .is_none_or(|retry| Instant::now() >= retry)
             && auto_check_due(self.prefs.last_check_unix, now_unix())
         {
             self.start_check(true);
@@ -781,6 +820,7 @@ fn spawn_startup(input: StartupInput) -> Option<Receiver<StartupResult>> {
         .name("deskkit-update-startup".into())
         .spawn(move || {
             let _ = tx.send(startup::run_startup(&input));
+            deskkit_desktop::wake_ui_thread();
         });
     match spawned {
         Ok(_) => Some(rx),

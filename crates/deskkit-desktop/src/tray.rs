@@ -7,6 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -32,10 +33,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, EndMenu, FindWindowW, GWLP_USERDATA, GetCursorPos,
     GetWindowLongPtrW, GetWindowThreadProcessId, HICON, ICONINFO, IDI_APPLICATION, IsIconic,
-    LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PBT_APMPOWERSTATUSCHANGE,
-    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, RegisterClassExW,
-    RegisterWindowMessageW, SPI_SETCLIENTAREAANIMATION, SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST,
-    SW_RESTORE, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    LoadIconW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
+    PostMessageW, RegisterClassExW, RegisterWindowMessageW, SPI_SETCLIENTAREAANIMATION,
+    SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST, SW_RESTORE, SetForegroundWindow, SetWindowLongPtrW,
+    ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_DEVICECHANGE, WM_DISPLAYCHANGE,
     WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
@@ -51,6 +53,20 @@ pub const TRAY_WINDOW_CLASS_NAME: &str = "DeskKitTrayControlWindowClass";
 /// 管理中心視窗的類別名稱（定義於 `deskkit-render` 的 `manager_center.rs`；兩者由 `deskkit-app` 的測試確認一致）。
 pub const MANAGER_WINDOW_CLASS_NAME: &str = "DeskKitMacOSManagerWindowClass";
 const WM_TRAY_ICON: u32 = WM_APP + 0x201;
+/// `UISettings` 的 `TextScaleFactorChanged`／`ColorValuesChanged`（執行緒集區回呼）轉投到
+/// 系統匣視窗的私有訊息（`FP-23`）。
+const WM_UISETTINGS_CHANGED: u32 = WM_APP + 0x202;
+use deskkit_common::system_prefs::{
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_SYSTEM_PREFS_CHANGED, setting_change_affects_appearance,
+};
+
+/// 把「系統設定改變」排進佇列；佇列裡已經有一個時不重複排入（連續廣播合併成一次重讀）。
+fn queue_settings_changed(queue: &RefCell<VecDeque<TrayCommand>>) {
+    let mut queue = queue.borrow_mut();
+    if !queue.contains(&TrayCommand::SystemSettingsChanged) {
+        queue.push_back(TrayCommand::SystemSettingsChanged);
+    }
+}
 const TRAY_UID: u32 = 1;
 const HOTKEY_TOGGLE_HIDE_ID: i32 = 0x444B; // "DK"
 const HOTKEY_TOGGLE_PEEK_ID: i32 = 0x4450; // "DP"
@@ -71,7 +87,13 @@ const CMD_THEME_LIGHT: usize = 1011;
 const CMD_THEME_TINTED: usize = 1012;
 const CMD_THEME_HIGH_CONTRAST: usize = 1013;
 const CMD_RESET_LAYOUT: usize = 1020;
+const CMD_UNDO_STACK: usize = 1030;
 const CMD_QUIT: usize = 1099;
+/// 情境（`R-27`）：子選單中的第 n 個情境為 `CMD_SCENE_FIRST + n`（最多 12 個）。
+const CMD_SCENE_FIRST: usize = 1200;
+const CMD_SCENE_LAST: usize = 1211;
+const CMD_SCENE_SAVE_DESKTOP: usize = 1214;
+const CMD_SCENE_MANAGE: usize = 1215;
 
 /// 系統匣選單、全域快捷鍵、`WM_DISPLAYCHANGE` 或 `TaskbarCreated` 產生的控制事件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +112,9 @@ pub enum TrayCommand {
     SetThemeAuto,
     /// 重設所有小工具至預設網格位置
     ResetLayout,
+    /// 復原上一個堆疊操作（`FP-95`；不需要卡片取得焦點）：選單開啟時的操作識別（之後已失效時由宿主
+    /// 說明「無法復原」，不會默默不做事）
+    UndoStackOp(u64),
     /// 偵測到顯示器解析度、縮放比或多螢幕拓撲變更（`WM_DISPLAYCHANGE`）
     DisplayTopologyChanged,
     /// 偵測到 `explorer.exe` 重啟（系統匣已自動重新掛載，通知宿主重建小工具桌面 Owner）
@@ -118,11 +143,19 @@ pub enum TrayCommand {
     InstallRequest,
     /// 開啟管理中心的「軟體更新」（系統匣「檢查更新…」或點擊更新通知，`FP-24`）
     OpenUpdates,
+    /// 使用者點了以 [`SystemTrayHost::show_notification_for`] 送出、帶有點擊目標的通知（小工具通知的備援，`FP-34`）
+    NotificationClicked(u64),
     /// 使用者從系統匣選單按「結束」：唯一會在結束時安裝已下載更新（`FP-24`）的結束方式
     Quit,
     /// 不是使用者主動要求的結束（`deskkit-app --quit`——安裝與移除腳本用——或 `WM_ENDSESSION` 確定
     /// 登出／關機）：寫入資料後結束，**絕不**交給更新程式
     QuitForMaintenance,
+    /// 切換到「情境」子選單中的第 n 個情境（`R-27`）
+    SwitchScene(u8),
+    /// 「將目前桌面儲存為情境…」
+    SaveSceneFromDesktop,
+    /// 「管理情境…」：開啟管理中心的「外觀與螢幕」
+    OpenScenes,
 }
 
 /// 與結束相關的視窗訊息分類（純邏輯，便於測試）。
@@ -136,6 +169,20 @@ pub enum ExitSignal {
     SessionEndCanceled,
     /// 註冊訊息 [`crate::single_instance::QUIT_MESSAGE_NAME`]：正常結束
     QuitRequested,
+}
+
+/// 登出／關機時在系統匣視窗程序內同步呼叫的函式（寫出延後中的資料，`FP-14`）。
+static END_SESSION_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// 設定登出／關機的同步寫出函式（只能設定一次；函式必須不阻塞，例如以 `try_lock` 取鎖）。
+pub fn set_end_session_hook(hook: fn()) {
+    let _ = END_SESSION_HOOK.set(hook);
+}
+
+fn run_end_session_hook() {
+    if let Some(hook) = END_SESSION_HOOK.get() {
+        hook();
+    }
 }
 
 const WM_QUERYENDSESSION_ID: u32 = 0x0011;
@@ -200,10 +247,17 @@ struct TrayState {
     locked: bool,
     theme: ThemeMode,
     theme_auto: bool,
+    /// 可復原的堆疊操作：(選單文字, 到期時間, 操作識別)（`FP-95`；`None` = 沒有）
+    stack_undo: Option<(String, Instant, u64)>,
     custom_icon: HICON,
+    /// 情境名稱（子選單）與作用中的索引（`R-27`）
+    scenes: Vec<String>,
+    active_scene: Option<usize>,
     /// 系統匣圖示目前是否已註冊（`TaskbarCreated` 重新註冊時更新）
     icon_added: Cell<bool>,
     queue: RefCell<VecDeque<TrayCommand>>,
+    /// 最近一則通知的點擊目標（`None` = 點擊時開啟管理中心）
+    balloon_target: Cell<Option<u64>>,
 }
 
 /// 系統匣圖示註冊失敗後，兩次補註冊之間的最短間隔。
@@ -223,6 +277,92 @@ pub struct SystemTrayHost {
     last_icon_attempt: Option<Instant>,
     /// 圖示尚未註冊成功時暫存的通知（標題、內文、要求時間），圖示註冊後立即顯示（過時的捨棄）
     pending_notification: Option<(String, String, Instant)>,
+    /// 「文字大小」、系統色與「動畫效果」變更事件的訂閱（`FP-23`；這些設定不一定廣播
+    /// `WM_SETTINGCHANGE`）
+    ui_settings_watch: Option<UiSettingsWatch>,
+}
+
+/// `UISettings` 事件訂閱與取消用的 token（`FP-23`）。
+struct UiSettingsWatch {
+    settings: windows::UI::ViewManagement::UISettings,
+    text: i64,
+    colors: Option<i64>,
+    /// `AnimationsEnabledChanged`（`IUISettings6`）：「動畫效果」開關不一定以
+    /// `SPI_SETCLIENTAREAANIMATION` 廣播 `WM_SETTINGCHANGE`
+    animations: Option<i64>,
+}
+
+impl UiSettingsWatch {
+    /// 取消所有訂閱。
+    fn unsubscribe(self) {
+        let _ = self.settings.RemoveTextScaleFactorChanged(self.text);
+        if let Some(token) = self.colors {
+            let _ = self.settings.RemoveColorValuesChanged(token);
+        }
+        if let Some(token) = self.animations {
+            let _ = self.settings.RemoveAnimationsEnabledChanged(token);
+        }
+    }
+}
+
+/// 訂閱 `UISettings` 的 `TextScaleFactorChanged`、`ColorValuesChanged` 與 `AnimationsEnabledChanged`：
+/// 事件在執行緒集區觸發，這裡只把它轉投成系統匣視窗的 [`WM_UISETTINGS_CHANGED`]，實際讀值與套用都在
+/// UI 執行緒進行。
+fn watch_ui_settings(hwnd: HWND) -> Option<UiSettingsWatch> {
+    let settings = windows::UI::ViewManagement::UISettings::new().ok()?;
+    // HWND 不是 `Send`：以整數保存，回呼中再還原
+    let target = hwnd.0 as isize;
+    let post = move || {
+        // SAFETY: `PostMessageW` 可從任何執行緒呼叫；視窗已銷毀時只會回傳錯誤。
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(target as *mut c_void)),
+                WM_UISETTINGS_CHANGED,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    };
+    let on_text = windows::Foundation::TypedEventHandler::new(move |_, _| {
+        post();
+        Ok(())
+    });
+    let text_token = settings.TextScaleFactorChanged(&on_text).ok()?;
+    let on_colors = windows::Foundation::TypedEventHandler::new(move |_, _| {
+        post();
+        Ok(())
+    });
+    let color_token = settings.ColorValuesChanged(&on_colors).ok();
+    let on_animations = windows::Foundation::TypedEventHandler::new(move |_, _| {
+        post();
+        Ok(())
+    });
+    let animations_token = settings.AnimationsEnabledChanged(&on_animations).ok();
+    Some(UiSettingsWatch {
+        settings,
+        text: text_token,
+        colors: color_token,
+        animations: animations_token,
+    })
+}
+
+/// 把系統偏好變更轉告本行程的管理中心視窗（它開著時宿主主迴圈暫停，需自行重讀並重排版）。
+fn forward_settings_change_to_manager() {
+    let class = HSTRING::from(MANAGER_WINDOW_CLASS_NAME);
+    // SAFETY: `class` 存活至呼叫返回；只投遞訊息給屬於本行程的視窗。
+    unsafe {
+        let Ok(hwnd) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) else {
+            return;
+        };
+        if hwnd.0.is_null() {
+            return;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
+        if pid == GetCurrentProcessId() {
+            let _ = PostMessageW(Some(hwnd), WM_SYSTEM_PREFS_CHANGED, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// 暫存的通知最多保留多久：圖示很晚才註冊成功時，不再跳出已經過時的通知。
@@ -262,10 +402,14 @@ impl SystemTrayHost {
                 locked: initial_locked,
                 theme: initial_theme,
                 theme_auto: false,
+                stack_undo: None,
                 custom_icon,
+                scenes: Vec::new(),
+                active_scene: None,
                 icon_added: Cell::new(false),
                 notification_opens_updates: Cell::new(false),
                 queue: RefCell::new(VecDeque::new()),
+                balloon_target: Cell::new(None),
             });
             let state_ptr = Box::into_raw(state);
 
@@ -319,6 +463,7 @@ impl SystemTrayHost {
                 wts_registered,
                 last_icon_attempt: Some(Instant::now()),
                 pending_notification: None,
+                ui_settings_watch: watch_ui_settings(hwnd),
             })
         }
     }
@@ -338,6 +483,41 @@ impl SystemTrayHost {
                 (*self.state_ptr).peeking = peeking;
                 (*self.state_ptr).locked = locked;
                 (*self.state_ptr).theme = theme;
+            }
+        }
+    }
+
+    /// 同步可復原的堆疊操作（`FP-95`）：`Some((選單文字, 到期時間, 操作識別))`；沒有或已失效時 `None`
+    /// （版面鎖定時照常傳入，選單依鎖定狀態變灰）。選單開啟時才比對到期時間。
+    pub fn set_stack_undo(&mut self, undo: Option<(&str, Instant, u64)>) {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
+        unsafe {
+            if !self.state_ptr.is_null() {
+                let state = &mut *self.state_ptr;
+                let same = match (&state.stack_undo, undo) {
+                    (Some((label, at, op)), Some((new_label, new_at, new_op))) => {
+                        label == new_label && *at == new_at && *op == new_op
+                    }
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same {
+                    state.stack_undo = undo.map(|(label, at, op)| (label.to_string(), at, op));
+                }
+            }
+        }
+    }
+
+    /// 同步「情境」子選單（名稱與作用中的索引；沒變時不改）。
+    pub fn set_scenes(&mut self, names: &[String], active: Option<usize>) {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
+        unsafe {
+            if !self.state_ptr.is_null() {
+                let state = &mut *self.state_ptr;
+                if state.scenes != names {
+                    state.scenes = names.to_vec();
+                }
+                state.active_scene = active;
             }
         }
     }
@@ -436,20 +616,28 @@ impl SystemTrayHost {
     /// 顯示一則系統通知（Windows 11 以通知橫幅呈現；遵守「專注輔助」與首次登入安靜時段）。
     /// 使用者點擊通知會開啟管理中心。系統匣圖示尚未註冊時先暫存，註冊成功後再顯示。
     pub fn show_notification(&mut self, title: &str, body: &str) -> bool {
-        self.set_notification_target(false);
-        self.show_notification_inner(title, body)
+        self.show_notification_for(title, body, None)
     }
 
     /// 同 [`Self::show_notification`]，但點擊通知開啟管理中心的「軟體更新」（`FP-24`）。
     pub fn show_update_notification(&mut self, title: &str, body: &str) -> bool {
-        self.set_notification_target(true);
+        self.set_notification_target(true, None);
         self.show_notification_inner(title, body)
     }
 
-    fn set_notification_target(&self, updates: bool) {
+    /// 顯示一則系統通知；`target` 不為 `None` 時，使用者點擊通知會產生
+    /// [`TrayCommand::NotificationClicked`]（只記得最近一則的目標，小工具通知的備援，`FP-34`）。
+    pub fn show_notification_for(&mut self, title: &str, body: &str, target: Option<u64>) -> bool {
+        self.set_notification_target(false, target);
+        self.show_notification_inner(title, body)
+    }
+
+    /// 記下最近一則通知被點擊時要做什麼：開啟「軟體更新」，或交回小工具通知的點擊目標。
+    fn set_notification_target(&self, updates: bool, target: Option<u64>) {
         // SAFETY: `state_ptr` 在 `self` 存活期間有效且僅由 UI 執行緒存取。
         if let Some(state) = unsafe { self.state_ptr.as_ref() } {
             state.notification_opens_updates.set(updates);
+            state.balloon_target.set(target);
         }
     }
 
@@ -498,6 +686,9 @@ impl Drop for SystemTrayHost {
     fn drop(&mut self) {
         // SAFETY: 依序註銷工作階段通知、快捷鍵、移除系統匣圖示、清除 `GWLP_USERDATA`、銷毀視窗並釋放 `TrayState`。
         unsafe {
+            if let Some(watch) = self.ui_settings_watch.take() {
+                watch.unsubscribe();
+            }
             if self.wts_registered && !self.hwnd.0.is_null() {
                 let _ = WTSUnRegisterSessionNotification(self.hwnd);
             }
@@ -672,6 +863,27 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
             windows::core::HSTRING::from(deskkit_common::ui_copy::TRAY_CHECK_UPDATES);
         let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_UPDATES, &updates_label);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        // 復原上一個堆疊操作（`FP-95`）：不需要卡片取得焦點；只在能復原時列出（與卡片的右鍵選單
+        // 相同），版面鎖定時變灰。選了就交回選單開啟時的操作識別
+        let undo = tray_undo_item(
+            state
+                .stack_undo
+                .as_ref()
+                .map(|(label, at, op)| (label.as_str(), *at, *op)),
+            Instant::now(),
+            state.locked,
+        );
+        let undo_op = undo.map(|(_, _, op)| op);
+        if let Some((label, enabled, _)) = undo {
+            let label = HSTRING::from(label);
+            let flags = if enabled {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            let _ = AppendMenuW(menu, flags, CMD_UNDO_STACK, &label);
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
         let _ = AppendMenuW(
             menu,
             peek_flags,
@@ -772,6 +984,7 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
         );
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let scenes_menu = append_scenes_submenu(menu, state);
         let _ = AppendMenuW(menu, MF_STRING, CMD_RESET_LAYOUT, &rearrange_label);
         let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("結束 DeskKit"));
 
@@ -786,6 +999,8 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
             hwnd,
             None,
         );
+        // 子選單隨父選單一起銷毀（`DestroyMenu` 遞迴銷毀子選單）
+        let _ = scenes_menu;
         let _ = DestroyMenu(menu);
 
         let cmd = match usize::try_from(chosen.0).unwrap_or(0) {
@@ -800,12 +1015,79 @@ unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
             CMD_THEME_TINTED => Some(TrayCommand::SetTheme(ThemeMode::Tinted)),
             CMD_THEME_HIGH_CONTRAST => Some(TrayCommand::SetTheme(ThemeMode::HighContrast)),
             CMD_RESET_LAYOUT => Some(TrayCommand::ResetLayout),
+            CMD_UNDO_STACK => undo_op.map(TrayCommand::UndoStackOp),
             CMD_QUIT => Some(TrayCommand::Quit),
+            id @ CMD_SCENE_FIRST..=CMD_SCENE_LAST => u8::try_from(id - CMD_SCENE_FIRST)
+                .ok()
+                .map(TrayCommand::SwitchScene),
+            CMD_SCENE_SAVE_DESKTOP => Some(TrayCommand::SaveSceneFromDesktop),
+            CMD_SCENE_MANAGE => Some(TrayCommand::OpenScenes),
             _ => None,
         };
         if let Some(c) = cmd {
             state.queue.borrow_mut().push_back(c);
         }
+    }
+}
+
+/// 系統匣「復原」項目的 (文字, 可點選, 操作識別)（純函式）：還沒到期時為宿主給的文字（「復原解散堆疊」
+/// 等），版面鎖定時變灰；沒有或已到期時 `None`（不列出，與卡片的右鍵選單相同）。
+#[must_use]
+pub fn tray_undo_item(
+    undo: Option<(&str, Instant, u64)>,
+    now: Instant,
+    locked: bool,
+) -> Option<(&str, bool, u64)> {
+    undo.filter(|&(_, expires, _)| now <= expires)
+        .map(|(label, _, op)| (label, !locked, op))
+}
+
+/// 附加「情境」子選單（`R-27`）：情境名稱為單選項目（作用中者打勾），沒有情境時為停用的「尚無情境」，
+/// 分隔線後是「將目前桌面儲存為情境…」與「管理情境…」。回傳子選單（建立失敗時為 `None`）。
+unsafe fn append_scenes_submenu(
+    menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
+    state: &TrayState,
+) -> Option<windows::Win32::UI::WindowsAndMessaging::HMENU> {
+    use deskkit_common::ui_copy;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CheckMenuRadioItem, MF_BYCOMMAND, MF_GRAYED, MF_POPUP,
+    };
+    // SAFETY: 子選單附加到 `menu` 後由父選單擁有，`DestroyMenu(menu)` 時一併銷毀；字串存活至呼叫返回。
+    unsafe {
+        let sub = CreatePopupMenu().ok()?;
+        if state.scenes.is_empty() {
+            let empty = HSTRING::from(ui_copy::SCENES_EMPTY_TITLE);
+            let _ = AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, &empty);
+        }
+        let last = CMD_SCENE_LAST - CMD_SCENE_FIRST;
+        for (i, name) in state.scenes.iter().enumerate().take(last + 1) {
+            // `&` 在選單中是快速鍵標記：名稱中的 `&` 以 `&&` 顯示原字
+            let label = HSTRING::from(name.replace('&', "&&"));
+            let _ = AppendMenuW(sub, MF_STRING, CMD_SCENE_FIRST + i, &label);
+        }
+        if let Some(active) = state.active_scene.filter(|a| *a <= last) {
+            let first = u32::try_from(CMD_SCENE_FIRST).unwrap_or(0);
+            let count = u32::try_from(state.scenes.len().min(last + 1)).unwrap_or(0);
+            let _ = CheckMenuRadioItem(
+                sub,
+                first,
+                first + count.saturating_sub(1),
+                first + u32::try_from(active).unwrap_or(0),
+                MF_BYCOMMAND.0,
+            );
+        }
+        let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+        let save = HSTRING::from(ui_copy::SCENES_SAVE_DESKTOP);
+        let manage = HSTRING::from(ui_copy::SCENES_MANAGE);
+        let _ = AppendMenuW(sub, MF_STRING, CMD_SCENE_SAVE_DESKTOP, &save);
+        let _ = AppendMenuW(sub, MF_STRING, CMD_SCENE_MANAGE, &manage);
+        let title = HSTRING::from(ui_copy::SCENES_TITLE);
+        if AppendMenuW(menu, MF_POPUP, sub.0 as usize, &title).is_err() {
+            // 沒有掛上父選單：不會隨父選單銷毀，自己釋放
+            let _ = DestroyMenu(sub);
+            return None;
+        }
+        Some(sub)
     }
 }
 
@@ -854,6 +1136,9 @@ unsafe extern "system" fn tray_wnd_proc(
         if !state_ptr.is_null() {
             let state = &*state_ptr;
             if let Some(signal) = classify_exit_message(msg, wparam.0, state.quit_msg) {
+                if matches!(signal, ExitSignal::SessionEnding | ExitSignal::SessionEnded) {
+                    run_end_session_hook();
+                }
                 let (command, result) = exit_signal_response(signal);
                 if let Some(command) = command {
                     state.queue.borrow_mut().push_back(command);
@@ -892,6 +1177,15 @@ unsafe extern "system" fn tray_wnd_proc(
                     state.queue.borrow_mut().push_back(TrayCommand::OpenUpdates);
                     return LRESULT(0);
                 }
+                if evt == NIN_BALLOONUSERCLICK {
+                    if let Some(target) = state.balloon_target.take() {
+                        state
+                            .queue
+                            .borrow_mut()
+                            .push_back(TrayCommand::NotificationClicked(target));
+                        return LRESULT(0);
+                    }
+                }
                 if evt == WM_LBUTTONUP || evt == WM_LBUTTONDBLCLK || evt == NIN_BALLOONUSERCLICK {
                     // 點擊圖示，或點擊 DeskKit 送出的通知（例如意外結束後的復原說明）
                     if !bring_own_manager_to_front() {
@@ -918,15 +1212,28 @@ unsafe extern "system" fn tray_wnd_proc(
                         .queue
                         .borrow_mut()
                         .push_back(TrayCommand::WallpaperChanged);
-                } else if spi_action == SPI_SETHIGHCONTRAST.0
-                    || spi_action == SPI_SETCLIENTAREAANIMATION.0
-                    || lparam.0 != 0
-                {
-                    state
-                        .queue
-                        .borrow_mut()
-                        .push_back(TrayCommand::SystemSettingsChanged);
+                } else {
+                    // `lParam` 是以 NUL 結尾的區段名稱（可能為空指標）
+                    // SAFETY: `WM_SETTINGCHANGE` 的非零 `lParam` 指向系統提供、以 NUL 結尾的 UTF-16 字串。
+                    let area = (lparam.0 != 0)
+                        .then(|| PCWSTR(lparam.0 as *const u16).to_string().ok())
+                        .flatten();
+                    if spi_action == SPI_SETHIGHCONTRAST.0
+                        || spi_action == SPI_SETCLIENTAREAANIMATION.0
+                        || setting_change_affects_appearance(spi_action, area.as_deref())
+                    {
+                        queue_settings_changed(&state.queue);
+                    }
                 }
+                return LRESULT(0);
+            }
+            if msg == WM_DWMCOLORIZATIONCOLORCHANGED {
+                queue_settings_changed(&state.queue);
+                return LRESULT(0);
+            }
+            if msg == WM_UISETTINGS_CHANGED {
+                queue_settings_changed(&state.queue);
+                forward_settings_change_to_manager();
                 return LRESULT(0);
             }
             if msg == WM_WTSSESSION_CHANGE {
@@ -1007,6 +1314,39 @@ unsafe extern "system" fn tray_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tray_undo_item_is_listed_only_until_it_expires() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(60);
+        assert_eq!(
+            tray_undo_item(Some(("復原解散堆疊", later, 7)), now, false),
+            Some(("復原解散堆疊", true, 7))
+        );
+        // 版面鎖定：列出但變灰
+        assert_eq!(
+            tray_undo_item(Some(("復原解散堆疊", later, 7)), now, true),
+            Some(("復原解散堆疊", false, 7))
+        );
+        // 已到期或沒有：不列出
+        assert_eq!(
+            tray_undo_item(Some(("復原解散堆疊", now, 7)), later, false),
+            None
+        );
+        assert_eq!(tray_undo_item(None, now, false), None);
+    }
+
+    #[test]
+    fn bursts_of_setting_changes_coalesce_into_one_refresh() {
+        let queue = RefCell::new(VecDeque::new());
+        for _ in 0..5 {
+            queue_settings_changed(&queue);
+        }
+        assert_eq!(queue.borrow().len(), 1);
+        queue.borrow_mut().push_back(TrayCommand::Quit);
+        queue_settings_changed(&queue);
+        assert_eq!(queue.borrow().len(), 2);
+    }
 
     #[test]
     fn tray_class_constant_matches_registered_class_name() {

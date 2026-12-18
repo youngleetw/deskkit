@@ -745,7 +745,8 @@ unsafe fn paint_slider_row(
     } else if tone.enabled {
         tone.representative_color()
     } else {
-        colors.accent
+        // 沒有文字的元件：用對卡片至少 3:1 的強調色（黃色在白底上不會淡到看不見；`FP-23`）
+        colors.accent_ui
     };
 
     // 色相目前沒有作用（未著色、霜白或石墨）：標籤改次要色、軌道再淡一階（滑鈕照畫，

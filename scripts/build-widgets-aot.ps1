@@ -31,7 +31,8 @@ try {
         @{ Pkg = "widget-stocks";            Stem = "widget_stocks";            Id = "com.deskkit.stocks" },
         @{ Pkg = "widget-memory";            Stem = "widget_memory";            Id = "com.deskkit.memory" },
         @{ Pkg = "widget-countdown";         Stem = "widget_countdown";         Id = "com.deskkit.countdown" },
-        @{ Pkg = "widget-time-progress";     Stem = "widget_time_progress";     Id = "com.deskkit.time-progress" }
+        @{ Pkg = "widget-time-progress";     Stem = "widget_time_progress";     Id = "com.deskkit.time-progress" },
+        @{ Pkg = "widget-launcher";          Stem = "widget_launcher";          Id = "com.deskkit.launcher" }
     )
 
     Write-Host "[1/3] 編譯 wgt 套件 CLI (release)..." -ForegroundColor Cyan
@@ -61,6 +62,7 @@ try {
         -p widget-memory `
         -p widget-countdown `
         -p widget-time-progress `
+        -p widget-launcher `
         --target wasm32-wasip2 --profile release-wasm --features wasm-component
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

@@ -77,6 +77,50 @@ pub(super) enum StackNotice {
     UndoNoRoom(NoticeAnchor),
     /// 不是最後一個操作、已過期或之後桌面上有其他變更，不再復原（沒有位置時沿用上一則提示的位置）
     UndoStale(Option<NoticeAnchor>),
+    /// 與堆疊無關、只顯示文字的提示（例如啟動器的項目無法開啟）：沒有復原，版面世代不前進
+    Info {
+        /// 主文字
+        message: String,
+        /// 第二行說明
+        detail: Option<String>,
+        /// 提示的位置
+        anchor: NoticeAnchor,
+    },
+}
+
+/// 右鍵選單與系統匣可以復原的上一個操作（[`StackOps::last_undo_entry`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LastUndo {
+    /// 操作識別
+    pub op_id: u64,
+    /// 操作種類（選單文字）
+    pub kind: smart_stack::StackOpKind,
+    /// 到期時間
+    pub expires: Instant,
+}
+
+/// 復原的選單文字（右鍵選單與系統匣，`FP-95`）。
+pub(super) const fn undo_label(kind: smart_stack::StackOpKind) -> &'static str {
+    use deskkit_common::ui_copy;
+    use smart_stack::StackOpKind;
+    match kind {
+        StackOpKind::Stacked | StackOpKind::Joined => ui_copy::LABEL_UNDO_STACKED,
+        StackOpKind::Unstacked => ui_copy::LABEL_UNDO_UNSTACKED,
+        StackOpKind::Dissolved => ui_copy::LABEL_UNDO_DISSOLVED,
+        StackOpKind::Removed => ui_copy::LABEL_UNDO_REMOVED,
+    }
+}
+
+/// 卡片的右鍵選單要不要列出「復原…」（純函式，`FP-95`）：只在能復原時列出；卡片在堆疊中，或是這個
+/// 操作涉及的成員（`involved`，見 [`StackOps::watched_members`]；例如剛解散、移出的卡片）時才列出，
+/// 與這個操作無關的單獨卡片不列。
+pub(super) fn menu_undo_label(
+    last: Option<LastUndo>,
+    stacked: bool,
+    involved: bool,
+) -> Option<&'static str> {
+    last.filter(|_| stacked || involved)
+        .map(|e| undo_label(e.kind))
 }
 
 /// 最後一個可復原的操作。
@@ -281,8 +325,12 @@ impl Default for StackOps {
 }
 
 impl StackOps {
-    /// 排入一個操作（下一次桌面靜止時依序執行）。
+    /// 排入一個操作（下一次桌面靜止時依序執行）。已在佇列中的同一個復原不重複排入：連按兩次
+    /// Ctrl+Z、或同一輪按了「復原」又按 Ctrl+Z 時，第二次不會變成「無法復原」蓋掉成功的回饋。
     pub(super) fn push(&mut self, op: QueuedStackOp) {
+        if matches!(op, QueuedStackOp::Undo(_)) && self.pending.contains(&op) {
+            return;
+        }
         self.pending.push_back(op);
     }
 
@@ -336,6 +384,12 @@ impl StackOps {
     fn invalidate(&mut self) {
         self.generation += 1;
         self.last = None;
+    }
+
+    /// 切換情境或匯入取代桌面（`R-27`）：先前的堆疊操作不能再復原，管理中心的堆疊清單重新同步。
+    pub(super) fn clear_undo(&mut self) {
+        self.invalidate();
+        self.force_view_refresh();
     }
 
     /// 讓管理中心下次查詢一定拿到最新的清單（變更被拒絕後面板與桌面不同步，`X1`）。
@@ -469,6 +523,24 @@ impl StackOps {
             .then_some((e.snapshot.op_id, position))
     }
 
+    /// 右鍵選單、系統匣與 Ctrl+Z 可以復原的操作（`FP-95`、`FP-91`）：最後一個操作仍在
+    /// [`LAST_UNDO_WINDOW`] 內、之後沒有任何變更時回傳它（與 [`Self::take_undo`] 相同的條件）。
+    pub(super) fn last_undo_entry(&self, now: Instant) -> Option<LastUndo> {
+        let e = self.last.as_ref()?;
+        (e.snapshot.op_id == self.generation
+            && now.saturating_duration_since(e.at) <= LAST_UNDO_WINDOW)
+            .then(|| LastUndo {
+                op_id: e.snapshot.op_id,
+                kind: e.snapshot.kind,
+                expires: e.at + LAST_UNDO_WINDOW,
+            })
+    }
+
+    /// [`Self::last_undo_entry`] 的操作識別。
+    pub(super) fn last_undo(&self, now: Instant) -> Option<u64> {
+        self.last_undo_entry(now).map(|e| e.op_id)
+    }
+
     /// 管理中心「堆疊」清單的版本：`key` 為清單內容的摘要，與上次不同時版本前進（`K4`）。
     pub(super) fn view_revision(&mut self, key: u64) -> u64 {
         if self.view_key != Some(key) {
@@ -558,6 +630,24 @@ pub(super) fn remount_complete(
     mounted: &impl Fn(&str) -> bool,
 ) -> bool {
     members.iter().all(|k| !should_show(k) || mounted(k))
+}
+
+/// Ctrl+Z（卡片或提示有鍵盤焦點時，`FP-91`）要復原哪一個操作（純函式）：提示正顯示可復原的操作
+/// （`toast_op`）時復原它；否則復原 60 秒內、之後沒有變更的上一個操作（`last`，見
+/// [`StackOps::last_undo`]）；都沒有、或版面鎖定（`allowed == false`）時不做事（不攔截、不提示）。
+pub(super) const fn route_undo_key(
+    pressed: bool,
+    allowed: bool,
+    toast_op: Option<u64>,
+    last: Option<u64>,
+) -> Option<u64> {
+    if !pressed || !allowed {
+        return None;
+    }
+    match toast_op {
+        Some(op) => Some(op),
+        None => last,
+    }
 }
 
 /// 提示依附的卡片是否「不見了」：視窗已關閉、正在拖移，或已確定的位置與提示顯示時不同。
@@ -696,6 +786,100 @@ mod tests {
             "移動"
         );
         assert!(ops.manager_undo(now).is_none());
+    }
+
+    #[test]
+    fn the_last_undo_is_offered_for_sixty_seconds_until_something_changes() {
+        // `FP-95`：右鍵選單的「復原上一個堆疊操作」
+        let mut ops = StackOps::default();
+        let now = Instant::now();
+        assert_eq!(ops.last_undo(now), None);
+        let stacks = vec![group(&["a", "b"])];
+        let id = done(&mut ops, &stacks, None);
+        assert_eq!(ops.last_undo(now), Some(id));
+        assert_eq!(ops.last_undo(now + LAST_UNDO_WINDOW), Some(id));
+        assert_eq!(
+            ops.last_undo(now + LAST_UNDO_WINDOW + Duration::from_secs(1)),
+            None,
+            "超過 60 秒"
+        );
+        // 之後有不相關的失敗：仍可復原；涉及成員的失敗：失效
+        ops.fail_touching(&keys(&["z"]));
+        assert_eq!(ops.last_undo(now), Some(id));
+        ops.fail_touching(&keys(&["a"]));
+        assert_eq!(ops.last_undo(now), None);
+        // 復原過一次就不再提供
+        let id = done(&mut ops, &stacks, None);
+        assert!(ops.take_undo(id, Instant::now()).is_ok());
+        ops.mark_undo_ran();
+        assert_eq!(ops.last_undo(Instant::now()), None);
+    }
+
+    #[test]
+    fn ctrl_z_prefers_the_visible_toast_then_the_last_operation() {
+        // `FP-91`
+        assert_eq!(
+            route_undo_key(false, true, Some(3), Some(3)),
+            None,
+            "沒有按"
+        );
+        assert_eq!(route_undo_key(true, true, Some(3), Some(3)), Some(3));
+        // 提示上的操作已不是最後一個：仍交給它（宿主以 `take_undo` 拒絕並說明「無法復原」）
+        assert_eq!(route_undo_key(true, true, Some(2), Some(3)), Some(2));
+        // 提示已消失、60 秒內：復原上一個操作
+        assert_eq!(route_undo_key(true, true, None, Some(3)), Some(3));
+        // 都沒有：不做事
+        assert_eq!(route_undo_key(true, true, None, None), None);
+        // 版面鎖定：不做事
+        assert_eq!(route_undo_key(true, false, Some(3), Some(3)), None);
+    }
+
+    #[test]
+    fn a_second_undo_of_the_same_operation_is_not_queued_twice() {
+        // `C1`：連按兩次 Ctrl+Z、或「復原」與 Ctrl+Z 同一輪
+        let mut ops = StackOps::default();
+        ops.push(QueuedStackOp::Undo(4));
+        ops.push(QueuedStackOp::Undo(4));
+        ops.push(QueuedStackOp::Unstack("a".into()));
+        ops.push(QueuedStackOp::Unstack("a".into()));
+        assert_eq!(ops.next_ready(true), Some(QueuedStackOp::Undo(4)));
+        assert_eq!(
+            ops.next_ready(true),
+            Some(QueuedStackOp::Unstack("a".into()))
+        );
+        assert_eq!(
+            ops.next_ready(true),
+            Some(QueuedStackOp::Unstack("a".into())),
+            "其他操作照常排入"
+        );
+        assert_eq!(ops.next_ready(true), None);
+        // 已執行過之後再排入：照常（由 `take_undo` 判斷）
+        ops.push(QueuedStackOp::Undo(4));
+        assert!(ops.has_pending());
+    }
+
+    #[test]
+    fn the_menu_offers_undo_by_kind_only_on_involved_cards() {
+        use crate::smart_stack::StackOpKind;
+        let mut ops = StackOps::default();
+        let now = Instant::now();
+        assert_eq!(menu_undo_label(ops.last_undo_entry(now), true, true), None);
+        let stacks = vec![group(&["a", "b"])];
+        let id = done(&mut ops, &stacks, None);
+        let last = ops.last_undo_entry(now);
+        assert_eq!(
+            last.map(|e| (e.op_id, e.kind)),
+            Some((id, StackOpKind::Dissolved))
+        );
+        assert!(last.is_some_and(|e| e.expires >= now + LAST_UNDO_WINDOW));
+        assert_eq!(ops.last_undo_entry(now + LAST_UNDO_WINDOW * 2), None);
+        assert_eq!(menu_undo_label(last, false, true), Some("復原解散堆疊"));
+        assert_eq!(menu_undo_label(last, true, false), Some("復原解散堆疊"));
+        assert_eq!(menu_undo_label(last, false, false), None, "無關的單獨卡片");
+        assert_eq!(undo_label(StackOpKind::Stacked), "復原疊放");
+        assert_eq!(undo_label(StackOpKind::Joined), "復原疊放");
+        assert_eq!(undo_label(StackOpKind::Unstacked), "復原移出堆疊");
+        assert_eq!(undo_label(StackOpKind::Removed), "復原移除");
     }
 
     #[test]
