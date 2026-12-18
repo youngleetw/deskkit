@@ -681,7 +681,17 @@ fn download_hashed(
         tracing::warn!(error = %err, "無法寫入下載檔");
         DownloadOutcome::Failed(ui_copy::UPDATE_ERROR_DISK.to_string())
     })?;
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(lower_hex(&hasher.finalize()))
+}
+
+fn lower_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 /// 解開後新版資料夾的內容摘要（相對路徑與內容依序雜湊；串流讀取，不整個讀入記憶體）。
@@ -710,7 +720,7 @@ pub fn staged_tree_digest(root: &Path) -> std::io::Result<String> {
         }
         hasher.update([0xffu8]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(lower_hex(&hasher.finalize()))
 }
 
 fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> std::io::Result<()> {
