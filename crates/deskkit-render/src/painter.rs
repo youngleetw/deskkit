@@ -10,20 +10,25 @@ use deskkit_common::{CARD_CORNER_RADIUS_DIP, ColorRgba, SemanticColor};
 use windows::Win32::Foundation::{GENERIC_WRITE, HWND, POINT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT,
-    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
-    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_MAP_OPTIONS_READ, D2D1_ROUNDED_RECT,
+    CLSID_D2D1GaussianBlur, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND, D2D1_COMBINE_MODE_EXCLUDE, D2D1_DASH_STYLE_CUSTOM,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED,
+    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
+    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_MAP_OPTIONS_READ, D2D1_PROPERTY_TYPE_UNKNOWN, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
-    ID2D1LinearGradientBrush, ID2D1PathGeometry1, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory,
+    ID2D1Factory1, ID2D1Geometry, ID2D1LinearGradientBrush, ID2D1PathGeometry1, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectComposition::{
     IDCompositionSurface, IDCompositionTarget, IDCompositionVisual,
@@ -48,7 +53,9 @@ use windows::core::HSTRING;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::device::{SharedGpuDevice, classify_dx_error};
-use crate::icons::{IconSurface, draw_vector_icon_on, split_inline_icon};
+use crate::icons::{
+    ButtonStyle, IconSurface, button_style, draw_vector_icon_on, split_inline_icon,
+};
 use crate::layout::{
     DrawPrimitive, LayoutEngine, LayoutIssue, PrimitiveKind, TextMeasurer,
     audit_primitives_with_padding,
@@ -147,10 +154,17 @@ pub struct PaintResourceCache {
     formats: FormatCache,
     fonts: FontSystem,
     round_stroke: Option<ID2D1StrokeStyle>,
+    /// 走勢圖參考格線用的虛線筆畫樣式（`FP-164`）
+    dashed_stroke: Option<ID2D1StrokeStyle>,
     layout_engine: LayoutEngine,
     /// 卡片外形幾何快取（鍵為矩形與半徑的 1/4 DIP 量化值）；幾何與裝置無關，
     /// 拖移或動畫期間逐幀重繪時不必重建貝茲路徑
     squircles: HashMap<[i32; 5], ID2D1PathGeometry1>,
+    /// 沿超橢圓外形的真高斯模糊投影位圖快取（`FP-166`）：鍵為 `(寬 DIP, 高 DIP, 外擴 DIP, DPI×4, 是否淺色卡)`，
+    /// 每種尺寸與 DPI 只執行一次 Direct2D `CLSID_D2D1GaussianBlur`，逐幀僅單次 `DrawBitmap`。
+    shadow_bitmaps: HashMap<(u16, u16, u16, u16, bool), ID2D1Bitmap1>,
+    /// 卡片外部投影遮罩幾何（外擴矩形扣除卡片超橢圓）：確保半透明玻璃卡內部絕不透出黑影。
+    shadow_clips: HashMap<(u16, u16, u16), ID2D1PathGeometry1>,
     /// 本幀動態全玻璃模式下的文字輕量對比微陰影強度（0.0 = 關閉，高對比恆為 0.0）
     text_shadow_alpha: std::cell::Cell<f32>,
     /// 本幀作用中的自訂字族名稱（空字串代表系統預設）
@@ -208,22 +222,42 @@ impl PaintResourceCache {
         let fonts = FontSystem::new(&gpu.dwrite_factory);
 
         // SAFETY: `d2d_factory` 為有效共享工廠。
-        let round_stroke = unsafe {
+        let (round_stroke, dashed_stroke) = unsafe {
             let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
                 startCap: D2D1_CAP_STYLE_ROUND,
                 endCap: D2D1_CAP_STYLE_ROUND,
                 lineJoin: D2D1_LINE_JOIN_ROUND,
                 ..Default::default()
             };
-            ID2D1Factory::CreateStrokeStyle(&gpu.d2d_factory, &raw const stroke_props, None).ok()
+            let round =
+                ID2D1Factory::CreateStrokeStyle(&gpu.d2d_factory, &raw const stroke_props, None)
+                    .ok();
+            let dash_props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_FLAT,
+                endCap: D2D1_CAP_STYLE_FLAT,
+                dashCap: D2D1_CAP_STYLE_FLAT,
+                dashStyle: D2D1_DASH_STYLE_CUSTOM,
+                ..Default::default()
+            };
+            let dash_pattern = [2.5_f32, 3.0_f32];
+            let dashed = ID2D1Factory::CreateStrokeStyle(
+                &gpu.d2d_factory,
+                &raw const dash_props,
+                Some(&dash_pattern),
+            )
+            .ok();
+            (round, dashed)
         };
 
         Self {
             formats: std::cell::RefCell::new(HashMap::with_capacity(24)),
             fonts,
             round_stroke,
+            dashed_stroke,
             layout_engine: LayoutEngine::new(),
             squircles: HashMap::with_capacity(8),
+            shadow_bitmaps: HashMap::with_capacity(8),
+            shadow_clips: HashMap::with_capacity(8),
             text_shadow_alpha: std::cell::Cell::new(0.0),
             active_font_family: std::cell::RefCell::new(String::new()),
             fitted_sizes: std::cell::RefCell::new(HashMap::new()),
@@ -875,9 +909,25 @@ impl OffscreenFrame {
                 .SetPixelFormat(&raw mut pixel_format)
                 .map_err(|e| RenderError::DeviceInit(format!("WIC SetPixelFormat: {e}")))?;
 
+            // Direct2D 離屏目標採預乘 Alpha（Premultiplied BGRA），而標準 PNG (`32bppBGRA`) 為直通 Alpha；
+            // 寫出前反預乘半透明邊緣像素，消除淺色卡片外緣的 1px 深灰反鋸齒描邊。
+            let mut straight_bgra = self.bgra_pixels.clone();
+            for px in straight_bgra.chunks_exact_mut(4) {
+                let a = u16::from(px[3]);
+                if a > 0 && a < 255 {
+                    let half = a / 2;
+                    for ch in &mut px[..3] {
+                        #[allow(clippy::cast_possible_truncation)]
+                        {
+                            *ch = ((u16::from(*ch) * 255 + half) / a).min(255) as u8;
+                        }
+                    }
+                }
+            }
+
             let stride = self.width_px * 4;
             frame
-                .WritePixels(self.height_px, stride, &self.bgra_pixels)
+                .WritePixels(self.height_px, stride, &straight_bgra)
                 .map_err(|e| RenderError::DeviceInit(format!("WIC WritePixels: {e}")))?;
             frame
                 .Commit()
@@ -1237,244 +1287,256 @@ unsafe fn draw_packet_into_context(
             false
         };
 
-        // 整卡彈簧縮放（進場浮現與拖移拿起放大），以卡片中心為錨點疊加於既有座標轉換之上
-        let scale = packet.scale.clamp(0.5, 1.25);
-        if (scale - 1.0).abs() > 0.0005 {
-            let scale_about_center = Matrix3x2 {
-                M11: scale,
-                M12: 0.0,
-                M21: 0.0,
-                M22: scale,
-                M31: packet.width_dip * 0.5 * (1.0 - scale),
-                M32: packet.height_dip * 0.5 * (1.0 - scale),
-            };
-            ctx.SetTransform(&(scale_about_center * card_origin));
-        }
-
-        // 0. 柔和投影：多層漸擴圓角矩形疊加近似高斯模糊（僅於卡片重繪時計算，靜止零成本）
-        if outset > 1.0 && palette.shadow_alpha > 0.001 {
-            draw_card_shadow(
-                ctx,
-                packet.width_dip,
-                packet.height_dip,
-                outset,
-                packet.lift.clamp(0.0, 1.0),
-                palette.shadow_alpha,
-            )?;
-        }
-
-        // 卡片外形：Apple 連續曲率圓角（Squircle），外緣保留 0.5 DIP 供邊緣陰影髮絲線反鋸齒
-        let card_rect = D2D_RECT_F {
-            left: 0.5,
-            top: 0.5,
-            right: (packet.width_dip - 0.5).max(2.0),
-            bottom: (packet.height_dip - 0.5).max(2.0),
-        };
-        let card_shape = resources.squircle(&gpu.d2d_factory, card_rect, CARD_CORNER_RADIUS_DIP)?;
-        let rim_shape = resources.squircle(
-            &gpu.d2d_factory,
-            D2D_RECT_F {
-                left: card_rect.left + 1.0,
-                top: card_rect.top + 1.0,
-                right: (card_rect.right - 1.0).max(card_rect.left + 2.0),
-                bottom: (card_rect.bottom - 1.0).max(card_rect.top + 2.0),
-            },
-            (CARD_CORNER_RADIUS_DIP - 1.0).max(1.0),
-        )?;
-
-        // 1. 自模糊桌布毛玻璃底層（依螢幕座標精準裁切，並以卡片外形幾何遮罩）
-        let glass_tint = if let Some(wp) = wallpaper {
-            let layer_params = D2D1_LAYER_PARAMETERS1 {
-                contentBounds: card_rect,
-                geometricMask: std::mem::ManuallyDrop::new(Some(card_shape.clone().into())),
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: Matrix3x2::identity(),
-                opacity: 1.0,
-                opacityBrush: std::mem::ManuallyDrop::new(None),
-                layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
-            };
-            ctx.PushLayer(&raw const layer_params, None);
-            // 桌布裁切一律以卡片本體（不含外擴邊）的螢幕矩形為準
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let card_px = (
-                (packet.width_dip * packet.dpi_scale.max(0.5))
-                    .round()
-                    .max(1.0) as u32,
-                (packet.height_dip * packet.dpi_scale.max(0.5))
-                    .round()
-                    .max(1.0) as u32,
-            );
-            let src_rect = wp.source_rect_for_window(
-                packet.screen_origin_px.0,
-                packet.screen_origin_px.1,
-                card_px.0,
-                card_px.1,
-            );
-            let full_rect = D2D_RECT_F {
-                left: 0.0,
-                top: 0.0,
-                right: packet.width_dip,
-                bottom: packet.height_dip,
-            };
-            ctx.DrawBitmap(
-                wp.bitmap(),
-                Some(&raw const full_rect),
-                1.0,
-                D2D1_INTERPOLATION_MODE_LINEAR,
-                Some(&raw const src_rect),
-                None,
-            );
-            ctx.PopLayer();
-            // 釋放 ManuallyDrop 內 COM 參考避免洩漏
-            let mut owned_params = layer_params;
-            std::mem::ManuallyDrop::drop(&mut owned_params.geometricMask);
-            std::mem::ManuallyDrop::drop(&mut owned_params.opacityBrush);
-            palette.surface_bg
-        } else {
-            palette.surface_bg_fallback
-        };
-
-        // 2. 材質著色層 + 頂部柔和鏡面光
-        let bg_brush = make_brush(ctx, glass_tint)?;
-        ctx.FillGeometry(&card_shape, &bg_brush, None);
-
-        if palette.surface_top_sheen.a > 0.001 {
-            let sheen_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: to_d2d_color(palette.surface_top_sheen),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: to_d2d_color(ColorRgba::new(1.0, 1.0, 1.0, 0.0)),
-                },
-            ];
-            if let Some(sheen_brush) = linear_gradient_brush(
-                ctx,
-                &sheen_stops,
-                (0.0, card_rect.top),
-                (
-                    0.0,
-                    card_rect.top + (card_rect.bottom - card_rect.top) * 0.55,
-                ),
-            ) {
-                ctx.FillGeometry(&card_shape, &sheen_brush, None);
+        // 整卡彈簧縮放與所有圖層繪製皆包在閉包內，確保任何錯誤提早返回時 `PopLayer` 必成對執行
+        let draw_res = (|| -> Result<(), RenderError> {
+            let scale = packet.scale.clamp(0.5, 1.25);
+            if (scale - 1.0).abs() > 0.0005 {
+                let scale_about_center = Matrix3x2 {
+                    M11: scale,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: scale,
+                    M31: packet.width_dip * 0.5 * (1.0 - scale),
+                    M32: packet.height_dip * 0.5 * (1.0 - scale),
+                };
+                ctx.SetTransform(&(scale_about_center * card_origin));
             }
-        }
 
-        // 3. 邊緣定義：外緣極淡陰影髮絲線（讓卡片在亮色桌布上仍有清晰輪廓）+ 內緣由上而下衰減的折射高光
-        if palette.surface_edge_shadow.a > 0.001 {
-            let edge_brush = make_brush(ctx, palette.surface_edge_shadow)?;
-            ctx.DrawGeometry(&card_shape, &edge_brush, 1.0, None);
-        }
-        let rim_stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: to_d2d_color(palette.surface_border),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.6,
-                color: to_d2d_color(palette.surface_border_bottom),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: to_d2d_color(palette.surface_border_bottom),
-            },
-        ];
-        if let Some(rim_brush) = linear_gradient_brush(
-            ctx,
-            &rim_stops,
-            (0.0, card_rect.top),
-            (0.0, card_rect.bottom),
-        ) {
-            ctx.DrawGeometry(&rim_shape, &rim_brush, 1.0, None);
-        } else {
-            let border_brush = make_brush(ctx, palette.surface_border_bottom)?;
-            ctx.DrawGeometry(&rim_shape, &border_brush, 1.0, None);
-        }
-
-        // 4. 逐一繪製排版後的扁平原語（動態全玻璃模式啟用輕量單偏移文字對比微陰影，零模糊著色器成本）
-        let shadow_alpha = if palette.high_contrast {
-            0.0
-        } else {
-            palette.text_shadow_alpha
-        };
-        resources.text_shadow_alpha.set(shadow_alpha);
-        // Smart Stack 換成員：只有內容沿捲動方向滑動淡入淡出（裁在卡片外形內），外框與陰影不動
-        let content_alpha = packet.stack.content_alpha.clamp(0.0, 1.0);
-        let content_offset = packet.stack.content_offset_dip;
-        let content_layer = content_alpha < 0.999 || content_offset.abs() > 0.01;
-        let mut content_base = Matrix3x2::identity();
-        if content_layer {
-            ctx.GetTransform(&raw mut content_base);
-            let layer_params = D2D1_LAYER_PARAMETERS1 {
-                contentBounds: card_rect,
-                geometricMask: std::mem::ManuallyDrop::new(Some(card_shape.clone().into())),
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: Matrix3x2::identity(),
-                opacity: content_alpha,
-                opacityBrush: std::mem::ManuallyDrop::new(None),
-                layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
+            // 卡片外形：Apple 連續曲率圓角（Squircle），外緣保留 0.5 DIP 供邊緣陰影髮絲線反鋸齒
+            let card_rect = D2D_RECT_F {
+                left: 0.5,
+                top: 0.5,
+                right: (packet.width_dip - 0.5).max(2.0),
+                bottom: (packet.height_dip - 0.5).max(2.0),
             };
-            ctx.PushLayer(&raw const layer_params, None);
-            let mut owned = layer_params;
-            std::mem::ManuallyDrop::drop(&mut owned.geometricMask);
-            std::mem::ManuallyDrop::drop(&mut owned.opacityBrush);
-            ctx.SetTransform(&(Matrix3x2::translation(0.0, content_offset) * content_base));
-        }
-        let draw_result: Result<(), RenderError> = (|| {
-            for primitive in primitives {
-                draw_primitive(
+            let card_shape =
+                resources.squircle(&gpu.d2d_factory, card_rect, CARD_CORNER_RADIUS_DIP)?;
+
+            // 0. 沿超橢圓外形的真高斯模糊投影（`FP-166`）：依物理 DPI 執行 `CLSID_D2D1GaussianBlur`
+            // 並以「外框扣除卡片超橢圓」幾何遮罩裁切，確保半透明卡片內部絕不滲入黑影
+            if outset > 1.0 && palette.shadow_alpha > 0.001 {
+                let light_card =
+                    palette.text_primary.r + palette.text_primary.g + palette.text_primary.b < 1.5;
+                draw_card_shadow(
                     ctx,
                     gpu,
                     resources,
-                    primitive,
-                    &palette,
-                    &packet.button_states,
-                    packet.tile_images.as_deref(),
+                    &card_shape,
+                    (packet.width_dip, packet.height_dip),
+                    outset,
+                    packet.dpi_scale.max(0.75),
+                    packet.lift.clamp(0.0, 1.0),
+                    palette.shadow_alpha,
+                    light_card,
+                )?;
+            }
+
+            let rim_shape = resources.squircle(
+                &gpu.d2d_factory,
+                D2D_RECT_F {
+                    left: card_rect.left + 1.0,
+                    top: card_rect.top + 1.0,
+                    right: (card_rect.right - 1.0).max(card_rect.left + 2.0),
+                    bottom: (card_rect.bottom - 1.0).max(card_rect.top + 2.0),
+                },
+                (CARD_CORNER_RADIUS_DIP - 1.0).max(1.0),
+            )?;
+
+            // 1. 自模糊桌布毛玻璃底層（依螢幕座標精準裁切，並以卡片外形幾何遮罩）
+            let glass_tint = if let Some(wp) = wallpaper {
+                let layer_params = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: card_rect,
+                    geometricMask: std::mem::ManuallyDrop::new(Some(card_shape.clone().into())),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: 1.0,
+                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                    layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
+                };
+                ctx.PushLayer(&raw const layer_params, None);
+                // 桌布裁切一律以卡片本體（不含外擴邊）的螢幕矩形為準
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let card_px = (
+                    (packet.width_dip * packet.dpi_scale.max(0.5))
+                        .round()
+                        .max(1.0) as u32,
+                    (packet.height_dip * packet.dpi_scale.max(0.5))
+                        .round()
+                        .max(1.0) as u32,
+                );
+                let src_rect = wp.source_rect_for_window(
+                    packet.screen_origin_px.0,
+                    packet.screen_origin_px.1,
+                    card_px.0,
+                    card_px.1,
+                );
+                let full_rect = D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: packet.width_dip,
+                    bottom: packet.height_dip,
+                };
+                ctx.DrawBitmap(
+                    wp.bitmap(),
+                    Some(&raw const full_rect),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    Some(&raw const src_rect),
+                    None,
+                );
+                ctx.PopLayer();
+                // 釋放 ManuallyDrop 內 COM 參考避免洩漏
+                let mut owned_params = layer_params;
+                std::mem::ManuallyDrop::drop(&mut owned_params.geometricMask);
+                std::mem::ManuallyDrop::drop(&mut owned_params.opacityBrush);
+                palette.surface_bg
+            } else {
+                palette.surface_bg_fallback
+            };
+
+            // 2. 材質著色層 + 頂部柔和鏡面光
+            let bg_brush = make_brush(ctx, glass_tint)?;
+            ctx.FillGeometry(&card_shape, &bg_brush, None);
+
+            if palette.surface_top_sheen.a > 0.001 {
+                let sheen_stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: to_d2d_color(palette.surface_top_sheen),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: to_d2d_color(ColorRgba::new(1.0, 1.0, 1.0, 0.0)),
+                    },
+                ];
+                if let Some(sheen_brush) = linear_gradient_brush(
+                    ctx,
+                    &sheen_stops,
+                    (0.0, card_rect.top),
+                    (
+                        0.0,
+                        card_rect.top + (card_rect.bottom - card_rect.top) * 0.55,
+                    ),
+                ) {
+                    ctx.FillGeometry(&card_shape, &sheen_brush, None);
+                }
+            }
+
+            // 3. 邊緣定義：外緣極淡陰影髮絲線（讓卡片在亮色桌布上仍有清晰輪廓）+ 內緣由上而下衰減的折射高光
+            if palette.surface_edge_shadow.a > 0.001 {
+                let edge_brush = make_brush(ctx, palette.surface_edge_shadow)?;
+                ctx.DrawGeometry(&card_shape, &edge_brush, 1.0, None);
+            }
+            let rim_stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: to_d2d_color(palette.surface_border),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.6,
+                    color: to_d2d_color(palette.surface_border_bottom),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: to_d2d_color(palette.surface_border_bottom),
+                },
+            ];
+            if let Some(rim_brush) = linear_gradient_brush(
+                ctx,
+                &rim_stops,
+                (0.0, card_rect.top),
+                (0.0, card_rect.bottom),
+            ) {
+                ctx.DrawGeometry(&rim_shape, &rim_brush, 1.0, None);
+            } else {
+                let border_brush = make_brush(ctx, palette.surface_border_bottom)?;
+                ctx.DrawGeometry(&rim_shape, &border_brush, 1.0, None);
+            }
+
+            // 4. 逐一繪製排版後的扁平原語（動態全玻璃模式啟用輕量單偏移文字對比微陰影，零模糊著色器成本）
+            let shadow_alpha = if palette.high_contrast {
+                0.0
+            } else {
+                palette.text_shadow_alpha
+            };
+            resources.text_shadow_alpha.set(shadow_alpha);
+            // Smart Stack 換成員：只有內容沿捲動方向滑動淡入淡出（裁在卡片外形內），外框與陰影不動
+            let content_alpha = packet.stack.content_alpha.clamp(0.0, 1.0);
+            let content_offset = packet.stack.content_offset_dip;
+            let content_layer = content_alpha < 0.999 || content_offset.abs() > 0.01;
+            let mut content_base = Matrix3x2::identity();
+            if content_layer {
+                ctx.GetTransform(&raw mut content_base);
+                let layer_params = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: card_rect,
+                    geometricMask: std::mem::ManuallyDrop::new(Some(card_shape.clone().into())),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: content_alpha,
+                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                    layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
+                };
+                ctx.PushLayer(&raw const layer_params, None);
+                let mut owned = layer_params;
+                std::mem::ManuallyDrop::drop(&mut owned.geometricMask);
+                std::mem::ManuallyDrop::drop(&mut owned.opacityBrush);
+                ctx.SetTransform(&(Matrix3x2::translation(0.0, content_offset) * content_base));
+            }
+            let draw_result: Result<(), RenderError> = (|| {
+                for primitive in primitives {
+                    draw_primitive(
+                        ctx,
+                        gpu,
+                        resources,
+                        primitive,
+                        &palette,
+                        &packet.button_states,
+                        packet.tile_images.as_deref(),
+                    )?;
+                }
+                Ok(())
+            })();
+            resources.text_shadow_alpha.set(0.0);
+            if content_layer {
+                ctx.SetTransform(&raw const content_base);
+                ctx.PopLayer();
+            }
+            draw_result?;
+
+            // 5. Smart Stack：右側留白正中的頁碼圓點，以及拖移時「放開以疊成堆疊」提示膠囊
+            if let Some(indicator) = packet.stack.indicator {
+                if indicator.total > 1 && indicator.alpha > 0.004 {
+                    draw_smart_stack_indicator(
+                        ctx,
+                        packet.width_dip,
+                        packet.height_dip,
+                        packet.dpi_scale,
+                        indicator,
+                    )?;
+                }
+            }
+            if packet.stack.drop_hint_alpha > 0.004 {
+                draw_stack_drop_hint(
+                    ctx,
+                    gpu,
+                    resources,
+                    packet.width_dip,
+                    packet.height_dip,
+                    packet.dpi_scale,
+                    packet.stack.drop_hint_alpha,
+                    packet.stack.drop_hint_joins,
+                    packet.stack.drop_hint_above,
                 )?;
             }
             Ok(())
         })();
-        resources.text_shadow_alpha.set(0.0);
-        if content_layer {
-            ctx.SetTransform(&raw const content_base);
-            ctx.PopLayer();
-        }
-        draw_result?;
-
-        // 5. Smart Stack：右側留白正中的頁碼圓點，以及拖移時「放開以疊成堆疊」提示膠囊
-        if let Some(indicator) = packet.stack.indicator {
-            if indicator.total > 1 && indicator.alpha > 0.004 {
-                draw_smart_stack_indicator(
-                    ctx,
-                    packet.width_dip,
-                    packet.height_dip,
-                    packet.dpi_scale,
-                    indicator,
-                )?;
-            }
-        }
-        if packet.stack.drop_hint_alpha > 0.004 {
-            draw_stack_drop_hint(
-                ctx,
-                gpu,
-                resources,
-                packet.width_dip,
-                packet.height_dip,
-                packet.dpi_scale,
-                packet.stack.drop_hint_alpha,
-                packet.stack.drop_hint_joins,
-                packet.stack.drop_hint_above,
-            )?;
-        }
 
         ctx.SetTransform(&raw const base_transform);
         if pushed_opacity_layer {
             ctx.PopLayer();
         }
 
-        Ok(())
+        draw_res
     }
 }
 
@@ -1515,6 +1577,7 @@ unsafe fn draw_primitive(
         action_id,
         label,
         icon: Some(icon),
+        ..
     } = &primitive.kind
     {
         if let Some(tile) = deskkit_common::tile_icon::TileIcon::parse(icon) {
@@ -1542,7 +1605,9 @@ unsafe fn draw_primitive(
                 tabular_nums,
                 ellipsis,
             } => {
+                // `col` 給今日圓形徽章、行程色條等圖形；文字一律用 `text_col`（淺色卡面壓暗的語意色）
                 let col = palette.resolve_semantic(*color);
+                let text_col = palette.resolve_text_semantic(*color);
                 if let Some(badge_text) = content.strip_prefix("[today]").map(str::trim) {
                     // Apple 行事曆今日紅色實心圓形徽章
                     // 直徑取字級的 1.9 倍（接近 Apple 行事曆的今日圓），但不超出格子
@@ -1609,7 +1674,7 @@ unsafe fn draw_primitive(
                             right: primitive.x + primitive.width,
                             bottom: primitive.y + primitive.height,
                         },
-                        col,
+                        text_col,
                         1,
                     )?;
                     let radius = (*size * 0.13).clamp(1.25, 2.0);
@@ -1641,7 +1706,7 @@ unsafe fn draw_primitive(
                             right: primitive.x + primitive.width,
                             bottom: primitive.y + primitive.height,
                         },
-                        col,
+                        text_col,
                         1,
                     )?;
                 } else {
@@ -1661,7 +1726,7 @@ unsafe fn draw_primitive(
                                 right: left_x + icon_sz,
                                 bottom: iy + icon_sz,
                             },
-                            col,
+                            text_col,
                             icon_surface,
                         )?;
                         left_x += icon_sz + INLINE_ICON_GAP;
@@ -1682,7 +1747,7 @@ unsafe fn draw_primitive(
                                 right: primitive.x + primitive.width,
                                 bottom: primitive.y + primitive.height,
                             },
-                            col,
+                            text_col,
                             0,
                         )?;
                     }
@@ -1693,9 +1758,21 @@ unsafe fn draw_primitive(
                 ratio,
                 value_text,
                 color,
+                value_font_size,
+                stroke_width,
             } => {
                 draw_radial_gauge(
-                    ctx, gpu, resources, primitive, label, *ratio, value_text, *color, palette,
+                    ctx,
+                    gpu,
+                    resources,
+                    primitive,
+                    label,
+                    *ratio,
+                    value_text,
+                    *color,
+                    *value_font_size,
+                    *stroke_width,
+                    palette,
                     false,
                 )?;
             }
@@ -1704,9 +1781,21 @@ unsafe fn draw_primitive(
                 ratio,
                 value_text,
                 color,
+                value_font_size,
+                stroke_width,
             } => {
                 draw_radial_gauge(
-                    ctx, gpu, resources, primitive, label, *ratio, value_text, *color, palette,
+                    ctx,
+                    gpu,
+                    resources,
+                    primitive,
+                    label,
+                    *ratio,
+                    value_text,
+                    *color,
+                    *value_font_size,
+                    *stroke_width,
+                    palette,
                     true,
                 )?;
             }
@@ -1856,12 +1945,69 @@ unsafe fn draw_primitive(
                     ctx.FillRoundedRectangle(&raw const fill, &fill_brush);
                 }
             }
+            PrimitiveKind::RangeBar {
+                start,
+                end,
+                marker,
+                start_color,
+                end_color,
+            } => {
+                draw_range_bar(
+                    ctx,
+                    primitive,
+                    *start,
+                    *end,
+                    *marker,
+                    *start_color,
+                    *end_color,
+                    palette,
+                )?;
+            }
+            PrimitiveKind::Divider { vertical } => {
+                let brush = make_brush(ctx, palette.separator)?;
+                let thickness = if palette.high_contrast { 1.0 } else { 0.75 };
+                if *vertical {
+                    let x = primitive.x + primitive.width * 0.5;
+                    ctx.DrawLine(
+                        Vector2 {
+                            X: x,
+                            Y: primitive.y,
+                        },
+                        Vector2 {
+                            X: x,
+                            Y: primitive.y + primitive.height,
+                        },
+                        &brush,
+                        thickness,
+                        None,
+                    );
+                } else {
+                    let y = primitive.y + primitive.height * 0.5;
+                    ctx.DrawLine(
+                        Vector2 {
+                            X: primitive.x,
+                            Y: y,
+                        },
+                        Vector2 {
+                            X: primitive.x + primitive.width,
+                            Y: y,
+                        },
+                        &brush,
+                        thickness,
+                        None,
+                    );
+                }
+            }
             PrimitiveKind::Sparkline {
                 primary,
                 secondary,
                 auto_scale,
                 color,
+                grid_lines,
             } => {
+                if *grid_lines >= 2 {
+                    draw_sparkline_grid(ctx, resources, primitive, *grid_lines, palette)?;
+                }
                 let mut max_val = if *auto_scale { 0.001_f32 } else { 1.0_f32 };
                 if *auto_scale {
                     for &v in primary {
@@ -1910,6 +2056,7 @@ unsafe fn draw_primitive(
                 action_id,
                 label,
                 icon,
+                ..
             } => {
                 let (hover, press) = button_visual_state(button_states, action_id);
                 // 按壓時整顆按鈕等比縮到 0.96（Apple 觸控回饋），無描邊純填色
@@ -1921,8 +2068,12 @@ unsafe fn draw_primitive(
                     right: primitive.x + primitive.width - shrink_x,
                     bottom: primitive.y + primitive.height - shrink_y,
                 };
-                let checkbox =
-                    label.is_empty() && matches!(icon.as_deref(), Some("check" | "circle"));
+                // 圖示名稱的樣式後綴：`:primary` 強調色實心膠囊＋白色圖示與文字；`:plain` 只有圖示、
+                // 平時不畫底色（懸停／按下才淡淡浮現）。純文字按鈕以 `icon = ":primary"` 標示主要動作。
+                let (icon_base, style) = button_style(icon.as_deref());
+                let primary = style == ButtonStyle::Primary;
+                let plain = style == ButtonStyle::Plain;
+                let checkbox = label.is_empty() && matches!(icon_base, Some("check" | "circle"));
                 let pill_radius = ((pill_rect.bottom - pill_rect.top)
                     .min(pill_rect.right - pill_rect.left))
                     * 0.5;
@@ -1931,11 +2082,21 @@ unsafe fn draw_primitive(
                     radiusX: pill_radius,
                     radiusY: pill_radius,
                 };
-                let bg_color = mix_color(
-                    mix_color(palette.button_bg, palette.button_hover_bg, hover),
-                    palette.button_pressed_bg,
-                    press,
-                );
+                let bg_color = if primary {
+                    // 懸停略亮、按下略暗（實心按鈕不能沿用灰色控制項的疊色）
+                    let lit = mix_color(
+                        palette.accent,
+                        ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+                        hover * 0.12,
+                    );
+                    mix_color(lit, ColorRgba::new(0.0, 0.0, 0.0, 1.0), press * 0.16)
+                } else {
+                    mix_color(
+                        mix_color(palette.button_bg, palette.button_hover_bg, hover),
+                        palette.button_pressed_bg,
+                        press,
+                    )
+                };
                 if checkbox {
                     // 勾選圈不畫膠囊；僅在懸停或按壓時以淡圓底提示可點
                     let emphasis = hover.max(press);
@@ -1959,20 +2120,33 @@ unsafe fn draw_primitive(
                         )?;
                         ctx.FillEllipse(&raw const halo, &halo_brush);
                     }
+                } else if plain {
+                    let emphasis = hover.max(press);
+                    if emphasis > 0.01 {
+                        let bg_brush = make_brush(
+                            ctx,
+                            ColorRgba {
+                                a: bg_color.a * emphasis,
+                                ..bg_color
+                            },
+                        )?;
+                        ctx.FillRoundedRectangle(&raw const pill, &bg_brush);
+                    }
                 } else {
                     let bg_brush = make_brush(ctx, bg_color)?;
                     ctx.FillRoundedRectangle(&raw const pill, &bg_brush);
                 }
-                if !checkbox && palette.button_border.a > 0.001 {
+                if !checkbox && !primary && !plain && palette.button_border.a > 0.001 {
                     let outline_brush = make_brush(ctx, palette.button_border)?;
                     ctx.DrawRoundedRectangle(&raw const pill, &outline_brush, 1.0, None);
                 }
 
                 let (inline_icon, clean_label) = split_inline_icon(label);
-                let chosen_icon = icon.as_deref().or(inline_icon);
+                let chosen_icon = icon_base.or(inline_icon);
 
                 if let Some(icon_name) = chosen_icon {
                     let icon_col = match icon_name {
+                        _ if primary => ColorRgba::new(1.0, 1.0, 1.0, 1.0),
                         "check" => palette.success,
                         "circle" => palette.text_secondary,
                         "play" => palette.accent,
@@ -1981,8 +2155,11 @@ unsafe fn draw_primitive(
                     if clean_label.is_empty() {
                         let sz = if checkbox {
                             22.0 * (1.0 - 0.06 * press)
+                        } else if plain {
+                            // 無底色的圖示按鈕只靠圖形本身辨識：比膠囊內的圖示大一階
+                            (primitive.height * 0.62).clamp(14.0, 24.0) * (1.0 - 0.04 * press)
                         } else {
-                            (primitive.height * 0.56).clamp(12.0, 18.0) * (1.0 - 0.04 * press)
+                            (primitive.height * 0.52).clamp(12.0, 22.0) * (1.0 - 0.04 * press)
                         };
                         let ix = primitive.x + (primitive.width - sz) * 0.5;
                         let iy = primitive.y + (primitive.height - sz) * 0.5;
@@ -2033,7 +2210,11 @@ unsafe fn draw_primitive(
                                 right: primitive.x + primitive.width - 10.0,
                                 bottom: primitive.y + primitive.height,
                             },
-                            palette.text_primary,
+                            if primary {
+                                ColorRgba::new(1.0, 1.0, 1.0, 1.0)
+                            } else {
+                                palette.text_primary
+                            },
                             0,
                         )?;
                     }
@@ -2048,7 +2229,11 @@ unsafe fn draw_primitive(
                         false,
                         false,
                         pill.rect,
-                        palette.text_primary,
+                        if primary {
+                            ColorRgba::new(1.0, 1.0, 1.0, 1.0)
+                        } else {
+                            palette.text_primary
+                        },
                         1,
                     )?;
                 }
@@ -2069,25 +2254,33 @@ unsafe fn draw_primitive(
                 };
                 let (asset_id, _) = crate::layout::split_asset_size(asset_id);
                 if let Some(rest) = asset_id.strip_prefix("icon:") {
-                    let (icon_name, sem_col) = if let Some((n, c)) = rest.split_once(':') {
-                        let col = match c {
-                            "success" => palette.success,
-                            "warning" => palette.warning,
-                            "danger" => palette.danger,
-                            "primary" => palette.text_primary,
-                            "secondary" => palette.text_secondary,
-                            _ => palette.accent,
-                        };
-                        (n, col)
-                    } else {
-                        (rest, palette.accent)
-                    };
-                    let badge_bg =
-                        make_brush(ctx, ColorRgba::new(sem_col.r, sem_col.g, sem_col.b, 0.16))?;
-                    ctx.FillRoundedRectangle(&raw const rect, &badge_bg);
-                    // 放大作為主視覺時加大內距，圖示不至於撐滿整塊色塊
+                    // `icon:<名稱>[:<色調>][:plain]`：預設畫在淡色圓角色塊上（像 App 圖示）；
+                    // 加上 `plain` 時不畫色塊、圖形撐滿整個方框（例如天氣主圖示與溫度並排）
+                    let mut parts = rest.split(':');
+                    let icon_name = parts.next().unwrap_or_default();
+                    let mut sem_col = palette.accent;
+                    let mut plain = false;
+                    for part in parts {
+                        match part {
+                            "plain" => plain = true,
+                            "success" => sem_col = palette.success,
+                            "warning" => sem_col = palette.warning,
+                            "danger" => sem_col = palette.danger,
+                            "primary" => sem_col = palette.text_primary,
+                            "secondary" => sem_col = palette.text_secondary,
+                            _ => {}
+                        }
+                    }
                     let side = primitive.width.min(primitive.height);
-                    let pad = (side * if side > 60.0 { 0.30 } else { 0.20 }).max(2.0);
+                    let pad = if plain {
+                        0.0
+                    } else {
+                        let badge_bg =
+                            make_brush(ctx, ColorRgba::new(sem_col.r, sem_col.g, sem_col.b, 0.16))?;
+                        ctx.FillRoundedRectangle(&raw const rect, &badge_bg);
+                        // 放大作為主視覺時加大內距，圖示不至於撐滿整塊色塊
+                        (side * if side > 60.0 { 0.30 } else { 0.20 }).max(2.0)
+                    };
                     draw_vector_icon_on(
                         ctx,
                         gpu,
@@ -2122,17 +2315,23 @@ unsafe fn draw_radial_gauge(
     ratio: f32,
     value_text: &str,
     color: SemanticColor,
+    value_font_size: Option<f32>,
+    stroke_width: Option<f32>,
     palette: &ThemePalette,
     open_arc: bool,
 ) -> Result<(), RenderError> {
-    // 幾何：下方保留標籤列高度，圓環線寬依半徑連動（Apple 健身圓環比例）
+    // 幾何：下方保留標籤列高度；圓環線寬支援小工具自訂，預設採較纖細的 Apple Watch 比例（上限 12 DIP，FP-175）
     let label_band = if label.is_empty() { 0.0 } else { 18.0 };
     let avail = primitive.width.min(primitive.height - label_band);
-    let stroke_w = (avail * 0.105).clamp(5.0, 16.0);
+    let stroke_w = stroke_width
+        .filter(|w| w.is_finite())
+        .map_or_else(|| (avail * 0.092).clamp(5.0, 12.0), |w| w.clamp(3.0, 18.0));
     let radius = ((avail - stroke_w) * 0.5 - 1.0).max(14.0);
-    // 圓環內可容納文字的寬度與基準字級（隨環徑連動，大尺寸卡片不顯細弱）
-    let inner_width = (2.0 * (radius - stroke_w * 0.5) - 12.0).max(16.0);
-    let value_font = (radius * 0.42).clamp(12.0, 40.0);
+    // 圓環內可容納文字的寬度與基準字級（支援小工具指定，預設約直徑 22%，FP-162）
+    let inner_width = (2.0 * (radius - stroke_w * 0.5) - 10.0).max(16.0);
+    let value_font = value_font_size
+        .filter(|s| s.is_finite())
+        .map_or_else(|| (avail * 0.22).clamp(13.0, 42.0), |s| s.clamp(11.0, 56.0));
     let cx = primitive.x + primitive.width * 0.5;
     let cy = primitive.y + (primitive.height - label_band) * 0.5;
 
@@ -2216,7 +2415,8 @@ unsafe fn draw_radial_gauge(
         let (val_icon, val_text) = split_inline_icon(value_text);
         if let Some(icon_name) = val_icon {
             if val_text.is_empty() {
-                let isz = (radius * 0.92).clamp(16.0, 34.0);
+                // 圓環中央只放圖示時約佔環內徑 40%（Apple「電池」小工具的比例）：一眼認得出裝置，又不撐滿環內
+                let isz = (radius * 0.76).clamp(16.0, 36.0);
                 draw_vector_icon_on(
                     ctx,
                     gpu,
@@ -2465,25 +2665,22 @@ unsafe fn draw_sparkline_series(
         }
 
         let min_y = primitive.y + 1.0;
-        let max_y = bottom_y - 1.0;
-        let last_idx = coords.len() - 1;
-        for i in 0..last_idx {
-            let p0 = if i == 0 { coords[0] } else { coords[i - 1] };
-            let p1 = coords[i];
-            let p2 = coords[i + 1];
-            let p3 = if i + 2 <= last_idx {
-                coords[i + 2]
-            } else {
-                coords[last_idx]
-            };
-            // Catmull-Rom 轉三次貝茲控制點（張力係數 1/6，避免過衝）
+        let max_y = (bottom_y - 1.0).max(min_y);
+        // Fritsch–Carlson 單調三次插值：峰谷處切線為零（峰頂圓滑、沒有尖角），
+        // 各段保持單調，不會過衝出資料範圍（例如畫出低於零的值）
+        let tangents = monotone_tangents(&coords);
+        for (i, pair) in coords.windows(2).enumerate() {
+            let (p1, p2) = (pair[0], pair[1]);
+            let third = (p2.X - p1.X) / 3.0;
+            let m1 = tangents.get(i).copied().unwrap_or(0.0);
+            let m2 = tangents.get(i + 1).copied().unwrap_or(0.0);
             let cp1 = Vector2 {
-                X: p1.X + (p2.X - p0.X) / 6.0,
-                Y: (p1.Y + (p2.Y - p0.Y) / 6.0).clamp(min_y, max_y),
+                X: p1.X + third,
+                Y: (m1 * third + p1.Y).clamp(min_y, max_y),
             };
             let cp2 = Vector2 {
-                X: p2.X - (p3.X - p1.X) / 6.0,
-                Y: (p2.Y - (p3.Y - p1.Y) / 6.0).clamp(min_y, max_y),
+                X: p2.X - third,
+                Y: (-m2 * third + p2.Y).clamp(min_y, max_y),
             };
             let seg = D2D1_BEZIER_SEGMENT {
                 point1: cp1,
@@ -2513,11 +2710,16 @@ unsafe fn draw_sparkline_series(
             let stops = [
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
-                    color: to_d2d_color(ColorRgba::new(color.r, color.g, color.b, 0.26)),
+                    color: to_d2d_color(ColorRgba::new(color.r, color.g, color.b, 0.24)),
+                },
+                // 填色在折線下方約一半處就淡到接近透明，像 Apple 股市的面積圖，而不是實心色塊
+                D2D1_GRADIENT_STOP {
+                    position: 0.45,
+                    color: to_d2d_color(ColorRgba::new(color.r, color.g, color.b, 0.07)),
                 },
                 D2D1_GRADIENT_STOP {
-                    position: 0.7,
-                    color: to_d2d_color(ColorRgba::new(color.r, color.g, color.b, 0.05)),
+                    position: 0.85,
+                    color: to_d2d_color(ColorRgba::new(color.r, color.g, color.b, 0.0)),
                 },
                 D2D1_GRADIENT_STOP {
                     position: 1.0,
@@ -2530,10 +2732,16 @@ unsafe fn draw_sparkline_series(
                 D2D1_GAMMA_2_2,
                 D2D1_EXTEND_MODE_CLAMP,
             ) {
+                // 漸層從折線最高點起算往下淡出：數值長期偏高時填色也不會變成一整塊實心色
+                let crest_y = coords
+                    .iter()
+                    .map(|c| c.Y)
+                    .fold(bottom_y, f32::min)
+                    .min(bottom_y - 1.0);
                 let grad_props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                     startPoint: Vector2 {
                         X: primitive.x,
-                        Y: primitive.y,
+                        Y: crest_y,
                     },
                     endPoint: Vector2 {
                         X: primitive.x,
@@ -2557,17 +2765,16 @@ unsafe fn draw_sparkline_series(
             resources.round_stroke.as_ref(),
         );
 
-        // 最新資料點標記（僅主曲線）
-        if fill_area {
-            if let Some(&last_pt) = coords.last() {
-                let dot_brush = make_brush(ctx, color)?;
-                let dot = D2D1_ELLIPSE {
-                    point: last_pt,
-                    radiusX: 2.6,
-                    radiusY: 2.6,
-                };
-                ctx.FillEllipse(&raw const dot, &dot_brush);
-            }
+        // 最新資料點標記：主、次曲線都畫（次曲線略小），兩條線的樣式才一致
+        if let Some(&last_pt) = coords.last() {
+            let dot_brush = make_brush(ctx, color)?;
+            let radius = if fill_area { 2.6 } else { 2.2 };
+            let dot = D2D1_ELLIPSE {
+                point: last_pt,
+                radiusX: radius,
+                radiusY: radius,
+            };
+            ctx.FillEllipse(&raw const dot, &dot_brush);
         }
         Ok(())
     }
@@ -2693,16 +2900,368 @@ unsafe fn draw_text(
     }
 }
 
-/// 繪製卡片投影：`lift` 越大陰影越深、越下移、越擴散（卡片被拿起浮離桌面）。
+/// 繪製 Apple Weather 風格區間條（4.5 DIP 圓角底軌、漸層區間膠囊與選配目前位置白圓點，`FP-163`）。
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+unsafe fn draw_range_bar(
+    ctx: &ID2D1DeviceContext,
+    primitive: &DrawPrimitive,
+    start: f32,
+    end: f32,
+    marker: Option<f32>,
+    start_color: SemanticColor,
+    end_color: SemanticColor,
+    palette: &ThemePalette,
+) -> Result<(), RenderError> {
+    if !primitive.width.is_finite() || primitive.width < 4.0 {
+        return Ok(());
+    }
+    let start = if start.is_finite() { start } else { 0.0 };
+    let end = if end.is_finite() { end } else { start };
+    let marker = marker.filter(|m| m.is_finite());
+    let bar_h = 4.5_f32;
+    let bar_r = bar_h * 0.5;
+    let bar_y = primitive.y + (primitive.height - bar_h) * 0.5;
+    let track = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: primitive.x,
+            top: bar_y,
+            right: primitive.x + primitive.width,
+            bottom: bar_y + bar_h,
+        },
+        radiusX: bar_r,
+        radiusY: bar_r,
+    };
+    let s = start.min(end).clamp(0.0, 1.0);
+    let e = start.max(end).clamp(0.0, 1.0);
+    let seg_left = primitive.x + primitive.width * s;
+    let seg_right = (primitive.x + primitive.width * e)
+        .max(seg_left + bar_h)
+        .min(primitive.x + primitive.width);
+    let seg_left = seg_left.min((seg_right - bar_h).max(primitive.x));
+    let capsule = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: seg_left,
+            top: bar_y,
+            right: seg_right,
+            bottom: bar_y + bar_h,
+        },
+        radiusX: bar_r,
+        radiusY: bar_r,
+    };
+    // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
+    unsafe {
+        if palette.high_contrast {
+            let outline_brush = make_brush(ctx, palette.text_primary)?;
+            ctx.DrawRoundedRectangle(&raw const track, &outline_brush, 1.0, None);
+            let fill_brush = make_brush(ctx, palette.accent)?;
+            ctx.FillRoundedRectangle(&raw const capsule, &fill_brush);
+        } else {
+            let track_brush = make_brush(ctx, palette.gauge_track)?;
+            ctx.FillRoundedRectangle(&raw const track, &track_brush);
+            // Apple Weather 連續溫標漸層（依整條軌道 x 座標對齊色帶，確保同溫跨列色相一致）：
+            // 冷藍 → 柔薄荷綠 → 暖金黃 → 橘 → 珊瑚紅，避免過飽和螢光綠或相鄰度數跳色
+            let c_start = palette.resolve_semantic(start_color);
+            let c_end = palette.resolve_semantic(end_color);
+            let thermal_mint = ColorRgba::new(0.42, 0.80, 0.56, 1.0);
+            let thermal_gold = ColorRgba::new(0.98, 0.82, 0.28, 1.0);
+            let thermal_orange = ColorRgba::new(0.99, 0.56, 0.16, 1.0);
+            let thermal_coral = ColorRgba::new(0.98, 0.34, 0.24, 1.0);
+            let stops: Vec<D2D1_GRADIENT_STOP> = match (start_color, end_color) {
+                (SemanticColor::Accent, SemanticColor::Warning | SemanticColor::Danger) => vec![
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: to_d2d_color(ColorRgba::new(0.24, 0.72, 0.98, 1.0)),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.45,
+                        color: to_d2d_color(thermal_gold),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: to_d2d_color(if end_color == SemanticColor::Danger {
+                            thermal_coral
+                        } else {
+                            thermal_orange
+                        }),
+                    },
+                ],
+                (SemanticColor::Success, SemanticColor::Warning | SemanticColor::Danger) => vec![
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: to_d2d_color(thermal_mint),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.42,
+                        color: to_d2d_color(thermal_gold),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.78,
+                        color: to_d2d_color(thermal_orange),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: to_d2d_color(if end_color == SemanticColor::Danger {
+                            thermal_coral
+                        } else {
+                            thermal_orange
+                        }),
+                    },
+                ],
+                (SemanticColor::Warning, SemanticColor::Danger) => vec![
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: to_d2d_color(thermal_gold),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.55,
+                        color: to_d2d_color(thermal_orange),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: to_d2d_color(thermal_coral),
+                    },
+                ],
+                _ => vec![
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: to_d2d_color(c_start),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: to_d2d_color(c_end),
+                    },
+                ],
+            };
+            if let Some(grad) = linear_gradient_brush(
+                ctx,
+                &stops,
+                (primitive.x, bar_y),
+                (primitive.x + primitive.width, bar_y),
+            ) {
+                ctx.FillRoundedRectangle(&raw const capsule, &grad);
+            } else {
+                let fallback = make_brush(ctx, c_end)?;
+                ctx.FillRoundedRectangle(&raw const capsule, &fallback);
+            }
+        }
+
+        if let Some(m) = marker {
+            let mx = (primitive.x + primitive.width * m.clamp(0.0, 1.0))
+                .clamp(seg_left + bar_r, seg_right - bar_r);
+            let my = bar_y + bar_r;
+            let dot_r = 3.0_f32;
+            let halo = D2D1_ELLIPSE {
+                point: Vector2 { X: mx, Y: my },
+                radiusX: dot_r + 1.0,
+                radiusY: dot_r + 1.0,
+            };
+            let dot = D2D1_ELLIPSE {
+                point: Vector2 { X: mx, Y: my },
+                radiusX: dot_r,
+                radiusY: dot_r,
+            };
+            let halo_col = if palette.high_contrast {
+                palette.surface_bg_fallback
+            } else {
+                ColorRgba::new(0.0, 0.0, 0.0, 0.28)
+            };
+            let dot_col = if palette.high_contrast {
+                palette.text_primary
+            } else {
+                ColorRgba::new(1.0, 1.0, 1.0, 0.98)
+            };
+            let halo_brush = make_brush(ctx, halo_col)?;
+            let dot_brush = make_brush(ctx, dot_col)?;
+            ctx.FillEllipse(&raw const halo, &halo_brush);
+            ctx.FillEllipse(&raw const dot, &dot_brush);
+        }
+        Ok(())
+    }
+}
+
+/// 繪製走勢圖水平虛線參考格線（`FP-164`）：均勻分佈於圖區內部（例如 3 條即 25%／50%／75%），
+/// 不另畫實心底線以免與下方 `Divider` 疊成雙重平行線。
+unsafe fn draw_sparkline_grid(
+    ctx: &ID2D1DeviceContext,
+    resources: &PaintResourceCache,
+    primitive: &DrawPrimitive,
+    grid_lines: u8,
+    palette: &ThemePalette,
+) -> Result<(), RenderError> {
+    let lines = usize::from(grid_lines.clamp(1, 5));
+    let top_y = primitive.y + 2.0;
+    let bottom_y = (primitive.y + primitive.height - 2.0).max(top_y + 1.0);
+    let plot_w = (primitive.width - 2.0).max(1.0);
+    let dash_col = ColorRgba::new(
+        palette.separator.r,
+        palette.separator.g,
+        palette.separator.b,
+        if palette.high_contrast {
+            0.40
+        } else {
+            (palette.separator.a * 0.75).clamp(0.06, 0.16)
+        },
+    );
+    // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
+    unsafe {
+        let dash_brush = make_brush(ctx, dash_col)?;
+        #[allow(clippy::cast_precision_loss)]
+        let denom = (lines + 1) as f32;
+        #[allow(clippy::cast_precision_loss)]
+        for i in 1..=lines {
+            let t = (i as f32) / denom;
+            let y = top_y + (bottom_y - top_y) * t;
+            ctx.DrawLine(
+                Vector2 {
+                    X: primitive.x,
+                    Y: y,
+                },
+                Vector2 {
+                    X: primitive.x + plot_w,
+                    Y: y,
+                },
+                &dash_brush,
+                0.75,
+                resources.dashed_stroke.as_ref(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// 取得（必要時建立並快取）外擴區域扣除卡片超橢圓的外部遮罩幾何：
+/// 讓投影僅繪製於卡片之外，徹底杜絕半透明卡片內部滲入黑影。
+fn get_or_build_shadow_clip(
+    factory: &ID2D1Factory1,
+    resources: &mut PaintResourceCache,
+    card_shape: &ID2D1PathGeometry1,
+    (width, height): (f32, f32),
+    outset: f32,
+) -> Option<ID2D1PathGeometry1> {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let key = (
+        width.round().clamp(1.0, 4096.0) as u16,
+        height.round().clamp(1.0, 4096.0) as u16,
+        outset.round().clamp(1.0, 256.0) as u16,
+    );
+    if let Some(cached) = resources.shadow_clips.get(&key) {
+        return Some(cached.clone());
+    }
+    let pad = outset + 16.0;
+    let outer_rect = D2D_RECT_F {
+        left: -pad,
+        top: -pad,
+        right: width + pad,
+        bottom: height + pad,
+    };
+    // SAFETY: `factory` 與 `card_shape` 為有效 COM 物件；`CombineWithGeometry` 輸出至獨立新建 `PathGeometry`。
+    let clip = unsafe {
+        let outer = factory
+            .CreateRectangleGeometry(&raw const outer_rect)
+            .ok()?;
+        let path = factory.CreatePathGeometry().ok()?;
+        let sink = path.Open().ok()?;
+        let card_geom: ID2D1Geometry = card_shape.clone().into();
+        let combine_ok = outer
+            .CombineWithGeometry(&card_geom, D2D1_COMBINE_MODE_EXCLUDE, None, 0.25, &sink)
+            .is_ok();
+        let close_ok = sink.Close().is_ok();
+        if !combine_ok || !close_ok {
+            return None;
+        }
+        path
+    };
+    if resources.shadow_clips.len() >= 16 {
+        resources.shadow_clips.clear();
+    }
+    resources.shadow_clips.insert(key, clip.clone());
+    Some(clip)
+}
+
+/// 繪製卡片投影：以 Direct2D `CLSID_D2D1GaussianBlur` 依物理 DPI 對超橢圓遮罩做真高斯模糊並快取（`FP-166`），
+/// 再以「外框扣除卡片本體」遮罩裁切，確保半透明卡片內部乾淨透亮。
+#[allow(clippy::too_many_arguments)]
 unsafe fn draw_card_shadow(
     ctx: &ID2D1DeviceContext,
-    width: f32,
-    height: f32,
+    gpu: &SharedGpuDevice,
+    resources: &mut PaintResourceCache,
+    card_shape: &ID2D1PathGeometry1,
+    (width, height): (f32, f32),
     outset: f32,
+    dpi_scale: f32,
     lift: f32,
     base_alpha: f32,
+    light_card: bool,
 ) -> Result<(), RenderError> {
-    // 雙層投影：大範圍柔和的環境層撐起懸浮感，緊貼邊緣的接觸層交代卡片與桌面的距離
+    if let Some(bmp) = get_or_build_gaussian_shadow(
+        gpu,
+        resources,
+        card_shape,
+        (width, height),
+        outset,
+        dpi_scale,
+        light_card,
+    ) {
+        let clip_geom = get_or_build_shadow_clip(
+            &gpu.d2d_factory,
+            resources,
+            card_shape,
+            (width, height),
+            outset,
+        );
+        let expand = lift * 5.0;
+        let shift_y = lift * 6.0;
+        let dest = D2D_RECT_F {
+            left: -outset - expand,
+            top: -outset - expand + shift_y,
+            right: width + outset + expand,
+            bottom: height + outset + expand + shift_y,
+        };
+        let opacity = (base_alpha + 0.14 * lift).clamp(0.0, 1.0);
+        // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間；`bmp` 與 `ctx` 共用同一個 `ID2D1Device`。
+        unsafe {
+            if let Some(clip) = clip_geom {
+                let layer_params = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: dest,
+                    geometricMask: std::mem::ManuallyDrop::new(Some(clip.into())),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: 1.0,
+                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                    layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
+                };
+                ctx.PushLayer(&raw const layer_params, None);
+                ctx.DrawBitmap(
+                    &bmp,
+                    Some(&raw const dest),
+                    opacity,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+                ctx.PopLayer();
+                let mut owned = layer_params;
+                std::mem::ManuallyDrop::drop(&mut owned.geometricMask);
+                std::mem::ManuallyDrop::drop(&mut owned.opacityBrush);
+            } else {
+                ctx.DrawBitmap(
+                    &bmp,
+                    Some(&raw const dest),
+                    opacity,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            }
+        }
+        return Ok(());
+    }
+    // 軟體驅動或特效建立失敗時的安全降級路徑
+    let (contact_blur, contact_offset, contact_alpha, contact_steps) = if light_card {
+        (7.0, 2.0, base_alpha * 0.22, 6)
+    } else {
+        (4.0, 1.0, base_alpha * 0.5, 4)
+    };
     let ambient_blur = (26.0 + 8.0 * lift).min(outset - 2.0).max(2.0);
     // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
     unsafe {
@@ -2717,12 +3276,171 @@ unsafe fn draw_card_shadow(
         draw_shadow_layer(
             ctx,
             (width, height, CARD_CORNER_RADIUS_DIP),
-            4.0,
-            1.0,
-            base_alpha * 0.5,
-            4,
+            contact_blur,
+            contact_offset,
+            contact_alpha,
+            contact_steps,
         )
     }
+}
+
+/// 取得（必要時建立並快取）沿超橢圓外形的真高斯模糊投影位圖（依物理 DPI 繪製，環境層＋接觸層，`FP-166`）。
+#[allow(clippy::too_many_lines)]
+fn get_or_build_gaussian_shadow(
+    gpu: &SharedGpuDevice,
+    resources: &mut PaintResourceCache,
+    card_shape: &ID2D1PathGeometry1,
+    (width, height): (f32, f32),
+    outset: f32,
+    dpi_scale: f32,
+    light_card: bool,
+) -> Option<ID2D1Bitmap1> {
+    let scale = dpi_scale.clamp(0.75, 2.5);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let dpi_q = (scale * 4.0).round().clamp(3.0, 10.0) as u16;
+    let snapped_scale = f32::from(dpi_q) * 0.25;
+    let dpi = snapped_scale * 96.0;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let key = (
+        width.round().clamp(1.0, 4096.0) as u16,
+        height.round().clamp(1.0, 4096.0) as u16,
+        outset.round().clamp(1.0, 256.0) as u16,
+        dpi_q,
+        light_card,
+    );
+    if let Some(cached) = resources.shadow_bitmaps.get(&key) {
+        return Some(cached.clone());
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let bmp_w = ((width + 2.0 * outset) * snapped_scale)
+        .round()
+        .clamp(4.0, 4096.0) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let bmp_h = ((height + 2.0 * outset) * snapped_scale)
+        .round()
+        .clamp(4.0, 4096.0) as u32;
+    let bmp_props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: dpi,
+        dpiY: dpi,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+        ..Default::default()
+    };
+    let size = D2D_SIZE_U {
+        width: bmp_w,
+        height: bmp_h,
+    };
+    // SAFETY: 於獨立暫存 `ID2D1DeviceContext` 以目標 DPI 建立遮罩與模糊結果位圖（不干擾主畫布 `BeginDraw`），
+    // 成對執行 `BeginDraw`/`EndDraw`，產出的 `ID2D1Bitmap1` 與共享 `d2d_device` 綁定並可安全跨 context 繪製。
+    let shadow_bmp = unsafe {
+        let scratch = gpu
+            .d2d_device
+            .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+            .ok()?;
+        scratch.SetDpi(dpi, dpi);
+        let mask_bmp = scratch
+            .CreateBitmap(size, None, 0, &raw const bmp_props)
+            .ok()?;
+        let out_bmp = scratch
+            .CreateBitmap(size, None, 0, &raw const bmp_props)
+            .ok()?;
+        let blur = scratch.CreateEffect(&CLSID_D2D1GaussianBlur).ok()?;
+        let border_soft: u32 = 0;
+        let _ = blur.SetValue(
+            u32::try_from(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0).unwrap_or(2),
+            D2D1_PROPERTY_TYPE_UNKNOWN,
+            &border_soft.to_le_bytes(),
+        );
+        let opt_balanced: u32 =
+            u32::try_from(D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0).unwrap_or(1);
+        let _ = blur.SetValue(
+            u32::try_from(D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0).unwrap_or(1),
+            D2D1_PROPERTY_TYPE_UNKNOWN,
+            &opt_balanced.to_le_bytes(),
+        );
+
+        let clear = D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+        let shift_to_outset = Matrix3x2::translation(outset, outset);
+
+        // 先清空最終投影位圖
+        scratch.SetTarget(&out_bmp);
+        scratch.BeginDraw();
+        scratch.Clear(Some(&raw const clear));
+        scratch.EndDraw(None, None).ok()?;
+
+        // 雙層真高斯模糊（數值以 base_alpha = 1.0 正規化，實際繪製時以 DrawBitmap opacity 縮放）：
+        // 1. 環境層：柔和廣域懸浮感；2. 接觸層：貼合超橢圓四角輪廓、淺色卡更柔更淡
+        let ambient_sigma = ((outset - 8.0) * 0.34).clamp(4.0, 11.5);
+        let (contact_sigma, contact_y, contact_weight) = if light_card {
+            (3.2_f32, 2.0_f32, 0.24_f32)
+        } else {
+            (2.2_f32, 1.2_f32, 0.42_f32)
+        };
+        for (sigma, offset_y, weight) in [
+            (ambient_sigma, 7.0_f32, 0.72_f32),
+            (contact_sigma, contact_y, contact_weight),
+        ] {
+            // 解除前輪輸入綁定再將 mask_bmp 設為繪圖目標，遵守 Direct2D 資源綁定規範
+            blur.SetInput(0, None, true);
+            scratch.SetTarget(&mask_bmp);
+            scratch.BeginDraw();
+            scratch.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            scratch.Clear(Some(&raw const clear));
+            scratch.SetTransform(&raw const shift_to_outset);
+            let mask_brush = scratch
+                .CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: weight,
+                    },
+                    None,
+                )
+                .ok()?;
+            scratch.FillGeometry(card_shape, &mask_brush, None);
+            scratch.SetTransform(&Matrix3x2::identity());
+            scratch.EndDraw(None, None).ok()?;
+
+            // 執行真實高斯模糊並疊加至投影結果位圖
+            blur.SetInput(0, &mask_bmp, true);
+            let _ = blur.SetValue(
+                u32::try_from(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0).unwrap_or(0),
+                D2D1_PROPERTY_TYPE_UNKNOWN,
+                &sigma.to_le_bytes(),
+            );
+            let output_img = blur.GetOutput().ok()?;
+            scratch.SetTarget(&out_bmp);
+            scratch.BeginDraw();
+            scratch.DrawImage(
+                &output_img,
+                Some(&Vector2 {
+                    X: 0.0,
+                    Y: offset_y,
+                }),
+                None,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                D2D1_COMPOSITE_MODE_SOURCE_OVER,
+            );
+            scratch.EndDraw(None, None).ok()?;
+        }
+        blur.SetInput(0, None, true);
+        out_bmp
+    };
+
+    if resources.shadow_bitmaps.len() >= 16 {
+        resources.shadow_bitmaps.clear();
+    }
+    resources.shadow_bitmaps.insert(key, shadow_bmp.clone());
+    Some(shadow_bmp)
 }
 
 /// 以多層漸擴圓角矩形近似單一高斯投影層。
@@ -2934,8 +3652,9 @@ unsafe fn draw_gauge_value(
     base_font: f32,
     palette: &ThemePalette,
 ) -> Result<(), RenderError> {
-    const MIN_FONT: f32 = 10.0;
-    let weight = if base_font >= 26.0 { 500 } else { 600 };
+    const MIN_FONT: f32 = 11.0;
+    // 與卡片其他資料型主數字統一採 540 字重（FP-162）
+    let weight = 540_u16;
     let fit = |content: &str, font: f32| {
         let w = text_width(gpu, resources, content, font, weight, true);
         if w > inner_width {
@@ -2945,16 +3664,15 @@ unsafe fn draw_gauge_value(
         }
     };
     let single = fit(text, base_font);
-    // 「數值 單位」一律拆成大字數值 + 小字單位，同一排圓環的版式才會一致
+    // 「數值 單位」一律拆成大字數值（約直徑 22%、540 字重）+ 小字單位（11.5 DIP 次要色），同一排圓環版式一致
     let split = text
         .rsplit_once(' ')
         .filter(|(number, unit)| !number.contains(' ') && !unit.is_empty());
-    let _ = single;
     // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
     unsafe {
         if let Some((number, unit)) = split {
-            let number_font = fit(number, base_font * 0.9).max(MIN_FONT);
-            let unit_font = (number_font * 0.5).clamp(9.0, 12.0);
+            let number_font = fit(number, base_font).max(MIN_FONT);
+            let unit_font = (number_font * 0.48).clamp(11.5, 13.0);
             let top = cy - f32::midpoint(number_font * 1.2, unit_font * 1.25);
             draw_text(
                 ctx,
@@ -3014,6 +3732,47 @@ unsafe fn draw_gauge_value(
             )
         }
     }
+}
+
+/// Fritsch–Carlson 單調三次插值的各點切線（dy/dx）。
+///
+/// 相鄰兩段斜率異號或任一為零（峰、谷、平台）時切線為零；其餘取加權調和平均，
+/// 保證每一段曲線都落在兩端點的縱座標之間。
+fn monotone_tangents(points: &[Vector2]) -> Vec<f32> {
+    let slope = |a: Vector2, b: Vector2| {
+        let dx = b.X - a.X;
+        if dx.abs() < f32::EPSILON {
+            0.0
+        } else {
+            (b.Y - a.Y) / dx
+        }
+    };
+    let n = points.len();
+    let mut tangents = vec![0.0; n];
+    if n < 2 {
+        return tangents;
+    }
+    tangents[0] = slope(points[0], points[1]);
+    tangents[n - 1] = slope(points[n - 2], points[n - 1]);
+    for k in 1..n - 1 {
+        let (prev, cur, next) = (points[k - 1], points[k], points[k + 1]);
+        let (d0, d1) = (slope(prev, cur), slope(cur, next));
+        if d0 * d1 <= 0.0 {
+            continue;
+        }
+        let (h0, h1) = (cur.X - prev.X, next.X - cur.X);
+        tangents[k] = 3.0 * (h0 + h1) / ((2.0 * h1 + h0) / d0 + (h1 + 2.0 * h0) / d1);
+    }
+    // 端點切線不可與相鄰段反向，也不可陡於該段的三倍（否則第一段會過衝）
+    for (k, neighbour) in [(0, 1), (n - 1, n - 2)] {
+        let d = slope(points[k.min(neighbour)], points[k.max(neighbour)]);
+        if tangents[k] * d <= 0.0 {
+            tangents[k] = 0.0;
+        } else if tangents[k].abs() > 3.0 * d.abs() {
+            tangents[k] = 3.0 * d;
+        }
+    }
+    tangents
 }
 
 /// 對齊裝置像素。
@@ -4062,5 +4821,117 @@ mod tests {
         assert!(bytes.len() > 100);
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn warp_offscreen_renders_apple_primitives_and_gaussian_shadow() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut renderer = OffscreenRenderer::new(&gpu);
+
+        let ui = UiNode::VStack {
+            gap: 10.0,
+            padding: 16.0,
+            children: vec![
+                UiNode::Text {
+                    content: "Apple 元件測試".to_string(),
+                    size: 13.0,
+                    weight: 600,
+                    color: SemanticColor::Primary,
+                    tabular_nums: false,
+                    ellipsis: true,
+                },
+                UiNode::divider(),
+                UiNode::HStack {
+                    gap: 12.0,
+                    padding: 0.0,
+                    children: vec![
+                        UiNode::RingGauge {
+                            label: String::new(),
+                            ratio: 0.72,
+                            value_text: "25:00".to_string(),
+                            color: SemanticColor::Accent,
+                        }
+                        .with_value_font_size(28.0)
+                        .with_stroke_width(10.0),
+                        UiNode::v_divider(),
+                        UiNode::VStack {
+                            gap: 8.0,
+                            padding: 0.0,
+                            children: vec![
+                                UiNode::temp_range_bar(18.0, 29.0, 14.0, 32.0, Some(25.0)),
+                                UiNode::Sparkline {
+                                    points: vec![0.1, 0.35, 0.55, 0.42, 0.78, 0.65],
+                                    secondary: None,
+                                    auto_scale: false,
+                                    color: SemanticColor::Accent,
+                                }
+                                .with_grid_lines(3),
+                                UiNode::Button {
+                                    action_id: "play".to_string(),
+                                    label: String::new(),
+                                    icon: Some("play:primary".to_string()),
+                                }
+                                .with_size_hint(42.0),
+                            ],
+                        },
+                    ],
+                },
+            ],
+        };
+
+        let mut packet = RenderPacket::from_tree(336.0, 336.0, 1.0, ThemeMode::Light, (0, 0), &ui);
+        packet.outset_dip = 24.0;
+        let frame = renderer
+            .render_to_frame(&gpu, &packet, None)
+            .expect("WARP render with new primitives succeeds");
+
+        assert_eq!(frame.width_px, 384);
+        assert_eq!(frame.height_px, 384);
+        // 確認走了真實 CLSID_D2D1GaussianBlur 路徑並成功寫入投影快取
+        assert_eq!(
+            renderer.resources.shadow_bitmaps.len(),
+            1,
+            "Gaussian blur shadow bitmap should be cached"
+        );
+        // 確認卡片下方外擴區域有柔和投影 alpha（非 0 且非不透明）
+        let below_card = frame.pixel_bgra(192, 366).expect("shadow pixel");
+        assert!(
+            below_card.3 > 4 && below_card.3 < 140,
+            "expected soft gaussian shadow below card, got alpha={}",
+            below_card.3
+        );
+        // 卡片半透明材質（亮色 fallback 0.90 疊合投影底色仍在半透明範圍內）
+        let card_bg = frame.pixel_bgra(40, 40).expect("interior pixel");
+        assert!(
+            card_bg.3 >= 200 && card_bg.3 <= 248,
+            "expected translucent light card surface, got alpha={}",
+            card_bg.3
+        );
+    }
+
+    #[test]
+    fn monotone_curve_never_leaves_each_segment_range() {
+        let pts: Vec<Vector2> = [10.0_f32, 80.0, 12.0, 12.0, 60.0, 5.0]
+            .iter()
+            .enumerate()
+            .map(|(i, &y)| Vector2 {
+                #[allow(clippy::cast_precision_loss)]
+                X: i as f32 * 20.0,
+                Y: y,
+            })
+            .collect();
+        let m = monotone_tangents(&pts);
+        // 峰與谷的切線為零：峰頂圓滑
+        assert!(m[1].abs() < 1e-6 && m[2].abs() < 1e-6 && m[4].abs() < 1e-6);
+        for (i, pair) in pts.windows(2).enumerate() {
+            let third = (pair[1].X - pair[0].X) / 3.0;
+            let (lo, hi) = (pair[0].Y.min(pair[1].Y), pair[0].Y.max(pair[1].Y));
+            for cy in [m[i] * third + pair[0].Y, -m[i + 1] * third + pair[1].Y] {
+                assert!(
+                    cy >= lo - 1e-3 && cy <= hi + 1e-3,
+                    "第 {i} 段控制點 {cy} 超出 {lo}..{hi}"
+                );
+            }
+        }
     }
 }

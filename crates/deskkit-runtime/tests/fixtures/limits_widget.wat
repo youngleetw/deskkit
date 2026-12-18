@@ -56,7 +56,7 @@
     (func (export "on-action") (param i32 i32 i32 i32 i32) (result i32) (i32.const 0))
     ;; list<ui-node>：位址 32 起為 (ptr, len)。依 frame-context 的 timestamp-ms（第 7 個參數）：
     ;;   2      => 600 個全零節點（全零的 ui-node 是合法的 vstack）：超過節點數上限
-    ;;   3      => 成長到 8 MiB 並宣稱回傳 100000 個節點：超過 hostcall fuel，宿主配置前就中止
+    ;;   3      => 成長到 8 MiB 並宣稱回傳 75000 個節點：超過 hostcall fuel，宿主配置前就中止
     ;;   >= 100 => 成長到 8 MiB，對整段記憶體 memory.fill (timestamp - 100) 次後回傳空清單
     ;;             （模擬很慢的呼叫；測試時把 fuel 放到無上限，只留牆鐘期限與慢呼叫預算）
     ;;   其他   => 空清單
@@ -64,6 +64,7 @@
       (local $n i64)
       (if (i64.eq (local.get 6) (i64.const 2))
         (then
+          (drop (memory.grow (i32.const 1)))
           (i32.store (i32.const 32) (i32.const 4096))
           (i32.store (i32.const 36) (i32.const 600))
           (return (i32.const 32))))
@@ -71,7 +72,7 @@
         (then
           (drop (memory.grow (i32.sub (i32.const 128) (memory.size))))
           (i32.store (i32.const 32) (i32.const 4096))
-          (i32.store (i32.const 36) (i32.const 100000))
+          (i32.store (i32.const 36) (i32.const 75000))
           (return (i32.const 32))))
       (if (i64.ge_u (local.get 6) (i64.const 100))
         (then
@@ -101,7 +102,7 @@
   (export $widget-size "widget-size" (type $widget-size'))
   (type $theme-mode' (enum "light" "dark" "tinted" "high-contrast"))
   (export $theme-mode "theme-mode" (type $theme-mode'))
-  (type $semantic-color' (enum "primary" "secondary" "accent" "success" "warning" "danger"))
+  (type $semantic-color' (enum "primary" "secondary" "accent" "success" "warning" "danger" "tertiary" "purple"))
   (export $semantic-color "semantic-color" (type $semantic-color'))
   (type $align-mode' (enum "start" "center" "end" "stretch"))
   (export $align-mode "align-mode" (type $align-mode'))
@@ -117,25 +118,32 @@
   (export $text-props "text-props" (type $text-props'))
   (type $ring-props' (record
     (field "label" string) (field "ratio" f32) (field "value-text" string)
-    (field "color" $semantic-color)))
+    (field "color" $semantic-color) (field "value-font-size" (option f32))
+    (field "stroke-width" (option f32))))
   (export $ring-props "ring-props" (type $ring-props'))
   (type $progress-props' (record
     (field "label" string) (field "ratio" f32) (field "value-text" string)
     (field "color" $semantic-color)))
   (export $progress-props "progress-props" (type $progress-props'))
+  (type $range-bar-props' (record
+    (field "start" f32) (field "end" f32) (field "marker" (option f32))
+    (field "start-color" $semantic-color) (field "end-color" $semantic-color)))
+  (export $range-bar-props "range-bar-props" (type $range-bar-props'))
   (type $sparkline-props' (record
     (field "primary" (list f32)) (field "secondary" (option (list f32)))
-    (field "auto-scale" bool) (field "color" $semantic-color)))
+    (field "auto-scale" bool) (field "color" $semantic-color) (field "grid-lines" u8)))
   (export $sparkline-props "sparkline-props" (type $sparkline-props'))
   (type $button-props' (record
-    (field "action-id" string) (field "label" string) (field "icon" (option string))))
+    (field "action-id" string) (field "label" string) (field "icon" (option string))
+    (field "size-hint" (option f32))))
   (export $button-props "button-props" (type $button-props'))
   (type $image-props' (record (field "asset-id" string) (field "corner-radius" f32)))
   (export $image-props "image-props" (type $image-props'))
   (type $node-kind' (variant
     (case "vstack") (case "hstack") (case "grid" u8) (case "spacer")
     (case "text" $text-props) (case "ring-gauge" $ring-props) (case "arc-gauge" $ring-props)
-    (case "progress-bar" $progress-props) (case "sparkline" $sparkline-props)
+    (case "progress-bar" $progress-props) (case "range-bar" $range-bar-props)
+    (case "divider" bool) (case "sparkline" $sparkline-props)
     (case "button" $button-props) (case "image" $image-props)))
   (export $node-kind "node-kind" (type $node-kind'))
   (type $ui-node' (record

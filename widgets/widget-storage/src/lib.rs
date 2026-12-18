@@ -31,6 +31,9 @@ pub struct StorageWidget {
 /// 宿主推送內容沒變的完整設定時，不把卡片上切換過的狀態改回去。
 const ACTION_MIRRORED_KEYS: &[&str] = &["show_free", "display_style"];
 
+/// 圓環中央百分比的語意標籤：各尺寸的圓環一律畫已使用比例，以此寫在環內百分比下方一行。
+const USED_LABEL: &str = "已使用";
+
 impl StorageWidget {
     /// 依磁碟已使用百分比判定語意警示色（超過 95% 紅、85% 至 95% 橘、其餘強調色）。
     #[must_use]
@@ -230,6 +233,24 @@ fn hero_value(bytes: u64, size: f32) -> UiNode {
     }
 }
 
+/// 圓環下方標籤的字級 (DIP)（宿主繪製圓環標籤所用字級）。
+const RING_LABEL_SIZE: f32 = 11.5;
+/// 2×2 圓環下方標籤可用的寬度 (DIP)：內容寬 128 DIP，留一點餘裕。
+const SMALL_RING_LABEL_WIDTH: f32 = 124.0;
+
+/// 估算文字寬度 (DIP)：全形字約 1 個字級寬，空白與間隔點約 0.3、數字約 0.56、英文字母約 0.62。
+fn estimated_width(text: &str, size: f32) -> f32 {
+    text.chars()
+        .map(|c| match c {
+            ' ' | '·' | '.' | '/' => 0.3,
+            '0'..='9' => 0.56,
+            c if c.is_ascii() => 0.62,
+            _ => 1.0,
+        })
+        .sum::<f32>()
+        * size
+}
+
 /// 只佔內容高度的直欄：包在橫列內，不參與父直欄的剩餘空間分配。
 fn hug_column(gap: f32, children: Vec<UiNode>) -> UiNode {
     UiNode::HStack {
@@ -316,19 +337,36 @@ impl StorageWidget {
         }
     }
 
+    /// 已使用百分比（`0.0..=100.0`）：一律由 `used_bytes / total_bytes` 計算，
+    /// 與卡面上的容量文字出自同一組數字（遙測的 `used_pct` 可能與位元組數有捨入或時間差）；
+    /// 總容量為 0 時才退回遙測的 `used_pct`。
+    fn used_pct(vol: &DiskVolumeSnapshot) -> f32 {
+        if vol.total_bytes == 0 {
+            return vol.used_pct.clamp(0.0, 100.0);
+        }
+        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+        let pct = (vol.used_bytes as f64 / vol.total_bytes as f64 * 100.0) as f32;
+        pct.clamp(0.0, 100.0)
+    }
+
     /// 已使用比例（`0.0..=1.0`）：圓環與橫條的唯一語意，不隨文字口徑改變。
     fn used_ratio(vol: &DiskVolumeSnapshot) -> f32 {
-        (vol.used_pct / 100.0).clamp(0.0, 1.0)
+        Self::used_pct(vol) / 100.0
+    }
+
+    /// 依已使用比例決定的語意色（見 [`Self::usage_color`]）。
+    fn used_color(vol: &DiskVolumeSnapshot) -> SemanticColor {
+        Self::usage_color(Self::used_pct(vol))
     }
 
     fn used_pct_text(vol: &DiskVolumeSnapshot) -> String {
-        format!("{:.0}%", Self::used_ratio(vol) * 100.0)
+        format!("{:.0}%", Self::used_pct(vol))
     }
 
-    /// 「已使用 93%  ·  可用 7%」：兩個百分比取自同一筆已使用比例，相加恆為 100%。
-    fn usage_summary(vol: &DiskVolumeSnapshot) -> String {
-        let used = (Self::used_ratio(vol) * 100.0).round();
-        format!("已使用 {used:.0}%  ·  可用 {:.0}%", 100.0 - used)
+    /// 圓環中央文字「73% 已使用」：宿主把「數值 單位」拆成大字百分比與其下一行次要色小字，
+    /// 各尺寸的「已使用」因此都在環內同一位置。
+    fn ring_value_text(vol: &DiskVolumeSnapshot) -> String {
+        format!("{} {USED_LABEL}", Self::used_pct_text(vol))
     }
 
     /// 「9 GB 可用」／「90 GB 已使用」：依目前口徑帶標籤的容量文字。
@@ -338,6 +376,29 @@ impl StorageWidget {
             Self::format_bytes(self.metric_bytes(vol)),
             self.metric_label()
         )
+    }
+
+    /// 2×2 圓環下方的說明（「已使用」已寫在環內百分比下方，環下不再重複）。
+    ///
+    /// 口徑為已使用時寫「141 / 199 GB」；
+    /// 口徑為可用時寫「可用 58 GB · 共 199 GB」，放不下就只寫「可用 58 GB」。
+    fn ring_caption(&self, vol: &DiskVolumeSnapshot) -> String {
+        if !self.show_free_space {
+            return format_pair(vol.used_bytes, vol.total_bytes);
+        }
+        let free = format!("可用 {}", Self::format_bytes(vol.free_bytes));
+        let full = format!("{free} · 共 {}", Self::format_bytes(vol.total_bytes));
+        if estimated_width(&full, RING_LABEL_SIZE) <= SMALL_RING_LABEL_WIDTH {
+            full
+        } else {
+            free
+        }
+    }
+
+    /// 2×2 圓環：環內為百分比與其下一行「已使用」（同其他尺寸），
+    /// 容量說明在圓環下方（見 [`Self::ring_caption`]）。
+    fn small_ring(&self, vol: &DiskVolumeSnapshot) -> UiNode {
+        Self::ring(vol, self.ring_caption(vol))
     }
 
     /// 與主數字互補的一行說明（主數字為可用時補「已使用 90 / 99 GB」，反之補可用）。
@@ -362,13 +423,14 @@ impl StorageWidget {
         (metric, total, ratio.clamp(0.0, 1.0))
     }
 
-    /// 已使用比例圓環（中央為已使用百分比）。
+    /// 已使用比例圓環：中央為已使用百分比，其下一行次要色「已使用」（見 [`Self::ring_value_text`]）；
+    /// `label` 為環下說明（空字串時不佔環下標籤列）。
     fn ring(vol: &DiskVolumeSnapshot, label: String) -> UiNode {
         UiNode::RingGauge {
             label,
             ratio: Self::used_ratio(vol),
-            value_text: Self::used_pct_text(vol),
-            color: Self::usage_color(vol.used_pct),
+            value_text: Self::ring_value_text(vol),
+            color: Self::used_color(vol),
         }
     }
 
@@ -378,10 +440,7 @@ impl StorageWidget {
             // 標題橫跨圓環上方，間距略大於一般列距，圓環頂端才不會貼著標題
             gap: 8.0,
             padding: 16.0,
-            children: vec![
-                title_text(drive_heading(vol)),
-                Self::ring(vol, self.metric_caption(vol)),
-            ],
+            children: vec![title_text(drive_heading(vol)), self.small_ring(vol)],
         }
     }
 
@@ -392,18 +451,12 @@ impl StorageWidget {
             detail_row("可用", Self::format_bytes(vol.free_bytes)),
             detail_row("總容量", Self::format_bytes(vol.total_bytes)),
         ];
-        let ring_column = UiNode::VStack {
-            gap: 0.0,
-            padding: 0.0,
-            children: vec![Self::ring(vol, String::new())],
-        };
+        // 圓環一律畫已使用比例：各尺寸都把「已使用」寫在環內百分比下方（宿主把「數值 單位」
+        // 拆成兩行），旁邊的大數字即使是可用容量也不會被誤讀成環內的數字；環下不再另起一行
+        let used_ring = || Self::ring(vol, String::new());
         match size {
             WidgetSize::Large4x4 => {
-                // 圓環下不再附口徑說明：明細列已列出已使用／可用／總容量
-                let mut children = vec![
-                    title_text(drive_heading(vol)),
-                    Self::ring(vol, String::new()),
-                ];
+                let mut children = vec![title_text(drive_heading(vol)), used_ring()];
                 children.extend(details);
                 UiNode::VStack {
                     gap: 8.0,
@@ -413,9 +466,9 @@ impl StorageWidget {
             }
             WidgetSize::XLarge6x4 => {
                 // 標題在卡片左上（圓環欄頂端），圓環下方墊一行與標題等高的空白，
-                // 圓環因此落在卡片垂直中線上；右欄「口徑標籤、大數字、明細、已使用比例條與摘要」
-                // 貼成一組，上下各一個彈性間隔，同樣置中於卡片中線，右欄不留大塊空白。
-                // 明細不重複大數字的口徑，只列另一項與總容量
+                // 圓環因此落在卡片垂直中線上；右欄「口徑標籤、大數字與明細」貼成一組，
+                // 上下各一個彈性間隔，同樣置中於卡片中線。已使用比例只由左側圓環表達，
+                // 不再另畫一條重複的比例條。明細不重複大數字的口徑，只列另一項與總容量
                 let other = if self.show_free_space {
                     detail_row_sized("已使用", Self::format_bytes(vol.used_bytes), 13.0)
                 } else {
@@ -433,19 +486,6 @@ impl StorageWidget {
                         ],
                     ),
                     hug_column(10.0, vec![other, total]),
-                    // 全寬的已使用比例條（顏色依既有門檻），條下為實際百分比摘要
-                    hug_column(
-                        2.0,
-                        vec![
-                            UiNode::ProgressBar {
-                                label: String::new(),
-                                ratio: Self::used_ratio(vol),
-                                value_text: String::new(),
-                                color: Self::usage_color(vol.used_pct),
-                            },
-                            UiNode::caption(Self::usage_summary(vol), 12.0, true),
-                        ],
-                    ),
                     UiNode::Spacer,
                 ];
                 UiNode::HStack {
@@ -457,32 +497,40 @@ impl StorageWidget {
                             padding: 0.0,
                             children: vec![
                                 title_text(drive_heading(vol)),
-                                Self::ring(vol, String::new()),
+                                used_ring(),
                                 title_text(" "),
                             ],
                         },
                         UiNode::VStack {
-                            gap: 8.0,
+                            gap: 14.0,
                             padding: 0.0,
                             children: info,
                         },
                     ],
                 }
             }
-            WidgetSize::Small2x2 | WidgetSize::Medium4x2 => UiNode::HStack {
-                gap: 16.0,
+            // 與其他小工具一致：標題獨佔卡片左上的整寬標題列，其下左圓環、右明細（整組垂直置中）
+            WidgetSize::Small2x2 | WidgetSize::Medium4x2 => UiNode::VStack {
+                gap: 8.0,
                 padding: 16.0,
                 children: vec![
-                    ring_column,
-                    UiNode::VStack {
-                        gap: 2.0,
+                    title_text(drive_heading(vol)),
+                    UiNode::HStack {
+                        gap: 16.0,
                         padding: 0.0,
                         children: vec![
-                            title_text(drive_heading(vol)),
-                            hero_value(self.metric_bytes(vol), 34.0),
-                            UiNode::caption(self.metric_label(), 12.0, false),
-                            UiNode::Spacer,
-                            UiNode::caption(self.complement_caption(vol), 11.0, true),
+                            used_ring(),
+                            UiNode::VStack {
+                                gap: 2.0,
+                                padding: 0.0,
+                                children: vec![
+                                    UiNode::Spacer,
+                                    hero_value(self.metric_bytes(vol), 34.0),
+                                    UiNode::caption(self.metric_label(), 12.0, false),
+                                    UiNode::caption(self.complement_caption(vol), 11.0, true),
+                                    UiNode::Spacer,
+                                ],
+                            },
                         ],
                     },
                 ],
@@ -505,7 +553,7 @@ impl StorageWidget {
             label: drive_title(vol),
             ratio: Self::used_ratio(vol),
             value_text,
-            color: Self::usage_color(vol.used_pct),
+            color: Self::used_color(vol),
         }
     }
 
@@ -535,7 +583,7 @@ impl StorageWidget {
                     label: String::new(),
                     ratio: Self::used_ratio(vol),
                     value_text: String::new(),
-                    color: Self::usage_color(vol.used_pct),
+                    color: Self::used_color(vol),
                 },
                 UiNode::HStack {
                     gap: 8.0,
@@ -627,7 +675,8 @@ impl StorageWidget {
                 }
             }
             WidgetSize::Small2x2 | WidgetSize::Medium4x2 => {
-                // 右欄較窄：數值只放百分比，避免名稱與容量互相擠壓裁切
+                // 右欄較窄：數值只放百分比（明寫「已使用」，與左側可用容量大數字不混淆），
+                // 避免名稱與容量互相擠壓裁切
                 let rows: Vec<UiNode> = self
                     .volumes
                     .iter()
@@ -635,8 +684,8 @@ impl StorageWidget {
                     .map(|vol| UiNode::ProgressBar {
                         label: drive_title(vol),
                         ratio: Self::used_ratio(vol),
-                        value_text: Self::used_pct_text(vol),
-                        color: Self::usage_color(vol.used_pct),
+                        value_text: format!("{USED_LABEL} {}", Self::used_pct_text(vol)),
+                        color: Self::used_color(vol),
                     })
                     .collect();
                 UiNode::HStack {
@@ -674,6 +723,7 @@ impl StorageWidget {
             .volumes
             .iter()
             .take(max_items)
+            // 「已使用」已在環內百分比下方，環下只標磁碟名稱
             .map(|vol| Self::ring(vol, drive_title(vol)))
             .collect();
         // 以等高的橫列排圓環（每列至多 `cols` 個），磁碟數較少時圓環自然放大
@@ -813,6 +863,7 @@ mod tests {
         };
         assert!(single.on_telemetry(&one));
         let small = FrameContext::for_size(WidgetSize::Small2x2, ThemeMode::Dark, 1.0);
+        // 2×2：「已使用」與其他尺寸一樣寫在環內百分比下方，環下只寫容量（不重複「已使用」）
         assert!(
             single
                 .on_render(&small)
@@ -821,11 +872,20 @@ mod tests {
                 .any(|n| matches!(
                     &n.kind,
                     deskkit_sdk::FlatNodeKind::RingGauge { label, value_text, .. }
-                        if label == "69 GB 已使用" && value_text == "69%"
+                        if label == "69 / 100 GB" && value_text == "69% 已使用"
                 ))
         );
+        let tib = gib * 1024;
+        let huge = DiskVolumeSnapshot {
+            mount: "D:\\".to_string(),
+            used_bytes: tib * 31 / 2,
+            total_bytes: tib * 16 - gib * 10,
+            free_bytes: tib / 2 - gib * 10,
+            used_pct: 97.0,
+        };
+        assert_eq!(single.ring_caption(&huge), "15.50 / 15.99 TB");
 
-        // 切換為「可用」口徑：圓環仍為已使用 69%，只有文字改為可用容量
+        // 切換為「可用」口徑：圓環仍為已使用 69%，環下改寫可用容量與總容量
         assert!(single.on_action("toggle_metric"));
         assert!(
             single
@@ -835,9 +895,139 @@ mod tests {
                 .any(|n| matches!(
                     &n.kind,
                     deskkit_sdk::FlatNodeKind::RingGauge { label, value_text, ratio, .. }
-                        if label == "31 GB 可用" && value_text == "69%" && *ratio > 0.68
+                        if label == "可用 31 GB · 共 100 GB"
+                            && value_text == "69% 已使用"
+                            && *ratio > 0.68
                 ))
         );
+        // 放不下總容量時只寫可用容量
+        assert!(
+            estimated_width("可用 31 GB · 共 100 GB", RING_LABEL_SIZE) <= SMALL_RING_LABEL_WIDTH
+        );
+        assert!(
+            estimated_width("可用 1.85 TB · 共 15.99 TB", RING_LABEL_SIZE) > SMALL_RING_LABEL_WIDTH
+        );
+        // 較大尺寸：大數字是可用容量；「已使用」一律寫在環內百分比下方，環外沒有重複的標籤
+        for size in [
+            WidgetSize::Medium4x2,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ] {
+            let flat = single
+                .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+                .to_flat_nodes();
+            assert!(
+                flat.iter().any(|n| matches!(
+                    &n.kind,
+                    deskkit_sdk::FlatNodeKind::RingGauge { label, value_text, .. }
+                        if label.is_empty() && value_text == "69% 已使用"
+                )),
+                "{size:?}"
+            );
+        }
+    }
+
+    /// 百分比一律由 `used_bytes / total_bytes` 計算，與卡面的容量文字一致：
+    /// 遙測寫 73%，但 144 / 199 GB 實為 72.4%，卡面顯示 72%；總容量為 0 時才退回遙測值。
+    #[test]
+    fn percent_is_derived_from_the_same_bytes_as_the_captions() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let vol = |used: u64, total: u64, pct: f32| DiskVolumeSnapshot {
+            mount: "C:\\".to_string(),
+            used_bytes: used,
+            total_bytes: total,
+            free_bytes: total.saturating_sub(used),
+            used_pct: pct,
+        };
+        let mismatched = vol(144 * gib, 199 * gib, 73.0);
+        assert_eq!(StorageWidget::used_pct_text(&mismatched), "72%");
+        assert!((StorageWidget::used_ratio(&mismatched) - 144.0 / 199.0).abs() < 1e-4);
+        let unknown = vol(0, 0, 41.0);
+        assert_eq!(StorageWidget::used_pct_text(&unknown), "41%");
+        // 顏色門檻同樣依位元組計算：遙測 84% 但實為 86% 時為警告色
+        let near = vol(86 * gib, 100 * gib, 84.0);
+        assert_eq!(StorageWidget::used_color(&near), SemanticColor::Warning);
+
+        let mut widget = StorageWidget::default();
+        assert!(widget.on_init("").is_ok());
+        assert!(widget.on_telemetry(&MaskedTelemetryBatch {
+            timestamp_ms: 1_000,
+            disk: Some(DiskSnapshot {
+                volumes: vec![mismatched],
+            }),
+            ..MaskedTelemetryBatch::default()
+        }));
+        for size in [
+            WidgetSize::Small2x2,
+            WidgetSize::Medium4x2,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ] {
+            for style in ["ring_hero", "minimal_cards"] {
+                assert!(
+                    widget
+                        .on_config_changed(&format!("display_style = {style}"))
+                        .is_ok()
+                );
+                let flat = widget
+                    .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+                    .to_flat_nodes();
+                let values: Vec<&str> = flat
+                    .iter()
+                    .filter_map(|n| match &n.kind {
+                        deskkit_sdk::FlatNodeKind::RingGauge { value_text, .. } => {
+                            Some(value_text.as_str())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(values, ["72% 已使用"], "{size:?} {style}");
+            }
+        }
+    }
+
+    #[test]
+    fn medium_single_volume_puts_title_in_top_left_row() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let mut widget = StorageWidget::default();
+        assert!(widget.on_init("").is_ok());
+        assert!(widget.on_telemetry(&MaskedTelemetryBatch {
+            timestamp_ms: 1_000,
+            disk: Some(DiskSnapshot {
+                volumes: vec![DiskVolumeSnapshot {
+                    mount: "C:\\".to_string(),
+                    used_bytes: 143 * gib,
+                    total_bytes: 199 * gib,
+                    free_bytes: 56 * gib,
+                    used_pct: 72.0,
+                }],
+            }),
+            ..MaskedTelemetryBatch::default()
+        }));
+        let flat = widget
+            .on_render(&FrameContext::for_size(
+                WidgetSize::Medium4x2,
+                ThemeMode::Dark,
+                1.0,
+            ))
+            .to_flat_nodes();
+        // 根直欄：[標題, 橫列[圓環, 明細直欄]]
+        let root_children: Vec<_> = flat.iter().filter(|n| n.parent == Some(0)).collect();
+        assert!(matches!(flat[0].kind, deskkit_sdk::FlatNodeKind::VStack));
+        assert_eq!(root_children.len(), 2);
+        assert!(matches!(
+            &root_children[0].kind,
+            deskkit_sdk::FlatNodeKind::Text { content, size, weight: 600, .. }
+                if content == "本機磁碟 (C:)" && (*size - 13.0).abs() < 0.01
+        ));
+        let row = root_children[1].id;
+        let row_children: Vec<_> = flat.iter().filter(|n| n.parent == Some(row)).collect();
+        assert!(matches!(
+            row_children.as_slice(),
+            [ring, column]
+                if matches!(ring.kind, deskkit_sdk::FlatNodeKind::RingGauge { .. })
+                    && matches!(column.kind, deskkit_sdk::FlatNodeKind::VStack)
+        ));
     }
 
     #[test]
@@ -904,14 +1094,23 @@ mod tests {
             ("已使用", "可用")
         };
         assert_eq!((count(hero), count(other), count("總容量")), (1, 1, 1));
-        // 右欄底部：一條已使用比例條（90% 為警告色）與實際百分比摘要
+        // 已使用比例只由圓環表達（90% 為警告色），右欄不再有重複的比例條，也沒有摘要行
         assert!(flat.iter().any(|n| matches!(
             &n.kind,
-            deskkit_sdk::FlatNodeKind::ProgressBar { label, ratio, color, .. }
-                if label.is_empty()
-                    && (*ratio - 0.9).abs() < 0.001
-                    && *color == SemanticColor::Warning
+            deskkit_sdk::FlatNodeKind::RingGauge { ratio, color, .. }
+                if (*ratio - 89.0 / 99.0).abs() < 0.001 && *color == SemanticColor::Warning
         )));
-        assert_eq!(count("已使用 90%  ·  可用 10%"), 1);
+        assert!(
+            !flat
+                .iter()
+                .any(|n| matches!(n.kind, deskkit_sdk::FlatNodeKind::ProgressBar { .. }))
+        );
+        assert!(
+            flat.iter().all(|n| !matches!(
+                &n.kind,
+                deskkit_sdk::FlatNodeKind::Text { content, .. } if content.contains('·')
+            )),
+            "{texts:?}"
+        );
     }
 }

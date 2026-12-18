@@ -24,6 +24,34 @@ use windows_numerics::Vector2;
 use crate::RenderError;
 use crate::device::{SharedGpuDevice, classify_dx_error};
 
+/// 按鈕外觀（由圖示名稱的後綴決定，見 [`button_style`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonStyle {
+    /// 一般灰色膠囊
+    Standard,
+    /// `:primary`：強調色實心膠囊、白色圖示與文字（主要動作）
+    Primary,
+    /// `:plain`：只有圖示，平時不畫底色（次要的媒體控制等）
+    Plain,
+}
+
+/// 拆出按鈕圖示名稱與樣式後綴：`"play:primary"` → `(Some("play"), Primary)`；
+/// 純文字主要按鈕寫 `":primary"` → `(None, Primary)`。
+#[must_use]
+pub fn button_style(icon: Option<&str>) -> (Option<&str>, ButtonStyle) {
+    let Some(name) = icon else {
+        return (None, ButtonStyle::Standard);
+    };
+    let (base, style) = if let Some(base) = name.strip_suffix(":primary") {
+        (base, ButtonStyle::Primary)
+    } else if let Some(base) = name.strip_suffix(":plain") {
+        (base, ButtonStyle::Plain)
+    } else {
+        (name, ButtonStyle::Standard)
+    };
+    ((!base.is_empty()).then_some(base), style)
+}
+
 /// 解析行內圖示前綴（如 `"[mouse] MX Master 3S"` -> `(Some("mouse"), "MX Master 3S")`）。
 #[must_use]
 pub fn split_inline_icon(raw: &str) -> (Option<&str>, &str) {
@@ -2102,5 +2130,28 @@ unsafe fn make_brush(
             None,
         )
         .map_err(|e| classify_dx_error("CreateSolidColorBrush(icon)", &e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ButtonStyle, button_style};
+
+    #[test]
+    fn button_style_suffixes() {
+        assert_eq!(
+            button_style(Some("play:primary")),
+            (Some("play"), ButtonStyle::Primary)
+        );
+        assert_eq!(button_style(Some(":primary")), (None, ButtonStyle::Primary));
+        assert_eq!(
+            button_style(Some("next:plain")),
+            (Some("next"), ButtonStyle::Plain)
+        );
+        assert_eq!(
+            button_style(Some("refresh")),
+            (Some("refresh"), ButtonStyle::Standard)
+        );
+        assert_eq!(button_style(None), (None, ButtonStyle::Standard));
     }
 }

@@ -3,7 +3,7 @@ id = "com.deskkit.quick-actions"
 name = "音量與混音器"
 version = "0.2.0"
 min_host_version = "0.1.0"
-wit_version = "0.2.1"
+wit_version = "0.3.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
 description = "主音量與各輸出裝置的音量"
@@ -12,7 +12,7 @@ accent_color = "#636366"
 category = "life"
 
 [permissions]
-telemetry = ["audio.volume", "system.uptime"]
+telemetry = ["audio.volume"]
 network_http = []
 filesystem = "none"
 host_actions = ["audio.control", "power.lock", "system.task_manager"]

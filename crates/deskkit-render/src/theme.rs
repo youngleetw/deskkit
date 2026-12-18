@@ -39,6 +39,8 @@ pub struct ThemePalette {
     pub text_primary: ColorRgba,
     /// 次要說明文字色
     pub text_secondary: ColorRgba,
+    /// 第三層次要文字色（Apple tertiaryLabel，用於弱化輔助標註）
+    pub text_tertiary: ColorRgba,
     /// 中性軌道色（進度條底軌）
     pub gauge_track: ColorRgba,
     /// 圓環儀表底軌相對於語意色的透明度倍率
@@ -51,6 +53,8 @@ pub struct ThemePalette {
     pub warning: ColorRgba,
     /// 高負載 / 危險（Apple System Red）
     pub danger: ColorRgba,
+    /// 紫色（Apple System Purple）
+    pub purple: ColorRgba,
     /// 是否為系統高對比模式（進度條改以實線外框軌道取代雙飽和實心色）
     pub high_contrast: bool,
     /// 動態全玻璃（低不透明度）模式下的文字輕量對比微陰影強度（`0.0` = 停用，高對比恆為 `0.0`）
@@ -70,13 +74,14 @@ impl ThemePalette {
         const CLEAR: ColorRgba = ColorRgba::new(0.0, 0.0, 0.0, 0.0);
         match mode {
             ThemeMode::Light => Self {
-                surface_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.98),
-                surface_bg_fallback: ColorRgba::new(0.955, 0.955, 0.965, 0.96),
-                surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.10),
-                surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.70),
-                surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.38),
-                surface_edge_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.04),
-                shadow_alpha: 0.16,
+                // Apple 毛玻璃預設通透度（0.86）：自模糊桌布柔和透色，同時保持深色文字高對比
+                surface_bg: ColorRgba::new(0.985, 0.988, 0.995, 0.86),
+                surface_bg_fallback: ColorRgba::new(0.965, 0.968, 0.978, 0.90),
+                surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
+                surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.82),
+                surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.44),
+                surface_edge_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.05),
+                shadow_alpha: 0.18,
 
                 separator: ColorRgba::new(0.235, 0.235, 0.263, 0.14),
                 button_bg: ColorRgba::new(0.46, 0.46, 0.50, 0.12),
@@ -85,37 +90,42 @@ impl ThemePalette {
                 button_border: CLEAR,
                 text_primary: ColorRgba::new(0.0, 0.0, 0.0, 0.88),
                 text_secondary: ColorRgba::new(0.235, 0.235, 0.263, 0.78),
+                text_tertiary: ColorRgba::new(0.235, 0.235, 0.263, 0.52),
                 gauge_track: ColorRgba::new(0.46, 0.46, 0.50, 0.16),
                 gauge_track_tint_alpha: 0.20,
                 accent: ColorRgba::new(0.0, 0.478, 1.0, 1.0),
                 success: ColorRgba::new(0.204, 0.78, 0.349, 1.0),
                 warning: ColorRgba::new(1.0, 0.584, 0.0, 1.0),
                 danger: ColorRgba::new(1.0, 0.231, 0.188, 1.0),
+                purple: ColorRgba::new(0.686, 0.322, 0.871, 1.0),
                 high_contrast: false,
                 text_shadow_alpha: 0.0,
             },
             ThemeMode::Dark => Self {
-                surface_bg: ColorRgba::new(0.105, 0.105, 0.118, 0.975),
-                surface_bg_fallback: ColorRgba::new(0.11, 0.11, 0.122, 0.94),
-                surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.065),
-                surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.17),
-                surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.045),
-                surface_edge_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.32),
-                shadow_alpha: 0.34,
+                // Apple 深色毛玻璃預設通透度（0.84）與微弱鏡面內緣高光，透出後方柔和桌布氛圍
+                surface_bg: ColorRgba::new(0.11, 0.114, 0.128, 0.84),
+                surface_bg_fallback: ColorRgba::new(0.11, 0.114, 0.128, 0.88),
+                surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.075),
+                surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.18),
+                surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.06),
+                surface_edge_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.36),
+                shadow_alpha: 0.30,
 
-                separator: ColorRgba::new(1.0, 1.0, 1.0, 0.10),
+                separator: ColorRgba::new(1.0, 1.0, 1.0, 0.11),
                 button_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.12),
                 button_hover_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.20),
                 button_pressed_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.30),
                 button_border: CLEAR,
                 text_primary: ColorRgba::new(1.0, 1.0, 1.0, 0.96),
-                text_secondary: ColorRgba::new(0.92, 0.92, 0.96, 0.62),
+                text_secondary: ColorRgba::new(0.92, 0.92, 0.96, 0.64),
+                text_tertiary: ColorRgba::new(0.92, 0.92, 0.96, 0.42),
                 gauge_track: ColorRgba::new(1.0, 1.0, 1.0, 0.13),
-                gauge_track_tint_alpha: 0.22,
+                gauge_track_tint_alpha: 0.28,
                 accent: ColorRgba::new(0.039, 0.518, 1.0, 1.0),
                 success: ColorRgba::new(0.188, 0.82, 0.345, 1.0),
                 warning: ColorRgba::new(1.0, 0.624, 0.039, 1.0),
                 danger: ColorRgba::new(1.0, 0.271, 0.227, 1.0),
+                purple: ColorRgba::new(0.749, 0.353, 0.949, 1.0),
                 high_contrast: false,
                 text_shadow_alpha: 0.0,
             },
@@ -140,12 +150,14 @@ impl ThemePalette {
                     button_border: CLEAR,
                     text_primary: ColorRgba::new(1.0, 1.0, 1.0, 0.95),
                     text_secondary: ColorRgba::new(0.92, 0.93, 0.97, 0.66),
+                    text_tertiary: ColorRgba::new(0.92, 0.93, 0.97, 0.44),
                     gauge_track: ColorRgba::new(1.0, 1.0, 1.0, 0.16),
                     gauge_track_tint_alpha: 0.24,
                     accent: ColorRgba::new(0.95, 0.96, 0.99, 0.95),
                     success: ColorRgba::new(0.80, 0.96, 0.85, 0.94),
                     warning: ColorRgba::new(0.99, 0.90, 0.72, 0.94),
                     danger: ColorRgba::new(0.99, 0.76, 0.76, 0.94),
+                    purple: ColorRgba::new(0.90, 0.80, 0.99, 0.94),
                     high_contrast: false,
                     text_shadow_alpha: 0.0,
                 }
@@ -185,12 +197,14 @@ impl ThemePalette {
             button_border: sys.button_text,
             text_primary: sys.window_text,
             text_secondary: sys.window_text,
+            text_tertiary: sys.window_text,
             gauge_track: sys.gray_text,
             gauge_track_tint_alpha: 0.38,
             accent: sys.highlight,
             success: sys.highlight,
             warning: sys.hot_light,
             danger: sys.hot_light,
+            purple: sys.highlight,
             high_contrast: true,
             text_shadow_alpha: 0.0,
         }
@@ -206,7 +220,32 @@ impl ThemePalette {
             SemanticColor::Success => self.success,
             SemanticColor::Warning => self.warning,
             SemanticColor::Danger => self.danger,
+            SemanticColor::Tertiary => self.text_tertiary,
+            SemanticColor::Purple => self.purple,
         }
+    }
+
+    /// 語意色用於「文字」時的實際色彩。
+    ///
+    /// 淺色卡面上，系統綠／橘／紅當小字只有約 2.2:1 的對比，比照 Apple 的無障礙版本
+    /// （#248A3D、約 #9E5A00、#D70015）壓暗；圓環、進度條、折線等圖形仍用 [`Self::resolve_semantic`] 的亮色。
+    /// 深色卡面、高對比與文字為淺色的著色卡面不變。
+    #[must_use]
+    pub fn resolve_text_semantic(self, semantic: SemanticColor) -> ColorRgba {
+        let base = self.resolve_semantic(semantic);
+        let light_surface = self.text_primary.r + self.text_primary.g + self.text_primary.b < 1.5;
+        if self.high_contrast || !light_surface {
+            return base;
+        }
+        let (r, g, b) = match semantic {
+            SemanticColor::Success => (0.70, 0.70, 0.70),
+            // 偏棕的深橘（約 #9E5A00）：太紅會和台股上漲紅混淆
+            SemanticColor::Warning => (0.62, 0.62, 0.60),
+            SemanticColor::Danger => (0.84, 0.30, 0.45),
+            SemanticColor::Purple => (0.78, 0.78, 0.78),
+            _ => return base,
+        };
+        ColorRgba::new(base.r * r, base.g * g, base.b * b, base.a)
     }
 
     /// 為語意色產生略微提亮的漸層高光色（用於圓環、進度條頂端與微光效果）。
@@ -482,6 +521,7 @@ impl ThemePalette {
                 {
                     self.text_primary = dark_ink;
                     self.text_secondary = ColorRgba::new(0.14, 0.16, 0.21, 0.86);
+                    self.text_tertiary = ColorRgba::new(0.18, 0.20, 0.26, 0.60);
                     self.separator = ColorRgba::new(0.14, 0.16, 0.20, 0.18);
                     self.button_bg = ColorRgba::new(0.12, 0.14, 0.19, 0.12);
                     self.button_hover_bg = ColorRgba::new(0.12, 0.14, 0.19, 0.22);
@@ -491,10 +531,12 @@ impl ThemePalette {
                     self.success = ColorRgba::new(0.14, 0.64, 0.28, 1.0);
                     self.warning = ColorRgba::new(0.84, 0.45, 0.0, 1.0);
                     self.danger = ColorRgba::new(0.86, 0.16, 0.14, 1.0);
+                    self.purple = ColorRgba::new(0.54, 0.24, 0.72, 1.0);
                     self.text_shadow_alpha = 0.0;
                 } else {
                     self.text_primary = white_ink;
                     self.text_secondary = ColorRgba::new(0.92, 0.94, 0.98, 0.86);
+                    self.text_tertiary = ColorRgba::new(0.92, 0.94, 0.98, 0.62);
                     self.accent = mix_rgb(self.accent, pure_white, strength * 0.28);
                 }
             }
@@ -544,10 +586,12 @@ impl ThemePalette {
             ),
             text_primary: desat(self.text_primary, 0.78),
             text_secondary: desat(self.text_secondary, 0.72),
+            text_tertiary: desat(self.text_tertiary, 0.68),
             accent: desat(self.accent, 0.72),
             success: desat(self.success, 0.72),
             warning: desat(self.warning, 0.72),
             danger: desat(self.danger, 0.74),
+            purple: desat(self.purple, 0.72),
             ..self
         }
     }
@@ -828,5 +872,22 @@ mod tests {
     #[test]
     fn high_contrast_wcag_audit_passes_with_zero_issues() {
         assert_eq!(verify_high_contrast_palettes(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn light_cards_use_darker_semantic_text_colors() {
+        let light = ThemePalette::for_mode(ThemeMode::Light);
+        let text = light.resolve_text_semantic(SemanticColor::Success);
+        let graphic = light.resolve_semantic(SemanticColor::Success);
+        assert!(text.g < graphic.g * 0.75, "淺色卡面的綠色小字應壓暗");
+        assert_eq!(
+            light.resolve_text_semantic(SemanticColor::Primary),
+            light.resolve_semantic(SemanticColor::Primary)
+        );
+        let dark = ThemePalette::for_mode(ThemeMode::Dark);
+        assert_eq!(
+            dark.resolve_text_semantic(SemanticColor::Warning),
+            dark.resolve_semantic(SemanticColor::Warning)
+        );
     }
 }

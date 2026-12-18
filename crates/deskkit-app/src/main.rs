@@ -9112,9 +9112,20 @@ fn feed_preview_samples(
         });
     }
     if pkg.id() == "com.deskkit.weather" {
-        let _ = sandbox.on_config_changed(
-            "weather_live_state = 台北|26|28|66|14|2|29|21|今天,2,29,21;05/02,0,31,22;05/03,61,25,20;05/04,3,27,21;05/05,1,29,22",
-        );
+        // 預報日期以「今天」往後推算（本地時區），星期才會連續；天氣代碼與溫度為示意資料
+        let offset_secs = i64::from(deskkit_connect::local_utc_offset_minutes()) * 60;
+        let today = (i64::try_from(now_ms / 1_000).unwrap_or(0) + offset_secs).div_euclid(86_400);
+        let day = |n: i64| {
+            let (_, month, day) = crash_recovery::civil_from_days(today + n);
+            format!("{month:02}/{day:02}")
+        };
+        let _ = sandbox.on_config_changed(&format!(
+            "weather_live_state = 台北|26|28|66|14|2|29|21|今天,2,29,21;{},0,31,22;{},61,25,20;{},3,27,21;{},1,29,22",
+            day(1),
+            day(2),
+            day(3),
+            day(4)
+        ));
     }
     if pkg.id() == "com.deskkit.calendar" {
         let now_secs = i64::try_from(now_ms / 1_000).unwrap_or(0);
@@ -9140,10 +9151,37 @@ fn feed_preview_samples(
     }
     for step in 0..12u64 {
         let mut sample = sample_batch.clone();
+        let perf = preview_performance_step(preview_performance, step);
         if let Some(ref mut c) = sample.cpu {
-            #[allow(clippy::cast_precision_loss)]
-            let wave = ((step as f32) * 0.55).sin() * 14.0;
-            c.total_utility_pct = (c.total_utility_pct + wave).clamp(5.0, 92.0);
+            // 總使用率與逐核心資料取自同一組（已套用相同起伏的）數值，畫面上不會出現
+            // 「總量 89%、各核心都在 20% 上下」這種互相矛盾的數字
+            if let Some(mean) = perf.cpu_cores.as_ref().and_then(|snapshot| {
+                #[allow(clippy::cast_precision_loss)]
+                let count = snapshot.cores.len() as f32;
+                (count > 0.0).then(|| {
+                    snapshot
+                        .cores
+                        .iter()
+                        .map(|core| core.utility_pct)
+                        .sum::<f32>()
+                        / count
+                })
+            }) {
+                c.total_utility_pct = mean;
+            } else {
+                #[allow(clippy::cast_precision_loss)]
+                let wave = ((step as f32) * 0.55).sin() * 14.0;
+                c.total_utility_pct = (c.total_utility_pct + wave).clamp(5.0, 92.0);
+            }
+        }
+        // 顯示卡：系統用量與顯示卡監測使用同一張卡的名稱與視訊記憶體
+        if let (Some(g), Some(detail)) = (sample.gpu.as_mut(), perf.gpu_detail.as_ref()) {
+            g.adapter_name.clone_from(&detail.adapter_name);
+            g.vram_used_bytes = detail.dedicated_used_bytes;
+            g.vram_total_bytes = detail.dedicated_total_bytes;
+            if let Some(engine) = detail.engines.first() {
+                g.utilization_pct = engine.utilization_pct;
+            }
         }
         if let Some(ref mut n) = sample.network {
             if n.rx_bytes_per_sec == 0 {
@@ -9151,10 +9189,7 @@ fn feed_preview_samples(
                 n.tx_bytes_per_sec = 240_000 + (step % 4) * 140_000;
             }
         }
-        let _ = sandbox.on_telemetry_with_performance(
-            &sample,
-            &preview_performance_step(preview_performance, step),
-        );
+        let _ = sandbox.on_telemetry_with_performance(&sample, &perf);
     }
     let _ = sandbox.on_wakeup(now_ms);
 }
@@ -9250,6 +9285,14 @@ fn preview_performance_step(
     }
     if let Some(engine) = perf.gpu_detail.as_mut().and_then(|g| g.engines.first_mut()) {
         engine.utilization_pct = wave.mul_add(11.0, engine.utilization_pct).clamp(2.0, 96.0);
+    }
+    // 逐核心使用率也套用起伏（相位各自錯開），走勢圖才有形狀，且總量＝各核心平均
+    if let Some(cores) = perf.cpu_cores.as_mut() {
+        for (index, core) in cores.cores.iter_mut().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let phase = ((step as f32) * 0.55 + (index as f32) * 0.9).sin();
+            core.utility_pct = phase.mul_add(9.0, core.utility_pct).clamp(2.0, 98.0);
+        }
     }
     perf
 }
@@ -10821,6 +10864,7 @@ fn accessible_buttons(prims: &[DrawPrimitive], nodes: &[FlatUiNode]) -> Vec<Acce
                 action_id,
                 label,
                 icon,
+                ..
             } => Some(AccessibleButton {
                 action_id: action_id.clone(),
                 name: accessible_button_name(action_id, label, icon.as_deref(), nodes),
@@ -11390,7 +11434,10 @@ label = "開始／暫停"
         fs::create_dir_all(&dir).expect("mkdir");
         fs::write(
             dir.join("manifest.toml"),
-            "[widget]\nid = \"com.deskkit.clock\"\nname = \"Fake\"\nversion = \"9.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[permissions]\ntelemetry = []\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 60000\n",
+            format!(
+                "[widget]\nid = \"com.deskkit.clock\"\nname = \"Fake\"\nversion = \"9.0.0\"\nmin_host_version = \"0.1.0\"\nwit_version = \"{}\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[permissions]\ntelemetry = []\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 60000\n",
+                deskkit_common::host_wit_version()
+            ),
         )
         .expect("manifest");
         fs::write(dir.join("widget.wasm"), b"\0asm\x0d\0\x01\0").expect("wasm");
@@ -11828,14 +11875,17 @@ label = "開始／暫停"
         let _ = fs::remove_dir_all(&root);
         let dir = root.join("bundled").join("com.example.multi");
         fs::create_dir_all(&dir).expect("mkdir pkg");
+        let wit = deskkit_common::host_wit_version();
         fs::write(
             dir.join("manifest.toml"),
-            r##"
+            format!(
+                r##"
 [widget]
 id = "com.example.multi"
 name = "多實例"
 version = "0.1.0"
 min_host_version = "0.1.0"
+wit_version = "{wit}"
 sizes = ["small_2x2", "medium_4x2"]
 default_size = "small_2x2"
 description = "測試"
@@ -11848,7 +11898,8 @@ telemetry = []
 [refresh]
 mode = "on_wakeup"
 preferred_interval_ms = 60000
-"##,
+"##
+            ),
         )
         .expect("manifest");
         fs::write(dir.join("widget.cwasm"), "cwasm").expect("cwasm");

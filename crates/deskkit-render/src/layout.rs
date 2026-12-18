@@ -10,6 +10,31 @@ use taffy::prelude::*;
 
 use crate::RenderError;
 
+/// 橫列中會加省略號的文字相對於其他文字的收縮權重（遠大於 1：缺少的寬度幾乎全由它吸收）。
+const TEXT_ELLIPSIS_SHRINK: f32 = 1000.0;
+
+/// 資料型主數字（百分比、速率、價格、天數）的字重：Apple 小工具的主數字是 Medium/Semibold，
+/// Regular 在小卡上顯得單薄。
+const HERO_DATA_WEIGHT: u16 = 540;
+
+/// 主數字的字重：字級 24–64 DIP、以數字開頭的一般字重文字改為 [`HERO_DATA_WEIGHT`]。
+/// 時間（含「:」）與溫度（含「°」）維持原字重——時鐘與氣溫巨字在 Apple 也是細字。
+/// 在版面層決定，量測與繪製用同一個字重，不會因字形變寬而溢出。
+fn hero_data_weight(content: &str, size: f32, weight: u16) -> u16 {
+    let starts_numeric = content
+        .trim_start_matches(['-', '+', '−', '$'])
+        .starts_with(|c: char| c.is_ascii_digit());
+    if (24.0..=64.0).contains(&size)
+        && weight <= 450
+        && starts_numeric
+        && !content.contains([':', '°'])
+    {
+        HERO_DATA_WEIGHT
+    } else {
+        weight
+    }
+}
+
 /// 文字寬高量測介面（實機與 WARP 使用 DirectWrite `IDWriteTextLayout::GetMetrics`；純單元測試可使用 [`ApproxTextMeasurer`]）。
 pub trait TextMeasurer {
     /// 量測文字於給定字級、字重與選配最大寬度下的實際邏輯寬高 `(width_dip, height_dip)`。
@@ -96,8 +121,12 @@ pub enum PrimitiveKind {
         value_text: String,
         /// 語意色
         color: SemanticColor,
+        /// 選配中央主數字字級 (DIP)
+        value_font_size: Option<f32>,
+        /// 選配圓環線寬 (DIP)
+        stroke_width: Option<f32>,
     },
-    /// 開口弧形儀表（240 度弧線）
+    /// 開口弧形儀表（270 度弧線）
     ArcGauge {
         /// 標籤
         label: String,
@@ -107,6 +136,10 @@ pub enum PrimitiveKind {
         value_text: String,
         /// 語意色
         color: SemanticColor,
+        /// 選配中央主數字字級 (DIP)
+        value_font_size: Option<f32>,
+        /// 選配弧線寬度 (DIP)
+        stroke_width: Option<f32>,
     },
     /// 橫條進度條
     ProgressBar {
@@ -119,7 +152,25 @@ pub enum PrimitiveKind {
         /// 語意色
         color: SemanticColor,
     },
-    /// 即時折線走勢圖（支援雙線與 Y 軸自動縮放）
+    /// 區間條（Apple Weather 溫度條與通用範圍膠囊）
+    RangeBar {
+        /// 起點比例 (`0.0..=1.0`)
+        start: f32,
+        /// 終點比例 (`0.0..=1.0`)
+        end: f32,
+        /// 選配目前位置圓點 (`0.0..=1.0`)
+        marker: Option<f32>,
+        /// 起點語意色
+        start_color: SemanticColor,
+        /// 終點語意色
+        end_color: SemanticColor,
+    },
+    /// 髮絲分隔線
+    Divider {
+        /// `false` = 水平，`true` = 垂直
+        vertical: bool,
+    },
+    /// 即時折線走勢圖（支援雙線、參考格線與 Y 軸自動縮放）
     Sparkline {
         /// 主序列
         primary: Vec<f32>,
@@ -129,6 +180,8 @@ pub enum PrimitiveKind {
         auto_scale: bool,
         /// 語意色
         color: SemanticColor,
+        /// 水平參考格線條數（0 = 無）
+        grid_lines: u8,
     },
     /// 互動膠囊按鈕
     Button {
@@ -138,6 +191,8 @@ pub enum PrimitiveKind {
         label: String,
         /// 選配圖示名稱
         icon: Option<String>,
+        /// 選配按鈕高度提示 (DIP)
+        size_hint: Option<f32>,
     },
     /// 圖片佔位 / 封面
     Image {
@@ -217,12 +272,16 @@ fn layout_equivalent(a: &FlatUiNode, b: &FlatUiNode) -> bool {
                 label: la,
                 value_text: va,
                 color: ca,
+                value_font_size: fa,
+                stroke_width: sa,
                 ..
             },
             FlatNodeKind::RingGauge {
                 label: lb,
                 value_text: vb,
                 color: cb,
+                value_font_size: fb,
+                stroke_width: sb,
                 ..
             },
         )
@@ -231,16 +290,20 @@ fn layout_equivalent(a: &FlatUiNode, b: &FlatUiNode) -> bool {
                 label: la,
                 value_text: va,
                 color: ca,
+                value_font_size: fa,
+                stroke_width: sa,
                 ..
             },
             FlatNodeKind::ArcGauge {
                 label: lb,
                 value_text: vb,
                 color: cb,
+                value_font_size: fb,
+                stroke_width: sb,
                 ..
             },
-        )
-        | (
+        ) => la == lb && va == vb && ca == cb && fa == fb && sa == sb,
+        (
             FlatNodeKind::ProgressBar {
                 label: la,
                 value_text: va,
@@ -497,12 +560,18 @@ impl LayoutEngine {
                     .map_err(|e| RenderError::Layout(format!("{e:?}")))
             }
             FlatNodeKind::HStack => {
-                // 子節點全為直欄時視為「多欄版面」：各欄等高並頂端對齊，欄與欄的標題基線一致
-                let row_slot = if child_indices.len() >= 2
-                    && child_indices
-                        .iter()
-                        .all(|&ci| matches!(nodes[ci].kind, FlatNodeKind::VStack))
-                {
+                // 子節點全為直欄（可夾帶垂直細分隔線）時視為「多欄版面」：各欄等高並頂端對齊，欄與欄的標題基線一致
+                let vstack_cols = child_indices
+                    .iter()
+                    .filter(|&&ci| matches!(nodes[ci].kind, FlatNodeKind::VStack))
+                    .count();
+                let row_slot = if vstack_cols >= 2
+                    && child_indices.iter().all(|&ci| {
+                        matches!(
+                            nodes[ci].kind,
+                            FlatNodeKind::VStack | FlatNodeKind::Divider { vertical: true }
+                        )
+                    }) {
                     ParentSlot::EqualColumn
                 } else {
                     ParentSlot::Row
@@ -536,7 +605,7 @@ impl LayoutEngine {
                     } else if has_expanding_child {
                         node.style.flex_grow.max(1.0)
                     } else {
-                        0.0
+                        node.style.flex_grow.max(0.0)
                     },
                     // 巢狀於橫列內的橫列不可強佔 100% 寬（否則必然把同列兄弟擠出卡片）
                     flex_shrink: if in_row { 1.0 } else { 0.0 },
@@ -646,9 +715,17 @@ impl LayoutEngine {
                 let is_bar = content == "[bar]";
                 let style = Style {
                     size: Size::auto(),
-                    // 橫列中的文字可收縮寬度（以省略號吸收）；直欄中的文字不可被壓縮行高，
-                    // 空間不足時改由同欄的圓環、走勢圖等彈性元素讓出高度
-                    flex_shrink: if is_bar || !in_row { 0.0 } else { 1.0 },
+                    // 橫列中的文字可收縮寬度；直欄中的文字不可被壓縮行高，
+                    // 空間不足時改由同欄的圓環、走勢圖等彈性元素讓出高度。
+                    // 會加省略號的文字（名稱）優先讓出寬度，同列不加省略號的數值只有在名稱
+                    // 已縮到底時才跟著收縮——否則「2.1%」這類數值會被硬生生切掉
+                    flex_shrink: if is_bar || !in_row {
+                        0.0
+                    } else if *ellipsis {
+                        TEXT_ELLIPSIS_SHRINK
+                    } else {
+                        1.0
+                    },
                     min_size: Size {
                         width: length(if is_bar { 3.0_f32 } else { 0.0_f32 }),
                         height: length((*size * 1.25).max(14.0)),
@@ -661,7 +738,7 @@ impl LayoutEngine {
                         Some(PrimitiveKind::Text {
                             content: content.clone(),
                             size: *size,
-                            weight: *weight,
+                            weight: hero_data_weight(content, *size, *weight),
                             color: *color,
                             tabular_nums: *tabular_nums,
                             ellipsis: *ellipsis,
@@ -674,6 +751,8 @@ impl LayoutEngine {
                 ratio,
                 value_text,
                 color,
+                value_font_size,
+                stroke_width,
             } => {
                 let style = Style {
                     flex_grow: 1.0,
@@ -692,9 +771,15 @@ impl LayoutEngine {
                         style,
                         Some(PrimitiveKind::RingGauge {
                             label: label.clone(),
-                            ratio: ratio.clamp(0.0, 1.0),
+                            ratio: if ratio.is_finite() {
+                                ratio.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            },
                             value_text: value_text.clone(),
                             color: *color,
+                            value_font_size: value_font_size.filter(|v| v.is_finite()),
+                            stroke_width: stroke_width.filter(|v| v.is_finite()),
                         }),
                     )
                     .map_err(|e| RenderError::Layout(format!("{e:?}")))
@@ -704,6 +789,8 @@ impl LayoutEngine {
                 ratio,
                 value_text,
                 color,
+                value_font_size,
+                stroke_width,
             } => {
                 let style = Style {
                     flex_grow: 1.0,
@@ -722,9 +809,15 @@ impl LayoutEngine {
                         style,
                         Some(PrimitiveKind::ArcGauge {
                             label: label.clone(),
-                            ratio: ratio.clamp(0.0, 1.0),
+                            ratio: if ratio.is_finite() {
+                                ratio.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            },
                             value_text: value_text.clone(),
                             color: *color,
+                            value_font_size: value_font_size.filter(|v| v.is_finite()),
+                            stroke_width: stroke_width.filter(|v| v.is_finite()),
                         }),
                     )
                     .map_err(|e| RenderError::Layout(format!("{e:?}")))
@@ -753,9 +846,109 @@ impl LayoutEngine {
                         style,
                         Some(PrimitiveKind::ProgressBar {
                             label: label.clone(),
-                            ratio: ratio.clamp(0.0, 1.0),
+                            ratio: if ratio.is_finite() {
+                                ratio.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            },
                             value_text: value_text.clone(),
                             color: *color,
+                        }),
+                    )
+                    .map_err(|e| RenderError::Layout(format!("{e:?}")))
+            }
+            FlatNodeKind::RangeBar {
+                start,
+                end,
+                marker,
+                start_color,
+                end_color,
+            } => {
+                let style = Style {
+                    flex_grow: if node.style.flex_grow > 0.0 {
+                        node.style.flex_grow
+                    } else {
+                        1.0
+                    },
+                    flex_shrink: 1.0,
+                    size: Size {
+                        width: if in_row { auto() } else { percent(1.0_f32) },
+                        height: length(10.0_f32),
+                    },
+                    min_size: Size {
+                        width: length(40.0_f32),
+                        height: length(10.0_f32),
+                    },
+                    max_size: Size {
+                        width: auto(),
+                        height: length(12.0_f32),
+                    },
+                    align_self: Some(AlignItems::Center),
+                    ..Style::DEFAULT
+                };
+                self.tree
+                    .new_leaf_with_context(
+                        style,
+                        Some(PrimitiveKind::RangeBar {
+                            start: if start.is_finite() {
+                                start.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            },
+                            end: if end.is_finite() {
+                                end.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            },
+                            marker: marker.filter(|m| m.is_finite()).map(|m| m.clamp(0.0, 1.0)),
+                            start_color: *start_color,
+                            end_color: *end_color,
+                        }),
+                    )
+                    .map_err(|e| RenderError::Layout(format!("{e:?}")))
+            }
+            FlatNodeKind::Divider { vertical } => {
+                let style = if *vertical {
+                    Style {
+                        size: Size {
+                            width: length(1.0_f32),
+                            height: percent(1.0_f32),
+                        },
+                        min_size: Size {
+                            width: length(1.0_f32),
+                            height: length(8.0_f32),
+                        },
+                        max_size: Size {
+                            width: length(1.0_f32),
+                            height: auto(),
+                        },
+                        align_self: Some(AlignItems::Stretch),
+                        flex_shrink: 0.0,
+                        ..Style::DEFAULT
+                    }
+                } else {
+                    Style {
+                        size: Size {
+                            width: percent(1.0_f32),
+                            height: length(1.0_f32),
+                        },
+                        min_size: Size {
+                            width: length(1.0_f32),
+                            height: length(1.0_f32),
+                        },
+                        max_size: Size {
+                            width: auto(),
+                            height: length(1.0_f32),
+                        },
+                        flex_shrink: 0.0,
+                        ..Style::DEFAULT
+                    }
+                };
+                self.tree
+                    .new_leaf_with_context(
+                        style,
+                        Some(PrimitiveKind::Divider {
+                            vertical: *vertical,
                         }),
                     )
                     .map_err(|e| RenderError::Layout(format!("{e:?}")))
@@ -765,6 +958,7 @@ impl LayoutEngine {
                 secondary,
                 auto_scale,
                 color,
+                grid_lines,
             } => {
                 let style = Style {
                     flex_grow: 1.0,
@@ -786,6 +980,7 @@ impl LayoutEngine {
                             secondary: secondary.clone(),
                             auto_scale: *auto_scale,
                             color: *color,
+                            grid_lines: *grid_lines,
                         }),
                     )
                     .map_err(|e| RenderError::Layout(format!("{e:?}")))
@@ -794,19 +989,38 @@ impl LayoutEngine {
                 action_id,
                 label,
                 icon,
+                size_hint,
             } => {
-                let icon_only = label.is_empty() && icon.is_some();
+                let icon_only =
+                    label.is_empty() && crate::icons::button_style(icon.as_deref()).0.is_some();
                 // 勾選圈（待辦清單）：不畫膠囊，寬度僅容納 22 DIP 圓圈
                 let checkbox = icon_only && matches!(icon.as_deref(), Some("check" | "circle"));
                 let tile = icon.as_deref().and_then(TileIcon::parse);
+                let hint_h = size_hint
+                    .filter(|h| h.is_finite())
+                    .map(|h| h.clamp(24.0, 52.0));
                 let style = if let Some(tile) = &tile {
                     tile_button_style(tile, in_row)
                 } else {
+                    let min_h = hint_h.unwrap_or(28.0_f32);
+                    let max_h = hint_h.unwrap_or(if icon_only { 36.0_f32 } else { 32.0_f32 });
+                    let min_w = if checkbox {
+                        24.0_f32
+                    } else if icon_only {
+                        hint_h.unwrap_or(30.0_f32)
+                    } else {
+                        36.0_f32
+                    };
                     Style {
                         size: if checkbox {
                             Size {
                                 width: length(24.0_f32),
                                 height: auto(),
+                            }
+                        } else if let Some(h) = hint_h {
+                            Size {
+                                width: auto(),
+                                height: length(h),
                             }
                         } else {
                             Size::auto()
@@ -814,19 +1028,13 @@ impl LayoutEngine {
                         // 純圖示鈕於窄卡片可等比收窄（最小 30 DIP），文字鈕維持內容寬度
                         flex_shrink: if icon_only && in_row { 1.0 } else { 0.0 },
                         min_size: Size {
-                            width: length(if checkbox {
-                                24.0_f32
-                            } else if icon_only {
-                                30.0_f32
-                            } else {
-                                36.0_f32
-                            }),
-                            height: length(28.0_f32),
+                            width: length(min_w),
+                            height: length(min_h),
                         },
-                        // Apple 小工具控制項高度上限（28–36pt），任何容器伸展都不得超過
+                        // Apple 小工具控制項高度上限（預設 28–36pt，具 size_hint 時放寬至 52pt）
                         max_size: Size {
                             width: auto(),
-                            height: length(if icon_only { 36.0_f32 } else { 32.0_f32 }),
+                            height: length(max_h),
                         },
                         ..Style::DEFAULT
                     }
@@ -838,6 +1046,7 @@ impl LayoutEngine {
                             action_id: action_id.clone(),
                             label: label.clone(),
                             icon: icon.clone(),
+                            size_hint: hint_h,
                         }),
                     )
                     .map_err(|e| RenderError::Layout(format!("{e:?}")))
@@ -917,7 +1126,12 @@ fn measure_leaf_context(
                     height: known_dimensions.height.unwrap_or(h),
                 };
             }
-            PrimitiveKind::Button { label, icon, .. } => {
+            PrimitiveKind::Button {
+                label,
+                icon,
+                size_hint,
+                ..
+            } => {
                 if let Some(tile) = icon.as_deref().and_then(TileIcon::parse) {
                     // 內容寬度只算圖示本身：格線欄位不會因文字空間被撐寬（橫列中另有固定寬度）
                     return Size {
@@ -925,19 +1139,24 @@ fn measure_leaf_context(
                         height: known_dimensions.height.unwrap_or(tile.height_dip()),
                     };
                 }
+                // 樣式後綴（`:primary`／`:plain`）不算圖示：純文字主要按鈕不預留圖示寬度
+                let icon = crate::icons::button_style(icon.as_deref()).0;
                 if label.is_empty() && icon.is_some() {
+                    let h = size_hint.unwrap_or(30.0);
+                    let w = size_hint.map_or(44.0, |s| s.max(44.0));
                     return Size {
-                        width: known_dimensions.width.unwrap_or(44.0),
-                        height: known_dimensions.height.unwrap_or(30.0),
+                        width: known_dimensions.width.unwrap_or(w),
+                        height: known_dimensions.height.unwrap_or(h),
                     };
                 }
                 let (tw, th) = measurer.measure_text(label, 12.0, 500, false, max_width);
                 let icon_extra = if icon.is_some() { 28.0 } else { 0.0 };
+                let default_h = size_hint.unwrap_or((th + 10.0).max(28.0));
                 return Size {
                     width: known_dimensions
                         .width
                         .unwrap_or((tw + icon_extra + 24.0).max(44.0)),
-                    height: known_dimensions.height.unwrap_or((th + 10.0).max(28.0)),
+                    height: known_dimensions.height.unwrap_or(default_h),
                 };
             }
             _ => {}
@@ -1130,6 +1349,8 @@ pub fn audit_primitives_with_padding(
             PrimitiveKind::RingGauge { label, .. } => format!("圓環「{label}」"),
             PrimitiveKind::ArcGauge { label, .. } => format!("弧形儀表「{label}」"),
             PrimitiveKind::ProgressBar { label, .. } => format!("進度條「{label}」"),
+            PrimitiveKind::RangeBar { .. } => "區間條".to_string(),
+            PrimitiveKind::Divider { .. } => "分隔線".to_string(),
             PrimitiveKind::Sparkline { .. } => "走勢圖".to_string(),
             PrimitiveKind::Button { action_id, .. } => format!("按鈕 {action_id}"),
             PrimitiveKind::Image { asset_id, .. } => format!("圖片 {asset_id}"),
@@ -1220,6 +1441,14 @@ pub fn audit_primitives_with_padding(
                 });
             }
             text_rects.push((content.as_str(), prim.x, prim.y, prim.width, prim.height));
+        } else if matches!(prim.kind, PrimitiveKind::Divider { .. }) {
+            // 髮絲分隔線寬或高為 1 DIP 屬預期設計，僅在完全為 0 時視為塌陷
+            if prim.width < 0.5 || prim.height < 0.5 {
+                issues.push(LayoutIssue {
+                    kind: LayoutIssueKind::Collapsed,
+                    detail: format!("{what} 只分配到 {:.1}×{:.1}", prim.width, prim.height),
+                });
+            }
         } else if prim.width < 1.0 || prim.height < 1.0 {
             issues.push(LayoutIssue {
                 kind: LayoutIssueKind::Collapsed,
@@ -1304,6 +1533,19 @@ pub fn compute_layout_flat(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hero_numbers_get_a_heavier_weight_but_clocks_and_temperatures_do_not() {
+        use super::{HERO_DATA_WEIGHT, hero_data_weight};
+        assert_eq!(hero_data_weight("58%", 48.0, 400), HERO_DATA_WEIGHT);
+        assert_eq!(hero_data_weight("2,110.00", 28.0, 400), HERO_DATA_WEIGHT);
+        assert_eq!(hero_data_weight("1.76", 40.0, 300), HERO_DATA_WEIGHT);
+        assert_eq!(hero_data_weight("18:19", 48.0, 400), 400);
+        assert_eq!(hero_data_weight("26°", 48.0, 300), 300);
+        assert_eq!(hero_data_weight("台北", 30.0, 400), 400);
+        assert_eq!(hero_data_weight("58%", 13.0, 400), 400);
+        assert_eq!(hero_data_weight("58%", 48.0, 600), 600);
+    }
+
     use super::*;
 
     fn text_prim(content: &str, x: f32, y: f32, width: f32, ellipsis: bool) -> DrawPrimitive {

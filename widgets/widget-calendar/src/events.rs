@@ -55,6 +55,23 @@ impl EventRow {
         }
     }
 
+    /// 精簡時間說明（只取開始時間，用於 2x2 窄卡）：今天為「17:00」或「全天」，
+    /// 明天為「明天」或「明天 10:00」，之後為「12/21 週一」。
+    pub(crate) fn start_label(&self, today: i64) -> String {
+        let clock = self.start.map(|m| format!("{}:{:02}", m / 60, m % 60));
+        match (self.day - today, clock) {
+            (0, Some(clock)) => clock,
+            (0, None) => "全天".to_string(),
+            (1, Some(clock)) => format!("明天 {clock}"),
+            (1, None) => "明天".to_string(),
+            _ => {
+                let (_, month, dom) = crate::civil_from_days(self.day);
+                let weekday = usize::try_from((self.day + 4).rem_euclid(7)).unwrap_or(0);
+                format!("{month}/{dom} {}", crate::WEEKDAY_NAMES_ZH[weekday])
+            }
+        }
+    }
+
     /// 時間說明文字（今天只顯示時間；明天與之後加上日期前綴）。
     pub(crate) fn time_label(&self, today: i64) -> String {
         let clock = |m: u16| format!("{}:{:02}", m / 60, m % 60);
@@ -415,6 +432,12 @@ ev=20261210|1000||m|牙醫 a=b|診所;ev=20261222|A||i|冬至|";
         assert_eq!(rows[2].time_label(today), "明天 10:00");
         assert_eq!(rows[3].time_label(today), "12/22 週二");
         assert_eq!(rows[2].time_label(day(12, 10)), "10:00");
+        // 2x2 精簡標示：只取開始時間
+        assert_eq!(rows[0].start_label(today), "全天");
+        assert_eq!(rows[1].start_label(today), "14:00");
+        assert_eq!(rows[2].start_label(today), "明天 10:00");
+        assert_eq!(rows[0].start_label(day(12, 8)), "明天");
+        assert_eq!(rows[3].start_label(today), "12/22 週二");
         assert_eq!(rows[0].color(), SemanticColor::Warning);
         assert_eq!(rows[1].color(), SemanticColor::Accent);
         assert_eq!(rows[2].color(), SemanticColor::Success);

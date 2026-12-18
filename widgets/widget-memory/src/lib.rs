@@ -15,10 +15,6 @@ use deskkit_sdk::{
 const HISTORY_LEN: usize = 60;
 /// 走勢取樣間隔：記憶體變化緩慢，每 30 秒一點、共 30 分鐘才看得出起伏。
 const TREND_STEP_MS: u64 = 30_000;
-/// 走勢縱軸的最小跨度（佔總量比例）：不到 0.5% 的抖動不放大成劇烈波動。
-const TREND_MIN_SPAN: f32 = 0.005;
-/// 走勢縱軸在期間最小／最大值之外各留的餘量（佔跨度比例）。
-const TREND_MARGIN: f32 = 0.10;
 /// 走勢點少於此數時不畫圖：一兩個點只會是一條水平線，看起來像壞掉的圖表。
 const TREND_MIN_POINTS: usize = 8;
 /// 6×4 圓環風格沒有走勢圖時右欄數據列的間距 (DIP)：13 DIP 字級列高約 17，加上間距約 41 DIP 列距。
@@ -65,6 +61,10 @@ impl Default for MemoryWidget {
 
 /// 系統已承諾給應用程式的記憶體量（實體記憶體 + 分頁檔）在卡面上的名稱。
 const COMMIT_LABEL: &str = "已配置";
+/// 圓環中央百分比的語意標籤（與磁碟小工具相同，寫在環內百分比下方一行）。
+const USED_LABEL: &str = "已使用";
+/// 圓環旁「已用 / 總量」容量列的標籤：環內已寫「已使用」，環旁改用「用量」避免同一詞出現兩次。
+const AMOUNT_LABEL: &str = "用量";
 
 /// 將位元組數格式化為易讀容量（二進位換算、依 Windows 慣例標示 GB / MB）。
 fn format_bytes(bytes: u64) -> String {
@@ -78,18 +78,6 @@ fn format_bytes(bytes: u64) -> String {
         format!("{:.1} GB", value / GIB)
     } else {
         format!("{:.0} MB", value / MIB)
-    }
-}
-
-/// 總容量：整數 GB 不帶多餘的小數（`16 GB` 而非 `16.0 GB`）。
-fn format_total(bytes: u64) -> String {
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    #[allow(clippy::cast_precision_loss)]
-    let gib = bytes as f64 / GIB;
-    if gib >= 1.0 && (gib - gib.round()).abs() < 0.05 {
-        format!("{gib:.0} GB")
-    } else {
-        format_bytes(bytes)
     }
 }
 
@@ -192,11 +180,18 @@ impl MemoryWidget {
         }
     }
 
+    /// 使用率圓環：中央為「48% 已使用」（與磁碟小工具一致，宿主把百分比後的說明拆成
+    /// 其下一行次要色小字）；尚無資料時只有「--」。
     fn ring(&self) -> UiNode {
+        let value_text = if self.memory.is_some() {
+            format!("{} {USED_LABEL}", self.pct_text())
+        } else {
+            self.pct_text()
+        };
         UiNode::RingGauge {
             label: String::new(),
             ratio: (self.used_pct() / 100.0).clamp(0.0, 1.0),
-            value_text: self.pct_text(),
+            value_text,
             color: self.level_color(),
         }
     }
@@ -212,25 +207,14 @@ impl MemoryWidget {
 
     /// 走勢點：每 30 秒一點的歷史，加上目前讀數作為最右端。
     ///
-    /// 走勢圖的縱軸固定從 0 起算，所以在這裡換算：以這段期間的最小／最大值為界、
-    /// 上下各留 10% 餘量，緩慢的起伏也看得出形狀；跨度不到總量 0.5% 時不再放大。
+    /// 走勢圖的縱軸固定為 0–100%（`auto_scale: false`，點值即使用率比例、不依期間範圍放大）：
+    /// 使用率 60% 就畫在圖高 60% 處，與圓環、進度條讀數一致。
     fn trend_points(&self) -> Vec<f32> {
         let mut points = self.history.to_ordered_vec();
         if self.memory.is_some() {
-            points.push((self.used_pct() / 100.0).clamp(0.0, 1.0));
+            points.push(self.used_pct() / 100.0);
         }
-        let (lo, hi) = points
-            .iter()
-            .fold((f32::MAX, f32::MIN), |(lo, hi), &p| (lo.min(p), hi.max(p)));
-        if lo > hi {
-            return points;
-        }
-        let span = (hi - lo).max(TREND_MIN_SPAN) * TREND_MARGIN.mul_add(2.0, 1.0);
-        let floor = (lo + hi - span) / 2.0;
-        points
-            .iter()
-            .map(|p| ((p - floor) / span).clamp(0.0, 1.0))
-            .collect()
+        points.iter().map(|p| p.clamp(0.0, 1.0)).collect()
     }
 
     /// 走勢圖：資料點足夠才有；不足時整塊不出現（不以「收集中…」佔位），版面讓給其他數據。
@@ -242,12 +226,15 @@ impl MemoryWidget {
         if points.len() < TREND_MIN_POINTS {
             return None;
         }
-        Some(UiNode::Sparkline {
-            points,
-            secondary: None,
-            auto_scale: false,
-            color: self.level_color(),
-        })
+        Some(
+            UiNode::Sparkline {
+                points,
+                secondary: None,
+                auto_scale: false,
+                color: self.level_color(),
+            }
+            .with_grid_lines(3),
+        )
     }
 
     /// 走勢區塊：標籤（實際涵蓋時間）加走勢圖；資料點不足時為空。
@@ -365,19 +352,34 @@ impl MemoryWidget {
             ],
         };
         let children = match self.style {
+            // 與其他小工具一致：標題獨佔卡片左上的整寬標題列，其下左圓環、右明細
+            // （明細以「用量」起頭，整組對齊圓環垂直置中）
             MemoryStyle::Ring => {
-                let mut right = vec![Self::title()];
-                right.push(UiNode::caption(self.pair_text(), 11.0, true));
-                right.push(UiNode::Spacer);
+                let mut right = vec![
+                    UiNode::Spacer,
+                    Self::stat_row_sized(AMOUNT_LABEL, self.pair_text(), 11.0),
+                ];
                 right.extend(self.stat_rows(3, true));
-                vec![
-                    self.ring(),
-                    UiNode::VStack {
-                        gap: 4.0,
-                        padding: 0.0,
-                        children: right,
-                    },
-                ]
+                right.push(UiNode::Spacer);
+                return UiNode::VStack {
+                    gap: 8.0,
+                    padding: 16.0,
+                    children: vec![
+                        Self::title(),
+                        UiNode::HStack {
+                            gap: 16.0,
+                            padding: 0.0,
+                            children: vec![
+                                self.ring(),
+                                UiNode::VStack {
+                                    gap: 4.0,
+                                    padding: 0.0,
+                                    children: right,
+                                },
+                            ],
+                        },
+                    ],
+                };
             }
             // 進度條緊貼在它代表的數字下方，右欄只放次要數據
             MemoryStyle::Bar => vec![
@@ -422,17 +424,6 @@ impl MemoryWidget {
         }
     }
 
-    fn header(&self) -> UiNode {
-        let total = self.memory.as_ref().map_or_else(String::new, |m| {
-            format!("共 {}", format_total(m.total_bytes))
-        });
-        UiNode::HStack {
-            gap: 8.0,
-            padding: 0.0,
-            children: vec![Self::title(), UiNode::caption(total, 11.0, true)],
-        }
-    }
-
     fn commit_bar(&self) -> Option<UiNode> {
         let d = self.detail.as_ref()?;
         let ratio = ratio_of(d.committed_bytes, d.commit_limit_bytes);
@@ -449,7 +440,8 @@ impl MemoryWidget {
     }
 
     fn render_large(&self) -> UiNode {
-        let mut children = vec![self.header()];
+        // 標題列只有標題：總容量已寫在圓環下方的「3.8 / 8.0 GB」，右上角不再重複
+        let mut children = vec![Self::title()];
         match self.style {
             MemoryStyle::Ring => children.push(self.ring()),
             MemoryStyle::Bar => {
@@ -471,12 +463,16 @@ impl MemoryWidget {
                 true,
             ));
         }
-        if let Some(bar) = self.commit_bar() {
+        let commit = self.commit_bar();
+        let include_commit = self.detail.is_none();
+        let stats = self.stat_rows(3, include_commit);
+        if commit.is_some() || !stats.is_empty() {
+            children.push(UiNode::divider());
+        }
+        if let Some(bar) = commit {
             children.push(bar);
         }
-        // 「已配置」已由上方進度條呈現，清單不再重複
-        let include_commit = self.detail.is_none();
-        children.extend(self.stat_rows(3, include_commit));
+        children.extend(stats);
         UiNode::VStack {
             gap: 8.0,
             padding: 16.0,
@@ -513,15 +509,21 @@ impl MemoryWidget {
                 }
             }
         }
-        if let Some(bar) = self.commit_bar() {
-            right.push(bar);
-        }
+        // 6×4 右欄優先顯示「用量」再顯示「已配置」進度條與其他明細（與 4×2 閱讀順序一致，FP-182）
         if self.style == MemoryStyle::Ring {
             let size = if roomy { 13.0 } else { 11.0 };
-            right.push(Self::stat_row_sized("已使用", self.pair_text(), size));
+            right.push(Self::stat_row_sized(AMOUNT_LABEL, self.pair_text(), size));
+            if let Some(bar) = self.commit_bar() {
+                right.push(bar);
+            }
             right.extend(self.stat_rows_sized(4, self.detail.is_none(), size));
-        } else if !has_trend {
-            right.extend(self.stat_rows(4, self.detail.is_none()));
+        } else {
+            if let Some(bar) = self.commit_bar() {
+                right.push(bar);
+            }
+            if !has_trend {
+                right.extend(self.stat_rows(4, self.detail.is_none()));
+            }
         }
         if !has_trend {
             // 沒有走勢圖撐滿高度時，數據列成一組與左欄等高置中（不貼頂留下半欄空白）
@@ -529,7 +531,7 @@ impl MemoryWidget {
             right.push(UiNode::Spacer);
         }
         UiNode::HStack {
-            gap: 20.0,
+            gap: 16.0,
             padding: 16.0,
             children: vec![
                 UiNode::VStack {
@@ -537,6 +539,7 @@ impl MemoryWidget {
                     padding: 0.0,
                     children: left,
                 },
+                UiNode::v_divider(),
                 UiNode::VStack {
                     gap: if roomy { ROOMY_ROW_GAP } else { 8.0 },
                     padding: 0.0,
@@ -665,13 +668,66 @@ mod tests {
             .collect()
     }
 
+    /// 4×2 圓環風格：標題是根直欄的第一個子節點（卡片左上整寬標題列），其下一列為「圓環｜明細」。
+    #[test]
+    fn medium_ring_puts_title_in_top_left_row() {
+        let mut widget = MemoryWidget::default();
+        assert!(widget.on_init("display_style = ring").is_ok());
+        assert!(widget.on_telemetry(&telemetry(54)));
+        assert!(widget.on_performance(&performance()));
+        let flat = widget
+            .on_render(&FrameContext::for_size(
+                WidgetSize::Medium4x2,
+                ThemeMode::Dark,
+                1.0,
+            ))
+            .to_flat_nodes();
+        let root_children: Vec<&FlatNodeKind> = flat
+            .iter()
+            .filter(|n| n.parent == Some(0))
+            .map(|n| &n.kind)
+            .collect();
+        assert!(matches!(flat[0].kind, FlatNodeKind::VStack));
+        assert!(matches!(
+            root_children.as_slice(),
+            [FlatNodeKind::Text { content, size, .. }, FlatNodeKind::HStack]
+                if content == "記憶體" && (*size - 13.0).abs() < f32::EPSILON
+        ));
+        // 「已使用」只寫在環內百分比下方；環旁的容量列改稱「用量」，不重複同一詞
+        let medium = texts(&widget, WidgetSize::Medium4x2);
+        assert!(medium.contains(&AMOUNT_LABEL.to_string()), "{medium:?}");
+        assert!(!medium.iter().any(|t| t == USED_LABEL), "{medium:?}");
+    }
+
+    /// 圓環中央與磁碟小工具一致：「34% 已使用」（各尺寸相同）；尚無資料時只有「--」。
+    #[test]
+    fn ring_center_reads_percent_used() {
+        let mut widget = MemoryWidget::default();
+        assert!(texts(&widget, WidgetSize::Large4x4).contains(&"--".to_string()));
+        assert!(widget.on_telemetry(&telemetry(54)));
+        for size in [
+            WidgetSize::Small2x2,
+            WidgetSize::Medium4x2,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ] {
+            let ring = widget
+                .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+                .to_flat_nodes()
+                .into_iter()
+                .find_map(|n| match n.kind {
+                    FlatNodeKind::RingGauge { value_text, .. } => Some(value_text),
+                    _ => None,
+                });
+            assert_eq!(ring.as_deref(), Some("34% 已使用"), "{size:?}");
+        }
+    }
+
     #[test]
     fn formats_capacities_like_task_manager() {
         assert_eq!(format_bytes(512 * 1024 * 1024), "512 MB");
         assert_eq!(format_bytes(GIB * 39 / 10), "3.9 GB");
         assert_eq!(format_bytes(128 * GIB), "128 GB");
-        assert_eq!(format_total(16 * GIB), "16 GB");
-        assert_eq!(format_total(GIB * 159 / 10), "15.9 GB");
         assert_eq!(format_pair(GIB * 39 / 10, 8 * GIB), "3.9 / 8.0 GB");
         assert_eq!(format_pair(40 * GIB, 128 * GIB), "40 / 128 GB");
         assert!((ratio_of(1, 0)).abs() < f32::EPSILON);
@@ -701,7 +757,16 @@ mod tests {
                 WidgetSize::XLarge6x4,
             ] {
                 let all = texts(&widget, size);
-                assert!(all.iter().any(|t| t == "49%"), "{style} {size:?}: {all:?}");
+                // 圓環中央為「49% 已使用」（宿主拆成兩行），其他風格為大字「49%」
+                assert!(
+                    all.iter().any(|t| t == "49%" || t == "49% 已使用"),
+                    "{style} {size:?}: {all:?}"
+                );
+                // 標題列右上角不再寫總容量（與圓環下方的用量重複）
+                assert!(
+                    !all.iter().any(|t| t.starts_with("共 ")),
+                    "{style} {size:?}"
+                );
                 assert!(
                     all.iter().any(|t| t.contains("7.8 / 16.0 GB")),
                     "{style} {size:?}: {all:?}"
@@ -745,8 +810,15 @@ mod tests {
                 1.0,
             ))
             .to_flat_nodes();
-        let columns: Vec<_> = flat.iter().filter(|n| n.parent == Some(0)).collect();
+        let columns: Vec<_> = flat
+            .iter()
+            .filter(|n| n.parent == Some(0) && matches!(n.kind, FlatNodeKind::VStack))
+            .collect();
         assert_eq!(columns.len(), 2);
+        assert!(
+            flat.iter().any(|n| n.parent == Some(0)
+                && matches!(n.kind, FlatNodeKind::Divider { vertical: true }))
+        );
         // 左欄：標題、圓環、與標題等高的空白（圓環因此垂直置中）
         let left: Vec<_> = flat
             .iter()
@@ -835,33 +907,32 @@ mod tests {
     }
 
     #[test]
-    fn trend_scale_shows_small_changes_without_amplifying_noise() {
+    fn trend_scale_is_fixed_zero_to_hundred_percent() {
         let mut widget = MemoryWidget::default();
-        // 49% → 52%：期間最小／最大值上下各留 10% 餘量，起伏佔滿其餘圖高
+        // 48.75% → 51.875%：點值就是使用率比例，不依期間最小／最大值放大
         assert!(widget.on_telemetry(&at(telemetry(78), 1_000)));
         assert!(widget.on_telemetry(&at(telemetry(83), 31_000)));
         let points = widget.trend_points();
         let (first, last) = (points[0], points[points.len() - 1]);
-        assert!((first - 1.0 / 12.0).abs() < 0.01, "{points:?}");
-        assert!((last - 11.0 / 12.0).abs() < 0.01, "{points:?}");
+        assert!((first - 0.4875).abs() < 0.001, "{points:?}");
+        assert!((last - 0.518_75).abs() < 0.001, "{points:?}");
         assert!(points.iter().all(|p| (0.0..=1.0).contains(p)));
-        // 不到 0.5% 的抖動不放大：49.0% → 49.1% 仍接近水平
-        let mut noisy = MemoryWidget::default();
-        let pct = |value: f32, timestamp_ms: u64| {
-            let mut batch = at(telemetry(78), timestamp_ms);
-            if let Some(memory) = batch.memory.as_mut() {
-                memory.used_pct = value;
-            }
-            batch
-        };
-        let _ = noisy.on_telemetry(&pct(49.0, 1_000));
-        let _ = noisy.on_telemetry(&pct(49.1, 31_000));
-        let points = noisy.trend_points();
-        assert!(points[points.len() - 1] - points[0] < 0.2, "{points:?}");
-        // 沒有變化時是一條置中的水平線
+        // 沒有變化時是一條位在使用率高度的水平線（48.75%），而不是置中
         let mut flat = MemoryWidget::default();
         assert!(flat.on_telemetry(&at(telemetry(78), 1_000)));
-        assert!(flat.trend_points().iter().all(|p| (p - 0.5).abs() < 0.01));
+        assert!(
+            flat.trend_points()
+                .iter()
+                .all(|p| (p - 0.4875).abs() < 0.001)
+        );
+        // 超出範圍的讀數限制在圖高內
+        let mut over = MemoryWidget::default();
+        let mut batch = at(telemetry(78), 1_000);
+        if let Some(memory) = batch.memory.as_mut() {
+            memory.used_pct = 130.0;
+        }
+        let _ = over.on_telemetry(&batch);
+        assert!(over.trend_points().iter().all(|p| (0.0..=1.0).contains(p)));
     }
 
     #[test]

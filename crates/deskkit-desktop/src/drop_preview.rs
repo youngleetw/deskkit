@@ -62,6 +62,12 @@ impl Spring {
         }
     }
 
+    /// 直接落在目標值（系統關閉動畫效果時）。
+    const fn settle(&mut self) {
+        self.value = self.target;
+        self.velocity = 0.0;
+    }
+
     /// 推進一步；回傳是否尚未收斂。
     fn step(&mut self, dt: f32, omega: f32, epsilon: f32) -> bool {
         let delta = self.value - self.target;
@@ -351,8 +357,8 @@ impl DropPreviewWindow {
 
         if deskkit_common::system_prefs::reduce_motion() {
             // 系統關閉動畫效果：落點框直接跳到新格子，只保留淡入淡出
-            self.x = Spring::at(self.x.target);
-            self.y = Spring::at(self.y.target);
+            self.x.settle();
+            self.y.settle();
         }
         let mut active = self.x.step(dt, MOVE_OMEGA, 0.3);
         active |= self.y.step(dt, MOVE_OMEGA, 0.3);

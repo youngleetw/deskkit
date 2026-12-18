@@ -35,12 +35,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowThreadProcessId, HICON, ICONINFO, IDI_APPLICATION, IsIconic,
     LoadIconW, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
     PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND,
-    PostMessageW, RegisterClassExW, RegisterWindowMessageW, SPI_SETDESKWALLPAPER, SW_RESTORE,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_DEVICECHANGE, WM_DISPLAYCHANGE,
-    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
-    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    PostMessageW, RegisterClassExW, RegisterWindowMessageW, SPI_SETCLIENTAREAANIMATION,
+    SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST, SW_RESTORE, SetForegroundWindow, SetWindowLongPtrW,
+    ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    WM_APP, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -120,7 +120,8 @@ pub enum TrayCommand {
     ExplorerRestarted,
     /// 偵測到桌面桌布更換（`WM_SETTINGCHANGE` + `SPI_SETDESKWALLPAPER`），需重建自模糊桌布快取
     WallpaperChanged,
-    /// 偵測到系統主題或高對比設定異動（`WM_SETTINGCHANGE` + `SPI_SETHIGHCONTRAST` / `ImmersiveColorSet`）
+    /// 偵測到系統主題、高對比或動畫效果設定異動（`WM_SETTINGCHANGE` + `SPI_SETHIGHCONTRAST` /
+    /// `SPI_SETCLIENTAREAANIMATION` / `ImmersiveColorSet`）
     SystemSettingsChanged,
     /// 偵測到鎖定畫面或解除鎖定（`WM_WTSSESSION_CHANGE`：`true` = 鎖定，`false` = 解鎖）
     SessionLocked(bool),
@@ -1216,7 +1217,10 @@ unsafe extern "system" fn tray_wnd_proc(
                     let area = (lparam.0 != 0)
                         .then(|| PCWSTR(lparam.0 as *const u16).to_string().ok())
                         .flatten();
-                    if setting_change_affects_appearance(spi_action, area.as_deref()) {
+                    if spi_action == SPI_SETHIGHCONTRAST.0
+                        || spi_action == SPI_SETCLIENTAREAANIMATION.0
+                        || setting_change_affects_appearance(spi_action, area.as_deref())
+                    {
                         queue_settings_changed(&state.queue);
                     }
                 }

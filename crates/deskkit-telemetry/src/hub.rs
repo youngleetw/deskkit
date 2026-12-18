@@ -323,6 +323,9 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
                 .insert(TelemetryChannel::MediaNowPlaying, timestamp_ms);
         }
         self.tick_performance(timestamp_ms);
+        if self.is_active(TelemetryChannel::GpuDetail) {
+            align_gpu_utilization(&mut self.latest, &self.latest_performance);
+        }
 
         &self.latest
     }
@@ -362,6 +365,24 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
     #[must_use]
     pub fn latest_masked_for(&self, manifest: &WidgetManifest) -> MaskedTelemetryBatch {
         self.latest.mask_for_manifest(manifest)
+    }
+}
+
+/// 兩條 GPU 頻道都在採集時，讓總覽的 GPU 使用率與細項的「最忙引擎」使用率一致。
+///
+/// 總覽（所有顯示卡）與細項（主顯示卡）是兩次不同的效能計數器查詢，數值會差幾個百分點；
+/// 同一時刻兩個小工具顯示不同的 GPU 數字會讓人無所適從，所以以細項為準。
+fn align_gpu_utilization(latest: &mut MaskedTelemetryBatch, perf: &PerformanceBatch) {
+    let busiest = perf.gpu_detail.as_ref().and_then(|detail| {
+        detail
+            .engines
+            .iter()
+            .map(|engine| engine.utilization_pct)
+            .filter(|pct| pct.is_finite())
+            .reduce(f32::max)
+    });
+    if let (Some(gpu), Some(pct)) = (latest.gpu.as_mut(), busiest) {
+        gpu.utilization_pct = pct.clamp(0.0, 100.0);
     }
 }
 
@@ -653,5 +674,37 @@ preferred_interval_ms = 10000
 
         hub.set_channels(&[]);
         assert_eq!(hub.active_channels().len(), 0);
+    }
+
+    #[test]
+    fn gpu_overview_follows_the_busiest_detail_engine() {
+        use deskkit_common::{GpuDetailSnapshot, GpuEngineUsage, GpuSnapshot};
+
+        let mut latest = MaskedTelemetryBatch {
+            gpu: Some(GpuSnapshot {
+                utilization_pct: 29.0,
+                ..GpuSnapshot::default()
+            }),
+            ..MaskedTelemetryBatch::default()
+        };
+        let mut perf = PerformanceBatch::default();
+        align_gpu_utilization(&mut latest, &perf);
+        assert!((latest.gpu.as_ref().map_or(0.0, |g| g.utilization_pct) - 29.0).abs() < 0.01);
+
+        perf.gpu_detail = Some(GpuDetailSnapshot {
+            engines: vec![
+                GpuEngineUsage {
+                    kind: "Copy".to_string(),
+                    utilization_pct: 4.0,
+                },
+                GpuEngineUsage {
+                    kind: "3D".to_string(),
+                    utilization_pct: 31.0,
+                },
+            ],
+            ..GpuDetailSnapshot::default()
+        });
+        align_gpu_utilization(&mut latest, &perf);
+        assert!((latest.gpu.as_ref().map_or(0.0, |g| g.utilization_pct) - 31.0).abs() < 0.01);
     }
 }

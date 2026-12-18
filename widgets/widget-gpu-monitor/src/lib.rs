@@ -8,6 +8,11 @@ use deskkit_sdk::{
 };
 
 const HISTORY_LEN: usize = 60;
+/// 引擎負載列兩組之間的最小間距 (DIP)：左組名稱再長，其數值與右組名稱仍至少隔這麼遠。
+const ENGINE_GROUP_GAP: f32 = 24.0;
+/// 4×4 / 6×4 說明列＋走勢圖組的伸展係數（上下彈性間隔為 1）：剩餘高度約 45 DIP 時
+/// 走勢圖多分到約 19 DIP，加上最小高度 36 DIP 約為 56 DIP。
+const TREND_GROUP_GROW: f32 = 1.5;
 
 /// 顯示卡監測小工具的呈現風格。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,36 +82,10 @@ fn engine_display_name(kind: &str) -> String {
     }
 }
 
-/// 走勢圖縱軸的最小跨度：20 個百分點（序列值為 `0.0..=1.0` 的比例）。
-const MIN_TREND_SPAN: f32 = 0.20;
-
-/// 把 `0.0..=1.0` 的使用率序列依資料範圍重新映射到 `0.0..=1.0`。
-///
-/// 縱軸範圍取資料的最小值到最大值、上下各留一成邊距，跨度不足 20 個百分點時以資料中點
-/// 為中心補足，並限制在 0%–100% 之內；因此平穩的負載仍看得出起伏，又不會把雜訊放大成劇烈波動。
-fn scale_to_data_range(points: &[f32]) -> Vec<f32> {
-    let finite = || points.iter().copied().filter(|v| v.is_finite());
-    let low = finite().fold(f32::INFINITY, f32::min);
-    let high = finite().fold(f32::NEG_INFINITY, f32::max);
-    if low > high {
-        return points.to_vec();
-    }
-    let half = ((high - low) * 0.6).max(MIN_TREND_SPAN * 0.5);
-    let mid = f32::midpoint(low, high);
-    let (mut bottom, mut top) = (mid - half, mid + half);
-    if bottom < 0.0 {
-        top -= bottom;
-        bottom = 0.0;
-    }
-    if top > 1.0 {
-        bottom = (bottom - (top - 1.0)).max(0.0);
-        top = 1.0;
-    }
-    let span = (top - bottom).max(f32::EPSILON);
-    points
-        .iter()
-        .map(|v| ((v - bottom) / span).clamp(0.0, 1.0))
-        .collect()
+/// 把 `0.0..=1.0` 的使用率序列以固定 0–100% 刻度輸出（搭配 `auto_scale: false`）：
+/// 數值不依峰值放大，低使用率就貼近圖底；超出範圍的值限制在圖高內。
+fn fit_to_full_scale(points: &[f32]) -> Vec<f32> {
+    points.iter().map(|v| v.clamp(0.0, 1.0)).collect()
 }
 
 impl GpuMonitorWidget {
@@ -226,26 +205,19 @@ impl GpuMonitorWidget {
         parts.join(" · ")
     }
 
-    fn sparkline(&self) -> UiNode {
+    /// 固定 0–100% 刻度的走勢圖（見 [`fit_to_full_scale`]），大尺寸加水平參考格線。
+    fn sparkline(&self, grid_lines: u8) -> UiNode {
         UiNode::Sparkline {
-            points: self.history.to_ordered_vec(),
+            points: fit_to_full_scale(&self.history.to_ordered_vec()),
             secondary: None,
             auto_scale: false,
             color: self.load_color(self.overall_pct()),
         }
+        .with_grid_lines(grid_lines)
     }
 
-    /// 縱軸依資料範圍縮放的走勢圖（4x4 / 6x4）：負載平穩時折線不再貼成一條近乎水平的線。
-    fn ranged_sparkline(&self) -> UiNode {
-        UiNode::Sparkline {
-            points: scale_to_data_range(&self.history.to_ordered_vec()),
-            secondary: None,
-            auto_scale: false,
-            color: self.load_color(self.overall_pct()),
-        }
-    }
-
-    /// 走勢圖上方的說明列：左側標示圖表內容，右側為近 60 秒的最高與平均使用率。
+    /// 走勢圖上方的說明列：左側標示圖表內容，右側為近 60 秒的峰值與平均使用率
+    /// （「峰值」用語與系統使用量的走勢標籤一致，兩者取同一定義的 GPU 使用率）。
     fn trend_caption_row(&self) -> UiNode {
         let points = self.history.to_ordered_vec();
         let mut children = vec![
@@ -257,7 +229,7 @@ impl GpuMonitorWidget {
             #[allow(clippy::cast_precision_loss)]
             let mean = points.iter().sum::<f32>() / points.len() as f32;
             children.push(UiNode::caption(
-                format!("最高 {:.0}% · 平均 {:.0}%", peak * 100.0, mean * 100.0),
+                format!("峰值 {:.0}% · 平均 {:.0}%", peak * 100.0, mean * 100.0),
                 11.0,
                 true,
             ));
@@ -302,44 +274,41 @@ impl GpuMonitorWidget {
         bars
     }
 
-    /// 卡面上列出的兩類引擎：最忙碌的引擎（焦點數字的來源）一定在內，
-    /// 其餘名額依序給「3D」與「視訊解碼」，仍不足時才補其他引擎。
+    /// 卡面引擎列列出的其他引擎（至多兩類）：最忙碌的引擎就是焦點數字本身，不再重複列出；
+    /// 名額依序給「3D」與「視訊解碼」，仍不足時才依使用率補其他引擎。
     ///
-    /// 一般情況最忙碌的就是 3D，因此呈現為「3D、視訊解碼」；
-    /// 其他引擎（例如運算）最忙時則為「運算、3D」，焦點數字不會對不上任何一格。
+    /// 一般情況最忙碌的就是 3D，因此呈現為「視訊解碼、複製」這類焦點數字之外的負載；
+    /// 其他引擎（例如運算）最忙時則為「3D、視訊解碼」。
     fn headline_engines(detail: &GpuDetailSnapshot) -> Vec<&deskkit_sdk::GpuEngineUsage> {
         let mut picked: Vec<&deskkit_sdk::GpuEngineUsage> = Vec::with_capacity(2);
+        let busiest = detail.engines.first();
         let preferred = ["3d", "videodecode"].into_iter().filter_map(|kind| {
             detail
                 .engines
                 .iter()
                 .find(|e| e.kind.eq_ignore_ascii_case(kind))
         });
-        for engine in detail
-            .engines
-            .first()
-            .into_iter()
-            .chain(preferred)
-            .chain(detail.engines.iter())
-        {
-            if picked.len() < 2 && !picked.iter().any(|p| std::ptr::eq(*p, engine)) {
+        for engine in preferred.chain(detail.engines.iter()) {
+            let is_busiest = busiest.is_some_and(|b| std::ptr::eq(b, engine));
+            if picked.len() < 2 && !is_busiest && !picked.iter().any(|p| std::ptr::eq(*p, engine)) {
                 picked.push(engine);
             }
         }
         picked
     }
 
-    /// 引擎負載（一列兩組：見 [`Self::headline_engines`]）：每組為「名稱 數值」，數值緊鄰名稱右側。
+    /// 引擎負載（一列至多兩組：見 [`Self::headline_engines`]）：每組為「名稱 數值」，數值緊鄰名稱右側。
     ///
-    /// 兩組各佔半張卡片並靠左，第二組從卡片中線起排：組內間距 6 DIP、組間留白遠大於 24 DIP，
-    /// 閱讀順序一看就是「3D 31%」「視訊解碼 12%」兩個配對，而不是四個等距的欄位。
-    /// 只留一列，把高度還給走勢圖；等寬欄由兩欄格線提供，格線包在橫列內才不會在直欄中搶佔走勢圖的高度。
+    /// 第一組靠左、第二組靠右（右緣與上方「峰值 · 平均」說明列同樣對齊卡片內距右緣），
+    /// 兩組之間由彈性間隔撐開：組內間距 6 DIP、組間至少 24 DIP，
+    /// 閱讀順序一看就是「視訊解碼 12%」「複製 3%」兩個配對，而不是四個等距的欄位。
+    /// 只有最忙碌的引擎（已是焦點數字）時不畫這一列。
     fn engine_columns(&self) -> Option<UiNode> {
         let detail = self.detail.as_ref()?;
-        if detail.engines.is_empty() {
+        let engines = Self::headline_engines(detail);
+        if engines.is_empty() {
             return None;
         }
-        let engines = Self::headline_engines(detail);
         let row = |engine: &deskkit_sdk::GpuEngineUsage| UiNode::HStack {
             gap: 6.0,
             padding: 0.0,
@@ -360,42 +329,42 @@ impl GpuMonitorWidget {
                     tabular_nums: true,
                     ellipsis: false,
                 },
-                UiNode::Spacer,
             ],
         };
-        let column = |index: usize| UiNode::VStack {
-            gap: 8.0,
-            padding: 0.0,
-            children: engines.get(index).copied().map(row).into_iter().collect(),
-        };
+        let mut children: Vec<UiNode> = Vec::with_capacity(3);
+        children.extend(engines.first().copied().map(row));
+        // 彈性間隔把第二組推到右緣；橫列間距 24 DIP 保證兩組之間至少隔 24 DIP
+        children.push(UiNode::Spacer);
+        children.extend(engines.get(1).copied().map(row));
         Some(UiNode::HStack {
-            gap: 0.0,
+            gap: ENGINE_GROUP_GAP / 2.0,
             padding: 0.0,
-            children: vec![UiNode::Grid {
-                columns: 2,
-                // 溝槽 24 DIP：即使左組名稱很長，其數值與右組名稱之間仍至少隔 24 DIP
-                gap: 24.0,
-                padding: 0.0,
-                children: vec![column(0), column(1)],
-            }],
+            children,
         })
     }
 
+    /// 2×2 的記憶體次要說明（例：`記憶體 3.2 / 12.0 GB`）：優先呈現專用記憶體；
+    /// 內建顯示卡沒有專用記憶體時改呈現共用記憶體（`共用 …`）；兩者總量皆未知時為 `None`。
+    fn small_memory_caption(&self) -> Option<String> {
+        let detail = self.detail.as_ref()?;
+        let (label, used, total) = if detail.dedicated_total_bytes > 0 {
+            (
+                "記憶體",
+                detail.dedicated_used_bytes,
+                detail.dedicated_total_bytes,
+            )
+        } else {
+            ("共用", detail.shared_used_bytes, detail.shared_total_bytes)
+        };
+        (total > 0).then(|| format!("{label} {}", format_usage(used, total)))
+    }
+
+    /// 2×2：標題、焦點數字，其正下方的橫條即為同一個使用率（與焦點數字一致），
+    /// 再下為最忙引擎與溫度、記憶體次要小字（文字標明「記憶體」，不另畫無標籤的記憶體橫條）。
     fn render_small(&self) -> UiNode {
-        // 優先呈現專用記憶體；內建顯示卡沒有專用記憶體時改呈現共用記憶體
-        let (used, total) = self.detail.as_ref().map_or((0, 0), |d| {
-            if d.dedicated_total_bytes > 0 {
-                (d.dedicated_used_bytes, d.dedicated_total_bytes)
-            } else {
-                (d.shared_used_bytes, d.shared_total_bytes)
-            }
-        });
+        let memory = self.small_memory_caption();
         if self.style == GpuStyle::Ring {
-            let caption = if total > 0 {
-                format_usage(used, total)
-            } else {
-                self.status_caption()
-            };
+            let caption = memory.unwrap_or_else(|| self.status_caption());
             return UiNode::VStack {
                 gap: 4.0,
                 padding: 16.0,
@@ -406,22 +375,18 @@ impl GpuMonitorWidget {
                 ],
             };
         }
-        let mut children = vec![
-            self.title(),
-            self.focus_number(36.0),
-            UiNode::caption(self.status_caption(), 11.0, true),
-        ];
-        if total > 0 {
-            #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-            let ratio = (used as f64 / total as f64).clamp(0.0, 1.0) as f32;
-            children.push(UiNode::caption(format_usage(used, total), 11.0, true));
+        let mut children = vec![self.title(), self.focus_number(36.0)];
+        if self.detail.is_some() {
+            let pct = self.overall_pct();
             children.push(UiNode::ProgressBar {
                 label: String::new(),
-                ratio,
+                ratio: (pct / 100.0).clamp(0.0, 1.0),
                 value_text: String::new(),
-                color: self.load_color(ratio * 100.0),
+                color: self.load_color(pct),
             });
         }
+        children.push(UiNode::caption(self.status_caption(), 11.0, true));
+        children.extend(memory.map(|text| UiNode::caption(text, 11.0, true)));
         UiNode::VStack {
             gap: 4.0,
             padding: 16.0,
@@ -472,7 +437,7 @@ impl GpuMonitorWidget {
                     },
                 ],
             });
-            right_children.push(self.sparkline());
+            right_children.push(self.sparkline(2));
         }
         let right = UiNode::VStack {
             gap: if ring_style { 6.0 } else { 4.0 },
@@ -500,19 +465,105 @@ impl GpuMonitorWidget {
             ],
         }];
         if self.style == GpuStyle::Ring {
-            children.push(self.ring());
+            children.push(
+                self.ring()
+                    .with_stroke_width(10.5)
+                    .with_value_font_size(32.0),
+            );
         } else {
-            children.push(self.focus_number(40.0));
-            // 說明列佔去一列高度，圖區因此縮小、下方表格上移
-            children.push(self.trend_caption_row());
-            children.push(self.ranged_sparkline());
+            // 標題、主數字、分隔線、帶參考格線的 60 秒走勢圖、分隔線、引擎與記憶體進度條：
+            // 取消上下冗餘彈性空白，走勢圖填滿中段高度，層次緊湊
+            children.push(self.focus_number(44.0));
+            children.push(UiNode::divider());
+            children.push(UiNode::VStack {
+                gap: 4.0,
+                padding: 0.0,
+                children: vec![self.trend_caption_row(), self.sparkline(3)],
+            });
         }
-        children.extend(self.engine_columns());
-        children.extend(self.memory_bars());
+        let engines = self.engine_columns();
+        let bars = self.memory_bars();
+        if engines.is_some() || !bars.is_empty() {
+            children.push(UiNode::divider());
+        }
+        children.extend(engines);
+        children.extend(bars);
         UiNode::VStack {
             gap: 8.0,
             padding: 16.0,
             children,
+        }
+    }
+
+    /// 6×4 左欄主引擎副標（不含溫度，避免與標題列右上角溫度重複）。
+    fn busiest_engine_caption(&self) -> String {
+        let Some(detail) = self.detail.as_ref() else {
+            return "等待資料".to_string();
+        };
+        detail.engines.first().map_or_else(
+            || "顯示卡負載".to_string(),
+            |engine| format!("{} 引擎", engine_display_name(&engine.kind)),
+        )
+    }
+
+    /// 6×4 專屬雙欄監測面板：左欄為顯卡名稱、溫度、焦點數據（或大圓環）與專用／共用記憶體條；
+    /// 右欄以垂直細分隔線區隔，放大呈現帶參考格線的 60 秒走勢圖與次要引擎負載。
+    fn render_xlarge(&self) -> UiNode {
+        let temperature = self
+            .temperature()
+            .map_or_else(String::new, |c| format!("[flame] {c:.0}°C"));
+        let mut left = vec![UiNode::HStack {
+            gap: 8.0,
+            padding: 0.0,
+            children: vec![
+                self.title(),
+                UiNode::Spacer,
+                UiNode::caption(temperature, 11.0, true),
+            ],
+        }];
+        if self.style == GpuStyle::Ring {
+            left.push(
+                self.ring()
+                    .with_stroke_width(11.0)
+                    .with_value_font_size(34.0),
+            );
+        } else {
+            left.push(self.focus_number(48.0));
+            left.push(UiNode::caption(self.busiest_engine_caption(), 12.0, true));
+            left.push(UiNode::Spacer);
+        }
+        let bars = self.memory_bars();
+        if !bars.is_empty() {
+            left.push(UiNode::divider());
+            left.extend(bars);
+        }
+
+        let mut right = vec![UiNode::VStack {
+            gap: 6.0,
+            padding: 0.0,
+            children: vec![self.trend_caption_row(), self.sparkline(3)],
+        }];
+        if let Some(engines) = self.engine_columns() {
+            right.push(UiNode::divider());
+            right.push(engines);
+        }
+
+        UiNode::HStack {
+            gap: 16.0,
+            padding: 16.0,
+            children: vec![
+                UiNode::VStack {
+                    gap: 8.0,
+                    padding: 0.0,
+                    children: left,
+                },
+                UiNode::v_divider(),
+                UiNode::VStack {
+                    gap: 8.0,
+                    padding: 0.0,
+                    children: right,
+                },
+            ],
         }
     }
 }
@@ -541,11 +592,72 @@ impl Widget for GpuMonitorWidget {
         true
     }
 
+    /// 4×4 走勢樣式：走勢圖組伸展填滿中段；6×4 雙欄面板以 `1.0 : 1.25` 分配左右欄寬度；
+    /// 標題列與引擎配對列皆關閉多餘 `flex_grow`，讓「名稱＋數值」緊鄰配對而不被拉成四等分。
+    fn on_render_flat(&self, ctx: &FrameContext) -> Vec<deskkit_sdk::FlatUiNode> {
+        let mut flat = self.on_render(ctx).to_flat_nodes();
+        if matches!(ctx.size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4) {
+            // 標題列與走勢說明列不垂直膨脹
+            for node in &mut flat {
+                if node.id != 0 && matches!(node.kind, deskkit_sdk::FlatNodeKind::HStack) {
+                    node.style.flex_grow = 0.0;
+                }
+            }
+            // 引擎列內的配對組（`HStack [名稱, 數值]`）改採起點緊靠，確保數值緊接名稱 6 DIP
+            let pair_rows: Vec<u32> = flat
+                .iter()
+                .filter(|n| matches!(n.kind, deskkit_sdk::FlatNodeKind::HStack))
+                .filter(|n| {
+                    n.parent.is_some_and(|pid| {
+                        flat.iter()
+                            .find(|p| p.id == pid)
+                            .is_some_and(|p| matches!(p.kind, deskkit_sdk::FlatNodeKind::HStack))
+                    })
+                })
+                .map(|n| n.id)
+                .collect();
+            for node in &mut flat {
+                if pair_rows.contains(&node.id) {
+                    node.style.flex_grow = 0.0;
+                    node.style.justify = deskkit_sdk::JustifyMode::Start;
+                }
+            }
+        }
+        if ctx.size == WidgetSize::Large4x4 {
+            let group = flat.iter().find_map(|n| match n.kind {
+                deskkit_sdk::FlatNodeKind::Sparkline { .. } => n.parent,
+                _ => None,
+            });
+            if let Some(node) = flat.iter_mut().find(|n| Some(n.id) == group) {
+                node.style.flex_grow = TREND_GROUP_GROW;
+            }
+        } else if ctx.size == WidgetSize::XLarge6x4 {
+            let mut cols = flat.iter_mut().filter(|n| {
+                n.parent == Some(0) && matches!(n.kind, deskkit_sdk::FlatNodeKind::VStack)
+            });
+            if let Some(left) = cols.next() {
+                left.style.flex_grow = 1.0;
+            }
+            if let Some(right) = cols.next() {
+                right.style.flex_grow = 1.25;
+            }
+            let group = flat.iter().find_map(|n| match n.kind {
+                deskkit_sdk::FlatNodeKind::Sparkline { .. } => n.parent,
+                _ => None,
+            });
+            if let Some(node) = flat.iter_mut().find(|n| Some(n.id) == group) {
+                node.style.flex_grow = 1.0;
+            }
+        }
+        flat
+    }
+
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
         match ctx.size {
             WidgetSize::Small2x2 => self.render_small(),
             WidgetSize::Medium4x2 => self.render_medium(),
-            WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => self.render_large(),
+            WidgetSize::Large4x4 => self.render_large(),
+            WidgetSize::XLarge6x4 => self.render_xlarge(),
         }
     }
 }
@@ -648,19 +760,22 @@ mod tests {
     }
 
     #[test]
-    fn trend_axis_follows_data_range_with_minimum_span() {
-        // 平穩負載（30%–34%）：跨度補足為 20 個百分點（22%–42%），折線落在圖區中段
-        let flat = scale_to_data_range(&[0.30, 0.34, 0.32]);
-        assert!((flat[0] - 0.4).abs() < 0.01 && (flat[1] - 0.6).abs() < 0.01);
-        // 起伏大（10%–90%）：範圍 2%–98%，上下各留邊距
-        let wide = scale_to_data_range(&[0.10, 0.90]);
-        assert!(wide[0] > 0.05 && wide[0] < 0.12 && wide[1] > 0.88 && wide[1] < 0.95);
-        // 貼近 0% 時範圍不會低於 0%
-        let idle = scale_to_data_range(&[0.0, 0.02]);
-        assert!(idle[0].abs() < 0.001 && (idle[1] - 0.1).abs() < 0.01);
-        assert_eq!(scale_to_data_range(&[]).len(), 0);
+    fn trend_axis_is_fixed_zero_to_hundred_percent() {
+        // 9–14% 的小波動：原樣畫在圖高 9–14% 處（不依峰值放大），底部固定為 0%
+        let calm = fit_to_full_scale(&[0.09, 0.14, 0.11]);
+        assert!((calm[0] - 0.09).abs() < 1e-4 && (calm[1] - 0.14).abs() < 1e-4);
+        // 峰值 60%：畫在圖高 60%
+        let busy = fit_to_full_scale(&[0.30, 0.60]);
+        assert!((busy[0] - 0.3).abs() < 1e-4 && (busy[1] - 0.6).abs() < 1e-4);
+        // 超出範圍的值：限制在圖高內
+        let clipped = fit_to_full_scale(&[-0.2, 1.5]);
+        assert!(clipped[0].abs() < 1e-4 && (clipped[1] - 1.0).abs() < 1e-4);
+        // 閒置與異常值：不超出圖高
+        let idle = fit_to_full_scale(&[0.0, 0.02, f32::NAN]);
+        assert!(idle[0].abs() < 1e-4 && (idle[1] - 0.02).abs() < 1e-4);
+        assert_eq!(fit_to_full_scale(&[]).len(), 0);
 
-        // 4x4：走勢圖上方有說明列（最高與平均），圖表使用依範圍縮放後的序列
+        // 4x4：走勢圖上方有說明列（峰值與平均，用語與系統使用量一致），圖表使用固定刻度的序列
         let mut widget = GpuMonitorWidget::default();
         assert!(widget.on_performance(&batch(None)));
         let nodes = widget
@@ -672,12 +787,12 @@ mod tests {
             .to_flat_nodes();
         assert!(nodes.iter().any(|n| matches!(
             &n.kind,
-            FlatNodeKind::Text { content, .. } if content == "最高 41% · 平均 41%"
+            FlatNodeKind::Text { content, .. } if content == "峰值 41% · 平均 41%"
         )));
         assert!(nodes.iter().any(|n| matches!(
             &n.kind,
             FlatNodeKind::Sparkline { primary, .. }
-                if primary.len() == 1 && (primary[0] - 0.5).abs() < 0.01
+                if primary.len() == 1 && (primary[0] - 0.41).abs() < 0.01
         )));
     }
 
@@ -685,9 +800,10 @@ mod tests {
     fn large_card_lists_two_engines_in_one_row() {
         let mut widget = GpuMonitorWidget::default();
         assert!(widget.on_performance(&batch(None)));
-        // 3D 最忙：一列兩組「3D 41%」「視訊解碼 12%」，其餘引擎不列（高度還給走勢圖）
+        // 3D 最忙（焦點數字 41%）：引擎列不重複 3D，改列「視訊解碼 12%」「複製 3%」
         let all = texts(&widget, WidgetSize::Large4x4);
-        assert!(all.contains(&"3D".to_string()) && all.contains(&"視訊解碼".to_string()));
+        assert!(!all.contains(&"3D".to_string()));
+        assert!(all.contains(&"視訊解碼".to_string()) && all.contains(&"複製".to_string()));
         // 每組內數值緊接在名稱之後（中間沒有把數值推到欄尾的彈性間隔），兩組之間溝槽 ≥ 24 DIP
         let flat = widget
             .on_render(&FrameContext::for_size(
@@ -696,7 +812,7 @@ mod tests {
                 1.0,
             ))
             .to_flat_nodes();
-        for (name, value) in [("3D", "41%"), ("視訊解碼", "12%")] {
+        for (name, value) in [("視訊解碼", "12%"), ("複製", "3%")] {
             let label = flat.iter().position(
                 |n| matches!(&n.kind, FlatNodeKind::Text { content, .. } if content == name),
             );
@@ -708,12 +824,35 @@ mod tests {
                 "{name}"
             );
         }
-        assert!(flat.iter().any(
-            |n| matches!(n.kind, FlatNodeKind::Grid { columns: 2 }) && n.style.gap >= 24.0
+        // 兩組之間是彈性間隔（第二組靠右對齊卡片內距右緣），間隔兩側各一份列距合計 ≥ 24 DIP
+        let first_group = flat
+            .iter()
+            .position(
+                |n| matches!(&n.kind, FlatNodeKind::Text { content, .. } if content == "視訊解碼"),
+            )
+            .and_then(|i| flat[i].parent);
+        let engine_row = first_group.and_then(|g| flat.iter().find(|n| n.id == g)?.parent);
+        let row_children: Vec<&FlatNodeKind> = flat
+            .iter()
+            .filter(|n| engine_row.is_some() && n.parent == engine_row)
+            .map(|n| &n.kind)
+            .collect();
+        assert!(matches!(
+            row_children.as_slice(),
+            [
+                FlatNodeKind::HStack,
+                FlatNodeKind::Spacer,
+                FlatNodeKind::HStack
+            ]
         ));
-        assert!(!all.contains(&"複製".to_string()));
+        let row_gap = engine_row
+            .and_then(|r| flat.iter().find(|n| n.id == r))
+            .map_or(0.0, |n| n.style.gap);
+        assert!(row_gap * 2.0 >= 24.0);
+        // 41% 只出現一次（焦點數字），不在引擎列重複
+        assert_eq!(all.iter().filter(|t| *t == "41%").count(), 1);
 
-        // 其他引擎最忙時：它（焦點數字的來源）一定列出，另一格給 3D
+        // 其他引擎最忙時：它就是焦點數字，引擎列改列 3D 與視訊解碼
         let mut compute = batch(None);
         if let Some(detail) = compute.gpu_detail.as_mut() {
             detail.engines.insert(
@@ -726,11 +865,11 @@ mod tests {
         }
         assert!(widget.on_performance(&compute));
         let all = texts(&widget, WidgetSize::Large4x4);
-        assert!(all.contains(&"88%".to_string()));
-        assert!(all.contains(&"運算".to_string()) && all.contains(&"3D".to_string()));
-        assert!(!all.contains(&"視訊解碼".to_string()));
+        assert_eq!(all.iter().filter(|t| *t == "88%").count(), 1);
+        assert!(!all.contains(&"運算".to_string()));
+        assert!(all.contains(&"3D".to_string()) && all.contains(&"視訊解碼".to_string()));
 
-        // 沒有 3D／視訊解碼引擎時，依使用率補滿兩格
+        // 沒有 3D／視訊解碼引擎時，依使用率補其他引擎（最忙的複製已是焦點數字）
         let mut other = batch(None);
         if let Some(detail) = other.gpu_detail.as_mut() {
             detail.engines = vec![
@@ -746,7 +885,80 @@ mod tests {
         }
         assert!(widget.on_performance(&other));
         let all = texts(&widget, WidgetSize::Large4x4);
-        assert!(all.contains(&"複製".to_string()) && all.contains(&"視訊編碼".to_string()));
+        assert!(!all.contains(&"複製".to_string()) && all.contains(&"視訊編碼".to_string()));
+
+        // 只有一類引擎：不畫引擎列
+        let mut single = batch(None);
+        if let Some(detail) = single.gpu_detail.as_mut() {
+            detail.engines.truncate(1);
+        }
+        assert!(widget.on_performance(&single));
+        let all = texts(&widget, WidgetSize::Large4x4);
+        assert!(!all.contains(&"3D".to_string()));
+        assert_eq!(all.iter().filter(|t| *t == "41%").count(), 1);
+    }
+
+    /// 4×4：說明列與走勢圖同一組（說明緊貼圖上方），整組伸展係數讓圖高約 56 DIP。
+    #[test]
+    fn large_trend_caption_hugs_the_chart() {
+        let mut widget = GpuMonitorWidget::default();
+        assert!(widget.on_performance(&batch(None)));
+        let flat = widget.on_render_flat(&FrameContext::for_size(
+            WidgetSize::Large4x4,
+            ThemeMode::Dark,
+            1.0,
+        ));
+        let group = flat.iter().find_map(|n| match n.kind {
+            FlatNodeKind::Sparkline { .. } => n.parent,
+            _ => None,
+        });
+        let group = flat.iter().find(|n| Some(n.id) == group);
+        assert!(group.is_some_and(|g| matches!(g.kind, FlatNodeKind::VStack)
+            && (g.style.gap - 4.0).abs() < 0.01
+            && (g.style.flex_grow - TREND_GROUP_GROW).abs() < 0.01));
+    }
+
+    #[test]
+    fn small_bar_matches_the_focus_number_and_memory_is_labelled() {
+        let mut widget = GpuMonitorWidget::default();
+        assert!(widget.on_performance(&batch(Some(58.0))));
+        let flat = widget
+            .on_render(&FrameContext::for_size(
+                WidgetSize::Small2x2,
+                ThemeMode::Dark,
+                1.0,
+            ))
+            .to_flat_nodes();
+        // 唯一的橫條緊接在焦點數字之後，比例與焦點數字相同（41%）
+        let focus = flat.iter().position(
+            |n| matches!(&n.kind, FlatNodeKind::Text { content, .. } if content == "41%"),
+        );
+        assert!(focus.is_some());
+        let bars: Vec<(usize, f32)> = flat
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| match n.kind {
+                FlatNodeKind::ProgressBar { ratio, .. } => Some((i, ratio)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bars.len(), 1);
+        assert_eq!(Some(bars[0].0), focus.map(|i| i + 1));
+        assert!((bars[0].1 - 0.41).abs() < 1e-4);
+        // 記憶體改為有標籤的次要小字
+        let all = texts(&widget, WidgetSize::Small2x2);
+        assert!(all.contains(&"記憶體 3.0 / 12.0 GB".to_string()), "{all:?}");
+        assert!(all.contains(&"3D · 58°C".to_string()));
+
+        // 沒有專用記憶體（內建顯示卡）：改標示共用記憶體
+        let mut integrated = batch(None);
+        if let Some(detail) = integrated.gpu_detail.as_mut() {
+            detail.dedicated_total_bytes = 0;
+            detail.dedicated_used_bytes = 0;
+        }
+        assert!(widget.on_performance(&integrated));
+        let all = texts(&widget, WidgetSize::Small2x2);
+        assert!(all.contains(&"共用 0.5 / 16.0 GB".to_string()), "{all:?}");
     }
 
     #[test]
@@ -772,5 +984,25 @@ mod tests {
                 .count();
             assert_eq!((rings, trends), (1, 0), "{size:?}");
         }
+    }
+
+    #[test]
+    fn xlarge_uses_two_column_layout_with_gridlines_and_divider() {
+        let mut widget = GpuMonitorWidget::default();
+        assert!(widget.on_performance(&batch(Some(62.0))));
+        let flat = widget.on_render_flat(&FrameContext::for_size(
+            WidgetSize::XLarge6x4,
+            ThemeMode::Dark,
+            1.0,
+        ));
+        assert!(matches!(flat[0].kind, FlatNodeKind::HStack));
+        assert!(
+            flat.iter().any(|n| n.parent == Some(0)
+                && matches!(n.kind, FlatNodeKind::Divider { vertical: true }))
+        );
+        assert!(
+            flat.iter()
+                .any(|n| matches!(n.kind, FlatNodeKind::Sparkline { grid_lines: 3, .. }))
+        );
     }
 }

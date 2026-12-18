@@ -357,6 +357,7 @@ mod tests {
                     action_id,
                     label,
                     icon,
+                    ..
                 } => Some((action_id, label, icon.unwrap_or_default())),
                 _ => None,
             })

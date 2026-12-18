@@ -236,6 +236,7 @@ unsafe fn draw_thumbnail(
     ui: &mut ManagerUiState,
     key: &ThumbKey,
     card: FocusRect,
+    display_scale: f32,
 ) -> Result<(), RenderError> {
     let (image_key, outset, failed) = match ui.thumbs.lookup(key) {
         ThumbLookup::Exact(ThumbState::Ready(img)) => (Some(key.clone()), img.outset_dip, None),
@@ -257,7 +258,8 @@ unsafe fn draw_thumbnail(
             draw_thumb_skeleton(page, card, failed.is_some(), 1.0 - opacity)?;
         }
         if let Some(bmp) = bitmap {
-            let dest = rect(card.inflate(outset));
+            // 快取的陰影外擴以縮圖比例記錄；以其他比例顯示（設定頁預覽）時等比換算
+            let dest = rect(card.inflate(outset * display_scale / THUMB_SCALE));
             page.ctx.DrawBitmap(
                 &bmp,
                 Some(&raw const dest),
@@ -408,10 +410,11 @@ unsafe fn draw_on_desktop_mark(
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
         let accent = solid(ctx, fade(colors.accent))?;
-        // 內縮至卡片圓角內側，確保鍵盤外擴焦點環完整包覆縮圖而不切割勾選徽章
+        // 跨在卡片右上角上（與「加入」徽章同一套位置），不蓋住縮圖裡的文字；
+        // 外圈以卡片底色描邊，與焦點環或縮圖邊緣交會時仍清楚分開
         let center = Vector2 {
-            X: card.right - 9.0,
-            Y: card.top + 9.0,
+            X: card.right - 1.0,
+            Y: card.top + 1.0,
         };
         let back = solid(ctx, colors.card_bg_opaque())?;
         let outer = circle(center, 8.8);
@@ -464,12 +467,12 @@ unsafe fn draw_add_badge(page: &PageCtx<'_>, card: FocusRect) -> Result<(), Rend
     }
 }
 
-/// 已在桌面的縮圖上「再放一個」的「+」圓心：與右上角的勾選徽章左右對稱、同樣內縮在卡片圓角內，
-/// 鍵盤焦點環（外擴）不會切到它。
+/// 已在桌面的縮圖上「再放一個」的「+」圓心：與右上角的勾選徽章左右對稱、同樣跨在卡片角上，
+/// 畫在焦點環之上，外圈卡片底色描邊讓兩者清楚分開。
 fn another_badge_center(card: FocusRect) -> Vector2 {
     Vector2 {
-        X: card.left + 9.0,
-        Y: card.top + 9.0,
+        X: card.left + 1.0,
+        Y: card.top + 1.0,
     }
 }
 
@@ -1499,7 +1502,7 @@ unsafe fn paint_block_cells(
                     || focused_thumb
                     || focused_another);
             if visible {
-                draw_thumbnail(page, ui, &key, card)?;
+                draw_thumbnail(page, ui, &key, card, THUMB_SCALE)?;
                 draw_cell_badges(page, ui, entry, card, cell.size, hovered, show_another)?;
                 let compact_size =
                     matches!(cell.size, WidgetSize::Small2x2 | WidgetSize::Medium4x2);
@@ -1550,6 +1553,11 @@ unsafe fn paint_block_cells(
     Ok(())
 }
 
+/// 設定頁預覽的漸層舞台距卡片邊緣 (DIP)。
+const DETAIL_STAGE_INSET: f32 = 6.0;
+/// 設定頁預覽卡上下距漸層舞台邊緣 (DIP)：卡片投影完整落在舞台內。
+const DETAIL_STAGE_PAD: f32 = 16.0;
+
 /// 設定頁頂端的預覽：目前尺寸與設定的實際外觀（與小工具庫共用縮圖與快取）。回傳卡片底端的 Y 座標。
 ///
 /// # Safety
@@ -1566,14 +1574,24 @@ pub unsafe fn paint_detail_preview(
     if entry.load_failed {
         return Ok(y - GROUP_GAP);
     }
+    // 預覽接近實際尺寸（上限 [`gallery::DETAIL_PREVIEW_SCALE`]），寬型卡在窄視窗時等比縮到放得下；
     // 卡片高度依目前選取尺寸緊密調整，避免小尺寸出現過多上下空白（B8）
-    let (tw, th) = gallery::thumb_dims(entry.selected_size);
+    let (full_w, full_h) = entry.selected_size.dip_dimensions();
+    let stage_w = (page.x1 - page.x0 - 2.0 * (DETAIL_STAGE_INSET + DETAIL_STAGE_PAD)).max(1.0);
+    let scale = (stage_w / full_w.max(1.0)).clamp(THUMB_SCALE, gallery::DETAIL_PREVIEW_SCALE);
+    let (tw, th) = (full_w * scale, full_h * scale);
+    // 預覽卡在漸層舞台內上下各留 16 DIP：卡片投影完整落在舞台內，不會貼邊被切掉
     let pad = 10.0;
-    let card_h = th + 2.0 * pad + THUMB_LABEL_GAP + THUMB_LABEL_H;
+    let card_h = DETAIL_STAGE_INSET
+        + DETAIL_STAGE_PAD
+        + th
+        + DETAIL_STAGE_PAD
+        + THUMB_LABEL_GAP
+        + THUMB_LABEL_H
+        + pad;
     let center_x = f32::midpoint(page.x0, page.x1);
-    // 縮圖與尺寸名稱作為一組，在卡片內垂直置中
-    let group_h = th + THUMB_LABEL_GAP + THUMB_LABEL_H;
-    let thumb_bottom = y + (card_h - group_h) * 0.5 + th;
+    let thumb_bottom = y + DETAIL_STAGE_INSET + DETAIL_STAGE_PAD + th;
+    let stage_bottom = thumb_bottom + DETAIL_STAGE_PAD;
     let card = FocusRect::new(
         center_x - tw * 0.5,
         thumb_bottom - th,
@@ -1582,9 +1600,9 @@ pub unsafe fn paint_detail_preview(
     );
     let label = FocusRect::new(
         page.x0,
-        thumb_bottom + THUMB_LABEL_GAP,
+        stage_bottom + THUMB_LABEL_GAP,
         page.x1,
-        thumb_bottom + THUMB_LABEL_GAP + THUMB_LABEL_H,
+        stage_bottom + THUMB_LABEL_GAP + THUMB_LABEL_H,
     );
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
@@ -1592,10 +1610,10 @@ pub unsafe fn paint_detail_preview(
         // 柔和桌布漸層舞台（高對比不畫）：讓使用者拉動「玻璃不透明度」滑桿時一眼看見透出質感
         if !page.colors.high_contrast {
             let stage_rect = D2D_RECT_F {
-                left: page.x0 + 6.0,
-                top: y + 6.0,
-                right: page.x1 - 6.0,
-                bottom: thumb_bottom + 6.0,
+                left: page.x0 + DETAIL_STAGE_INSET,
+                top: y + DETAIL_STAGE_INSET,
+                right: page.x1 - DETAIL_STAGE_INSET,
+                bottom: stage_bottom,
             };
             super::tone_ui::draw_preview_wallpaper_stage(page.ctx, ui.theme, stage_rect, 8.0);
         }
@@ -1606,7 +1624,7 @@ pub unsafe fn paint_detail_preview(
                 size: entry.selected_size,
                 priority: gallery::ThumbPriority::Visible,
             });
-            draw_thumbnail(page, ui, &key, card)?;
+            draw_thumbnail(page, ui, &key, card, scale)?;
         }
         let caption = format!(
             "{}{}",

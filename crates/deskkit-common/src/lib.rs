@@ -432,6 +432,10 @@ pub enum SemanticColor {
     Warning,
     /// 高負載 / 錯誤（紅色）
     Danger,
+    /// 第三層次要文字色（Apple tertiaryLabel，用於次要輔助標註）
+    Tertiary,
+    /// 紫色（Apple System Purple）
+    Purple,
 }
 
 /// 容器交錯軸對齊模式（對應 `wit/widget.wit` `align-mode`）。
@@ -575,6 +579,12 @@ pub enum FlatNodeKind {
         value_text: String,
         /// 語意色
         color: SemanticColor,
+        /// 選配中央主數字字級 (DIP)；`None` 依圓環直徑自動計算（約 22% 直徑）
+        #[serde(default)]
+        value_font_size: Option<f32>,
+        /// 選配圓環線寬 (DIP)；`None` 依直徑自動計算
+        #[serde(default)]
+        stroke_width: Option<f32>,
     },
     /// 開口弧形儀表
     ArcGauge {
@@ -586,6 +596,12 @@ pub enum FlatNodeKind {
         value_text: String,
         /// 語意色
         color: SemanticColor,
+        /// 選配中央主數字字級 (DIP)；`None` 依直徑自動計算
+        #[serde(default)]
+        value_font_size: Option<f32>,
+        /// 選配弧線寬度 (DIP)；`None` 依直徑自動計算
+        #[serde(default)]
+        stroke_width: Option<f32>,
     },
     /// 橫條進度條
     ProgressBar {
@@ -598,7 +614,27 @@ pub enum FlatNodeKind {
         /// 語意色
         color: SemanticColor,
     },
-    /// 即時折線走勢圖（支援雙線與 Y 軸自動縮放）
+    /// 區間條（Apple Weather 溫度區間條與通用範圍膠囊）
+    RangeBar {
+        /// 區間起點比例 (`0.0..=1.0`)
+        start: f32,
+        /// 區間終點比例 (`0.0..=1.0`)
+        end: f32,
+        /// 選配目前數值圓點位置 (`0.0..=1.0`)
+        #[serde(default)]
+        marker: Option<f32>,
+        /// 漸層起點語意色
+        start_color: SemanticColor,
+        /// 漸層終點語意色
+        end_color: SemanticColor,
+    },
+    /// 髮絲分隔線（水平或垂直）
+    Divider {
+        /// `false` = 水平分隔線（於 `VStack`），`true` = 垂直分隔線（於 `HStack`）
+        #[serde(default)]
+        vertical: bool,
+    },
+    /// 即時折線走勢圖（支援雙線、參考格線與 Y 軸自動縮放）
     Sparkline {
         /// 主折線序列
         primary: Vec<f32>,
@@ -608,6 +644,9 @@ pub enum FlatNodeKind {
         auto_scale: bool,
         /// 語意色
         color: SemanticColor,
+        /// 水平參考格線條數（0 = 無；2 = 底線與頂線；3 = 底線、中線、頂線）
+        #[serde(default)]
+        grid_lines: u8,
     },
     /// 可點擊互動按鈕
     Button {
@@ -617,6 +656,9 @@ pub enum FlatNodeKind {
         label: String,
         /// 選配圖示名稱
         icon: Option<String>,
+        /// 選配按鈕高度提示 (DIP，限制 24..=52)
+        #[serde(default)]
+        size_hint: Option<f32>,
     },
     /// 影像 / 封面節點
     Image {
@@ -762,6 +804,98 @@ pub enum UiNode {
         /// 圓角半徑 (DIP)
         corner_radius: f32,
     },
+    /// 區間條（如 Apple 天氣預報溫度條）
+    RangeBar {
+        /// 區間起點比例 (`0.0..=1.0`)
+        start: f32,
+        /// 區間終點比例 (`0.0..=1.0`)
+        end: f32,
+        /// 選配目前數值圓點 (`0.0..=1.0`)
+        #[serde(default)]
+        marker: Option<f32>,
+        /// 起點語意色
+        #[serde(default = "default_accent_color")]
+        start_color: SemanticColor,
+        /// 終點語意色
+        #[serde(default = "default_warning_color")]
+        end_color: SemanticColor,
+    },
+    /// 髮絲分隔線
+    Divider {
+        /// `false` = 水平分隔線，`true` = 垂直分隔線
+        #[serde(default)]
+        vertical: bool,
+    },
+    /// 具自訂字級或線寬之圓環進度表（由 [`UiNode::with_value_font_size`] / [`UiNode::with_stroke_width`] 建立）
+    RingGaugeStyled {
+        /// 標題文字
+        label: String,
+        /// 數值比例 (`0.0..=1.0`)
+        ratio: f32,
+        /// 中央數值文字
+        value_text: String,
+        /// 語意色
+        #[serde(default = "default_accent_color")]
+        color: SemanticColor,
+        /// 中央主數字字級 (DIP)
+        #[serde(default)]
+        value_font_size: Option<f32>,
+        /// 圓環線寬 (DIP)
+        #[serde(default)]
+        stroke_width: Option<f32>,
+    },
+    /// 具自訂字級或線寬之開口弧形儀表
+    ArcGaugeStyled {
+        /// 標題文字
+        label: String,
+        /// 數值比例 (`0.0..=1.0`)
+        ratio: f32,
+        /// 中央數值文字
+        value_text: String,
+        /// 語意色
+        #[serde(default = "default_accent_color")]
+        color: SemanticColor,
+        /// 中央主數字字級 (DIP)
+        #[serde(default)]
+        value_font_size: Option<f32>,
+        /// 弧線寬度 (DIP)
+        #[serde(default)]
+        stroke_width: Option<f32>,
+    },
+    /// 具參考格線設定之走勢圖（由 [`UiNode::with_grid_lines`] 建立）
+    SparklineStyled {
+        /// 主折線資料點
+        points: Vec<f32>,
+        /// 選配次折線資料點
+        #[serde(default)]
+        secondary: Option<Vec<f32>>,
+        /// 是否自動依峰值縮放 Y 軸
+        #[serde(default)]
+        auto_scale: bool,
+        /// 語意色
+        #[serde(default = "default_accent_color")]
+        color: SemanticColor,
+        /// 水平參考格線條數（0 = 無；2 = 底與頂；3 = 底、中、頂）
+        #[serde(default)]
+        grid_lines: u8,
+    },
+    /// 具自訂高度提示之按鈕（由 [`UiNode::with_size_hint`] 建立）
+    ButtonStyled {
+        /// 動作識別碼
+        action_id: String,
+        /// 按鈕文字
+        label: String,
+        /// 選配圖示名稱
+        #[serde(default)]
+        icon: Option<String>,
+        /// 高度提示 (DIP，限制 24..=52)
+        #[serde(default)]
+        size_hint: Option<f32>,
+    },
+}
+
+const fn default_warning_color() -> SemanticColor {
+    SemanticColor::Warning
 }
 
 const fn default_font_weight() -> u16 {
@@ -799,7 +933,237 @@ impl UiNode {
         }
     }
 
-    /// 將樹狀 [`UiNode`] 扁平化為 WIT 0.2 相容之 [`FlatUiNode`] 陣列。
+    /// 建立水平髮絲分隔線（用於 `VStack` 分段）。
+    #[must_use]
+    pub const fn divider() -> Self {
+        Self::Divider { vertical: false }
+    }
+
+    /// 建立垂直髮絲分隔線（用於 `HStack` 分欄）。
+    #[must_use]
+    pub const fn v_divider() -> Self {
+        Self::Divider { vertical: true }
+    }
+
+    /// 建立 Apple 天氣風格的溫度區間條：依一週最低／最高溫計算膠囊起訖與選配目前氣溫圓點。
+    #[must_use]
+    pub fn temp_range_bar(
+        day_low_c: f32,
+        day_high_c: f32,
+        week_low_c: f32,
+        week_high_c: f32,
+        current_c: Option<f32>,
+    ) -> Self {
+        let span = (week_high_c - week_low_c).max(1.0);
+        let norm = |t: f32| ((t - week_low_c) / span).clamp(0.0, 1.0);
+        let start = norm(day_low_c.min(day_high_c));
+        let end = norm(day_low_c.max(day_high_c));
+        let marker = current_c.map(norm);
+        // 依全週溫域 (`week_low_c..week_high_c`) 決定軌道漸層兩端色，讓相鄰各日共用同一條
+        // 連續的 Apple Weather 溫標色帶，不會因差一度跨門檻而跳色。
+        let start_color = if week_low_c < 14.0 {
+            SemanticColor::Accent
+        } else if week_low_c < 22.0 {
+            SemanticColor::Success
+        } else {
+            SemanticColor::Warning
+        };
+        let end_color = if week_high_c >= 30.0 {
+            SemanticColor::Danger
+        } else if week_high_c >= 20.0 {
+            SemanticColor::Warning
+        } else {
+            SemanticColor::Success
+        };
+        Self::RangeBar {
+            start,
+            end,
+            marker,
+            start_color,
+            end_color,
+        }
+    }
+
+    /// 指定圓環或弧形儀表中央主數字的字級 (DIP)。
+    #[must_use]
+    pub fn with_value_font_size(self, size: f32) -> Self {
+        match self {
+            Self::RingGauge {
+                label,
+                ratio,
+                value_text,
+                color,
+            } => Self::RingGaugeStyled {
+                label,
+                ratio,
+                value_text,
+                color,
+                value_font_size: Some(size),
+                stroke_width: None,
+            },
+            Self::RingGaugeStyled {
+                label,
+                ratio,
+                value_text,
+                color,
+                stroke_width,
+                ..
+            } => Self::RingGaugeStyled {
+                label,
+                ratio,
+                value_text,
+                color,
+                value_font_size: Some(size),
+                stroke_width,
+            },
+            Self::ArcGauge {
+                label,
+                ratio,
+                value_text,
+                color,
+            } => Self::ArcGaugeStyled {
+                label,
+                ratio,
+                value_text,
+                color,
+                value_font_size: Some(size),
+                stroke_width: None,
+            },
+            Self::ArcGaugeStyled {
+                label,
+                ratio,
+                value_text,
+                color,
+                stroke_width,
+                ..
+            } => Self::ArcGaugeStyled {
+                label,
+                ratio,
+                value_text,
+                color,
+                value_font_size: Some(size),
+                stroke_width,
+            },
+            other => other,
+        }
+    }
+
+    /// 指定圓環或弧形儀表的線寬 (DIP)。
+    #[must_use]
+    pub fn with_stroke_width(self, width: f32) -> Self {
+        match self {
+            Self::RingGauge {
+                label,
+                ratio,
+                value_text,
+                color,
+            } => Self::RingGaugeStyled {
+                label,
+                ratio,
+                value_text,
+                color,
+                value_font_size: None,
+                stroke_width: Some(width),
+            },
+            Self::RingGaugeStyled {
+                label,
+                ratio,
+                value_text,
+                color,
+                value_font_size,
+                ..
+            } => Self::RingGaugeStyled {
+                label,
+                ratio,
+                value_text,
+                color,
+                value_font_size,
+                stroke_width: Some(width),
+            },
+            Self::ArcGauge {
+                label,
+                ratio,
+                value_text,
+                color,
+            } => Self::ArcGaugeStyled {
+                label,
+                ratio,
+                value_text,
+                color,
+                value_font_size: None,
+                stroke_width: Some(width),
+            },
+            Self::ArcGaugeStyled {
+                label,
+                ratio,
+                value_text,
+                color,
+                value_font_size,
+                ..
+            } => Self::ArcGaugeStyled {
+                label,
+                ratio,
+                value_text,
+                color,
+                value_font_size,
+                stroke_width: Some(width),
+            },
+            other => other,
+        }
+    }
+
+    /// 為走勢圖加上水平參考格線（`2` = 底與頂，`3` = 底、中、頂）。
+    #[must_use]
+    pub fn with_grid_lines(self, grid_lines: u8) -> Self {
+        match self {
+            Self::Sparkline {
+                points,
+                secondary,
+                auto_scale,
+                color,
+            }
+            | Self::SparklineStyled {
+                points,
+                secondary,
+                auto_scale,
+                color,
+                ..
+            } => Self::SparklineStyled {
+                points,
+                secondary,
+                auto_scale,
+                color,
+                grid_lines,
+            },
+            other => other,
+        }
+    }
+
+    /// 指定按鈕高度提示 (DIP，限制 24..=52)。
+    #[must_use]
+    pub fn with_size_hint(self, height_dip: f32) -> Self {
+        match self {
+            Self::Button {
+                action_id,
+                label,
+                icon,
+            }
+            | Self::ButtonStyled {
+                action_id,
+                label,
+                icon,
+                ..
+            } => Self::ButtonStyled {
+                action_id,
+                label,
+                icon,
+                size_hint: Some(height_dip),
+            },
+            other => other,
+        }
+    }
+
+    /// 將樹狀 [`UiNode`] 扁平化為 WIT 0.3 相容之 [`FlatUiNode`] 陣列。
     #[must_use]
     pub fn to_flat_nodes(&self) -> Vec<FlatUiNode> {
         let mut out = Vec::new();
@@ -927,6 +1291,34 @@ impl UiNode {
                         ratio: *ratio,
                         value_text: value_text.clone(),
                         color: *color,
+                        value_font_size: None,
+                        stroke_width: None,
+                    },
+                    style: StyleProps {
+                        flex_grow: 1.0,
+                        ..StyleProps::default()
+                    },
+                    accessible_label: Some(format!("{label}: {value_text}")),
+                });
+            }
+            Self::RingGaugeStyled {
+                label,
+                ratio,
+                value_text,
+                color,
+                value_font_size,
+                stroke_width,
+            } => {
+                out.push(FlatUiNode {
+                    id,
+                    parent,
+                    kind: FlatNodeKind::RingGauge {
+                        label: label.clone(),
+                        ratio: *ratio,
+                        value_text: value_text.clone(),
+                        color: *color,
+                        value_font_size: *value_font_size,
+                        stroke_width: *stroke_width,
                     },
                     style: StyleProps {
                         flex_grow: 1.0,
@@ -949,6 +1341,34 @@ impl UiNode {
                         ratio: *ratio,
                         value_text: value_text.clone(),
                         color: *color,
+                        value_font_size: None,
+                        stroke_width: None,
+                    },
+                    style: StyleProps {
+                        flex_grow: 1.0,
+                        ..StyleProps::default()
+                    },
+                    accessible_label: Some(format!("{label}: {value_text}")),
+                });
+            }
+            Self::ArcGaugeStyled {
+                label,
+                ratio,
+                value_text,
+                color,
+                value_font_size,
+                stroke_width,
+            } => {
+                out.push(FlatUiNode {
+                    id,
+                    parent,
+                    kind: FlatNodeKind::ArcGauge {
+                        label: label.clone(),
+                        ratio: *ratio,
+                        value_text: value_text.clone(),
+                        color: *color,
+                        value_font_size: *value_font_size,
+                        stroke_width: *stroke_width,
                     },
                     style: StyleProps {
                         flex_grow: 1.0,
@@ -976,6 +1396,41 @@ impl UiNode {
                     accessible_label: Some(format!("{label}: {value_text}")),
                 });
             }
+            Self::RangeBar {
+                start,
+                end,
+                marker,
+                start_color,
+                end_color,
+            } => {
+                out.push(FlatUiNode {
+                    id,
+                    parent,
+                    kind: FlatNodeKind::RangeBar {
+                        start: *start,
+                        end: *end,
+                        marker: *marker,
+                        start_color: *start_color,
+                        end_color: *end_color,
+                    },
+                    style: StyleProps {
+                        flex_grow: 1.0,
+                        ..StyleProps::default()
+                    },
+                    accessible_label: None,
+                });
+            }
+            Self::Divider { vertical } => {
+                out.push(FlatUiNode {
+                    id,
+                    parent,
+                    kind: FlatNodeKind::Divider {
+                        vertical: *vertical,
+                    },
+                    style: StyleProps::default(),
+                    accessible_label: None,
+                });
+            }
             Self::Sparkline {
                 points,
                 secondary,
@@ -990,6 +1445,31 @@ impl UiNode {
                         secondary: secondary.clone(),
                         auto_scale: *auto_scale,
                         color: *color,
+                        grid_lines: 0,
+                    },
+                    style: StyleProps {
+                        flex_grow: 1.0,
+                        ..StyleProps::default()
+                    },
+                    accessible_label: Some("歷史走勢圖".to_string()),
+                });
+            }
+            Self::SparklineStyled {
+                points,
+                secondary,
+                auto_scale,
+                color,
+                grid_lines,
+            } => {
+                out.push(FlatUiNode {
+                    id,
+                    parent,
+                    kind: FlatNodeKind::Sparkline {
+                        primary: points.clone(),
+                        secondary: secondary.clone(),
+                        auto_scale: *auto_scale,
+                        color: *color,
+                        grid_lines: *grid_lines,
                     },
                     style: StyleProps {
                         flex_grow: 1.0,
@@ -1010,6 +1490,26 @@ impl UiNode {
                         action_id: action_id.clone(),
                         label: label.clone(),
                         icon: icon.clone(),
+                        size_hint: None,
+                    },
+                    style: StyleProps::default(),
+                    accessible_label: Some(label.clone()),
+                });
+            }
+            Self::ButtonStyled {
+                action_id,
+                label,
+                icon,
+                size_hint,
+            } => {
+                out.push(FlatUiNode {
+                    id,
+                    parent,
+                    kind: FlatNodeKind::Button {
+                        action_id: action_id.clone(),
+                        label: label.clone(),
+                        icon: icon.clone(),
+                        size_hint: *size_hint,
                     },
                     style: StyleProps::default(),
                     accessible_label: Some(label.clone()),
@@ -2548,12 +3048,20 @@ preferred_interval_ms = 1000
     }
 
     #[test]
-    fn wit_0_2_1_host_loads_0_2_0_widgets_but_not_the_reverse() {
-        // 通知介面（FP-34）把 WIT 升到 0.2.1：舊小工具照常載入，新小工具不能裝到舊宿主
-        assert_eq!(host_wit_version(), Version::new(0, 2, 1));
+    fn wit_0_3_0_host_enforces_minor_version_compatibility() {
+        // UI 原語擴充（區間條、分隔線、格線、圓環字級、按鈕高度）把 WIT 升到 0.3.0
+        assert_eq!(host_wit_version(), Version::new(0, 3, 0));
+        assert!(is_wit_version_compatible(
+            &Version::new(0, 3, 0),
+            &host_wit_version()
+        ));
+        assert!(!is_wit_version_compatible(
+            &Version::new(0, 2, 1),
+            &host_wit_version()
+        ));
         assert!(is_wit_version_compatible(
             &Version::new(0, 2, 0),
-            &host_wit_version()
+            &Version::new(0, 2, 1)
         ));
         assert!(!is_wit_version_compatible(
             &Version::new(0, 2, 1),

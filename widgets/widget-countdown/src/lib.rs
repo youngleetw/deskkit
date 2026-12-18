@@ -402,33 +402,27 @@ impl CountdownWidget {
         })
     }
 
-    /// 換算為週數的一句話（例如 `還有 3 週又 1 天`）；不足一週或已過去時回傳 `None`。
-    ///
-    /// 寫成完整的句子：單獨一個「3 週」放在卡面上，看不出它和焦點數字是什麼關係。
-    fn weeks_text(target: &Target) -> Option<String> {
-        let days = target.days_left;
-        if days < 7 {
-            return None;
-        }
-        Some(if days % 7 == 0 {
-            format!("還有 {} 週", days / 7)
-        } else {
-            format!("還有 {} 週又 {} 天", days / 7, days % 7)
-        })
+    /// 進度的起算日：目標日前一年的同月同日（2 月 29 日於平年落在 2 月 28 日）。
+    fn span_start(target: &Target) -> i64 {
+        let (year, month, day) = civil_from_days(target.epoch_day);
+        days_from_civil(year - 1, month, day.min(days_in_month(year - 1, month)))
     }
 
-    /// 進度條的文字說明（例如 `已過 94%`）：全程是目標日之前的一整年。
+    /// 進度條的說明（例如 `起算 2026/1/1 · 已過 96%`）：先寫基準日，百分比才有意義。
     fn elapsed_text(target: &Target) -> String {
+        let (year, month, day) = civil_from_days(Self::span_start(target));
         let elapsed = (1.0 - Self::remaining_ratio(target)) * 100.0;
-        format!("已過 {elapsed:.0}%")
+        format!("起算 {year}/{month}/{day} · 已過 {elapsed:.0}%")
     }
 
-    /// 焦點數字下方的一行補充：「天時分」風格是餘下的時分，其餘風格是換算週數。
+    /// 焦點數字之外的一行補充：「天時分」風格是餘下的時分；每年重複的日子另註「每年」。
+    ///
+    /// 其餘風格不再換算週數：「14 天後」與「還有 2 週」說的是同一件事，不重複寫兩次。
     fn secondary_text(&self, target: &Target) -> Option<String> {
         let base = if self.style == CountdownStyle::Precise {
             Self::precise_remainder(target)
         } else {
-            Self::weeks_text(target)
+            None
         };
         if self.repeat_yearly && self.target_day.is_some() {
             Some(base.map_or_else(|| "每年".to_string(), |text| format!("{text} · 每年")))
@@ -445,9 +439,7 @@ impl CountdownWidget {
         if target.days_left <= 0 {
             return 1.0;
         }
-        let (year, month, day) = civil_from_days(target.epoch_day);
-        let previous = days_from_civil(year - 1, month, day.min(days_in_month(year - 1, month)));
-        let span_minutes = (target.epoch_day - previous).max(1) * 1_440;
+        let span_minutes = (target.epoch_day - Self::span_start(target)).max(1) * 1_440;
         #[allow(clippy::cast_precision_loss)]
         let ratio = target.minutes_left as f32 / span_minutes as f32;
         ratio.clamp(0.0, 1.0)
@@ -490,12 +482,21 @@ impl CountdownWidget {
         if unit.is_empty() {
             return number_node;
         }
+        // 橫列只能垂直置中：單位上方墊一個空白文字，把單位往下推到與數字同一條基線
+        // （文字框高約 1.33 倍字級、基線約在 1.08 倍處，墊高字級取 0.62 ×（數字 − 單位））
         UiNode::HStack {
             gap: 6.0,
             padding: 0.0,
             children: vec![
                 number_node,
-                UiNode::caption(unit, 13.0, false),
+                UiNode::VStack {
+                    gap: 0.0,
+                    padding: 0.0,
+                    children: vec![
+                        UiNode::caption("", baseline_pad(size, UNIT_SIZE), false),
+                        UiNode::caption(unit, UNIT_SIZE, false),
+                    ],
+                },
                 UiNode::Spacer,
             ],
         }
@@ -511,6 +512,17 @@ impl CountdownWidget {
             value_text: number,
             color: SemanticColor::Accent,
         }
+    }
+
+    /// 已過比例進度條（起算日到目標日，2×2 與 4×2 共用同一比例與樣式）；
+    /// 目標日當天或已過去時為 `None`（不畫已滿的空條）。
+    fn elapsed_bar(target: &Target) -> Option<UiNode> {
+        (target.days_left > 0).then(|| UiNode::ProgressBar {
+            label: String::new(),
+            ratio: 1.0 - Self::remaining_ratio(target),
+            value_text: String::new(),
+            color: SemanticColor::Accent,
+        })
     }
 
     /// 日期填了卻無法解析：明說哪裡不對，不拿別的日子的數字頂替。
@@ -539,14 +551,19 @@ impl CountdownWidget {
             // 小尺寸只留名稱與圓環：數字、單位（圓環下方）一組讀完，不再堆第二行說明
             CountdownStyle::Ring => vec![self.title_node(), self.ring_node(target)],
             CountdownStyle::Days | CountdownStyle::Precise => {
-                // 焦點數字緊接標題；「天時分」的餘數貼在數字下方，目標日期貼底
-                let mut children = vec![self.title_node(), self.headline_node(target, 44.0)];
-                if self.style == CountdownStyle::Precise {
-                    if let Some(remainder) = Self::precise_remainder(target) {
-                        children.push(UiNode::caption(remainder, 11.0, true));
-                    }
-                }
+                // 焦點數字緊接標題；「天時分」的餘數貼在數字下方；
+                // 底部為已過比例進度條（與 4×2 相同）緊貼目標日期，數字與日期之間不留空帶
+                let remainder = if self.style == CountdownStyle::Precise {
+                    Self::precise_remainder(target)
+                } else {
+                    None
+                };
+                // 多一行餘數時焦點數字縮一級，整組（含進度條）才放得進 2×2 的高度
+                let size = if remainder.is_some() { 36.0 } else { 44.0 };
+                let mut children = vec![self.title_node(), self.headline_node(target, size)];
+                children.extend(remainder.map(|text| UiNode::caption(text, 11.0, true)));
                 children.push(UiNode::Spacer);
+                children.extend(Self::elapsed_bar(target));
                 children.push(UiNode::caption(Self::date_text(target), 11.0, true));
                 children
             }
@@ -568,6 +585,10 @@ impl CountdownWidget {
             if let Some(secondary) = self.secondary_text(target) {
                 right.push(UiNode::caption(secondary, 11.0, true));
             }
+            // 圓環畫的是剩餘比例：貼底註明它的基準日與已過比例
+            if target.days_left > 0 {
+                right.push(UiNode::caption(Self::elapsed_text(target), 11.0, true));
+            }
             return UiNode::HStack {
                 gap: 16.0,
                 padding: 16.0,
@@ -582,7 +603,7 @@ impl CountdownWidget {
             };
         }
         // 名稱與日期一列在上；焦點數字與橫跨全寬的進度條由上而下屬於同一組，
-        // 進度條下方一列說明它：左端「已過 NN%」、右端換算成週的一句話
+        // 進度條下方單行說明它的基準：「起算 2026/1/1 · 已過 96%」（每年重複的日子右端註「每年」）
         let mut children = vec![
             UiNode::HStack {
                 gap: 8.0,
@@ -614,13 +635,8 @@ impl CountdownWidget {
                     .map(|text| UiNode::caption(text, 12.0, true)),
             );
         }
-        if target.days_left > 0 {
-            children.push(UiNode::ProgressBar {
-                label: String::new(),
-                ratio: 1.0 - Self::remaining_ratio(target),
-                value_text: String::new(),
-                color: SemanticColor::Accent,
-            });
+        if let Some(bar) = Self::elapsed_bar(target) {
+            children.push(bar);
             below_bar.push(UiNode::caption(Self::elapsed_text(target), 12.0, true));
             if !remainder_first {
                 below_bar.extend(secondary.map(|text| UiNode::caption(text, 12.0, true)));
@@ -637,6 +653,17 @@ impl CountdownWidget {
             children,
         }
     }
+}
+
+/// 焦點數字後單位（「天後」「天前」「小時」）的字級 (DIP)。
+const UNIT_SIZE: f32 = 13.0;
+
+/// 讓 `unit` 字級的單位與 `number` 字級的數字落在同一條基線時，單位上方空白文字的字級。
+///
+/// 橫列內兩者垂直置中；文字框高約 1.33 倍字級、基線約在 1.079 倍處，
+/// 解「墊高 + 單位」直欄置中後單位基線 = 數字基線，得墊高字級約為 0.6226 ×（數字 − 單位）。
+fn baseline_pad(number: f32, unit: f32) -> f32 {
+    ((number - unit) * 0.6226).max(0.0)
 }
 
 impl Widget for CountdownWidget {
@@ -721,6 +748,8 @@ mod tests {
             .to_flat_nodes()
             .into_iter()
             .filter_map(|n| match n.kind {
+                // 單位上方墊高用的空白文字不算畫面上的文字
+                FlatNodeKind::Text { content, .. } if content.is_empty() => None,
                 FlatNodeKind::Text { content, .. } => Some(content),
                 FlatNodeKind::RingGauge { value_text, .. } => Some(value_text),
                 _ => None,
@@ -733,6 +762,56 @@ mod tests {
         let w = widget("");
         let all = texts(&w, WidgetSize::Small2x2);
         assert_eq!(all, vec!["新年", "22", "天後", "2027/1/1 週五"]);
+    }
+
+    /// 依版面順序取出卡面上的進度條比例。
+    fn bar_ratios(w: &CountdownWidget, size: WidgetSize) -> Vec<f32> {
+        w.on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+            .to_flat_nodes()
+            .into_iter()
+            .filter_map(|n| match n.kind {
+                FlatNodeKind::ProgressBar { ratio, .. } => Some(ratio),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 2×2：焦點數字與底部日期之間是一條與 4×2 同比例、同樣式的已過比例進度條，
+    /// 緊貼在日期上方；目標日當天或已過去時不畫。
+    #[test]
+    fn small_card_shows_the_same_elapsed_bar_as_medium() {
+        for config in ["", "display_style = precise"] {
+            let w = widget(config);
+            let small = bar_ratios(&w, WidgetSize::Small2x2);
+            assert_eq!(small.len(), 1, "{config}");
+            assert_eq!(small, bar_ratios(&w, WidgetSize::Medium4x2), "{config}");
+            assert!((small[0] - 0.94).abs() < 0.01, "{small:?}");
+            let flat = w
+                .on_render(&FrameContext::for_size(
+                    WidgetSize::Small2x2,
+                    ThemeMode::Dark,
+                    1.0,
+                ))
+                .to_flat_nodes();
+            let bar = flat
+                .iter()
+                .position(|n| matches!(n.kind, FlatNodeKind::ProgressBar { .. }));
+            assert!(bar.is_some_and(|i| matches!(
+                &flat[i + 1].kind,
+                FlatNodeKind::Text { content, .. } if content == "2027/1/1 週五"
+            )));
+            assert!(bar.is_some_and(|i| matches!(flat[i - 1].kind, FlatNodeKind::Spacer)));
+        }
+        for config in [
+            "target_date = 2026-12-10",
+            "target_date = 2026-08-04",
+            "display_style = ring",
+        ] {
+            assert!(
+                bar_ratios(&widget(config), WidgetSize::Small2x2).is_empty(),
+                "{config}"
+            );
+        }
     }
 
     #[test]
@@ -766,12 +845,34 @@ mod tests {
         let all = texts(&birthday, WidgetSize::Medium4x2);
         assert!(all.contains(&"95".to_string()), "{all:?}");
         assert!(all.contains(&"2027/3/15 週一".to_string()), "{all:?}");
+        // 不再換算週數（與「95 天後」重複）；每年重複只註一次「每年」
+        assert!(all.contains(&"每年".to_string()), "{all:?}");
         assert!(
-            all.contains(&"還有 13 週又 4 天 · 每年".to_string()),
+            !all.iter().any(|t| t.contains('週') && t.contains("還有")),
             "{all:?}"
         );
-        // 進度條下方說明已經過了多少：距 3/15 還有 95 天，全程 365 天
-        assert!(all.contains(&"已過 74%".to_string()), "{all:?}");
+        // 進度條下方單行說明基準與已過比例：起算 2026/3/15，距 3/15 還有 95 天，全程 365 天
+        assert!(
+            all.contains(&"起算 2026/3/15 · 已過 74%".to_string()),
+            "{all:?}"
+        );
+        // 新年（預設）：起算日為今年元旦；同一資訊不出現兩次
+        let new_year = texts(&widget(""), WidgetSize::Medium4x2);
+        assert_eq!(
+            new_year,
+            vec![
+                "新年",
+                "2027/1/1 週五",
+                "22",
+                "天後",
+                "起算 2026/1/1 · 已過 94%"
+            ]
+        );
+        let ring = texts(&widget("display_style = ring"), WidgetSize::Medium4x2);
+        assert!(
+            ring.contains(&"起算 2026/1/1 · 已過 94%".to_string()),
+            "{ring:?}"
+        );
         // 2 月 29 日出生：平年落在 2 月 28 日
         assert_eq!(
             CountdownWidget::next_yearly_occurrence(
@@ -1070,6 +1171,40 @@ mod tests {
                 "生日就是今天".to_string()
             )]
         );
+    }
+
+    #[test]
+    fn unit_sits_on_the_number_baseline() {
+        let w = widget("");
+        for size in [WidgetSize::Small2x2, WidgetSize::Medium4x2] {
+            let flat = w
+                .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+                .to_flat_nodes();
+            // 「天後」包在直欄內，上方墊一個空白文字把它推到數字基線
+            let unit = flat.iter().find(
+                |n| matches!(&n.kind, FlatNodeKind::Text { content, .. } if content == "天後"),
+            );
+            let column = unit.and_then(|u| flat.iter().find(|n| Some(n.id) == u.parent));
+            assert!(
+                column.is_some_and(|c| matches!(c.kind, FlatNodeKind::VStack)),
+                "{size:?}"
+            );
+            let pad = flat.iter().find_map(|n| match &n.kind {
+                FlatNodeKind::Text { content, size, .. }
+                    if content.is_empty() && n.parent == column.map(|c| c.id) =>
+                {
+                    Some(*size)
+                }
+                _ => None,
+            });
+            assert!(
+                pad.is_some_and(|p| (p - baseline_pad(44.0, UNIT_SIZE)).abs() < 0.01),
+                "{size:?}: {pad:?}"
+            );
+        }
+        // 墊高字級：數字 44、單位 13 時約 19.3
+        assert!((baseline_pad(44.0, 13.0) - 19.3).abs() < 0.05);
+        assert!(baseline_pad(10.0, 13.0).abs() < f32::EPSILON);
     }
 
     #[test]
