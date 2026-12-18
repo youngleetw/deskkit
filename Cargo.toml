@@ -78,12 +78,12 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 # Layout & Graphics
-taffy = "0.7"
-windows-core = "0.61"
-windows-numerics = "0.2"
+taffy = "0.16"
+windows-core = "0.101"
+windows-numerics = "0.101"
 
 # Windows Native API (Direct2D / DirectWrite / DirectComposition / Win32 / Shell / PDH / IPHelper)
-windows = { version = "0.61", features = [
+windows = { version = "0.101", features = [
     "Data_Xml_Dom",
     "Foundation",
     "Foundation_Numerics",
