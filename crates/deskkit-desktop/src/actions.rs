@@ -1368,12 +1368,6 @@ pub fn pick_file_dialog(
     }
 }
 
-/// 彈出 Windows 11 原生資料夾選擇器，供使用者挑選獨立小工具套件目錄進行安裝或升級。
-#[must_use]
-pub fn pick_package_folder_dialog() -> Option<std::path::PathBuf> {
-    pick_package_folder_dialog_owned(0)
-}
-
 /// 彈出以 `owner_hwnd` 為擁有者的原生小工具套件資料夾選擇器（防止背景管理中心被點選重入，對應 P1-1）。
 #[must_use]
 pub fn pick_package_folder_dialog_owned(owner_hwnd: isize) -> Option<std::path::PathBuf> {
@@ -1381,12 +1375,6 @@ pub fn pick_package_folder_dialog_owned(owner_hwnd: isize) -> Option<std::path::
         "選擇 DeskKit 小工具套件目錄（含 manifest.toml 與 widget.wasm）",
         owner_hwnd,
     )
-}
-
-/// 彈出 Windows 11 原生資料夾選擇器（標題由呼叫端指定）；取消時回傳 `None`。
-#[must_use]
-pub fn pick_folder_dialog(title: &str) -> Option<std::path::PathBuf> {
-    pick_folder_dialog_owned(title, 0)
 }
 
 /// 彈出以 `owner_hwnd` 為擁有者的 Windows 11 原生資料夾選擇器；取消時回傳 `None`。
@@ -1417,9 +1405,6 @@ pub fn pick_folder_dialog_owned(title: &str, owner_hwnd: isize) -> Option<std::p
     }
 }
 
-/// 產生小工具安裝權限確認摘要文字（實作位於 `deskkit-common`，供管理中心與 `wgt install` 共用）。
-pub use deskkit_common::format_permission_consent_text;
-
 /// 顯示錯誤訊息對話框（非常駐、用完即關；用於安裝失敗等需要使用者知道原因的情況）。
 pub fn show_error_dialog(title: &str, message: &str) {
     let body_w = HSTRING::from(message);
@@ -1440,7 +1425,7 @@ pub fn show_error_dialog(title: &str, message: &str) {
 
 #[cfg(test)]
 mod tests {
-    use deskkit_common::WidgetManifest;
+    use deskkit_common::{WidgetManifest, format_permission_consent_text};
 
     use super::*;
 

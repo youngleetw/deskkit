@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 /// 背景工作完成時喚醒 UI 執行緒的執行緒訊息（`WM_APP + 0x104`；只讓等待提早結束，不帶資料）。
-pub const WM_APP_WAKE: u32 = WM_APP + 0x104;
+pub(crate) const WM_APP_WAKE: u32 = WM_APP + 0x104;
 
 /// [`wait_for_ui_event`] 因逾時而返回的次數（效能報告的「計時喚醒」）。
 static UI_WAIT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);

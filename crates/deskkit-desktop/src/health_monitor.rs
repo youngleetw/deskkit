@@ -607,7 +607,7 @@ fn extract_panic_payload<'a>(info: &'a PanicHookInfo<'_>) -> &'a str {
 /// 格式化結構化當機診斷報告文字（純函式，便於單元測試驗證欄位完整性）。
 #[must_use]
 #[allow(clippy::too_many_arguments)]
-pub fn format_crash_log(
+pub(crate) fn format_crash_log(
     unix_secs: u64,
     pid: u32,
     thread_name: &str,

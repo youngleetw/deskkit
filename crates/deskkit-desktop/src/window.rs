@@ -133,7 +133,13 @@ struct WindowState {
 ///
 /// 落於四個圓角外的透明角落點回傳 `false`，`WM_NCHITTEST` 將據此回傳 `HTTRANSPARENT` 透傳給桌面圖標。
 #[must_use]
-pub fn point_inside_rounded_rect(x: f32, y: f32, width: f32, height: f32, radius: f32) -> bool {
+pub(crate) fn point_inside_rounded_rect(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+) -> bool {
     if x < 0.0 || y < 0.0 || x >= width || y >= height {
         return false;
     }

@@ -65,7 +65,7 @@ pub struct HostActionPermission {
 }
 
 /// 全部合法宿主動作權限（`[permissions].host_actions` 只能使用此表內的名稱）。
-pub const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
+pub(crate) const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
     HostActionPermission {
         name: PERM_MEDIA_CONTROL,
         description_zh: "控制正在播放的媒體（播放／暫停、上一首、下一首）",
@@ -179,7 +179,9 @@ pub fn host_action_verb(action_path: &str) -> &str {
 
 /// 依動作路徑找出所需的宿主動作權限；未知動作回傳 `None`。
 #[must_use]
-pub fn find_host_action_permission(action_path: &str) -> Option<&'static HostActionPermission> {
+pub(crate) fn find_host_action_permission(
+    action_path: &str,
+) -> Option<&'static HostActionPermission> {
     let verb = host_action_verb(action_path);
     KNOWN_HOST_ACTION_PERMISSIONS
         .iter()
@@ -406,7 +408,7 @@ impl<T> HostActionThrottle<T> {
 impl WidgetManifest {
     /// 此小工具是否宣告了指定的宿主動作權限。
     #[must_use]
-    pub fn has_host_action_permission(&self, name: &str) -> bool {
+    pub(crate) fn has_host_action_permission(&self, name: &str) -> bool {
         self.permissions.host_actions.iter().any(|p| p == name)
     }
 

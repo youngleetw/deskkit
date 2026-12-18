@@ -103,7 +103,7 @@ impl Drop for PidlGuard {
 
 /// 替桌面圖示矩形加上安全保護邊距，避免小工具貼齊覆蓋圖示陰影或文字。
 #[must_use]
-pub const fn inflate_icon_rect(raw: RectI32, margin_px: i32) -> RectI32 {
+pub(crate) const fn inflate_icon_rect(raw: RectI32, margin_px: i32) -> RectI32 {
     RectI32::new(
         raw.x - margin_px,
         raw.y - margin_px,
@@ -114,7 +114,7 @@ pub const fn inflate_icon_rect(raw: RectI32, margin_px: i32) -> RectI32 {
 
 /// 計算桌面圖示矩形清單的穩定指紋（用於背景低頻變動偵測，零額外配置）。
 #[must_use]
-pub fn desktop_icon_fingerprint(rects: &[RectI32]) -> u64 {
+pub(crate) fn desktop_icon_fingerprint(rects: &[RectI32]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mix = |h: &mut u64, v: u64| {
         *h ^= v;
@@ -162,7 +162,11 @@ impl DesktopIconLayout {
 /// 標籤左半邊會落在保護範圍外、右側則多佔一截。已知圖像邊長時把格子往左推回
 /// `(格寬 - 圖像邊長) / 2`（實機 Win11 26300、100% 縮放：格寬 77、圖像 48、位置 x = 14，推回後恰為 0）。
 #[must_use]
-pub const fn icon_cell_rect(pos: (i32, i32), cell: (i32, i32), icon_size: Option<i32>) -> RectI32 {
+pub(crate) const fn icon_cell_rect(
+    pos: (i32, i32),
+    cell: (i32, i32),
+    icon_size: Option<i32>,
+) -> RectI32 {
     let inset = match icon_size {
         Some(size) if size > 0 && size < cell.0 => (cell.0 - size) / 2,
         _ => 0,
@@ -317,7 +321,7 @@ fn query_desktop_icon_layout_uncounted(
 }
 
 /// 背景圖示查詢有新結果時投遞給 UI 執行緒的執行緒訊息（`WM_APP + 0x102`），只用來喚醒主迴圈。
-pub const WM_APP_DESKTOP_ICONS: u32 = WM_APP + 0x102;
+pub(crate) const WM_APP_DESKTOP_ICONS: u32 = WM_APP + 0x102;
 
 /// 桌面圖示變動偵測的基本輪詢間隔。
 const ICON_POLL_BASE: Duration = Duration::from_millis(2500);
@@ -337,7 +341,7 @@ const WATCHER_STOP_GRACE: Duration = Duration::from_millis(300);
 /// 下一次輪詢間隔：有變動時回到基本間隔，連續沒有變動時逐步加倍到上限（純函式，可單元測試）。
 /// 事件來源運作中（`events_active`）時固定為 [`ICON_POLL_WITH_EVENTS`]。
 #[must_use]
-pub fn next_icon_poll_interval(
+pub(crate) fn next_icon_poll_interval(
     current: Duration,
     changed: bool,
     stable_polls: u32,

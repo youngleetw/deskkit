@@ -370,7 +370,7 @@ fn thousand_kv_sets_in_one_callback_write_the_file_at_most_once() {
     // 宿主主迴圈的定期檢查：間隔到期才寫
     widget.flush_storage_if_due();
     assert_eq!(widget.kv_disk_writes(), 1);
-    widget.advance_clock(crate::KV_MIN_FLUSH_INTERVAL);
+    widget.advance_clock(crate::isolation::KV_MIN_FLUSH_INTERVAL);
     widget.flush_storage_if_due();
     assert_eq!(widget.kv_disk_writes(), 2);
     // 暫停前立即寫入

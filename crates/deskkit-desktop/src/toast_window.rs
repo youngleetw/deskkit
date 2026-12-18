@@ -62,7 +62,7 @@ pub struct ToastShape {
 
 /// 提示的 Z 順序（[`toast_z_policy`] 的結果）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToastZ {
+pub(crate) enum ToastZ {
     /// 插在這個視窗之後（＝緊貼在卡片之上）
     After(HWND),
     /// `HWND_TOP`：一般視窗中最上面＝緊貼在卡片之上（卡片本身已是一般視窗中最上面的，上面只有
@@ -82,7 +82,7 @@ pub enum ToastZ {
 ///
 /// Peek 模式（卡片暫時置頂）時宿主不顯示提示，切換時收起，因此這裡不處理置頂。
 #[must_use]
-pub fn toast_z_policy(card: Option<HWND>, above_card: Option<(HWND, bool)>) -> ToastZ {
+pub(crate) fn toast_z_policy(card: Option<HWND>, above_card: Option<(HWND, bool)>) -> ToastZ {
     match (card, above_card) {
         (None, _) => ToastZ::Bottom,
         (Some(_), Some((prev, false))) if !prev.0.is_null() => ToastZ::After(prev),
@@ -118,7 +118,7 @@ unsafe fn insert_after(toast: HWND, card: Option<HWND>) -> HWND {
 /// `HWND_TOPMOST` 的 Z 順序變更一律擋下（只取消 Z 順序部分，位置與大小照常）。比照卡片的
 /// `pin_to_bottom` 守衛（`window.rs`）。`raises` 為 `hwndInsertAfter` 是否為 `HWND_TOP`／`HWND_TOPMOST`。
 #[must_use]
-pub fn toast_rejects_z_change(allow_z: bool, changes_z: bool, raises: bool) -> bool {
+pub(crate) fn toast_rejects_z_change(allow_z: bool, changes_z: bool, raises: bool) -> bool {
     !allow_z && changes_z && raises
 }
 
@@ -137,7 +137,7 @@ unsafe fn is_topmost(hwnd: HWND) -> bool {
 /// 客戶區座標 `(x, y)` 是否落在提示本體的圓角矩形內（`WM_NCHITTEST` 與單元測試共用）。
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
-pub fn toast_body_contains(shape: ToastShape, x: i32, y: i32) -> bool {
+pub(crate) fn toast_body_contains(shape: ToastShape, x: i32, y: i32) -> bool {
     point_inside_rounded_rect(
         (x - shape.body.x) as f32 + 0.5,
         (y - shape.body.y) as f32 + 0.5,

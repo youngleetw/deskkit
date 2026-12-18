@@ -17,13 +17,13 @@ use std::time::{Duration, Instant};
 use deskkit_common::FilesystemPermission;
 
 /// 預設單一小工具隔離資料夾容量上限 (4 MiB)。
-pub const DEFAULT_MAX_ISOLATED_DIR_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_ISOLATED_DIR_BYTES: u64 = 4 * 1024 * 1024;
 /// 預設單一小工具 HTTP 滑動視窗長度 (60 秒)。
-pub const DEFAULT_HTTP_WINDOW_SECS: u64 = 60;
+pub(crate) const DEFAULT_HTTP_WINDOW_SECS: u64 = 60;
 /// 預設單一小工具每視窗最大 HTTP 請求次數。
-pub const DEFAULT_MAX_HTTP_REQUESTS_PER_WINDOW: usize = 30;
+pub(crate) const DEFAULT_MAX_HTTP_REQUESTS_PER_WINDOW: usize = 30;
 /// 預設單一小工具每視窗最大 HTTP 傳輸流量 (2 MiB)。
-pub const DEFAULT_MAX_HTTP_BYTES_PER_WINDOW: u64 = 2 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_HTTP_BYTES_PER_WINDOW: u64 = 2 * 1024 * 1024;
 
 /// 取得預設的小工具隔離資料根目錄（`%LOCALAPPDATA%\DeskKit\widget-data`）。
 #[must_use]
@@ -60,11 +60,11 @@ pub fn sanitize_widget_dir_name(widget_id: &str) -> Result<String, String> {
 
 /// 隔離 KV 兩次寫入磁碟之間的最小間隔：小工具在 UI 執行緒上頻繁 `kv-set` 時，
 /// 每個間隔最多寫一次檔案（暫停、重建、移除與程式結束前一律立即寫入）。
-pub const KV_MIN_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const KV_MIN_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 
 /// 載入 `kv.json` 時的結果（診斷與測試用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KvLoadOutcome {
+pub(crate) enum KvLoadOutcome {
     /// 純記憶體儲存，或磁碟上還沒有任何 KV 檔
     Fresh,
     /// 由 `kv.json` 正常載入
@@ -156,8 +156,11 @@ fn load_kv_with_recovery(
 /// `kv_set` 只更新記憶體並標記 dirty；宿主在每次回呼結束後呼叫 [`Self::flush_if_due`]
 /// （最小間隔 [`KV_MIN_FLUSH_INTERVAL`]），並在暫停、重建、移除與結束前呼叫 [`Self::flush_now`]。
 /// 物件被丟棄時也會寫入尚未寫入的內容，避免遺失資料。
+/// 部分欄位與方法僅測試路徑使用（production 只走 `with_data_root`／`in_memory` 與 KV 讀寫），
+/// 以 `#[allow(dead_code)]` 保留（Wave 12 清理規則 2：降級優於刪除）。
 #[derive(Debug)]
-pub struct WidgetStorageIsolation {
+#[allow(dead_code)]
+pub(crate) struct WidgetStorageIsolation {
     widget_id: String,
     filesystem_perm: FilesystemPermission,
     isolated_dir: Option<PathBuf>,
@@ -176,6 +179,7 @@ pub struct WidgetStorageIsolation {
     load_outcome: KvLoadOutcome,
 }
 
+#[allow(dead_code)] // 部分方法僅測試使用，見 struct 文件註解
 impl WidgetStorageIsolation {
     /// 建立純記憶體隔離 KV 儲存（不寫入磁碟，適用於無頭單元測試或暫時預覽）。
     #[must_use]
@@ -489,6 +493,7 @@ fn write_synced(path: &Path, data: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
+#[allow(dead_code)] // 僅經測試路徑的 isolated_dir_bytes_used 使用
 fn compute_dir_size_bytes(dir: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
@@ -512,13 +517,15 @@ fn compute_dir_size_bytes(dir: &Path) -> u64 {
 
 /// 單一小工具 HTTP 滑動視窗流量與請求頻率配額管理器（對應 `SC-27a`）。
 #[derive(Debug)]
-pub struct HttpTrafficQuota {
+#[allow(dead_code)]
+pub(crate) struct HttpTrafficQuota {
     window: Duration,
     max_requests: usize,
     max_bytes: u64,
     history: VecDeque<(Instant, u64)>,
 }
 
+#[allow(dead_code)]
 impl Default for HttpTrafficQuota {
     fn default() -> Self {
         Self::new(
@@ -529,6 +536,7 @@ impl Default for HttpTrafficQuota {
     }
 }
 
+#[allow(dead_code)]
 impl HttpTrafficQuota {
     /// 建立自訂滑動視窗與容量上限之 HTTP 配額控制器。
     #[must_use]
@@ -589,7 +597,7 @@ impl HttpTrafficQuota {
 /// 檢查目標主機名稱是否屬於本機回環、內網、私有網段或雲端中繼資料位址（防範 SSRF；
 /// 直接委派予 [`deskkit_common::net_guard::is_blocked_host_literal`] 統一規則）。
 #[must_use]
-pub fn is_blocked_ssrf_host(host: &str) -> bool {
+pub(crate) fn is_blocked_ssrf_host(host: &str) -> bool {
     deskkit_common::net_guard::is_blocked_host_literal(host)
 }
 

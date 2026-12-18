@@ -5822,7 +5822,8 @@ pub fn show_manager_center(
 ///
 /// # Errors
 /// Direct2D 離屏繪製或 PNG 寫入失敗時回傳 [`RenderError`]。
-pub fn render_manager_preview_png(
+#[allow(dead_code)]
+pub(crate) fn render_manager_preview_png(
     gpu: &SharedGpuDevice,
     input: &ManagerCenterInput,
     tab: usize,

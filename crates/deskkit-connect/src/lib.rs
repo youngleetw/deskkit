@@ -4,13 +4,13 @@
 //! [`LiveUpdate`] 回寫到對應小工具的設定鍵，再由宿主觸發 `on_config_changed`。
 //! 小工具以 `deskkit-action://<path>` 宿主動作要求同步，宿主把路徑交給 [`dispatch`]。
 
-pub mod ai_login;
+pub(crate) mod ai_login;
 pub mod calendar;
 mod calendar_sys;
 pub mod http;
 mod local_time;
-pub mod secret_store;
-pub mod stocks;
+pub(crate) mod secret_store;
+pub(crate) mod stocks;
 pub mod updates;
 
 use std::collections::BTreeMap;

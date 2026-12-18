@@ -240,7 +240,7 @@ impl FrameDiffCache {
 }
 
 /// 可重用 `TaffyTree` 排版引擎（每幀呼叫 `clear()` 重用內部緩衝，零反覆配置）。
-pub struct LayoutEngine {
+pub(crate) struct LayoutEngine {
     tree: TaffyTree<Option<PrimitiveKind>>,
     memo: Vec<LayoutMemoEntry>,
     memo_cursor: usize,
@@ -1320,7 +1320,8 @@ pub struct LayoutIssue {
 ///
 /// `measurer` 必須與排版時使用的量測器相同，才能判斷文字的自然寬度是否超過配置寬度。
 #[must_use]
-pub fn audit_primitives(
+#[allow(dead_code)]
+pub(crate) fn audit_primitives(
     primitives: &[DrawPrimitive],
     width_dip: f32,
     height_dip: f32,
@@ -1332,7 +1333,7 @@ pub fn audit_primitives(
 /// 同 [`audit_primitives`]，另外檢查內容是否吃進卡片根節點的內距 `padding_dip`。
 #[must_use]
 #[allow(clippy::too_many_lines)]
-pub fn audit_primitives_with_padding(
+pub(crate) fn audit_primitives_with_padding(
     primitives: &[DrawPrimitive],
     width_dip: f32,
     height_dip: f32,
@@ -1508,7 +1509,8 @@ pub fn looks_like_widget_self_truncation(text: &str) -> bool {
 ///
 /// # Errors
 /// 排版失敗時回傳 [`RenderError::Layout`]。
-pub fn compute_layout(
+#[allow(dead_code)]
+pub(crate) fn compute_layout(
     root: &UiNode,
     width_dip: f32,
     height_dip: f32,

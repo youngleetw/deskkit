@@ -40,7 +40,7 @@ pub const DESKKIT_AUMID: &str = "DeskKit.Desktop";
 /// AUMID 登記所在的子機碼（`HKEY_CURRENT_USER` 之下；解除安裝腳本會刪除）。
 pub const AUMID_REGISTRY_SUBKEY: &str = r"Software\Classes\AppUserModelId\DeskKit.Desktop";
 /// 使用者點擊通知時投遞給 UI 執行緒的執行緒訊息（`WM_APP + 0x103`），只用來喚醒主迴圈。
-pub const WM_APP_TOAST_ACTIVATED: u32 = WM_APP + 0x103;
+pub(crate) const WM_APP_TOAST_ACTIVATED: u32 = WM_APP + 0x103;
 /// 1601-01-01（`DateTime` 起點）到 1970-01-01 的 100 奈秒數。
 const UNIX_EPOCH_AS_FILETIME: i64 = 116_444_736_000_000_000;
 

@@ -14,18 +14,18 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// 類別顯示名稱長度上限（字元）。
-pub const MAX_CATEGORY_NAME_CHARS: usize = 16;
+pub(crate) const MAX_CATEGORY_NAME_CHARS: usize = 16;
 /// 使用者自訂類別數量上限（確保管理中心篩選列與設定列維持簡潔排版）。
 pub const MAX_CUSTOM_CATEGORIES: usize = 12;
 
 /// 內建類別識別鍵：系統監測。
-pub const CATEGORY_SYSTEM: &str = "system";
+pub(crate) const CATEGORY_SYSTEM: &str = "system";
 /// 內建類別識別鍵：電力裝置。
-pub const CATEGORY_POWER: &str = "power";
+pub(crate) const CATEGORY_POWER: &str = "power";
 /// 內建類別識別鍵：時間效率。
-pub const CATEGORY_TIME: &str = "time";
+pub(crate) const CATEGORY_TIME: &str = "time";
 /// 內建類別識別鍵：生活與工作。
-pub const CATEGORY_LIFE: &str = "life";
+pub(crate) const CATEGORY_LIFE: &str = "life";
 /// 內建類別識別鍵：未分類（第三方未指定或未知類別的後備）。
 pub const CATEGORY_OTHER: &str = "other";
 
@@ -41,7 +41,7 @@ pub struct BuiltinCategory {
 }
 
 /// 內建類別清單（依管理中心預設展示順序排列）。
-pub const BUILTIN_CATEGORIES: [BuiltinCategory; 5] = [
+pub(crate) const BUILTIN_CATEGORIES: [BuiltinCategory; 5] = [
     BuiltinCategory {
         id: CATEGORY_SYSTEM,
         name: "系統監測",
@@ -128,7 +128,7 @@ pub enum CategoryError {
 ///
 /// # Errors
 /// 空白、過長或包含控制／方向控制字元時回傳 [`CategoryError`]。
-pub fn validate_category_name(raw: &str) -> Result<String, CategoryError> {
+pub(crate) fn validate_category_name(raw: &str) -> Result<String, CategoryError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CategoryError::EmptyName);
@@ -162,7 +162,7 @@ pub fn find_builtin_category(key_or_name: &str) -> Option<BuiltinCategory> {
 
 /// 依官方小工具 ID 推斷預設內建類別（向下相容尚未宣告 `category` 的舊版 Manifest）。
 #[must_use]
-pub fn infer_builtin_category(widget_id: &str) -> &'static str {
+pub(crate) fn infer_builtin_category(widget_id: &str) -> &'static str {
     match widget_id {
         "com.deskkit.system-usage"
         | "com.deskkit.cpu-cores"

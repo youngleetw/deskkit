@@ -30,7 +30,8 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::core::{GUID, PCSTR, PCWSTR, s, w};
 
 /// 低電量警示門檻百分比（未充電且電量 `<= 15%` 觸發紅色警示）。
-pub const LOW_BATTERY_THRESHOLD_PCT: u8 = 15;
+#[allow(dead_code)] // 僅測試使用（production 低電量判斷在宿主端）
+pub(crate) const LOW_BATTERY_THRESHOLD_PCT: u8 = 15;
 
 /// `XInput` 遊戲手把裝置類型常數（`BATTERY_DEVTYPE_GAMEPAD`）。
 pub const XINPUT_BATTERY_DEVTYPE_GAMEPAD: u8 = 0x00;
@@ -92,7 +93,8 @@ pub struct HidBatteryReading {
 
 /// 判斷無線週邊是否處於低電量警戒狀態（未充電且電量 `<= 15%`）。
 #[must_use]
-pub const fn is_low_battery(device: &WirelessDeviceBattery) -> bool {
+#[allow(dead_code)] // 僅測試使用（production 低電量判斷在宿主端）
+pub(crate) const fn is_low_battery(device: &WirelessDeviceBattery) -> bool {
     !device.charging && device.percent <= LOW_BATTERY_THRESHOLD_PCT
 }
 

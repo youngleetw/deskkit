@@ -4,6 +4,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::category::MAX_CATEGORY_NAME_CHARS;
+
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -28,7 +30,7 @@ pub mod user_messages;
 
 /// 跨行程排他鎖檔（信任紀錄與套件安裝的讀改寫；僅於原生宿主目標編譯）。
 #[cfg(not(target_arch = "wasm32"))]
-pub mod fs_lock;
+pub(crate) mod fs_lock;
 
 /// 每個小工具獨立設定檔：耐當機寫入、備份還原與使用者輸入標記（僅於原生宿主目標編譯）。
 #[cfg(not(target_arch = "wasm32"))]
@@ -82,26 +84,22 @@ pub use instance::{InstanceKey, MAX_INSTANCES_PER_WIDGET, package_of, slots_in_u
 pub use semver;
 
 pub use category::{
-    BUILTIN_CATEGORIES, BuiltinCategory, CATEGORY_LIFE, CATEGORY_OTHER, CATEGORY_POWER,
-    CATEGORY_SYSTEM, CATEGORY_TIME, CategoryDescriptor, CategoryError, CustomCategory,
-    MAX_CATEGORY_NAME_CHARS, MAX_CUSTOM_CATEGORIES, add_custom_category, all_category_descriptors,
-    default_category_for, effective_category_id, find_builtin_category, infer_builtin_category,
-    remove_custom_category, rename_custom_category, resolve_category_descriptor,
-    sanitize_categories, validate_category_name,
+    BuiltinCategory, CATEGORY_OTHER, CategoryDescriptor, CategoryError, CustomCategory,
+    MAX_CUSTOM_CATEGORIES, add_custom_category, all_category_descriptors, default_category_for,
+    effective_category_id, find_builtin_category, remove_custom_category, rename_custom_category,
+    resolve_category_descriptor, sanitize_categories,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use font::{
     BUILTIN_ALTERNATE_FONTS, DirectFontDownload, FontError, FontNames, ImportedFontEntry,
-    MAX_FONT_FAMILY_CHARS, MAX_FONT_FILE_BYTES, MAX_IMPORTED_FONTS, OpenSourceFontRecommendation,
-    RECOMMENDED_OPEN_SOURCE_FONTS, font_display_name, fonts_dir, import_font_file,
-    is_safe_font_file_name, list_imported_fonts, parse_font_family_name, parse_font_names,
+    MAX_FONT_FILE_BYTES, OpenSourceFontRecommendation, RECOMMENDED_OPEN_SOURCE_FONTS,
+    font_display_name, fonts_dir, import_font_file, list_imported_fonts, parse_font_names,
     purge_staged_removed_fonts, remove_imported_font, restore_removed_font, sanitize_font_family,
     stage_remove_imported_font, verify_and_import_font_bytes,
 };
 pub use tone::{
-    DEFAULT_CARD_OPACITY_PCT, DEFAULT_TINT_HUE_DEG, DEFAULT_TINT_SATURATION_PCT,
-    DEFAULT_TINT_STRENGTH_PCT, LIQUID_GLASS_THRESHOLD_PCT, MIN_CARD_OPACITY_PCT, TINT_SWATCHES,
-    TintSwatch, WidgetToneConfig, hsl_to_rgba,
+    DEFAULT_CARD_OPACITY_PCT, DEFAULT_TINT_SATURATION_PCT, LIQUID_GLASS_THRESHOLD_PCT,
+    MIN_CARD_OPACITY_PCT, TINT_SWATCHES, TintSwatch, WidgetToneConfig, hsl_to_rgba,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use widget_config::{is_sensitive_config_key, sweep_plaintext_secrets};
@@ -110,9 +108,7 @@ pub use consent::{
     ConsentSummary, PermissionCategory, PermissionItem, build_consent_summary,
     format_consent_summary_text, format_permission_consent_text,
 };
-pub use host_actions::{
-    HOST_ACTION_SCHEME, HostActionDenied, HostActionPermission, KNOWN_HOST_ACTION_PERMISSIONS,
-};
+pub use host_actions::{HOST_ACTION_SCHEME, HostActionDenied, HostActionPermission};
 
 /// 宿主（`DeskKit` 主程式）版本，與工作區 `[workspace.package] version` 一致；
 /// 用於比對 Manifest 的 `min_host_version`。
@@ -149,7 +145,7 @@ fn parse_wit_package_version(source: &str) -> Option<Version> {
 /// 規則（SemVer）：主版號必須相同；`0.x` 期間次版號也必須相同（`0.x` 的次版號變更視為破壞性變更）；
 /// 小工具要求的版本不得高於宿主。
 #[must_use]
-pub fn is_wit_version_compatible(widget_wit: &Version, host_wit: &Version) -> bool {
+fn is_wit_version_compatible(widget_wit: &Version, host_wit: &Version) -> bool {
     widget_wit.major == host_wit.major
         && (host_wit.major > 0 || widget_wit.minor == host_wit.minor)
         && widget_wit <= host_wit
@@ -206,7 +202,7 @@ pub const CARD_CORNER_RADIUS_DIP: f32 = 24.0;
 pub const CARD_SHADOW_OUTSET_DIP: f32 = 40.0;
 
 /// 系統合法遙測頻道註冊表（所有 `manifest.toml` `[permissions].telemetry` 必須屬於此表）。
-pub const KNOWN_TELEMETRY_CHANNELS: &[&str] = &[
+const KNOWN_TELEMETRY_CHANNELS: &[&str] = &[
     "cpu.utility",
     "memory.summary",
     "network.throughput",
@@ -2122,9 +2118,9 @@ pub struct WidgetActionDecl {
 }
 
 /// 動作未宣告 `button_label` 時，管理中心按鈕顯示的文字。
-pub const DEFAULT_ACTION_BUTTON_LABEL: &str = "執行";
+const DEFAULT_ACTION_BUTTON_LABEL: &str = "執行";
 /// `[[actions]].button_label` 的長度上限（字元）：按鈕寬度固定，過長會被截斷。
-pub const MAX_ACTION_BUTTON_LABEL_CHARS: usize = 6;
+const MAX_ACTION_BUTTON_LABEL_CHARS: usize = 6;
 
 impl WidgetActionDecl {
     /// 管理中心按鈕實際顯示的文字（未宣告或只有空白時使用 [`DEFAULT_ACTION_BUTTON_LABEL`]）。
@@ -2472,11 +2468,11 @@ impl WidgetManifest {
 }
 
 /// `widget.name` 的長度上限（字元）。同意視窗是系統訊息框，過長的名稱會把權限清單擠出畫面。
-pub const MAX_WIDGET_NAME_CHARS: usize = 64;
+const MAX_WIDGET_NAME_CHARS: usize = 64;
 /// `widget.author` 的長度上限（字元）。
-pub const MAX_WIDGET_AUTHOR_CHARS: usize = 64;
+const MAX_WIDGET_AUTHOR_CHARS: usize = 64;
 /// `widget.description` 的長度上限（字元）。
-pub const MAX_WIDGET_DESCRIPTION_CHARS: usize = 200;
+const MAX_WIDGET_DESCRIPTION_CHARS: usize = 200;
 /// `permissions.notifications_usage` 的長度上限（字元）：管理中心「通知」群組一列的說明。
 pub const MAX_NOTIFICATIONS_USAGE_CHARS: usize = 40;
 

@@ -189,7 +189,11 @@ const WM_ENDSESSION_ID: u32 = 0x0016;
 
 /// 把視窗訊息分類為結束相關訊號（不是則回傳 `None`）。`quit_msg` 為 0 表示註冊訊息不可用。
 #[must_use]
-pub const fn classify_exit_message(msg: u32, wparam: usize, quit_msg: u32) -> Option<ExitSignal> {
+pub(crate) const fn classify_exit_message(
+    msg: u32,
+    wparam: usize,
+    quit_msg: u32,
+) -> Option<ExitSignal> {
     if msg == WM_QUERYENDSESSION_ID {
         return Some(ExitSignal::SessionEnding);
     }

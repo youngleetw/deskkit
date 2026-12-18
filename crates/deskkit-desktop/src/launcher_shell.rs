@@ -118,7 +118,7 @@ pub fn wake_thread(thread_id: u32) {
 
 /// 正式宿主的環境：處理程序環境變數，網路磁碟機以 `GetDriveTypeW` 判斷。
 #[derive(Debug, Clone, Copy, Default)]
-pub struct DesktopLaunchEnv;
+struct DesktopLaunchEnv;
 
 impl LaunchEnv for DesktopLaunchEnv {
     fn var(&self, name: &str) -> Option<String> {

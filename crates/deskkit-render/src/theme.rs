@@ -10,7 +10,7 @@ use crate::manager_center::HighContrastPalette;
 
 /// 小工具卡片調色盤（涵蓋毛玻璃材質、邊緣折射高光、按鈕三態與全語意色彩）。
 #[derive(Debug, Clone, Copy)]
-pub struct ThemePalette {
+pub(crate) struct ThemePalette {
     /// 卡片材質著色層（疊於自模糊桌布之上，決定玻璃的明度與通透度）
     pub surface_bg: ColorRgba,
     /// 無桌布降級時的近不透明基底
@@ -64,13 +64,16 @@ pub struct ThemePalette {
 impl ThemePalette {
     /// 依主題模式回傳預設調色盤。
     #[must_use]
-    pub const fn for_mode(mode: ThemeMode) -> Self {
+    pub(crate) const fn for_mode(mode: ThemeMode) -> Self {
         Self::for_mode_with_tint(mode, None)
     }
 
     /// 依主題模式與選配桌布主色調（供 `ThemeMode::Tinted` 動態取色）產出調色盤。
     #[must_use]
-    pub const fn for_mode_with_tint(mode: ThemeMode, wallpaper_tint: Option<ColorRgba>) -> Self {
+    pub(crate) const fn for_mode_with_tint(
+        mode: ThemeMode,
+        wallpaper_tint: Option<ColorRgba>,
+    ) -> Self {
         const CLEAR: ColorRgba = ColorRgba::new(0.0, 0.0, 0.0, 0.0);
         match mode {
             ThemeMode::Light => Self {
@@ -176,7 +179,7 @@ impl ThemePalette {
     /// 強調與正常狀態 = `COLOR_HIGHLIGHT`、警戒與危險 = `COLOR_HOTLIGHT`、底軌 = `COLOR_GRAYTEXT`、
     /// 按鈕外框 = `COLOR_BTNTEXT`。使用者自訂的高對比配色（例如白底）因此也會正確套用到卡片。
     #[must_use]
-    pub const fn high_contrast_from(sys: &HighContrastPalette) -> Self {
+    pub(crate) const fn high_contrast_from(sys: &HighContrastPalette) -> Self {
         const CLEAR: ColorRgba = ColorRgba::new(0.0, 0.0, 0.0, 0.0);
         const fn with_alpha(c: ColorRgba, a: f32) -> ColorRgba {
             ColorRgba::new(c.r, c.g, c.b, a)
@@ -246,17 +249,6 @@ impl ThemePalette {
             _ => return base,
         };
         ColorRgba::new(base.r * r, base.g * g, base.b * b, base.a)
-    }
-
-    /// 為語意色產生略微提亮的漸層高光色（用於圓環、進度條頂端與微光效果）。
-    #[must_use]
-    pub const fn highlight_tint(c: ColorRgba) -> ColorRgba {
-        ColorRgba::new(
-            if c.r + 0.18 > 1.0 { 1.0 } else { c.r + 0.18 },
-            if c.g + 0.18 > 1.0 { 1.0 } else { c.g + 0.18 },
-            if c.b + 0.18 > 1.0 { 1.0 } else { c.b + 0.18 },
-            c.a,
-        )
     }
 
     /// 套用使用者自訂的小工具色調（色盤色相、飽和度、著色強度與卡片玻璃不透明度）。
@@ -549,7 +541,7 @@ impl ThemePalette {
     ///
     /// 高對比模式下固定不淡化、不去飽和，維持 Windows 系統無障礙對比度。
     #[must_use]
-    pub fn apply_sonoma_fade(self, factor: f32) -> Self {
+    pub(crate) fn apply_sonoma_fade(self, factor: f32) -> Self {
         let t = factor.clamp(0.0, 1.0);
         if self.high_contrast || t <= 0.001 {
             return self;
@@ -627,7 +619,7 @@ fn mix_rgb_add_alpha(
 
 /// 計算兩個不透明 sRGB 色彩的 WCAG 2.1 相對亮度對比度（1.0..=21.0）。
 #[must_use]
-pub fn wcag_contrast_ratio(a: ColorRgba, b: ColorRgba) -> f32 {
+pub(crate) fn wcag_contrast_ratio(a: ColorRgba, b: ColorRgba) -> f32 {
     fn rel_luma(c: ColorRgba) -> f32 {
         let lin = |v: f32| {
             let v = v.clamp(0.0, 1.0);

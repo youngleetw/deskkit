@@ -19,29 +19,24 @@ use std::time::{Duration, Instant};
 use deskkit_common::UiNode;
 use thiserror::Error;
 
-pub use call_budget::{
-    CallKind, MAX_RENDER_NODES, MAX_RENDER_STRING_BYTES, MAX_RENDER_TEXT_BYTES,
-    MAX_SPARKLINE_POINTS, RenderOutputStats, render_output_stats,
-};
+pub use call_budget::{RenderOutputStats, render_output_stats};
 #[cfg(feature = "jit")]
 pub use component_host::ComponentPrecompiler;
 pub use component_host::{
-    ComponentFrameContext, HOST_TZ_CONFIG_KEY, HostActionRequest, MAX_CLIPBOARD_WRITES_PER_GESTURE,
-    MAX_EXTERNAL_LINKS_PER_GESTURE, MAX_HOST_ACTION_BYTES, QueuedHostAction,
-    SandboxedComponentWidget, WasmComponentHost, set_host_utc_offset_minutes,
+    ComponentFrameContext, HostActionRequest, QueuedHostAction, SandboxedComponentWidget,
+    WasmComponentHost, set_host_utc_offset_minutes,
 };
-pub use isolation::{
-    DEFAULT_HTTP_WINDOW_SECS, DEFAULT_MAX_HTTP_BYTES_PER_WINDOW,
-    DEFAULT_MAX_HTTP_REQUESTS_PER_WINDOW, DEFAULT_MAX_ISOLATED_DIR_BYTES, HttpTrafficQuota,
-    KV_MIN_FLUSH_INTERVAL, KvLoadOutcome, WidgetStorageIsolation, default_widget_data_root,
-    is_blocked_ssrf_host, sanitize_widget_dir_name,
+use isolation::{
+    DEFAULT_MAX_HTTP_BYTES_PER_WINDOW, DEFAULT_MAX_HTTP_REQUESTS_PER_WINDOW,
+    DEFAULT_MAX_ISOLATED_DIR_BYTES,
 };
-pub use link_policy::{ExternalLink, authorize_external_link, parse_https_url};
+pub use isolation::{default_widget_data_root, sanitize_widget_dir_name};
+pub use link_policy::{ExternalLink, authorize_external_link};
 pub use notify_sink::{NotifyOrigin, NotifySink};
 pub use widget_log::{WIDGET_LOG_PREFIX, WIDGET_LOG_TARGET};
 
 /// 宿主 epoch 執行緒遞增一次的間隔（牆鐘期限的刻度）。
-pub const EPOCH_TICK: Duration = Duration::from_millis(100);
+pub(crate) const EPOCH_TICK: Duration = Duration::from_millis(100);
 
 /// 單一小工具沙盒資源限額（符合開發技術守則 v2.0 紅線）。
 ///
@@ -188,15 +183,13 @@ pub struct WidgetCircuitBreaker {
 }
 
 impl WidgetCircuitBreaker {
-    /// 建立熔斷器（預設冷卻 30 秒）。
-    #[must_use]
-    pub fn new(widget_id: impl Into<String>, max_faults: u8) -> Self {
-        Self::with_cooldown(widget_id, max_faults, Duration::from_secs(30))
-    }
-
     /// 建立自訂冷卻時間之熔斷器。
     #[must_use]
-    pub fn with_cooldown(widget_id: impl Into<String>, max_faults: u8, cooldown: Duration) -> Self {
+    pub(crate) fn with_cooldown(
+        widget_id: impl Into<String>,
+        max_faults: u8,
+        cooldown: Duration,
+    ) -> Self {
         Self {
             widget_id: widget_id.into(),
             max_faults: max_faults.max(1),
@@ -233,7 +226,8 @@ impl WidgetCircuitBreaker {
 
     /// 判斷本次是否允許執行（`Closed`，或冷卻期滿且尚未放行探測的 `HalfOpen`）。
     #[must_use]
-    pub fn allow_execution(&self) -> bool {
+    #[allow(dead_code)]
+    pub(crate) fn allow_execution(&self) -> bool {
         match self.state() {
             CircuitState::Closed => true,
             CircuitState::HalfOpen => !self.probe_pending,
@@ -243,7 +237,7 @@ impl WidgetCircuitBreaker {
 
     /// 開始一次呼叫：允許時回傳當下狀態；半開時這次呼叫就是唯一的探測，在回報結果
     /// （[`Self::record_success_at`] / [`Self::record_fault_at`]）前其他呼叫一律拒絕。
-    pub fn begin_call_at(&mut self, now: Instant) -> Option<CircuitState> {
+    pub(crate) fn begin_call_at(&mut self, now: Instant) -> Option<CircuitState> {
         match self.state_at(now) {
             CircuitState::Closed => Some(CircuitState::Closed),
             CircuitState::HalfOpen if !self.probe_pending => {
@@ -297,7 +291,7 @@ impl WidgetCircuitBreaker {
 
     /// 記錄一次成功執行。只有半開探測成功才關閉熔斷器並清除故障紀錄；
     /// 一般成功不改變視窗內的故障計數。
-    pub fn record_success_at(&mut self, now: Instant) {
+    pub(crate) fn record_success_at(&mut self, now: Instant) {
         self.probe_pending = false;
         if self.opened_at.is_some() {
             self.opened_at = None;
@@ -313,7 +307,8 @@ impl WidgetCircuitBreaker {
     }
 
     /// [`Self::record_success_at`] 的現在時間版本。
-    pub fn record_success(&mut self) {
+    #[allow(dead_code)]
+    pub(crate) fn record_success(&mut self) {
         self.record_success_at(Instant::now());
     }
 
@@ -335,7 +330,7 @@ impl WidgetCircuitBreaker {
 
     /// 記錄一次異常：半開探測失敗立即重新開路（冷卻加倍）；關閉時短視窗累計達 `max_faults`，
     /// 或長時間視窗累計達 [`CIRCUIT_LONG_WINDOW_MAX_FAULTS`] 即開路。
-    pub fn record_fault_at(&mut self, reason: impl Into<String>, now: Instant) {
+    pub(crate) fn record_fault_at(&mut self, reason: impl Into<String>, now: Instant) {
         self.probe_pending = false;
         self.last_error = Some(reason.into());
         self.last_fault_at = Some(now);
@@ -354,14 +349,15 @@ impl WidgetCircuitBreaker {
     }
 
     /// [`Self::record_fault_at`] 的現在時間版本。
-    pub fn record_fault(&mut self, reason: impl Into<String>) {
+    #[allow(dead_code)]
+    pub(crate) fn record_fault(&mut self, reason: impl Into<String>) {
         self.record_fault_at(reason, Instant::now());
     }
 
     /// 陷阱後要等多久才重建實例：視窗內第一次故障立即重建；之後每多一次加倍
     /// （2 秒、4 秒…，上限 [`REBUILD_MAX_BACKOFF`]）。半開探測不受此限（冷卻期已等過）。
     #[must_use]
-    pub fn rebuild_backoff_at(&self, now: Instant) -> Duration {
+    pub(crate) fn rebuild_backoff_at(&self, now: Instant) -> Duration {
         let faults = self.faults_in_window_at(now);
         if faults <= 1 {
             return Duration::ZERO;
@@ -389,7 +385,8 @@ impl WidgetCircuitBreaker {
 
     /// 開路中時距離可以探測還有多久。
     #[must_use]
-    pub fn cooldown_remaining_at(&self, now: Instant) -> Option<Duration> {
+    #[allow(dead_code)]
+    pub(crate) fn cooldown_remaining_at(&self, now: Instant) -> Option<Duration> {
         let at = self.opened_at?;
         Some(
             self.current_cooldown
