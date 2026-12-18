@@ -6,8 +6,8 @@
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
 use deskkit_sdk::{
-    AlignMode, FlatNodeKind, FlatUiNode, FrameContext, SemanticColor, UiNode, Widget, WidgetSize,
-    host_kv_set, host_open_uri,
+    FlatNodeKind, FlatUiNode, FrameContext, SemanticColor, UiNode, Widget, WidgetSize, host_kv_set,
+    host_open_uri,
 };
 
 /// 雙欄並排時單欄文字可用寬度（全形字數）：4×2 / 4×4 半欄約 144 DIP，
@@ -15,7 +15,7 @@ use deskkit_sdk::{
 const NARROW_BUDGET: f32 = 8.0;
 /// 4×4 / 6×4 單欄最多顯示的列數。
 const TALL_ROWS: usize = 7;
-/// 4×4 / 6×4 列數寬鬆（含「新增項目」列不超過 5 列）時的列間距 (DIP)：
+/// 4×4 / 6×4 列數寬鬆（不超過 5 列）時的列間距 (DIP)：
 /// 30 DIP 列高 + 18 DIP 間距 = 48 DIP 列距。
 const ROOMY_ROW_GAP: f32 = 18.0;
 /// 6 列時的列間距 (DIP)：44 DIP 列距，六列仍放得進卡片。
@@ -24,7 +24,7 @@ const MEDIUM_ROW_GAP: f32 = 14.0;
 const TALL_ROW_GAP: f32 = 8.0;
 /// 採用寬鬆列距的最多列數。
 const ROOMY_ROWS: usize = 5;
-/// 清單末尾「新增項目」鈕與標題列「+」鈕共用的動作識別碼。
+/// 標題列「+」鈕（卡面唯一的新增入口）的動作識別碼。
 const ADD_ACTION: &str = "prompt_add";
 /// 6×4 項目數不超過此值時維持單欄，超過才分為左右兩欄。
 const WIDE_SINGLE_COLUMN_MAX: usize = 5;
@@ -36,6 +36,21 @@ const WIDE_BUDGET: f32 = 12.5;
 const ROOMY_TEXT_SIZE: f32 = 15.0;
 /// 列數緊湊時的項目字級 (DIP)。
 const COMPACT_TEXT_SIZE: f32 = 13.0;
+/// 4×4 / 6×4 標題列與清單之間的間距 (DIP)。
+const TALL_HEADER_GAP: f32 = 8.0;
+/// 卡片內距 (DIP)：標題、清單與卡片四邊的距離。
+const CARD_PADDING: f32 = 16.0;
+/// 根直欄的內距 (DIP)：比卡片內距少 [`HEADER_LIFT`]，讓 30 DIP 高的「+」鈕
+/// 能與 13 DIP 標題垂直置中，而標題仍落在左上 16 DIP 內距處。
+const ROOT_PADDING: f32 = CARD_PADDING - HEADER_LIFT;
+/// 「+」鈕高出標題文字的一半 (DIP)：30 DIP 圓鍵與約 18 DIP 高的標題置中時的上下差。
+const HEADER_LIFT: f32 = 6.0;
+/// 標題列右上「+」圓鍵的邊長 (DIP)：宿主純圖示鈕的最小寬度，與高度相同即為圓形。
+const ADD_KEY_DIP: f32 = 30.0;
+/// 標題區（含右側完成數）與「+」圓鍵之間的間距 (DIP)。
+const ADD_KEY_GAP: f32 = 8.0;
+/// 卡片標題：清單名稱（狀態改由標題列右側的完成數與清單下方的完成提示表達）。
+const TITLE: &str = "待辦事項";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TodoItem {
@@ -227,36 +242,62 @@ impl NotesWidget {
         }
     }
 
-    /// 清單末尾的「新增項目」列：點擊後與標題列「+」鈕相同，開啟新增輸入框。
+    /// 4×4 / 6×4 單欄清單：列距與字級依總列數決定（新增入口只保留標題列的「+」鈕）。
     ///
-    /// 包在橫列內並以彈性間隔收尾，按鈕只佔內容寬度、不被直欄拉成整列寬。
-    fn add_row() -> UiNode {
-        UiNode::HStack {
-            gap: 0.0,
+    /// 列數少時放大列距與字級，把卡片高度用在內容上，而不是三列之後留下大片空白。
+    /// 清單只要有可列出的項目就照列（即使全部已完成；完成數已在標題列右側），
+    /// 不另加完成摘要。沒有可列出的項目時才在卡片中央顯示空狀態插圖：
+    /// `no_items` 為真是「沒有待辦事項」，否則（「只看未完成」樣式下全部完成）是「全部完成」。
+    fn tall_list(entries: &[(usize, &TodoItem)], cap: usize, no_items: bool) -> UiNode {
+        let mut rows = Self::column_rows(entries, cap, None, Self::tall_text_size(entries.len()));
+        let gap = Self::tall_row_gap(rows.len());
+        if entries.is_empty() {
+            rows.push(Self::finished_hint(no_items));
+        }
+        UiNode::VStack {
+            gap,
             padding: 0.0,
-            children: vec![
-                UiNode::Button {
-                    action_id: ADD_ACTION.to_string(),
-                    label: "新增項目".to_string(),
-                    icon: Some("plus".to_string()),
-                },
-                UiNode::Spacer,
-            ],
+            children: rows,
         }
     }
 
-    /// 4×4 / 6×4 單欄清單：項目之後接「新增項目」列（還有空列時），列距與字級依總列數決定。
-    ///
-    /// 列數少時放大列距與字級，把卡片高度用在內容上，而不是三列之後留下大片空白。
-    fn tall_list(entries: &[(usize, &TodoItem)], cap: usize) -> UiNode {
-        let mut rows = Self::column_rows(entries, cap, None, Self::tall_text_size(entries.len()));
-        if entries.len() < cap {
-            rows.push(Self::add_row());
-        }
-        UiNode::VStack {
-            gap: Self::tall_row_gap(rows.len()),
+    /// 水平置中的單一節點（左右彈性間隔夾住）。
+    fn centered(node: UiNode) -> UiNode {
+        UiNode::HStack {
+            gap: 0.0,
             padding: 0.0,
-            children: rows,
+            children: vec![UiNode::Spacer, node, UiNode::Spacer],
+        }
+    }
+
+    /// 空狀態提示：勾勾圖示與一行 15 DIP 次要色說明，於剩餘空間垂直置中。
+    ///
+    /// 包在唯一會伸展的直欄內，前後彈性間隔把圖示與說明夾在剩餘空間正中央。
+    fn finished_hint(empty: bool) -> UiNode {
+        UiNode::VStack {
+            gap: 8.0,
+            padding: 0.0,
+            children: vec![
+                UiNode::Spacer,
+                Self::centered(UiNode::Image {
+                    asset_id: "icon:check:success@40".to_string(),
+                    corner_radius: 20.0,
+                }),
+                Self::centered(UiNode::Text {
+                    content: if empty {
+                        "沒有待辦事項"
+                    } else {
+                        "全部完成"
+                    }
+                    .to_string(),
+                    size: 15.0,
+                    weight: 500,
+                    color: SemanticColor::Secondary,
+                    tabular_nums: false,
+                    ellipsis: true,
+                }),
+                UiNode::Spacer,
+            ],
         }
     }
 
@@ -300,26 +341,61 @@ impl NotesWidget {
         }
     }
 
-    /// 標題列右側「N 項已完成」說明（12 DIP 次要色）。
-    ///
-    /// 與一個 13 DIP 的空白文字同列，墊成與標題同高的一格：
-    /// 標題列頂端對齊時，說明仍與標題文字垂直置中。
+    /// 標題列右側「N 項已完成」說明（12 DIP 次要色，與標題同列垂直置中）。
     fn done_caption(done: usize) -> UiNode {
+        UiNode::Text {
+            content: format!("{done} 項已完成"),
+            size: 12.0,
+            weight: 400,
+            color: SemanticColor::Secondary,
+            tabular_nums: true,
+            ellipsis: false,
+        }
+    }
+
+    /// 標題列：`[左緣留白, 標題區, 間距, 「+」圓鍵, 右緣留白]` 五格單欄格線（垂直置中）。
+    ///
+    /// 格線在橫列中只依伸展係數分配寬度，`on_render_flat` 依卡片寬度設定五格的係數
+    /// （見 [`Self::header_shares`]），讓「+」鈕所在格恰為 [`ADD_KEY_DIP`] 寬而呈圓形，
+    /// 左右留白格把標題與「+」鈕推回 16 DIP 內距線上。
+    fn header(title_area: Vec<UiNode>) -> UiNode {
+        let cell = |children: Vec<UiNode>| UiNode::Grid {
+            columns: 1,
+            gap: 0.0,
+            padding: 0.0,
+            children,
+        };
         UiNode::HStack {
             gap: 0.0,
             padding: 0.0,
             children: vec![
-                UiNode::Text {
-                    content: format!("{done} 項已完成"),
-                    size: 12.0,
-                    weight: 400,
-                    color: SemanticColor::Secondary,
-                    tabular_nums: true,
-                    ellipsis: false,
-                },
-                UiNode::caption("", 13.0, false),
+                cell(Vec::new()),
+                cell(vec![UiNode::HStack {
+                    gap: 8.0,
+                    padding: 0.0,
+                    children: title_area,
+                }]),
+                cell(Vec::new()),
+                cell(vec![UiNode::Button {
+                    action_id: ADD_ACTION.to_string(),
+                    label: String::new(),
+                    icon: Some("plus".to_string()),
+                }]),
+                cell(Vec::new()),
             ],
         }
+    }
+
+    /// 標題列五格的伸展係數（格寬與係數成正比，總和即標題列寬度 DIP）。
+    fn header_shares(card_width: f32) -> [f32; 5] {
+        let row = (card_width - 2.0 * ROOT_PADDING).max(0.0);
+        [
+            HEADER_LIFT,
+            (row - 2.0 * HEADER_LIFT - ADD_KEY_GAP - ADD_KEY_DIP).max(1.0),
+            ADD_KEY_GAP,
+            ADD_KEY_DIP,
+            HEADER_LIFT,
+        ]
     }
 
     /// 依序流入左右兩欄（左欄先排滿 `left_rows` 列後接右欄；右欄放不下時以「+N」提示）。
@@ -330,23 +406,8 @@ impl NotesWidget {
         text_budget: f32,
         size: f32,
     ) -> UiNode {
-        Self::flow_two_columns_with(entries, left_rows, gap, text_budget, size, false)
-    }
-
-    /// 同 [`Self::flow_two_columns`]；`add_row` 為真且右欄還有空列時，在右欄末尾接「新增項目」列。
-    fn flow_two_columns_with(
-        entries: &[(usize, &TodoItem)],
-        left_rows: usize,
-        gap: f32,
-        text_budget: f32,
-        size: f32,
-        add_row: bool,
-    ) -> UiNode {
         let split = entries.len().min(left_rows);
-        let mut right = Self::column_rows(&entries[split..], left_rows, Some(text_budget), size);
-        if add_row && right.len() < left_rows {
-            right.push(Self::add_row());
-        }
+        let right = Self::column_rows(&entries[split..], left_rows, Some(text_budget), size);
         Self::two_columns(
             Self::column_rows(&entries[..split], left_rows, Some(text_budget), size),
             right,
@@ -443,16 +504,23 @@ impl Widget for NotesWidget {
         false
     }
 
-    /// 標題列（標題文字 + 右上「+」鈕）改為頂端對齊：標題文字不被按鈕高度往下推，
-    /// 與沒有按鈕的卡片標題同高。
+    /// 標題列五格依卡片寬度分配：「+」鈕收成 30 DIP 圓鍵、與標題垂直置中，
+    /// 標題與「+」鈕都落在 16 DIP 內距線上（見 [`NotesWidget::header`]）。
     fn on_render_flat(&self, ctx: &FrameContext) -> Vec<FlatUiNode> {
         let mut flat = self.on_render(ctx).to_flat_nodes();
         let root = flat.first().map(|n| n.id);
-        if let Some(header) = flat
-            .iter_mut()
+        let header = flat
+            .iter()
             .find(|n| root.is_some() && n.parent == root && matches!(n.kind, FlatNodeKind::HStack))
+            .map(|n| n.id);
+        let mut shares = Self::header_shares(ctx.width_dip).into_iter();
+        for cell in flat
+            .iter_mut()
+            .filter(|n| header.is_some() && n.parent == header)
         {
-            header.style.align = AlignMode::Start;
+            if let Some(share) = shares.next() {
+                cell.style.flex_grow = share;
+            }
         }
         flat
     }
@@ -477,20 +545,13 @@ impl Widget for NotesWidget {
             pending.iter().chain(done.iter()).copied().collect()
         };
 
-        let summary = if self.items.is_empty() {
-            "沒有待辦".to_string()
-        } else if pending.is_empty() {
-            "全部完成".to_string()
-        } else {
-            format!("{} 項待辦", pending.len())
-        };
-        let mut header_children = vec![
+        let mut title_area = vec![
             UiNode::Text {
-                content: summary,
+                content: TITLE.to_string(),
                 size: 13.0,
                 weight: 600,
                 color: SemanticColor::Primary,
-                tabular_nums: true,
+                tabular_nums: false,
                 ellipsis: true,
             },
             UiNode::Spacer,
@@ -498,32 +559,40 @@ impl Widget for NotesWidget {
         let tall = matches!(ctx.size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4);
         // 4×4 / 6×4：已完成數收在標題列右側（「+」鈕左邊），不孤懸於卡片底部
         if tall && !done.is_empty() {
-            header_children.push(Self::done_caption(done.len()));
+            title_area.push(Self::done_caption(done.len()));
         }
-        header_children.push(UiNode::Button {
-            action_id: ADD_ACTION.to_string(),
-            label: String::new(),
-            icon: Some("plus".to_string()),
-        });
-        let header = UiNode::HStack {
-            gap: 8.0,
-            padding: 0.0,
-            children: header_children,
-        };
 
+        // 根直欄內距比卡片內距少 `HEADER_LIFT`（讓「+」鈕與標題置中）；
+        // 清單主體再包一層同量內距的直欄，四邊仍落在 16 DIP 內距線上
         UiNode::VStack {
-            gap: if tall { 8.0 } else { 2.0 },
-            padding: 16.0,
-            children: vec![header, self.body(ctx.size, &ordered)],
+            gap: if tall { TALL_HEADER_GAP } else { 2.0 },
+            padding: ROOT_PADDING,
+            children: vec![
+                Self::header(title_area),
+                UiNode::VStack {
+                    gap: 0.0,
+                    padding: HEADER_LIFT,
+                    children: vec![self.body(ctx.size, &ordered)],
+                },
+            ],
         }
     }
 }
 
 impl NotesWidget {
-    /// 依尺寸與樣式排出清單主體。
+    /// 依尺寸與樣式排出清單主體（`ordered` 為依樣式排序、篩選後要列出的項目）。
     fn body(&self, size: WidgetSize, ordered: &[(usize, &TodoItem)]) -> UiNode {
         let grid_style = self.style == NotesStyle::CompactGrid;
+        let no_items = self.items.is_empty();
         let count = ordered.len();
+        // 2×2 / 4×2 空清單：一行次要色說明，卡面不留白
+        if self.items.is_empty() && matches!(size, WidgetSize::Small2x2 | WidgetSize::Medium4x2) {
+            return UiNode::VStack {
+                gap: 0.0,
+                padding: 0.0,
+                children: vec![UiNode::caption("沒有待辦事項", 13.0, false)],
+            };
+        }
         match size {
             WidgetSize::Small2x2 => Self::list_column(ordered, 3, 2.0, COMPACT_TEXT_SIZE),
             WidgetSize::Medium4x2 => {
@@ -543,26 +612,25 @@ impl NotesWidget {
                         COMPACT_TEXT_SIZE,
                     )
                 } else {
-                    // 由上往下排，末尾接「新增項目」列；列數少時放大列距
-                    Self::tall_list(ordered, TALL_ROWS)
+                    // 由上往下排；列數少時放大列距
+                    Self::tall_list(ordered, TALL_ROWS, no_items)
                 }
             }
             WidgetSize::XLarge6x4 => {
                 if count <= WIDE_SINGLE_COLUMN_MAX {
-                    // 項目少：單欄大字，末尾接「新增項目」列（最多 6 列）
-                    Self::tall_list(ordered, WIDE_SINGLE_COLUMN_MAX + 1)
+                    // 項目少：單欄大字
+                    Self::tall_list(ordered, WIDE_SINGLE_COLUMN_MAX + 1, no_items)
                 } else {
                     // 項目多：先排滿左欄再接右欄
                     let left_rows = count
                         .div_ceil(2)
                         .clamp(WIDE_SINGLE_COLUMN_MAX, WIDE_COLUMN_ROWS);
-                    Self::flow_two_columns_with(
+                    Self::flow_two_columns(
                         ordered,
                         left_rows,
                         TALL_ROW_GAP,
                         WIDE_BUDGET,
                         ROOMY_TEXT_SIZE,
-                        true,
                     )
                 }
             }
@@ -626,10 +694,8 @@ mod tests {
         let small = FrameContext::for_size(WidgetSize::Small2x2, ThemeMode::Dark, 1.0);
         let flat = w.on_render(&small).to_flat_nodes();
         let small_texts = texts(&flat);
-        assert_eq!(
-            small_texts[0],
-            ("4 項待辦".to_string(), SemanticColor::Primary)
-        );
+        // 標題固定為清單名稱，不以狀態語當標題
+        assert_eq!(small_texts[0], (TITLE.to_string(), SemanticColor::Primary));
         assert!(small_texts.contains(&("+3".to_string(), SemanticColor::Secondary)));
         assert_eq!(actions(&flat), ["prompt_add", "toggle:1", "toggle:2"]);
         // 勾選鈕為純圖示，文字是獨立的純文字節點
@@ -657,22 +723,16 @@ mod tests {
                 "toggle:2",
                 "toggle:3",
                 "toggle:4",
-                "toggle:0",
-                "prompt_add"
+                "toggle:0"
             ]
         );
-        // 末尾的「新增項目」鈕帶 plus 圖示，與標題列「+」鈕觸發同一個動作
-        assert!(matches!(
-            &xl_flat.last().map(|n| &n.kind),
-            Some(FlatNodeKind::Spacer)
-        ));
-        assert!(xl_flat.iter().any(|n| matches!(
+        // 新增入口只有標題列的「+」鈕（不再於清單末尾重複「新增項目」鈕）
+        assert!(!xl_flat.iter().any(|n| matches!(
             &n.kind,
-            FlatNodeKind::Button { action_id, label, icon }
-                if action_id == "prompt_add"
-                    && label == "新增項目"
-                    && icon.as_deref() == Some("plus")
+            FlatNodeKind::Button { label, .. } if label == "新增項目"
         )));
+        // 仍有未完成項目時不顯示完成提示
+        assert!(!xl_texts.iter().any(|(t, _)| t == "全部完成"));
 
         // 雙欄並排時過長文字預先截短，避免擠壓另一欄
         assert_eq!(NotesWidget::truncate_to_width("買牛奶", 6.5), "買牛奶");
@@ -682,10 +742,22 @@ mod tests {
         );
     }
 
-    /// 清單欄（根節點以外的直欄）及其列數。
-    fn columns_of(flat: &[deskkit_sdk::FlatUiNode]) -> Vec<usize> {
+    /// 清單主體外層補內距的直欄（根節點下的直欄）。
+    fn body_wrapper(flat: &[deskkit_sdk::FlatUiNode]) -> Option<u32> {
         flat.iter()
-            .filter(|n| matches!(n.kind, FlatNodeKind::VStack) && n.parent.is_some())
+            .find(|n| matches!(n.kind, FlatNodeKind::VStack) && n.parent == Some(0))
+            .map(|n| n.id)
+    }
+
+    /// 清單欄（根節點與外層補內距直欄以外的直欄）及其列數。
+    fn columns_of(flat: &[deskkit_sdk::FlatUiNode]) -> Vec<usize> {
+        let wrapper = body_wrapper(flat);
+        flat.iter()
+            .filter(|n| {
+                matches!(n.kind, FlatNodeKind::VStack)
+                    && n.parent.is_some()
+                    && Some(n.id) != wrapper
+            })
             .map(|col| flat.iter().filter(|n| n.parent == Some(col.id)).count())
             .collect()
     }
@@ -725,30 +797,54 @@ mod tests {
                 |n| matches!(&n.kind, FlatNodeKind::Button { action_id, .. } if action_id == "prompt_add"),
             );
             assert!(done_idx < plus_idx);
-            // 完成數包在與標題同高的一格內，該格與「+」鈕同在標題列
-            let done_slot = flat[done_idx.unwrap()].parent;
-            assert_eq!(
+            // 完成數與標題同在標題區的橫列內，標題區與「+」鈕所在格同在標題列
+            let parent_of = |idx: Option<usize>| {
+                idx.and_then(|i| flat[i].parent)
+                    .and_then(|pid| flat.iter().find(|n| n.id == pid))
+            };
+            let title_cell = parent_of(done_idx).and_then(|row| row.parent);
+            let plus_cell = parent_of(plus_idx).map(|cell| cell.id);
+            let header_of = |cell: Option<u32>| {
                 flat.iter()
-                    .find(|n| Some(n.id) == done_slot)
-                    .and_then(|n| n.parent),
-                flat[plus_idx.unwrap()].parent
-            );
+                    .find(|n| Some(n.id) == cell)
+                    .and_then(|n| n.parent)
+            };
+            assert!(header_of(title_cell).is_some());
+            assert_eq!(header_of(title_cell), header_of(plus_cell));
             // 5 列以內採 48 DIP 列距（30 DIP 列高 + 18 DIP 間距）
+            let wrapper = body_wrapper(&flat);
             assert!(
                 flat.iter()
-                    .filter(|n| matches!(n.kind, FlatNodeKind::VStack) && n.parent.is_some())
+                    .filter(|n| matches!(n.kind, FlatNodeKind::VStack) && n.parent == wrapper)
                     .all(|n| (n.style.gap - ROOMY_ROW_GAP).abs() < 0.01)
             );
-            // 3 項：單欄、15 DIP 字級，末尾多一列「新增項目」
-            assert_eq!(columns_of(&flat), [4]);
-            assert_eq!(item_sizes(&flat), [12.0, 13.0, 15.0, 15.0, 15.0]);
+            // 3 項全部完成：單欄、15 DIP 字級，已完成項目為次要色；
+            // 清單照列，不另加「全部完成」摘要或插圖（完成數已在標題列右側）
+            assert_eq!(columns_of(&flat), [3]);
+            assert_eq!(item_sizes(&flat), [12.0, 15.0, 15.0, 15.0]);
+            assert!(
+                all[2..5]
+                    .iter()
+                    .all(|(_, color)| *color == SemanticColor::Secondary)
+            );
+            assert_eq!(all.len(), 5);
+            assert!(!all.iter().any(|(t, _)| t.starts_with("全部完成")));
+            assert!(
+                !flat
+                    .iter()
+                    .any(|n| matches!(&n.kind, FlatNodeKind::Image { .. }))
+            );
             assert_eq!(
-                actions(&flat).last().map(String::as_str),
-                Some("prompt_add")
+                actions(&flat).iter().filter(|a| *a == "prompt_add").count(),
+                1
             );
         }
+    }
 
-        // 列數越多列距越緊，7 列仍放得進 4x4；滿 7 筆時不再附「新增項目」列
+    #[test]
+    fn tall_sizes_tighten_rows_and_split_columns_when_long() {
+        let mut w = NotesWidget::default();
+        // 列數越多列距越緊，7 列仍放得進 4x4
         assert!((NotesWidget::tall_row_gap(6) - MEDIUM_ROW_GAP).abs() < 0.01);
         assert!((NotesWidget::tall_row_gap(7) - TALL_ROW_GAP).abs() < 0.01);
         let seven = (1..=7)
@@ -783,8 +879,7 @@ mod tests {
             )
             .is_ok()
         );
-        // 右欄還有空列：末尾接「新增項目」列
-        assert_eq!(columns_of(&w.on_render(&xl).to_flat_nodes()), [5, 2]);
+        assert_eq!(columns_of(&w.on_render(&xl).to_flat_nodes()), [5, 1]);
         let twelve = (1..=12)
             .map(|i| format!("[ ] 項目 {i}"))
             .collect::<Vec<_>>()
@@ -794,6 +889,36 @@ mod tests {
             );
         assert!(w.on_init(&twelve).is_ok());
         assert_eq!(columns_of(&w.on_render(&xl).to_flat_nodes()), [6, 6]);
+    }
+
+    #[test]
+    fn listed_items_never_show_the_finished_state() {
+        let shows_finished = |w: &NotesWidget, size: WidgetSize| {
+            let flat = w
+                .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+                .to_flat_nodes();
+            texts(&flat).iter().any(|(t, _)| t.starts_with("全部完成"))
+                || flat
+                    .iter()
+                    .any(|n| matches!(&n.kind, FlatNodeKind::Image { .. }))
+        };
+        let mut w = NotesWidget::default();
+        // 清單有項目時（不論是否全部完成）各尺寸都只列清單，不顯示完成插圖或摘要
+        for lines in [
+            "[x] 寄信\n[x] 買牛奶",
+            "[x] 一\n[x] 二\n[x] 三\n[x] 四",
+            "[x] 寄信\n[ ] 買牛奶",
+        ] {
+            assert!(w.on_init(lines).is_ok());
+            for size in [
+                WidgetSize::Small2x2,
+                WidgetSize::Medium4x2,
+                WidgetSize::Large4x4,
+                WidgetSize::XLarge6x4,
+            ] {
+                assert!(!shows_finished(&w, size), "{lines:?} {size:?}");
+            }
+        }
 
         // 2x2 / 4x2 不顯示完成數
         assert!(w.on_init("[x] 寄信").is_ok());
@@ -803,6 +928,57 @@ mod tests {
                 .iter()
                 .all(|(t, _)| !t.ends_with("項已完成"))
         );
+    }
+
+    #[test]
+    fn empty_state_illustration_only_when_nothing_is_listed() {
+        let mut w = NotesWidget::default();
+        assert!(w.on_init("[x] 寄信\n[x] 買牛奶").is_ok());
+        // 「只看未完成」樣式下全部完成：清單沒有可列出的項目，卡片中央顯示「全部完成」
+        assert!(w.on_action("cycle_style"));
+        assert!(w.on_action("cycle_style"));
+        assert_eq!(w.style, NotesStyle::FocusTop);
+        for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+            let flat = w
+                .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+                .to_flat_nodes();
+            let all = texts(&flat);
+            assert!(all.iter().any(|(t, _)| t == "全部完成"), "{size:?}");
+            assert!(!all.iter().any(|(t, _)| t == "寄信"), "{size:?}");
+        }
+        // 清單為空：插圖與「沒有待辦事項」
+        let mut empty = NotesWidget::default();
+        assert!(empty.on_config_changed("").is_ok());
+        let flat = empty
+            .on_render(&FrameContext::for_size(
+                WidgetSize::Large4x4,
+                ThemeMode::Dark,
+                1.0,
+            ))
+            .to_flat_nodes();
+        assert!(flat.iter().any(|n| matches!(
+            &n.kind,
+            FlatNodeKind::Image { asset_id, .. } if asset_id.starts_with("icon:check")
+        )));
+        assert!(texts(&flat).iter().any(|(t, _)| t == "沒有待辦事項"));
+    }
+
+    #[test]
+    fn empty_list_says_so_at_every_size() {
+        // 空清單：大尺寸顯示「沒有待辦事項」，小尺寸也有一行說明
+        let mut empty = NotesWidget::default();
+        assert!(empty.on_config_changed("").is_ok());
+        for size in [
+            WidgetSize::Small2x2,
+            WidgetSize::Medium4x2,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ] {
+            let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+            let all = texts(&empty.on_render(&ctx).to_flat_nodes());
+            assert_eq!(all[0].0, TITLE);
+            assert!(all.iter().any(|(t, _)| t == "沒有待辦事項"), "{size:?}");
+        }
     }
 
     #[test]
@@ -822,9 +998,21 @@ mod tests {
                 // 根節點之下只有標題列與清單主體
                 let top: Vec<_> = flat.iter().filter(|n| n.parent == Some(0)).collect();
                 assert_eq!(top.len(), 2, "{size:?} {count}");
-                // 標題列頂端對齊（標題不被 30 DIP 高的「+」鈕往下推）
+                // 標題列垂直置中：「+」鈕所在格恰為 30 DIP 寬（圓鍵），五格係數總和即列寬
                 assert!(matches!(top[0].kind, FlatNodeKind::HStack));
-                assert_eq!(top[0].style.align, AlignMode::Start);
+                assert_eq!(top[0].style.align, deskkit_sdk::AlignMode::Center);
+                let shares: Vec<f32> = flat
+                    .iter()
+                    .filter(|n| n.parent == Some(top[0].id))
+                    .map(|n| n.style.flex_grow)
+                    .collect();
+                assert_eq!(shares.len(), 5);
+                assert!((shares[3] - ADD_KEY_DIP).abs() < 0.01);
+                let row_width = FrameContext::for_size(size, ThemeMode::Light, 1.0).width_dip
+                    - 2.0 * ROOT_PADDING;
+                assert!((shares.iter().sum::<f32>() - row_width).abs() < 0.01);
+                // 根直欄內距 + 清單外層內距 = 16 DIP 卡片內距
+                assert!((flat[0].style.padding + top[1].style.padding - CARD_PADDING).abs() < 0.01);
                 // 每一欄最多三列；卡面上除了標題列的「+」之外沒有其他新增鈕
                 assert!(columns_of(&flat).iter().all(|rows| *rows <= 3));
                 assert!(

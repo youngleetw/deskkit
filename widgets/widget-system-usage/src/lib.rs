@@ -3,11 +3,21 @@
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
 use deskkit_sdk::{
-    FrameContext, MaskedTelemetryBatch, RingBuffer, SemanticColor, UiNode, Widget, WidgetSize,
-    host_open_uri,
+    FlatUiNode, FrameContext, MaskedTelemetryBatch, RingBuffer, SemanticColor, UiNode, Widget,
+    WidgetSize, host_open_uri,
 };
 
 const HISTORY_LEN: usize = 60;
+/// CPU 的基本色：圓環、進度條與走勢圖（強調藍）。
+const CPU_COLOR: SemanticColor = SemanticColor::Accent;
+/// GPU 的基本色：與 CPU 同為強調藍，三個指標只靠標籤區分（綠色保留給「充電／正常」等語意）。
+const GPU_COLOR: SemanticColor = SemanticColor::Accent;
+/// 記憶體的基本色：強調藍。
+const RAM_COLOR: SemanticColor = SemanticColor::Accent;
+/// 未設定時的高負載門檻（%）：達到此值圓環與進度條轉為警示紅。
+const DEFAULT_HIGH_LOAD_THRESHOLD: f32 = 90.0;
+/// 偏高負載門檻（%）：達到此值（且未達高負載門檻）時圓環與進度條轉為警告橘。
+const WARNING_LOAD_PCT: f32 = 80.0;
 
 /// 系統使用量顯示模式（綜合三指標，或單獨顯示 CPU／GPU／RAM）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,7 +116,7 @@ impl Default for SystemUsageWidget {
             display_mode: SystemDisplayMode::All,
             chart_style: ChartStyle::Rings,
             show_freq: true,
-            high_load_threshold: 85.0,
+            high_load_threshold: DEFAULT_HIGH_LOAD_THRESHOLD,
         }
     }
 }
@@ -145,24 +155,25 @@ impl SystemUsageWidget {
         }
     }
 
-    fn load_color(&self, pct: f32) -> SemanticColor {
-        let warn_at = (self.high_load_threshold - 15.0).max(40.0);
+    /// 圓環與進度條的語意色：平時為基本色（強調藍），達 80% 轉警告橘，達高負載門檻轉警示紅。
+    /// 門檻設定在 80% 以下時以設定為準：達門檻即為紅色，不出現橘色階段。
+    fn metric_color(&self, pct: f32, base: SemanticColor) -> SemanticColor {
         if pct >= self.high_load_threshold {
             SemanticColor::Danger
-        } else if pct >= warn_at {
+        } else if pct >= WARNING_LOAD_PCT {
             SemanticColor::Warning
         } else {
-            SemanticColor::Accent
+            base
         }
     }
 
-    /// 處理器明細（如 `3.0 GHz · 16 核心`）；無資料時為空字串。
+    /// 處理器明細（如 `2.97 GHz · 16 核心`；時脈固定兩位小數，與「處理器核心」一致）；無資料時為空字串。
     fn cpu_detail(&self) -> String {
         let mut parts = Vec::with_capacity(2);
         if self.show_freq && self.cpu_freq_mhz > 0 {
             #[allow(clippy::cast_precision_loss)]
             let ghz = (self.cpu_freq_mhz as f32) / 1000.0;
-            parts.push(format!("{ghz:.1} GHz"));
+            parts.push(format!("{ghz:.2} GHz"));
         }
         if self.cpu_cores > 0 {
             parts.push(format!("{} 核心", self.cpu_cores));
@@ -191,16 +202,6 @@ impl SystemUsageWidget {
         } else {
             String::new()
         }
-    }
-
-    /// GPU 走勢次序列：近 60 秒最大值低於 5% 時不繪製（圖例也不列），
-    /// 避免貼底水平線被誤認為座標軸。
-    fn gpu_series(&self) -> Option<Vec<f32>> {
-        let series = self.gpu_history.to_ordered_vec();
-        series
-            .iter()
-            .any(|v| *v >= GPU_SERIES_MIN_PEAK)
-            .then_some(series)
     }
 
     /// 圓環比例：有負載時至少畫出 2% 的弧，避免極低比例只剩一顆圓點。
@@ -240,8 +241,9 @@ impl SystemUsageWidget {
         pct: f32,
         history: &[f32],
         extra_bar: Option<(String, f32, String)>,
+        base: SemanticColor,
     ) -> UiNode {
-        let color = self.load_color(pct);
+        let color = self.metric_color(pct, base);
         let pct_text = format!("{pct:.0}%");
         let ring = |label: String| UiNode::RingGauge {
             label,
@@ -249,12 +251,13 @@ impl SystemUsageWidget {
             value_text: pct_text.clone(),
             color,
         };
-        // 走勢圖帶面積填色：維持強調藍，高負載只讓圓環與進度條變色，不鋪滿一整片警示紅
+        // 走勢圖帶面積填色：維持基本色，高負載只讓圓環與進度條變色，不鋪滿一整片警示紅；
+        // 縱軸固定 0–100%（見 `fit_series`）
         let chart = UiNode::Sparkline {
-            points: history.to_vec(),
+            points: fit_series(history).0,
             secondary: None,
             auto_scale: false,
-            color: SemanticColor::Accent,
+            color: base,
         };
         let extra = extra_bar.map(|(bar_label, bar_ratio, bar_val)| UiNode::ProgressBar {
             label: bar_label,
@@ -324,15 +327,15 @@ impl SystemUsageWidget {
                     left.push(UiNode::caption(sub_meta, 11.0, true));
                 }
                 left.push(ring(String::new()));
-                // 走勢圖撐滿右欄：縱軸依近期峰值縮放，標籤緊貼圖上緣並註明峰值
-                let (points, _, peak) = fit_series(history, None);
+                // 走勢圖撐滿右欄：縱軸固定 0–100%，標籤緊貼圖上緣並註明近 60 秒峰值
+                let (points, peak) = fit_series(history);
                 let mut right = vec![
-                    UiNode::caption(trend_caption(peak), 11.0, true),
+                    UiNode::caption(trend_caption(short_title, peak), 11.0, true),
                     UiNode::Sparkline {
                         points,
                         secondary: None,
                         auto_scale: false,
-                        color: SemanticColor::Accent,
+                        color: base,
                     },
                 ];
                 right.extend(extra);
@@ -358,88 +361,68 @@ impl SystemUsageWidget {
 }
 
 impl SystemUsageWidget {
-    /// 綜合模式走勢圖（CPU 主折線、GPU 次折線）：縱軸依近期峰值縮放以撐滿圖高。
-    fn fitted_chart(&self) -> UiNode {
-        let gpu = self.gpu_series();
-        let (points, secondary, _) = fit_series(&self.cpu_history.to_ordered_vec(), gpu.as_deref());
+    /// 綜合模式走勢圖：只畫 CPU 一條線（縱軸固定 0–100%），由 [`Self::trend_header`] 標明「CPU · 60 秒」。
+    ///
+    /// 不畫雙線：引擎把次折線固定畫成綠色，與「GPU 不用綠色」的配色衝突，兩條同色線又無法區分。
+    fn cpu_chart(&self) -> UiNode {
         UiNode::Sparkline {
-            points,
-            secondary,
+            points: fit_series(&self.cpu_history.to_ordered_vec()).0,
+            secondary: None,
             auto_scale: false,
-            // 面積填色維持強調藍；負載警示只由圓環與進度條變色表達
-            color: SemanticColor::Accent,
+            // 面積填色維持 CPU 基本色；負載警示只由圓環與進度條變色表達
+            color: CPU_COLOR,
         }
     }
 
-    /// 走勢圖標頭：時間範圍與峰值在左，右側圖例以「折線同色圓點 + 次要色文字」標示各折線。
+    /// 走勢圖標頭：左側「CPU · 60 秒」寫明這條線是哪個指標，右側為近 60 秒峰值。
     fn trend_header(&self) -> UiNode {
-        let gpu = self.gpu_series();
-        let (_, _, peak) = fit_series(&self.cpu_history.to_ordered_vec(), gpu.as_deref());
+        let history = self.cpu_history.to_ordered_vec();
         let mut header = vec![
-            UiNode::caption(trend_caption(peak), 11.0, true),
+            UiNode::caption(CPU_TREND_LABEL, 11.0, false),
             UiNode::Spacer,
-            legend_item("CPU", SemanticColor::Accent),
         ];
-        if gpu.is_some() {
-            header.push(legend_item("GPU", SemanticColor::Success));
+        if !history.is_empty() {
+            header.push(UiNode::caption(
+                format!("峰值 {:.0}%", series_peak(&history) * 100.0),
+                11.0,
+                true,
+            ));
         }
         UiNode::HStack {
-            gap: 10.0,
+            gap: 8.0,
             padding: 0.0,
             children: header,
         }
     }
 }
 
-/// 走勢圖縱軸的最小滿刻度（比例）：閒置時的細微波動不會被放大成滿版鋸齒。
-const TREND_MIN_SCALE: f32 = 0.25;
+/// 綜合模式走勢圖的標籤：寫明這條線是 CPU、涵蓋近 60 秒。
+const CPU_TREND_LABEL: &str = "CPU · 60 秒";
 
-/// 將 `0.0..=1.0` 的走勢資料依近期峰值重新縮放，讓折線撐滿走勢圖高度。
+/// 將 `0.0..=1.0` 的使用率比例以固定 0–100% 刻度輸出（搭配 `auto_scale: false`）：
+/// 低使用率就貼近圖底，不放大成佔滿圖高的起伏。
 ///
-/// 回傳 `(主折線, 次折線, 峰值比例)`；滿刻度為峰值的 1.15 倍（下限 [`TREND_MIN_SCALE`]、上限 100%）。
-fn fit_series(primary: &[f32], secondary: Option<&[f32]>) -> (Vec<f32>, Option<Vec<f32>>, f32) {
-    let peak = primary
+/// 回傳 `(折線資料, 近 60 秒峰值比例)`。
+fn fit_series(values: &[f32]) -> (Vec<f32>, f32) {
+    let points = values.iter().map(|v| v.clamp(0.0, 1.0)).collect();
+    (points, series_peak(values))
+}
+
+/// 序列中的最大有限值（比例，限制於 `0.0..=1.0`）。
+fn series_peak(values: &[f32]) -> f32 {
+    values
         .iter()
-        .chain(secondary.unwrap_or_default())
         .copied()
         .filter(|v| v.is_finite())
         .fold(0.0_f32, f32::max)
-        .clamp(0.0, 1.0);
-    let scale = (peak * 1.15).clamp(TREND_MIN_SCALE, 1.0);
-    let fit = |series: &[f32]| -> Vec<f32> {
-        series.iter().map(|v| (v / scale).clamp(0.0, 1.0)).collect()
-    };
-    (fit(primary), secondary.map(fit), peak)
+        .clamp(0.0, 1.0)
 }
 
-/// 走勢圖標籤：時間範圍與縱軸所依據的峰值。
-fn trend_caption(peak: f32) -> String {
-    format!("過去 60 秒 · 峰值 {:.0}%", peak * 100.0)
-}
-
-/// GPU 走勢線的最低繪製門檻（比例）：近 60 秒最大值低於此值即視為閒置。
-const GPU_SERIES_MIN_PEAK: f32 = 0.05;
-
-/// 圖例色點「●」的字級：字符圓點約為字級的 0.42 倍，14 即約 6 DIP 的色點。
-const LEGEND_DOT_SIZE: f32 = 14.0;
-
-/// 走勢圖圖例項目：與折線同色的小圓點（約 6 DIP）+ 次要色文字。
-fn legend_item(label: &str, color: SemanticColor) -> UiNode {
-    UiNode::HStack {
-        gap: 4.0,
-        padding: 0.0,
-        children: vec![
-            UiNode::Text {
-                content: "●".to_string(),
-                size: LEGEND_DOT_SIZE,
-                weight: 600,
-                color,
-                tabular_nums: false,
-                ellipsis: false,
-            },
-            UiNode::caption(label, 11.0, false),
-        ],
-    }
+/// 走勢圖標籤：時間範圍與近 60 秒峰值，並寫明是哪個指標的峰值（如「CPU 峰值 43%」）。
+fn trend_caption(metric: &str, peak: f32) -> String {
+    // 英文縮寫與「峰值」之間留空格；中文名稱（如「記憶體」）直接相連
+    let sep = if metric.is_ascii() { " " } else { "" };
+    format!("過去 60 秒 · {metric}{sep}峰值 {:.0}%", peak * 100.0)
 }
 
 /// 卡片標題（13 / 600 主文字色）。
@@ -519,13 +502,10 @@ impl Widget for SystemUsageWidget {
         let prev_bat = self.battery_pct;
 
         if let Some(ref cpu) = batch.cpu {
-            let raw = cpu.total_utility_pct.clamp(0.0, 100.0);
-            self.cpu_pct = if self.cpu_history.is_empty() {
-                raw
-            } else {
-                // 輕量 2 拍 EMA 平滑（仿 macOS 活動監視器，抑制待機 ±1% 抖動同時維持靈敏反應）
-                self.cpu_pct * 0.45 + raw * 0.55
-            };
+            // 不做平滑：直接顯示宿主回報的最新總量取樣（本小工具沒有逐核心資料權限，一律用總量），
+            // 與「處理器核心」在無逐核心資料時的主數字同一定義；走勢圖與 60 秒峰值也用同一序列，
+            // 峰值不會低於畫面上出現過的數字（同 GPU、記憶體）
+            self.cpu_pct = cpu.total_utility_pct.clamp(0.0, 100.0);
             self.cpu_freq_mhz = cpu.frequency_mhz;
             self.cpu_cores = cpu.logical_cores;
             self.cpu_history.push(self.cpu_pct / 100.0);
@@ -533,12 +513,9 @@ impl Widget for SystemUsageWidget {
 
         if let Some(ref gpu) = batch.gpu {
             self.gpu_available = true;
-            let raw = gpu.utilization_pct.clamp(0.0, 100.0);
-            self.gpu_pct = if self.gpu_history.is_empty() {
-                raw
-            } else {
-                self.gpu_pct * 0.40 + raw * 0.60
-            };
+            // 不做平滑：與「顯示卡監測」的主數字同一定義（最忙碌引擎類型的使用率、同一筆樣本），
+            // 兩個小工具並排時數字與 60 秒峰值完全一致
+            self.gpu_pct = gpu.utilization_pct.clamp(0.0, 100.0);
             #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
             {
                 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -569,12 +546,16 @@ impl Widget for SystemUsageWidget {
         }
 
         let has_scrolling_sparkline = match self.display_mode {
-            SystemDisplayMode::All => {
-                matches!(
-                    self.active_size,
-                    WidgetSize::Large4x4 | WidgetSize::XLarge6x4
-                ) && (batch.cpu.is_some() || batch.gpu.is_some())
-            }
+            SystemDisplayMode::All => match self.active_size {
+                WidgetSize::Large4x4 => batch.cpu.is_some(),
+                WidgetSize::Medium4x2 => {
+                    self.chart_style == ChartStyle::SparklineCombo && batch.cpu.is_some()
+                }
+                WidgetSize::XLarge6x4 => {
+                    batch.cpu.is_some() || batch.gpu.is_some() || batch.memory.is_some()
+                }
+                WidgetSize::Small2x2 => false,
+            },
             SystemDisplayMode::CpuOnly => {
                 !matches!(self.active_size, WidgetSize::Small2x2) && batch.cpu.is_some()
             }
@@ -595,6 +576,33 @@ impl Widget for SystemUsageWidget {
             || self.cpu_history.len() <= 2
     }
 
+    /// 6×4 綜合模式：走勢圖欄的伸展係數設為 [`XLARGE_CHART_GROW`]，圓環欄與名稱明細欄維持 1，
+    /// 多出的寬度主要留給走勢圖（三欄預設等分，走勢圖只剩三分之一寬）。
+    /// 4×4 綜合模式：圓環列的伸展係數設為 [`LARGE_RINGS_GROW`]，走勢圖維持約 44 DIP 的矮圖。
+    fn on_render_flat(&self, ctx: &FrameContext) -> Vec<FlatUiNode> {
+        let mut flat = self.on_render(ctx).to_flat_nodes();
+        if ctx.size == WidgetSize::Large4x4 && self.display_mode == SystemDisplayMode::All {
+            let ring_row = flat.iter().find_map(|n| match n.kind {
+                deskkit_sdk::FlatNodeKind::RingGauge { .. } => n.parent,
+                _ => None,
+            });
+            if let Some(row) = flat.iter_mut().find(|n| Some(n.id) == ring_row) {
+                row.style.flex_grow = LARGE_RINGS_GROW;
+            }
+        }
+        if ctx.size == WidgetSize::XLarge6x4 && self.display_mode == SystemDisplayMode::All {
+            let root = flat.first().map(|n| n.id);
+            if let Some(chart_col) = flat
+                .iter_mut()
+                .filter(|n| root.is_some() && n.parent == root)
+                .nth(2)
+            {
+                chart_col.style.flex_grow = XLARGE_CHART_GROW;
+            }
+        }
+        flat
+    }
+
     #[allow(clippy::too_many_lines)]
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
         match self.display_mode {
@@ -607,6 +615,7 @@ impl Widget for SystemUsageWidget {
                     self.cpu_pct,
                     &self.cpu_history.to_ordered_vec(),
                     None,
+                    CPU_COLOR,
                 );
             }
             SystemDisplayMode::GpuOnly => {
@@ -635,6 +644,7 @@ impl Widget for SystemUsageWidget {
                     self.gpu_pct,
                     &self.gpu_history.to_ordered_vec(),
                     vram_bar,
+                    GPU_COLOR,
                 );
             }
             SystemDisplayMode::RamOnly => {
@@ -658,14 +668,15 @@ impl Widget for SystemUsageWidget {
                     self.ram_pct,
                     &self.ram_history.to_ordered_vec(),
                     ram_bar,
+                    RAM_COLOR,
                 );
             }
             SystemDisplayMode::All => {}
         }
 
-        let cpu_color = self.load_color(self.cpu_pct);
-        let gpu_color = self.load_color(self.gpu_pct);
-        let ram_color = self.load_color(self.ram_pct);
+        let cpu_color = self.metric_color(self.cpu_pct, CPU_COLOR);
+        let gpu_color = self.metric_color(self.gpu_pct, GPU_COLOR);
+        let ram_color = self.metric_color(self.ram_pct, RAM_COLOR);
         let cpu_val = format!("{:.0}%", self.cpu_pct);
         let ram_val = format!("{:.0}%", self.ram_pct);
         let gpu_val = if self.gpu_available {
@@ -694,14 +705,6 @@ impl Widget for SystemUsageWidget {
                 Self::metric_bar("RAM", self.ram_pct, ram_val.clone(), ram_color),
             ],
         };
-        let chart = || UiNode::Sparkline {
-            points: self.cpu_history.to_ordered_vec(),
-            secondary: self.gpu_series(),
-            auto_scale: false,
-            // 面積填色維持強調藍；負載警示只由圓環與進度條變色表達
-            color: SemanticColor::Accent,
-        };
-
         match ctx.size {
             WidgetSize::Small2x2 => bars(),
             WidgetSize::Medium4x2 => match self.chart_style {
@@ -720,6 +723,7 @@ impl Widget for SystemUsageWidget {
                         tabular_nums: true,
                         ellipsis: false,
                     };
+                    // 數值列之下標明走勢圖只畫 CPU，不讓人誤以為是三個指標的合計
                     UiNode::VStack {
                         gap: 6.0,
                         padding: 16.0,
@@ -735,17 +739,24 @@ impl Widget for SystemUsageWidget {
                                     UiNode::Spacer,
                                 ],
                             },
-                            chart(),
+                            self.trend_header(),
+                            self.cpu_chart(),
                         ],
                     }
                 }
             },
             WidgetSize::Large4x4 => {
+                // 說明列緊貼走勢圖上方（同一直欄、4 DIP 列距）；走勢圖固定 0–100% 刻度，
+                // `on_render_flat` 讓圓環列取走大部分剩餘高度，走勢圖只維持約 42 DIP，
+                // 不再在說明列與折線之間留下一大段空帶
                 let mut children = vec![
                     title_text("系統".to_string()),
                     rings(12.0, 0.0),
-                    self.trend_header(),
-                    self.fitted_chart(),
+                    UiNode::VStack {
+                        gap: 4.0,
+                        padding: 0.0,
+                        children: vec![self.trend_header(), self.cpu_chart()],
+                    },
                 ];
                 for (label, value) in [
                     ("處理器", self.cpu_detail()),
@@ -762,60 +773,106 @@ impl Widget for SystemUsageWidget {
                     children,
                 }
             }
-            WidgetSize::XLarge6x4 => {
-                // 圓環同欄等寬（圓心對齊），名稱與明細各自對齊所屬圓環垂直置中；
-                // 卡片標題在圓環欄頂端，名稱明細欄以同高空白標題列對齊
-                let info = |title: &str, detail: String| {
-                    let mut children = vec![UiNode::Spacer, title_text(title.to_string())];
-                    if !detail.is_empty() {
-                        children.push(UiNode::caption(detail, 11.0, true));
-                    }
-                    children.push(UiNode::Spacer);
-                    UiNode::VStack {
-                        gap: 2.0,
-                        padding: 0.0,
-                        children,
-                    }
-                };
-                let rings_col = UiNode::VStack {
-                    gap: 8.0,
-                    padding: 0.0,
-                    children: vec![
-                        title_text("系統".to_string()),
-                        Self::metric_ring("", self.cpu_pct, cpu_val, cpu_color),
-                        Self::metric_ring("", self.gpu_pct, gpu_val, gpu_color),
-                        Self::metric_ring("", self.ram_pct, ram_val, ram_color),
-                    ],
-                };
-                let info_col = UiNode::VStack {
-                    gap: 8.0,
-                    padding: 0.0,
-                    children: vec![
-                        title_text(String::new()),
-                        info("CPU", self.cpu_detail()),
-                        info("GPU", self.gpu_detail()),
-                        info("記憶體", self.ram_detail()),
-                    ],
-                };
-                // 三欄皆為直欄：等高並頂端對齊（圓環欄｜名稱明細欄｜走勢圖欄）
-                UiNode::HStack {
-                    gap: 16.0,
-                    padding: 16.0,
-                    children: vec![
-                        rings_col,
-                        info_col,
-                        // 走勢圖撐滿右欄全高，標籤緊貼圖上緣 8 DIP
-                        UiNode::VStack {
-                            gap: 8.0,
-                            padding: 0.0,
-                            children: vec![self.trend_header(), self.fitted_chart()],
-                        },
-                    ],
-                }
-            }
+            WidgetSize::XLarge6x4 => self.render_all_xlarge([
+                (
+                    "CPU",
+                    self.cpu_detail(),
+                    self.cpu_pct,
+                    cpu_val,
+                    CPU_COLOR,
+                    self.cpu_history.to_ordered_vec(),
+                ),
+                (
+                    "GPU",
+                    self.gpu_detail(),
+                    self.gpu_pct,
+                    gpu_val,
+                    GPU_COLOR,
+                    self.gpu_history.to_ordered_vec(),
+                ),
+                (
+                    "記憶體",
+                    self.ram_detail(),
+                    self.ram_pct,
+                    ram_val,
+                    RAM_COLOR,
+                    self.ram_history.to_ordered_vec(),
+                ),
+            ]),
         }
     }
 }
+
+/// 6×4 綜合模式單一指標列的內容：`(名稱, 明細, 目前百分比, 圓環數值文字, 識別色, 60 秒走勢)`。
+type XlargeRow = (&'static str, String, f32, String, SemanticColor, Vec<f32>);
+
+impl SystemUsageWidget {
+    /// 6×4 綜合模式：CPU／GPU／記憶體各佔一列，每列為「圓環｜名稱、明細與 60 秒峰值｜該指標自己的走勢圖」。
+    ///
+    /// 三欄皆為直欄（等高並頂端對齊），各欄第一格為同高的標題列，其下三格等高，
+    /// 因此每條走勢圖與所屬圓環、名稱同列並垂直置中，不會出現「CPU 折線畫在記憶體列旁」的錯位。
+    /// 各走勢圖縱軸固定 0–100%（見 [`fit_series`]），填色維持基本色。
+    fn render_all_xlarge(&self, rows: [XlargeRow; 3]) -> UiNode {
+        let mut rings_col = vec![title_text("系統".to_string())];
+        let mut info_col = vec![title_text(String::new())];
+        let mut chart_col = vec![title_text(String::new())];
+        for (name, detail, pct, value_text, base, history) in rows {
+            rings_col.push(Self::metric_ring(
+                "",
+                pct,
+                value_text,
+                self.metric_color(pct, base),
+            ));
+            let (points, peak) = fit_series(&history);
+            let mut info = vec![UiNode::Spacer, title_text(name.to_string())];
+            if !detail.is_empty() {
+                info.push(UiNode::caption(detail, 11.0, true));
+            }
+            if !history.is_empty() {
+                info.push(UiNode::caption(
+                    format!("60 秒峰值 {:.0}%", peak * 100.0),
+                    11.0,
+                    true,
+                ));
+            }
+            info.push(UiNode::Spacer);
+            info_col.push(UiNode::VStack {
+                gap: 2.0,
+                padding: 0.0,
+                children: info,
+            });
+            // 走勢圖四周內縮，與上下列的走勢圖分開，不連成一整片
+            chart_col.push(UiNode::VStack {
+                gap: 0.0,
+                padding: XLARGE_CHART_INSET,
+                children: vec![UiNode::Sparkline {
+                    points,
+                    secondary: None,
+                    auto_scale: false,
+                    color: base,
+                }],
+            });
+        }
+        let column = |children: Vec<UiNode>| UiNode::VStack {
+            gap: 8.0,
+            padding: 0.0,
+            children,
+        };
+        UiNode::HStack {
+            gap: 16.0,
+            padding: 16.0,
+            children: vec![column(rings_col), column(info_col), column(chart_col)],
+        }
+    }
+}
+
+/// 6×4 每列走勢圖四周的內縮 (DIP)。
+const XLARGE_CHART_INSET: f32 = 10.0;
+/// 6×4 走勢圖欄的伸展係數（圓環欄與名稱明細欄為 1）。
+const XLARGE_CHART_GROW: f32 = 4.0;
+/// 4×4 圓環列的伸展係數（說明列＋走勢圖直欄為 1）：剩餘高度（約 90 DIP）幾乎都給圓環列，
+/// 走勢圖只比最小高度 36 DIP 多出約 6 DIP（約 42 DIP），刻度固定 0–100% 時不留大段空帶。
+const LARGE_RINGS_GROW: f32 = 14.0;
 
 deskkit_sdk::export_widget!(SystemUsageWidget);
 
@@ -962,7 +1019,7 @@ mod tests {
         let flat = widget.on_render(&large).to_flat_nodes();
         assert!(flat.iter().any(|n| matches!(
             &n.kind,
-            deskkit_sdk::FlatNodeKind::Text { content, .. } if content == "3.0 GHz · 4 核心"
+            deskkit_sdk::FlatNodeKind::Text { content, .. } if content == "3.00 GHz · 4 核心"
         )));
         assert_gpu_legend_follows_series(&mut widget, batch);
 
@@ -980,12 +1037,14 @@ mod tests {
         assert!(!widget.on_action("open_taskmgr"));
     }
 
-    /// 各尺寸左上標題「系統」；4x4 / 6x4 的圖例為「色點 + 次要色文字」，GPU 閒置（< 5%）時不列 GPU。
+    /// 各尺寸左上標題「系統」；綜合模式的走勢圖一律單線（GPU 忙碌時也不畫綠色次折線）、不列圖例色點，
+    /// 4x4 與 4x2 走勢樣式以「CPU · 60 秒」標明這條線是 CPU。
     fn assert_gpu_legend_follows_series(
         widget: &mut SystemUsageWidget,
         idle: MaskedTelemetryBatch,
     ) {
-        let legend_of = |widget: &SystemUsageWidget, size: WidgetSize| -> (bool, Vec<String>) {
+        // `(左上標題正確, 有「CPU · 60 秒」標籤, 有圖例色點, 有雙線走勢圖)`
+        let inspect = |widget: &SystemUsageWidget, size: WidgetSize| -> (bool, bool, bool, bool) {
             let flat = widget
                 .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
                 .to_flat_nodes();
@@ -997,25 +1056,36 @@ mod tests {
                 }),
                 Some(("系統", s, 600, SemanticColor::Primary)) if (s - 13.0).abs() < f32::EPSILON
             );
-            let labels = flat
-                .windows(2)
-                .filter_map(|pair| match (&pair[0].kind, &pair[1].kind) {
-                    (
-                        deskkit_sdk::FlatNodeKind::Text { content: dot, .. },
-                        deskkit_sdk::FlatNodeKind::Text {
-                            content,
-                            color: SemanticColor::Secondary,
-                            ..
-                        },
-                    ) if dot == "●" => Some(content.clone()),
-                    _ => None,
+            let has_text = |needle: &str| {
+                flat.iter().any(|n| {
+                    matches!(&n.kind, deskkit_sdk::FlatNodeKind::Text { content, .. } if content == needle)
                 })
-                .collect();
-            (titled, labels)
+            };
+            let dual = flat.iter().any(|n| {
+                matches!(
+                    &n.kind,
+                    deskkit_sdk::FlatNodeKind::Sparkline {
+                        secondary: Some(_),
+                        ..
+                    }
+                )
+            });
+            (titled, has_text(CPU_TREND_LABEL), has_text("●"), dual)
         };
-        for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
-            assert_eq!(legend_of(widget, size), (true, vec!["CPU".to_string()]));
+        let mut busy = idle;
+        if let Some(gpu) = busy.gpu.as_mut() {
+            gpu.utilization_pct = 40.0;
         }
+        let _ = widget.on_telemetry(&busy);
+        assert_eq!(
+            inspect(widget, WidgetSize::Large4x4),
+            (true, true, false, false)
+        );
+        // 6×4 每列各自一張走勢圖，不需要圖例
+        assert_eq!(
+            inspect(widget, WidgetSize::XLarge6x4),
+            (true, false, false, false)
+        );
         // 2x2 / 4x2 同樣以「系統」為第一個文字節點（左上標題），三種 4x2 樣式皆然
         for style in ["rings", "bars", "sparkline_combo"] {
             assert!(
@@ -1024,19 +1094,11 @@ mod tests {
                     .is_ok()
             );
             for size in [WidgetSize::Small2x2, WidgetSize::Medium4x2] {
-                assert!(legend_of(widget, size).0, "{style} {size:?}");
+                let (titled, labelled, dot, dual) = inspect(widget, size);
+                assert!(titled && !dot && !dual, "{style} {size:?}");
+                let expects_chart = style == "sparkline_combo" && size == WidgetSize::Medium4x2;
+                assert_eq!(labelled, expects_chart, "{style} {size:?}");
             }
-        }
-        let mut busy = idle;
-        if let Some(gpu) = busy.gpu.as_mut() {
-            gpu.utilization_pct = 40.0;
-        }
-        let _ = widget.on_telemetry(&busy);
-        for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
-            assert_eq!(
-                legend_of(widget, size),
-                (true, vec!["CPU".to_string(), "GPU".to_string()])
-            );
         }
     }
 
@@ -1067,7 +1129,7 @@ mod tests {
             );
             let xl = FrameContext::for_size(WidgetSize::XLarge6x4, ThemeMode::Dark, 1.0);
             let flat = widget.on_render(&xl).to_flat_nodes();
-            // 高負載：圓環轉為警示紅，走勢圖的面積填色仍是強調藍
+            // 高負載：圓環轉為警示紅，CPU 走勢圖的面積填色仍是強調藍（不鋪一片警示紅）
             assert!(flat.iter().any(|n| matches!(
                 &n.kind,
                 deskkit_sdk::FlatNodeKind::RingGauge {
@@ -1075,32 +1137,339 @@ mod tests {
                     ..
                 }
             )));
-            assert!(flat.iter().all(|n| !matches!(
-                &n.kind,
-                deskkit_sdk::FlatNodeKind::Sparkline { color, .. }
-                    if *color != SemanticColor::Accent
-            )));
+            let chart_colors: Vec<SemanticColor> = flat
+                .iter()
+                .filter_map(|n| match &n.kind {
+                    deskkit_sdk::FlatNodeKind::Sparkline { color, .. } => Some(*color),
+                    _ => None,
+                })
+                .collect();
+            let expected = if mode == "all" {
+                vec![CPU_COLOR, GPU_COLOR, RAM_COLOR]
+            } else {
+                vec![CPU_COLOR]
+            };
+            assert_eq!(chart_colors, expected, "{mode}");
         }
+        // 三階：80% 以下強調藍、80% 起警告橘、達高負載門檻（預設 90%）警示紅
+        let mut fresh = SystemUsageWidget::default();
+        for (pct, expected) in [
+            (40.0, SemanticColor::Accent),
+            (79.0, SemanticColor::Accent),
+            (80.0, SemanticColor::Warning),
+            (89.0, SemanticColor::Warning),
+            (90.0, SemanticColor::Danger),
+        ] {
+            assert_eq!(fresh.metric_color(pct, CPU_COLOR), expected, "{pct}");
+        }
+        // 門檻設定低於 80% 時以設定為準：達門檻直接轉紅，不經過橘色
+        assert!(fresh.on_config_changed("high_load_threshold = 70").is_ok());
+        for (pct, expected) in [
+            (69.0, SemanticColor::Accent),
+            (70.0, SemanticColor::Danger),
+            (85.0, SemanticColor::Danger),
+        ] {
+            assert_eq!(fresh.metric_color(pct, GPU_COLOR), expected, "{pct}");
+        }
+        // 門檻設在 95% 時，80–94% 為橘色
+        assert!(fresh.on_config_changed("high_load_threshold = 95").is_ok());
+        assert_eq!(fresh.metric_color(92.0, RAM_COLOR), SemanticColor::Warning);
+        assert_eq!(fresh.metric_color(95.0, RAM_COLOR), SemanticColor::Danger);
         assert!((SystemUsageWidget::ring_ratio(0.6) - 0.02).abs() < f32::EPSILON);
         assert!(SystemUsageWidget::ring_ratio(0.0).abs() < f32::EPSILON);
         assert!((SystemUsageWidget::ring_ratio(50.0) - 0.5).abs() < f32::EPSILON);
     }
 
+    /// GPU 取原始值（與顯示卡監測同一定義、不做平滑）；三個圓環同為強調藍（GPU 不用綠色），
+    /// 4x4 走勢圖只畫 CPU 並標明「CPU · 60 秒」與 CPU 的峰值。
     #[test]
-    fn trend_series_fits_peak_with_floor_and_labels_it() {
-        // 峰值 40%：滿刻度為 46%，折線頂點落在圖高約 87% 處
-        let (primary, secondary, peak) = fit_series(&[0.1, 0.4, 0.2], Some(&[0.05, 0.2]));
-        assert!((peak - 0.4).abs() < 1e-6);
-        assert!((primary[1] - 0.4 / 0.46).abs() < 1e-4);
-        assert!((secondary.unwrap()[1] - 0.2 / 0.46).abs() < 1e-4);
-        assert_eq!(trend_caption(peak), "過去 60 秒 · 峰值 40%");
+    fn gpu_matches_monitor_and_rings_follow_legend_colors() {
+        let mut widget = SystemUsageWidget::default();
+        let mut batch = MaskedTelemetryBatch {
+            timestamp_ms: 1000,
+            cpu: Some(CpuSnapshot {
+                total_utility_pct: 16.0,
+                frequency_mhz: 3000,
+                logical_cores: 4,
+            }),
+            gpu: Some(GpuSnapshot {
+                utilization_pct: 45.0,
+                vram_used_bytes: 0,
+                vram_total_bytes: 4 * 1024 * 1024 * 1024,
+                adapter_name: "GPU".to_string(),
+            }),
+            ..MaskedTelemetryBatch::default()
+        };
+        let _ = widget.on_telemetry(&batch);
+        if let Some(gpu) = batch.gpu.as_mut() {
+            gpu.utilization_pct = 31.0;
+        }
+        if let Some(cpu) = batch.cpu.as_mut() {
+            cpu.total_utility_pct = 35.0;
+        }
+        let _ = widget.on_telemetry(&batch);
+        assert!((widget.gpu_pct - 31.0).abs() < f32::EPSILON);
+        // CPU 同樣不平滑：主數字為最新一筆總量取樣
+        assert!((widget.cpu_pct - 35.0).abs() < f32::EPSILON);
+        if let Some(cpu) = batch.cpu.as_mut() {
+            cpu.total_utility_pct = 16.0;
+        }
+        let _ = widget.on_telemetry(&batch);
+        assert!((widget.cpu_pct - 16.0).abs() < f32::EPSILON);
 
-        // 閒置：滿刻度不低於 25%，細微波動不被放大成滿版
-        let (idle, _, _) = fit_series(&[0.01, 0.02], None);
-        assert!((idle[1] - 0.08).abs() < 1e-4);
+        let large = FrameContext::for_size(WidgetSize::Large4x4, ThemeMode::Dark, 1.0);
+        let flat = widget.on_render(&large).to_flat_nodes();
+        let ring_colors: Vec<(String, SemanticColor)> = flat
+            .iter()
+            .filter_map(|n| match &n.kind {
+                deskkit_sdk::FlatNodeKind::RingGauge { label, color, .. } => {
+                    Some((label.clone(), *color))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ring_colors,
+            vec![
+                ("CPU".to_string(), SemanticColor::Accent),
+                ("GPU".to_string(), SemanticColor::Accent),
+                ("RAM".to_string(), SemanticColor::Accent),
+            ]
+        );
+        let texts: Vec<&str> = flat
+            .iter()
+            .filter_map(|n| match &n.kind {
+                deskkit_sdk::FlatNodeKind::Text { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&CPU_TREND_LABEL), "{texts:?}");
+        assert!(texts.contains(&"峰值 35%"), "{texts:?}");
+        assert!(
+            !flat.iter().any(|n| matches!(
+                &n.kind,
+                deskkit_sdk::FlatNodeKind::Text {
+                    color: SemanticColor::Success,
+                    ..
+                } | deskkit_sdk::FlatNodeKind::RingGauge {
+                    color: SemanticColor::Success,
+                    ..
+                } | deskkit_sdk::FlatNodeKind::Sparkline {
+                    secondary: Some(_),
+                    ..
+                }
+            )),
+            "綜合模式不得出現綠色或雙線"
+        );
+    }
+
+    /// 6×4 綜合模式：每個指標一列，走勢圖與自己的圓環同一列（三欄的第 n 格互相對齊），
+    /// 每張走勢圖縱軸固定 0–100%（數值不經放大）。
+    #[test]
+    fn xlarge_charts_sit_in_the_row_of_their_own_metric() {
+        let mut widget = SystemUsageWidget::default();
+        for (cpu, gpu) in [(9.0_f32, 30.0_f32), (14.0, 45.0), (11.0, 31.0)] {
+            let _ = widget.on_telemetry(&MaskedTelemetryBatch {
+                cpu: Some(CpuSnapshot {
+                    total_utility_pct: cpu,
+                    frequency_mhz: 3000,
+                    logical_cores: 4,
+                }),
+                gpu: Some(GpuSnapshot {
+                    utilization_pct: gpu,
+                    vram_used_bytes: 0,
+                    vram_total_bytes: 4 * 1024 * 1024 * 1024,
+                    adapter_name: "GPU".to_string(),
+                }),
+                memory: Some(MemorySnapshot {
+                    used_bytes: 4 * 1024 * 1024 * 1024,
+                    total_bytes: 8 * 1024 * 1024 * 1024,
+                    available_bytes: 4 * 1024 * 1024 * 1024,
+                    used_pct: 50.0,
+                }),
+                ..MaskedTelemetryBatch::default()
+            });
+        }
+        let flat = widget.on_render_flat(&FrameContext::for_size(
+            WidgetSize::XLarge6x4,
+            ThemeMode::Dark,
+            1.0,
+        ));
+        let children_of = |id: u32| -> Vec<&deskkit_sdk::FlatUiNode> {
+            flat.iter().filter(|n| n.parent == Some(id)).collect()
+        };
+        let columns = children_of(0);
+        assert_eq!(columns.len(), 3);
+        // 多出的寬度主要留給走勢圖欄
+        let grows: Vec<f32> = columns.iter().map(|c| c.style.flex_grow).collect();
+        assert_eq!(grows, vec![1.0, 1.0, XLARGE_CHART_GROW]);
+        let rings = children_of(columns[0].id);
+        let charts = children_of(columns[2].id);
+        assert_eq!(rings.len(), 4);
+        assert_eq!(charts.len(), 4);
+        for row in 1..4 {
+            assert!(matches!(
+                rings[row].kind,
+                deskkit_sdk::FlatNodeKind::RingGauge { .. }
+            ));
+            let chart = children_of(charts[row].id);
+            assert!(matches!(
+                chart.as_slice(),
+                [n] if matches!(
+                    &n.kind,
+                    deskkit_sdk::FlatNodeKind::Sparkline { secondary: None, auto_scale: false, .. }
+                )
+            ));
+        }
+        let peaks: Vec<f32> = flat
+            .iter()
+            .filter_map(|n| match &n.kind {
+                deskkit_sdk::FlatNodeKind::Sparkline { primary, .. } => {
+                    Some(primary.iter().copied().fold(0.0_f32, f32::max))
+                }
+                _ => None,
+            })
+            .collect();
+        // 固定 0–100%：CPU 不平滑，峰值 14% 就畫在圖高 14% 處，GPU 45%、記憶體 50%
+        assert_eq!(peaks.len(), 3);
+        for (got, want) in peaks.iter().zip([0.14_f32, 0.45, 0.5]) {
+            assert!((got - want).abs() < 1e-4, "{peaks:?}");
+        }
+        let texts: Vec<&str> = flat
+            .iter()
+            .filter_map(|n| match &n.kind {
+                deskkit_sdk::FlatNodeKind::Text { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"60 秒峰值 45%"), "{texts:?}");
+        assert!(texts.contains(&"60 秒峰值 50%"), "{texts:?}");
+    }
+
+    /// 4×4 綜合模式：說明列與走勢圖同在一個直欄（說明緊貼圖上方），
+    /// 圓環列取走大部分剩餘高度，走勢圖維持矮圖。
+    #[test]
+    fn large_trend_caption_hugs_a_short_chart() {
+        let widget = SystemUsageWidget::default();
+        let flat = widget.on_render_flat(&FrameContext::for_size(
+            WidgetSize::Large4x4,
+            ThemeMode::Dark,
+            1.0,
+        ));
+        let chart_parent = flat.iter().find_map(|n| match n.kind {
+            deskkit_sdk::FlatNodeKind::Sparkline { .. } => n.parent,
+            _ => None,
+        });
+        let group = flat.iter().find(|n| Some(n.id) == chart_parent);
+        assert!(
+            group.is_some_and(|g| matches!(g.kind, deskkit_sdk::FlatNodeKind::VStack)
+                && (g.style.gap - 4.0).abs() < 0.01)
+        );
+        let ring_row = flat.iter().find_map(|n| match n.kind {
+            deskkit_sdk::FlatNodeKind::RingGauge { .. } => n.parent,
+            _ => None,
+        });
+        assert!(
+            flat.iter()
+                .find(|n| Some(n.id) == ring_row)
+                .is_some_and(|r| (r.style.flex_grow - LARGE_RINGS_GROW).abs() < 0.01)
+        );
+    }
+
+    #[test]
+    fn trend_series_uses_fixed_full_scale_and_labels_peak() {
+        // 固定 0–100%：數值原樣輸出，不依峰值放大
+        let (points, peak) = fit_series(&[0.1, 0.4, 0.2]);
+        assert!((peak - 0.4).abs() < 1e-6);
+        for (got, want) in points.iter().zip([0.1_f32, 0.4, 0.2]) {
+            assert!((got - want).abs() < 1e-6, "{points:?}");
+        }
+        assert_eq!(trend_caption("CPU", peak), "過去 60 秒 · CPU 峰值 40%");
+        assert_eq!(trend_caption("記憶體", 0.5), "過去 60 秒 · 記憶體峰值 50%");
+
+        // 閒置：細微波動貼近圖底
+        let (idle, _) = fit_series(&[0.01, 0.02]);
+        assert!((idle[1] - 0.02).abs() < 1e-6);
         // 滿載與異常值：不超出圖高
-        let (full, _, peak) = fit_series(&[1.0, f32::NAN, 2.0], None);
+        let (full, peak) = fit_series(&[1.0, f32::NAN, 2.0, -0.5]);
         assert!((peak - 1.0).abs() < 1e-6);
-        assert!(full.iter().all(|v| v.is_nan() || *v <= 1.0));
+        assert!(full.iter().all(|v| v.is_nan() || (0.0..=1.0).contains(v)));
+
+        // 單一指標模式的走勢圖同樣不放大
+        let mut widget = SystemUsageWidget::default();
+        assert!(widget.on_init("display_mode = cpu").is_ok());
+        let _ = widget.on_telemetry(&MaskedTelemetryBatch {
+            cpu: Some(CpuSnapshot {
+                total_utility_pct: 12.0,
+                frequency_mhz: 3000,
+                logical_cores: 4,
+            }),
+            ..MaskedTelemetryBatch::default()
+        });
+        for size in [
+            WidgetSize::Medium4x2,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ] {
+            let flat = widget
+                .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+                .to_flat_nodes();
+            assert!(flat.iter().any(|n| matches!(
+                &n.kind,
+                deskkit_sdk::FlatNodeKind::Sparkline { primary, auto_scale: false, .. }
+                    if primary.len() == 1 && (primary[0] - 0.12).abs() < 1e-4
+            )));
+        }
+    }
+
+    /// 時脈在所有尺寸都固定兩位小數（2970 MHz 顯示「2.97 GHz」而非四捨五入成「3.0 GHz」），
+    /// 與「處理器核心」小工具同一寫法。
+    #[test]
+    fn cpu_frequency_always_shows_two_decimals() {
+        let mut widget = SystemUsageWidget::default();
+        assert!(widget.on_init("").is_ok());
+        let _ = widget.on_telemetry(&MaskedTelemetryBatch {
+            cpu: Some(CpuSnapshot {
+                total_utility_pct: 20.0,
+                frequency_mhz: 2970,
+                logical_cores: 8,
+            }),
+            ..MaskedTelemetryBatch::default()
+        });
+        assert_eq!(widget.cpu_detail(), "2.97 GHz · 8 核心");
+        let mut shown = 0;
+        for mode in ["all", "cpu"] {
+            assert!(
+                widget
+                    .on_config_changed(&format!("display_mode = {mode}"))
+                    .is_ok()
+            );
+            for size in [
+                WidgetSize::Small2x2,
+                WidgetSize::Medium4x2,
+                WidgetSize::Large4x4,
+                WidgetSize::XLarge6x4,
+            ] {
+                let texts = widget
+                    .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+                    .to_flat_nodes()
+                    .into_iter()
+                    .filter_map(|node| match node.kind {
+                        deskkit_sdk::FlatNodeKind::Text { content, .. }
+                            if content.contains("GHz") =>
+                        {
+                            Some(content)
+                        }
+                        _ => None,
+                    });
+                for content in texts {
+                    assert!(content.contains("2.97 GHz"), "{mode} {size:?}: {content}");
+                    shown += 1;
+                }
+            }
+        }
+        assert!(shown > 0);
+        widget.cpu_freq_mhz = 3_000;
+        assert_eq!(widget.cpu_detail(), "3.00 GHz · 8 核心");
     }
 }

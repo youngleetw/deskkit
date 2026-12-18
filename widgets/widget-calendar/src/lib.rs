@@ -133,21 +133,20 @@ const PANEL_XLARGE: PanelSpec = PanelSpec {
     message_units: 1_350,
     message_lines: 3,
 };
-/// 月曆網格的呈現方式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GridTone {
-    /// 只列當月日期，前後月份的格子留白
-    Plain,
-    /// 以前後月份日期（次要灰）補滿首尾兩週
-    WithAdjacent,
-    /// 降低對比的次月月格：當月日期改用次要色，且不列前後月份日期（否則兩者無從分辨）
-    Dimmed,
-}
-
+/// 卡面最小字級 (DIP)：4x2 小月曆的日期與所有月曆表頭都不小於此值。
+const MIN_TEXT_SIZE: f32 = 11.0;
 /// 6x4 三欄（今日焦點、當月、次月）之間的間距 (DIP)。
 const XLARGE_COLUMN_GAP: f32 = 16.0;
+/// 6x4 雙月曆的日期字級 (DIP)；星期表頭為 [`MIN_TEXT_SIZE`]（600 字重）。
+const XLARGE_DAY_SIZE: f32 = 13.0;
+/// 6x4 雙月曆固定的週列數：不論該月需要 5 或 6 週，兩個月格列高與底緣一致。
+const XLARGE_MONTH_WEEKS: usize = 6;
 /// 4x4 今日焦點、行程列與月曆三段之間的間距 (DIP)。
 const LARGE_SECTION_GAP: f32 = 7.0;
+/// 2x2 行程色條的字級 (DIP)：色條高約為字級 1.25 倍，跨滿標題與時間兩行。
+const SMALL_EVENT_BAR_SIZE: f32 = 26.0;
+/// 2x2 行程標題的寬度預算（百分之一 em）：內容寬 127 DIP 扣色條與間距後，13 DIP 約 9 個全形字。
+const SMALL_TITLE_UNITS: u32 = 880;
 
 /// 渲染當下的本機日期與時間。
 #[derive(Debug, Clone, Copy)]
@@ -326,28 +325,43 @@ impl CalendarWidget {
         (self.leading_blanks(year, month) + days).div_ceil(7)
     }
 
+    /// 月曆第 `column` 欄（0 起算，依每週起始日）是否為週六或週日。
+    const fn is_weekend_column(&self, column: usize) -> bool {
+        if self.start_monday {
+            column >= 5
+        } else {
+            column == 0 || column == 6
+        }
+    }
+
     /// 建構 7 欄月曆網格節點（表頭 7 格 + 日期格，今日以 Apple 紅圓徽章 `[today]` 標記）。
     ///
-    /// - 顯示行程時，當月有行程的日期以 `[dot]` 在數字下方加小圓點；
-    /// - 當月日期一律主前景色（週末不降階），僅「非本月」日期使用次要灰；
-    /// - `tone` 決定是否以前後月份日期補滿首尾兩列，以及整個月格是否降低對比（見 [`GridTone`]）；
-    /// - `fixed_weeks` 可指定最少週數（雙月並排時兩個月共用同一組列高與基線）；
-    ///   超出該月實際所需週數的列整列都是次月日期，一律留白不顯示。
+    /// - 顯示行程時，當月有行程的日期以 `[dot]` 在數字下方加小圓點（小點顏色不隨日期改變）；
+    /// - 平日為主前景色，週六、週日降為次要色（今日的紅色圓底不受影響）；
+    /// - 所有尺寸都只列當月日期：首尾兩週屬於前後月份的格子保留為空白格（格線不變）；
+    /// - `fixed_weeks` 可指定最少週數（雙月並排時兩個月共用同一組列高與基線），
+    ///   超出該月實際所需週數的列同樣整列留白。
     fn build_month_grid(
         &self,
         year: i64,
         month: u32,
         today: u32,
         font_size: f32,
-        tone: GridTone,
         fixed_weeks: Option<usize>,
     ) -> UiNode {
-        let show_adjacent = tone == GridTone::WithAdjacent;
-        let (day_color, day_weight) = if tone == GridTone::Dimmed {
-            (SemanticColor::Secondary, 400)
-        } else {
-            (SemanticColor::Primary, 500)
-        };
+        let header_size = (font_size - 1.0).max(MIN_TEXT_SIZE);
+        self.build_month_grid_sized(year, month, today, (font_size, header_size), fixed_weeks)
+    }
+
+    /// 同 [`Self::build_month_grid`]，但另外指定星期表頭字級：`sizes` 為 `(日期字級, 表頭字級)`。
+    fn build_month_grid_sized(
+        &self,
+        year: i64,
+        month: u32,
+        today: u32,
+        (font_size, header_size): (f32, f32),
+        fixed_weeks: Option<usize>,
+    ) -> UiNode {
         let headers: [&str; 7] = if self.start_monday {
             ["一", "二", "三", "四", "五", "六", "日"]
         } else {
@@ -360,12 +374,6 @@ impl CalendarWidget {
         let total_days_usize = usize::try_from(total_days).unwrap_or(31);
         let own_weeks = self.weeks_needed(year, month);
         let weeks = fixed_weeks.unwrap_or(0).max(own_weeks);
-        let (prev_year, prev_month) = if month == 1 {
-            (year - 1, 12)
-        } else {
-            (year, month - 1)
-        };
-        let prev_total = days_in_month(prev_year, prev_month);
 
         let day_cell = |content: String, color: SemanticColor, weight: u16| UiNode::Text {
             content,
@@ -380,7 +388,7 @@ impl CalendarWidget {
         for h in headers {
             cells.push(UiNode::Text {
                 content: format!("[center] {h}"),
-                size: (font_size - 1.0).max(9.0),
+                size: header_size,
                 weight: 600,
                 color: SemanticColor::Secondary,
                 tabular_nums: false,
@@ -388,14 +396,10 @@ impl CalendarWidget {
             });
         }
 
-        for slot in 0..leading_blanks {
-            let content = if show_adjacent {
-                let offset = u32::try_from(leading_blanks - slot - 1).unwrap_or(0);
-                format!("[center] {}", prev_total.saturating_sub(offset))
-            } else {
-                "[center] ".to_string()
-            };
-            cells.push(day_cell(content, SemanticColor::Secondary, 400));
+        // 前後月份的格子一律留白（保留格位，週列與欄位不變）
+        let blank_cell = || day_cell("[center] ".to_string(), SemanticColor::Secondary, 400);
+        for _ in 0..leading_blanks {
+            cells.push(blank_cell());
         }
 
         for day in 1..=total_days {
@@ -409,25 +413,28 @@ impl CalendarWidget {
                 let marked =
                     self.show_events && self.events.has_mark(first_epoch_day + i64::from(day) - 1);
                 let tag = if marked { "[dot]" } else { "[center]" };
-                cells.push(day_cell(format!("{tag} {day}"), day_color, day_weight));
+                let column = (leading_blanks + usize::try_from(day).unwrap_or(1) - 1) % 7;
+                cells.push(day_cell(
+                    format!("{tag} {day}"),
+                    if self.is_weekend_column(column) {
+                        SemanticColor::Secondary
+                    } else {
+                        SemanticColor::Primary
+                    },
+                    500,
+                ));
             }
         }
 
         let trailing = (weeks * 7).saturating_sub(leading_blanks + total_days_usize);
-        // 只補滿該月最後一週；之後整列都是次月日期的列留白
-        let own_trailing = (own_weeks * 7).saturating_sub(leading_blanks + total_days_usize);
-        for next_day in 1..=trailing {
-            let content = if show_adjacent && next_day <= own_trailing {
-                format!("[center] {next_day}")
-            } else {
-                "[center] ".to_string()
-            };
-            cells.push(day_cell(content, SemanticColor::Secondary, 400));
+        for _ in 0..trailing {
+            cells.push(blank_cell());
         }
 
         UiNode::Grid {
             columns: 7,
-            gap: if font_size >= 11.0 { 3.0 } else { 1.0 },
+            // 4x2 的 11 DIP 小月曆最多六週：列距收到 0（字型本身的行高已留有行距）才放得進卡高
+            gap: if font_size > MIN_TEXT_SIZE { 3.0 } else { 0.0 },
             padding: 0.0,
             children: cells,
         }
@@ -610,7 +617,7 @@ fn format_lunar_short_from_epoch(epoch_day: i64) -> String {
 fn event_row_two_line(row: &EventRow, today: i64, spec: PanelSpec) -> UiNode {
     let mut detail = row.time_label(today);
     if !row.location.is_empty() {
-        detail.push_str("  ·  ");
+        detail.push_str(" · ");
         detail.push_str(&row.location);
     }
     UiNode::HStack {
@@ -698,17 +705,17 @@ impl CalendarWidget {
         if lunar.is_empty() {
             month_name(today.month).to_string()
         } else {
-            format!("{}  ·  {lunar}", month_name(today.month))
+            format!("{} · {lunar}", month_name(today.month))
         }
     }
 
-    /// 6x4 左欄貼底的一行：年月（＋農曆），例如 `2026 年 12 月  ·  冬月初二`。
+    /// 6x4 左欄貼底的一行：年月（＋農曆），例如 `2026 年 12 月 · 冬月初二`。
     fn year_month_line(&self, today: &Today) -> String {
         let lunar = self.lunar_text(today);
         if lunar.is_empty() {
             format!("{} 年 {} 月", today.year, today.month)
         } else {
-            format!("{} 年 {} 月  ·  {lunar}", today.year, today.month)
+            format!("{} 年 {} 月 · {lunar}", today.year, today.month)
         }
     }
 
@@ -723,23 +730,69 @@ impl CalendarWidget {
     }
 
     fn render_small(&self, today: &Today) -> UiNode {
+        // 大日期與底部月份之間：有下一筆行程時放兩行（色條 + 標題 / 時間），否則留白。
+        // 行程緊接在大日期之下（大字行框底部本身留有約 15 DIP 的視覺空隙），
+        // 大日期改用與 4x2 相同的 40 DIP，讓行程與底部月份之間也留出相近的空隙
+        let next = self.small_next_event(today);
+        let mut children = vec![
+            Self::weekday_node(Self::weekday_text(today)),
+            Self::day_node(today.day, if next.is_some() { 40.0 } else { 44.0 }),
+        ];
+        children.extend(next);
+        children.push(UiNode::Spacer);
+        children.push(UiNode::caption(self.footnote(today), 11.0, false));
         UiNode::VStack {
             gap: 0.0,
             padding: 16.0,
-            children: vec![
-                Self::weekday_node(Self::weekday_text(today)),
-                Self::day_node(today.day, 44.0),
-                UiNode::Spacer,
-                UiNode::caption(self.footnote(today), 11.0, false),
-            ],
+            children,
         }
+    }
+
+    /// 2x2 的下一筆行程：3 DIP 來源色條 + 標題（13 / 600，過長省略）與開始時間（12 DIP 次要色）。
+    ///
+    /// 不顯示行程、有狀態訊息或沒有尚未結束的行程時回傳 `None`（卡面維持日期與月份）。
+    fn small_next_event(&self, today: &Today) -> Option<UiNode> {
+        if !self.show_events || self.account.fresh_message(today.unix_secs).is_some() {
+            return None;
+        }
+        let rows = self.events.upcoming(today.epoch_day, today.minute);
+        let row = rows.first()?;
+        Some(UiNode::HStack {
+            gap: 7.0,
+            padding: 0.0,
+            children: vec![
+                event_bar(row, SMALL_EVENT_BAR_SIZE),
+                UiNode::VStack {
+                    gap: 0.0,
+                    padding: 0.0,
+                    children: vec![
+                        UiNode::Text {
+                            content: fit(&row.title, SMALL_TITLE_UNITS),
+                            size: 13.0,
+                            weight: 600,
+                            color: SemanticColor::Primary,
+                            tabular_nums: false,
+                            ellipsis: true,
+                        },
+                        UiNode::Text {
+                            content: row.start_label(today.epoch_day),
+                            size: 12.0,
+                            weight: 500,
+                            color: SemanticColor::Secondary,
+                            tabular_nums: true,
+                            ellipsis: true,
+                        },
+                    ],
+                },
+            ],
+        })
     }
 
     fn render_medium_month_grid(&self, today: &Today) -> UiNode {
         let lunar = self.lunar_text(today);
         let weekday = Self::weekday_text(today);
         UiNode::VStack {
-            gap: 4.0,
+            gap: 2.0,
             padding: 16.0,
             children: vec![
                 UiNode::HStack {
@@ -752,21 +805,14 @@ impl CalendarWidget {
                             if lunar.is_empty() {
                                 weekday.to_string()
                             } else {
-                                format!("{weekday}  ·  {lunar}")
+                                format!("{weekday} · {lunar}")
                             },
                             11.0,
                             false,
                         ),
                     ],
                 },
-                self.build_month_grid(
-                    today.year,
-                    today.month,
-                    today.day,
-                    10.0,
-                    GridTone::Plain,
-                    None,
-                ),
+                self.build_month_grid(today.year, today.month, today.day, MIN_TEXT_SIZE, None),
             ],
         }
     }
@@ -834,8 +880,7 @@ impl CalendarWidget {
                     today.year,
                     today.month,
                     today.day,
-                    10.0,
-                    GridTone::Plain,
+                    MIN_TEXT_SIZE,
                     None,
                 )],
             }
@@ -896,14 +941,7 @@ impl CalendarWidget {
                 }],
             });
         }
-        children.push(self.build_month_grid(
-            today.year,
-            today.month,
-            today.day,
-            13.0,
-            GridTone::WithAdjacent,
-            None,
-        ));
+        children.push(self.build_month_grid(today.year, today.month, today.day, 13.0, None));
         UiNode::VStack {
             gap: LARGE_SECTION_GAP,
             padding: 16.0,
@@ -917,13 +955,11 @@ impl CalendarWidget {
         } else {
             (today.year, today.month + 1)
         };
-        // 三欄：今日焦點（＋接下來的行程）+ 當月 + 次月（整體降低對比）。
-        // 兩個月格共用較大的列數以對齊上緣與每一列的基線；各自判斷實際所需週數，
-        // 整列都是次月日期的多餘列留白不顯示
-        let weeks = Some(
-            self.weeks_needed(today.year, today.month)
-                .max(self.weeks_needed(next_year, next_month)),
-        );
+        // 三欄：今日焦點（＋接下來的行程）+ 當月 + 次月（只有月份標題降為次要色）。
+        // 兩個月格固定排 6 週（不隨月份是 5 週或 6 週改變列高），上緣、每一列的基線與底緣都對齊；
+        // 兩個月格都只列該月日期（前後月份的格子一律留白），同一天不會在兩個月格各出現一次
+        let weeks = Some(XLARGE_MONTH_WEEKS);
+        let sizes = (XLARGE_DAY_SIZE, MIN_TEXT_SIZE);
         let month_column = |title: UiNode, grid: UiNode| UiNode::VStack {
             gap: 6.0,
             padding: 0.0,
@@ -963,18 +999,12 @@ impl CalendarWidget {
                 },
                 month_column(
                     Self::month_title(month_name(today.month), false),
-                    self.build_month_grid(
-                        today.year,
-                        today.month,
-                        today.day,
-                        12.0,
-                        GridTone::WithAdjacent,
-                        weeks,
-                    ),
+                    self.build_month_grid_sized(today.year, today.month, today.day, sizes, weeks),
                 ),
+                // 次月只有月份標題降為次要色；日期維持主色，也不列上個月的日期
                 month_column(
                     Self::month_title(month_name(next_month), true),
-                    self.build_month_grid(next_year, next_month, 0, 12.0, GridTone::Dimmed, weeks),
+                    self.build_month_grid_sized(next_year, next_month, 0, sizes, weeks),
                 ),
             ],
         }
@@ -1102,11 +1132,16 @@ mod tests {
                 if content == "[today] 9" && *color == SemanticColor::Danger
         )));
 
-        // 當月週末不降階為次要灰；4x2 不顯示非本月日期
+        // 週末（12/12 週六）為次要色、平日（12/10 週四）為主色；4x2 不顯示非本月日期
         assert!(flat.iter().any(|n| matches!(
             &n.kind,
             FlatNodeKind::Text { content, color, .. }
-                if content == "[center] 12" && *color == SemanticColor::Primary
+                if content == "[center] 12" && *color == SemanticColor::Secondary
+        )));
+        assert!(flat.iter().any(|n| matches!(
+            &n.kind,
+            FlatNodeKind::Text { content, color, .. }
+                if content == "[center] 10" && *color == SemanticColor::Primary
         )));
         // 今日焦點：紅色星期小字 + 大日期
         assert!(flat.iter().any(|n| matches!(
@@ -1127,11 +1162,8 @@ mod tests {
         for gid in grid_ids {
             assert_eq!(xl_flat.iter().filter(|n| n.parent == Some(gid)).count(), 49);
         }
-        assert!(xl_flat.iter().any(|n| matches!(
-            &n.kind,
-            FlatNodeKind::Text { content, color, .. }
-                if content == "[center] 30" && *color == SemanticColor::Secondary
-        )));
+        // 所有尺寸的月格都不列前後月份的日期（不再出現次要灰的 11/29、11/30），只留空白格
+        assert_no_adjacent_month_days(&cal);
         assert_xlarge_month_grids_trim_and_dim(&xl_flat);
         assert!(
             !xl_flat
@@ -1139,7 +1171,8 @@ mod tests {
                 .any(|n| matches!(&n.kind, FlatNodeKind::ProgressBar { .. }))
         );
 
-        // 2026 年 9、10 月都只需要 5 週：不再多出整列都是次月日期的第六列
+        // 2026 年 9、10 月都只需要 5 週：6x4 仍固定排 6 週（第六列整列留白、不列次月日期），
+        // 版面不隨月份跳動，兩個月格列高與底緣一致
         // 2026-09-15 09:00 UTC+8
         let september = (days_from_civil(2026, 9, 15) * 86_400 + 3_600) * 1_000;
         let mut xl_sep = xl;
@@ -1154,7 +1187,7 @@ mod tests {
         for gid in sep_grids {
             assert_eq!(
                 sep_flat.iter().filter(|n| n.parent == Some(gid)).count(),
-                42
+                7 * (1 + XLARGE_MONTH_WEEKS)
             );
         }
         assert_eq!(cal.weeks_needed(2026, 9), 5);
@@ -1167,8 +1200,74 @@ mod tests {
         assert_eq!(days_from_civil(2026, 12, 9), 20_796);
     }
 
-    /// 6x4（2026 年 12 月 + 2027 年 1 月）：12 月只需 5 週，第六列（整列都是 1 月日期）留白；
-    /// 次月月格整體降低對比（月份標題與日期皆為次要色），且不列前後月份日期。
+    /// 每種尺寸與風格的月格都只列當月日期：前後月份的格子保留為空白格（2026 年 12 月 1 日為週二，
+    /// 4x4 第一週的前兩格留白、不再以次要灰顯示 11/29、11/30；最後一週 1/1、1/2 也留白），格數不變。
+    fn assert_no_adjacent_month_days(cal: &CalendarWidget) {
+        for style in ["apple_split", "month_grid", "lunar_focus"] {
+            let mut styled = CalendarWidget::default();
+            assert!(
+                styled
+                    .on_init(&format!("start_monday = false\ndisplay_style = {style}"))
+                    .is_ok()
+            );
+            assert!(styled.on_wakeup(cal.last_timestamp_ms));
+            for size in [
+                WidgetSize::Small2x2,
+                WidgetSize::Medium4x2,
+                WidgetSize::Large4x4,
+                WidgetSize::XLarge6x4,
+            ] {
+                let flat = styled
+                    .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+                    .to_flat_nodes();
+                // 每個月格的日期依序為 1..=月底，不夾雜前後月份的日期
+                for grid in flat
+                    .iter()
+                    .filter(|n| matches!(n.kind, FlatNodeKind::Grid { columns: 7 }))
+                {
+                    let days: Vec<u32> = flat
+                        .iter()
+                        .filter(|n| n.parent == Some(grid.id))
+                        .filter_map(|n| match &n.kind {
+                            FlatNodeKind::Text { content, .. } => content
+                                .split_once(' ')
+                                .and_then(|(_, d)| d.trim().parse::<u32>().ok()),
+                            _ => None,
+                        })
+                        .collect();
+                    let expected: Vec<u32> = (1..=31).collect();
+                    assert_eq!(days, expected, "{style} {size:?}");
+                }
+            }
+        }
+        let large = cal
+            .on_render(&FrameContext::for_size(
+                WidgetSize::Large4x4,
+                ThemeMode::Dark,
+                1.0,
+            ))
+            .to_flat_nodes();
+        let grid = large
+            .iter()
+            .find(|n| matches!(n.kind, FlatNodeKind::Grid { columns: 7 }))
+            .map(|n| n.id);
+        let cells: Vec<&str> = large
+            .iter()
+            .filter(|n| grid.is_some() && n.parent == grid)
+            .filter_map(|n| match &n.kind {
+                FlatNodeKind::Text { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        // 表頭 7 格 + 五週 35 格：12 月第一週前兩格、最後一週後兩格皆為空白格
+        assert_eq!(cells.len(), 7 + 35);
+        assert!(cells[7..9].iter().all(|c| c.trim() == "[center]"));
+        assert_eq!(cells[9], "[center] 1");
+        assert!(cells[7 + 33..].iter().all(|c| c.trim() == "[center]"));
+    }
+
+    /// 6x4（2026 年 12 月 + 2027 年 1 月）：12 月第一週的 11 月格子、最後一週跨入 1 月的格子與第六列皆留白
+    /// （每個月格只列該月日期）；次月月格只有月份標題為次要色，日期維持主色，且不列 12 月日期。
     fn assert_xlarge_month_grids_trim_and_dim(xl_flat: &[deskkit_sdk::FlatUiNode]) {
         let grid_ids: Vec<u32> = xl_flat
             .iter()
@@ -1186,26 +1285,63 @@ mod tests {
                 .collect()
         };
         let current = cells(grid_ids[0]);
-        // 12 月最後一週補到 1/2，其後的第六列七格全部留白
-        assert_eq!(current[7 + 33], ("[center] 1", SemanticColor::Secondary));
-        assert_eq!(current[7 + 34], ("[center] 2", SemanticColor::Secondary));
+        // 12 月 1 日為週二：前兩格（11/29、11/30）留白
         assert!(
-            current[7 + 35..]
+            current[7..9]
+                .iter()
+                .all(|(text, _)| text.trim() == "[center]")
+        );
+        assert_eq!(current[9], ("[center] 1", SemanticColor::Primary));
+        // 12 月 31 日之後（原本補 1/1、1/2 的兩格）與第六列七格全部留白
+        assert_eq!(current[7 + 32], ("[center] 31", SemanticColor::Primary));
+        assert!(
+            current[7 + 33..]
                 .iter()
                 .all(|(text, _)| text.trim() == "[center]")
         );
         let next = cells(grid_ids[1]);
-        // 1 月 1 日為週五：前五格留白（不列 12 月日期），當月日期皆為次要色
+        // 兩個月格固定 6 週：表頭 + 6 列，12 月以空白列補齊，底部與列高一致
+        assert_eq!((current.len(), next.len()), (7 * 7, 7 * 7));
+        // 日期 13 DIP、星期表頭 11 DIP 600 字重
+        for (text, size, weight) in xl_flat.iter().filter_map(|n| match &n.kind {
+            FlatNodeKind::Text {
+                content,
+                size,
+                weight,
+                ..
+            } if grid_ids.contains(&n.parent.unwrap_or(u32::MAX)) => {
+                Some((content.as_str(), *size, *weight))
+            }
+            _ => None,
+        }) {
+            let header = ["日", "一", "二", "三", "四", "五", "六"]
+                .contains(&text.trim_start_matches("[center] "));
+            if header {
+                assert!((size - 11.0).abs() < 0.01 && weight == 600, "{text}");
+            } else {
+                assert!((size - 13.0).abs() < 0.01, "{text}");
+            }
+        }
+        // 1 月 1 日為週五：前五格留白（不列 12 月日期），當月日期皆為主色
         assert!(
             next[7..12]
                 .iter()
                 .all(|(text, _)| text.trim() == "[center]")
         );
-        assert_eq!(next[12], ("[center] 1", SemanticColor::Secondary));
-        assert!(
-            next.iter()
-                .all(|(_, color)| *color == SemanticColor::Secondary)
-        );
+        assert_eq!(next[12], ("[center] 1", SemanticColor::Primary));
+        // 次月日期與當月相同：平日主色、週末（週日起始的第 0 與第 6 欄）次要色
+        for (idx, (text, color)) in next.iter().enumerate().skip(7) {
+            if text.trim() == "[center]" {
+                continue;
+            }
+            let weekend = matches!((idx - 7) % 7, 0 | 6);
+            let expected = if weekend {
+                SemanticColor::Secondary
+            } else {
+                SemanticColor::Primary
+            };
+            assert_eq!(*color, expected, "{text}");
+        }
         for (title, color) in [
             ("十二月", SemanticColor::Primary),
             ("一月", SemanticColor::Secondary),
@@ -1216,6 +1352,88 @@ mod tests {
                     if content == title && (*size - 13.0).abs() < 0.01 && *c == color
             )));
         }
+    }
+
+    /// 週六、週日的日期為次要色（週一起始時為最後兩欄）；今日紅圓與行程小點不受影響。
+    #[test]
+    fn weekend_days_use_secondary_color() {
+        // 2026-12-12（週六）09:00 UTC+8：今日落在週末，仍為紅色圓底
+        let ts =
+            u64::try_from((days_from_civil(2026, 12, 12) * 86_400 + 3_600) * 1_000).unwrap_or(0);
+        for (config, columns) in [
+            ("start_monday = false", [0_usize, 6]),
+            ("start_monday = true", [5, 6]),
+        ] {
+            let mut cal = CalendarWidget::default();
+            assert!(cal.on_init(config).is_ok());
+            assert!(cal.on_wakeup(ts));
+            for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+                let flat = cal
+                    .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+                    .to_flat_nodes();
+                let grid = flat
+                    .iter()
+                    .find(|n| matches!(n.kind, FlatNodeKind::Grid { columns: 7 }))
+                    .map(|n| n.id);
+                let cells: Vec<(&str, SemanticColor)> = flat
+                    .iter()
+                    .filter(|n| grid.is_some() && n.parent == grid)
+                    .filter_map(|n| match &n.kind {
+                        FlatNodeKind::Text { content, color, .. } => {
+                            Some((content.as_str(), *color))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for (idx, (text, color)) in cells.iter().enumerate().skip(7) {
+                    if text.trim() == "[center]" {
+                        continue;
+                    }
+                    let expected = if text.starts_with("[today]") {
+                        SemanticColor::Danger
+                    } else if columns.contains(&((idx - 7) % 7)) {
+                        SemanticColor::Secondary
+                    } else {
+                        SemanticColor::Primary
+                    };
+                    assert_eq!(*color, expected, "{config} {size:?} {text}");
+                }
+                assert!(cells.contains(&("[today] 12", SemanticColor::Danger)));
+            }
+        }
+    }
+
+    /// 2x2：大日期與月份之間放下一筆行程兩行（色條 + 13 DIP 標題 / 12 DIP 次要色開始時間）。
+    fn assert_small_shows_next_event(cal: &CalendarWidget) {
+        let small = cal
+            .on_render(&FrameContext::for_size(
+                WidgetSize::Small2x2,
+                ThemeMode::Dark,
+                1.0,
+            ))
+            .to_flat_nodes();
+        let texts: Vec<(&str, f32, SemanticColor)> = small
+            .iter()
+            .filter_map(|n| match &n.kind {
+                FlatNodeKind::Text {
+                    content,
+                    size,
+                    color,
+                    ..
+                } => Some((content.as_str(), *size, *color)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 6, "{texts:?}");
+        assert_eq!(
+            texts[2],
+            ("[bar]", SMALL_EVENT_BAR_SIZE, SemanticColor::Accent)
+        );
+        assert_eq!(texts[3], ("設計評審", 13.0, SemanticColor::Primary));
+        assert_eq!(texts[4], ("14:00", 12.0, SemanticColor::Secondary));
+        assert_eq!(texts[5].2, SemanticColor::Secondary);
+        // 只放一筆
+        assert!(!texts.iter().any(|(t, _, _)| *t == "繳信用卡費"));
     }
 
     /// 2026-12-09 09:00（UTC+8）
@@ -1257,7 +1475,7 @@ ev=20261210|A||i|繳信用卡費|;ev=20261210|1000|1030|m|牙醫回診|;ev=20261
         let medium = texts(&cal, WidgetSize::Medium4x2);
         // 右欄改為行程清單：彩色直條 + 標題 + 時間／地點；月曆格不再出現
         assert!(has(&medium, "設計評審"));
-        assert!(has(&medium, "14:00–15:30  ·  3F 會議室"));
+        assert!(has(&medium, "14:00–15:30 · 3F 會議室"));
         assert!(has(&medium, "明天"));
         assert!(has(&medium, "明天 10:00–10:30"));
         assert!(!has(&medium, "冬至"));
@@ -1345,7 +1563,7 @@ ev=20261210|A||i|繳信用卡費|;ev=20261210|1000|1030|m|牙醫回診|;ev=20261
         }
         assert!(has(&xl, "12/22 週二"));
         // 左欄底部的年、月與農曆併成一行（不再是貼底的兩行）
-        assert!(has(&xl, "2026 年 12 月  ·  冬月初一"));
+        assert!(has(&xl, "2026 年 12 月 · 冬月初一"));
         assert!(!has(&xl, "2026 年"));
         // 四筆行程與上方日期、下方日期列之間各有一個等量的彈性間隔
         let ctx = FrameContext::for_size(WidgetSize::XLarge6x4, ThemeMode::Dark, 1.0);
@@ -1366,8 +1584,7 @@ ev=20261210|A||i|繳信用卡費|;ev=20261210|1000|1030|m|牙醫回診|;ev=20261
         assert_eq!(columns.len(), 3);
         assert!(columns[0].abs() < f32::EPSILON);
         assert!(columns[1] > 0.5 && columns[2] > 0.5);
-        // 2x2 不顯示行程
-        assert!(!has(&texts(&cal, WidgetSize::Small2x2), "設計評審"));
+        assert_small_shows_next_event(&cal);
     }
 
     #[test]

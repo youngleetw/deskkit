@@ -1,18 +1,37 @@
 //! 官方內建小工具：單一設備單格電量卡片（Apple Watch / macOS 2×2 單環聚焦設計）。
 //!
-//! 專注於呈現單一無線週邊（滑鼠、鍵盤、耳機、遊戲手把）或本機筆電電量：卡片左上固定為「裝置圖示 + 名稱」，
-//! 支援依關鍵字鎖定、槽位選擇或自動追蹤最低電量裝置。
+//! 專注於呈現單一無線週邊（滑鼠、鍵盤、耳機、遊戲手把）或本機筆電電量：卡片左上固定為裝置名稱（純文字標題），
+//! 支援依關鍵字鎖定、槽位選擇或自動追蹤最低電量裝置；找不到任何可追蹤裝置時顯示文字空狀態。
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
 use deskkit_sdk::{
     FrameContext, MaskedTelemetryBatch, SemanticColor, UiNode, Widget, WidgetSize,
-    WirelessDeviceBattery, WirelessDeviceKind,
+    WirelessDeviceBattery,
 };
+
+/// 找不到任何可追蹤裝置時的卡片標題。
+const EMPTY_TITLE: &str = "裝置電量";
+
+/// 空狀態的次要色電池圖示（32 DIP 淡色圓角底，置中於「未偵測到電池」上方）。
+const EMPTY_ICON: &str = "icon:battery:secondary@32";
+
+/// 空狀態電池圖示底板的圓角 (DIP)。
+const EMPTY_ICON_RADIUS: f32 = 8.0;
+
+/// 沒有可顯示裝置的原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EmptyReason {
+    /// 沒有指定裝置（自動追蹤）且本機沒有電池、也沒有任何無線裝置
+    NotChosen,
+    /// 已指定裝置（關鍵字或槽位）但找不到；內容為卡面上的裝置稱呼
+    NotFound(String),
+    /// 指定追蹤本機電池，但這台電腦沒有內建電池
+    NoHostBattery,
+}
 
 #[derive(Debug, Clone)]
 struct SelectedDevice {
-    icon: &'static str,
     name: String,
     percent: u8,
     charging: bool,
@@ -71,18 +90,9 @@ impl DeviceBatteryWidget {
         }
     }
 
-    const fn kind_icon(kind: WirelessDeviceKind) -> &'static str {
-        match kind {
-            WirelessDeviceKind::Mouse => "mouse",
-            WirelessDeviceKind::Keyboard => "keyboard",
-            WirelessDeviceKind::Headset => "headset",
-            WirelessDeviceKind::Gamepad => "gamepad",
-            WirelessDeviceKind::Other => "battery",
-        }
-    }
-
     fn resolve_target(&self) -> Option<SelectedDevice> {
-        // 1. 若使用者設定關鍵字鎖定，優先精準匹配該無線裝置
+        // 1. 若使用者設定關鍵字，優先顯示符合的無線裝置（設定說明：「優先顯示那部裝置；
+        //    留空時依上方的選擇」）；找不到時依目標模式挑選，全部落空才顯示「找不到」空狀態
         let kw = self.device_keyword.trim().to_ascii_lowercase();
         if !kw.is_empty() {
             if let Some(dev) = self
@@ -90,24 +100,13 @@ impl DeviceBatteryWidget {
                 .iter()
                 .find(|d| d.name.to_ascii_lowercase().contains(&kw))
             {
-                return Some(SelectedDevice {
-                    icon: Self::kind_icon(dev.kind),
-                    name: dev.name.clone(),
-                    percent: dev.percent,
-                    charging: dev.charging,
-                    protocol: dev.protocol.clone(),
-                });
+                return Some(Self::from_wireless(dev));
             }
         }
 
         // 2. 依目標模式挑選單一設備
         match self.target_mode.as_str() {
             "host" => self.host_percent.map(|pct| SelectedDevice {
-                icon: if self.host_ac_powered {
-                    "bolt"
-                } else {
-                    "laptop"
-                },
                 name: "PC".to_string(),
                 percent: pct,
                 charging: self.host_ac_powered,
@@ -128,11 +127,6 @@ impl DeviceBatteryWidget {
                     .map(Self::from_wireless)
                     .or_else(|| {
                         self.host_percent.map(|pct| SelectedDevice {
-                            icon: if self.host_ac_powered {
-                                "bolt"
-                            } else {
-                                "laptop"
-                            },
                             name: "PC".to_string(),
                             percent: pct,
                             charging: self.host_ac_powered,
@@ -149,11 +143,106 @@ impl DeviceBatteryWidget {
 
     fn from_wireless(dev: &WirelessDeviceBattery) -> SelectedDevice {
         SelectedDevice {
-            icon: Self::kind_icon(dev.kind),
             name: dev.name.clone(),
             percent: dev.percent,
             charging: dev.charging,
             protocol: dev.protocol.clone(),
+        }
+    }
+
+    /// 水平置中的單行文字（左右彈性間隔夾住文字）。
+    fn centered(text: UiNode) -> UiNode {
+        UiNode::HStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: vec![UiNode::Spacer, text, UiNode::Spacer],
+        }
+    }
+
+    /// 沒有可顯示裝置的原因（決定空狀態的文案）。
+    fn empty_reason(&self) -> EmptyReason {
+        let keyword = self.device_keyword.trim();
+        if !keyword.is_empty() {
+            return EmptyReason::NotFound(keyword.to_string());
+        }
+        match self.target_mode.as_str() {
+            "host" => EmptyReason::NoHostBattery,
+            "slot_1" => EmptyReason::NotFound("第 1 台裝置".to_string()),
+            "slot_2" => EmptyReason::NotFound("第 2 台裝置".to_string()),
+            "slot_3" => EmptyReason::NotFound("第 3 台裝置".to_string()),
+            _ => EmptyReason::NotChosen,
+        }
+    }
+
+    /// 空狀態的（主文字, 次要說明各行）。2×2 寬度只有約 128 DIP，較長的說明拆成兩行，不被截斷。
+    fn empty_message(reason: &EmptyReason, size: WidgetSize) -> (String, Vec<&'static str>) {
+        let compact = !matches!(size, WidgetSize::Medium4x2);
+        match reason {
+            EmptyReason::NotChosen => (
+                "尚未選擇裝置".to_string(),
+                if compact {
+                    vec!["可在設定中選擇", "要追蹤的藍牙裝置"]
+                } else {
+                    vec!["可在設定中選擇要追蹤的藍牙裝置"]
+                },
+            ),
+            EmptyReason::NotFound(name) => (format!("找不到 {name}"), vec!["確認裝置已開機並連線"]),
+            EmptyReason::NoHostBattery => {
+                ("未偵測到電池".to_string(), vec!["這台電腦沒有內建電池"])
+            }
+        }
+    }
+
+    /// 沒有可顯示的裝置時的空狀態：標題照常，其下剩餘區域置中顯示次要色電池圖示、
+    /// 主文字（13 DIP / 600）與次要色說明（見 [`Self::empty_message`]）。
+    fn empty_state(&self, size: WidgetSize) -> UiNode {
+        let (headline, details) = Self::empty_message(&self.empty_reason(), size);
+        let mut children = vec![
+            UiNode::Text {
+                content: EMPTY_TITLE.to_string(),
+                size: 13.0,
+                weight: 600,
+                color: SemanticColor::Primary,
+                tabular_nums: false,
+                ellipsis: true,
+            },
+            UiNode::Spacer,
+            Self::centered(UiNode::Image {
+                asset_id: EMPTY_ICON.to_string(),
+                corner_radius: EMPTY_ICON_RADIUS,
+            }),
+            Self::centered(UiNode::Text {
+                content: headline,
+                size: 13.0,
+                weight: 600,
+                color: SemanticColor::Primary,
+                tabular_nums: false,
+                ellipsis: true,
+            }),
+        ];
+        let wide = matches!(size, WidgetSize::Medium4x2);
+        // 說明各行之間不另加列距；外包一層橫列，說明只佔內容高度、不參與剩餘高度分配
+        // （剩餘高度全部留給上下兩個彈性間隔，整組維持垂直置中）
+        children.push(UiNode::HStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: vec![UiNode::VStack {
+                gap: 0.0,
+                padding: 0.0,
+                children: details
+                    .into_iter()
+                    .map(|line| {
+                        Self::centered(UiNode::caption(line, if wide { 12.0 } else { 11.0 }, false))
+                    })
+                    .collect(),
+            }],
+        });
+        children.push(UiNode::Spacer);
+        UiNode::VStack {
+            // 2×2 高度只有 128 DIP：列距收為 4 DIP，兩行說明也放得下
+            gap: if wide { 6.0 } else { 4.0 },
+            padding: 16.0,
+            children,
         }
     }
 
@@ -206,24 +295,14 @@ impl Widget for DeviceBatteryWidget {
     #[allow(clippy::too_many_lines)]
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
         let Some(dev) = self.resolve_target() else {
-            // 尚無可追蹤裝置：僅保留淡色空環與電池圖示
-            return UiNode::VStack {
-                gap: 0.0,
-                padding: 16.0,
-                children: vec![UiNode::RingGauge {
-                    label: String::new(),
-                    ratio: 0.0,
-                    value_text: "[battery]".to_string(),
-                    color: SemanticColor::Secondary,
-                }],
-            };
+            return self.empty_state(ctx.size);
         };
         let color = self.ring_color(&dev);
         let ratio = (f32::from(dev.percent) / 100.0).clamp(0.0, 1.0);
         let value_text = format!("{}%", dev.percent);
-        // 標題一律為「裝置圖示 + 名稱」，跨尺寸一致
+        // 標題一律為裝置名稱純文字（不帶圖示），跨尺寸一致
         let title = UiNode::Text {
-            content: format!("[{}] {}", dev.icon, dev.name),
+            content: dev.name.clone(),
             size: 13.0,
             weight: 600,
             color: SemanticColor::Primary,
@@ -362,7 +441,7 @@ deskkit_sdk::export_widget!(DeviceBatteryWidget);
 
 #[cfg(test)]
 mod tests {
-    use deskkit_sdk::{FlatNodeKind, ThemeMode, WidgetSize};
+    use deskkit_sdk::{FlatNodeKind, ThemeMode, WidgetSize, WirelessDeviceKind};
 
     use super::*;
 
@@ -397,7 +476,7 @@ mod tests {
         let flat = w.on_render(&ctx).to_flat_nodes();
         assert!(flat.iter().any(|n| matches!(
             &n.kind,
-            FlatNodeKind::Text { content, .. } if content == "[mouse] MX Master 3S"
+            FlatNodeKind::Text { content, .. } if content == "MX Master 3S"
         )));
         assert!(flat.iter().any(|n| matches!(
             &n.kind,
@@ -462,5 +541,110 @@ show_protocol = true"
             .is_ok()
         );
         assert!(texts_of(&w).iter().any(|(t, ..)| t == "· HID++"));
+    }
+
+    /// 空狀態卡面的文字：`(內容, 字級, 語意色)`，依序排列。
+    fn empty_texts(w: &DeviceBatteryWidget, size: WidgetSize) -> Vec<(String, f32, SemanticColor)> {
+        let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+        let flat = w.on_render(&ctx).to_flat_nodes();
+        // 以電池圖示（而非「—」）表示沒有資料
+        assert!(flat.iter().any(|n| matches!(
+            &n.kind,
+            FlatNodeKind::Image { asset_id, .. } if asset_id == EMPTY_ICON
+        )));
+        flat.iter()
+            .filter_map(|n| match &n.kind {
+                FlatNodeKind::Text {
+                    content,
+                    size,
+                    color,
+                    ..
+                } => Some((content.clone(), *size, *color)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn empty_state_without_a_chosen_device_points_to_settings() {
+        let w = DeviceBatteryWidget::default();
+        let primary = SemanticColor::Primary;
+        let secondary = SemanticColor::Secondary;
+        // 2×2：說明拆成兩行，不被截斷
+        assert_eq!(
+            empty_texts(&w, WidgetSize::Small2x2),
+            vec![
+                (EMPTY_TITLE.to_string(), 13.0, primary),
+                ("尚未選擇裝置".to_string(), 13.0, primary),
+                ("可在設定中選擇".to_string(), 11.0, secondary),
+                ("要追蹤的藍牙裝置".to_string(), 11.0, secondary),
+            ]
+        );
+        assert_eq!(
+            empty_texts(&w, WidgetSize::Medium4x2),
+            vec![
+                (EMPTY_TITLE.to_string(), 13.0, primary),
+                ("尚未選擇裝置".to_string(), 13.0, primary),
+                (
+                    "可在設定中選擇要追蹤的藍牙裝置".to_string(),
+                    12.0,
+                    secondary
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_state_names_the_specified_device_that_was_not_found() {
+        // 以關鍵字指定、本機沒有電池也沒有任何無線裝置
+        let mut w = DeviceBatteryWidget::default();
+        assert!(w.on_init("device_keyword =  AirPods ").is_ok());
+        for size in [WidgetSize::Small2x2, WidgetSize::Medium4x2] {
+            let texts = empty_texts(&w, size);
+            assert_eq!(texts[1].0, "找不到 AirPods", "{size:?}");
+            assert_eq!(texts[2].0, "確認裝置已開機並連線", "{size:?}");
+            assert_eq!(texts[2].2, SemanticColor::Secondary);
+            assert_eq!(texts.len(), 3);
+        }
+        // 以槽位指定但該槽位沒有裝置
+        let mut slot = DeviceBatteryWidget::default();
+        assert!(slot.on_init("target_mode = slot_2").is_ok());
+        assert_eq!(
+            empty_texts(&slot, WidgetSize::Medium4x2)[1].0,
+            "找不到 第 2 台裝置"
+        );
+        // 指定本機電池但這台電腦沒有電池
+        let mut host = DeviceBatteryWidget::default();
+        assert!(host.on_init("target_mode = host").is_ok());
+        let texts = empty_texts(&host, WidgetSize::Small2x2);
+        assert_eq!(texts[1].0, "未偵測到電池");
+        assert_eq!(texts[2].0, "這台電腦沒有內建電池");
+        // 所有尺寸、所有原因的文字都不小於 11 DIP
+        for widget in [&w, &slot, &host] {
+            for size in [WidgetSize::Small2x2, WidgetSize::Medium4x2] {
+                assert!(empty_texts(widget, size).iter().all(|(_, s, _)| *s >= 11.0));
+            }
+        }
+    }
+
+    /// 關鍵字找不到但有其他裝置時，依目標模式改顯示其他裝置（設定說明為「優先顯示」）。
+    #[test]
+    fn keyword_miss_falls_back_to_target_mode_when_other_devices_exist() {
+        let mut w = DeviceBatteryWidget::default();
+        assert!(w.on_init("device_keyword = AirPods").is_ok());
+        assert!(w.on_telemetry(&MaskedTelemetryBatch {
+            wireless_devices: Some(vec![WirelessDeviceBattery {
+                name: "MX Master 3S".to_string(),
+                kind: WirelessDeviceKind::Mouse,
+                percent: 78,
+                charging: false,
+                protocol: "HID++".to_string(),
+            }]),
+            ..MaskedTelemetryBatch::default()
+        }));
+        assert_eq!(
+            w.resolve_target().map(|d| d.name),
+            Some("MX Master 3S".to_string())
+        );
     }
 }

@@ -34,8 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowThreadProcessId, HICON, ICONINFO, IDI_APPLICATION, IsIconic,
     LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, PBT_APMPOWERSTATUSCHANGE,
     PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, RegisterClassExW,
-    RegisterWindowMessageW, SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST, SW_RESTORE,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    RegisterWindowMessageW, SPI_SETCLIENTAREAANIMATION, SPI_SETDESKWALLPAPER, SPI_SETHIGHCONTRAST,
+    SW_RESTORE, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_DEVICECHANGE, WM_DISPLAYCHANGE,
     WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCCREATE, WM_POWERBROADCAST, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
@@ -96,7 +96,8 @@ pub enum TrayCommand {
     ExplorerRestarted,
     /// 偵測到桌面桌布更換（`WM_SETTINGCHANGE` + `SPI_SETDESKWALLPAPER`），需重建自模糊桌布快取
     WallpaperChanged,
-    /// 偵測到系統主題或高對比設定異動（`WM_SETTINGCHANGE` + `SPI_SETHIGHCONTRAST` / `ImmersiveColorSet`）
+    /// 偵測到系統主題、高對比或動畫效果設定異動（`WM_SETTINGCHANGE` + `SPI_SETHIGHCONTRAST` /
+    /// `SPI_SETCLIENTAREAANIMATION` / `ImmersiveColorSet`）
     SystemSettingsChanged,
     /// 偵測到鎖定畫面或解除鎖定（`WM_WTSSESSION_CHANGE`：`true` = 鎖定，`false` = 解鎖）
     SessionLocked(bool),
@@ -917,7 +918,10 @@ unsafe extern "system" fn tray_wnd_proc(
                         .queue
                         .borrow_mut()
                         .push_back(TrayCommand::WallpaperChanged);
-                } else if spi_action == SPI_SETHIGHCONTRAST.0 || lparam.0 != 0 {
+                } else if spi_action == SPI_SETHIGHCONTRAST.0
+                    || spi_action == SPI_SETCLIENTAREAANIMATION.0
+                    || lparam.0 != 0
+                {
                     state
                         .queue
                         .borrow_mut()

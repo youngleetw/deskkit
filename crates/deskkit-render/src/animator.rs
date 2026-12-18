@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -131,6 +132,8 @@ const LIFT_SCALE_DELTA: f32 = 0.04;
 #[derive(Debug, Clone)]
 pub struct WidgetAnimator {
     ratios: HashMap<u32, SmoothScalar>,
+    /// 大型百分比文字（例如「18%」）的計數彈簧：數值變動時逐步滾動，而不是直接跳到新值
+    counters: HashMap<u32, SmoothScalar>,
     buttons: HashMap<String, ButtonSprings>,
     entrance: SmoothScalar,
     entrance_start: Instant,
@@ -144,6 +147,8 @@ pub struct WidgetAnimator {
     scratch: Vec<FlatUiNode>,
     /// 本幀需要回填的儀表：`(節點索引, 目前比例)`
     overrides: Vec<(usize, f32)>,
+    /// 本幀需要回填的百分比文字：`(節點索引, 目前顯示的整數百分比)`；百分比後的文字（例如「 已使用」）保留
+    count_overrides: Vec<(usize, Percent)>,
     /// Smart Stack（`FP-31`）：拖移中的卡片正對準這張卡片（往下沉、變淡，表示「放開就疊上來」）
     stack_target: SmoothScalar,
     /// 拖移中的卡片顯示「放開以疊成堆疊」提示膠囊
@@ -196,6 +201,7 @@ impl WidgetAnimator {
         let now = Instant::now();
         Self {
             ratios: HashMap::with_capacity(8),
+            counters: HashMap::new(),
             buttons: HashMap::with_capacity(4),
             entrance,
             entrance_start: now + delay,
@@ -207,6 +213,7 @@ impl WidgetAnimator {
             active: fade_in,
             scratch: Vec::new(),
             overrides: Vec::new(),
+            count_overrides: Vec::new(),
             stack_target: SmoothScalar::new(0.0),
             drop_hint: SmoothScalar::new(0.0),
             indicator_alpha: SmoothScalar::new(0.0),
@@ -377,8 +384,8 @@ impl WidgetAnimator {
         }
         let eased = 1.0 - (1.0 - v).powi(3);
         self.content_offset = dir * shift * (1.0 - eased);
-        // 新內容從 15% 起淡入：舊內容淡出後不會有一瞬間的空卡
-        self.content_alpha = 0.15 + 0.85 * eased;
+        // 新內容從 0 接續淡出的終點淡入（不跳變）；三次緩出前段上升很快，不會有一瞬間的空卡
+        self.content_alpha = eased;
         self.content_outgoing = false;
         true
     }
@@ -582,8 +589,20 @@ impl WidgetAnimator {
         let entering = self.entrance.current < 0.999;
         let entrance_live = now >= self.entrance_start;
         self.overrides.clear();
+        self.count_overrides.clear();
         let mut gauge_count = 0usize;
+        let mut counter_count = 0usize;
         for (idx, node) in nodes.iter().enumerate() {
+            if let FlatNodeKind::Text { content, size, .. } = &node.kind {
+                if let Some(shown) = hero_percent(content, *size) {
+                    counter_count += 1;
+                    if (entrance_live || !entering) && self.advance_counter(node.id, idx, shown, dt)
+                    {
+                        still_animating = true;
+                    }
+                }
+                continue;
+            }
             if let FlatNodeKind::RingGauge { ratio, .. }
             | FlatNodeKind::ArcGauge { ratio, .. }
             | FlatNodeKind::ProgressBar { ratio, .. } = &node.kind
@@ -600,6 +619,10 @@ impl WidgetAnimator {
                     .entry(node.id)
                     .or_insert_with(|| SmoothScalar::new(if entering { 0.0 } else { target }));
                 entry.set_target(target);
+                // 系統「減少動態效果」：圓環、儀表與進度條直接落在目標值，不掃入也不滑動
+                if reduce_motion() {
+                    *entry = SmoothScalar::new(target);
+                }
                 // 錯開進場尚未輪到這張卡片時維持在零，等卡片開始浮現才一起動
                 if entrance_live && entry.advance(dt, GAUGE_OMEGA) {
                     still_animating = true;
@@ -607,14 +630,53 @@ impl WidgetAnimator {
                 let current = entry.current.clamp(0.0, 1.0);
                 if !ratio.is_finite() || (current - *ratio).abs() > f32::EPSILON {
                     self.overrides.push((idx, current));
+                    // 數值變動時圓環中央的百分比跟著圓環一起走（只在文字確實代表這個比例時）；
+                    // 進場掃入時中央直接顯示最終數值：數字不從零數起，只有圓環本身在動
+                    if let Some(shown) = (!entering)
+                        .then(|| gauge_percent(&node.kind, target))
+                        .flatten()
+                    {
+                        let live = shown.at(current);
+                        if live != shown {
+                            self.count_overrides.push((idx, live));
+                        }
+                    }
                 }
             }
         }
 
+        let overridden = self.fill_scratch(nodes);
+        self.prune_springs(nodes, gauge_count, counter_count);
+        self.active = still_animating;
+        overridden
+    }
+
+    /// 把本幀的儀表比例與滾動中的百分比文字回填到節點複本；回傳是否需要改用複本繪製。
+    fn fill_scratch(&mut self, nodes: &[FlatUiNode]) -> bool {
         // 只有儀表仍在移動時才需要節點複本；`clone_into` 重用既有字串與陣列配置
-        let overridden = !self.overrides.is_empty();
+        let overridden = !self.overrides.is_empty() || !self.count_overrides.is_empty();
         if overridden {
             nodes.clone_into(&mut self.scratch);
+            for &(idx, shown) in &self.count_overrides {
+                if let Some(
+                    FlatNodeKind::Text { content: text, .. }
+                    | FlatNodeKind::RingGauge {
+                        value_text: text, ..
+                    }
+                    | FlatNodeKind::ArcGauge {
+                        value_text: text, ..
+                    },
+                ) = self.scratch.get_mut(idx).map(|node| &mut node.kind)
+                {
+                    // 只換掉開頭的數字，百分比號後的說明文字原樣保留
+                    if let Some(pos) = text.find('%') {
+                        let tail = text.split_off(pos);
+                        text.clear();
+                        shown.write_number(text);
+                        text.push_str(&tail);
+                    }
+                }
+            }
             for &(idx, current) in &self.overrides {
                 if let Some(
                     FlatNodeKind::RingGauge { ratio, .. }
@@ -627,7 +689,11 @@ impl WidgetAnimator {
             }
         }
 
-        // 版面切換後移除已不存在節點的彈簧，避免節點 id 重用時從不相干的舊值起跳
+        overridden
+    }
+
+    /// 版面切換後移除已不存在節點的彈簧，避免節點 id 重用時從不相干的舊值起跳。
+    fn prune_springs(&mut self, nodes: &[FlatUiNode], gauge_count: usize, counter_count: usize) {
         if self.ratios.len() > gauge_count {
             self.ratios.retain(|id, _| {
                 nodes.iter().any(|node| {
@@ -642,8 +708,38 @@ impl WidgetAnimator {
             });
         }
 
-        self.active = still_animating;
-        overridden
+        if self.counters.len() > counter_count {
+            self.counters.retain(|id, _| {
+                nodes.iter().any(|node| {
+                    node.id == *id
+                        && matches!(&node.kind, FlatNodeKind::Text { content, size, .. }
+                            if hero_percent(content, *size).is_some())
+                })
+            });
+        }
+    }
+
+    /// 推進一個大型百分比文字的計數彈簧；回傳是否仍在滾動。
+    ///
+    /// 第一次出現時直接落在目標值（卡片進場時數字不從零數起，與 Apple 小工具相同），
+    /// 只在數值變動時滾動；減少動態效果時一律直接顯示新值。
+    fn advance_counter(&mut self, id: u32, idx: usize, shown: Percent, dt: f32) -> bool {
+        let target = shown.ratio();
+        let entry = self
+            .counters
+            .entry(id)
+            .or_insert_with(|| SmoothScalar::new(target));
+        entry.set_target(target);
+        if reduce_motion() {
+            *entry = SmoothScalar::new(target);
+            return false;
+        }
+        let moving = entry.advance(dt, GAUGE_OMEGA);
+        let live = shown.at(entry.current);
+        if live != shown {
+            self.count_overrides.push((idx, live));
+        }
+        moving
     }
 
     /// 回傳目前是否仍有尚未收斂的微動畫（收斂後為 `false`，宿主應立即停止高頻計時器）。
@@ -673,6 +769,89 @@ const PRESS_DOWN_OMEGA: f32 = 60.0;
 const PRESS_UP_OMEGA: f32 = 24.0;
 /// 儀表與進度條數值彈簧角頻率（約 400ms 收斂，數值變化有重量感而不拖沓）。
 const GAUGE_OMEGA: f32 = 15.0;
+/// 會隨數值滾動的大型百分比文字最小字級 (DIP)：只處理主數字，不動小字標籤。
+const COUNTER_MIN_FONT: f32 = 20.0;
+
+/// 主數字或圓環中央顯示的百分比（以 0.1% 為單位保存，並記住原本有沒有小數位）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Percent {
+    /// 數值 × 10（`0..=1000`）
+    tenths: u32,
+    /// 原文字是否帶一位小數（例如「2.8%」）
+    decimal: bool,
+}
+
+impl Percent {
+    /// 對應的比例 (`0.0..=1.0`)。
+    #[allow(clippy::cast_precision_loss)]
+    fn ratio(self) -> f32 {
+        self.tenths as f32 / 1000.0
+    }
+
+    /// 以相同的小數位數表示比例 `ratio`。
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn at(self, ratio: f32) -> Self {
+        let ratio = ratio.clamp(0.0, 1.0);
+        let tenths = if self.decimal {
+            (ratio * 1000.0).round() as u32
+        } else {
+            (ratio * 100.0).round() as u32 * 10
+        };
+        Self { tenths, ..self }
+    }
+
+    /// 寫出數字部分（不含百分比號）。
+    fn write_number(self, out: &mut String) {
+        if self.decimal {
+            let _ = write!(out, "{}.{}", self.tenths / 10, self.tenths % 10);
+        } else {
+            let _ = write!(out, "{}", self.tenths / 10);
+        }
+    }
+}
+
+/// 解析「`0%`–`100%`」形式的百分比文字（整數或一位小數，例如「13%」「2.8%」）。
+fn parse_percent(text: &str) -> Option<Percent> {
+    let number = text.strip_suffix('%')?;
+    let (whole, frac) = number
+        .split_once('.')
+        .map_or((number, None), |(w, f)| (w, Some(f)));
+    let digits_ok = |part: &str, max: usize| {
+        !part.is_empty() && part.len() <= max && part.bytes().all(|b| b.is_ascii_digit())
+    };
+    if !digits_ok(whole, 3) || frac.is_some_and(|f| !digits_ok(f, 1)) {
+        return None;
+    }
+    let whole = whole.parse::<u32>().ok()?;
+    let tenth = frac.map_or(Some(0), |f| f.parse::<u32>().ok())?;
+    let tenths = whole.checked_mul(10)?.checked_add(tenth)?;
+    (tenths <= 1000).then_some(Percent {
+        tenths,
+        decimal: frac.is_some(),
+    })
+}
+
+/// 大型主數字若是百分比，回傳其數值。
+fn hero_percent(content: &str, size: f32) -> Option<Percent> {
+    (size >= COUNTER_MIN_FONT)
+        .then(|| parse_percent(content))
+        .flatten()
+}
+
+/// 圓環或弧形儀表中央文字若是百分比且與目標比例相符（誤差 1% 以內），回傳其數值。
+fn gauge_percent(kind: &FlatNodeKind, target: f32) -> Option<Percent> {
+    let (FlatNodeKind::RingGauge { value_text, .. } | FlatNodeKind::ArcGauge { value_text, .. }) =
+        kind
+    else {
+        return None;
+    };
+    // 中央文字可帶說明（例如「71% 已使用」），只看開頭的百分比
+    let head = value_text
+        .find('%')
+        .and_then(|pos| value_text.get(..=pos))?;
+    let shown = parse_percent(head)?;
+    (shown.tenths.abs_diff(shown.at(target).tenths) <= 10).then_some(shown)
+}
 
 #[cfg(test)]
 mod tests {
@@ -872,5 +1051,174 @@ mod tests {
             let _ = anim.apply_to_nodes(&[], t);
         }
         assert!((anim.scale() - 1.0).abs() < 0.001);
+    }
+
+    fn hero_text(id: u32, content: &str) -> FlatUiNode {
+        FlatUiNode {
+            kind: FlatNodeKind::Text {
+                content: content.to_string(),
+                size: 34.0,
+                weight: 400,
+                color: SemanticColor::Primary,
+                tabular_nums: true,
+                ellipsis: false,
+            },
+            ..sample_ring(id, 0.0)
+        }
+    }
+
+    fn text_of(node: &FlatUiNode) -> &str {
+        match &node.kind {
+            FlatNodeKind::Text { content, .. } => content,
+            FlatNodeKind::RingGauge { value_text, .. } => value_text,
+            _ => "",
+        }
+    }
+
+    #[test]
+    fn hero_percent_rolls_to_the_new_value_instead_of_jumping() {
+        let t0 = Instant::now();
+        let mut anim = WidgetAnimator::new_with_entrance(false);
+        let first = anim.apply_to_nodes(&[hero_text(7, "18%")], t0);
+        assert_eq!(text_of(&first[0]), "18%", "第一次出現直接顯示目標值");
+        assert!(!anim.is_animating());
+
+        let mid = anim.apply_to_nodes(&[hero_text(7, "60%")], t0 + Duration::from_millis(48));
+        let shown = parse_percent(text_of(&mid[0])).map_or(0, |p| p.tenths / 10);
+        assert!(
+            shown > 18 && shown < 60,
+            "滾動中的數字應介於新舊值之間：{shown}"
+        );
+        assert!(anim.is_animating());
+
+        let mut t = t0 + Duration::from_millis(48);
+        let mut last = anim.apply_to_nodes(&[hero_text(7, "60%")], t);
+        for _ in 0..80 {
+            t += Duration::from_millis(16);
+            last = anim.apply_to_nodes(&[hero_text(7, "60%")], t);
+        }
+        assert_eq!(text_of(&last[0]), "60%");
+        assert!(!anim.is_animating());
+    }
+
+    #[test]
+    fn small_or_non_percent_text_is_never_rewritten() {
+        let t0 = Instant::now();
+        let mut anim = WidgetAnimator::new_with_entrance(false);
+        let small = FlatUiNode {
+            kind: FlatNodeKind::Text {
+                content: "18%".to_string(),
+                size: 13.0,
+                weight: 400,
+                color: SemanticColor::Secondary,
+                tabular_nums: true,
+                ellipsis: false,
+            },
+            ..sample_ring(1, 0.0)
+        };
+        let _ = anim.apply_to_nodes(&[small.clone(), hero_text(2, "1.76")], t0);
+        let mut changed = small;
+        if let FlatNodeKind::Text { content, .. } = &mut changed.kind {
+            *content = "90%".to_string();
+        }
+        let next = anim.apply_to_nodes(
+            &[changed, hero_text(2, "2.40")],
+            t0 + Duration::from_millis(32),
+        );
+        assert_eq!(text_of(&next[0]), "90%");
+        assert_eq!(text_of(&next[1]), "2.40");
+    }
+
+    #[test]
+    fn ring_center_text_follows_the_sweeping_ring() {
+        let t0 = Instant::now();
+        let mut anim = WidgetAnimator::new_with_entrance(false);
+        let ring = |ratio: f32, text: &str| FlatUiNode {
+            kind: FlatNodeKind::RingGauge {
+                label: "記憶體".to_string(),
+                ratio,
+                value_text: text.to_string(),
+                color: SemanticColor::Accent,
+            },
+            ..sample_ring(3, ratio)
+        };
+        let _ = anim.apply_to_nodes(&[ring(0.2, "20%")], t0);
+        let mid = anim.apply_to_nodes(&[ring(0.8, "80%")], t0 + Duration::from_millis(48));
+        let shown = parse_percent(text_of(&mid[0])).map_or(0, |p| p.tenths / 10);
+        assert!(
+            shown > 20 && shown < 80,
+            "圓環中央數字應跟著圓環移動：{shown}"
+        );
+
+        // 中央文字帶說明時只滾動數字、說明保留
+        let mut anim = WidgetAnimator::new_with_entrance(false);
+        let _ = anim.apply_to_nodes(&[ring(0.2, "20% 已使用")], t0);
+        let mid = anim.apply_to_nodes(&[ring(0.8, "80% 已使用")], t0 + Duration::from_millis(48));
+        let text = text_of(&mid[0]);
+        assert!(text.ends_with("% 已使用") && text != "80% 已使用", "{text}");
+
+        // 中央文字不是這個比例（例如顯示容量）時保持原樣
+        let mut anim = WidgetAnimator::new_with_entrance(false);
+        let _ = anim.apply_to_nodes(&[ring(0.2, "20%")], t0);
+        let other = anim.apply_to_nodes(&[ring(0.8, "12%")], t0 + Duration::from_millis(48));
+        assert_eq!(text_of(&other[0]), "12%");
+    }
+
+    #[test]
+    fn decimal_percent_keeps_one_decimal_while_rolling() {
+        let t0 = Instant::now();
+        let mut anim = WidgetAnimator::new_with_entrance(false);
+        let _ = anim.apply_to_nodes(&[hero_text(4, "2.8%")], t0);
+        let mid = anim.apply_to_nodes(&[hero_text(4, "9.6%")], t0 + Duration::from_millis(48));
+        let text = text_of(&mid[0]).to_string();
+        let shown = parse_percent(&text);
+        assert!(
+            shown.is_some_and(|p| p.decimal && p.tenths > 28 && p.tenths < 96),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn entrance_shows_final_numbers_while_only_the_ring_sweeps() {
+        let t0 = Instant::now();
+        let mut anim = WidgetAnimator::new_with_entrance(true);
+        let ring = FlatUiNode {
+            kind: FlatNodeKind::RingGauge {
+                label: "記憶體".to_string(),
+                ratio: 0.4,
+                value_text: "40%".to_string(),
+                color: SemanticColor::Accent,
+            },
+            ..sample_ring(6, 0.4)
+        };
+        let first =
+            anim.apply_to_nodes(&[hero_text(5, "40%"), ring], t0 + Duration::from_millis(16));
+        assert_eq!(text_of(&first[0]), "40%", "進場時主數字直接顯示最終值");
+        assert_eq!(text_of(&first[1]), "40%", "進場時圓環中央也直接顯示最終值");
+        assert!(
+            matches!(first[1].kind, FlatNodeKind::RingGauge { ratio, .. } if ratio < 0.4),
+            "圓環本身仍由零掃入"
+        );
+    }
+
+    #[test]
+    fn parses_only_plain_percentages() {
+        assert_eq!(
+            parse_percent("13%"),
+            Some(Percent {
+                tenths: 130,
+                decimal: false
+            })
+        );
+        assert_eq!(
+            parse_percent("2.8%"),
+            Some(Percent {
+                tenths: 28,
+                decimal: true
+            })
+        );
+        for text in ["", "%", "1.76", "101%", "2.85%", "-3%", "1,000%", "x%"] {
+            assert_eq!(parse_percent(text), None, "{text}");
+        }
     }
 }

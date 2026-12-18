@@ -2084,13 +2084,9 @@ fn no_widget_enabled(widgets: &[ManagerWidgetEntry]) -> bool {
     !widgets.iter().any(|w| w.enabled)
 }
 
+/// 設定頁尺寸切換的標籤：與小工具庫同名（「小型 2×2」），全介面只有一種寫法。
 const fn size_label_zh(size: WidgetSize) -> &'static str {
-    match size {
-        WidgetSize::Small2x2 => "2×2 小",
-        WidgetSize::Medium4x2 => "4×2 中",
-        WidgetSize::Large4x4 => "4×4 大",
-        WidgetSize::XLarge6x4 => "6×4 寬",
-    }
+    gallery::size_name(size)
 }
 
 /// 視窗內容的呈現方式。
@@ -8237,10 +8233,11 @@ unsafe fn paint_welcome_card(
     ui: &mut ManagerUiState,
     y: f32,
 ) -> Result<f32, RenderError> {
+    // 說明在逗號處明確換行：步驟方塊較窄，交給自動換行會把「字型」「桌面」這類詞拆到兩行
     const STEPS: [(&str, &str, &str); 3] = [
-        ("1", "加入小工具", "點選下方任一尺寸預覽，立即放上桌面"),
-        ("2", "拖移調整", "直接拖曳卡片位置，自動避開桌面圖示"),
-        ("3", "右鍵設定", "隨時切換尺寸、自訂色調與字型風格"),
+        ("1", "加入小工具", "點選下方任一尺寸\n立即放上桌面"),
+        ("2", "拖移調整", "直接拖曳卡片位置\n自動避開桌面圖示"),
+        ("3", "右鍵設定", "隨時切換尺寸\n自訂色調與字型"),
     ];
     let pad = CARD_PAD;
     let inner_w = (page.x1 - page.x0 - 2.0 * pad).max(240.0);
@@ -8313,7 +8310,8 @@ unsafe fn paint_welcome_card(
                 radiusX: 10.0,
                 radiusY: 10.0,
             };
-            let tile_bg = if page.colors.high_contrast {
+            // 淺色時控制項底色是純白，疊在白色卡片上看不出步驟方塊，改用視窗的分組灰底
+            let tile_bg = if page.colors.high_contrast || page.colors.window_bg.r > 0.5 {
                 page.colors.window_bg
             } else {
                 page.colors.control_bg
@@ -10892,7 +10890,13 @@ unsafe fn draw_mac_toggle(
     colors: &ManagerColors,
 ) -> Result<(), RenderError> {
     let clamped = t.clamp(0.0, 1.0);
-    let track_col = lerp_color(colors.toggle_off, colors.toggle_on, clamped);
+    // 開啟的軌道用強調色（macOS 與 Windows 11 的開關慣例）；綠色只留給「顯示中」狀態圓點
+    let on_col = if colors.high_contrast {
+        colors.toggle_on
+    } else {
+        colors.accent
+    };
+    let track_col = lerp_color(colors.toggle_off, on_col, clamped);
     let radius = TOGGLE_H * 0.5;
     let track_rr = D2D1_ROUNDED_RECT {
         rect: D2D_RECT_F {
@@ -10976,10 +10980,11 @@ unsafe fn stroke_inset_rounded(
     Ok(())
 }
 
-/// 控制項下緣的接觸陰影：往下位移 1 DIP 的同形圓角矩形。
+/// 控制項下緣的接觸陰影：往下位移 1 DIP、圓角 `radius` 的同形圓角矩形。
 unsafe fn draw_control_shadow(
     ctx: &ID2D1DeviceContext,
     rect: D2D_RECT_F,
+    radius: f32,
     colors: &ManagerColors,
 ) -> Result<(), RenderError> {
     if colors.control_shadow.a < 0.001 {
@@ -10991,8 +10996,8 @@ unsafe fn draw_control_shadow(
             bottom: rect.bottom + 1.0,
             ..rect
         },
-        radiusX: 6.0,
-        radiusY: 6.0,
+        radiusX: radius,
+        radiusY: radius,
     };
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
@@ -11019,7 +11024,7 @@ unsafe fn draw_stepper(
     let mid_y = f32::midpoint(rect.top, rect.bottom);
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
-        draw_control_shadow(ctx, rect, colors)?;
+        draw_control_shadow(ctx, rect, 5.0, colors)?;
         let bg = solid(ctx, colors.control_bg)?;
         ctx.FillRoundedRectangle(&raw const rr, &bg);
         if let Some(half) = hovered_half {
@@ -11117,7 +11122,7 @@ fn manager_action_indices(manifest: &WidgetManifest) -> Vec<(usize, &WidgetActio
 
 /// 依標籤決定的按鈕寬度。
 fn button_width(dwrite: &IDWriteFactory, label: &str) -> f32 {
-    (measure_ui_text(dwrite, label, 13.0, 400) + 20.0)
+    (measure_ui_text(dwrite, label, 13.0, 400) + 24.0)
         .ceil()
         .max(CONTROL_H)
 }
@@ -11131,10 +11136,12 @@ unsafe fn draw_mac_button(
     hovered: bool,
     colors: &ManagerColors,
 ) -> Result<(), RenderError> {
+    // 膠囊形（圓角 = 高度一半），與小工具內的按鈕、macOS 26 的按鈕外形一致
+    let radius = (rect.bottom - rect.top) * 0.5;
     let rr = D2D1_ROUNDED_RECT {
         rect,
-        radiusX: 6.0,
-        radiusY: 6.0,
+        radiusX: radius,
+        radiusY: radius,
     };
     let (bg_col, text_col) = match kind {
         ButtonKind::Primary => (
@@ -11145,11 +11152,12 @@ unsafe fn draw_mac_button(
             },
             colors.accent_text,
         ),
+        // 停用：外形與一般按鈕相同（仍看得出是按鈕），只有文字轉淡
         ButtonKind::Disabled => (
             if colors.high_contrast {
                 colors.window_bg
             } else {
-                scale_alpha(colors.control_bg, 0.55)
+                scale_alpha(colors.control_bg, 0.8)
             },
             if colors.high_contrast {
                 colors.disabled_text
@@ -11177,7 +11185,7 @@ unsafe fn draw_mac_button(
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
         if kind != ButtonKind::Primary && kind != ButtonKind::Disabled {
-            draw_control_shadow(ctx, rect, colors)?;
+            draw_control_shadow(ctx, rect, radius, colors)?;
         }
         let bg = solid(ctx, bg_col)?;
         ctx.FillRoundedRectangle(&raw const rr, &bg);
@@ -11192,12 +11200,12 @@ unsafe fn draw_mac_button(
                 if colors.high_contrast {
                     colors.disabled_text
                 } else {
-                    scale_alpha(colors.control_border, 0.6)
+                    colors.control_border
                 }
             } else {
                 colors.control_border
             };
-            stroke_inset_rounded(ctx, rect, 6.0, border, width)?;
+            stroke_inset_rounded(ctx, rect, radius, border, width)?;
         }
         draw_ui_text(ctx, dwrite, label, 13.0, 400, rect, text_col, 1)
     }

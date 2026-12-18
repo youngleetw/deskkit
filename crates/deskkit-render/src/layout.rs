@@ -9,6 +9,31 @@ use taffy::prelude::*;
 
 use crate::RenderError;
 
+/// 橫列中會加省略號的文字相對於其他文字的收縮權重（遠大於 1：缺少的寬度幾乎全由它吸收）。
+const TEXT_ELLIPSIS_SHRINK: f32 = 1000.0;
+
+/// 資料型主數字（百分比、速率、價格、天數）的字重：Apple 小工具的主數字是 Medium/Semibold，
+/// Regular 在小卡上顯得單薄。
+const HERO_DATA_WEIGHT: u16 = 540;
+
+/// 主數字的字重：字級 24–64 DIP、以數字開頭的一般字重文字改為 [`HERO_DATA_WEIGHT`]。
+/// 時間（含「:」）與溫度（含「°」）維持原字重——時鐘與氣溫巨字在 Apple 也是細字。
+/// 在版面層決定，量測與繪製用同一個字重，不會因字形變寬而溢出。
+fn hero_data_weight(content: &str, size: f32, weight: u16) -> u16 {
+    let starts_numeric = content
+        .trim_start_matches(['-', '+', '−', '$'])
+        .starts_with(|c: char| c.is_ascii_digit());
+    if (24.0..=64.0).contains(&size)
+        && weight <= 450
+        && starts_numeric
+        && !content.contains([':', '°'])
+    {
+        HERO_DATA_WEIGHT
+    } else {
+        weight
+    }
+}
+
 /// 文字寬高量測介面（實機與 WARP 使用 DirectWrite `IDWriteTextLayout::GetMetrics`；純單元測試可使用 [`ApproxTextMeasurer`]）。
 pub trait TextMeasurer {
     /// 量測文字於給定字級、字重與選配最大寬度下的實際邏輯寬高 `(width_dip, height_dip)`。
@@ -645,9 +670,17 @@ impl LayoutEngine {
                 let is_bar = content == "[bar]";
                 let style = Style {
                     size: Size::auto(),
-                    // 橫列中的文字可收縮寬度（以省略號吸收）；直欄中的文字不可被壓縮行高，
-                    // 空間不足時改由同欄的圓環、走勢圖等彈性元素讓出高度
-                    flex_shrink: if is_bar || !in_row { 0.0 } else { 1.0 },
+                    // 橫列中的文字可收縮寬度；直欄中的文字不可被壓縮行高，
+                    // 空間不足時改由同欄的圓環、走勢圖等彈性元素讓出高度。
+                    // 會加省略號的文字（名稱）優先讓出寬度，同列不加省略號的數值只有在名稱
+                    // 已縮到底時才跟著收縮——否則「2.1%」這類數值會被硬生生切掉
+                    flex_shrink: if is_bar || !in_row {
+                        0.0
+                    } else if *ellipsis {
+                        TEXT_ELLIPSIS_SHRINK
+                    } else {
+                        1.0
+                    },
                     min_size: Size {
                         width: length(if is_bar { 3.0_f32 } else { 0.0_f32 }),
                         height: length((*size * 1.25).max(14.0)),
@@ -660,7 +693,7 @@ impl LayoutEngine {
                         Some(PrimitiveKind::Text {
                             content: content.clone(),
                             size: *size,
-                            weight: *weight,
+                            weight: hero_data_weight(content, *size, *weight),
                             color: *color,
                             tabular_nums: *tabular_nums,
                             ellipsis: *ellipsis,
@@ -794,7 +827,8 @@ impl LayoutEngine {
                 label,
                 icon,
             } => {
-                let icon_only = label.is_empty() && icon.is_some();
+                let icon_only =
+                    label.is_empty() && crate::icons::button_style(icon.as_deref()).0.is_some();
                 // 勾選圈（待辦清單）：不畫膠囊，寬度僅容納 22 DIP 圓圈
                 let checkbox = icon_only && matches!(icon.as_deref(), Some("check" | "circle"));
                 let style = Style {
@@ -912,6 +946,8 @@ fn measure_leaf_context(
                 };
             }
             PrimitiveKind::Button { label, icon, .. } => {
+                // 樣式後綴（`:primary`／`:plain`）不算圖示：純文字主要按鈕不預留圖示寬度
+                let icon = crate::icons::button_style(icon.as_deref()).0;
                 if label.is_empty() && icon.is_some() {
                     return Size {
                         width: known_dimensions.width.unwrap_or(44.0),
@@ -1261,6 +1297,19 @@ pub fn compute_layout_flat(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hero_numbers_get_a_heavier_weight_but_clocks_and_temperatures_do_not() {
+        use super::{HERO_DATA_WEIGHT, hero_data_weight};
+        assert_eq!(hero_data_weight("58%", 48.0, 400), HERO_DATA_WEIGHT);
+        assert_eq!(hero_data_weight("2,110.00", 28.0, 400), HERO_DATA_WEIGHT);
+        assert_eq!(hero_data_weight("1.76", 40.0, 300), HERO_DATA_WEIGHT);
+        assert_eq!(hero_data_weight("18:19", 48.0, 400), 400);
+        assert_eq!(hero_data_weight("26°", 48.0, 300), 300);
+        assert_eq!(hero_data_weight("台北", 30.0, 400), 400);
+        assert_eq!(hero_data_weight("58%", 13.0, 400), 400);
+        assert_eq!(hero_data_weight("58%", 48.0, 600), 600);
+    }
+
     use super::*;
 
     fn text_prim(content: &str, x: f32, y: f32, width: f32, ellipsis: bool) -> DrawPrimitive {

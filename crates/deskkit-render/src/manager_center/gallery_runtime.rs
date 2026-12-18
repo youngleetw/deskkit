@@ -32,15 +32,11 @@ use super::{
 /// 每批產生縮圖的時間上限（約一個畫格）：超過就先讓訊息迴圈處理輸入與重繪。
 pub const THUMB_BATCH_BUDGET: Duration = Duration::from_millis(24);
 
-/// 縮圖渲染像素密度：`2×2` 小卡（160×160 DIP）採 `0.90x` 密度，讓小工具庫與 Quick Look 放大預覽皆銳利清晰（對應 P2-2）。
+/// 縮圖渲染像素密度：一律以設定頁預覽的顯示比例（[`gallery::DETAIL_PREVIEW_SCALE`]）產生，
+/// 小工具庫縮小顯示、設定頁與 Quick Look 放大預覽都銳利清晰（對應 P2-2）。
 #[must_use]
-fn thumb_pixels_per_dip(size: deskkit_common::WidgetSize, dpi_scale: f32) -> f32 {
-    let base = if size == deskkit_common::WidgetSize::Small2x2 {
-        0.90
-    } else {
-        THUMB_SCALE
-    };
-    base * dpi_scale.max(0.5)
+fn thumb_pixels_per_dip(_size: deskkit_common::WidgetSize, dpi_scale: f32) -> f32 {
+    gallery::DETAIL_PREVIEW_SCALE.max(THUMB_SCALE) * dpi_scale.max(0.5)
 }
 
 /// 宿主回傳的結果 → 快取狀態（像素留在 CPU 端，第一次繪製時上傳 GPU 後釋放）。

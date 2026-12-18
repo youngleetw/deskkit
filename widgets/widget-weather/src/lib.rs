@@ -5,7 +5,16 @@
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
-use deskkit_sdk::{FrameContext, SemanticColor, UiNode, Widget, WidgetSize, host_open_uri};
+use deskkit_sdk::time::{
+    civil_from_days, days_from_civil, days_in_month, parse_date, parse_host_tz, weekday_from_days,
+};
+use deskkit_sdk::{
+    AlignMode, FlatNodeKind, FrameContext, JustifyMode, SemanticColor, UiNode, Widget, WidgetSize,
+    host_open_uri,
+};
+
+/// 宿主未提供本機時區時的預設偏移（UTC+8，分鐘）。
+const DEFAULT_OFFSET_MINUTES: i32 = 8 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TempUnit {
@@ -100,6 +109,8 @@ pub struct WeatherWidget {
     show_details: bool,
     data: WeatherData,
     sync_requested: bool,
+    /// 本機相對 UTC 的分鐘偏移（換算「今天」是哪一天用）
+    local_offset_minutes: i32,
 }
 
 /// 可被卡片動作改變的設定鍵：只在設定值與上次收到的不同時才套用（見 `deskkit_sdk::ConfigMemory`），
@@ -116,20 +127,24 @@ impl Default for WeatherWidget {
             show_details: true,
             data: WeatherData::default(),
             sync_requested: false,
+            local_offset_minutes: DEFAULT_OFFSET_MINUTES,
         }
     }
 }
 
 impl WeatherWidget {
     /// 依 WMO 氣象代碼對應 SF Symbols 風格向量圖示、中文描述與語意色彩。
+    ///
+    /// 雲朵的色相由繪製端依表面語境決定，傳入色只影響不透明度與高對比單色：
+    /// 陰天／有霧採主文字色，不以半透明的次要色讓雲朵比其他天氣圖示更淡。
     #[must_use]
     pub const fn wmo_visual(code: u16) -> (&'static str, &'static str, SemanticColor) {
         match code {
             0 => ("sun", "晴朗", SemanticColor::Warning),
             1 => ("sun", "大致晴朗", SemanticColor::Warning),
             2 => ("cloud_sun", "多雲時晴", SemanticColor::Accent),
-            3 => ("cloud", "陰天", SemanticColor::Secondary),
-            45 | 48 => ("cloud", "有霧", SemanticColor::Secondary),
+            3 => ("cloud", "陰天", SemanticColor::Primary),
+            45 | 48 => ("cloud", "有霧", SemanticColor::Primary),
             51..=57 => ("rain", "毛毛雨", SemanticColor::Accent),
             61..=67 | 80..=82 => ("rain", "陣雨", SemanticColor::Accent),
             71..=77 | 85 | 86 => ("snow", "降雪", SemanticColor::Primary),
@@ -149,6 +164,9 @@ impl WeatherWidget {
     }
 
     fn apply_config(&mut self, config: &str) {
+        if let Some(offset) = parse_host_tz(config) {
+            self.local_offset_minutes = offset;
+        }
         let config = self
             .config_memory
             .changed_only(config, ACTION_MIRRORED_KEYS);
@@ -272,16 +290,40 @@ impl WeatherWidget {
         }
     }
 
-    /// 目前天氣的大圖示（行內圖示上限 22 DIP，採天氣語意色；不帶底色方塊）。
-    fn hero_icon(&self) -> UiNode {
+    /// 目前天氣的主圖示：以圖片節點的 `@<邊長>` 指定 `side` DIP（行內文字圖示上限只有 22 DIP，
+    /// 相對主氣溫太小），採天氣語意色。
+    fn hero_icon(&self, side: u8) -> UiNode {
         let (icon, _, color) = Self::wmo_visual(self.data.wmo_code);
-        UiNode::Text {
-            content: format!("[{icon}]"),
-            size: 22.0,
-            weight: 500,
-            color,
-            tabular_nums: false,
-            ellipsis: false,
+        // 不畫圖示色塊：天氣圖示直接與溫度並排，像 Apple 天氣小工具
+        UiNode::Image {
+            asset_id: format!("icon:{icon}:{}:plain@{side}", color_tone(color)),
+            corner_radius: f32::from(side) * 0.25,
+        }
+    }
+
+    /// 主氣溫旁的天氣圖示：與 `temp_size` 字級數字的視覺中心垂直置中。
+    ///
+    /// 橫列以文字行框置中，但數字字形的視覺中心比行框中心低約
+    /// [`HERO_ICON_DROP_EM`] 倍字級；圖示包進直欄、上方以零高彈性間隔加一段兩倍落差的列距，
+    /// 置中後圖示中心恰好下移一個落差（`on_render_flat` 把此直欄的伸展係數歸零，不搶橫列寬度）。
+    fn hero_icon_beside(&self, side: u8, temp_size: f32) -> UiNode {
+        UiNode::VStack {
+            gap: 2.0 * HERO_ICON_DROP_EM * temp_size,
+            padding: 0.0,
+            children: vec![UiNode::Spacer, self.hero_icon(side)],
+        }
+    }
+
+    /// 2×2 標題列：左為城市標題，右上角為主天氣圖示（同一列）。
+    fn small_header(&self) -> UiNode {
+        UiNode::HStack {
+            gap: 8.0,
+            padding: 0.0,
+            children: vec![
+                self.city_title(),
+                UiNode::Spacer,
+                self.hero_icon(SMALL_HERO_ICON),
+            ],
         }
     }
 
@@ -294,14 +336,6 @@ impl WeatherWidget {
             color: SemanticColor::Primary,
             tabular_nums: true,
             ellipsis: false,
-        }
-    }
-
-    fn header_row(&self) -> UiNode {
-        UiNode::HStack {
-            gap: 8.0,
-            padding: 0.0,
-            children: vec![self.city_title(), UiNode::Spacer, self.hero_icon()],
         }
     }
 
@@ -335,10 +369,6 @@ impl WeatherWidget {
         ]
     }
 
-    fn sync_button() -> UiNode {
-        symbol_button("sync_weather", "refresh")
-    }
-
     /// 預報列的低溫／高溫字串；以數字空格補齊位數，讓各列的兩欄數字右緣對齊。
     fn padded_temps(&self, days: &[DayForecast]) -> Vec<(String, String)> {
         let raw: Vec<(String, String)> = days
@@ -362,23 +392,34 @@ impl WeatherWidget {
     /// 預報列：星期、天氣圖示（可附描述），右側為「低 高」兩欄數字。
     ///
     /// 各列的星期、圖示與補齊位數後的溫度寬度一致，因此不需格線即可逐欄對齊。
+    /// `first` 為第一列對應的預報日（今天為 `0`），自該日起列出 `count` 天；
     /// `icon_size` 為圖示所用字級（行內圖示邊長約為字級 1.12 倍、上限 22 DIP）。
     fn forecast_rows(
         &self,
-        count: usize,
+        (first, count): (usize, usize),
         now_ms: u64,
         size: f32,
         icon_size: f32,
         with_desc: bool,
     ) -> Vec<UiNode> {
-        let days: Vec<DayForecast> = self.data.daily.iter().take(count).cloned().collect();
+        let days: Vec<DayForecast> = self
+            .data
+            .daily
+            .iter()
+            .skip(first)
+            .take(count)
+            .cloned()
+            .collect();
         let temps = self.padded_temps(&days);
+        let today = local_today(now_ms, self.local_offset_minutes);
         days.iter()
             .zip(temps)
-            .map(|(day, (low, high))| {
+            .enumerate()
+            .map(|(offset, (day, (low, high)))| {
+                let index = first + offset;
                 let (icon, desc, color) = Self::wmo_visual(day.wmo_code);
                 let mut children = vec![
-                    body_text(weekday_label(&day.label, now_ms), size),
+                    body_text(forecast_day_label(index, &day.label, today), size),
                     icon_text(icon, color, icon_size),
                 ];
                 if with_desc {
@@ -396,8 +437,9 @@ impl WeatherWidget {
             .collect()
     }
 
+    /// 2×2：標題列（城市 + 右上角天氣圖示），主氣溫下方只留天氣描述與高低溫。
     fn render_small(&self) -> UiNode {
-        let mut children = vec![self.header_row()];
+        let mut children = vec![self.small_header()];
         match self.style {
             WeatherStyle::Minimal => {
                 children.push(UiNode::Spacer);
@@ -425,6 +467,13 @@ impl WeatherWidget {
         }
     }
 
+    /// 4×2 預報的第一天：左側摘要已有今天的最高／最低溫，預報自明天起列出接下來 4 天；
+    /// 資料只有今天一天時仍列今天（右欄不留白）。
+    fn medium_first_day(&self) -> usize {
+        usize::from(self.data.daily.len() > 1)
+    }
+
+    /// 4×2：左欄城市、主氣溫、天氣描述與今天高低溫；右欄（標準樣式）為明天起 4 天預報。
     fn render_medium(&self, now_ms: u64) -> UiNode {
         let (icon, _, color) = Self::wmo_visual(self.data.wmo_code);
         let left = UiNode::VStack {
@@ -447,15 +496,27 @@ impl WeatherWidget {
             ],
         };
 
-        // 右上角：重新整理小鈕（卡面唯一按鈕）
-        let mut right = vec![UiNode::HStack {
-            gap: 6.0,
-            padding: 0.0,
-            children: vec![UiNode::Spacer, Self::sync_button()],
-        }];
+        // 卡面不放按鈕（重新整理由宿主背景同步與 `sync_weather` 動作觸發）：
+        // 四列預報從標題高度排到卡片底緣，列與列之間平均分配剩餘高度
+        let mut right = Vec::new();
         match self.style {
             WeatherStyle::Standard => {
-                right.extend(self.forecast_rows(4, now_ms, 12.0, MEDIUM_ROW_ICON_SIZE, false));
+                for (idx, row) in self
+                    .forecast_rows(
+                        (self.medium_first_day(), 4),
+                        now_ms,
+                        12.0,
+                        FORECAST_ICON_SIZE,
+                        false,
+                    )
+                    .into_iter()
+                    .enumerate()
+                {
+                    if idx > 0 {
+                        right.push(UiNode::Spacer);
+                    }
+                    right.push(row);
+                }
             }
             WeatherStyle::Minimal | WeatherStyle::Metrics => {
                 right.push(UiNode::Spacer);
@@ -485,8 +546,8 @@ impl WeatherWidget {
             gap: 12.0,
             padding: 0.0,
             children: vec![
-                self.hero_temp(44.0),
-                self.hero_icon(),
+                self.hero_temp(LARGE_HERO_TEMP),
+                self.hero_icon_beside(LARGE_HERO_ICON, LARGE_HERO_TEMP),
                 UiNode::VStack {
                     gap: 2.0,
                     padding: 0.0,
@@ -498,14 +559,17 @@ impl WeatherWidget {
             ],
         };
 
-        // 標題列右上角為卡面唯一按鈕（重新整理）；天氣圖示改置於氣溫旁
+        // 標題列只有純文字標題（卡面不放重新整理鈕）；天氣圖示置於氣溫旁
         let header = UiNode::HStack {
             gap: 8.0,
             padding: 0.0,
-            children: vec![self.city_title(), UiNode::Spacer, Self::sync_button()],
+            children: vec![self.city_title(), UiNode::Spacer],
         };
         let mut children = vec![header, hero];
-        if self.show_details {
+        let days = if self.show_details {
+            // 少顯示一天讓出的高度由此彈性間隔與預報清單（靠底分佈）以 1 : 2 分配：
+            // 主氣溫區、明細列、預報三個段落之間各自加大間距
+            children.push(UiNode::Spacer);
             // 溫度區下方一整列三欄：標籤 11 DIP 次要色在上、數值 13 DIP 在下
             children.push(UiNode::HStack {
                 gap: 12.0,
@@ -520,8 +584,17 @@ impl WeatherWidget {
                     })
                     .collect(),
             });
-        }
-        children.extend(self.forecast_rows(5, now_ms, 12.0, 16.0, true));
+            LARGE_FORECAST_DAYS_WITH_DETAILS
+        } else {
+            LARGE_FORECAST_DAYS
+        };
+        // 預報清單自成一欄並貼齊卡片底緣（`on_render_flat` 設為靠底分佈）：
+        // 列距約 36 DIP，剩餘高度留在明細列與預報之間，上下內距一致
+        children.push(UiNode::VStack {
+            gap: LARGE_FORECAST_ROW_GAP,
+            padding: 0.0,
+            children: self.forecast_rows((0, days), now_ms, 12.0, FORECAST_ICON_SIZE, true),
+        });
         UiNode::VStack {
             gap: 9.0,
             padding: 16.0,
@@ -529,24 +602,29 @@ impl WeatherWidget {
         }
     }
 
-    fn render_xlarge(&self, now_ms: u64) -> UiNode {
-        // 標題列橫跨全寬，右上角為卡面唯一按鈕（重新整理）
+    fn render_xlarge(&self, now_ms: u64, height_dip: f32) -> UiNode {
+        // 標題列橫跨全寬，只有純文字標題（卡面不放重新整理鈕）
         let header = UiNode::HStack {
             gap: 8.0,
             padding: 0.0,
-            children: vec![self.city_title(), UiNode::Spacer, Self::sync_button()],
+            children: vec![self.city_title(), UiNode::Spacer],
         };
 
-        // 左欄上半：氣溫主視覺（旁為行內天氣圖示，取行內圖示的最大尺寸；
-        // 圖片節點必帶底色方塊，看起來像 App 圖示，因此不用）、描述與高低溫
+        // 左欄上半：氣溫主視覺（旁為 44 DIP 天氣圖示）、描述與高低溫。
+        // 64 DIP 主氣溫的行框上緣本身已有約 20 DIP 留白，標題列與主氣溫之間不再加列距、
+        // 描述與高低溫列距 2 DIP：上半組收緊，與下方對齊右欄的明細列之間才留得出段落間距
         let mut left = vec![UiNode::VStack {
-            gap: 4.0,
+            gap: 2.0,
             padding: 0.0,
             children: vec![
                 UiNode::HStack {
                     gap: 14.0,
                     padding: 0.0,
-                    children: vec![self.hero_temp(64.0), self.hero_icon(), UiNode::Spacer],
+                    children: vec![
+                        self.hero_temp(XLARGE_HERO_TEMP),
+                        self.hero_icon_beside(XLARGE_HERO_ICON, XLARGE_HERO_TEMP),
+                        UiNode::Spacer,
+                    ],
                 },
                 UiNode::Text {
                     content: Self::wmo_visual(self.data.wmo_code).1.to_string(),
@@ -560,58 +638,131 @@ impl WeatherWidget {
             ],
         }];
         if self.show_details {
-            // 左欄下半：體感／濕度／風速三列貼齊欄底，列高與列距和右欄預報列完全相同，
-            // 因此與右欄最後三列逐列對齊
-            let mut details = vec![UiNode::Spacer];
-            for (label, value) in self.metric_pairs() {
-                details.push(aligned_detail_row(label, value));
-            }
-            left.push(UiNode::VStack {
-                gap: WIDE_ROW_GAP,
+            // 左欄下半：體感／濕度／風速三列貼齊欄底，列高與列距和五列預報完全相同，
+            // 因此與右欄最後三列逐列對齊。三列包在橫列內只佔內容高度（列距只夾在列與列之間），
+            // 上方彈性間隔把整組推到欄底
+            let details = self
+                .metric_pairs()
+                .into_iter()
+                .map(|(label, value)| aligned_detail_row(label, value))
+                .collect();
+            left.push(UiNode::Spacer);
+            left.push(UiNode::HStack {
+                gap: 0.0,
                 padding: 0.0,
-                children: details,
+                children: vec![UiNode::VStack {
+                    gap: wide_row_gap(height_dip, WIDE_FORECAST_DAYS),
+                    padding: 0.0,
+                    children: details,
+                }],
             });
         }
 
-        // 右欄：小標 + 五日預報，以固定列距（約 42 DIP）排列並貼齊欄底
-        let mut right = vec![UiNode::Spacer, UiNode::caption("5 日預報", 12.0, true)];
-        right.extend(self.forecast_rows(5, now_ms, 13.0, WIDE_ROW_ICON_SIZE, true));
+        // 右欄：小標與左上城市標題同列，其下五日預報平均分配整欄高度
+        // （`on_render_flat` 設為靠底分佈，末列貼齊底部內距、小標落在頂端內距）
+        let rows = self.forecast_rows(
+            (0, WIDE_FORECAST_DAYS),
+            now_ms,
+            13.0,
+            FORECAST_ICON_SIZE,
+            true,
+        );
+        let right_gap = wide_row_gap(height_dip, rows.len());
+        let mut right = vec![UiNode::caption("5 日預報", WIDE_CAPTION_SIZE, true)];
+        right.extend(rows);
 
-        // 內容區高度取兩欄內容較高者（不拉滿卡片），剩餘空間留在卡片底部
-        UiNode::VStack {
-            gap: 8.0,
+        // 根橫列直接是兩個等高直欄（標題列收在左欄頂端）：兩欄都拉滿卡片高度，
+        // 明細列與預報列一起貼齊卡片底緣 16 DIP 內距，上下留白一致
+        UiNode::HStack {
+            gap: 24.0,
             padding: 16.0,
             children: vec![
-                header,
-                UiNode::HStack {
-                    gap: 24.0,
+                UiNode::VStack {
+                    gap: 0.0,
                     padding: 0.0,
                     children: vec![
+                        header,
                         UiNode::VStack {
                             gap: 0.0,
                             padding: 0.0,
                             children: left,
                         },
-                        UiNode::VStack {
-                            gap: WIDE_ROW_GAP,
-                            padding: 0.0,
-                            children: right,
-                        },
                     ],
+                },
+                UiNode::VStack {
+                    gap: right_gap,
+                    padding: 0.0,
+                    children: right,
                 },
             ],
         }
     }
 }
 
-/// 4×2 預報列的圖示字級：行內圖示邊長為字級 1.12 倍，14.5 即約 16 DIP。
-const MEDIUM_ROW_ICON_SIZE: f32 = 14.5;
+/// 2×2 標題列右側主天氣圖示的邊長 (DIP)。
+const SMALL_HERO_ICON: u8 = 28;
+/// 4×4 主氣溫字級 (DIP)。
+const LARGE_HERO_TEMP: f32 = 44.0;
+/// 4×4 主氣溫旁天氣圖示的邊長 (DIP)：約為主氣溫行高的一半，不像附註。
+const LARGE_HERO_ICON: u8 = 34;
+/// 6×4 主氣溫字級 (DIP)。
+const XLARGE_HERO_TEMP: f32 = 64.0;
+/// 6×4 主氣溫旁天氣圖示的邊長 (DIP)：約為主氣溫行高的一半。
+const XLARGE_HERO_ICON: u8 = 44;
+/// 主氣溫數字字形視覺中心低於文字行框中心的距離（相對字級）：
+/// 行框上方含字型上緣留白、數字只佔大寫高度，實測約 0.12 倍字級。
+const HERO_ICON_DROP_EM: f32 = 0.12;
 
-/// 6×4 預報列與明細列共用的圖示字級：純圖示文字節點的高度固定為字級 1.32 倍（約 23.8 DIP），
-/// 兩種列都以它作為最高元素，列高才會完全一致。
-const WIDE_ROW_ICON_SIZE: f32 = 18.0;
-/// 6×4 預報列與明細列的列間距 (DIP)：列高約 23.8 + 18 = 約 42 DIP 列距。
-const WIDE_ROW_GAP: f32 = 18.0;
+/// 語意色對應圖片節點 `icon:<名稱>:<色調>` 的色調字串。
+const fn color_tone(color: SemanticColor) -> &'static str {
+    match color {
+        SemanticColor::Primary => "primary",
+        SemanticColor::Secondary => "secondary",
+        SemanticColor::Accent => "accent",
+        SemanticColor::Success => "success",
+        SemanticColor::Warning => "warning",
+        SemanticColor::Danger => "danger",
+    }
+}
+
+/// 4×2 / 4×4 / 6×4 預報列共用的圖示字級：行內圖示方框邊長為字級 1.12 倍，16 即約 18 DIP，
+/// 三種尺寸的天氣圖示方框一致。純圖示文字節點的高度為字級 1.32 倍（約 21 DIP）：
+/// 6×4 左欄明細列墊入同字級的空白節點，列高與右欄預報列才會完全一致。
+const FORECAST_ICON_SIZE: f32 = 16.0;
+/// 6×4 預報列與明細列的最小列間距 (DIP)：列高約 21 + 21 = 約 42 DIP 列距。
+const WIDE_ROW_GAP: f32 = 21.0;
+/// 6×4 預報天數。
+const WIDE_FORECAST_DAYS: usize = 5;
+/// 6×4 右欄小標「5 日預報」字級 (DIP)。
+const WIDE_CAPTION_SIZE: f32 = 12.0;
+/// 6×4 預報列列高 (DIP)：字級 16 的純圖示文字節點高度（約 1.32 倍字級）。
+const WIDE_ROW_HEIGHT: f32 = FORECAST_ICON_SIZE * 1.32;
+/// 卡片內距 (DIP)。
+const CARD_PADDING: f32 = 16.0;
+
+/// 6×4 右欄小標下 `rows` 列預報平均分配整欄高度時的列間距 (DIP)：
+/// 欄高扣掉小標與各列列高後，平均分給小標與各列之間的 `rows` 段間距（不小於 [`WIDE_ROW_GAP`]）。
+/// 左欄明細列以五列時的同一列距排列，與右欄最後三列逐列對齊。
+fn wide_row_gap(height_dip: f32, rows: usize) -> f32 {
+    let rows = rows.max(1);
+    let count = f32::from(u16::try_from(rows).unwrap_or(u16::MAX));
+    let column = height_dip - 2.0 * CARD_PADDING;
+    let caption = WIDE_CAPTION_SIZE * LINE_HEIGHT;
+    ((column - caption - count * WIDE_ROW_HEIGHT) / count).max(WIDE_ROW_GAP)
+}
+
+/// 估算文字列高用的行高倍數（相對字級）。
+const LINE_HEIGHT: f32 = 1.33;
+/// 4×4 預報列的列間距 (DIP)：列高約 21 + 15 = 約 36 DIP 列距。
+const LARGE_FORECAST_ROW_GAP: f32 = 15.0;
+/// 4×4 顯示體感／濕度／風速時的預報天數：少顯示一天，讓出的高度分到主氣溫區與明細列之間、
+/// 明細列與預報第一列之間（後者約加大 14 DIP，見 [`LARGE_FORECAST_GROW`]），兩個段落不再擠在一起。
+const LARGE_FORECAST_DAYS_WITH_DETAILS: usize = 4;
+/// 4×4 不顯示明細時的預報天數。
+const LARGE_FORECAST_DAYS: usize = 5;
+/// 4×4 顯示明細時預報清單的伸展係數（明細列前彈性間隔為 1）：明細列前的間隔另外多夾一個
+/// 根直欄列距，預報清單取兩倍份額，「主氣溫區→明細列」與「明細列→預報」兩段留白才大致相等。
+const LARGE_FORECAST_GROW: f32 = 2.0;
 
 /// 6×4 左欄「標籤 …… 數值」列：中間墊一個與預報列圖示等高的空白節點，
 /// 讓列高與右欄預報列一致（橫列預設兩端對齊，標籤靠左、數值靠右）。
@@ -621,18 +772,9 @@ fn aligned_detail_row(label: &str, value: String) -> UiNode {
         padding: 0.0,
         children: vec![
             UiNode::caption(label, 13.0, false),
-            UiNode::caption("", WIDE_ROW_ICON_SIZE, false),
+            UiNode::caption("", FORECAST_ICON_SIZE, false),
             body_text(value, 13.0),
         ],
-    }
-}
-
-/// 純圖示膠囊按鈕。
-fn symbol_button(action_id: &str, icon: &str) -> UiNode {
-    UiNode::Button {
-        action_id: action_id.to_string(),
-        label: String::new(),
-        icon: Some(icon.to_string()),
     }
 }
 
@@ -673,63 +815,67 @@ fn detail_row(label: &str, value: String, size: f32) -> UiNode {
     }
 }
 
-/// 由 1970-01-01 起算的天數換算西元年月日（Howard Hinnant `civil_from_days` 演算法）。
-const fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
-    (year, month, day)
-}
+/// 星期名稱（索引 `0` 為週一，與 [`weekday_from_days`] 一致）。
+const WEEKDAY_NAMES: [&str; 7] = ["週一", "週二", "週三", "週四", "週五", "週六", "週日"];
 
-/// 西元年月日換算為 1970-01-01 起算的天數（`days_from_civil` 演算法）。
-const fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// 將預報日期標籤（`05/02`、`5-2`、`2026-05-02`）轉為星期（`週六`）；
-/// 已是文字（`今天`、`週四`）或無法解析時原樣回傳。未帶年份者取最接近目前日期的年份。
-fn weekday_label(label: &str, now_ms: u64) -> String {
-    const NAMES: [&str; 7] = ["週日", "週一", "週二", "週三", "週四", "週五", "週六"];
-    let parts: Vec<i64> = label
-        .split(['/', '-'])
-        .map(|p| p.trim().parse::<i64>().unwrap_or(-1))
-        .collect();
-    let now_days = i64::try_from(now_ms / 86_400_000).unwrap_or(0);
-    let (now_year, now_month, _) = civil_from_days(now_days);
-    let (year, month, day) = match parts[..] {
-        [y, m, d] => (y, m, d),
-        [m, d] => {
-            let year = if m - now_month > 6 {
-                now_year - 1
-            } else if now_month - m > 6 {
-                now_year + 1
-            } else {
-                now_year
-            };
-            (year, m, d)
-        }
-        _ => return label.to_string(),
-    };
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || year < 1 {
-        return label.to_string();
+/// 本機「今天」（由 UNIX Epoch 起算的當地天數）；時間戳未知（`0`）時為 `None`。
+fn local_today(now_ms: u64, offset_minutes: i32) -> Option<i64> {
+    if now_ms == 0 {
+        return None;
     }
-    // 1970-01-01 為星期四（索引 4）
-    let idx = (days_from_civil(year, month, day) + 4).rem_euclid(7);
-    usize::try_from(idx)
-        .ok()
-        .and_then(|i| NAMES.get(i))
-        .map_or_else(|| label.to_string(), |name| (*name).to_string())
+    let seconds = i64::try_from(now_ms / 1_000).ok()? + i64::from(offset_minutes) * 60;
+    Some(seconds.div_euclid(86_400))
+}
+
+fn weekday_name(epoch_day: i64) -> &'static str {
+    WEEKDAY_NAMES
+        .get(weekday_from_days(epoch_day) as usize)
+        .copied()
+        .unwrap_or("")
+}
+
+/// 預報日期標籤（`05/02`、`5-2`、`2026-05-02`）換算為當地天數。
+///
+/// 未帶年份的 `MM/DD` 一律取「今天（含）之後最近的那一天」：12 月底看到 `01/02` 是明年，
+/// 不會被當成今年年初；不存在的日期（如平年 `02/29`）往後找最近的閏年。無法解析時為 `None`。
+fn label_epoch_day(label: &str, today: i64) -> Option<i64> {
+    let parts: Vec<&str> = label.trim().split(['/', '-']).collect();
+    match parts[..] {
+        [_, _, _] => parse_date(label),
+        [m, d] => {
+            let month = m.trim().parse::<u32>().ok()?;
+            let day = d.trim().parse::<u32>().ok()?;
+            if !(1..=12).contains(&month) || day == 0 || day > 31 {
+                return None;
+            }
+            let (year, _, _) = civil_from_days(today);
+            (year..=year + 8)
+                .filter(|&y| day <= days_in_month(y, month))
+                .map(|y| days_from_civil(y, month, day))
+                .find(|&candidate| candidate >= today)
+        }
+        _ => None,
+    }
+}
+
+/// 預報第 `index` 列（今天為 `0`）的日期標籤：第 0 列為「今天」，其餘為星期（`週六`）。
+///
+/// 預報資料逐日排列，第 `index` 列必是今天之後第 `index` 天：標籤的日期無法可靠換算、
+/// 或與該天不符（資料過期、示範資料的日期不連續）時，一律以「今天 + `index`」推算星期，
+/// 不會出現週五之後直接跳到週日的情況。時間戳未知時才退回標籤本身。
+fn forecast_day_label(index: usize, label: &str, today: Option<i64>) -> String {
+    let Some(today) = today else {
+        return parse_date(label)
+            .map_or_else(|| label.to_string(), |d| weekday_name(d).to_string());
+    };
+    if index == 0 {
+        return "今天".to_string();
+    }
+    let expected = today + i64::try_from(index).unwrap_or(0);
+    let day = label_epoch_day(label, today)
+        .filter(|&d| d == expected)
+        .unwrap_or(expected);
+    weekday_name(day).to_string()
 }
 
 impl Widget for WeatherWidget {
@@ -779,12 +925,52 @@ impl Widget for WeatherWidget {
         }
     }
 
+    fn on_render_flat(&self, ctx: &FrameContext) -> Vec<deskkit_sdk::FlatUiNode> {
+        let mut nodes = self.on_render(ctx).to_flat_nodes();
+        if ctx.size == WidgetSize::Large4x4 {
+            // 4×4 預報清單（根直欄最後一個子節點）靠底分佈，最後一列貼齊底部內距
+            if let Some(forecast) = nodes.iter_mut().rev().find(|n| n.parent == Some(0)) {
+                forecast.style.justify = JustifyMode::End;
+                if self.show_details {
+                    forecast.style.flex_grow = LARGE_FORECAST_GROW;
+                }
+            }
+        }
+        if ctx.size == WidgetSize::XLarge6x4 {
+            // 6×4 右欄（根橫列最後一欄）靠底分佈：末列貼齊底部內距，小標落在頂端內距處
+            if let Some(right) = nodes.iter_mut().rev().find(|n| n.parent == Some(0)) {
+                right.style.justify = JustifyMode::End;
+            }
+        }
+        // 主氣溫旁圖示的包裝直欄不伸展（否則會搶走同列描述欄或彈性間隔的寬度）
+        let hero_wrappers: Vec<u32> = nodes
+            .iter()
+            .filter(|n| matches!(n.kind, FlatNodeKind::Image { .. }))
+            .filter_map(|n| n.parent)
+            .collect();
+        for node in &mut nodes {
+            if hero_wrappers.contains(&node.id) && matches!(node.kind, FlatNodeKind::VStack) {
+                node.style.flex_grow = 0.0;
+            }
+        }
+        if ctx.size == WidgetSize::Small2x2 {
+            // 2×2 標題列頂端對齊：城市標題維持在左上 16 DIP 內距處，不因右側較高的圖示被置中而下移
+            if let Some(header) = nodes
+                .iter_mut()
+                .find(|n| n.parent == Some(0) && matches!(n.kind, FlatNodeKind::HStack))
+            {
+                header.style.align = AlignMode::Start;
+            }
+        }
+        nodes
+    }
+
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
         match ctx.size {
             WidgetSize::Small2x2 => self.render_small(),
             WidgetSize::Medium4x2 => self.render_medium(ctx.timestamp_ms),
             WidgetSize::Large4x4 => self.render_large(ctx.timestamp_ms),
-            WidgetSize::XLarge6x4 => self.render_xlarge(ctx.timestamp_ms),
+            WidgetSize::XLarge6x4 => self.render_xlarge(ctx.timestamp_ms, ctx.height_dip),
         }
     }
 }
@@ -798,23 +984,281 @@ mod tests {
     use super::*;
 
     fn assert_inline_icons(wide: &[deskkit_sdk::FlatUiNode], medium: &[deskkit_sdk::FlatUiNode]) {
-        // 主氣溫旁為行內天氣圖示（22 字級、天氣語意色），不使用帶底色方塊的圖片節點
+        // 主氣溫旁為 44 DIP 天氣圖示（圖片節點 `@44`、天氣語意色），全卡只有這一個圖片節點；
+        // 包在不伸展的直欄內，與數字視覺中心置中
         assert!(
-            !wide
-                .iter()
-                .any(|n| matches!(&n.kind, deskkit_sdk::FlatNodeKind::Image { .. }))
+            wide.iter()
+                .any(|n| matches!(n.kind, deskkit_sdk::FlatNodeKind::VStack)
+                    && n.style.flex_grow.abs() < 0.01
+                    && wide.iter().any(|c| c.parent == Some(n.id)
+                        && matches!(c.kind, deskkit_sdk::FlatNodeKind::Image { .. })))
         );
-        assert!(wide.iter().any(|n| matches!(
-            &n.kind,
-            deskkit_sdk::FlatNodeKind::Text { content, size, color: SemanticColor::Warning, .. }
-                if content == "[sun]" && (*size - 22.0).abs() < 0.01
-        )));
-        // 4x2：預報圖示字級 14.5（行內圖示約 16 DIP）
-        assert!(medium.iter().any(|n| matches!(
+        let images: Vec<&str> = wide
+            .iter()
+            .filter_map(|n| match &n.kind {
+                deskkit_sdk::FlatNodeKind::Image { asset_id, .. } => Some(asset_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images, ["icon:sun:warning:plain@44"]);
+        // 4x2 與 6x4：預報圖示一律字級 16（行內圖示方框約 18 DIP）；
+        // 4x2 左欄另有一個與天氣描述同字級（13）的目前天氣圖示，不屬於預報列
+        let forecast_medium: Vec<deskkit_sdk::FlatUiNode> = medium
+            .iter()
+            .filter(|n| {
+                !matches!(&n.kind, deskkit_sdk::FlatNodeKind::Text { size, .. } if (*size - 13.0).abs() < 0.01)
+            })
+            .cloned()
+            .collect();
+        for flat in [wide, forecast_medium.as_slice()] {
+            let sizes: Vec<f32> = flat
+                .iter()
+                .filter_map(|n| match &n.kind {
+                    deskkit_sdk::FlatNodeKind::Text { content, size, .. }
+                        if content.starts_with('[') && content.ends_with(']') =>
+                    {
+                        Some(*size)
+                    }
+                    _ => None,
+                })
+                .collect();
+            // 測試資料共 3 天：4x2 預報自明天起只剩 2 列
+            assert!(sizes.len() >= 2, "{sizes:?}");
+            assert!(
+                sizes
+                    .iter()
+                    .all(|s| (s - FORECAST_ICON_SIZE).abs() < 0.01 && (s * 1.12 - 18.0).abs() < 0.2),
+                "{sizes:?}"
+            );
+        }
+    }
+
+    /// 2x2：標題列（頂端對齊）左為城市、右上角為 28 DIP 天氣圖示；主氣溫下只有描述與高低溫。
+    fn assert_small_header(small: &[deskkit_sdk::FlatUiNode]) {
+        assert!(matches!(small[1].kind, deskkit_sdk::FlatNodeKind::HStack));
+        assert_eq!(small[1].style.align, AlignMode::Start);
+        assert!(matches!(
+            &small[2].kind,
+            deskkit_sdk::FlatNodeKind::Text { content, size, .. }
+                if content == "東京" && (*size - 13.0).abs() < 0.01
+        ));
+        assert!(small.iter().any(|n| n.parent == Some(1)
+            && matches!(
+                &n.kind,
+                deskkit_sdk::FlatNodeKind::Image { asset_id, .. } if asset_id == "icon:sun:warning:plain@28"
+            )));
+        let small_texts: Vec<&str> = small
+            .iter()
+            .filter_map(|n| match &n.kind {
+                deskkit_sdk::FlatNodeKind::Text { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(small_texts, ["東京", "21°", "晴朗", "最高 24°  最低 15°"]);
+    }
+
+    /// 4x4 / 6x4 的預報與明細都貼齊卡片底部內距，上下留白一致。
+    fn assert_bottom_anchored(large: &[deskkit_sdk::FlatUiNode], wide: &[deskkit_sdk::FlatUiNode]) {
+        // 4x4：預報清單是根直欄最後一個子節點，靠底分佈（最後一列貼齊底部內距）
+        let forecast = large.iter().rev().find(|n| n.parent == Some(0));
+        assert!(
+            forecast.is_some_and(|n| matches!(n.kind, deskkit_sdk::FlatNodeKind::VStack)
+                && n.style.justify == JustifyMode::End
+                && (n.style.gap - LARGE_FORECAST_ROW_GAP).abs() < 0.01)
+        );
+        // 6x4：根橫列直接是兩個拉滿卡片高度的直欄，預報與明細一起貼齊底部內距
+        assert!(matches!(wide[0].kind, deskkit_sdk::FlatNodeKind::HStack));
+        assert_eq!(
+            wide.iter()
+                .filter(
+                    |n| n.parent == Some(0) && matches!(n.kind, deskkit_sdk::FlatNodeKind::VStack)
+                )
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn large_details_and_forecast_have_room_between_them() {
+        let ctx = FrameContext::for_size(WidgetSize::Large4x4, ThemeMode::Dark, 1.0);
+        let forecast_rows = |flat: &[deskkit_sdk::FlatUiNode]| {
+            let list = flat
+                .iter()
+                .rev()
+                .find(|n| n.parent == Some(0))
+                .map(|n| n.id);
+            flat.iter().filter(|n| n.parent == list).count()
+        };
+        // 顯示明細：預報少一天（4 列），明細列前的彈性間隔與預報清單以 1 : 2 分配讓出的高度
+        let mut w = WeatherWidget::default();
+        let flat = w.on_render_flat(&ctx);
+        assert_eq!(forecast_rows(&flat), LARGE_FORECAST_DAYS_WITH_DETAILS);
+        assert!(
+            flat.iter()
+                .rev()
+                .find(|n| n.parent == Some(0))
+                .is_some_and(|n| (n.style.flex_grow - LARGE_FORECAST_GROW).abs() < 0.01)
+        );
+        let root_kinds: Vec<&deskkit_sdk::FlatNodeKind> = flat
+            .iter()
+            .filter(|n| n.parent == Some(0))
+            .map(|n| &n.kind)
+            .collect();
+        assert!(matches!(
+            root_kinds[..],
+            [
+                deskkit_sdk::FlatNodeKind::HStack,
+                deskkit_sdk::FlatNodeKind::HStack,
+                deskkit_sdk::FlatNodeKind::Spacer,
+                deskkit_sdk::FlatNodeKind::HStack,
+                deskkit_sdk::FlatNodeKind::VStack,
+            ]
+        ));
+        // 預報各列的天氣圖示方框一致（字級 16，約 18 DIP）
+        assert!(flat.iter().any(|n| matches!(
             &n.kind,
             deskkit_sdk::FlatNodeKind::Text { content, size, .. }
-                if content.starts_with('[') && content.ends_with(']') && *size * 1.12 >= 16.0
+                if content == "[cloud]" && (*size - FORECAST_ICON_SIZE).abs() < 0.01
         )));
+        // 不顯示明細：沒有明細列，預報維持 5 天
+        assert!(w.on_config_changed("show_details = false").is_ok());
+        let flat = w.on_render_flat(&ctx);
+        assert_eq!(forecast_rows(&flat), LARGE_FORECAST_DAYS);
+        assert!(
+            !flat
+                .iter()
+                .any(|n| n.parent == Some(0) && matches!(n.kind, deskkit_sdk::FlatNodeKind::Spacer))
+        );
+    }
+
+    /// 2026-12-18（週五）的當地天數。
+    fn dec_18() -> i64 {
+        days_from_civil(2026, 12, 18)
+    }
+
+    #[test]
+    fn month_day_labels_resolve_to_the_nearest_day_on_or_after_today() {
+        let today = dec_18();
+        assert_eq!(label_epoch_day("12/18", today), Some(today));
+        assert_eq!(label_epoch_day("12/19", today), Some(today + 1));
+        // 跨年：12 月底看到的 01/02 是明年，不是今年年初
+        assert_eq!(
+            label_epoch_day("01/02", today),
+            Some(days_from_civil(2027, 1, 2))
+        );
+        assert_eq!(
+            label_epoch_day("1-2", today),
+            Some(days_from_civil(2027, 1, 2))
+        );
+        // 已過去的 12/10 解析為明年，因此與「今天 + i」不符
+        assert_eq!(
+            label_epoch_day("12/10", today),
+            Some(days_from_civil(2027, 12, 10))
+        );
+        // 平年沒有 2/29：取最近的閏年
+        assert_eq!(
+            label_epoch_day("02/29", today),
+            Some(days_from_civil(2028, 2, 29))
+        );
+        assert_eq!(
+            label_epoch_day("2026-12-20", today),
+            Some(days_from_civil(2026, 12, 20))
+        );
+        assert_eq!(label_epoch_day("13/01", today), None);
+        assert_eq!(label_epoch_day("明天", today), None);
+    }
+
+    #[test]
+    fn forecast_rows_follow_today_plus_index() {
+        let today = Some(dec_18());
+        // 正常資料：今天、週六、週日、週一
+        let labels: Vec<String> = ["今天", "12/19", "12/20", "12/21"]
+            .iter()
+            .enumerate()
+            .map(|(i, l)| forecast_day_label(i, l, today))
+            .collect();
+        assert_eq!(labels, vec!["今天", "週六", "週日", "週一"]);
+        // 示範資料日期與今天不連續（停在 12/10 那週）：仍以今天 + i 推算，週五之後是週六
+        let stale: Vec<String> = ["今天", "12/12", "12/13", "週四", "明天"]
+            .iter()
+            .enumerate()
+            .map(|(i, l)| forecast_day_label(i, l, today))
+            .collect();
+        assert_eq!(stale, vec!["今天", "週六", "週日", "週一", "週二"]);
+        // 跨年：12/30（週三）起的預報
+        let new_year = Some(days_from_civil(2026, 12, 30));
+        let across: Vec<String> = ["今天", "12/31", "01/01", "01/02"]
+            .iter()
+            .enumerate()
+            .map(|(i, l)| forecast_day_label(i, l, new_year))
+            .collect();
+        assert_eq!(across, vec!["今天", "週四", "週五", "週六"]);
+        // 時間戳未知：退回標籤本身（完整日期仍換算星期）
+        assert_eq!(forecast_day_label(1, "2026-12-19", None), "週六");
+        assert_eq!(forecast_day_label(1, "明天", None), "明天");
+    }
+
+    /// 4×2：左側摘要已有今天的最高／最低溫，右側預報自明天起列出 4 天；4×4 / 6×4 仍自今天起。
+    #[test]
+    fn medium_forecast_starts_tomorrow() {
+        let w = WeatherWidget::default();
+        assert_eq!(
+            labels_of(&w, WidgetSize::Medium4x2),
+            ["週六", "週日", "週一", "週二"]
+        );
+        for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+            assert_eq!(
+                labels_of(&w, size).first().map(String::as_str),
+                Some("今天")
+            );
+        }
+        // 只有今天一天的資料：仍列今天，右欄不留白
+        let mut single = WeatherWidget::default();
+        single.data.daily.truncate(1);
+        assert_eq!(labels_of(&single, WidgetSize::Medium4x2), ["今天"]);
+    }
+
+    /// 卡面上「今天」與星期標籤（依版面順序），時間為 2026-12-18（週五）台北。
+    fn labels_of(w: &WeatherWidget, size: WidgetSize) -> Vec<String> {
+        let mut ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+        ctx.timestamp_ms = u64::try_from(dec_18() * 86_400_000).unwrap_or(0);
+        w.on_render_flat(&ctx)
+            .into_iter()
+            .filter_map(|n| match n.kind {
+                deskkit_sdk::FlatNodeKind::Text { content, .. }
+                    if content == "今天" || content.starts_with('週') =>
+                {
+                    Some(content)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn today_follows_host_timezone() {
+        // 2026-12-17 20:00 UTC：台北已是 12/18，UTC-5 仍是 12/17
+        let ms = u64::try_from(dec_18() * 86_400_000 - 4 * 3_600_000).unwrap_or(0);
+        assert_eq!(local_today(ms, 480), Some(dec_18()));
+        assert_eq!(local_today(ms, -300), Some(dec_18() - 1));
+        assert_eq!(local_today(0, 480), None);
+        let mut w = WeatherWidget::default();
+        assert!(w.on_init("host_tz_offset_min=-300").is_ok());
+        assert_eq!(w.local_offset_minutes, -300);
+        let mut ctx = FrameContext::for_size(WidgetSize::Large4x4, ThemeMode::Dark, 1.0);
+        ctx.timestamp_ms = ms;
+        let texts: Vec<String> = w
+            .on_render_flat(&ctx)
+            .into_iter()
+            .filter_map(|n| match n.kind {
+                deskkit_sdk::FlatNodeKind::Text { content, .. } => Some(content),
+                _ => None,
+            })
+            .collect();
+        // 12/17 為週四：預設資料的「明天」「後天」列改顯示週五、週六
+        assert!(texts.contains(&"週五".to_string()), "{texts:?}");
+        assert!(texts.contains(&"週六".to_string()), "{texts:?}");
+        assert!(!texts.contains(&"明天".to_string()), "{texts:?}");
     }
 
     #[test]
@@ -839,14 +1283,8 @@ mod tests {
             assert!(!flat.is_empty(), "size {size:?} must render nodes");
         }
 
-        // 2026-12-10（週四）為基準：未帶年份的日期取最接近的年份後換算星期
+        // 2026-12-10 08:00 台北（週四）
         let now_ms = 1_796_860_800_000_u64;
-        assert_eq!(weekday_label("12/10", now_ms), "週四");
-        assert_eq!(weekday_label("12/12", now_ms), "週六");
-        assert_eq!(weekday_label("01/01", now_ms), "週五"); // 跨年：2027-01-01
-        assert_eq!(weekday_label("2026-05-02", now_ms), "週六");
-        assert_eq!(weekday_label("今天", now_ms), "今天");
-        assert_eq!(weekday_label("週四", now_ms), "週四");
 
         let texts_and_bars = |w: &WeatherWidget, size: WidgetSize| {
             let mut ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.5);
@@ -874,13 +1312,9 @@ mod tests {
                     .iter()
                     .any(|n| matches!(&n.kind, deskkit_sdk::FlatNodeKind::ProgressBar { .. }))
             );
-            // 重新整理鈕各尺寸皆保留
-            assert!(flat.iter().any(|n| matches!(
-                &n.kind,
-                deskkit_sdk::FlatNodeKind::Button { action_id, .. } if action_id == "sync_weather"
-            )));
         }
-        // 各尺寸卡面至多一顆按鈕（重新整理）；單位與外觀切換不上卡面，動作仍保留
+        // 各尺寸卡面都不放按鈕（重新整理、單位與外觀切換皆不上卡面，動作仍保留）；
+        // 標題為根節點下第一個純文字（或標題列內唯一的文字），與其他卡片同高
         for size in [
             WidgetSize::Small2x2,
             WidgetSize::Medium4x2,
@@ -888,23 +1322,41 @@ mod tests {
             WidgetSize::XLarge6x4,
         ] {
             let flat = texts_and_bars(&w, size);
-            assert!(flat.iter().all(|n| match &n.kind {
-                deskkit_sdk::FlatNodeKind::Button { action_id, .. } => action_id == "sync_weather",
-                _ => true,
-            }));
+            assert!(
+                !flat
+                    .iter()
+                    .any(|n| matches!(&n.kind, deskkit_sdk::FlatNodeKind::Button { .. })),
+                "{size:?}"
+            );
         }
-        // 6x4：預報列與明細列以固定列距排列（不以彈性間隔逐列拉開）：
-        // 除三列預報各自列內的一個間隔外，只有標題列、主氣溫列、明細區頂端與預報欄頂端
-        // 各一個彈性間隔；圖示 18 字級
+        assert_small_header(&texts_and_bars(&w, WidgetSize::Small2x2));
+        // 6x4：預報列與明細列以計算出的固定列距排列（不以彈性間隔逐列拉開）：
+        // 除三列預報各自列內的一個間隔外，只有標題列、主氣溫列、主圖示包裝直欄與明細區頂端
+        // 各一個彈性間隔；圖示 16 字級（方框約 18 DIP）
         let wide = texts_and_bars(&w, WidgetSize::XLarge6x4);
         let spacers = wide
             .iter()
             .filter(|n| matches!(n.kind, deskkit_sdk::FlatNodeKind::Spacer))
             .count();
         assert_eq!(spacers, 4 + 3);
+        // 6x4 右欄靠底分佈、第一個子節點就是小標（與左上城市標題同列，不留頂端空白）
+        let right = wide.iter().rev().find(|n| n.parent == Some(0));
+        assert!(right.is_some_and(|n| n.style.justify == JustifyMode::End));
+        assert!(
+            wide.iter()
+                .find(|n| n.parent == right.map(|r| r.id))
+                .is_some_and(|n| matches!(
+                    &n.kind,
+                    deskkit_sdk::FlatNodeKind::Text { content, .. } if content == "5 日預報"
+                ))
+        );
+        // 五列時左右欄列距一致（明細列與預報最後三列逐列對齊），且大於舊的 21 DIP
+        let five = wide_row_gap(336.0, WIDE_FORECAST_DAYS);
+        assert!(five > WIDE_ROW_GAP && wide_row_gap(336.0, 3) > five);
         assert_inline_icons(&wide, &texts_and_bars(&w, WidgetSize::Medium4x2));
         // 4x4：體感／濕度／風速為溫度區下方一列三欄（標籤 11 DIP、數值 13 DIP）
         let large = texts_and_bars(&w, WidgetSize::Large4x4);
+        assert_bottom_anchored(&large, &wide);
         assert!(large.iter().any(|n| matches!(
             &n.kind,
             deskkit_sdk::FlatNodeKind::Text { content, size, .. }
@@ -918,9 +1370,10 @@ mod tests {
         assert!(wide.iter().any(|n| matches!(
             &n.kind,
             deskkit_sdk::FlatNodeKind::Text { content, size, .. }
-                if content == "[sun]" && (*size - 18.0).abs() < 0.01
+                if content == "[sun]" && (*size - FORECAST_ICON_SIZE).abs() < 0.01
         )));
 
+        assert!(w.on_action("sync_weather"));
         assert!(w.on_action("toggle_unit"));
         assert_eq!(w.format_temp(20), "68°");
         assert!(w.on_action("cycle_style"));

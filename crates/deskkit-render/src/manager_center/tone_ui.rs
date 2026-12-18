@@ -605,7 +605,8 @@ unsafe fn draw_opacity_track(
     Ok(())
 }
 
-/// 繪製 Apple 圓形滑桿拇指（柔影、純白圓鈕、微邊框與色相核點）。
+/// 繪製 Apple 圓形滑桿拇指（柔影、純白圓鈕、微邊框與色相核點）。`muted` 時（該列目前沒有作用）
+/// 圓鈕改為淡灰、影子變淡，與標籤、軌道一起呈現停用狀態。
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_slider_thumb(
     ctx: &ID2D1DeviceContext,
@@ -613,9 +614,9 @@ unsafe fn draw_slider_thumb(
     cy: f32,
     kind: ToneSliderKind,
     tone: WidgetToneConfig,
-    is_hovered: bool,
-    is_dragging: bool,
+    (is_hovered, is_dragging): (bool, bool),
     dark_ui: bool,
+    muted: bool,
 ) -> Result<(), RenderError> {
     let thumb_r = if is_dragging {
         SLIDER_THUMB_R + 0.8
@@ -624,10 +625,17 @@ unsafe fn draw_slider_thumb(
     } else {
         SLIDER_THUMB_R
     };
-    let shadow_col = if dark_ui {
-        ColorRgba::new(0.0, 0.0, 0.0, 0.44)
-    } else {
-        ColorRgba::new(0.0, 0.0, 0.0, 0.20)
+    let shadow_alpha = match (dark_ui, muted) {
+        (true, false) => 0.44,
+        (false, false) => 0.20,
+        (true, true) => 0.18,
+        (false, true) => 0.08,
+    };
+    let shadow_col = ColorRgba::new(0.0, 0.0, 0.0, shadow_alpha);
+    let knob_col = match (dark_ui, muted) {
+        (_, false) => ColorRgba::new(1.0, 1.0, 1.0, 0.99),
+        (true, true) => ColorRgba::new(0.56, 0.57, 0.61, 1.0),
+        (false, true) => ColorRgba::new(0.97, 0.97, 0.98, 1.0),
     };
     let rim_col = if dark_ui {
         ColorRgba::new(0.0, 0.0, 0.0, 0.25)
@@ -651,10 +659,7 @@ unsafe fn draw_slider_thumb(
             radiusX: thumb_r,
             radiusY: thumb_r,
         };
-        ctx.FillEllipse(
-            &raw const thumb,
-            &solid(ctx, ColorRgba::new(1.0, 1.0, 1.0, 0.99))?,
-        );
+        ctx.FillEllipse(&raw const thumb, &solid(ctx, knob_col)?);
         ctx.DrawEllipse(&raw const thumb, &solid(ctx, rim_col)?, 0.8, None);
 
         if matches!(kind, ToneSliderKind::Hue) {
@@ -743,6 +748,15 @@ unsafe fn paint_slider_row(
         colors.accent
     };
 
+    // 色相目前沒有作用（未著色、霜白或石墨）：標籤改次要色、軌道再淡一階（滑鈕照畫，
+    // 與未著色時的「著色強度」同一套停用樣式）；點選軌道仍可直接挑一個色相
+    let hue_idle = matches!(kind, ToneSliderKind::Hue)
+        && !(tone.enabled && !tone.is_frost_white() && !tone.is_graphite())
+        && !is_hovered;
+    // 整列停用（色相無作用，或未著色時的著色強度）：標籤、圓鈕與讀數一起變淡
+    let row_muted =
+        hue_idle || (matches!(kind, ToneSliderKind::Strength) && !tone.enabled && !is_hovered);
+
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
         draw_ui_text(
@@ -757,7 +771,12 @@ unsafe fn paint_slider_row(
                 right: track_left - 14.0,
                 bottom: y + SLIDER_ROW_H,
             },
-            colors.text_primary,
+            // 未著色時著色強度沒有作用：標籤與色相一樣改次要色（軌道已是灰色填色）
+            if row_muted {
+                colors.text_secondary
+            } else {
+                colors.text_primary
+            },
             0,
         )?;
 
@@ -767,10 +786,17 @@ unsafe fn paint_slider_row(
                 track_rect,
                 track_r,
                 dark_ui,
-                tone.enabled
+                if hue_idle {
+                    HueTrackState::Idle
+                } else if tone.enabled
                     && tone.strength_pct > 0
                     && !tone.is_frost_white()
-                    && !tone.is_graphite(),
+                    && !tone.is_graphite()
+                {
+                    HueTrackState::Active
+                } else {
+                    HueTrackState::Muted
+                },
             )?,
             ToneSliderKind::Strength => {
                 let rr = D2D1_ROUNDED_RECT {
@@ -819,9 +845,9 @@ unsafe fn paint_slider_row(
             cy,
             kind,
             tone,
-            is_hovered,
-            is_dragging,
+            (is_hovered, is_dragging),
             dark_ui,
+            row_muted,
         )?;
 
         let val_str = kind.format_value(tone);
@@ -837,22 +863,44 @@ unsafe fn paint_slider_row(
                 right: right_edge,
                 bottom: y + SLIDER_ROW_H,
             },
-            colors.text_secondary,
+            if row_muted {
+                ColorRgba {
+                    a: colors.text_secondary.a * 0.55,
+                    ..colors.text_secondary
+                }
+            } else {
+                colors.text_secondary
+            },
             2,
         )?;
     }
     Ok(())
 }
 
-/// 繪製 0°–360° 連續平滑色相光譜軌道（未啟用自訂著色時柔化為半飽和提示）。
+/// 色相光譜軌道的呈現狀態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HueTrackState {
+    /// 色相正在套用
+    Active,
+    /// 已著色但強度為零：柔化提示
+    Muted,
+    /// 色相目前沒有作用（未著色、霜白或石墨）：明顯淡化、不畫滑鈕
+    Idle,
+}
+
+/// 繪製 0°–360° 連續平滑色相光譜軌道（未套用色相時依狀態淡化）。
 unsafe fn draw_hue_spectrum_track(
     ctx: &ID2D1DeviceContext,
     rect: D2D_RECT_F,
     radius: f32,
     dark_ui: bool,
-    active: bool,
+    state: HueTrackState,
 ) -> Result<(), RenderError> {
-    let alpha = if active { 1.0 } else { 0.52 };
+    let alpha = match state {
+        HueTrackState::Active => 1.0,
+        HueTrackState::Muted => 0.52,
+        HueTrackState::Idle => 0.28,
+    };
     let stops = [
         D2D1_GRADIENT_STOP {
             position: 0.0,

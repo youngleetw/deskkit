@@ -75,7 +75,7 @@ impl ThemePalette {
                 surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.10),
                 surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.70),
                 surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.38),
-                surface_edge_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.04),
+                surface_edge_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.025),
                 shadow_alpha: 0.16,
 
                 separator: ColorRgba::new(0.235, 0.235, 0.263, 0.14),
@@ -97,11 +97,13 @@ impl ThemePalette {
             ThemeMode::Dark => Self {
                 surface_bg: ColorRgba::new(0.105, 0.105, 0.118, 0.975),
                 surface_bg_fallback: ColorRgba::new(0.11, 0.11, 0.122, 0.94),
-                surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.065),
-                surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.17),
-                surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.045),
+                // 深色卡片的外緣只留一道很淡的光線：太亮會像描了白邊的厚板，失去沉在桌面裡的感覺
+                surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.052),
+                surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.115),
+                surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.04),
                 surface_edge_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.32),
-                shadow_alpha: 0.34,
+                // 深色桌布上投影太濃會像一圈暗暈：比淺色略重即可
+                shadow_alpha: 0.28,
 
                 separator: ColorRgba::new(1.0, 1.0, 1.0, 0.10),
                 button_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.12),
@@ -111,7 +113,8 @@ impl ThemePalette {
                 text_primary: ColorRgba::new(1.0, 1.0, 1.0, 0.96),
                 text_secondary: ColorRgba::new(0.92, 0.92, 0.96, 0.62),
                 gauge_track: ColorRgba::new(1.0, 1.0, 1.0, 0.13),
-                gauge_track_tint_alpha: 0.22,
+                // 深色卡上的語意色底軌：太淡會讓圓環只剩一段弧、看不出總長
+                gauge_track_tint_alpha: 0.30,
                 accent: ColorRgba::new(0.039, 0.518, 1.0, 1.0),
                 success: ColorRgba::new(0.188, 0.82, 0.345, 1.0),
                 warning: ColorRgba::new(1.0, 0.624, 0.039, 1.0),
@@ -207,6 +210,28 @@ impl ThemePalette {
             SemanticColor::Warning => self.warning,
             SemanticColor::Danger => self.danger,
         }
+    }
+
+    /// 語意色用於「文字」時的實際色彩。
+    ///
+    /// 淺色卡面上，系統綠／橘／紅當小字只有約 2.2:1 的對比，比照 Apple 的無障礙版本
+    /// （#248A3D、約 #9E5A00、#D70015）壓暗；圓環、進度條、折線等圖形仍用 [`Self::resolve_semantic`] 的亮色。
+    /// 深色卡面、高對比與文字為淺色的著色卡面不變。
+    #[must_use]
+    pub fn resolve_text_semantic(self, semantic: SemanticColor) -> ColorRgba {
+        let base = self.resolve_semantic(semantic);
+        let light_surface = self.text_primary.r + self.text_primary.g + self.text_primary.b < 1.5;
+        if self.high_contrast || !light_surface {
+            return base;
+        }
+        let (r, g, b) = match semantic {
+            SemanticColor::Success => (0.70, 0.70, 0.70),
+            // 偏棕的深橘（約 #9E5A00）：太紅會和台股上漲紅混淆
+            SemanticColor::Warning => (0.62, 0.62, 0.60),
+            SemanticColor::Danger => (0.84, 0.30, 0.45),
+            _ => return base,
+        };
+        ColorRgba::new(base.r * r, base.g * g, base.b * b, base.a)
     }
 
     /// 為語意色產生略微提亮的漸層高光色（用於圓環、進度條頂端與微光效果）。
@@ -828,5 +853,22 @@ mod tests {
     #[test]
     fn high_contrast_wcag_audit_passes_with_zero_issues() {
         assert_eq!(verify_high_contrast_palettes(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn light_cards_use_darker_semantic_text_colors() {
+        let light = ThemePalette::for_mode(ThemeMode::Light);
+        let text = light.resolve_text_semantic(SemanticColor::Success);
+        let graphic = light.resolve_semantic(SemanticColor::Success);
+        assert!(text.g < graphic.g * 0.75, "淺色卡面的綠色小字應壓暗");
+        assert_eq!(
+            light.resolve_text_semantic(SemanticColor::Primary),
+            light.resolve_semantic(SemanticColor::Primary)
+        );
+        let dark = ThemePalette::for_mode(ThemeMode::Dark);
+        assert_eq!(
+            dark.resolve_text_semantic(SemanticColor::Warning),
+            dark.resolve_semantic(SemanticColor::Warning)
+        );
     }
 }

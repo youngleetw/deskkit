@@ -73,62 +73,85 @@ impl Default for NetworkStatusWidget {
     }
 }
 
+/// 吞吐量數值的三位有效數字寫法 `(數值, 單位)`（與磁碟活動同一規則）。
+///
+/// `value` 為最小單位（`units[0]`）之前一級的原始量（位元組或位元），每 `base` 進一級單位；
+/// 數值四捨五入後達 1000 即改用下一級單位，因此整數部分至多三位。
+/// 小於 10 顯示兩位小數（`1.76`、`6.90`）、10–99.9 顯示一位小數（`12.3`）、
+/// 100 以上顯示整數（`645`）；恰為 0 時寫 `0`。
+fn three_sig_rate(value: f64, base: f64, units: [&'static str; 3]) -> (String, &'static str) {
+    let mut scaled = value.max(0.0) / base;
+    let mut idx = 0;
+    while idx + 1 < units.len() && scaled >= 999.5 {
+        scaled /= base;
+        idx += 1;
+    }
+    let number = if scaled <= 0.0 {
+        "0".to_string()
+    } else if scaled < 9.995 {
+        format!("{scaled:.2}")
+    } else if scaled < 99.95 {
+        format!("{scaled:.1}")
+    } else {
+        format!("{scaled:.0}")
+    };
+    (number, units[idx])
+}
+
 impl NetworkStatusWidget {
-    /// 依目前單位模式格式化網速（位元組速率 `KB/s`/`MB/s` 或位元速率 `Kbps`/`Mbps`）。
+    /// 依目前單位模式格式化網速（位元組速率 `KB/s`/`MB/s`/`GB/s` 或位元速率 `Kbps`/`Mbps`/`Gbps`），
+    /// 數值一律三位有效數字（見 [`three_sig_rate`]）。
     #[must_use]
     pub fn format_speed(&self, bytes_per_sec: u64) -> String {
+        let (number, unit) = self.compact_speed(bytes_per_sec);
+        format!("{number} {unit}")
+    }
+
+    /// 大數字用的精簡速率 `(數值, 單位)`：三位有效數字（如 `1.76`、`14.8`、`113`），
+    /// 數值至多 4 個字元，焦點數字在最小卡片也不會溢出。
+    fn compact_speed(&self, bytes_per_sec: u64) -> (String, &'static str) {
         #[allow(clippy::cast_precision_loss)]
+        let bytes = bytes_per_sec as f64;
         match self.unit {
-            SpeedUnit::BinaryBytesPerSec => {
-                let bps = bytes_per_sec as f64;
-                if bps >= 1024.0 * 1024.0 {
-                    format!("{:.2} MB/s", bps / (1024.0 * 1024.0))
-                } else {
-                    format!("{:.0} KB/s", bps / 1024.0)
-                }
-            }
+            SpeedUnit::BinaryBytesPerSec => three_sig_rate(bytes, 1024.0, ["KB/s", "MB/s", "GB/s"]),
             SpeedUnit::DecimalBitsPerSec => {
-                let bits = (bytes_per_sec as f64) * 8.0;
-                if bits >= 1_000_000.0 {
-                    format!("{:.2} Mbps", bits / 1_000_000.0)
-                } else {
-                    format!("{:.0} Kbps", bits / 1_000.0)
-                }
+                three_sig_rate(bytes * 8.0, 1000.0, ["Kbps", "Mbps", "Gbps"])
             }
         }
     }
 
-    /// 大數字用的精簡速率 `(數值, 單位)`：數值至多 4 個字元（如 `1.76`、`14.8`、`113`），
-    /// 確保焦點數字在最小卡片也不會溢出。
-    fn compact_speed(&self, bytes_per_sec: u64) -> (String, &'static str) {
-        #[allow(clippy::cast_precision_loss)]
-        let (value, unit) = match self.unit {
-            SpeedUnit::BinaryBytesPerSec => {
-                let bps = bytes_per_sec as f64;
-                if bps >= 1024.0 * 1024.0 {
-                    (bps / (1024.0 * 1024.0), "MB/s")
-                } else {
-                    (bps / 1024.0, "KB/s")
-                }
-            }
-            SpeedUnit::DecimalBitsPerSec => {
-                let bits = (bytes_per_sec as f64) * 8.0;
-                if bits >= 1_000_000.0 {
-                    (bits / 1_000_000.0, "Mbps")
-                } else {
-                    (bits / 1_000.0, "Kbps")
-                }
-            }
-        };
-        let is_small_unit = matches!(unit, "KB/s" | "Kbps");
-        let number = if is_small_unit || value >= 99.95 {
-            format!("{value:.0}")
-        } else if value >= 9.995 {
-            format!("{value:.1}")
-        } else {
-            format!("{value:.2}")
-        };
-        (number, unit)
+    /// 走勢圖時間窗內下載與上傳兩序列的最大值（每秒位元組）；尚無資料時為 `None`。
+    fn window_peak(&self) -> Option<u64> {
+        if self.rx_history.is_empty() && self.tx_history.is_empty() {
+            return None;
+        }
+        let peak = self
+            .rx_history
+            .iter()
+            .chain(self.tx_history.iter())
+            .fold(0.0_f32, f32::max);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Some(peak.max(0.0).round() as u64)
+    }
+
+    /// 走勢圖的刻度參考「峰值 3.62 MB/s」（11 DIP 次要色）：依峰值自動縮放的走勢圖頂端代表的速率；
+    /// 尚無資料時為 `None`。
+    fn peak_caption(&self) -> Option<UiNode> {
+        self.window_peak()
+            .map(|peak| UiNode::caption(format!("峰值 {}", self.format_speed(peak)), 11.0, true))
+    }
+
+    /// 以下載與上傳兩序列的共同最大值把一條歷史正規化至 `0.0..=1.0`（頂端同樣保留 15% 留白，
+    /// 與引擎自動縮放一致）：兩張分開的走勢圖因此共用同一刻度，與單一「峰值」標示相符。
+    fn shared_scale(&self, history: &RingBuffer<f32, HISTORY_LEN>) -> Vec<f32> {
+        let peak = self
+            .rx_history
+            .iter()
+            .chain(self.tx_history.iter())
+            .filter(|v| v.is_finite())
+            .fold(0.0_f32, f32::max);
+        let top = (peak * 1.15).max(0.001);
+        history.iter().map(|v| (v / top).clamp(0.0, 1.0)).collect()
     }
 
     fn apply_config(&mut self, config: &str) {
@@ -244,10 +267,32 @@ impl Widget for NetworkStatusWidget {
         }
     }
 
-    /// 含按鈕的標題列改為頂端對齊：標題文字不被按鈕高度往下推，與其他卡片的標題同高。
+    /// 4×4 / 6×4：複製鈕所在標題列的格線依卡片寬度分配（見 [`header_shares`]），複製鈕收成
+    /// 30 DIP 圓鍵並與標題垂直置中；6×4 左欄不伸展（寬度由定寬空白列決定，恰為半寬）。
     fn on_render_flat(&self, ctx: &FrameContext) -> Vec<FlatUiNode> {
         let mut flat = self.on_render(ctx).to_flat_nodes();
-        top_align_header_rows(&mut flat);
+        if matches!(ctx.size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4) {
+            fit_copy_key_header(&mut flat, ctx.size, ctx.width_dip);
+        }
+        if ctx.size == WidgetSize::XLarge6x4 {
+            let root = flat.first().map(|n| n.id);
+            if let Some(left) = flat.iter_mut().find(|n| root.is_some() && n.parent == root) {
+                left.style.flex_grow = 0.0;
+            }
+            // 左欄標題列頂端對齊：標題不被列尾墊高的空白文字撐高後往下置中，仍在左上 16 DIP 處
+            let title_row = flat
+                .iter()
+                .find(|n| {
+                    matches!(n.kind, FlatNodeKind::Text { weight: 600, size, .. } if (size - 13.0).abs() < 0.01)
+                })
+                .and_then(|n| n.parent);
+            if let Some(row) = flat
+                .iter_mut()
+                .find(|n| Some(n.id) == title_row && matches!(n.kind, FlatNodeKind::HStack))
+            {
+                row.style.align = AlignMode::Start;
+            }
+        }
         flat
     }
 
@@ -260,7 +305,7 @@ impl Widget for NetworkStatusWidget {
                 NetworkStyle::CompactCards => self.render_medium_cards(),
             },
             WidgetSize::Large4x4 => self.render_large(),
-            WidgetSize::XLarge6x4 => self.render_xlarge(),
+            WidgetSize::XLarge6x4 => self.render_xlarge(ctx.width_dip),
         }
     }
 }
@@ -268,6 +313,8 @@ impl Widget for NetworkStatusWidget {
 /// 速率大數字：數值後接約 0.45 倍字級、次要色的單位。
 ///
 /// 橫列只能垂直置中；字級夠大時在單位上方墊一個空白文字，把單位往下推到數字基線。
+/// 數字與單位的間距隨字級等比放大（約 0.15 倍字級、至少 5 DIP）：大字數字的字身留白較少，
+/// 固定間距會讓 52 DIP 的「1.76MB/s」看起來比 34 DIP 的「645 KB/s」更擠。
 fn speed_number(number: String, unit: &str, size: f32) -> UiNode {
     let unit_node = UiNode::caption(unit, (size * 0.45).round().max(11.0), false);
     let unit_slot = if size >= 33.0 {
@@ -280,7 +327,7 @@ fn speed_number(number: String, unit: &str, size: f32) -> UiNode {
         unit_node
     };
     UiNode::HStack {
-        gap: 5.0,
+        gap: (size * 0.15).max(5.0),
         padding: 0.0,
         children: vec![
             UiNode::Text {
@@ -297,39 +344,209 @@ fn speed_number(number: String, unit: &str, size: f32) -> UiNode {
     }
 }
 
-/// 把卡片第一列的標題列（複製鈕或 6×4 左欄墊高空白所在的橫列）改為頂端對齊。
+/// 下載或上傳其中一個方向的箭頭、方向色與名稱。
+#[derive(Debug, Clone, Copy)]
+struct Direction {
+    icon: &'static str,
+    color: SemanticColor,
+    label: &'static str,
+}
+
+/// ↓ 下載：強調藍（與磁碟活動的 ↓ 讀取同一方向色規則）。
+const DOWN: Direction = Direction {
+    icon: "[down]",
+    color: RX_COLOR,
+    label: "下載",
+};
+
+/// ↑ 上傳：成功綠（與磁碟活動的 ↑ 寫入同一方向色規則）。
+const UP: Direction = Direction {
+    icon: "[up]",
+    color: TX_COLOR,
+    label: "上傳",
+};
+
+/// 方向箭頭（11 DIP、方向色）。
+fn direction_arrow(direction: Direction) -> UiNode {
+    UiNode::Text {
+        content: direction.icon.to_string(),
+        size: 11.0,
+        weight: 600,
+        color: direction.color,
+        tabular_nums: false,
+        ellipsis: false,
+    }
+}
+
+/// 速率上方的標籤列：方向色箭頭 + 11 DIP 次要色方向名稱（靠左，寫法同磁碟活動）。
+fn direction_label(direction: Direction) -> UiNode {
+    UiNode::HStack {
+        gap: 4.0,
+        padding: 0.0,
+        children: vec![
+            direction_arrow(direction),
+            UiNode::caption(direction.label, 11.0, false),
+            UiNode::Spacer,
+        ],
+    }
+}
+
+/// 6×4 左右兩欄之間的間距 (DIP)：加上左欄右緣與右欄主體各 [`HEADER_LIFT`] 的內距，視覺間距為 20 DIP。
+const XLARGE_COLUMN_GAP: f32 = 8.0;
+
+/// 卡片內距 (DIP)：標題落在左上 16 DIP 內距處。
+const CARD_PADDING: f32 = 16.0;
+
+/// 複製鈕高出標題文字的一半 (DIP)：30 DIP 圓鍵與約 18 DIP 高的標題垂直置中時的上下差。
+const HEADER_LIFT: f32 = 6.0;
+
+/// 4×4 / 6×4 根節點的內距：比卡片內距少 [`HEADER_LIFT`]，讓複製圓鍵能與標題垂直置中；
+/// 其餘內容再包一層 [`HEADER_LIFT`] 內距，四邊仍落在 16 DIP 內距線上。
+const LIFTED_PADDING: f32 = CARD_PADDING - HEADER_LIFT;
+
+/// 標題列右上複製圓鍵的邊長 (DIP)：宿主純圖示鈕的最小寬度，與高度相同即為圓形。
+const COPY_KEY_DIP: f32 = 30.0;
+
+/// 標題區（含 IP 小字）與複製圓鍵之間的間距 (DIP)。
+const COPY_KEY_GAP: f32 = 8.0;
+
+/// 6×4 左欄標題列尾端空白文字的字級：該列約 24 DIP 高，與右欄 30 DIP 高的標題列（上移 6 DIP）同一底線。
+const XLARGE_TITLE_PAD_SIZE: f32 = 18.0;
+
+/// 6×4 左欄標題最多顯示的字元數：過長的 Wi-Fi 名稱不撐寬左欄（左欄恰為半寬才能算出右欄格線）。
+const XLARGE_TITLE_MAX_CHARS: usize = 24;
+
+/// 宿主量測空字串文字的寬度與字級之比（與字型無關），定寬空白列依此排滿指定寬度。
+const EMPTY_TEXT_WIDTH_RATIO: f32 = 1.1;
+
+/// 6×4 每欄的寬度 (DIP)：左欄由定寬空白列撐成這個寬度且不伸展，右欄取得其餘相同寬度。
+fn xlarge_column_width(card_width: f32) -> f32 {
+    ((card_width - 2.0 * LIFTED_PADDING - XLARGE_COLUMN_GAP) / 2.0).max(0.0)
+}
+
+/// 不可見的定寬空白列：一列空字串文字，寬度合計恰為 `width`（宿主量測空字串為 1.1 倍字級寬，
+/// 與字型無關）。放在 6×4 左欄當寬度下限：橫列中的直欄寬度依內容而定，左欄不伸展時就恰為此寬。
+fn width_strut(width: f32) -> UiNode {
+    let per_text = 11.0 * EMPTY_TEXT_WIDTH_RATIO;
+    let count = (width.max(1.0) / per_text).ceil().max(1.0);
+    let size = width.max(1.0) / (count * EMPTY_TEXT_WIDTH_RATIO);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let count = count as usize;
+    UiNode::HStack {
+        gap: 0.0,
+        padding: 0.0,
+        children: (0..count)
+            .map(|_| UiNode::caption("", size, false))
+            .collect(),
+    }
+}
+
+/// 4×4 / 6×4 標題列：單欄格線依序為（4×4 才有的左緣留白）、標題區、間距、複製圓鍵、右緣留白。
 ///
-/// 橫列預設垂直置中：列內有 30 DIP 高的按鈕時，17 DIP 高的標題會被往下推約 6.5 DIP，
-/// 與沒有按鈕的卡片標題不在同一高度。
-fn top_align_header_rows(flat: &mut [FlatUiNode]) {
-    let header_rows: Vec<u32> = flat
+/// 格線在橫列中只依伸展係數分配寬度，`on_render_flat` 依卡片寬度設定各格係數（見 [`header_shares`]），
+/// 複製鈕所在格恰為 [`COPY_KEY_DIP`] 寬而呈圓形；整列垂直置中，圓鍵與標題同一中線。
+fn key_header(title_area: Vec<UiNode>, leading_edge: bool) -> UiNode {
+    let cell = |children: Vec<UiNode>| UiNode::Grid {
+        columns: 1,
+        gap: 0.0,
+        padding: 0.0,
+        children,
+    };
+    let mut cells = Vec::with_capacity(5);
+    if leading_edge {
+        cells.push(cell(Vec::new()));
+    }
+    cells.push(cell(vec![UiNode::HStack {
+        gap: 8.0,
+        padding: 0.0,
+        children: title_area,
+    }]));
+    cells.push(cell(Vec::new()));
+    cells.push(cell(vec![symbol_button("copy_ip", "copy")]));
+    cells.push(cell(Vec::new()));
+    UiNode::HStack {
+        gap: 0.0,
+        padding: 0.0,
+        children: cells,
+    }
+}
+
+/// 標題列各格的伸展係數（格寬與係數成正比，總和即標題列寬度 DIP）。
+///
+/// 4×4 標題列橫跨整張卡片（五格）；6×4 標題列在右欄（四格，標題在左欄）。
+fn header_shares(size: WidgetSize, card_width: f32) -> Vec<f32> {
+    if size == WidgetSize::XLarge6x4 {
+        let row = xlarge_column_width(card_width);
+        vec![
+            (row - COPY_KEY_GAP - COPY_KEY_DIP - HEADER_LIFT).max(1.0),
+            COPY_KEY_GAP,
+            COPY_KEY_DIP,
+            HEADER_LIFT,
+        ]
+    } else {
+        let row = (card_width - 2.0 * LIFTED_PADDING).max(0.0);
+        vec![
+            HEADER_LIFT,
+            (row - 2.0 * HEADER_LIFT - COPY_KEY_GAP - COPY_KEY_DIP).max(1.0),
+            COPY_KEY_GAP,
+            COPY_KEY_DIP,
+            HEADER_LIFT,
+        ]
+    }
+}
+
+/// 依 [`header_shares`] 設定複製鈕所在標題列的格線係數，並讓格內的標題區橫列垂直置中
+/// （11 DIP 的 IP 小字與 13 DIP 標題同一中線）。
+fn fit_copy_key_header(flat: &mut [FlatUiNode], size: WidgetSize, card_width: f32) {
+    let key_cell = flat
         .iter()
-        .filter(|n| {
-            matches!(&n.kind, FlatNodeKind::Button { action_id, .. } if action_id == "copy_ip")
-                || matches!(&n.kind, FlatNodeKind::Text { content, .. } if content == TITLE_PAD)
-        })
-        .filter_map(|n| n.parent)
+        .find(
+            |n| matches!(&n.kind, FlatNodeKind::Button { action_id, .. } if action_id == "copy_ip"),
+        )
+        .and_then(|n| n.parent);
+    let Some(header) = flat
+        .iter()
+        .find(|n| Some(n.id) == key_cell)
+        .and_then(|n| n.parent)
+    else {
+        return;
+    };
+    let cells: Vec<u32> = flat
+        .iter()
+        .filter(|n| n.parent == Some(header))
+        .map(|n| n.id)
         .collect();
+    let mut shares = header_shares(size, card_width).into_iter();
     for node in flat.iter_mut() {
-        if header_rows.contains(&node.id) && matches!(node.kind, FlatNodeKind::HStack) {
-            node.style.align = AlignMode::Start;
+        if node.parent == Some(header) {
+            if let Some(share) = shares.next() {
+                node.style.flex_grow = share;
+            }
+        } else if node.parent.is_some_and(|p| cells.contains(&p))
+            && matches!(node.kind, FlatNodeKind::HStack)
+        {
+            node.style.align = AlignMode::Center;
         }
     }
 }
 
-/// 6×4 左欄標題列尾端的空白：與右欄按鈕等高，左右兩欄首列因此等高。
-const TITLE_PAD: &str = " ";
+/// 6×4 下載與上傳速率的字級：兩條通道等高並列，數值同字級（同 4×2 / 4×4）。
+const XLARGE_SPEED_SIZE: f32 = 44.0;
 
-/// 把 11 DIP 小字墊成與 13 DIP 標題同高的一格：標題列頂端對齊時，小字仍與標題文字垂直置中。
-fn title_line(node: UiNode) -> UiNode {
-    UiNode::HStack {
-        gap: 0.0,
-        padding: 0.0,
-        children: vec![node, UiNode::caption("", 13.0, false)],
-    }
-}
+/// 6×4 兩條通道之間的間距 (DIP)：左欄速率區塊與右欄走勢圖用同一間距，上下緣才對齊。
+const XLARGE_LANE_GAP: f32 = 16.0;
 
-/// 純圖示膠囊按鈕。
+/// 6×4 右欄標題列與走勢圖之間的間距 (DIP)：左欄標題列約 24 DIP 高、其下間距 16，右欄標題列
+/// 30 DIP 高（上移 6 DIP）、走勢圖外框另有 6 DIP 內距，間距 10 時兩欄的第一條通道同一上緣。
+const XLARGE_RIGHT_GAP: f32 = 10.0;
+
+/// 下載走勢的語意色（強調藍，與 4×2「速度」樣式一致）。
+const RX_COLOR: SemanticColor = SemanticColor::Accent;
+
+/// 上傳走勢的語意色（成功綠，與合併走勢圖的次折線同色）。
+const TX_COLOR: SemanticColor = SemanticColor::Success;
+
+/// 純圖示按鈕（4×4 / 6×4 標題列的複製鈕，格寬 30 DIP 時為圓鍵）。
 fn symbol_button(action_id: &str, icon: &str) -> UiNode {
     UiNode::Button {
         action_id: action_id.to_string(),
@@ -361,6 +578,11 @@ fn stat_row(label: &str, value: String) -> UiNode {
 impl NetworkStatusWidget {
     /// 標題：連線類型或 Wi-Fi 名稱（純文字、不帶前置圖示，也不以 IP 位址作為標題）。
     fn title_node(&self) -> UiNode {
+        self.title_clipped(usize::MAX)
+    }
+
+    /// 標題，名稱超過 `max_chars` 個字元時截短並加「…」。
+    fn title_clipped(&self, max_chars: usize) -> UiNode {
         let lower = self.interface_name.to_ascii_lowercase();
         let is_wifi = self.wifi_ssid.is_some()
             || lower.contains("wi-fi")
@@ -378,8 +600,15 @@ impl NetworkStatusWidget {
         } else {
             self.interface_name.clone()
         };
+        let content = if name.chars().count() > max_chars {
+            let mut short: String = name.chars().take(max_chars.saturating_sub(1)).collect();
+            short.push('…');
+            short
+        } else {
+            name
+        };
         UiNode::Text {
-            content: name,
+            content,
             size: 13.0,
             weight: 600,
             color: if self.connected {
@@ -390,6 +619,15 @@ impl NetworkStatusWidget {
             tabular_nums: false,
             ellipsis: true,
         }
+    }
+
+    /// 2×2 貼底小字「延遲 12 ms」（11 DIP 次要色）；未連線或沒有延遲資料時回傳 `None`。
+    fn latency_caption(&self) -> Option<UiNode> {
+        if !self.connected {
+            return None;
+        }
+        let ms = self.latency_ms?;
+        Some(UiNode::caption(format!("延遲 {ms:.0} ms"), 11.0, true))
     }
 
     /// 次要小字：本機 IP（隱私模式下遮蔽）；未連線或無位址時回傳 `None`。
@@ -406,9 +644,30 @@ impl NetworkStatusWidget {
         Some(UiNode::caption(shown, 11.0, true))
     }
 
+    /// 6×4 右欄標題列小字：延遲與本機 IP 以「 · 」相連（如「延遲 9 ms · 192.168.1.50」）；
+    /// 兩者缺一時只顯示另一項，都沒有時回傳 `None`。
+    fn xlarge_header_caption(&self) -> Option<UiNode> {
+        let latency = self
+            .latency_ms
+            .filter(|_| self.connected)
+            .map(|ms| format!("延遲 {ms:.0} ms"));
+        let ip = match self.ip_caption() {
+            Some(UiNode::Text { content, .. }) => Some(content),
+            _ => None,
+        };
+        let text = match (latency, ip) {
+            (Some(latency), Some(ip)) => format!("{latency} · {ip}"),
+            (Some(only), None) | (None, Some(only)) => only,
+            (None, None) => return None,
+        };
+        Some(UiNode::caption(text, 11.0, true))
+    }
+
+    /// 4×2 標題列：左為連線名稱，右上為走勢圖時間窗內的峰值（見 [`Self::peak_caption`]）；
+    /// IP 位址只在 4×4 以上顯示。
     fn header_row(&self) -> UiNode {
         let mut children = vec![self.title_node(), UiNode::Spacer];
-        children.extend(self.ip_caption());
+        children.extend(self.peak_caption());
         UiNode::HStack {
             gap: 8.0,
             padding: 0.0,
@@ -416,14 +675,31 @@ impl NetworkStatusWidget {
         }
     }
 
-    /// 速率區塊：小字標籤在上，下方為大數字 + 小字單位。
-    fn speed_block(label: &str, (number, unit): (String, &str), number_size: f32) -> UiNode {
+    /// 速率區塊：方向標籤列（方向色箭頭 + 次要色名稱）在上，下方為大數字 + 小字單位。
+    fn speed_block(direction: Direction, (number, unit): (String, &str), size: f32) -> UiNode {
         UiNode::VStack {
             gap: 0.0,
             padding: 0.0,
+            children: vec![direction_label(direction), speed_number(number, unit, size)],
+        }
+    }
+
+    /// 「方向色箭頭 + 名稱 速率」單行圖例（11 DIP 次要色，寫法同磁碟活動的另一方向速率）。
+    fn rate_legend(&self, direction: Direction, bytes_per_sec: u64) -> UiNode {
+        UiNode::HStack {
+            gap: 4.0,
+            padding: 0.0,
             children: vec![
-                UiNode::caption(label, 11.0, false),
-                speed_number(number, unit, number_size),
+                direction_arrow(direction),
+                UiNode::Text {
+                    content: format!("{} {}", direction.label, self.format_speed(bytes_per_sec)),
+                    size: 11.0,
+                    weight: 500,
+                    color: SemanticColor::Secondary,
+                    tabular_nums: true,
+                    ellipsis: true,
+                },
+                UiNode::Spacer,
             ],
         }
     }
@@ -434,16 +710,8 @@ impl NetworkStatusWidget {
             gap: 16.0,
             padding: 0.0,
             children: vec![
-                Self::speed_block(
-                    "[down] 下載",
-                    self.compact_speed(self.rx_bytes_per_sec),
-                    number_size,
-                ),
-                Self::speed_block(
-                    "[up] 上傳",
-                    self.compact_speed(self.tx_bytes_per_sec),
-                    number_size,
-                ),
+                Self::speed_block(DOWN, self.compact_speed(self.rx_bytes_per_sec), number_size),
+                Self::speed_block(UP, self.compact_speed(self.tx_bytes_per_sec), number_size),
             ],
         }
     }
@@ -468,19 +736,24 @@ impl NetworkStatusWidget {
         rows
     }
 
+    /// 2×2：比照磁碟活動 2×2 的垂直節奏——標題下緊接方向標籤、下載大數字與上傳圖例，
+    /// 延遲小字貼底；沒有延遲資料時改放本機 IP（4×2 右上改為峰值，IP 不再出現在 4×2）。
     fn render_small(&self) -> UiNode {
         let (rx_number, rx_unit) = self.compact_speed(self.rx_bytes_per_sec);
-        let (tx_number, tx_unit) = self.compact_speed(self.tx_bytes_per_sec);
+        let mut children = vec![
+            self.title_node(),
+            direction_label(DOWN),
+            // 30 DIP：與磁碟活動 2×2 相同，標題、方向、大數字、另一方向速率與貼底小字五列放得進內容高度
+            speed_number(rx_number, rx_unit, 30.0),
+            self.rate_legend(UP, self.tx_bytes_per_sec),
+            UiNode::Spacer,
+        ];
+        // 有延遲資料時貼底顯示延遲，沒有時改放本機 IP，底部不留空
+        children.extend(self.latency_caption().or_else(|| self.ip_caption()));
         UiNode::VStack {
-            gap: 2.0,
+            gap: 4.0,
             padding: 16.0,
-            children: vec![
-                self.title_node(),
-                UiNode::Spacer,
-                UiNode::caption("[down] 下載", 11.0, false),
-                speed_number(rx_number, rx_unit, 34.0),
-                UiNode::caption(format!("[up] {tx_number} {tx_unit}"), 12.0, true),
-            ],
+            children,
         }
     }
 
@@ -494,20 +767,23 @@ impl NetworkStatusWidget {
 
     /// 「速度圓環」樣式（4×2）：流量沒有上限，圓環的滿刻度會誤導，
     /// 因此改為下載、上傳各一欄的「大數字 + 迷你走勢線」，與 4×4 / 6×4 的呈現一致。
+    ///
+    /// 右上只有一個「峰值」標示，兩張迷你走勢線因此共用同一刻度（見 [`Self::shared_scale`]），
+    /// 不各自縮放——否則較小的上傳線也會頂到圖頂，看起來像同樣達到峰值。
     fn render_medium_gauges(&self) -> UiNode {
-        let lane = |label: &str, bps: u64, history: Vec<f32>, color: SemanticColor| {
+        let lane = |direction: Direction, bps: u64, history: Vec<f32>| {
             let (number, unit) = self.compact_speed(bps);
             UiNode::VStack {
                 gap: 0.0,
                 padding: 0.0,
                 children: vec![
-                    UiNode::caption(label, 11.0, false),
+                    direction_label(direction),
                     speed_number(number, unit, 28.0),
                     UiNode::Sparkline {
                         points: history,
                         secondary: None,
-                        auto_scale: true,
-                        color,
+                        auto_scale: false,
+                        color: direction.color,
                     },
                 ],
             }
@@ -522,16 +798,14 @@ impl NetworkStatusWidget {
                     padding: 0.0,
                     children: vec![
                         lane(
-                            "[down] 下載",
+                            DOWN,
                             self.rx_bytes_per_sec,
-                            self.rx_history.to_ordered_vec(),
-                            SemanticColor::Accent,
+                            self.shared_scale(&self.rx_history),
                         ),
                         lane(
-                            "[up] 上傳",
+                            UP,
                             self.tx_bytes_per_sec,
-                            self.tx_history.to_ordered_vec(),
-                            SemanticColor::Success,
+                            self.shared_scale(&self.tx_history),
                         ),
                     ],
                 },
@@ -550,86 +824,115 @@ impl NetworkStatusWidget {
         }
     }
 
+    /// 4×4：標題列橫跨整張卡片，右側為 IP 位址與複製圓鍵（與 6×4 一致，複製鈕不孤懸於卡片底部）。
+    /// 其下為下載與上傳速率、圖右上方的共同「峰值」標示與雙線走勢圖（有延遲資料時另列延遲）。
+    ///
+    /// 根直欄內距少 [`HEADER_LIFT`]，複製圓鍵與標題垂直置中；主體再包一層 [`HEADER_LIFT`] 內距。
     fn render_large(&self) -> UiNode {
-        // 標題列右側為 IP 位址與複製鈕（與 6x4 一致），複製鈕不孤懸於卡片底部
-        let mut header = vec![self.title_node(), UiNode::Spacer];
-        header.extend(self.ip_caption().map(title_line));
-        header.push(symbol_button("copy_ip", "copy"));
-        let mut children = vec![
-            UiNode::HStack {
-                gap: 8.0,
-                padding: 0.0,
-                children: header,
-            },
-            // 下載、上傳同為 36 DIP：四位數加單位（如「1022 KB/s」）仍放得進半張卡片
-            self.speeds_row(36.0),
-            self.chart(),
-        ];
-        children.extend(self.stat_rows());
+        let mut title_area = vec![self.title_node(), UiNode::Spacer];
+        title_area.extend(self.ip_caption());
+        // 下載、上傳同為 36 DIP：至多四個字元的數值加單位（如「1.76 MB/s」）放得進半張卡片
+        let mut body = vec![self.speeds_row(36.0)];
+        // 與磁碟活動一致：單圖雙線共用刻度，圖的右上方以一個「峰值」標示時間窗內兩序列的
+        // 共同最大值；圖下方不再列「下載峰值／上傳峰值」，讓出的高度給走勢圖
+        body.extend(self.peak_caption().map(|caption| UiNode::HStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: vec![UiNode::Spacer, caption],
+        }));
+        body.push(self.chart());
+        if let Some(ms) = self.latency_ms {
+            body.push(stat_row("延遲", format!("{ms:.0} ms")));
+        }
         UiNode::VStack {
             gap: 8.0,
-            padding: 16.0,
-            children,
+            padding: LIFTED_PADDING,
+            children: vec![
+                key_header(title_area, true),
+                UiNode::VStack {
+                    gap: 8.0,
+                    padding: HEADER_LIFT,
+                    children: body,
+                },
+            ],
         }
     }
 
-    fn render_xlarge(&self) -> UiNode {
-        // 速率區塊包一層橫列：只佔內容高度
-        let block = |label: &str, speed: (String, &'static str), size: f32| UiNode::HStack {
-            gap: 0.0,
-            padding: 0.0,
-            children: vec![Self::speed_block(label, speed, size)],
+    /// 6×4：左欄為標題與下載、上傳兩條等高通道（方向、同字級速率、該方向峰值）；
+    /// 右欄標題列為延遲與 IP 位址及複製圓鍵，其下下載、上傳兩張等高的獨立走勢圖，
+    /// 上下緣各與左欄對應通道對齊。
+    ///
+    /// 根橫列內距少 [`HEADER_LIFT`]：左欄再補回同量內距，標題仍在左上 16 DIP 處；右欄標題列
+    /// 貼著根內距，30 DIP 高的複製圓鍵與標題垂直置中。左欄以定寬空白列撐成半寬且不伸展，
+    /// 右欄標題列的格線係數因此可依卡片寬度算出（見 [`header_shares`]）。
+    fn render_xlarge(&self, card_width: f32) -> UiNode {
+        let strut_width = xlarge_column_width(card_width) - 2.0 * HEADER_LIFT;
+        // 每條通道：方向標籤、速率大數字、該方向峰值小字，底端是定寬空白列（撐出半寬）。
+        // 兩條通道內容同高（數值同字級），伸展後等高，與右欄兩張走勢圖一一對齊
+        let lane = |direction: Direction, bps: u64, peak: u64| {
+            let (number, unit) = self.compact_speed(bps);
+            UiNode::VStack {
+                gap: 0.0,
+                padding: 0.0,
+                children: vec![
+                    direction_label(direction),
+                    speed_number(number, unit, XLARGE_SPEED_SIZE),
+                    UiNode::caption(format!("峰值 {}", self.format_speed(peak)), 11.0, true),
+                    UiNode::Spacer,
+                    width_strut(strut_width),
+                ],
+            }
         };
-        // 左欄：標題（墊一個與右上按鈕等高的空白，使左右兩欄首列等高）、
-        // 下載與上傳兩組上下緊排（組間距 16 DIP），峰值統計貼齊欄底
-        let mut stats = vec![UiNode::Spacer];
-        stats.extend(self.stat_rows());
         let left = vec![
+            // 標題列尾端墊一個空白文字：列高與右欄標題列同一底線
             UiNode::HStack {
                 gap: 0.0,
                 padding: 0.0,
                 children: vec![
-                    self.title_node(),
+                    self.title_clipped(XLARGE_TITLE_MAX_CHARS),
                     UiNode::Spacer,
-                    UiNode::caption(TITLE_PAD, 22.0, false),
+                    UiNode::caption("", XLARGE_TITLE_PAD_SIZE, false),
                 ],
             },
-            block(
-                "[down] 下載",
-                self.compact_speed(self.rx_bytes_per_sec),
-                52.0,
-            ),
-            block("[up] 上傳", self.compact_speed(self.tx_bytes_per_sec), 34.0),
-            UiNode::VStack {
-                gap: 6.0,
-                padding: 0.0,
-                children: stats,
-            },
+            lane(DOWN, self.rx_bytes_per_sec, self.peak_rx_bps),
+            lane(UP, self.tx_bytes_per_sec, self.peak_tx_bps),
         ];
 
-        // 右欄：標題列右側為 IP 位址與複製鈕（與 4x2 / 4x4 的標題列一致），其下走勢圖撐滿全高
-        let mut header = vec![UiNode::Spacer];
-        header.extend(self.ip_caption().map(title_line));
-        header.push(symbol_button("copy_ip", "copy"));
+        let mut header_area = vec![UiNode::Spacer];
+        header_area.extend(self.xlarge_header_caption());
+        // 下載、上傳各一張獨立走勢圖（皆有面積填色與端點圓點），等高、相隔一個通道間距
+        let lane_chart = |history: Vec<f32>, color: SemanticColor| UiNode::VStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: vec![UiNode::Sparkline {
+                points: history,
+                secondary: None,
+                auto_scale: true,
+                color,
+            }],
+        };
         let right = vec![
-            UiNode::HStack {
-                gap: 8.0,
-                padding: 0.0,
-                children: header,
+            key_header(header_area, false),
+            UiNode::VStack {
+                gap: XLARGE_LANE_GAP,
+                padding: HEADER_LIFT,
+                children: vec![
+                    lane_chart(self.rx_history.to_ordered_vec(), RX_COLOR),
+                    lane_chart(self.tx_history.to_ordered_vec(), TX_COLOR),
+                ],
             },
-            self.chart(),
         ];
         UiNode::HStack {
-            gap: 20.0,
-            padding: 16.0,
+            gap: XLARGE_COLUMN_GAP,
+            padding: LIFTED_PADDING,
             children: vec![
                 UiNode::VStack {
-                    gap: 16.0,
-                    padding: 0.0,
+                    gap: XLARGE_LANE_GAP,
+                    padding: HEADER_LIFT,
                     children: left,
                 },
                 UiNode::VStack {
-                    gap: 8.0,
+                    gap: XLARGE_RIGHT_GAP,
                     padding: 0.0,
                     children: right,
                 },
@@ -646,28 +949,43 @@ mod tests {
 
     use super::*;
 
+    /// 往上數 `levels` 層父節點。
+    fn ancestor(flat: &[deskkit_sdk::FlatUiNode], id: Option<u32>, levels: usize) -> Option<u32> {
+        (0..levels).fold(id, |cur, _| {
+            flat.iter()
+                .find(|n| Some(n.id) == cur)
+                .and_then(|n| n.parent)
+        })
+    }
+
     fn assert_wide_header_holds_ip(flat: &[deskkit_sdk::FlatUiNode]) {
-        // 6x4：IP 位址在右欄標題列（緊鄰複製鈕），不夾在左欄標題與「下載」之間
-        let parent_of = |pred: &dyn Fn(&deskkit_sdk::FlatNodeKind) -> bool| {
-            flat.iter().find(|n| pred(&n.kind)).and_then(|n| n.parent)
+        // 6x4：IP 位址在右欄標題列（與複製鈕同列），不夾在左欄標題與「下載」之間
+        let id_of = |pred: &dyn Fn(&deskkit_sdk::FlatNodeKind) -> bool| {
+            flat.iter().find(|n| pred(&n.kind)).map(|n| n.id)
         };
-        let ip_row = parent_of(&|k| {
+        // IP 小字 → 標題區橫列 → 格線 → 標題列；複製鈕 → 格線 → 標題列
+        let ip_text = id_of(&|k| {
             matches!(k, deskkit_sdk::FlatNodeKind::Text { content, size, .. }
                 if (*size - 11.0).abs() < 0.01
                     && (content.contains('.') || content.contains('•'))
                     && !content.contains('/'))
         });
-        // IP 小字包在與標題同高的一格內，該格與複製鈕同在標題列
-        let ip_row = ip_row
-            .and_then(|slot| flat.iter().find(|n| n.id == slot))
-            .and_then(|slot| slot.parent);
-        let copy_row = parent_of(&|k| matches!(k, deskkit_sdk::FlatNodeKind::Button { .. }));
-        let download_block = parent_of(
-            &|k| matches!(k, deskkit_sdk::FlatNodeKind::Text { content, .. } if content == "[down] 下載"),
+        let ip_row = ancestor(flat, ip_text, 3);
+        let copy_row = ancestor(
+            flat,
+            id_of(&|k| matches!(k, deskkit_sdk::FlatNodeKind::Button { .. })),
+            2,
+        );
+        let download_row = ancestor(
+            flat,
+            id_of(
+                &|k| matches!(k, deskkit_sdk::FlatNodeKind::Text { content, .. } if content == "下載"),
+            ),
+            1,
         );
         assert!(copy_row.is_some());
         assert_eq!(ip_row, copy_row);
-        assert_ne!(ip_row, download_block);
+        assert_ne!(ip_row, download_row);
     }
 
     fn assert_medium_styles_never_use_rings(widget: &mut NetworkStatusWidget, ctx: &FrameContext) {
@@ -703,6 +1021,38 @@ mod tests {
                 .on_config_changed("display_style = sparkline")
                 .is_ok()
         );
+    }
+
+    /// IP 位址只在 4×4 以上顯示（次要色小字）；2×2 與 4×2 不出現。
+    fn assert_ip_only_on_large_sizes(widget: &NetworkStatusWidget) {
+        for size in [
+            WidgetSize::Small2x2,
+            WidgetSize::Medium4x2,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ] {
+            let flat = widget
+                .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+                .to_flat_nodes();
+            // 6×4 右上與延遲同一行（「延遲 12 ms · 192.168.1.50」）
+            let shown = flat.iter().any(|n| {
+                matches!(
+                    &n.kind,
+                    deskkit_sdk::FlatNodeKind::Text { content, color: SemanticColor::Secondary, .. }
+                        if content == "192.168.1.50"
+                            || (size == WidgetSize::XLarge6x4
+                                && content == "延遲 12 ms · 192.168.1.50")
+                )
+            });
+            let any_ip = flat.iter().any(|n| {
+                matches!(
+                    &n.kind,
+                    deskkit_sdk::FlatNodeKind::Text { content, .. } if content.contains("192.168")
+                )
+            });
+            let large = matches!(size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4);
+            assert_eq!((shown, any_ip), (large, large), "{size:?}");
+        }
     }
 
     #[test]
@@ -746,23 +1096,20 @@ mod tests {
             widget.compact_speed(12 * 1024 * 1024 + 512 * 1024),
             ("12.5".to_string(), "MB/s")
         );
+        // 1022 KB/s 四捨五入後達四位數：改用 MB/s（三位有效數字）
         assert_eq!(
             widget.compact_speed(1_047_000),
-            ("1022".to_string(), "KB/s")
+            ("1.00".to_string(), "MB/s")
         );
 
-        // 標題為連線類型，IP 僅為次要小字（13 以下、次要色）
+        // 標題為連線類型；4×2 右上為峰值，IP 只在 4×4 以上為次要小字（13 以下、次要色）
         let ctx = FrameContext::for_size(WidgetSize::Medium4x2, ThemeMode::Dark, 1.0);
         let flat = widget.on_render(&ctx).to_flat_nodes();
         assert!(flat.iter().any(|n| matches!(
             &n.kind,
             deskkit_sdk::FlatNodeKind::Text { content, weight: 600, .. } if content == "Wi-Fi"
         )));
-        assert!(flat.iter().any(|n| matches!(
-            &n.kind,
-            deskkit_sdk::FlatNodeKind::Text { content, color: SemanticColor::Secondary, .. }
-                if content == "192.168.1.50"
-        )));
+        assert_ip_only_on_large_sizes(&widget);
 
         // 隱私模式：所有尺寸皆不得出現 IP 位址
         assert!(widget.on_action("toggle_privacy"));
@@ -779,10 +1126,10 @@ mod tests {
                 deskkit_sdk::FlatNodeKind::Text { content, .. } if content.contains("192.168")
             )));
         }
-        let ctx = FrameContext::for_size(WidgetSize::Medium4x2, ThemeMode::Dark, 1.0);
+        let large = FrameContext::for_size(WidgetSize::Large4x4, ThemeMode::Dark, 1.0);
         assert!(
             widget
-                .on_render(&ctx)
+                .on_render(&large)
                 .to_flat_nodes()
                 .iter()
                 .any(|n| matches!(
@@ -819,7 +1166,7 @@ mod tests {
     }
 
     #[test]
-    fn download_and_upload_share_one_size_and_header_is_top_aligned() {
+    fn download_and_upload_share_one_size_and_copy_key_is_centred() {
         let mut widget = NetworkStatusWidget::default();
         assert!(widget.on_telemetry(&MaskedTelemetryBatch {
             timestamp_ms: 1000,
@@ -848,27 +1195,412 @@ mod tests {
             assert!(down.is_some() && down == up, "{size:?}: {down:?} {up:?}");
             assert_eq!(size_of("MB/s"), size_of("KB/s"), "{size:?}");
         }
-        // 4x4 / 6x4：含複製鈕的標題列頂端對齊，標題不被按鈕高度往下推
+        // 4x4 / 6x4：複製鈕為 30 DIP 圓鍵，與標題垂直置中
         for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
-            let flat = widget.on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.0));
-            let title_row = flat
-                .iter()
-                .find(|n| matches!(&n.kind, FlatNodeKind::Text { weight: 600, .. }))
-                .and_then(|n| n.parent)
-                .and_then(|id| flat.iter().find(|n| n.id == id));
-            assert!(
-                title_row.is_some_and(|n| n.style.align == AlignMode::Start),
-                "{size:?}"
-            );
-            let button_row = flat
-                .iter()
-                .find(|n| matches!(n.kind, FlatNodeKind::Button { .. }))
-                .and_then(|n| n.parent)
-                .and_then(|id| flat.iter().find(|n| n.id == id));
-            assert!(
-                button_row.is_some_and(|n| n.style.align == AlignMode::Start),
-                "{size:?}"
-            );
+            assert_copy_key_is_round_and_centred(&widget, size);
         }
+        assert_xlarge_lanes_are_separate_charts(&widget);
+    }
+
+    /// 4×4 / 6×4：複製鈕所在標題列為單欄格線（伸展係數依卡片寬度，複製鈕所在格 30 DIP），
+    /// 標題區橫列垂直置中；根節點內距少 6 DIP，內容再補回 6 DIP。6×4 左欄不伸展，
+    /// 以定寬空白列撐成半寬。
+    fn assert_copy_key_is_round_and_centred(widget: &NetworkStatusWidget, size: WidgetSize) {
+        let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+        let flat = widget.on_render_flat(&ctx);
+        let button = flat
+            .iter()
+            .find(|n| matches!(n.kind, FlatNodeKind::Button { .. }));
+        let key_cell = button.and_then(|n| n.parent);
+        let header = ancestor(&flat, key_cell, 1);
+        let cells: Vec<&FlatUiNode> = flat
+            .iter()
+            .filter(|n| header.is_some() && n.parent == header)
+            .collect();
+        assert!(
+            cells
+                .iter()
+                .all(|n| matches!(n.kind, FlatNodeKind::Grid { columns: 1 }))
+        );
+        let shares: Vec<f32> = cells.iter().map(|n| n.style.flex_grow).collect();
+        assert_eq!(shares, header_shares(size, ctx.width_dip), "{size:?}");
+        let key_share = cells
+            .iter()
+            .find(|n| Some(n.id) == key_cell)
+            .map(|n| n.style.flex_grow);
+        assert_eq!(key_share, Some(COPY_KEY_DIP), "{size:?}");
+        // 標題區橫列（IP 小字所在）垂直置中
+        assert!(flat.iter().any(|n| {
+            matches!(n.kind, FlatNodeKind::HStack)
+                && n.style.align == AlignMode::Center
+                && cells.iter().any(|c| Some(c.id) == n.parent)
+        }));
+        assert!((flat[0].style.padding - LIFTED_PADDING).abs() < 0.01);
+        if size == WidgetSize::Large4x4 {
+            assert!((shares.iter().sum::<f32>() - (ctx.width_dip - 20.0)).abs() < 0.01);
+            return;
+        }
+        // 6×4：四格總和為右欄寬度；左欄不伸展、內距 6，定寬空白列寬度為半寬扣左右內距
+        let column = xlarge_column_width(ctx.width_dip);
+        assert!((shares.iter().sum::<f32>() - column).abs() < 0.01);
+        assert!((column * 2.0 + XLARGE_COLUMN_GAP - (ctx.width_dip - 20.0)).abs() < 0.01);
+        let left = flat.iter().find(|n| n.parent == Some(flat[0].id));
+        assert!(left.is_some_and(|n| n.style.flex_grow.abs() < f32::EPSILON
+            && (n.style.padding - HEADER_LIFT).abs() < 0.01));
+        // 兩條通道底端各一列定寬空白列（兩條通道內容同高）
+        let strut: f32 = flat
+            .iter()
+            .filter_map(|n| match &n.kind {
+                FlatNodeKind::Text { content, size, .. } if content.is_empty() => {
+                    let row = flat.iter().find(|r| Some(r.id) == n.parent);
+                    let siblings = flat.iter().filter(|s| s.parent == n.parent).count();
+                    (siblings > 3 && row.is_some()).then_some(*size * EMPTY_TEXT_WIDTH_RATIO)
+                }
+                _ => None,
+            })
+            .sum();
+        assert!(
+            (strut - 2.0 * (column - 2.0 * HEADER_LIFT)).abs() < 0.01,
+            "{strut}"
+        );
+    }
+
+    /// 6×4：下載（藍）與上傳（綠）為兩張獨立走勢圖（皆為主序列，因此都有填色與端點圓點），
+    /// 各包在一個外框直欄內、伸展係數相同（等高），同一欄以通道間距分開；左欄兩條通道同結構、
+    /// 數值同字級，與走勢圖用同一間距，上下緣一一對齊。
+    fn assert_xlarge_lanes_are_separate_charts(widget: &NetworkStatusWidget) {
+        let flat = widget.on_render_flat(&FrameContext::for_size(
+            WidgetSize::XLarge6x4,
+            ThemeMode::Dark,
+            1.0,
+        ));
+        let charts: Vec<(SemanticColor, Option<u32>)> = flat
+            .iter()
+            .filter_map(|n| match &n.kind {
+                FlatNodeKind::Sparkline {
+                    color, secondary, ..
+                } => {
+                    assert!(secondary.is_none());
+                    Some((*color, n.parent))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            charts.iter().map(|c| c.0).collect::<Vec<_>>(),
+            [SemanticColor::Accent, SemanticColor::Success]
+        );
+        let wrapper = |id: Option<u32>| flat.iter().find(|n| Some(n.id) == id);
+        let (rx, tx) = (wrapper(charts[0].1), wrapper(charts[1].1));
+        assert!(rx.is_some_and(|n| (n.style.flex_grow - 1.0).abs() < 0.01));
+        assert!(tx.is_some_and(|n| (n.style.flex_grow - 1.0).abs() < 0.01));
+        let column = rx.and_then(|n| n.parent);
+        assert!(tx.is_some_and(|n| n.parent == column));
+        assert!(
+            wrapper(column).is_some_and(|n| (n.style.gap - XLARGE_LANE_GAP).abs() < 0.01),
+            "兩張走勢圖之間為通道間距"
+        );
+        // 左欄：下載與上傳的數值同字級，兩條通道同為伸展的直欄，間距與走勢圖相同
+        let size_of = |wanted: &str| {
+            flat.iter().find_map(|n| match &n.kind {
+                FlatNodeKind::Text { content, size, .. } if content == wanted => Some(*size),
+                _ => None,
+            })
+        };
+        assert_eq!(size_of("2.00"), Some(XLARGE_SPEED_SIZE));
+        assert_eq!(size_of("512"), Some(XLARGE_SPEED_SIZE));
+        let left = flat.iter().find(|n| n.parent == Some(flat[0].id));
+        assert!(left.is_some_and(|n| (n.style.gap - XLARGE_LANE_GAP).abs() < 0.01));
+        let lanes: Vec<&FlatUiNode> = flat
+            .iter()
+            .filter(|n| {
+                left.is_some_and(|l| n.parent == Some(l.id))
+                    && matches!(n.kind, FlatNodeKind::VStack)
+            })
+            .collect();
+        assert_eq!(lanes.len(), 2);
+        assert!(lanes.iter().all(|n| (n.style.flex_grow - 1.0).abs() < 0.01));
+        // 峰值移入各自通道；舊的「下載峰值／上傳峰值」統計列不再出現
+        assert!(flat.iter().any(|n| matches!(
+            &n.kind,
+            FlatNodeKind::Text { content, .. } if content == "峰值 2.00 MB/s"
+        )));
+        assert!(!flat.iter().any(|n| matches!(
+            &n.kind,
+            FlatNodeKind::Text { content, .. } if content == "下載峰值"
+        )));
+    }
+
+    /// 方向色規則（同磁碟活動）：↓ 箭頭為強調藍、↑ 箭頭為成功綠，方向名稱維持次要色；
+    /// 2×2 比照磁碟活動的節奏：標題下緊接方向標籤、大數字、上傳圖例，延遲小字貼底。
+    #[test]
+    fn arrows_use_direction_colours_and_small_follows_disk_rhythm() {
+        let mut widget = NetworkStatusWidget::default();
+        assert!(widget.on_telemetry(&MaskedTelemetryBatch {
+            timestamp_ms: 1000,
+            network: Some(NetworkSnapshot {
+                interface_name: "Ethernet".to_string(),
+                is_connected: true,
+                rx_bytes_per_sec: 1_845_494,
+                tx_bytes_per_sec: 645 * 1024,
+                wifi_ssid: None,
+                wifi_signal_pct: None,
+                latency_ms: Some(9.0),
+                local_ipv4: Some("192.168.1.50".to_string()),
+            }),
+            ..MaskedTelemetryBatch::default()
+        }));
+        for style in ["sparkline", "speed_gauges", "compact_cards"] {
+            assert!(
+                widget
+                    .on_config_changed(&format!("display_style = {style}"))
+                    .is_ok()
+            );
+            for size in [
+                WidgetSize::Small2x2,
+                WidgetSize::Medium4x2,
+                WidgetSize::Large4x4,
+                WidgetSize::XLarge6x4,
+            ] {
+                let flat =
+                    widget.on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.0));
+                for (arrow, expected) in [("[down]", RX_COLOR), ("[up]", TX_COLOR)] {
+                    let colours: Vec<SemanticColor> = flat
+                        .iter()
+                        .filter_map(|n| match &n.kind {
+                            FlatNodeKind::Text { content, color, .. } if content == arrow => {
+                                Some(*color)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert!(!colours.is_empty(), "{style} {size:?} {arrow}");
+                    assert!(colours.iter().all(|c| *c == expected), "{style} {size:?}");
+                }
+                // 箭頭不與名稱同一個文字節點（名稱維持次要色）
+                assert!(!flat.iter().any(|n| matches!(
+                    &n.kind,
+                    FlatNodeKind::Text { content, .. } if content.starts_with('[') && content.contains(' ')
+                )));
+            }
+        }
+        let small = widget.on_render(&FrameContext::for_size(
+            WidgetSize::Small2x2,
+            ThemeMode::Dark,
+            1.0,
+        ));
+        assert!(matches!(
+            &small,
+            UiNode::VStack { gap, children, .. } if (gap - 4.0).abs() < f32::EPSILON
+                && matches!(
+                    children.as_slice(),
+                    [
+                        UiNode::Text { weight: 600, .. },
+                        UiNode::HStack { .. },
+                        UiNode::HStack { .. },
+                        UiNode::HStack { .. },
+                        UiNode::Spacer,
+                        UiNode::Text { content, .. },
+                    ] if content == "延遲 9 ms"
+                )
+        ));
+        let texts: Vec<String> = widget
+            .on_render(&FrameContext::for_size(
+                WidgetSize::Small2x2,
+                ThemeMode::Dark,
+                1.0,
+            ))
+            .to_flat_nodes()
+            .into_iter()
+            .filter_map(|n| match n.kind {
+                FlatNodeKind::Text { content, .. } => Some(content),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"上傳 645 KB/s".to_string()), "{texts:?}");
+        assert!(texts.contains(&"1.76".to_string()), "{texts:?}");
+    }
+
+    /// 吞吐量三位有效數字：< 10 兩位小數、10–99.9 一位小數、≥ 100 整數，達 1000 進下一級單位。
+    #[test]
+    fn throughput_uses_three_significant_digits() {
+        let bytes = |v: f64| three_sig_rate(v, 1024.0, ["KB/s", "MB/s", "GB/s"]);
+        let pair = |n: &str, u: &'static str| (n.to_string(), u);
+        assert_eq!(bytes(0.0), pair("0", "KB/s"));
+        assert_eq!(bytes(512.0), pair("0.50", "KB/s"));
+        assert_eq!(bytes(6.9 * 1024.0), pair("6.90", "KB/s"));
+        assert_eq!(bytes(12.34 * 1024.0), pair("12.3", "KB/s"));
+        assert_eq!(bytes(645.0 * 1024.0), pair("645", "KB/s"));
+        // 9.996 不寫成四位數的「10.00」；999.6 KB/s 不寫成「1000 KB/s」
+        assert_eq!(bytes(9.996 * 1024.0), pair("10.0", "KB/s"));
+        assert_eq!(bytes(999.6 * 1024.0), pair("0.98", "MB/s"));
+        assert_eq!(bytes(1_845_494.0), pair("1.76", "MB/s"));
+        assert_eq!(bytes(99.96 * 1_048_576.0), pair("100", "MB/s"));
+        assert_eq!(bytes(3.5 * 1_073_741_824.0), pair("3.50", "GB/s"));
+        let bits = |v: f64| three_sig_rate(v, 1000.0, ["Kbps", "Mbps", "Gbps"]);
+        assert_eq!(bits(940_000_000.0), pair("940", "Mbps"));
+        assert_eq!(bits(1_250_000_000.0), pair("1.25", "Gbps"));
+        let widget = NetworkStatusWidget::default();
+        assert_eq!(widget.format_speed(3_796_000), "3.62 MB/s");
+        assert_eq!(widget.format_speed(645 * 1024), "645 KB/s");
+    }
+
+    /// 4×2 右上角為 11 DIP 次要色「峰值 …」：走勢圖時間窗內下載與上傳兩序列的最大值，
+    /// 尚無資料時不顯示；IP 只在 4×4 以上出現。
+    #[test]
+    fn medium_header_shows_window_peak_instead_of_ip() {
+        let mut widget = NetworkStatusWidget::default();
+        let ctx = FrameContext::for_size(WidgetSize::Medium4x2, ThemeMode::Dark, 1.0);
+        let peaks = |widget: &NetworkStatusWidget| -> Vec<(String, f32, SemanticColor)> {
+            widget
+                .on_render(&ctx)
+                .to_flat_nodes()
+                .into_iter()
+                .filter_map(|n| match n.kind {
+                    FlatNodeKind::Text {
+                        content,
+                        size,
+                        color,
+                        ..
+                    } if content.starts_with("峰值") => Some((content, size, color)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(peaks(&widget), []);
+        for (rx, tx) in [(3_796_000_u64, 200_000_u64), (1_000_000, 2_500_000)] {
+            assert!(widget.on_telemetry(&MaskedTelemetryBatch {
+                timestamp_ms: 1000,
+                network: Some(NetworkSnapshot {
+                    interface_name: "Ethernet".to_string(),
+                    is_connected: true,
+                    rx_bytes_per_sec: rx,
+                    tx_bytes_per_sec: tx,
+                    wifi_ssid: None,
+                    wifi_signal_pct: None,
+                    latency_ms: None,
+                    local_ipv4: Some("192.168.1.50".to_string()),
+                }),
+                ..MaskedTelemetryBatch::default()
+            }));
+        }
+        assert_eq!(
+            peaks(&widget),
+            [("峰值 3.62 MB/s".to_string(), 11.0, SemanticColor::Secondary)]
+        );
+        for style in ["speed_gauges", "compact_cards"] {
+            assert!(
+                widget
+                    .on_config_changed(&format!("display_style = {style}"))
+                    .is_ok()
+            );
+            assert_eq!(peaks(&widget).len(), 1, "{style}");
+        }
+    }
+
+    /// 4×4 與磁碟活動一致：走勢圖正上方右側一個 11 DIP 次要色「峰值 …」（兩序列共同最大值），
+    /// 圖下方不再有「下載峰值／上傳峰值」兩列。
+    #[test]
+    fn large_shows_one_shared_peak_above_the_chart() {
+        let mut widget = NetworkStatusWidget::default();
+        for (rx, tx) in [(3_796_000_u64, 200_000_u64), (1_000_000, 2_500_000)] {
+            assert!(widget.on_telemetry(&MaskedTelemetryBatch {
+                timestamp_ms: 1000,
+                network: Some(NetworkSnapshot {
+                    interface_name: "Ethernet".to_string(),
+                    is_connected: true,
+                    rx_bytes_per_sec: rx,
+                    tx_bytes_per_sec: tx,
+                    wifi_ssid: None,
+                    wifi_signal_pct: None,
+                    latency_ms: None,
+                    local_ipv4: Some("192.168.1.50".to_string()),
+                }),
+                ..MaskedTelemetryBatch::default()
+            }));
+        }
+        let flat = widget
+            .on_render(&FrameContext::for_size(
+                WidgetSize::Large4x4,
+                ThemeMode::Dark,
+                1.0,
+            ))
+            .to_flat_nodes();
+        let peak = flat.iter().position(|n| {
+            matches!(
+                &n.kind,
+                FlatNodeKind::Text { content, size, color: SemanticColor::Secondary, .. }
+                    if content == "峰值 3.62 MB/s" && (*size - 11.0).abs() < 0.01
+            )
+        });
+        let chart = flat
+            .iter()
+            .position(|n| matches!(n.kind, FlatNodeKind::Sparkline { .. }));
+        assert!(peak.is_some() && peak < chart, "峰值在走勢圖之上");
+        assert!(!flat.iter().any(|n| matches!(
+            &n.kind,
+            FlatNodeKind::Text { content, .. } if content.ends_with("峰值")
+        )));
+    }
+
+    /// 4×2「速度」樣式只有一個「峰值」標示：下載與上傳兩張迷你走勢線共用同一刻度
+    /// （以兩序列共同最大值正規化、不再各自自動縮放），較小的上傳線不會頂到圖頂。
+    #[test]
+    fn medium_lane_charts_share_one_scale() {
+        let mut widget = NetworkStatusWidget::default();
+        assert!(
+            widget
+                .on_config_changed("display_style = speed_gauges")
+                .is_ok()
+        );
+        for (rx, tx) in [(3_796_000_u64, 200_000_u64), (1_000_000, 645 * 1024)] {
+            widget.on_telemetry(&MaskedTelemetryBatch {
+                timestamp_ms: 1000,
+                network: Some(NetworkSnapshot {
+                    interface_name: "Ethernet".to_string(),
+                    is_connected: true,
+                    rx_bytes_per_sec: rx,
+                    tx_bytes_per_sec: tx,
+                    wifi_ssid: None,
+                    wifi_signal_pct: None,
+                    latency_ms: None,
+                    local_ipv4: None,
+                }),
+                ..MaskedTelemetryBatch::default()
+            });
+        }
+        let ctx = FrameContext::for_size(WidgetSize::Medium4x2, ThemeMode::Dark, 1.0);
+        let lanes: Vec<(Vec<f32>, bool)> = widget
+            .on_render_flat(&ctx)
+            .into_iter()
+            .filter_map(|n| match n.kind {
+                FlatNodeKind::Sparkline {
+                    primary,
+                    auto_scale,
+                    ..
+                } => Some((primary, auto_scale)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lanes.len(), 2);
+        assert!(lanes.iter().all(|(_, auto)| !auto), "不各自自動縮放");
+        let top = |points: &[f32]| points.iter().copied().fold(0.0_f32, f32::max);
+        // 共同峰值（下載 3.62 MB/s）頂到 1 / 1.15；上傳最高 645 KB/s 只到同一刻度的對應高度
+        assert!((top(&lanes[0].0) - 1.0 / 1.15).abs() < 1e-4);
+        let expected_tx = 645.0 * 1024.0 / (3_796_000.0 * 1.15);
+        assert!((top(&lanes[1].0) - expected_tx).abs() < 1e-4);
+        assert!(top(&lanes[1].0) < top(&lanes[0].0));
+    }
+
+    /// 數字與單位的間距隨字級等比放大：52 DIP 與 34 DIP 的數字看起來一樣鬆。
+    #[test]
+    fn number_unit_gap_scales_with_the_number_size() {
+        let gap_of = |size: f32| match speed_number("1.76".to_string(), "MB/s", size) {
+            UiNode::HStack { gap, .. } => gap,
+            _ => 0.0,
+        };
+        assert!((gap_of(52.0) - 7.8).abs() < 0.01);
+        assert!((gap_of(34.0) - 5.1).abs() < 0.01);
+        assert!((gap_of(28.0) - 5.0).abs() < 0.01);
     }
 }

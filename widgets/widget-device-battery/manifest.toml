@@ -1,6 +1,6 @@
 [widget]
 id = "com.deskkit.device-battery"
-name = "單一設備電量"
+name = "單一裝置電量"
 version = "0.1.0"
 min_host_version = "0.1.0"
 wit_version = "0.2.0"

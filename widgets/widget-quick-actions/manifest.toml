@@ -12,7 +12,7 @@ accent_color = "#636366"
 category = "life"
 
 [permissions]
-telemetry = ["audio.volume", "system.uptime"]
+telemetry = ["audio.volume"]
 network_http = []
 filesystem = "none"
 host_actions = ["audio.control", "power.lock", "system.task_manager"]

@@ -1166,7 +1166,22 @@ fn visual_and_ring(hit: &HitId, bounds: FocusRect, role: Role) -> (FocusRect, Ri
                 radius: SEARCH_RADIUS,
             },
         ),
+        // 文字按鈕是膠囊形（圓角 = 高度一半），焦點環沿著同一個外形
+        (_, Role::Button) if is_capsule_button(bounds) => (bounds, capsule_ring(bounds)),
         _ => (bounds, RingShape::Outset { radius: 6.0 }),
+    }
+}
+
+/// 一般文字按鈕（膠囊形）的點擊範圍：與控制項等高，且明顯寬於高（排除方形圖示按鈕）。
+fn is_capsule_button(bounds: FocusRect) -> bool {
+    let h = bounds.height();
+    h <= super::CONTROL_H + 0.5 && bounds.width() > h * 1.5
+}
+
+/// 膠囊按鈕的焦點環：圓角為高度一半。
+fn capsule_ring(bounds: FocusRect) -> RingShape {
+    RingShape::Outset {
+        radius: bounds.height() * 0.5,
     }
 }
 

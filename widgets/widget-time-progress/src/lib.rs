@@ -44,11 +44,17 @@ impl ScopeProgress {
         ratio.clamp(0.0, 1.0)
     }
 
-    /// 無條件捨去的整數百分比：未真正結束前不顯示 100%。
+    /// 四捨五入的整數百分比（66.7% 顯示 67%）；但未真正結束前最多 99%（99.6% 顯示 99%），
+    /// 真正開始後至少 1%（0.3% 顯示 1%）：100% 與 0% 只出現在範圍的確切終點與起點。
     fn percent(self) -> u64 {
-        (self.elapsed_secs * 100)
-            .checked_div(self.total_secs)
-            .unwrap_or(0)
+        if self.total_secs == 0 || self.elapsed_secs == 0 {
+            return 0;
+        }
+        if self.elapsed_secs >= self.total_secs {
+            return 100;
+        }
+        let rounded = (self.elapsed_secs * 200 + self.total_secs) / (self.total_secs * 2);
+        rounded.clamp(1, 99)
     }
 
     const fn remaining_secs(self) -> u64 {
@@ -93,19 +99,25 @@ impl Scope {
         }
     }
 
-    /// 剩餘時間的口語說明：今天以小時計，其餘以天計（不足一個單位時改用下一級單位）。
-    fn remaining_text(self, progress: ScopeProgress) -> String {
+    /// 剩餘時間的量（如「21 天」）：今天以小時計，其餘以天計（不足一個單位時改用下一級單位）。
+    fn remaining_amount(self, progress: ScopeProgress) -> String {
         let secs = progress.remaining_secs();
         if self == Self::Day || secs < DAY_SECS {
             let hours = secs / 3_600;
             if hours == 0 {
-                format!("還有 {} 分鐘", (secs / 60).max(1))
+                format!("{} 分鐘", (secs / 60).max(1))
             } else {
-                format!("還有 {hours} 小時")
+                format!("{hours} 小時")
             }
         } else {
-            format!("還有 {} 天", secs / DAY_SECS)
+            format!("{} 天", secs / DAY_SECS)
         }
+    }
+
+    /// 剩餘時間的口語說明（如「還剩 21 天」）：只用在標題已寫明範圍（「今年」）的卡面，
+    /// 副標不再重複範圍名稱；標題未寫明範圍時（4×4「時間進度」）另寫「今年已過 · 還剩 21 天」。
+    fn remaining_text(self, progress: ScopeProgress) -> String {
+        format!("還剩 {}", self.remaining_amount(progress))
     }
 }
 
@@ -125,7 +137,8 @@ impl Default for TimeProgressWidget {
         Self {
             style: ProgressStyle::Bars,
             focus: Scope::Year,
-            week_starts_monday: true,
+            // 與行事曆小工具相同：預設一週從週日開始（zh-TW 慣例），「本週」與月曆的週排列一致
+            week_starts_monday: false,
             local_offset_minutes: 8 * 60,
             last_timestamp_ms: 0,
             last_signature: None,
@@ -155,7 +168,8 @@ impl TimeProgressWidget {
                         _ => Scope::Year,
                     };
                 }
-                "start_monday" => self.week_starts_monday = value != "false",
+                // 與行事曆同一解析規則：只有明確設為 true / 1 才從週一開始
+                "start_monday" => self.week_starts_monday = value == "true" || value == "1",
                 _ => {}
             }
         }
@@ -309,14 +323,25 @@ impl TimeProgressWidget {
                 Self::focus_bar(self.focus, progress),
             ],
         };
+        // 右欄三列以彈性間隔上下撐滿：第一列頂端對齊左欄標題列，第三列貼欄底。
+        // 帶標籤的細條在 30 DIP 列高的底部留 3 DIP，左欄 16 DIP 粗條置中後底部留 4 DIP，
+        // 欄底再墊 1 DIP 讓左右兩條進度條的底緣落在同一條線
+        let mut right_rows = Vec::with_capacity(6);
+        for (index, &scope) in ALL_SCOPES
+            .iter()
+            .filter(|&&scope| scope != self.focus)
+            .enumerate()
+        {
+            if index > 0 {
+                right_rows.push(UiNode::Spacer);
+            }
+            right_rows.push(Self::secondary_bar(scope, self.progress_of(scope, now)));
+        }
+        right_rows.push(bottom_strut(MEDIUM_BAR_BASELINE_SHIFT));
         let right = UiNode::VStack {
-            gap: 8.0,
+            gap: 0.0,
             padding: 0.0,
-            children: ALL_SCOPES
-                .iter()
-                .filter(|&&scope| scope != self.focus)
-                .map(|&scope| Self::secondary_bar(scope, self.progress_of(scope, now)))
-                .collect(),
+            children: right_rows,
         };
         UiNode::HStack {
             gap: 16.0,
@@ -355,9 +380,9 @@ impl TimeProgressWidget {
                 children.push(Self::focus_number(progress, 52.0));
                 children.push(UiNode::caption(
                     format!(
-                        "{}已過 · {}",
+                        "{}已過 · 還剩 {}",
                         self.focus.label(),
-                        self.focus.remaining_text(progress)
+                        self.focus.remaining_amount(progress)
                     ),
                     12.0,
                     true,
@@ -376,6 +401,18 @@ impl TimeProgressWidget {
             padding: 16.0,
             children,
         }
+    }
+}
+
+/// 4x2 右欄欄底墊高 (DIP)：帶標籤細條的條底距列底 3 DIP、不帶標籤粗條距列底 4 DIP，相差 1 DIP。
+const MEDIUM_BAR_BASELINE_SHIFT: f32 = 1.0;
+
+/// 固定高度的透明墊條：沒有子節點的橫列只佔內距（直欄中的橫列不伸展、不收縮）。
+fn bottom_strut(height: f32) -> UiNode {
+    UiNode::HStack {
+        gap: 0.0,
+        padding: height * 0.5,
+        children: Vec::new(),
     }
 }
 
@@ -459,15 +496,67 @@ mod tests {
     fn computes_each_scope_from_local_time() {
         let w = widget("");
         let now = w.now(0);
-        // 今天 18:00 = 75%；週四 18:00 = (3 + 0.75) / 7 = 53%；12/10 = (9 + 0.75) / 31 = 31%
+        // 今天 18:00 = 75%；12/10 = (9 + 0.75) / 31 = 31.5% → 31%
         assert_eq!(w.progress_of(Scope::Day, &now).percent(), 75);
-        assert_eq!(w.progress_of(Scope::Week, &now).percent(), 53);
         assert_eq!(w.progress_of(Scope::Month, &now).percent(), 31);
-        // 第 344 天 18:00 = (343 + 0.75) / 365 = 94%
+        // 預設與行事曆相同由週日起算：週四是第 5 天，(4 + 0.75) / 7 = 67.9% → 68%
+        assert_eq!(w.progress_of(Scope::Week, &now).percent(), 68);
+        // 第 344 天 18:00 = (343 + 0.75) / 365 = 94.2% → 94%
         assert_eq!(w.progress_of(Scope::Year, &now).percent(), 94);
-        // 週日起算時，週四是第 5 天
-        let sunday_first = widget("start_monday = false");
-        assert_eq!(sunday_first.progress_of(Scope::Week, &now).percent(), 67);
+        // 週一起算時，週四是第 4 天：(3 + 0.75) / 7 = 53.6% → 54%
+        let monday_first = widget("start_monday = true");
+        assert_eq!(monday_first.progress_of(Scope::Week, &now).percent(), 54);
+        assert_eq!(
+            widget("start_monday = false")
+                .progress_of(Scope::Week, &now)
+                .percent(),
+            68
+        );
+    }
+
+    /// 一週起算日與行事曆小工具一致：預設週日（設定 `start_monday = true` 才從週一），
+    /// 週日 00:00 是「本週 0%」、週六 23:59 之後才滿一週。
+    #[test]
+    fn week_starts_on_sunday_like_the_calendar() {
+        // 週四 18:00 + 2 天 6 小時 = 週日 00:00
+        let sunday_midnight = NOW_MS + (2 * 86_400 + 6 * 3_600) * 1_000;
+        let mut w = widget("");
+        assert!(w.on_wakeup(sunday_midnight));
+        let now = w.now(0);
+        assert_eq!(now.weekday, 6, "週日（週一 = 0）");
+        assert_eq!(w.progress_of(Scope::Week, &now).percent(), 0);
+        assert_eq!(
+            Scope::Week.remaining_text(w.progress_of(Scope::Week, &now)),
+            "還剩 7 天"
+        );
+        // 同一時刻在週一起算時已過 6/7
+        let mut monday_first = widget("start_monday = true");
+        assert!(monday_first.on_wakeup(sunday_midnight));
+        assert_eq!(monday_first.progress_of(Scope::Week, &now).percent(), 86);
+    }
+
+    #[test]
+    fn percent_rounds_but_never_shows_the_end_points_early() {
+        let p = |elapsed_secs: u64, total_secs: u64| {
+            ScopeProgress {
+                elapsed_secs,
+                total_secs,
+            }
+            .percent()
+        };
+        // 四捨五入：66.7% → 67%、50.5% → 51%、31.4% → 31%
+        assert_eq!(p(2, 3), 67);
+        assert_eq!(p(505, 1_000), 51);
+        assert_eq!(p(314, 1_000), 31);
+        // 99.6% 仍顯示 99%，只有真正結束才是 100%
+        assert_eq!(p(996, 1_000), 99);
+        assert_eq!(p(999_999, 1_000_000), 99);
+        assert_eq!(p(1_000, 1_000), 100);
+        // 0.3% 顯示 1%，只有真正開始的那一刻是 0%
+        assert_eq!(p(3, 1_000), 1);
+        assert_eq!(p(1, 1_000_000), 1);
+        assert_eq!(p(0, 1_000), 0);
+        assert_eq!(p(5, 0), 0);
     }
 
     #[test]
@@ -475,16 +564,16 @@ mod tests {
         let w = widget("");
         let now = w.now(0);
         let text = |scope: Scope| scope.remaining_text(w.progress_of(scope, &now));
-        assert_eq!(text(Scope::Day), "還有 6 小時");
-        assert_eq!(text(Scope::Week), "還有 3 天");
-        assert_eq!(text(Scope::Month), "還有 21 天");
-        assert_eq!(text(Scope::Year), "還有 21 天");
+        assert_eq!(text(Scope::Day), "還剩 6 小時");
+        assert_eq!(text(Scope::Week), "還剩 2 天");
+        assert_eq!(text(Scope::Month), "還剩 21 天");
+        assert_eq!(text(Scope::Year), "還剩 21 天");
         // 一年最後一小時內改以分鐘計，且不提前顯示 100%
         let last = ScopeProgress {
             elapsed_secs: 365 * DAY_SECS - 90,
             total_secs: 365 * DAY_SECS,
         };
-        assert_eq!(Scope::Year.remaining_text(last), "還有 1 分鐘");
+        assert_eq!(Scope::Year.remaining_text(last), "還剩 1 分鐘");
         assert_eq!(last.percent(), 99);
     }
 
@@ -493,7 +582,7 @@ mod tests {
         let bars = widget("");
         assert_eq!(
             labels(&bars, WidgetSize::Small2x2),
-            vec!["今年", "94%", "還有 21 天"]
+            vec!["今年", "94%", "還剩 21 天"]
         );
         let medium = labels(&bars, WidgetSize::Medium4x2);
         assert_eq!(
@@ -501,20 +590,25 @@ mod tests {
             vec![
                 "今年",
                 "94%",
-                "還有 21 天",
+                "還剩 21 天",
                 "今天 75%",
-                "本週 53%",
+                "本週 68%",
                 "本月 31%"
             ]
+        );
+        // 4x4 長條：大數字下方的說明不重複範圍名稱
+        assert_eq!(
+            labels(&bars, WidgetSize::Large4x4)[3],
+            "今年已過 · 還剩 21 天"
         );
         let rings = widget("display_style = rings\nfocus_scope = day");
         assert_eq!(
             labels(&rings, WidgetSize::Small2x2),
-            vec!["今天", " 75%", "[center]還有 6 小時"]
+            vec!["今天", " 75%", "[center]還剩 6 小時"]
         );
         assert_eq!(
             labels(&rings, WidgetSize::Large4x4)[2..],
-            ["今天 75%", "本週 53%", "本月 31%", "今年 94%"]
+            ["今天 75%", "本週 68%", "本月 31%", "今年 94%"]
         );
     }
 
@@ -545,6 +639,49 @@ mod tests {
             })
             .collect();
         assert_eq!(sequence, ['B', 'S', 'B', 'S', 'B', 'S', 'B']);
+    }
+
+    /// 4x2 長條：左右兩欄頂、底對齊——右欄三列之間各夾一個彈性間隔撐滿欄高，
+    /// 第三列之後只有 1 DIP 墊條（讓細條底緣與左欄粗條底緣同線），左欄粗條貼欄底。
+    #[test]
+    fn medium_bars_fill_the_right_column_and_share_the_bottom_line() {
+        let flat = widget("")
+            .on_render(&FrameContext::for_size(
+                WidgetSize::Medium4x2,
+                ThemeMode::Dark,
+                1.0,
+            ))
+            .to_flat_nodes();
+        let columns: Vec<u32> = flat
+            .iter()
+            .filter(|n| n.parent == Some(0))
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(columns.len(), 2);
+        let sequence = |column: u32| -> Vec<char> {
+            flat.iter()
+                .filter(|n| n.parent == Some(column))
+                .map(|n| match &n.kind {
+                    FlatNodeKind::ProgressBar { .. } => 'B',
+                    FlatNodeKind::Spacer => 'S',
+                    FlatNodeKind::HStack => 'H',
+                    FlatNodeKind::Text { .. } => 'T',
+                    _ => '?',
+                })
+                .collect()
+        };
+        assert_eq!(sequence(columns[0]), ['T', 'T', 'T', 'S', 'B']);
+        assert_eq!(sequence(columns[1]), ['B', 'S', 'B', 'S', 'B', 'H']);
+        let right = flat.iter().find(|n| n.id == columns[1]);
+        assert!(right.is_some_and(|n| n.style.gap.abs() < f32::EPSILON));
+        let strut = flat
+            .iter()
+            .rfind(|n| n.parent == Some(columns[1]))
+            .filter(|n| matches!(n.kind, FlatNodeKind::HStack));
+        assert!(strut.is_some_and(|n| {
+            (n.style.padding * 2.0 - MEDIUM_BAR_BASELINE_SHIFT).abs() < f32::EPSILON
+                && !flat.iter().any(|child| child.parent == Some(n.id))
+        }));
     }
 
     #[test]
@@ -586,7 +723,7 @@ mod tests {
     #[test]
     fn redraws_only_when_a_visible_number_changes() {
         let mut w = widget("");
-        // 18:00 整過後一分鐘，「還有 6 小時」變成「還有 5 小時」
+        // 18:00 整過後一分鐘，「還剩 6 小時」變成「還剩 5 小時」
         assert!(w.on_wakeup(NOW_MS + 60_000));
         // 再過一分鐘：所有整數百分比與剩餘單位都沒變
         assert!(!w.on_wakeup(NOW_MS + 120_000));

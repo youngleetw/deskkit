@@ -20,6 +20,7 @@ host_actions = ["weather.sync"]
 [refresh]
 mode = "on_wakeup"
 preferred_interval_ms = 900000
+local_time = true
 
 [[config]]
 key = "city"

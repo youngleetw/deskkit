@@ -48,7 +48,9 @@ use windows::core::HSTRING;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::device::{SharedGpuDevice, classify_dx_error};
-use crate::icons::{IconSurface, draw_vector_icon_on, split_inline_icon};
+use crate::icons::{
+    ButtonStyle, IconSurface, button_style, draw_vector_icon_on, split_inline_icon,
+};
 use crate::layout::{
     DrawPrimitive, LayoutEngine, LayoutIssue, PrimitiveKind, TextMeasurer,
     audit_primitives_with_padding,
@@ -1160,13 +1162,16 @@ unsafe fn draw_packet_into_context(
 
         // 0. 柔和投影：多層漸擴圓角矩形疊加近似高斯模糊（僅於卡片重繪時計算，靜止零成本）
         if outset > 1.0 && palette.shadow_alpha > 0.001 {
+            // 淺色卡（深色文字）：接觸層放寬放淡，避免貼邊的深色帶看起來像一圈描邊
+            let light_card =
+                palette.text_primary.r + palette.text_primary.g + palette.text_primary.b < 1.5;
             draw_card_shadow(
                 ctx,
-                packet.width_dip,
-                packet.height_dip,
+                (packet.width_dip, packet.height_dip),
                 outset,
                 packet.lift.clamp(0.0, 1.0),
                 palette.shadow_alpha,
+                light_card,
             )?;
         }
 
@@ -1416,7 +1421,9 @@ unsafe fn draw_primitive(
                 tabular_nums,
                 ellipsis,
             } => {
+                // `col` 給今日圓形徽章、行程色條等圖形；文字一律用 `text_col`（淺色卡面壓暗的語意色）
                 let col = palette.resolve_semantic(*color);
+                let text_col = palette.resolve_text_semantic(*color);
                 if let Some(badge_text) = content.strip_prefix("[today]").map(str::trim) {
                     // Apple 行事曆今日紅色實心圓形徽章
                     // 直徑取字級的 1.9 倍（接近 Apple 行事曆的今日圓），但不超出格子
@@ -1483,7 +1490,7 @@ unsafe fn draw_primitive(
                             right: primitive.x + primitive.width,
                             bottom: primitive.y + primitive.height,
                         },
-                        col,
+                        text_col,
                         1,
                     )?;
                     let radius = (*size * 0.13).clamp(1.25, 2.0);
@@ -1515,7 +1522,7 @@ unsafe fn draw_primitive(
                             right: primitive.x + primitive.width,
                             bottom: primitive.y + primitive.height,
                         },
-                        col,
+                        text_col,
                         1,
                     )?;
                 } else {
@@ -1535,7 +1542,7 @@ unsafe fn draw_primitive(
                                 right: left_x + icon_sz,
                                 bottom: iy + icon_sz,
                             },
-                            col,
+                            text_col,
                             icon_surface,
                         )?;
                         left_x += icon_sz + INLINE_ICON_GAP;
@@ -1556,7 +1563,7 @@ unsafe fn draw_primitive(
                                 right: primitive.x + primitive.width,
                                 bottom: primitive.y + primitive.height,
                             },
-                            col,
+                            text_col,
                             0,
                         )?;
                     }
@@ -1800,8 +1807,12 @@ unsafe fn draw_primitive(
                     right: primitive.x + primitive.width - shrink_x,
                     bottom: primitive.y + primitive.height - shrink_y,
                 };
-                let checkbox =
-                    label.is_empty() && matches!(icon.as_deref(), Some("check" | "circle"));
+                // 圖示名稱的樣式後綴：`:primary` 強調色實心膠囊＋白色圖示與文字；`:plain` 只有圖示、
+                // 平時不畫底色（懸停／按下才淡淡浮現）。純文字按鈕以 `icon = ":primary"` 標示主要動作。
+                let (icon_base, style) = button_style(icon.as_deref());
+                let primary = style == ButtonStyle::Primary;
+                let plain = style == ButtonStyle::Plain;
+                let checkbox = label.is_empty() && matches!(icon_base, Some("check" | "circle"));
                 let pill_radius = ((pill_rect.bottom - pill_rect.top)
                     .min(pill_rect.right - pill_rect.left))
                     * 0.5;
@@ -1810,11 +1821,21 @@ unsafe fn draw_primitive(
                     radiusX: pill_radius,
                     radiusY: pill_radius,
                 };
-                let bg_color = mix_color(
-                    mix_color(palette.button_bg, palette.button_hover_bg, hover),
-                    palette.button_pressed_bg,
-                    press,
-                );
+                let bg_color = if primary {
+                    // 懸停略亮、按下略暗（實心按鈕不能沿用灰色控制項的疊色）
+                    let lit = mix_color(
+                        palette.accent,
+                        ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+                        hover * 0.12,
+                    );
+                    mix_color(lit, ColorRgba::new(0.0, 0.0, 0.0, 1.0), press * 0.16)
+                } else {
+                    mix_color(
+                        mix_color(palette.button_bg, palette.button_hover_bg, hover),
+                        palette.button_pressed_bg,
+                        press,
+                    )
+                };
                 if checkbox {
                     // 勾選圈不畫膠囊；僅在懸停或按壓時以淡圓底提示可點
                     let emphasis = hover.max(press);
@@ -1838,20 +1859,33 @@ unsafe fn draw_primitive(
                         )?;
                         ctx.FillEllipse(&raw const halo, &halo_brush);
                     }
+                } else if plain {
+                    let emphasis = hover.max(press);
+                    if emphasis > 0.01 {
+                        let bg_brush = make_brush(
+                            ctx,
+                            ColorRgba {
+                                a: bg_color.a * emphasis,
+                                ..bg_color
+                            },
+                        )?;
+                        ctx.FillRoundedRectangle(&raw const pill, &bg_brush);
+                    }
                 } else {
                     let bg_brush = make_brush(ctx, bg_color)?;
                     ctx.FillRoundedRectangle(&raw const pill, &bg_brush);
                 }
-                if !checkbox && palette.button_border.a > 0.001 {
+                if !checkbox && !primary && !plain && palette.button_border.a > 0.001 {
                     let outline_brush = make_brush(ctx, palette.button_border)?;
                     ctx.DrawRoundedRectangle(&raw const pill, &outline_brush, 1.0, None);
                 }
 
                 let (inline_icon, clean_label) = split_inline_icon(label);
-                let chosen_icon = icon.as_deref().or(inline_icon);
+                let chosen_icon = icon_base.or(inline_icon);
 
                 if let Some(icon_name) = chosen_icon {
                     let icon_col = match icon_name {
+                        _ if primary => ColorRgba::new(1.0, 1.0, 1.0, 1.0),
                         "check" => palette.success,
                         "circle" => palette.text_secondary,
                         "play" => palette.accent,
@@ -1860,6 +1894,9 @@ unsafe fn draw_primitive(
                     if clean_label.is_empty() {
                         let sz = if checkbox {
                             22.0 * (1.0 - 0.06 * press)
+                        } else if plain {
+                            // 無底色的圖示按鈕只靠圖形本身辨識：比膠囊內的圖示大一階
+                            (primitive.height * 0.66).clamp(14.0, 22.0) * (1.0 - 0.04 * press)
                         } else {
                             (primitive.height * 0.56).clamp(12.0, 18.0) * (1.0 - 0.04 * press)
                         };
@@ -1912,7 +1949,11 @@ unsafe fn draw_primitive(
                                 right: primitive.x + primitive.width - 10.0,
                                 bottom: primitive.y + primitive.height,
                             },
-                            palette.text_primary,
+                            if primary {
+                                ColorRgba::new(1.0, 1.0, 1.0, 1.0)
+                            } else {
+                                palette.text_primary
+                            },
                             0,
                         )?;
                     }
@@ -1927,7 +1968,11 @@ unsafe fn draw_primitive(
                         false,
                         false,
                         pill.rect,
-                        palette.text_primary,
+                        if primary {
+                            ColorRgba::new(1.0, 1.0, 1.0, 1.0)
+                        } else {
+                            palette.text_primary
+                        },
                         1,
                     )?;
                 }
@@ -1948,25 +1993,33 @@ unsafe fn draw_primitive(
                 };
                 let (asset_id, _) = crate::layout::split_asset_size(asset_id);
                 if let Some(rest) = asset_id.strip_prefix("icon:") {
-                    let (icon_name, sem_col) = if let Some((n, c)) = rest.split_once(':') {
-                        let col = match c {
-                            "success" => palette.success,
-                            "warning" => palette.warning,
-                            "danger" => palette.danger,
-                            "primary" => palette.text_primary,
-                            "secondary" => palette.text_secondary,
-                            _ => palette.accent,
-                        };
-                        (n, col)
-                    } else {
-                        (rest, palette.accent)
-                    };
-                    let badge_bg =
-                        make_brush(ctx, ColorRgba::new(sem_col.r, sem_col.g, sem_col.b, 0.16))?;
-                    ctx.FillRoundedRectangle(&raw const rect, &badge_bg);
-                    // 放大作為主視覺時加大內距，圖示不至於撐滿整塊色塊
+                    // `icon:<名稱>[:<色調>][:plain]`：預設畫在淡色圓角色塊上（像 App 圖示）；
+                    // 加上 `plain` 時不畫色塊、圖形撐滿整個方框（例如天氣主圖示與溫度並排）
+                    let mut parts = rest.split(':');
+                    let icon_name = parts.next().unwrap_or_default();
+                    let mut sem_col = palette.accent;
+                    let mut plain = false;
+                    for part in parts {
+                        match part {
+                            "plain" => plain = true,
+                            "success" => sem_col = palette.success,
+                            "warning" => sem_col = palette.warning,
+                            "danger" => sem_col = palette.danger,
+                            "primary" => sem_col = palette.text_primary,
+                            "secondary" => sem_col = palette.text_secondary,
+                            _ => {}
+                        }
+                    }
                     let side = primitive.width.min(primitive.height);
-                    let pad = (side * if side > 60.0 { 0.30 } else { 0.20 }).max(2.0);
+                    let pad = if plain {
+                        0.0
+                    } else {
+                        let badge_bg =
+                            make_brush(ctx, ColorRgba::new(sem_col.r, sem_col.g, sem_col.b, 0.16))?;
+                        ctx.FillRoundedRectangle(&raw const rect, &badge_bg);
+                        // 放大作為主視覺時加大內距，圖示不至於撐滿整塊色塊
+                        (side * if side > 60.0 { 0.30 } else { 0.20 }).max(2.0)
+                    };
                     draw_vector_icon_on(
                         ctx,
                         gpu,
@@ -2095,7 +2148,8 @@ unsafe fn draw_radial_gauge(
         let (val_icon, val_text) = split_inline_icon(value_text);
         if let Some(icon_name) = val_icon {
             if val_text.is_empty() {
-                let isz = (radius * 0.92).clamp(16.0, 34.0);
+                // 圓環中央只放圖示時約佔環內徑 40%（Apple「電池」小工具的比例）：一眼認得出裝置，又不撐滿環內
+                let isz = (radius * 0.76).clamp(16.0, 36.0);
                 draw_vector_icon_on(
                     ctx,
                     gpu,
@@ -2344,25 +2398,22 @@ unsafe fn draw_sparkline_series(
         }
 
         let min_y = primitive.y + 1.0;
-        let max_y = bottom_y - 1.0;
-        let last_idx = coords.len() - 1;
-        for i in 0..last_idx {
-            let p0 = if i == 0 { coords[0] } else { coords[i - 1] };
-            let p1 = coords[i];
-            let p2 = coords[i + 1];
-            let p3 = if i + 2 <= last_idx {
-                coords[i + 2]
-            } else {
-                coords[last_idx]
-            };
-            // Catmull-Rom 轉三次貝茲控制點（張力係數 1/6，避免過衝）
+        let max_y = (bottom_y - 1.0).max(min_y);
+        // Fritsch–Carlson 單調三次插值：峰谷處切線為零（峰頂圓滑、沒有尖角），
+        // 各段保持單調，不會過衝出資料範圍（例如畫出低於零的值）
+        let tangents = monotone_tangents(&coords);
+        for (i, pair) in coords.windows(2).enumerate() {
+            let (p1, p2) = (pair[0], pair[1]);
+            let third = (p2.X - p1.X) / 3.0;
+            let m1 = tangents.get(i).copied().unwrap_or(0.0);
+            let m2 = tangents.get(i + 1).copied().unwrap_or(0.0);
             let cp1 = Vector2 {
-                X: p1.X + (p2.X - p0.X) / 6.0,
-                Y: (p1.Y + (p2.Y - p0.Y) / 6.0).clamp(min_y, max_y),
+                X: p1.X + third,
+                Y: (m1 * third + p1.Y).clamp(min_y, max_y),
             };
             let cp2 = Vector2 {
-                X: p2.X - (p3.X - p1.X) / 6.0,
-                Y: (p2.Y - (p3.Y - p1.Y) / 6.0).clamp(min_y, max_y),
+                X: p2.X - third,
+                Y: (-m2 * third + p2.Y).clamp(min_y, max_y),
             };
             let seg = D2D1_BEZIER_SEGMENT {
                 point1: cp1,
@@ -2392,11 +2443,16 @@ unsafe fn draw_sparkline_series(
             let stops = [
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
-                    color: to_d2d_color(ColorRgba::new(color.r, color.g, color.b, 0.26)),
+                    color: to_d2d_color(ColorRgba::new(color.r, color.g, color.b, 0.24)),
+                },
+                // 填色在折線下方約一半處就淡到接近透明，像 Apple 股市的面積圖，而不是實心色塊
+                D2D1_GRADIENT_STOP {
+                    position: 0.45,
+                    color: to_d2d_color(ColorRgba::new(color.r, color.g, color.b, 0.07)),
                 },
                 D2D1_GRADIENT_STOP {
-                    position: 0.7,
-                    color: to_d2d_color(ColorRgba::new(color.r, color.g, color.b, 0.05)),
+                    position: 0.85,
+                    color: to_d2d_color(ColorRgba::new(color.r, color.g, color.b, 0.0)),
                 },
                 D2D1_GRADIENT_STOP {
                     position: 1.0,
@@ -2409,10 +2465,16 @@ unsafe fn draw_sparkline_series(
                 D2D1_GAMMA_2_2,
                 D2D1_EXTEND_MODE_CLAMP,
             ) {
+                // 漸層從折線最高點起算往下淡出：數值長期偏高時填色也不會變成一整塊實心色
+                let crest_y = coords
+                    .iter()
+                    .map(|c| c.Y)
+                    .fold(bottom_y, f32::min)
+                    .min(bottom_y - 1.0);
                 let grad_props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                     startPoint: Vector2 {
                         X: primitive.x,
-                        Y: primitive.y,
+                        Y: crest_y,
                     },
                     endPoint: Vector2 {
                         X: primitive.x,
@@ -2436,17 +2498,16 @@ unsafe fn draw_sparkline_series(
             resources.round_stroke.as_ref(),
         );
 
-        // 最新資料點標記（僅主曲線）
-        if fill_area {
-            if let Some(&last_pt) = coords.last() {
-                let dot_brush = make_brush(ctx, color)?;
-                let dot = D2D1_ELLIPSE {
-                    point: last_pt,
-                    radiusX: 2.6,
-                    radiusY: 2.6,
-                };
-                ctx.FillEllipse(&raw const dot, &dot_brush);
-            }
+        // 最新資料點標記：主、次曲線都畫（次曲線略小），兩條線的樣式才一致
+        if let Some(&last_pt) = coords.last() {
+            let dot_brush = make_brush(ctx, color)?;
+            let radius = if fill_area { 2.6 } else { 2.2 };
+            let dot = D2D1_ELLIPSE {
+                point: last_pt,
+                radiusX: radius,
+                radiusY: radius,
+            };
+            ctx.FillEllipse(&raw const dot, &dot_brush);
         }
         Ok(())
     }
@@ -2575,12 +2636,18 @@ unsafe fn draw_text(
 /// 繪製卡片投影：`lift` 越大陰影越深、越下移、越擴散（卡片被拿起浮離桌面）。
 unsafe fn draw_card_shadow(
     ctx: &ID2D1DeviceContext,
-    width: f32,
-    height: f32,
+    (width, height): (f32, f32),
     outset: f32,
     lift: f32,
     base_alpha: f32,
+    light_card: bool,
 ) -> Result<(), RenderError> {
+    // 接觸層：深色卡緊貼邊緣交代距離；淺色卡放寬、放淡、下移，只留柔和的落地感
+    let (contact_blur, contact_offset, contact_alpha, contact_steps) = if light_card {
+        (7.0, 2.0, base_alpha * 0.22, 6)
+    } else {
+        (4.0, 1.0, base_alpha * 0.5, 4)
+    };
     // 雙層投影：大範圍柔和的環境層撐起懸浮感，緊貼邊緣的接觸層交代卡片與桌面的距離
     let ambient_blur = (26.0 + 8.0 * lift).min(outset - 2.0).max(2.0);
     // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
@@ -2596,10 +2663,10 @@ unsafe fn draw_card_shadow(
         draw_shadow_layer(
             ctx,
             (width, height, CARD_CORNER_RADIUS_DIP),
-            4.0,
-            1.0,
-            base_alpha * 0.5,
-            4,
+            contact_blur,
+            contact_offset,
+            contact_alpha,
+            contact_steps,
         )
     }
 }
@@ -2813,7 +2880,7 @@ unsafe fn draw_gauge_value(
     base_font: f32,
     palette: &ThemePalette,
 ) -> Result<(), RenderError> {
-    const MIN_FONT: f32 = 10.0;
+    const MIN_FONT: f32 = 11.0;
     let weight = if base_font >= 26.0 { 500 } else { 600 };
     let fit = |content: &str, font: f32| {
         let w = text_width(gpu, resources, content, font, weight, true);
@@ -2828,12 +2895,11 @@ unsafe fn draw_gauge_value(
     let split = text
         .rsplit_once(' ')
         .filter(|(number, unit)| !number.contains(' ') && !unit.is_empty());
-    let _ = single;
     // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
     unsafe {
         if let Some((number, unit)) = split {
             let number_font = fit(number, base_font * 0.9).max(MIN_FONT);
-            let unit_font = (number_font * 0.5).clamp(9.0, 12.0);
+            let unit_font = (number_font * 0.5).clamp(11.0, 13.0);
             let top = cy - f32::midpoint(number_font * 1.2, unit_font * 1.25);
             draw_text(
                 ctx,
@@ -2893,6 +2959,47 @@ unsafe fn draw_gauge_value(
             )
         }
     }
+}
+
+/// Fritsch–Carlson 單調三次插值的各點切線（dy/dx）。
+///
+/// 相鄰兩段斜率異號或任一為零（峰、谷、平台）時切線為零；其餘取加權調和平均，
+/// 保證每一段曲線都落在兩端點的縱座標之間。
+fn monotone_tangents(points: &[Vector2]) -> Vec<f32> {
+    let slope = |a: Vector2, b: Vector2| {
+        let dx = b.X - a.X;
+        if dx.abs() < f32::EPSILON {
+            0.0
+        } else {
+            (b.Y - a.Y) / dx
+        }
+    };
+    let n = points.len();
+    let mut tangents = vec![0.0; n];
+    if n < 2 {
+        return tangents;
+    }
+    tangents[0] = slope(points[0], points[1]);
+    tangents[n - 1] = slope(points[n - 2], points[n - 1]);
+    for k in 1..n - 1 {
+        let (prev, cur, next) = (points[k - 1], points[k], points[k + 1]);
+        let (d0, d1) = (slope(prev, cur), slope(cur, next));
+        if d0 * d1 <= 0.0 {
+            continue;
+        }
+        let (h0, h1) = (cur.X - prev.X, next.X - cur.X);
+        tangents[k] = 3.0 * (h0 + h1) / ((2.0 * h1 + h0) / d0 + (h1 + 2.0 * h0) / d1);
+    }
+    // 端點切線不可與相鄰段反向，也不可陡於該段的三倍（否則第一段會過衝）
+    for (k, neighbour) in [(0, 1), (n - 1, n - 2)] {
+        let d = slope(points[k.min(neighbour)], points[k.max(neighbour)]);
+        if tangents[k] * d <= 0.0 {
+            tangents[k] = 0.0;
+        } else if tangents[k].abs() > 3.0 * d.abs() {
+            tangents[k] = 3.0 * d;
+        }
+    }
+    tangents
 }
 
 /// 對齊裝置像素。
@@ -3863,5 +3970,31 @@ mod tests {
         assert!(bytes.len() > 100);
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn monotone_curve_never_leaves_each_segment_range() {
+        let pts: Vec<Vector2> = [10.0_f32, 80.0, 12.0, 12.0, 60.0, 5.0]
+            .iter()
+            .enumerate()
+            .map(|(i, &y)| Vector2 {
+                #[allow(clippy::cast_precision_loss)]
+                X: i as f32 * 20.0,
+                Y: y,
+            })
+            .collect();
+        let m = monotone_tangents(&pts);
+        // 峰與谷的切線為零：峰頂圓滑
+        assert!(m[1].abs() < 1e-6 && m[2].abs() < 1e-6 && m[4].abs() < 1e-6);
+        for (i, pair) in pts.windows(2).enumerate() {
+            let third = (pair[1].X - pair[0].X) / 3.0;
+            let (lo, hi) = (pair[0].Y.min(pair[1].Y), pair[0].Y.max(pair[1].Y));
+            for cy in [m[i] * third + pair[0].Y, -m[i + 1] * third + pair[1].Y] {
+                assert!(
+                    cy >= lo - 1e-3 && cy <= hi + 1e-3,
+                    "第 {i} 段控制點 {cy} 超出 {lo}..{hi}"
+                );
+            }
+        }
     }
 }

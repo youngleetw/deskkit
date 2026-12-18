@@ -382,6 +382,25 @@ fn format_lunar_day(day: u8) -> &'static str {
     NAMES[usize::from(day.saturating_sub(1)).min(29)]
 }
 
+/// 時間戳在指定時區（相對 UTC 的分鐘偏移）的 UNIX Epoch 日序。
+fn epoch_day(timestamp_ms: u64, offset_minutes: i32) -> i64 {
+    let total_secs = i64::try_from(timestamp_ms / 1_000).unwrap_or(0);
+    (total_secs + i64::from(offset_minutes) * 60).div_euclid(86_400)
+}
+
+/// 遠端城市相對本地是「昨天」或「明天」；同一天時為 `None`（不標示）。
+fn relative_day_word(
+    timestamp_ms: u64,
+    local_offset: i32,
+    remote_offset: i32,
+) -> Option<&'static str> {
+    match epoch_day(timestamp_ms, remote_offset) - epoch_day(timestamp_ms, local_offset) {
+        d if d < 0 => Some("昨天"),
+        d if d > 0 => Some("明天"),
+        _ => None,
+    }
+}
+
 /// Howard Hinnant 演算法：由 UNIX epoch 天數計算公曆 `(year, month, day)`（零依賴、WASM 友善）。
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
@@ -399,6 +418,58 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
         u32::try_from(m).unwrap_or(1),
         u32::try_from(d).unwrap_or(1),
     )
+}
+
+/// 6x4 世界時鐘列與列之間的間距 (DIP)：列本身約 37 DIP 高，加上間距後列距約 60 DIP。
+const XLARGE_ROW_GAP: f32 = 23.0;
+/// 6x4 本地時區不在城市表內、需列出五座城市時的較緊列距 (DIP)，整組仍放得進卡高。
+const XLARGE_DENSE_ROW_GAP: f32 = 14.0;
+
+/// 6x4 左欄主時間組底部光學補償空白的字級相對於主時間字級的比例（空白行高約 1.35 倍字級，
+/// 96 DIP 主時間時約補 24 DIP，抵銷數字上方行距造成的視覺重心偏低）。
+const XLARGE_OPTICAL_PAD_RATIO: f32 = 0.19;
+/// 6x4 右欄小標「世界時鐘」與第一列城市之間的距離 (DIP)。
+const XLARGE_CAPTION_GAP: f32 = 10.0;
+
+/// 6x4 右欄內容：小標「世界時鐘」與以固定列距緊湊排列的城市列成為一組，
+/// 頂端墊一行與左欄標題等高的空白，整組上下各一個彈性間隔：與左欄「主時間 + 日期」組
+/// 同樣在標題列以下的內容區垂直置中，兩欄的視覺重心對齊、底部不再留一大段空白。
+///
+/// 小標與城市列包在只佔內容高度的橫列裡，不參與剩餘高度分配；五座城市時改用較緊的列距。
+fn xlarge_world_column(rows: Vec<UiNode>) -> Vec<UiNode> {
+    let row_gap = if rows.len() > 4 {
+        XLARGE_DENSE_ROW_GAP
+    } else {
+        XLARGE_ROW_GAP
+    };
+    vec![
+        UiNode::Text {
+            content: " ".to_string(),
+            size: 13.0,
+            weight: 600,
+            color: SemanticColor::Primary,
+            tabular_nums: false,
+            ellipsis: false,
+        },
+        UiNode::Spacer,
+        UiNode::HStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: vec![UiNode::VStack {
+                gap: XLARGE_CAPTION_GAP,
+                padding: 0.0,
+                children: vec![
+                    UiNode::caption("世界時鐘".to_string(), 13.0, false),
+                    UiNode::VStack {
+                        gap: row_gap,
+                        padding: 0.0,
+                        children: rows,
+                    },
+                ],
+            }],
+        },
+        UiNode::Spacer,
+    ]
 }
 
 impl Widget for ClockWidget {
@@ -518,10 +589,10 @@ impl Widget for ClockWidget {
         let short_footnote = if lunar_str.is_empty() {
             date_str.clone()
         } else {
-            format!("{date_str}  ·  {lunar_str}")
+            format!("{date_str} · {lunar_str}")
         };
         let long_footnote = if self.show_lunar && !lunar_full_str.is_empty() {
-            format!("{full_date_str}  ·  {lunar_full_str}")
+            format!("{full_date_str} · {lunar_full_str}")
         } else {
             full_date_str.clone()
         };
@@ -534,13 +605,19 @@ impl Widget for ClockWidget {
                 format!("{hm} {sfx}")
             }
         };
+        // 2×2 的條列寬度放不下「昨天 · 」前綴，其餘尺寸在遠端與本地不同日時標示
+        let show_day = !matches!(ctx.size, WidgetSize::Small2x2);
         let city_diff = |city: &CityZone| -> String {
             let diff_hours = (city.offset_minutes - self.local_offset_minutes) / 60;
-            match diff_hours.cmp(&0) {
+            let hours = match diff_hours.cmp(&0) {
                 std::cmp::Ordering::Equal if city.label == local_city => "本地時間".to_string(),
                 std::cmp::Ordering::Equal => "時間相同".to_string(),
                 std::cmp::Ordering::Greater => format!("+{diff_hours} 小時"),
                 std::cmp::Ordering::Less => format!("−{} 小時", diff_hours.abs()),
+            };
+            match relative_day_word(ts, self.local_offset_minutes, city.offset_minutes) {
+                Some(day) if show_day => format!("{day} · {hours}"),
+                _ => hours,
             }
         };
         let city_name = |city: &CityZone, size: f32| UiNode::Text {
@@ -710,16 +787,19 @@ impl Widget for ClockWidget {
                         children: DEFAULT_CITIES.iter().map(|c| city_row(c, 17.0)).collect(),
                     };
                 }
+                // 48 DIP：「23:59」約 107 DIP 寬，放得進 128 DIP 內容寬。時間前後各一個彈性間隔，
+                // 置中於標題與貼底日期之間，上下留白平衡，不把空白全堆在時間與日期之間
                 let hero_size = if self.show_seconds || !hero_suffix.is_empty() {
                     26.0
                 } else {
-                    40.0
+                    48.0
                 };
                 UiNode::VStack {
                     gap: 0.0,
                     padding: 16.0,
                     children: vec![
                         title,
+                        UiNode::Spacer,
                         hero(hero_size),
                         UiNode::Spacer,
                         UiNode::caption(short_footnote, 11.0, true),
@@ -820,12 +900,12 @@ impl Widget for ClockWidget {
                 let date_line = if weekday_part.is_empty() {
                     date_part.to_string()
                 } else {
-                    format!("{weekday_part}  ·  {date_part}")
+                    format!("{weekday_part} · {date_part}")
                 };
-                // 左欄：標題 + 主時間 + 日期／農曆，整組以上下兩個彈性間隔垂直置中於卡高
+                // 左欄：標題固定在左上（與其他卡片同一位置）；主時間 + 日期／農曆在其下的剩餘高度垂直置中
                 let mut focus = vec![
-                    UiNode::Spacer,
                     title,
+                    UiNode::Spacer,
                     hero_weighted(hero_size, 400),
                     UiNode::Text {
                         content: date_line,
@@ -839,16 +919,28 @@ impl Widget for ClockWidget {
                 if self.show_lunar && !lunar_full_str.is_empty() {
                     focus.push(UiNode::caption(lunar_full_str.clone(), 13.0, false));
                 }
+                // 主時間文字框在數字上方留有約 0.3 倍字級的行距：組底墊一行等比例的空白，
+                // 讓「數字頂端到日期／農曆底端」的視覺重心落在內容區中線，與右欄置中的清單對齊
+                focus.push(UiNode::Text {
+                    content: " ".to_string(),
+                    size: (hero_size * XLARGE_OPTICAL_PAD_RATIO).round(),
+                    weight: 400,
+                    color: SemanticColor::Secondary,
+                    tabular_nums: false,
+                    ellipsis: false,
+                });
                 focus.push(UiNode::Spacer);
-                // 右欄：世界時鐘直列（城市 + 時差在左、時間在右），列與列之間以彈性間隔等距，
-                // 首末列貼齊內距，填滿整個欄高
-                let mut world_rows = Vec::with_capacity(9);
-                for city in remote_cities.iter().take(5) {
-                    if !world_rows.is_empty() {
-                        world_rows.push(UiNode::Spacer);
-                    }
-                    world_rows.push(city_row(city, if self.use_24h { 28.0 } else { 20.0 }));
-                }
+                // 右欄：小標「世界時鐘」與世界時鐘直列（城市 + 時差在左、時間在右）以固定列距
+                // 緊湊成一組（每列約 60 DIP），與左欄同樣在標題列以下的內容區垂直置中
+                // （見 [`xlarge_world_column`]），不再均分整個卡高
+                let time_size = if self.use_24h { 28.0 } else { 20.0 };
+                let world_rows = xlarge_world_column(
+                    remote_cities
+                        .iter()
+                        .take(5)
+                        .map(|c| city_row(c, time_size))
+                        .collect(),
+                );
                 UiNode::HStack {
                     gap: 28.0,
                     padding: 16.0,
@@ -956,8 +1048,8 @@ mod tests {
             FlatNodeKind::Text { content, size, weight, .. }
                 if content == "00:00" && (*size - 96.0).abs() < 0.01 && *weight == 400
         )));
-        // 左右兩欄：左欄以上下兩個彈性間隔把「標題 + 主時間 + 日期」垂直置中；
-        // 右欄為四列世界時鐘，列間以彈性間隔等距排滿欄高（不再使用底部橫列）
+        // 左右兩欄：左欄標題在左上，主時間 + 日期在其下以兩個彈性間隔垂直置中；
+        // 右欄：小標（與左欄標題同列）+ 四列世界時鐘緊湊成一組（固定列距、不均分整個卡高），欄底留彈性間隔
         assert!(matches!(wide_flat[0].kind, FlatNodeKind::HStack));
         let columns: Vec<u32> = wide_flat
             .iter()
@@ -976,28 +1068,131 @@ mod tests {
         assert!(matches!(
             left.as_slice(),
             [
-                FlatNodeKind::Spacer,
                 FlatNodeKind::Text { size, .. },
+                FlatNodeKind::Spacer,
                 FlatNodeKind::Text { .. },
                 ..,
                 FlatNodeKind::Spacer,
             ] if (*size - 13.0).abs() < 0.01
         ));
-        let right = kinds_of(columns[1]);
-        assert_eq!(
-            right
+        assert_xlarge_world_group(&wide_flat, columns[1]);
+        assert_xlarge_dense_rows_when_local_zone_is_unlisted(ts_ms);
+    }
+
+    /// 6×4 右欄：頂端一行與標題等高的空白，其下「小標 + 城市列」一組以上下兩個彈性間隔
+    /// 在標題列以下的內容區垂直置中（與左欄同一區域、視覺重心對齊）。
+    fn assert_xlarge_world_group(wide_flat: &[deskkit_sdk::FlatUiNode], column: u32) {
+        let kinds_of = |parent: u32| -> Vec<&FlatNodeKind> {
+            wide_flat
                 .iter()
-                .filter(|k| matches!(k, FlatNodeKind::HStack))
-                .count(),
-            4
-        );
-        assert_eq!(
-            right
+                .filter(|n| n.parent == Some(parent))
+                .map(|n| &n.kind)
+                .collect()
+        };
+        let right = kinds_of(column);
+        assert!(matches!(
+            right.as_slice(),
+            [
+                FlatNodeKind::Text { content, size, .. },
+                FlatNodeKind::Spacer,
+                FlatNodeKind::HStack,
+                FlatNodeKind::Spacer
+            ] if content.trim().is_empty() && (*size - 13.0).abs() < 0.01
+        ));
+        // 小標與清單包在只佔內容高度的橫列裡：四列之間只有固定列距，沒有任何彈性間隔
+        let wrapper = wide_flat
+            .iter()
+            .find(|n| n.parent == Some(column) && matches!(n.kind, FlatNodeKind::HStack));
+        let group = wrapper.and_then(|w| {
+            wide_flat
                 .iter()
-                .filter(|k| matches!(k, FlatNodeKind::Spacer))
-                .count(),
-            3
+                .find(|n| n.parent == Some(w.id) && matches!(n.kind, FlatNodeKind::VStack))
+        });
+        assert!(group.is_some_and(|g| (g.style.gap - XLARGE_CAPTION_GAP).abs() < 0.01));
+        let group_kids = group.map(|g| kinds_of(g.id)).unwrap_or_default();
+        assert!(matches!(
+            group_kids.as_slice(),
+            [FlatNodeKind::Text { content, size, .. }, FlatNodeKind::VStack]
+                if content == "世界時鐘" && (*size - 13.0).abs() < 0.01
+        ));
+        let list = group.and_then(|g| {
+            wide_flat
+                .iter()
+                .find(|n| n.parent == Some(g.id) && matches!(n.kind, FlatNodeKind::VStack))
+        });
+        let rows = list.map(|l| kinds_of(l.id)).unwrap_or_default();
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|kind| matches!(kind, FlatNodeKind::HStack)));
+        assert!(list.is_some_and(|l| (l.style.gap - XLARGE_ROW_GAP).abs() < 0.01));
+    }
+
+    /// 本地時區不在城市表內（如 UTC+3）時列出五座城市：改用較緊的列距，仍是一組、不均分卡高。
+    fn assert_xlarge_dense_rows_when_local_zone_is_unlisted(ts_ms: u64) {
+        let mut clock = ClockWidget::default();
+        clock.apply_config("host_tz_offset_min = 180");
+        assert!(clock.on_wakeup(ts_ms));
+        let flat = clock
+            .on_render(&FrameContext::for_size(
+                WidgetSize::XLarge6x4,
+                ThemeMode::Dark,
+                1.0,
+            ))
+            .to_flat_nodes();
+        let list = flat.iter().find(|n| {
+            matches!(n.kind, FlatNodeKind::VStack)
+                && (n.style.gap - XLARGE_DENSE_ROW_GAP).abs() < 0.01
+        });
+        let rows = list.map_or(0, |l| {
+            flat.iter()
+                .filter(|n| n.parent == Some(l.id) && matches!(n.kind, FlatNodeKind::HStack))
+                .count()
+        });
+        assert_eq!(rows, 5);
+        assert!(
+            !flat
+                .iter()
+                .any(|n| list.is_some_and(|l| n.parent == Some(l.id))
+                    && matches!(n.kind, FlatNodeKind::Spacer))
         );
+    }
+
+    /// 世界時鐘：遠端與本地不同日時，時差那一行前面標示「昨天」／「明天」；同日不標。
+    #[test]
+    fn world_clock_marks_remote_cities_on_another_day() {
+        let diff_texts = |ts_ms: u64, size: WidgetSize| -> Vec<String> {
+            let mut clock = ClockWidget::default();
+            assert!(clock.on_init("host_tz_offset_min = 480").is_ok());
+            let mut ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+            ctx.timestamp_ms = ts_ms;
+            clock
+                .on_render(&ctx)
+                .to_flat_nodes()
+                .into_iter()
+                .filter_map(|n| match n.kind {
+                    FlatNodeKind::Text { content, .. } if content.contains("小時") => {
+                        Some(content)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        // 台北 2026-12-18 15:29（UTC 07:29）：東京同日、倫敦同日 07:29、紐約 02:29 同日、舊金山前一天 23:29
+        let afternoon = (20_805_u64 * 86_400 + 7 * 3_600 + 29 * 60) * 1_000;
+        for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+            assert_eq!(
+                diff_texts(afternoon, size),
+                ["+1 小時", "−8 小時", "−13 小時", "昨天 · −16 小時"],
+                "{size:?}"
+            );
+        }
+        // 台北 23:30（UTC 15:30）：東京已是隔天 00:30
+        let late = (20_805_u64 * 86_400 + 15 * 3_600 + 30 * 60) * 1_000;
+        let texts = diff_texts(late, WidgetSize::Large4x4);
+        assert_eq!(texts.first().map(String::as_str), Some("明天 · +1 小時"));
+        assert!(texts.iter().skip(1).all(|t| !t.contains("天")), "{texts:?}");
+        assert_eq!(relative_day_word(late, 480, 480), None);
+        assert_eq!(relative_day_word(late, 480, 540), Some("明天"));
+        assert_eq!(relative_day_word(afternoon, 480, -480), Some("昨天"));
     }
 
     #[test]
@@ -1070,5 +1265,53 @@ mod tests {
         assert!(india.contains(&"本地".to_string()), "{india:?}");
         // 不合法的偏移不採用，維持預設
         assert!(hero("host_tz_offset_min=99999").contains(&"19:56".to_string()));
+    }
+
+    #[test]
+    fn date_lines_use_one_space_around_every_separator() {
+        // 2026-12-18 08:01 UTC（台北 16:01，週五，丙午馬年冬月初十）
+        let ts_ms = (20_805_u64 * 86_400 + 8 * 3_600 + 60) * 1_000;
+        for style in [
+            "standard",
+            "world_clock",
+            "minimal_giant",
+            "editorial_lunar",
+        ] {
+            let mut clock = ClockWidget::default();
+            let config =
+                format!("host_tz_offset_min = 480\nshow_lunar = true\ndisplay_style = {style}");
+            assert!(clock.on_init(&config).is_ok());
+            for size in [
+                WidgetSize::Small2x2,
+                WidgetSize::Medium4x2,
+                WidgetSize::Large4x4,
+                WidgetSize::XLarge6x4,
+            ] {
+                let mut ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+                ctx.timestamp_ms = ts_ms;
+                let texts: Vec<String> = clock
+                    .on_render(&ctx)
+                    .to_flat_nodes()
+                    .into_iter()
+                    .filter_map(|n| match n.kind {
+                        FlatNodeKind::Text { content, .. } => Some(content),
+                        _ => None,
+                    })
+                    .collect();
+                // 分隔符「·」前後各只有一個半形空格（不會出現「日 · 週五  ·  丙午」的雙空格）
+                assert!(
+                    texts
+                        .iter()
+                        .all(|t| !t.contains("  ·") && !t.contains("·  ")),
+                    "{style} {size:?}: {texts:?}"
+                );
+                if size == WidgetSize::Large4x4 && style == "standard" {
+                    assert!(
+                        texts.iter().any(|t| t.contains("日 · 週五 · ")),
+                        "{texts:?}"
+                    );
+                }
+            }
+        }
     }
 }

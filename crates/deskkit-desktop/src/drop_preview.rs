@@ -61,6 +61,12 @@ impl Spring {
         }
     }
 
+    /// 直接落在目標值（系統關閉動畫效果時）。
+    const fn settle(&mut self) {
+        self.value = self.target;
+        self.velocity = 0.0;
+    }
+
     /// 推進一步；回傳是否尚未收斂。
     fn step(&mut self, dt: f32, omega: f32, epsilon: f32) -> bool {
         let delta = self.value - self.target;
@@ -116,6 +122,8 @@ pub struct DropPreviewWindow {
     alpha: Spring,
     last_tick: Instant,
     animating: bool,
+    /// 系統關閉「動畫效果」時為真（於每段動畫開始時更新）
+    reduce_motion: bool,
 }
 
 impl DropPreviewWindow {
@@ -167,6 +175,7 @@ impl DropPreviewWindow {
                 alpha: Spring::at(0.0),
                 last_tick: Instant::now(),
                 animating: false,
+                reduce_motion: false,
             })
         }
     }
@@ -331,6 +340,11 @@ impl DropPreviewWindow {
             .clamp(0.001, 0.05);
         self.last_tick = now;
 
+        // 系統關閉「動畫效果」：落點框直接移到目標位置（透明度仍短暫淡入淡出，避免閃爍）
+        if self.reduce_motion {
+            self.x.settle();
+            self.y.settle();
+        }
         let mut active = self.x.step(dt, MOVE_OMEGA, 0.3);
         active |= self.y.step(dt, MOVE_OMEGA, 0.3);
         active |= self.alpha.step(dt, FADE_OMEGA, 0.004);
@@ -342,6 +356,8 @@ impl DropPreviewWindow {
     fn wake(&mut self) {
         if !self.animating {
             self.last_tick = Instant::now();
+            // 每段動畫開始時讀一次系統設定，執行中切換「動畫效果」也會生效
+            self.reduce_motion = !crate::host::client_area_animations_enabled();
         }
         self.animating = true;
     }

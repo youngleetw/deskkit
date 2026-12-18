@@ -11,8 +11,17 @@ const HISTORY_LEN: usize = 60;
 /// 4×2 走勢風格逐核心橫條的列間距 (DIP)：4 列 16 DIP 橫條加 3 個間距共 100 DIP，
 /// 連同標題列剛好排滿卡片內容高度（128 DIP）。
 const MEDIUM_TREND_ROW_GAP: f32 = 12.0;
-/// 4×4 與 6×4 走勢風格（含焦點數字與走勢圖）最多放幾列含編號的逐核心橫條。
-const LABELLED_ROWS_WITH_TREND: usize = 3;
+/// 4×4 與 6×4 走勢風格（頂部列為焦點數字與走勢圖）最多放幾列含編號的逐核心橫條：
+/// 頂部列約 88 DIP，其下核心說明列與 4 列 30 DIP 橫條仍留有餘裕。
+const LABELLED_ROWS_WITH_TREND: usize = 4;
+/// 4×4 與 6×4 走勢風格核心數多時，精簡橫條（每列 16 DIP）最多幾列。
+const COMPACT_ROWS_WITH_TREND: usize = 6;
+/// 4×4 與 6×4 圓環風格（圓環在上）最多放幾列含編號的逐核心橫條。
+const LABELLED_ROWS_WITH_RING: usize = 3;
+/// 4×4 與 6×4 卡片的單邊內距 (DIP)。
+const DETAIL_PADDING: f32 = 16.0;
+/// 4×4 與 6×4 版面的根節點子項間距 (DIP)。
+const DETAIL_GAP: f32 = 8.0;
 
 /// 處理器核心小工具的呈現風格。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +38,12 @@ enum CpuStyle {
 #[derive(Debug)]
 pub struct CpuCoresWidget {
     style: CpuStyle,
+    /// 畫面上的整體負載：有逐核心資料時為同一次取樣的各核心平均，否則為宿主回報的總量
     total_pct: f32,
+    /// 宿主 `cpu` 遙測回報的總使用率（僅在沒有逐核心資料時採用）
+    reported_total_pct: f32,
+    /// 走勢最後一點是否取自總量欄位且尚未被同批次的逐核心平均取代
+    pending_total_sample: bool,
     has_total: bool,
     frequency_mhz: u32,
     cores: Vec<CpuCoreSample>,
@@ -44,6 +58,8 @@ impl Default for CpuCoresWidget {
         Self {
             style: CpuStyle::Trend,
             total_pct: 0.0,
+            reported_total_pct: 0.0,
+            pending_total_sample: false,
             has_total: false,
             frequency_mhz: 0,
             cores: Vec::new(),
@@ -56,9 +72,6 @@ impl Default for CpuCoresWidget {
 }
 
 /// 以數字空白（U+2007，與等寬數字同寬）在左側補齊到 `width` 個字元。
-/// 大尺寸走勢圖縱軸的最小滿刻度（比例）：閒置時的細微波動不會被放大成滿版鋸齒。
-const TREND_MIN_SCALE: f32 = 0.25;
-
 fn pad_figures(text: &str, width: usize) -> String {
     let missing = width.saturating_sub(text.chars().count());
     let mut out = "\u{2007}".repeat(missing);
@@ -109,8 +122,13 @@ impl CpuCoresWidget {
         }
     }
 
-    /// 頻率與溫度（有回報時）組成的註解文字。
+    /// 頻率與溫度（有回報時）組成的註解文字；兩者皆無時改為邏輯處理器數。
     fn detail_caption(&self) -> String {
+        self.clock_caption().unwrap_or_else(|| self.count_caption())
+    }
+
+    /// 頻率與溫度（有回報時）以「 · 」串接；兩者皆無時為 `None`。
+    fn clock_caption(&self) -> Option<String> {
         let mut parts: Vec<String> = Vec::with_capacity(2);
         if self.frequency_mhz > 0 {
             #[allow(clippy::cast_precision_loss)]
@@ -122,11 +140,7 @@ impl CpuCoresWidget {
                 parts.push(format!("{celsius:.0}°C"));
             }
         }
-        if parts.is_empty() {
-            self.count_caption()
-        } else {
-            parts.join(" · ")
-        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
     }
 
     fn count_caption(&self) -> String {
@@ -135,6 +149,16 @@ impl CpuCoresWidget {
         } else {
             format!("{} 個邏輯處理器", self.cores.len())
         }
+    }
+
+    /// 同一次取樣的各核心平均使用率（無核心資料時為 `None`）。
+    fn core_average(cores: &[CpuCoreSample]) -> Option<f32> {
+        if cores.is_empty() {
+            return None;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let avg = cores.iter().map(|c| c.utility_pct).sum::<f32>() / cores.len() as f32;
+        Some(avg.clamp(0.0, 100.0))
     }
 
     /// 最忙碌的邏輯處理器（1 起算的編號與負載）。
@@ -309,8 +333,8 @@ impl CpuCoresWidget {
         ]
     }
 
-    /// 縱軸依近 60 秒峰值縮放的走勢圖（滿刻度為峰值 1.15 倍、下限 25%）：
-    /// 折線撐滿圖高而不是貼在底部，線下的漸層填色才看得見；回傳 `(峰值比例, 走勢圖)`。
+    /// 固定 0–100% 刻度的走勢圖（`auto_scale: false`，序列為 `0..=1` 比例、不依峰值放大）：
+    /// 低使用率就貼近圖底，是誠實的呈現。回傳 `(近 60 秒峰值比例, 走勢圖)`。
     fn fitted_sparkline(&self) -> (f32, UiNode) {
         let history = self.history.to_ordered_vec();
         let peak = history
@@ -319,12 +343,8 @@ impl CpuCoresWidget {
             .filter(|v| v.is_finite())
             .fold(0.0_f32, f32::max)
             .clamp(0.0, 1.0);
-        let scale = (peak * 1.15).clamp(TREND_MIN_SCALE, 1.0);
         let chart = UiNode::Sparkline {
-            points: history
-                .iter()
-                .map(|v| (v / scale).clamp(0.0, 1.0))
-                .collect(),
+            points: history.iter().map(|v| v.clamp(0.0, 1.0)).collect(),
             secondary: None,
             auto_scale: false,
             color: self.load_color(self.total_pct),
@@ -379,7 +399,7 @@ impl CpuCoresWidget {
                 // 32 DIP：下方走勢圖至少保有 36 DIP 高度而不擠進卡片內距
                 self.focus_number(32.0),
                 UiNode::caption(caption, 11.0, true),
-                // 與 4×4 相同的峰值縮放：折線不貼底，線下漸層填色清楚可見
+                // 與 4×4 相同的固定 0–100% 刻度
                 self.fitted_sparkline().1,
             ],
             CpuStyle::Ring => vec![
@@ -548,32 +568,86 @@ impl CpuCoresWidget {
         }
     }
 
-    /// 4×4 與 6×4 共用版面：標題列、焦點數字、走勢圖（吸收剩餘高度）、逐核心橫條列。
-    /// `columns` 為逐核心清單欄數，核心數不超過 `columns * 3` 時顯示編號與數值。
-    fn render_detail(&self, columns: usize) -> UiNode {
-        if self.style == CpuStyle::Cores {
-            return self.render_cores_detail(columns);
+    /// 走勢風格 4×4 與 6×4 的逐核心清單。
+    ///
+    /// 核心數不超過 `max_columns * 4` 時含編號與數值，欄數取能在 4 列內排完的最小值：
+    /// 列數多、橫條寬，清單才填得滿頂部列以下的高度（4 核心排成 1×4 全寬橫條）；
+    /// 再多就改用每列 16 DIP 的精簡橫條（最多 6 列，相鄰核心必要時取平均）。
+    fn trend_rows(&self, max_columns: usize) -> Vec<UiNode> {
+        let max_columns = max_columns.max(1);
+        if self.cores.len() <= max_columns * LABELLED_ROWS_WITH_TREND {
+            let columns = self
+                .cores
+                .len()
+                .div_ceil(LABELLED_ROWS_WITH_TREND)
+                .clamp(1, max_columns);
+            self.labelled_rows(columns)
+        } else {
+            self.compact_rows(COMPACT_ROWS_WITH_TREND, 8)
         }
+    }
+
+    /// 走勢風格 4×4 與 6×4 的頂部列：左欄為「標題（右接頻率與溫度）、焦點數字、峰值說明」，
+    /// 右欄為走勢圖。
+    ///
+    /// 兩欄皆為直欄，引擎讓兩欄等高：走勢圖撐滿右欄，高度與左欄文字區相同（約 88 DIP），
+    /// 固定 0–100% 刻度的低使用率走勢線不再與說明文字隔出一大片空帶。
+    /// 左欄只佔內容寬度（`flex_grow` 於 [`Widget::on_render_flat`] 設為 0），其餘寬度給走勢圖。
+    fn trend_header(&self) -> UiNode {
+        let [peak, chart] = self.fitted_trend();
+        let mut title_line = vec![Self::title()];
+        if let Some(clock) = self.clock_caption() {
+            title_line.push(UiNode::caption(clock, 11.0, true));
+        }
+        title_line.push(UiNode::Spacer);
+        UiNode::HStack {
+            gap: 16.0,
+            padding: 0.0,
+            children: vec![
+                UiNode::VStack {
+                    gap: 2.0,
+                    padding: 0.0,
+                    children: vec![
+                        UiNode::HStack {
+                            gap: 8.0,
+                            padding: 0.0,
+                            children: title_line,
+                        },
+                        self.focus_number(40.0),
+                        peak,
+                    ],
+                },
+                UiNode::VStack {
+                    gap: 0.0,
+                    padding: 0.0,
+                    children: vec![chart],
+                },
+            ],
+        }
+    }
+
+    /// 列與列之間插入彈性間隔：核心格線均分頂部列以下的剩餘高度，卡片不留大片空白帶。
+    fn spread_rows(rows: Vec<UiNode>) -> UiNode {
+        let mut children = Vec::with_capacity(rows.len() * 2);
+        for (idx, row) in rows.into_iter().enumerate() {
+            if idx > 0 {
+                children.push(UiNode::Spacer);
+            }
+            children.push(row);
+        }
+        UiNode::VStack {
+            gap: DETAIL_GAP / 2.0,
+            padding: 0.0,
+            children,
+        }
+    }
+
+    /// 核心說明列：左為邏輯處理器數，右為最忙核心。
+    fn cores_caption_row(&self) -> UiNode {
         let busiest = self.busiest_core().map_or_else(String::new, |(idx, pct)| {
             format!("最忙 核心 {idx} · {pct:.0}%")
         });
-        let mut children = vec![UiNode::HStack {
-            gap: 8.0,
-            padding: 0.0,
-            children: vec![
-                Self::title(),
-                UiNode::Spacer,
-                UiNode::caption(self.detail_caption(), 11.0, true),
-            ],
-        }];
-        match self.style {
-            CpuStyle::Trend => {
-                children.push(self.focus_number(40.0));
-                children.extend(self.fitted_trend());
-            }
-            CpuStyle::Ring | CpuStyle::Cores => children.push(self.ring()),
-        }
-        children.push(UiNode::HStack {
+        UiNode::HStack {
             gap: 8.0,
             padding: 0.0,
             children: vec![
@@ -581,18 +655,52 @@ impl CpuCoresWidget {
                 UiNode::Spacer,
                 UiNode::caption(busiest, 11.0, true),
             ],
-        });
-        // 含編號的橫條每列 30 DIP：與焦點數字、走勢圖同在 336 DIP 的卡片上最多放 3 列，
-        // 再多就改用每列 16 DIP 的精簡橫條（16 核心在 6×4 排 4 列含編號橫條會超出卡片底緣）
-        if self.cores.len() <= columns * LABELLED_ROWS_WITH_TREND {
-            children.extend(self.labelled_rows(columns));
-        } else {
-            children.extend(self.compact_rows(4, 8));
         }
-        UiNode::VStack {
-            gap: 8.0,
-            padding: 16.0,
-            children,
+    }
+
+    /// 4×4 與 6×4 共用版面。`columns` 為逐核心清單最多欄數。
+    ///
+    /// - 走勢風格：頂部列左右並排（見 [`Self::trend_header`]），其下核心說明列與逐核心格線上移，
+    ///   格線各列以彈性間隔均分剩餘高度；
+    /// - 圓環風格：標題列、圓環、核心說明列與逐核心橫條列（核心數不超過 `columns * 3`
+    ///   時顯示編號與數值）。
+    fn render_detail(&self, columns: usize) -> UiNode {
+        match self.style {
+            CpuStyle::Cores => self.render_cores_detail(columns),
+            CpuStyle::Trend => UiNode::VStack {
+                gap: DETAIL_GAP,
+                padding: DETAIL_PADDING,
+                children: vec![
+                    self.trend_header(),
+                    self.cores_caption_row(),
+                    Self::spread_rows(self.trend_rows(columns)),
+                ],
+            },
+            CpuStyle::Ring => {
+                let mut children = vec![
+                    UiNode::HStack {
+                        gap: 8.0,
+                        padding: 0.0,
+                        children: vec![
+                            Self::title(),
+                            UiNode::Spacer,
+                            UiNode::caption(self.detail_caption(), 11.0, true),
+                        ],
+                    },
+                    self.ring(),
+                    self.cores_caption_row(),
+                ];
+                if self.cores.len() <= columns * LABELLED_ROWS_WITH_RING {
+                    children.extend(self.labelled_rows(columns));
+                } else {
+                    children.extend(self.compact_rows(4, 8));
+                }
+                UiNode::VStack {
+                    gap: DETAIL_GAP,
+                    padding: DETAIL_PADDING,
+                    children,
+                }
+            }
         }
     }
 }
@@ -616,10 +724,16 @@ impl Widget for CpuCoresWidget {
         let Some(ref cpu) = batch.cpu else {
             return false;
         };
-        self.total_pct = cpu.total_utility_pct.clamp(0.0, 100.0);
+        self.reported_total_pct = cpu.total_utility_pct.clamp(0.0, 100.0);
         self.has_total = true;
         self.frequency_mhz = cpu.frequency_mhz;
-        self.history.push(self.total_pct / 100.0);
+        // 有逐核心資料時，整體負載與走勢一律取同一次取樣的核心平均（見 `on_performance`），
+        // 避免大數字與各核心數值來自不同時間點而互相矛盾
+        self.pending_total_sample = self.cores.is_empty();
+        if self.pending_total_sample {
+            self.total_pct = self.reported_total_pct;
+            self.history.push(self.total_pct / 100.0);
+        }
         true
     }
 
@@ -627,13 +741,23 @@ impl Widget for CpuCoresWidget {
         let mut dirty = false;
         if let Some(ref snapshot) = batch.cpu_cores {
             self.cores.clone_from(&snapshot.cores);
-            // 未取得整體使用率時，以各核心平均值作為整體負載
-            if !self.has_total && !self.cores.is_empty() {
-                #[allow(clippy::cast_precision_loss)]
-                let avg =
-                    self.cores.iter().map(|c| c.utility_pct).sum::<f32>() / self.cores.len() as f32;
-                self.total_pct = avg.clamp(0.0, 100.0);
-                self.history.push(self.total_pct / 100.0);
+            // 整體負載（大數字、走勢序列與峰值）取同一次取樣的各核心平均，與逐核心數值一致；
+            // 沒有逐核心資料時才退回宿主回報的總量
+            if let Some(avg) = Self::core_average(&self.cores) {
+                if self.pending_total_sample {
+                    // 同一批次稍早以總量欄位推入的走勢點改由核心平均取代
+                    let mut kept = self.history.to_ordered_vec();
+                    kept.pop();
+                    self.history = RingBuffer::new();
+                    for value in kept {
+                        self.history.push(value);
+                    }
+                }
+                self.total_pct = avg;
+                self.history.push(avg / 100.0);
+                self.pending_total_sample = false;
+            } else if self.has_total {
+                self.total_pct = self.reported_total_pct;
             }
             if self.frequency_mhz == 0 {
                 self.frequency_mhz = self
@@ -658,22 +782,32 @@ impl Widget for CpuCoresWidget {
     /// 4×2（走勢風格）的左欄只佔內容寬度，剩餘寬度全部留給右欄的逐核心橫條。
     ///
     /// 預設兩欄均分剩餘寬度，左欄只有一個大數字卻佔去半張卡片，橫條因此只剩一小段。
+    ///
+    /// 4×4 與 6×4（走勢風格）頂部列的左欄同樣只佔內容寬度，其餘寬度給走勢圖
+    /// （樹狀節點沒有 `flex_grow` 欄位，只能在扁平節點上調整）。
     fn on_render_flat(&self, ctx: &FrameContext) -> Vec<FlatUiNode> {
         let mut flat = self.on_render(ctx).to_flat_nodes();
-        if ctx.size == WidgetSize::Medium4x2 && self.style == CpuStyle::Trend {
-            // 根節點之下：標題列、兩欄橫列；左欄是兩欄橫列的第一個直欄
-            let root = flat.first().map(|n| n.id);
-            let columns = flat
-                .iter()
-                .filter(|n| n.parent == root && matches!(n.kind, FlatNodeKind::HStack))
-                .nth(1)
-                .map(|n| n.id);
-            if let Some(left) = flat
-                .iter_mut()
-                .find(|n| columns.is_some() && n.parent == columns)
-            {
-                left.style.flex_grow = 0.0;
-            }
+        if self.style != CpuStyle::Trend {
+            return flat;
+        }
+        // 4×2：根節點之下為標題列、兩欄橫列；4×4 / 6×4：第一個橫列即為頂部列。
+        // 左欄皆為該橫列的第一個直欄
+        let nth_row = match ctx.size {
+            WidgetSize::Small2x2 => return flat,
+            WidgetSize::Medium4x2 => 1,
+            WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => 0,
+        };
+        let root = flat.first().map(|n| n.id);
+        let columns = flat
+            .iter()
+            .filter(|n| n.parent == root && matches!(n.kind, FlatNodeKind::HStack))
+            .nth(nth_row)
+            .map(|n| n.id);
+        if let Some(left) = flat
+            .iter_mut()
+            .find(|n| columns.is_some() && n.parent == columns)
+        {
+            left.style.flex_grow = 0.0;
         }
         flat
     }
@@ -718,7 +852,7 @@ mod tests {
     }
 
     #[test]
-    fn small_trend_is_peak_scaled_and_medium_gives_bars_the_spare_width() {
+    fn small_trend_uses_fixed_scale_and_medium_gives_bars_the_spare_width() {
         let mut widget = CpuCoresWidget::default();
         for pct in [10.0_f32, 20.0, 15.0] {
             assert!(widget.on_telemetry(&MaskedTelemetryBatch {
@@ -731,7 +865,7 @@ mod tests {
             }));
         }
         assert!(widget.on_performance(&cores(4)));
-        // 2×2：與 4×4 相同以峰值縮放（下限 25% 滿刻度），20% 的峰值畫在圖高 80% 處
+        // 2×2：與 4×4 相同為固定 0–100% 刻度，20% 就畫在圖高 20% 處（不依峰值放大）
         let small = widget
             .on_render(&FrameContext::for_size(
                 WidgetSize::Small2x2,
@@ -746,7 +880,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!((points[1] - 0.8).abs() < 0.01, "{points:?}");
+        assert!((points[1] - 0.2).abs() < 0.01, "{points:?}");
         // 4×2：左欄只佔內容寬度，逐核心橫條所在的右欄取得其餘寬度
         let medium = widget.on_render_flat(&FrameContext::for_size(
             WidgetSize::Medium4x2,
@@ -816,9 +950,10 @@ mod tests {
         ] {
             let tree = widget.on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0));
             let flat = tree.to_flat_nodes();
+            // 有逐核心資料時大數字取同一次取樣的核心平均（46.25%），不採 42% 的總量欄位
             assert!(flat.iter().any(|n| matches!(
                 &n.kind,
-                FlatNodeKind::Text { content, .. } if content == "42%"
+                FlatNodeKind::Text { content, .. } if content == "46%"
             )));
             if size != WidgetSize::Small2x2 {
                 assert_eq!(bar_count(&tree), 16);
@@ -1015,8 +1150,8 @@ mod tests {
     }
 
     #[test]
-    fn trend_style_uses_at_most_three_labelled_rows_on_large_cards() {
-        // 版面稽核以 16 核心示意資料發現：6×4 排 4 列含編號橫條時最後一列超出卡片底緣
+    fn trend_style_uses_at_most_four_labelled_rows_on_large_cards() {
+        // 頂部列與核心說明列之下最多 4 列含編號橫條，再多改用精簡橫條才不會超出卡片底緣
         for (size, columns) in [(WidgetSize::Large4x4, 2), (WidgetSize::XLarge6x4, 4)] {
             let ctx = FrameContext::for_size(size, deskkit_sdk::ThemeMode::Dark, 1.0);
             for count in [1, 2, 4, 6, 8, 12, 16, 24, 32] {
@@ -1042,7 +1177,7 @@ mod tests {
     }
 
     #[test]
-    fn large_trend_chart_is_scaled_to_recent_peak_and_labelled() {
+    fn large_trend_chart_uses_fixed_scale_and_is_labelled() {
         let mut widget = CpuCoresWidget::default();
         for pct in [10.0_f32, 40.0, 20.0] {
             widget.total_pct = pct;
@@ -1050,25 +1185,195 @@ mod tests {
         }
         let ctx = FrameContext::for_size(WidgetSize::Large4x4, deskkit_sdk::ThemeMode::Dark, 1.0);
         let flat = widget.on_render(&ctx).to_flat_nodes();
-        // 焦點數字、峰值說明、走勢圖依序相鄰（說明緊貼圖上緣）
+        // 頂部列：左欄依序為標題列、焦點數字、峰值說明，右欄只有走勢圖
         let chart_at = flat
             .iter()
             .position(|n| matches!(n.kind, deskkit_sdk::FlatNodeKind::Sparkline { .. }))
             .expect("chart");
+        let right = flat[chart_at].parent;
+        assert_eq!(flat.iter().filter(|n| n.parent == right).count(), 1);
+        let top = flat
+            .iter()
+            .find(|n| Some(n.id) == right)
+            .and_then(|n| n.parent);
+        assert_eq!(top, Some(1));
+        let left = flat.iter().find(|n| n.parent == top).map(|n| n.id);
+        let left_items: Vec<&deskkit_sdk::FlatNodeKind> = flat
+            .iter()
+            .filter(|n| left.is_some() && n.parent == left)
+            .map(|n| &n.kind)
+            .collect();
+        assert_eq!(left_items.len(), 3);
+        assert!(matches!(left_items[0], deskkit_sdk::FlatNodeKind::HStack));
         assert!(matches!(
-            &flat[chart_at - 1].kind,
-            deskkit_sdk::FlatNodeKind::Text { content, .. } if content == "過去 60 秒 · 峰值 40%"
+            left_items[1],
+            deskkit_sdk::FlatNodeKind::Text { size, .. } if (*size - 40.0).abs() < f32::EPSILON
         ));
         assert!(matches!(
-            &flat[chart_at - 2].kind,
-            deskkit_sdk::FlatNodeKind::Text { size, .. } if (*size - 40.0).abs() < f32::EPSILON
+            left_items[2],
+            deskkit_sdk::FlatNodeKind::Text { content, .. } if content == "過去 60 秒 · 峰值 40%"
         ));
         let points = match &flat[chart_at].kind {
             deskkit_sdk::FlatNodeKind::Sparkline { primary, .. } => primary.clone(),
             _ => Vec::new(),
         };
-        // 峰值 40% → 滿刻度 46%，頂點約在圖高 87%
-        assert!((points[1] - 0.4 / 0.46).abs() < 1e-4);
+        // 固定 0–100% 刻度：峰值 40% 就畫在圖高 40% 處
+        assert!((points[1] - 0.4).abs() < 1e-4);
         assert!(points.iter().all(|v| (0.0..=1.0).contains(v)));
+        // 9–14% 的小波動貼近圖底，不放大；異常值限制在圖高內
+        let mut idle = CpuCoresWidget::default();
+        for pct in [9.0_f32, 14.0, 11.0, 250.0] {
+            idle.history.push(pct / 100.0);
+        }
+        let (peak, chart) = idle.fitted_sparkline();
+        assert!((peak - 1.0).abs() < 1e-4);
+        assert!(matches!(
+            chart,
+            UiNode::Sparkline { ref points, auto_scale: false, .. }
+                if (points[1] - 0.14).abs() < 1e-4 && (points[3] - 1.0).abs() < 1e-4
+        ));
+    }
+
+    #[test]
+    fn total_comes_from_the_same_sample_as_the_cores() {
+        let mut widget = CpuCoresWidget::default();
+        let sample = |pcts: &[f32]| PerformanceBatch {
+            cpu_cores: Some(CpuCoresSnapshot {
+                cores: pcts
+                    .iter()
+                    .map(|&utility_pct| CpuCoreSample {
+                        utility_pct,
+                        frequency_mhz: 3600,
+                    })
+                    .collect(),
+            }),
+            ..PerformanceBatch::default()
+        };
+        let telemetry = |pct: f32| MaskedTelemetryBatch {
+            cpu: Some(CpuSnapshot {
+                total_utility_pct: pct,
+                frequency_mhz: 3800,
+                logical_cores: 4,
+            }),
+            ..MaskedTelemetryBatch::default()
+        };
+        // 尚無逐核心資料：退回總量欄位
+        assert!(widget.on_telemetry(&telemetry(30.0)));
+        assert!((widget.total_pct - 30.0).abs() < f32::EPSILON);
+
+        // 同一批次：總量欄位 89%，各核心 13–25%：大數字與走勢都取核心平均 19%
+        assert!(widget.on_telemetry(&telemetry(89.0)));
+        assert!(widget.on_performance(&sample(&[13.0, 25.0, 17.0, 21.0])));
+        assert!((widget.total_pct - 19.0).abs() < 1e-4);
+        let history = widget.history.to_ordered_vec();
+        assert_eq!(history.len(), 2, "{history:?}");
+        assert!((history[1] - 0.19).abs() < 1e-4);
+        assert!(history.iter().all(|v| *v < 0.5), "{history:?}");
+        assert_eq!(widget.busiest_core(), Some((2, 25.0)));
+
+        // 下一次只有總量欄位抵達：不覆寫核心平均、也不把總量推入走勢
+        assert!(widget.on_telemetry(&telemetry(92.0)));
+        assert!((widget.total_pct - 19.0).abs() < 1e-4);
+        assert_eq!(widget.history.len(), 2);
+
+        // 大數字與峰值說明一致取核心平均
+        for size in [WidgetSize::Small2x2, WidgetSize::Large4x4] {
+            let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+            let texts: Vec<String> = widget
+                .on_render(&ctx)
+                .to_flat_nodes()
+                .into_iter()
+                .filter_map(|n| match n.kind {
+                    FlatNodeKind::Text { content, .. } => Some(content),
+                    _ => None,
+                })
+                .collect();
+            assert!(texts.iter().any(|t| t == "19%"), "{size:?} {texts:?}");
+            assert!(!texts.iter().any(|t| t.contains("89%") || t.contains("92%")));
+            assert!(
+                texts.iter().any(|t| t.contains("核心 2 · 25%")),
+                "{texts:?}"
+            );
+        }
+        assert!(!widget.on_performance(&PerformanceBatch::default()));
+    }
+
+    /// 依排版引擎的最小行高估算走勢風格大尺寸版面的內容高度（DIP）：
+    /// 頂部列（標題、焦點數字、峰值說明）、核心說明列、逐核心格線（列間至少一個根間距）。
+    fn estimated_trend_height(rows: &[UiNode]) -> f32 {
+        fn labelled(node: &UiNode) -> bool {
+            match node {
+                UiNode::ProgressBar { label, .. } => !label.is_empty(),
+                UiNode::VStack { children, .. } | UiNode::HStack { children, .. } => {
+                    children.iter().any(labelled)
+                }
+                _ => false,
+            }
+        }
+        let top = 13.0 * 1.25 + 40.0 * 1.25 + 14.0 + 2.0 * 2.0;
+        let grid: f32 = rows
+            .iter()
+            .map(|row| if labelled(row) { 30.0 } else { 16.0 })
+            .sum();
+        #[allow(clippy::cast_precision_loss)]
+        let row_gaps = DETAIL_GAP * rows.len().saturating_sub(1) as f32;
+        top + DETAIL_GAP + 14.0 + DETAIL_GAP + grid + row_gaps
+    }
+
+    #[test]
+    fn large_trend_puts_chart_beside_the_number_and_spreads_the_core_grid() {
+        for (size, count, expected_columns, expected_rows) in [
+            (WidgetSize::XLarge6x4, 4, 1, 4),
+            (WidgetSize::Large4x4, 4, 1, 4),
+            (WidgetSize::Large4x4, 8, 2, 4),
+            (WidgetSize::XLarge6x4, 16, 4, 4),
+        ] {
+            let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+            let mut widget = CpuCoresWidget::default();
+            assert!(widget.on_performance(&cores(count)));
+            let flat = widget.on_render_flat(&ctx);
+            let children_of = |pid: u32| -> Vec<&FlatUiNode> {
+                flat.iter().filter(|n| n.parent == Some(pid)).collect()
+            };
+            // 根節點：頂部列、核心說明列、逐核心格線
+            let root = children_of(0);
+            assert_eq!(root.len(), 3, "{size:?} {count}");
+            // 頂部列兩欄：左欄只佔內容寬度，右欄為走勢圖
+            let columns = children_of(root[0].id);
+            assert_eq!(columns.len(), 2);
+            assert!(columns[0].style.flex_grow.abs() < f32::EPSILON);
+            assert!(columns[1].style.flex_grow > 0.5);
+            assert!(matches!(
+                children_of(columns[1].id).first().map(|n| &n.kind),
+                Some(FlatNodeKind::Sparkline { .. })
+            ));
+            // 格線各列之間以彈性間隔均分剩餘高度
+            let grid = children_of(root[2].id);
+            assert_eq!(grid.len(), expected_rows * 2 - 1, "{size:?} {count}");
+            for (idx, item) in grid.iter().enumerate() {
+                assert_eq!(matches!(item.kind, FlatNodeKind::Spacer), idx % 2 == 1);
+            }
+            assert_eq!(
+                children_of(grid[0].id).len(),
+                expected_columns,
+                "{size:?} {count}"
+            );
+            assert_eq!(bar_count(&widget.on_render(&ctx)), count);
+        }
+
+        // 任何核心數都放得進卡片內容高度（336 − 上下內距 16）
+        for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+            let columns = if size == WidgetSize::Large4x4 { 2 } else { 4 };
+            for count in [1, 2, 4, 6, 8, 12, 16, 20, 24, 32, 48, 64, 128] {
+                let mut widget = CpuCoresWidget::default();
+                assert!(widget.on_performance(&cores(count)));
+                let rows = widget.trend_rows(columns);
+                let height = estimated_trend_height(&rows);
+                assert!(
+                    height <= 336.0 - DETAIL_PADDING * 2.0,
+                    "{size:?} {count} cores: {height} DIP"
+                );
+            }
+        }
     }
 }

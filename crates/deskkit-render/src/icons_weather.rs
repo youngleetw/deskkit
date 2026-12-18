@@ -114,7 +114,8 @@ pub(crate) unsafe fn draw_weather_icon(
                 let sun = brush(accent(SUN_DARK, SUN_LIGHT))?;
                 draw_sun(&pen.with_brush(&sun), 0.0, 0.0, 0.42, 0.90);
             }
-            "cloud" => draw_cloud(&cloud_pen, 0.0, 0.12, 0.98)?,
+            // 光學補償：雲的實際輪廓只佔方框約七成寬、四成高，放大並置中，與太陽等圖示看起來等大
+            "cloud" => draw_cloud(&cloud_pen, 0.0, 0.05, 1.12)?,
             "cloud_sun" => {
                 let sun = brush(accent(SUN_DARK, SUN_LIGHT))?;
                 if surface.high_contrast {
