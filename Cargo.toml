@@ -36,7 +36,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 # 目前不發佈到 crates.io；cargo-deny 據此允許工作區內部的路徑相依不寫版本
 publish = false
 edition = "2024"

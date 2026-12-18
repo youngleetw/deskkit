@@ -2,7 +2,7 @@
 id = "com.deskkit.system-usage"
 name = "系統使用量"
 version = "0.2.0"
-min_host_version = "0.1.0"
+min_host_version = "0.7.0"
 wit_version = "0.3.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
