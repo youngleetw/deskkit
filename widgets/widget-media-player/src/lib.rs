@@ -1109,6 +1109,7 @@ mod tests {
                         action_id,
                         label,
                         icon,
+                        ..
                     } => {
                         assert!(label.is_empty() && icon.is_some());
                         Some(action_id)

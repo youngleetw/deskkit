@@ -1545,6 +1545,7 @@ stocks_live_state = {LIVE}"
                             action_id,
                             label,
                             icon,
+                            ..
                         } => Some((action_id.as_str(), label.as_str(), icon.as_deref())),
                         _ => None,
                     })

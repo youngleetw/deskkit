@@ -416,6 +416,7 @@ impl DiskActivityWidget {
             auto_scale: true,
             color: SemanticColor::Accent,
         }
+        .with_grid_lines(3)
     }
 
     fn render_small(&self) -> UiNode {

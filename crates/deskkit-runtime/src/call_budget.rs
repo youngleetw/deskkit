@@ -110,13 +110,16 @@ fn node_strings(node: &FlatUiNode) -> impl Iterator<Item = &str> {
             action_id,
             label,
             icon,
+            ..
         } => [Some(action_id), Some(label), icon.as_deref()],
         FlatNodeKind::Image { asset_id, .. } => [Some(asset_id), None, None],
         FlatNodeKind::VStack
         | FlatNodeKind::HStack
         | FlatNodeKind::Grid { .. }
         | FlatNodeKind::Spacer
-        | FlatNodeKind::Sparkline { .. } => [None, None, None],
+        | FlatNodeKind::Sparkline { .. }
+        | FlatNodeKind::RangeBar { .. }
+        | FlatNodeKind::Divider { .. } => [None, None, None],
     };
     kind.into_iter()
         .chain(std::iter::once(node.accessible_label.as_deref()))
@@ -198,6 +201,7 @@ mod tests {
             action_id: "a".into(),
             label: "b".into(),
             icon: Some("c".into()),
+            size_hint: None,
         });
         labelled.accessible_label = Some("d".repeat(MAX_RENDER_STRING_BYTES + 1));
         assert!(check_render_output(&[labelled.clone()]).is_err());
@@ -220,6 +224,7 @@ mod tests {
                 secondary: Some(vec![0.0; n]),
                 auto_scale: true,
                 color: SemanticColor::Accent,
+                grid_lines: 0,
             })
         };
         assert_eq!(check_render_output(&[spark(MAX_SPARKLINE_POINTS)]), Ok(()));

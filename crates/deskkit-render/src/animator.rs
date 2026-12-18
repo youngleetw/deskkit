@@ -124,8 +124,8 @@ const LIFT_SCALE_DELTA: f32 = 0.04;
 #[derive(Debug, Clone)]
 pub struct WidgetAnimator {
     ratios: HashMap<u32, SmoothScalar>,
-    /// 大型百分比文字（例如「18%」）的計數彈簧：數值變動時逐步滾動，而不是直接跳到新值
-    counters: HashMap<u32, SmoothScalar>,
+    /// 大型數值文字（百分比、溫度、速率、股價、計時等，對應 `FP-165`）的滾動彈簧：數值變動時平滑滾動
+    counters: HashMap<u32, NumericSpring>,
     buttons: HashMap<String, ButtonSprings>,
     entrance: SmoothScalar,
     entrance_start: Instant,
@@ -141,8 +141,8 @@ pub struct WidgetAnimator {
     scratch: Vec<FlatUiNode>,
     /// 本幀需要回填的儀表：`(節點索引, 目前比例)`
     overrides: Vec<(usize, f32)>,
-    /// 本幀需要回填的百分比文字：`(節點索引, 目前顯示的整數百分比)`；百分比後的文字（例如「 已使用」）保留
-    count_overrides: Vec<(usize, Percent)>,
+    /// 本幀需要回填的滾動數值文字：`(節點索引, 格式化後的即時文字)`
+    count_overrides: Vec<(usize, String)>,
     /// Smart Stack（`FP-31`）：拖移中的卡片正對準這張卡片（往下沉、變淡，表示「放開就疊上來」）
     stack_target: SmoothScalar,
     /// 拖移中的卡片顯示「放開以疊成堆疊」提示膠囊
@@ -323,8 +323,10 @@ impl WidgetAnimator {
     /// 新成員的儀表直接落在自己的數值，不從上一個成員的數值彈過去。
     pub fn reset_content_state(&mut self) {
         self.ratios.clear();
+        self.counters.clear();
         self.buttons.clear();
         self.overrides.clear();
+        self.count_overrides.clear();
         self.scratch.clear();
         self.hovered_action = None;
         self.pressed_action = None;
@@ -589,6 +591,7 @@ impl WidgetAnimator {
     /// 回傳 `false` 表示 `nodes` 本身即為應繪製的內容（懸停、按壓、進場、拿起等動畫
     /// 不改變節點，完全不需要複製）。
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn advance(&mut self, nodes: &[FlatUiNode], now: Instant) -> bool {
         let dt = now
             .saturating_duration_since(self.last_tick)
@@ -634,9 +637,10 @@ impl WidgetAnimator {
         let mut counter_count = 0usize;
         for (idx, node) in nodes.iter().enumerate() {
             if let FlatNodeKind::Text { content, size, .. } = &node.kind {
-                if let Some(shown) = hero_percent(content, *size) {
+                if let Some(shown) = parse_hero_number(content, *size) {
                     counter_count += 1;
-                    if (entrance_live || !entering) && self.advance_counter(node.id, idx, shown, dt)
+                    if (entrance_live || !entering)
+                        && self.advance_counter(node.id, idx, &shown, dt)
                     {
                         still_animating = true;
                     }
@@ -674,17 +678,40 @@ impl WidgetAnimator {
                     still_animating = true;
                 }
                 let current = entry.current.clamp(0.0, 1.0);
+                let mut synced_gauge_pct = false;
                 if !ratio.is_finite() || (current - *ratio).abs() > f32::EPSILON {
                     self.overrides.push((idx, current));
                     // 數值變動時圓環中央的百分比跟著圓環一起走（只在文字確實代表這個比例時）；
                     // 進場掃入時中央直接顯示最終數值：數字不從零數起，只有圓環本身在動
-                    if let Some(shown) = (!entering)
+                    if let Some((shown, tail)) = (!entering)
                         .then(|| gauge_percent(&node.kind, target))
                         .flatten()
                     {
+                        synced_gauge_pct = true;
                         let live = shown.at(current);
                         if live != shown {
-                            self.count_overrides.push((idx, live));
+                            let mut formatted = String::new();
+                            live.write_number(&mut formatted);
+                            formatted.push_str(tail);
+                            self.count_overrides.push((idx, formatted));
+                        }
+                    }
+                }
+                // 圓環／弧形儀表中央非比例型數值（例如倒數計時 `25:00`、溫度 `63°C`）獨立滾動
+                if !synced_gauge_pct {
+                    if let FlatNodeKind::RingGauge { value_text, .. }
+                    | FlatNodeKind::ArcGauge { value_text, .. } = &node.kind
+                    {
+                        // 若中央文字是與比例綁定的百分比，就不重複開獨立計數彈簧
+                        if gauge_percent(&node.kind, target).is_none() {
+                            if let Some(shown) = parse_numeric_text(value_text) {
+                                counter_count += 1;
+                                if (entrance_live || !entering)
+                                    && self.advance_counter(node.id, idx, &shown, dt)
+                                {
+                                    still_animating = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -704,7 +731,7 @@ impl WidgetAnimator {
         let overridden = !self.overrides.is_empty() || !self.count_overrides.is_empty();
         if overridden {
             nodes.clone_into(&mut self.scratch);
-            for &(idx, shown) in &self.count_overrides {
+            for (idx, formatted) in &self.count_overrides {
                 if let Some(
                     FlatNodeKind::Text { content: text, .. }
                     | FlatNodeKind::RingGauge {
@@ -713,15 +740,9 @@ impl WidgetAnimator {
                     | FlatNodeKind::ArcGauge {
                         value_text: text, ..
                     },
-                ) = self.scratch.get_mut(idx).map(|node| &mut node.kind)
+                ) = self.scratch.get_mut(*idx).map(|node| &mut node.kind)
                 {
-                    // 只換掉開頭的數字，百分比號後的說明文字原樣保留
-                    if let Some(pos) = text.find('%') {
-                        let tail = text.split_off(pos);
-                        text.clear();
-                        shown.write_number(text);
-                        text.push_str(&tail);
-                    }
+                    text.clone_from(formatted);
                 }
             }
             for &(idx, current) in &self.overrides {
@@ -759,34 +780,71 @@ impl WidgetAnimator {
             self.counters.retain(|id, _| {
                 nodes.iter().any(|node| {
                     node.id == *id
-                        && matches!(&node.kind, FlatNodeKind::Text { content, size, .. }
-                            if hero_percent(content, *size).is_some())
+                        && match &node.kind {
+                            FlatNodeKind::Text { content, size, .. } => {
+                                parse_hero_number(content, *size).is_some()
+                            }
+                            FlatNodeKind::RingGauge { value_text, .. }
+                            | FlatNodeKind::ArcGauge { value_text, .. } => {
+                                parse_numeric_text(value_text).is_some()
+                            }
+                            _ => false,
+                        }
                 })
             });
         }
     }
 
-    /// 推進一個大型百分比文字的計數彈簧；回傳是否仍在滾動。
+    /// 推進一個大型數值文字的滾動彈簧（支援百分比、溫度、網速、股價、倒數計時等，`FP-165`）；回傳是否仍在滾動。
     ///
     /// 第一次出現時直接落在目標值（卡片進場時數字不從零數起，與 Apple 小工具相同），
-    /// 只在數值變動時滾動；減少動態效果時一律直接顯示新值。
-    fn advance_counter(&mut self, id: u32, idx: usize, shown: Percent, dt: f32) -> bool {
-        let target = shown.ratio();
+    /// 只在數值變動時滾動；單位切換或減少動態效果時一律直接顯示新值。
+    fn advance_counter(&mut self, id: u32, idx: usize, shown: &ParsedNumber<'_>, dt: f32) -> bool {
         let entry = self
             .counters
             .entry(id)
-            .or_insert_with(|| SmoothScalar::new(target));
-        entry.set_target(target);
-        if reduce_motion() {
-            *entry = SmoothScalar::new(target);
+            .or_insert_with(|| NumericSpring::settled(shown));
+        // 單位或前後綴改變（例如 KB/s → MB/s）或系統關閉動畫：直接切換到新值，不跨單位硬滾
+        let same_unit = entry.prefix == shown.prefix
+            && entry.suffix == shown.suffix
+            && entry.is_clock == shown.is_clock;
+        if reduce_motion() || !same_unit {
+            *entry = NumericSpring::settled(shown);
             return false;
         }
-        let moving = entry.advance(dt, GAUGE_OMEGA);
-        let live = shown.at(entry.current);
-        if live != shown {
-            self.count_overrides.push((idx, live));
+        let delta = (entry.to_val - shown.value).abs();
+        if delta > 1e-6 {
+            // 最小顯示步階死區：單一單位跳動（例如 `31% → 32%` 或番茄鐘每秒 `24:59 → 24:58`）
+            // 兩值間沒有任何中間顯示字樣，直接定位而不啟動 400ms / 30Hz 彈簧重繪（遵守 FP-11 待機省電原則）；
+            // 時鐘大跨度翻轉（如午夜 `23:59 → 00:00`）亦直接定位不倒轉。
+            let min_step = if shown.is_clock {
+                1.0
+            } else {
+                10_f64.powi(-i32::from(shown.decimals))
+            };
+            let is_settled = (entry.progress.current - entry.progress.target).abs() < 0.001
+                && entry.progress.velocity.abs() < 0.01;
+            let clock_wrap = shown.is_clock && delta > 600.0;
+            if (is_settled && delta <= min_step + 1e-6) || clock_wrap {
+                *entry = NumericSpring::settled(shown);
+                return false;
+            }
+            let current = entry.current_value();
+            entry.from_val = current;
+            entry.to_val = shown.value;
+            entry.progress = SmoothScalar::new(0.0);
+            entry.progress.set_target(1.0);
         }
-        moving
+        let moving = entry.progress.advance(dt, GAUGE_OMEGA);
+        if !moving {
+            return false;
+        }
+        let live_val = entry.current_value();
+        let formatted = shown.format_value(live_val);
+        if formatted != shown.raw {
+            self.count_overrides.push((idx, formatted));
+        }
+        true
     }
 
     /// 是否需要以垂直同步步進：進行中的動畫不只有儀表彈簧（懸停、按壓、進場、拿起等）。
@@ -829,8 +887,235 @@ pub const GAUGE_STEP: std::time::Duration = std::time::Duration::from_millis(33)
 const GAUGE_SNAP_DELTA: f32 = 0.02;
 /// 視為靜止的儀表速度。
 const GAUGE_REST_VELOCITY: f32 = 0.01;
-/// 會隨數值滾動的大型百分比文字最小字級 (DIP)：只處理主數字，不動小字標籤。
-const COUNTER_MIN_FONT: f32 = 20.0;
+/// 會隨數值滾動的大型數值文字最小字級 (DIP)：涵蓋焦點主數字與次主數字，不動 11–14 DIP 說明文字。
+const COUNTER_MIN_FONT: f32 = 16.0;
+
+/// 通用數值文字的歸一化彈簧狀態（支援任意量級的百分比、溫度、網速、價格與 `MM:SS` 計時，`FP-165`）。
+#[derive(Debug, Clone)]
+struct NumericSpring {
+    prefix: String,
+    suffix: String,
+    is_clock: bool,
+    from_val: f64,
+    to_val: f64,
+    progress: SmoothScalar,
+}
+
+impl NumericSpring {
+    fn settled(parsed: &ParsedNumber<'_>) -> Self {
+        Self {
+            prefix: parsed.prefix.to_string(),
+            suffix: parsed.suffix.to_string(),
+            is_clock: parsed.is_clock,
+            from_val: parsed.value,
+            to_val: parsed.value,
+            progress: SmoothScalar::new(1.0),
+        }
+    }
+
+    fn current_value(&self) -> f64 {
+        let t = f64::from(self.progress.current.clamp(0.0, 1.0));
+        self.from_val + (self.to_val - self.from_val) * t
+    }
+}
+
+/// 解析後的可滾動數值文字（保留原始前後綴、小數位數、千分位逗號與 `MM:SS` 格式）。
+#[derive(Debug, Clone, PartialEq)]
+struct ParsedNumber<'a> {
+    raw: &'a str,
+    prefix: &'a str,
+    suffix: &'a str,
+    value: f64,
+    decimals: u8,
+    comma_grouped: bool,
+    is_clock: bool,
+    explicit_plus: bool,
+    minus_char: char,
+}
+
+impl ParsedNumber<'_> {
+    fn format_value(&self, val: f64) -> String {
+        let mut out = String::with_capacity(self.raw.len() + 4);
+        out.push_str(self.prefix);
+        if self.is_clock {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let total = val.max(0.0).round() as u32;
+            let _ = write!(out, "{:02}:{:02}", total / 60, total % 60);
+        } else {
+            let neg = val < -0.5 * 10_f64.powi(-i32::from(self.decimals));
+            let abs = if neg { -val } else { val };
+            if neg {
+                out.push(self.minus_char);
+            } else if self.explicit_plus {
+                out.push('+');
+            }
+            let prec = usize::from(self.decimals);
+            let mut num_buf = String::new();
+            let _ = write!(num_buf, "{abs:.prec$}");
+            if self.comma_grouped {
+                let (int_part, frac_part) = num_buf
+                    .split_once('.')
+                    .map_or((num_buf.as_str(), None), |(i, f)| (i, Some(f)));
+                for (i, ch) in int_part.bytes().enumerate() {
+                    let rem = int_part.len() - i;
+                    if i > 0 && rem % 3 == 0 {
+                        out.push(',');
+                    }
+                    out.push(char::from(ch));
+                }
+                if let Some(frac) = frac_part {
+                    out.push('.');
+                    out.push_str(frac);
+                }
+            } else {
+                out.push_str(&num_buf);
+            }
+        }
+        out.push_str(self.suffix);
+        out
+    }
+}
+
+/// 解析大型數值文字（字級 ≥ [`COUNTER_MIN_FONT`]）：涵蓋百分比、氣溫、吞吐量、股價、計數與 `MM:SS` 計時；
+/// 自動排除日期（`/`）、IP 位址（多個 `.`）、比例斜線（`/`）與多組數字字串。
+fn parse_hero_number(content: &str, size: f32) -> Option<ParsedNumber<'_>> {
+    (size >= COUNTER_MIN_FONT)
+        .then(|| parse_numeric_text(content))
+        .flatten()
+}
+
+/// 解析單一數值文字（供大型文字與圓環中央非比例數值共用）。
+#[allow(clippy::too_many_lines)]
+fn parse_numeric_text(text: &str) -> Option<ParsedNumber<'_>> {
+    if text.is_empty() {
+        return None;
+    }
+    // 略過行內圖示前綴（如 `[flame] 63°C`）
+    let scan_start = if text.starts_with('[') {
+        text.find(']').map_or(0, |end| end + 1)
+    } else {
+        0
+    };
+    let tail = &text[scan_start..];
+    // 先辨識 `MM:SS` / `HH:MM` 形式（僅允許單一冒號、兩側各兩位數字）
+    if let Some(colon_rel) = tail.find(':') {
+        let colon = scan_start + colon_rel;
+        if text[colon + 1..].contains(':') {
+            return None;
+        }
+        let left = &text[scan_start..colon];
+        let right = &text[colon + 1..];
+        let num_start_rel = left.find(|c: char| c.is_ascii_digit())?;
+        let num_start = scan_start + num_start_rel;
+        let left_digits = &text[num_start..colon];
+        let right_end = right
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(right.len());
+        let right_digits = &right[..right_end];
+        if left_digits.len() == 2
+            && right_digits.len() == 2
+            && left_digits.bytes().all(|b| b.is_ascii_digit())
+            && right_digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            let suffix = &right[right_end..];
+            // 尾端若還有其他數字（例如 `14:25:30`）則跳過
+            if suffix.bytes().any(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let hi = left_digits.parse::<u32>().ok()?;
+            let lo = right_digits.parse::<u32>().ok()?;
+            if lo >= 60 {
+                return None;
+            }
+            return Some(ParsedNumber {
+                raw: text,
+                prefix: &text[..num_start],
+                suffix,
+                value: f64::from(hi * 60 + lo),
+                decimals: 0,
+                comma_grouped: false,
+                is_clock: true,
+                explicit_plus: false,
+                minus_char: '-',
+            });
+        }
+        return None;
+    }
+
+    // 一般十進位數值（支援選配正負號、千分位逗號與至多兩位小數）
+    let first_digit_rel = tail.find(|c: char| c.is_ascii_digit())?;
+    let first_digit = scan_start + first_digit_rel;
+    let mut num_start = first_digit;
+    let mut explicit_plus = false;
+    let mut negative = false;
+    let mut minus_char = '-';
+    if num_start > scan_start {
+        let before = &text[scan_start..num_start];
+        if let Some(ch) = before.chars().next_back() {
+            if ch == '-' || ch == '−' {
+                negative = true;
+                minus_char = ch;
+                num_start -= ch.len_utf8();
+            } else if ch == '+' {
+                explicit_plus = true;
+                num_start -= 1;
+            }
+        }
+    }
+    let mut end = first_digit;
+    let mut dots = 0u8;
+    let mut comma_grouped = false;
+    let mut decimals = 0u8;
+    let bytes = text.as_bytes();
+    while end < bytes.len() {
+        let b = bytes[end];
+        if b.is_ascii_digit() {
+            if dots == 1 {
+                decimals = decimals.saturating_add(1);
+            }
+            end += 1;
+        } else if b == b'.' && dots == 0 && bytes.get(end + 1).is_some_and(u8::is_ascii_digit) {
+            dots += 1;
+            end += 1;
+        } else if b == b',' && dots == 0 && bytes.get(end + 1).is_some_and(u8::is_ascii_digit) {
+            comma_grouped = true;
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    let suffix = &text[end..];
+    // 排除 IP 位址（尾端又接 `.數字`）、日期／比例（尾端含第二組數字）或前綴含斜線的字串；
+    // 允許單位中的斜線（如 `MB/s`、`km/h`），因單位尾端不含數字。
+    if text[..num_start].contains('/')
+        || suffix.starts_with('.')
+        || suffix.trim() == "/"
+        || suffix.bytes().any(|b| b.is_ascii_digit())
+        || decimals > 2
+    {
+        return None;
+    }
+    let digits_str = &text[first_digit..end];
+    let clean: String = digits_str.chars().filter(|&c| c != ',').collect();
+    let mut value = clean.parse::<f64>().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    if negative {
+        value = -value;
+    }
+    Some(ParsedNumber {
+        raw: text,
+        prefix: &text[..num_start],
+        suffix,
+        value,
+        decimals,
+        comma_grouped,
+        is_clock: false,
+        explicit_plus,
+        minus_char,
+    })
+}
 
 /// 主數字或圓環中央顯示的百分比（以 0.1% 為單位保存，並記住原本有沒有小數位）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -842,12 +1127,6 @@ struct Percent {
 }
 
 impl Percent {
-    /// 對應的比例 (`0.0..=1.0`)。
-    #[allow(clippy::cast_precision_loss)]
-    fn ratio(self) -> f32 {
-        self.tenths as f32 / 1000.0
-    }
-
     /// 以相同的小數位數表示比例 `ratio`。
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn at(self, ratio: f32) -> Self {
@@ -891,26 +1170,19 @@ fn parse_percent(text: &str) -> Option<Percent> {
     })
 }
 
-/// 大型主數字若是百分比，回傳其數值。
-fn hero_percent(content: &str, size: f32) -> Option<Percent> {
-    (size >= COUNTER_MIN_FONT)
-        .then(|| parse_percent(content))
-        .flatten()
-}
-
-/// 圓環或弧形儀表中央文字若是百分比且與目標比例相符（誤差 1% 以內），回傳其數值。
-fn gauge_percent(kind: &FlatNodeKind, target: f32) -> Option<Percent> {
+/// 圓環或弧形儀表中央文字若是百分比且與目標比例相符（誤差 1% 以內），回傳 `(數值, 含 % 之尾綴)`。
+fn gauge_percent(kind: &FlatNodeKind, target: f32) -> Option<(Percent, &str)> {
     let (FlatNodeKind::RingGauge { value_text, .. } | FlatNodeKind::ArcGauge { value_text, .. }) =
         kind
     else {
         return None;
     };
     // 中央文字可帶說明（例如「71% 已使用」），只看開頭的百分比
-    let head = value_text
-        .find('%')
-        .and_then(|pos| value_text.get(..=pos))?;
+    let pos = value_text.find('%')?;
+    let head = value_text.get(..=pos)?;
+    let tail = value_text.get(pos..)?;
     let shown = parse_percent(head)?;
-    (shown.tenths.abs_diff(shown.at(target).tenths) <= 10).then_some(shown)
+    (shown.tenths.abs_diff(shown.at(target).tenths) <= 10).then_some((shown, tail))
 }
 
 #[cfg(test)]
@@ -928,6 +1200,8 @@ mod tests {
                 ratio,
                 value_text: "50%".to_string(),
                 color: SemanticColor::Accent,
+                value_font_size: None,
+                stroke_width: None,
             },
             style: StyleProps {
                 gap: 0.0,
@@ -1202,7 +1476,7 @@ mod tests {
     }
 
     #[test]
-    fn small_or_non_percent_text_is_never_rewritten() {
+    fn small_or_non_numeric_text_is_never_rewritten() {
         let t0 = Instant::now();
         let mut anim = WidgetAnimator::new_with_entrance(false);
         let small = FlatUiNode {
@@ -1216,17 +1490,108 @@ mod tests {
             },
             ..sample_ring(1, 0.0)
         };
-        let _ = anim.apply_to_nodes(&[small.clone(), hero_text(2, "1.76")], t0);
+        let _ = anim.apply_to_nodes(
+            &[
+                small.clone(),
+                hero_text(2, "2026/12/18"),
+                hero_text(3, "192.168.1.1"),
+            ],
+            t0,
+        );
         let mut changed = small;
         if let FlatNodeKind::Text { content, .. } = &mut changed.kind {
             *content = "90%".to_string();
         }
         let next = anim.apply_to_nodes(
-            &[changed, hero_text(2, "2.40")],
+            &[
+                changed,
+                hero_text(2, "2027/01/01"),
+                hero_text(3, "10.0.0.5"),
+            ],
             t0 + Duration::from_millis(32),
         );
         assert_eq!(text_of(&next[0]), "90%");
-        assert_eq!(text_of(&next[1]), "2.40");
+        assert_eq!(text_of(&next[1]), "2027/01/01");
+        assert_eq!(text_of(&next[2]), "10.0.0.5");
+    }
+
+    #[test]
+    fn universal_numeric_values_roll_smoothly_and_snap_on_unit_change() {
+        let t0 = Instant::now();
+        let mut anim = WidgetAnimator::new_with_entrance(false);
+        let _ = anim.apply_to_nodes(
+            &[
+                hero_text(10, "20°"),
+                hero_text(11, "12.4 MB/s"),
+                hero_text(12, "$180.00"),
+                hero_text(13, "NT$1,000"),
+                hero_text(14, "10:00"),
+                hero_text(15, "−5°"),
+            ],
+            t0,
+        );
+        let mid = anim.apply_to_nodes(
+            &[
+                hero_text(10, "30°"),
+                hero_text(11, "84.0 MB/s"),
+                hero_text(12, "$220.50"),
+                hero_text(13, "NT$1,400"),
+                hero_text(14, "05:00"),
+                hero_text(15, "−12°"),
+            ],
+            t0 + Duration::from_millis(48),
+        );
+        assert!(
+            text_of(&mid[0]).ends_with('°')
+                && text_of(&mid[0]) != "30°"
+                && text_of(&mid[0]) != "20°"
+        );
+        assert!(text_of(&mid[1]).ends_with(" MB/s") && text_of(&mid[1]) != "84.0 MB/s");
+        assert!(text_of(&mid[2]).starts_with('$') && text_of(&mid[2]) != "$220.50");
+        assert!(
+            text_of(&mid[3]).starts_with("NT$1,") && text_of(&mid[3]) != "NT$1,400",
+            "千分位逗號應保留：{}",
+            text_of(&mid[3])
+        );
+        assert!(
+            text_of(&mid[4]).contains(':')
+                && text_of(&mid[4]) != "05:00"
+                && text_of(&mid[4]) != "10:00",
+            "計時數字應平滑滾動：{}",
+            text_of(&mid[4])
+        );
+        assert!(
+            text_of(&mid[5]).starts_with('−') && text_of(&mid[5]) != "−12°",
+            "Unicode 減號應保留：{}",
+            text_of(&mid[5])
+        );
+
+        // 單一單位跳動（如每秒倒數 24:59 → 24:58 或 31% → 32%）不啟動 30Hz 彈簧
+        let mut quiet = WidgetAnimator::new_with_entrance(false);
+        let _ = quiet.apply_to_nodes(&[hero_text(20, "24:59"), hero_text(21, "31%")], t0);
+        let ticked = quiet.apply_to_nodes(
+            &[hero_text(20, "24:58"), hero_text(21, "32%")],
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(text_of(&ticked[0]), "24:58");
+        assert_eq!(text_of(&ticked[1]), "32%");
+        assert!(!quiet.is_animating());
+
+        // 跨午夜 23:59 → 00:00 直接定位不倒轉；reset_content_state 亦會清除舊數值記憶
+        let mut midnight = WidgetAnimator::new_with_entrance(false);
+        let _ = midnight.apply_to_nodes(&[hero_text(30, "23:59")], t0);
+        let rolled =
+            midnight.apply_to_nodes(&[hero_text(30, "00:00")], t0 + Duration::from_secs(1));
+        assert_eq!(text_of(&rolled[0]), "00:00");
+        assert!(!midnight.is_animating());
+        anim.reset_content_state();
+        let after_reset = anim.apply_to_nodes(&[hero_text(10, "5°")], t0 + Duration::from_secs(2));
+        assert_eq!(text_of(&after_reset[0]), "5°");
+
+        // 單位從 MB/s 切換成 KB/s 時直接切換，不把 84.0 當成 84.0 KB/s 往下滾
+        let switched =
+            anim.apply_to_nodes(&[hero_text(11, "640 KB/s")], t0 + Duration::from_millis(96));
+        assert_eq!(text_of(&switched[0]), "640 KB/s");
     }
 
     #[test]
@@ -1239,6 +1604,8 @@ mod tests {
                 ratio,
                 value_text: text.to_string(),
                 color: SemanticColor::Accent,
+                value_font_size: None,
+                stroke_width: None,
             },
             ..sample_ring(3, ratio)
         };
@@ -1288,6 +1655,8 @@ mod tests {
                 ratio: 0.4,
                 value_text: "40%".to_string(),
                 color: SemanticColor::Accent,
+                value_font_size: None,
+                stroke_width: None,
             },
             ..sample_ring(6, 0.4)
         };

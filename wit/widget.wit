@@ -1,4 +1,4 @@
-package deskkit:widget@0.2.1;
+package deskkit:widget@0.3.0;
 
 /// 基礎幾何、尺寸、主題與宣告式扁平 UI 樹型別（WIT 唯一真相來源）
 interface types {
@@ -23,6 +23,8 @@ interface types {
         success,
         warning,
         danger,
+        tertiary,
+        purple,
     }
 
     enum align-mode {
@@ -61,6 +63,10 @@ interface types {
         ratio: f32,
         value-text: string,
         color: semantic-color,
+        /// 指定圓環中央主數字字級 (DIP)；none 時依圓環直徑自動推算（約 22% 直徑）
+        value-font-size: option<f32>,
+        /// 指定圓環筆畫粗細 (DIP)；none 時依直徑自動推算
+        stroke-width: option<f32>,
     }
 
     record progress-props {
@@ -70,17 +76,34 @@ interface types {
         color: semantic-color,
     }
 
+    record range-bar-props {
+        /// 區間起點比例 (0.0..=1.0)
+        start: f32,
+        /// 區間終點比例 (0.0..=1.0)
+        end: f32,
+        /// 選配目前位置圓點 (0.0..=1.0，例如今日目前氣溫)
+        marker: option<f32>,
+        /// 起點語意色（漸層起點）
+        start-color: semantic-color,
+        /// 終點語意色（漸層終點）
+        end-color: semantic-color,
+    }
+
     record sparkline-props {
         primary: list<f32>,
         secondary: option<list<f32>>,
         auto-scale: bool,
         color: semantic-color,
+        /// 水平參考格線條數（0 = 無；2 = 底線與頂線；3 = 底線、中線、頂線）
+        grid-lines: u8,
     }
 
     record button-props {
         action-id: string,
         label: string,
         icon: option<string>,
+        /// 選配按鈕高度提示 (DIP，限制 24..=52)；none 時維持預設尺寸
+        size-hint: option<f32>,
     }
 
     record image-props {
@@ -98,6 +121,8 @@ interface types {
         ring-gauge(ring-props),
         arc-gauge(ring-props),
         progress-bar(progress-props),
+        range-bar(range-bar-props),
+        divider(bool),
         sparkline(sparkline-props),
         button(button-props),
         image(image-props),

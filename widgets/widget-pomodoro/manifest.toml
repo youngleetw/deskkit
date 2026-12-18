@@ -4,8 +4,8 @@ name = "專注番茄鐘"
 version = "0.2.0"
 # 需要 WIT 0.2.1（通知）：v0.6.0 是第一個內含它的版本，更早的 DeskKit 依 wit_version 拒絕載入。
 min_host_version = "0.6.0"
-wit_version = "0.2.1"
-sizes = ["small_2x2", "medium_4x2", "large_4x4"]
+wit_version = "0.3.0"
+sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
 description = "專注與休息的倒數計時"
 author = "DeskKit Official"

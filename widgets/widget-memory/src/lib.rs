@@ -226,12 +226,15 @@ impl MemoryWidget {
         if points.len() < TREND_MIN_POINTS {
             return None;
         }
-        Some(UiNode::Sparkline {
-            points,
-            secondary: None,
-            auto_scale: false,
-            color: self.level_color(),
-        })
+        Some(
+            UiNode::Sparkline {
+                points,
+                secondary: None,
+                auto_scale: false,
+                color: self.level_color(),
+            }
+            .with_grid_lines(3),
+        )
     }
 
     /// 走勢區塊：標籤（實際涵蓋時間）加走勢圖；資料點不足時為空。
@@ -460,12 +463,16 @@ impl MemoryWidget {
                 true,
             ));
         }
-        if let Some(bar) = self.commit_bar() {
+        let commit = self.commit_bar();
+        let include_commit = self.detail.is_none();
+        let stats = self.stat_rows(3, include_commit);
+        if commit.is_some() || !stats.is_empty() {
+            children.push(UiNode::divider());
+        }
+        if let Some(bar) = commit {
             children.push(bar);
         }
-        // 「已配置」已由上方進度條呈現，清單不再重複
-        let include_commit = self.detail.is_none();
-        children.extend(self.stat_rows(3, include_commit));
+        children.extend(stats);
         UiNode::VStack {
             gap: 8.0,
             padding: 16.0,
@@ -502,15 +509,21 @@ impl MemoryWidget {
                 }
             }
         }
-        if let Some(bar) = self.commit_bar() {
-            right.push(bar);
-        }
+        // 6×4 右欄優先顯示「用量」再顯示「已配置」進度條與其他明細（與 4×2 閱讀順序一致，FP-182）
         if self.style == MemoryStyle::Ring {
             let size = if roomy { 13.0 } else { 11.0 };
             right.push(Self::stat_row_sized(AMOUNT_LABEL, self.pair_text(), size));
+            if let Some(bar) = self.commit_bar() {
+                right.push(bar);
+            }
             right.extend(self.stat_rows_sized(4, self.detail.is_none(), size));
-        } else if !has_trend {
-            right.extend(self.stat_rows(4, self.detail.is_none()));
+        } else {
+            if let Some(bar) = self.commit_bar() {
+                right.push(bar);
+            }
+            if !has_trend {
+                right.extend(self.stat_rows(4, self.detail.is_none()));
+            }
         }
         if !has_trend {
             // 沒有走勢圖撐滿高度時，數據列成一組與左欄等高置中（不貼頂留下半欄空白）
@@ -518,7 +531,7 @@ impl MemoryWidget {
             right.push(UiNode::Spacer);
         }
         UiNode::HStack {
-            gap: 20.0,
+            gap: 16.0,
             padding: 16.0,
             children: vec![
                 UiNode::VStack {
@@ -526,6 +539,7 @@ impl MemoryWidget {
                     padding: 0.0,
                     children: left,
                 },
+                UiNode::v_divider(),
                 UiNode::VStack {
                     gap: if roomy { ROOMY_ROW_GAP } else { 8.0 },
                     padding: 0.0,
@@ -796,8 +810,15 @@ mod tests {
                 1.0,
             ))
             .to_flat_nodes();
-        let columns: Vec<_> = flat.iter().filter(|n| n.parent == Some(0)).collect();
+        let columns: Vec<_> = flat
+            .iter()
+            .filter(|n| n.parent == Some(0) && matches!(n.kind, FlatNodeKind::VStack))
+            .collect();
         assert_eq!(columns.len(), 2);
+        assert!(
+            flat.iter().any(|n| n.parent == Some(0)
+                && matches!(n.kind, FlatNodeKind::Divider { vertical: true }))
+        );
         // 左欄：標題、圓環、與標題等高的空白（圓環因此垂直置中）
         let left: Vec<_> = flat
             .iter()

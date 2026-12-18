@@ -118,10 +118,15 @@ pub(crate) unsafe fn draw_weather_icon(
             "cloud" => draw_cloud(&cloud_pen, 0.0, 0.05, 1.12)?,
             "cloud_sun" => {
                 let sun = brush(accent(SUN_DARK, SUN_LIGHT))?;
+                let small_icon = pen.r * 2.0 <= 18.5;
                 if surface.high_contrast {
                     // 高對比單色模式：以空心太陽環並微調右上偏移，避免與實心雲朵融成一團
                     draw_hollow_sun(&pen.with_brush(&sun), 0.40, -0.40, 0.25, 0.60);
                     draw_cloud(&cloud_pen, -0.14, 0.28, 0.82)?;
+                } else if small_icon {
+                    // 16 DIP 以下小尺寸預報圖示（FP-174）：只畫朝向雲朵外緣的 4 道簡潔光芒，避免與雲擠成一團
+                    draw_compact_sun(&pen.with_brush(&sun), 0.36, -0.34, 0.32, 0.68);
+                    draw_cloud(&cloud_pen, -0.12, 0.24, 0.86)?;
                 } else {
                     draw_sun(&pen.with_brush(&sun), 0.34, -0.34, 0.28, 0.66);
                     draw_cloud(&cloud_pen, -0.10, 0.24, 0.84)?;
@@ -164,6 +169,25 @@ unsafe fn draw_sun(pen: &IconPen<'_>, ox: f32, oy: f32, disc: f32, reach: f32) {
         for step in 0..8_u8 {
             let (sin, cos) = (f32::from(step) * std::f32::consts::FRAC_PI_4).sin_cos();
             let inner = disc + 0.18;
+            pen.line(
+                ox + cos * inner,
+                oy + sin * inner,
+                ox + cos * reach,
+                oy + sin * reach,
+            );
+        }
+    }
+}
+
+/// 小尺寸多雲時晴用太陽（`FP-174`）：飽滿太陽圓盤加右上外緣 4 道短光芒，在 14–18 DIP 下依然清晰銳利。
+unsafe fn draw_compact_sun(pen: &IconPen<'_>, ox: f32, oy: f32, disc: f32, reach: f32) {
+    // SAFETY: 呼叫端位於有效繪製階段。
+    unsafe {
+        pen.dot(ox, oy, disc);
+        // 只保留右上半外緣四道角度（-90°, -45°, 0°, 45°），避開前方雲朵不重疊糊成一團
+        for angle_deg in [-90.0_f32, -45.0, 0.0, 45.0] {
+            let (sin, cos) = angle_deg.to_radians().sin_cos();
+            let inner = disc + 0.16;
             pen.line(
                 ox + cos * inner,
                 oy + sin * inner,

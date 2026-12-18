@@ -282,6 +282,8 @@ fn to_wit_color(c: SemanticColor) -> wit_types::SemanticColor {
         SemanticColor::Success => wit_types::SemanticColor::Success,
         SemanticColor::Warning => wit_types::SemanticColor::Warning,
         SemanticColor::Danger => wit_types::SemanticColor::Danger,
+        SemanticColor::Tertiary => wit_types::SemanticColor::Tertiary,
+        SemanticColor::Purple => wit_types::SemanticColor::Purple,
     }
 }
 
@@ -331,22 +333,30 @@ fn to_wit_kind(kind: FlatNodeKind) -> wit_types::NodeKind {
             ratio,
             value_text,
             color,
+            value_font_size,
+            stroke_width,
         } => wit_types::NodeKind::RingGauge(wit_types::RingProps {
             label,
             ratio,
             value_text,
             color: to_wit_color(color),
+            value_font_size,
+            stroke_width,
         }),
         FlatNodeKind::ArcGauge {
             label,
             ratio,
             value_text,
             color,
+            value_font_size,
+            stroke_width,
         } => wit_types::NodeKind::ArcGauge(wit_types::RingProps {
             label,
             ratio,
             value_text,
             color: to_wit_color(color),
+            value_font_size,
+            stroke_width,
         }),
         FlatNodeKind::ProgressBar {
             label,
@@ -359,25 +369,43 @@ fn to_wit_kind(kind: FlatNodeKind) -> wit_types::NodeKind {
             value_text,
             color: to_wit_color(color),
         }),
+        FlatNodeKind::RangeBar {
+            start,
+            end,
+            marker,
+            start_color,
+            end_color,
+        } => wit_types::NodeKind::RangeBar(wit_types::RangeBarProps {
+            start,
+            end,
+            marker,
+            start_color: to_wit_color(start_color),
+            end_color: to_wit_color(end_color),
+        }),
+        FlatNodeKind::Divider { vertical } => wit_types::NodeKind::Divider(vertical),
         FlatNodeKind::Sparkline {
             primary,
             secondary,
             auto_scale,
             color,
+            grid_lines,
         } => wit_types::NodeKind::Sparkline(wit_types::SparklineProps {
             primary,
             secondary,
             auto_scale,
             color: to_wit_color(color),
+            grid_lines,
         }),
         FlatNodeKind::Button {
             action_id,
             label,
             icon,
+            size_hint,
         } => wit_types::NodeKind::Button(wit_types::ButtonProps {
             action_id,
             label,
             icon,
+            size_hint,
         }),
         FlatNodeKind::Image {
             asset_id,

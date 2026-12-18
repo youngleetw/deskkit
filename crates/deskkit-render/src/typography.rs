@@ -96,6 +96,9 @@ pub struct FontSystem {
     text_family: HSTRING,
     /// 可變字型通道（`wght` + `opsz` 軸）：存在時可取得真正的 Medium (500) 字重與連續光學尺寸
     variable: Option<VariableFace>,
+    /// 選用的 CJK 後備字族是否具備真正 Medium (500) 字重（例如 `PingFang` TC、Noto Sans TC 可變字型；
+    /// 微軟正黑體只有 Regular 400 與 Bold 700，為 `false`）
+    cjk_has_true_medium: bool,
     fallback: Option<IDWriteFontFallback>,
     tabular: Option<IDWriteTypography>,
     /// 自訂字型用：等高數字（`lnum`）
@@ -152,22 +155,15 @@ impl FontSystem {
             &["SF Pro Text", "SF Pro", "Segoe UI Variable Text", "Inter"],
             "Segoe UI",
         );
-        let cjk_family = pick_installed_font(
-            dwrite,
-            &[
-                "PingFang TC",
-                "PingFang SC",
-                "Noto Sans TC",
-                "Noto Sans CJK TC",
-                "Source Han Sans TC",
-                "Microsoft JhengHei UI",
-            ],
-            "Microsoft JhengHei UI",
-        );
+        // 優先從排印字族集合偵測可變 CJK 字型（Win11 24H2+ 內建 Noto Sans TC 可變字型，支援真正 500/600 字重），
+        // 其次退回系統 WWS 字型集合（微軟正黑體）
+        // SAFETY: 唯讀查詢 DirectWrite 系統字型集合。
+        let (cjk_family, cjk_collection, cjk_has_true_medium) =
+            unsafe { detect_cjk_fallback_face(dwrite) };
 
-        // SAFETY: `dwrite` 為有效共享工廠；所有傳入之寬字串指標於呼叫期間皆有效。
+        // SAFETY: `dwrite` 為有效共享工廠；所有傳入之寬字串指標與字型集合於呼叫期間皆有效。
         let (fallback, tabular) = unsafe {
-            let fallback = build_cjk_fallback(dwrite, &cjk_family);
+            let fallback = build_cjk_fallback(dwrite, &cjk_family, cjk_collection.as_ref());
             let tabular = dwrite.CreateTypography().ok().inspect(|t| {
                 let _ = t.AddFontFeature(DWRITE_FONT_FEATURE {
                     nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
@@ -207,6 +203,7 @@ impl FontSystem {
             display_family,
             text_family,
             variable,
+            cjk_has_true_medium,
             fallback,
             tabular,
             lining,
@@ -649,15 +646,17 @@ impl FontSystem {
         }
     }
 
-    /// 把 CJK 字元區段的粗字重降一級（600 → 500），讓中文與同列拉丁字的視覺黑度一致。
-    ///
-    /// 漢字筆畫密度高，相同字重數值下看起來比拉丁字母黑一級；Apple 的中文排版同樣以
-    /// 較輕的 `PingFang` 字重搭配 SF Semibold。
+    /// 調整 CJK 字元區段的字重，讓中文與同列拉丁字的視覺黑度一致（`FP-168`）：
+    /// - 若 CJK 後備字族具備真正 Medium 字重（例如 `PingFang` TC、Win11 24H2+ Noto Sans TC 可變字型），
+    ///   Semibold 標題降一級至 Medium (500)、Medium 內文微降至 450，重現 Apple `PingFang` + SF Pro 層次；
+    /// - 若 CJK 後備字族只有 Regular 400 與 Bold 700（如微軟正黑體），480–650 字重一律明確落到
+    ///   Regular (400)，杜絕 DirectWrite 跳升 Bold 700 或合成粗體造成中文標題過重。
     pub fn soften_cjk_runs(&self, layout: &IDWriteTextLayout, wide: &[u16], weight: u16) {
-        if weight < 500 {
+        let target = cjk_effective_weight(weight, self.cjk_has_true_medium);
+        if target == weight {
             return;
         }
-        let lighter = DWRITE_FONT_WEIGHT(i32::from(soften_weight(weight)) - 100);
+        let lighter = DWRITE_FONT_WEIGHT(i32::from(target));
         let mut start: Option<usize> = None;
         for idx in 0..=wide.len() {
             let cjk = wide.get(idx).is_some_and(|unit| is_cjk_unit(*unit));
@@ -680,9 +679,12 @@ impl FontSystem {
     }
 }
 
-/// 判斷 UTF-16 碼元是否為 CJK 表意文字、假名、注音或全形標點。
+/// 判斷 UTF-16 碼元是否為 CJK 表意文字、假名、諺文、注音或全形標點（與 `CJK_RANGES` 對齊）。
 const fn is_cjk_unit(unit: u16) -> bool {
-    matches!(unit, 0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF)
+    matches!(
+        unit,
+        0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF
+    )
 }
 
 /// 依字級回傳字距調整量 (DIP)：大字收緊、小字微放（近似 SF Pro 動態字距表）。
@@ -709,6 +711,24 @@ pub fn tracking_for_size(size: f32) -> f32 {
 #[must_use]
 pub const fn soften_weight(weight: u16) -> u16 {
     if weight >= 680 { 600 } else { weight }
+}
+
+/// 計算 CJK 字元在指定請求字重與後備字族能力下的目標字重（`FP-168`）。
+#[must_use]
+pub const fn cjk_effective_weight(requested_weight: u16, cjk_has_true_medium: bool) -> u16 {
+    if requested_weight < 480 {
+        return requested_weight;
+    }
+    let softened = soften_weight(requested_weight);
+    if cjk_has_true_medium {
+        if softened >= 580 { 500 } else { 450 }
+    } else if requested_weight <= 650 {
+        // 微軟正黑體缺少 Medium/Semibold：退回 Regular 400 避免 DirectWrite 跳升 Bold 700
+        400
+    } else {
+        // 明確要求 700+ Bold 時仍保留 600（對應 Bold 層次）
+        600
+    }
 }
 
 /// 依字型實際配對到的字重與模擬旗標決定自訂字族的實際字重（對應 B6）。
@@ -824,15 +844,90 @@ unsafe fn detect_variable_face(dwrite: &IDWriteFactory) -> Option<VariableFace> 
     }
 }
 
-/// CJK 字面相對拉丁字的光學縮放（黑體字面滿格，同字級下視覺上偏大偏重，略縮以與拉丁字齊平）。
-const CJK_OPTICAL_SCALE: f32 = 0.95;
+/// CJK 字面相對拉丁字的光學縮放（黑體字面滿格略縮至 0.97，維持 11–12 DIP 中文筆畫清晰度，`FP-168`）。
+const CJK_OPTICAL_SCALE: f32 = 0.97;
+
+/// 偵測本機最佳 CJK 後備字族（優先排印集合之可變字型如 Noto Sans TC / `PingFang` TC，其次微軟正黑體），
+/// 並判定該字族是否具備真正 Medium (500) 字重。
+unsafe fn detect_cjk_fallback_face(
+    dwrite: &IDWriteFactory,
+) -> (HSTRING, Option<IDWriteFontCollection>, bool) {
+    const CANDIDATES: &[&str] = &[
+        "PingFang TC",
+        "PingFang SC",
+        "Noto Sans TC",
+        "Noto Sans CJK TC",
+        "Source Han Sans TC",
+        "Microsoft JhengHei UI",
+    ];
+    // SAFETY: 呼叫端傳入有效工廠；集合與字型查詢皆為唯讀操作。
+    unsafe {
+        if let Ok(factory6) = dwrite.cast::<IDWriteFactory6>() {
+            if let Ok(typo_col) =
+                factory6.GetSystemFontCollection(false, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC)
+            {
+                if let Ok(base_col) = typo_col.cast::<IDWriteFontCollection>() {
+                    for &name in CANDIDATES {
+                        let family = HSTRING::from(name);
+                        let mut idx = 0u32;
+                        let mut exists = windows::core::BOOL(0);
+                        if base_col
+                            .FindFamilyName(&family, &raw mut idx, &raw mut exists)
+                            .is_ok()
+                            && exists.as_bool()
+                        {
+                            let has_medium = collection_family_has_medium(&base_col, idx);
+                            return (family, Some(base_col), has_medium);
+                        }
+                    }
+                }
+            }
+        }
+        let family = pick_installed_font(dwrite, CANDIDATES, "Microsoft JhengHei UI");
+        let mut sys_col: Option<IDWriteFontCollection> = None;
+        let _ = dwrite.GetSystemFontCollection(&raw mut sys_col, false);
+        let has_medium = sys_col.as_ref().is_some_and(|col| {
+            let mut idx = 0u32;
+            let mut exists = windows::core::BOOL(0);
+            col.FindFamilyName(&family, &raw mut idx, &raw mut exists)
+                .is_ok()
+                && exists.as_bool()
+                && collection_family_has_medium(col, idx)
+        });
+        (family, None, has_medium)
+    }
+}
+
+/// 檢查集合中第 `family_idx` 個字族是否具備真正 Medium (500)／Semibold (600) 而不跳升 Bold 或合成粗體。
+unsafe fn collection_family_has_medium(
+    collection: &IDWriteFontCollection,
+    family_idx: u32,
+) -> bool {
+    // SAFETY: `collection` 有效且 `family_idx` 來自剛成功的 `FindFamilyName`。
+    unsafe {
+        let Ok(fam) = collection.GetFontFamily(family_idx) else {
+            return false;
+        };
+        let Ok(font) = fam.GetFirstMatchingFont(
+            DWRITE_FONT_WEIGHT(500),
+            DWRITE_FONT_STRETCH_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+        ) else {
+            return false;
+        };
+        let matched = font.GetWeight().0;
+        let sim_bold = (font.GetSimulations() & DWRITE_FONT_SIMULATIONS_BOLD).0 != 0;
+        !sim_bold && (480..=620).contains(&matched)
+    }
+}
 
 /// 建立「CJK 區段 → 指定黑體字族，其餘沿用系統後備」之自訂字型後備鏈。
 unsafe fn build_cjk_fallback(
     dwrite: &IDWriteFactory,
     cjk_family: &HSTRING,
+    cjk_collection: Option<&IDWriteFontCollection>,
 ) -> Option<IDWriteFontFallback> {
-    // SAFETY: `cjk_family` 於本函式期間有效；`targets` 內指標指向其內部緩衝區。
+    // SAFETY: `cjk_family` 與 `cjk_collection` 於本函式期間有效；`targets` 內指標指向其內部緩衝區。
     unsafe {
         let factory2 = dwrite.cast::<IDWriteFactory2>().ok()?;
         let builder = factory2.CreateFontFallbackBuilder().ok()?;
@@ -841,7 +936,7 @@ unsafe fn build_cjk_fallback(
             .AddMapping(
                 &CJK_RANGES,
                 &targets,
-                None,
+                cjk_collection,
                 w!("zh-TW"),
                 PCWSTR::null(),
                 CJK_OPTICAL_SCALE,
@@ -871,6 +966,18 @@ mod tests {
         assert_eq!(soften_weight(700), 600);
         assert_eq!(soften_weight(600), 600);
         assert_eq!(soften_weight(400), 400);
+    }
+
+    #[test]
+    fn cjk_weight_uses_true_medium_when_available_and_avoids_jhenghei_bold_snap() {
+        // 具備真正 Medium 的字族（PingFang TC / Noto Sans TC VF）：Semibold→500、Medium→450
+        assert_eq!(cjk_effective_weight(600, true), 500);
+        assert_eq!(cjk_effective_weight(500, true), 450);
+        assert_eq!(cjk_effective_weight(400, true), 400);
+        // 缺少 Medium/Semibold 的微軟正黑體：500–650 退回 Regular 400，杜絕跳升 Bold 700
+        assert_eq!(cjk_effective_weight(600, false), 400);
+        assert_eq!(cjk_effective_weight(500, false), 400);
+        assert_eq!(cjk_effective_weight(400, false), 400);
     }
 
     #[test]

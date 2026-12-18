@@ -1723,6 +1723,7 @@ mod tests {
                         action_id,
                         label,
                         icon,
+                        ..
                     } => Some((action_id.clone(), label.clone(), icon.clone())),
                     _ => None,
                 })

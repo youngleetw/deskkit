@@ -1040,6 +1040,7 @@ mod tests {
 
     fn write_sample_package_with_host(dir: &Path, id: &str, version: &str, min_host: &str) {
         fs::create_dir_all(dir).expect("mkdir pkg");
+        let wit = crate::host_wit_version();
         let manifest = format!(
             r##"
 [widget]
@@ -1047,6 +1048,7 @@ id = "{id}"
 name = "測試小工具"
 version = "{version}"
 min_host_version = "{min_host}"
+wit_version = "{wit}"
 sizes = ["small_2x2", "medium_4x2"]
 default_size = "small_2x2"
 description = "測試用獨立套件"

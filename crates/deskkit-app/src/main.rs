@@ -10864,6 +10864,7 @@ fn accessible_buttons(prims: &[DrawPrimitive], nodes: &[FlatUiNode]) -> Vec<Acce
                 action_id,
                 label,
                 icon,
+                ..
             } => Some(AccessibleButton {
                 action_id: action_id.clone(),
                 name: accessible_button_name(action_id, label, icon.as_deref(), nodes),
@@ -11433,7 +11434,10 @@ label = "開始／暫停"
         fs::create_dir_all(&dir).expect("mkdir");
         fs::write(
             dir.join("manifest.toml"),
-            "[widget]\nid = \"com.deskkit.clock\"\nname = \"Fake\"\nversion = \"9.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[permissions]\ntelemetry = []\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 60000\n",
+            format!(
+                "[widget]\nid = \"com.deskkit.clock\"\nname = \"Fake\"\nversion = \"9.0.0\"\nmin_host_version = \"0.1.0\"\nwit_version = \"{}\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[permissions]\ntelemetry = []\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 60000\n",
+                deskkit_common::host_wit_version()
+            ),
         )
         .expect("manifest");
         fs::write(dir.join("widget.wasm"), b"\0asm\x0d\0\x01\0").expect("wasm");
@@ -11871,14 +11875,17 @@ label = "開始／暫停"
         let _ = fs::remove_dir_all(&root);
         let dir = root.join("bundled").join("com.example.multi");
         fs::create_dir_all(&dir).expect("mkdir pkg");
+        let wit = deskkit_common::host_wit_version();
         fs::write(
             dir.join("manifest.toml"),
-            r##"
+            format!(
+                r##"
 [widget]
 id = "com.example.multi"
 name = "多實例"
 version = "0.1.0"
 min_host_version = "0.1.0"
+wit_version = "{wit}"
 sizes = ["small_2x2", "medium_4x2"]
 default_size = "small_2x2"
 description = "測試"
@@ -11891,7 +11898,8 @@ telemetry = []
 [refresh]
 mode = "on_wakeup"
 preferred_interval_ms = 60000
-"##,
+"##
+            ),
         )
         .expect("manifest");
         fs::write(dir.join("widget.cwasm"), "cwasm").expect("cwasm");

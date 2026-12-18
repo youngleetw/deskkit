@@ -251,14 +251,20 @@ impl SystemUsageWidget {
             value_text: pct_text.clone(),
             color,
         };
-        // 走勢圖帶面積填色：維持基本色，高負載只讓圓環與進度條變色，不鋪滿一整片警示紅；
-        // 縱軸固定 0–100%（見 `fit_series`）
+        // 走勢圖帶面積填色與水平參考格線：維持基本色，高負載只讓圓環與進度條變色
         let chart = UiNode::Sparkline {
             points: fit_series(history).0,
             secondary: None,
             auto_scale: false,
             color: base,
-        };
+        }
+        .with_grid_lines(
+            if matches!(size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4) {
+                3
+            } else {
+                2
+            },
+        );
         let extra = extra_bar.map(|(bar_label, bar_ratio, bar_val)| UiNode::ProgressBar {
             label: bar_label,
             ratio: bar_ratio.clamp(0.0, 1.0),
@@ -336,11 +342,12 @@ impl SystemUsageWidget {
                         secondary: None,
                         auto_scale: false,
                         color: base,
-                    },
+                    }
+                    .with_grid_lines(3),
                 ];
                 right.extend(extra);
                 UiNode::HStack {
-                    gap: 20.0,
+                    gap: 16.0,
                     padding: 16.0,
                     children: vec![
                         UiNode::VStack {
@@ -348,6 +355,7 @@ impl SystemUsageWidget {
                             padding: 0.0,
                             children: left,
                         },
+                        UiNode::v_divider(),
                         UiNode::VStack {
                             gap: 8.0,
                             padding: 0.0,
@@ -372,6 +380,7 @@ impl SystemUsageWidget {
             // 面積填色維持 CPU 基本色；負載警示只由圓環與進度條變色表達
             color: CPU_COLOR,
         }
+        .with_grid_lines(3)
     }
 
     /// 走勢圖標頭：左側「CPU · 60 秒」寫明這條線是哪個指標，右側為近 60 秒峰值。
@@ -752,20 +761,25 @@ impl Widget for SystemUsageWidget {
                 let mut children = vec![
                     title_text("系統".to_string()),
                     rings(12.0, 0.0),
+                    UiNode::divider(),
                     UiNode::VStack {
                         gap: 4.0,
                         padding: 0.0,
                         children: vec![self.trend_header(), self.cpu_chart()],
                     },
                 ];
-                for (label, value) in [
+                let detail_rows: Vec<UiNode> = [
                     ("處理器", self.cpu_detail()),
                     ("顯示記憶體", self.gpu_detail()),
                     ("記憶體", self.ram_detail()),
-                ] {
-                    if !value.is_empty() {
-                        children.push(detail_row(label, value));
-                    }
+                ]
+                .into_iter()
+                .filter(|(_, value)| !value.is_empty())
+                .map(|(label, value)| detail_row(label, value))
+                .collect();
+                if !detail_rows.is_empty() {
+                    children.push(UiNode::divider());
+                    children.extend(detail_rows);
                 }
                 UiNode::VStack {
                     gap: 8.0,
@@ -845,12 +859,15 @@ impl SystemUsageWidget {
             chart_col.push(UiNode::VStack {
                 gap: 0.0,
                 padding: XLARGE_CHART_INSET,
-                children: vec![UiNode::Sparkline {
-                    points,
-                    secondary: None,
-                    auto_scale: false,
-                    color: base,
-                }],
+                children: vec![
+                    UiNode::Sparkline {
+                        points,
+                        secondary: None,
+                        auto_scale: false,
+                        color: base,
+                    }
+                    .with_grid_lines(2),
+                ],
             });
         }
         let column = |children: Vec<UiNode>| UiNode::VStack {

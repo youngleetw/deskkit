@@ -1966,6 +1966,8 @@ fn from_wit_color(c: wit_types::SemanticColor) -> SemanticColor {
         wit_types::SemanticColor::Success => SemanticColor::Success,
         wit_types::SemanticColor::Warning => SemanticColor::Warning,
         wit_types::SemanticColor::Danger => SemanticColor::Danger,
+        wit_types::SemanticColor::Tertiary => SemanticColor::Tertiary,
+        wit_types::SemanticColor::Purple => SemanticColor::Purple,
     }
 }
 
@@ -1988,12 +1990,16 @@ fn from_wit_node(n: wit_types::UiNode) -> FlatUiNode {
             ratio: r.ratio,
             value_text: r.value_text,
             color: from_wit_color(r.color),
+            value_font_size: r.value_font_size,
+            stroke_width: r.stroke_width,
         },
         wit_types::NodeKind::ArcGauge(r) => FlatNodeKind::ArcGauge {
             label: r.label,
             ratio: r.ratio,
             value_text: r.value_text,
             color: from_wit_color(r.color),
+            value_font_size: r.value_font_size,
+            stroke_width: r.stroke_width,
         },
         wit_types::NodeKind::ProgressBar(p) => FlatNodeKind::ProgressBar {
             label: p.label,
@@ -2001,16 +2007,26 @@ fn from_wit_node(n: wit_types::UiNode) -> FlatUiNode {
             value_text: p.value_text,
             color: from_wit_color(p.color),
         },
+        wit_types::NodeKind::RangeBar(r) => FlatNodeKind::RangeBar {
+            start: r.start,
+            end: r.end,
+            marker: r.marker,
+            start_color: from_wit_color(r.start_color),
+            end_color: from_wit_color(r.end_color),
+        },
+        wit_types::NodeKind::Divider(vertical) => FlatNodeKind::Divider { vertical },
         wit_types::NodeKind::Sparkline(s) => FlatNodeKind::Sparkline {
             primary: s.primary,
             secondary: s.secondary,
             auto_scale: s.auto_scale,
             color: from_wit_color(s.color),
+            grid_lines: s.grid_lines,
         },
         wit_types::NodeKind::Button(b) => FlatNodeKind::Button {
             action_id: b.action_id,
             label: b.label,
             icon: b.icon,
+            size_hint: b.size_hint,
         },
         wit_types::NodeKind::Image(i) => FlatNodeKind::Image {
             asset_id: i.asset_id,

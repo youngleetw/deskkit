@@ -205,14 +205,15 @@ impl GpuMonitorWidget {
         parts.join(" · ")
     }
 
-    /// 固定 0–100% 刻度的走勢圖（見 [`fit_to_full_scale`]），各尺寸一致。
-    fn sparkline(&self) -> UiNode {
+    /// 固定 0–100% 刻度的走勢圖（見 [`fit_to_full_scale`]），大尺寸加水平參考格線。
+    fn sparkline(&self, grid_lines: u8) -> UiNode {
         UiNode::Sparkline {
             points: fit_to_full_scale(&self.history.to_ordered_vec()),
             secondary: None,
             auto_scale: false,
             color: self.load_color(self.overall_pct()),
         }
+        .with_grid_lines(grid_lines)
     }
 
     /// 走勢圖上方的說明列：左側標示圖表內容，右側為近 60 秒的峰值與平均使用率
@@ -436,7 +437,7 @@ impl GpuMonitorWidget {
                     },
                 ],
             });
-            right_children.push(self.sparkline());
+            right_children.push(self.sparkline(2));
         }
         let right = UiNode::VStack {
             gap: if ring_style { 6.0 } else { 4.0 },
@@ -464,26 +465,105 @@ impl GpuMonitorWidget {
             ],
         }];
         if self.style == GpuStyle::Ring {
-            children.push(self.ring());
+            children.push(
+                self.ring()
+                    .with_stroke_width(10.5)
+                    .with_value_font_size(32.0),
+            );
         } else {
-            // 說明列緊貼走勢圖上方（同一直欄、4 DIP 列距）；刻度固定 0–100%，
-            // 剩餘高度由走勢圖組（伸展係數 [`TREND_GROUP_GROW`]）與上下兩個彈性間隔分配
-            // （圖高約 56 DIP），不在說明列與折線間留空帶
-            children.push(self.focus_number(40.0));
-            children.push(UiNode::Spacer);
+            // 標題、主數字、分隔線、帶參考格線的 60 秒走勢圖、分隔線、引擎與記憶體進度條：
+            // 取消上下冗餘彈性空白，走勢圖填滿中段高度，層次緊湊
+            children.push(self.focus_number(44.0));
+            children.push(UiNode::divider());
             children.push(UiNode::VStack {
                 gap: 4.0,
                 padding: 0.0,
-                children: vec![self.trend_caption_row(), self.sparkline()],
+                children: vec![self.trend_caption_row(), self.sparkline(3)],
             });
-            children.push(UiNode::Spacer);
         }
-        children.extend(self.engine_columns());
-        children.extend(self.memory_bars());
+        let engines = self.engine_columns();
+        let bars = self.memory_bars();
+        if engines.is_some() || !bars.is_empty() {
+            children.push(UiNode::divider());
+        }
+        children.extend(engines);
+        children.extend(bars);
         UiNode::VStack {
             gap: 8.0,
             padding: 16.0,
             children,
+        }
+    }
+
+    /// 6×4 左欄主引擎副標（不含溫度，避免與標題列右上角溫度重複）。
+    fn busiest_engine_caption(&self) -> String {
+        let Some(detail) = self.detail.as_ref() else {
+            return "等待資料".to_string();
+        };
+        detail.engines.first().map_or_else(
+            || "顯示卡負載".to_string(),
+            |engine| format!("{} 引擎", engine_display_name(&engine.kind)),
+        )
+    }
+
+    /// 6×4 專屬雙欄監測面板：左欄為顯卡名稱、溫度、焦點數據（或大圓環）與專用／共用記憶體條；
+    /// 右欄以垂直細分隔線區隔，放大呈現帶參考格線的 60 秒走勢圖與次要引擎負載。
+    fn render_xlarge(&self) -> UiNode {
+        let temperature = self
+            .temperature()
+            .map_or_else(String::new, |c| format!("[flame] {c:.0}°C"));
+        let mut left = vec![UiNode::HStack {
+            gap: 8.0,
+            padding: 0.0,
+            children: vec![
+                self.title(),
+                UiNode::Spacer,
+                UiNode::caption(temperature, 11.0, true),
+            ],
+        }];
+        if self.style == GpuStyle::Ring {
+            left.push(
+                self.ring()
+                    .with_stroke_width(11.0)
+                    .with_value_font_size(34.0),
+            );
+        } else {
+            left.push(self.focus_number(48.0));
+            left.push(UiNode::caption(self.busiest_engine_caption(), 12.0, true));
+            left.push(UiNode::Spacer);
+        }
+        let bars = self.memory_bars();
+        if !bars.is_empty() {
+            left.push(UiNode::divider());
+            left.extend(bars);
+        }
+
+        let mut right = vec![UiNode::VStack {
+            gap: 6.0,
+            padding: 0.0,
+            children: vec![self.trend_caption_row(), self.sparkline(3)],
+        }];
+        if let Some(engines) = self.engine_columns() {
+            right.push(UiNode::divider());
+            right.push(engines);
+        }
+
+        UiNode::HStack {
+            gap: 16.0,
+            padding: 16.0,
+            children: vec![
+                UiNode::VStack {
+                    gap: 8.0,
+                    padding: 0.0,
+                    children: left,
+                },
+                UiNode::v_divider(),
+                UiNode::VStack {
+                    gap: 8.0,
+                    padding: 0.0,
+                    children: right,
+                },
+            ],
         }
     }
 }
@@ -512,17 +592,61 @@ impl Widget for GpuMonitorWidget {
         true
     }
 
-    /// 4×4 / 6×4 走勢樣式：說明列＋走勢圖這一組的伸展係數設為 [`TREND_GROUP_GROW`]
-    /// （上下彈性間隔維持 1），走勢圖約 56 DIP。
+    /// 4×4 走勢樣式：走勢圖組伸展填滿中段；6×4 雙欄面板以 `1.0 : 1.25` 分配左右欄寬度；
+    /// 標題列與引擎配對列皆關閉多餘 `flex_grow`，讓「名稱＋數值」緊鄰配對而不被拉成四等分。
     fn on_render_flat(&self, ctx: &FrameContext) -> Vec<deskkit_sdk::FlatUiNode> {
         let mut flat = self.on_render(ctx).to_flat_nodes();
         if matches!(ctx.size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4) {
+            // 標題列與走勢說明列不垂直膨脹
+            for node in &mut flat {
+                if node.id != 0 && matches!(node.kind, deskkit_sdk::FlatNodeKind::HStack) {
+                    node.style.flex_grow = 0.0;
+                }
+            }
+            // 引擎列內的配對組（`HStack [名稱, 數值]`）改採起點緊靠，確保數值緊接名稱 6 DIP
+            let pair_rows: Vec<u32> = flat
+                .iter()
+                .filter(|n| matches!(n.kind, deskkit_sdk::FlatNodeKind::HStack))
+                .filter(|n| {
+                    n.parent.is_some_and(|pid| {
+                        flat.iter()
+                            .find(|p| p.id == pid)
+                            .is_some_and(|p| matches!(p.kind, deskkit_sdk::FlatNodeKind::HStack))
+                    })
+                })
+                .map(|n| n.id)
+                .collect();
+            for node in &mut flat {
+                if pair_rows.contains(&node.id) {
+                    node.style.flex_grow = 0.0;
+                    node.style.justify = deskkit_sdk::JustifyMode::Start;
+                }
+            }
+        }
+        if ctx.size == WidgetSize::Large4x4 {
             let group = flat.iter().find_map(|n| match n.kind {
                 deskkit_sdk::FlatNodeKind::Sparkline { .. } => n.parent,
                 _ => None,
             });
             if let Some(node) = flat.iter_mut().find(|n| Some(n.id) == group) {
                 node.style.flex_grow = TREND_GROUP_GROW;
+            }
+        } else if ctx.size == WidgetSize::XLarge6x4 {
+            let mut cols = flat.iter_mut().filter(|n| {
+                n.parent == Some(0) && matches!(n.kind, deskkit_sdk::FlatNodeKind::VStack)
+            });
+            if let Some(left) = cols.next() {
+                left.style.flex_grow = 1.0;
+            }
+            if let Some(right) = cols.next() {
+                right.style.flex_grow = 1.25;
+            }
+            let group = flat.iter().find_map(|n| match n.kind {
+                deskkit_sdk::FlatNodeKind::Sparkline { .. } => n.parent,
+                _ => None,
+            });
+            if let Some(node) = flat.iter_mut().find(|n| Some(n.id) == group) {
+                node.style.flex_grow = 1.0;
             }
         }
         flat
@@ -532,7 +656,8 @@ impl Widget for GpuMonitorWidget {
         match ctx.size {
             WidgetSize::Small2x2 => self.render_small(),
             WidgetSize::Medium4x2 => self.render_medium(),
-            WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => self.render_large(),
+            WidgetSize::Large4x4 => self.render_large(),
+            WidgetSize::XLarge6x4 => self.render_xlarge(),
         }
     }
 }
@@ -859,5 +984,25 @@ mod tests {
                 .count();
             assert_eq!((rings, trends), (1, 0), "{size:?}");
         }
+    }
+
+    #[test]
+    fn xlarge_uses_two_column_layout_with_gridlines_and_divider() {
+        let mut widget = GpuMonitorWidget::default();
+        assert!(widget.on_performance(&batch(Some(62.0))));
+        let flat = widget.on_render_flat(&FrameContext::for_size(
+            WidgetSize::XLarge6x4,
+            ThemeMode::Dark,
+            1.0,
+        ));
+        assert!(matches!(flat[0].kind, FlatNodeKind::HStack));
+        assert!(
+            flat.iter().any(|n| n.parent == Some(0)
+                && matches!(n.kind, FlatNodeKind::Divider { vertical: true }))
+        );
+        assert!(
+            flat.iter()
+                .any(|n| matches!(n.kind, FlatNodeKind::Sparkline { grid_lines: 3, .. }))
+        );
     }
 }

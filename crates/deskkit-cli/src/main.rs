@@ -938,8 +938,9 @@ mod tests {
 
     fn write_source_package(dir: &Path, id: &str) {
         fs::create_dir_all(dir).expect("mkdir");
+        let wit = host_wit_version();
         let manifest = format!(
-            "[widget]\nid = \"{id}\"\nname = \"T\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[permissions]\ntelemetry = []\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 60000\n"
+            "[widget]\nid = \"{id}\"\nname = \"T\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nwit_version = \"{wit}\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[permissions]\ntelemetry = []\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 60000\n"
         );
         fs::write(dir.join(PACKAGE_MANIFEST_FILE), manifest).expect("manifest");
         fs::write(dir.join(PACKAGE_WASM_FILE), b"reviewed bytes").expect("wasm");

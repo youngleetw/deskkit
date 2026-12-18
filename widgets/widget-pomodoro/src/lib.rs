@@ -177,11 +177,14 @@ impl PomodoroWidget {
         }
     }
 
-    /// 圓環與進度條的比例：剩餘時間 / 階段總時間。
-    ///
-    /// 與中央的剩餘時間數字同一語意：閒置時顯示「25:00」就是滿環，計時中隨倒數遞減；休息時段同理。
+    /// 圓環與進度條的比例：計時中或中途暫停時為「剩餘時間 / 階段總時間」（隨倒數遞減）；
+    /// 尚未開始的待命狀態（停在完整時長且未運行）回傳 `0.0`，以底軌空環表示待命，
+    /// 避免待命時整圈滿色看起來像「已完成」（Apple Clock Timer 視覺慣例）。
     fn remaining_ratio(&self) -> f32 {
         let total = self.current_phase_duration_secs().max(1);
+        if !self.running && self.remaining_secs >= total {
+            return 0.0;
+        }
         let remaining = self.remaining_secs.min(total);
         #[allow(clippy::cast_precision_loss)]
         {
@@ -536,12 +539,9 @@ impl Widget for PomodoroWidget {
         true
     }
 
-    /// 各尺寸：播放／暫停鍵所在格線取兩份寬度（主鍵），兩側次要鍵各一份（小圓鍵）；
-    /// 4×2 圓環版操作列排滿右欄，主鍵改取 [`MEDIUM_MAIN_KEY_SHARES`] 份。
-    ///
-    /// 4×4 / 6×4 的操作列置中：主鍵取 [`LARGE_MAIN_KEY_SHARES`] 份、列首尾的彈性間隔各取
-    /// [`LARGE_SIDE_SPACER_SHARES`] 份，鍵距 [`LARGE_KEY_GAP`]；三顆鍵合計約佔六成列寬，
-    /// 次要鍵維持約 32 DIP 的小圓鍵、主鍵約 96 DIP 膠囊。
+    /// 各尺寸：播放／暫停鍵所在格線取較大份數為主鍵膠囊，兩側次要鍵各一份；
+    /// 4×4 操作列置中（`1.2 : 1 : 3 : 1 : 1.2`），6×4 雙欄版面左圓環右控制（`1.05 : 1.0`，
+    /// 右欄操作列以 `1 : 3 : 1` 排滿右欄）。
     fn on_render_flat(&self, ctx: &FrameContext) -> Vec<FlatUiNode> {
         let mut flat = self.on_render(ctx).to_flat_nodes();
         let main_cell = flat
@@ -562,7 +562,7 @@ impl Widget for PomodoroWidget {
                 ctx.size == WidgetSize::Medium4x2 && self.style != PomodoroStyle::BarMinimal;
             cell.style.flex_grow = if ring_medium {
                 MEDIUM_MAIN_KEY_SHARES
-            } else if matches!(ctx.size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4) {
+            } else if ctx.size == WidgetSize::Large4x4 {
                 LARGE_MAIN_KEY_SHARES
             } else {
                 MAIN_KEY_SHARES
@@ -570,12 +570,51 @@ impl Widget for PomodoroWidget {
             controls_row = cell.parent;
         }
         if matches!(ctx.size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4) {
+            let side_share = if ctx.size == WidgetSize::XLarge6x4 {
+                XLARGE_SIDE_SPACER_SHARES
+            } else {
+                LARGE_SIDE_SPACER_SHARES
+            };
             for spacer in flat.iter_mut().filter(|n| {
                 controls_row.is_some()
                     && n.parent == controls_row
                     && matches!(n.kind, FlatNodeKind::Spacer)
             }) {
-                spacer.style.flex_grow = LARGE_SIDE_SPACER_SHARES;
+                spacer.style.flex_grow = side_share;
+            }
+        }
+        if let Some(ctrl_id) = controls_row {
+            if let Some(ctrl) = flat.iter_mut().find(|n| n.id == ctrl_id) {
+                ctrl.style.flex_grow = 0.0;
+            }
+        }
+        // 標題列與輪次圓點橫列不垂直伸展，避免搶走圓環高度或拉爆圓點間距
+        if ctx.size == WidgetSize::Large4x4 {
+            if let Some(header) = flat
+                .iter_mut()
+                .find(|n| n.parent == Some(0) && matches!(n.kind, FlatNodeKind::HStack))
+            {
+                header.style.flex_grow = 0.0;
+            }
+        }
+        if ctx.size == WidgetSize::XLarge6x4 {
+            let mut cols = flat
+                .iter_mut()
+                .filter(|n| n.parent == Some(0) && matches!(n.kind, FlatNodeKind::VStack));
+            if let Some(left) = cols.next() {
+                left.style.flex_grow = 1.05;
+            }
+            let right_id = cols.next().map(|right| {
+                right.style.flex_grow = 1.0;
+                right.id
+            });
+            if let Some(rid) = right_id {
+                for node in flat
+                    .iter_mut()
+                    .filter(|n| n.parent == Some(rid) && matches!(n.kind, FlatNodeKind::HStack))
+                {
+                    node.style.flex_grow = 0.0;
+                }
             }
         }
         flat
@@ -591,17 +630,22 @@ impl Widget for PomodoroWidget {
                     self.render_medium_ring()
                 }
             }
-            WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => self.render_large(),
+            WidgetSize::Large4x4 => self.render_large(),
+            WidgetSize::XLarge6x4 => self.render_xlarge(),
         }
     }
 }
 
-/// 建立純圖示膠囊按鈕。
-fn icon_button(action_id: &str, icon: &str) -> UiNode {
-    UiNode::Button {
+/// 建立純圖示膠囊按鈕（大尺寸可透過 `size_hint` 放大觸控高度）。
+fn icon_button(action_id: &str, icon: &str, size_hint: Option<f32>) -> UiNode {
+    let btn = UiNode::Button {
         action_id: action_id.to_string(),
         label: String::new(),
         icon: Some(icon.to_string()),
+    };
+    match size_hint {
+        Some(h) => btn.with_size_hint(h),
+        None => btn,
     }
 }
 
@@ -632,18 +676,22 @@ impl PomodoroWidget {
     /// 重置用「重新整理」環形箭頭、略過到下一階段用「三角加豎線」的跳過圖示（`next`）：
     /// 單純的右向箭頭（`chevron_right`）讀起來像「下一頁」，不像略過目前階段。
     /// 兩側次要鍵加 `:plain` 後綴（無底色圖示鈕），與媒體播放器的次要控制一致。
-    fn transport_buttons(&self) -> Vec<UiNode> {
+    fn transport_buttons(&self, size_hint: Option<f32>) -> Vec<UiNode> {
         vec![
-            icon_button("reset", "refresh:plain"),
-            icon_button("start_pause", self.toggle_icon()),
-            icon_button("switch_phase", "next:plain"),
+            icon_button("reset", "refresh:plain", size_hint),
+            icon_button("start_pause", self.toggle_icon(), size_hint),
+            icon_button("switch_phase", "next:plain", size_hint),
         ]
     }
 
-    /// 操作鈕各包進單欄格線：`on_render_flat` 讓播放／暫停所在格線取兩份寬度成為
+    /// 操作鈕各包進單欄格線：`on_render_flat` 讓播放／暫停所在格線取較大寬度成為
     /// 強調色實心主鍵膠囊（`play:primary` / `pause:primary`），兩側重置與略過為無底色圖示鈕。
     fn transport_cells(&self) -> Vec<UiNode> {
-        self.transport_buttons()
+        self.transport_cells_sized(None)
+    }
+
+    fn transport_cells_sized(&self, size_hint: Option<f32>) -> Vec<UiNode> {
+        self.transport_buttons(size_hint)
             .into_iter()
             .map(|button| UiNode::Grid {
                 columns: 1,
@@ -814,33 +862,116 @@ impl PomodoroWidget {
     }
 
     fn render_large(&self) -> UiNode {
-        // 置中操作列：首尾彈性間隔的份數見 `on_render_flat`
+        // 4×4 舒展版面：標題列採單層扁平橫列（輪次與四顆圓點緊密靠右、不被內嵌 HStack 拉散），
+        // 圓環外包 6 DIP 留白並指定中央 36 DIP 大字與 11 DIP 環寬，底部為 40 DIP 觸控控制列
+        let mut header = vec![self.title_node(), UiNode::Spacer, self.round_caption()];
+        header.extend(self.session_dot_nodes(12.0));
         let mut controls = vec![UiNode::Spacer];
-        controls.extend(self.transport_cells());
+        controls.extend(self.transport_cells_sized(Some(40.0)));
         controls.push(UiNode::Spacer);
         UiNode::VStack {
-            gap: 12.0,
+            gap: 16.0,
             padding: 16.0,
             children: vec![
                 UiNode::HStack {
-                    gap: 8.0,
+                    gap: 6.0,
                     padding: 0.0,
-                    children: vec![
-                        self.title_node(),
-                        UiNode::Spacer,
-                        self.session_dots_inline(12.0, true),
-                    ],
+                    children: header,
                 },
-                UiNode::RingGauge {
-                    label: String::new(),
-                    ratio: self.remaining_ratio(),
-                    value_text: self.format_mm_ss(),
-                    color: self.phase.color(),
+                UiNode::VStack {
+                    gap: 0.0,
+                    padding: 6.0,
+                    children: vec![
+                        UiNode::RingGauge {
+                            label: String::new(),
+                            ratio: self.remaining_ratio(),
+                            value_text: self.format_mm_ss(),
+                            color: self.phase.color(),
+                        }
+                        .with_value_font_size(36.0)
+                        .with_stroke_width(11.0),
+                    ],
                 },
                 UiNode::HStack {
                     gap: LARGE_KEY_GAP,
                     padding: 0.0,
                     children: controls,
+                },
+            ],
+        }
+    }
+
+    /// 6×4 專屬雙欄專注版面：左側為 42 DIP 中央大字的主計時圓環，垂直細分隔線區隔右側階段資訊、
+    /// 輪次圓點、完成累計與 42 DIP 操作控制列（主播放鍵維持約 2:1 膠囊比例）。
+    fn render_xlarge(&self) -> UiNode {
+        let status_label = if let Some(next) = self.up_next_caption() {
+            next
+        } else if self.running {
+            "計時中".to_string()
+        } else if self.remaining_secs < self.current_phase_duration_secs() {
+            "已暫停".to_string()
+        } else {
+            format!(
+                "準備開始 · {} 分鐘",
+                self.current_phase_duration_secs() / 60
+            )
+        };
+        let mut dots_row = vec![self.round_caption()];
+        dots_row.extend(self.session_dot_nodes(15.0));
+        dots_row.push(UiNode::Spacer);
+        let mut controls = vec![UiNode::Spacer];
+        controls.extend(self.transport_cells_sized(Some(42.0)));
+        controls.push(UiNode::Spacer);
+        UiNode::HStack {
+            gap: 20.0,
+            padding: 16.0,
+            children: vec![
+                UiNode::VStack {
+                    gap: 0.0,
+                    padding: 4.0,
+                    children: vec![
+                        UiNode::RingGauge {
+                            label: String::new(),
+                            ratio: self.remaining_ratio(),
+                            value_text: self.format_mm_ss(),
+                            color: self.phase.color(),
+                        }
+                        .with_value_font_size(42.0)
+                        .with_stroke_width(12.0),
+                    ],
+                },
+                UiNode::v_divider(),
+                UiNode::VStack {
+                    gap: 10.0,
+                    padding: 0.0,
+                    children: vec![
+                        UiNode::Text {
+                            content: self.title_text().to_string(),
+                            size: 15.0,
+                            weight: 600,
+                            color: SemanticColor::Primary,
+                            tabular_nums: false,
+                            ellipsis: true,
+                        },
+                        UiNode::caption(status_label, 12.0, true),
+                        UiNode::divider(),
+                        UiNode::HStack {
+                            gap: 8.0,
+                            padding: 0.0,
+                            children: dots_row,
+                        },
+                        UiNode::caption(
+                            format!("已完成 {} 顆番茄", self.completed_sessions),
+                            12.0,
+                            true,
+                        ),
+                        UiNode::Spacer,
+                        UiNode::HStack {
+                            gap: 8.0,
+                            padding: 0.0,
+                            children: controls,
+                        },
+                    ],
                 },
             ],
         }
@@ -867,8 +998,11 @@ const LARGE_SIDE_SPACER_SHARES: f32 = 1.5;
 /// 4×4 / 6×4 主鍵（播放／暫停）所在格線的伸展份數：約 96 DIP 寬的強調色膠囊。
 const LARGE_MAIN_KEY_SHARES: f32 = 3.0;
 
-/// 4×4 / 6×4 操作列的鍵距 (DIP)。
+/// 4×4 操作列的鍵距 (DIP)。
 const LARGE_KEY_GAP: f32 = 12.0;
+
+/// 6×4 右欄置中操作列首尾彈性間隔的伸展份數（主鍵 2 份、次要鍵各 1 份，主鍵約 88×42 DIP 2:1 比例）。
+const XLARGE_SIDE_SPACER_SHARES: f32 = 0.35;
 
 /// 每組（長休息前）的番茄數，與四顆完成圓點一致。
 const ROUNDS_PER_SET: u32 = 4;
@@ -907,18 +1041,25 @@ mod tests {
             })
             .collect();
         let expected: &[(bool, f32)] = match size {
-            WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => &[
+            WidgetSize::Large4x4 => &[
                 (false, LARGE_SIDE_SPACER_SHARES),
                 (true, 1.0),
                 (true, LARGE_MAIN_KEY_SHARES),
                 (true, 1.0),
                 (false, LARGE_SIDE_SPACER_SHARES),
             ],
+            WidgetSize::XLarge6x4 => &[
+                (false, XLARGE_SIDE_SPACER_SHARES),
+                (true, 1.0),
+                (true, MAIN_KEY_SHARES),
+                (true, 1.0),
+                (false, XLARGE_SIDE_SPACER_SHARES),
+            ],
             WidgetSize::Medium4x2 => &[(true, 1.0), (true, MEDIUM_MAIN_KEY_SHARES), (true, 1.0)],
             WidgetSize::Small2x2 => &[(true, 1.0), (true, MAIN_KEY_SHARES), (true, 1.0)],
         };
         assert_eq!(grows, expected, "{size:?}");
-        if matches!(size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4) {
+        if size == WidgetSize::Large4x4 {
             let gap = flat.iter().find(|n| Some(n.id) == row).map(|n| n.style.gap);
             assert!(gap.is_some_and(|g| (g - LARGE_KEY_GAP).abs() < f32::EPSILON));
         }
@@ -1009,6 +1150,10 @@ mod tests {
                 WidgetSize::Large4x4,
                 &["start_pause", "switch_phase", "reset"][..],
             ),
+            (
+                WidgetSize::XLarge6x4,
+                &["start_pause", "switch_phase", "reset"][..],
+            ),
         ] {
             let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
             let flat = p.on_render_flat(&ctx);
@@ -1017,7 +1162,7 @@ mod tests {
                 assert!(
                     flat.iter().any(|n| matches!(
                         &n.kind,
-                        deskkit_sdk::FlatNodeKind::Button { action_id, label, icon }
+                        deskkit_sdk::FlatNodeKind::Button { action_id, label, icon, .. }
                             if action_id == id && label.is_empty() && icon.is_some()
                     )),
                     "size {size:?} 缺少純圖示鈕 {id}"
@@ -1047,7 +1192,8 @@ mod tests {
         assert_ring_follows_remaining_time();
     }
 
-    /// 圓環比例 = 剩餘時間 / 總時間：待命（顯示 25:00）為滿環，計時中隨倒數遞減；休息時段同理。
+    /// 圓環比例：待命（尚未開始且停在滿時長）為 `0.0` 底軌空環（Apple Clock Timer 慣例）；
+    /// 開始計時後為「剩餘時間 / 總時間」隨倒數遞減。
     /// 主鍵為強調色實心膠囊（`play:primary` / `pause:primary`），兩側次要鍵為 `:plain` 無底色圖示。
     fn assert_ring_follows_remaining_time() {
         let ring_ratio = |p: &PomodoroWidget| -> Option<f32> {
@@ -1074,23 +1220,24 @@ mod tests {
         };
         let mut p = PomodoroWidget::default();
         assert!(p.on_init("").is_ok());
-        assert!(ring_ratio(&p).is_some_and(|r| (r - 1.0).abs() < f32::EPSILON));
+        assert!(ring_ratio(&p).is_some_and(|r| r.abs() < f32::EPSILON));
         assert_eq!(icon_of(&p, "start_pause").as_deref(), Some("play:primary"));
         assert_eq!(icon_of(&p, "reset").as_deref(), Some("refresh:plain"));
         // 略過階段用跳過圖示（三角加豎線），不用讀起來像「下一頁」的右向箭頭；次要鍵無底色
         assert_eq!(icon_of(&p, "switch_phase").as_deref(), Some("next:plain"));
 
-        // 專注 25 分鐘過了 5 分鐘：剩 20 / 25 = 0.8
+        // 專注 25 分鐘剛開始為滿環（1.0），過了 5 分鐘剩 20 / 25 = 0.8
         assert!(p.on_action("start_pause"));
+        assert!(ring_ratio(&p).is_some_and(|r| (r - 1.0).abs() < f32::EPSILON));
         assert_eq!(icon_of(&p, "start_pause").as_deref(), Some("pause:primary"));
         assert!(!p.on_wakeup(0));
         assert!(p.on_wakeup(5 * 60 * 1_000));
         assert!(ring_ratio(&p).is_some_and(|r| (r - 0.8).abs() < 1e-4));
 
-        // 短休息 5 分鐘：待命為滿環，過了 1 分鐘剩 0.8
+        // 短休息 5 分鐘：待命為底軌空環（0.0），開始並過了 1 分鐘剩 0.8
         assert!(p.on_wakeup(25 * 60 * 1_000));
         assert_eq!(p.phase, PomodoroPhase::ShortBreak);
-        assert!(ring_ratio(&p).is_some_and(|r| (r - 1.0).abs() < f32::EPSILON));
+        assert!(ring_ratio(&p).is_some_and(|r| r.abs() < f32::EPSILON));
         assert!(p.on_action("start_pause"));
         assert!(!p.on_wakeup(30 * 60 * 1_000));
         assert!(p.on_wakeup(31 * 60 * 1_000));

@@ -348,7 +348,8 @@ impl CpuCoresWidget {
             secondary: None,
             auto_scale: false,
             color: self.load_color(self.total_pct),
-        };
+        }
+        .with_grid_lines(3);
         (peak, chart)
     }
 
@@ -1056,7 +1057,8 @@ mod tests {
     #[test]
     fn each_display_style_changes_the_focus_element_at_every_size() {
         let is_ring = |n: &UiNode| matches!(n, UiNode::RingGauge { .. });
-        let is_trend = |n: &UiNode| matches!(n, UiNode::Sparkline { .. });
+        let is_trend =
+            |n: &UiNode| matches!(n, UiNode::Sparkline { .. } | UiNode::SparklineStyled { .. });
         for size in [
             WidgetSize::Small2x2,
             WidgetSize::Medium4x2,
@@ -1229,7 +1231,7 @@ mod tests {
         assert!((peak - 1.0).abs() < 1e-4);
         assert!(matches!(
             chart,
-            UiNode::Sparkline { ref points, auto_scale: false, .. }
+            UiNode::SparklineStyled { ref points, auto_scale: false, grid_lines: 3, .. }
                 if (points[1] - 0.14).abs() < 1e-4 && (points[3] - 1.0).abs() < 1e-4
         ));
     }
