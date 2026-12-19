@@ -578,15 +578,24 @@ impl Widget for DiskActivityWidget {
         let Some(ref snapshot) = batch.disk_io else {
             return false;
         };
-        self.devices.clone_from(&snapshot.devices);
+        // 只在資料有變時才請求重繪：閒置的磁碟每秒送來的快照完全相同，
+        // 無條件回傳 true 會讓每秒一次的全量 WASM 渲染白白燒掉；
+        // 首筆資料抵達時一定請求一次重繪（從「等待資料」切換為實際內容）。
+        let devices_changed = self.devices != snapshot.devices;
+        let changed = devices_changed || !self.has_data;
+        if devices_changed {
+            self.devices.clone_from(&snapshot.devices);
+        }
         self.has_data = true;
+        // 走勢視窗仍逐秒推進一格（與 GPU 監測小工具相同理由：「60 秒」時軸
+        // 必須對應真實時間）；環形緩衝區滿載時覆蓋最舊樣本，不會無限成長。
         self.active_history.push(self.peak_active_pct() / 100.0);
         #[allow(clippy::cast_precision_loss)]
         {
             self.read_history.push(self.total_read() as f32);
             self.write_history.push(self.total_write() as f32);
         }
-        true
+        changed
     }
 
     /// 4×2 走勢風格的左欄只佔內容寬度，剩餘寬度全部留給右欄的走勢圖。
@@ -942,6 +951,31 @@ mod tests {
             .collect();
         assert_eq!(columns.len(), 2);
         assert!(columns[0].abs() < f32::EPSILON && columns[1] > 0.5);
+    }
+
+    /// 相同的磁碟快照不重複請求重繪（只在有變時重繪），但三個走勢視窗仍逐秒
+    /// 推進，「60 秒」時軸不會因為變更偵測而失真。
+    #[test]
+    fn identical_disk_snapshot_does_not_request_redraw() {
+        let mut widget = DiskActivityWidget::default();
+        // 尚無磁碟遙測：不重繪
+        assert!(!widget.on_performance(&PerformanceBatch::default()));
+        // 首筆資料：從「等待資料」切換為實際內容，請求重繪
+        assert!(widget.on_performance(&batch()));
+        // 之後兩筆完全相同：不重繪
+        assert!(!widget.on_performance(&batch()));
+        assert!(!widget.on_performance(&batch()));
+        // 走勢仍逐秒記錄：3 個取樣點
+        assert_eq!(widget.active_history.len(), 3);
+        assert_eq!(widget.read_history.len(), 3);
+        assert_eq!(widget.write_history.len(), 3);
+        // 活動時間變化的快照再次請求重繪
+        let mut busier = batch();
+        if let Some(snapshot) = busier.disk_io.as_mut() {
+            snapshot.devices[0].active_pct = 91.0;
+        }
+        assert!(widget.on_performance(&busier));
+        assert_eq!(widget.active_history.len(), 4);
     }
 
     #[test]

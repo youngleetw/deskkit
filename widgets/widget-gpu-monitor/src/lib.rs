@@ -587,9 +587,18 @@ impl Widget for GpuMonitorWidget {
         let Some(ref detail) = batch.gpu_detail else {
             return false;
         };
-        self.detail = Some(detail.clone());
+        // 只在快照有變時才請求重繪：閒置的 GPU 送來的快照完全相同（GpuDetail 頻道
+        // 至少 1.9 秒才輪詢一次，未更新時宿主重送同一幀），無條件回傳 true 會讓
+        // 每分鐘數十倍的全量 WASM 渲染白白燒掉（與處理序排行的 dirty 旗標同一做法；
+        // 快照型別已自帶 PartialEq）。
+        let changed = self.detail.as_ref() != Some(detail);
+        if changed {
+            self.detail = Some(detail.clone());
+        }
+        // 走勢視窗仍逐秒推進一格：「60 秒」時軸必須對應真實時間，
+        // 只在有變時記點會把時間刻度拉長；環形緩衝區滿載時覆蓋最舊樣本，不會無限成長。
         self.history.push(self.overall_pct() / 100.0);
-        true
+        changed
     }
 
     /// 4×4 走勢樣式：走勢圖組伸展填滿中段；6×4 雙欄面板以 `1.0 : 1.25` 分配左右欄寬度；
@@ -794,6 +803,27 @@ mod tests {
             FlatNodeKind::Sparkline { primary, .. }
                 if primary.len() == 1 && (primary[0] - 0.41).abs() < 0.01
         )));
+    }
+
+    /// 相同的 GPU 快照不重複請求重繪（只在有變時重繪），但走勢視窗仍逐秒推進，
+    /// 「60 秒」時軸不會因為變更偵測而失真。
+    #[test]
+    fn identical_gpu_snapshot_does_not_request_redraw() {
+        let mut widget = GpuMonitorWidget::default();
+        // 首筆快照：從無到有，請求重繪
+        assert!(widget.on_performance(&batch(None)));
+        // 之後兩筆完全相同：不重繪
+        assert!(!widget.on_performance(&batch(None)));
+        assert!(!widget.on_performance(&batch(None)));
+        // 走勢仍逐秒記錄：3 個取樣點
+        assert_eq!(widget.history.len(), 3);
+        // 負載變化的快照再次請求重繪
+        let mut busier = batch(None);
+        if let Some(detail) = busier.gpu_detail.as_mut() {
+            detail.engines[0].utilization_pct = 77.0;
+        }
+        assert!(widget.on_performance(&busier));
+        assert_eq!(widget.history.len(), 4);
     }
 
     #[test]
