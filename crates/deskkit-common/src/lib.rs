@@ -678,6 +678,15 @@ pub enum FlatNodeKind {
         /// 圓角半徑 (DIP)
         corner_radius: f32,
     },
+    /// 拖曳調整滑桿（Apple 風格軌道＋填充＋圓形旋鈕；拖曳取樣以 `pos:{rx}:{ry}` 經 `on_action` 回傳）
+    Slider {
+        /// 動作識別碼（拖曳或點擊時回傳給小工具 `on_action`）
+        action_id: String,
+        /// 目前值比例 (`0.0..=1.0`)
+        ratio: f32,
+        /// 填充段語意色（例如靜音狀態改傳 warning 以顯示狀態差異）
+        color: SemanticColor,
+    },
 }
 
 /// 扁平化宣告式 UI 節點（1:1 對應 `wit/widget.wit` v0.2 `ui-node`）。
@@ -917,6 +926,18 @@ pub enum UiNode {
         /// 高度提示 (DIP，限制 24..=52)
         #[serde(default)]
         size_hint: Option<f32>,
+    },
+    /// 拖曳調整滑桿（Apple 風格：軌道＋填充＋圓形旋鈕，可直接拖曳調整數值）
+    Slider {
+        /// 動作識別碼
+        action_id: String,
+        /// 無障礙朗讀標籤（例如「音量」）
+        label: String,
+        /// 數值比例 (`0.0..=1.0`)
+        ratio: f32,
+        /// 填充段語意色（例如靜音狀態改傳 warning 以顯示狀態差異）
+        #[serde(default = "default_accent_color")]
+        color: SemanticColor,
     },
 }
 
@@ -1594,6 +1615,27 @@ impl UiNode {
                     },
                     style: StyleProps::default(),
                     accessible_label: Some(asset_id.clone()),
+                });
+            }
+            Self::Slider {
+                action_id,
+                label,
+                ratio,
+                color,
+            } => {
+                out.push(FlatUiNode {
+                    id,
+                    parent,
+                    kind: FlatNodeKind::Slider {
+                        action_id: action_id.clone(),
+                        ratio: *ratio,
+                        color: *color,
+                    },
+                    style: StyleProps {
+                        flex_grow: 1.0,
+                        ..StyleProps::default()
+                    },
+                    accessible_label: Some(label.clone()),
                 });
             }
         }
@@ -3120,10 +3162,14 @@ preferred_interval_ms = 1000
     }
 
     #[test]
-    fn wit_0_4_0_host_enforces_minor_version_compatibility() {
-        // 類比時鐘原語（analog-clock）把 WIT 升到 0.4.0；0.3.x 與 0.2.x 小工具皆不相容
-        assert_eq!(host_wit_version(), Version::new(0, 4, 0));
+    fn wit_0_5_0_host_enforces_minor_version_compatibility() {
+        // 拖曳滑桿原語（slider）把 WIT 升到 0.5.0；0.4.x 與更早的小工具套件皆不相容
+        assert_eq!(host_wit_version(), Version::new(0, 5, 0));
         assert!(is_wit_version_compatible(
+            &Version::new(0, 5, 0),
+            &host_wit_version()
+        ));
+        assert!(!is_wit_version_compatible(
             &Version::new(0, 4, 0),
             &host_wit_version()
         ));

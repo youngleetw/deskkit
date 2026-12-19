@@ -308,11 +308,11 @@ impl Widget for QuickActionsWidget {
         self.on_action(action_id)
     }
 
-    /// 6×4：左欄「弧形 + − / +」一組在標題下方垂直置中（見 [`QuickActionsWidget::tune_xlarge_flat`]）。
+    /// 6×4：左欄「大數字＋滑桿＋按鈕」一組在標題下方垂直置中（見 [`QuickActionsWidget::tune_xlarge_flat`]）。
     fn on_render_flat(&self, ctx: &FrameContext) -> Vec<FlatUiNode> {
         let mut flat = self.on_render(ctx).to_flat_nodes();
         if ctx.size == WidgetSize::XLarge6x4 {
-            self.tune_xlarge_flat(&mut flat);
+            Self::tune_xlarge_flat(&mut flat);
         }
         flat
     }
@@ -459,7 +459,7 @@ impl QuickActionsWidget {
     /// 輸出裝置清單：小標「輸出裝置」+ 固定列距 [`LARGE_DEVICE_GAP`] 的裝置列（只佔內容高度，
     /// 由呼叫端以彈性間隔決定整組位置）。列高約 31 DIP，四台時仍放得進 4×4。
     fn device_list(&self, max_rows: usize) -> UiNode {
-        let rows = self.device_rows(max_rows);
+        let rows = self.device_rows(max_rows, true);
         UiNode::VStack {
             gap: 8.0,
             padding: 0.0,
@@ -481,23 +481,15 @@ impl QuickActionsWidget {
         }
     }
 
-    /// 主輸出的全寬音量拖曳條：`volume_set` 拖曳鈕，按住拖曳或點擊即直接設定主音量（0–100%）。
-    fn volume_bar(out: &ActiveOutput) -> UiNode {
-        Self::volume_set_button(out.value_text.clone(), out.mute_icon)
-    }
-
-    /// `volume_set` 拖曳鈕：單欄格線包住按鈕，宿主以該 Button 的用戶端矩形收集拖曳取樣
-    /// （見 manifest 的 `drag = true`）；水平軸 rx 即音量軸（0.0000–1.0000 → 0–100%）。
-    fn volume_set_button(label: String, icon: &str) -> UiNode {
-        UiNode::Grid {
-            columns: 1,
-            gap: 0.0,
-            padding: 0.0,
-            children: vec![UiNode::Button {
-                action_id: "volume_set".to_string(),
-                label,
-                icon: Some(icon.to_string()),
-            }],
+    /// 主輸出的全寬音量滑桿：`volume_set` 拖曳原語，按住拖曳或點擊即直接設定主音量
+    /// （0–100%）。靜音時填充色為警示紅；宿主以該 Slider 的矩形收集拖曳取樣
+    /// （見 manifest 的 `drag = true`），水平軸 rx 即音量軸（0.0000–1.0000 → 0–100%）。
+    fn volume_slider(out: &ActiveOutput) -> UiNode {
+        UiNode::Slider {
+            action_id: "volume_set".to_string(),
+            label: "音量".to_string(),
+            ratio: out.ratio,
+            color: out.color,
         }
     }
 
@@ -521,9 +513,10 @@ impl QuickActionsWidget {
     /// 6×4 右欄：小標「輸出裝置」與裝置列成為一組（小標在第一列上方 8 DIP），
     /// 裝置列以固定列距 [`XLARGE_DEVICE_GAP`]（約 56 DIP 一列）排列；整組上下各一個彈性間隔，
     /// 頂端另墊一行與左欄標題「音量」等高的空白，讓整組在標題以下的高度內垂直置中，
-    /// 與左欄同樣置中的弧形儀表平衡。
+    /// 與左欄同樣置中的「大數字＋滑桿＋按鈕」組平衡。
     fn device_bands(&self, max_rows: usize) -> Vec<UiNode> {
-        let rows = self.device_rows(max_rows);
+        // 6×4 的主輸出滑桿在左欄，右欄列上的作用中裝置維持進度條（每張卡只有一顆滑桿）
+        let rows = self.device_rows(max_rows, false);
         vec![
             title_text(" ".to_string()),
             UiNode::Spacer,
@@ -555,9 +548,10 @@ impl QuickActionsWidget {
         ]
     }
 
-    /// 前 `max_rows` 台裝置列；卡面大數字（或弧形儀表）呈現的那一台不在列上重複百分比，
-    /// 其音量列即為 `volume_set` 拖曳條（見 [`QuickActionsWidget::device_row`]）。
-    fn device_rows(&self, max_rows: usize) -> Vec<UiNode> {
+    /// 前 `max_rows` 台裝置列；卡面大數字呈現的那一台不在列上重複百分比。
+    /// `hero_draggable` 為真時，卡面大數字呈現的那一台的音量列即為 `volume_set` 滑桿
+    /// （見 [`QuickActionsWidget::device_row`]）；為假時該列維持進度條（卡片別處已有滑桿）。
+    fn device_rows(&self, max_rows: usize, hero_draggable: bool) -> Vec<UiNode> {
         let hero_idx = if self.selected_idx < self.devices.len() {
             self.selected_idx
         } else {
@@ -567,15 +561,17 @@ impl QuickActionsWidget {
             .iter()
             .take(max_rows)
             .enumerate()
-            .map(|(idx, dev)| Self::device_row(idx, dev, idx != hero_idx, idx == hero_idx))
+            .map(|(idx, dev)| {
+                Self::device_row(idx, dev, idx != hero_idx, hero_draggable && idx == hero_idx)
+            })
             .collect()
     }
 
     /// 單一輸出裝置列：名稱 + 百分比、音量條，列尾只有一顆靜音鈕。
     ///
     /// 非作用中列的音量條一律強調藍（顏色不拿來區分裝置）；作用中輸出列（`draggable`）
-    /// 的音量條為 `volume_set` 拖曳條——宿主的 `audio/set-volume` 只作用於預設裝置，
-    /// 因此拖曳條只放在與卡面主輸出相同的那一台。
+    /// 的音量條為 `volume_set` 滑桿——宿主的 `audio/set-volume` 只作用於預設裝置，
+    /// 因此滑桿只放在與卡面主輸出相同的那一台。
     /// 目前使用中的裝置以名稱前的勾號與主色 600 名稱標示，其他裝置名稱為次要色、
     /// 名稱前為裝置類型圖示。靜音時列尾按鈕為 `speaker_mute`、音量文字為警示紅「靜音」，
     /// 未靜音為 `speaker`。`show_value` 為假時（該裝置的音量已是卡面大數字）
@@ -624,7 +620,20 @@ impl QuickActionsWidget {
             children: header_children,
         };
         let bar = if draggable {
-            Self::volume_set_button(Self::device_value_text(dev), mute_state_icon(dev.muted))
+            UiNode::Slider {
+                action_id: "volume_set".to_string(),
+                label: "音量".to_string(),
+                ratio: if dev.muted {
+                    0.0
+                } else {
+                    f32::from(dev.volume_pct) / 100.0
+                },
+                color: if dev.muted {
+                    SemanticColor::Warning
+                } else {
+                    SemanticColor::Accent
+                },
+            }
         } else {
             UiNode::ProgressBar {
                 label: String::new(),
@@ -687,7 +696,7 @@ impl QuickActionsWidget {
             children: vec![
                 volume_header(Some(out.name.clone())),
                 Self::hero_text(&out, SMALL_HERO_SIZE),
-                Self::volume_bar(&out),
+                Self::volume_slider(&out),
                 UiNode::Spacer,
                 UiNode::HStack {
                     gap: 6.0,
@@ -714,7 +723,7 @@ impl QuickActionsWidget {
                 padding: 0.0,
                 children: hero,
             },
-            Self::volume_bar(&out),
+            Self::volume_slider(&out),
         ];
         UiNode::VStack {
             gap: 2.0,
@@ -747,24 +756,17 @@ impl QuickActionsWidget {
             });
             children.push(UiNode::Spacer);
         } else {
-            // 沒有可並列的裝置清單：以弧形儀表撐起卡片，避免單列音量條下方大片留白
-            children.push(Self::volume_gauge(&out));
+            // 沒有可並列的裝置清單：大數字＋滑桿＋按鈕成組，以兩側彈性間隔垂直置中
+            children.push(UiNode::Spacer);
+            children.push(Self::hero_text(&out, LARGE_HERO_SIZE));
+            children.push(Self::volume_slider(&out));
             children.push(Self::centered_volume_buttons(&out));
+            children.push(UiNode::Spacer);
         }
         UiNode::VStack {
             gap: 6.0,
             padding: 16.0,
             children,
-        }
-    }
-
-    /// 主輸出音量的弧形儀表（中央顯示百分比或「靜音」）。
-    fn volume_gauge(out: &ActiveOutput) -> UiNode {
-        UiNode::ArcGauge {
-            label: String::new(),
-            ratio: out.ratio,
-            value_text: out.value_text.clone(),
-            color: out.color,
         }
     }
 
@@ -789,23 +791,22 @@ impl QuickActionsWidget {
         let out = self.active_output();
         // 左欄寬度取決於內容：過長的裝置名稱先截短，避免擠壓右欄的裝置清單
         let short_name = shorten(&out.name, 18);
-        // 左欄：標題下為「弧形 + − / +」一組，整組以上下兩個彈性間隔在標題以下的高度內垂直置中，
-        // 弧形直徑由 [`QuickActionsWidget::xlarge_gauge_grow`] 調整伸展係數達成。
-        // 弧形下方開口在儀表區內本來就留有約 0.29 倍半徑的空白，組內以負間距
-        // [`QuickActionsWidget::gauge_button_overlap`] 讓按鈕上移、與弧形兩端相距約 8 DIP。
+        // 左欄：標題下為「大數字 + 滑桿 + − / +」一組，整組以上下兩個彈性間隔在標題以下
+        // 的高度內垂直置中（間隔的伸展係數由 [`QuickActionsWidget::tune_xlarge_flat`] 設定）。
         // 靜音鍵在右欄各裝置列上（無裝置清單時才放在左欄）。
         let left = vec![
             volume_header(self.devices.is_empty().then_some(short_name)),
             UiNode::Spacer,
             UiNode::VStack {
-                gap: -Self::gauge_button_overlap(),
+                gap: SLIDER_GROUP_GAP,
                 padding: 0.0,
                 children: vec![
                     UiNode::HStack {
                         gap: 0.0,
                         padding: 0.0,
-                        children: vec![Self::volume_gauge(&out)],
+                        children: vec![Self::hero_text(&out, XLARGE_HERO_SIZE)],
                     },
+                    Self::volume_slider(&out),
                     if self.devices.is_empty() {
                         Self::centered_volume_buttons(&out)
                     } else {
@@ -842,50 +843,9 @@ impl QuickActionsWidget {
         }
     }
 
-    /// 6×4 弧形儀表區底緣與弧形兩端（含圓頭）之間的空白，扣掉想留的 [`GAUGE_BUTTON_GAP`]，
-    /// 即「− / +」需上移重疊進儀表區的高度 (DIP)。
-    ///
-    /// 依引擎的開口弧幾何（線寬 = 邊長 × 0.105 夾在 5–16、半徑 = (邊長 − 線寬) / 2 − 1，
-    /// 弧形兩端位於圓心下方 sin 45° 倍半徑處）計算。
-    fn gauge_button_overlap() -> f32 {
-        let stroke = (XLARGE_GAUGE_DIP * 0.105).clamp(5.0, 16.0);
-        let radius = (XLARGE_GAUGE_DIP - stroke) * 0.5 - 1.0;
-        let slack =
-            XLARGE_GAUGE_DIP * 0.5 - (radius * std::f32::consts::FRAC_1_SQRT_2 + stroke * 0.5);
-        (slack - GAUGE_BUTTON_GAP).max(0.0)
-    }
-
-    /// 6×4 左欄「弧形 + − / +」組相對於上下彈性間隔的伸展係數。
-    ///
-    /// 版面引擎沒有固定尺寸：組的基礎高度為儀表最小高度 [`GAUGE_MIN_DIP`] 加按鈕高度
-    /// （扣掉重疊），剩餘高度依伸展係數分給這一組與上下兩個彈性間隔；組內只有弧形列會伸展。
-    /// 弧形列需要多 `extra = 目標邊長 − 64`，其餘平分給上下間隔（整組垂直置中），
-    /// 係數因此為 `2 × extra / (剩餘高度 − extra)`。文字高度以行高約 1.35 倍字級估算。
-    fn xlarge_gauge_grow(&self) -> f32 {
-        let (_, height) = WidgetSize::XLarge6x4.dip_dimensions();
-        // 標題 13 DIP；沒有裝置清單時標題下另有一行 12 DIP 裝置名稱副標
-        let subtitle = if self.devices.is_empty() {
-            SUBTITLE_SIZE * LINE_HEIGHT
-        } else {
-            0.0
-        };
-        let free = height
-            - 2.0 * CARD_PADDING
-            - 13.0 * LINE_HEIGHT
-            - subtitle
-            - GAUGE_MIN_DIP
-            - BUTTON_DIP
-            + Self::gauge_button_overlap();
-        let extra = XLARGE_GAUGE_DIP - GAUGE_MIN_DIP;
-        if free > extra {
-            2.0 * extra / (free - extra)
-        } else {
-            1.0
-        }
-    }
-
-    /// 6×4：左欄上下彈性間隔與「弧形 + − / +」組套用 [`Self::xlarge_gauge_grow`] 的伸展係數。
-    fn tune_xlarge_flat(&self, flat: &mut [FlatUiNode]) {
+    /// 6×4：左欄上下兩個彈性間隔套用大伸展係數——剩餘高度幾乎全部分給間隔，
+    /// 「大數字＋滑桿＋按鈕」組維持內容高度並垂直置中。
+    fn tune_xlarge_flat(flat: &mut [FlatUiNode]) {
         let root = flat.first().map(|n| n.id);
         let Some(left) = flat
             .iter()
@@ -894,20 +854,9 @@ impl QuickActionsWidget {
         else {
             return;
         };
-        let gauge_row = flat
-            .iter()
-            .find(|n| matches!(n.kind, FlatNodeKind::ArcGauge { .. }))
-            .and_then(|n| n.parent);
-        let group = flat
-            .iter()
-            .find(|n| Some(n.id) == gauge_row)
-            .and_then(|n| n.parent);
-        let grow = self.xlarge_gauge_grow();
         for node in flat.iter_mut().filter(|n| n.parent == Some(left)) {
             if matches!(node.kind, FlatNodeKind::Spacer) {
                 node.style.flex_grow = SPACER_GROW;
-            } else if Some(node.id) == group {
-                node.style.flex_grow = grow * SPACER_GROW;
             }
         }
     }
@@ -920,17 +869,12 @@ const SUBTITLE_SIZE: f32 = 12.0;
 /// 6×4 右欄裝置列之間的固定間距 (DIP)：裝置列約 32 DIP 高（名稱列 + 音量條，與 30 DIP
 /// 靜音鍵並列），加上此間距約 56 DIP 一列；五台時合計約 256 DIP，仍在標題以下的高度內。
 const XLARGE_DEVICE_GAP: f32 = 24.0;
-/// 估算文字列高用的行高倍數（相對字級）。
-const LINE_HEIGHT: f32 = 1.35;
-/// 版面引擎給弧形儀表的最小高度 (DIP)。
-const GAUGE_MIN_DIP: f32 = 64.0;
-/// 純圖示按鈕的高度 (DIP)。
-const BUTTON_DIP: f32 = 30.0;
-/// 6×4 左欄弧形儀表的目標邊長 (DIP)：左欄寬約 230 DIP，弧形以高度決定大小。
-const XLARGE_GAUGE_DIP: f32 = 192.0;
-/// 6×4 「− / +」與弧形兩端之間保留的距離 (DIP)。
-const GAUGE_BUTTON_GAP: f32 = 8.0;
-/// 6×4 左欄上下彈性間隔的伸展係數：遠大於其他元素的 1，剩餘高度幾乎全由間隔與弧形列分配。
+/// 6×4 左欄主輸出音量大數字的字級 (DIP)。
+const XLARGE_HERO_SIZE: f32 = 44.0;
+/// 6×4 左欄「大數字＋滑桿＋按鈕」組內的固定列距 (DIP)。
+const SLIDER_GROUP_GAP: f32 = 10.0;
+/// 6×4 左欄上下彈性間隔的伸展係數：遠大於其他元素的 1，剩餘高度幾乎全由間隔分配，
+/// 組因此維持內容高度並垂直置中。
 const SPACER_GROW: f32 = 1_000.0;
 
 /// 2×2 主輸出音量大數字的字級 (DIP)：標題下多一行裝置名稱副標，字級略收以免擠掉按鈕列。
@@ -1050,12 +994,8 @@ mod tests {
             let other = texts.iter().position(|t| t.0 == "AirPods Pro");
             assert_eq!(other.map(|i| texts[i - 1].0), Some("[headset]"));
             assert_eq!(other.map(|i| texts[i].2), Some(SemanticColor::Secondary));
-            // 使用中裝置的音量已是卡面大數字（6x4 為弧形儀表）：列上不重複 82%，其他裝置照列
-            assert_eq!(
-                texts.iter().filter(|t| t.0 == "82%").count(),
-                usize::from(size == WidgetSize::Large4x4),
-                "{size:?}"
-            );
+            // 使用中裝置的音量已是卡面大數字（4×4 與 6×4 相同）：列上不重複 82%，其他裝置照列
+            assert_eq!(texts.iter().filter(|t| t.0 == "82%").count(), 1, "{size:?}");
             assert_eq!(texts.iter().filter(|t| t.0 == "55%").count(), 1, "{size:?}");
         }
         // 4x4 裝置列以 16 DIP 列距成組
@@ -1116,29 +1056,23 @@ mod tests {
                 .collect()
         };
 
-        // 小尺寸：主輸出音量拖曳條 + − / 靜音 / + 三顆圖示鈕（拖曳條在按鈕列上方）
+        // 小尺寸：主輸出音量滑桿 + − / 靜音 / + 三顆圖示鈕（滑桿在按鈕列上方）
         assert_eq!(
             button_ids(WidgetSize::Small2x2),
-            ["volume_set", "vol_down", "toggle_mute", "vol_up"]
+            ["vol_down", "toggle_mute", "vol_up"]
         );
-        // 中尺寸：拖曳條與大數字、按鈕列一起貼底（拖曳條維持原本進度條的位置）
+        // 中尺寸：滑桿與大數字、按鈕列一起貼底
         assert_eq!(
             button_ids(WidgetSize::Medium4x2),
-            ["vol_down", "toggle_mute", "vol_up", "volume_set"]
+            ["vol_down", "toggle_mute", "vol_up"]
         );
 
-        // 4x4 / 6x4：主輸出 − / +，作用中裝置列的音量拖曳條，
+        // 4x4 / 6x4：主輸出 − / +，作用中裝置列的音量滑桿，
         // 每個輸出裝置一列只有一顆靜音鍵；鎖定電腦不上卡面
         for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
             assert_eq!(
                 button_ids(size),
-                [
-                    "vol_down",
-                    "vol_up",
-                    "volume_set",
-                    "toggle_mute:0",
-                    "toggle_mute:1"
-                ]
+                ["vol_down", "vol_up", "toggle_mute:0", "toggle_mute:1"]
             );
         }
         // 不在卡面上的動作仍保留行為
@@ -1219,10 +1153,10 @@ mod tests {
         }
     }
 
-    /// 6×4：左欄為「標題、間隔、弧形列、− / +、間隔」，上下間隔等高（整組垂直置中），
-    /// 弧形列伸展後達到目標邊長；右欄裝置列以固定列距成組，整組上下各一個彈性間隔（垂直置中）。
+    /// 6×4：左欄為「標題、間隔、組（大數字＋滑桿＋按鈕）、間隔」，上下間隔等高且皆為大伸展係數
+    /// （整組垂直置中）；右欄裝置列以固定列距成組，整組上下各一個彈性間隔（垂直置中）。
     #[test]
-    fn xlarge_centres_gauge_group_and_spreads_device_rows() {
+    fn xlarge_centres_slider_group_and_spreads_device_rows() {
         let mut w = QuickActionsWidget::default();
         assert!(
             w.on_init(
@@ -1261,22 +1195,18 @@ mod tests {
             left.iter().map(|k| k.0).collect::<Vec<_>>(),
             ["H", "S", "V", "S"]
         );
+        // 上下間隔等高且皆為大伸展係數：剩餘高度幾乎全部分給間隔，組維持內容高度並垂直置中
         assert!((left[1].1 - left[3].1).abs() < f32::EPSILON);
-        // 依伸展係數分配剩餘高度：弧形列多出的高度 = 目標邊長 − 儀表最小高度
-        let overlap = QuickActionsWidget::gauge_button_overlap();
-        let free = 336.0 - 32.0 - 13.0 * LINE_HEIGHT - GAUGE_MIN_DIP - BUTTON_DIP + overlap;
-        let total = left[1].1 + left[2].1 + left[3].1;
-        let gauge = GAUGE_MIN_DIP + free * left[2].1 / total;
-        assert!((gauge - XLARGE_GAUGE_DIP).abs() < 0.5, "{gauge}");
-        // 組內：弧形列與 − / + 以負間距相接（按鈕上移到弧形開口下方約 8 DIP 處）
+        assert!((left[1].1 - SPACER_GROW).abs() < f32::EPSILON);
+        assert!((left[3].1 - SPACER_GROW).abs() < f32::EPSILON);
+        // 組內：大數字列、滑桿與按鈕以固定列距相接
         let group_id = flat
             .iter()
             .filter(|n| n.parent == Some(columns[0]))
             .nth(2)
             .map(|n| n.id);
         let group = flat.iter().find(|n| Some(n.id) == group_id);
-        assert!(group.is_some_and(|g| (g.style.gap + overlap).abs() < f32::EPSILON));
-        assert!((overlap - 18.5).abs() < 0.5, "{overlap}");
+        assert!(group.is_some_and(|g| (g.style.gap - SLIDER_GROUP_GAP).abs() < f32::EPSILON));
         let right = kinds_of(columns[1]);
         assert_eq!(
             right.iter().map(|k| k.0).collect::<Vec<_>>(),
@@ -1357,14 +1287,8 @@ mod tests {
                 .to_flat_nodes();
             let mut values = Vec::new();
             for n in &flat {
-                match &n.kind {
-                    deskkit_sdk::FlatNodeKind::Text { content, .. } => {
-                        values.push(content.clone());
-                    }
-                    deskkit_sdk::FlatNodeKind::ArcGauge { value_text, .. } => {
-                        values.push(value_text.clone());
-                    }
-                    _ => {}
+                if let deskkit_sdk::FlatNodeKind::Text { content, .. } = &n.kind {
+                    values.push(content.clone());
                 }
             }
             assert!(
@@ -1529,23 +1453,21 @@ mod tests {
         assert!(!bare.on_action_with_payload("volume_set", Some("pos:0.25:0.5")));
     }
 
-    /// 主音量條在所有尺寸都是 `volume_set` 拖曳鈕（圖示跟隨靜音狀態）；
-    /// 4x4／6x4 只有作用中輸出列的音量條是拖曳鈕，其他列維持進度條。
+    /// 主音量條在所有尺寸都是 `volume_set` 滑桿（填充色為強調藍、靜音時為警示紅）；
+    /// 4x4／6x4 只有作用中輸出列的音量條是滑桿，其他列維持進度條。
     #[test]
-    fn volume_bar_is_drag_button_at_all_sizes() {
+    fn volume_bar_is_slider_at_all_sizes() {
         let mut w = QuickActionsWidget::default();
         assert!(
             w.on_init("audio_devices_state = d1|Realtek Audio|82|0|1;d2|AirPods Pro|55|0|0")
                 .is_ok()
         );
-        let volume_set_icons = |w: &QuickActionsWidget, size: WidgetSize| -> Vec<Option<String>> {
+        let sliders = |w: &QuickActionsWidget, size: WidgetSize| -> Vec<(f32, SemanticColor)> {
             w.on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
                 .to_flat_nodes()
                 .into_iter()
                 .filter_map(|n| match n.kind {
-                    deskkit_sdk::FlatNodeKind::Button {
-                        action_id, icon, ..
-                    } if action_id == "volume_set" => Some(icon),
+                    deskkit_sdk::FlatNodeKind::Slider { ratio, color, .. } => Some((ratio, color)),
                     _ => None,
                 })
                 .collect()
@@ -1557,28 +1479,28 @@ mod tests {
             WidgetSize::XLarge6x4,
         ];
         for size in sizes {
-            let icons = volume_set_icons(&w, size);
-            assert_eq!(icons.len(), 1, "{size:?}");
-            assert_eq!(icons[0].as_deref(), Some("speaker"), "{size:?}");
+            let s = sliders(&w, size);
+            assert_eq!(s.len(), 1, "{size:?}");
+            assert!((s[0].0 - 0.82).abs() < f32::EPSILON, "{size:?}");
+            assert_eq!(s[0].1, SemanticColor::Accent, "{size:?}");
         }
-        // 靜音狀態：各尺寸拖曳鈕圖示換成划線喇叭
+        // 靜音狀態：各尺寸滑桿填充色換成警示紅、比例歸零
         assert!(w.on_action("toggle_mute"));
         for size in sizes {
-            let icons = volume_set_icons(&w, size);
-            assert_eq!(icons[0].as_deref(), Some("speaker_mute"), "{size:?}");
+            let s = sliders(&w, size);
+            assert_eq!(s[0].1, SemanticColor::Warning, "{size:?}");
+            assert!(s[0].0.abs() < f32::EPSILON, "{size:?}");
         }
-        // 4x4／6x4：非作用中裝置列維持進度條，拖曳鈕只有一顆
-        for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
-            let flat = w
-                .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
-                .to_flat_nodes();
-            assert_eq!(
-                flat.iter()
-                    .filter(|n| matches!(n.kind, deskkit_sdk::FlatNodeKind::ProgressBar { .. }))
-                    .count(),
-                1,
-                "{size:?}"
-            );
-        }
+        // 4x4：作用中裝置列是滑桿、非作用中列是進度條（進度條 1 條）；
+        // 6x4：滑桿在左欄，右欄兩個裝置列都是進度條（進度條 2 條）
+        let progress_bars = |w: &QuickActionsWidget, size: WidgetSize| -> usize {
+            w.on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+                .to_flat_nodes()
+                .iter()
+                .filter(|n| matches!(n.kind, deskkit_sdk::FlatNodeKind::ProgressBar { .. }))
+                .count()
+        };
+        assert_eq!(progress_bars(&w, WidgetSize::Large4x4), 1);
+        assert_eq!(progress_bars(&w, WidgetSize::XLarge6x4), 2);
     }
 }

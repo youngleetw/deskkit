@@ -1,4 +1,4 @@
-package deskkit:widget@0.4.0;
+package deskkit:widget@0.5.0;
 
 /// 基礎幾何、尺寸、主題與宣告式扁平 UI 樹型別（WIT 唯一真相來源）
 interface types {
@@ -120,6 +120,16 @@ interface types {
         size-hint: option<f32>,
     }
 
+    /// 拖曳調整滑桿（Apple 風格：軌道＋填充＋圓形旋鈕）；拖曳取樣由宿主以
+    /// `on-action` 的 `pos:{rx}:{ry}` 負載送回，小工具據此更新數值並派發 Host API 動作
+    record slider-props {
+        action-id: string,
+        /// 目前值比例 (0.0..=1.0)
+        ratio: f32,
+        /// 填充段語意色（例如靜音狀態改傳 warning 以顯示狀態差異）
+        color: semantic-color,
+    }
+
     record image-props {
         asset-id: string,
         corner-radius: f32,
@@ -141,6 +151,7 @@ interface types {
         sparkline(sparkline-props),
         button(button-props),
         image(image-props),
+        slider(slider-props),
     }
 
     record ui-node {

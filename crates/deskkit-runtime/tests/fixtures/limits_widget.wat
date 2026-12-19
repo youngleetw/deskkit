@@ -1,4 +1,4 @@
-;; 沙盒限額測試用的最小 WIT 0.4 `widget` world 元件（手寫 WAT，只供 deskkit-runtime 單元測試）。
+;; 沙盒限額測試用的最小 WIT 0.5 `widget` world 元件（手寫 WAT，只供 deskkit-runtime 單元測試）。
 ;;
 ;; 匯出型別與 `wit/widget.wit` 結構完全相同（wasmtime 以結構比對匯出函式型別）；
 ;; 不匯入任何宿主介面。`on-wakeup(timestamp-ms)` 依參數做不同的事：
@@ -143,13 +143,17 @@
   (export $button-props "button-props" (type $button-props'))
   (type $image-props' (record (field "asset-id" string) (field "corner-radius" f32)))
   (export $image-props "image-props" (type $image-props'))
+  (type $slider-props' (record
+    (field "action-id" string) (field "ratio" f32) (field "color" $semantic-color)))
+  (export $slider-props "slider-props" (type $slider-props'))
   (type $node-kind' (variant
     (case "vstack") (case "hstack") (case "grid" u8) (case "spacer")
     (case "text" $text-props) (case "ring-gauge" $ring-props) (case "arc-gauge" $ring-props)
     (case "analog-clock" $clock-props)
     (case "progress-bar" $progress-props) (case "range-bar" $range-bar-props)
     (case "divider" bool) (case "sparkline" $sparkline-props)
-    (case "button" $button-props) (case "image" $image-props)))
+    (case "button" $button-props) (case "image" $image-props)
+    (case "slider" $slider-props)))
   (export $node-kind "node-kind" (type $node-kind'))
   (type $ui-node' (record
     (field "id" u32) (field "parent" (option u32)) (field "kind" $node-kind)

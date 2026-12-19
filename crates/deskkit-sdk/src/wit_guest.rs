@@ -427,5 +427,14 @@ fn to_wit_kind(kind: FlatNodeKind) -> wit_types::NodeKind {
             asset_id,
             corner_radius,
         }),
+        FlatNodeKind::Slider {
+            action_id,
+            ratio,
+            color,
+        } => wit_types::NodeKind::Slider(wit_types::SliderProps {
+            action_id,
+            ratio,
+            color: to_wit_color(color),
+        }),
     }
 }

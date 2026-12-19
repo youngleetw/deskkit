@@ -2320,6 +2320,94 @@ unsafe fn draw_primitive(
                     ctx.FillRoundedRectangle(&raw const rect, &brush);
                 }
             }
+            PrimitiveKind::Slider {
+                action_id,
+                ratio,
+                color,
+            } => {
+                // Apple 風格滑桿：膠囊軌道＋語意色填充＋圓形旋鈕；按壓時旋鈕放大、填充提亮
+                let (_, press) = button_visual_state(button_states, action_id);
+                let track_h = 10.0_f32;
+                let track_y = primitive.y + (primitive.height - track_h) * 0.5;
+                if palette.high_contrast {
+                    // 高對比：軌道僅畫外框（與 ProgressBar 一致，避免飽和色黏在一起）
+                    let outline = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: primitive.x + 0.5,
+                            top: track_y + 0.5,
+                            right: (primitive.x + primitive.width - 0.5).max(primitive.x + 1.5),
+                            bottom: (track_y + track_h - 0.5).max(track_y + 1.5),
+                        },
+                        radiusX: (track_h * 0.5 - 0.5).max(1.0),
+                        radiusY: (track_h * 0.5 - 0.5).max(1.0),
+                    };
+                    let outline_brush = make_brush(ctx, palette.text_primary)?;
+                    ctx.DrawRoundedRectangle(&raw const outline, &outline_brush, 1.0, None);
+                } else {
+                    let track = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: primitive.x,
+                            top: track_y,
+                            right: primitive.x + primitive.width,
+                            bottom: track_y + track_h,
+                        },
+                        radiusX: track_h * 0.5,
+                        radiusY: track_h * 0.5,
+                    };
+                    let track_brush = make_brush(ctx, palette.gauge_track)?;
+                    ctx.FillRoundedRectangle(&raw const track, &track_brush);
+                }
+
+                let clamped = ratio.clamp(0.0, 1.0);
+                let knob_r = f32::midpoint(track_h, 10.0) * (1.0 + press * 0.25);
+                let knob_x = if primitive.width >= 2.0 * knob_r {
+                    (primitive.x + primitive.width * clamped)
+                        .clamp(primitive.x + knob_r, primitive.x + primitive.width - knob_r)
+                } else {
+                    primitive.x + primitive.width * 0.5
+                };
+                if clamped > 0.005 {
+                    let fill_col = mix_color(
+                        palette.resolve_semantic(*color),
+                        ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+                        press * 0.25,
+                    );
+                    let fill = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: primitive.x,
+                            top: track_y,
+                            right: knob_x.max(primitive.x + track_h * 0.5),
+                            bottom: track_y + track_h,
+                        },
+                        radiusX: track_h * 0.5,
+                        radiusY: track_h * 0.5,
+                    };
+                    let fill_brush = make_brush(ctx, fill_col)?;
+                    ctx.FillRoundedRectangle(&raw const fill, &fill_brush);
+                }
+                // 旋鈕：柔和陰影＋近白色圓形（Apple 樣式），按壓時等比放大
+                let knob_cy = track_y + track_h * 0.5;
+                let shadow = D2D1_ELLIPSE {
+                    point: Vector2 {
+                        X: knob_x,
+                        Y: knob_cy + 1.5,
+                    },
+                    radiusX: knob_r + 0.5,
+                    radiusY: knob_r + 0.5,
+                };
+                let shadow_brush = make_brush(ctx, ColorRgba::new(0.0, 0.0, 0.0, 0.22))?;
+                ctx.FillEllipse(&raw const shadow, &shadow_brush);
+                let knob = D2D1_ELLIPSE {
+                    point: Vector2 {
+                        X: knob_x,
+                        Y: knob_cy,
+                    },
+                    radiusX: knob_r,
+                    radiusY: knob_r,
+                };
+                let knob_brush = make_brush(ctx, ColorRgba::new(1.0, 1.0, 1.0, 1.0))?;
+                ctx.FillEllipse(&raw const knob, &knob_brush);
+            }
         }
         Ok(())
     }

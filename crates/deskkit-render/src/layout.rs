@@ -214,6 +214,15 @@ pub enum PrimitiveKind {
         /// 圓角半徑 (DIP)
         corner_radius: f32,
     },
+    /// 拖曳調整滑桿（Apple 風格軌道＋填充＋圓形旋鈕）
+    Slider {
+        /// 動作 ID
+        action_id: String,
+        /// 目前值比例 (`0.0..=1.0`)
+        ratio: f32,
+        /// 填充段語意色
+        color: SemanticColor,
+    },
 }
 
 /// 單一視窗的按需重繪快取（支援 WIT 0.2 扁平節點 Diff，確保靜止畫面 0 FPS）。
@@ -331,6 +340,18 @@ fn layout_equivalent(a: &FlatUiNode, b: &FlatUiNode) -> bool {
             },
         ) => la == lb && va == vb && ca == cb,
         (FlatNodeKind::AnalogClock { .. }, FlatNodeKind::AnalogClock { .. }) => true,
+        (
+            FlatNodeKind::Slider {
+                action_id: aa,
+                color: ca,
+                ..
+            },
+            FlatNodeKind::Slider {
+                action_id: ab,
+                color: cb,
+                ..
+            },
+        ) => aa == ab && ca == cb,
         (ka, kb) => ka == kb,
     }
 }
@@ -377,7 +398,10 @@ fn patch_gauge_ratios(
             | (
                 PrimitiveKind::ProgressBar { ratio, .. },
                 FlatNodeKind::ProgressBar { ratio: live, .. },
-            ) => *ratio = live.clamp(0.0, 1.0),
+            )
+            | (PrimitiveKind::Slider { ratio, .. }, FlatNodeKind::Slider { ratio: live, .. }) => {
+                *ratio = live.clamp(0.0, 1.0);
+            }
             (
                 PrimitiveKind::AnalogClock {
                     hour,
@@ -1148,6 +1172,39 @@ impl LayoutEngine {
                     )
                     .map_err(|e| RenderError::Layout(format!("{e:?}")))
             }
+            FlatNodeKind::Slider {
+                action_id,
+                ratio,
+                color,
+            } => {
+                // Apple 風格滑桿：固定高度葉節點（保留旋鈕的垂直活動空間），寬度填滿容器
+                let style = Style {
+                    size: Size {
+                        width: if in_row { auto() } else { percent(1.0_f32) },
+                        height: length(28.0_f32),
+                    },
+                    min_size: Size {
+                        width: length(48.0_f32),
+                        height: length(28.0_f32),
+                    },
+                    flex_shrink: 0.0,
+                    ..Style::DEFAULT
+                };
+                self.tree
+                    .new_leaf_with_context(
+                        style,
+                        Some(PrimitiveKind::Slider {
+                            action_id: action_id.clone(),
+                            ratio: if ratio.is_finite() {
+                                ratio.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            },
+                            color: *color,
+                        }),
+                    )
+                    .map_err(|e| RenderError::Layout(format!("{e:?}")))
+            }
         }
     }
 }
@@ -1332,14 +1389,17 @@ fn collect_primitives(
 #[must_use]
 pub fn hit_test_action(primitives: &[DrawPrimitive], x_dip: f32, y_dip: f32) -> Option<&str> {
     for prim in primitives.iter().rev() {
-        if let PrimitiveKind::Button { action_id, .. } = &prim.kind {
-            if x_dip >= prim.x
-                && x_dip <= prim.x + prim.width
-                && y_dip >= prim.y
-                && y_dip <= prim.y + prim.height
-            {
-                return Some(action_id.as_str());
-            }
+        let (PrimitiveKind::Button { action_id, .. } | PrimitiveKind::Slider { action_id, .. }) =
+            &prim.kind
+        else {
+            continue;
+        };
+        if x_dip >= prim.x
+            && x_dip <= prim.x + prim.width
+            && y_dip >= prim.y
+            && y_dip <= prim.y + prim.height
+        {
+            return Some(action_id.as_str());
         }
     }
     None
@@ -1422,6 +1482,7 @@ pub(crate) fn audit_primitives_with_padding(
             PrimitiveKind::Divider { .. } => "分隔線".to_string(),
             PrimitiveKind::Sparkline { .. } => "走勢圖".to_string(),
             PrimitiveKind::Button { action_id, .. } => format!("按鈕 {action_id}"),
+            PrimitiveKind::Slider { action_id, .. } => format!("滑桿 {action_id}"),
             PrimitiveKind::Image { asset_id, .. } => format!("圖片 {asset_id}"),
             PrimitiveKind::AnalogClock { .. } => "類比時鐘".to_string(),
         };

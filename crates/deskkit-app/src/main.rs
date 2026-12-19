@@ -397,17 +397,21 @@ fn is_drag_action(manifest: &WidgetManifest, action_id: &str) -> bool {
     manifest.actions.iter().any(|a| a.drag && a.id == action_id)
 }
 
-/// 收集卡片內拖曳區域：manifest 中宣告 `drag` 的動作對應的 Button 原語矩形（依宣告順序，
-/// 沒有對應 Button 原語的動作略過）。回傳（action id, x, y, 寬, 高，客戶區 DIP）。
+/// 收集卡片內拖曳區域：manifest 中宣告 `drag` 的動作對應的 Button／Slider 原語矩形（依宣告順序，
+/// 沒有對應原語的動作略過）。回傳（action id, x, y, 寬, 高，客戶區 DIP）。
 fn collect_drag_zones(
     manifest: &WidgetManifest,
     prims: &[DrawPrimitive],
 ) -> Vec<(String, f32, f32, f32, f32)> {
     let mut zones = Vec::new();
     for decl in manifest.actions.iter().filter(|a| a.drag) {
-        if let Some(prim) = prims.iter().rev().find(
-            |p| matches!(&p.kind, PrimitiveKind::Button { action_id, .. } if action_id == &decl.id),
-        ) {
+        if let Some(prim) = prims.iter().rev().find(|p| {
+            matches!(
+                &p.kind,
+                PrimitiveKind::Button { action_id, .. } | PrimitiveKind::Slider { action_id, .. }
+                    if action_id == &decl.id
+            )
+        }) {
             zones.push((decl.id.clone(), prim.x, prim.y, prim.width, prim.height));
         }
     }
@@ -6482,58 +6486,88 @@ fn dispatch_manager_actions(
     needs_refresh
 }
 
-/// 處理所有 `audio/*` Core Audio 混音器與主音量 Host API 指令。
-fn handle_audio_host_action(widget: &mut ActiveWidget, action_path: &str) -> bool {
+/// `audio/*` Host API 動作的執行計劃（由 [`parse_audio_host_action`] 解析）。
+#[derive(Debug, PartialEq)]
+enum AudioControlPlan {
+    /// 單一輸出裝置音量調整：增減百分比；`None` 裝置＝預設輸出裝置
+    DeviceAdjust { delta: i8, device: Option<String> },
+    /// 單一輸出裝置靜音切換；`None` 裝置＝預設輸出裝置
+    DeviceMute(Option<String>),
+    /// 設為預設輸出裝置
+    SetDefault(String),
+    /// 主音量絕對設定 (0–100)
+    SetVolume(u8),
+    /// 主音量靜音切換
+    MasterMute,
+    /// 主音量增減 (±10)
+    MasterStep(i8),
+    /// 重新列舉輸出裝置並寫回小工具設定
+    RefreshDevices,
+}
+
+/// 解析 `audio/*` 動作路徑為執行計劃；非上列動詞（含 `set-volume` 參數格式錯誤）回傳 `None`。
+fn parse_audio_host_action(action_path: &str) -> Option<AudioControlPlan> {
     if let Some(params) = action_path.strip_prefix("audio/device-adjust?") {
         let (delta_str, dev_id) = params.split_once('|').unwrap_or((params, ""));
         let delta = delta_str.trim().parse::<i8>().unwrap_or(5);
-        let id_opt = (!dev_id.trim().is_empty()).then_some(dev_id.trim());
-        let _ = control_audio_device(id_opt, AudioControlCommand::AdjustVolumePercent(delta));
-        sync_audio_devices_into_widget(widget);
-        return true;
+        let device = (!dev_id.trim().is_empty()).then(|| dev_id.trim().to_string());
+        return Some(AudioControlPlan::DeviceAdjust { delta, device });
     }
     if let Some(dev_id) = action_path.strip_prefix("audio/device-mute?") {
-        let id_opt = (!dev_id.trim().is_empty()).then_some(dev_id.trim());
-        let _ = control_audio_device(id_opt, AudioControlCommand::ToggleMute);
-        sync_audio_devices_into_widget(widget);
-        return true;
+        let device = (!dev_id.trim().is_empty()).then(|| dev_id.trim().to_string());
+        return Some(AudioControlPlan::DeviceMute(device));
     }
     if let Some(dev_id) = action_path.strip_prefix("audio/set-default?") {
-        let _ = try_set_default_audio_device(dev_id.trim());
-        sync_audio_devices_into_widget(widget);
-        return true;
+        return Some(AudioControlPlan::SetDefault(dev_id.trim().to_string()));
     }
     if let Some(pct_str) = action_path.strip_prefix("audio/set-volume?") {
         // 拖曳音量條的直接設定：絕對音量（0–100），格式錯誤時忽略整個請求
         let Ok(pct) = pct_str.trim().parse::<u8>() else {
-            return false;
+            return None;
         };
-        let _ = control_master_audio(AudioControlCommand::SetVolumePercent(pct.min(100)));
-        sync_audio_devices_into_widget(widget);
-        return true;
+        return Some(AudioControlPlan::SetVolume(pct.min(100)));
     }
     match action_path.trim() {
-        "audio/mute" | "audio/toggle-mute" => {
-            let _ = control_master_audio(AudioControlCommand::ToggleMute);
-            sync_audio_devices_into_widget(widget);
-            true
-        }
-        "audio/vol-down" => {
-            let _ = control_master_audio(AudioControlCommand::AdjustVolumePercent(-10));
-            sync_audio_devices_into_widget(widget);
-            true
-        }
-        "audio/vol-up" => {
-            let _ = control_master_audio(AudioControlCommand::AdjustVolumePercent(10));
-            sync_audio_devices_into_widget(widget);
-            true
-        }
-        "audio/refresh-devices" => {
-            sync_audio_devices_into_widget(widget);
-            true
-        }
-        _ => false,
+        "audio/mute" | "audio/toggle-mute" => Some(AudioControlPlan::MasterMute),
+        "audio/vol-down" => Some(AudioControlPlan::MasterStep(-10)),
+        "audio/vol-up" => Some(AudioControlPlan::MasterStep(10)),
+        "audio/refresh-devices" => Some(AudioControlPlan::RefreshDevices),
+        _ => None,
     }
+}
+
+/// 處理所有 `audio/*` Core Audio 混音器與主音量 Host API 指令。
+fn handle_audio_host_action(widget: &mut ActiveWidget, action_path: &str) -> bool {
+    let Some(plan) = parse_audio_host_action(action_path) else {
+        return false;
+    };
+    match plan {
+        AudioControlPlan::DeviceAdjust { delta, device } => {
+            let _ = control_audio_device(
+                device.as_deref(),
+                AudioControlCommand::AdjustVolumePercent(delta),
+            );
+        }
+        AudioControlPlan::DeviceMute(device) => {
+            let _ = control_audio_device(device.as_deref(), AudioControlCommand::ToggleMute);
+        }
+        AudioControlPlan::SetDefault(id) => {
+            let _ = try_set_default_audio_device(&id);
+        }
+        AudioControlPlan::SetVolume(pct) => {
+            let _ = control_master_audio(AudioControlCommand::SetVolumePercent(pct));
+        }
+        AudioControlPlan::MasterMute => {
+            let _ = control_master_audio(AudioControlCommand::ToggleMute);
+        }
+        AudioControlPlan::MasterStep(step) => {
+            let _ = control_master_audio(AudioControlCommand::AdjustVolumePercent(step));
+        }
+        AudioControlPlan::RefreshDevices => {}
+    }
+    // 裝置清單以 COM 重新列舉後寫回設定：小工具據此更新卡面顯示（含拖曳中的音量條）
+    sync_audio_devices_into_widget(widget);
+    true
 }
 
 /// 以送出請求的小工具之 Manifest 檢查單一宿主動作請求；拒絕時回傳原因。
@@ -6734,7 +6768,11 @@ fn execute_host_actions(
                         continue;
                     }
                     if handle_audio_host_action(widget, action_path) {
-                        needs_telemetry_refresh = true;
+                        // 音量／靜音變更不喚醒全域遙測重採樣：小工具自身的顯示已由
+                        // `sync_audio_devices_into_widget` 直接更新（設定寫回＋`widget.dirty`），
+                        // `audio.volume` 遙測通道本身就有 250ms 週期。若每個拖曳取樣（約 60Hz）
+                        // 都使所有通道間隔失效，PDH 差分類別的 CPU 用量會呈現 ~16ms 視窗的雜訊，
+                        // 且所有效能分析小工具都會隨拖曳同步閃動。
                         continue;
                     }
                     match action_path.trim() {
@@ -11052,6 +11090,14 @@ fn accessible_buttons(prims: &[DrawPrimitive], nodes: &[FlatUiNode]) -> Vec<Acce
                 width: p.width,
                 height: p.height,
             }),
+            PrimitiveKind::Slider { action_id, .. } => Some(AccessibleButton {
+                action_id: action_id.clone(),
+                name: accessible_button_name(action_id, "", None, nodes),
+                x: p.x,
+                y: p.y,
+                width: p.width,
+                height: p.height,
+            }),
             _ => None,
         })
         .collect()
@@ -11308,6 +11354,75 @@ label = "開始／暫停"
         assert!(
             authorize_host_request(&report, &open("deskkit-action://devices/copy-report")).is_ok()
         );
+    }
+
+    #[test]
+    fn audio_host_actions_parse_into_the_expected_plans() {
+        // 與 `deskkit_common::host_actions` 的 `audio.control` 動詞清單一致：
+        // 任何小工具可送出的音訊動詞都必須被解析，否則會靜默落入「未處理」而不執行
+        assert_eq!(
+            parse_audio_host_action("audio/device-adjust?5|{dev}"),
+            Some(AudioControlPlan::DeviceAdjust {
+                delta: 5,
+                device: Some("{dev}".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_audio_host_action("audio/device-adjust?-10"),
+            Some(AudioControlPlan::DeviceAdjust {
+                delta: -10,
+                device: None,
+            })
+        );
+        // 無符號的 delta 解析失敗時回落 5
+        assert_eq!(
+            parse_audio_host_action("audio/device-adjust?abc|dev1"),
+            Some(AudioControlPlan::DeviceAdjust {
+                delta: 5,
+                device: Some("dev1".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_audio_host_action("audio/device-mute?dev2"),
+            Some(AudioControlPlan::DeviceMute(Some("dev2".to_string())))
+        );
+        assert_eq!(
+            parse_audio_host_action("audio/set-default?spk"),
+            Some(AudioControlPlan::SetDefault("spk".to_string()))
+        );
+        assert_eq!(
+            parse_audio_host_action("audio/set-volume?42"),
+            Some(AudioControlPlan::SetVolume(42))
+        );
+        // 拖曳 payload 的體積百分比超標時夾到 100；格式錯誤則整個請求忽略
+        assert_eq!(
+            parse_audio_host_action("audio/set-volume?180"),
+            Some(AudioControlPlan::SetVolume(100))
+        );
+        assert_eq!(parse_audio_host_action("audio/set-volume?abc"), None);
+        assert_eq!(
+            parse_audio_host_action("audio/mute"),
+            Some(AudioControlPlan::MasterMute)
+        );
+        assert_eq!(
+            parse_audio_host_action("audio/toggle-mute"),
+            Some(AudioControlPlan::MasterMute)
+        );
+        assert_eq!(
+            parse_audio_host_action("audio/vol-down"),
+            Some(AudioControlPlan::MasterStep(-10))
+        );
+        assert_eq!(
+            parse_audio_host_action("audio/vol-up"),
+            Some(AudioControlPlan::MasterStep(10))
+        );
+        assert_eq!(
+            parse_audio_host_action("audio/refresh-devices"),
+            Some(AudioControlPlan::RefreshDevices)
+        );
+        assert_eq!(parse_audio_host_action("audio/unknown"), None);
+        // 音訊以外的動作路徑不屬於音訊處理（由其他分支接手）
+        assert_eq!(parse_audio_host_action("media/next"), None);
     }
 
     #[test]

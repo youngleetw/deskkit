@@ -2051,6 +2051,11 @@ fn from_wit_node(n: wit_types::UiNode) -> FlatUiNode {
             asset_id: i.asset_id,
             corner_radius: i.corner_radius,
         },
+        wit_types::NodeKind::Slider(s) => FlatNodeKind::Slider {
+            action_id: s.action_id,
+            ratio: s.ratio,
+            color: from_wit_color(s.color),
+        },
     };
 
     FlatUiNode {

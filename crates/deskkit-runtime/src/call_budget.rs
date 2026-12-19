@@ -113,6 +113,7 @@ fn node_strings(node: &FlatUiNode) -> impl Iterator<Item = &str> {
             ..
         } => [Some(action_id), Some(label), icon.as_deref()],
         FlatNodeKind::Image { asset_id, .. } => [Some(asset_id), None, None],
+        FlatNodeKind::Slider { action_id, .. } => [Some(action_id), None, None],
         FlatNodeKind::VStack
         | FlatNodeKind::HStack
         | FlatNodeKind::Grid { .. }
