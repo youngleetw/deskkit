@@ -569,7 +569,11 @@ pub(crate) fn access_token(
     let (status, body) = post_form(host, path, &form)?;
     let tokens = parse_token_response(status, &body)?;
     if let Some(rotated) = tokens.refresh_token.as_deref().filter(|t| *t != refresh) {
-        let _ = secret_store::save(data_dir, &name, rotated);
+        if let Err(err) = secret_store::save(data_dir, &name, rotated) {
+            // 輪替後的權杖保存失敗時，磁碟上仍是舊的 refresh token；若伺服器已使舊 token
+            // 失效，下一次換發會直接失敗（帳號變成「已中斷連結」），記錄以便除錯。
+            tracing::warn!(%err, "輪替後的 refresh token 保存失敗，舊 token 可能失效");
+        }
     }
     cache_token(widget_id, provider, client, &tokens);
     Ok(tokens.access_token)

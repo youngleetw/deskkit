@@ -424,6 +424,7 @@ fn read_document(text: &str) -> Document {
     let mut tz_name: Option<String> = None;
     let mut tz_obs: Vec<Observance> = Vec::new();
     let mut observance: Option<RawObservance> = None;
+    let mut skipped = 0usize;
     for line in unfold(text) {
         let Some(prop) = parse_line(&line) else {
             continue;
@@ -432,39 +433,50 @@ fn read_document(text: &str) -> Document {
         match (prop.name.as_str(), top) {
             ("BEGIN", _) => {
                 let kind = prop.value.trim().to_ascii_uppercase();
-                match kind.as_str() {
-                    "VEVENT" => event = Some(RawEvent::default()),
-                    "VTIMEZONE" => {
-                        tz_name = None;
-                        tz_obs.clear();
+                if stack.len() >= 16 {
+                    // 超過棧深上限：整個元件（含副作用）忽略，僅記錄其 END 需跳過彈棧，
+                    // 保持棧與實際結構對齊，避免外層事件被超標嵌套事件覆寫。
+                    skipped += 1;
+                } else {
+                    match kind.as_str() {
+                        "VEVENT" => event = Some(RawEvent::default()),
+                        "VTIMEZONE" => {
+                            tz_name = None;
+                            tz_obs.clear();
+                        }
+                        "STANDARD" | "DAYLIGHT" if top == "VTIMEZONE" => {
+                            observance = Some(RawObservance::default());
+                        }
+                        _ => {}
                     }
-                    "STANDARD" | "DAYLIGHT" if top == "VTIMEZONE" => {
-                        observance = Some(RawObservance::default());
-                    }
-                    _ => {}
-                }
-                if stack.len() < 16 {
                     stack.push(kind);
                 }
             }
-            ("END", _) => match stack.pop().as_deref() {
-                Some("VEVENT") => {
-                    if let Some(done) = event.take() {
-                        if doc.events.len() < 50_000 {
-                            doc.events.push(done);
+            ("END", _) => {
+                // 對應的 BEGIN 超過棧深上限而未入棧時，其 END 也不彈棧。
+                if skipped > 0 {
+                    skipped -= 1;
+                } else {
+                    match stack.pop().as_deref() {
+                        Some("VEVENT") => {
+                            if let Some(done) = event.take() {
+                                if doc.events.len() < 50_000 {
+                                    doc.events.push(done);
+                                }
+                            }
                         }
+                        Some("STANDARD" | "DAYLIGHT") => {
+                            tz_obs.extend(observance.take().and_then(RawObservance::finish));
+                        }
+                        Some("VTIMEZONE") => {
+                            if let Some(name) = tz_name.take() {
+                                doc.tz.zones.insert(name, std::mem::take(&mut tz_obs));
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                Some("STANDARD" | "DAYLIGHT") => {
-                    tz_obs.extend(observance.take().and_then(RawObservance::finish));
-                }
-                Some("VTIMEZONE") => {
-                    if let Some(name) = tz_name.take() {
-                        doc.tz.zones.insert(name, std::mem::take(&mut tz_obs));
-                    }
-                }
-                _ => {}
-            },
+            }
             (_, "VEVENT") => {
                 if let Some(current) = event.as_mut() {
                     current.apply(&prop);

@@ -75,7 +75,7 @@ pub fn compatibility_error_zh(err: &CompatibilityError) -> String {
 pub fn package_error_zh(err: &PackageError) -> String {
     match err {
         PackageError::Io(io_err) => format!(
-            "存取套件檔案時發生錯誤（{}）。請確認資料夾仍然存在、沒有被其他程式占用，然後再試一次。",
+            "存取套件檔案時發生錯誤（{}）。請確認資料夾仍然存在、沒有被其他程式佔用，然後再試一次。",
             io_kind_zh(io_err.kind())
         ),
         PackageError::Manifest(manifest) => manifest_error_zh(manifest),

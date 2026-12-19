@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use deskkit_common::trust::{TrustedArtifacts, sha256_hex};
 use deskkit_common::{
     AlignMode, FlatNodeKind, FlatUiNode, HOST_ACTION_SCHEME, JustifyMode, MaskedTelemetryBatch,
-    PerformanceBatch, ProcessSample, SemanticColor, StyleProps, ThemeMode, WidgetManifest,
-    WidgetSize, WirelessDeviceKind,
+    PerformanceBatch, ProcessSample, RefreshMode, SemanticColor, StyleProps, ThemeMode,
+    WidgetManifest, WidgetSize, WirelessDeviceKind,
 };
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap};
@@ -352,6 +352,15 @@ impl host_api::Host for ComponentStoreState {
     }
 
     fn request_wakeup(&mut self, at_ms: u64) -> Result<(), String> {
+        // 喚醒預約只有 `[refresh].mode = "on_wakeup"` 的小工具會消費；輪詢型
+        // （Interval／TelemetryPush）的預約永不讀取，直接回報錯誤，避免 `Ok`
+        // 暗示「已接受」卻無實際效果。
+        if self.manifest.refresh.mode != RefreshMode::OnWakeup {
+            return Err(format!(
+                "request-wakeup 僅對 [refresh].mode = \"on_wakeup\" 的小工具有效（目前模式：{:?}）",
+                self.manifest.refresh.mode
+            ));
+        }
         self.next_wakeup_ms = Some(at_ms);
         Ok(())
     }
@@ -415,10 +424,13 @@ impl host_api::Host for ComponentStoreState {
     }
 
     fn locale(&mut self) -> String {
+        // 過渡實作：宿主尚未導入語系表，固定回報預設語系。
         "zh-TW".to_string()
     }
 
     fn i18n_get(&mut self, key: String) -> Option<String> {
+        // 過渡實作：尚無語系表可查，直接回傳按鑰（WIT 契約的「找不到回傳
+        // None」待導入語系表後才能滿足；屆時未知按鑰應回傳 None）。
         Some(key)
     }
 
@@ -1223,7 +1235,7 @@ impl Drop for WasmComponentHost {
     }
 }
 
-/// 單一受沙盒隔離的 WIT 0.2 WASM Component 小工具實例。
+/// 單一受沙盒隔離的 WIT 0.3.0 WASM Component 小工具實例。
 ///
 /// WASM 陷阱（Fuel／Epoch 逾時、`unreachable`、越界存取等）之後，wasmtime 會把該元件實例標記為
 /// 不可再進入。因此發生陷阱後，下一次被熔斷器允許的呼叫會先以預先連結好的 `WidgetPre`
@@ -1671,7 +1683,7 @@ impl SandboxedComponentWidget {
         self.finish_call(CallKind::Occasional, started, res)
     }
 
-    /// 呼叫 `on-render(ctx)` 取得 WIT 0.2 扁平化 [`FlatUiNode`] 陣列（零 JSON 解析開銷）。
+    /// 呼叫 `on-render(ctx)` 取得 WIT 0.3.0 扁平化 [`FlatUiNode`] 陣列（零 JSON 解析開銷）。
     ///
     /// 回傳內容受兩層上限保護（見 [`crate::call_budget`]）：wasmtime hostcall fuel
     /// （[`SandboxLimits::max_hostcall_bytes`]）在配置前攔下過大的清單；轉換後再檢查節點數、

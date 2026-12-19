@@ -458,7 +458,7 @@ pub fn parse_razer_battery_report(frame: &[u8]) -> Option<HidBatteryReading> {
 
 /// 解碼 Sony `DualSense` (`PID 0x0CE6`/`0x0DF2`) 與 `DualShock` 4 (`PID 0x05C4`/`0x09CC`) HID 電量狀態位元組。
 ///
-/// - 低 4 位元 (`status_byte & 0x0F`)：電量刻度 `0..=10`（對應 `5%..=100%`）
+/// - 低 4 位元 (`status_byte & 0x0F`)：電量刻度 `0..=10`（對應 `10%..=100%`）
 /// - 高 4 位元 (`(status_byte >> 4) & 0x0F`)：`0x0` 放電、`0x1` 充電中、`0x2` 充飽接電
 #[must_use]
 pub fn parse_sony_dualsense_battery(status_byte: u8) -> Option<HidBatteryReading> {
@@ -1113,16 +1113,26 @@ fn collect_hid_battery_devices() -> Vec<WirelessDeviceBattery> {
             HidVendorProtocol::GenericHid
         };
 
-        let Some(reading) = parse_hid_standard_battery_report(&report).or_else(|| match vendor {
-            HidVendorProtocol::LogitechHidpp => parse_hidpp20_unified_battery(&report)
-                .or_else(|| parse_hidpp20_battery_status(&report))
-                .or_else(|| parse_hidpp10_battery(&report)),
-            HidVendorProtocol::RazerWireless => parse_razer_battery_report(&report),
-            HidVendorProtocol::SteelSeries => parse_steelseries_battery_report(&report),
-            HidVendorProtocol::Corsair => parse_corsair_battery_report(&report),
-            HidVendorProtocol::HyperX => parse_hyperx_battery_report(&report),
-            _ => None,
-        }) else {
+        // Sony 使用 nibble 刻度（0..=10），標準解析器會誤讀成 0..=100 百分比，
+        // 因此 Sony 先試專用解析器，失敗再退回標準解析器。
+        let reading = match vendor {
+            HidVendorProtocol::SonyPlayStation => report
+                .get(1)
+                .copied()
+                .and_then(parse_sony_dualsense_battery)
+                .or_else(|| parse_hid_standard_battery_report(&report)),
+            _ => parse_hid_standard_battery_report(&report).or_else(|| match vendor {
+                HidVendorProtocol::LogitechHidpp => parse_hidpp20_unified_battery(&report)
+                    .or_else(|| parse_hidpp20_battery_status(&report))
+                    .or_else(|| parse_hidpp10_battery(&report)),
+                HidVendorProtocol::RazerWireless => parse_razer_battery_report(&report),
+                HidVendorProtocol::SteelSeries => parse_steelseries_battery_report(&report),
+                HidVendorProtocol::Corsair => parse_corsair_battery_report(&report),
+                HidVendorProtocol::HyperX => parse_hyperx_battery_report(&report),
+                _ => None,
+            }),
+        };
+        let Some(reading) = reading else {
             continue;
         };
 

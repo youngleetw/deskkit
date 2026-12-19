@@ -262,7 +262,7 @@ pub trait Widget {
     /// 根據目前狀態與渲染上下文產出宣告式 UI 樹。
     fn on_render(&self, ctx: &FrameContext) -> UiNode;
 
-    /// 產出 WIT 0.2 扁平化 UI 節點陣列（預設由 [`Self::on_render`] 自動扁平化）。
+    /// 產出 WIT 0.3.0 扁平化 UI 節點陣列（預設由 [`Self::on_render`] 自動扁平化）。
     fn on_render_flat(&self, ctx: &FrameContext) -> Vec<FlatUiNode> {
         self.on_render(ctx).to_flat_nodes()
     }
@@ -284,7 +284,7 @@ pub trait Widget {
     fn on_resume(&mut self) {}
 }
 
-/// 將實作 [`Widget`] + [`Default`] 的小工具型別自動匯出為符合 `wit/widget.wit` v0.2 規格之 WASM Component。
+/// 將實作 [`Widget`] + [`Default`] 的小工具型別自動匯出為符合 `wit/widget.wit` v0.3.0 規格之 WASM Component。
 ///
 /// - 編譯至 `wasm32-wasip2`（啟用 `wasm-component` feature）時，由 `wit-bindgen` 自動產生標準元件匯出。
 /// - 原生編譯（單元測試 / `--trusted-native` 除錯）時為零成本空巨集。

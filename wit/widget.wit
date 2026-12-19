@@ -392,7 +392,8 @@ interface host-api {
     kv-get: func(key: string) -> option<string>;
     kv-set: func(key: string, value: string) -> result<_, string>;
 
-    /// 預約於指定時間點（UNIX ms）喚醒小工具（適用時鐘、番茄鐘、倒數計時）
+    /// 預約於指定時間點（UNIX ms）喚醒小工具；僅對 `[refresh].mode = "on_wakeup"`
+    /// 的小工具有效（適用時鐘、番茄鐘、倒數計時等非輪詢小工具），輪詢型回傳錯誤
     request-wakeup: func(at-ms: u64) -> result<_, string>;
 
     /// 白名單網域 HTTP 代理（由宿主統一快取與流量限額）
@@ -405,7 +406,8 @@ interface host-api {
     /// （每一類動作需在 manifest `[permissions].host_actions` 宣告對應權限）
     open-uri: func(uri: string) -> result<_, string>;
 
-    /// 取得目前介面語系（如 "zh-TW"）與多語系查表
+    /// 取得目前介面語系（如 "zh-TW"）與多語系查表；宿主目前的過渡實作
+    /// 直接回傳按鑰，導入語系表後未知按鑰改為回傳 `None`
     locale: func() -> string;
     i18n-get: func(key: string) -> option<string>;
 

@@ -1162,7 +1162,7 @@ fn paused_package_rows(
     rows
 }
 
-/// 同一小工具已占用的實例數（第一個的位置永遠保留；與桌面右鍵選單同一規則，`FP-30`）。
+/// 同一小工具已佔用的實例數（第一個的位置永遠保留；與桌面右鍵選單同一規則，`FP-30`）。
 fn instance_count(ui: &ManagerUiState, package_id: &str) -> usize {
     deskkit_common::slots_in_use(
         ui.widgets

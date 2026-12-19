@@ -1359,7 +1359,7 @@ fn forget_removed_instance_looks(persisted: &mut PersistedLayout) -> bool {
                 + persisted.widget_fonts.len()
 }
 
-/// 同一小工具已占用的實例數（第一個的位置永遠保留；與管理中心同一規則，`FP-30`）。
+/// 同一小工具已佔用的實例數（第一個的位置永遠保留；與管理中心同一規則，`FP-30`）。
 fn instance_count_of(persisted: &PersistedLayout, package: &str) -> usize {
     deskkit_common::slots_in_use(
         persisted.enabled_widgets.iter().map(String::as_str),

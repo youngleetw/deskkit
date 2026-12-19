@@ -403,6 +403,19 @@ struct Job {
 
 static SYNCING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// `SYNCING` 鍵的 RAII 清理：即使 `sync_now` 在工作執行緒內 panic，鍵也會被移除，
+/// 否則該小工具之後每次 `sync` 都會提前返回，直到應用程式重新啟動。
+struct SyncingGuard(String);
+
+impl Drop for SyncingGuard {
+    fn drop(&mut self) {
+        SYNCING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|id| id != &self.0);
+    }
+}
+
 impl Job {
     fn send(&self, key: &str, value: String) {
         let _ = self.tx.send(LiveUpdate {
@@ -476,11 +489,8 @@ impl Job {
             }
             active.push(self.target.clone());
         }
+        let _guard = SyncingGuard(self.target.clone());
         self.sync_now();
-        SYNCING
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|id| id != &self.target);
     }
 
     fn sync_now(&self) {

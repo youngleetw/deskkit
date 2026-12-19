@@ -18,7 +18,8 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
@@ -32,7 +33,7 @@ use windows::Win32::UI::Accessibility::{
     UiaRaiseAutomationPropertyChangedEvent, UiaRaiseStructureChangedEvent,
     UiaReturnRawElementProvider, UiaRootObjectId,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, PostMessageW, WM_APP};
 
 use super::a11y::A11yTree;
 use super::keyboard::{ScrollRequest, ScrollTarget};
@@ -120,15 +121,28 @@ fn enqueue(shared: &SharedRef, request: UiaRequest) -> windows::core::Result<()>
     }
 }
 
+/// 視窗用戶區原點（螢幕實體像素）。`GetWindowRect` 含非客戶區邊框，而 UIA 客戶端
+/// 座標以用戶區為基準，兩者差距即邊框寬度。
+fn client_origin(hwnd: isize) -> Option<(f64, f64)> {
+    let mut rc = RECT::default();
+    // SAFETY: `GetClientRect` 可由任何執行緒呼叫；視窗不存在時回傳錯誤。
+    unsafe { GetClientRect(HWND(hwnd as *mut _), &raw mut rc) }.ok()?;
+    let mut pt = POINT {
+        x: rc.left,
+        y: rc.top,
+    };
+    // SAFETY: `ClientToScreen` 可由任何執行緒呼叫；視窗已銷毀時回傳失敗。
+    let ok = unsafe { ClientToScreen(HWND(hwnd as *mut _), &raw mut pt) }.as_bool();
+    ok.then(|| (f64::from(pt.x), f64::from(pt.y)))
+}
+
 /// 視窗用戶區 DIP 範圍 → 螢幕實體像素。
 fn to_screen(hwnd: isize, scale: f32, r: FocusRect) -> Option<(f64, f64, f64, f64)> {
-    let mut wr = RECT::default();
-    // SAFETY: `GetWindowRect` 可由任何執行緒呼叫；視窗不存在時回傳錯誤。
-    unsafe { GetWindowRect(HWND(hwnd as *mut _), &raw mut wr) }.ok()?;
+    let (origin_x, origin_y) = client_origin(hwnd)?;
     let s = f64::from(scale);
     Some((
-        f64::from(wr.left) + f64::from(r.left) * s,
-        f64::from(wr.top) + f64::from(r.top) * s,
+        origin_x + f64::from(r.left) * s,
+        origin_y + f64::from(r.top) * s,
         f64::from(r.width()) * s,
         f64::from(r.height()) * s,
     ))

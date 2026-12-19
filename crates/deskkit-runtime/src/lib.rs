@@ -1,4 +1,4 @@
-//! 小工具執行期與安全沙盒（WASM Component Model `wit/widget.wit` v0.2 + AOT `.cwasm` + Fuel/Epoch 雙保護 + 半開恢復熔斷器）。
+//! 小工具執行期與安全沙盒（WASM Component Model `wit/widget.wit` v0.3.0 + AOT `.cwasm` + Fuel/Epoch 雙保護 + 半開恢復熔斷器）。
 
 #![deny(unsafe_code)]
 
