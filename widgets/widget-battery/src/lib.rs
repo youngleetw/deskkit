@@ -1,6 +1,6 @@
 //! 官方內建小工具：電池與連接設備電量整合套件（macOS 條列與圖示風格；對照 `Wireless-Device-Battery-Monitor`）。
 //!
-//! - 整合本機筆電電池健康度與免管理員權限多廠牌無線週邊電量（Bluetooth / `HID++` / Razer / `DualSense` / `SteelSeries` / Corsair / `HyperX` / `XInput`）；
+//! - 整合本機筆電電池電量、充電狀態與剩餘時間，以及免管理員權限多廠牌無線週邊電量（Bluetooth / `HID++` / Razer / `DualSense` / `SteelSeries` / Corsair / `HyperX` / `XInput`）；
 //! - 每個尺寸左上角都有標題「電池」；所有尺寸一律電量低者優先排序；
 //!   2×2 最多兩台各佔一列：狀態色圓形圖示 + 百分比與完整寬度的裝置名稱、
 //!   4×2 為條列（四台以上分兩欄，或一列圓環）；
@@ -11,6 +11,7 @@
 //!   四台以上為兩列圓環網格（名稱後接狀態）；
 //!   連線協定名稱（BLE、`HID++` 等）在其他版面預設不顯示，僅在 `show_protocol` 開啟時附加；
 //!   有幾台裝置就畫幾個圓環（4×4 圓環列至多四個、清單至多五列），只有完全沒有裝置時才以帶圖示的淡色圓環示意；
+//!   各尺寸超出顯示容量時不悄悄省略：末列下方以一行次要色「+N 台」告知還有幾台未列出；
 //! - 任何未充電裝置低於等於門檻值自動轉為 `SemanticColor::Danger` 紅色警示，絕不虛構數據。
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
@@ -36,7 +37,6 @@ struct UnifiedDeviceRow {
 enum BatteryStyle {
     Bars,
     Rings,
-    Compact,
 }
 
 /// 電池與連接設備電量整合小工具。
@@ -48,10 +48,6 @@ pub struct BatteryWidget {
     ac_powered: bool,
     battery_saver: bool,
     remaining_secs: Option<u32>,
-    designed_capacity_mwh: Option<u32>,
-    full_charged_capacity_mwh: Option<u32>,
-    health_pct: Option<u8>,
-    cycle_count: Option<u32>,
     wireless_devices: Vec<WirelessDeviceBattery>,
     include_host_battery: bool,
     show_wireless: bool,
@@ -68,10 +64,6 @@ impl Default for BatteryWidget {
             ac_powered: false,
             battery_saver: false,
             remaining_secs: None,
-            designed_capacity_mwh: None,
-            full_charged_capacity_mwh: None,
-            health_pct: None,
-            cycle_count: None,
             wireless_devices: Vec::new(),
             include_host_battery: true,
             show_wireless: true,
@@ -101,45 +93,12 @@ impl BatteryWidget {
                     "display_style" => {
                         self.style = match val {
                             "rings" => BatteryStyle::Rings,
-                            "compact" => BatteryStyle::Compact,
                             _ => BatteryStyle::Bars,
                         };
                     }
                     _ => {}
                 }
             }
-        }
-    }
-
-    /// 依本機電量與充電狀態決定語意顏色。
-    #[must_use]
-    pub const fn status_color(&self) -> SemanticColor {
-        if self.ac_powered {
-            SemanticColor::Success
-        } else if let Some(pct) = self.percent {
-            if pct <= WIRELESS_LOW_BATTERY_PCT {
-                SemanticColor::Danger
-            } else if pct <= 30 || self.battery_saver {
-                SemanticColor::Warning
-            } else {
-                SemanticColor::Success
-            }
-        } else {
-            SemanticColor::Secondary
-        }
-    }
-
-    /// 依單一無線週邊電量與充電狀態決定語意顏色（未充電且 `<= 15%` 自動紅警）。
-    #[must_use]
-    pub const fn wireless_status_color(device: &WirelessDeviceBattery) -> SemanticColor {
-        if device.charging {
-            SemanticColor::Success
-        } else if device.percent <= WIRELESS_LOW_BATTERY_PCT {
-            SemanticColor::Danger
-        } else if device.percent <= 30 {
-            SemanticColor::Warning
-        } else {
-            SemanticColor::Success
         }
     }
 
@@ -165,23 +124,6 @@ impl BatteryWidget {
             WirelessDeviceKind::Gamepad => "手把",
             WirelessDeviceKind::Other => "週邊",
         }
-    }
-
-    /// 取得最需要關注的無線週邊（優先低電量未充電裝置，否則取最低電量裝置）。
-    #[must_use]
-    pub fn primary_wireless_device(&self) -> Option<&WirelessDeviceBattery> {
-        if !self.show_wireless {
-            return None;
-        }
-        self.wireless_devices
-            .iter()
-            .filter(|d| !d.charging && d.percent <= self.low_battery_warn)
-            .min_by_key(|d| d.percent)
-            .or_else(|| {
-                self.wireless_devices
-                    .iter()
-                    .min_by_key(|d| (d.percent, d.charging))
-            })
     }
 
     /// 格式化預估剩餘時間（無硬體數據時誠實標示狀態）。
@@ -211,29 +153,6 @@ impl BatteryWidget {
         }
     }
 
-    /// 格式化硬體電池健康度摘要（無硬體資訊時誠實標示「不可用」，絕不虛構數值）。
-    #[must_use]
-    pub fn format_health_summary(&self) -> String {
-        if self.percent.is_none() {
-            return "健康度：無電池".to_string();
-        }
-        match (self.health_pct, self.cycle_count) {
-            (Some(h), Some(c)) => format!("健康度 {h}%  •  循環 {c} 次"),
-            (Some(h), None) => format!("健康度 {h}%  •  循環：不可用"),
-            (None, _) => "健康度：不可用".to_string(),
-        }
-    }
-
-    /// 格式化無線週邊電量數值文字（充電中附加 `[bolt]` 向量閃電前綴）。
-    #[must_use]
-    pub fn format_wireless_percent(device: &WirelessDeviceBattery) -> String {
-        if device.charging {
-            format!("[bolt] {}%", device.percent)
-        } else {
-            format!("{}%", device.percent)
-        }
-    }
-
     fn row_color(&self, percent: u8, charging: bool) -> SemanticColor {
         if charging {
             SemanticColor::Success
@@ -255,11 +174,9 @@ impl BatteryWidget {
                     name: "本機".to_string(),
                     percent: pct,
                     charging: self.ac_powered,
-                    protocol: if self.ac_powered {
-                        "AC".to_string()
-                    } else {
-                        "Battery".to_string()
-                    },
+                    // 內建電池沒有連線協定：供電與剩餘時間已由本機分支的明細文字表達
+                    //（見 `status_text`），此欄留空。
+                    protocol: String::new(),
                 });
             }
         }
@@ -589,7 +506,7 @@ impl BatteryWidget {
                             padding: 0.0,
                             children: vec![
                                 self.compact_row(dev),
-                                UiNode::caption(format!("+{hidden} 台"), 11.0, true),
+                                UiNode::caption(format!("+{hidden} 台"), OVERFLOW_NOTE_SIZE, true),
                             ],
                         });
                     } else {
@@ -647,8 +564,21 @@ impl BatteryWidget {
             return Self::render_empty(WidgetSize::Medium4x2);
         }
         if self.style == BatteryStyle::Rings {
-            let rings: Vec<UiNode> = rows.iter().take(4).map(|d| self.mini_ring(d)).collect();
-            return Self::ring_card(rings, 4, 8.0);
+            // 四台以上不悄悄省略：圓環列下方緊貼一行次要色「+N 台」（與 2×2 相同慣例）
+            let hidden = rows.len().saturating_sub(4);
+            let mut body = Self::ring_rows(
+                rows.iter().take(4).map(|d| self.mini_ring(d)).collect(),
+                4,
+                8.0,
+            );
+            if hidden > 0 {
+                body.push(Self::centered(UiNode::caption(
+                    format!("+{hidden} 台"),
+                    OVERFLOW_NOTE_SIZE,
+                    true,
+                )));
+            }
+            return Self::titled_card(8.0, body);
         }
         if let [only] = rows.as_slice() {
             // 單一裝置：左側圓環、右側名稱與明細，避免一條進度條孤懸。
@@ -691,14 +621,21 @@ impl BatteryWidget {
             padding: 0.0,
             children: bars(devices),
         };
-        Self::titled_card(
-            6.0,
-            vec![UiNode::HStack {
-                gap: 16.0,
-                padding: 0.0,
-                children: vec![column(left), column(right)],
-            }],
-        )
+        // 六台以上不悄悄省略：兩欄下方緊貼一行次要色「+N 台」（與 2×2 相同慣例）
+        let mut body = vec![UiNode::HStack {
+            gap: 16.0,
+            padding: 0.0,
+            children: vec![column(left), column(right)],
+        }];
+        let hidden = rows.len().saturating_sub(shown.len());
+        if hidden > 0 {
+            body.push(Self::centered(UiNode::caption(
+                format!("+{hidden} 台"),
+                OVERFLOW_NOTE_SIZE,
+                true,
+            )));
+        }
+        Self::titled_card(6.0, body)
     }
 
     /// 圖示圓環：圓心只放裝置圖示、不帶標籤（百分比在圓環正下方的文字格線）。
@@ -967,14 +904,24 @@ impl BatteryWidget {
                 .map(|d| self.centered_percent(d, LARGE_RING_PERCENT_SIZE))
                 .collect(),
         };
+        // 五列以上不悄悄省略：清單下方緊貼一行次要色「+N 台」（與 2×2 相同慣例）
+        let mut list_children: Vec<UiNode> = rows
+            .iter()
+            .take(LARGE_MAX_ROWS)
+            .map(|d| self.large_list_row(d))
+            .collect();
+        let hidden = rows.len().saturating_sub(LARGE_MAX_ROWS);
+        if hidden > 0 {
+            list_children.push(UiNode::caption(
+                format!("+{hidden} 台"),
+                OVERFLOW_NOTE_SIZE,
+                true,
+            ));
+        }
         let list = UiNode::VStack {
             gap: LARGE_ROW_GAP,
             padding: 0.0,
-            children: rows
-                .iter()
-                .take(LARGE_MAX_ROWS)
-                .map(|d| self.large_list_row(d))
-                .collect(),
+            children: list_children,
         };
         UiNode::VStack {
             gap: LARGE_STACK_GAP,
@@ -1000,9 +947,14 @@ impl BatteryWidget {
     /// 各係數與目標高度成正比（皆乘上 [`SPACER_GROW`]，遠大於其他子節點的 1）；
     /// 文字高度以 [`LINE_HEIGHT`] 估算，誤差依比例分攤到三段，不影響三段大致相等。
     fn large_spacer_grows(&self) -> [f32; 3] {
+        let total = self.collect_unified_rows().len();
         #[allow(clippy::cast_precision_loss)]
-        let rows = self.collect_unified_rows().len().clamp(1, LARGE_MAX_ROWS) as f32;
-        let list = rows * f32::from(LARGE_ROW_ICON_DIP) + (rows - 1.0) * LARGE_ROW_GAP;
+        let rows = total.clamp(1, LARGE_MAX_ROWS) as f32;
+        let mut list = rows * f32::from(LARGE_ROW_ICON_DIP) + (rows - 1.0) * LARGE_ROW_GAP;
+        if total > LARGE_MAX_ROWS {
+            // 溢位「+N 台」說明行（字級 OVERFLOW_NOTE_SIZE）與一個列距也佔內容高度
+            list += LARGE_ROW_GAP + OVERFLOW_NOTE_SIZE * LINE_HEIGHT;
+        }
         let (_, height) = WidgetSize::Large4x4.dip_dimensions();
         let free = height
             - 2.0 * CARD_PADDING
@@ -1049,15 +1001,25 @@ impl BatteryWidget {
         // 圓環之間留 20 DIP，彼此不擠在一起；上下兩列之間留 16 DIP：下排圓環不貼著上排圓環下方的說明文字。
         // 圓環列吸收標題以下的全部高度，而圓環與其下名稱整組畫在列高正中，
         // 因此整組在標題下方的剩餘區域內垂直置中
-        Self::titled_card(
-            if columns == shown.len() { 8.0 } else { 16.0 },
-            Self::ring_rows(rings, columns, XLARGE_RING_GAP),
-        )
+        // 八台以上不悄悄省略：圓環列下方緊貼一行次要色「+N 台」（與 2×2 相同慣例）
+        let mut body = Self::ring_rows(rings, columns, XLARGE_RING_GAP);
+        let hidden = rows.len().saturating_sub(8);
+        if hidden > 0 {
+            body.push(Self::centered(UiNode::caption(
+                format!("+{hidden} 台"),
+                OVERFLOW_NOTE_SIZE,
+                true,
+            )));
+        }
+        Self::titled_card(if columns == shown.len() { 8.0 } else { 16.0 }, body)
     }
 }
 
 /// 卡片內距 (DIP)。
 const CARD_PADDING: f32 = 16.0;
+
+/// 溢位「+N 台」說明行的字級 (DIP)：各尺寸超出顯示容量時，末列下方以此告知未列出的裝置數。
+const OVERFLOW_NOTE_SIZE: f32 = 11.0;
 
 /// 6×4 兩至三台版面圓環之間、文字格線欄與列之間的間距 (DIP)。
 const XLARGE_TRIO_GAP: f32 = 2.0;
@@ -1162,8 +1124,6 @@ impl Widget for BatteryWidget {
                 || self.ac_powered != bat.ac_powered
                 || self.battery_saver != bat.battery_saver
                 || prev_min != next_min
-                || self.health_pct != bat.health_pct
-                || self.cycle_count != bat.cycle_count
             {
                 changed = true;
             }
@@ -1173,10 +1133,6 @@ impl Widget for BatteryWidget {
             self.ac_powered = bat.ac_powered;
             self.battery_saver = bat.battery_saver;
             self.remaining_secs = bat.remaining_secs;
-            self.designed_capacity_mwh = bat.designed_capacity_mwh;
-            self.full_charged_capacity_mwh = bat.full_charged_capacity_mwh;
-            self.health_pct = bat.health_pct;
-            self.cycle_count = bat.cycle_count;
         }
 
         if let Some(ref wireless) = batch.wireless_devices {
@@ -1515,6 +1471,151 @@ mod tests {
             n.kind,
             FlatNodeKind::Grid { columns } if usize::from(columns) == rings
         )));
+    }
+
+    /// 自訂低電量門檻會改變紅警條件：進度條顏色以 `low_battery_warn` 為準，
+    /// 而不是渲染路徑外的固定常數。
+    #[test]
+    fn low_battery_warn_threshold_changes_danger_color() {
+        let mut widget = BatteryWidget::default();
+        // 預設門檻 15：20% 未充電是警示色，不是紅警
+        assert_eq!(widget.row_color(20, false), SemanticColor::Warning);
+        assert!(widget.on_config_changed("low_battery_warn = 25").is_ok());
+        assert_eq!(widget.row_color(20, false), SemanticColor::Danger);
+        assert_eq!(widget.row_color(25, false), SemanticColor::Danger); // 等於門檻仍紅警
+        assert_eq!(widget.row_color(26, false), SemanticColor::Warning); // 超過門檻回到警示色
+        // 充電中一律綠色，不受門檻影響
+        assert_eq!(widget.row_color(10, true), SemanticColor::Success);
+    }
+
+    /// `include_host_battery = false` 隱藏本機電池列、`show_wireless = false` 隱藏無線裝置列。
+    #[test]
+    fn host_battery_and_wireless_toggles_hide_rows() {
+        let ctx = FrameContext::for_size(WidgetSize::Medium4x2, ThemeMode::Dark, 1.0);
+        let bar_labels = |widget: &BatteryWidget| -> Vec<String> {
+            widget
+                .on_render(&ctx)
+                .to_flat_nodes()
+                .iter()
+                .filter_map(|n| match &n.kind {
+                    FlatNodeKind::ProgressBar { label, .. } => Some(label.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 預設：本機 + 兩台無線裝置各一列
+        let mut widget = BatteryWidget::default();
+        assert!(widget.on_telemetry(&sample_batch()));
+        let labels = bar_labels(&widget);
+        assert_eq!(labels.len(), 3);
+        assert!(labels.iter().any(|l| l.contains("本機")));
+        assert!(labels.iter().any(|l| l.contains("G Pro Superlight")));
+        assert!(labels.iter().any(|l| l.contains("WH-1000XM5")));
+
+        // 關掉本機電池：只剩兩台無線裝置
+        assert!(
+            widget
+                .on_config_changed("include_host_battery = false")
+                .is_ok()
+        );
+        let labels = bar_labels(&widget);
+        assert_eq!(labels.len(), 2);
+        assert!(!labels.iter().any(|l| l.contains("本機")));
+
+        // 關掉無線裝置：只剩本機單一裝置（圓環 + 名稱版面，沒有進度條）
+        let mut only_host = BatteryWidget::default();
+        assert!(only_host.on_telemetry(&sample_batch()));
+        assert!(only_host.on_config_changed("show_wireless = false").is_ok());
+        let nodes = only_host.on_render(&ctx).to_flat_nodes();
+        assert!(nodes.iter().any(|n| matches!(
+            &n.kind,
+            FlatNodeKind::Text { content, .. } if content == "本機"
+        )));
+        assert!(
+            !nodes
+                .iter()
+                .any(|n| matches!(&n.kind, FlatNodeKind::ProgressBar { .. }))
+        );
+    }
+
+    /// 各尺寸超出顯示容量時不悄悄省略：末列下方以一行次要色「+N 台」
+    /// 告知還有幾台未列出（2×2 兩台、4×2 六台／圓環四台、4×4 清單五列、6×4 八個圓環）。
+    #[test]
+    fn overflow_shows_plus_n_caption_at_every_size() {
+        let mut widget = BatteryWidget::default();
+        let devices: Vec<WirelessDeviceBattery> = (1u8..=9)
+            .map(|i| WirelessDeviceBattery {
+                name: format!("Mouse {i}"),
+                kind: WirelessDeviceKind::Mouse,
+                percent: 90 - i,
+                charging: false,
+                protocol: "HID++".to_string(),
+            })
+            .collect();
+        let mut batch = sample_batch();
+        batch.battery = None; // 只留九台無線裝置
+        batch.wireless_devices = Some(devices);
+        assert!(widget.on_telemetry(&batch));
+
+        // 2×2：兩列 + 「+7 台」
+        let nodes = widget
+            .on_render(&FrameContext::for_size(
+                WidgetSize::Small2x2,
+                ThemeMode::Dark,
+                1.0,
+            ))
+            .to_flat_nodes();
+        assert!(texts_of(&nodes).contains(&"+7 台"));
+
+        // 4×2 條列：六列進度條 + 「+3 台」
+        let ctx = FrameContext::for_size(WidgetSize::Medium4x2, ThemeMode::Dark, 1.0);
+        let nodes = widget.on_render(&ctx).to_flat_nodes();
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|n| matches!(&n.kind, FlatNodeKind::ProgressBar { .. }))
+                .count(),
+            6
+        );
+        assert!(texts_of(&nodes).contains(&"+3 台"));
+
+        // 4×4：清單五列 + 「+4 台」
+        let nodes = widget.on_render_flat(&FrameContext::for_size(
+            WidgetSize::Large4x4,
+            ThemeMode::Dark,
+            1.0,
+        ));
+        assert!(texts_of(&nodes).contains(&"+4 台"));
+
+        // 6×4：八個圓環 + 「+1 台」
+        let nodes = widget
+            .on_render(&FrameContext::for_size(
+                WidgetSize::XLarge6x4,
+                ThemeMode::Dark,
+                1.0,
+            ))
+            .to_flat_nodes();
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|n| matches!(&n.kind, FlatNodeKind::RingGauge { .. }))
+                .count(),
+            8
+        );
+        assert!(texts_of(&nodes).contains(&"+1 台"));
+
+        // 4×2 圓環風格：四個圓環 + 「+5 台」
+        assert!(widget.on_config_changed("display_style = rings").is_ok());
+        let nodes = widget.on_render(&ctx).to_flat_nodes();
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|n| matches!(&n.kind, FlatNodeKind::RingGauge { .. }))
+                .count(),
+            4
+        );
+        assert!(texts_of(&nodes).contains(&"+5 台"));
     }
 
     /// 依序取出所有文字節點內容。

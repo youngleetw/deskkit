@@ -2,7 +2,7 @@
 //!
 //! 嚴格受 `manifest.toml` 權限控管：讀取 `audio.volume`（開機時間屬於系統資訊，不在音量卡面上顯示），
 //! 並透過授權 `open_uri` 派發白名單內部音訊控制動作（調整主音量、調整特定輸出裝置音量、
-//! 切換系統預設音訊輸出裝置、靜音切換、鎖定螢幕、工作管理員）。
+//! 靜音切換、鎖定螢幕、工作管理員）。
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
@@ -39,13 +39,6 @@ impl MixerDevice {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QuickStyle {
-    ControlCenter,
-    MixerFocus,
-    PowerDeck,
-}
-
 /// 音量與多輸出裝置混音器小工具。
 #[derive(Debug)]
 pub struct QuickActionsWidget {
@@ -54,8 +47,6 @@ pub struct QuickActionsWidget {
     devices: Vec<MixerDevice>,
     selected_idx: usize,
     volume_step: u8,
-    switch_windows_default: bool,
-    style: QuickStyle,
 }
 
 impl Default for QuickActionsWidget {
@@ -66,41 +57,12 @@ impl Default for QuickActionsWidget {
             devices: Vec::new(),
             selected_idx: 0,
             volume_step: 5,
-            switch_windows_default: true,
-            style: QuickStyle::ControlCenter,
         }
     }
 }
 
 impl QuickActionsWidget {
-    /// 格式化系統開機運行時間（例如 `已開機 2 天 4 小時` 或 `已開機 3 小時 20 分`）。
-    #[must_use]
-    pub fn format_uptime(secs: u64) -> String {
-        let days = secs / 86_400;
-        let hours = (secs % 86_400) / 3_600;
-        let mins = (secs % 3_600) / 60;
-        if days > 0 {
-            format!("已開機 {days} 天 {hours} 小時")
-        } else {
-            format!("已開機 {hours} 小時 {mins} 分")
-        }
-    }
-
-    /// 格式化極簡開機時間徽章（例如 `2d 04:15` 或 `6h 00m`）。
-    #[must_use]
-    pub fn format_uptime_compact(secs: u64) -> String {
-        let days = secs / 86_400;
-        let hours = (secs % 86_400) / 3_600;
-        let mins = (secs % 3_600) / 60;
-        if days > 0 {
-            format!("{days}d {hours:02}:{mins:02}")
-        } else {
-            format!("{hours}h {mins:02}m")
-        }
-    }
-
     fn apply_config(&mut self, config: &str) {
-        let prev_selected_id = self.selected_device().map(|d| d.id.clone());
         for line in config.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 let val = v.trim();
@@ -110,18 +72,8 @@ impl QuickActionsWidget {
                             self.volume_step = n.clamp(2, 20);
                         }
                     }
-                    "switch_windows_default" => {
-                        self.switch_windows_default = val == "true" || val == "1";
-                    }
                     "audio_devices_state" => {
-                        self.parse_devices_state(val, prev_selected_id.as_deref());
-                    }
-                    "display_style" => {
-                        self.style = match val {
-                            "mixer_focus" => QuickStyle::MixerFocus,
-                            "power_deck" => QuickStyle::PowerDeck,
-                            _ => QuickStyle::ControlCenter,
-                        };
+                        self.parse_devices_state(val);
                     }
                     _ => {}
                 }
@@ -129,7 +81,17 @@ impl QuickActionsWidget {
         }
     }
 
-    fn parse_devices_state(&mut self, raw: &str, preserve_id: Option<&str>) {
+    /// 解析宿主推送的裝置清單。空字串是宿主明確的「目前沒有任何輸出裝置」推送
+    /// （全部拔除／驅動重載）：清除清單並重置選取，避免幽靈裝置殘留；
+    /// 格式錯誤的推送（欄位不足）不視為空推送，保留舊清單。
+    /// 選取一律跟隨 Windows 預設裝置——卡面沒有獨立的選取 UI，
+    /// 「選取≡預設」是唯一的不變量（見 `active_output`）。
+    fn parse_devices_state(&mut self, raw: &str) {
+        if raw.trim().is_empty() {
+            self.devices.clear();
+            self.selected_idx = 0;
+            return;
+        }
         let parsed: Vec<MixerDevice> = raw
             .split(';')
             .filter_map(|entry| {
@@ -154,12 +116,6 @@ impl QuickActionsWidget {
 
         if !parsed.is_empty() {
             self.devices = parsed;
-            if let Some(pid) = preserve_id {
-                if let Some(pos) = self.devices.iter().position(|d| d.id == pid) {
-                    self.selected_idx = pos;
-                    return;
-                }
-            }
             self.selected_idx = self.devices.iter().position(|d| d.is_default).unwrap_or(0);
         }
     }
@@ -186,16 +142,20 @@ impl QuickActionsWidget {
                 return true;
             }
         }
+        let mut changed = false;
         if let Some(v) = self.volume_pct {
             let next = i16::from(v).saturating_add(i16::from(delta)).clamp(0, 100);
             self.volume_pct = Some(u8::try_from(next).unwrap_or(0));
             if delta > 0 {
                 self.muted = false;
             }
+            changed = true;
         }
+        // host action 一律送出（硬體可能真的變化），但只有進入過狀態變更分支
+        // 才回報「需要重繪」；完全沒有狀態時回報 false，避免無意義的重繪請求。
         let uri = format!("deskkit-action://audio/device-adjust?{delta}|");
         let _ = host_open_uri(&uri);
-        true
+        changed
     }
 
     fn toggle_device_mute(&mut self, idx: Option<usize>) -> bool {
@@ -248,6 +208,8 @@ impl Widget for QuickActionsWidget {
 
     fn on_action(&mut self, action_id: &str) -> bool {
         let step = i8::try_from(self.volume_step.clamp(2, 20)).unwrap_or(5);
+        // vol_down:<idx> / vol_up:<idx>：指定裝置的音量調整。目前卡面沒有對應按鈕
+        // （4×4／6×4 的裝置列各只有一顆靜音鍵），保留供未來裝置列的音量按鈕使用。
         if let Some(idx_str) = action_id.strip_prefix("vol_down:") {
             if let Ok(idx) = idx_str.parse::<usize>() {
                 return self.adjust_device(Some(idx), -step);
@@ -263,42 +225,10 @@ impl Widget for QuickActionsWidget {
                 return self.toggle_device_mute(Some(idx));
             }
         }
-        if let Some(idx_str) = action_id.strip_prefix("select_device:") {
-            if let Ok(idx) = idx_str.parse::<usize>() {
-                if let Some(dev) = self.devices.get(idx) {
-                    self.selected_idx = idx;
-                    if self.switch_windows_default {
-                        let _ = host_open_uri(&format!(
-                            "deskkit-action://audio/set-default?{}",
-                            dev.id
-                        ));
-                    }
-                    return true;
-                }
-            }
-        }
-
         match action_id {
             "toggle_mute" => self.toggle_device_mute(None),
             "vol_down" => self.adjust_device(None, -step),
             "vol_up" => self.adjust_device(None, step),
-            "next_device" => {
-                if self.devices.len() > 1 {
-                    self.selected_idx = (self.selected_idx + 1) % self.devices.len();
-                    if self.switch_windows_default {
-                        if let Some(dev) = self.devices.get(self.selected_idx) {
-                            let _ = host_open_uri(&format!(
-                                "deskkit-action://audio/set-default?{}",
-                                dev.id
-                            ));
-                        }
-                    }
-                    true
-                } else {
-                    let _ = host_open_uri("deskkit-action://audio/refresh-devices");
-                    false
-                }
-            }
             "refresh_devices" => {
                 let _ = host_open_uri("deskkit-action://audio/refresh-devices");
                 false
@@ -423,6 +353,10 @@ impl QuickActionsWidget {
     fn active_output(&self) -> ActiveOutput {
         let (vol_pct, muted, name) = if let Some(dev) = self.selected_device() {
             (Some(dev.volume_pct), dev.muted, dev.name.clone())
+        } else if self.volume_pct.is_none() {
+            // 無裝置清單且無任何音訊遙測：五態中的「等待資料」——hero 數字仍顯示
+            // "--"，不以 0 或空值冒充（與 memory／storage 小工具的典範一致）。
+            (None, self.muted, "等待資料".to_string())
         } else {
             (self.volume_pct, self.muted, "主輸出".to_string())
         };
@@ -681,7 +615,7 @@ impl QuickActionsWidget {
     /// 4×2：標題「音量」與裝置名稱副標貼頂，大數字、按鈕與音量條貼底。
     fn render_medium(&self) -> UiNode {
         let out = self.active_output();
-        // 卡面常駐按鈕只留「− / 靜音 / +」三顆；切換輸出裝置不上卡面（動作仍保留）
+        // 卡面常駐按鈕只留「− / 靜音 / +」三顆；主輸出指向哪台裝置由 Windows 預設裝置決定
         let mut hero = vec![Self::hero_text(&out, 40.0), UiNode::Spacer];
         hero.extend(Self::volume_buttons(&out));
 
@@ -930,7 +864,9 @@ mod tests {
 
     /// 4x4 / 6x4：標題「音量」（有裝置清單時不帶裝置名稱副標）、靜音鍵圖示反映狀態、沒有鎖定鈕。
     fn assert_volume_header_and_mute_icons(w: &mut QuickActionsWidget) {
-        // 4x4 / 6x4：標題為「音量」；靜音鍵圖示反映狀態
+        // 呼叫端已用 `toggle_mute` 靜音主輸出（d1，即 Windows 預設裝置）：
+        // 先還原 d1、再靜音 d2，驗證各列靜音鍵圖示反映各自裝置的狀態
+        assert!(w.on_action("toggle_mute:0"));
         assert!(w.on_action("toggle_mute:1"));
         for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
             let flat = w
@@ -1076,14 +1012,9 @@ mod tests {
         };
         assert!(w.on_telemetry(&batch));
         assert!(!w.on_telemetry(&batch));
-        assert_eq!(
-            QuickActionsWidget::format_uptime(90_060),
-            "已開機 1 天 1 小時"
-        );
 
-        assert!(w.on_action("next_device"));
         assert!(w.on_action("vol_up"));
-        assert!(w.on_action("toggle_mute"));
+        assert!(w.on_action("toggle_mute")); // 靜音主輸出（即 Windows 預設裝置）
         assert!(w.on_action("vol_down:0"));
         assert!(!w.on_action("lock_pc"));
 
@@ -1113,7 +1044,6 @@ mod tests {
         }
         // 不在卡面上的動作仍保留行為
         assert!(w.on_action("vol_up:1"));
-        assert!(w.on_action("select_device:0"));
         assert!(!w.on_action("refresh_devices"));
         assert!(!w.on_action("open_taskmgr"));
 
@@ -1310,5 +1240,141 @@ mod tests {
             deskkit_sdk::FlatNodeKind::Text { content, color: SemanticColor::Secondary, .. }
                 if content == "Realtek Audio"
         )));
+    }
+
+    /// P2-3 五態：未收到任何音訊遙測且無裝置清單時，卡面以「等待資料」說明狀態，
+    /// hero 數字保持 "--"（與 memory／storage 典範一致），不得用 0 或空值冒充。
+    #[test]
+    fn waiting_state_shows_placeholder_not_zero() {
+        let w = QuickActionsWidget::default();
+        for size in [
+            WidgetSize::Small2x2,
+            WidgetSize::Medium4x2,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ] {
+            let flat = w
+                .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+                .to_flat_nodes();
+            let mut values = Vec::new();
+            for n in &flat {
+                match &n.kind {
+                    deskkit_sdk::FlatNodeKind::Text { content, .. } => {
+                        values.push(content.clone());
+                    }
+                    deskkit_sdk::FlatNodeKind::ArcGauge { value_text, .. } => {
+                        values.push(value_text.clone());
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                values.iter().any(|v| v == "等待資料"),
+                "{size:?} 應顯示「等待資料」"
+            );
+            assert!(values.iter().any(|v| v == "--"), "{size:?} hero 應保持 --");
+            assert!(
+                !values.iter().any(|v| v == "主輸出"),
+                "{size:?} 不得顯示「主輸出」fallback"
+            );
+        }
+    }
+
+    /// P2-4：空字串是宿主明確的「無輸出裝置」推送（全部拔除／驅動重載）——
+    /// 清除清單並回落「等待資料」；格式錯誤的推送不視為空推送，保留舊清單。
+    #[test]
+    fn empty_device_push_clears_list_malformed_push_keeps_it() {
+        let mut w = QuickActionsWidget::default();
+        assert!(
+            w.on_init("audio_devices_state = d1|Realtek Audio|82|0|1;d2|AirPods Pro|55|0|0")
+                .is_ok()
+        );
+        let texts = |w: &QuickActionsWidget| -> Vec<String> {
+            w.on_render(&FrameContext::for_size(
+                WidgetSize::Small2x2,
+                ThemeMode::Dark,
+                1.0,
+            ))
+            .to_flat_nodes()
+            .into_iter()
+            .filter_map(|n| match n.kind {
+                deskkit_sdk::FlatNodeKind::Text { content, .. } => Some(content),
+                _ => None,
+            })
+            .collect()
+        };
+
+        // 格式錯誤（欄位不足）：不視為空推送，保留舊清單
+        assert!(
+            w.on_config_changed("audio_devices_state = broken-entry")
+                .is_ok()
+        );
+        assert!(texts(&w).iter().any(|t| t == "Realtek Audio"));
+
+        // 空推送：所有輸出裝置消失——清除清單，副標回落「等待資料」
+        assert!(w.on_config_changed("audio_devices_state = ").is_ok());
+        let after = texts(&w);
+        assert!(!after.iter().any(|t| t == "Realtek Audio"));
+        assert!(!after.iter().any(|t| t == "AirPods Pro"));
+        assert!(after.iter().any(|t| t == "等待資料"));
+    }
+
+    /// P3-4：卡面沒有獨立的選取 UI——selected 跟隨 Windows 預設裝置；
+    /// 清單重推後主輸出與副標跟隨新的預設裝置，不再釘住舊選取。
+    #[test]
+    fn selection_follows_windows_default_after_repush() {
+        let mut w = QuickActionsWidget::default();
+        assert!(
+            w.on_init("audio_devices_state = d1|Realtek Audio|50|0|1;d2|AirPods Pro|60|0|0")
+                .is_ok()
+        );
+        let texts = |w: &QuickActionsWidget| -> Vec<String> {
+            w.on_render(&FrameContext::for_size(
+                WidgetSize::Small2x2,
+                ThemeMode::Dark,
+                1.0,
+            ))
+            .to_flat_nodes()
+            .into_iter()
+            .filter_map(|n| match n.kind {
+                deskkit_sdk::FlatNodeKind::Text { content, .. } => Some(content),
+                _ => None,
+            })
+            .collect()
+        };
+        assert!(texts(&w).iter().any(|t| t == "Realtek Audio"));
+        assert!(!texts(&w).iter().any(|t| t == "AirPods Pro"));
+
+        // 系統預設裝置從 d1 換到 d2：重推後主輸出跟隨 d2
+        assert!(
+            w.on_config_changed(
+                "audio_devices_state = d1|Realtek Audio|50|0|0;d2|AirPods Pro|60|0|1"
+            )
+            .is_ok()
+        );
+        let after = texts(&w);
+        assert!(after.iter().any(|t| t == "AirPods Pro"));
+        assert!(!after.iter().any(|t| t == "Realtek Audio"));
+    }
+
+    /// P3-3：完全沒有狀態（無遙測、無裝置）時，音量調整回報「不需要重繪」（false）；
+    /// 收到遙測後才回報 true。靜音切換本身會翻轉狀態，仍回報 true。
+    #[test]
+    fn volume_adjust_reports_change_only_when_state_exists() {
+        let mut w = QuickActionsWidget::default();
+        assert!(!w.on_action("vol_up"));
+        assert!(!w.on_action("vol_down"));
+        assert!(w.on_action("toggle_mute"));
+
+        let batch = MaskedTelemetryBatch {
+            timestamp_ms: 1,
+            audio: Some(AudioSnapshot {
+                volume_pct: 50,
+                muted: false,
+            }),
+            ..MaskedTelemetryBatch::default()
+        };
+        assert!(w.on_telemetry(&batch));
+        assert!(w.on_action("vol_up"));
     }
 }

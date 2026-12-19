@@ -10021,14 +10021,14 @@ fn inject_audio_devices(
 ) {
     if pkg.manifest.has_telemetry_permission("audio.volume") {
         let devs = enumerate_audio_output_devices();
-        if !devs.is_empty() {
-            config_values.insert(
-                "audio_devices_state".to_string(),
-                serialize_audio_devices_state(&devs),
-            );
-            let kv = serialize_config_kv(config_values);
-            let _ = sandbox.on_config_changed(&kv);
-        }
+        // 空清單也要推送（明確的「目前沒有輸出裝置」狀態）：小工具收到空字串會清除
+        // 殘留的幽靈裝置；若只在非空時推送，拔光所有裝置後舊清單會永遠留在卡面上。
+        config_values.insert(
+            "audio_devices_state".to_string(),
+            serialize_audio_devices_state(&devs),
+        );
+        let kv = serialize_config_kv(config_values);
+        let _ = sandbox.on_config_changed(&kv);
     }
 }
 
@@ -10630,15 +10630,14 @@ fn dodge_overlapping_desktop_icons(
 /// 讀取系統最新音訊輸出端點清單並即時推送回小工具（供音量與混音器毫秒級同步硬體狀態）。
 fn sync_audio_devices_into_widget(widget: &mut ActiveWidget) {
     let devs = enumerate_audio_output_devices();
-    if !devs.is_empty() {
-        widget.config_values.insert(
-            "audio_devices_state".to_string(),
-            serialize_audio_devices_state(&devs),
-        );
-        let kv = serialize_config_kv(&widget.config_values);
-        let _ = widget.sandbox.on_config_changed(&kv);
-        widget.dirty = true;
-    }
+    // 空清單也推送：小工具據此清除幽靈裝置並回落「等待資料」（見 `parse_devices_state`）。
+    widget.config_values.insert(
+        "audio_devices_state".to_string(),
+        serialize_audio_devices_state(&devs),
+    );
+    let kv = serialize_config_kv(&widget.config_values);
+    let _ = widget.sandbox.on_config_changed(&kv);
+    widget.dirty = true;
 }
 
 fn persist_widget_positions(

@@ -91,6 +91,10 @@ pub struct WeatherWidget {
     last_request_ms: u64,
     /// 最近一次同步失敗（逾時未回應，或回傳資料畸形）。
     last_failed: bool,
+    /// 最近一次已套用的 `weather_live_state` wire 內容：宿主重推完整設定（管理中心變更、
+    /// 時區變更）且內容相同、尚無待回應請求時跳過重新解析，
+    /// 以免清除「已過期」標記與 5 分鐘重試節奏（見 `apply_config`）。
+    last_wire: String,
     /// 宿主本地時鐘（每次 `on_wakeup` 更新）。
     clock_ms: u64,
     /// 本機相對 UTC 的分鐘偏移（換算「今天」是哪一天用）
@@ -113,6 +117,7 @@ impl Default for WeatherWidget {
             sync_requested: false,
             last_request_ms: 0,
             last_failed: false,
+            last_wire: String::new(),
             clock_ms: 0,
             local_offset_minutes: DEFAULT_OFFSET_MINUTES,
         }
@@ -144,7 +149,9 @@ impl WeatherWidget {
         match self.unit {
             TempUnit::Celsius => format!("{celsius}°"),
             TempUnit::Fahrenheit => {
-                let f = ((celsius * 9) + 2) / 5 + 32;
+                // 朝最近整數取捨（floor 語意）：整數除法朝零截斷會讓負溫一律偏高 1°F
+                //（如 −10°C 精確值為 14°F，`(celsius * 9 + 2) / 5` 會得到 15）
+                let f = (celsius * 9 + 2).div_euclid(5) + 32;
                 format!("{f}°")
             }
         }
@@ -185,7 +192,13 @@ impl WeatherWidget {
                         self.show_details = val == "true" || val == "1";
                     }
                     "weather_live_state" if !val.is_empty() => {
-                        self.parse_live_state(val);
+                        // 無待回應請求且內容相同：宿主重推完整設定（管理中心變更、時區變更），
+                        // 不重新解析——保留「已過期」標記與 5 分鐘重試節奏；
+                        // 有待回應請求時照常解析（可能是同步回應，即使 wire 與上次相同）
+                        if val != self.last_wire || self.sync_requested {
+                            self.last_wire = val.to_string();
+                            self.parse_live_state(val);
+                        }
                     }
                     _ => {}
                 }
@@ -987,8 +1000,10 @@ impl Widget for WeatherWidget {
     fn on_action(&mut self, action_id: &str) -> bool {
         match action_id {
             "sync_weather" => {
+                // 點按當下無任何可見內容改變（同步狀態顯示為「等待資料」或原狀態，
+                // 與 ai-usage 的 `fetch_now` 一致）；宿主 action 照常送達
                 self.trigger_sync();
-                true
+                false
             }
             "toggle_unit" => {
                 self.unit = match self.unit {
@@ -1524,10 +1539,84 @@ mod tests {
                 if content == "[sun]" && (*size - FORECAST_ICON_SIZE).abs() < 0.01
         )));
 
-        assert!(w.on_action("sync_weather"));
+        // 點按同步當下無可見內容改變：回傳 false（宿主 action 仍送達）
+        assert!(!w.on_action("sync_weather"));
         assert!(w.on_action("toggle_unit"));
         assert_eq!(w.format_temp(20), "68°");
         assert!(w.on_action("cycle_style"));
+    }
+
+    /// 華氏換算對負溫採最近整數取捨（floor 語意），不朝零截斷：
+    /// −50°C→−58°、−40°C→−40°、−10°C→14°、−5°C→23°、−3°C→27°、−1°C→30°、
+    /// 0°C→32°、1°C→34°、21°C→70°。
+    #[test]
+    fn fahrenheit_negative_temps_round_correctly() {
+        let mut w = WeatherWidget::default();
+        w.on_init("unit = fahrenheit").expect("init");
+        for (celsius, expected) in [
+            (-50, -58),
+            (-40, -40),
+            (-10, 14),
+            (-5, 23),
+            (-3, 27),
+            (-1, 30),
+            (0, 32),
+            (1, 34),
+            (21, 70),
+        ] {
+            assert_eq!(
+                w.format_temp(celsius),
+                format!("{expected}°"),
+                "{celsius}°C"
+            );
+        }
+    }
+
+    /// 宿主重推完整設定（管理中心變更、時區變更）且 wire 內容相同、尚無待回應請求時：
+    /// 不重新解析——「已過期」標記與 5 分鐘重試節奏保留；
+    /// 有待回應請求時照常解析（視為同步回應）。
+    #[test]
+    fn config_repush_with_same_wire_preserves_failure_state() {
+        let mut w = live_widget();
+        assert_eq!(w.sync_state(), SyncState::Ready);
+
+        // 一次同步失敗（畸形 wire）：保留資料並標記「已過期」
+        assert!(
+            w.on_config_changed("weather_live_state = 東京|21|20")
+                .is_ok()
+        );
+        assert_eq!(w.sync_state(), SyncState::Stale);
+        assert_eq!(w.retry_interval_ms(), RETRY_INTERVAL_MS);
+
+        // 宿主重推完整設定（含相同 wire、無待回應請求）：失敗態不被清除
+        assert!(
+            w.on_config_changed("city = 東京\nunit = celsius\nweather_live_state = 東京|21|20")
+                .is_ok()
+        );
+        assert!(w.last_failed, "相同 wire 的重推不得清除失敗標記");
+        assert_eq!(w.sync_state(), SyncState::Stale);
+        assert_eq!(w.retry_interval_ms(), RETRY_INTERVAL_MS);
+
+        // 有待回應請求時，即使 wire 與上次相同也照常解析（視為同步回應）
+        w.trigger_sync();
+        assert!(w.sync_requested);
+        assert!(
+            w.on_config_changed(&format!("weather_live_state = {LIVE_WIRE_3D}"))
+                .is_ok()
+        );
+        assert!(!w.last_failed, "同步回應應清除失敗標記");
+        assert_eq!(w.sync_state(), SyncState::Ready);
+        assert!(!w.sync_requested);
+
+        // 再次同步：相同 wire 在待回應狀態下仍被解析（回應內容可能恰好相同）
+        w.trigger_sync();
+        assert!(w.sync_requested);
+        assert!(
+            w.on_config_changed(&format!("weather_live_state = {LIVE_WIRE_3D}"))
+                .is_ok()
+        );
+        assert!(!w.sync_requested, "待回應中的相同 wire 應被解析");
+        assert_eq!(w.sync_state(), SyncState::Ready);
     }
 
     /// 首次即時同步完成前：所有尺寸都顯示明確的「等待資料」狀態——

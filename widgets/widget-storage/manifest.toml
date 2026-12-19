@@ -59,3 +59,9 @@ mirrors_setting = "display_style"
 label = "切換顯示風格"
 button_label = "切換"
 description = "在圓環、條狀清單與極簡格狀之間輪替"
+
+[[actions]]
+id = "next_drive"
+label = "切換磁碟"
+button_label = "切換"
+description = "在多個本機磁碟之間切換要顯示的磁碟"

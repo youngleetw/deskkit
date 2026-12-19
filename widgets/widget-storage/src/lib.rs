@@ -52,7 +52,8 @@ const ACTION_MIRRORED_KEYS: &[&str] = &["show_free", "display_style"];
 const USED_LABEL: &str = "已使用";
 
 /// 磁碟遙測分段連續缺席的門檻次數：超過時保留舊資料並標記「無法取得」（`DESIGN_SYSTEM` §7「錯誤降級」）。
-/// 遙測約 30 秒推送一次，3 次約 90 秒，足以區分短暫缺席與資料源故障。
+/// 宿主約每秒推送一次遙測，磁碟分段自首拍即存在、缺席計數以秒計：
+/// 3 次約 3 秒，足以區分短暫缺席與資料源故障（生產環境實質上不可達，純屬防禦）。
 const DEGRADED_MISSING_STREAK: u32 = 3;
 
 impl StorageWidget {
@@ -155,12 +156,17 @@ impl Widget for StorageWidget {
         // 第一次收到磁碟分段（哪怕清單是空的）：空狀態文案從「等待資料」換成實際狀態
         let first_disk = !self.disk_seen;
         self.disk_seen = true;
+        // 重繪閘門對齊顯示粒度：卡面以 GB／TB 整數與整數百分比呈現，0.5 pct 死區在大容量
+        // 磁碟上（0.5% 動輒數 GB）會讓可見文字落後一拍；比對格式化後的字串與顯示同粒度，
+        // 可見內容有任何變化都會重繪，數值不變時仍然不重繪。
         let changed = self.volumes.len() != disk.volumes.len()
-            || self
-                .volumes
-                .iter()
-                .zip(&disk.volumes)
-                .any(|(a, b)| a.mount != b.mount || (a.used_pct - b.used_pct).abs() >= 0.5);
+            || self.volumes.iter().zip(&disk.volumes).any(|(a, b)| {
+                a.mount != b.mount
+                    || Self::format_bytes(a.used_bytes) != Self::format_bytes(b.used_bytes)
+                    || Self::format_bytes(a.free_bytes) != Self::format_bytes(b.free_bytes)
+                    || Self::format_bytes(a.total_bytes) != Self::format_bytes(b.total_bytes)
+                    || Self::used_pct_text(a) != Self::used_pct_text(b)
+            });
         if changed {
             self.volumes.clone_from(&disk.volumes);
             if !self.volumes.is_empty() {
@@ -366,7 +372,7 @@ fn drive_title(vol: &DiskVolumeSnapshot) -> String {
 }
 
 impl StorageWidget {
-    /// 空／載入中狀態的文案：`(主文字, 次要說明)`。
+    /// 空／載入中狀態的文案：`(標題, 說明)`，兩行皆為次要色。
     ///
     /// 2×2 內容寬只有 128 DIP，說明文字一律控制在單行以內（全形字約 1 個字級寬）。
     fn empty_message(reason: StorageEmptyReason) -> (&'static str, &'static str) {
@@ -377,8 +383,8 @@ impl StorageWidget {
     }
 
     /// 空／載入中狀態（見 [`Self::empty_reason`]）：標題照常，其下剩餘區域垂直置中顯示
-    /// 主文字（13 DIP / 600）與次要色說明（2×2 為 11 DIP、其餘 12 DIP）；
-    /// 四個尺寸同一版面結構，不用 0 或裸「--」冒充資料。
+    /// 兩行次要色說明（2×2 為 11 DIP、其餘 12 DIP）；等待狀態與 widget-weather 一致，
+    /// 不以主色標題冒充資料。四個尺寸同一版面結構，不用 0 或裸「--」冒充資料。
     fn render_empty_state(&self, size: WidgetSize) -> UiNode {
         let (headline, detail) = Self::empty_message(self.empty_reason());
         let detail_size = if matches!(size, WidgetSize::Small2x2) {
@@ -392,14 +398,7 @@ impl StorageWidget {
             children: vec![
                 title_text("儲存空間"),
                 UiNode::Spacer,
-                centered(UiNode::Text {
-                    content: headline.to_string(),
-                    size: 13.0,
-                    weight: 600,
-                    color: SemanticColor::Primary,
-                    tabular_nums: false,
-                    ellipsis: true,
-                }),
+                centered(UiNode::caption(headline, detail_size, false)),
                 centered(UiNode::caption(detail, detail_size, false)),
                 UiNode::Spacer,
             ],
