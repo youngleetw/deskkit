@@ -37,6 +37,10 @@ pub enum ButtonStyle {
 
 /// 拆出按鈕圖示名稱與樣式後綴：`"play:primary"` → `(Some("play"), Primary)`；
 /// 純文字主要按鈕寫 `":primary"` → `(None, Primary)`。
+///
+/// 注意：此路徑不驗證名稱——未知的圖示名稱在繪製分派鏈末端無聲跳過，按鈕降級為僅顯示標籤；
+/// `Image` 的 `icon:<名稱>` 路徑則會畫出沒有圖形的淡色徽章。行內 `[圖示]` 路徑（[`split_inline_icon`]）
+/// 不同：它以 [`is_supported_icon`] 驗證，不支援時退回純文字。
 #[must_use]
 pub fn button_style(icon: Option<&str>) -> (Option<&str>, ButtonStyle) {
     let Some(name) = icon else {

@@ -152,7 +152,7 @@ flowchart TD
 
 ## 7. 重構路線圖（按投報比排序）
 
-### Wave A（本任務 Phase 2 執行，低风险）
+### Wave A（本任務 Phase 2 執行，低風險）
 1. 文件漂移修正（§5.2、§6）：`SDK_GUIDE.md`、`WIDGET_DEVELOPMENT.md`、`ROADMAP_AND_PROGRESS.md`、`component_host.rs` 檔頭。
 2. 死碼清理（§4 完整清單 + 移除理由）。
 3. `docs/DESIGN_SYSTEM.md` 落地 + SDK 文件引用（UI/UX 組交付）。

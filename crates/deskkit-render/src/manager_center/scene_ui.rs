@@ -905,7 +905,9 @@ impl WindowRuntime<'_, '_> {
             self.refresh_from_host();
         }
         if let Some(text) = banner {
-            self.ui.status_banner = Some(text);
+            self.ui.status_banner = Some(text.clone());
+            // 伴隨情境復原的橫幅：只有復原到期且橫幅未被其後動作改寫時才收回。
+            self.ui.undo_banner = Some(text);
         }
         true
     }

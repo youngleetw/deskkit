@@ -979,6 +979,43 @@ fn should_expire_undo(
     now >= until && (left_origin || active_tab != origin_tab)
 }
 
+/// 所有復原狀態到期後：只收回伴隨該筆復原的橫幅——其後若已有其他動作改寫了
+/// `status_banner`，就保留新橫幅；來源記錄與復原狀態一起清除。
+fn clear_expired_undo_banner(ui: &mut ManagerUiState) {
+    if ui.status_banner.as_deref() == ui.undo_banner.as_deref() {
+        ui.status_banner = None;
+    }
+    ui.undo_banner = None;
+}
+
+/// 重新整理期間保留的進行中互動狀態（同意面板捲動、按壓追蹤、拖曳中的滑桿、列內改名）：
+/// `refresh_from_host` 重建 `ManagerUiState` 前取出、重建後原樣還原，避免進行中的操作被重置。
+struct TransientInteraction {
+    consent_scroll: f32,
+    press: PressTracker,
+    dragging_slider: Option<(ToneTarget, ToneSliderKind, D2D_RECT_F)>,
+    slider_dirty: bool,
+    inline_edit: Option<InlineEditState>,
+}
+
+fn take_transient_interaction(ui: &mut ManagerUiState) -> TransientInteraction {
+    TransientInteraction {
+        consent_scroll: ui.consent_scroll,
+        press: std::mem::take(&mut ui.press),
+        dragging_slider: ui.dragging_slider.take(),
+        slider_dirty: ui.slider_dirty,
+        inline_edit: ui.inline_edit.take(),
+    }
+}
+
+fn restore_transient_interaction(ui: &mut ManagerUiState, interaction: TransientInteraction) {
+    ui.consent_scroll = interaction.consent_scroll;
+    ui.press = interaction.press;
+    ui.dragging_slider = interaction.dragging_slider;
+    ui.slider_dirty = interaction.slider_dirty;
+    ui.inline_edit = interaction.inline_edit;
+}
+
 #[derive(Debug, Clone)]
 struct HitZone {
     id: HitId,
@@ -1356,6 +1393,9 @@ struct ManagerUiState {
     /// 宿主背景工作進行中時的說明；期間停用安裝與匯出按鈕
     busy_task: Option<String>,
     status_banner: Option<String>,
+    /// 伴隨目前這筆復原的橫幅文字：復原到期時只有 `status_banner` 仍是這段文字才收回，
+    /// 避免誤收其後其他動作寫入的橫幅。
+    undo_banner: Option<String>,
     /// 剛安裝完成的回饋（說明列的綠色勾號、標出新的那一列）
     install_feedback: Option<InstallFeedback>,
     /// 「關於 DeskKit」顯示的版本（只有預覽會指定）
@@ -1670,6 +1710,7 @@ impl ManagerUiState {
             autostart: input.autostart.clone(),
             busy_task: None,
             status_banner: None,
+            undo_banner: None,
             install_feedback: None,
             about_version: None,
             update_prev: None,
@@ -3435,6 +3476,7 @@ impl WindowRuntime<'_, '_> {
     }
 
     /// 套件清單改變後向宿主索取最新的小工具清單，並保留目前分頁與狀態列訊息。
+    #[allow(clippy::too_many_lines)]
     fn refresh_from_host(&mut self) {
         let mut fresh: Option<ManagerCenterInput> = None;
         let _ = (self.on_event)(ManagerHostEvent::Refresh(&mut fresh));
@@ -3464,17 +3506,24 @@ impl WindowRuntime<'_, '_> {
             self.ui.active_tab
         };
         let banner = self.ui.status_banner.take();
+        // 安裝完成的回饋（FP-33）：安裝本身就會觸發重新整理，須跨重新整理保留，
+        // 否則 `poll_host_task` 設立的回饋會被 `from_input` 抹掉而永遠看不到。
+        let install_feedback = self.ui.install_feedback.take();
         let busy = self.ui.busy_task.take();
         let undo = self.ui.undo.take();
         let undo_category = self.ui.undo_category.take();
         let undo_font = self.ui.undo_font.take();
         let undo_layout = self.ui.undo_layout.take();
+        let undo_banner = self.ui.undo_banner.take();
         let scenes = std::mem::take(&mut self.ui.scenes);
         // 「+」的連按防護與目前的滑過狀態：重新整理後保留（否則連按兩下的第二下會再放一個）
         let last_instance_add = self.ui.last_instance_add;
         let hovered = self.ui.hovered.take();
         let font_links_expanded = self.ui.font_links_expanded;
         let consent = self.ui.consent.take();
+        // 進行中的操作狀態：與已保留的 `consent`、`inline_hwnd` 一致，重新整理不重置，
+        // 避免拖曳中的滑桿、列內改名或同意面板捲動被重置。
+        let interaction = take_transient_interaction(&mut self.ui);
         let sidebar_scroll = self.ui.sidebar_scroll;
         let content_scroll = self.ui.content_scroll;
         let focus = std::mem::take(&mut self.ui.focus);
@@ -3508,16 +3557,19 @@ impl WindowRuntime<'_, '_> {
         }
         self.ui = ManagerUiState::from_input(&input, false, tab);
         self.ui.status_banner = banner;
+        self.ui.install_feedback = install_feedback;
         self.ui.busy_task = busy;
         self.ui.undo = undo.map(|u| rebase_instance_undo(u, tab));
         self.ui.undo_category = undo_category;
         self.ui.undo_font = undo_font;
         self.ui.undo_layout = undo_layout;
+        self.ui.undo_banner = undo_banner;
         self.ui.scenes = scenes;
         self.ui.last_instance_add = last_instance_add;
         self.ui.hovered = hovered;
         self.ui.font_links_expanded = font_links_expanded;
         self.ui.consent = consent;
+        restore_transient_interaction(&mut self.ui, interaction);
         self.ui.sidebar_scroll = sidebar_scroll;
         if tab == MANAGER_TAB_GALLERY || tab == MANAGER_TAB_APPEARANCE {
             self.ui.content_scroll = content_scroll;
@@ -3550,6 +3602,7 @@ impl WindowRuntime<'_, '_> {
         self.ui.undo_font = None;
         self.ui.undo_layout = None;
         self.ui.scenes.undo = None;
+        self.ui.undo_banner = None;
     }
 
     /// 復原期限已過（且已離開原分頁）時收起「復原」按鈕與訊息；有改變時回傳 `true`（需要重繪）。
@@ -3645,7 +3698,7 @@ impl WindowRuntime<'_, '_> {
             && self.ui.undo_layout.is_none()
             && self.ui.scenes.undo.is_none()
         {
-            self.ui.status_banner = None;
+            clear_expired_undo_banner(&mut self.ui);
         }
         changed
     }
@@ -3951,6 +4004,7 @@ impl WindowRuntime<'_, '_> {
                     until: Instant::now() + UNDO_REMOVAL_WINDOW,
                 });
                 self.ui.status_banner = Some("已重新排列小工具".to_string());
+                self.ui.undo_banner = self.ui.status_banner.clone();
                 live_changed = true;
             }
             // 載入失敗列的「重新安裝…」與「安裝套件」延遲至 WndProc 外開啟資料夾選擇器（A1：零重入別名且桌面不停住）
@@ -4147,6 +4201,7 @@ impl WindowRuntime<'_, '_> {
                     }
                     self.clear_all_undos();
                     self.ui.status_banner = Some(format!("已解除安裝「{name}」"));
+                    self.ui.undo_banner = self.ui.status_banner.clone();
                     self.ui.undo = Some(PendingUndo {
                         widget_id: id,
                         name,
@@ -4634,6 +4689,7 @@ impl WindowRuntime<'_, '_> {
         }
         self.clear_all_undos();
         self.ui.status_banner = Some(format!("已刪除自訂類別「{}」", removed_cat.name));
+        self.ui.undo_banner = self.ui.status_banner.clone();
         self.ui.undo_category = Some(PendingCategoryUndo {
             category: removed_cat,
             affected_widget_ids,
@@ -4870,6 +4926,7 @@ impl WindowRuntime<'_, '_> {
         } else {
             format!("已移除字型「{fam}」")
         });
+        self.ui.undo_banner = self.ui.status_banner.clone();
         true
     }
 
@@ -5208,6 +5265,7 @@ impl WindowRuntime<'_, '_> {
         let widget_id = entry.instance_key.clone();
         self.clear_all_undos();
         self.ui.status_banner = Some(format!("已從桌面移除「{name}」"));
+        self.ui.undo_banner = self.ui.status_banner.clone();
         self.ui.undo = Some(PendingUndo {
             widget_id,
             name,
@@ -6065,6 +6123,7 @@ fn preview_ui_state(
             .find(|w| &w.manifest.widget.id == id)
             .map_or_else(|| id.clone(), |w| w.manifest.widget.name.clone());
         ui.status_banner = Some(format!("已解除安裝「{name}」"));
+        ui.undo_banner = ui.status_banner.clone();
         ui.undo = Some(PendingUndo {
             widget_id: id.clone(),
             name,
@@ -6075,6 +6134,7 @@ fn preview_ui_state(
     }
     if let Some(fam) = &overlay.undo_font_family {
         ui.status_banner = Some(format!("已移除字型「{fam}」（7 個小工具改用系統預設）"));
+        ui.undo_banner = ui.status_banner.clone();
         ui.undo_font = Some(PendingFontUndo {
             entry: ImportedFontEntry {
                 file_name: "inter-preview.ttf".to_string(),
@@ -14980,6 +15040,54 @@ default = "true"
             MANAGER_TAB_PACKAGES,
             until,
         ));
+    }
+
+    #[test]
+    fn expired_undo_only_retracts_the_banner_it_set() {
+        let input = ManagerCenterInput {
+            theme: ThemeMode::Dark,
+            theme_follows_system: false,
+            system_light: false,
+            system_high_contrast: false,
+            high_contrast_palette: None,
+            show_welcome: false,
+            initial_widget_id: None,
+            pending_consent: None,
+            locked: false,
+            hidden_all: false,
+            sonoma_fade: false,
+            accent_follows_system: true,
+            topology_summary: String::new(),
+            health_summary: String::new(),
+            wireless_summary: String::new(),
+            widgets: Vec::new(),
+            removed_bundled_count: 0,
+            autostart: AutostartView::default(),
+            widget_tone: WidgetToneConfig::default(),
+            custom_categories: Vec::new(),
+            widget_font: String::new(),
+            imported_fonts: Vec::new(),
+            fonts_dir: None,
+            window_size_dip: None,
+            stacks: Vec::new(),
+            stack_undo: None,
+            recovery_notice: None,
+            update: ManagerUpdateView::default(),
+            notify: ManagerNotifyView::default(),
+        };
+        let mut ui = ManagerUiState::from_input(&input, false, MANAGER_TAB_GALLERY);
+        // 橫幅仍是這筆復原自己寫的：到期一併收回
+        ui.status_banner = Some("已解除安裝「時鐘」".to_string());
+        ui.undo_banner = Some("已解除安裝「時鐘」".to_string());
+        clear_expired_undo_banner(&mut ui);
+        assert!(ui.status_banner.is_none());
+        assert!(ui.undo_banner.is_none());
+        // 橫幅已被其後的動作改寫：到期時保留新橫幅，只清除來源記錄
+        ui.status_banner = Some("已將類別改名為「常用」".to_string());
+        ui.undo_banner = Some("已解除安裝「時鐘」".to_string());
+        clear_expired_undo_banner(&mut ui);
+        assert_eq!(ui.status_banner.as_deref(), Some("已將類別改名為「常用」"));
+        assert!(ui.undo_banner.is_none());
     }
 
     #[test]

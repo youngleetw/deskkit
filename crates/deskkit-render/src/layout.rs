@@ -207,26 +207,26 @@ pub enum PrimitiveKind {
 #[derive(Debug, Default)]
 pub struct FrameDiffCache {
     last_nodes: Option<Vec<FlatUiNode>>,
-    last_dims: (u32, u32),
+    /// 上一幀尺寸 (DIP)；`dip_dimensions` 為確定性 const 計算，直接以 f32 精確比較，
+    /// 避免小數縮放下 <0.5 DIP 的真實調整被整數捨入掩蓋。
+    last_dims: (f32, f32),
 }
 
 impl FrameDiffCache {
     /// 判斷扁平化節點與尺寸是否與上一幀相同；相同則回傳 `false` 跳過重繪。
     #[must_use]
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn needs_redraw_flat(
         &mut self,
         nodes: &[FlatUiNode],
         width_dip: f32,
         height_dip: f32,
     ) -> bool {
-        let dims = (width_dip.round() as u32, height_dip.round() as u32);
-        let unchanged =
-            self.last_dims == dims && self.last_nodes.as_deref().is_some_and(|prev| prev == nodes);
+        let unchanged = self.last_dims == (width_dip, height_dip)
+            && self.last_nodes.as_deref().is_some_and(|prev| prev == nodes);
         if unchanged {
             return false;
         }
-        self.last_dims = dims;
+        self.last_dims = (width_dip, height_dip);
         self.last_nodes = Some(nodes.to_vec());
         true
     }

@@ -9,7 +9,7 @@
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DEFAULT_GUI_FONT,
@@ -86,7 +86,8 @@ pub fn write_clipboard_text(text: &str) -> bool {
     wide.push(0);
     let byte_len = wide.len() * std::mem::size_of::<u16>();
 
-    // SAFETY: 依 Windows Clipboard 規範配置 `GMEM_MOVEABLE` 並由系統在 `SetClipboardData` 成功後接管所有權。
+    // SAFETY: 依 Windows Clipboard 規範配置 `GMEM_MOVEABLE`；`SetClipboardData` 成功後由系統接管所有權，
+    // 失敗時（含 `GlobalLock` 失敗）仍由本函式擁有，以 `GlobalFree` 歸還。
     unsafe {
         if OpenClipboard(None).is_err() {
             return false;
@@ -98,6 +99,7 @@ pub fn write_clipboard_text(text: &str) -> bool {
         };
         let ptr = GlobalLock(hmem);
         if ptr.is_null() {
+            let _ = GlobalFree(Some(hmem));
             let _ = CloseClipboard();
             return false;
         }
@@ -106,7 +108,10 @@ pub fn write_clipboard_text(text: &str) -> bool {
 
         let ok = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))).is_ok();
         let _ = CloseClipboard();
-        let _ = HGLOBAL(hmem.0);
+        if !ok {
+            // SetClipboardData 失敗時系統未接管，仍由應用端擁有，需自行釋放。
+            let _ = GlobalFree(Some(hmem));
+        }
         ok
     }
 }
@@ -837,22 +842,46 @@ fn text_input_dialog_impl(
 
 /// 輸入框的鍵盤操作（與系統對話框一致）：Enter 按下焦點所在的按鈕（焦點在輸入框時為「加入」）、
 /// Esc 取消，Tab／Shift+Tab 與方向鍵由 `IsDialogMessageW` 在控制項間移動焦點。已處理時回傳 `true`。
+/// IME 組字中（注音／倉頡）時 Enter／Esc 交還標準處理，讓 IME 先完成組字。
 ///
 /// # Safety
 /// `dialog` 必須是有效的輸入框視窗，`msg` 為剛由 `GetMessageW` 取得的訊息。
 unsafe fn dialog_key(dialog: HWND, edit: HWND, msg: &MSG) -> bool {
+    use windows::Win32::UI::Input::Ime::{
+        GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
     use windows::Win32::UI::WindowsAndMessaging::{GetDlgCtrlID, IsChild, IsDialogMessageW};
     const WM_KEYDOWN: u32 = 0x0100;
     const VK_RETURN: usize = 0x0D;
     const VK_ESCAPE: usize = 0x1B;
-    // SAFETY: 由呼叫端保證視窗有效；只查詢焦點與控制項識別碼並送出 `WM_COMMAND`。
+    // SAFETY: 由呼叫端保證視窗有效；只查詢焦點與控制項識別碼並送出 `WM_COMMAND`；
+    // `himc` 由 `ImmGetContext` 取得並在同區塊以 `ImmReleaseContext` 釋放配對。
     unsafe {
         let ours = msg.hwnd == dialog || IsChild(dialog, msg.hwnd).as_bool();
         if !ours {
             return false;
         }
+        // IME 組字中（注音／倉頡）：Enter／Esc 是組字確認／取消鍵，攔截會使 EDIT
+        // 不轉金鑰給 IME（跳過 ImmGenerateMessage），組字字元來不及提交到輸入欄；
+        // 此時交還標準處理（TranslateMessage＋DispatchMessage → EDIT → IME）。
+        let composing = if msg.message == WM_KEYDOWN
+            && (msg.wParam.0 == VK_RETURN || msg.wParam.0 == VK_ESCAPE)
+        {
+            let himc = ImmGetContext(edit);
+            let valid = !himc.is_invalid();
+            let composing = valid && ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0) > 0;
+            if valid {
+                let _ = ImmReleaseContext(edit, himc);
+            }
+            composing
+        } else {
+            false
+        };
         if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_RETURN {
+            if composing {
+                return false;
+            }
             let focus = GetFocus();
             let id = if focus != edit && IsChild(dialog, focus).as_bool() {
                 usize::try_from(GetDlgCtrlID(focus)).unwrap_or(ID_BTN_OK)
@@ -863,6 +892,9 @@ unsafe fn dialog_key(dialog: HWND, edit: HWND, msg: &MSG) -> bool {
             return true;
         }
         if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE {
+            if composing {
+                return false;
+            }
             let _ = SendMessageW(
                 dialog,
                 WM_COMMAND,

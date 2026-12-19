@@ -415,6 +415,8 @@ impl WidgetCircuitBreaker {
                 UiNode::text("這個小工具多次發生錯誤，已暫停執行", 13.0, false),
                 UiNode::caption("稍後會自動再試一次，你也可以現在重新啟用。", 11.0, false),
                 UiNode::Button {
+                    // 宿主保留 ID：`deskkit-app` 主迴圈攔截此 ID，斷路器開啟時直接重設熔斷器；
+                    // 小工具 manifest 自定義的 action 不應使用。
                     action_id: "retry_widget".to_string(),
                     label: "重新啟用".to_string(),
                     icon: None,

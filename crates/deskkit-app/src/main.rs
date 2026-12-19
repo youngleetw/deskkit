@@ -5766,15 +5766,15 @@ fn step_desktop_widgets_frame(
             if let Some(member) = stack_dot_click(w, cx, cy) {
                 w.stack.request = Some(StackRequest::ShowAvailable(member));
             } else if let Some(action_id) = hit_test_action(&w.last_primitives, cx, cy) {
+                // `retry_widget` 是宿主保留的 action ID（熔斷隔離卡片的「重新啟用」按鈕，
+                // 見 `deskkit-runtime` 的 `fallback_error_card`）：斷路器開啟時由宿主直接重設，
+                // 不送進小工具；小工具實作應避免使用相同 ID。
                 if action_id == "retry_widget" && w.sandbox.circuit_breaker().is_open() {
                     w.sandbox.reset_circuit_breaker();
                     w.diff_cache = FrameDiffCache::default();
                     w.dirty = true;
-                } else {
-                    if w.sandbox
-                        .on_action(action_id, None)
-                        .is_ok_and(|(dirty, _)| dirty)
-                    {
+                } else if let Ok((dirty, _)) = w.sandbox.on_action(action_id, None) {
+                    if dirty {
                         w.dirty = true;
                     }
                     if let Some(key) = mirrored_setting_for(&w.pkg.manifest, action_id) {

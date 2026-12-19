@@ -2173,15 +2173,27 @@ pub fn tree_context(ui: &ManagerUiState, scale: f32) -> TreeContext {
     let list_view = ui.sidebar_list_view_h();
     TreeContext {
         page_title,
-        dialog: ui.consent.as_ref().map(|view| DialogInfo {
-            name: consent_title(view),
-            help: consent_detail_lines(view).join("；"),
-            scroll: (ui.consent_scroll_max > 0.0).then_some(ScrollInfo {
-                offset: ui.consent_scroll,
-                max: ui.consent_scroll_max,
-                view: ui.consent_list_view,
+        dialog: ui
+            .consent
+            .as_ref()
+            .map(|view| DialogInfo {
+                name: consent_title(view),
+                help: consent_detail_lines(view).join("；"),
+                scroll: (ui.consent_scroll_max > 0.0).then_some(ScrollInfo {
+                    offset: ui.consent_scroll,
+                    max: ui.consent_scroll_max,
+                    view: ui.consent_list_view,
+                }),
+            })
+            // 匯入工作表（R-27）同樣是 dialog：若無 Dialog 節點，其標題與按鈕會直接掛在根節點下，
+            // UIA 消費者（Narrator）得不到「對話框」語意；同意面板優先。
+            .or_else(|| {
+                ui.scenes.sheet.as_ref().map(|sheet| DialogInfo {
+                    name: sheet.name.clone(),
+                    help: sheet.details.join("；"),
+                    scroll: None,
+                })
             }),
-        }),
         content_scroll: ScrollInfo {
             offset: ui.content_scroll.current,
             max: compute_max_content_scroll(ui),
