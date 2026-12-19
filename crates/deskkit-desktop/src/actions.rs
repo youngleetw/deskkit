@@ -9,11 +9,16 @@
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DEFAULT_GUI_FONT,
-    DEFAULT_PITCH, DeleteObject, FF_DONTCARE, FW_NORMAL, GetStockObject, OUT_DEFAULT_PRECIS,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateRoundRectRgn, CreateSolidBrush,
+    DEFAULT_CHARSET, DEFAULT_GUI_FONT, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_SINGLELINE,
+    DT_VCENTER, DeleteObject, DrawTextW, FF_DONTCARE, FW_NORMAL, FillRect, GetStockObject, HFONT,
+    InvalidateRect, OUT_DEFAULT_PRECIS, SelectClipRgn, SelectObject, SetBkMode, SetTextColor,
+    SetWindowRgn, TRANSPARENT,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -23,17 +28,20 @@ use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, Glo
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, KillTimer,
-    MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSG, MessageBoxW, RegisterClassExW,
-    SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WM_CLOSE,
-    WM_COMMAND, WM_NCCREATE, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_POPUPWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    BS_DEFPUSHBUTTON, BS_OWNERDRAW, CallWindowProcW, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    KillTimer, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MSG, MessageBoxW,
+    RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+    WM_CLOSE, WM_COMMAND, WM_DRAWITEM, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
+    WM_SETFONT, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
+    WS_EX_TOPMOST, WS_POPUPWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -54,14 +62,38 @@ const WM_CTLCOLORSTATIC: u32 = 0x0138;
 const WM_ERASEBKGND: u32 = 0x0014;
 /// `EN_CHANGE`：輸入框的文字改變（`WM_COMMAND` 的高位字）。
 const EN_CHANGE: usize = 0x0300;
-/// 輸入框下方錯誤原因的文字色（Windows 錯誤紅 `#C42B1C`，`COLORREF` 為 `0x00BBGGRR`）。
-const ERROR_TEXT_BGR: u32 = 0x001C_2BC4;
-/// 深色模式（Windows 11 深色對話框的配色，`0x00BBGGRR`）：視窗底、輸入框底、文字、次要文字、錯誤文字。
-const DARK_WINDOW_BGR: u32 = 0x0020_2020;
-const DARK_EDIT_BGR: u32 = 0x002C_2C2C;
-const DARK_TEXT_BGR: u32 = 0x00F2_F2F2;
+/// 輸入框下方錯誤原因的文字色（專案 danger 色 `#FF3B30`，`COLORREF` 為 `0x00BBGGRR`）。
+const ERROR_TEXT_BGR: u32 = 0x0030_3BFF;
+/// 淺色模式面板配色（對應 `deskkit-render` 主題：表面 0.985/0.988/0.995、文字 0.88 黑，`0x00BBGGRR`）。
+const PANEL_LIGHT_BGR: u32 = 0x00FE_FCFB;
+const EDIT_LIGHT_BGR: u32 = 0x00FF_FFFF;
+const TEXT_LIGHT_BGR: u32 = 0x001E_1E1E;
+/// 深色模式面板配色（對應主題：表面 0.11/0.114/0.128、輸入框底加亮、文字 0.96 白）。
+const DARK_WINDOW_BGR: u32 = 0x0021_1D1C;
+const DARK_EDIT_BGR: u32 = 0x0032_2E2D;
+const DARK_TEXT_BGR: u32 = 0x00F7_F5F5;
 const DARK_GRAY_BGR: u32 = 0x00A0_A0A0;
 const DARK_ERROR_BGR: u32 = 0x0061_69FF;
+/// 強調色按鈕（淺色 `#007AFF`、深色 `#0A84FF`）：Hover 加亮 15%、Pressed 加深 15%。
+const ACCENT_LIGHT_BGR: u32 = 0x00FF_7A00;
+const ACCENT_LIGHT_HOVER_BGR: u32 = 0x00FF_8E26;
+const ACCENT_LIGHT_PRESSED_BGR: u32 = 0x00D9_6800;
+const ACCENT_DARK_BGR: u32 = 0x00FF_840A;
+const ACCENT_DARK_HOVER_BGR: u32 = 0x00FF_962F;
+const ACCENT_DARK_PRESSED_BGR: u32 = 0x00D9_7009;
+/// 次要按鈕配色（專案 `button_bg`：淺色為深灰 12% 疊加表面色、深色為白 12%／20%／30% 疊加表面色）。
+const BUTTON_LIGHT_BGR: u32 = 0x00EF_ECEB;
+const BUTTON_LIGHT_HOVER_BGR: u32 = 0x00E2_DEDE;
+const BUTTON_LIGHT_PRESSED_BGR: u32 = 0x00D6_D1D0;
+const BUTTON_DARK_BGR: u32 = 0x003C_3837;
+const BUTTON_DARK_HOVER_BGR: u32 = 0x004E_4A49;
+const BUTTON_DARK_PRESSED_BGR: u32 = 0x0064_6160;
+/// 對話框視窗圓角半徑（DIP，與管理中心面板一致）。
+const DIALOG_CORNER_RADIUS_DIP: i32 = 16;
+/// 按鈕圓角半徑（DIP）。
+const BUTTON_CORNER_RADIUS_DIP: i32 = 8;
+/// `WM_MOUSELEAVE`（Hover 追蹤）：windows crate 僅在 `Win32_UI_Controls` 提供此常值，在此本地定義。
+const WM_MOUSELEAVE_LOCAL: u32 = 675;
 
 // SAFETY: 與 Windows SDK `uxtheme.h` 的 `SetWindowTheme` 原型相符（`system` 呼叫慣例、`HWND` 與兩個
 // 可為空的 NUL 結尾 UTF-16 字串、回傳 `HRESULT`），由 uxtheme.dll 匯出且 Windows 11 一律提供。windows
@@ -260,8 +292,12 @@ struct NoteDialogState {
     edit_hwnd: HWND,
     submitted: Option<String>,
     done: bool,
-    /// 深色模式的筆刷（淺色模式為 `None`，沿用系統預設）
+    /// 深色模式的筆刷（淺色模式為 `None`，改用 [`LightBrushes`]）
     dark: Option<DarkBrushes>,
+    /// 淺色模式的面板筆刷（深色模式為 `None`）
+    light: Option<LightBrushes>,
+    /// 自繪按鈕狀態（建立順序；對話框銷毀後釋放，見 [`create_dialog_button`]）
+    buttons: Vec<*mut ButtonPaint>,
     /// 啟動器輸入框的額外狀態（一般輸入框為 `None`）
     launch: Option<LaunchDialogState>,
 }
@@ -307,6 +343,340 @@ impl Drop for DarkBrushes {
             let _ = DeleteObject(self.edit.into());
         }
     }
+}
+
+/// 淺色模式的面板筆刷（與 [`DarkBrushes`] 相對；輸入框銷毀時釋放）。
+struct LightBrushes {
+    window: windows::Win32::Graphics::Gdi::HBRUSH,
+    edit: windows::Win32::Graphics::Gdi::HBRUSH,
+}
+
+impl LightBrushes {
+    fn new() -> Option<Self> {
+        // SAFETY: 建立兩個 GDI 實心筆刷；任何一個失敗時釋放另一個。所有權歸本結構，於 `Drop` 釋放。
+        unsafe {
+            let window = CreateSolidBrush(COLORREF(PANEL_LIGHT_BGR));
+            let edit = CreateSolidBrush(COLORREF(EDIT_LIGHT_BGR));
+            if window.is_invalid() || edit.is_invalid() {
+                for brush in [window, edit] {
+                    if !brush.is_invalid() {
+                        let _ = DeleteObject(brush.into());
+                    }
+                }
+                return None;
+            }
+            Some(Self { window, edit })
+        }
+    }
+}
+
+impl Drop for LightBrushes {
+    fn drop(&mut self) {
+        // SAFETY: 兩個筆刷由 `new` 建立且只在這裡釋放；輸入框視窗已先銷毀，不再使用它們。
+        unsafe {
+            let _ = DeleteObject(self.window.into());
+            let _ = DeleteObject(self.edit.into());
+        }
+    }
+}
+
+/// `DRAWITEMSTRUCT` 的本地版面鏡像：windows crate 只在 `Win32_UI_Controls` 功能下提供原結構，
+/// 此處以相同欄位順序宣告（x64 對齊由 `repr(C)` 處理），僅供解析 `WM_DRAWITEM`。
+#[repr(C)]
+struct RawDrawItemStruct {
+    ctl_type: u32,
+    ctl_id: u32,
+    item_id: u32,
+    item_action: u32,
+    item_state: u32,
+    hwnd_item: HWND,
+    h_dc: windows::Win32::Graphics::Gdi::HDC,
+    rc_item: RECT,
+    item_data: usize,
+}
+
+/// 自繪按鈕的繪製與互動狀態（Hover／Pressed 由按鈕子視窗程序追蹤；與對話框同生命期）。
+struct ButtonPaint {
+    /// 按鈕控制項 ID（對照 `WM_DRAWITEM` 的 `CtlID`）
+    ctrl_id: usize,
+    /// 強調色樣式（確定鈕）或次要樣式（取消、選擇檔案、選擇資料夾）
+    accent: bool,
+    hovered: bool,
+    pressed: bool,
+    /// 按鈕文字（UTF-16，以 0 結尾）
+    text_w: Vec<u16>,
+    /// 按鈕文字字型（由對話框擁有，此處僅借用；對話框銷毀前不釋放）
+    font: HFONT,
+    /// 按鈕圓角半徑（像素）
+    radius: i32,
+    /// 子視窗程序替換前的原始程序（轉發訊息用）
+    orig_proc: WNDPROC,
+}
+
+/// 按鈕子視窗程序：追蹤 Hover／Pressed 並要求重繪，其餘訊息轉發給原始程序。
+///
+/// # Safety
+/// `hwnd` 必須是已建立、且 `GWLP_USERDATA` 存放有效 [`ButtonPaint`] 指標的按鈕。
+unsafe extern "system" fn button_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: 由呼叫端保證 `hwnd` 有效；`msg` 等參數由系統傳入。
+    unsafe {
+        let paint_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ButtonPaint;
+        if paint_ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let paint = &mut *paint_ptr;
+        match msg {
+            WM_MOUSEMOVE if !paint.hovered => {
+                paint.hovered = true;
+                let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                    cbSize: u32::try_from(std::mem::size_of::<TRACKMOUSEEVENT>()).unwrap_or(0),
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                });
+                let _ = InvalidateRect(Some(hwnd), None, true);
+            }
+            WM_MOUSELEAVE_LOCAL if paint.hovered => {
+                paint.hovered = false;
+                let _ = InvalidateRect(Some(hwnd), None, true);
+            }
+            WM_LBUTTONDOWN if !paint.pressed => {
+                paint.pressed = true;
+                let _ = InvalidateRect(Some(hwnd), None, true);
+            }
+            WM_LBUTTONUP if paint.pressed => {
+                paint.pressed = false;
+                let _ = InvalidateRect(Some(hwnd), None, true);
+            }
+            _ => {}
+        }
+        CallWindowProcW(paint.orig_proc, hwnd, msg, wparam, lparam)
+    }
+}
+
+/// 處理 `WM_DRAWITEM`：以專案配色繪製自繪按鈕（圓角填滿＋置中文字）。已處理時回傳 `true`。
+///
+/// # Safety
+/// `lparam` 必須是父視窗收到的 `WM_DRAWITEM` 的 `DRAWITEMSTRUCT` 指標；`state.buttons` 中的
+/// 每個指標必須有效（與對話框同生命期）。
+unsafe fn draw_owner_button(state: &mut NoteDialogState, lparam: LPARAM) -> bool {
+    // SAFETY: 由呼叫端保證 `lparam` 非空且指向完整的 `DRAWITEMSTRUCT`；欄位版面與 SDK 相符。
+    let dis_ptr = lparam.0 as *const RawDrawItemStruct;
+    if dis_ptr.is_null() {
+        return false;
+    }
+    // SAFETY: 上一行已確認非空；結構內容由系統填妥。
+    let dis = unsafe { &*dis_ptr };
+    let ctrl_id = usize::try_from(dis.ctl_id).unwrap_or(usize::MAX);
+    let Some(idx) = state.buttons.iter().position(|entry| {
+        // SAFETY: `state.buttons` 的每個元素都是建立時 `Box::into_raw` 的指標。
+        !entry.is_null() && unsafe { (*(*entry)).ctrl_id } == ctrl_id
+    }) else {
+        return false;
+    };
+    // SAFETY: `idx` 來自 `state.buttons`；指標有效。
+    let paint = unsafe { &mut *state.buttons[idx] };
+    let dark = state.dark.is_some();
+    let (bg, fg) = if paint.accent {
+        let base = if dark {
+            ACCENT_DARK_BGR
+        } else {
+            ACCENT_LIGHT_BGR
+        };
+        let hover = if dark {
+            ACCENT_DARK_HOVER_BGR
+        } else {
+            ACCENT_LIGHT_HOVER_BGR
+        };
+        let pressed = if dark {
+            ACCENT_DARK_PRESSED_BGR
+        } else {
+            ACCENT_LIGHT_PRESSED_BGR
+        };
+        let bg = if paint.pressed {
+            pressed
+        } else if paint.hovered {
+            hover
+        } else {
+            base
+        };
+        (bg, 0x00FF_FFFF)
+    } else {
+        let base = if dark {
+            BUTTON_DARK_BGR
+        } else {
+            BUTTON_LIGHT_BGR
+        };
+        let hover = if dark {
+            BUTTON_DARK_HOVER_BGR
+        } else {
+            BUTTON_LIGHT_HOVER_BGR
+        };
+        let pressed = if dark {
+            BUTTON_DARK_PRESSED_BGR
+        } else {
+            BUTTON_LIGHT_PRESSED_BGR
+        };
+        let bg = if paint.pressed {
+            pressed
+        } else if paint.hovered {
+            hover
+        } else {
+            base
+        };
+        (bg, if dark { DARK_TEXT_BGR } else { TEXT_LIGHT_BGR })
+    };
+    let hdc = dis.h_dc;
+    let mut rc = dis.rc_item;
+    let radius = paint.radius.max(2);
+    // SAFETY: 圓角裁切後填滿背景，再還原裁切並釋放路徑與筆刷；`hdc` 由系統傳入、繪製期間有效。
+    let region =
+        unsafe { CreateRoundRectRgn(rc.left, rc.top, rc.right + 1, rc.bottom + 1, radius, radius) };
+    let clipped = !region.is_invalid();
+    if clipped {
+        let _ = unsafe { SelectClipRgn(hdc, Some(region)) };
+    }
+    let brush = unsafe { CreateSolidBrush(COLORREF(bg)) };
+    if !brush.is_invalid() {
+        let _ = unsafe { FillRect(hdc, &raw const rc, brush) };
+        let _ = unsafe { DeleteObject(brush.into()) };
+    }
+    if clipped {
+        let _ = unsafe { SelectClipRgn(hdc, None) };
+        let _ = unsafe { DeleteObject(region.into()) };
+    }
+    let _ = unsafe { SetTextColor(hdc, COLORREF(fg)) };
+    let _ = unsafe { SetBkMode(hdc, TRANSPARENT) };
+    let old_font = unsafe { SelectObject(hdc, paint.font.into()) };
+    let mut text = paint.text_w.clone();
+    let _ = unsafe {
+        DrawTextW(
+            hdc,
+            &mut text,
+            &raw mut rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        )
+    };
+    let _ = unsafe { SelectObject(hdc, old_font) };
+    true
+}
+
+/// 將 `SetWindowLongPtrW` 回傳的原始視窗程序指標轉回 [`WNDPROC`]。
+///
+/// # Safety
+/// 由呼叫端保證 `prev` 為有效的視窗程序指標或 0。
+unsafe fn wndproc_from_raw(prev: isize) -> WNDPROC {
+    if prev == 0 {
+        None
+    } else {
+        // SAFETY: 函式指標與 `isize` 同寬；來源為 `SetWindowLongPtrW` 的傳回值。
+        Some(unsafe {
+            std::mem::transmute::<
+                isize,
+                unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+            >(prev)
+        })
+    }
+}
+
+/// 建立自繪按鈕（圓角、Hover／Pressed 回饋、專案配色）：建立控制項、掛上子視窗程序、
+/// 登記 [`ButtonPaint`] 狀態。位置與大小由呼叫端以像素傳入。
+///
+/// # Safety
+/// `parent` 必須是有效的父視窗；`state` 必須與對話框同生命期。
+#[allow(clippy::too_many_arguments)]
+unsafe fn create_dialog_button(
+    parent: HWND,
+    hinstance: HINSTANCE,
+    id: usize,
+    label: &str,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    radius: i32,
+    font: HFONT,
+    accent: bool,
+    default: bool,
+    state: &mut NoteDialogState,
+) -> Option<HWND> {
+    let label_w = HSTRING::from(label);
+    let button_style = WS_CHILD
+        | WS_VISIBLE
+        | WS_TABSTOP
+        | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+            u32::try_from(BS_OWNERDRAW).unwrap_or(11)
+                | if default {
+                    u32::try_from(BS_DEFPUSHBUTTON).unwrap_or(1)
+                } else {
+                    0
+                },
+        );
+    // SAFETY: 由呼叫端保證 `parent`、`hinstance` 有效；建立失敗時回傳 `None`。
+    let btn = unsafe {
+        CreateWindowExW(
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE::default(),
+            w!("BUTTON"),
+            PCWSTR(label_w.as_ptr()),
+            button_style,
+            x,
+            y,
+            width,
+            height,
+            Some(parent),
+            Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                id as *mut c_void,
+            )),
+            Some(hinstance),
+            None,
+        )
+        .ok()?
+    };
+    // SAFETY: `btn` 為剛建立的控制項；`font` 由對話框擁有，於對話框銷毀前不釋放。
+    unsafe {
+        let _ = SendMessageW(
+            btn,
+            WM_SETFONT,
+            Some(WPARAM(font.0 as usize)),
+            Some(LPARAM(1)),
+        );
+    }
+    let mut text_w: Vec<u16> = label.encode_utf16().collect();
+    text_w.push(0);
+    // SAFETY: 替換按鈕的視窗程序以追蹤 Hover／Pressed；原程序存入狀態供轉發。
+    let prev = unsafe {
+        SetWindowLongPtrW(
+            btn,
+            GWLP_WNDPROC,
+            (button_subclass_proc as *const c_void) as isize,
+        )
+    };
+    // SAFETY: `prev` 為上一個視窗程序的合法指標；`Box` 的堆上記憶體由對話框釋放。
+    let boxed = unsafe {
+        Box::new(ButtonPaint {
+            ctrl_id: id,
+            accent,
+            hovered: false,
+            pressed: false,
+            text_w,
+            font,
+            radius,
+            orig_proc: wndproc_from_raw(prev),
+        })
+    };
+    // SAFETY: `Box::into_raw` 的指標存入按鈕的 `GWLP_USERDATA` 與 `state.buttons`，
+    // 由對話框於銷毀後釋放。
+    let ptr = Box::into_raw(boxed);
+    unsafe {
+        SetWindowLongPtrW(btn, GWLP_USERDATA, ptr as isize);
+    }
+    state.buttons.push(ptr);
+    Some(btn)
 }
 
 /// uxtheme.dll 以序號匯出、未列入 SDK 的深色模式入口（記事本、檔案總管與許多 Win32 App 都以
@@ -500,6 +870,8 @@ fn text_input_dialog_impl(
             submitted: None,
             done: false,
             dark: if dark_mode { DarkBrushes::new() } else { None },
+            light: if dark_mode { None } else { LightBrushes::new() },
+            buttons: Vec::new(),
             launch: launch.map(|validator| LaunchDialogState {
                 validator,
                 error_hwnd: HWND::default(),
@@ -598,6 +970,12 @@ fn text_input_dialog_impl(
             windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
                 | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
         );
+        // 圓角視窗區域（與管理中心面板一致的 16 DIP 圓角；GDI 裁切，子控制項不受影響）
+        let corner = scale(DIALOG_CORNER_RADIUS_DIP);
+        let region = CreateRoundRectRgn(0, 0, dlg_w + 1, dlg_h + 1, corner, corner);
+        if !region.is_invalid() {
+            let _ = SetWindowRgn(hwnd, Some(region), true);
+        }
 
         let custom_font = CreateFontW(
             -scale(14),
@@ -619,6 +997,12 @@ fn text_input_dialog_impl(
             GetStockObject(DEFAULT_GUI_FONT).0 as usize
         } else {
             custom_font.0 as usize
+        };
+        // 自繪按鈕使用與輸入框相同的字型（系統預設字型不於清理時釋放）
+        let button_font = if custom_font.0.is_null() {
+            HFONT(GetStockObject(DEFAULT_GUI_FONT).0)
+        } else {
+            custom_font
         };
 
         if let Ok(edit) = CreateWindowExW(
@@ -698,109 +1082,63 @@ fn text_input_dialog_impl(
                 (ID_BTN_BROWSE, ui_copy::LAUNCHER_BROWSE_LABEL, 16, 106),
                 (ID_BTN_FOLDER, ui_copy::LAUNCHER_FOLDER_LABEL, 128, 124),
             ] {
-                let label_w = HSTRING::from(label);
-                if let Ok(btn) = CreateWindowExW(
-                    windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE::default(),
-                    w!("BUTTON"),
-                    PCWSTR(label_w.as_ptr()),
-                    WS_CHILD
-                        | WS_VISIBLE
-                        | WS_TABSTOP
-                        | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
-                            u32::try_from(BS_PUSHBUTTON).unwrap_or(0),
-                        ),
+                let _ = create_dialog_button(
+                    hwnd,
+                    hinstance.into(),
+                    id,
+                    label,
                     scale(x),
                     scale(buttons_y),
                     scale(width),
                     scale(32),
-                    Some(hwnd),
-                    Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
-                        id as *mut c_void,
-                    )),
-                    Some(hinstance.into()),
-                    None,
-                ) {
-                    let _ =
-                        SendMessageW(btn, WM_SETFONT, Some(WPARAM(font_handle)), Some(LPARAM(1)));
-                    if (*state_ptr).dark.is_some() {
-                        apply_dark_theme(btn, w!("DarkMode_Explorer"));
-                    }
-                }
+                    scale(BUTTON_CORNER_RADIUS_DIP),
+                    button_font,
+                    false,
+                    false,
+                    &mut *state_ptr,
+                );
             }
         }
-        let ok_w = HSTRING::from(confirm_label);
-        if let Ok(ok_btn) = CreateWindowExW(
-            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE::default(),
-            w!("BUTTON"),
-            PCWSTR(ok_w.as_ptr()),
-            WS_CHILD
-                | WS_VISIBLE
-                | WS_TABSTOP
-                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
-                    u32::try_from(BS_DEFPUSHBUTTON).unwrap_or(1),
-                ),
+        if let Some(ok_btn) = create_dialog_button(
+            hwnd,
+            hinstance.into(),
+            ID_BTN_OK,
+            confirm_label,
             scale(ok_x),
             scale(buttons_y),
             scale(ok_width),
             scale(32),
-            Some(hwnd),
-            Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
-                ID_BTN_OK as *mut c_void,
-            )),
-            Some(hinstance.into()),
-            None,
+            scale(BUTTON_CORNER_RADIUS_DIP),
+            button_font,
+            true,
+            true,
+            &mut *state_ptr,
         ) {
-            let _ = SendMessageW(
-                ok_btn,
-                WM_SETFONT,
-                Some(WPARAM(font_handle)),
-                Some(LPARAM(1)),
-            );
-            if (*state_ptr).dark.is_some() {
-                apply_dark_theme(ok_btn, w!("DarkMode_Explorer"));
-            }
             if let Some(extra) = (*state_ptr).launch.as_mut() {
                 extra.ok_hwnd = ok_btn;
             }
         }
 
-        let cancel_w = HSTRING::from(if is_launch {
+        let cancel_label = if is_launch {
             ui_copy::LAUNCHER_ADD_CANCEL
         } else {
             "取消 (Esc)"
-        });
-
-        if let Ok(cancel_btn) = CreateWindowExW(
-            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE::default(),
-            w!("BUTTON"),
-            PCWSTR(cancel_w.as_ptr()),
-            WS_CHILD
-                | WS_VISIBLE
-                | WS_TABSTOP
-                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
-                    u32::try_from(BS_PUSHBUTTON).unwrap_or(0),
-                ),
+        };
+        let _ = create_dialog_button(
+            hwnd,
+            hinstance.into(),
+            ID_BTN_CANCEL,
+            cancel_label,
             scale(cancel_x),
             scale(buttons_y),
             scale(cancel_w_dip),
             scale(32),
-            Some(hwnd),
-            Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
-                ID_BTN_CANCEL as *mut c_void,
-            )),
-            Some(hinstance.into()),
-            None,
-        ) {
-            let _ = SendMessageW(
-                cancel_btn,
-                WM_SETFONT,
-                Some(WPARAM(font_handle)),
-                Some(LPARAM(1)),
-            );
-            if (*state_ptr).dark.is_some() {
-                apply_dark_theme(cancel_btn, w!("DarkMode_Explorer"));
-            }
-        }
+            scale(BUTTON_CORNER_RADIUS_DIP),
+            button_font,
+            false,
+            false,
+            &mut *state_ptr,
+        );
 
         if let Some(ow) = owner {
             // 真正停用父視窗避免對話框開啟期間背後可點擊或重覆觸發（P1-1）
@@ -831,10 +1169,16 @@ fn text_input_dialog_impl(
         }
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
+        // 釋放自繪按鈕狀態（按鈕已隨視窗銷毀；字型於下方釋放）
+        for ptr in std::mem::take(&mut (*state_ptr).buttons) {
+            if !ptr.is_null() {
+                drop(Box::from_raw(ptr));
+            }
+        }
         if !custom_font.0.is_null() {
             let _ = DeleteObject(custom_font.into());
         }
-        // 也釋放深色模式的筆刷（視窗已銷毀）
+        // 也釋放深色／淺色模式的筆刷（視窗已銷毀）
         drop(Box::from_raw(state_ptr));
         result
     }
@@ -936,76 +1280,30 @@ unsafe extern "system" fn note_dialog_wnd_proc(
                     }
                 }
                 WM_ERASEBKGND => {
-                    if let Some(dark) = &state.dark {
+                    let brush = state
+                        .dark
+                        .as_ref()
+                        .map(|dark| dark.window)
+                        .or_else(|| state.light.as_ref().map(|light| light.window));
+                    if let Some(brush) = brush {
                         let mut rc = RECT::default();
                         let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(
                             hwnd,
                             &raw mut rc,
                         );
                         let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut c_void);
-                        let _ = windows::Win32::Graphics::Gdi::FillRect(
-                            hdc,
-                            &raw const rc,
-                            dark.window,
-                        );
+                        let _ = windows::Win32::Graphics::Gdi::FillRect(hdc, &raw const rc, brush);
                         return LRESULT(1);
                     }
                 }
+                WM_DRAWITEM => {
+                    if draw_owner_button(state, lparam) {
+                        return LRESULT(0);
+                    }
+                }
                 WM_COMMAND => {
-                    let cmd_id = wparam.0 & 0xFFFF;
-                    // 改了輸入的文字：收起上一次的錯誤原因
-                    if cmd_id == ID_EDIT_NOTE && (wparam.0 >> 16) & 0xFFFF == EN_CHANGE {
-                        clear_launch_alert(state);
-                        return LRESULT(0);
-                    }
-                    if cmd_id == ID_BTN_OK && state.launch.is_some() {
-                        start_launch_validation(hwnd, state);
-                        return LRESULT(0);
-                    }
-                    if cmd_id == ID_BTN_OK {
-                        let len = GetWindowTextLengthW(state.edit_hwnd);
-                        if len > 0 {
-                            let cap = usize::try_from(len).unwrap_or(0).saturating_add(1);
-                            let mut buf = vec![0u16; cap];
-                            let copied = GetWindowTextW(state.edit_hwnd, &mut buf);
-                            let text = String::from_utf16_lossy(
-                                &buf[..usize::try_from(copied).unwrap_or(0)],
-                            )
-                            .trim()
-                            .to_string();
-                            if !text.is_empty() {
-                                state.submitted = Some(text);
-                            }
-                        }
-                        state.done = true;
-                        return LRESULT(0);
-                    }
-                    if cmd_id == ID_BTN_CANCEL {
-                        state.done = true;
-                        return LRESULT(0);
-                    }
-                    if cmd_id == ID_BTN_BROWSE || cmd_id == ID_BTN_FOLDER {
-                        // 選擇器自己有訊息迴圈、會再次進入本視窗程序：先複製控制項代碼，
-                        // 不在選擇器開啟期間持有 `state`
-                        let edit = state.edit_hwnd;
-                        let error = state.launch.as_ref().map(|l| l.error_hwnd);
-                        let picked = if cmd_id == ID_BTN_BROWSE {
-                            pick_launch_file_dialog(hwnd)
-                        } else {
-                            pick_folder_dialog_owned(
-                                deskkit_common::ui_copy::LAUNCHER_PICK_FOLDER_TITLE,
-                                hwnd.0 as isize,
-                            )
-                        };
-                        if let Some(path) = picked {
-                            let path_w = HSTRING::from(path.as_os_str());
-                            let _ = SetWindowTextW(edit, PCWSTR(path_w.as_ptr()));
-                            if let Some(error) = error {
-                                let _ = SetWindowTextW(error, PCWSTR::null());
-                            }
-                        }
-                        let _ = SetFocus(Some(edit));
-                        return LRESULT(0);
+                    if let Some(result) = handle_dialog_command(hwnd, state, wparam) {
+                        return result;
                     }
                 }
                 WM_CLOSE => {
@@ -1017,6 +1315,75 @@ unsafe extern "system" fn note_dialog_wnd_proc(
         }
 
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// 處理對話框的 `WM_COMMAND`：已處理的命令回傳 `LRESULT`，未辨識的命令代碼回傳
+/// `None`（交給 [`DefWindowProcW`]）。
+///
+/// # Safety
+/// `state` 必須與對話框同生命期；僅在 [`note_dialog_wnd_proc`] 內呼叫。
+unsafe fn handle_dialog_command(
+    hwnd: HWND,
+    state: &mut NoteDialogState,
+    wparam: WPARAM,
+) -> Option<LRESULT> {
+    // SAFETY: Win32 控制項呼叫；`state` 由呼叫端保證有效。
+    unsafe {
+        let cmd_id = wparam.0 & 0xFFFF;
+        // 改了輸入的文字：收起上一次的錯誤原因
+        if cmd_id == ID_EDIT_NOTE && (wparam.0 >> 16) & 0xFFFF == EN_CHANGE {
+            clear_launch_alert(state);
+            return Some(LRESULT(0));
+        }
+        if cmd_id == ID_BTN_OK && state.launch.is_some() {
+            start_launch_validation(hwnd, state);
+            return Some(LRESULT(0));
+        }
+        if cmd_id == ID_BTN_OK {
+            let len = GetWindowTextLengthW(state.edit_hwnd);
+            if len > 0 {
+                let cap = usize::try_from(len).unwrap_or(0).saturating_add(1);
+                let mut buf = vec![0u16; cap];
+                let copied = GetWindowTextW(state.edit_hwnd, &mut buf);
+                let text = String::from_utf16_lossy(&buf[..usize::try_from(copied).unwrap_or(0)])
+                    .trim()
+                    .to_string();
+                if !text.is_empty() {
+                    state.submitted = Some(text);
+                }
+            }
+            state.done = true;
+            return Some(LRESULT(0));
+        }
+        if cmd_id == ID_BTN_CANCEL {
+            state.done = true;
+            return Some(LRESULT(0));
+        }
+        if cmd_id == ID_BTN_BROWSE || cmd_id == ID_BTN_FOLDER {
+            // 選擇器自己有訊息迴圈、會再次進入本視窗程序：先複製控制項代碼，
+            // 不在選擇器開啟期間持有 `state`
+            let edit = state.edit_hwnd;
+            let error = state.launch.as_ref().map(|l| l.error_hwnd);
+            let picked = if cmd_id == ID_BTN_BROWSE {
+                pick_launch_file_dialog(hwnd)
+            } else {
+                pick_folder_dialog_owned(
+                    deskkit_common::ui_copy::LAUNCHER_PICK_FOLDER_TITLE,
+                    hwnd.0 as isize,
+                )
+            };
+            if let Some(path) = picked {
+                let path_w = HSTRING::from(path.as_os_str());
+                let _ = SetWindowTextW(edit, PCWSTR(path_w.as_ptr()));
+                if let Some(error) = error {
+                    let _ = SetWindowTextW(error, PCWSTR::null());
+                }
+            }
+            let _ = SetFocus(Some(edit));
+            return Some(LRESULT(0));
+        }
+        None
     }
 }
 
@@ -1062,6 +1429,16 @@ unsafe fn control_colors(
             };
             let _ = SetBkColor(hdc, COLORREF(bg));
             let _ = SetTextColor(hdc, label_color.unwrap_or(COLORREF(DARK_TEXT_BGR)));
+            return Some(LRESULT(brush.0 as isize));
+        }
+        if let Some(brushes) = state.light.as_ref() {
+            let (bg, brush) = if msg == WM_CTLCOLOREDIT {
+                (EDIT_LIGHT_BGR, brushes.edit)
+            } else {
+                (PANEL_LIGHT_BGR, brushes.window)
+            };
+            let _ = SetBkColor(hdc, COLORREF(bg));
+            let _ = SetTextColor(hdc, label_color.unwrap_or(COLORREF(TEXT_LIGHT_BGR)));
             return Some(LRESULT(brush.0 as isize));
         }
         let color = label_color?;

@@ -39,7 +39,7 @@ DeskKit 以 GitHub Releases 發佈。推送一個 `v*` 標籤，GitHub Actions �
 3. `scripts/package-release.ps1`：
    - `build-widgets-aot.ps1` 建置全部官方小工具套件；
    - 以 `--no-default-features` 建置 `deskkit-app`（發行版不含 JIT 編譯器，只載入預編譯的 `.cwasm`），
-     以及 `deskkit-login`、`wgt`；
+     以及 `wgt`；
    - 確認 `deskkit-app.exe` 是 GUI 子系統（PE 標頭 Subsystem = 2）且內嵌了版本資訊；
    - 以 `--dry-run` 確認主程式能載入所有套件；每個套件會列出一行 `[TIMING]`（各回呼的最長／中位時間、
      最多節點數與文字量），出現 `FAULTS n` 表示該小工具在實機上會被記故障（太慢或輸出超過上限），不得發行；
@@ -55,7 +55,6 @@ DeskKit 以 GitHub Releases 發佈。推送一個 `v*` 標籤，GitHub Actions �
 ```text
 DeskKit-<版本>-windows-x64/
 ├── deskkit-app.exe        # 主程式
-├── deskkit-login.exe      # AI 用量登入輔助程式（需與主程式同目錄）
 ├── wgt.exe                # 小工具開發與套件管理工具
 ├── packages/<widget-id>/  # 內建小工具（manifest.toml + widget.cwasm）
 ├── bundled-packages.sha256  # 內建小工具的信任清單（三欄，見上）

@@ -1799,6 +1799,26 @@ unsafe fn draw_primitive(
                     true,
                 )?;
             }
+            PrimitiveKind::AnalogClock {
+                hour,
+                minute,
+                second,
+                show_seconds,
+                minimal_face,
+            } => {
+                draw_analog_clock(
+                    ctx,
+                    gpu,
+                    resources,
+                    primitive,
+                    *hour,
+                    *minute,
+                    *second,
+                    *show_seconds,
+                    *minimal_face,
+                    palette,
+                )?;
+            }
             PrimitiveKind::ProgressBar {
                 label,
                 ratio,
@@ -2898,6 +2918,145 @@ unsafe fn draw_text(
         );
         Ok(())
     }
+}
+
+/// 繪製類比時鐘表面：圓形表盤、60 刻度與時／分／秒指針（主題語意色；極簡表面省略表盤與刻度）。
+///
+/// 指針角度由本地時區時間分量推算；分針隨秒數平滑移動，秒針僅在 `show_seconds` 為 true 時繪製。
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+unsafe fn draw_analog_clock(
+    ctx: &ID2D1DeviceContext,
+    _gpu: &SharedGpuDevice,
+    resources: &PaintResourceCache,
+    primitive: &DrawPrimitive,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    show_seconds: bool,
+    minimal_face: bool,
+    palette: &ThemePalette,
+) -> Result<(), RenderError> {
+    let avail = primitive.width.min(primitive.height);
+    if !avail.is_finite() || avail < 24.0 {
+        return Ok(());
+    }
+    let cx = primitive.x + primitive.width * 0.5;
+    let cy = primitive.y + primitive.height * 0.5;
+    let radius = (avail * 0.5 - 1.0).max(10.0);
+    // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
+    unsafe {
+        // 12 點鐘方向 = -90 度；分針含秒數小數以呈現平滑移動
+        let minute_angle =
+            (f32::from(minute) + f32::from(second) / 60.0) / 60.0 * 2.0 * PI - PI * 0.5;
+        let hour_angle =
+            ((f32::from(hour) % 12.0) + f32::from(minute) / 60.0) / 12.0 * 2.0 * PI - PI * 0.5;
+        let second_angle = f32::from(second) / 60.0 * 2.0 * PI - PI * 0.5;
+        let pt = |angle: f32, dist: f32| Vector2 {
+            X: cx + angle.cos() * dist,
+            Y: cy + angle.sin() * dist,
+        };
+        let hand_color = palette.text_primary;
+        if !minimal_face {
+            // 外環：細髮絲線（高對比改以前景色強化輪廓）
+            let ring_color = if palette.high_contrast {
+                palette.text_primary
+            } else {
+                palette.separator
+            };
+            let ring_brush = make_brush(ctx, ring_color)?;
+            let ellipse = D2D1_ELLIPSE {
+                point: Vector2 { X: cx, Y: cy },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            ctx.DrawEllipse(
+                &raw const ellipse,
+                &ring_brush,
+                if palette.high_contrast { 1.5 } else { 1.0 },
+                None,
+            );
+            // 刻度：60 分刻度 + 12 時刻度（每五格加重加長）
+            let hour_tick_brush = make_brush(ctx, hand_color)?;
+            let minute_tick_color = if palette.high_contrast {
+                palette.text_primary
+            } else {
+                palette.text_tertiary
+            };
+            let minute_tick_brush = make_brush(ctx, minute_tick_color)?;
+            for i in 0..60_u8 {
+                let angle = f32::from(i) / 60.0 * 2.0 * PI - PI * 0.5;
+                let is_hour = i % 5 == 0;
+                let inner = if is_hour {
+                    radius * 0.86
+                } else {
+                    radius * 0.93
+                };
+                let width = if is_hour {
+                    (radius * 0.035).clamp(1.5, 3.0)
+                } else {
+                    1.0
+                };
+                ctx.DrawLine(
+                    pt(angle, inner),
+                    pt(angle, radius - 1.5),
+                    if is_hour {
+                        &hour_tick_brush
+                    } else {
+                        &minute_tick_brush
+                    },
+                    width,
+                    None,
+                );
+            }
+        }
+        // 指針：時、分（皆前景色，圓頭筆觸）；秒針採危險紅（Apple 時鐘傳統）
+        let hand_brush = make_brush(ctx, hand_color)?;
+        let hour_w = (radius * 0.075).clamp(2.5, 8.0);
+        ctx.DrawLine(
+            pt(hour_angle, -radius * 0.12),
+            pt(hour_angle, radius * 0.50),
+            &hand_brush,
+            hour_w,
+            resources.round_stroke.as_ref(),
+        );
+        let minute_w = (radius * 0.055).clamp(2.0, 6.0);
+        ctx.DrawLine(
+            pt(minute_angle, -radius * 0.16),
+            pt(minute_angle, radius * 0.72),
+            &hand_brush,
+            minute_w,
+            resources.round_stroke.as_ref(),
+        );
+        if show_seconds {
+            let sec_brush = make_brush(ctx, palette.danger)?;
+            let sec_w = (radius * 0.022).clamp(1.0, 2.5);
+            ctx.DrawLine(
+                pt(second_angle, -radius * 0.22),
+                pt(second_angle, radius * 0.82),
+                &sec_brush,
+                sec_w,
+                resources.round_stroke.as_ref(),
+            );
+        }
+        // 中心軸：前景色圓點疊加強調色小芯
+        let cap_r = (radius * 0.055).clamp(2.5, 6.0);
+        let cap = D2D1_ELLIPSE {
+            point: Vector2 { X: cx, Y: cy },
+            radiusX: cap_r,
+            radiusY: cap_r,
+        };
+        let cap_brush = make_brush(ctx, hand_color)?;
+        ctx.FillEllipse(&raw const cap, &cap_brush);
+        let dot_r = (radius * 0.025).clamp(1.2, 3.0);
+        let dot = D2D1_ELLIPSE {
+            point: Vector2 { X: cx, Y: cy },
+            radiusX: dot_r,
+            radiusY: dot_r,
+        };
+        let dot_brush = make_brush(ctx, palette.accent)?;
+        ctx.FillEllipse(&raw const dot, &dot_brush);
+    }
+    Ok(())
 }
 
 /// 繪製 Apple Weather 風格區間條（4.5 DIP 圓角底軌、漸層區間膠囊與選配目前位置白圓點，`FP-163`）。

@@ -15,7 +15,7 @@
 #![forbid(unsafe_code)]
 
 mod ics;
-mod oauth;
+pub(crate) mod oauth;
 mod pkce;
 mod providers;
 mod rrule;
@@ -470,6 +470,8 @@ impl Job {
                 let fetched = match provider {
                     Provider::Google => providers::fetch_google(&token, from_utc, to_utc),
                     Provider::Microsoft => providers::fetch_microsoft(&token, from_utc, to_utc),
+                    // 待辦供應商不參與行事曆同步，僅維持 exhaustiveness。
+                    Provider::GoogleTasks | Provider::MicrosoftTodo => Ok(Vec::new()),
                 };
                 fetched.map_err(|reason| {
                     tracing::debug!(provider = provider.label(), %reason, "行事曆帳號行程查詢失敗");
@@ -573,6 +575,8 @@ impl Job {
         let (google, microsoft) = match provider {
             Provider::Google => ("pending", self.account_label(Provider::Microsoft, false)),
             Provider::Microsoft => (self.account_label(Provider::Google, false), "pending"),
+            // 待辦供應商不經過行事曆流程，僅維持 exhaustiveness。
+            Provider::GoogleTasks | Provider::MicrosoftTodo => ("none", "none"),
         };
         let wire = account_wire(google, microsoft, Some((now_utc_secs(), message)));
         self.send(ACCOUNT_KEY, wire);

@@ -7,6 +7,7 @@ pub mod collectors;
 pub mod hub;
 pub mod media_smtc;
 mod perf_collectors;
+mod rapoo_battery;
 pub mod weather_client;
 pub mod wireless_battery;
 pub mod worker;

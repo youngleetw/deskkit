@@ -1,0 +1,878 @@
+//! 待辦清單連結：Google 工作、Microsoft To Do 與 iCloud 提醒事項（CalDAV）的讀取與完成狀態回寫。
+//!
+//! 宿主動作（由待辦小工具以 `deskkit-action://` 發出）：
+//! - `todo/sync`：抓取所有已連結帳號的待辦項目並回寫 `todo_state`；
+//! - `todo/connect?google|microsoft`：以系統瀏覽器進行 `OAuth` 授權碼 + PKCE 連結；
+//! - `todo/connect?apple`：驗證 iCloud 帳號與應用程式密碼後以 DPAPI 保存；
+//! - `todo/disconnect?google|microsoft|apple`：刪除保存的憑證；
+//! - `todo/set_done?<src>~<handle>~<done>`：把單一項目的完成狀態回寫到帳號。
+//!
+//! 回寫給小工具的只有項目資料（[`build_state_wire`]）與帳號連結狀態（[`build_account_wire`]）；
+//! 權杖、授權碼、用戶端密鑰與 iCloud 密碼不會出現在任何回寫或記錄中。
+//!
+//! 身分與權限：`sync` 需 Manifest 宣告 `todo.sync`，`connect` / `disconnect` 需 `todo.accounts`，
+//! `set_done` 需 `todo.write`。帳號憑證依**送出動作的小工具 ID** 分開保存
+//! （`secrets/calendar-todo-google--<編碼後 ID>.bin` 等），一個小工具無法讀取、使用或刪除
+//! 另一個小工具連結的帳號。iCloud 提醒事項走 CalDAV（無 `OAuth`）：帳密以 DPAPI 保存在
+//! `todo-apple--<編碼後 ID>`。
+#![forbid(unsafe_code)]
+
+mod todo_caldav;
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::mpsc::Sender;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::calendar::oauth::{self, Provider};
+use crate::http::{self, HttpRequest, percent_encode};
+use crate::{ActionContext, LiveUpdate, secret_store, spawn_job};
+
+/// 回寫項目資料的設定鍵。
+const STATE_KEY: &str = "todo_state";
+/// 回寫帳號連結狀態的設定鍵。
+const ACCOUNT_KEY: &str = "todo_account_state";
+/// 卡面清單最多回寫的項目筆數。
+const MAX_WIRE_TASKS: usize = 60;
+/// 單一帳號在同步時保留的項目上限。
+const MAX_FETCH_TASKS: usize = 100;
+/// 標題的字元上限。
+const MAX_TITLE_CHARS: usize = 80;
+/// 訊息的字元上限。
+const MAX_MESSAGE_CHARS: usize = 60;
+/// 單一 HTTP 回應的大小上限（位元組）。
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+const GOOGLE_TASKS_HOST: &str = "tasks.googleapis.com";
+const GRAPH_HOST: &str = "graph.microsoft.com";
+
+/// 待辦項目的來源；回寫線路以單字元表示（`g` / `m` / `a`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Src {
+    /// Google 工作
+    Google,
+    /// Microsoft To Do
+    Microsoft,
+    /// iCloud 提醒事項（CalDAV）
+    Apple,
+}
+
+impl Src {
+    const fn wire_char(self) -> char {
+        match self {
+            Self::Google => 'g',
+            Self::Microsoft => 'm',
+            Self::Apple => 'a',
+        }
+    }
+}
+
+/// 連結或中斷動作的目標帳號。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// 以 `OAuth` 連結的帳號（Google 工作或 Microsoft To Do）
+    Provider(Provider),
+    /// iCloud 提醒事項（CalDAV 帳密）
+    Apple,
+}
+
+/// 解析 `todo/connect?…` 與 `todo/disconnect?…` 的目標參數。
+fn target_for(arg: &str) -> Option<Target> {
+    match arg.trim().to_ascii_lowercase().as_str() {
+        "google" => Some(Target::Provider(Provider::GoogleTasks)),
+        "microsoft" => Some(Target::Provider(Provider::MicrosoftTodo)),
+        "apple" => Some(Target::Apple),
+        _ => None,
+    }
+}
+
+/// `todo/set_done` 的請求：來源、項目代碼與目標完成狀態。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SetDoneRequest {
+    /// 項目來源
+    src: Src,
+    /// 小工具原樣回傳的項目代碼（`<id>|<extra>`，兩段皆已 percent-encode）
+    handle: String,
+    /// 目標完成狀態
+    done: bool,
+}
+
+/// 解析 `todo/set_done?<src>~<handle>~<done>` 的參數；格式錯誤時回傳 `None`。
+fn parse_set_done(arg: &str) -> Option<SetDoneRequest> {
+    let mut parts = arg.split('~');
+    let src = match parts.next()?.trim() {
+        "g" => Src::Google,
+        "m" => Src::Microsoft,
+        "a" => Src::Apple,
+        _ => return None,
+    };
+    let handle = parts.next()?;
+    let done = match parts.next()?.trim() {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    if parts.next().is_some() || handle.is_empty() {
+        return None;
+    }
+    Some(SetDoneRequest {
+        src,
+        handle: handle.to_string(),
+        done,
+    })
+}
+
+/// 一個待辦項目（同步結果）。
+struct TodoTask {
+    /// 來源
+    src: Src,
+    /// 小工具原樣回傳的項目代碼（`<id>|<extra>`，兩段皆已 percent-encode）
+    handle: String,
+    /// 是否已完成
+    done: bool,
+    /// 標題
+    title: String,
+}
+
+/// 清洗要回寫給小工具的文字：移除結構字元與控制字元、壓縮空白並限制長度。
+fn sanitize(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0;
+    let mut pending_space = false;
+    for ch in text.chars() {
+        let mapped = match ch {
+            ';' | '~' => ' ',
+            c if c.is_control() || c.is_whitespace() || matches!(c, '\u{2028}' | '\u{2029}') => ' ',
+            c => c,
+        };
+        if mapped == ' ' {
+            pending_space = count > 0;
+            continue;
+        }
+        let needed = usize::from(pending_space) + 1;
+        if count + needed > max_chars {
+            out.push('…');
+            break;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(mapped);
+        count += needed;
+    }
+    out
+}
+
+/// 組出 `todo_state` 線路字串：
+/// `v1;st=<none|ok|partial|err>;at=<UNIX 秒>[;msg=<訊息>][;t=<src>~<handle>~<done>~<title>;…]`。
+fn build_state_wire(tasks: &[TodoTask], status: &str, at: i64, message: Option<&str>) -> String {
+    let mut wire = format!("v1;st={status};at={at}");
+    if let Some(text) = message {
+        let _ = write!(wire, ";msg={}", sanitize(text, MAX_MESSAGE_CHARS));
+    }
+    for task in tasks.iter().take(MAX_WIRE_TASKS) {
+        let done = if task.done { '1' } else { '0' };
+        let title = sanitize(&task.title, MAX_TITLE_CHARS);
+        let _ = write!(
+            wire,
+            ";t={src}~{handle}~{done}~{title}",
+            src = task.src.wire_char(),
+            handle = task.handle,
+        );
+    }
+    wire
+}
+
+/// 組出 `todo_account_state` 線路字串：
+/// `v1;g=<none|pending|connected|error>;m=<…>;a=<…>[;at=<UNIX 秒>;msg=<訊息>]`。
+fn build_account_wire(
+    google: &str,
+    microsoft: &str,
+    apple: &str,
+    message: Option<(i64, &str)>,
+) -> String {
+    let mut wire = format!("v1;g={google};m={microsoft};a={apple}");
+    if let Some((at, text)) = message {
+        let _ = write!(wire, ";at={at};msg={}", sanitize(text, MAX_MESSAGE_CHARS));
+    }
+    wire
+}
+
+fn now_utc_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+/// 一次背景工作所需的設定快照（不含任何權杖）。
+struct Job {
+    /// 套件 ID：帳號憑證以套件為單位共用（同一套件的多個實例連結同一個帳號）
+    widget_id: String,
+    /// 實例鍵：結果送回這個實例，同時進行中的同步也以實例為單位去重
+    target: String,
+    data_dir: PathBuf,
+    config: BTreeMap<String, String>,
+    tx: Sender<LiveUpdate>,
+}
+
+static SYNCING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// `SYNCING` 鍵的 RAII 清理：即使同步在工作執行緒內結束，鍵也會被移除，
+/// 否則該小工具之後每次 `sync` 都會提前返回，直到應用程式重新啟動。
+struct SyncingGuard(String);
+
+impl Drop for SyncingGuard {
+    fn drop(&mut self) {
+        SYNCING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|id| id != &self.0);
+    }
+}
+
+impl Job {
+    fn send(&self, key: &str, value: String) {
+        let _ = self.tx.send(LiveUpdate {
+            widget_id: self.target.clone(),
+            key: key.to_string(),
+            value,
+        });
+    }
+
+    /// iCloud 提醒事項密碼的保存名稱（DPAPI 加密）。
+    fn apple_secret_name(&self) -> Option<String> {
+        Some(format!(
+            "todo-apple--{}",
+            oauth::encode_widget_id_suffix(&self.widget_id)?
+        ))
+    }
+
+    fn apple_password(&self) -> Option<String> {
+        let name = self.apple_secret_name()?;
+        secret_store::load(&self.data_dir, &name)
+    }
+
+    fn account_label(connected: bool, failed: bool) -> &'static str {
+        if !connected {
+            "none"
+        } else if failed {
+            "error"
+        } else {
+            "connected"
+        }
+    }
+
+    /// 三個帳號目前的連結狀態（本機檢查，不連網）。
+    fn account_connected(&self) -> [bool; 3] {
+        [
+            oauth::is_connected(&self.widget_id, Provider::GoogleTasks, &self.data_dir),
+            oauth::is_connected(&self.widget_id, Provider::MicrosoftTodo, &self.data_dir),
+            match self.apple_secret_name() {
+                Some(name) => secret_store::load(&self.data_dir, &name).is_some(),
+                None => false,
+            },
+        ]
+    }
+
+    fn send_account(&self, failed: [bool; 3], message: Option<&str>) {
+        let connected = self.account_connected();
+        let labels: [&str; 3] = [
+            Self::account_label(connected[0], failed[0]),
+            Self::account_label(connected[1], failed[1]),
+            Self::account_label(connected[2], failed[2]),
+        ];
+        let wire = build_account_wire(
+            labels[0],
+            labels[1],
+            labels[2],
+            message.map(|text| (now_utc_secs(), text)),
+        );
+        self.send(ACCOUNT_KEY, wire);
+    }
+
+    /// 連結進行中的提示狀態。
+    fn send_pending(&self, target: Target, message: &str) {
+        let connected = self.account_connected();
+        let mut labels = [
+            Self::account_label(connected[0], false),
+            Self::account_label(connected[1], false),
+            Self::account_label(connected[2], false),
+        ];
+        let slot = match target {
+            Target::Provider(Provider::MicrosoftTodo) => 1,
+            Target::Apple => 2,
+            Target::Provider(_) => 0,
+        };
+        labels[slot] = "pending";
+        let wire = build_account_wire(
+            labels[0],
+            labels[1],
+            labels[2],
+            Some((now_utc_secs(), message)),
+        );
+        self.send(ACCOUNT_KEY, wire);
+    }
+
+    fn sync(&self) {
+        {
+            let mut active = SYNCING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if active.contains(&self.target) {
+                return;
+            }
+            active.push(self.target.clone());
+        }
+        let _guard = SyncingGuard(self.target.clone());
+        self.sync_now();
+    }
+
+    fn sync_now(&self) {
+        let now = now_utc_secs();
+        let mut tasks: Vec<TodoTask> = Vec::new();
+        let mut attempted = 0_u32;
+        let mut failed = 0_u32;
+        let mut account_failed = [false; 3];
+
+        for (slot, provider) in [Provider::GoogleTasks, Provider::MicrosoftTodo]
+            .into_iter()
+            .enumerate()
+        {
+            if !oauth::is_connected(&self.widget_id, provider, &self.data_dir) {
+                continue;
+            }
+            attempted += 1;
+            let fetched = oauth::client_config(provider, &self.config)
+                .map_err(|_| "需要重新連結".to_string())
+                .and_then(|client| {
+                    oauth::access_token(&self.widget_id, provider, &client, &self.data_dir)
+                        .map_err(|_| "需要重新連結".to_string())
+                })
+                .and_then(|token| match provider {
+                    Provider::MicrosoftTodo => fetch_microsoft_tasks(&token),
+                    _ => fetch_google_tasks(&token),
+                });
+            match fetched {
+                Ok(mut found) => {
+                    tasks.append(&mut found);
+                }
+                Err(reason) => {
+                    failed += 1;
+                    account_failed[slot] = true;
+                    tracing::debug!(provider = provider.label(), %reason, "待辦帳號同步失敗");
+                }
+            }
+        }
+
+        if let Some(password) = self.apple_password() {
+            attempted += 1;
+            if let Some(id) = clean_setting(&self.config, "apple_id") {
+                match fetch_apple_tasks(&id, &password) {
+                    Ok(mut found) => tasks.append(&mut found),
+                    Err(reason) => {
+                        failed += 1;
+                        account_failed[2] = true;
+                        tracing::debug!(%reason, "iCloud 提醒事項同步失敗");
+                    }
+                }
+            } else {
+                failed += 1;
+                account_failed[2] = true;
+            }
+        }
+
+        let message = (failed > 0).then_some("部分帳號連線失敗");
+        let status = match (attempted, failed) {
+            (0, _) => "none",
+            (_, 0) => "ok",
+            (a, f) if f >= a => "err",
+            _ => "partial",
+        };
+        self.send(STATE_KEY, build_state_wire(&tasks, status, now, message));
+        self.send_account(account_failed, None);
+    }
+
+    fn set_done(&self, request: &SetDoneRequest) {
+        let result = match request.src {
+            Src::Google => self.set_done_oauth(Provider::GoogleTasks, request),
+            Src::Microsoft => self.set_done_oauth(Provider::MicrosoftTodo, request),
+            Src::Apple => self.set_done_apple(request),
+        };
+        if let Err(message) = result {
+            tracing::debug!(message, "待辦完成狀態回寫失敗");
+            self.send_account([false; 3], Some(&message));
+        }
+    }
+
+    /// Google 工作與 Microsoft To Do 的完成狀態回寫（`PATCH` 單一項目）。
+    fn set_done_oauth(&self, provider: Provider, request: &SetDoneRequest) -> Result<(), String> {
+        let (host, base) = match provider {
+            Provider::MicrosoftTodo => (GRAPH_HOST, "/v1.0/me/todo/lists"),
+            _ => (GOOGLE_TASKS_HOST, "/tasks/v1/lists"),
+        };
+        let Some((list, task)) = split_handle(&request.handle) else {
+            return Err("項目代碼格式錯誤".to_string());
+        };
+        if !valid_pct_part(list) || !valid_pct_part(task) {
+            return Err("項目代碼格式錯誤".to_string());
+        }
+        let path = format!("{base}/{list}/tasks/{task}");
+        let status = if request.done {
+            "completed"
+        } else {
+            "needsAction"
+        };
+        let body = format!(r#"{{"status":"{status}"}}"#);
+        let token = self.oauth_token(provider)?;
+        authorized_patch(host, &path, &token, body.as_bytes())
+    }
+
+    /// iCloud 提醒事項的完成狀態回寫：抓取整個行事曆、 flips STATUS 後 PUT 回去。
+    fn set_done_apple(&self, request: &SetDoneRequest) -> Result<(), String> {
+        let Some((calendar_pct, uid_pct)) = split_handle(&request.handle) else {
+            return Err("項目代碼格式錯誤".to_string());
+        };
+        let Some(apple_id) = clean_setting(&self.config, "apple_id") else {
+            return Err("缺少 Apple ID 設定".to_string());
+        };
+        let Some(password) = self.apple_password() else {
+            return Err("iCloud 帳號尚未連結".to_string());
+        };
+        let Some(calendar_href) = todo_caldav::pct_decode(calendar_pct) else {
+            return Err("行事曆代碼解碼失敗".to_string());
+        };
+        let Some(uid) = todo_caldav::pct_decode(uid_pct) else {
+            return Err("項目代碼解碼失敗".to_string());
+        };
+        let auth = todo_caldav::basic_auth(&apple_id, &password);
+        let body = todo_caldav::get_collection(todo_caldav::ICLOUD_HOST, &calendar_href, &auth)?;
+        let updated = todo_caldav::flip_status(&body, &uid, request.done)
+            .ok_or_else(|| "找不到對應的提醒事項".to_string())?;
+        todo_caldav::put_collection(
+            todo_caldav::ICLOUD_HOST,
+            &calendar_href,
+            &auth,
+            updated.as_bytes(),
+        )
+    }
+
+    fn oauth_token(&self, provider: Provider) -> Result<String, String> {
+        let client =
+            oauth::client_config(provider, &self.config).map_err(|_| "需要重新連結".to_string())?;
+        oauth::access_token(&self.widget_id, provider, &client, &self.data_dir)
+            .map_err(|_| "需要重新連結".to_string())
+    }
+
+    fn connect(&self, target: Target) {
+        match target {
+            Target::Apple => self.connect_apple(),
+            Target::Provider(provider) => {
+                let client = match oauth::client_config(provider, &self.config) {
+                    Ok(client) => client,
+                    Err(message) => {
+                        self.send_account([false; 3], Some(&message));
+                        return;
+                    }
+                };
+                let waiting = format!("請在瀏覽器登入 {}", provider.label());
+                let on_waiting = move || self.send_pending(target, &waiting);
+                match oauth::run_connect(
+                    &self.widget_id,
+                    provider,
+                    &client,
+                    &self.data_dir,
+                    &on_waiting,
+                ) {
+                    Ok(()) => {
+                        let done = format!("{} 待辦帳號已連結", provider.label());
+                        self.send_account([false; 3], Some(&done));
+                        self.sync();
+                    }
+                    Err(message) => self.send_account([false; 3], Some(&message)),
+                }
+            }
+        }
+    }
+
+    /// iCloud 連結：驗證帳密後以 DPAPI 保存應用程式密碼。
+    fn connect_apple(&self) {
+        let Some(apple_id) = clean_setting(&self.config, "apple_id") else {
+            self.send_account([false; 3], Some("請先在設定填入 Apple ID"));
+            return;
+        };
+        let Some(password) = clean_setting(&self.config, "apple_app_password") else {
+            self.send_account([false; 3], Some("請先在設定填入 App 密碼"));
+            return;
+        };
+        let Some(name) = self.apple_secret_name() else {
+            self.send_account([false; 3], Some("無法保存 iCloud 憑證"));
+            return;
+        };
+        match todo_caldav::verify_credentials(&apple_id, &password) {
+            Ok(()) => {
+                if secret_store::save(&self.data_dir, &name, &password).is_err() {
+                    self.send_account([false; 3], Some("iCloud 憑證保存失敗"));
+                    return;
+                }
+                self.send_account([false; 3], Some("iCloud 提醒事項已連結"));
+                self.sync();
+            }
+            Err(message) => self.send_account([false; 3], Some(&message)),
+        }
+    }
+
+    fn disconnect(&self, target: Target) {
+        match target {
+            Target::Apple => {
+                if let Some(name) = self.apple_secret_name() {
+                    secret_store::delete(&self.data_dir, &name);
+                }
+                let done = "iCloud 提醒事項已中斷連結";
+                self.send_account([false; 3], Some(done));
+                self.sync();
+            }
+            Target::Provider(provider) => {
+                oauth::disconnect(&self.widget_id, provider, &self.data_dir);
+                let done = format!("{} 待辦帳號已中斷連結", provider.label());
+                self.send_account([false; 3], Some(&done));
+                self.sync();
+            }
+        }
+    }
+}
+
+/// 讀取設定值：去除首尾空白後不得為空，並限制長度。
+fn clean_setting(config: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    let value = config.get(key)?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 512 {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// 把項目代碼拆成兩段（`<id>|<extra>`）。
+fn split_handle(handle: &str) -> Option<(&str, &str)> {
+    let (first, rest) = handle.split_once('|')?;
+    if rest.is_empty() || rest.contains('|') {
+        return None;
+    }
+    Some((first, rest))
+}
+
+/// percent-encode 輸出字元集（`[A-Za-z0-9\-_.~%]`）以外的字元視為偽造的代碼。
+fn valid_pct_part(part: &str) -> bool {
+    !part.is_empty()
+        && part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '%'))
+}
+
+/// 帶 Bearer 權杖的 `GET`；錯誤訊息不含回應內容。
+fn authorized_get(host: &str, path: &str, token: &str) -> Result<String, String> {
+    let bearer = format!("Bearer {token}");
+    let headers = [
+        ("Authorization", bearer.as_str()),
+        ("Accept", "application/json"),
+    ];
+    let mut request = HttpRequest::get(host, path);
+    request.headers = &headers;
+    request.max_body_bytes = MAX_BODY_BYTES;
+    let response = http::send(&request).map_err(|_| "連線失敗".to_string())?;
+    if (200..300).contains(&response.status) {
+        Ok(response.body)
+    } else {
+        Err(format!("HTTP {}", response.status))
+    }
+}
+
+/// 帶 Bearer 權杖的 `PATCH`（JSON 本文）。
+fn authorized_patch(host: &str, path: &str, token: &str, body: &[u8]) -> Result<(), String> {
+    let bearer = format!("Bearer {token}");
+    let headers = [
+        ("Authorization", bearer.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+    let request = HttpRequest {
+        method: "PATCH",
+        host,
+        path,
+        headers: &headers,
+        body: Some(body),
+        max_body_bytes: MAX_BODY_BYTES,
+        cancel: None,
+    };
+    let response = http::send(&request).map_err(|_| "連線失敗".to_string())?;
+    if (200..300).contains(&response.status) {
+        Ok(())
+    } else {
+        Err(format!("HTTP {}", response.status))
+    }
+}
+
+/// 抓取 Google 工作的所有項目；單一清單失敗時跳過該清單。
+fn fetch_google_tasks(token: &str) -> Result<Vec<TodoTask>, String> {
+    let body = authorized_get(GOOGLE_TASKS_HOST, "/tasks/v1/users/@me/lists", token)?;
+    let json: serde_json::Value =
+        serde_json::from_str(&body).map_err(|_| "回應格式錯誤".to_string())?;
+    let lists: &[serde_json::Value] = json
+        .get("items")
+        .and_then(|v| v.as_array())
+        .map_or(&[], |v| v.as_slice());
+    let mut tasks = Vec::new();
+    for list in lists.iter().take(5) {
+        if tasks.len() >= MAX_FETCH_TASKS {
+            break;
+        }
+        let Some(list_id) = list.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let path = format!("/tasks/v1/lists/{}/tasks", percent_encode(list_id));
+        let Ok(body) = authorized_get(GOOGLE_TASKS_HOST, &path, token) else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) else {
+            continue;
+        };
+        let items: &[serde_json::Value] = json
+            .get("tasks")
+            .and_then(|v| v.as_array())
+            .map_or(&[], |v| v.as_slice());
+        for item in items {
+            let Some(task_id) = item.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let done = item.get("status").and_then(|v| v.as_str()) == Some("completed");
+            let title = item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("（無標題）");
+            tasks.push(TodoTask {
+                src: Src::Google,
+                handle: format!("{}|{}", percent_encode(list_id), percent_encode(task_id)),
+                done,
+                title: title.to_string(),
+            });
+        }
+    }
+    Ok(tasks)
+}
+
+/// 抓取 Microsoft To Do 的所有項目；單一清單失敗時跳過該清單。
+fn fetch_microsoft_tasks(token: &str) -> Result<Vec<TodoTask>, String> {
+    let body = authorized_get(GRAPH_HOST, "/v1.0/me/todo/lists", token)?;
+    let json: serde_json::Value =
+        serde_json::from_str(&body).map_err(|_| "回應格式錯誤".to_string())?;
+    let lists: &[serde_json::Value] = json
+        .get("value")
+        .and_then(|v| v.as_array())
+        .map_or(&[], |v| v.as_slice());
+    let mut tasks = Vec::new();
+    for list in lists.iter().take(5) {
+        if tasks.len() >= MAX_FETCH_TASKS {
+            break;
+        }
+        let Some(list_id) = list.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let path = format!(
+            "/v1.0/me/todo/lists/{}/tasks?$top=50",
+            percent_encode(list_id)
+        );
+        let Ok(body) = authorized_get(GRAPH_HOST, &path, token) else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) else {
+            continue;
+        };
+        let items: &[serde_json::Value] = json
+            .get("value")
+            .and_then(|v| v.as_array())
+            .map_or(&[], |v| v.as_slice());
+        for item in items {
+            let Some(task_id) = item.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let done = item.get("status").and_then(|v| v.as_str()) == Some("completed");
+            let title = item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("（無標題）");
+            tasks.push(TodoTask {
+                src: Src::Microsoft,
+                handle: format!("{}|{}", percent_encode(list_id), percent_encode(task_id)),
+                done,
+                title: title.to_string(),
+            });
+        }
+    }
+    Ok(tasks)
+}
+
+/// 抓取 iCloud 提醒事項（CalDAV）。
+fn fetch_apple_tasks(apple_id: &str, password: &str) -> Result<Vec<TodoTask>, String> {
+    let auth = todo_caldav::basic_auth(apple_id, password);
+    todo_caldav::fetch_all(todo_caldav::ICLOUD_HOST, &auth)
+}
+
+/// 處理屬於本模組的宿主動作；非本模組路徑回傳 `false`。
+pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<LiveUpdate>) -> bool {
+    let Some(rest) = action_path.trim().strip_prefix("todo/") else {
+        return false;
+    };
+    let (verb, arg) = rest.split_once('?').unwrap_or((rest, ""));
+    if !matches!(verb, "sync" | "connect" | "disconnect" | "set_done") {
+        return false;
+    }
+    let required = match verb {
+        "sync" => deskkit_common::host_actions::PERM_TODO_SYNC,
+        "set_done" => deskkit_common::host_actions::PERM_TODO_WRITE,
+        _ => deskkit_common::host_actions::PERM_TODO_ACCOUNTS,
+    };
+    if !ctx.permits(required) {
+        return true;
+    }
+    let job = Job {
+        widget_id: ctx.widget_id.to_string(),
+        target: ctx.instance_key.to_string(),
+        data_dir: ctx.data_dir.to_path_buf(),
+        // 用戶端憑證與 iCloud 帳密會決定連線目標與身分：只取宿主核可的連線設定；
+        // 只保留本模組用得到的鍵
+        config: ctx
+            .connection_config
+            .iter()
+            .filter(|(key, _)| {
+                matches!(
+                    key.as_str(),
+                    "google_client_id"
+                        | "google_client_secret"
+                        | "ms_client_id"
+                        | "apple_id"
+                        | "apple_app_password"
+                )
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+        tx: tx.clone(),
+    };
+    match verb {
+        "sync" => spawn_job("todo-sync", move || job.sync()),
+        "connect" => {
+            if let Some(target) = target_for(arg) {
+                spawn_job("todo-connect", move || job.connect(target));
+            }
+        }
+        "disconnect" => {
+            if let Some(target) = target_for(arg) {
+                spawn_job("todo-disconnect", move || job.disconnect(target));
+            }
+        }
+        _ => {
+            if let Some(request) = parse_set_done(arg) {
+                spawn_job("todo-set-done", move || job.set_done(&request));
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_done_parsing() {
+        let request = parse_set_done("g~abc123%7Cdef456~1").unwrap();
+        assert_eq!(request.src, Src::Google);
+        assert_eq!(request.handle, "abc123%7Cdef456");
+        assert!(request.done);
+        let request = parse_set_done(" m ~ xyz | qwe ~ 0 ").unwrap();
+        assert_eq!(request.src, Src::Microsoft);
+        assert!(!request.done);
+        assert_eq!(parse_set_done("x~abc~1"), None);
+        assert_eq!(parse_set_done("g~abc~2"), None);
+        assert_eq!(parse_set_done("g~~1"), None);
+        assert_eq!(parse_set_done("g~abc~1~extra"), None);
+    }
+
+    #[test]
+    fn target_mapping() {
+        assert!(matches!(
+            target_for("google"),
+            Some(Target::Provider(Provider::GoogleTasks))
+        ));
+        assert!(matches!(
+            target_for(" Microsoft "),
+            Some(Target::Provider(Provider::MicrosoftTodo))
+        ));
+        assert!(matches!(target_for("apple"), Some(Target::Apple)));
+        assert_eq!(target_for("yahoo"), None);
+    }
+
+    #[test]
+    fn handle_validation() {
+        assert_eq!(split_handle("abc|def"), Some(("abc", "def")));
+        assert_eq!(split_handle("abc"), None);
+        assert_eq!(split_handle("abc|def|ghi"), None);
+        assert_eq!(split_handle("abc|"), None);
+        assert!(valid_pct_part("abc-123_def.ghi~jkl%2Fx"));
+        assert!(!valid_pct_part(""));
+        assert!(!valid_pct_part("a b"));
+        assert!(!valid_pct_part("a|b"));
+    }
+
+    #[test]
+    fn state_wire_round_trip() {
+        let tasks = [
+            TodoTask {
+                src: Src::Google,
+                handle: "list1%40g|task1".to_string(),
+                done: true,
+                title: "買牛奶;買麵包".to_string(),
+            },
+            TodoTask {
+                src: Src::Apple,
+                handle: "cal%2Fhref|uid1".to_string(),
+                done: false,
+                title: "約 doctor ~ tomorrow".to_string(),
+            },
+        ];
+        let wire = build_state_wire(&tasks, "partial", 1_700_000_000, Some("部分失敗"));
+        assert!(wire.starts_with("v1;st=partial;at=1700000000;msg="));
+        let records: Vec<&str> = wire
+            .split(';')
+            .filter(|field| field.starts_with("t="))
+            .map(|field| &field[2..])
+            .collect();
+        assert_eq!(records.len(), 2);
+        let first: Vec<&str> = records[0].split('~').collect();
+        assert_eq!(first.len(), 4);
+        assert_eq!(first[0], "g");
+        assert_eq!(first[1], "list1%40g|task1");
+        assert_eq!(first[2], "1");
+        assert_eq!(first[3], "買牛奶 買麵包");
+        let second: Vec<&str> = records[1].split('~').collect();
+        assert_eq!(second[0], "a");
+        assert_eq!(second[2], "0");
+        assert_eq!(second[3], "約 doctor tomorrow");
+    }
+
+    #[test]
+    fn account_wire_format() {
+        let wire = build_account_wire("none", "connected", "pending", Some((42, "測試")));
+        assert_eq!(wire, "v1;g=none;m=connected;a=pending;at=42;msg=測試");
+        let wire = build_account_wire("none", "none", "none", None);
+        assert_eq!(wire, "v1;g=none;m=none;a=none");
+    }
+
+    #[test]
+    fn sanitize_strips_structure_chars() {
+        assert_eq!(sanitize("a;b~c\u{7}d", 80), "a b c d");
+        assert_eq!(sanitize("一二三四五六七八九十", 3), "一二三…");
+    }
+}

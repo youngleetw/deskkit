@@ -1,4 +1,4 @@
-;; 沙盒限額測試用的最小 WIT 0.2 `widget` world 元件（手寫 WAT，只供 deskkit-runtime 單元測試）。
+;; 沙盒限額測試用的最小 WIT 0.4 `widget` world 元件（手寫 WAT，只供 deskkit-runtime 單元測試）。
 ;;
 ;; 匯出型別與 `wit/widget.wit` 結構完全相同（wasmtime 以結構比對匯出函式型別）；
 ;; 不匯入任何宿主介面。`on-wakeup(timestamp-ms)` 依參數做不同的事：
@@ -121,6 +121,10 @@
     (field "color" $semantic-color) (field "value-font-size" (option f32))
     (field "stroke-width" (option f32))))
   (export $ring-props "ring-props" (type $ring-props'))
+  (type $clock-props' (record
+    (field "hour" u8) (field "minute" u8) (field "second" u8)
+    (field "show-seconds" bool) (field "minimal-face" bool)))
+  (export $clock-props "clock-props" (type $clock-props'))
   (type $progress-props' (record
     (field "label" string) (field "ratio" f32) (field "value-text" string)
     (field "color" $semantic-color)))
@@ -142,6 +146,7 @@
   (type $node-kind' (variant
     (case "vstack") (case "hstack") (case "grid" u8) (case "spacer")
     (case "text" $text-props) (case "ring-gauge" $ring-props) (case "arc-gauge" $ring-props)
+    (case "analog-clock" $clock-props)
     (case "progress-bar" $progress-props) (case "range-bar" $range-bar-props)
     (case "divider" bool) (case "sparkline" $sparkline-props)
     (case "button" $button-props) (case "image" $image-props)))

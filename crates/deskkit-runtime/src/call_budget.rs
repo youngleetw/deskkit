@@ -119,7 +119,8 @@ fn node_strings(node: &FlatUiNode) -> impl Iterator<Item = &str> {
         | FlatNodeKind::Spacer
         | FlatNodeKind::Sparkline { .. }
         | FlatNodeKind::RangeBar { .. }
-        | FlatNodeKind::Divider { .. } => [None, None, None],
+        | FlatNodeKind::Divider { .. }
+        | FlatNodeKind::AnalogClock { .. } => [None, None, None],
     };
     kind.into_iter()
         .chain(std::iter::once(node.accessible_label.as_deref()))

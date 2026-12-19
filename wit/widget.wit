@@ -1,4 +1,4 @@
-package deskkit:widget@0.3.0;
+package deskkit:widget@0.4.0;
 
 /// 基礎幾何、尺寸、主題與宣告式扁平 UI 樹型別（WIT 唯一真相來源）
 interface types {
@@ -76,6 +76,20 @@ interface types {
         color: semantic-color,
     }
 
+    /// 類比時鐘表面（圓形表盤與時／分／秒指針；時間分量由小工具以本地時區換算後傳入）
+    record clock-props {
+        /// 目前小時（0..=23，本地時區）
+        hour: u8,
+        /// 目前分鐘（0..=59，本地時區）
+        minute: u8,
+        /// 目前秒數（0..=59，本地時區；show-seconds 為 false 時僅供分針平滑移動）
+        second: u8,
+        /// 是否顯示秒針（false 時分針隨秒數平滑移動）
+        show-seconds: bool,
+        /// 極簡表面：省略外環與刻度，僅保留指針與中心軸（「指針」風格）
+        minimal-face: bool,
+    }
+
     record range-bar-props {
         /// 區間起點比例 (0.0..=1.0)
         start: f32,
@@ -120,6 +134,7 @@ interface types {
         text(text-props),
         ring-gauge(ring-props),
         arc-gauge(ring-props),
+        analog-clock(clock-props),
         progress-bar(progress-props),
         range-bar(range-bar-props),
         divider(bool),

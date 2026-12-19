@@ -80,6 +80,21 @@ enum ClockStyle {
     WorldClock,
     MinimalGiant,
     EditorialLunar,
+    /// 圓形時鐘：完整表盤（分隔環、刻度與時／分／秒指針）由宿主畫師繪製
+    AnalogFull,
+    /// 指針：極簡表面，僅指針與中心軸，無外環與刻度
+    AnalogHands,
+    /// 純數字：只有大字體 HH:MM(:SS) 數字，無日期、無農曆、無其他裝飾
+    Digits,
+}
+
+impl ClockStyle {
+    /// 此風格是否一律顯示秒數。類比時鐘風格的秒針恆常顯示（宿主以 live second 加
+    /// second/60 讓分針平滑移動），喚醒週期必須照「秒數開啟」處理，不受 `show_seconds`
+    /// 設定影響；純數字風格則跟隨 `show_seconds` 設定。
+    const fn shows_seconds(self) -> bool {
+        matches!(self, ClockStyle::AnalogFull | ClockStyle::AnalogHands)
+    }
 }
 
 /// 公元 2000–2100 年農曆資料表（經 Windows `ChineseLunisolarCalendar` 校驗；每項 4 bytes，零外部依賴）。
@@ -259,6 +274,9 @@ impl ClockWidget {
                             "world_clock" => ClockStyle::WorldClock,
                             "minimal_giant" => ClockStyle::MinimalGiant,
                             "editorial_lunar" => ClockStyle::EditorialLunar,
+                            "analog_full" => ClockStyle::AnalogFull,
+                            "analog_hands" => ClockStyle::AnalogHands,
+                            "digits" => ClockStyle::Digits,
                             _ => ClockStyle::Classic,
                         };
                     }
@@ -407,6 +425,19 @@ fn epoch_day(timestamp_ms: u64, offset_minutes: i32) -> i64 {
     (total_secs + i64::from(offset_minutes) * 60).div_euclid(86_400)
 }
 
+/// 指定時區偏移下的本地時間時、分、秒分量（時 0..=23、分／秒 0..=59），
+/// 供類比時鐘風格使用；防衛性 clamp，確保不超出 `u8` 合法範圍。
+fn local_time_parts(timestamp_ms: u64, offset_minutes: i32) -> (u8, u8, u8) {
+    let total_secs = i64::try_from(timestamp_ms / 1_000).unwrap_or(0);
+    let shifted = total_secs + i64::from(offset_minutes) * 60;
+    let secs_in_day = shifted.rem_euclid(86_400);
+    (
+        u8::try_from((secs_in_day / 3_600).min(23)).unwrap_or(0),
+        u8::try_from(((secs_in_day % 3_600) / 60).min(59)).unwrap_or(0),
+        u8::try_from((secs_in_day % 60).min(59)).unwrap_or(0),
+    )
+}
+
 /// 遠端城市相對本地是「昨天」或「明天」；同一天時為 `None`（不標示）。
 fn relative_day_word(
     timestamp_ms: u64,
@@ -552,11 +583,15 @@ impl Widget for ClockWidget {
     }
 
     fn on_wakeup(&mut self, timestamp_ms: u64) -> bool {
-        let unit = if self.show_seconds { 1_000 } else { 60_000 };
+        // 類比時鐘風格一律顯示秒針：宿主的分針角度使用 live second（加 second/60）
+        // 平滑移動，若沒有每秒喚醒，分針會每分鐘跳動一次而非平滑移動；因此即使
+        // `show_seconds` 設定關閉，類比風格仍強制每秒喚醒。純數字風格則跟隨設定。
+        let seconds_on = self.show_seconds || self.style.shows_seconds();
+        let unit = if seconds_on { 1_000 } else { 60_000 };
         let prev_tick = self.last_timestamp_ms / unit;
         let next_tick = timestamp_ms / unit;
         self.last_timestamp_ms = timestamp_ms;
-        if !self.show_seconds {
+        if !seconds_on {
             // 畫面最快每分鐘才變一次：預約下一個整分，在那之前宿主不必再喚醒；
             // 開啟秒數時不預約，宿主預設的每秒喚醒維持每秒更新
             let _ = deskkit_sdk::host_request_wakeup((timestamp_ms / 60_000 + 1) * 60_000);
@@ -571,12 +606,23 @@ impl Widget for ClockWidget {
                 true
             }
             "cycle_style" => {
+                let prev = self.style;
                 self.style = match self.style {
                     ClockStyle::Classic => ClockStyle::WorldClock,
                     ClockStyle::WorldClock => ClockStyle::MinimalGiant,
                     ClockStyle::MinimalGiant => ClockStyle::EditorialLunar,
-                    ClockStyle::EditorialLunar => ClockStyle::Classic,
+                    ClockStyle::EditorialLunar => ClockStyle::AnalogFull,
+                    ClockStyle::AnalogFull => ClockStyle::AnalogHands,
+                    ClockStyle::AnalogHands => ClockStyle::Digits,
+                    ClockStyle::Digits => ClockStyle::Classic,
                 };
+                // 從不顯示秒數的風格切入類比風格時，先前可能已預約下一個整分喚醒：
+                // 重新預約下一整秒，否則秒針最多靜止 60 秒、分針改為每分鐘跳動
+                if self.style.shows_seconds() && !prev.shows_seconds() && !self.show_seconds {
+                    let _ = deskkit_sdk::host_request_wakeup(
+                        (self.last_timestamp_ms / 1_000 + 1) * 1_000,
+                    );
+                }
                 true
             }
             _ => false,
@@ -590,6 +636,22 @@ impl Widget for ClockWidget {
         } else {
             self.last_timestamp_ms
         };
+        // 類比時鐘風格：表盤、環、刻度與指針全部由宿主畫師繪製，小工具只供給本地
+        // 時間分量；秒針恆常顯示，分針由宿主以 second/60 平滑移動，不另建圓環節點
+        if matches!(self.style, ClockStyle::AnalogFull | ClockStyle::AnalogHands) {
+            let (hour, minute, second) = local_time_parts(ts, self.local_offset_minutes);
+            return UiNode::VStack {
+                gap: 0.0,
+                padding: 16.0,
+                children: vec![UiNode::AnalogClock {
+                    hour,
+                    minute,
+                    second,
+                    show_seconds: true,
+                    minimal_face: self.style == ClockStyle::AnalogHands,
+                }],
+            };
+        }
         let (time_str, suffix) = self.format_time(ts, self.local_offset_minutes, self.show_seconds);
         let (date_str, lunar_str) = self.format_date_and_lunar(ts, self.local_offset_minutes);
         let (_, full_date_str, lunar_full_str) =
@@ -847,6 +909,28 @@ impl Widget for ClockWidget {
                 gap: 0.0,
                 padding: 16.0,
                 children: items,
+            };
+        }
+
+        // 純數字風格：只剩大字體 HH:MM(:SS) 數字（12 小時制時 AM/PM 以小字接在數字後，
+        // 沿用既有慣例），無城市標題、無日期、無農曆；字級與字重沿用極簡大字風格慣例
+        if self.style == ClockStyle::Digits {
+            let twelve = !hero_suffix.is_empty();
+            let (roomy, tight) = match ctx.size {
+                WidgetSize::Small2x2 => (44.0, 26.0),
+                WidgetSize::Medium4x2 => (64.0, 42.0),
+                WidgetSize::Large4x4 => (104.0, 60.0),
+                WidgetSize::XLarge6x4 => (96.0, 80.0),
+            };
+            let hero_size = if self.show_seconds || twelve {
+                tight
+            } else {
+                roomy
+            };
+            return UiNode::VStack {
+                gap: 0.0,
+                padding: 16.0,
+                children: vec![UiNode::Spacer, hero(hero_size), UiNode::Spacer],
             };
         }
 
@@ -1387,5 +1471,201 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 類比時鐘風格：小工具只建立一個 `AnalogClock` 節點（環、刻度與指針由宿主繪製，
+    /// 不另建節點），時分秒為本地時區分量且秒針恆常顯示。
+    #[test]
+    fn analog_styles_render_single_clock_node_with_local_time() {
+        // 2026-12-10 11:56:00 UTC = 台北 19:56:00
+        let ts_ms = (20_797_u64 * 86_400 + 11 * 3_600 + 56 * 60) * 1_000;
+        let flat_nodes = |style: &str| -> Vec<deskkit_sdk::FlatUiNode> {
+            let mut clock = ClockWidget::default();
+            assert!(
+                clock
+                    .on_init(&format!(
+                        "host_tz_offset_min = 480\ndisplay_style = {style}"
+                    ))
+                    .is_ok()
+            );
+            assert!(clock.on_wakeup(ts_ms));
+            clock
+                .on_render(&FrameContext::for_size(
+                    WidgetSize::Medium4x2,
+                    ThemeMode::Dark,
+                    1.0,
+                ))
+                .to_flat_nodes()
+        };
+        for (style, minimal_face) in [("analog_full", false), ("analog_hands", true)] {
+            let flat = flat_nodes(style);
+            assert_eq!(
+                flat.iter()
+                    .filter(|n| matches!(n.kind, FlatNodeKind::AnalogClock { .. }))
+                    .count(),
+                1,
+                "{style}"
+            );
+            // 圓環與刻度由宿主畫師繪製：卡面沒有任何文字或額外裝飾節點
+            assert!(
+                !flat
+                    .iter()
+                    .any(|n| matches!(n.kind, FlatNodeKind::Text { .. })),
+                "{style}"
+            );
+            assert!(flat.iter().any(|n| matches!(
+                &n.kind,
+                FlatNodeKind::AnalogClock {
+                    hour,
+                    minute,
+                    second,
+                    show_seconds,
+                    minimal_face: face,
+                } if *hour == 19 && *minute == 56 && *second == 0 && *show_seconds
+                    && *face == minimal_face
+            )));
+        }
+    }
+
+    /// 新增風格設定值的解析；未知值回落經典風格。
+    #[test]
+    fn new_style_config_values_map_to_styles() {
+        let mut clock = ClockWidget::default();
+        for (value, expected) in [
+            ("analog_full", ClockStyle::AnalogFull),
+            ("analog_hands", ClockStyle::AnalogHands),
+            ("digits", ClockStyle::Digits),
+        ] {
+            assert!(
+                clock
+                    .on_config_changed(&format!("display_style = {value}"))
+                    .is_ok()
+            );
+            assert_eq!(clock.style, expected, "{value}");
+        }
+        assert!(clock.on_config_changed("display_style = nope").is_ok());
+        assert_eq!(clock.style, ClockStyle::Classic);
+    }
+
+    /// `cycle_style` 依序輪替所有選項（含三個新風格）後回到起點。
+    #[test]
+    fn cycle_style_visits_every_option_including_new_styles() {
+        let mut clock = ClockWidget::default();
+        assert_eq!(clock.style, ClockStyle::Classic);
+        let mut seen = vec![clock.style];
+        for _ in 0..6 {
+            assert!(clock.on_action("cycle_style"));
+            seen.push(clock.style);
+        }
+        assert_eq!(
+            seen,
+            [
+                ClockStyle::Classic,
+                ClockStyle::WorldClock,
+                ClockStyle::MinimalGiant,
+                ClockStyle::EditorialLunar,
+                ClockStyle::AnalogFull,
+                ClockStyle::AnalogHands,
+                ClockStyle::Digits,
+            ]
+        );
+        assert!(clock.on_action("cycle_style"));
+        assert_eq!(clock.style, ClockStyle::Classic);
+    }
+
+    /// 喚醒週期：類比時鐘風格即使 `show_seconds` 關閉也強制每秒喚醒（宿主分針角度
+    /// 使用 live second 平滑移動）；純數字風格跟隨 `show_seconds` 設定。
+    #[test]
+    fn wakeup_cadence_follows_style_not_only_seconds_setting() {
+        let ts = 1_796_745_600_000_u64; // 整秒邊界
+        for style in ["analog_full", "analog_hands"] {
+            let mut clock = ClockWidget::default();
+            assert!(
+                clock
+                    .on_init(&format!("display_style = {style}\nshow_seconds = false"))
+                    .is_ok()
+            );
+            assert!(clock.on_wakeup(ts), "{style}");
+            assert!(!clock.on_wakeup(ts + 999), "{style}：同一秒內不重繪");
+            assert!(clock.on_wakeup(ts + 1_000), "{style}：每秒重繪");
+        }
+        // 對照組：經典風格關閉秒數時每分鐘喚醒
+        let mut classic = ClockWidget::default();
+        assert!(
+            classic
+                .on_init("display_style = classic\nshow_seconds = false")
+                .is_ok()
+        );
+        assert!(classic.on_wakeup(ts));
+        assert!(!classic.on_wakeup(ts + 1_000), "經典風格每分鐘");
+        assert!(classic.on_wakeup(ts + 60_000), "下一個整分");
+        // 純數字風格跟隨 `show_seconds` 設定
+        let mut digits = ClockWidget::default();
+        assert!(
+            digits
+                .on_init("display_style = digits\nshow_seconds = false")
+                .is_ok()
+        );
+        assert!(digits.on_wakeup(ts));
+        assert!(!digits.on_wakeup(ts + 1_000), "關閉秒數每分鐘");
+        let mut digits_sec = ClockWidget::default();
+        assert!(
+            digits_sec
+                .on_init("display_style = digits\nshow_seconds = true")
+                .is_ok()
+        );
+        assert!(digits_sec.on_wakeup(ts));
+        assert!(digits_sec.on_wakeup(ts + 1_000), "開啟秒數每秒");
+    }
+
+    /// 本地時間分量在任何時區偏移下都在合法範圍內（防衛性 clamp）。
+    #[test]
+    fn local_time_parts_stay_within_u8_ranges() {
+        let ts = (20_797_u64 * 86_400 + 11 * 3_600 + 56 * 60 + 30) * 1_000;
+        for offset in [-12 * 60, -5 * 60, 0, 330, 480, 14 * 60] {
+            let (hour, minute, second) = local_time_parts(ts, offset);
+            assert!(hour <= 23 && minute <= 59 && second <= 59, "{offset}");
+        }
+    }
+
+    /// 純數字風格：只剩大字體數字（12 小時制時 AM/PM 以小字接在數字後），
+    /// 無城市標題、無日期、無農曆。
+    #[test]
+    fn digits_style_renders_only_the_time_digits() {
+        // 2026-12-10 11:56:00 UTC = 台北 19:56:00
+        let ts_ms = (20_797_u64 * 86_400 + 11 * 3_600 + 56 * 60) * 1_000;
+        let texts = |config: &str| -> Vec<String> {
+            let mut clock = ClockWidget::default();
+            assert!(clock.on_init(config).is_ok());
+            assert!(clock.on_wakeup(ts_ms));
+            clock
+                .on_render(&FrameContext::for_size(
+                    WidgetSize::Medium4x2,
+                    ThemeMode::Dark,
+                    1.0,
+                ))
+                .to_flat_nodes()
+                .into_iter()
+                .filter_map(|n| match n.kind {
+                    FlatNodeKind::Text { content, .. } => Some(content),
+                    _ => None,
+                })
+                .collect()
+        };
+        // 24 小時制：只剩數字
+        assert_eq!(
+            texts("host_tz_offset_min = 480\ndisplay_style = digits"),
+            ["19:56"]
+        );
+        // 12 小時制：AM/PM 接在數字後（沿用既有慣例）
+        assert_eq!(
+            texts("host_tz_offset_min = 480\ndisplay_style = digits\nuse_24h = false"),
+            ["07:56", "PM"]
+        );
+        // 開啟秒數：HH:MM:SS
+        assert_eq!(
+            texts("host_tz_offset_min = 480\ndisplay_style = digits\nshow_seconds = true"),
+            ["19:56:00"]
+        );
     }
 }

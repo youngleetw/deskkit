@@ -141,6 +141,19 @@ pub enum PrimitiveKind {
         /// 選配弧線寬度 (DIP)
         stroke_width: Option<f32>,
     },
+    /// 類比時鐘表面（圓形表盤與時／分／秒指針）
+    AnalogClock {
+        /// 目前小時（0..=23，本地時區）
+        hour: u8,
+        /// 目前分鐘（0..=59，本地時區）
+        minute: u8,
+        /// 目前秒數（0..=59，本地時區）
+        second: u8,
+        /// 是否顯示秒針（false 時分針隨秒數平滑移動）
+        show_seconds: bool,
+        /// 極簡表面：省略外環與刻度，僅保留指針與中心軸
+        minimal_face: bool,
+    },
     /// 橫條進度條
     ProgressBar {
         /// 標籤
@@ -259,9 +272,9 @@ struct LayoutMemoEntry {
     leaf_nodes: Vec<usize>,
 }
 
-/// 判斷兩個節點是否「排版等價」：除儀表／進度條的 `ratio` 外完全相同。
+/// 判斷兩個節點是否「排版等價」：除儀表／進度條的 `ratio` 與時鐘時間分量外完全相同。
 ///
-/// `ratio` 只影響弧線與填色長度，不影響任何節點的位置或尺寸。
+/// `ratio` 只影響弧線與填色長度、時鐘分量只影響指針角度，皆不影響任何節點的位置或尺寸。
 fn layout_equivalent(a: &FlatUiNode, b: &FlatUiNode) -> bool {
     if a.id != b.id || a.parent != b.parent || a.style != b.style {
         return false;
@@ -317,6 +330,7 @@ fn layout_equivalent(a: &FlatUiNode, b: &FlatUiNode) -> bool {
                 ..
             },
         ) => la == lb && va == vb && ca == cb,
+        (FlatNodeKind::AnalogClock { .. }, FlatNodeKind::AnalogClock { .. }) => true,
         (ka, kb) => ka == kb,
     }
 }
@@ -344,7 +358,7 @@ fn leaf_node_order(nodes: &[FlatUiNode]) -> Vec<usize> {
     out
 }
 
-/// 把節點目前的儀表比例回填到快取的原語複本。
+/// 把節點目前的儀表比例與時鐘時間回填到快取的原語複本。
 fn patch_gauge_ratios(
     primitives: &mut [DrawPrimitive],
     leaf_nodes: &[usize],
@@ -364,6 +378,28 @@ fn patch_gauge_ratios(
                 PrimitiveKind::ProgressBar { ratio, .. },
                 FlatNodeKind::ProgressBar { ratio: live, .. },
             ) => *ratio = live.clamp(0.0, 1.0),
+            (
+                PrimitiveKind::AnalogClock {
+                    hour,
+                    minute,
+                    second,
+                    show_seconds,
+                    minimal_face,
+                },
+                FlatNodeKind::AnalogClock {
+                    hour: live_hour,
+                    minute: live_minute,
+                    second: live_second,
+                    show_seconds: live_show,
+                    minimal_face: live_minimal,
+                },
+            ) => {
+                *hour = *live_hour;
+                *minute = *live_minute;
+                *second = *live_second;
+                *show_seconds = *live_show;
+                *minimal_face = *live_minimal;
+            }
             _ => {}
         }
     }
@@ -818,6 +854,38 @@ impl LayoutEngine {
                             color: *color,
                             value_font_size: value_font_size.filter(|v| v.is_finite()),
                             stroke_width: stroke_width.filter(|v| v.is_finite()),
+                        }),
+                    )
+                    .map_err(|e| RenderError::Layout(format!("{e:?}")))
+            }
+            FlatNodeKind::AnalogClock {
+                hour,
+                minute,
+                second,
+                show_seconds,
+                minimal_face,
+            } => {
+                let style = Style {
+                    flex_grow: 1.0,
+                    size: Size {
+                        width: auto(),
+                        height: percent(1.0_f32),
+                    },
+                    min_size: Size {
+                        width: length(64.0_f32),
+                        height: length(64.0_f32),
+                    },
+                    ..Style::DEFAULT
+                };
+                self.tree
+                    .new_leaf_with_context(
+                        style,
+                        Some(PrimitiveKind::AnalogClock {
+                            hour: (*hour).min(23),
+                            minute: (*minute).min(59),
+                            second: (*second).min(59),
+                            show_seconds: *show_seconds,
+                            minimal_face: *minimal_face,
                         }),
                     )
                     .map_err(|e| RenderError::Layout(format!("{e:?}")))
@@ -1355,6 +1423,7 @@ pub(crate) fn audit_primitives_with_padding(
             PrimitiveKind::Sparkline { .. } => "走勢圖".to_string(),
             PrimitiveKind::Button { action_id, .. } => format!("按鈕 {action_id}"),
             PrimitiveKind::Image { asset_id, .. } => format!("圖片 {asset_id}"),
+            PrimitiveKind::AnalogClock { .. } => "類比時鐘".to_string(),
         };
         if prim.x < -EPS
             || prim.y < -EPS

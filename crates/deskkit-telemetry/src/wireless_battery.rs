@@ -7,6 +7,8 @@
 //! 3. **標準 HID / `HID++` 2.0 協定解碼與非阻塞 HID Battery System 探索**：
 //!    內建完整 Logitech `HID++` 2.0 (`0x1000` Battery Status / `0x1004` Unified Battery) 與標準 HID 電量封包解析器，
 //!    並對回報 HID Usage Page `0x85`（Battery System）的裝置執行零阻塞 Feature Report 探測。
+//! 4. **雷柏（Rapoo）2.4GHz 廠商自訂 HID**：被動收集 `FF00:0002` 集合的狀態報告
+//!    （Nordic 54L 13/16/19 位元組與舊版 7 位元組 `BB B0` 訊框），並對 VT3SE 執行主動查詢。
 //!
 //! 嚴格遵守誠實呈現原則：若未偵測到任何回報電量的無線週邊，誠實回傳空 `Vec`，絕不虛構數據。
 
@@ -28,6 +30,8 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::core::{GUID, PCSTR, PCWSTR, s, w};
+
+use crate::rapoo_battery::{collect_rapoo_batteries, drop_rapoo_duplicates};
 
 /// 低電量警示門檻百分比（未充電且電量 `<= 15%` 觸發紅色警示）。
 #[allow(dead_code)] // 僅測試使用（production 低電量判斷在宿主端）
@@ -63,12 +67,12 @@ const DEVPROP_TYPE_STRING: u32 = 0x0000_0012;
 /// HID Battery System 標準 Usage Page (`0x85`)。
 const HID_USAGE_PAGE_BATTERY_SYSTEM: u16 = 0x0085;
 /// `HIDP_STATUS_SUCCESS` 常數 (`0x0011_0000`)。
-const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
+pub(crate) const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
 
 /// 單次裝置枚舉安全上限，防止異常驅動節點造成無窮迴圈。
 const MAX_ENUM_DEVICES: u32 = 4096;
 /// 單次 HID 介面枚舉安全上限。
-const MAX_ENUM_HID_INTERFACES: u32 = 512;
+pub(crate) const MAX_ENUM_HID_INTERFACES: u32 = 512;
 
 /// `XInputGetBatteryInformation` 原生 ABI 回傳結構。
 #[repr(C)]
@@ -620,7 +624,8 @@ pub fn deduplicate_and_sort(devices: Vec<WirelessDeviceBattery>) -> Vec<Wireless
     out
 }
 
-/// 採集本機目前所有可讀取電量的無線週邊裝置（Bluetooth + `XInput` + 非阻塞標準 HID Battery）。
+/// 採集本機目前所有可讀取電量的無線週邊裝置
+/// （Bluetooth + `XInput` + 非阻塞標準 HID Battery + 雷柏 2.4GHz 廠商自訂 HID）。
 ///
 /// 100% 標準使用者免管理員權限；無無線裝置回報電量時誠實回傳空 `Vec`。
 #[must_use]
@@ -629,14 +634,16 @@ pub fn collect_wireless_batteries() -> Vec<WirelessDeviceBattery> {
     devices.extend(collect_bluetooth_batteries());
     devices.extend(collect_xinput_batteries());
     devices.extend(collect_hid_battery_devices());
+    devices.extend(collect_rapoo_batteries());
+    devices = drop_rapoo_duplicates(devices);
     deduplicate_and_sort(devices)
 }
 
 /// RAII 封裝動態載入之 Windows DLL，確保離開作用域時呼叫 `FreeLibrary`。
-struct DynamicLibrary(HMODULE);
+pub(crate) struct DynamicLibrary(HMODULE);
 
 impl DynamicLibrary {
-    fn load(name: PCWSTR) -> Option<Self> {
+    pub(crate) fn load(name: PCWSTR) -> Option<Self> {
         // SAFETY: `name` 為靜態合法 NUL 結尾寬字串，`LoadLibraryW` 失敗回傳 `Err`。
         let module = unsafe { LoadLibraryW(name).ok()? };
         if module.is_invalid() {
@@ -646,7 +653,7 @@ impl DynamicLibrary {
         }
     }
 
-    fn get_proc(&self, symbol: PCSTR) -> Option<unsafe extern "system" fn() -> isize> {
+    pub(crate) fn get_proc(&self, symbol: PCSTR) -> Option<unsafe extern "system" fn() -> isize> {
         // SAFETY: `self.0` 為有效已載入模組控制代碼，`symbol` 為 NUL 結尾 ASCII 字串。
         unsafe { GetProcAddress(self.0, symbol) }
     }
@@ -665,7 +672,7 @@ impl Drop for DynamicLibrary {
 }
 
 /// RAII 封裝 `SetupDiGetClassDevsW` 控制代碼。
-struct DevInfoGuard(HDEVINFO);
+pub(crate) struct DevInfoGuard(pub(crate) HDEVINFO);
 
 impl Drop for DevInfoGuard {
     fn drop(&mut self) {
@@ -680,7 +687,7 @@ impl Drop for DevInfoGuard {
 }
 
 /// RAII 封裝 Win32 `HANDLE`。
-struct WinHandleGuard(HANDLE);
+pub(crate) struct WinHandleGuard(pub(crate) HANDLE);
 
 impl Drop for WinHandleGuard {
     fn drop(&mut self) {
@@ -925,47 +932,47 @@ fn query_registry_prop_string(
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-struct HidpCaps {
-    usage: u16,
-    usage_page: u16,
-    input_report_byte_length: u16,
-    output_report_byte_length: u16,
-    feature_report_byte_length: u16,
-    reserved: [u16; 17],
-    number_link_collection_nodes: u16,
-    number_input_button_caps: u16,
-    number_input_value_caps: u16,
-    number_input_data_indices: u16,
-    number_output_button_caps: u16,
-    number_output_value_caps: u16,
-    number_output_data_indices: u16,
-    number_feature_button_caps: u16,
-    number_feature_value_caps: u16,
-    number_feature_data_indices: u16,
+pub(crate) struct HidpCaps {
+    pub(crate) usage: u16,
+    pub(crate) usage_page: u16,
+    pub(crate) input_report_byte_length: u16,
+    pub(crate) output_report_byte_length: u16,
+    pub(crate) feature_report_byte_length: u16,
+    pub(crate) reserved: [u16; 17],
+    pub(crate) number_link_collection_nodes: u16,
+    pub(crate) number_input_button_caps: u16,
+    pub(crate) number_input_value_caps: u16,
+    pub(crate) number_input_data_indices: u16,
+    pub(crate) number_output_button_caps: u16,
+    pub(crate) number_output_value_caps: u16,
+    pub(crate) number_output_data_indices: u16,
+    pub(crate) number_feature_button_caps: u16,
+    pub(crate) number_feature_value_caps: u16,
+    pub(crate) number_feature_data_indices: u16,
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-struct HiddAttributes {
-    size: u32,
-    vendor_id: u16,
-    product_id: u16,
-    version_number: u16,
+pub(crate) struct HiddAttributes {
+    pub(crate) size: u32,
+    pub(crate) vendor_id: u16,
+    pub(crate) product_id: u16,
+    pub(crate) version_number: u16,
 }
 
-type FarProcFn = unsafe extern "system" fn() -> isize;
-type HidDGetHidGuidFn = unsafe extern "system" fn(*mut GUID);
-type HidDGetAttributesFn = unsafe extern "system" fn(HANDLE, *mut HiddAttributes) -> u8;
-type HidDGetProductStringFn = unsafe extern "system" fn(HANDLE, *mut c_void, u32) -> u8;
-type HidDGetPreparsedDataFn = unsafe extern "system" fn(HANDLE, *mut *mut c_void) -> u8;
-type HidDFreePreparsedDataFn = unsafe extern "system" fn(*mut c_void) -> u8;
-type HidPGetCapsFn = unsafe extern "system" fn(*mut c_void, *mut HidpCaps) -> i32;
+pub(crate) type FarProcFn = unsafe extern "system" fn() -> isize;
+pub(crate) type HidDGetHidGuidFn = unsafe extern "system" fn(*mut GUID);
+pub(crate) type HidDGetAttributesFn = unsafe extern "system" fn(HANDLE, *mut HiddAttributes) -> u8;
+pub(crate) type HidDGetProductStringFn = unsafe extern "system" fn(HANDLE, *mut c_void, u32) -> u8;
+pub(crate) type HidDGetPreparsedDataFn = unsafe extern "system" fn(HANDLE, *mut *mut c_void) -> u8;
+pub(crate) type HidDFreePreparsedDataFn = unsafe extern "system" fn(*mut c_void) -> u8;
+pub(crate) type HidPGetCapsFn = unsafe extern "system" fn(*mut c_void, *mut HidpCaps) -> i32;
 type HidDGetFeatureFn = unsafe extern "system" fn(HANDLE, *mut c_void, u32) -> u8;
 
 /// RAII 封裝 `HidD_GetPreparsedData` 配置之不透明指標，確保永遠呼叫 `HidD_FreePreparsedData`。
-struct HidPreparsedGuard {
-    ptr: *mut c_void,
-    free_fn: HidDFreePreparsedDataFn,
+pub(crate) struct HidPreparsedGuard {
+    pub(crate) ptr: *mut c_void,
+    pub(crate) free_fn: HidDFreePreparsedDataFn,
 }
 
 impl Drop for HidPreparsedGuard {
@@ -1058,7 +1065,7 @@ fn collect_hid_battery_devices() -> Vec<WirelessDeviceBattery> {
             break;
         }
 
-        let Some(handle) = open_hid_metadata_handle(dev_info.0, &iface_data) else {
+        let Some((handle, _)) = open_hid_metadata_handle(dev_info.0, &iface_data) else {
             continue;
         };
 
@@ -1168,10 +1175,10 @@ fn collect_hid_battery_devices() -> Vec<WirelessDeviceBattery> {
     out
 }
 
-fn open_hid_metadata_handle(
+pub(crate) fn open_hid_metadata_handle(
     dev_info: HDEVINFO,
     iface_data: &SP_DEVICE_INTERFACE_DATA,
-) -> Option<WinHandleGuard> {
+) -> Option<(WinHandleGuard, String)> {
     let mut required_size: u32 = 0;
     // SAFETY: 先查詢所需緩衝區大小，避免任何緩衝區溢位。
     unsafe {
@@ -1226,12 +1233,14 @@ fn open_hid_metadata_handle(
         if raw_handle.is_invalid() {
             None
         } else {
-            Some(WinHandleGuard(raw_handle))
+            // SAFETY: `device_path` 指向本 unsafe 區塊內有效的 NUL 結尾寬字串。
+            let path = device_path.to_string().unwrap_or_default();
+            Some((WinHandleGuard(raw_handle), path))
         }
     }
 }
 
-fn decode_utf16_z(buf: &[u16]) -> String {
+pub(crate) fn decode_utf16_z(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end]).trim().to_string()
 }

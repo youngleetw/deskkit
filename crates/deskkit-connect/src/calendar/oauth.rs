@@ -25,13 +25,17 @@ const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
 /// 回呼請求標頭讀取上限。
 const MAX_REQUEST_BYTES: usize = 8 * 1024;
 
-/// 支援的行事曆帳號供應商。
+/// 支援的帳號供應商（行事曆與待辦清單共用同一組 `OAuth` 流程）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Provider {
     /// Google 日曆（`calendar.readonly`）
     Google,
     /// Microsoft 365 / Outlook（Microsoft Graph `Calendars.Read`）
     Microsoft,
+    /// Google 待辦清單（`tasks` scope）
+    GoogleTasks,
+    /// Microsoft To Do（Microsoft Graph `Tasks.ReadWrite`）
+    MicrosoftTodo,
 }
 
 impl Provider {
@@ -47,8 +51,8 @@ impl Provider {
     /// 顯示名稱。
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::Google => "Google",
-            Self::Microsoft => "Microsoft",
+            Self::Google | Self::GoogleTasks => "Google",
+            Self::Microsoft | Self::MicrosoftTodo => "Microsoft",
         }
     }
 
@@ -57,6 +61,8 @@ impl Provider {
         match self {
             Self::Google => "calendar-google",
             Self::Microsoft => "calendar-microsoft",
+            Self::GoogleTasks => "todo-google",
+            Self::MicrosoftTodo => "todo-microsoft",
         }
     }
 
@@ -65,32 +71,48 @@ impl Provider {
     /// 編碼為單射（`.` → `_d`、`_` → `_u`，英數字與 `-` 不變），不同 ID 不會對應到同一個檔案；
     /// 含其他字元的 ID 回傳 `None`（視為未連結，也無法保存）。
     pub(crate) fn secret_name(self, widget_id: &str) -> Option<String> {
-        if widget_id.is_empty() {
-            return None;
-        }
-        let mut name = format!("{}--", self.legacy_secret_name());
-        for ch in widget_id.chars() {
-            match ch {
-                c if c.is_ascii_alphanumeric() || c == '-' => name.push(c),
-                '.' => name.push_str("_d"),
-                '_' => name.push_str("_u"),
-                _ => return None,
-            }
-        }
-        Some(name)
+        Some(format!(
+            "{}--{}",
+            self.legacy_secret_name(),
+            encode_widget_id_suffix(widget_id)?
+        ))
     }
+}
 
+/// 將小工具 ID 編碼為憑證名稱後綴（單射：`.` → `_d`、`_` → `_u`，英數字與 `-` 不變）；
+/// 含其他字元或空字串時回傳 `None`。行事曆權杖與待辦 iCloud 密碼共用。
+pub(crate) fn encode_widget_id_suffix(widget_id: &str) -> Option<String> {
+    if widget_id.is_empty() {
+        return None;
+    }
+    let mut name = String::new();
+    for ch in widget_id.chars() {
+        match ch {
+            c if c.is_ascii_alphanumeric() || c == '-' => name.push(c),
+            '.' => name.push_str("_d"),
+            '_' => name.push_str("_u"),
+            _ => return None,
+        }
+    }
+    Some(name)
+}
+
+impl Provider {
     const fn auth_endpoint(self) -> &'static str {
         match self {
-            Self::Google => "https://accounts.google.com/o/oauth2/v2/auth",
-            Self::Microsoft => "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+            Self::Google | Self::GoogleTasks => "https://accounts.google.com/o/oauth2/v2/auth",
+            Self::Microsoft | Self::MicrosoftTodo => {
+                "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
+            }
         }
     }
 
     const fn token_endpoint(self) -> (&'static str, &'static str) {
         match self {
-            Self::Google => ("oauth2.googleapis.com", "/token"),
-            Self::Microsoft => ("login.microsoftonline.com", "/common/oauth2/v2.0/token"),
+            Self::Google | Self::GoogleTasks => ("oauth2.googleapis.com", "/token"),
+            Self::Microsoft | Self::MicrosoftTodo => {
+                ("login.microsoftonline.com", "/common/oauth2/v2.0/token")
+            }
         }
     }
 
@@ -98,6 +120,8 @@ impl Provider {
         match self {
             Self::Google => "https://www.googleapis.com/auth/calendar.readonly",
             Self::Microsoft => "Calendars.Read offline_access",
+            Self::GoogleTasks => "https://www.googleapis.com/auth/tasks",
+            Self::MicrosoftTodo => "Tasks.ReadWrite offline_access",
         }
     }
 
@@ -105,8 +129,8 @@ impl Provider {
     /// 的「行動與桌面應用程式」平台需註冊 `http://localhost`（比對時忽略埠號）。
     fn redirect_uri(self, port: u16) -> String {
         match self {
-            Self::Google => format!("http://127.0.0.1:{port}"),
-            Self::Microsoft => format!("http://localhost:{port}"),
+            Self::Google | Self::GoogleTasks => format!("http://127.0.0.1:{port}"),
+            Self::Microsoft | Self::MicrosoftTodo => format!("http://localhost:{port}"),
         }
     }
 }
@@ -132,7 +156,7 @@ pub(crate) fn client_config(
     config: &BTreeMap<String, String>,
 ) -> Result<ClientConfig, String> {
     match provider {
-        Provider::Google => {
+        Provider::Google | Provider::GoogleTasks => {
             let client_id = clean_setting(config, "google_client_id")
                 .ok_or_else(|| "請先在設定填入 Google 用戶端 ID".to_string())?;
             let client_secret = clean_setting(config, "google_client_secret")
@@ -142,7 +166,7 @@ pub(crate) fn client_config(
                 client_secret: Some(client_secret),
             })
         }
-        Provider::Microsoft => {
+        Provider::Microsoft | Provider::MicrosoftTodo => {
             let client_id = clean_setting(config, "ms_client_id")
                 .ok_or_else(|| "請先在設定填入 Microsoft 應用程式 ID".to_string())?;
             Ok(ClientConfig {
@@ -199,8 +223,10 @@ pub(super) fn build_auth_url(
     ];
     match provider {
         // offline + consent：確保每次連結都會發出 refresh token
-        Provider::Google => pairs.extend([("access_type", "offline"), ("prompt", "consent")]),
-        Provider::Microsoft => {
+        Provider::Google | Provider::GoogleTasks => {
+            pairs.extend([("access_type", "offline"), ("prompt", "consent")]);
+        }
+        Provider::Microsoft | Provider::MicrosoftTodo => {
             pairs.extend([("response_mode", "query"), ("prompt", "select_account")]);
         }
     }
@@ -241,7 +267,7 @@ pub(super) fn build_refresh_form(
     if let Some(secret) = client.client_secret.as_deref() {
         pairs.push(("client_secret", secret));
     }
-    if provider == Provider::Microsoft {
+    if matches!(provider, Provider::Microsoft | Provider::MicrosoftTodo) {
         pairs.push(("scope", provider.scope()));
     }
     form_encode(&pairs)
@@ -584,7 +610,7 @@ pub(crate) fn disconnect(widget_id: &str, provider: Provider, data_dir: &Path) {
     let Some(name) = provider.secret_name(widget_id) else {
         return;
     };
-    if provider == Provider::Google {
+    if matches!(provider, Provider::Google | Provider::GoogleTasks) {
         if let Some(refresh) = secret_store::load(data_dir, &name) {
             let form = form_encode(&[("token", refresh.as_str())]);
             let _ = post_form("oauth2.googleapis.com", "/revoke", &form);
@@ -594,9 +620,14 @@ pub(crate) fn disconnect(widget_id: &str, provider: Provider, data_dir: &Path) {
     clear_cached_token(widget_id, provider);
 }
 
-/// 刪除指定小工具在本機保存的全部行事曆權杖（不連網撤銷；移除第三方套件時清理資料用）。
+/// 刪除指定小工具在本機保存的全部帳號權杖（行事曆與待辦；不連網撤銷；移除第三方套件時清理資料用）。
 pub(crate) fn forget_widget_tokens(widget_id: &str, data_dir: &Path) {
-    for provider in [Provider::Google, Provider::Microsoft] {
+    for provider in [
+        Provider::Google,
+        Provider::Microsoft,
+        Provider::GoogleTasks,
+        Provider::MicrosoftTodo,
+    ] {
         if let Some(name) = provider.secret_name(widget_id) {
             secret_store::delete(data_dir, &name);
         }
@@ -626,7 +657,7 @@ fn bind_loopback(provider: Provider) -> Result<(Vec<TcpListener>, u16), String> 
         .map_err(|_| "無法在本機開啟回呼連接埠".to_string())?
         .port();
     let mut listeners = vec![primary];
-    if provider == Provider::Microsoft {
+    if matches!(provider, Provider::Microsoft | Provider::MicrosoftTodo) {
         // `localhost` 可能先解析為 IPv6 loopback；同一埠也嘗試監聽 `[::1]`（失敗則略過）。
         if let Ok(v6) = TcpListener::bind(("::1", port)) {
             listeners.push(v6);

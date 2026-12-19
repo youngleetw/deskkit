@@ -358,6 +358,19 @@ fn to_wit_kind(kind: FlatNodeKind) -> wit_types::NodeKind {
             value_font_size,
             stroke_width,
         }),
+        FlatNodeKind::AnalogClock {
+            hour,
+            minute,
+            second,
+            show_seconds,
+            minimal_face,
+        } => wit_types::NodeKind::AnalogClock(wit_types::ClockProps {
+            hour,
+            minute,
+            second,
+            show_seconds,
+            minimal_face,
+        }),
         FlatNodeKind::ProgressBar {
             label,
             ratio,

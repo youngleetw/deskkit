@@ -179,7 +179,7 @@ SemanticColor (common)   ──WIT──▶    小工具 only sees these
 WidgetAnimator           ──宿主──▶    所有狀態轉換動效
 ```
 
-- 小工具**取得**：`ctx.theme`（ThemeMode）、`ctx.accent_rgba`（單一强调色）、`SemanticColor` 列舉。
+- 小工具**取得**：`ctx.theme`（ThemeMode）、`ctx.accent_rgba`（單一強调色）、`SemanticColor` 列舉。
 - 小工具**不取得**：玻璃參數、彈簧、字重決策——這些由宿主在繪製時套用。
 - 因此「把 Design Tokens 建進 SDK」的正確落點是：
   1. `deskkit-common` 的幾何／色調常數（已存在，唯一真相）；

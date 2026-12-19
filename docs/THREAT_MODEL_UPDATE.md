@@ -7,7 +7,7 @@
 
 | 資產 | 說明 |
 | :-- | :-- |
-| 安裝目錄 | `%LOCALAPPDATA%\Programs\DeskKit`（或 `install.ps1 -InstallDir` 指定處）：`deskkit-app.exe`、`wgt.exe`、`deskkit-login.exe`、內建套件與 `bundled-packages.sha256`。能替換這裡的人等於能以使用者身分執行任意程式碼。 |
+| 安裝目錄 | `%LOCALAPPDATA%\Programs\DeskKit`（或 `install.ps1 -InstallDir` 指定處）：`deskkit-app.exe`、`wgt.exe`、內建套件與 `bundled-packages.sha256`。能替換這裡的人等於能以使用者身分執行任意程式碼。 |
 | 使用者資料 | `%LOCALAPPDATA%\DeskKit`：版面、設定、小工具 KV、自行安裝的套件、本機 `.cwasm` 信任紀錄、帳號登入資料（DPAPI）。更新與套件安裝都**不得**改動既有資料。 |
 | 小工具沙盒 | 第三方套件只能取得 `manifest.toml` 宣告且使用者在同意面板看過的權限。 |
 

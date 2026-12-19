@@ -43,6 +43,12 @@ pub const PERM_STOCKS_SYNC: &str = "stocks.sync";
 pub const PERM_CALENDAR_SYNC: &str = "calendar.sync";
 /// 權限名稱：連結或中斷 Google / Microsoft 行事曆帳號。
 pub const PERM_CALENDAR_ACCOUNTS: &str = "calendar.accounts";
+/// 權限名稱：讀取此小工具連結的 Google 工作、Microsoft To Do 與 iCloud 提醒事項。
+pub const PERM_TODO_SYNC: &str = "todo.sync";
+/// 權限名稱：連結或中斷 Google / Microsoft To Do 帳號，或保存 iCloud 應用程式密碼。
+pub const PERM_TODO_ACCOUNTS: &str = "todo.accounts";
+/// 權限名稱：把待辦事項的完成狀態回寫到已連結的帳號。
+pub const PERM_TODO_WRITE: &str = "todo.write";
 /// 權限名稱：登入 `ChatGPT` / Claude 網站並讀取用量。
 pub const PERM_AI_USAGE: &str = "ai.usage";
 /// 權限名稱：開啟使用者在此小工具設定中釘選的 App、資料夾與網址，並開啟新增項目的輸入框。
@@ -79,6 +85,7 @@ pub(crate) const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
             "audio/device-adjust",
             "audio/device-mute",
             "audio/set-default",
+            "audio/set-volume",
             "audio/mute",
             "audio/toggle-mute",
             "audio/vol-down",
@@ -136,8 +143,26 @@ pub(crate) const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
         requires_clipboard_write: false,
     },
     HostActionPermission {
+        name: PERM_TODO_SYNC,
+        description_zh: "會連線到你在此小工具連結的 Google 工作、Microsoft To Do 與 iCloud 提醒事項帳號，讀取待辦項目",
+        verbs: &["todo/sync"],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
+        name: PERM_TODO_ACCOUNTS,
+        description_zh: "開啟瀏覽器連結或中斷 Google／Microsoft To Do 帳號，或保存 iCloud 應用程式密碼（憑證只供此小工具使用）",
+        verbs: &["todo/connect", "todo/disconnect"],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
+        name: PERM_TODO_WRITE,
+        description_zh: "把待辦事項的完成狀態回寫到你已連結的帳號",
+        verbs: &["todo/set_done"],
+        requires_clipboard_write: false,
+    },
+    HostActionPermission {
         name: PERM_AI_USAGE,
-        description_zh: "開啟登入視窗登入 ChatGPT／Claude 網站，並讀取你的用量與額度",
+        description_zh: "以預設瀏覽器登入 ChatGPT／Claude 網站，並讀取你的用量與額度",
         verbs: &["ai/fetch", "ai/login", "ai/logout"],
         requires_clipboard_write: false,
     },
@@ -204,7 +229,7 @@ pub fn is_known_host_action_permission(name: &str) -> bool {
 
 /// 背景來源（非點擊）的代為連網同步請求，同一小工具同一動詞的最小間隔。
 pub const BACKGROUND_SYNC_MIN_INTERVAL_MS: u64 = 30_000;
-/// 背景來源的本機輕量動作（重新讀取音訊裝置、保存便條）的最小間隔。
+/// 背景來源的本機輕量動作（重新讀取音訊裝置、拖曳調整主音量、保存便條）的最小間隔。
 pub const BACKGROUND_LOCAL_MIN_INTERVAL_MS: u64 = 2_000;
 
 /// 宿主動作的觸發條件。
@@ -229,12 +254,12 @@ pub const EXTERNAL_URI_GATE: HostActionGate = HostActionGate::UserGesture;
 #[must_use]
 pub fn host_action_gate(action_path: &str) -> HostActionGate {
     match host_action_verb(action_path) {
-        "weather/sync" | "stocks/sync" | "calendar/sync" | "ai/fetch" => {
+        "weather/sync" | "stocks/sync" | "calendar/sync" | "todo/sync" | "ai/fetch" => {
             HostActionGate::Throttled {
                 min_interval_ms: BACKGROUND_SYNC_MIN_INTERVAL_MS,
             }
         }
-        "audio/refresh-devices" | "notes/save" => HostActionGate::Throttled {
+        "audio/refresh-devices" | "audio/set-volume" | "notes/save" => HostActionGate::Throttled {
             min_interval_ms: BACKGROUND_LOCAL_MIN_INTERVAL_MS,
         },
         _ => HostActionGate::UserGesture,
@@ -586,8 +611,10 @@ preferred_interval_ms = 1000
             "weather/sync",
             "stocks/sync",
             "calendar/sync",
+            "todo/sync",
             "ai/fetch",
             "audio/refresh-devices",
+            "audio/set-volume",
             "notes/save",
         ];
         for perm in KNOWN_HOST_ACTION_PERMISSIONS {

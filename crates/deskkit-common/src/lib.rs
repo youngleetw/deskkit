@@ -599,6 +599,21 @@ pub enum FlatNodeKind {
         #[serde(default)]
         stroke_width: Option<f32>,
     },
+    /// 類比時鐘表面（圓形表盤與時／分／秒指針）
+    AnalogClock {
+        /// 目前小時（0..=23，本地時區）
+        hour: u8,
+        /// 目前分鐘（0..=59，本地時區）
+        minute: u8,
+        /// 目前秒數（0..=59，本地時區；`show_seconds` 為 false 時僅供分針平滑移動）
+        second: u8,
+        /// 是否顯示秒針（false 時分針隨秒數平滑移動）
+        #[serde(default = "default_show_seconds")]
+        show_seconds: bool,
+        /// 極簡表面：省略外環與刻度，僅保留指針與中心軸
+        #[serde(default)]
+        minimal_face: bool,
+    },
     /// 橫條進度條
     ProgressBar {
         /// 標題文字
@@ -757,6 +772,21 @@ pub enum UiNode {
         #[serde(default = "default_accent_color")]
         color: SemanticColor,
     },
+    /// 類比時鐘表面（圓形表盤與時／分／秒指針；時間為本地時區分量）
+    AnalogClock {
+        /// 目前小時（0..=23，本地時區）
+        hour: u8,
+        /// 目前分鐘（0..=59，本地時區）
+        minute: u8,
+        /// 目前秒數（0..=59，本地時區）
+        second: u8,
+        /// 是否顯示秒針（false 時分針隨秒數平滑移動）
+        #[serde(default = "default_show_seconds")]
+        show_seconds: bool,
+        /// 極簡表面：省略外環與刻度，僅保留指針與中心軸
+        #[serde(default)]
+        minimal_face: bool,
+    },
     /// 橫條進度條
     ProgressBar {
         /// 標題文字
@@ -902,6 +932,10 @@ const fn default_accent_color() -> SemanticColor {
     SemanticColor::Accent
 }
 
+const fn default_show_seconds() -> bool {
+    true
+}
+
 impl UiNode {
     /// 建立標準文字節點的便捷建構子。
     #[must_use]
@@ -939,6 +973,18 @@ impl UiNode {
     #[must_use]
     pub const fn v_divider() -> Self {
         Self::Divider { vertical: true }
+    }
+
+    /// 建立類比時鐘表面節點（預設顯示秒針與完整表盤）。
+    #[must_use]
+    pub const fn analog_clock(hour: u8, minute: u8, second: u8) -> Self {
+        Self::AnalogClock {
+            hour,
+            minute,
+            second,
+            show_seconds: true,
+            minimal_face: false,
+        }
     }
 
     /// 建立 Apple 天氣風格的溫度區間條：依一週最低／最高溫計算膠囊起訖與選配目前氣溫圓點。
@@ -1371,6 +1417,30 @@ impl UiNode {
                         ..StyleProps::default()
                     },
                     accessible_label: Some(format!("{label}: {value_text}")),
+                });
+            }
+            Self::AnalogClock {
+                hour,
+                minute,
+                second,
+                show_seconds,
+                minimal_face,
+            } => {
+                out.push(FlatUiNode {
+                    id,
+                    parent,
+                    kind: FlatNodeKind::AnalogClock {
+                        hour: *hour,
+                        minute: *minute,
+                        second: *second,
+                        show_seconds: *show_seconds,
+                        minimal_face: *minimal_face,
+                    },
+                    style: StyleProps {
+                        flex_grow: 1.0,
+                        ..StyleProps::default()
+                    },
+                    accessible_label: None,
                 });
             }
             Self::ProgressBar {
@@ -2115,6 +2185,12 @@ pub struct WidgetActionDecl {
     /// 該設定，所以不在動作區重複列出；小工具卡片上的點擊行為不受影響。必須指向已宣告的 `[[config]]` 鍵。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mirrors_setting: String,
+    /// 為 `true` 時這個動作是卡片內拖曳動作（供音量條、刷具等使用）：按鈕須以可點擊節點呈現；
+    /// 在其內按住拖曳時宿主抑制視窗移動，並持續派發 `on_action(id)` 且帶負載
+    /// `pos:<rx>:<ry>`（點擊位置相對按鈕矩形的比例，0.0–1.0，四位小數）；放開時再派發一次最終位置；
+    /// 純點擊也帶相同負載（點擊即設定）。
+    #[serde(default)]
+    pub drag: bool,
 }
 
 /// 動作未宣告 `button_label` 時，管理中心按鈕顯示的文字。
@@ -3044,10 +3120,14 @@ preferred_interval_ms = 1000
     }
 
     #[test]
-    fn wit_0_3_0_host_enforces_minor_version_compatibility() {
-        // UI 原語擴充（區間條、分隔線、格線、圓環字級、按鈕高度）把 WIT 升到 0.3.0
-        assert_eq!(host_wit_version(), Version::new(0, 3, 0));
+    fn wit_0_4_0_host_enforces_minor_version_compatibility() {
+        // 類比時鐘原語（analog-clock）把 WIT 升到 0.4.0；0.3.x 與 0.2.x 小工具皆不相容
+        assert_eq!(host_wit_version(), Version::new(0, 4, 0));
         assert!(is_wit_version_compatible(
+            &Version::new(0, 4, 0),
+            &host_wit_version()
+        ));
+        assert!(!is_wit_version_compatible(
             &Version::new(0, 3, 0),
             &host_wit_version()
         ));

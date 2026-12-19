@@ -335,7 +335,9 @@ impl TelemetryWorker {
                         *guard = batch;
                     }
 
-                    if notify_enabled_bg.load(Ordering::Acquire) {
+                    // 更新速度（wave 7）：僅在本拍實際採集到任何頻道時才通知——空拍不再佔用
+                    // UI 執行緒的喚醒預算（主迴圈也已依快照時間戳去重，行為一致）
+                    if notify_enabled_bg.load(Ordering::Acquire) && hub.last_tick_sampled() {
                         // SAFETY: 投遞到建立者執行緒的訊息佇列（執行緒安全、非同步）；執行緒已結束時失敗並被忽略。
                         unsafe {
                             let _ = PostThreadMessageW(

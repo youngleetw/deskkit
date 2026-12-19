@@ -1,7 +1,7 @@
 //! 官方內建小工具：AI 使用量（登入後顯示官方的已用量、剩餘量與重置時間）。
 //!
 //! 設計原則：
-//! - **只顯示官方數據**：所有百分比與重置時間都來自使用者登入後、由宿主的登入輔助程式向官方網站
+//! - **只顯示官方數據**：所有百分比與重置時間都來自使用者登入後、由宿主向官方網站
 //!   取得的結果（以 `ai_live_state` 回寫）。小工具不提供任何手動輸入的數值，也不推估重置時間；
 //!   官方沒有回報的欄位一律顯示破折號。
 //! - **未登入就不顯示數字**：卡面改為登入引導與「登入」按鈕。
@@ -69,8 +69,6 @@ enum Shown {
     Syncing,
     /// 尚未登入（或登入已失效）
     SignedOut,
-    /// 找不到登入輔助程式
-    HelperMissing,
     /// 取得失敗且沒有任何先前的結果
     Failed,
 }
@@ -124,8 +122,6 @@ pub struct AiUsageWidget {
     enabled: [bool; PROVIDER_COUNT],
     /// 背景同步間隔（分鐘，不得低於 [`MIN_SYNC_INTERVAL_MIN`]）
     sync_interval_min: u16,
-    /// 宿主找不到登入輔助程式
-    helper_missing: bool,
     /// 宿主回報最近一次登入 / 同步程序失敗
     host_failed: bool,
     live: [LiveQuota; PROVIDER_COUNT],
@@ -143,7 +139,6 @@ impl Default for AiUsageWidget {
             last_minute_bucket: 0,
             enabled: [true; PROVIDER_COUNT],
             sync_interval_min: DEFAULT_SYNC_INTERVAL_MIN,
-            helper_missing: false,
             host_failed: false,
             live: [LiveQuota::default(); PROVIDER_COUNT],
             last_fetch_request_ms: 0,
@@ -226,7 +221,6 @@ impl AiUsageWidget {
             return;
         }
         let host_status = parts.next().unwrap_or("");
-        self.helper_missing = host_status == "helper_missing";
         self.host_failed = host_status == "failed";
         let _updated_at = parts.next();
         for entry in parts {
@@ -285,10 +279,10 @@ impl AiUsageWidget {
                 stale: false,
             },
             LiveStatus::SignedOut => Shown::SignedOut,
-            LiveStatus::Error if quota.has_data() => Shown::Data { quota, stale: true },
+            LiveStatus::Error | LiveStatus::Unknown if quota.has_data() => {
+                Shown::Data { quota, stale: true }
+            }
             LiveStatus::Error => Shown::Failed,
-            LiveStatus::Unknown if self.helper_missing => Shown::HelperMissing,
-            LiveStatus::Unknown if quota.has_data() => Shown::Data { quota, stale: true },
             LiveStatus::Unknown if self.host_failed => Shown::Failed,
             LiveStatus::Unknown => Shown::Syncing,
         }
@@ -300,7 +294,6 @@ impl AiUsageWidget {
             Shown::Data { .. } => ("", ""),
             Shown::Syncing => ("同步中…", "正在向官方網站取得用量"),
             Shown::SignedOut => ("尚未登入", "登入後顯示官方用量與重置時間"),
-            Shown::HelperMissing => ("缺少登入元件", "找不到 deskkit-login.exe"),
             Shown::Failed => ("無法取得用量", "稍後會自動重試"),
         }
     }
@@ -555,7 +548,7 @@ impl AiUsageWidget {
                 label: "重試".to_string(),
                 icon: None,
             }),
-            Shown::Data { .. } | Shown::Syncing | Shown::HelperMissing => {}
+            Shown::Data { .. } | Shown::Syncing => {}
         }
         nodes
     }
@@ -1484,13 +1477,13 @@ mod tests {
         w.apply_live_state("v1|ok|6|codex,signed_out,,,,");
         assert_eq!(w.shown(0), Shown::SignedOut);
         assert!(!w.live[0].has_data());
-        // 找不到登入輔助程式
+        // 宿主回報同步失敗且沒有舊資料：顯示無法取得
         let mut missing = AiUsageWidget::default();
-        missing.apply_live_state("v1|helper_missing||codex,unknown,,,,|claude,unknown,,,,");
-        assert_eq!(missing.shown(1), Shown::HelperMissing);
+        missing.apply_live_state("v1|failed||codex,unknown,,,,|claude,unknown,,,,");
+        assert_eq!(missing.shown(1), Shown::Failed);
         // 版本不符的線路格式一律忽略
         missing.apply_live_state("v9|ok|5|claude,ok,1,2,,");
-        assert_eq!(missing.shown(1), Shown::HelperMissing);
+        assert_eq!(missing.shown(1), Shown::Failed);
     }
 
     #[test]

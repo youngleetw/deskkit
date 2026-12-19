@@ -251,10 +251,13 @@ const _: () = assert!(TELEMETRY_MERGE_MS > deskkit_telemetry::worker::PHASE_TOLE
 
 /// 小工具預約喚醒的等待時間：遙測會在整秒後不久叫醒 UI 執行緒時延後 [`TELEMETRY_MERGE_MS`]
 /// （到期的預約在那一次喚醒中處理；遙測沒來時最多晚這麼久）。
+///
+/// 更新速度（wave 7）：幀級預約（小於合併視窗，例如類比時鐘的指針每幀更新）不與遙測合併——
+/// 75ms 的合併延遲反而會拖慢幀步調；整秒或更慢的預約照舊合併。
 #[must_use]
 pub fn merged_widget_wait(widget_ms: Option<u32>, telemetry_paced: bool) -> Option<u32> {
     widget_ms.map(|ms| {
-        if telemetry_paced {
+        if telemetry_paced && ms >= TELEMETRY_MERGE_MS {
             ms.saturating_add(TELEMETRY_MERGE_MS)
         } else {
             ms
@@ -334,6 +337,12 @@ mod tests {
             Some(300 + TELEMETRY_MERGE_MS)
         );
         assert_eq!(merged_widget_wait(None, true), None);
+        // 幀級預約（類比時鐘指針）：不與遙測合併，維持幀步調
+        assert_eq!(merged_widget_wait(Some(16), true), Some(16));
+        assert_eq!(
+            merged_widget_wait(Some(TELEMETRY_MERGE_MS), true),
+            Some(2 * TELEMETRY_MERGE_MS)
+        );
     }
 
     #[allow(clippy::unnecessary_wraps)] // 測試輸入本身就是 `Option<Instant>`

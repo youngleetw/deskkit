@@ -2027,6 +2027,13 @@ fn from_wit_node(n: wit_types::UiNode) -> FlatUiNode {
             end_color: from_wit_color(r.end_color),
         },
         wit_types::NodeKind::Divider(vertical) => FlatNodeKind::Divider { vertical },
+        wit_types::NodeKind::AnalogClock(c) => FlatNodeKind::AnalogClock {
+            hour: c.hour,
+            minute: c.minute,
+            second: c.second,
+            show_seconds: c.show_seconds,
+            minimal_face: c.minimal_face,
+        },
         wit_types::NodeKind::Sparkline(s) => FlatNodeKind::Sparkline {
             primary: s.primary,
             secondary: s.secondary,

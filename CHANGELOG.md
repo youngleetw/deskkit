@@ -6,6 +6,16 @@
 
 ## [未發佈]
 
+### 新增
+
+- **待辦便條小工具雲端同步（Wave 7）**：支援 Google 工作、Microsoft To Do（授權碼 + PKCE、系統預設瀏覽器 OAuth）與 iCloud 提醒事項（CalDAV，Apple ID + 應用程式密碼，DPAPI 加密保存於 `secrets`）。宿主 `deskkit-connect` 新增 `todo` 模組與 `todo.sync`／`todo.accounts`／`todo.write` 宿主動作，背景同步以 30 秒節流，結果以 `todo_state`／`todo_account_state` 回寫小工具設定；小工具把雲端項目接在本機項目之後顯示，勾選雲端項目時本地樂觀更新並回寫完成狀態至帳號，卡片顯示「雲端同步：<帳號>」狀態列、同步訊息與失敗提示，並提供立即同步與各帳號連結／中斷管理動作。用戶端 ID 與 Apple 帳密由使用者於小工具設定填入（專案不內嵌）。僅有單元測試，尚未以真實帳號實機驗證。
+
+### 變更
+
+- **AI 用量登入改為預設瀏覽器 OAuth**：`ai/login` 不再啟動 `deskkit-login.exe`（WebView2 輔助程式），改由宿主直接開啟使用者的預設瀏覽器完成授權（Codex 採 SIWC 動態用戶端 + PKCE S256、Claude 採公開用戶端），本機迴路埠接收回呼後以 DPAPI 加密儲存權杖於 `secrets`。`deskkit-login` crate 與 `deskkit-login.exe` 已移除，全程式庫不再有任何 WebView 元件。用量抓取改由宿主直接呼叫官方用量端點（chatgpt.com `/backend-api/wham/usage`、api.anthropic.com `/api/oauth/usage`），並維持 60 秒節流；登出刪除本機權杖，Codex 另盡力向官方撤銷。AI 使用量小工具的宿主狀態只剩「同步成功」與「同步失敗」兩種，「缺少登入元件」狀態不復存在。
+
+- **待辦便條「新增工作」對話框重新設計（Wave 7）**：原生 Win32 輸入對話框改為符合專案設計語言——與小工具主題同步的淺色／深色玻璃配色（深色表面、加亮輸入框、`Segoe UI` 與 ClearType 文字）、圓角面板與繪製按鈕（強調色 `#007AFF`／`#0A84FF`，Hover 加亮、Pressed 加深），取代舊版樸素系統樣式。
+
 ## [0.7.0] - 2026-12-18
 
 這一版將渲染引擎與小工具介面升級至 `deskkit:widget@0.3.0`，全面對齊 Apple 原生小工具的視覺語言、材質光影、繁體中文字重階梯與大尺寸版面設計。**已通過單元測試、Clippy、`--dry-run`、`--audit-layout`（含 150% 文字大小）、離屏深淺主題預覽與獨立設計評審複檢；實機桌面觀感與長時操作仍待實體 Windows 11 驗證。**

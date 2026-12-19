@@ -500,24 +500,24 @@ fn ephemeral_instances_share_the_cache_but_never_add_to_it_or_touch_disk() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// WIT 0.3.0（區間條、分隔線、格線、圓環字級、按鈕高度）元件 AOT 預編譯成 `.cwasm` 後可正常載入。
+/// WIT 0.4.0（類比時鐘 clock-props）元件 AOT 預編譯成 `.cwasm` 後可正常載入。
 #[test]
-fn widget_built_against_wit_0_3_0_loads_from_cwasm_on_the_0_3_0_host() {
-    assert!(HOST_API_HEAD.contains("deskkit:widget/host-api@0.3.0"));
+fn widget_built_against_wit_0_4_0_loads_from_cwasm_on_the_0_4_0_host() {
+    assert!(HOST_API_HEAD.contains("deskkit:widget/host-api@0.4.0"));
     assert_eq!(
         deskkit_common::host_wit_version(),
-        deskkit_common::semver::Version::new(0, 3, 0)
+        deskkit_common::semver::Version::new(0, 4, 0)
     );
     let host = WasmComponentHost::new(SandboxLimits::default()).expect("host");
     let cwasm = host
         .precompile_component(host_api_wat().as_bytes())
-        .expect("AOT precompile of a 0.3.0 component");
+        .expect("AOT precompile of a 0.4.0 component");
     let manifest = host_api_manifest();
     let msha = sha256_hex(b"manifest");
     host.trust_artifact(&manifest.widget.id, &sha256_hex(&cwasm), &msha);
     let mut widget = host
         .instantiate_precompiled(manifest, &msha, &cwasm)
-        .expect("0.3.0 .cwasm must instantiate on the 0.3.0 host");
+        .expect("0.4.0 .cwasm must instantiate on the 0.4.0 host");
     widget.on_init("").expect("init");
     assert!(widget.on_wakeup(1).expect("wakeup").0);
 }

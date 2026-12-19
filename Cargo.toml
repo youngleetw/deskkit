@@ -6,7 +6,6 @@ members = [
     "crates/deskkit-render",
     "crates/deskkit-telemetry",
     "crates/deskkit-connect",
-    "crates/deskkit-login",
     "crates/deskkit-runtime",
     "crates/deskkit-sdk",
     "crates/deskkit-cli",

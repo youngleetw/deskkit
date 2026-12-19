@@ -17,6 +17,16 @@ enum PlayerStyle {
     Studio,
 }
 
+/// 音訊輸出裝置條目（宿主經 `audio_devices_state` 設定項注入）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MixerDevice {
+    id: String,
+    name: String,
+    volume_pct: u8,
+    muted: bool,
+    is_default: bool,
+}
+
 /// 媒體正在播放小工具（支援 2×2 / 4×2 / 4×4 / 6×4）。
 #[derive(Debug)]
 pub struct MediaPlayerWidget {
@@ -26,6 +36,7 @@ pub struct MediaPlayerWidget {
     style: PlayerStyle,
     show_source_app: bool,
     show_timeline: bool,
+    devices: Vec<MixerDevice>,
 }
 
 impl Default for MediaPlayerWidget {
@@ -37,6 +48,7 @@ impl Default for MediaPlayerWidget {
             style: PlayerStyle::Classic,
             show_source_app: true,
             show_timeline: true,
+            devices: Vec::new(),
         }
     }
 }
@@ -67,6 +79,9 @@ impl MediaPlayerWidget {
                     }
                     "show_timeline" => {
                         self.show_timeline = val == "true" || val == "1";
+                    }
+                    "audio_devices_state" => {
+                        self.parse_devices_state(val);
                     }
                     _ => {}
                 }
@@ -332,6 +347,130 @@ impl MediaPlayerWidget {
         }
     }
 
+    /// 音量鈕／音量條圖示：靜音時顯示划線喇叭。
+    fn volume_button_icon(&self) -> &'static str {
+        if self.muted {
+            "speaker_mute"
+        } else {
+            "speaker"
+        }
+    }
+
+    /// 錄音室混音的全寬音量拖曳條：單欄格線包住 `volume_set` 按鈕，
+    /// 宿主以該 Button 的用戶端矩形收集拖曳取樣（見 manifest 的 `drag = true`）。
+    fn studio_volume_bar(&self) -> UiNode {
+        UiNode::Grid {
+            columns: 1,
+            gap: 0.0,
+            padding: 0.0,
+            children: vec![UiNode::Button {
+                action_id: "volume_set".to_string(),
+                label: self.volume_text(),
+                icon: Some(self.volume_button_icon().to_string()),
+            }],
+        }
+    }
+
+    /// 輸出裝置列：每列一個 `set_device:{idx}` 按鈕，點擊設為系統預設輸出。
+    fn device_rows(&self) -> Vec<UiNode> {
+        self.devices
+            .iter()
+            .take(DEVICE_ROW_MAX)
+            .enumerate()
+            .map(|(idx, dev)| Self::device_row(idx, dev))
+            .collect()
+    }
+
+    /// 單一輸出裝置列：名稱＋音量（靜音顯示「靜音」）＋預設／靜音圖示。
+    fn device_row(idx: usize, dev: &MixerDevice) -> UiNode {
+        let name = dev.name.as_str();
+        let pct = dev.volume_pct;
+        let label = if dev.muted {
+            format!("{name} 靜音")
+        } else {
+            format!("{name} {pct}%")
+        };
+        let icon = if dev.is_default {
+            "check"
+        } else if dev.muted {
+            "speaker_mute"
+        } else {
+            "speaker"
+        };
+        UiNode::Grid {
+            columns: 1,
+            gap: 0.0,
+            padding: 0.0,
+            children: vec![UiNode::Button {
+                action_id: format!("set_device:{idx}"),
+                label,
+                icon: Some(icon.to_string()),
+            }],
+        }
+    }
+
+    /// 解析 `audio_devices_state` 注入項：`{id}|{名稱}|{音量}|{靜音}|{預設}` 以分號分隔。
+    /// 空推送＝裝置全部移除；非空推送但全部條目無效＝保留舊清單（避免閃爍）。
+    fn parse_devices_state(&mut self, raw: &str) {
+        let parsed: Vec<MixerDevice> = raw
+            .split(';')
+            .filter_map(|entry| {
+                let mut parts = entry.split('|');
+                let id = parts.next()?.trim().to_string();
+                let name = clean_device_name(parts.next()?);
+                let volume_pct = parts.next()?.trim().parse::<u8>().ok()?.min(100);
+                let muted = parts.next()?.trim() == "1";
+                let is_default = parts.next().is_some_and(|s| s.trim() == "1");
+                if id.is_empty() || name.is_empty() {
+                    return None;
+                }
+                Some(MixerDevice {
+                    id,
+                    name,
+                    volume_pct,
+                    muted,
+                    is_default,
+                })
+            })
+            .collect();
+        if raw.is_empty() {
+            self.devices.clear();
+        }
+        if !parsed.is_empty() {
+            self.devices = parsed;
+        }
+    }
+
+    /// 處理音量拖曳／點擊載荷：`pos:<rx>:<ry>`（rx／ry 為游標在 Button 矩形內的位置，0.0000–1.0000）。
+    /// 水平條以 rx 為音量軸；同一個值可能在同一幀抵達最多三次（拖曳取樣、放開與純點擊），此處具冪等性。
+    fn set_volume_from_payload(&mut self, payload: Option<&str>) -> bool {
+        let Some(rest) = payload.and_then(|p| p.strip_prefix("pos:")) else {
+            return false;
+        };
+        let mut fields = rest.split(':');
+        let (Some(rx_raw), Some(_ry_raw)) = (fields.next(), fields.next()) else {
+            return false;
+        };
+        let Ok(rx) = rx_raw.parse::<f32>() else {
+            return false;
+        };
+        if !rx.is_finite() {
+            return false;
+        }
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        let pct = (rx.clamp(0.0, 1.0) * 100.0).round() as u8;
+        let changed = self.volume_pct != pct || (pct > 0 && self.muted);
+        if !changed {
+            return false;
+        }
+        self.volume_pct = pct;
+        if pct > 0 {
+            self.muted = false;
+        }
+        let _ = host_open_uri(&format!("deskkit-action://audio/set-volume?{pct}"));
+        true
+    }
+
     /// 2×2：封面（56 DIP）、曲名、演出者，傳輸控制貼底（共四層）。
     fn render_small(&self) -> UiNode {
         let mut items = vec![
@@ -428,18 +567,9 @@ impl MediaPlayerWidget {
         }
         let (elapsed, total) = self.timeline_ends();
         if self.style == PlayerStyle::Studio {
-            // 錄音室樣式：傳輸控制靠左，右側以純文字顯示播放進度與目前音量
+            // 錄音室混音：傳輸控制靠左，右側為全寬音量拖曳條（水平軸即音量）
             let mut row: Vec<UiNode> = self.transport_buttons().into();
-            row.push(UiNode::Spacer);
-            if timeline {
-                let progress = if total.is_empty() {
-                    elapsed
-                } else {
-                    format!("{elapsed} / {total}")
-                };
-                row.push(UiNode::caption(progress, 11.0, true));
-            }
-            row.push(self.volume_caption(12.0));
+            row.push(self.studio_volume_bar());
             items.push(UiNode::HStack {
                 gap: 6.0,
                 padding: 0.0,
@@ -459,7 +589,11 @@ impl MediaPlayerWidget {
             items.push(self.transport_row(true));
         }
         UiNode::VStack {
-            gap: 4.0,
+            gap: if self.style == PlayerStyle::Studio {
+                2.0
+            } else {
+                4.0
+            },
             padding: 16.0,
             children: items,
         }
@@ -514,13 +648,27 @@ impl MediaPlayerWidget {
             items.push(UiNode::caption(format!("[center]{artist}"), 13.0, false));
         }
         items.push(UiNode::Spacer);
+        let studio = self.style == PlayerStyle::Studio;
+        let has_devices = !self.devices.is_empty();
         if self.timeline_visible() {
-            items.extend(self.timeline_nodes());
+            if has_devices {
+                items.push(self.progress_bar());
+            } else {
+                items.extend(self.timeline_nodes());
+            }
         }
         items.push(self.ranked_transport_row(width_dip - 2.0 * CARD_PADDING_DIP));
-        items.push(self.large_footer());
+        if studio {
+            items.push(self.studio_volume_bar());
+        }
+        if has_devices {
+            items.extend(self.device_rows());
+        }
+        if !has_devices || !studio {
+            items.push(self.large_footer());
+        }
         UiNode::VStack {
-            gap: 6.0,
+            gap: if studio && has_devices { 4.0 } else { 6.0 },
             padding: CARD_PADDING_DIP,
             children: items,
         }
@@ -577,7 +725,7 @@ impl MediaPlayerWidget {
         }
         // 控制列與上方進度條同寬，三鍵在右欄水平置中
         controls.push(self.ranked_transport_row(right_width));
-        let right = vec![
+        let mut right = vec![
             UiNode::Spacer,
             hug_column(4.0, text_group),
             // 零高度的定寬支撐列：橫列中的直欄寬度隨內容伸縮（剩餘寬度由兩欄均分），
@@ -590,13 +738,21 @@ impl MediaPlayerWidget {
                 children: vec![UiNode::Spacer, UiNode::Spacer],
             },
             hug_column(6.0, controls),
-            UiNode::Spacer,
-            UiNode::HStack {
+        ];
+        if !self.devices.is_empty() {
+            right.push(UiNode::Spacer);
+            right.extend(self.device_rows());
+        }
+        right.push(UiNode::Spacer);
+        if self.style == PlayerStyle::Studio {
+            right.push(self.studio_volume_bar());
+        } else {
+            right.push(UiNode::HStack {
                 gap: 8.0,
                 padding: 0.0,
                 children: vec![UiNode::Spacer, self.volume_caption(12.0)],
-            },
-        ];
+            });
+        }
 
         // 兩欄皆為直欄：引擎讓兩欄等高（撐滿卡片內距以內的高度）並頂端對齊
         UiNode::HStack {
@@ -664,6 +820,9 @@ const SIDE_KEY_DIP: f32 = 30.0;
 /// 主鍵與兩側副鍵之間的目標間距 (DIP)。
 const TRANSPORT_GAP_DIP: f32 = 24.0;
 
+/// 輸出裝置列上限：4×4／6×4 在控制群與頁尾之外的剩餘空間最多容納兩列。
+const DEVICE_ROW_MAX: usize = 2;
+
 /// 置中傳輸列的鍵距：預設 [`TRANSPORT_GAP_DIP`]，列寬不足時縮小（最少 4 DIP）。
 ///
 /// 排版引擎估算列的內容寬度時，三顆純圖示鍵各以 [`MAIN_KEY_DIP`] 計（副鍵收窄前的量測寬度），
@@ -695,6 +854,17 @@ fn truncate_to_width(text: &str, budget: f32) -> String {
     }
     out.push('…');
     out
+}
+
+/// 清理裝置名稱：移除 ® 家族與商標標記，並收合多餘空白。
+fn clean_device_name(raw: &str) -> String {
+    let mut name = raw.to_string();
+    for mark in [
+        "(R)", "(r)", "(TM)", "(tm)", "(Tm)", "(C)", "(c)", "®", "™", "©",
+    ] {
+        name = name.replace(mark, "");
+    }
+    name.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 impl Widget for MediaPlayerWidget {
@@ -775,8 +945,36 @@ impl Widget for MediaPlayerWidget {
                 };
                 true
             }
+            "refresh_devices" => {
+                let _ = host_open_uri("deskkit-action://audio/refresh-devices");
+                // 本地無狀態變化；裝置清單由宿主掃描後重新注入
+                false
+            }
+            id if id.starts_with("set_device:") => {
+                let Some(idx) = id
+                    .strip_prefix("set_device:")
+                    .and_then(|s| s.parse::<usize>().ok())
+                else {
+                    return false;
+                };
+                match self.devices.get(idx) {
+                    Some(dev) => {
+                        let id = dev.id.as_str();
+                        let _ = host_open_uri(&format!("deskkit-action://audio/set-default?{id}"));
+                        true
+                    }
+                    None => false,
+                }
+            }
             _ => false,
         }
+    }
+
+    fn on_action_with_payload(&mut self, action_id: &str, payload: Option<&str>) -> bool {
+        if action_id == "volume_set" {
+            return self.set_volume_from_payload(payload);
+        }
+        self.on_action(action_id)
     }
 
     /// 4×2：標頭文字欄伸展、曲名行底緣對齊（見 [`MediaPlayerWidget::tune_medium_flat`]）；
@@ -1182,5 +1380,229 @@ mod tests {
             assert!(w.on_action(action));
         }
         assert_eq!(MediaPlayerWidget::format_mm_ss(243), "04:03");
+    }
+
+    #[test]
+    fn volume_set_parses_drag_payload_and_is_idempotent() {
+        let mut w = MediaPlayerWidget::default();
+        assert!(
+            w.on_init("display_style = studio\nshow_timeline = true")
+                .is_ok()
+        );
+        // 水平拖曳：rx 為音量軸（0.0000–1.0000 → 0–100，四捨五入）
+        assert!(w.on_action_with_payload("volume_set", Some("pos:0.5:0.5")));
+        assert_eq!(w.volume_pct, 50);
+        // 同一取樣再次送達（拖曳取樣＋放開、或拖曳＋點擊）不產生狀態變化、不再派發
+        assert!(!w.on_action_with_payload("volume_set", Some("pos:0.5:0.5")));
+        // 小數取樣四捨五入至整數百分比
+        assert!(w.on_action_with_payload("volume_set", Some("pos:0.4567:0.5")));
+        assert_eq!(w.volume_pct, 46);
+        // 端點：100 與 0
+        assert!(w.on_action_with_payload("volume_set", Some("pos:1:1")));
+        assert_eq!(w.volume_pct, 100);
+        assert!(!w.on_action_with_payload("volume_set", Some("pos:1:1")));
+        assert!(w.on_action_with_payload("volume_set", Some("pos:0:0")));
+        assert_eq!(w.volume_pct, 0);
+        // 超出範圍的 rx：宿主會鉗制，小工具再鉗制一次（1.5 → 100）
+        assert!(w.on_action_with_payload("volume_set", Some("pos:1.5:0")));
+        assert_eq!(w.volume_pct, 100);
+        // 格式錯誤的載荷一律忽略
+        for bad in [
+            None,
+            Some("pos"),
+            Some("pos:abc:0.5"),
+            Some("pos:1"),
+            Some("pos::"),
+            Some("volume:0.5:0.5"),
+        ] {
+            assert!(!w.on_action_with_payload("volume_set", bad), "{bad:?}");
+        }
+        // 靜音狀態下拖曳回音量（pct > 0 同時解除靜音）
+        w.volume_pct = 30;
+        w.muted = true;
+        assert!(w.on_action_with_payload("volume_set", Some("pos:0.5:0.5")));
+        assert_eq!(w.volume_pct, 50);
+        assert!(!w.muted);
+    }
+
+    #[test]
+    fn output_device_rows_render_and_click_sets_default() {
+        let mut w = MediaPlayerWidget::default();
+        assert!(w
+            .on_init(
+                "display_style = classic\nshow_timeline = true\naudio_devices_state = spk1|喇叭 (R)|80|0|1;bt2|Headphones|55|1|0"
+            )
+            .is_ok());
+        // 名稱去除 ® 家族標記並收合空白；預設與靜音旗標正確解析
+        assert_eq!(w.devices.len(), 2);
+        assert_eq!(w.devices[0].name, "喇叭");
+        assert_eq!(w.devices[0].volume_pct, 80);
+        assert!(w.devices[0].is_default);
+        assert!(!w.devices[0].muted);
+        assert_eq!(w.devices[1].name, "Headphones");
+        assert_eq!(w.devices[1].volume_pct, 55);
+        assert!(w.devices[1].muted);
+        assert!(!w.devices[1].is_default);
+
+        for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+            let flat = w.on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.5));
+            let buttons: Vec<(&str, String, String)> = flat
+                .iter()
+                .filter_map(|n| match &n.kind {
+                    FlatNodeKind::Button {
+                        action_id,
+                        label,
+                        icon,
+                        ..
+                    } if action_id.starts_with("set_device:") => Some((
+                        action_id.as_str(),
+                        label.clone(),
+                        icon.clone().unwrap_or_default(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            let ids: Vec<&str> = buttons.iter().map(|b| b.0).collect();
+            assert_eq!(ids, ["set_device:0", "set_device:1"], "{size:?}");
+            let labels: Vec<&str> = buttons.iter().map(|b| b.1.as_str()).collect();
+            assert_eq!(labels, ["喇叭 80%", "Headphones 靜音"], "{size:?}");
+            let icons: Vec<&str> = buttons.iter().map(|b| b.2.as_str()).collect();
+            assert_eq!(icons, ["check", "speaker_mute"], "{size:?}");
+        }
+
+        // 點擊列 → 既有宿主動作設為預設輸出；無效索引或畸形 id 忽略
+        assert!(w.on_action("set_device:1"));
+        assert!(!w.on_action("set_device:9"));
+        assert!(!w.on_action("set_device:x"));
+        assert!(!w.on_action("set_device:"));
+
+        // 無裝置時任何卡面都不出現裝置列
+        let empty = MediaPlayerWidget::default();
+        for size in [
+            WidgetSize::Small2x2,
+            WidgetSize::Medium4x2,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ] {
+            let flat = empty.on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.5));
+            assert!(
+                !flat
+                    .iter()
+                    .any(|n| matches!(&n.kind, FlatNodeKind::Button { action_id, .. } if action_id.starts_with("set_device:"))),
+                "{size:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_devices_state_clamps_volume_and_keeps_old_list_on_garbage() {
+        let mut w = MediaPlayerWidget::default();
+        w.parse_devices_state("spk|Speaker|80|0|1;bad-entry;|no-id|50|0|0;bt|Headphones|250|0|0");
+        // 僅兩條合法：超範圍音量鉗制、缺欄位與空 id 的項目跳過
+        assert_eq!(w.devices.len(), 2);
+        assert_eq!(w.devices[0].name, "Speaker");
+        assert_eq!(w.devices[0].volume_pct, 80);
+        assert_eq!(w.devices[1].name, "Headphones");
+        assert_eq!(w.devices[1].volume_pct, 100);
+        // 空推送＝全部拔除：清除清單
+        w.parse_devices_state("");
+        assert_eq!(w.devices, [] as [MixerDevice; 0]);
+        // 非空推送但全部條目無效：保留舊清單
+        w.parse_devices_state("spk|Speaker|80|0|1");
+        assert_eq!(w.devices.len(), 1);
+        w.parse_devices_state("garbage");
+        assert_eq!(w.devices.len(), 1);
+    }
+
+    #[test]
+    fn studio_style_shows_volume_bar_as_drag_button() {
+        let mut studio = MediaPlayerWidget::default();
+        assert!(
+            studio
+                .on_init("display_style = studio\nshow_timeline = true")
+                .is_ok()
+        );
+        for size in [
+            WidgetSize::Medium4x2,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ] {
+            let flat = studio.on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.5));
+            let bar = flat
+                .iter()
+                .find(|n| matches!(&n.kind, FlatNodeKind::Button { action_id, .. } if action_id == "volume_set"));
+            assert!(bar.is_some(), "{size:?}");
+            // 音量條按鈕包在單欄格線內（全寬拖曳命中區）
+            let parent = bar
+                .and_then(|n| n.parent)
+                .and_then(|pid| flat.iter().find(|p| p.id == pid));
+            assert_eq!(
+                parent.map(|p| p.kind.clone()),
+                Some(FlatNodeKind::Grid { columns: 1 }),
+                "{size:?}"
+            );
+        }
+        // Classic 風格：沒有音量條按鈕（音量維持文字顯示）
+        let mut classic = MediaPlayerWidget::default();
+        assert!(
+            classic
+                .on_init("display_style = classic\nshow_timeline = true")
+                .is_ok()
+        );
+        for size in [
+            WidgetSize::Medium4x2,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ] {
+            let flat = classic.on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.5));
+            assert!(
+                !flat
+                    .iter()
+                    .any(|n| matches!(&n.kind, FlatNodeKind::Button { action_id, .. } if action_id == "volume_set")),
+                "{size:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_rows_interact_with_footer_and_volume_bar() {
+        // 4×4 studio＋裝置：頁尾文字列讓位給音量條與裝置列
+        let mut studio = MediaPlayerWidget::default();
+        assert!(studio
+            .on_init(
+                "display_style = studio\nshow_timeline = true\naudio_devices_state = spk|Speaker|80|0|1"
+            )
+            .is_ok());
+        let flat = studio.on_render_flat(&FrameContext::for_size(
+            WidgetSize::Large4x4,
+            ThemeMode::Dark,
+            1.5,
+        ));
+        assert!(
+            flat.iter()
+                .any(|n| matches!(&n.kind, FlatNodeKind::Button { action_id, .. } if action_id == "volume_set"))
+        );
+        assert!(!flat.iter().any(
+            |n| matches!(&n.kind, FlatNodeKind::Text { content, .. } if content == "[speaker] 65%")
+        ));
+        // 6×4 classic＋裝置：裝置列與頁尾音量文字并存
+        let mut classic = MediaPlayerWidget::default();
+        assert!(classic
+            .on_init(
+                "display_style = classic\nshow_timeline = true\naudio_devices_state = spk|Speaker|80|0|1"
+            )
+            .is_ok());
+        let flat = classic.on_render_flat(&FrameContext::for_size(
+            WidgetSize::XLarge6x4,
+            ThemeMode::Dark,
+            1.5,
+        ));
+        assert!(flat.iter().any(
+            |n| matches!(&n.kind, FlatNodeKind::Text { content, .. } if content == "[speaker] 65%")
+        ));
+        assert!(
+            flat.iter()
+                .any(|n| matches!(&n.kind, FlatNodeKind::Button { action_id, .. } if action_id == "set_device:0"))
+        );
     }
 }

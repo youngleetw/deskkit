@@ -3,7 +3,7 @@
 這份文件是 `deskkit-sdk`、`manifest.toml` 與 `wgt` 的參考手冊。第一次寫小工具請先看
 [小工具開發指南](./WIDGET_DEVELOPMENT.md)，那裡有從零開始的流程與開發守則。
 
-- 介面版本：`deskkit:widget@0.3.0`（定義在 [`wit/widget.wit`](../wit/widget.wit)，是宿主與小工具之間唯一的契約）。
+- 介面版本：`deskkit:widget@0.4.0`（定義在 [`wit/widget.wit`](../wit/widget.wit)，是宿主與小工具之間唯一的契約）。
   1.0 凍結之前仍可能調整。
 - SDK 還沒有發佈到 crates.io，目前以路徑相依的方式使用 DeskKit 原始碼內的 `crates/deskkit-sdk`。
 - 小工具編譯目標是 `wasm32-wasip2`；同一份程式碼也能以原生方式編譯來跑單元測試。
@@ -418,7 +418,7 @@ id = "com.example.hello"              # 反向網域格式，只能用小寫英�
 name = "Hello 小工具"                  # 顯示名稱，最多 64 字元
 version = "0.1.0"                     # SemVer；升級時必須提高
 min_host_version = "0.1.0"            # 需要的最低 DeskKit 版本；比目前主程式新時，安裝與載入都會被拒絕
-wit_version = "0.3.0"                 # 編譯時使用的 deskkit:widget 介面版本（wit/widget.wit）；省略時視為 0.2.0（舊套件相容路徑），宿主現行版本為 0.3.0
+wit_version = "0.4.0"                 # 編譯時使用的 deskkit:widget 介面版本（wit/widget.wit）；省略時視為 0.2.0（舊套件相容路徑），宿主現行版本為 0.4.0
 sizes = ["small_2x2", "medium_4x2"]   # small_2x2 / medium_4x2 / large_4x4 / xlarge_6x4
 default_size = "small_2x2"            # 必須在 sizes 內
 description = "一句話說明"             # 顯示在管理中心，最多 200 字元
@@ -471,6 +471,7 @@ description = ""
 primary = false                       # true 時以強調色呈現
 prompt_text = false                   # true 時先跳出文字輸入框，內容經 on_action_with_payload 傳入
 prompt_title = ""
+drag = false                          # true 時卡片上同 id 的 Button 成為卡片內拖曳區域（見下方說明）
 ```
 
 `wgt verify manifest.toml` 會檢查語法、ID 格式、版本號、尺寸、頻道名稱、宿主動作權限、設定項目，
@@ -478,6 +479,14 @@ prompt_title = ""
 安裝同意面板與 `wgt install` 的權限說明，因此除了長度上限，也不得含換行、控制字元或改變文字方向的 Unicode 字元（例如 U+202E）；
 `[[actions]].button_label` 同樣受此限制。`[[actions]].mirrors_setting` 必須是同一份 Manifest 已宣告的 `[[config]]` 鍵，
 否則 `wgt verify` 失敗。
+
+`[[actions]].drag = true` 時，卡片上同 `id` 的 `Button` 原語會成為卡片內拖曳區域：在裡面按住拖曳時，
+宿主抑制視窗移動，並持續以 `on_action_with_payload(id, "pos:<rx>:<ry>")` 通知小工具（`rx`、`ry` 為游標位置
+相對按鈕矩形的比例，0.0–1.0，四位小數）；放開滑鼠時再通知一次最終位置；純點擊（沒有移動）也帶相同的負載
+（點擊即設定）。同一個值可能在同一幀抵達最多三次（拖曳取樣、放開與純點擊均可能抵達），處理函數應為冪等。
+適合音量條、刷具粗細等拖曳式控制。若 manifest 沒有任何 `drag` 動作，這組機制完全不啟用；
+動作沒有對應的 `Button` 原語時，卡片上點不到它（點擊判定只認 `Button` 原語），
+只能從管理中心的動作區觸發，且不會帶位置負載。
 
 介面版本相容規則：主版號相同；`0.x` 期間次版號也必須相同；且小工具的版本不能比主程式的介面版本新。
 `min_host_version` 只比較 `主.次.修`（忽略 `-beta` 等預先發行標記）。

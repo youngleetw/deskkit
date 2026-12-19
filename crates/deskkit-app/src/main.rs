@@ -244,6 +244,9 @@ struct ActiveWidget {
     last_painted_font: Option<String>,
     /// Smart Stack 的桌面互動狀態（`FP-31`）
     stack: StackUi,
+    /// 卡片內拖曳區域（manifest `drag` 動作 × 對應 Button 原語）：（action id, x, y, 寬, 高，客戶區 DIP）；
+    /// 索引與注入視窗的拖曳區域清單一一對應，供拖曳取樣對應回 action id
+    drag_zones: Vec<(String, f32, f32, f32, f32)>,
 }
 
 /// 讀取一個實例的設定（`instance_key` 為實例鍵；第一個實例即套件 ID）。
@@ -389,6 +392,28 @@ fn mirrored_setting_for<'a>(manifest: &'a WidgetManifest, action_id: &str) -> Op
         .filter(|key| !key.is_empty())
 }
 
+/// 點擊的動作是否為 manifest 宣告 `drag = true` 的卡片內拖曳動作。
+fn is_drag_action(manifest: &WidgetManifest, action_id: &str) -> bool {
+    manifest.actions.iter().any(|a| a.drag && a.id == action_id)
+}
+
+/// 收集卡片內拖曳區域：manifest 中宣告 `drag` 的動作對應的 Button 原語矩形（依宣告順序，
+/// 沒有對應 Button 原語的動作略過）。回傳（action id, x, y, 寬, 高，客戶區 DIP）。
+fn collect_drag_zones(
+    manifest: &WidgetManifest,
+    prims: &[DrawPrimitive],
+) -> Vec<(String, f32, f32, f32, f32)> {
+    let mut zones = Vec::new();
+    for decl in manifest.actions.iter().filter(|a| a.drag) {
+        if let Some(prim) = prims.iter().rev().find(
+            |p| matches!(&p.kind, PrimitiveKind::Button { action_id, .. } if action_id == &decl.id),
+        ) {
+            zones.push((decl.id.clone(), prim.x, prim.y, prim.width, prim.height));
+        }
+    }
+    zones
+}
+
 /// 管理中心寫回新設定後：值真的改變的鍵已重新套用到小工具，不再標示「卡片上已切換過」。
 fn clear_reapplied_card_settings(
     changed: &mut BTreeSet<String>,
@@ -412,8 +437,13 @@ const UNPLACED_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// 小工具最多可把下一次喚醒延後多久：設定、時區或系統時間改變後，最慢這麼久就會重新對時。
 const MAX_WAKEUP_DEFER_MS: u64 = 60_000;
 
-/// 兩次喚醒之間至少間隔這麼久：小工具每次都預約「現在 + 1 ms」也不會在 UI 執行緒上每秒被呼叫上千次。
-const MIN_WAKEUP_GAP_MS: u64 = 100;
+/// 兩次喚醒之間至少間隔這麼久：8ms ≈ 120Hz 幀間隔——類比時鐘的指針得以依螢幕刷新率預約
+/// 每幀更新，其他小工具就算每次都預約「現在 + 1 ms」也不會讓 UI 執行緒空轉。
+const MIN_WAKEUP_GAP_MS: u64 = 8;
+
+/// 幀級視窗 (ms)：可見小工具的預約喚醒已落入此視窗，即視為要求幀級更新（例如類比時鐘的
+/// 指針）——主迴圈據此以 DWM 垂直同步步進，讓渲染對齊螢幕刷新率。
+const LIVE_VSYNC_WINDOW_MS: u64 = 50;
 
 /// 由小工具的預約決定下一次喚醒時間：未預約（或預約已過）時為下一個整秒；
 /// 預約時間夾在 [`MIN_WAKEUP_GAP_MS`] 到 [`MAX_WAKEUP_DEFER_MS`] 之間。
@@ -2374,7 +2404,9 @@ fn telemetry_channels_for(widgets: &[ActiveWidget]) -> Vec<TelemetryChannel> {
 /// 啟動整個工作階段共用的背景遙測執行緒（之後只以 [`sync_telemetry_worker`] 就地調整）。
 fn spawn_telemetry_worker_for_widgets(widgets: &[ActiveWidget]) -> TelemetryWorker {
     TelemetryWorker::spawn(TelemetryWorkerConfig {
-        period_ms: 1000,
+        // 更新速度（wave 7）：250ms 為工作執行緒合併計時器下限（`.max(250)`），4Hz 空拍
+        // 仍由各頻道最小採集間隔閘門擋住——沒有快速頻道時採集成本趨近於零
+        period_ms: 250,
         tolerable_delay_ms: 50,
         channels: telemetry_channels_for(widgets),
         // 以執行緒訊息喚醒主迴圈：不依賴任何小工具視窗存活（避讓、重排時視窗可能被重建）
@@ -2969,6 +3001,15 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
 
         // 暫停中（隱藏、鎖定、睡眠、全螢幕）與被覆蓋的卡片不會重繪，微動畫無法收斂：不為它們鎖定
         // VSync，否則主迴圈會以 DWM 合成頻率空轉（`FP-11` 實測：全部隱藏時每分鐘約 230 次）
+        // 更新速度（wave 7）：可見小工具的預約喚醒已進入幀級視窗（例如類比時鐘每幀更新指針）
+        // 時視為持續動畫——以 DWM 垂直同步步進，讓渲染對齊螢幕刷新率
+        let live_vsync_horizon_ms = current_unix_ms();
+        let any_live_widget = widgets.iter().any(|w| {
+            w.uses_wakeup_timer()
+                && !w.covered
+                && w.next_wakeup_due_ms.saturating_sub(live_vsync_horizon_ms)
+                    <= LIVE_VSYNC_WINDOW_MS
+        });
         let any_animating = wake_plan::needs_vsync(
             hidden_all || session_locked || power_suspended || last_suspended,
             widgets.iter().any(|w| w.window.is_dragging()),
@@ -2980,7 +3021,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     .is_some_and(DropPreviewWindow::is_animating)
                 || stack_toast.toast.is_animating()
                 || stack_ops.has_pending()
-                || scenes.needs_frames(),
+                || scenes.needs_frames()
+                || any_live_widget,
         );
         if any_animating {
             // 僅於主動動畫／拖移／彈簧滑移期間鎖定 DWM VSync（60/120/144Hz 零抖動絲滑幀步調）
@@ -5751,6 +5793,51 @@ fn step_desktop_widgets_frame(
                 press_opt.and_then(|(px, py)| hit_test_action(&w.last_primitives, px, py));
             let _ = w.animator.set_pressed_action(pressed_id);
         }
+        // 卡片內拖曳（manifest `drag = true` 動作）：把 Button 區域注入視窗，按壓落在區域內時
+        // 視窗轉為卡片內拖曳模式（不移動視窗）；拖曳取樣與放開最終位置持續派發給小工具
+        if w.pkg.manifest.actions.iter().any(|a| a.drag) {
+            let zones = collect_drag_zones(&w.pkg.manifest, &w.last_primitives);
+            let rects: Vec<(f32, f32, f32, f32)> = zones
+                .iter()
+                .map(|(_, x, y, zw, zh)| (*x, *y, *zw, *zh))
+                .collect();
+            w.drag_zones = zones;
+            w.window.update_drag_zones(&rects);
+        }
+        let mut drag_dispatched = false;
+        let mut drag_dirty = false;
+        for sample in [w.window.take_drag_sample(), w.window.take_drag_release()] {
+            let Some((zone_idx, x, y)) = sample else {
+                continue;
+            };
+            let Some((action_id, zx, zy, zw, zh)) = w.drag_zones.get(zone_idx) else {
+                continue;
+            };
+            let rx = if *zw > 0.0 {
+                ((x - *zx) / *zw).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let ry = if *zh > 0.0 {
+                ((y - *zy) / *zh).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let payload = format!("pos:{rx:.4}:{ry:.4}");
+            if let Ok((dirty, _)) = w.sandbox.on_action(action_id, Some(&payload)) {
+                drag_dirty |= dirty;
+                drag_dispatched = true;
+            }
+        }
+        if drag_dispatched {
+            if drag_dirty {
+                w.dirty = true;
+            }
+            let host_actions = w.sandbox.take_host_actions();
+            if dispatch_host_actions(w, &host_actions, configs_dir, Some(weather_tx)) {
+                trigger_worker_refresh = true;
+            }
+        }
         let wheel = w.window.take_wheel_delta();
         accumulate_stack_wheel(w, wheel);
         update_stack_visual(w, frame_now);
@@ -5773,12 +5860,35 @@ fn step_desktop_widgets_frame(
                     w.sandbox.reset_circuit_breaker();
                     w.diff_cache = FrameDiffCache::default();
                     w.dirty = true;
-                } else if let Ok((dirty, _)) = w.sandbox.on_action(action_id, None) {
-                    if dirty {
-                        w.dirty = true;
-                    }
-                    if let Some(key) = mirrored_setting_for(&w.pkg.manifest, action_id) {
-                        w.card_changed_settings.insert(key.to_string());
+                } else {
+                    // 卡片內拖曳動作：純點擊也帶位置比例負載（點擊即設定）；拖曳取樣與放開
+                    // 由上方的拖曳通道派發（同幀抵達時負載相同，小工具端應為冪等）
+                    let payload = if is_drag_action(&w.pkg.manifest, action_id) {
+                        w.drag_zones.iter().find(|(id, ..)| id == action_id).map(
+                            |(_, zx, zy, zw, zh)| {
+                                let rx = if *zw > 0.0 {
+                                    ((cx - *zx) / *zw).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let ry = if *zh > 0.0 {
+                                    ((cy - *zy) / *zh).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                format!("pos:{rx:.4}:{ry:.4}")
+                            },
+                        )
+                    } else {
+                        None
+                    };
+                    if let Ok((dirty, _)) = w.sandbox.on_action(action_id, payload.as_deref()) {
+                        if dirty {
+                            w.dirty = true;
+                        }
+                        if let Some(key) = mirrored_setting_for(&w.pkg.manifest, action_id) {
+                            w.card_changed_settings.insert(key.to_string());
+                        }
                     }
                 }
                 let host_actions = w.sandbox.take_host_actions();
@@ -6376,6 +6486,15 @@ fn handle_audio_host_action(widget: &mut ActiveWidget, action_path: &str) -> boo
     }
     if let Some(dev_id) = action_path.strip_prefix("audio/set-default?") {
         let _ = try_set_default_audio_device(dev_id.trim());
+        sync_audio_devices_into_widget(widget);
+        return true;
+    }
+    if let Some(pct_str) = action_path.strip_prefix("audio/set-volume?") {
+        // 拖曳音量條的直接設定：絕對音量（0–100），格式錯誤時忽略整個請求
+        let Ok(pct) = pct_str.trim().parse::<u8>() else {
+            return false;
+        };
+        let _ = control_master_audio(AudioControlCommand::SetVolumePercent(pct.min(100)));
         sync_audio_devices_into_widget(widget);
         return true;
     }
@@ -9635,6 +9754,7 @@ fn mount_widget(
         font_family: None,
         last_painted_font: None,
         stack: StackUi::for_new_widget(),
+        drag_zones: Vec::new(),
     })
 }
 
@@ -11734,8 +11854,8 @@ label = "開始／暫停"
         assert_eq!(next_wakeup_due(12_345, Some(1)), 13_000);
         // 預約到明天：最多延後 60 秒，時區或系統時間改變後仍會重新對時
         assert_eq!(next_wakeup_due(12_345, Some(86_400_000)), 72_345);
-        // 預約「現在 + 1 ms」：至少間隔 100 ms，不會讓 UI 執行緒空轉
-        assert_eq!(next_wakeup_due(12_345, Some(12_346)), 12_445);
+        // 預約「現在 + 1 ms」：至少間隔 8ms（120Hz 幀步調），不會讓 UI 執行緒空轉
+        assert_eq!(next_wakeup_due(12_345, Some(12_346)), 12_353);
     }
 
     fn monitor(device: &str, x: i32, width: i32, height: i32, dpi: u32) -> MonitorDescriptor {

@@ -5,7 +5,7 @@
 ;;   on-wakeup(n) => 呼叫 kv-set("k", "v") n 次，回傳 true
 ;;   on-action    => 呼叫 open-uri("https://example.com/") 與 clipboard-write-text("x") 各 8 次
 (component
-  (import "deskkit:widget/host-api@0.3.0" (instance $host
+  (import "deskkit:widget/host-api@0.4.0" (instance $host
     (export "kv-set" (func (param "key" string) (param "value" string) (result (result (error string)))))
     (export "open-uri" (func (param "uri" string) (result (result (error string)))))
     (export "clipboard-write-text" (func (param "text" string) (result (result (error string)))))

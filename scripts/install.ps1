@@ -178,7 +178,7 @@ try {
     $installFull = [IO.Path]::GetFullPath($InstallDir)
     # 比對時以「安裝目錄\」為前綴：C:\Apps\DeskKit 不會誤認 C:\Apps\DeskKitOld 內的程式
     $installPrefix = $installFull.TrimEnd('\') + '\'
-    $running = @(Get-Process -Name "deskkit-app", "deskkit-login" -ErrorAction SilentlyContinue | Where-Object {
+    $running = @(Get-Process -Name "deskkit-app" -ErrorAction SilentlyContinue | Where-Object {
             $_.Path -and ([IO.Path]::GetFullPath($_.Path)).StartsWith($installPrefix, [StringComparison]::OrdinalIgnoreCase)
         })
     # DeskKit 只允許一個常駐實例：別處的另一份仍在執行時，新安裝的這份啟動後只會請它開啟管理中心
@@ -217,6 +217,9 @@ try {
     $completeMarker = Join-Path $InstallDir ".deskkit-complete"
     if (Test-Path -LiteralPath $completeMarker) { Remove-Item -LiteralPath $completeMarker -Force }
     Copy-Item -Path (Join-Path $source "*") -Destination $InstallDir -Recurse -Force
+    # 舊版隨附的登入輔助程式已改由主程式處理：移除殘留檔（仍在執行時跳過）
+    $oldHelper = Join-Path $InstallDir "deskkit-login.exe"
+    if (Test-Path -LiteralPath $oldHelper) { Remove-Item -LiteralPath $oldHelper -Force -ErrorAction SilentlyContinue }
     # 完成標記最後寫入：應用程式內更新以它判斷安裝是否完整（複製到一半中斷的資料夾沒有它）
     Set-Content -LiteralPath (Join-Path $InstallDir ".deskkit-complete") -Value "complete" -Encoding ASCII
     $appExe = Join-Path $InstallDir "deskkit-app.exe"

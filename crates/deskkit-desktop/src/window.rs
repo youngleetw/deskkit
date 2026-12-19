@@ -119,6 +119,20 @@ struct WindowState {
     last_click_dip: Option<(f32, f32)>,
     /// 卡片本體以外也要接收滑鼠的區域（卡片座標 DIP：左, 上, 右, 下），例如卡片外側的堆疊頁碼
     extra_hit_dip: Option<(f32, f32, f32, f32)>,
+    /// 宿主注入的卡片內拖曳區域（客戶區 DIP 矩形：x, y, 寬, 高），與宿主動作清單一一對應，
+    /// 最多 [`MAX_DRAG_ZONES`] 個；按下落在區域內時視窗改為卡片內拖曳模式（不移動，只更新位置取樣）
+    drag_zones: [(f32, f32, f32, f32); MAX_DRAG_ZONES],
+    drag_zone_count: usize,
+    /// 目前正在卡片內拖曳（按壓落在拖曳區域內）
+    surface_drag: bool,
+    /// 按下時命中的拖曳區域索引（宿主用自己的清單對應回 action id）
+    surface_drag_zone: usize,
+    /// 卡片內拖曳的最新位置取樣（客戶區 DIP）
+    drag_pos_dip: (f32, f32),
+    /// 有新的卡片內拖曳取樣等待宿主取走
+    drag_sample_pending: bool,
+    /// 放開時卡片內拖曳的最終取樣，等待宿主取走（區域索引＋客戶區 DIP）
+    drag_release_pending: Option<(usize, f32, f32)>,
     /// 在卡片本體按下右鍵後放開的螢幕座標（實體像素），等待宿主顯示右鍵選單
     context_menu_at: Option<(i32, i32)>,
     /// 卡片取得鍵盤焦點時按了 Ctrl+Z（`FP-91`），等待宿主取走
@@ -226,6 +240,13 @@ impl WidgetWindow {
                 pending_resize: None,
                 last_click_dip: None,
                 extra_hit_dip: None,
+                drag_zones: [(0.0, 0.0, 0.0, 0.0); MAX_DRAG_ZONES],
+                drag_zone_count: 0,
+                surface_drag: false,
+                surface_drag_zone: 0,
+                drag_pos_dip: (0.0, 0.0),
+                drag_sample_pending: false,
+                drag_release_pending: None,
                 context_menu_at: None,
                 undo_key: false,
                 a11y: uia::new_shared(HWND(std::ptr::null_mut())),
@@ -443,6 +464,56 @@ impl WidgetWindow {
                 0
             } else {
                 std::mem::take(&mut (*self.state_ptr).pending_wheel_delta)
+            }
+        }
+    }
+
+    /// 注入卡片內拖曳區域（客戶區 DIP 矩形：x, y, 寬, 高）；索引與宿主動作清單一一對應。
+    /// 傳入空切片會清除所有區域（例如小工具已沒有 `drag` 動作時）。
+    pub fn update_drag_zones(&mut self, zones: &[(f32, f32, f32, f32)]) {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間保證有效且由 UI 執行緒獨佔存取。
+        unsafe {
+            if self.state_ptr.is_null() {
+                return;
+            }
+            let state = &mut *self.state_ptr;
+            let n = zones.len().min(MAX_DRAG_ZONES);
+            for (slot, zone) in state.drag_zones.iter_mut().zip(zones.iter()).take(n) {
+                *slot = *zone;
+            }
+            state.drag_zone_count = n;
+        }
+    }
+
+    /// 取出並清除最新的卡片內拖曳取樣（拖曳區域索引＋客戶區 DIP 座標）。
+    ///
+    /// 只有在拖曳區域按鈕內按住並移動游標時才會產生；宿主用自己的清單把索引對應回
+    /// action id，再換算位置比例派發給小工具。
+    pub fn take_drag_sample(&mut self) -> Option<(usize, f32, f32)> {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間保證有效且由 UI 執行緒獨佔存取。
+        unsafe {
+            if self.state_ptr.is_null() || !(*self.state_ptr).drag_sample_pending {
+                None
+            } else {
+                let state = &mut *self.state_ptr;
+                state.drag_sample_pending = false;
+                Some((
+                    state.surface_drag_zone,
+                    state.drag_pos_dip.0,
+                    state.drag_pos_dip.1,
+                ))
+            }
+        }
+    }
+
+    /// 取出並清除放開時卡片內拖曳的最終取樣（拖曳區域索引＋客戶區 DIP 座標）。
+    pub fn take_drag_release(&mut self) -> Option<(usize, f32, f32)> {
+        // SAFETY: `self.state_ptr` 在 `self` 存活期間保證有效且由 UI 執行緒獨佔存取。
+        unsafe {
+            if self.state_ptr.is_null() {
+                None
+            } else {
+                (*self.state_ptr).drag_release_pending.take()
             }
         }
     }
@@ -790,6 +861,8 @@ fn shadow_outset_px(dpi: u32) -> i32 {
 
 /// 點擊容許位移（實體像素）：放開點超出此範圍即視為取消點擊。
 const CLICK_SLOP_PX: i32 = 12;
+/// 單一視窗可注入的卡片內拖曳區域上限（對應宿主 `WidgetActionDecl.drag` 動作）
+const MAX_DRAG_ZONES: usize = 8;
 
 #[allow(clippy::too_many_lines)]
 unsafe extern "system" fn widget_wnd_proc(
@@ -928,6 +1001,17 @@ unsafe extern "system" fn widget_wnd_proc(
                     state.release_velocity = (0.0, 0.0);
                     state.pressed_client_dip = Some(state.press_client_dip);
                     state.press_changed = true;
+                    // 按壓落在宿主注入的拖曳區域內：轉為卡片內拖曳（視窗不再跟手移動，只更新位置取樣）
+                    let (px, py) = state.press_client_dip;
+                    if let Some(zone) = (0..state.drag_zone_count).find(|&i| {
+                        let (zx, zy, zw, zh) = state.drag_zones[i];
+                        px >= zx && px <= zx + zw && py >= zy && py <= zy + zh
+                    }) {
+                        state.surface_drag = true;
+                        state.surface_drag_zone = zone;
+                        state.drag_pos_dip = (px, py);
+                        state.drag_sample_pending = true;
+                    }
                     SetCapture(hwnd);
                 }
                 LRESULT(0)
@@ -937,7 +1021,23 @@ unsafe extern "system" fn widget_wnd_proc(
             WM_MOUSEMOVE => {
                 if !state_ptr.is_null() {
                     let state = &mut *state_ptr;
-                    if state.pointer_down && !state.locked {
+                    if state.pointer_down && state.surface_drag {
+                        // 卡片內拖曳：只更新位置取樣（客戶區 DIP），視窗不移動；同時取消按鈕按壓回饋
+                        #[allow(clippy::cast_possible_truncation)]
+                        let px_x = (lparam.0 & 0xFFFF) as i16;
+                        #[allow(clippy::cast_possible_truncation)]
+                        let px_y = ((lparam.0 >> 16) & 0xFFFF) as i16;
+                        #[allow(clippy::cast_precision_loss)]
+                        let scale = (state.current_dpi as f32 / 96.0).max(0.5);
+                        #[allow(clippy::cast_precision_loss)]
+                        let o = state.outset_px as f32;
+                        state.drag_pos_dip =
+                            ((f32::from(px_x) - o) / scale, (f32::from(px_y) - o) / scale);
+                        state.drag_sample_pending = true;
+                        if state.pressed_client_dip.take().is_some() {
+                            state.press_changed = true;
+                        }
+                    } else if state.pointer_down && !state.locked {
                         let mut pt = POINT::default();
                         if GetCursorPos(&raw mut pt).is_ok() {
                             let dx = pt.x - state.press_screen_x;
@@ -1058,6 +1158,16 @@ unsafe extern "system" fn widget_wnd_proc(
                         if state.pressed_client_dip.take().is_some() {
                             state.press_changed = true;
                         }
+                        if state.surface_drag {
+                            // 結束卡片內拖曳：記錄最終取樣供宿主派發；必須在 `ReleaseCapture`
+                            // 之前清除旗標，否則 `WM_CAPTURECHANGED` 會搶先處理
+                            state.surface_drag = false;
+                            state.drag_release_pending = Some((
+                                state.surface_drag_zone,
+                                state.drag_pos_dip.0,
+                                state.drag_pos_dip.1,
+                            ));
+                        }
                         // `ReleaseCapture` 會同步送出 `WM_CAPTURECHANGED`：先取出並清除拖移旗標，
                         // 否則該訊息會搶先結束拖移，導致慣性初速歸零並把拖移誤判為點擊
                         let was_dragging = state.dragging;
@@ -1126,6 +1236,8 @@ unsafe extern "system" fn widget_wnd_proc(
                         state.drag_finished = true;
                     }
                     state.pointer_down = false;
+                    // 失去捕捉（例如 Alt+Tab）：卡片內拖曳一併結束，不派發最終取樣
+                    state.surface_drag = false;
                     if state.pressed_client_dip.take().is_some() {
                         state.press_changed = true;
                     }
