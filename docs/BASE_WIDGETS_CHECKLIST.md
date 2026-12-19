@@ -230,20 +230,20 @@
 - **定點喚醒**：喚醒型小工具可用 `deskkit_sdk::host_request_wakeup(at_ms)` 預約下一次喚醒；未預約時為下一個整秒。宿主最多延後 60 秒，設定或時區變更時立即喚醒。倒數日與時間進度預約下一個整分；時鐘、番茄鐘等維持每秒。
 - **確認項目**：`[ ]` 已實作、待實機驗證（僅單元測試；未實機切換系統時區或日光節約驗證）
 
-### AI 使用量（`com.deskkit.ai-usage`）— 一律登入後顯示官方用量（2026-12-11 改版，`0.1.0` 起；2026-12-19 改為預設瀏覽器 OAuth）
+### AI 使用量（`com.deskkit.ai-usage`）— 一律登入後顯示官方用量（2026-12-11 改版，`0.1.0` 起；2026-12-19 改為預設瀏覽器 OAuth，並新增 Gemini 與 OpenRouter）
 - **唯一資料來源是官方登入**：已移除全部手動輸入的用量數值（`*_session` / `*_weekly` / `reset_hours`，含原本的示意預設值）、「同步本機 CodexBar / ai-usage.json」與「重置本週期」動作、`account_sync` 開關，以及宿主端讀取本機 JSON／CodexBar 檔的 `ai/sync`。舊設定檔殘留的這些鍵值會被忽略。
-- **卡面內容**：每個服務顯示 5 小時與每週兩個視窗的**已用量、剩餘量與重置倒數**（大數字可選剩餘或已用，另一個以小字並列）。所有數字與重置時間都來自官方回應；官方沒有回報的欄位顯示「—」或「重置時間未提供」，不以固定週期推估。
-- **未登入時不顯示任何數字**：卡面顯示「尚未登入」與「登入 Codex／登入 Claude」按鈕（設定頁也有相同動作）。其他狀態：同步中、無法取得用量（附「重試」）；更新失敗時保留上一次的官方數值並標示「無法更新，為上次結果」。宿主狀態只有「同步成功」與「同步失敗」兩種。
-- **支援的服務**：ChatGPT / Codex 與 Claude。Cursor、Copilot、Gemini 沒有可用的官方登入同步，已自小工具移除（先前只能手動輸入）。
-- **運作方式**：宿主定期（預設 15 分鐘、最低 10 分鐘；宿主端另有一分鐘下限）直接在宿主程序中向各供應商的用量端點取得額度，寫入 `%LOCALAPPDATA%\DeskKit\ai-usage.json`，再以 `ai_live_state` 回寫小工具。登入時宿主開啟**預設瀏覽器**完成 OAuth（PKCE S256），本機迴路接聽埠接收回呼（Codex `http://127.0.0.1:<port>/auth/callback`、Claude `http://localhost:<port>/callback`），等待上限 180 秒；登入成功後立即抓取一次。**啟用此小工具即會產生對官方網站的網路呼叫，且本機會保存登入權杖。**
+- **卡面內容**：每個服務顯示官方視窗的**已用量、剩餘量與重置倒數**（多數服務為 5 小時與每週兩個視窗；OpenRouter 只有點數額度一種指標，每週顯示「—」，標籤為「額度」）。大數字可選剩餘或已用，另一個以小字並列。所有數字與重置時間都來自官方回應；官方沒有回報的欄位顯示「—」或「重置時間未提供」，不以固定週期推估。
+- **未登入時不顯示任何數字**：卡面顯示「尚未登入」與「登入 Codex／登入 Claude／登入 Gemini／登入 OpenRouter」按鈕（設定頁也有相同動作）。其他狀態：同步中、無法取得用量（附「重試」）；更新失敗時保留上一次的官方數值並標示「無法更新，為上次結果」。宿主狀態只有「同步成功」與「同步失敗」兩種。
+- **支援的服務**：ChatGPT / Codex、Claude、Gemini（Antigravity OAuth）與 OpenRouter（登入取得 API 權杖，永不逾期、不需刷新）。Cursor、Copilot 仍沒有可用的官方登入同步。
+- **運作方式**：宿主定期（預設 15 分鐘、最低 10 分鐘；宿主端另有一分鐘下限）直接在宿主程序中向各供應商的用量端點取得額度，寫入 `%LOCALAPPDATA%\DeskKit\ai-usage.json`，再以 `ai_live_state` 回寫小工具。登入時宿主開啟**預設瀏覽器**完成 OAuth（PKCE S256），本機迴路接聽埠接收回呼（Codex `http://127.0.0.1:<port>/auth/callback`、Claude `http://localhost:<port>/callback`、Gemini `http://127.0.0.1:<port>/oauth2callback`、OpenRouter `http://127.0.0.1:<port>/callback`），等待上限 600 秒（與官方 Codex CLI 一致）；登入成功後立即抓取一次。**啟用此小工具即會產生對官方網站的網路呼叫，且本機會保存登入權杖。**
 - **無 WebView**：登入與抓取都在宿主程序中完成，全程式庫沒有任何 WebView 元件（原本的 `deskkit-login.exe` 輔助程式已刪除）。
 - **安全設計**：
-  - 權杖以 DPAPI 加密後存在 `%LOCALAPPDATA%\DeskKit\secrets`（`ai-codex`、`ai-claude`、`ai-host-id`）；不寫入任何記錄檔。小工具沙盒只收到狀態、百分比與時間。
+  - 權杖以 DPAPI 加密後存在 `%LOCALAPPDATA%\DeskKit\secrets`（`ai-codex`、`ai-claude`、`ai-gemini`、`ai-openrouter`、`ai-host-id`）；不寫入任何記錄檔。小工具沙盒只收到狀態、百分比與時間。
   - 回呼接聽只讀請求行、只受理 `state` 相符的請求；授權碼換權杖與刷新都只在宿主內進行，權杖不經過小工具。
   - 只有 `com.deskkit.ai-usage` 且其 Manifest 宣告 `ai.usage` 權限時可以發出 `ai/login`、`ai/logout`、`ai/fetch` 宿主動作；同一時間只允許一個帳號工作。
   - Codex 登出時盡力向官方撤銷端點作廢刷新權杖（網路失敗不影響本機登出）。
 - **已知限制與風險**：
-  - 各家訂閱額度沒有公開 API；這裡使用的是各網站的**內部端點**（chatgpt.com `/backend-api/wham/usage`、api.anthropic.com `/api/oauth/usage`），欄位形狀為假設，**未經真實帳號驗證**，可能隨時失效，也可能違反供應商的服務條款。端點與欄位路徑集中在 `crates/deskkit-connect/src/ai_login.rs`。端點若與假設不符，卡面會顯示「無法取得用量」而沒有任何替代數值。
+  - 各家訂閱額度沒有公開 API；這裡使用的是各網站的**內部端點**（chatgpt.com `/backend-api/wham/usage`、api.anthropic.com `/api/oauth/usage`、Gemini Antigravity 的 `cloudcode-pa.googleapis.com`／`daily-cloudcode-pa.googleapis.com`），欄位形狀為假設，**未經真實帳號驗證**，可能隨時失效，也可能違反供應商的服務條款。只有 OpenRouter 用官方公開 API（`openrouter.ai/api/v1/credits`，備援 `/api/v1/key`）。端點與欄位路徑集中在 `crates/deskkit-connect/src/ai_login.rs`。端點若與假設不符，卡面會顯示「無法取得用量」而沒有任何替代數值。
   - Codex 以 SIWC 動態用戶端登入後，將 SIWC 權杖用於第一方用量端點（`ChatGPT-Account-Id` 取自 ID 權杖載荷；JWT 只解碼、不驗章）——此組合未經官方文件保證。
   - 使用預設瀏覽器登入：授權流程、帳號切換與企業 SSO 都由瀏覽器處理，本機不再維護登入 cookie 或 profile。
 - **使用步驟**：啟用小工具 → 按卡面上的「登入 …」→ 預設瀏覽器開啟官方授權頁 → 授權後自動回到 DeskKit → 卡面顯示官方用量。「登出」刪除本機權杖（Codex 另盡力撤銷）。

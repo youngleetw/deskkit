@@ -8,9 +8,13 @@
 
 ### 新增
 
+- **AI 使用量新增 Gemini 與 OpenRouter**：供應商由 Codex／Claude 增加為四家。**Gemini** 採 Antigravity OAuth（Google 帳號、固定用戶端 + PKCE S256、`access_type=offline` 取刷新權杖；登入時盡力完成一次 Antigravity onboarding，失敗不擋登入；用量取自 `cloudcode-pa`／`daily-cloudcode-pa` 的配額端點，`project_id` 空白時自動重新 onboarding）。**OpenRouter** 以瀏覽器登入取得 API 權杖（`openrouter.ai/auth` → `/api/v1/auth/keys`），DPAPI 保存、永不逾期、不需刷新；用量取自官方 `/api/v1/credits`（失敗時改以 `/api/v1/key` 的預算當備援），卡面標籤為「額度」、每週指標顯示「—」；權杖 401 時自動登出。AI 使用量小工具升為 `0.5.0`：四家供應商各自可啟用（`show_gemini`／`show_openrouter`）、各有登入動作（`login_gemini`／`login_openrouter`）、每家有自己的指標標籤。
+
 - **待辦便條小工具雲端同步（Wave 7）**：支援 Google 工作、Microsoft To Do（授權碼 + PKCE、系統預設瀏覽器 OAuth）與 iCloud 提醒事項（CalDAV，Apple ID + 應用程式密碼，DPAPI 加密保存於 `secrets`）。宿主 `deskkit-connect` 新增 `todo` 模組與 `todo.sync`／`todo.accounts`／`todo.write` 宿主動作，背景同步以 30 秒節流，結果以 `todo_state`／`todo_account_state` 回寫小工具設定；小工具把雲端項目接在本機項目之後顯示，勾選雲端項目時本地樂觀更新並回寫完成狀態至帳號，卡片顯示「雲端同步：<帳號>」狀態列、同步訊息與失敗提示，並提供立即同步與各帳號連結／中斷管理動作。用戶端 ID 與 Apple 帳密由使用者於小工具設定填入（專案不內嵌）。僅有單元測試，尚未以真實帳號實機驗證。
 
 ### 變更
+
+- **Codex 登入等待上限 180 → 600 秒，並新增回呼診斷**：等待授權逾時上限與官方 Codex CLI 一致（10 分鐘）；回呼接聽端新增診斷記錄（回呼是否帶 `state`／`code`／`error`，只記有無、不記值），「等待授權逾時，請重新登入」的根因可由日誌判定。
 
 - **AI 用量登入改為預設瀏覽器 OAuth**：`ai/login` 不再啟動 `deskkit-login.exe`（WebView2 輔助程式），改由宿主直接開啟使用者的預設瀏覽器完成授權（Codex 採 SIWC 動態用戶端 + PKCE S256、Claude 採公開用戶端），本機迴路埠接收回呼後以 DPAPI 加密儲存權杖於 `secrets`。`deskkit-login` crate 與 `deskkit-login.exe` 已移除，全程式庫不再有任何 WebView 元件。用量抓取改由宿主直接呼叫官方用量端點（chatgpt.com `/backend-api/wham/usage`、api.anthropic.com `/api/oauth/usage`），並維持 60 秒節流；登出刪除本機權杖，Codex 另盡力向官方撤銷。AI 使用量小工具的宿主狀態只剩「同步成功」與「同步失敗」兩種，「缺少登入元件」狀態不復存在。
 

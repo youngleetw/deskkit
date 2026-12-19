@@ -7,6 +7,10 @@
 //!   `chatgpt.com/backend-api/wham/usage`（第一方內部端點，非正式發布的 API 契約）。
 //! - Claude 走與官方 Claude Code CLI 相同的 `OAuth` 流程；用量取自
 //!   `api.anthropic.com/api/oauth/usage`（同樣未正式發布，標頭模擬官方 CLI）。
+//! - Gemini 走 Antigravity 用戶端的 Google `OAuth` 流程（含 `loadCodeAssist`／
+//!   `onboardUser` 開通）；用量取自 `daily-cloudcode-pa.googleapis.com` 的配額摘要。
+//! - `OpenRouter` 走官方授權頁（PKCE）取得 API 金鑰；用量取自 `/api/v1/credits`，
+//!   失敗時退回 `/api/v1/key` 的預算資訊。
 //!
 //! 權杖以 DPAPI 加密保存在 `secrets/` 目錄，只有同一位 Windows 使用者可解密；
 //! 小工具只收到狀態、百分比與重置時間，看不到任何權杖。
@@ -40,15 +44,16 @@ use crate::{ActionContext, LiveUpdate, spawn_job};
 /// 小工具識別鍵。
 const WIDGET_ID: &str = "com.deskkit.ai-usage";
 /// 可同步的供應商。
-const PROVIDERS: [&str; 2] = ["codex", "claude"];
+const PROVIDERS: [&str; 4] = ["codex", "claude", "gemini", "openrouter"];
 /// 推送給小工具的即時狀態鍵。
 const LIVE_KEY: &str = "ai_live_state";
 /// 同步快取檔（與即時推送同一份內容）。
 const CACHE_FILE: &str = "ai-usage.json";
 /// 兩次用量抓取之間的最短間隔。
 const MIN_FETCH_GAP: Duration = Duration::from_secs(60);
-/// 等待瀏覽器回呼的逾時。
-const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
+/// 等待瀏覽器回呼的逾時。官方 Codex CLI 給 10 分鐘，讓使用者有足夠時間完成
+/// 瀏覽器登入（含 MFA 驗證與切換帳號）；180 秒對這些流程過於緊迫。
+const CALLBACK_TIMEOUT: Duration = Duration::from_secs(600);
 /// 權杖剩餘效期低於此值時先刷新再使用。
 const TOKEN_MARGIN_SECS: i64 = 90;
 /// 本機回呼 HTTP 連線的讀寫逾時。
@@ -83,6 +88,32 @@ const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const CLAUDE_SCOPES: &str = "user:inference user:profile";
 /// Claude 用量端點要求的 beta 標頭。
 const CLAUDE_BETA_HEADER: &str = "oauth-2025-04-20";
+/// Gemini（Antigravity）授權與權杖端點。Antigravity 是 2026 年起 Google 消費者帳號
+/// 唯一的官方入口（gemini-cli 的公開用戶端對消費者帳號已回傳 `UNSUPPORTED_CLIENT`）。
+const GEMINI_AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const GEMINI_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+/// Antigravity 的公開用戶端（與官方 Antigravity Hub 用戶端相同）。
+const GEMINI_CLIENT_ID: &str =
+    "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
+const GEMINI_CLIENT_SECRET: &str = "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";
+/// Gemini 申請的範圍（與 Antigravity 官方用戶端相同）。
+const GEMINI_SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs";
+/// Antigravity 用量（配額摘要）端點與開通端點。
+const GEMINI_QUOTA_HOST: &str = "daily-cloudcode-pa.googleapis.com";
+const GEMINI_QUOTA_PATH: &str = "/v1internal:retrieveUserQuotaSummary";
+const GEMINI_CODEASSIST_HOST: &str = "cloudcode-pa.googleapis.com";
+const GEMINI_LOAD_PATH: &str = "/v1internal:loadCodeAssist";
+const GEMINI_ONBOARD_PATH: &str = "/v1internal:onboardUser";
+/// Antigravity Hub 的指紋標頭（用量端點要求；固定模擬官方 Hub 用戶端）。
+const GEMINI_USER_AGENT: &str = "antigravity/hub/2.33.0 darwin/arm64";
+const GEMINI_CLIENT_VERSION: &str = "2.33.0";
+/// `OpenRouter` 授權與金鑰交換端點（`OAuth` 換得長期 API 金鑰，無重新整理機制）。
+const OPENROUTER_AUTHORIZE_URL: &str = "https://openrouter.ai/auth";
+const OPENROUTER_KEYS_URL: &str = "https://openrouter.ai/api/v1/auth/keys";
+/// `OpenRouter` 用量端點（帳戶點數餘額）。
+const OPENROUTER_HOST: &str = "openrouter.ai";
+const OPENROUTER_CREDITS_PATH: &str = "/api/v1/credits";
+const OPENROUTER_KEY_PATH: &str = "/api/v1/key";
 
 /// 解析後的帳號動作。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +176,10 @@ pub enum Provider {
     Codex,
     /// Claude（與官方 Claude Code CLI 相同的流程）。
     Claude,
+    /// Gemini（Antigravity；Google 消費者帳號的官方入口）。
+    Gemini,
+    /// OpenRouter（OAuth 換得長期 API 金鑰）。
+    OpenRouter,
 }
 
 impl Provider {
@@ -153,6 +188,8 @@ impl Provider {
         match arg {
             "codex" => Some(Self::Codex),
             "claude" => Some(Self::Claude),
+            "gemini" => Some(Self::Gemini),
+            "openrouter" => Some(Self::OpenRouter),
             _ => None,
         }
     }
@@ -162,6 +199,8 @@ impl Provider {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
+            Self::Gemini => "gemini",
+            Self::OpenRouter => "openrouter",
         }
     }
 
@@ -169,7 +208,8 @@ impl Provider {
     fn callback_path(self) -> &'static str {
         match self {
             Self::Codex => "/auth/callback",
-            Self::Claude => "/callback",
+            Self::Claude | Self::OpenRouter => "/callback",
+            Self::Gemini => "/oauth2callback",
         }
     }
 
@@ -178,6 +218,8 @@ impl Provider {
         match self {
             Self::Codex => format!("http://127.0.0.1:{port}/auth/callback"),
             Self::Claude => format!("http://localhost:{port}/callback"),
+            Self::Gemini => format!("http://127.0.0.1:{port}/oauth2callback"),
+            Self::OpenRouter => format!("http://127.0.0.1:{port}/callback"),
         }
     }
 }
@@ -213,6 +255,31 @@ struct ClaudeCredential {
     refresh_token: String,
     /// 存取權杖到期時間（Unix 秒）。
     expires_at: i64,
+}
+
+/// Gemini（Antigravity）權杖組（DPAPI 加密後保存在 `secrets/ai-gemini.bin`）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+struct GeminiCredential {
+    /// 存取權杖。
+    access_token: String,
+    /// 刷新權杖。
+    refresh_token: String,
+    /// 存取權杖到期時間（Unix 秒）。
+    expires_at: i64,
+    /// Antigravity 專案識別碼（用量端點需要；開通失敗時為空字串）。
+    #[serde(default)]
+    project_id: String,
+    /// Antigravity 方案層級（開通時取得；預設為空字串）。
+    #[serde(default)]
+    tier_id: String,
+}
+
+/// `OpenRouter` 憑證（DPAPI 加密後保存在 `secrets/ai-openrouter.bin`）。
+/// `OAuth` 交換換得的是長期 API 金鑰：不會過期、也不需要重新整理。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+struct OpenRouterCredential {
+    /// API 金鑰（`sk-or-…`）。
+    api_key: String,
 }
 
 /// 讀取並解析一組 DPAPI 憑證。
@@ -412,6 +479,22 @@ fn get_json(host: &str, path: &str, extra_headers: &[(&str, &str)]) -> UsageHttp
     send_usage(&request)
 }
 
+/// 送出 POST JSON 請求（`Content-Type: application/json`）。
+fn post_json(host: &str, path: &str, body: &str, extra_headers: &[(&str, &str)]) -> UsageHttp {
+    let mut headers: Vec<(&str, &str)> = vec![("Content-Type", "application/json")];
+    headers.extend_from_slice(extra_headers);
+    let request = HttpRequest {
+        method: "POST",
+        host,
+        path,
+        headers: &headers,
+        body: Some(body.as_bytes()),
+        max_body_bytes: 64 * 1024,
+        cancel: None,
+    };
+    send_usage(&request)
+}
+
 /// 用量端點 HTTP 結果。
 enum UsageHttp {
     /// 2xx 與回應本文。
@@ -479,6 +562,62 @@ fn request_claude_usage(access_token: &str) -> UsageHttp {
         ),
     ];
     get_json(CLAUDE_USAGE_HOST, CLAUDE_USAGE_PATH, &headers)
+}
+
+/// Antigravity API 的共用標頭（Authorization、Content-Type 與 Hub 指紋）。
+fn gemini_api_headers(access_token: &str) -> Vec<(String, String)> {
+    vec![
+        (
+            "Authorization".to_string(),
+            format!("Bearer {access_token}"),
+        ),
+        ("Content-Type".to_string(), "application/json".to_string()),
+        ("User-Agent".to_string(), GEMINI_USER_AGENT.to_string()),
+    ]
+}
+
+/// 抓取 Gemini（Antigravity）配額摘要。專案識別碼為空時送出空物件（端點容忍）。
+fn request_gemini_usage(access_token: &str, project_id: &str) -> UsageHttp {
+    let base = gemini_api_headers(access_token);
+    let mut extra: Vec<(&str, &str)> = base
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    extra.push(("X-Client-Name", "antigravity"));
+    extra.push(("X-Client-Version", GEMINI_CLIENT_VERSION));
+    let body = if project_id.is_empty() {
+        "{}".to_string()
+    } else {
+        format!(
+            r#"{{"project":{}}}"#,
+            serde_json::Value::String(project_id.to_string())
+        )
+    };
+    post_json(GEMINI_QUOTA_HOST, GEMINI_QUOTA_PATH, &body, &extra)
+}
+
+/// 抓取 `OpenRouter` 帳戶點數餘額。
+fn request_openrouter_credits(api_key: &str) -> UsageHttp {
+    let bearer = format!("Bearer {api_key}");
+    let user_agent = concat!("DeskKit/", env!("CARGO_PKG_VERSION")).to_string();
+    let headers = [
+        ("Authorization", bearer.as_str()),
+        ("Accept", "application/json"),
+        ("User-Agent", user_agent.as_str()),
+    ];
+    get_json(OPENROUTER_HOST, OPENROUTER_CREDITS_PATH, &headers)
+}
+
+/// 抓取 `OpenRouter` 目前 API 金鑰的資訊（點數端點不可用時的退回來源）。
+fn request_openrouter_key(api_key: &str) -> UsageHttp {
+    let bearer = format!("Bearer {api_key}");
+    let user_agent = concat!("DeskKit/", env!("CARGO_PKG_VERSION")).to_string();
+    let headers = [
+        ("Authorization", bearer.as_str()),
+        ("Accept", "application/json"),
+        ("User-Agent", user_agent.as_str()),
+    ];
+    get_json(OPENROUTER_HOST, OPENROUTER_KEY_PATH, &headers)
 }
 
 /// 用量快照。
@@ -591,6 +730,154 @@ fn parse_claude_usage(body: &str) -> Option<UsageSnapshot> {
         weekly_used,
         session_reset: reset_of("five_hour"),
         weekly_reset: reset_of("seven_day"),
+    })
+}
+
+/// 解析 Antigravity 配額摘要回應。`groups[].buckets[]` 中每種區間取第一筆符合者：
+/// 5 小時／每日區間映射為 session、週間區間映射為 weekly；已用百分比 =
+/// `(1 − remainingFraction) × 100`。被上游停用（`disabled`）的週間桶直接跳過；
+/// 停用的 session 桶視為耗盡（100%）。重置時間可能是毫秒／秒 time戳或 ISO-8601 字串。
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn parse_antigravity_usage(body: &str) -> Option<UsageSnapshot> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    // groups 可能在頂層或包在 quotaSummary 裡（上游兩種格式都遇過）。
+    let groups = parsed.get("groups").and_then(Value::as_array).or_else(|| {
+        parsed
+            .get("quotaSummary")
+            .and_then(|summary| summary.get("groups"))
+            .and_then(Value::as_array)
+    })?;
+    let mut session: Option<(u8, Option<u64>)> = None;
+    let mut weekly: Option<(u8, Option<u64>)> = None;
+    for group in groups {
+        let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
+            continue;
+        };
+        for bucket in buckets {
+            let window = bucket
+                .get("window")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let text = format!(
+                "{} {}",
+                bucket
+                    .get("bucketId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                bucket
+                    .get("displayName")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )
+            .to_ascii_lowercase();
+            let disabled = bucket
+                .get("disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let is_weekly = window == "weekly" || text.contains("weekly");
+            let is_session = !is_weekly
+                && (window == "5h"
+                    || window == "daily"
+                    || text.contains("5h")
+                    || text.contains("five hour")
+                    || text.contains("daily"));
+            if !is_weekly && !is_session {
+                continue;
+            }
+            // 每種區間只取第一筆符合的桶。
+            if (is_weekly && weekly.is_some()) || (is_session && session.is_some()) {
+                continue;
+            }
+            let remaining = if disabled {
+                if is_weekly {
+                    // 停用的週間桶是真正停用：跳過，不顯示。
+                    continue;
+                }
+                0.0
+            } else {
+                match bucket.get("remainingFraction").and_then(Value::as_f64) {
+                    Some(value) if value.is_finite() => value,
+                    _ => continue,
+                }
+            };
+            let used = ((1.0 - remaining) * 100.0).clamp(0.0, 100.0).round() as u8;
+            let reset = parse_antigravity_reset(bucket.get("resetTime"));
+            if is_weekly {
+                weekly = Some((used, reset));
+            } else {
+                session = Some((used, reset));
+            }
+        }
+    }
+    if session.is_none() && weekly.is_none() {
+        return None;
+    }
+    Some(UsageSnapshot {
+        session_used: session.map(|(used, _)| used),
+        weekly_used: weekly.map(|(used, _)| used),
+        session_reset: session.and_then(|(_, reset)| reset),
+        weekly_reset: weekly.and_then(|(_, reset)| reset),
+    })
+}
+
+/// Antigravity 重置時間：毫秒／秒 Unix time戳或 ISO-8601 字串。
+fn parse_antigravity_reset(value: Option<&Value>) -> Option<u64> {
+    let value = value?;
+    if let Some(millis) = value.as_u64() {
+        return Some(millis / 1000);
+    }
+    if let Some(text) = value.as_str() {
+        if let Ok(number) = text.parse::<u64>() {
+            return Some(number / 1000);
+        }
+        return parse_iso8601_unix(text);
+    }
+    None
+}
+
+/// 解析 `OpenRouter` 點數回應：已用百分比 = `total_usage ÷ total_credits × 100`。
+/// `OpenRouter` 沒有時間區間重置，因此重置欄位皆為 `None`。
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn parse_openrouter_credits(body: &str) -> Option<UsageSnapshot> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let data = parsed.get("data")?;
+    let total = data.get("total_credits").and_then(Value::as_f64)?;
+    let usage = data.get("total_usage").and_then(Value::as_f64)?;
+    if total <= 0.0 || !total.is_finite() || !usage.is_finite() {
+        return None;
+    }
+    let used = (usage / total * 100.0).clamp(0.0, 100.0).round() as u8;
+    Some(UsageSnapshot {
+        session_used: Some(used),
+        weekly_used: None,
+        session_reset: None,
+        weekly_reset: None,
+    })
+}
+
+/// 解析 `OpenRouter` `/api/v1/key` 回應（點數端點回 403 時的退回來源）：
+/// 以作用中的預算（`effective_budget`）計算已用百分比與重置時間。
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn parse_openrouter_key(body: &str) -> Option<UsageSnapshot> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let data = parsed.get("data").unwrap_or(&parsed);
+    let budget = data.get("effective_budget")?;
+    let limit = budget.get("limit_usd").and_then(Value::as_f64)?;
+    let spend = budget.get("spend_usd").and_then(Value::as_f64)?;
+    if limit <= 0.0 || !limit.is_finite() || !spend.is_finite() {
+        return None;
+    }
+    let used = (spend / limit * 100.0).clamp(0.0, 100.0).round() as u8;
+    let reset = budget
+        .get("resets_at")
+        .and_then(Value::as_str)
+        .and_then(parse_iso8601_unix);
+    Some(UsageSnapshot {
+        session_used: Some(used),
+        weekly_used: None,
+        session_reset: reset,
+        weekly_reset: None,
     })
 }
 
@@ -830,6 +1117,169 @@ fn exchange_claude_code(
     })
 }
 
+/// 用授權碼換取 Gemini（Antigravity）權杖。Antigravity 用戶端有公開的
+/// client secret（所有官方用戶端共用），因此交換時一併送出；同時送
+/// `code_verifier` 作為 PKCE 驗證。
+fn exchange_gemini_code(
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+) -> Result<GeminiCredential, String> {
+    let form = form_encode(&[
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("code_verifier", verifier),
+        ("redirect_uri", redirect_uri),
+        ("client_id", GEMINI_CLIENT_ID),
+        ("client_secret", GEMINI_CLIENT_SECRET),
+    ]);
+    let (host, path) = split_https_url(GEMINI_TOKEN_URL).ok_or("Gemini 權杖端點格式錯誤")?;
+    let Some(parsed) = parse_token_response(post_form(host, path, &form, &[]))? else {
+        return Err("授權碼已失效，請重新登入".to_string());
+    };
+    let (access_token, refresh_token, expires_at) =
+        token_set_from_value(&parsed).ok_or("權杖回應欄位不完整")?;
+    // 開通 Antigravity（盡力而為）：取得專案識別碼；失敗時仍保存憑證，
+    // 之後抓取用量時會再試一次並回報錯誤。
+    let (project_id, tier_id) =
+        antigravity_onboard(&access_token).unwrap_or_else(|(project, tier)| (project, tier));
+    Ok(GeminiCredential {
+        access_token,
+        refresh_token,
+        expires_at,
+        project_id,
+        tier_id,
+    })
+}
+
+/// 用授權碼換取 `OpenRouter` API 金鑰。金鑰為長期有效：不會到期、
+/// 也不需要重新整理。
+fn exchange_openrouter_code(code: &str, verifier: &str) -> Result<OpenRouterCredential, String> {
+    let body = serde_json::json!({
+        "code": code,
+        "code_verifier": verifier,
+        "code_challenge_method": "S256",
+    })
+    .to_string();
+    let (host, path) = split_https_url(OPENROUTER_KEYS_URL).ok_or("OpenRouter 交換端點格式錯誤")?;
+    match post_json(host, path, &body, &[("Accept", "application/json")]) {
+        UsageHttp::Ok(response_body) => {
+            let parsed: Value =
+                serde_json::from_str(&response_body).map_err(|_| "交換回應無法解析")?;
+            let api_key = parsed
+                .get("key")
+                .and_then(Value::as_str)
+                .filter(|key| !key.is_empty())
+                .ok_or("交換回應缺少 key 欄位")?
+                .to_string();
+            Ok(OpenRouterCredential { api_key })
+        }
+        UsageHttp::Unauthorized => Err("OpenRouter 交換端點拒絕存取".to_string()),
+        UsageHttp::Failed(error) => Err(format!("OpenRouter 交換失敗: {error}")),
+    }
+}
+
+/// Antigravity 開通：先以 `loadCodeAssist` 查詢既有專案；沒有時以
+/// `onboardUser` 建立並輪詢至完成（最多 6 次、每次間隔 2 秒）。
+/// 回傳 `(專案識別碼, 方案層級)`；失敗時回傳已取得的欄位（可能皆為空字串）。
+fn antigravity_onboard(access_token: &str) -> Result<(String, String), (String, String)> {
+    let metadata = format!(r#"{{"ideType":9,"platform":{ANTIGRAVITY_PLATFORM},"pluginType":2}}"#);
+    let headers = gemini_api_headers(access_token);
+    let header_refs: Vec<(&str, &str)> = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let load_body = format!(r#"{{"metadata":{metadata}}}"#);
+    let (project_id, tier_id) = match post_json(
+        GEMINI_CODEASSIST_HOST,
+        GEMINI_LOAD_PATH,
+        &load_body,
+        &header_refs,
+    ) {
+        UsageHttp::Ok(body) => antigravity_project_fields(&body),
+        UsageHttp::Unauthorized | UsageHttp::Failed(_) => {
+            return Err((String::new(), String::new()));
+        }
+    };
+    if !project_id.is_empty() {
+        return Ok((project_id, tier_id));
+    }
+    // 尚未開通：建立預設層級的專案並輪詢。
+    let tier = tier_id_or_default(&tier_id);
+    let onboard_body = format!(r#"{{"tier_id":"{tier}","metadata":{metadata}}}"#);
+    for _ in 0..6 {
+        match post_json(
+            GEMINI_CODEASSIST_HOST,
+            GEMINI_ONBOARD_PATH,
+            &onboard_body,
+            &header_refs,
+        ) {
+            UsageHttp::Ok(body) => {
+                let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                if parsed.get("done").and_then(Value::as_bool).unwrap_or(false) {
+                    let result = parsed.get("result").cloned().unwrap_or(Value::Null);
+                    let (project, tier) = antigravity_project_fields(&result.to_string());
+                    if !project.is_empty() {
+                        return Ok((project, tier));
+                    }
+                }
+            }
+            UsageHttp::Unauthorized | UsageHttp::Failed(_) => break,
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    Err((project_id, tier_id))
+}
+
+/// 由 Antigravity 回應取出專案識別碼與預設層級。
+/// `cloudaicompanionProject` 可能是字串或 `{id}` 物件；`allowedTiers` 中
+/// `isDefault` 為 true 者即預設層級（找不到時退回 `legacy-tier`）。
+fn antigravity_project_fields(body: &str) -> (String, String) {
+    let parsed: Value = match serde_json::from_str(body) {
+        Ok(value) => value,
+        Err(_) => return (String::new(), String::new()),
+    };
+    let project = match parsed.get("cloudaicompanionProject") {
+        Some(Value::String(text)) => text.clone(),
+        Some(object) => object
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        _ => String::new(),
+    };
+    let tier = parsed
+        .get("allowedTiers")
+        .and_then(Value::as_array)
+        .and_then(|tiers| {
+            tiers.iter().find_map(|tier| {
+                tier.get("isDefault")
+                    .and_then(Value::as_bool)
+                    .filter(|yes| *yes)
+                    .and_then(|_| tier.get("id").and_then(Value::as_str))
+            })
+        })
+        .unwrap_or("legacy-tier")
+        .to_string();
+    (project, tier)
+}
+
+/// 層級識別碼的空值退回。
+fn tier_id_or_default(value: &str) -> &str {
+    if value.is_empty() {
+        "legacy-tier"
+    } else {
+        value
+    }
+}
+
+/// `Antigravity` `ClientMetadata` 的平台列舉（`Antigravity` 二進位定義：
+/// `darwin` x64=1／arm64=2、`linux` x64=3／arm64=4、`win32`=5、其他=0）。
+#[cfg(windows)]
+const ANTIGRAVITY_PLATFORM: i32 = 5;
+#[cfg(not(windows))]
+const ANTIGRAVITY_PLATFORM: i32 = 2;
+
 /// 刷新 Codex 權杖（ROTATING：回應會附帶新的刷新權杖；不帶 `scope`）。
 fn refresh_codex(credential: &CodexCredential) -> Result<CodexCredential, RefreshOutcome> {
     let form = form_encode(&[
@@ -894,6 +1344,50 @@ fn refresh_claude(credential: &ClaudeCredential) -> Result<ClaudeCredential, Ref
     })
 }
 
+/// 刷新 Gemini（Antigravity）權杖。Google 的刷新回應不一定附帶新的刷新權杖：
+/// 沒有時保留原有的。專案識別碼與層級沿用既有憑證。
+fn refresh_gemini(credential: &GeminiCredential) -> Result<GeminiCredential, RefreshOutcome> {
+    let form = form_encode(&[
+        ("grant_type", "refresh_token"),
+        ("refresh_token", &credential.refresh_token),
+        ("client_id", GEMINI_CLIENT_ID),
+        ("client_secret", GEMINI_CLIENT_SECRET),
+        ("scope", GEMINI_SCOPES),
+    ]);
+    let Some((host, path)) = split_https_url(GEMINI_TOKEN_URL) else {
+        return Err(RefreshOutcome::Unavailable);
+    };
+    let parsed = match parse_token_response(post_form(host, path, &form, &[])) {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => return Err(RefreshOutcome::Dead),
+        Err(_) => return Err(RefreshOutcome::Unavailable),
+    };
+    let Some(access_token) = parsed
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return Err(RefreshOutcome::Unavailable);
+    };
+    let refresh_token = parsed
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .map_or_else(|| credential.refresh_token.clone(), str::to_string);
+    let expires_at = now_unix()
+        + parsed
+            .get("expires_in")
+            .and_then(Value::as_u64)
+            .filter(|secs| (60..=86_400).contains(secs))
+            .map_or(3600, |secs| i64::try_from(secs).unwrap_or(3600));
+    Ok(GeminiCredential {
+        access_token,
+        refresh_token,
+        expires_at,
+        project_id: credential.project_id.clone(),
+        tier_id: credential.tier_id.clone(),
+    })
+}
+
 /// 刷新結果：權杖已死（要刪除憑證）或暫時無法使用（保留憑證）。
 #[derive(Debug, PartialEq, Eq)]
 enum RefreshOutcome {
@@ -955,6 +1449,34 @@ fn claude_token(data_dir: &Path) -> TokenState<ClaudeCredential> {
     }
 }
 
+/// 取得可用的 Gemini（Antigravity）權杖（必要時刷新）。
+fn gemini_token(data_dir: &Path) -> TokenState<GeminiCredential> {
+    match load_credential::<GeminiCredential>(data_dir, "ai-gemini") {
+        None => TokenState::NotConnected,
+        Some(credential) => {
+            if credential.expires_at > now_unix() + TOKEN_MARGIN_SECS {
+                return TokenState::Ready(credential);
+            }
+            match refresh_gemini(&credential) {
+                Ok(fresh) => {
+                    let _ = save_credential(data_dir, "ai-gemini", &fresh);
+                    TokenState::Ready(fresh)
+                }
+                Err(RefreshOutcome::Dead) => TokenState::Dead,
+                Err(_) => TokenState::Unavailable,
+            }
+        }
+    }
+}
+
+/// 取得 `OpenRouter` 憑證。API 金鑰不會過期：一律可直接使用。
+fn openrouter_credential(data_dir: &Path) -> TokenState<OpenRouterCredential> {
+    match load_credential::<OpenRouterCredential>(data_dir, "ai-openrouter") {
+        None => TokenState::NotConnected,
+        Some(credential) => TokenState::Ready(credential),
+    }
+}
+
 /// 單一供應商的抓取結果。
 enum FetchOutcome {
     /// 尚未連線或權杖已死。
@@ -970,6 +1492,8 @@ fn fetch_provider(provider: Provider, data_dir: &Path) -> FetchOutcome {
     match provider {
         Provider::Codex => fetch_codex(data_dir),
         Provider::Claude => fetch_claude(data_dir),
+        Provider::Gemini => fetch_gemini(data_dir),
+        Provider::OpenRouter => fetch_openrouter(data_dir),
     }
 }
 
@@ -1058,6 +1582,91 @@ fn fetch_claude(data_dir: &Path) -> FetchOutcome {
             }
         }
         UsageHttp::Failed(error) => FetchOutcome::Err(error),
+    }
+}
+
+/// Gemini（Antigravity）：取得權杖後呼叫配額摘要；401／403 時強制刷新一次再試。
+/// 憑證缺少專案識別碼時先盡力開通（登入時開通失敗的補救路徑）。
+fn fetch_gemini(data_dir: &Path) -> FetchOutcome {
+    let mut credential = match gemini_token(data_dir) {
+        TokenState::NotConnected => return FetchOutcome::SignedOut,
+        TokenState::Ready(credential) => credential,
+        TokenState::Dead => {
+            delete_credential(data_dir, "ai-gemini");
+            return FetchOutcome::SignedOut;
+        }
+        TokenState::Unavailable => return FetchOutcome::Err("暫時無法連線".to_string()),
+    };
+    if credential.project_id.is_empty() {
+        let (project, tier) =
+            antigravity_onboard(&credential.access_token).unwrap_or((String::new(), String::new()));
+        if !project.is_empty() {
+            credential.project_id = project;
+            credential.tier_id = tier;
+            let _ = save_credential(data_dir, "ai-gemini", &credential);
+        }
+    }
+    match request_gemini_usage(&credential.access_token, &credential.project_id) {
+        UsageHttp::Ok(body) => match parse_antigravity_usage(&body) {
+            Some(snapshot) => FetchOutcome::Ok(snapshot),
+            None => FetchOutcome::Err("用量回應無法解析".to_string()),
+        },
+        UsageHttp::Unauthorized => {
+            credential.expires_at = 0;
+            match refresh_gemini(&credential) {
+                Ok(fresh) => {
+                    let _ = save_credential(data_dir, "ai-gemini", &fresh);
+                    match request_gemini_usage(&fresh.access_token, &fresh.project_id) {
+                        UsageHttp::Ok(body) => match parse_antigravity_usage(&body) {
+                            Some(snapshot) => FetchOutcome::Ok(snapshot),
+                            None => FetchOutcome::Err("用量回應無法解析".to_string()),
+                        },
+                        UsageHttp::Unauthorized => {
+                            delete_credential(data_dir, "ai-gemini");
+                            FetchOutcome::SignedOut
+                        }
+                        UsageHttp::Failed(error) => FetchOutcome::Err(error),
+                    }
+                }
+                Err(RefreshOutcome::Dead) => {
+                    delete_credential(data_dir, "ai-gemini");
+                    FetchOutcome::SignedOut
+                }
+                Err(RefreshOutcome::Unavailable) => FetchOutcome::Err("暫時無法連線".to_string()),
+            }
+        }
+        UsageHttp::Failed(error) => FetchOutcome::Err(error),
+    }
+}
+
+/// OpenRouter：讀取帳戶點數。金鑰不會過期：403（例如管理員範圍的金鑰讀不到
+/// 點數）時退回目前金鑰的預算端點；金鑰本身失效時刪除憑證。
+fn fetch_openrouter(data_dir: &Path) -> FetchOutcome {
+    let credential = match openrouter_credential(data_dir) {
+        TokenState::NotConnected => return FetchOutcome::SignedOut,
+        TokenState::Ready(credential) => credential,
+        TokenState::Dead | TokenState::Unavailable => {
+            return FetchOutcome::Err("暫時無法連線".to_string());
+        }
+    };
+    match request_openrouter_credits(&credential.api_key) {
+        UsageHttp::Ok(body) => match parse_openrouter_credits(&body) {
+            Some(snapshot) => FetchOutcome::Ok(snapshot),
+            None => FetchOutcome::Err("用量回應無法解析".to_string()),
+        },
+        UsageHttp::Unauthorized | UsageHttp::Failed(_) => {
+            match request_openrouter_key(&credential.api_key) {
+                UsageHttp::Ok(body) => match parse_openrouter_key(&body) {
+                    Some(snapshot) => FetchOutcome::Ok(snapshot),
+                    None => FetchOutcome::Err("用量回應無法解析".to_string()),
+                },
+                UsageHttp::Unauthorized => {
+                    delete_credential(data_dir, "ai-openrouter");
+                    FetchOutcome::SignedOut
+                }
+                UsageHttp::Failed(error) => FetchOutcome::Err(error),
+            }
+        }
     }
 }
 
@@ -1165,7 +1774,15 @@ fn logout(target: &str, data_dir: &Path) -> Result<(), String> {
         // Claude 沒有文件化的撤銷端點：只刪除本機憑證。
         delete_credential(data_dir, "ai-claude");
     }
-    if matches!(target, "codex" | "claude" | "all") {
+    if matches!(target, "all" | "gemini") {
+        // Google 的撤銷端點屬選用：只刪除本機憑證。
+        delete_credential(data_dir, "ai-gemini");
+    }
+    if matches!(target, "all" | "openrouter") {
+        // OpenRouter 的金鑰在網站上管理：只刪除本機憑證。
+        delete_credential(data_dir, "ai-openrouter");
+    }
+    if matches!(target, "codex" | "claude" | "gemini" | "openrouter" | "all") {
         Ok(())
     } else {
         Err(format!("未知的供應商: {target}"))
@@ -1367,10 +1984,12 @@ fn parse_callback(request: &str, expected_path: &str, expected_state: &str) -> C
     let (Some("GET"), Some(target)) = (parts.next(), parts.next()) else {
         return CallbackOutcome::Ignore;
     };
-    let Some((path, query)) = target.split_once('?') else {
+    let Some((call_path, query)) = target.split_once('?') else {
+        tracing::debug!(req_target = %target, "回呼路徑沒有查詢字串，忽略");
         return CallbackOutcome::Ignore;
     };
-    if path != expected_path {
+    if call_path != expected_path {
+        tracing::debug!(req_path = %call_path, expected = %expected_path, "回呼路徑不符，忽略");
         return CallbackOutcome::Ignore;
     }
     let query = query.split('#').next().unwrap_or("");
@@ -1383,6 +2002,13 @@ fn parse_callback(request: &str, expected_path: &str, expected_state: &str) -> C
     };
     let state_ok = lookup("state").is_some_and(|s| s == expected_state);
     if !state_ok {
+        // 診斷逾時問題的關鍵：記錄回呼是否帶了 state／code／error（只記有無，不記值）。
+        tracing::debug!(
+            has_state = lookup("state").is_some(),
+            has_code = lookup("code").is_some(),
+            has_error = lookup("error").is_some(),
+            "回呼 state 不符，忽略"
+        );
         return CallbackOutcome::Ignore;
     }
     if lookup("error").is_some() {
@@ -1393,7 +2019,13 @@ fn parse_callback(request: &str, expected_path: &str, expected_state: &str) -> C
             code,
             client_id: lookup("client_id").filter(|id| !id.is_empty()),
         },
-        _ => CallbackOutcome::Ignore,
+        other => {
+            tracing::debug!(
+                code_len = other.map_or(0, |code| code.len()),
+                "回呼缺少可用授權碼，忽略"
+            );
+            CallbackOutcome::Ignore
+        }
     }
 }
 
@@ -1477,6 +2109,7 @@ fn wait_for_callback(
                 Ok((stream, peer)) => {
                     idle = false;
                     if !peer.ip().is_loopback() {
+                        tracing::debug!(%peer, "回呼連線來自非 loopback 位址，忽略");
                         continue;
                     }
                     let outcome = handle_connection(stream, expected_path, expected_state);
@@ -1524,7 +2157,7 @@ fn run_login(provider: Provider, data_dir: &Path) -> Result<(), String> {
     let redirect_uri = provider.redirect_uri(port);
     let existing = match provider {
         Provider::Codex => load_credential::<CodexCredential>(data_dir, "ai-codex"),
-        Provider::Claude => None,
+        Provider::Claude | Provider::Gemini | Provider::OpenRouter => None,
     };
     let url = match provider {
         Provider::Codex => {
@@ -1538,6 +2171,8 @@ fn run_login(provider: Provider, data_dir: &Path) -> Result<(), String> {
             )
         }
         Provider::Claude => build_claude_auth_url(&state, &challenge, &redirect_uri),
+        Provider::Gemini => build_gemini_auth_url(&state, &challenge, &redirect_uri),
+        Provider::OpenRouter => build_openrouter_auth_url(&state, &challenge, &redirect_uri),
     };
     deskkit_common::net_guard::parse_outbound_url(&url)
         .map_err(|_| "授權網址未通過安全檢查".to_string())?;
@@ -1561,6 +2196,14 @@ fn run_login(provider: Provider, data_dir: &Path) -> Result<(), String> {
             Provider::Claude => {
                 let credential = exchange_claude_code(&code, &verifier, &redirect_uri)?;
                 save_credential(data_dir, "ai-claude", &credential)
+            }
+            Provider::Gemini => {
+                let credential = exchange_gemini_code(&code, &verifier, &redirect_uri)?;
+                save_credential(data_dir, "ai-gemini", &credential)
+            }
+            Provider::OpenRouter => {
+                let credential = exchange_openrouter_code(&code, &verifier)?;
+                save_credential(data_dir, "ai-openrouter", &credential)
             }
         },
         CallbackOutcome::Denied | CallbackOutcome::Ignore => Err("授權被拒絕或已取消".to_string()),
@@ -1626,6 +2269,35 @@ fn build_claude_auth_url(state: &str, challenge: &str, redirect_uri: &str) -> St
     url
 }
 
+/// 組出 Gemini（Antigravity）授權網址。`access_type=offline` 取得刷新權杖、
+/// `prompt=consent` 強制顯示同意畫面（確保一定回傳刷新權杖）。
+fn build_gemini_auth_url(state: &str, challenge: &str, redirect_uri: &str) -> String {
+    let mut url = String::from(GEMINI_AUTHORIZE_URL);
+    let _ = write!(
+        url,
+        "?client_id={GEMINI_CLIENT_ID}&response_type=code&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256&access_type=offline&prompt=consent",
+        http::percent_encode(redirect_uri),
+        http::percent_encode(GEMINI_SCOPES),
+        http::percent_encode(state),
+        http::percent_encode(challenge),
+    );
+    url
+}
+
+/// 組出 `OpenRouter` 授權網址。`OpenRouter` 的回呼參數名是 `callback_url`
+/// （不是 `redirect_uri`），並可附 `key_label` 標記金鑰來源。
+fn build_openrouter_auth_url(state: &str, challenge: &str, redirect_uri: &str) -> String {
+    let mut url = String::from(OPENROUTER_AUTHORIZE_URL);
+    let _ = write!(
+        url,
+        "?callback_url={}&code_challenge={}&code_challenge_method=S256&state={}&key_label=DeskKit",
+        http::percent_encode(redirect_uri),
+        http::percent_encode(challenge),
+        http::percent_encode(state),
+    );
+    url
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1677,7 +2349,13 @@ mod tests {
     fn parses_only_own_paths_and_known_providers() {
         let on = config(&[("show_codex", "false")]);
         let defaults = config(&[]);
-        let none = config(&[("show_codex", "false"), ("show_claude", "false")]);
+        let hidden_codex_claude = config(&[("show_codex", "false"), ("show_claude", "false")]);
+        let none = config(&[
+            ("show_codex", "false"),
+            ("show_claude", "false"),
+            ("show_gemini", "false"),
+            ("show_openrouter", "false"),
+        ]);
         let c = ctx(WIDGET_ID, &on);
         assert_eq!(parse_job("ai/sync", &c), Parsed::NotMine);
         assert_eq!(parse_job("stocks/sync", &c), Parsed::NotMine);
@@ -1685,20 +2363,30 @@ mod tests {
             parse_job("ai/login?claude", &c),
             Parsed::Run(Job::Login("claude"))
         );
-        assert_eq!(parse_job("ai/login?gemini", &c), Parsed::Rejected);
+        // 登入不受顯示開關影響：gemini 也是已知的供應商
+        assert_eq!(
+            parse_job("ai/login?gemini", &c),
+            Parsed::Run(Job::Login("gemini"))
+        );
         assert_eq!(parse_job("ai/login?--logout", &c), Parsed::Rejected);
         assert_eq!(
             parse_job(" ai/logout?all ", &c),
             Parsed::Run(Job::Logout("all"))
         );
+        // 只隱藏 codex：其余三家仍會抓取
         assert_eq!(
             parse_job("ai/fetch", &c),
-            Parsed::Run(Job::Fetch(vec!["claude"]))
+            Parsed::Run(Job::Fetch(vec!["claude", "gemini", "openrouter"]))
         );
         // 預設同步全部支援的供應商（登入是唯一的資料來源，沒有需要另外開啟的開關）
         assert_eq!(
             parse_job("ai/fetch", &ctx(WIDGET_ID, &defaults)),
-            Parsed::Run(Job::Fetch(vec!["codex", "claude"]))
+            Parsed::Run(Job::Fetch(vec!["codex", "claude", "gemini", "openrouter"]))
+        );
+        // 只隱藏 codex／claude：仍抓取 gemini／openrouter
+        assert_eq!(
+            parse_job("ai/fetch", &ctx(WIDGET_ID, &hidden_codex_claude)),
+            Parsed::Run(Job::Fetch(vec!["gemini", "openrouter"]))
         );
         // 設定中全部隱藏時不抓取
         assert_eq!(
@@ -1723,15 +2411,15 @@ mod tests {
         }"#;
         assert_eq!(
             build_live_state(raw, "ok"),
-            "v1|ok|1767000000|codex,ok,17,63,1767322800,|claude,signed_out,,,,"
+            "v1|ok|1767000000|codex,ok,17,63,1767322800,|claude,signed_out,,,,|gemini,unknown,,,,|openrouter,unknown,,,,"
         );
         assert_eq!(
             build_live_state("", "helper_missing"),
-            "v1|helper_missing||codex,unknown,,,,|claude,unknown,,,,"
+            "v1|helper_missing||codex,unknown,,,,|claude,unknown,,,,|gemini,unknown,,,,|openrouter,unknown,,,,"
         );
         assert_eq!(
             build_live_state(r#"{"claude_status": "weird|,\n"}"#, "failed"),
-            "v1|failed||codex,unknown,,,,|claude,unknown,,,,"
+            "v1|failed||codex,unknown,,,,|claude,unknown,,,,|gemini,unknown,,,,|openrouter,unknown,,,,"
         );
     }
 
@@ -1741,7 +2429,12 @@ mod tests {
             std::env::temp_dir().join(format!("deskkit-ai-login-handle-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cfg = config(&[]);
-        let hidden = config(&[("show_codex", "false"), ("show_claude", "false")]);
+        let hidden = config(&[
+            ("show_codex", "false"),
+            ("show_claude", "false"),
+            ("show_gemini", "false"),
+            ("show_openrouter", "false"),
+        ]);
         let ctx = ActionContext {
             widget_id: WIDGET_ID,
             instance_key: WIDGET_ID,
@@ -1772,6 +2465,8 @@ mod tests {
         assert!(update.value.starts_with("v1|ok|"));
         assert!(update.value.contains("codex,signed_out,,,,"));
         assert!(update.value.contains("claude,signed_out,,,,"));
+        assert!(update.value.contains("gemini,signed_out,,,,"));
+        assert!(update.value.contains("openrouter,signed_out,,,,"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2057,9 +2752,15 @@ mod tests {
     fn providers_map_args_and_endpoints() {
         assert_eq!(Provider::from_arg("codex"), Some(Provider::Codex));
         assert_eq!(Provider::from_arg("claude"), Some(Provider::Claude));
-        assert_eq!(Provider::from_arg("gemini"), None);
+        assert_eq!(Provider::from_arg("gemini"), Some(Provider::Gemini));
+        assert_eq!(Provider::from_arg("openrouter"), Some(Provider::OpenRouter));
+        assert_eq!(Provider::from_arg("cursor"), None);
         assert_eq!(Provider::Codex.key(), "codex");
+        assert_eq!(Provider::Gemini.key(), "gemini");
+        assert_eq!(Provider::OpenRouter.key(), "openrouter");
         assert_eq!(Provider::Claude.callback_path(), "/callback");
+        assert_eq!(Provider::Gemini.callback_path(), "/oauth2callback");
+        assert_eq!(Provider::OpenRouter.callback_path(), "/callback");
         assert_eq!(
             Provider::Codex.redirect_uri(9),
             "http://127.0.0.1:9/auth/callback"
@@ -2068,6 +2769,172 @@ mod tests {
             Provider::Claude.redirect_uri(9),
             "http://localhost:9/callback"
         );
+        assert_eq!(
+            Provider::Gemini.redirect_uri(9),
+            "http://127.0.0.1:9/oauth2callback"
+        );
+        assert_eq!(
+            Provider::OpenRouter.redirect_uri(9),
+            "http://127.0.0.1:9/callback"
+        );
+    }
+
+    #[test]
+    fn build_gemini_auth_url_matches_oauth_parameters() {
+        let url =
+            build_gemini_auth_url("state1", "challenge1", "http://127.0.0.1:9/oauth2callback");
+        assert!(url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"));
+        assert!(url.contains(&format!("client_id={GEMINI_CLIENT_ID}&")));
+        assert!(url.contains("response_type=code"));
+        assert!(url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Foauth2callback"));
+        assert!(url.contains("scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform"));
+        assert!(url.contains("state=state1"));
+        assert!(url.contains("code_challenge=challenge1"));
+        assert!(url.contains("code_challenge_method=S256"));
+        // 刷新權杖需要離線存取與同意畫面
+        assert!(url.contains("access_type=offline"));
+        assert!(url.contains("prompt=consent"));
+    }
+
+    #[test]
+    fn build_openrouter_auth_url_matches_oauth_parameters() {
+        let url = build_openrouter_auth_url("state1", "challenge1", "http://127.0.0.1:9/callback");
+        assert!(url.starts_with("https://openrouter.ai/auth?"));
+        // OpenRouter 的回呼參數名是 callback_url，不是 redirect_uri
+        assert!(url.contains("callback_url=http%3A%2F%2F127.0.0.1%3A9%2Fcallback"));
+        assert!(!url.contains("redirect_uri="));
+        assert!(url.contains("code_challenge=challenge1"));
+        assert!(url.contains("code_challenge_method=S256"));
+        assert!(url.contains("state=state1"));
+        assert!(url.contains("key_label=DeskKit"));
+    }
+
+    #[test]
+    fn parse_antigravity_usage_maps_buckets() {
+        let body = r#"{
+            "groups": [{
+                "buckets": [
+                    {"bucketId": "claude-5h", "displayName": "Claude 5 hour",
+                     "window": "5h", "remainingFraction": 0.7, "resetTime": 1767322800000},
+                    {"bucketId": "gemini-weekly", "displayName": "Gemini Weekly",
+                     "window": "weekly", "remainingFraction": 0.4,
+                     "resetTime": "2026-12-21T00:00:00Z"},
+                    {"bucketId": "other-weekly", "displayName": "Other Weekly",
+                     "window": "weekly", "remainingFraction": 1.0, "disabled": true}
+                ]
+            }, {
+                "buckets": [
+                    {"bucketId": "dup-5h", "displayName": "Dup", "window": "5h",
+                     "remainingFraction": 0.1}
+                ]
+            }]
+        }"#;
+        let snapshot = parse_antigravity_usage(body).unwrap();
+        assert_eq!(snapshot.session_used, Some(30));
+        assert_eq!(snapshot.session_reset, Some(1_767_322_800));
+        assert_eq!(snapshot.weekly_used, Some(60));
+        assert_eq!(
+            snapshot.weekly_reset,
+            parse_iso8601_unix("2026-12-21T00:00:00Z")
+        );
+        // quotaSummary 包裝格式也接受
+        let wrapped = format!(r#"{{"quotaSummary":{body}}}"#);
+        assert_eq!(parse_antigravity_usage(&wrapped), Some(snapshot));
+        // 完全沒有已知桶：None
+        assert!(
+            parse_antigravity_usage(
+                r#"{"groups":[{"buckets":[{"window":"monthly","remainingFraction":0.5}]}]}"#
+            )
+            .is_none()
+        );
+        assert!(parse_antigravity_usage("{}").is_none());
+        // 停用的 session 桶視為耗盡（100%）
+        let disabled_session = r#"{"groups":[{"buckets":[{"window":"5h","disabled":true}]}]}"#;
+        let snapshot = parse_antigravity_usage(disabled_session).unwrap();
+        assert_eq!(snapshot.session_used, Some(100));
+        assert_eq!(snapshot.session_reset, None);
+    }
+
+    #[test]
+    fn parse_antigravity_reset_handles_millis_and_iso() {
+        // 毫秒 time戳
+        let millis = serde_json::json!(1_767_322_800_123u64);
+        assert_eq!(parse_antigravity_reset(Some(&millis)), Some(1_767_322_800));
+        // 數字字串（毫秒）
+        let text = serde_json::json!("1767322800123");
+        assert_eq!(parse_antigravity_reset(Some(&text)), Some(1_767_322_800));
+        // ISO-8601
+        let iso = serde_json::json!("2026-12-21T00:00:00Z");
+        assert_eq!(
+            parse_antigravity_reset(Some(&iso)),
+            parse_iso8601_unix("2026-12-21T00:00:00Z")
+        );
+        // 缺少或無法解析
+        assert_eq!(parse_antigravity_reset(None), None);
+        assert_eq!(
+            parse_antigravity_reset(Some(&serde_json::json!(true))),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_openrouter_credits_and_key_budget() {
+        let credits =
+            parse_openrouter_credits(r#"{"data":{"total_credits":100.0,"total_usage":25.5}}"#)
+                .unwrap();
+        assert_eq!(credits.session_used, Some(26));
+        assert_eq!(credits.weekly_used, None);
+        assert_eq!(credits.session_reset, None);
+        assert_eq!(credits.weekly_reset, None);
+        // 點數為零或欄位缺失：None
+        assert!(
+            parse_openrouter_credits(r#"{"data":{"total_credits":0,"total_usage":5}}"#).is_none()
+        );
+        assert!(parse_openrouter_credits(r#"{"data":{"total_usage":5}}"#).is_none());
+        assert!(parse_openrouter_credits("{}").is_none());
+        // 退回來源：/api/v1/key 的 effective_budget
+        let key = parse_openrouter_key(
+            r#"{"data":{"effective_budget":{"limit_usd":50,"spend_usd":12.5,
+               "resets_at":"2026-12-31T00:00:00Z"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(key.session_used, Some(25));
+        assert_eq!(
+            key.session_reset,
+            parse_iso8601_unix("2026-12-31T00:00:00Z")
+        );
+        // 沒有 data 包裝時讀取頂層
+        let top = parse_openrouter_key(r#"{"effective_budget":{"limit_usd":10,"spend_usd":10}}"#)
+            .unwrap();
+        assert_eq!(top.session_used, Some(100));
+        assert!(parse_openrouter_key(r#"{"data":{}}"#).is_none());
+    }
+
+    #[test]
+    fn antigravity_project_fields_and_tier_fallback() {
+        // 字串形式的專案識別碼＋isDefault 層級
+        let (project, tier) = antigravity_project_fields(
+            r#"{"cloudaicompanionProject":"proj-1",
+                "allowedTiers":[{"id":"free","isDefault":false},{"id":"std","isDefault":true}]}"#,
+        );
+        assert_eq!(project, "proj-1");
+        assert_eq!(tier, "std");
+        // {id} 物件形式；沒有 allowedTiers 時退回 legacy-tier
+        let (project, tier) =
+            antigravity_project_fields(r#"{"cloudaicompanionProject":{"id":"proj-2"}}"#);
+        assert_eq!(project, "proj-2");
+        assert_eq!(tier, "legacy-tier");
+        // 完全沒有專案：空字串＋legacy-tier
+        let (project, tier) = antigravity_project_fields("{}");
+        assert_eq!(project, "");
+        assert_eq!(tier, "legacy-tier");
+        // 無法解析：皆空字串
+        let (project, tier) = antigravity_project_fields("not json");
+        assert_eq!(project, "");
+        assert_eq!(tier, "");
+        // 層級空值退回
+        assert_eq!(tier_id_or_default(""), "legacy-tier");
+        assert_eq!(tier_id_or_default("std"), "std");
     }
 
     #[test]

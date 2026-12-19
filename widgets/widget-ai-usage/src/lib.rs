@@ -5,7 +5,8 @@
 //!   取得的結果（以 `ai_live_state` 回寫）。小工具不提供任何手動輸入的數值，也不推估重置時間；
 //!   官方沒有回報的欄位一律顯示破折號。
 //! - **未登入就不顯示數字**：卡面改為登入引導與「登入」按鈕。
-//! - 針對支援官方登入同步的服務（`ChatGPT` / Codex、Claude）追蹤兩個視窗：5 小時與每週。
+//! - 針對支援官方登入同步的服務（Codex、Claude、Gemini、`OpenRouter`）追蹤官方用量：
+//!   多數服務有 5 小時與每週兩個視窗；`OpenRouter` 只有點數額度一種指標。
 //! - 隱私：小工具本身不接觸帳號密碼、cookie 或權杖；它只會收到狀態、百分比與時間。
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
@@ -82,18 +83,41 @@ struct Provider {
     name: &'static str,
     /// 卡面「登入」按鈕的動作 ID
     login_action: &'static str,
+    /// 短時段視窗的卡面標籤（與 [`SESSION_WINDOW`] 同義，但每家服務各自擁有）
+    session_label: &'static str,
+    /// 每週視窗的卡面標籤；該服務沒有每週指標時數值顯示為破折號
+    weekly_label: &'static str,
 }
 
-const PROVIDERS: [Provider; 2] = [
+const PROVIDERS: [Provider; 4] = [
     Provider {
         key: "codex",
         name: "Codex",
         login_action: "login_codex",
+        session_label: "5 小時額度",
+        weekly_label: "每週額度",
     },
     Provider {
         key: "claude",
         name: "Claude",
         login_action: "login_claude",
+        session_label: "5 小時額度",
+        weekly_label: "每週額度",
+    },
+    Provider {
+        key: "gemini",
+        name: "Gemini",
+        login_action: "login_gemini",
+        session_label: "5 小時額度",
+        weekly_label: "每週額度",
+    },
+    Provider {
+        key: "openrouter",
+        name: "OpenRouter",
+        login_action: "login_openrouter",
+        // `OpenRouter` 沒有時間視窗：指標是帳戶點數的使用比例
+        session_label: "額度",
+        weekly_label: "每週額度",
     },
 ];
 const PROVIDER_COUNT: usize = PROVIDERS.len();
@@ -101,11 +125,12 @@ const PROVIDER_COUNT: usize = PROVIDERS.len();
 /// 背景同步的最短 / 預設間隔（分鐘）。
 const MIN_SYNC_INTERVAL_MIN: u16 = 10;
 const DEFAULT_SYNC_INTERVAL_MIN: u16 = 15;
-/// 短時段視窗的名稱（官方的 5 小時滾動視窗）。
+/// 一般性的短時段標籤（僅用於總覽標題列與「其他服務」區塊標題：並列多家服務，
+/// 沒有單一服務的標籤可用；各服務自己的標籤在 [`Provider::session_label`]）。
 ///
 /// 一律寫「額度」：「5 小時剩餘」緊接「2 小時 06 分後重置」會被讀成「還剩 5 小時」。
 const SESSION_WINDOW: &str = "5 小時額度";
-/// 每週視窗的名稱。
+/// 一般性的每週標籤（僅用於總覽的每週數值列；各服務自己的標籤在 [`Provider::weekly_label`]）。
 const WEEKLY_WINDOW: &str = "每週額度";
 /// 總覽版面的卡片標題（並列多家服務，無單一服務名稱可作標題）。
 const OVERVIEW_TITLE: &str = "AI 使用量";
@@ -179,6 +204,8 @@ impl AiUsageWidget {
                 }
                 "show_codex" => self.set_enabled(0, val == "true"),
                 "show_claude" => self.set_enabled(1, val == "true"),
+                "show_gemini" => self.set_enabled(2, val == "true"),
+                "show_openrouter" => self.set_enabled(3, val == "true"),
                 "sync_interval_min" => {
                     if let Ok(n) = val.parse::<u16>() {
                         self.sync_interval_min = n.clamp(MIN_SYNC_INTERVAL_MIN, 240);
@@ -680,10 +707,10 @@ impl AiUsageWidget {
                 children.push(self.hero_with_word(sess, 34.0));
                 children.extend(Self::hero_bar(sess));
                 children.extend([
-                    UiNode::caption(SESSION_WINDOW, 11.0, true),
+                    UiNode::caption(provider.session_label, 11.0, true),
                     UiNode::caption(reset, 11.0, true),
                     UiNode::Spacer,
-                    self.metric_line(WEEKLY_WINDOW, self.metric(quota.weekly_used_pct)),
+                    self.metric_line(provider.weekly_label, self.metric(quota.weekly_used_pct)),
                 ]);
             }
             other => children.extend(Self::state_panel(provider, other, true)),
@@ -711,7 +738,7 @@ impl AiUsageWidget {
                 };
                 let weekly_reset = Self::reset_phrase(quota.weekly_reset_s, ts).map_or_else(
                     || Self::NO_RESET.to_string(),
-                    |p| format!("{WEEKLY_WINDOW} {p}"),
+                    |p| format!("{} {p}", provider.weekly_label),
                 );
                 UiNode::HStack {
                     gap: 16.0,
@@ -722,7 +749,7 @@ impl AiUsageWidget {
                             padding: 0.0,
                             children: vec![
                                 self.hero_with_word(sess, 36.0),
-                                UiNode::caption(SESSION_WINDOW, 11.0, true),
+                                UiNode::caption(provider.session_label, 11.0, true),
                                 UiNode::caption(session_reset, 11.0, true),
                             ],
                         },
@@ -730,8 +757,8 @@ impl AiUsageWidget {
                             gap: 6.0,
                             padding: 0.0,
                             children: vec![
-                                Self::bar(self.metric_label(SESSION_WINDOW), sess),
-                                Self::bar(self.metric_label(WEEKLY_WINDOW), week),
+                                Self::bar(self.metric_label(provider.session_label), sess),
+                                Self::bar(self.metric_label(provider.weekly_label), week),
                                 UiNode::caption(weekly_reset, 11.0, true),
                             ],
                         },
@@ -843,7 +870,7 @@ impl AiUsageWidget {
                                     padding: 0.0,
                                     children: vec![
                                         UiNode::Text {
-                                            content: SESSION_WINDOW.to_string(),
+                                            content: provider.session_label.to_string(),
                                             size: 12.0,
                                             weight: 500,
                                             color: SemanticColor::Primary,
@@ -872,7 +899,7 @@ impl AiUsageWidget {
                     gap: 3.0,
                     padding: 0.0,
                     children: vec![
-                        Self::bar(self.metric_label(WEEKLY_WINDOW), week),
+                        Self::bar(self.metric_label(provider.weekly_label), week),
                         UiNode::caption(weekly_reset, 11.0, true),
                     ],
                 });
@@ -1027,6 +1054,14 @@ impl Widget for AiUsageWidget {
             }
             "login_claude" => {
                 let _ = host_open_uri("deskkit-action://ai/login?claude");
+                false
+            }
+            "login_gemini" => {
+                let _ = host_open_uri("deskkit-action://ai/login?gemini");
+                false
+            }
+            "login_openrouter" => {
+                let _ = host_open_uri("deskkit-action://ai/login?openrouter");
                 false
             }
             "fetch_now" => {
@@ -1526,7 +1561,8 @@ mod tests {
         assert!(has_text(&flat, "5 小時額度剩餘"));
         assert!(has_text(&flat, "每週額度剩餘  Codex 64% · Claude 71%"));
 
-        // 標題列與每週數值之間，服務列上下各有一個彈性間隔（內容在卡片內上下平衡）
+        // 標題列與每週數值之間，服務列上下各有一個彈性間隔（內容在卡片內上下平衡）。
+        // 沒有數據的 Gemini 與 OpenRouter 各佔一列文字列（同步中）。
         let root_kinds: Vec<&str> = flat
             .iter()
             .filter(|n| n.parent == Some(0))
@@ -1537,12 +1573,14 @@ mod tests {
                 _ => "T",
             })
             .collect();
-        assert_eq!(root_kinds, ["H", "S", "B", "B", "S", "T"]);
+        assert_eq!(root_kinds, ["H", "S", "B", "B", "H", "H", "S", "T"]);
 
-        // 停用 Claude：總覽只剩 Codex，焦點版面也不再有切換鈕
+        // 只留 Codex：總覽只剩 Codex，焦點版面也不再有切換鈕
         assert!(
-            w.on_config_changed(&format!("{cfg}\nshow_claude = false"))
-                .is_ok()
+            w.on_config_changed(&format!(
+                "{cfg}\nshow_claude = false\nshow_gemini = false\nshow_openrouter = false"
+            ))
+            .is_ok()
         );
         assert_eq!(bars(&flat_for(&w, WidgetSize::Medium4x2)).len(), 1);
         assert!(w.on_config_changed("view_mode = focus").is_ok());
@@ -1553,8 +1591,10 @@ mod tests {
 
         // 全部停用：提示到設定啟用，且不再要求同步
         assert!(
-            w.on_config_changed("show_codex = false\nshow_claude = false")
-                .is_ok()
+            w.on_config_changed(
+                "show_codex = false\nshow_claude = false\nshow_gemini = false\nshow_openrouter = false"
+            )
+            .is_ok()
         );
         assert!(has_text(
             &flat_for(&w, WidgetSize::Small2x2),
@@ -1694,10 +1734,59 @@ mod tests {
             assert!(body.is_some_and(|n| (n.style.padding - 6.0).abs() < 0.01));
         }
         // 只啟用一個服務：沒有切換鈕，標題列維持一般 16 DIP 內距
-        assert!(w.on_config_changed("show_claude = false").is_ok());
+        assert!(
+            w.on_config_changed(
+                "show_claude = false\nshow_gemini = false\nshow_openrouter = false"
+            )
+            .is_ok()
+        );
         let flat = flat_for(&w, WidgetSize::Large4x4);
         assert_eq!(buttons(&flat), Vec::new());
         assert!((flat[0].style.padding - CARD_PADDING).abs() < 0.01);
+    }
+
+    /// Gemini 與 `OpenRouter` 的登入動作、`OpenRouter` 自己的「額度」標籤（沒有 5 小時視窗、
+    /// 每週指標顯示破折號）。
+    #[test]
+    fn gemini_and_openrouter_have_login_actions_and_own_labels() {
+        let mut w = AiUsageWidget::default();
+        assert!(
+            w.on_init(
+                "ai_live_state = v1|ok|1|codex,signed_out,,,,|claude,signed_out,,,,\
+                 |gemini,signed_out,,,,|openrouter,signed_out,,,,"
+            )
+            .is_ok()
+        );
+        // 切到 Gemini（索引 2）：卡面按鈕是 Gemini 的登入
+        assert!(w.on_action("next_provider"));
+        assert!(w.on_action("next_provider"));
+        assert_eq!(w.active_idx, 2);
+        let flat = flat_for(&w, WidgetSize::Small2x2);
+        assert!(
+            buttons(&flat)
+                .iter()
+                .any(|(action, label)| action == "login_gemini" && label == "登入 Gemini"),
+            "{:?}",
+            buttons(&flat)
+        );
+        // 切到 OpenRouter（索引 3）：未登入時一樣有登入引導
+        assert!(w.on_action("next_provider"));
+        assert_eq!(w.active_idx, 3);
+        let flat = flat_for(&w, WidgetSize::Small2x2);
+        assert!(
+            buttons(&flat)
+                .iter()
+                .any(|(action, label)| action == "login_openrouter" && label == "登入 OpenRouter"),
+            "{:?}",
+            buttons(&flat)
+        );
+        // 有數據時：指標標籤是「額度」而不是「5 小時額度」，每週指標顯示破折號
+        w.apply_live_state("v1|ok|2|openrouter,ok,26,,,");
+        let flat = flat_for(&w, WidgetSize::Small2x2);
+        assert_hero_word(&flat, "74%", "剩餘");
+        assert!(has_text(&flat, "額度"));
+        assert!(!has_text(&flat, "5 小時額度"));
+        assert!(has_text(&flat, "每週額度剩餘 —"));
     }
 
     /// 其他服務列未登入時，列尾有一顆「登入」鈕觸發該服務的登入動作；它是卡面唯一的主要動作，

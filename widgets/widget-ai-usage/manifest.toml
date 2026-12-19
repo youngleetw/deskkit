@@ -1,12 +1,12 @@
 [widget]
 id = "com.deskkit.ai-usage"
 name = "AI 使用量"
-version = "0.4.0"
+version = "0.5.0"
 min_host_version = "0.7.0"
 wit_version = "0.4.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4"]
 default_size = "medium_4x2"
-description = "登入後顯示 Codex 與 Claude 官方的已用量、剩餘量與重置時間"
+description = "登入後顯示 Codex、Claude、Gemini 與 OpenRouter 官方的已用量、剩餘量與重置時間"
 author = "DeskKit Official"
 accent_color = "#5E5CE6"
 category = "life"
@@ -66,6 +66,14 @@ label = "Codex"
 value = "claude"
 label = "Claude"
 
+[[config.options]]
+value = "gemini"
+label = "Gemini"
+
+[[config.options]]
+value = "openrouter"
+label = "OpenRouter"
+
 [[config]]
 key = "show_codex"
 label = "顯示 ChatGPT / Codex"
@@ -76,6 +84,20 @@ default = "true"
 [[config]]
 key = "show_claude"
 label = "顯示 Claude"
+description = ""
+type = "bool"
+default = "true"
+
+[[config]]
+key = "show_gemini"
+label = "顯示 Gemini"
+description = ""
+type = "bool"
+default = "true"
+
+[[config]]
+key = "show_openrouter"
+label = "顯示 OpenRouter"
 description = ""
 type = "bool"
 default = "true"
@@ -108,6 +130,18 @@ id = "login_claude"
 label = "登入 Claude…"
 button_label = "登入"
 description = "以預設瀏覽器開啟 claude.ai 官方授權頁；授權後自動回到 DeskKit 並顯示用量"
+
+[[actions]]
+id = "login_gemini"
+label = "登入 Gemini…"
+button_label = "登入"
+description = "以預設瀏覽器開啟 Google 官方授權頁；授權後自動回到 DeskKit 並顯示用量"
+
+[[actions]]
+id = "login_openrouter"
+label = "登入 OpenRouter…"
+button_label = "登入"
+description = "以預設瀏覽器開啟 openrouter.ai 官方授權頁；授權後自動回到 DeskKit 並顯示用量"
 
 [[actions]]
 id = "fetch_now"
