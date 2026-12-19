@@ -12,7 +12,7 @@ accent_color = "#0A84FF"
 category = "system"
 
 [permissions]
-telemetry = ["cpu.utility", "memory.summary", "gpu.engine", "disk.io", "power.battery"]
+telemetry = ["cpu.utility", "memory.summary", "gpu.engine", "power.battery"]
 network_http = []
 filesystem = "none"
 host_actions = ["system.task_manager"]

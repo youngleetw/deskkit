@@ -1223,10 +1223,16 @@ impl Widget for StocksWidget {
     fn on_action(&mut self, action_id: &str) -> bool {
         match action_id {
             "refresh" => {
-                if self.clock_ms.saturating_sub(self.last_request_ms) >= MANUAL_GAP_MS {
+                if self.clock_ms.saturating_sub(self.last_request_ms) >= MANUAL_GAP_MS
+                    && !self.entries.is_empty()
+                {
                     self.request_sync();
+                    // 要求已送出：「同步中…」狀態會顯示在狀態列，立即重繪讓使用者看到回饋；
+                    // 沒有報價列時 request_sync 直接返回，重新繪也沒有可見變化
+                    true
+                } else {
+                    false
                 }
-                false
             }
             "toggle_scheme" => {
                 self.scheme = match self.scheme {

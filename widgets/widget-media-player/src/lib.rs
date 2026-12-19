@@ -731,27 +731,33 @@ impl Widget for MediaPlayerWidget {
     fn on_action(&mut self, action_id: &str) -> bool {
         match action_id {
             "play_pause" => {
-                if let Some(ref mut m) = self.media {
+                // 沒有媒體時，翻轉不影響任何狀態；只有實際存在媒體才回報「畫面會變」
+                let changed = if let Some(ref mut m) = self.media {
                     m.is_playing = !m.is_playing;
-                }
+                    true
+                } else {
+                    false
+                };
                 let _ = host_open_uri("deskkit-action://media/play-pause");
-                true
+                changed
             }
             "prev" => {
+                // 曲目變化由 SMTC 遙測送回，on_telemetry 偵測到差異時才重繪
                 let _ = host_open_uri("deskkit-action://media/prev");
-                true
+                false
             }
             "next" => {
                 let _ = host_open_uri("deskkit-action://media/next");
-                true
+                false
             }
             "vol_down" => {
-                self.volume_pct = self.volume_pct.saturating_sub(5);
+                // 與宿主 AdjustVolumePercent 同步：每次 10%
+                self.volume_pct = self.volume_pct.saturating_sub(10);
                 let _ = host_open_uri("deskkit-action://audio/vol-down");
                 true
             }
             "vol_up" => {
-                self.volume_pct = self.volume_pct.saturating_add(5).min(100);
+                self.volume_pct = self.volume_pct.saturating_add(10).min(100);
                 self.muted = false;
                 let _ = host_open_uri("deskkit-action://audio/vol-up");
                 true

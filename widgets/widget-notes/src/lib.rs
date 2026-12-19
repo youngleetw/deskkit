@@ -540,9 +540,9 @@ impl Widget for NotesWidget {
     }
 
     fn on_init(&mut self, config: &str) -> Result<(), String> {
-        if !config.trim().is_empty() {
-            self.load_from_lines(config);
-        }
+        // 與 on_config_changed 對稱：一律載入（空字串＝空清單），
+        // 否則使用者清空待辦後，預設示範內容會在重新載入時復活
+        self.load_from_lines(config);
         Ok(())
     }
 

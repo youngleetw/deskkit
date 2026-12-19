@@ -20,6 +20,7 @@ host_actions = ["calendar.sync", "calendar.accounts"]
 [refresh]
 mode = "on_wakeup"
 preferred_interval_ms = 60000
+local_time = true
 
 [[config]]
 key = "start_monday"

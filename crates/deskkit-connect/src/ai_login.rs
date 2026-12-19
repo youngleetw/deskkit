@@ -272,12 +272,14 @@ pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<Liv
         publish(tx, ctx.instance_key, ctx.data_dir, "helper_missing");
         return true;
     };
-    if matches!(job, Job::Fetch(_)) && !fetch_allowed_now() {
-        return true;
-    }
+    // 先取得忙碌權、再蓋 60 秒節流戳記：否則工作因 helper 忙碌被擱置時，
+    // 節流視窗已被浪費，下一次真正能執行的抓取還得再等 60 秒
     let Some(guard) = BusyGuard::acquire() else {
         return true;
     };
+    if matches!(job, Job::Fetch(_)) && !fetch_allowed_now() {
+        return true;
+    }
     let widget_id = ctx.instance_key.to_string();
     let data_dir = ctx.data_dir.to_path_buf();
     let tx = tx.clone();

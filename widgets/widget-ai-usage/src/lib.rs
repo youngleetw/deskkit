@@ -1000,7 +1000,17 @@ impl Widget for AiUsageWidget {
             false
         } else {
             self.last_minute_bucket = bucket;
-            true
+            // 只在至少一個顯示中的服務有未過期的重置時間時才要求重繪：
+            // 否則卡面只有常數文字（「重置時間未提供」之類），每分鐘重繪是浪費
+            self.enabled_indices().any(|idx| {
+                matches!(
+                    self.shown(idx),
+                    Shown::Data {
+                        quota,
+                        stale: false
+                    } if quota.session_reset_s.is_some() || quota.weekly_reset_s.is_some()
+                )
+            })
         }
     }
 

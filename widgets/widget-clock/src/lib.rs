@@ -6,25 +6,38 @@
 
 use deskkit_sdk::{FrameContext, SemanticColor, UiNode, Widget, WidgetSize};
 
-/// 城市時區設定（相對 UTC 的分鐘偏移）。
+/// 日光節約時間規則（宿主只給本地時區偏移，城市 DST 需由時間戳自行推算）。
+#[derive(Debug, Clone, Copy)]
+enum DstRule {
+    /// 美國：3 月第二個週日 02:00 本地 → 11 月第一個週日 02:00 本地。
+    Us,
+    /// 英國：3 月最後一個週日 01:00 UTC → 10 月最後一個週日 02:00 UTC。
+    Uk,
+}
+
+/// 城市時區設定（相對 UTC 的分鐘偏移；有日光節約的城市以 `dst` 標記規則）。
 #[derive(Debug, Clone, Copy)]
 struct CityZone {
     label: &'static str,
     offset_minutes: i32,
+    dst: Option<DstRule>,
 }
 
 const DEFAULT_CITIES: [CityZone; 3] = [
     CityZone {
         label: "台北",
         offset_minutes: 8 * 60,
+        dst: None,
     },
     CityZone {
         label: "東京",
         offset_minutes: 9 * 60,
+        dst: None,
     },
     CityZone {
         label: "舊金山",
         offset_minutes: -8 * 60,
+        dst: Some(DstRule::Us),
     },
 ];
 
@@ -32,26 +45,32 @@ const WORLD_CITIES_SIX: [CityZone; 6] = [
     CityZone {
         label: "台北",
         offset_minutes: 8 * 60,
+        dst: None,
     },
     CityZone {
         label: "東京",
         offset_minutes: 9 * 60,
+        dst: None,
     },
     CityZone {
         label: "新加坡",
         offset_minutes: 8 * 60,
+        dst: None,
     },
     CityZone {
         label: "倫敦",
         offset_minutes: 0,
+        dst: Some(DstRule::Uk),
     },
     CityZone {
         label: "紐約",
         offset_minutes: -5 * 60,
+        dst: Some(DstRule::Us),
     },
     CityZone {
         label: "舊金山",
         offset_minutes: -8 * 60,
+        dst: Some(DstRule::Us),
     },
 ];
 
@@ -401,6 +420,51 @@ fn relative_day_word(
     }
 }
 
+/// Howard Hinnant 演算法（正向）：由公曆 `(year, month, day)` 計算 UNIX epoch 天數
+/// （`civil_from_days` 的反函數；零依賴、WASM 友善）。
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 146_096 } / 146_097;
+    let yoe = u64::try_from(y - era * 400).unwrap_or(0);
+    let doy = (153 * u64::from(if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + i64::try_from(doe).unwrap_or(0) - 719_468
+}
+
+/// 不早於指定 epoch 日的第一個週日（本檔星期慣例：`(day + 4).rem_euclid(7)`，0 為週日）。
+fn first_sunday_on_or_after(day: i64) -> i64 {
+    day + (0 - (day + 4).rem_euclid(7)).rem_euclid(7)
+}
+
+/// 該年日光節約期間的起訖（UTC 秒）。美國：3 月第二個週日 07:00 UTC（02:00 EST）
+/// → 11 月第一個週日 06:00 UTC（02:00 EDT）；英國：3 月最後一個週日 01:00 UTC
+/// → 10 月最後一個週日 02:00 UTC。規則僅落在 3–11 月，無跨年問題。
+fn dst_window(rule: DstRule, year: i64) -> (i64, i64) {
+    match rule {
+        DstRule::Us => (
+            first_sunday_on_or_after(days_from_civil(year, 3, 8)) * 86_400 + 7 * 3_600,
+            first_sunday_on_or_after(days_from_civil(year, 11, 1)) * 86_400 + 6 * 3_600,
+        ),
+        DstRule::Uk => (
+            first_sunday_on_or_after(days_from_civil(year, 3, 25)) * 86_400 + 3_600,
+            first_sunday_on_or_after(days_from_civil(year, 10, 25)) * 86_400 + 2 * 3_600,
+        ),
+    }
+}
+
+/// 城市在指定時刻的 UTC 偏移（分鐘）：具 DST 規則的城市於日光節約期間加 60 分鐘。
+/// 宿主只提供的本地時區（`host_tz_offset_min`）已含 DST，城市側必須用同一時刻推算，
+/// 否則每年約 8 個月會有 3 個城市顯示錯誤一小時。
+fn city_offset_at(city: &CityZone, timestamp_ms: u64) -> i32 {
+    let Some(rule) = city.dst else {
+        return city.offset_minutes;
+    };
+    let secs = i64::try_from(timestamp_ms / 1_000).unwrap_or(0);
+    let (year, _, _) = civil_from_days(secs.div_euclid(86_400));
+    let (start, end) = dst_window(rule, year);
+    city.offset_minutes + i32::from(secs >= start && secs < end) * 60
+}
+
 /// Howard Hinnant 演算法：由 UNIX epoch 天數計算公曆 `(year, month, day)`（零依賴、WASM 友善）。
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
@@ -492,6 +556,11 @@ impl Widget for ClockWidget {
         let prev_tick = self.last_timestamp_ms / unit;
         let next_tick = timestamp_ms / unit;
         self.last_timestamp_ms = timestamp_ms;
+        if !self.show_seconds {
+            // 畫面最快每分鐘才變一次：預約下一個整分，在那之前宿主不必再喚醒；
+            // 開啟秒數時不預約，宿主預設的每秒喚醒維持每秒更新
+            let _ = deskkit_sdk::host_request_wakeup((timestamp_ms / 60_000 + 1) * 60_000);
+        }
         prev_tick != next_tick || prev_tick == 0
     }
 
@@ -499,14 +568,6 @@ impl Widget for ClockWidget {
         match action_id {
             "toggle_24h" => {
                 self.use_24h = !self.use_24h;
-                true
-            }
-            "toggle_seconds" => {
-                self.show_seconds = !self.show_seconds;
-                true
-            }
-            "toggle_lunar" => {
-                self.show_lunar = !self.show_lunar;
                 true
             }
             "cycle_style" => {
@@ -536,13 +597,14 @@ impl Widget for ClockWidget {
         let (hero_time, hero_suffix) = (time_str, suffix);
         let local_city = WORLD_CITIES_SIX
             .iter()
-            .find(|c| c.offset_minutes == self.local_offset_minutes)
+            .find(|c| city_offset_at(c, ts) == self.local_offset_minutes)
             .map_or("本地", |c| c.label);
-        // 其他時區城市（排除與本地同時區者，避免重複顯示同一時間）
+        // 其他時區城市（排除與本地同時區者，避免重複顯示同一時間；
+        // 比較基準同用 DST 推算，本地處於日光節約時才能正確排除）
         let remote_cities: Vec<CityZone> = WORLD_CITIES_SIX
             .iter()
             .copied()
-            .filter(|c| c.offset_minutes != self.local_offset_minutes)
+            .filter(|c| city_offset_at(c, ts) != self.local_offset_minutes)
             .collect();
 
         // 標題：13 / 600 主色（彩色標題只留給行事曆）
@@ -598,7 +660,7 @@ impl Widget for ClockWidget {
         };
 
         let city_time = |city: &CityZone| -> String {
-            let (hm, sfx) = self.format_time(ts, city.offset_minutes, false);
+            let (hm, sfx) = self.format_time(ts, city_offset_at(city, ts), false);
             if sfx.is_empty() {
                 hm
             } else {
@@ -608,14 +670,26 @@ impl Widget for ClockWidget {
         // 2×2 的條列寬度放不下「昨天 · 」前綴，其餘尺寸在遠端與本地不同日時標示
         let show_day = !matches!(ctx.size, WidgetSize::Small2x2);
         let city_diff = |city: &CityZone| -> String {
-            let diff_hours = (city.offset_minutes - self.local_offset_minutes) / 60;
-            let hours = match diff_hours.cmp(&0) {
-                std::cmp::Ordering::Equal if city.label == local_city => "本地時間".to_string(),
-                std::cmp::Ordering::Equal => "時間相同".to_string(),
-                std::cmp::Ordering::Greater => format!("+{diff_hours} 小時"),
-                std::cmp::Ordering::Less => format!("−{} 小時", diff_hours.abs()),
+            let diff_minutes = city_offset_at(city, ts) - self.local_offset_minutes;
+            // 以分鐘為單位計算：半小時時區（印度、委內瑞拉等）顯示「.5 小時」不無條件向下取整；
+            // 先檢查 0 分，避免 30 分鐘的時差被誤報為「時間相同」
+            let hours = if diff_minutes == 0 {
+                if city.label == local_city {
+                    "本地時間".to_string()
+                } else {
+                    "時間相同".to_string()
+                }
+            } else {
+                let sign = if diff_minutes > 0 { '+' } else { '−' };
+                let abs_minutes = diff_minutes.abs();
+                let h = abs_minutes / 60;
+                if abs_minutes % 60 == 30 {
+                    format!("{sign}{h}.5 小時")
+                } else {
+                    format!("{sign}{h} 小時")
+                }
             };
-            match relative_day_word(ts, self.local_offset_minutes, city.offset_minutes) {
+            match relative_day_word(ts, self.local_offset_minutes, city_offset_at(city, ts)) {
                 Some(day) if show_day => format!("{day} · {hours}"),
                 _ => hours,
             }
@@ -975,9 +1049,9 @@ mod tests {
         let mut clock = ClockWidget::default();
         let config = "use_24h = true\nshow_seconds = false\nhost_tz_offset_min = 480";
         assert!(clock.on_init(config).is_ok());
-        assert!(clock.on_action("toggle_seconds"));
-        assert!(clock.show_seconds);
-        // 宿主重送同樣的設定（時區或其他設定改變）：卡片上開啟的秒數不被關掉
+        // 卡片已無秒數切換動作（管理中心以布林設定編輯）：直接模擬設定生效後的狀態
+        clock.show_seconds = true;
+        // 宿主重送同樣的設定（時區或其他設定改變）：已開啟的秒數不被關掉
         assert!(
             clock
                 .on_config_changed("use_24h = true\nshow_seconds = false\nhost_tz_offset_min = 540")
@@ -1006,7 +1080,8 @@ mod tests {
         assert!(clock.on_wakeup(ts_ms));
         assert!(!clock.on_wakeup(ts_ms + 15_000)); // 預設關閉秒數，同分鐘不重繪
 
-        assert!(clock.on_action("toggle_seconds"));
+        // 卡片已無秒數切換動作：直接設定欄位模擬管理中心生效後的狀態
+        clock.show_seconds = true;
         assert!(clock.on_wakeup(ts_ms + 16_000)); // 開啟秒數後每秒重繪
 
         let ctx = FrameContext::for_size(WidgetSize::Medium4x2, ThemeMode::Dark, 1.0);
@@ -1036,7 +1111,6 @@ mod tests {
             FlatNodeKind::Text { content, .. } if content == "+1 小時"
         )));
         assert!(clock.on_action("toggle_24h"));
-        assert!(clock.on_action("toggle_lunar"));
 
         // 6x4：未顯示秒數時焦點時間使用引擎字級上限 96、標準字重（300 在此字級筆畫過細）
         let mut wide_clock = ClockWidget::default();

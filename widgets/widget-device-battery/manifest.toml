@@ -78,3 +78,9 @@ label = "圓環儀表"
 [[config.options]]
 value = "horizontal_bar"
 label = "橫式詳情"
+[[config]]
+key = "show_protocol"
+label = "顯示連線方式"
+description = "在裝置名稱旁標示它是用藍牙還是無線接收器連線"
+type = "bool"
+default = "false"
