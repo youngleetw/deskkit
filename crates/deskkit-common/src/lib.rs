@@ -610,7 +610,7 @@ pub enum FlatNodeKind {
         /// 是否顯示秒針（false 時分針隨秒數平滑移動）
         #[serde(default = "default_show_seconds")]
         show_seconds: bool,
-        /// 極簡表面：省略外環與刻度，僅保留指針與中心軸
+        /// 極簡表面：省略刻度與數字，僅保留外環、指針與中心軸
         #[serde(default)]
         minimal_face: bool,
     },
@@ -783,7 +783,7 @@ pub enum UiNode {
         /// 是否顯示秒針（false 時分針隨秒數平滑移動）
         #[serde(default = "default_show_seconds")]
         show_seconds: bool,
-        /// 極簡表面：省略外環與刻度，僅保留指針與中心軸
+        /// 極簡表面：省略刻度與數字，僅保留外環、指針與中心軸
         #[serde(default)]
         minimal_face: bool,
     },

@@ -40,7 +40,7 @@ mod updater;
 mod virtual_desktops;
 mod wake_plan;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Write};
@@ -913,13 +913,15 @@ fn run_install_job(job: InstallJob) -> Result<String, String> {
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             tracing::warn!(stderr = %stderr.trim(), "wgt install 失敗");
-            return Err(deskkit_common::user_messages::find_user_message(&stderr).map_or_else(
-                || {
-                    "安裝工具回報失敗，未變更任何小工具。請到「套件與診斷」開啟日誌資料夾查看細節。"
-                        .to_string()
-                },
-                str::to_string,
-            ));
+            return Err(
+                deskkit_common::user_messages::find_user_message(&stderr).map_or_else(
+                    || {
+                        "安裝工具回報失敗，未變更任何小工具。請到「系統」開啟日誌資料夾查看細節。"
+                            .to_string()
+                    },
+                    str::to_string,
+                ),
+            );
         }
         tracing::info!(id = %job.widget_id, "獨立小工具套件已由 wgt 在本機預編譯並安裝/升級");
         Ok(job.widget_id)
@@ -962,7 +964,7 @@ fn prepare_install_job(
 /// 安裝失敗時給使用者看的中文說明（英文細節只寫入日誌）。
 fn install_error_zh(err: &anyhow::Error) -> String {
     deskkit_common::user_messages::user_message_for_chain(err.chain()).unwrap_or_else(|| {
-        "無法安裝這個小工具。請確認資料夾內有 manifest.toml 與 widget.wasm，或到「套件與診斷」開啟日誌資料夾查看細節。"
+        "無法安裝這個小工具。請確認資料夾內有 manifest.toml 與 widget.wasm，或到「系統」開啟日誌資料夾查看細節。"
             .to_string()
     })
 }
@@ -1382,6 +1384,10 @@ fn forget_removed_instance_looks(persisted: &mut PersistedLayout) -> bool {
         placements.retain(|p| keep(&p.stem));
         moved |= placements.len() != n;
     }
+    // 休眠表一併忘記已移除實例的位置（keep＝主實例或仍啟用；停用的主實例保留其休眠條目供還原）
+    let dormant_n = persisted.dormant_placements.len();
+    persisted.dormant_placements.retain(|k, _| keep(k));
+    moved |= persisted.dormant_placements.len() != dormant_n;
     moved
         || before
             != persisted.widget_sizes.len()
@@ -2792,6 +2798,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         &monitors,
         &desktop_icons,
         saved_placements,
+        &persisted.dormant_placements,
         true,
     );
     for w in &mut widgets {
@@ -3488,7 +3495,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         let mut event_cb = |ev: ManagerHostEvent<'_>| -> bool {
                             match ev {
                                 ManagerHostEvent::DesktopTick => {
-                                    // 管理中心開啟時不顯示小工具右鍵選單（選項都在管理中心裡）；
+                                    // 管理中心開啟時不顯示小工具右鍵選單：選單上的動作都已在管理中心內提供，
+                                    // 舊選單與新介面並存會造成兩套入口。對應關係——
+                                    // 尺寸 → 小工具設定頁的尺寸區段；從桌面移除 → 桌面「顯示在桌面」切換與
+                                    // 小工具分頁的移除；再放一個 → 小工具分頁的「+」（`GalleryAddAnother`）；
+                                    // 堆疊相關 → 「系統」分頁的「堆疊」群組。
                                     // 小工具 KV 照常在最小寫入間隔到期後寫入（管理中心可能開很久）
                                     for w in &mut widgets {
                                         let _ = w.window.take_context_menu_request();
@@ -4584,6 +4595,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             &monitors,
                                             &desktop_icons,
                                             saved,
+                                            &persisted.dormant_placements,
                                             &mut widget_notes,
                                             &weather_tx,
                                         );
@@ -5170,6 +5182,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     .monitor_layouts
                     .get(&monitor_fp)
                     .map(Vec::as_slice),
+                &persisted.dormant_placements,
                 false,
             );
             merge_widget_notes(&mut widget_notes, fresh_notes, &widgets, &active_specs);
@@ -6103,6 +6116,7 @@ fn add_widget_instance(
     for placements in persisted.monitor_layouts.values_mut() {
         placements.retain(|p| p.stem != key);
     }
+    persisted.dormant_placements.remove(&key);
     if pkg.source == PackageSource::UserInstalled && crash_recovery::safe_mode_blocks(package) {
         crash_recovery::allow_in_safe_mode(package);
     }
@@ -6774,7 +6788,11 @@ fn execute_host_actions(
                             let _ = write_clipboard_text(&report);
                         }
                         "notes/add" => {
-                            if let Some(text) = show_note_input_dialog("新增待辦事項") {
+                            // 錨定小工具卡片、依系統主題決定深淺色；輸入框用詞由 `ui_copy` 常數提供
+                            if let Some(text) = show_note_input_dialog(
+                                widget.window.hwnd().0 as isize,
+                                !is_system_light_theme(),
+                            ) {
                                 if widget
                                     .sandbox
                                     .on_action("add_item", Some(&text))
@@ -6866,6 +6884,8 @@ fn run_live_benchmark(
     let configs_dir = default_widget_configs_dir();
     let bench_icons = enumerate_desktop_icon_rects(shell);
     let mut widgets: Vec<ActiveWidget> = Vec::with_capacity(specs.len());
+    // 基準測試沒有版面檔：沒有休眠位置可參考
+    let bench_dormant: HashMap<String, WidgetPlacement> = HashMap::new();
     let not_shown = spawn_missing_widgets(
         SpawnContext {
             gpu: &gpu,
@@ -6879,6 +6899,7 @@ fn run_live_benchmark(
         &monitors,
         &bench_icons,
         None,
+        &bench_dormant,
         true,
     );
     if !not_shown.is_empty() {
@@ -7537,7 +7558,7 @@ fn render_manager_previews(
     render_readme_previews(gpu, &base, out_dir)
 }
 
-/// README 的示意圖：「情境」群組（三個情境與「通知」群組）與「軟體更新」（有新版 v0.7.0）。
+/// README 的示意圖：「情境」群組（三個情境與「通知」群組）與「軟體更新」（有新版 v0.8.0）。
 /// 捲動位置依實際版面計算（[`ManagerPreviewSection`]），版面改變時群組標題仍在頂端附近。
 fn render_readme_previews(
     gpu: &SharedGpuDevice,
@@ -7582,11 +7603,12 @@ fn readme_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         scroll_to_section: Some(deskkit_render::ManagerPreviewSection::Scenes),
         ..ManagerPreviewOverlay::default()
     };
-    // 「軟體更新」：目前 v0.6.0，有新版 v0.7.0
-    let current = deskkit_common::semver::Version::new(0, 6, 0);
-    let next = deskkit_common::semver::Version::new(0, 7, 0);
+    // 「軟體更新」：目前 v0.7.0，有新版 v0.8.0
+    let current = deskkit_common::semver::Version::new(0, 7, 0);
+    let next = deskkit_common::semver::Version::new(0, 8, 0);
     let mut info = preview_release_info(&next);
-    info.notes_summary = "情境與版面匯出／匯入、小工具通知；閒置與全部隱藏時更省電".to_string();
+    info.notes_summary =
+        "管理中心重新設計；修正排版與右鍵問題；AI 使用量同時顯示三個帳號".to_string();
     let mut update_input = clean;
     update_input.update = updater::update_view(
         &updater::UpdateState::Available(info),
@@ -7609,7 +7631,7 @@ fn readme_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         shots.push((
             scenes_shot,
             scenes_overlay.clone(),
-            MANAGER_TAB_APPEARANCE,
+            MANAGER_TAB_PACKAGES,
             format!("manager_readme_scenes_{tag}"),
         ));
         let mut update_shot = update_input.clone();
@@ -7860,7 +7882,7 @@ fn preview_failed_input(base: &ManagerCenterInput) -> ManagerCenterInput {
 }
 
 /// 意外結束的復原說明與安全模式（`FP-18`）的預覽：復原說明疊在歡迎說明之上、安全模式
-/// （一般寬度與最小視窗寬度）以及安全模式下的「套件與診斷」。
+/// （一般寬度與最小視窗寬度）以及安全模式下的「系統」。
 fn recovery_preview_shots(
     base: &ManagerCenterInput,
     welcome: &ManagerCenterInput,
@@ -7887,7 +7909,7 @@ fn recovery_preview_shots(
     // 全部都已逐一載入：卡片改為「結束安全模式」
     let mut safe_mode_done = base.clone();
     safe_mode_done.recovery_notice = notice(None);
-    // 安全模式：兩個已啟用的小工具被暫停（小工具庫改顯示「載入」、勾選轉淡；「套件與診斷」集中成一組）
+    // 安全模式：兩個已啟用的小工具被暫停（小工具改顯示「載入」、勾選轉淡；「系統」集中成一組）
     let mut safe_mode = base.clone();
     let mut paused_ids = Vec::new();
     for entry in safe_mode.widgets.iter_mut().filter(|e| e.enabled).take(2) {
@@ -7951,7 +7973,7 @@ fn recovery_preview_shots(
     shots
 }
 
-/// 同一小工具放兩個（`FP-30`）：第二個實例的設定頁、「套件與診斷」與小工具庫懸停「再加入一個」。
+/// 同一小工具放兩個（`FP-30`）：第二個實例的設定頁、「系統」與小工具懸停「再加入一個」。
 fn instance_preview_shots(
     base: &ManagerCenterInput,
 ) -> Vec<(
@@ -8111,7 +8133,7 @@ fn state_preview_shots(
     shots
 }
 
-/// 「套件與診斷」捲到「關於 DeskKit」卡片的位移（更新列預覽，`FP-24`）。
+/// 「系統」捲到「關於 DeskKit」卡片的位移（更新列預覽，`FP-24`）。
 const PREVIEW_ABOUT_SCROLL: f32 = 2000.0;
 
 /// 上次更新的結果（已還原或剛更新完成）時的更新卡片（預覽用）。
@@ -10152,10 +10174,27 @@ fn inject_audio_devices(
     }
 }
 
+/// 放置小工具時的位置來源：先找目前版面表記錄的位置，再找休眠表
+/// （停用、解除安裝時搬走的位置——位置隨 id 走、不隨啟用清單）；
+/// 都沒有時回傳 `None`，由呼叫端改用自動空位。
+fn saved_placement_for<'a>(
+    key: &str,
+    saved: Option<&'a [WidgetPlacement]>,
+    dormant: &'a HashMap<String, WidgetPlacement>,
+) -> Option<&'a WidgetPlacement> {
+    saved
+        .and_then(|list| list.iter().find(|p| p.stem == key))
+        .or_else(|| dormant.get(key))
+}
+
 /// 為 `specs` 中尚未顯示的小工具找空位並建立；回傳這次沒能顯示者與原因。
+///
+/// 位置偏好：先版面表記錄的位置，再休眠表（停用、解除安裝時搬走的位置——
+/// 位置隨 id 走）；都沒有時用自動空位。
 ///
 /// 放不下的小工具**不會被建立**（不重疊、不蓋圖示的保證優先於「全部顯示」）；
 /// 單一套件載入失敗只影響它自己，不會讓其他小工具或整個宿主啟動失敗。
+#[allow(clippy::too_many_arguments)]
 fn spawn_missing_widgets(
     ctx: SpawnContext<'_>,
     widgets: &mut Vec<ActiveWidget>,
@@ -10163,6 +10202,7 @@ fn spawn_missing_widgets(
     monitors: &[MonitorDescriptor],
     desktop_icons: &[RectI32],
     saved_placements: Option<&[WidgetPlacement]>,
+    dormant: &HashMap<String, WidgetPlacement>,
     staggered_entrance: bool,
 ) -> WidgetNotes {
     let mut notes = WidgetNotes::new();
@@ -10189,13 +10229,14 @@ fn spawn_missing_widgets(
         RectI32,
     )> = Vec::with_capacity(missing.len());
     for (pkg, size, key) in missing {
-        let anchor = saved_placements
-            .and_then(|list| list.iter().find(|p| p.stem == *key))
-            .map_or(PlacementAnchor::Auto, |saved| PlacementAnchor::Grid {
+        let anchor = saved_placement_for(key, saved_placements, dormant).map_or(
+            PlacementAnchor::Auto,
+            |saved| PlacementAnchor::Grid {
                 device: &saved.monitor_device,
                 col: saved.grid_col,
                 row: saved.grid_row,
-            });
+            },
+        );
         if let Some((mon, rect)) =
             find_free_placement(monitors, anchor, *size, &occupied, desktop_icons)
         {
@@ -10300,6 +10341,7 @@ fn rebuild_widgets_for_specs(
     monitors: &[MonitorDescriptor],
     desktop_icons: &[RectI32],
     saved_placements: Option<&[WidgetPlacement]>,
+    dormant: &HashMap<String, WidgetPlacement>,
     widget_notes: &mut WidgetNotes,
     weather_tx: &mpsc::Sender<LiveUpdate>,
 ) {
@@ -10311,6 +10353,7 @@ fn rebuild_widgets_for_specs(
         monitors,
         desktop_icons,
         saved_placements,
+        dormant,
     );
     // 重新評估全部：先前放不下的項目可能因為有小工具被停用而放得下了
     widget_notes.clear();
@@ -10402,6 +10445,7 @@ fn reload_and_rebuild(
         env_.monitors,
         env_.desktop_icons,
         saved,
+        &state.persisted.dormant_placements,
         state.widget_notes,
         env_.weather_tx,
     );
@@ -10474,6 +10518,7 @@ fn reconcile_widgets_live(
     monitors: &[MonitorDescriptor],
     desktop_icons: &[RectI32],
     saved_placements: Option<&[WidgetPlacement]>,
+    dormant: &HashMap<String, WidgetPlacement>,
 ) -> (WidgetNotes, usize) {
     // 先釋放已關閉或即將重建的舊視窗，騰出它們原本佔用的網格。
     // 除了 ID／版本／尺寸，也比對 Manifest 與實際載入的 .cwasm 內容：同版本重新安裝的新內容必須重建實例
@@ -10517,6 +10562,7 @@ fn reconcile_widgets_live(
         monitors,
         desktop_icons,
         saved_placements,
+        dormant,
         false,
     );
     (notes, first_new)
@@ -10789,6 +10835,7 @@ fn update_widget_placements(
         placements,
         persisted.monitor_layouts.get(monitor_fp),
         &persisted.enabled_widgets,
+        &mut persisted.dormant_placements,
     );
     // 堆疊的成員都記在顯示中那一個的位置：之後換成哪一個都出現在同一個地方（`FP-31`）
     smart_stack::sync_member_placements(&mut merged, &persisted.smart_stacks, &|k: &str| {
@@ -10828,24 +10875,37 @@ fn placement_for_rect(
     }
 }
 
-/// 合併這次要儲存的位置與先前儲存的位置：已啟用、但目前沒有在桌面上的小工具（安全模式暫停、
-/// 載入失敗、套件暫時找不到）保留原本的位置，之後重新載入時回到使用者擺放的地方（`FP-18`）。
+/// 合併這次要儲存的位置與先前儲存的位置：
+/// - 目前在桌面上的小工具：以本次位置為準（含滑移終點）。
+/// - 已啟用、但目前沒有在桌面上的小工具（安全模式暫停、載入失敗、套件暫時找不到）：
+///   在版面表保留原本的位置，之後重新載入時回到使用者擺放的地方（`FP-18`）。
+/// - 停用或解除安裝（不在啟用清單）：位置搬進休眠表——位置隨 id 走、不隨啟用清單；
+///   重新啟用、解除安裝後復原或重新安裝時，生成端由休眠表找回原位
+///   （見 [`saved_placement_for`]）。
+/// - 回到桌面的小工具：其休眠條目已功成身退、移除，避免留下過期的重複記錄。
 fn merge_dormant_placements(
     active: Vec<WidgetPlacement>,
     previous: Option<&Vec<WidgetPlacement>>,
     enabled: &[String],
+    dormant: &mut HashMap<String, WidgetPlacement>,
 ) -> Vec<WidgetPlacement> {
     let mut merged = active;
+    // 回到桌面的小工具：休眠條目不再需要
+    dormant.retain(|stem, _| !merged.iter().any(|p| p.stem == *stem));
     let Some(previous) = previous else {
         return merged;
     };
-    let dormant: Vec<WidgetPlacement> = previous
-        .iter()
-        .filter(|old| !merged.iter().any(|p| p.stem == old.stem))
-        .filter(|old| enabled.iter().any(|id| id == &old.stem))
-        .cloned()
-        .collect();
-    merged.extend(dormant);
+    for old in previous {
+        if merged.iter().any(|p| p.stem == old.stem) {
+            continue;
+        }
+        if enabled.iter().any(|id| id == &old.stem) {
+            merged.push(old.clone());
+        } else {
+            // 位置隨 id 走：停用、解除安裝——位置搬進休眠表
+            dormant.insert(old.stem.clone(), old.clone());
+        }
+    }
     merged
 }
 
@@ -11059,7 +11119,13 @@ mod tests {
         ];
         let enabled = vec!["builtin".to_string(), "third-party".to_string()];
         // 安全模式：第三方小工具沒有載入；內建的被移到第 2 欄
-        let merged = merge_dormant_placements(vec![place("builtin", 2)], Some(&previous), &enabled);
+        let mut dormant = HashMap::new();
+        let merged = merge_dormant_placements(
+            vec![place("builtin", 2)],
+            Some(&previous),
+            &enabled,
+            &mut dormant,
+        );
         assert_eq!(merged.len(), 2);
         assert!(
             merged
@@ -11071,10 +11137,11 @@ mod tests {
                 .iter()
                 .any(|p| p.stem == "third-party" && p.grid_col == 5)
         );
-        // 已停用的小工具不保留
+        // 已停用的小工具不在版面表：位置搬進休眠表（位置隨 id 走）
         assert!(!merged.iter().any(|p| p.stem == "disabled"));
+        assert_eq!(dormant.get("disabled").map(|p| p.grid_col), Some(9));
         assert_eq!(
-            merge_dormant_placements(vec![place("a", 0)], None, &enabled).len(),
+            merge_dormant_placements(vec![place("a", 0)], None, &enabled, &mut dormant).len(),
             1
         );
     }
@@ -11349,6 +11416,155 @@ label = "開始／暫停"
             layout.enabled_widgets,
             vec!["com.example.a#2".to_string(), "com.example.a#4".to_string()]
         );
+    }
+
+    /// 位置隨 id 走、不隨啟用清單：停用後位置搬進休眠表；重新啟用後重新載入時
+    /// 由生成端由休眠表找回原位（不是自動空位）；回到桌面後休眠條目清除。
+    #[test]
+    fn re_enabling_a_disabled_widget_returns_it_to_its_saved_position() {
+        let place = |stem: &str, col: i32| WidgetPlacement {
+            stem: stem.to_string(),
+            size: WidgetSize::Small2x2,
+            monitor_device: "DISPLAY1".to_string(),
+            grid_col: col,
+            grid_row: 2,
+        };
+        let mut dormant = HashMap::new();
+        // 停用：從桌面移除、不在啟用清單
+        let merged = merge_dormant_placements(
+            vec![],
+            Some(&vec![place("com.example.a", 3)]),
+            &[],
+            &mut dormant,
+        );
+        assert_eq!(merged, Vec::<WidgetPlacement>::new());
+        // 位置沒有被丟掉：搬進休眠表
+        assert_eq!(dormant.get("com.example.a").map(|p| p.grid_col), Some(3));
+        // 重新啟用後重新載入：版面表沒有記錄、但休眠表有——回到原位
+        let found = saved_placement_for("com.example.a", Some(&[]), &dormant);
+        assert_eq!(found.map(|p| (p.grid_col, p.grid_row)), Some((3, 2)));
+        // 版面表優先於休眠表（使用者後來又移動過它）
+        let moved = place("com.example.a", 7);
+        assert_eq!(
+            saved_placement_for(
+                "com.example.a",
+                Some(std::slice::from_ref(&moved)),
+                &dormant
+            )
+            .map(|p| p.grid_col),
+            Some(7)
+        );
+        // 回到桌面：休眠條目清除、位置記錄在版面表
+        let merged = merge_dormant_placements(
+            vec![moved],
+            None,
+            &["com.example.a".to_string()],
+            &mut dormant,
+        );
+        assert!(
+            merged
+                .iter()
+                .any(|p| p.stem == "com.example.a" && p.grid_col == 7)
+        );
+        assert!(dormant.is_empty());
+    }
+
+    /// 解除安裝後 20 秒內復原：啟用清單由 [`undo_removal_in_layout`] 恢復，
+    /// 位置在重新載入時由休眠表找回——同樣回到原位。
+    #[test]
+    fn undoing_an_uninstall_returns_the_widget_to_its_saved_position() {
+        let (root, registry) = instance_test_registry("undo");
+        let configs_dir = root.join("configs");
+        fs::create_dir_all(&configs_dir).expect("mkdir configs");
+        let mut persisted = PersistedLayout {
+            enabled_widgets: vec!["com.example.multi".into()],
+            ..PersistedLayout::default()
+        };
+        persisted.monitor_layouts.insert(
+            "fp".to_string(),
+            vec![WidgetPlacement {
+                stem: "com.example.multi".to_string(),
+                size: WidgetSize::Small2x2,
+                monitor_device: "DISPLAY1".to_string(),
+                grid_col: 4,
+                grid_row: 1,
+            }],
+        );
+        // 管理中心解除安裝流程：先把啟用清單 take 出來、只寫回仍啟用的項目
+        // （被解除安裝者不會寫回——`apply_widget_update` 對解除安裝 ID 提前返回）
+        let wu = ManagerWidgetUpdate {
+            widget_id: "com.example.multi".to_string(),
+            enabled: true,
+            selected_size: WidgetSize::Small2x2,
+            config_values: BTreeMap::new(),
+            config_dirty: false,
+            tone_override: None,
+            category_id: String::new(),
+            font_override: None,
+        };
+        let previously_enabled = std::mem::take(&mut persisted.enabled_widgets);
+        apply_widget_update(
+            &mut persisted,
+            &wu,
+            &["com.example.multi".to_string()],
+            &previously_enabled,
+            &registry,
+            &configs_dir,
+        );
+        assert_eq!(persisted.enabled_widgets, Vec::<String>::new());
+        // 保存：被解除安裝實例的位置搬進休眠表（版面表不再含有）
+        let previous = persisted
+            .monitor_layouts
+            .get("fp")
+            .cloned()
+            .expect("layout");
+        let merged = merge_dormant_placements(
+            vec![],
+            Some(&previous),
+            &persisted.enabled_widgets,
+            &mut persisted.dormant_placements,
+        );
+        assert_eq!(merged, Vec::<WidgetPlacement>::new());
+        assert_eq!(
+            persisted
+                .dormant_placements
+                .get("com.example.multi")
+                .map(|p| p.grid_col),
+            Some(4)
+        );
+        // 20 秒內復原：啟用清單回來
+        let item = PendingRemoval::new("com.example.multi", false, false, true);
+        undo_removal_in_layout(&mut persisted, &item);
+        assert_eq!(
+            persisted.enabled_widgets,
+            vec!["com.example.multi".to_string()]
+        );
+        // 重新載入時查休眠表：回到原位（不是自動空位）
+        let found = saved_placement_for(
+            "com.example.multi",
+            Some(&[]),
+            &persisted.dormant_placements,
+        );
+        assert_eq!(found.map(|p| (p.grid_col, p.grid_row)), Some((4, 1)));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 舊版版面檔沒有休眠表：載入時視為空（向後相容），之後正常往返。
+    #[test]
+    fn layout_without_dormant_placements_loads_as_empty() {
+        let mut value = serde_json::to_value(PersistedLayout::default()).expect("json");
+        // 舊版輸出完全沒有此欄位
+        value
+            .as_object_mut()
+            .expect("object")
+            .remove("dormant_placements");
+        let raw = serde_json::to_string(&value).expect("json");
+        let reloaded: PersistedLayout = serde_json::from_str(&raw).expect("parse old layout");
+        assert!(reloaded.dormant_placements.is_empty());
+        // 載入後再序列化往返正常（欄位會寫回）
+        let reserialized = serde_json::to_string(&reloaded).expect("json");
+        let again: PersistedLayout = serde_json::from_str(&reserialized).expect("parse");
+        assert_eq!(again, reloaded);
     }
 
     fn semver_version(major: u64, minor: u64, patch: u64) -> deskkit_common::semver::Version {

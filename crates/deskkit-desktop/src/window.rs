@@ -864,6 +864,52 @@ const CLICK_SLOP_PX: i32 = 12;
 /// 單一視窗可注入的卡片內拖曳區域上限（對應宿主 `WidgetActionDecl.drag` 動作）
 const MAX_DRAG_ZONES: usize = 8;
 
+/// 結束自由拖移（正常放開與右鍵取消共用）：以最近取樣計算慣性初速
+/// （放開前滑鼠停頓 > 80ms 歸零，否則承接自然手勢慣性），清除拖移旗標並標記
+/// 拖移完成，供宿主進行網格磁吸、原子化存檔與還原抬起動畫。
+fn finish_window_drag(state: &mut WindowState) {
+    let pointer_paused = state
+        .last_drag_sample_at
+        .is_none_or(|t| t.elapsed().as_millis() > 80);
+    state.release_velocity = if pointer_paused {
+        (0.0, 0.0)
+    } else {
+        (state.drag_vx * 0.35, state.drag_vy * 0.35)
+    };
+    state.dragging = false;
+    state.drag_finished = true;
+}
+
+/// 右鍵放開時左鍵手勢是否進行中（按壓或拖移）：是則先取消左鍵手勢再記錄選單位置，
+/// 讓右鍵選單在按住左鍵時也照常出現，不再被無聲吞掉。
+#[must_use]
+fn right_click_needs_cancel(state: &WindowState) -> bool {
+    state.pointer_down || state.dragging
+}
+
+/// 左鍵手勢進行中（按壓或拖移）時右鍵放開：取消左鍵手勢。清除按壓回饋（不放派點擊）；
+/// 卡片內拖曳結束拖曳並照常派發最終取樣（與正常放開相同路徑，小工具端據以定案拖曳值）；
+/// 自由拖移標記完成讓宿主磁吸落定。所有旗標在呼叫端 `ReleaseCapture` 之前清除完畢，
+/// 同步送出的 `WM_CAPTURECHANGED` 因此不會搶先處理而留下殘留狀態。
+fn cancel_left_gesture_on_right_click(state: &mut WindowState) {
+    state.pointer_down = false;
+    if state.pressed_client_dip.take().is_some() {
+        state.press_changed = true;
+    }
+    if state.surface_drag {
+        // 與正常放開相同：先清除旗標再記錄最終取樣，避免 `WM_CAPTURECHANGED` 搶先結束拖曳
+        state.surface_drag = false;
+        state.drag_release_pending = Some((
+            state.surface_drag_zone,
+            state.drag_pos_dip.0,
+            state.drag_pos_dip.1,
+        ));
+    }
+    if state.dragging {
+        finish_window_drag(state);
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 unsafe extern "system" fn widget_wnd_proc(
     hwnd: HWND,
@@ -1174,16 +1220,7 @@ unsafe extern "system" fn widget_wnd_proc(
                         state.dragging = false;
                         let _ = ReleaseCapture();
                         if was_dragging {
-                            // 若放開前滑鼠已停頓 > 80ms 則歸零初速，否則承接自然手勢慣性
-                            let pointer_paused = state
-                                .last_drag_sample_at
-                                .is_none_or(|t| t.elapsed().as_millis() > 80);
-                            state.release_velocity = if pointer_paused {
-                                (0.0, 0.0)
-                            } else {
-                                (state.drag_vx * 0.35, state.drag_vy * 0.35)
-                            };
-                            state.drag_finished = true;
+                            finish_window_drag(state);
                         } else {
                             // 未轉為拖移 -> 派發點擊；但放開點須仍在按下點附近
                             // （鎖定模式不會進入拖移，按住後滑開再放開視為取消，與系統按鈕行為一致）
@@ -1212,17 +1249,23 @@ unsafe extern "system" fn widget_wnd_proc(
                 LRESULT(0)
             }
 
-            // 右鍵：只在卡片本體才會收到（圓角外與外擴邊已透傳給桌面）。按下時不做事，放開時記錄位置，
-            // 由宿主在下一輪顯示右鍵選單；拖移中不處理。回傳 0 而不交給 DefWindowProcW，避免產生 WM_CONTEXTMENU。
+            // 右鍵：只在卡片本體才會收到（圓角外與外擴邊已透傳給桌面）。按下時不做事；放開時若左鍵
+            // 手勢進行中（按壓或拖移）先取消左鍵手勢（不放派點擊；卡片內拖曳照常派發最終取樣，
+            // 自由拖移標記完成讓宿主磁吸落定），再記錄位置由宿主在下一輪顯示右鍵選單——
+            // 按住左鍵時右鍵選單也照常出現，不再無聲吞掉。回傳 0 而不交給 DefWindowProcW，
+            // 避免產生 WM_CONTEXTMENU。
             WM_RBUTTONDOWN => LRESULT(0),
             WM_RBUTTONUP => {
                 if !state_ptr.is_null() {
                     let state = &mut *state_ptr;
-                    if !state.pointer_down && !state.dragging {
-                        let mut pt = POINT::default();
-                        if GetCursorPos(&raw mut pt).is_ok() {
-                            state.context_menu_at = Some((pt.x, pt.y));
-                        }
+                    if right_click_needs_cancel(state) {
+                        cancel_left_gesture_on_right_click(state);
+                        // 左鍵可能仍按著：釋放捕捉，讓右鍵選單與後續游標操作能取得滑鼠輸入
+                        let _ = ReleaseCapture();
+                    }
+                    let mut pt = POINT::default();
+                    if GetCursorPos(&raw mut pt).is_ok() {
+                        state.context_menu_at = Some((pt.x, pt.y));
                     }
                 }
                 LRESULT(0)
@@ -1423,5 +1466,139 @@ mod tests {
             ]
         );
         assert_eq!(plan_drag_start_z_order(2, 5, false), Vec::new());
+    }
+
+    /// 建一份預設的視窗執行期狀態供狀態轉移測試使用（與 `WidgetWindow::create` 相同初值）。
+    fn test_window_state() -> WindowState {
+        WindowState {
+            pin_to_bottom: false,
+            peeking: false,
+            locked: false,
+            pointer_down: false,
+            dragging: false,
+            tracking_hover: false,
+            hover_changed: false,
+            hover_client_dip: None,
+            press_changed: false,
+            pressed_client_dip: None,
+            pending_wheel_delta: 0,
+            press_screen_x: 0,
+            press_screen_y: 0,
+            press_win_x: 0,
+            press_win_y: 0,
+            current_win_rect: RectI32::new(0, 0, 100, 100),
+            last_drag_sample_at: None,
+            drag_vx: 0.0,
+            drag_vy: 0.0,
+            release_velocity: (0.0, 0.0),
+            press_client_dip: (0.0, 0.0),
+            drag_started: false,
+            drag_finished: false,
+            current_dpi: 96,
+            outset_px: 0,
+            pending_resize: None,
+            last_click_dip: None,
+            extra_hit_dip: None,
+            drag_zones: [(0.0, 0.0, 0.0, 0.0); MAX_DRAG_ZONES],
+            drag_zone_count: 0,
+            surface_drag: false,
+            surface_drag_zone: 0,
+            drag_pos_dip: (0.0, 0.0),
+            drag_sample_pending: false,
+            drag_release_pending: None,
+            context_menu_at: None,
+            undo_key: false,
+            a11y: uia::new_shared(HWND(std::ptr::null_mut())),
+            uia_root: None,
+        }
+    }
+
+    #[test]
+    fn right_click_during_left_press_cancels_press_and_leaves_no_click() {
+        // 左鍵按壓中（有按壓回饋）右鍵放開：按壓回饋取消、不放派點擊、拖移旗標皆不動
+        let mut state = test_window_state();
+        state.pointer_down = true;
+        state.pressed_client_dip = Some((10.0, 20.0));
+
+        assert!(right_click_needs_cancel(&state));
+        cancel_left_gesture_on_right_click(&mut state);
+
+        assert!(!state.pointer_down);
+        assert!(state.press_changed, "按壓回饋必須取消");
+        assert_eq!(state.pressed_client_dip, None);
+        assert_eq!(state.last_click_dip, None, "取消後不得派發點擊");
+        assert!(!state.dragging && !state.drag_finished);
+        assert_eq!(state.drag_release_pending, None);
+        assert!(
+            !right_click_needs_cancel(&state),
+            "取消後不再有進行中的手勢"
+        );
+    }
+
+    #[test]
+    fn right_click_during_surface_drag_dispatches_final_release_sample() {
+        // 卡片內拖曳（例如音量列）中右鍵放開：與正常放開相同派發最終取樣，小工具端據以定案
+        let mut state = test_window_state();
+        state.pointer_down = true;
+        state.surface_drag = true;
+        state.surface_drag_zone = 2;
+        state.drag_pos_dip = (33.0, 44.0);
+        state.pressed_client_dip = Some((33.0, 44.0));
+
+        cancel_left_gesture_on_right_click(&mut state);
+
+        assert!(!state.pointer_down && !state.surface_drag);
+        assert_eq!(
+            state.drag_release_pending,
+            Some((2, 33.0, 44.0)),
+            "卡片內拖曳取消時仍須派發最終取樣（與正常放開相同路徑）"
+        );
+        assert!(!state.drag_finished, "卡片內拖曳不是自由拖移");
+    }
+
+    #[test]
+    fn right_click_during_window_drag_finishes_drag_for_snap() {
+        // 自由拖移中右鍵放開：標記拖移完成讓宿主磁吸落定（不留抬起中的卡住狀態），
+        // 慣性初速依最近取樣計算（未停頓 -> 承接 0.35 倍速）
+        let mut state = test_window_state();
+        state.pointer_down = true;
+        state.dragging = true;
+        state.drag_vx = 100.0;
+        state.drag_vy = -50.0;
+        state.last_drag_sample_at = Some(Instant::now());
+
+        assert!(right_click_needs_cancel(&state));
+        cancel_left_gesture_on_right_click(&mut state);
+
+        assert!(!state.pointer_down && !state.dragging);
+        assert!(state.drag_finished, "宿主需要拖移完成標記來磁吸與還原動畫");
+        assert_eq!(state.release_velocity, (35.0, -17.5));
+
+        // 放開前已停頓 > 80ms：慣性歸零
+        let mut paused = test_window_state();
+        paused.pointer_down = true;
+        paused.dragging = true;
+        paused.drag_vx = 100.0;
+        let old_sample = Instant::now()
+            .checked_sub(std::time::Duration::from_millis(200))
+            .unwrap_or_else(Instant::now);
+        paused.last_drag_sample_at = Some(old_sample);
+        cancel_left_gesture_on_right_click(&mut paused);
+        assert_eq!(paused.release_velocity, (0.0, 0.0));
+        assert!(paused.drag_finished);
+    }
+
+    #[test]
+    fn right_click_without_left_gesture_is_unaffected() {
+        // 一般右鍵（左鍵未按）：不需要取消，狀態維持原樣（選單位置由訊息處理路徑記錄）
+        let state = test_window_state();
+        assert!(!right_click_needs_cancel(&state));
+
+        // 外部標記拖移中（`set_dragging(true)` 而無按壓）也必須取消並結束拖移
+        let mut external = test_window_state();
+        external.dragging = true;
+        assert!(right_click_needs_cancel(&external));
+        cancel_left_gesture_on_right_click(&mut external);
+        assert!(!external.dragging && external.drag_finished);
     }
 }

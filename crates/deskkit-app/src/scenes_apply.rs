@@ -508,6 +508,7 @@ fn spawn_next_batch(sc: &mut SceneCtx<'_, '_>, pending: &mut PendingApply) -> bo
         sc.env.monitors,
         sc.env.desktop_icons,
         saved,
+        &state.persisted.dormant_placements,
         false,
     );
     pending.notes.extend(notes);

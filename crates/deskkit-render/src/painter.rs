@@ -2920,13 +2920,14 @@ unsafe fn draw_text(
     }
 }
 
-/// 繪製類比時鐘表面：圓形表盤、60 刻度與時／分／秒指針（主題語意色；極簡表面省略表盤與刻度）。
+/// 繪製類比時鐘表面：外環、60 刻度、1–12 數字與時／分／秒指針（主題語意色）。
 ///
-/// 指針角度由本地時區時間分量推算；分針隨秒數平滑移動，秒針僅在 `show_seconds` 為 true 時繪製。
+/// 極簡表面省略刻度與數字，僅保留外環、指針與中心軸。指針角度由本地時區時間分量推算；
+/// 分針隨秒數平滑移動，秒針僅在 `show_seconds` 為 true 時繪製。
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 unsafe fn draw_analog_clock(
     ctx: &ID2D1DeviceContext,
-    _gpu: &SharedGpuDevice,
+    gpu: &SharedGpuDevice,
     resources: &PaintResourceCache,
     primitive: &DrawPrimitive,
     hour: u8,
@@ -2956,25 +2957,25 @@ unsafe fn draw_analog_clock(
             Y: cy + angle.sin() * dist,
         };
         let hand_color = palette.text_primary;
+        // 外環：細髮絲線（高對比改以前景色強化輪廓）；指針與圓環風格一律繪製
+        let ring_color = if palette.high_contrast {
+            palette.text_primary
+        } else {
+            palette.separator
+        };
+        let ring_brush = make_brush(ctx, ring_color)?;
+        let ellipse = D2D1_ELLIPSE {
+            point: Vector2 { X: cx, Y: cy },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        ctx.DrawEllipse(
+            &raw const ellipse,
+            &ring_brush,
+            if palette.high_contrast { 1.5 } else { 1.0 },
+            None,
+        );
         if !minimal_face {
-            // 外環：細髮絲線（高對比改以前景色強化輪廓）
-            let ring_color = if palette.high_contrast {
-                palette.text_primary
-            } else {
-                palette.separator
-            };
-            let ring_brush = make_brush(ctx, ring_color)?;
-            let ellipse = D2D1_ELLIPSE {
-                point: Vector2 { X: cx, Y: cy },
-                radiusX: radius,
-                radiusY: radius,
-            };
-            ctx.DrawEllipse(
-                &raw const ellipse,
-                &ring_brush,
-                if palette.high_contrast { 1.5 } else { 1.0 },
-                None,
-            );
             // 刻度：60 分刻度 + 12 時刻度（每五格加重加長）
             let hour_tick_brush = make_brush(ctx, hand_color)?;
             let minute_tick_color = if palette.high_contrast {
@@ -3007,6 +3008,34 @@ unsafe fn draw_analog_clock(
                     width,
                     None,
                 );
+            }
+            // 1–12 數字：置於時刻度內側（0.76R），於各自位置水平垂直置中（前景色，
+            // 與高對比外環同色，維持高對比下的可讀性）
+            let number_color = palette.text_primary;
+            let number_font_size = (radius * 0.16).clamp(8.0, 18.0);
+            let number_box = radius * 0.28;
+            for n in 1..=12_u8 {
+                let angle = f32::from(n) / 12.0 * 2.0 * PI - PI * 0.5;
+                let center = pt(angle, radius * 0.76);
+                let rect = D2D_RECT_F {
+                    left: center.X - number_box * 0.5,
+                    top: center.Y - number_box * 0.5,
+                    right: center.X + number_box * 0.5,
+                    bottom: center.Y + number_box * 0.5,
+                };
+                draw_text(
+                    ctx,
+                    gpu,
+                    resources,
+                    &n.to_string(),
+                    number_font_size,
+                    500,
+                    false,
+                    false,
+                    rect,
+                    number_color,
+                    1,
+                )?;
             }
         }
         // 指針：時、分（皆前景色，圓頭筆觸）；秒針採危險紅（Apple 時鐘傳統）
@@ -5065,6 +5094,235 @@ mod tests {
             card_bg.3 >= 200 && card_bg.3 <= 248,
             "expected translucent light card surface, got alpha={}",
             card_bg.3
+        );
+    }
+
+    /// 算繪指定 UI 樹（100% DPI、深色主題、無邊距）並回傳墨水重心相對於卡片中線的
+    /// 垂直偏移（DIP）。墨水偵測：BGRA 三通道均 > 140 的像素（深色卡面上的白色內容）。
+    fn ink_centroid_dy(
+        gpu: &SharedGpuDevice,
+        renderer: &mut OffscreenRenderer,
+        w: f32,
+        h: f32,
+        ui: &UiNode,
+    ) -> f64 {
+        let packet = RenderPacket::from_tree(w, h, 1.0, ThemeMode::Dark, (0, 0), ui);
+        let frame = renderer
+            .render_to_frame(gpu, &packet, None)
+            .expect("WARP render");
+        let (mut sy, mut n) = (0f64, 0f64);
+        for y in 0..frame.height_px {
+            for x in 0..frame.width_px {
+                let p = frame.pixel_bgra(x, y).expect("pixel");
+                if p.0.min(p.1).min(p.2) > 140 {
+                    sy += f64::from(y);
+                    n += 1.0;
+                }
+            }
+        }
+        sy / n - f64::from(h) / 2.0
+    }
+
+    /// 純數字風格的墨水重心應緊貼卡片中央：結構與 widget-clock 的 Digits 分支相同——
+    /// 「彈性間距、置中橫列、（大字級時的光學補償空白行）、彈性間距」。
+    /// 文字節點的行高下限為 14 DIP，補償空白行恆定把數字組抬高約 7 DIP
+    /// （見 widget-clock 的 `DIGITS_PAD_MIN_HERO_SIZE`）：小字級（hero < 55）不補償，
+    /// 殘留偏移即行距偏移本身（中線下方 ≤ 2.7 DIP）；大字級補償後殘留 ≤ 3.0 DIP。
+    #[test]
+    fn digits_ink_centroid_stays_near_card_center() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut renderer = OffscreenRenderer::new(&gpu);
+
+        // (卡寬, 卡高, 主時間字級, 字重, 是否加補償空白行)——四種卡片尺寸 × 實際使用的字級
+        let cases: [(f32, f32, f32, u16, bool); 8] = [
+            (160.0, 160.0, 44.0, 400, false),
+            (160.0, 160.0, 26.0, 400, false),
+            (336.0, 160.0, 64.0, 300, true),
+            (336.0, 160.0, 42.0, 400, false),
+            (336.0, 336.0, 104.0, 300, true),
+            (336.0, 336.0, 60.0, 400, true),
+            (512.0, 336.0, 96.0, 400, true),
+            (512.0, 336.0, 80.0, 400, true),
+        ];
+        for (w, h, hero, weight, has_pad) in cases {
+            let pad_size = (hero * 0.10).round();
+            let mut children = vec![
+                UiNode::Spacer,
+                UiNode::HStack {
+                    gap: 6.0,
+                    padding: 0.0,
+                    children: vec![
+                        UiNode::Spacer,
+                        UiNode::Text {
+                            content: "19:56".to_string(),
+                            size: hero,
+                            weight,
+                            color: SemanticColor::Primary,
+                            tabular_nums: true,
+                            ellipsis: false,
+                        },
+                        UiNode::Spacer,
+                    ],
+                },
+            ];
+            if has_pad {
+                children.push(UiNode::Text {
+                    content: " ".to_string(),
+                    size: pad_size,
+                    weight: 400,
+                    color: SemanticColor::Secondary,
+                    tabular_nums: false,
+                    ellipsis: false,
+                });
+            }
+            children.push(UiNode::Spacer);
+            let ui = UiNode::VStack {
+                gap: 0.0,
+                padding: 16.0,
+                children,
+            };
+            let dy = ink_centroid_dy(&gpu, &mut renderer, w, h, &ui);
+            assert!(
+                dy.abs() <= 3.5,
+                "{w}x{h} hero={hero} 的墨水重心距卡片中線 {dy:.2} DIP"
+            );
+        }
+    }
+
+    /// 12 小時制：「數字 + AM/PM」組的幾何中心在卡片中線上（外側兩個間距各自吸收一半
+    /// 剩餘空間）；AM/PM 墨水面積小，墨水重心會略偏向面積較大的數字側（實測約 10 DIP），
+    /// 故只斷言垂直殘留。
+    #[test]
+    fn digits_twelve_hour_ink_centroid_stays_near_card_center() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut renderer = OffscreenRenderer::new(&gpu);
+        let ui = UiNode::VStack {
+            gap: 0.0,
+            padding: 16.0,
+            children: vec![
+                UiNode::Spacer,
+                UiNode::HStack {
+                    gap: 6.0,
+                    padding: 0.0,
+                    children: vec![
+                        UiNode::Spacer,
+                        UiNode::Text {
+                            content: "07:56".to_string(),
+                            size: 42.0,
+                            weight: 400,
+                            color: SemanticColor::Primary,
+                            tabular_nums: true,
+                            ellipsis: false,
+                        },
+                        UiNode::Text {
+                            content: "PM".to_string(),
+                            size: 14.0,
+                            weight: 500,
+                            color: SemanticColor::Secondary,
+                            tabular_nums: false,
+                            ellipsis: false,
+                        },
+                        UiNode::Spacer,
+                    ],
+                },
+                UiNode::Spacer,
+            ],
+        };
+        let dy = ink_centroid_dy(&gpu, &mut renderer, 336.0, 160.0, &ui);
+        assert!(dy.abs() <= 3.5, "12 小時制的墨水重心距卡片中線 {dy:.2} DIP");
+    }
+
+    /// 「指針」風格（極簡表面）必定有外環：`draw_analog_clock` 無條件繪製外環，
+    /// 極簡表面僅省略刻度與數字。對照組為同尺寸的空直列（僅卡片、無時鐘）。
+    /// 240×240 → 圓心 (120,120)、半徑 119 → 環的頂部經過 (120,1)；指針指向 3:30（右側）、
+    /// 中心軸在圓心，故上方帶狀區域（x∈[116,124], y∈[0,4]）的差異只可能來自外環。
+    #[test]
+    fn warp_minimal_face_keeps_outer_ring() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut renderer = OffscreenRenderer::new(&gpu);
+        let tree = |minimal: bool| UiNode::VStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: vec![UiNode::AnalogClock {
+                hour: 3,
+                minute: 30,
+                second: 0,
+                show_seconds: false,
+                minimal_face: minimal,
+            }],
+        };
+        let empty = UiNode::VStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: vec![],
+        };
+        let packet =
+            RenderPacket::from_tree(240.0, 240.0, 1.0, ThemeMode::Dark, (0, 0), &tree(true));
+        let frame = renderer
+            .render_to_frame(&gpu, &packet, None)
+            .expect("WARP render");
+        let packet = RenderPacket::from_tree(240.0, 240.0, 1.0, ThemeMode::Dark, (0, 0), &empty);
+        let base = renderer
+            .render_to_frame(&gpu, &packet, None)
+            .expect("WARP render");
+        let mut diff = 0usize;
+        for y in 0..4u32 {
+            for x in 116..124u32 {
+                let a = frame.pixel_bgra(x, y).expect("pixel");
+                let b = base.pixel_bgra(x, y).expect("pixel");
+                if a.0.abs_diff(b.0) > 8 || a.1.abs_diff(b.1) > 8 || a.2.abs_diff(b.2) > 8 {
+                    diff += 1;
+                }
+            }
+        }
+        assert!(
+            diff >= 4,
+            "外環帶狀區域僅 {diff} 個像素有差異——極簡表面可能遺漏了外環"
+        );
+    }
+
+    /// 「圓環」風格必定有 1–12 數字：比較完整表面與極簡表面的幀，
+    /// 「12」視窗（x∈[105,135], y∈[22,38]）的差異證明數字已繪製。
+    /// 「12」中心 = (120, 120 − 0.76·119 ≈ 29.6)、字型 18 DIP → 字身高約 13 DIP；
+    /// 12 時刻度位於 y∈[2.5,17.7] 不在視窗內；指針指向 3:30（右側）、中心軸在圓心，皆遠離視窗。
+    #[test]
+    fn warp_full_face_draws_dial_numbers() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut renderer = OffscreenRenderer::new(&gpu);
+        let tree = |minimal: bool| UiNode::VStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: vec![UiNode::AnalogClock {
+                hour: 3,
+                minute: 30,
+                second: 0,
+                show_seconds: false,
+                minimal_face: minimal,
+            }],
+        };
+        let packet =
+            RenderPacket::from_tree(240.0, 240.0, 1.0, ThemeMode::Dark, (0, 0), &tree(false));
+        let full = renderer
+            .render_to_frame(&gpu, &packet, None)
+            .expect("WARP render");
+        let packet =
+            RenderPacket::from_tree(240.0, 240.0, 1.0, ThemeMode::Dark, (0, 0), &tree(true));
+        let minimal = renderer
+            .render_to_frame(&gpu, &packet, None)
+            .expect("WARP render");
+        let mut diff = 0usize;
+        for y in 22..39u32 {
+            for x in 105..136u32 {
+                let a = full.pixel_bgra(x, y).expect("pixel");
+                let b = minimal.pixel_bgra(x, y).expect("pixel");
+                if a.0.abs_diff(b.0) > 8 || a.1.abs_diff(b.1) > 8 || a.2.abs_diff(b.2) > 8 {
+                    diff += 1;
+                }
+            }
+        }
+        assert!(
+            diff > 40,
+            "數字視窗僅與極簡表面相差 {diff} 個像素——1–12 數字可能未繪製"
         );
     }
 

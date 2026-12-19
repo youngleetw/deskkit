@@ -10,14 +10,15 @@ use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::OsStringExt;
 
 use windows::Win32::Foundation::{
-    COLORREF, GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    COLORREF, GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateRoundRectRgn, CreateSolidBrush,
-    DEFAULT_CHARSET, DEFAULT_GUI_FONT, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_SINGLELINE,
-    DT_VCENTER, DeleteObject, DrawTextW, FF_DONTCARE, FW_NORMAL, FillRect, GetStockObject, HFONT,
-    InvalidateRect, OUT_DEFAULT_PRECIS, SelectClipRgn, SelectObject, SetBkMode, SetTextColor,
+    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateRoundRectRgn,
+    CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_GUI_FONT, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS,
+    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FW_NORMAL,
+    FW_SEMIBOLD, FillRect, FrameRect, GetStockObject, HFONT, InvalidateRect, MapWindowPoints,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectClipRgn, SelectObject, SetBkMode, SetTextColor,
     SetWindowRgn, TRANSPARENT,
 };
 use windows::Win32::System::DataExchange::{
@@ -29,7 +30,7 @@ use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    EnableWindow, GetFocus, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -40,8 +41,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow,
     SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
     WM_CLOSE, WM_COMMAND, WM_DRAWITEM, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE,
-    WM_SETFONT, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
-    WS_EX_TOPMOST, WS_POPUPWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_EX_TOPMOST, WS_POPUPWINDOW,
+    WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -55,6 +56,8 @@ const ID_BTN_CANCEL: usize = 2; // IDCANCEL
 const ID_BTN_BROWSE: usize = 2002;
 const ID_BTN_FOLDER: usize = 2003;
 const ID_LABEL_ERROR: usize = 2004;
+/// 自繪標題列的圓形關閉鈕（✕）：點擊即關閉輸入框。
+const ID_BTN_CLOSE: usize = 2005;
 /// `WM_CTLCOLORSTATIC`：靜態文字控制項繪製前向父視窗詢問顏色。
 const WM_CTLCOLOREDIT: u32 = 0x0133;
 const WM_CTLCOLORBTN: u32 = 0x0135;
@@ -88,6 +91,10 @@ const BUTTON_LIGHT_PRESSED_BGR: u32 = 0x00D6_D1D0;
 const BUTTON_DARK_BGR: u32 = 0x003C_3837;
 const BUTTON_DARK_HOVER_BGR: u32 = 0x004E_4A49;
 const BUTTON_DARK_PRESSED_BGR: u32 = 0x0064_6160;
+/// 輸入框髮絲邊框（1 DIP）：`surface_border` 白 α=0.82（淺）／0.18（深）疊加面板色
+/// （對應 `DESIGN_SYSTEM.md`，`0x00BBGGRR`）。
+const BORDER_LIGHT_BGR: u32 = 0x00FF_FFFE;
+const BORDER_DARK_BGR: u32 = 0x0049_4645;
 /// 對話框視窗圓角半徑（DIP，與管理中心面板一致）。
 const DIALOG_CORNER_RADIUS_DIP: i32 = 16;
 /// 按鈕圓角半徑（DIP）。
@@ -298,6 +305,8 @@ struct NoteDialogState {
     light: Option<LightBrushes>,
     /// 自繪按鈕狀態（建立順序；對話框銷毀後釋放，見 [`create_dialog_button`]）
     buttons: Vec<*mut ButtonPaint>,
+    /// 自繪標題列的字型（建立視窗後依 DPI 建立；預設空控制代碼，輸入框銷毀時一併釋放）
+    title_font: HFONT,
     /// 啟動器輸入框的額外狀態（一般輸入框為 `None`）
     launch: Option<LaunchDialogState>,
 }
@@ -808,19 +817,32 @@ pub fn show_launch_target_dialog(dark_mode: bool, validator: LaunchValidator) ->
         deskkit_common::ui_copy::LAUNCHER_ADD_TITLE,
         "",
         deskkit_common::ui_copy::LAUNCHER_ADD_CONFIRM,
+        deskkit_common::ui_copy::LAUNCHER_ADD_CANCEL,
+        deskkit_common::ui_copy::LAUNCHER_ADD_PLACEHOLDER,
         dark_mode,
         Some(validator),
     )
 }
 
-/// 彈出非常駐 Windows 標準 `EDIT` 輸入視窗（完整支援中文 IME、選取與 Enter/Esc），送出後立即銷毀釋放全部資源。
+/// 彈出非常駐待辦輸入框（便條卡面「+」鈕）：`owner_hwnd` 為觸發小工具的視窗（0 = 螢幕置中）、
+/// `dark_mode` 由呼叫端依系統主題決定；用詞取 `deskkit_common::ui_copy` 常數。完整支援中文 IME、
+/// 選取與 Enter/Esc，送出或取消後立即銷毀釋放全部資源。
 #[must_use]
-pub fn show_note_input_dialog(title: &str) -> Option<String> {
-    show_text_input_dialog(0, title, "", "新增 (Enter)", false)
+pub fn show_note_input_dialog(owner_hwnd: isize, dark_mode: bool) -> Option<String> {
+    text_input_dialog_impl(
+        owner_hwnd,
+        deskkit_common::ui_copy::NOTE_ADD_TITLE,
+        "",
+        deskkit_common::ui_copy::NOTE_ADD_CONFIRM,
+        deskkit_common::ui_copy::NOTE_ADD_CANCEL,
+        deskkit_common::ui_copy::NOTE_ADD_PLACEHOLDER,
+        dark_mode,
+        None,
+    )
 }
 
-/// 彈出 DPI 感知的非常駐文字輸入視窗（支援預填文字、自訂送出按鈕文案、父視窗置中與深色標題列），
-/// 適用於新增待辦、建立自訂類別或重新命名既有類別；送出或取消後立即銷毀釋放全部資源。
+/// 彈出 DPI 感知的非常駐文字輸入視窗（支援預填文字、自訂送出按鈕文案、擁有者視窗置中、
+/// 自繪標題列與深色模式），適用於建立自訂類別或重新命名既有類別；送出或取消後立即銷毀釋放全部資源。
 #[must_use]
 pub fn show_text_input_dialog(
     owner_hwnd: isize,
@@ -834,19 +856,23 @@ pub fn show_text_input_dialog(
         title,
         initial_text,
         confirm_label,
+        deskkit_common::ui_copy::LABEL_CANCEL,
+        "",
         dark_mode,
         None,
     )
 }
 
-/// 文字輸入框本體；`launch` 有值時為啟動器輸入框（選擇檔案／資料夾按鈕、提示文字、背景驗證與
-/// 輸入框下方的原因文字）。
-#[allow(clippy::too_many_lines)]
+/// 文字輸入框本體；`cancel_label` 為取消按鈕文案、`placeholder` 為輸入框空白時的提示文字（空字串＝不提示）；
+/// `launch` 有值時為啟動器輸入框（選擇檔案／資料夾按鈕、背景驗證與輸入框下方的原因文字）。
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn text_input_dialog_impl(
     owner_hwnd: isize,
     title: &str,
     initial_text: &str,
     confirm_label: &str,
+    cancel_label: &str,
+    placeholder: &str,
     dark_mode: bool,
     launch: Option<LaunchValidator>,
 ) -> Option<String> {
@@ -872,6 +898,7 @@ fn text_input_dialog_impl(
             dark: if dark_mode { DarkBrushes::new() } else { None },
             light: if dark_mode { None } else { LightBrushes::new() },
             buttons: Vec::new(),
+            title_font: HFONT::default(),
             launch: launch.map(|validator| LaunchDialogState {
                 validator,
                 error_hwnd: HWND::default(),
@@ -893,7 +920,7 @@ fn text_input_dialog_impl(
             WS_EX_TOPMOST,
             NOTE_DIALOG_CLASS,
             PCWSTR(title_w.as_ptr()),
-            WS_POPUPWINDOW | WS_CAPTION | WS_SYSMENU,
+            WS_POPUPWINDOW,
             0,
             0,
             400,
@@ -931,11 +958,11 @@ fn text_input_dialog_impl(
             i32::try_from(scaled).unwrap_or(dip)
         };
 
-        // 啟動器輸入框較寬、多一行原因文字與兩顆選擇按鈕
+        // 啟動器輸入框較寬、多一行原因文字與兩顆選擇按鈕；無標準標題列，頂部為 44 DIP 自繪標題區
         let dlg_w = scale(if is_launch { 470 } else { 420 });
-        let dlg_h = scale(if is_launch { 178 } else { 146 });
+        let dlg_h = scale(if is_launch { 164 } else { 144 });
         let edit_w = if is_launch { 422 } else { 372 };
-        let buttons_y = if is_launch { 84 } else { 60 };
+        let buttons_y = if is_launch { 116 } else { 96 };
         let (ok_x, ok_width, cancel_x, cancel_w_dip) = if is_launch {
             (262, 88, 358, 80)
         } else {
@@ -1005,19 +1032,39 @@ fn text_input_dialog_impl(
             custom_font
         };
 
+        // 自繪標題列字型：Segoe UI semi-bold 15 DIP（`WM_PAINT` 使用；輸入框銷毀時一併釋放）
+        let title_font = CreateFontW(
+            -scale(15),
+            0,
+            0,
+            0,
+            i32::try_from(FW_SEMIBOLD.0).unwrap_or(600),
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
+            w!("Segoe UI"),
+        );
+        (*state_ptr).title_font = title_font;
+
+        // 扁平輸入框：無系統凹陷邊（`WS_EX_CLIENTEDGE`）與系統框線（`WS_BORDER`），
+        // 1 DIP 髮絲邊框由對話框 `WM_PAINT` 繪製（見 `draw_dialog_chrome`）
         if let Ok(edit) = CreateWindowExW(
-            WS_EX_CLIENTEDGE,
+            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE::default(),
             w!("EDIT"),
             PCWSTR::null(),
             WS_CHILD
                 | WS_VISIBLE
-                | WS_BORDER
                 | WS_TABSTOP
                 | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
                     u32::try_from(ES_AUTOHSCROLL).unwrap_or(0),
                 ),
             scale(16),
-            scale(18),
+            scale(52),
             scale(edit_w),
             scale(30),
             Some(hwnd),
@@ -1033,8 +1080,8 @@ fn text_input_dialog_impl(
                 let _ = SetWindowTextW(edit, PCWSTR(init_w.as_ptr()));
                 let _ = SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
             }
-            if is_launch {
-                let cue = HSTRING::from(ui_copy::LAUNCHER_ADD_PLACEHOLDER);
+            if !placeholder.is_empty() {
+                let cue = HSTRING::from(placeholder);
                 let _ = SendMessageW(
                     edit,
                     EM_SETCUEBANNER,
@@ -1056,7 +1103,7 @@ fn text_input_dialog_impl(
                 PCWSTR::null(),
                 WS_CHILD | WS_VISIBLE,
                 scale(17),
-                scale(54),
+                scale(88),
                 scale(edit_w),
                 scale(20),
                 Some(hwnd),
@@ -1119,11 +1166,6 @@ fn text_input_dialog_impl(
             }
         }
 
-        let cancel_label = if is_launch {
-            ui_copy::LAUNCHER_ADD_CANCEL
-        } else {
-            "取消 (Esc)"
-        };
         let _ = create_dialog_button(
             hwnd,
             hinstance.into(),
@@ -1134,6 +1176,23 @@ fn text_input_dialog_impl(
             scale(cancel_w_dip),
             scale(32),
             scale(BUTTON_CORNER_RADIUS_DIP),
+            button_font,
+            false,
+            false,
+            &mut *state_ptr,
+        );
+
+        // 自繪標題列的圓形關閉鈕（✕）：與其他按鈕同款式樣，點擊即關閉輸入框（替代標準標題列的 ✕）
+        let _ = create_dialog_button(
+            hwnd,
+            hinstance.into(),
+            ID_BTN_CLOSE,
+            "✕",
+            dlg_w - scale(16) - scale(30),
+            scale(7),
+            scale(30),
+            scale(30),
+            scale(15),
             button_font,
             false,
             false,
@@ -1152,12 +1211,40 @@ fn text_input_dialog_impl(
         }
 
         let mut msg = MSG::default();
+        let mut last_focus = GetFocus();
         while !(*state_ptr).done && GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
-            if dialog_key(hwnd, (*state_ptr).edit_hwnd, &msg) {
-                continue;
+            if !dialog_key(hwnd, (*state_ptr).edit_hwnd, &msg) {
+                let _ = TranslateMessage(&raw const msg);
+                DispatchMessageW(&raw const msg);
             }
-            let _ = TranslateMessage(&raw const msg);
-            DispatchMessageW(&raw const msg);
+            // 焦點改變時重繪輸入框髮絲邊框（取得焦點＝強調色框、失去焦點＝surface_border）
+            let focus = GetFocus();
+            if focus != last_focus {
+                last_focus = focus;
+                let edit = (*state_ptr).edit_hwnd;
+                let mut erc = RECT::default();
+                if !edit.0.is_null() && GetWindowRect(edit, &raw mut erc).is_ok() {
+                    // 輸入框兩對角轉至父視窗客戶座標（螢幕座標＝`None` 來源）；髮絲框擴張一圈 1 DIP
+                    let mut pts = [
+                        POINT {
+                            x: erc.left,
+                            y: erc.top,
+                        },
+                        POINT {
+                            x: erc.right,
+                            y: erc.bottom,
+                        },
+                    ];
+                    let _ = MapWindowPoints(None, Some(hwnd), &mut pts);
+                    let crec = RECT {
+                        left: pts[0].x - 1,
+                        top: pts[0].y - 1,
+                        right: pts[1].x + 1,
+                        bottom: pts[1].y + 1,
+                    };
+                    let _ = InvalidateRect(Some(hwnd), Some(&raw const crec), false);
+                }
+            }
         }
 
         let result = (*state_ptr).submitted.take();
@@ -1170,6 +1257,7 @@ fn text_input_dialog_impl(
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
         // 釋放自繪按鈕狀態（按鈕已隨視窗銷毀；字型於下方釋放）
+        let title_font = (*state_ptr).title_font;
         for ptr in std::mem::take(&mut (*state_ptr).buttons) {
             if !ptr.is_null() {
                 drop(Box::from_raw(ptr));
@@ -1177,6 +1265,9 @@ fn text_input_dialog_impl(
         }
         if !custom_font.0.is_null() {
             let _ = DeleteObject(custom_font.into());
+        }
+        if !title_font.0.is_null() {
+            let _ = DeleteObject(title_font.into());
         }
         // 也釋放深色／淺色模式的筆刷（視窗已銷毀）
         drop(Box::from_raw(state_ptr));
@@ -1301,6 +1392,11 @@ unsafe extern "system" fn note_dialog_wnd_proc(
                         return LRESULT(0);
                     }
                 }
+                WM_PAINT => {
+                    if draw_dialog_chrome(hwnd, state) {
+                        return LRESULT(0);
+                    }
+                }
                 WM_COMMAND => {
                     if let Some(result) = handle_dialog_command(hwnd, state, wparam) {
                         return result;
@@ -1315,6 +1411,109 @@ unsafe extern "system" fn note_dialog_wnd_proc(
         }
 
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// 對話框的自繪裝飾：標題文字（頂部自繪標題區，無標準標題列）與輸入框 1 DIP 髮絲邊框
+/// （取得焦點＝強調色框、失去焦點＝`surface_border`）。由 [`note_dialog_wnd_proc`] 的
+/// `WM_PAINT` 呼叫；視窗背景已由 `WM_ERASEBKGND` 以面板筆刷填滿。
+///
+/// # Safety
+/// `hwnd` 必須是有效的輸入框視窗；`state` 必須與對話框同生命期。
+unsafe fn draw_dialog_chrome(hwnd: HWND, state: &NoteDialogState) -> bool {
+    // SAFETY: `BeginPaint`／`EndPaint` 成對取得並驗證更新區域；GDI 選入物件於繪製後還原、筆刷用畢釋放。
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &raw mut ps);
+        let dark = state.dark.is_some();
+        let dpi = {
+            let d = GetDpiForWindow(hwnd);
+            if d == 0 { 96 } else { d }
+        };
+        let scale = |dip: i32| -> i32 {
+            let scaled = (i64::from(dip) * i64::from(dpi) + 48)
+                .div_euclid(96)
+                .clamp(1, i64::from(i32::MAX));
+            i32::try_from(scaled).unwrap_or(dip)
+        };
+        // 標題文字：Segoe UI semi-bold、置於頂部標題區；文字取自視窗名稱
+        //（`CreateWindowExW` 仍保留名稱，即使沒有標準標題列）
+        if !state.title_font.0.is_null() {
+            let len = GetWindowTextLengthW(hwnd);
+            if len > 0 {
+                let cap = usize::try_from(len).unwrap_or(0).saturating_add(1);
+                let mut buf = vec![0u16; cap];
+                let copied = GetWindowTextW(hwnd, &mut buf);
+                let mut wr = RECT::default();
+                let title_right = if GetWindowRect(hwnd, &raw mut wr).is_ok() {
+                    (wr.right - wr.left) - scale(56)
+                } else {
+                    scale(364)
+                };
+                let mut rc = RECT {
+                    left: scale(16),
+                    top: scale(8),
+                    right: title_right.max(scale(16)),
+                    bottom: scale(36),
+                };
+                let _ = SetTextColor(
+                    hdc,
+                    COLORREF(if dark { DARK_TEXT_BGR } else { TEXT_LIGHT_BGR }),
+                );
+                let _ = SetBkMode(hdc, TRANSPARENT);
+                let old_font = SelectObject(hdc, state.title_font.into());
+                let _ = DrawTextW(
+                    hdc,
+                    &mut buf[..usize::try_from(copied).unwrap_or(0)],
+                    &raw mut rc,
+                    DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                );
+                let _ = SelectObject(hdc, old_font);
+            }
+        }
+        // 輸入框髮絲邊框：畫在輸入框外圍一圈 1 DIP（子控制項重繪不會蓋到）；取得焦點時改用強調色
+        let edit = state.edit_hwnd;
+        if !edit.0.is_null() {
+            let mut erc = RECT::default();
+            if GetWindowRect(edit, &raw mut erc).is_ok() {
+                // 輸入框兩對角轉至父視窗客戶座標（螢幕座標＝`None` 來源）；髮絲框畫在輸入框外圍一圈
+                let mut pts = [
+                    POINT {
+                        x: erc.left,
+                        y: erc.top,
+                    },
+                    POINT {
+                        x: erc.right,
+                        y: erc.bottom,
+                    },
+                ];
+                let _ = MapWindowPoints(None, Some(hwnd), &mut pts);
+                let crec = RECT {
+                    left: pts[0].x - 1,
+                    top: pts[0].y - 1,
+                    right: pts[1].x + 1,
+                    bottom: pts[1].y + 1,
+                };
+                let color = if GetFocus() == edit {
+                    if dark {
+                        ACCENT_DARK_BGR
+                    } else {
+                        ACCENT_LIGHT_BGR
+                    }
+                } else if dark {
+                    BORDER_DARK_BGR
+                } else {
+                    BORDER_LIGHT_BGR
+                };
+                let brush = CreateSolidBrush(COLORREF(color));
+                if !brush.is_invalid() {
+                    let _ = FrameRect(hdc, &raw const crec, brush);
+                    let _ = DeleteObject(brush.into());
+                }
+            }
+        }
+        let _ = EndPaint(hwnd, &raw const ps);
+        true
     }
 }
 
@@ -1357,6 +1556,10 @@ unsafe fn handle_dialog_command(
             return Some(LRESULT(0));
         }
         if cmd_id == ID_BTN_CANCEL {
+            state.done = true;
+            return Some(LRESULT(0));
+        }
+        if cmd_id == ID_BTN_CLOSE {
             state.done = true;
             return Some(LRESULT(0));
         }
@@ -1900,6 +2103,29 @@ preferred_interval_ms = 60000
         let validator: LaunchValidator =
             std::sync::Arc::new(|_| Err(deskkit_common::ui_copy::LAUNCHER_ERR_SCRIPT.to_string()));
         assert!(show_launch_target_dialog(dark, validator).is_none());
+        assert!(driver.join().is_ok());
+    }
+
+    /// 手動預覽：在螢幕上顯示待辦輸入框約 4 秒（深色、空白輸入框顯示提示文字），供截圖檢查
+    /// 自繪標題列、✕ 關閉鈕與輸入框髮絲邊框。設定 `DESKKIT_PREVIEW_LIGHT=1` 時為淺色。
+    /// `cargo test -p deskkit-desktop note_dialog_preview -- --ignored`
+    #[test]
+    #[ignore = "會在螢幕上顯示輸入框"]
+    fn note_dialog_preview() {
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+        let dark = std::env::var_os("DESKKIT_PREVIEW_LIGHT").is_none();
+        let driver = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            // SAFETY: 以類別名稱找到本測試開啟的輸入框，只投遞關閉訊息（跨執行緒安全）。
+            unsafe {
+                let Ok(dialog) = FindWindowW(NOTE_DIALOG_CLASS, PCWSTR::null()) else {
+                    return;
+                };
+                std::thread::sleep(std::time::Duration::from_millis(4_000));
+                let _ = PostMessageW(Some(dialog), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        });
+        assert!(show_note_input_dialog(0, dark).is_none());
         assert!(driver.join().is_ok());
     }
 }

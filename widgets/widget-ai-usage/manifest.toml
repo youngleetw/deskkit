@@ -1,10 +1,10 @@
 [widget]
 id = "com.deskkit.ai-usage"
 name = "AI 使用量"
-version = "0.5.0"
+version = "0.6.0"
 min_host_version = "0.7.0"
 wit_version = "0.4.0"
-sizes = ["small_2x2", "medium_4x2", "large_4x4"]
+sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
 description = "登入後顯示 Codex、Claude、Gemini 與 OpenRouter 官方的已用量、剩餘量與重置時間"
 author = "DeskKit Official"
@@ -20,21 +20,6 @@ host_actions = ["ai.usage"]
 [refresh]
 mode = "on_wakeup"
 preferred_interval_ms = 60000
-
-[[config]]
-key = "view_mode"
-label = "顯示版面"
-description = "「單一服務」顯示一個服務的 5 小時與每週額度（卡片右上角可切換服務）；「全部並列」每個服務一列"
-type = "choice"
-default = "focus"
-
-[[config.options]]
-value = "focus"
-label = "單一服務"
-
-[[config.options]]
-value = "overview"
-label = "全部並列"
 
 [[config]]
 key = "metric_mode"
@@ -54,7 +39,7 @@ label = "已用量"
 [[config]]
 key = "active_provider"
 label = "預設顯示的服務"
-description = "「單一服務」版面一開始顯示的服務"
+description = "2×2 小卡片顯示哪個服務；較大的卡片最多同時顯示 3 個已啟用的服務，不使用此設定"
 type = "choice"
 default = "codex"
 
@@ -117,7 +102,7 @@ id = "next_provider"
 mirrors_setting = "active_provider"
 label = "切換服務"
 button_label = "切換"
-description = "在已顯示的服務之間切換"
+description = "在 2×2 小卡片顯示的服務之間切換；較大的卡片一次顯示多個服務，不需要切換"
 
 [[actions]]
 id = "login_codex"

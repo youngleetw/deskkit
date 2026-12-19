@@ -13,7 +13,7 @@
 [![Native](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Direct2D-orange?style=flat-square&logo=rust&logoColor=white)](#為什麼選擇-deskkit)
 [![License](https://img.shields.io/badge/License-Apache%202.0-34C759?style=flat-square)](./LICENSE)
 
-[立即安裝](#快速安裝) · [v0.6.0 新功能](#v060-新功能) · [畫面預覽](#產品畫面) · [內建小工具](#內建-22-款小工具) · [未來規劃](./docs/FUTURE_PLAN.md) · [小工具開發](./docs/WIDGET_DEVELOPMENT.md)
+[立即安裝](#快速安裝) · [v0.8.0 新功能](#v080-新功能) · [畫面預覽](#產品畫面) · [內建小工具](#內建-22-款小工具) · [未來規劃](./docs/FUTURE_PLAN.md) · [小工具開發](./docs/WIDGET_DEVELOPMENT.md)
 
 </div>
 
@@ -53,6 +53,22 @@
     </td>
   </tr>
 </table>
+
+---
+
+## v0.8.0 新功能
+
+| | |
+| :-- | :-- |
+| **管理中心重新設計** | 側邊欄簡化為「小工具」「外觀」「系統」三組；「情境」「堆疊」「通知」預設收合；色彩與字重對齊設計系統，高對比模式全部使用系統色彩。 |
+| **AI 使用量：四家供應商、三帳號並列** | 新增 Gemini（Antigravity OAuth）與 OpenRouter（API 權杖、永不逾期）。`4×2`、`4×4` 與 `6×4` 尺寸同時顯示最多三個已登入帳號的 5 小時與每週額度；新增 `6×4` 尺寸。 |
+| **待辦雲端同步** | Google 工作、Microsoft To Do 與 iCloud 提醒事項：雲端項目接在本機項目之後顯示，勾選即樂觀更新並回寫帳號；提供立即同步與帳號管理。 |
+| **快捷動作音量拖曳** | 預設輸出裝置的音量條按住即可拖曳調整，拖曳中顯示百分比。 |
+| **時鐘表面升級** | 「指針」風格一律顯示外環（高對比加粗）；完整表面顯示 1–12 數字；純數字時間真正置中。 |
+| **排版與右鍵修正** | 停用或解除安裝的小工具位置保存在獨立的「休眠位置」表，重新啟用、復原解除安裝或重新啟動後回到原位；左鍵按住或拖曳中按右鍵不再被吞掉，全部 22 款小工具一律顯示右鍵選單。 |
+| **Codex 登入更穩定** | 授權等待上限 180 → 600 秒（與官方 Codex CLI 一致），並新增回呼診斷記錄。 |
+
+> 0.8.0 的全部變更見 [CHANGELOG](./CHANGELOG.md)；已通過自動化測試與離屏預覽，多項修正已在實體硬體驗證，進度見 [ROADMAP](./docs/ROADMAP_AND_PROGRESS.md)。
 
 ---
 
@@ -116,7 +132,7 @@ irm https://github.com/youngleetw/deskkit/releases/latest/download/bootstrap.ps1
 
 **免安裝**：從 [Releases](https://github.com/youngleetw/deskkit/releases/latest) 下載 `DeskKit-<版本>-windows-x64.zip`，解壓縮後雙擊 `deskkit-app.exe`。要加入開始功能表、開機啟動與 `.dkwidget` 檔案關聯，再執行資料夾內的 `install.ps1`。
 
-> 執行檔目前**尚未數位簽章**，初次執行時 SmartScreen 可能提示；可用同頁的 `.sha256` 核對檔案。之後的版本可直接在管理中心「套件與診斷 › 軟體更新」安裝。可從「設定 → 應用程式 → DeskKit」移除。
+> 執行檔目前**尚未數位簽章**，初次執行時 SmartScreen 可能提示；可用同頁的 `.sha256` 核對檔案。之後的版本可直接在管理中心「系統 › 軟體更新」安裝。可從「設定 → 應用程式 → DeskKit」移除。
 
 ---
 

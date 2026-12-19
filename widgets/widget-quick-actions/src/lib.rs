@@ -1,8 +1,8 @@
 //! 官方內建小工具：音量控制與多輸出裝置混音器（Apple 控制中心風格）。
 //!
 //! 嚴格受 `manifest.toml` 權限控管：讀取 `audio.volume`（開機時間屬於系統資訊，不在音量卡面上顯示），
-//! 並透過授權 `open_uri` 派發白名單內部音訊控制動作（調整主音量、調整特定輸出裝置音量、
-//! 靜音切換、鎖定螢幕、工作管理員）。
+//! 並透過授權 `open_uri` 派發白名單內部音訊控制動作（拖曳音量條直接設定主音量、
+//! 調整特定輸出裝置音量、靜音切換、鎖定螢幕、工作管理員）。
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
@@ -171,6 +171,62 @@ impl QuickActionsWidget {
         let _ = host_open_uri("deskkit-action://audio/toggle-mute");
         true
     }
+
+    /// 處理音量拖曳／點擊載荷：`pos:<rx>:<ry>`（rx／ry 為游標在 Button 矩形內的位置，
+    /// 0.0000–1.0000）。水平條以 rx 為音量軸；同一個值可能在同一幀抵達最多三次
+    /// （拖曳取樣、放開與純點擊），此處具冪等性。有裝置清單時直接設定選取
+    /// （跟隨 Windows 預設裝置）裝置的音量；無清單時回落系統主輸出。
+    fn set_volume_from_payload(&mut self, payload: Option<&str>) -> bool {
+        let Some(rest) = payload.and_then(|p| p.strip_prefix("pos:")) else {
+            return false;
+        };
+        let mut fields = rest.split(':');
+        let (Some(rx_raw), Some(_ry_raw)) = (fields.next(), fields.next()) else {
+            return false;
+        };
+        let Ok(rx) = rx_raw.parse::<f32>() else {
+            return false;
+        };
+        if !rx.is_finite() {
+            return false;
+        }
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        let pct = (rx.clamp(0.0, 1.0) * 100.0).round() as u8;
+        // 目標裝置與卡面主輸出相同：選取裝置（跟隨 Windows 預設裝置）；
+        // 與目前顯示狀態相比，相同的值不再派發（冪等）
+        let device_idx = if self.devices.is_empty() {
+            None
+        } else if self.selected_idx < self.devices.len() {
+            Some(self.selected_idx)
+        } else {
+            Some(0)
+        };
+        let (cur_pct, cur_muted) = match device_idx {
+            Some(i) => {
+                let dev = &self.devices[i];
+                (Some(dev.volume_pct), dev.muted)
+            }
+            None => (self.volume_pct, self.muted),
+        };
+        let changed = cur_pct != Some(pct) || (pct > 0 && cur_muted);
+        if !changed {
+            return false;
+        }
+        if let Some(i) = device_idx {
+            let dev = &mut self.devices[i];
+            dev.volume_pct = pct;
+            if pct > 0 {
+                dev.muted = false;
+            }
+        } else {
+            self.volume_pct = Some(pct);
+            if pct > 0 {
+                self.muted = false;
+            }
+        }
+        let _ = host_open_uri(&format!("deskkit-action://audio/set-volume?{pct}"));
+        true
+    }
 }
 
 impl Widget for QuickActionsWidget {
@@ -243,6 +299,13 @@ impl Widget for QuickActionsWidget {
             }
             _ => false,
         }
+    }
+
+    fn on_action_with_payload(&mut self, action_id: &str, payload: Option<&str>) -> bool {
+        if action_id == "volume_set" {
+            return self.set_volume_from_payload(payload);
+        }
+        self.on_action(action_id)
     }
 
     /// 6×4：左欄「弧形 + − / +」一組在標題下方垂直置中（見 [`QuickActionsWidget::tune_xlarge_flat`]）。
@@ -418,12 +481,23 @@ impl QuickActionsWidget {
         }
     }
 
+    /// 主輸出的全寬音量拖曳條：`volume_set` 拖曳鈕，按住拖曳或點擊即直接設定主音量（0–100%）。
     fn volume_bar(out: &ActiveOutput) -> UiNode {
-        UiNode::ProgressBar {
-            label: String::new(),
-            ratio: out.ratio,
-            value_text: String::new(),
-            color: out.color,
+        Self::volume_set_button(out.value_text.clone(), out.mute_icon)
+    }
+
+    /// `volume_set` 拖曳鈕：單欄格線包住按鈕，宿主以該 Button 的用戶端矩形收集拖曳取樣
+    /// （見 manifest 的 `drag = true`）；水平軸 rx 即音量軸（0.0000–1.0000 → 0–100%）。
+    fn volume_set_button(label: String, icon: &str) -> UiNode {
+        UiNode::Grid {
+            columns: 1,
+            gap: 0.0,
+            padding: 0.0,
+            children: vec![UiNode::Button {
+                action_id: "volume_set".to_string(),
+                label,
+                icon: Some(icon.to_string()),
+            }],
         }
     }
 
@@ -481,7 +555,8 @@ impl QuickActionsWidget {
         ]
     }
 
-    /// 前 `max_rows` 台裝置列；卡面大數字（或弧形儀表）呈現的那一台不在列上重複百分比。
+    /// 前 `max_rows` 台裝置列；卡面大數字（或弧形儀表）呈現的那一台不在列上重複百分比，
+    /// 其音量列即為 `volume_set` 拖曳條（見 [`QuickActionsWidget::device_row`]）。
     fn device_rows(&self, max_rows: usize) -> Vec<UiNode> {
         let hero_idx = if self.selected_idx < self.devices.len() {
             self.selected_idx
@@ -492,17 +567,20 @@ impl QuickActionsWidget {
             .iter()
             .take(max_rows)
             .enumerate()
-            .map(|(idx, dev)| Self::device_row(idx, dev, idx != hero_idx))
+            .map(|(idx, dev)| Self::device_row(idx, dev, idx != hero_idx, idx == hero_idx))
             .collect()
     }
 
-    /// 單一輸出裝置列：名稱 + 百分比、音量條，列尾只有一顆靜音鈕（音量以進度條呈現）。
+    /// 單一輸出裝置列：名稱 + 百分比、音量條，列尾只有一顆靜音鈕。
     ///
-    /// 音量條一律強調藍（顏色不拿來區分裝置）；目前使用中的裝置以名稱前的勾號與
-    /// 主色 600 名稱標示，其他裝置名稱為次要色、名稱前為裝置類型圖示。
-    /// 靜音時列尾按鈕為 `speaker_mute`、音量文字為警示紅「靜音」，未靜音為 `speaker`。
-    /// `show_value` 為假時（該裝置的音量已是卡面大數字）只列名稱、勾號與音量條，不重複百分比。
-    fn device_row(idx: usize, dev: &MixerDevice, show_value: bool) -> UiNode {
+    /// 非作用中列的音量條一律強調藍（顏色不拿來區分裝置）；作用中輸出列（`draggable`）
+    /// 的音量條為 `volume_set` 拖曳條——宿主的 `audio/set-volume` 只作用於預設裝置，
+    /// 因此拖曳條只放在與卡面主輸出相同的那一台。
+    /// 目前使用中的裝置以名稱前的勾號與主色 600 名稱標示，其他裝置名稱為次要色、
+    /// 名稱前為裝置類型圖示。靜音時列尾按鈕為 `speaker_mute`、音量文字為警示紅「靜音」，
+    /// 未靜音為 `speaker`。`show_value` 為假時（該裝置的音量已是卡面大數字）
+    /// 只列名稱、勾號與音量條，不重複百分比。
+    fn device_row(idx: usize, dev: &MixerDevice, show_value: bool, draggable: bool) -> UiNode {
         let (marker, marker_color, name_color, name_weight) = if dev.is_default {
             (
                 "checkmark",
@@ -545,6 +623,20 @@ impl QuickActionsWidget {
             padding: 0.0,
             children: header_children,
         };
+        let bar = if draggable {
+            Self::volume_set_button(Self::device_value_text(dev), mute_state_icon(dev.muted))
+        } else {
+            UiNode::ProgressBar {
+                label: String::new(),
+                ratio: if dev.muted {
+                    0.0
+                } else {
+                    f32::from(dev.volume_pct) / 100.0
+                },
+                value_text: String::new(),
+                color: SemanticColor::Accent,
+            }
+        };
         UiNode::HStack {
             gap: 10.0,
             padding: 0.0,
@@ -552,19 +644,7 @@ impl QuickActionsWidget {
                 UiNode::VStack {
                     gap: 0.0,
                     padding: 0.0,
-                    children: vec![
-                        header,
-                        UiNode::ProgressBar {
-                            label: String::new(),
-                            ratio: if dev.muted {
-                                0.0
-                            } else {
-                                f32::from(dev.volume_pct) / 100.0
-                            },
-                            value_text: String::new(),
-                            color: SemanticColor::Accent,
-                        },
-                    ],
+                    children: vec![header, bar],
                 },
                 icon_button(format!("toggle_mute:{idx}"), mute_state_icon(dev.muted)),
             ],
@@ -575,11 +655,7 @@ impl QuickActionsWidget {
     /// （按鈕無法上色，由文字傳達狀態）。
     fn row_value(dev: &MixerDevice) -> UiNode {
         UiNode::Text {
-            content: if dev.muted {
-                "靜音".to_string()
-            } else {
-                format!("{}%", dev.volume_pct)
-            },
+            content: Self::device_value_text(dev),
             size: 12.0,
             weight: 600,
             color: if dev.muted {
@@ -589,6 +665,16 @@ impl QuickActionsWidget {
             },
             tabular_nums: true,
             ellipsis: false,
+        }
+    }
+
+    /// 裝置列的音量文字（靜音顯示「靜音」、否則為百分比）；
+    /// 同時作為作用中列拖曳條按鈕的標籤。
+    fn device_value_text(dev: &MixerDevice) -> String {
+        if dev.muted {
+            "靜音".to_string()
+        } else {
+            format!("{}%", dev.volume_pct)
         }
     }
 
@@ -927,7 +1013,7 @@ mod tests {
             let flat = w
                 .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
                 .to_flat_nodes();
-            // 所有裝置的音量條同為強調藍
+            // 非作用中裝置列的音量條同為強調藍（作用中列的拖曳鈕見後續測試）
             assert!(flat.iter().all(|n| !matches!(
                 &n.kind,
                 deskkit_sdk::FlatNodeKind::ProgressBar { color, .. }
@@ -1030,16 +1116,29 @@ mod tests {
                 .collect()
         };
 
-        // 小／中尺寸：只有主輸出的 − / 靜音 / + 三顆圖示鈕
-        for size in [WidgetSize::Small2x2, WidgetSize::Medium4x2] {
-            assert_eq!(button_ids(size), ["vol_down", "toggle_mute", "vol_up"]);
-        }
+        // 小尺寸：主輸出音量拖曳條 + − / 靜音 / + 三顆圖示鈕（拖曳條在按鈕列上方）
+        assert_eq!(
+            button_ids(WidgetSize::Small2x2),
+            ["volume_set", "vol_down", "toggle_mute", "vol_up"]
+        );
+        // 中尺寸：拖曳條與大數字、按鈕列一起貼底（拖曳條維持原本進度條的位置）
+        assert_eq!(
+            button_ids(WidgetSize::Medium4x2),
+            ["vol_down", "toggle_mute", "vol_up", "volume_set"]
+        );
 
-        // 4x4 / 6x4：主輸出 − / +，每個輸出裝置一列只有一顆靜音鍵；鎖定電腦不上卡面
+        // 4x4 / 6x4：主輸出 − / +，作用中裝置列的音量拖曳條，
+        // 每個輸出裝置一列只有一顆靜音鍵；鎖定電腦不上卡面
         for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
             assert_eq!(
                 button_ids(size),
-                ["vol_down", "vol_up", "toggle_mute:0", "toggle_mute:1"]
+                [
+                    "vol_down",
+                    "vol_up",
+                    "volume_set",
+                    "toggle_mute:0",
+                    "toggle_mute:1"
+                ]
             );
         }
         // 不在卡面上的動作仍保留行為
@@ -1376,5 +1475,110 @@ mod tests {
         };
         assert!(w.on_telemetry(&batch));
         assert!(w.on_action("vol_up"));
+    }
+
+    /// 音量拖曳載荷：rx 為音量軸（0.0000–1.0000 → 0–100，四捨五入）；有裝置清單時
+    /// 直接寫入選取（Windows 預設）裝置，同一取樣重複送達具冪等性；
+    /// 靜音時拖曳回音量同時解除靜音。無清單時回落系統主輸出狀態。
+    #[test]
+    fn volume_set_drag_payload_sets_selected_device_and_is_idempotent() {
+        let mut w = QuickActionsWidget::default();
+        assert!(
+            w.on_init("audio_devices_state = d1|Realtek Audio|82|0|1;d2|AirPods Pro|55|1|0")
+                .is_ok()
+        );
+        // 水平拖曳：rx 為音量軸，寫入選取（預設）裝置 d1，其他裝置不受影響
+        assert!(w.on_action_with_payload("volume_set", Some("pos:0.5:0.5")));
+        assert_eq!(w.devices[0].volume_pct, 50);
+        assert_eq!(w.devices[1].volume_pct, 55);
+        // 同一取樣再次送達（拖曳取樣＋放開、或拖曳＋點擊）不產生狀態變化、不再派發
+        assert!(!w.on_action_with_payload("volume_set", Some("pos:0.5:0.5")));
+        // 小數取樣四捨五入至整數百分比
+        assert!(w.on_action_with_payload("volume_set", Some("pos:0.4567:0.5")));
+        assert_eq!(w.devices[0].volume_pct, 46);
+        // 端點：100 與 0
+        assert!(w.on_action_with_payload("volume_set", Some("pos:1:1")));
+        assert_eq!(w.devices[0].volume_pct, 100);
+        assert!(!w.on_action_with_payload("volume_set", Some("pos:1:1")));
+        assert!(w.on_action_with_payload("volume_set", Some("pos:0:0")));
+        assert_eq!(w.devices[0].volume_pct, 0);
+        // 超出範圍的 rx：宿主會鉗制，小工具再鉗制一次（1.5 → 100）
+        assert!(w.on_action_with_payload("volume_set", Some("pos:1.5:0")));
+        assert_eq!(w.devices[0].volume_pct, 100);
+        // 格式錯誤的載荷一律忽略
+        for bad in [
+            None,
+            Some("pos"),
+            Some("pos:abc:0.5"),
+            Some("pos:1"),
+            Some("pos::"),
+            Some("volume:0.5:0.5"),
+        ] {
+            assert!(!w.on_action_with_payload("volume_set", bad), "{bad:?}");
+        }
+        // 靜音狀態下拖曳回音量（pct > 0 同時解除靜音）
+        w.devices[0].volume_pct = 30;
+        w.devices[0].muted = true;
+        assert!(w.on_action_with_payload("volume_set", Some("pos:0.5:0.5")));
+        assert_eq!(w.devices[0].volume_pct, 50);
+        assert!(!w.devices[0].muted);
+        // 無裝置清單：回落系統主輸出狀態，同樣具冪等性
+        let mut bare = QuickActionsWidget::default();
+        assert!(bare.on_action_with_payload("volume_set", Some("pos:0.25:0.5")));
+        assert_eq!(bare.volume_pct, Some(25));
+        assert!(!bare.on_action_with_payload("volume_set", Some("pos:0.25:0.5")));
+    }
+
+    /// 主音量條在所有尺寸都是 `volume_set` 拖曳鈕（圖示跟隨靜音狀態）；
+    /// 4x4／6x4 只有作用中輸出列的音量條是拖曳鈕，其他列維持進度條。
+    #[test]
+    fn volume_bar_is_drag_button_at_all_sizes() {
+        let mut w = QuickActionsWidget::default();
+        assert!(
+            w.on_init("audio_devices_state = d1|Realtek Audio|82|0|1;d2|AirPods Pro|55|0|0")
+                .is_ok()
+        );
+        let volume_set_icons = |w: &QuickActionsWidget, size: WidgetSize| -> Vec<Option<String>> {
+            w.on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+                .to_flat_nodes()
+                .into_iter()
+                .filter_map(|n| match n.kind {
+                    deskkit_sdk::FlatNodeKind::Button {
+                        action_id, icon, ..
+                    } if action_id == "volume_set" => Some(icon),
+                    _ => None,
+                })
+                .collect()
+        };
+        let sizes = [
+            WidgetSize::Small2x2,
+            WidgetSize::Medium4x2,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ];
+        for size in sizes {
+            let icons = volume_set_icons(&w, size);
+            assert_eq!(icons.len(), 1, "{size:?}");
+            assert_eq!(icons[0].as_deref(), Some("speaker"), "{size:?}");
+        }
+        // 靜音狀態：各尺寸拖曳鈕圖示換成划線喇叭
+        assert!(w.on_action("toggle_mute"));
+        for size in sizes {
+            let icons = volume_set_icons(&w, size);
+            assert_eq!(icons[0].as_deref(), Some("speaker_mute"), "{size:?}");
+        }
+        // 4x4／6x4：非作用中裝置列維持進度條，拖曳鈕只有一顆
+        for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+            let flat = w
+                .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+                .to_flat_nodes();
+            assert_eq!(
+                flat.iter()
+                    .filter(|n| matches!(n.kind, deskkit_sdk::FlatNodeKind::ProgressBar { .. }))
+                    .count(),
+                1,
+                "{size:?}"
+            );
+        }
     }
 }

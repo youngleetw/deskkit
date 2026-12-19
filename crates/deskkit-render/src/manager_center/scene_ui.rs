@@ -18,7 +18,7 @@ use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows_numerics::Vector2;
 
 use super::{
-    ButtonKind, CARD_PAD, CONTROL_H, GROUP_GAP, HitId, HitZone, InlineEditState,
+    ButtonKind, CARD_PAD, CONTROL_H, CollapsibleGroup, GROUP_GAP, HitId, HitZone, InlineEditState,
     MANAGER_RADIUS_DIP, ManagerColors, ManagerHostEvent, ManagerUiState, PageCtx, PendingModal,
     ROW_H, ROW_H_CAPTION, SHEET_FOOTER_H, SHEET_MARGIN_Y, SHEET_PAD, SHEET_W, SheetGeom,
     TextPromptRequest, TextStyle, UNDO_REMOVAL_WINDOW, WindowRuntime, a11y, button_width,
@@ -341,7 +341,11 @@ pub(super) unsafe fn paint_scenes_group(
 ) -> Result<f32, RenderError> {
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        let top = page.group_header(ui_copy::SCENES_TITLE, y)?;
+        let top =
+            page.collapsible_header(ui_copy::SCENES_TITLE, CollapsibleGroup::Scenes, y, ui)?;
+        if ui.collapsed.collapsed(CollapsibleGroup::Scenes) {
+            return Ok(top + GROUP_GAP);
+        }
         let scenes = ui.scenes.view.scenes.clone();
         #[allow(clippy::cast_precision_loss)]
         let list_h = ROW_H_CAPTION * scenes.len().max(1) as f32;

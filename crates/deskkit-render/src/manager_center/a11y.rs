@@ -18,12 +18,13 @@ use super::gallery::{self, SidebarRow};
 use super::gallery_paint::{CAT_PILL_RADIUS, GALLERY_LIST_TOP, SEARCH_KEY, SEARCH_RADIUS};
 use super::tone_model::{SWATCH_DIAMETER, ToneTarget};
 use super::{
-    CARD_PAD, DESKTOP_TOGGLE_ROWS, HitId, HitZone, MANAGER_FIRST_WIDGET_TAB, MANAGER_HEIGHT_DIP,
-    MANAGER_TAB_GALLERY, MANAGER_WIDTH_DIP, ManagerConsentView, ManagerImportChoice,
-    ManagerUiState, SIDEBAR_LIST_BOTTOM_INSET, SIDEBAR_LIST_TOP, SIDEBAR_PILL_RADIUS,
-    SIDEBAR_ROW_H, SIDEBAR_WIDTH_DIP, STEPPER_H, SYS_NAV_LABELS, THEME_SEG_LABELS, TOGGLE_H,
-    TOGGLE_W, compute_max_content_scroll, compute_max_sidebar_scroll, is_sensitive_config_key,
-    manager_action_indices, sidebar_sys_y, size_label_zh, split_label_unit, theme_to_seg_index,
+    CARD_PAD, CollapsibleGroup, DESKTOP_TOGGLE_ROWS, HitId, HitZone, MANAGER_FIRST_WIDGET_TAB,
+    MANAGER_HEIGHT_DIP, MANAGER_TAB_GALLERY, MANAGER_WIDTH_DIP, ManagerConsentView,
+    ManagerImportChoice, ManagerUiState, SIDEBAR_LIST_BOTTOM_INSET, SIDEBAR_LIST_TOP,
+    SIDEBAR_PILL_RADIUS, SIDEBAR_ROW_H, SIDEBAR_WIDTH_DIP, STEPPER_H, SYS_NAV_LABELS,
+    THEME_SEG_LABELS, TOGGLE_H, TOGGLE_W, compute_max_content_scroll, compute_max_sidebar_scroll,
+    is_sensitive_config_key, manager_action_indices, sidebar_sys_y, size_label_zh,
+    split_label_unit, theme_to_seg_index,
 };
 use crate::focus::{FocusItem, FocusRect, sort_reading_order};
 
@@ -254,6 +255,7 @@ fn to_rect(r: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F) -> FocusRe
 #[allow(clippy::too_many_lines)]
 fn hit_key(hit: &HitId) -> String {
     match hit {
+        HitId::ToggleGroup(group) => format!("group:{group:?}"),
         HitId::CloseButton => "close".to_string(),
         HitId::MinimizeButton => "minimize".to_string(),
         HitId::MaximizeButton => "maximize".to_string(),
@@ -800,7 +802,7 @@ fn describe_system_toggle(ui: &ManagerUiState, hit: &HitId) -> Option<Descriptio
     })
 }
 
-/// 套件與診斷頁、歡迎說明與載入失敗列的按鈕。
+/// 「系統」頁、歡迎說明與載入失敗列的按鈕。
 #[allow(clippy::too_many_lines)]
 fn describe_package_button(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
     let busy = ui.busy_task.as_deref();
@@ -857,7 +859,7 @@ fn describe_package_button(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
             Description::button("結束安全模式", "載入所有暫停的小工具並結束安全模式")
         }
         HitId::RecoveryReviewWidgets => {
-            Description::button("逐一檢查…", "前往套件與診斷，逐一載入被暫停的小工具")
+            Description::button("逐一檢查…", "前往「系統」，逐一載入被暫停的小工具")
         }
         HitId::RecoveryLoadOthers => Description::button(
             "載入其餘小工具",
@@ -1132,6 +1134,28 @@ fn describe_tone_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description
     Some(d)
 }
 
+/// 「系統」頁可收合群組標題：名稱＝群組的可見標題，以 Toggle 狀態與說明文字
+/// 表達收合／展開（漸進式揭露群組，標題列整列可點）。
+fn describe_collapsible_group(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
+    let HitId::ToggleGroup(group) = hit else {
+        return None;
+    };
+    let collapsed = ui.collapsed.collapsed(*group);
+    let name = match group {
+        CollapsibleGroup::Scenes => deskkit_common::ui_copy::SCENES_TITLE,
+        CollapsibleGroup::Stacks => deskkit_common::ui_copy::MANAGER_STACKS_TITLE,
+        CollapsibleGroup::Notify => deskkit_common::ui_copy::MANAGER_NOTIFY_TITLE,
+        CollapsibleGroup::Installed => "已安裝",
+        CollapsibleGroup::Categories => "自訂類別",
+    };
+    let help = if collapsed {
+        "已收合；點擊標題展開"
+    } else {
+        "已展開；點擊標題收合"
+    };
+    Some(Description::toggle(name, help, !collapsed))
+}
+
 /// 命中區的名稱、角色與狀態。
 fn describe(ui: &ManagerUiState, hit: &HitId) -> Description {
     if let HitId::ThemeSeg(i) = hit {
@@ -1167,6 +1191,7 @@ fn describe(ui: &ManagerUiState, hit: &HitId) -> Description {
         .or_else(|| describe_stack_control(ui, hit))
         .or_else(|| describe_scene_control(ui, hit))
         .or_else(|| describe_notify_control(ui, hit))
+        .or_else(|| describe_collapsible_group(ui, hit))
         .unwrap_or_else(|| Description::button(hit_key(hit), ""))
 }
 
@@ -2278,7 +2303,8 @@ mod tests {
     use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
     use super::super::{
-        AutostartView, MANAGER_TAB_APPEARANCE, ManagerCenterInput, ManagerWidgetEntry,
+        AutostartView, MANAGER_TAB_APPEARANCE, MANAGER_TAB_PACKAGES, ManagerCenterInput,
+        ManagerWidgetEntry,
     };
     use super::*;
     use crate::focus::{TabDirection, next_tab_stop};
@@ -2542,7 +2568,7 @@ default = ""
         assert_eq!(item(&ui, "close").role, Role::Button);
         assert!(!item(&ui, "close").focusable);
         assert_eq!(item(&ui, "nav:0").role, Role::TabItem);
-        assert_eq!(item(&ui, "nav:0").name, "小工具庫");
+        assert_eq!(item(&ui, "nav:0").name, "小工具");
         assert_eq!(item(&ui, "nav:1").selected, Some(true));
         assert_eq!(item(&ui, "nav:3").name, "天氣");
         // 側邊欄的分組小標是文字（不可聚焦）
@@ -2701,6 +2727,72 @@ default = ""
         assert_eq!(tree.nodes[tree.hit_test(300.0, 80.0)].key, "w0:enabled");
         assert_eq!(tree.nodes[tree.hit_test(100.0, 200.0)].key, "nav:3");
         assert_eq!(tree.hit_test(-5.0, -5.0), 0);
+    }
+
+    #[test]
+    fn collapsible_group_headers_have_visible_names_and_toggle_state() {
+        // 「系統」頁可收合群組標題：UIA 名稱＝群組的可見標題（不再是內部鍵 `group:…`），
+        // Toggle 狀態與說明文字指出收合／展開
+        let mut ui = ManagerUiState::from_input(&input(), false, MANAGER_TAB_PACKAGES);
+        ui.hits = vec![
+            zone(
+                HitId::ToggleGroup(CollapsibleGroup::Scenes),
+                248.0,
+                100.0,
+                796.0,
+                124.0,
+            ),
+            zone(
+                HitId::ToggleGroup(CollapsibleGroup::Stacks),
+                248.0,
+                130.0,
+                796.0,
+                154.0,
+            ),
+            zone(
+                HitId::ToggleGroup(CollapsibleGroup::Notify),
+                248.0,
+                160.0,
+                796.0,
+                184.0,
+            ),
+            zone(
+                HitId::ToggleGroup(CollapsibleGroup::Installed),
+                248.0,
+                190.0,
+                796.0,
+                214.0,
+            ),
+            zone(
+                HitId::ToggleGroup(CollapsibleGroup::Categories),
+                248.0,
+                220.0,
+                796.0,
+                244.0,
+            ),
+        ];
+        refresh(&mut ui);
+        for (key, title, collapsed) in [
+            ("group:Scenes", "情境", true),
+            ("group:Stacks", "堆疊", true),
+            ("group:Notify", "通知", true),
+            ("group:Installed", "已安裝", false),
+            ("group:Categories", "自訂類別", false),
+        ] {
+            let it = item(&ui, key);
+            assert_eq!(it.name, title, "{key}");
+            assert_eq!(it.role, Role::Toggle, "{key}");
+            assert_eq!(it.toggled, Some(!collapsed), "{key}");
+            assert_eq!(
+                it.help,
+                if collapsed {
+                    "已收合；點擊標題展開"
+                } else {
+                    "已展開；點擊標題收合"
+                },
+                "{key}"
+            );
+        }
     }
 
     #[test]
@@ -2924,7 +3016,7 @@ default = ""
         let ui = gallery_page(true, 0.0);
         let tree = A11yTree::build(&ui.a11y_items, &tree_context(&ui, 1.0));
         let content = tree.find("content").expect("content");
-        assert_eq!(tree.nodes[content].name, "小工具庫");
+        assert_eq!(tree.nodes[content].name, "小工具");
         let search = tree.find(SEARCH_KEY).expect("search");
         assert_eq!(tree.nodes[search].role, NodeRole::Item(Role::Edit));
         assert_eq!(tree.nodes[search].parent, Some(content));

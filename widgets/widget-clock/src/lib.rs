@@ -82,7 +82,7 @@ enum ClockStyle {
     EditorialLunar,
     /// 圓形時鐘：完整表盤（分隔環、刻度與時／分／秒指針）由宿主畫師繪製
     AnalogFull,
-    /// 指針：極簡表面，僅指針與中心軸，無外環與刻度
+    /// 指針：極簡表面，僅外環、指針與中心軸，無刻度與數字
     AnalogHands,
     /// 純數字：只有大字體 HH:MM(:SS) 數字，無日期、無農曆、無其他裝飾
     Digits,
@@ -523,6 +523,14 @@ const XLARGE_DENSE_ROW_GAP: f32 = 14.0;
 /// 6x4 左欄主時間組底部光學補償空白的字級相對於主時間字級的比例（空白行高約 1.35 倍字級，
 /// 96 DIP 主時間時約補 24 DIP，抵銷數字上方行距造成的視覺重心偏低）。
 const XLARGE_OPTICAL_PAD_RATIO: f32 = 0.19;
+/// 純數字風格數字組底部光學補償空白的字級相對於主時間字級的比例（與
+/// [`XLARGE_OPTICAL_PAD_RATIO`] 同一原理：抵銷數字上方行距造成的視覺重心偏低；
+/// 比例較小是因為純數字組上下各有一個彈性間隔對稱夾持，只需補償行距偏移的一半）。
+const DIGITS_OPTICAL_PAD_RATIO: f32 = 0.10;
+/// 純數字風格加入光學補償空白行的主時間字級下限 (DIP)：文字節點的行高下限為 14 DIP，
+/// 空白行恆定把數字組抬高約 7 DIP；字級較小時數字重心偏移不足 3.5 DIP，補償反而過頭，
+/// 故低於此字級不補償（實測資料見 WARP 墨水重心的量測測試）。
+const DIGITS_PAD_MIN_HERO_SIZE: f32 = 55.0;
 /// 6x4 右欄小標「世界時鐘」與第一列城市之間的距離 (DIP)。
 const XLARGE_CAPTION_GAP: f32 = 10.0;
 
@@ -913,7 +921,14 @@ impl Widget for ClockWidget {
         }
 
         // 純數字風格：只剩大字體 HH:MM(:SS) 數字（12 小時制時 AM/PM 以小字接在數字後，
-        // 沿用既有慣例），無城市標題、無日期、無農曆；字級與字重沿用極簡大字風格慣例
+        // 沿用既有慣例），無城市標題、無日期、無農曆；字級與字重沿用極簡大字風格慣例。
+        // 水平：數字組置於兩側彈性間距的橫列中——兩個間距各自吸收一半剩餘空間、列間距與
+        // 內部間距互相抵銷，24 小時制單一數字與 12 小時制「數字 + AM/PM」都恰好整體落在
+        // 卡片中線（故不外包 `hero` 的尾端間距橫列：尾端間距會把整組推離中線）。
+        // 垂直：字級夠大時（≥ [`DIGITS_PAD_MIN_HERO_SIZE`]）在組底墊一行等比例空白，抵銷數字
+        // 上方行距造成的視覺重心偏低（同 6x4 經典風格 [`XLARGE_OPTICAL_PAD_RATIO`] 的原理）。
+        // 文字節點的行高下限為 14 DIP，空白行恆定把數字組抬高約 7 DIP：字級較小、重心偏移
+        // 不足 3.5 DIP 時補償反而會把數字推到中線之上，故 Small2x2 與 4x2 緊湊字級不補償。
         if self.style == ClockStyle::Digits {
             let twelve = !hero_suffix.is_empty();
             let (roomy, tight) = match ctx.size {
@@ -927,10 +942,51 @@ impl Widget for ClockWidget {
             } else {
                 roomy
             };
+            let mut center_row = vec![
+                UiNode::Spacer,
+                UiNode::Text {
+                    content: hero_time.clone(),
+                    size: hero_size,
+                    weight: if hero_size >= 64.0 { 300 } else { 400 },
+                    color: SemanticColor::Primary,
+                    tabular_nums: true,
+                    ellipsis: false,
+                },
+            ];
+            if twelve {
+                center_row.push(UiNode::Text {
+                    content: hero_suffix.clone(),
+                    size: (hero_size * 0.34).max(11.0),
+                    weight: 500,
+                    color: SemanticColor::Secondary,
+                    tabular_nums: false,
+                    ellipsis: false,
+                });
+            }
+            center_row.push(UiNode::Spacer);
+            let mut children = vec![
+                UiNode::Spacer,
+                UiNode::HStack {
+                    gap: 6.0,
+                    padding: 0.0,
+                    children: center_row,
+                },
+            ];
+            if hero_size >= DIGITS_PAD_MIN_HERO_SIZE {
+                children.push(UiNode::Text {
+                    content: " ".to_string(),
+                    size: (hero_size * DIGITS_OPTICAL_PAD_RATIO).round(),
+                    weight: 400,
+                    color: SemanticColor::Secondary,
+                    tabular_nums: false,
+                    ellipsis: false,
+                });
+            }
+            children.push(UiNode::Spacer);
             return UiNode::VStack {
                 gap: 0.0,
                 padding: 16.0,
-                children: vec![UiNode::Spacer, hero(hero_size), UiNode::Spacer],
+                children,
             };
         }
 
@@ -1124,7 +1180,7 @@ deskkit_sdk::export_widget!(ClockWidget);
 
 #[cfg(test)]
 mod tests {
-    use deskkit_sdk::{FlatNodeKind, ThemeMode};
+    use deskkit_sdk::{FlatNodeKind, FlatUiNode, ThemeMode};
 
     use super::*;
 
@@ -1628,13 +1684,13 @@ mod tests {
         }
     }
 
-    /// 純數字風格：只剩大字體數字（12 小時制時 AM/PM 以小字接在數字後），
-    /// 無城市標題、無日期、無農曆。
+    /// 純數字風格：只剩大字體數字（12 小時制時 AM/PM 以小字接在數字後），無城市標題、
+    /// 無日期、無農曆；數字組兩側各一個彈性間距水平置中，組底墊一行空白作垂直光學補償。
     #[test]
     fn digits_style_renders_only_the_time_digits() {
         // 2026-12-10 11:56:00 UTC = 台北 19:56:00
         let ts_ms = (20_797_u64 * 86_400 + 11 * 3_600 + 56 * 60) * 1_000;
-        let texts = |config: &str| -> Vec<String> {
+        let flat = |config: &str| -> Vec<FlatUiNode> {
             let mut clock = ClockWidget::default();
             assert!(clock.on_init(config).is_ok());
             assert!(clock.on_wakeup(ts_ms));
@@ -1645,9 +1701,15 @@ mod tests {
                     1.0,
                 ))
                 .to_flat_nodes()
+        };
+        let texts = |config: &str| -> Vec<String> {
+            flat(config)
                 .into_iter()
                 .filter_map(|n| match n.kind {
-                    FlatNodeKind::Text { content, .. } => Some(content),
+                    // 光學補償空白行的內容是純空白，不屬於數字
+                    FlatNodeKind::Text { content, .. } if !content.trim().is_empty() => {
+                        Some(content)
+                    }
                     _ => None,
                 })
                 .collect()
@@ -1667,5 +1729,64 @@ mod tests {
             texts("host_tz_offset_min = 480\ndisplay_style = digits\nshow_seconds = true"),
             ["19:56:00"]
         );
+
+        // 置中結構：根直列依序為「彈性間距、置中橫列、（大字級時的光學補償空白行）、彈性間距」；
+        // 橫列在數字組（12 小時制為數字與 AM/PM 兩則小字）兩側各有一個彈性間距。
+        // 4x2 24 小時制字級 64 ≥ [`DIGITS_PAD_MIN_HERO_SIZE`]：根直列含補償空白行共四個子節點
+        let nodes = flat("host_tz_offset_min = 480\ndisplay_style = digits");
+        let children_of = |parent: u32| -> Vec<&FlatUiNode> {
+            nodes.iter().filter(|n| n.parent == Some(parent)).collect()
+        };
+        let root_children = children_of(0);
+        assert_eq!(
+            root_children.len(),
+            4,
+            "根直列：間距、橫列、補償空白行、間距"
+        );
+        assert!(matches!(root_children[0].kind, FlatNodeKind::Spacer));
+        assert!(matches!(root_children[1].kind, FlatNodeKind::HStack));
+        assert!(matches!(
+            &root_children[2].kind,
+            FlatNodeKind::Text { content, .. } if content.trim().is_empty()
+        ));
+        assert!(matches!(root_children[3].kind, FlatNodeKind::Spacer));
+        let row_children = children_of(root_children[1].id);
+        assert_eq!(row_children.len(), 3, "橫列：間距、數字、間距");
+        assert!(matches!(row_children[0].kind, FlatNodeKind::Spacer));
+        assert!(matches!(row_children[2].kind, FlatNodeKind::Spacer));
+        assert!(matches!(
+            &row_children[1].kind,
+            FlatNodeKind::Text { content, .. } if content == "19:56"
+        ));
+
+        // 4x2 12 小時制字級 42 < [`DIGITS_PAD_MIN_HERO_SIZE`]：無補償空白行，根直列僅三個子節點
+        let nodes = flat("host_tz_offset_min = 480\ndisplay_style = digits\nuse_24h = false");
+        let root_children = nodes
+            .iter()
+            .filter(|n| n.parent == Some(0))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            root_children.len(),
+            3,
+            "根直列：間距、橫列、間距（小字級無補償空白行）"
+        );
+        assert!(matches!(root_children[0].kind, FlatNodeKind::Spacer));
+        assert!(matches!(root_children[1].kind, FlatNodeKind::HStack));
+        assert!(matches!(root_children[2].kind, FlatNodeKind::Spacer));
+        let row_children = nodes
+            .iter()
+            .filter(|n| n.parent == Some(root_children[1].id))
+            .collect::<Vec<_>>();
+        assert_eq!(row_children.len(), 4, "橫列：間距、數字、AM/PM、間距");
+        assert!(matches!(row_children[0].kind, FlatNodeKind::Spacer));
+        assert!(matches!(row_children[3].kind, FlatNodeKind::Spacer));
+        assert!(matches!(
+            &row_children[1].kind,
+            FlatNodeKind::Text { content, .. } if content == "07:56"
+        ));
+        assert!(matches!(
+            &row_children[2].kind,
+            FlatNodeKind::Text { content, .. } if content == "PM"
+        ));
     }
 }

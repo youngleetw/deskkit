@@ -1,4 +1,4 @@
-//! 「套件與診斷」→「軟體更新」卡片（`FP-24`）。
+//! 「系統」→「軟體更新」卡片（`FP-24`）。
 //!
 //! 管理中心只負責呈現：標題、說明、按鈕、進度與文案全由宿主依更新狀態產生（[`ManagerUpdateView`]，
 //! 文案來自 `deskkit_common::ui_copy`），管理中心每輪以版本號向宿主查詢（沒變時宿主不複製內容）。
@@ -114,7 +114,7 @@ pub struct ManagerUpdateView {
     pub activity: ManagerUpdateActivity,
     /// 視覺語氣
     pub tone: ManagerUpdateTone,
-    /// 側邊欄「套件與診斷」顯示藍點（有新版本）
+    /// 側邊欄「系統」顯示藍點（有新版本）
     pub badge: bool,
     /// 「自動檢查更新」是否開啟
     pub auto_check: bool,

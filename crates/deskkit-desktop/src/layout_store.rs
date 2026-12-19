@@ -137,6 +137,12 @@ pub struct PersistedLayout {
     /// 依多螢幕拓撲指紋儲存的小工具網格配置表
     #[serde(default)]
     pub monitor_layouts: HashMap<String, Vec<WidgetPlacement>>,
+    /// 目前不在桌面上的小工具位置（依實例鍵索引）：停用、解除安裝時位置搬進這裡，
+    /// 位置隨 id 走、不隨啟用清單——重新啟用、解除安裝後復原或重新安裝時由生成端
+    /// 找回原位；小工具回到桌面後其條目清除（見宿主 [`Self::monitor_layouts`] 的合併邏輯）。
+    /// 舊版版面檔沒有此欄位時視為空（向後相容）。
+    #[serde(default)]
+    pub dormant_placements: HashMap<String, WidgetPlacement>,
     /// 是否啟用 macOS Sonoma 行為：前景開啟應用程式視窗時自動柔和單色化小工具，回到桌面即恢復鮮明（`SC-16a`）
     #[serde(default)]
     pub sonoma_fade: bool,
@@ -191,6 +197,7 @@ impl Default for PersistedLayout {
             widget_sizes: HashMap::new(),
             widget_prefs: WidgetPreferences::default(),
             monitor_layouts: HashMap::new(),
+            dormant_placements: HashMap::new(),
             sonoma_fade: false,
             accent_follows_system: true,
             onboarding_completed: false,
