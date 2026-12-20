@@ -677,12 +677,12 @@ impl Widget for ClockWidget {
             .filter(|c| city_offset_at(c, ts) != self.local_offset_minutes)
             .collect();
 
-        // 標題：13 / 600 主色（彩色標題只留給行事曆）
+        // 標題：13 / 600 次要色（Quiet Glass Card Title；彩色標題只留給行事曆）
         let title = UiNode::Text {
             content: local_city.to_string(),
             size: 13.0,
             weight: 600,
-            color: SemanticColor::Primary,
+            color: SemanticColor::Secondary,
             tabular_nums: false,
             ellipsis: true,
         };
@@ -884,7 +884,7 @@ impl Widget for ClockWidget {
                     content: lunar_title,
                     size: if small { 12.0 } else { 13.0 },
                     weight: 600,
-                    color: SemanticColor::Primary,
+                    color: SemanticColor::Secondary,
                     tabular_nums: false,
                     ellipsis: true,
                 },
@@ -1239,7 +1239,7 @@ mod tests {
                 if content == "台北"
                     && (*size - 13.0).abs() < 0.01
                     && *weight == 600
-                    && *color == SemanticColor::Primary
+                    && *color == SemanticColor::Secondary
         )));
         assert!(flat.iter().any(|n| matches!(
             &n.kind,

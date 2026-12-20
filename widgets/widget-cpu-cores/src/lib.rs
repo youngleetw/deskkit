@@ -303,7 +303,7 @@ impl CpuCoresWidget {
             content: "處理器".to_string(),
             size: 13.0,
             weight: 600,
-            color: SemanticColor::Primary,
+            color: SemanticColor::Secondary,
             tabular_nums: false,
             ellipsis: true,
         }
@@ -488,7 +488,7 @@ impl CpuCoresWidget {
             padding: 0.0,
             children: vec![
                 UiNode::Spacer,
-                self.focus_number(40.0),
+                self.focus_number(36.0),
                 UiNode::caption(self.detail_caption(), 11.0, true),
                 UiNode::Spacer,
             ],
@@ -542,7 +542,7 @@ impl CpuCoresWidget {
         // 列數少時才放得下大字；列數多時整體負載併入說明列
         let roomy = rows.len() <= 4;
         if roomy {
-            children.push(self.focus_number(40.0));
+            children.push(self.focus_number(36.0));
         }
         children.push(UiNode::Spacer);
         children.push(UiNode::HStack {
@@ -615,7 +615,7 @@ impl CpuCoresWidget {
                             padding: 0.0,
                             children: title_line,
                         },
-                        self.focus_number(40.0),
+                        self.focus_number(36.0),
                         peak,
                     ],
                 },
@@ -1238,7 +1238,7 @@ mod tests {
         assert!(matches!(left_items[0], deskkit_sdk::FlatNodeKind::HStack));
         assert!(matches!(
             left_items[1],
-            deskkit_sdk::FlatNodeKind::Text { size, .. } if (*size - 40.0).abs() < f32::EPSILON
+            deskkit_sdk::FlatNodeKind::Text { size, .. } if (*size - 36.0).abs() < f32::EPSILON
         ));
         assert!(matches!(
             left_items[2],
@@ -1341,7 +1341,7 @@ mod tests {
                 _ => false,
             }
         }
-        let top = 13.0 * 1.25 + 40.0 * 1.25 + 14.0 + 2.0 * 2.0;
+        let top = 13.0 * 1.25 + 36.0 * 1.25 + 14.0 + 2.0 * 2.0;
         let grid: f32 = rows
             .iter()
             .map(|row| if labelled(row) { 30.0 } else { 16.0 })

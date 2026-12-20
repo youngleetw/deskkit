@@ -314,7 +314,7 @@ impl DiskActivityWidget {
             content: "磁碟活動".to_string(),
             size: 13.0,
             weight: 600,
-            color: SemanticColor::Primary,
+            color: SemanticColor::Secondary,
             tabular_nums: false,
             ellipsis: true,
         }
@@ -837,7 +837,7 @@ mod tests {
                     FlatNodeKind::Text {
                         content,
                         size,
-                        color: SemanticColor::Secondary,
+                        color: SemanticColor::Tertiary,
                         ..
                     } if content.starts_with("峰值 ") => Some((content, size)),
                     _ => None,

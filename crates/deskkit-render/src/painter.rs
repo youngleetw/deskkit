@@ -1829,6 +1829,13 @@ unsafe fn draw_primitive(
                 let (icon_opt, label_text) = split_inline_icon(label);
                 let mut label_x = primitive.x;
                 if let Some(icon_name) = icon_opt {
+                    // Quiet Glass §5.3／§9.2：進度條標籤旁的小圖示（硬碟等）為單色微透明白，
+                    // 不隨進度條語意色染色；硬碟圖示依 §9.2 降為三級白（38%）。
+                    let icon_col = if icon_name == "drive" {
+                        palette.text_tertiary
+                    } else {
+                        palette.text_secondary
+                    };
                     draw_vector_icon_on(
                         ctx,
                         gpu,
@@ -1840,7 +1847,7 @@ unsafe fn draw_primitive(
                             right: label_x + 13.5,
                             bottom: primitive.y + 14.0,
                         },
-                        sem_col,
+                        icon_col,
                         icon_surface,
                     )?;
                     label_x += 18.0;
@@ -2156,6 +2163,32 @@ unsafe fn draw_primitive(
                     let bg_brush = make_brush(ctx, bg_color)?;
                     ctx.FillRoundedRectangle(&raw const pill, &bg_brush);
                 }
+                // Quiet Glass §2.1／§9.5：膠囊二級容器帶微弱頂部高光邊線（頂 0.14 → 下緣淡出），
+                // 與卡片玻璃切邊同一個方向性光源；高對比模式已有實色邊框，不疊加。
+                if !checkbox && !primary && !plain && !palette.high_contrast {
+                    let pill_rim_stops = [
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: to_d2d_color(ColorRgba::new(1.0, 1.0, 1.0, 0.14)),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 0.65,
+                            color: to_d2d_color(ColorRgba::new(1.0, 1.0, 1.0, 0.03)),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: to_d2d_color(ColorRgba::new(1.0, 1.0, 1.0, 0.0)),
+                        },
+                    ];
+                    if let Some(rim) = linear_gradient_brush(
+                        ctx,
+                        &pill_rim_stops,
+                        (0.0, pill_rect.top),
+                        (0.0, pill_rect.bottom),
+                    ) {
+                        ctx.DrawRoundedRectangle(&raw const pill, &rim, 1.0, None);
+                    }
+                }
                 if !checkbox && !primary && !plain && palette.button_border.a > 0.001 {
                     let outline_brush = make_brush(ctx, palette.button_border)?;
                     ctx.DrawRoundedRectangle(&raw const pill, &outline_brush, 1.0, None);
@@ -2450,19 +2483,9 @@ unsafe fn draw_radial_gauge(
         let (track_brush, track_w) = if palette.high_contrast {
             (make_brush(ctx, palette.text_primary)?, 1.5_f32)
         } else {
-            // 軌道採同色相低透明度（而非中性灰），讓圓環色彩語意在 0% 時仍一眼可辨
-            (
-                make_brush(
-                    ctx,
-                    ColorRgba::new(
-                        sem_color.r,
-                        sem_color.g,
-                        sem_color.b,
-                        sem_color.a * palette.gauge_track_tint_alpha,
-                    ),
-                )?,
-                stroke_w,
-            )
+            // Quiet Glass：底軌統一中性白 --track-neutral（rgba(255,255,255,0.12)），
+            // 不再以語意色同色系染軌；色彩語意完全由頂層弧段表達
+            (make_brush(ctx, palette.gauge_track)?, stroke_w)
         };
         let accent_brush = make_brush(ctx, sem_color)?;
 
@@ -2523,7 +2546,14 @@ unsafe fn draw_radial_gauge(
         let (val_icon, val_text) = split_inline_icon(value_text);
         if let Some(icon_name) = val_icon {
             if val_text.is_empty() {
-                // 圓環中央只放圖示時約佔環內徑 40%（Apple「電池」小工具的比例）：一眼認得出裝置，又不撐滿環內
+                // 圓環中央只放圖示時約佔環內徑 40%（Apple「電池」小工具的比例）：一眼認得出裝置，又不撐滿環內。
+                // Quiet Glass：環內裝置圖示為純白實心剪影 rgba(255,255,255,0.9)，不隨圓環語意色染；
+                // 高對比模式改用系統前景色維持對比。
+                let icon_color = if palette.high_contrast {
+                    palette.text_primary
+                } else {
+                    ColorRgba::new(1.0, 1.0, 1.0, 0.9)
+                };
                 let isz = (radius * 0.76).clamp(16.0, 36.0);
                 draw_vector_icon_on(
                     ctx,
@@ -2536,7 +2566,7 @@ unsafe fn draw_radial_gauge(
                         right: cx + isz * 0.5,
                         bottom: cy + isz * 0.5,
                     },
-                    sem_color,
+                    icon_color,
                     icon_surface,
                 )?;
             } else {
@@ -2568,6 +2598,14 @@ unsafe fn draw_radial_gauge(
 
         let (lbl_icon, lbl_text) = split_inline_icon(label);
         let lbl_top = cy + radius + stroke_w * 0.5 + 4.0;
+        // Quiet Glass §5.3／§9.1／§9.2：圓環下方標籤旁的清單圖示（裝置、硬碟）為單色微透明白，
+        // 不隨圓環語意色染色；裝置清單用二級白（≈65%），硬碟圖示依 §9.2 降為三級白（38%）。
+        // 例外（§10 登記簿）：充電閃電是狀態指示而非清單圖示，維持圓環語意色（Success 綠）。
+        let lbl_icon_col = match lbl_icon {
+            Some("drive") => palette.text_tertiary,
+            Some("bolt") => sem_color,
+            _ => palette.text_secondary,
+        };
         if let Some(icon_name) = lbl_icon {
             if lbl_text.is_empty() {
                 let isz = 14.0_f32;
@@ -2582,7 +2620,7 @@ unsafe fn draw_radial_gauge(
                         right: cx + isz * 0.5,
                         bottom: lbl_top + isz,
                     },
-                    sem_color,
+                    lbl_icon_col,
                     icon_surface,
                 )?;
             } else {
@@ -2600,7 +2638,7 @@ unsafe fn draw_radial_gauge(
                         right: start_x + isz,
                         bottom: lbl_top + 0.5 + isz,
                     },
-                    sem_color,
+                    lbl_icon_col,
                     icon_surface,
                 )?;
                 draw_text(
@@ -2815,10 +2853,11 @@ unsafe fn draw_sparkline_series(
             area_sink
                 .Close()
                 .map_err(|e| classify_dx_error("sparkline area close", &e))?;
+            // Quiet Glass：面積填色由頂端 0.22 線性漸弱至透明
             let stops = [
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
-                    color: to_d2d_color(ColorRgba::new(color.r, color.g, color.b, 0.24)),
+                    color: to_d2d_color(ColorRgba::new(color.r, color.g, color.b, 0.22)),
                 },
                 // 填色在折線下方約一半處就淡到接近透明，像 Apple 股市的面積圖，而不是實心色塊
                 D2D1_GRADIENT_STOP {

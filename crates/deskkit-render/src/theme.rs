@@ -41,10 +41,9 @@ pub(crate) struct ThemePalette {
     pub text_secondary: ColorRgba,
     /// 第三層次要文字色（Apple tertiaryLabel，用於弱化輔助標註）
     pub text_tertiary: ColorRgba,
-    /// 中性軌道色（進度條底軌）
+    /// 中性軌道色（進度條底軌；Quiet Glass 規格：統一使用中性白 `rgba(255,255,255,0.12)`，
+    /// 圓環底軌不再以語意色同色系染軌）
     pub gauge_track: ColorRgba,
-    /// 圓環儀表底軌相對於語意色的透明度倍率
-    pub gauge_track_tint_alpha: f32,
     /// 強調色（Apple System Blue）
     pub accent: ColorRgba,
     /// 正常 / 良好（Apple System Green）
@@ -95,7 +94,6 @@ impl ThemePalette {
                 text_secondary: ColorRgba::new(0.235, 0.235, 0.263, 0.78),
                 text_tertiary: ColorRgba::new(0.235, 0.235, 0.263, 0.52),
                 gauge_track: ColorRgba::new(0.46, 0.46, 0.50, 0.16),
-                gauge_track_tint_alpha: 0.20,
                 accent: ColorRgba::new(0.0, 0.478, 1.0, 1.0),
                 success: ColorRgba::new(0.204, 0.78, 0.349, 1.0),
                 warning: ColorRgba::new(1.0, 0.584, 0.0, 1.0),
@@ -105,25 +103,30 @@ impl ThemePalette {
                 text_shadow_alpha: 0.0,
             },
             ThemeMode::Dark => Self {
-                // Apple 深色毛玻璃預設通透度（0.84）與微弱鏡面內緣高光，透出後方柔和桌布氛圍
-                surface_bg: ColorRgba::new(0.11, 0.114, 0.128, 0.84),
-                surface_bg_fallback: ColorRgba::new(0.11, 0.114, 0.128, 0.88),
-                surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.075),
-                surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.18),
-                surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.06),
+                // Quiet Glass 深色玻璃：--surface-glass rgba(24, 26, 34, 0.52)，
+                // 搭配頂亮底暗漸層邊框、頂緣內縮高光與 0 8px 32px rgba(0,0,0,0.24) 投影
+                surface_bg: ColorRgba::new(0.094, 0.102, 0.133, 0.52),
+                surface_bg_fallback: ColorRgba::new(0.094, 0.102, 0.133, 0.86),
+                // inset 0 1px 0 rgba(255,255,255,0.14)
+                surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
+                // 內緣折射高光：頂亮 0.22 → 底暗 0.04
+                surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.22),
+                surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.04),
                 surface_edge_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.36),
-                shadow_alpha: 0.30,
+                shadow_alpha: 0.24,
 
                 separator: ColorRgba::new(1.0, 1.0, 1.0, 0.11),
-                button_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.12),
-                button_hover_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.20),
-                button_pressed_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.30),
+                // --surface-elevated rgba(255,255,255,0.08)；Hover 0.14
+                button_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.08),
+                button_hover_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
+                button_pressed_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.22),
                 button_border: CLEAR,
+                // 純白三級文字階層 96% / 62% / 38%
                 text_primary: ColorRgba::new(1.0, 1.0, 1.0, 0.96),
-                text_secondary: ColorRgba::new(0.92, 0.92, 0.96, 0.64),
-                text_tertiary: ColorRgba::new(0.92, 0.92, 0.96, 0.42),
-                gauge_track: ColorRgba::new(1.0, 1.0, 1.0, 0.13),
-                gauge_track_tint_alpha: 0.28,
+                text_secondary: ColorRgba::new(1.0, 1.0, 1.0, 0.62),
+                text_tertiary: ColorRgba::new(1.0, 1.0, 1.0, 0.38),
+                // --track-neutral rgba(255,255,255,0.12)
+                gauge_track: ColorRgba::new(1.0, 1.0, 1.0, 0.12),
                 accent: ColorRgba::new(0.039, 0.518, 1.0, 1.0),
                 success: ColorRgba::new(0.188, 0.82, 0.345, 1.0),
                 warning: ColorRgba::new(1.0, 0.624, 0.039, 1.0),
@@ -140,22 +143,21 @@ impl ThemePalette {
                 Self {
                     surface_bg: ColorRgba::new(bg_r, bg_g, bg_b, 0.50),
                     surface_bg_fallback: ColorRgba::new(bg_r, bg_g, bg_b, 0.90),
-                    surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.09),
-                    surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.30),
-                    surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.08),
+                    surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
+                    surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.22),
+                    surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.04),
                     surface_edge_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.26),
-                    shadow_alpha: 0.30,
+                    shadow_alpha: 0.24,
 
                     separator: ColorRgba::new(1.0, 1.0, 1.0, 0.11),
-                    button_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.13),
-                    button_hover_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.21),
-                    button_pressed_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.31),
+                    button_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.08),
+                    button_hover_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
+                    button_pressed_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.22),
                     button_border: CLEAR,
                     text_primary: ColorRgba::new(1.0, 1.0, 1.0, 0.95),
-                    text_secondary: ColorRgba::new(0.92, 0.93, 0.97, 0.66),
-                    text_tertiary: ColorRgba::new(0.92, 0.93, 0.97, 0.44),
-                    gauge_track: ColorRgba::new(1.0, 1.0, 1.0, 0.16),
-                    gauge_track_tint_alpha: 0.24,
+                    text_secondary: ColorRgba::new(1.0, 1.0, 1.0, 0.62),
+                    text_tertiary: ColorRgba::new(1.0, 1.0, 1.0, 0.38),
+                    gauge_track: ColorRgba::new(1.0, 1.0, 1.0, 0.12),
                     accent: ColorRgba::new(0.95, 0.96, 0.99, 0.95),
                     success: ColorRgba::new(0.80, 0.96, 0.85, 0.94),
                     warning: ColorRgba::new(0.99, 0.90, 0.72, 0.94),
@@ -202,7 +204,6 @@ impl ThemePalette {
             text_secondary: sys.window_text,
             text_tertiary: sys.window_text,
             gauge_track: sys.gray_text,
-            gauge_track_tint_alpha: 0.38,
             accent: sys.highlight,
             success: sys.highlight,
             warning: sys.hot_light,

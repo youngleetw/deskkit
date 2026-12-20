@@ -1,7 +1,7 @@
 //! 管理中心調色盤：玻璃圖層與語意色與桌面小工具卡片共用 [`ThemePalette`] 同一來源
-//! （`DESIGN_SYSTEM` §8），高對比軌道則只用 Windows 系統色（[`HighContrastPalette`]）。
+//! （`DESIGN_SYSTEM` §13），高對比軌道則只用 Windows 系統色（[`HighContrastPalette`]）。
 //!
-//! 圖層原則（`DESIGN_SYSTEM` §3.2）：每張群組卡片一組「底色 → 頂部鏡面柔光 → 內緣髮絲邊框
+//! 圖層原則（`DESIGN_SYSTEM` §2.1）：每張群組卡片一組「底色 → 頂部鏡面柔光 → 內緣髮絲邊框
 //! → 外緣陰影」玻璃圖層；卡片內的分隔一律用 `separator` 語意色，不再疊第二層邊框。
 
 use deskkit_common::{ColorRgba, SemanticColor, ThemeMode};
@@ -313,7 +313,7 @@ impl ManagerColors {
     }
 
     /// 依主題選色：玻璃圖層（`card_bg`／`card_border`／柔光／邊緣陰影／`separator`）與語意色
-    /// 全部取自 [`crate::theme::ThemePalette`]——與桌面小工具卡片同一來源（`DESIGN_SYSTEM` §8）。
+    /// 全部取自 [`crate::theme::ThemePalette`]——與桌面小工具卡片同一來源（`DESIGN_SYSTEM` §13）。
     /// 視窗與側邊欄底色是管理中心專有的版面色，維持不透明；控制項的幾何色（軌道、圓鈕等）
     /// 沿用調校過的灰階，避免語意色被拿去當控制項底色。
     pub(super) fn base_for_theme(theme: ThemeMode, material: bool) -> Self {

@@ -971,14 +971,14 @@ impl UiNode {
         }
     }
 
-    /// 建立次要說明文字節點。
+    /// 建立輔助說明文字節點（Quiet Glass：Caption/Helper 層級 → `--text-tertiary` 38%）。
     #[must_use]
     pub fn caption(content: impl Into<String>, size: f32, tabular_nums: bool) -> Self {
         Self::Text {
             content: content.into(),
             size,
             weight: 500,
-            color: SemanticColor::Secondary,
+            color: SemanticColor::Tertiary,
             tabular_nums,
             ellipsis: true,
         }

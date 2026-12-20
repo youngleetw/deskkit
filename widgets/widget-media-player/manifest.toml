@@ -8,7 +8,7 @@ sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
 description = "目前播放的音樂與播放控制"
 author = "DeskKit Official"
-accent_color = "#FA2D48"
+accent_color = "#FF453A"
 category = "life"
 
 [permissions]

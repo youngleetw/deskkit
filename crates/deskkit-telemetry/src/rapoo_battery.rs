@@ -98,7 +98,8 @@ pub(crate) enum RapooProfile {
     LegacyVT3Pro,
 }
 
-/// 連線通道（顯示名稱附註與跨週期合併規則使用）。
+/// 連線通道（跨週期合併規則使用；Quiet Glass §7：顯示名稱不再附註連線方式，
+/// 連線資訊由 `protocol` 欄承載）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RapooVia {
     /// 2.4GHz 接收器
@@ -107,17 +108,6 @@ pub(crate) enum RapooVia {
     Bluetooth,
     /// USB 有線
     UsbCable,
-}
-
-impl RapooVia {
-    /// 顯示名稱括號內的連線附註。
-    fn label(self) -> &'static str {
-        match self {
-            RapooVia::Receiver => "2.4GHz",
-            RapooVia::Bluetooth => "Bluetooth",
-            RapooVia::UsbCable => "USB cable",
-        }
-    }
 }
 
 /// 單個雷柏狀態訊框的解碼結果。
@@ -386,7 +376,7 @@ fn resolve_rapoo_base_name(
 pub(crate) struct RapooCandidate {
     /// `rapoo:<PID>` 身分鍵
     pub key: String,
-    /// 顯示名稱（含連線附註）
+    /// 顯示名稱（Quiet Glass §7：不含連線方式括號附註）
     pub name: String,
     /// 電量百分比（`None` = 裝置回報未知）
     pub percent: Option<u8>,
@@ -437,7 +427,7 @@ fn build_rapoo_candidate(slot: &RapooSlot, frame: RapooFrame) -> RapooCandidate 
     let base = resolve_rapoo_base_name(product_id, model, &slot.product_name);
     RapooCandidate {
         key: format!("rapoo:{identity:04X}"),
-        name: format!("{base} ({})", via.label()),
+        name: base,
         percent: frame.percent,
         charging: frame.charging,
         via,
@@ -1047,7 +1037,7 @@ pub(crate) fn collect_rapoo_batteries() -> Vec<WirelessDeviceBattery> {
                     query_vt3se(in_path, *in_len, trigger_path, set_feature, flush_queue)
                 {
                     let device = WirelessDeviceBattery {
-                        name: "Rapoo VT3SE (2.4GHz)".to_string(),
+                        name: "Rapoo VT3SE".to_string(),
                         kind: WirelessDeviceKind::Mouse,
                         percent,
                         charging: false,
@@ -1427,7 +1417,7 @@ mod tests {
         let candidate = build_rapoo_candidate(&slot, frame);
         // 滑鼠 PID 0x4617 → 型號有線端身分鍵。
         assert_eq!(candidate.key, "rapoo:4617");
-        assert_eq!(candidate.name, "Rapoo VT3 Max (Gen 2) (2.4GHz)");
+        assert_eq!(candidate.name, "Rapoo VT3 Max (Gen 2)");
         assert_eq!(candidate.via, RapooVia::Receiver);
         assert_eq!(candidate.percent, Some(25));
         assert!(!candidate.charging);

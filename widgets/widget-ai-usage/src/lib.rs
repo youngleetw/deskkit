@@ -423,7 +423,7 @@ impl AiUsageWidget {
             content: name.to_string(),
             size: 13.0,
             weight: 600,
-            color: SemanticColor::Primary,
+            color: SemanticColor::Secondary,
             tabular_nums: false,
             ellipsis: true,
         }
@@ -829,9 +829,9 @@ fn spread_groups(groups: Vec<UiNode>) -> Vec<UiNode> {
 /// 卡片內距 (DIP)：內容落在左上 16 DIP 內距處。
 const CARD_PADDING: f32 = 16.0;
 /// 4×2 並列欄大數字字級 (DIP)。
-const MEDIUM_HERO_SIZE: f32 = 24.0;
+const MEDIUM_HERO_SIZE: f32 = 28.0;
 /// 4×4 堆疊組大數字字級 (DIP)。
-const LARGE_HERO_SIZE: f32 = 26.0;
+const LARGE_HERO_SIZE: f32 = 28.0;
 /// 6×4 並列欄大數字字級 (DIP)。
 const XLARGE_HERO_SIZE: f32 = 36.0;
 /// 大數字後指標名稱（「剩餘」／「已用」）的字級 (DIP)。
@@ -1264,7 +1264,7 @@ mod tests {
         assert!(
             in_row.iter().any(|n| matches!(
                 &n.kind,
-                FlatNodeKind::Text { content, size, color: SemanticColor::Secondary, .. }
+                FlatNodeKind::Text { content, size, color: SemanticColor::Tertiary, .. }
                     if content == word && (*size - 13.0).abs() < 0.01
             )),
             "{number} {word}: {:?}",
@@ -1442,7 +1442,7 @@ mod tests {
         let b = bars(&flat);
         assert_eq!(b.len(), 1, "{b:?}");
         assert_eq!(b[0].0, "");
-        // 「Claude」與「尚未登入」同在一欄，狀態為次要色
+        // 「Claude」與「尚未登入」同在一欄，狀態為三級色
         let row = flat
             .iter()
             .find(|n| matches!(&n.kind, FlatNodeKind::Text { content, .. } if content == "Claude"))
@@ -1450,7 +1450,7 @@ mod tests {
         assert!(flat.iter().any(|n| n.parent == row
             && matches!(
                 &n.kind,
-                FlatNodeKind::Text { content, color: SemanticColor::Secondary, .. }
+                FlatNodeKind::Text { content, color: SemanticColor::Tertiary, .. }
                     if content == "尚未登入"
             )));
         assert!(has_text(&flat, "每週剩餘 71%"));

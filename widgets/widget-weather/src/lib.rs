@@ -3,7 +3,7 @@
 //! 小工具本身維持零網路直連沙盒，透過宿主授權之 `deskkit-action://weather/sync?<city>`
 //! 在背景執行緒以原生 `WinHTTP` 取得 Open-Meteo 即時氣象並透過 `weather_live_state` 回傳渲染。
 //!
-//! 五狀態（`DESIGN_SYSTEM` §7）：首次即時同步完成前顯示「等待資料」；同步失敗且無資料時
+//! 五狀態（`DESIGN_SYSTEM` §11）：首次即時同步完成前顯示「等待資料」；同步失敗且無資料時
 //! 顯示「無法取得天氣資料」並自動重試；已有資料但最近一次同步失敗時保留舊資料並標記「已過期」。
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
@@ -62,7 +62,7 @@ struct WeatherData {
     daily: Vec<DayForecast>,
 }
 
-/// 同步管線的五狀態（`DESIGN_SYSTEM` §7）：首次即時資料到達前顯示明確的載入狀態；
+/// 同步管線的五狀態（`DESIGN_SYSTEM` §11）：首次即時資料到達前顯示明確的載入狀態；
 /// 失敗且無資料時顯示錯誤降級狀態；有資料但最近一次同步失敗時保留舊資料並標記過期。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SyncState {
@@ -296,7 +296,7 @@ impl WeatherWidget {
         }
     }
 
-    /// 五狀態規格（`DESIGN_SYSTEM` §7）的目前狀態。
+    /// 五狀態規格（`DESIGN_SYSTEM` §11）的目前狀態。
     fn sync_state(&self) -> SyncState {
         match (&self.data, self.last_failed) {
             (Some(_), true) => SyncState::Stale,
@@ -361,7 +361,7 @@ impl WeatherWidget {
         }
     }
 
-    /// 有即時資料但最近一次同步失敗時的過期標記（警告色，`DESIGN_SYSTEM` §7 錯誤降級列）。
+    /// 有即時資料但最近一次同步失敗時的過期標記（警告色，`DESIGN_SYSTEM` §11 錯誤降級列）。
     fn stale_marker(&self) -> Option<UiNode> {
         self.last_failed.then(|| UiNode::Text {
             content: "已過期".to_string(),
@@ -373,7 +373,7 @@ impl WeatherWidget {
         })
     }
 
-    /// 城市標題（13 / 600 主文字色）：有即時資料時顯示同步到的城市，否則顯示設定城市。
+    /// 城市標題（Quiet Glass Card Title → 13 / 600 次要色）：有即時資料時顯示同步到的城市，否則顯示設定城市。
     fn city_title(&self) -> UiNode {
         UiNode::Text {
             content: self
@@ -382,7 +382,7 @@ impl WeatherWidget {
                 .map_or_else(|| self.city_query.clone(), |d| d.city.clone()),
             size: 13.0,
             weight: 600,
-            color: SemanticColor::Primary,
+            color: SemanticColor::Secondary,
             tabular_nums: false,
             ellipsis: true,
         }
@@ -596,7 +596,7 @@ impl WeatherWidget {
                 children.push(UiNode::caption(self.high_low_text(data), 11.0, true));
             }
         }
-        // 過期標記：有資料但最近一次同步失敗（`DESIGN_SYSTEM` §7 錯誤降級列）
+        // 過期標記：有資料但最近一次同步失敗（`DESIGN_SYSTEM` §11 錯誤降級列）
         children.extend(self.stale_marker());
         UiNode::VStack {
             gap: 1.0,
@@ -629,7 +629,7 @@ impl WeatherWidget {
             },
             UiNode::caption(self.high_low_text(data), 11.0, true),
         ];
-        // 過期標記：有資料但最近一次同步失敗（`DESIGN_SYSTEM` §7 錯誤降級列）
+        // 過期標記：有資料但最近一次同步失敗（`DESIGN_SYSTEM` §11 錯誤降級列）
         left_children.extend(self.stale_marker());
         let left = UiNode::VStack {
             gap: 1.0,
@@ -688,7 +688,7 @@ impl WeatherWidget {
             Self::desc_text(data),
             UiNode::caption(self.high_low_text(data), 11.0, true),
         ];
-        // 過期標記：有資料但最近一次同步失敗（`DESIGN_SYSTEM` §7 錯誤降級列）
+        // 過期標記：有資料但最近一次同步失敗（`DESIGN_SYSTEM` §11 錯誤降級列）
         hero_detail.extend(self.stale_marker());
         let hero = UiNode::HStack {
             gap: 12.0,
@@ -757,7 +757,7 @@ impl WeatherWidget {
             },
             UiNode::caption(self.high_low_text(data), 12.0, true),
         ];
-        // 過期標記：有資料但最近一次同步失敗（`DESIGN_SYSTEM` §7 錯誤降級列）
+        // 過期標記：有資料但最近一次同步失敗（`DESIGN_SYSTEM` §11 錯誤降級列）
         hero_detail.extend(self.stale_marker());
         let mut left = vec![
             self.city_title(),
@@ -816,13 +816,14 @@ impl WeatherWidget {
 /// 2×2 標題列右側主天氣圖示的邊長 (DIP)。
 const SMALL_HERO_ICON: u8 = 28;
 /// 4×4 主氣溫字級 (DIP)。
-const LARGE_HERO_TEMP: f32 = 44.0;
+const LARGE_HERO_TEMP: f32 = 36.0;
 /// 4×4 主氣溫旁天氣圖示的邊長 (DIP)：約為主氣溫行高的一半，不像附註。
-const LARGE_HERO_ICON: u8 = 34;
+const LARGE_HERO_ICON: u8 = 24;
 /// 6×4 主氣溫字級 (DIP)。
-const XLARGE_HERO_TEMP: f32 = 56.0;
-/// 6×4 主氣溫旁天氣圖示的邊長 (DIP)：約為主氣溫行高的一半。
-const XLARGE_HERO_ICON: u8 = 40;
+const XLARGE_HERO_TEMP: f32 = 36.0;
+/// 6×4 主氣溫旁天氣圖示的邊長 (DIP)：略大於主氣溫行高的一半（36 DIP 字級行高約 48.6 DIP，
+/// 28 DIP ≈58%）；較大的 6×4 卡片承載比 4×4（24 DIP）略大的圖示。
+const XLARGE_HERO_ICON: u8 = 28;
 /// 主氣溫數字字形視覺中心低於文字行框中心的距離（相對字級）：
 /// 行框上方含字型上緣留白、數字只佔大寫高度，實測約 0.12 倍字級。
 const HERO_ICON_DROP_EM: f32 = 0.12;
@@ -1085,7 +1086,7 @@ impl Widget for WeatherWidget {
     }
 
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
-        // 五狀態降級（DESIGN_SYSTEM §7）：等待／失敗時不渲染預報版面
+        // 五狀態降級（DESIGN_SYSTEM §11）：等待／失敗時不渲染預報版面
         if matches!(self.sync_state(), SyncState::Waiting | SyncState::Failed) {
             return self.render_status(ctx.size);
         }
@@ -1134,7 +1135,7 @@ mod tests {
     }
 
     fn assert_inline_icons(wide: &[deskkit_sdk::FlatUiNode], medium: &[deskkit_sdk::FlatUiNode]) {
-        // 主氣溫旁為 44 DIP 天氣圖示（圖片節點 `@44`、天氣語意色），全卡只有這一個圖片節點；
+        // 主氣溫旁為 28 DIP 天氣圖示（圖片節點 `@28`、天氣語意色），全卡只有這一個圖片節點；
         // 包在不伸展的直欄內，與數字視覺中心置中
         assert!(
             wide.iter()
@@ -1150,7 +1151,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(images, ["icon:sun:warning:plain@40"]);
+        assert_eq!(images, ["icon:sun:warning:plain@28"]);
         // 4x2 與 6x4：預報圖示一律字級 16（行內圖示方框約 18 DIP）；
         // 4x2 左欄另有一個與天氣描述同字級（13）的目前天氣圖示，不屬於預報列
         let forecast_medium: Vec<deskkit_sdk::FlatUiNode> = medium
@@ -1620,7 +1621,7 @@ mod tests {
     }
 
     /// 首次即時同步完成前：所有尺寸都顯示明確的「等待資料」狀態——
-    /// 不用示範資料、不出現虛假氣溫（`DESIGN_SYSTEM` §7 載入中列）。
+    /// 不用示範資料、不出現虛假氣溫（`DESIGN_SYSTEM` §11 載入中列）。
     #[test]
     fn waiting_state_shows_explicit_loading_at_all_sizes() {
         let w = WeatherWidget::default();
@@ -1635,21 +1636,21 @@ mod tests {
             let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
             let flat = w.on_render_flat(&ctx);
             let texts = flat_texts(&flat);
-            // 狀態文字為次要語意色（caption）
+            // 狀態文字為三級語意色（caption）
             assert!(
                 flat.iter().any(|n| matches!(
                     &n.kind,
                     deskkit_sdk::FlatNodeKind::Text { content, color, .. }
-                        if content.contains("等待資料") && *color == SemanticColor::Secondary
+                        if content.contains("等待資料") && *color == SemanticColor::Tertiary
                 )),
                 "{size:?} {texts:?}"
             );
-            // 等待第二行文案（與 widget-storage 等待模式一致）同為次要語意色
+            // 等待第二行文案（與 widget-storage 等待模式一致）同為三級語意色
             assert!(
                 flat.iter().any(|n| matches!(
                     &n.kind,
                     deskkit_sdk::FlatNodeKind::Text { content, color, .. }
-                        if content == "天氣資料尚未送達" && *color == SemanticColor::Secondary
+                        if content == "天氣資料尚未送達" && *color == SemanticColor::Tertiary
                 )),
                 "{size:?} {texts:?}"
             );

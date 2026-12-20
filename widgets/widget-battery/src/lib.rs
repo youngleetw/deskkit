@@ -276,7 +276,7 @@ impl BatteryWidget {
             content: "電池".to_string(),
             size: 13.0,
             weight: 600,
-            color: SemanticColor::Primary,
+            color: SemanticColor::Secondary,
             tabular_nums: false,
             ellipsis: true,
         }
@@ -437,12 +437,12 @@ impl BatteryWidget {
         }
     }
 
-    /// 2×2 的單台橫列：左側 32 DIP 狀態色圓形圖示，右側 15 DIP 百分比與一行裝置名稱。
+    /// 2×2 的單台橫列：左側 32 DIP 單色裝置圖示，右側 15 DIP 百分比與一行裝置名稱。
     ///
     /// 圖示只佔 32 DIP、與文字間距 6 DIP，名稱可用掉右側其餘寬度（約 90 DIP，「Keychron K3 Pro」這類常見長度完整顯示），過長才由引擎以「…」省略。
-    /// 狀態不以文字取代名稱：低電量由圖示轉紅表達，充電中在百分比後加綠色閃電圖示。
-    fn compact_row(&self, dev: &UnifiedDeviceRow) -> UiNode {
-        let tone = self.tone(dev);
+    /// Quiet Glass §5.3：清單圖示為單色微透明白（次要色 62%）、無彩色圓底徽章。
+    /// 狀態不以文字取代名稱：低電量由圓環／百分比色表達，充電中在百分比後加綠色閃電圖示。
+    fn compact_row(dev: &UnifiedDeviceRow) -> UiNode {
         let mut percent_row = vec![UiNode::Text {
             content: format!("{}%", dev.percent),
             size: 15.0,
@@ -467,8 +467,8 @@ impl BatteryWidget {
             padding: 0.0,
             children: vec![
                 UiNode::Image {
-                    asset_id: format!("icon:{}:{tone}@{COMPACT_ICON_DIP}", dev.icon),
-                    corner_radius: 16.0,
+                    asset_id: format!("icon:{}:secondary:plain@{COMPACT_ICON_DIP}", dev.icon),
+                    corner_radius: 0.0,
                 },
                 UiNode::VStack {
                     gap: 0.0,
@@ -505,12 +505,12 @@ impl BatteryWidget {
                             gap: 2.0,
                             padding: 0.0,
                             children: vec![
-                                self.compact_row(dev),
+                                Self::compact_row(dev),
                                 UiNode::caption(format!("+{hidden} 台"), OVERFLOW_NOTE_SIZE, true),
                             ],
                         });
                     } else {
-                        body.push(self.compact_row(dev));
+                        body.push(Self::compact_row(dev));
                     }
                 }
                 Self::titled_card(0.0, body)
@@ -827,17 +827,9 @@ impl BatteryWidget {
             + 2.0 * XLARGE_TRIO_GAP
     }
 
-    /// 4×4 清單列左側圖示的狀態色調（與 2×2 橫列圖示相同的語意）。
-    fn tone(&self, dev: &UnifiedDeviceRow) -> &'static str {
-        match self.row_color(dev.percent, dev.charging) {
-            SemanticColor::Danger => "danger",
-            SemanticColor::Warning => "warning",
-            _ => "success",
-        }
-    }
-
     /// 4×4 清單的一列（列高 [`LARGE_ROW_ICON_DIP`]，列距 [`LARGE_ROW_GAP`]，列距即列間分隔）：
-    /// 左為狀態色圓形裝置圖示與 13 DIP 裝置名稱（放不下由引擎以省略號截斷），
+    /// 左為單色裝置圖示（Quiet Glass §5.3：單色微透明白、無彩色圓底徽章）與
+    /// 13 DIP 裝置名稱（放不下由引擎以省略號截斷），
     /// 右為 12 DIP 狀態文字（與 6×4 狀態行同一套規則與字詞，見 [`Self::trio_detail`]）：
     /// 百分比已寫在上排圓環下方，清單不再重複。電量偏低依 [`Self::row_color`] 上警示色，
     /// 其餘為次要色；沒有可說明的狀態時（本機沒有系統回報的剩餘時間）右側留空。
@@ -846,8 +838,8 @@ impl BatteryWidget {
         let low = !dev.charging && dev.percent <= self.low_battery_warn;
         let mut children = vec![
             UiNode::Image {
-                asset_id: format!("icon:{}:{}@{LARGE_ROW_ICON_DIP}", dev.icon, self.tone(dev)),
-                corner_radius: f32::from(LARGE_ROW_ICON_DIP) / 2.0,
+                asset_id: format!("icon:{}:secondary:plain@{LARGE_ROW_ICON_DIP}", dev.icon),
+                corner_radius: 0.0,
             },
             UiNode::Text {
                 content: dev.name.clone(),
@@ -1260,7 +1252,7 @@ mod tests {
         )));
 
         // 2x2：三台裝置只顯示電量最低的兩台（12% 滑鼠、15% 耳機），各一列：
-        // 狀態色圓形圖示（不用圓環，名稱才有寬度）+ 百分比 + 完整裝置名稱
+        // 單色裝置圖示（Quiet Glass：無彩色圓底，不用圓環，名稱才有寬度）+ 百分比 + 完整裝置名稱
         let small_ctx = FrameContext::for_size(WidgetSize::Small2x2, ThemeMode::Dark, 1.0);
         let small_nodes = widget.on_render(&small_ctx).to_flat_nodes();
         let icons: Vec<&str> = small_nodes
@@ -1270,7 +1262,13 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(icons, ["icon:mouse:danger@32", "icon:headset:success@32"]);
+        assert_eq!(
+            icons,
+            [
+                "icon:mouse:secondary:plain@32",
+                "icon:headset:secondary:plain@32"
+            ]
+        );
         assert!(
             !small_nodes
                 .iter()
@@ -1386,7 +1384,10 @@ mod tests {
             .collect();
         assert_eq!(
             &icons[..2],
-            ["icon:mouse:danger@28", "icon:headset:success@28"]
+            [
+                "icon:mouse:secondary:plain@28",
+                "icon:headset:secondary:plain@28"
+            ]
         );
         let ring_count = nodes
             .iter()
@@ -1794,11 +1795,11 @@ mod tests {
         assert_eq!(small, ["12%", "15%"]);
     }
 
-    /// 根直欄的第一個子節點為標題「電池」（13 / 600 / 主色、不帶圖示）。
+    /// 根直欄的第一個子節點為標題「電池」（Quiet Glass Card Title：13 / 600 / 次要色、不帶圖示）。
     fn assert_titled(nodes: &[deskkit_sdk::FlatUiNode]) {
         assert!(matches!(
             nodes.iter().find(|n| n.parent == Some(0)).map(|n| &n.kind),
-            Some(FlatNodeKind::Text { content, size, weight: 600, color: SemanticColor::Primary, .. })
+            Some(FlatNodeKind::Text { content, size, weight: 600, color: SemanticColor::Secondary, .. })
                 if content == "電池" && (*size - 13.0).abs() < 0.01
         ));
     }

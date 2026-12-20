@@ -8,7 +8,7 @@ sizes = ["small_2x2", "medium_4x2"]
 default_size = "small_2x2"
 description = "專注追蹤一部裝置的電量"
 author = "DeskKit Official"
-accent_color = "#30B0C7"
+accent_color = "#64D2FF"
 category = "power"
 
 [permissions]

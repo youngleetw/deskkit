@@ -458,7 +458,7 @@ impl CountdownWidget {
             content: self.display_title().to_string(),
             size: 13.0,
             weight: 600,
-            color: SemanticColor::Primary,
+            color: SemanticColor::Secondary,
             tabular_nums: false,
             ellipsis: true,
         }
@@ -558,8 +558,8 @@ impl CountdownWidget {
                 } else {
                     None
                 };
-                // 多一行餘數時焦點數字縮一級，整組（含進度條）才放得進 2×2 的高度
-                let size = if remainder.is_some() { 36.0 } else { 44.0 };
+                // Quiet Glass §4：Hero Metric 28–36 DIP；餘數行與進度條共存時也維持 36
+                let size = 36.0;
                 let mut children = vec![self.title_node(), self.headline_node(target, size)];
                 children.extend(remainder.map(|text| UiNode::caption(text, 11.0, true)));
                 children.push(UiNode::Spacer);
@@ -615,12 +615,13 @@ impl CountdownWidget {
             },
             UiNode::Spacer,
             // 「精確」樣式在數字下方多一行「時分」：焦點數字縮一級，整組才放得進 4×2 的高度
+            // （Quiet Glass §4：Hero Metric 28–36 DIP）
             self.headline_node(
                 target,
                 if self.style == CountdownStyle::Precise {
                     28.0
                 } else {
-                    44.0
+                    36.0
                 },
             ),
         ];
@@ -1198,7 +1199,7 @@ mod tests {
                 _ => None,
             });
             assert!(
-                pad.is_some_and(|p| (p - baseline_pad(44.0, UNIT_SIZE)).abs() < 0.01),
+                pad.is_some_and(|p| (p - baseline_pad(36.0, UNIT_SIZE)).abs() < 0.01),
                 "{size:?}: {pad:?}"
             );
         }

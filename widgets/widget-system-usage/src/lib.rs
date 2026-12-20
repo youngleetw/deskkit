@@ -18,7 +18,7 @@ const RAM_COLOR: SemanticColor = SemanticColor::Accent;
 const DEFAULT_HIGH_LOAD_THRESHOLD: f32 = 90.0;
 /// 偏高負載門檻（%）：達到此值（且未達高負載門檻）時圓環與進度條轉為警告橘。
 const WARNING_LOAD_PCT: f32 = 80.0;
-/// 載入狀態的佔位文字：收到第一筆遙測前內容區顯示它（`DESIGN_SYSTEM` §7「載入中」：不得用 0 或空值冒充）。
+/// 載入狀態的佔位文字：收到第一筆遙測前內容區顯示它（`DESIGN_SYSTEM` §11「載入中」：不得用 0 或空值冒充）。
 const WAITING_LABEL: &str = "等待資料";
 
 /// 系統使用量顯示模式（綜合三指標，或單獨顯示 CPU／GPU／RAM）。
@@ -385,7 +385,7 @@ impl SystemUsageWidget {
         }
     }
 
-    /// 載入狀態（`DESIGN_SYSTEM` §7「載入中」）：收到第一筆遙測前，保留各尺寸的卡片標題與版面骨架，
+    /// 載入狀態（`DESIGN_SYSTEM` §11「載入中」）：收到第一筆遙測前，保留各尺寸的卡片標題與版面骨架，
     /// 內容區以「等待資料」說明與「--」佔位取代數值，不用 0% 冒充系統閒置。
     #[allow(clippy::too_many_lines)]
     fn render_loading(&self, size: WidgetSize) -> UiNode {
@@ -636,7 +636,7 @@ fn title_text(content: String) -> UiNode {
         content,
         size: 13.0,
         weight: 600,
-        color: SemanticColor::Primary,
+        color: SemanticColor::Secondary,
         tabular_nums: false,
         ellipsis: true,
     }
@@ -1291,7 +1291,7 @@ mod tests {
                         Some((content.as_str(), *size, *weight, *color)),
                     _ => None,
                 }),
-                Some(("系統", s, 600, SemanticColor::Primary)) if (s - 13.0).abs() < f32::EPSILON
+                Some(("系統", s, 600, SemanticColor::Secondary)) if (s - 13.0).abs() < f32::EPSILON
             );
             let has_text = |needle: &str| {
                 flat.iter().any(|n| {

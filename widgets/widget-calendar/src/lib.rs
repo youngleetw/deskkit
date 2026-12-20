@@ -489,16 +489,17 @@ impl CalendarWidget {
         }
     }
 
-    /// 月份標題（13 / 600；當月為主色，`dimmed` 的次月為次要色。彩色標題只留給今日焦點的星期）。
+    /// 月份標題（Quiet Glass Card Title → 次要色 62%；`dimmed` 的次月再降為輔助色 38%。
+    /// 彩色標題只留給今日焦點的星期）。
     fn month_title(text: &str, dimmed: bool) -> UiNode {
         UiNode::Text {
             content: text.to_string(),
             size: 13.0,
             weight: 600,
             color: if dimmed {
-                SemanticColor::Secondary
+                SemanticColor::Tertiary
             } else {
-                SemanticColor::Primary
+                SemanticColor::Secondary
             },
             tabular_nums: true,
             ellipsis: true,
@@ -980,7 +981,7 @@ impl CalendarWidget {
         } else {
             (today.year, today.month + 1)
         };
-        // 三欄：今日焦點（＋接下來的行程）+ 當月 + 次月（只有月份標題降為次要色）。
+        // 三欄：今日焦點（＋接下來的行程）+ 當月 + 次月（當月標題次要色、次月標題輔助色）。
         // 兩個月格固定排 6 週（不隨月份是 5 週或 6 週改變列高），上緣、每一列的基線與底緣都對齊；
         // 兩個月格都只列該月日期（前後月份的格子一律留白），同一天不會在兩個月格各出現一次
         let weeks = Some(XLARGE_MONTH_WEEKS);
@@ -1026,7 +1027,7 @@ impl CalendarWidget {
                     Self::month_title(month_name(today.month), false),
                     self.build_month_grid_sized(today.year, today.month, today.day, sizes, weeks),
                 ),
-                // 次月只有月份標題降為次要色；日期維持主色，也不列上個月的日期
+                // 次月只有月份標題降為輔助色；日期維持主色，也不列上個月的日期
                 month_column(
                     Self::month_title(month_name(next_month), true),
                     self.build_month_grid_sized(next_year, next_month, 0, sizes, weeks),
@@ -1292,7 +1293,7 @@ mod tests {
     }
 
     /// 6x4（2026 年 12 月 + 2027 年 1 月）：12 月第一週的 11 月格子、最後一週跨入 1 月的格子與第六列皆留白
-    /// （每個月格只列該月日期）；次月月格只有月份標題為次要色，日期維持主色，且不列 12 月日期。
+    /// （每個月格只列該月日期）；次月月格只有月份標題為輔助色，日期維持主色，且不列 12 月日期。
     fn assert_xlarge_month_grids_trim_and_dim(xl_flat: &[deskkit_sdk::FlatUiNode]) {
         let grid_ids: Vec<u32> = xl_flat
             .iter()
@@ -1368,8 +1369,8 @@ mod tests {
             assert_eq!(*color, expected, "{text}");
         }
         for (title, color) in [
-            ("十二月", SemanticColor::Primary),
-            ("一月", SemanticColor::Secondary),
+            ("十二月", SemanticColor::Secondary),
+            ("一月", SemanticColor::Tertiary),
         ] {
             assert!(xl_flat.iter().any(|n| matches!(
                 &n.kind,
@@ -1456,7 +1457,7 @@ mod tests {
         );
         assert_eq!(texts[3], ("設計評審", 13.0, SemanticColor::Primary));
         assert_eq!(texts[4], ("14:00", 12.0, SemanticColor::Secondary));
-        assert_eq!(texts[5].2, SemanticColor::Secondary);
+        assert_eq!(texts[5].2, SemanticColor::Tertiary);
         // 只放一筆
         assert!(!texts.iter().any(|(t, _, _)| *t == "繳信用卡費"));
     }

@@ -138,7 +138,7 @@ pub const MANAGER_WINDOW_CLASS_NAME: &str = "DeskKitMacOSManagerWindowClass";
 const SHADOW_CLASS: PCWSTR = w!("DeskKitManagerShadowWindowClass");
 /// 視窗圓角半徑 (DIP)。
 const MANAGER_RADIUS_DIP: f32 = 16.0;
-/// 群組卡片圓角半徑 (DIP)：比視窗外框小 6 DIP，形成由外而內的圓角層級（`DESIGN_SYSTEM` §3）。
+/// 群組卡片圓角半徑 (DIP)：比視窗外框小 6 DIP，形成由外而內的圓角層級（`DESIGN_SYSTEM` §2）。
 const CARD_RADIUS_DIP: f32 = MANAGER_RADIUS_DIP - 6.0;
 /// 面板（如同意面板）的圓角半徑 (DIP)：置於卡片與視窗之間，維持三層圓角層級。
 const SHEET_RADIUS_DIP: f32 = 14.0;
@@ -2088,7 +2088,7 @@ impl ManagerUiState {
         let toggle_omega = if reduce { REDUCED_MOTION_OMEGA } else { 24.0 };
 
         let mut active = false;
-        // 入場彈性 omega 與 [`crate::animator`] 的 `ENTRANCE_OMEGA` 一致（`DESIGN_SYSTEM` §6）
+        // 入場彈性 omega 與 [`crate::animator`] 的 `ENTRANCE_OMEGA` 一致（`DESIGN_SYSTEM` §12）
         active |= self.entrance.step(dt, 15.0);
         active |= self.content_alpha.step(dt, 22.0);
         active |= self.content_slide_y.step(dt, 24.0);
@@ -8484,7 +8484,7 @@ impl PageCtx<'_> {
                 self.colors.text_primary,
                 0,
             )?;
-            // 小型箭頭：懸停時改用強調色給出提示反饋（DESIGN_SYSTEM §7）
+            // 小型箭頭：懸停時改用強調色給出提示反饋（DESIGN_SYSTEM §11）
             let arrow_col = if hovered {
                 self.colors.accent
             } else {

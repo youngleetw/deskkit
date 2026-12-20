@@ -1948,4 +1948,171 @@ mod tests {
         assert!(!cache.needs_redraw(&frame_a, 160.0, 160.0));
         assert!(cache.needs_redraw(&frame_b, 160.0, 160.0));
     }
+
+    fn ring_fixture_text(content: &str, size: f32) -> UiNode {
+        UiNode::Text {
+            content: content.into(),
+            size,
+            weight: 500,
+            color: deskkit_common::SemanticColor::Secondary,
+            tabular_nums: true,
+            ellipsis: true,
+        }
+    }
+
+    fn ring_fixture_ring(stroke: f32, value_size: f32) -> UiNode {
+        UiNode::RingGauge {
+            label: String::new(),
+            ratio: 0.5,
+            value_text: "50%".into(),
+            color: deskkit_common::SemanticColor::Success,
+        }
+        .with_stroke_width(stroke)
+        .with_value_font_size(value_size)
+    }
+
+    /// gpu-monitor large：VStack{gap8,padding16}[標題列, ring]
+    fn ring_fixture_gpu_large() -> UiNode {
+        UiNode::VStack {
+            gap: 8.0,
+            padding: 16.0,
+            children: vec![
+                UiNode::HStack {
+                    gap: 8.0,
+                    padding: 0.0,
+                    children: vec![
+                        ring_fixture_text("顯卡", 13.0),
+                        UiNode::Spacer,
+                        ring_fixture_text("62°C", 11.0),
+                    ],
+                },
+                ring_fixture_ring(10.5, 32.0),
+            ],
+        }
+    }
+
+    /// gpu-monitor xlarge：HStack{gap16,padding16}[左欄, 分隔, 右欄]
+    fn ring_fixture_gpu_xlarge() -> UiNode {
+        UiNode::HStack {
+            gap: 16.0,
+            padding: 16.0,
+            children: vec![
+                UiNode::VStack {
+                    gap: 8.0,
+                    padding: 0.0,
+                    children: vec![
+                        UiNode::HStack {
+                            gap: 8.0,
+                            padding: 0.0,
+                            children: vec![
+                                ring_fixture_text("顯卡", 13.0),
+                                UiNode::Spacer,
+                                ring_fixture_text("62°C", 11.0),
+                            ],
+                        },
+                        ring_fixture_ring(11.0, 34.0),
+                    ],
+                },
+                UiNode::v_divider(),
+                UiNode::VStack {
+                    gap: 8.0,
+                    padding: 0.0,
+                    children: vec![
+                        ring_fixture_text("60 秒走勢", 11.0),
+                        ring_fixture_text("引擎負載", 12.0),
+                    ],
+                },
+            ],
+        }
+    }
+
+    /// pomodoro large：VStack{gap16,padding16}[標題列, VStack{padding6}[ring], 控制列]
+    fn ring_fixture_pomo_large() -> UiNode {
+        UiNode::VStack {
+            gap: 16.0,
+            padding: 16.0,
+            children: vec![
+                UiNode::HStack {
+                    gap: 6.0,
+                    padding: 0.0,
+                    children: vec![ring_fixture_text("番茄鐘", 13.0), UiNode::Spacer],
+                },
+                UiNode::VStack {
+                    gap: 0.0,
+                    padding: 6.0,
+                    children: vec![ring_fixture_ring(11.0, 36.0)],
+                },
+                UiNode::HStack {
+                    gap: 12.0,
+                    padding: 0.0,
+                    children: vec![
+                        UiNode::Spacer,
+                        ring_fixture_text("開始", 13.0),
+                        UiNode::Spacer,
+                    ],
+                },
+            ],
+        }
+    }
+
+    /// pomodoro xlarge：HStack{gap20,padding16}[左欄 ring, 分隔, 右欄]
+    fn ring_fixture_pomo_xlarge() -> UiNode {
+        UiNode::HStack {
+            gap: 20.0,
+            padding: 16.0,
+            children: vec![
+                UiNode::VStack {
+                    gap: 0.0,
+                    padding: 4.0,
+                    children: vec![ring_fixture_ring(12.0, 42.0)],
+                },
+                UiNode::v_divider(),
+                UiNode::VStack {
+                    gap: 10.0,
+                    padding: 0.0,
+                    children: vec![
+                        ring_fixture_text("專注階段", 13.0),
+                        ring_fixture_text("第 1 輪 / 共 4 輪", 12.0),
+                        ring_fixture_text("今日完成 3 輪", 12.0),
+                    ],
+                },
+            ],
+        }
+    }
+
+    /// §6.1／§9.2 圓環線寬護欄：以gpu-monitor與番茄鐘的實際容器幾何為樣本，
+    /// 斷言「線寬／環徑」落在輕量帶（3%–10%）。§6.1 建議 8%–10% 且目標是「避免笨重」，
+    /// §9.2 以 GPU 小工具的輕量風格為磁碟／系統環的基準；任何版面改動讓環徑膨脹而線寬
+    /// 未與時調整、或線寬被改厚超出帶寬，都會在此失敗。
+    #[test]
+    fn ring_gauge_strokes_stay_light() {
+        let trees = [
+            ring_fixture_gpu_large(),
+            ring_fixture_gpu_xlarge(),
+            ring_fixture_pomo_large(),
+            ring_fixture_pomo_xlarge(),
+        ];
+        // (名称, 樹索引, 寬, 高, 線寬)：線寬與各小工具 `with_stroke_width` 的現行值一致。
+        let cases: [(&str, usize, f32, f32, f32); 4] = [
+            ("gpu_large", 0, 336.0, 336.0, 10.5),
+            ("gpu_xlarge", 1, 512.0, 336.0, 11.0),
+            ("pomo_large", 2, 336.0, 336.0, 11.0),
+            ("pomo_xlarge", 3, 512.0, 336.0, 12.0),
+        ];
+        for (name, idx, w, h, stroke) in cases {
+            let prims = compute_layout(&trees[idx], w, h).expect("layout");
+            let ring_prim = prims
+                .iter()
+                .find(|p| matches!(p.kind, PrimitiveKind::RingGauge { .. }))
+                .expect("ring primitive");
+            // 環徑取 painter 的 avail 口徑：min(寬, 高 − 標籤帶)；此處 label 為空，帶寬為 0。
+            let avail = ring_prim.width.min(ring_prim.height);
+            let ratio = stroke / avail;
+            assert!(
+                (0.03..=0.10).contains(&ratio),
+                "{name}: stroke {stroke} / avail {avail:.1} = {:.1}% 超出輕量帶 3%–10%",
+                ratio * 100.0
+            );
+        }
+    }
 }

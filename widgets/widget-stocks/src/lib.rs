@@ -866,7 +866,7 @@ impl StocksWidget {
     /// 有走勢線時右側為 11 DIP 次要色「1 個月走勢」。
     fn large_title_row(has_spark: bool) -> UiNode {
         let mut children = vec![
-            text_node("股市", 13.0, 600, SemanticColor::Primary, false),
+            text_node("股市", 13.0, 600, SemanticColor::Secondary, false),
             UiNode::Spacer,
         ];
         if has_spark {
@@ -980,7 +980,7 @@ impl StocksWidget {
             gap: 4.0,
             padding: 16.0,
             children: vec![
-                text_node("股市", 13.0, 600, SemanticColor::Primary, false),
+                text_node("股市", 13.0, 600, SemanticColor::Secondary, false),
                 UiNode::Spacer,
                 self.status_node(now_ms),
             ],
@@ -1120,7 +1120,7 @@ impl StocksWidget {
                 children.push(UiNode::Spacer);
             }
             StockStyle::Focus => {
-                children.extend(self.hero(first, 40.0, 12, true));
+                children.extend(self.hero(first, 36.0, 12, true));
                 if Self::has_spark(first) {
                     children.push(self.spark_node(first));
                 } else {
@@ -1475,13 +1475,13 @@ stocks_live_state = {LIVE}"
                 "symbols = 2330,AAPL\ndisplay_style = {style}\nstocks_live_state = {LIVE}"
             ));
             let nodes = render(&w, WidgetSize::XLarge6x4);
-            // 2330 一個月收盤最高 2,395、最低 2,000：11 DIP 次要色，位於大走勢圖的右上與右下
+            // 2330 一個月收盤最高 2,395、最低 2,000：11 DIP 三級色，位於大走勢圖的右上與右下
             // （觀察清單另有其他檔的小走勢線，只看前三個）
             for text in ["最高 2,395.00", "最低 2,000.00"] {
                 assert!(
                     nodes.iter().any(|n| matches!(
                         &n.kind,
-                        FlatNodeKind::Text { content, size, color: SemanticColor::Secondary, .. }
+                        FlatNodeKind::Text { content, size, color: SemanticColor::Tertiary, .. }
                             if content == text && (*size - 11.0).abs() < 0.01
                     )),
                     "{style}: {text}"
@@ -1651,7 +1651,7 @@ stocks_live_state = {LIVE}"
             render(w, size).iter().any(|n| {
                 matches!(
                     &n.kind,
-                    FlatNodeKind::Text { content, size, color: SemanticColor::Secondary, .. }
+                    FlatNodeKind::Text { content, size, color: SemanticColor::Tertiary, .. }
                         if content == PERIOD_LABEL && (*size - 11.0).abs() < 0.01
                 )
             })
@@ -1680,7 +1680,7 @@ stocks_live_state = {LIVE}"
         assert!(TITLE_ROW_DIP + 6.0 * TABLE_ROW_DIP + 5.0 * gap <= 256.0);
     }
 
-    /// 4×4 清單樣式：頂端是標題列（左「股市」13 DIP 600、右「1 個月走勢」11 DIP 次要色），
+    /// 4×4 清單樣式：頂端是標題列（左「股市」13 DIP 600、右「1 個月走勢」11 DIP 三級色），
     /// 期間標註只出現一次，清單沒有空白佔位欄首。
     #[test]
     fn large_watchlist_has_title_row_with_period() {
@@ -1695,7 +1695,7 @@ stocks_live_state = {LIVE}"
         ));
         assert!(matches!(
             &title_row[2].kind,
-            FlatNodeKind::Text { content, size, color: SemanticColor::Secondary, .. }
+            FlatNodeKind::Text { content, size, color: SemanticColor::Tertiary, .. }
                 if content == PERIOD_LABEL && (*size - 11.0).abs() < 0.01
         ));
         let all = texts(&nodes);
@@ -1736,7 +1736,7 @@ stocks_live_state = {LIVE}"
         )));
         assert!(name.as_ref().is_some_and(|(_, kind)| matches!(
             kind,
-            FlatNodeKind::Text { size, color: SemanticColor::Secondary, .. }
+            FlatNodeKind::Text { size, color: SemanticColor::Tertiary, .. }
                 if (*size - 11.0).abs() < 0.01
         )));
         let row = symbol.and_then(|(parent, _)| parent);

@@ -150,7 +150,7 @@ impl GpuMonitorWidget {
             content: name.to_string(),
             size: 13.0,
             weight: 600,
-            color: SemanticColor::Primary,
+            color: SemanticColor::Secondary,
             tabular_nums: false,
             ellipsis: true,
         }
@@ -404,7 +404,7 @@ impl GpuMonitorWidget {
                 padding: 0.0,
                 children: vec![
                     self.title(),
-                    self.focus_number(40.0),
+                    self.focus_number(36.0),
                     UiNode::caption(self.status_caption(), 11.0, true),
                 ],
             }
@@ -473,7 +473,7 @@ impl GpuMonitorWidget {
         } else {
             // 標題、主數字、分隔線、帶參考格線的 60 秒走勢圖、分隔線、引擎與記憶體進度條：
             // 取消上下冗餘彈性空白，走勢圖填滿中段高度，層次緊湊
-            children.push(self.focus_number(44.0));
+            children.push(self.focus_number(36.0));
             children.push(UiNode::divider());
             children.push(UiNode::VStack {
                 gap: 4.0,
@@ -528,7 +528,7 @@ impl GpuMonitorWidget {
                     .with_value_font_size(34.0),
             );
         } else {
-            left.push(self.focus_number(48.0));
+            left.push(self.focus_number(36.0));
             left.push(UiNode::caption(self.busiest_engine_caption(), 12.0, true));
             left.push(UiNode::Spacer);
         }

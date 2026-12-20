@@ -8,7 +8,7 @@ sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
 description = "登入後顯示 Codex、Claude、Gemini 與 OpenRouter 官方的已用量、剩餘量與重置時間"
 author = "DeskKit Official"
-accent_color = "#5E5CE6"
+accent_color = "#0A84FF"
 category = "life"
 
 [permissions]

@@ -2,7 +2,7 @@
 //!
 //! 採 30 秒低頻 `disk.space` 遙測推送；已使用超過 95% 標記 `Danger`、85% 以上標記 `Warning`。
 //!
-//! 五狀態（`DESIGN_SYSTEM` §7）：遙測未到顯示「等待資料」（載入中）；宿主回報空清單顯示
+//! 五狀態（`DESIGN_SYSTEM` §11）：遙測未到顯示「等待資料」（載入中）；宿主回報空清單顯示
 //! 「尚無磁碟資料」並說明原因（空）；磁碟分段連續缺席達 [`DEGRADED_MISSING_STREAK`] 次時
 //! 保留舊資料並標記「無法取得磁碟資料」（錯誤降級）。
 
@@ -21,7 +21,7 @@ enum StorageStyle {
     MinimalCards,
 }
 
-/// 沒有磁碟可顯示的原因：決定空狀態的文案（見 `DESIGN_SYSTEM` §7「載入中」與「空」是不同狀態）。
+/// 沒有磁碟可顯示的原因：決定空狀態的文案（見 `DESIGN_SYSTEM` §11「載入中」與「空」是不同狀態）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StorageEmptyReason {
     /// 第一批磁碟遙測尚未送達（載入中）。
@@ -51,7 +51,7 @@ const ACTION_MIRRORED_KEYS: &[&str] = &["show_free", "display_style"];
 /// 圓環中央百分比的語意標籤：各尺寸的圓環一律畫已使用比例，以此寫在環內百分比下方一行。
 const USED_LABEL: &str = "已使用";
 
-/// 磁碟遙測分段連續缺席的門檻次數：超過時保留舊資料並標記「無法取得」（`DESIGN_SYSTEM` §7「錯誤降級」）。
+/// 磁碟遙測分段連續缺席的門檻次數：超過時保留舊資料並標記「無法取得」（`DESIGN_SYSTEM` §11「錯誤降級」）。
 /// 宿主約每秒推送一次遙測，磁碟分段自首拍即存在、缺席計數以秒計：
 /// 3 次約 3 秒，足以區分短暫缺席與資料源故障（生產環境實質上不可達，純屬防禦）。
 const DEGRADED_MISSING_STREAK: u32 = 3;
@@ -231,7 +231,7 @@ fn title_text(content: impl Into<String>) -> UiNode {
         content: content.into(),
         size: 13.0,
         weight: 600,
-        color: SemanticColor::Primary,
+        color: SemanticColor::Secondary,
         tabular_nums: false,
         ellipsis: true,
     }

@@ -13,11 +13,11 @@ use deskkit_sdk::{
 /// 找不到任何可追蹤裝置時的卡片標題。
 const EMPTY_TITLE: &str = "裝置電量";
 
-/// 空狀態的次要色電池圖示（32 DIP 淡色圓角底，置中於「未偵測到電池」上方）。
-const EMPTY_ICON: &str = "icon:battery:secondary@32";
+/// 空狀態的次要色電池圖示（Quiet Glass：`:plain` 單色圖示、無彩色底板，置中於說明上方）。
+const EMPTY_ICON: &str = "icon:battery:secondary:plain@32";
 
-/// 空狀態電池圖示底板的圓角 (DIP)。
-const EMPTY_ICON_RADIUS: f32 = 8.0;
+/// 空狀態圖示方框的圓角 (DIP)：`:plain` 圖示無底板，與 widget-battery 一致設 0.0。
+const EMPTY_ICON_RADIUS: f32 = 0.0;
 
 /// 沒有可顯示裝置的原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,7 +202,7 @@ impl DeviceBatteryWidget {
                 content: EMPTY_TITLE.to_string(),
                 size: 13.0,
                 weight: 600,
-                color: SemanticColor::Primary,
+                color: SemanticColor::Secondary,
                 tabular_nums: false,
                 ellipsis: true,
             },
@@ -305,16 +305,18 @@ impl Widget for DeviceBatteryWidget {
             content: dev.name.clone(),
             size: 13.0,
             weight: 600,
-            color: SemanticColor::Primary,
+            color: SemanticColor::Secondary,
             tabular_nums: false,
             ellipsis: true,
         };
+        // Quiet Glass §7 資訊減法：正常狀態已由電量條／圓環的顏色表達，不再重複「電量正常」字樣；
+        // 只有顏色無法完整表達的狀態（充電中、電量偏低）才留下文字。
         let status = if dev.charging {
             "充電中"
         } else if dev.percent <= self.low_battery_warn {
             "電量偏低"
         } else {
-            "電量正常"
+            ""
         };
         if !matches!(ctx.size, WidgetSize::Medium4x2) {
             // 2×2：左上裝置名稱 + 其下單一大圓環
@@ -354,7 +356,7 @@ impl Widget for DeviceBatteryWidget {
                     },
                     UiNode::Text {
                         content: value_text,
-                        size: 38.0,
+                        size: 36.0,
                         weight: 500,
                         color: SemanticColor::Primary,
                         tabular_nums: true,
@@ -373,24 +375,56 @@ impl Widget for DeviceBatteryWidget {
 
         // 4×2 圓環（與電池總覽小工具的單一裝置版面一致）：左側圓環內放百分比數字；
         // 右欄佔滿剩餘寬度、整組垂直置中：標題（裝置名稱純文字）、13 DIP 狀態行
-        // （充電中帶閃電圖示；連線協定預設隱藏，開啟 `show_protocol` 才接在狀態之後），
+        // （充電中帶閃電圖示；正常狀態不顯示字樣，見 [`Self::on_render`] 的 status；
+        // 連線協定預設隱藏，開啟 `show_protocol` 才接在狀態之後），
         // 其下一條全寬電量條（顏色與圓環同一門檻），把右欄的寬度用滿
-        let mut status_row = vec![UiNode::Text {
-            content: if dev.charging {
-                format!("[bolt] {status}")
-            } else {
-                status.to_string()
-            },
-            size: 13.0,
-            weight: 500,
-            color,
-            tabular_nums: false,
-            ellipsis: false,
-        }];
+        let mut status_row = Vec::new();
+        if !status.is_empty() {
+            status_row.push(UiNode::Text {
+                content: if dev.charging {
+                    format!("[bolt] {status}")
+                } else {
+                    status.to_string()
+                },
+                size: 13.0,
+                weight: 500,
+                color,
+                tabular_nums: false,
+                ellipsis: false,
+            });
+        }
         if self.show_protocol && !dev.protocol.is_empty() {
             status_row.push(UiNode::caption(format!("· {}", dev.protocol), 13.0, false));
         }
         status_row.push(UiNode::Spacer);
+        let mut right_column = vec![
+            UiNode::Spacer,
+            UiNode::Text {
+                content: dev.name.clone(),
+                size: 13.0,
+                weight: 600,
+                // Quiet Glass §3.1：裝置名稱屬次要色
+                color: SemanticColor::Secondary,
+                tabular_nums: false,
+                ellipsis: true,
+            },
+        ];
+        // 正常狀態沒有狀態文字時不掛空的 HStack：只含 Spacer 的 HStack 高度為零，
+        // 但行內兩個 4 DIP 間距仍會保留，名稱與電量條之間會多出約 8 DIP 死空間。
+        if status_row.iter().any(|n| !matches!(n, UiNode::Spacer)) {
+            right_column.push(UiNode::HStack {
+                gap: 6.0,
+                padding: 0.0,
+                children: status_row,
+            });
+        }
+        right_column.push(UiNode::ProgressBar {
+            label: String::new(),
+            ratio,
+            value_text: String::new(),
+            color,
+        });
+        right_column.push(UiNode::Spacer);
         UiNode::HStack {
             gap: 16.0,
             padding: 16.0,
@@ -408,29 +442,7 @@ impl Widget for DeviceBatteryWidget {
                 UiNode::VStack {
                     gap: 4.0,
                     padding: 0.0,
-                    children: vec![
-                        UiNode::Spacer,
-                        UiNode::Text {
-                            content: dev.name.clone(),
-                            size: 13.0,
-                            weight: 600,
-                            color: SemanticColor::Primary,
-                            tabular_nums: false,
-                            ellipsis: true,
-                        },
-                        UiNode::HStack {
-                            gap: 6.0,
-                            padding: 0.0,
-                            children: status_row,
-                        },
-                        UiNode::ProgressBar {
-                            label: String::new(),
-                            ratio,
-                            value_text: String::new(),
-                            color,
-                        },
-                        UiNode::Spacer,
-                    ],
+                    children: right_column,
                 },
             ],
         }
@@ -500,14 +512,8 @@ mod tests {
                 })
                 .collect()
         };
-        // 協定名稱預設隱藏
-        assert_eq!(
-            texts_of(&w),
-            vec![
-                ("MX Master 3S".to_string(), 13.0, 600),
-                ("電量正常".to_string(), 13.0, 500)
-            ]
-        );
+        // 協定名稱預設隱藏；正常狀態不顯示冗餘字樣（Quiet Glass §7）
+        assert_eq!(texts_of(&w), vec![("MX Master 3S".to_string(), 13.0, 600)]);
         let wide_flat = w.on_render(&wide).to_flat_nodes();
         assert!(wide_flat.iter().any(|n| matches!(
             &n.kind,
@@ -526,7 +532,8 @@ mod tests {
             .iter()
             .filter(|n| matches!(n.kind, FlatNodeKind::Spacer))
             .count();
-        assert_eq!(spacers, 3);
+        // 正常狀態沒有狀態行（只含 Spacer 的空 HStack 不掛載），右欄只剩上下置中的兩顆。
+        assert_eq!(spacers, 2);
         // 兩種 4x2 樣式預設都不出現協定；明確開啟 show_protocol 才顯示
         assert!(
             w.on_config_changed("display_style = horizontal_bar")
@@ -571,25 +578,22 @@ show_protocol = true"
         let primary = SemanticColor::Primary;
         let secondary = SemanticColor::Secondary;
         // 2×2：說明拆成兩行，不被截斷
+        let tertiary = SemanticColor::Tertiary;
         assert_eq!(
             empty_texts(&w, WidgetSize::Small2x2),
             vec![
-                (EMPTY_TITLE.to_string(), 13.0, primary),
+                (EMPTY_TITLE.to_string(), 13.0, secondary),
                 ("尚未選擇裝置".to_string(), 13.0, primary),
-                ("可在設定中選擇".to_string(), 11.0, secondary),
-                ("要追蹤的藍牙裝置".to_string(), 11.0, secondary),
+                ("可在設定中選擇".to_string(), 11.0, tertiary),
+                ("要追蹤的藍牙裝置".to_string(), 11.0, tertiary),
             ]
         );
         assert_eq!(
             empty_texts(&w, WidgetSize::Medium4x2),
             vec![
-                (EMPTY_TITLE.to_string(), 13.0, primary),
+                (EMPTY_TITLE.to_string(), 13.0, secondary),
                 ("尚未選擇裝置".to_string(), 13.0, primary),
-                (
-                    "可在設定中選擇要追蹤的藍牙裝置".to_string(),
-                    12.0,
-                    secondary
-                ),
+                ("可在設定中選擇要追蹤的藍牙裝置".to_string(), 12.0, tertiary),
             ]
         );
     }
@@ -603,7 +607,7 @@ show_protocol = true"
             let texts = empty_texts(&w, size);
             assert_eq!(texts[1].0, "找不到 AirPods", "{size:?}");
             assert_eq!(texts[2].0, "確認裝置已開機並連線", "{size:?}");
-            assert_eq!(texts[2].2, SemanticColor::Secondary);
+            assert_eq!(texts[2].2, SemanticColor::Tertiary);
             assert_eq!(texts.len(), 3);
         }
         // 以槽位指定但該槽位沒有裝置

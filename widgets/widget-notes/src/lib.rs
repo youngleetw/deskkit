@@ -1074,7 +1074,7 @@ impl Widget for NotesWidget {
                 content: TITLE.to_string(),
                 size: 13.0,
                 weight: 600,
-                color: SemanticColor::Primary,
+                color: SemanticColor::Secondary,
                 tabular_nums: false,
                 ellipsis: true,
             },
@@ -1235,9 +1235,12 @@ mod tests {
         let small = FrameContext::for_size(WidgetSize::Small2x2, ThemeMode::Dark, 1.0);
         let flat = w.on_render(&small).to_flat_nodes();
         let small_texts = texts(&flat);
-        // 標題固定為清單名稱，不以狀態語當標題
-        assert_eq!(small_texts[0], (TITLE.to_string(), SemanticColor::Primary));
-        assert!(small_texts.contains(&("+3".to_string(), SemanticColor::Secondary)));
+        // 標題固定為清單名稱（Quiet Glass §3.1 卡片標題次要色），不以狀態語當標題
+        assert_eq!(
+            small_texts[0],
+            (TITLE.to_string(), SemanticColor::Secondary)
+        );
+        assert!(small_texts.contains(&("+3".to_string(), SemanticColor::Tertiary)));
         assert_eq!(actions(&flat), ["prompt_add", "toggle:1", "toggle:2"]);
         // 勾選鈕為純圖示，文字是獨立的純文字節點
         assert!(flat.iter().all(|n| match &n.kind {

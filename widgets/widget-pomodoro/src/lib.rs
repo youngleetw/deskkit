@@ -665,7 +665,7 @@ impl PomodoroWidget {
             content: self.title_text().to_string(),
             size: 13.0,
             weight: 600,
-            color: SemanticColor::Primary,
+            color: SemanticColor::Secondary,
             tabular_nums: false,
             ellipsis: true,
         }
@@ -1170,7 +1170,7 @@ mod tests {
             }
         }
 
-        // 標題為純文字階段名稱（不帶前置圖示）13 / 600 主色
+        // 標題為純文字階段名稱（不帶前置圖示）13 / 600 次要色（Quiet Glass §3.1）
         let mut fresh = PomodoroWidget::default();
         assert!(fresh.on_init("").is_ok());
         let medium = FrameContext::for_size(WidgetSize::Medium4x2, ThemeMode::Dark, 1.0);
@@ -1181,12 +1181,10 @@ mod tests {
                 .iter()
                 .any(|n| matches!(
                     &n.kind,
-                    deskkit_sdk::FlatNodeKind::Text { content, size, weight, color, .. }
-                        if content == "專注"
-                            && (*size - 13.0).abs() < 0.01
-                            && *weight == 600
-                            && *color == SemanticColor::Primary
-                ))
+                    deskkit_sdk::FlatNodeKind::Text
+                        { content, size, weight, color, .. } if content == "專注" &&
+                        (*size - 13.0).abs() < 0.01 && *weight == 600 && *color ==
+                        SemanticColor::Secondary))
         );
 
         assert_ring_follows_remaining_time();

@@ -153,7 +153,7 @@ impl NetworkStatusWidget {
         }
     }
 
-    /// 非連線狀態的提示小字：等待中為次要色「等待資料」（資料尚未抵達，不是錯誤，
+    /// 非連線狀態的提示小字：等待中為三級色「等待資料」（資料尚未抵達，不是錯誤，
     /// 不用警示色），已斷線為警示色「已斷線」；已連線時為 `None`（同一位置改由峰值、
     /// 延遲或 IP 小字佔用）。
     fn state_caption(&self) -> Option<UiNode> {
@@ -185,7 +185,7 @@ impl NetworkStatusWidget {
         Some(peak.max(0.0).round() as u64)
     }
 
-    /// 走勢圖的刻度參考「峰值 3.62 MB/s」（11 DIP 次要色）：依峰值自動縮放的走勢圖頂端代表的速率；
+    /// 走勢圖的刻度參考「峰值 3.62 MB/s」（11 DIP 三級色）：依峰值自動縮放的走勢圖頂端代表的速率；
     /// 尚無資料時為 `None`。
     fn peak_caption(&self) -> Option<UiNode> {
         self.window_peak()
@@ -400,7 +400,10 @@ fn speed_number(number: String, unit: &str, size: f32) -> UiNode {
     }
 }
 
-/// 下載或上傳其中一個方向的箭頭、方向色與名稱。
+/// 下載或上傳其中一個方向的箭頭、走勢線方向色與名稱。
+///
+/// Quiet Glass §5.3／§9.3：標籤旁的小圖示（上傳／下載箭頭）為單色微透明白，
+/// 不隨方向染色；[`Direction::color`] 只供迷你走勢線使用（§6.2 數據線保留語意色）。
 #[derive(Debug, Clone, Copy)]
 struct Direction {
     icon: &'static str,
@@ -408,33 +411,33 @@ struct Direction {
     label: &'static str,
 }
 
-/// ↓ 下載：強調藍（與磁碟活動的 ↓ 讀取同一方向色規則）。
+/// ↓ 下載：走勢線強調藍（與磁碟活動的 ↓ 讀取同一方向色規則）。
 const DOWN: Direction = Direction {
     icon: "[down]",
     color: RX_COLOR,
     label: "下載",
 };
 
-/// ↑ 上傳：成功綠（與磁碟活動的 ↑ 寫入同一方向色規則）。
+/// ↑ 上傳：走勢線成功綠（與磁碟活動的 ↑ 寫入同一方向色規則）。
 const UP: Direction = Direction {
     icon: "[up]",
     color: TX_COLOR,
     label: "上傳",
 };
 
-/// 方向箭頭（11 DIP、方向色）。
+/// 方向箭頭（11 DIP、三級白單色：Quiet Glass §5.3 標籤旁小圖示不染色）。
 fn direction_arrow(direction: Direction) -> UiNode {
     UiNode::Text {
         content: direction.icon.to_string(),
         size: 11.0,
         weight: 600,
-        color: direction.color,
+        color: SemanticColor::Tertiary,
         tabular_nums: false,
         ellipsis: false,
     }
 }
 
-/// 速率上方的標籤列：方向色箭頭 + 11 DIP 次要色方向名稱（靠左，寫法同磁碟活動）。
+/// 速率上方的標籤列：三級白箭頭 + 11 DIP 三級白方向名稱（靠左，Quiet Glass §9.3 降亮度）。
 fn direction_label(direction: Direction) -> UiNode {
     UiNode::HStack {
         gap: 4.0,
@@ -586,8 +589,9 @@ fn fit_copy_key_header(flat: &mut [FlatUiNode], size: WidgetSize, card_width: f3
     }
 }
 
-/// 6×4 下載與上傳速率的字級：兩條通道等高並列，數值同字級（同 4×2 / 4×4）。
-const XLARGE_SPEED_SIZE: f32 = 44.0;
+/// 下載與上傳速率的字級（Quiet Glass §4 Hero Metric 上限 36 DIP）：
+/// 兩條通道等高並列，數值同字級（同 4×2 / 4×4 / 6×4）。
+const XLARGE_SPEED_SIZE: f32 = 36.0;
 
 /// 6×4 兩條通道之間的間距 (DIP)：左欄速率區塊與右欄走勢圖用同一間距，上下緣才對齊。
 const XLARGE_LANE_GAP: f32 = 16.0;
@@ -672,11 +676,8 @@ impl NetworkStatusWidget {
             content,
             size: 13.0,
             weight: 600,
-            color: if self.state == NetState::Connected {
-                SemanticColor::Primary
-            } else {
-                SemanticColor::Secondary
-            },
+            // Quiet Glass Card Title 一律次要色（斷線時本就無強調色可用）
+            color: SemanticColor::Secondary,
             tabular_nums: false,
             ellipsis: true,
         }
@@ -736,7 +737,7 @@ impl NetworkStatusWidget {
         }
     }
 
-    /// 速率區塊：方向標籤列（方向色箭頭 + 次要色名稱）在上，下方為大數字 + 小字單位。
+    /// 速率區塊：方向標籤列（三級白箭頭 + 三級白名稱）在上，下方為大數字 + 小字單位。
     fn speed_block(direction: Direction, (number, unit): (String, &str), size: f32) -> UiNode {
         UiNode::VStack {
             gap: 0.0,
@@ -745,7 +746,7 @@ impl NetworkStatusWidget {
         }
     }
 
-    /// 「方向色箭頭 + 名稱 速率」單行圖例（11 DIP 次要色，寫法同磁碟活動的另一方向速率）。
+    /// 「三級白箭頭 + 名稱 速率」單行圖例（11 DIP 次要色，寫法同磁碟活動的另一方向速率）。
     fn rate_legend(&self, direction: Direction, bytes_per_sec: u64) -> UiNode {
         UiNode::HStack {
             gap: 4.0,
@@ -1116,7 +1117,7 @@ mod tests {
             let shown = flat.iter().any(|n| {
                 matches!(
                     &n.kind,
-                    deskkit_sdk::FlatNodeKind::Text { content, color: SemanticColor::Secondary, .. }
+                    deskkit_sdk::FlatNodeKind::Text { content, color: SemanticColor::Tertiary, .. }
                         if content == "192.168.1.50"
                             || (size == WidgetSize::XLarge6x4
                                 && content == "延遲 12 ms · 192.168.1.50")
@@ -1442,7 +1443,11 @@ mod tests {
             ] {
                 let flat =
                     widget.on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.0));
-                for (arrow, expected) in [("[down]", RX_COLOR), ("[up]", TX_COLOR)] {
+                // Quiet Glass §5.3／§9.3：方向箭頭為單色微透明白（三級），不隨方向染色
+                for (arrow, expected) in [
+                    ("[down]", SemanticColor::Tertiary),
+                    ("[up]", SemanticColor::Tertiary),
+                ] {
                     let colours: Vec<SemanticColor> = flat
                         .iter()
                         .filter_map(|n| match &n.kind {
@@ -1564,7 +1569,7 @@ mod tests {
         }
         assert_eq!(
             peaks(&widget),
-            [("峰值 3.62 MB/s".to_string(), 11.0, SemanticColor::Secondary)]
+            [("峰值 3.62 MB/s".to_string(), 11.0, SemanticColor::Tertiary)]
         );
         for style in ["speed_gauges", "compact_cards"] {
             assert!(
@@ -1607,7 +1612,7 @@ mod tests {
         let peak = flat.iter().position(|n| {
             matches!(
                 &n.kind,
-                FlatNodeKind::Text { content, size, color: SemanticColor::Secondary, .. }
+                FlatNodeKind::Text { content, size, color: SemanticColor::Tertiary, .. }
                     if content == "峰值 3.62 MB/s" && (*size - 11.0).abs() < 0.01
             )
         });
@@ -1720,7 +1725,7 @@ mod tests {
         WidgetSize::XLarge6x4,
     ];
 
-    /// 五狀態「載入中」：第一筆遙測前，所有尺寸為「等待中」——標題「等待中」、次要色
+    /// 五狀態「載入中」：第一筆遙測前，所有尺寸為「等待中」——標題「等待中」、三級色
     /// 「等待資料」、速率以 `--` 呈現（不用 0 冒充），不出現「未連線／已斷線」
     /// 文案，也不用警示色。
     #[test]
@@ -1732,8 +1737,8 @@ mod tests {
             assert!(
                 texts
                     .iter()
-                    .any(|(c, col)| c == "等待資料" && *col == SemanticColor::Secondary),
-                "{size:?}: 等待狀態提示為次要色"
+                    .any(|(c, col)| c == "等待資料" && *col == SemanticColor::Tertiary),
+                "{size:?}: 等待狀態提示為三級色"
             );
             assert!(
                 !texts.iter().any(|(c, _)| c == "未連線" || c == "已斷線"),
@@ -1768,7 +1773,7 @@ mod tests {
             assert!(
                 texts
                     .iter()
-                    .any(|(c, col)| c == "等待資料" && *col == SemanticColor::Secondary),
+                    .any(|(c, col)| c == "等待資料" && *col == SemanticColor::Tertiary),
                 "{style}"
             );
             assert!(
@@ -1800,11 +1805,11 @@ mod tests {
                     .any(|(c, _)| c == "等待中" || c == "等待資料" || c == "已斷線"),
                 "{size:?}: 上線後不殘留等待／斷線文案"
             );
-            // 乙太介面命名：標題為「乙太網路」（主要色）
+            // 乙太介面命名：標題為「乙太網路」（Quiet Glass §3.1 卡片標題次要色）
             assert!(
                 texts
                     .iter()
-                    .any(|(c, col)| c == "乙太網路" && *col == SemanticColor::Primary),
+                    .any(|(c, col)| c == "乙太網路" && *col == SemanticColor::Secondary),
                 "{size:?}"
             );
         }
@@ -1824,11 +1829,11 @@ mod tests {
         for size in ALL_SIZES {
             let w = text_colors(&waiting, size);
             let d = text_colors(&offline, size);
-            // 等待：次要色提示，無警示色
+            // 等待：三級色提示，無警示色
             assert!(w.iter().any(|(c, _)| c == "等待中"), "{size:?}");
             assert!(
                 w.iter()
-                    .any(|(c, col)| c == "等待資料" && *col == SemanticColor::Secondary),
+                    .any(|(c, col)| c == "等待資料" && *col == SemanticColor::Tertiary),
                 "{size:?}"
             );
             assert!(

@@ -359,19 +359,19 @@ fn clean_device_name(raw: &str) -> String {
     name.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// 卡片標題（13 / 600 主文字色）。
+/// 卡片標題（13 / 600 次要色，Quiet Glass §3.1）。
 fn title_text(content: String) -> UiNode {
     UiNode::Text {
         content,
         size: 13.0,
         weight: 600,
-        color: SemanticColor::Primary,
+        color: SemanticColor::Secondary,
         tabular_nums: false,
         ellipsis: true,
     }
 }
 
-/// 卡片副標（12 DIP 次要色，比 13 DIP 標題「音量」小一級；過長由引擎以省略號截斷）：
+/// 卡片副標（12 DIP 三級色，比 13 DIP 標題「音量」小一級；過長由引擎以省略號截斷）：
 /// 目前輸出裝置名稱。
 fn subtitle_text(content: String) -> UiNode {
     UiNode::caption(content, SUBTITLE_SIZE, false)
@@ -870,7 +870,7 @@ const SUBTITLE_SIZE: f32 = 12.0;
 /// 靜音鍵並列），加上此間距約 56 DIP 一列；五台時合計約 256 DIP，仍在標題以下的高度內。
 const XLARGE_DEVICE_GAP: f32 = 24.0;
 /// 6×4 左欄主輸出音量大數字的字級 (DIP)。
-const XLARGE_HERO_SIZE: f32 = 44.0;
+const XLARGE_HERO_SIZE: f32 = 36.0;
 /// 6×4 左欄「大數字＋滑桿＋按鈕」組內的固定列距 (DIP)。
 const SLIDER_GROUP_GAP: f32 = 10.0;
 /// 6×4 左欄上下彈性間隔的伸展係數：遠大於其他元素的 1，剩餘高度幾乎全由間隔分配，
@@ -879,8 +879,8 @@ const SPACER_GROW: f32 = 1_000.0;
 
 /// 2×2 主輸出音量大數字的字級 (DIP)：標題下多一行裝置名稱副標，字級略收以免擠掉按鈕列。
 const SMALL_HERO_SIZE: f32 = 32.0;
-/// 4×4 主輸出音量大數字的字級 (DIP)。
-const LARGE_HERO_SIZE: f32 = 44.0;
+/// 4×4／6×4 主輸出音量大數字的字級 (DIP)（Quiet Glass §4 Hero Metric 上限 36）。
+const LARGE_HERO_SIZE: f32 = 36.0;
 /// 4×4 裝置列之間的固定空白 (DIP)：四台（約 31 DIP 一列）時仍放得進大數字以下的高度。
 const LARGE_DEVICE_GAP: f32 = 16.0;
 
@@ -908,7 +908,7 @@ mod tests {
                         Some((content.as_str(), *size, *weight, *color)),
                     _ => None,
                 }),
-                Some(("音量", s, 600, SemanticColor::Primary)) if (s - 13.0).abs() < f32::EPSILON
+                Some(("音量", s, 600, SemanticColor::Secondary)) if (s - 13.0).abs() < f32::EPSILON
             ));
             let icon_of = |action: &str| {
                 flat.iter().find_map(|n| match &n.kind {
@@ -1139,15 +1139,15 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            // 第一行為標題「音量」，第二行為 12 DIP 次要色的裝置名稱副標（比標題小，過長以省略號截斷）
+            // 第一行為標題「音量」（次要色），第二行為 12 DIP 三級色的裝置名稱副標（比標題小，過長以省略號截斷）
             assert_eq!(
                 texts.first().copied(),
-                Some(("音量", 13.0, SemanticColor::Primary, true)),
+                Some(("音量", 13.0, SemanticColor::Secondary, true)),
                 "{size:?}"
             );
             assert_eq!(
                 texts.get(1).copied(),
-                Some(("Realtek Audio", 12.0, SemanticColor::Secondary, true)),
+                Some(("Realtek Audio", 12.0, SemanticColor::Tertiary, true)),
                 "{size:?}"
             );
         }
@@ -1266,7 +1266,7 @@ mod tests {
             .to_flat_nodes();
         assert!(flat.iter().any(|n| matches!(
             &n.kind,
-            deskkit_sdk::FlatNodeKind::Text { content, color: SemanticColor::Secondary, .. }
+            deskkit_sdk::FlatNodeKind::Text { content, color: SemanticColor::Tertiary, .. }
                 if content == "Realtek Audio"
         )));
     }

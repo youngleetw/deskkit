@@ -1158,7 +1158,7 @@ mod tests {
         ));
         assert!(matches!(
             left.last().map(|n| &n.kind),
-            Some(FlatNodeKind::Text { content, color: SemanticColor::Secondary, .. })
+            Some(FlatNodeKind::Text { content, color: SemanticColor::Tertiary, .. })
                 if content == "Spotify · 正在播放"
         ));
         let right = children_of(columns[1].id);
