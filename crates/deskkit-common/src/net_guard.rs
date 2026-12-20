@@ -228,8 +228,12 @@ fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
     if seg[0] == 0x2001 && seg[1] == 0x0db8 {
         return true;
     }
-    // NAT64 64:ff9b::/96：檢查內嵌的 IPv4
-    if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6].iter().all(|&s| s == 0) {
+    // NAT64 64:ff9b::/96 與 64:ff9b:1::/48（RFC 8215）：檢查內嵌的 IPv4
+    if seg[0] == 0x0064
+        && seg[1] == 0xff9b
+        && ((seg[2..6].iter().all(|&s| s == 0))
+            || (seg[2] == 0x0001 && seg[3..6].iter().all(|&s| s == 0)))
+    {
         return is_forbidden_v4(embedded_v4(seg[6], seg[7]));
     }
     // 6to4 2002::/16：檢查內嵌的 IPv4

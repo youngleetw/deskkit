@@ -156,7 +156,7 @@ impl SceneFile {
         Some((index, scene))
     }
 
-    /// 把刪除的情境放回原本的位置（「復原」）。名稱已被占用時加上序號；已達上限時不放回。
+    /// 把刪除的情境放回原本的位置（「復原」）。名稱已被佔用時加上序號；已達上限時不放回。
     pub fn restore(&mut self, index: usize, mut scene: Scene) -> bool {
         if self.scenes.len() >= MAX_SCENES || self.get(&scene.id).is_some() {
             return false;

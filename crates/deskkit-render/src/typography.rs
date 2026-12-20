@@ -679,11 +679,20 @@ impl FontSystem {
     }
 }
 
-/// 判斷 UTF-16 碼元是否為 CJK 表意文字、假名、諺文、注音或全形標點（與 `CJK_RANGES` 對齊）。
+/// 判斷 UTF-16 碼元是否屬於 `CJK_RANGES` 的 BMP 部分（CJK 表意文字、假名、諺文音節、
+/// 注音與全形標點），使字重軟化與 `DWrite` 後備字族的分類一致。兩處已知差異：
+/// Ext B 以後（0x20000..=0x2FA1F）需代理對結對才能辨識，逐碼元不可達，故不軟化；
+/// 諺文字母（0x3130..=0x318F）與易經卦象（0x4DC0..=0x4DFF）不在 `CJK_RANGES` 內、
+/// 由預設後備字族繪製，同樣不施加 CJK 字重軟化。
 const fn is_cjk_unit(unit: u16) -> bool {
     matches!(
         unit,
-        0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF
+        0x2E80..=0x312F
+            | 0x3190..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFFEF
     )
 }
 

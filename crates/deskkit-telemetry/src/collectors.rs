@@ -764,16 +764,14 @@ impl WindowsTelemetryProvider {
 
 impl TelemetryProvider for WindowsTelemetryProvider {
     fn sample_cpu(&mut self, batch: &mut MaskedTelemetryBatch) {
-        let (util, freq_mhz) = self
-            .cpu_query
-            .as_mut()
-            .and_then(PdhCpuQuery::sample)
-            .unwrap_or((0.0, 0));
-        batch.cpu = Some(CpuSnapshot {
-            total_utility_pct: util,
-            frequency_mhz: freq_mhz,
-            logical_cores: self.logical_cores,
-        });
+        // PDH 查詢或取樣失敗時不捏造 0 值快照，讓消費端如實顯示「無法使用」。
+        if let Some((util, freq_mhz)) = self.cpu_query.as_mut().and_then(PdhCpuQuery::sample) {
+            batch.cpu = Some(CpuSnapshot {
+                total_utility_pct: util,
+                frequency_mhz: freq_mhz,
+                logical_cores: self.logical_cores,
+            });
+        }
     }
 
     fn sample_memory(&mut self, batch: &mut MaskedTelemetryBatch) {
@@ -919,9 +917,10 @@ impl TelemetryProvider for WindowsTelemetryProvider {
         if unsafe { GetSystemPowerStatus(&raw mut power).is_ok() } {
             let percent = (power.BatteryLifePercent <= 100).then_some(power.BatteryLifePercent);
             let ac_powered = power.ACLineStatus == 1;
+            // `BatteryLifeTime` 單位為分鐘，契約欄位為秒，在此換算（飽和防溢位）。
             let remaining_secs =
                 (!ac_powered && power.BatteryLifeTime != u32::MAX && power.BatteryLifeTime > 0)
-                    .then_some(power.BatteryLifeTime);
+                    .then_some(power.BatteryLifeTime.saturating_mul(60));
 
             // 僅於系統確實存在電池時才每 5 分鐘查詢一次 IOCTL 健康度，桌機零開銷
             let health = if percent.is_some() {
@@ -1066,14 +1065,15 @@ impl TelemetryProvider for WindowsTelemetryProvider {
             .as_mut()
             .and_then(PdhGpuQuery::sample_utilization_pct);
         let vram_info = query_primary_gpu_vram();
-        if util_pct.is_none() && vram_info.is_none() {
+        // 使用率無法取得時不捏造 0%（`GpuSnapshot` 無「未知」語意），VRAM 資料一并不上報。
+        let Some(util_pct) = util_pct else {
             batch.gpu = None;
             return;
-        }
+        };
         let (adapter_name, vram_used_bytes, vram_total_bytes) =
             vram_info.unwrap_or_else(|| ("GPU".to_string(), 0, 0));
         batch.gpu = Some(GpuSnapshot {
-            utilization_pct: util_pct.unwrap_or(0.0).clamp(0.0, 100.0),
+            utilization_pct: util_pct.clamp(0.0, 100.0),
             vram_used_bytes,
             vram_total_bytes,
             adapter_name,

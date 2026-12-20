@@ -10,7 +10,7 @@ use crate::manager_center::HighContrastPalette;
 
 /// 小工具卡片調色盤（涵蓋毛玻璃材質、邊緣折射高光、按鈕三態與全語意色彩）。
 #[derive(Debug, Clone, Copy)]
-pub struct ThemePalette {
+pub(crate) struct ThemePalette {
     /// 卡片材質著色層（疊於自模糊桌布之上，決定玻璃的明度與通透度）
     pub surface_bg: ColorRgba,
     /// 無桌布降級時的近不透明基底
@@ -41,10 +41,9 @@ pub struct ThemePalette {
     pub text_secondary: ColorRgba,
     /// 第三層次要文字色（Apple tertiaryLabel，用於弱化輔助標註）
     pub text_tertiary: ColorRgba,
-    /// 中性軌道色（進度條底軌）
+    /// 中性軌道色（進度條底軌；Quiet Glass 規格：統一使用中性白 `rgba(255,255,255,0.12)`，
+    /// 圓環底軌不再以語意色同色系染軌）
     pub gauge_track: ColorRgba,
-    /// 圓環儀表底軌相對於語意色的透明度倍率
-    pub gauge_track_tint_alpha: f32,
     /// 強調色（Apple System Blue）
     pub accent: ColorRgba,
     /// 正常 / 良好（Apple System Green）
@@ -64,13 +63,16 @@ pub struct ThemePalette {
 impl ThemePalette {
     /// 依主題模式回傳預設調色盤。
     #[must_use]
-    pub const fn for_mode(mode: ThemeMode) -> Self {
+    pub(crate) const fn for_mode(mode: ThemeMode) -> Self {
         Self::for_mode_with_tint(mode, None)
     }
 
     /// 依主題模式與選配桌布主色調（供 `ThemeMode::Tinted` 動態取色）產出調色盤。
     #[must_use]
-    pub const fn for_mode_with_tint(mode: ThemeMode, wallpaper_tint: Option<ColorRgba>) -> Self {
+    pub(crate) const fn for_mode_with_tint(
+        mode: ThemeMode,
+        wallpaper_tint: Option<ColorRgba>,
+    ) -> Self {
         const CLEAR: ColorRgba = ColorRgba::new(0.0, 0.0, 0.0, 0.0);
         match mode {
             ThemeMode::Light => Self {
@@ -92,7 +94,6 @@ impl ThemePalette {
                 text_secondary: ColorRgba::new(0.235, 0.235, 0.263, 0.78),
                 text_tertiary: ColorRgba::new(0.235, 0.235, 0.263, 0.52),
                 gauge_track: ColorRgba::new(0.46, 0.46, 0.50, 0.16),
-                gauge_track_tint_alpha: 0.20,
                 accent: ColorRgba::new(0.0, 0.478, 1.0, 1.0),
                 success: ColorRgba::new(0.204, 0.78, 0.349, 1.0),
                 warning: ColorRgba::new(1.0, 0.584, 0.0, 1.0),
@@ -102,25 +103,30 @@ impl ThemePalette {
                 text_shadow_alpha: 0.0,
             },
             ThemeMode::Dark => Self {
-                // Apple 深色毛玻璃預設通透度（0.84）與微弱鏡面內緣高光，透出後方柔和桌布氛圍
-                surface_bg: ColorRgba::new(0.11, 0.114, 0.128, 0.84),
-                surface_bg_fallback: ColorRgba::new(0.11, 0.114, 0.128, 0.88),
-                surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.075),
-                surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.18),
-                surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.06),
+                // Quiet Glass 深色玻璃：--surface-glass rgba(24, 26, 34, 0.52)，
+                // 搭配頂亮底暗漸層邊框、頂緣內縮高光與 0 8px 32px rgba(0,0,0,0.24) 投影
+                surface_bg: ColorRgba::new(0.094, 0.102, 0.133, 0.52),
+                surface_bg_fallback: ColorRgba::new(0.094, 0.102, 0.133, 0.86),
+                // inset 0 1px 0 rgba(255,255,255,0.14)
+                surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
+                // 內緣折射高光：頂亮 0.22 → 底暗 0.04
+                surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.22),
+                surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.04),
                 surface_edge_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.36),
-                shadow_alpha: 0.30,
+                shadow_alpha: 0.24,
 
                 separator: ColorRgba::new(1.0, 1.0, 1.0, 0.11),
-                button_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.12),
-                button_hover_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.20),
-                button_pressed_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.30),
+                // --surface-elevated rgba(255,255,255,0.08)；Hover 0.14
+                button_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.08),
+                button_hover_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
+                button_pressed_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.22),
                 button_border: CLEAR,
+                // 純白三級文字階層 96% / 62% / 38%
                 text_primary: ColorRgba::new(1.0, 1.0, 1.0, 0.96),
-                text_secondary: ColorRgba::new(0.92, 0.92, 0.96, 0.64),
-                text_tertiary: ColorRgba::new(0.92, 0.92, 0.96, 0.42),
-                gauge_track: ColorRgba::new(1.0, 1.0, 1.0, 0.13),
-                gauge_track_tint_alpha: 0.28,
+                text_secondary: ColorRgba::new(1.0, 1.0, 1.0, 0.62),
+                text_tertiary: ColorRgba::new(1.0, 1.0, 1.0, 0.38),
+                // --track-neutral rgba(255,255,255,0.12)
+                gauge_track: ColorRgba::new(1.0, 1.0, 1.0, 0.12),
                 accent: ColorRgba::new(0.039, 0.518, 1.0, 1.0),
                 success: ColorRgba::new(0.188, 0.82, 0.345, 1.0),
                 warning: ColorRgba::new(1.0, 0.624, 0.039, 1.0),
@@ -137,22 +143,21 @@ impl ThemePalette {
                 Self {
                     surface_bg: ColorRgba::new(bg_r, bg_g, bg_b, 0.50),
                     surface_bg_fallback: ColorRgba::new(bg_r, bg_g, bg_b, 0.90),
-                    surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.09),
-                    surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.30),
-                    surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.08),
+                    surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
+                    surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.22),
+                    surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.04),
                     surface_edge_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.26),
-                    shadow_alpha: 0.30,
+                    shadow_alpha: 0.24,
 
                     separator: ColorRgba::new(1.0, 1.0, 1.0, 0.11),
-                    button_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.13),
-                    button_hover_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.21),
-                    button_pressed_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.31),
+                    button_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.08),
+                    button_hover_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
+                    button_pressed_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.22),
                     button_border: CLEAR,
                     text_primary: ColorRgba::new(1.0, 1.0, 1.0, 0.95),
-                    text_secondary: ColorRgba::new(0.92, 0.93, 0.97, 0.66),
-                    text_tertiary: ColorRgba::new(0.92, 0.93, 0.97, 0.44),
-                    gauge_track: ColorRgba::new(1.0, 1.0, 1.0, 0.16),
-                    gauge_track_tint_alpha: 0.24,
+                    text_secondary: ColorRgba::new(1.0, 1.0, 1.0, 0.62),
+                    text_tertiary: ColorRgba::new(1.0, 1.0, 1.0, 0.38),
+                    gauge_track: ColorRgba::new(1.0, 1.0, 1.0, 0.12),
                     accent: ColorRgba::new(0.95, 0.96, 0.99, 0.95),
                     success: ColorRgba::new(0.80, 0.96, 0.85, 0.94),
                     warning: ColorRgba::new(0.99, 0.90, 0.72, 0.94),
@@ -176,7 +181,7 @@ impl ThemePalette {
     /// 強調與正常狀態 = `COLOR_HIGHLIGHT`、警戒與危險 = `COLOR_HOTLIGHT`、底軌 = `COLOR_GRAYTEXT`、
     /// 按鈕外框 = `COLOR_BTNTEXT`。使用者自訂的高對比配色（例如白底）因此也會正確套用到卡片。
     #[must_use]
-    pub const fn high_contrast_from(sys: &HighContrastPalette) -> Self {
+    pub(crate) const fn high_contrast_from(sys: &HighContrastPalette) -> Self {
         const CLEAR: ColorRgba = ColorRgba::new(0.0, 0.0, 0.0, 0.0);
         const fn with_alpha(c: ColorRgba, a: f32) -> ColorRgba {
             ColorRgba::new(c.r, c.g, c.b, a)
@@ -199,7 +204,6 @@ impl ThemePalette {
             text_secondary: sys.window_text,
             text_tertiary: sys.window_text,
             gauge_track: sys.gray_text,
-            gauge_track_tint_alpha: 0.38,
             accent: sys.highlight,
             success: sys.highlight,
             warning: sys.hot_light,
@@ -246,17 +250,6 @@ impl ThemePalette {
             _ => return base,
         };
         ColorRgba::new(base.r * r, base.g * g, base.b * b, base.a)
-    }
-
-    /// 為語意色產生略微提亮的漸層高光色（用於圓環、進度條頂端與微光效果）。
-    #[must_use]
-    pub const fn highlight_tint(c: ColorRgba) -> ColorRgba {
-        ColorRgba::new(
-            if c.r + 0.18 > 1.0 { 1.0 } else { c.r + 0.18 },
-            if c.g + 0.18 > 1.0 { 1.0 } else { c.g + 0.18 },
-            if c.b + 0.18 > 1.0 { 1.0 } else { c.b + 0.18 },
-            c.a,
-        )
     }
 
     /// 套用使用者自訂的小工具色調（色盤色相、飽和度、著色強度與卡片玻璃不透明度）。
@@ -549,7 +542,7 @@ impl ThemePalette {
     ///
     /// 高對比模式下固定不淡化、不去飽和，維持 Windows 系統無障礙對比度。
     #[must_use]
-    pub fn apply_sonoma_fade(self, factor: f32) -> Self {
+    pub(crate) fn apply_sonoma_fade(self, factor: f32) -> Self {
         let t = factor.clamp(0.0, 1.0);
         if self.high_contrast || t <= 0.001 {
             return self;
@@ -627,7 +620,7 @@ fn mix_rgb_add_alpha(
 
 /// 計算兩個不透明 sRGB 色彩的 WCAG 2.1 相對亮度對比度（1.0..=21.0）。
 #[must_use]
-pub fn wcag_contrast_ratio(a: ColorRgba, b: ColorRgba) -> f32 {
+pub(crate) fn wcag_contrast_ratio(a: ColorRgba, b: ColorRgba) -> f32 {
     fn rel_luma(c: ColorRgba) -> f32 {
         let lin = |v: f32| {
             let v = v.clamp(0.0, 1.0);

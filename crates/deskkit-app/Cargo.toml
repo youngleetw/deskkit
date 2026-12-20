@@ -29,4 +29,4 @@ serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 # 小工具庫縮圖磁碟快取的像素壓縮（純 Rust Deflate；已在相依樹中，不新增下載）
-miniz_oxide = "0.9"
+miniz_oxide.workspace = true

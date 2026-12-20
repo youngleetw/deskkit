@@ -155,9 +155,15 @@ pub(crate) fn fetch_google(
         "/calendar/v3/users/me/calendarList?minAccessRole=reader&maxResults=100&fields={}",
         percent_encode("items(id,selected,primary)")
     );
-    let mut calendar_ids = authorized_get(GOOGLE_HOST, &list_path, token, &[])
-        .map(|body| parse_google_calendar_ids(&body))
-        .unwrap_or_default();
+    let mut calendar_ids = match authorized_get(GOOGLE_HOST, &list_path, token, &[]) {
+        Ok(body) => parse_google_calendar_ids(&body),
+        Err(err) => {
+            // 清單抓取失敗只影響涵蓋範圍（降級為只同步主要行事曆），且不計入 attempted/failed；
+            // 不記錄的話使用者無從得知其他行事曆的行程遺漏。
+            tracing::warn!(%err, "Google 行事曆清單取得失敗，僅同步主要行事曆");
+            Vec::new()
+        }
+    };
     if calendar_ids.is_empty() {
         calendar_ids.push("primary".to_string());
     }

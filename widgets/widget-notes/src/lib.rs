@@ -1,7 +1,7 @@
 //! 官方內建小工具：快速便條與待辦清單（對照 `MiniDock` 速記與待辦工具；對應 `BW-08`）。
 //!
 //! - 桌面卡片採 Apple 提醒事項式純列（圓形勾選圖示 + 文字），可直接點擊勾選/取消完成；已完成項目以次要色呈現
-//! - 新增與清除待辦操作收攏於 Windows 右下角系統托盤「DeskKit 管理中心」頁面（非常駐、支援中文 IME）
+//! - 新增待辦：卡面標題列「+」鈕開啟宿主輸入框（錨定卡片、非常駐、支援中文 IME）；「清除已完成」在卡面直接執行
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
@@ -46,11 +46,146 @@ const ADD_KEY_DIP: f32 = 30.0;
 const ADD_KEY_GAP: f32 = 8.0;
 /// 卡片標題：清單名稱（狀態改由標題列右側的完成數與清單下方的完成提示表達）。
 const TITLE: &str = "待辦事項";
+/// 宿主回寫項目資料的設定鍵（`deskkit-connect` 的 todo 模組）。
+const STATE_PREFIX: &str = "todo_state=";
+/// 宿主回寫帳號連結狀態的設定鍵。
+const ACCOUNT_PREFIX: &str = "todo_account_state=";
+
+/// 帳號狀態訊息的顯示期限（秒），與行事曆小工具的 `MESSAGE_TTL_SECS` 一致。
+const ACCOUNT_MESSAGE_TTL_SECS: i64 = 150;
+
+/// 其他 Manifest 設定鍵（由宿主讀取；卡面忽略）。
+const CONFIG_KEYS: [&str; 5] = [
+    "google_client_id",
+    "google_client_secret",
+    "ms_client_id",
+    "apple_id",
+    "apple_app_password",
+];
+
+/// 雲端待辦項目的來源（線路格式以單字元 `g` / `m` / `a` 表示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TodoSource {
+    /// Google 工作
+    Google,
+    /// Microsoft To Do
+    Microsoft,
+    /// iCloud 提醒事項（CalDAV）
+    Apple,
+}
+
+impl TodoSource {
+    /// 線路格式中的單字元。
+    const fn wire_char(self) -> char {
+        match self {
+            Self::Google => 'g',
+            Self::Microsoft => 'm',
+            Self::Apple => 'a',
+        }
+    }
+
+    /// 解析線路格式中的單字元；無效值回傳 `None`。
+    const fn from_wire_char(c: char) -> Option<Self> {
+        match c {
+            'g' => Some(Self::Google),
+            'm' => Some(Self::Microsoft),
+            'a' => Some(Self::Apple),
+            _ => None,
+        }
+    }
+
+    /// 卡面顯示用的名稱。
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Google => "Google",
+            Self::Microsoft => "Microsoft",
+            Self::Apple => "iCloud",
+        }
+    }
+}
+
+/// 帳號連結狀態（`todo_account_state` 的 `g=` / `m=` / `a=` 欄位）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum AccountLink {
+    /// 未連結
+    #[default]
+    None,
+    /// 授權進行中
+    Pending,
+    /// 已連結
+    Connected,
+    /// 連結錯誤
+    Error,
+}
+
+/// 三個帳號的連結狀態。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct AccountLinks {
+    /// Google 工作
+    google: AccountLink,
+    /// Microsoft To Do
+    microsoft: AccountLink,
+    /// iCloud 提醒事項
+    apple: AccountLink,
+    /// 宿主附帶的帳號狀態訊息（連結、中斷或勾選結果）
+    message: Option<String>,
+    /// 訊息時間戳（Unix 秒，宿主時鐘）
+    message_at: i64,
+}
+
+impl AccountLinks {
+    /// 是否至少有一個帳號已連結。
+    fn any_connected(&self) -> bool {
+        matches!(self.google, AccountLink::Connected)
+            || matches!(self.microsoft, AccountLink::Connected)
+            || matches!(self.apple, AccountLink::Connected)
+    }
+}
+
+/// 最近一次同步的結果狀態（`todo_state` 的 `st=` 欄位）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SyncStatus {
+    /// 尚未同步
+    #[default]
+    None,
+    /// 全部成功
+    Ok,
+    /// 部分成功
+    Partial,
+    /// 失敗
+    Err,
+}
+
+/// 單一雲端待辦項目（`todo_state` 的 `t=` 項目）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CloudTask {
+    /// 來源帳號
+    src: TodoSource,
+    /// 項目代碼（完成狀態回寫時原樣交還宿主）
+    handle: String,
+    /// 是否已完成
+    done: bool,
+    /// 標題
+    title: String,
+}
+
+/// 雲端同步狀態（`todo_state` 線路的內容）。
+#[derive(Debug, Clone, Default)]
+struct CloudSync {
+    /// 最近一次同步的結果狀態
+    status: SyncStatus,
+    /// 卡面顯示的狀態訊息
+    message: Option<String>,
+    /// 雲端待辦項目
+    tasks: Vec<CloudTask>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TodoItem {
     done: bool,
     text: String,
+    /// 雲端來源與項目代碼（`None` ＝本機項目，不回寫任何帳號）。
+    cloud: Option<(TodoSource, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +200,12 @@ enum NotesStyle {
 pub struct NotesWidget {
     items: Vec<TodoItem>,
     style: NotesStyle,
+    /// 三個帳號的連結狀態（宿主以 `todo_account_state` 回寫）。
+    accounts: AccountLinks,
+    /// 雲端同步狀態（宿主以 `todo_state` 回寫）。
+    cloud: CloudSync,
+    /// 最近一次喚醒的時間戳（毫秒，宿主時鐘）；帳號訊息 TTL 以此為準。
+    last_timestamp_ms: u64,
 }
 
 impl Default for NotesWidget {
@@ -74,27 +215,35 @@ impl Default for NotesWidget {
                 TodoItem {
                     done: false,
                     text: "點擊完成項目".to_string(),
+                    cloud: None,
                 },
                 TodoItem {
                     done: false,
                     text: "拖移磁吸對齊".to_string(),
+                    cloud: None,
                 },
                 TodoItem {
                     done: true,
                     text: "Win+D 桌面常駐".to_string(),
+                    cloud: None,
                 },
             ],
             style: NotesStyle::Checklist,
+            accounts: AccountLinks::default(),
+            cloud: CloudSync::default(),
+            last_timestamp_ms: 0,
         }
     }
 }
 
 impl NotesWidget {
-    /// 序列化為簡潔純文字清單（`[x] ...` / `[ ] ...`）供宿主 KV 與佈局檔原子持久化。
+    /// 序列化為簡潔純文字清單（`[x] ...` / `[ ] ...`）供宿主 KV 與佈局檔原子持久化；
+    /// 只含本機項目（雲端項目由 `todo_state` 同步維護，不寫入筆記）。
     #[must_use]
     pub fn serialize_items(&self) -> String {
         self.items
             .iter()
+            .filter(|it| it.cloud.is_none())
             .map(|it| {
                 let mark = if it.done { "[x]" } else { "[ ]" };
                 format!("{mark} {}", it.text)
@@ -103,10 +252,11 @@ impl NotesWidget {
             .join("\n")
     }
 
-    fn load_from_lines(&mut self, raw: &str) {
-        let parsed: Vec<TodoItem> = raw
-            .lines()
-            .map(str::trim)
+    /// 將筆記內容行解析為本機項目（最多 12 筆；`[x]` / `[X]` 前綴為已完成）。
+    fn parse_note_lines(lines: &[&str]) -> Vec<TodoItem> {
+        lines
+            .iter()
+            .copied()
             .filter(|l| !l.is_empty())
             .take(12)
             .map(|line| {
@@ -117,23 +267,159 @@ impl NotesWidget {
                     TodoItem {
                         done: true,
                         text: rest.trim().to_string(),
+                        cloud: None,
                     }
                 } else if let Some(rest) = line.strip_prefix("[ ] ") {
                     TodoItem {
                         done: false,
                         text: rest.trim().to_string(),
+                        cloud: None,
                     }
                 } else {
                     TodoItem {
                         done: false,
                         text: line.to_string(),
+                        cloud: None,
                     }
                 }
             })
-            .collect();
-        if !parsed.is_empty() {
-            self.items = parsed;
+            .collect()
+    }
+
+    /// 套用設定字串：分隔筆記內容行、`todo_state`、`todo_account_state` 與其他
+    /// Manifest 設定行，再重建清單（本機項目在前、雲端項目在後）。
+    fn apply_config(&mut self, config: &str) {
+        let mut note_lines: Vec<&str> = Vec::new();
+        let mut state: Option<&str> = None;
+        let mut accounts: Option<&str> = None;
+        for line in config.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix(STATE_PREFIX) {
+                state = Some(rest);
+            } else if let Some(rest) = trimmed.strip_prefix(ACCOUNT_PREFIX) {
+                accounts = Some(rest);
+            } else if Self::is_config_line(trimmed) {
+                // 其他 Manifest 設定（用戶端 ID、App 密碼等）：由宿主讀取，卡面忽略
+            } else {
+                note_lines.push(trimmed);
+            }
         }
+        if let Some(wire) = accounts {
+            self.accounts = Self::parse_account_links(wire);
+        }
+        if let Some(wire) = state {
+            self.cloud = Self::parse_cloud_state(wire);
+        }
+        let parsed = Self::parse_note_lines(&note_lines);
+        let mut items: Vec<TodoItem> = if parsed.is_empty() {
+            // 無筆記行：保留既有本機項目（與舊版 `load_from_lines` 行為一致）
+            self.items
+                .iter()
+                .filter(|it| it.cloud.is_none())
+                .cloned()
+                .collect()
+        } else {
+            parsed
+        };
+        items.extend(self.cloud.tasks.iter().map(|task| TodoItem {
+            done: task.done,
+            text: task.title.clone(),
+            cloud: Some((task.src, task.handle.clone())),
+        }));
+        self.items = items;
+    }
+
+    /// 判斷是否為 Manifest 設定行（`key=value`，鍵名在 [`CONFIG_KEYS`] 內）。
+    fn is_config_line(line: &str) -> bool {
+        line.split_once('=')
+            .is_some_and(|(key, _)| CONFIG_KEYS.contains(&key.trim()))
+    }
+
+    /// 解析帳號連結狀態線路（`todo_account_state`）。
+    fn parse_account_links(wire: &str) -> AccountLinks {
+        let mut links = AccountLinks::default();
+        for field in wire.split(';') {
+            if let Some(rest) = field.strip_prefix("at=") {
+                links.message_at = rest.trim().parse().unwrap_or(0);
+                continue;
+            }
+            if let Some(rest) = field.strip_prefix("msg=") {
+                let text = rest.trim();
+                if !text.is_empty() {
+                    links.message = Some(text.to_string());
+                }
+                continue;
+            }
+            let (target, value) = if let Some(v) = field.strip_prefix("g=") {
+                (&mut links.google, v)
+            } else if let Some(v) = field.strip_prefix("m=") {
+                (&mut links.microsoft, v)
+            } else if let Some(v) = field.strip_prefix("a=") {
+                (&mut links.apple, v)
+            } else {
+                continue;
+            };
+            *target = match value.trim() {
+                "connected" => AccountLink::Connected,
+                "pending" => AccountLink::Pending,
+                "error" => AccountLink::Error,
+                _ => AccountLink::None,
+            };
+        }
+        links
+    }
+
+    /// 解析項目資料線路（`todo_state`）：同步狀態、訊息與雲端待辦項目。
+    fn parse_cloud_state(wire: &str) -> CloudSync {
+        let mut cloud = CloudSync::default();
+        for field in wire.split(';') {
+            if let Some(rest) = field.strip_prefix("st=") {
+                cloud.status = match rest.trim() {
+                    "ok" => SyncStatus::Ok,
+                    "partial" => SyncStatus::Partial,
+                    "err" => SyncStatus::Err,
+                    _ => SyncStatus::None,
+                };
+            } else if let Some(rest) = field.strip_prefix("msg=") {
+                let text = rest.trim();
+                if !text.is_empty() {
+                    cloud.message = Some(text.to_string());
+                }
+            } else if let Some(rest) = field.strip_prefix("t=") {
+                if let Some(task) = Self::parse_cloud_task(rest) {
+                    cloud.tasks.push(task);
+                }
+            }
+        }
+        cloud
+    }
+
+    /// 解析單一 `t=<src>~<handle>~<done>~<title>` 雲端待辦項目。
+    fn parse_cloud_task(entry: &str) -> Option<CloudTask> {
+        let mut parts = entry.splitn(4, '~');
+        let src = parts
+            .next()?
+            .chars()
+            .next()
+            .and_then(TodoSource::from_wire_char)?;
+        let handle = parts.next()?;
+        if handle.is_empty() {
+            return None;
+        }
+        let done = match parts.next()?.trim() {
+            "1" => true,
+            "0" => false,
+            _ => return None,
+        };
+        Some(CloudTask {
+            src,
+            handle: handle.to_string(),
+            done,
+            title: parts.next().unwrap_or("").trim().to_string(),
+        })
     }
 
     fn persist(&self) {
@@ -445,6 +731,48 @@ impl NotesWidget {
         }
     }
 
+    /// 仍在顯示期限內的帳號狀態訊息（期限與行事曆小工具相同）。
+    fn fresh_account_message(&self) -> Option<&str> {
+        let text = self.accounts.message.as_deref()?;
+        if text.is_empty() {
+            return None;
+        }
+        let now = i64::try_from(self.last_timestamp_ms / 1_000).unwrap_or(0);
+        let floor = now.saturating_sub(ACCOUNT_MESSAGE_TTL_SECS);
+        (self.accounts.message_at >= floor).then_some(text)
+    }
+
+    /// 雲端同步狀態列（11 DIP）：有已連結帳號或狀態訊息時顯示。
+    fn cloud_caption(&self) -> Option<UiNode> {
+        if let Some(message) = self.cloud.message.as_deref().filter(|m| !m.is_empty()) {
+            return Some(UiNode::caption(message, 11.0, false));
+        }
+        if let Some(message) = self.fresh_account_message() {
+            return Some(UiNode::caption(message, 11.0, false));
+        }
+        let connected = [
+            (self.accounts.google, TodoSource::Google),
+            (self.accounts.microsoft, TodoSource::Microsoft),
+            (self.accounts.apple, TodoSource::Apple),
+        ]
+        .into_iter()
+        .filter(|(link, _)| *link == AccountLink::Connected)
+        .map(|(_, src)| src.label())
+        .collect::<Vec<_>>();
+        if connected.is_empty() {
+            return (self.cloud.status == SyncStatus::Err).then_some(UiNode::caption(
+                "雲端同步失敗",
+                11.0,
+                false,
+            ));
+        }
+        Some(UiNode::caption(
+            format!("雲端同步：{}", connected.join("、")),
+            11.0,
+            false,
+        ))
+    }
+
     /// 標題列右側「N 項已完成」說明（12 DIP 次要色，與標題同列垂直置中）。
     fn done_caption(done: usize) -> UiNode {
         UiNode::Text {
@@ -540,19 +868,30 @@ impl Widget for NotesWidget {
     }
 
     fn on_init(&mut self, config: &str) -> Result<(), String> {
-        if !config.trim().is_empty() {
-            self.load_from_lines(config);
-        }
+        // 與 on_config_changed 對稱：一律套用設定（筆記行＋雲端狀態線路），
+        // 否則使用者清空待辦後，預設示範內容會在重新載入時復活
+        self.apply_config(config);
         Ok(())
     }
 
     fn on_config_changed(&mut self, config: &str) -> Result<(), String> {
         if config.trim().is_empty() {
             self.items.clear();
+            self.accounts = AccountLinks::default();
+            self.cloud = CloudSync::default();
         } else {
-            self.load_from_lines(config);
+            self.apply_config(config);
         }
         Ok(())
+    }
+
+    fn on_wakeup(&mut self, timestamp_ms: u64) -> bool {
+        self.last_timestamp_ms = timestamp_ms;
+        // 有已連結帳號時，每次喚醒要求背景同步（宿主端節流機制會擋掉重複請求）
+        if self.accounts.any_connected() {
+            let _ = host_open_uri("deskkit-action://todo/sync");
+        }
+        false
     }
 
     fn on_action(&mut self, action_id: &str) -> bool {
@@ -564,16 +903,35 @@ impl Widget for NotesWidget {
             let _ = host_open_uri("deskkit-action://notes/add");
             return false;
         }
+        // 雲端同步與帳號管理動作：轉交宿主處理（見 `deskkit-connect` 的 todo 模組）
+        let host_action = match action_id {
+            "sync_todo" => Some("todo/sync"),
+            "connect_google" => Some("todo/connect?google"),
+            "disconnect_google" => Some("todo/disconnect?google"),
+            "connect_microsoft" => Some("todo/connect?microsoft"),
+            "disconnect_microsoft" => Some("todo/disconnect?microsoft"),
+            "connect_apple" => Some("todo/connect?apple"),
+            "disconnect_apple" => Some("todo/disconnect?apple"),
+            _ => None,
+        };
+        if let Some(path) = host_action {
+            let _ = host_open_uri(&format!("deskkit-action://{path}"));
+            return true;
+        }
         if action_id == "add_item" || action_id == "add_note" {
             if let Some(text) = payload.map(str::trim).filter(|s| !s.is_empty()) {
-                if self.items.len() >= 12 {
-                    self.items.pop();
+                // 上限只針對本機項目：避免新的本機項目把雲端待辦擠出清單。
+                if self.items.iter().filter(|it| it.cloud.is_none()).count() >= 12 {
+                    if let Some(pos) = self.items.iter().rposition(|it| it.cloud.is_none()) {
+                        self.items.remove(pos);
+                    }
                 }
                 self.items.insert(
                     0,
                     TodoItem {
                         done: false,
                         text: text.to_string(),
+                        cloud: None,
                     },
                 );
                 self.persist();
@@ -602,7 +960,20 @@ impl Widget for NotesWidget {
             if let Ok(idx) = idx_str.parse::<usize>() {
                 if let Some(item) = self.items.get_mut(idx) {
                     item.done = !item.done;
-                    self.persist();
+                    let target = item
+                        .cloud
+                        .as_ref()
+                        .map(|(src, handle)| (src.wire_char(), handle.clone()));
+                    if let Some((c, handle)) = target {
+                        // 雲端項目：本地樂觀翻轉，並把完成狀態回寫到帳號
+                        let mark = if item.done { '1' } else { '0' };
+                        let _ = host_open_uri(&format!(
+                            "deskkit-action://todo/set_done?{c}~{handle}~{mark}"
+                        ));
+                    } else {
+                        // 本機項目：持久化到宿主 KV
+                        self.persist();
+                    }
                     return true;
                 }
             }
@@ -703,7 +1074,7 @@ impl Widget for NotesWidget {
                 content: TITLE.to_string(),
                 size: 13.0,
                 weight: 600,
-                color: SemanticColor::Primary,
+                color: SemanticColor::Secondary,
                 tabular_nums: false,
                 ellipsis: true,
             },
@@ -718,7 +1089,11 @@ impl Widget for NotesWidget {
 
         // 根直欄內距比卡片內距少 `HEADER_LIFT`（讓「+」鈕與標題置中）；
         // 清單主體再包一層同量內距的直欄，四邊仍落在 16 DIP 內距線上
-        let mut body_children = Vec::with_capacity(2);
+        let mut body_children = Vec::with_capacity(3);
+        // 雲端同步狀態列（有已連結帳號或狀態訊息時才出現）
+        if let Some(caption) = self.cloud_caption() {
+            body_children.push(caption);
+        }
         if tall {
             body_children.push(UiNode::divider());
         }
@@ -860,9 +1235,12 @@ mod tests {
         let small = FrameContext::for_size(WidgetSize::Small2x2, ThemeMode::Dark, 1.0);
         let flat = w.on_render(&small).to_flat_nodes();
         let small_texts = texts(&flat);
-        // 標題固定為清單名稱，不以狀態語當標題
-        assert_eq!(small_texts[0], (TITLE.to_string(), SemanticColor::Primary));
-        assert!(small_texts.contains(&("+3".to_string(), SemanticColor::Secondary)));
+        // 標題固定為清單名稱（Quiet Glass §3.1 卡片標題次要色），不以狀態語當標題
+        assert_eq!(
+            small_texts[0],
+            (TITLE.to_string(), SemanticColor::Secondary)
+        );
+        assert!(small_texts.contains(&("+3".to_string(), SemanticColor::Tertiary)));
         assert_eq!(actions(&flat), ["prompt_add", "toggle:1", "toggle:2"]);
         // 勾選鈕為純圖示，文字是獨立的純文字節點
         assert!(flat.iter().all(|n| match &n.kind {
@@ -1195,5 +1573,143 @@ mod tests {
                 assert!(toggles <= limit, "{size:?} {count}: {toggles}");
             }
         }
+    }
+
+    #[test]
+    fn cloud_items_merge_after_local_and_toggle_writes_back() {
+        let mut w = NotesWidget::default();
+        let config = concat!(
+            "[ ] 買牛奶\n",
+            "todo_account_state=v1;g=connected;m=pending;a=none\n",
+            "todo_state=v1;st=ok;at=1700000000;t=g~abc123~0~買蛋;t=m~xyz789~1~寄信",
+        );
+        assert!(w.on_init(config).is_ok());
+        // 本機項目在前、雲端項目在後；雲端項目的完成狀態以線路為準
+        assert_eq!(w.len(), 3);
+        assert_eq!(w.items[0].text, "買牛奶");
+        assert!(w.items[0].cloud.is_none());
+        assert_eq!(w.items[1].text, "買蛋");
+        assert_eq!(
+            w.items[1].cloud,
+            Some((TodoSource::Google, "abc123".to_string()))
+        );
+        assert!(!w.items[1].done);
+        assert!(w.items[2].done);
+        // 帳號連結狀態解析
+        assert_eq!(w.accounts.google, AccountLink::Connected);
+        assert_eq!(w.accounts.microsoft, AccountLink::Pending);
+        assert_eq!(w.accounts.apple, AccountLink::None);
+        // 雲端項目勾選：本地翻轉完成狀態（回寫由 host_open_uri 發出）
+        assert!(w.on_action("toggle:1"));
+        assert!(w.items[1].done);
+        // 雲端項目不寫入筆記持久化內容
+        assert!(w.serialize_items().contains("買牛奶"));
+        assert!(!w.serialize_items().contains("買蛋"));
+        // 其他 Manifest 設定行不影響清單內容
+        let mut w2 = NotesWidget::default();
+        assert!(
+            w2.on_init("[ ] 買牛奶\ngoogle_client_id=abc.apps.googleusercontent.com\napple_id=someone@icloud.com\n")
+                .is_ok()
+        );
+        assert_eq!(w2.len(), 1);
+        assert_eq!(w2.items[0].text, "買牛奶");
+    }
+
+    #[test]
+    fn cloud_caption_shows_message_or_connected_accounts() {
+        let render_large = |w: &NotesWidget| {
+            w.on_render(&FrameContext::for_size(
+                WidgetSize::Large4x4,
+                ThemeMode::Dark,
+                1.0,
+            ))
+            .to_flat_nodes()
+        };
+        // 同步訊息優先顯示
+        let mut w = NotesWidget::default();
+        assert!(
+            w.on_init("[ ] 買牛奶\ntodo_state=v1;st=err;msg=同步失敗，請稍後再試\n")
+                .is_ok()
+        );
+        assert!(
+            texts(&render_large(&w))
+                .iter()
+                .any(|(t, _)| t == "同步失敗，請稍後再試")
+        );
+        // 無訊息但有已連結帳號：顯示來源清單
+        let mut w2 = NotesWidget::default();
+        assert!(
+            w2.on_init("[ ] 買牛奶\ntodo_account_state=v1;g=connected;m=none;a=connected\n")
+                .is_ok()
+        );
+        assert!(
+            texts(&render_large(&w2))
+                .iter()
+                .any(|(t, _)| t == "雲端同步：Google、iCloud")
+        );
+        // 無任何雲端狀態：不顯示狀態列
+        let mut w3 = NotesWidget::default();
+        assert!(w3.on_init("[ ] 買牛奶").is_ok());
+        assert!(
+            !texts(&render_large(&w3))
+                .iter()
+                .any(|(t, _)| t.starts_with("雲端同步"))
+        );
+    }
+
+    #[test]
+    fn account_message_rendered_until_ttl_expires() {
+        let render = |w: &NotesWidget| {
+            w.on_render(&FrameContext::for_size(
+                WidgetSize::Large4x4,
+                ThemeMode::Dark,
+                1.0,
+            ))
+            .to_flat_nodes()
+        };
+        // 新的帳號訊息優先顯示（例如憑證保存失敗的原因）
+        let mut w = NotesWidget::default();
+        assert!(w
+            .on_init(
+                "[ ] 買牛奶\ntodo_account_state=v1;g=connected;a=connected;at=1000;msg=iCloud 憑證保存失敗\n"
+            )
+            .is_ok());
+        w.last_timestamp_ms = 1_010_000; // 訊息後 10 秒
+        assert!(
+            texts(&render(&w))
+                .iter()
+                .any(|(t, _)| t == "iCloud 憑證保存失敗")
+        );
+        // 超過 TTL（150 秒）後退回已連結帳號清單
+        w.last_timestamp_ms = 1_200_000;
+        let shown = texts(&render(&w));
+        assert!(!shown.iter().any(|(t, _)| t == "iCloud 憑證保存失敗"));
+        assert!(shown.iter().any(|(t, _)| t == "雲端同步：Google、iCloud"));
+        // 下一次沒有附訊息的狀態推送：舊訊息失效
+        let mut w2 = NotesWidget::default();
+        assert!(
+            w2.on_init("[ ] 買牛奶\ntodo_account_state=v1;g=connected;at=1000;msg=需要重新連結\n")
+                .is_ok()
+        );
+        w2.last_timestamp_ms = 1_000_000;
+        assert!(texts(&render(&w2)).iter().any(|(t, _)| t == "需要重新連結"));
+        assert!(
+            w2.on_config_changed("todo_account_state=v1;g=connected\n")
+                .is_ok()
+        );
+        assert!(!texts(&render(&w2)).iter().any(|(t, _)| t == "需要重新連結"));
+    }
+
+    #[test]
+    fn todo_host_actions_forward_to_host() {
+        let mut w = NotesWidget::default();
+        assert!(w.on_action("sync_todo"));
+        assert!(w.on_action("connect_google"));
+        assert!(w.on_action("disconnect_google"));
+        assert!(w.on_action("connect_microsoft"));
+        assert!(w.on_action("disconnect_microsoft"));
+        assert!(w.on_action("connect_apple"));
+        assert!(w.on_action("disconnect_apple"));
+        assert!(!w.on_action("unknown_action"));
     }
 }

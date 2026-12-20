@@ -11,7 +11,7 @@
 #![forbid(unsafe_code)]
 
 /// 最多同時顯示幾顆圓點。
-pub const VISIBLE_DOTS: usize = 5;
+pub(crate) const VISIBLE_DOTS: usize = 5;
 /// 圓點直徑 (DIP)。
 const DOT: f32 = 4.0;
 /// 作用中膠囊高度 (DIP)。
@@ -19,15 +19,15 @@ const PILL: f32 = 10.0;
 /// 相鄰圓點的間隔 (DIP)。
 const GAP: f32 = 4.0;
 /// 圓點中心距卡片右緣 (DIP)：襯底距自己的卡片 2 DIP、距隔壁卡片 6 DIP，一看就知道屬於哪一張。
-pub const OUTSIDE_OFFSET: f32 = 6.0;
+pub(crate) const OUTSIDE_OFFSET: f32 = 6.0;
 /// 襯底膠囊寬度 (DIP)：圓點四周各留 2 DIP。
-pub const PLATTER_WIDTH: f32 = 8.0;
+pub(crate) const PLATTER_WIDTH: f32 = 8.0;
 /// 襯底膠囊上下留白 (DIP)：與左右相同。
 const PLATTER_PAD: f32 = 2.0;
 
 /// 一顆圓點（卡片座標，DIP）。
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Dot {
+pub(crate) struct Dot {
     /// 成員索引
     pub member: usize,
     /// 中心 y
@@ -53,7 +53,7 @@ pub enum DotSide {
 }
 
 /// 右側緊貼另一個堆疊的判斷距離 (DIP)：兩組頁碼會擠在同一條間隙裡，看不出屬於哪一張。
-pub const NEIGHBOUR_STACK_DIP: f32 = 24.0;
+pub(crate) const NEIGHBOUR_STACK_DIP: f32 = 24.0;
 
 /// 圓點中心的 x（卡片座標）。
 fn center_x_for(width_dip: f32, side: DotSide) -> f32 {
@@ -91,7 +91,7 @@ pub fn choose_side(
 
 /// 頁碼整組的版面。
 #[derive(Debug, Clone, PartialEq)]
-pub struct DotLayout {
+pub(crate) struct DotLayout {
     /// 圓點中心 x
     pub center_x: f32,
     /// 襯底膠囊（左, 上, 右, 下）
@@ -151,7 +151,8 @@ fn offset_at(index: f32, position: f32) -> f32 {
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
-pub fn layout(width_dip: f32, height_dip: f32, total: usize, position: f32) -> DotLayout {
+#[allow(dead_code)]
+pub(crate) fn layout(width_dip: f32, height_dip: f32, total: usize, position: f32) -> DotLayout {
     layout_on(width_dip, height_dip, total, position, DotSide::Right)
 }
 
@@ -162,7 +163,7 @@ pub fn layout(width_dip: f32, height_dip: f32, total: usize, position: f32) -> D
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
-pub fn layout_on(
+pub(crate) fn layout_on(
     width_dip: f32,
     height_dip: f32,
     total: usize,
@@ -231,7 +232,8 @@ pub fn layout_on(
 /// 只算襯底矩形（左, 上, 右, 下），不產生圓點清單（每幀更新點擊區用，不配置記憶體）。
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
-pub fn platter(
+#[allow(dead_code)] // 僅測試使用： production 點陣渲染走 platter_on
+pub(crate) fn platter(
     width_dip: f32,
     height_dip: f32,
     total: usize,
@@ -269,7 +271,8 @@ pub fn platter_on(
 
 /// 卡片座標 `(x, y)` 是否點在頁碼上；是的話回傳最接近的成員索引。
 #[must_use]
-pub fn member_at(
+#[allow(dead_code)]
+pub(crate) fn member_at(
     width_dip: f32,
     height_dip: f32,
     total: usize,

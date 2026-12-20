@@ -303,7 +303,7 @@ impl CpuCoresWidget {
             content: "處理器".to_string(),
             size: 13.0,
             weight: 600,
-            color: SemanticColor::Primary,
+            color: SemanticColor::Secondary,
             tabular_nums: false,
             ellipsis: true,
         }
@@ -325,7 +325,8 @@ impl CpuCoresWidget {
         let (peak, chart) = self.fitted_sparkline();
         [
             UiNode::caption(
-                format!("過去 60 秒 · 峰值 {:.0}%", peak * 100.0),
+                // 走勢環每秒推入一點：點數就是實際涵蓋的秒數，不滿環時不謊報 60 秒
+                format!("過去 {} 秒 · 峰值 {:.0}%", self.history.len(), peak * 100.0),
                 11.0,
                 true,
             ),
@@ -334,7 +335,7 @@ impl CpuCoresWidget {
     }
 
     /// 固定 0–100% 刻度的走勢圖（`auto_scale: false`，序列為 `0..=1` 比例、不依峰值放大）：
-    /// 低使用率就貼近圖底，是誠實的呈現。回傳 `(近 60 秒峰值比例, 走勢圖)`。
+    /// 低使用率就貼近圖底，是誠實的呈現。回傳 `(峰值比例, 走勢圖)`。
     fn fitted_sparkline(&self) -> (f32, UiNode) {
         let history = self.history.to_ordered_vec();
         let peak = history
@@ -487,7 +488,7 @@ impl CpuCoresWidget {
             padding: 0.0,
             children: vec![
                 UiNode::Spacer,
-                self.focus_number(40.0),
+                self.focus_number(36.0),
                 UiNode::caption(self.detail_caption(), 11.0, true),
                 UiNode::Spacer,
             ],
@@ -541,7 +542,7 @@ impl CpuCoresWidget {
         // 列數少時才放得下大字；列數多時整體負載併入說明列
         let roomy = rows.len() <= 4;
         if roomy {
-            children.push(self.focus_number(40.0));
+            children.push(self.focus_number(36.0));
         }
         children.push(UiNode::Spacer);
         children.push(UiNode::HStack {
@@ -614,7 +615,7 @@ impl CpuCoresWidget {
                             padding: 0.0,
                             children: title_line,
                         },
-                        self.focus_number(40.0),
+                        self.focus_number(36.0),
                         peak,
                     ],
                 },
@@ -725,26 +726,52 @@ impl Widget for CpuCoresWidget {
         let Some(ref cpu) = batch.cpu else {
             return false;
         };
-        self.reported_total_pct = cpu.total_utility_pct.clamp(0.0, 100.0);
+        let total = cpu.total_utility_pct.clamp(0.0, 100.0);
+        // 只在看得見的數字改變時重繪：idle 機器同一數值每秒抵達，不必每秒重畫整張卡
+        // （浮點精確比較是有意的：數值一變就該重繪）
+        #[allow(clippy::float_cmp)]
+        let changed = total != self.reported_total_pct
+            || !self.has_total
+            || cpu.frequency_mhz != self.frequency_mhz;
+        self.reported_total_pct = total;
         self.has_total = true;
         self.frequency_mhz = cpu.frequency_mhz;
         // 有逐核心資料時，整體負載與走勢一律取同一次取樣的核心平均（見 `on_performance`），
         // 避免大數字與各核心數值來自不同時間點而互相矛盾
         self.pending_total_sample = self.cores.is_empty();
         if self.pending_total_sample {
-            self.total_pct = self.reported_total_pct;
+            self.total_pct = total;
+            // 走勢環未滿時每推入一點，圖就多一點、說明列的秒數也跟著變：要重繪
+            let growing = self.history.len() < HISTORY_LEN;
             self.history.push(self.total_pct / 100.0);
+            if growing {
+                return true;
+            }
         }
-        true
+        changed
     }
 
     fn on_performance(&mut self, batch: &PerformanceBatch) -> bool {
         let mut dirty = false;
         if let Some(ref snapshot) = batch.cpu_cores {
+            let avg = Self::core_average(&snapshot.cores);
+            // 只在逐核心數值改變、頻率首次出現或走勢變長時重繪：
+            // idle 機器數值固定，不必每秒重畫整張卡
+            let freq_appeared = self.frequency_mhz == 0
+                && snapshot
+                    .cores
+                    .iter()
+                    .map(|c| c.frequency_mhz)
+                    .max()
+                    .unwrap_or(0)
+                    > 0;
+            let grew =
+                !self.pending_total_sample && avg.is_some() && self.history.len() < HISTORY_LEN;
+            let changed = snapshot.cores != self.cores || freq_appeared || grew;
             self.cores.clone_from(&snapshot.cores);
             // 整體負載（大數字、走勢序列與峰值）取同一次取樣的各核心平均，與逐核心數值一致；
             // 沒有逐核心資料時才退回宿主回報的總量
-            if let Some(avg) = Self::core_average(&self.cores) {
+            if let Some(avg) = avg {
                 if self.pending_total_sample {
                     // 同一批次稍早以總量欄位推入的走勢點改由核心平均取代
                     let mut kept = self.history.to_ordered_vec();
@@ -768,7 +795,9 @@ impl Widget for CpuCoresWidget {
                     .max()
                     .unwrap_or(0);
             }
-            dirty = true;
+            if changed {
+                dirty = true;
+            }
         }
         if let Some(ref zones) = batch.thermal_zones {
             let hottest = zones.iter().map(|z| z.celsius).reduce(f32::max);
@@ -1209,11 +1238,11 @@ mod tests {
         assert!(matches!(left_items[0], deskkit_sdk::FlatNodeKind::HStack));
         assert!(matches!(
             left_items[1],
-            deskkit_sdk::FlatNodeKind::Text { size, .. } if (*size - 40.0).abs() < f32::EPSILON
+            deskkit_sdk::FlatNodeKind::Text { size, .. } if (*size - 36.0).abs() < f32::EPSILON
         ));
         assert!(matches!(
             left_items[2],
-            deskkit_sdk::FlatNodeKind::Text { content, .. } if content == "過去 60 秒 · 峰值 40%"
+            deskkit_sdk::FlatNodeKind::Text { content, .. } if content == "過去 3 秒 · 峰值 40%"
         ));
         let points = match &flat[chart_at].kind {
             deskkit_sdk::FlatNodeKind::Sparkline { primary, .. } => primary.clone(),
@@ -1312,7 +1341,7 @@ mod tests {
                 _ => false,
             }
         }
-        let top = 13.0 * 1.25 + 40.0 * 1.25 + 14.0 + 2.0 * 2.0;
+        let top = 13.0 * 1.25 + 36.0 * 1.25 + 14.0 + 2.0 * 2.0;
         let grid: f32 = rows
             .iter()
             .map(|row| if labelled(row) { 30.0 } else { 16.0 })

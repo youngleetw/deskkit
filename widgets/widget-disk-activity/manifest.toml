@@ -3,12 +3,12 @@ id = "com.deskkit.disk-activity"
 name = "磁碟活動"
 version = "0.1.0"
 min_host_version = "0.7.0"
-wit_version = "0.3.0"
+wit_version = "0.5.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4"]
 default_size = "medium_4x2"
 description = "顯示實體磁碟的活動時間比例與即時讀取、寫入速率，找出磁碟忙碌的時刻"
 author = "DeskKit Official"
-accent_color = "#8E8E93"
+accent_color = "#0A84FF"
 category = "system"
 
 [permissions]

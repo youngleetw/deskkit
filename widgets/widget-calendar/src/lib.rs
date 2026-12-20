@@ -10,6 +10,7 @@
 
 mod events;
 
+use deskkit_sdk::time::parse_host_tz;
 use deskkit_sdk::{
     FlatUiNode, FrameContext, SemanticColor, UiNode, Widget, WidgetSize, host_open_uri,
 };
@@ -66,6 +67,8 @@ enum CalendarStyle {
 
 /// macOS 風格行事曆小工具實例狀態。
 #[derive(Debug)]
+// 四個顯示/來源布林旗標各自獨立（顯示開關、週起始、農曆、來源狀態），不構成狀態機
+#[allow(clippy::struct_excessive_bools)]
 pub struct CalendarWidget {
     config_memory: deskkit_sdk::ConfigMemory,
     last_epoch_day: i64,
@@ -79,6 +82,8 @@ pub struct CalendarWidget {
     account: AccountState,
     /// 行程來源設定的指紋（變更時重新同步）
     source_fingerprint: u64,
+    /// 使用者是否已設定行程來源（ICS 網址或帳號憑證）；未設定時空列訊息會附上連結步驟
+    has_source: bool,
     last_sync_ms: u64,
     /// 上次喚醒時卡面行程區的可見狀態（變更時才重繪）
     visible_signature: (usize, bool),
@@ -173,6 +178,7 @@ impl Default for CalendarWidget {
             events: EventsState::default(),
             account: AccountState::default(),
             source_fingerprint: 0,
+            has_source: false,
             last_sync_ms: 0,
             visible_signature: (0, false),
         }
@@ -181,6 +187,11 @@ impl Default for CalendarWidget {
 
 impl CalendarWidget {
     fn apply_config(&mut self, config: &str) {
+        // 宿主對宣告 `[refresh] local_time = true` 的小工具附加本機時區（已含日光節約）；
+        // 未附加時維持原有值（宿主推送的 `tz=` 仍可能覆寫）
+        if let Some(offset) = parse_host_tz(config) {
+            self.local_offset_minutes = offset;
+        }
         let config = self
             .config_memory
             .changed_only(config, ACTION_MIRRORED_KEYS);
@@ -192,6 +203,7 @@ impl CalendarWidget {
             }
         };
         let was_showing = self.show_events;
+        self.has_source = false;
         for line in config.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -212,6 +224,8 @@ impl CalendarWidget {
                 @ ("ics_url" | "google_client_id" | "google_client_secret" | "ms_client_id") => {
                     mix(key);
                     mix(val);
+                    // 空字串不算已設定來源；任一鍵有值即視為已設定
+                    self.has_source |= !val.is_empty();
                 }
                 "calendar_events_state" => self.apply_events_state(val),
                 "calendar_account_state" => self.account.apply(val),
@@ -267,14 +281,20 @@ impl CalendarWidget {
         )
     }
 
-    /// 行程區沒有行程可列時的簡短文字。
-    fn empty_text(&self) -> &'static str {
+    /// 行程區沒有行程可列時的訊息：（原因, 下一步動作）。
+    /// 五態空列慣例：未連結來源時要同時告知「為什麼是空的」與「怎麼開始」。
+    fn empty_text(&self) -> (&'static str, Option<&'static str>) {
         if self.events.status == SyncStatus::Failed {
-            "無法更新行程"
+            ("無法更新行程", None)
         } else if self.account.google_error || self.account.microsoft_error {
-            "帳號需要重新連結"
+            ("帳號需要重新連結", None)
+        } else if !self.has_source {
+            (
+                "尚未連結行事曆",
+                Some("在設定中連結帳號或填入 ICS 訂閱網址"),
+            )
         } else {
-            "沒有行程"
+            ("沒有行程", None)
         }
     }
 
@@ -293,7 +313,12 @@ impl CalendarWidget {
         }
         let rows = self.events.upcoming(today.epoch_day, today.minute);
         if rows.is_empty() {
-            return vec![UiNode::caption(self.empty_text(), 11.0, false)];
+            let (reason, action) = self.empty_text();
+            let mut nodes = vec![UiNode::caption(reason, 11.0, false)];
+            if let Some(action) = action {
+                nodes.push(UiNode::caption(action, 11.0, false));
+            }
+            return nodes;
         }
         rows.into_iter()
             .take(spec.max_rows)
@@ -464,16 +489,17 @@ impl CalendarWidget {
         }
     }
 
-    /// 月份標題（13 / 600；當月為主色，`dimmed` 的次月為次要色。彩色標題只留給今日焦點的星期）。
+    /// 月份標題（Quiet Glass Card Title → 次要色 62%；`dimmed` 的次月再降為輔助色 38%。
+    /// 彩色標題只留給今日焦點的星期）。
     fn month_title(text: &str, dimmed: bool) -> UiNode {
         UiNode::Text {
             content: text.to_string(),
             size: 13.0,
             weight: 600,
             color: if dimmed {
-                SemanticColor::Secondary
+                SemanticColor::Tertiary
             } else {
-                SemanticColor::Primary
+                SemanticColor::Secondary
             },
             tabular_nums: true,
             ellipsis: true,
@@ -955,7 +981,7 @@ impl CalendarWidget {
         } else {
             (today.year, today.month + 1)
         };
-        // 三欄：今日焦點（＋接下來的行程）+ 當月 + 次月（只有月份標題降為次要色）。
+        // 三欄：今日焦點（＋接下來的行程）+ 當月 + 次月（當月標題次要色、次月標題輔助色）。
         // 兩個月格固定排 6 週（不隨月份是 5 週或 6 週改變列高），上緣、每一列的基線與底緣都對齊；
         // 兩個月格都只列該月日期（前後月份的格子一律留白），同一天不會在兩個月格各出現一次
         let weeks = Some(XLARGE_MONTH_WEEKS);
@@ -1001,7 +1027,7 @@ impl CalendarWidget {
                     Self::month_title(month_name(today.month), false),
                     self.build_month_grid_sized(today.year, today.month, today.day, sizes, weeks),
                 ),
-                // 次月只有月份標題降為次要色；日期維持主色，也不列上個月的日期
+                // 次月只有月份標題降為輔助色；日期維持主色，也不列上個月的日期
                 month_column(
                     Self::month_title(month_name(next_month), true),
                     self.build_month_grid_sized(next_year, next_month, 0, sizes, weeks),
@@ -1267,7 +1293,7 @@ mod tests {
     }
 
     /// 6x4（2026 年 12 月 + 2027 年 1 月）：12 月第一週的 11 月格子、最後一週跨入 1 月的格子與第六列皆留白
-    /// （每個月格只列該月日期）；次月月格只有月份標題為次要色，日期維持主色，且不列 12 月日期。
+    /// （每個月格只列該月日期）；次月月格只有月份標題為輔助色，日期維持主色，且不列 12 月日期。
     fn assert_xlarge_month_grids_trim_and_dim(xl_flat: &[deskkit_sdk::FlatUiNode]) {
         let grid_ids: Vec<u32> = xl_flat
             .iter()
@@ -1343,8 +1369,8 @@ mod tests {
             assert_eq!(*color, expected, "{text}");
         }
         for (title, color) in [
-            ("十二月", SemanticColor::Primary),
-            ("一月", SemanticColor::Secondary),
+            ("十二月", SemanticColor::Secondary),
+            ("一月", SemanticColor::Tertiary),
         ] {
             assert!(xl_flat.iter().any(|n| matches!(
                 &n.kind,
@@ -1431,7 +1457,7 @@ mod tests {
         );
         assert_eq!(texts[3], ("設計評審", 13.0, SemanticColor::Primary));
         assert_eq!(texts[4], ("14:00", 12.0, SemanticColor::Secondary));
-        assert_eq!(texts[5].2, SemanticColor::Secondary);
+        assert_eq!(texts[5].2, SemanticColor::Tertiary);
         // 只放一筆
         assert!(!texts.iter().any(|(t, _, _)| *t == "繳信用卡費"));
     }
@@ -1593,8 +1619,19 @@ ev=20261210|A||i|繳信用卡費|;ev=20261210|1000|1030|m|牙醫回診|;ev=20261
         assert!(cal.on_init("show_events = true").is_ok());
         assert!(cal.on_wakeup(TS));
         for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
-            assert!(has(&texts(&cal, size), "沒有行程"));
+            // 尚未設定任何來源：空列顯示原因 + 下一步動作
+            assert!(has(&texts(&cal, size), "尚未連結行事曆"));
+            assert!(has(
+                &texts(&cal, size),
+                "在設定中連結帳號或填入 ICS 訂閱網址"
+            ));
         }
+        // 已設定來源但沒有行程：只顯示原因
+        assert!(
+            cal.on_config_changed("show_events = true\nics_url = https://example.com/a.ics")
+                .is_ok()
+        );
+        assert!(has(&texts(&cal, WidgetSize::Large4x4), "沒有行程"));
         assert!(
             cal.on_config_changed("calendar_events_state = v1;tz=480;st=err;marks=20261201:0")
                 .is_ok()

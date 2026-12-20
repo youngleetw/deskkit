@@ -6,25 +6,38 @@
 
 use deskkit_sdk::{FrameContext, SemanticColor, UiNode, Widget, WidgetSize};
 
-/// 城市時區設定（相對 UTC 的分鐘偏移）。
+/// 日光節約時間規則（宿主只給本地時區偏移，城市 DST 需由時間戳自行推算）。
+#[derive(Debug, Clone, Copy)]
+enum DstRule {
+    /// 美國：3 月第二個週日 02:00 本地 → 11 月第一個週日 02:00 本地。
+    Us,
+    /// 英國：3 月最後一個週日 01:00 UTC → 10 月最後一個週日 02:00 UTC。
+    Uk,
+}
+
+/// 城市時區設定（相對 UTC 的分鐘偏移；有日光節約的城市以 `dst` 標記規則）。
 #[derive(Debug, Clone, Copy)]
 struct CityZone {
     label: &'static str,
     offset_minutes: i32,
+    dst: Option<DstRule>,
 }
 
 const DEFAULT_CITIES: [CityZone; 3] = [
     CityZone {
         label: "台北",
         offset_minutes: 8 * 60,
+        dst: None,
     },
     CityZone {
         label: "東京",
         offset_minutes: 9 * 60,
+        dst: None,
     },
     CityZone {
         label: "舊金山",
         offset_minutes: -8 * 60,
+        dst: Some(DstRule::Us),
     },
 ];
 
@@ -32,26 +45,32 @@ const WORLD_CITIES_SIX: [CityZone; 6] = [
     CityZone {
         label: "台北",
         offset_minutes: 8 * 60,
+        dst: None,
     },
     CityZone {
         label: "東京",
         offset_minutes: 9 * 60,
+        dst: None,
     },
     CityZone {
         label: "新加坡",
         offset_minutes: 8 * 60,
+        dst: None,
     },
     CityZone {
         label: "倫敦",
         offset_minutes: 0,
+        dst: Some(DstRule::Uk),
     },
     CityZone {
         label: "紐約",
         offset_minutes: -5 * 60,
+        dst: Some(DstRule::Us),
     },
     CityZone {
         label: "舊金山",
         offset_minutes: -8 * 60,
+        dst: Some(DstRule::Us),
     },
 ];
 
@@ -61,6 +80,21 @@ enum ClockStyle {
     WorldClock,
     MinimalGiant,
     EditorialLunar,
+    /// 圓形時鐘：完整表盤（分隔環、刻度與時／分／秒指針）由宿主畫師繪製
+    AnalogFull,
+    /// 指針：極簡表面，僅外環、指針與中心軸，無刻度與數字
+    AnalogHands,
+    /// 純數字：只有大字體 HH:MM(:SS) 數字，無日期、無農曆、無其他裝飾
+    Digits,
+}
+
+impl ClockStyle {
+    /// 此風格是否一律顯示秒數。類比時鐘風格的秒針恆常顯示（宿主以 live second 加
+    /// second/60 讓分針平滑移動），喚醒週期必須照「秒數開啟」處理，不受 `show_seconds`
+    /// 設定影響；純數字風格則跟隨 `show_seconds` 設定。
+    const fn shows_seconds(self) -> bool {
+        matches!(self, ClockStyle::AnalogFull | ClockStyle::AnalogHands)
+    }
 }
 
 /// 公元 2000–2100 年農曆資料表（經 Windows `ChineseLunisolarCalendar` 校驗；每項 4 bytes，零外部依賴）。
@@ -240,6 +274,9 @@ impl ClockWidget {
                             "world_clock" => ClockStyle::WorldClock,
                             "minimal_giant" => ClockStyle::MinimalGiant,
                             "editorial_lunar" => ClockStyle::EditorialLunar,
+                            "analog_full" => ClockStyle::AnalogFull,
+                            "analog_hands" => ClockStyle::AnalogHands,
+                            "digits" => ClockStyle::Digits,
                             _ => ClockStyle::Classic,
                         };
                     }
@@ -388,6 +425,19 @@ fn epoch_day(timestamp_ms: u64, offset_minutes: i32) -> i64 {
     (total_secs + i64::from(offset_minutes) * 60).div_euclid(86_400)
 }
 
+/// 指定時區偏移下的本地時間時、分、秒分量（時 0..=23、分／秒 0..=59），
+/// 供類比時鐘風格使用；防衛性 clamp，確保不超出 `u8` 合法範圍。
+fn local_time_parts(timestamp_ms: u64, offset_minutes: i32) -> (u8, u8, u8) {
+    let total_secs = i64::try_from(timestamp_ms / 1_000).unwrap_or(0);
+    let shifted = total_secs + i64::from(offset_minutes) * 60;
+    let secs_in_day = shifted.rem_euclid(86_400);
+    (
+        u8::try_from((secs_in_day / 3_600).min(23)).unwrap_or(0),
+        u8::try_from(((secs_in_day % 3_600) / 60).min(59)).unwrap_or(0),
+        u8::try_from((secs_in_day % 60).min(59)).unwrap_or(0),
+    )
+}
+
 /// 遠端城市相對本地是「昨天」或「明天」；同一天時為 `None`（不標示）。
 fn relative_day_word(
     timestamp_ms: u64,
@@ -399,6 +449,51 @@ fn relative_day_word(
         d if d > 0 => Some("明天"),
         _ => None,
     }
+}
+
+/// Howard Hinnant 演算法（正向）：由公曆 `(year, month, day)` 計算 UNIX epoch 天數
+/// （`civil_from_days` 的反函數；零依賴、WASM 友善）。
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 146_096 } / 146_097;
+    let yoe = u64::try_from(y - era * 400).unwrap_or(0);
+    let doy = (153 * u64::from(if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + i64::try_from(doe).unwrap_or(0) - 719_468
+}
+
+/// 不早於指定 epoch 日的第一個週日（本檔星期慣例：`(day + 4).rem_euclid(7)`，0 為週日）。
+fn first_sunday_on_or_after(day: i64) -> i64 {
+    day + (0 - (day + 4).rem_euclid(7)).rem_euclid(7)
+}
+
+/// 該年日光節約期間的起訖（UTC 秒）。美國：3 月第二個週日 07:00 UTC（02:00 EST）
+/// → 11 月第一個週日 06:00 UTC（02:00 EDT）；英國：3 月最後一個週日 01:00 UTC
+/// → 10 月最後一個週日 02:00 UTC。規則僅落在 3–11 月，無跨年問題。
+fn dst_window(rule: DstRule, year: i64) -> (i64, i64) {
+    match rule {
+        DstRule::Us => (
+            first_sunday_on_or_after(days_from_civil(year, 3, 8)) * 86_400 + 7 * 3_600,
+            first_sunday_on_or_after(days_from_civil(year, 11, 1)) * 86_400 + 6 * 3_600,
+        ),
+        DstRule::Uk => (
+            first_sunday_on_or_after(days_from_civil(year, 3, 25)) * 86_400 + 3_600,
+            first_sunday_on_or_after(days_from_civil(year, 10, 25)) * 86_400 + 2 * 3_600,
+        ),
+    }
+}
+
+/// 城市在指定時刻的 UTC 偏移（分鐘）：具 DST 規則的城市於日光節約期間加 60 分鐘。
+/// 宿主只提供的本地時區（`host_tz_offset_min`）已含 DST，城市側必須用同一時刻推算，
+/// 否則每年約 8 個月會有 3 個城市顯示錯誤一小時。
+fn city_offset_at(city: &CityZone, timestamp_ms: u64) -> i32 {
+    let Some(rule) = city.dst else {
+        return city.offset_minutes;
+    };
+    let secs = i64::try_from(timestamp_ms / 1_000).unwrap_or(0);
+    let (year, _, _) = civil_from_days(secs.div_euclid(86_400));
+    let (start, end) = dst_window(rule, year);
+    city.offset_minutes + i32::from(secs >= start && secs < end) * 60
 }
 
 /// Howard Hinnant 演算法：由 UNIX epoch 天數計算公曆 `(year, month, day)`（零依賴、WASM 友善）。
@@ -428,6 +523,14 @@ const XLARGE_DENSE_ROW_GAP: f32 = 14.0;
 /// 6x4 左欄主時間組底部光學補償空白的字級相對於主時間字級的比例（空白行高約 1.35 倍字級，
 /// 96 DIP 主時間時約補 24 DIP，抵銷數字上方行距造成的視覺重心偏低）。
 const XLARGE_OPTICAL_PAD_RATIO: f32 = 0.19;
+/// 純數字風格數字組底部光學補償空白的字級相對於主時間字級的比例（與
+/// [`XLARGE_OPTICAL_PAD_RATIO`] 同一原理：抵銷數字上方行距造成的視覺重心偏低；
+/// 比例較小是因為純數字組上下各有一個彈性間隔對稱夾持，只需補償行距偏移的一半）。
+const DIGITS_OPTICAL_PAD_RATIO: f32 = 0.10;
+/// 純數字風格加入光學補償空白行的主時間字級下限 (DIP)：文字節點的行高下限為 14 DIP，
+/// 空白行恆定把數字組抬高約 7 DIP；字級較小時數字重心偏移不足 3.5 DIP，補償反而過頭，
+/// 故低於此字級不補償（實測資料見 WARP 墨水重心的量測測試）。
+const DIGITS_PAD_MIN_HERO_SIZE: f32 = 55.0;
 /// 6x4 右欄小標「世界時鐘」與第一列城市之間的距離 (DIP)。
 const XLARGE_CAPTION_GAP: f32 = 10.0;
 
@@ -488,10 +591,19 @@ impl Widget for ClockWidget {
     }
 
     fn on_wakeup(&mut self, timestamp_ms: u64) -> bool {
-        let unit = if self.show_seconds { 1_000 } else { 60_000 };
+        // 類比時鐘風格一律顯示秒針：宿主的分針角度使用 live second（加 second/60）
+        // 平滑移動，若沒有每秒喚醒，分針會每分鐘跳動一次而非平滑移動；因此即使
+        // `show_seconds` 設定關閉，類比風格仍強制每秒喚醒。純數字風格則跟隨設定。
+        let seconds_on = self.show_seconds || self.style.shows_seconds();
+        let unit = if seconds_on { 1_000 } else { 60_000 };
         let prev_tick = self.last_timestamp_ms / unit;
         let next_tick = timestamp_ms / unit;
         self.last_timestamp_ms = timestamp_ms;
+        if !seconds_on {
+            // 畫面最快每分鐘才變一次：預約下一個整分，在那之前宿主不必再喚醒；
+            // 開啟秒數時不預約，宿主預設的每秒喚醒維持每秒更新
+            let _ = deskkit_sdk::host_request_wakeup((timestamp_ms / 60_000 + 1) * 60_000);
+        }
         prev_tick != next_tick || prev_tick == 0
     }
 
@@ -501,21 +613,24 @@ impl Widget for ClockWidget {
                 self.use_24h = !self.use_24h;
                 true
             }
-            "toggle_seconds" => {
-                self.show_seconds = !self.show_seconds;
-                true
-            }
-            "toggle_lunar" => {
-                self.show_lunar = !self.show_lunar;
-                true
-            }
             "cycle_style" => {
+                let prev = self.style;
                 self.style = match self.style {
                     ClockStyle::Classic => ClockStyle::WorldClock,
                     ClockStyle::WorldClock => ClockStyle::MinimalGiant,
                     ClockStyle::MinimalGiant => ClockStyle::EditorialLunar,
-                    ClockStyle::EditorialLunar => ClockStyle::Classic,
+                    ClockStyle::EditorialLunar => ClockStyle::AnalogFull,
+                    ClockStyle::AnalogFull => ClockStyle::AnalogHands,
+                    ClockStyle::AnalogHands => ClockStyle::Digits,
+                    ClockStyle::Digits => ClockStyle::Classic,
                 };
+                // 從不顯示秒數的風格切入類比風格時，先前可能已預約下一個整分喚醒：
+                // 重新預約下一整秒，否則秒針最多靜止 60 秒、分針改為每分鐘跳動
+                if self.style.shows_seconds() && !prev.shows_seconds() && !self.show_seconds {
+                    let _ = deskkit_sdk::host_request_wakeup(
+                        (self.last_timestamp_ms / 1_000 + 1) * 1_000,
+                    );
+                }
                 true
             }
             _ => false,
@@ -529,6 +644,22 @@ impl Widget for ClockWidget {
         } else {
             self.last_timestamp_ms
         };
+        // 類比時鐘風格：表盤、環、刻度與指針全部由宿主畫師繪製，小工具只供給本地
+        // 時間分量；秒針恆常顯示，分針由宿主以 second/60 平滑移動，不另建圓環節點
+        if matches!(self.style, ClockStyle::AnalogFull | ClockStyle::AnalogHands) {
+            let (hour, minute, second) = local_time_parts(ts, self.local_offset_minutes);
+            return UiNode::VStack {
+                gap: 0.0,
+                padding: 16.0,
+                children: vec![UiNode::AnalogClock {
+                    hour,
+                    minute,
+                    second,
+                    show_seconds: true,
+                    minimal_face: self.style == ClockStyle::AnalogHands,
+                }],
+            };
+        }
         let (time_str, suffix) = self.format_time(ts, self.local_offset_minutes, self.show_seconds);
         let (date_str, lunar_str) = self.format_date_and_lunar(ts, self.local_offset_minutes);
         let (_, full_date_str, lunar_full_str) =
@@ -536,21 +667,22 @@ impl Widget for ClockWidget {
         let (hero_time, hero_suffix) = (time_str, suffix);
         let local_city = WORLD_CITIES_SIX
             .iter()
-            .find(|c| c.offset_minutes == self.local_offset_minutes)
+            .find(|c| city_offset_at(c, ts) == self.local_offset_minutes)
             .map_or("本地", |c| c.label);
-        // 其他時區城市（排除與本地同時區者，避免重複顯示同一時間）
+        // 其他時區城市（排除與本地同時區者，避免重複顯示同一時間；
+        // 比較基準同用 DST 推算，本地處於日光節約時才能正確排除）
         let remote_cities: Vec<CityZone> = WORLD_CITIES_SIX
             .iter()
             .copied()
-            .filter(|c| c.offset_minutes != self.local_offset_minutes)
+            .filter(|c| city_offset_at(c, ts) != self.local_offset_minutes)
             .collect();
 
-        // 標題：13 / 600 主色（彩色標題只留給行事曆）
+        // 標題：13 / 600 次要色（Quiet Glass Card Title；彩色標題只留給行事曆）
         let title = UiNode::Text {
             content: local_city.to_string(),
             size: 13.0,
             weight: 600,
-            color: SemanticColor::Primary,
+            color: SemanticColor::Secondary,
             tabular_nums: false,
             ellipsis: true,
         };
@@ -598,7 +730,7 @@ impl Widget for ClockWidget {
         };
 
         let city_time = |city: &CityZone| -> String {
-            let (hm, sfx) = self.format_time(ts, city.offset_minutes, false);
+            let (hm, sfx) = self.format_time(ts, city_offset_at(city, ts), false);
             if sfx.is_empty() {
                 hm
             } else {
@@ -608,14 +740,26 @@ impl Widget for ClockWidget {
         // 2×2 的條列寬度放不下「昨天 · 」前綴，其餘尺寸在遠端與本地不同日時標示
         let show_day = !matches!(ctx.size, WidgetSize::Small2x2);
         let city_diff = |city: &CityZone| -> String {
-            let diff_hours = (city.offset_minutes - self.local_offset_minutes) / 60;
-            let hours = match diff_hours.cmp(&0) {
-                std::cmp::Ordering::Equal if city.label == local_city => "本地時間".to_string(),
-                std::cmp::Ordering::Equal => "時間相同".to_string(),
-                std::cmp::Ordering::Greater => format!("+{diff_hours} 小時"),
-                std::cmp::Ordering::Less => format!("−{} 小時", diff_hours.abs()),
+            let diff_minutes = city_offset_at(city, ts) - self.local_offset_minutes;
+            // 以分鐘為單位計算：半小時時區（印度、委內瑞拉等）顯示「.5 小時」不無條件向下取整；
+            // 先檢查 0 分，避免 30 分鐘的時差被誤報為「時間相同」
+            let hours = if diff_minutes == 0 {
+                if city.label == local_city {
+                    "本地時間".to_string()
+                } else {
+                    "時間相同".to_string()
+                }
+            } else {
+                let sign = if diff_minutes > 0 { '+' } else { '−' };
+                let abs_minutes = diff_minutes.abs();
+                let h = abs_minutes / 60;
+                if abs_minutes % 60 == 30 {
+                    format!("{sign}{h}.5 小時")
+                } else {
+                    format!("{sign}{h} 小時")
+                }
             };
-            match relative_day_word(ts, self.local_offset_minutes, city.offset_minutes) {
+            match relative_day_word(ts, self.local_offset_minutes, city_offset_at(city, ts)) {
                 Some(day) if show_day => format!("{day} · {hours}"),
                 _ => hours,
             }
@@ -740,7 +884,7 @@ impl Widget for ClockWidget {
                     content: lunar_title,
                     size: if small { 12.0 } else { 13.0 },
                     weight: 600,
-                    color: SemanticColor::Primary,
+                    color: SemanticColor::Secondary,
                     tabular_nums: false,
                     ellipsis: true,
                 },
@@ -773,6 +917,76 @@ impl Widget for ClockWidget {
                 gap: 0.0,
                 padding: 16.0,
                 children: items,
+            };
+        }
+
+        // 純數字風格：只剩大字體 HH:MM(:SS) 數字（12 小時制時 AM/PM 以小字接在數字後，
+        // 沿用既有慣例），無城市標題、無日期、無農曆；字級與字重沿用極簡大字風格慣例。
+        // 水平：數字組置於兩側彈性間距的橫列中——兩個間距各自吸收一半剩餘空間、列間距與
+        // 內部間距互相抵銷，24 小時制單一數字與 12 小時制「數字 + AM/PM」都恰好整體落在
+        // 卡片中線（故不外包 `hero` 的尾端間距橫列：尾端間距會把整組推離中線）。
+        // 垂直：字級夠大時（≥ [`DIGITS_PAD_MIN_HERO_SIZE`]）在組底墊一行等比例空白，抵銷數字
+        // 上方行距造成的視覺重心偏低（同 6x4 經典風格 [`XLARGE_OPTICAL_PAD_RATIO`] 的原理）。
+        // 文字節點的行高下限為 14 DIP，空白行恆定把數字組抬高約 7 DIP：字級較小、重心偏移
+        // 不足 3.5 DIP 時補償反而會把數字推到中線之上，故 Small2x2 與 4x2 緊湊字級不補償。
+        if self.style == ClockStyle::Digits {
+            let twelve = !hero_suffix.is_empty();
+            let (roomy, tight) = match ctx.size {
+                WidgetSize::Small2x2 => (44.0, 26.0),
+                WidgetSize::Medium4x2 => (64.0, 42.0),
+                WidgetSize::Large4x4 => (104.0, 60.0),
+                WidgetSize::XLarge6x4 => (96.0, 80.0),
+            };
+            let hero_size = if self.show_seconds || twelve {
+                tight
+            } else {
+                roomy
+            };
+            let mut center_row = vec![
+                UiNode::Spacer,
+                UiNode::Text {
+                    content: hero_time.clone(),
+                    size: hero_size,
+                    weight: if hero_size >= 64.0 { 300 } else { 400 },
+                    color: SemanticColor::Primary,
+                    tabular_nums: true,
+                    ellipsis: false,
+                },
+            ];
+            if twelve {
+                center_row.push(UiNode::Text {
+                    content: hero_suffix.clone(),
+                    size: (hero_size * 0.34).max(11.0),
+                    weight: 500,
+                    color: SemanticColor::Secondary,
+                    tabular_nums: false,
+                    ellipsis: false,
+                });
+            }
+            center_row.push(UiNode::Spacer);
+            let mut children = vec![
+                UiNode::Spacer,
+                UiNode::HStack {
+                    gap: 6.0,
+                    padding: 0.0,
+                    children: center_row,
+                },
+            ];
+            if hero_size >= DIGITS_PAD_MIN_HERO_SIZE {
+                children.push(UiNode::Text {
+                    content: " ".to_string(),
+                    size: (hero_size * DIGITS_OPTICAL_PAD_RATIO).round(),
+                    weight: 400,
+                    color: SemanticColor::Secondary,
+                    tabular_nums: false,
+                    ellipsis: false,
+                });
+            }
+            children.push(UiNode::Spacer);
+            return UiNode::VStack {
+                gap: 0.0,
+                padding: 16.0,
+                children,
             };
         }
 
@@ -966,7 +1180,7 @@ deskkit_sdk::export_widget!(ClockWidget);
 
 #[cfg(test)]
 mod tests {
-    use deskkit_sdk::{FlatNodeKind, ThemeMode};
+    use deskkit_sdk::{FlatNodeKind, FlatUiNode, ThemeMode};
 
     use super::*;
 
@@ -975,9 +1189,9 @@ mod tests {
         let mut clock = ClockWidget::default();
         let config = "use_24h = true\nshow_seconds = false\nhost_tz_offset_min = 480";
         assert!(clock.on_init(config).is_ok());
-        assert!(clock.on_action("toggle_seconds"));
-        assert!(clock.show_seconds);
-        // 宿主重送同樣的設定（時區或其他設定改變）：卡片上開啟的秒數不被關掉
+        // 卡片已無秒數切換動作（管理中心以布林設定編輯）：直接模擬設定生效後的狀態
+        clock.show_seconds = true;
+        // 宿主重送同樣的設定（時區或其他設定改變）：已開啟的秒數不被關掉
         assert!(
             clock
                 .on_config_changed("use_24h = true\nshow_seconds = false\nhost_tz_offset_min = 540")
@@ -1006,7 +1220,8 @@ mod tests {
         assert!(clock.on_wakeup(ts_ms));
         assert!(!clock.on_wakeup(ts_ms + 15_000)); // 預設關閉秒數，同分鐘不重繪
 
-        assert!(clock.on_action("toggle_seconds"));
+        // 卡片已無秒數切換動作：直接設定欄位模擬管理中心生效後的狀態
+        clock.show_seconds = true;
         assert!(clock.on_wakeup(ts_ms + 16_000)); // 開啟秒數後每秒重繪
 
         let ctx = FrameContext::for_size(WidgetSize::Medium4x2, ThemeMode::Dark, 1.0);
@@ -1024,7 +1239,7 @@ mod tests {
                 if content == "台北"
                     && (*size - 13.0).abs() < 0.01
                     && *weight == 600
-                    && *color == SemanticColor::Primary
+                    && *color == SemanticColor::Secondary
         )));
         assert!(flat.iter().any(|n| matches!(
             &n.kind,
@@ -1036,7 +1251,6 @@ mod tests {
             FlatNodeKind::Text { content, .. } if content == "+1 小時"
         )));
         assert!(clock.on_action("toggle_24h"));
-        assert!(clock.on_action("toggle_lunar"));
 
         // 6x4：未顯示秒數時焦點時間使用引擎字級上限 96、標準字重（300 在此字級筆畫過細）
         let mut wide_clock = ClockWidget::default();
@@ -1313,5 +1527,266 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 類比時鐘風格：小工具只建立一個 `AnalogClock` 節點（環、刻度與指針由宿主繪製，
+    /// 不另建節點），時分秒為本地時區分量且秒針恆常顯示。
+    #[test]
+    fn analog_styles_render_single_clock_node_with_local_time() {
+        // 2026-12-10 11:56:00 UTC = 台北 19:56:00
+        let ts_ms = (20_797_u64 * 86_400 + 11 * 3_600 + 56 * 60) * 1_000;
+        let flat_nodes = |style: &str| -> Vec<deskkit_sdk::FlatUiNode> {
+            let mut clock = ClockWidget::default();
+            assert!(
+                clock
+                    .on_init(&format!(
+                        "host_tz_offset_min = 480\ndisplay_style = {style}"
+                    ))
+                    .is_ok()
+            );
+            assert!(clock.on_wakeup(ts_ms));
+            clock
+                .on_render(&FrameContext::for_size(
+                    WidgetSize::Medium4x2,
+                    ThemeMode::Dark,
+                    1.0,
+                ))
+                .to_flat_nodes()
+        };
+        for (style, minimal_face) in [("analog_full", false), ("analog_hands", true)] {
+            let flat = flat_nodes(style);
+            assert_eq!(
+                flat.iter()
+                    .filter(|n| matches!(n.kind, FlatNodeKind::AnalogClock { .. }))
+                    .count(),
+                1,
+                "{style}"
+            );
+            // 圓環與刻度由宿主畫師繪製：卡面沒有任何文字或額外裝飾節點
+            assert!(
+                !flat
+                    .iter()
+                    .any(|n| matches!(n.kind, FlatNodeKind::Text { .. })),
+                "{style}"
+            );
+            assert!(flat.iter().any(|n| matches!(
+                &n.kind,
+                FlatNodeKind::AnalogClock {
+                    hour,
+                    minute,
+                    second,
+                    show_seconds,
+                    minimal_face: face,
+                } if *hour == 19 && *minute == 56 && *second == 0 && *show_seconds
+                    && *face == minimal_face
+            )));
+        }
+    }
+
+    /// 新增風格設定值的解析；未知值回落經典風格。
+    #[test]
+    fn new_style_config_values_map_to_styles() {
+        let mut clock = ClockWidget::default();
+        for (value, expected) in [
+            ("analog_full", ClockStyle::AnalogFull),
+            ("analog_hands", ClockStyle::AnalogHands),
+            ("digits", ClockStyle::Digits),
+        ] {
+            assert!(
+                clock
+                    .on_config_changed(&format!("display_style = {value}"))
+                    .is_ok()
+            );
+            assert_eq!(clock.style, expected, "{value}");
+        }
+        assert!(clock.on_config_changed("display_style = nope").is_ok());
+        assert_eq!(clock.style, ClockStyle::Classic);
+    }
+
+    /// `cycle_style` 依序輪替所有選項（含三個新風格）後回到起點。
+    #[test]
+    fn cycle_style_visits_every_option_including_new_styles() {
+        let mut clock = ClockWidget::default();
+        assert_eq!(clock.style, ClockStyle::Classic);
+        let mut seen = vec![clock.style];
+        for _ in 0..6 {
+            assert!(clock.on_action("cycle_style"));
+            seen.push(clock.style);
+        }
+        assert_eq!(
+            seen,
+            [
+                ClockStyle::Classic,
+                ClockStyle::WorldClock,
+                ClockStyle::MinimalGiant,
+                ClockStyle::EditorialLunar,
+                ClockStyle::AnalogFull,
+                ClockStyle::AnalogHands,
+                ClockStyle::Digits,
+            ]
+        );
+        assert!(clock.on_action("cycle_style"));
+        assert_eq!(clock.style, ClockStyle::Classic);
+    }
+
+    /// 喚醒週期：類比時鐘風格即使 `show_seconds` 關閉也強制每秒喚醒（宿主分針角度
+    /// 使用 live second 平滑移動）；純數字風格跟隨 `show_seconds` 設定。
+    #[test]
+    fn wakeup_cadence_follows_style_not_only_seconds_setting() {
+        let ts = 1_796_745_600_000_u64; // 整秒邊界
+        for style in ["analog_full", "analog_hands"] {
+            let mut clock = ClockWidget::default();
+            assert!(
+                clock
+                    .on_init(&format!("display_style = {style}\nshow_seconds = false"))
+                    .is_ok()
+            );
+            assert!(clock.on_wakeup(ts), "{style}");
+            assert!(!clock.on_wakeup(ts + 999), "{style}：同一秒內不重繪");
+            assert!(clock.on_wakeup(ts + 1_000), "{style}：每秒重繪");
+        }
+        // 對照組：經典風格關閉秒數時每分鐘喚醒
+        let mut classic = ClockWidget::default();
+        assert!(
+            classic
+                .on_init("display_style = classic\nshow_seconds = false")
+                .is_ok()
+        );
+        assert!(classic.on_wakeup(ts));
+        assert!(!classic.on_wakeup(ts + 1_000), "經典風格每分鐘");
+        assert!(classic.on_wakeup(ts + 60_000), "下一個整分");
+        // 純數字風格跟隨 `show_seconds` 設定
+        let mut digits = ClockWidget::default();
+        assert!(
+            digits
+                .on_init("display_style = digits\nshow_seconds = false")
+                .is_ok()
+        );
+        assert!(digits.on_wakeup(ts));
+        assert!(!digits.on_wakeup(ts + 1_000), "關閉秒數每分鐘");
+        let mut digits_sec = ClockWidget::default();
+        assert!(
+            digits_sec
+                .on_init("display_style = digits\nshow_seconds = true")
+                .is_ok()
+        );
+        assert!(digits_sec.on_wakeup(ts));
+        assert!(digits_sec.on_wakeup(ts + 1_000), "開啟秒數每秒");
+    }
+
+    /// 本地時間分量在任何時區偏移下都在合法範圍內（防衛性 clamp）。
+    #[test]
+    fn local_time_parts_stay_within_u8_ranges() {
+        let ts = (20_797_u64 * 86_400 + 11 * 3_600 + 56 * 60 + 30) * 1_000;
+        for offset in [-12 * 60, -5 * 60, 0, 330, 480, 14 * 60] {
+            let (hour, minute, second) = local_time_parts(ts, offset);
+            assert!(hour <= 23 && minute <= 59 && second <= 59, "{offset}");
+        }
+    }
+
+    /// 純數字風格：只剩大字體數字（12 小時制時 AM/PM 以小字接在數字後），無城市標題、
+    /// 無日期、無農曆；數字組兩側各一個彈性間距水平置中，組底墊一行空白作垂直光學補償。
+    #[test]
+    fn digits_style_renders_only_the_time_digits() {
+        // 2026-12-10 11:56:00 UTC = 台北 19:56:00
+        let ts_ms = (20_797_u64 * 86_400 + 11 * 3_600 + 56 * 60) * 1_000;
+        let flat = |config: &str| -> Vec<FlatUiNode> {
+            let mut clock = ClockWidget::default();
+            assert!(clock.on_init(config).is_ok());
+            assert!(clock.on_wakeup(ts_ms));
+            clock
+                .on_render(&FrameContext::for_size(
+                    WidgetSize::Medium4x2,
+                    ThemeMode::Dark,
+                    1.0,
+                ))
+                .to_flat_nodes()
+        };
+        let texts = |config: &str| -> Vec<String> {
+            flat(config)
+                .into_iter()
+                .filter_map(|n| match n.kind {
+                    // 光學補償空白行的內容是純空白，不屬於數字
+                    FlatNodeKind::Text { content, .. } if !content.trim().is_empty() => {
+                        Some(content)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        // 24 小時制：只剩數字
+        assert_eq!(
+            texts("host_tz_offset_min = 480\ndisplay_style = digits"),
+            ["19:56"]
+        );
+        // 12 小時制：AM/PM 接在數字後（沿用既有慣例）
+        assert_eq!(
+            texts("host_tz_offset_min = 480\ndisplay_style = digits\nuse_24h = false"),
+            ["07:56", "PM"]
+        );
+        // 開啟秒數：HH:MM:SS
+        assert_eq!(
+            texts("host_tz_offset_min = 480\ndisplay_style = digits\nshow_seconds = true"),
+            ["19:56:00"]
+        );
+
+        // 置中結構：根直列依序為「彈性間距、置中橫列、（大字級時的光學補償空白行）、彈性間距」；
+        // 橫列在數字組（12 小時制為數字與 AM/PM 兩則小字）兩側各有一個彈性間距。
+        // 4x2 24 小時制字級 64 ≥ [`DIGITS_PAD_MIN_HERO_SIZE`]：根直列含補償空白行共四個子節點
+        let nodes = flat("host_tz_offset_min = 480\ndisplay_style = digits");
+        let children_of = |parent: u32| -> Vec<&FlatUiNode> {
+            nodes.iter().filter(|n| n.parent == Some(parent)).collect()
+        };
+        let root_children = children_of(0);
+        assert_eq!(
+            root_children.len(),
+            4,
+            "根直列：間距、橫列、補償空白行、間距"
+        );
+        assert!(matches!(root_children[0].kind, FlatNodeKind::Spacer));
+        assert!(matches!(root_children[1].kind, FlatNodeKind::HStack));
+        assert!(matches!(
+            &root_children[2].kind,
+            FlatNodeKind::Text { content, .. } if content.trim().is_empty()
+        ));
+        assert!(matches!(root_children[3].kind, FlatNodeKind::Spacer));
+        let row_children = children_of(root_children[1].id);
+        assert_eq!(row_children.len(), 3, "橫列：間距、數字、間距");
+        assert!(matches!(row_children[0].kind, FlatNodeKind::Spacer));
+        assert!(matches!(row_children[2].kind, FlatNodeKind::Spacer));
+        assert!(matches!(
+            &row_children[1].kind,
+            FlatNodeKind::Text { content, .. } if content == "19:56"
+        ));
+
+        // 4x2 12 小時制字級 42 < [`DIGITS_PAD_MIN_HERO_SIZE`]：無補償空白行，根直列僅三個子節點
+        let nodes = flat("host_tz_offset_min = 480\ndisplay_style = digits\nuse_24h = false");
+        let root_children = nodes
+            .iter()
+            .filter(|n| n.parent == Some(0))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            root_children.len(),
+            3,
+            "根直列：間距、橫列、間距（小字級無補償空白行）"
+        );
+        assert!(matches!(root_children[0].kind, FlatNodeKind::Spacer));
+        assert!(matches!(root_children[1].kind, FlatNodeKind::HStack));
+        assert!(matches!(root_children[2].kind, FlatNodeKind::Spacer));
+        let row_children = nodes
+            .iter()
+            .filter(|n| n.parent == Some(root_children[1].id))
+            .collect::<Vec<_>>();
+        assert_eq!(row_children.len(), 4, "橫列：間距、數字、AM/PM、間距");
+        assert!(matches!(row_children[0].kind, FlatNodeKind::Spacer));
+        assert!(matches!(row_children[3].kind, FlatNodeKind::Spacer));
+        assert!(matches!(
+            &row_children[1].kind,
+            FlatNodeKind::Text { content, .. } if content == "07:56"
+        ));
+        assert!(matches!(
+            &row_children[2].kind,
+            FlatNodeKind::Text { content, .. } if content == "PM"
+        ));
     }
 }

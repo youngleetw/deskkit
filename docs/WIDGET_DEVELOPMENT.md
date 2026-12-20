@@ -8,7 +8,7 @@ DeskKit 的每個小工具都是一個獨立套件：一個資料夾，裡面有
 這份文件帶你從零做出一個小工具並分享給別人，後半是開發守則。API 與欄位的完整參考在 [SDK 使用說明](./SDK_GUIDE.md)。
 
 > 現況（2026-12-11）：SDK 尚未發佈到 crates.io，開發時需要一份 DeskKit 原始碼；套件沒有數位簽章與市集；
-> 第三方小工具還不能連網。介面版本為 `deskkit:widget@0.2.0`，在凍結 1.0 之前可能調整。
+> 第三方小工具還不能連網。介面版本為 `deskkit:widget@0.5.0`，在凍結 1.0 之前可能調整（舊套件未填 `wit_version` 時以 0.2.0 的相容路徑載入）。
 
 ## 1. 準備環境
 
@@ -43,7 +43,7 @@ wgt build C:\work\hello-widget --install
   開連結、寫剪貼簿、鎖定電腦這類有副作用的請求只能在 `on_action`（使用者點擊）裡送出，其他回呼送出的會被宿主丟棄。
   一次點擊最多開 1 個連結、寫 1 次剪貼簿，多送的會被丟棄；`host_kv_set` 由宿主批次寫檔，不必自己節流。
 - `wgt build --install` 與 `wgt install` 會先列出權限並要求輸入 `y`；在腳本或 CI 中執行時請加 `--yes`。
-- 安裝後開啟 DeskKit 管理中心，在側邊欄點選該小工具，打開「顯示在桌面」。DeskKit 執行中也可以在「套件與診斷」按
+- 安裝後開啟 DeskKit 管理中心，在側邊欄點選該小工具，打開「顯示在桌面」。DeskKit 執行中也可以在「系統」按
   「選擇資料夾…」選擇 `dist\<widget-id>` 資料夾，管理中心會先顯示權限同意面板，按「安裝」後立即啟用並出現在桌面。
 - 管理中心設定頁的 `[[actions]]` 按鈕預設寫「執行」；請以 `button_label` 給一個 6 字以內的動詞（例如「同步」、「清除」、「登入」），
   `label` 則是這一列的標題。
@@ -110,7 +110,7 @@ deskkit-app --packages-dir C:\work\hello-widget\dist --audit-layout C:\work\png
 
 ## 5. 分享、升級與移除
 
-- 分享：把 `dist\<widget-id>` 整個資料夾（可以壓成 zip）交給對方，對方以 `wgt install <資料夾>` 或管理中心「套件與診斷」的
+- 分享：把 `dist\<widget-id>` 整個資料夾（可以壓成 zip）交給對方，對方以 `wgt install <資料夾>` 或管理中心「系統」的
   「選擇資料夾…」安裝。安裝時會從 `widget.wasm` 在對方的電腦重新預編譯；資料夾裡的 `widget.cwasm` 不會被使用，
   直接把資料夾指給 `--packages-dir` 也不會載入（「未經本機編譯」）。只有 `widget.cwasm` 沒有 `widget.wasm` 的套件無法安裝。
 - `manifest.toml` 的 `min_host_version` 比對方的 DeskKit 新、或 `wit_version` 與對方不相容時，安裝與載入都會被拒絕並說明原因。
@@ -119,7 +119,7 @@ deskkit-app --packages-dir C:\work\hello-widget\dist --audit-layout C:\work\png
 - 移除：管理中心 → 該小工具的設定頁 →「移除小工具」，或 `wgt uninstall <widget-id>`。
   在管理中心移除自行安裝的小工具後，20 秒內可按「復原」；之後（或 DeskKit 結束時）才刪除套件資料夾，並一併刪除
   `%LOCALAPPDATA%\DeskKit\configs\<widget-id>.toml`、`widget-data\<widget-id>`、該小工具的行事曆登入資料與本機信任紀錄。
-  內建小工具也能移除（實際上是隱藏，設定保留），可用「套件與診斷」頁的「還原內建小工具」找回。
+  內建小工具也能移除（實際上是隱藏，設定保留），可用「系統」頁的「還原內建小工具」找回。
 - `wgt uninstall` 只刪除套件資料夾，設定檔與資料夾會保留。
 
 > **給使用者的提醒也請轉達**：DeskKit 只執行在使用者自己電腦上由 `widget.wasm` 編譯的 `.cwasm`（以及隨主程式發行的官方套件），
@@ -160,6 +160,9 @@ deskkit-app --packages-dir C:\work\hello-widget\dist --audit-layout C:\work\png
 `log-info` / `log-warn` 只適合開發時除錯：每筆截到 512 字元、每分鐘最多 60 筆，使用者匯出的診斷包也不含這些行。
 
 ### 版面與外觀
+
+> 完整的 Design Tokens（網格幾何、語意色、玻璃表面、字級字重、彈簧動效、五狀態規格）見
+> [設計系統手冊](./DESIGN_SYSTEM.md)；本節只列小工具開發者的必要規則。
 
 8. **每個宣告的尺寸都要有完整的版面**，並且都通過 `--audit-layout`（不跑版、沒有被截斷的重要資訊）。
    不想支援的尺寸就不要列在 `sizes`。

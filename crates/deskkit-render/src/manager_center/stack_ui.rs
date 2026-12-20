@@ -19,8 +19,8 @@ use windows::Win32::Graphics::Direct2D::{D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
 use windows_numerics::Vector2;
 
 use super::{
-    ButtonKind, CARD_PAD, GROUP_GAP, HitId, HitZone, ManagerUiState, PageCtx, ROW_H, ROW_H_CAPTION,
-    draw_ui_text, draw_widget_badge, measure_ui_text, solid,
+    ButtonKind, CARD_PAD, CollapsibleGroup, GROUP_GAP, HitId, HitZone, ManagerUiState, PageCtx,
+    ROW_H, ROW_H_CAPTION, draw_ui_text, draw_widget_badge, measure_ui_text, solid,
 };
 use crate::RenderError;
 
@@ -423,7 +423,15 @@ pub(super) unsafe fn paint_stacks_group(
 ) -> Result<f32, RenderError> {
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        let mut y = page.group_header(ui_copy::MANAGER_STACKS_TITLE, y)?;
+        let mut y = page.collapsible_header(
+            ui_copy::MANAGER_STACKS_TITLE,
+            CollapsibleGroup::Stacks,
+            y,
+            ui,
+        )?;
+        if ui.collapsed.collapsed(CollapsibleGroup::Stacks) {
+            return Ok(y + GROUP_GAP);
+        }
         let banner = ui.stack_banner.clone();
         let now = Instant::now();
         if ui.stacks.is_empty() && banner.is_none() {

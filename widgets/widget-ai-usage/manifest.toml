@@ -1,14 +1,14 @@
 [widget]
 id = "com.deskkit.ai-usage"
 name = "AI 使用量"
-version = "0.3.0"
+version = "0.6.0"
 min_host_version = "0.7.0"
-wit_version = "0.3.0"
-sizes = ["small_2x2", "medium_4x2", "large_4x4"]
+wit_version = "0.5.0"
+sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
-description = "登入後顯示 Codex 與 Claude 官方的已用量、剩餘量與重置時間"
+description = "登入後顯示 Codex、Claude、Gemini 與 OpenRouter 官方的已用量、剩餘量與重置時間"
 author = "DeskKit Official"
-accent_color = "#5E5CE6"
+accent_color = "#0A84FF"
 category = "life"
 
 [permissions]
@@ -20,21 +20,6 @@ host_actions = ["ai.usage"]
 [refresh]
 mode = "on_wakeup"
 preferred_interval_ms = 60000
-
-[[config]]
-key = "view_mode"
-label = "顯示版面"
-description = "「單一服務」顯示一個服務的 5 小時與每週額度（卡片右上角可切換服務）；「全部並列」每個服務一列"
-type = "choice"
-default = "focus"
-
-[[config.options]]
-value = "focus"
-label = "單一服務"
-
-[[config.options]]
-value = "overview"
-label = "全部並列"
 
 [[config]]
 key = "metric_mode"
@@ -54,7 +39,7 @@ label = "已用量"
 [[config]]
 key = "active_provider"
 label = "預設顯示的服務"
-description = "「單一服務」版面一開始顯示的服務"
+description = "2×2 小卡片顯示哪個服務；較大的卡片最多同時顯示 3 個已啟用的服務，不使用此設定"
 type = "choice"
 default = "codex"
 
@@ -66,6 +51,14 @@ label = "Codex"
 value = "claude"
 label = "Claude"
 
+[[config.options]]
+value = "gemini"
+label = "Gemini"
+
+[[config.options]]
+value = "openrouter"
+label = "OpenRouter"
+
 [[config]]
 key = "show_codex"
 label = "顯示 ChatGPT / Codex"
@@ -76,6 +69,20 @@ default = "true"
 [[config]]
 key = "show_claude"
 label = "顯示 Claude"
+description = ""
+type = "bool"
+default = "true"
+
+[[config]]
+key = "show_gemini"
+label = "顯示 Gemini"
+description = ""
+type = "bool"
+default = "true"
+
+[[config]]
+key = "show_openrouter"
+label = "顯示 OpenRouter"
 description = ""
 type = "bool"
 default = "true"
@@ -95,19 +102,31 @@ id = "next_provider"
 mirrors_setting = "active_provider"
 label = "切換服務"
 button_label = "切換"
-description = "在已顯示的服務之間切換"
+description = "在 2×2 小卡片顯示的服務之間切換；較大的卡片一次顯示多個服務，不需要切換"
 
 [[actions]]
 id = "login_codex"
 label = "登入 ChatGPT / Codex…"
 button_label = "登入"
-description = "在獨立視窗開啟 chatgpt.com 官方登入頁（視窗上方會顯示目前網域）；登入後關閉視窗即可"
+description = "以預設瀏覽器開啟 chatgpt.com 官方授權頁；授權後自動回到 DeskKit 並顯示用量"
 
 [[actions]]
 id = "login_claude"
 label = "登入 Claude…"
 button_label = "登入"
-description = "在獨立視窗開啟 claude.ai 官方登入頁（視窗上方會顯示目前網域）；登入後關閉視窗即可"
+description = "以預設瀏覽器開啟 claude.ai 官方授權頁；授權後自動回到 DeskKit 並顯示用量"
+
+[[actions]]
+id = "login_gemini"
+label = "登入 Gemini…"
+button_label = "登入"
+description = "以預設瀏覽器開啟 Google 官方授權頁；授權後自動回到 DeskKit 並顯示用量"
+
+[[actions]]
+id = "login_openrouter"
+label = "登入 OpenRouter…"
+button_label = "登入"
+description = "以預設瀏覽器開啟 openrouter.ai 官方授權頁；授權後自動回到 DeskKit 並顯示用量"
 
 [[actions]]
 id = "fetch_now"
@@ -119,4 +138,4 @@ description = "立即向官方網站取得一次最新用量（一分鐘內最�
 id = "logout_all"
 label = "登出並清除登入資料"
 button_label = "登出"
-description = "刪除登入時保存的瀏覽器資料；之後要重新登入才會顯示用量"
+description = "刪除本機保存的登入權杖；之後要重新登入才會顯示用量"

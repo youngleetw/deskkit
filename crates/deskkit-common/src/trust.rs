@@ -256,9 +256,12 @@ fn write_entries_atomic(path: &Path, entries: &[&TrustEntry]) -> io::Result<()> 
             e.cwasm_sha256, e.manifest_sha256, e.widget_id
         );
     }
-    let tmp = path.with_extension("sha256.tmp");
-    fs::write(&tmp, text)?;
-    fs::rename(&tmp, path)
+    // 走 crate 統一的 atomic_file（同目錄 tmp → sync_all → rename 覆蓋），
+    // 確保斷電後信任檔不會殘留空或舊內容；失敗時清掉暫存檔。
+    if let Some(err) = crate::atomic_file::write_atomic(path, text.as_bytes(), false)? {
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// 從本機信任紀錄移除指定小工具的全部項目（移除第三方套件時呼叫）；回傳移除了幾筆。

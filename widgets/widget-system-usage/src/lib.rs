@@ -18,6 +18,8 @@ const RAM_COLOR: SemanticColor = SemanticColor::Accent;
 const DEFAULT_HIGH_LOAD_THRESHOLD: f32 = 90.0;
 /// 偏高負載門檻（%）：達到此值（且未達高負載門檻）時圓環與進度條轉為警告橘。
 const WARNING_LOAD_PCT: f32 = 80.0;
+/// 載入狀態的佔位文字：收到第一筆遙測前內容區顯示它（`DESIGN_SYSTEM` §11「載入中」：不得用 0 或空值冒充）。
+const WAITING_LABEL: &str = "等待資料";
 
 /// 系統使用量顯示模式（綜合三指標，或單獨顯示 CPU／GPU／RAM）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +63,7 @@ enum ChartStyle {
 
 /// 系統使用量小工具實例狀態。
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SystemUsageWidget {
     config_memory: deskkit_sdk::ConfigMemory,
     cpu_pct: f32,
@@ -85,6 +88,13 @@ pub struct SystemUsageWidget {
     chart_style: ChartStyle,
     show_freq: bool,
     high_load_threshold: f32,
+    /// 是否已收到至少一筆「目前顯示模式」指標的遙測；`false` 為載入狀態。
+    /// 模式切換時以 [`Self::mode_indicator_seen`] 重評（守則 12：無硬體的模式不以 0% 冒充）。
+    data_received: bool,
+    /// 是否收過 CPU 遙測（模式切換重評用）
+    cpu_seen: bool,
+    /// 是否收過記憶體遙測（模式切換重評用）
+    ram_seen: bool,
 }
 
 /// 可被卡片動作改變的設定鍵：只在設定值與上次收到的不同時才套用（見 `deskkit_sdk::ConfigMemory`），
@@ -103,6 +113,8 @@ impl Default for SystemUsageWidget {
             gpu_vram_used_gib: 0.0,
             gpu_vram_total_gib: 0.0,
             gpu_name: "GPU".to_string(),
+            cpu_seen: false,
+            ram_seen: false,
             ram_pct: 0.0,
             ram_used_gib: 0.0,
             ram_total_gib: 0.0,
@@ -117,6 +129,7 @@ impl Default for SystemUsageWidget {
             chart_style: ChartStyle::Rings,
             show_freq: true,
             high_load_threshold: DEFAULT_HIGH_LOAD_THRESHOLD,
+            data_received: false,
         }
     }
 }
@@ -135,7 +148,12 @@ impl SystemUsageWidget {
             if let Some((k, v)) = line.split_once('=') {
                 let val = v.trim();
                 match k.trim() {
-                    "display_mode" => self.display_mode = SystemDisplayMode::from_str_opt(val),
+                    "display_mode" => {
+                        self.display_mode = SystemDisplayMode::from_str_opt(val);
+                        // 模式切換：以快取指標在場性重評鎖存（最終評審 P2）——
+                        // 新模式指標已有遙測則立即恢復渲染，無硬體則留在「等待資料」
+                        self.data_received = self.mode_indicator_seen();
+                    }
                     "chart_style" => {
                         self.chart_style = match val {
                             "bars" => ChartStyle::Bars,
@@ -366,9 +384,187 @@ impl SystemUsageWidget {
             }
         }
     }
+
+    /// 載入狀態（`DESIGN_SYSTEM` §11「載入中」）：收到第一筆遙測前，保留各尺寸的卡片標題與版面骨架，
+    /// 內容區以「等待資料」說明與「--」佔位取代數值，不用 0% 冒充系統閒置。
+    #[allow(clippy::too_many_lines)]
+    fn render_loading(&self, size: WidgetSize) -> UiNode {
+        let title = match self.display_mode {
+            SystemDisplayMode::All => "系統",
+            SystemDisplayMode::CpuOnly => "CPU",
+            SystemDisplayMode::GpuOnly => "GPU",
+            SystemDisplayMode::RamOnly => "記憶體",
+        };
+        let waiting = || UiNode::caption(WAITING_LABEL, 11.0, false);
+        // 佔位圓環：無負載色階（還沒收到資料），數值以「--」呈現（與「記憶體」「顯示卡監測」同寫法）
+        let placeholder_ring = |label: &str| UiNode::RingGauge {
+            label: label.to_string(),
+            ratio: 0.0,
+            value_text: "--".to_string(),
+            color: CPU_COLOR,
+        };
+        let empty_chart = UiNode::Sparkline {
+            points: Vec::new(),
+            secondary: None,
+            auto_scale: false,
+            color: CPU_COLOR,
+        }
+        .with_grid_lines(3);
+        match size {
+            // 2×2：標題在上，內容區一行「等待資料」
+            WidgetSize::Small2x2 => UiNode::VStack {
+                gap: 6.0,
+                padding: 16.0,
+                children: vec![title_text(title.to_string()), waiting()],
+            },
+            // 4×2 綜合模式：標題 + 三顆佔位圓環（與圓環樣式的正常版面同骨架）
+            WidgetSize::Medium4x2 if self.display_mode == SystemDisplayMode::All => {
+                UiNode::VStack {
+                    gap: 6.0,
+                    padding: 16.0,
+                    children: vec![
+                        title_text(title.to_string()),
+                        waiting(),
+                        UiNode::HStack {
+                            gap: 12.0,
+                            padding: 0.0,
+                            children: vec![
+                                placeholder_ring("CPU"),
+                                placeholder_ring("GPU"),
+                                placeholder_ring("RAM"),
+                            ],
+                        },
+                    ],
+                }
+            }
+            // 4×2 其餘模式：左欄佔位圓環、右欄標題與「等待資料」（與單一指標版面同骨架）
+            WidgetSize::Medium4x2 => UiNode::HStack {
+                gap: 16.0,
+                padding: 16.0,
+                children: vec![
+                    UiNode::VStack {
+                        gap: 0.0,
+                        padding: 0.0,
+                        children: vec![placeholder_ring("")],
+                    },
+                    UiNode::VStack {
+                        gap: 2.0,
+                        padding: 0.0,
+                        children: vec![title_text(title.to_string()), waiting()],
+                    },
+                ],
+            },
+            // 4×4 綜合模式：標題 + 三顆佔位圓環 + 空走勢圖（圓環列與走勢圖的骨架與正常版面一致）
+            WidgetSize::Large4x4 if self.display_mode == SystemDisplayMode::All => UiNode::VStack {
+                gap: 8.0,
+                padding: 16.0,
+                children: vec![
+                    title_text(title.to_string()),
+                    waiting(),
+                    UiNode::HStack {
+                        gap: 12.0,
+                        padding: 0.0,
+                        children: vec![
+                            placeholder_ring("CPU"),
+                            placeholder_ring("GPU"),
+                            placeholder_ring("RAM"),
+                        ],
+                    },
+                    UiNode::divider(),
+                    UiNode::VStack {
+                        gap: 4.0,
+                        padding: 0.0,
+                        children: vec![self.trend_header(), empty_chart],
+                    },
+                ],
+            },
+            // 4×4 其餘模式：標題列（右側「等待資料」）+ 佔位圓環 + 空走勢圖
+            WidgetSize::Large4x4 => UiNode::VStack {
+                gap: 10.0,
+                padding: 16.0,
+                children: vec![
+                    UiNode::HStack {
+                        gap: 8.0,
+                        padding: 0.0,
+                        children: vec![
+                            title_text(title.to_string()),
+                            UiNode::Spacer,
+                            UiNode::caption(WAITING_LABEL, 11.0, true),
+                        ],
+                    },
+                    UiNode::HStack {
+                        gap: 0.0,
+                        padding: 0.0,
+                        children: vec![placeholder_ring("")],
+                    },
+                    empty_chart,
+                ],
+            },
+            // 6×4 綜合模式：與正常版面同為三欄（圓環、名稱明細、走勢圖），數值與明細以佔位呈現
+            WidgetSize::XLarge6x4 if self.display_mode == SystemDisplayMode::All => self
+                .render_all_xlarge([
+                    (
+                        "CPU",
+                        WAITING_LABEL.to_string(),
+                        0.0,
+                        "--".to_string(),
+                        CPU_COLOR,
+                        Vec::new(),
+                    ),
+                    (
+                        "GPU",
+                        WAITING_LABEL.to_string(),
+                        0.0,
+                        "--".to_string(),
+                        GPU_COLOR,
+                        Vec::new(),
+                    ),
+                    (
+                        "記憶體",
+                        WAITING_LABEL.to_string(),
+                        0.0,
+                        "--".to_string(),
+                        RAM_COLOR,
+                        Vec::new(),
+                    ),
+                ]),
+            // 6×4 其餘模式：左欄標題、「等待資料」與佔位圓環，右欄空走勢圖
+            WidgetSize::XLarge6x4 => UiNode::HStack {
+                gap: 16.0,
+                padding: 16.0,
+                children: vec![
+                    UiNode::VStack {
+                        gap: 6.0,
+                        padding: 0.0,
+                        children: vec![
+                            title_text(title.to_string()),
+                            waiting(),
+                            placeholder_ring(""),
+                        ],
+                    },
+                    UiNode::v_divider(),
+                    UiNode::VStack {
+                        gap: 8.0,
+                        padding: 0.0,
+                        children: vec![empty_chart],
+                    },
+                ],
+            },
+        }
+    }
 }
 
 impl SystemUsageWidget {
+    /// 目前顯示模式的指標是否已有遙測（以快取在場性判斷；模式切換時重評 `data_received` 用）。
+    fn mode_indicator_seen(&self) -> bool {
+        match self.display_mode {
+            SystemDisplayMode::CpuOnly => self.cpu_seen,
+            SystemDisplayMode::GpuOnly => self.gpu_available,
+            SystemDisplayMode::RamOnly => self.ram_seen,
+            SystemDisplayMode::All => self.cpu_seen || self.gpu_available || self.ram_seen,
+        }
+    }
+
     /// 綜合模式走勢圖：只畫 CPU 一條線（縱軸固定 0–100%），由 [`Self::trend_header`] 標明「CPU · 60 秒」。
     ///
     /// 不畫雙線：引擎把次折線固定畫成綠色，與「GPU 不用綠色」的配色衝突，兩條同色線又無法區分。
@@ -440,7 +636,7 @@ fn title_text(content: String) -> UiNode {
         content,
         size: 13.0,
         weight: 600,
-        color: SemanticColor::Primary,
+        color: SemanticColor::Secondary,
         tabular_nums: false,
         ellipsis: true,
     }
@@ -485,6 +681,8 @@ impl Widget for SystemUsageWidget {
         match action_id {
             "cycle_mode" => {
                 self.display_mode = self.display_mode.next();
+                // 模式切換：以快取指標在場性重評鎖存，避免舊模式的資料讓新模式以 0% 冒充（最終評審 P2）
+                self.data_received = self.mode_indicator_seen();
                 true
             }
             "cycle_chart" => {
@@ -504,6 +702,21 @@ impl Widget for SystemUsageWidget {
     }
 
     fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
+        // 首筆「含目前顯示模式指標」的遙測：離開載入狀態，必須重繪一次。
+        // 依顯示模式過濾：無 GPU 硬體的機器送 gpu=None，若用「任一指標」判斷，
+        // GpuOnly 模式會以 0% 冒充「沒有資料」（守則 12：無硬體不要顯示 0）；
+        // 模式指標一直缺席就留在「等待資料」，比假 0% 誠實。
+        let first_data = !self.data_received
+            && match self.display_mode {
+                SystemDisplayMode::CpuOnly => batch.cpu.is_some(),
+                SystemDisplayMode::GpuOnly => batch.gpu.is_some(),
+                SystemDisplayMode::RamOnly => batch.memory.is_some(),
+                SystemDisplayMode::All => {
+                    batch.cpu.is_some() || batch.gpu.is_some() || batch.memory.is_some()
+                }
+            };
+        self.data_received |= first_data;
+
         let prev_cpu = self.cpu_pct.round();
         let prev_freq = self.cpu_freq_mhz / 200;
         let prev_graphics = self.gpu_pct.round();
@@ -511,6 +724,7 @@ impl Widget for SystemUsageWidget {
         let prev_bat = self.battery_pct;
 
         if let Some(ref cpu) = batch.cpu {
+            self.cpu_seen = true;
             // 不做平滑：直接顯示宿主回報的最新總量取樣（本小工具沒有逐核心資料權限，一律用總量），
             // 與「處理器核心」在無逐核心資料時的主數字同一定義；走勢圖與 60 秒峰值也用同一序列，
             // 峰值不會低於畫面上出現過的數字（同 GPU、記憶體）
@@ -538,6 +752,7 @@ impl Widget for SystemUsageWidget {
         }
 
         if let Some(ref mem) = batch.memory {
+            self.ram_seen = true;
             self.ram_pct = mem.used_pct.clamp(0.0, 100.0);
             #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
             {
@@ -577,6 +792,7 @@ impl Widget for SystemUsageWidget {
         };
 
         has_scrolling_sparkline
+            || first_data
             || (self.cpu_pct.round() - prev_cpu).abs() >= 1.0
             || (self.cpu_freq_mhz / 200) != prev_freq
             || (self.gpu_pct.round() - prev_graphics).abs() >= 1.0
@@ -614,6 +830,10 @@ impl Widget for SystemUsageWidget {
 
     #[allow(clippy::too_many_lines)]
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
+        // 五狀態「載入中」：收到第一筆遙測前以各尺寸的等待版面呈現，不用 0% 冒充資料
+        if !self.data_received {
+            return self.render_loading(ctx.size);
+        }
         match self.display_mode {
             SystemDisplayMode::CpuOnly => {
                 return self.render_single_metric(
@@ -1071,7 +1291,7 @@ mod tests {
                         Some((content.as_str(), *size, *weight, *color)),
                     _ => None,
                 }),
-                Some(("系統", s, 600, SemanticColor::Primary)) if (s - 13.0).abs() < f32::EPSILON
+                Some(("系統", s, 600, SemanticColor::Secondary)) if (s - 13.0).abs() < f32::EPSILON
             );
             let has_text = |needle: &str| {
                 flat.iter().any(|n| {
@@ -1488,5 +1708,208 @@ mod tests {
         assert!(shown > 0);
         widget.cpu_freq_mhz = 3_000;
         assert_eq!(widget.cpu_detail(), "3.00 GHz · 8 核心");
+    }
+
+    fn rendered_texts(widget: &SystemUsageWidget, size: WidgetSize) -> Vec<String> {
+        widget
+            .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+            .to_flat_nodes()
+            .into_iter()
+            .filter_map(|node| match node.kind {
+                deskkit_sdk::FlatNodeKind::Text { content, .. } => Some(content),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 五狀態「載入中」：首筆遙測前，每個顯示模式 × 每個尺寸都保留標題並顯示「等待資料」，
+    /// 不以 0% 冒充資料；只含電源的批次不算首筆遙測，仍留在載入狀態。
+    #[test]
+    fn loading_state_shows_waiting_caption_until_first_telemetry() {
+        let expected_title = |mode: &str| match mode {
+            "cpu" => "CPU",
+            "gpu" => "GPU",
+            "ram" => "記憶體",
+            _ => "系統",
+        };
+        for mode in ["all", "cpu", "gpu", "ram"] {
+            let mut widget = SystemUsageWidget::default();
+            assert!(widget.on_init(&format!("display_mode = {mode}")).is_ok());
+            for size in [
+                WidgetSize::Small2x2,
+                WidgetSize::Medium4x2,
+                WidgetSize::Large4x4,
+                WidgetSize::XLarge6x4,
+            ] {
+                let texts = rendered_texts(&widget, size);
+                assert!(
+                    texts.iter().any(|t| t == WAITING_LABEL),
+                    "{mode} {size:?} 應為載入中: {texts:?}"
+                );
+                assert!(
+                    texts.iter().any(|t| t == expected_title(mode)),
+                    "{mode} {size:?} 應保留標題: {texts:?}"
+                );
+                assert!(
+                    !texts.iter().any(|t| t == "0%"),
+                    "{mode} {size:?} 不得以 0% 冒充資料: {texts:?}"
+                );
+            }
+        }
+
+        // 只含電源的批次沒有顯示中的指標：不離開載入狀態
+        let mut battery_only = SystemUsageWidget::default();
+        let _ = battery_only.on_telemetry(&MaskedTelemetryBatch {
+            battery: Some(BatterySnapshot {
+                percent: Some(80),
+                ac_powered: true,
+                ..BatterySnapshot::default()
+            }),
+            ..MaskedTelemetryBatch::default()
+        });
+        assert!(
+            rendered_texts(&battery_only, WidgetSize::Small2x2)
+                .iter()
+                .any(|t| t == WAITING_LABEL)
+        );
+    }
+
+    /// 首筆遙測後離開載入狀態並顯示實際數值；載入 → 正常的過渡強制重繪一次，
+    /// 暖機之後內容沒變不再重繪（保留原有 dirty-gating）。
+    #[test]
+    fn first_telemetry_leaves_loading_and_unchanged_content_does_not_redraw() {
+        let mut widget = SystemUsageWidget::default();
+        assert!(widget.on_init("display_mode = all").is_ok());
+        let ctx = FrameContext::for_size(WidgetSize::Medium4x2, ThemeMode::Dark, 1.0);
+        assert!(
+            rendered_texts(&widget, WidgetSize::Medium4x2)
+                .iter()
+                .any(|t| t == WAITING_LABEL)
+        );
+
+        let batch = MaskedTelemetryBatch {
+            timestamp_ms: 1000,
+            cpu: Some(CpuSnapshot {
+                total_utility_pct: 37.4,
+                frequency_mhz: 3800,
+                logical_cores: 16,
+            }),
+            ..MaskedTelemetryBatch::default()
+        };
+        assert!(widget.on_telemetry(&batch), "首筆遙測應觸發重繪");
+        let texts = rendered_texts(&widget, WidgetSize::Medium4x2);
+        assert!(
+            !texts.iter().any(|t| t == WAITING_LABEL),
+            "首筆遙測後應恢復正常渲染: {texts:?}"
+        );
+        // 綜合模式 4×2 預設為圓環樣式：百分比畫在圓環數值上（不是文字節點）
+        let ring_values: Vec<String> = widget
+            .on_render(&ctx)
+            .to_flat_nodes()
+            .into_iter()
+            .filter_map(|node| match node.kind {
+                deskkit_sdk::FlatNodeKind::RingGauge { value_text, .. } => Some(value_text),
+                _ => None,
+            })
+            .collect();
+        assert!(ring_values.iter().any(|v| v == "37%"), "{ring_values:?}");
+
+        // 暖機期（第二筆取樣）仍重繪；其後內容沒變不得重繪
+        assert!(widget.on_telemetry(&batch));
+        assert!(!widget.on_telemetry(&batch));
+        assert!(!widget.on_telemetry(&batch), "內容沒變不得重繪");
+    }
+
+    /// `GpuOnly` 模式回歸測試（評審 `Finding 1`）：無 GPU 硬體的機器送 gpu=None，
+    /// 只含 CPU 的遙測不得讓 `GpuOnly` 離開載入狀態（否則圓環以 0% 冒充資料）；
+    /// GPU 遙測到達後才離開載入並顯示實際數值。
+    #[test]
+    fn gpu_only_mode_stays_loading_without_gpu_hardware() {
+        let mut widget = SystemUsageWidget::default();
+        assert!(widget.on_init("display_mode = gpu").is_ok());
+
+        // 只含 CPU 的批次（無 GPU 硬體的宿主回報形態）：仍留在「等待資料」
+        let cpu_only = MaskedTelemetryBatch {
+            timestamp_ms: 1000,
+            cpu: Some(CpuSnapshot {
+                total_utility_pct: 37.4,
+                frequency_mhz: 3800,
+                logical_cores: 16,
+            }),
+            ..MaskedTelemetryBatch::default()
+        };
+        widget.on_telemetry(&cpu_only);
+        let texts = rendered_texts(&widget, WidgetSize::Medium4x2);
+        assert!(
+            texts.iter().any(|t| t == WAITING_LABEL),
+            "GpuOnly 無 GPU 遙測時應留在載入狀態: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "0%"),
+            "GpuOnly 不得以 0% 冒充資料: {texts:?}"
+        );
+
+        // GPU 遙測到達：離開載入狀態並顯示實際數值
+        let gpu_batch = MaskedTelemetryBatch {
+            timestamp_ms: 2000,
+            gpu: Some(GpuSnapshot {
+                utilization_pct: 42.0,
+                vram_used_bytes: 4 * 1024 * 1024 * 1024,
+                vram_total_bytes: 8 * 1024 * 1024 * 1024,
+                adapter_name: "Test GPU".to_string(),
+            }),
+            ..MaskedTelemetryBatch::default()
+        };
+        assert!(widget.on_telemetry(&gpu_batch), "GPU 首筆遙測應觸發重繪");
+        let texts = rendered_texts(&widget, WidgetSize::Medium4x2);
+        assert!(
+            !texts.iter().any(|t| t == WAITING_LABEL),
+            "GPU 遙測到達後應恢復正常渲染: {texts:?}"
+        );
+    }
+
+    /// 模式切換鎖存回歸測試（最終評審 P2）：`All` 模式已收過 CPU 遙測
+    /// （`data_received` 已鎖存）後 cycle 到 `GpuOnly`，鎖存必須重設並依新模式
+    /// 指標重評——無 GPU 硬體的機器應回到「等待資料」，而非以假 0% 冒充。
+    #[test]
+    fn cycle_mode_after_data_received_reevaluates_latch() {
+        let mut widget = SystemUsageWidget::default();
+        // All 模式＋只含 CPU 的遙測：離開等待狀態、正常渲染
+        let cpu_only = MaskedTelemetryBatch {
+            timestamp_ms: 1000,
+            cpu: Some(CpuSnapshot {
+                total_utility_pct: 37.4,
+                frequency_mhz: 3800,
+                logical_cores: 16,
+            }),
+            ..MaskedTelemetryBatch::default()
+        };
+        widget.on_telemetry(&cpu_only);
+        let texts = rendered_texts(&widget, WidgetSize::Medium4x2);
+        assert!(
+            !texts.iter().any(|t| t == WAITING_LABEL),
+            "All 模式有 CPU 遙測時應離開等待狀態: {texts:?}"
+        );
+
+        // All → CpuOnly → GpuOnly：兩個切換點都重設鎖存；無 GPU 遙測應回到等待
+        assert!(widget.on_action("cycle_mode"));
+        assert!(widget.on_action("cycle_mode"));
+        let texts = rendered_texts(&widget, WidgetSize::Medium4x2);
+        assert!(
+            texts.iter().any(|t| t == WAITING_LABEL),
+            "cycle 到 GpuOnly 後無 GPU 硬體應回到等待狀態: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "0%"),
+            "GpuOnly 不得以 0% 冒充資料: {texts:?}"
+        );
+
+        // 新模式為 GpuOnly 時送 CPU 遙測：仍留在等待（指標不在目前模式內）
+        widget.on_telemetry(&cpu_only);
+        let texts = rendered_texts(&widget, WidgetSize::Medium4x2);
+        assert!(
+            texts.iter().any(|t| t == WAITING_LABEL),
+            "GpuOnly 模式收到 CPU 遙測不應離開等待狀態: {texts:?}"
+        );
     }
 }

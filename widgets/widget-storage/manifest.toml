@@ -3,7 +3,7 @@ id = "com.deskkit.storage"
 name = "磁碟儲存空間"
 version = "0.1.0"
 min_host_version = "0.7.0"
-wit_version = "0.3.0"
+wit_version = "0.5.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
 description = "磁碟已使用與可用空間"
@@ -59,3 +59,9 @@ mirrors_setting = "display_style"
 label = "切換顯示風格"
 button_label = "切換"
 description = "在圓環、條狀清單與極簡格狀之間輪替"
+
+[[actions]]
+id = "next_drive"
+label = "切換磁碟"
+button_label = "切換"
+description = "在多個本機磁碟之間切換要顯示的磁碟"

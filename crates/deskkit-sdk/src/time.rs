@@ -16,10 +16,14 @@ pub fn config_pairs(config: &str) -> impl Iterator<Item = (&str, &str)> {
 }
 
 /// 自設定字串取出宿主提供的本機時區偏移（分鐘）；未提供或超出合法範圍時為 `None`。
+///
+/// 同一按鑰出現多次時取**最後一個**匹配：宿主把最新值附加在設定字串尾端，
+/// 因此宿主值優先於小工具自身設定中的舊值或壞值。
 #[must_use]
 pub fn parse_host_tz(config: &str) -> Option<i32> {
     config_pairs(config)
-        .find(|(key, _)| *key == HOST_TZ_CONFIG_KEY)
+        .filter(|(key, _)| *key == HOST_TZ_CONFIG_KEY)
+        .last()
         .and_then(|(_, value)| value.parse::<i32>().ok())
         .filter(|minutes| (-12 * 60..=14 * 60).contains(minutes))
 }
@@ -196,6 +200,11 @@ mod tests {
         assert_eq!(parse_host_tz("a = 1\nhost_tz_offset_min=-480"), Some(-480));
         assert_eq!(parse_host_tz("host_tz_offset_min=9999"), None);
         assert_eq!(parse_host_tz("style = \"ring\""), None);
+        // 宿主附加值在尾端：最後一個匹配優先，舊值或壞值被覆蓋
+        assert_eq!(
+            parse_host_tz("host_tz_offset_min=9999\nhost_tz_offset_min=-480"),
+            Some(-480)
+        );
         assert_eq!(days_in_month(2024, 2), 29);
         assert_eq!(days_in_month(2100, 2), 28);
     }

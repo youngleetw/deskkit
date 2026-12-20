@@ -3,12 +3,12 @@ id = "com.deskkit.device-battery"
 name = "單一裝置電量"
 version = "0.1.0"
 min_host_version = "0.7.0"
-wit_version = "0.3.0"
+wit_version = "0.5.0"
 sizes = ["small_2x2", "medium_4x2"]
 default_size = "small_2x2"
 description = "專注追蹤一部裝置的電量"
 author = "DeskKit Official"
-accent_color = "#30B0C7"
+accent_color = "#64D2FF"
 category = "power"
 
 [permissions]
@@ -78,3 +78,9 @@ label = "圓環儀表"
 [[config.options]]
 value = "horizontal_bar"
 label = "橫式詳情"
+[[config]]
+key = "show_protocol"
+label = "顯示連線方式"
+description = "在裝置名稱旁標示它是用藍牙還是無線接收器連線"
+type = "bool"
+default = "false"

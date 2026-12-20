@@ -3,12 +3,12 @@ id = "com.deskkit.media-player"
 name = "媒體正在播放"
 version = "0.1.0"
 min_host_version = "0.7.0"
-wit_version = "0.3.0"
+wit_version = "0.5.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
 description = "目前播放的音樂與播放控制"
 author = "DeskKit Official"
-accent_color = "#FA2D48"
+accent_color = "#FF453A"
 category = "life"
 
 [permissions]
@@ -54,6 +54,13 @@ description = "播放器有提供時，顯示目前播放到哪裡與總長度"
 type = "bool"
 default = "true"
 
+[[config]]
+key = "audio_devices_state"
+label = "音訊輸出裝置狀態"
+description = "宿主自動注入的輸出裝置清單（id|名稱|音量|靜音|預設，以分號分隔）；音訊操作後自動更新"
+type = "text"
+default = ""
+
 [[actions]]
 id = "play_pause"
 label = "播放／暫停"
@@ -71,3 +78,15 @@ id = "next"
 label = "下一首"
 button_label = "下一首"
 description = "跳到下一首"
+
+[[actions]]
+id = "volume_set"
+label = "設定主音量"
+description = "在卡片上的音量條按住拖曳或點擊，直接設定主音量（0–100%）；錄音室混音風格提供音量條"
+drag = true
+
+[[actions]]
+id = "refresh_devices"
+label = "重新掃描音訊輸出裝置"
+button_label = "重新掃描"
+description = "重新找出目前連接的喇叭、耳機、螢幕與藍牙音訊裝置"

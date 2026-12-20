@@ -25,9 +25,9 @@ use crate::trust::sha256_hex;
 /// 單一匯入字型檔案的大小上限（32 MiB；防範惡意超大檔案造成記憶體耗盡）。
 pub const MAX_FONT_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// 字族顯示名稱長度上限（字元）。
-pub const MAX_FONT_FAMILY_CHARS: usize = 80;
+pub(crate) const MAX_FONT_FAMILY_CHARS: usize = 80;
 /// 最多可於使用者目錄保留的自訂匯入字型檔案數。
-pub const MAX_IMPORTED_FONTS: usize = 32;
+pub(crate) const MAX_IMPORTED_FONTS: usize = 32;
 
 /// 支援應用程式內一鍵下載的固定版本精選字型描述（下載後強制比對固定 SHA-256 才寫入字型庫，對應 C8）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,7 +179,7 @@ pub fn sanitize_font_family(raw: &str) -> String {
 
 /// 檢查檔名是否為單一純字型檔名（無路徑分隔符、無 `..`、副檔名為 `.ttf`/`.otf`/`.ttc`）。
 #[must_use]
-pub fn is_safe_font_file_name(name: &str) -> bool {
+pub(crate) fn is_safe_font_file_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 128 {
         return false;
     }
@@ -217,7 +217,7 @@ fn read_bounded_font_bytes(path: &Path) -> Result<Vec<u8>, FontError> {
 ///
 /// # Errors
 /// 魔數不符、表目錄越界或找不到有效字族名稱時回傳 [`FontError::InvalidFormat`]。
-pub fn parse_font_family_name(bytes: &[u8]) -> Result<String, FontError> {
+pub(crate) fn parse_font_family_name(bytes: &[u8]) -> Result<String, FontError> {
     parse_font_names(bytes).map(|names| names.family)
 }
 

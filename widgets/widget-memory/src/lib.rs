@@ -158,7 +158,7 @@ impl MemoryWidget {
             content: "記憶體".to_string(),
             size: 13.0,
             weight: 600,
-            color: SemanticColor::Primary,
+            color: SemanticColor::Secondary,
             tabular_nums: false,
             ellipsis: true,
         }
@@ -347,7 +347,7 @@ impl MemoryWidget {
             padding: 0.0,
             children: vec![
                 Self::title(),
-                self.focus_number(40.0),
+                self.focus_number(36.0),
                 UiNode::caption(self.pair_text(), 11.0, true),
             ],
         };
@@ -388,7 +388,7 @@ impl MemoryWidget {
                     padding: 0.0,
                     children: vec![
                         Self::title(),
-                        self.focus_number(40.0),
+                        self.focus_number(36.0),
                         UiNode::caption(self.pair_text(), 11.0, true),
                         UiNode::Spacer,
                         self.bar(),
@@ -445,13 +445,13 @@ impl MemoryWidget {
         match self.style {
             MemoryStyle::Ring => children.push(self.ring()),
             MemoryStyle::Bar => {
-                children.push(self.focus_number(44.0));
+                children.push(self.focus_number(36.0));
                 children.push(UiNode::caption(self.pair_text(), 12.0, true));
                 children.push(self.bar());
                 children.push(UiNode::Spacer);
             }
             MemoryStyle::Trend => {
-                children.push(self.focus_number(44.0));
+                children.push(self.focus_number(36.0));
                 children.push(UiNode::caption(self.pair_text(), 12.0, true));
                 children.extend(self.trend());
             }
@@ -498,7 +498,7 @@ impl MemoryWidget {
             // 焦點數字緊接標題；有走勢圖時次要數據沉到左欄底部、右欄整欄留給走勢，
             // 走勢資料還不夠時數據改列在右欄（不留一整欄空白）
             MemoryStyle::Bar | MemoryStyle::Trend => {
-                left.push(self.focus_number(56.0));
+                left.push(self.focus_number(36.0));
                 left.push(UiNode::caption(self.pair_text(), 12.0, true));
                 if self.style == MemoryStyle::Bar {
                     left.push(self.bar());

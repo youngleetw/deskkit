@@ -16,17 +16,17 @@
 use deskkit_common::{FlatNodeKind, FlatUiNode};
 
 /// 一次 `on-render` 最多可回傳的節點數。官方小工具實測最多 112 個（行事曆；`deskkit-app --dry-run` 會列出）。
-pub const MAX_RENDER_NODES: usize = 512;
+pub(crate) const MAX_RENDER_NODES: usize = 512;
 /// 一次 `on-render` 回傳的所有字串（文字、標籤、按鈕、無障礙標籤…）加總的位元組上限。
-pub const MAX_RENDER_TEXT_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_RENDER_TEXT_BYTES: usize = 64 * 1024;
 /// 一次 `on-render` 回傳的單一字串位元組上限。
-pub const MAX_RENDER_STRING_BYTES: usize = 4 * 1024;
+pub(crate) const MAX_RENDER_STRING_BYTES: usize = 4 * 1024;
 /// 單一折線序列的點數上限（主線與次線各自計算）。
-pub const MAX_SPARKLINE_POINTS: usize = 1024;
+pub(crate) const MAX_SPARKLINE_POINTS: usize = 1024;
 
 /// 呼叫的類別：決定牆鐘期限與慢呼叫預算。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CallKind {
+pub(crate) enum CallKind {
     /// 高頻回呼（`on-render`、`on-telemetry`、`on-wakeup`、`on-suspend`、`on-resume`）：
     /// 每秒可能被呼叫多次，期限最短
     Frequent,
@@ -37,7 +37,7 @@ pub enum CallKind {
 
 /// 成功呼叫的耗時若超過預算，回傳要記入熔斷器的故障原因。
 #[must_use]
-pub fn slow_call_fault(kind: CallKind, elapsed_us: u64, budget_us: u64) -> Option<String> {
+pub(crate) fn slow_call_fault(kind: CallKind, elapsed_us: u64, budget_us: u64) -> Option<String> {
     (elapsed_us > budget_us).then(|| {
         let what = match kind {
             CallKind::Frequent => "frequent callback",
@@ -113,13 +113,15 @@ fn node_strings(node: &FlatUiNode) -> impl Iterator<Item = &str> {
             ..
         } => [Some(action_id), Some(label), icon.as_deref()],
         FlatNodeKind::Image { asset_id, .. } => [Some(asset_id), None, None],
+        FlatNodeKind::Slider { action_id, .. } => [Some(action_id), None, None],
         FlatNodeKind::VStack
         | FlatNodeKind::HStack
         | FlatNodeKind::Grid { .. }
         | FlatNodeKind::Spacer
         | FlatNodeKind::Sparkline { .. }
         | FlatNodeKind::RangeBar { .. }
-        | FlatNodeKind::Divider { .. } => [None, None, None],
+        | FlatNodeKind::Divider { .. }
+        | FlatNodeKind::AnalogClock { .. } => [None, None, None],
     };
     kind.into_iter()
         .chain(std::iter::once(node.accessible_label.as_deref()))

@@ -82,7 +82,7 @@ pub const LIGHT: ToastMaterial = ToastMaterial {
 };
 
 /// 按住「復原」時膠囊不透明度的倍率。
-pub const PILL_PRESSED_GAIN: f32 = 1.6;
+pub(crate) const PILL_PRESSED_GAIN: f32 = 1.6;
 
 /// 「復原」這一幀的 (膠囊底色, 文字色)（純函式；繪製與對比測試共用）。沒有懸停也沒有按住時沒有膠囊、
 /// 文字為 [`ToastMaterial::accent`]；懸停與按住時膠囊與文字一起改變，對比都 ≥ 4.5:1（有測試）。
@@ -113,12 +113,13 @@ pub const fn material(system_light: bool) -> ToastMaterial {
 
 /// 提示底下自模糊桌布裁切的飽和度（`FP-110`；1 = 原圖，0 = 灰階）。每次顯示以 Direct2D 飽和度效果
 /// 處理一次並快取，之後每幀只畫快取的點陣圖。
-pub const WALLPAPER_SATURATION: f32 = 0.2;
+pub(crate) const WALLPAPER_SATURATION: f32 = 0.2;
 
 /// 以 Direct2D 飽和度效果的矩陣（亮度權重 0.213／0.715／0.072）降低飽和度（純函式；測試與量測用，
 /// 繪製端由 `CLSID_D2D1Saturation` 計算）。
 #[must_use]
-pub fn desaturate(c: ColorRgba, saturation: f32) -> ColorRgba {
+#[allow(dead_code)]
+pub(crate) fn desaturate(c: ColorRgba, saturation: f32) -> ColorRgba {
     let s = saturation.clamp(0.0, 1.0);
     let luma = 0.072_f32.mul_add(c.b, 0.213_f32.mul_add(c.r, 0.715 * c.g));
     let mix = |v: f32| (v - luma).mul_add(s, luma).clamp(0.0, 1.0);
@@ -127,13 +128,14 @@ pub fn desaturate(c: ColorRgba, saturation: f32) -> ColorRgba {
 
 /// 色彩的彩度（RGB 最大值減最小值，0 = 完全中性；材質中性程度的量測用）。
 #[must_use]
-pub fn chroma(c: ColorRgba) -> f32 {
+#[allow(dead_code)]
+pub(crate) fn chroma(c: ColorRgba) -> f32 {
     c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b)
 }
 
 /// `top` 以它的不透明度疊在不透明的 `under` 上（材質量測用）。
 #[must_use]
-pub fn over(top: ColorRgba, under: ColorRgba) -> ColorRgba {
+pub(crate) fn over(top: ColorRgba, under: ColorRgba) -> ColorRgba {
     let mix = |a: f32, b: f32| (a - b).mul_add(top.a, b);
     ColorRgba::new(
         mix(top.r, under.r),
@@ -244,18 +246,18 @@ pub const DETAIL_SIZE: f32 = 12.0;
 /// 單行提示的高度 (DIP)；圓角半徑為一半（膠囊）。
 pub const SINGLE_LINE_HEIGHT: f32 = 34.0;
 /// 左右內距 (DIP)。
-pub const PAD_X: f32 = 16.0;
+pub(crate) const PAD_X: f32 = 16.0;
 /// 主文字與分隔線之間的距離 (DIP)。
-pub const DIVIDER_GAP: f32 = 12.0;
+pub(crate) const DIVIDER_GAP: f32 = 12.0;
 /// 分隔線與動作之間的距離 (DIP)：等於左右內距，懸停時的膠囊（四周內縮 [`PILL_INSET`]）左右對稱、
 /// 「復原」置中，膠囊與分隔線之間也留 5 DIP。
-pub const ACTION_GAP: f32 = PAD_X;
+pub(crate) const ACTION_GAP: f32 = PAD_X;
 /// 懸停膠囊與本體上、下、右緣的距離 (DIP)：與本體同心（半徑 = 本體半徑 − 5）。
-pub const PILL_INSET: f32 = 5.0;
+pub(crate) const PILL_INSET: f32 = 5.0;
 /// 主文字最寬 (DIP)；超過時以省略號結尾（`DWRITE_TRIMMING`）。
 pub const MESSAGE_MAX_W: f32 = 280.0;
 /// 提示與工作區邊緣至少保留的距離 (DIP)。
-pub const EDGE_MARGIN: f32 = 8.0;
+pub(crate) const EDGE_MARGIN: f32 = 8.0;
 /// 有說明時的上下內距 (DIP)。
 const PAD_Y: f32 = 10.0;
 /// 第一行的高度 (DIP)。
@@ -271,24 +273,24 @@ const CARD_RADIUS: f32 = 14.0;
 /// 視窗四周留給投影的透明外擴邊 (DIP)；這一圈一律透傳給桌面。
 pub const SHADOW_OUTSET: f32 = 14.0;
 /// 提示與卡片之間的距離 (DIP)。
-pub const CARD_GAP: f32 = 10.0;
+pub(crate) const CARD_GAP: f32 = 10.0;
 
 /// 預設顯示時間（不含懸停）。
 pub const LIFETIME: Duration = Duration::from_secs(6);
 /// 附一次性說明時的顯示時間（多一行字要讀）。
 pub const LIFETIME_WITH_DETAIL: Duration = Duration::from_secs(9);
 /// 進場（淡入、位移、縮放）的時間。
-pub const FADE_IN: Duration = Duration::from_millis(240);
+pub(crate) const FADE_IN: Duration = Duration::from_millis(240);
 /// 退場（淡出並漂移）的時間。
-pub const FADE: Duration = Duration::from_millis(180);
+pub(crate) const FADE: Duration = Duration::from_millis(180);
 /// 退場時往遠離卡片的方向漂移的距離 (DIP)。
-pub const EXIT_DRIFT: f32 = 4.0;
+pub(crate) const EXIT_DRIFT: f32 = 4.0;
 /// 進場時朝最終位置移動的距離 (DIP)。
-pub const ENTRANCE_SHIFT: f32 = 6.0;
+pub(crate) const ENTRANCE_SHIFT: f32 = 6.0;
 /// 進場開始時的縮放。
-pub const ENTRANCE_SCALE: f32 = 0.97;
+pub(crate) const ENTRANCE_SCALE: f32 = 0.97;
 /// 淡出途中游標移回提示：淡回來，離開後再給這麼多時間。
-pub const RESUME_AFTER_HOVER: Duration = Duration::from_millis(1500);
+pub(crate) const RESUME_AFTER_HOVER: Duration = Duration::from_millis(1500);
 
 /// 矩形（提示座標，DIP；原點為提示本體左上角，不含投影外擴邊）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -459,7 +461,7 @@ pub fn layout(message_w: f32, action_w: Option<f32>, detail: Option<(f32, u32)>)
 /// [`PILL_INSET`]，左右對稱讓「復原」置中；單行時下緣同樣內縮（半徑 = 本體半徑 − 5），有說明的卡片
 /// 以第一行為中心上下對稱（半徑 = 卡片圓角 − 5）。
 #[must_use]
-pub fn action_pill(l: &ToastLayout) -> Option<(ToastRect, f32)> {
+pub(crate) fn action_pill(l: &ToastLayout) -> Option<(ToastRect, f32)> {
     let a = l.action?;
     let right = l.width - PILL_INSET;
     let left = a.left - (right - a.right);
@@ -563,7 +565,7 @@ pub fn motion(timeline: &ToastTimeline, motion: bool, away: (f32, f32)) -> Toast
 /// DirectComposition 視覺物件的 2D 轉換（實體像素，`[m11, m12, m21, m22, dx, dy]`；純函式）：以提示本體
 /// 中心縮放、再位移（`FP-100`）。`body` 為本體大小 (DIP)，表面四周有 [`SHADOW_OUTSET`]。
 #[must_use]
-pub fn composition_matrix(m: ToastMotion, body: (f32, f32), dpi_scale: f32) -> [f32; 6] {
+pub(crate) fn composition_matrix(m: ToastMotion, body: (f32, f32), dpi_scale: f32) -> [f32; 6] {
     let d = dpi_scale.max(0.5);
     let cx = (SHADOW_OUTSET + body.0 * 0.5) * d;
     let cy = (SHADOW_OUTSET + body.1 * 0.5) * d;

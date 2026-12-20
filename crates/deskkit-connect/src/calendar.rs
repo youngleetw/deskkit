@@ -15,7 +15,7 @@
 #![forbid(unsafe_code)]
 
 mod ics;
-mod oauth;
+pub(crate) mod oauth;
 mod pkce;
 mod providers;
 mod rrule;
@@ -403,6 +403,19 @@ struct Job {
 
 static SYNCING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// `SYNCING` 鍵的 RAII 清理：即使 `sync_now` 在工作執行緒內 panic，鍵也會被移除，
+/// 否則該小工具之後每次 `sync` 都會提前返回，直到應用程式重新啟動。
+struct SyncingGuard(String);
+
+impl Drop for SyncingGuard {
+    fn drop(&mut self) {
+        SYNCING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|id| id != &self.0);
+    }
+}
+
 impl Job {
     fn send(&self, key: &str, value: String) {
         let _ = self.tx.send(LiveUpdate {
@@ -457,6 +470,8 @@ impl Job {
                 let fetched = match provider {
                     Provider::Google => providers::fetch_google(&token, from_utc, to_utc),
                     Provider::Microsoft => providers::fetch_microsoft(&token, from_utc, to_utc),
+                    // 待辦供應商不參與行事曆同步，僅維持 exhaustiveness。
+                    Provider::GoogleTasks | Provider::MicrosoftTodo => Ok(Vec::new()),
                 };
                 fetched.map_err(|reason| {
                     tracing::debug!(provider = provider.label(), %reason, "行事曆帳號行程查詢失敗");
@@ -476,11 +491,8 @@ impl Job {
             }
             active.push(self.target.clone());
         }
+        let _guard = SyncingGuard(self.target.clone());
         self.sync_now();
-        SYNCING
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|id| id != &self.target);
     }
 
     fn sync_now(&self) {
@@ -563,6 +575,8 @@ impl Job {
         let (google, microsoft) = match provider {
             Provider::Google => ("pending", self.account_label(Provider::Microsoft, false)),
             Provider::Microsoft => (self.account_label(Provider::Google, false), "pending"),
+            // 待辦供應商不經過行事曆流程，僅維持 exhaustiveness。
+            Provider::GoogleTasks | Provider::MicrosoftTodo => ("none", "none"),
         };
         let wire = account_wire(google, microsoft, Some((now_utc_secs(), message)));
         self.send(ACCOUNT_KEY, wire);

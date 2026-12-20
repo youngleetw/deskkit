@@ -1,4 +1,4 @@
-//! `wit/widget.wit` v0.2 Guest 端自動綁定與型別轉換橋接層（僅於 `wasm-component` feature 啟用）。
+//! `wit/widget.wit` v0.3.0 Guest 端自動綁定與型別轉換橋接層（僅於 `wasm-component` feature 啟用）。
 //!
 //! 本模組集中封裝 `wit_bindgen::generate!` 產生的 WASM Component C-ABI 邊界，
 //! 讓所有官方與第三方小工具 crate 無需手寫任何 FFI 或 `unsafe` 程式碼。
@@ -259,7 +259,7 @@ fn from_wit_wireless_kind(kind: wit_telemetry::WirelessDeviceKind) -> WirelessDe
     }
 }
 
-/// 將 SDK 扁平化 [`FlatUiNode`] 陣列轉為 WIT v0.2 `list<ui-node>`（零 JSON 序列化）。
+/// 將 SDK 扁平化 [`FlatUiNode`] 陣列轉為 WIT v0.3.0 `list<ui-node>`（零 JSON 序列化）。
 #[must_use]
 pub fn to_wit_nodes(nodes: Vec<FlatUiNode>) -> Vec<wit_types::UiNode> {
     nodes
@@ -358,6 +358,19 @@ fn to_wit_kind(kind: FlatNodeKind) -> wit_types::NodeKind {
             value_font_size,
             stroke_width,
         }),
+        FlatNodeKind::AnalogClock {
+            hour,
+            minute,
+            second,
+            show_seconds,
+            minimal_face,
+        } => wit_types::NodeKind::AnalogClock(wit_types::ClockProps {
+            hour,
+            minute,
+            second,
+            show_seconds,
+            minimal_face,
+        }),
         FlatNodeKind::ProgressBar {
             label,
             ratio,
@@ -413,6 +426,15 @@ fn to_wit_kind(kind: FlatNodeKind) -> wit_types::NodeKind {
         } => wit_types::NodeKind::Image(wit_types::ImageProps {
             asset_id,
             corner_radius,
+        }),
+        FlatNodeKind::Slider {
+            action_id,
+            ratio,
+            color,
+        } => wit_types::NodeKind::Slider(wit_types::SliderProps {
+            action_id,
+            ratio,
+            color: to_wit_color(color),
         }),
     }
 }

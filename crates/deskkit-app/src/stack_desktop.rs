@@ -2075,6 +2075,7 @@ fn mount_missing_after_restore(
         env_.monitors,
         env_.desktop_icons,
         Some(saved),
+        &state.persisted.dormant_placements,
         false,
     );
     merge_widget_notes(state.widget_notes, fresh, state.widgets, state.active_specs);

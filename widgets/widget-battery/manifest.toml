@@ -3,7 +3,7 @@ id = "com.deskkit.battery"
 name = "電池"
 version = "0.2.0"
 min_host_version = "0.7.0"
-wit_version = "0.3.0"
+wit_version = "0.5.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
 description = "本機電池與無線滑鼠、鍵盤、耳機的電量"
@@ -56,7 +56,7 @@ step = 5
 [[config]]
 key = "display_style"
 label = "顯示風格"
-description = "條列進度、圓環網格或精簡總覽"
+description = "條列進度或圓環網格"
 type = "choice"
 default = "bars"
 
@@ -67,10 +67,6 @@ label = "條列進度"
 [[config.options]]
 value = "rings"
 label = "圓環網格"
-
-[[config.options]]
-value = "compact"
-label = "精簡總覽"
 
 [[actions]]
 id = "copy_report"

@@ -1,9 +1,9 @@
 [widget]
 id = "com.deskkit.quick-actions"
 name = "音量與混音器"
-version = "0.2.0"
-min_host_version = "0.7.0"
-wit_version = "0.3.0"
+version = "0.4.0"
+min_host_version = "0.9.0"
+wit_version = "0.5.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
 description = "主音量與各輸出裝置的音量"
@@ -31,31 +31,11 @@ min = 2
 max = 20
 step = 1
 
-[[config]]
-key = "switch_windows_default"
-label = "切換輸出裝置時一併設為 Windows 預設"
-description = "在卡片上點選輸出裝置時，也把它設為 Windows 的預設播放裝置"
-type = "bool"
-default = "true"
-
-[[config]]
-key = "display_style"
-label = "顯示風格"
-description = "控制中心、混音器或快捷電源列"
-type = "choice"
-default = "control_center"
-
-[[config.options]]
-value = "control_center"
-label = "控制中心"
-
-[[config.options]]
-value = "mixer_focus"
-label = "混音器模式"
-
-[[config.options]]
-value = "power_deck"
-label = "快捷電源列"
+[[actions]]
+id = "volume_set"
+label = "設定主音量"
+description = "在卡片上的音量滑桿按住拖曳或點擊，直接設定主音量（0–100%）"
+drag = true
 
 [[actions]]
 id = "refresh_devices"

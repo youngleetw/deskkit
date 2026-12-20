@@ -18,6 +18,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{CLSID_AccPropServices, IAccPropServices, PROPID_ACC_NAME};
+use windows::Win32::UI::Input::Ime::{
+    GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
 };
@@ -98,9 +101,21 @@ unsafe extern "system" fn inline_subclass_proc(
 ) -> LRESULT {
     let vk = u16::try_from(wparam.0).unwrap_or(0);
     let intercepted = [VK_RETURN.0, VK_ESCAPE.0, VK_TAB.0];
-    // SAFETY: 由系統以有效的視窗代碼呼叫；`parent` 為建立時傳入的管理中心視窗代碼。
+    // SAFETY: 由系統以有效的視窗代碼呼叫；`parent` 為建立時傳入的管理中心視窗代碼；
+    // `himc` 由 `ImmGetContext` 取得並在同區塊以 `ImmReleaseContext` 釋放配對。
     unsafe {
         if msg == WM_KEYDOWN && intercepted.contains(&vk) {
+            // IME 組字中（注音／倉頡）：Enter／Esc／Tab 是組字確認／取消鍵，
+            // 攔截會使 EDIT 不轉金鑰給 IME（跳過 ImmGenerateMessage），
+            // 組字字元來不及提交到輸入欄。
+            let himc = ImmGetContext(hwnd);
+            if !himc.is_invalid() {
+                let composing = ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0) > 0;
+                let _ = ImmReleaseContext(hwnd, himc);
+                if composing {
+                    return DefSubclassProc(hwnd, msg, wparam, lparam);
+                }
+            }
             let shift = GetKeyState(i32::from(VK_SHIFT.0)) < 0;
             let _ = PostMessageW(
                 Some(HWND(parent as *mut _)),

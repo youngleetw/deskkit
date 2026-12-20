@@ -1799,6 +1799,26 @@ unsafe fn draw_primitive(
                     true,
                 )?;
             }
+            PrimitiveKind::AnalogClock {
+                hour,
+                minute,
+                second,
+                show_seconds,
+                minimal_face,
+            } => {
+                draw_analog_clock(
+                    ctx,
+                    gpu,
+                    resources,
+                    primitive,
+                    *hour,
+                    *minute,
+                    *second,
+                    *show_seconds,
+                    *minimal_face,
+                    palette,
+                )?;
+            }
             PrimitiveKind::ProgressBar {
                 label,
                 ratio,
@@ -1809,6 +1829,13 @@ unsafe fn draw_primitive(
                 let (icon_opt, label_text) = split_inline_icon(label);
                 let mut label_x = primitive.x;
                 if let Some(icon_name) = icon_opt {
+                    // Quiet Glass §5.3／§9.2：進度條標籤旁的小圖示（硬碟等）為單色微透明白，
+                    // 不隨進度條語意色染色；硬碟圖示依 §9.2 降為三級白（38%）。
+                    let icon_col = if icon_name == "drive" {
+                        palette.text_tertiary
+                    } else {
+                        palette.text_secondary
+                    };
                     draw_vector_icon_on(
                         ctx,
                         gpu,
@@ -1820,7 +1847,7 @@ unsafe fn draw_primitive(
                             right: label_x + 13.5,
                             bottom: primitive.y + 14.0,
                         },
-                        sem_col,
+                        icon_col,
                         icon_surface,
                     )?;
                     label_x += 18.0;
@@ -2136,6 +2163,32 @@ unsafe fn draw_primitive(
                     let bg_brush = make_brush(ctx, bg_color)?;
                     ctx.FillRoundedRectangle(&raw const pill, &bg_brush);
                 }
+                // Quiet Glass §2.1／§9.5：膠囊二級容器帶微弱頂部高光邊線（頂 0.14 → 下緣淡出），
+                // 與卡片玻璃切邊同一個方向性光源；高對比模式已有實色邊框，不疊加。
+                if !checkbox && !primary && !plain && !palette.high_contrast {
+                    let pill_rim_stops = [
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: to_d2d_color(ColorRgba::new(1.0, 1.0, 1.0, 0.14)),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 0.65,
+                            color: to_d2d_color(ColorRgba::new(1.0, 1.0, 1.0, 0.03)),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: to_d2d_color(ColorRgba::new(1.0, 1.0, 1.0, 0.0)),
+                        },
+                    ];
+                    if let Some(rim) = linear_gradient_brush(
+                        ctx,
+                        &pill_rim_stops,
+                        (0.0, pill_rect.top),
+                        (0.0, pill_rect.bottom),
+                    ) {
+                        ctx.DrawRoundedRectangle(&raw const pill, &rim, 1.0, None);
+                    }
+                }
                 if !checkbox && !primary && !plain && palette.button_border.a > 0.001 {
                     let outline_brush = make_brush(ctx, palette.button_border)?;
                     ctx.DrawRoundedRectangle(&raw const pill, &outline_brush, 1.0, None);
@@ -2300,6 +2353,94 @@ unsafe fn draw_primitive(
                     ctx.FillRoundedRectangle(&raw const rect, &brush);
                 }
             }
+            PrimitiveKind::Slider {
+                action_id,
+                ratio,
+                color,
+            } => {
+                // Apple 風格滑桿：膠囊軌道＋語意色填充＋圓形旋鈕；按壓時旋鈕放大、填充提亮
+                let (_, press) = button_visual_state(button_states, action_id);
+                let track_h = 10.0_f32;
+                let track_y = primitive.y + (primitive.height - track_h) * 0.5;
+                if palette.high_contrast {
+                    // 高對比：軌道僅畫外框（與 ProgressBar 一致，避免飽和色黏在一起）
+                    let outline = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: primitive.x + 0.5,
+                            top: track_y + 0.5,
+                            right: (primitive.x + primitive.width - 0.5).max(primitive.x + 1.5),
+                            bottom: (track_y + track_h - 0.5).max(track_y + 1.5),
+                        },
+                        radiusX: (track_h * 0.5 - 0.5).max(1.0),
+                        radiusY: (track_h * 0.5 - 0.5).max(1.0),
+                    };
+                    let outline_brush = make_brush(ctx, palette.text_primary)?;
+                    ctx.DrawRoundedRectangle(&raw const outline, &outline_brush, 1.0, None);
+                } else {
+                    let track = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: primitive.x,
+                            top: track_y,
+                            right: primitive.x + primitive.width,
+                            bottom: track_y + track_h,
+                        },
+                        radiusX: track_h * 0.5,
+                        radiusY: track_h * 0.5,
+                    };
+                    let track_brush = make_brush(ctx, palette.gauge_track)?;
+                    ctx.FillRoundedRectangle(&raw const track, &track_brush);
+                }
+
+                let clamped = ratio.clamp(0.0, 1.0);
+                let knob_r = f32::midpoint(track_h, 10.0) * (1.0 + press * 0.25);
+                let knob_x = if primitive.width >= 2.0 * knob_r {
+                    (primitive.x + primitive.width * clamped)
+                        .clamp(primitive.x + knob_r, primitive.x + primitive.width - knob_r)
+                } else {
+                    primitive.x + primitive.width * 0.5
+                };
+                if clamped > 0.005 {
+                    let fill_col = mix_color(
+                        palette.resolve_semantic(*color),
+                        ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+                        press * 0.25,
+                    );
+                    let fill = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: primitive.x,
+                            top: track_y,
+                            right: knob_x.max(primitive.x + track_h * 0.5),
+                            bottom: track_y + track_h,
+                        },
+                        radiusX: track_h * 0.5,
+                        radiusY: track_h * 0.5,
+                    };
+                    let fill_brush = make_brush(ctx, fill_col)?;
+                    ctx.FillRoundedRectangle(&raw const fill, &fill_brush);
+                }
+                // 旋鈕：柔和陰影＋近白色圓形（Apple 樣式），按壓時等比放大
+                let knob_cy = track_y + track_h * 0.5;
+                let shadow = D2D1_ELLIPSE {
+                    point: Vector2 {
+                        X: knob_x,
+                        Y: knob_cy + 1.5,
+                    },
+                    radiusX: knob_r + 0.5,
+                    radiusY: knob_r + 0.5,
+                };
+                let shadow_brush = make_brush(ctx, ColorRgba::new(0.0, 0.0, 0.0, 0.22))?;
+                ctx.FillEllipse(&raw const shadow, &shadow_brush);
+                let knob = D2D1_ELLIPSE {
+                    point: Vector2 {
+                        X: knob_x,
+                        Y: knob_cy,
+                    },
+                    radiusX: knob_r,
+                    radiusY: knob_r,
+                };
+                let knob_brush = make_brush(ctx, ColorRgba::new(1.0, 1.0, 1.0, 1.0))?;
+                ctx.FillEllipse(&raw const knob, &knob_brush);
+            }
         }
         Ok(())
     }
@@ -2342,19 +2483,9 @@ unsafe fn draw_radial_gauge(
         let (track_brush, track_w) = if palette.high_contrast {
             (make_brush(ctx, palette.text_primary)?, 1.5_f32)
         } else {
-            // 軌道採同色相低透明度（而非中性灰），讓圓環色彩語意在 0% 時仍一眼可辨
-            (
-                make_brush(
-                    ctx,
-                    ColorRgba::new(
-                        sem_color.r,
-                        sem_color.g,
-                        sem_color.b,
-                        sem_color.a * palette.gauge_track_tint_alpha,
-                    ),
-                )?,
-                stroke_w,
-            )
+            // Quiet Glass：底軌統一中性白 --track-neutral（rgba(255,255,255,0.12)），
+            // 不再以語意色同色系染軌；色彩語意完全由頂層弧段表達
+            (make_brush(ctx, palette.gauge_track)?, stroke_w)
         };
         let accent_brush = make_brush(ctx, sem_color)?;
 
@@ -2415,7 +2546,14 @@ unsafe fn draw_radial_gauge(
         let (val_icon, val_text) = split_inline_icon(value_text);
         if let Some(icon_name) = val_icon {
             if val_text.is_empty() {
-                // 圓環中央只放圖示時約佔環內徑 40%（Apple「電池」小工具的比例）：一眼認得出裝置，又不撐滿環內
+                // 圓環中央只放圖示時約佔環內徑 40%（Apple「電池」小工具的比例）：一眼認得出裝置，又不撐滿環內。
+                // Quiet Glass：環內裝置圖示為純白實心剪影 rgba(255,255,255,0.9)，不隨圓環語意色染；
+                // 高對比模式改用系統前景色維持對比。
+                let icon_color = if palette.high_contrast {
+                    palette.text_primary
+                } else {
+                    ColorRgba::new(1.0, 1.0, 1.0, 0.9)
+                };
                 let isz = (radius * 0.76).clamp(16.0, 36.0);
                 draw_vector_icon_on(
                     ctx,
@@ -2428,7 +2566,7 @@ unsafe fn draw_radial_gauge(
                         right: cx + isz * 0.5,
                         bottom: cy + isz * 0.5,
                     },
-                    sem_color,
+                    icon_color,
                     icon_surface,
                 )?;
             } else {
@@ -2460,6 +2598,14 @@ unsafe fn draw_radial_gauge(
 
         let (lbl_icon, lbl_text) = split_inline_icon(label);
         let lbl_top = cy + radius + stroke_w * 0.5 + 4.0;
+        // Quiet Glass §5.3／§9.1／§9.2：圓環下方標籤旁的清單圖示（裝置、硬碟）為單色微透明白，
+        // 不隨圓環語意色染色；裝置清單用二級白（≈65%），硬碟圖示依 §9.2 降為三級白（38%）。
+        // 例外（§10 登記簿）：充電閃電是狀態指示而非清單圖示，維持圓環語意色（Success 綠）。
+        let lbl_icon_col = match lbl_icon {
+            Some("drive") => palette.text_tertiary,
+            Some("bolt") => sem_color,
+            _ => palette.text_secondary,
+        };
         if let Some(icon_name) = lbl_icon {
             if lbl_text.is_empty() {
                 let isz = 14.0_f32;
@@ -2474,7 +2620,7 @@ unsafe fn draw_radial_gauge(
                         right: cx + isz * 0.5,
                         bottom: lbl_top + isz,
                     },
-                    sem_color,
+                    lbl_icon_col,
                     icon_surface,
                 )?;
             } else {
@@ -2492,7 +2638,7 @@ unsafe fn draw_radial_gauge(
                         right: start_x + isz,
                         bottom: lbl_top + 0.5 + isz,
                     },
-                    sem_color,
+                    lbl_icon_col,
                     icon_surface,
                 )?;
                 draw_text(
@@ -2707,10 +2853,11 @@ unsafe fn draw_sparkline_series(
             area_sink
                 .Close()
                 .map_err(|e| classify_dx_error("sparkline area close", &e))?;
+            // Quiet Glass：面積填色由頂端 0.22 線性漸弱至透明
             let stops = [
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
-                    color: to_d2d_color(ColorRgba::new(color.r, color.g, color.b, 0.24)),
+                    color: to_d2d_color(ColorRgba::new(color.r, color.g, color.b, 0.22)),
                 },
                 // 填色在折線下方約一半處就淡到接近透明，像 Apple 股市的面積圖，而不是實心色塊
                 D2D1_GRADIENT_STOP {
@@ -2898,6 +3045,174 @@ unsafe fn draw_text(
         );
         Ok(())
     }
+}
+
+/// 繪製類比時鐘表面：外環、60 刻度、1–12 數字與時／分／秒指針（主題語意色）。
+///
+/// 極簡表面省略刻度與數字，僅保留外環、指針與中心軸。指針角度由本地時區時間分量推算；
+/// 分針隨秒數平滑移動，秒針僅在 `show_seconds` 為 true 時繪製。
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+unsafe fn draw_analog_clock(
+    ctx: &ID2D1DeviceContext,
+    gpu: &SharedGpuDevice,
+    resources: &PaintResourceCache,
+    primitive: &DrawPrimitive,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    show_seconds: bool,
+    minimal_face: bool,
+    palette: &ThemePalette,
+) -> Result<(), RenderError> {
+    let avail = primitive.width.min(primitive.height);
+    if !avail.is_finite() || avail < 24.0 {
+        return Ok(());
+    }
+    let cx = primitive.x + primitive.width * 0.5;
+    let cy = primitive.y + primitive.height * 0.5;
+    let radius = (avail * 0.5 - 1.0).max(10.0);
+    // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
+    unsafe {
+        // 12 點鐘方向 = -90 度；分針含秒數小數以呈現平滑移動
+        let minute_angle =
+            (f32::from(minute) + f32::from(second) / 60.0) / 60.0 * 2.0 * PI - PI * 0.5;
+        let hour_angle =
+            ((f32::from(hour) % 12.0) + f32::from(minute) / 60.0) / 12.0 * 2.0 * PI - PI * 0.5;
+        let second_angle = f32::from(second) / 60.0 * 2.0 * PI - PI * 0.5;
+        let pt = |angle: f32, dist: f32| Vector2 {
+            X: cx + angle.cos() * dist,
+            Y: cy + angle.sin() * dist,
+        };
+        let hand_color = palette.text_primary;
+        // 外環：細髮絲線（高對比改以前景色強化輪廓）；指針與圓環風格一律繪製
+        let ring_color = if palette.high_contrast {
+            palette.text_primary
+        } else {
+            palette.separator
+        };
+        let ring_brush = make_brush(ctx, ring_color)?;
+        let ellipse = D2D1_ELLIPSE {
+            point: Vector2 { X: cx, Y: cy },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        ctx.DrawEllipse(
+            &raw const ellipse,
+            &ring_brush,
+            if palette.high_contrast { 1.5 } else { 1.0 },
+            None,
+        );
+        if !minimal_face {
+            // 刻度：60 分刻度 + 12 時刻度（每五格加重加長）
+            let hour_tick_brush = make_brush(ctx, hand_color)?;
+            let minute_tick_color = if palette.high_contrast {
+                palette.text_primary
+            } else {
+                palette.text_tertiary
+            };
+            let minute_tick_brush = make_brush(ctx, minute_tick_color)?;
+            for i in 0..60_u8 {
+                let angle = f32::from(i) / 60.0 * 2.0 * PI - PI * 0.5;
+                let is_hour = i % 5 == 0;
+                let inner = if is_hour {
+                    radius * 0.86
+                } else {
+                    radius * 0.93
+                };
+                let width = if is_hour {
+                    (radius * 0.035).clamp(1.5, 3.0)
+                } else {
+                    1.0
+                };
+                ctx.DrawLine(
+                    pt(angle, inner),
+                    pt(angle, radius - 1.5),
+                    if is_hour {
+                        &hour_tick_brush
+                    } else {
+                        &minute_tick_brush
+                    },
+                    width,
+                    None,
+                );
+            }
+            // 1–12 數字：置於時刻度內側（0.76R），於各自位置水平垂直置中（前景色，
+            // 與高對比外環同色，維持高對比下的可讀性）
+            let number_color = palette.text_primary;
+            let number_font_size = (radius * 0.16).clamp(8.0, 18.0);
+            let number_box = radius * 0.28;
+            for n in 1..=12_u8 {
+                let angle = f32::from(n) / 12.0 * 2.0 * PI - PI * 0.5;
+                let center = pt(angle, radius * 0.76);
+                let rect = D2D_RECT_F {
+                    left: center.X - number_box * 0.5,
+                    top: center.Y - number_box * 0.5,
+                    right: center.X + number_box * 0.5,
+                    bottom: center.Y + number_box * 0.5,
+                };
+                draw_text(
+                    ctx,
+                    gpu,
+                    resources,
+                    &n.to_string(),
+                    number_font_size,
+                    500,
+                    false,
+                    false,
+                    rect,
+                    number_color,
+                    1,
+                )?;
+            }
+        }
+        // 指針：時、分（皆前景色，圓頭筆觸）；秒針採危險紅（Apple 時鐘傳統）
+        let hand_brush = make_brush(ctx, hand_color)?;
+        let hour_w = (radius * 0.075).clamp(2.5, 8.0);
+        ctx.DrawLine(
+            pt(hour_angle, -radius * 0.12),
+            pt(hour_angle, radius * 0.50),
+            &hand_brush,
+            hour_w,
+            resources.round_stroke.as_ref(),
+        );
+        let minute_w = (radius * 0.055).clamp(2.0, 6.0);
+        ctx.DrawLine(
+            pt(minute_angle, -radius * 0.16),
+            pt(minute_angle, radius * 0.72),
+            &hand_brush,
+            minute_w,
+            resources.round_stroke.as_ref(),
+        );
+        if show_seconds {
+            let sec_brush = make_brush(ctx, palette.danger)?;
+            let sec_w = (radius * 0.022).clamp(1.0, 2.5);
+            ctx.DrawLine(
+                pt(second_angle, -radius * 0.22),
+                pt(second_angle, radius * 0.82),
+                &sec_brush,
+                sec_w,
+                resources.round_stroke.as_ref(),
+            );
+        }
+        // 中心軸：前景色圓點疊加強調色小芯
+        let cap_r = (radius * 0.055).clamp(2.5, 6.0);
+        let cap = D2D1_ELLIPSE {
+            point: Vector2 { X: cx, Y: cy },
+            radiusX: cap_r,
+            radiusY: cap_r,
+        };
+        let cap_brush = make_brush(ctx, hand_color)?;
+        ctx.FillEllipse(&raw const cap, &cap_brush);
+        let dot_r = (radius * 0.025).clamp(1.2, 3.0);
+        let dot = D2D1_ELLIPSE {
+            point: Vector2 { X: cx, Y: cy },
+            radiusX: dot_r,
+            radiusY: dot_r,
+        };
+        let dot_brush = make_brush(ctx, palette.accent)?;
+        ctx.FillEllipse(&raw const dot, &dot_brush);
+    }
+    Ok(())
 }
 
 /// 繪製 Apple Weather 風格區間條（4.5 DIP 圓角底軌、漸層區間膠囊與選配目前位置白圓點，`FP-163`）。
@@ -4906,6 +5221,235 @@ mod tests {
             card_bg.3 >= 200 && card_bg.3 <= 248,
             "expected translucent light card surface, got alpha={}",
             card_bg.3
+        );
+    }
+
+    /// 算繪指定 UI 樹（100% DPI、深色主題、無邊距）並回傳墨水重心相對於卡片中線的
+    /// 垂直偏移（DIP）。墨水偵測：BGRA 三通道均 > 140 的像素（深色卡面上的白色內容）。
+    fn ink_centroid_dy(
+        gpu: &SharedGpuDevice,
+        renderer: &mut OffscreenRenderer,
+        w: f32,
+        h: f32,
+        ui: &UiNode,
+    ) -> f64 {
+        let packet = RenderPacket::from_tree(w, h, 1.0, ThemeMode::Dark, (0, 0), ui);
+        let frame = renderer
+            .render_to_frame(gpu, &packet, None)
+            .expect("WARP render");
+        let (mut sy, mut n) = (0f64, 0f64);
+        for y in 0..frame.height_px {
+            for x in 0..frame.width_px {
+                let p = frame.pixel_bgra(x, y).expect("pixel");
+                if p.0.min(p.1).min(p.2) > 140 {
+                    sy += f64::from(y);
+                    n += 1.0;
+                }
+            }
+        }
+        sy / n - f64::from(h) / 2.0
+    }
+
+    /// 純數字風格的墨水重心應緊貼卡片中央：結構與 widget-clock 的 Digits 分支相同——
+    /// 「彈性間距、置中橫列、（大字級時的光學補償空白行）、彈性間距」。
+    /// 文字節點的行高下限為 14 DIP，補償空白行恆定把數字組抬高約 7 DIP
+    /// （見 widget-clock 的 `DIGITS_PAD_MIN_HERO_SIZE`）：小字級（hero < 55）不補償，
+    /// 殘留偏移即行距偏移本身（中線下方 ≤ 2.7 DIP）；大字級補償後殘留 ≤ 3.0 DIP。
+    #[test]
+    fn digits_ink_centroid_stays_near_card_center() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut renderer = OffscreenRenderer::new(&gpu);
+
+        // (卡寬, 卡高, 主時間字級, 字重, 是否加補償空白行)——四種卡片尺寸 × 實際使用的字級
+        let cases: [(f32, f32, f32, u16, bool); 8] = [
+            (160.0, 160.0, 44.0, 400, false),
+            (160.0, 160.0, 26.0, 400, false),
+            (336.0, 160.0, 64.0, 300, true),
+            (336.0, 160.0, 42.0, 400, false),
+            (336.0, 336.0, 104.0, 300, true),
+            (336.0, 336.0, 60.0, 400, true),
+            (512.0, 336.0, 96.0, 400, true),
+            (512.0, 336.0, 80.0, 400, true),
+        ];
+        for (w, h, hero, weight, has_pad) in cases {
+            let pad_size = (hero * 0.10).round();
+            let mut children = vec![
+                UiNode::Spacer,
+                UiNode::HStack {
+                    gap: 6.0,
+                    padding: 0.0,
+                    children: vec![
+                        UiNode::Spacer,
+                        UiNode::Text {
+                            content: "19:56".to_string(),
+                            size: hero,
+                            weight,
+                            color: SemanticColor::Primary,
+                            tabular_nums: true,
+                            ellipsis: false,
+                        },
+                        UiNode::Spacer,
+                    ],
+                },
+            ];
+            if has_pad {
+                children.push(UiNode::Text {
+                    content: " ".to_string(),
+                    size: pad_size,
+                    weight: 400,
+                    color: SemanticColor::Secondary,
+                    tabular_nums: false,
+                    ellipsis: false,
+                });
+            }
+            children.push(UiNode::Spacer);
+            let ui = UiNode::VStack {
+                gap: 0.0,
+                padding: 16.0,
+                children,
+            };
+            let dy = ink_centroid_dy(&gpu, &mut renderer, w, h, &ui);
+            assert!(
+                dy.abs() <= 3.5,
+                "{w}x{h} hero={hero} 的墨水重心距卡片中線 {dy:.2} DIP"
+            );
+        }
+    }
+
+    /// 12 小時制：「數字 + AM/PM」組的幾何中心在卡片中線上（外側兩個間距各自吸收一半
+    /// 剩餘空間）；AM/PM 墨水面積小，墨水重心會略偏向面積較大的數字側（實測約 10 DIP），
+    /// 故只斷言垂直殘留。
+    #[test]
+    fn digits_twelve_hour_ink_centroid_stays_near_card_center() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut renderer = OffscreenRenderer::new(&gpu);
+        let ui = UiNode::VStack {
+            gap: 0.0,
+            padding: 16.0,
+            children: vec![
+                UiNode::Spacer,
+                UiNode::HStack {
+                    gap: 6.0,
+                    padding: 0.0,
+                    children: vec![
+                        UiNode::Spacer,
+                        UiNode::Text {
+                            content: "07:56".to_string(),
+                            size: 42.0,
+                            weight: 400,
+                            color: SemanticColor::Primary,
+                            tabular_nums: true,
+                            ellipsis: false,
+                        },
+                        UiNode::Text {
+                            content: "PM".to_string(),
+                            size: 14.0,
+                            weight: 500,
+                            color: SemanticColor::Secondary,
+                            tabular_nums: false,
+                            ellipsis: false,
+                        },
+                        UiNode::Spacer,
+                    ],
+                },
+                UiNode::Spacer,
+            ],
+        };
+        let dy = ink_centroid_dy(&gpu, &mut renderer, 336.0, 160.0, &ui);
+        assert!(dy.abs() <= 3.5, "12 小時制的墨水重心距卡片中線 {dy:.2} DIP");
+    }
+
+    /// 「指針」風格（極簡表面）必定有外環：`draw_analog_clock` 無條件繪製外環，
+    /// 極簡表面僅省略刻度與數字。對照組為同尺寸的空直列（僅卡片、無時鐘）。
+    /// 240×240 → 圓心 (120,120)、半徑 119 → 環的頂部經過 (120,1)；指針指向 3:30（右側）、
+    /// 中心軸在圓心，故上方帶狀區域（x∈[116,124], y∈[0,4]）的差異只可能來自外環。
+    #[test]
+    fn warp_minimal_face_keeps_outer_ring() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut renderer = OffscreenRenderer::new(&gpu);
+        let tree = |minimal: bool| UiNode::VStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: vec![UiNode::AnalogClock {
+                hour: 3,
+                minute: 30,
+                second: 0,
+                show_seconds: false,
+                minimal_face: minimal,
+            }],
+        };
+        let empty = UiNode::VStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: vec![],
+        };
+        let packet =
+            RenderPacket::from_tree(240.0, 240.0, 1.0, ThemeMode::Dark, (0, 0), &tree(true));
+        let frame = renderer
+            .render_to_frame(&gpu, &packet, None)
+            .expect("WARP render");
+        let packet = RenderPacket::from_tree(240.0, 240.0, 1.0, ThemeMode::Dark, (0, 0), &empty);
+        let base = renderer
+            .render_to_frame(&gpu, &packet, None)
+            .expect("WARP render");
+        let mut diff = 0usize;
+        for y in 0..4u32 {
+            for x in 116..124u32 {
+                let a = frame.pixel_bgra(x, y).expect("pixel");
+                let b = base.pixel_bgra(x, y).expect("pixel");
+                if a.0.abs_diff(b.0) > 8 || a.1.abs_diff(b.1) > 8 || a.2.abs_diff(b.2) > 8 {
+                    diff += 1;
+                }
+            }
+        }
+        assert!(
+            diff >= 4,
+            "外環帶狀區域僅 {diff} 個像素有差異——極簡表面可能遺漏了外環"
+        );
+    }
+
+    /// 「圓環」風格必定有 1–12 數字：比較完整表面與極簡表面的幀，
+    /// 「12」視窗（x∈[105,135], y∈[22,38]）的差異證明數字已繪製。
+    /// 「12」中心 = (120, 120 − 0.76·119 ≈ 29.6)、字型 18 DIP → 字身高約 13 DIP；
+    /// 12 時刻度位於 y∈[2.5,17.7] 不在視窗內；指針指向 3:30（右側）、中心軸在圓心，皆遠離視窗。
+    #[test]
+    fn warp_full_face_draws_dial_numbers() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut renderer = OffscreenRenderer::new(&gpu);
+        let tree = |minimal: bool| UiNode::VStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: vec![UiNode::AnalogClock {
+                hour: 3,
+                minute: 30,
+                second: 0,
+                show_seconds: false,
+                minimal_face: minimal,
+            }],
+        };
+        let packet =
+            RenderPacket::from_tree(240.0, 240.0, 1.0, ThemeMode::Dark, (0, 0), &tree(false));
+        let full = renderer
+            .render_to_frame(&gpu, &packet, None)
+            .expect("WARP render");
+        let packet =
+            RenderPacket::from_tree(240.0, 240.0, 1.0, ThemeMode::Dark, (0, 0), &tree(true));
+        let minimal = renderer
+            .render_to_frame(&gpu, &packet, None)
+            .expect("WARP render");
+        let mut diff = 0usize;
+        for y in 22..39u32 {
+            for x in 105..136u32 {
+                let a = full.pixel_bgra(x, y).expect("pixel");
+                let b = minimal.pixel_bgra(x, y).expect("pixel");
+                if a.0.abs_diff(b.0) > 8 || a.1.abs_diff(b.1) > 8 || a.2.abs_diff(b.2) > 8 {
+                    diff += 1;
+                }
+            }
+        }
+        assert!(
+            diff > 40,
+            "數字視窗僅與極簡表面相差 {diff} 個像素——1–12 數字可能未繪製"
         );
     }
 

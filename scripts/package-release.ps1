@@ -39,15 +39,15 @@ try {
             & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "scripts\build-widgets-aot.ps1")
         }
         # 發行版的主程式不含 JIT 編譯器：只載入預編譯好的 .cwasm
-        Invoke-Step "[2/5] 建置主程式（release，無 JIT）、登入輔助程式與 wgt..." {
+        Invoke-Step "[2/5] 建置主程式（release，無 JIT）與 wgt..." {
             cargo build --release --no-default-features -p deskkit-app
-            if ($LASTEXITCODE -eq 0) { cargo build --release -p deskkit-login -p deskkit-cli }
+            if ($LASTEXITCODE -eq 0) { cargo build --release -p deskkit-cli }
         }
     }
 
     $release = Join-Path $repoRoot "target\release"
     $packages = Join-Path $repoRoot "target\packages"
-    $binaries = @("deskkit-app.exe", "deskkit-login.exe", "wgt.exe")
+    $binaries = @("deskkit-app.exe", "wgt.exe")
     foreach ($bin in $binaries) {
         if (-not (Test-Path (Join-Path $release $bin))) { throw "找不到 target\release\$bin，請先建置（不要加 -SkipBuild）" }
     }

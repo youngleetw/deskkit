@@ -1,5 +1,5 @@
 ﻿# DeskKit 移除腳本。
-# 預設刪除帳號登入資料（%LOCALAPPDATA%\DeskKit\secrets 的行事曆權杖、webview-profile 的 AI 用量登入狀態），
+# 預設刪除帳號登入資料（%LOCALAPPDATA%\DeskKit\secrets 的行事曆與 AI 用量權杖、舊版 webview-profile 目錄），
 # 以及含連線網址或憑證的小工具設定檔（例如行事曆的 ICS 網址）；其他小工具設定與版面（layout.json 等）保留，
 # 加上 -RemoveUserData 才刪除整個 %LOCALAPPDATA%\DeskKit。
 # -UserDataDir 可改用其他資料目錄（測試用；預設為 %LOCALAPPDATA%\DeskKit）。
@@ -106,7 +106,7 @@ $dataRoot = $UserDataDir
 if (-not $dataRoot) { $dataRoot = Join-Path $env:LOCALAPPDATA $appName }
 Stop-DeskKitUpdater -DataRoot $dataRoot -InstallDir $installFull
 
-$running = @(Get-Process -Name "deskkit-app", "deskkit-login" -ErrorAction SilentlyContinue | Where-Object {
+$running = @(Get-Process -Name "deskkit-app" -ErrorAction SilentlyContinue | Where-Object {
         $_.Path -and ([IO.Path]::GetFullPath($_.Path)).StartsWith($installPrefix, [StringComparison]::OrdinalIgnoreCase)
     })
 if ($running.Count -gt 0) {

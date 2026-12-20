@@ -19,11 +19,12 @@ use crate::device::classify_dx_error;
 use crate::icons::IconSurface;
 use crate::icons_actions::IconPen;
 
-const SUN_DARK: ColorRgba = ColorRgba::new(1.0, 0.80, 0.16, 1.0);
+/// Quiet Glass §3.2 校準色票：太陽／閃電 = Accent Amber `#FFD60A`／`#FF9F0A`，雨滴 = Accent Cyan `#64D2FF`。
+const SUN_DARK: ColorRgba = ColorRgba::new(1.0, 0.839, 0.039, 1.0);
 const SUN_LIGHT: ColorRgba = ColorRgba::new(0.96, 0.64, 0.04, 1.0);
-const RAIN_DARK: ColorRgba = ColorRgba::new(0.28, 0.68, 1.0, 1.0);
+const RAIN_DARK: ColorRgba = ColorRgba::new(0.392, 0.824, 1.0, 1.0);
 const RAIN_LIGHT: ColorRgba = ColorRgba::new(0.06, 0.48, 0.94, 1.0);
-const BOLT_DARK: ColorRgba = ColorRgba::new(1.0, 0.74, 0.12, 1.0);
+const BOLT_DARK: ColorRgba = ColorRgba::new(1.0, 0.624, 0.039, 1.0);
 const BOLT_LIGHT: ColorRgba = ColorRgba::new(0.92, 0.56, 0.04, 1.0);
 const SNOW_DARK: ColorRgba = ColorRgba::new(0.66, 0.86, 1.0, 1.0);
 const SNOW_LIGHT: ColorRgba = ColorRgba::new(0.24, 0.56, 0.90, 1.0);

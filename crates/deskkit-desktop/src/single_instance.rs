@@ -33,7 +33,7 @@ pub const ACTIVATE_MESSAGE_NAME: &str = "DeskKit.ActivateRunningInstance";
 
 /// `deskkit-app --quit`（安裝／解除安裝腳本使用）請既有實例「正常結束」所用的註冊視窗訊息名稱：
 /// 既有實例收到後寫入所有小工具 KV、佈局與設定，完成等待中的移除，再結束。
-pub const QUIT_MESSAGE_NAME: &str = "DeskKit.QuitRunningInstance";
+pub(crate) const QUIT_MESSAGE_NAME: &str = "DeskKit.QuitRunningInstance";
 
 /// `deskkit-app --install <檔案>`（`.dkwidget` 檔案關聯）由第二個實例執行時，通知既有實例「收件匣有安裝要求」
 /// 所用的註冊視窗訊息名稱（路徑本身寫在 `%LOCALAPPDATA%\DeskKit\inbox`，訊息不帶資料）。

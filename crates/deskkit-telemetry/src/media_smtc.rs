@@ -26,7 +26,7 @@ pub enum MediaControlCommand {
 ///
 /// 嚴禁於 UI 執行緒直接呼叫（應由背景 `TelemetryWorker` 執行）；若目前無任何播放會話則回傳 `None`。
 #[must_use]
-pub fn sample_current_media() -> Option<MediaSnapshot> {
+pub(crate) fn sample_current_media() -> Option<MediaSnapshot> {
     let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
         .ok()?
         .get()

@@ -213,7 +213,7 @@ impl TimeProgressWidget {
             content: text.to_string(),
             size: 13.0,
             weight: 600,
-            color: SemanticColor::Primary,
+            color: SemanticColor::Secondary,
             tabular_nums: false,
             ellipsis: true,
         }
@@ -286,7 +286,7 @@ impl TimeProgressWidget {
             ],
             ProgressStyle::Bars => vec![
                 Self::title(self.focus.label()),
-                Self::focus_number(progress, 40.0),
+                Self::focus_number(progress, 36.0),
                 UiNode::caption(self.focus.remaining_text(progress), 11.0, true),
                 UiNode::Spacer,
                 Self::focus_bar(self.focus, progress),
@@ -316,7 +316,7 @@ impl TimeProgressWidget {
             padding: 0.0,
             children: vec![
                 Self::title(self.focus.label()),
-                Self::focus_number(progress, 44.0),
+                Self::focus_number(progress, 36.0),
                 UiNode::caption(self.focus.remaining_text(progress), 11.0, true),
                 // 主要範圍的粗進度條貼在左欄底部，與右欄三條同色細條以粗細形成主從
                 UiNode::Spacer,
@@ -377,7 +377,7 @@ impl TimeProgressWidget {
                 }
             }
             ProgressStyle::Bars => {
-                children.push(Self::focus_number(progress, 52.0));
+                children.push(Self::focus_number(progress, 36.0));
                 children.push(UiNode::caption(
                     format!(
                         "{}已過 · 還剩 {}",

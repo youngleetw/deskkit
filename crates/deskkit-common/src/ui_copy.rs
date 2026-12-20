@@ -373,6 +373,17 @@ pub const LAUNCHER_ERR_VARIABLE: &str = "路徑開頭的 %環境變數% 不存�
 /// 啟動器目標錯誤：檔案或資料夾不存在。
 pub const LAUNCHER_ERR_NOT_FOUND: &str = "找不到這個檔案或資料夾";
 
+/// 便條輸入框標題（卡面「+」鈕觸發的新增待辦視窗）。
+pub const NOTE_ADD_TITLE: &str = "新增待辦事項";
+/// 便條輸入框的確認按鈕。
+pub const NOTE_ADD_CONFIRM: &str = "新增";
+/// 便條輸入框的取消按鈕。
+pub const NOTE_ADD_CANCEL: &str = "取消";
+/// 便條輸入框的提示文字（輸入框空白時顯示）。
+pub const NOTE_ADD_PLACEHOLDER: &str = "輸入待辦事項";
+/// 通用「取消」按鈕（輔助輸入框等無脈絡用詞的情境）。
+pub const LABEL_CANCEL: &str = "取消";
+
 /// 取得 [`ThemeMode`] 的統一繁體中文顯示名稱。
 #[must_use]
 pub const fn theme_mode_label(mode: ThemeMode) -> &'static str {
@@ -384,7 +395,7 @@ pub const fn theme_mode_label(mode: ThemeMode) -> &'static str {
     }
 }
 
-// ---- 軟體更新（`FP-24`；「套件與診斷」→「關於 DeskKit」）----
+// ---- 軟體更新（`FP-24`；「系統」→「軟體更新」與「關於 DeskKit」）----
 
 /// 更新列的預設標題。
 pub const UPDATE_TITLE: &str = "軟體更新";
@@ -567,7 +578,7 @@ pub const UPDATE_AUTO_CHECK_CAPTION: &str =
 /// 自動檢查找到新版本時的系統匣通知標題。
 pub const UPDATE_NOTIFY_TITLE: &str = "DeskKit 有新版本";
 /// 自動檢查找到新版本時的系統匣通知內文（`{version}` 為新版本）。
-pub const UPDATE_NOTIFY_BODY: &str = "v{version} 已推出，可在管理中心「套件與診斷」下載並安裝。";
+pub const UPDATE_NOTIFY_BODY: &str = "v{version} 已推出，可在管理中心「系統」下載並安裝。";
 /// 更新失敗並已還原時的系統匣通知標題。
 pub const UPDATE_ROLLED_BACK_NOTIFY_TITLE: &str = "DeskKit 更新沒有完成";
 

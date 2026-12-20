@@ -1,16 +1,17 @@
-//! `DeskKit` 外部資料連結層：股市報價、行事曆訂閱與帳號連結。
+//! `DeskKit` 外部資料連結層：股市報價、行事曆訂閱、待辦事項同步與帳號連結。
 //!
 //! 所有網路存取皆在宿主背景執行緒進行（沙盒內的小工具沒有網路能力），結果以
 //! [`LiveUpdate`] 回寫到對應小工具的設定鍵，再由宿主觸發 `on_config_changed`。
 //! 小工具以 `deskkit-action://<path>` 宿主動作要求同步，宿主把路徑交給 [`dispatch`]。
 
-pub mod ai_login;
+pub(crate) mod ai_login;
 pub mod calendar;
 mod calendar_sys;
 pub mod http;
 mod local_time;
-pub mod secret_store;
-pub mod stocks;
+pub(crate) mod secret_store;
+pub(crate) mod stocks;
+pub(crate) mod todo;
 pub mod updates;
 
 use std::collections::BTreeMap;
@@ -80,6 +81,7 @@ pub fn local_utc_offset_minutes() -> i32 {
 pub fn dispatch(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<LiveUpdate>) -> bool {
     stocks::handle(action_path, ctx, tx)
         || calendar::handle(action_path, ctx, tx)
+        || todo::handle(action_path, ctx, tx)
         || ai_login::handle(action_path, ctx, tx)
 }
 

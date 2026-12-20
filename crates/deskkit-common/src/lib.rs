@@ -4,6 +4,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::category::MAX_CATEGORY_NAME_CHARS;
+
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -28,7 +30,7 @@ pub mod user_messages;
 
 /// 跨行程排他鎖檔（信任紀錄與套件安裝的讀改寫；僅於原生宿主目標編譯）。
 #[cfg(not(target_arch = "wasm32"))]
-pub mod fs_lock;
+pub(crate) mod fs_lock;
 
 /// 每個小工具獨立設定檔：耐當機寫入、備份還原與使用者輸入標記（僅於原生宿主目標編譯）。
 #[cfg(not(target_arch = "wasm32"))]
@@ -82,26 +84,22 @@ pub use instance::{InstanceKey, MAX_INSTANCES_PER_WIDGET, package_of, slots_in_u
 pub use semver;
 
 pub use category::{
-    BUILTIN_CATEGORIES, BuiltinCategory, CATEGORY_LIFE, CATEGORY_OTHER, CATEGORY_POWER,
-    CATEGORY_SYSTEM, CATEGORY_TIME, CategoryDescriptor, CategoryError, CustomCategory,
-    MAX_CATEGORY_NAME_CHARS, MAX_CUSTOM_CATEGORIES, add_custom_category, all_category_descriptors,
-    default_category_for, effective_category_id, find_builtin_category, infer_builtin_category,
-    remove_custom_category, rename_custom_category, resolve_category_descriptor,
-    sanitize_categories, validate_category_name,
+    BuiltinCategory, CATEGORY_OTHER, CategoryDescriptor, CategoryError, CustomCategory,
+    MAX_CUSTOM_CATEGORIES, add_custom_category, all_category_descriptors, default_category_for,
+    effective_category_id, find_builtin_category, remove_custom_category, rename_custom_category,
+    resolve_category_descriptor, sanitize_categories,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use font::{
     BUILTIN_ALTERNATE_FONTS, DirectFontDownload, FontError, FontNames, ImportedFontEntry,
-    MAX_FONT_FAMILY_CHARS, MAX_FONT_FILE_BYTES, MAX_IMPORTED_FONTS, OpenSourceFontRecommendation,
-    RECOMMENDED_OPEN_SOURCE_FONTS, font_display_name, fonts_dir, import_font_file,
-    is_safe_font_file_name, list_imported_fonts, parse_font_family_name, parse_font_names,
+    MAX_FONT_FILE_BYTES, OpenSourceFontRecommendation, RECOMMENDED_OPEN_SOURCE_FONTS,
+    font_display_name, fonts_dir, import_font_file, list_imported_fonts, parse_font_names,
     purge_staged_removed_fonts, remove_imported_font, restore_removed_font, sanitize_font_family,
     stage_remove_imported_font, verify_and_import_font_bytes,
 };
 pub use tone::{
-    DEFAULT_CARD_OPACITY_PCT, DEFAULT_TINT_HUE_DEG, DEFAULT_TINT_SATURATION_PCT,
-    DEFAULT_TINT_STRENGTH_PCT, LIQUID_GLASS_THRESHOLD_PCT, MIN_CARD_OPACITY_PCT, TINT_SWATCHES,
-    TintSwatch, WidgetToneConfig, hsl_to_rgba,
+    DEFAULT_CARD_OPACITY_PCT, DEFAULT_TINT_SATURATION_PCT, LIQUID_GLASS_THRESHOLD_PCT,
+    MIN_CARD_OPACITY_PCT, TINT_SWATCHES, TintSwatch, WidgetToneConfig, hsl_to_rgba,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use widget_config::{is_sensitive_config_key, sweep_plaintext_secrets};
@@ -110,9 +108,7 @@ pub use consent::{
     ConsentSummary, PermissionCategory, PermissionItem, build_consent_summary,
     format_consent_summary_text, format_permission_consent_text,
 };
-pub use host_actions::{
-    HOST_ACTION_SCHEME, HostActionDenied, HostActionPermission, KNOWN_HOST_ACTION_PERMISSIONS,
-};
+pub use host_actions::{HOST_ACTION_SCHEME, HostActionDenied, HostActionPermission};
 
 /// 宿主（`DeskKit` 主程式）版本，與工作區 `[workspace.package] version` 一致；
 /// 用於比對 Manifest 的 `min_host_version`。
@@ -149,7 +145,7 @@ fn parse_wit_package_version(source: &str) -> Option<Version> {
 /// 規則（SemVer）：主版號必須相同；`0.x` 期間次版號也必須相同（`0.x` 的次版號變更視為破壞性變更）；
 /// 小工具要求的版本不得高於宿主。
 #[must_use]
-pub fn is_wit_version_compatible(widget_wit: &Version, host_wit: &Version) -> bool {
+fn is_wit_version_compatible(widget_wit: &Version, host_wit: &Version) -> bool {
     widget_wit.major == host_wit.major
         && (host_wit.major > 0 || widget_wit.minor == host_wit.minor)
         && widget_wit <= host_wit
@@ -206,7 +202,7 @@ pub const CARD_CORNER_RADIUS_DIP: f32 = 24.0;
 pub const CARD_SHADOW_OUTSET_DIP: f32 = 40.0;
 
 /// 系統合法遙測頻道註冊表（所有 `manifest.toml` `[permissions].telemetry` 必須屬於此表）。
-pub const KNOWN_TELEMETRY_CHANNELS: &[&str] = &[
+const KNOWN_TELEMETRY_CHANNELS: &[&str] = &[
     "cpu.utility",
     "memory.summary",
     "network.throughput",
@@ -603,6 +599,21 @@ pub enum FlatNodeKind {
         #[serde(default)]
         stroke_width: Option<f32>,
     },
+    /// 類比時鐘表面（圓形表盤與時／分／秒指針）
+    AnalogClock {
+        /// 目前小時（0..=23，本地時區）
+        hour: u8,
+        /// 目前分鐘（0..=59，本地時區）
+        minute: u8,
+        /// 目前秒數（0..=59，本地時區；`show_seconds` 為 false 時僅供分針平滑移動）
+        second: u8,
+        /// 是否顯示秒針（false 時分針隨秒數平滑移動）
+        #[serde(default = "default_show_seconds")]
+        show_seconds: bool,
+        /// 極簡表面：省略刻度與數字，僅保留外環、指針與中心軸
+        #[serde(default)]
+        minimal_face: bool,
+    },
     /// 橫條進度條
     ProgressBar {
         /// 標題文字
@@ -666,6 +677,15 @@ pub enum FlatNodeKind {
         asset_id: String,
         /// 圓角半徑 (DIP)
         corner_radius: f32,
+    },
+    /// 拖曳調整滑桿（Apple 風格軌道＋填充＋圓形旋鈕；拖曳取樣以 `pos:{rx}:{ry}` 經 `on_action` 回傳）
+    Slider {
+        /// 動作識別碼（拖曳或點擊時回傳給小工具 `on_action`）
+        action_id: String,
+        /// 目前值比例 (`0.0..=1.0`)
+        ratio: f32,
+        /// 填充段語意色（例如靜音狀態改傳 warning 以顯示狀態差異）
+        color: SemanticColor,
     },
 }
 
@@ -760,6 +780,21 @@ pub enum UiNode {
         /// 語意色
         #[serde(default = "default_accent_color")]
         color: SemanticColor,
+    },
+    /// 類比時鐘表面（圓形表盤與時／分／秒指針；時間為本地時區分量）
+    AnalogClock {
+        /// 目前小時（0..=23，本地時區）
+        hour: u8,
+        /// 目前分鐘（0..=59，本地時區）
+        minute: u8,
+        /// 目前秒數（0..=59，本地時區）
+        second: u8,
+        /// 是否顯示秒針（false 時分針隨秒數平滑移動）
+        #[serde(default = "default_show_seconds")]
+        show_seconds: bool,
+        /// 極簡表面：省略刻度與數字，僅保留外環、指針與中心軸
+        #[serde(default)]
+        minimal_face: bool,
     },
     /// 橫條進度條
     ProgressBar {
@@ -892,6 +927,18 @@ pub enum UiNode {
         #[serde(default)]
         size_hint: Option<f32>,
     },
+    /// 拖曳調整滑桿（Apple 風格：軌道＋填充＋圓形旋鈕，可直接拖曳調整數值）
+    Slider {
+        /// 動作識別碼
+        action_id: String,
+        /// 無障礙朗讀標籤（例如「音量」）
+        label: String,
+        /// 數值比例 (`0.0..=1.0`)
+        ratio: f32,
+        /// 填充段語意色（例如靜音狀態改傳 warning 以顯示狀態差異）
+        #[serde(default = "default_accent_color")]
+        color: SemanticColor,
+    },
 }
 
 const fn default_warning_color() -> SemanticColor {
@@ -904,6 +951,10 @@ const fn default_font_weight() -> u16 {
 
 const fn default_accent_color() -> SemanticColor {
     SemanticColor::Accent
+}
+
+const fn default_show_seconds() -> bool {
+    true
 }
 
 impl UiNode {
@@ -920,14 +971,14 @@ impl UiNode {
         }
     }
 
-    /// 建立次要說明文字節點。
+    /// 建立輔助說明文字節點（Quiet Glass：Caption/Helper 層級 → `--text-tertiary` 38%）。
     #[must_use]
     pub fn caption(content: impl Into<String>, size: f32, tabular_nums: bool) -> Self {
         Self::Text {
             content: content.into(),
             size,
             weight: 500,
-            color: SemanticColor::Secondary,
+            color: SemanticColor::Tertiary,
             tabular_nums,
             ellipsis: true,
         }
@@ -943,6 +994,18 @@ impl UiNode {
     #[must_use]
     pub const fn v_divider() -> Self {
         Self::Divider { vertical: true }
+    }
+
+    /// 建立類比時鐘表面節點（預設顯示秒針與完整表盤）。
+    #[must_use]
+    pub const fn analog_clock(hour: u8, minute: u8, second: u8) -> Self {
+        Self::AnalogClock {
+            hour,
+            minute,
+            second,
+            show_seconds: true,
+            minimal_face: false,
+        }
     }
 
     /// 建立 Apple 天氣風格的溫度區間條：依一週最低／最高溫計算膠囊起訖與選配目前氣溫圓點。
@@ -1377,6 +1440,30 @@ impl UiNode {
                     accessible_label: Some(format!("{label}: {value_text}")),
                 });
             }
+            Self::AnalogClock {
+                hour,
+                minute,
+                second,
+                show_seconds,
+                minimal_face,
+            } => {
+                out.push(FlatUiNode {
+                    id,
+                    parent,
+                    kind: FlatNodeKind::AnalogClock {
+                        hour: *hour,
+                        minute: *minute,
+                        second: *second,
+                        show_seconds: *show_seconds,
+                        minimal_face: *minimal_face,
+                    },
+                    style: StyleProps {
+                        flex_grow: 1.0,
+                        ..StyleProps::default()
+                    },
+                    accessible_label: None,
+                });
+            }
             Self::ProgressBar {
                 label,
                 ratio,
@@ -1528,6 +1615,27 @@ impl UiNode {
                     },
                     style: StyleProps::default(),
                     accessible_label: Some(asset_id.clone()),
+                });
+            }
+            Self::Slider {
+                action_id,
+                label,
+                ratio,
+                color,
+            } => {
+                out.push(FlatUiNode {
+                    id,
+                    parent,
+                    kind: FlatNodeKind::Slider {
+                        action_id: action_id.clone(),
+                        ratio: *ratio,
+                        color: *color,
+                    },
+                    style: StyleProps {
+                        flex_grow: 1.0,
+                        ..StyleProps::default()
+                    },
+                    accessible_label: Some(label.clone()),
                 });
             }
         }
@@ -2119,12 +2227,18 @@ pub struct WidgetActionDecl {
     /// 該設定，所以不在動作區重複列出；小工具卡片上的點擊行為不受影響。必須指向已宣告的 `[[config]]` 鍵。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mirrors_setting: String,
+    /// 為 `true` 時這個動作是卡片內拖曳動作（供音量條、刷具等使用）：按鈕須以可點擊節點呈現；
+    /// 在其內按住拖曳時宿主抑制視窗移動，並持續派發 `on_action(id)` 且帶負載
+    /// `pos:<rx>:<ry>`（點擊位置相對按鈕矩形的比例，0.0–1.0，四位小數）；放開時再派發一次最終位置；
+    /// 純點擊也帶相同負載（點擊即設定）。
+    #[serde(default)]
+    pub drag: bool,
 }
 
 /// 動作未宣告 `button_label` 時，管理中心按鈕顯示的文字。
-pub const DEFAULT_ACTION_BUTTON_LABEL: &str = "執行";
+const DEFAULT_ACTION_BUTTON_LABEL: &str = "執行";
 /// `[[actions]].button_label` 的長度上限（字元）：按鈕寬度固定，過長會被截斷。
-pub const MAX_ACTION_BUTTON_LABEL_CHARS: usize = 6;
+const MAX_ACTION_BUTTON_LABEL_CHARS: usize = 6;
 
 impl WidgetActionDecl {
     /// 管理中心按鈕實際顯示的文字（未宣告或只有空白時使用 [`DEFAULT_ACTION_BUTTON_LABEL`]）。
@@ -2472,11 +2586,11 @@ impl WidgetManifest {
 }
 
 /// `widget.name` 的長度上限（字元）。同意視窗是系統訊息框，過長的名稱會把權限清單擠出畫面。
-pub const MAX_WIDGET_NAME_CHARS: usize = 64;
+const MAX_WIDGET_NAME_CHARS: usize = 64;
 /// `widget.author` 的長度上限（字元）。
-pub const MAX_WIDGET_AUTHOR_CHARS: usize = 64;
+const MAX_WIDGET_AUTHOR_CHARS: usize = 64;
 /// `widget.description` 的長度上限（字元）。
-pub const MAX_WIDGET_DESCRIPTION_CHARS: usize = 200;
+const MAX_WIDGET_DESCRIPTION_CHARS: usize = 200;
 /// `permissions.notifications_usage` 的長度上限（字元）：管理中心「通知」群組一列的說明。
 pub const MAX_NOTIFICATIONS_USAGE_CHARS: usize = 40;
 
@@ -3048,10 +3162,18 @@ preferred_interval_ms = 1000
     }
 
     #[test]
-    fn wit_0_3_0_host_enforces_minor_version_compatibility() {
-        // UI 原語擴充（區間條、分隔線、格線、圓環字級、按鈕高度）把 WIT 升到 0.3.0
-        assert_eq!(host_wit_version(), Version::new(0, 3, 0));
+    fn wit_0_5_0_host_enforces_minor_version_compatibility() {
+        // 拖曳滑桿原語（slider）把 WIT 升到 0.5.0；0.4.x 與更早的小工具套件皆不相容
+        assert_eq!(host_wit_version(), Version::new(0, 5, 0));
         assert!(is_wit_version_compatible(
+            &Version::new(0, 5, 0),
+            &host_wit_version()
+        ));
+        assert!(!is_wit_version_compatible(
+            &Version::new(0, 4, 0),
+            &host_wit_version()
+        ));
+        assert!(!is_wit_version_compatible(
             &Version::new(0, 3, 0),
             &host_wit_version()
         ));

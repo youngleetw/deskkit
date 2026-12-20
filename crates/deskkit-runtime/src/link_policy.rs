@@ -26,7 +26,7 @@ pub struct ExternalLink {
 ///
 /// # Errors
 /// 不是合法的 `https` 網域網址，或含有帳號密碼、空白、控制字元、反斜線、IP 位址主機時回傳原因。
-pub fn parse_https_url(raw: &str) -> Result<ExternalLink, String> {
+pub(crate) fn parse_https_url(raw: &str) -> Result<ExternalLink, String> {
     if raw.chars().count() > MAX_EXTERNAL_URI_CHARS {
         return Err(format!(
             "link is longer than {MAX_EXTERNAL_URI_CHARS} characters"

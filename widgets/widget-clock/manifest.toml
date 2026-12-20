@@ -1,9 +1,9 @@
 [widget]
 id = "com.deskkit.clock"
 name = "時鐘與農曆"
-version = "0.1.0"
+version = "0.2.0"
 min_host_version = "0.7.0"
-wit_version = "0.3.0"
+wit_version = "0.5.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "small_2x2"
 description = "數位時鐘、世界時鐘與農曆"
@@ -45,7 +45,7 @@ default = "true"
 [[config]]
 key = "display_style"
 label = "顯示風格"
-description = "經典、世界時鐘、極簡大字或農曆"
+description = "經典、世界時鐘、極簡大字、農曆、圓形時鐘、指針或純數字"
 type = "choice"
 default = "classic"
 
@@ -65,12 +65,24 @@ label = "極簡大字"
 value = "editorial_lunar"
 label = "農曆"
 
+[[config.options]]
+value = "analog_full"
+label = "圓形時鐘"
+
+[[config.options]]
+value = "analog_hands"
+label = "指針"
+
+[[config.options]]
+value = "digits"
+label = "純數字"
+
 [[actions]]
 id = "cycle_style"
 mirrors_setting = "display_style"
 label = "切換顯示風格"
 button_label = "切換"
-description = "在經典、世界時鐘、極簡大字與農曆之間輪替"
+description = "在經典、世界時鐘、極簡大字、農曆、圓形時鐘、指針與純數字之間輪替"
 
 [[actions]]
 id = "toggle_24h"

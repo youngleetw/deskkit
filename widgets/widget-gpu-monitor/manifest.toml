@@ -3,12 +3,12 @@ id = "com.deskkit.gpu-monitor"
 name = "顯示卡監測"
 version = "0.1.0"
 min_host_version = "0.7.0"
-wit_version = "0.3.0"
+wit_version = "0.5.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
 description = "顯示卡負載與顯示記憶體用量"
 author = "DeskKit Official"
-accent_color = "#5856D6"
+accent_color = "#0A84FF"
 category = "system"
 
 [permissions]

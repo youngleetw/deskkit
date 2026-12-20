@@ -94,17 +94,18 @@ impl TelemetryChannel {
     }
 
     /// 各頻道預設最小採集間隔 (ms)，避免低頻變動指標（如電池、磁碟空間、運行時間、無線週邊）無謂輪詢。
+    ///
+    /// 更新速度（wave 7）：音量、CPU 與網路等快速通道降到工作執行緒節拍下限 250ms——COM 快取
+    /// 音量讀取與 PDH 取樣皆便宜，直接消除音量與效能小工具的可感知延遲；逐核心、磁碟 I/O、
+    /// 記憶體摘要與 GPU 總覽 500ms；處理序排行、GPU 與記憶體細項 1000–1500ms（列舉與逐項查詢最貴）。
     #[must_use]
     pub const fn default_min_interval_ms(self) -> u64 {
         match self {
-            Self::CpuUtility | Self::NetworkThroughput | Self::CpuCores | Self::DiskIo => 950,
+            Self::CpuUtility | Self::NetworkThroughput | Self::AudioVolume => 250,
+            Self::CpuCores | Self::DiskIo | Self::MemorySummary | Self::GpuEngine => 500,
+            Self::GpuDetail | Self::MemoryDetail => 1_000,
+            Self::ProcessTop => 1_500,
             Self::MediaNowPlaying => 1_450,
-            Self::MemorySummary
-            | Self::AudioVolume
-            | Self::GpuEngine
-            | Self::ProcessTop
-            | Self::GpuDetail
-            | Self::MemoryDetail => 1_900,
             Self::ThermalZones => 4_900,
             Self::BatteryStatus => 10_000,
             Self::DiskSpace | Self::SystemUptime => 30_000,
@@ -158,6 +159,8 @@ pub struct TelemetryHub<P: TelemetryProvider> {
     min_intervals_ms: HashMap<TelemetryChannel, u64>,
     last_sampled_ms: HashMap<TelemetryChannel, u64>,
     suspended: bool,
+    /// 最近一次 `tick()` 是否實際採集到任何頻道；工作執行緒據此決定是否通知 UI 執行緒。
+    last_tick_sampled: bool,
     latest: MaskedTelemetryBatch,
     latest_performance: PerformanceBatch,
 }
@@ -172,6 +175,7 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
             min_intervals_ms: HashMap::new(),
             last_sampled_ms: HashMap::new(),
             suspended: false,
+            last_tick_sampled: false,
             latest: MaskedTelemetryBatch::default(),
             latest_performance: PerformanceBatch::default(),
         }
@@ -270,59 +274,74 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
             return &self.latest;
         }
 
-        self.latest.timestamp_ms = timestamp_ms;
+        // 更新速度（wave 7）：僅在本拍實際採集到任何頻道時才前進快照時間戳——空拍（所有頻道
+        // 都未到期）不再觸發小工具的一輪完整 `on_telemetry`，時間戳去重維持正確
+        self.last_tick_sampled = false;
 
         if self.channel_due(TelemetryChannel::CpuUtility, timestamp_ms) {
             self.provider.sample_cpu(&mut self.latest);
             self.last_sampled_ms
                 .insert(TelemetryChannel::CpuUtility, timestamp_ms);
+            self.last_tick_sampled = true;
         }
         if self.channel_due(TelemetryChannel::MemorySummary, timestamp_ms) {
             self.provider.sample_memory(&mut self.latest);
             self.last_sampled_ms
                 .insert(TelemetryChannel::MemorySummary, timestamp_ms);
+            self.last_tick_sampled = true;
         }
         if self.channel_due(TelemetryChannel::NetworkThroughput, timestamp_ms) {
             self.provider.sample_network(&mut self.latest);
             self.last_sampled_ms
                 .insert(TelemetryChannel::NetworkThroughput, timestamp_ms);
+            self.last_tick_sampled = true;
         }
         if self.channel_due(TelemetryChannel::BatteryStatus, timestamp_ms) {
             self.provider.sample_battery(&mut self.latest);
             self.last_sampled_ms
                 .insert(TelemetryChannel::BatteryStatus, timestamp_ms);
+            self.last_tick_sampled = true;
         }
         if self.channel_due(TelemetryChannel::DiskSpace, timestamp_ms) {
             self.provider.sample_disk(&mut self.latest);
             self.last_sampled_ms
                 .insert(TelemetryChannel::DiskSpace, timestamp_ms);
+            self.last_tick_sampled = true;
         }
         if self.channel_due(TelemetryChannel::AudioVolume, timestamp_ms) {
             self.provider.sample_audio(&mut self.latest);
             self.last_sampled_ms
                 .insert(TelemetryChannel::AudioVolume, timestamp_ms);
+            self.last_tick_sampled = true;
         }
         if self.channel_due(TelemetryChannel::SystemUptime, timestamp_ms) {
             self.provider.sample_system(&mut self.latest);
             self.last_sampled_ms
                 .insert(TelemetryChannel::SystemUptime, timestamp_ms);
+            self.last_tick_sampled = true;
         }
         if self.channel_due(TelemetryChannel::WirelessDevices, timestamp_ms) {
             self.provider.sample_wireless_devices(&mut self.latest);
             self.last_sampled_ms
                 .insert(TelemetryChannel::WirelessDevices, timestamp_ms);
+            self.last_tick_sampled = true;
         }
         if self.channel_due(TelemetryChannel::GpuEngine, timestamp_ms) {
             self.provider.sample_gpu(&mut self.latest);
             self.last_sampled_ms
                 .insert(TelemetryChannel::GpuEngine, timestamp_ms);
+            self.last_tick_sampled = true;
         }
         if self.channel_due(TelemetryChannel::MediaNowPlaying, timestamp_ms) {
             self.provider.sample_media(&mut self.latest);
             self.last_sampled_ms
                 .insert(TelemetryChannel::MediaNowPlaying, timestamp_ms);
+            self.last_tick_sampled = true;
         }
         self.tick_performance(timestamp_ms);
+        if self.last_tick_sampled {
+            self.latest.timestamp_ms = timestamp_ms;
+        }
         if self.is_active(TelemetryChannel::GpuDetail) {
             align_gpu_utilization(&mut self.latest, &self.latest_performance);
         }
@@ -345,6 +364,7 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
             if self.channel_due(channel, timestamp_ms) {
                 sampler(&mut self.provider, &mut self.latest_performance);
                 self.last_sampled_ms.insert(channel, timestamp_ms);
+                self.last_tick_sampled = true;
             }
         }
     }
@@ -353,6 +373,13 @@ impl<P: TelemetryProvider> TelemetryHub<P> {
     #[must_use]
     pub const fn latest_performance(&self) -> &PerformanceBatch {
         &self.latest_performance
+    }
+
+    /// 最近一次 `tick()` 是否實際採集到任何頻道；工作執行緒僅在此為 true 時通知 UI 執行緒
+    /// （空拍不佔用喚醒預算，主迴圈也已依快照時間戳去重）。
+    #[must_use]
+    pub const fn last_tick_sampled(&self) -> bool {
+        self.last_tick_sampled
     }
 
     /// 取得最近一次採集之原始完整快照。
@@ -516,7 +543,7 @@ mod tests {
         assert_eq!(hub.provider.cores, 1);
         assert_eq!(hub.provider.processes, 1);
 
-        // 1 秒後：每核心 (950ms) 再採一次，處理序排行 (1900ms) 尚未到期
+        // 1 秒後：每核心 (500ms) 再採一次，處理序排行 (1500ms) 尚未到期
         hub.tick(3_000);
         assert_eq!(hub.provider.cores, 2);
         assert_eq!(hub.provider.processes, 1);
@@ -547,7 +574,7 @@ mod tests {
             assert!(deskkit_common::is_known_telemetry_channel(
                 ch.as_permission_name()
             ));
-            assert!(ch.default_min_interval_ms() >= 950);
+            assert!(ch.default_min_interval_ms() >= 500);
         }
     }
 
@@ -571,7 +598,7 @@ mod tests {
         assert_eq!(hub.provider.bat, 1);
         assert_eq!(hub.provider.mem, 0);
 
-        // 1 秒後再次 tick：CPU (950ms) 應該採集，但電池 (10000ms) 不應重複採集
+        // 1 秒後再次 tick：CPU (250ms) 應該採集，但電池 (10000ms) 不應重複採集
         hub.tick(3_000);
         assert_eq!(hub.provider.cpu, 2);
         assert_eq!(hub.provider.bat, 1);

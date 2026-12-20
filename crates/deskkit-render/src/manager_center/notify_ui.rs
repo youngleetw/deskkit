@@ -22,9 +22,9 @@ use windows::Win32::Graphics::Direct2D::{
 use windows_numerics::Matrix3x2;
 
 use super::{
-    ButtonKind, CARD_PAD, CONTROL_H, ColorRgba, GROUP_GAP, HitId, HitZone, ManagerColors,
-    ManagerUiState, PageCtx, ROW_H, ROW_H_CAPTION, SpringVal, TOGGLE_H, TOGGLE_W, draw_mac_toggle,
-    draw_squircle_badge, draw_ui_text, draw_widget_badge, recovery_badge_color,
+    ButtonKind, CARD_PAD, CONTROL_H, CollapsibleGroup, ColorRgba, GROUP_GAP, HitId, HitZone,
+    ManagerColors, ManagerUiState, PageCtx, ROW_H, ROW_H_CAPTION, SpringVal, TOGGLE_H, TOGGLE_W,
+    draw_mac_toggle, draw_squircle_badge, draw_ui_text, draw_widget_badge, recovery_badge_color,
 };
 use crate::RenderError;
 
@@ -184,7 +184,15 @@ pub(super) unsafe fn paint_notify_group(
 ) -> Result<f32, RenderError> {
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        let mut y = page.group_header(ui_copy::MANAGER_NOTIFY_TITLE, y)?;
+        let mut y = page.collapsible_header(
+            ui_copy::MANAGER_NOTIFY_TITLE,
+            CollapsibleGroup::Notify,
+            y,
+            ui,
+        )?;
+        if ui.collapsed.collapsed(CollapsibleGroup::Notify) {
+            return Ok(y + GROUP_GAP);
+        }
         for banner in ui.notify.banners() {
             y = paint_banner(page, ui, banner, y)? + 12.0;
         }

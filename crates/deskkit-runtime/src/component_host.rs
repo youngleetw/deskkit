@@ -1,4 +1,4 @@
-//! 真正的 WASM Component Model (`wit/widget.wit` v0.2) 沙盒執行期與 AOT (`.cwasm`) 零 JIT 載入器。
+//! 真正的 WASM Component Model (`wit/widget.wit` v0.3) 沙盒執行期與 AOT (`.cwasm`) 零 JIT 載入器。
 //!
 //! 雙重時間防護（Fuel + Epoch Interruption）、8 MiB 記憶體硬上限與 `memory_reservation` 調校、
 //! 零權限 WASI p2 沙盒、以及 Manifest 強制權限遮罩。
@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use deskkit_common::trust::{TrustedArtifacts, sha256_hex};
 use deskkit_common::{
     AlignMode, FlatNodeKind, FlatUiNode, HOST_ACTION_SCHEME, JustifyMode, MaskedTelemetryBatch,
-    PerformanceBatch, ProcessSample, SemanticColor, StyleProps, ThemeMode, WidgetManifest,
-    WidgetSize, WirelessDeviceKind,
+    PerformanceBatch, ProcessSample, RefreshMode, SemanticColor, StyleProps, ThemeMode,
+    WidgetManifest, WidgetSize, WirelessDeviceKind,
 };
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap};
@@ -64,7 +64,7 @@ use wit_host::deskkit::widget::{
 static HOST_UTC_OFFSET_MINUTES: AtomicI32 = AtomicI32::new(0);
 
 /// 宿主附加於設定字串之本機時區鍵名（僅提供給 `[refresh] local_time = true` 的小工具）。
-pub const HOST_TZ_CONFIG_KEY: &str = "host_tz_offset_min";
+pub(crate) const HOST_TZ_CONFIG_KEY: &str = "host_tz_offset_min";
 
 /// 更新宿主本機時區偏移（分鐘，東正西負）；回傳數值是否與先前不同。
 pub fn set_host_utc_offset_minutes(minutes: i32) -> bool {
@@ -114,12 +114,12 @@ pub struct QueuedHostAction {
 /// 每次回呼最多排隊的宿主動作數。
 const MAX_PENDING_ACTIONS: usize = 8;
 /// 一次點擊（一次 `on-action`）每個小工具最多放行的外部連結數。
-pub const MAX_EXTERNAL_LINKS_PER_GESTURE: u8 = 1;
+pub(crate) const MAX_EXTERNAL_LINKS_PER_GESTURE: u8 = 1;
 /// 一次點擊（一次 `on-action`）每個小工具最多放行的剪貼簿寫入數（含會寫入剪貼簿的宿主動作）。
-pub const MAX_CLIPBOARD_WRITES_PER_GESTURE: u8 = 1;
+pub(crate) const MAX_CLIPBOARD_WRITES_PER_GESTURE: u8 = 1;
 /// 宿主動作 URI 與剪貼簿內容的長度上限（位元組）。便條小工具最多 12 項，
 /// 整份清單即使每項數百個中文字也遠低於此值。
-pub const MAX_HOST_ACTION_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_HOST_ACTION_BYTES: usize = 16 * 1024;
 
 /// 宿主動作在「一次點擊」預算中的類別。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,6 +352,15 @@ impl host_api::Host for ComponentStoreState {
     }
 
     fn request_wakeup(&mut self, at_ms: u64) -> Result<(), String> {
+        // 喚醒預約只有 `[refresh].mode = "on_wakeup"` 的小工具會消費；輪詢型
+        // （Interval／TelemetryPush）的預約永不讀取，直接回報錯誤，避免 `Ok`
+        // 暗示「已接受」卻無實際效果。
+        if self.manifest.refresh.mode != RefreshMode::OnWakeup {
+            return Err(format!(
+                "request-wakeup 僅對 [refresh].mode = \"on_wakeup\" 的小工具有效（目前模式：{:?}）",
+                self.manifest.refresh.mode
+            ));
+        }
         self.next_wakeup_ms = Some(at_ms);
         Ok(())
     }
@@ -415,10 +424,13 @@ impl host_api::Host for ComponentStoreState {
     }
 
     fn locale(&mut self) -> String {
+        // 過渡實作：宿主尚未導入語系表，固定回報預設語系。
         "zh-TW".to_string()
     }
 
     fn i18n_get(&mut self, key: String) -> Option<String> {
+        // 過渡實作：尚無語系表可查，直接回傳按鑰（WIT 契約的「找不到回傳
+        // None」待導入語系表後才能滿足；屆時未知按鑰應回傳 None）。
         Some(key)
     }
 
@@ -1223,7 +1235,7 @@ impl Drop for WasmComponentHost {
     }
 }
 
-/// 單一受沙盒隔離的 WIT 0.2 WASM Component 小工具實例。
+/// 單一受沙盒隔離的 WIT 0.3.0 WASM Component 小工具實例。
 ///
 /// WASM 陷阱（Fuel／Epoch 逾時、`unreachable`、越界存取等）之後，wasmtime 會把該元件實例標記為
 /// 不可再進入。因此發生陷阱後，下一次被熔斷器允許的呼叫會先以預先連結好的 `WidgetPre`
@@ -1671,7 +1683,7 @@ impl SandboxedComponentWidget {
         self.finish_call(CallKind::Occasional, started, res)
     }
 
-    /// 呼叫 `on-render(ctx)` 取得 WIT 0.2 扁平化 [`FlatUiNode`] 陣列（零 JSON 解析開銷）。
+    /// 呼叫 `on-render(ctx)` 取得 WIT 0.3.0 扁平化 [`FlatUiNode`] 陣列（零 JSON 解析開銷）。
     ///
     /// 回傳內容受兩層上限保護（見 [`crate::call_budget`]）：wasmtime hostcall fuel
     /// （[`SandboxLimits::max_hostcall_bytes`]）在配置前攔下過大的清單；轉換後再檢查節點數、
@@ -2015,6 +2027,13 @@ fn from_wit_node(n: wit_types::UiNode) -> FlatUiNode {
             end_color: from_wit_color(r.end_color),
         },
         wit_types::NodeKind::Divider(vertical) => FlatNodeKind::Divider { vertical },
+        wit_types::NodeKind::AnalogClock(c) => FlatNodeKind::AnalogClock {
+            hour: c.hour,
+            minute: c.minute,
+            second: c.second,
+            show_seconds: c.show_seconds,
+            minimal_face: c.minimal_face,
+        },
         wit_types::NodeKind::Sparkline(s) => FlatNodeKind::Sparkline {
             primary: s.primary,
             secondary: s.secondary,
@@ -2031,6 +2050,11 @@ fn from_wit_node(n: wit_types::UiNode) -> FlatUiNode {
         wit_types::NodeKind::Image(i) => FlatNodeKind::Image {
             asset_id: i.asset_id,
             corner_radius: i.corner_radius,
+        },
+        wit_types::NodeKind::Slider(s) => FlatNodeKind::Slider {
+            action_id: s.action_id,
+            ratio: s.ratio,
+            color: from_wit_color(s.color),
         },
     };
 

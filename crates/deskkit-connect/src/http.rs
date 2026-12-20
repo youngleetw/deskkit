@@ -157,6 +157,8 @@ pub fn send_bytes_allowlisted(
 }
 
 /// 送出請求並把 2xx 以外也一樣的回應本文逐段交給 `sink`（不整份放進記憶體）；回傳最後一跳的狀態碼。
+///
+/// 轉址變更主機時會移除 `Authorization` 標頭，避免權杖跨來源外洩。
 fn send_streaming(
     req: &HttpRequest<'_>,
     allow_host: &dyn Fn(&str) -> bool,
@@ -171,13 +173,25 @@ fn send_streaming(
     }
     let mut host = req.host.to_string();
     let mut path = req.path.to_string();
+    // 轉址變更主機後不沿用 `Authorization`：權杖不應透過跨來源轉址送到不相關的主機。
+    let mut stripped: Option<Vec<(&str, &str)>> = None;
     for _ in 0..=MAX_REDIRECTS {
         deskkit_common::net_guard::check_host_is_public(&host)
             .map_err(|denied| format!("已拒絕連線：{denied}"))?;
         if !allow_host(&host) {
             return Err(format!("已拒絕連線：{host} 不在允許的主機清單"));
         }
-        let raw = send_once(req, &host, &path, sink)?;
+        let headers: &[(&str, &str)] = stripped.as_deref().unwrap_or(req.headers);
+        let hop = HttpRequest {
+            method: req.method,
+            host: &host,
+            path: &path,
+            headers,
+            body: req.body,
+            max_body_bytes: req.max_body_bytes,
+            cancel: req.cancel,
+        };
+        let raw = send_once(&hop, &host, &path, sink)?;
         let follow = req.method.eq_ignore_ascii_case("GET")
             && matches!(raw.status, 301 | 302 | 303 | 307 | 308);
         match (follow, raw.location) {
@@ -191,6 +205,20 @@ fn send_streaming(
                     .map_err(|denied| format!("已拒絕轉址：{denied}"))?;
                 let target = deskkit_common::net_guard::parse_outbound_url(&next)
                     .map_err(|denied| format!("已拒絕轉址：{denied}"))?;
+                if target.host != host
+                    && req
+                        .headers
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                {
+                    stripped = Some(
+                        req.headers
+                            .iter()
+                            .copied()
+                            .filter(|(k, _)| !k.eq_ignore_ascii_case("authorization"))
+                            .collect(),
+                    );
+                }
                 host = target.host;
                 path = target.path_and_query;
             }

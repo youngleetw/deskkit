@@ -9,11 +9,11 @@ use serde::{Deserialize, Serialize};
 use crate::ColorRgba;
 
 /// 預設色相角（Apple System Blue 211°）。
-pub const DEFAULT_TINT_HUE_DEG: u16 = 211;
+pub(crate) const DEFAULT_TINT_HUE_DEG: u16 = 211;
 /// 預設飽和度百分比。
 pub const DEFAULT_TINT_SATURATION_PCT: u8 = 84;
 /// 啟用自訂色調時的預設著色強度百分比。
-pub const DEFAULT_TINT_STRENGTH_PCT: u8 = 42;
+pub(crate) const DEFAULT_TINT_STRENGTH_PCT: u8 = 42;
 /// 預設卡片不透明度百分比（100% = 完全沿用主題預設值）。
 pub const DEFAULT_CARD_OPACITY_PCT: u8 = 100;
 /// 卡片不透明度下限百分比（18% = 動態全玻璃 Liquid Glass 極致通透檔位）。

@@ -89,11 +89,14 @@ pub fn accessible_button_name(
     nodes: &[FlatUiNode],
 ) -> String {
     let declared = nodes.iter().find_map(|n| match &n.kind {
-        FlatNodeKind::Button { action_id: id, .. } if id == action_id => n
-            .accessible_label
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
+        FlatNodeKind::Button { action_id: id, .. } | FlatNodeKind::Slider { action_id: id, .. }
+            if id == action_id =>
+        {
+            n.accessible_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        }
         _ => None,
     });
     declared
@@ -714,8 +717,11 @@ pub fn build_accessible_summary(widget_display_name: &str, nodes: &[FlatUiNode])
     }
 
     for node in nodes {
-        // 按鈕的標籤是按鈕自己的名稱，不重複放進卡片摘要
-        if matches!(node.kind, FlatNodeKind::Button { .. }) {
+        // 按鈕與滑桿的標籤是元素自己的名稱，不重複放進卡片摘要
+        if matches!(
+            node.kind,
+            FlatNodeKind::Button { .. } | FlatNodeKind::Slider { .. }
+        ) {
             continue;
         }
         let Some(ref raw) = node.accessible_label else {

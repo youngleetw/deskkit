@@ -322,3 +322,24 @@ fn detects_calendar_payloads() {
     assert!(!looks_like_calendar(""));
     assert!(!looks_like_calendar("登入登入登入登入登入登入"));
 }
+
+/// BEGIN 超過 16 層棧深上限時，整個元件應被忽略（含副作用），對應的 END 也不彈棧；
+/// 否則外層事件會被超標的嵌套事件覆寫而遺失（W6 評審）。
+#[test]
+fn over_cap_nesting_does_not_corrupt_outer_event() {
+    use std::fmt::Write;
+    let mut body = String::from("BEGIN:VEVENT\r\nDTSTART:20261210T090000Z\r\nSUMMARY:first\r\n");
+    // VCALENDAR(1) + VEVENT(2) + 14 層 FILLER = 16 層正好滿；之後的 BEGIN 皆超標。
+    for i in 0..14 {
+        let _ = write!(body, "BEGIN:FILLER{i}\r\n");
+    }
+    body.push_str("BEGIN:VTIMEZONE\r\nTZID:Asia/Taipei\r\nEND:VTIMEZONE\r\n");
+    body.push_str("BEGIN:VEVENT\r\nDTSTART:20261211T090000Z\r\nSUMMARY:second\r\nEND:VEVENT\r\n");
+    for i in (0..14).rev() {
+        let _ = write!(body, "END:FILLER{i}\r\n");
+    }
+    body.push_str("END:VEVENT\r\n");
+    let events = parse(&body);
+    let titles: Vec<&str> = events.iter().map(|e| e.title.as_str()).collect();
+    assert_eq!(titles, ["first"]);
+}

@@ -47,7 +47,7 @@ impl FileLock {
                     if err.kind() == io::ErrorKind::AlreadyExists
                         || err.kind() == io::ErrorKind::PermissionDenied =>
                 {
-                    // Windows 上鎖檔正被刪除時可能回報存取被拒；兩者都視為「暫時被占用」
+                    // Windows 上鎖檔正被刪除時可能回報存取被拒；兩者都視為「暫時被佔用」
                     if is_stale(path, stale_after) {
                         let _ = fs::remove_file(path);
                         continue;

@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 /// - v2：首次啟動引導標記、小工具堆疊組。
 /// - v3：`enabled_widgets` 改為**明確清單**（空陣列就是「一個都不顯示」，不再代表「全部啟用」），
 ///   並新增 `removed_bundled`（使用者移除的內建小工具，可還原）。
-pub const LAYOUT_SCHEMA_VERSION: u32 = 3;
+pub(crate) const LAYOUT_SCHEMA_VERSION: u32 = 3;
 
 /// 同格小工具堆疊組（Smart Stack，`FP-31`）：同尺寸的實例疊在同一個位置，桌面上只載入最上面的一個，
 /// 以滾輪切換。成員為實例鍵（`套件 ID` 或 `套件 ID#n`）。
@@ -137,6 +137,12 @@ pub struct PersistedLayout {
     /// 依多螢幕拓撲指紋儲存的小工具網格配置表
     #[serde(default)]
     pub monitor_layouts: HashMap<String, Vec<WidgetPlacement>>,
+    /// 目前不在桌面上的小工具位置（依實例鍵索引）：停用、解除安裝時位置搬進這裡，
+    /// 位置隨 id 走、不隨啟用清單——重新啟用、解除安裝後復原或重新安裝時由生成端
+    /// 找回原位；小工具回到桌面後其條目清除（見宿主 [`Self::monitor_layouts`] 的合併邏輯）。
+    /// 舊版版面檔沒有此欄位時視為空（向後相容）。
+    #[serde(default)]
+    pub dormant_placements: HashMap<String, WidgetPlacement>,
     /// 是否啟用 macOS Sonoma 行為：前景開啟應用程式視窗時自動柔和單色化小工具，回到桌面即恢復鮮明（`SC-16a`）
     #[serde(default)]
     pub sonoma_fade: bool,
@@ -191,6 +197,7 @@ impl Default for PersistedLayout {
             widget_sizes: HashMap::new(),
             widget_prefs: WidgetPreferences::default(),
             monitor_layouts: HashMap::new(),
+            dormant_placements: HashMap::new(),
             sonoma_fade: false,
             accent_follows_system: true,
             onboarding_completed: false,
@@ -261,7 +268,8 @@ pub use deskkit_common::resolve_effective_theme;
 
 /// 產生穩定螢幕拓撲指紋（結合工作區邏輯解析度與螢幕識別字串）。
 #[must_use]
-pub fn build_monitor_fingerprint(width: i32, height: i32, dpi: u32) -> String {
+#[allow(dead_code)]
+pub(crate) fn build_monitor_fingerprint(width: i32, height: i32, dpi: u32) -> String {
     let scale_pct = (u64::from(dpi.max(48)) * 100) / 96;
     format!("primary-{width}x{height}-{scale_pct}pct")
 }
@@ -308,7 +316,7 @@ pub fn load_layout_checked(path: &Path) -> (PersistedLayout, bool) {
 
 /// 解析並執行向前相容之佈局 Schema 遷移（支援 v1／v2 → v3，並拒絕不支援的未來版本）。
 #[must_use]
-pub fn parse_and_migrate_layout(raw: &str) -> Option<PersistedLayout> {
+pub(crate) fn parse_and_migrate_layout(raw: &str) -> Option<PersistedLayout> {
     let mut parsed = serde_json::from_str::<PersistedLayout>(raw).ok()?;
     match parsed.schema_version {
         1 | 2 => {

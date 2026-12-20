@@ -61,7 +61,7 @@ const SCALE_QUANTUM: f32 = 8.0;
 
 /// 把任意縮放比量化成最接近的 `1/8` 倍數（下限 `0.5`）。
 #[must_use]
-pub fn quantize_scale(scale: f32) -> f32 {
+pub(crate) fn quantize_scale(scale: f32) -> f32 {
     let safe = if scale.is_finite() { scale } else { 1.0 };
     ((safe * SCALE_QUANTUM).round() / SCALE_QUANTUM).max(0.5)
 }
@@ -72,7 +72,7 @@ pub fn quantize_scale(scale: f32) -> f32 {
 ///
 /// 網格、視窗尺寸、繪製與點擊換算一律使用這個值，三者才會一致。
 #[must_use]
-pub fn effective_scale_for_monitor(work_area: RectI32, dpi_scale: f32) -> f32 {
+pub(crate) fn effective_scale_for_monitor(work_area: RectI32, dpi_scale: f32) -> f32 {
     let base_scale = if dpi_scale.is_finite() {
         dpi_scale.max(0.5)
     } else {
@@ -355,7 +355,7 @@ impl GridConfig {
 /// `col + span <= cols`（與 [`GridConfig::snap_to_work_area`] 的邊界一致）。版面匯出與螢幕對應
 /// （`R-27`）以它描述每個螢幕的網格大小，不記錄解析度或裝置名稱。
 #[must_use]
-pub fn grid_extent(work_area: RectI32, cfg: GridConfig) -> (i32, i32) {
+pub(crate) fn grid_extent(work_area: RectI32, cfg: GridConfig) -> (i32, i32) {
     let step = (cfg.cell_px + cfg.gap_px).max(1);
     let usable = |len: i32| ((len - 2 * cfg.margin_px + cfg.gap_px) / step).max(0);
     (usable(work_area.width), usable(work_area.height))
@@ -363,7 +363,8 @@ pub fn grid_extent(work_area: RectI32, cfg: GridConfig) -> (i32, i32) {
 
 /// 即時拖移防碰撞解算：阻止小工具覆蓋桌面圖示或其他小工具，並沿無阻礙軸順滑側移。
 #[must_use]
-pub fn resolve_drag_position(
+#[allow(dead_code)]
+pub(crate) fn resolve_drag_position(
     proposed: RectI32,
     current: RectI32,
     obstacles: &[RectI32],

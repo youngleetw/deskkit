@@ -124,7 +124,7 @@ pub fn next_free_index(used: impl IntoIterator<Item = u16>) -> Option<u16> {
     (2..=MAX_INSTANCES_PER_WIDGET).find(|n| !used.contains(n))
 }
 
-/// 同一小工具已占用的實例數：第一個實例的位置永遠保留（停用時也保留它的設定），再加上啟用中的
+/// 同一小工具已佔用的實例數：第一個實例的位置永遠保留（停用時也保留它的設定），再加上啟用中的
 /// 其他實例。管理中心與桌面右鍵選單共用這個規則判斷是否已達 [`MAX_INSTANCES_PER_WIDGET`]。
 #[must_use]
 pub fn slots_in_use<'a>(enabled_keys: impl IntoIterator<Item = &'a str>, package: &str) -> usize {

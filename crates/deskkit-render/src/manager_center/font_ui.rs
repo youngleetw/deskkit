@@ -645,190 +645,194 @@ pub unsafe fn paint_global_font_group(
 
     let card_h = ROW_H_CAPTION + pills_row_h + ROW_H_CAPTION + imported_h + links_row_h;
 
-    // SAFETY: 呼叫端確保位於有效繪製階段。
-    let result = unsafe {
-        let mut cur_y = page.group_header("小工具字型", y)?;
-        page.card(cur_y, card_h)?;
+    // 以閉包捕捉繪製結果：`?` 的錯誤傳入閉包的 Result，而非直接從函式返回
+    // 而跳過下方的 specimen 還原（對照 tone_ui 的正確模式）。
+    let result = (|| -> Result<f32, RenderError> {
+        // SAFETY: 呼叫端確保位於有效繪製階段。
+        unsafe {
+            let mut cur_y = page.group_header("小工具字型", y)?;
+            page.card(cur_y, card_h)?;
 
-        // 列 1：目前字型 + 右側以該字型繪製的字樣（純文字，不是按鈕）
-        let specimen_max = SPECIMEN_MAX_W.min(inner_w * 0.45);
-        let specimen_w = match fonts {
-            Some(fonts) => draw_font_specimen(
-                page,
-                fonts,
-                &selected_family,
-                right,
-                cur_y + ROW_H_CAPTION * 0.5,
-                specimen_max,
-            )?,
-            None => 0.0,
-        };
-        page.row_label(
-            cur_y,
-            ROW_H_CAPTION,
-            right - specimen_w - 16.0,
-            "目前字型",
-            &caption,
-            page.colors.text_secondary,
-        )?;
-        cur_y += ROW_H_CAPTION;
-
-        // 列 2：字型選項（單選）
-        page.divider(cur_y)?;
-        draw_font_pill_block(
-            page,
-            ui,
-            fonts,
-            &font_pills,
-            &font_rel,
-            inner_left,
-            cur_y + PILL_BLOCK_PAD_Y,
-        )?;
-        cur_y += pills_row_h;
-
-        // 列 3：已匯入的字型（標題列 + 匯入按鈕；其下為內縮子項，各自附該字型「Aa」與移除按鈕）
-        page.divider(cur_y)?;
-        let import_rect = page.button_right(
-            right,
-            cur_y,
-            ROW_H_CAPTION,
-            "匯入字型…",
-            ButtonKind::Normal,
-            ui.hovered == Some(HitId::ImportFontFile),
-        )?;
-        ui.hits.push(HitZone {
-            id: HitId::ImportFontFile,
-            rect: import_rect,
-        });
-        page.row_label(
-            cur_y,
-            ROW_H_CAPTION,
-            import_rect.left - 12.0,
-            "已匯入的字型",
-            if imported_rows.is_empty() {
-                "支援 .ttf、.otf、.ttc，不會安裝到 Windows"
-            } else {
-                "只供 DeskKit 使用，不會安裝到 Windows"
-            },
-            page.colors.text_secondary,
-        )?;
-        cur_y += ROW_H_CAPTION;
-        for (file_name, family, status) in imported_rows {
-            // 內縮分隔線強化父子層次（Apple 系統設定階層風格）
-            let line = D2D_RECT_F {
-                left: inner_left + IMPORTED_INDENT_X,
-                top: cur_y,
-                right: page.x1 - CARD_PAD,
-                bottom: cur_y + 1.0,
+            // 列 1：目前字型 + 右側以該字型繪製的字樣（純文字，不是按鈕）
+            let specimen_max = SPECIMEN_MAX_W.min(inner_w * 0.45);
+            let specimen_w = match fonts {
+                Some(fonts) => draw_font_specimen(
+                    page,
+                    fonts,
+                    &selected_family,
+                    right,
+                    cur_y + ROW_H_CAPTION * 0.5,
+                    specimen_max,
+                )?,
+                None => 0.0,
             };
-            page.ctx
-                .FillRectangle(&raw const line, &solid(page.ctx, page.colors.hairline)?);
-
-            let hit = HitId::RemoveImportedFont(file_name);
-            let remove_rect = page.button_right(
-                right,
+            page.row_label(
                 cur_y,
                 ROW_H_CAPTION,
-                "移除",
-                ButtonKind::Destructive,
-                ui.hovered.as_ref() == Some(&hit),
-            )?;
-            ui.hits.push(HitZone {
-                id: hit,
-                rect: remove_rect,
-            });
-            let badge_left = inner_left + IMPORTED_INDENT_X;
-            draw_imported_aa_badge(
-                page,
-                fonts,
-                &family,
-                badge_left,
-                cur_y + ROW_H_CAPTION * 0.5,
-            )?;
-            let text_left = badge_left + AA_BADGE_W + AA_BADGE_GAP;
-            let text_right = (remove_rect.left - 12.0).max(text_left + 40.0);
-            draw_ui_text(
-                page.ctx,
-                page.dwrite(),
-                &family,
-                13.0,
-                400,
-                D2D_RECT_F {
-                    left: text_left,
-                    top: cur_y + 8.0,
-                    right: text_right,
-                    bottom: cur_y + 27.0,
-                },
-                page.colors.text_primary,
-                0,
-            )?;
-            draw_ui_text(
-                page.ctx,
-                page.dwrite(),
-                &status,
-                11.5,
-                400,
-                D2D_RECT_F {
-                    left: text_left,
-                    top: cur_y + 27.0,
-                    right: text_right,
-                    bottom: cur_y + 44.0,
-                },
+                right - specimen_w - 16.0,
+                "目前字型",
+                &caption,
                 page.colors.text_secondary,
-                0,
             )?;
             cur_y += ROW_H_CAPTION;
-        }
 
-        // 列 4：取得更多字型…（預設收合為一列，點擊展開精選開源字型官方下載連結）
-        if !links.is_empty() {
+            // 列 2：字型選項（單選）
             page.divider(cur_y)?;
-            let toggle_hit = HitId::ToggleFontLinks;
-            let toggle_label = if links_expanded { "收合" } else { "展開" };
-            let toggle_rect = page.button_right(
+            draw_font_pill_block(
+                page,
+                ui,
+                fonts,
+                &font_pills,
+                &font_rel,
+                inner_left,
+                cur_y + PILL_BLOCK_PAD_Y,
+            )?;
+            cur_y += pills_row_h;
+
+            // 列 3：已匯入的字型（標題列 + 匯入按鈕；其下為內縮子項，各自附該字型「Aa」與移除按鈕）
+            page.divider(cur_y)?;
+            let import_rect = page.button_right(
                 right,
                 cur_y,
                 ROW_H_CAPTION,
-                toggle_label,
+                "匯入字型…",
                 ButtonKind::Normal,
-                ui.hovered.as_ref() == Some(&toggle_hit),
+                ui.hovered == Some(HitId::ImportFontFile),
             )?;
             ui.hits.push(HitZone {
-                id: toggle_hit,
-                rect: D2D_RECT_F {
-                    left: page.x0,
-                    top: cur_y,
-                    right: page.x1,
-                    bottom: cur_y + ROW_H_CAPTION,
-                },
+                id: HitId::ImportFontFile,
+                rect: import_rect,
             });
             page.row_label(
                 cur_y,
                 ROW_H_CAPTION,
-                toggle_rect.left - 12.0,
-                "取得更多字型…",
-                if links_expanded {
-                    "帶「↓」可應用程式內一鍵下載（SHA-256 校驗自動匯入）；其餘開啟官網下載頁"
+                import_rect.left - 12.0,
+                "已匯入的字型",
+                if imported_rows.is_empty() {
+                    "支援 .ttf、.otf、.ttc，不會安裝到 Windows"
                 } else {
-                    "一鍵下載或檢視精選開源字型官方來源"
+                    "只供 DeskKit 使用，不會安裝到 Windows"
                 },
                 page.colors.text_secondary,
             )?;
-            if links_expanded {
-                draw_link_block(
-                    page,
-                    ui,
-                    &links,
-                    &link_rel,
-                    inner_left,
-                    cur_y + ROW_H_CAPTION - 6.0,
-                )?;
-            }
-            cur_y += links_row_h;
-        }
+            cur_y += ROW_H_CAPTION;
+            for (file_name, family, status) in imported_rows {
+                // 內縮分隔線強化父子層次（Apple 系統設定階層風格）
+                let line = D2D_RECT_F {
+                    left: inner_left + IMPORTED_INDENT_X,
+                    top: cur_y,
+                    right: page.x1 - CARD_PAD,
+                    bottom: cur_y + 1.0,
+                };
+                page.ctx
+                    .FillRectangle(&raw const line, &solid(page.ctx, page.colors.hairline)?);
 
-        Ok(cur_y)
-    };
+                let hit = HitId::RemoveImportedFont(file_name);
+                let remove_rect = page.button_right(
+                    right,
+                    cur_y,
+                    ROW_H_CAPTION,
+                    "移除",
+                    ButtonKind::Destructive,
+                    ui.hovered.as_ref() == Some(&hit),
+                )?;
+                ui.hits.push(HitZone {
+                    id: hit,
+                    rect: remove_rect,
+                });
+                let badge_left = inner_left + IMPORTED_INDENT_X;
+                draw_imported_aa_badge(
+                    page,
+                    fonts,
+                    &family,
+                    badge_left,
+                    cur_y + ROW_H_CAPTION * 0.5,
+                )?;
+                let text_left = badge_left + AA_BADGE_W + AA_BADGE_GAP;
+                let text_right = (remove_rect.left - 12.0).max(text_left + 40.0);
+                draw_ui_text(
+                    page.ctx,
+                    page.dwrite(),
+                    &family,
+                    13.0,
+                    400,
+                    D2D_RECT_F {
+                        left: text_left,
+                        top: cur_y + 8.0,
+                        right: text_right,
+                        bottom: cur_y + 27.0,
+                    },
+                    page.colors.text_primary,
+                    0,
+                )?;
+                draw_ui_text(
+                    page.ctx,
+                    page.dwrite(),
+                    &status,
+                    11.5,
+                    400,
+                    D2D_RECT_F {
+                        left: text_left,
+                        top: cur_y + 27.0,
+                        right: text_right,
+                        bottom: cur_y + 44.0,
+                    },
+                    page.colors.text_secondary,
+                    0,
+                )?;
+                cur_y += ROW_H_CAPTION;
+            }
+
+            // 列 4：取得更多字型…（預設收合為一列，點擊展開精選開源字型官方下載連結）
+            if !links.is_empty() {
+                page.divider(cur_y)?;
+                let toggle_hit = HitId::ToggleFontLinks;
+                let toggle_label = if links_expanded { "收合" } else { "展開" };
+                let toggle_rect = page.button_right(
+                    right,
+                    cur_y,
+                    ROW_H_CAPTION,
+                    toggle_label,
+                    ButtonKind::Normal,
+                    ui.hovered.as_ref() == Some(&toggle_hit),
+                )?;
+                ui.hits.push(HitZone {
+                    id: toggle_hit,
+                    rect: D2D_RECT_F {
+                        left: page.x0,
+                        top: cur_y,
+                        right: page.x1,
+                        bottom: cur_y + ROW_H_CAPTION,
+                    },
+                });
+                page.row_label(
+                    cur_y,
+                    ROW_H_CAPTION,
+                    toggle_rect.left - 12.0,
+                    "取得更多字型…",
+                    if links_expanded {
+                        "帶「↓」可應用程式內一鍵下載（SHA-256 校驗自動匯入）；其餘開啟官網下載頁"
+                    } else {
+                        "一鍵下載或檢視精選開源字型官方來源"
+                    },
+                    page.colors.text_secondary,
+                )?;
+                if links_expanded {
+                    draw_link_block(
+                        page,
+                        ui,
+                        &links,
+                        &link_rel,
+                        inner_left,
+                        cur_y + ROW_H_CAPTION - 6.0,
+                    )?;
+                }
+                cur_y += links_row_h;
+            }
+
+            Ok(cur_y)
+        }
+    })();
     ui.specimen_fonts = specimen;
     result
 }

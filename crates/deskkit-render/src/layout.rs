@@ -141,6 +141,19 @@ pub enum PrimitiveKind {
         /// 選配弧線寬度 (DIP)
         stroke_width: Option<f32>,
     },
+    /// 類比時鐘表面（圓形表盤與時／分／秒指針）
+    AnalogClock {
+        /// 目前小時（0..=23，本地時區）
+        hour: u8,
+        /// 目前分鐘（0..=59，本地時區）
+        minute: u8,
+        /// 目前秒數（0..=59，本地時區）
+        second: u8,
+        /// 是否顯示秒針（false 時分針隨秒數平滑移動）
+        show_seconds: bool,
+        /// 極簡表面：省略刻度與數字，僅保留外環、指針與中心軸
+        minimal_face: bool,
+    },
     /// 橫條進度條
     ProgressBar {
         /// 標籤
@@ -201,32 +214,41 @@ pub enum PrimitiveKind {
         /// 圓角半徑 (DIP)
         corner_radius: f32,
     },
+    /// 拖曳調整滑桿（Apple 風格軌道＋填充＋圓形旋鈕）
+    Slider {
+        /// 動作 ID
+        action_id: String,
+        /// 目前值比例 (`0.0..=1.0`)
+        ratio: f32,
+        /// 填充段語意色
+        color: SemanticColor,
+    },
 }
 
 /// 單一視窗的按需重繪快取（支援 WIT 0.2 扁平節點 Diff，確保靜止畫面 0 FPS）。
 #[derive(Debug, Default)]
 pub struct FrameDiffCache {
     last_nodes: Option<Vec<FlatUiNode>>,
-    last_dims: (u32, u32),
+    /// 上一幀尺寸 (DIP)；`dip_dimensions` 為確定性 const 計算，直接以 f32 精確比較，
+    /// 避免小數縮放下 <0.5 DIP 的真實調整被整數捨入掩蓋。
+    last_dims: (f32, f32),
 }
 
 impl FrameDiffCache {
     /// 判斷扁平化節點與尺寸是否與上一幀相同；相同則回傳 `false` 跳過重繪。
     #[must_use]
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn needs_redraw_flat(
         &mut self,
         nodes: &[FlatUiNode],
         width_dip: f32,
         height_dip: f32,
     ) -> bool {
-        let dims = (width_dip.round() as u32, height_dip.round() as u32);
-        let unchanged =
-            self.last_dims == dims && self.last_nodes.as_deref().is_some_and(|prev| prev == nodes);
+        let unchanged = self.last_dims == (width_dip, height_dip)
+            && self.last_nodes.as_deref().is_some_and(|prev| prev == nodes);
         if unchanged {
             return false;
         }
-        self.last_dims = dims;
+        self.last_dims = (width_dip, height_dip);
         self.last_nodes = Some(nodes.to_vec());
         true
     }
@@ -240,7 +262,7 @@ impl FrameDiffCache {
 }
 
 /// 可重用 `TaffyTree` 排版引擎（每幀呼叫 `clear()` 重用內部緩衝，零反覆配置）。
-pub struct LayoutEngine {
+pub(crate) struct LayoutEngine {
     tree: TaffyTree<Option<PrimitiveKind>>,
     memo: Vec<LayoutMemoEntry>,
     memo_cursor: usize,
@@ -259,9 +281,9 @@ struct LayoutMemoEntry {
     leaf_nodes: Vec<usize>,
 }
 
-/// 判斷兩個節點是否「排版等價」：除儀表／進度條的 `ratio` 外完全相同。
+/// 判斷兩個節點是否「排版等價」：除儀表／進度條的 `ratio` 與時鐘時間分量外完全相同。
 ///
-/// `ratio` 只影響弧線與填色長度，不影響任何節點的位置或尺寸。
+/// `ratio` 只影響弧線與填色長度、時鐘分量只影響指針角度，皆不影響任何節點的位置或尺寸。
 fn layout_equivalent(a: &FlatUiNode, b: &FlatUiNode) -> bool {
     if a.id != b.id || a.parent != b.parent || a.style != b.style {
         return false;
@@ -317,6 +339,19 @@ fn layout_equivalent(a: &FlatUiNode, b: &FlatUiNode) -> bool {
                 ..
             },
         ) => la == lb && va == vb && ca == cb,
+        (FlatNodeKind::AnalogClock { .. }, FlatNodeKind::AnalogClock { .. }) => true,
+        (
+            FlatNodeKind::Slider {
+                action_id: aa,
+                color: ca,
+                ..
+            },
+            FlatNodeKind::Slider {
+                action_id: ab,
+                color: cb,
+                ..
+            },
+        ) => aa == ab && ca == cb,
         (ka, kb) => ka == kb,
     }
 }
@@ -344,7 +379,7 @@ fn leaf_node_order(nodes: &[FlatUiNode]) -> Vec<usize> {
     out
 }
 
-/// 把節點目前的儀表比例回填到快取的原語複本。
+/// 把節點目前的儀表比例與時鐘時間回填到快取的原語複本。
 fn patch_gauge_ratios(
     primitives: &mut [DrawPrimitive],
     leaf_nodes: &[usize],
@@ -363,7 +398,32 @@ fn patch_gauge_ratios(
             | (
                 PrimitiveKind::ProgressBar { ratio, .. },
                 FlatNodeKind::ProgressBar { ratio: live, .. },
-            ) => *ratio = live.clamp(0.0, 1.0),
+            )
+            | (PrimitiveKind::Slider { ratio, .. }, FlatNodeKind::Slider { ratio: live, .. }) => {
+                *ratio = live.clamp(0.0, 1.0);
+            }
+            (
+                PrimitiveKind::AnalogClock {
+                    hour,
+                    minute,
+                    second,
+                    show_seconds,
+                    minimal_face,
+                },
+                FlatNodeKind::AnalogClock {
+                    hour: live_hour,
+                    minute: live_minute,
+                    second: live_second,
+                    show_seconds: live_show,
+                    minimal_face: live_minimal,
+                },
+            ) => {
+                *hour = *live_hour;
+                *minute = *live_minute;
+                *second = *live_second;
+                *show_seconds = *live_show;
+                *minimal_face = *live_minimal;
+            }
             _ => {}
         }
     }
@@ -822,6 +882,38 @@ impl LayoutEngine {
                     )
                     .map_err(|e| RenderError::Layout(format!("{e:?}")))
             }
+            FlatNodeKind::AnalogClock {
+                hour,
+                minute,
+                second,
+                show_seconds,
+                minimal_face,
+            } => {
+                let style = Style {
+                    flex_grow: 1.0,
+                    size: Size {
+                        width: auto(),
+                        height: percent(1.0_f32),
+                    },
+                    min_size: Size {
+                        width: length(64.0_f32),
+                        height: length(64.0_f32),
+                    },
+                    ..Style::DEFAULT
+                };
+                self.tree
+                    .new_leaf_with_context(
+                        style,
+                        Some(PrimitiveKind::AnalogClock {
+                            hour: (*hour).min(23),
+                            minute: (*minute).min(59),
+                            second: (*second).min(59),
+                            show_seconds: *show_seconds,
+                            minimal_face: *minimal_face,
+                        }),
+                    )
+                    .map_err(|e| RenderError::Layout(format!("{e:?}")))
+            }
             FlatNodeKind::ProgressBar {
                 label,
                 ratio,
@@ -1080,6 +1172,39 @@ impl LayoutEngine {
                     )
                     .map_err(|e| RenderError::Layout(format!("{e:?}")))
             }
+            FlatNodeKind::Slider {
+                action_id,
+                ratio,
+                color,
+            } => {
+                // Apple 風格滑桿：固定高度葉節點（保留旋鈕的垂直活動空間），寬度填滿容器
+                let style = Style {
+                    size: Size {
+                        width: if in_row { auto() } else { percent(1.0_f32) },
+                        height: length(28.0_f32),
+                    },
+                    min_size: Size {
+                        width: length(48.0_f32),
+                        height: length(28.0_f32),
+                    },
+                    flex_shrink: 0.0,
+                    ..Style::DEFAULT
+                };
+                self.tree
+                    .new_leaf_with_context(
+                        style,
+                        Some(PrimitiveKind::Slider {
+                            action_id: action_id.clone(),
+                            ratio: if ratio.is_finite() {
+                                ratio.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            },
+                            color: *color,
+                        }),
+                    )
+                    .map_err(|e| RenderError::Layout(format!("{e:?}")))
+            }
         }
     }
 }
@@ -1264,14 +1389,17 @@ fn collect_primitives(
 #[must_use]
 pub fn hit_test_action(primitives: &[DrawPrimitive], x_dip: f32, y_dip: f32) -> Option<&str> {
     for prim in primitives.iter().rev() {
-        if let PrimitiveKind::Button { action_id, .. } = &prim.kind {
-            if x_dip >= prim.x
-                && x_dip <= prim.x + prim.width
-                && y_dip >= prim.y
-                && y_dip <= prim.y + prim.height
-            {
-                return Some(action_id.as_str());
-            }
+        let (PrimitiveKind::Button { action_id, .. } | PrimitiveKind::Slider { action_id, .. }) =
+            &prim.kind
+        else {
+            continue;
+        };
+        if x_dip >= prim.x
+            && x_dip <= prim.x + prim.width
+            && y_dip >= prim.y
+            && y_dip <= prim.y + prim.height
+        {
+            return Some(action_id.as_str());
         }
     }
     None
@@ -1320,7 +1448,8 @@ pub struct LayoutIssue {
 ///
 /// `measurer` 必須與排版時使用的量測器相同，才能判斷文字的自然寬度是否超過配置寬度。
 #[must_use]
-pub fn audit_primitives(
+#[allow(dead_code)]
+pub(crate) fn audit_primitives(
     primitives: &[DrawPrimitive],
     width_dip: f32,
     height_dip: f32,
@@ -1332,7 +1461,7 @@ pub fn audit_primitives(
 /// 同 [`audit_primitives`]，另外檢查內容是否吃進卡片根節點的內距 `padding_dip`。
 #[must_use]
 #[allow(clippy::too_many_lines)]
-pub fn audit_primitives_with_padding(
+pub(crate) fn audit_primitives_with_padding(
     primitives: &[DrawPrimitive],
     width_dip: f32,
     height_dip: f32,
@@ -1353,7 +1482,9 @@ pub fn audit_primitives_with_padding(
             PrimitiveKind::Divider { .. } => "分隔線".to_string(),
             PrimitiveKind::Sparkline { .. } => "走勢圖".to_string(),
             PrimitiveKind::Button { action_id, .. } => format!("按鈕 {action_id}"),
+            PrimitiveKind::Slider { action_id, .. } => format!("滑桿 {action_id}"),
             PrimitiveKind::Image { asset_id, .. } => format!("圖片 {asset_id}"),
+            PrimitiveKind::AnalogClock { .. } => "類比時鐘".to_string(),
         };
         if prim.x < -EPS
             || prim.y < -EPS
@@ -1508,7 +1639,8 @@ pub fn looks_like_widget_self_truncation(text: &str) -> bool {
 ///
 /// # Errors
 /// 排版失敗時回傳 [`RenderError::Layout`]。
-pub fn compute_layout(
+#[allow(dead_code)]
+pub(crate) fn compute_layout(
     root: &UiNode,
     width_dip: f32,
     height_dip: f32,
@@ -1815,5 +1947,172 @@ mod tests {
         assert!(cache.needs_redraw(&frame_a, 160.0, 160.0));
         assert!(!cache.needs_redraw(&frame_a, 160.0, 160.0));
         assert!(cache.needs_redraw(&frame_b, 160.0, 160.0));
+    }
+
+    fn ring_fixture_text(content: &str, size: f32) -> UiNode {
+        UiNode::Text {
+            content: content.into(),
+            size,
+            weight: 500,
+            color: deskkit_common::SemanticColor::Secondary,
+            tabular_nums: true,
+            ellipsis: true,
+        }
+    }
+
+    fn ring_fixture_ring(stroke: f32, value_size: f32) -> UiNode {
+        UiNode::RingGauge {
+            label: String::new(),
+            ratio: 0.5,
+            value_text: "50%".into(),
+            color: deskkit_common::SemanticColor::Success,
+        }
+        .with_stroke_width(stroke)
+        .with_value_font_size(value_size)
+    }
+
+    /// gpu-monitor large：VStack{gap8,padding16}[標題列, ring]
+    fn ring_fixture_gpu_large() -> UiNode {
+        UiNode::VStack {
+            gap: 8.0,
+            padding: 16.0,
+            children: vec![
+                UiNode::HStack {
+                    gap: 8.0,
+                    padding: 0.0,
+                    children: vec![
+                        ring_fixture_text("顯卡", 13.0),
+                        UiNode::Spacer,
+                        ring_fixture_text("62°C", 11.0),
+                    ],
+                },
+                ring_fixture_ring(10.5, 32.0),
+            ],
+        }
+    }
+
+    /// gpu-monitor xlarge：HStack{gap16,padding16}[左欄, 分隔, 右欄]
+    fn ring_fixture_gpu_xlarge() -> UiNode {
+        UiNode::HStack {
+            gap: 16.0,
+            padding: 16.0,
+            children: vec![
+                UiNode::VStack {
+                    gap: 8.0,
+                    padding: 0.0,
+                    children: vec![
+                        UiNode::HStack {
+                            gap: 8.0,
+                            padding: 0.0,
+                            children: vec![
+                                ring_fixture_text("顯卡", 13.0),
+                                UiNode::Spacer,
+                                ring_fixture_text("62°C", 11.0),
+                            ],
+                        },
+                        ring_fixture_ring(11.0, 34.0),
+                    ],
+                },
+                UiNode::v_divider(),
+                UiNode::VStack {
+                    gap: 8.0,
+                    padding: 0.0,
+                    children: vec![
+                        ring_fixture_text("60 秒走勢", 11.0),
+                        ring_fixture_text("引擎負載", 12.0),
+                    ],
+                },
+            ],
+        }
+    }
+
+    /// pomodoro large：VStack{gap16,padding16}[標題列, VStack{padding6}[ring], 控制列]
+    fn ring_fixture_pomo_large() -> UiNode {
+        UiNode::VStack {
+            gap: 16.0,
+            padding: 16.0,
+            children: vec![
+                UiNode::HStack {
+                    gap: 6.0,
+                    padding: 0.0,
+                    children: vec![ring_fixture_text("番茄鐘", 13.0), UiNode::Spacer],
+                },
+                UiNode::VStack {
+                    gap: 0.0,
+                    padding: 6.0,
+                    children: vec![ring_fixture_ring(11.0, 36.0)],
+                },
+                UiNode::HStack {
+                    gap: 12.0,
+                    padding: 0.0,
+                    children: vec![
+                        UiNode::Spacer,
+                        ring_fixture_text("開始", 13.0),
+                        UiNode::Spacer,
+                    ],
+                },
+            ],
+        }
+    }
+
+    /// pomodoro xlarge：HStack{gap20,padding16}[左欄 ring, 分隔, 右欄]
+    fn ring_fixture_pomo_xlarge() -> UiNode {
+        UiNode::HStack {
+            gap: 20.0,
+            padding: 16.0,
+            children: vec![
+                UiNode::VStack {
+                    gap: 0.0,
+                    padding: 4.0,
+                    children: vec![ring_fixture_ring(12.0, 42.0)],
+                },
+                UiNode::v_divider(),
+                UiNode::VStack {
+                    gap: 10.0,
+                    padding: 0.0,
+                    children: vec![
+                        ring_fixture_text("專注階段", 13.0),
+                        ring_fixture_text("第 1 輪 / 共 4 輪", 12.0),
+                        ring_fixture_text("今日完成 3 輪", 12.0),
+                    ],
+                },
+            ],
+        }
+    }
+
+    /// §6.1／§9.2 圓環線寬護欄：以gpu-monitor與番茄鐘的實際容器幾何為樣本，
+    /// 斷言「線寬／環徑」落在輕量帶（3%–10%）。§6.1 建議 8%–10% 且目標是「避免笨重」，
+    /// §9.2 以 GPU 小工具的輕量風格為磁碟／系統環的基準；任何版面改動讓環徑膨脹而線寬
+    /// 未與時調整、或線寬被改厚超出帶寬，都會在此失敗。
+    #[test]
+    fn ring_gauge_strokes_stay_light() {
+        let trees = [
+            ring_fixture_gpu_large(),
+            ring_fixture_gpu_xlarge(),
+            ring_fixture_pomo_large(),
+            ring_fixture_pomo_xlarge(),
+        ];
+        // (名称, 樹索引, 寬, 高, 線寬)：線寬與各小工具 `with_stroke_width` 的現行值一致。
+        let cases: [(&str, usize, f32, f32, f32); 4] = [
+            ("gpu_large", 0, 336.0, 336.0, 10.5),
+            ("gpu_xlarge", 1, 512.0, 336.0, 11.0),
+            ("pomo_large", 2, 336.0, 336.0, 11.0),
+            ("pomo_xlarge", 3, 512.0, 336.0, 12.0),
+        ];
+        for (name, idx, w, h, stroke) in cases {
+            let prims = compute_layout(&trees[idx], w, h).expect("layout");
+            let ring_prim = prims
+                .iter()
+                .find(|p| matches!(p.kind, PrimitiveKind::RingGauge { .. }))
+                .expect("ring primitive");
+            // 環徑取 painter 的 avail 口徑：min(寬, 高 − 標籤帶)；此處 label 為空，帶寬為 0。
+            let avail = ring_prim.width.min(ring_prim.height);
+            let ratio = stroke / avail;
+            assert!(
+                (0.03..=0.10).contains(&ratio),
+                "{name}: stroke {stroke} / avail {avail:.1} = {:.1}% 超出輕量帶 3%–10%",
+                ratio * 100.0
+            );
+        }
     }
 }

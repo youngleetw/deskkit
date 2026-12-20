@@ -201,7 +201,7 @@ impl TopProcessesWidget {
             content: Self::title_text(sort).to_string(),
             size: 13.0,
             weight: 600,
-            color: SemanticColor::Primary,
+            color: SemanticColor::Secondary,
             tabular_nums: false,
             ellipsis: true,
         }
