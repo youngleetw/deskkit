@@ -10,6 +10,8 @@ description = "數位時鐘、世界時鐘與農曆"
 author = "DeskKit Official"
 accent_color = "#FF9F0A"
 category = "time"
+family = "date-time"
+variant = "clock-lunar"
 
 [permissions]
 telemetry = []

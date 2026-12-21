@@ -10,6 +10,8 @@ description = "主音量與各輸出裝置的音量"
 author = "DeskKit Official"
 accent_color = "#636366"
 category = "life"
+family = "media-audio"
+variant = "volume-mixer"
 
 [permissions]
 telemetry = ["audio.volume"]
@@ -37,25 +39,6 @@ label = "切換輸出裝置時一併設為 Windows 預設"
 description = "在卡片上點選輸出裝置時，也把它設為 Windows 的預設播放裝置"
 type = "bool"
 default = "true"
-
-[[config]]
-key = "display_style"
-label = "顯示風格"
-description = "控制中心、混音器或快捷電源列"
-type = "choice"
-default = "control_center"
-
-[[config.options]]
-value = "control_center"
-label = "控制中心"
-
-[[config.options]]
-value = "mixer_focus"
-label = "混音器模式"
-
-[[config.options]]
-value = "power_deck"
-label = "快捷電源列"
 
 [[actions]]
 id = "refresh_devices"

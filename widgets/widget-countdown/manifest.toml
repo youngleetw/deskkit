@@ -11,6 +11,8 @@ description = "距離重要日子還有幾天；未設定日期時自動倒數�
 author = "DeskKit Official"
 accent_color = "#FF375F"
 category = "time"
+family = "date-time"
+variant = "countdown"
 
 [permissions]
 telemetry = []

@@ -10,6 +10,8 @@ description = "專注追蹤一部裝置的電量"
 author = "DeskKit Official"
 accent_color = "#30B0C7"
 category = "power"
+family = "power-devices"
+variant = "single-device"
 
 [permissions]
 telemetry = ["power.battery", "power.wireless_devices"]

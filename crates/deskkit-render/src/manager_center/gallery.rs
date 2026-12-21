@@ -1,10 +1,10 @@
-//! 小工具庫與側邊欄的純邏輯（不呼叫任何 Win32 API）：搜尋篩選、側邊欄分組排序、
+//! 小工具庫與側邊欄的純邏輯（不呼叫任何 Win32 API）：搜尋篩選、側邊欄視圖排序、
 //! 小工具庫版面計算，以及縮圖快取的鍵與失效規則。
 //!
 //! - **搜尋**：比對名稱、說明與套件 ID，不分大小寫；查詢以空白分成多個詞，每個詞都要比對得到
 //!   （全形、半形與繁體中文照字面比對）。
-//! - **側邊欄**：「顯示中」（使用者已啟用）在前、「未顯示」在後，各自依顯示名稱排序；排序規則由呼叫端
-//!   傳入（實機為 Windows 語系排序 `CompareStringEx`，見 `collate`）。
+//! - **側邊欄**：雙視圖——「桌面中」列已啟用的實例（依家族順序 → 款式順序 → 顯示名排序），
+//!   「小工具庫」列官方家族（有第三方實例時附加「未分類」）；排序規則由呼叫端傳入（見 `collate`）。
 //! - **小工具庫版面**：每個套件一個區塊；區塊內依支援尺寸由小到大排列實際比例的縮圖，放不下時換行，
 //!   同一列的縮圖底部對齊，尺寸名稱因此在同一條基線上。
 //! - **縮圖快取**：鍵包含套件 ID、尺寸、外觀（主題與高對比系統色）、設定內容、套件內容標記與縮放比；
@@ -13,10 +13,14 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use deskkit_common::{
-    CustomCategory, ThemeMode, WidgetSize, WidgetToneConfig, all_category_descriptors,
+    CARD_CORNER_RADIUS_DIP, ThemeMode, WidgetSize, WidgetToneConfig,
+    family::registry::{
+        FAMILIES, FAMILY_OTHER, VARIANTS, family_of_package, search as registry_search,
+        variant_of_package,
+    },
 };
 
 use crate::focus::FocusRect;
@@ -46,8 +50,6 @@ pub const THUMB_CELL_MIN_W: f32 = 88.0;
 pub const FAILED_BODY_H: f32 = 76.0;
 /// 區塊之間的距離。
 pub const BLOCK_GAP: f32 = 12.0;
-/// 側邊欄分組小標的高度。
-pub const SIDEBAR_HEADER_H: f32 = 26.0;
 
 /// 尺寸的完整名稱（小工具庫縮圖、螢幕閱讀器朗讀）。
 #[must_use]
@@ -76,6 +78,11 @@ pub struct HoverPreviewLayout {
     pub card: FocusRect,
     /// 下方標題與提示列區域（DIP）
     pub footer: FocusRect,
+    /// 彈層外框圓角（DIP）：與內嵌卡片同心。HOST 以 `CARD_CORNER_RADIUS_DIP` 繪製實機卡片、
+    /// 依顯示比例縮小後的可見內半徑為 `CARD_CORNER_RADIUS_DIP × scale`；外徑半徑必須大於它
+    /// ＋內距（`concentric_radius` 語彙：`concentric_radius(外徑, PAD) = 內嵌半徑`），
+    /// 否則出現圓角倒置（內嵌卡片比外框允許的更圓）。
+    pub popover_radius: f32,
 }
 
 /// 計算小工具庫懸停／聚焦放大預覽彈層的位置與大小：
@@ -145,16 +152,110 @@ pub fn compute_hover_preview_layout(
         pop_x + pop_w - PAD,
         footer_top + FOOTER_H,
     );
+    // 同心圓角：外徑半徑＝內嵌卡片可見半徑（實機 24 DIP 卡片依實際顯示比例縮小）＋內距，
+    // 修復「內嵌卡片比外框更圓」的倒置（`concentric_radius(外徑, PAD) = 內嵌半徑`）
+    let popover_radius = CARD_CORNER_RADIUS_DIP * (card_w / nat_w) + PAD;
     HoverPreviewLayout {
         popover,
         card,
         footer,
+        popover_radius,
     }
 }
 
 // ---------------------------------------------------------------------------------------------
 // 搜尋
 // ---------------------------------------------------------------------------------------------
+
+/// 一次搜尋命中：對應到的家族與（若可定位）款式，以及該款式第一個已安裝實例的索引。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GallerySearchHit {
+    /// 家族 ID（無法對應官方家族者為 [`FAMILY_OTHER`] 的 `"other"`）
+    pub family_id: String,
+    /// 款式 ID（家族層級命中時為該家族的第一個款式）
+    pub variant_id: Option<String>,
+    /// 該款式第一個已安裝實例的 `ui.widgets` 索引（`None` = 未安裝）
+    pub instance: Option<usize>,
+}
+
+/// 小工具庫搜尋（聯集）：舊有名稱／說明／套件 ID／類別名稱比對
+/// ∪ 家族註冊表搜尋（家族與款式的 ID、名稱、別名，不分大小寫）。
+///
+/// - `order` 為顯示順序（`keys`／`fields` 的索引）；`fields(i)` 回傳
+///   `(名稱, 說明, 套件 ID, 類別 ID, 類別名稱)`。
+/// - 回傳 `(hits, shown)`：`hits` 供「一步定位」跳轉——註冊表命中在前（同一家族只出現一次），
+///   僅舊有比對命中者在後，以 `(家族, 款式)` 去重；`shown` 為清單應顯示的索引（聯集，依 `order`）。
+#[must_use]
+pub fn search_gallery<'a>(
+    query: &str,
+    order: &[usize],
+    keys: &[&'a str],
+    fields: impl Fn(usize) -> Option<(&'a str, &'a str, &'a str, &'a str, &'a str)>,
+) -> (Vec<GallerySearchHit>, Vec<usize>) {
+    let terms = query_terms(query);
+    // 1. 舊有比對（名稱／說明／套件 ID／類別名稱）
+    let legacy: Vec<usize> = order
+        .iter()
+        .copied()
+        .filter(|&i| {
+            fields(i).is_some_and(|(n, d, id, _ci, cn)| {
+                matches_query_with_category(&terms, n, d, id, cn)
+            })
+        })
+        .collect();
+    let mut shown: HashSet<usize> = legacy.iter().copied().collect();
+    let mut hits: Vec<GallerySearchHit> = Vec::new();
+    let mut seen: HashSet<(String, Option<String>)> = HashSet::new();
+    // 2. 家族註冊表搜尋：命中家族（附其第一個款式）或款式；一步定位用
+    for sh in registry_search(query) {
+        let variant_id = sh.variant.map(|v| v.id.to_string());
+        let instance = variant_id.as_deref().and_then(|vid| {
+            keys.iter()
+                .position(|k| variant_of_package(k).is_some_and(|v| v.id == vid))
+        });
+        // 清單另外顯示命中家族的已安裝實例（該款式）
+        if let Some(vid) = &variant_id {
+            for (i, key) in keys.iter().enumerate() {
+                if let Some((family, variant)) = family_of_package(key) {
+                    if family.id == sh.family.id && variant.id == *vid {
+                        shown.insert(i);
+                    }
+                }
+            }
+        }
+        if seen.insert((sh.family.id.to_string(), variant_id.clone())) {
+            hits.push(GallerySearchHit {
+                family_id: sh.family.id.to_string(),
+                variant_id,
+                instance,
+            });
+        }
+    }
+    // 3. 僅舊有比對命中、未被註冊表命中涵蓋者（例如第三方實例→「未分類」）附加在後
+    for &i in &legacy {
+        let Some(key) = keys.get(i).copied() else {
+            continue;
+        };
+        let (family_id, variant_id) = match family_of_package(key) {
+            Some((family, variant)) => (family.id.to_string(), Some(variant.id.to_string())),
+            None => (FAMILY_OTHER.id.to_string(), None),
+        };
+        if seen.insert((family_id.clone(), variant_id.clone())) {
+            hits.push(GallerySearchHit {
+                family_id,
+                variant_id,
+                instance: Some(i),
+            });
+        }
+    }
+    // 4. 清單依顯示順序輸出
+    let shown: Vec<usize> = order
+        .iter()
+        .copied()
+        .filter(|i| shown.contains(i))
+        .collect();
+    (hits, shown)
+}
 
 /// 把使用者輸入整理成搜尋詞：去掉頭尾空白、轉小寫、以空白切開。
 #[must_use]
@@ -217,6 +318,7 @@ pub fn filter_gallery<'a>(
 /// 小工具庫要列出的套件，依「選中類別 + 搜尋詞」雙重篩選後的結果。
 ///
 /// `fields` 回傳 `(名稱, 說明, ID, 目前類別 ID, 目前類別名稱)`。
+#[cfg(test)]
 #[must_use]
 pub fn filter_gallery_with_category<'a>(
     order: &[usize],
@@ -251,52 +353,26 @@ pub fn sorted_by_name(names: &[&str], cmp: &dyn Fn(&str, &str) -> Ordering) -> V
 // 側邊欄
 // ---------------------------------------------------------------------------------------------
 
-/// 側邊欄小工具清單的分組模式。
+/// 側邊欄小工具清單的視圖（Phase 2 資訊架構重構：家族 → 款式 → 實例）。
+///
+/// - [`SidebarView::OnDesktop`]（預設）：「桌面中」——已加入桌面的實例平鋪清單。
+/// - [`SidebarView::Library`]：「小工具庫」——官方家族清單（點擊進入家族檢視）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum SidebarGroupMode {
-    /// 依啟用狀態分組（「顯示中」／「未顯示」）
+pub enum SidebarView {
+    /// 桌面中：已啟用實例的平鋪清單（依家族順序排列；點擊→實例檢視）
     #[default]
-    Status,
-    /// 依小工具類別標籤分組（內建與使用者自訂類別）
-    Category,
-}
-
-/// 側邊欄小工具清單的分組。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SidebarGroup {
-    /// 使用者已加入桌面
-    Shown,
-    /// 未加入桌面
-    Hidden,
-}
-
-impl SidebarGroup {
-    /// 分組小標。
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Shown => "顯示中",
-            Self::Hidden => "未顯示",
-        }
-    }
-}
-
-/// 側邊欄分組小標資訊（統一支援狀態分組與類別分組）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SidebarHeader {
-    /// 顯示文字（如「顯示中」「系統監測」「工作儀表板」）
-    pub label: String,
-    /// 可選類別識別色相角（`None` 表示狀態小標或中性灰）
-    pub color_hue: Option<u16>,
+    OnDesktop,
+    /// 小工具庫：官方家族清單（點擊→家族檢視，含款式選擇）
+    Library,
 }
 
 /// 側邊欄小工具清單的一列。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarRow {
-    /// 分組小標
-    Header(SidebarHeader),
     /// 小工具（`ui.widgets` 的索引）
     Widget(usize),
+    /// 家族列（家族 ID；「小工具庫」視圖；點擊→家族檢視）
+    Family(String),
 }
 
 /// 側邊欄小工具清單的版面：每列與其相對於清單頂端的位置（未捲動）。
@@ -309,73 +385,54 @@ pub struct SidebarLayout {
 }
 
 impl SidebarLayout {
-    /// 由每個小工具的 `(顯示名稱, 是否已加入桌面)` 建立「依狀態」側邊欄版面；空的分組不顯示小標。
-    #[cfg(test)]
+    /// 依視圖建立側邊欄版面（比對規則由呼叫端注入，保持本模組零業務依賴）。
+    ///
+    /// `entries` 為每個小工具實例的 `(顯示名, 是否已加入桌面, 實例鍵)`：
+    ///
+    /// - [`SidebarView::OnDesktop`]：只列已啟用的實例，依「家族順序 → 款式順序 → 顯示名」排序
+    ///   （[`FAMILIES`] 的順序即顯示順序；無法對應官方家族的實例排最後）。無群組小標題。
+    /// - [`SidebarView::Library`]：每個官方家族一列（[`FAMILIES`] 順序，數量即
+    ///   [`official_family_count`](deskkit_common::family::registry::official_family_count)）；
+    ///   有無法對應官方家族的實例時，最後附加「未分類」列（[`FAMILY_OTHER`]）。
     #[must_use]
-    pub fn build(entries: &[(&str, bool)], cmp: &dyn Fn(&str, &str) -> Ordering) -> Self {
-        let with_cat: Vec<(&str, bool, &str)> = entries.iter().map(|&(n, e)| (n, e, "")).collect();
-        Self::build_grouped(&with_cat, SidebarGroupMode::Status, &[], cmp)
-    }
-
-    /// 由每個小工具的 `(顯示名稱, 是否已加入桌面, 目前類別 ID)` 建立側邊欄版面（支援「依狀態」與「依類別」）。
-    #[must_use]
-    pub fn build_grouped(
+    pub fn build(
         entries: &[(&str, bool, &str)],
-        mode: SidebarGroupMode,
-        custom_categories: &[CustomCategory],
+        view: SidebarView,
         cmp: &dyn Fn(&str, &str) -> Ordering,
     ) -> Self {
-        let names: Vec<&str> = entries.iter().map(|(n, _, _)| *n).collect();
-        let order = sorted_by_name(&names, cmp);
         let mut layout = Self::default();
         let mut y = 0.0_f32;
-        match mode {
-            SidebarGroupMode::Status => {
-                for (group, shown) in [(SidebarGroup::Shown, true), (SidebarGroup::Hidden, false)] {
-                    let members: Vec<usize> = order
-                        .iter()
-                        .copied()
-                        .filter(|&i| entries.get(i).is_some_and(|(_, e, _)| *e == shown))
-                        .collect();
-                    if members.is_empty() {
-                        continue;
-                    }
-                    layout.rows.push((
-                        SidebarRow::Header(SidebarHeader {
-                            label: group.label().to_string(),
-                            color_hue: None,
-                        }),
-                        y,
-                    ));
-                    y += SIDEBAR_HEADER_H;
-                    for i in members {
-                        layout.rows.push((SidebarRow::Widget(i), y));
-                        y += super::SIDEBAR_ROW_PITCH;
-                    }
+        match view {
+            SidebarView::OnDesktop => {
+                let mut order: Vec<usize> = (0..entries.len()).filter(|&i| entries[i].1).collect();
+                // 排序鍵：家族順序 → 款式順序 → 顯示名 → 原索引（無法對應家族者排最後）
+                order.sort_by(|&a, &b| {
+                    family_sort_key(entries[a].2)
+                        .cmp(&family_sort_key(entries[b].2))
+                        .then_with(|| cmp(entries[a].0, entries[b].0))
+                        .then(a.cmp(&b))
+                });
+                for i in order {
+                    layout.rows.push((SidebarRow::Widget(i), y));
+                    y += super::SIDEBAR_ROW_PITCH;
                 }
             }
-            SidebarGroupMode::Category => {
-                for desc in all_category_descriptors(custom_categories) {
-                    let members: Vec<usize> = order
-                        .iter()
-                        .copied()
-                        .filter(|&i| entries.get(i).is_some_and(|(_, _, cat)| *cat == desc.id))
-                        .collect();
-                    if members.is_empty() {
-                        continue;
-                    }
-                    layout.rows.push((
-                        SidebarRow::Header(SidebarHeader {
-                            label: desc.name,
-                            color_hue: desc.color_hue,
-                        }),
-                        y,
-                    ));
-                    y += SIDEBAR_HEADER_H;
-                    for i in members {
-                        layout.rows.push((SidebarRow::Widget(i), y));
-                        y += super::SIDEBAR_ROW_PITCH;
-                    }
+            SidebarView::Library => {
+                for family in FAMILIES {
+                    layout
+                        .rows
+                        .push((SidebarRow::Family(family.id.to_string()), y));
+                    y += super::SIDEBAR_ROW_PITCH;
+                }
+                // 「未分類」：有第三方（無法對應官方家族）的實例時才出現
+                let has_other = entries
+                    .iter()
+                    .any(|(_, _, key)| family_of_package(key).is_none());
+                if has_other {
+                    layout
+                        .rows
+                        .push((SidebarRow::Family(FAMILY_OTHER.id.to_string()), y));
+                    y += super::SIDEBAR_ROW_PITCH;
                 }
             }
         }
@@ -391,6 +448,77 @@ impl SidebarLayout {
             .find(|(row, _)| *row == SidebarRow::Widget(widget))
             .map(|(_, y)| *y)
     }
+}
+
+/// 實例鍵的排序鍵：`(家族順序, 款式順序)`；無法對應官方家族時兩者都是 `usize::MAX`（排最後）。
+#[must_use]
+fn family_sort_key(instance_key: &str) -> (usize, usize) {
+    match family_of_package(instance_key) {
+        Some((family, variant)) => (
+            FAMILIES
+                .iter()
+                .position(|f| f.id == family.id)
+                .unwrap_or(usize::MAX),
+            VARIANTS
+                .iter()
+                .position(|v| v.id == variant.id)
+                .unwrap_or(usize::MAX),
+        ),
+        None => (usize::MAX, usize::MAX),
+    }
+}
+
+/// 家族檢視的單一款式列：款式識別與顯示名，以及該款式已安裝的實例。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FamilyVariantRow {
+    /// 款式 ID（「未分類」列為空字串）
+    pub variant_id: String,
+    /// 款式顯示名（「未分類」列為「未分類個體」）
+    pub variant_name: String,
+    /// 已安裝實例的 `ui.widgets` 索引（依原順序）；未安裝款式為空
+    pub instances: Vec<usize>,
+}
+
+/// 家族檢視版面：依家族 ID 列出其所有官方款式與各款式已安裝的實例索引。
+///
+/// `widget_keys` 為每個小工具實例的鍵（裸套件 ID 或 `#n`）。回傳的列依 [`VARIANTS`]
+/// 註冊順序排列；`family_id` 為 [`FAMILY_OTHER`] 的 `"other"` 時改回傳所有無法對應
+/// 官方家族的實例（單一列；無此類實例時為空）。
+#[must_use]
+pub fn family_variant_rows(widget_keys: &[&str], family_id: &str) -> Vec<FamilyVariantRow> {
+    if family_id == FAMILY_OTHER.id {
+        let instances: Vec<usize> = widget_keys
+            .iter()
+            .enumerate()
+            .filter(|(_, key)| family_of_package(key).is_none())
+            .map(|(i, _)| i)
+            .collect();
+        if instances.is_empty() {
+            return Vec::new();
+        }
+        return vec![FamilyVariantRow {
+            variant_id: String::new(),
+            variant_name: "未分類個體".to_string(),
+            instances,
+        }];
+    }
+    VARIANTS
+        .iter()
+        .filter(|v| v.family_id == family_id)
+        .map(|v| {
+            let instances = widget_keys
+                .iter()
+                .enumerate()
+                .filter(|(_, key)| variant_of_package(key).is_some_and(|vv| vv.id == v.id))
+                .map(|(i, _)| i)
+                .collect();
+            FamilyVariantRow {
+                variant_id: v.id.to_string(),
+                variant_name: v.name.to_string(),
+                instances,
+            }
+        })
+        .collect()
 }
 
 /// 側邊欄清單可捲動的最大距離（`view` 為清單可見高度）。
@@ -907,83 +1035,228 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_puts_shown_widgets_first_each_sorted_by_name_with_headers() {
-        let entries = [("C", false), ("A", true), ("B", false), ("D", true)];
-        let layout = SidebarLayout::build(&entries, &code_point);
+    fn sidebar_on_desktop_lists_enabled_instances_sorted_by_family() {
+        let entries = [
+            ("時鐘", false, "com.deskkit.clock"),
+            ("天氣", true, "com.deskkit.weather"),
+            ("天氣 2", true, "com.deskkit.weather#2"),
+            ("處理器核心", true, "com.deskkit.cpu-cores"),
+            ("第三方", true, "com.example.unknown"),
+        ];
+        let layout = SidebarLayout::build(&entries, SidebarView::OnDesktop, &code_point);
         let rows: Vec<SidebarRow> = layout.rows.iter().map(|(r, _)| r.clone()).collect();
+        // 家族順序（硬體效能 → 日期與時間 → …）→ 顯示名；停用實例不列；無法對應家族者排最後
         assert_eq!(
             rows,
             [
-                SidebarRow::Header(SidebarHeader {
-                    label: "顯示中".to_string(),
-                    color_hue: None,
-                }),
-                SidebarRow::Widget(1),
                 SidebarRow::Widget(3),
-                SidebarRow::Header(SidebarHeader {
-                    label: "未顯示".to_string(),
-                    color_hue: None,
-                }),
+                SidebarRow::Widget(1),
                 SidebarRow::Widget(2),
-                SidebarRow::Widget(0),
+                SidebarRow::Widget(4),
             ]
         );
-        // 位置：小標高度 + 列距
-        assert!((layout.widget_y(1).unwrap_or(-1.0) - SIDEBAR_HEADER_H).abs() < 0.01);
-        let hidden_header = SIDEBAR_HEADER_H + 2.0 * super::super::SIDEBAR_ROW_PITCH;
+        assert!(!rows.contains(&SidebarRow::Widget(0)));
+        assert!(layout.widget_y(3).is_some_and(|y| y.abs() < 0.01));
         assert!(
-            (layout.widget_y(2).unwrap_or(-1.0) - (hidden_header + SIDEBAR_HEADER_H)).abs() < 0.01
+            layout
+                .widget_y(1)
+                .is_some_and(|y| (y - super::super::SIDEBAR_ROW_PITCH).abs() < 0.01)
         );
-        assert!(
-            (layout.height - (2.0 * SIDEBAR_HEADER_H + 4.0 * super::super::SIDEBAR_ROW_PITCH))
-                .abs()
-                < 0.01
-        );
+        assert!((layout.height - 4.0 * super::super::SIDEBAR_ROW_PITCH).abs() < 0.01);
         assert!(layout.widget_y(9).is_none());
-        // 空的分組不顯示小標
-        let all_hidden = SidebarLayout::build(&[("A", false)], &code_point);
-        assert_eq!(
-            all_hidden.rows.first().map(|(r, _)| r.clone()),
-            Some(SidebarRow::Header(SidebarHeader {
-                label: "未顯示".to_string(),
-                color_hue: None,
-            }))
+        // 全部停用：清單為空（無任何列與小標）
+        let all_hidden = SidebarLayout::build(
+            &[("A", false, "com.deskkit.weather")],
+            SidebarView::OnDesktop,
+            &code_point,
         );
-        assert_eq!(all_hidden.rows.len(), 2);
-        // 同名：依原始順序
+        assert_eq!(all_hidden.rows.len(), 0);
+        assert!(all_hidden.height.abs() < 0.01);
+        // 同名：顯示名相同時比對仍保留（此處以原索引定序）
         assert_eq!(sorted_by_name(&["X", "X"], &code_point), [0, 1]);
     }
 
     #[test]
-    fn sidebar_category_grouping_and_gallery_category_filter_work() {
-        let custom = vec![CustomCategory {
-            id: "custom:1".to_string(),
-            name: "工作必看".to_string(),
-            color_hue: 192,
-        }];
-        let entries = [
-            ("天氣", true, "custom:1"),
-            ("系統使用量", true, "system"),
-            ("時鐘", false, "time"),
-            ("記憶體", false, "system"),
+    fn search_gallery_acceptance_anchors_locate_family_and_variant() {
+        // 驗收錨點：搜尋 1 步命中「家族＋款式」；已安裝者附實例索引、未安裝者為 None
+        let keys = [
+            "com.deskkit.top-processes",
+            "com.deskkit.device-battery",
+            "com.deskkit.clock",
+            "com.deskkit.gpu-monitor",
+            "com.deskkit.pomodoro",
         ];
-        let layout = SidebarLayout::build_grouped(
-            &entries,
-            SidebarGroupMode::Category,
-            &custom,
-            &code_point,
-        );
-        let labels: Vec<&str> = layout
-            .rows
+        let names = [
+            "處理序排行",
+            "單一裝置電量",
+            "時鐘與農曆",
+            "顯示卡監測",
+            "專注番茄鐘",
+        ];
+        let order: Vec<usize> = (0..keys.len()).collect();
+        let fields = |i: usize| Some((names[i], "", keys[i], "", ""));
+        let cases = [
+            ("處理序排行", "hardware-performance", "processes", Some(0)),
+            ("單一裝置電量", "power-devices", "single-device", Some(1)),
+            ("農曆", "date-time", "clock-lunar", Some(2)),
+            ("GPU", "hardware-performance", "gpu", Some(3)),
+            ("番茄鐘", "focus-tasks", "pomodoro", Some(4)),
+        ];
+        for (query, family_id, variant_id, instance) in cases {
+            let (hits, shown) = search_gallery(query, &order, &keys, fields);
+            let hit = hits.iter().find(|h| h.family_id == family_id);
+            assert!(hit.is_some(), "{query} 無 {family_id} 命中：{hits:?}");
+            let hit = hit.expect("上方斷言已確認命中");
+            assert_eq!(hit.variant_id.as_deref(), Some(variant_id), "{query}");
+            assert_eq!(hit.instance, instance, "{query}");
+            // 清單顯示該實例
+            assert!(shown.contains(&instance.unwrap()), "{query}");
+        }
+    }
+
+    #[test]
+    fn search_gallery_unions_legacy_matches_and_handles_not_installed_variants() {
+        let keys = ["com.deskkit.weather", "com.example.custom"];
+        let order: Vec<usize> = (0..keys.len()).collect();
+        // weather 的名稱／說明／ID 都不含「行事曆」；calendar 未安裝
+        let fields = |i: usize| match i {
+            0 => Some(("天氣", "目前天氣與預報", "com.deskkit.weather", "", "")),
+            1 => Some(("自訂工具", "第三方", "com.example.custom", "", "")),
+            _ => None,
+        };
+        // 未安裝款式：家族＋款式命中、instance 為 None（跳家族檢視並預選）
+        let (hits, shown) = search_gallery("行事曆", &order, &keys, fields);
+        let hit = hits
             .iter()
-            .filter_map(|(r, _)| match r {
-                SidebarRow::Header(h) => Some(h.label.as_str()),
-                SidebarRow::Widget(_) => None,
+            .find(|h| h.family_id == "date-time")
+            .expect("行事曆 應命中 date-time");
+        assert_eq!(hit.variant_id.as_deref(), Some("calendar"));
+        assert_eq!(hit.instance, None);
+        assert_eq!(shown.len(), 0);
+        // 舊有比對（說明文字）仍命中：weather 說明含「預報」
+        let (hits2, shown2) = search_gallery("預報", &order, &keys, fields);
+        assert!(shown2.contains(&0));
+        assert!(
+            hits2
+                .iter()
+                .any(|h| h.family_id == "weather" && h.instance == Some(0))
+        );
+        // 第三方實例（無法對應官方家族）→「未分類」命中
+        let (hits3, shown3) = search_gallery("自訂", &order, &keys, fields);
+        assert!(shown3.contains(&1));
+        assert!(
+            hits3
+                .iter()
+                .any(|h| h.family_id == FAMILY_OTHER.id && h.instance == Some(1))
+        );
+        // 空查詢：全部顯示、10 個官方家族都命中（第三方實例另歸「未分類」）
+        let (hits4, shown4) = search_gallery("  ", &order, &keys, fields);
+        assert_eq!(shown4, order);
+        for family in FAMILIES {
+            assert!(
+                hits4.iter().any(|h| h.family_id == family.id),
+                "{} 未命中",
+                family.id
+            );
+        }
+        assert!(
+            hits4
+                .iter()
+                .any(|h| h.family_id == FAMILY_OTHER.id && h.instance == Some(1))
+        );
+    }
+
+    #[test]
+    fn family_variant_rows_lists_registered_variants_with_installed_instances() {
+        // 硬體效能家族：5 個款式依註冊順序；實例鍵（含 #n）正確歸屬
+        let keys = [
+            "com.deskkit.system-usage",
+            "com.deskkit.cpu-cores#2",
+            "com.deskkit.memory",
+            "com.deskkit.gpu-monitor",
+            "com.deskkit.top-processes",
+        ];
+        let rows = family_variant_rows(&keys, "hardware-performance");
+        let ids: Vec<(&str, &str, Vec<usize>)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.variant_id.as_str(),
+                    r.variant_name.as_str(),
+                    r.instances.clone(),
+                )
             })
             .collect();
-        assert_eq!(labels, ["系統監測", "時間效率", "工作必看"]);
-        assert_eq!(layout.rows.len(), 7);
+        assert_eq!(
+            ids,
+            [
+                ("overview", "系統總覽", vec![0]),
+                ("cpu-cores", "處理器核心", vec![1]),
+                ("memory", "記憶體", vec![2]),
+                ("gpu", "顯示卡監測", vec![3]),
+                ("processes", "處理序排行", vec![4]),
+            ]
+        );
+        // 未安裝的款式：列仍存在、實例為空（繪製「尚未安裝」提示）
+        let keys2 = ["com.deskkit.weather"];
+        let rows2 = family_variant_rows(&keys2, "hardware-performance");
+        assert_eq!(rows2.len(), 5);
+        assert!(rows2.iter().all(|r| r.instances.is_empty()));
+        // 未知家族：空
+        assert_eq!(family_variant_rows(&keys, "no-such-family").len(), 0);
+        // 「未分類」：只收無法對應官方家族的實例；全官方時為空
+        let keys3 = [
+            "com.deskkit.weather",
+            "com.example.foo",
+            "com.example.bar#2",
+        ];
+        let rows3 = family_variant_rows(&keys3, FAMILY_OTHER.id);
+        assert_eq!(rows3.len(), 1);
+        assert_eq!(rows3[0].variant_name, "未分類個體");
+        assert_eq!(rows3[0].instances, [1, 2]);
+        assert_eq!(family_variant_rows(&keys2, FAMILY_OTHER.id).len(), 0);
+    }
 
+    #[test]
+    fn sidebar_library_view_lists_families_and_gallery_category_filter_works() {
+        // 小工具庫視圖：無第三方實例時恰好 10 個家族列（官方家族的順序即顯示順序）
+        let entries = [
+            ("天氣", true, "com.deskkit.weather"),
+            ("時鐘", false, "com.deskkit.clock"),
+        ];
+        let layout = SidebarLayout::build(&entries, SidebarView::Library, &code_point);
+        let ids: Vec<&str> = layout
+            .rows
+            .iter()
+            .map(|(row, _)| match row {
+                SidebarRow::Family(id) => id.as_str(),
+                SidebarRow::Widget(_) => "",
+            })
+            .collect();
+        assert_eq!(
+            ids.len(),
+            deskkit_common::family::registry::official_family_count()
+        );
+        assert_eq!(ids.first().copied(), Some("hardware-performance"));
+        assert!(!ids.contains(&"other"));
+        for family in deskkit_common::family::registry::FAMILIES {
+            assert!(ids.contains(&family.id), "{} 未出現", family.id);
+        }
+        // 有第三方（無法對應官方家族）的實例時，最後附加「未分類」列
+        let entries2 = [("第三方", true, "com.example.unknown")];
+        let layout2 = SidebarLayout::build(&entries2, SidebarView::Library, &code_point);
+        let ids2: Vec<&str> = layout2
+            .rows
+            .iter()
+            .map(|(row, _)| match row {
+                SidebarRow::Family(id) => id.as_str(),
+                SidebarRow::Widget(_) => "",
+            })
+            .collect();
+        assert_eq!(ids2.len(), 11);
+        assert_eq!(ids2[10], deskkit_common::family::registry::FAMILY_OTHER.id);
+
+        // 類別篩選（小工具庫清單仍使用）
         let order = [0, 1, 2, 3];
         let meta = [
             (

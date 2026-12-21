@@ -10,6 +10,8 @@ description = "登入後顯示 Codex 與 Claude 官方的已用量、剩餘量�
 author = "DeskKit Official"
 accent_color = "#5E5CE6"
 category = "life"
+family = "ai-usage"
+variant = "ai-usage"
 
 [permissions]
 telemetry = []
@@ -57,6 +59,8 @@ label = "預設顯示的服務"
 description = "「單一服務」版面一開始顯示的服務"
 type = "choice"
 default = "codex"
+visible_when = { key = "view_mode", equals = "focus" }
+group = "account"
 
 [[config.options]]
 value = "codex"
@@ -72,6 +76,7 @@ label = "顯示 ChatGPT / Codex"
 description = ""
 type = "bool"
 default = "true"
+group = "account"
 
 [[config]]
 key = "show_claude"
@@ -79,6 +84,7 @@ label = "顯示 Claude"
 description = ""
 type = "bool"
 default = "true"
+group = "account"
 
 [[config]]
 key = "sync_interval_min"

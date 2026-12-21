@@ -10,6 +10,8 @@ description = "月曆、農曆與近期行程，可連結 ICS、Google 與 Micro
 author = "DeskKit Official"
 accent_color = "#FF3B30"
 category = "time"
+family = "date-time"
+variant = "calendar"
 
 [permissions]
 telemetry = []

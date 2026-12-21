@@ -549,26 +549,11 @@ unsafe fn paint_rename_field(
 
 /// 滑過一列（整列都能點）：列內淡淡的圓角底色；高對比時改為外框。
 unsafe fn paint_row_hover(page: &PageCtx<'_>, row: D2D_RECT_F) -> Result<(), RenderError> {
-    let rect = D2D_RECT_F {
-        left: row.left + 6.0,
-        top: row.top + 4.0,
-        right: row.right - 6.0,
-        bottom: row.bottom - 4.0,
-    };
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        if page.colors.high_contrast {
-            return stroke_inset_rounded(page.ctx, rect, 8.0, page.colors.text_primary, 1.0);
-        }
-        let rr = D2D1_ROUNDED_RECT {
-            rect,
-            radiusX: 8.0,
-            radiusY: 8.0,
-        };
-        page.ctx
-            .FillRoundedRectangle(&raw const rr, &solid(page.ctx, page.colors.seg_track)?);
+        // 與側邊欄、設定列 Hover 同一原語（`paint_row_hover_capsule`，M03/M06 統一）
+        super::paint_row_hover_capsule(page.ctx, row, page.colors)
     }
-    Ok(())
 }
 
 /// 作用中情境的打勾（強調色的元件版本：跟隨系統強調色時對卡片至少 3:1，`FP-23`；與 macOS 選單的勾選一致）。

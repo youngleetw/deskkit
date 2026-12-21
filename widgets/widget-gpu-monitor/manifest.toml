@@ -10,6 +10,8 @@ description = "顯示卡負載與顯示記憶體用量"
 author = "DeskKit Official"
 accent_color = "#5856D6"
 category = "system"
+family = "hardware-performance"
+variant = "gpu"
 
 [permissions]
 telemetry = ["gpu.detail"]

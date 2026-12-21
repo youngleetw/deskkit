@@ -17,14 +17,15 @@
 use deskkit_common::ui_copy;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ELLIPSE, D2D1_LAYER_OPTIONS1_NONE,
+    D2D1_LAYER_PARAMETERS1,
 };
-use windows_numerics::Matrix3x2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 use super::{
     ButtonKind, CARD_PAD, CONTROL_H, ColorRgba, GROUP_GAP, HitId, HitZone, ManagerColors,
     ManagerUiState, PageCtx, ROW_H, ROW_H_CAPTION, SpringVal, TOGGLE_H, TOGGLE_W, draw_mac_toggle,
-    draw_squircle_badge, draw_ui_text, draw_widget_badge, recovery_badge_color,
+    draw_squircle_badge, draw_ui_text, draw_widget_badge, recovery_badge_color, solid,
 };
 use crate::RenderError;
 
@@ -257,19 +258,20 @@ unsafe fn paint_banner(
     y: f32,
 ) -> Result<f32, RenderError> {
     let blocked = banner == Banner::Blocked;
-    let (glyph, title, caption) = match banner {
+    // M06②：橫幅圖示改向量繪製（`paint_banner_glyph`），不再以文字 "!" / "i" 充當圖示。
+    let (info, title, caption) = match banner {
         Banner::Blocked => (
-            "!",
+            false,
             ui_copy::MANAGER_NOTIFY_BLOCKED,
             ui_copy::MANAGER_NOTIFY_BLOCKED_CAPTION,
         ),
         Banner::Fallback => (
-            "i",
+            true,
             ui_copy::MANAGER_NOTIFY_FALLBACK,
             ui_copy::MANAGER_NOTIFY_FALLBACK_CAPTION,
         ),
         Banner::Reset => (
-            "!",
+            false,
             ui_copy::MANAGER_NOTIFY_RESET,
             ui_copy::MANAGER_NOTIFY_RESET_CAPTION,
         ),
@@ -291,16 +293,14 @@ unsafe fn paint_banner(
             banner_badge_color(page.colors, banner != Banner::Fallback),
             page.colors,
         )?;
-        draw_ui_text(
-            page.ctx,
-            page.dwrite(),
-            glyph,
-            15.0,
-            700,
-            badge,
-            page.colors.badge_glyph(),
-            1,
-        )?;
+        // M06②：徽章內縮 6/5 DIP 的向量圖示範圍（線寬語彙見 `paint_banner_glyph`）。
+        let icon_rect = D2D_RECT_F {
+            left: badge.left + 6.0,
+            top: badge.top + 5.0,
+            right: badge.right - 6.0,
+            bottom: badge.bottom - 5.0,
+        };
+        paint_banner_glyph(page, icon_rect, info)?;
         let mut text_right = page.x1 - CARD_PAD;
         if blocked {
             let btn = page.button_right(
@@ -325,6 +325,78 @@ unsafe fn paint_banner(
             page.colors.text_secondary,
         )?;
         Ok(y + ROW_H_CAPTION)
+    }
+}
+
+/// 提示橫幅的向量圖示（M06②，Quiet Glass §11.1-4 線性圖示語彙）：
+/// - `info = true`：`i`（上方圓點＋下方豎線）；
+/// - `info = false`：`!`（上方豎線＋下方圓點）。
+///
+/// 以 D2D 幾何（`FillEllipse`＋`DrawLine`）繪製，線寬與筆觸沿用 [`crate::icons`]
+/// 的統一語彙（`icon_stroke_width`、圓角筆觸），取代舊的文字 glyph。
+///
+/// # Errors
+/// 建立筆刷失敗時回傳 [`RenderError`]。
+///
+/// # Safety
+/// 呼叫端必須位於有效的 Direct2D `BeginDraw` / `EndDraw` 區間內。
+unsafe fn paint_banner_glyph(
+    page: &PageCtx<'_>,
+    rect: D2D_RECT_F,
+    info: bool,
+) -> Result<(), RenderError> {
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        let cx = f32::midpoint(rect.left, rect.right);
+        let glyph_h = rect.bottom - rect.top;
+        let sw = crate::icons::icon_stroke_width(glyph_h);
+        let brush = solid(page.ctx, page.colors.badge_glyph())?;
+        // 實心圓點半徑＝筆畫寬度的 0.75 倍（SF Symbols 語彙：點徑略大於線寬）
+        let dot_r = sw * 0.75;
+        if info {
+            let dot_cy = rect.top + dot_r + sw * 0.5;
+            let dot = D2D1_ELLIPSE {
+                point: Vector2 { X: cx, Y: dot_cy },
+                radiusX: dot_r,
+                radiusY: dot_r,
+            };
+            page.ctx.FillEllipse(&raw const dot, &brush);
+            page.ctx.DrawLine(
+                Vector2 {
+                    X: cx,
+                    Y: dot_cy + dot_r + sw * 0.75,
+                },
+                Vector2 {
+                    X: cx,
+                    Y: rect.bottom - sw * 0.5,
+                },
+                &brush,
+                sw,
+                page.stroke,
+            );
+        } else {
+            page.ctx.DrawLine(
+                Vector2 {
+                    X: cx,
+                    Y: rect.top + sw * 0.5,
+                },
+                Vector2 {
+                    X: cx,
+                    Y: rect.bottom - dot_r * 2.0 - sw * 0.75,
+                },
+                &brush,
+                sw,
+                page.stroke,
+            );
+            let dot_cy = rect.bottom - dot_r - sw * 0.5;
+            let dot = D2D1_ELLIPSE {
+                point: Vector2 { X: cx, Y: dot_cy },
+                radiusX: dot_r,
+                radiusY: dot_r,
+            };
+            page.ctx.FillEllipse(&raw const dot, &brush);
+        }
+        Ok(())
     }
 }
 
@@ -410,6 +482,7 @@ unsafe fn paint_rows_inner(
                         bottom: icon_top + ICON,
                     },
                     page.colors,
+                    false,
                 )?;
             }
             page.row_label_from(

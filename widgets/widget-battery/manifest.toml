@@ -10,6 +10,8 @@ description = "本機電池與無線滑鼠、鍵盤、耳機的電量"
 author = "DeskKit Official"
 accent_color = "#30D158"
 category = "power"
+family = "power-devices"
+variant = "multi-device"
 
 [permissions]
 telemetry = ["power.battery", "power.wireless_devices"]
@@ -56,7 +58,7 @@ step = 5
 [[config]]
 key = "display_style"
 label = "顯示風格"
-description = "條列進度、圓環網格或精簡總覽"
+description = "條列進度或圓環網格"
 type = "choice"
 default = "bars"
 
@@ -67,10 +69,6 @@ label = "條列進度"
 [[config.options]]
 value = "rings"
 label = "圓環網格"
-
-[[config.options]]
-value = "compact"
-label = "精簡總覽"
 
 [[actions]]
 id = "copy_report"

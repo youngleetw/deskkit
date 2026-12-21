@@ -612,6 +612,7 @@ unsafe fn paint_member_icon(
                 bottom: top + size,
             },
             page.colors,
+            false,
         )
     }
 }

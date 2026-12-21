@@ -10,6 +10,8 @@ description = "即時上傳、下載速度與走勢"
 author = "DeskKit Official"
 accent_color = "#32ADE6"
 category = "system"
+family = "storage-network"
+variant = "network"
 
 [permissions]
 telemetry = ["network.throughput", "network.interfaces", "network.wifi", "network.latency"]

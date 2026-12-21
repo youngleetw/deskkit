@@ -314,13 +314,15 @@ fn hit_key(hit: &HitId) -> String {
         HitId::ToneReset(ToneTarget::Global) => "tone:reset".to_string(),
         HitId::ToneReset(ToneTarget::Widget(w)) => format!("w{w}:tone:reset"),
         HitId::WidgetToneMode(w, m) => format!("w{w}:tone:mode:{m}"),
-        HitId::SidebarGroupMode(m) => format!("sidebar:group:{m}"),
-        HitId::GalleryCategory(None) => "gallery:cat:all".to_string(),
-        HitId::GalleryCategory(Some(id)) => format!("gallery:cat:{id}"),
+        HitId::SidebarView(m) => format!("sidebar:view:{m}"),
+        HitId::FamilyOpen(id) => format!("family:{id}"),
+        HitId::FamilyViewBack => "family:back".to_string(),
+        HitId::FamilyVariant(id) => format!("family:variant:{id}"),
         HitId::GalleryAddCategory => "gallery:cat:add".to_string(),
-        HitId::GalleryDeleteCategory(id) => format!("gallery:cat:del:{id}"),
-        HitId::WidgetCategory(w, id) => format!("w{w}:cat:{id}"),
-        HitId::WidgetAddCategory(w) => format!("w{w}:cat:add"),
+        HitId::WidgetInfoToggle(w) => format!("w{w}:info"),
+        HitId::WidgetInfoCopyId(w) => format!("w{w}:info:copy"),
+        HitId::WidgetInfoDismiss => "info:dismiss".to_string(),
+        HitId::WidgetAppearanceToggle(w) => format!("w{w}:appearance"),
         HitId::RenameCustomCategory(id) => format!("cat:rename:{id}"),
         HitId::DeleteCustomCategory(id) => format!("cat:del:{id}"),
         HitId::GlobalFont(fam) => {
@@ -567,58 +569,56 @@ fn describe_gallery(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
     Some(d)
 }
 
-/// 類別篩選、側邊欄分組、單一小工具類別指派與自訂類別管理按鈕的無障礙說明。
+/// 側邊欄視圖切換、家族檢視、單一小工具類別指派與自訂類別管理按鈕的無障礙說明。
 fn describe_category_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
     let d = match hit {
-        HitId::GalleryCategory(cat) => {
-            let selected = ui.gallery_category == *cat;
-            let label = match cat.as_deref() {
-                None => format!("全部類別（{}）", ui.widgets.len()),
-                Some(id) => resolve_category_descriptor(id, &ui.custom_categories).name,
-            };
-            Description::radio(
-                label,
-                selected,
-                radio_group("gallery:categories".to_string(), "小工具類別篩選"),
-            )
-        }
         HitId::GalleryAddCategory => {
             Description::button("新增小工具類別", "建立一個自訂類別標籤以分類小工具")
         }
-        HitId::GalleryDeleteCategory(id) => {
-            let name = resolve_category_descriptor(id, &ui.custom_categories).name;
-            Description::button(
-                format!("刪除類別「{name}」"),
-                "移除這個自訂類別，原有小工具會退回預設類別",
-            )
-        }
-        HitId::SidebarGroupMode(m) => {
-            let selected = match ui.sidebar_group_mode {
-                gallery::SidebarGroupMode::Status => *m == 0,
-                gallery::SidebarGroupMode::Category => *m == 1,
+        HitId::SidebarView(m) => {
+            let selected = match ui.sidebar_view {
+                gallery::SidebarView::OnDesktop => *m == 0,
+                gallery::SidebarView::Library => *m == 1,
             };
-            let label = if *m == 1 {
-                "依類別分組"
-            } else {
-                "依狀態分組"
-            };
+            let label = if *m == 1 { "小工具庫" } else { "桌面中" };
             Description::radio(
                 label,
                 selected,
-                radio_group("sidebar:group-mode".to_string(), "側邊欄分組方式"),
+                radio_group("sidebar:view-mode".to_string(), "側邊欄視圖"),
             )
         }
-        HitId::WidgetCategory(w, id) => {
-            let selected = ui.widgets.get(*w).is_some_and(|e| e.category_id == *id);
-            let name = resolve_category_descriptor(id, &ui.custom_categories).name;
+        HitId::FamilyViewBack => {
+            Description::button("返回小工具庫", "離開這個家族的檢視，回到家族清單")
+        }
+        HitId::FamilyVariant(id) => {
+            let name = deskkit_common::family::registry::variant_by_id(id)
+                .map_or_else(|| id.clone(), |v| v.name.to_string());
+            let selected = ui
+                .family_view
+                .as_ref()
+                .is_some_and(|f| f.selected_variant.as_deref() == Some(id.as_str()));
             Description::radio(
                 name,
                 selected,
-                radio_group(format!("w{w}:categories"), "類別標籤"),
+                radio_group("family:variants".to_string(), "家族款式"),
             )
         }
-        HitId::WidgetAddCategory(_) => {
-            Description::button("新增並套用類別", "建立新自訂類別並指派給此小工具")
+        HitId::WidgetInfoToggle(_) => Description::button(
+            "套件資訊",
+            "顯示版本、作者、來源、識別碼與權限，並可複製識別碼",
+        ),
+        HitId::WidgetInfoCopyId(_) => {
+            Description::button("複製識別碼", "複製這個小工具的套件識別碼到剪貼簿")
+        }
+        HitId::WidgetInfoDismiss => Description::button("關閉", "關閉套件資訊面板"),
+        HitId::WidgetAppearanceToggle(w) => {
+            let disclosed = ui.disclosed.contains(w);
+            let detail = if disclosed {
+                "收合「外觀與字型」設定"
+            } else {
+                "展開「外觀與字型」設定（卡片色調與字型覆寫）"
+            };
+            Description::button("外觀與字型", detail)
         }
         HitId::RenameCustomCategory(id) => {
             let name = resolve_category_descriptor(id, &ui.custom_categories).name;
@@ -1174,11 +1174,8 @@ fn describe(ui: &ManagerUiState, hit: &HitId) -> Description {
 fn is_category_pill_hit(hit: &HitId, bounds: FocusRect) -> bool {
     matches!(
         hit,
-        HitId::GalleryCategory(..)
-            | HitId::WidgetCategory(..)
+        HitId::FamilyVariant(_)
             | HitId::GalleryAddCategory
-            | HitId::GalleryDeleteCategory(_)
-            | HitId::WidgetAddCategory(_)
             | HitId::GlobalFont(_)
             | HitId::ImportFontFile
             | HitId::RemoveImportedFont(_)
@@ -1249,7 +1246,7 @@ fn visual_and_ring(hit: &HitId, bounds: FocusRect, role: Role) -> (FocusRect, Ri
             )
         }
         (HitId::ToneSlider(..), _) => (bounds, RingShape::Outset { radius: 8.0 }),
-        (HitId::SidebarGroupMode(_), _) => (bounds, RingShape::Inset { radius: 4.5 }),
+        (HitId::SidebarView(_), _) => (bounds, RingShape::Inset { radius: 4.5 }),
         (_, Role::Radio) => (
             FocusRect::new(
                 bounds.left + 2.0,
@@ -1379,8 +1376,9 @@ fn slide_y(ui: &ManagerUiState) -> f32 {
     super::entrance_slide_y(ui)
 }
 
-/// 側邊欄：固定分頁 + 每個小工具一頁（依「顯示中」「未顯示」分組排序，分組小標為文字；
+/// 側邊欄：固定分頁 +「桌面中」視圖的每個已啟用實例一頁（或「小工具庫」視圖的家族列；
 /// 包含捲出可視範圍的列，鍵盤才能到達）。
+#[allow(clippy::too_many_lines)]
 fn sidebar_items(ui: &ManagerUiState) -> (Vec<A11yItem>, Vec<A11yItem>) {
     let slide = slide_y(ui);
     let container = Container {
@@ -1444,21 +1442,42 @@ fn sidebar_items(ui: &ManagerUiState) -> (Vec<A11yItem>, Vec<A11yItem>) {
                     Region::SidebarList,
                 ));
             }
-            SidebarRow::Header(group) => {
-                let rect = FocusRect::new(
-                    18.0,
-                    top + 6.0,
-                    SIDEBAR_WIDTH_DIP - 10.0,
-                    top + gallery::SIDEBAR_HEADER_H - 2.0,
-                );
-                let zone = InfoZone {
-                    key: format!("sidebar:{}", group.label),
-                    name: group.label.clone(),
-                    help: String::new(),
+            SidebarRow::Family(family_id) => {
+                // 家族列（「小工具庫」視圖）：點擊開啟家族檢視（流覽與安裝款式）
+                let rect = FocusRect::new(10.0, top, SIDEBAR_WIDTH_DIP - 10.0, top + SIDEBAR_ROW_H);
+                let family = deskkit_common::family::registry::family_by_id(family_id)
+                    .unwrap_or(&deskkit_common::family::registry::FAMILY_OTHER);
+                let count = super::family_widget_count(&ui.widgets, family_id);
+                let selected = ui.active_tab == MANAGER_TAB_GALLERY
+                    && ui
+                        .family_view
+                        .as_ref()
+                        .is_some_and(|f| f.family_id == *family_id);
+                list_items.push(A11yItem {
+                    key: format!("family:{family_id}"),
+                    hit: Some(HitId::FamilyOpen(family_id.clone())),
+                    role: Role::TabItem,
+                    name: family.name.to_string(),
+                    help: if count > 0 {
+                        format!("已安裝 {count} 個個體；點擊開啟家族檢視")
+                    } else {
+                        "點擊開啟家族檢視".to_string()
+                    },
                     rect,
+                    bounds: rect,
+                    enabled: true,
+                    focusable: true,
+                    toggled: None,
+                    selected: Some(selected),
+                    range: None,
+                    container: Some(container.clone()),
+                    focus_group: Some(container.key.clone()),
+                    region: Region::SidebarList,
+                    ring: RingShape::Inset {
+                        radius: SIDEBAR_PILL_RADIUS,
+                    },
                     live: false,
-                };
-                list_items.push(text_item(&zone, Region::SidebarList));
+                });
             }
         }
     }
@@ -1556,11 +1575,11 @@ pub fn collect_items(ui: &ManagerUiState) -> Vec<A11yItem> {
     }
     let (fixed_tabs, list_items) = sidebar_items(ui);
     out.extend(fixed_tabs);
-    // 依視覺由上到下順序：「依狀態／依類別」位於固定分頁之下、小工具清單之上
+    // 依視覺由上到下順序：「桌面中／小工具庫」位於固定分頁之下、小工具清單之上
     out.extend(
         ui.hits
             .iter()
-            .filter(|z| matches!(z.id, HitId::SidebarGroupMode(_)))
+            .filter(|z| matches!(z.id, HitId::SidebarView(_)))
             .map(|z| hit_item(ui, z, Region::Sidebar, true)),
     );
     out.extend(list_items);
@@ -1571,9 +1590,9 @@ pub fn collect_items(ui: &ManagerUiState) -> Vec<A11yItem> {
             HitId::CloseButton
             | HitId::MinimizeButton
             | HitId::MaximizeButton
-            | HitId::SidebarGroupMode(_) => false,
+            | HitId::SidebarView(_) => false,
             // 側邊欄的列已由狀態產生（含捲出範圍的列）
-            HitId::NavTab(_) => z.rect.left >= SIDEBAR_WIDTH_DIP,
+            HitId::NavTab(_) | HitId::FamilyOpen(_) => z.rect.left >= SIDEBAR_WIDTH_DIP,
             _ => true,
         })
         .map(|z| hit_item(ui, z, content_region(ui, &z.id), true))
@@ -2533,8 +2552,15 @@ default = ""
         assert_eq!(item(&ui, "nav:0").name, "小工具庫");
         assert_eq!(item(&ui, "nav:1").selected, Some(true));
         assert_eq!(item(&ui, "nav:3").name, "天氣");
-        // 側邊欄的分組小標是文字（不可聚焦）
-        assert_eq!(item(&ui, "sidebar:顯示中").role, Role::Text);
+        // 側邊欄「小工具庫」視圖的家族列：可聚焦的頁籤式項目，名稱為家族顯示名
+        let mut library = appearance_page();
+        library.sidebar_view = gallery::SidebarView::Library;
+        library.rebuild_sidebar();
+        refresh(&mut library);
+        let family = item(&library, "family:hardware-performance");
+        assert_eq!(family.role, Role::TabItem);
+        assert_eq!(family.name, "硬體效能");
+        assert!(family.focusable);
         assert_eq!(item(&ui, "theme:1").role, Role::Radio);
         assert_eq!(item(&ui, "theme:1").name, "深色");
         assert_eq!(item(&ui, "theme:1").selected, Some(true));
@@ -2676,8 +2702,8 @@ default = ""
         }
         // 側邊欄：每個分頁都是 TabItem，選中的是目前頁
         let sidebar = tree.find("sidebar").expect("sidebar");
-        // 三個固定分頁 +「顯示中」小標 + 一個小工具
-        assert_eq!(tree.nodes[sidebar].children.len(), 5);
+        // 三個固定分頁 +「桌面中」視圖的一個已啟用實例（家族重構後不再有分組小標）
+        assert_eq!(tree.nodes[sidebar].children.len(), 4);
         let selected: Vec<&str> = tree.nodes[sidebar]
             .children
             .iter()
@@ -2687,7 +2713,8 @@ default = ""
         assert_eq!(selected, ["nav:3"]);
         // 點選測試：開關列的任何位置都對應到開關
         assert_eq!(tree.nodes[tree.hit_test(300.0, 80.0)].key, "w0:enabled");
-        assert_eq!(tree.nodes[tree.hit_test(100.0, 200.0)].key, "nav:3");
+        // 「桌面中」視圖：第一個已啟用實例列位於清單頂端（SIDEBAR_LIST_TOP）下方
+        assert_eq!(tree.nodes[tree.hit_test(100.0, 180.0)].key, "nav:3");
         assert_eq!(tree.hit_test(-5.0, -5.0), 0);
     }
 
@@ -2932,7 +2959,7 @@ default = ""
         assert_eq!(kids, ["g0:remove", "g0:settings", "g0:size:0", "g0:size:1"]);
         assert!(!tree.nodes[block].focusable);
         // 捲到頁首底下的項目：仍可由鍵盤與螢幕閱讀器到達，但不在可見範圍
-        let scrolled = gallery_page(true, 120.0);
+        let scrolled = gallery_page(true, 160.0);
         let tree = A11yTree::build(&scrolled.a11y_items, &tree_context(&scrolled, 1.0));
         let idx = tree.find("g0:settings").expect("settings");
         assert!(tree.nodes[idx].visible_bounds().is_none());
@@ -2942,7 +2969,7 @@ default = ""
         // 滑鼠：被頁首遮住的清單項目不接受點擊，頁首上的搜尋欄與清單內露出的部分可以
         assert_eq!(scrolled.hit_at(720.0, 60.0), Some(HitId::GallerySearch));
         assert_eq!(scrolled.hit_at(270.0, 106.0), None);
-        assert_eq!(scrolled.hit_at(270.0, 120.0), Some(HitId::GalleryAdd(0, 0)));
+        assert_eq!(scrolled.hit_at(270.0, 80.0), Some(HitId::GalleryAdd(0, 0)));
     }
 
     #[test]
@@ -3021,16 +3048,16 @@ default = ""
     }
 
     #[test]
-    fn sidebar_group_mode_and_wrapped_gallery_clip_match_uia_and_focus_order() {
+    fn sidebar_view_and_wrapped_gallery_clip_match_uia_and_focus_order() {
         let mut ui = gallery_page(true, 0.0);
-        // 類別膠囊換行成兩列時，list_clip_top 下移至 150.0 DIP
+        // 清單裁切區下移至 150.0 DIP 時，GalleryList 的可視區跟隨動態值
         ui.list_clip_top = 150.0;
         ui.hits
-            .push(zone(HitId::SidebarGroupMode(0), 10.0, 136.0, 114.0, 160.0));
+            .push(zone(HitId::SidebarView(0), 10.0, 136.0, 114.0, 160.0));
         ui.hits
-            .push(zone(HitId::SidebarGroupMode(1), 114.0, 136.0, 218.0, 160.0));
+            .push(zone(HitId::SidebarView(1), 114.0, 136.0, 218.0, 160.0));
         ui.hits.push(zone(
-            HitId::GalleryCategory(None),
+            HitId::FamilyVariant("gpu".to_string()),
             248.0,
             78.0,
             308.0,
@@ -3038,31 +3065,31 @@ default = ""
         ));
         refresh(&mut ui);
 
-        // 類別膠囊採 CompactOutset 避免 8 DIP 間距內重疊
-        let pill = item(&ui, "gallery:cat:all");
+        // 家族檢視款式膠囊採 CompactOutset 避免 8 DIP 間距內重疊
+        let pill = item(&ui, "family:variant:gpu");
         assert!(matches!(pill.ring, RingShape::CompactOutset { .. }));
 
-        // SidebarGroupMode 位於固定分頁與右側搜尋欄之間（視覺由上到下 Tab 順序）
+        // SidebarView 位於固定分頁與右側搜尋欄之間（視覺由上到下 Tab 順序）
         let focus = focus_items(&ui.a11y_items);
         let first = next_tab_stop(&focus, None, TabDirection::Forward);
         assert_eq!(first.as_deref(), Some("nav:0"));
         let second = next_tab_stop(&focus, first.as_ref(), TabDirection::Forward);
-        assert_eq!(second.as_deref(), Some("sidebar:group:0"));
+        assert_eq!(second.as_deref(), Some("sidebar:view:0"));
 
-        // UIA 樹中「側邊欄分組方式」為獨立 RadioGroup（不可塞在 sidebar TabList 之下）
+        // UIA 樹中「側邊欄視圖」為獨立 RadioGroup（不可塞在 sidebar TabList 之下）
         let tree = A11yTree::build(&ui.a11y_items, &tree_context(&ui, 1.0));
         let grp_idx = tree
-            .find("sidebar:group-mode")
-            .expect("sidebar group radio group");
+            .find("sidebar:view-mode")
+            .expect("sidebar view radio group");
         assert_eq!(
             tree.nodes[grp_idx].role,
             NodeRole::Container(ContainerKind::RadioGroup)
         );
         assert_eq!(tree.nodes[grp_idx].parent, Some(0));
-        let status_idx = tree.find("sidebar:group:0").expect("status radio");
-        assert_eq!(tree.nodes[status_idx].parent, Some(grp_idx));
+        let desktop_idx = tree.find("sidebar:view:0").expect("desktop radio");
+        assert_eq!(tree.nodes[desktop_idx].parent, Some(grp_idx));
 
-        // GalleryList 的可視區上緣跟隨動態 list_clip_top (150.0)，而非硬編碼 GALLERY_LIST_TOP (112.0)
+        // GalleryList 的可視區上緣跟隨動態 list_clip_top (150.0)，而非硬編碼 GALLERY_LIST_TOP (80.0)
         let settings_idx = tree.find("g0:settings").expect("gallery settings");
         assert!((tree.nodes[settings_idx].viewport.top - 150.0).abs() < 0.01);
         assert!(tree.nodes[settings_idx].visible_bounds().is_some());

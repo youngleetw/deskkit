@@ -8,8 +8,8 @@
 #![allow(unsafe_code)] // Direct2D / DirectWrite 繪圖邊界
 
 use deskkit_common::{
-    BUILTIN_ALTERNATE_FONTS, ImportedFontEntry, RECOMMENDED_OPEN_SOURCE_FONTS, font_display_name,
-    sanitize_font_family,
+    BUILTIN_ALTERNATE_FONTS, ColorRgba, ImportedFontEntry, RECOMMENDED_OPEN_SOURCE_FONTS,
+    font_display_name, sanitize_font_family,
 };
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ROUNDED_RECT};
@@ -21,7 +21,7 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows_numerics::Vector2;
 
 use super::gallery_paint::{
-    CAT_PILL_GAP_X, CAT_PILL_GAP_Y, CategoryPillSpec, draw_category_pill, layout_category_pills,
+    CAT_PILL_GAP_X, CAT_PILL_GAP_Y, CategoryPillSpec, layout_category_pills,
 };
 use super::{
     ButtonKind, CARD_PAD, HitId, HitZone, ManagerUiState, PageCtx, ROW_H_CAPTION, draw_ui_text,
@@ -39,10 +39,11 @@ const SPECIMEN_MAX_W: f32 = 280.0;
 pub(super) const PILL_BLOCK_PAD_Y: f32 = 12.0;
 /// 已匯入字型子列左內縮距離（DIP，表現從屬層次）。
 const IMPORTED_INDENT_X: f32 = 16.0;
-/// 已匯入字型子列左側「Aa」字樣徽章尺寸（DIP）。
-const AA_BADGE_W: f32 = 34.0;
+/// 已匯入字型子列左側「Aa」字樣徽章尺寸（DIP）：膠囊形、低飽和克制風格。
+const AA_BADGE_W: f32 = 36.0;
 const AA_BADGE_H: f32 = 28.0;
-const AA_BADGE_GAP: f32 = 10.0;
+/// 徽章與相鄰控制項的間距（DIP）：4 DIP 網格的 2 倍。
+const AA_BADGE_GAP: f32 = 8.0;
 
 /// 取得使用者字型庫的內容簽章，用以判斷是否需要重新載入記憶體內字型集合。
 pub(super) fn imported_fonts_signature(fonts: &[ImportedFontEntry]) -> String {
@@ -361,10 +362,51 @@ pub(super) fn layout_font_pills(
     (rects, total_h)
 }
 
-/// 字型膠囊高度（比類別膠囊高，指標與觸控都好點）
+/// 字型膠囊高度（比類別膠囊高，指標與觸控都好點）：4 DIP 網格的 7 倍。
 const FONT_PILL_H: f32 = 28.0;
 
-/// 繪製字型膠囊並註冊命中區：外框與底色沿用類別膠囊，標籤改以各自字型繪製。
+/// 字型膠囊半徑（DIP）＝高度/2：對齊 Quiet Glass 膠囊語彙（M02 12→14），
+/// 與同心圓角規則一致（全圓端點膠囊）。
+const FONT_PILL_RADIUS: f32 = FONT_PILL_H * 0.5;
+
+/// 字型膠囊外殼（Quiet Glass 膠囊語彙）：半徑＝高度/2；
+/// 色彩語彙沿用類別膠囊（選中＝強調色＋白色頂高光邊、未選中＝控制底色＋髮絲邊、高對比＝系統色）。
+unsafe fn draw_font_pill_shell(
+    page: &PageCtx<'_>,
+    rect: D2D_RECT_F,
+    radius: f32,
+    selected: bool,
+    hovered: bool,
+) -> Result<(), RenderError> {
+    let colors = page.colors;
+    let (fill, border, border_w) = if colors.high_contrast {
+        if selected {
+            (colors.accent, colors.text_primary, 1.5)
+        } else {
+            (colors.window_bg, colors.text_primary, 1.5)
+        }
+    } else if selected {
+        (colors.accent, ColorRgba::new(1.0, 1.0, 1.0, 0.18), 1.0)
+    } else if hovered {
+        (colors.control_hover, colors.hairline, 1.0)
+    } else {
+        (colors.control_bg, colors.hairline, 1.0)
+    };
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        let rr = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: radius,
+            radiusY: radius,
+        };
+        page.ctx
+            .FillRoundedRectangle(&raw const rr, &solid(page.ctx, fill)?);
+        stroke_inset_rounded(page.ctx, rect, radius, border, border_w)?;
+    }
+    Ok(())
+}
+
+/// 繪製字型膠囊並註冊命中區：外殼自建（半徑＝高度/2，不再借用類別膠囊固定半徑），標籤改以各自字型繪製。
 pub(super) unsafe fn draw_font_pill_block(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
@@ -394,18 +436,9 @@ pub(super) unsafe fn draw_font_pill_block(
         } else {
             page.colors.text_primary
         };
-        // 底色與外框交給類別膠囊（空白標籤），文字另外繪製
-        let shell = CategoryPillSpec {
-            label: String::new(),
-            dot_hue: None,
-            selected: pill.selected,
-            is_action: false,
-            is_danger: false,
-            hit: pill.hit.clone(),
-        };
         // SAFETY: 呼叫端確保位於有效繪製階段；`wide` 生命週期涵蓋排版與繪製。
         unsafe {
-            draw_category_pill(page, &shell, bounds, hovered)?;
+            draw_font_pill_shell(page, rect, FONT_PILL_RADIUS, pill.selected, hovered)?;
             let custom = fonts
                 .zip(pill_label_family(pill))
                 .and_then(|(fonts, family)| {
@@ -534,14 +567,23 @@ unsafe fn draw_imported_aa_badge(
     };
     let rr = D2D1_ROUNDED_RECT {
         rect,
-        radiusX: 6.5,
-        radiusY: 6.5,
+        radiusX: AA_BADGE_H * 0.5,
+        radiusY: AA_BADGE_H * 0.5,
     };
     // SAFETY: 呼叫端確保位於有效 Direct2D 繪製階段；`wide` 生命週期涵蓋排版與繪製。
     unsafe {
+        // 克制風格：低飽和控制底色、膠囊半徑＝高度/2、無粗邊（高對比保留系統邊確保辨識）
         page.ctx
             .FillRoundedRectangle(&raw const rr, &solid(page.ctx, page.colors.control_bg)?);
-        stroke_inset_rounded(page.ctx, rect, 6.5, page.colors.control_border, 1.0)?;
+        if page.colors.high_contrast {
+            stroke_inset_rounded(
+                page.ctx,
+                rect,
+                AA_BADGE_H * 0.5,
+                page.colors.text_primary,
+                1.0,
+            )?;
+        }
         let custom = fonts.and_then(|fs| {
             fs.create_format_for_family(&page.gpu.dwrite_factory, Some(family), 14.0, 500)
                 .ok()
@@ -757,7 +799,7 @@ pub unsafe fn paint_global_font_group(
                     left: text_left,
                     top: cur_y + 8.0,
                     right: text_right,
-                    bottom: cur_y + 27.0,
+                    bottom: cur_y + 28.0,
                 },
                 page.colors.text_primary,
                 0,
@@ -770,9 +812,9 @@ pub unsafe fn paint_global_font_group(
                 400,
                 D2D_RECT_F {
                     left: text_left,
-                    top: cur_y + 27.0,
+                    top: cur_y + 28.0,
                     right: text_right,
-                    bottom: cur_y + 44.0,
+                    bottom: cur_y + 48.0,
                 },
                 page.colors.text_secondary,
                 0,
@@ -821,7 +863,7 @@ pub unsafe fn paint_global_font_group(
                     &links,
                     &link_rel,
                     inner_left,
-                    cur_y + ROW_H_CAPTION - 6.0,
+                    cur_y + ROW_H_CAPTION - 8.0,
                 )?;
             }
             cur_y += links_row_h;

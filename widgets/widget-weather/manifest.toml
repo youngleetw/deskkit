@@ -10,6 +10,8 @@ description = "目前天氣與未來 5 天預報"
 author = "DeskKit Official"
 accent_color = "#38BDF8"
 category = "life"
+family = "weather"
+variant = "weather"
 
 [permissions]
 telemetry = []

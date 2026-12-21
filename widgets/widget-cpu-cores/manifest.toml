@@ -10,6 +10,8 @@ description = "逐一顯示每個處理器核心的即時負載與目前頻率�
 author = "DeskKit Official"
 accent_color = "#0A84FF"
 category = "system"
+family = "hardware-performance"
+variant = "cpu-cores"
 
 [permissions]
 telemetry = ["cpu.utility", "cpu.cores", "sensors.thermal"]

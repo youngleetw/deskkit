@@ -10,6 +10,8 @@ description = "列出目前最耗處理器或記憶體的應用程式，同一�
 author = "DeskKit Official"
 accent_color = "#FF9F0A"
 category = "system"
+family = "hardware-performance"
+variant = "processes"
 
 [permissions]
 telemetry = ["process.top", "memory.detail"]

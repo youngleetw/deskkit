@@ -52,6 +52,9 @@ pub mod widget_id;
 /// 同一小工具的多個實例：實例鍵格式與驗證（`FP-30`）。
 pub mod instance;
 
+/// 小工具「家族 → 款式 → 實例」核心資料契約：靜態家族／款式註冊表、舊設定無痛遷移與實例視圖模型。
+pub mod family;
+
 /// 小工具卡片色調自訂模型（色盤預設、HSL 色相、著色強度與卡片不透明度）。
 pub mod tone;
 
@@ -69,6 +72,9 @@ pub mod launcher;
 
 /// 按鈕的「圖示磚」外觀編碼（`Button.icon` 以 `tile:` 開頭時宿主畫成 App 圖示磚）。
 pub mod tile_icon;
+
+/// Quiet Glass 共享設計系統常數、同心圓角幾何公式與硬體裝置名稱清洗工具。
+pub mod design;
 
 /// 小工具通知（`FP-34`）：內容清理、頻率上限、宿主保存的排程與 `notifications.json` 格式。
 pub mod notify_policy;
@@ -109,6 +115,11 @@ pub use widget_config::{is_sensitive_config_key, sweep_plaintext_secrets};
 pub use consent::{
     ConsentSummary, PermissionCategory, PermissionItem, build_consent_summary,
     format_consent_summary_text, format_permission_consent_text,
+};
+pub use design::{
+    CARD_GAP_COMPACT_DIP, CARD_GAP_DIP, CARD_GAP_TIGHT_DIP, CARD_INNER_MIN_RADIUS_DIP,
+    CARD_PADDING_COMPACT_DIP, CARD_PADDING_DIP, CARD_PADDING_RELAXED_DIP, SPACING_UNIT_DIP,
+    clean_hardware_name, concentric_radius, snap_to_4px,
 };
 pub use host_actions::{
     HOST_ACTION_SCHEME, HostActionDenied, HostActionPermission, KNOWN_HOST_ACTION_PERMISSIONS,
@@ -930,6 +941,32 @@ impl UiNode {
             color: SemanticColor::Secondary,
             tabular_nums,
             ellipsis: true,
+        }
+    }
+
+    /// 建立第三層輔助標註文字節點（Quiet Glass `Tertiary` 語意色，字級 `11.0`、字重 `400`、超寬省略）。
+    #[must_use]
+    pub fn tertiary_caption(content: impl Into<String>) -> Self {
+        Self::Text {
+            content: content.into(),
+            size: 11.0,
+            weight: 400,
+            color: SemanticColor::Tertiary,
+            tabular_nums: false,
+            ellipsis: true,
+        }
+    }
+
+    /// 建立數據單位文字節點（Quiet Glass `Tertiary` 語意色、字重 `400`、不省略截斷）。
+    #[must_use]
+    pub fn metric_unit(content: impl Into<String>, size: f32) -> Self {
+        Self::Text {
+            content: content.into(),
+            size,
+            weight: 400,
+            color: SemanticColor::Tertiary,
+            tabular_nums: false,
+            ellipsis: false,
         }
     }
 
@@ -2091,7 +2128,28 @@ pub struct WidgetConfigField {
     /// 當 `field_type == Number` 時的步進值
     #[serde(default)]
     pub step: Option<i64>,
+    /// 條件式顯示：僅當同一 Manifest 內 `key` 的值等於 `equals` 時，管理中心才顯示此欄位；
+    /// `key` 必須存在於同一 Manifest 的 `[[config]]` 清單（見 [`VisibleWhen`]）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_when: Option<VisibleWhen>,
+    /// 分組標籤（如 `"account"`）：管理中心將同 `group` 的欄位渲染為「整合型服務帳號列」；
+    /// 空＝不分組
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
 }
+
+/// `[[config]].visible_when` 的條件式顯示條件：僅當同一 Manifest 內指定鍵的值等於指定字串時，
+/// 管理中心才顯示該設定欄位。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisibleWhen {
+    /// 引用的設定鍵名（必須存在於同一 Manifest 的 `[[config]]` 清單）
+    pub key: String,
+    /// 觸發顯示的比較值
+    pub equals: String,
+}
+
+/// `[[config]].group` 分組標籤的長度上限（字元）：管理中心帳號列的標籤寬度固定，過長會被截斷。
+pub const MAX_CONFIG_GROUP_CHARS: usize = 16;
 
 /// 宣告於 `manifest.toml` `[[actions]]` 的小工具專屬管理中心動作按鈕。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2177,6 +2235,14 @@ pub struct ManifestWidgetSection {
     /// 省略時依官方套件 ID 推斷，第三方套件歸類於「未分類」）
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub category: String,
+    /// 家族 ID（如 `"hardware-performance"`；見 [`family::registry::FAMILIES`]）；
+    /// 空＝未宣告（向後相容，載入時由 [`family::migration`] 推導）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub family: String,
+    /// 款式 ID（如 `"processes"`；見 [`family::registry::VARIANTS`]）；
+    /// 空＝未宣告（向後相容）；必須與 `family` 成對出現
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub variant: String,
 }
 
 /// `manifest.toml` `[permissions]` 區段。
@@ -2385,6 +2451,27 @@ impl WidgetManifest {
                     field.key
                 )));
             }
+            if let Some(visible_when) = &field.visible_when {
+                let target = visible_when.key.trim();
+                if !self.config.iter().any(|f| f.key.trim() == target) {
+                    return Err(ManifestError::Validation(format!(
+                        "config field '{}' visible_when references undeclared config key '{target}'",
+                        field.key
+                    )));
+                }
+            }
+            if !field.group.is_empty() {
+                check_display_text("config.group", &field.group, MAX_CONFIG_GROUP_CHARS)?;
+            }
+        }
+        let (family, variant) = (self.widget.family.trim(), self.widget.variant.trim());
+        if family.is_empty() != variant.is_empty() {
+            return Err(ManifestError::Validation(
+                "widget.family and widget.variant must be declared together".to_string(),
+            ));
+        }
+        if !family.is_empty() {
+            family::migration::check_manifest_family(self).map_err(ManifestError::Validation)?;
         }
         for action in &self.actions {
             check_display_text(
@@ -3108,6 +3195,61 @@ preferred_interval_ms = 1000
             "notifications = true\nnotifications_usage = \"{forty}\"\n"
         ));
         assert!(WidgetManifest::from_toml_str(&ok).is_ok());
+    }
+
+    #[test]
+    fn tertiary_caption_and_metric_unit_build_expected_text_nodes() {
+        let caption = UiNode::tertiary_caption("已更新於 1 分鐘前");
+        assert_eq!(
+            caption,
+            UiNode::Text {
+                content: "已更新於 1 分鐘前".to_string(),
+                size: 11.0,
+                weight: 400,
+                color: SemanticColor::Tertiary,
+                tabular_nums: false,
+                ellipsis: true,
+            }
+        );
+        let flat_caption = caption.to_flat_nodes();
+        assert_eq!(flat_caption.len(), 1);
+        assert_eq!(
+            flat_caption[0].kind,
+            FlatNodeKind::Text {
+                content: "已更新於 1 分鐘前".to_string(),
+                size: 11.0,
+                weight: 400,
+                color: SemanticColor::Tertiary,
+                tabular_nums: false,
+                ellipsis: true,
+            }
+        );
+
+        let unit = UiNode::metric_unit("GB", 12.0);
+        assert_eq!(
+            unit,
+            UiNode::Text {
+                content: "GB".to_string(),
+                size: 12.0,
+                weight: 400,
+                color: SemanticColor::Tertiary,
+                tabular_nums: false,
+                ellipsis: false,
+            }
+        );
+        let flat_unit = unit.to_flat_nodes();
+        assert_eq!(flat_unit.len(), 1);
+        assert_eq!(
+            flat_unit[0].kind,
+            FlatNodeKind::Text {
+                content: "GB".to_string(),
+                size: 12.0,
+                weight: 400,
+                color: SemanticColor::Tertiary,
+                tabular_nums: false,
+                ellipsis: false,
+            }
+        );
     }
 
     /// 只有 `[permissions]` 內容不同的清單。

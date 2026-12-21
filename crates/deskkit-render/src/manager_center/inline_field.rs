@@ -232,6 +232,13 @@ impl InlineTextField {
         // SAFETY: 舊 GDI 物件於換上新物件後刪除；`self.hwnd` 有效。
         unsafe {
             if self.style.map(|s| s.font_px) != Some(style.font_px) {
+                // M02-⑤：與 D2D 字族選擇統一 —— 內嵌輸入欄文字為 13 DIP，
+                // scale 將 font_px 換算回 DIP 後查詢共用字體系統的字族。
+                #[allow(clippy::cast_precision_loss)]
+                let scale = style.font_px as f32 / 13.0;
+                let family = super::ui_family_for_font_px(style.font_px, scale)
+                    .unwrap_or_else(|| "Microsoft JhengHei UI".to_string());
+                let family_w = HSTRING::from(family.as_str());
                 let font = CreateFontW(
                     -style.font_px.max(6),
                     0,
@@ -246,7 +253,7 @@ impl InlineTextField {
                     CLIP_DEFAULT_PRECIS,
                     CLEARTYPE_QUALITY,
                     u32::from(FF_DONTCARE.0),
-                    w!("Microsoft JhengHei UI"),
+                    PCWSTR(family_w.as_ptr()),
                 );
                 if !font.is_invalid() {
                     let _ = SendMessageW(
