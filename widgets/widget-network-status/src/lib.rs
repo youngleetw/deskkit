@@ -268,18 +268,14 @@ impl Widget for NetworkStatusWidget {
     }
 
     /// 4×4 / 6×4：複製鈕所在標題列的格線依卡片寬度分配（見 [`header_shares`]），複製鈕收成
-    /// 30 DIP 圓鍵並與標題垂直置中；6×4 左欄不伸展（寬度由定寬空白列決定，恰為半寬）。
+    /// 30 DIP 圓鍵並與標題垂直置中；6×4 左、右欄各自伸展為半寬。
     fn on_render_flat(&self, ctx: &FrameContext) -> Vec<FlatUiNode> {
         let mut flat = self.on_render(ctx).to_flat_nodes();
         if matches!(ctx.size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4) {
             fit_copy_key_header(&mut flat, ctx.size, ctx.width_dip);
         }
         if ctx.size == WidgetSize::XLarge6x4 {
-            let root = flat.first().map(|n| n.id);
-            if let Some(left) = flat.iter_mut().find(|n| root.is_some() && n.parent == root) {
-                left.style.flex_grow = 0.0;
-            }
-            // 左欄標題列頂端對齊：標題不被列尾墊高的空白文字撐高後往下置中，仍在左上 16 DIP 處
+            // 左欄標題列頂端對齊：該列經版面伸展後標題仍固定在左上 16 DIP 處
             let title_row = flat
                 .iter()
                 .find(|n| {
@@ -305,27 +301,16 @@ impl Widget for NetworkStatusWidget {
                 NetworkStyle::CompactCards => self.render_medium_cards(),
             },
             WidgetSize::Large4x4 => self.render_large(),
-            WidgetSize::XLarge6x4 => self.render_xlarge(ctx.width_dip),
+            WidgetSize::XLarge6x4 => self.render_xlarge(),
         }
     }
 }
 
-/// 速率大數字：數值後接約 0.45 倍字級、次要色的單位。
+/// 速率大數字：數值後接約 0.45 倍字級、第三層色的單位（見 [`UiNode::metric_unit`]）。
 ///
-/// 橫列只能垂直置中；字級夠大時在單位上方墊一個空白文字，把單位往下推到數字基線。
 /// 數字與單位的間距隨字級等比放大（約 0.15 倍字級、至少 5 DIP）：大字數字的字身留白較少，
 /// 固定間距會讓 52 DIP 的「1.76MB/s」看起來比 34 DIP 的「645 KB/s」更擠。
 fn speed_number(number: String, unit: &str, size: f32) -> UiNode {
-    let unit_node = UiNode::caption(unit, (size * 0.45).round().max(11.0), false);
-    let unit_slot = if size >= 33.0 {
-        UiNode::VStack {
-            gap: 0.0,
-            padding: 0.0,
-            children: vec![UiNode::caption("", size * 0.346, false), unit_node],
-        }
-    } else {
-        unit_node
-    };
     UiNode::HStack {
         gap: (size * 0.15).max(5.0),
         padding: 0.0,
@@ -338,7 +323,7 @@ fn speed_number(number: String, unit: &str, size: f32) -> UiNode {
                 tabular_nums: true,
                 ellipsis: false,
             },
-            unit_slot,
+            UiNode::metric_unit(unit, (size * 0.45).round().max(11.0)),
             UiNode::Spacer,
         ],
     }
@@ -410,35 +395,12 @@ const COPY_KEY_DIP: f32 = 30.0;
 /// 標題區（含 IP 小字）與複製圓鍵之間的間距 (DIP)。
 const COPY_KEY_GAP: f32 = 8.0;
 
-/// 6×4 左欄標題列尾端空白文字的字級：該列約 24 DIP 高，與右欄 30 DIP 高的標題列（上移 6 DIP）同一底線。
-const XLARGE_TITLE_PAD_SIZE: f32 = 18.0;
-
 /// 6×4 左欄標題最多顯示的字元數：過長的 Wi-Fi 名稱不撐寬左欄（左欄恰為半寬才能算出右欄格線）。
 const XLARGE_TITLE_MAX_CHARS: usize = 24;
 
-/// 宿主量測空字串文字的寬度與字級之比（與字型無關），定寬空白列依此排滿指定寬度。
-const EMPTY_TEXT_WIDTH_RATIO: f32 = 1.1;
-
-/// 6×4 每欄的寬度 (DIP)：左欄由定寬空白列撐成這個寬度且不伸展，右欄取得其餘相同寬度。
+/// 6×4 每欄的寬度 (DIP)：左、右欄各自伸展為這個寬度（右欄標題列格線依此計算）。
 fn xlarge_column_width(card_width: f32) -> f32 {
     ((card_width - 2.0 * LIFTED_PADDING - XLARGE_COLUMN_GAP) / 2.0).max(0.0)
-}
-
-/// 不可見的定寬空白列：一列空字串文字，寬度合計恰為 `width`（宿主量測空字串為 1.1 倍字級寬，
-/// 與字型無關）。放在 6×4 左欄當寬度下限：橫列中的直欄寬度依內容而定，左欄不伸展時就恰為此寬。
-fn width_strut(width: f32) -> UiNode {
-    let per_text = 11.0 * EMPTY_TEXT_WIDTH_RATIO;
-    let count = (width.max(1.0) / per_text).ceil().max(1.0);
-    let size = width.max(1.0) / (count * EMPTY_TEXT_WIDTH_RATIO);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let count = count as usize;
-    UiNode::HStack {
-        gap: 0.0,
-        padding: 0.0,
-        children: (0..count)
-            .map(|_| UiNode::caption("", size, false))
-            .collect(),
-    }
 }
 
 /// 4×4 / 6×4 標題列：單欄格線依序為（4×4 才有的左緣留白）、標題區、間距、複製圓鍵、右緣留白。
@@ -536,14 +498,15 @@ const XLARGE_SPEED_SIZE: f32 = 44.0;
 /// 6×4 兩條通道之間的間距 (DIP)：左欄速率區塊與右欄走勢圖用同一間距，上下緣才對齊。
 const XLARGE_LANE_GAP: f32 = 16.0;
 
-/// 6×4 右欄標題列與走勢圖之間的間距 (DIP)：左欄標題列約 24 DIP 高、其下間距 16，右欄標題列
-/// 30 DIP 高（上移 6 DIP）、走勢圖外框另有 6 DIP 內距，間距 10 時兩欄的第一條通道同一上緣。
+/// 6×4 右欄標題列與走勢圖之間的間距 (DIP)：右欄標題列 30 DIP 高（上移 6 DIP）、走勢圖外框
+/// 另有 6 DIP 內距，與左欄標題列高度加通道間距 16 配合，兩欄的第一條通道同一上緣。
 const XLARGE_RIGHT_GAP: f32 = 10.0;
 
 /// 下載走勢的語意色（強調藍，與 4×2「速度」樣式一致）。
 const RX_COLOR: SemanticColor = SemanticColor::Accent;
 
-/// 上傳走勢的語意色（成功綠，與合併走勢圖的次折線同色）。
+/// 上傳走勢的語意色（成功綠，與磁碟活動的 ↑ 寫入同一方向色規則；合併走勢圖的次折線
+/// 由引擎以青藍繪製，不再與此同色）。
 const TX_COLOR: SemanticColor = SemanticColor::Success;
 
 /// 純圖示按鈕（4×4 / 6×4 標題列的複製鈕，格寬 30 DIP 時為圓鍵）。
@@ -864,11 +827,10 @@ impl NetworkStatusWidget {
     /// 上下緣各與左欄對應通道對齊。
     ///
     /// 根橫列內距少 [`HEADER_LIFT`]：左欄再補回同量內距，標題仍在左上 16 DIP 處；右欄標題列
-    /// 貼著根內距，30 DIP 高的複製圓鍵與標題垂直置中。左欄以定寬空白列撐成半寬且不伸展，
+    /// 貼著根內距，30 DIP 高的複製圓鍵與標題垂直置中。左、右欄各自伸展為半寬，
     /// 右欄標題列的格線係數因此可依卡片寬度算出（見 [`header_shares`]）。
-    fn render_xlarge(&self, card_width: f32) -> UiNode {
-        let strut_width = xlarge_column_width(card_width) - 2.0 * HEADER_LIFT;
-        // 每條通道：方向標籤、速率大數字、該方向峰值小字，底端是定寬空白列（撐出半寬）。
+    fn render_xlarge(&self) -> UiNode {
+        // 每條通道：方向標籤、速率大數字、該方向峰值小字，底端是彈性間隔（內容維持靠頂）。
         // 兩條通道內容同高（數值同字級），伸展後等高，與右欄兩張走勢圖一一對齊
         let lane = |direction: Direction, bps: u64, peak: u64| {
             let (number, unit) = self.compact_speed(bps);
@@ -880,20 +842,14 @@ impl NetworkStatusWidget {
                     speed_number(number, unit, XLARGE_SPEED_SIZE),
                     UiNode::caption(format!("峰值 {}", self.format_speed(peak)), 11.0, true),
                     UiNode::Spacer,
-                    width_strut(strut_width),
                 ],
             }
         };
         let left = vec![
-            // 標題列尾端墊一個空白文字：列高與右欄標題列同一底線
             UiNode::HStack {
                 gap: 0.0,
                 padding: 0.0,
-                children: vec![
-                    self.title_clipped(XLARGE_TITLE_MAX_CHARS),
-                    UiNode::Spacer,
-                    UiNode::caption("", XLARGE_TITLE_PAD_SIZE, false),
-                ],
+                children: vec![self.title_clipped(XLARGE_TITLE_MAX_CHARS)],
             },
             lane(DOWN, self.rx_bytes_per_sec, self.peak_rx_bps),
             lane(UP, self.tx_bytes_per_sec, self.peak_tx_bps),
@@ -1204,8 +1160,7 @@ mod tests {
     }
 
     /// 4×4 / 6×4：複製鈕所在標題列為單欄格線（伸展係數依卡片寬度，複製鈕所在格 30 DIP），
-    /// 標題區橫列垂直置中；根節點內距少 6 DIP，內容再補回 6 DIP。6×4 左欄不伸展，
-    /// 以定寬空白列撐成半寬。
+    /// 標題區橫列垂直置中；根節點內距少 6 DIP，內容再補回 6 DIP。6×4 左、右欄各自伸展為半寬。
     fn assert_copy_key_is_round_and_centred(widget: &NetworkStatusWidget, size: WidgetSize) {
         let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
         let flat = widget.on_render_flat(&ctx);
@@ -1241,29 +1196,13 @@ mod tests {
             assert!((shares.iter().sum::<f32>() - (ctx.width_dip - 20.0)).abs() < 0.01);
             return;
         }
-        // 6×4：四格總和為右欄寬度；左欄不伸展、內距 6，定寬空白列寬度為半寬扣左右內距
+        // 6×4：四格總和為右欄寬度；左欄與右欄各自伸展為半寬、內距 6
         let column = xlarge_column_width(ctx.width_dip);
         assert!((shares.iter().sum::<f32>() - column).abs() < 0.01);
         assert!((column * 2.0 + XLARGE_COLUMN_GAP - (ctx.width_dip - 20.0)).abs() < 0.01);
         let left = flat.iter().find(|n| n.parent == Some(flat[0].id));
-        assert!(left.is_some_and(|n| n.style.flex_grow.abs() < f32::EPSILON
+        assert!(left.is_some_and(|n| (n.style.flex_grow - 1.0).abs() < 0.01
             && (n.style.padding - HEADER_LIFT).abs() < 0.01));
-        // 兩條通道底端各一列定寬空白列（兩條通道內容同高）
-        let strut: f32 = flat
-            .iter()
-            .filter_map(|n| match &n.kind {
-                FlatNodeKind::Text { content, size, .. } if content.is_empty() => {
-                    let row = flat.iter().find(|r| Some(r.id) == n.parent);
-                    let siblings = flat.iter().filter(|s| s.parent == n.parent).count();
-                    (siblings > 3 && row.is_some()).then_some(*size * EMPTY_TEXT_WIDTH_RATIO)
-                }
-                _ => None,
-            })
-            .sum();
-        assert!(
-            (strut - 2.0 * (column - 2.0 * HEADER_LIFT)).abs() < 0.01,
-            "{strut}"
-        );
     }
 
     /// 6×4：下載（藍）與上傳（綠）為兩張獨立走勢圖（皆為主序列，因此都有填色與端點圓點），

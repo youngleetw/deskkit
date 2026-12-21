@@ -8,7 +8,7 @@
 
 use deskkit_sdk::{
     FlatNodeKind, FlatUiNode, FrameContext, MaskedTelemetryBatch, SemanticColor, UiNode, Widget,
-    WidgetSize, host_open_uri,
+    WidgetSize, clean_hardware_name, host_open_uri,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,13 +39,6 @@ impl MixerDevice {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QuickStyle {
-    ControlCenter,
-    MixerFocus,
-    PowerDeck,
-}
-
 /// 音量與多輸出裝置混音器小工具。
 #[derive(Debug)]
 pub struct QuickActionsWidget {
@@ -55,7 +48,6 @@ pub struct QuickActionsWidget {
     selected_idx: usize,
     volume_step: u8,
     switch_windows_default: bool,
-    style: QuickStyle,
 }
 
 impl Default for QuickActionsWidget {
@@ -67,7 +59,6 @@ impl Default for QuickActionsWidget {
             selected_idx: 0,
             volume_step: 5,
             switch_windows_default: true,
-            style: QuickStyle::ControlCenter,
         }
     }
 }
@@ -115,13 +106,6 @@ impl QuickActionsWidget {
                     }
                     "audio_devices_state" => {
                         self.parse_devices_state(val, prev_selected_id.as_deref());
-                    }
-                    "display_style" => {
-                        self.style = match val {
-                            "mixer_focus" => QuickStyle::MixerFocus,
-                            "power_deck" => QuickStyle::PowerDeck,
-                            _ => QuickStyle::ControlCenter,
-                        };
                     }
                     _ => {}
                 }
@@ -355,15 +339,9 @@ fn shorten(name: &str, max_chars: usize) -> String {
     }
 }
 
-/// 去掉裝置名稱中的「(R)」「(TM)」「®」「™」等商標字樣，並收斂多餘空白。
+/// 清洗裝置名稱：去掉商標字樣並收斂多餘空白（與系統其他小工具共用 [`clean_hardware_name`] 實作）。
 fn clean_device_name(raw: &str) -> String {
-    let mut name = raw.to_string();
-    for mark in [
-        "(R)", "(r)", "(TM)", "(tm)", "(Tm)", "(C)", "(c)", "®", "™", "©",
-    ] {
-        name = name.replace(mark, "");
-    }
-    name.split_whitespace().collect::<Vec<_>>().join(" ")
+    clean_hardware_name(raw)
 }
 
 /// 卡片標題（13 / 600 主文字色）。
@@ -572,7 +550,7 @@ impl QuickActionsWidget {
         let (marker, marker_color, name_color, name_weight) = if dev.is_default {
             (
                 "checkmark",
-                SemanticColor::Accent,
+                SemanticColor::Secondary,
                 SemanticColor::Primary,
                 600,
             )
@@ -607,12 +585,12 @@ impl QuickActionsWidget {
             header_children.push(Self::row_value(dev));
         }
         let header = UiNode::HStack {
-            gap: 6.0,
+            gap: 4.0,
             padding: 0.0,
             children: header_children,
         };
         UiNode::HStack {
-            gap: 10.0,
+            gap: 8.0,
             padding: 0.0,
             children: vec![
                 UiNode::VStack {
@@ -658,19 +636,19 @@ impl QuickActionsWidget {
         }
     }
 
-    /// 2×2：標題「音量」、其下一行目前輸出裝置名稱副標，再下為大數字、音量條與「− / 靜音 / +」。
+    /// 2×2：標題「音量」、其下一行目前輸出裝置名稱副標，再下為大數字與「− / 靜音 / +」
+    /// （音量條與大數字重複呈現同一個數字，不上卡面）。
     fn render_small(&self) -> UiNode {
         let out = self.active_output();
         UiNode::VStack {
-            gap: 2.0,
+            gap: 4.0,
             padding: 16.0,
             children: vec![
                 volume_header(Some(out.name.clone())),
                 Self::hero_text(&out, SMALL_HERO_SIZE),
-                Self::volume_bar(&out),
                 UiNode::Spacer,
                 UiNode::HStack {
-                    gap: 6.0,
+                    gap: 8.0,
                     padding: 0.0,
                     children: Self::volume_buttons(&out),
                 },
@@ -682,7 +660,7 @@ impl QuickActionsWidget {
     fn render_medium(&self) -> UiNode {
         let out = self.active_output();
         // 卡面常駐按鈕只留「− / 靜音 / +」三顆；切換輸出裝置不上卡面（動作仍保留）
-        let mut hero = vec![Self::hero_text(&out, 40.0), UiNode::Spacer];
+        let mut hero = vec![Self::hero_text(&out, 36.0), UiNode::Spacer];
         hero.extend(Self::volume_buttons(&out));
 
         // 標題組貼頂、音量大數字與音量條貼底，中間的彈性間隔吸收剩餘高度
@@ -690,14 +668,14 @@ impl QuickActionsWidget {
             volume_header(Some(out.name.clone())),
             UiNode::Spacer,
             UiNode::HStack {
-                gap: 6.0,
+                gap: 8.0,
                 padding: 0.0,
                 children: hero,
             },
             Self::volume_bar(&out),
         ];
         UiNode::VStack {
-            gap: 2.0,
+            gap: 4.0,
             padding: 16.0,
             children,
         }
@@ -712,7 +690,7 @@ impl QuickActionsWidget {
             let mut hero = vec![Self::hero_text(&out, LARGE_HERO_SIZE), UiNode::Spacer];
             hero.extend(Self::step_buttons());
             children.push(UiNode::HStack {
-                gap: 6.0,
+                gap: 8.0,
                 padding: 0.0,
                 children: hero,
             });
@@ -732,7 +710,7 @@ impl QuickActionsWidget {
             children.push(Self::centered_volume_buttons(&out));
         }
         UiNode::VStack {
-            gap: 6.0,
+            gap: 4.0,
             padding: 16.0,
             children,
         }
@@ -771,14 +749,13 @@ impl QuickActionsWidget {
         let short_name = shorten(&out.name, 18);
         // 左欄：標題下為「弧形 + − / +」一組，整組以上下兩個彈性間隔在標題以下的高度內垂直置中，
         // 弧形直徑由 [`QuickActionsWidget::xlarge_gauge_grow`] 調整伸展係數達成。
-        // 弧形下方開口在儀表區內本來就留有約 0.29 倍半徑的空白，組內以負間距
-        // [`QuickActionsWidget::gauge_button_overlap`] 讓按鈕上移、與弧形兩端相距約 8 DIP。
+        // 組內弧形與按鈕以 [`GAUGE_BUTTON_GAP`]（8 DIP）間距相接。
         // 靜音鍵在右欄各裝置列上（無裝置清單時才放在左欄）。
         let left = vec![
             volume_header(self.devices.is_empty().then_some(short_name)),
             UiNode::Spacer,
             UiNode::VStack {
-                gap: -Self::gauge_button_overlap(),
+                gap: GAUGE_BUTTON_GAP,
                 padding: 0.0,
                 children: vec![
                     UiNode::HStack {
@@ -822,23 +799,10 @@ impl QuickActionsWidget {
         }
     }
 
-    /// 6×4 弧形儀表區底緣與弧形兩端（含圓頭）之間的空白，扣掉想留的 [`GAUGE_BUTTON_GAP`]，
-    /// 即「− / +」需上移重疊進儀表區的高度 (DIP)。
-    ///
-    /// 依引擎的開口弧幾何（線寬 = 邊長 × 0.105 夾在 5–16、半徑 = (邊長 − 線寬) / 2 − 1，
-    /// 弧形兩端位於圓心下方 sin 45° 倍半徑處）計算。
-    fn gauge_button_overlap() -> f32 {
-        let stroke = (XLARGE_GAUGE_DIP * 0.105).clamp(5.0, 16.0);
-        let radius = (XLARGE_GAUGE_DIP - stroke) * 0.5 - 1.0;
-        let slack =
-            XLARGE_GAUGE_DIP * 0.5 - (radius * std::f32::consts::FRAC_1_SQRT_2 + stroke * 0.5);
-        (slack - GAUGE_BUTTON_GAP).max(0.0)
-    }
-
     /// 6×4 左欄「弧形 + − / +」組相對於上下彈性間隔的伸展係數。
     ///
-    /// 版面引擎沒有固定尺寸：組的基礎高度為儀表最小高度 [`GAUGE_MIN_DIP`] 加按鈕高度
-    /// （扣掉重疊），剩餘高度依伸展係數分給這一組與上下兩個彈性間隔；組內只有弧形列會伸展。
+    /// 版面引擎沒有固定尺寸：組的基礎高度為儀表最小高度 [`GAUGE_MIN_DIP`] 加按鈕高度與
+    /// [`GAUGE_BUTTON_GAP`] 間距，剩餘高度依伸展係數分給這一組與上下兩個彈性間隔；組內只有弧形列會伸展。
     /// 弧形列需要多 `extra = 目標邊長 − 64`，其餘平分給上下間隔（整組垂直置中），
     /// 係數因此為 `2 × extra / (剩餘高度 − extra)`。文字高度以行高約 1.35 倍字級估算。
     fn xlarge_gauge_grow(&self) -> f32 {
@@ -855,7 +819,7 @@ impl QuickActionsWidget {
             - subtitle
             - GAUGE_MIN_DIP
             - BUTTON_DIP
-            + Self::gauge_button_overlap();
+            - GAUGE_BUTTON_GAP;
         let extra = XLARGE_GAUGE_DIP - GAUGE_MIN_DIP;
         if free > extra {
             2.0 * extra / (free - extra)
@@ -915,8 +879,8 @@ const SPACER_GROW: f32 = 1_000.0;
 
 /// 2×2 主輸出音量大數字的字級 (DIP)：標題下多一行裝置名稱副標，字級略收以免擠掉按鈕列。
 const SMALL_HERO_SIZE: f32 = 32.0;
-/// 4×4 主輸出音量大數字的字級 (DIP)。
-const LARGE_HERO_SIZE: f32 = 44.0;
+/// 4×4 主輸出音量大數字的字級 (DIP)：與 2×2 大數字同級，收進標準字階。
+const LARGE_HERO_SIZE: f32 = 36.0;
 /// 4×4 裝置列之間的固定空白 (DIP)：四台（約 31 DIP 一列）時仍放得進大數字以下的高度。
 const LARGE_DEVICE_GAP: f32 = 16.0;
 
@@ -1009,7 +973,7 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            // 使用中的裝置：名稱前為強調色勾號，名稱主色 600；其他裝置名稱為次要色。
+            // 使用中的裝置：名稱前為次要色勾號，名稱主色 600；其他裝置名稱為次要色。
             // 標題下不再有裝置名稱副標：使用中的裝置名稱只在清單出現一次
             assert_eq!(
                 texts.iter().filter(|t| t.0 == "Realtek Audio").count(),
@@ -1019,7 +983,7 @@ mod tests {
             let active = texts.iter().position(|t| t.0 == "Realtek Audio");
             assert_eq!(
                 active.map(|i| texts[i - 1]),
-                Some(("[checkmark]", 600, SemanticColor::Accent))
+                Some(("[checkmark]", 600, SemanticColor::Secondary))
             );
             assert_eq!(
                 active.map(|i| (texts[i].1, texts[i].2)),
@@ -1234,20 +1198,19 @@ mod tests {
         );
         assert!((left[1].1 - left[3].1).abs() < f32::EPSILON);
         // 依伸展係數分配剩餘高度：弧形列多出的高度 = 目標邊長 − 儀表最小高度
-        let overlap = QuickActionsWidget::gauge_button_overlap();
-        let free = 336.0 - 32.0 - 13.0 * LINE_HEIGHT - GAUGE_MIN_DIP - BUTTON_DIP + overlap;
+        let free =
+            336.0 - 32.0 - 13.0 * LINE_HEIGHT - GAUGE_MIN_DIP - BUTTON_DIP - GAUGE_BUTTON_GAP;
         let total = left[1].1 + left[2].1 + left[3].1;
         let gauge = GAUGE_MIN_DIP + free * left[2].1 / total;
         assert!((gauge - XLARGE_GAUGE_DIP).abs() < 0.5, "{gauge}");
-        // 組內：弧形列與 − / + 以負間距相接（按鈕上移到弧形開口下方約 8 DIP 處）
+        // 組內：弧形列與 − / + 以 8 DIP 間距相接
         let group_id = flat
             .iter()
             .filter(|n| n.parent == Some(columns[0]))
             .nth(2)
             .map(|n| n.id);
         let group = flat.iter().find(|n| Some(n.id) == group_id);
-        assert!(group.is_some_and(|g| (g.style.gap + overlap).abs() < f32::EPSILON));
-        assert!((overlap - 18.5).abs() < 0.5, "{overlap}");
+        assert!(group.is_some_and(|g| (g.style.gap - GAUGE_BUTTON_GAP).abs() < f32::EPSILON));
         let right = kinds_of(columns[1]);
         assert_eq!(
             right.iter().map(|k| k.0).collect::<Vec<_>>(),

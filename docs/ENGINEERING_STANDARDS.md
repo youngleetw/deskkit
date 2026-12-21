@@ -66,10 +66,12 @@ flowchart LR
 
 ## 4. 原生 GPU 渲染、毛玻璃方案與無障礙守則
 
+> 完整視覺材質、色票、圓角、圖示與數據視覺化規格請見 [設計語言規範：Quiet Glass](./DESIGN_LANGUAGE.md)。
+
 1. **毛玻璃主方案：自模糊桌布快取（Wallpaper Blur Cache）為主、DWM Backdrop 為輔**：
-   - 由於 Windows DWM Acrylic/Mica 在 `WS_EX_NOACTIVATE` 非作用中視窗常退回純色，且 `DWMWCP_ROUND`（~8px）與自繪 20 DIP 圓角衝突，改採「**小工具背後只會是桌布**」之原生最優解：
+   - 由於 Windows DWM Acrylic/Mica 在 `WS_EX_NOACTIVATE` 非作用中視窗常退回純色，且 `DWMWCP_ROUND`（~8px）與自繪 24 DIP 圓角（`CARD_CORNER_RADIUS_DIP`）衝突，改採「**小工具背後只會是桌布**」之原生最優解：
      1. 透過 `IDesktopWallpaper` 讀取各螢幕桌布與擺放模式。
-     2. 以 WIC 解碼縮小後，透過 Direct2D / DComp Gaussian Blur **每次換桌布僅運算一次**，生成各螢幕共享模糊底圖。
+     2. 以 WIC 解碼縮小後，透過 Direct2D / DComp Gaussian Blur 搭配 `CLSID_D2D1Saturation` 飽和度提振（`saturate(180%)`，飽和度係數 `1.8`，對齊 Quiet Glass 通透毛玻璃質感）**每次換桌布僅運算一次**，生成各螢幕共享模糊底圖。
      3. 各小工具依自身螢幕座標裁切底圖，拖移時僅更新裁切偏移；遇動態桌布（如 Wallpaper Engine / 幻燈片）優雅降級半透明純色。
      4. **Tinted 桌布取色主題**直接重用此桌布管線。
    - Phase 0 `P0-02` 須完成「DWM Backdrop vs 自模糊桌布」實機對照後最終定案。

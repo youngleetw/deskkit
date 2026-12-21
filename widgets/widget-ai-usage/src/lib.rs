@@ -348,29 +348,21 @@ impl AiUsageWidget {
         format!("{window}{}", self.metric_word())
     }
 
-    /// 焦點大數字 + 緊接其後的指標名稱（13 DIP 次要色，貼齊數字基線，如 `58% 剩餘`）；
-    /// 沒有數值時只有破折號。
+    /// 焦點大數字 + 緊接其後的指標名稱（13 DIP 次要色，如 `58% 剩餘`）；沒有數值時只有破折號。
     ///
-    /// 與網路狀態的「數值 + 單位」寫法一致：橫列只能垂直置中，因此在指標名稱上方墊一個空白文字，
-    /// 把它往下推到大數字的基線。
+    /// 與網路狀態的「數值 + 單位」寫法一致：指標名稱是橫列的直接子節點、與大數字垂直置中
+    /// （4 DIP 緊貼列距，Quiet Glass §3.3 數值＋單位）。
     fn hero_with_word(&self, metric: Option<(u8, SemanticColor)>, size: f32) -> UiNode {
         let hero = Self::hero_node(metric, size);
         if metric.is_none() {
             return hero;
         }
         UiNode::HStack {
-            gap: 5.0,
+            gap: 4.0,
             padding: 0.0,
             children: vec![
                 hero,
-                UiNode::VStack {
-                    gap: 0.0,
-                    padding: 0.0,
-                    children: vec![
-                        UiNode::caption("", baseline_pad_size(size), false),
-                        UiNode::caption(self.metric_word(), METRIC_WORD_SIZE, false),
-                    ],
-                },
+                UiNode::caption(self.metric_word(), METRIC_WORD_SIZE, false),
                 UiNode::Spacer,
             ],
         }
@@ -650,7 +642,7 @@ impl AiUsageWidget {
     }
 
     /// 單行的視窗數值文字（如「每週額度剩餘 71%」）：平時次要色，剩餘偏低時改用警示色；
-    /// 沒有數值時顯示破折號。
+    /// 沒有數值時顯示第三層色的破折號。
     fn metric_line(&self, window: &str, metric: Option<(u8, SemanticColor)>) -> UiNode {
         let label = self.metric_label(window);
         match metric {
@@ -665,38 +657,33 @@ impl AiUsageWidget {
                 tabular_nums: true,
                 ellipsis: true,
             },
-            None => UiNode::caption(format!("{label} —"), 11.0, true),
+            None => tertiary_note(format!("{label} —")),
         }
     }
 
     /// 2×2：單一服務的 5 小時大數字，正下方是同一個 5 小時額度的進度條；
     /// 每週額度只留底部一行文字（不再畫第二條進度條，以免被誤讀為大數字的進度）。
-    fn render_small(&self, idx: usize, ts: u64) -> UiNode {
+    /// 重置倒數與「上次結果」標記僅在 4×2 焦點顯示——160×160 扣掉 16 內距後僅 128 DIP，
+    /// 六列內容（標題＋大數字＋進度條＋視窗標籤＋重置＋每週列）必然擠出卡片底緣。
+    fn render_small(&self, idx: usize) -> UiNode {
         let provider = PROVIDERS[idx];
         let shown = self.shown(idx);
         let mut children = vec![Self::title_node(provider.name)];
         match shown {
-            Shown::Data { quota, stale } => {
-                let reset = if stale {
-                    "無法更新，為上次結果".to_string()
-                } else {
-                    Self::reset_phrase(quota.session_reset_s, ts)
-                        .unwrap_or_else(|| Self::NO_RESET.to_string())
-                };
+            Shown::Data { quota, .. } => {
                 let sess = self.metric(quota.session_used_pct);
                 children.push(self.hero_with_word(sess, 34.0));
                 children.extend(Self::hero_bar(sess));
                 children.extend([
                     UiNode::caption(SESSION_WINDOW, 11.0, true),
-                    UiNode::caption(reset, 11.0, true),
-                    UiNode::Spacer,
                     self.metric_line(WEEKLY_WINDOW, self.metric(quota.weekly_used_pct)),
                 ]);
             }
             other => children.extend(Self::state_panel(provider, other, true)),
         }
         UiNode::VStack {
-            gap: 0.0,
+            // 列距 4 DIP（Quiet Glass §4 間距網格）：標題、大數字與狀態列之間留白
+            gap: 4.0,
             padding: 16.0,
             children,
         }
@@ -711,7 +698,7 @@ impl AiUsageWidget {
                 let sess = self.metric(quota.session_used_pct);
                 let week = self.metric(quota.weekly_used_pct);
                 let session_reset = if stale {
-                    "無法更新，為上次結果".to_string()
+                    "上次結果".to_string()
                 } else {
                     Self::reset_phrase(quota.session_reset_s, ts)
                         .unwrap_or_else(|| Self::NO_RESET.to_string())
@@ -730,16 +717,17 @@ impl AiUsageWidget {
                             children: vec![
                                 self.hero_with_word(sess, 36.0),
                                 UiNode::caption(SESSION_WINDOW, 11.0, true),
-                                UiNode::caption(session_reset, 11.0, true),
+                                tertiary_note(session_reset),
                             ],
                         },
                         UiNode::VStack {
-                            gap: 6.0,
+                            // 列距 8 DIP（Quiet Glass §4）：進度條與重置倒數同屬一組
+                            gap: 8.0,
                             padding: 0.0,
                             children: vec![
                                 Self::bar(self.metric_label(SESSION_WINDOW), sess),
                                 Self::bar(self.metric_label(WEEKLY_WINDOW), week),
-                                UiNode::caption(weekly_reset, 11.0, true),
+                                tertiary_note(weekly_reset),
                             ],
                         },
                     ],
@@ -751,7 +739,8 @@ impl AiUsageWidget {
                 children: Self::state_panel(provider, other, false),
             },
         };
-        self.framed(provider.name, 6.0, 0.0, vec![body])
+        // 標題列與內容的列距 8 DIP（Quiet Glass §4 間距網格）
+        self.framed(provider.name, 8.0, 0.0, vec![body])
     }
 
     /// 4×2 總覽：每個有數據的服務一條 5 小時進度條（標籤附重置倒數），底部一行每週數值。
@@ -778,7 +767,7 @@ impl AiUsageWidget {
             match self.shown(idx) {
                 Shown::Data { quota, stale } => {
                     let suffix = if stale {
-                        "無法更新".to_string()
+                        "上次結果".to_string()
                     } else {
                         Self::reset_phrase(quota.session_reset_s, ts)
                             .unwrap_or_else(|| Self::NO_RESET.to_string())
@@ -796,18 +785,15 @@ impl AiUsageWidget {
         }
         children.push(UiNode::Spacer);
         if !weekly_parts.is_empty() {
-            children.push(UiNode::caption(
-                format!(
-                    "{}  {}",
-                    self.metric_label(WEEKLY_WINDOW),
-                    weekly_parts.join(" · ")
-                ),
-                11.0,
-                true,
-            ));
+            children.push(tertiary_note(format!(
+                "{}  {}",
+                self.metric_label(WEEKLY_WINDOW),
+                weekly_parts.join(" · ")
+            )));
         }
         UiNode::VStack {
-            gap: 6.0,
+            // 根列距 8 DIP（Quiet Glass §4 間距網格）
+            gap: 8.0,
             padding: 16.0,
             children,
         }
@@ -829,7 +815,7 @@ impl AiUsageWidget {
                 let sess = self.metric(quota.session_used_pct);
                 let week = self.metric(quota.weekly_used_pct);
                 let session_reset = if stale {
-                    "無法更新，顯示上次結果".to_string()
+                    "上次結果".to_string()
                 } else {
                     Self::reset_phrase(quota.session_reset_s, ts)
                         .unwrap_or_else(|| Self::NO_RESET.to_string())
@@ -846,7 +832,8 @@ impl AiUsageWidget {
                                 // 「58% 剩餘」只佔內容寬度（巢狀橫列不伸展），右側說明欄取得其餘寬度
                                 self.hero_with_word(sess, LARGE_HERO_SIZE),
                                 UiNode::VStack {
-                                    gap: 1.0,
+                                    // 文字行距微調（Quiet Glass §3.3 允許 2 DIP）
+                                    gap: 2.0,
                                     padding: 0.0,
                                     children: vec![
                                         UiNode::Text {
@@ -857,7 +844,7 @@ impl AiUsageWidget {
                                             tabular_nums: true,
                                             ellipsis: true,
                                         },
-                                        UiNode::caption(session_reset, 11.0, true),
+                                        tertiary_note(session_reset),
                                     ],
                                 },
                             ],
@@ -876,11 +863,12 @@ impl AiUsageWidget {
                 let weekly_reset = Self::reset_phrase(quota.weekly_reset_s, ts)
                     .unwrap_or_else(|| Self::NO_RESET.to_string());
                 groups.push(UiNode::VStack {
-                    gap: 3.0,
+                    // 列距 4 DIP（Quiet Glass §4）：進度條與重置倒數緊貼成一組
+                    gap: 4.0,
                     padding: 0.0,
                     children: vec![
                         Self::bar(self.metric_label(WEEKLY_WINDOW), week),
-                        UiNode::caption(weekly_reset, 11.0, true),
+                        tertiary_note(weekly_reset),
                     ],
                 });
             }
@@ -901,7 +889,8 @@ impl AiUsageWidget {
             let primary_login = shown != Shown::SignedOut;
             rows.extend(others.into_iter().map(|i| self.other_row(i, primary_login)));
             groups.push(UiNode::VStack {
-                gap: 10.0,
+                // 列距 12 DIP（Quiet Glass §4 間距網格）
+                gap: 12.0,
                 padding: 0.0,
                 children: rows,
             });
@@ -920,10 +909,10 @@ impl AiUsageWidget {
     }
 }
 
-/// 4×4 / 6×4 主區塊、本週區塊與其他服務區塊之間的最小間距 (DIP)：區塊只取內容高度
+/// 4×4 / 6×4 主區塊、本週區塊與其他服務區塊之間的最小間距 (DIP，4 的倍數)：區塊只取內容高度
 /// （見 `on_render_flat`），主體直欄的列距為其一半，區塊之間與最後一組下方各夾一個彈性間隔
 /// （見 [`spread_groups`]），卡高剩餘的空白平均分到各組之間與底部，不全堆在卡片底。
-const LARGE_GROUP_GAP: f32 = 20.0;
+const LARGE_GROUP_GAP: f32 = 24.0;
 /// 純文字主要按鈕的圖示欄位：只有樣式後綴，宿主畫成強調色實心膠囊、白字、不預留圖示寬度。
 const PRIMARY_STYLE: &str = ":primary";
 
@@ -940,6 +929,7 @@ fn spread_groups(groups: Vec<UiNode>) -> Vec<UiNode> {
 /// 卡片內距 (DIP)：標題落在左上 16 DIP 內距處。
 const CARD_PADDING: f32 = 16.0;
 /// 「›」切換鈕高出標題文字的一半 (DIP)：30 DIP 圓鍵與約 18 DIP 高的標題垂直置中時的上下差。
+/// 光學補償值（4 DIP 網格的光學例外）：抵消圓鍵與標題置中時產生的垂直偏移。
 const HEADER_LIFT: f32 = 6.0;
 /// 標題列右上「›」圓鍵的邊長 (DIP)：宿主純圖示鈕的最小寬度，與高度相同即為圓形。
 const SWITCH_KEY_DIP: f32 = 30.0;
@@ -962,12 +952,16 @@ const LARGE_HERO_SIZE: f32 = 56.0;
 /// 大數字後指標名稱（「剩餘」／「已用」）的字級 (DIP)。
 const METRIC_WORD_SIZE: f32 = 13.0;
 
-/// 指標名稱上方墊高用空白文字的字級：使 [`METRIC_WORD_SIZE`] 的小字基線與 `hero_size` 大數字的基線對齊。
-///
-/// 橫列內的子節點垂直置中；以行高約 1.33 倍字級、基線約在 1.08 倍字級處估算，
-/// 墊高量為 `0.83 ×（大字級 − 小字級）`，換算成空白文字字級再除以行高倍數。
-fn baseline_pad_size(hero_size: f32) -> f32 {
-    ((hero_size - METRIC_WORD_SIZE) * 0.62).max(1.0)
+/// 第三層輔助標註文字（重置倒數、「上次結果」等）：11 DIP、400 字重、Tertiary 語意色、等寬數字。
+fn tertiary_note(content: impl Into<String>) -> UiNode {
+    UiNode::Text {
+        content: content.into(),
+        size: 11.0,
+        weight: 400,
+        color: SemanticColor::Tertiary,
+        tabular_nums: true,
+        ellipsis: true,
+    }
 }
 
 impl Widget for AiUsageWidget {
@@ -1095,7 +1089,7 @@ impl Widget for AiUsageWidget {
         }
         let active = self.nearest_enabled(self.active_idx);
         match ctx.size {
-            WidgetSize::Small2x2 => self.render_small(active, ts),
+            WidgetSize::Small2x2 => self.render_small(active),
             WidgetSize::Medium4x2 => match self.view_mode {
                 ViewMode::Focus => self.render_medium_focus(active, ts),
                 ViewMode::Overview => self.render_medium_overview(ts),
@@ -1300,11 +1294,12 @@ mod tests {
         // 已登入時卡面沒有登入按鈕
         assert!(buttons(&flat).iter().all(|(a, _)| a == "next_provider"));
 
-        // 2×2：大數字正下方是 5 小時額度自己的進度條（58%），每週額度只剩一行文字
+        // 2×2：大數字正下方是 5 小時額度自己的進度條（58%），每週額度只剩一行文字；
+        // 重置倒數僅存在於 4×2/4×4——160×160 扣掉內距後放不下第六列（版面稽核實測）
         let small = flat_for(&w, WidgetSize::Small2x2);
         assert_hero_word(&small, "58%", "剩餘");
         assert!(has_text(&small, "5 小時額度"));
-        assert!(has_text(&small, "2 小時 06 分後重置"));
+        assert!(!has_text(&small, "2 小時 06 分後重置"));
         assert!(has_text(&small, "每週額度剩餘 71%"));
         let small_bars: Vec<(String, f32)> = small
             .iter()
@@ -1443,7 +1438,7 @@ mod tests {
     fn failed_update_keeps_last_official_values_and_says_so() {
         let mut w = AiUsageWidget::default();
         assert!(w.on_init(&signed_in_codex()).is_ok());
-        // 之後一次同步失敗：沿用上一次的官方數值，並標示無法更新
+        // 之後一次同步失敗：沿用上一次的官方數值，並標示為上次結果
         w.apply_live_state("v1|failed|5|codex,error,,,,|claude,unknown,,,,");
         assert_eq!(
             w.shown(0),
@@ -1457,7 +1452,7 @@ mod tests {
         );
         let flat = flat_for(&w, WidgetSize::Medium4x2);
         assert!(has_text(&flat, "58%"));
-        assert!(has_text(&flat, "無法更新，為上次結果"));
+        assert!(has_text(&flat, "上次結果"));
         // 從未成功過的服務：顯示失敗與重試按鈕
         let mut fresh = AiUsageWidget::default();
         fresh.apply_live_state("v1|failed||codex,error,,,,|claude,unknown,,,,");
@@ -1622,7 +1617,7 @@ mod tests {
             let flat = flat_for(&w, size);
             let root = &flat[0];
             assert!(matches!(root.kind, FlatNodeKind::VStack));
-            // 根直欄：[標題列, 主體直欄]；主體直欄列距 10 DIP（組與組之間至少 20 DIP）
+            // 根直欄：[標題列, 主體直欄]；主體直欄列距 12 DIP（組與組之間至少 24 DIP）
             let top: Vec<&FlatUiNode> = flat.iter().filter(|n| n.parent == Some(root.id)).collect();
             assert_eq!(top.len(), 2, "{size:?}");
             let body = top[1];
@@ -1631,7 +1626,7 @@ mod tests {
                 (body.style.gap * 2.0 - LARGE_GROUP_GAP).abs() < 0.01,
                 "{size:?}"
             );
-            assert!((LARGE_GROUP_GAP - 20.0).abs() < f32::EPSILON);
+            assert!((LARGE_GROUP_GAP - 24.0).abs() < f32::EPSILON);
             let children: Vec<&FlatUiNode> =
                 flat.iter().filter(|n| n.parent == Some(body.id)).collect();
             // 主區塊、每週區塊、其他服務區塊：三組只取內容高度，每組之後一個彈性間隔

@@ -258,13 +258,7 @@ impl SystemUsageWidget {
             auto_scale: false,
             color: base,
         }
-        .with_grid_lines(
-            if matches!(size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4) {
-                3
-            } else {
-                2
-            },
-        );
+        .with_grid_lines(2);
         let extra = extra_bar.map(|(bar_label, bar_ratio, bar_val)| UiNode::ProgressBar {
             label: bar_label,
             ratio: bar_ratio.clamp(0.0, 1.0),
@@ -275,7 +269,7 @@ impl SystemUsageWidget {
         match size {
             // 標題在左上，其下單一圓環（名稱已是標題，圓環下不再重複）
             WidgetSize::Small2x2 => UiNode::VStack {
-                gap: 6.0,
+                gap: 8.0,
                 padding: 16.0,
                 children: vec![title_text(short_title.to_string()), ring(String::new())],
             },
@@ -290,11 +284,11 @@ impl SystemUsageWidget {
                         children: vec![ring(String::new())],
                     },
                     UiNode::VStack {
-                        gap: 2.0,
+                        gap: 4.0,
                         padding: 0.0,
                         children: vec![
                             title_text(short_title.to_string()),
-                            UiNode::caption(sub_meta, 11.0, true),
+                            UiNode::tertiary_caption(sub_meta),
                             chart,
                         ],
                     },
@@ -304,7 +298,7 @@ impl SystemUsageWidget {
                 let mut header = vec![title_text(title), UiNode::Spacer];
                 // 已有明細條時不在標題列重複同一組數字
                 if extra.is_none() {
-                    header.push(UiNode::caption(sub_meta, 11.0, true));
+                    header.push(UiNode::tertiary_caption(sub_meta));
                 }
                 let mut children = vec![
                     UiNode::HStack {
@@ -322,7 +316,7 @@ impl SystemUsageWidget {
                 ];
                 children.extend(extra);
                 UiNode::VStack {
-                    gap: 10.0,
+                    gap: 12.0,
                     padding: 16.0,
                     children,
                 }
@@ -330,20 +324,20 @@ impl SystemUsageWidget {
             WidgetSize::XLarge6x4 => {
                 let mut left = vec![title_text(title)];
                 if extra.is_none() && !sub_meta.is_empty() {
-                    left.push(UiNode::caption(sub_meta, 11.0, true));
+                    left.push(UiNode::tertiary_caption(sub_meta));
                 }
                 left.push(ring(String::new()));
                 // 走勢圖撐滿右欄：縱軸固定 0–100%，標籤緊貼圖上緣並註明近 60 秒峰值
                 let (points, peak) = fit_series(history);
                 let mut right = vec![
-                    UiNode::caption(trend_caption(short_title, peak), 11.0, true),
+                    UiNode::tertiary_caption(trend_caption(short_title, peak)),
                     UiNode::Sparkline {
                         points,
                         secondary: None,
                         auto_scale: false,
                         color: base,
                     }
-                    .with_grid_lines(3),
+                    .with_grid_lines(2),
                 ];
                 right.extend(extra);
                 UiNode::HStack {
@@ -351,7 +345,7 @@ impl SystemUsageWidget {
                     padding: 16.0,
                     children: vec![
                         UiNode::VStack {
-                            gap: 6.0,
+                            gap: 8.0,
                             padding: 0.0,
                             children: left,
                         },
@@ -380,22 +374,18 @@ impl SystemUsageWidget {
             // 面積填色維持 CPU 基本色；負載警示只由圓環與進度條變色表達
             color: CPU_COLOR,
         }
-        .with_grid_lines(3)
+        .with_grid_lines(2)
     }
 
     /// 走勢圖標頭：左側「CPU · 60 秒」寫明這條線是哪個指標，右側為近 60 秒峰值。
     fn trend_header(&self) -> UiNode {
         let history = self.cpu_history.to_ordered_vec();
-        let mut header = vec![
-            UiNode::caption(CPU_TREND_LABEL, 11.0, false),
-            UiNode::Spacer,
-        ];
+        let mut header = vec![UiNode::tertiary_caption(CPU_TREND_LABEL), UiNode::Spacer];
         if !history.is_empty() {
-            header.push(UiNode::caption(
-                format!("峰值 {:.0}%", series_peak(&history) * 100.0),
-                11.0,
-                true,
-            ));
+            header.push(UiNode::tertiary_caption(format!(
+                "峰值 {:.0}%",
+                series_peak(&history) * 100.0
+            )));
         }
         UiNode::HStack {
             gap: 8.0,
@@ -434,13 +424,13 @@ fn trend_caption(metric: &str, peak: f32) -> String {
     format!("過去 60 秒 · {metric}{sep}峰值 {:.0}%", peak * 100.0)
 }
 
-/// 卡片標題（13 / 600 主文字色）。
+/// 卡片標題（13 / 600 次要色）。
 fn title_text(content: String) -> UiNode {
     UiNode::Text {
         content,
         size: 13.0,
         weight: 600,
-        color: SemanticColor::Primary,
+        color: SemanticColor::Secondary,
         tabular_nums: false,
         ellipsis: true,
     }
@@ -452,7 +442,14 @@ fn detail_row(label: &str, value: String) -> UiNode {
         gap: 8.0,
         padding: 0.0,
         children: vec![
-            UiNode::caption(label, 12.0, false),
+            UiNode::Text {
+                content: label.to_string(),
+                size: 12.0,
+                weight: 500,
+                color: SemanticColor::Tertiary,
+                tabular_nums: false,
+                ellipsis: true,
+            },
             UiNode::Spacer,
             UiNode::Text {
                 content: value,
@@ -703,9 +700,9 @@ impl Widget for SystemUsageWidget {
                 Self::metric_ring("RAM", self.ram_pct, ram_val.clone(), ram_color),
             ],
         };
-        // 標題「系統」在左上；三條進度條連同標題以 6 DIP 列距剛好排滿 2x2 卡高
+        // 標題「系統」在左上；三條進度條連同標題以 8 DIP 列距排滿 2x2 卡高
         let bars = || UiNode::VStack {
-            gap: 6.0,
+            gap: 8.0,
             padding: 16.0,
             children: vec![
                 title_text("系統".to_string()),
@@ -718,7 +715,7 @@ impl Widget for SystemUsageWidget {
             WidgetSize::Small2x2 => bars(),
             WidgetSize::Medium4x2 => match self.chart_style {
                 ChartStyle::Rings => UiNode::VStack {
-                    gap: 6.0,
+                    gap: 8.0,
                     padding: 16.0,
                     children: vec![title_text("系統".to_string()), rings(12.0, 0.0)],
                 },
@@ -734,12 +731,12 @@ impl Widget for SystemUsageWidget {
                     };
                     // 數值列之下標明走勢圖只畫 CPU，不讓人誤以為是三個指標的合計
                     UiNode::VStack {
-                        gap: 6.0,
+                        gap: 8.0,
                         padding: 16.0,
                         children: vec![
                             title_text("系統".to_string()),
                             UiNode::HStack {
-                                gap: 14.0,
+                                gap: 12.0,
                                 padding: 0.0,
                                 children: vec![
                                     stat(format!("CPU {cpu_val}")),
@@ -761,7 +758,6 @@ impl Widget for SystemUsageWidget {
                 let mut children = vec![
                     title_text("系統".to_string()),
                     rings(12.0, 0.0),
-                    UiNode::divider(),
                     UiNode::VStack {
                         gap: 4.0,
                         padding: 0.0,
@@ -777,12 +773,9 @@ impl Widget for SystemUsageWidget {
                 .filter(|(_, value)| !value.is_empty())
                 .map(|(label, value)| detail_row(label, value))
                 .collect();
-                if !detail_rows.is_empty() {
-                    children.push(UiNode::divider());
-                    children.extend(detail_rows);
-                }
+                children.extend(detail_rows);
                 UiNode::VStack {
-                    gap: 8.0,
+                    gap: 12.0,
                     padding: 16.0,
                     children,
                 }
@@ -840,18 +833,17 @@ impl SystemUsageWidget {
             let (points, peak) = fit_series(&history);
             let mut info = vec![UiNode::Spacer, title_text(name.to_string())];
             if !detail.is_empty() {
-                info.push(UiNode::caption(detail, 11.0, true));
+                info.push(UiNode::tertiary_caption(detail));
             }
             if !history.is_empty() {
-                info.push(UiNode::caption(
-                    format!("60 秒峰值 {:.0}%", peak * 100.0),
-                    11.0,
-                    true,
-                ));
+                info.push(UiNode::tertiary_caption(format!(
+                    "60 秒峰值 {:.0}%",
+                    peak * 100.0
+                )));
             }
             info.push(UiNode::Spacer);
             info_col.push(UiNode::VStack {
-                gap: 2.0,
+                gap: 4.0,
                 padding: 0.0,
                 children: info,
             });
@@ -884,7 +876,7 @@ impl SystemUsageWidget {
 }
 
 /// 6×4 每列走勢圖四周的內縮 (DIP)。
-const XLARGE_CHART_INSET: f32 = 10.0;
+const XLARGE_CHART_INSET: f32 = 8.0;
 /// 6×4 走勢圖欄的伸展係數（圓環欄與名稱明細欄為 1）。
 const XLARGE_CHART_GROW: f32 = 4.0;
 /// 4×4 圓環列的伸展係數（說明列＋走勢圖直欄為 1）：剩餘高度（約 90 DIP）幾乎都給圓環列，
@@ -1071,7 +1063,7 @@ mod tests {
                         Some((content.as_str(), *size, *weight, *color)),
                     _ => None,
                 }),
-                Some(("系統", s, 600, SemanticColor::Primary)) if (s - 13.0).abs() < f32::EPSILON
+                Some(("系統", s, 600, SemanticColor::Secondary)) if (s - 13.0).abs() < f32::EPSILON
             );
             let has_text = |needle: &str| {
                 flat.iter().any(|n| {

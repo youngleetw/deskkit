@@ -6,6 +6,8 @@
 //! - 淡入淡出與臨界阻尼彈簧位移：落點於網格間切換時平滑滑動而非瞬移。
 //! - 僅於使用者主動拖移小工具期間顯示；淡出完成即隱藏視窗，靜止時零 GPU/CPU 開銷。
 //! - `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，100% 不攔截點擊且不搶焦點。
+//! - 高對比模式：落點預覽只用不透明系統色（`COLOR_WINDOW`／`COLOR_WINDOWTEXT`／`COLOR_HIGHLIGHT`，
+//!   與管理中心的高對比調色盤同一來源），無半透明殘留。
 
 #![allow(unsafe_code)]
 
@@ -16,8 +18,9 @@ use deskkit_common::CARD_CORNER_RADIUS_DIP;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC,
-    HGDIOBJ, SelectObject,
+    COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetSysColor, HBITMAP, HDC, HGDIOBJ, SYS_COLOR_INDEX,
+    SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -40,6 +43,38 @@ const FILL_ALPHA: f32 = 0.16;
 const STROKE_ALPHA: f32 = 0.62;
 /// 落點框外緣暗色髮絲線不透明度（亮色桌布上維持輪廓）。
 const OUTLINE_ALPHA: f32 = 0.20;
+
+/// 高對比模式使用的系統色（與管理中心的高對比調色盤同一來源：`GetSysColor`）。
+/// 高對比下落點預覽只用這些不透明色，無半透明殘留。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct HcColors {
+    /// `COLOR_WINDOW`：填色
+    window: (f32, f32, f32),
+    /// `COLOR_WINDOWTEXT`：描邊與兩側髮絲線
+    window_text: (f32, f32, f32),
+    /// `COLOR_HIGHLIGHT`：疊放樣式的描邊環
+    highlight: (f32, f32, f32),
+}
+
+/// 讀取目前的 Windows 高對比系統色（`0x00BBGGRR` → 浮點 RGB，全部不透明）。
+fn hc_colors_from_system() -> HcColors {
+    let read = |index: SYS_COLOR_INDEX| -> (f32, f32, f32) {
+        // SAFETY: `GetSysColor` 只讀系統色表；任何索引均安全（無效索引回傳 0）。
+        let value = unsafe { GetSysColor(index) };
+        let [r, g, b, _] = value.to_le_bytes();
+        (
+            f32::from(r) / 255.0,
+            f32::from(g) / 255.0,
+            f32::from(b) / 255.0,
+        )
+    };
+    HcColors {
+        window: read(COLOR_WINDOW),
+        window_text: read(COLOR_WINDOWTEXT),
+        highlight: read(COLOR_HIGHLIGHT),
+    }
+}
+
 /// 位移彈簧角頻率（約 180ms 收斂，跟手不拖沓）。
 const MOVE_OMEGA: f32 = 26.0;
 /// 淡入淡出彈簧角頻率。
@@ -123,6 +158,8 @@ pub struct DropPreviewWindow {
     peeking: bool,
     /// 目前位圖是否為「疊放」樣式
     stack_style: bool,
+    /// 目前位圖是否為高對比樣式（系統高對比狀態改變後重繪）
+    hc: bool,
     /// 目前位圖繪製時的系統偏好版本（強調色改變後重繪疊放樣式）
     prefs_generation: u64,
     x: Spring,
@@ -176,6 +213,7 @@ impl DropPreviewWindow {
                 insert_after: None,
                 peeking: false,
                 stack_style: false,
+                hc: false,
                 prefs_generation: 0,
                 x: Spring::at(0.0),
                 y: Spring::at(0.0),
@@ -307,9 +345,17 @@ impl DropPreviewWindow {
             .is_none_or(|b| b.width != rect.width || b.height != rect.height);
         let generation = deskkit_common::system_prefs::generation();
         let accent_stale = stack_style && self.prefs_generation != generation;
-        if size_changed || self.stack_style != stack_style || accent_stale {
-            self.bitmap = render_preview_bitmap(rect.width, rect.height, dpi_scale, stack_style);
+        let hc = crate::host::is_system_high_contrast();
+        if size_changed || self.stack_style != stack_style || self.hc != hc || accent_stale {
+            self.bitmap = render_preview_bitmap(
+                rect.width,
+                rect.height,
+                dpi_scale,
+                stack_style,
+                hc.then(hc_colors_from_system),
+            );
             self.stack_style = stack_style;
+            self.hc = hc;
             self.prefs_generation = generation;
         }
 
@@ -484,6 +530,16 @@ const SQUIRCLE_REACH: f32 = 1.28;
 /// 超橢圓指數（2 為正圓；越大越方）。
 const SQUIRCLE_EXPONENT: f32 = 2.6;
 
+/// 預乘色彩的「疊在上面」：結果 = 上層 + 下層 × (1 − 上層 alpha)。
+fn premult_over(under: [f32; 4], rgb: (f32, f32, f32), a: f32) -> [f32; 4] {
+    [
+        rgb.0 * a + under[0] * (1.0 - a),
+        rgb.1 * a + under[1] * (1.0 - a),
+        rgb.2 * a + under[2] * (1.0 - a),
+        a + under[3] * (1.0 - a),
+    ]
+}
+
 /// 像素到落點外形邊緣的有號距離（內部為負）。一般與疊放兩種樣式共用，每個像素只算一次。
 fn squircle_dist(px: f32, py: f32, width: f32, height: f32, radius: f32, inset: f32) -> f32 {
     // 形狀向內縮 `inset`（外緣髮絲線的寬度），讓外緣髮絲線與反鋸齒留在視窗範圍內
@@ -502,6 +558,7 @@ fn squircle_dist(px: f32, py: f32, width: f32, height: f32, radius: f32, inset: 
 /// 以圓角矩形有號距離場計算單一像素的預乘 BGRA 值（純函式，供位圖繪製與單元測試共用）。
 ///
 /// 由外而內依序為：1px 暗色外緣髮絲線、1.5 DIP 亮色內緣描邊、半透明白色填充。
+/// 高對比模式（`hc` 為 `Some`）時三層全部改用不透明系統色，無半透明殘留。
 #[must_use]
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub(crate) fn preview_pixel(
@@ -511,8 +568,19 @@ pub(crate) fn preview_pixel(
     height: f32,
     radius: f32,
     stroke: f32,
+    hc: Option<HcColors>,
 ) -> [u8; 4] {
     let dist = squircle_dist(px, py, width, height, radius, 1.0);
+    if let Some(hc) = hc {
+        // 高對比：填色、內緣描邊與外緣髮絲線全部改用不透明系統色
+        let (inside, outline, stroke_cov) = coverages(dist, stroke);
+        let mut c = [0.0_f32; 4];
+        c = premult_over(c, hc.window, inside);
+        c = premult_over(c, hc.window_text, stroke_cov);
+        c = premult_over(c, hc.window_text, outline);
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        return [byte(c[2]), byte(c[1]), byte(c[0]), byte(c[3])];
+    }
     let (inside, outline, stroke_cov) = coverages(dist, stroke);
     let white = inside * FILL_ALPHA + stroke_cov * (STROKE_ALPHA - FILL_ALPHA);
     let black = outline * OUTLINE_ALPHA;
@@ -553,9 +621,15 @@ const STACK_INNER_HAIRLINE_ALPHA: f32 = 0.70;
 
 /// 疊放落點樣式的單一像素：由下而上為 14% 強調色填色、2 DIP 強調色描邊、描邊內側亮色髮絲線、
 /// 描邊外側暗色髮絲線（預乘 BGRA）。`(stroke, hairline)` 為描邊與髮絲線的實體像素寬度；髮絲線
-/// 隨 DPI 放大（1 DIP），200–300% 時不會細到看不見。
+/// 隨 DPI 放大（1 DIP），200–300% 時不會細到看不見。高對比模式（`hc` 為 `Some`）時四層全部改用
+/// 不透明系統色（填色 `COLOR_WINDOW`、描邊 `COLOR_HIGHLIGHT`、髮絲線 `COLOR_WINDOWTEXT`）。
 #[must_use]
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+// 高對比與一般樣式共用同一純函式入口；參數均為必要的幾何與顏色輸入
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::too_many_arguments
+)]
 pub(crate) fn stack_preview_pixel(
     px: f32,
     py: f32,
@@ -564,6 +638,7 @@ pub(crate) fn stack_preview_pixel(
     radius: f32,
     (stroke, hairline): (f32, f32),
     accent_rgb: (f32, f32, f32),
+    hc: Option<HcColors>,
 ) -> [u8; 4] {
     // 與一般落點共用外形（距離只算一次）；只換顏色。外形內縮髮絲線寬，外緣髮絲線留在位圖內
     let dist = squircle_dist(px, py, width, height, radius, hairline);
@@ -574,14 +649,17 @@ pub(crate) fn stack_preview_pixel(
     let ring = band(-stroke, 0.0);
     let inner = band(-stroke - hairline, -stroke);
     // 預乘色彩的「疊在上面」：結果 = 上層 + 下層 × (1 − 上層 alpha)
-    let over = |under: [f32; 4], rgb: (f32, f32, f32), a: f32| {
-        [
-            rgb.0 * a + under[0] * (1.0 - a),
-            rgb.1 * a + under[1] * (1.0 - a),
-            rgb.2 * a + under[2] * (1.0 - a),
-            a + under[3] * (1.0 - a),
-        ]
-    };
+    let over = |under: [f32; 4], rgb: (f32, f32, f32), a: f32| premult_over(under, rgb, a);
+    if let Some(hc) = hc {
+        // 高對比：填色、描邊與兩側髮絲線全部改用不透明系統色
+        let mut c = [0.0_f32; 4];
+        c = over(c, hc.window, inside);
+        c = over(c, hc.highlight, ring);
+        c = over(c, hc.window_text, inner);
+        c = over(c, hc.window_text, outer);
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        return [byte(c[2]), byte(c[1]), byte(c[0]), byte(c[3])];
+    }
     let fill_a = inside * STACK_FILL_ALPHA;
     let mut c = [
         accent_rgb.0 * fill_a,
@@ -598,7 +676,14 @@ pub(crate) fn stack_preview_pixel(
 
 /// 以落點框樣式填滿由上而下的預乘 BGRA 像素緩衝區（`pixels` 長度須為 `width * height * 4`）。
 #[allow(clippy::cast_precision_loss)]
-fn fill_preview_pixels(pixels: &mut [u8], width: i32, height: i32, dpi_scale: f32, stack: bool) {
+fn fill_preview_pixels(
+    pixels: &mut [u8],
+    width: i32,
+    height: i32,
+    dpi_scale: f32,
+    stack: bool,
+    hc: Option<HcColors>,
+) {
     let scale = dpi_scale.max(0.5);
     let radius = CARD_CORNER_RADIUS_DIP * scale - 1.0;
     let stroke = if stack {
@@ -618,8 +703,8 @@ fn fill_preview_pixels(pixels: &mut [u8], width: i32, height: i32, dpi_scale: f3
         for (col, px) in line.chunks_exact_mut(4).enumerate() {
             let (x, y) = (col as f32 + 0.5, row as f32 + 0.5);
             px.copy_from_slice(&match accent {
-                Some(rgb) => stack_preview_pixel(x, y, w, h, radius, (stroke, hairline), rgb),
-                None => preview_pixel(x, y, w, h, radius, stroke),
+                Some(rgb) => stack_preview_pixel(x, y, w, h, radius, (stroke, hairline), rgb, hc),
+                None => preview_pixel(x, y, w, h, radius, stroke, hc),
             });
         }
     }
@@ -632,7 +717,14 @@ pub fn stack_drop_preview_bgra(width: i32, height: i32, dpi_scale: f32) -> Vec<u
         * usize::try_from(height.max(0)).unwrap_or(0)
         * 4;
     let mut pixels = vec![0u8; len];
-    fill_preview_pixels(&mut pixels, width, height, dpi_scale, true);
+    fill_preview_pixels(
+        &mut pixels,
+        width,
+        height,
+        dpi_scale,
+        true,
+        crate::host::is_system_high_contrast().then(hc_colors_from_system),
+    );
     pixels
 }
 
@@ -643,6 +735,7 @@ fn render_preview_bitmap(
     height: i32,
     dpi_scale: f32,
     stack: bool,
+    hc: Option<HcColors>,
 ) -> Option<PreviewBitmap> {
     if width < 4 || height < 4 {
         return None;
@@ -687,7 +780,7 @@ fn render_preview_bitmap(
         let w = usize::try_from(width).unwrap_or(0);
         let h = usize::try_from(height).unwrap_or(0);
         let pixels = std::slice::from_raw_parts_mut(bits.cast::<u8>(), w * h * 4);
-        fill_preview_pixels(pixels, width, height, dpi_scale, stack);
+        fill_preview_pixels(pixels, width, height, dpi_scale, stack, hc);
 
         let previous = SelectObject(dc, bitmap.into());
         Some(PreviewBitmap {
@@ -717,16 +810,16 @@ mod tests {
     #[test]
     fn preview_pixels_are_transparent_outside_and_antialiased_at_corners() {
         // 角落頂點落在圓角外：完全透明
-        assert_eq!(preview_pixel(0.5, 0.5, 240.0, 240.0, 35.0, 2.0)[3], 0);
+        assert_eq!(preview_pixel(0.5, 0.5, 240.0, 240.0, 35.0, 2.0, None)[3], 0);
         // 中心為低不透明度填充
-        let center = preview_pixel(120.0, 120.0, 240.0, 240.0, 35.0, 2.0);
+        let center = preview_pixel(120.0, 120.0, 240.0, 240.0, 35.0, 2.0, None);
         assert!(
             center[3] > 20 && center[3] < 80,
             "center alpha={}",
             center[3]
         );
         // 邊緣描邊明顯亮於內部填充
-        let edge = preview_pixel(120.0, 2.0, 240.0, 240.0, 35.0, 2.0);
+        let edge = preview_pixel(120.0, 2.0, 240.0, 240.0, 35.0, 2.0, None);
         assert!(edge[3] > center[3]);
         // 預乘色彩不得超過 Alpha
         for sample in [center, edge] {
@@ -760,8 +853,16 @@ mod tests {
         // 300% 時髮絲線跟著變粗：最外側 3 個實體像素都是暗色髮絲線
         let blue = (STACK_ACCENT.0, STACK_ACCENT.1, STACK_ACCENT.2);
         for x in 0..3_u8 {
-            let px =
-                stack_preview_pixel(f32::from(x) + 0.5, h * 0.5, w, h, radius, (6.0, 3.0), blue);
+            let px = stack_preview_pixel(
+                f32::from(x) + 0.5,
+                h * 0.5,
+                w,
+                h,
+                radius,
+                (6.0, 3.0),
+                blue,
+                None,
+            );
             assert!(
                 px[3] > 150 && px[2] < 10,
                 "outer hairline pixel {x}: {px:?}"
@@ -769,7 +870,7 @@ mod tests {
         }
         // 強調色原樣使用：描邊中心像素就是強調色本身（不變暗、不變淡）
         let yellow = (1.0, f32::from(0xCB_u8) / 255.0, f32::from(0x3D_u8) / 255.0);
-        let mid = stack_preview_pixel(3.0, h * 0.5, w, h, radius, (3.0, 1.5), yellow);
+        let mid = stack_preview_pixel(3.0, h * 0.5, w, h, radius, (3.0, 1.5), yellow, None);
         assert!(mid[2] > 230 && mid[1] > 180, "{mid:?}");
     }
 
@@ -798,6 +899,7 @@ mod tests {
                             radius,
                             widths,
                             rgb,
+                            None,
                         );
                         let a = f32::from(px[3]) / 255.0;
                         let ch = |v: u8| f32::from(v) / 255.0 + g * (1.0 - a);
@@ -813,6 +915,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    // clamp 已保證 0..=1，`as u8` 不截斷不失號
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn high_contrast_preview_uses_opaque_system_colors() {
+        let hc = HcColors {
+            window: (0.0, 0.0, 0.0),
+            window_text: (1.0, 1.0, 1.0),
+            highlight: (0.1, 0.92, 1.0),
+        };
+        // 一般落點：中心＝不透明視窗色、邊緣描邊＝不透明視窗文字色、外形外＝全透明
+        let center = preview_pixel(120.0, 120.0, 240.0, 240.0, 35.0, 2.0, Some(hc));
+        assert_eq!(center, [0, 0, 0, 255]);
+        let edge = preview_pixel(120.0, 2.0, 240.0, 240.0, 35.0, 2.0, Some(hc));
+        assert_eq!(edge, [255, 255, 255, 255]);
+        assert_eq!(
+            preview_pixel(0.5, 0.5, 240.0, 240.0, 35.0, 2.0, Some(hc))[3],
+            0
+        );
+        // 疊放樣式：描邊像素＝不透明強調色（BGR 序），無半透明殘留
+        let (w, h, radius) = (480.0, 228.0, 20.0);
+        let ring = stack_preview_pixel(
+            3.0,
+            h * 0.5,
+            w,
+            h,
+            radius,
+            (3.0, 1.5),
+            STACK_ACCENT,
+            Some(hc),
+        );
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        assert_eq!(
+            ring,
+            [byte(1.0), byte(0.92), byte(0.1), 255],
+            "ring pixel {ring:?}"
+        );
     }
 
     #[test]

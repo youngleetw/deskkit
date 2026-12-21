@@ -1,9 +1,10 @@
 # DeskKit SDK 使用說明
 
 這份文件是 `deskkit-sdk`、`manifest.toml` 與 `wgt` 的參考手冊。第一次寫小工具請先看
-[小工具開發指南](./WIDGET_DEVELOPMENT.md)，那裡有從零開始的流程與開發守則。
+[小工具開發指南](./WIDGET_DEVELOPMENT.md)，那裡有從零開始的流程與開發守則；視覺材質、色票、圓角與圖表規範見
+[設計語言規範（Quiet Glass）](./DESIGN_LANGUAGE.md)。
 
-- 介面版本：`deskkit:widget@0.2.0`（定義在 [`wit/widget.wit`](../wit/widget.wit)，是宿主與小工具之間唯一的契約）。
+- 介面版本：`deskkit:widget@0.3.0`（定義在 [`wit/widget.wit`](../wit/widget.wit)，是宿主與小工具之間唯一的契約）。
   1.0 凍結之前仍可能調整。
 - SDK 還沒有發佈到 crates.io，目前以路徑相依的方式使用 DeskKit 原始碼內的 `crates/deskkit-sdk`。
 - 小工具編譯目標是 `wasm32-wasip2`；同一份程式碼也能以原生方式編譯來跑單元測試。
@@ -173,6 +174,7 @@ fn apply_config(&mut self, config: &str) {
 ## 4. 畫面：`UiNode`
 
 畫面是一棵宣告式的樹。宿主負責排版（flexbox 模型）、文字量測、顏色、動畫與高 DPI；小工具只描述「要放什麼」。
+完整的毛玻璃材質、同心圓角（`24 DIP` 外框）、四層純白不透明度、圖示筆畫與圖表美學見 [設計語言規範（Quiet Glass）](./DESIGN_LANGUAGE.md)。
 
 ### 容器
 
@@ -190,14 +192,20 @@ fn apply_config(&mut self, config: &str) {
 | 節點 | 欄位 | 說明 |
 | :--- | :--- | :--- |
 | `Text` | `content`, `size`, `weight`, `color`, `tabular_nums`, `ellipsis` | 文字。`weight` 400 / 500 / 600；數字會跳動時開 `tabular_nums`（等寬數字）；`ellipsis` 讓過長的文字以「…」結尾而不是換行 |
-| `RingGauge` | `label`, `ratio`, `value_text`, `color` | 圓環量表，`ratio` 為 0.0–1.0 |
+| `RingGauge` | `label`, `ratio`, `value_text`, `color` | 薄圓環量表，`ratio` 為 0.0–1.0（預設中性低干擾底軌） |
+| `RingGaugeStyled` | 同 `RingGauge` + `value_font_size`, `stroke_width` | `0.3.0` 新增：自訂中央字級與圓環線寬（DIP），建議以 `UiNode::RingGauge { .. }.with_value_font_size(..).with_stroke_width(..)` 建構 |
 | `ArcGauge` | `label`, `ratio`, `value_text`, `color` | 半圓弧量表 |
+| `ArcGaugeStyled` | 同 `ArcGauge` + `value_font_size`, `stroke_width` | `0.3.0` 新增：自訂中央字級與弧線線寬（DIP），同上以 `.with_value_font_size(..)` / `.with_stroke_width(..)` 建構 |
 | `ProgressBar` | `label`, `ratio`, `value_text`, `color` | 進度條；`label` 與 `value_text` 都留空時是較粗的純進度條 |
-| `Sparkline` | `points`, `secondary`, `auto_scale`, `color` | 走勢線；`secondary` 是第二條線（例如上傳與下載） |
+| `RangeBar` | `start`, `end`, `marker`, `start_color`, `end_color` | `0.3.0` 新增：漸層區間條與選配目前位置圓點（如一週天氣溫度條，可用捷徑 `UiNode::temp_range_bar(...)`） |
+| `Divider` | `vertical` | `0.3.0` 新增：極細髮絲分隔線（捷徑 `UiNode::divider()` 水平、`UiNode::v_divider()` 垂直） |
+| `Sparkline` | `points`, `secondary`, `auto_scale`, `color` | 平滑漸層走勢線；`secondary` 是第二條線（例如上傳與下載） |
+| `SparklineStyled` | 同 `Sparkline` + `grid_lines` | `0.3.0` 新增：指定水平參考格線條數（`0` = 無、`2` = 底與頂、`3` = 底中頂），建議以 `.with_grid_lines(n)` 建構 |
 | `Button` | `action_id`, `label`, `icon` | 按鈕；按下後呼叫 `on_action(action_id)` |
+| `ButtonStyled` | 同 `Button` + `size_hint` | `0.3.0` 新增：指定按鈕高度提示（`24.0..=52.0` DIP），建議以 `.with_size_hint(h)` 建構 |
 | `Image` | `asset_id`, `corner_radius` | 宿主提供的圖像資源 |
 
-捷徑：`UiNode::text(內容, 字級, tabular_nums)` 是主色、Semibold 的文字；`UiNode::caption(...)` 是次要色的說明文字。
+捷徑：`UiNode::text(內容, 字級, tabular_nums)` 是主色、Semibold 的文字；`UiNode::caption(...)` 是次要色的說明文字；`UiNode::divider()` / `UiNode::v_divider()` 為水平／垂直分隔線；`UiNode::temp_range_bar(...)` 為溫度區間條。
 
 ```rust
 UiNode::VStack {
@@ -226,14 +234,18 @@ UiNode::VStack {
 
 ### 顏色
 
-只能用語意色，實際色值由宿主依主題（深色、淺色、高對比）決定：
+只能用語意色，實際色值由宿主依主題（深色、淺色、桌布著色、高對比）決定（色票對照與對比保護見 [設計語言規範第 4 章](./DESIGN_LANGUAGE.md#4-色彩系統四層純白不透明度與-apple-校準色票)）：
 
 | `SemanticColor` | 用途 |
 | :--- | :--- |
-| `Primary` | 主要文字 |
-| `Secondary` | 說明文字 |
-| `Accent` | 強調（進度、連結） |
+| `Primary` | 主要文字與核心數字（Dark ~96% 純白） |
+| `Secondary` | 說明文字與次要指標（Dark ~64% 純白） |
+| `Tertiary` | `0.3.0` 新增：第三層弱化輔助標註、時間戳與刻度（Dark ~42% 純白） |
+| `Accent` | 強調（主要進度、連結、焦點按鈕） |
 | `Success` / `Warning` / `Danger` | 正常／警戒／錯誤或高負載 |
+| `Purple` | `0.3.0` 新增：紫色語意色（第二資料序列、分類或媒體點綴） |
+
+> 渲染層（`deskkit-render`）另於內部提供 Quiet Glass 擴充色 Cyan (`#64D2FF`) 與 Yellow (`#FFD60A`) 供分層天氣圖示與輔助圖形使用，維持 `wit/widget.wit@0.3.0` 不破 ABI。
 
 ### 文字標記
 
@@ -253,9 +265,9 @@ UiNode::VStack {
 | 節點 | `accessible-label` | 螢幕閱讀器看到的 |
 | :--- | :--- | :--- |
 | `Text` | 文字內容 | 卡片摘要的一部分 |
-| `RingGauge` / `ArcGauge` / `ProgressBar` | `「label: value_text」` | 卡片摘要的一部分（例如「CPU: 42%」） |
-| `Sparkline` | 「歷史走勢圖」 | 不讀（裝飾） |
-| `Button` | 按鈕文字 | 卡片底下的一個「按鈕」，可直接按下（等同滑鼠點擊，算使用者操作） |
+| `RingGauge` / `RingGaugeStyled` / `ArcGauge` / `ArcGaugeStyled` / `ProgressBar` | `「label: value_text」` | 卡片摘要的一部分（例如「CPU: 42%」） |
+| `RangeBar` / `Divider` / `Sparkline` / `SparklineStyled` | 裝飾性圖形（走勢圖為「歷史走勢圖」） | 不讀（裝飾；請搭配 `Text` 提供數值） |
+| `Button` / `ButtonStyled` | 按鈕文字 | 卡片底下的一個「按鈕」，可直接按下（等同滑鼠點擊，算使用者操作） |
 | `Image` | 資源 ID | 卡片摘要的一部分 |
 
 - 卡片本身是一個 Pane，名稱是「小工具名稱，」加上前 8 個不重複的標籤；按鈕的標籤不重複放進摘要。
@@ -416,12 +428,12 @@ id = "com.example.hello"              # 反向網域格式，只能用小寫英�
 name = "Hello 小工具"                  # 顯示名稱，最多 64 字元
 version = "0.1.0"                     # SemVer；升級時必須提高
 min_host_version = "0.1.0"            # 需要的最低 DeskKit 版本；比目前主程式新時，安裝與載入都會被拒絕
-wit_version = "0.2.0"                 # 編譯時使用的 deskkit:widget 介面版本（wit/widget.wit）；省略時視為 0.2.0
+wit_version = "0.3.0"                 # 編譯時使用的 deskkit:widget 介面版本（wit/widget.wit）；省略時視為舊版 0.2.0（與 0.3.0 宿主不相容），新套件請明確宣告 "0.3.0"
 sizes = ["small_2x2", "medium_4x2"]   # small_2x2 / medium_4x2 / large_4x4 / xlarge_6x4
 default_size = "small_2x2"            # 必須在 sizes 內
 description = "一句話說明"             # 顯示在管理中心，最多 200 字元
 author = "你的名字"                     # 最多 64 字元
-accent_color = "#0A84FF"              # 管理中心側邊欄圖示的顏色
+accent_color = "#0A84FF"              # 選填識別色元資料（Quiet Glass 管理中心側邊欄採微透明玻璃底槽與單色線性圖示，此欄保留向下相容）
 
 [permissions]
 telemetry = []                        # 見第 5 節

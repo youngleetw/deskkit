@@ -94,6 +94,37 @@ impl<'a> IconPen<'a> {
         }
     }
 
+    /// 以半徑倍率座標畫連續折線（共享 `D2D1_LINE_JOIN_ROUND` 圓角轉折，無端點重疊疊色）。
+    pub(crate) unsafe fn polyline(&self, pts: &[(f32, f32)]) -> Result<(), RenderError> {
+        let Some((&first, rest)) = pts.split_first() else {
+            return Ok(());
+        };
+        if rest.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: 路徑幾何於本區塊建立、關閉並立即繪製。
+        unsafe {
+            let path = self
+                .gpu
+                .d2d_factory
+                .CreatePathGeometry()
+                .map_err(|e| classify_dx_error("icon polyline", &e))?;
+            let sink = path
+                .Open()
+                .map_err(|e| classify_dx_error("icon polyline open", &e))?;
+            sink.BeginFigure(self.pt(first.0, first.1), D2D1_FIGURE_BEGIN_HOLLOW);
+            for &(x, y) in rest {
+                sink.AddLine(self.pt(x, y));
+            }
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close()
+                .map_err(|e| classify_dx_error("icon polyline close", &e))?;
+            self.ctx
+                .DrawGeometry(&path, self.brush, self.sw, self.stroke);
+        }
+        Ok(())
+    }
+
     /// 以角度（度，順時針，0 為正右）畫圓弧。
     unsafe fn arc(&self, radius: f32, start_deg: f32, end_deg: f32) -> Result<(), RenderError> {
         let rad = self.r * radius;
@@ -135,24 +166,31 @@ impl<'a> IconPen<'a> {
         Ok(())
     }
 
-    /// 實心三角形。
-    pub(crate) unsafe fn triangle(&self, pts: [(f32, f32); 3]) -> Result<(), RenderError> {
+    /// 實心多邊形（單一封閉路徑，無重疊疊色）。
+    pub(crate) unsafe fn polygon(&self, pts: &[(f32, f32)]) -> Result<(), RenderError> {
+        let Some((&first, rest)) = pts.split_first() else {
+            return Ok(());
+        };
+        if rest.len() < 2 {
+            return Ok(());
+        }
         // SAFETY: 路徑幾何於本區塊建立、關閉並立即填色。
         unsafe {
             let path = self
                 .gpu
                 .d2d_factory
                 .CreatePathGeometry()
-                .map_err(|e| classify_dx_error("icon tri", &e))?;
+                .map_err(|e| classify_dx_error("icon poly", &e))?;
             let sink = path
                 .Open()
-                .map_err(|e| classify_dx_error("icon tri open", &e))?;
-            sink.BeginFigure(self.pt(pts[0].0, pts[0].1), D2D1_FIGURE_BEGIN_FILLED);
-            sink.AddLine(self.pt(pts[1].0, pts[1].1));
-            sink.AddLine(self.pt(pts[2].0, pts[2].1));
+                .map_err(|e| classify_dx_error("icon poly open", &e))?;
+            sink.BeginFigure(self.pt(first.0, first.1), D2D1_FIGURE_BEGIN_FILLED);
+            for &(x, y) in rest {
+                sink.AddLine(self.pt(x, y));
+            }
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             sink.Close()
-                .map_err(|e| classify_dx_error("icon tri close", &e))?;
+                .map_err(|e| classify_dx_error("icon poly close", &e))?;
             self.ctx.FillGeometry(&path, self.brush, None);
         }
         Ok(())
@@ -212,17 +250,19 @@ pub(crate) unsafe fn draw_action_icon(pen: &IconPen<'_>, name: &str) -> Result<b
                 pen.line(0.0, -0.62, 0.0, 0.62);
             }
             "checkmark" => {
-                // Apple SF Symbols checkmark：短邊與長邊在左下方圓角相接，視覺重心略偏下
-                pen.line(-0.58, 0.04, -0.18, 0.46);
-                pen.line(-0.18, 0.46, 0.60, -0.42);
+                // Apple SF Symbols checkmark：短邊與長邊在左下方以連續圓角相接，視覺重心略偏下
+                pen.polyline(&[(-0.58, 0.04), (-0.18, 0.46), (0.60, -0.42)])?;
             }
             "refresh" => {
                 // Apple SF Symbols arrow.clockwise：290° 順時針圓弧 + 弧端無縫銜接的俐落 V 形箭頭
                 pen.arc(0.68, 30.0, 315.0)?;
                 let tip_x = 0.68 * (315.0_f32).to_radians().cos();
                 let tip_y = 0.68 * (315.0_f32).to_radians().sin();
-                pen.line(tip_x - 0.34, tip_y + 0.04, tip_x + 0.04, tip_y + 0.02);
-                pen.line(tip_x + 0.02, tip_y - 0.34, tip_x + 0.04, tip_y + 0.02);
+                pen.polyline(&[
+                    (tip_x - 0.34, tip_y + 0.04),
+                    (tip_x + 0.04, tip_y + 0.02),
+                    (tip_x + 0.02, tip_y - 0.34),
+                ])?;
             }
             "lock" => {
                 pen.round_rect(-0.58, -0.08, 0.58, 0.80, 0.20, true);
@@ -238,20 +278,16 @@ pub(crate) unsafe fn draw_action_icon(pen: &IconPen<'_>, name: &str) -> Result<b
             }
             "gear" => draw_gear(pen),
             "chevron_right" => {
-                pen.line(-0.26, -0.56, 0.30, 0.0);
-                pen.line(0.30, 0.0, -0.26, 0.56);
+                pen.polyline(&[(-0.26, -0.56), (0.30, 0.0), (-0.26, 0.56)])?;
             }
             "chevron_down" => {
-                pen.line(-0.56, -0.26, 0.0, 0.30);
-                pen.line(0.0, 0.30, 0.56, -0.26);
+                pen.polyline(&[(-0.56, -0.26), (0.0, 0.30), (0.56, -0.26)])?;
             }
             "swap" => {
                 pen.line(-0.70, -0.36, 0.66, -0.36);
-                pen.line(0.34, -0.68, 0.70, -0.36);
-                pen.line(0.34, -0.04, 0.70, -0.36);
+                pen.polyline(&[(0.34, -0.68), (0.70, -0.36), (0.34, -0.04)])?;
                 pen.line(0.70, 0.36, -0.66, 0.36);
-                pen.line(-0.34, 0.04, -0.70, 0.36);
-                pen.line(-0.34, 0.68, -0.70, 0.36);
+                pen.polyline(&[(-0.34, 0.04), (-0.70, 0.36), (-0.34, 0.68)])?;
             }
             "eye" | "eye_off" => {
                 pen.lens()?;
@@ -267,11 +303,14 @@ pub(crate) unsafe fn draw_action_icon(pen: &IconPen<'_>, name: &str) -> Result<b
                 }
             }
             "activity" => {
-                pen.line(-0.86, 0.10, -0.42, 0.10);
-                pen.line(-0.42, 0.10, -0.16, -0.62);
-                pen.line(-0.16, -0.62, 0.18, 0.62);
-                pen.line(0.18, 0.62, 0.42, 0.10);
-                pen.line(0.42, 0.10, 0.86, 0.10);
+                pen.polyline(&[
+                    (-0.86, 0.10),
+                    (-0.42, 0.10),
+                    (-0.16, -0.62),
+                    (0.18, 0.62),
+                    (0.42, 0.10),
+                    (0.86, 0.10),
+                ])?;
             }
             "link" => {
                 pen.arc_at(-0.30, 0.30, 0.34, 45.0, 225.0)?;
@@ -291,8 +330,7 @@ pub(crate) unsafe fn draw_action_icon(pen: &IconPen<'_>, name: &str) -> Result<b
             }
             "envelope" => {
                 pen.round_rect(-0.82, -0.56, 0.82, 0.56, 0.14, false);
-                pen.line(-0.74, -0.46, 0.0, 0.10);
-                pen.line(0.0, 0.10, 0.74, -0.46);
+                pen.polyline(&[(-0.74, -0.46), (0.0, 0.10), (0.74, -0.46)])?;
             }
             _ => return Ok(false),
         }

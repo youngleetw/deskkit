@@ -16,18 +16,21 @@ pub mod wit_guest;
 pub use config_memory::ConfigMemory;
 pub use deskkit_common::notify_policy::{ClickAction, Notification, NotifyError, Urgency};
 pub use deskkit_common::{
-    AlignMode, AudioSnapshot, BatterySnapshot, CARD_CORNER_RADIUS_DIP, ColorRgba, CpuSnapshot,
-    DiskSnapshot, DiskVolumeSnapshot, FlatNodeKind, FlatUiNode, GRID_CELL_DIP, GRID_GAP_DIP,
-    GRID_MARGIN_DIP, GpuSnapshot, JustifyMode, MaskedTelemetryBatch, MediaSnapshot, MemorySnapshot,
-    NetworkSnapshot, RingBuffer, SemanticColor, StyleProps, SystemSnapshot, ThemeMode, UiNode,
-    WidgetManifest, WidgetSize, WirelessDeviceBattery, WirelessDeviceKind,
+    AlignMode, AudioSnapshot, BatterySnapshot, CARD_CORNER_RADIUS_DIP, CARD_GAP_COMPACT_DIP,
+    CARD_GAP_DIP, CARD_GAP_TIGHT_DIP, CARD_INNER_MIN_RADIUS_DIP, CARD_PADDING_COMPACT_DIP,
+    CARD_PADDING_DIP, CARD_PADDING_RELAXED_DIP, ColorRgba, CpuSnapshot, DiskSnapshot,
+    DiskVolumeSnapshot, FlatNodeKind, FlatUiNode, GRID_CELL_DIP, GRID_GAP_DIP, GRID_MARGIN_DIP,
+    GpuSnapshot, JustifyMode, MaskedTelemetryBatch, MediaSnapshot, MemorySnapshot, NetworkSnapshot,
+    RingBuffer, SPACING_UNIT_DIP, SemanticColor, StyleProps, SystemSnapshot, ThemeMode, UiNode,
+    WidgetManifest, WidgetSize, WirelessDeviceBattery, WirelessDeviceKind, clean_hardware_name,
+    concentric_radius, snap_to_4px,
 };
 pub use deskkit_common::{
     CpuCoreSample, CpuCoresSnapshot, DiskIoDevice, DiskIoSnapshot, GpuDetailSnapshot,
     GpuEngineUsage, MemoryDetailSnapshot, PerformanceBatch, ProcessSample, ProcessSnapshot,
     ThermalZone,
 };
-pub use deskkit_common::{launcher, tile_icon};
+pub use deskkit_common::{design, launcher, tile_icon};
 
 /// 呼叫宿主開啟外部 `https://` 連結，或請宿主執行 `deskkit-action://<動作>` 宿主動作。
 ///

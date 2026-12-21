@@ -962,6 +962,15 @@ mod tests {
     }
 
     #[test]
+    fn hero_numerals_track_at_minus_002em() {
+        // Quiet Glass §5：Hero 數字（28–36 DIP）一律 −0.02em 字距
+        for size in [28.0_f32, 30.0, 32.0, 36.0] {
+            let em = tracking_for_size(size) / size;
+            assert!((em - (-0.02)).abs() < 1e-6, "{size}: {em}");
+        }
+    }
+
+    #[test]
     fn heavy_weights_are_softened() {
         assert_eq!(soften_weight(700), 600);
         assert_eq!(soften_weight(600), 600);

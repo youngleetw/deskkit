@@ -7,7 +7,7 @@
 
 use deskkit_sdk::{
     AlignMode, FlatNodeKind, FlatUiNode, FrameContext, MaskedTelemetryBatch, MediaSnapshot,
-    SemanticColor, UiNode, Widget, WidgetSize, host_open_uri,
+    SemanticColor, UiNode, Widget, WidgetSize, host_open_uri, snap_to_4px,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,36 +142,36 @@ impl MediaPlayerWidget {
     }
 
     /// 4×2 標頭的封面佔位：[`MEDIUM_COVER_DIP`] 見方的圓角色塊 + 音符圖示（目前無專輯圖片來源）。
+    /// 中性 `secondary` 語意色底，與大尺寸封面佔位一致（收斂視覺重量）。
     fn medium_cover() -> UiNode {
         UiNode::Image {
-            asset_id: format!("icon:music@{MEDIUM_COVER_DIP}"),
+            asset_id: format!("icon:music:secondary@{MEDIUM_COVER_DIP}"),
             corner_radius: MEDIUM_COVER_RADIUS_DIP,
         }
     }
 
     /// 放大為主視覺的封面佔位（`@<邊長>` 指定顯示尺寸，DIP）。
+    ///
+    /// 底色採中性 `secondary` 語意色（而非預設強調藍）收斂佔位視覺重量；
+    /// 圓角半徑對齊 4px 網格（[`snap_to_4px`]）。
     fn hero_cover(side: u16) -> UiNode {
         UiNode::Image {
-            asset_id: format!("icon:music@{side}"),
+            asset_id: format!("icon:music:secondary@{side}"),
             // 小封面約 12 DIP（與 4×2 相同）、大封面最多 20 DIP，圓角比例接近 Apple 專輯封面
-            corner_radius: (f32::from(side) * 0.21).clamp(10.0, 20.0),
+            corner_radius: snap_to_4px((f32::from(side) * 0.21).clamp(10.0, 20.0)),
         }
     }
 
-    /// 來源播放器與播放狀態（例：`Spotify · 正在播放`）；兩者皆無時為空字串。
-    fn source_line(&self) -> String {
-        let status = if self.is_playing() {
-            "正在播放"
-        } else if self.media.is_some() {
-            "已暫停"
-        } else {
-            ""
-        };
-        let source = self.source_name();
-        match (source.is_empty(), status.is_empty()) {
-            (false, false) => format!("{source} · {status}"),
-            (false, true) => source.to_string(),
-            (true, _) => status.to_string(),
+    /// 第三層輔助文字（Quiet Glass `Tertiary`）：時間戳、來源與專輯等次要資訊，
+    /// 不與曲名（Primary）、演出者（Secondary）爭視覺層級。
+    fn tertiary_text(content: impl Into<String>, size: f32, tabular_nums: bool) -> UiNode {
+        UiNode::Text {
+            content: content.into(),
+            size,
+            weight: 400,
+            color: SemanticColor::Tertiary,
+            tabular_nums,
+            ellipsis: true,
         }
     }
 
@@ -206,7 +206,7 @@ impl MediaPlayerWidget {
         }
     }
 
-    /// 進度區：純進度條，其下左右兩端小字為已播 / 總長。
+    /// 進度區：純進度條，其下左右兩端小字為已播 / 總長（Tertiary 時間戳）。
     fn timeline_nodes(&self) -> [UiNode; 2] {
         let (elapsed, total) = self.timeline_ends();
         [
@@ -215,22 +215,18 @@ impl MediaPlayerWidget {
                 gap: 8.0,
                 padding: 0.0,
                 children: vec![
-                    UiNode::caption(elapsed, 11.0, true),
+                    Self::tertiary_text(elapsed, 11.0, true),
                     UiNode::Spacer,
-                    UiNode::caption(total, 11.0, true),
+                    Self::tertiary_text(total, 11.0, true),
                 ],
             },
         ]
     }
 
-    /// 上一首／播放暫停／下一首；播放暫停為主要動作（`:primary` 強調色實心膠囊），
+    /// 上一首／播放暫停／下一首；播放暫停為主要動作（標準玻璃微高光膠囊，核心按鈕原語），
     /// 上一首／下一首如 Apple「播放中」只有圖示、無底色（`:plain`，懸停才淡淡浮現）。
     fn transport_buttons(&self) -> [UiNode; 3] {
-        let play_icon = if self.is_playing() {
-            "pause:primary"
-        } else {
-            "play:primary"
-        };
+        let play_icon = if self.is_playing() { "pause" } else { "play" };
         [
             Self::icon_button("prev", "prev:plain"),
             Self::icon_button("play_pause", play_icon),
@@ -420,7 +416,7 @@ impl MediaPlayerWidget {
     /// 傳輸鍵維持置中。
     fn render_medium(&self) -> UiNode {
         let source = self.source_name();
-        let trailing = (!source.is_empty()).then(|| UiNode::caption(source, 11.0, false));
+        let trailing = (!source.is_empty()).then(|| Self::tertiary_text(source, 11.0, false));
         let mut items = vec![self.header_row(15.0, trailing), UiNode::Spacer];
         let timeline = self.timeline_visible();
         if timeline {
@@ -437,7 +433,7 @@ impl MediaPlayerWidget {
                 } else {
                     format!("{elapsed} / {total}")
                 };
-                row.push(UiNode::caption(progress, 11.0, true));
+                row.push(Self::tertiary_text(progress, 11.0, true));
             }
             row.push(self.volume_caption(12.0));
             items.push(UiNode::HStack {
@@ -446,10 +442,10 @@ impl MediaPlayerWidget {
                 children: row,
             });
         } else if timeline {
-            let mut row = vec![UiNode::caption(elapsed, 11.0, true), UiNode::Spacer];
+            let mut row = vec![Self::tertiary_text(elapsed, 11.0, true), UiNode::Spacer];
             row.extend(self.transport_buttons());
             row.push(UiNode::Spacer);
-            row.push(UiNode::caption(total, 11.0, true));
+            row.push(Self::tertiary_text(total, 11.0, true));
             items.push(UiNode::HStack {
                 gap: 12.0,
                 padding: 0.0,
@@ -465,17 +461,17 @@ impl MediaPlayerWidget {
         }
     }
 
-    /// 4×4 底部置中的單行：「來源 · 播放狀態 · 音量」（例：`Spotify · 正在播放 · [speaker] 65%`，喇叭為向量圖示），
-    /// 與上方置中的曲名、演出者對齊方式一致。
+    /// 4×4 底部置中的單行：「來源 · 音量」（例：`Spotify · [speaker] 65%`，喇叭為向量圖示），
+    /// 與上方置中的曲名、演出者對齊方式一致。播放狀態由播放鍵圖示傳達，不再以文字重複標註。
     ///
-    /// 行內圖示只能放在文字開頭，音量另成一個文字節點；分隔點為獨立的 11 DIP 次要色節點，
+    /// 行內圖示只能放在文字開頭，音量另成一個文字節點；來源與分隔點為獨立的 11 DIP 第三層節點，
     /// 兩側以 4 DIP 列距排出「 · 」間距；整組由兩端的彈性間隔水平置中。
     fn large_footer(&self) -> UiNode {
-        let source = self.source_line();
+        let source = self.source_name();
         let mut children = vec![UiNode::Spacer];
         if !source.is_empty() {
-            children.push(UiNode::caption(source, 11.0, false));
-            children.push(UiNode::caption("·", 11.0, false));
+            children.push(Self::tertiary_text(source, 11.0, false));
+            children.push(Self::tertiary_text("·", 11.0, false));
         }
         children.push(self.volume_caption(11.0));
         children.push(UiNode::Spacer);
@@ -487,7 +483,7 @@ impl MediaPlayerWidget {
     }
 
     /// 4×4：封面置中在上作為主視覺，其下曲目資訊置中、進度與傳輸控制（播放鍵為主鍵），
-    /// 底部一行置中的來源、播放狀態與音量（見 [`Self::large_footer`]）；各組之間以彈性間隔均分剩餘高度。
+    /// 底部一行置中的來源與音量（見 [`Self::large_footer`]）；各組之間以彈性間隔均分剩餘高度。
     fn render_large(&self, width_dip: f32) -> UiNode {
         let mut items = vec![
             UiNode::HStack {
@@ -529,7 +525,7 @@ impl MediaPlayerWidget {
     /// 6×4：左右兩欄等高、頂端同在 16 DIP 內距處，底部同貼卡片下緣內距。
     ///
     /// - 左欄：放大封面（宿主允許的最大邊長 240 DIP）靠頂，封面下方以彈性間隔撐到欄底，
-    ///   欄底一行次要色的來源與播放狀態（例：`Spotify · 正在播放`）；
+    ///   欄底一行第三層色的來源（例：`Spotify`）；播放狀態由播放鍵圖示傳達；
     /// - 右欄：「曲名、演出者、專輯」文字群與「進度條與時間、傳輸控制列」控制群緊貼成一組
     ///   （組間約 18 DIP），上下各一個彈性間隔讓整組在音量列以上垂直置中，空白平均分在上下；
     ///   傳輸控制列在右欄（與進度條同寬）水平置中；
@@ -542,7 +538,7 @@ impl MediaPlayerWidget {
         let left = vec![
             Self::hero_cover(WIDE_COVER_DIP),
             UiNode::Spacer,
-            UiNode::caption(truncate_to_width(&self.source_line(), 18.0), 12.0, false),
+            Self::tertiary_text(truncate_to_width(self.source_name(), 18.0), 12.0, false),
         ];
 
         let mut text_group = vec![UiNode::Text {
@@ -568,7 +564,11 @@ impl MediaPlayerWidget {
             });
         }
         if !album.is_empty() {
-            text_group.push(UiNode::caption(truncate_to_width(album, 16.0), 13.0, false));
+            text_group.push(Self::tertiary_text(
+                truncate_to_width(album, 16.0),
+                13.0,
+                false,
+            ));
         }
         let right_width = wide_right_width(width_dip);
         let mut controls = Vec::with_capacity(3);
@@ -646,8 +646,9 @@ const WIDE_GROUP_GAP_DIP: f32 = 18.0;
 /// 6×4 左欄封面邊長 (DIP)：宿主圖片節點 `@<邊長>` 允許的上限。
 const WIDE_COVER_DIP: u16 = 240;
 
-/// 4×4 置中封面邊長 (DIP)：較原本 120 縮小約 15%，讓下方曲目資訊與控制列不擁擠。
-const LARGE_COVER_DIP: u16 = 102;
+/// 4×4 置中封面邊長 (DIP)：對齊 4px 網格（100 = 25 × 4）並收斂視覺重量，
+/// 讓下方曲目資訊與控制列不擁擠。
+const LARGE_COVER_DIP: u16 = 100;
 
 /// 6×4 左右兩欄間距 (DIP)。
 const WIDE_COLUMN_GAP_DIP: f32 = 20.0;
@@ -809,10 +810,11 @@ mod tests {
     use super::*;
 
     fn assert_large_sizes_use_hero_cover(w: &MediaPlayerWidget) {
-        // 4x4 / 6x4：封面放大為主視覺；音量為「圖示 + 百分比」文字，卡面只有一條進度條
+        // 4x4 / 6x4：封面放大為主視覺（中性 secondary 色佔位、4px 網格邊長）；
+        // 音量為「圖示 + 百分比」文字，卡面只有一條進度條
         for (size, cover) in [
-            (WidgetSize::Large4x4, "icon:music@102"),
-            (WidgetSize::XLarge6x4, "icon:music@240"),
+            (WidgetSize::Large4x4, "icon:music:secondary@100"),
+            (WidgetSize::XLarge6x4, "icon:music:secondary@240"),
         ] {
             let flat = w.on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.5));
             assert!(flat.iter().any(|n| matches!(
@@ -825,7 +827,7 @@ mod tests {
             )));
             assert!(flat.iter().any(|n| matches!(
                 &n.kind,
-                FlatNodeKind::Text { content, .. } if content == "Spotify · 正在播放"
+                FlatNodeKind::Text { content, .. } if content == "Spotify"
             )));
             let bars = flat
                 .iter()
@@ -859,7 +861,7 @@ mod tests {
             assert_eq!(parent_kind("play_pause"), Some(FlatNodeKind::HStack));
             assert_transport_centred(&flat, size);
         }
-        // 4x4 底部為置中的單行「來源 · 狀態 · 音量」：兩端彈性間隔夾住三個文字節點
+        // 4x4 底部為置中的單行「來源 · 音量」：兩端彈性間隔夾住三個文字節點
         let flat = w.on_render_flat(&FrameContext::for_size(
             WidgetSize::Large4x4,
             ThemeMode::Dark,
@@ -879,7 +881,24 @@ mod tests {
                 _ => "?".to_string(),
             })
             .collect();
-        assert_eq!(row, ["S", "Spotify · 正在播放", "·", "[speaker] 72%", "S"]);
+        assert_eq!(row, ["S", "Spotify", "·", "[speaker] 72%", "S"]);
+        // 來源與分隔點降為 Tertiary，音量維持 Secondary
+        let footer_colors: Vec<SemanticColor> = flat
+            .iter()
+            .filter(|n| footer.is_some() && n.parent == footer)
+            .filter_map(|n| match &n.kind {
+                FlatNodeKind::Text { color, .. } => Some(*color),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            footer_colors,
+            [
+                SemanticColor::Tertiary,
+                SemanticColor::Tertiary,
+                SemanticColor::Secondary
+            ]
+        );
         // 6x4：過長文字先截短，封面欄不被擠壓
         assert_eq!(truncate_to_width("Midnight City", 9.5), "Midnight City");
         assert_eq!(
@@ -950,12 +969,12 @@ mod tests {
         let left = children_of(columns[0].id);
         assert!(matches!(
             &left[0].kind,
-            FlatNodeKind::Image { asset_id, .. } if asset_id == "icon:music@240"
+            FlatNodeKind::Image { asset_id, .. } if asset_id == "icon:music:secondary@240"
         ));
         assert!(matches!(
             left.last().map(|n| &n.kind),
-            Some(FlatNodeKind::Text { content, color: SemanticColor::Secondary, .. })
-                if content == "Spotify · 正在播放"
+            Some(FlatNodeKind::Text { content, color: SemanticColor::Tertiary, .. })
+                if content == "Spotify"
         ));
         let right = children_of(columns[1].id);
         let footer = right.last().map(|n| children_of(n.id));
@@ -976,18 +995,16 @@ mod tests {
             .collect()
     }
 
-    /// 各尺寸（播放中）：播放／暫停為主要動作（強調色實心膠囊），上一首／下一首只有圖示、無底色。
-    fn assert_play_pause_is_primary(w: &MediaPlayerWidget) {
+    /// 各尺寸（播放中）：播放／暫停為標準玻璃微高光膠囊（核心按鈕原語、無樣式後綴），
+    /// 上一首／下一首只有圖示、無底色。
+    fn assert_play_pause_is_glass_capsule(w: &MediaPlayerWidget) {
         for size in [
             WidgetSize::Small2x2,
             WidgetSize::Medium4x2,
             WidgetSize::Large4x4,
             WidgetSize::XLarge6x4,
         ] {
-            assert_eq!(
-                button_icons(w, size),
-                ["prev:plain", "pause:primary", "next:plain"]
-            );
+            assert_eq!(button_icons(w, size), ["prev:plain", "pause", "next:plain"]);
         }
     }
 
@@ -1041,7 +1058,7 @@ mod tests {
         ));
         assert!(small.iter().any(|n| matches!(
             &n.kind,
-            FlatNodeKind::Image { asset_id, .. } if asset_id == "icon:music@56"
+            FlatNodeKind::Image { asset_id, .. } if asset_id == "icon:music:secondary@56"
         )));
         // 6x4 右欄：[間隔, 文字群, 支撐列, 控制群, 間隔, 音量列]：文字群與控制群貼成一組垂直置中
         let wide = w.on_render_flat(&FrameContext::for_size(
@@ -1069,6 +1086,8 @@ mod tests {
         assert_eq!(group_of(right[3]), 3);
     }
 
+    // 全尺寸整合測試共用同一組初始化與遙測 fixture，拆開會重複佈置。
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn renders_idle_and_playing_states_across_all_sizes() {
         let mut w = MediaPlayerWidget::default();
@@ -1136,7 +1155,7 @@ mod tests {
         assert!(flat.iter().any(|n| matches!(
             &n.kind,
             FlatNodeKind::Image { asset_id, corner_radius }
-                if asset_id == "icon:music@56" && (*corner_radius - 12.0).abs() < 0.01
+                if asset_id == "icon:music:secondary@56" && (*corner_radius - 12.0).abs() < 0.01
         )));
         let controls = flat
             .iter()
@@ -1148,8 +1167,17 @@ mod tests {
             .map(|n| &n.kind)
             .collect();
         assert_eq!(row.len(), 7);
-        assert!(matches!(row[0], FlatNodeKind::Text { content, .. } if content == "01:38"));
-        assert!(matches!(row[6], FlatNodeKind::Text { content, .. } if content == "04:03"));
+        // 控制列兩端的時間戳為 Tertiary
+        assert!(matches!(
+            row[0],
+            FlatNodeKind::Text { content, color: SemanticColor::Tertiary, .. }
+                if content == "01:38"
+        ));
+        assert!(matches!(
+            row[6],
+            FlatNodeKind::Text { content, color: SemanticColor::Tertiary, .. }
+                if content == "04:03"
+        ));
         for expected in ["Midnight City", "01:38", "04:03"] {
             assert!(flat.iter().any(|n| matches!(
                 &n.kind,
@@ -1163,13 +1191,13 @@ mod tests {
         )));
         assert_medium_source_on_title_line(&flat);
 
-        assert_play_pause_is_primary(&w);
+        assert_play_pause_is_glass_capsule(&w);
 
         assert!(w.on_action("play_pause"));
         assert!(!w.is_playing());
         assert_eq!(
             button_icons(&w, WidgetSize::Medium4x2),
-            ["prev:plain", "play:primary", "next:plain"]
+            ["prev:plain", "play", "next:plain"]
         );
         // 不在卡面上的動作仍保留行為
         for action in ["cycle_style", "toggle_mute", "vol_down", "vol_up"] {

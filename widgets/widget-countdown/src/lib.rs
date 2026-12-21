@@ -408,11 +408,11 @@ impl CountdownWidget {
         days_from_civil(year - 1, month, day.min(days_in_month(year - 1, month)))
     }
 
-    /// 進度條的說明（例如 `起算 2026/1/1 · 已過 96%`）：先寫基準日，百分比才有意義。
+    /// 進度條的說明（例如 `2026/1/1 起 · 已過 96%`）：先寫基準日，百分比才有意義。
     fn elapsed_text(target: &Target) -> String {
         let (year, month, day) = civil_from_days(Self::span_start(target));
         let elapsed = (1.0 - Self::remaining_ratio(target)) * 100.0;
-        format!("起算 {year}/{month}/{day} · 已過 {elapsed:.0}%")
+        format!("{year}/{month}/{day} 起 · 已過 {elapsed:.0}%")
     }
 
     /// 焦點數字之外的一行補充：「天時分」風格是餘下的時分；每年重複的日子另註「每年」。
@@ -482,21 +482,13 @@ impl CountdownWidget {
         if unit.is_empty() {
             return number_node;
         }
-        // 橫列只能垂直置中：單位上方墊一個空白文字，把單位往下推到與數字同一條基線
-        // （文字框高約 1.33 倍字級、基線約在 1.08 倍處，墊高字級取 0.62 ×（數字 − 單位））
+        // 單位是數字旁的 Tertiary 計量文字：橫列垂直置中即可，不再墊空白文字對基線
         UiNode::HStack {
-            gap: 6.0,
+            gap: 4.0,
             padding: 0.0,
             children: vec![
                 number_node,
-                UiNode::VStack {
-                    gap: 0.0,
-                    padding: 0.0,
-                    children: vec![
-                        UiNode::caption("", baseline_pad(size, UNIT_SIZE), false),
-                        UiNode::caption(unit, UNIT_SIZE, false),
-                    ],
-                },
+                UiNode::metric_unit(unit, UNIT_SIZE),
                 UiNode::Spacer,
             ],
         }
@@ -564,7 +556,14 @@ impl CountdownWidget {
                 children.extend(remainder.map(|text| UiNode::caption(text, 11.0, true)));
                 children.push(UiNode::Spacer);
                 children.extend(Self::elapsed_bar(target));
-                children.push(UiNode::caption(Self::date_text(target), 11.0, true));
+                children.push(UiNode::Text {
+                    content: Self::date_text(target),
+                    size: 11.0,
+                    weight: 500,
+                    color: SemanticColor::Tertiary,
+                    tabular_nums: true,
+                    ellipsis: true,
+                });
                 children
             }
         };
@@ -579,7 +578,14 @@ impl CountdownWidget {
         if self.style == CountdownStyle::Ring {
             let mut right = vec![
                 self.title_node(),
-                UiNode::caption(Self::date_text(target), 11.0, true),
+                UiNode::Text {
+                    content: Self::date_text(target),
+                    size: 11.0,
+                    weight: 500,
+                    color: SemanticColor::Tertiary,
+                    tabular_nums: true,
+                    ellipsis: true,
+                },
                 UiNode::Spacer,
             ];
             if let Some(secondary) = self.secondary_text(target) {
@@ -603,14 +609,21 @@ impl CountdownWidget {
             };
         }
         // 名稱與日期一列在上；焦點數字與橫跨全寬的進度條由上而下屬於同一組，
-        // 進度條下方單行說明它的基準：「起算 2026/1/1 · 已過 96%」（每年重複的日子右端註「每年」）
+        // 進度條下方單行說明它的基準：「2026/1/1 起 · 已過 96%」（每年重複的日子右端註「每年」）
         let mut children = vec![
             UiNode::HStack {
                 gap: 8.0,
                 padding: 0.0,
                 children: vec![
                     self.title_node(),
-                    UiNode::caption(Self::date_text(target), 11.0, true),
+                    UiNode::Text {
+                        content: Self::date_text(target),
+                        size: 11.0,
+                        weight: 500,
+                        color: SemanticColor::Tertiary,
+                        tabular_nums: true,
+                        ellipsis: true,
+                    },
                 ],
             },
             UiNode::Spacer,
@@ -657,14 +670,6 @@ impl CountdownWidget {
 
 /// 焦點數字後單位（「天後」「天前」「小時」）的字級 (DIP)。
 const UNIT_SIZE: f32 = 13.0;
-
-/// 讓 `unit` 字級的單位與 `number` 字級的數字落在同一條基線時，單位上方空白文字的字級。
-///
-/// 橫列內兩者垂直置中；文字框高約 1.33 倍字級、基線約在 1.079 倍處，
-/// 解「墊高 + 單位」直欄置中後單位基線 = 數字基線，得墊高字級約為 0.6226 ×（數字 − 單位）。
-fn baseline_pad(number: f32, unit: f32) -> f32 {
-    ((number - unit) * 0.6226).max(0.0)
-}
 
 impl Widget for CountdownWidget {
     fn id(&self) -> &'static str {
@@ -748,7 +753,7 @@ mod tests {
             .to_flat_nodes()
             .into_iter()
             .filter_map(|n| match n.kind {
-                // 單位上方墊高用的空白文字不算畫面上的文字
+                // 空白文字不算畫面上的文字
                 FlatNodeKind::Text { content, .. } if content.is_empty() => None,
                 FlatNodeKind::Text { content, .. } => Some(content),
                 FlatNodeKind::RingGauge { value_text, .. } => Some(value_text),
@@ -851,9 +856,9 @@ mod tests {
             !all.iter().any(|t| t.contains('週') && t.contains("還有")),
             "{all:?}"
         );
-        // 進度條下方單行說明基準與已過比例：起算 2026/3/15，距 3/15 還有 95 天，全程 365 天
+        // 進度條下方單行說明基準與已過比例：2026/3/15 起算，距 3/15 還有 95 天，全程 365 天
         assert!(
-            all.contains(&"起算 2026/3/15 · 已過 74%".to_string()),
+            all.contains(&"2026/3/15 起 · 已過 74%".to_string()),
             "{all:?}"
         );
         // 新年（預設）：起算日為今年元旦；同一資訊不出現兩次
@@ -865,12 +870,12 @@ mod tests {
                 "2027/1/1 週五",
                 "22",
                 "天後",
-                "起算 2026/1/1 · 已過 94%"
+                "2026/1/1 起 · 已過 94%"
             ]
         );
         let ring = texts(&widget("display_style = ring"), WidgetSize::Medium4x2);
         assert!(
-            ring.contains(&"起算 2026/1/1 · 已過 94%".to_string()),
+            ring.contains(&"2026/1/1 起 · 已過 94%".to_string()),
             "{ring:?}"
         );
         // 2 月 29 日出生：平年落在 2 月 28 日
@@ -1174,37 +1179,53 @@ mod tests {
     }
 
     #[test]
-    fn unit_sits_on_the_number_baseline() {
+    fn unit_is_tertiary_text_beside_the_number() {
         let w = widget("");
         for size in [WidgetSize::Small2x2, WidgetSize::Medium4x2] {
             let flat = w
                 .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
                 .to_flat_nodes();
-            // 「天後」包在直欄內，上方墊一個空白文字把它推到數字基線
-            let unit = flat.iter().find(
-                |n| matches!(&n.kind, FlatNodeKind::Text { content, .. } if content == "天後"),
-            );
-            let column = unit.and_then(|u| flat.iter().find(|n| Some(n.id) == u.parent));
+            // 「天後」直接緊接在數字後：Tertiary 計量文字，不再包直欄墊空白對基線
+            let unit = flat
+                .iter()
+                .find(|n| {
+                    matches!(
+                        &n.kind,
+                        FlatNodeKind::Text { content, .. } if content == "天後"
+                    )
+                })
+                .expect("天後");
             assert!(
-                column.is_some_and(|c| matches!(c.kind, FlatNodeKind::VStack)),
+                matches!(
+                    &unit.kind,
+                    FlatNodeKind::Text {
+                        size: unit_size,
+                        weight: 400,
+                        color,
+                        ..
+                    } if (*unit_size - UNIT_SIZE).abs() < 0.01 && *color == SemanticColor::Tertiary
+                ),
                 "{size:?}"
             );
-            let pad = flat.iter().find_map(|n| match &n.kind {
-                FlatNodeKind::Text { content, size, .. }
-                    if content.is_empty() && n.parent == column.map(|c| c.id) =>
-                {
-                    Some(*size)
-                }
-                _ => None,
-            });
+            // 單位的父節點是與數字同列的橫列，間距 4 DIP
+            let parent = flat
+                .iter()
+                .find(|n| n.id == unit.parent.unwrap_or(u32::MAX))
+                .expect("unit parent");
             assert!(
-                pad.is_some_and(|p| (p - baseline_pad(44.0, UNIT_SIZE)).abs() < 0.01),
-                "{size:?}: {pad:?}"
+                matches!(parent.kind, FlatNodeKind::HStack)
+                    && (parent.style.gap - 4.0).abs() < 0.01,
+                "{size:?}"
+            );
+            // 基線光學補償已移除：畫面上不再有空白文字
+            assert!(
+                !flat.iter().any(|n| matches!(
+                    &n.kind,
+                    FlatNodeKind::Text { content, .. } if content.is_empty()
+                )),
+                "{size:?}"
             );
         }
-        // 墊高字級：數字 44、單位 13 時約 19.3
-        assert!((baseline_pad(44.0, 13.0) - 19.3).abs() < 0.05);
-        assert!(baseline_pad(10.0, 13.0).abs() < f32::EPSILON);
     }
 
     #[test]

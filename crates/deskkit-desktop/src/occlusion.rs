@@ -158,11 +158,10 @@ pub enum ForegroundCover {
 /// 依前景視窗的類別與矩形分類（純函式，可測試）。`fg_rect` 為前景視窗的螢幕矩形。
 #[must_use]
 pub fn classify_foreground(class_name: &str, fg_rect: RectI32, target: RectI32) -> ForegroundCover {
-    use crate::{actions, drop_preview, manager_dialog, toast_window, tray, window};
+    use crate::{actions, drop_preview, toast_window, tray, window};
     // DeskKit 自己的介面在前景：管理中心與便條輸入框是使用者正在操作的視窗（提示不浮在上面）；
     // 卡片、提示、拖移落點預覽與系統匣控制視窗屬於桌面本身
     if class_name == tray::MANAGER_WINDOW_CLASS_NAME
-        || class_name == manager_dialog::MANAGER_DIALOG_CLASS_NAME
         || class_name == actions::NOTE_DIALOG_CLASS_NAME
     {
         return ForegroundCover::Manager;
@@ -249,7 +248,7 @@ mod tests {
 
     #[test]
     fn exported_class_names_match_the_registered_classes() {
-        use crate::{actions, drop_preview, manager_dialog, toast_window, tray, window};
+        use crate::{actions, drop_preview, toast_window, tray, window};
         let pairs = [
             (
                 window::WIDGET_WINDOW_CLASS,
@@ -265,10 +264,6 @@ mod tests {
                 drop_preview::DROP_PREVIEW_CLASS_NAME,
             ),
             (actions::NOTE_DIALOG_CLASS, actions::NOTE_DIALOG_CLASS_NAME),
-            (
-                manager_dialog::MANAGER_WINDOW_CLASS,
-                manager_dialog::MANAGER_DIALOG_CLASS_NAME,
-            ),
         ];
         for (registered, exported) in pairs {
             // SAFETY: `w!` 產生的常數字串以 NUL 結尾，於整個程式期間有效。

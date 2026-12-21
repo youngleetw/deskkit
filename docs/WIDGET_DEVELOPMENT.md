@@ -5,10 +5,11 @@ DeskKit 的每個小工具都是一個獨立套件：一個資料夾，裡面有
 官方內建的小工具與你寫的小工具走完全相同的管線（同一份 `wit/widget.wit`、同一個沙盒、同一套權限），
 主程式本身不包含任何小工具的程式碼。
 
-這份文件帶你從零做出一個小工具並分享給別人，後半是開發守則。API 與欄位的完整參考在 [SDK 使用說明](./SDK_GUIDE.md)。
+這份文件帶你從零做出一個小工具並分享給別人，後半是開發守則。API 與欄位的完整參考在 [SDK 使用說明](./SDK_GUIDE.md)，
+視覺材質、色票、圓角與圖表美學規範見 [設計語言規範（Quiet Glass）](./DESIGN_LANGUAGE.md)。
 
-> 現況（2026-12-11）：SDK 尚未發佈到 crates.io，開發時需要一份 DeskKit 原始碼；套件沒有數位簽章與市集；
-> 第三方小工具還不能連網。介面版本為 `deskkit:widget@0.2.0`，在凍結 1.0 之前可能調整。
+> 現況：SDK 尚未發佈到 crates.io，開發時需要一份 DeskKit 原始碼；套件沒有數位簽章與市集；
+> 第三方小工具還不能連網。介面版本為 `deskkit:widget@0.3.0`（支援 `RangeBar`、`Divider`、`RingGaugeStyled`／`ArcGaugeStyled`／`SparklineStyled`／`ButtonStyled` 與 `SemanticColor::Tertiary`／`Purple`），在凍結 1.0 之前可能調整。
 
 ## 1. 準備環境
 
@@ -89,7 +90,7 @@ deskkit_sdk::export_widget!(Hello);
 1. **資料從哪來**：系統資料在 `manifest.toml` 宣告遙測頻道後由 `on_telemetry` 收到；時間由 `on_wakeup` 收到；
    使用者輸入來自設定與按鈕（`on_action`）。
 2. **什麼時候重繪**：只有你回傳 `true` 的時候。
-3. **畫面長怎樣**：`on_render` 回傳一棵 `UiNode` 樹（`VStack`、`HStack`、`Text`、`RingGauge`、`ProgressBar`、`Sparkline`、`Button`…），
+3. **畫面長怎樣**：`on_render` 回傳一棵 `UiNode` 樹（`VStack`、`HStack`、`Text`、`RingGauge`／`RingGaugeStyled`、`ArcGauge`／`ArcGaugeStyled`、`ProgressBar`、`RangeBar`、`Divider`、`Sparkline`／`SparklineStyled`、`Button`／`ButtonStyled`…），
    每個尺寸各寫一種版面。
 
 各自的寫法、所有節點與欄位見 [SDK 使用說明](./SDK_GUIDE.md)。想看完整的例子，`widgets/` 目錄下的 21 個官方小工具都是用同一套 SDK 寫的：
@@ -161,11 +162,13 @@ deskkit-app --packages-dir C:\work\hello-widget\dist --audit-layout C:\work\png
 
 ### 版面與外觀
 
+完整視覺規範（Quiet Glass 毛玻璃材質、同心圓角、`1.5–1.75px` 向量圖示、薄圓環中性底軌、平滑漸層折線、硬體名稱清洗與禁止事項）請見 [設計語言規範（Quiet Glass）](./DESIGN_LANGUAGE.md)。
+
 8. **每個宣告的尺寸都要有完整的版面**，並且都通過 `--audit-layout`（不跑版、沒有被截斷的重要資訊）。
    不想支援的尺寸就不要列在 `sizes`。
-9. **只用語意色。** 不要假設背景是深色或淺色；主題、高對比都由宿主處理。
+9. **只用語意色。** 使用 `SemanticColor`（含 `0.3.0` 新增的 `Tertiary` 與 `Purple`），不要假設背景是深色或淺色；主題、桌布著色與高對比都由宿主處理。
 10. **一張卡片講一件事。** 2×2 放一個最重要的數字；大尺寸是補充細節，不是塞更多不相關的東西。
-    標題 13、說明 11–12、主要數字 40–52，最外層內距 16。
+    標題 13–14、說明 11–12、主要數字 40–52，最外層內距 16，卡片外圓角為 `24 DIP`（請依規範清洗硬體長名稱並禁止使用 Emoji 充當 UI 圖示）。
 11. **會跳動的數字開 `tabular_nums`**，避免數字寬度變化造成畫面抖動；可能過長的文字開 `ellipsis`。
 12. **資料還沒到、或這台電腦沒有該硬體時，要有明確的空狀態**（例如「沒有電池」），不要留白或顯示 0。
 13. **讓螢幕閱讀器讀得懂。** 宿主會把每個節點的 `accessible-label`（WIT `flat-ui-node.accessible-label`）交給

@@ -142,7 +142,7 @@ const XLARGE_DAY_SIZE: f32 = 13.0;
 /// 6x4 雙月曆固定的週列數：不論該月需要 5 或 6 週，兩個月格列高與底緣一致。
 const XLARGE_MONTH_WEEKS: usize = 6;
 /// 4x4 今日焦點、行程列與月曆三段之間的間距 (DIP)。
-const LARGE_SECTION_GAP: f32 = 7.0;
+const LARGE_SECTION_GAP: f32 = 8.0;
 /// 2x2 行程色條的字級 (DIP)：色條高約為字級 1.25 倍，跨滿標題與時間兩行。
 const SMALL_EVENT_BAR_SIZE: f32 = 26.0;
 /// 2x2 行程標題的寬度預算（百分之一 em）：內容寬 127 DIP 扣色條與間距後，13 DIP 約 9 個全形字。
@@ -390,7 +390,7 @@ impl CalendarWidget {
                 content: format!("[center] {h}"),
                 size: header_size,
                 weight: 600,
-                color: SemanticColor::Secondary,
+                color: SemanticColor::Tertiary,
                 tabular_nums: false,
                 ellipsis: false,
             });
@@ -434,7 +434,7 @@ impl CalendarWidget {
         UiNode::Grid {
             columns: 7,
             // 4x2 的 11 DIP 小月曆最多六週：列距收到 0（字型本身的行高已留有行距）才放得進卡高
-            gap: if font_size > MIN_TEXT_SIZE { 3.0 } else { 0.0 },
+            gap: if font_size > MIN_TEXT_SIZE { 4.0 } else { 0.0 },
             padding: 0.0,
             children: cells,
         }
@@ -621,7 +621,7 @@ fn event_row_two_line(row: &EventRow, today: i64, spec: PanelSpec) -> UiNode {
         detail.push_str(&row.location);
     }
     UiNode::HStack {
-        gap: 7.0,
+        gap: 8.0,
         padding: 0.0,
         children: vec![
             event_bar(row, 22.0),
@@ -630,7 +630,14 @@ fn event_row_two_line(row: &EventRow, today: i64, spec: PanelSpec) -> UiNode {
                 padding: 0.0,
                 children: vec![
                     event_title(&fit(&row.title, spec.title_units)),
-                    UiNode::caption(fit(&detail, spec.detail_units), 11.0, true),
+                    UiNode::Text {
+                        content: fit(&detail, spec.detail_units),
+                        size: 11.0,
+                        weight: 500,
+                        color: SemanticColor::Tertiary,
+                        tabular_nums: true,
+                        ellipsis: true,
+                    },
                 ],
             },
         ],
@@ -643,7 +650,7 @@ fn event_row_compact(row: &EventRow, today: i64, spec: PanelSpec) -> UiNode {
     // 時間與標題同為 12 DIP；整列預算扣掉時間與間距後才是標題可用寬度
     let title_units = spec.title_units.saturating_sub(text_units(&label) + 100);
     UiNode::HStack {
-        gap: 7.0,
+        gap: 8.0,
         padding: 0.0,
         children: vec![
             event_bar(row, 10.0),
@@ -740,7 +747,14 @@ impl CalendarWidget {
         ];
         children.extend(next);
         children.push(UiNode::Spacer);
-        children.push(UiNode::caption(self.footnote(today), 11.0, false));
+        children.push(UiNode::Text {
+            content: self.footnote(today),
+            size: 11.0,
+            weight: 500,
+            color: SemanticColor::Tertiary,
+            tabular_nums: false,
+            ellipsis: true,
+        });
         UiNode::VStack {
             gap: 0.0,
             padding: 16.0,
@@ -748,7 +762,7 @@ impl CalendarWidget {
         }
     }
 
-    /// 2x2 的下一筆行程：3 DIP 來源色條 + 標題（13 / 600，過長省略）與開始時間（12 DIP 次要色）。
+    /// 2x2 的下一筆行程：來源色條 + 標題（13 / 600，過長省略）與開始時間（12 DIP 第三層色）。
     ///
     /// 不顯示行程、有狀態訊息或沒有尚未結束的行程時回傳 `None`（卡面維持日期與月份）。
     fn small_next_event(&self, today: &Today) -> Option<UiNode> {
@@ -758,7 +772,7 @@ impl CalendarWidget {
         let rows = self.events.upcoming(today.epoch_day, today.minute);
         let row = rows.first()?;
         Some(UiNode::HStack {
-            gap: 7.0,
+            gap: 8.0,
             padding: 0.0,
             children: vec![
                 event_bar(row, SMALL_EVENT_BAR_SIZE),
@@ -778,7 +792,7 @@ impl CalendarWidget {
                             content: row.start_label(today.epoch_day),
                             size: 12.0,
                             weight: 500,
-                            color: SemanticColor::Secondary,
+                            color: SemanticColor::Tertiary,
                             tabular_nums: true,
                             ellipsis: true,
                         },
@@ -801,15 +815,18 @@ impl CalendarWidget {
                     children: vec![
                         Self::month_title(month_name(today.month), false),
                         UiNode::Spacer,
-                        UiNode::caption(
-                            if lunar.is_empty() {
+                        UiNode::Text {
+                            content: if lunar.is_empty() {
                                 weekday.to_string()
                             } else {
                                 format!("{weekday} · {lunar}")
                             },
-                            11.0,
-                            false,
-                        ),
+                            size: 11.0,
+                            weight: 500,
+                            color: SemanticColor::Tertiary,
+                            tabular_nums: false,
+                            ellipsis: true,
+                        },
                     ],
                 },
                 self.build_month_grid(today.year, today.month, today.day, MIN_TEXT_SIZE, None),
@@ -842,7 +859,14 @@ impl CalendarWidget {
                     children: hero_row,
                 },
                 UiNode::Spacer,
-                UiNode::caption(format!("{} 年 {} 月", today.year, today.month), 11.0, true),
+                UiNode::Text {
+                    content: format!("{} 年 {} 月", today.year, today.month),
+                    size: 11.0,
+                    weight: 500,
+                    color: SemanticColor::Tertiary,
+                    tabular_nums: true,
+                    ellipsis: true,
+                },
             ],
         }
     }
@@ -868,7 +892,7 @@ impl CalendarWidget {
             let mut rows = self.events_panel(today, PANEL_MEDIUM);
             rows.push(UiNode::Spacer);
             UiNode::VStack {
-                gap: 7.0,
+                gap: 8.0,
                 padding: 0.0,
                 children: rows,
             }
@@ -921,7 +945,14 @@ impl CalendarWidget {
                         children: vec![
                             Self::weekday_node(Self::weekday_text(today)),
                             UiNode::Spacer,
-                            UiNode::caption(self.footnote(today), 11.0, false),
+                            UiNode::Text {
+                                content: self.footnote(today),
+                                size: 11.0,
+                                weight: 500,
+                                color: SemanticColor::Tertiary,
+                                tabular_nums: false,
+                                ellipsis: true,
+                            },
                         ],
                     },
                     Self::day_node(today.day, 40.0),
@@ -935,7 +966,7 @@ impl CalendarWidget {
                 gap: 0.0,
                 padding: 0.0,
                 children: vec![UiNode::VStack {
-                    gap: 5.0,
+                    gap: 4.0,
                     padding: 0.0,
                     children: self.events_panel(today, PANEL_LARGE),
                 }],
@@ -961,7 +992,7 @@ impl CalendarWidget {
         let weeks = Some(XLARGE_MONTH_WEEKS);
         let sizes = (XLARGE_DAY_SIZE, MIN_TEXT_SIZE);
         let month_column = |title: UiNode, grid: UiNode| UiNode::VStack {
-            gap: 6.0,
+            gap: 8.0,
             padding: 0.0,
             children: vec![title, grid],
         };
@@ -980,14 +1011,21 @@ impl CalendarWidget {
             } else {
                 // 一兩筆行程或狀態訊息：緊接在日期下方成一組，不拆散到整欄
                 focus.push(UiNode::VStack {
-                    gap: 10.0,
+                    gap: 8.0,
                     padding: 0.0,
                     children: panel,
                 });
             }
         }
         focus.push(UiNode::Spacer);
-        focus.push(UiNode::caption(self.year_month_line(today), 11.0, true));
+        focus.push(UiNode::Text {
+            content: self.year_month_line(today),
+            size: 11.0,
+            weight: 500,
+            color: SemanticColor::Tertiary,
+            tabular_nums: true,
+            ellipsis: true,
+        });
         UiNode::HStack {
             gap: XLARGE_COLUMN_GAP,
             padding: 16.0,
@@ -1403,7 +1441,7 @@ mod tests {
         }
     }
 
-    /// 2x2：大日期與月份之間放下一筆行程兩行（色條 + 13 DIP 標題 / 12 DIP 次要色開始時間）。
+    /// 2x2：大日期與月份之間放下一筆行程兩行（色條 + 13 DIP 標題 / 12 DIP 第三層色開始時間）。
     fn assert_small_shows_next_event(cal: &CalendarWidget) {
         let small = cal
             .on_render(&FrameContext::for_size(
@@ -1430,8 +1468,8 @@ mod tests {
             ("[bar]", SMALL_EVENT_BAR_SIZE, SemanticColor::Accent)
         );
         assert_eq!(texts[3], ("設計評審", 13.0, SemanticColor::Primary));
-        assert_eq!(texts[4], ("14:00", 12.0, SemanticColor::Secondary));
-        assert_eq!(texts[5].2, SemanticColor::Secondary);
+        assert_eq!(texts[4], ("14:00", 12.0, SemanticColor::Tertiary));
+        assert_eq!(texts[5].2, SemanticColor::Tertiary);
         // 只放一筆
         assert!(!texts.iter().any(|(t, _, _)| *t == "繳信用卡費"));
     }

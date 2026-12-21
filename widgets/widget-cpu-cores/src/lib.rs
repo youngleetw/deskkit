@@ -229,7 +229,7 @@ impl CpuCoresWidget {
             .enumerate()
             .map(|(row_idx, row)| {
                 let first = (row_idx * cores_per_row + 1).to_string();
-                let mut children = vec![UiNode::caption(
+                let mut children = vec![Self::tertiary_text(
                     pad_figures(&first, label_width),
                     11.0,
                     true,
@@ -309,6 +309,19 @@ impl CpuCoresWidget {
         }
     }
 
+    /// 第三層輔助文字（Quiet Glass `Tertiary`）：峰值、邏輯處理器數、最忙核心與頻率溫度等
+    /// 說明文字，不與標題和焦點數字爭視覺層級。
+    fn tertiary_text(content: impl Into<String>, size: f32, tabular_nums: bool) -> UiNode {
+        UiNode::Text {
+            content: content.into(),
+            size,
+            weight: 400,
+            color: SemanticColor::Tertiary,
+            tabular_nums,
+            ellipsis: true,
+        }
+    }
+
     fn focus_number(&self, size: f32) -> UiNode {
         UiNode::Text {
             content: self.pct_text(),
@@ -322,9 +335,9 @@ impl CpuCoresWidget {
 
     /// 大尺寸走勢圖：回傳 `(峰值說明列, 走勢圖)`，說明列緊貼圖上緣。
     fn fitted_trend(&self) -> [UiNode; 2] {
-        let (peak, chart) = self.fitted_sparkline();
+        let (peak, chart) = self.fitted_sparkline(3);
         [
-            UiNode::caption(
+            Self::tertiary_text(
                 format!("過去 60 秒 · 峰值 {:.0}%", peak * 100.0),
                 11.0,
                 true,
@@ -334,8 +347,9 @@ impl CpuCoresWidget {
     }
 
     /// 固定 0–100% 刻度的走勢圖（`auto_scale: false`，序列為 `0..=1` 比例、不依峰值放大）：
-    /// 低使用率就貼近圖底，是誠實的呈現。回傳 `(近 60 秒峰值比例, 走勢圖)`。
-    fn fitted_sparkline(&self) -> (f32, UiNode) {
+    /// 低使用率就貼近圖底，是誠實的呈現。`grid_lines` 為水平格線數（大卡片 3 條，
+    /// 2×2 小卡片高度有限、減為 2 條）。回傳 `(近 60 秒峰值比例, 走勢圖)`。
+    fn fitted_sparkline(&self, grid_lines: u8) -> (f32, UiNode) {
         let history = self.history.to_ordered_vec();
         let peak = history
             .iter()
@@ -349,7 +363,7 @@ impl CpuCoresWidget {
             auto_scale: false,
             color: self.load_color(self.total_pct),
         }
-        .with_grid_lines(3);
+        .with_grid_lines(grid_lines);
         (peak, chart)
     }
 
@@ -399,21 +413,22 @@ impl CpuCoresWidget {
                 Self::title(),
                 // 32 DIP：下方走勢圖至少保有 36 DIP 高度而不擠進卡片內距
                 self.focus_number(32.0),
-                UiNode::caption(caption, 11.0, true),
-                // 與 4×4 相同的固定 0–100% 刻度
-                self.fitted_sparkline().1,
+                Self::tertiary_text(caption, 11.0, true),
+                // 與 4×4 相同的固定 0–100% 刻度；2×2 高度有限，格線減為 2 條
+                self.fitted_sparkline(2).1,
             ],
             CpuStyle::Ring => vec![
                 Self::title(),
                 self.ring(),
-                UiNode::caption(format!("[center]{}", self.detail_caption()), 11.0, true),
+                Self::tertiary_text(format!("[center]{}", self.detail_caption()), 11.0, true),
             ],
             CpuStyle::Cores => {
                 let mut children = vec![self.compact_header()];
                 children.push(UiNode::Spacer);
-                children.extend(self.compact_rows(4, 4));
+                // 精簡 3 列網格（3 欄）：8 個核心排成 3 列，超過 9 格時相鄰核心取平均
+                children.extend(self.compact_rows(3, 4));
                 children.push(UiNode::Spacer);
-                children.push(UiNode::caption(caption, 11.0, true));
+                children.push(Self::tertiary_text(caption, 11.0, true));
                 children
             }
         };
@@ -431,7 +446,7 @@ impl CpuCoresWidget {
                 padding: 0.0,
                 children: vec![
                     Self::title(),
-                    UiNode::caption(
+                    Self::tertiary_text(
                         format!("{} · {}", self.pct_text(), self.detail_caption()),
                         11.0,
                         true,
@@ -451,11 +466,11 @@ impl CpuCoresWidget {
         }
         let mut right_children = vec![
             Self::title(),
-            UiNode::caption(self.detail_caption(), 11.0, true),
+            Self::tertiary_text(self.detail_caption(), 11.0, true),
         ];
         right_children.extend(self.compact_rows(4, 8));
         let right = UiNode::VStack {
-            gap: 6.0,
+            gap: 8.0,
             padding: 0.0,
             children: right_children,
         };
@@ -478,7 +493,7 @@ impl CpuCoresWidget {
             children: vec![
                 Self::title(),
                 UiNode::Spacer,
-                UiNode::caption(self.count_caption(), 11.0, true),
+                Self::tertiary_text(self.count_caption(), 11.0, true),
             ],
         };
         // 大數字與頻率成一組，以前後彈性間隔對齊右欄橫條群的垂直中線
@@ -488,7 +503,7 @@ impl CpuCoresWidget {
             children: vec![
                 UiNode::Spacer,
                 self.focus_number(40.0),
-                UiNode::caption(self.detail_caption(), 11.0, true),
+                Self::tertiary_text(self.detail_caption(), 11.0, true),
                 UiNode::Spacer,
             ],
         };
@@ -531,7 +546,7 @@ impl CpuCoresWidget {
             children: vec![
                 Self::title(),
                 UiNode::Spacer,
-                UiNode::caption(self.detail_caption(), 11.0, true),
+                Self::tertiary_text(self.detail_caption(), 11.0, true),
             ],
         }];
         let rows = match columns {
@@ -548,7 +563,7 @@ impl CpuCoresWidget {
             gap: 8.0,
             padding: 0.0,
             children: vec![
-                UiNode::caption(
+                Self::tertiary_text(
                     if roomy {
                         self.count_caption()
                     } else {
@@ -558,7 +573,7 @@ impl CpuCoresWidget {
                     true,
                 ),
                 UiNode::Spacer,
-                UiNode::caption(busiest, 11.0, true),
+                Self::tertiary_text(busiest, 11.0, true),
             ],
         });
         children.extend(rows);
@@ -598,7 +613,7 @@ impl CpuCoresWidget {
         let [peak, chart] = self.fitted_trend();
         let mut title_line = vec![Self::title()];
         if let Some(clock) = self.clock_caption() {
-            title_line.push(UiNode::caption(clock, 11.0, true));
+            title_line.push(Self::tertiary_text(clock, 11.0, true));
         }
         title_line.push(UiNode::Spacer);
         UiNode::HStack {
@@ -652,9 +667,9 @@ impl CpuCoresWidget {
             gap: 8.0,
             padding: 0.0,
             children: vec![
-                UiNode::caption(self.count_caption(), 11.0, true),
+                Self::tertiary_text(self.count_caption(), 11.0, true),
                 UiNode::Spacer,
-                UiNode::caption(busiest, 11.0, true),
+                Self::tertiary_text(busiest, 11.0, true),
             ],
         }
     }
@@ -685,7 +700,7 @@ impl CpuCoresWidget {
                         children: vec![
                             Self::title(),
                             UiNode::Spacer,
-                            UiNode::caption(self.detail_caption(), 11.0, true),
+                            Self::tertiary_text(self.detail_caption(), 11.0, true),
                         ],
                     },
                     self.ring(),
@@ -1227,7 +1242,7 @@ mod tests {
         for pct in [9.0_f32, 14.0, 11.0, 250.0] {
             idle.history.push(pct / 100.0);
         }
-        let (peak, chart) = idle.fitted_sparkline();
+        let (peak, chart) = idle.fitted_sparkline(3);
         assert!((peak - 1.0).abs() < 1e-4);
         assert!(matches!(
             chart,

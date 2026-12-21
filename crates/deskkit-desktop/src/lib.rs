@@ -16,7 +16,6 @@ pub mod host;
 pub mod launcher_shell;
 pub mod layout_bundle;
 pub mod layout_store;
-pub mod manager_dialog;
 pub mod monitors;
 pub mod occlusion;
 pub mod runtime_loop;
@@ -78,9 +77,6 @@ pub use layout_store::{
     build_monitor_fingerprint, default_layout_path, load_layout, load_layout_checked,
     parse_and_migrate_layout, resolve_effective_theme, save_layout_atomic, serialize_layout,
     write_layout_bytes,
-};
-pub use manager_dialog::{
-    MANAGER_WIDGET_ITEMS, ManagerDialogInput, ManagerDialogResult, show_manager_dialog,
 };
 pub use monitors::{
     MonitorDescriptor, compute_topology_fingerprint, enumerate_monitors, find_monitor_for_rect,

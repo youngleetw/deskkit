@@ -54,7 +54,8 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::device::{SharedGpuDevice, classify_dx_error};
 use crate::icons::{
-    ButtonStyle, IconSurface, button_style, draw_vector_icon_on, split_inline_icon,
+    ButtonStyle, IconSurface, button_style, draw_vector_icon_on, draw_vector_icon_silhouette_on,
+    split_inline_icon,
 };
 use crate::layout::{
     DrawPrimitive, LayoutEngine, LayoutIssue, PrimitiveKind, TextMeasurer,
@@ -1399,24 +1400,33 @@ unsafe fn draw_packet_into_context(
             ctx.FillGeometry(&card_shape, &bg_brush, None);
 
             if palette.surface_top_sheen.a > 0.001 {
+                // Quiet Glass 頂部極細內高光（inset 0 1px 0 0）：1 DIP 亮線平台 + 3 DIP 衰減帶，
+                // 取代舊版横跨 55% 卡高的漫射霧面柔光；HighContrast 由 a <= 0.001 守衛完全停用。
+                let sheen_fade = ColorRgba::new(
+                    palette.surface_top_sheen.r,
+                    palette.surface_top_sheen.g,
+                    palette.surface_top_sheen.b,
+                    0.0,
+                );
                 let sheen_stops = [
                     D2D1_GRADIENT_STOP {
                         position: 0.0,
                         color: to_d2d_color(palette.surface_top_sheen),
                     },
                     D2D1_GRADIENT_STOP {
+                        position: 0.25,
+                        color: to_d2d_color(palette.surface_top_sheen),
+                    },
+                    D2D1_GRADIENT_STOP {
                         position: 1.0,
-                        color: to_d2d_color(ColorRgba::new(1.0, 1.0, 1.0, 0.0)),
+                        color: to_d2d_color(sheen_fade),
                     },
                 ];
                 if let Some(sheen_brush) = linear_gradient_brush(
                     ctx,
                     &sheen_stops,
                     (0.0, card_rect.top),
-                    (
-                        0.0,
-                        card_rect.top + (card_rect.bottom - card_rect.top) * 0.55,
-                    ),
+                    (0.0, card_rect.top + 4.0),
                 ) {
                     ctx.FillGeometry(&card_shape, &sheen_brush, None);
                 }
@@ -1427,14 +1437,11 @@ unsafe fn draw_packet_into_context(
                 let edge_brush = make_brush(ctx, palette.surface_edge_shadow)?;
                 ctx.DrawGeometry(&card_shape, &edge_brush, 1.0, None);
             }
+            // Quiet Glass 方向性玻璃切邊：頂部 0.22 → 底部 0.04 全程線性過渡（禁止 60% 平台與四邊均勻實線框）
             let rim_stops = [
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
                     color: to_d2d_color(palette.surface_border),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.6,
-                    color: to_d2d_color(palette.surface_border_bottom),
                 },
                 D2D1_GRADIENT_STOP {
                     position: 1.0,
@@ -1512,6 +1519,7 @@ unsafe fn draw_packet_into_context(
                         packet.height_dip,
                         packet.dpi_scale,
                         indicator,
+                        stack_overlay_colors(&palette),
                     )?;
                 }
             }
@@ -1526,6 +1534,7 @@ unsafe fn draw_packet_into_context(
                     packet.stack.drop_hint_alpha,
                     packet.stack.drop_hint_joins,
                     packet.stack.drop_hint_above,
+                    stack_overlay_colors(&palette),
                 )?;
             }
             Ok(())
@@ -1548,6 +1557,54 @@ fn button_visual_state(button_states: &[ButtonVisualState], action_id: &str) -> 
         .map_or((0.0, 0.0), |b| {
             (b.hover.clamp(0.0, 1.0), b.press.clamp(0.0, 1.0))
         })
+}
+
+/// Elevated 按鈕頂緣 1 DIP 內高光（Quiet Glass §2.1 `inset 0 1px 0 0`）：沿膠囊內頂緣的
+/// 單條淺色髮絲線，提供細微折射與體積感；HighContrast 或有效 alpha ≤ 0.001 時整個跳過。
+/// `alpha_scale` 讓懸停才浮現的膠囊隨強調度同步淡入。
+///
+/// # Safety
+/// 呼叫端必須位於有效的 Direct2D `BeginDraw` / `EndDraw` 區間內。
+unsafe fn draw_button_top_highlight(
+    ctx: &ID2D1DeviceContext,
+    palette: &ThemePalette,
+    pill: D2D1_ROUNDED_RECT,
+    alpha_scale: f32,
+) -> Result<(), RenderError> {
+    let hl = ColorRgba {
+        a: palette.button_top_highlight.a * alpha_scale,
+        ..palette.button_top_highlight
+    };
+    if palette.high_contrast || hl.a <= 0.001 {
+        return Ok(());
+    }
+    // 膠囊頂部是兩半圓端之間的直線段；高光線自兩端以圓角半徑向內縮，避免跨越弧線；
+    // 膠囊過窄無法容納直線段時跳過。
+    let half_w = (pill.rect.right - pill.rect.left) * 0.5;
+    let inset = pill.radiusX.min((half_w - 0.5).max(0.0));
+    if half_w - inset <= 0.5 {
+        return Ok(());
+    }
+    // SAFETY: `ctx` 為有效 Direct2D 裝置內容。
+    let brush = unsafe { make_brush(ctx, hl)? };
+    let y = pill.rect.top + 0.5;
+    // SAFETY: 呼叫端保證有效的 Direct2D 繪製階段；`brush` 與 `ctx` 同生命週期，線畫在膠囊內部。
+    unsafe {
+        ctx.DrawLine(
+            Vector2 {
+                X: pill.rect.left + inset,
+                Y: y,
+            },
+            Vector2 {
+                X: pill.rect.right - inset,
+                Y: y,
+            },
+            &brush,
+            1.0,
+            None,
+        );
+    }
+    Ok(())
 }
 
 /// 由卡片調色盤推導圖示繪製表面語境（高對比強制單色；淺色／高霧白卡自動切換深對比雲色）。
@@ -1893,7 +1950,9 @@ unsafe fn draw_primitive(
                 )?;
 
                 let is_bar_only = label.is_empty() && value_text.is_empty();
-                let bar_h = if is_bar_only { 8.0 } else { 6.0 };
+                // 進度條高度規範帶 4–6 DIP（Quiet Glass §7）：全圓角胶囊端點，統一 6 DIP；
+                // 無標籤與數值時垂直置中。
+                let bar_h = 6.0_f32;
                 let bar_y = if is_bar_only {
                     primitive.y + (primitive.height - bar_h) * 0.5
                 } else {
@@ -2026,7 +2085,8 @@ unsafe fn draw_primitive(
                     max_val *= 1.15;
                 }
 
-                // 次折線（例如上傳速率，採成功色或次要柔和色）
+                // 次折線（例如上傳速率）：青藍（Quiet Glass §7 雙線互補色，Dark `#64D2FF`），
+                // 與主折線語意色明確區分。
                 if let Some(sec) = secondary {
                     draw_sparkline_series(
                         ctx,
@@ -2035,7 +2095,7 @@ unsafe fn draw_primitive(
                         primitive,
                         sec,
                         max_val,
-                        palette.success,
+                        palette.cyan,
                         false,
                     )?;
                 }
@@ -2131,10 +2191,14 @@ unsafe fn draw_primitive(
                             },
                         )?;
                         ctx.FillRoundedRectangle(&raw const pill, &bg_brush);
+                        // 頂緣高光隨強調度同步淡入（Quiet Glass §2.1）
+                        draw_button_top_highlight(ctx, palette, pill, emphasis)?;
                     }
                 } else {
                     let bg_brush = make_brush(ctx, bg_color)?;
                     ctx.FillRoundedRectangle(&raw const pill, &bg_brush);
+                    // Elevated 按鈕頂緣 1 DIP 內高光（Quiet Glass §2.1）
+                    draw_button_top_highlight(ctx, palette, pill, 1.0)?;
                 }
                 if !checkbox && !primary && !plain && palette.button_border.a > 0.001 {
                     let outline_brush = make_brush(ctx, palette.button_border)?;
@@ -2305,6 +2369,18 @@ unsafe fn draw_primitive(
     }
 }
 
+/// 圓環筆畫寬規範帶（Quiet Glass §7）：筆畫嚴格佔環徑的 8%–10%。
+///
+/// 環徑過小導致 8% 低於最小可讀筆畫寬（2 DIP）時改取 2 DIP——這是允許比例
+/// 超過 10% 的唯一情況（次像素筆畫在實體上無法辨識）。回傳 `(min, max)`，
+/// 恆有 `min <= max`。
+fn ring_stroke_band(avail: f32) -> (f32, f32) {
+    const MIN_LEGIBLE_STROKE_DIP: f32 = 2.0;
+    let lo = (avail * 0.08).max(MIN_LEGIBLE_STROKE_DIP);
+    let hi = (avail * 0.10).max(lo);
+    (lo, hi)
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 unsafe fn draw_radial_gauge(
     ctx: &ID2D1DeviceContext,
@@ -2323,9 +2399,13 @@ unsafe fn draw_radial_gauge(
     // 幾何：下方保留標籤列高度；圓環線寬支援小工具自訂，預設採較纖細的 Apple Watch 比例（上限 12 DIP，FP-175）
     let label_band = if label.is_empty() { 0.0 } else { 18.0 };
     let avail = primitive.width.min(primitive.height - label_band);
-    let stroke_w = stroke_width
-        .filter(|w| w.is_finite())
-        .map_or_else(|| (avail * 0.092).clamp(5.0, 12.0), |w| w.clamp(3.0, 18.0));
+    // 規範帶 8%–10%（Quiet Glass §7）：預設筆畫取環徑的 9.2%；自訂 `stroke_width`
+    // （`with_stroke_width`）同樣收斂進同一規範帶，小環不再被固定下限推到 10% 以上。
+    let (band_lo, band_hi) = ring_stroke_band(avail);
+    let stroke_w = stroke_width.filter(|w| w.is_finite()).map_or_else(
+        || (avail * 0.092).clamp(band_lo, band_hi),
+        |w| w.clamp(band_lo, band_hi),
+    );
     let radius = ((avail - stroke_w) * 0.5 - 1.0).max(14.0);
     // 圓環內可容納文字的寬度與基準字級（支援小工具指定，預設約直徑 22%，FP-162）
     let inner_width = (2.0 * (radius - stroke_w * 0.5) - 10.0).max(16.0);
@@ -2339,22 +2419,12 @@ unsafe fn draw_radial_gauge(
     unsafe {
         let sem_color = palette.resolve_semantic(color);
         // 高對比不用半透明：以細線前景色描出軌道，已用弧段維持粗線 Highlight 色，比例一眼可辨
+        // 中性底軌（Quiet Glass §7 `--track-neutral`）：圓環與進度條共用的低不透明單色軌，
+        // 嚴禁高飽和語意色重底軌；HighContrast 維持系統色細軌。
         let (track_brush, track_w) = if palette.high_contrast {
             (make_brush(ctx, palette.text_primary)?, 1.5_f32)
         } else {
-            // 軌道採同色相低透明度（而非中性灰），讓圓環色彩語意在 0% 時仍一眼可辨
-            (
-                make_brush(
-                    ctx,
-                    ColorRgba::new(
-                        sem_color.r,
-                        sem_color.g,
-                        sem_color.b,
-                        sem_color.a * palette.gauge_track_tint_alpha,
-                    ),
-                )?,
-                stroke_w,
-            )
+            (make_brush(ctx, palette.gauge_track)?, stroke_w)
         };
         let accent_brush = make_brush(ctx, sem_color)?;
 
@@ -2417,20 +2487,41 @@ unsafe fn draw_radial_gauge(
             if val_text.is_empty() {
                 // 圓環中央只放圖示時約佔環內徑 40%（Apple「電池」小工具的比例）：一眼認得出裝置，又不撐滿環內
                 let isz = (radius * 0.76).clamp(16.0, 36.0);
-                draw_vector_icon_on(
-                    ctx,
-                    gpu,
-                    resources.round_stroke.as_ref(),
-                    icon_name,
-                    D2D_RECT_F {
-                        left: cx - isz * 0.5,
-                        top: cy - isz * 0.5,
-                        right: cx + isz * 0.5,
-                        bottom: cy + isz * 0.5,
-                    },
-                    sem_color,
-                    icon_surface,
-                )?;
+                let icon_rect = D2D_RECT_F {
+                    left: cx - isz * 0.5,
+                    top: cy - isz * 0.5,
+                    right: cx + isz * 0.5,
+                    bottom: cy + isz * 0.5,
+                };
+                // 環內純白剪影（Quiet Glass §6.2）：環心僅顯示圖示時，深色／桌布取色表面以
+                // 純白單色剪影 `rgba(255,255,255,0.9)` 繪製，淺色表面收斂為深墨單色；
+                // HighContrast 沿用現行語意色與線稿繪製。
+                if palette.high_contrast {
+                    draw_vector_icon_on(
+                        ctx,
+                        gpu,
+                        resources.round_stroke.as_ref(),
+                        icon_name,
+                        icon_rect,
+                        sem_color,
+                        icon_surface,
+                    )?;
+                } else {
+                    let silhouette_color = if icon_surface.light_surface {
+                        palette.text_primary
+                    } else {
+                        ColorRgba::new(1.0, 1.0, 1.0, 0.9)
+                    };
+                    draw_vector_icon_silhouette_on(
+                        ctx,
+                        gpu,
+                        resources.round_stroke.as_ref(),
+                        icon_name,
+                        icon_rect,
+                        silhouette_color,
+                        icon_surface,
+                    )?;
+                }
             } else {
                 draw_gauge_value(
                     ctx,
@@ -2595,6 +2686,15 @@ unsafe fn draw_arc_path(
     }
 }
 
+/// 走勢圖線寬規範帶（Quiet Glass §7）：平滑曲線一律 1.75–2.0 DIP。
+///
+/// 舊線寬（主線 1.75／次線 1.4）收斂進規範帶；兩線的視覺層級由面積填充與
+/// 端點標記大小承擔，而非線寬。
+fn sparkline_stroke_width(fill_area: bool) -> f32 {
+    let legacy = if fill_area { 1.75_f32 } else { 1.4_f32 };
+    legacy.clamp(1.75, 2.0)
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 unsafe fn draw_sparkline_series(
     ctx: &ID2D1DeviceContext,
@@ -2707,19 +2807,12 @@ unsafe fn draw_sparkline_series(
             area_sink
                 .Close()
                 .map_err(|e| classify_dx_error("sparkline area close", &e))?;
+            // 面積填充垂直漸層（Quiet Glass §7）：由頂部不透明度 0.22 平滑過渡至底部 0.0，
+            // 禁止 60% 平台與 75% 處硬邊截斷。
             let stops = [
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
-                    color: to_d2d_color(ColorRgba::new(color.r, color.g, color.b, 0.24)),
-                },
-                // 填色在折線下方約一半處就淡到接近透明，像 Apple 股市的面積圖，而不是實心色塊
-                D2D1_GRADIENT_STOP {
-                    position: 0.45,
-                    color: to_d2d_color(ColorRgba::new(color.r, color.g, color.b, 0.07)),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.85,
-                    color: to_d2d_color(ColorRgba::new(color.r, color.g, color.b, 0.0)),
+                    color: to_d2d_color(ColorRgba::new(color.r, color.g, color.b, 0.22)),
                 },
                 D2D1_GRADIENT_STOP {
                     position: 1.0,
@@ -2761,7 +2854,7 @@ unsafe fn draw_sparkline_series(
         ctx.DrawGeometry(
             &line_path,
             &stroke_brush,
-            if fill_area { 1.75 } else { 1.4 },
+            sparkline_stroke_width(fill_area),
             resources.round_stroke.as_ref(),
         );
 
@@ -3099,7 +3192,9 @@ unsafe fn draw_sparkline_grid(
         if palette.high_contrast {
             0.40
         } else {
-            (palette.separator.a * 0.75).clamp(0.06, 0.16)
+            // 參考格線（Quiet Glass §7）採髮絲線：Dark 模式的分隔線即
+            // `rgba(255,255,255,0.08)`；淺色模式收斂為中性灰髮絲線。
+            palette.separator.a
         },
     );
     // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
@@ -3385,7 +3480,8 @@ fn get_or_build_gaussian_shadow(
             (2.2_f32, 1.2_f32, 0.42_f32)
         };
         for (sigma, offset_y, weight) in [
-            (ambient_sigma, 7.0_f32, 0.72_f32),
+            // 環境層位移 8 DIP：對齊 Quiet Glass 靜止態投影 `0 8px 32px rgba(0, 0, 0, 0.24)`
+            (ambient_sigma, 8.0_f32, 0.72_f32),
             (contact_sigma, contact_y, contact_weight),
         ] {
             // 解除前輪輸入綁定再將 mask_bmp 設為繪圖目標，遵守 Direct2D 資源綁定規範
@@ -3780,14 +3876,66 @@ fn snap_px(value: f32, scale: f32) -> f32 {
     (value * scale).round() / scale
 }
 
-/// 繪製 Smart Stack 頁碼：卡片外側（右方，或依 `side` 改在左方）的半透明深色襯底與白色圓點（作用中為膠囊），
-/// 任何桌布與卡片色調上對比都一致；版面見 [`crate::stack_dots`]。
+/// Smart Stack 頁碼圓點與拖移提示膠囊的材質色（由卡片調色盤推導，每幀一組）。
+#[derive(Clone, Copy)]
+struct StackOverlayColors {
+    /// 頁碼襯底的填色
+    platter: ColorRgba,
+    /// 頁碼襯底的內描邊細線
+    platter_stroke: ColorRgba,
+    /// 圓點底色（不透明度於繪製時逐顆縮放）
+    dot: ColorRgba,
+    /// 提示膠囊的填色
+    capsule: ColorRgba,
+    /// 提示膠囊的文字色
+    capsule_text: ColorRgba,
+}
+
+/// 由卡片調色盤推導堆疊覆層的材質色（Quiet Glass）：
+/// 深色＝黑玻璃＋白點（維持原樣）、淺色＝白玻璃＋深灰點、
+/// 高對比＝不透明系統色（`COLOR_WINDOW`／`COLOR_WINDOWTEXT`，無半透明殘留）。
+#[must_use]
+fn stack_overlay_colors(palette: &ThemePalette) -> StackOverlayColors {
+    if palette.high_contrast {
+        return StackOverlayColors {
+            platter: palette.surface_bg_fallback,
+            platter_stroke: palette.surface_border,
+            dot: palette.text_primary,
+            capsule: palette.surface_bg_fallback,
+            capsule_text: palette.text_primary,
+        };
+    }
+    // 與 theme 模組相同的判準：文字色三通道和小於 1.5 即淺色表面
+    let light = palette.text_primary.r + palette.text_primary.g + palette.text_primary.b < 1.5;
+    if light {
+        StackOverlayColors {
+            platter: ColorRgba::new(1.0, 1.0, 1.0, 0.62),
+            platter_stroke: ColorRgba::new(1.0, 1.0, 1.0, 0.55),
+            dot: ColorRgba::new(0.16, 0.16, 0.17, 1.0),
+            capsule: ColorRgba::new(1.0, 1.0, 1.0, 0.72),
+            capsule_text: ColorRgba::new(0.1, 0.1, 0.11, 1.0),
+        }
+    } else {
+        StackOverlayColors {
+            platter: ColorRgba::new(0.0, 0.0, 0.0, 0.48),
+            platter_stroke: ColorRgba::new(1.0, 1.0, 1.0, 0.10),
+            dot: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+            capsule: ColorRgba::new(0.0, 0.0, 0.0, 0.62),
+            capsule_text: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+        }
+    }
+}
+
+/// 繪製 Smart Stack 頁碼：卡片外側（右方，或依 `side` 改在左方）的襯底與圓點（作用中為膠囊）；
+/// 材質跟隨主題（[`stack_overlay_colors`]：深色黑玻璃白點、淺色白玻璃深灰點、高對比不透明系統色）；
+/// 版面見 [`crate::stack_dots`]。
 unsafe fn draw_smart_stack_indicator(
     ctx: &ID2D1DeviceContext,
     width_dip: f32,
     height_dip: f32,
     dpi_scale: f32,
     indicator: crate::StackIndicator,
+    colors: StackOverlayColors,
 ) -> Result<(), RenderError> {
     let scale = dpi_scale.max(0.5);
     let alpha = indicator.alpha.clamp(0.0, 1.0);
@@ -3809,8 +3957,14 @@ unsafe fn draw_smart_stack_indicator(
     let half_w = platter_px / scale * 0.5;
     // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
     unsafe {
-        // 淺色桌布上也看得清楚：襯底黑色 48%＋0.5 DIP 內描邊，一般圓點白色 62%
-        let platter_brush = make_brush(ctx, ColorRgba::new(0.0, 0.0, 0.0, 0.48 * alpha))?;
+        // 淺色桌布上也看得清楚：襯底玻璃（隨主題）＋0.5 DIP 內描邊
+        let platter_brush = make_brush(
+            ctx,
+            ColorRgba {
+                a: colors.platter.a * alpha,
+                ..colors.platter
+            },
+        )?;
         let platter = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: cx - half_w,
@@ -3822,8 +3976,14 @@ unsafe fn draw_smart_stack_indicator(
             radiusY: half_w,
         };
         ctx.FillRoundedRectangle(&raw const platter, &platter_brush);
-        // 白色 10% 細線：深色桌布上也看得出襯底輪廓
-        let stroke_brush = make_brush(ctx, ColorRgba::new(1.0, 1.0, 1.0, 0.10 * alpha))?;
+        // 內描邊細線：深淺色桌布上都看得出襯底輪廓
+        let stroke_brush = make_brush(
+            ctx,
+            ColorRgba {
+                a: colors.platter_stroke.a * alpha,
+                ..colors.platter_stroke
+            },
+        )?;
         let inset = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: platter.rect.left + 0.25,
@@ -3836,9 +3996,9 @@ unsafe fn draw_smart_stack_indicator(
         };
         ctx.DrawRoundedRectangle(&raw const inset, &stroke_brush, 0.5, None);
         // 所有圓點共用一支筆刷，逐顆換不透明度
-        let brush = make_brush(ctx, ColorRgba::new(1.0, 1.0, 1.0, 1.0))?;
+        let brush = make_brush(ctx, colors.dot)?;
         for dot in &layout.dots {
-            // 一般圓點白色 62%，作用中 95%；兩端「還有更多」的圓點縮小並以整數像素直徑繪製
+            // 一般圓點 62%，作用中 95%（底色隨主題）；兩端「還有更多」的圓點縮小並以整數像素直徑繪製
             let a = (0.62 + 0.33 * dot.emphasis) * dot.alpha * alpha;
             brush.SetOpacity(a);
             let diameter_px = (4.0 * dot.scale * scale).round().max(2.0);
@@ -3862,7 +4022,8 @@ unsafe fn draw_smart_stack_indicator(
 }
 
 /// 拖移時「放開以疊成堆疊」提示膠囊：卡片正下方外側置中（不蓋住內容；位於投影外擴邊內），
-/// 深色半透明材質白字，任何桌布上都清楚。
+/// 材質跟隨主題（[`stack_overlay_colors`]：深色黑玻璃白字、淺色白玻璃深灰字、高對比不透明系統色），
+/// 任何桌布上都清楚。
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_stack_drop_hint(
     ctx: &ID2D1DeviceContext,
@@ -3874,6 +4035,7 @@ unsafe fn draw_stack_drop_hint(
     alpha: f32,
     joins_stack: bool,
     above: bool,
+    colors: StackOverlayColors,
 ) -> Result<(), RenderError> {
     let scale = dpi_scale.max(0.5);
     let alpha = alpha.clamp(0.0, 1.0);
@@ -3901,7 +4063,13 @@ unsafe fn draw_stack_drop_hint(
     };
     // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
     unsafe {
-        let fill = make_brush(ctx, ColorRgba::new(0.0, 0.0, 0.0, 0.62 * alpha))?;
+        let fill = make_brush(
+            ctx,
+            ColorRgba {
+                a: colors.capsule.a * alpha,
+                ..colors.capsule
+            },
+        )?;
         let capsule = D2D1_ROUNDED_RECT {
             rect,
             radiusX: h * 0.5,
@@ -3918,7 +4086,10 @@ unsafe fn draw_stack_drop_hint(
             false,
             false,
             rect,
-            ColorRgba::new(1.0, 1.0, 1.0, alpha),
+            ColorRgba {
+                a: alpha,
+                ..colors.capsule_text
+            },
             1,
         )
     }
@@ -3967,8 +4138,8 @@ struct ToastCached {
 /// 提示每幀用到的筆刷（顏色依高對比、懸停與按下在繪製時以 `SetColor` 設定）。
 struct ToastBrushes {
     tint: ID2D1SolidColorBrush,
+    /// 高對比實線外框與漸層失敗時的純色降級（非高對比改採漸層筆刷，見 [`draw_toast_body`]）
     edge: ID2D1SolidColorBrush,
-    rim: ID2D1SolidColorBrush,
     text: ID2D1SolidColorBrush,
     divider: ID2D1SolidColorBrush,
     pill: ID2D1SolidColorBrush,
@@ -4081,7 +4252,6 @@ fn build_toast_cached(
     let brushes = ToastBrushes {
         tint: brush()?,
         edge: brush()?,
-        rim: brush()?,
         text: brush()?,
         divider: brush()?,
         pill: brush()?,
@@ -4391,29 +4561,79 @@ unsafe fn draw_toast_body(
         };
         let b = &cached.brushes;
         ctx.FillGeometry(shape, set_brush(&b.tint, tint), None);
-        // 外緣暗色髮絲線（淺色桌布上的輪廓）＋內緣白色細線（深色桌布上的輪廓）
-        let edge = if let Some(hc) = packet.high_contrast {
-            hc.window_text
+        if let Some(hc) = packet.high_contrast {
+            // 高對比：系統文字色的實線外框
+            ctx.DrawRoundedRectangle(
+                &raw const body,
+                set_brush(&b.edge, hc.window_text),
+                1.0,
+                None,
+            );
         } else {
-            packet.material.edge
-        };
-        ctx.DrawRoundedRectangle(&raw const body, set_brush(&b.edge, edge), 1.0, None);
-        if packet.high_contrast.is_none() {
-            let inner = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: 1.0,
-                    top: 1.0,
-                    right: l.width - 1.0,
-                    bottom: l.height - 1.0,
-                },
-                radiusX: (l.radius - 1.0).max(0.0),
-                radiusY: (l.radius - 1.0).max(0.0),
-            };
-            let rim = set_brush(&b.rim, packet.material.rim);
-            ctx.DrawRoundedRectangle(&raw const inner, rim, 0.5, None);
+            // Quiet Glass：頂部內高光＋方向性玻璃切邊（[`draw_toast_glass_rim`]）
+            draw_toast_glass_rim(ctx, shape, &body, l.height, &packet.material, &b.edge);
         }
         draw_toast_texts(ctx, packet, cached);
         Ok(())
+    }
+}
+
+/// 非高對比的玻璃切邊：頂部內高光（卡片詞彙 `surface_top_sheen`）＋方向性玻璃切邊
+/// （頂緣高光 → 底緣淡出全程線性過渡，禁止四邊均勻實線框）。
+///
+/// # Safety
+/// 呼叫端必須位於有效的 `BeginDraw` / `EndDraw` 區間內。
+unsafe fn draw_toast_glass_rim(
+    ctx: &ID2D1DeviceContext,
+    shape: &windows::Win32::Graphics::Direct2D::ID2D1RoundedRectangleGeometry,
+    body: &D2D1_ROUNDED_RECT,
+    height: f32,
+    material: &crate::toast::ToastMaterial,
+    fallback: &ID2D1SolidColorBrush,
+) {
+    // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間，且傳入的 COM 物件均有效。
+    unsafe {
+        if material.sheen.a > 0.001 {
+            let sheen_fade = ColorRgba {
+                a: 0.0,
+                ..material.sheen
+            };
+            let sheen_stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: to_d2d_color(material.sheen),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.25,
+                    color: to_d2d_color(material.sheen),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: to_d2d_color(sheen_fade),
+                },
+            ];
+            if let Some(sheen_brush) =
+                linear_gradient_brush(ctx, &sheen_stops, (0.0, 0.0), (0.0, 4.0))
+            {
+                ctx.FillGeometry(shape, &sheen_brush, None);
+            }
+        }
+        let rim_stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: to_d2d_color(material.border_top),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: to_d2d_color(material.border_bottom),
+            },
+        ];
+        if let Some(rim_brush) = linear_gradient_brush(ctx, &rim_stops, (0.0, 0.0), (0.0, height)) {
+            ctx.DrawGeometry(shape, &rim_brush, 1.0, None);
+        } else {
+            // 漸層筆刷建立失敗時退回純色（[`crate::toast::ToastMaterial::border_bottom`]）
+            ctx.DrawRoundedRectangle(body, set_brush(fallback, material.border_bottom), 1.0, None);
+        }
     }
 }
 
@@ -4907,6 +5127,50 @@ mod tests {
             "expected translucent light card surface, got alpha={}",
             card_bg.3
         );
+    }
+
+    #[test]
+    fn ring_stroke_stays_within_the_8_to_10_percent_band() {
+        // Quiet Glass §7：圓環筆畫嚴格佔環徑 8%–10%，預設 9.2%
+        for avail in [25.0_f32, 40.0, 46.0, 64.0, 96.0, 144.0, 240.0] {
+            let (lo, hi) = ring_stroke_band(avail);
+            assert!(lo <= hi, "avail={avail}");
+            assert!((lo / avail - 0.08).abs() < 1e-6, "avail={avail}: 下限");
+            assert!((hi / avail - 0.10).abs() < 1e-6, "avail={avail}: 上限");
+            let default = (avail * 0.092).clamp(lo, hi);
+            assert!(
+                (default / avail - 0.092).abs() < 1e-6,
+                "avail={avail}: 預設筆畫 {default}"
+            );
+        }
+    }
+
+    #[test]
+    fn ring_stroke_custom_widths_are_clamped_into_the_band() {
+        // 自訂 `stroke_width`（`with_stroke_width`）同樣收斂進 8%–10% 規範帶
+        let (lo, hi) = ring_stroke_band(40.0);
+        assert!((lo - 3.2).abs() < 1e-6 && (hi - 4.0).abs() < 1e-6);
+        assert_eq!(12.0_f32.clamp(lo, hi), hi, "過寬收斂至 10%");
+        assert_eq!(1.0_f32.clamp(lo, hi), lo, "過細收斂至 8%");
+    }
+
+    #[test]
+    fn tiny_rings_fall_back_to_the_minimum_legible_stroke() {
+        // avail=16：8% = 1.28 DIP 低於 2 DIP 可讀下限 → 取 2 DIP（允許超過 10% 的唯一情況）
+        let (lo, hi) = ring_stroke_band(16.0);
+        assert_eq!(lo, 2.0);
+        assert_eq!(hi, 2.0);
+        assert_eq!((16.0_f32 * 0.092).clamp(lo, hi), 2.0);
+    }
+
+    #[test]
+    fn sparkline_strokes_land_inside_the_spec_band() {
+        // Quiet Glass §7：走勢圖線寬 1.75–2.0 DIP（舊次線 1.4 收斂進帶內）
+        for fill in [true, false] {
+            let w = sparkline_stroke_width(fill);
+            assert!((1.75..=2.0).contains(&w), "fill={fill}: {w}");
+            assert_eq!(w, 1.75, "fill={fill}");
+        }
     }
 
     #[test]

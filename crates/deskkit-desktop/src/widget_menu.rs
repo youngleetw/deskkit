@@ -293,6 +293,10 @@ pub fn show_widget_context_menu(
     x: i32,
     y: i32,
 ) -> Option<WidgetMenuCommand> {
+    // 選單外觀跟隨系統深淺（本模組不接收主題參數，由宿主解析系統設定）：顯示前強制
+    // 深色或淺色，選單關閉後還原行程先前的設定；入口不可用時選單維持跟隨系統。
+    let _appearance =
+        crate::actions::MenuAppearanceScope::enter(!crate::autostart::is_system_light_theme());
     // SAFETY: 建立暫時性彈出選單，所有字串以 `HSTRING` 保存並存活到 `AppendMenuW` 返回；
     // `TrackPopupMenuEx` 以 `TPM_RETURNCMD` 同步回傳選擇，之後立即 `DestroyMenu`。
     // `SetForegroundWindow` 是 `TrackPopupMenu` 文件要求的步驟（否則點選單外不會關閉選單）。

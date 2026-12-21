@@ -1,11 +1,13 @@
-//! Apple SF Symbols 風格圓潤向量圖示繪製引擎（純 Direct2D 圓頭路徑，零點陣失真、零 Emoji 缺字）。
+//! Quiet Glass / Apple SF Symbols 風格圓潤向量圖示繪製引擎（純 Direct2D 圓頭路徑，零點陣失真、零 Emoji 缺字）。
 //!
 //! 支援小工具透過：
 //! - `UiNode::Button { icon: Some("play" | "pause" | "vol_down" | ...), .. }`
 //! - `UiNode::Image { asset_id: "icon:<name>", .. }`
 //! - 行內標記語法 `"[cpu]"`、`"[mouse] MX Master 3S"`、`"[clock] 台北"`
+//! - 裝置電量進度環中央純白實心剪影：[`draw_vector_icon_silhouette_on`]
 //!
-//! 以極簡視覺圖形取代冗長文字。
+//! 全域統一 `1.5–1.75 DIP` 圓角線性筆畫（`D2D1_CAP_STYLE_ROUND` + `D2D1_LINE_JOIN_ROUND`），
+//! 清除雜亂雙色半透明內填，維持乾淨俐落的極簡視覺語言。
 
 #![allow(unsafe_code)]
 
@@ -13,16 +15,21 @@ use deskkit_common::ColorRgba;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_F, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
-    D2D1_FILL_MODE_ALTERNATE,
+    D2D1_FILL_MODE_ALTERNATE, D2D1_FILL_MODE_WINDING,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
-    D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1DeviceContext, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE,
+    D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1DeviceContext, ID2D1Factory, ID2D1GeometrySink,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows_numerics::Vector2;
 
 use crate::RenderError;
 use crate::device::{SharedGpuDevice, classify_dx_error};
+
+/// 四分之一圓弧以三次貝茲逼近的控制點係數（`4/3 * tan(pi/8)`）。
+const BEZIER_CIRCLE_K: f32 = 0.552_284_8;
 
 /// 按鈕外觀（由圖示名稱的後綴決定，見 [`button_style`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +72,34 @@ pub fn split_inline_icon(raw: &str) -> (Option<&str>, &str) {
         }
     }
     (None, raw)
+}
+
+/// 依圖示尺寸計算 Quiet Glass 統一線性筆畫寬度（DIP）。
+///
+/// - 極小尺寸（`<= 14 DIP`）：平滑保底 `1.5 DIP`；
+/// - 常規尺寸（`14..=28 DIP`）：嚴格線性落在 `1.5..=1.75 DIP`；
+/// - 過渡尺寸（`28..=32 DIP`）：維持 `1.75 DIP`；
+/// - 超大尺寸（`> 32 DIP`）：溫和縮放並上限 `2.6 DIP`，避免筆畫失衡。
+#[must_use]
+pub fn icon_stroke_width(size_dip: f32) -> f32 {
+    if size_dip <= 14.0 {
+        1.5
+    } else if size_dip <= 28.0 {
+        1.5 + ((size_dip - 14.0) / 14.0) * 0.25
+    } else if size_dip <= 32.0 {
+        1.75
+    } else {
+        (1.75 + (size_dip - 32.0) * 0.035).min(2.6)
+    }
+}
+
+/// 檢查名稱是否支援「進度環中央純白實心剪影」模式（供裝置電量圓環等 Quiet Glass 元件使用）。
+#[must_use]
+pub fn is_silhouette_icon(name: &str) -> bool {
+    matches!(
+        name,
+        "mouse" | "gamepad" | "headset" | "keyboard" | "laptop" | "battery" | "devices"
+    )
 }
 
 /// 檢查名稱是否為內建支援之圓潤向量圖示。
@@ -161,6 +196,46 @@ pub unsafe fn draw_vector_icon(
     }
 }
 
+/// 在指定矩形範圍內以「實心簡約剪影」風格繪製裝置圖示（無外框雜線，內細節採 `D2D1_FILL_MODE_ALTERNATE` 真正鏤空）。
+///
+/// - 支援 `mouse`、`gamepad`、`headset`、`keyboard`、`laptop`、`battery`、`devices` 七種裝置剪影；
+/// - 供進度環中央以 `ColorRgba::new(1.0, 1.0, 1.0, 0.90)` 繪製簡潔實心剪影（高對比模式沿用呼叫色）；
+/// - 非剪影清單中的圖示安全回退至 [`draw_vector_icon_on`]。
+///
+/// # Errors
+/// 建立 Direct2D 筆刷或向量路徑失敗時回傳 [`RenderError`]。
+///
+/// # Safety
+/// 呼叫端必須位於有效的 Direct2D `BeginDraw` / `EndDraw` 區間內。
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn draw_vector_icon_silhouette_on(
+    ctx: &ID2D1DeviceContext,
+    gpu: &SharedGpuDevice,
+    round_stroke: Option<&ID2D1StrokeStyle>,
+    name: &str,
+    rect: D2D_RECT_F,
+    color: ColorRgba,
+    surface: IconSurface,
+) -> Result<(), RenderError> {
+    if !is_silhouette_icon(name) {
+        // SAFETY: 與呼叫端相同的 Direct2D 繪製階段不變式。
+        return unsafe { draw_vector_icon_on(ctx, gpu, round_stroke, name, rect, color, surface) };
+    }
+
+    let w = (rect.right - rect.left).max(1.0);
+    let h = (rect.bottom - rect.top).max(1.0);
+    let s = w.min(h);
+    let cx = rect.left + w * 0.5;
+    let cy = rect.top + h * 0.5;
+    let r = s * 0.44;
+
+    // SAFETY: 呼叫端確保位於有效 Direct2D 繪製階段；所有路徑於本區塊建立並立即填色。
+    unsafe {
+        let brush = make_brush(ctx, color)?;
+        draw_device_silhouette(ctx, gpu, name, cx, cy, r, &brush)
+    }
+}
+
 /// 在指定矩形範圍與表面語境內置中繪製圓潤 SF Symbols 風格 Direct2D 向量圖示。
 ///
 /// # Errors
@@ -188,31 +263,22 @@ pub unsafe fn draw_vector_icon_on(
     let cx = rect.left + w * 0.5;
     let cy = rect.top + h * 0.5;
     let r = s * 0.44;
-    // 小徽章尺寸（<= 16 DIP）採光學加粗筆畫並減少柔霧底色，確保白底線條銳利俐落
-    let sw = if s <= 16.0 {
-        (s * 0.128).clamp(1.45, 2.5)
+    let sw = icon_stroke_width(s);
+    // 若呼叫端未提供圓角筆畫樣式，於此建立本地圓頭圓角備援，確保所有線性圖示一致圓潤
+    let fallback_stroke = if round_stroke.is_none() {
+        create_round_stroke_style(gpu)
     } else {
-        (s * 0.115).clamp(1.35, 2.5)
+        None
     };
-    let soft_alpha = if surface.high_contrast {
-        0.0
-    } else if s <= 16.0 {
-        0.14
-    } else {
-        0.24
-    };
+    let active_stroke = round_stroke.or(fallback_stroke.as_ref());
 
     // SAFETY: 呼叫端確保位於有效 Direct2D 繪製階段。
     unsafe {
         let brush = make_brush(ctx, color)?;
-        let soft_brush = make_brush(
-            ctx,
-            ColorRgba::new(color.r, color.g, color.b, color.a * soft_alpha),
-        )?;
         let pen = crate::icons_actions::IconPen {
             ctx,
             gpu,
-            stroke: round_stroke,
+            stroke: active_stroke,
             brush: &brush,
             cx,
             cy,
@@ -228,34 +294,8 @@ pub unsafe fn draw_vector_icon_on(
 
         match name {
             "gpu" => {
-                // Apple SF Symbols 風格獨立顯示卡：左側 L 型 PCIe 檔板 + 圓角外殼 + 三葉渦輪風扇 + 底部金手指
-                // 左側 L 型 I/O 檔板（一眼與卡帶/螢幕區別）
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx - r * 0.90,
-                        Y: cy - r * 0.68,
-                    },
-                    Vector2 {
-                        X: cx - r * 0.90,
-                        Y: cy + r * 0.70,
-                    },
-                    &brush,
-                    sw * 1.05,
-                    round_stroke,
-                );
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx - r * 0.90,
-                        Y: cy - r * 0.68,
-                    },
-                    Vector2 {
-                        X: cx - r * 0.66,
-                        Y: cy - r * 0.68,
-                    },
-                    &brush,
-                    sw * 1.0,
-                    round_stroke,
-                );
+                // 獨立顯示卡：左側 L 型 PCIe 檔板 + 圓角外殼 + 三葉渦輪風扇 + 底部金手指（純線性無底填）
+                pen.polyline(&[(-0.66, -0.68), (-0.90, -0.68), (-0.90, 0.70)])?;
                 let card = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: cx - r * 0.64,
@@ -266,8 +306,7 @@ pub unsafe fn draw_vector_icon_on(
                     radiusX: r * 0.20,
                     radiusY: r * 0.20,
                 };
-                ctx.FillRoundedRectangle(&raw const card, &soft_brush);
-                ctx.DrawRoundedRectangle(&raw const card, &brush, sw * 0.95, round_stroke);
+                ctx.DrawRoundedRectangle(&raw const card, &brush, sw, active_stroke);
                 let fan_c = Vector2 {
                     X: cx - r * 0.10,
                     Y: cy - r * 0.01,
@@ -278,8 +317,7 @@ pub unsafe fn draw_vector_icon_on(
                     radiusX: fan_r,
                     radiusY: fan_r,
                 };
-                ctx.DrawEllipse(&raw const fan, &brush, sw * 0.85, round_stroke);
-                // 三道均分渦輪扇葉 + 軸心
+                ctx.DrawEllipse(&raw const fan, &brush, sw * 0.92, active_stroke);
                 for k in 0..3u8 {
                     let ang = f32::from(k) * std::f32::consts::TAU / 3.0 - 0.5;
                     let (sa, ca) = ang.sin_cos();
@@ -290,8 +328,8 @@ pub unsafe fn draw_vector_icon_on(
                             Y: fan_c.Y + fan_r * 0.85 * sa,
                         },
                         &brush,
-                        sw * 0.72,
-                        round_stroke,
+                        sw * 0.90,
+                        active_stroke,
                     );
                 }
                 let hub = D2D1_ELLIPSE {
@@ -300,7 +338,6 @@ pub unsafe fn draw_vector_icon_on(
                     radiusY: r * 0.09,
                 };
                 ctx.FillEllipse(&raw const hub, &brush);
-                // 右側散熱出風短鰭片
                 for ry in [-0.20_f32, 0.0, 0.20] {
                     ctx.DrawLine(
                         Vector2 {
@@ -312,11 +349,10 @@ pub unsafe fn draw_vector_icon_on(
                             Y: cy + r * ry,
                         },
                         &brush,
-                        sw * 0.75,
-                        round_stroke,
+                        sw * 0.90,
+                        active_stroke,
                     );
                 }
-                // 底部 PCIe 金手指匯流排
                 ctx.DrawLine(
                     Vector2 {
                         X: cx - r * 0.48,
@@ -327,8 +363,8 @@ pub unsafe fn draw_vector_icon_on(
                         Y: cy + r * 0.72,
                     },
                     &brush,
-                    sw * 1.0,
-                    round_stroke,
+                    sw,
+                    active_stroke,
                 );
             }
             "cpu" => {
@@ -343,8 +379,7 @@ pub unsafe fn draw_vector_icon_on(
                     radiusX: r * 0.26,
                     radiusY: r * 0.26,
                 };
-                ctx.FillRoundedRectangle(&raw const body, &soft_brush);
-                ctx.DrawRoundedRectangle(&raw const body, &brush, sw, round_stroke);
+                ctx.DrawRoundedRectangle(&raw const body, &brush, sw, active_stroke);
                 let core = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: cx - r * 0.22,
@@ -360,59 +395,59 @@ pub unsafe fn draw_vector_icon_on(
                     ctx.DrawLine(
                         Vector2 {
                             X: cx + offset,
-                            Y: cy - r * 0.96,
+                            Y: cy - r * 0.94,
                         },
                         Vector2 {
                             X: cx + offset,
-                            Y: cy - r * 0.66,
+                            Y: cy - r * 0.64,
                         },
                         &brush,
-                        sw * 0.85,
-                        round_stroke,
+                        sw,
+                        active_stroke,
                     );
                     ctx.DrawLine(
                         Vector2 {
                             X: cx + offset,
-                            Y: cy + r * 0.66,
+                            Y: cy + r * 0.64,
                         },
                         Vector2 {
                             X: cx + offset,
-                            Y: cy + r * 0.96,
+                            Y: cy + r * 0.94,
                         },
                         &brush,
-                        sw * 0.85,
-                        round_stroke,
+                        sw,
+                        active_stroke,
                     );
                     ctx.DrawLine(
                         Vector2 {
-                            X: cx - r * 0.96,
+                            X: cx - r * 0.94,
                             Y: cy + offset,
                         },
                         Vector2 {
-                            X: cx - r * 0.66,
+                            X: cx - r * 0.64,
                             Y: cy + offset,
                         },
                         &brush,
-                        sw * 0.85,
-                        round_stroke,
+                        sw,
+                        active_stroke,
                     );
                     ctx.DrawLine(
                         Vector2 {
-                            X: cx + r * 0.66,
+                            X: cx + r * 0.64,
                             Y: cy + offset,
                         },
                         Vector2 {
-                            X: cx + r * 0.96,
+                            X: cx + r * 0.94,
                             Y: cy + offset,
                         },
                         &brush,
-                        sw * 0.85,
-                        round_stroke,
+                        sw,
+                        active_stroke,
                     );
                 }
             }
             "ram" => {
-                // Apple SF Symbols memorychip / DIMM 條狀記憶體：扁平 PCB + 三顆直立顆粒 + 帶防呆缺口的底部金手指
+                // DIMM 條狀記憶體：純線性圓角 PCB + 三顆直立顆粒 + 帶防呆缺口的底部金手指
                 let bar = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: cx - r * 0.92,
@@ -423,8 +458,7 @@ pub unsafe fn draw_vector_icon_on(
                     radiusX: r * 0.18,
                     radiusY: r * 0.18,
                 };
-                ctx.FillRoundedRectangle(&raw const bar, &soft_brush);
-                ctx.DrawRoundedRectangle(&raw const bar, &brush, sw * 0.95, round_stroke);
+                ctx.DrawRoundedRectangle(&raw const bar, &brush, sw, active_stroke);
                 for ox in [-r * 0.50, 0.0, r * 0.50] {
                     let chip = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
@@ -438,7 +472,6 @@ pub unsafe fn draw_vector_icon_on(
                     };
                     ctx.FillRoundedRectangle(&raw const chip, &brush);
                 }
-                // 底部帶中央防呆缺口的雙段金手指（清楚傳達 DIMM 結構，完全不像外星人臉）
                 ctx.DrawLine(
                     Vector2 {
                         X: cx - r * 0.74,
@@ -449,8 +482,8 @@ pub unsafe fn draw_vector_icon_on(
                         Y: cy + r * 0.62,
                     },
                     &brush,
-                    sw * 1.05,
-                    round_stroke,
+                    sw,
+                    active_stroke,
                 );
                 ctx.DrawLine(
                     Vector2 {
@@ -462,8 +495,8 @@ pub unsafe fn draw_vector_icon_on(
                         Y: cy + r * 0.62,
                     },
                     &brush,
-                    sw * 1.05,
-                    round_stroke,
+                    sw,
+                    active_stroke,
                 );
             }
             "wifi" => {
@@ -473,29 +506,28 @@ pub unsafe fn draw_vector_icon_on(
                         X: cx,
                         Y: cy + r * 0.62,
                     },
-                    radiusX: sw * 0.75,
-                    radiusY: sw * 0.75,
+                    radiusX: sw * 0.68,
+                    radiusY: sw * 0.68,
                 };
                 ctx.FillEllipse(&raw const dot, &brush);
                 for rad in [r * 0.52, r * 0.92, r * 1.32] {
-                    draw_wifi_arc(ctx, gpu, round_stroke, cx, cy + r * 0.62, rad, sw, &brush)?;
+                    draw_wifi_arc(ctx, gpu, active_stroke, cx, cy + r * 0.62, rad, sw, &brush)?;
                 }
             }
             "ethernet" => {
-                // 簡約圓潤網路連線節點
+                // 簡約圓潤網路地球儀節點
                 let globe = D2D1_ELLIPSE {
                     point: Vector2 { X: cx, Y: cy },
                     radiusX: r * 0.84,
                     radiusY: r * 0.84,
                 };
-                ctx.FillEllipse(&raw const globe, &soft_brush);
-                ctx.DrawEllipse(&raw const globe, &brush, sw, round_stroke);
+                ctx.DrawEllipse(&raw const globe, &brush, sw, active_stroke);
                 let inner = D2D1_ELLIPSE {
                     point: Vector2 { X: cx, Y: cy },
                     radiusX: r * 0.40,
                     radiusY: r * 0.84,
                 };
-                ctx.DrawEllipse(&raw const inner, &brush, sw * 0.8, round_stroke);
+                ctx.DrawEllipse(&raw const inner, &brush, sw * 0.90, active_stroke);
                 ctx.DrawLine(
                     Vector2 {
                         X: cx - r * 0.82,
@@ -506,152 +538,66 @@ pub unsafe fn draw_vector_icon_on(
                         Y: cy,
                     },
                     &brush,
-                    sw * 0.8,
-                    round_stroke,
+                    sw * 0.90,
+                    active_stroke,
                 );
             }
             "down" => {
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx,
-                        Y: cy - r * 0.75,
-                    },
-                    Vector2 {
-                        X: cx,
-                        Y: cy + r * 0.72,
-                    },
-                    &brush,
-                    sw,
-                    round_stroke,
-                );
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx - r * 0.48,
-                        Y: cy + r * 0.22,
-                    },
-                    Vector2 {
-                        X: cx,
-                        Y: cy + r * 0.74,
-                    },
-                    &brush,
-                    sw,
-                    round_stroke,
-                );
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx + r * 0.48,
-                        Y: cy + r * 0.22,
-                    },
-                    Vector2 {
-                        X: cx,
-                        Y: cy + r * 0.74,
-                    },
-                    &brush,
-                    sw,
-                    round_stroke,
-                );
+                // Quiet Glass 極簡對稱下行箭頭：俐落直線軸＋單一圓角連續 V 翼
+                pen.line(0.0, -0.68, 0.0, 0.60);
+                pen.polyline(&[(-0.40, 0.24), (0.0, 0.64), (0.40, 0.24)])?;
             }
             "up" => {
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx,
-                        Y: cy + r * 0.75,
-                    },
-                    Vector2 {
-                        X: cx,
-                        Y: cy - r * 0.72,
-                    },
-                    &brush,
-                    sw,
-                    round_stroke,
-                );
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx - r * 0.48,
-                        Y: cy - r * 0.22,
-                    },
-                    Vector2 {
-                        X: cx,
-                        Y: cy - r * 0.74,
-                    },
-                    &brush,
-                    sw,
-                    round_stroke,
-                );
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx + r * 0.48,
-                        Y: cy - r * 0.22,
-                    },
-                    Vector2 {
-                        X: cx,
-                        Y: cy - r * 0.74,
-                    },
-                    &brush,
-                    sw,
-                    round_stroke,
-                );
+                // Quiet Glass 極簡對稱上行箭頭：俐落直線軸＋單一圓角連續 ^ 翼
+                pen.line(0.0, 0.68, 0.0, -0.60);
+                pen.polyline(&[(-0.40, -0.24), (0.0, -0.64), (0.40, -0.24)])?;
             }
             "drive" => {
-                // Apple 風格圓潤 SSD 外接碟圖示
+                // Quiet Glass 極簡單層磁碟機輪廓＋單一狀態點（無雜線、無底填，縮小時不糊）
                 let body = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
-                        left: cx - r * 0.90,
-                        top: cy - r * 0.56,
-                        right: cx + r * 0.90,
-                        bottom: cy + r * 0.56,
+                        left: cx - r * 0.84,
+                        top: cy - r * 0.48,
+                        right: cx + r * 0.84,
+                        bottom: cy + r * 0.48,
                     },
-                    radiusX: r * 0.34,
-                    radiusY: r * 0.34,
+                    radiusX: r * 0.30,
+                    radiusY: r * 0.30,
                 };
-                ctx.FillRoundedRectangle(&raw const body, &soft_brush);
-                ctx.DrawRoundedRectangle(&raw const body, &brush, sw, round_stroke);
+                ctx.DrawRoundedRectangle(&raw const body, &brush, sw, active_stroke);
+                let led_r = (sw * 0.58).max(1.0);
                 let led = D2D1_ELLIPSE {
                     point: Vector2 {
-                        X: cx + r * 0.46,
+                        X: cx + r * 0.44,
                         Y: cy,
                     },
-                    radiusX: sw * 0.72,
-                    radiusY: sw * 0.72,
+                    radiusX: led_r,
+                    radiusY: led_r,
                 };
                 ctx.FillEllipse(&raw const led, &brush);
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx - r * 0.50,
-                        Y: cy,
-                    },
-                    Vector2 {
-                        X: cx + r * 0.08,
-                        Y: cy,
-                    },
-                    &brush,
-                    sw * 0.9,
-                    round_stroke,
-                );
             }
             "battery" => {
-                // Apple 圓角電池本體 + 右側電極凸起
+                // 圓角線性電池本體 + 電量芯 + 右側電極
                 let body = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: cx - r * 0.92,
-                        top: cy - r * 0.52,
+                        top: cy - r * 0.50,
                         right: cx + r * 0.72,
-                        bottom: cy + r * 0.52,
+                        bottom: cy + r * 0.50,
                     },
-                    radiusX: r * 0.28,
-                    radiusY: r * 0.28,
+                    radiusX: r * 0.26,
+                    radiusY: r * 0.26,
                 };
-                ctx.FillRoundedRectangle(&raw const body, &soft_brush);
-                ctx.DrawRoundedRectangle(&raw const body, &brush, sw, round_stroke);
+                ctx.DrawRoundedRectangle(&raw const body, &brush, sw, active_stroke);
                 let fill = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
-                        left: cx - r * 0.66,
-                        top: cy - r * 0.26,
+                        left: cx - r * 0.64,
+                        top: cy - r * 0.24,
                         right: cx + r * 0.34,
-                        bottom: cy + r * 0.26,
+                        bottom: cy + r * 0.24,
                     },
-                    radiusX: r * 0.14,
-                    radiusY: r * 0.14,
+                    radiusX: r * 0.12,
+                    radiusY: r * 0.12,
                 };
                 ctx.FillRoundedRectangle(&raw const fill, &brush);
                 ctx.DrawLine(
@@ -664,8 +610,8 @@ pub unsafe fn draw_vector_icon_on(
                         Y: cy + r * 0.20,
                     },
                     &brush,
-                    sw * 1.1,
-                    round_stroke,
+                    sw,
+                    active_stroke,
                 );
             }
             "bolt" => {
@@ -699,19 +645,18 @@ pub unsafe fn draw_vector_icon_on(
                 draw_filled_polygon(ctx, gpu, &pts, &brush)?;
             }
             "mouse" => {
-                // Apple 無線滑鼠圓潤橢圓 + 滾輪點
+                // 線性無線滑鼠輪廓 + 滾輪短線
                 let body = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
-                        left: cx - r * 0.58,
-                        top: cy - r * 0.88,
-                        right: cx + r * 0.58,
-                        bottom: cy + r * 0.88,
+                        left: cx - r * 0.56,
+                        top: cy - r * 0.86,
+                        right: cx + r * 0.56,
+                        bottom: cy + r * 0.86,
                     },
-                    radiusX: r * 0.56,
-                    radiusY: r * 0.56,
+                    radiusX: r * 0.54,
+                    radiusY: r * 0.54,
                 };
-                ctx.FillRoundedRectangle(&raw const body, &soft_brush);
-                ctx.DrawRoundedRectangle(&raw const body, &brush, sw, round_stroke);
+                ctx.DrawRoundedRectangle(&raw const body, &brush, sw, active_stroke);
                 ctx.DrawLine(
                     Vector2 {
                         X: cx,
@@ -719,34 +664,33 @@ pub unsafe fn draw_vector_icon_on(
                     },
                     Vector2 {
                         X: cx,
-                        Y: cy - r * 0.14,
+                        Y: cy - r * 0.16,
                     },
                     &brush,
-                    sw * 1.05,
-                    round_stroke,
+                    sw,
+                    active_stroke,
                 );
             }
             "keyboard" => {
                 let body = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
-                        left: cx - r * 0.95,
-                        top: cy - r * 0.54,
-                        right: cx + r * 0.95,
-                        bottom: cy + r * 0.54,
+                        left: cx - r * 0.92,
+                        top: cy - r * 0.52,
+                        right: cx + r * 0.92,
+                        bottom: cy + r * 0.52,
                     },
                     radiusX: r * 0.24,
                     radiusY: r * 0.24,
                 };
-                ctx.FillRoundedRectangle(&raw const body, &soft_brush);
-                ctx.DrawRoundedRectangle(&raw const body, &brush, sw, round_stroke);
+                ctx.DrawRoundedRectangle(&raw const body, &brush, sw, active_stroke);
                 for kx in [-r * 0.46, 0.0, r * 0.46] {
                     let dot = D2D1_ELLIPSE {
                         point: Vector2 {
                             X: cx + kx,
                             Y: cy - r * 0.12,
                         },
-                        radiusX: sw * 0.55,
-                        radiusY: sw * 0.55,
+                        radiusX: sw * 0.52,
+                        radiusY: sw * 0.52,
                     };
                     ctx.FillEllipse(&raw const dot, &brush);
                 }
@@ -760,16 +704,16 @@ pub unsafe fn draw_vector_icon_on(
                         Y: cy + r * 0.22,
                     },
                     &brush,
-                    sw * 0.9,
-                    round_stroke,
+                    sw,
+                    active_stroke,
                 );
             }
             "headset" => {
-                // Apple AirPods Max / 頭戴耳機圓潤弧線 + 雙耳罩
+                // 頭戴耳機圓潤弧線 + 雙耳罩
                 draw_semicircle(
                     ctx,
                     gpu,
-                    round_stroke,
+                    active_stroke,
                     cx,
                     cy + r * 0.08,
                     r * 0.72,
@@ -779,13 +723,13 @@ pub unsafe fn draw_vector_icon_on(
                 for sx in [-r * 0.72, r * 0.72] {
                     let cup = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
-                            left: cx + sx - r * 0.22,
+                            left: cx + sx - r * 0.20,
                             top: cy + r * 0.02,
-                            right: cx + sx + r * 0.22,
-                            bottom: cy + r * 0.74,
+                            right: cx + sx + r * 0.20,
+                            bottom: cy + r * 0.72,
                         },
-                        radiusX: r * 0.20,
-                        radiusY: r * 0.20,
+                        radiusX: r * 0.18,
+                        radiusY: r * 0.18,
                     };
                     ctx.FillRoundedRectangle(&raw const cup, &brush);
                 }
@@ -793,17 +737,15 @@ pub unsafe fn draw_vector_icon_on(
             "gamepad" => {
                 let body = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
-                        left: cx - r * 0.94,
-                        top: cy - r * 0.54,
-                        right: cx + r * 0.94,
-                        bottom: cy + r * 0.54,
+                        left: cx - r * 0.92,
+                        top: cy - r * 0.52,
+                        right: cx + r * 0.92,
+                        bottom: cy + r * 0.52,
                     },
-                    radiusX: r * 0.48,
-                    radiusY: r * 0.48,
+                    radiusX: r * 0.46,
+                    radiusY: r * 0.46,
                 };
-                ctx.FillRoundedRectangle(&raw const body, &soft_brush);
-                ctx.DrawRoundedRectangle(&raw const body, &brush, sw, round_stroke);
-                // 左十字與右按鍵圓點
+                ctx.DrawRoundedRectangle(&raw const body, &brush, sw, active_stroke);
                 ctx.DrawLine(
                     Vector2 {
                         X: cx - r * 0.54,
@@ -814,8 +756,8 @@ pub unsafe fn draw_vector_icon_on(
                         Y: cy,
                     },
                     &brush,
-                    sw * 0.85,
-                    round_stroke,
+                    sw * 0.92,
+                    active_stroke,
                 );
                 ctx.DrawLine(
                     Vector2 {
@@ -827,8 +769,8 @@ pub unsafe fn draw_vector_icon_on(
                         Y: cy + r * 0.17,
                     },
                     &brush,
-                    sw * 0.85,
-                    round_stroke,
+                    sw * 0.92,
+                    active_stroke,
                 );
                 for (dx, dy) in [(r * 0.30, -r * 0.10), (r * 0.50, r * 0.10)] {
                     let dot = D2D1_ELLIPSE {
@@ -836,8 +778,8 @@ pub unsafe fn draw_vector_icon_on(
                             X: cx + dx,
                             Y: cy + dy,
                         },
-                        radiusX: sw * 0.6,
-                        radiusY: sw * 0.6,
+                        radiusX: sw * 0.55,
+                        radiusY: sw * 0.55,
                     };
                     ctx.FillEllipse(&raw const dot, &brush);
                 }
@@ -848,28 +790,8 @@ pub unsafe fn draw_vector_icon_on(
                     radiusX: r * 0.84,
                     radiusY: r * 0.84,
                 };
-                ctx.FillEllipse(&raw const face, &soft_brush);
-                ctx.DrawEllipse(&raw const face, &brush, sw, round_stroke);
-                ctx.DrawLine(
-                    Vector2 { X: cx, Y: cy },
-                    Vector2 {
-                        X: cx,
-                        Y: cy - r * 0.48,
-                    },
-                    &brush,
-                    sw * 0.95,
-                    round_stroke,
-                );
-                ctx.DrawLine(
-                    Vector2 { X: cx, Y: cy },
-                    Vector2 {
-                        X: cx + r * 0.36,
-                        Y: cy + r * 0.22,
-                    },
-                    &brush,
-                    sw * 0.95,
-                    round_stroke,
-                );
+                ctx.DrawEllipse(&raw const face, &brush, sw, active_stroke);
+                pen.polyline(&[(0.0, -0.48), (0.0, 0.0), (0.36, 0.22)])?;
             }
             "moon" => {
                 // Apple SF Symbols 風格真實新月（雙三次貝茲平滑弦月）
@@ -884,7 +806,6 @@ pub unsafe fn draw_vector_icon_on(
                             Y: cy + r * 0.42,
                         };
                         sink.BeginFigure(top, D2D1_FIGURE_BEGIN_FILLED);
-                        // 外側飽滿圓弧（經左下方至底部尖角）
                         sink.AddBezier(&D2D1_BEZIER_SEGMENT {
                             point1: Vector2 {
                                 X: cx - r * 0.88,
@@ -896,7 +817,6 @@ pub unsafe fn draw_vector_icon_on(
                             },
                             point3: bot,
                         });
-                        // 內側凹月弧（自底部尖角回頂端尖角）
                         sink.AddBezier(&D2D1_BEZIER_SEGMENT {
                             point1: Vector2 {
                                 X: cx - r * 0.10,
@@ -915,11 +835,10 @@ pub unsafe fn draw_vector_icon_on(
                 }
             }
             "flame" => {
-                // Apple SF Symbols flame.fill：不對稱 S 曲線躍動火舌 + 真正鏤空內焰（深淺與高對比皆極清晰）
+                // Apple SF Symbols flame.fill：不對稱 S 曲線躍動火舌 + 真正鏤空內焰
                 if let Ok(path) = gpu.d2d_factory.CreatePathGeometry() {
                     if let Ok(sink) = path.Open() {
                         sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
-                        // 外焰輪廓：微向右揚的主火舌 + 左肩小側焰
                         let tip = Vector2 {
                             X: cx + r * 0.16,
                             Y: cy - r * 0.90,
@@ -968,7 +887,6 @@ pub unsafe fn draw_vector_icon_on(
                         });
                         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
 
-                        // 內焰鏤空（偏移中下的小火舌，避免高對比下像雞蛋或水滴）
                         let inner_tip = Vector2 {
                             X: cx + r * 0.06,
                             Y: cy - r * 0.06,
@@ -1019,17 +937,16 @@ pub unsafe fn draw_vector_icon_on(
                     radiusX: r * 0.32,
                     radiusY: r * 0.32,
                 };
-                ctx.FillRoundedRectangle(&raw const cup, &soft_brush);
-                ctx.DrawRoundedRectangle(&raw const cup, &brush, sw, round_stroke);
+                ctx.DrawRoundedRectangle(&raw const cup, &brush, sw, active_stroke);
                 let handle = D2D1_ELLIPSE {
                     point: Vector2 {
                         X: cx + r * 0.54,
                         Y: cy + r * 0.16,
                     },
-                    radiusX: r * 0.28,
-                    radiusY: r * 0.28,
+                    radiusX: r * 0.26,
+                    radiusY: r * 0.26,
                 };
-                ctx.DrawEllipse(&raw const handle, &brush, sw * 0.9, round_stroke);
+                ctx.DrawEllipse(&raw const handle, &brush, sw, active_stroke);
             }
             "play" => {
                 // Apple SF Symbols play.fill：平滑圓角播放三角
@@ -1097,7 +1014,7 @@ pub unsafe fn draw_vector_icon_on(
                     draw_sound_wave(
                         ctx,
                         gpu,
-                        round_stroke,
+                        active_stroke,
                         cx + r * 0.26,
                         cy,
                         r * 0.40,
@@ -1107,7 +1024,7 @@ pub unsafe fn draw_vector_icon_on(
                     draw_sound_wave(
                         ctx,
                         gpu,
-                        round_stroke,
+                        active_stroke,
                         cx + r * 0.26,
                         cy,
                         r * 0.70,
@@ -1126,7 +1043,7 @@ pub unsafe fn draw_vector_icon_on(
                         },
                         &brush,
                         sw,
-                        round_stroke,
+                        active_stroke,
                     );
                     ctx.DrawLine(
                         Vector2 {
@@ -1139,52 +1056,16 @@ pub unsafe fn draw_vector_icon_on(
                         },
                         &brush,
                         sw,
-                        round_stroke,
+                        active_stroke,
                     );
                 }
             }
             "vol_down" => {
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx - r * 0.56,
-                        Y: cy,
-                    },
-                    Vector2 {
-                        X: cx + r * 0.56,
-                        Y: cy,
-                    },
-                    &brush,
-                    sw * 1.15,
-                    round_stroke,
-                );
+                pen.line(-0.56, 0.0, 0.56, 0.0);
             }
             "vol_up" => {
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx - r * 0.56,
-                        Y: cy,
-                    },
-                    Vector2 {
-                        X: cx + r * 0.56,
-                        Y: cy,
-                    },
-                    &brush,
-                    sw * 1.15,
-                    round_stroke,
-                );
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx,
-                        Y: cy - r * 0.56,
-                    },
-                    Vector2 {
-                        X: cx,
-                        Y: cy + r * 0.56,
-                    },
-                    &brush,
-                    sw * 1.15,
-                    round_stroke,
-                );
+                pen.line(-0.56, 0.0, 0.56, 0.0);
+                pen.line(0.0, -0.56, 0.0, 0.56);
             }
             "checklist" => {
                 let box_rr = D2D1_ROUNDED_RECT {
@@ -1197,34 +1078,8 @@ pub unsafe fn draw_vector_icon_on(
                     radiusX: r * 0.34,
                     radiusY: r * 0.34,
                 };
-                ctx.FillRoundedRectangle(&raw const box_rr, &soft_brush);
-                ctx.DrawRoundedRectangle(&raw const box_rr, &brush, sw, round_stroke);
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx - r * 0.36,
-                        Y: cy + r * 0.02,
-                    },
-                    Vector2 {
-                        X: cx - r * 0.08,
-                        Y: cy + r * 0.30,
-                    },
-                    &brush,
-                    sw,
-                    round_stroke,
-                );
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx - r * 0.08,
-                        Y: cy + r * 0.30,
-                    },
-                    Vector2 {
-                        X: cx + r * 0.40,
-                        Y: cy - r * 0.28,
-                    },
-                    &brush,
-                    sw,
-                    round_stroke,
-                );
+                ctx.DrawRoundedRectangle(&raw const box_rr, &brush, sw, active_stroke);
+                pen.polyline(&[(-0.36, 0.02), (-0.08, 0.30), (0.40, -0.28)])?;
             }
             "check" => {
                 let el = D2D1_ELLIPSE {
@@ -1234,32 +1089,8 @@ pub unsafe fn draw_vector_icon_on(
                 };
                 ctx.FillEllipse(&raw const el, &brush);
                 let white = make_brush(ctx, ColorRgba::new(1.0, 1.0, 1.0, 0.96))?;
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx - r * 0.34,
-                        Y: cy + r * 0.02,
-                    },
-                    Vector2 {
-                        X: cx - r * 0.08,
-                        Y: cy + r * 0.28,
-                    },
-                    &white,
-                    sw,
-                    round_stroke,
-                );
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx - r * 0.08,
-                        Y: cy + r * 0.28,
-                    },
-                    Vector2 {
-                        X: cx + r * 0.36,
-                        Y: cy - r * 0.26,
-                    },
-                    &white,
-                    sw,
-                    round_stroke,
-                );
+                let white_pen = pen.with_brush(&white);
+                white_pen.polyline(&[(-0.34, 0.02), (-0.08, 0.28), (0.36, -0.26)])?;
             }
             "circle" => {
                 let el = D2D1_ELLIPSE {
@@ -1267,10 +1098,10 @@ pub unsafe fn draw_vector_icon_on(
                     radiusX: r * 0.78,
                     radiusY: r * 0.78,
                 };
-                ctx.DrawEllipse(&raw const el, &brush, sw, round_stroke);
+                ctx.DrawEllipse(&raw const el, &brush, sw, active_stroke);
             }
             "calendar" => {
-                // macOS 行事曆向量圖示（頂部色條＋圓角外框＋日期格點）
+                // macOS 行事曆向量圖示（頂部裝訂環＋圓角外框＋橫線＋日期亮點）
                 let body = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: cx - r * 0.82,
@@ -1281,9 +1112,7 @@ pub unsafe fn draw_vector_icon_on(
                     radiusX: r * 0.28,
                     radiusY: r * 0.28,
                 };
-                ctx.FillRoundedRectangle(&raw const body, &soft_brush);
-                ctx.DrawRoundedRectangle(&raw const body, &brush, sw, round_stroke);
-                // 頂部裝訂環
+                ctx.DrawRoundedRectangle(&raw const body, &brush, sw, active_stroke);
                 for ox in [-r * 0.38, r * 0.38] {
                     ctx.DrawLine(
                         Vector2 {
@@ -1295,11 +1124,10 @@ pub unsafe fn draw_vector_icon_on(
                             Y: cy - r * 0.44,
                         },
                         &brush,
-                        sw * 1.05,
-                        round_stroke,
+                        sw,
+                        active_stroke,
                     );
                 }
-                // 頂部橫分隔線
                 ctx.DrawLine(
                     Vector2 {
                         X: cx - r * 0.78,
@@ -1310,22 +1138,21 @@ pub unsafe fn draw_vector_icon_on(
                         Y: cy - r * 0.18,
                     },
                     &brush,
-                    sw * 0.85,
-                    round_stroke,
+                    sw * 0.92,
+                    active_stroke,
                 );
-                // 日期亮點
                 let dot = D2D1_ELLIPSE {
                     point: Vector2 {
                         X: cx,
                         Y: cy + r * 0.30,
                     },
-                    radiusX: r * 0.20,
-                    radiusY: r * 0.20,
+                    radiusX: r * 0.18,
+                    radiusY: r * 0.18,
                 };
                 ctx.FillEllipse(&raw const dot, &brush);
             }
             "spark" => {
-                // Apple Intelligence / AI 訂閱風格四角星芒（平滑內凹貝茲星）
+                // Apple Intelligence 風格四角星芒（平滑內凹貝茲星）
                 if let Ok(path) = gpu.d2d_factory.CreatePathGeometry() {
                     if let Ok(sink) = path.Open() {
                         let top = Vector2 {
@@ -1397,7 +1224,7 @@ pub unsafe fn draw_vector_icon_on(
                 }
             }
             "devices" => {
-                // Apple SF Symbols laptopcomputer.and.iphone：統一空心線條筆重、清楚間距、手機附底部橫條
+                // Apple SF Symbols laptopcomputer.and.iphone：統一純線性空心輪廓
                 let laptop_screen = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: cx - r * 0.90,
@@ -1408,11 +1235,10 @@ pub unsafe fn draw_vector_icon_on(
                     radiusX: r * 0.16,
                     radiusY: r * 0.16,
                 };
-                ctx.FillRoundedRectangle(&raw const laptop_screen, &soft_brush);
-                ctx.DrawRoundedRectangle(&raw const laptop_screen, &brush, sw * 0.92, round_stroke);
+                ctx.DrawRoundedRectangle(&raw const laptop_screen, &brush, sw, active_stroke);
                 ctx.DrawLine(
                     Vector2 {
-                        X: cx - r * 0.98,
+                        X: cx - r * 0.96,
                         Y: cy + r * 0.48,
                     },
                     Vector2 {
@@ -1420,10 +1246,9 @@ pub unsafe fn draw_vector_icon_on(
                         Y: cy + r * 0.48,
                     },
                     &brush,
-                    sw * 1.05,
-                    round_stroke,
+                    sw,
+                    active_stroke,
                 );
-                // 右側空心圓角手機（與筆電同筆畫粗細，附底部 Home Indicator）
                 let phone = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: cx + r * 0.40,
@@ -1434,8 +1259,7 @@ pub unsafe fn draw_vector_icon_on(
                     radiusX: r * 0.16,
                     radiusY: r * 0.16,
                 };
-                ctx.FillRoundedRectangle(&raw const phone, &soft_brush);
-                ctx.DrawRoundedRectangle(&raw const phone, &brush, sw * 0.92, round_stroke);
+                ctx.DrawRoundedRectangle(&raw const phone, &brush, sw, active_stroke);
                 ctx.DrawLine(
                     Vector2 {
                         X: cx + r * 0.56,
@@ -1446,8 +1270,8 @@ pub unsafe fn draw_vector_icon_on(
                         Y: cy + r * 0.44,
                     },
                     &brush,
-                    sw * 0.75,
-                    round_stroke,
+                    sw * 0.90,
+                    active_stroke,
                 );
             }
             "laptop" => {
@@ -1462,8 +1286,7 @@ pub unsafe fn draw_vector_icon_on(
                     radiusX: r * 0.20,
                     radiusY: r * 0.20,
                 };
-                ctx.FillRoundedRectangle(&raw const screen, &soft_brush);
-                ctx.DrawRoundedRectangle(&raw const screen, &brush, sw, round_stroke);
+                ctx.DrawRoundedRectangle(&raw const screen, &brush, sw, active_stroke);
                 ctx.DrawLine(
                     Vector2 {
                         X: cx - r * 0.92,
@@ -1474,38 +1297,13 @@ pub unsafe fn draw_vector_icon_on(
                         Y: cy + r * 0.56,
                     },
                     &brush,
-                    sw * 1.25,
-                    round_stroke,
+                    sw,
+                    active_stroke,
                 );
             }
             "wind" => {
-                // 兩道流暢微風線條
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx - r * 0.82,
-                        Y: cy - r * 0.24,
-                    },
-                    Vector2 {
-                        X: cx + r * 0.58,
-                        Y: cy - r * 0.24,
-                    },
-                    &brush,
-                    sw,
-                    round_stroke,
-                );
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx - r * 0.62,
-                        Y: cy + r * 0.24,
-                    },
-                    Vector2 {
-                        X: cx + r * 0.82,
-                        Y: cy + r * 0.24,
-                    },
-                    &brush,
-                    sw,
-                    round_stroke,
-                );
+                pen.line(-0.82, -0.24, 0.58, -0.24);
+                pen.line(-0.62, 0.24, 0.82, 0.24);
             }
             "music" => {
                 // Apple Music 風格雙音符
@@ -1527,48 +1325,9 @@ pub unsafe fn draw_vector_icon_on(
                 };
                 ctx.FillEllipse(&raw const note_l, &brush);
                 ctx.FillEllipse(&raw const note_r, &brush);
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx - r * 0.18,
-                        Y: cy + r * 0.44,
-                    },
-                    Vector2 {
-                        X: cx - r * 0.18,
-                        Y: cy - r * 0.52,
-                    },
-                    &brush,
-                    sw,
-                    round_stroke,
-                );
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx + r * 0.58,
-                        Y: cy + r * 0.30,
-                    },
-                    Vector2 {
-                        X: cx + r * 0.58,
-                        Y: cy - r * 0.66,
-                    },
-                    &brush,
-                    sw,
-                    round_stroke,
-                );
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx - r * 0.18,
-                        Y: cy - r * 0.52,
-                    },
-                    Vector2 {
-                        X: cx + r * 0.58,
-                        Y: cy - r * 0.66,
-                    },
-                    &brush,
-                    sw * 1.25,
-                    round_stroke,
-                );
+                pen.polyline(&[(-0.18, 0.44), (-0.18, -0.52), (0.58, -0.66), (0.58, 0.30)])?;
             }
             "prev" => {
-                // Apple Music 上一首（左圓頭豎條 + 圓角左向實心三角）
                 let bar = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: cx - r * 0.66,
@@ -1597,7 +1356,6 @@ pub unsafe fn draw_vector_icon_on(
                 draw_rounded_triangle(ctx, gpu, tri, r * 0.14, &brush)?;
             }
             "next" => {
-                // Apple Music 下一首（圓角右向實心三角 + 右圓頭豎條）
                 let tri = [
                     Vector2 {
                         X: cx + r * 0.34,
@@ -1627,88 +1385,23 @@ pub unsafe fn draw_vector_icon_on(
             }
             "stocks" => {
                 // Apple Stocks 風格上升折線走勢 + 端點圓珠
-                let pts = [
-                    Vector2 {
-                        X: cx - r * 0.80,
-                        Y: cy + r * 0.44,
-                    },
-                    Vector2 {
-                        X: cx - r * 0.24,
-                        Y: cy - r * 0.08,
-                    },
-                    Vector2 {
-                        X: cx + r * 0.12,
-                        Y: cy + r * 0.20,
-                    },
-                    Vector2 {
+                pen.polyline(&[(-0.80, 0.44), (-0.24, -0.08), (0.12, 0.20), (0.74, -0.46)])?;
+                let tip = D2D1_ELLIPSE {
+                    point: Vector2 {
                         X: cx + r * 0.74,
                         Y: cy - r * 0.46,
                     },
-                ];
-                for pair in pts.windows(2) {
-                    ctx.DrawLine(pair[0], pair[1], &brush, sw * 1.15, round_stroke);
-                }
-                let tip = D2D1_ELLIPSE {
-                    point: pts[3],
-                    radiusX: sw * 0.82,
-                    radiusY: sw * 0.82,
+                    radiusX: sw * 0.72,
+                    radiusY: sw * 0.72,
                 };
                 ctx.FillEllipse(&raw const tip, &brush);
             }
             "hourglass" => {
-                // Apple SF Symbols hourglass：上下橫蓋 + 對稱沙漏線條 + 底部實心沙丘
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx - r * 0.58,
-                        Y: cy - r * 0.82,
-                    },
-                    Vector2 {
-                        X: cx + r * 0.58,
-                        Y: cy - r * 0.82,
-                    },
-                    &brush,
-                    sw * 1.05,
-                    round_stroke,
-                );
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx - r * 0.58,
-                        Y: cy + r * 0.82,
-                    },
-                    Vector2 {
-                        X: cx + r * 0.58,
-                        Y: cy + r * 0.82,
-                    },
-                    &brush,
-                    sw * 1.05,
-                    round_stroke,
-                );
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx - r * 0.48,
-                        Y: cy - r * 0.78,
-                    },
-                    Vector2 {
-                        X: cx + r * 0.48,
-                        Y: cy + r * 0.78,
-                    },
-                    &brush,
-                    sw * 0.95,
-                    round_stroke,
-                );
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx + r * 0.48,
-                        Y: cy - r * 0.78,
-                    },
-                    Vector2 {
-                        X: cx - r * 0.48,
-                        Y: cy + r * 0.78,
-                    },
-                    &brush,
-                    sw * 0.95,
-                    round_stroke,
-                );
+                // 上下橫蓋 + 對稱沙漏線條 + 底部實心沙丘
+                pen.line(-0.58, -0.82, 0.58, -0.82);
+                pen.line(-0.58, 0.82, 0.58, 0.82);
+                pen.line(-0.48, -0.78, 0.48, 0.78);
+                pen.line(0.48, -0.78, -0.48, 0.78);
                 let sand = [
                     Vector2 {
                         X: cx,
@@ -1726,7 +1419,7 @@ pub unsafe fn draw_vector_icon_on(
                 draw_filled_polygon(ctx, gpu, &sand, &brush)?;
             }
             "stopwatch" => {
-                // Apple SF Symbols stopwatch（倒數日專用，與時鐘清楚區別）：頂部按鈕 + 側按鈕 + 錶面指針
+                // 碼錶：頂部按鈕 + 錶面 + 指針
                 let face = D2D1_ELLIPSE {
                     point: Vector2 {
                         X: cx,
@@ -1735,154 +1428,566 @@ pub unsafe fn draw_vector_icon_on(
                     radiusX: r * 0.70,
                     radiusY: r * 0.70,
                 };
-                ctx.FillEllipse(&raw const face, &soft_brush);
-                ctx.DrawEllipse(&raw const face, &brush, sw, round_stroke);
-                // 頂部碼錶按鈕
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx - r * 0.26,
-                        Y: cy - r * 0.86,
-                    },
-                    Vector2 {
-                        X: cx + r * 0.26,
-                        Y: cy - r * 0.86,
-                    },
-                    &brush,
-                    sw * 1.05,
-                    round_stroke,
-                );
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx,
-                        Y: cy - r * 0.84,
-                    },
-                    Vector2 {
-                        X: cx,
-                        Y: cy - r * 0.62,
-                    },
-                    &brush,
-                    sw * 0.9,
-                    round_stroke,
-                );
-                // 錶面斜指針
-                ctx.DrawLine(
-                    Vector2 {
-                        X: cx,
-                        Y: cy + r * 0.10,
-                    },
-                    Vector2 {
-                        X: cx + r * 0.34,
-                        Y: cy - r * 0.22,
-                    },
-                    &brush,
-                    sw * 1.0,
-                    round_stroke,
-                );
+                ctx.DrawEllipse(&raw const face, &brush, sw, active_stroke);
+                pen.line(-0.26, -0.86, 0.26, -0.86);
+                pen.line(0.0, -0.84, 0.0, -0.62);
+                pen.line(0.0, 0.10, 0.34, -0.22);
             }
             "processes" => {
-                // Apple 排行橫條圖（處理序排行專用：三道由長到短圓角橫條）
+                // 處理序排行：三道由長到短圓角橫條
                 for (ry, right_factor) in [(-0.48_f32, 0.84_f32), (0.0, 0.34), (0.48, -0.06)] {
                     let bar = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: cx - r * 0.84,
-                            top: cy + r * ry - sw * 0.62,
+                            top: cy + r * ry - sw * 0.58,
                             right: cx + r * right_factor,
-                            bottom: cy + r * ry + sw * 0.62,
+                            bottom: cy + r * ry + sw * 0.58,
                         },
-                        radiusX: sw * 0.62,
-                        radiusY: sw * 0.62,
+                        radiusX: sw * 0.58,
+                        radiusY: sw * 0.58,
                     };
                     ctx.FillRoundedRectangle(&raw const bar, &brush);
                 }
             }
             "disk_io" => {
-                // 磁碟讀寫活動圖示：上方俐落 SSD 機身 + 下方完整對稱 ↓ / ↑ 雙翼箭頭（一眼識別 I/O）
+                // 磁碟讀寫活動圖示：上方極簡單層 SSD 輪廓＋狀態點，下方俐落對稱 ↓ / ↑ 雙翼箭頭
                 let bar = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
-                        left: cx - r * 0.86,
+                        left: cx - r * 0.84,
                         top: cy - r * 0.78,
-                        right: cx + r * 0.86,
-                        bottom: cy - r * 0.08,
+                        right: cx + r * 0.84,
+                        bottom: cy - r * 0.10,
                     },
                     radiusX: r * 0.24,
                     radiusY: r * 0.24,
                 };
-                ctx.FillRoundedRectangle(&raw const bar, &soft_brush);
-                ctx.DrawRoundedRectangle(&raw const bar, &brush, sw * 0.95, round_stroke);
+                ctx.DrawRoundedRectangle(&raw const bar, &brush, sw, active_stroke);
                 let led = D2D1_ELLIPSE {
                     point: Vector2 {
-                        X: cx + r * 0.46,
-                        Y: cy - r * 0.43,
+                        X: cx + r * 0.44,
+                        Y: cy - r * 0.44,
                     },
-                    radiusX: sw * 0.58,
-                    radiusY: sw * 0.58,
+                    radiusX: (sw * 0.54).max(1.0),
+                    radiusY: (sw * 0.54).max(1.0),
                 };
                 ctx.FillEllipse(&raw const led, &brush);
-                // 左側 ↓ 讀取箭頭（完整對稱雙翼）
-                let lx = cx - r * 0.36;
-                ctx.DrawLine(
-                    Vector2 {
-                        X: lx,
-                        Y: cy + r * 0.22,
-                    },
-                    Vector2 {
-                        X: lx,
-                        Y: cy + r * 0.82,
-                    },
-                    &brush,
-                    sw * 0.92,
-                    round_stroke,
-                );
-                for side in [-1.0_f32, 1.0] {
-                    ctx.DrawLine(
-                        Vector2 {
-                            X: lx + side * r * 0.24,
-                            Y: cy + r * 0.56,
-                        },
-                        Vector2 {
-                            X: lx,
-                            Y: cy + r * 0.84,
-                        },
-                        &brush,
-                        sw * 0.88,
-                        round_stroke,
-                    );
-                }
-                // 右側 ↑ 寫入箭頭（完整對稱雙翼）
-                let rx = cx + r * 0.36;
-                ctx.DrawLine(
-                    Vector2 {
-                        X: rx,
-                        Y: cy + r * 0.22,
-                    },
-                    Vector2 {
-                        X: rx,
-                        Y: cy + r * 0.82,
-                    },
-                    &brush,
-                    sw * 0.92,
-                    round_stroke,
-                );
-                for side in [-1.0_f32, 1.0] {
-                    ctx.DrawLine(
-                        Vector2 {
-                            X: rx + side * r * 0.24,
-                            Y: cy + r * 0.48,
-                        },
-                        Vector2 {
-                            X: rx,
-                            Y: cy + r * 0.20,
-                        },
-                        &brush,
-                        sw * 0.88,
-                        round_stroke,
-                    );
-                }
+                // 左側 ↓ 讀取箭頭
+                pen.line(-0.36, 0.22, -0.36, 0.80);
+                pen.polyline(&[(-0.60, 0.56), (-0.36, 0.82), (-0.12, 0.56)])?;
+                // 右側 ↑ 寫入箭頭
+                pen.line(0.36, 0.82, 0.36, 0.24);
+                pen.polyline(&[(0.12, 0.48), (0.36, 0.22), (0.60, 0.48)])?;
             }
             _ => {}
         }
         Ok(())
     }
+}
+
+/// 繪製七種 Quiet Glass 裝置實心剪影（單一 `ID2D1PathGeometry` 單次填色，無透明疊色接縫）。
+#[allow(clippy::too_many_lines)]
+unsafe fn draw_device_silhouette(
+    ctx: &ID2D1DeviceContext,
+    gpu: &SharedGpuDevice,
+    name: &str,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    brush: &ID2D1SolidColorBrush,
+) -> Result<(), RenderError> {
+    let pt = |x: f32, y: f32| Vector2 {
+        X: cx + r * x,
+        Y: cy + r * y,
+    };
+    // SAFETY: 呼叫端位於有效繪製階段；路徑建立、關閉並立即單次填色。
+    unsafe {
+        let path = gpu
+            .d2d_factory
+            .CreatePathGeometry()
+            .map_err(|e| classify_dx_error("silhouette path", &e))?;
+        let sink = path
+            .Open()
+            .map_err(|e| classify_dx_error("silhouette open", &e))?;
+
+        match name {
+            "mouse" => {
+                // Apple computermouse.fill：飽滿橢圓滑鼠本體 + ALTERNATE 鏤空滾輪槽
+                sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+                add_rounded_rect_figure(
+                    &sink,
+                    cx - r * 0.54,
+                    cy - r * 0.86,
+                    cx + r * 0.54,
+                    cy + r * 0.86,
+                    r * 0.52,
+                    r * 0.52,
+                );
+                add_rounded_rect_figure(
+                    &sink,
+                    cx - r * 0.10,
+                    cy - r * 0.50,
+                    cx + r * 0.10,
+                    cy - r * 0.12,
+                    r * 0.10,
+                    r * 0.10,
+                );
+            }
+            "gamepad" => {
+                // Apple gamecontroller.fill：流線手把剪影 + ALTERNATE 鏤空單一十字鍵與雙按鍵
+                sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+                sink.BeginFigure(pt(-0.50, -0.46), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(pt(0.50, -0.46));
+                // 右側肩部至右手把弧線
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: pt(0.88, -0.46),
+                    point2: pt(0.98, 0.04),
+                    point3: pt(0.84, 0.44),
+                });
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: pt(0.74, 0.64),
+                    point2: pt(0.46, 0.58),
+                    point3: pt(0.32, 0.30),
+                });
+                // 中央下凹拱橋
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: pt(0.24, 0.20),
+                    point2: pt(-0.24, 0.20),
+                    point3: pt(-0.32, 0.30),
+                });
+                // 左手把至左側肩部弧線
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: pt(-0.46, 0.58),
+                    point2: pt(-0.74, 0.64),
+                    point3: pt(-0.84, 0.44),
+                });
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: pt(-0.98, 0.04),
+                    point2: pt(-0.88, -0.46),
+                    point3: pt(-0.50, -0.46),
+                });
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+
+                // 左側單一 12 點十字鍵鏤空（避免雙矩形重疊導致中心反填）
+                let (dx, dy) = (-0.42_f32, -0.02_f32);
+                let (arm, thick) = (0.21_f32, 0.068_f32);
+                let cross = [
+                    (dx - thick, dy - arm),
+                    (dx + thick, dy - arm),
+                    (dx + thick, dy - thick),
+                    (dx + arm, dy - thick),
+                    (dx + arm, dy + thick),
+                    (dx + thick, dy + thick),
+                    (dx + thick, dy + arm),
+                    (dx - thick, dy + arm),
+                    (dx - thick, dy + thick),
+                    (dx - arm, dy + thick),
+                    (dx - arm, dy - thick),
+                    (dx - thick, dy - thick),
+                ];
+                sink.BeginFigure(pt(cross[0].0, cross[0].1), D2D1_FIGURE_BEGIN_FILLED);
+                for &(px, py) in &cross[1..] {
+                    sink.AddLine(pt(px, py));
+                }
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+
+                // 右側雙圓點按鍵鏤空
+                add_ellipse_figure(&sink, cx + r * 0.34, cy - r * 0.10, r * 0.09, r * 0.09);
+                add_ellipse_figure(&sink, cx + r * 0.54, cy + r * 0.08, r * 0.09, r * 0.09);
+            }
+            "headset" => {
+                // Apple headphones 實心剪影：WINDING 聯集厚圓弧頭樑＋雙飽滿圓角耳罩（無重疊疊色）
+                sink.SetFillMode(D2D1_FILL_MODE_WINDING);
+                let arch_cy = cy + r * 0.08;
+                let outer_r = r * 0.80;
+                let inner_r = r * 0.60;
+                sink.BeginFigure(
+                    Vector2 {
+                        X: cx - outer_r,
+                        Y: arch_cy,
+                    },
+                    D2D1_FIGURE_BEGIN_FILLED,
+                );
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: Vector2 {
+                        X: cx + outer_r,
+                        Y: arch_cy,
+                    },
+                    size: D2D_SIZE_F {
+                        width: outer_r,
+                        height: outer_r,
+                    },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+                sink.AddLine(Vector2 {
+                    X: cx + inner_r,
+                    Y: arch_cy,
+                });
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: Vector2 {
+                        X: cx - inner_r,
+                        Y: arch_cy,
+                    },
+                    size: D2D_SIZE_F {
+                        width: inner_r,
+                        height: inner_r,
+                    },
+                    rotationAngle: 0.0,
+                    sweepDirection:
+                        windows::Win32::Graphics::Direct2D::D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+
+                // 左、右飽滿實心耳罩（與頭樑端點順暢銜接）
+                add_rounded_rect_figure(
+                    &sink,
+                    cx - r * 0.86,
+                    cy - r * 0.02,
+                    cx - r * 0.46,
+                    cy + r * 0.74,
+                    r * 0.19,
+                    r * 0.19,
+                );
+                add_rounded_rect_figure(
+                    &sink,
+                    cx + r * 0.46,
+                    cy - r * 0.02,
+                    cx + r * 0.86,
+                    cy + r * 0.74,
+                    r * 0.19,
+                    r * 0.19,
+                );
+            }
+            "keyboard" => {
+                // Apple keyboard.fill：實心鍵盤底座 + ALTERNATE 鏤空按鍵列與空白鍵
+                sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+                add_rounded_rect_figure(
+                    &sink,
+                    cx - r * 0.92,
+                    cy - r * 0.52,
+                    cx + r * 0.92,
+                    cy + r * 0.52,
+                    r * 0.22,
+                    r * 0.22,
+                );
+                for kx in [-0.60_f32, -0.20, 0.20, 0.60] {
+                    add_rounded_rect_figure(
+                        &sink,
+                        cx + r * (kx - 0.12),
+                        cy - r * 0.28,
+                        cx + r * (kx + 0.12),
+                        cy - r * 0.10,
+                        r * 0.06,
+                        r * 0.06,
+                    );
+                }
+                // 下排：左修飾鍵、中央寬空白鍵、右修飾鍵
+                add_rounded_rect_figure(
+                    &sink,
+                    cx - r * 0.72,
+                    cy + r * 0.08,
+                    cx - r * 0.48,
+                    cy + r * 0.26,
+                    r * 0.06,
+                    r * 0.06,
+                );
+                add_rounded_rect_figure(
+                    &sink,
+                    cx - r * 0.36,
+                    cy + r * 0.08,
+                    cx + r * 0.36,
+                    cy + r * 0.26,
+                    r * 0.07,
+                    r * 0.07,
+                );
+                add_rounded_rect_figure(
+                    &sink,
+                    cx + r * 0.48,
+                    cy + r * 0.08,
+                    cx + r * 0.72,
+                    cy + r * 0.26,
+                    r * 0.06,
+                    r * 0.06,
+                );
+            }
+            "laptop" => {
+                // Apple laptopcomputer 實心剪影：實心圓角螢幕蓋＋底部寬底座膠囊
+                sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+                add_rounded_rect_figure(
+                    &sink,
+                    cx - r * 0.74,
+                    cy - r * 0.58,
+                    cx + r * 0.74,
+                    cy + r * 0.30,
+                    r * 0.16,
+                    r * 0.16,
+                );
+                add_rounded_rect_figure(
+                    &sink,
+                    cx - r * 0.94,
+                    cy + r * 0.40,
+                    cx + r * 0.94,
+                    cy + r * 0.60,
+                    r * 0.10,
+                    r * 0.10,
+                );
+            }
+            "battery" => {
+                // Apple battery.75 實心剪影：ALTERNATE 三層奇偶（實心外殼 / 透明空隙 / 實心電量芯）+ 右電極凸起
+                sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+                add_rounded_rect_figure(
+                    &sink,
+                    cx - r * 0.90,
+                    cy - r * 0.48,
+                    cx + r * 0.72,
+                    cy + r * 0.48,
+                    r * 0.24,
+                    r * 0.24,
+                );
+                add_rounded_rect_figure(
+                    &sink,
+                    cx - r * 0.72,
+                    cy - r * 0.30,
+                    cx + r * 0.54,
+                    cy + r * 0.30,
+                    r * 0.12,
+                    r * 0.12,
+                );
+                add_rounded_rect_figure(
+                    &sink,
+                    cx - r * 0.58,
+                    cy - r * 0.18,
+                    cx + r * 0.34,
+                    cy + r * 0.18,
+                    r * 0.08,
+                    r * 0.08,
+                );
+                add_rounded_rect_figure(
+                    &sink,
+                    cx + r * 0.82,
+                    cy - r * 0.20,
+                    cx + r * 0.98,
+                    cy + r * 0.20,
+                    r * 0.08,
+                    r * 0.08,
+                );
+            }
+            "devices" => {
+                // Apple laptopcomputer.and.iphone 實心剪影：左實心筆電＋右實心手機（含鏤空 Home 條）
+                sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+                add_rounded_rect_figure(
+                    &sink,
+                    cx - r * 0.92,
+                    cy - r * 0.54,
+                    cx + r * 0.16,
+                    cy + r * 0.22,
+                    r * 0.14,
+                    r * 0.14,
+                );
+                add_rounded_rect_figure(
+                    &sink,
+                    cx - r * 0.98,
+                    cy + r * 0.32,
+                    cx + r * 0.22,
+                    cy + r * 0.50,
+                    r * 0.09,
+                    r * 0.09,
+                );
+                add_rounded_rect_figure(
+                    &sink,
+                    cx + r * 0.36,
+                    cy - r * 0.26,
+                    cx + r * 0.94,
+                    cy + r * 0.56,
+                    r * 0.14,
+                    r * 0.14,
+                );
+                add_rounded_rect_figure(
+                    &sink,
+                    cx + r * 0.52,
+                    cy + r * 0.38,
+                    cx + r * 0.78,
+                    cy + r * 0.46,
+                    r * 0.04,
+                    r * 0.04,
+                );
+            }
+            _ => {}
+        }
+
+        sink.Close()
+            .map_err(|e| classify_dx_error("silhouette close", &e))?;
+        ctx.FillGeometry(&path, brush, None);
+    }
+    Ok(())
+}
+
+/// 在 `ID2D1GeometrySink` 中寫入一個順時針封閉圓角矩形子路徑（供 `ALTERNATE` / `WINDING` 複合剪影使用）。
+unsafe fn add_rounded_rect_figure(
+    sink: &ID2D1GeometrySink,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    rx: f32,
+    ry: f32,
+) {
+    let rx = rx.min((right - left) * 0.5).max(0.0);
+    let ry = ry.min((bottom - top) * 0.5).max(0.0);
+    let kx = rx * BEZIER_CIRCLE_K;
+    let ky = ry * BEZIER_CIRCLE_K;
+
+    // SAFETY: `sink` 為呼叫端已開啟之有效幾何寫入器。
+    unsafe {
+        sink.BeginFigure(
+            Vector2 {
+                X: left + rx,
+                Y: top,
+            },
+            D2D1_FIGURE_BEGIN_FILLED,
+        );
+        sink.AddLine(Vector2 {
+            X: right - rx,
+            Y: top,
+        });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: Vector2 {
+                X: right - rx + kx,
+                Y: top,
+            },
+            point2: Vector2 {
+                X: right,
+                Y: top + ry - ky,
+            },
+            point3: Vector2 {
+                X: right,
+                Y: top + ry,
+            },
+        });
+        sink.AddLine(Vector2 {
+            X: right,
+            Y: bottom - ry,
+        });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: Vector2 {
+                X: right,
+                Y: bottom - ry + ky,
+            },
+            point2: Vector2 {
+                X: right - rx + kx,
+                Y: bottom,
+            },
+            point3: Vector2 {
+                X: right - rx,
+                Y: bottom,
+            },
+        });
+        sink.AddLine(Vector2 {
+            X: left + rx,
+            Y: bottom,
+        });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: Vector2 {
+                X: left + rx - kx,
+                Y: bottom,
+            },
+            point2: Vector2 {
+                X: left,
+                Y: bottom - ry + ky,
+            },
+            point3: Vector2 {
+                X: left,
+                Y: bottom - ry,
+            },
+        });
+        sink.AddLine(Vector2 {
+            X: left,
+            Y: top + ry,
+        });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: Vector2 {
+                X: left,
+                Y: top + ry - ky,
+            },
+            point2: Vector2 {
+                X: left + rx - kx,
+                Y: top,
+            },
+            point3: Vector2 {
+                X: left + rx,
+                Y: top,
+            },
+        });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    }
+}
+
+/// 在 `ID2D1GeometrySink` 中寫入一個順時針封閉橢圓子路徑（供 `ALTERNATE` 圓形鏤空使用）。
+unsafe fn add_ellipse_figure(sink: &ID2D1GeometrySink, cx: f32, cy: f32, rx: f32, ry: f32) {
+    let kx = rx * BEZIER_CIRCLE_K;
+    let ky = ry * BEZIER_CIRCLE_K;
+    // SAFETY: `sink` 為呼叫端已開啟之有效幾何寫入器。
+    unsafe {
+        sink.BeginFigure(Vector2 { X: cx, Y: cy - ry }, D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: Vector2 {
+                X: cx + kx,
+                Y: cy - ry,
+            },
+            point2: Vector2 {
+                X: cx + rx,
+                Y: cy - ky,
+            },
+            point3: Vector2 { X: cx + rx, Y: cy },
+        });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: Vector2 {
+                X: cx + rx,
+                Y: cy + ky,
+            },
+            point2: Vector2 {
+                X: cx + kx,
+                Y: cy + ry,
+            },
+            point3: Vector2 { X: cx, Y: cy + ry },
+        });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: Vector2 {
+                X: cx - kx,
+                Y: cy + ry,
+            },
+            point2: Vector2 {
+                X: cx - rx,
+                Y: cy + ky,
+            },
+            point3: Vector2 { X: cx - rx, Y: cy },
+        });
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: Vector2 {
+                X: cx - rx,
+                Y: cy - ky,
+            },
+            point2: Vector2 {
+                X: cx - kx,
+                Y: cy - ry,
+            },
+            point3: Vector2 { X: cx, Y: cy - ry },
+        });
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    }
+}
+
+fn create_round_stroke_style(gpu: &SharedGpuDevice) -> Option<ID2D1StrokeStyle> {
+    let props = D2D1_STROKE_STYLE_PROPERTIES {
+        startCap: D2D1_CAP_STYLE_ROUND,
+        endCap: D2D1_CAP_STYLE_ROUND,
+        lineJoin: D2D1_LINE_JOIN_ROUND,
+        ..Default::default()
+    };
+    // SAFETY: `gpu.d2d_factory` 為有效共享 Direct2D 工廠。
+    unsafe { ID2D1Factory::CreateStrokeStyle(&gpu.d2d_factory, &raw const props, None).ok() }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2025,7 +2130,7 @@ unsafe fn draw_sound_wave(
         sink.EndFigure(D2D1_FIGURE_END_OPEN);
         sink.Close()
             .map_err(|e| classify_dx_error("wave close", &e))?;
-        ctx.DrawGeometry(&path, brush, sw * 0.9, round_stroke);
+        ctx.DrawGeometry(&path, brush, sw, round_stroke);
         Ok(())
     }
 }
@@ -2135,7 +2240,192 @@ unsafe fn make_brush(
 
 #[cfg(test)]
 mod tests {
-    use super::{ButtonStyle, button_style};
+    use deskkit_common::ColorRgba;
+    use windows::Win32::Graphics::Direct2D::Common::{
+        D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    };
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_TARGET,
+        D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_MAP_OPTIONS_READ,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+    use super::{
+        ButtonStyle, IconSurface, button_style, create_round_stroke_style, draw_vector_icon_on,
+        draw_vector_icon_silhouette_on, icon_stroke_width, is_silhouette_icon, is_supported_icon,
+    };
+    use crate::RenderError;
+    use crate::device::{SharedGpuDevice, classify_dx_error};
+
+    /// 全部內建支援之向量圖示清單（`icons.rs` 47 個 + `icons_actions.rs` 18 個 = 65 個）。
+    const ALL_SUPPORTED_ICONS: &[&str] = &[
+        "cpu",
+        "gpu",
+        "ram",
+        "wifi",
+        "ethernet",
+        "down",
+        "up",
+        "drive",
+        "battery",
+        "bolt",
+        "mouse",
+        "keyboard",
+        "headset",
+        "gamepad",
+        "clock",
+        "moon",
+        "flame",
+        "coffee",
+        "play",
+        "pause",
+        "speaker",
+        "speaker_mute",
+        "vol_down",
+        "vol_up",
+        "checklist",
+        "check",
+        "circle",
+        "uptime",
+        "calendar",
+        "spark",
+        "devices",
+        "laptop",
+        "sun",
+        "cloud",
+        "cloud_sun",
+        "rain",
+        "snow",
+        "storm",
+        "wind",
+        "music",
+        "prev",
+        "next",
+        "stocks",
+        "hourglass",
+        "stopwatch",
+        "processes",
+        "disk_io",
+        // icons_actions.rs (18)
+        "plus",
+        "checkmark",
+        "refresh",
+        "lock",
+        "copy",
+        "gear",
+        "chevron_right",
+        "chevron_down",
+        "swap",
+        "eye",
+        "eye_off",
+        "appearance",
+        "more",
+        "activity",
+        "link",
+        "folder",
+        "envelope",
+        "app_grid",
+    ];
+
+    const SILHOUETTE_ICONS: &[&str] = &[
+        "mouse", "gamepad", "headset", "keyboard", "laptop", "battery", "devices",
+    ];
+
+    const WEATHER_ICONS: &[&str] = &["sun", "cloud", "cloud_sun", "rain", "storm", "snow"];
+
+    fn render_on_warp<F>(size_px: u32, draw: F) -> Result<Vec<u8>, RenderError>
+    where
+        F: FnOnce(
+            &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+            &SharedGpuDevice,
+        ) -> Result<(), RenderError>,
+    {
+        let gpu = SharedGpuDevice::new_warp()?;
+        // SAFETY: 建立離屏 WARP Direct2D 裝置內容、繪製並讀回 BGRA 像素。
+        unsafe {
+            let ctx = gpu
+                .d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .map_err(|e| classify_dx_error("CreateDeviceContext(icon test)", &e))?;
+            let target_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                ..Default::default()
+            };
+            let target = ctx
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: size_px,
+                        height: size_px,
+                    },
+                    None,
+                    0,
+                    &raw const target_props,
+                )
+                .map_err(|e| classify_dx_error("CreateBitmap(icon test target)", &e))?;
+            ctx.SetTarget(&target);
+            ctx.SetDpi(96.0, 96.0);
+            ctx.BeginDraw();
+            ctx.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+            let draw_res = draw(&ctx, &gpu);
+            let end_res = ctx
+                .EndDraw(None, None)
+                .map_err(|e| classify_dx_error("EndDraw(icon test)", &e));
+            draw_res?;
+            end_res?;
+
+            let staging_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                ..Default::default()
+            };
+            let staging = ctx
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: size_px,
+                        height: size_px,
+                    },
+                    None,
+                    0,
+                    &raw const staging_props,
+                )
+                .map_err(|e| classify_dx_error("CreateBitmap(icon test staging)", &e))?;
+            staging
+                .CopyFromBitmap(None, &target, None)
+                .map_err(|e| classify_dx_error("CopyFromBitmap(icon test)", &e))?;
+            let mapped = staging
+                .Map(D2D1_MAP_OPTIONS_READ)
+                .map_err(|e| classify_dx_error("Map(icon test)", &e))?;
+            let row_bytes = (size_px as usize) * 4;
+            let pitch = mapped.pitch as usize;
+            let mut out = vec![0_u8; row_bytes * (size_px as usize)];
+            let src = std::slice::from_raw_parts(mapped.bits, pitch * (size_px as usize));
+            for y in 0..(size_px as usize) {
+                let src_row = &src[y * pitch..y * pitch + row_bytes];
+                let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
+                dst_row.copy_from_slice(src_row);
+            }
+            staging
+                .Unmap()
+                .map_err(|e| classify_dx_error("Unmap(icon test)", &e))?;
+            Ok(out)
+        }
+    }
 
     #[test]
     fn button_style_suffixes() {
@@ -2153,5 +2443,217 @@ mod tests {
             (Some("refresh"), ButtonStyle::Standard)
         );
         assert_eq!(button_style(None), (None, ButtonStyle::Standard));
+    }
+
+    #[test]
+    fn icon_stroke_width_stays_in_quiet_glass_band() {
+        assert!((icon_stroke_width(10.0) - 1.5).abs() < 1e-5);
+        assert!((icon_stroke_width(14.0) - 1.5).abs() < 1e-5);
+        for size in 14_u16..=28_u16 {
+            let sw = icon_stroke_width(f32::from(size));
+            assert!(
+                (1.5..=1.75).contains(&sw),
+                "size {size} produced out-of-range stroke width {sw}"
+            );
+        }
+        assert!((icon_stroke_width(28.0) - 1.75).abs() < 1e-5);
+        assert!((icon_stroke_width(32.0) - 1.75).abs() < 1e-5);
+        let large = icon_stroke_width(48.0);
+        assert!(large > 1.75 && large <= 2.6);
+    }
+
+    #[test]
+    fn silhouette_membership_matches_device_set() {
+        for &name in SILHOUETTE_ICONS {
+            assert!(is_silhouette_icon(name), "{name} should be silhouette");
+            assert!(is_supported_icon(name), "{name} should be supported");
+        }
+        for non in ["cpu", "drive", "sun", "up", "down", "refresh"] {
+            assert!(!is_silhouette_icon(non), "{non} should not be silhouette");
+        }
+    }
+
+    #[test]
+    fn all_supported_icons_render_on_warp() -> Result<(), RenderError> {
+        for &name in ALL_SUPPORTED_ICONS {
+            assert!(is_supported_icon(name), "missing icon {name}");
+        }
+        let color = ColorRgba::new(1.0, 1.0, 1.0, 0.92);
+        let pixels = render_on_warp(64, |ctx, gpu| {
+            let stroke = create_round_stroke_style(gpu);
+            let rect = D2D_RECT_F {
+                left: 16.0,
+                top: 16.0,
+                right: 40.0,
+                bottom: 40.0,
+            };
+            for &name in ALL_SUPPORTED_ICONS {
+                // SAFETY: 處於 `render_on_warp` 的 `BeginDraw` / `EndDraw` 區間內。
+                unsafe {
+                    draw_vector_icon_on(
+                        ctx,
+                        gpu,
+                        stroke.as_ref(),
+                        name,
+                        rect,
+                        color,
+                        IconSurface::default(),
+                    )?;
+                }
+            }
+            // 驗證 `round_stroke = None` 備援路徑同樣安全
+            // SAFETY: 同上。
+            unsafe {
+                draw_vector_icon_on(
+                    ctx,
+                    gpu,
+                    None,
+                    "drive",
+                    D2D_RECT_F {
+                        left: 4.0,
+                        top: 4.0,
+                        right: 18.0,
+                        bottom: 18.0,
+                    },
+                    color,
+                    IconSurface::default(),
+                )?;
+                draw_vector_icon_on(ctx, gpu, None, "up", rect, color, IconSurface::default())?;
+                draw_vector_icon_on(ctx, gpu, None, "down", rect, color, IconSurface::default())?;
+            }
+            Ok(())
+        })?;
+        assert!(
+            pixels.chunks_exact(4).any(|px| px[3] > 0),
+            "WARP icon render should produce visible pixels"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn silhouette_icons_render_solid_with_transparent_cutouts_on_warp() -> Result<(), RenderError> {
+        let ring_white = ColorRgba::new(1.0, 1.0, 1.0, 0.90);
+        let rect = D2D_RECT_F {
+            left: 8.0,
+            top: 8.0,
+            right: 56.0,
+            bottom: 56.0,
+        };
+        for &name in SILHOUETTE_ICONS {
+            let pixels = render_on_warp(64, |ctx, gpu| {
+                let stroke = create_round_stroke_style(gpu);
+                // SAFETY: 處於 `render_on_warp` 的 `BeginDraw` / `EndDraw` 區間內。
+                unsafe {
+                    draw_vector_icon_silhouette_on(
+                        ctx,
+                        gpu,
+                        stroke.as_ref(),
+                        name,
+                        rect,
+                        ring_white,
+                        IconSurface::default(),
+                    )
+                }
+            })?;
+            let opaque_count = pixels.chunks_exact(4).filter(|px| px[3] >= 180).count();
+            assert!(
+                opaque_count > 60,
+                "silhouette icon {name} should render a crisp solid glyph (got {opaque_count} px)"
+            );
+            // 驗證 `mouse` 滾輪槽中央為真正透明鏤空（alpha == 0）
+            if name == "mouse" {
+                let cx = 32usize;
+                let scroll_y = 25usize; // cy(32) - r(21.12) * 0.31 ≈ 25.4
+                let alpha = pixels[(scroll_y * 64 + cx) * 4 + 3];
+                assert_eq!(
+                    alpha, 0,
+                    "mouse silhouette scroll wheel cutout should be transparent"
+                );
+            }
+        }
+        // 非剪影圖示安全回退至一般繪製且支援高對比模式
+        let _ = render_on_warp(64, |ctx, gpu| {
+            let stroke = create_round_stroke_style(gpu);
+            let hc = IconSurface {
+                high_contrast: true,
+                light_surface: false,
+            };
+            for fallback in ["cpu", "sun", "refresh", "mouse"] {
+                // SAFETY: 處於 `render_on_warp` 的 `BeginDraw` / `EndDraw` 區間內。
+                unsafe {
+                    draw_vector_icon_silhouette_on(
+                        ctx,
+                        gpu,
+                        stroke.as_ref(),
+                        fallback,
+                        rect,
+                        ColorRgba::new(1.0, 1.0, 0.0, 1.0),
+                        hc,
+                    )?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn weather_icons_render_across_dark_light_and_high_contrast_surfaces() -> Result<(), RenderError>
+    {
+        let surfaces = [
+            (
+                IconSurface {
+                    high_contrast: false,
+                    light_surface: false,
+                },
+                ColorRgba::new(1.0, 1.0, 1.0, 0.92),
+            ),
+            (
+                IconSurface {
+                    high_contrast: false,
+                    light_surface: true,
+                },
+                ColorRgba::new(0.12, 0.14, 0.18, 0.92),
+            ),
+            (
+                IconSurface {
+                    high_contrast: true,
+                    light_surface: true,
+                },
+                ColorRgba::new(0.0, 0.0, 0.0, 1.0),
+            ),
+        ];
+        for (surface, color) in surfaces {
+            for &name in WEATHER_ICONS {
+                for size in [16.0_f32, 28.0_f32] {
+                    let pixels = render_on_warp(48, |ctx, gpu| {
+                        let stroke = create_round_stroke_style(gpu);
+                        let rect = D2D_RECT_F {
+                            left: 8.0,
+                            top: 8.0,
+                            right: 8.0 + size,
+                            bottom: 8.0 + size,
+                        };
+                        // SAFETY: 處於 `render_on_warp` 的 `BeginDraw` / `EndDraw` 區間內。
+                        unsafe {
+                            draw_vector_icon_on(
+                                ctx,
+                                gpu,
+                                stroke.as_ref(),
+                                name,
+                                rect,
+                                color,
+                                surface,
+                            )
+                        }
+                    })?;
+                    assert!(
+                        pixels.chunks_exact(4).any(|px| px[3] > 0),
+                        "weather icon {name} at {size} DIP ({surface:?}) should render pixels"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }

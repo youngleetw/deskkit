@@ -306,15 +306,19 @@ impl Drop for DarkBrushes {
 
 /// uxtheme.dll 以序號匯出、未列入 SDK 的深色模式入口（記事本、檔案總管與許多 Win32 App 都以
 /// 同樣方式使用）：`SetPreferredAppMode`（序號 135）決定行程是否允許深色控制項，
-/// `AllowDarkModeForWindow`（序號 133）讓單一控制項採用深色主題。
+/// `AllowDarkModeForWindow`（序號 133）讓單一控制項採用深色主題，
+/// `FlushMenuThemes`（序號 136）在更改應用程式模式後刷新選單主題快取。
 ///
 /// - 只在 [`DARK_MODE_ORDINAL_BUILDS`] 範圍內的 Windows 組建上使用，其餘一律不呼叫（按鈕維持淺色）；
-/// - 執行期以 `GetProcAddress` 解析，找不到時同樣不呼叫；
+/// - 執行期以 `GetProcAddress` 解析，找不到時同樣不呼叫（序號 136 為選填，缺少時只是不刷新）；
 /// - C++ `bool` 參數與回傳值以 `u8` 宣告，不把任意位元組當成 Rust `bool`；
-/// - `SetPreferredAppMode` 是整個行程的設定：只在深色輸入框開著時設為 `AllowDark`，關閉時還原
-///   （[`DarkAppModeScope`]），宿主其他選單的外觀不受影響。
+/// - `SetPreferredAppMode` 是整個行程的設定：只在深色輸入框開著時（[`DarkAppModeScope`]）或
+///   選單顯示期間（[`MenuAppearanceScope`]）設定，關閉時還原，宿主其他 UI 的外觀不受影響。
 type SetPreferredAppModeFn = unsafe extern "system" fn(mode: i32) -> i32;
 type AllowDarkModeForWindowFn = unsafe extern "system" fn(hwnd: *mut c_void, allow: u8) -> u8;
+/// `FlushMenuThemes`（序號 136）：更改 `PreferredAppMode` 後刷新系統的選單主題快取，
+/// 否則已建立的選單會沿用舊外觀。
+type FlushMenuThemesFn = unsafe extern "system" fn();
 
 /// 已驗證序號入口的 Windows 組建範圍（Windows 11 21H2 的 22000 起；開發機實測 26300）。
 const DARK_MODE_ORDINAL_BUILDS: std::ops::Range<u32> = 22_000..27_000;
@@ -322,14 +326,20 @@ const DARK_MODE_ORDINAL_BUILDS: std::ops::Range<u32> = 22_000..27_000;
 const APP_MODE_DEFAULT: i32 = 0;
 /// `PreferredAppMode::AllowDark`：只有自行要求深色的視窗才使用深色主題。
 const APP_MODE_ALLOW_DARK: i32 = 1;
+/// `PreferredAppMode::ForceDark`：強制深色（系統為淺色時也深色）。
+const APP_MODE_FORCE_DARK: i32 = 2;
+/// `PreferredAppMode::ForceLight`：強制淺色（系統為深色時也淺色）。
+const APP_MODE_FORCE_LIGHT: i32 = 3;
 /// `PreferredAppMode` 的最大值（`Max` 之前的 `ForceLight`）。
 const APP_MODE_MAX: i32 = 3;
 
-/// 解析好的兩個入口。
+/// 解析好的一組入口。
 #[derive(Clone, Copy)]
 struct DarkModeApi {
     set_mode: SetPreferredAppModeFn,
     allow: AllowDarkModeForWindowFn,
+    /// 選填：某些組建不提供序號 136 時為 `None`，只是不刷新選單主題快取。
+    flush: Option<FlushMenuThemesFn>,
 }
 
 /// 解析一次的深色模式入口；組建不在範圍內或找不到時為 `None`。只解析，不呼叫。
@@ -350,6 +360,7 @@ fn dark_mode_api() -> Option<DarkModeApi> {
                 .ok()?;
             let set_mode = GetProcAddress(module, PCSTR(135 as *const u8))?;
             let allow = GetProcAddress(module, PCSTR(133 as *const u8))?;
+            let flush = GetProcAddress(module, PCSTR(136 as *const u8));
             Some(DarkModeApi {
                 set_mode: std::mem::transmute::<
                     unsafe extern "system" fn() -> isize,
@@ -359,6 +370,11 @@ fn dark_mode_api() -> Option<DarkModeApi> {
                     unsafe extern "system" fn() -> isize,
                     AllowDarkModeForWindowFn,
                 >(allow),
+                flush: flush.map(|f| {
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, FlushMenuThemesFn>(
+                        f,
+                    )
+                }),
             })
         }
     })
@@ -370,26 +386,76 @@ struct DarkAppModeScope {
     previous: i32,
 }
 
+/// 收斂成合法的 `PreferredAppMode` 值（超出範圍時視為 `Default`）。
+fn clamp_app_mode(mode: i32) -> i32 {
+    if (APP_MODE_DEFAULT..=APP_MODE_MAX).contains(&mode) {
+        mode
+    } else {
+        APP_MODE_DEFAULT
+    }
+}
+
+/// 刷新選單主題快取（序號 136 不可用時為 no-op）。
+fn flush_menu_themes(api: &DarkModeApi) {
+    if let Some(flush) = api.flush {
+        // SAFETY: 入口於已驗證的組建範圍內解析；無參數，忽略回傳值。
+        unsafe { flush() };
+    }
+}
+
 impl DarkAppModeScope {
     fn enter() -> Option<Self> {
         let api = dark_mode_api()?;
         // SAFETY: 入口於已驗證的組建範圍內解析；參數為 `PreferredAppMode` 的合法值。
         let previous = unsafe { (api.set_mode)(APP_MODE_ALLOW_DARK) };
+        flush_menu_themes(&api);
         Some(Self { api, previous })
     }
 }
 
 impl Drop for DarkAppModeScope {
     fn drop(&mut self) {
-        let restore = if (APP_MODE_DEFAULT..=APP_MODE_MAX).contains(&self.previous) {
-            self.previous
-        } else {
-            APP_MODE_DEFAULT
-        };
-        // SAFETY: 同 `enter`；還原成合法的 `PreferredAppMode` 值。
+        // SAFETY: 同 `enter`；還原成合法的 `PreferredAppMode` 值並刷新選單主題快取。
         unsafe {
-            let _ = (self.api.set_mode)(restore);
+            let _ = (self.api.set_mode)(clamp_app_mode(self.previous));
         }
+        flush_menu_themes(&self.api);
+    }
+}
+
+/// 行程等級的選單外觀範圍：顯示選單前依想要的 Appearance 把 `PreferredAppMode` 設為
+/// `ForceDark`／`ForceLight` 並刷新選單主題快取；結束時還原成先前的設定。
+///
+/// 標準 Win32 選單由系統依行程的 `PreferredAppMode` 繪製；沒有這個範圍時，選單永遠跟隨
+/// 系統配色而忽略應用程式的主題設定。入口不可用（舊組建）時回傳 `None`，選單維持跟隨系統。
+pub(crate) struct MenuAppearanceScope {
+    api: DarkModeApi,
+    previous: i32,
+}
+
+impl MenuAppearanceScope {
+    /// 依 `dark` 設定行程的選單外觀並返回守衛；入口不可用時為 `None`。
+    pub(crate) fn enter(dark: bool) -> Option<Self> {
+        let api = dark_mode_api()?;
+        let mode = if dark {
+            APP_MODE_FORCE_DARK
+        } else {
+            APP_MODE_FORCE_LIGHT
+        };
+        // SAFETY: 入口於已驗證的組建範圍內解析；參數為 `PreferredAppMode` 的合法值。
+        let previous = unsafe { (api.set_mode)(mode) };
+        flush_menu_themes(&api);
+        Some(Self { api, previous })
+    }
+}
+
+impl Drop for MenuAppearanceScope {
+    fn drop(&mut self) {
+        // SAFETY: 同 `enter`；還原成合法的 `PreferredAppMode` 值並刷新選單主題快取。
+        unsafe {
+            let _ = (self.api.set_mode)(clamp_app_mode(self.previous));
+        }
+        flush_menu_themes(&self.api);
     }
 }
 
@@ -439,9 +505,10 @@ pub fn show_launch_target_dialog(dark_mode: bool, validator: LaunchValidator) ->
 }
 
 /// 彈出非常駐 Windows 標準 `EDIT` 輸入視窗（完整支援中文 IME、選取與 Enter/Esc），送出後立即銷毀釋放全部資源。
+/// `dark_mode` 跟隨目前主題（系統或應用程式設定），不再寫死淺色。
 #[must_use]
-pub fn show_note_input_dialog(title: &str) -> Option<String> {
-    show_text_input_dialog(0, title, "", "新增 (Enter)", false)
+pub fn show_note_input_dialog(title: &str, dark_mode: bool) -> Option<String> {
+    show_text_input_dialog(0, title, "", "新增 (Enter)", dark_mode)
 }
 
 /// 彈出 DPI 感知的非常駐文字輸入視窗（支援預填文字、自訂送出按鈕文案、父視窗置中與深色標題列），

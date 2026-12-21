@@ -828,6 +828,10 @@ unsafe fn add_tray_icon(hwnd: HWND, custom_icon: HICON) -> bool {
 
 #[allow(clippy::too_many_lines)]
 unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayState) {
+    // 選單外觀跟隨目前主題設定（與管理中心相同口徑：Tinted 與 HighContrast 也視為深色），
+    // 選單關閉後還原行程先前的設定；入口不可用時選單維持跟隨系統。
+    let _appearance =
+        crate::actions::MenuAppearanceScope::enter(!matches!(state.theme, ThemeMode::Light));
     // SAFETY: 建立暫時性 Win32 彈出選單並在選取後立即 `DestroyMenu`，絕不殘留 GDI/USER 物件。
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {

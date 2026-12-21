@@ -811,9 +811,6 @@ fn two_letter_monogram(label: &str) -> Option<String> {
     Some(first.to_uppercase().chain(second.to_lowercase()).collect())
 }
 
-/// 無效項目的色調（系統灰）。其他項目一律是中性的霜玻璃底（有真實圖示時由宿主畫圖示）。
-pub const INVALID_TINT: u32 = 0x008E_8E93;
-
 /// 宿主環境：環境變數與磁碟機類型（測試可注入）。
 #[cfg(not(target_arch = "wasm32"))]
 pub trait LaunchEnv {

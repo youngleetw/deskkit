@@ -15,11 +15,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use deskkit_common::ColorRgba;
 use deskkit_common::tile_icon::{
     TILE_LABEL_GAP_DIP, TILE_LABEL_LINE_DIP, TILE_LABEL_SIZE_DIP, TILE_TOP_INSET_DIP, TileFill,
     TileGlyph, TileIcon,
 };
+use deskkit_common::{ColorRgba, concentric_radius};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
@@ -41,8 +41,8 @@ use crate::layout::DrawPrimitive;
 use crate::theme::ThemePalette;
 use crate::{RenderError, TileImage};
 
-/// Apple App 圖示的圓角比例（圓角半徑 ÷ 邊長）。
-const ICON_CORNER_RATIO: f32 = 0.2237;
+/// 圖示磚底槽（懸停整格底色）的圓角半徑（Quiet Glass §3.2 列／底槽類 8.0–10.0 DIP）。
+const TILE_WASH_RADIUS_DIP: f32 = 10.0;
 /// 按壓到底時圖示縮小的比例。
 const PRESS_SHRINK: f32 = 0.08;
 /// 按壓到底時圖示疊加的暗度。
@@ -214,8 +214,8 @@ pub(super) unsafe fn draw_tile(
                     right: p.x + p.width,
                     bottom: p.y + p.height,
                 },
-                radiusX: 10.0,
-                radiusY: 10.0,
+                radiusX: TILE_WASH_RADIUS_DIP,
+                radiusY: TILE_WASH_RADIUS_DIP,
             };
             let fg = palette.text_primary;
             let brush = make_brush(
@@ -228,7 +228,13 @@ pub(super) unsafe fn draw_tile(
         let scaled = side * (1.0 - PRESS_SHRINK * draw.press);
         let cx = p.x + p.width * 0.5;
         let cy = p.y + TILE_TOP_INSET_DIP + side * 0.5;
-        let shape = rounded_square(cx, cy, scaled);
+        // 同心圓角（Quiet Glass §3.2）：圖示磚嵌在懸停底槽（容器）內，內圓角以底槽半徑減
+        // 兩層最小間距收斂（垂直間距固定為頂部內距、水平間距為兩側半寬差），取代舊版
+        // Apple 比例與底槽半徑幾乎相等的做法，讓內外弧線平行不打架。
+        let gap_x = ((p.width - scaled) * 0.5).max(0.0);
+        let gap = TILE_TOP_INSET_DIP.min(gap_x);
+        let shape_radius = tile_shape_radius(TILE_WASH_RADIUS_DIP, gap);
+        let shape = rounded_square(cx, cy, scaled, shape_radius);
         if let Some(image) = draw.image {
             draw_image(ctx, resources, image, &shape, draw.press)?;
         } else {
@@ -274,8 +280,15 @@ pub(super) unsafe fn draw_tile(
     Ok(())
 }
 
-/// 以 `(cx, cy)` 為中心、邊長 `side` 的 Apple 圓角方形。
-fn rounded_square(cx: f32, cy: f32, side: f32) -> D2D1_ROUNDED_RECT {
+/// 圖示磚同心圓角半徑（Quiet Glass §3.2）：圖示磚嵌在底槽（容器）內，內圓角以
+/// `max(底槽半徑 − 兩層最小間距, 8 DIP)` 同心收斂，讓內外弧線平行不打架。
+/// `gap_dip` 為圖示磚邊緣到底槽邊緣的最小距離（DIP）。
+fn tile_shape_radius(wash_radius: f32, gap_dip: f32) -> f32 {
+    concentric_radius(wash_radius, gap_dip)
+}
+
+/// 以 `(cx, cy)` 為中心、邊長 `side`、圓角半徑 `radius` 的圓角方形。
+fn rounded_square(cx: f32, cy: f32, side: f32, radius: f32) -> D2D1_ROUNDED_RECT {
     D2D1_ROUNDED_RECT {
         rect: D2D_RECT_F {
             left: cx - side * 0.5,
@@ -283,8 +296,8 @@ fn rounded_square(cx: f32, cy: f32, side: f32) -> D2D1_ROUNDED_RECT {
             right: cx + side * 0.5,
             bottom: cy + side * 0.5,
         },
-        radiusX: side * ICON_CORNER_RATIO,
-        radiusY: side * ICON_CORNER_RATIO,
+        radiusX: radius,
+        radiusY: radius,
     }
 }
 
@@ -629,5 +642,15 @@ mod tests {
         assert!((c.g - 128.0 / 255.0).abs() < 1e-6);
         assert!(c.b.abs() < 1e-6);
         assert!((c.a - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tile_radius_is_concentric_with_its_container() {
+        // Quiet Glass §3.2：內圓角 = max(底槽半徑 − 間距, 8 DIP)
+        assert_eq!(tile_shape_radius(10.0, 2.0), 8.0);
+        assert_eq!(tile_shape_radius(10.0, 0.0), 10.0);
+        // 貼合（gap 0）與底槽同徑；間距過大收斂至 8 DIP 下限
+        assert_eq!(tile_shape_radius(10.0, 24.0), 8.0);
+        assert_eq!(tile_shape_radius(24.0, 16.0), 8.0);
     }
 }

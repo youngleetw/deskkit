@@ -278,16 +278,26 @@ impl TimeProgressWidget {
             ProgressStyle::Rings => vec![
                 Self::title(self.focus.label()),
                 Self::ring(self.focus, progress, false),
-                UiNode::caption(
-                    format!("[center]{}", self.focus.remaining_text(progress)),
-                    11.0,
-                    true,
-                ),
+                UiNode::Text {
+                    content: format!("[center]{}", self.focus.remaining_text(progress)),
+                    size: 11.0,
+                    weight: 500,
+                    color: SemanticColor::Tertiary,
+                    tabular_nums: true,
+                    ellipsis: true,
+                },
             ],
             ProgressStyle::Bars => vec![
                 Self::title(self.focus.label()),
                 Self::focus_number(progress, 40.0),
-                UiNode::caption(self.focus.remaining_text(progress), 11.0, true),
+                UiNode::Text {
+                    content: self.focus.remaining_text(progress),
+                    size: 11.0,
+                    weight: 500,
+                    color: SemanticColor::Tertiary,
+                    tabular_nums: true,
+                    ellipsis: true,
+                },
                 UiNode::Spacer,
                 Self::focus_bar(self.focus, progress),
             ],
@@ -317,16 +327,21 @@ impl TimeProgressWidget {
             children: vec![
                 Self::title(self.focus.label()),
                 Self::focus_number(progress, 44.0),
-                UiNode::caption(self.focus.remaining_text(progress), 11.0, true),
+                UiNode::Text {
+                    content: self.focus.remaining_text(progress),
+                    size: 11.0,
+                    weight: 500,
+                    color: SemanticColor::Tertiary,
+                    tabular_nums: true,
+                    ellipsis: true,
+                },
                 // 主要範圍的粗進度條貼在左欄底部，與右欄三條同色細條以粗細形成主從
                 UiNode::Spacer,
                 Self::focus_bar(self.focus, progress),
             ],
         };
         // 右欄三列以彈性間隔上下撐滿：第一列頂端對齊左欄標題列，第三列貼欄底。
-        // 帶標籤的細條在 30 DIP 列高的底部留 3 DIP，左欄 16 DIP 粗條置中後底部留 4 DIP，
-        // 欄底再墊 1 DIP 讓左右兩條進度條的底緣落在同一條線
-        let mut right_rows = Vec::with_capacity(6);
+        let mut right_rows = Vec::with_capacity(5);
         for (index, &scope) in ALL_SCOPES
             .iter()
             .filter(|&&scope| scope != self.focus)
@@ -337,7 +352,6 @@ impl TimeProgressWidget {
             }
             right_rows.push(Self::secondary_bar(scope, self.progress_of(scope, now)));
         }
-        right_rows.push(bottom_strut(MEDIUM_BAR_BASELINE_SHIFT));
         let right = UiNode::VStack {
             gap: 0.0,
             padding: 0.0,
@@ -358,7 +372,14 @@ impl TimeProgressWidget {
             children: vec![
                 Self::title("時間進度"),
                 // 與時鐘小工具一致的日期寫法（年份已由「今年」進度表達）
-                UiNode::caption(format!("{} 月 {} 日", now.month, now.day), 11.0, true),
+                UiNode::Text {
+                    content: format!("{} 月 {} 日", now.month, now.day),
+                    size: 11.0,
+                    weight: 500,
+                    color: SemanticColor::Tertiary,
+                    tabular_nums: true,
+                    ellipsis: true,
+                },
             ],
         };
         let mut children = vec![header];
@@ -378,15 +399,18 @@ impl TimeProgressWidget {
             }
             ProgressStyle::Bars => {
                 children.push(Self::focus_number(progress, 52.0));
-                children.push(UiNode::caption(
-                    format!(
+                children.push(UiNode::Text {
+                    content: format!(
                         "{}已過 · 還剩 {}",
                         self.focus.label(),
                         self.focus.remaining_amount(progress)
                     ),
-                    12.0,
-                    true,
-                ));
+                    size: 12.0,
+                    weight: 500,
+                    color: SemanticColor::Tertiary,
+                    tabular_nums: true,
+                    ellipsis: true,
+                });
                 children.push(Self::focus_bar(self.focus, progress));
                 // 主要範圍已由上方大字呈現，下方只列其餘三個範圍；
                 // 四條進度條之間各夾一個彈性間隔，等距排滿到卡片底部
@@ -401,18 +425,6 @@ impl TimeProgressWidget {
             padding: 16.0,
             children,
         }
-    }
-}
-
-/// 4x2 右欄欄底墊高 (DIP)：帶標籤細條的條底距列底 3 DIP、不帶標籤粗條距列底 4 DIP，相差 1 DIP。
-const MEDIUM_BAR_BASELINE_SHIFT: f32 = 1.0;
-
-/// 固定高度的透明墊條：沒有子節點的橫列只佔內距（直欄中的橫列不伸展、不收縮）。
-fn bottom_strut(height: f32) -> UiNode {
-    UiNode::HStack {
-        gap: 0.0,
-        padding: height * 0.5,
-        children: Vec::new(),
     }
 }
 
@@ -642,7 +654,7 @@ mod tests {
     }
 
     /// 4x2 長條：左右兩欄頂、底對齊——右欄三列之間各夾一個彈性間隔撐滿欄高，
-    /// 第三列之後只有 1 DIP 墊條（讓細條底緣與左欄粗條底緣同線），左欄粗條貼欄底。
+    /// 第三列貼欄底（不再墊透明墊條），左欄粗條貼欄底。
     #[test]
     fn medium_bars_fill_the_right_column_and_share_the_bottom_line() {
         let flat = widget("")
@@ -671,17 +683,9 @@ mod tests {
                 .collect()
         };
         assert_eq!(sequence(columns[0]), ['T', 'T', 'T', 'S', 'B']);
-        assert_eq!(sequence(columns[1]), ['B', 'S', 'B', 'S', 'B', 'H']);
+        assert_eq!(sequence(columns[1]), ['B', 'S', 'B', 'S', 'B']);
         let right = flat.iter().find(|n| n.id == columns[1]);
         assert!(right.is_some_and(|n| n.style.gap.abs() < f32::EPSILON));
-        let strut = flat
-            .iter()
-            .rfind(|n| n.parent == Some(columns[1]))
-            .filter(|n| matches!(n.kind, FlatNodeKind::HStack));
-        assert!(strut.is_some_and(|n| {
-            (n.style.padding * 2.0 - MEDIUM_BAR_BASELINE_SHIFT).abs() < f32::EPSILON
-                && !flat.iter().any(|child| child.parent == Some(n.id))
-        }));
     }
 
     #[test]

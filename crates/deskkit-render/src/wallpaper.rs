@@ -1,9 +1,10 @@
-//! 自模糊桌布快取管線（`IDesktopWallpaper` + WIC 1/4 降採樣解碼 + Direct2D Gaussian Blur 單次運算 + 桌布主色調取色）。
+//! 自模糊桌布快取管線（`IDesktopWallpaper` + WIC 1/4 降採樣解碼 + Direct2D Gaussian Blur & Saturation 單次運算 + 桌布主色調取色）。
 //!
-//! 效能優化版（Phase 0 Optimize Loop）：
+//! 效能優化版（Phase 0 Optimize Loop + Quiet Glass UI-03）：
 //! 1. 直接於 WIC 階段先透過 `IWICBitmapScaler` 縮放至螢幕解析度的 `1/4`（例如 1920×1080 → 480×270，僅 ~500 KiB！），
 //!    避免在 CPU/GPU 分配 33 MiB 的 4K 原圖紋理，將冷啟動桌布處理從 ~210ms 降至 ~15ms、峰值記憶體暴降 >30 MiB。
-//! 2. 以 Direct2D `CLSID_D2D1GaussianBlur` 單次運算產生共享模糊底圖（等價全解析度 sigma 28 的柔和 macOS 毛玻璃）。
+//! 2. 以 Direct2D `CLSID_D2D1GaussianBlur` 串接 `CLSID_D2D1Saturation`（180% 彩度）單次運算產生共享光學毛玻璃底圖
+//!    （對應 Quiet Glass `backdrop-filter: blur(28px) saturate(180%)`）。
 //! 3. 各小工具渲染時僅依螢幕座標裁切底圖（零逐幀模糊成本）；動態/無桌布時優雅降級。
 
 #![allow(unsafe_code)]
@@ -18,11 +19,12 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    CLSID_D2D1GaussianBlur, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED,
-    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
-    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_PROPERTY_TYPE_UNKNOWN, ID2D1Bitmap1,
+    CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
+    D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_PROPERTY_TYPE_UNKNOWN, D2D1_SATURATION_PROP_SATURATION,
+    ID2D1Bitmap1, ID2D1DeviceContext,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
@@ -42,8 +44,20 @@ use crate::device::{SharedGpuDevice, classify_dx_error};
 
 /// 桌布快取降採樣倍率（1/4 解析度 = 節省 93.75% 記憶體與頻寬，且高斯模糊後畫質完全無損）。
 const CACHE_DOWNSCALE: f32 = 0.25;
-/// 模糊強度倍率：把桌布化為均勻色場，卡面透出的是整體色調而非可辨識的斑塊。
-const BLUR_STRENGTH: f32 = 2.6;
+/// 光學模糊強度校準倍率（Quiet Glass `backdrop-filter: blur(28px)`）。
+///
+/// 計算依據：CSS `blur(28px)` 對應標準差約 14–16px；在 1/4 降採樣緩衝（`CACHE_DOWNSCALE = 0.25`）上，
+/// 當呼叫端傳入 `blur_sigma = 28.0` 時，`28.0 * 0.25 * 1.25 = 8.75`（落於 7.0–10.0 區間），
+/// 既具備充分毛玻璃柔化，又保留桌布色塊折射層次（相較舊版 `2.6` 產生 `18.2`、等效全解析度 `72.8px` 過糊）。
+const BLUR_STRENGTH: f32 = 1.25;
+/// Quiet Glass 桌布光學飽和度倍率（對應 `backdrop-filter: saturate(180%)`）。
+pub const WALLPAPER_SATURATION: f32 = 1.8;
+
+/// 計算 1/4 降採樣緩衝上實際套用至 `CLSID_D2D1GaussianBlur` 的有效標準差。
+#[must_use]
+fn compute_effective_blur_sigma(blur_sigma: f32) -> f32 {
+    (blur_sigma * CACHE_DOWNSCALE * BLUR_STRENGTH).clamp(3.0, 24.0)
+}
 
 /// 共享自模糊桌布快取（1/4 解析度預模糊 `ID2D1Bitmap1`，僅佔 ~0.5 MiB VRAM）。
 pub struct WallpaperBlurCache {
@@ -178,54 +192,7 @@ impl WallpaperBlurCache {
                 .CreateBitmapFromWicBitmap(&converter, None)
                 .map_err(|e| classify_dx_error("CreateBitmapFromWicBitmap", &e))?;
 
-            let bmp_props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
-                ..Default::default()
-            };
-
-            let blurred = ctx
-                .CreateBitmap(
-                    D2D_SIZE_U {
-                        width: cache_w,
-                        height: cache_h,
-                    },
-                    None,
-                    0,
-                    &raw const bmp_props,
-                )
-                .map_err(|e| classify_dx_error("CreateBitmap blurred wallpaper", &e))?;
-
-            let blur_effect = ctx
-                .CreateEffect(&CLSID_D2D1GaussianBlur)
-                .map_err(|e| classify_dx_error("CreateEffect GaussianBlur", &e))?;
-            blur_effect.SetInput(0, &small_src_bitmap, true);
-
-            let sigma = (blur_sigma * CACHE_DOWNSCALE * BLUR_STRENGTH).clamp(3.0, 24.0);
-            let _ = blur_effect.SetValue(
-                u32::try_from(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0).unwrap_or(0),
-                D2D1_PROPERTY_TYPE_UNKNOWN,
-                &sigma.to_le_bytes(),
-            );
-            let border_hard: u32 = 1;
-            let _ = blur_effect.SetValue(
-                u32::try_from(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0).unwrap_or(2),
-                D2D1_PROPERTY_TYPE_UNKNOWN,
-                &border_hard.to_le_bytes(),
-            );
-            let opt_speed: u32 = u32::try_from(D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0).unwrap_or(0);
-            let _ = blur_effect.SetValue(
-                u32::try_from(D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0).unwrap_or(1),
-                D2D1_PROPERTY_TYPE_UNKNOWN,
-                &opt_speed.to_le_bytes(),
-            );
-
-            // 居中裁切 Cover 區域直接模糊寫入目標 cache_w × cache_h 位圖（僅單次 GPU DrawImage！）
+            // 居中裁切 Cover 區域直接模糊＋飽和寫入目標 cache_w × cache_h 位圖（僅單次 GPU DrawImage！）
             let crop_left = ((scaled_w as f32) - (cache_w as f32)) * 0.5;
             let crop_top = ((scaled_h as f32) - (cache_h as f32)) * 0.5;
             let src_crop = D2D_RECT_F {
@@ -235,20 +202,15 @@ impl WallpaperBlurCache {
                 bottom: crop_top.max(0.0) + (cache_h as f32),
             };
 
-            ctx.SetTarget(&blurred);
-            ctx.BeginDraw();
-            let output_image = blur_effect
-                .GetOutput()
-                .map_err(|e| classify_dx_error("GaussianBlur GetOutput", &e))?;
-            ctx.DrawImage(
-                &output_image,
-                Some(&Vector2 { X: 0.0, Y: 0.0 }),
-                Some(&raw const src_crop),
-                D2D1_INTERPOLATION_MODE_LINEAR,
-                D2D1_COMPOSITE_MODE_SOURCE_COPY,
-            );
-            ctx.EndDraw(None, None)
-                .map_err(|e| classify_dx_error("EndDraw blurred wallpaper", &e))?;
+            let blurred = render_blurred_wallpaper_bitmap(
+                &ctx,
+                &small_src_bitmap,
+                cache_w,
+                cache_h,
+                src_crop,
+                blur_sigma,
+                WALLPAPER_SATURATION,
+            )?;
 
             // 寫入本機預模糊磁碟快取（下次冷啟動 <2ms 載入，完全免載入 WIC 與 Effect 管線）
             let _ = save_blurred_disk_cache(
@@ -397,12 +359,120 @@ unsafe fn sample_dominant_tint(
     }
 }
 
-const DISK_CACHE_MAGIC: &[u8; 8] = b"DKWPBLR2";
+const DISK_CACHE_MAGIC: &[u8; 8] = b"DKWPBLR3";
 const DISK_CACHE_HEADER_LEN: usize = 8 + 8 + 4 + 4 + 16;
 
 fn disk_cache_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
-    base.join("DeskKit").join("wallpaper_blur_v2.bin")
+    base.join("DeskKit").join("wallpaper_blur_v3.bin")
+}
+
+/// 執行 Direct2D `CLSID_D2D1GaussianBlur` 串接 `CLSID_D2D1Saturation` 單次離屏繪製。
+///
+/// 若 `CLSID_D2D1Saturation` 建立或設定失敗，會優雅降級為純高斯模糊輸出而不中斷流程。
+///
+/// # Safety
+/// 呼叫端必須提供有效的 `ID2D1DeviceContext` 與同裝置建立的 `src_bitmap`，且 `ctx` 不處於已開啟的 `BeginDraw` 區間。
+unsafe fn render_blurred_wallpaper_bitmap(
+    ctx: &ID2D1DeviceContext,
+    src_bitmap: &ID2D1Bitmap1,
+    cache_w: u32,
+    cache_h: u32,
+    src_crop: D2D_RECT_F,
+    blur_sigma: f32,
+    saturation: f32,
+) -> Result<ID2D1Bitmap1, RenderError> {
+    let bmp_props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+        ..Default::default()
+    };
+
+    // SAFETY: 依呼叫端前置條件，`ctx` 與 `src_bitmap` 屬於同一有效的 Direct2D 裝置；所有 COM 資源皆以 RAII 智慧指標管理。
+    unsafe {
+        let blurred = ctx
+            .CreateBitmap(
+                D2D_SIZE_U {
+                    width: cache_w,
+                    height: cache_h,
+                },
+                None,
+                0,
+                &raw const bmp_props,
+            )
+            .map_err(|e| classify_dx_error("CreateBitmap blurred wallpaper", &e))?;
+
+        let blur_effect = ctx
+            .CreateEffect(&CLSID_D2D1GaussianBlur)
+            .map_err(|e| classify_dx_error("CreateEffect GaussianBlur", &e))?;
+        blur_effect.SetInput(0, src_bitmap, true);
+
+        let sigma = compute_effective_blur_sigma(blur_sigma);
+        let _ = blur_effect.SetValue(
+            u32::try_from(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0).unwrap_or(0),
+            D2D1_PROPERTY_TYPE_UNKNOWN,
+            &sigma.to_le_bytes(),
+        );
+        let border_hard: u32 = 1;
+        let _ = blur_effect.SetValue(
+            u32::try_from(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0).unwrap_or(2),
+            D2D1_PROPERTY_TYPE_UNKNOWN,
+            &border_hard.to_le_bytes(),
+        );
+        let opt_speed: u32 = u32::try_from(D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0).unwrap_or(0);
+        let _ = blur_effect.SetValue(
+            u32::try_from(D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0).unwrap_or(1),
+            D2D1_PROPERTY_TYPE_UNKNOWN,
+            &opt_speed.to_le_bytes(),
+        );
+
+        let blur_output = blur_effect
+            .GetOutput()
+            .map_err(|e| classify_dx_error("GaussianBlur GetOutput", &e))?;
+
+        // 串接飽和度效果（Quiet Glass `saturate(180%)`）；若驅動／WARP 邊界建立或設定失敗則優雅降級為純高斯模糊。
+        // 保留 `_sat_effect` 至 `EndDraw` 結束，確保效果節點於 GPU 繪製期間維持有效參考計數。
+        let (_sat_effect, output_image) = match ctx.CreateEffect(&CLSID_D2D1Saturation) {
+            Ok(sat_effect) => {
+                sat_effect.SetInput(0, &blur_output, true);
+                let set_ok = sat_effect
+                    .SetValue(
+                        u32::try_from(D2D1_SATURATION_PROP_SATURATION.0).unwrap_or(0),
+                        D2D1_PROPERTY_TYPE_UNKNOWN,
+                        &saturation.to_le_bytes(),
+                    )
+                    .is_ok();
+                if set_ok {
+                    match sat_effect.GetOutput() {
+                        Ok(sat_out) => (Some(sat_effect), sat_out),
+                        Err(_) => (None, blur_output),
+                    }
+                } else {
+                    (None, blur_output)
+                }
+            }
+            Err(_) => (None, blur_output),
+        };
+
+        ctx.SetTarget(&blurred);
+        ctx.BeginDraw();
+        ctx.DrawImage(
+            &output_image,
+            Some(&Vector2 { X: 0.0, Y: 0.0 }),
+            Some(&raw const src_crop),
+            D2D1_INTERPOLATION_MODE_LINEAR,
+            D2D1_COMPOSITE_MODE_SOURCE_COPY,
+        );
+        ctx.EndDraw(None, None)
+            .map_err(|e| classify_dx_error("EndDraw blurred wallpaper", &e))?;
+
+        Ok(blurred)
+    }
 }
 
 fn compute_wallpaper_fingerprint(path: &Path, cache_w: u32, cache_h: u32) -> u64 {
@@ -566,6 +636,217 @@ unsafe fn save_blurred_disk_cache(
         if std::fs::write(&tmp, &out).is_ok() {
             let _ = std::fs::rename(&tmp, cache_file);
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_NONE,
+        D2D1_MAP_OPTIONS_READ,
+    };
+
+    #[test]
+    fn wallpaper_saturation_constant_matches_quiet_glass_spec() {
+        assert!((WALLPAPER_SATURATION - 1.8).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn effective_blur_sigma_is_calibrated_for_quiet_glass() {
+        let sigma_28 = compute_effective_blur_sigma(28.0);
+        assert!(
+            (sigma_28 - 8.75).abs() < 1e-4,
+            "expected 8.75 for blur_sigma=28.0, got {sigma_28}"
+        );
+        assert!((7.0..=10.0).contains(&sigma_28));
+        assert!((compute_effective_blur_sigma(0.0) - 3.0).abs() < f32::EPSILON);
+        assert!((compute_effective_blur_sigma(500.0) - 24.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn disk_cache_version_upgraded_to_v3() -> Result<(), RenderError> {
+        assert_eq!(DISK_CACHE_MAGIC, b"DKWPBLR3");
+        assert_eq!(
+            disk_cache_path().file_name().and_then(|s| s.to_str()),
+            Some("wallpaper_blur_v3.bin")
+        );
+
+        // 確認舊版 v2 (`DKWPBLR2`) 磁碟快取會被拒絕，避免載入無飽和度增強之舊快取。
+        let gpu = SharedGpuDevice::new_warp()?;
+        let cache_w = 16u32;
+        let cache_h = 16u32;
+        let fake_src = PathBuf::from("synthetic_wallpaper.png");
+        let fp = compute_wallpaper_fingerprint(&fake_src, cache_w, cache_h);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "deskkit_wallpaper_v2_reject_{}.bin",
+            std::process::id()
+        ));
+        let mut legacy_v2 =
+            Vec::with_capacity(DISK_CACHE_HEADER_LEN + (cache_w * cache_h * 4) as usize);
+        legacy_v2.extend_from_slice(b"DKWPBLR2");
+        legacy_v2.extend_from_slice(&fp.to_le_bytes());
+        legacy_v2.extend_from_slice(&cache_w.to_le_bytes());
+        legacy_v2.extend_from_slice(&cache_h.to_le_bytes());
+        for c in [0.5_f32, 0.5_f32, 0.5_f32, 1.0_f32] {
+            legacy_v2.extend_from_slice(&c.to_le_bytes());
+        }
+        legacy_v2.resize(
+            DISK_CACHE_HEADER_LEN + (cache_w * cache_h * 4) as usize,
+            0x80,
+        );
+        let write_ok = std::fs::write(&tmp_path, &legacy_v2).is_ok();
+        assert!(write_ok, "failed to write synthetic v2 cache file");
+
+        let loaded = try_load_disk_cache(&gpu, &tmp_path, fp, 64, 64, cache_w, cache_h, &fake_src)?;
+        let _ = std::fs::remove_file(&tmp_path);
+        assert!(loaded.is_none(), "legacy v2 cache must not be loaded by v3");
+        Ok(())
+    }
+
+    fn read_center_pixel_bgra(
+        ctx: &ID2D1DeviceContext,
+        bmp: &ID2D1Bitmap1,
+        w: u32,
+        h: u32,
+    ) -> Result<[u8; 4], RenderError> {
+        // SAFETY: 建立 CPU-read 暫存位圖拷貝同裝置目標位圖並讀取中心像素，完畢後立即 `Unmap`。
+        unsafe {
+            let staging_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                ..Default::default()
+            };
+            let staging = ctx
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: w,
+                        height: h,
+                    },
+                    None,
+                    0,
+                    &raw const staging_props,
+                )
+                .map_err(|e| classify_dx_error("CreateBitmap(test staging)", &e))?;
+            staging
+                .CopyFromBitmap(None, bmp, None)
+                .map_err(|e| classify_dx_error("CopyFromBitmap(test)", &e))?;
+            let mapped = staging
+                .Map(D2D1_MAP_OPTIONS_READ)
+                .map_err(|e| classify_dx_error("Map(test)", &e))?;
+            let pitch = mapped.pitch as usize;
+            let cx = (w / 2) as usize;
+            let cy = (h / 2) as usize;
+            let data = std::slice::from_raw_parts(mapped.bits, pitch * (h as usize));
+            let idx = cy * pitch + cx * 4;
+            let px = [data[idx], data[idx + 1], data[idx + 2], data[idx + 3]];
+            let _ = staging.Unmap();
+            Ok(px)
+        }
+    }
+
+    fn chroma(bgra: [u8; 4]) -> u8 {
+        let max_c = bgra[0].max(bgra[1]).max(bgra[2]);
+        let min_c = bgra[0].min(bgra[1]).min(bgra[2]);
+        max_c - min_c
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn warp_offscreen_blur_and_saturation_boosts_chroma() -> Result<(), RenderError> {
+        let gpu = SharedGpuDevice::new_warp()?;
+        let w = 64u32;
+        let h = 64u32;
+        // 左半部 PBGRA=(100, 110, 170, 255)，右半部 PBGRA=(100, 130, 190, 255)：
+        // 經高斯模糊後中心交界像素會平滑混合至約 (100, 120, 180, 255)（彩度 ~80），
+        // 再經 `WALLPAPER_SATURATION = 1.8` 後彩度應明顯提升（約 144）。
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                if x < w / 2 {
+                    pixels[idx] = 100;
+                    pixels[idx + 1] = 110;
+                    pixels[idx + 2] = 170;
+                } else {
+                    pixels[idx] = 100;
+                    pixels[idx + 1] = 130;
+                    pixels[idx + 2] = 190;
+                }
+                pixels[idx + 3] = 255;
+            }
+        }
+        let src_crop = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: w as f32,
+            bottom: h as f32,
+        };
+
+        // SAFETY: WARP 離屏裝置單執行緒測試，建立來源點陣圖並執行模糊＋飽和管線。
+        let (baseline_px, saturated_px) = unsafe {
+            let ctx = gpu
+                .d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .map_err(|e| classify_dx_error("CreateDeviceContext(test)", &e))?;
+            let src_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                ..Default::default()
+            };
+            let src_bmp = ctx
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: w,
+                        height: h,
+                    },
+                    Some(pixels.as_ptr().cast()),
+                    w * 4,
+                    &raw const src_props,
+                )
+                .map_err(|e| classify_dx_error("CreateBitmap(test src)", &e))?;
+
+            let baseline_bmp =
+                render_blurred_wallpaper_bitmap(&ctx, &src_bmp, w, h, src_crop, 28.0, 1.0)?;
+            let saturated_bmp = render_blurred_wallpaper_bitmap(
+                &ctx,
+                &src_bmp,
+                w,
+                h,
+                src_crop,
+                28.0,
+                WALLPAPER_SATURATION,
+            )?;
+
+            (
+                read_center_pixel_bgra(&ctx, &baseline_bmp, w, h)?,
+                read_center_pixel_bgra(&ctx, &saturated_bmp, w, h)?,
+            )
+        };
+
+        // 確認高斯模糊確實將左右兩半邊界柔化混合（紅通道介於 170 與 190 之間）
+        assert!(
+            (172..=188).contains(&baseline_px[2]),
+            "expected Gaussian blur to blend center edge red channel between 172..=188, got {baseline_px:?}"
+        );
+        // 確認 180% 飽和度確實顯著提升彩度
+        let base_chroma = chroma(baseline_px);
+        let sat_chroma = chroma(saturated_px);
+        assert!(
+            sat_chroma > base_chroma + 30,
+            "expected saturation={WALLPAPER_SATURATION} to significantly boost chroma: baseline={baseline_px:?} ({base_chroma}), saturated={saturated_px:?} ({sat_chroma})"
+        );
         Ok(())
     }
 }

@@ -30,10 +30,12 @@ pub struct ToastMaterial {
     pub accent_hover: ColorRgba,
     /// 按住「復原」時的強調色（膠囊更濃，文字再往反方向移）
     pub accent_pressed: ColorRgba,
-    /// 外緣髮絲線（淺色桌布上的輪廓）
-    pub edge: ColorRgba,
-    /// 內緣細線（深色桌布上的輪廓）
-    pub rim: ColorRgba,
+    /// 方向性玻璃切邊：頂緣高光（卡片詞彙 `surface_border`，Quiet Glass 規範）
+    pub border_top: ColorRgba,
+    /// 方向性玻璃切邊：底緣淡出（卡片詞彙 `surface_border_bottom`）
+    pub border_bottom: ColorRgba,
+    /// 頂部內高光（卡片詞彙 `surface_top_sheen`；`a ≤ 0.001` 時停用）
+    pub sheen: ColorRgba,
     /// 游標停在「復原」上時的膠囊底色（按住時不透明度 ×[`PILL_PRESSED_GAIN`]）
     pub pill: ColorRgba,
     /// 投影的整體濃度倍率（淺色材質的投影較淡）
@@ -42,40 +44,45 @@ pub struct ToastMaterial {
     pub saturation: f32,
 }
 
-/// 深色材質：自模糊桌布（飽和度 [`WALLPAPER_SATURATION`]）上蓋 0.84 的中性深灰。不透明度的下限由純白桌布上
-/// 「復原」的對比決定（≥ 4.5:1 需要 ≥ 0.835，有測試），降低飽和度後鮮豔桌布上也維持中性（`FP-110`）。
+/// 深色材質：通透玻璃——自模糊桌布（飽和度 [`WALLPAPER_SATURATION`]）上疊 0.78 的中性深灰
+/// （帶一點藍灰色調）。不透明度的下限由純白桌布上「復原」的對比決定（0.75 只有 4.22:1，有測試）；
+/// 降低飽和度後鮮豔桌布上也維持中性（`FP-110`）。
 pub const DARK: ToastMaterial = ToastMaterial {
-    tint_over_wallpaper: ColorRgba::new(0.09, 0.09, 0.10, 0.84),
-    tint_solid: ColorRgba::new(0.12, 0.12, 0.13, 0.90),
-    text: ColorRgba::new(1.0, 1.0, 1.0, 0.94),
+    tint_over_wallpaper: ColorRgba::new(0.094, 0.102, 0.133, 0.78),
+    tint_solid: ColorRgba::new(0.11, 0.118, 0.145, 0.90),
+    text: ColorRgba::new(1.0, 1.0, 1.0, 0.96),
     detail: ColorRgba::new(1.0, 1.0, 1.0, 0.70),
-    // 深色材質上的系統藍：比 macOS 深色 `systemBlue`（0.25, 0.61, 1.0）略亮，讓最壞情況（純白桌布）下
+    // 深色材質上的系統藍：比 macOS 深色 `systemBlue`（0.25, 0.61, 1.0）亮，讓最壞情況（純白桌布）下
     // 對比仍 ≥ 4.5:1（有測試）。管理中心的「復原」在管理中心自己的底上，沿用管理中心主題的強調色（`G7`）。
-    accent: ColorRgba::new(0.35, 0.68, 1.0, 1.0),
-    // 膠囊把底色提亮：文字跟著再亮一些（純白桌布上懸停 4.99:1、按住 4.75:1）
-    accent_hover: ColorRgba::new(0.60, 0.82, 1.0, 1.0),
-    accent_pressed: ColorRgba::new(0.70, 0.87, 1.0, 1.0),
-    edge: ColorRgba::new(0.0, 0.0, 0.0, 0.28),
-    rim: ColorRgba::new(1.0, 1.0, 1.0, 0.12),
+    accent: ColorRgba::new(0.52, 0.78, 1.0, 1.0),
+    // 膠囊把底色提亮：文字跟著再亮一些（純白桌布上懸停 4.59:1、按住 4.71:1）
+    accent_hover: ColorRgba::new(0.68, 0.88, 1.0, 1.0),
+    accent_pressed: ColorRgba::new(0.84, 0.95, 1.0, 1.0),
+    // Quiet Glass 方向性玻璃切邊＋頂部內高光（卡片詞彙，僅提示使用）
+    border_top: ColorRgba::new(1.0, 1.0, 1.0, 0.22),
+    border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.04),
+    sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
     pill: ColorRgba::new(1.0, 1.0, 1.0, 0.10),
     shadow: 1.0,
     saturation: WALLPAPER_SATURATION,
 };
 
-/// 淺色材質（`FP-97`）：自模糊桌布上蓋 0.86 的近白、深色字。強調色比 macOS 淺色 `systemBlue`
+/// 淺色材質（`FP-97`）：通透玻璃——自模糊桌布上疊 0.80 的近白、深色字。強調色比 macOS 淺色 `systemBlue`
 /// （0, 0.48, 1.0）深，讓最壞情況（純黑桌布）下「復原」的對比仍 ≥ 4.5:1；不透明度的下限也由它決定
-/// （0.85 只有 4.48:1，有測試）。
+/// （0.78 只有 4.49:1，有測試）。
 pub const LIGHT: ToastMaterial = ToastMaterial {
-    tint_over_wallpaper: ColorRgba::new(0.98, 0.98, 0.985, 0.86),
+    tint_over_wallpaper: ColorRgba::new(0.985, 0.988, 0.995, 0.80),
     tint_solid: ColorRgba::new(0.96, 0.96, 0.97, 0.94),
     text: ColorRgba::new(0.0, 0.0, 0.0, 0.88),
     detail: ColorRgba::new(0.0, 0.0, 0.0, 0.62),
-    accent: ColorRgba::new(0.0, 0.34, 0.78, 1.0),
-    // 膠囊把底色壓暗：文字跟著再深一些（純黑桌布上懸停 5.28:1、按住 5.90:1）
-    accent_hover: ColorRgba::new(0.0, 0.27, 0.64, 1.0),
-    accent_pressed: ColorRgba::new(0.0, 0.22, 0.54, 1.0),
-    edge: ColorRgba::new(0.0, 0.0, 0.0, 0.14),
-    rim: ColorRgba::new(1.0, 1.0, 1.0, 0.55),
+    accent: ColorRgba::new(0.0, 0.30, 0.70, 1.0),
+    // 膠囊把底色壓暗：文字跟著再深一些（純黑桌布上懸停 4.82:1、按住 4.97:1）
+    accent_hover: ColorRgba::new(0.0, 0.26, 0.62, 1.0),
+    accent_pressed: ColorRgba::new(0.0, 0.23, 0.56, 1.0),
+    // Quiet Glass 方向性玻璃切邊＋頂部內高光（卡片詞彙，僅提示使用）
+    border_top: ColorRgba::new(1.0, 1.0, 1.0, 0.82),
+    border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.44),
+    sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.55),
     pill: ColorRgba::new(0.0, 0.0, 0.0, 0.07),
     shadow: 0.7,
     saturation: WALLPAPER_SATURATION,
@@ -750,9 +757,9 @@ mod tests {
     }
 
     #[test]
-    fn the_dark_tint_cannot_drop_to_0_78_without_losing_contrast_on_white() {
-        // `FP-110`：降低飽和度讓材質中性，但純白桌布上「復原」的對比決定不透明度的下限（約 0.835），
-        // 因此不能退回 0.78
+    fn the_dark_tint_cannot_drop_to_0_75_without_losing_contrast_on_white() {
+        // `FP-110`／Quiet Glass：通透玻璃把不透明度降到 0.78，但純白桌布上「復原」的對比
+        // 決定不透明度的下限（0.72 只有 3.79:1、0.75 只有 4.22:1），0.78 才剛過 4.5:1
         let at = |alpha: f32| ToastMaterial {
             tint_over_wallpaper: ColorRgba {
                 a: alpha,
@@ -760,16 +767,16 @@ mod tests {
             },
             ..DARK
         };
-        assert!(contrasts(at(0.78), WHITE)[1].1 < 4.5);
-        assert!(contrasts(at(0.83), WHITE)[1].1 < 4.5);
+        assert!(contrasts(at(0.72), WHITE)[1].1 < 4.5);
+        assert!(contrasts(at(0.75), WHITE)[1].1 < 4.5);
         assert!(contrasts(DARK, WHITE)[1].1 >= 4.5);
     }
 
     #[test]
     fn desaturating_the_wallpaper_keeps_the_material_neutral() {
-        // `FP-110`：鮮豔桌布上，降低飽和度後的填色比原本（0.86、不降低飽和度）更中性
+        // `FP-110`：鮮豔桌布上，降低飽和度後的填色比原本（0.90、不降低飽和度）更中性
         let before = ColorRgba {
-            a: 0.86,
+            a: 0.90,
             ..DARK.tint_over_wallpaper
         };
         for wp in VIVID {
@@ -789,8 +796,9 @@ mod tests {
     }
 
     #[test]
-    fn the_light_tint_cannot_drop_below_0_86_without_losing_contrast_on_black() {
-        // 淺色材質：純黑桌布上「復原」的對比決定不透明度的下限（0.82 只有 4.16:1）
+    fn the_light_tint_cannot_drop_to_0_78_without_losing_contrast_on_black() {
+        // 淺色材質：純黑桌布上「復原」的對比決定不透明度的下限（0.74 只有 4.03:1、
+        // 0.76 只有 4.26:1、0.78 只有 4.49:1），0.80 才剛過 4.5:1
         let at = |alpha: f32| ToastMaterial {
             tint_over_wallpaper: ColorRgba {
                 a: alpha,
@@ -798,8 +806,9 @@ mod tests {
             },
             ..LIGHT
         };
-        assert!(contrasts(at(0.82), BLACK)[1].1 < 4.5);
-        assert!(contrasts(at(0.85), BLACK)[1].1 < 4.5);
+        assert!(contrasts(at(0.74), BLACK)[1].1 < 4.5);
+        assert!(contrasts(at(0.76), BLACK)[1].1 < 4.5);
+        assert!(contrasts(at(0.78), BLACK)[1].1 < 4.5);
         assert!(contrasts(LIGHT, BLACK)[1].1 >= 4.5);
     }
 
@@ -913,8 +922,8 @@ mod tests {
                 }
             }
         }
-        // 深色材質上本來就夠亮的橘色維持原色
-        let orange = ColorRgba::new(1.0, 0.55, 0.0, 1.0);
+        // 深色材質上本來就夠亮的橘黃色（新材質最壞底色上約 5.0:1）維持原色
+        let orange = ColorRgba::new(1.0, 0.73, 0.0, 1.0);
         assert_eq!(with_system_accent(DARK, false, Some(orange)).accent, orange);
     }
 

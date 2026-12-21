@@ -2,12 +2,12 @@
 //!
 //! - 整合本機筆電電池健康度與免管理員權限多廠牌無線週邊電量（Bluetooth / `HID++` / Razer / `DualSense` / `SteelSeries` / Corsair / `HyperX` / `XInput`）；
 //! - 每個尺寸左上角都有標題「電池」；所有尺寸一律電量低者優先排序；
-//!   2×2 最多兩台各佔一列：狀態色圓形圖示 + 百分比與完整寬度的裝置名稱、
+//!   2×2 最多兩台各佔一列：純白線性圖示 + 百分比與完整寬度的裝置名稱、
 //!   4×2 為條列（四台以上分兩欄，或一列圓環）；
 //!   4×4 兩台以上比照 Apple 大型「電池」小工具：上排一列圖示圓環（至多四個，環下百分比），
 //!   下方每台裝置一列（圖示 + 名稱、右側狀態文字，與 6×4 狀態行同規則；百分比只在環下）；
 //!   6×4 兩至三台為一列大圖示圓環，每個圓環正下方是百分比、裝置名稱與一行說明
-//!   （充電中／已充飽／電量偏低／剩餘時間／已連線，不寫連線協定），
+//!   （充電中／已充飽／電量偏低／剩餘時間，不寫連線協定；一般狀態留空），
 //!   四台以上為兩列圓環網格（名稱後接狀態）；
 //!   連線協定名稱（BLE、`HID++` 等）在其他版面預設不顯示，僅在 `show_protocol` 開啟時附加；
 //!   有幾台裝置就畫幾個圓環（4×4 圓環列至多四個、清單至多五列），只有完全沒有裝置時才以帶圖示的淡色圓環示意；
@@ -16,8 +16,9 @@
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
 use deskkit_sdk::{
-    FlatNodeKind, FlatUiNode, FrameContext, MaskedTelemetryBatch, SemanticColor, UiNode, Widget,
-    WidgetSize, WirelessDeviceBattery, WirelessDeviceKind, host_open_uri,
+    FlatNodeKind, FlatUiNode, FrameContext, MaskedTelemetryBatch, SPACING_UNIT_DIP, SemanticColor,
+    UiNode, Widget, WidgetSize, WirelessDeviceBattery, WirelessDeviceKind, clean_hardware_name,
+    host_open_uri,
 };
 
 /// 低電量紅色警示門檻百分比（未充電且 `<= 15%`）。
@@ -36,7 +37,6 @@ struct UnifiedDeviceRow {
 enum BatteryStyle {
     Bars,
     Rings,
-    Compact,
 }
 
 /// 電池與連接設備電量整合小工具。
@@ -101,7 +101,6 @@ impl BatteryWidget {
                     "display_style" => {
                         self.style = match val {
                             "rings" => BatteryStyle::Rings,
-                            "compact" => BatteryStyle::Compact,
                             _ => BatteryStyle::Bars,
                         };
                     }
@@ -192,9 +191,9 @@ impl BatteryWidget {
         }
         if self.ac_powered {
             return if self.percent == Some(100) {
-                "已充飽 (AC 供電)".to_string()
+                "已充飽".to_string()
             } else {
-                "充電中 (AC 供電)".to_string()
+                "充電中".to_string()
             };
         }
         match self.remaining_secs {
@@ -265,9 +264,10 @@ impl BatteryWidget {
         }
         if self.show_wireless {
             for dev in &self.wireless_devices {
+                // `(USB cable)` 之類連線贅詞由 `clean_hardware_name` 清洗，名稱只留主名稱。
                 rows.push(UnifiedDeviceRow {
                     icon: Self::wireless_kind_icon(dev.kind),
-                    name: dev.name.clone(),
+                    name: clean_hardware_name(&dev.name),
                     percent: dev.percent,
                     charging: dev.charging,
                     protocol: dev.protocol.clone(),
@@ -372,7 +372,7 @@ impl BatteryWidget {
         children.extend(body);
         UiNode::VStack {
             gap,
-            padding: 16.0,
+            padding: 4.0 * SPACING_UNIT_DIP,
             children,
         }
     }
@@ -417,9 +417,13 @@ impl BatteryWidget {
             .map(Self::empty_ring)
             .collect();
         match size {
-            WidgetSize::Small2x2 => Self::ring_card(vec![Self::empty_ring("battery")], 1, 4.0),
-            WidgetSize::Large4x4 => Self::ring_card(rings, 2, 8.0),
-            WidgetSize::Medium4x2 | WidgetSize::XLarge6x4 => Self::ring_card(rings, 4, 8.0),
+            WidgetSize::Small2x2 => {
+                Self::ring_card(vec![Self::empty_ring("battery")], 1, SPACING_UNIT_DIP)
+            }
+            WidgetSize::Large4x4 => Self::ring_card(rings, 2, 2.0 * SPACING_UNIT_DIP),
+            WidgetSize::Medium4x2 | WidgetSize::XLarge6x4 => {
+                Self::ring_card(rings, 4, 2.0 * SPACING_UNIT_DIP)
+            }
         }
     }
 
@@ -463,45 +467,30 @@ impl BatteryWidget {
         }
     }
 
-    /// 2×2 的單台橫列：左側 32 DIP 狀態色圓形圖示，右側 15 DIP 百分比與一行裝置名稱。
+    /// 2×2 的單台橫列：左側 32 DIP 純白線性圖示（無底色徽章），右側 15 DIP 百分比與一行裝置名稱。
     ///
-    /// 圖示只佔 32 DIP、與文字間距 6 DIP，名稱可用掉右側其餘寬度（約 90 DIP，「Keychron K3 Pro」這類常見長度完整顯示），過長才由引擎以「…」省略。
-    /// 狀態不以文字取代名稱：低電量由圖示轉紅表達，充電中在百分比後加綠色閃電圖示。
+    /// 圖示只佔 32 DIP、與文字間距 4 DIP，名稱可用掉右側其餘寬度（約 90 DIP，「Keychron K3 Pro」這類常見長度完整顯示），過長才由引擎以「…」省略。
+    /// 狀態不以圖示色塊表達：低電量由百分比文字轉紅，充電中在百分比後加綠色閃電圖示。
     fn compact_row(&self, dev: &UnifiedDeviceRow) -> UiNode {
-        let tone = self.tone(dev);
-        let mut percent_row = vec![UiNode::Text {
-            content: format!("{}%", dev.percent),
-            size: 15.0,
-            weight: 600,
-            color: SemanticColor::Primary,
-            tabular_nums: true,
-            ellipsis: false,
-        }];
+        let mut percent_row = vec![self.percent_text(dev, COMPACT_PERCENT_SIZE)];
         if dev.charging {
-            percent_row.push(UiNode::Text {
-                content: "[bolt]".to_string(),
-                size: 12.0,
-                weight: 600,
-                color: SemanticColor::Success,
-                tabular_nums: false,
-                ellipsis: false,
-            });
+            percent_row.push(Self::bolt(12.0));
         }
         percent_row.push(UiNode::Spacer);
         UiNode::HStack {
-            gap: 6.0,
+            gap: SPACING_UNIT_DIP,
             padding: 0.0,
             children: vec![
                 UiNode::Image {
-                    asset_id: format!("icon:{}:{tone}@{COMPACT_ICON_DIP}", dev.icon),
-                    corner_radius: 16.0,
+                    asset_id: format!("icon:{}:secondary:plain@{COMPACT_ICON_DIP}", dev.icon),
+                    corner_radius: 0.0,
                 },
                 UiNode::VStack {
                     gap: 0.0,
                     padding: 0.0,
                     children: vec![
                         UiNode::HStack {
-                            gap: 4.0,
+                            gap: SPACING_UNIT_DIP,
                             padding: 0.0,
                             children: percent_row,
                         },
@@ -514,12 +503,12 @@ impl BatteryWidget {
 
     /// 2×2：標題下，單一裝置為一個大圓環；多台時只顯示電量最低的兩台，各佔一列。
     ///
-    /// 超過兩台時不悄悄省略：末列下方緊貼一行 11 DIP 次要色「+N 台」，告知還有幾台未列出。
+    /// 超過兩台時不悄悄省略：末列下方緊貼一行 11 DIP 第三層輔助色「+N 台」，告知還有幾台未列出。
     fn render_small_2x2(&self) -> UiNode {
         let rows = self.collect_unified_rows();
         match rows.as_slice() {
             [] => Self::render_empty(WidgetSize::Small2x2),
-            [only] => Self::ring_card(vec![self.full_ring(only)], 1, 6.0),
+            [only] => Self::ring_card(vec![self.full_ring(only)], 1, 2.0 * SPACING_UNIT_DIP),
             _ => {
                 // 標題與兩列之間以彈性間隔均分，末列（含「+N 台」）貼齊下緣內距
                 let hidden = rows.len().saturating_sub(SMALL_MAX_ROWS);
@@ -528,11 +517,11 @@ impl BatteryWidget {
                     body.push(UiNode::Spacer);
                     if index + 1 == SMALL_MAX_ROWS && hidden > 0 {
                         body.push(UiNode::VStack {
-                            gap: 2.0,
+                            gap: SPACING_UNIT_DIP,
                             padding: 0.0,
                             children: vec![
                                 self.compact_row(dev),
-                                UiNode::caption(format!("+{hidden} 台"), 11.0, true),
+                                UiNode::tertiary_caption(format!("+{hidden} 台")),
                             ],
                         });
                     } else {
@@ -569,7 +558,7 @@ impl BatteryWidget {
                 size: 12.0,
                 weight: 500,
                 color: if dev.icon == "laptop" && !dev.charging {
-                    SemanticColor::Secondary
+                    SemanticColor::Tertiary
                 } else {
                     self.row_color(dev.percent, dev.charging)
                 },
@@ -591,13 +580,13 @@ impl BatteryWidget {
         }
         if self.style == BatteryStyle::Rings {
             let rings: Vec<UiNode> = rows.iter().take(4).map(|d| self.mini_ring(d)).collect();
-            return Self::ring_card(rings, 4, 8.0);
+            return Self::ring_card(rings, 4, 2.0 * SPACING_UNIT_DIP);
         }
         if let [only] = rows.as_slice() {
             // 單一裝置：左側圓環、右側名稱與明細，避免一條進度條孤懸。
             // 圓環直接放在橫列內，橫列才會撐滿標題以下的高度（圓環隨之放大）
             let body = UiNode::HStack {
-                gap: 16.0,
+                gap: 4.0 * SPACING_UNIT_DIP,
                 padding: 0.0,
                 children: vec![
                     UiNode::RingGauge {
@@ -607,13 +596,13 @@ impl BatteryWidget {
                         color: self.row_color(only.percent, only.charging),
                     },
                     UiNode::VStack {
-                        gap: 3.0,
+                        gap: SPACING_UNIT_DIP,
                         padding: 0.0,
                         children: self.single_device_info(only),
                     },
                 ],
             };
-            return Self::titled_card(6.0, vec![body]);
+            return Self::titled_card(2.0 * SPACING_UNIT_DIP, vec![body]);
         }
         let shown = &rows[..rows.len().min(6)];
         let with_detail = self.show_protocol || shown.len() <= 2;
@@ -625,19 +614,23 @@ impl BatteryWidget {
         };
         if shown.len() <= 3 {
             // 三列時剛好排滿卡片高度；兩列時放寬列距
-            let gap = if shown.len() == 3 { 6.0 } else { 16.0 };
+            let gap = if shown.len() == 3 {
+                2.0 * SPACING_UNIT_DIP
+            } else {
+                4.0 * SPACING_UNIT_DIP
+            };
             return Self::titled_card(gap, bars(shown));
         }
         let (left, right) = shown.split_at(shown.len().div_ceil(2));
         let column = |devices: &[UnifiedDeviceRow]| UiNode::VStack {
-            gap: 6.0,
+            gap: 2.0 * SPACING_UNIT_DIP,
             padding: 0.0,
             children: bars(devices),
         };
         Self::titled_card(
-            6.0,
+            2.0 * SPACING_UNIT_DIP,
             vec![UiNode::HStack {
-                gap: 16.0,
+                gap: 4.0 * SPACING_UNIT_DIP,
                 padding: 0.0,
                 children: vec![column(left), column(right)],
             }],
@@ -696,7 +689,7 @@ impl BatteryWidget {
             gap: 0.0,
             padding: 0.0,
             children: vec![UiNode::HStack {
-                gap: 3.0,
+                gap: SPACING_UNIT_DIP,
                 padding: 0.0,
                 children,
             }],
@@ -706,8 +699,8 @@ impl BatteryWidget {
     /// 6×4 兩至三台版面圓環下方的第二行說明（4×4 清單列右側的狀態文字也用同一套規則），
     /// 只使用已有的資料、不寫連線協定等工程用語：
     /// 充電中為「充電中」（電量 100% 時為「已充飽」）、電量偏低為「電量偏低」；
-    /// 其餘本機有系統回報的剩餘時間時顯示「剩餘 X 小時 Y 分」（沒有時為空字串，不虛構），
-    /// 無線週邊顯示「已連線」。
+    /// 其餘本機有系統回報的剩餘時間時顯示「剩餘 X 小時 Y 分」（沒有時為空字串，不虛構）。
+    /// 一般狀態的無線週邊留空：狀態已由圓環／圖示色與閃電圖示表達，不再重複文字。
     fn trio_detail(&self, dev: &UnifiedDeviceRow) -> String {
         let host = dev.icon == "laptop";
         if dev.charging {
@@ -726,7 +719,7 @@ impl BatteryWidget {
                 _ => String::new(),
             };
         }
-        "已連線".to_string()
+        String::new()
     }
 
     /// 圓環下方的置中裝置名稱（12 DIP 次要色）。
@@ -741,13 +734,13 @@ impl BatteryWidget {
         }
     }
 
-    /// 6×4 名稱下方的置中說明行（11 DIP 次要色，見 [`Self::trio_detail`]；沒有說明時為空行）。
+    /// 6×4 名稱下方的置中說明行（11 DIP 第三層輔助色，見 [`Self::trio_detail`]；沒有說明時為空行）。
     fn trio_detail_text(&self, dev: &UnifiedDeviceRow) -> UiNode {
         UiNode::Text {
             content: format!("[center]{}", self.trio_detail(dev)),
             size: TRIO_DETAIL_SIZE,
             weight: 500,
-            color: SemanticColor::Secondary,
+            color: SemanticColor::Tertiary,
             tabular_nums: true,
             ellipsis: true,
         }
@@ -833,27 +826,18 @@ impl BatteryWidget {
             + 2.0 * XLARGE_TRIO_GAP
     }
 
-    /// 4×4 清單列左側圖示的狀態色調（與 2×2 橫列圖示相同的語意）。
-    fn tone(&self, dev: &UnifiedDeviceRow) -> &'static str {
-        match self.row_color(dev.percent, dev.charging) {
-            SemanticColor::Danger => "danger",
-            SemanticColor::Warning => "warning",
-            _ => "success",
-        }
-    }
-
     /// 4×4 清單的一列（列高 [`LARGE_ROW_ICON_DIP`]，列距 [`LARGE_ROW_GAP`]，列距即列間分隔）：
-    /// 左為狀態色圓形裝置圖示與 13 DIP 裝置名稱（放不下由引擎以省略號截斷），
+    /// 左為純白線性裝置圖示與 13 DIP 裝置名稱（放不下由引擎以省略號截斷），
     /// 右為 12 DIP 狀態文字（與 6×4 狀態行同一套規則與字詞，見 [`Self::trio_detail`]）：
     /// 百分比已寫在上排圓環下方，清單不再重複。電量偏低依 [`Self::row_color`] 上警示色，
-    /// 其餘為次要色；沒有可說明的狀態時（本機沒有系統回報的剩餘時間）右側留空。
+    /// 其餘為第三層輔助色；沒有可說明的狀態時右側留空。
     fn large_list_row(&self, dev: &UnifiedDeviceRow) -> UiNode {
         let status = self.trio_detail(dev);
         let low = !dev.charging && dev.percent <= self.low_battery_warn;
         let mut children = vec![
             UiNode::Image {
-                asset_id: format!("icon:{}:{}@{LARGE_ROW_ICON_DIP}", dev.icon, self.tone(dev)),
-                corner_radius: f32::from(LARGE_ROW_ICON_DIP) / 2.0,
+                asset_id: format!("icon:{}:secondary:plain@{LARGE_ROW_ICON_DIP}", dev.icon),
+                corner_radius: 0.0,
             },
             UiNode::Text {
                 content: dev.name.clone(),
@@ -873,14 +857,14 @@ impl BatteryWidget {
                 color: if low {
                     self.row_color(dev.percent, dev.charging)
                 } else {
-                    SemanticColor::Secondary
+                    SemanticColor::Tertiary
                 },
                 tabular_nums: true,
                 ellipsis: false,
             });
         }
         UiNode::HStack {
-            gap: 8.0,
+            gap: 2.0 * SPACING_UNIT_DIP,
             padding: 0.0,
             children,
         }
@@ -966,7 +950,7 @@ impl BatteryWidget {
         let rows = self.collect_unified_rows();
         match rows.as_slice() {
             [] => Self::render_empty(WidgetSize::Large4x4),
-            [only] => Self::ring_card(vec![self.full_ring(only)], 1, 8.0),
+            [only] => Self::ring_card(vec![self.full_ring(only)], 1, 2.0 * SPACING_UNIT_DIP),
             _ => self.render_large_list(&rows),
         }
     }
@@ -993,17 +977,21 @@ impl BatteryWidget {
         // 圓環列吸收標題以下的全部高度，而圓環與其下名稱整組畫在列高正中，
         // 因此整組在標題下方的剩餘區域內垂直置中
         Self::titled_card(
-            if columns == shown.len() { 8.0 } else { 16.0 },
+            if columns == shown.len() {
+                2.0 * SPACING_UNIT_DIP
+            } else {
+                4.0 * SPACING_UNIT_DIP
+            },
             Self::ring_rows(rings, columns, XLARGE_RING_GAP),
         )
     }
 }
 
 /// 卡片內距 (DIP)。
-const CARD_PADDING: f32 = 16.0;
+const CARD_PADDING: f32 = 4.0 * SPACING_UNIT_DIP;
 
 /// 6×4 兩至三台版面圓環之間、文字格線欄與列之間的間距 (DIP)。
-const XLARGE_TRIO_GAP: f32 = 2.0;
+const XLARGE_TRIO_GAP: f32 = SPACING_UNIT_DIP;
 
 /// 6×4 兩至三台版面的圓環直徑上限 (DIP)。
 const TRIO_RING_MAX_DIP: f32 = 120.0;
@@ -1018,7 +1006,7 @@ const TRIO_NAME_SIZE: f32 = 12.0;
 const TRIO_DETAIL_SIZE: f32 = 11.0;
 
 /// 6×4 兩至三台版面根直欄的列距 (DIP)：標題、圓環列與文字之間。
-const TRIO_STACK_GAP: f32 = 6.0;
+const TRIO_STACK_GAP: f32 = 2.0 * SPACING_UNIT_DIP;
 
 /// 彈性間隔的伸展係數：遠大於圓環列、文字格線與清單的 1，
 /// 剩餘高度幾乎全部由彈性間隔（與 6×4 兩至三台的圓環列）分配，文字緊貼圓環下方。
@@ -1027,21 +1015,21 @@ const SPACER_GROW: f32 = 1_000.0;
 /// 4×4 圓環列最多的圓環數。
 const LARGE_MAX_RINGS: usize = 4;
 
-/// 4×4 清單最多的列數：五列（含列距約 164 DIP）加上標題與圓環組，仍放得進 304 DIP 內容高度。
+/// 4×4 清單最多的列數：五列（5×28＋4×8＝172 DIP）加上標題與圓環組，仍放得進 304 DIP 內容高度。
 const LARGE_MAX_ROWS: usize = 5;
 
 /// 4×4 圓環之間（以及百分比格線欄之間）的間距 (DIP)：
 /// 內容寬 304 DIP 排四個圓環時每欄恰為 64 DIP（引擎圓環最小寬度）。
-const LARGE_RING_GAP: f32 = 16.0;
+const LARGE_RING_GAP: f32 = 4.0 * SPACING_UNIT_DIP;
 
 /// 4×4 圓環下方百分比的字級 (DIP)。
 const LARGE_RING_PERCENT_SIZE: f32 = 15.0;
 
-/// 4×4 清單列左側圓形圖示的邊長 (DIP)，也就是清單的列高。
+/// 4×4 清單列左側裝置圖示的邊長 (DIP)，也就是清單的列高。
 const LARGE_ROW_ICON_DIP: u8 = 28;
 
-/// 4×4 清單列之間的間距 (DIP)：列高 28 + 列距 6，列距約 34 DIP。
-const LARGE_ROW_GAP: f32 = 6.0;
+/// 4×4 清單列之間的間距 (DIP)：列高 28 + 列距 8，列距約 36 DIP。
+const LARGE_ROW_GAP: f32 = 2.0 * SPACING_UNIT_DIP;
 
 /// 4×4 清單列的名稱字級 (DIP)。
 const LARGE_ROW_TEXT_SIZE: f32 = 13.0;
@@ -1050,7 +1038,7 @@ const LARGE_ROW_TEXT_SIZE: f32 = 13.0;
 const LARGE_ROW_STATUS_SIZE: f32 = 12.0;
 
 /// 4×4 兩台以上版面根直欄的列距 (DIP)。
-const LARGE_STACK_GAP: f32 = 4.0;
+const LARGE_STACK_GAP: f32 = SPACING_UNIT_DIP;
 
 /// 4×4 標題與圓環列之間看得見的額外留白 (DIP)：標題字形下方的行距約 3 DIP、
 /// 圓環外緣距版面方框約 1 DIP；計算上下留白相等時從標題下的間隔扣除。
@@ -1063,12 +1051,15 @@ const RING_MIN_DIP: f32 = 64.0;
 const LINE_HEIGHT: f32 = 1.35;
 
 /// 6×4 圓環之間的水平間距 (DIP)。
-const XLARGE_RING_GAP: f32 = 20.0;
+const XLARGE_RING_GAP: f32 = 5.0 * SPACING_UNIT_DIP;
 
-/// 2×2 橫列左側圓形圖示的邊長 (DIP)。
+/// 2×2 橫列左側裝置圖示的邊長 (DIP)。
 const COMPACT_ICON_DIP: u8 = 32;
 
-/// 2×2 最多列出的裝置數；其餘以末列下方的「+N 台」次要小字告知。
+/// 2×2 橫列百分比的字級 (DIP)。
+const COMPACT_PERCENT_SIZE: f32 = 15.0;
+
+/// 2×2 最多列出的裝置數；其餘以末列下方的「+N 台」第三層輔助色小字告知。
 const SMALL_MAX_ROWS: usize = 2;
 
 impl Widget for BatteryWidget {
@@ -1243,7 +1234,7 @@ mod tests {
         )));
 
         // 2x2：三台裝置只顯示電量最低的兩台（12% 滑鼠、15% 耳機），各一列：
-        // 狀態色圓形圖示（不用圓環，名稱才有寬度）+ 百分比 + 完整裝置名稱
+        // 純白線性圖示（不用圓環，名稱才有寬度）+ 百分比 + 完整裝置名稱
         let small_ctx = FrameContext::for_size(WidgetSize::Small2x2, ThemeMode::Dark, 1.0);
         let small_nodes = widget.on_render(&small_ctx).to_flat_nodes();
         let icons: Vec<&str> = small_nodes
@@ -1253,7 +1244,13 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(icons, ["icon:mouse:danger@32", "icon:headset:success@32"]);
+        assert_eq!(
+            icons,
+            [
+                "icon:mouse:secondary:plain@32",
+                "icon:headset:secondary:plain@32"
+            ]
+        );
         assert!(
             !small_nodes
                 .iter()
@@ -1277,7 +1274,7 @@ mod tests {
                 ("15%", 15.0),
                 ("[bolt]", 12.0),
                 ("WH-1000XM5", 11.0),
-                // 第三台（90% 本機）不悄悄省略：末列下方以次要小字告知
+                // 第三台（90% 本機）不悄悄省略：末列下方以第三層輔助色小字告知
                 ("+1 台", 11.0)
             ]
         );
@@ -1323,8 +1320,8 @@ mod tests {
         assert_large_list_styles(&large_nodes, 3);
     }
 
-    /// 4×4 兩台以上：圓環列與百分比格線欄數相同（`rings` 個）；清單列左側為 28 DIP 狀態色圓形圖示，
-    /// 名稱 13 DIP 主色可省略號截斷、右側 12 DIP 狀態文字（電量偏低為警示紅、其餘次要色）；
+    /// 4×4 兩台以上：圓環列與百分比格線欄數相同（`rings` 個）；清單列左側為 28 DIP 純白線性圖示，
+    /// 名稱 13 DIP 主色可省略號截斷、右側 12 DIP 狀態文字（電量偏低為警示紅、其餘第三層輔助色）；
     /// 根直欄的彈性間隔伸展係數遠大於其他子節點（剩餘高度分給間隔，上下留白相等）。
     fn assert_large_list_styles(nodes: &[deskkit_sdk::FlatUiNode], rings: usize) {
         let style_of = |wanted: &str, size: f32| {
@@ -1346,14 +1343,14 @@ mod tests {
             style_of("12%", LARGE_RING_PERCENT_SIZE),
             Some((600, SemanticColor::Danger, false))
         );
-        // 清單右側為 12 DIP 狀態文字（百分比只在環下）：電量偏低為警示色，其餘次要色
+        // 清單右側為 12 DIP 狀態文字（百分比只在環下）：電量偏低為警示色，其餘第三層輔助色
         assert_eq!(
             style_of("電量偏低", LARGE_ROW_STATUS_SIZE),
             Some((500, SemanticColor::Danger, false))
         );
         assert_eq!(
             style_of("充電中", LARGE_ROW_STATUS_SIZE),
-            Some((500, SemanticColor::Secondary, false))
+            Some((500, SemanticColor::Tertiary, false))
         );
         assert_eq!(style_of("12%", LARGE_ROW_TEXT_SIZE), None);
         assert_eq!(
@@ -1369,7 +1366,10 @@ mod tests {
             .collect();
         assert_eq!(
             &icons[..2],
-            ["icon:mouse:danger@28", "icon:headset:success@28"]
+            [
+                "icon:mouse:secondary:plain@28",
+                "icon:headset:secondary:plain@28"
+            ]
         );
         let ring_count = nodes
             .iter()
@@ -1415,7 +1415,7 @@ mod tests {
     }
 
     /// 兩至三台版面：百分比 17 / 600（低電量紅、其餘主色），閃電為綠色，
-    /// 名稱 12 DIP 次要色且可省略號截斷；文字格線欄數與圓環數相同。
+    /// 名稱 12 DIP 次要色且可省略號截斷、說明 11 DIP 第三層輔助色；文字格線欄數與圓環數相同。
     fn assert_trio_styles(nodes: &[deskkit_sdk::FlatUiNode]) {
         let style_of = |wanted: &str| {
             nodes.iter().find_map(|n| match &n.kind {
@@ -1445,6 +1445,10 @@ mod tests {
         assert_eq!(
             style_of("[center]WH-1000XM5"),
             Some((12.0, 500, SemanticColor::Secondary, true))
+        );
+        assert_eq!(
+            style_of("[center]電量偏低"),
+            Some((11.0, 500, SemanticColor::Tertiary, true))
         );
         let rings = nodes
             .iter()
@@ -1726,7 +1730,7 @@ mod tests {
         );
         assert!(xl_nodes.iter().any(|n| matches!(
             &n.kind,
-            FlatNodeKind::Text { content, size, color: SemanticColor::Secondary, .. }
+            FlatNodeKind::Text { content, size, color: SemanticColor::Tertiary, .. }
                 if content == "[center]電量偏低" && (*size - 11.0).abs() < 0.01
         )));
         assert_trio_styles(&xl_nodes);
@@ -1808,10 +1812,10 @@ mod tests {
         );
     }
 
-    /// 6×4 兩至三台的說明行：一般電量的無線週邊顯示「已連線」（不寫連線協定），
+    /// 6×4 兩至三台的說明行：一般電量的無線週邊留空（狀態已由圓環色表達，不寫連線協定），
     /// 本機有系統回報的剩餘時間才顯示，充電中且 100% 為「已充飽」；4×4 清單列右側同一套字詞。
     #[test]
-    fn xlarge_trio_detail_line_says_connected_and_remaining_time() {
+    fn xlarge_trio_detail_line_shows_remaining_time_only() {
         let mut widget = BatteryWidget::default();
         let mut batch = sample_batch();
         batch.battery = Some(BatterySnapshot {
@@ -1849,11 +1853,11 @@ mod tests {
             .collect();
         assert_eq!(
             details,
-            [
-                "[center]已連線",
-                "[center]已連線",
-                "[center]剩餘 2 小時 5 分"
-            ]
+            ["[center]", "[center]", "[center]剩餘 2 小時 5 分"]
+        );
+        assert!(
+            !texts_of(&xl).iter().any(|t| t.contains("已連線")),
+            "一般狀態不該再寫「已連線」"
         );
         // 充電中且 100% 為「已充飽」
         let mut full = batch.clone();
@@ -1883,13 +1887,44 @@ mod tests {
                 "100%",
                 "[bolt]",
                 "MX Master 3S",
-                "已連線",
                 "本機",
                 "剩餘 2 小時 5 分",
                 "AirPods Pro",
                 "已充飽"
             ]
         );
+    }
+
+    /// 連線／協定贅詞（`(USB cable)` 等後綴）由 `clean_hardware_name` 清洗，
+    /// 卡面只顯示主名稱，任何尺寸都不殘留贅詞。
+    #[test]
+    fn device_names_are_cleaned_of_connection_noise() {
+        let mut widget = BatteryWidget::default();
+        let mut batch = sample_batch();
+        batch.wireless_devices = Some(vec![WirelessDeviceBattery {
+            name: "Rapoo VT9 PRO (USB cable)".to_string(),
+            kind: WirelessDeviceKind::Mouse,
+            percent: 55,
+            charging: false,
+            protocol: "HID".to_string(),
+        }]);
+        assert!(widget.on_telemetry(&batch));
+        let flat = widget
+            .on_render(&FrameContext::for_size(
+                WidgetSize::Medium4x2,
+                ThemeMode::Dark,
+                1.0,
+            ))
+            .to_flat_nodes();
+        let labels: Vec<&str> = flat
+            .iter()
+            .filter_map(|n| match &n.kind {
+                FlatNodeKind::ProgressBar { label, .. } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.contains(&"[mouse] Rapoo VT9 PRO"));
+        assert!(labels.iter().all(|l| !l.contains("USB cable")));
     }
 
     #[test]

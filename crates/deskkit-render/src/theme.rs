@@ -1,6 +1,6 @@
-//! macOS Sonoma / Sequoia 風格淺色 / 深色 / 桌布取色（Tinted）/ 高對比無障礙（HighContrast）視覺調色盤。
+//! Quiet Glass 淺色 / 深色 / 桌布取色（Tinted）/ 高對比無障礙（HighContrast）視覺調色盤。
 //!
-//! 色彩數值對齊 Apple Human Interface Guidelines（macOS System Colors）與毛玻璃高光折射層次。
+//! 色彩數值對齊 Quiet Glass 設計語言規範（`docs/DESIGN_LANGUAGE.md`）與 Apple Human Interface Guidelines。
 
 #![forbid(unsafe_code)]
 
@@ -8,18 +8,18 @@ use deskkit_common::{ColorRgba, SemanticColor, ThemeMode, WidgetToneConfig, hsl_
 
 use crate::manager_center::HighContrastPalette;
 
-/// 小工具卡片調色盤（涵蓋毛玻璃材質、邊緣折射高光、按鈕三態與全語意色彩）。
+/// 小工具卡片調色盤（涵蓋毛玻璃材質、方向性切邊與頂部內高光、Elevated 按鈕三態與全語意色彩）。
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
     /// 卡片材質著色層（疊於自模糊桌布之上，決定玻璃的明度與通透度）
     pub surface_bg: ColorRgba,
     /// 無桌布降級時的近不透明基底
     pub surface_bg_fallback: ColorRgba,
-    /// 卡片頂部鏡面柔光起始色（向下衰減至透明）
+    /// 卡片頂部 1 DIP 極細內高光（模擬 `inset 0 1px 0 0 rgba(255,255,255,0.14)`）
     pub surface_top_sheen: ColorRgba,
-    /// 內緣折射高光（頂部）
+    /// 方向性玻璃切邊（頂部高光起始色）
     pub surface_border: ColorRgba,
-    /// 內緣折射高光（下半部衰減後）
+    /// 方向性玻璃切邊（底部衰減終點色）
     pub surface_border_bottom: ColorRgba,
     /// 外緣陰影髮絲線（確保卡片在亮色桌布上輪廓清晰）
     pub surface_edge_shadow: ColorRgba,
@@ -27,26 +27,28 @@ pub struct ThemePalette {
     pub shadow_alpha: f32,
     /// 卡片內極細分隔線
     pub separator: ColorRgba,
-    /// 按鈕膠囊靜止底色
+    /// 按鈕膠囊靜止底色（Elevated 容器底槽）
     pub button_bg: ColorRgba,
     /// 按鈕膠囊懸停底色
     pub button_hover_bg: ColorRgba,
     /// 按鈕膠囊按壓底色
     pub button_pressed_bg: ColorRgba,
+    /// 按鈕膠囊頂部極細微高光（一般主題供 Elevated 按鈕立體折射，高對比為透明）
+    pub button_top_highlight: ColorRgba,
     /// 按鈕膠囊描邊（一般主題為透明，僅高對比模式啟用）
     pub button_border: ColorRgba,
-    /// 主文字色
+    /// 主文字色（四層純白階梯第一層）
     pub text_primary: ColorRgba,
-    /// 次要說明文字色
+    /// 次要說明文字色（四層純白階梯第二層）
     pub text_secondary: ColorRgba,
-    /// 第三層次要文字色（Apple tertiaryLabel，用於弱化輔助標註）
+    /// 第三層次要文字色（單位、時間戳、弱化輔助標註）
     pub text_tertiary: ColorRgba,
-    /// 中性軌道色（進度條底軌）
+    /// 中性軌道色（第四層純白階梯：圓環與進度條底軌）
     pub gauge_track: ColorRgba,
-    /// 圓環儀表底軌相對於語意色的透明度倍率
-    pub gauge_track_tint_alpha: f32,
     /// 強調色（Apple System Blue）
     pub accent: ColorRgba,
+    /// 強調色漸層高光（Apple Blue Highlight，Dark `#5AC8FA` / Light `#32ADE6`）
+    pub accent_highlight: ColorRgba,
     /// 正常 / 良好（Apple System Green）
     pub success: ColorRgba,
     /// 警戒（Apple System Orange）
@@ -55,6 +57,10 @@ pub struct ThemePalette {
     pub danger: ColorRgba,
     /// 紫色（Apple System Purple）
     pub purple: ColorRgba,
+    /// 內建擴充色：青藍（Cyan，Dark `#64D2FF` / Light `#32ADE6`，用於天氣雨滴、冷溫標與網路次線）
+    pub cyan: ColorRgba,
+    /// 內建擴充色：亮黃（Yellow，Dark `#FFD60A` / Light `#FFCC00`，用於太陽、閃電與暖溫標）
+    pub yellow: ColorRgba,
     /// 是否為系統高對比模式（進度條改以實線外框軌道取代雙飽和實心色）
     pub high_contrast: bool,
     /// 動態全玻璃（低不透明度）模式下的文字輕量對比微陰影強度（`0.0` = 停用，高對比恆為 `0.0`）
@@ -69,63 +75,73 @@ impl ThemePalette {
     }
 
     /// 依主題模式與選配桌布主色調（供 `ThemeMode::Tinted` 動態取色）產出調色盤。
+    ///
+    /// 四種主題（Light / Dark / Tinted / HighContrast）各一組完整 Quiet Glass Token，
+    /// 行數略超 `too_many_lines` 上限屬單表列舉性質，沿用 [`Self::for_mode`] 同源結構不另拆函式。
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub const fn for_mode_with_tint(mode: ThemeMode, wallpaper_tint: Option<ColorRgba>) -> Self {
         const CLEAR: ColorRgba = ColorRgba::new(0.0, 0.0, 0.0, 0.0);
         match mode {
             ThemeMode::Light => Self {
-                // Apple 毛玻璃預設通透度（0.86）：自模糊桌布柔和透色，同時保持深色文字高對比
-                surface_bg: ColorRgba::new(0.985, 0.988, 0.995, 0.86),
+                // Quiet Glass 淺色通透霧白（0.72）：柔和透出模糊桌布，同時維持深墨文字高對比
+                surface_bg: ColorRgba::new(0.985, 0.988, 0.995, 0.72),
                 surface_bg_fallback: ColorRgba::new(0.965, 0.968, 0.978, 0.90),
-                surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
+                surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.55),
                 surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.82),
                 surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.44),
                 surface_edge_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.05),
-                shadow_alpha: 0.18,
+                shadow_alpha: 0.16,
 
-                separator: ColorRgba::new(0.235, 0.235, 0.263, 0.14),
+                separator: ColorRgba::new(60.0 / 255.0, 60.0 / 255.0, 67.0 / 255.0, 0.10),
                 button_bg: ColorRgba::new(0.46, 0.46, 0.50, 0.12),
                 button_hover_bg: ColorRgba::new(0.46, 0.46, 0.50, 0.22),
                 button_pressed_bg: ColorRgba::new(0.46, 0.46, 0.50, 0.32),
+                button_top_highlight: ColorRgba::new(1.0, 1.0, 1.0, 0.50),
                 button_border: CLEAR,
                 text_primary: ColorRgba::new(0.0, 0.0, 0.0, 0.88),
-                text_secondary: ColorRgba::new(0.235, 0.235, 0.263, 0.78),
-                text_tertiary: ColorRgba::new(0.235, 0.235, 0.263, 0.52),
-                gauge_track: ColorRgba::new(0.46, 0.46, 0.50, 0.16),
-                gauge_track_tint_alpha: 0.20,
-                accent: ColorRgba::new(0.0, 0.478, 1.0, 1.0),
-                success: ColorRgba::new(0.204, 0.78, 0.349, 1.0),
-                warning: ColorRgba::new(1.0, 0.584, 0.0, 1.0),
-                danger: ColorRgba::new(1.0, 0.231, 0.188, 1.0),
-                purple: ColorRgba::new(0.686, 0.322, 0.871, 1.0),
+                text_secondary: ColorRgba::new(60.0 / 255.0, 60.0 / 255.0, 67.0 / 255.0, 0.78),
+                text_tertiary: ColorRgba::new(60.0 / 255.0, 60.0 / 255.0, 67.0 / 255.0, 0.52),
+                gauge_track: ColorRgba::new(60.0 / 255.0, 60.0 / 255.0, 67.0 / 255.0, 0.14),
+                accent: ColorRgba::new(0.0, 122.0 / 255.0, 1.0, 1.0),
+                accent_highlight: ColorRgba::new(50.0 / 255.0, 173.0 / 255.0, 230.0 / 255.0, 1.0),
+                success: ColorRgba::new(52.0 / 255.0, 199.0 / 255.0, 89.0 / 255.0, 1.0),
+                warning: ColorRgba::new(1.0, 149.0 / 255.0, 0.0, 1.0),
+                danger: ColorRgba::new(1.0, 59.0 / 255.0, 48.0 / 255.0, 1.0),
+                purple: ColorRgba::new(175.0 / 255.0, 82.0 / 255.0, 222.0 / 255.0, 1.0),
+                cyan: ColorRgba::new(50.0 / 255.0, 173.0 / 255.0, 230.0 / 255.0, 1.0),
+                yellow: ColorRgba::new(1.0, 204.0 / 255.0, 0.0, 1.0),
                 high_contrast: false,
                 text_shadow_alpha: 0.0,
             },
             ThemeMode::Dark => Self {
-                // Apple 深色毛玻璃預設通透度（0.84）與微弱鏡面內緣高光，透出後方柔和桌布氛圍
-                surface_bg: ColorRgba::new(0.11, 0.114, 0.128, 0.84),
-                surface_bg_fallback: ColorRgba::new(0.11, 0.114, 0.128, 0.88),
-                surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.075),
-                surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.18),
-                surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.06),
+                // Quiet Glass 深色毛玻璃基底 rgba(24, 26, 34, 0.52)，搭配方向性切邊 0.22→0.04 與頂部 1px 內高光 0.14
+                surface_bg: ColorRgba::new(24.0 / 255.0, 26.0 / 255.0, 34.0 / 255.0, 0.52),
+                surface_bg_fallback: ColorRgba::new(24.0 / 255.0, 26.0 / 255.0, 34.0 / 255.0, 0.86),
+                surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
+                surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.22),
+                surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.04),
                 surface_edge_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.36),
-                shadow_alpha: 0.30,
+                shadow_alpha: 0.24,
 
-                separator: ColorRgba::new(1.0, 1.0, 1.0, 0.11),
-                button_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.12),
-                button_hover_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.20),
-                button_pressed_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.30),
+                separator: ColorRgba::new(1.0, 1.0, 1.0, 0.08),
+                button_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.08),
+                button_hover_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
+                button_pressed_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.20),
+                button_top_highlight: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
                 button_border: CLEAR,
                 text_primary: ColorRgba::new(1.0, 1.0, 1.0, 0.96),
-                text_secondary: ColorRgba::new(0.92, 0.92, 0.96, 0.64),
-                text_tertiary: ColorRgba::new(0.92, 0.92, 0.96, 0.42),
-                gauge_track: ColorRgba::new(1.0, 1.0, 1.0, 0.13),
-                gauge_track_tint_alpha: 0.28,
-                accent: ColorRgba::new(0.039, 0.518, 1.0, 1.0),
-                success: ColorRgba::new(0.188, 0.82, 0.345, 1.0),
-                warning: ColorRgba::new(1.0, 0.624, 0.039, 1.0),
-                danger: ColorRgba::new(1.0, 0.271, 0.227, 1.0),
-                purple: ColorRgba::new(0.749, 0.353, 0.949, 1.0),
+                text_secondary: ColorRgba::new(1.0, 1.0, 1.0, 0.62),
+                text_tertiary: ColorRgba::new(1.0, 1.0, 1.0, 0.38),
+                gauge_track: ColorRgba::new(1.0, 1.0, 1.0, 0.12),
+                accent: ColorRgba::new(10.0 / 255.0, 132.0 / 255.0, 1.0, 1.0),
+                accent_highlight: ColorRgba::new(90.0 / 255.0, 200.0 / 255.0, 250.0 / 255.0, 1.0),
+                success: ColorRgba::new(48.0 / 255.0, 209.0 / 255.0, 88.0 / 255.0, 1.0),
+                warning: ColorRgba::new(1.0, 159.0 / 255.0, 10.0 / 255.0, 1.0),
+                danger: ColorRgba::new(1.0, 69.0 / 255.0, 58.0 / 255.0, 1.0),
+                purple: ColorRgba::new(191.0 / 255.0, 90.0 / 255.0, 242.0 / 255.0, 1.0),
+                cyan: ColorRgba::new(100.0 / 255.0, 210.0 / 255.0, 1.0, 1.0),
+                yellow: ColorRgba::new(1.0, 214.0 / 255.0, 10.0 / 255.0, 1.0),
                 high_contrast: false,
                 text_shadow_alpha: 0.0,
             },
@@ -137,27 +153,30 @@ impl ThemePalette {
                 Self {
                     surface_bg: ColorRgba::new(bg_r, bg_g, bg_b, 0.50),
                     surface_bg_fallback: ColorRgba::new(bg_r, bg_g, bg_b, 0.90),
-                    surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.09),
+                    surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.20),
                     surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.30),
-                    surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.08),
+                    surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.06),
                     surface_edge_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.26),
-                    shadow_alpha: 0.30,
+                    shadow_alpha: 0.24,
 
-                    separator: ColorRgba::new(1.0, 1.0, 1.0, 0.11),
-                    button_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.13),
-                    button_hover_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.21),
-                    button_pressed_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.31),
+                    separator: ColorRgba::new(1.0, 1.0, 1.0, 0.09),
+                    button_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.10),
+                    button_hover_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.16),
+                    button_pressed_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.24),
+                    button_top_highlight: ColorRgba::new(1.0, 1.0, 1.0, 0.18),
                     button_border: CLEAR,
                     text_primary: ColorRgba::new(1.0, 1.0, 1.0, 0.95),
-                    text_secondary: ColorRgba::new(0.92, 0.93, 0.97, 0.66),
-                    text_tertiary: ColorRgba::new(0.92, 0.93, 0.97, 0.44),
-                    gauge_track: ColorRgba::new(1.0, 1.0, 1.0, 0.16),
-                    gauge_track_tint_alpha: 0.24,
+                    text_secondary: ColorRgba::new(1.0, 1.0, 1.0, 0.66),
+                    text_tertiary: ColorRgba::new(1.0, 1.0, 1.0, 0.44),
+                    gauge_track: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
                     accent: ColorRgba::new(0.95, 0.96, 0.99, 0.95),
+                    accent_highlight: ColorRgba::new(0.86, 0.95, 1.0, 0.96),
                     success: ColorRgba::new(0.80, 0.96, 0.85, 0.94),
                     warning: ColorRgba::new(0.99, 0.90, 0.72, 0.94),
                     danger: ColorRgba::new(0.99, 0.76, 0.76, 0.94),
                     purple: ColorRgba::new(0.90, 0.80, 0.99, 0.94),
+                    cyan: ColorRgba::new(0.78, 0.94, 1.0, 0.94),
+                    yellow: ColorRgba::new(1.0, 0.95, 0.74, 0.94),
                     high_contrast: false,
                     text_shadow_alpha: 0.0,
                 }
@@ -194,17 +213,20 @@ impl ThemePalette {
             button_bg: sys.window,
             button_hover_bg: with_alpha(sys.highlight, 0.30),
             button_pressed_bg: with_alpha(sys.highlight, 0.55),
+            button_top_highlight: CLEAR,
             button_border: sys.button_text,
             text_primary: sys.window_text,
             text_secondary: sys.window_text,
             text_tertiary: sys.window_text,
             gauge_track: sys.gray_text,
-            gauge_track_tint_alpha: 0.38,
             accent: sys.highlight,
+            accent_highlight: sys.highlight,
             success: sys.highlight,
             warning: sys.hot_light,
             danger: sys.hot_light,
             purple: sys.highlight,
+            cyan: sys.highlight,
+            yellow: sys.hot_light,
             high_contrast: true,
             text_shadow_alpha: 0.0,
         }
@@ -414,8 +436,8 @@ impl ThemePalette {
                     self.surface_top_sheen,
                     rim_target,
                     strength * 0.65,
-                    strength * 0.04,
-                    0.16,
+                    strength * 0.06,
+                    0.24,
                 );
                 self.button_bg = mix_rgb(self.button_bg, rim_target, strength * 0.26);
                 self.button_hover_bg = mix_rgb(self.button_hover_bg, rim_target, strength * 0.32);
@@ -474,7 +496,7 @@ impl ThemePalette {
                     pure_white,
                     strength * 0.85,
                     strength * 0.14,
-                    0.32,
+                    0.72,
                 );
                 self.accent = mix_rgb(
                     self.accent,
@@ -500,7 +522,7 @@ impl ThemePalette {
                     pure_white,
                     strength * 0.85,
                     strength * 0.14,
-                    0.32,
+                    0.36,
                 );
                 let eff_alpha = if backdrop_luma.is_some() {
                     self.surface_bg.a
@@ -526,17 +548,22 @@ impl ThemePalette {
                     self.button_bg = ColorRgba::new(0.12, 0.14, 0.19, 0.12);
                     self.button_hover_bg = ColorRgba::new(0.12, 0.14, 0.19, 0.22);
                     self.button_pressed_bg = ColorRgba::new(0.12, 0.14, 0.19, 0.32);
+                    self.button_top_highlight = ColorRgba::new(1.0, 1.0, 1.0, 0.50);
                     self.gauge_track = ColorRgba::new(0.18, 0.20, 0.26, 0.20);
                     self.accent = ColorRgba::new(0.0, 0.44, 0.94, 1.0);
+                    self.accent_highlight =
+                        ColorRgba::new(50.0 / 255.0, 173.0 / 255.0, 230.0 / 255.0, 1.0);
                     self.success = ColorRgba::new(0.14, 0.64, 0.28, 1.0);
                     self.warning = ColorRgba::new(0.84, 0.45, 0.0, 1.0);
                     self.danger = ColorRgba::new(0.86, 0.16, 0.14, 1.0);
                     self.purple = ColorRgba::new(0.54, 0.24, 0.72, 1.0);
+                    self.cyan = ColorRgba::new(50.0 / 255.0, 173.0 / 255.0, 230.0 / 255.0, 1.0);
+                    self.yellow = ColorRgba::new(0.84, 0.62, 0.0, 1.0);
                     self.text_shadow_alpha = 0.0;
                 } else {
                     self.text_primary = white_ink;
-                    self.text_secondary = ColorRgba::new(0.92, 0.94, 0.98, 0.86);
-                    self.text_tertiary = ColorRgba::new(0.92, 0.94, 0.98, 0.62);
+                    self.text_secondary = ColorRgba::new(1.0, 1.0, 1.0, 0.86);
+                    self.text_tertiary = ColorRgba::new(1.0, 1.0, 1.0, 0.62);
                     self.accent = mix_rgb(self.accent, pure_white, strength * 0.28);
                 }
             }
@@ -584,14 +611,23 @@ impl ThemePalette {
                 self.surface_top_sheen.b,
                 self.surface_top_sheen.a * (1.0 - 0.45 * t),
             ),
+            button_top_highlight: ColorRgba::new(
+                self.button_top_highlight.r,
+                self.button_top_highlight.g,
+                self.button_top_highlight.b,
+                self.button_top_highlight.a * (1.0 - 0.45 * t),
+            ),
             text_primary: desat(self.text_primary, 0.78),
             text_secondary: desat(self.text_secondary, 0.72),
             text_tertiary: desat(self.text_tertiary, 0.68),
             accent: desat(self.accent, 0.72),
+            accent_highlight: desat(self.accent_highlight, 0.72),
             success: desat(self.success, 0.72),
             warning: desat(self.warning, 0.72),
             danger: desat(self.danger, 0.74),
             purple: desat(self.purple, 0.72),
+            cyan: desat(self.cyan, 0.72),
+            yellow: desat(self.yellow, 0.72),
             ..self
         }
     }
@@ -608,7 +644,7 @@ fn mix_rgb(base: ColorRgba, target: ColorRgba, t: f32) -> ColorRgba {
     )
 }
 
-/// 混合 RGB 並同步微幅提升不透明度（供深色玻璃邊緣高光使用）。
+/// 混合 RGB 並同步微幅提升不透明度（供玻璃邊緣高光使用；不低於原基底不透明度）。
 fn mix_rgb_add_alpha(
     base: ColorRgba,
     target: ColorRgba,
@@ -617,11 +653,12 @@ fn mix_rgb_add_alpha(
     alpha_max: f32,
 ) -> ColorRgba {
     let mixed = mix_rgb(base, target, t);
+    let cap = alpha_max.max(base.a).min(1.0);
     ColorRgba::new(
         mixed.r,
         mixed.g,
         mixed.b,
-        (base.a + alpha_add).clamp(0.0, alpha_max),
+        (base.a + alpha_add).clamp(0.0, cap),
     )
 }
 
@@ -889,5 +926,148 @@ mod tests {
             dark.resolve_text_semantic(SemanticColor::Warning),
             dark.resolve_semantic(SemanticColor::Warning)
         );
+    }
+
+    #[test]
+    fn quiet_glass_dark_palette_matches_specification() {
+        let dark = ThemePalette::for_mode(ThemeMode::Dark);
+        let approx = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        let approx_rgba = |c: ColorRgba, r: f32, g: f32, b: f32, a: f32| {
+            approx(c.r, r) && approx(c.g, g) && approx(c.b, b) && approx(c.a, a)
+        };
+
+        // 玻璃著色基底 rgba(24, 26, 34, 0.52) 與無桌布降級 0.86
+        assert!(approx_rgba(
+            dark.surface_bg,
+            24.0 / 255.0,
+            26.0 / 255.0,
+            34.0 / 255.0,
+            0.52
+        ));
+        assert!(approx_rgba(
+            dark.surface_bg_fallback,
+            24.0 / 255.0,
+            26.0 / 255.0,
+            34.0 / 255.0,
+            0.86
+        ));
+        // 方向性玻璃切邊 0.22 -> 0.04、頂部 1px 內高光 0.14、外陰影 0.24
+        assert!(approx_rgba(dark.surface_border, 1.0, 1.0, 1.0, 0.22));
+        assert!(approx_rgba(dark.surface_border_bottom, 1.0, 1.0, 1.0, 0.04));
+        assert!(approx_rgba(dark.surface_top_sheen, 1.0, 1.0, 1.0, 0.14));
+        assert!(approx(dark.shadow_alpha, 0.24));
+
+        // 四層純白不透明度階梯 + 極細分隔線
+        assert!(approx_rgba(dark.text_primary, 1.0, 1.0, 1.0, 0.96));
+        assert!(approx_rgba(dark.text_secondary, 1.0, 1.0, 1.0, 0.62));
+        assert!(approx_rgba(dark.text_tertiary, 1.0, 1.0, 1.0, 0.38));
+        assert!(approx_rgba(dark.gauge_track, 1.0, 1.0, 1.0, 0.12));
+        assert!(approx_rgba(dark.separator, 1.0, 1.0, 1.0, 0.08));
+
+        // Elevated 按鈕三態 + 頂部微高光
+        assert!(approx_rgba(dark.button_bg, 1.0, 1.0, 1.0, 0.08));
+        assert!(approx_rgba(dark.button_hover_bg, 1.0, 1.0, 1.0, 0.14));
+        assert!(approx_rgba(dark.button_pressed_bg, 1.0, 1.0, 1.0, 0.20));
+        assert!(approx_rgba(dark.button_top_highlight, 1.0, 1.0, 1.0, 0.14));
+
+        // Apple 校準語意色與內建擴充色（BlueHighlight / Cyan / Yellow）
+        assert!(approx_rgba(
+            dark.accent,
+            10.0 / 255.0,
+            132.0 / 255.0,
+            1.0,
+            1.0
+        ));
+        assert!(approx_rgba(
+            dark.accent_highlight,
+            90.0 / 255.0,
+            200.0 / 255.0,
+            250.0 / 255.0,
+            1.0
+        ));
+        assert!(approx_rgba(
+            dark.cyan,
+            100.0 / 255.0,
+            210.0 / 255.0,
+            1.0,
+            1.0
+        ));
+        assert!(approx_rgba(
+            dark.yellow,
+            1.0,
+            214.0 / 255.0,
+            10.0 / 255.0,
+            1.0
+        ));
+    }
+
+    #[test]
+    fn quiet_glass_light_tinted_high_contrast_and_opacity_slider_invariants() {
+        let approx = |a: f32, b: f32| (a - b).abs() < 1e-4;
+
+        let light = ThemePalette::for_mode(ThemeMode::Light);
+        assert!(approx(light.surface_bg.a, 0.72));
+        assert!(approx(light.surface_bg_fallback.a, 0.90));
+        assert!(approx(light.surface_top_sheen.a, 0.55));
+        assert!(approx(light.shadow_alpha, 0.16));
+        assert!(approx(light.button_top_highlight.a, 0.50));
+        assert!(approx(light.accent_highlight.r, 50.0 / 255.0));
+        assert!(approx(light.cyan.g, 173.0 / 255.0));
+        assert!(approx(light.yellow.g, 204.0 / 255.0));
+
+        let tinted = ThemePalette::for_mode(ThemeMode::Tinted);
+        assert!(approx(tinted.surface_top_sheen.a, 0.20));
+        assert!(approx(tinted.shadow_alpha, 0.24));
+        assert!(approx(tinted.button_top_highlight.a, 0.18));
+
+        let hc_sys = HighContrastPalette::high_contrast_white();
+        let hc = ThemePalette::high_contrast_from(&hc_sys);
+        assert!(approx(hc.surface_top_sheen.a, 0.0));
+        assert!(approx(hc.shadow_alpha, 0.0));
+        assert!(approx(hc.button_top_highlight.a, 0.0));
+        assert_eq!(hc.accent_highlight, hc_sys.highlight);
+        assert_eq!(hc.cyan, hc_sys.highlight);
+        assert_eq!(hc.yellow, hc_sys.hot_light);
+
+        // Dark 與 Light 的不透明度滑桿：100% 維持新基準（0.52 / 0.72），低於 100% 單調平滑降至 0.13
+        for (mode, expected_100) in [(ThemeMode::Dark, 0.52_f32), (ThemeMode::Light, 0.72_f32)] {
+            let base = ThemePalette::for_mode(mode);
+            let a18 = base
+                .apply_widget_tone(
+                    mode,
+                    WidgetToneConfig {
+                        opacity_pct: 18,
+                        ..WidgetToneConfig::default()
+                    },
+                )
+                .surface_bg
+                .a;
+            let a50 = base
+                .apply_widget_tone(
+                    mode,
+                    WidgetToneConfig {
+                        opacity_pct: 50,
+                        ..WidgetToneConfig::default()
+                    },
+                )
+                .surface_bg
+                .a;
+            let a100 = base
+                .apply_widget_tone(
+                    mode,
+                    WidgetToneConfig {
+                        opacity_pct: 100,
+                        ..WidgetToneConfig::default()
+                    },
+                )
+                .surface_bg
+                .a;
+            assert!(approx(a18, 0.13), "{mode:?} opacity 18%={a18}");
+            assert!(
+                a18 < a50 && a50 < a100,
+                "{mode:?} must be strictly monotonic"
+            );
+            assert!(approx(a100, expected_100), "{mode:?} opacity 100%={a100}");
+        }
     }
 }

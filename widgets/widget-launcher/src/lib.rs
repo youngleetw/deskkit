@@ -11,11 +11,11 @@
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
-use deskkit_sdk::launcher::{
-    self, INVALID_TINT, LauncherEntry, MAX_LAUNCHER_ITEMS, TargetError, TargetKind,
-};
+use deskkit_sdk::launcher::{self, LauncherEntry, MAX_LAUNCHER_ITEMS, TargetError, TargetKind};
 use deskkit_sdk::tile_icon::{TileFill, TileGlyph, TileIcon, side_for_cell_height};
-use deskkit_sdk::{FrameContext, SemanticColor, UiNode, Widget, WidgetSize, host_open_uri};
+use deskkit_sdk::{
+    FrameContext, SPACING_UNIT_DIP, SemanticColor, UiNode, Widget, WidgetSize, host_open_uri,
+};
 
 /// 宿主動作 URI 前綴。
 const HOST_ACTION: &str = "deskkit-action://";
@@ -61,7 +61,8 @@ struct GridSpec {
 
 impl GridSpec {
     /// 依卡片尺寸計算網格：2×2 為 2×2 格、4×2 為 4×2 格、4×4 為 4×4 格；
-    /// 圖示邊長取「格子高度放得下」與「欄寬留得下文字」兩者較小者。
+    /// 圖示邊長取「格子高度放得下」與「欄寬留得下文字」兩者較小者，
+    /// 再無條件向下對齊 4px 網格（[`SPACING_UNIT_DIP`]），讓磚塊同心圓角與網格間距一致。
     fn for_frame(size: WidgetSize, width: f32, height: f32) -> Self {
         let (columns, rows) = match size {
             WidgetSize::Small2x2 => (2_u8, 2_u8),
@@ -75,7 +76,11 @@ impl GridSpec {
         };
         let cell_w = cell(width, columns);
         let cell_h = cell(height, rows);
-        let icon_dip = side_for_cell_height(cell_h, (cell_w - LABEL_SIDE_ROOM).min(MAX_SIDE));
+        // 向下（floor）對齊 4px 網格：nearest 會進位超出格子高度（50 → 52 放不下）
+        let icon_dip = (side_for_cell_height(cell_h, (cell_w - LABEL_SIDE_ROOM).min(MAX_SIDE))
+            / SPACING_UNIT_DIP)
+            .floor()
+            * SPACING_UNIT_DIP;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let icon_dip = icon_dip.clamp(0.0, 255.0) as u8;
         Self {
@@ -126,6 +131,7 @@ impl LauncherWidget {
     }
 
     /// 一個項目的圖示磚；`monogram` 是同一張卡片上不會互相撞字的字母圖示（見 `launcher::monograms`）。
+    /// 無效項目與有效項目同樣是中性霜玻璃底，以 `!` 字符提示（不用實心死灰塊）。
     fn item_tile(slot: &Slot, side: u8, monogram: &str) -> UiNode {
         let (label, fill, glyph) = match &slot.item {
             Item::Valid(entry) => {
@@ -140,7 +146,7 @@ impl LauncherWidget {
             }
             Item::Invalid { label, .. } => (
                 label.clone().unwrap_or_else(|| "無效項目".to_string()),
-                TileFill::Tint(INVALID_TINT),
+                TileFill::Glass,
                 TileGlyph::Text("!".to_string()),
             ),
         };
@@ -184,7 +190,7 @@ impl LauncherWidget {
         let add = Self::add_tile(grid.side);
         if size == WidgetSize::Small2x2 {
             return UiNode::VStack {
-                gap: 6.0,
+                gap: 8.0,
                 padding: PADDING,
                 children: vec![
                     UiNode::Spacer,
@@ -215,8 +221,7 @@ impl LauncherWidget {
                     tabular_nums: false,
                     ellipsis: true,
                 },
-                UiNode::caption("按 + 加入網址、資料夾或 App", 12.0, false),
-                UiNode::caption("也可在設定填入「名稱 | 目標」", 12.0, false),
+                UiNode::caption("按 + 加入 App、資料夾或網址", 12.0, false),
             ],
         };
         UiNode::VStack {
@@ -225,7 +230,7 @@ impl LauncherWidget {
             children: vec![
                 UiNode::Spacer,
                 UiNode::HStack {
-                    gap: 14.0,
+                    gap: 12.0,
                     padding: 0.0,
                     children: vec![add, text],
                 },
@@ -382,7 +387,7 @@ mod tests {
         let medium = spec(WidgetSize::Medium4x2);
         assert_eq!((medium.columns, medium.rows, medium.side), (4, 2, 40));
         let large = spec(WidgetSize::Large4x4);
-        assert_eq!((large.columns, large.rows, large.side), (4, 4, 50));
+        assert_eq!((large.columns, large.rows, large.side), (4, 4, 48));
         assert_eq!(large.capacity(), MAX_LAUNCHER_ITEMS);
         // 每一列圖示磚的總高度放得進卡片
         for size in [
@@ -431,7 +436,7 @@ mod tests {
         assert_eq!(all[0].2, "tile:40:~:sym:folder");
         assert_eq!(all[1].1, "Github");
         assert_eq!(all[1].2, "tile:40:~:txt:G");
-        assert_eq!(all[2].2, "tile:40:8E8E93:txt:!");
+        assert_eq!(all[2].2, "tile:40:~:txt:!");
         assert_eq!(all[3].2, "tile:40:-:sym:plus");
     }
 
@@ -500,7 +505,13 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert!(!texts.is_empty(), "{size:?}");
+            // 精簡後的空白態：2×2 單行說明；其餘尺寸為標題 + 單行引導語
+            let expected: &[&str] = if size == WidgetSize::Small2x2 {
+                &["加入 App、資料夾或網址"]
+            } else {
+                &["釘選常用項目", "按 + 加入 App、資料夾或網址"]
+            };
+            assert_eq!(texts, expected, "{size:?}");
             assert_eq!(
                 buttons(&w, size)
                     .iter()

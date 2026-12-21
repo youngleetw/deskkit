@@ -420,20 +420,17 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     )
 }
 
-/// 6x4 世界時鐘列與列之間的間距 (DIP)：列本身約 37 DIP 高，加上間距後列距約 60 DIP。
-const XLARGE_ROW_GAP: f32 = 23.0;
+/// 6x4 世界時鐘列與列之間的間距 (DIP)：列本身約 37 DIP 高，加上間距後列距約 61 DIP。
+const XLARGE_ROW_GAP: f32 = 24.0;
 /// 6x4 本地時區不在城市表內、需列出五座城市時的較緊列距 (DIP)，整組仍放得進卡高。
-const XLARGE_DENSE_ROW_GAP: f32 = 14.0;
+const XLARGE_DENSE_ROW_GAP: f32 = 16.0;
 
-/// 6x4 左欄主時間組底部光學補償空白的字級相對於主時間字級的比例（空白行高約 1.35 倍字級，
-/// 96 DIP 主時間時約補 24 DIP，抵銷數字上方行距造成的視覺重心偏低）。
-const XLARGE_OPTICAL_PAD_RATIO: f32 = 0.19;
 /// 6x4 右欄小標「世界時鐘」與第一列城市之間的距離 (DIP)。
-const XLARGE_CAPTION_GAP: f32 = 10.0;
+const XLARGE_CAPTION_GAP: f32 = 8.0;
 
 /// 6x4 右欄內容：小標「世界時鐘」與以固定列距緊湊排列的城市列成為一組，
-/// 頂端墊一行與左欄標題等高的空白，整組上下各一個彈性間隔：與左欄「主時間 + 日期」組
-/// 同樣在標題列以下的內容區垂直置中，兩欄的視覺重心對齊、底部不再留一大段空白。
+/// 整組上下各一個彈性間隔：與左欄「主時間 + 日期」組同樣在標題列以下的內容區垂直置中，
+/// 兩欄的視覺重心對齊、底部不再留一大段空白。
 ///
 /// 小標與城市列包在只佔內容高度的橫列裡，不參與剩餘高度分配；五座城市時改用較緊的列距。
 fn xlarge_world_column(rows: Vec<UiNode>) -> Vec<UiNode> {
@@ -443,14 +440,6 @@ fn xlarge_world_column(rows: Vec<UiNode>) -> Vec<UiNode> {
         XLARGE_ROW_GAP
     };
     vec![
-        UiNode::Text {
-            content: " ".to_string(),
-            size: 13.0,
-            weight: 600,
-            color: SemanticColor::Primary,
-            tabular_nums: false,
-            ellipsis: false,
-        },
         UiNode::Spacer,
         UiNode::HStack {
             gap: 0.0,
@@ -459,7 +448,14 @@ fn xlarge_world_column(rows: Vec<UiNode>) -> Vec<UiNode> {
                 gap: XLARGE_CAPTION_GAP,
                 padding: 0.0,
                 children: vec![
-                    UiNode::caption("世界時鐘".to_string(), 13.0, false),
+                    UiNode::Text {
+                        content: "世界時鐘".to_string(),
+                        size: 13.0,
+                        weight: 500,
+                        color: SemanticColor::Tertiary,
+                        tabular_nums: false,
+                        ellipsis: true,
+                    },
                     UiNode::VStack {
                         gap: row_gap,
                         padding: 0.0,
@@ -568,7 +564,7 @@ impl Widget for ClockWidget {
                 time_node
             } else {
                 UiNode::HStack {
-                    gap: 6.0,
+                    gap: 4.0,
                     padding: 0.0,
                     children: vec![
                         time_node,
@@ -576,7 +572,7 @@ impl Widget for ClockWidget {
                             content: hero_suffix.clone(),
                             size: (size * 0.34).max(11.0),
                             weight: 500,
-                            color: SemanticColor::Secondary,
+                            color: SemanticColor::Tertiary,
                             tabular_nums: false,
                             ellipsis: false,
                         },
@@ -638,7 +634,14 @@ impl Widget for ClockWidget {
                     padding: 0.0,
                     children: vec![
                         city_name(city, 13.0),
-                        UiNode::caption(city_diff(city), 11.0, true),
+                        UiNode::Text {
+                            content: city_diff(city),
+                            size: 11.0,
+                            weight: 500,
+                            color: SemanticColor::Tertiary,
+                            tabular_nums: true,
+                            ellipsis: true,
+                        },
                     ],
                 },
                 UiNode::Text {
@@ -665,7 +668,14 @@ impl Widget for ClockWidget {
                     tabular_nums: true,
                     ellipsis: false,
                 },
-                UiNode::caption(city_diff(city), 11.0, true),
+                UiNode::Text {
+                    content: city_diff(city),
+                    size: 11.0,
+                    weight: 500,
+                    color: SemanticColor::Tertiary,
+                    tabular_nums: true,
+                    ellipsis: true,
+                },
             ],
         };
         // 讓直欄只佔內容高度（不參與剩餘空間分配）的包裝列
@@ -782,7 +792,7 @@ impl Widget for ClockWidget {
                 if world {
                     // 三座城市條列，無標題
                     return UiNode::VStack {
-                        gap: 10.0,
+                        gap: 8.0,
                         padding: 16.0,
                         children: DEFAULT_CITIES.iter().map(|c| city_row(c, 17.0)).collect(),
                     };
@@ -847,7 +857,7 @@ impl Widget for ClockWidget {
                             ],
                         },
                         UiNode::VStack {
-                            gap: 7.0,
+                            gap: 8.0,
                             padding: 0.0,
                             children: remote_cities
                                 .iter()
@@ -862,7 +872,7 @@ impl Widget for ClockWidget {
                 if world {
                     // 六座城市條列排滿卡片
                     return UiNode::VStack {
-                        gap: 17.0,
+                        gap: 16.0,
                         padding: 16.0,
                         children: WORLD_CITIES_SIX.iter().map(|c| city_row(c, 22.0)).collect(),
                     };
@@ -879,7 +889,7 @@ impl Widget for ClockWidget {
                 ])];
                 children.extend(remote_cities.iter().take(4).map(|c| city_row(c, 22.0)));
                 UiNode::VStack {
-                    gap: 15.0,
+                    gap: 16.0,
                     padding: 16.0,
                     children,
                 }
@@ -917,18 +927,15 @@ impl Widget for ClockWidget {
                     },
                 ];
                 if self.show_lunar && !lunar_full_str.is_empty() {
-                    focus.push(UiNode::caption(lunar_full_str.clone(), 13.0, false));
+                    focus.push(UiNode::Text {
+                        content: lunar_full_str.clone(),
+                        size: 13.0,
+                        weight: 500,
+                        color: SemanticColor::Tertiary,
+                        tabular_nums: false,
+                        ellipsis: true,
+                    });
                 }
-                // 主時間文字框在數字上方留有約 0.3 倍字級的行距：組底墊一行等比例的空白，
-                // 讓「數字頂端到日期／農曆底端」的視覺重心落在內容區中線，與右欄置中的清單對齊
-                focus.push(UiNode::Text {
-                    content: " ".to_string(),
-                    size: (hero_size * XLARGE_OPTICAL_PAD_RATIO).round(),
-                    weight: 400,
-                    color: SemanticColor::Secondary,
-                    tabular_nums: false,
-                    ellipsis: false,
-                });
                 focus.push(UiNode::Spacer);
                 // 右欄：小標「世界時鐘」與世界時鐘直列（城市 + 時差在左、時間在右）以固定列距
                 // 緊湊成一組（每列約 60 DIP），與左欄同樣在標題列以下的內容區垂直置中
@@ -1049,7 +1056,7 @@ mod tests {
                 if content == "00:00" && (*size - 96.0).abs() < 0.01 && *weight == 400
         )));
         // 左右兩欄：左欄標題在左上，主時間 + 日期在其下以兩個彈性間隔垂直置中；
-        // 右欄：小標（與左欄標題同列）+ 四列世界時鐘緊湊成一組（固定列距、不均分整個卡高），欄底留彈性間隔
+        // 右欄：小標 + 四列世界時鐘緊湊成一組（固定列距、不均分整個卡高），上下留彈性間隔垂直置中
         assert!(matches!(wide_flat[0].kind, FlatNodeKind::HStack));
         let columns: Vec<u32> = wide_flat
             .iter()
@@ -1079,8 +1086,8 @@ mod tests {
         assert_xlarge_dense_rows_when_local_zone_is_unlisted(ts_ms);
     }
 
-    /// 6×4 右欄：頂端一行與標題等高的空白，其下「小標 + 城市列」一組以上下兩個彈性間隔
-    /// 在標題列以下的內容區垂直置中（與左欄同一區域、視覺重心對齊）。
+    /// 6×4 右欄：「小標 + 城市列」一組以上下兩個彈性間隔在標題列以下的內容區垂直置中
+    /// （與左欄同一區域、視覺重心對齊）。
     fn assert_xlarge_world_group(wide_flat: &[deskkit_sdk::FlatUiNode], column: u32) {
         let kinds_of = |parent: u32| -> Vec<&FlatNodeKind> {
             wide_flat
@@ -1093,11 +1100,10 @@ mod tests {
         assert!(matches!(
             right.as_slice(),
             [
-                FlatNodeKind::Text { content, size, .. },
                 FlatNodeKind::Spacer,
                 FlatNodeKind::HStack,
                 FlatNodeKind::Spacer
-            ] if content.trim().is_empty() && (*size - 13.0).abs() < 0.01
+            ]
         ));
         // 小標與清單包在只佔內容高度的橫列裡：四列之間只有固定列距，沒有任何彈性間隔
         let wrapper = wide_flat

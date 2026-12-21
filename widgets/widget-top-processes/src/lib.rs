@@ -99,10 +99,13 @@ fn group_thousands(value: u32) -> String {
 
 /// 榜首名稱的字級 (DIP)。
 const LEADER_NAME_SIZE: f32 = 15.0;
+/// 4×4 / 6×4 List 風格排行欄的列數：標題、焦點組、清單與頁尾說明合計須落在
+/// 304 DIP 內容高度內（對齊 4px 網格後仍保留底部留白），6 列為上限。
+const LIST_ROWS: usize = 6;
+/// 4×4 / 6×4 Bars 風格排行欄的列數：每列橫條 30 DIP，7 列連同標題與頁尾說明仍放得進內容高度。
+const BAR_ROWS: usize = 7;
 
-/// 焦點大數字：數值與單位分開，單位以約 0.45 倍字級、次要色貼齊數字基線。
-///
-/// 橫列只能垂直置中，因此在單位上方墊一個等高的空白文字把單位往下推到基線。
+/// 焦點大數字：數值與單位分開，單位以約 0.45 倍字級、第三色呈現，與數字垂直置中。
 fn hero_number(value: &str, size: f32, color: SemanticColor) -> UiNode {
     let number = |content: &str| UiNode::Text {
         content: content.to_string(),
@@ -120,28 +123,7 @@ fn hero_number(value: &str, size: f32, color: SemanticColor) -> UiNode {
         padding: 0.0,
         children: vec![
             number(digits),
-            UiNode::VStack {
-                gap: 0.0,
-                padding: 0.0,
-                children: vec![
-                    UiNode::Text {
-                        content: String::new(),
-                        size: size * 0.346,
-                        weight: 400,
-                        color: SemanticColor::Secondary,
-                        tabular_nums: false,
-                        ellipsis: false,
-                    },
-                    UiNode::Text {
-                        content: unit.to_string(),
-                        size: (size * 0.45).round(),
-                        weight: 500,
-                        color: SemanticColor::Secondary,
-                        tabular_nums: false,
-                        ellipsis: false,
-                    },
-                ],
-            },
+            UiNode::metric_unit(unit.to_string(), (size * 0.45).round()),
             UiNode::Spacer,
         ],
     }
@@ -212,7 +194,7 @@ impl TopProcessesWidget {
     /// 小工具拿不到整體處理器使用率與實體記憶體總用量；大數字緊貼在榜首名稱之下，
     /// 讀起來是「chrome 18%」，不會被當成整機的處理器用量。其下的清單列出其餘應用程式
     /// （不帶名次），同一個數字不出現兩次。
-    /// `show_instances` 為真時，同名處理序數量（「×12」）以次要色緊接在名稱之後。
+    /// `show_instances` 為真時，同名處理序數量（「×12」）以第三色緊接在名稱之後。
     fn focus_block(&self, sort: SortBy, number_size: f32, show_instances: bool) -> Vec<UiNode> {
         let leader = self.entries(sort).first();
         let value = leader.map_or_else(|| "--".to_string(), |e| Self::value_text(sort, e));
@@ -234,7 +216,7 @@ impl TopProcessesWidget {
                 };
                 if show_instances && entry.instances > 1 {
                     UiNode::HStack {
-                        gap: 5.0,
+                        gap: 4.0,
                         padding: 0.0,
                         children: vec![
                             name,
@@ -242,7 +224,7 @@ impl TopProcessesWidget {
                                 content: format!("×{}", entry.instances),
                                 size: LEADER_NAME_SIZE,
                                 weight: 500,
-                                color: SemanticColor::Secondary,
+                                color: SemanticColor::Tertiary,
                                 tabular_nums: true,
                                 ellipsis: false,
                             },
@@ -270,7 +252,7 @@ impl TopProcessesWidget {
             tabular_nums: false,
             ellipsis: true,
         };
-        // 同名處理序數量（「×12」）是附註：拆成緊鄰名稱的獨立文字節點並改用次要色
+        // 同名處理序數量（「×12」）是附註：拆成緊鄰名稱的獨立文字節點並改用第三色
         let label = if show_instances && entry.instances > 1 {
             UiNode::HStack {
                 gap: 4.0,
@@ -281,7 +263,7 @@ impl TopProcessesWidget {
                         content: format!("×{}", entry.instances),
                         size,
                         weight: 400,
-                        color: SemanticColor::Secondary,
+                        color: SemanticColor::Tertiary,
                         tabular_nums: true,
                         ellipsis: false,
                     },
@@ -417,10 +399,10 @@ impl TopProcessesWidget {
             };
         }
         let mut children = vec![Self::title(sort)];
-        children.extend(self.focus_block(sort, 34.0, true));
+        children.extend(self.focus_block(sort, 32.0, true));
         children.extend(self.ranking_rows(sort, 2, 11.0, true));
         UiNode::VStack {
-            gap: 3.0,
+            gap: 4.0,
             padding: 16.0,
             children,
         }
@@ -461,18 +443,18 @@ impl TopProcessesWidget {
             };
         }
         let mut left = vec![Self::title(sort)];
-        left.extend(self.focus_block(sort, 38.0, true));
+        left.extend(self.focus_block(sort, 36.0, true));
         UiNode::HStack {
             gap: 16.0,
             padding: 16.0,
             children: vec![
                 UiNode::VStack {
-                    gap: 2.0,
+                    gap: 4.0,
                     padding: 0.0,
                     children: left,
                 },
                 UiNode::VStack {
-                    gap: 7.0,
+                    gap: 8.0,
                     padding: 0.0,
                     children: self.ranking_rows(sort, 5, 12.0, true),
                 },
@@ -480,18 +462,19 @@ impl TopProcessesWidget {
         }
     }
 
-    /// 單欄完整排行（標題、榜首焦點、其後 `rows` 列不帶名次的清單）。
-    fn ranking_column(&self, sort: SortBy, rows: usize) -> Vec<UiNode> {
+    /// 單欄完整排行（標題、榜首焦點、其後不帶名次的清單）：List 風格最多 [`LIST_ROWS`] 列、
+    /// Bars 風格最多 [`BAR_ROWS`] 列，皆對齊 4px 網格並保留底部留白。
+    fn ranking_column(&self, sort: SortBy) -> Vec<UiNode> {
         if self.style == RankStyle::Bars {
-            // 每列橫條 30 DIP：與標題、頁尾說明一起放進 304 DIP 的內容高度，最多 `rows` 列
-            let mut children = self.bars_column(sort, rows);
+            // 每列橫條 30 DIP：與標題、頁尾說明一起放進 304 DIP 的內容高度
+            let mut children = self.bars_column(sort, BAR_ROWS);
             children.push(UiNode::Spacer);
             return children;
         }
         // 標題、大數字與說明緊貼成一組（包一層橫列：只佔內容高度）；
         // 這一組與清單之間用較大的欄間距隔開，說明屬於上方的大數字、不與清單第一列連成一排
         let mut focus = vec![Self::title(sort)];
-        focus.extend(self.focus_block(sort, 40.0, true));
+        focus.extend(self.focus_block(sort, 36.0, true));
         vec![
             UiNode::HStack {
                 gap: 0.0,
@@ -505,7 +488,7 @@ impl TopProcessesWidget {
             UiNode::VStack {
                 gap: 8.0,
                 padding: 0.0,
-                children: self.ranking_rows(sort, rows, 12.5, true),
+                children: self.ranking_rows(sort, LIST_ROWS, 12.0, true),
             },
         ]
     }
@@ -520,13 +503,13 @@ impl TopProcessesWidget {
     }
 
     fn render_large(&self) -> UiNode {
-        let mut children = self.ranking_column(self.sort_by, 7);
+        let mut children = self.ranking_column(self.sort_by);
         let footer = match self.sort_by {
             SortBy::Cpu => Some(self.count_caption()).filter(|c| !c.is_empty()),
             SortBy::Memory => self.commit_caption(),
         };
         if let Some(footer) = footer {
-            children.push(UiNode::caption(footer, 11.0, true));
+            children.push(UiNode::tertiary_caption(footer));
         }
         UiNode::VStack {
             gap: self.column_gap(),
@@ -536,14 +519,14 @@ impl TopProcessesWidget {
     }
 
     fn render_xlarge(&self) -> UiNode {
-        let mut left = self.ranking_column(SortBy::Cpu, 7);
+        let mut left = self.ranking_column(SortBy::Cpu);
         let count = self.count_caption();
         if !count.is_empty() {
-            left.push(UiNode::caption(count, 11.0, true));
+            left.push(UiNode::tertiary_caption(count));
         }
-        let mut right = self.ranking_column(SortBy::Memory, 7);
+        let mut right = self.ranking_column(SortBy::Memory);
         if let Some(commit) = self.commit_caption() {
-            right.push(UiNode::caption(commit, 11.0, true));
+            right.push(UiNode::tertiary_caption(commit));
         }
         UiNode::HStack {
             gap: 24.0,

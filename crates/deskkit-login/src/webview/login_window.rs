@@ -7,20 +7,23 @@
 #![allow(unsafe_code)] // FFI 邊界模組：每個 unsafe 區塊皆附 SAFETY 說明
 
 use std::cell::RefCell;
+use std::ffi::c_void;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, ICoreWebView2, ICoreWebView2Controller,
+    COREWEBVIEW2_COLOR, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, ICoreWebView2,
+    ICoreWebView2Controller, ICoreWebView2Controller2,
 };
 use webview2_com::{
     NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     COLOR_3DFACE, CreateFontIndirectW, DeleteObject, GetSysColorBrush, HFONT, LOGFONTW,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
@@ -30,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOW_STYLE, WM_DESTROY, WM_DPICHANGED, WM_MOVE, WM_SETFOCUS, WM_SETFONT, WM_SIZE,
     WNDCLASSEXW, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{Interface, PCSTR, PCWSTR, s, w};
 
 use super::{Browser, harden, open_browser, out_string, wide};
 use crate::providers::{NavClass, Provider, display_address, split_https};
@@ -45,6 +48,177 @@ const HINT_ROW_DIP: i32 = 40;
 const PADDING_DIP: i32 = 8;
 /// 視窗上方的固定提示文字。
 const HINT_TEXT: &str = "請確認上方網域為官方網站再輸入帳號密碼；DeskKit 不會讀取你輸入的內容。\nGoogle 登入可能被拒，可改用電子郵件；完成後關閉此視窗即可。";
+
+// ── 深色模式（跟隨系統深淺） ─────────────────────────────────────────────────
+
+/// `PreferredAppMode::AllowDark`：只有自行要求深色的視窗才使用深色主題。
+const APP_MODE_ALLOW_DARK: i32 = 1;
+/// 已驗證序號入口的 Windows 組建範圍（與宿主 `actions.rs` 相同口徑）。
+const DARK_MODE_ORDINAL_BUILDS: std::ops::Range<u32> = 22_000..27_000;
+
+/// `HKEY_CURRENT_USER`（以 `0x80000001` 的帶號整數表示；`HKEY` 是指標寬度的控制代碼）。
+const HKEY_CURRENT_USER: isize = -0x7FFF_FFFF;
+/// 註冊表讀取旗標：只讀 `REG_DWORD`。
+const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+/// 註冊表傳回值：成功。
+const ERROR_SUCCESS: u32 = 0;
+/// 系統應用程式模式的子鍵（與宿主 `autostart.rs` 相同路徑）。
+const PERSONALIZE_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+/// 儲存系統應用程式模式的名稱：`AppsUseLightTheme`，`1` 為淺色、`0` 為深色。
+const APPS_USE_LIGHT_THEME: &str = "AppsUseLightTheme";
+
+// SAFETY: 與 `winreg.h` 的 `RegGetValueW` 原型逐項相符（`system` 呼叫慣例、`HKEY` 以指標寬度
+// 整數表示、NUL 結尾 UTF-16、`LSTATUS` 為 32 位元傳回值）；Windows 11 一律-available。與宿主
+// `autostart.rs` 相同做法：避免為了單一函式重編 `windows` crate 的 `Win32_System_Registry`
+// feature。宣告本身不執行程式碼；呼叫端另附 `// SAFETY:`。
+#[link(name = "advapi32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
+unsafe extern "system" {
+    fn RegGetValueW(
+        hkey: isize,
+        sub_key: *const u16,
+        key: *const u16,
+        flags: u32,
+        data_type: *mut u32,
+        data: *mut c_void,
+        size: *mut u32,
+    ) -> u32;
+}
+
+// SAFETY: 與 `uxtheme.h` 的 `SetWindowTheme` 原型逐項相符（同上；`windows` crate 僅在
+// `Win32_UI_Controls` feature 下提供）。宣告本身不執行程式碼；呼叫端另附 `// SAFETY:`。
+#[link(name = "uxtheme.dll", kind = "raw-dylib", modifiers = "+verbatim")]
+unsafe extern "system" {
+    fn SetWindowTheme(hwnd: *mut c_void, sub_app_name: *const u16, sub_id_list: *const u16) -> i32;
+}
+
+/// uxtheme.dll 以序號匯出、未列入 SDK 的入口（與宿主 `actions.rs` 相同用法）：
+/// `SetPreferredAppMode`（序號 135）讓行程允許深色控制項，
+/// `AllowDarkModeForWindow`（序號 133）讓單一視窗採用深色主題。
+type SetPreferredAppModeFn = unsafe extern "system" fn(mode: i32) -> i32;
+type AllowDarkModeForWindowFn = unsafe extern "system" fn(hwnd: *mut c_void, allow: u8) -> u8;
+
+/// 真實 Windows 組建版本號的結構（與宿主 `host.rs` 相同排版）。
+#[repr(C)]
+struct RtlOsVersionInfoW {
+    dw_os_version_info_size: u32,
+    dw_major_version: u32,
+    dw_minor_version: u32,
+    dw_build_number: u32,
+    dw_platform_id: u32,
+    sz_csd_version: [u16; 128],
+}
+
+/// 透過 `ntdll!RtlGetVersion` 取得真實 Windows 組建號（不受 Manifest 偽裝影響；與宿主 `host.rs` 相同）。
+fn windows_build_number() -> u32 {
+    type RtlGetVersionFn = unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> i32;
+    // SAFETY: `ntdll.dll` 永遠載入於 Windows 行程中；`RtlGetVersion` 簽名穩定且正確初始化結構大小。
+    unsafe {
+        let Ok(ntdll) = GetModuleHandleW(w!("ntdll.dll")) else {
+            return 0;
+        };
+        let Some(proc) = GetProcAddress(ntdll, s!("RtlGetVersion")) else {
+            return 0;
+        };
+        let rtl_get_version: RtlGetVersionFn = std::mem::transmute(proc);
+        let mut info = RtlOsVersionInfoW {
+            dw_os_version_info_size: u32::try_from(std::mem::size_of::<RtlOsVersionInfoW>())
+                .unwrap_or(0),
+            dw_major_version: 0,
+            dw_minor_version: 0,
+            dw_build_number: 0,
+            dw_platform_id: 0,
+            sz_csd_version: [0; 128],
+        };
+        if rtl_get_version(&raw mut info) == 0 {
+            info.dw_build_number
+        } else {
+            0
+        }
+    }
+}
+
+/// 解析序號入口（僅解析一次；組建不在範圍內或找不到入口時為 `None`，視窗維持淺色）。
+fn dark_mode_ords() -> Option<(SetPreferredAppModeFn, AllowDarkModeForWindowFn)> {
+    use std::sync::LazyLock;
+    static API: LazyLock<Option<(SetPreferredAppModeFn, AllowDarkModeForWindowFn)>> =
+        LazyLock::new(|| {
+            if !DARK_MODE_ORDINAL_BUILDS.contains(&windows_build_number()) {
+                return None;
+            }
+            // SAFETY: uxtheme.dll 為系統元件（GUI 行程通常已載入；取得後不釋放）；依序號解析兩個
+            // 函式，原型與上方型別別名相符。任一找不到即放棄。
+            unsafe {
+                let module = GetModuleHandleW(w!("uxtheme.dll"))
+                    .or_else(|_| LoadLibraryW(w!("uxtheme.dll")))
+                    .ok()?;
+                let set_mode = GetProcAddress(module, PCSTR(135 as *const u8))?;
+                let allow = GetProcAddress(module, PCSTR(133 as *const u8))?;
+                Some((
+                    std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        SetPreferredAppModeFn,
+                    >(set_mode),
+                    std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        AllowDarkModeForWindowFn,
+                    >(allow),
+                ))
+            }
+        });
+    *API
+}
+
+/// 讀取系統應用程式模式是否為深色：深色回傳 `true`（讀不到時視為深色，與宿主
+/// `is_system_light_theme` 相同口徑，符合 Windows 11 的預設深色外觀）。
+fn system_prefers_dark() -> bool {
+    let subkey = wide(PERSONALIZE_SUBKEY);
+    let name = wide(APPS_USE_LIGHT_THEME);
+    let mut value: u32 = 1;
+    let mut len_bytes = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
+    // SAFETY: 兩個字串皆以 NUL 結尾且存活至呼叫結束；`value` 為有效的 4 位元組緩衝區；
+    // `HKEY_CURRENT_USER` 為常數控制代碼；只讀取 `REG_DWORD`，其他型別回傳錯誤。
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut value).cast::<c_void>(),
+            &raw mut len_bytes,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return true;
+    }
+    value == 0
+}
+
+/// 將深色主題套用到登入視窗：視窗與子控制項採用深色（序號 133 + `SetWindowTheme`），
+/// 並讓標準標題列轉深色（DWM immersive dark mode）。呼叫前應已呼叫
+/// [`system_prefers_dark`] 確認系統為深色，且 [`dark_mode_ords`] 已允許程序深色控制項。
+fn apply_dark_to_frame(hwnd: HWND, address: HWND, hint: HWND) {
+    let Some((_, allow)) = dark_mode_ords() else {
+        return;
+    };
+    // SAFETY: 入口於已驗證的組建範圍內解析；`hwnd`/`address`/`hint` 為本函式建立的視窗；
+    // 主題字串為 `w!` 常數，第二個字串可為空；失敗時控制項維持淺色。此行程短命且只有
+    // 單一視窗，關閉後無須還原。
+    unsafe {
+        let _ = allow(hwnd.0, 1);
+        let _ = allow(address.0, 1);
+        let _ = allow(hint.0, 1);
+        let _ = SetWindowTheme(address.0, w!("DarkMode_CFD").0, std::ptr::null());
+        let _ = SetWindowTheme(hint.0, w!("DarkMode_Explorer").0, std::ptr::null());
+        let use_dark = 1i32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const use_dark).cast::<c_void>(),
+            u32::try_from(std::mem::size_of::<i32>()).unwrap_or(4),
+        );
+    }
+}
 
 struct LoginUi {
     browser: Option<Browser>,
@@ -210,6 +384,16 @@ fn create_child(parent: HWND, class: PCWSTR, style: WINDOW_STYLE, font: HFONT) -
 
 /// 建立登入視窗外框（標題列、網址列、提示列）並顯示。
 fn create_frame(provider: &Provider) -> Result<HWND, String> {
+    // 深色模式（跟隨系統深淺）：先讓程序允許深色控制項（在任何視窗建立前，系統顏色與
+    // 控制項主題才會解析為深色）；建立完成後再套用到視窗與子控制項。
+    let dark = system_prefers_dark();
+    if dark && let Some((set_mode, _)) = dark_mode_ords() {
+        // SAFETY: 入口於已驗證的組建範圍內解析；`AllowDark` 只允許程序使用深色控制項，
+        // 實際是否深色仍由系統深淺決定；此行程短命且只有單一視窗，無須還原。
+        unsafe {
+            let _ = set_mode(APP_MODE_ALLOW_DARK);
+        }
+    }
     let title = wide(&format!(
         "DeskKit 帳號登入 — {}（官方網站）",
         provider.display_name
@@ -261,6 +445,9 @@ fn create_frame(provider: &Provider) -> Result<HWND, String> {
         };
         set_text(address, "正在載入官方登入頁…");
         set_text(hint, HINT_TEXT);
+        if dark {
+            apply_dark_to_frame(hwnd, address, hint);
+        }
         UI.with(|cell| {
             *cell.borrow_mut() = Some(LoginUi {
                 browser: None,
@@ -348,6 +535,21 @@ fn attach_browser(
     register_handlers(&browser.webview, provider, address, hint)?;
     let webview = browser.webview.clone();
     let controller = browser.controller.clone();
+    if system_prefers_dark() {
+        // 避免登入頁算繪前的白閃：控制器預設背景設為深色（與便條對話框的深色背景同色）。
+        // SAFETY: 控制器為有效 COM 物件；轉接 `ICoreWebView2Controller2` 在舊版 Runtime 上
+        // 可能失敗，失敗時跳過（維持預設背景）。
+        unsafe {
+            if let Ok(ctl2) = controller.cast::<ICoreWebView2Controller2>() {
+                let _ = ctl2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+                    A: 255,
+                    R: 0x20,
+                    G: 0x20,
+                    B: 0x20,
+                });
+            }
+        }
+    }
     UI.with(|cell| {
         if let Some(ui) = cell.borrow_mut().as_mut() {
             ui.browser = Some(browser);

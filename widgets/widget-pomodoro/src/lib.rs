@@ -211,31 +211,33 @@ impl PomodoroWidget {
         (states, cycles)
     }
 
-    /// 四顆完成圓點的顏色：已完成的輪次為強調色、目前進行中（下一個要完成）的輪次為主色、
-    /// 其餘為次要色，一眼可看出現在是第幾輪。
+    /// 四顆完成圓點的顏色：已完成的輪次為強調色、目前進行中（下一個要完成）的輪次為次要色、
+    /// 其餘為第三色——整體低亮度，圓點不與時間數字爭奪視覺焦點
+    /// （Quiet Glass §4.1 四層階梯與 §6.2 圖示克制）。
     fn session_dot_colors(&self) -> [SemanticColor; 4] {
         let (states, _) = self.session_dot_states();
         let current = states.iter().position(|done| !done);
-        let mut colors = [SemanticColor::Secondary; 4];
+        let mut colors = [SemanticColor::Tertiary; 4];
         for (i, color) in colors.iter_mut().enumerate() {
             if states[i] {
                 *color = SemanticColor::Accent;
             } else if current == Some(i) {
-                *color = SemanticColor::Primary;
+                *color = SemanticColor::Secondary;
             }
         }
         colors
     }
 
-    /// 完成圓點節點：一律實心圓，已完成為強調色、進行中為主色、未開始為次要色；滿輪後附「×N」。
-    fn session_dot_nodes(&self, size: f32) -> Vec<UiNode> {
+    /// 完成圓點節點：一律實心圓、統一 [`SESSION_DOT_DIP`] 尺寸——已完成為強調色、
+    /// 進行中為次要色、未開始為第三色；滿輪後附「×N」。
+    fn session_dot_nodes(&self) -> Vec<UiNode> {
         let (_, cycles) = self.session_dot_states();
         let mut nodes: Vec<UiNode> = self
             .session_dot_colors()
             .into_iter()
             .map(|color| UiNode::Text {
                 content: "\u{25cf}".to_string(),
-                size,
+                size: SESSION_DOT_DIP,
                 weight: 400,
                 color,
                 tabular_nums: false,
@@ -243,12 +245,12 @@ impl PomodoroWidget {
             })
             .collect();
         if cycles > 0 {
-            nodes.push(UiNode::caption(format!("×{cycles}"), size, true));
+            nodes.push(UiNode::caption(format!("×{cycles}"), SESSION_DOT_DIP, true));
         }
         nodes
     }
 
-    /// 目前輪次（1 起算）：與主色圓點同一顆（目前進行中、下一個要完成的番茄）；
+    /// 目前輪次（1 起算）：與進行中的次要色圓點同一顆（下一個要完成的番茄）；
     /// 一組剛滿、四顆全亮時為該組最後一輪。
     fn current_round(&self) -> u32 {
         let (states, _) = self.session_dot_states();
@@ -273,11 +275,11 @@ impl PomodoroWidget {
     }
 
     /// 內容寬度的完成圓點群組（放在標題列右側）；`with_round` 時圓點左側附「第 N/4 輪」。
-    fn session_dots_inline(&self, size: f32, with_round: bool) -> UiNode {
+    fn session_dots_inline(&self, with_round: bool) -> UiNode {
         let dots = UiNode::HStack {
-            gap: 5.0,
+            gap: 4.0,
             padding: 0.0,
-            children: self.session_dot_nodes(size),
+            children: self.session_dot_nodes(),
         };
         if !with_round {
             return dots;
@@ -650,13 +652,10 @@ fn icon_button(action_id: &str, icon: &str, size_hint: Option<f32>) -> UiNode {
 }
 
 impl PomodoroWidget {
-    /// 主鍵圖示：加 `:primary` 後綴，宿主畫成強調色實心膠囊＋白色圖示（卡面上的主要動作）。
+    /// 主鍵圖示：不加樣式後綴——宿主畫成 Standard 玻璃膠囊（三態微透明白玻璃＋頂部高光，
+    /// Quiet Glass §6.4）；兩側按鍵維持 `:plain` 無底色圖示鈕，共同構成主要／次要階層。
     const fn toggle_icon(&self) -> &'static str {
-        if self.running {
-            "pause:primary"
-        } else {
-            "play:primary"
-        }
+        if self.running { "pause" } else { "play" }
     }
 
     /// 階段標題（純文字、不帶前置圖示；13 / 600 主色，階段語意色只用在圓環與進度條）。
@@ -685,7 +684,7 @@ impl PomodoroWidget {
     }
 
     /// 操作鈕各包進單欄格線：`on_render_flat` 讓播放／暫停所在格線取較大寬度成為
-    /// 強調色實心主鍵膠囊（`play:primary` / `pause:primary`），兩側重置與略過為無底色圖示鈕。
+    /// 玻璃主鍵膠囊，兩側重置與略過為 `:plain` 無底色圖示鈕。
     fn transport_cells(&self) -> Vec<UiNode> {
         self.transport_cells_sized(None)
     }
@@ -706,18 +705,20 @@ impl PomodoroWidget {
         // 標題列右側為完成圓點（同 4x4）；時間數字以前後彈性間隔垂直置中；
         // 底部一列是與 4x2 / 4x4 相同的三顆操作鈕（重置、播放／暫停、略過），排滿整列，
         // 左右緣與標題、完成圓點對齊。每顆各包進單欄格線，`on_render_flat` 讓中間的
-        // 播放／暫停取兩份寬度成為強調色實心主鍵膠囊，兩側重置與略過收窄為 30 DIP 無底色圖示鈕（次要）
+        // 播放／暫停取兩份寬度成為玻璃主鍵膠囊，兩側重置與略過收窄為 30 DIP 無底色圖示鈕（次要）
         UiNode::VStack {
-            gap: 2.0,
+            // 2×2 內容區僅 128 DIP 高：列距取最緊的 4 DIP 級（Quiet Glass §3.3），
+            // 時間以前後彈性間隔垂直置中
+            gap: 4.0,
             padding: 16.0,
             children: vec![
                 UiNode::HStack {
-                    gap: 6.0,
+                    gap: 8.0,
                     padding: 0.0,
                     children: vec![
                         self.title_node(),
                         UiNode::Spacer,
-                        self.session_dots_inline(11.0, false),
+                        self.session_dots_inline(false),
                     ],
                 },
                 UiNode::Spacer,
@@ -752,9 +753,9 @@ impl PomodoroWidget {
             }
         };
         // 圓點組右側接「第 N/4 輪」（次要色 11 DIP），同列靠左
-        let mut dots = self.session_dot_nodes(18.0);
+        let mut dots = self.session_dot_nodes();
         dots.push(self.round_caption());
-        let mut info = vec![leading(dots, 6.0)];
+        let mut info = vec![leading(dots, 8.0)];
         if let Some(next) = self.up_next_caption() {
             info.push(UiNode::caption(next, 11.0, true));
         } else if self.style == PomodoroStyle::Dashboard {
@@ -764,7 +765,7 @@ impl PomodoroWidget {
                 true,
             ));
         }
-        // 右欄「圓點組 + 按鈕列」貼成一組（間距 14）並以前後彈性間隔垂直置中
+        // 右欄「圓點組 + 按鈕列」貼成一組（間距 12）並以前後彈性間隔垂直置中
         let group = vec![
             UiNode::Spacer,
             // 包一層橫列讓圓點組只佔內容高度，不參與剩餘空間分配
@@ -780,7 +781,7 @@ impl PomodoroWidget {
             // 操作列排滿右欄（右緣貼齊卡片 16 DIP 內距）：主鍵取
             // [`MEDIUM_MAIN_KEY_SHARES`] 份伸展成膠囊，兩側小圓鍵各一份
             UiNode::HStack {
-                gap: 6.0,
+                gap: 8.0,
                 padding: 0.0,
                 children: self.transport_cells(),
             },
@@ -808,7 +809,7 @@ impl PomodoroWidget {
                             }],
                         },
                         UiNode::VStack {
-                            gap: 14.0,
+                            gap: 12.0,
                             padding: 0.0,
                             children: group,
                         },
@@ -833,7 +834,9 @@ impl PomodoroWidget {
         // 時間右側的操作列：彈性間隔與三格按鈕依 1 : 1 : 2 : 1 分配剩餘寬度
         hero.extend(self.transport_cells());
         UiNode::VStack {
-            gap: 6.0,
+            // 列距取 8 DIP 按鈕列級（Quiet Glass §3.3）；4×2 內容區僅 128 DIP 高，
+            // 兩列保持緊湊
+            gap: 8.0,
             padding: 16.0,
             children: vec![
                 UiNode::HStack {
@@ -842,7 +845,7 @@ impl PomodoroWidget {
                     children: vec![
                         self.title_node(),
                         UiNode::Spacer,
-                        self.session_dots_inline(12.0, true),
+                        self.session_dots_inline(true),
                     ],
                 },
                 UiNode::Spacer,
@@ -863,9 +866,10 @@ impl PomodoroWidget {
 
     fn render_large(&self) -> UiNode {
         // 4×4 舒展版面：標題列採單層扁平橫列（輪次與四顆圓點緊密靠右、不被內嵌 HStack 拉散），
-        // 圓環外包 6 DIP 留白並指定中央 36 DIP 大字與 11 DIP 環寬，底部為 40 DIP 觸控控制列
+        // 圓環外包 8 DIP 留白並指定中央 36 DIP 大字——環寬與底軌由渲染引擎收斂進
+        // 8%–10% 規範帶（Quiet Glass §7），底部為 40 DIP 觸控控制列
         let mut header = vec![self.title_node(), UiNode::Spacer, self.round_caption()];
-        header.extend(self.session_dot_nodes(12.0));
+        header.extend(self.session_dot_nodes());
         let mut controls = vec![UiNode::Spacer];
         controls.extend(self.transport_cells_sized(Some(40.0)));
         controls.push(UiNode::Spacer);
@@ -874,13 +878,14 @@ impl PomodoroWidget {
             padding: 16.0,
             children: vec![
                 UiNode::HStack {
-                    gap: 6.0,
+                    gap: 8.0,
                     padding: 0.0,
                     children: header,
                 },
                 UiNode::VStack {
+                    // 圓環內距與其餘列同為 8 DIP，維持三列的視覺重量一致
                     gap: 0.0,
-                    padding: 6.0,
+                    padding: 8.0,
                     children: vec![
                         UiNode::RingGauge {
                             label: String::new(),
@@ -888,8 +893,7 @@ impl PomodoroWidget {
                             value_text: self.format_mm_ss(),
                             color: self.phase.color(),
                         }
-                        .with_value_font_size(36.0)
-                        .with_stroke_width(11.0),
+                        .with_value_font_size(36.0),
                     ],
                 },
                 UiNode::HStack {
@@ -901,23 +905,15 @@ impl PomodoroWidget {
         }
     }
 
-    /// 6×4 專屬雙欄專注版面：左側為 42 DIP 中央大字的主計時圓環，垂直細分隔線區隔右側階段資訊、
+    /// 6×4 專屬雙欄專注版面：左側為 42 DIP 中央大字的主計時圓環（環寬與底軌由渲染引擎
+    /// 收斂進 8%–10% 規範帶，Quiet Glass §7），垂直細分隔線區隔右側標題、
     /// 輪次圓點、完成累計與 42 DIP 操作控制列（主播放鍵維持約 2:1 膠囊比例）。
+    ///
+    /// 右欄不重複計時狀態字（Quiet Glass §8.1 資訊減法）：圓環數字與階段語意色、
+    /// 加上播放／暫停鍵圖示，已在各種狀態下完整表達「計時／暫停／待命／下一階段」。
     fn render_xlarge(&self) -> UiNode {
-        let status_label = if let Some(next) = self.up_next_caption() {
-            next
-        } else if self.running {
-            "計時中".to_string()
-        } else if self.remaining_secs < self.current_phase_duration_secs() {
-            "已暫停".to_string()
-        } else {
-            format!(
-                "準備開始 · {} 分鐘",
-                self.current_phase_duration_secs() / 60
-            )
-        };
         let mut dots_row = vec![self.round_caption()];
-        dots_row.extend(self.session_dot_nodes(15.0));
+        dots_row.extend(self.session_dot_nodes());
         dots_row.push(UiNode::Spacer);
         let mut controls = vec![UiNode::Spacer];
         controls.extend(self.transport_cells_sized(Some(42.0)));
@@ -936,13 +932,12 @@ impl PomodoroWidget {
                             value_text: self.format_mm_ss(),
                             color: self.phase.color(),
                         }
-                        .with_value_font_size(42.0)
-                        .with_stroke_width(12.0),
+                        .with_value_font_size(42.0),
                     ],
                 },
                 UiNode::v_divider(),
                 UiNode::VStack {
-                    gap: 10.0,
+                    gap: 12.0,
                     padding: 0.0,
                     children: vec![
                         UiNode::Text {
@@ -953,7 +948,6 @@ impl PomodoroWidget {
                             tabular_nums: false,
                             ellipsis: true,
                         },
-                        UiNode::caption(status_label, 12.0, true),
                         UiNode::divider(),
                         UiNode::HStack {
                             gap: 8.0,
@@ -981,11 +975,15 @@ impl PomodoroWidget {
 /// 2×2 操作列的鍵距 (DIP)：內容寬 128 DIP 扣兩個鍵距後均分四份，每份恰為 30 DIP 小圓鍵。
 const SMALL_KEY_GAP: f32 = 4.0;
 
+/// 完成圓點（●）尺寸 (DIP)：所有卡片尺寸統一使用同一小點尺寸（Quiet Glass §6.2 圖示克制），
+/// 不再隨卡片放大縮小；滿輪後的「×N」累計標註同此尺寸。
+const SESSION_DOT_DIP: f32 = 12.0;
+
 /// 主鍵（播放／暫停）所在格線的伸展份數（兩側次要鍵各一份）。
 const MAIN_KEY_SHARES: f32 = 2.0;
 
-/// 4×2 圓環版操作列排滿右欄時主鍵的伸展份數：右欄約 182 DIP 扣兩個 6 DIP 鍵距後
-/// 均分 5 份，每份約 34 DIP——次要鍵維持小圓鍵、主鍵約 102 DIP 膠囊。
+/// 4×2 圓環版操作列排滿右欄時主鍵的伸展份數：右欄約 182 DIP 扣兩個 8 DIP 鍵距後
+/// 均分 5 份，每份約 33 DIP——次要鍵維持小圓鍵、主鍵約 100 DIP 膠囊。
 const MEDIUM_MAIN_KEY_SHARES: f32 = 3.0;
 
 /// 4×4 / 6×4 置中操作列首尾彈性間隔的伸展份數：內容寬 304 DIP 扣 4 個 12 DIP 鍵距後
@@ -995,7 +993,7 @@ const MEDIUM_MAIN_KEY_SHARES: f32 = 3.0;
 /// 小工具端無法再加高，因此改以加寬主鍵與加大鍵距讓操作列配得上約 230 DIP 的大圓環。
 const LARGE_SIDE_SPACER_SHARES: f32 = 1.5;
 
-/// 4×4 / 6×4 主鍵（播放／暫停）所在格線的伸展份數：約 96 DIP 寬的強調色膠囊。
+/// 4×4 / 6×4 主鍵（播放／暫停）所在格線的伸展份數：約 96 DIP 寬的玻璃膠囊。
 const LARGE_MAIN_KEY_SHARES: f32 = 3.0;
 
 /// 4×4 操作列的鍵距 (DIP)。
@@ -1194,7 +1192,7 @@ mod tests {
 
     /// 圓環比例：待命（尚未開始且停在滿時長）為 `0.0` 底軌空環（Apple Clock Timer 慣例）；
     /// 開始計時後為「剩餘時間 / 總時間」隨倒數遞減。
-    /// 主鍵為強調色實心膠囊（`play:primary` / `pause:primary`），兩側次要鍵為 `:plain` 無底色圖示。
+    /// 主鍵為玻璃膠囊（`play` / `pause`），兩側次要鍵為 `:plain` 無底色圖示。
     fn assert_ring_follows_remaining_time() {
         let ring_ratio = |p: &PomodoroWidget| -> Option<f32> {
             let large = FrameContext::for_size(WidgetSize::Large4x4, ThemeMode::Dark, 1.0);
@@ -1221,7 +1219,7 @@ mod tests {
         let mut p = PomodoroWidget::default();
         assert!(p.on_init("").is_ok());
         assert!(ring_ratio(&p).is_some_and(|r| r.abs() < f32::EPSILON));
-        assert_eq!(icon_of(&p, "start_pause").as_deref(), Some("play:primary"));
+        assert_eq!(icon_of(&p, "start_pause").as_deref(), Some("play"));
         assert_eq!(icon_of(&p, "reset").as_deref(), Some("refresh:plain"));
         // 略過階段用跳過圖示（三角加豎線），不用讀起來像「下一頁」的右向箭頭；次要鍵無底色
         assert_eq!(icon_of(&p, "switch_phase").as_deref(), Some("next:plain"));
@@ -1229,7 +1227,7 @@ mod tests {
         // 專注 25 分鐘剛開始為滿環（1.0），過了 5 分鐘剩 20 / 25 = 0.8
         assert!(p.on_action("start_pause"));
         assert!(ring_ratio(&p).is_some_and(|r| (r - 1.0).abs() < f32::EPSILON));
-        assert_eq!(icon_of(&p, "start_pause").as_deref(), Some("pause:primary"));
+        assert_eq!(icon_of(&p, "start_pause").as_deref(), Some("pause"));
         assert!(!p.on_wakeup(0));
         assert!(p.on_wakeup(5 * 60 * 1_000));
         assert!(ring_ratio(&p).is_some_and(|r| (r - 0.8).abs() < 1e-4));
@@ -1460,7 +1458,7 @@ mod tests {
         assert_eq!(bad.phase, PomodoroPhase::Focus);
     }
 
-    /// 4x2 以上在圓點旁顯示「第 N/4 輪」（次要色 11 DIP，與主色圓點同一輪）；2x2 放不下不顯示。
+    /// 4x2 以上在圓點旁顯示「第 N/4 輪」（次要色 11 DIP，與進行中的次要色圓點同一輪）；2x2 放不下不顯示。
     #[test]
     fn round_caption_follows_the_current_dot() {
         let captions =
@@ -1520,7 +1518,7 @@ mod tests {
                 })
                 .collect()
         };
-        // 各尺寸皆為四顆實心圓：已完成強調色、進行中的第三輪為主色、其餘次要色
+        // 各尺寸皆為四顆實心圓：已完成強調色、進行中的第三輪為次要色、其餘第三色
         for size in [
             WidgetSize::Small2x2,
             WidgetSize::Medium4x2,
@@ -1531,8 +1529,8 @@ mod tests {
                 [
                     SemanticColor::Accent,
                     SemanticColor::Accent,
-                    SemanticColor::Primary,
-                    SemanticColor::Secondary
+                    SemanticColor::Secondary,
+                    SemanticColor::Tertiary
                 ],
                 "{size:?}"
             );
@@ -1545,15 +1543,15 @@ mod tests {
             [SemanticColor::Accent; 4]
         );
 
-        // 尚未完成任何一顆：第一輪為主色
+        // 尚未完成任何一顆：第一輪為次要色
         p.completed_sessions = 0;
         assert_eq!(
             dots_of(&p, WidgetSize::Medium4x2),
             [
-                SemanticColor::Primary,
                 SemanticColor::Secondary,
-                SemanticColor::Secondary,
-                SemanticColor::Secondary
+                SemanticColor::Tertiary,
+                SemanticColor::Tertiary,
+                SemanticColor::Tertiary
             ]
         );
 

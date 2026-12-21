@@ -6,18 +6,12 @@
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
 use deskkit_sdk::{
-    FrameContext, MaskedTelemetryBatch, SemanticColor, UiNode, Widget, WidgetSize,
-    WirelessDeviceBattery,
+    FrameContext, MaskedTelemetryBatch, SPACING_UNIT_DIP, SemanticColor, UiNode, Widget,
+    WidgetSize, WirelessDeviceBattery, clean_hardware_name,
 };
 
 /// 找不到任何可追蹤裝置時的卡片標題。
 const EMPTY_TITLE: &str = "裝置電量";
-
-/// 空狀態的次要色電池圖示（32 DIP 淡色圓角底，置中於「未偵測到電池」上方）。
-const EMPTY_ICON: &str = "icon:battery:secondary@32";
-
-/// 空狀態電池圖示底板的圓角 (DIP)。
-const EMPTY_ICON_RADIUS: f32 = 8.0;
 
 /// 沒有可顯示裝置的原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,7 +137,8 @@ impl DeviceBatteryWidget {
 
     fn from_wireless(dev: &WirelessDeviceBattery) -> SelectedDevice {
         SelectedDevice {
-            name: dev.name.clone(),
+            // 連線／協定贅詞（`(USB cable)` 等後綴）清洗後才上卡面；關鍵字比對仍用原始名稱
+            name: clean_hardware_name(&dev.name),
             percent: dev.percent,
             charging: dev.charging,
             protocol: dev.protocol.clone(),
@@ -174,75 +169,43 @@ impl DeviceBatteryWidget {
         }
     }
 
-    /// 空狀態的（主文字, 次要說明各行）。2×2 寬度只有約 128 DIP，較長的說明拆成兩行，不被截斷。
-    fn empty_message(reason: &EmptyReason, size: WidgetSize) -> (String, Vec<&'static str>) {
-        let compact = !matches!(size, WidgetSize::Medium4x2);
+    /// 空狀態的（主文字, 單行說明）。2×2 內容寬只有約 128 DIP，說明保持一行、不被截斷。
+    fn empty_message(reason: &EmptyReason) -> (String, &'static str) {
         match reason {
-            EmptyReason::NotChosen => (
-                "尚未選擇裝置".to_string(),
-                if compact {
-                    vec!["可在設定中選擇", "要追蹤的藍牙裝置"]
-                } else {
-                    vec!["可在設定中選擇要追蹤的藍牙裝置"]
-                },
-            ),
-            EmptyReason::NotFound(name) => (format!("找不到 {name}"), vec!["確認裝置已開機並連線"]),
-            EmptyReason::NoHostBattery => {
-                ("未偵測到電池".to_string(), vec!["這台電腦沒有內建電池"])
-            }
+            EmptyReason::NotChosen => ("尚未選擇裝置".to_string(), "可在設定中選擇裝置"),
+            EmptyReason::NotFound(name) => (format!("找不到 {name}"), "確認裝置已開機並連線"),
+            EmptyReason::NoHostBattery => ("未偵測到電池".to_string(), "這台電腦沒有內建電池"),
         }
     }
 
-    /// 沒有可顯示的裝置時的空狀態：標題照常，其下剩餘區域置中顯示次要色電池圖示、
-    /// 主文字（13 DIP / 600）與次要色說明（見 [`Self::empty_message`]）。
-    fn empty_state(&self, size: WidgetSize) -> UiNode {
-        let (headline, details) = Self::empty_message(&self.empty_reason(), size);
-        let mut children = vec![
-            UiNode::Text {
-                content: EMPTY_TITLE.to_string(),
-                size: 13.0,
-                weight: 600,
-                color: SemanticColor::Primary,
-                tabular_nums: false,
-                ellipsis: true,
-            },
-            UiNode::Spacer,
-            Self::centered(UiNode::Image {
-                asset_id: EMPTY_ICON.to_string(),
-                corner_radius: EMPTY_ICON_RADIUS,
-            }),
-            Self::centered(UiNode::Text {
-                content: headline,
-                size: 13.0,
-                weight: 600,
-                color: SemanticColor::Primary,
-                tabular_nums: false,
-                ellipsis: true,
-            }),
-        ];
-        let wide = matches!(size, WidgetSize::Medium4x2);
-        // 說明各行之間不另加列距；外包一層橫列，說明只佔內容高度、不參與剩餘高度分配
-        // （剩餘高度全部留給上下兩個彈性間隔，整組維持垂直置中）
-        children.push(UiNode::HStack {
-            gap: 0.0,
-            padding: 0.0,
-            children: vec![UiNode::VStack {
-                gap: 0.0,
-                padding: 0.0,
-                children: details
-                    .into_iter()
-                    .map(|line| {
-                        Self::centered(UiNode::caption(line, if wide { 12.0 } else { 11.0 }, false))
-                    })
-                    .collect(),
-            }],
-        });
-        children.push(UiNode::Spacer);
+    /// 沒有可顯示的裝置時的空狀態：標題照常，其下剩餘區域置中顯示主文字（13 DIP / 600）
+    /// 與第三層輔助色單行說明（見 [`Self::empty_message`]）；純文字表達，不掛圖示。
+    fn empty_state(&self) -> UiNode {
+        let (headline, detail) = Self::empty_message(&self.empty_reason());
         UiNode::VStack {
-            // 2×2 高度只有 128 DIP：列距收為 4 DIP，兩行說明也放得下
-            gap: if wide { 6.0 } else { 4.0 },
-            padding: 16.0,
-            children,
+            gap: SPACING_UNIT_DIP,
+            padding: 4.0 * SPACING_UNIT_DIP,
+            children: vec![
+                UiNode::Text {
+                    content: EMPTY_TITLE.to_string(),
+                    size: 13.0,
+                    weight: 600,
+                    color: SemanticColor::Primary,
+                    tabular_nums: false,
+                    ellipsis: true,
+                },
+                UiNode::Spacer,
+                Self::centered(UiNode::Text {
+                    content: headline,
+                    size: 13.0,
+                    weight: 600,
+                    color: SemanticColor::Primary,
+                    tabular_nums: false,
+                    ellipsis: true,
+                }),
+                Self::centered(UiNode::tertiary_caption(detail)),
+                UiNode::Spacer,
+            ],
         }
     }
 
@@ -295,7 +258,7 @@ impl Widget for DeviceBatteryWidget {
     #[allow(clippy::too_many_lines)]
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
         let Some(dev) = self.resolve_target() else {
-            return self.empty_state(ctx.size);
+            return self.empty_state();
         };
         let color = self.ring_color(&dev);
         let ratio = (f32::from(dev.percent) / 100.0).clamp(0.0, 1.0);
@@ -309,18 +272,19 @@ impl Widget for DeviceBatteryWidget {
             tabular_nums: false,
             ellipsis: true,
         };
+        // 電量正常時狀態文字留空：圓環色與百分比已表達狀態，不再堆砌「電量正常」冗餘字
         let status = if dev.charging {
             "充電中"
         } else if dev.percent <= self.low_battery_warn {
             "電量偏低"
         } else {
-            "電量正常"
+            ""
         };
         if !matches!(ctx.size, WidgetSize::Medium4x2) {
             // 2×2：左上裝置名稱 + 其下單一大圓環
             return UiNode::VStack {
-                gap: 6.0,
-                padding: 16.0,
+                gap: 2.0 * SPACING_UNIT_DIP,
+                padding: 4.0 * SPACING_UNIT_DIP,
                 children: vec![
                     title,
                     UiNode::RingGauge {
@@ -337,16 +301,16 @@ impl Widget for DeviceBatteryWidget {
             // 4×2 橫式詳情：大數字為焦點，進度條與連線資訊貼底
             return UiNode::VStack {
                 gap: 0.0,
-                padding: 16.0,
+                padding: 4.0 * SPACING_UNIT_DIP,
                 children: vec![
                     UiNode::HStack {
-                        gap: 8.0,
+                        gap: 2.0 * SPACING_UNIT_DIP,
                         padding: 0.0,
                         children: if self.show_protocol {
                             vec![
                                 title,
                                 UiNode::Spacer,
-                                UiNode::caption(dev.protocol, 11.0, false),
+                                UiNode::tertiary_caption(dev.protocol),
                             ]
                         } else {
                             vec![title, UiNode::Spacer]
@@ -372,28 +336,48 @@ impl Widget for DeviceBatteryWidget {
         }
 
         // 4×2 圓環（與電池總覽小工具的單一裝置版面一致）：左側圓環內放百分比數字；
-        // 右欄佔滿剩餘寬度、整組垂直置中：標題（裝置名稱純文字）、13 DIP 狀態行
-        // （充電中帶閃電圖示；連線協定預設隱藏，開啟 `show_protocol` 才接在狀態之後），
-        // 其下一條全寬電量條（顏色與圓環同一門檻），把右欄的寬度用滿
-        let mut status_row = vec![UiNode::Text {
-            content: if dev.charging {
-                format!("[bolt] {status}")
-            } else {
-                status.to_string()
-            },
-            size: 13.0,
-            weight: 500,
-            color,
-            tabular_nums: false,
-            ellipsis: false,
-        }];
-        if self.show_protocol && !dev.protocol.is_empty() {
-            status_row.push(UiNode::caption(format!("· {}", dev.protocol), 13.0, false));
+        // 右欄佔滿剩餘寬度、整組垂直置中：標題（裝置名稱純文字），其下狀態行
+        // （充電中帶閃電圖示；連線協定預設隱藏，開啟 `show_protocol` 才接在狀態之後）。
+        // 狀態為空（電量正常）且不顯示協定時不建狀態行，也不再重複一條電量條
+        let protocol_caption = self.show_protocol && !dev.protocol.is_empty();
+        let mut right = vec![UiNode::Spacer, title.clone()];
+        if !status.is_empty() || protocol_caption {
+            let mut status_row = Vec::new();
+            if !status.is_empty() {
+                status_row.push(UiNode::Text {
+                    content: if dev.charging {
+                        format!("[bolt] {status}")
+                    } else {
+                        status.to_string()
+                    },
+                    size: 13.0,
+                    weight: 500,
+                    color,
+                    tabular_nums: false,
+                    ellipsis: false,
+                });
+            }
+            if protocol_caption {
+                status_row.push(UiNode::Text {
+                    content: format!("· {}", dev.protocol),
+                    size: 13.0,
+                    weight: 500,
+                    color: SemanticColor::Tertiary,
+                    tabular_nums: false,
+                    ellipsis: false,
+                });
+            }
+            status_row.push(UiNode::Spacer);
+            right.push(UiNode::HStack {
+                gap: 2.0 * SPACING_UNIT_DIP,
+                padding: 0.0,
+                children: status_row,
+            });
         }
-        status_row.push(UiNode::Spacer);
+        right.push(UiNode::Spacer);
         UiNode::HStack {
-            gap: 16.0,
-            padding: 16.0,
+            gap: 4.0 * SPACING_UNIT_DIP,
+            padding: 4.0 * SPACING_UNIT_DIP,
             children: vec![
                 UiNode::VStack {
                     gap: 0.0,
@@ -406,31 +390,9 @@ impl Widget for DeviceBatteryWidget {
                     }],
                 },
                 UiNode::VStack {
-                    gap: 4.0,
+                    gap: SPACING_UNIT_DIP,
                     padding: 0.0,
-                    children: vec![
-                        UiNode::Spacer,
-                        UiNode::Text {
-                            content: dev.name.clone(),
-                            size: 13.0,
-                            weight: 600,
-                            color: SemanticColor::Primary,
-                            tabular_nums: false,
-                            ellipsis: true,
-                        },
-                        UiNode::HStack {
-                            gap: 6.0,
-                            padding: 0.0,
-                            children: status_row,
-                        },
-                        UiNode::ProgressBar {
-                            label: String::new(),
-                            ratio,
-                            value_text: String::new(),
-                            color,
-                        },
-                        UiNode::Spacer,
-                    ],
+                    children: right,
                 },
             ],
         }
@@ -483,7 +445,7 @@ mod tests {
             FlatNodeKind::RingGauge { value_text, .. } if value_text == "78%"
         )));
 
-        // 4x2：圓環內為百分比；右欄垂直置中一組：13 DIP 標題（裝置名）、13 DIP 狀態行與全寬電量條
+        // 4x2：圓環內為百分比；右欄垂直置中一組：13 DIP 標題（裝置名）與狀態行（電量正常時留空）
         let wide = FrameContext::for_size(WidgetSize::Medium4x2, ThemeMode::Dark, 1.0);
         let texts_of = |w: &DeviceBatteryWidget| -> Vec<(String, f32, u16)> {
             w.on_render(&wide)
@@ -500,33 +462,24 @@ mod tests {
                 })
                 .collect()
         };
-        // 協定名稱預設隱藏
-        assert_eq!(
-            texts_of(&w),
-            vec![
-                ("MX Master 3S".to_string(), 13.0, 600),
-                ("電量正常".to_string(), 13.0, 500)
-            ]
-        );
+        // 協定名稱預設隱藏；78% 電量正常 → 狀態行留空，卡面只剩標題
+        assert_eq!(texts_of(&w), vec![("MX Master 3S".to_string(), 13.0, 600)]);
         let wide_flat = w.on_render(&wide).to_flat_nodes();
         assert!(wide_flat.iter().any(|n| matches!(
             &n.kind,
             FlatNodeKind::RingGauge { value_text, .. } if value_text == "78%"
         )));
-        // 右欄底部的電量條：純橫條（不重複百分比文字），比例與顏色和圓環一致
-        assert!(wide_flat.iter().any(|n| matches!(
-            &n.kind,
-            FlatNodeKind::ProgressBar { label, value_text, ratio, color }
-                if label.is_empty()
-                    && value_text.is_empty()
-                    && (*ratio - 0.78).abs() < 0.001
-                    && *color == SemanticColor::Success
-        )));
+        // 電量條不再重複圓環的百分比與語意色（設計規範 §8.1 資訊減法）
+        assert!(
+            !wide_flat
+                .iter()
+                .any(|n| matches!(n.kind, FlatNodeKind::ProgressBar { .. }))
+        );
         let spacers = wide_flat
             .iter()
             .filter(|n| matches!(n.kind, FlatNodeKind::Spacer))
             .count();
-        assert_eq!(spacers, 3);
+        assert_eq!(spacers, 2);
         // 兩種 4x2 樣式預設都不出現協定；明確開啟 show_protocol 才顯示
         assert!(
             w.on_config_changed("display_style = horizontal_bar")
@@ -547,11 +500,12 @@ show_protocol = true"
     fn empty_texts(w: &DeviceBatteryWidget, size: WidgetSize) -> Vec<(String, f32, SemanticColor)> {
         let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
         let flat = w.on_render(&ctx).to_flat_nodes();
-        // 以電池圖示（而非「—」）表示沒有資料
-        assert!(flat.iter().any(|n| matches!(
-            &n.kind,
-            FlatNodeKind::Image { asset_id, .. } if asset_id == EMPTY_ICON
-        )));
+        // 空狀態以純文字表達（不掛圖示徽章）
+        assert!(
+            !flat
+                .iter()
+                .any(|n| matches!(n.kind, FlatNodeKind::Image { .. }))
+        );
         flat.iter()
             .filter_map(|n| match &n.kind {
                 FlatNodeKind::Text {
@@ -569,29 +523,19 @@ show_protocol = true"
     fn empty_state_without_a_chosen_device_points_to_settings() {
         let w = DeviceBatteryWidget::default();
         let primary = SemanticColor::Primary;
-        let secondary = SemanticColor::Secondary;
-        // 2×2：說明拆成兩行，不被截斷
-        assert_eq!(
-            empty_texts(&w, WidgetSize::Small2x2),
-            vec![
-                (EMPTY_TITLE.to_string(), 13.0, primary),
-                ("尚未選擇裝置".to_string(), 13.0, primary),
-                ("可在設定中選擇".to_string(), 11.0, secondary),
-                ("要追蹤的藍牙裝置".to_string(), 11.0, secondary),
-            ]
-        );
-        assert_eq!(
-            empty_texts(&w, WidgetSize::Medium4x2),
-            vec![
-                (EMPTY_TITLE.to_string(), 13.0, primary),
-                ("尚未選擇裝置".to_string(), 13.0, primary),
-                (
-                    "可在設定中選擇要追蹤的藍牙裝置".to_string(),
-                    12.0,
-                    secondary
-                ),
-            ]
-        );
+        let tertiary = SemanticColor::Tertiary;
+        // 2×2 與 4×2 同文案：單行說明（11 DIP 在 128 DIP 寬內不截斷）
+        for size in [WidgetSize::Small2x2, WidgetSize::Medium4x2] {
+            assert_eq!(
+                empty_texts(&w, size),
+                vec![
+                    (EMPTY_TITLE.to_string(), 13.0, primary),
+                    ("尚未選擇裝置".to_string(), 13.0, primary),
+                    ("可在設定中選擇裝置".to_string(), 11.0, tertiary),
+                ],
+                "{size:?}"
+            );
+        }
     }
 
     #[test]
@@ -603,7 +547,7 @@ show_protocol = true"
             let texts = empty_texts(&w, size);
             assert_eq!(texts[1].0, "找不到 AirPods", "{size:?}");
             assert_eq!(texts[2].0, "確認裝置已開機並連線", "{size:?}");
-            assert_eq!(texts[2].2, SemanticColor::Secondary);
+            assert_eq!(texts[2].2, SemanticColor::Tertiary);
             assert_eq!(texts.len(), 3);
         }
         // 以槽位指定但該槽位沒有裝置
@@ -625,6 +569,39 @@ show_protocol = true"
                 assert!(empty_texts(widget, size).iter().all(|(_, s, _)| *s >= 11.0));
             }
         }
+    }
+
+    /// 連線／協定贅詞（`(USB cable)` 等後綴）由 `clean_hardware_name` 清洗；
+    /// 關鍵字仍比對原始名稱，卡面標題只顯示主名稱。
+    #[test]
+    fn wireless_names_are_cleaned_of_connection_noise() {
+        let mut w = DeviceBatteryWidget::default();
+        assert!(w.on_init("device_keyword = Rapoo").is_ok());
+        assert!(w.on_telemetry(&MaskedTelemetryBatch {
+            wireless_devices: Some(vec![WirelessDeviceBattery {
+                name: "Rapoo VT9 PRO (USB cable)".to_string(),
+                kind: WirelessDeviceKind::Mouse,
+                percent: 55,
+                charging: false,
+                protocol: "HID".to_string(),
+            }]),
+            ..MaskedTelemetryBatch::default()
+        }));
+        let flat = w
+            .on_render(&FrameContext::for_size(
+                WidgetSize::Small2x2,
+                ThemeMode::Dark,
+                1.0,
+            ))
+            .to_flat_nodes();
+        assert!(flat.iter().any(|n| matches!(
+            &n.kind,
+            FlatNodeKind::Text { content, .. } if content == "Rapoo VT9 PRO"
+        )));
+        assert!(flat.iter().all(|n| match &n.kind {
+            FlatNodeKind::Text { content, .. } => !content.contains("USB cable"),
+            _ => true,
+        }));
     }
 
     /// 關鍵字找不到但有其他裝置時，依目標模式改顯示其他裝置（設定說明為「優先顯示」）。

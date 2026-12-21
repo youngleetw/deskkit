@@ -53,7 +53,7 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// 毛玻璃底層模式（支援 Phase 0 `P0-02` 自模糊桌布 vs DWM Backdrop 實機對照）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackdropMode {
-    /// 主方案：關閉 DWM 8px 系統圓角與系統 Acrylic，由 Direct2D 自繪 20 DIP 圓角 + 預先模糊桌布快取
+    /// 主方案：關閉 DWM 8px 系統圓角與系統 Acrylic，由 Direct2D 自繪 24 DIP（`CARD_CORNER_RADIUS_DIP`）Apple Squircle 圓角 + 預先模糊桌布快取
     #[default]
     SelfBlurredWallpaper,
     /// 對照方案：啟用 Windows 11 DWM `DWMSBT_TRANSIENTWINDOW` 系統毛玻璃
@@ -129,7 +129,91 @@ struct WindowState {
     uia_root: Option<IRawElementProviderSimple>,
 }
 
-/// 判斷客戶區座標 `(x, y)` 是否落於圓角矩形內部（純幾何函式，與 `WM_NCHITTEST` 及單元測試共用）。
+/// Apple 連續曲率圓角（Squircle）延伸倍率與三段三次貝茲係數（單位：圓角半徑 `r`），
+/// 與 `deskkit-render/src/painter.rs::squircle_geometry` 保持完全同源。
+const SQUIRCLE_EXTENT: f32 = 1.528_665;
+/// 第一段貝茲（邊緣切點至轉角主弧）之短軸終點；此區間 `x(t) = SQUIRCLE_SEG0_END_X * t^3` 具閉式反函數。
+const SQUIRCLE_SEG0_END_X: f32 = 0.074_911;
+/// 第一段貝茲沿長軸之四個控制點（`t = 0..=1` 單調遞減，自 `SQUIRCLE_EXTENT` 至 `0.631_494`）。
+const SQUIRCLE_SEG0_Y: [f32; 4] = [SQUIRCLE_EXTENT, 1.088_493, 0.868_407, 0.631_494];
+/// 第二段貝茲（轉角主弧）之四個軸向控制點（對稱軸互為反向序列）。
+const SQUIRCLE_SEG1_X: [f32; 4] = [0.074_911, 0.169_060, 0.372_824, 0.631_494];
+const SQUIRCLE_SEG1_Y: [f32; 4] = [0.631_494, 0.372_824, 0.169_060, 0.074_911];
+/// 第二段貝茲於對角線 `t = 0.5` 之座標：`0.125*(p0+p3) + 0.375*(p1+p2)`。
+const SQUIRCLE_DIAGONAL: f32 = 0.125 * (SQUIRCLE_SEG1_X[0] + SQUIRCLE_SEG1_X[3])
+    + 0.375 * (SQUIRCLE_SEG1_X[1] + SQUIRCLE_SEG1_X[2]);
+
+#[inline]
+fn eval_cubic(p: [f32; 4], t: f32) -> f32 {
+    let u = 1.0 - t;
+    let uu = u * u;
+    let tt = t * t;
+    uu * u * p[0] + 3.0 * uu * t * p[1] + 3.0 * u * tt * p[2] + tt * t * p[3]
+}
+
+#[inline]
+fn eval_cubic_deriv(p: [f32; 4], t: f32) -> f32 {
+    let u = 1.0 - t;
+    3.0 * (u * u * (p[1] - p[0]) + 2.0 * u * t * (p[2] - p[1]) + t * t * (p[3] - p[2]))
+}
+
+/// 判斷卡片座標 `(x, y)` 是否落於 Apple 連續曲率圓角（Squircle）內部（無分配純幾何函式，與 `WM_NCHITTEST` 及單元測試共用）。
+///
+/// 幾何邊界與 `deskkit-render/src/painter.rs::squircle_geometry`（`SQUIRCLE_EXTENT = 1.528_665` 與三段三次貝茲係數）完全對齊：
+/// 落於四角圓角外的透明角落點 100% 回傳 `false`，`WM_NCHITTEST` 據此回傳 `HTTRANSPARENT` 透傳給桌面圖標。
+#[must_use]
+#[allow(clippy::many_single_char_names)] // 沿用貝茲幾何標準符號（x y r u v t nx ny）
+pub fn point_inside_squircle(x: f32, y: f32, width: f32, height: f32, radius: f32) -> bool {
+    if !(0.0..width).contains(&x) || !(0.0..height).contains(&y) {
+        return false;
+    }
+    if radius <= 0.0 {
+        return true;
+    }
+    let r = radius.min(width.min(height) * 0.5 / SQUIRCLE_EXTENT);
+    if r <= 0.0 {
+        return true;
+    }
+
+    // 摺疊至最近角落，取得至相鄰兩邊的垂直距離
+    let dx = x.min(width - x);
+    let dy = y.min(height - y);
+    let extent = SQUIRCLE_EXTENT * r;
+    if dx >= extent || dy >= extent {
+        return true;
+    }
+
+    // 歸一化並依對角線對稱摺疊使 `0 <= u <= v < SQUIRCLE_EXTENT`
+    let nx = dx / r;
+    let ny = dy / r;
+    let (u, v) = if nx <= ny { (nx, ny) } else { (ny, nx) };
+
+    // 邊界曲線單調遞減且在 (SQUIRCLE_DIAGONAL, SQUIRCLE_DIAGONAL) 跨過對角線；
+    // 當 `u >= SQUIRCLE_DIAGONAL` 且 `v >= u` 時必在曲線內側。
+    if u >= SQUIRCLE_DIAGONAL {
+        return true;
+    }
+
+    let boundary_v = if u <= SQUIRCLE_SEG0_END_X {
+        // 第一段 `x(t) = SQUIRCLE_SEG0_END_X * t^3`，直接閉式開立方根求精確參數 `t`
+        let t = (u / SQUIRCLE_SEG0_END_X).clamp(0.0, 1.0).cbrt();
+        eval_cubic(SQUIRCLE_SEG0_Y, t)
+    } else {
+        // 第二段前半 `t in [0, 0.5]`，`x(t)` 嚴格單調遞增且導數恆 >= 0.282；
+        // 4 次牛頓迭代即收斂至 f32 機器精度（< 1e-6）。
+        let mut t = 0.5 * (u - SQUIRCLE_SEG0_END_X) / (SQUIRCLE_DIAGONAL - SQUIRCLE_SEG0_END_X);
+        for _ in 0..4 {
+            let err = eval_cubic(SQUIRCLE_SEG1_X, t) - u;
+            let deriv = eval_cubic_deriv(SQUIRCLE_SEG1_X, t);
+            t = (t - err / deriv).clamp(0.0, 0.5);
+        }
+        eval_cubic(SQUIRCLE_SEG1_Y, t)
+    };
+
+    v >= boundary_v
+}
+
+/// 判斷客戶區座標 `(x, y)` 是否落於標準圓弧圓角矩形內部（純幾何函式，與 Direct2D `CreateRoundedRectangleGeometry` 一致，供桌面輕量提示膠囊等使用）。
 ///
 /// 落於四個圓角外的透明角落點回傳 `false`，`WM_NCHITTEST` 將據此回傳 `HTTRANSPARENT` 透傳給桌面圖標。
 #[must_use]
@@ -855,16 +939,17 @@ unsafe extern "system" fn widget_wnd_proc(
                         };
                         #[allow(clippy::cast_precision_loss)]
                         let radius_px = CARD_CORNER_RADIUS_DIP * (dpi as f32 / 96.0);
-                        // 命中測試僅認卡片本體；投影外擴邊一律透傳
+                        // 命中測試僅認卡片本體（Apple Squircle 連續曲率圓角）；投影外擴邊與圓角外透明區一律透傳。
+                        // 以像素中心 `(pt - o) + 0.5` 對齊 Direct2D 光柵化座標，確保四角完全對稱。
                         let o = if state_ptr.is_null() {
                             0
                         } else {
                             (*state_ptr).outset_px
                         };
                         #[allow(clippy::cast_precision_loss)]
-                        let inside = point_inside_rounded_rect(
-                            (pt.x - o) as f32,
-                            (pt.y - o) as f32,
+                        let inside = point_inside_squircle(
+                            (pt.x - o) as f32 + 0.5,
+                            (pt.y - o) as f32 + 0.5,
                             (rc.right - rc.left - 2 * o) as f32,
                             (rc.bottom - rc.top - 2 * o) as f32,
                             radius_px,
@@ -1240,16 +1325,157 @@ mod tests {
 
     #[test]
     fn rounded_rect_hit_test_passes_through_transparent_corners() {
-        // 160x160 卡片、20 DIP 圓角：四角頂點 (1,1) 與 (158,158) 必在圓角外 -> HTTRANSPARENT
-        assert!(!point_inside_rounded_rect(1.0, 1.0, 160.0, 160.0, 20.0));
-        assert!(!point_inside_rounded_rect(158.0, 1.0, 160.0, 160.0, 20.0));
-        assert!(!point_inside_rounded_rect(1.0, 158.0, 160.0, 160.0, 20.0));
-        assert!(!point_inside_rounded_rect(158.0, 158.0, 160.0, 160.0, 20.0));
+        // 160x160、24 DIP（CARD_CORNER_RADIUS_DIP）圓弧圓角：四角頂點必在圓角外 -> HTTRANSPARENT
+        let r = CARD_CORNER_RADIUS_DIP;
+        assert!(!point_inside_rounded_rect(1.0, 1.0, 160.0, 160.0, r));
+        assert!(!point_inside_rounded_rect(158.0, 1.0, 160.0, 160.0, r));
+        assert!(!point_inside_rounded_rect(1.0, 158.0, 160.0, 160.0, r));
+        assert!(!point_inside_rounded_rect(158.0, 158.0, 160.0, 160.0, r));
 
         // 中心與邊緣直線段內皆命中
-        assert!(point_inside_rounded_rect(80.0, 80.0, 160.0, 160.0, 20.0));
-        assert!(point_inside_rounded_rect(80.0, 2.0, 160.0, 160.0, 20.0));
-        assert!(point_inside_rounded_rect(10.0, 10.0, 160.0, 160.0, 20.0));
+        assert!(point_inside_rounded_rect(80.0, 80.0, 160.0, 160.0, r));
+        assert!(point_inside_rounded_rect(80.0, 2.0, 160.0, 160.0, r));
+        assert!(point_inside_rounded_rect(10.0, 10.0, 160.0, 160.0, r));
+    }
+
+    #[test]
+    fn squircle_hit_test_passes_through_transparent_corners_and_matches_card_interior() {
+        let (w, h, r) = (160.0_f32, 160.0_f32, CARD_CORNER_RADIUS_DIP);
+
+        // 中心點與四邊內側直線段必命中
+        assert!(point_inside_squircle(80.0, 80.0, w, h, r));
+        assert!(point_inside_squircle(80.0, 0.5, w, h, r));
+        assert!(point_inside_squircle(80.0, 159.5, w, h, r));
+        assert!(point_inside_squircle(0.5, 80.0, w, h, r));
+        assert!(point_inside_squircle(159.5, 80.0, w, h, r));
+
+        // 四個角落最外緣透明像素（含 (0,0)、(0.5,0.5)、(1,1)、(4,4)、(6.5,6.5) 及四面對稱點）
+        // 100% 回傳 false -> WM_NCHITTEST 回傳 HTTRANSPARENT
+        for &(cx, cy) in &[(0.0, 0.0), (0.5, 0.5), (1.0, 1.0), (4.0, 4.0), (6.5, 6.5)] {
+            assert!(
+                !point_inside_squircle(cx, cy, w, h, r),
+                "top-left ({cx}, {cy}) should pass through"
+            );
+            assert!(
+                !point_inside_squircle(w - cx - 0.001, cy, w, h, r),
+                "top-right mirror of ({cx}, {cy}) should pass through"
+            );
+            assert!(
+                !point_inside_squircle(cx, h - cy - 0.001, w, h, r),
+                "bottom-left mirror of ({cx}, {cy}) should pass through"
+            );
+            assert!(
+                !point_inside_squircle(w - cx - 0.001, h - cy - 0.001, w, h, r),
+                "bottom-right mirror of ({cx}, {cy}) should pass through"
+            );
+        }
+
+        // Squircle 轉角內部（對角線交點為 SQUIRCLE_DIAGONAL * 24 ≈ 6.996 DIP）
+        for &(cx, cy) in &[(7.5, 7.5), (10.0, 10.0), (24.0, 24.0), (4.0, 16.0)] {
+            assert!(
+                point_inside_squircle(cx, cy, w, h, r),
+                "top-left ({cx}, {cy}) should hit"
+            );
+            assert!(
+                point_inside_squircle(w - cx, cy, w, h, r),
+                "top-right ({cx}, {cy}) should hit"
+            );
+            assert!(
+                point_inside_squircle(cx, h - cy, w, h, r),
+                "bottom-left ({cx}, {cy}) should hit"
+            );
+            assert!(
+                point_inside_squircle(w - cx, h - cy, w, h, r),
+                "bottom-right ({cx}, {cy}) should hit"
+            );
+        }
+
+        // 超出矩形邊界一律透傳
+        assert!(!point_inside_squircle(-0.5, 80.0, w, h, r));
+        assert!(!point_inside_squircle(80.0, -0.5, w, h, r));
+        assert!(!point_inside_squircle(w, 80.0, w, h, r));
+        assert!(!point_inside_squircle(80.0, h, w, h, r));
+    }
+
+    #[test]
+    fn squircle_hit_test_rejects_transparent_crescent_that_circular_arc_misclassified() {
+        let (w, h, r) = (160.0_f32, 160.0_f32, CARD_CORNER_RADIUS_DIP);
+        // Apple Squircle 於 1.528665*r（≈36.69 DIP）即提早向內彎曲，
+        // 下列像素在純圓弧內側但位於 painter.rs Squircle 外側透明區：必須透傳
+        for &(x, y) in &[(0.25, 22.0), (1.5, 16.0), (0.05, 28.0)] {
+            assert!(
+                point_inside_rounded_rect(x, y, w, h, r),
+                "sanity: ({x}, {y}) lies inside pure circular arc"
+            );
+            assert!(
+                !point_inside_squircle(x, y, w, h, r),
+                "({x}, {y}) lies outside Apple Squircle and must return HTTRANSPARENT"
+            );
+            // 交換 x/y（對稱軸另一側）同樣須透傳
+            assert!(
+                !point_inside_squircle(y, x, w, h, r),
+                "({y}, {x}) symmetric crescent must return HTTRANSPARENT"
+            );
+        }
+    }
+
+    #[test]
+    fn squircle_hit_test_matches_painter_bezier_boundary_across_all_three_segments() {
+        let (w, h, r) = (320.0_f32, 160.0_f32, CARD_CORNER_RADIUS_DIP * 1.5);
+        // 直接依 painter.rs 三段貝茲公式取樣邊界點，驗證內偏/外偏 0.05 px 精準翻轉
+        let segs = [
+            ([0.0, 0.0, 0.0, SQUIRCLE_SEG0_END_X], SQUIRCLE_SEG0_Y),
+            (SQUIRCLE_SEG1_X, SQUIRCLE_SEG1_Y),
+            (
+                [0.631_494, 0.868_407, 1.088_493, SQUIRCLE_EXTENT],
+                [SQUIRCLE_SEG0_END_X, 0.0, 0.0, 0.0],
+            ),
+        ];
+        let eps = 0.05_f32;
+        for (px, py) in segs {
+            for step in 1..10_u8 {
+                let t = f32::from(step) / 10.0;
+                let bx = eval_cubic(px, t) * r;
+                let by = eval_cubic(py, t) * r;
+                // 向卡片內部偏移必命中、向角落外側偏移必透傳
+                assert!(
+                    point_inside_squircle(bx + eps, by + eps, w, h, r),
+                    "inward sample ({bx}, {by}) t={t} must hit"
+                );
+                assert!(
+                    !point_inside_squircle((bx - eps).max(0.0), (by - eps).max(0.0), w, h, r),
+                    "outward sample ({bx}, {by}) t={t} must pass through"
+                );
+                // 驗證右下角對稱鏡射
+                assert!(
+                    point_inside_squircle(w - (bx + eps), h - (by + eps), w, h, r),
+                    "bottom-right inward ({bx}, {by}) t={t} must hit"
+                );
+                assert!(
+                    !point_inside_squircle(
+                        w - (bx - eps).max(0.001),
+                        h - (by - eps).max(0.001),
+                        w,
+                        h,
+                        r
+                    ),
+                    "bottom-right outward ({bx}, {by}) t={t} must pass through"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn squircle_hit_test_handles_degenerate_and_clamped_radii() {
+        // 半徑 0：退化為完整矩形
+        assert!(point_inside_squircle(0.0, 0.0, 100.0, 100.0, 0.0));
+        assert!(!point_inside_squircle(100.0, 50.0, 100.0, 100.0, 0.0));
+        // 零尺寸：永不命中
+        assert!(!point_inside_squircle(0.0, 0.0, 0.0, 100.0, 24.0));
+        assert!(!point_inside_squircle(0.0, 0.0, 100.0, 0.0, 24.0));
+        // 超大半徑應自動夾限於 min(w, h) * 0.5 / SQUIRCLE_EXTENT（與 painter.rs 一致）
+        assert!(point_inside_squircle(50.0, 50.0, 100.0, 100.0, 200.0));
+        assert!(!point_inside_squircle(1.0, 1.0, 100.0, 100.0, 200.0));
     }
 
     #[test]

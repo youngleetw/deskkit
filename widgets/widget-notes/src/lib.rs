@@ -237,24 +237,6 @@ impl NotesWidget {
         }
     }
 
-    /// 單欄清單附帶細分隔線（Apple 提醒事項風格）。
-    fn divided_rows(
-        entries: &[(usize, &TodoItem)],
-        cap: usize,
-        text_budget: Option<f32>,
-        size: f32,
-    ) -> Vec<UiNode> {
-        let raw = Self::column_rows(entries, cap, text_budget, size);
-        let mut out = Vec::with_capacity(raw.len().saturating_mul(2));
-        for (idx, row) in raw.into_iter().enumerate() {
-            if idx > 0 {
-                out.push(UiNode::divider());
-            }
-            out.push(row);
-        }
-        out
-    }
-
     /// 完成進度條（大尺寸卡片底部或左側摘要用；清單為空時不顯示）。
     fn progress_bar(&self) -> Option<UiNode> {
         let total = self.items.len();
@@ -276,14 +258,14 @@ impl NotesWidget {
         })
     }
 
-    /// 4×4 單欄清單：項目間以 Apple 提醒事項細分隔線區隔；項目少（≤ 5 項）時於底部放完成進度條
-    /// 收束版面，避免下半部大片留白（不加「新增項目」佔位列或假空狀態插圖）。
+    /// 4×4 單欄清單：項目間僅以列距區隔（無逐列細線，Quiet Glass 克制）；項目少（≤ 5 項）時
+    /// 於底部放完成進度條收束版面，避免下半部大片留白（不加「新增項目」佔位列或假空狀態插圖）。
     fn tall_list(&self, entries: &[(usize, &TodoItem)], cap: usize, no_items: bool) -> UiNode {
         if entries.is_empty() {
             return Self::finished_hint(no_items);
         }
         let size = Self::tall_text_size(entries.len());
-        let rows = Self::divided_rows(entries, cap, None, size);
+        let rows = Self::column_rows(entries, cap, None, size);
         let gap = if entries.len() <= ROOMY_ROWS {
             8.0
         } else if entries.len() == ROOMY_ROWS + 1 {
@@ -310,21 +292,15 @@ impl NotesWidget {
         }
     }
 
-    /// 6×4 雙欄摘要版面（項目 ≤ 6 項）：左欄顯示醒目待完成大數字與完成進度條，
-    /// 中間以垂直細分隔線區隔，右欄為帶細分隔線的互動待辦清單（Apple 提醒事項大卡構圖）。
+    /// 6×4 雙欄摘要版面（項目 ≤ 6 項）：左欄顯示醒目待完成大數字（主色）與 Tertiary 副標、
+    /// 完成進度條，中間以垂直細分隔線區隔，右欄為互動待辦清單（列距區隔、無逐列細線；
+    /// Apple 提醒事項大卡構圖）。
     fn wide_summary_body(
         &self,
         entries: &[(usize, &TodoItem)],
         pending_count: usize,
         no_items: bool,
     ) -> UiNode {
-        let hero_color = if !no_items && pending_count == 0 {
-            SemanticColor::Success
-        } else if pending_count > 0 {
-            SemanticColor::Accent
-        } else {
-            SemanticColor::Secondary
-        };
         let subtitle = if no_items {
             "尚無待辦"
         } else if pending_count == 0 {
@@ -337,11 +313,11 @@ impl NotesWidget {
                 content: pending_count.to_string(),
                 size: 48.0,
                 weight: 400,
-                color: hero_color,
+                color: SemanticColor::Primary,
                 tabular_nums: true,
                 ellipsis: false,
             },
-            UiNode::caption(subtitle, 13.0, false),
+            UiNode::tertiary_caption(subtitle),
             UiNode::Spacer,
         ];
         if let Some(bar) = self.progress_bar() {
@@ -352,11 +328,11 @@ impl NotesWidget {
             Self::finished_hint(no_items)
         } else {
             let size = Self::tall_text_size(entries.len());
-            let gap = if entries.len() <= 4 { 10.0 } else { 6.0 };
+            let gap = if entries.len() <= 4 { 12.0 } else { 8.0 };
             UiNode::VStack {
                 gap,
                 padding: 0.0,
-                children: Self::divided_rows(entries, WIDE_COLUMN_ROWS, None, size),
+                children: Self::column_rows(entries, WIDE_COLUMN_ROWS, None, size),
             }
         };
         UiNode::HStack {
@@ -364,7 +340,7 @@ impl NotesWidget {
             padding: 0.0,
             children: vec![
                 UiNode::VStack {
-                    gap: 6.0,
+                    gap: 8.0,
                     padding: 0.0,
                     children: left,
                 },
@@ -383,7 +359,7 @@ impl NotesWidget {
         }
     }
 
-    /// 空狀態提示：勾勾圖示與一行 15 DIP 次要色說明，於剩餘空間垂直置中。
+    /// 空狀態提示：單色微透明白勾勾圖示與一行 15 DIP 次要色說明，於剩餘空間垂直置中。
     ///
     /// 包在唯一會伸展的直欄內，前後彈性間隔把圖示與說明夾在剩餘空間正中央。
     fn finished_hint(empty: bool) -> UiNode {
@@ -393,8 +369,9 @@ impl NotesWidget {
             children: vec![
                 UiNode::Spacer,
                 Self::centered(UiNode::Image {
-                    asset_id: "icon:check:success@40".to_string(),
-                    corner_radius: 20.0,
+                    // Quiet Glass §6.2：空狀態小圖示單色微透明白、無彩色實心圓底徽章
+                    asset_id: "icon:check:secondary:plain@32".to_string(),
+                    corner_radius: 0.0,
                 }),
                 Self::centered(UiNode::Text {
                     content: if empty {
@@ -430,7 +407,7 @@ impl NotesWidget {
             children: right,
         });
         UiNode::HStack {
-            gap: if divided { 14.0 } else { 16.0 },
+            gap: if divided { 12.0 } else { 16.0 },
             padding: 0.0,
             children,
         }
@@ -481,6 +458,8 @@ impl NotesWidget {
                 }]),
                 cell(Vec::new()),
                 cell(vec![UiNode::Button {
+                    // 「+」鍵為 Standard 玻璃膠囊（不加 `:primary` / `:plain` 後綴）：
+                    // 宿主畫成三態微透明白玻璃＋頂部高光（Quiet Glass §6.4）
                     action_id: ADD_ACTION.to_string(),
                     label: String::new(),
                     icon: Some("plus".to_string()),
@@ -724,7 +703,8 @@ impl Widget for NotesWidget {
         }
         body_children.push(self.body(ctx.size, &ordered, pending.len()));
         UiNode::VStack {
-            gap: if tall { 4.0 } else { 2.0 },
+            // 表頭與內文同取 4 DIP 格線級（Quiet Glass §3.3）
+            gap: 4.0,
             padding: ROOT_PADDING,
             children: vec![
                 Self::header(title_area),
@@ -777,7 +757,7 @@ impl NotesWidget {
                         true,
                     )
                 } else {
-                    // 由上往下排並以細分隔線區隔；項目少時於底緣收束完成進度條
+                    // 由上往下排、僅以列距區隔；項目少時於底緣收束完成進度條
                     self.tall_list(ordered, TALL_ROWS, no_items)
                 }
             }

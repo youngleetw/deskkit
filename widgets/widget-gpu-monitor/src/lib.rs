@@ -156,6 +156,37 @@ impl GpuMonitorWidget {
         }
     }
 
+    /// 第三層輔助文字（Quiet Glass `Tertiary`）：引擎名稱、峰值與平均、時間範圍等次要說明，
+    /// 不與標題和焦點數字爭視覺層級。
+    fn tertiary_text(content: impl Into<String>, size: f32, tabular_nums: bool) -> UiNode {
+        UiNode::Text {
+            content: content.into(),
+            size,
+            weight: 400,
+            color: SemanticColor::Tertiary,
+            tabular_nums,
+            ellipsis: true,
+        }
+    }
+
+    /// 標題列：左側為顯卡名稱、右側為溫度（Tertiary；驅動有回報且 `show_temperature`
+    /// 啟用時才顯示）。溫度不再混入狀態說明列，避免與引擎名稱爭層級。
+    fn title_row(&self) -> UiNode {
+        let mut children = vec![self.title(), UiNode::Spacer];
+        if let Some(celsius) = self.temperature() {
+            children.push(Self::tertiary_text(
+                format!("[flame] {celsius:.0}°C"),
+                11.0,
+                true,
+            ));
+        }
+        UiNode::HStack {
+            gap: 8.0,
+            padding: 0.0,
+            children,
+        }
+    }
+
     fn pct_text(&self) -> String {
         if self.detail.is_some() {
             format!("{:.0}%", self.overall_pct())
@@ -190,19 +221,15 @@ impl GpuMonitorWidget {
         }
     }
 
-    /// 最忙碌引擎名稱與溫度（有回報時）組成的註解。
+    /// 最忙碌引擎名稱（溫度已移至標題列右側；無資料或無引擎時為「等待資料」）。
     fn status_caption(&self) -> String {
         let Some(detail) = self.detail.as_ref() else {
             return "等待資料".to_string();
         };
-        let mut parts: Vec<String> = Vec::with_capacity(2);
-        if let Some(engine) = detail.engines.first() {
-            parts.push(engine_display_name(&engine.kind));
-        }
-        if let Some(celsius) = self.temperature() {
-            parts.push(format!("{celsius:.0}°C"));
-        }
-        parts.join(" · ")
+        detail.engines.first().map_or_else(
+            || "等待資料".to_string(),
+            |engine| engine_display_name(&engine.kind),
+        )
     }
 
     /// 固定 0–100% 刻度的走勢圖（見 [`fit_to_full_scale`]），大尺寸加水平參考格線。
@@ -221,14 +248,14 @@ impl GpuMonitorWidget {
     fn trend_caption_row(&self) -> UiNode {
         let points = self.history.to_ordered_vec();
         let mut children = vec![
-            UiNode::caption("使用率 · 60 秒", 11.0, true),
+            Self::tertiary_text("使用率 · 60 秒", 11.0, true),
             UiNode::Spacer,
         ];
         if !points.is_empty() {
             let peak = points.iter().copied().fold(0.0_f32, f32::max);
             #[allow(clippy::cast_precision_loss)]
             let mean = points.iter().sum::<f32>() / points.len() as f32;
-            children.push(UiNode::caption(
+            children.push(Self::tertiary_text(
                 format!("峰值 {:.0}% · 平均 {:.0}%", peak * 100.0, mean * 100.0),
                 11.0,
                 true,
@@ -300,7 +327,7 @@ impl GpuMonitorWidget {
     /// 引擎負載（一列至多兩組：見 [`Self::headline_engines`]）：每組為「名稱 數值」，數值緊鄰名稱右側。
     ///
     /// 第一組靠左、第二組靠右（右緣與上方「峰值 · 平均」說明列同樣對齊卡片內距右緣），
-    /// 兩組之間由彈性間隔撐開：組內間距 6 DIP、組間至少 24 DIP，
+    /// 兩組之間由彈性間隔撐開：組內間距 4 DIP、組間至少 24 DIP，
     /// 閱讀順序一看就是「視訊解碼 12%」「複製 3%」兩個配對，而不是四個等距的欄位。
     /// 只有最忙碌的引擎（已是焦點數字）時不畫這一列。
     fn engine_columns(&self) -> Option<UiNode> {
@@ -310,17 +337,10 @@ impl GpuMonitorWidget {
             return None;
         }
         let row = |engine: &deskkit_sdk::GpuEngineUsage| UiNode::HStack {
-            gap: 6.0,
+            gap: 4.0,
             padding: 0.0,
             children: vec![
-                UiNode::Text {
-                    content: engine_display_name(&engine.kind),
-                    size: 12.0,
-                    weight: 400,
-                    color: SemanticColor::Secondary,
-                    tabular_nums: false,
-                    ellipsis: true,
-                },
+                Self::tertiary_text(engine_display_name(&engine.kind), 12.0, false),
                 UiNode::Text {
                     content: format!("{:.0}%", engine.utilization_pct),
                     size: 12.0,
@@ -359,8 +379,8 @@ impl GpuMonitorWidget {
         (total > 0).then(|| format!("{label} {}", format_usage(used, total)))
     }
 
-    /// 2×2：標題、焦點數字，其正下方的橫條即為同一個使用率（與焦點數字一致），
-    /// 再下為最忙引擎與溫度、記憶體次要小字（文字標明「記憶體」，不另畫無標籤的記憶體橫條）。
+    /// 2×2：標題列（右側為溫度）、焦點數字，其正下方的橫條即為同一個使用率（與焦點數字一致），
+    /// 再下為最忙引擎與記憶體次要小字（文字標明「記憶體」，不另畫無標籤的記憶體橫條）。
     fn render_small(&self) -> UiNode {
         let memory = self.small_memory_caption();
         if self.style == GpuStyle::Ring {
@@ -369,13 +389,13 @@ impl GpuMonitorWidget {
                 gap: 4.0,
                 padding: 16.0,
                 children: vec![
-                    self.title(),
+                    self.title_row(),
                     self.ring(),
-                    UiNode::caption(format!("[center]{caption}"), 11.0, true),
+                    Self::tertiary_text(format!("[center]{caption}"), 11.0, true),
                 ],
             };
         }
-        let mut children = vec![self.title(), self.focus_number(36.0)];
+        let mut children = vec![self.title_row(), self.focus_number(36.0)];
         if self.detail.is_some() {
             let pct = self.overall_pct();
             children.push(UiNode::ProgressBar {
@@ -385,8 +405,8 @@ impl GpuMonitorWidget {
                 color: self.load_color(pct),
             });
         }
-        children.push(UiNode::caption(self.status_caption(), 11.0, true));
-        children.extend(memory.map(|text| UiNode::caption(text, 11.0, true)));
+        children.push(Self::tertiary_text(self.status_caption(), 11.0, true));
+        children.extend(memory.map(|text| Self::tertiary_text(text, 11.0, true)));
         UiNode::VStack {
             gap: 4.0,
             padding: 16.0,
@@ -403,16 +423,16 @@ impl GpuMonitorWidget {
                 gap: 2.0,
                 padding: 0.0,
                 children: vec![
-                    self.title(),
+                    self.title_row(),
                     self.focus_number(40.0),
-                    UiNode::caption(self.status_caption(), 11.0, true),
+                    Self::tertiary_text(self.status_caption(), 11.0, true),
                 ],
             }
         };
         let mut right_children = if ring_style {
             vec![
-                self.title(),
-                UiNode::caption(self.status_caption(), 11.0, true),
+                self.title_row(),
+                Self::tertiary_text(self.status_caption(), 11.0, true),
                 UiNode::Spacer,
             ]
         } else {
@@ -425,7 +445,7 @@ impl GpuMonitorWidget {
                 gap: 8.0,
                 padding: 0.0,
                 children: vec![
-                    UiNode::caption("使用率 · 60 秒", 11.0, true),
+                    Self::tertiary_text("使用率 · 60 秒", 11.0, true),
                     UiNode::Spacer,
                     UiNode::Text {
                         content: self.pct_text(),
@@ -440,7 +460,7 @@ impl GpuMonitorWidget {
             right_children.push(self.sparkline(2));
         }
         let right = UiNode::VStack {
-            gap: if ring_style { 6.0 } else { 4.0 },
+            gap: 4.0,
             padding: 0.0,
             children: right_children,
         };
@@ -452,42 +472,21 @@ impl GpuMonitorWidget {
     }
 
     fn render_large(&self) -> UiNode {
-        let temperature = self
-            .temperature()
-            .map_or_else(String::new, |c| format!("[flame] {c:.0}°C"));
-        let mut children = vec![UiNode::HStack {
-            gap: 8.0,
-            padding: 0.0,
-            children: vec![
-                self.title(),
-                UiNode::Spacer,
-                UiNode::caption(temperature, 11.0, true),
-            ],
-        }];
+        let mut children = vec![self.title_row()];
         if self.style == GpuStyle::Ring {
-            children.push(
-                self.ring()
-                    .with_stroke_width(10.5)
-                    .with_value_font_size(32.0),
-            );
+            children.push(self.ring().with_value_font_size(32.0));
         } else {
-            // 標題、主數字、分隔線、帶參考格線的 60 秒走勢圖、分隔線、引擎與記憶體進度條：
-            // 取消上下冗餘彈性空白，走勢圖填滿中段高度，層次緊湊
+            // 標題列、主數字、帶參考格線的 60 秒走勢圖、引擎與記憶體進度條：
+            // 不再畫水平分隔線，改以層級與間距區分；走勢圖填滿中段高度
             children.push(self.focus_number(44.0));
-            children.push(UiNode::divider());
             children.push(UiNode::VStack {
                 gap: 4.0,
                 padding: 0.0,
-                children: vec![self.trend_caption_row(), self.sparkline(3)],
+                children: vec![self.trend_caption_row(), self.sparkline(2)],
             });
         }
-        let engines = self.engine_columns();
-        let bars = self.memory_bars();
-        if engines.is_some() || !bars.is_empty() {
-            children.push(UiNode::divider());
-        }
-        children.extend(engines);
-        children.extend(bars);
+        children.extend(self.engine_columns());
+        children.extend(self.memory_bars());
         UiNode::VStack {
             gap: 8.0,
             padding: 16.0,
@@ -509,42 +508,26 @@ impl GpuMonitorWidget {
     /// 6×4 專屬雙欄監測面板：左欄為顯卡名稱、溫度、焦點數據（或大圓環）與專用／共用記憶體條；
     /// 右欄以垂直細分隔線區隔，放大呈現帶參考格線的 60 秒走勢圖與次要引擎負載。
     fn render_xlarge(&self) -> UiNode {
-        let temperature = self
-            .temperature()
-            .map_or_else(String::new, |c| format!("[flame] {c:.0}°C"));
-        let mut left = vec![UiNode::HStack {
-            gap: 8.0,
-            padding: 0.0,
-            children: vec![
-                self.title(),
-                UiNode::Spacer,
-                UiNode::caption(temperature, 11.0, true),
-            ],
-        }];
+        let mut left = vec![self.title_row()];
         if self.style == GpuStyle::Ring {
-            left.push(
-                self.ring()
-                    .with_stroke_width(11.0)
-                    .with_value_font_size(34.0),
-            );
+            left.push(self.ring().with_value_font_size(34.0));
         } else {
             left.push(self.focus_number(48.0));
-            left.push(UiNode::caption(self.busiest_engine_caption(), 12.0, true));
+            left.push(Self::tertiary_text(
+                self.busiest_engine_caption(),
+                12.0,
+                true,
+            ));
             left.push(UiNode::Spacer);
         }
-        let bars = self.memory_bars();
-        if !bars.is_empty() {
-            left.push(UiNode::divider());
-            left.extend(bars);
-        }
+        left.extend(self.memory_bars());
 
         let mut right = vec![UiNode::VStack {
-            gap: 6.0,
+            gap: 4.0,
             padding: 0.0,
             children: vec![self.trend_caption_row(), self.sparkline(3)],
         }];
         if let Some(engines) = self.engine_columns() {
-            right.push(UiNode::divider());
             right.push(engines);
         }
 
@@ -603,7 +586,7 @@ impl Widget for GpuMonitorWidget {
                     node.style.flex_grow = 0.0;
                 }
             }
-            // 引擎列內的配對組（`HStack [名稱, 數值]`）改採起點緊靠，確保數值緊接名稱 6 DIP
+            // 引擎列內的配對組（`HStack [名稱, 數值]`）改採起點緊靠，確保數值緊接名稱 4 DIP
             let pair_rows: Vec<u32> = flat
                 .iter()
                 .filter(|n| matches!(n.kind, deskkit_sdk::FlatNodeKind::HStack))
@@ -743,7 +726,7 @@ mod tests {
         assert!(
             texts(&widget, WidgetSize::Medium4x2)
                 .iter()
-                .any(|t| t == "3D · 63°C")
+                .any(|t| t == "[flame] 63°C")
         );
         assert!(
             texts(&widget, WidgetSize::Large4x4)
@@ -948,7 +931,7 @@ mod tests {
         // 記憶體改為有標籤的次要小字
         let all = texts(&widget, WidgetSize::Small2x2);
         assert!(all.contains(&"記憶體 3.0 / 12.0 GB".to_string()), "{all:?}");
-        assert!(all.contains(&"3D · 58°C".to_string()));
+        assert!(all.contains(&"[flame] 58°C".to_string()));
 
         // 沒有專用記憶體（內建顯示卡）：改標示共用記憶體
         let mut integrated = batch(None);

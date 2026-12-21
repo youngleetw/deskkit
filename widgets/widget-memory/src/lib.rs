@@ -164,6 +164,19 @@ impl MemoryWidget {
         }
     }
 
+    /// 第三層輔助文字（Quiet Glass `Tertiary`）：用量配對、走勢時間範圍等說明文字，
+    /// 不與標題和焦點數字爭視覺層級。
+    fn tertiary_text(content: impl Into<String>, size: f32, tabular_nums: bool) -> UiNode {
+        UiNode::Text {
+            content: content.into(),
+            size,
+            weight: 400,
+            color: SemanticColor::Tertiary,
+            tabular_nums,
+            ellipsis: true,
+        }
+    }
+
     fn focus_number(&self, size: f32) -> UiNode {
         // 正常狀態的焦點數字維持主要文字色；只有需要注意時才上色
         let color = match self.level_color() {
@@ -220,7 +233,8 @@ impl MemoryWidget {
     /// 走勢圖：資料點足夠才有；不足時整塊不出現（不以「收集中…」佔位），版面讓給其他數據。
     ///
     /// 即使暫時沒有圖也標記「此版面含走勢」，走勢前進時才會重繪、讓圖在資料足夠後出現。
-    fn trend(&self) -> Option<UiNode> {
+    /// `grid_lines` 為水平參考格線數（2×2 小卡高度有限、減為 2 條；其餘尺寸 3 條）。
+    fn trend(&self, grid_lines: u8) -> Option<UiNode> {
         self.trend_visible.set(true);
         let points = self.trend_points();
         if points.len() < TREND_MIN_POINTS {
@@ -233,14 +247,17 @@ impl MemoryWidget {
                 auto_scale: false,
                 color: self.level_color(),
             }
-            .with_grid_lines(3),
+            .with_grid_lines(grid_lines),
         )
     }
 
     /// 走勢區塊：標籤（實際涵蓋時間）加走勢圖；資料點不足時為空。
-    fn trend_section(&self) -> Vec<UiNode> {
-        self.trend().map_or_else(Vec::new, |chart| {
-            vec![UiNode::caption(self.trend_caption(), 11.0, false), chart]
+    fn trend_section(&self, grid_lines: u8) -> Vec<UiNode> {
+        self.trend(grid_lines).map_or_else(Vec::new, |chart| {
+            vec![
+                Self::tertiary_text(self.trend_caption(), 11.0, false),
+                chart,
+            ]
         })
     }
 
@@ -315,12 +332,12 @@ impl MemoryWidget {
             MemoryStyle::Ring => vec![
                 Self::title(),
                 self.ring(),
-                UiNode::caption(format!("[center]{}", self.pair_text()), 11.0, true),
+                Self::tertiary_text(format!("[center]{}", self.pair_text()), 11.0, true),
             ],
             MemoryStyle::Bar => vec![
                 Self::title(),
                 self.focus_number(36.0),
-                UiNode::caption(self.pair_text(), 11.0, true),
+                Self::tertiary_text(self.pair_text(), 11.0, true),
                 UiNode::Spacer,
                 self.bar(),
             ],
@@ -328,9 +345,9 @@ impl MemoryWidget {
                 let mut children = vec![
                     Self::title(),
                     self.focus_number(36.0),
-                    UiNode::caption(self.pair_text(), 11.0, true),
+                    Self::tertiary_text(self.pair_text(), 11.0, true),
                 ];
-                children.extend(self.trend());
+                children.extend(self.trend(2));
                 children
             }
         };
@@ -348,7 +365,7 @@ impl MemoryWidget {
             children: vec![
                 Self::title(),
                 self.focus_number(40.0),
-                UiNode::caption(self.pair_text(), 11.0, true),
+                Self::tertiary_text(self.pair_text(), 11.0, true),
             ],
         };
         let children = match self.style {
@@ -389,13 +406,13 @@ impl MemoryWidget {
                     children: vec![
                         Self::title(),
                         self.focus_number(40.0),
-                        UiNode::caption(self.pair_text(), 11.0, true),
+                        Self::tertiary_text(self.pair_text(), 11.0, true),
                         UiNode::Spacer,
                         self.bar(),
                     ],
                 },
                 UiNode::VStack {
-                    gap: 6.0,
+                    gap: 8.0,
                     padding: 0.0,
                     children: self.stat_rows(3, true),
                 },
@@ -403,14 +420,14 @@ impl MemoryWidget {
             // 走勢圖包在直欄內與左欄等分寬度，避免圖表的最小寬度擠壓焦點數字
             // 走勢資料還不夠時，右欄改放次要數據而不是留白
             MemoryStyle::Trend => {
-                let mut chart = self.trend_section();
+                let mut chart = self.trend_section(3);
                 if chart.is_empty() {
                     chart = self.stat_rows(3, true);
                 }
                 vec![
                     summary,
                     UiNode::VStack {
-                        gap: 6.0,
+                        gap: 8.0,
                         padding: 0.0,
                         children: chart,
                     },
@@ -446,18 +463,18 @@ impl MemoryWidget {
             MemoryStyle::Ring => children.push(self.ring()),
             MemoryStyle::Bar => {
                 children.push(self.focus_number(44.0));
-                children.push(UiNode::caption(self.pair_text(), 12.0, true));
+                children.push(Self::tertiary_text(self.pair_text(), 12.0, true));
                 children.push(self.bar());
                 children.push(UiNode::Spacer);
             }
             MemoryStyle::Trend => {
                 children.push(self.focus_number(44.0));
-                children.push(UiNode::caption(self.pair_text(), 12.0, true));
-                children.extend(self.trend());
+                children.push(Self::tertiary_text(self.pair_text(), 12.0, true));
+                children.extend(self.trend(3));
             }
         }
         if self.style == MemoryStyle::Ring {
-            children.push(UiNode::caption(
+            children.push(Self::tertiary_text(
                 format!("[center]{}", self.pair_text()),
                 12.0,
                 true,
@@ -466,9 +483,6 @@ impl MemoryWidget {
         let commit = self.commit_bar();
         let include_commit = self.detail.is_none();
         let stats = self.stat_rows(3, include_commit);
-        if commit.is_some() || !stats.is_empty() {
-            children.push(UiNode::divider());
-        }
         if let Some(bar) = commit {
             children.push(bar);
         }
@@ -481,25 +495,22 @@ impl MemoryWidget {
     }
 
     fn render_xlarge(&self) -> UiNode {
-        let mut right = self.trend_section();
+        let mut right = self.trend_section(3);
         let has_trend = !right.is_empty();
         // 圓環風格且沒有走勢圖：右欄只有數據列，改用寬鬆列距（約 41 DIP）與 13 DIP 字級填滿欄高
         let roomy = self.style == MemoryStyle::Ring && !has_trend;
         let mut left = vec![Self::title()];
         match self.style {
-            // 圓環吃滿整欄高度；用量併入右欄的數據列，圓環下方不再有一行貼底的孤立數字
+            // 圓環以彈性高度吃滿標題以下的整欄並由繪圖器垂直置中（不再墊空白列）；
+            // 用量併入右欄的數據列，圓環下方不再有一行貼底的孤立數字
             MemoryStyle::Ring => {
                 left.push(self.ring());
-                if roomy {
-                    // 圓環下方墊一行與標題等高的空白：圓環落在卡片垂直中線，與右欄置中的清單對齊
-                    left.push(UiNode::caption(" ", 13.0, false));
-                }
             }
             // 焦點數字緊接標題；有走勢圖時次要數據沉到左欄底部、右欄整欄留給走勢，
             // 走勢資料還不夠時數據改列在右欄（不留一整欄空白）
             MemoryStyle::Bar | MemoryStyle::Trend => {
                 left.push(self.focus_number(56.0));
-                left.push(UiNode::caption(self.pair_text(), 12.0, true));
+                left.push(Self::tertiary_text(self.pair_text(), 12.0, true));
                 if self.style == MemoryStyle::Bar {
                     left.push(self.bar());
                 }
@@ -535,7 +546,7 @@ impl MemoryWidget {
             padding: 16.0,
             children: vec![
                 UiNode::VStack {
-                    gap: 6.0,
+                    gap: 8.0,
                     padding: 0.0,
                     children: left,
                 },
@@ -819,18 +830,13 @@ mod tests {
             flat.iter().any(|n| n.parent == Some(0)
                 && matches!(n.kind, FlatNodeKind::Divider { vertical: true }))
         );
-        // 左欄：標題、圓環、與標題等高的空白（圓環因此垂直置中）
+        // 左欄：標題、圓環（圓環以彈性高度填滿剩餘欄位、由繪圖器垂直置中）
         let left: Vec<_> = flat
             .iter()
             .filter(|n| n.parent == Some(columns[0].id))
             .collect();
-        assert_eq!(left.len(), 3);
+        assert_eq!(left.len(), 2);
         assert!(matches!(left[1].kind, FlatNodeKind::RingGauge { .. }));
-        assert!(matches!(
-            &left[2].kind,
-            FlatNodeKind::Text { content, size, .. }
-                if content.trim().is_empty() && (*size - 13.0).abs() < 0.01
-        ));
         // 右欄：上下各一個彈性間隔，數據列以寬鬆列距與 13 DIP 字級置中
         let right: Vec<_> = flat
             .iter()

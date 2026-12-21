@@ -171,7 +171,7 @@ impl DiskActivityWidget {
         }
     }
 
-    /// ↑ 寫入：成功綠，走勢圖的次折線（引擎固定以成功綠繪製次折線）。
+    /// ↑ 寫入：成功綠，走勢圖的次折線（引擎以青藍繪製次折線）。
     fn write_side(&self) -> RateSide {
         RateSide {
             icon: "up",
@@ -214,7 +214,8 @@ impl DiskActivityWidget {
         self.rate_number(self.total_read(), size)
     }
 
-    /// 速率大數字（靠左）：大字數值後接單行小字單位，單位貼齊數字基線；與網路狀態的速率寫法一致。
+    /// 速率大數字（靠左）：大字數值後接約 0.45 倍字級、第三層色的單位（見 [`UiNode::metric_unit`]）；
+    /// 與網路狀態的速率寫法一致。
     ///
     /// 數字與單位的間距隨字級等比放大（約 0.15 倍字級、至少 5 DIP）。尚無資料時只有「--」，不顯示 0。
     fn rate_number(&self, bytes_per_sec: u64, size: f32) -> UiNode {
@@ -230,21 +231,14 @@ impl DiskActivityWidget {
             return number("--".to_string());
         }
         let (value, unit) = rate_parts(bytes_per_sec);
-        let unit_node = UiNode::caption(unit, (size * 0.45).round().max(11.0), false);
-        // 橫列只能垂直置中；字級夠大時在單位上方墊一個空白文字，把單位往下推到數字基線
-        let unit_slot = if size >= 33.0 {
-            UiNode::VStack {
-                gap: 0.0,
-                padding: 0.0,
-                children: vec![UiNode::caption("", size * 0.346, false), unit_node],
-            }
-        } else {
-            unit_node
-        };
         UiNode::HStack {
             gap: (size * 0.15).max(5.0),
             padding: 0.0,
-            children: vec![number(value), unit_slot, UiNode::Spacer],
+            children: vec![
+                number(value),
+                UiNode::metric_unit(unit, (size * 0.45).round().max(11.0)),
+                UiNode::Spacer,
+            ],
         }
     }
 
@@ -343,7 +337,7 @@ impl DiskActivityWidget {
         Self::rate_legend(self.read_side(), size, fill)
     }
 
-    /// 寫入速率（圖例標記與走勢圖次折線同為成功色）。
+    /// 寫入速率（圖例標記為成功綠；走勢圖次折線由引擎以青藍繪製）。
     fn write_rate(&self, size: f32, fill: bool) -> UiNode {
         Self::rate_legend(self.write_side(), size, fill)
     }
@@ -408,7 +402,7 @@ impl DiskActivityWidget {
     }
 
     /// 讀寫走勢圖：主折線（面積填色、強調藍）固定為讀取，與焦點數值同一序列；
-    /// 次折線（成功綠）固定為寫入。速率沒有上限，縱軸維持依峰值自動縮放。
+    /// 次折線（引擎以青藍繪製）固定為寫入。速率沒有上限，縱軸維持依峰值自動縮放。
     fn throughput_sparkline(&self) -> UiNode {
         UiNode::Sparkline {
             points: self.read_history.to_ordered_vec(),
@@ -432,10 +426,11 @@ impl DiskActivityWidget {
                 ],
             };
         }
-        // 焦點是讀取速率（大字），寫入緊接其下；活動時間比例以一行文字貼底
+        // 焦點是讀取速率（大字），寫入圖例緊接其下；活動時間比例以一行文字貼底
         let mut children = vec![Self::title()];
-        // 30 DIP：標題、方向、大數字、另一項速率與貼底說明五列才放得進 2×2 的內容高度
-        children.extend(self.rate_block(30.0));
+        // 30 DIP：標題、大數字、寫入圖例與貼底說明四列才放得進 2×2 的內容高度；
+        // 2×2 不放方向標籤列，單一強調只留讀取大數字
+        children.push(self.rate_hero(30.0));
         children.extend(self.other_rate(11.0, true));
         children.push(UiNode::Spacer);
         children.push(self.activity_caption());
@@ -470,7 +465,7 @@ impl DiskActivityWidget {
             children.push(UiNode::Spacer);
             children.push(self.activity_caption());
             UiNode::VStack {
-                gap: 2.0,
+                gap: 4.0,
                 padding: 0.0,
                 children,
             }
@@ -494,7 +489,7 @@ impl DiskActivityWidget {
         };
         right_children.push(self.throughput_sparkline());
         let right = UiNode::VStack {
-            gap: 6.0,
+            gap: 8.0,
             padding: 0.0,
             children: right_children,
         };
@@ -545,7 +540,7 @@ impl DiskActivityWidget {
         ranked.sort_by(|a, b| b.active_pct.total_cmp(&a.active_pct));
         for dev in ranked.into_iter().take(3) {
             children.push(UiNode::ProgressBar {
-                label: format!("[drive] {} {ACTIVE_TIME}", display_disk_name(&dev.name)),
+                label: format!("{} {ACTIVE_TIME}", display_disk_name(&dev.name)),
                 ratio: Self::bar_ratio(dev.active_pct),
                 value_text: format!("{:.0}%", dev.active_pct),
                 color: self.activity_color(dev.active_pct),
@@ -703,12 +698,18 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            // 焦點是讀取速率：標籤列（箭頭 + 「讀取」）在數值上方，單位單行緊跟數值之後
-            let label = texts.iter().position(|t| *t == "讀取");
+            // 焦點是讀取速率：4×2 / 4×4 的標籤列（箭頭 + 「讀取」）在數值上方；2×2 不放
+            // 方向標籤列，單一強調只留讀取大數字。單位單行緊跟數值之後
             let hero = texts.iter().position(|t| *t == "12.0");
-            assert!(label.is_some() && hero.is_some(), "{size:?}: {texts:?}");
-            assert_eq!(label.map(|i| texts[i - 1]), Some("[down]"));
-            assert!(label < hero, "{size:?}: {texts:?}");
+            assert!(hero.is_some(), "{size:?}: {texts:?}");
+            let label = texts.iter().position(|t| *t == "讀取");
+            if size == WidgetSize::Small2x2 {
+                assert!(label.is_none(), "{size:?}: {texts:?}");
+            } else {
+                assert!(label.is_some(), "{size:?}: {texts:?}");
+                assert_eq!(label.map(|i| texts[i - 1]), Some("[down]"));
+                assert!(label < hero, "{size:?}: {texts:?}");
+            }
             let unit: Vec<&str> = hero
                 .map(|i| {
                     texts[i + 1..]
@@ -720,7 +721,7 @@ mod tests {
                 .unwrap_or_default();
             assert_eq!(unit.first(), Some(&"MB/s"), "{size:?}: {texts:?}");
             // 方向與單位不再疊成兩行：數值所在的橫列裡只有數值與單位
-            assert_eq!(texts.iter().filter(|t| **t == "讀取").count(), 1);
+            assert!(texts.iter().filter(|t| **t == "讀取").count() <= 1);
             if size == WidgetSize::Large4x4 {
                 // 4×4：↓ 讀取與 ↑ 寫入兩個同字級的大數字並列（比照網路狀態 4×4）
                 assert_dual_heroes(&flat);
@@ -734,11 +735,16 @@ mod tests {
                 assert!(texts.contains(&"C: 活動時間 37%"), "{size:?}: {texts:?}");
             }
             assert!(texts.iter().all(|t| !t.contains("使用中")));
-            // 圖例標記與折線同色：讀取為強調色、寫入為成功色
-            for (marker, expected) in [
-                ("[down]", SemanticColor::Accent),
-                ("[up]", SemanticColor::Success),
-            ] {
+            // 圖例標記與折線同色：讀取為強調色、寫入為成功色；2×2 無 ↓ 標籤（單一強調）
+            let markers: &[(&str, SemanticColor)] = if size == WidgetSize::Small2x2 {
+                &[("[up]", SemanticColor::Success)]
+            } else {
+                &[
+                    ("[down]", SemanticColor::Accent),
+                    ("[up]", SemanticColor::Success),
+                ]
+            };
+            for &(marker, expected) in markers {
                 assert!(flat.iter().any(|n| matches!(
                     &n.kind,
                     FlatNodeKind::Text { content, color, .. }
@@ -763,11 +769,7 @@ mod tests {
             .collect();
         assert_eq!(
             bars,
-            vec![
-                "[drive] C: 活動時間",
-                "[drive] D: E: 活動時間",
-                "[drive] 磁碟 2 活動時間"
-            ]
+            vec!["C: 活動時間", "D: E: 活動時間", "磁碟 2 活動時間"]
         );
         // 進度條：37% 照實畫；4% 至少畫出最小可見長度；0% 不畫填色
         let ratios: Vec<f32> = large
@@ -895,11 +897,12 @@ mod tests {
         }
         assert!(widget.on_performance(&io));
         let texts = texts_of(&widget);
-        let label = texts.iter().position(|t| t == "讀取");
-        assert_eq!(label.map(|i| texts[i - 1].as_str()), Some("[down]"));
-        assert_eq!(label.map(|i| texts[i + 1].as_str()), Some("200"));
+        assert!(texts.contains(&"200".to_string()));
+        assert!(!texts.iter().any(|t| t == "讀取"));
+        assert!(!texts.iter().any(|t| t == "[down]"));
         assert!(texts.contains(&"寫入 3.50 MB/s".to_string()));
-        // 方向色固定（全桌面規則）：↓ 讀取藍為主折線、↑ 寫入綠為次折線，不隨速率大小交換
+        // 方向色固定（全桌面規則）：↓ 讀取藍為主折線、↑ 寫入圖例綠；次折線由引擎以青藍
+        // 繪製，不隨速率大小交換
         for size in [
             WidgetSize::Small2x2,
             WidgetSize::Medium4x2,

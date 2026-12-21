@@ -135,8 +135,8 @@ impl Default for WeatherWidget {
 impl WeatherWidget {
     /// 依 WMO 氣象代碼對應 SF Symbols 風格向量圖示、中文描述與語意色彩。
     ///
-    /// 雲朵的色相由繪製端依表面語境決定，傳入色只影響不透明度與高對比單色：
-    /// 陰天／有霧採主文字色，不以半透明的次要色讓雲朵比其他天氣圖示更淡。
+    /// 主天氣圖示的多層漸層著色完全由繪製端依表面語境決定（Quiet Glass §6.3），
+    /// 卡面只挑選圖示 ID；語意色僅供預報列的行內圖示與高對比單色備援使用。
     #[must_use]
     pub const fn wmo_visual(code: u16) -> (&'static str, &'static str, SemanticColor) {
         match code {
@@ -291,26 +291,16 @@ impl WeatherWidget {
     }
 
     /// 目前天氣的主圖示：以圖片節點的 `@<邊長>` 指定 `side` DIP（行內文字圖示上限只有 22 DIP，
-    /// 相對主氣溫太小），採天氣語意色。
-    fn hero_icon(&self, side: u8) -> UiNode {
-        let (icon, _, color) = Self::wmo_visual(self.data.wmo_code);
-        // 不畫圖示色塊：天氣圖示直接與溫度並排，像 Apple 天氣小工具
-        UiNode::Image {
-            asset_id: format!("icon:{icon}:{}:plain@{side}", color_tone(color)),
-            corner_radius: f32::from(side) * 0.25,
-        }
-    }
-
-    /// 主氣溫旁的天氣圖示：與 `temp_size` 字級數字的視覺中心垂直置中。
+    /// 相對主氣溫太小）。
     ///
-    /// 橫列以文字行框置中，但數字字形的視覺中心比行框中心低約
-    /// [`HERO_ICON_DROP_EM`] 倍字級；圖示包進直欄、上方以零高彈性間隔加一段兩倍落差的列距，
-    /// 置中後圖示中心恰好下移一個落差（`on_render_flat` 把此直欄的伸展係數歸零，不搶橫列寬度）。
-    fn hero_icon_beside(&self, side: u8, temp_size: f32) -> UiNode {
-        UiNode::VStack {
-            gap: 2.0 * HERO_ICON_DROP_EM * temp_size,
-            padding: 0.0,
-            children: vec![UiNode::Spacer, self.hero_icon(side)],
+    /// 多層漸層著色（陽光照譜黃、降雨青、雲朵白）由繪製端依表面語境決定（Quiet Glass §6.3），
+    /// 卡面只挑選圖示 ID、不帶色調；`plain` 為不畫圖示色塊，讓圖示直接與溫度並排，
+    /// 像 Apple 天氣小工具。
+    fn hero_icon(&self, side: u8) -> UiNode {
+        let (icon, _, _) = Self::wmo_visual(self.data.wmo_code);
+        UiNode::Image {
+            asset_id: format!("icon:{icon}:plain@{side}"),
+            corner_radius: f32::from(side) * 0.25,
         }
     }
 
@@ -443,16 +433,16 @@ impl WeatherWidget {
                         week_high as f32,
                         (index == 0).then_some(self.data.temp_c as f32),
                     );
-                    children.push(UiNode::caption(low, size, true));
+                    children.push(tertiary_text(low, size));
                     children.push(bar);
                     children.push(body_text(high, size));
                 } else {
                     children.push(UiNode::Spacer);
-                    children.push(UiNode::caption(low, size, true));
+                    children.push(tertiary_text(low, size));
                     children.push(body_text(high, size));
                 }
                 UiNode::HStack {
-                    gap: if with_range_bar { 8.0 } else { 10.0 },
+                    gap: 8.0,
                     padding: 0.0,
                     children,
                 }
@@ -460,19 +450,20 @@ impl WeatherWidget {
             .collect()
     }
 
-    /// 體感／濕度／風速三欄指標列（標籤 11 DIP 次要色在上、數值在下），供 4×4 與 6×4 共用。
+    /// 體感／濕度／風速三欄指標列（標籤 11 DIP 第三層色在上、數值在下），供 4×4 與 6×4 共用。
     fn metrics_strip(&self, value_size: f32) -> UiNode {
         UiNode::HStack {
-            gap: 10.0,
+            gap: 12.0,
             padding: 0.0,
             children: self
                 .metric_pairs()
                 .into_iter()
                 .map(|(label, value)| UiNode::VStack {
-                    gap: 1.0,
+                    // 文字行距微調（Quiet Glass §3.3 允許 2 DIP）：標籤貼數值成組
+                    gap: 2.0,
                     padding: 0.0,
                     children: vec![
-                        UiNode::caption(label, 11.0, false),
+                        UiNode::tertiary_caption(label),
                         body_text(value, value_size),
                     ],
                 })
@@ -504,7 +495,8 @@ impl WeatherWidget {
             }
         }
         UiNode::VStack {
-            gap: 1.0,
+            // 文字行距微調（Quiet Glass §3.3 允許 2 DIP）
+            gap: 2.0,
             padding: 16.0,
             children,
         }
@@ -520,14 +512,16 @@ impl WeatherWidget {
     fn render_medium(&self, now_ms: u64) -> UiNode {
         let (icon, _, color) = Self::wmo_visual(self.data.wmo_code);
         let left = UiNode::VStack {
-            gap: 1.0,
+            // 文字行距微調（Quiet Glass §3.3 允許 2 DIP）：標題與氣溫緊貼成組
+            gap: 2.0,
             padding: 0.0,
             children: vec![
                 self.city_title(),
                 self.hero_temp(40.0),
                 UiNode::Spacer,
+                // 圖示與天氣描述為緊貼的一組（Quiet Glass §3.3：圖示＋文字 4 DIP）
                 UiNode::HStack {
-                    gap: 6.0,
+                    gap: 4.0,
                     padding: 0.0,
                     children: vec![
                         icon_text(icon, color, 13.0),
@@ -590,7 +584,7 @@ impl WeatherWidget {
             padding: 0.0,
             children: vec![
                 self.hero_temp(LARGE_HERO_TEMP),
-                self.hero_icon_beside(LARGE_HERO_ICON, LARGE_HERO_TEMP),
+                self.hero_icon(LARGE_HERO_ICON),
                 UiNode::VStack {
                     gap: 2.0,
                     padding: 0.0,
@@ -610,8 +604,8 @@ impl WeatherWidget {
         };
         let mut children = vec![header, hero];
         let days = if self.show_details {
-            children.push(UiNode::divider());
-            // 溫度區下方一整列三欄：標籤 11 DIP 次要色在上、數值 13 DIP 在下
+            // 三欄指標與主視覺同屬一個群組（僅以列距區隔，不插分隔線）：
+            // 標籤 11 DIP 第三層色在上、數值 13 DIP 在下
             children.push(self.metrics_strip(13.0));
             LARGE_FORECAST_DAYS_WITH_DETAILS
         } else {
@@ -626,7 +620,7 @@ impl WeatherWidget {
             children: self.forecast_rows((0, days), now_ms, 12.0, FORECAST_ICON_SIZE, true),
         });
         UiNode::VStack {
-            gap: 10.0,
+            gap: 12.0,
             padding: 16.0,
             children,
         }
@@ -646,7 +640,7 @@ impl WeatherWidget {
                         padding: 0.0,
                         children: vec![
                             self.hero_temp(XLARGE_HERO_TEMP),
-                            self.hero_icon_beside(XLARGE_HERO_ICON, XLARGE_HERO_TEMP),
+                            self.hero_icon(XLARGE_HERO_ICON),
                             UiNode::Spacer,
                         ],
                     },
@@ -670,7 +664,8 @@ impl WeatherWidget {
             left.push(self.metrics_strip(12.0));
         }
 
-        // 右欄：小標與左上城市標題同列，其下五日預報各含漸層溫度區間條並以細分隔線區隔
+        // 右欄：小標與左上城市標題同列，其下五日預報各含漸層溫度區間條，
+        // 列與列之間僅以列距區隔（不逐列畫分隔線，留白讓視覺呼吸）
         let rows = self.forecast_rows(
             (0, WIDE_FORECAST_DAYS),
             now_ms,
@@ -679,12 +674,7 @@ impl WeatherWidget {
             true,
         );
         let mut right = vec![UiNode::caption("5 日預報", WIDE_CAPTION_SIZE, true)];
-        for (idx, row) in rows.into_iter().enumerate() {
-            if idx > 0 {
-                right.push(UiNode::divider());
-            }
-            right.push(row);
-        }
+        right.extend(rows);
 
         // 根橫列為左欄｜垂直細分隔線｜右欄（`on_render_flat` 依 1.05 : 1.30 分配寬度）
         UiNode::HStack {
@@ -698,7 +688,7 @@ impl WeatherWidget {
                 },
                 UiNode::v_divider(),
                 UiNode::VStack {
-                    gap: 6.0,
+                    gap: 8.0,
                     padding: 0.0,
                     children: right,
                 },
@@ -717,21 +707,6 @@ const LARGE_HERO_ICON: u8 = 34;
 const XLARGE_HERO_TEMP: f32 = 56.0;
 /// 6×4 主氣溫旁天氣圖示的邊長 (DIP)：約為主氣溫行高的一半。
 const XLARGE_HERO_ICON: u8 = 40;
-/// 主氣溫數字字形視覺中心低於文字行框中心的距離（相對字級）：
-/// 行框上方含字型上緣留白、數字只佔大寫高度，實測約 0.12 倍字級。
-const HERO_ICON_DROP_EM: f32 = 0.12;
-
-/// 語意色對應圖片節點 `icon:<名稱>:<色調>` 的色調字串。
-const fn color_tone(color: SemanticColor) -> &'static str {
-    match color {
-        SemanticColor::Primary => "primary",
-        SemanticColor::Secondary | SemanticColor::Tertiary => "secondary",
-        SemanticColor::Accent | SemanticColor::Purple => "accent",
-        SemanticColor::Success => "success",
-        SemanticColor::Warning => "warning",
-        SemanticColor::Danger => "danger",
-    }
-}
 
 /// 4×2 / 4×4 / 6×4 預報列共用的圖示字級：行內圖示方框邊長為字級 1.12 倍，16 即約 18 DIP。
 const FORECAST_ICON_SIZE: f32 = 16.0;
@@ -739,8 +714,8 @@ const FORECAST_ICON_SIZE: f32 = 16.0;
 const WIDE_FORECAST_DAYS: usize = 5;
 /// 6×4 右欄小標「5 日預報」字級 (DIP)。
 const WIDE_CAPTION_SIZE: f32 = 12.0;
-/// 4×4 預報列的最小列間距 (DIP)。
-const LARGE_FORECAST_ROW_GAP: f32 = 10.0;
+/// 4×4 預報列的列間距 (DIP)：4 的倍數（Quiet Glass §4 間距網格）。
+const LARGE_FORECAST_ROW_GAP: f32 = 12.0;
 /// 4×4 顯示體感／濕度／風速時的預報天數。
 const LARGE_FORECAST_DAYS_WITH_DETAILS: usize = 4;
 /// 4×4 不顯示明細時的預報天數。
@@ -762,6 +737,18 @@ fn body_text(content: impl Into<String>, size: f32) -> UiNode {
     }
 }
 
+/// 補充資訊文字（400 字重、第三層文字色、等寬數字）：低溫等附屬數值。
+fn tertiary_text(content: impl Into<String>, size: f32) -> UiNode {
+    UiNode::Text {
+        content: content.into(),
+        size,
+        weight: 400,
+        color: SemanticColor::Tertiary,
+        tabular_nums: true,
+        ellipsis: true,
+    }
+}
+
 /// 僅含行內向量圖示的文字節點（圖示帶天氣語意色）。
 fn icon_text(icon: &str, color: SemanticColor, size: f32) -> UiNode {
     UiNode::Text {
@@ -774,13 +761,20 @@ fn icon_text(icon: &str, color: SemanticColor, size: f32) -> UiNode {
     }
 }
 
-/// 「標籤 …… 數值」純數字列。
+/// 「標籤 …… 數值」純數字列：標籤為第三層輔助色，數值為內文。
 fn detail_row(label: &str, value: String, size: f32) -> UiNode {
     UiNode::HStack {
         gap: 8.0,
         padding: 0.0,
         children: vec![
-            UiNode::caption(label, size, false),
+            UiNode::Text {
+                content: label.to_string(),
+                size,
+                weight: 400,
+                color: SemanticColor::Tertiary,
+                tabular_nums: false,
+                ellipsis: true,
+            },
             UiNode::Spacer,
             body_text(value, size),
         ],
@@ -934,17 +928,6 @@ impl Widget for WeatherWidget {
                 }
             }
         }
-        // 主氣溫旁圖示的包裝直欄不伸展（否則會搶走同列描述欄或彈性間隔的寬度）
-        let hero_wrappers: Vec<u32> = nodes
-            .iter()
-            .filter(|n| matches!(n.kind, FlatNodeKind::Image { .. }))
-            .filter_map(|n| n.parent)
-            .collect();
-        for node in &mut nodes {
-            if hero_wrappers.contains(&node.id) && matches!(node.kind, FlatNodeKind::VStack) {
-                node.style.flex_grow = 0.0;
-            }
-        }
         if ctx.size == WidgetSize::Small2x2 {
             // 2×2 標題列頂端對齊：城市標題維持在左上 16 DIP 內距處，不因右側較高的圖示被置中而下移
             if let Some(header) = nodes
@@ -976,15 +959,17 @@ mod tests {
     use super::*;
 
     fn assert_inline_icons(wide: &[deskkit_sdk::FlatUiNode], medium: &[deskkit_sdk::FlatUiNode]) {
-        // 主氣溫旁為 44 DIP 天氣圖示（圖片節點 `@44`、天氣語意色），全卡只有這一個圖片節點；
-        // 包在不伸展的直欄內，與數字視覺中心置中
-        assert!(
-            wide.iter()
-                .any(|n| matches!(n.kind, deskkit_sdk::FlatNodeKind::VStack)
-                    && n.style.flex_grow.abs() < 0.01
-                    && wide.iter().any(|c| c.parent == Some(n.id)
-                        && matches!(c.kind, deskkit_sdk::FlatNodeKind::Image { .. })))
-        );
+        // 主氣溫旁為 40 DIP 天氣圖示（圖片節點 `@40`），全卡只有這一個圖片節點；
+        // 直接放在主視覺橫列內（不再包進包裝直欄），多層漸層著色由繪製端決定，
+        // 資源不帶色調後綴
+        let hero_image = wide
+            .iter()
+            .find(|n| matches!(n.kind, deskkit_sdk::FlatNodeKind::Image { .. }));
+        assert!(hero_image.is_some_and(|n| {
+            wide.iter().any(|p| {
+                Some(p.id) == n.parent && matches!(p.kind, deskkit_sdk::FlatNodeKind::HStack)
+            })
+        }));
         let images: Vec<&str> = wide
             .iter()
             .filter_map(|n| match &n.kind {
@@ -992,7 +977,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(images, ["icon:sun:warning:plain@40"]);
+        assert_eq!(images, ["icon:sun:plain@40"]);
         // 4x2 與 6x4：預報圖示一律字級 16（行內圖示方框約 18 DIP）；
         // 4x2 左欄另有一個與天氣描述同字級（13）的目前天氣圖示，不屬於預報列
         let forecast_medium: Vec<deskkit_sdk::FlatUiNode> = medium
@@ -1037,7 +1022,7 @@ mod tests {
         assert!(small.iter().any(|n| n.parent == Some(1)
             && matches!(
                 &n.kind,
-                deskkit_sdk::FlatNodeKind::Image { asset_id, .. } if asset_id == "icon:sun:warning:plain@28"
+                deskkit_sdk::FlatNodeKind::Image { asset_id, .. } if asset_id == "icon:sun:plain@28"
             )));
         let small_texts: Vec<&str> = small
             .iter()
@@ -1096,7 +1081,8 @@ mod tests {
                 .map(|n| n.id);
             flat.iter().filter(|n| n.parent == list).count()
         };
-        // 顯示明細：標題列、主氣溫、分隔線、三欄明細、分隔線、4 日含區間條預報
+        // 顯示明細：標題列、主氣溫、三欄明細、分隔線、4 日含區間條預報
+        // （三欄明細與主視覺同組，僅在主視覺與預報之間保留一道分隔線）
         let mut w = WeatherWidget::default();
         let flat = w.on_render_flat(&ctx);
         assert_eq!(forecast_rows(&flat), LARGE_FORECAST_DAYS_WITH_DETAILS);
@@ -1116,7 +1102,6 @@ mod tests {
             [
                 deskkit_sdk::FlatNodeKind::HStack,
                 deskkit_sdk::FlatNodeKind::HStack,
-                deskkit_sdk::FlatNodeKind::Divider { vertical: false },
                 deskkit_sdk::FlatNodeKind::HStack,
                 deskkit_sdk::FlatNodeKind::Divider { vertical: false },
                 deskkit_sdk::FlatNodeKind::VStack,
