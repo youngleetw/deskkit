@@ -33,6 +33,8 @@ pub(crate) struct ThemePalette {
     pub button_hover_bg: ColorRgba,
     /// 按鈕膠囊按壓底色
     pub button_pressed_bg: ColorRgba,
+    /// 按鈕膠囊頂部極細微高光（一般主題供 Elevated 按鈕立體折射，高對比為透明）
+    pub button_top_highlight: ColorRgba,
     /// 按鈕膠囊描邊（一般主題為透明，僅高對比模式啟用）
     pub button_border: ColorRgba,
     /// 主文字色
@@ -89,6 +91,7 @@ impl ThemePalette {
                 button_bg: ColorRgba::new(0.46, 0.46, 0.50, 0.12),
                 button_hover_bg: ColorRgba::new(0.46, 0.46, 0.50, 0.22),
                 button_pressed_bg: ColorRgba::new(0.46, 0.46, 0.50, 0.32),
+                button_top_highlight: ColorRgba::new(1.0, 1.0, 1.0, 0.50),
                 button_border: CLEAR,
                 text_primary: ColorRgba::new(0.0, 0.0, 0.0, 0.88),
                 text_secondary: ColorRgba::new(0.235, 0.235, 0.263, 0.78),
@@ -120,6 +123,7 @@ impl ThemePalette {
                 button_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.08),
                 button_hover_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
                 button_pressed_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.22),
+                button_top_highlight: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
                 button_border: CLEAR,
                 // 純白三級文字階層 96% / 62% / 38%
                 text_primary: ColorRgba::new(1.0, 1.0, 1.0, 0.96),
@@ -153,6 +157,7 @@ impl ThemePalette {
                     button_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.08),
                     button_hover_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
                     button_pressed_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.22),
+                    button_top_highlight: ColorRgba::new(1.0, 1.0, 1.0, 0.18),
                     button_border: CLEAR,
                     text_primary: ColorRgba::new(1.0, 1.0, 1.0, 0.95),
                     text_secondary: ColorRgba::new(1.0, 1.0, 1.0, 0.62),
@@ -199,6 +204,7 @@ impl ThemePalette {
             button_bg: sys.window,
             button_hover_bg: with_alpha(sys.highlight, 0.30),
             button_pressed_bg: with_alpha(sys.highlight, 0.55),
+            button_top_highlight: CLEAR,
             button_border: sys.button_text,
             text_primary: sys.window_text,
             text_secondary: sys.window_text,
@@ -576,6 +582,12 @@ impl ThemePalette {
                 self.surface_top_sheen.g,
                 self.surface_top_sheen.b,
                 self.surface_top_sheen.a * (1.0 - 0.45 * t),
+            ),
+            button_top_highlight: ColorRgba::new(
+                self.button_top_highlight.r,
+                self.button_top_highlight.g,
+                self.button_top_highlight.b,
+                self.button_top_highlight.a * (1.0 - 0.45 * t),
             ),
             text_primary: desat(self.text_primary, 0.78),
             text_secondary: desat(self.text_secondary, 0.72),

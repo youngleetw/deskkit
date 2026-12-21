@@ -51,6 +51,8 @@ pub(super) struct ManagerColors {
     pub(super) accent_ui: ColorRgba,
     pub(super) control_bg: ColorRgba,
     pub(super) control_hover: ColorRgba,
+    /// 按鈕頂緣微高光（1 DIP 亮線，模擬上方光源；高對比為全透明）
+    pub(super) button_top_highlight: ColorRgba,
     pub(super) control_border: ColorRgba,
     /// 控制項下緣的接觸陰影（淺色主題才有）
     pub(super) control_shadow: ColorRgba,
@@ -195,6 +197,7 @@ impl ManagerColors {
             accent_ui: p.highlight,
             control_bg: p.window,
             control_hover: p.window,
+            button_top_highlight: ColorRgba::new(1.0, 1.0, 1.0, 0.0),
             control_border: p.button_text,
             control_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.0),
             danger_text: p.window_text,
@@ -355,6 +358,7 @@ impl ManagerColors {
                 accent_ui: pal.accent,
                 control_bg: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
                 control_hover: ColorRgba::new(0.965, 0.965, 0.965, 1.0),
+                button_top_highlight: ColorRgba::new(1.0, 1.0, 1.0, 0.50),
                 control_border: ColorRgba::new(0.0, 0.0, 0.0, 0.11),
                 control_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.10),
                 danger_text: pal.resolve_text_semantic(SemanticColor::Danger),
@@ -395,6 +399,7 @@ impl ManagerColors {
                 accent_ui: pal.accent,
                 control_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.10),
                 control_hover: ColorRgba::new(1.0, 1.0, 1.0, 0.16),
+                button_top_highlight: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
                 control_border: ColorRgba::new(1.0, 1.0, 1.0, 0.04),
                 control_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.0),
                 danger_text: pal.danger,

@@ -10,6 +10,8 @@ description = "一眼看出記憶體還夠不夠：使用率、可用量、已�
 author = "DeskKit Official"
 accent_color = "#BF5AF2"
 category = "system"
+family = "hardware-performance"
+variant = "memory"
 
 [permissions]
 telemetry = ["memory.summary", "memory.detail"]

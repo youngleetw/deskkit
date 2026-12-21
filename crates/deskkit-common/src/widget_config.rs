@@ -1118,4 +1118,80 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&root);
     }
+
+    /// 同一家族的多實例（不同款式 ＋ 同款式第二實例）設定檔彼此獨立、互不干擾
+    /// （驗收標準：多實例桌面獨立性；每實例一個 `<實例鍵>.toml`）。
+    #[test]
+    fn same_family_variants_and_second_instance_keep_config_files_independent() {
+        let root = temp_root("family-isolation");
+        let mk = |id: &str| {
+            WidgetManifest::from_toml_str(&format!(
+                "[widget]\nid = \"{id}\"\nname = \"N\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[refresh]\nmode = \"on_wakeup\"\npreferred_interval_ms = 1000\n"
+            ))
+            .expect("manifest")
+        };
+        let m_overview = mk("com.deskkit.system-usage");
+        let m_gpu = mk("com.deskkit.gpu-monitor");
+
+        // 契約層：三個實例鍵同屬硬體效能家族、款式各自獨立。
+        let (family, variant) =
+            crate::family::registry::family_of_package("com.deskkit.system-usage")
+                .expect("family 1");
+        assert_eq!(family.id, "hardware-performance");
+        assert_eq!(variant.id, "overview");
+        let (family2, variant2) =
+            crate::family::registry::family_of_package("com.deskkit.gpu-monitor")
+                .expect("family 2");
+        assert_eq!(family2.id, "hardware-performance");
+        assert_eq!(variant2.id, "gpu");
+        let (family3, variant3) =
+            crate::family::registry::family_of_package("com.deskkit.system-usage#2")
+                .expect("family 3");
+        assert_eq!(family3.id, "hardware-performance");
+        assert_eq!(variant3.id, "overview");
+
+        // 三個實例各自儲存自己的設定。
+        save_widget_config(
+            &root,
+            "com.deskkit.system-usage",
+            &map(&[("metric", "cpu")]),
+        )
+        .expect("save 1");
+        save_widget_config(
+            &root,
+            "com.deskkit.system-usage#2",
+            &map(&[("metric", "mem")]),
+        )
+        .expect("save 2");
+        save_widget_config(
+            &root,
+            "com.deskkit.gpu-monitor",
+            &map(&[("metric", "vram")]),
+        )
+        .expect("save 3");
+        assert!(root.join("com.deskkit.system-usage.toml").exists());
+        assert!(root.join("com.deskkit.system-usage#2.toml").exists());
+        assert!(root.join("com.deskkit.gpu-monitor.toml").exists());
+
+        // 每個實例讀回自己的值。
+        let l1 = load_instance_config_state(&root, &m_overview, "com.deskkit.system-usage", None);
+        assert_eq!(l1.values.get("metric").map(String::as_str), Some("cpu"));
+        let l2 = load_instance_config_state(&root, &m_overview, "com.deskkit.system-usage#2", None);
+        assert_eq!(l2.values.get("metric").map(String::as_str), Some("mem"));
+        let l3 = load_instance_config_state(&root, &m_gpu, "com.deskkit.gpu-monitor", None);
+        assert_eq!(l3.values.get("metric").map(String::as_str), Some("vram"));
+
+        // 改動第二實例：另外兩個實例不受影響（無共享狀態）。
+        save_widget_config(
+            &root,
+            "com.deskkit.system-usage#2",
+            &map(&[("metric", "disk")]),
+        )
+        .expect("save 2b");
+        let l1b = load_instance_config_state(&root, &m_overview, "com.deskkit.system-usage", None);
+        assert_eq!(l1b.values.get("metric").map(String::as_str), Some("cpu"));
+        let l3b = load_instance_config_state(&root, &m_gpu, "com.deskkit.gpu-monitor", None);
+        assert_eq!(l3b.values.get("metric").map(String::as_str), Some("vram"));
+        let _ = fs::remove_dir_all(&root);
+    }
 }

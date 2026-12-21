@@ -10,6 +10,8 @@ description = "磁碟已使用與可用空間"
 author = "DeskKit Official"
 accent_color = "#64D2FF"
 category = "system"
+family = "storage-network"
+variant = "disk-space"
 
 [permissions]
 telemetry = ["disk.space"]

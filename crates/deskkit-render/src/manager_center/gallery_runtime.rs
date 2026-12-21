@@ -436,7 +436,63 @@ impl WindowRuntime<'_, '_> {
         self.redraw(hwnd);
     }
 
-    /// 焦點移到第一個搜尋結果（搜尋欄按 Esc、Enter 或 ↓）。
+    /// 搜尋欄按 Enter：一步定位到第一個搜尋命中——已安裝→開啟該個體檢視；
+    /// 未安裝（或家族層級命中）→開啟家族檢視並預選款式。
+    fn jump_to_first_search_hit(&mut self, hwnd: HWND) {
+        let query = self.ui.gallery_query.clone();
+        let order = self.ui.gallery_order.clone();
+        let keys: Vec<&str> = self
+            .ui
+            .widgets
+            .iter()
+            .map(|w| w.instance_key.as_str())
+            .collect();
+        let cat_names: Vec<String> = self
+            .ui
+            .widgets
+            .iter()
+            .map(|w| {
+                deskkit_common::resolve_category_descriptor(
+                    &w.category_id,
+                    &self.ui.custom_categories,
+                )
+                .name
+                .clone()
+            })
+            .collect();
+        let (hits, _shown) = gallery::search_gallery(&query, &order, &keys, |i| {
+            self.ui.widgets.get(i).map(|w| {
+                let cat_name = cat_names.get(i).map_or("", String::as_str);
+                (
+                    w.manifest.widget.name.as_str(),
+                    w.manifest.widget.description.as_str(),
+                    w.manifest.widget.id.as_str(),
+                    w.category_id.as_str(),
+                    cat_name,
+                )
+            })
+        });
+        let Some(hit) = hits.first() else {
+            self.after_input(hwnd);
+            return;
+        };
+        // 已安裝：開啟該個體的檢視（與點「設定…」相同路徑）
+        if let Some(w) = hit.instance {
+            self.switch_tab(super::MANAGER_FIRST_WIDGET_TAB + w);
+            self.reveal_sidebar_row(w);
+            self.after_input(hwnd);
+        } else {
+            // 未安裝或家族層級：開啟家族檢視（預選命中款式）
+            self.ui.family_view = Some(super::FamilyViewSel {
+                family_id: hit.family_id.clone(),
+                selected_variant: hit.variant_id.clone(),
+            });
+            self.switch_tab(super::MANAGER_TAB_GALLERY);
+            self.after_input(hwnd);
+        }
+    }
+
+    /// 焦點移到第一個搜尋結果（搜尋欄按 Esc 或 ↓）。
     fn focus_first_result(&mut self, hwnd: HWND) {
         let first = self
             .ui
@@ -513,7 +569,9 @@ impl WindowRuntime<'_, '_> {
                     self.ui.gallery_query.clear();
                     self.redraw(hwnd);
                     self.focus_first_result(hwnd);
-                } else if vk == VK_RETURN.0 || vk == VK_DOWN.0 {
+                } else if vk == VK_RETURN.0 {
+                    self.jump_to_first_search_hit(hwnd);
+                } else if vk == VK_DOWN.0 {
                     self.focus_first_result(hwnd);
                 }
                 Some(LRESULT(0))
@@ -570,9 +628,15 @@ impl WindowRuntime<'_, '_> {
         // 13 DIP 與自繪文字同字級
         #[allow(clippy::cast_possible_truncation)]
         let font_px = (13.0 * scale).round() as i32;
+        // 原生 EDIT 的金屬底色跟隨自繪搜尋欄的懸停態，避免悬停時出現接縫（M346 交接）
+        let search_bg = if self.ui.hovered.as_ref() == Some(&HitId::GallerySearch) {
+            gallery_paint::search_fill_hovered(&colors)
+        } else {
+            gallery_paint::search_fill(&colors)
+        };
         field.apply_style(SearchStyle {
             font_px,
-            background: gallery_paint::search_fill(&colors),
+            background: search_bg,
             text: colors.text_primary,
         });
         // 在 `place()` / `focus()` 觸發同步 `WM_CTLCOLOREDIT` 前先同步無鎖色彩表（對應 P0-2）

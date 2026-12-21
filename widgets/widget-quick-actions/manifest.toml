@@ -10,6 +10,8 @@ description = "主音量與各輸出裝置的音量"
 author = "DeskKit Official"
 accent_color = "#636366"
 category = "life"
+family = "media-audio"
+variant = "volume-mixer"
 
 [permissions]
 telemetry = ["audio.volume"]

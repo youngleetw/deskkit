@@ -10,6 +10,8 @@ description = "桌面上的待辦清單，點一下就完成"
 author = "DeskKit Official"
 accent_color = "#FFD60A"
 category = "life"
+family = "focus-tasks"
+variant = "todo"
 
 [permissions]
 telemetry = []

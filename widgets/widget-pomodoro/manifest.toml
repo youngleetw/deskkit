@@ -11,6 +11,8 @@ description = "專注與休息的倒數計時"
 author = "DeskKit Official"
 accent_color = "#FF453A"
 category = "time"
+family = "focus-tasks"
+variant = "pomodoro"
 
 [permissions]
 telemetry = []

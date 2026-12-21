@@ -129,16 +129,19 @@ impl ToneSliderKind {
     }
 }
 
-/// 精選色盤列高度（DIP）。
-pub const SWATCH_ROW_H: f32 = 46.0;
-/// 滑桿列高度（DIP）。
+/// 精選色盤列高度（DIP）：4 DIP 網格的 12 倍（Quiet Glass §2 間距語彙）。
+pub const SWATCH_ROW_H: f32 = 48.0;
+/// 滑桿列高度（DIP）：4 DIP 網格的 10 倍。
 pub const SLIDER_ROW_H: f32 = 40.0;
-/// 即時質感預覽列高度（DIP）。
-pub const PREVIEW_ROW_H: f32 = 62.0;
+/// 即時質感預覽列高度（DIP）：4 DIP 網格的 16 倍。
+pub const PREVIEW_ROW_H: f32 = 64.0;
 
-/// 色盤圓點直徑與中心距（DIP；12 顆：`18 + 2*(1+2) = 24.0 < 25.0`，確保相鄰焦點環零重疊）。
-pub const SWATCH_DIAMETER: f32 = 18.0;
-pub const SWATCH_PITCH: f32 = 25.0;
+/// 色盤圓點直徑（DIP）：4 DIP 網格的 5 倍。
+pub const SWATCH_DIAMETER: f32 = 20.0;
+/// 色盤中心距（DIP）：4 DIP 網格的 7 倍；12 顆總寬 `11×28 + 20 = 328`。
+/// 相鄰 `CompactOutset` 焦點環外緣各外扩 `1.0 (gap) + 2.0 (ring)`＝3.0 DIP，
+/// `28 − 20 − 6 = 2.0 > 0`，連續聚焦兩顆相鄰色盤時焦點環零重疊。
+pub const SWATCH_PITCH: f32 = 28.0;
 
 /// 依軌道上的水平比例 `0.0..=1.0` 更新 [`WidgetToneConfig`]。
 #[must_use]
@@ -304,7 +307,7 @@ mod tests {
 
     #[test]
     fn swatch_pitch_clears_compact_focus_ring_without_overlap() {
-        // 18 DIP 圓點 + 兩側 (1.0 gap + 2.0 ring) = 24.0 DIP，嚴格小於 25.0 DIP 中心距
+        // 20 DIP 圓點 + 兩側 (1.0 gap + 2.0 ring) = 26.0 DIP，嚴格小於 28.0 DIP 中心距
         let outer_diameter = SWATCH_DIAMETER + 2.0 * (1.0 + 2.0);
         assert!(outer_diameter < SWATCH_PITCH);
     }

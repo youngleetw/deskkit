@@ -5,8 +5,8 @@
 #![allow(unsafe_code)]
 
 use deskkit_common::{
-    ColorRgba, TINT_SWATCHES, ThemeMode, WidgetToneConfig, font_display_name, hsl_to_rgba,
-    sanitize_font_family,
+    ColorRgba, TINT_SWATCHES, ThemeMode, WidgetToneConfig, concentric_radius, font_display_name,
+    hsl_to_rgba, sanitize_font_family,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
@@ -34,11 +34,21 @@ use crate::RenderError;
 use crate::theme::ThemePalette;
 use crate::typography::FontSystem;
 
-/// 滑桿軌道寬度（DIP）與右側等寬讀數寬度（DIP）。
+/// 滑桿軌道寬度（DIP）：4 DIP 網格的 54 倍。
 const SLIDER_TRACK_W: f32 = 216.0;
-const SLIDER_VALUE_W: f32 = 42.0;
-const SLIDER_VALUE_GAP: f32 = 10.0;
-const SLIDER_THUMB_R: f32 = 7.5;
+/// 滑桿軌道高度（DIP）：4 DIP 網格的 1 倍；三條滑桿統一，並符合 4–6 DIP 輕軌語彙。
+const SLIDER_TRACK_H: f32 = 4.0;
+/// 右側等寬讀數寬度（DIP）：4 DIP 網格的 10 倍。
+const SLIDER_VALUE_W: f32 = 40.0;
+/// 滑桿軌道與數值讀數的間距（DIP）：4 DIP 網格的 2 倍。
+const SLIDER_VALUE_GAP: f32 = 8.0;
+/// 滑桿拇指半徑（DIP）：4 DIP 網格的 2 倍。
+const SLIDER_THUMB_R: f32 = 8.0;
+
+/// 滑桿軌道中性底色，Dark（Quiet Glass `--track-neutral`）：白 12%。
+const TRACK_NEUTRAL_DARK: ColorRgba = ColorRgba::new(1.0, 1.0, 1.0, 0.12);
+/// 滑桿軌道中性底色，Light（`--track-neutral` 淺色對應）：`rgb(60, 60, 67)` 14%。
+const TRACK_NEUTRAL_LIGHT: ColorRgba = ColorRgba::new(0.235, 0.235, 0.263, 0.14);
 
 /// 依滑鼠 X 座標與滑桿軌道矩形計算新色調。
 #[must_use]
@@ -118,15 +128,18 @@ pub unsafe fn paint_global_tone_group(
     }
 }
 
-/// 繪製單一小工具設定頁合併後的「卡片外觀」群組（色調覆寫 + 字型覆寫 + 區塊內即時預覽，對應 B3）。
+/// 繪製單一小工具設定頁的「卡片外觀」內容本體（色調覆寫 + 字型覆寫 + 區塊內即時預覽，對應 B3）。
 ///
 /// 合併原「卡片色調」與「卡片字型」兩個獨立區塊為單一卡片，並將即時質感與字型預覽固定在區塊底部，
 /// 讓調整滑桿與切換字型時不必捲回頁首即可一眼看到兩者疊加效果。
 ///
+/// 外層「外觀與字型」揭密列（跟隨全域／自訂）由呼叫端（`manager_center` 設定頁）繪製；
+/// 本函式只畫卡片本體，自 `y` 起。
+///
 /// # Safety
 /// 呼叫端必須確保 `page.ctx` 位於有效的 Direct2D `BeginDraw`/`EndDraw` 區間內。
 #[allow(clippy::too_many_lines)]
-pub unsafe fn paint_widget_appearance_group(
+pub unsafe fn paint_widget_appearance_body(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
     w_idx: usize,
@@ -180,7 +193,7 @@ pub unsafe fn paint_widget_appearance_group(
 
     // SAFETY: 呼叫端確保位於有效 Direct2D 繪製階段。
     let result = unsafe {
-        let mut cur_y = page.group_header("卡片外觀", y)?;
+        let mut cur_y = y;
         page.card(cur_y, card_h)?;
 
         // 上半部：色調來源（與色盤／滑桿）
@@ -418,7 +431,7 @@ unsafe fn paint_swatch_row(
             D2D_RECT_F {
                 left: page.x0 + CARD_PAD,
                 top: y,
-                right: first_cx - radius - 14.0,
+                right: first_cx - radius - 12.0,
                 bottom: y + SWATCH_ROW_H,
             },
             colors.text_primary,
@@ -433,13 +446,15 @@ unsafe fn paint_swatch_row(
             let is_selected = matched == Some(idx);
             let is_hovered = ui.hovered.as_ref() == Some(&hit_id);
 
+            // 命中區：色點每側外扩 2 DIP、上下對稱（對齊 4 DIP 網格）
+            let hit_half = radius + 2.0;
             ui.hits.push(HitZone {
                 id: hit_id,
                 rect: D2D_RECT_F {
-                    left: cx - 11.5,
-                    top: cy - 12.0,
-                    right: cx + 11.5,
-                    bottom: cy + 12.0,
+                    left: cx - hit_half,
+                    top: cy - hit_half,
+                    right: cx + hit_half,
+                    bottom: cy + hit_half,
                 },
             });
             draw_swatch_dot(
@@ -605,8 +620,8 @@ unsafe fn draw_opacity_track(
     Ok(())
 }
 
-/// 繪製 Apple 圓形滑桿拇指（柔影、純白圓鈕、微邊框與色相核點）。`muted` 時（該列目前沒有作用）
-/// 圓鈕改為淡灰、影子變淡，與標籤、軌道一起呈現停用狀態。
+/// 繪製 Apple 圓形滑桿拇指（克制風格：無多餘陰影、純白圓鈕、微邊框與色相核點）。
+/// `muted` 時（該列目前沒有作用）圓鈕改為淡灰，與標籤、軌道一起呈現停用狀態。
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_slider_thumb(
     ctx: &ID2D1DeviceContext,
@@ -625,13 +640,6 @@ unsafe fn draw_slider_thumb(
     } else {
         SLIDER_THUMB_R
     };
-    let shadow_alpha = match (dark_ui, muted) {
-        (true, false) => 0.44,
-        (false, false) => 0.20,
-        (true, true) => 0.18,
-        (false, true) => 0.08,
-    };
-    let shadow_col = ColorRgba::new(0.0, 0.0, 0.0, shadow_alpha);
     let knob_col = match (dark_ui, muted) {
         (_, false) => ColorRgba::new(1.0, 1.0, 1.0, 0.99),
         (true, true) => ColorRgba::new(0.56, 0.57, 0.61, 1.0),
@@ -644,16 +652,7 @@ unsafe fn draw_slider_thumb(
     };
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        let thumb_shadow = D2D1_ELLIPSE {
-            point: Vector2 {
-                X: thumb_x,
-                Y: cy + 1.1,
-            },
-            radiusX: thumb_r + 0.4,
-            radiusY: thumb_r + 0.4,
-        };
-        ctx.FillEllipse(&raw const thumb_shadow, &solid(ctx, shadow_col)?);
-
+        // 克制：無陰影圖層，圓鈕本身即為唯一視覺主體
         let thumb = D2D1_ELLIPSE {
             point: Vector2 { X: thumb_x, Y: cy },
             radiusX: thumb_r,
@@ -702,11 +701,7 @@ unsafe fn paint_slider_row(
     let track_right = value_left - SLIDER_VALUE_GAP;
     let track_left = track_right - SLIDER_TRACK_W;
     let cy = y + SLIDER_ROW_H * 0.5;
-    let track_h = if matches!(kind, ToneSliderKind::Hue) {
-        6.0
-    } else {
-        5.0
-    };
+    let track_h = SLIDER_TRACK_H;
     let track_r = track_h * 0.5;
     let track_rect = D2D_RECT_F {
         left: track_left,
@@ -724,9 +719,9 @@ unsafe fn paint_slider_row(
     ui.hits.push(HitZone {
         id: hit_id,
         rect: D2D_RECT_F {
-            left: track_left - 10.0,
+            left: track_left - 8.0,
             top: y + 4.0,
-            right: track_right + 10.0,
+            right: track_right + 8.0,
             bottom: y + SLIDER_ROW_H - 4.0,
         },
     });
@@ -735,18 +730,22 @@ unsafe fn paint_slider_row(
     let ratio = kind.normalized(tone);
     let thumb_x = track_left + (track_right - track_left) * ratio;
     let dark_ui = colors.window_bg.r < 0.5;
-    let active_col = if tone.is_frost_white() {
-        if dark_ui {
-            ColorRgba::new(0.86, 0.90, 0.96, 1.0)
-        } else {
-            // 淺色模式下避免白字白軌隱形：改用清透冷銀藍 Slate，維持 Apple 質感與高辨識度
-            ColorRgba::new(0.36, 0.46, 0.60, 1.0)
-        }
-    } else if tone.enabled {
-        tone.representative_color()
+    // 軌道中性底色（Quiet Glass `--track-neutral`）；高對比跟隨系統色
+    let track_col = if colors.high_contrast {
+        colors.seg_track
+    } else if dark_ui {
+        TRACK_NEUTRAL_DARK
     } else {
-        // 沒有文字的元件：用對卡片至少 3:1 的強調色（黃色在白底上不會淡到看不見；`FP-23`）
+        TRACK_NEUTRAL_LIGHT
+    };
+    // 填色條用系統強調色（`accent_ui`：經對比守門、對卡片至少 3:1，`FP-23`）；
+    // 該列未作用時改用克制淡灰（與拇指 muted 同一套停用語彙）
+    let fill_col = if tone.enabled {
         colors.accent_ui
+    } else if dark_ui {
+        ColorRgba::new(0.58, 0.60, 0.66, 0.45)
+    } else {
+        ColorRgba::new(0.52, 0.54, 0.60, 0.42)
     };
 
     // 色相目前沒有作用（未著色、霜白或石墨）：標籤改次要色、軌道再淡一階（滑鈕照畫，
@@ -769,7 +768,7 @@ unsafe fn paint_slider_row(
             D2D_RECT_F {
                 left: page.x0 + CARD_PAD,
                 top: y,
-                right: track_left - 14.0,
+                right: track_left - 12.0,
                 bottom: y + SLIDER_ROW_H,
             },
             // 未著色時著色強度沒有作用：標籤與色相一樣改次要色（軌道已是灰色填色）
@@ -805,15 +804,8 @@ unsafe fn paint_slider_row(
                     radiusX: track_r,
                     radiusY: track_r,
                 };
-                ctx.FillRoundedRectangle(&raw const rr, &solid(ctx, colors.seg_track)?);
+                ctx.FillRoundedRectangle(&raw const rr, &solid(ctx, track_col)?);
                 if ratio > 0.005 {
-                    let fill_col = if tone.enabled {
-                        active_col
-                    } else if dark_ui {
-                        ColorRgba::new(0.58, 0.60, 0.66, 0.45)
-                    } else {
-                        ColorRgba::new(0.52, 0.54, 0.60, 0.42)
-                    };
                     let fill_rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: track_left,
@@ -829,13 +821,7 @@ unsafe fn paint_slider_row(
             }
             ToneSliderKind::Opacity => {
                 draw_opacity_track(
-                    ctx,
-                    track_rect,
-                    track_r,
-                    thumb_x,
-                    active_col,
-                    colors.seg_track,
-                    ratio,
+                    ctx, track_rect, track_r, thumb_x, fill_col, track_col, ratio,
                 )?;
             }
         }
@@ -1123,33 +1109,36 @@ unsafe fn draw_mini_preview_card(
         );
         let mini = D2D_RECT_F {
             left: preview_rect.left + 8.0,
-            top: preview_rect.top + 6.0,
+            top: preview_rect.top + 8.0,
             right: preview_rect.right - 8.0,
-            bottom: preview_rect.bottom - 6.0,
+            bottom: preview_rect.bottom - 8.0,
         };
+        // 同心圓角：內嵌層半徑 = concentric_radius(外層舞台半徑, 內嵌距)，而非任意值
+        let mini_radius = concentric_radius(10.0, 8.0);
         let mini_rr = D2D1_ROUNDED_RECT {
             rect: mini,
-            radiusX: 8.5,
-            radiusY: 8.5,
+            radiusX: mini_radius,
+            radiusY: mini_radius,
         };
         ctx.FillRoundedRectangle(&raw const mini_rr, &solid(ctx, card_pal.surface_bg)?);
-        if card_pal.surface_top_sheen.a > 0.01 {
+        if card_pal.button_top_highlight.a > 0.01 {
+            // 頂高光語彙（Quiet Glass `button_top_highlight`）：內嵌 0，同心半徑等於外層 mini
             let sheen_rr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
-                    left: mini.left + 1.0,
-                    top: mini.top + 1.0,
-                    right: mini.right - 1.0,
-                    bottom: mini.top + (mini.bottom - mini.top) * 0.44,
+                    left: mini.left,
+                    top: mini.top,
+                    right: mini.right,
+                    bottom: mini.top + (mini.bottom - mini.top) * 0.5,
                 },
-                radiusX: 7.5,
-                radiusY: 7.5,
+                radiusX: concentric_radius(mini_radius, 0.0),
+                radiusY: concentric_radius(mini_radius, 0.0),
             };
             ctx.FillRoundedRectangle(
                 &raw const sheen_rr,
-                &solid(ctx, card_pal.surface_top_sheen)?,
+                &solid(ctx, card_pal.button_top_highlight)?,
             );
         }
-        stroke_inset_rounded(ctx, mini, 8.5, card_pal.surface_border, 1.0)?;
+        stroke_inset_rounded(ctx, mini, mini_radius, card_pal.surface_border, 1.0)?;
 
         let center = Vector2 {
             X: mini.left + 16.0,
@@ -1199,10 +1188,10 @@ unsafe fn draw_mini_preview_card(
         }
 
         let label_rect = D2D_RECT_F {
-            left: mini.left + 30.0,
-            top: mini.top + 3.0,
+            left: mini.left + 32.0,
+            top: mini.top + 4.0,
             right: mini.right - 8.0,
-            bottom: mini.top + 19.0,
+            bottom: mini.top + 20.0,
         };
         let clean_fam = sanitize_font_family(font_family);
         let fam_opt = (!clean_fam.is_empty()).then_some(clean_fam.as_str());
@@ -1251,27 +1240,27 @@ unsafe fn draw_mini_preview_card(
                 0,
             )?;
         }
-        let bar_y = mini.bottom - 9.0;
+        let bar_y = mini.bottom - 8.0;
         let bar_track = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
-                left: mini.left + 30.0,
+                left: mini.left + 32.0,
                 top: bar_y,
-                right: mini.right - 10.0,
-                bottom: bar_y + 3.5,
+                right: mini.right - 8.0,
+                bottom: bar_y + 4.0,
             },
-            radiusX: 1.75,
-            radiusY: 1.75,
+            radiusX: 2.0,
+            radiusY: 2.0,
         };
         ctx.FillRoundedRectangle(&raw const bar_track, &solid(ctx, card_pal.gauge_track)?);
         let bar_fill = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
-                left: mini.left + 30.0,
+                left: mini.left + 32.0,
                 top: bar_y,
-                right: mini.left + 30.0 + (mini.right - 10.0 - (mini.left + 30.0)) * 0.72,
-                bottom: bar_y + 3.5,
+                right: mini.left + 32.0 + (mini.right - 8.0 - (mini.left + 32.0)) * 0.72,
+                bottom: bar_y + 4.0,
             },
-            radiusX: 1.75,
-            radiusY: 1.75,
+            radiusX: 2.0,
+            radiusY: 2.0,
         };
         ctx.FillRoundedRectangle(&raw const bar_fill, &solid(ctx, card_pal.accent)?);
     }
@@ -1322,9 +1311,9 @@ unsafe fn paint_live_preview_row_for(
     let colors = page.colors;
     let preview_rect = D2D_RECT_F {
         left: page.x0 + CARD_PAD,
-        top: y + 9.0,
+        top: y + 8.0,
         right: page.x0 + CARD_PAD + 132.0,
-        bottom: y + PREVIEW_ROW_H - 9.0,
+        bottom: y + PREVIEW_ROW_H - 8.0,
     };
 
     // SAFETY: 呼叫端確保位於有效繪製階段。
@@ -1390,7 +1379,7 @@ unsafe fn paint_live_preview_row_for(
         } else {
             tone_summary_text(tone)
         };
-        let text_left = preview_rect.right + 14.0;
+        let text_left = preview_rect.right + 16.0;
         let text_right = reset_left.max(text_left + 20.0);
         draw_ui_text(
             ctx,
@@ -1400,9 +1389,9 @@ unsafe fn paint_live_preview_row_for(
             600,
             D2D_RECT_F {
                 left: text_left,
-                top: y + 12.0,
+                top: y + 8.0,
                 right: text_right,
-                bottom: y + 30.0,
+                bottom: y + 32.0,
             },
             colors.text_primary,
             0,
@@ -1415,9 +1404,9 @@ unsafe fn paint_live_preview_row_for(
             400,
             D2D_RECT_F {
                 left: text_left,
-                top: y + 30.0,
+                top: y + 32.0,
                 right: text_right,
-                bottom: y + 48.0,
+                bottom: y + PREVIEW_ROW_H - 8.0,
             },
             colors.text_secondary,
             0,

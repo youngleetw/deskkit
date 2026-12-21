@@ -10,6 +10,8 @@ description = "今天、本週、本月、今年各自過了多少，還剩多�
 author = "DeskKit Official"
 accent_color = "#FF9500"
 category = "time"
+family = "date-time"
+variant = "time-progress"
 
 [permissions]
 telemetry = []

@@ -4729,6 +4729,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     }
                                     false
                                 }
+                                // 「關於」Popover 的「複製識別碼」：寫入系統剪貼簿
+                                ManagerHostEvent::CopyToClipboard(text) => {
+                                    let _ = write_clipboard_text(text.as_str());
+                                    false
+                                }
                             }
                         };
 
@@ -8644,8 +8649,7 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
             first.category_id = "custom:1".to_string();
         }
         let cat_overlay = ManagerPreviewOverlay {
-            sidebar_group_by_category: true,
-            gallery_category: Some("custom:1".to_string()),
+            sidebar_library: true,
             ..ManagerPreviewOverlay::default()
         };
         push(

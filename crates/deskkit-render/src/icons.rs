@@ -71,6 +71,25 @@ pub fn split_inline_icon(raw: &str) -> (Option<&str>, &str) {
     (None, raw)
 }
 
+/// 依圖示尺寸計算 Quiet Glass 統一線性筆畫寬度（DIP）。
+///
+/// - 極小尺寸（`<= 14 DIP`）：平滑保底 `1.5 DIP`；
+/// - 常規尺寸（`14..=28 DIP`）：嚴格線性落在 `1.5..=1.75 DIP`；
+/// - 過渡尺寸（`28..=32 DIP`）：維持 `1.75 DIP`；
+/// - 超大尺寸（`> 32 DIP`）：溫和縮放並上限 `2.6 DIP`，避免筆畫失衡。
+#[must_use]
+pub fn icon_stroke_width(size_dip: f32) -> f32 {
+    if size_dip <= 14.0 {
+        1.5
+    } else if size_dip <= 28.0 {
+        1.5 + ((size_dip - 14.0) / 14.0) * 0.25
+    } else if size_dip <= 32.0 {
+        1.75
+    } else {
+        (1.75 + (size_dip - 32.0) * 0.035).min(2.6)
+    }
+}
+
 /// 檢查名稱是否為內建支援之圓潤向量圖示。
 #[must_use]
 pub fn is_supported_icon(name: &str) -> bool {
@@ -2157,5 +2176,22 @@ mod tests {
             (Some("refresh"), ButtonStyle::Standard)
         );
         assert_eq!(button_style(None), (None, ButtonStyle::Standard));
+    }
+
+    #[test]
+    fn icon_stroke_width_stays_in_quiet_glass_band() {
+        assert!((icon_stroke_width(10.0) - 1.5).abs() < 1e-5);
+        assert!((icon_stroke_width(14.0) - 1.5).abs() < 1e-5);
+        for size in 14_u16..=28_u16 {
+            let sw = icon_stroke_width(f32::from(size));
+            assert!(
+                (1.5..=1.75).contains(&sw),
+                "size {size} produced out-of-range stroke width {sw}"
+            );
+        }
+        assert!((icon_stroke_width(28.0) - 1.75).abs() < 1e-5);
+        assert!((icon_stroke_width(32.0) - 1.75).abs() < 1e-5);
+        let large = icon_stroke_width(48.0);
+        assert!(large > 1.75 && large <= 2.6);
     }
 }

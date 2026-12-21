@@ -10,6 +10,8 @@ description = "本機電池與無線滑鼠、鍵盤、耳機的電量"
 author = "DeskKit Official"
 accent_color = "#30D158"
 category = "power"
+family = "power-devices"
+variant = "multi-device"
 
 [permissions]
 telemetry = ["power.battery", "power.wireless_devices"]

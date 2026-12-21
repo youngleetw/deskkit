@@ -80,7 +80,7 @@ pub enum ManagerUpdateTone {
     Highlight,
     /// 離線、雜湊不符、失敗、更新沒有完成（標題改用警示色）
     Warning,
-    /// 剛更新完成（標題前加綠色勾號）
+    /// 剛更新完成（標題前加強調色勾號；`toggle_on` 即強調色本身）
     Success,
 }
 
@@ -612,7 +612,7 @@ unsafe fn paint_simple_label(
                 page.colors.text_secondary,
             );
         }
-        // 警示與更新完成：標題與說明一起右移，左側是警示三角形或綠色勾號（不只靠顏色）；
+        // 警示與更新完成：標題與說明一起右移，左側是警示三角形或強調色勾號（不只靠顏色）；
         // 警示的標題另用警示色，說明維持次要文字色
         let mid = y + h * 0.5;
         let left = page.x0 + CARD_PAD + badge_indent(view);
@@ -752,7 +752,7 @@ fn badge_indent(view: &ManagerUpdateView) -> f32 {
     }
 }
 
-/// 標題左側的狀態標記：更新完成為綠色勾號，警示為三角形驚嘆號，其他不畫。
+/// 標題左側的狀態標記：更新完成為強調色勾號（`toggle_on`＝強調色），警示為三角形驚嘆號，其他不畫。
 ///
 /// # Safety
 /// 必須在 `page.ctx` 的 `BeginDraw`／`EndDraw` 之間呼叫。
@@ -833,7 +833,7 @@ unsafe fn polyline(
     Ok(())
 }
 
-/// 12 DIP 的綠色實心圓與勾（安裝完成、更新完成共用；勾是一條三點的路徑、圓角接點）。
+/// 12 DIP 的強調色實心圓與勾（`toggle_on`＝強調色，非固定綠色；安裝完成、更新完成共用；勾是一條三點的路徑、圓角接點）。
 ///
 /// # Safety
 /// 必須在 `page.ctx` 的 `BeginDraw`／`EndDraw` 之間呼叫。

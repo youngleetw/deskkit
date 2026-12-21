@@ -10,6 +10,8 @@ description = "顯示實體磁碟的活動時間比例與即時讀取、寫入�
 author = "DeskKit Official"
 accent_color = "#0A84FF"
 category = "system"
+family = "storage-network"
+variant = "disk-io"
 
 [permissions]
 telemetry = ["disk.io"]

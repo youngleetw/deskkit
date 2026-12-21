@@ -10,6 +10,8 @@ description = "登入後顯示 Codex、Claude、Gemini 與 OpenRouter 官方的�
 author = "DeskKit Official"
 accent_color = "#0A84FF"
 category = "life"
+family = "ai-usage"
+variant = "ai-usage"
 
 [permissions]
 telemetry = []
@@ -42,6 +44,8 @@ label = "預設顯示的服務"
 description = "2×2 小卡片顯示哪個服務；較大的卡片最多同時顯示 3 個已啟用的服務，不使用此設定"
 type = "choice"
 default = "codex"
+visible_when = { key = "view_mode", equals = "focus" }
+group = "account"
 
 [[config.options]]
 value = "codex"
@@ -65,6 +69,7 @@ label = "顯示 ChatGPT / Codex"
 description = ""
 type = "bool"
 default = "true"
+group = "account"
 
 [[config]]
 key = "show_claude"
@@ -72,6 +77,7 @@ label = "顯示 Claude"
 description = ""
 type = "bool"
 default = "true"
+group = "account"
 
 [[config]]
 key = "show_gemini"

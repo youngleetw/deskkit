@@ -13,10 +13,11 @@
 use deskkit_common::ColorRgba;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
-    DeleteObject, FF_DONTCARE, FW_NORMAL, GetDC, GetTextMetricsW, HBRUSH, HDC, HFONT, HGDIOBJ,
-    InvalidateRect, OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkColor, SetTextColor,
-    TEXTMETRICW,
+    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
+    DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject,
+    DrawTextW, EndPaint, FF_DONTCARE, FW_NORMAL, FillRect, GetDC, GetTextMetricsW, HBRUSH, HDC,
+    HFONT, HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT, ReleaseDC, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -32,13 +33,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, ES_AUTOHSCROLL, GetQueueStatus, GetWindowTextLengthW,
-    GetWindowTextW, HMENU, LWA_ALPHA, PostMessageW, QS_INPUT, SW_HIDE, SWP_NOACTIVATE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetLayeredWindowAttributes, SetWindowPos,
-    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CHAR, WM_GETOBJECT,
-    WM_KEYDOWN, WM_SETFONT, WS_CHILD, WS_EX_LAYERED,
+    BS_FLAT, CreateWindowExW, DestroyWindow, ES_AUTOHSCROLL, GWLP_USERDATA, GetClientRect,
+    GetQueueStatus, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HMENU, LWA_ALPHA,
+    PostMessageW, QS_INPUT, SW_HIDE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SendMessageW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CHAR, WM_ERASEBKGND, WM_GETOBJECT,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_PAINT, WM_SETFONT, WS_CHILD, WS_EX_LAYERED,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 /// 搜尋欄攔截的按鍵轉給管理中心的訊息（`wParam` = 虛擬鍵碼，`lParam` = 是否按住 Shift）。
 pub const WM_APP_SEARCH_KEY: u32 = WM_APP + 0x0152;
@@ -64,6 +66,15 @@ const EM_SETSEL: u32 = 0x00B1;
 const SEARCH_CONTROL_ID: usize = 0x05EA;
 /// 子類別化識別碼。
 const SUBCLASS_ID: usize = 0x05EA;
+/// 清除按鈕的子類別化識別碼（與搜尋欄的 0x05EA 錯開）。
+const CLEAR_SUBCLASS_ID: usize = 0x05EC;
+/// 清除按鈕的字形：`×`（U+00D7）的 UTF-16 NUL 終止序列。
+const CLEAR_GLYPH: [u16; 2] = [0x00D7, 0];
+
+thread_local! {
+    /// 清除按鈕字形共用的 GDI 字型控制代碼（`apply_style` 寫入、子類別程序 `WM_PAINT` 讀取）。
+    static CLEAR_FONT: std::cell::RefCell<Option<HFONT>> = const { std::cell::RefCell::new(None) };
+}
 /// `OBJID_CLIENT` 與 `CHILDID_SELF`（`IAccPropServices` 註記用）。
 const OBJID_CLIENT: u32 = 0xFFFF_FFFC;
 const CHILDID_SELF: u32 = 0;
@@ -104,6 +115,8 @@ pub struct SearchStyle {
 /// 原生搜尋欄。
 pub struct SearchField {
     hwnd: HWND,
+    /// 清除按鈕（M02-⑤）：欄位有文字時顯示，點擊即清空並觸發 `EN_CHANGE`。
+    clear_btn: HWND,
     font: HFONT,
     brush: HBRUSH,
     style: Option<SearchStyle>,
@@ -169,6 +182,63 @@ unsafe extern "system" fn search_subclass_proc(
     }
 }
 
+/// 清除按鈕的子類別程序：點擊時清空搜尋欄（`SetWindowTextW` 觸發 `EN_CHANGE`，
+/// 管理中心隨之更新並重新排版）；自行繪製 `×` 字形。`parent` 為搜尋欄
+/// `EDIT` 的視窗代碼（建立時經 dwRefData 傳入）。
+///
+/// # Safety
+/// 由系統以有效的視窗代碼於分派程序階段呼叫。
+unsafe extern "system" fn clear_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    parent: usize,
+) -> LRESULT {
+    // SAFETY: `hwnd`/`parent` 為有效視窗代碼；`wparam`/`lparam` 由系統依訊息帶入。
+    unsafe {
+        if msg == WM_LBUTTONDOWN {
+            let _ = SetWindowTextW(HWND(parent as *mut _), w!(""));
+            return LRESULT(0);
+        }
+        if msg == WM_ERASEBKGND {
+            return LRESULT(1);
+        }
+        if msg == WM_PAINT {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &raw mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &raw mut rc);
+            // 字形與底色由 `apply_style` 打包進 GWLP_USERDATA（低 32 位元＝字形、高 32 位元＝底色）。
+            let packed = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            let mask = 0x00FF_FFFF;
+            let glyph = COLORREF(u32::try_from(packed & mask).unwrap_or(0));
+            let back = COLORREF(u32::try_from((packed >> 32) & mask).unwrap_or(0));
+            let brush = CreateSolidBrush(back);
+            if !brush.is_invalid() {
+                let _ = FillRect(hdc, &raw const rc, brush);
+                let _ = DeleteObject(HGDIOBJ(brush.0));
+            }
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            let _ = SetTextColor(hdc, glyph);
+            if let Some(font) = CLEAR_FONT.with(|cell| *cell.borrow()) {
+                let _ = SelectObject(hdc, HGDIOBJ(font.0));
+            }
+            let mut glyph_text = CLEAR_GLYPH;
+            let _ = DrawTextW(
+                hdc,
+                &mut glyph_text,
+                &raw mut rc,
+                DRAW_TEXT_FORMAT(DT_CENTER.0 | DT_VCENTER.0 | DT_SINGLELINE.0),
+            );
+            let _ = EndPaint(hwnd, &raw const ps);
+            return LRESULT(0);
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
 impl SearchField {
     /// 在 `parent` 內建立（先隱藏，由 [`Self::place`] 定位並顯示）。失敗時回傳 `None`（小工具庫仍可瀏覽，只是不能搜尋）。
     pub fn create(parent: HWND, accessible_name: &str) -> Option<Self> {
@@ -213,8 +283,34 @@ impl SearchField {
                 Some(LPARAM(0)),
             );
             set_accessible_name(hwnd, accessible_name);
+            // 清除按鈕（M02-⑤）：扁平樣式、分層（與 EDIT 相同重導向表面）、
+            // 子類別化時以 dwRefData 帶入 EDIT 的視窗代碼（子類別程序的 `parent`）。
+            let clear_btn = CreateWindowExW(
+                WS_EX_LAYERED | WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                PCWSTR::null(),
+                WS_CHILD | WINDOW_STYLE(u32::try_from(BS_FLAT).unwrap_or(0x8000)),
+                0,
+                0,
+                10,
+                10,
+                Some(parent),
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .ok()?;
+            let _ = SetLayeredWindowAttributes(clear_btn, COLORREF(0), 255, LWA_ALPHA);
+            let _ = SetWindowSubclass(
+                clear_btn,
+                Some(clear_subclass_proc),
+                CLEAR_SUBCLASS_ID,
+                hwnd.0 as usize,
+            );
+            set_accessible_name(clear_btn, "清除搜尋");
             Some(Self {
                 hwnd,
+                clear_btn,
                 font: HFONT::default(),
                 brush: HBRUSH::default(),
                 style: None,
@@ -255,6 +351,13 @@ impl SearchField {
         // SAFETY: 舊的 GDI 物件在換上新物件後才刪除；`self.hwnd` 有效。
         unsafe {
             if self.style.map(|s| s.font_px) != Some(style.font_px) {
+                // M02-⑤：與 D2D 字族選擇統一 —— 13 DIP 換算回字體系統的 DIP 後查詢共用字族；
+                // 查詢不到（字體系統未初始化）時沿用原字族。
+                #[allow(clippy::cast_precision_loss)]
+                let scale = style.font_px as f32 / 13.0;
+                let family = super::ui_family_for_font_px(style.font_px, scale)
+                    .unwrap_or_else(|| "Microsoft JhengHei UI".to_string());
+                let family_w = HSTRING::from(family.as_str());
                 let font = CreateFontW(
                     -style.font_px.max(6),
                     0,
@@ -269,11 +372,19 @@ impl SearchField {
                     CLIP_DEFAULT_PRECIS,
                     CLEARTYPE_QUALITY,
                     u32::from(FF_DONTCARE.0),
-                    w!("Microsoft JhengHei UI"),
+                    PCWSTR(family_w.as_ptr()),
                 );
                 if !font.is_invalid() {
                     let _ = SendMessageW(
                         self.hwnd,
+                        WM_SETFONT,
+                        Some(WPARAM(font.0 as usize)),
+                        Some(LPARAM(1)),
+                    );
+                    // 清除按鈕共用同一字型（M02-⑤）。
+                    CLEAR_FONT.with(|cell| cell.borrow_mut().replace(font));
+                    let _ = SendMessageW(
+                        self.clear_btn,
                         WM_SETFONT,
                         Some(WPARAM(font.0 as usize)),
                         Some(LPARAM(1)),
@@ -301,6 +412,16 @@ impl SearchField {
                     let _ = DeleteObject(HGDIOBJ(old.0));
                 }
             }
+            // 清除按鈕的字形/底色打包進 GWLP_USERDATA（低 32 位元＝字形、高 32 位元＝底色）；
+            // 字形色為文字色 35% 不透明混合（Quiet Glass 的次要層級）。
+            let glyph = to_colorref(flatten(
+                ColorRgba::new(style.text.r, style.text.g, style.text.b, 0.35),
+                background,
+            ));
+            let packed = isize::try_from(glyph.0).unwrap_or(0)
+                | (isize::try_from(self.back_color.0).unwrap_or(0) << 32);
+            let _ = SetWindowLongPtrW(self.clear_btn, GWLP_USERDATA, packed);
+            let _ = InvalidateRect(Some(self.clear_btn), None, true);
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
         self.style = Some(style);
@@ -311,9 +432,9 @@ impl SearchField {
         self.line_px
     }
 
-    /// 定位（父視窗用戶區實體像素）並顯示。
+    /// 定位（父視窗用戶區實體像素）並顯示；有文字時顯示清除按鈕並保留右側邊界。
     pub fn place(&mut self, rect: RECT) {
-        // SAFETY: `self.hwnd` 有效。
+        // SAFETY: `self.hwnd` 與 `self.clear_btn` 有效。
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -324,6 +445,44 @@ impl SearchField {
                 (rect.bottom - rect.top).max(1),
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
+            // 清除按鈕為邊長約 62% 控制高度的正方形（最小 14 px），右緣留約 28% 高度的間距（M02-⑤）。
+            let h = (rect.bottom - rect.top).max(1);
+            let w = (rect.right - rect.left).max(1);
+            let btn = ((h * 62) / 100).max(14);
+            let gap = (h * 28) / 100;
+            if GetWindowTextLengthW(self.hwnd) > 0 {
+                let _ = SetWindowPos(
+                    self.clear_btn,
+                    Some(self.hwnd),
+                    rect.right - gap - btn,
+                    rect.top + (h - btn) / 2,
+                    btn,
+                    btn,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                let _ = SendMessageW(
+                    self.hwnd,
+                    EM_SETMARGINS,
+                    Some(WPARAM(EC_LEFTMARGIN_RIGHTMARGIN)),
+                    Some(LPARAM((w as isize) << 16)),
+                );
+            } else {
+                let _ = SetWindowPos(
+                    self.clear_btn,
+                    Some(self.hwnd),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_HIDEWINDOW,
+                );
+                let _ = SendMessageW(
+                    self.hwnd,
+                    EM_SETMARGINS,
+                    Some(WPARAM(EC_LEFTMARGIN_RIGHTMARGIN)),
+                    Some(LPARAM(0)),
+                );
+            }
         }
         self.visible = true;
     }
@@ -333,9 +492,10 @@ impl SearchField {
         if !self.visible {
             return;
         }
-        // SAFETY: `self.hwnd` 有效。
+        // SAFETY: `self.hwnd` 與 `self.clear_btn` 有效。
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+            let _ = ShowWindow(self.clear_btn, SW_HIDE);
         }
         self.visible = false;
     }
@@ -422,6 +582,9 @@ impl Drop for SearchField {
             );
             let _ = RemoveWindowSubclass(self.hwnd, Some(search_subclass_proc), SUBCLASS_ID);
             let _ = DestroyWindow(self.hwnd);
+            let _ =
+                RemoveWindowSubclass(self.clear_btn, Some(clear_subclass_proc), CLEAR_SUBCLASS_ID);
+            let _ = DestroyWindow(self.clear_btn);
             if !self.font.is_invalid() {
                 let _ = DeleteObject(HGDIOBJ(self.font.0));
             }
