@@ -2158,7 +2158,7 @@ unsafe fn make_brush(
 
 #[cfg(test)]
 mod tests {
-    use super::{ButtonStyle, button_style};
+    use super::{ButtonStyle, button_style, icon_stroke_width};
 
     #[test]
     fn button_style_suffixes() {
