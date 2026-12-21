@@ -484,10 +484,27 @@ fn retry<T>(policy: RetryPolicy, mut op: impl FnMut() -> std::io::Result<T>) -> 
     loop {
         match op() {
             Ok(value) => return Ok(value),
-            Err(err) if attempt >= policy.attempts.max(1) || policy.expired() => return Err(err),
-            Err(_) => {
+            Err(err) => {
+                if attempt >= policy.attempts.max(1) || policy.expired() {
+                    return Err(err);
+                }
+                // 等待時間不可超過共用截止時間，避免一次 sleep 就超出啟動預算。
+                let wait = match policy.deadline {
+                    Some(deadline) => {
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            return Err(err);
+                        }
+                        policy.delay.min(remaining)
+                    }
+                    None => policy.delay,
+                };
                 attempt += 1;
-                std::thread::sleep(policy.delay);
+                std::thread::sleep(wait);
+                if policy.expired() {
+                    return Err(err);
+                }
             }
         }
     }
@@ -1936,6 +1953,26 @@ mod tests {
         assert!(!ready_matches(&root, &v("0.7.0"), pid, "swap-9"));
         assert!(ready_matches(&root, &v("0.6.0"), pid, ""), "legacy journal");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_expired_retry_policy_tries_once_and_never_sleeps() {
+        let calls = std::cell::Cell::new(0);
+        let policy = RetryPolicy {
+            attempts: 2,
+            delay: Duration::from_millis(50),
+            deadline: Some(
+                std::time::Instant::now()
+                    .checked_sub(Duration::from_millis(1))
+                    .unwrap(),
+            ),
+        };
+        let result = retry(policy, || {
+            calls.set(calls.get() + 1);
+            Err::<(), _>(std::io::Error::other("locked"))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 1, "an expired budget must not retry");
     }
 
     #[test]

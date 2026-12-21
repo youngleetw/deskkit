@@ -152,8 +152,8 @@ windows = { version = "0.61", features = [
 ] }
 
 # WASM Runtime (Route A Sandbox — Component Model + AOT .cwasm)
-wasmtime = { version = "51.0", default-features = false, features = ["runtime", "component-model"] }
-wasmtime-wasi = { version = "51.0", default-features = false, features = ["p2"] }
+wasmtime = { version = "51.0.2", default-features = false, features = ["runtime", "component-model"] }
+wasmtime-wasi = { version = "51.0.2", default-features = false, features = ["p2"] }
 wit-bindgen = "0.64"
 
 # Internal workspace crates (主程式不依賴任何獨立小工具 crate)

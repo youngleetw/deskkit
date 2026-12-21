@@ -5,6 +5,17 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    # windows-rs 0.101 與 taffy 0.17 是破壞性 API 改版（例如 Vector2 欄位命名、
+    # taffy 幾何型別），需以獨立遷移 PR 處理；避免 Dependabot 每週重開必然編譯失敗的群組 PR。
+    ignore:
+      - dependency-name: "windows"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "windows-core"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "windows-numerics"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: "taffy"
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
     groups:
       windows-and-graphics:
         patterns:

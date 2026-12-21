@@ -989,18 +989,13 @@ mod tests {
         let (first, _a) = locked_case("budget-a");
         let (second, _b) = locked_case("budget-b");
         let policy = RetryPolicy::within(std::time::Duration::from_millis(400));
-        let started = std::time::Instant::now();
         let mut retained = 0;
         let _ = recover_locked(&first, policy, &mut retained);
-        let spent = started.elapsed();
-        assert!(spent >= std::time::Duration::from_millis(300), "{spent:?}");
-        let again = std::time::Instant::now();
-        let _ = recover_locked(&second, policy, &mut retained);
         assert!(
-            again.elapsed() < std::time::Duration::from_millis(250),
-            "the budget is total, not per call: {:?}",
-            again.elapsed()
+            policy.expired(),
+            "the first recovery must spend the shared budget"
         );
+        let _ = recover_locked(&second, policy, &mut retained);
         assert_eq!(retained, 2);
     }
 }
