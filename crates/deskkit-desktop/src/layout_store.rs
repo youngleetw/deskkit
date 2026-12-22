@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 /// - v2：首次啟動引導標記、小工具堆疊組。
 /// - v3：`enabled_widgets` 改為**明確清單**（空陣列就是「一個都不顯示」，不再代表「全部啟用」），
 ///   並新增 `removed_bundled`（使用者移除的內建小工具，可還原）。
-pub(crate) const LAYOUT_SCHEMA_VERSION: u32 = 3;
+pub const LAYOUT_SCHEMA_VERSION: u32 = 3;
 
 /// 同格小工具堆疊組（Smart Stack，`FP-31`）：同尺寸的實例疊在同一個位置，桌面上只載入最上面的一個，
 /// 以滾輪切換。成員為實例鍵（`套件 ID` 或 `套件 ID#n`）。
@@ -179,6 +179,13 @@ pub struct PersistedLayout {
     /// 單一小工具字族覆寫（依 `widget.id` 索引；未列出則跟隨 [`Self::widget_font`]）
     #[serde(default)]
     pub widget_fonts: HashMap<String, String>,
+    /// 停用後仍必須保留設定與資料的額外實例鍵（整併舊套件時由主實例變成 `#n` 者）。啟動清除與
+    /// 分配新序號時都視為仍在使用。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained_instances: Vec<String>,
+    /// 最近一次「舊套件整併」的編號：與整併日誌相同時，代表這份版面已是整併後的內容
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_migration: Option<String>,
     /// 管理中心上次儲存的視窗大小（DIP `[寬, 高]`，對應 `FP-21`／B1；`None` 代表使用預設尺寸）
     #[serde(default)]
     pub manager_window_dip: Option<[u32; 2]>,
@@ -210,6 +217,8 @@ impl Default for PersistedLayout {
             widget_categories: HashMap::new(),
             widget_font: String::new(),
             widget_fonts: HashMap::new(),
+            retained_instances: Vec::new(),
+            package_migration: None,
             manager_window_dip: None,
         }
     }
@@ -488,6 +497,41 @@ fn stamp_rotation(path: &Path, now: SystemTime) {
     if let Ok(file) = fs::File::options().write(true).open(backup_path(path, 1)) {
         let _ = file.set_modified(now);
     }
+}
+
+/// 整併舊套件後，把仍是整併前內容的 `.bak.1`~`.bak.3` 換成目前的正式檔：否則正式檔損毀時會退回
+/// 使用舊實例鍵的版面，而那些鍵的設定與資料已經搬走。重複呼叫不會再有變動。
+///
+/// # Errors
+/// 正式檔不是編號 `migration_id` 的版面，或讀寫失敗時回傳 [`io::Error`]。
+pub fn refresh_backups_after_migration(path: &Path, migration_id: &str) -> io::Result<()> {
+    let migrated = |bytes: &[u8]| {
+        std::str::from_utf8(bytes)
+            .ok()
+            .and_then(parse_and_migrate_layout)
+            .is_some_and(|layout| layout.package_migration.as_deref() == Some(migration_id))
+    };
+    let current = fs::read(path)?;
+    if !migrated(&current) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "layout does not carry the expected migration marker",
+        ));
+    }
+    for index in 1..=3 {
+        let backup = backup_path(path, index);
+        match fs::read(&backup) {
+            Ok(bytes) if migrated(&bytes) => {}
+            Ok(_) => {
+                let tmp = sibling_with_suffix(&backup, ".tmp");
+                write_synced(&tmp, &current)?;
+                commit_replace(&tmp, &backup)?;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 fn backup_path(path: &Path, index: u8) -> PathBuf {
