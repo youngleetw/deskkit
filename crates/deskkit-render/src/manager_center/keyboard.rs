@@ -10,7 +10,8 @@ use std::time::Instant;
 use windows::Win32::Foundation::HWND;
 
 use super::a11y::{
-    A11yItem, Region, Role, SCROLL_MARGIN_DIP, focus_items, region_viewport, scroll_delta_into_view,
+    A11yItem, Region, Role, SCROLL_MARGIN_DIP, focus_items, region_viewport,
+    scroll_delta_into_view, tile_in_adjacent_row,
 };
 use super::{HitId, WindowRuntime, compute_max_content_scroll, compute_max_sidebar_scroll};
 use crate::focus::{TabDirection, group_edge, next_tab_stop, step_in_group};
@@ -221,12 +222,13 @@ impl WindowRuntime<'_, '_> {
                     (1, 40.0)
                 };
                 let items = focus_items(&self.ui.a11y_items);
-                let stepped = self
-                    .ui
-                    .focus
-                    .current
-                    .as_ref()
-                    .and_then(|k| step_in_group(&items, k, delta));
+                let stepped = self.ui.focus.current.as_ref().and_then(|k| {
+                    // 排成好幾列的圖磚：上下鍵移到上一列或下一列
+                    let across = matches!(key, NavKey::Up | NavKey::Down)
+                        .then(|| tile_in_adjacent_row(&self.ui.a11y_items, k, delta > 0))
+                        .flatten();
+                    across.or_else(|| step_in_group(&items, k, delta))
+                });
                 if let Some(next) = stepped {
                     self.move_focus(hwnd, Some(next));
                 } else if consent_open && matches!(key, NavKey::Up | NavKey::Down) {
