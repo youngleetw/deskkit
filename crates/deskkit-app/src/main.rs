@@ -1510,7 +1510,7 @@ fn migrate_legacy_packages(
     });
     // 整併直接改寫檔案：延後寫入佇列不可再以「上次寫過相同內容」略過
     persist::forget_all();
-    let unreadable = match result {
+    let (waiting, failed) = match result {
         Ok(
             package_migration::Outcome::NotNeeded | package_migration::Outcome::LayoutUnavailable,
         ) => return None,
@@ -1519,55 +1519,94 @@ fn migrate_legacy_packages(
                 "舊小工具整併：{}",
                 package_migration::describe(&outcome).trim_end()
             );
-            match outcome {
-                package_migration::Outcome::Waiting(keys) => keys,
+            let waiting = match outcome {
+                package_migration::Outcome::Waiting(waiting)
+                | package_migration::Outcome::Resumed { waiting, .. } => waiting,
                 package_migration::Outcome::Migrated(summary) => summary.unreadable,
                 _ => Vec::new(),
-            }
+            };
+            (waiting, None)
         }
         Err(err) => {
             tracing::error!(error = %format!("{err:#}"), "舊小工具整併失敗，保留原本的設定，下次啟動再試");
-            return Some(migration_failed_notice(err.downcast_ref()));
+            (Vec::new(), Some(migration_failed_notice(Some(&err))))
         }
     };
-    // 版面已由整併改寫：任何還沒寫出的舊版面都不可再蓋掉它
+    // 版面可能已由整併（或上一次整併的收尾）改寫：任何還沒寫出的舊版面都不可再蓋掉它
     persist::discard(startup.layout_path);
     let (layout, loaded) = load_layout_checked(startup.layout_path);
     if loaded {
         *persisted = layout;
     }
-    let missing = unreadable
+    failed.or_else(|| waiting_notice(&waiting, persisted))
+}
+
+/// 有小工具的檔案讀不到、這次沒有顯示時的系統匣訊息（使用者已移除的不提）。
+fn waiting_notice(
+    waiting: &[package_migration::HeldWidget],
+    persisted: &PersistedLayout,
+) -> Option<(String, String)> {
+    let missing: Vec<_> = waiting
         .iter()
-        .filter(|key| persisted.enabled_widgets.contains(key))
-        .count();
-    (missing > 0).then(|| {
-        (
-            format!("有 {missing} 個小工具暫時沒有顯示"),
-            "它們的檔案目前打不開，可能正被其他程式使用。你的設定和資料都還在。\
-             請關閉備份或同步軟體，再重新開啟 DeskKit。"
-                .to_string(),
-        )
-    })
+        .filter(|widget| {
+            let package = deskkit_common::package_of(&widget.key);
+            persisted.enabled_widgets.contains(&widget.key)
+                && !persisted.removed_bundled.iter().any(|id| id == package)
+        })
+        .collect();
+    let first = missing.first()?;
+    // 有檔案不是被佔用而是真的讀不到時，先說那一個：等待與關閉其他程式都沒有用
+    let issue = missing
+        .iter()
+        .filter_map(|widget| widget.issue.as_ref())
+        .find(|issue| !issue.in_use)
+        .or(first.issue.as_ref());
+    let body = issue.map_or_else(
+        || {
+            "它們會在合併小工具的最後一步完成後回來。你的設定和資料都還在。\
+             請重新開啟 DeskKit。"
+                .to_string()
+        },
+        |issue| format!("你的設定和資料都還在。{}", file_issue_advice(issue)),
+    );
+    Some((format!("有 {} 個小工具暫時沒有顯示", missing.len()), body))
+}
+
+/// 檔案打不開時該怎麼做：被佔用才提備份或同步軟體，其他原因則指出是哪個檔案。
+fn file_issue_advice(issue: &package_migration::FileIssue) -> String {
+    /// 系統匣訊息最多 255 個字，路徑太長時只留後段
+    const MAX_PATH_CHARS: usize = 130;
+    if issue.in_use {
+        return "有檔案正被其他程式使用。請關閉備份或同步軟體，再重新開啟 DeskKit。".to_string();
+    }
+    let path = issue.path.display().to_string();
+    let path = path.trim_start_matches(r"\\?\").replace('/', "\\");
+    let chars = path.chars().count();
+    let shown = if chars > MAX_PATH_CHARS {
+        let tail: String = path.chars().skip(chars + 1 - MAX_PATH_CHARS).collect();
+        format!("…{tail}")
+    } else {
+        path
+    };
+    format!("DeskKit 無法使用這個檔案，請確認你有權限開啟它，再重新開啟 DeskKit：{shown}")
 }
 
 /// 整併沒有完成時的系統匣訊息：設定都還在，以及該怎麼做。
-fn migration_failed_notice(space: Option<&package_migration::NotEnoughSpace>) -> (String, String) {
+fn migration_failed_notice(err: Option<&anyhow::Error>) -> (String, String) {
     let title = "小工具還沒有更新完成".to_string();
-    let body = space.map_or_else(
-        || {
-            "你的設定和資料都還在，沒有遺失。請結束 DeskKit 再重新開啟；\
-             如果又看到這則訊息，請先重新啟動電腦。"
-                .to_string()
-        },
-        |space| {
-            format!(
-                "磁碟空間不足。你的設定和資料都還在，沒有遺失。\
-                 請空出至少 {} MB，再重新開啟 DeskKit。",
-                space.needed_mb
-            )
-        },
-    );
-    (title, body)
+    let space = err.and_then(|err| err.downcast_ref::<package_migration::NotEnoughSpace>());
+    let issue = err.and_then(|err| err.downcast_ref::<package_migration::FileIssue>());
+    let advice = match (space, issue) {
+        (Some(space), _) => format!(
+            "磁碟空間不足，請空出至少 {} MB，再重新開啟 DeskKit。",
+            space.needed_mb
+        ),
+        (None, Some(issue)) => file_issue_advice(issue),
+        (None, None) => "請結束 DeskKit 再重新開啟；\
+                         如果又看到這則訊息，請先重新啟動電腦。"
+            .to_string(),
+    };
+    (title, format!("你的設定和資料都還在，沒有遺失。{advice}"))
 }
 
 /// 同一小工具已佔用的實例數（第一個的位置永遠保留；與管理中心同一規則，`FP-30`）。

@@ -514,6 +514,25 @@ fn launch(dir: &TempDir, clean_up: CleanUp, hook: StepHook<'_>) -> Result<Outcom
 
 const OK: StepHook<'static> = &|_| Ok(());
 
+fn resumed(cleaned: bool) -> Outcome {
+    Outcome::Resumed {
+        cleaned,
+        waiting: Vec::new(),
+    }
+}
+
+/// 留在原處的小工具：（鍵、擋住它的檔案、是否被佔用）。
+fn held_by(dir: &TempDir, waiting: &[HeldWidget]) -> Vec<(String, Option<(String, bool)>)> {
+    let rel = |issue: &FileIssue| {
+        let rel = issue.path.strip_prefix(&dir.0).unwrap();
+        (rel.to_string_lossy().replace('\\', "/"), issue.in_use)
+    };
+    waiting
+        .iter()
+        .map(|w| (w.key.clone(), w.issue.as_ref().map(rel)))
+        .collect()
+}
+
 fn migrated(outcome: Outcome) -> Summary {
     match outcome {
         Outcome::Migrated(summary) => summary,
@@ -587,14 +606,11 @@ fn 全部套件整併後內容與位置完全相同() {
     assert!(protected.contains(&id("notes-todo#2")) && protected.contains(&id("focus")));
 
     // 更新仍可能還原：不刪除舊檔案
-    assert_eq!(
-        launch(&dir, CleanUp::Keep, OK).unwrap(),
-        Outcome::Resumed { cleaned: false }
-    );
+    assert_eq!(launch(&dir, CleanUp::Keep, OK).unwrap(), resumed(false));
     assert_eq!(dir.digest(&[]), after_files);
     assert_eq!(
         launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
-        Outcome::Resumed { cleaned: true }
+        resumed(true)
     );
     assert_eq!(world(&dir), before);
     assert_clean(&dir);
@@ -890,7 +906,7 @@ fn 舊版存檔後不會重複整併() {
     let files = user_files(&dir);
     assert_eq!(
         launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
-        Outcome::Resumed { cleaned: false }
+        resumed(false)
     );
     assert_eq!(dir.layout().retained_instances, retained);
     for rel in files.keys() {
@@ -898,7 +914,7 @@ fn 舊版存檔後不會重複整併() {
     }
     assert_eq!(
         launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
-        Outcome::Resumed { cleaned: true }
+        resumed(true)
     );
     assert_eq!(world(&dir), expected);
     assert_clean(&dir);
@@ -1468,22 +1484,24 @@ fn 無關的檔案不會擋住整併() {
     let locked = open_shared(&dir.0.join("foreign.json"), 0);
     let locked_config = open_shared(&dir.0.join("configs/com.example.third.toml.bak"), 0);
     let summary = migrated(launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap());
-    assert_eq!(summary.unreadable, Vec::<String>::new());
+    assert_eq!(summary.unreadable, Vec::new());
     let text = describe(&Outcome::Migrated(summary.clone()));
     assert!(text.contains("沒有放進備份"), "{text}");
     let readme = fs::read_to_string(summary.backup.join(BACKUP_README)).unwrap();
+    assert!(readme.contains(BACKUP_SKIPPED) && !readme.contains("foreign.json"));
+    let list = fs::read_to_string(summary.backup.join(BACKUP_SKIPPED)).unwrap();
     for name in [
         "- foreign.json\r\n",
         "- configs/com.example.third.toml.bak\r\n",
         "- widget-data/com.example.third\r\n",
     ] {
-        assert!(readme.contains(name), "{name}: {readme}");
+        assert!(list.contains(name), "{name}: {list}");
     }
     assert!(readme.contains("備份之後的改變") && readme.contains("中斷某個帳號的連結"));
     drop((locked, locked_config));
     assert_eq!(
         launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
-        Outcome::Resumed { cleaned: true }
+        resumed(true)
     );
     assert_eq!(world(&dir), expected);
 }
@@ -1497,16 +1515,35 @@ fn 讀不到的小工具單獨保留() {
     let kv = dir.0.join("widget-data/com.deskkit.pomodoro#2/kv.json");
     let locks = (open_shared(&clock, 0), open_shared(&kv, 0));
     let summary = migrated(launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap());
-    assert_eq!(summary.unreadable, [id("clock"), id("pomodoro#2")]);
+    let locked = |rel: &str| Some((rel.to_string(), true));
+    let expected_waiting = vec![
+        (id("clock"), locked("configs/com.deskkit.clock.toml")),
+        (
+            id("pomodoro#2"),
+            locked("widget-data/com.deskkit.pomodoro#2/kv.json"),
+        ),
+    ];
+    assert_eq!(held_by(&dir, &summary.unreadable), expected_waiting);
     let layout = dir.layout();
     assert!(layout.enabled_widgets.contains(&id("clock")));
     assert!(layout.enabled_widgets.contains(&id("focus")));
-    // 收尾之後仍讀不到：不再備份、不改動任何檔案
-    launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap();
+    // 收尾那一次與之後仍讀不到：每次都回報，不再備份、不改動任何檔案
     let count = backups(&dir).len();
+    match launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap() {
+        Outcome::Resumed {
+            cleaned: true,
+            waiting,
+        } => assert_eq!(held_by(&dir, &waiting), expected_waiting),
+        other => unreachable!("{other:?}"),
+    }
+    let files = dir.digest(&["configs/com.deskkit.clock.toml", "widget-data/"]);
+    match launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap() {
+        Outcome::Waiting(waiting) => assert_eq!(held_by(&dir, &waiting), expected_waiting),
+        other => unreachable!("{other:?}"),
+    }
     assert_eq!(
-        launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
-        Outcome::Waiting(vec![id("clock"), id("pomodoro#2")])
+        dir.digest(&["configs/com.deskkit.clock.toml", "widget-data/"]),
+        files
     );
     assert_eq!(backups(&dir).len(), count);
     drop(locks);
@@ -1515,6 +1552,146 @@ fn 讀不到的小工具單獨保留() {
     assert_eq!(after.widgets, expected.widgets);
     assert_eq!(after.credentials, expected.credentials);
     assert_clean(&dir);
+}
+
+/// 收尾被擋住時照樣回報留下的小工具；擋住的原因解除後，同一次啟動就把它搬走，但它的舊檔案要到
+/// 再下一次啟動才刪除。
+#[test]
+fn 收尾完成的那次啟動就搬走留下的小工具() {
+    let dir = build("retry", false);
+    let expected = world(&dir);
+    let clock_rel = "configs/com.deskkit.clock.toml";
+    let clock = open_shared(&dir.0.join(clock_rel), 0);
+    let scenes = open_shared(&dir.0.join("scenes.json"), 1);
+    let first = migrated(launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap());
+    assert!(!first.finished_previous);
+    let waiting = |clean_up: CleanUp| match launch(&dir, clean_up, OK).unwrap() {
+        Outcome::Resumed {
+            cleaned: false,
+            waiting,
+        } => held_by(&dir, &waiting),
+        other => unreachable!("{other:?}"),
+    };
+    let own = Some((clock_rel.to_string(), true));
+    assert_eq!(waiting(CleanUp::OnLaterLaunch), [(id("clock"), own)]);
+    drop(clock);
+    // 自己的檔案已經讀得到：說明擋住收尾的是哪個檔案
+    let held = waiting(CleanUp::OnLaterLaunch);
+    assert_eq!(held.len(), 1);
+    assert_eq!(
+        held[0].1.as_ref().map(|(rel, _)| rel.as_str()),
+        Some("scenes.json")
+    );
+    drop(scenes);
+    // 更新仍可能還原：只是等待，不怪任何檔案
+    assert_eq!(waiting(CleanUp::Keep), [(id("clock"), None)]);
+    assert!(dir.0.join("configs/com.deskkit.memory.toml").exists());
+
+    let second = migrated(launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap());
+    assert!(second.finished_previous);
+    assert_eq!(second.moved.len(), 1);
+    assert_eq!(second.moved[0].old_key, id("clock"));
+    let text = describe(&Outcome::Migrated(second.clone()));
+    assert!(text.contains("舊檔案已刪除") && text.contains("整併完成"));
+    assert!(!dir.0.join("configs/com.deskkit.memory.toml").exists());
+    assert!(dir.0.join(clock_rel).exists(), "剛整併的舊檔案不可刪除");
+    assert!(second.backup.join(clock_rel).exists());
+    assert_eq!(
+        launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
+        resumed(true)
+    );
+    let after = world(&dir);
+    assert_eq!(after.widgets.len(), expected.widgets.len());
+    assert_eq!(after.credentials, expected.credentials);
+    assert_clean(&dir);
+    assert_eq!(
+        launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
+        Outcome::NotNeeded
+    );
+}
+
+/// 使用者移除（隱藏）的小工具這次讀不到：之後搬移時仍然隱藏，等待期間不重複整併。
+#[test]
+fn 隱藏又讀不到的小工具之後仍然隱藏() {
+    let dir = build("hidden-held", false);
+    let mut layout = dir.layout();
+    let marker = dir.config(&id("clock")).values.get(MARK).cloned();
+    assert!(marker.is_some());
+    layout.removed_bundled = vec![id("clock")];
+    dir.save(&layout);
+    let lock = open_shared(&dir.0.join("configs/com.deskkit.clock.toml"), 0);
+    migrated(launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap());
+    assert_eq!(dir.layout().removed_bundled, [id("clock")]);
+    launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap();
+    assert!(matches!(
+        launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
+        Outcome::Waiting(_)
+    ));
+    drop(lock);
+    let summary = migrated(launch(&dir, CleanUp::Now, OK).unwrap());
+    assert_eq!(summary.moved.len(), 1);
+    assert!(!summary.moved[0].enabled, "不可重新出現在桌面上");
+    let layout = dir.layout();
+    let new_key = &summary.moved[0].new_key;
+    assert_eq!(layout.removed_bundled, Vec::<String>::new());
+    assert!(!layout.enabled_widgets.contains(new_key));
+    assert!(package_of(new_key) == new_key || layout.retained_instances.contains(new_key));
+    assert_eq!(dir.config(new_key).values.get(MARK).cloned(), marker);
+}
+
+/// 收尾會改寫的檔案一定在備份裡，不受數量上限影響；略過的項目全部列出。
+#[test]
+fn 會改寫的檔案一定備份且略過的全部列出() {
+    let dir = build("caps", false);
+    for n in 0..450 {
+        dir.write(&format!("configs/com.example.x{n}.toml"), b"user_set=[]\n");
+    }
+    let names = [
+        "layout.json",
+        "layout.json.bak.1",
+        "layout.json.bak.2",
+        "layout.json.bak.3",
+        "scenes.json",
+        "scenes.json.bak",
+        NOTIFICATIONS_FILE,
+    ];
+    let before = names.map(|name| fs::read(dir.0.join(name)).unwrap());
+    let summary = migrated(launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap());
+    for (name, bytes) in names.iter().zip(&before) {
+        assert_eq!(
+            &fs::read(summary.backup.join(name)).unwrap(),
+            bytes,
+            "{name}"
+        );
+    }
+    let list = fs::read_to_string(summary.backup.join(BACKUP_SKIPPED)).unwrap();
+    let listed = list.lines().filter(|l| l.starts_with("- ")).count();
+    assert!(listed >= 150, "{listed}");
+    for n in 0..450 {
+        let rel = format!("configs/com.example.x{n}.toml");
+        assert!(
+            summary.backup.join(&rel).exists() || list.contains(&format!("- {rel}\r\n")),
+            "{rel}"
+        );
+    }
+}
+
+/// 不是被佔用、而是一直讀不到的檔案：指出是哪一個。
+#[test]
+fn 一直讀不到的檔案會指出路徑() {
+    use std::os::windows::ffi::OsStringExt as _;
+
+    let dir = build("odd-name", false);
+    let data = dir.0.join("widget-data/com.deskkit.clock");
+    fs::create_dir_all(&data).unwrap();
+    let odd = std::ffi::OsString::from_wide(&[0xD800, u16::from(b'x')]);
+    fs::write(data.join(odd), b"x").unwrap();
+    let summary = migrated(launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap());
+    let held = held_by(&dir, &summary.unreadable);
+    assert_eq!(held.len(), 1);
+    let (rel, in_use) = held[0].1.clone().unwrap();
+    assert!(rel.starts_with("widget-data/com.deskkit.clock/") && !in_use);
+    assert!(describe(&Outcome::Migrated(summary)).contains("無法讀取"));
 }
 
 /// 唯讀的版面、備份與舊設定檔照樣整併。
@@ -1676,7 +1853,7 @@ fn 刪除前確認副本與備份() {
     fs::remove_dir_all(summary.backup.join("configs")).unwrap();
     assert_eq!(
         launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
-        Outcome::Resumed { cleaned: true }
+        resumed(true)
     );
     assert_eq!(world(&dir), expected);
     assert!(fs::read_to_string(&saved).unwrap().contains(TODO_TEXT));
@@ -1705,7 +1882,7 @@ fn 刪除前確認副本與備份() {
     fs::remove_dir_all(&summary.backup).unwrap();
     assert_eq!(
         launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
-        Outcome::Resumed { cleaned: false }
+        resumed(false)
     );
     assert!(fs::read_to_string(&old).unwrap().contains("又改過"));
     assert!(dir.0.join(JOURNAL_FILE).exists());
@@ -1738,7 +1915,7 @@ fn 情境寫不進去時提醒仍會換鍵() {
     // 仍寫不進去：不刪除任何舊檔案
     assert_eq!(
         launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
-        Outcome::Resumed { cleaned: false }
+        resumed(false)
     );
     assert!(dir.0.join("configs/com.deskkit.clock.toml").exists());
     drop(lock);

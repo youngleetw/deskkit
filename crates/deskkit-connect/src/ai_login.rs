@@ -287,9 +287,9 @@ fn load_credential<T: serde::de::DeserializeOwned>(data_dir: &Path, name: &str) 
     secret_store::load(data_dir, name).and_then(|text| serde_json::from_str::<T>(&text).ok())
 }
 
-/// 刪除一組憑證（不存在視為成功）。
-fn delete_credential(data_dir: &Path, name: &str) {
-    secret_store::delete(data_dir, name);
+/// 刪除一組憑證，連同整併備份裡的副本（不存在視為成功）。
+pub(crate) fn delete_credential(data_dir: &Path, name: &str) {
+    crate::credential_files::forget_secret(data_dir, name);
 }
 
 /// 保存一組憑證（DPAPI 加密）。

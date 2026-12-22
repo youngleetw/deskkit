@@ -64,8 +64,22 @@ pub(crate) fn forget_everywhere(data_dir: &Path, prefix: &str, package_id: &str)
             names.push(format!("{prefix}.bin"));
         }
     }
+    forget_files(data_dir, &names);
+}
+
+/// 刪除名稱固定的憑證（例如 AI 帳號的 `ai-codex`），連同整併備份裡的副本。
+pub(crate) fn forget_secret(data_dir: &Path, name: &str) {
+    crate::secret_store::delete(data_dir, name);
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    if !name.is_empty() && name.chars().all(plain) {
+        forget_files(data_dir, &[format!("{name}.bin")]);
+    }
+}
+
+/// 從資料資料夾與每一份整併備份（含 `superseded`）刪除這些憑證檔。
+fn forget_files(data_dir: &Path, names: &[String]) {
     let forget_in = |base: &Path| {
-        for name in &names {
+        for name in names {
             let path = base.join(SECRETS_DIR).join(name);
             match fs::remove_file(&path) {
                 Err(err) if err.kind() != io::ErrorKind::NotFound => {
@@ -254,6 +268,58 @@ mod tests {
                 assert!(dir.join(base).join(rel).exists(), "{base}/{rel}");
             }
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 登出 AI 帳號：備份裡的權杖也刪除。名稱取自 `ai_login.rs` 本身，新增供應商時自動涵蓋。
+    #[test]
+    fn 登出_ai_帳號也刪除備份裡的權杖() {
+        let source = include_str!("ai_login.rs");
+        let production = source.split("mod tests {").next().unwrap();
+        // 不是登入憑證：安裝識別碼、執行緒名稱
+        let others = ["ai-host-id", "ai-login", "ai-usage"];
+        let names: std::collections::BTreeSet<&str> = production
+            .split('"')
+            .filter(|text| {
+                text.strip_prefix("ai-").is_some_and(|rest| {
+                    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+                }) && !others.contains(text)
+            })
+            .collect();
+        assert!(
+            names.contains("ai-codex") && names.contains("ai-openrouter") && names.len() >= 4,
+            "{names:?}"
+        );
+
+        let dir = temp("ai");
+        let bases = [
+            "",
+            "backups/before-widget-merge-2026-09-21-221320",
+            "backups/before-widget-merge-2026-09-21-221320/superseded/0123456789ab",
+            "backups/before-widget-merge-2026-09-22-080000",
+        ];
+        let path =
+            |base: &str, name: &str| dir.join(base).join(SECRETS_DIR).join(format!("{name}.bin"));
+        for base in bases {
+            for name in names.iter().chain(&["ai-host-id"]) {
+                std::fs::create_dir_all(path(base, name).parent().unwrap()).unwrap();
+                std::fs::write(path(base, name), b"cipher").unwrap();
+            }
+        }
+        let mut left = names.clone();
+        for name in &names {
+            crate::ai_login::delete_credential(&dir, name);
+            left.remove(name);
+            for base in bases {
+                assert!(!path(base, name).exists(), "{base}/{name}");
+                assert!(left.iter().all(|other| path(base, other).exists()));
+                assert!(path(base, "ai-host-id").exists());
+            }
+        }
+        // 名稱不可用來跳出憑證資料夾
+        std::fs::write(dir.join("keep.bin"), b"x").unwrap();
+        forget_secret(&dir, "../keep");
+        assert!(dir.join("keep.bin").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

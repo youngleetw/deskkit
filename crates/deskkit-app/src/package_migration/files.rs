@@ -20,6 +20,47 @@ pub struct FileRecord {
     pub sha256: String,
 }
 
+/// 整併做不下去的那一個檔案（附在錯誤裡，供日誌與系統匣訊息說明原因）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileIssue {
+    /// 完整路徑
+    pub path: PathBuf,
+    /// 正被其他程式使用（例如備份或同步軟體）；否則是權限、損壞等其他原因
+    pub in_use: bool,
+}
+
+impl std::fmt::Display for FileIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let why = if self.in_use {
+            "正被其他程式使用"
+        } else {
+            "無法讀取或寫入"
+        };
+        write!(f, "{} {why}", self.path.display())
+    }
+}
+
+impl std::error::Error for FileIssue {}
+
+/// 在錯誤上註明是哪個檔案；已經註明的不變。
+pub fn blame(path: &Path, err: impl Into<anyhow::Error>) -> anyhow::Error {
+    // ERROR_SHARING_VIOLATION、ERROR_LOCK_VIOLATION
+    const IN_USE: [i32; 2] = [32, 33];
+    let err = err.into();
+    if err.downcast_ref::<FileIssue>().is_some() {
+        return err;
+    }
+    let in_use = err
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .filter_map(io::Error::raw_os_error)
+        .any(|code| IN_USE.contains(&code));
+    err.context(FileIssue {
+        path: path.to_path_buf(),
+        in_use,
+    })
+}
+
 /// 每個改動磁碟的步驟之前呼叫（參數為步驟名稱）；回傳錯誤代表這一步失敗。
 pub type StepHook<'a> = &'a dyn Fn(&str) -> io::Result<()>;
 
@@ -36,7 +77,7 @@ pub fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err).with_context(|| format!("讀取 {} 失敗", path.display())),
+        Err(err) => Err(blame(path, err)),
     }
 }
 
@@ -90,7 +131,15 @@ pub fn list_files(root: &Path, dir: &str) -> Result<Vec<String>> {
     let listing = list_available(root, dir);
     match listing.skipped.first() {
         None => Ok(listing.files),
-        Some(rel) => bail!("無法讀取 {rel}"),
+        Some(rel) => {
+            let path = root.join(rel);
+            // 再列一次只為了取得原因
+            let reason = fs::read_dir(&path)
+                .err()
+                .filter(|err| err.kind() != io::ErrorKind::NotFound)
+                .unwrap_or_else(|| io::Error::other("檔名無法表示或列不出來"));
+            Err(blame(&path, reason))
+        }
     }
 }
 
@@ -124,7 +173,8 @@ impl Disk<'_> {
 
     /// 讀檔（必須存在）。
     pub fn read(&self, rel: &str) -> Result<Vec<u8>> {
-        fs::read(self.path(rel)).with_context(|| format!("讀取 {rel} 失敗"))
+        let path = self.path(rel);
+        fs::read(&path).map_err(|err| blame(&path, err))
     }
 
     /// 原子寫入：暫存檔（落盤）→ 取代 → 讀回比對。
@@ -140,7 +190,8 @@ impl Disk<'_> {
         self.step(&format!("commit {rel}"), || {
             make_writable(&path)?;
             commit_replace(&tmp, &path)
-        })?;
+        })
+        .map_err(|err| blame(&path, err))?;
         if self.read(rel)? != bytes {
             bail!("{rel} 寫入後的內容不一致");
         }
@@ -169,6 +220,7 @@ impl Disk<'_> {
                 _ => Ok(()),
             }
         })
+        .map_err(|err| blame(&self.path(rel), err))
     }
 
     /// 讓一個不再使用的檔案離開原位：內容仍是 `known` 的副本就刪除；內容不同（之後又改過，或沒有

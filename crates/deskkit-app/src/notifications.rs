@@ -13,7 +13,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -158,7 +158,12 @@ impl NotifyCenter {
         now_ms: u64,
     ) -> Result<(), NotifyError> {
         let widget_id = deskkit_common::package_of(instance_key);
-        if !self.store.allows(widget_id) {
+        // 還沒整併的舊小工具：開關可能已併到新的套件
+        let muted = |id: &str| !self.store.allows(id);
+        if muted(widget_id)
+            || deskkit_common::family::migration::renamed_legacy(widget_id)
+                .is_some_and(|legacy| muted(legacy.package_id))
+        {
             // 使用者關閉了通知：照樣回報成功，小工具無法藉此偵測設定
             return Ok(());
         }
@@ -318,8 +323,6 @@ struct Delivered {
 /// 主迴圈擁有的通知送出器。
 pub(super) struct Notifier {
     center: CenterHandle,
-    /// 啟動時尚未收尾的整併（舊鍵 → 新鍵）
-    renames: BTreeMap<String, String>,
     path: PathBuf,
     toast: SystemToast,
     recent: VecDeque<Delivered>,
@@ -342,9 +345,12 @@ impl Notifier {
     /// 讀取 `notifications.json`、掛上沙盒宿主並啟動系統通知執行緒。
     pub(super) fn start(wasm_host: &WasmComponentHost, layout_path: &Path, now_ms: u64) -> Self {
         let path = layout_path.with_file_name(NOTIFY_FILE_NAME);
-        let (store, reset_notice) = load_store(&path);
+        let (store, reset_notice, renamed) = load_store(&path);
         let mut fresh = NotifyCenter::new(store, now_ms);
         fresh.reset_notice = reset_notice;
+        if renamed {
+            fresh.mark_dirty(now_ms);
+        }
         if reset_notice {
             // 立即寫回讀得懂的內容（原檔已備份）：提示只出現這一次，下次啟動不再重複
             save_store(&path, &fresh.to_store());
@@ -354,9 +360,6 @@ impl Notifier {
         let icon = layout_path.with_file_name("deskkit-notify.ico");
         Self {
             center,
-            renames: crate::package_migration::pending_renames(
-                layout_path.parent().unwrap_or(layout_path),
-            ),
             path,
             toast: SystemToast::spawn(Some(icon)),
             recent: VecDeque::with_capacity(RECENT_DELIVERIES),
@@ -378,10 +381,7 @@ impl Notifier {
         let outgoing = {
             let mut center = self.center.lock();
             if !center.schedule.is_empty() {
-                center.retain(
-                    |key| keeps_schedule(key, &self.renames, persisted, registry),
-                    now_ms,
-                );
+                center.retain(|key| keeps_schedule(key, persisted, registry), now_ms);
             }
             center.poll(now_ms);
             if let Some(store) = center.take_save(now_ms) {
@@ -412,12 +412,7 @@ impl Notifier {
         now_ms: u64,
         tray: Option<&mut SystemTrayHost>,
     ) {
-        let name = registry
-            .get(deskkit_common::package_of(&out.instance_key))
-            .map_or_else(
-                || deskkit_common::package_of(&out.instance_key).to_string(),
-                |p| instance_display_name(&p.manifest.widget.name, &out.instance_key),
-            );
+        let name = sender_name(&out.instance_key, registry);
         let token = self.next_token;
         self.next_token += 1;
         let n = out.notification;
@@ -599,11 +594,16 @@ fn save_store(path: &Path, store: &NotifyStore) {
 
 /// 讀取 `notifications.json`。檔案損壞或版本較新時先備份成 `.bad`（之後的寫入會覆寫原檔），
 /// 並沿用 [`NotifyStore::load_json`] 的保守結果（讀不懂時全域開關視為關閉）。
-/// 第二個值表示全域開關因此被關閉，管理中心要提示使用者（不讓通知無聲無息地停掉）。
-fn load_store(path: &Path) -> (NotifyStore, bool) {
+/// 第二個值表示全域開關因此被關閉，管理中心要提示使用者（不讓通知無聲無息地停掉）；第三個值表示
+/// 內容在這裡才換成整併後的鍵（整併時檔案寫不進去），需要寫回。
+fn load_store(path: &Path) -> (NotifyStore, bool, bool) {
     let Ok(raw) = std::fs::read_to_string(path) else {
-        return (NotifyStore::default(), false);
+        return (NotifyStore::default(), false, false);
     };
+    let data_dir = path.parent().unwrap_or(path);
+    let renamed = crate::package_migration::rename_pending_notifications(data_dir, &raw);
+    let was_renamed = renamed.is_some();
+    let raw = renamed.unwrap_or(raw);
     let (store, state) = NotifyStore::load_json(&raw);
     let reset_notice = state != StoreLoad::Intact && !store.global_enabled;
     if state != StoreLoad::Intact {
@@ -617,7 +617,22 @@ fn load_store(path: &Path) -> (NotifyStore, bool) {
             "通知設定檔損壞或版本較新：已備份，保留讀得懂的開關"
         );
     }
-    (store, reset_notice)
+    (store, reset_notice, was_renamed)
+}
+
+/// 通知署名用的小工具名稱；沒有安裝對應套件時（例如還沒整併的舊小工具）用它的中文名稱，
+/// 絕不顯示套件 ID。
+fn sender_name(instance_key: &str, registry: &PackageRegistry) -> String {
+    registry
+        .get(deskkit_common::package_of(instance_key))
+        .map_or_else(
+            || {
+                deskkit_common::family::registry::variant_of_package(instance_key)
+                    .map_or("小工具", |variant| variant.name)
+                    .to_string()
+            },
+            |p| instance_display_name(&p.manifest.widget.name, instance_key),
+        )
 }
 
 /// 使用者點了通知：`reveal-widget` 在桌面上顯示它（堆疊中換到它並輕輕提示一下）；
@@ -843,14 +858,7 @@ pub(super) fn preview_states(
 
 /// 這個實例的提醒是否還要保留：小工具在桌面上，且套件仍有通知權限。停用中（含整併後保留資料）的
 /// 小工具不提醒。
-/// `renames` 為尚未收尾的整併（舊鍵 → 新鍵）：還記在舊鍵下的提醒依新的實例判斷，下次啟動才換鍵。
-fn keeps_schedule(
-    key: &str,
-    renames: &BTreeMap<String, String>,
-    persisted: &PersistedLayout,
-    registry: &PackageRegistry,
-) -> bool {
-    let key = renames.get(key).map_or(key, String::as_str);
+fn keeps_schedule(key: &str, persisted: &PersistedLayout, registry: &PackageRegistry) -> bool {
     persisted.enabled_widgets.iter().any(|k| k == key)
         && registry.get(deskkit_common::package_of(key)).map_or_else(
             // 舊套件還沒整併成功（下次啟動會再試）：提醒要跟著搬，不可先刪
@@ -870,34 +878,115 @@ mod tests {
             enabled_widgets: vec!["com.deskkit.pomodoro#2".into(), "com.example.gone".into()],
             ..PersistedLayout::default()
         };
-        let keeps = |key: &str| keeps_schedule(key, &BTreeMap::new(), &persisted, &registry);
+        let keeps = |key: &str| keeps_schedule(key, &persisted, &registry);
         assert!(keeps("com.deskkit.pomodoro#2"));
         assert!(!keeps("com.deskkit.pomodoro"), "不在桌面上");
         assert!(!keeps("com.example.gone"), "套件已移除");
+        // 還沒整併的舊小工具：署名用中文名稱，不是套件 ID
+        assert_eq!(sender_name("com.deskkit.pomodoro#2", &registry), "番茄鐘");
+        assert_eq!(sender_name("com.example.gone", &registry), "小工具");
+    }
 
-        // 已整併、但提醒檔還沒改寫成功：依新的實例判斷
-        let renames = BTreeMap::from([
-            (
-                "com.deskkit.countdown".to_string(),
-                "com.deskkit.pomodoro#2".to_string(),
-            ),
-            (
-                "com.deskkit.clock".to_string(),
-                "com.deskkit.time".to_string(),
-            ),
-        ]);
-        assert!(keeps_schedule(
-            "com.deskkit.countdown",
-            &renames,
-            &persisted,
-            &registry
+    /// 開關已併到新的套件之後，還沒整併的舊小工具的提醒同樣遵守它。
+    #[test]
+    fn a_waiting_widget_follows_the_switch_of_its_merged_package() {
+        let t0 = crate::current_unix_ms();
+        let h = handle(t0);
+        h.lock().set_enabled(Some("com.deskkit.focus"), false);
+        assert_eq!(
+            h.lock().send_now("com.deskkit.pomodoro", note("a"), t0),
+            Ok(())
+        );
+        assert!(h.lock().take_outbox().is_empty());
+        h.lock().set_enabled(Some("com.deskkit.focus"), true);
+        assert_eq!(
+            h.lock().send_now("com.deskkit.pomodoro", note("a"), t0),
+            Ok(())
+        );
+        assert_eq!(h.lock().take_outbox().len(), 1);
+    }
+
+    /// 整併時提醒檔被鎖住、寫不進去：這次啟動就以新的鍵載入，新的小工具重新預約同一則提醒
+    /// 只會響一次，也不會以舊的套件 ID 署名。
+    #[test]
+    fn a_reminder_rings_once_when_the_file_could_not_be_rewritten() {
+        let dir = std::env::temp_dir().join(format!(
+            "deskkit-notify-merge-{}-{}",
+            std::process::id(),
+            crate::current_unix_ms()
         ));
-        assert!(!keeps_schedule(
-            "com.deskkit.clock",
-            &renames,
-            &persisted,
-            &registry
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(NOTIFY_FILE_NAME);
+        let old = NotifyStore {
+            scheduled: vec![entry("phase-end", 1_900_000_000_000, "專注結束")],
+            ..NotifyStore::default()
+        };
+        save_store(&path, &old);
+        let layout = PersistedLayout {
+            enabled_widgets: vec!["com.deskkit.pomodoro".into()],
+            ..PersistedLayout::default()
+        };
+        deskkit_desktop::save_layout_atomic(&dir.join("layout.json"), &layout).unwrap();
+        // 只允許別人讀取：無法取代
+        let lock = std::os::windows::fs::OpenOptionsExt::share_mode(
+            std::fs::OpenOptions::new().read(true),
+            1,
+        )
+        .open(&path)
+        .unwrap();
+        assert!(matches!(
+            crate::package_migration::run(&crate::package_migration::Options {
+                data_dir: &dir,
+                held: &crate::package_migration::Held::default(),
+                first_run_order: &[],
+                now: std::time::SystemTime::now(),
+                utc_offset_minutes: 480,
+                clean_up: crate::package_migration::CleanUp::OnLaterLaunch,
+                free_bytes: None,
+            }),
+            Ok(crate::package_migration::Outcome::Migrated(_))
         ));
+        drop(lock);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("com.deskkit.pomodoro"), "{raw}");
+
+        let (store, _, renamed) = load_store(&path);
+        assert!(renamed);
+        assert_eq!(store.scheduled.len(), 1);
+        let waiting = store.scheduled[0].clone();
+        assert_eq!(waiting.instance_key, "com.deskkit.focus");
+        let t0 = waiting.at_ms - 60_000;
+        let h = CenterHandle(Arc::new(Mutex::new(NotifyCenter::new(store, t0))));
+        // 新的小工具啟動後依自己的狀態重新預約（時間差了幾毫秒）
+        assert!(
+            h.schedule(
+                origin("com.deskkit.focus"),
+                &waiting.id,
+                waiting.at_ms + 5,
+                waiting.notification.clone()
+            )
+            .is_ok()
+        );
+        assert!(h.lock().poll(waiting.at_ms + 5));
+        let out = h.lock().take_outbox();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].instance_key, "com.deskkit.focus");
+        assert!(!h.lock().poll(waiting.at_ms + 60_000));
+
+        // 新的鍵已寫回、檔案裡卻還有舊鍵的同一則：只留新的
+        let renewed = ScheduledNotification {
+            at_ms: waiting.at_ms + 7,
+            ..waiting.clone()
+        };
+        let both = NotifyStore {
+            scheduled: vec![renewed, old.scheduled[0].clone()],
+            ..NotifyStore::default()
+        };
+        save_store(&path, &both);
+        let (store, _, _) = load_store(&path);
+        assert_eq!(store.scheduled.len(), 1);
+        assert_eq!(store.scheduled[0].at_ms, waiting.at_ms + 7);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn note(title: &str) -> Notification {
@@ -1158,7 +1247,7 @@ mod tests {
         assert!(std::fs::create_dir_all(&dir).is_ok());
         let path = dir.join(NOTIFY_FILE_NAME);
         assert!(std::fs::write(&path, "").is_ok());
-        let (store, notice) = load_store(&path);
+        let (store, notice, _) = load_store(&path);
         assert!(notice && !store.global_enabled);
         assert!(path.with_extension("json.bad").exists());
         // 使用者自己關掉的不提示
@@ -1167,11 +1256,11 @@ mod tests {
             ..NotifyStore::default()
         };
         save_store(&path, &off);
-        assert_eq!(load_store(&path), (off, false));
+        assert_eq!(load_store(&path), (off, false, false));
         assert!(std::fs::remove_file(&path).is_ok());
         assert_eq!(
             load_store(&path),
-            (NotifyStore::default(), false),
+            (NotifyStore::default(), false, false),
             "missing file"
         );
         // 切換全域開關後提示消失

@@ -44,6 +44,12 @@ impl Held {
     pub fn allows_instance(&self, key: &str) -> bool {
         self.allows_package(key) && !self.keys.contains(key)
     }
+
+    /// 這個舊套件還有實例留在原處：它「已被使用者移除」的記錄要留到最後一個實例搬走為止，
+    /// 否則之後搬移時會重新出現在桌面上。
+    pub fn keeps_removed_record(&self, id: &str) -> bool {
+        self.packages.contains(id) || self.keys.iter().any(|key| package_of(key) == id)
+    }
 }
 
 /// 啟用清單裡、但套件已被使用者移除（隱藏）的舊實例：桌面上原本就看不到。
@@ -194,9 +200,11 @@ pub fn plan(
 
 /// 版面中以套件 ID 記錄的資料是否還有要改寫的舊套件。
 pub fn has_package_records(layout: &PersistedLayout, held: &Held) -> bool {
-    layout
+    let removed = layout
         .removed_bundled
         .iter()
+        .filter(|id| !held.keeps_removed_record(id));
+    removed
         .chain(layout.widget_categories.keys())
         .any(|id| held.allows_package(id))
 }
@@ -271,11 +279,12 @@ pub fn migrate_layout(
         }
     }
 
-    let (kept, removed): (Vec<String>, Vec<String>) = layout
+    let removed: Vec<String> = layout
         .removed_bundled
         .iter()
+        .filter(|id| !held.packages.contains(*id))
         .cloned()
-        .partition(|id| held.packages.contains(id));
+        .collect();
     out.removed_bundled = migrate_removed_packages(&removed);
     // 舊套件全部移除過、桌面上卻已有整合套件的小工具：不可因此把它隱藏
     out.removed_bundled.retain(|id| {
@@ -285,7 +294,9 @@ pub fn migrate_layout(
                 .iter()
                 .any(|key| package_of(key) == id)
     });
-    out.removed_bundled.extend(kept);
+    let kept = |id: &&String| held.keeps_removed_record(id);
+    out.removed_bundled
+        .extend(layout.removed_bundled.iter().filter(kept).cloned());
     let categories: BTreeMap<String, String> = layout
         .widget_categories
         .iter()
@@ -420,15 +431,28 @@ pub fn migrate_notifications(raw: &str, keys: &KeyMap, held: &Held) -> Option<St
     let mut root: serde_json::Value = serde_json::from_str(raw).ok()?;
     let mut changed = false;
     if let Some(entries) = root.get_mut("scheduled").and_then(|v| v.as_array_mut()) {
-        for entry in entries {
-            let Some(key) = entry.get_mut("instance_key") else {
-                continue;
+        let text = |entry: &serde_json::Value, field: &str| {
+            entry
+                .get(field)
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        // 新的小工具已經自己重新預約過的那一則以新的為準
+        let renewed: HashSet<(Option<String>, Option<String>)> = entries
+            .iter()
+            .map(|entry| (text(entry, "instance_key"), text(entry, "id")))
+            .collect();
+        entries.retain_mut(|entry| {
+            let Some(new_key) = text(entry, "instance_key").and_then(|k| keys.get(&k)) else {
+                return true;
             };
-            if let Some(new_key) = key.as_str().and_then(|k| keys.get(k)) {
-                *key = serde_json::Value::String(new_key.clone());
-                changed = true;
+            changed = true;
+            if renewed.contains(&(Some(new_key.clone()), text(entry, "id"))) {
+                return false;
             }
-        }
+            entry["instance_key"] = serde_json::Value::String(new_key.clone());
+            true
+        });
     }
     if let Some(switches) = root.get_mut("per_widget").and_then(|v| v.as_object_mut()) {
         let eligible: BTreeMap<String, bool> = switches

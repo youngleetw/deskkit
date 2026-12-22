@@ -10,7 +10,7 @@
 //! 4. 原子儲存版面，連同這次整併的編號——這是唯一的分界點：編號與日誌相同就是「已整併」，
 //!    否則一律視為沒有發生過，刪掉第 3 步的副本後重新開始。
 //! 5. 改寫情境、提醒與版面備份（可重複執行）。
-//! 6. **之後的啟動**才刪除舊檔案，而且必須沒有可復原的更新：更新失敗還原舊版時，更新快照
+//! 6. **之後的啟動**才刪除舊檔案（刪完後同一次啟動接著整併上次留下的小工具），而且必須沒有可復原的更新：更新失敗還原舊版時，更新快照
 //!    不含 `widget-data` 與 `secrets`，舊版仍要找得到它們。刪除前逐一確認新的副本存在、備份完好；
 //!    只能推斷「應該整併過」時（版面沒有編號）先補上編號，不在同一次啟動刪除。
 //!
@@ -50,7 +50,10 @@ use deskkit_desktop::{
 };
 use serde::{Deserialize, Serialize};
 
-use files::{Disk, FileRecord, StepHook, list_available, list_files, make_writable, read_optional};
+pub use files::FileIssue;
+use files::{
+    Disk, FileRecord, StepHook, blame, list_available, list_files, make_writable, read_optional,
+};
 pub use transform::Held;
 use transform::{DiskKeys, KeyMap};
 
@@ -64,6 +67,7 @@ const BACKUP_PREFIX: &str = "before-widget-merge-";
 const PARTIAL_SUFFIX: &str = ".partial";
 const BACKUP_MANIFEST: &str = "backup-files.json";
 const BACKUP_README: &str = "還原說明.txt";
+const BACKUP_SKIPPED: &str = "未備份的項目.txt";
 const JOURNAL_DIR: &str = "package-migration";
 const JOURNAL_FILE: &str = "package-migration/journal.json";
 const JOURNAL_VERSION: u32 = 1;
@@ -156,6 +160,15 @@ pub struct MovedInstance {
     pub enabled: bool,
 }
 
+/// 檔案目前讀不到而留在原處的小工具（下次啟動再試）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldWidget {
+    /// 舊實例鍵
+    pub key: String,
+    /// 擋住它的檔案；`None` 表示檔案沒有問題，只是在等上一次整併的舊檔案可以刪除
+    pub issue: Option<FileIssue>,
+}
+
 /// 整併結果（不含設定內容、情境名稱或憑證）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Summary {
@@ -167,8 +180,10 @@ pub struct Summary {
     pub scenes: usize,
     /// 備份資料夾
     pub backup: PathBuf,
-    /// 檔案目前讀不到而留在原處的小工具（下次啟動再試）
-    pub unreadable: Vec<String>,
+    /// 檔案目前讀不到而留在原處的小工具
+    pub unreadable: Vec<HeldWidget>,
+    /// 這次啟動先完成了上一次整併的收尾（舊檔案已刪除）
+    pub finished_previous: bool,
     /// 需要留意的事項
     pub warnings: Vec<String>,
 }
@@ -179,7 +194,7 @@ pub enum Outcome {
     /// 沒有舊套件的資料（全新安裝或已整併完成）：沒有改動任何檔案
     NotNeeded,
     /// 還沒整併的小工具目前都讀不到檔案：沒有改動任何檔案，下次啟動再試
-    Waiting(Vec<String>),
+    Waiting(Vec<HeldWidget>),
     /// 讀不到版面，或它來自更新的版本：不判斷、不改動
     LayoutUnavailable,
     /// 這次完成了整併
@@ -188,6 +203,8 @@ pub enum Outcome {
     Resumed {
         /// 舊檔案是否已刪除
         cleaned: bool,
+        /// 還留在原處的小工具
+        waiting: Vec<HeldWidget>,
     },
 }
 
@@ -210,11 +227,31 @@ pub fn held_packages(registry: &PackageRegistry) -> Held {
     }
 }
 
+/// 整併已提交、但提醒檔還沒改寫成功時，把讀到的提醒內容換成新的鍵：這次啟動就以新的小工具顯示名稱，
+/// 新的小工具重新預約時也會覆寫同一則，不會響兩次。不需要改寫時為 `None`。
+pub fn rename_pending_notifications(data_dir: &Path, raw: &str) -> Option<String> {
+    let journal = pending_journal(data_dir)?;
+    let layout = load_layout(data_dir).ok()??;
+    let disk = Disk {
+        root: data_dir,
+        hook: &|_| Ok(()),
+    };
+    match status_of(&disk, &journal, &layout) {
+        Ok(Status::Committed | Status::Inferred) => {
+            transform::migrate_notifications(raw, &journal.keys, &journal.held)
+        }
+        _ => None,
+    }
+}
+
+fn pending_journal(data_dir: &Path) -> Option<Journal> {
+    let raw = fs::read(data_dir.join(JOURNAL_FILE)).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
 /// 進行中（尚未收尾）的整併：舊鍵 → 新鍵。
-pub fn pending_renames(data_dir: &Path) -> BTreeMap<String, String> {
-    fs::read(data_dir.join(JOURNAL_FILE))
-        .ok()
-        .and_then(|raw| serde_json::from_slice::<Journal>(&raw).ok())
+fn pending_renames(data_dir: &Path) -> BTreeMap<String, String> {
+    pending_journal(data_dir)
         .map(|journal| journal.keys)
         .unwrap_or_default()
 }
@@ -259,24 +296,45 @@ fn run_with_hook(options: &Options<'_>, hook: StepHook<'_>) -> Result<Outcome> {
     let Some(mut layout) = load_layout(options.data_dir)? else {
         return Ok(Outcome::LayoutUnavailable);
     };
+    let mut finished_previous = false;
     if let Some(journal) = read_journal(&disk)? {
         let status = status_of(&disk, &journal, &layout)?;
-        if status != Status::NotCommitted {
-            return Ok(Outcome::Resumed {
-                cleaned: resume(&disk, &journal, options, status),
-            });
+        if status == Status::NotCommitted {
+            tracing::warn!("上次的小工具整併沒有完成，已退回並重新開始");
+            discard(&disk, &journal, &layout)?;
+        } else {
+            let resumed = resume(&disk, &journal, options, status);
+            if !resumed.cleaned {
+                return Ok(Outcome::Resumed {
+                    cleaned: false,
+                    waiting: still_waiting(&disk, &journal, resumed.issue.as_ref()),
+                });
+            }
+            // 舊檔案已刪除、日誌已移除：接著整併上次留下的小工具（新的整併不會在這次啟動刪除舊檔案）
+            finished_previous = true;
+            let Some(current) = load_layout(options.data_dir)? else {
+                return Ok(Outcome::Resumed {
+                    cleaned: true,
+                    waiting: Vec::new(),
+                });
+            };
+            layout = current;
         }
-        tracing::warn!("上次的小工具整併沒有完成，已退回並重新開始");
-        discard(&disk, &journal, &layout)?;
     }
 
     transform::normalize_stems(&mut layout);
     let mut held = options.held.clone();
-    let Some(work) = prepare(&disk, &layout, options, &mut held)? else {
-        return Ok(if held.keys.is_empty() {
+    let mut waiting = Vec::new();
+    let Some(work) = prepare(&disk, &layout, options, &mut held, &mut waiting)? else {
+        return Ok(if finished_previous {
+            Outcome::Resumed {
+                cleaned: true,
+                waiting,
+            }
+        } else if waiting.is_empty() {
             Outcome::NotNeeded
         } else {
-            Outcome::Waiting(held.keys.into_iter().collect())
+            Outcome::Waiting(waiting)
         });
     };
     let backup = stage_backup(&disk, options, &work.old)?;
@@ -293,10 +351,11 @@ fn run_with_hook(options: &Options<'_>, hook: StepHook<'_>) -> Result<Outcome> {
     };
     let mut summary = work.summary;
     summary.backup = options.data_dir.join(&backup.rel);
-    summary.unreadable = journal.held.keys.iter().cloned().collect();
+    summary.unreadable = waiting;
+    summary.finished_previous = finished_previous;
     if !backup.skipped.is_empty() {
         summary.warnings.push(format!(
-            "有 {} 個與整併無關的項目讀不到或太大，沒有放進備份（列在{BACKUP_README}）",
+            "有 {} 個與整併無關的項目讀不到或太大，沒有放進備份（列在{BACKUP_SKIPPED}）",
             backup.skipped.len()
         ));
     }
@@ -332,8 +391,21 @@ fn run_with_hook(options: &Options<'_>, hook: StepHook<'_>) -> Result<Outcome> {
     Ok(Outcome::Migrated(summary))
 }
 
-/// 接續已提交的整併。回傳舊檔案是否已刪除；做不完的部分記錄下來，下次啟動再試。
-fn resume(disk: &Disk<'_>, journal: &Journal, options: &Options<'_>, status: Status) -> bool {
+/// [`resume`] 的結果。
+struct ResumeResult {
+    /// 舊檔案與日誌已刪除
+    cleaned: bool,
+    /// 擋住收尾的檔案
+    issue: Option<FileIssue>,
+}
+
+/// 接續已提交的整併；做不完的部分記錄下來，下次啟動再試。
+fn resume(
+    disk: &Disk<'_>,
+    journal: &Journal,
+    options: &Options<'_>,
+    status: Status,
+) -> ResumeResult {
     let done = finish(disk, journal, options.now).and_then(|()| {
         // 只是推斷已整併：這次補上編號，之後的啟動才刪除
         if options.clean_up == CleanUp::Keep || status == Status::Inferred {
@@ -341,10 +413,44 @@ fn resume(disk: &Disk<'_>, journal: &Journal, options: &Options<'_>, status: Sta
         }
         clean_up(disk, journal).map(|()| true)
     });
-    done.unwrap_or_else(|err| {
-        tracing::warn!(error = %format!("{err:#}"), "小工具整併的收尾沒有完成，下次啟動再試");
-        false
+    match done {
+        Ok(cleaned) => ResumeResult {
+            cleaned,
+            issue: None,
+        },
+        Err(err) => {
+            tracing::warn!(error = %format!("{err:#}"), "小工具整併的收尾沒有完成，下次啟動再試");
+            ResumeResult {
+                cleaned: false,
+                issue: err.downcast_ref().cloned(),
+            }
+        }
+    }
+}
+
+/// 上次整併留下的小工具，以及這次仍不能搬的原因：自己的檔案讀不到，否則是 `blocked`（擋住收尾的檔案）。
+fn still_waiting(
+    disk: &Disk<'_>,
+    journal: &Journal,
+    blocked: Option<&FileIssue>,
+) -> Vec<HeldWidget> {
+    let probe = |key: &str| -> Result<()> {
+        let mut files = config_files_of(disk.root, key)?;
+        files.extend(list_files(disk.root, &format!("{WIDGET_DATA_DIR}/{key}"))?);
+        for rel in files {
+            disk.read(&rel)?;
+        }
+        Ok(())
+    };
+    let keys = journal.held.keys.iter();
+    keys.map(|key| HeldWidget {
+        key: key.clone(),
+        issue: probe(key)
+            .err()
+            .and_then(|err| err.downcast_ref().cloned())
+            .or_else(|| blocked.cloned()),
     })
+    .collect()
 }
 
 /// 寫下日誌、把備份定案、寫出新鍵的副本，最後以版面提交。
@@ -377,8 +483,9 @@ fn write_copies(
     disk.step("commit layout", || {
         make_layout_writable(&layout_path)?;
         write_layout_bytes(&layout_path, layout_bytes, now, true)
-    })?;
-    Ok(())
+    })
+    .map(|_| ())
+    .map_err(|err| blame(&layout_path, err))
 }
 
 /// 版面與它的備份被設成唯讀時取消唯讀，否則無法取代。
@@ -649,12 +756,13 @@ fn read_scenes(root: &Path) -> Result<SceneFile> {
 
 /// 計算整併後的一切內容；沒有舊資料時為 `None`。只讀取，不改動磁碟。
 ///
-/// 某個實例的檔案讀不到時把它加進 `held`，其餘照常整併。
+/// 某個實例的檔案讀不到時把它加進 `held`（原因記在 `waiting`），其餘照常整併。
 fn prepare(
     disk: &Disk<'_>,
     layout: &PersistedLayout,
     options: &Options<'_>,
     held: &mut Held,
+    waiting: &mut Vec<HeldWidget>,
 ) -> Result<Option<Work>> {
     let root = options.data_dir;
     let scenes = read_scenes(root)?;
@@ -673,13 +781,19 @@ fn prepare(
         for entry in &plan.entries {
             if let Err(err) = collect_instance_files(disk, entry, &mut files) {
                 tracing::warn!(id = %entry.old_key, error = %format!("{err:#}"), "小工具的檔案讀不到，這次不整併它");
-                held.keys.insert(entry.old_key.clone());
+                if held.keys.insert(entry.old_key.clone()) {
+                    waiting.push(HeldWidget {
+                        key: entry.old_key.clone(),
+                        issue: err.downcast_ref().cloned(),
+                    });
+                }
             }
         }
         if held.keys.len() == before {
             break (plan, files);
         }
     };
+    waiting.sort_by(|a, b| a.key.cmp(&b.key));
     let Files {
         mut created,
         mut old,
@@ -805,7 +919,7 @@ fn collect_instance_files(disk: &Disk<'_>, entry: &KeyMigration, files: &mut Fil
         warnings.push(format!("{old_key} 的設定檔是一個資料夾，改用預設設定"));
     }
     let mut config = match read_stored_config(&disk.path(CONFIGS_DIR), old_key)
-        .with_context(|| format!("讀取 {old_key} 的設定失敗"))?
+        .map_err(|err| blame(&disk.path(&format!("{CONFIGS_DIR}/{old_key}.toml")), err))?
     {
         StoredConfigFile::Readable(config) => config,
         StoredConfigFile::Missing => StoredConfig::default(),
@@ -910,12 +1024,20 @@ fn backup_sources(disk: &Disk<'_>, old: &[FileRecord]) -> Result<BackupSources> 
         records: old.to_vec(),
         ..BackupSources::default()
     };
-    for name in [LAYOUT_FILE, SCENE_FILES[0], NOTIFICATIONS_FILE] {
-        if exists(disk, name)? {
-            out.records.push(FileRecord {
-                rel: name.to_string(),
-                sha256: sha256_hex(&disk.read(name)?),
-            });
+    // 提交與收尾會改寫或輪替的檔案（見 [`finish`]）
+    let mut rewritten: Vec<String> = [
+        LAYOUT_FILE,
+        SCENE_FILES[0],
+        SCENE_FILES[1],
+        NOTIFICATIONS_FILE,
+    ]
+    .map(str::to_string)
+    .to_vec();
+    rewritten.extend((1..=3).map(|n| format!("{LAYOUT_FILE}.bak.{n}")));
+    for rel in rewritten {
+        if exists(disk, &rel)? {
+            let sha256 = sha256_hex(&disk.read(&rel)?);
+            out.records.push(FileRecord { rel, sha256 });
         }
     }
     out.bytes = out
@@ -1057,8 +1179,17 @@ fn stage_backup(disk: &Disk<'_>, options: &Options<'_>, old: &[FileRecord]) -> R
     }
     let target = format!("{BACKUPS_DIR}/{name}");
     let partial = format!("{target}{PARTIAL_SUFFIX}");
-    let readme = restore_instructions(&shown, &sources.skipped);
-    if let Err(err) = fill_backup(disk, &partial, &sources.records, &readme, &manifest) {
+    let mut notes = vec![
+        (
+            BACKUP_README,
+            restore_instructions(&shown, !sources.skipped.is_empty()).into_bytes(),
+        ),
+        (BACKUP_MANIFEST, manifest),
+    ];
+    if !sources.skipped.is_empty() {
+        notes.push((BACKUP_SKIPPED, skipped_list(&sources.skipped).into_bytes()));
+    }
+    if let Err(err) = fill_backup(disk, &partial, &sources.records, &notes) {
         if let Err(undo) = disk.remove_tree(&partial) {
             tracing::warn!(error = %format!("{undo:#}"), "清除寫到一半的備份失敗，下次啟動再試");
         }
@@ -1075,8 +1206,7 @@ fn fill_backup(
     disk: &Disk<'_>,
     partial: &str,
     records: &[FileRecord],
-    readme: &str,
-    manifest: &[u8],
+    notes: &[(&str, Vec<u8>)],
 ) -> Result<()> {
     for record in records {
         let bytes = disk.read(&record.rel)?;
@@ -1085,8 +1215,10 @@ fn fill_backup(
         }
         disk.write(&format!("{partial}/{}", record.rel), &bytes)?;
     }
-    disk.write(&format!("{partial}/{BACKUP_README}"), readme.as_bytes())?;
-    disk.write(&format!("{partial}/{BACKUP_MANIFEST}"), manifest)
+    for (name, bytes) in notes {
+        disk.write(&format!("{partial}/{name}"), bytes)?;
+    }
+    Ok(())
 }
 
 /// 移除沒有完成的整併自己建立的備份。原本的檔案有任何一個不在原處，或備份裡另存了使用者的內容時留著。
@@ -1120,8 +1252,13 @@ fn drop_backup(disk: &Disk<'_>, journal: &Journal) -> Result<()> {
     disk.remove_tree(&partial)
 }
 
-/// 備份資料夾裡的還原說明（以記事本開啟：加上 BOM、使用 CRLF）。`skipped` 為沒有放進備份的項目。
-fn restore_instructions(when: &str, skipped: &[String]) -> String {
+/// 備份資料夾裡的還原說明（以記事本開啟：加上 BOM、使用 CRLF）。`has_skipped`：有項目沒有放進備份。
+fn restore_instructions(when: &str, has_skipped: bool) -> String {
+    let own_files = if has_skipped {
+        format!("{BACKUP_README}、{BACKUP_MANIFEST} 與 {BACKUP_SKIPPED}")
+    } else {
+        format!("{BACKUP_README} 與 {BACKUP_MANIFEST}")
+    };
     let mut text = format!(
         "\u{feff}DeskKit 小工具整併前的備份\n\
          備份時間：{when}\n\
@@ -1140,7 +1277,7 @@ fn restore_instructions(when: &str, skipped: &[String]) -> String {
          2. 開啟 DeskKit 的資料夾，也就是這個資料夾往上兩層（檔案總管網址列輸入 %LOCALAPPDATA%\\DeskKit）。\n\
          3. 把其中的 configs、widget-data、secrets、package-migration 資料夾與所有 .json 檔案\n\
             （包含檔名中有 .json.bak 的備份）移到別的地方，先不要刪除。\n\
-         4. 把這個備份資料夾裡的內容全部複製過去。{BACKUP_README} 與 {BACKUP_MANIFEST} 不必複製。\n\
+         4. 把這個備份資料夾裡的內容全部複製過去。{own_files} 不必複製。\n\
          5. 安裝合併前的 DeskKit 版本，再啟動。若直接啟動新版，它會再合併一次。\n\
          \n\
          注意\n\
@@ -1151,19 +1288,28 @@ fn restore_instructions(when: &str, skipped: &[String]) -> String {
            請不要把這個資料夾分享給別人。\n\
          - 若有 superseded 資料夾，裡面是合併期間又被改動過、因此另外保留的檔案。\n"
     );
-    if !skipped.is_empty() {
-        text.push_str(
+    if has_skipped {
+        let _ = write!(
+            text,
             "\n\
              沒有放進備份的項目\n\
-             下列項目與這次合併無關，因為太大或當時讀不到而沒有複製，也沒有被改動。\n\
-             還原時請在第 4 步之後，把它們從第 3 步移開的地方搬回原來的位置：\n",
+             有些項目與這次合併無關，因為太大或當時讀不到而沒有複製，也沒有被改動。完整清單在\n\
+             「{BACKUP_SKIPPED}」。還原時請在第 4 步之後，把清單上的項目從第 3 步移開的地方\n\
+             搬回原來的位置。\n"
         );
-        for rel in skipped.iter().take(100) {
-            let _ = writeln!(text, "- {rel}");
-        }
-        if skipped.len() > 100 {
-            let _ = writeln!(text, "- 另外還有 {} 個", skipped.len() - 100);
-        }
+    }
+    text.replace('\n', "\r\n")
+}
+
+/// 沒有放進備份的項目的完整清單（格式同 [`restore_instructions`]）。
+fn skipped_list(skipped: &[String]) -> String {
+    let mut text = format!(
+        "\u{feff}沒有放進備份的項目（共 {} 個，路徑從 DeskKit 的資料夾算起）\n\
+         還原方法請看「{BACKUP_README}」。\n\n",
+        skipped.len()
+    );
+    for rel in skipped {
+        let _ = writeln!(text, "- {rel}");
     }
     text.replace('\n', "\r\n")
 }
@@ -1172,16 +1318,22 @@ fn restore_instructions(when: &str, skipped: &[String]) -> String {
 fn run_all<'s>(
     steps: impl IntoIterator<Item = Box<dyn FnOnce() -> Result<()> + 's>>,
 ) -> Result<()> {
-    let errors: Vec<String> = steps
-        .into_iter()
-        .filter_map(|step| step().err())
-        .map(|err| format!("{err:#}"))
-        .collect();
+    join_errors(steps.into_iter().filter_map(|step| step().err()).collect())
+}
+
+/// 把好幾個錯誤合併成一個；第一個註明了檔案的（見 [`blame`]）仍可由合併後的錯誤取得。
+fn join_errors(errors: Vec<anyhow::Error>) -> Result<()> {
     if errors.is_empty() {
-        Ok(())
-    } else {
-        bail!("{}", errors.join("；"))
+        return Ok(());
     }
+    let text: Vec<String> = errors.iter().map(|err| format!("{err:#}")).collect();
+    let issue = errors
+        .iter()
+        .find_map(|err| err.downcast_ref::<FileIssue>());
+    Err(match issue {
+        Some(issue) => anyhow::Error::new(issue.clone()).context(text.join("；")),
+        None => anyhow::anyhow!(text.join("；")),
+    })
 }
 
 /// 提交後的收尾：提醒、情境、版面備份。每一步互不相依，都可以重複執行；提醒最急，先做。
@@ -1236,6 +1388,7 @@ fn finish_layout(disk: &Disk<'_>, journal: &Journal, now: SystemTime) -> Result<
         make_layout_writable(&layout_path)?;
         refresh_backups_after_migration(&layout_path, &journal.id)
     })
+    .map_err(|err| blame(&layout_path, err))
 }
 
 /// 某個實例鍵在磁碟上的所有檔案離開原位（見 [`Disk::retire`]）。
@@ -1293,10 +1446,7 @@ fn clean_up(disk: &Disk<'_>, journal: &Journal) -> Result<()> {
         })();
         errors.extend(retired.err());
     }
-    if !errors.is_empty() {
-        let text: Vec<String> = errors.iter().map(|err| format!("{err:#}")).collect();
-        bail!("有舊檔案留在原處：{}", text.join("；"));
-    }
+    join_errors(errors).context("有舊檔案留在原處")?;
     remove_journal(disk)
 }
 
@@ -1457,6 +1607,21 @@ pub struct CopyOptions<'a> {
     pub utc_offset_minutes: i32,
 }
 
+const PREVIOUS_FINISHED: &str = "已完成上一次整併的收尾，舊檔案已刪除。\n";
+
+/// 每個留在原處的小工具一行，附上擋住它的檔案。
+fn describe_waiting(waiting: &[HeldWidget]) -> String {
+    let mut text = String::new();
+    for item in waiting {
+        let why = item
+            .issue
+            .as_ref()
+            .map_or_else(|| "等舊檔案刪除後再整併".to_string(), ToString::to_string);
+        let _ = writeln!(text, "  {}：{why}", item.key);
+    }
+    text
+}
+
 /// 給人看的摘要（不含設定內容、待辦、情境名稱或憑證）。
 pub fn describe(outcome: &Outcome) -> String {
     let summary = match outcome {
@@ -1467,24 +1632,32 @@ pub fn describe(outcome: &Outcome) -> String {
             return "找不到可讀取的 layout.json（或它來自較新的版本），沒有改動任何檔案。\n"
                 .to_string();
         }
-        Outcome::Waiting(keys) => {
+        Outcome::Waiting(waiting) => {
             return format!(
-                "有 {} 個小工具的檔案目前讀不到，沒有改動任何檔案：{}\n",
-                keys.len(),
-                keys.join("、")
+                "有 {} 個小工具的檔案目前讀不到，沒有改動任何檔案：\n{}",
+                waiting.len(),
+                describe_waiting(waiting)
             );
         }
-        Outcome::Resumed { cleaned } => {
-            return if *cleaned {
-                "已完成上一次整併的收尾，舊檔案已刪除。\n".to_string()
+        Outcome::Resumed { cleaned, waiting } => {
+            let mut text = if *cleaned {
+                PREVIOUS_FINISHED.to_string()
             } else {
-                "已完成上一次整併的收尾，舊檔案會在之後的啟動刪除。\n".to_string()
+                "上一次整併的舊檔案還沒有刪除，會在之後的啟動再試。\n".to_string()
             };
+            if !waiting.is_empty() {
+                let _ = writeln!(text, "注意：有 {} 個小工具還留在原處：", waiting.len());
+                text.push_str(&describe_waiting(waiting));
+            }
+            return text;
         }
         Outcome::Migrated(summary) => summary,
     };
     let on_desktop = summary.moved.iter().filter(|m| m.enabled).count();
     let mut text = String::new();
+    if summary.finished_previous {
+        text.push_str(PREVIOUS_FINISHED);
+    }
     let _ = writeln!(
         text,
         "整併完成：{} 個小工具（桌面上 {on_desktop} 個、停用或只在情境中 {} 個），{} 個情境，{} 個帳號憑證。",
@@ -1513,10 +1686,10 @@ pub fn describe(outcome: &Outcome) -> String {
     if !summary.unreadable.is_empty() {
         let _ = writeln!(
             text,
-            "注意：有 {} 個小工具的檔案目前讀不到，留在原處，下次啟動會再試：{}",
-            summary.unreadable.len(),
-            summary.unreadable.join("、")
+            "注意：有 {} 個小工具的檔案目前讀不到，留在原處，下次啟動會再試：",
+            summary.unreadable.len()
         );
+        text.push_str(&describe_waiting(&summary.unreadable));
     }
     for warning in &summary.warnings {
         let _ = writeln!(text, "注意：{warning}");
