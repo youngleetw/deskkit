@@ -1,18 +1,12 @@
-//! 小工具庫與設定頁預覽的縮圖產生（宿主端），以及縮圖與版面稽核共用的固定示意資料。
+//! 小工具預覽的共用繪製，以及預覽圖與版面稽核共用的固定示意資料。
 //!
-//! - **共用引擎、暫時性沙盒**（`FP-15`）：縮圖實例與桌面共用同一個 [`WasmComponentHost`]（引擎、Linker、
-//!   元件快取；桌面上已有的小工具不再反序列化），但以 [`WasmComponentHost::instantiate_precompiled_ephemeral`]
-//!   載入：KV 只在記憶體、不讀寫小工具的資料檔，未命中的元件也不放進共用快取。同時最多保留
-//!   [`MAX_LIVE_SANDBOXES`] 個實例（最近用過的留下），管理中心關閉時整組釋放。
-//! - **磁碟快取**：縮圖像素存在 `%LOCALAPPDATA%\DeskKit\cache\thumbnails`（[`crate::thumb_disk_cache`]），
-//!   第二次開啟起直接讀回，不跑沙盒；讀檔與寫檔都在背景執行緒，讀取中回覆「處理中」。
-//! - **固定示意資料**：遙測、效能與裝置清單一律使用 [`demo_telemetry_batch`] / [`demo_performance_batch`]，
-//!   時間固定在當地今天 10:09:30（[`preview_clock_ms`]），結果可重現，可以放心快取。
-//! - **GPU 裝置遺失**：離屏繪製回報裝置遺失時不快取失敗，回覆「處理中」，稍後以新的離屏資源重試。
+//! 管理中心開著時的預覽用真實資料（[`crate::live_thumbs`]）；這裡的示意資料只給 `--render-preview` 與
+//! `--audit-layout`：遙測與裝置清單一律使用 [`demo_telemetry_batch`] / [`demo_performance_batch`]，
+//! 時間固定在 [`DEMO_NOW_MS`]，每次輸出相同。
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use deskkit_common::package::{InstalledWidgetPackage, PackageRegistry, serialize_config_kv};
 use deskkit_common::ui_copy;
@@ -21,15 +15,14 @@ use deskkit_common::{
     DiskIoSnapshot, DiskSnapshot, DiskVolumeSnapshot, FlatUiNode, GpuDetailSnapshot,
     GpuEngineUsage, GpuSnapshot, MaskedTelemetryBatch, MediaSnapshot, MemoryDetailSnapshot,
     MemorySnapshot, NetworkSnapshot, PerformanceBatch, ProcessSample, ProcessSnapshot,
-    SystemSnapshot, ThemeMode, ThermalZone, WidgetSize, WirelessDeviceBattery, WirelessDeviceKind,
+    SystemSnapshot, ThermalZone, WirelessDeviceBattery, WirelessDeviceKind,
 };
 use deskkit_render::{
     ManagerCenterInput, ManagerPreviewThumbnail, ManagerThumbnail, ManagerThumbnailRequest,
-    OffscreenRenderer, RenderError, RenderPacket, SharedGpuDevice, manager_thumbnail_requests,
+    OffscreenRenderer, RenderError, RenderPacket, SharedGpuDevice, TileImages, WallpaperBlurCache,
+    manager_thumbnail_requests,
 };
 use deskkit_runtime::{ComponentFrameContext, SandboxedComponentWidget, WasmComponentHost};
-
-use crate::thumb_disk_cache::{self, CachedThumb, DiskKey, ThumbDiskCache};
 
 /// 版面稽核使用的固定時間：2026-12-10 10:30（UTC+8），讓每次稽核的時鐘、日曆與倒數內容相同。
 pub const DEMO_NOW_MS: u64 = 1_796_869_800_000;
@@ -225,564 +218,93 @@ pub fn demo_performance_batch() -> PerformanceBatch {
     }
 }
 
-/// 同時保留的縮圖沙盒上限：排程依清單順序產生（同一小工具的各尺寸相鄰），三個就足夠命中。
-pub const MAX_LIVE_SANDBOXES: usize = 3;
-/// 離屏繪製回報 GPU 裝置遺失後，多久再試一次。
-const DEVICE_RETRY_DELAY: Duration = Duration::from_secs(2);
-/// 裝置遺失後最多重建離屏資源幾次；仍然遺失時這張縮圖回報失敗（不寫入磁碟快取，下次開啟再試）。
-const MAX_DEVICE_REBUILDS: u32 = 3;
-/// 縮圖示意時間：當地 10:09:30（指針錶的經典展示時間，數字時鐘也好讀）。
-const PREVIEW_CLOCK_LOCAL_MS: i64 = (10 * 3_600 + 9 * 60 + 30) * 1_000;
-const DAY_MS: i64 = 86_400_000;
+/// 示意沙盒的保留上限（`--render-preview` 依套件逐一產生，少量即可）。
+const MAX_DEMO_SANDBOXES: usize = 3;
 
-/// 縮圖內容**不**隨日期改變的官方套件：以 `deskkit-app --bench-scenario days` 實測，示意時間往後移
-/// +1、+3、+40、+200 天時每一張縮圖的像素都與今天完全相同（日曆、時鐘、倒數日與時間進度會變，不在這裡）。這些套件的快取鍵不含日序，過了午夜照樣命中；
-/// 其餘套件（日期相關的官方套件與所有第三方套件）的快取鍵含當地日序，每天第一次開啟重畫一次。
-const DAY_INDEPENDENT_PACKAGES: &[&str] = &[
-    "com.deskkit.ai-usage",
-    "com.deskkit.battery",
-    "com.deskkit.cpu-cores",
-    "com.deskkit.device-battery",
-    "com.deskkit.disk-activity",
-    "com.deskkit.focus",
-    "com.deskkit.gpu-monitor",
-    "com.deskkit.io-network",
-    "com.deskkit.launcher",
-    "com.deskkit.media",
-    "com.deskkit.media-player",
-    "com.deskkit.memory",
-    "com.deskkit.network-status",
-    "com.deskkit.notes-todo",
-    "com.deskkit.pomodoro",
-    "com.deskkit.power",
-    "com.deskkit.quick-actions",
-    "com.deskkit.stocks",
-    "com.deskkit.storage",
-    "com.deskkit.system-monitor",
-    "com.deskkit.system-usage",
-    "com.deskkit.top-processes",
-    "com.deskkit.weather",
-];
-
-/// 這個套件的縮圖會不會隨日期改變（不認得的套件一律當作會，寧可重畫也不顯示昨天的日期）。
-#[must_use]
-pub fn thumbnail_depends_on_day(package_id: &str) -> bool {
-    !DAY_INDEPENDENT_PACKAGES.contains(&package_id)
-}
-
-/// 磁碟快取用的內容標記：套件內容標記，日期相關的套件再加上當地日序。
-///
-/// 日序放在內容標記（而不是外觀變體）裡，換日後 [`thumb_disk_cache::plan_sweep`] 會把前一天的檔當成
-/// 「內容已改變」刪掉，不必等容量上限。
-#[must_use]
-pub fn dated_content_tag(base_tag: &str, package_id: &str, day: i64) -> String {
-    if thumbnail_depends_on_day(package_id) {
-        format!("{base_tag}|day={day}")
-    } else {
-        base_tag.to_string()
-    }
-}
-
-/// 縮圖用的示意時間：`now_ms` 當地日期的 10:09:30（UTC 毫秒），以及當地日序（日期相關的套件放進快取鍵，過了午夜就重畫）。
-#[must_use]
-pub fn preview_clock_ms(now_ms: u64, utc_offset_minutes: i32) -> (u64, i64) {
-    let offset_ms = i64::from(utc_offset_minutes) * 60_000;
-    let local = i64::try_from(now_ms).unwrap_or(i64::MAX - DAY_MS) + offset_ms;
-    let day = local.div_euclid(DAY_MS);
-    let at = day * DAY_MS + PREVIEW_CLOCK_LOCAL_MS - offset_ms;
-    (u64::try_from(at).unwrap_or(0), day)
-}
-
-/// 一個縮圖用的沙盒實例、它目前套用的設定，以及依 `(尺寸, 主題)` 快取的 UI 節點（僅色調改變時免重跑 WASM）。
-struct ThumbInstance {
-    sandbox: SandboxedComponentWidget,
-    config: BTreeMap<String, String>,
-    cached_nodes: HashMap<(WidgetSize, ThemeMode), Vec<FlatUiNode>>,
-}
-
-/// 一張縮圖在磁碟快取中的狀態（這次開啟期間）。
-enum DiskState {
-    /// 背景執行緒讀取中
-    Loading,
-    /// 讀好了，等管理中心來拿
-    Ready(CachedThumb),
-    /// 快取裡沒有：要跑沙盒
-    Miss,
-}
-
-/// 查磁碟快取的結果。
-enum DiskLookup {
-    /// 命中
-    Hit(CachedThumb),
-    /// 背景讀取中（稍後再問）
-    Loading,
-    /// 沒有快取（或不使用磁碟快取）：要跑沙盒
-    Miss,
-}
-
-/// 縮圖產生的計數（記錄在日誌與 `--bench-thumbnails`）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ThumbHostStats {
-    /// 從磁碟快取讀回的縮圖數
-    pub disk_hits: usize,
-    /// 跑沙盒產生的縮圖數
-    pub sandbox_renders: usize,
-    /// 載入過的沙盒實例數
-    pub sandbox_loads: usize,
-    /// 同時存在的沙盒實例最多幾個
-    pub peak_live: usize,
-}
-
-/// 縮圖產生器的設定。
-#[derive(Debug, Clone)]
-pub struct ThumbnailHostOptions {
-    /// 磁碟快取資料夾（`None`：不使用磁碟快取，例如 `--render-preview`）
-    pub disk_dir: Option<PathBuf>,
-    /// 磁碟快取容量上限
-    pub disk_cap_bytes: u64,
-    /// 同時保留的沙盒實例上限
-    pub max_live: usize,
-    /// 示意資料的時間（UTC 毫秒）與放進快取鍵的日序
-    pub clock: (u64, i64),
-}
-
-impl ThumbnailHostOptions {
-    /// 實機：磁碟快取在 `disk_dir`，示意時間為今天 10:09:30。
-    #[must_use]
-    pub fn live(disk_dir: Option<PathBuf>) -> Self {
-        Self {
-            disk_dir,
-            disk_cap_bytes: thumb_disk_cache::DEFAULT_CAP_BYTES,
-            max_live: MAX_LIVE_SANDBOXES,
-            clock: preview_clock_ms(
-                crate::current_unix_ms(),
-                deskkit_connect::local_utc_offset_minutes(),
-            ),
-        }
-    }
-}
-
-/// 管理中心一次開啟期間的縮圖產生器（開啟時建立、關閉時整組釋放）。
-pub struct ThumbnailHost {
-    offscreen: OffscreenRenderer,
-    font_files: Vec<PathBuf>,
-    fonts_sig: String,
-    /// 已載入的實例（最近用過的在前，最多 `max_live` 個）
-    live: Vec<(String, ThumbInstance)>,
-    max_live: usize,
-    /// 載入失敗的套件與原因（不重試；重新開啟管理中心時才再試）
-    failed: HashMap<String, String>,
-    telemetry: MaskedTelemetryBatch,
-    performance: PerformanceBatch,
-    clock: (u64, i64),
-    /// 只用來讀取各套件的預設設定（不存在的資料夾：一律使用預設值）
-    defaults_dir: PathBuf,
-    disk: Option<ThumbDiskCache>,
-    disk_states: HashMap<String, DiskState>,
-    /// 離屏繪製回報裝置遺失：在這個時間之後重建離屏資源再試
-    device_retry_at: Option<Instant>,
-    /// 連續重建離屏資源後仍遺失裝置的次數（成功繪製一張後歸零）
-    device_rebuilds: u32,
-    /// 重建 [`MAX_DEVICE_REBUILDS`] 次仍遺失裝置：這次開啟其餘未命中快取的縮圖直接回報失敗，不再載入沙盒
-    device_gave_up: bool,
-    /// 各套件的內容標記（`manifest.toml` 雜湊相同時沿用；避免每次查詢都在 UI 執行緒讀檔案資訊）
-    content_tags: HashMap<String, (String, String)>,
-    stats: ThumbHostStats,
-}
-
-impl ThumbnailHost {
-    /// 建立縮圖產生器（沙盒實例用呼叫端傳入的共用 WASM 宿主建立）。
-    pub fn new(gpu: &SharedGpuDevice, options: ThumbnailHostOptions) -> Self {
-        let disk = options
-            .disk_dir
-            .and_then(|dir| ThumbDiskCache::start(dir, options.disk_cap_bytes));
-        Self {
-            offscreen: OffscreenRenderer::new(gpu),
-            font_files: Vec::new(),
-            fonts_sig: String::new(),
-            live: Vec::new(),
-            max_live: options.max_live.max(1),
-            failed: HashMap::new(),
-            telemetry: demo_telemetry_batch(options.clock.0),
-            performance: demo_performance_batch(),
-            clock: options.clock,
-            defaults_dir: std::env::temp_dir().join("deskkit-thumbnail-defaults"),
-            disk,
-            disk_states: HashMap::new(),
-            device_retry_at: None,
-            device_rebuilds: 0,
-            device_gave_up: false,
-            content_tags: HashMap::new(),
-            stats: ThumbHostStats::default(),
-        }
-    }
-
-    /// 重新載入使用者免安裝字型檔，使縮圖離屏渲染立即同步自訂字型（字型檔改變時快取鍵跟著改變）。
-    pub fn reload_custom_fonts(&mut self, font_files: &[PathBuf]) {
-        self.offscreen.reload_custom_fonts(font_files);
-        self.font_files = font_files.to_vec();
-        self.fonts_sig = font_files
-            .iter()
-            .map(|path| {
-                let len = std::fs::metadata(path).map_or(0, |m| m.len());
-                format!(
-                    "{}:{len}",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-    }
-
-    /// 清理磁碟快取：已解除安裝與內容已改變（升級、重新安裝）的套件的縮圖，以及超過容量上限的部分。
-    pub fn sweep_disk_cache(&mut self, registry: &PackageRegistry) {
-        if self.disk.is_none() {
-            return;
-        }
-        let installed: Vec<(String, String)> = registry
-            .all()
-            .into_iter()
-            .map(|pkg| (pkg.id().to_string(), self.content_tag(pkg)))
-            .collect();
-        if let Some(disk) = &self.disk {
-            disk.sweep(installed);
-        }
-    }
-
-    /// 這個套件目前的快取內容標記（見 [`dated_content_tag`]）；檔案資訊每次開啟每個套件只讀一次。
-    fn content_tag(&mut self, pkg: &InstalledWidgetPackage) -> String {
-        let base = match self.content_tags.get(pkg.id()) {
-            Some((manifest_sha, tag)) if *manifest_sha == pkg.manifest_sha256 => tag.clone(),
-            _ => {
-                let tag = crate::package_content_tag(pkg);
-                self.content_tags.insert(
-                    pkg.id().to_string(),
-                    (pkg.manifest_sha256.clone(), tag.clone()),
-                );
-                tag
-            }
-        };
-        dated_content_tag(&base, pkg.id(), self.clock.1)
-    }
-
-    /// 目前保留的沙盒實例數。
-    pub fn instance_count(&self) -> usize {
-        self.live.len()
-    }
-
-    /// 這次開啟以來的計數。
-    pub const fn stats(&self) -> ThumbHostStats {
-        self.stats
-    }
-
-    /// 產生 `req` 要求的縮圖並填入 `req.result`；磁碟快取讀取中時改設 `req.pending`。
-    pub fn render(
-        &mut self,
-        gpu: &SharedGpuDevice,
-        wasm_host: &WasmComponentHost,
-        registry: &PackageRegistry,
-        req: &mut ManagerThumbnailRequest,
-    ) {
-        let Some(pkg) = registry.get(&req.widget_id) else {
-            req.result = Some(Err(ui_copy::THUMB_PACKAGE_MISSING.to_string()));
-            return;
-        };
-        if !pkg.manifest.widget.sizes.contains(&req.size) {
-            req.result = Some(Err(ui_copy::THUMB_SIZE_UNSUPPORTED.to_string()));
-            return;
-        }
-        let key = self.disk_key(pkg, req);
-        match self.take_from_disk(&key) {
-            DiskLookup::Hit(thumb) => {
-                self.stats.disk_hits += 1;
-                req.result = Some(Ok(ManagerThumbnail {
-                    width_px: thumb.width_px,
-                    height_px: thumb.height_px,
-                    bgra_pixels: thumb.bgra_pixels,
-                    outset_dip: thumb.outset_dip,
-                    revision: 0,
-                    sample: false,
-                }));
-                return;
-            }
-            DiskLookup::Loading => {
-                req.pending = true;
-                return;
-            }
-            DiskLookup::Miss => {}
-        }
-        if self.device_gave_up {
-            // 不再載入沙盒、跑 on_render：繪製結果一定送不到裝置上
-            req.result = Some(Err(ui_copy::THUMB_RENDER_FAILED.to_string()));
-            return;
-        }
-        if let Some(at) = self.device_retry_at {
-            if Instant::now() < at {
-                req.pending = true;
-                return;
-            }
-            // 裝置遺失後重建離屏資源（含自訂字型）再試
-            self.offscreen = OffscreenRenderer::new(gpu);
-            self.offscreen.reload_custom_fonts(&self.font_files);
-            self.device_retry_at = None;
-            self.device_rebuilds += 1;
-        }
-        match self.render_package(gpu, wasm_host, pkg, req) {
-            Ok(thumb) => {
-                self.device_rebuilds = 0;
-                self.stats.sandbox_renders += 1;
-                if let Some(disk) = &self.disk {
-                    disk.store(
-                        &key,
-                        CachedThumb {
-                            width_px: thumb.width_px,
-                            height_px: thumb.height_px,
-                            bgra_pixels: thumb.bgra_pixels.clone(),
-                            outset_dip: thumb.outset_dip,
-                        },
-                    );
-                }
-                req.result = Some(Ok(thumb));
-            }
-            Err(RenderFailure::DeviceLost) if self.device_rebuilds >= MAX_DEVICE_REBUILDS => {
-                // 重建幾次都不行：這次開啟先回報失敗（不寫入磁碟快取），不再每 2 秒重試
-                tracing::warn!(
-                    widget = %req.widget_id,
-                    rebuilds = self.device_rebuilds,
-                    "縮圖離屏繪製重建後仍遺失 GPU 裝置"
-                );
-                self.device_gave_up = true;
-                req.result = Some(Err(ui_copy::THUMB_RENDER_FAILED.to_string()));
-            }
-            Err(RenderFailure::DeviceLost) => {
-                self.device_retry_at = Some(Instant::now() + DEVICE_RETRY_DELAY);
-                req.pending = true;
-            }
-            Err(RenderFailure::Message(reason)) => req.result = Some(Err(reason)),
-        }
-    }
-
-    /// 查磁碟快取（命中時取走像素）。背景工作者不在了（送不出工作或結果通道已關）時，
-    /// 讀取中的一律當作沒有快取，改跑沙盒，不會永遠停在「處理中」。
-    ///
-    /// 磁碟快取停用後，先前已讀好（`Ready`）的縮圖仍從 `disk_states` 取用，不會重跑沙盒。
-    fn take_from_disk(&mut self, key: &DiskKey) -> DiskLookup {
-        if let Some(disk) = self.disk.as_ref() {
-            let (results, worker_alive) = disk.poll();
-            for (name, loaded) in results {
-                let state = loaded.map_or(DiskState::Miss, DiskState::Ready);
-                self.disk_states.insert(name, state);
-            }
-            if !worker_alive {
-                self.abandon_disk_cache();
-            }
-        }
-        let name = key.file_name();
-        match self.disk_states.remove(&name) {
-            None if self.disk.is_none() => DiskLookup::Miss,
-            None => {
-                if self.disk.as_ref().is_some_and(|d| d.request_load(key)) {
-                    self.disk_states.insert(name, DiskState::Loading);
-                    DiskLookup::Loading
-                } else {
-                    self.abandon_disk_cache();
-                    DiskLookup::Miss
-                }
-            }
-            Some(DiskState::Loading) => {
-                self.disk_states.insert(name, DiskState::Loading);
-                DiskLookup::Loading
-            }
-            // 拿走後不留在這裡：像素只存在管理中心那一份（上傳 GPU 後即釋放）
-            Some(DiskState::Ready(thumb)) => DiskLookup::Hit(thumb),
-            Some(DiskState::Miss) => DiskLookup::Miss,
-        }
-    }
-
-    /// 磁碟快取的背景工作者已經不在：停用磁碟快取，讀取中的改跑沙盒。
-    fn abandon_disk_cache(&mut self) {
-        if self.disk.take().is_some() {
-            tracing::warn!("縮圖磁碟快取的背景工作者已結束，本次改為直接產生縮圖");
-        }
-        for state in self.disk_states.values_mut() {
-            if matches!(state, DiskState::Loading) {
-                *state = DiskState::Miss;
-            }
-        }
-    }
-
-    /// 這張縮圖的磁碟快取鍵：任何會改變像素的輸入都在裡面（日期相關的套件連當地日序也在內容標記裡）。
-    fn disk_key(&mut self, pkg: &InstalledWidgetPackage, req: &ManagerThumbnailRequest) -> DiskKey {
-        DiskKey {
-            package_id: pkg.id().to_string(),
-            content_tag: self.content_tag(pkg),
-            variant: format!(
-                "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:.4}|{:.3}|{}",
-                req.size,
-                req.theme,
-                req.high_contrast,
-                req.tone,
-                req.font_family,
-                req.config_values,
-                req.pixels_per_dip,
-                req.outset_dip,
-                self.fonts_sig,
-            ),
-        }
-    }
-
-    /// 取得（必要時載入）`pkg` 的沙盒實例並移到最前面；超過上限時釋放最久沒用的。
-    fn instance_for(
-        &mut self,
-        wasm_host: &WasmComponentHost,
-        pkg: &InstalledWidgetPackage,
-    ) -> Result<&mut ThumbInstance, String> {
-        if let Some(reason) = self.failed.get(pkg.id()) {
-            return Err(reason.clone());
-        }
-        if let Some(pos) = self.live.iter().position(|(id, _)| id == pkg.id()) {
-            let entry = self.live.remove(pos);
-            self.live.insert(0, entry);
-        } else {
-            let instance = load_instance(
-                wasm_host,
-                pkg,
-                &self.defaults_dir,
-                &self.telemetry,
-                &self.performance,
-                self.clock.0,
-            )
-            .inspect_err(|reason| {
-                self.failed.insert(pkg.id().to_string(), reason.clone());
-            })?;
-            self.stats.sandbox_loads += 1;
-            self.live.insert(0, (pkg.id().to_string(), instance));
-            self.live.truncate(self.max_live);
-            self.stats.peak_live = self.stats.peak_live.max(self.live.len());
-        }
-        self.live
-            .first_mut()
-            .map(|(_, instance)| instance)
-            .ok_or_else(|| ui_copy::THUMB_RENDER_FAILED.to_string())
-    }
-
-    fn render_package(
-        &mut self,
-        gpu: &SharedGpuDevice,
-        wasm_host: &WasmComponentHost,
-        pkg: &InstalledWidgetPackage,
-        req: &ManagerThumbnailRequest,
-    ) -> Result<ManagerThumbnail, RenderFailure> {
-        let now_ms = self.clock.0;
-        let (telemetry, performance) = (self.telemetry.clone(), self.performance.clone());
-        let instance = self
-            .instance_for(wasm_host, pkg)
-            .map_err(RenderFailure::Message)?;
-        let nodes = instance_nodes(instance, pkg, req, &telemetry, &performance, now_ms)?;
-        let (width_dip, height_dip) = req.size.dip_dimensions();
-        let packet = RenderPacket {
-            width_dip,
-            height_dip,
-            dpi_scale: req.pixels_per_dip,
-            theme: req.theme,
-            screen_origin_px: (0, 0),
-            nodes: nodes.into(),
-            opacity: 1.0,
-            sonoma_fade: 0.0,
-            stack: deskkit_render::StackVisual::default(),
-            scale: 1.0,
-            outset_dip: req.outset_dip,
-            lift: 0.0,
-            button_states: Vec::new(),
-            high_contrast: req.high_contrast,
-            tone: req.tone,
-            font_family: req.font_family.clone(),
-            tile_images: None,
-        };
-        let frame = self
-            .offscreen
-            .render_to_frame(gpu, &packet, None)
-            .map_err(|err| {
-                tracing::warn!(id = %pkg.id(), error = %err, "繪製小工具預覽失敗");
-                if matches!(err, RenderError::DeviceLost(_)) {
-                    RenderFailure::DeviceLost
-                } else {
-                    RenderFailure::Message(ui_copy::THUMB_RENDER_FAILED.to_string())
-                }
-            })?;
-        Ok(ManagerThumbnail {
-            width_px: frame.width_px,
-            height_px: frame.height_px,
-            bgra_pixels: frame.bgra_pixels,
-            outset_dip: req.outset_dip,
-            revision: 0,
-            sample: false,
-        })
-    }
-}
-
-/// 縮圖產生失敗的原因。
-enum RenderFailure {
-    /// GPU 裝置遺失：不快取，稍後重試
+/// 產生預覽失敗的原因。
+pub enum RenderFailure {
+    /// GPU 裝置遺失：稍後重試
     DeviceLost,
     /// 給使用者看的原因
     Message(String),
 }
 
-/// 以 `req` 的設定取得實例的 UI 節點（設定改變時重新餵示意資料；同尺寸同主題免重跑 WASM）。
-fn instance_nodes(
-    instance: &mut ThumbInstance,
-    pkg: &InstalledWidgetPackage,
-    req: &ManagerThumbnailRequest,
-    telemetry: &MaskedTelemetryBatch,
-    performance: &PerformanceBatch,
-    now_ms: u64,
-) -> Result<Vec<FlatUiNode>, RenderFailure> {
-    if instance.config != req.config_values {
-        let _ = instance
-            .sandbox
-            .on_config_changed(&serialize_config_kv(&req.config_values));
-        instance.config.clone_from(&req.config_values);
-        instance.cached_nodes.clear();
-        // 設定改變後重新餵示意資料（部分小工具在設定改變時清掉即時狀態）
-        crate::feed_preview_samples(
-            &mut instance.sandbox,
-            pkg,
-            telemetry,
-            performance,
-            now_ms,
-            &req.config_values,
-            false,
-        );
-    }
-    let cache_key = (req.size, req.theme);
-    if let Some(cached) = instance.cached_nodes.get(&cache_key) {
-        return Ok(cached.clone());
-    }
-    let (width_dip, height_dip) = req.size.dip_dimensions();
-    let (fresh, _) = instance
-        .sandbox
-        .on_render(ComponentFrameContext {
-            size: req.size,
-            width_dip,
-            height_dip,
-            dpi_scale: req.pixels_per_dip,
-            theme: req.theme,
-            accent_rgba: 0x0A84_FFFF,
-            timestamp_ms: now_ms,
-        })
-        .map_err(|err| {
-            tracing::warn!(id = %pkg.id(), error = %err, "產生小工具預覽失敗");
-            RenderFailure::Message(ui_copy::THUMB_RENDER_FAILED.to_string())
-        })?;
-    instance.cached_nodes.insert(cache_key, fresh.clone());
-    Ok(fresh)
+/// 卡片節點以外、會影響畫面的背景。
+#[derive(Default)]
+pub struct Backdrop<'a> {
+    /// 桌面使用的自模糊桌布（沒有時畫成半透明純色，與桌面相同）
+    pub wallpaper: Option<&'a WallpaperBlurCache>,
+    /// 取用桌布的位置（螢幕實體像素）
+    pub origin_px: (i32, i32),
+    /// 啟動器的系統圖示
+    pub tiles: Option<Arc<TileImages>>,
 }
 
-/// `--render-preview` 的縮圖：與實機相同的參數與產生方式（不使用磁碟快取），同一組參數只產生一次。
+/// 以與桌面相同的主題、字型與版面引擎，把節點畫成一張預覽。
+pub fn rasterize(
+    offscreen: &mut OffscreenRenderer,
+    gpu: &SharedGpuDevice,
+    req: &ManagerThumbnailRequest,
+    nodes: &[FlatUiNode],
+    backdrop: &Backdrop<'_>,
+) -> Result<ManagerThumbnail, RenderFailure> {
+    let (width_dip, height_dip) = req.size.dip_dimensions();
+    let packet = RenderPacket {
+        width_dip,
+        height_dip,
+        dpi_scale: req.pixels_per_dip,
+        theme: req.theme,
+        screen_origin_px: backdrop.origin_px,
+        nodes: nodes.into(),
+        opacity: 1.0,
+        sonoma_fade: 0.0,
+        stack: deskkit_render::StackVisual::default(),
+        scale: 1.0,
+        outset_dip: req.outset_dip,
+        lift: 0.0,
+        button_states: Vec::new(),
+        high_contrast: req.high_contrast,
+        tone: req.tone,
+        font_family: req.font_family.clone(),
+        tile_images: backdrop.tiles.clone(),
+    };
+    let frame = offscreen
+        .render_to_frame(gpu, &packet, backdrop.wallpaper)
+        .map_err(|err| {
+            tracing::warn!(id = %req.widget_id, error = %err, "繪製小工具預覽失敗");
+            if matches!(err, RenderError::DeviceLost(_)) {
+                RenderFailure::DeviceLost
+            } else {
+                RenderFailure::Message(ui_copy::THUMB_RENDER_FAILED.to_string())
+            }
+        })?;
+    Ok(ManagerThumbnail {
+        width_px: frame.width_px,
+        height_px: frame.height_px,
+        bgra_pixels: frame.bgra_pixels,
+        outset_dip: req.outset_dip,
+        revision: 0,
+        sample: false,
+    })
+}
+
+/// 餵入示意資料的沙盒與它目前的設定。
+struct DemoInstance {
+    package: String,
+    sandbox: SandboxedComponentWidget,
+    config: BTreeMap<String, String>,
+}
+
+/// `--render-preview` 的縮圖：與實機相同的參數與繪製方式、固定的示意資料，同一組參數只產生一次。
 pub struct PreviewThumbnails {
     wasm_host: WasmComponentHost,
-    host: ThumbnailHost,
+    offscreen: OffscreenRenderer,
+    /// 最近用過的在前
+    live: Vec<DemoInstance>,
+    /// 只用來讀取各套件的預設設定（不存在的資料夾：一律使用預設值）
+    defaults_dir: PathBuf,
+    telemetry: MaskedTelemetryBatch,
+    performance: PerformanceBatch,
     cache: HashMap<String, Result<ManagerThumbnail, String>>,
 }
 
@@ -794,15 +316,11 @@ impl PreviewThumbnails {
     pub fn new(gpu: &SharedGpuDevice, wasm_host: WasmComponentHost) -> Self {
         Self {
             wasm_host,
-            host: ThumbnailHost::new(
-                gpu,
-                ThumbnailHostOptions {
-                    disk_dir: None,
-                    disk_cap_bytes: 0,
-                    max_live: MAX_LIVE_SANDBOXES,
-                    clock: (DEMO_NOW_MS, 0),
-                },
-            ),
+            offscreen: OffscreenRenderer::new(gpu),
+            live: Vec::new(),
+            defaults_dir: std::env::temp_dir().join("deskkit-thumbnail-defaults"),
+            telemetry: demo_telemetry_batch(DEMO_NOW_MS),
+            performance: demo_performance_batch(),
             cache: HashMap::new(),
         }
     }
@@ -817,7 +335,7 @@ impl PreviewThumbnails {
     ) -> Vec<ManagerPreviewThumbnail> {
         manager_thumbnail_requests(input, PREVIEW_DPI_SCALE)
             .into_iter()
-            .map(|mut req| {
+            .map(|req| {
                 let failed = input
                     .widgets
                     .iter()
@@ -837,15 +355,13 @@ impl PreviewThumbnails {
                         req.config_values,
                         req.pixels_per_dip
                     );
-                    self.cache
-                        .entry(key)
-                        .or_insert_with(|| {
-                            self.host.render(gpu, &self.wasm_host, registry, &mut req);
-                            req.result
-                                .take()
-                                .unwrap_or_else(|| Err(ui_copy::THUMB_RENDER_FAILED.to_string()))
-                        })
-                        .clone()
+                    if let Some(cached) = self.cache.get(&key) {
+                        cached.clone()
+                    } else {
+                        let result = self.render(gpu, registry, &req);
+                        self.cache.insert(key, result.clone());
+                        result
+                    }
                 };
                 ManagerPreviewThumbnail {
                     widget_id: req.widget_id,
@@ -856,103 +372,103 @@ impl PreviewThumbnails {
             })
             .collect()
     }
+
+    fn render(
+        &mut self,
+        gpu: &SharedGpuDevice,
+        registry: &PackageRegistry,
+        req: &ManagerThumbnailRequest,
+    ) -> Result<ManagerThumbnail, String> {
+        let pkg = registry
+            .get(&req.widget_id)
+            .ok_or_else(|| ui_copy::THUMB_PACKAGE_MISSING.to_string())?;
+        if !pkg.manifest.widget.sizes.contains(&req.size) {
+            return Err(ui_copy::THUMB_SIZE_UNSUPPORTED.to_string());
+        }
+        let nodes = self.nodes(pkg, req)?;
+        rasterize(&mut self.offscreen, gpu, req, &nodes, &Backdrop::default()).map_err(|failure| {
+            match failure {
+                RenderFailure::DeviceLost => ui_copy::THUMB_RENDER_FAILED.to_string(),
+                RenderFailure::Message(reason) => reason,
+            }
+        })
+    }
+
+    /// 以 `req` 的設定取得 UI 節點（設定改變時重新餵示意資料：部分小工具此時會清掉即時狀態）。
+    fn nodes(
+        &mut self,
+        pkg: &InstalledWidgetPackage,
+        req: &ManagerThumbnailRequest,
+    ) -> Result<Vec<FlatUiNode>, String> {
+        if let Some(pos) = self.live.iter().position(|i| i.package == pkg.id()) {
+            let instance = self.live.remove(pos);
+            self.live.insert(0, instance);
+        } else {
+            let (sandbox, config) =
+                crate::load_preview_sandbox(&self.wasm_host, pkg, &self.defaults_dir).map_err(
+                    |err| {
+                        tracing::info!(id = %pkg.id(), error = %err, "小工具庫無法載入套件預覽");
+                        crate::load_failure_note(&err)
+                    },
+                )?;
+            let mut instance = DemoInstance {
+                package: pkg.id().to_string(),
+                sandbox,
+                config,
+            };
+            feed_demo(&mut instance, pkg, &self.telemetry, &self.performance);
+            self.live.insert(0, instance);
+            self.live.truncate(MAX_DEMO_SANDBOXES);
+        }
+        let failed = || ui_copy::THUMB_RENDER_FAILED.to_string();
+        let instance = self.live.first_mut().ok_or_else(failed)?;
+        if instance.config != req.config_values {
+            let _ = instance
+                .sandbox
+                .on_config_changed(&serialize_config_kv(&req.config_values));
+            instance.config.clone_from(&req.config_values);
+            feed_demo(instance, pkg, &self.telemetry, &self.performance);
+        }
+        let (width_dip, height_dip) = req.size.dip_dimensions();
+        instance
+            .sandbox
+            .on_render(ComponentFrameContext {
+                size: req.size,
+                width_dip,
+                height_dip,
+                dpi_scale: req.pixels_per_dip,
+                theme: req.theme,
+                accent_rgba: 0x0A84_FFFF,
+                timestamp_ms: DEMO_NOW_MS,
+            })
+            .map(|(nodes, _)| nodes)
+            .map_err(|err| {
+                tracing::warn!(id = %pkg.id(), error = %err, "產生小工具預覽失敗");
+                failed()
+            })
+    }
 }
 
-/// 載入一個縮圖用實例並餵入示意資料；失敗時回傳給使用者看的原因。
-fn load_instance(
-    wasm_host: &WasmComponentHost,
+fn feed_demo(
+    instance: &mut DemoInstance,
     pkg: &InstalledWidgetPackage,
-    defaults_dir: &Path,
     telemetry: &MaskedTelemetryBatch,
     performance: &PerformanceBatch,
-    now_ms: u64,
-) -> Result<ThumbInstance, String> {
-    let (mut sandbox, config) =
-        crate::load_preview_sandbox(wasm_host, pkg, defaults_dir).map_err(|err| {
-            tracing::info!(id = %pkg.id(), error = %err, "小工具庫無法載入套件預覽");
-            crate::load_failure_note(&err)
-        })?;
+) {
     crate::feed_preview_samples(
-        &mut sandbox,
+        &mut instance.sandbox,
         pkg,
         telemetry,
         performance,
-        now_ms,
-        &config,
+        DEMO_NOW_MS,
+        &instance.config,
         false,
     );
-    Ok(ThumbInstance {
-        sandbox,
-        config,
-        cached_nodes: HashMap::new(),
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_date_dependent_packages_go_cold_at_midnight_and_yesterday_is_swept() {
-        use crate::thumb_disk_cache::{CacheFile, plan_sweep};
-        // 實測與日期無關的套件：換日後內容標記不變，快取照樣命中
-        assert!(!thumbnail_depends_on_day("com.deskkit.cpu-cores"));
-        assert_eq!(
-            dated_content_tag("1|m|9|7", "com.deskkit.cpu-cores", 100),
-            dated_content_tag("1|m|9|7", "com.deskkit.cpu-cores", 101)
-        );
-        // 日曆、時鐘與不認得的第三方套件：換日後內容標記改變
-        for id in [
-            "com.deskkit.calendar",
-            "com.deskkit.clock",
-            "com.example.custom",
-        ] {
-            assert!(thumbnail_depends_on_day(id));
-            assert_ne!(
-                dated_content_tag("1|m|9|7", id, 100),
-                dated_content_tag("1|m|9|7", id, 101)
-            );
-        }
-        // 換日後的清理：日曆昨天的檔被當成內容已改變而刪除，CPU 的檔留下
-        let file = |id: &str, day: i64| CacheFile {
-            name: DiskKey {
-                package_id: id.to_string(),
-                content_tag: dated_content_tag("1|m|9|7", id, day),
-                variant: "Small2x2|Dark".to_string(),
-            }
-            .file_name(),
-            bytes: 10,
-            used: std::time::SystemTime::UNIX_EPOCH,
-        };
-        let calendar_yesterday = file("com.deskkit.calendar", 100);
-        let cpu_yesterday = file("com.deskkit.cpu-cores", 100);
-        let installed: Vec<(String, String)> = ["com.deskkit.calendar", "com.deskkit.cpu-cores"]
-            .iter()
-            .map(|id| (id.to_string(), dated_content_tag("1|m|9|7", id, 101)))
-            .collect();
-        let doomed = plan_sweep(
-            &[calendar_yesterday.clone(), cpu_yesterday.clone()],
-            &installed,
-            u64::MAX,
-        );
-        assert_eq!(doomed, vec![calendar_yesterday.name]);
-    }
-
-    #[test]
-    fn preview_clock_is_ten_past_ten_local_and_changes_day_at_local_midnight() {
-        // 2026-12-10 10:30 UTC+8（= 02:30 UTC）→ 當地 10:09:30 = 02:09:30 UTC
-        let (at, day) = preview_clock_ms(DEMO_NOW_MS, 480);
-        assert_eq!(at, DEMO_NOW_MS - 20 * 60_000 - 30_000);
-        // 同一個當地日期的任何時間都得到同一個示意時間與日序
-        assert_eq!(preview_clock_ms(DEMO_NOW_MS + 3_600_000, 480), (at, day));
-        // 當地午夜後換日（UTC+8 的午夜 = 16:00 UTC）
-        let next_midnight = u64::try_from((day + 1) * DAY_MS - 480 * 60_000).unwrap_or(0);
-        assert_eq!(preview_clock_ms(next_midnight, 480).1, day + 1);
-        assert_eq!(preview_clock_ms(next_midnight - 1, 480).1, day);
-        // 西半球（UTC-5）
-        let (_, west) = preview_clock_ms(DEMO_NOW_MS, -300);
-        assert_eq!(west, day - 1);
-    }
 
     #[test]
     fn demo_data_is_fixed_and_complete() {
