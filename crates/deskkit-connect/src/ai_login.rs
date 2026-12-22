@@ -6,13 +6,16 @@
 //! - ChatGPT／Codex 走 `OpenAI` Sign in with ChatGPT（SIWC）授權；用量取自
 //!   `chatgpt.com/backend-api/wham/usage`（第一方內部端點，非正式發布的 API 契約）。
 //! - Claude 走與官方 Claude Code CLI 相同的 `OAuth` 流程；用量取自
-//!   `api.anthropic.com/api/oauth/usage`（同樣未正式發布，標頭模擬官方 CLI）。
+//!   `api.anthropic.com/api/oauth/usage`（同樣未正式發布）。
 //! - Google Antigravity（內部識別碼沿用 `gemini`）走 Antigravity 用戶端的 Google `OAuth`
 //!   流程（含 `loadCodeAssist`／`onboardUser` 開通）；用量取自
 //!   `daily-cloudcode-pa.googleapis.com` 的配額摘要，依模型群組（Gemini、Claude/GPT）分列。
 //!   它不含 Gemini App 或 Gemini Code Assist 的額度，因此不另列「Google Gemini」。
 //! - `OpenRouter` 走官方授權頁（PKCE）取得 API 金鑰；用量取自 `/api/v1/credits`，
 //!   失敗時退回 `/api/v1/key` 的預算資訊。
+//!
+//! 每個服務的請求都在 [`ai`] 底下各自的檔案，一律以 `DeskKit` 自己的 `User-Agent` 送出，不帶其他程式的
+//! 名稱、版本或平台；服務因此拒絕時就顯示無法更新，不改用別的說法再試。
 //!
 //! 權杖以 DPAPI 加密保存在 `secrets/` 目錄，只有同一位 Windows 使用者可解密；
 //! 小工具只收到狀態、方案名稱、額度名稱、百分比與重置時間，看不到任何權杖。
@@ -45,11 +48,11 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::calendar_sys;
-use crate::http::{self, HttpRequest};
+use crate::http;
 use crate::secret_store;
-use crate::{ActionContext, LiveUpdate, spawn_job};
+use crate::{ActionContext, LiveUpdate, spawn_job, try_spawn_job};
 
-// 其他服務各有一個檔案；放在這個模組之下，共用這裡的額度型別、本機回呼與編碼函式。
+// 每個服務的連線各有一個檔案；放在這個模組之下，共用這裡的額度型別、本機回呼與編碼函式。
 #[path = "ai/mod.rs"]
 mod ai;
 
@@ -98,7 +101,7 @@ const CLAUDE_USAGE_PATH: &str = "/api/oauth/usage";
 /// Claude 的公開用戶端識別碼與申請範圍。
 const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const CLAUDE_SCOPES: &str = "user:inference user:profile";
-/// Claude 用量端點要求的 beta 標頭。
+/// Claude 用量端點的協定標頭 `anthropic-beta`：表示這個請求使用 `OAuth` 權杖，不代表是哪個程式。
 const CLAUDE_BETA_HEADER: &str = "oauth-2025-04-20";
 /// Gemini（Antigravity）授權與權杖端點。Antigravity 是 2026 年起 Google 消費者帳號
 /// 唯一的官方入口（gemini-cli 的公開用戶端對消費者帳號已回傳 `UNSUPPORTED_CLIENT`）。
@@ -108,17 +111,16 @@ const GEMINI_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const GEMINI_CLIENT_ID: &str =
     "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 const GEMINI_CLIENT_SECRET: &str = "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";
-/// Gemini 申請的範圍（與 Antigravity 官方用戶端相同）。
-const GEMINI_SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs";
+/// Antigravity 申請的範圍：只有 Code Assist 端點需要的 `cloud-platform`（公開的
+/// `google-gemini/gemini-cli` 也以它呼叫同一組端點，沒有更小的範圍）。官方用戶端另外要求的帳號資料、
+/// 使用記錄與實驗設定都用不到，不要求。
+const GEMINI_SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform";
 /// Antigravity 用量（配額摘要）端點與開通端點。
 const GEMINI_QUOTA_HOST: &str = "daily-cloudcode-pa.googleapis.com";
 const GEMINI_QUOTA_PATH: &str = "/v1internal:retrieveUserQuotaSummary";
 const GEMINI_CODEASSIST_HOST: &str = "cloudcode-pa.googleapis.com";
 const GEMINI_LOAD_PATH: &str = "/v1internal:loadCodeAssist";
 const GEMINI_ONBOARD_PATH: &str = "/v1internal:onboardUser";
-/// Antigravity Hub 的指紋標頭（用量端點要求；固定模擬官方 Hub 用戶端）。
-const GEMINI_USER_AGENT: &str = "antigravity/hub/2.33.0 darwin/arm64";
-const GEMINI_CLIENT_VERSION: &str = "2.33.0";
 /// `OpenRouter` 授權與金鑰交換端點（`OAuth` 換得長期 API 金鑰，無重新整理機制）。
 const OPENROUTER_AUTHORIZE_URL: &str = "https://openrouter.ai/auth";
 const OPENROUTER_KEYS_URL: &str = "https://openrouter.ai/api/v1/auth/keys";
@@ -158,7 +160,8 @@ struct BusyGuard;
 impl BusyGuard {
     /// 嘗試佔用；已成功時回傳守衛，已被佔用時回傳 `None`。
     fn acquire() -> Option<Self> {
-        (!JOB_BUSY.swap(true, Ordering::SeqCst)).then_some(Self)
+        // 必須用 `then`：`then_some` 會先建立守衛，沒佔用到時丟棄它反而釋放了別人的忙碌權
+        (!JOB_BUSY.swap(true, Ordering::SeqCst)).then(|| Self)
     }
 }
 
@@ -178,6 +181,13 @@ const LOGIN_CANCELLED: &str = "已取消登入";
 pub(crate) fn cancel_login() {
     LOGIN_CANCEL.store(true, Ordering::SeqCst);
 }
+
+/// 服務不接受這個程式的連線（403，或剛更新的權杖仍被拒絕）。
+const REFUSED: &str = "服務拒絕了 DeskKit 的連線";
+/// 更新用量被拒絕時，帳號清單顯示的說明。
+pub(crate) const FETCH_REFUSED: &str = "服務拒絕了 DeskKit 的連線，無法更新";
+/// 登入被拒絕時，帳號清單顯示的說明。
+const LOGIN_REFUSED: &str = "服務拒絕了 DeskKit 的連線，沒有完成登入";
 
 /// 上次用量抓取時間（節流用）。
 static LAST_FETCH: Mutex<Option<Instant>> = Mutex::new(None);
@@ -314,11 +324,15 @@ fn load_credential<T: serde::de::DeserializeOwned>(data_dir: &Path, name: &str) 
 }
 
 /// 刪除一組憑證，連同整併備份裡的副本（不存在視為成功）。
-pub(crate) fn delete_credential(data_dir: &Path, name: &str) {
-    crate::credential_files::forget_secret(data_dir, name);
+///
+/// # Errors
+/// 有檔案刪不掉。
+fn delete_credential(data_dir: &Path, name: &str) -> Result<(), String> {
+    crate::credential_files::forget_secret(data_dir, name)
 }
 
-/// 保存一組憑證（DPAPI 加密）。
+/// 保存一組憑證（測試用；登入與更新一律經過 [`secret_store::Claim`]）。
+#[cfg(test)]
 fn save_credential<T: serde::Serialize>(
     data_dir: &Path,
     name: &str,
@@ -472,178 +486,6 @@ fn form_encode(pairs: &[(&str, &str)]) -> String {
         );
     }
     out
-}
-
-/// 送出 POST 表單（`http::send` 內部以 TLS 加密）。
-fn post_form(host: &str, path: &str, form: &str, extra_headers: &[(&str, &str)]) -> UsageHttp {
-    let mut headers: Vec<(&str, &str)> =
-        vec![("Content-Type", "application/x-www-form-urlencoded")];
-    headers.extend_from_slice(extra_headers);
-    let request = HttpRequest {
-        method: "POST",
-        host,
-        path,
-        headers: &headers,
-        body: Some(form.as_bytes()),
-        max_body_bytes: 64 * 1024,
-        cancel: None,
-    };
-    send_usage(&request)
-}
-
-/// 送出 GET 請求。
-fn get_json(host: &str, path: &str, extra_headers: &[(&str, &str)]) -> UsageHttp {
-    let request = HttpRequest {
-        method: "GET",
-        host,
-        path,
-        headers: extra_headers,
-        body: None,
-        max_body_bytes: USAGE_MAX_BODY_BYTES,
-        cancel: None,
-    };
-    send_usage(&request)
-}
-
-/// 送出 POST JSON 請求（`Content-Type: application/json`）。
-fn post_json(host: &str, path: &str, body: &str, extra_headers: &[(&str, &str)]) -> UsageHttp {
-    let mut headers: Vec<(&str, &str)> = vec![("Content-Type", "application/json")];
-    headers.extend_from_slice(extra_headers);
-    let request = HttpRequest {
-        method: "POST",
-        host,
-        path,
-        headers: &headers,
-        body: Some(body.as_bytes()),
-        max_body_bytes: 64 * 1024,
-        cancel: None,
-    };
-    send_usage(&request)
-}
-
-/// 用量端點 HTTP 結果。
-enum UsageHttp {
-    /// 2xx 與回應本文。
-    Ok(String),
-    /// 401／403：權杖失效或被撤銷。
-    Unauthorized,
-    /// 其他失敗（網路錯誤與非 401／403 狀態；4xx 附截斷後的回應本文）。
-    Failed(String),
-}
-
-/// 送出請求並分類結果。
-fn send_usage(request: &HttpRequest<'_>) -> UsageHttp {
-    match http::send(request) {
-        Ok(response) => match response.status {
-            200..=299 => UsageHttp::Ok(response.body),
-            401 | 403 => UsageHttp::Unauthorized,
-            other if (400..=499).contains(&other) => UsageHttp::Failed(format!(
-                "HTTP {other}: {}",
-                truncate_body(&response.body, 256)
-            )),
-            other => UsageHttp::Failed(format!("HTTP {other}")),
-        },
-        Err(error) => UsageHttp::Failed(error),
-    }
-}
-
-/// 以 UTF-8 字元邊界截斷過長的回應本文（供 4xx 錯誤訊息附註，避免錯誤字串過長）。
-fn truncate_body(text: &str, max_chars: usize) -> &str {
-    match text.char_indices().nth(max_chars) {
-        Some((at, _)) => &text[..at],
-        None => text,
-    }
-}
-
-/// 抓取 ChatGPT／Codex 用量端點（第一方內部端點，非正式發布契約）。
-fn request_codex_usage(access_token: &str, account_id: &str) -> UsageHttp {
-    let mut headers: Vec<(&str, String)> = vec![
-        ("Authorization", format!("Bearer {access_token}")),
-        ("Accept", "application/json".to_string()),
-        (
-            "User-Agent",
-            concat!("DeskKit/", env!("CARGO_PKG_VERSION")).to_string(),
-        ),
-    ];
-    if !account_id.is_empty() {
-        headers.push(("ChatGPT-Account-Id", account_id.to_string()));
-    }
-    let header_refs: Vec<(&str, &str)> = headers
-        .iter()
-        .map(|(name, value)| (*name, value.as_str()))
-        .collect();
-    get_json(CODEX_USAGE_HOST, CODEX_USAGE_PATH, &header_refs)
-}
-
-/// 抓取 Claude 用量端點（未正式發布；標頭模擬官方 Claude Code CLI）。
-fn request_claude_usage(access_token: &str) -> UsageHttp {
-    let bearer = format!("Bearer {access_token}");
-    let headers = [
-        ("Authorization", bearer.as_str()),
-        ("anthropic-beta", CLAUDE_BETA_HEADER),
-        ("Accept", "application/json"),
-        (
-            "User-Agent",
-            concat!("claude-cli/", env!("CARGO_PKG_VERSION"), " (external, cli)"),
-        ),
-    ];
-    get_json(CLAUDE_USAGE_HOST, CLAUDE_USAGE_PATH, &headers)
-}
-
-/// Antigravity API 的共用標頭（Authorization、Content-Type 與 Hub 指紋）。
-fn gemini_api_headers(access_token: &str) -> Vec<(String, String)> {
-    vec![
-        (
-            "Authorization".to_string(),
-            format!("Bearer {access_token}"),
-        ),
-        ("Content-Type".to_string(), "application/json".to_string()),
-        ("User-Agent".to_string(), GEMINI_USER_AGENT.to_string()),
-    ]
-}
-
-/// 抓取 Gemini（Antigravity）配額摘要。專案識別碼為空時送出空物件（端點容忍）。
-fn request_gemini_usage(access_token: &str, project_id: &str) -> UsageHttp {
-    let base = gemini_api_headers(access_token);
-    let mut extra: Vec<(&str, &str)> = base
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
-    extra.push(("X-Client-Name", "antigravity"));
-    extra.push(("X-Client-Version", GEMINI_CLIENT_VERSION));
-    let body = if project_id.is_empty() {
-        "{}".to_string()
-    } else {
-        format!(
-            r#"{{"project":{}}}"#,
-            serde_json::Value::String(project_id.to_string())
-        )
-    };
-    post_json(GEMINI_QUOTA_HOST, GEMINI_QUOTA_PATH, &body, &extra)
-}
-
-/// 抓取 `OpenRouter` 帳戶點數餘額。
-fn request_openrouter_credits(api_key: &str) -> UsageHttp {
-    let bearer = format!("Bearer {api_key}");
-    let user_agent = concat!("DeskKit/", env!("CARGO_PKG_VERSION")).to_string();
-    let headers = [
-        ("Authorization", bearer.as_str()),
-        ("Accept", "application/json"),
-        ("User-Agent", user_agent.as_str()),
-    ];
-    get_json(OPENROUTER_HOST, OPENROUTER_CREDITS_PATH, &headers)
-}
-
-/// 抓取 `OpenRouter` 目前 API 金鑰的資訊（點數端點不可用時的退回來源）。
-fn request_openrouter_key(api_key: &str) -> UsageHttp {
-    let bearer = format!("Bearer {api_key}");
-    let user_agent = concat!("DeskKit/", env!("CARGO_PKG_VERSION")).to_string();
-    let headers = [
-        ("Authorization", bearer.as_str()),
-        ("Accept", "application/json"),
-        ("User-Agent", user_agent.as_str()),
-    ];
-    get_json(OPENROUTER_HOST, OPENROUTER_KEY_PATH, &headers)
 }
 
 /// 額度的時段。
@@ -1162,11 +1004,10 @@ fn now_unix() -> i64 {
     }
 }
 
-/// 拆出 https URI 的主機與路徑（含查詢字串）。
+/// 拆出 https URI 的主機與路徑（以 `/` 開頭，含查詢字串）。
 fn split_https_url(url: &str) -> Option<(&str, &str)> {
     let rest = url.strip_prefix("https://")?;
-    let (host, path) = rest.split_once('/')?;
-    Some((host, path))
+    Some(rest.split_at(rest.find('/')?))
 }
 
 /// 由 ID 權杖的 JWT 載荷讀取 `chatgpt_account_id`（只解碼、不驗章）。
@@ -1189,63 +1030,28 @@ fn jwt_claims(token: &str) -> Option<Value> {
 }
 
 /// 權杖端點回應中共同欄位的擷取。
-fn token_set_from_value(value: &Value) -> Option<(String, String, i64)> {
-    let access_token = value.get("access_token")?.as_str()?.to_string();
-    let refresh_token = value.get("refresh_token")?.as_str()?.to_string();
-    let expires_at = now_unix()
-        + value
-            .get("expires_in")
-            .and_then(Value::as_u64)
-            .filter(|secs| (60..=86_400).contains(secs))
-            .map_or(3600, |secs| i64::try_from(secs).unwrap_or(3600));
-    Some((access_token, refresh_token, expires_at))
-}
-
-/// 解析權杖端點回應（400 且含 `invalid_grant` 視為權杖已死）。
-fn parse_token_response(response: UsageHttp) -> Result<Option<Value>, String> {
-    match response {
-        UsageHttp::Ok(body) => {
-            let parsed: Value = serde_json::from_str(&body).map_err(|_| "權杖回應無法解析")?;
-            if parsed.get("access_token").is_none() {
-                return Err("權杖回應缺少 access_token".to_string());
-            }
-            Ok(Some(parsed))
-        }
-        UsageHttp::Failed(error) => {
-            if error.contains("400") && error.contains("invalid_grant") {
-                Ok(None)
-            } else {
-                Err(error)
-            }
-        }
-        UsageHttp::Unauthorized => Err("權杖端點拒絕存取".to_string()),
-    }
-}
-
-/// 用授權碼換取 Codex 權杖（公開用戶端，不需要 client secret）。
-fn exchange_codex_code(
-    code: &str,
-    verifier: &str,
-    redirect_uri: &str,
-    client_id: &str,
-    nonce: &str,
-    previous: Option<&CodexCredential>,
-) -> Result<CodexCredential, String> {
-    let form = form_encode(&[
-        ("grant_type", "authorization_code"),
-        ("code", code),
-        ("code_verifier", verifier),
-        ("redirect_uri", redirect_uri),
-        ("client_id", client_id),
-        ("resource", "https://api.openai.com/v1"),
-    ]);
-    let (host, path) = split_https_url(CODEX_TOKEN_URL).ok_or("Codex 權杖端點格式錯誤")?;
-    let Some(parsed) = parse_token_response(post_form(host, path, &form, &[]))? else {
-        return Err("授權碼已失效，請重新登入".to_string());
+fn token_set_from_value(value: &Value, now: i64) -> Option<(String, String, i64)> {
+    let text = |key: &str| {
+        value
+            .get(key)?
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
     };
-    // 發行者以 discovery 公布的為準；取不到時用官方文件寫明的值
-    let issuer = discovery_value("issuer").unwrap_or_else(|| CODEX_ISSUER.to_string());
-    codex_credential(&parsed, &issuer, client_id, nonce, previous)
+    Some((
+        text("access_token")?,
+        text("refresh_token")?,
+        now + token_lifetime(value),
+    ))
+}
+
+/// 存取權杖的有效秒數；沒有說明或不合理時當作一小時。
+fn token_lifetime(value: &Value) -> i64 {
+    value
+        .get("expires_in")
+        .and_then(Value::as_i64)
+        .filter(|secs| (60..=86_400).contains(secs))
+        .unwrap_or(3600)
 }
 
 /// 核對權杖回應並組成憑證。
@@ -1260,7 +1066,7 @@ fn codex_credential(
     previous: Option<&CodexCredential>,
 ) -> Result<CodexCredential, String> {
     let (access_token, refresh_token, expires_at) =
-        token_set_from_value(parsed).ok_or("權杖回應欄位不完整")?;
+        token_set_from_value(parsed, now_unix()).ok_or("權杖回應欄位不完整")?;
     let text = |key: &str| parsed.get(key).and_then(Value::as_str);
     let id_token = text("id_token").ok_or("權杖回應欄位不完整")?;
     let claims = jwt_claims(id_token).ok_or("權杖回應欄位不完整")?;
@@ -1296,151 +1102,6 @@ fn codex_credential(
             .map(str::to_string)
             .collect::<Vec<String>>(),
     })
-}
-
-/// 用授權碼換取 Claude 權杖。
-fn exchange_claude_code(
-    code: &str,
-    verifier: &str,
-    redirect_uri: &str,
-) -> Result<ClaudeCredential, String> {
-    let form = form_encode(&[
-        ("grant_type", "authorization_code"),
-        ("code", code),
-        ("code_verifier", verifier),
-        ("redirect_uri", redirect_uri),
-        ("client_id", CLAUDE_CLIENT_ID),
-    ]);
-    let (host, path) = split_https_url(CLAUDE_TOKEN_URL).ok_or("Claude 權杖端點格式錯誤")?;
-    let Some(parsed) = parse_token_response(post_form(host, path, &form, &[]))? else {
-        return Err("授權碼已失效，請重新登入".to_string());
-    };
-    let (access_token, refresh_token, expires_at) =
-        token_set_from_value(&parsed).ok_or("權杖回應欄位不完整")?;
-    Ok(ClaudeCredential {
-        access_token,
-        refresh_token,
-        expires_at,
-    })
-}
-
-/// 用授權碼換取 Gemini（Antigravity）權杖。Antigravity 用戶端有公開的
-/// client secret（所有官方用戶端共用），因此交換時一併送出；同時送
-/// `code_verifier` 作為 PKCE 驗證。
-fn exchange_gemini_code(
-    code: &str,
-    verifier: &str,
-    redirect_uri: &str,
-) -> Result<GeminiCredential, String> {
-    let form = form_encode(&[
-        ("grant_type", "authorization_code"),
-        ("code", code),
-        ("code_verifier", verifier),
-        ("redirect_uri", redirect_uri),
-        ("client_id", GEMINI_CLIENT_ID),
-        ("client_secret", GEMINI_CLIENT_SECRET),
-    ]);
-    let (host, path) = split_https_url(GEMINI_TOKEN_URL).ok_or("Gemini 權杖端點格式錯誤")?;
-    let Some(parsed) = parse_token_response(post_form(host, path, &form, &[]))? else {
-        return Err("授權碼已失效，請重新登入".to_string());
-    };
-    let (access_token, refresh_token, expires_at) =
-        token_set_from_value(&parsed).ok_or("權杖回應欄位不完整")?;
-    // 開通 Antigravity（盡力而為）：取得專案識別碼；失敗時仍保存憑證，
-    // 之後抓取用量時會再試一次並回報錯誤。
-    let account = antigravity_onboard(&access_token);
-    Ok(GeminiCredential {
-        access_token,
-        refresh_token,
-        expires_at,
-        project_id: account.project_id,
-        tier_id: account.tier_id,
-        plan_name: account.plan_name,
-    })
-}
-
-/// 用授權碼換取 `OpenRouter` API 金鑰。金鑰為長期有效：不會到期、
-/// 也不需要重新整理。
-fn exchange_openrouter_code(code: &str, verifier: &str) -> Result<OpenRouterCredential, String> {
-    let body = serde_json::json!({
-        "code": code,
-        "code_verifier": verifier,
-        "code_challenge_method": "S256",
-    })
-    .to_string();
-    let (host, path) = split_https_url(OPENROUTER_KEYS_URL).ok_or("OpenRouter 交換端點格式錯誤")?;
-    match post_json(host, path, &body, &[("Accept", "application/json")]) {
-        UsageHttp::Ok(response_body) => {
-            let parsed: Value =
-                serde_json::from_str(&response_body).map_err(|_| "交換回應無法解析")?;
-            let api_key = parsed
-                .get("key")
-                .and_then(Value::as_str)
-                .filter(|key| !key.is_empty())
-                .ok_or("交換回應缺少 key 欄位")?
-                .to_string();
-            Ok(OpenRouterCredential { api_key })
-        }
-        UsageHttp::Unauthorized => Err("OpenRouter 交換端點拒絕存取".to_string()),
-        UsageHttp::Failed(error) => Err(format!("OpenRouter 交換失敗: {error}")),
-    }
-}
-
-/// Antigravity 開通：先以 `loadCodeAssist` 查詢既有專案；沒有時以
-/// `onboardUser` 建立並輪詢至完成（最多 6 次、每次間隔 2 秒）。
-/// 失敗時回傳已取得的欄位（可能皆為空字串）。
-fn antigravity_onboard(access_token: &str) -> AntigravityAccount {
-    let metadata = format!(r#"{{"ideType":9,"platform":{ANTIGRAVITY_PLATFORM},"pluginType":2}}"#);
-    let headers = gemini_api_headers(access_token);
-    let header_refs: Vec<(&str, &str)> = headers
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
-    let load_body = format!(r#"{{"metadata":{metadata}}}"#);
-    let mut account = match post_json(
-        GEMINI_CODEASSIST_HOST,
-        GEMINI_LOAD_PATH,
-        &load_body,
-        &header_refs,
-    ) {
-        UsageHttp::Ok(body) => antigravity_project_fields(&body),
-        UsageHttp::Unauthorized | UsageHttp::Failed(_) => {
-            return AntigravityAccount::default();
-        }
-    };
-    if !account.project_id.is_empty() {
-        return account;
-    }
-    // 尚未開通：建立預設層級的專案並輪詢。
-    let tier = tier_id_or_default(&account.tier_id);
-    let onboard_body = format!(r#"{{"tier_id":"{tier}","metadata":{metadata}}}"#);
-    for _ in 0..6 {
-        match post_json(
-            GEMINI_CODEASSIST_HOST,
-            GEMINI_ONBOARD_PATH,
-            &onboard_body,
-            &header_refs,
-        ) {
-            UsageHttp::Ok(body) => {
-                let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                if parsed.get("done").and_then(Value::as_bool).unwrap_or(false) {
-                    let result = parsed.get("result").cloned().unwrap_or(Value::Null);
-                    let done = antigravity_project_fields(&result.to_string());
-                    if !done.project_id.is_empty() {
-                        account.project_id = done.project_id;
-                        account.tier_id = done.tier_id;
-                        if !done.plan_name.is_empty() {
-                            account.plan_name = done.plan_name;
-                        }
-                        return account;
-                    }
-                }
-            }
-            UsageHttp::Unauthorized | UsageHttp::Failed(_) => break,
-        }
-        std::thread::sleep(Duration::from_secs(2));
-    }
-    account
 }
 
 /// 開通回應中會用到的 Antigravity 帳號欄位。
@@ -1504,213 +1165,6 @@ fn tier_id_or_default(value: &str) -> &str {
     }
 }
 
-/// `Antigravity` `ClientMetadata` 的平台列舉（`Antigravity` 二進位定義：
-/// `darwin` x64=1／arm64=2、`linux` x64=3／arm64=4、`win32`=5、其他=0）。
-#[cfg(windows)]
-const ANTIGRAVITY_PLATFORM: i32 = 5;
-#[cfg(not(windows))]
-const ANTIGRAVITY_PLATFORM: i32 = 2;
-
-/// 刷新 Codex 權杖（ROTATING：回應會附帶新的刷新權杖；不帶 `scope`）。
-fn refresh_codex(credential: &CodexCredential) -> Result<CodexCredential, RefreshOutcome> {
-    let form = form_encode(&[
-        ("grant_type", "refresh_token"),
-        ("refresh_token", &credential.refresh_token),
-        ("client_id", &credential.client_id),
-        ("resource", "https://api.openai.com/v1"),
-    ]);
-    let Some((host, path)) = split_https_url(CODEX_TOKEN_URL) else {
-        return Err(RefreshOutcome::Unavailable);
-    };
-    let parsed = match parse_token_response(post_form(host, path, &form, &[])) {
-        Ok(Some(parsed)) => parsed,
-        Ok(None) => return Err(RefreshOutcome::Dead),
-        Err(_) => return Err(RefreshOutcome::Unavailable),
-    };
-    let Some((access_token, refresh_token, expires_at)) = token_set_from_value(&parsed) else {
-        return Err(RefreshOutcome::Unavailable);
-    };
-    // 更新的回應不一定附上 ID 權杖：沒有時沿用上次的，帳號識別碼與重新登入的提示才不會遺失
-    let id_token = parsed
-        .get("id_token")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| credential.id_token.clone());
-    let account_id = id_token
-        .as_deref()
-        .and_then(jwt_account_id)
-        .unwrap_or_else(|| credential.account_id.clone());
-    Ok(CodexCredential {
-        client_id: credential.client_id.clone(),
-        account_id,
-        access_token,
-        refresh_token,
-        id_token,
-        expires_at,
-        scopes: credential.scopes.clone(),
-    })
-}
-
-/// 刷新 Claude 權杖。
-fn refresh_claude(credential: &ClaudeCredential) -> Result<ClaudeCredential, RefreshOutcome> {
-    let form = form_encode(&[
-        ("grant_type", "refresh_token"),
-        ("refresh_token", &credential.refresh_token),
-        ("client_id", CLAUDE_CLIENT_ID),
-        ("scope", CLAUDE_SCOPES),
-    ]);
-    let Some((host, path)) = split_https_url(CLAUDE_TOKEN_URL) else {
-        return Err(RefreshOutcome::Unavailable);
-    };
-    let parsed = match parse_token_response(post_form(host, path, &form, &[])) {
-        Ok(Some(parsed)) => parsed,
-        Ok(None) => return Err(RefreshOutcome::Dead),
-        Err(_) => return Err(RefreshOutcome::Unavailable),
-    };
-    let Some((access_token, refresh_token, expires_at)) = token_set_from_value(&parsed) else {
-        return Err(RefreshOutcome::Unavailable);
-    };
-    Ok(ClaudeCredential {
-        access_token,
-        refresh_token,
-        expires_at,
-    })
-}
-
-/// 刷新 Gemini（Antigravity）權杖。Google 的刷新回應不一定附帶新的刷新權杖：
-/// 沒有時保留原有的。專案識別碼與層級沿用既有憑證。
-fn refresh_gemini(credential: &GeminiCredential) -> Result<GeminiCredential, RefreshOutcome> {
-    let form = form_encode(&[
-        ("grant_type", "refresh_token"),
-        ("refresh_token", &credential.refresh_token),
-        ("client_id", GEMINI_CLIENT_ID),
-        ("client_secret", GEMINI_CLIENT_SECRET),
-        ("scope", GEMINI_SCOPES),
-    ]);
-    let Some((host, path)) = split_https_url(GEMINI_TOKEN_URL) else {
-        return Err(RefreshOutcome::Unavailable);
-    };
-    let parsed = match parse_token_response(post_form(host, path, &form, &[])) {
-        Ok(Some(parsed)) => parsed,
-        Ok(None) => return Err(RefreshOutcome::Dead),
-        Err(_) => return Err(RefreshOutcome::Unavailable),
-    };
-    let Some(access_token) = parsed
-        .get("access_token")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-    else {
-        return Err(RefreshOutcome::Unavailable);
-    };
-    let refresh_token = parsed
-        .get("refresh_token")
-        .and_then(Value::as_str)
-        .map_or_else(|| credential.refresh_token.clone(), str::to_string);
-    let expires_at = now_unix()
-        + parsed
-            .get("expires_in")
-            .and_then(Value::as_u64)
-            .filter(|secs| (60..=86_400).contains(secs))
-            .map_or(3600, |secs| i64::try_from(secs).unwrap_or(3600));
-    Ok(GeminiCredential {
-        access_token,
-        refresh_token,
-        expires_at,
-        project_id: credential.project_id.clone(),
-        tier_id: credential.tier_id.clone(),
-        plan_name: credential.plan_name.clone(),
-    })
-}
-
-/// 刷新結果：權杖已死（要刪除憑證）或暫時無法使用（保留憑證）。
-#[derive(Debug, PartialEq, Eq)]
-enum RefreshOutcome {
-    /// 重新整理被拒（`invalid_grant`）：本機憑證已失效。
-    Dead,
-    /// 網路或其他錯誤：保留憑證，稍後再試。
-    Unavailable,
-}
-
-/// 取得可用權杖時的狀態。
-enum TokenState<T> {
-    /// 尚未連線（沒有憑證）。
-    NotConnected,
-    /// 可直接使用的權杖。
-    Ready(T),
-    /// 重新整理失敗且權杖已死。
-    Dead,
-    /// 重新整理失敗但只是暫時性問題。
-    Unavailable,
-}
-
-/// 取得可用的 Codex 權杖（必要時刷新）。
-fn codex_token(data_dir: &Path) -> TokenState<CodexCredential> {
-    match load_credential::<CodexCredential>(data_dir, "ai-codex") {
-        None => TokenState::NotConnected,
-        Some(credential) => {
-            if credential.expires_at > now_unix() + TOKEN_MARGIN_SECS {
-                return TokenState::Ready(credential);
-            }
-            match refresh_codex(&credential) {
-                Ok(fresh) => {
-                    let _ = save_credential(data_dir, "ai-codex", &fresh);
-                    TokenState::Ready(fresh)
-                }
-                Err(RefreshOutcome::Dead) => TokenState::Dead,
-                Err(_) => TokenState::Unavailable,
-            }
-        }
-    }
-}
-
-/// 取得可用的 Claude 權杖（必要時刷新）。
-fn claude_token(data_dir: &Path) -> TokenState<ClaudeCredential> {
-    match load_credential::<ClaudeCredential>(data_dir, "ai-claude") {
-        None => TokenState::NotConnected,
-        Some(credential) => {
-            if credential.expires_at > now_unix() + TOKEN_MARGIN_SECS {
-                return TokenState::Ready(credential);
-            }
-            match refresh_claude(&credential) {
-                Ok(fresh) => {
-                    let _ = save_credential(data_dir, "ai-claude", &fresh);
-                    TokenState::Ready(fresh)
-                }
-                Err(RefreshOutcome::Dead) => TokenState::Dead,
-                Err(_) => TokenState::Unavailable,
-            }
-        }
-    }
-}
-
-/// 取得可用的 Gemini（Antigravity）權杖（必要時刷新）。
-fn gemini_token(data_dir: &Path) -> TokenState<GeminiCredential> {
-    match load_credential::<GeminiCredential>(data_dir, "ai-gemini") {
-        None => TokenState::NotConnected,
-        Some(credential) => {
-            if credential.expires_at > now_unix() + TOKEN_MARGIN_SECS {
-                return TokenState::Ready(credential);
-            }
-            match refresh_gemini(&credential) {
-                Ok(fresh) => {
-                    let _ = save_credential(data_dir, "ai-gemini", &fresh);
-                    TokenState::Ready(fresh)
-                }
-                Err(RefreshOutcome::Dead) => TokenState::Dead,
-                Err(_) => TokenState::Unavailable,
-            }
-        }
-    }
-}
-
-/// 取得 `OpenRouter` 憑證。API 金鑰不會過期：一律可直接使用。
-fn openrouter_credential(data_dir: &Path) -> TokenState<OpenRouterCredential> {
-    match load_credential::<OpenRouterCredential>(data_dir, "ai-openrouter") {
-        None => TokenState::NotConnected,
-        Some(credential) => TokenState::Ready(credential),
-    }
-}
-
 /// 單一供應商的抓取結果。
 enum FetchOutcome {
     /// 尚未連線或權杖已死。
@@ -1723,14 +1177,19 @@ enum FetchOutcome {
     Later,
 }
 
-/// 以識別碼抓取用量：有獨立檔案的服務交給 [`ai`]。
+/// 以識別碼抓取用量。
 fn fetch_by_id(id: &str, data_dir: &Path) -> FetchOutcome {
     if let Some(connector) = ai::find(id) {
         return ai::fetch(connector, data_dir);
     }
     Provider::from_arg(id).map_or_else(
         || FetchOutcome::Err("未知的供應商".to_string()),
-        |provider| fetch_provider(provider, data_dir),
+        |provider| match provider {
+            Provider::Codex => ai::fetch(&ai::codex::Codex, data_dir),
+            Provider::Claude => ai::fetch(&ai::claude::Claude, data_dir),
+            Provider::Gemini => ai::fetch(&ai::antigravity::Antigravity, data_dir),
+            Provider::OpenRouter => ai::fetch(&ai::openrouter::OpenRouter, data_dir),
+        },
     )
 }
 
@@ -1741,191 +1200,6 @@ fn login_by_id(id: &str, data_dir: &Path) -> Result<(), String> {
     }
     let provider = Provider::from_arg(id).ok_or("未知的供應商")?;
     run_login(provider, data_dir)
-}
-
-/// 抓取指定供應商的用量。
-fn fetch_provider(provider: Provider, data_dir: &Path) -> FetchOutcome {
-    match provider {
-        Provider::Codex => fetch_codex(data_dir),
-        Provider::Claude => fetch_claude(data_dir),
-        Provider::Gemini => fetch_gemini(data_dir),
-        Provider::OpenRouter => fetch_openrouter(data_dir),
-    }
-}
-
-/// Codex：取得權杖後呼叫用量端點；401／403 時強制刷新一次再試。
-fn fetch_codex(data_dir: &Path) -> FetchOutcome {
-    let mut credential = match codex_token(data_dir) {
-        TokenState::NotConnected => return FetchOutcome::SignedOut,
-        TokenState::Ready(credential) => credential,
-        TokenState::Dead => {
-            delete_credential(data_dir, "ai-codex");
-            return FetchOutcome::SignedOut;
-        }
-        TokenState::Unavailable => return FetchOutcome::Err("暫時無法連線".to_string()),
-    };
-    match request_codex_usage(&credential.access_token, &credential.account_id) {
-        UsageHttp::Ok(body) => match parse_wham_usage(&body) {
-            Some(snapshot) => FetchOutcome::Ok(snapshot),
-            None => FetchOutcome::Err("用量回應無法解析".to_string()),
-        },
-        UsageHttp::Unauthorized => {
-            credential.expires_at = 0;
-            match refresh_codex(&credential) {
-                Ok(fresh) => {
-                    let _ = save_credential(data_dir, "ai-codex", &fresh);
-                    match request_codex_usage(&fresh.access_token, &fresh.account_id) {
-                        UsageHttp::Ok(body) => match parse_wham_usage(&body) {
-                            Some(snapshot) => FetchOutcome::Ok(snapshot),
-                            None => FetchOutcome::Err("用量回應無法解析".to_string()),
-                        },
-                        UsageHttp::Unauthorized => {
-                            delete_credential(data_dir, "ai-codex");
-                            FetchOutcome::SignedOut
-                        }
-                        UsageHttp::Failed(error) => FetchOutcome::Err(error),
-                    }
-                }
-                Err(RefreshOutcome::Dead) => {
-                    delete_credential(data_dir, "ai-codex");
-                    FetchOutcome::SignedOut
-                }
-                Err(RefreshOutcome::Unavailable) => FetchOutcome::Err("暫時無法連線".to_string()),
-            }
-        }
-        UsageHttp::Failed(error) => FetchOutcome::Err(error),
-    }
-}
-
-/// Claude：取得權杖後呼叫用量端點；401／403 時強制刷新一次再試。
-fn fetch_claude(data_dir: &Path) -> FetchOutcome {
-    let mut credential = match claude_token(data_dir) {
-        TokenState::NotConnected => return FetchOutcome::SignedOut,
-        TokenState::Ready(credential) => credential,
-        TokenState::Dead => {
-            delete_credential(data_dir, "ai-claude");
-            return FetchOutcome::SignedOut;
-        }
-        TokenState::Unavailable => return FetchOutcome::Err("暫時無法連線".to_string()),
-    };
-    match request_claude_usage(&credential.access_token) {
-        UsageHttp::Ok(body) => match parse_claude_usage(&body) {
-            Some(snapshot) => FetchOutcome::Ok(snapshot),
-            None => FetchOutcome::Err("用量回應無法解析".to_string()),
-        },
-        UsageHttp::Unauthorized => {
-            credential.expires_at = 0;
-            match refresh_claude(&credential) {
-                Ok(fresh) => {
-                    let _ = save_credential(data_dir, "ai-claude", &fresh);
-                    match request_claude_usage(&fresh.access_token) {
-                        UsageHttp::Ok(body) => match parse_claude_usage(&body) {
-                            Some(snapshot) => FetchOutcome::Ok(snapshot),
-                            None => FetchOutcome::Err("用量回應無法解析".to_string()),
-                        },
-                        UsageHttp::Unauthorized => {
-                            delete_credential(data_dir, "ai-claude");
-                            FetchOutcome::SignedOut
-                        }
-                        UsageHttp::Failed(error) => FetchOutcome::Err(error),
-                    }
-                }
-                Err(RefreshOutcome::Dead) => {
-                    delete_credential(data_dir, "ai-claude");
-                    FetchOutcome::SignedOut
-                }
-                Err(RefreshOutcome::Unavailable) => FetchOutcome::Err("暫時無法連線".to_string()),
-            }
-        }
-        UsageHttp::Failed(error) => FetchOutcome::Err(error),
-    }
-}
-
-/// Gemini（Antigravity）：取得權杖後呼叫配額摘要；401／403 時強制刷新一次再試。
-/// 憑證缺少專案識別碼時先盡力開通（登入時開通失敗的補救路徑）。
-fn fetch_gemini(data_dir: &Path) -> FetchOutcome {
-    let mut credential = match gemini_token(data_dir) {
-        TokenState::NotConnected => return FetchOutcome::SignedOut,
-        TokenState::Ready(credential) => credential,
-        TokenState::Dead => {
-            delete_credential(data_dir, "ai-gemini");
-            return FetchOutcome::SignedOut;
-        }
-        TokenState::Unavailable => return FetchOutcome::Err("暫時無法連線".to_string()),
-    };
-    if credential.project_id.is_empty() {
-        let account = antigravity_onboard(&credential.access_token);
-        if !account.project_id.is_empty() {
-            credential.project_id = account.project_id;
-            credential.tier_id = account.tier_id;
-            credential.plan_name = account.plan_name;
-            let _ = save_credential(data_dir, "ai-gemini", &credential);
-        }
-    }
-    match request_gemini_usage(&credential.access_token, &credential.project_id) {
-        UsageHttp::Ok(body) => match parse_antigravity_usage(&body) {
-            Some(snapshot) => FetchOutcome::Ok(snapshot.with_plan(&credential.plan_name)),
-            None => FetchOutcome::Err("用量回應無法解析".to_string()),
-        },
-        UsageHttp::Unauthorized => {
-            credential.expires_at = 0;
-            match refresh_gemini(&credential) {
-                Ok(fresh) => {
-                    let _ = save_credential(data_dir, "ai-gemini", &fresh);
-                    match request_gemini_usage(&fresh.access_token, &fresh.project_id) {
-                        UsageHttp::Ok(body) => match parse_antigravity_usage(&body) {
-                            Some(snapshot) => {
-                                FetchOutcome::Ok(snapshot.with_plan(&credential.plan_name))
-                            }
-                            None => FetchOutcome::Err("用量回應無法解析".to_string()),
-                        },
-                        UsageHttp::Unauthorized => {
-                            delete_credential(data_dir, "ai-gemini");
-                            FetchOutcome::SignedOut
-                        }
-                        UsageHttp::Failed(error) => FetchOutcome::Err(error),
-                    }
-                }
-                Err(RefreshOutcome::Dead) => {
-                    delete_credential(data_dir, "ai-gemini");
-                    FetchOutcome::SignedOut
-                }
-                Err(RefreshOutcome::Unavailable) => FetchOutcome::Err("暫時無法連線".to_string()),
-            }
-        }
-        UsageHttp::Failed(error) => FetchOutcome::Err(error),
-    }
-}
-
-/// OpenRouter：讀取帳戶點數。金鑰不會過期：403（例如管理員範圍的金鑰讀不到
-/// 點數）時退回目前金鑰的預算端點；金鑰本身失效時刪除憑證。
-fn fetch_openrouter(data_dir: &Path) -> FetchOutcome {
-    let credential = match openrouter_credential(data_dir) {
-        TokenState::NotConnected => return FetchOutcome::SignedOut,
-        TokenState::Ready(credential) => credential,
-        TokenState::Dead | TokenState::Unavailable => {
-            return FetchOutcome::Err("暫時無法連線".to_string());
-        }
-    };
-    match request_openrouter_credits(&credential.api_key) {
-        UsageHttp::Ok(body) => match parse_openrouter_credits(&body) {
-            Some(snapshot) => FetchOutcome::Ok(snapshot),
-            None => FetchOutcome::Err("用量回應無法解析".to_string()),
-        },
-        UsageHttp::Unauthorized | UsageHttp::Failed(_) => {
-            match request_openrouter_key(&credential.api_key) {
-                UsageHttp::Ok(body) => match parse_openrouter_key(&body) {
-                    Some(snapshot) => FetchOutcome::Ok(snapshot),
-                    None => FetchOutcome::Err("用量回應無法解析".to_string()),
-                },
-                UsageHttp::Unauthorized => {
-                    delete_credential(data_dir, "ai-openrouter");
-                    FetchOutcome::SignedOut
-                }
-                UsageHttp::Failed(error) => FetchOutcome::Err(error),
-            }
-        }
-    }
 }
 
 /// 把動作路徑解析成工作。
@@ -2117,81 +1391,106 @@ fn fetch_allowed_now() -> bool {
     true
 }
 
-/// 登出：刪除本機憑證；Codex 另盡力向撤銷端點作廢權杖（最佳 efforts）。
+/// 登出：刪除本機憑證，再盡力向有提供撤銷端點的服務作廢權杖。
+///
+/// 不必等進行中的抓取或登入：它們之後不會把權杖寫回來（見 [`secret_store::Claim`]）。
+///
+/// # Errors
+/// 不認得的服務，或有憑證刪不掉（其他服務仍會繼續登出）。
 pub(crate) fn logout(target: &str, data_dir: &Path) -> Result<(), String> {
-    let codex = load_credential::<CodexCredential>(data_dir, "ai-codex");
-    if matches!(target, "all" | "codex") {
-        delete_credential(data_dir, "ai-codex");
-        if let Some(credential) = codex.as_ref() {
-            revoke_codex_session(credential);
+    let mut results = Vec::new();
+    for provider in [
+        Provider::Codex,
+        Provider::Claude,
+        Provider::Gemini,
+        Provider::OpenRouter,
+    ] {
+        if target != "all" && Provider::from_arg(target) != Some(provider) {
+            continue;
+        }
+        // Claude 沒有撤銷端點、Google 的屬選用、OpenRouter 的金鑰在網站上管理：只刪除本機憑證
+        results.push(match provider {
+            Provider::Codex => ai::sign_out(&ai::codex::Codex, data_dir),
+            Provider::Claude => ai::sign_out(&ai::claude::Claude, data_dir),
+            Provider::Gemini => ai::sign_out(&ai::antigravity::Antigravity, data_dir),
+            Provider::OpenRouter => ai::sign_out(&ai::openrouter::OpenRouter, data_dir),
+        });
+    }
+    results.extend(ai::matching(target).map(|c| ai::sign_out(c, data_dir)));
+    if results.is_empty() {
+        return Err(format!("未知的供應商: {target}"));
+    }
+    results.into_iter().collect()
+}
+
+/// 登出，並把已經沒有憑證的服務在快取中標記為登出（卡片不再顯示上一次的用量）。
+fn sign_out(target: &str, data_dir: &Path) -> Result<(), String> {
+    let result = logout(target, data_dir);
+    for name in provider_ids().filter(|name| target == "all" || *name == target) {
+        if !has_credential(name, data_dir) {
+            record(data_dir, name, &FetchOutcome::SignedOut);
         }
     }
-    if matches!(target, "all" | "claude") {
-        // Claude 沒有文件化的撤銷端點：只刪除本機憑證。
-        delete_credential(data_dir, "ai-claude");
-    }
-    if matches!(target, "all" | "gemini") {
-        // Google 的撤銷端點屬選用：只刪除本機憑證。
-        delete_credential(data_dir, "ai-gemini");
-    }
-    if matches!(target, "all" | "openrouter") {
-        // OpenRouter 的金鑰在網站上管理：只刪除本機憑證。
-        delete_credential(data_dir, "ai-openrouter");
-    }
-    let others: Vec<_> = ai::matching(target).collect();
-    for connector in &others {
-        ai::sign_out(*connector, data_dir);
-    }
-    if !others.is_empty() || matches!(target, "codex" | "claude" | "gemini" | "openrouter") {
-        Ok(())
+    result
+}
+
+/// 用量快取的鎖：登出不必等抓取結束，兩者可能同時更新快取。
+static CACHE_LOCK: Mutex<()> = Mutex::new(());
+
+/// 把一次抓取或登出的結果寫進快取；已經登出的服務不會再寫回用量。
+fn record(data_dir: &Path, provider: &str, outcome: &FetchOutcome) {
+    let _cache = CACHE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let late = matches!(outcome, FetchOutcome::Ok(_) | FetchOutcome::Err(_))
+        && !has_credential(provider, data_dir);
+    let outcome = if late {
+        &FetchOutcome::SignedOut
     } else {
-        Err(format!("未知的供應商: {target}"))
+        outcome
+    };
+    if let Err(err) = update_cache(data_dir, provider, outcome) {
+        tracing::warn!(provider, error = %err, "用量快取沒有寫入");
     }
 }
 
-/// 向 `OpenAI` discovery 端點讀取指定欄位（取不到時回傳 `None`，不影響主流程）。
-fn discovery_value(key: &str) -> Option<String> {
-    let (host, path) = split_https_url(CODEX_DISCOVERY_URL)?;
-    match get_json(host, path, &[("Accept", "application/json")]) {
-        UsageHttp::Ok(body) => serde_json::from_str::<Value>(&body)
-            .ok()?
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        _ => None,
+/// 抓取一個服務並記錄結果；回傳是否失敗。
+fn refresh_usage(provider: &str, data_dir: &Path) -> bool {
+    let outcome = fetch_by_id(provider, data_dir);
+    record(data_dir, provider, &outcome);
+    match &outcome {
+        FetchOutcome::Err(error) => {
+            // 錯誤文字只有固定說明、狀態碼與認得的代碼（見 `ai` 模組）
+            tracing::info!(provider, %error, "用量沒有更新");
+            let refused = error.starts_with(REFUSED).then_some(FETCH_REFUSED);
+            crate::accounts::ai_fetch_refused(provider, refused);
+            true
+        }
+        FetchOutcome::Later => false,
+        FetchOutcome::Ok(_) | FetchOutcome::SignedOut => {
+            crate::accounts::ai_fetch_refused(provider, None);
+            false
+        }
     }
-}
-
-/// 作廢 Codex 的刷新權杖（網路失敗不影響本機登出）。
-fn revoke_codex_session(credential: &CodexCredential) {
-    let Some(endpoint) = discovery_value("revocation_endpoint") else {
-        return;
-    };
-    let Some((host, path)) = split_https_url(&endpoint) else {
-        return;
-    };
-    let form = form_encode(&[
-        ("token", &credential.refresh_token),
-        ("token_type_hint", "refresh_token"),
-        ("client_id", &credential.client_id),
-    ]);
-    let _ = post_form(host, path, &form, &[]);
 }
 
 /// 更新 `ai-usage.json` 快取中指定供應商的鍵（保留其他鍵）。
 ///
 /// 更新失敗時只改狀態與錯誤說明：上一次的數值與更新時間都保留，重新啟動後仍能顯示為上次結果。
-fn update_cache(data_dir: &Path, provider: &str, outcome: &FetchOutcome) {
+fn update_cache(data_dir: &Path, provider: &str, outcome: &FetchOutcome) -> std::io::Result<()> {
     if matches!(outcome, FetchOutcome::Later) {
-        return;
+        return Ok(());
     }
     let path = data_dir.join(CACHE_FILE);
     let mut cache: Value = std::fs::read_to_string(&path)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    if !cache.is_object() {
+        cache = Value::Object(serde_json::Map::new());
+    }
     let Some(obj) = cache.as_object_mut() else {
-        return;
+        return Ok(());
     };
     let key = |suffix: &str| format!("{provider}_{suffix}");
     obj.remove(&key("error"));
@@ -2268,16 +1567,14 @@ fn update_cache(data_dir: &Path, provider: &str, outcome: &FetchOutcome) {
             obj.insert(key("error"), Value::from(error.as_str()));
         }
     }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(&path, serde_json::to_vec_pretty(&cache).unwrap_or_default());
+    let text = serde_json::to_vec_pretty(&cache)?;
+    deskkit_common::atomic_file::write_atomic(&path, &text, false).map(|_| ())
 }
 
 /// 登入成功後：同步抓取全部供應商並更新快取。
 fn record_fetch(data_dir: &Path) {
     for provider in provider_ids() {
-        update_cache(data_dir, provider, &fetch_by_id(provider, data_dir));
+        let _ = refresh_usage(provider, data_dir);
     }
 }
 
@@ -2292,32 +1589,21 @@ fn run_job(job: &Job, data_dir: &Path) -> &'static str {
             Err(error) if error == LOGIN_CANCELLED => "ok",
             Err(error) => {
                 tracing::warn!(provider, %error, "登入未完成");
+                if error.starts_with(REFUSED) {
+                    crate::accounts::ai_sign_in_refused(LOGIN_REFUSED);
+                }
                 "failed"
             }
         },
-        Job::Logout(target) => {
-            if logout(target, data_dir).is_ok() {
-                // 立即把受影響供應商在快取中標記為已登出：
-                // 否則卡片會持續把上一次用量當成新鮮資料顯示到下一次抓取為止。
-                for name in provider_ids() {
-                    if *target != "all" && name != *target {
-                        continue;
-                    }
-                    update_cache(data_dir, name, &FetchOutcome::SignedOut);
-                }
-                "ok"
-            } else {
-                "failed"
-            }
-        }
+        // 平常由 `handle` 直接開始，不占用忙碌權
+        Job::Logout(target) => match sign_out(target, data_dir) {
+            Ok(()) => "ok",
+            Err(_) => "failed",
+        },
         Job::Fetch(providers) => {
             let mut failed = false;
             for provider in providers {
-                let outcome = fetch_by_id(provider, data_dir);
-                if matches!(outcome, FetchOutcome::Err(_)) {
-                    failed = true;
-                }
-                update_cache(data_dir, provider, &outcome);
+                failed |= refresh_usage(provider, data_dir);
             }
             if failed { "failed" } else { "ok" }
         }
@@ -2339,6 +1625,8 @@ pub(crate) enum Handled {
     NotMine,
     /// 屬於本模組但沒有執行
     Skipped,
+    /// 另一個登入或抓取正在進行，沒有執行
+    Busy,
     /// 已開始執行
     Started,
 }
@@ -2365,17 +1653,20 @@ pub(crate) fn handle(
         tracing::info!("這個服務要先讓使用者看過說明，沒有開始登入");
         return Handled::Skipped;
     }
+    if let Job::Logout(target) = job {
+        start_sign_out(target, ctx, tx);
+        return Handled::Started;
+    }
     // 先取得忙碌權、再蓋 60 秒節流戳記：否則工作因前一個工作仍在執行而被擱置時，
     // 節流視窗已被浪費，下一次真正能執行的抓取還得再等 60 秒
     let Some(guard) = BusyGuard::acquire() else {
-        return Handled::Skipped;
+        return Handled::Busy;
     };
     if matches!(job, Job::Fetch(_)) && !fetch_allowed_now() {
         return Handled::Skipped;
     }
-    if matches!(job, Job::Login(_)) {
-        LOGIN_CANCEL.store(false, Ordering::SeqCst);
-    }
+    // 上一次取消登入的要求不影響這次的工作（忙碌權在手上，沒有別的登入）
+    LOGIN_CANCEL.store(false, Ordering::SeqCst);
     let widget_id = ctx.instance_key.to_string();
     let data_dir = ctx.data_dir.to_path_buf();
     let tx = tx.clone();
@@ -2389,6 +1680,43 @@ pub(crate) fn handle(
         publish(&tx, &widget_id, &data_dir, host_status);
     });
     Handled::Started
+}
+
+/// 立即開始登出：不排隊，也不會因為別的工作正在進行而略過（它們之後寫不回權杖）。
+fn start_sign_out(target: &'static str, ctx: &ActionContext<'_>, tx: &Sender<LiveUpdate>) {
+    let work = SignOut {
+        target,
+        instance: ctx.instance_key.to_string(),
+        data_dir: ctx.data_dir.to_path_buf(),
+        tx: tx.clone(),
+    };
+    let tracks = crate::accounts::begin_ai_sign_out(target, ctx.widget_id);
+    let here = work.clone();
+    if !try_spawn_job("ai-sign-out", move || work.run(tracks)) {
+        // 建立不了執行緒：直接在這裡完成，不能當作沒發生
+        here.run(crate::accounts::begin_ai_sign_out(target, ctx.widget_id));
+    }
+}
+
+/// 一次登出需要的資料。
+#[derive(Clone)]
+struct SignOut {
+    target: &'static str,
+    instance: String,
+    data_dir: std::path::PathBuf,
+    tx: Sender<LiveUpdate>,
+}
+
+impl SignOut {
+    fn run(self, tracks: Vec<crate::accounts::ConnectTrack>) {
+        let result = sign_out(self.target, &self.data_dir);
+        if let Err(error) = &result {
+            tracing::warn!(service = self.target, %error, "登出沒有完成");
+        }
+        crate::accounts::end_ai_sign_out(tracks, &result, &self.data_dir);
+        let status = if result.is_ok() { "ok" } else { "failed" };
+        publish(&self.tx, &self.instance, &self.data_dir, status);
+    }
 }
 
 /// loopback 回呼請求的判定結果。
@@ -2587,6 +1915,14 @@ fn bind_loopback(provider: Provider) -> Result<(Vec<TcpListener>, u16), String> 
 /// 執行登入流程：先開本機監聽、再開預設瀏覽器，阻塞至回呼、被拒或逾時。
 fn run_login(provider: Provider, data_dir: &Path) -> Result<(), String> {
     let (listeners, port) = bind_loopback(provider)?;
+    // 開瀏覽器之前就記下：等待期間使用者登出的話，換到的權杖不保存
+    let id = match provider {
+        Provider::Codex => "codex",
+        Provider::Claude => "claude",
+        Provider::Gemini => "gemini",
+        Provider::OpenRouter => "openrouter",
+    };
+    let claim = ai::begin(id, data_dir)?;
     let state = random_base64url(16)?;
     let verifier = random_base64url(32)?;
     let challenge = code_challenge_s256(&verifier);
@@ -2640,7 +1976,8 @@ fn run_login(provider: Provider, data_dir: &Path) -> Result<(), String> {
                     // 第一次登入一定要發回正式的識別碼，否則登錄沒有完成
                     (None, None) => return Err("登入沒有完成，請重新登入".to_string()),
                 };
-                let credential = exchange_codex_code(
+                let credential = ai::codex::exchange(
+                    &ai::Link::online(ai::codex::HOSTS),
                     &code,
                     &verifier,
                     &redirect_uri,
@@ -2648,19 +1985,22 @@ fn run_login(provider: Provider, data_dir: &Path) -> Result<(), String> {
                     &nonce,
                     existing.as_ref(),
                 )?;
-                save_credential(data_dir, "ai-codex", &credential)
+                ai::keep(claim, id, &credential)
             }
             Provider::Claude => {
-                let credential = exchange_claude_code(&code, &verifier, &redirect_uri)?;
-                save_credential(data_dir, "ai-claude", &credential)
+                let link = ai::Link::online(ai::claude::HOSTS);
+                let credential = ai::claude::exchange(&link, &code, &verifier, &redirect_uri)?;
+                ai::keep(claim, id, &credential)
             }
             Provider::Gemini => {
-                let credential = exchange_gemini_code(&code, &verifier, &redirect_uri)?;
-                save_credential(data_dir, "ai-gemini", &credential)
+                let link = ai::Link::online(ai::antigravity::HOSTS);
+                let credential = ai::antigravity::exchange(&link, &code, &verifier, &redirect_uri)?;
+                ai::keep(claim, id, &credential)
             }
             Provider::OpenRouter => {
-                let credential = exchange_openrouter_code(&code, &verifier)?;
-                save_credential(data_dir, "ai-openrouter", &credential)
+                let link = ai::Link::online(ai::openrouter::HOSTS);
+                let credential = ai::openrouter::exchange(&link, &code, &verifier)?;
+                ai::keep(claim, id, &credential)
             }
         },
         CallbackOutcome::Denied | CallbackOutcome::Ignore => Err("授權被拒絕或已取消".to_string()),
@@ -2848,7 +2188,7 @@ mod tests {
             Quota::plain(balance(125_000, false), 0, None),
         ];
         let snapshot = UsageSnapshot::new(None, quotas).expect("snapshot");
-        update_cache(&dir, "kilo", &FetchOutcome::Ok(snapshot));
+        update_cache(&dir, "kilo", &FetchOutcome::Ok(snapshot)).unwrap();
         let read = || std::fs::read_to_string(dir.join(CACHE_FILE)).unwrap();
         let wire = build_live_state(&read(), "ok");
         assert!(
@@ -2860,9 +2200,9 @@ mod tests {
         assert!(!wire.contains("kimi"));
         // 限流等待中：快取完全不動
         let before = read();
-        update_cache(&dir, "kilo", &FetchOutcome::Later);
+        update_cache(&dir, "kilo", &FetchOutcome::Later).unwrap();
         assert_eq!(read(), before);
-        update_cache(&dir, "kilo", &FetchOutcome::SignedOut);
+        update_cache(&dir, "kilo", &FetchOutcome::SignedOut).unwrap();
         assert!(build_live_state(&read(), "ok").ends_with("|kilo;signed_out;"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3034,7 +2374,7 @@ mod tests {
         .unwrap();
         let read = || std::fs::read_to_string(&path).unwrap();
         // 升級後第一次更新就失敗：舊版欄位的數值與更新時間都還在
-        update_cache(&dir, "claude", &FetchOutcome::Err("離線".to_string()));
+        update_cache(&dir, "claude", &FetchOutcome::Err("離線".to_string())).unwrap();
         let wire = build_live_state(&read(), "failed");
         assert!(wire.starts_with("v2|failed|5|"), "{wire}");
         assert!(wire.contains("|claude;error;;,18000,3,|"), "{wire}");
@@ -3043,8 +2383,8 @@ mod tests {
             plan: Some("ChatGPT Free".to_string()),
             quotas: vec![Quota::plain(Window::Seconds(2_592_000), 40, Some(77))],
         };
-        update_cache(&dir, "codex", &FetchOutcome::Ok(snapshot));
-        update_cache(&dir, "codex", &FetchOutcome::Err("離線".to_string()));
+        update_cache(&dir, "codex", &FetchOutcome::Ok(snapshot)).unwrap();
+        update_cache(&dir, "codex", &FetchOutcome::Err("離線".to_string())).unwrap();
         let wire = build_live_state(&read(), "failed");
         assert!(
             wire.contains("|codex;error;ChatGPT Free;,2592000,40,77|"),
@@ -3058,7 +2398,7 @@ mod tests {
                 Quota::plain(Window::Seconds(ONE_WEEK), 2, Some(9)),
             ],
         };
-        update_cache(&dir, "claude", &FetchOutcome::Ok(weekly));
+        update_cache(&dir, "claude", &FetchOutcome::Ok(weekly)).unwrap();
         let cache: Value = serde_json::from_str(&read()).unwrap();
         assert_eq!(cache["claude_session"], 1);
         assert_eq!(cache["claude_weekly"], 2);
@@ -3066,7 +2406,7 @@ mod tests {
         assert_eq!(cache["note"], "keep");
         assert!(cache["updated_at"].as_u64().unwrap() > 5);
 
-        update_cache(&dir, "codex", &FetchOutcome::SignedOut);
+        update_cache(&dir, "codex", &FetchOutcome::SignedOut).unwrap();
         assert!(!read().contains("codex_quotas") && !read().contains("codex_plan"));
         assert!(build_live_state(&read(), "ok").contains("|codex;signed_out;|"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3134,6 +2474,38 @@ mod tests {
         assert!(update.value.contains("|claude;signed_out;"));
         assert!(update.value.contains("|gemini;signed_out;"));
         assert!(update.value.contains("|openrouter;signed_out;"));
+
+        // 別的工作正在進行：登入與更新不開始並說明是忙碌；登出立即完成，不排隊也不會不見
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let busy = loop {
+            if let Some(guard) = BusyGuard::acquire() {
+                break guard;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        secret_store::save(&dir, "ai-openrouter", r#"{"api_key":"fake"}"#).unwrap();
+        let path = "ai/login?openrouter";
+        assert!(BusyGuard::acquire().is_none());
+        assert!(
+            JOB_BUSY.load(Ordering::SeqCst),
+            "沒佔用到的人不能釋放別人的"
+        );
+        assert_eq!(super::handle(path, &ctx, &tx, true), Handled::Busy);
+        assert_eq!(super::handle("ai/fetch", &ctx, &tx, false), Handled::Busy);
+        assert!(rx.try_recv().is_err());
+        assert!(handle("ai/logout?openrouter", &ctx, &tx));
+        let update = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(update.value.contains("|openrouter;signed_out;"));
+        assert!(!has_credential("openrouter", &dir));
+        // 進行中的抓取之後才寫入：不會再變回有用量
+        let late = UsageSnapshot::new(None, vec![Quota::plain(Window::Credits, 3, None)]);
+        record(&dir, "openrouter", &FetchOutcome::Ok(late.unwrap()));
+        assert_eq!(
+            cached_status("openrouter", &dir).as_deref(),
+            Some("signed_out")
+        );
+        drop(busy);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3438,29 +2810,16 @@ mod tests {
         let now = now_unix();
         let value =
             serde_json::json!({"access_token": "at", "refresh_token": "rt", "expires_in": 3600});
-        let (at, rt, expires_at) = token_set_from_value(&value).unwrap();
+        let (at, rt, expires_at) = token_set_from_value(&value, now).unwrap();
         assert_eq!(at, "at");
         assert_eq!(rt, "rt");
         assert!((expires_at - now - 3600).abs() <= 5);
         // 超出合理範圍的 expires_in 退回一小時
         let odd = serde_json::json!({"access_token": "at", "refresh_token": "rt", "expires_in": 5});
-        let (_, _, expires_at) = token_set_from_value(&odd).unwrap();
+        let (_, _, expires_at) = token_set_from_value(&odd, now).unwrap();
         assert!((expires_at - now - 3600).abs() <= 5);
         // 缺少 refresh_token：None
-        assert!(token_set_from_value(&serde_json::json!({"access_token": "at"})).is_none());
-    }
-
-    #[test]
-    fn parse_token_response_maps_invalid_grant_to_dead() {
-        let ok = UsageHttp::Ok(r#"{"access_token":"at","refresh_token":"rt"}"#.to_string());
-        assert!(parse_token_response(ok).unwrap().is_some());
-        let dead = UsageHttp::Failed("HTTP 400: invalid_grant".to_string());
-        assert!(parse_token_response(dead).unwrap().is_none());
-        let other = UsageHttp::Failed("HTTP 500: boom".to_string());
-        assert!(parse_token_response(other).is_err());
-        assert!(parse_token_response(UsageHttp::Unauthorized).is_err());
-        let missing = UsageHttp::Ok(r#"{"refresh_token":"rt"}"#.to_string());
-        assert!(parse_token_response(missing).is_err());
+        assert!(token_set_from_value(&serde_json::json!({"access_token": "at"}), now).is_none());
     }
 
     #[test]
@@ -3499,7 +2858,8 @@ mod tests {
         assert!(url.contains(&format!("client_id={GEMINI_CLIENT_ID}&")));
         assert!(url.contains("response_type=code"));
         assert!(url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Foauth2callback"));
-        assert!(url.contains("scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform"));
+        // 只要求 Code Assist 需要的範圍
+        assert!(url.contains("scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform&"));
         assert!(url.contains("state=state1"));
         assert!(url.contains("code_challenge=challenge1"));
         assert!(url.contains("code_challenge_method=S256"));

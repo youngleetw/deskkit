@@ -615,10 +615,12 @@ impl Job {
     }
 
     fn disconnect(&self, provider: Provider, leaving: ConnectTrack) {
-        oauth::disconnect(&self.widget_id, provider, &self.data_dir);
-        drop(leaving);
-        accounts::record_disconnect(Account::from_oauth(provider), &self.widget_id);
-        let done = format!("{} 日曆已中斷連結", provider.label());
+        let removed = oauth::disconnect(&self.widget_id, provider, &self.data_dir);
+        accounts::end_disconnect(leaving, &removed);
+        let done = match removed {
+            Ok(()) => format!("{} 日曆已中斷連結", provider.label()),
+            Err(_) => accounts::DISCONNECT_FAILED.to_string(),
+        };
         self.send_account(false, false, Some(&done));
         self.sync();
     }

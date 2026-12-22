@@ -1,13 +1,17 @@
-//! 其他 AI 服務的連結：每個服務一個檔案，都只實作 [`Connector`]。
+//! AI 服務的連結：每個服務一個檔案，實作 [`Connector`]；最早的四個服務（ChatGPT／Codex、Claude、
+//! Google Antigravity、`OpenRouter`）保留原本的憑證格式，實作 [`Service`]。
 //!
 //! 這裡集中所有服務共用的規則，個別檔案不能放寬：
 //! - 只連到 [`Connector::hosts`] 列出的主機（轉址的每一跳也一樣），只做登入、更新權杖與讀取用量。
-//! - `User-Agent` 一律誠實寫 `DeskKit`；不送出其他程式的版本、裝置或用戶端標頭。
+//! - `User-Agent` 一律誠實寫 `DeskKit`；不送出其他程式的名稱、版本、平台或用戶端標頭。
 //! - 登入只開預設瀏覽器：本機回呼（授權碼加 PKCE），或開啟已帶入代碼的裝置授權頁。
 //! - 權杖以 DPAPI 保存為 `ai-<id>`，不寫入記錄、不放進錯誤訊息，也不會交給小工具。
-//! - 服務拒絕或限流時依 [`Backoff`] 拉長間隔，不重試也不繞過。
+//! - 服務拒絕或限流時依 [`Backoff`] 拉長間隔（遵守 `Retry-After`），不重試也不繞過。
+//! - 回應內容不保存也不記錄：錯誤只留狀態碼與 [`KNOWN_ERRORS`] 裡的代碼。
+//! - 更新權杖的寫回一律經過 [`Claim`]：途中登出的帳號不會又被寫回來。
 //!
 //! 用戶端識別碼、範圍、端點與欄位都取自各服務的官方文件或官方程式的原始碼，出處寫在各檔案開頭。
+#![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -18,22 +22,27 @@ use serde_json::Value;
 
 use super::{
     CALLBACK_TIMEOUT, CallbackOutcome, FIVE_HOURS, FetchOutcome, LOGIN_CANCEL, LOGIN_CANCELLED,
-    MAX_GROUP_CHARS, ONE_MONTH, ONE_WEEK, Quota, TOKEN_MARGIN_SECS, USAGE_MAX_BODY_BYTES,
-    UsageSnapshot, Window, base64url_decode, clean_label, code_challenge_s256, delete_credential,
-    form_encode, load_credential, now_unix, parse_iso8601_unix, percent, random_base64url,
-    save_credential, wait_for_callback,
+    MAX_GROUP_CHARS, ONE_MONTH, ONE_WEEK, Quota, REFUSED, TOKEN_MARGIN_SECS, USAGE_MAX_BODY_BYTES,
+    UsageSnapshot, Window, base64url_decode, clean_label, code_challenge_s256, days_from_civil,
+    delete_credential, form_encode, now_unix, parse_hms, parse_iso8601_unix, percent,
+    random_base64url, wait_for_callback,
 };
 use crate::http::{self, HttpRequest};
+use crate::secret_store::{Claim, CommitError};
 
+pub(super) mod antigravity;
+pub(super) mod claude;
+pub(super) mod codex;
 mod huggingface;
 mod kilo;
 mod kimi;
 mod minimax;
 mod mistral;
 mod opencode;
+pub(super) mod openrouter;
 mod poe;
 
-/// 全部連結；是否開放由 [`deskkit_common::ai_providers`] 的 `offered` 決定。
+/// 使用 [`Session`] 的連結；是否開放由 [`deskkit_common::ai_providers`] 的 `offered` 決定。
 const CONNECTORS: [&dyn Connector; 7] = [
     &kimi::Kimi,
     &opencode::OpenCode,
@@ -81,25 +90,58 @@ pub(super) struct Session {
 /// 連線失敗的種類。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Fault {
-    /// 權杖過期或被撤銷（401、`invalid_grant`）
+    /// 登入已失效（權杖端點回報 `invalid_grant` 或 401，或沒有更新權杖的服務回 401）
     Expired,
+    /// 請求期間使用者登出，或換成了另一次登入
+    Gone,
     /// 服務拒絕這項要求（403）：權杖可能仍然有效
     Refused,
-    /// 要求太頻繁（429）
-    Limited,
+    /// 暫時不要再試；文字不含回應內容，`wait` 是服務要求的等待時間
+    Later {
+        text: String,
+        wait: Option<Duration>,
+    },
     /// 其他失敗；文字不含回應內容
     Failed(String),
     /// 請求可能已經處理，但沒有收到可用的回應
-    Lost(String),
+    Lost {
+        text: String,
+        wait: Option<Duration>,
+    },
 }
 
 impl Fault {
-    fn text(self) -> String {
+    pub(super) fn text(self) -> String {
         match self {
             Self::Expired => "登入已失效".to_string(),
-            Self::Refused => "服務拒絕這項要求".to_string(),
-            Self::Limited => "要求太頻繁，稍後再試".to_string(),
-            Self::Failed(text) | Self::Lost(text) => text,
+            Self::Gone => "登入途中已登出，請重新登入".to_string(),
+            Self::Refused => REFUSED.to_string(),
+            Self::Failed(text) | Self::Later { text, .. } | Self::Lost { text, .. } => text,
+        }
+    }
+
+    /// 要不要拉長下一次嘗試的間隔。
+    fn backs_off(&self) -> bool {
+        matches!(
+            self,
+            Self::Refused | Self::Later { .. } | Self::Lost { wait: Some(_), .. }
+        )
+    }
+
+    /// 服務要求的等待時間。
+    fn asked_wait(&self) -> Option<Duration> {
+        match self {
+            Self::Later { wait, .. } | Self::Lost { wait, .. } => *wait,
+            Self::Expired | Self::Gone | Self::Refused | Self::Failed(_) => None,
+        }
+    }
+}
+
+impl From<CommitError> for Fault {
+    fn from(err: CommitError) -> Self {
+        match err {
+            CommitError::Gone => Self::Gone,
+            CommitError::Io(text) => Self::Failed(text),
         }
     }
 }
@@ -188,6 +230,8 @@ impl<'a> Call<'a> {
 pub(super) struct Reply {
     status: u32,
     body: String,
+    /// 服務用 `Retry-After` 要求的等待時間
+    wait: Option<Duration>,
 }
 
 impl Reply {
@@ -195,37 +239,127 @@ impl Reply {
         serde_json::from_str(&self.body).ok()
     }
 
-    /// `OAuth` 錯誤代碼；只接受規格裡的字元，可以放進錯誤訊息。
-    fn oauth_error(&self) -> Option<String> {
+    /// 回應中的錯誤代碼；只認得 [`KNOWN_ERRORS`]，其他內容一律不採用。
+    fn oauth_error(&self) -> Option<&'static str> {
         let parsed = self.json()?;
-        let code = parsed.get("error")?.as_str()?;
-        let plain = |c: char| c.is_ascii_lowercase() || c == '_';
-        (!code.is_empty() && code.len() <= 40 && code.chars().all(plain)).then(|| code.to_string())
+        let error = parsed.get("error")?;
+        // 多數服務直接寫代碼；OpenAI 等服務放在物件的 `code` 或 `type`
+        [Some(error), error.get("code"), error.get("type")]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find_map(|text| KNOWN_ERRORS.into_iter().find(|known| *known == text))
     }
 
-    /// 2xx 的 JSON 內容；其他狀態換成對應的失敗（不附上回應內容）。
-    fn into_json(self) -> Result<Value, Fault> {
-        match self.status {
-            200..=299 => self.json().ok_or_else(unreadable),
+    /// 2xx 的內容；其他狀態換成對應的失敗（不附上回應內容）。
+    fn into_text(self) -> Result<String, Fault> {
+        let status = self.status;
+        match status {
+            200..=299 => Ok(self.body),
             401 => Err(Fault::Expired),
             403 => Err(Fault::Refused),
-            429 => Err(Fault::Limited),
-            other => Err(Fault::Failed(format!("HTTP {other}"))),
+            429 => Err(Fault::Later {
+                text: "要求太頻繁，稍後再試".to_string(),
+                wait: self.wait,
+            }),
+            // 其他 4xx 再送一次也不會不同；5xx 只有服務說了要等多久才拉長間隔
+            _ if self.wait.is_some() || (400..500).contains(&status) => Err(Fault::Later {
+                text: format!("HTTP {status}"),
+                wait: self.wait,
+            }),
+            _ => Err(Fault::Failed(format!("HTTP {status}"))),
         }
     }
 
-    /// 權杖端點的回應：`invalid_grant` 表示要重新登入，401／403 是用戶端被拒絕。
+    fn into_json(self) -> Result<Value, Fault> {
+        serde_json::from_str(&self.into_text()?).map_err(|_| unreadable())
+    }
+
+    /// 權杖端點的回應：只有更新權杖作廢才算登出，用戶端被拒絕等其他代碼都保留登入。
     fn into_token(self) -> Result<Value, Fault> {
-        match self.oauth_error().as_deref() {
-            Some("invalid_grant") => Err(Fault::Expired),
-            Some(code) if self.status != 429 => {
-                Err(Fault::Failed(format!("登入伺服器回報 {code}")))
+        match self.oauth_error() {
+            Some(
+                "invalid_grant"
+                | "refresh_token_expired"
+                | "refresh_token_reused"
+                | "refresh_token_invalidated",
+            ) => Err(Fault::Expired),
+            Some(code @ ("invalid_client" | "unauthorized_client" | "access_denied")) => {
+                Err(Fault::Later {
+                    text: format!("{REFUSED}（{code}）"),
+                    wait: self.wait,
+                })
             }
-            _ if self.status >= 500 => Err(Fault::Lost(format!("HTTP {}", self.status))),
+            Some(code) if self.status != 429 => {
+                let text = format!("登入伺服器回報 {code}");
+                if self.status < 500 || self.wait.is_some() {
+                    return Err(Fault::Later {
+                        text,
+                        wait: self.wait,
+                    });
+                }
+                Err(Fault::Failed(text))
+            }
+            _ if self.status >= 500 => Err(Fault::Lost {
+                text: format!("HTTP {}", self.status),
+                wait: self.wait,
+            }),
             _ => self.into_json(),
         }
     }
 }
+
+/// 可以放進訊息與記錄的錯誤代碼：`OAuth` 規格（RFC 6749、7591、8628、8707）與 `OpenAI` 更新權杖的代碼。
+const KNOWN_ERRORS: [&str; 19] = [
+    "invalid_request",
+    "invalid_client",
+    "invalid_grant",
+    "unauthorized_client",
+    "unsupported_grant_type",
+    "unsupported_response_type",
+    "invalid_scope",
+    "invalid_target",
+    "invalid_redirect_uri",
+    "invalid_client_metadata",
+    "access_denied",
+    "server_error",
+    "temporarily_unavailable",
+    "authorization_pending",
+    "slow_down",
+    "expired_token",
+    "refresh_token_expired",
+    "refresh_token_reused",
+    "refresh_token_invalidated",
+];
+
+/// 讀取 `Retry-After`（秒數或 HTTP 日期，RFC 9110 §10.2.3）；看不懂或已經過去時為 `None`。
+fn retry_wait(raw: &str, now: i64) -> Option<Duration> {
+    let raw = raw.trim();
+    let seconds = if let Ok(seconds) = raw.parse::<u64>() {
+        seconds
+    } else {
+        let parts: Vec<&str> = raw.split_whitespace().collect();
+        let [_, day, month, year, time, "GMT"] = parts[..] else {
+            return None;
+        };
+        let months = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let month = u32::try_from(months.iter().position(|m| *m == month)? + 1).ok()?;
+        let day: u32 = day.parse().ok().filter(|d| (1..=31).contains(d))?;
+        let year: i64 = year.parse().ok().filter(|y| (1970..=9999).contains(y))?;
+        let (hour, minute, second) = parse_hms(time)?;
+        let at = days_from_civil(year, month, day) * 86_400
+            + i64::from(hour) * 3600
+            + i64::from(minute) * 60
+            + i64::from(second);
+        u64::try_from(at.checked_sub(now)?).ok()?
+    };
+    (seconds > 0).then(|| Duration::from_secs(seconds.min(MAX_SERVER_WAIT)))
+}
+
+/// 服務最多可以讓 `DeskKit` 等多久（秒）：設定錯誤的標頭不會讓服務永遠不更新。
+const MAX_SERVER_WAIT: u64 = 86_400;
 
 /// 沒有收到回應。
 #[derive(Debug, Clone)]
@@ -304,6 +438,20 @@ impl<'a> Link<'a> {
         }
     }
 
+    /// 只送出請求、不開啟登入頁的連線。
+    fn requests(world: &'a dyn World, hosts: &'static [&'static str]) -> Self {
+        Self {
+            world,
+            hosts,
+            domain: "",
+        }
+    }
+
+    /// 實際連網的 [`Self::requests`]。
+    pub(super) fn online(hosts: &'static [&'static str]) -> Self {
+        Self::requests(&System, hosts)
+    }
+
     fn now(&self) -> i64 {
         self.world.now()
     }
@@ -325,12 +473,22 @@ impl<'a> Link<'a> {
             .into_json()
     }
 
+    /// 送出請求並取得 2xx 的內容。
+    fn text(&self, call: &Call<'_>) -> Result<String, Fault> {
+        self.send(call)
+            .map_err(|lost| Fault::Failed(lost.text))?
+            .into_text()
+    }
+
     /// 向權杖端點送出請求。
     fn token(&self, call: &Call<'_>) -> Result<Value, Fault> {
         match self.send(call) {
             Ok(reply) => reply.into_token(),
             Err(lost) if lost.unsent => Err(Fault::Failed(lost.text)),
-            Err(lost) => Err(Fault::Lost(lost.text)),
+            Err(lost) => Err(Fault::Lost {
+                text: lost.text,
+                wait: None,
+            }),
         }
     }
 
@@ -391,7 +549,7 @@ impl<'a> Link<'a> {
                 interval = slower;
                 continue;
             };
-            match reply.oauth_error().as_deref() {
+            match reply.oauth_error() {
                 Some("authorization_pending") => {}
                 Some("slow_down") => interval = slower,
                 Some("access_denied") => return Err("授權被拒絕或已取消".to_string()),
@@ -487,7 +645,8 @@ fn https_url(host: &str, path: &str, query: &[(&str, &str)]) -> String {
     format!("https://{host}{path}?{}", form_encode(query))
 }
 
-/// 服務拒絕或限流之後，下一次嘗試前要等的時間：15 分鐘起，每次加倍，最長 6 小時。
+/// 服務拒絕或限流之後，下一次嘗試前要等的時間：15 分鐘起，每次加倍，最長 6 小時；
+/// 服務以 `Retry-After` 要求等更久時照做。所有 AI 服務共用。
 #[derive(Debug, Default)]
 pub(super) struct Backoff(Mutex<BTreeMap<&'static str, (u32, Instant)>>);
 
@@ -508,10 +667,11 @@ impl Backoff {
             .is_some_and(|(_, until)| now < *until)
     }
 
-    fn extend(&self, id: &'static str, now: Instant) {
+    fn extend(&self, id: &'static str, now: Instant, asked: Option<Duration>) {
         let mut entries = self.entries();
         let times = entries.get(id).map_or(0, |(times, _)| *times);
-        let wait = Duration::from_secs((900_u64 << times.min(5)).min(21_600));
+        let own = Duration::from_secs((900_u64 << times.min(5)).min(21_600));
+        let wait = asked.map_or(own, |asked| own.max(asked));
         entries.insert(id, (times.saturating_add(1), now + wait));
     }
 
@@ -522,8 +682,86 @@ impl Backoff {
 
 static BACKOFF: Backoff = Backoff::new();
 
-fn secret_name(connector: &dyn Connector) -> String {
-    format!("ai-{}", connector.id())
+/// 取得用量的共用流程需要知道的事；[`Connector`] 都有這個實作。
+pub(super) trait Service {
+    /// 保存在本機的憑證
+    type Saved: Clone + PartialEq + serde::Serialize + serde::de::DeserializeOwned;
+    /// 識別碼，與對照表相同
+    fn key(&self) -> &'static str;
+    /// 可以連線的主機（完整名稱）
+    fn reach(&self) -> &'static [&'static str];
+    /// 存取權杖的到期時間（Unix 秒）；不知道或不會到期時為 0
+    fn expiry_of(&self, saved: &Self::Saved) -> i64;
+    /// 換一組權杖；沒有更新權杖時為 [`Fault::Expired`]
+    fn refresh(&self, link: &Link<'_>, saved: &Self::Saved) -> Result<Self::Saved, Fault>;
+    /// 有沒有更新權杖
+    fn refreshable(&self, saved: &Self::Saved) -> bool;
+    /// 讀取用量；可以補上憑證裡的組織或專案
+    fn read(&self, link: &Link<'_>, saved: &mut Self::Saved) -> Result<UsageSnapshot, Fault>;
+    /// 登出時通知服務作廢權杖（盡力而為）
+    fn withdraw(&self, _link: &Link<'_>, _saved: &Self::Saved) {}
+}
+
+impl Service for dyn Connector + '_ {
+    type Saved = Session;
+
+    fn key(&self) -> &'static str {
+        self.id()
+    }
+
+    fn reach(&self) -> &'static [&'static str] {
+        self.hosts()
+    }
+
+    fn expiry_of(&self, saved: &Session) -> i64 {
+        saved.expires_at
+    }
+
+    fn refresh(&self, link: &Link<'_>, saved: &Session) -> Result<Session, Fault> {
+        match self.renew(link, saved) {
+            Err(Fault::Lost { .. }) if self.renew_only_once() => Err(Fault::Expired),
+            Ok(fresh) if fresh.access.is_empty() => Err(unreadable()),
+            other => other,
+        }
+    }
+
+    fn refreshable(&self, saved: &Session) -> bool {
+        !saved.refresh.is_empty()
+    }
+
+    fn read(&self, link: &Link<'_>, saved: &mut Session) -> Result<UsageSnapshot, Fault> {
+        self.usage(link, saved)
+    }
+
+    fn withdraw(&self, link: &Link<'_>, saved: &Session) {
+        self.revoke(link, saved);
+    }
+}
+
+fn secret_name(id: &str) -> String {
+    format!("ai-{id}")
+}
+
+/// 開始一次登入；結束時以 [`keep`] 保存。
+pub(super) fn begin(id: &str, data_dir: &Path) -> Result<Claim, String> {
+    Claim::begin(data_dir, &secret_name(id)).ok_or_else(|| "憑證名稱無效".to_string())
+}
+
+/// 保存登入取得的憑證；登入途中已登出時不保存。
+pub(super) fn keep<T: serde::Serialize>(
+    mut claim: Claim,
+    id: &'static str,
+    saved: &T,
+) -> Result<(), String> {
+    write_back(&mut claim, saved).map_err(Fault::text)?;
+    BACKOFF.clear(id);
+    Ok(())
+}
+
+fn write_back<T: serde::Serialize>(claim: &mut Claim, saved: &T) -> Result<(), Fault> {
+    let text =
+        serde_json::to_string(saved).map_err(|_| Fault::Failed("登入資料無法保存".to_string()))?;
+    claim.commit(Some(&text), || {}).map_err(Fault::from)
 }
 
 /// 登入並保存權杖。
@@ -537,48 +775,63 @@ fn sign_in_with(
     data_dir: &Path,
     backoff: &Backoff,
 ) -> Result<(), String> {
+    let mut claim = begin(connector.id(), data_dir)?;
     let session = connector.sign_in(&Link::new(world, connector))?;
     if session.access.is_empty() {
         return Err("權杖回應欄位不完整".to_string());
     }
-    save_credential(data_dir, &secret_name(connector), &session)?;
+    write_back(&mut claim, &session).map_err(Fault::text)?;
     backoff.clear(connector.id());
     Ok(())
 }
 
 /// 讀取用量。
-pub(super) fn fetch(connector: &dyn Connector, data_dir: &Path) -> FetchOutcome {
-    fetch_with(connector, &System, data_dir, &BACKOFF, Instant::now())
+pub(super) fn fetch<S: Service + ?Sized>(service: &S, data_dir: &Path) -> FetchOutcome {
+    fetch_with(service, &System, data_dir, &BACKOFF, Instant::now())
 }
 
-fn fetch_with(
-    connector: &dyn Connector,
+fn fetch_with<S: Service + ?Sized>(
+    service: &S,
     world: &dyn World,
     data_dir: &Path,
     backoff: &Backoff,
     at: Instant,
 ) -> FetchOutcome {
-    let name = secret_name(connector);
-    let Some(session) = load_credential::<Session>(data_dir, &name) else {
+    let id = service.key();
+    let name = secret_name(id);
+    let opened = Claim::open(data_dir, &name)
+        .and_then(|(text, claim)| Some((serde_json::from_str(&text).ok()?, claim)));
+    let Some((saved, mut claim)) = opened else {
         return FetchOutcome::SignedOut;
     };
-    if backoff.holds(connector.id(), at) {
+    if backoff.holds(id, at) {
         return FetchOutcome::Later;
     }
-    match read_usage(connector, &Link::new(world, connector), session, data_dir) {
+    let link = Link::requests(world, service.reach());
+    let result = read_usage(service, &link, saved, &mut claim);
+    // 途中登出：不回報剛才的結果。換成另一次登入時，等下一次用新的登入取得
+    if !claim.holds() {
+        return match Claim::open(data_dir, &name) {
+            Some(_) => FetchOutcome::Later,
+            None => FetchOutcome::SignedOut,
+        };
+    }
+    match result {
         Ok(snapshot) => {
-            backoff.clear(connector.id());
+            backoff.clear(id);
             FetchOutcome::Ok(snapshot)
         }
-        // 已經更新過權杖仍被拒絕：需要重新登入，不留下沒有用的權杖
-        Err(Fault::Expired) => {
-            delete_credential(data_dir, &name);
-            backoff.clear(connector.id());
+        // 需要重新登入：不留下沒有用的權杖
+        Err(Fault::Expired | Fault::Gone) => {
+            if let Err(err) = delete_credential(data_dir, &name) {
+                tracing::warn!(service = id, error = %err, "失效的登入資料沒有刪除");
+            }
+            backoff.clear(id);
             FetchOutcome::SignedOut
         }
         Err(fault) => {
-            if matches!(fault, Fault::Refused | Fault::Limited) {
-                backoff.extend(connector.id(), at);
+            if fault.backs_off() {
+                backoff.extend(id, at, fault.asked_wait());
             }
             FetchOutcome::Err(fault.text())
         }
@@ -586,28 +839,31 @@ fn fetch_with(
 }
 
 /// 必要時先更新權杖；收到 401 時最多再更新一次。
-fn read_usage(
-    connector: &dyn Connector,
+///
+/// 剛更新的權杖仍被用量端點拒絕，不代表登入失效（權杖端點才知道）：保留登入並拉長間隔。
+fn read_usage<S: Service + ?Sized>(
+    service: &S,
     link: &Link<'_>,
-    mut session: Session,
-    data_dir: &Path,
+    mut saved: S::Saved,
+    claim: &mut Claim,
 ) -> Result<UsageSnapshot, Fault> {
-    let name = secret_name(connector);
     let mut renewed = false;
-    if session.expires_at != 0 && session.expires_at <= link.now() + TOKEN_MARGIN_SECS {
-        session = renew(connector, link, &session, data_dir)?;
+    let expires = service.expiry_of(&saved);
+    if expires != 0 && expires <= link.now() + TOKEN_MARGIN_SECS {
+        saved = renew(service, link, &saved, claim)?;
         renewed = true;
     }
     loop {
-        let before = session.clone();
-        let result = connector.usage(link, &mut session);
-        if session != before {
+        let before = saved.clone();
+        let result = service.read(link, &mut saved);
+        if saved != before {
             // 組織只是為了少查一次：存不進去下次再查
-            let _ = save_credential(data_dir, &name, &session);
+            let _ = write_back(claim, &saved);
         }
         match result {
-            Err(Fault::Expired) if !renewed => {
-                session = renew(connector, link, &session, data_dir)?;
+            Err(Fault::Expired) if renewed => return Err(Fault::Refused),
+            Err(Fault::Expired) => {
+                saved = renew(service, link, &saved, claim)?;
                 renewed = true;
             }
             other => return other,
@@ -615,40 +871,72 @@ fn read_usage(
     }
 }
 
-/// 更新權杖，保存成功後才使用（多數服務的更新權杖用過就作廢）。
-fn renew(
-    connector: &dyn Connector,
+/// 更新權杖，寫回之後才使用（多數服務的更新權杖用過就作廢）。
+fn renew<S: Service + ?Sized>(
+    service: &S,
     link: &Link<'_>,
-    session: &Session,
-    data_dir: &Path,
-) -> Result<Session, Fault> {
-    if session.refresh.is_empty() {
+    saved: &S::Saved,
+    claim: &mut Claim,
+) -> Result<S::Saved, Fault> {
+    if !service.refreshable(saved) {
         return Err(Fault::Expired);
     }
-    let fresh = match connector.renew(link, session) {
-        Err(Fault::Lost(_)) if connector.renew_only_once() => return Err(Fault::Expired),
-        other => other?,
-    };
-    if fresh.access.is_empty() {
-        return Err(unreadable());
-    }
-    save_credential(data_dir, &secret_name(connector), &fresh).map_err(Fault::Failed)?;
+    let fresh = service.refresh(link, saved)?;
+    write_back(claim, &fresh).inspect_err(|fault| {
+        // 更新途中已登出：換到的新權杖也一併作廢
+        if *fault == Fault::Gone {
+            service.withdraw(link, &fresh);
+        }
+    })?;
     Ok(fresh)
 }
 
 /// 登出：先刪除本機權杖，再盡力通知服務。
-pub(super) fn sign_out(connector: &dyn Connector, data_dir: &Path) {
-    sign_out_with(connector, &System, data_dir, &BACKOFF);
+///
+/// # Errors
+/// 本機權杖刪不掉。
+pub(super) fn sign_out<S: Service + ?Sized>(service: &S, data_dir: &Path) -> Result<(), String> {
+    sign_out_with(service, &System, data_dir, &BACKOFF)
 }
 
-fn sign_out_with(connector: &dyn Connector, world: &dyn World, data_dir: &Path, backoff: &Backoff) {
-    let name = secret_name(connector);
-    let session = load_credential::<Session>(data_dir, &name);
-    delete_credential(data_dir, &name);
-    backoff.clear(connector.id());
-    if let Some(session) = session {
-        connector.revoke(&Link::new(world, connector), &session);
+fn sign_out_with<S: Service + ?Sized>(
+    service: &S,
+    world: &dyn World,
+    data_dir: &Path,
+    backoff: &Backoff,
+) -> Result<(), String> {
+    let name = secret_name(service.key());
+    let saved = Claim::open(data_dir, &name).and_then(|(text, _)| serde_json::from_str(&text).ok());
+    let deleted = delete_credential(data_dir, &name);
+    backoff.clear(service.key());
+    if let Some(saved) = saved {
+        service.withdraw(&Link::requests(world, service.reach()), &saved);
     }
+    deleted
+}
+
+/// 每一個請求的 `User-Agent`：只說自己是 `DeskKit`。
+const USER_AGENT: &str = concat!("DeskKit/", env!("CARGO_PKG_VERSION"));
+
+/// 一次請求實際送出的本文與全部標頭。除了這裡，沒有別的地方會加上標頭。
+fn wire<'a>(call: &Call<'a>, bearer: &'a str) -> (Option<String>, Vec<(&'a str, &'a str)>) {
+    let mut headers = vec![("Accept", "application/json"), ("User-Agent", USER_AGENT)];
+    if !call.bearer.is_empty() {
+        headers.push(("Authorization", bearer));
+    }
+    let body = match call.body {
+        Body::None => None,
+        Body::Form(fields) => {
+            headers.push(("Content-Type", "application/x-www-form-urlencoded"));
+            Some(form_encode(fields))
+        }
+        Body::Json(value) => {
+            headers.push(("Content-Type", "application/json"));
+            Some(value.to_string())
+        }
+    };
+    headers.extend_from_slice(call.headers);
+    (body, headers)
 }
 
 /// 實際的網路、瀏覽器與時間。
@@ -656,29 +944,14 @@ struct System;
 
 impl World for System {
     fn send(&self, call: &Call<'_>, hosts: &[&str]) -> Result<Reply, Lost> {
-        let body = match call.body {
-            Body::None => None,
-            Body::Form(fields) => Some(("application/x-www-form-urlencoded", form_encode(fields))),
-            Body::Json(value) => Some(("application/json", value.to_string())),
-        };
         let bearer = format!("Bearer {}", call.bearer);
-        let mut headers = vec![
-            ("Accept", "application/json"),
-            ("User-Agent", concat!("DeskKit/", env!("CARGO_PKG_VERSION"))),
-        ];
-        if !call.bearer.is_empty() {
-            headers.push(("Authorization", &bearer));
-        }
-        if let Some((kind, _)) = &body {
-            headers.push(("Content-Type", kind));
-        }
-        headers.extend_from_slice(call.headers);
+        let (body, headers) = wire(call, &bearer);
         let request = HttpRequest {
             method: if body.is_some() { "POST" } else { "GET" },
             host: call.host,
             path: call.path,
             headers: &headers,
-            body: body.as_ref().map(|(_, text)| text.as_bytes()),
+            body: body.as_ref().map(String::as_bytes),
             max_body_bytes: USAGE_MAX_BODY_BYTES,
             cancel: None,
         };
@@ -686,6 +959,10 @@ impl World for System {
         http::send_bytes_allowlisted(&request, &|host| hosts.contains(&host))
             .map(|reply| Reply {
                 status: reply.status,
+                wait: reply
+                    .retry_after
+                    .as_deref()
+                    .and_then(|raw| retry_wait(raw, now_unix())),
                 body: String::from_utf8_lossy(&reply.body).into_owned(),
             })
             .map_err(|text| Lost {

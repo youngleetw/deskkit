@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use super::pkce::{base64url, code_challenge};
 use crate::calendar_sys as winapi;
 use crate::http::{self, HttpRequest, percent_encode};
-use crate::secret_store;
+use crate::secret_store::{self, Claim, CommitError};
 
 /// 等待使用者在瀏覽器完成授權的時間上限。
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
@@ -593,15 +593,19 @@ pub(crate) fn adopt_legacy_token(widget_id: &str, provider: Provider, data_dir: 
     let Some(name) = provider.secret_name(widget_id) else {
         return;
     };
+    let Some(mut claim) = Claim::begin(data_dir, &name) else {
+        return;
+    };
     let Some(legacy) = secret_store::load(data_dir, provider.legacy_secret_name()) else {
         return;
     };
-    if secret_store::load(data_dir, &name).is_none()
-        && secret_store::save(data_dir, &name, &legacy).is_err()
+    if secret_store::load(data_dir, &name).is_none() && claim.commit(Some(&legacy), || {}).is_err()
     {
         return;
     }
-    secret_store::delete(data_dir, provider.legacy_secret_name());
+    if let Err(err) = secret_store::delete(data_dir, provider.legacy_secret_name()) {
+        tracing::warn!(%err, "舊版共用權杖沒有刪除");
+    }
 }
 
 /// 指定小工具是否已為此供應商保存 refresh token。
@@ -622,6 +626,19 @@ pub(crate) fn access_token(
     client: &ClientConfig,
     data_dir: &Path,
 ) -> Result<String, AuthError> {
+    access_token_with(widget_id, provider, client, data_dir, &post_form)
+}
+
+/// 向權杖端點送出表單（主機、路徑、本文），回傳狀態碼與回應；測試以固定的回應取代。
+type PostForm<'a> = &'a dyn Fn(&str, &str, &str) -> Result<(u32, String), AuthError>;
+
+fn access_token_with(
+    widget_id: &str,
+    provider: Provider,
+    client: &ClientConfig,
+    data_dir: &Path,
+    post: PostForm<'_>,
+) -> Result<String, AuthError> {
     if let Some(token) = cached_token(widget_id, provider, client) {
         return Ok(token);
     }
@@ -637,36 +654,51 @@ pub(crate) fn access_token(
     let name = provider
         .secret_name(widget_id)
         .ok_or(AuthError::NotConnected)?;
-    let refresh = secret_store::load(data_dir, &name).ok_or(AuthError::NotConnected)?;
+    let (refresh, mut claim) = Claim::open(data_dir, &name).ok_or(AuthError::NotConnected)?;
     let (host, path) = provider.token_endpoint();
     let form = build_refresh_form(provider, client, &refresh);
-    let (status, body) = post_form(host, path, &form)?;
+    let (status, body) = post(host, path, &form)?;
     let tokens = parse_token_response(status, &body)?;
-    if let Some(rotated) = tokens.refresh_token.as_deref().filter(|t| *t != refresh) {
-        if let Err(err) = secret_store::save(data_dir, &name, rotated) {
-            // 輪替後的權杖保存失敗時，磁碟上仍是舊的 refresh token；若伺服器已使舊 token
-            // 失效，下一次換發會直接失敗（帳號變成「已中斷連結」），記錄以便除錯。
-            tracing::warn!(%err, "輪替後的 refresh token 保存失敗，舊 token 可能失效");
-        }
-    }
-    cache_token(widget_id, provider, client, &tokens);
+    let rotated = tokens.refresh_token.as_deref().filter(|t| *t != refresh);
+    // 換發期間使用者已中斷連結（或重新登入）：不寫回、不快取，也不使用這個權杖
+    claim
+        .commit(rotated, || {
+            cache_token(widget_id, provider, client, &tokens);
+        })
+        .map_err(|_| AuthError::NotConnected)?;
     Ok(tokens.access_token)
 }
 
-/// 中斷指定小工具的連結：刪除它保存的權杖（Google 另外盡力向伺服器撤銷）。
-pub(crate) fn disconnect(widget_id: &str, provider: Provider, data_dir: &Path) {
+/// 中斷指定小工具的連結：先刪除它保存的權杖，Google 再盡力向伺服器撤銷。
+///
+/// 進行中的換發或登入之後不會把權杖寫回來（見 [`Claim`]），所以不必等它們結束。
+///
+/// # Errors
+/// 權杖檔刪不掉：帳號仍是已連結。
+pub(crate) fn disconnect(
+    widget_id: &str,
+    provider: Provider,
+    data_dir: &Path,
+) -> Result<(), String> {
     let Some(name) = provider.secret_name(widget_id) else {
-        return;
+        return Ok(());
     };
-    if matches!(provider, Provider::Google | Provider::GoogleTasks) {
-        if let Some(refresh) = secret_store::load(data_dir, &name) {
-            let form = form_encode(&[("token", refresh.as_str())]);
-            let _ = post_form("oauth2.googleapis.com", "/revoke", &form);
-        }
-    }
-    secret_store::delete(data_dir, &name);
-    crate::credential_files::forget_everywhere(data_dir, provider.legacy_secret_name(), widget_id);
+    let refresh = secret_store::load(data_dir, &name);
+    // 舊名稱先刪：接手舊權杖的流程才不會在主檔刪除之後又寫回來
+    let copies = crate::credential_files::forget_everywhere(
+        data_dir,
+        provider.legacy_secret_name(),
+        widget_id,
+    );
+    let own = secret_store::delete(data_dir, &name);
     clear_cached_token(widget_id, provider);
+    if let Some(refresh) =
+        refresh.filter(|_| matches!(provider, Provider::Google | Provider::GoogleTasks))
+    {
+        let form = form_encode(&[("token", refresh.as_str())]);
+        let _ = post_form("oauth2.googleapis.com", "/revoke", &form);
+    }
+    own.and(copies)
 }
 
 /// 刪除指定小工具在本機保存的全部帳號權杖（行事曆與待辦；不連網撤銷；移除第三方套件時清理資料用）。
@@ -678,7 +710,9 @@ pub(crate) fn forget_widget_tokens(widget_id: &str, data_dir: &Path) {
         Provider::MicrosoftTodo,
     ] {
         if let Some(name) = provider.secret_name(widget_id) {
-            secret_store::delete(data_dir, &name);
+            if let Err(err) = secret_store::delete(data_dir, &name) {
+                tracing::warn!(%err, "移除小工具時帳號權杖沒有刪除");
+            }
         }
         clear_cached_token(widget_id, provider);
     }
@@ -733,6 +767,8 @@ pub(crate) fn run_connect(
     }
     let _guard = FlowGuard;
     FLOW_CANCEL.store(false, Ordering::SeqCst);
+    let claim = Claim::begin(data_dir, &secret_name)
+        .ok_or_else(|| "小工具 ID 無法用於保存權杖".to_string())?;
     let (listeners, port) = bind_loopback(provider)?;
     let redirect_uri = provider.redirect_uri(port);
     let verifier = random_token(32)?;
@@ -761,13 +797,29 @@ pub(crate) fn run_connect(
         AuthError::NeedsReconnect => "授權伺服器拒絕了用戶端設定，請檢查 ID 與密鑰".to_string(),
         _ => "換取權杖失敗，請稍後重試".to_string(),
     })?;
+    keep_tokens(claim, widget_id, provider, client, &tokens)
+}
+
+/// 保存剛登入取得的權杖；登入途中使用者已中斷連結時不保存。
+fn keep_tokens(
+    mut claim: Claim,
+    widget_id: &str,
+    provider: Provider,
+    client: &ClientConfig,
+    tokens: &TokenSet,
+) -> Result<(), String> {
     let refresh = tokens
         .refresh_token
         .as_deref()
         .ok_or_else(|| "授權伺服器未提供長期權杖".to_string())?;
-    secret_store::save(data_dir, &secret_name, refresh).map_err(|_| "無法保存權杖".to_string())?;
-    cache_token(widget_id, provider, client, &tokens);
-    Ok(())
+    claim
+        .commit(Some(refresh), || {
+            cache_token(widget_id, provider, client, tokens);
+        })
+        .map_err(|err| match err {
+            CommitError::Gone => "登入途中已中斷連結，請重新登入".to_string(),
+            CommitError::Io(_) => "無法保存權杖".to_string(),
+        })
 }
 
 #[cfg(test)]

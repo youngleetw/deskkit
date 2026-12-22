@@ -522,25 +522,29 @@ impl Job {
     fn disconnect(&self, target: Target, leaving: ConnectTrack) {
         match target {
             Target::Apple => {
-                if let Some(name) = self.apple_secret_name() {
-                    secret_store::delete(&self.data_dir, &name);
-                    crate::credential_files::forget_everywhere(
+                let removed = self.apple_secret_name().map_or(Ok(()), |name| {
+                    let copies = crate::credential_files::forget_everywhere(
                         &self.data_dir,
                         APPLE_SECRET_PREFIX,
                         &self.widget_id,
                     );
-                }
-                drop(leaving);
-                accounts::record_disconnect(Account::TodoApple, &self.widget_id);
-                let done = "iCloud 提醒事項已中斷連結";
+                    secret_store::delete(&self.data_dir, &name).and(copies)
+                });
+                accounts::end_disconnect(leaving, &removed);
+                let done = match removed {
+                    Ok(()) => "iCloud 提醒事項已中斷連結",
+                    Err(_) => accounts::DISCONNECT_FAILED,
+                };
                 self.send_account([false; 3], Some(done));
                 self.sync();
             }
             Target::Provider(provider) => {
-                oauth::disconnect(&self.widget_id, provider, &self.data_dir);
-                drop(leaving);
-                accounts::record_disconnect(Account::from_oauth(provider), &self.widget_id);
-                let done = format!("{} 待辦帳號已中斷連結", provider.label());
+                let removed = oauth::disconnect(&self.widget_id, provider, &self.data_dir);
+                accounts::end_disconnect(leaving, &removed);
+                let done = match removed {
+                    Ok(()) => format!("{} 待辦帳號已中斷連結", provider.label()),
+                    Err(_) => accounts::DISCONNECT_FAILED.to_string(),
+                };
                 self.send_account([false; 3], Some(&done));
                 self.sync();
             }

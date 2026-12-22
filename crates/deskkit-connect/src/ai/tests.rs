@@ -6,7 +6,15 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use super::antigravity::Antigravity;
+use super::claude::Claude;
+use super::codex::Codex;
+use super::openrouter::OpenRouter;
 use super::*;
+use crate::ai_login::{
+    ClaudeCredential, CodexCredential, GeminiCredential, OpenRouterCredential, load_credential,
+    save_credential,
+};
 
 const NOW: i64 = 1_797_000_000;
 /// 測試用的假權杖；任何訊息都不應出現它們。
@@ -21,6 +29,8 @@ struct Sent {
     body: String,
     bearer: String,
     headers: Vec<(String, String)>,
+    /// 實際送出的全部標頭
+    wire: Vec<(String, String)>,
 }
 
 #[derive(Default)]
@@ -33,6 +43,8 @@ struct Script {
     randoms: Cell<u32>,
     issuer: Option<String>,
     cancelled: bool,
+    /// 送出第幾個請求（從 0 起算）時插入的動作：回應送達之前執行
+    meanwhile: Option<(usize, Box<dyn Fn()>)>,
     /// 監聽時指定的連接埠
     ports: Rc<RefCell<Vec<Option<u16>>>>,
 }
@@ -42,6 +54,17 @@ fn reply(status: u32, body: &str) -> Result<Reply, Lost> {
     Ok(Reply {
         status,
         body: body.to_string(),
+        wait: None,
+    })
+}
+
+/// 附上 `Retry-After` 的回應。
+#[allow(clippy::unnecessary_wraps)] // 同上
+fn busy(status: u32, seconds: u64) -> Result<Reply, Lost> {
+    Ok(Reply {
+        status,
+        body: String::new(),
+        wait: Some(Duration::from_secs(seconds)),
     })
 }
 
@@ -104,12 +127,21 @@ impl World for Script {
             Body::Json(value) => value.to_string(),
         };
         let pair = |(k, v): &(&str, &str)| ((*k).to_string(), (*v).to_string());
+        let bearer = format!("Bearer {}", call.bearer);
+        let (sent_body, wire) = wire(call, &bearer);
+        assert_eq!(sent_body.unwrap_or_default(), body);
+        if let Some((at, act)) = &self.meanwhile {
+            if *at == self.sent.borrow().len() {
+                act();
+            }
+        }
         self.sent.borrow_mut().push(Sent {
             host: call.host.to_string(),
             path: call.path.to_string(),
             body,
             bearer: call.bearer.to_string(),
             headers: call.headers.iter().map(pair).collect(),
+            wire: wire.iter().map(pair).collect(),
         });
         self.replies
             .borrow_mut()
@@ -867,12 +899,22 @@ fn revoked_sign_ins_are_removed() {
     );
     assert!(matches!(outcome, FetchOutcome::Ok(_)));
     for replies in [
-        vec![reply(401, ""), reply(200, fresh), reply(401, "")],
         vec![reply(401, ""), reply(400, dead)],
+        vec![reply(401, ""), reply(401, dead)],
         vec![reply(401, ""), reply(401, "{}")],
     ] {
         let (outcome, kept) = run("kimi", session(), replies);
         assert!(matches!(outcome, FetchOutcome::SignedOut) && !kept);
+    }
+    // 權杖端點剛發了新的權杖，用量端點卻仍回 401；或權杖端點不接受這個用戶端：登入沒有失效
+    for replies in [
+        vec![reply(401, ""), reply(200, fresh), reply(401, "")],
+        vec![reply(401, ""), reply(401, r#"{"error":"invalid_client"}"#)],
+        vec![reply(401, ""), reply(403, "")],
+    ] {
+        let (outcome, kept) = run("kimi", session(), replies);
+        let refused = matches!(&outcome, FetchOutcome::Err(text) if text.starts_with(REFUSED));
+        assert!(refused && kept);
     }
     let no_refresh = Session {
         refresh: String::new(),
@@ -947,9 +989,15 @@ fn refusals_and_rate_limits_back_off() {
     assert!(dir.load("opencode").is_some());
     // 最長 6 小時
     for _ in 0..40 {
-        backoff.extend("opencode", start);
+        backoff.extend("opencode", start, None);
     }
     assert!(backoff.holds("opencode", at(359)) && !backoff.holds("opencode", at(361)));
+    // 服務要求更久就照做，要求更短仍用自己的間隔
+    let backoff = Backoff::new();
+    backoff.extend("kimi", start, Some(Duration::from_secs(7200)));
+    assert!(backoff.holds("kimi", at(119)) && !backoff.holds("kimi", at(121)));
+    backoff.extend("poe", start, Some(Duration::from_secs(5)));
+    assert!(backoff.holds("poe", at(14)));
 }
 
 /// 錯誤訊息只有固定文字與狀態碼：回應裡的權杖、信箱或網址都不會出現。
@@ -1000,7 +1048,10 @@ fn signing_out_deletes_the_token_first_and_revokes_when_possible() {
         let dir = Dir::new();
         dir.save(id, &session());
         let world = Script::new(replies);
-        sign_out_with(connector(id), &world, &dir.0, &Backoff::new());
+        assert_eq!(
+            sign_out_with(connector(id), &world, &dir.0, &Backoff::new()),
+            Ok(())
+        );
         world.assert_done();
         assert!(dir.load(id).is_none(), "{id}");
         assert_eq!(world.paths().last().map(String::as_str), revoked, "{id}");
@@ -1028,4 +1079,409 @@ fn every_connector_is_in_the_provider_table() {
         assert!(link.send(&Call::get("example.com", "/", ACCESS)).is_err());
         assert!(world.calls().is_empty());
     }
+}
+
+const CODEX_USAGE: &str = r#"{"plan_type":"plus","rate_limit":{
+    "primary_window":{"used_percent":12,"limit_window_seconds":18000,"reset_at":1797003600}}}"#;
+const CLAUDE_USAGE: &str =
+    r#"{"five_hour":{"utilization":12.0,"resets_at":"2026-12-24T00:00:00Z"}}"#;
+const ANTIGRAVITY_USAGE: &str = r#"{"groups":[{"displayName":"Gemini Models","buckets":[
+    {"window":"5h","remainingFraction":0.75,"resetTime":"2026-12-24T00:00:00Z"}]}]}"#;
+const OPENROUTER_USAGE: &str = r#"{"data":{"total_credits":10.0,"total_usage":2.5}}"#;
+const FRESH: &str =
+    r#"{"access_token":"new-SECRET","refresh_token":"next-SECRET","expires_in":3600}"#;
+
+/// 最早的四個服務，憑證都用舊版寫入的欄位（證明現有的登入照常有效）。
+fn save_older(dir: &Dir, expires_at: i64) {
+    let save = |id: &str, json: &str| {
+        crate::secret_store::save(&dir.0, &format!("ai-{id}"), json).expect("save");
+    };
+    let tokens = format!(
+        r#""access_token":"{ACCESS}","refresh_token":"{REFRESH}","expires_at":{expires_at}"#
+    );
+    save(
+        "codex",
+        &format!(r#"{{"client_id":"oaiapp_a","account_id":"acct",{tokens}}}"#),
+    );
+    save("claude", &format!("{{{tokens}}}"));
+    save(
+        "gemini",
+        &format!(r#"{{{tokens},"project_id":"proj","tier_id":"t"}}"#),
+    );
+    save("openrouter", &format!(r#"{{"api_key":"{ACCESS}"}}"#));
+}
+
+/// 以固定的回應抓取最早的四個服務之一。
+fn fetch_older(
+    id: &str,
+    world: &dyn World,
+    dir: &Dir,
+    backoff: &Backoff,
+    at: Instant,
+) -> FetchOutcome {
+    match id {
+        "codex" => fetch_with(&Codex, world, &dir.0, backoff, at),
+        "claude" => fetch_with(&Claude, world, &dir.0, backoff, at),
+        "gemini" => fetch_with(&Antigravity, world, &dir.0, backoff, at),
+        _ => fetch_with(&OpenRouter, world, &dir.0, backoff, at),
+    }
+}
+
+const OLDER: [(&str, &str); 4] = [
+    ("codex", CODEX_USAGE),
+    ("claude", CLAUDE_USAGE),
+    ("gemini", ANTIGRAVITY_USAGE),
+    ("openrouter", OPENROUTER_USAGE),
+];
+
+/// 每一個請求都只說自己是 `DeskKit`：標頭只有下列幾種，標頭與本文都沒有其他程式的名稱、版本或平台。
+fn assert_honest(world: &Script) {
+    for sent in world.calls() {
+        let agents: Vec<&str> = sent
+            .wire
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(agents, [concat!("DeskKit/", env!("CARGO_PKG_VERSION"))]);
+        for (name, value) in &sent.wire {
+            let known = match name.as_str() {
+                "Accept" | "User-Agent" | "Authorization" | "Content-Type" => true,
+                "anthropic-beta" => value == "oauth-2025-04-20",
+                "ChatGPT-Account-Id" => value == "acct",
+                _ => false,
+            };
+            assert!(known, "{}: {name}", sent.path);
+        }
+        let all = format!("{:?} {}", sent.wire, sent.body).to_ascii_lowercase();
+        for claim in [
+            "claude-cli",
+            "claude code",
+            "antigravity",
+            "x-client",
+            "darwin",
+            "arm64",
+            "windows",
+            "\"idetype\":9",
+        ] {
+            assert!(!all.contains(claim), "{}: {claim}", sent.path);
+        }
+    }
+}
+
+/// Claude 與 Antigravity 的登入、開通、更新與用量，以及另外兩個服務：全部誠實。
+#[test]
+fn older_services_only_ever_say_they_are_deskkit() {
+    // 登入（含第一次開通）
+    let world = Script::new([reply(200, FRESH)]);
+    let link = Link::requests(&world, claude::HOSTS);
+    let signed_in = claude::exchange(&link, "code", "verifier", "http://localhost:9/callback");
+    assert_eq!(signed_in.expect("claude").refresh_token, "next-SECRET");
+    assert_eq!(world.paths(), ["console.anthropic.com/v1/oauth/token"]);
+    assert_honest(&world);
+
+    let world = Script::new([
+        reply(200, FRESH),
+        reply(
+            200,
+            r#"{"allowedTiers":[{"id":"free-tier","isDefault":true}]}"#,
+        ),
+        reply(200, r#"{"done":false}"#),
+        reply(
+            200,
+            r#"{"done":true,"response":{"cloudaicompanionProject":{"id":"proj-1"}}}"#,
+        ),
+    ]);
+    let link = Link::requests(&world, antigravity::HOSTS);
+    let signed_in = antigravity::exchange(
+        &link,
+        "code",
+        "verifier",
+        "http://127.0.0.1:9/oauth2callback",
+    );
+    assert_eq!(signed_in.expect("antigravity").project_id, "proj-1");
+    world.assert_done();
+    assert_eq!(
+        world.paths(),
+        [
+            "oauth2.googleapis.com/token",
+            "cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+            "cloudcode-pa.googleapis.com/v1internal:onboardUser",
+            "cloudcode-pa.googleapis.com/v1internal:onboardUser",
+        ]
+    );
+    let body: Value = serde_json::from_str(&world.calls()[1].body).expect("json");
+    assert_eq!(
+        body["metadata"],
+        serde_json::json!({
+            "ideType": "IDE_UNSPECIFIED",
+            "platform": "PLATFORM_UNSPECIFIED",
+            "pluginType": "PLUGIN_UNSPECIFIED",
+        })
+    );
+    assert_honest(&world);
+
+    let world = Script::new([reply(200, r#"{"key":"sk-or-SECRET"}"#)]);
+    let link = Link::requests(&world, openrouter::HOSTS);
+    assert!(openrouter::exchange(&link, "code", "verifier").is_ok());
+    assert_honest(&world);
+
+    // 更新權杖後讀取用量；寫回的格式與舊版相同
+    let dir = Dir::new();
+    save_older(&dir, NOW + 10);
+    for (id, usage) in OLDER {
+        let mut replies = vec![reply(200, FRESH), reply(200, usage)];
+        if id == "openrouter" {
+            let _ = replies.remove(0);
+        }
+        let world = Script::new(replies);
+        let outcome = fetch_older(id, &world, &dir, &Backoff::new(), Instant::now());
+        assert!(matches!(outcome, FetchOutcome::Ok(_)), "{id}");
+        world.assert_done();
+        assert_honest(&world);
+    }
+    let codex: CodexCredential = load_credential(&dir.0, "ai-codex").expect("codex");
+    assert_eq!(
+        (codex.refresh_token.as_str(), codex.account_id.as_str()),
+        ("next-SECRET", "acct")
+    );
+    let claude: ClaudeCredential = load_credential(&dir.0, "ai-claude").expect("claude");
+    assert_eq!(claude.access_token, "new-SECRET");
+    let google: GeminiCredential = load_credential(&dir.0, "ai-gemini").expect("gemini");
+    assert_eq!(
+        (google.expires_at, google.project_id.as_str()),
+        (NOW + 3600, "proj")
+    );
+    let key: OpenRouterCredential = load_credential(&dir.0, "ai-openrouter").expect("openrouter");
+    assert_eq!(key.api_key, ACCESS);
+}
+
+/// 服務拒絕 `DeskKit`：說明原因、保留登入、只送一個請求，之後依共用的間隔不再連線。
+#[test]
+fn a_refusal_is_reported_and_not_retried() {
+    let start = Instant::now();
+    let minutes = |m: u64| start + Duration::from_secs(m * 60);
+    for (id, usage) in OLDER {
+        let dir = Dir::new();
+        save_older(&dir, NOW + 3600);
+        let backoff = Backoff::new();
+        let refused = || {
+            // OpenRouter 的第二個端點是官方的備援，不是重試
+            let times = if id == "openrouter" { 2 } else { 1 };
+            Script::new((0..times).map(|_| reply(403, r#"{"error":{"message":"refresh-SECRET"}}"#)))
+        };
+        let world = refused();
+        let outcome = fetch_older(id, &world, &dir, &backoff, start);
+        assert!(
+            matches!(&outcome, FetchOutcome::Err(text) if text == REFUSED),
+            "{id}"
+        );
+        world.assert_done();
+        let idle = Script::default();
+        let outcome = fetch_older(id, &idle, &dir, &backoff, minutes(14));
+        assert!(matches!(outcome, FetchOutcome::Later), "{id}");
+        let world = refused();
+        let _ = fetch_older(id, &world, &dir, &backoff, minutes(15));
+        world.assert_done();
+        let outcome = fetch_older(id, &idle, &dir, &backoff, minutes(44));
+        assert!(matches!(outcome, FetchOutcome::Later), "{id}");
+        assert!(crate::secret_store::load(&dir.0, &format!("ai-{id}")).is_some());
+
+        // 限流時照服務要求的時間等，而且不再送第二個請求
+        let backoff = Backoff::new();
+        let world = Script::new([busy(429, 7200)]);
+        let outcome = fetch_older(id, &world, &dir, &backoff, start);
+        assert!(matches!(outcome, FetchOutcome::Err(_)), "{id}");
+        world.assert_done();
+        let outcome = fetch_older(id, &idle, &dir, &backoff, minutes(119));
+        assert!(matches!(outcome, FetchOutcome::Later), "{id}");
+        let world = Script::new([reply(200, usage)]);
+        let outcome = fetch_older(id, &world, &dir, &backoff, minutes(121));
+        assert!(matches!(outcome, FetchOutcome::Ok(_)), "{id}");
+    }
+    // 開通被拒絕時不再接著要用量
+    let dir = Dir::new();
+    let google = GeminiCredential {
+        access_token: ACCESS.to_string(),
+        refresh_token: REFRESH.to_string(),
+        expires_at: NOW + 3600,
+        project_id: String::new(),
+        tier_id: String::new(),
+        plan_name: String::new(),
+    };
+    save_credential(&dir.0, "ai-gemini", &google).expect("save");
+    let world = Script::new([reply(403, "")]);
+    let outcome = fetch_older("gemini", &world, &dir, &Backoff::new(), start);
+    assert!(matches!(&outcome, FetchOutcome::Err(text) if text == REFUSED));
+    world.assert_done();
+}
+
+/// 權杖端點：只有更新權杖作廢才是登出；訊息只有狀態碼與認得的代碼。
+#[test]
+fn only_a_dead_refresh_token_signs_out() {
+    let answer = |status: u32, body: &str| {
+        reply(status, body)
+            .expect("reply")
+            .into_token()
+            .expect_err("an error")
+    };
+    for (status, body) in [
+        (400, r#"{"error":"invalid_grant"}"#),
+        (401, r#"{"error":"invalid_grant","error_description":"x"}"#),
+        (401, r#"{"error":{"code":"refresh_token_reused"}}"#),
+        (401, ""),
+    ] {
+        assert_eq!(answer(status, body), Fault::Expired, "{status} {body}");
+    }
+    for (status, body, text) in [
+        (
+            401,
+            r#"{"error":"invalid_client"}"#,
+            "服務拒絕了 DeskKit 的連線（invalid_client）",
+        ),
+        (403, "<html>refresh-SECRET</html>", REFUSED),
+        (400, r#"{"error":"refresh-SECRET"}"#, "HTTP 400"),
+        (400, r#"{"error":"some_new_code"}"#, "HTTP 400"),
+        (
+            400,
+            r#"{"error":"invalid_scope","error_description":"a@b.c"}"#,
+            "登入伺服器回報 invalid_scope",
+        ),
+        (502, "refresh-SECRET", "HTTP 502"),
+    ] {
+        let fault = answer(status, body);
+        assert_ne!(fault, Fault::Expired);
+        assert_eq!(fault.text(), text);
+    }
+}
+
+#[test]
+fn retry_after_accepts_seconds_and_dates() {
+    // 2026-12-24 00:00:00 UTC
+    let now = days_from_civil(2026, 12, 24) * 86_400;
+    let wait = |raw: &str| retry_wait(raw, now).map(|d| d.as_secs());
+    assert_eq!(wait(" 120 "), Some(120));
+    assert_eq!(wait("Thu, 24 Dec 2026 00:30:05 GMT"), Some(1805));
+    // 太久的壓到一天
+    assert_eq!(wait("99999999999"), Some(86_400));
+    for bad in [
+        "",
+        "0",
+        "-5",
+        "soon",
+        "1.5",
+        "Wed, 23 Dec 2026 00:00:00 GMT",
+        "Thu, 24 Dec 2026 00:30:05 PST",
+        "Thu, 99 Dec 2026 00:30:05 GMT",
+        "Thu, 24 Foo 2026 00:30:05 GMT",
+        "Thu, 24 Dec 9999999999999999999 00:00:00 GMT",
+    ] {
+        assert_eq!(wait(bad), None, "{bad}");
+    }
+    assert_eq!(
+        wait("Thu, 24 Dec 2026 4294967295:4294967295:4294967295 GMT"),
+        Some(86_400)
+    );
+}
+
+/// 更新權杖、讀取用量或登入進行到一半時登出：不寫回權杖，也不回報剛才的結果。
+#[test]
+fn signing_out_during_a_request_is_final() {
+    let sign_out = |dir: &Dir, id: &str| -> Box<dyn Fn()> {
+        let (path, id) = (dir.0.clone(), id.to_string());
+        Box::new(move || {
+            crate::ai_login::delete_credential(&path, &format!("ai-{id}")).expect("sign out");
+        })
+    };
+    // 第 0 個請求是更新權杖，第 1 個是用量
+    for at in [0, 1] {
+        for (id, usage) in OLDER {
+            if id == "openrouter" && at == 1 {
+                continue;
+            }
+            let dir = Dir::new();
+            save_older(&dir, NOW + 10);
+            let mut replies = vec![reply(200, FRESH), reply(200, usage)];
+            if id == "openrouter" {
+                let _ = replies.remove(0);
+            } else if at == 0 {
+                replies.pop();
+            }
+            if id == "codex" && at == 0 {
+                // 更新途中登出：剛換到的權杖也作廢
+                replies.push(reply(
+                    200,
+                    r#"{"revocation_endpoint":"https://auth.openai.com/oauth/revoke"}"#,
+                ));
+                replies.push(reply(200, ""));
+            }
+            let world = Script {
+                meanwhile: Some((at, sign_out(&dir, id))),
+                ..Script::new(replies)
+            };
+            let outcome = fetch_older(id, &world, &dir, &Backoff::new(), Instant::now());
+            assert!(matches!(outcome, FetchOutcome::SignedOut), "{id} {at}");
+            assert!(crate::secret_store::load(&dir.0, &format!("ai-{id}")).is_none());
+            world.assert_done();
+            if id == "codex" && at == 0 {
+                assert!(world.calls()[2].body.contains("token=next-SECRET"));
+            }
+        }
+        let dir = Dir::new();
+        dir.save(
+            "kimi",
+            &Session {
+                expires_at: 1,
+                ..session()
+            },
+        );
+        let mut replies = vec![reply(200, FRESH), reply(200, KIMI_USAGE)];
+        replies.truncate(at + 1);
+        let world = Script {
+            meanwhile: Some((at, sign_out(&dir, "kimi"))),
+            ..Script::new(replies)
+        };
+        assert!(matches!(
+            fetch_once("kimi", &world, &dir),
+            FetchOutcome::SignedOut
+        ));
+        assert!(dir.load("kimi").is_none());
+        world.assert_done();
+    }
+
+    // 更新途中換成另一次登入：保留新的登入，也不說成已登出
+    let dir = Dir::new();
+    let expiring = Session {
+        expires_at: 1,
+        ..session()
+    };
+    dir.save("kimi", &expiring);
+    let path = dir.0.clone();
+    let other = Session {
+        access: "another account".to_string(),
+        ..session()
+    };
+    let world = Script {
+        meanwhile: Some((
+            0,
+            Box::new(move || save_credential(&path, "ai-kimi", &other).expect("save")),
+        )),
+        ..Script::new([reply(200, FRESH)])
+    };
+    assert!(matches!(
+        fetch_once("kimi", &world, &dir),
+        FetchOutcome::Later
+    ));
+    assert_eq!(dir.load("kimi").expect("kept").access, "another account");
+
+    // 登入途中登出
+    let dir = Dir::new();
+    let device = r#"{"device_code":"dev","user_code":"AB","interval":5,"expires_in":600,
+        "verification_uri_complete":"https://auth.kimi.com/verify?c=AB"}"#;
+    let world = Script {
+        meanwhile: Some((1, sign_out(&dir, "kimi"))),
+        ..Script::new([reply(200, device), reply(200, FRESH)])
+    };
+    let result = sign_in_with(connector("kimi"), &world, &dir.0, &Backoff::new());
+    assert!(result.is_err() && dir.load("kimi").is_none());
 }

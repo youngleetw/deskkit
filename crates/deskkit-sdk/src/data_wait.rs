@@ -1,4 +1,5 @@
 //! 沒有資料時的共用說法：還在等待寫「更新中…」，等了一段時間仍沒有就寫「無資料」。
+#![forbid(unsafe_code)]
 
 /// 還在等待第一筆資料。
 pub const UPDATING_TEXT: &str = "更新中…";
