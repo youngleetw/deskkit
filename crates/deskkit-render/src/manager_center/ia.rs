@@ -1,12 +1,14 @@
 //! 管理中心的資訊架構：三個主要頁面、開啟時的初始頁面，以及可收合群組的狀態。
 //!
 //! 三個主要頁面對應側邊欄的三個固定列（[`SYS_NAV_LABELS`]）：
-//! - 小工具：小工具庫＋每個小工具的獨立設定頁；
+//! - 小工具：展示架（小工具庫，依類別篩選）＋每個小工具的獨立設定頁；
 //! - 外觀：主題、強調色、色調、字型、桌面與自動啟動；
 //! - 系統：軟體更新、通知、情境、堆疊、套件、診斷與關於。
 //!
 //! 次要內容收進可收合群組（漸進式揭露，`DESIGN_SYSTEM` §15）：預設收合，點擊群組標題展開；
 //! 收合時群組內容不繪製，但浮動復原提示與復原時限不受影響。
+
+use deskkit_common::{CATEGORY_OTHER, CustomCategory};
 
 use super::ManagerCenterInput;
 
@@ -105,5 +107,138 @@ impl CollapsedGroups {
 impl Default for CollapsedGroups {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// 展示架類別「全部」的識別鍵。
+pub const SHELF_CATEGORY_ALL: &str = "all";
+
+/// 展示架的固定類別 `(識別鍵, 顯示名稱, 圓點色相, 包含的內建類別)`，依側邊欄順序。
+/// 只有一個小工具的相近類別合併，側邊欄不必捲動就看得完。
+const SHELF_CATEGORIES: [(&str, &str, u16, &[&str]); 8] = [
+    ("system", "系統監測", 211, &["system"]),
+    ("storage", "磁碟與網路", 192, &["storage"]),
+    ("power", "電力與裝置", 135, &["power"]),
+    ("time", "日期與時間", 34, &["time"]),
+    ("focus", "專注與待辦", 4, &["focus"]),
+    ("media", "媒體與音效", 349, &["media"]),
+    ("life-finance", "天氣與財經", 241, &["life", "finance"]),
+    ("ai-tools", "AI 與工具", 280, &["ai", "tools"]),
+];
+
+/// 側邊欄「小工具庫」的一個類別。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShelfCategoryRow {
+    /// 識別鍵（自訂類別為它的 ID）
+    pub id: String,
+    /// 顯示名稱
+    pub name: String,
+    /// 圓點色相（`None` 為中性色：全部、未分類）
+    pub hue: Option<u16>,
+}
+
+/// 側邊欄列出的類別：全部、固定類別、使用者自訂類別，以及有未分類的小工具時的「未分類」。
+#[must_use]
+pub fn shelf_categories(custom: &[CustomCategory], has_other: bool) -> Vec<ShelfCategoryRow> {
+    let row = |id: &str, name: &str, hue: Option<u16>| ShelfCategoryRow {
+        id: id.to_string(),
+        name: name.to_string(),
+        hue,
+    };
+    let mut rows = vec![row(SHELF_CATEGORY_ALL, "全部", None)];
+    rows.extend(
+        SHELF_CATEGORIES
+            .iter()
+            .map(|(id, name, hue, _)| row(id, name, Some(*hue))),
+    );
+    rows.extend(
+        custom
+            .iter()
+            .map(|c| row(&c.id, &c.name, Some(c.color_hue % 360))),
+    );
+    if has_other {
+        rows.push(row(CATEGORY_OTHER, "未分類", None));
+    }
+    rows
+}
+
+/// 小工具的類別（`ManagerWidgetEntry::category_id`）在展示架上屬於哪一個類別；自訂類別已刪除時為未分類。
+#[must_use]
+pub fn shelf_category_of(category_id: &str, custom: &[CustomCategory]) -> String {
+    if let Some((id, ..)) = SHELF_CATEGORIES
+        .iter()
+        .find(|(_, _, _, members)| members.contains(&category_id))
+    {
+        return (*id).to_string();
+    }
+    if custom.iter().any(|c| c.id == category_id) {
+        return category_id.to_string();
+    }
+    CATEGORY_OTHER.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use deskkit_common::{all_category_descriptors, family::registry::FAMILIES};
+
+    use super::*;
+
+    fn custom() -> CustomCategory {
+        CustomCategory {
+            id: "custom:1".to_string(),
+            name: "工作".to_string(),
+            color_hue: 400,
+        }
+    }
+
+    #[test]
+    fn every_builtin_and_family_category_has_a_place_on_the_shelf() {
+        let rows = shelf_categories(&[], true);
+        let listed = |id: &str| rows.iter().any(|row| row.id == id);
+        for category in all_category_descriptors(&[]) {
+            let shelf = shelf_category_of(&category.id, &[]);
+            assert!(listed(&shelf), "{} → {shelf}", category.id);
+            assert_eq!(shelf == CATEGORY_OTHER, category.id == CATEGORY_OTHER);
+        }
+        // 官方家族都有自己的類別，不會落到未分類
+        for family in FAMILIES {
+            let shelf = shelf_category_of(family.category_id, &[]);
+            assert_ne!(shelf, CATEGORY_OTHER, "{}", family.id);
+        }
+        assert_eq!(
+            shelf_category_of("life", &[]),
+            shelf_category_of("finance", &[])
+        );
+        assert_eq!(
+            shelf_category_of("ai", &[]),
+            shelf_category_of("tools", &[])
+        );
+    }
+
+    #[test]
+    fn categories_list_all_first_then_custom_and_uncategorised_when_needed() {
+        let names = |rows: &[ShelfCategoryRow]| -> Vec<String> {
+            rows.iter().map(|r| r.name.clone()).collect()
+        };
+        assert_eq!(
+            names(&shelf_categories(&[], false)),
+            [
+                "全部",
+                "系統監測",
+                "磁碟與網路",
+                "電力與裝置",
+                "日期與時間",
+                "專注與待辦",
+                "媒體與音效",
+                "天氣與財經",
+                "AI 與工具"
+            ]
+        );
+        let rows = shelf_categories(&[custom()], true);
+        assert_eq!(names(&rows)[9..], ["工作", "未分類"]);
+        assert_eq!(rows[9].hue, Some(40));
+        assert_eq!(shelf_category_of("custom:1", &[custom()]), "custom:1");
+        // 自訂類別刪除後，原本的小工具回到未分類
+        assert_eq!(shelf_category_of("custom:1", &[]), CATEGORY_OTHER);
     }
 }

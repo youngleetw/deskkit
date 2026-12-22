@@ -1,12 +1,12 @@
-//! 小工具庫與側邊欄的純邏輯（不呼叫任何 Win32 API）：搜尋篩選、側邊欄視圖排序、
-//! 小工具庫版面計算，以及縮圖快取的鍵與失效規則。
+//! 展示架（小工具庫）與側邊欄的純邏輯（不呼叫任何 Win32 API）：搜尋、側邊欄列、每個套件的顯示方式、
+//! 版面計算，以及縮圖快取的鍵與失效規則。
 //!
-//! - **搜尋**：比對名稱、說明與套件 ID，不分大小寫；查詢以空白分成多個詞，每個詞都要比對得到
-//!   （全形、半形與繁體中文照字面比對）。
+//! - **搜尋**：比對名稱、說明、套件 ID、類別與模式（含別名），不分大小寫；查詢以空白分成多個詞，
+//!   每個詞都要比對得到。只命中一個模式時，展示架直接選到該模式。
 //! - **側邊欄**：雙視圖——「桌面中」列已啟用的實例（依家族順序 → 款式順序 → 顯示名排序），
-//!   「小工具庫」列官方家族（有第三方實例時附加「未分類」）；排序規則由呼叫端傳入（見 `collate`）。
-//! - **小工具庫版面**：每個套件一個區塊；區塊內依支援尺寸由小到大排列實際比例的縮圖，放不下時換行，
-//!   同一列的縮圖底部對齊，尺寸名稱因此在同一條基線上。
+//!   「小工具庫」列類別（見 [`super::ia`]）；排序規則由呼叫端傳入（見 `collate`）。
+//! - **展示架版面**：每個套件一個區塊，卡片維持實際比例；整個展示架共用一個比例（0.72–0.78，隨視窗
+//!   寬度填滿一列）。同一列的卡片底部對齊，名稱與「加入」各在同一條線上。
 //! - **縮圖快取**：鍵包含套件 ID、尺寸、外觀（主題與高對比系統色）、設定內容、套件內容標記與縮放比；
 //!   任一項改變就是新鍵。同一個小工具同一尺寸只保留最新的一張，新縮圖完成前先顯示舊的（不閃爍佔位框）。
 
@@ -16,42 +16,64 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use deskkit_common::{
-    CARD_CORNER_RADIUS_DIP, ThemeMode, WidgetManifest, WidgetSize, WidgetToneConfig,
-    family::registry::{
-        FAMILIES, FAMILY_OTHER, MODE_CONFIG_KEY, VARIANTS, family_of_package,
-        search as registry_search, variant_of_package,
+    ThemeMode, WidgetManifest, WidgetSize, WidgetToneConfig,
+    family::{
+        migration::{LEGACY_MIGRATION_MAP, LegacyPackage, legacy_package},
+        registry::{FAMILIES, MODE_CONFIG_KEY, VARIANTS, family_of_package, modes_of_package},
     },
 };
 
 use crate::focus::FocusRect;
 
-/// 縮圖相對於桌面實際大小的比例（所有尺寸共用，縮圖之間的大小關係與桌面上相同）。
-/// 0.62 使 2×2 達 ~99 DIP（100% 縮放下文字清楚可讀），並讓同高的 2×2 與 4×2 恰好並列第一列、4×4 獨立換列左對齊。
-pub const THUMB_SCALE: f32 = 0.62;
+/// 展示架卡片相對於桌面實際大小的比例範圍（視窗寬度決定，見 [`shelf_scale`]）。
+pub const SHELF_SCALE_MIN: f32 = 0.72;
+/// 展示架卡片比例的上限。
+pub const SHELF_SCALE_MAX: f32 = 0.78;
+/// 縮圖的基準比例（展示架比例的中間值）：縮圖快取記錄的陰影外擴與像素密度都以它為準，
+/// 繪製時依實際顯示比例換算。
+pub const THUMB_SCALE: f32 = 0.75;
 /// 設定頁頂端預覽的顯示比例上限：接近實際尺寸，小字讀得清楚（縮圖也以此密度產生，放大不糊）。
 pub const DETAIL_PREVIEW_SCALE: f32 = 0.9;
 /// 縮圖渲染時保留給陰影的外擴邊（卡片 DIP；縮小前）。
 pub const THUMB_OUTSET_DIP: f32 = 16.0;
-/// 區塊（卡片）的內距。
-pub const BLOCK_PAD: f32 = 14.0;
-/// 區塊標題列（圖示、名稱、一句說明與按鈕）的高度。
-pub const BLOCK_HEADER_H: f32 = 54.0;
-/// 縮圖之間的水平間距。
-pub const THUMB_GAP_X: f32 = 18.0;
-/// 縮圖列之間的垂直間距。
-pub const THUMB_GAP_Y: f32 = 14.0;
-/// 縮圖下方尺寸名稱的高度（縮圖與名稱間另留 [`THUMB_LABEL_GAP`]）。
+/// 區塊的內距（與群組卡片相同）。
+pub const BLOCK_PAD: f32 = 16.0;
+/// 區塊標題列（圖示、名稱、一句說明與「設定…」）的高度。
+pub const BLOCK_HEADER_H: f32 = 60.0;
+/// 說明在標題列放不下一行時，多排一行增加的高度。
+pub const BLOCK_DESC_LINE_H: f32 = 17.0;
+/// 模式與尺寸膠囊、顯示方式切換鈕的高度。
+pub const PILL_H: f32 = 24.0;
+/// 膠囊之間的距離（水平與換行）。
+pub const PILL_GAP: f32 = 6.0;
+/// 膠囊與右側切換鈕的最小距離。
+const PILL_TOGGLE_GAP: f32 = 16.0;
+/// 膠囊列與卡片之間的距離。
+const CONTROLS_GAP: f32 = 16.0;
+/// 卡片之間的水平間距。
+pub const CARD_GAP_X: f32 = 16.0;
+/// 卡片列之間的垂直間距。
+const CARD_GAP_Y: f32 = 20.0;
+/// 每格的最小寬度：小型卡片下方的「加入」與「桌面 N 個」放得下。
+const CELL_MIN_W: f32 = 124.0;
+/// 卡片與名稱列的距離。
+const TITLE_GAP: f32 = 8.0;
+/// 名稱列高度。
+const TITLE_H: f32 = 18.0;
+/// 名稱列與「加入」的距離。
+const ACTION_GAP: f32 = 4.0;
+/// 「加入」列高度。
+const ACTION_H: f32 = 24.0;
+/// 設定頁預覽下方說明的高度（預覽與說明間另留 [`THUMB_LABEL_GAP`]）。
 pub const THUMB_LABEL_H: f32 = 18.0;
-/// 縮圖與尺寸名稱之間的距離。
+/// 設定頁預覽與說明之間的距離。
 pub const THUMB_LABEL_GAP: f32 = 8.0;
-/// 每個縮圖格的最小寬度（尺寸名稱「已在桌面」等文字放得下）。
-pub const THUMB_CELL_MIN_W: f32 = 88.0;
-/// 載入失敗或不相容的區塊：原因說明與按鈕列的高度（取代縮圖列）。
+/// 載入失敗或不相容的區塊：原因說明與按鈕列的高度（取代卡片）。
 pub const FAILED_BODY_H: f32 = 76.0;
 /// 區塊之間的距離。
 pub const BLOCK_GAP: f32 = 12.0;
 
-/// 尺寸的完整名稱（小工具庫縮圖、螢幕閱讀器朗讀）。
+/// 尺寸的完整名稱（展示架卡片、螢幕閱讀器朗讀）。
 #[must_use]
 pub const fn size_name(size: WidgetSize) -> &'static str {
     match size {
@@ -62,200 +84,9 @@ pub const fn size_name(size: WidgetSize) -> &'static str {
     }
 }
 
-/// 縮圖在小工具庫裡的顯示大小（DIP，不含陰影）。
-#[must_use]
-pub fn thumb_dims(size: WidgetSize) -> (f32, f32) {
-    let (w, h) = size.dip_dimensions();
-    (w * THUMB_SCALE, h * THUMB_SCALE)
-}
-
-/// 懸停／鍵盤聚焦放大預覽彈層的幾何配置（對應 B2）。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct HoverPreviewLayout {
-    /// 彈層外框（DIP，保證完全落在 `viewport` 內）
-    pub popover: FocusRect,
-    /// 內部放大卡片區域（DIP，不含陰影外擴）
-    pub card: FocusRect,
-    /// 下方標題與提示列區域（DIP）
-    pub footer: FocusRect,
-    /// 彈層外框圓角（DIP）：與內嵌卡片同心。HOST 以 `CARD_CORNER_RADIUS_DIP` 繪製實機卡片、
-    /// 依顯示比例縮小後的可見內半徑為 `CARD_CORNER_RADIUS_DIP × scale`；外徑半徑必須大於它
-    /// ＋內距（`concentric_radius` 語彙：`concentric_radius(外徑, PAD) = 內嵌半徑`），
-    /// 否則出現圓角倒置（內嵌卡片比外框允許的更圓）。
-    pub popover_radius: f32,
-}
-
-/// 計算小工具庫懸停／聚焦放大預覽彈層的位置與大小：
-/// 目標以 `0.90x` 原始卡片比例顯示（約比 `0.62x` 縮圖放大 1.45 倍），優先放於縮圖右側，
-/// 空間不足時依序翻轉至左側、上方、下方，並嚴格夾在 `viewport` 內不裁切、不遮擋目標縮圖。
-#[must_use]
-pub fn compute_hover_preview_layout(
-    anchor: FocusRect,
-    size: WidgetSize,
-    viewport: FocusRect,
-) -> HoverPreviewLayout {
-    const PAD: f32 = 16.0;
-    const FOOTER_H: f32 = 34.0;
-    const FOOTER_GAP: f32 = 16.0;
-    const GAP: f32 = 14.0;
-    const MARGIN: f32 = 12.0;
-
-    let (nat_w, nat_h) = size.dip_dimensions();
-    let max_card_w = (viewport.width() - 2.0 * (MARGIN + PAD)).max(120.0);
-    let max_card_h = (viewport.height() - 2.0 * (MARGIN + PAD) - FOOTER_GAP - FOOTER_H).max(100.0);
-    let scale = 0.90_f32.min(max_card_w / nat_w).min(max_card_h / nat_h);
-    let card_w = (nat_w * scale).max(100.0);
-    let card_h = (nat_h * scale).max(100.0);
-    let pop_w = (card_w + 2.0 * PAD).max(196.0);
-    let pop_h = card_h + 2.0 * PAD + FOOTER_GAP + FOOTER_H;
-
-    let min_x = viewport.left + MARGIN;
-    let max_x = (viewport.right - MARGIN - pop_w).max(min_x);
-    let min_y = viewport.top + MARGIN;
-    let max_y = (viewport.bottom - MARGIN - pop_h).max(min_y);
-
-    let center_y = (f32::midpoint(anchor.top, anchor.bottom) - pop_h * 0.5).clamp(min_y, max_y);
-    let center_x = (f32::midpoint(anchor.left, anchor.right) - pop_w * 0.5).clamp(min_x, max_x);
-
-    let (pop_x, pop_y) = if anchor.right + GAP + pop_w <= viewport.right - MARGIN {
-        // 優先：縮圖右側
-        (anchor.right + GAP, center_y)
-    } else if anchor.left - GAP - pop_w >= viewport.left + MARGIN {
-        // 次選：縮圖左側
-        (anchor.left - GAP - pop_w, center_y)
-    } else if anchor.top - GAP - pop_h >= viewport.top + MARGIN {
-        // 三選：縮圖上方
-        (center_x, anchor.top - GAP - pop_h)
-    } else if anchor.bottom + GAP + pop_h <= viewport.bottom - MARGIN {
-        // 四選：縮圖下方
-        (center_x, anchor.bottom + GAP)
-    } else {
-        // 極窄視窗保底：貼近較寬一側並嚴格留在可視範圍內
-        let right_space = viewport.right - anchor.right;
-        let left_space = anchor.left - viewport.left;
-        let x = if right_space >= left_space {
-            max_x
-        } else {
-            min_x
-        };
-        (x, center_y)
-    };
-
-    let popover = FocusRect::new(pop_x, pop_y, pop_x + pop_w, pop_y + pop_h);
-    let card_left = pop_x + (pop_w - card_w) * 0.5;
-    let card_top = pop_y + PAD;
-    let card = FocusRect::new(card_left, card_top, card_left + card_w, card_top + card_h);
-    let footer_top = card.bottom + FOOTER_GAP;
-    let footer = FocusRect::new(
-        pop_x + PAD,
-        footer_top,
-        pop_x + pop_w - PAD,
-        footer_top + FOOTER_H,
-    );
-    // 同心圓角：外徑半徑＝內嵌卡片可見半徑（實機 24 DIP 卡片依實際顯示比例縮小）＋內距，
-    // 修復「內嵌卡片比外框更圓」的倒置（`concentric_radius(外徑, PAD) = 內嵌半徑`）
-    let popover_radius = CARD_CORNER_RADIUS_DIP * (card_w / nat_w) + PAD;
-    HoverPreviewLayout {
-        popover,
-        card,
-        footer,
-        popover_radius,
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // 搜尋
 // ---------------------------------------------------------------------------------------------
-
-/// 一次搜尋命中：對應到的家族與（若可定位）款式，以及該款式第一個已安裝實例的索引。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GallerySearchHit {
-    /// 家族 ID（無法對應官方家族者為 [`FAMILY_OTHER`] 的 `"other"`）
-    pub family_id: String,
-    /// 款式 ID（家族層級命中時為該家族的第一個款式）
-    pub variant_id: Option<String>,
-    /// 該款式第一個已安裝實例的 `ui.widgets` 索引（`None` = 未安裝）
-    pub instance: Option<usize>,
-}
-
-/// 小工具庫搜尋（聯集）：舊有名稱／說明／套件 ID／類別名稱比對
-/// ∪ 家族註冊表搜尋（家族與款式的 ID、名稱、別名，不分大小寫）。
-///
-/// - `order` 為顯示順序（`keys`／`fields` 的索引）；`fields(i)` 回傳
-///   `(名稱, 說明, 套件 ID, 類別 ID, 類別名稱)`。
-/// - 回傳 `(hits, shown)`：`hits` 供「一步定位」跳轉——註冊表命中在前（同一家族只出現一次），
-///   僅舊有比對命中者在後，以 `(家族, 款式)` 去重；`shown` 為清單應顯示的索引（聯集，依 `order`）。
-#[must_use]
-pub fn search_gallery<'a>(
-    query: &str,
-    order: &[usize],
-    keys: &[&'a str],
-    fields: impl Fn(usize) -> Option<(&'a str, &'a str, &'a str, &'a str, &'a str)>,
-) -> (Vec<GallerySearchHit>, Vec<usize>) {
-    let terms = query_terms(query);
-    // 1. 舊有比對（名稱／說明／套件 ID／類別名稱）
-    let legacy: Vec<usize> = order
-        .iter()
-        .copied()
-        .filter(|&i| {
-            fields(i).is_some_and(|(n, d, id, _ci, cn)| {
-                matches_query_with_category(&terms, n, d, id, cn)
-            })
-        })
-        .collect();
-    let mut shown: HashSet<usize> = legacy.iter().copied().collect();
-    let mut hits: Vec<GallerySearchHit> = Vec::new();
-    let mut seen: HashSet<(String, Option<String>)> = HashSet::new();
-    // 2. 家族註冊表搜尋：命中家族（附其第一個款式）或款式；一步定位用
-    for sh in registry_search(query) {
-        let variant_id = sh.variant.map(|v| v.id.to_string());
-        let instance = variant_id.as_deref().and_then(|vid| {
-            keys.iter()
-                .position(|k| variant_of_package(k).is_some_and(|v| v.id == vid))
-        });
-        // 清單另外顯示命中家族的已安裝實例（該款式）
-        if let Some(vid) = &variant_id {
-            for (i, key) in keys.iter().enumerate() {
-                if let Some((family, variant)) = family_of_package(key) {
-                    if family.id == sh.family.id && variant.id == *vid {
-                        shown.insert(i);
-                    }
-                }
-            }
-        }
-        if seen.insert((sh.family.id.to_string(), variant_id.clone())) {
-            hits.push(GallerySearchHit {
-                family_id: sh.family.id.to_string(),
-                variant_id,
-                instance,
-            });
-        }
-    }
-    // 3. 僅舊有比對命中、未被註冊表命中涵蓋者（例如第三方實例→「未分類」）附加在後
-    for &i in &legacy {
-        let Some(key) = keys.get(i).copied() else {
-            continue;
-        };
-        let (family_id, variant_id) = match family_of_package(key) {
-            Some((family, variant)) => (family.id.to_string(), Some(variant.id.to_string())),
-            None => (FAMILY_OTHER.id.to_string(), None),
-        };
-        if seen.insert((family_id.clone(), variant_id.clone())) {
-            hits.push(GallerySearchHit {
-                family_id,
-                variant_id,
-                instance: Some(i),
-            });
-        }
-    }
-    // 4. 清單依顯示順序輸出
-    let shown: Vec<usize> = order
-        .iter()
-        .copied()
-        .filter(|i| shown.contains(i))
-        .collect();
-    (hits, shown)
-}
 
 /// 把使用者輸入整理成搜尋詞：去掉頭尾空白、轉小寫、以空白切開。
 #[must_use]
@@ -267,75 +98,106 @@ pub fn query_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// 一個小工具是否符合搜尋：每個詞都要出現在名稱、說明、ID 或類別名稱其中之一（不分大小寫）。沒有搜尋詞時全部符合。
-#[cfg(test)]
-#[must_use]
-pub fn matches_query(terms: &[String], name: &str, description: &str, id: &str) -> bool {
-    matches_query_with_category(terms, name, description, id, "")
+/// 展示架搜尋比對的一個套件。
+#[derive(Debug, Clone, Copy)]
+pub struct ShelfPackage<'a> {
+    /// 套件 ID
+    pub id: &'a str,
+    /// 名稱
+    pub name: &'a str,
+    /// 一句說明
+    pub description: &'a str,
+    /// 類別名稱
+    pub category: &'a str,
+    /// 可切換的模式（見 [`shelf_modes`]）
+    pub modes: &'a [(String, String)],
 }
 
-/// 一個小工具是否符合搜尋（同時比對名稱、說明、套件 ID 與類別名稱）。
-#[must_use]
-pub fn matches_query_with_category(
-    terms: &[String],
-    name: &str,
-    description: &str,
-    id: &str,
-    category_name: &str,
-) -> bool {
-    if terms.is_empty() {
-        return true;
+/// 搜尋命中：整個套件，或只命中其中一個模式（展示架直接選到該模式）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShelfMatch {
+    /// 命中套件（顯示方式不變）
+    Package,
+    /// 命中單一模式（`mode` 設定值）
+    Mode(String),
+}
+
+/// 一個模式可搜尋的文字（小寫）：設定值、選項名稱，以及註冊表的款式名稱、別名與整併前套件 ID 的尾段。
+fn mode_fields(package: &str, mode: &str, label: &str) -> Vec<String> {
+    let mut fields = vec![mode.to_lowercase(), label.to_lowercase()];
+    if let Some(variant) = modes_of_package(package).find(|v| v.id == mode) {
+        fields.push(variant.name.to_lowercase());
+        fields.extend(variant.aliases.iter().map(|a| a.to_lowercase()));
+        fields.extend(
+            LEGACY_MIGRATION_MAP
+                .iter()
+                .filter(|l| l.package_id == package && l.mode == mode)
+                .filter_map(|l| l.legacy_id.rsplit('.').next())
+                .map(str::to_lowercase),
+        );
     }
-    let fields = [
-        name.to_lowercase(),
-        description.to_lowercase(),
-        id.to_lowercase(),
-        category_name.to_lowercase(),
-    ];
+    fields
+}
+
+/// 套件是否符合搜尋詞（不分大小寫，每個詞都要比對得到；沒有搜尋詞時全部符合）。
+///
+/// 依序判斷：名稱、類別與家族別名命中 → [`ShelfMatch::Package`]；只命中一個模式（或查詢與某個模式的
+/// 名稱、別名完全相同）→ [`ShelfMatch::Mode`]；其餘在說明或套件 ID 命中 → [`ShelfMatch::Package`]。
+#[must_use]
+pub fn match_shelf_package(terms: &[String], package: &ShelfPackage<'_>) -> Option<ShelfMatch> {
+    if terms.is_empty() {
+        return Some(ShelfMatch::Package);
+    }
+    let any = |fields: &[String], term: &str| fields.iter().any(|f| f.contains(term));
+    let mut names = vec![package.name.to_lowercase(), package.category.to_lowercase()];
+    if let Some(family) = FAMILIES.iter().find(|f| f.package_id == package.id) {
+        names.push(family.name.to_lowercase());
+        names.extend(family.aliases.iter().map(|a| a.to_lowercase()));
+    }
+    let modes: Vec<(&str, Vec<String>)> = if package.modes.is_empty() {
+        // 單一模式的套件：款式名稱與別名等同套件名稱
+        for variant in modes_of_package(package.id) {
+            names.extend(mode_fields(package.id, variant.id, variant.name));
+        }
+        Vec::new()
+    } else {
+        package
+            .modes
+            .iter()
+            .map(|(value, label)| (value.as_str(), mode_fields(package.id, value, label)))
+            .collect()
+    };
+    if terms.iter().all(|t| any(&names, t)) {
+        return Some(ShelfMatch::Package);
+    }
+    let query = terms.join(" ");
+    let hits: Vec<&(&str, Vec<String>)> = modes
+        .iter()
+        .filter(|(_, fields)| {
+            terms.iter().any(|t| any(fields, t))
+                && terms.iter().all(|t| any(fields, t) || any(&names, t))
+        })
+        .collect();
+    let chosen = hits
+        .iter()
+        .find(|(_, fields)| fields.contains(&query))
+        .or_else(|| hits.first().filter(|_| hits.len() == 1));
+    if let Some((mode, _)) = chosen {
+        return Some(ShelfMatch::Mode((*mode).to_string()));
+    }
+    names.push(package.description.to_lowercase());
+    names.push(package.id.to_lowercase());
+    names.extend(modes.into_iter().flat_map(|(_, fields)| fields));
     terms
         .iter()
-        .all(|term| fields.iter().any(|f| f.contains(term.as_str())))
+        .all(|t| any(&names, t))
+        .then_some(ShelfMatch::Package)
 }
 
-/// 小工具庫要列出的套件（`order` 為顯示順序中的索引），依搜尋詞篩選後的結果。
-#[cfg(test)]
+/// 套件是否列在展示架上：整併後改名的舊官方套件不列（桌面上的舊實例仍在「桌面中」）。
 #[must_use]
-pub fn filter_gallery<'a>(
-    order: &[usize],
-    terms: &[String],
-    fields: impl Fn(usize) -> Option<(&'a str, &'a str, &'a str)>,
-) -> Vec<usize> {
-    order
-        .iter()
-        .copied()
-        .filter(|&i| {
-            fields(i)
-                .is_some_and(|(name, description, id)| matches_query(terms, name, description, id))
-        })
-        .collect()
-}
-
-/// 小工具庫要列出的套件，依「選中類別 + 搜尋詞」雙重篩選後的結果。
-///
-/// `fields` 回傳 `(名稱, 說明, ID, 目前類別 ID, 目前類別名稱)`。
-#[cfg(test)]
-#[must_use]
-pub fn filter_gallery_with_category<'a>(
-    order: &[usize],
-    selected_category: Option<&str>,
-    terms: &[String],
-    fields: impl Fn(usize) -> Option<(&'a str, &'a str, &'a str, &'a str, &'a str)>,
-) -> Vec<usize> {
-    order
-        .iter()
-        .copied()
-        .filter(|&i| {
-            fields(i).is_some_and(|(name, description, id, cat_id, cat_name)| {
-                let cat_ok = selected_category.is_none_or(|want| want == cat_id);
-                cat_ok && matches_query_with_category(terms, name, description, id, cat_name)
-            })
-        })
-        .collect()
+pub fn listed_on_shelf(package_id: &str) -> bool {
+    !legacy_package(package_id).is_some_and(LegacyPackage::is_renamed)
 }
 
 /// 依顯示名稱排序的索引（`cmp` 為名稱比較規則；名稱相同時依原始順序）。
@@ -353,16 +215,13 @@ pub fn sorted_by_name(names: &[&str], cmp: &dyn Fn(&str, &str) -> Ordering) -> V
 // 側邊欄
 // ---------------------------------------------------------------------------------------------
 
-/// 側邊欄小工具清單的視圖（Phase 2 資訊架構重構：家族 → 款式 → 實例）。
-///
-/// - [`SidebarView::OnDesktop`]（預設）：「桌面中」——已加入桌面的實例平鋪清單。
-/// - [`SidebarView::Library`]：「小工具庫」——官方家族清單（點擊進入家族檢視）。
+/// 側邊欄小工具清單的視圖。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SidebarView {
-    /// 桌面中：已啟用實例的平鋪清單（依家族順序排列；點擊→實例檢視）
+    /// 桌面中：已啟用實例的平鋪清單（依家族順序排列；點擊→實例設定頁）
     #[default]
     OnDesktop,
-    /// 小工具庫：官方家族清單（點擊→家族檢視，含款式選擇）
+    /// 小工具庫：類別清單（點擊→展示架只顯示該類別）
     Library,
 }
 
@@ -371,8 +230,8 @@ pub enum SidebarView {
 pub enum SidebarRow {
     /// 小工具（`ui.widgets` 的索引）
     Widget(usize),
-    /// 家族列（家族 ID；「小工具庫」視圖；點擊→家族檢視）
-    Family(String),
+    /// 展示架類別（識別鍵；「小工具庫」視圖）
+    Category(String),
 }
 
 /// 側邊欄小工具清單的版面：每列與其相對於清單頂端的位置（未捲動）。
@@ -385,19 +244,18 @@ pub struct SidebarLayout {
 }
 
 impl SidebarLayout {
-    /// 依視圖建立側邊欄版面（比對規則由呼叫端注入，保持本模組零業務依賴）。
+    /// 依視圖建立側邊欄版面（類別清單與比對規則由呼叫端傳入）。
     ///
     /// `entries` 為每個小工具實例的 `(顯示名, 是否已加入桌面, 實例鍵)`：
     ///
     /// - [`SidebarView::OnDesktop`]：只列已啟用的實例，依「家族順序 → 款式順序 → 顯示名」排序
     ///   （[`FAMILIES`] 的順序即顯示順序；無法對應官方家族的實例排最後）。無群組小標題。
-    /// - [`SidebarView::Library`]：每個官方家族一列（[`FAMILIES`] 順序，數量即
-    ///   [`official_family_count`](deskkit_common::family::registry::official_family_count)）；
-    ///   有無法對應官方家族的實例時，最後附加「未分類」列（[`FAMILY_OTHER`]）。
+    /// - [`SidebarView::Library`]：`categories` 的每個類別一列，依傳入的順序。
     #[must_use]
     pub fn build(
         entries: &[(&str, bool, &str)],
         view: SidebarView,
+        categories: &[String],
         cmp: &dyn Fn(&str, &str) -> Ordering,
     ) -> Self {
         let mut layout = Self::default();
@@ -418,20 +276,8 @@ impl SidebarLayout {
                 }
             }
             SidebarView::Library => {
-                for family in FAMILIES {
-                    layout
-                        .rows
-                        .push((SidebarRow::Family(family.id.to_string()), y));
-                    y += super::SIDEBAR_ROW_PITCH;
-                }
-                // 「未分類」：有第三方（無法對應官方家族）的實例時才出現
-                let has_other = entries
-                    .iter()
-                    .any(|(_, _, key)| family_of_package(key).is_none());
-                if has_other {
-                    layout
-                        .rows
-                        .push((SidebarRow::Family(FAMILY_OTHER.id.to_string()), y));
+                for id in categories {
+                    layout.rows.push((SidebarRow::Category(id.clone()), y));
                     y += super::SIDEBAR_ROW_PITCH;
                 }
             }
@@ -468,59 +314,6 @@ fn family_sort_key(instance_key: &str) -> (usize, usize) {
     }
 }
 
-/// 家族檢視的單一款式列：款式識別與顯示名，以及該款式已安裝的實例。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FamilyVariantRow {
-    /// 款式 ID（「未分類」列為空字串）
-    pub variant_id: String,
-    /// 款式顯示名（「未分類」列為「未分類個體」）
-    pub variant_name: String,
-    /// 已安裝實例的 `ui.widgets` 索引（依原順序）；未安裝款式為空
-    pub instances: Vec<usize>,
-}
-
-/// 家族檢視版面：依家族 ID 列出其所有官方款式與各款式已安裝的實例索引。
-///
-/// `widget_keys` 為每個小工具實例的鍵（裸套件 ID 或 `#n`）。回傳的列依 [`VARIANTS`]
-/// 註冊順序排列；`family_id` 為 [`FAMILY_OTHER`] 的 `"other"` 時改回傳所有無法對應
-/// 官方家族的實例（單一列；無此類實例時為空）。
-#[must_use]
-pub fn family_variant_rows(widget_keys: &[&str], family_id: &str) -> Vec<FamilyVariantRow> {
-    if family_id == FAMILY_OTHER.id {
-        let instances: Vec<usize> = widget_keys
-            .iter()
-            .enumerate()
-            .filter(|(_, key)| family_of_package(key).is_none())
-            .map(|(i, _)| i)
-            .collect();
-        if instances.is_empty() {
-            return Vec::new();
-        }
-        return vec![FamilyVariantRow {
-            variant_id: String::new(),
-            variant_name: "未分類個體".to_string(),
-            instances,
-        }];
-    }
-    VARIANTS
-        .iter()
-        .filter(|v| v.family_id == family_id)
-        .map(|v| {
-            let instances = widget_keys
-                .iter()
-                .enumerate()
-                .filter(|(_, key)| variant_of_package(key).is_some_and(|vv| vv.id == v.id))
-                .map(|(i, _)| i)
-                .collect();
-            FamilyVariantRow {
-                variant_id: v.id.to_string(),
-                variant_name: v.name.to_string(),
-                instances,
-            }
-        })
-        .collect()
-}
-
 /// 側邊欄清單可捲動的最大距離（`view` 為清單可見高度）。
 #[must_use]
 pub fn max_sidebar_scroll(content_h: f32, view: f32) -> f32 {
@@ -534,119 +327,171 @@ pub fn scroll_hints(scroll: f32, max_scroll: f32) -> (bool, bool) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 小工具庫版面
+// 展示架：每個套件的顯示方式（只影響展示架，不改使用者的設定）
 // ---------------------------------------------------------------------------------------------
 
-/// 區塊內的一個縮圖格（座標相對於區塊左上角）。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ThumbCell {
-    /// 在 `sizes` 中的索引
-    pub size_idx: usize,
+/// 展示架上一個套件的顯示方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShelfView {
+    /// 「並排比較」：同一尺寸的所有模式並排
+    Compare,
+    /// 「尺寸展開」：同一模式的所有尺寸
+    Sizes,
+}
+
+impl ShelfView {
+    /// 兩種顯示方式，依切換鈕由左到右。
+    pub const ALL: [Self; 2] = [Self::Compare, Self::Sizes];
+
+    /// 顯示名稱。
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Compare => "並排比較",
+            Self::Sizes => "尺寸展開",
+        }
+    }
+}
+
+/// 一個套件目前的顯示方式、模式與尺寸。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShelfChoice {
+    /// 顯示方式（只有一個模式的套件一律為 [`ShelfView::Sizes`]）
+    pub view: ShelfView,
+    /// 「尺寸展開」顯示的模式（沒有模式的套件為 `None`）
+    pub mode: Option<String>,
+    /// 「並排比較」顯示的尺寸
+    pub size: WidgetSize,
+}
+
+/// 展示架上的一張卡片：加入桌面時就是這個模式與尺寸。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShelfCard {
+    /// 模式（沒有模式的套件為 `None`）
+    pub mode: Option<String>,
     /// 尺寸
     pub size: WidgetSize,
-    /// 縮圖卡片（不含陰影）
-    pub card: FocusRect,
-    /// 下方的尺寸名稱
-    pub label: FocusRect,
 }
 
-/// 一個套件的區塊（`top` 相對於清單頂端）。
-#[derive(Debug, Clone, PartialEq)]
-pub struct GalleryBlock {
-    /// `ui.widgets` 的索引
-    pub widget: usize,
-    /// 區塊頂端
-    pub top: f32,
-    /// 區塊高度
-    pub height: f32,
-    /// 縮圖格（載入失敗時為空）
-    pub cells: Vec<ThumbCell>,
-    /// 是否以原因說明取代縮圖（載入失敗、不相容）
-    pub failed: bool,
+impl ShelfChoice {
+    /// 預設的顯示方式。
+    ///
+    /// 有多個模式時先並排比較：第一個要回答的是「要哪一種」，尺寸之後再挑。尺寸用中型 4×2：
+    /// 看得出每個模式的內容與圖表，一般視窗寬度仍能並排兩張。只有一個模式時直接展開所有尺寸。
+    #[must_use]
+    pub fn initial(
+        modes: &[(String, String)],
+        sizes: &[WidgetSize],
+        current_mode: Option<&str>,
+    ) -> Self {
+        let mode = modes
+            .iter()
+            .find(|(value, _)| Some(value.as_str()) == current_mode)
+            .or_else(|| modes.first())
+            .map(|(value, _)| value.clone());
+        let size = if sizes.contains(&WidgetSize::Medium4x2) {
+            WidgetSize::Medium4x2
+        } else {
+            by_area(sizes)
+                .first()
+                .copied()
+                .unwrap_or(WidgetSize::Small2x2)
+        };
+        Self {
+            view: if modes.len() > 1 {
+                ShelfView::Compare
+            } else {
+                ShelfView::Sizes
+            },
+            mode,
+            size,
+        }
+    }
+
+    /// 目前要排出的卡片，依顯示順序。
+    #[must_use]
+    pub fn cards(&self, modes: &[(String, String)], sizes: &[WidgetSize]) -> Vec<ShelfCard> {
+        match self.view {
+            ShelfView::Compare => modes
+                .iter()
+                .map(|(value, _)| ShelfCard {
+                    mode: Some(value.clone()),
+                    size: self.size,
+                })
+                .collect(),
+            ShelfView::Sizes => by_area(sizes)
+                .into_iter()
+                .map(|size| ShelfCard {
+                    mode: self.mode.clone(),
+                    size,
+                })
+                .collect(),
+        }
+    }
 }
 
-/// 小工具庫清單的版面。
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct GalleryLayout {
-    /// 依顯示順序的區塊
-    pub blocks: Vec<GalleryBlock>,
-    /// 清單總高度（最後一個區塊的底端）
-    pub height: f32,
-}
-
-/// 版面計算的輸入：一個套件的索引、支援尺寸與是否顯示失敗原因。
+/// 展示架的工作階段狀態：選中的類別與每個套件的顯示方式（重新整理後保留，不寫入設定）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GalleryItem {
-    /// `ui.widgets` 的索引
-    pub widget: usize,
-    /// 支援的尺寸（依 manifest 順序）
-    pub sizes: Vec<WidgetSize>,
-    /// 是否以原因說明取代縮圖
-    pub failed: bool,
+pub struct ShelfState {
+    /// 選中的類別（[`super::ia::SHELF_CATEGORY_ALL`] 為全部）
+    pub category: String,
+    /// 使用者改過的顯示方式（套件 ID → 顯示方式）
+    choices: BTreeMap<String, ShelfChoice>,
+    /// 這次搜尋期間使用者自己改過顯示方式的套件：不再套用搜尋選到的模式
+    touched: HashSet<String>,
 }
 
-/// 由小到大的尺寸順序（面積），同面積保留原順序。
-fn by_area(sizes: &[WidgetSize]) -> Vec<(usize, WidgetSize)> {
-    let mut v: Vec<(usize, WidgetSize)> = sizes.iter().copied().enumerate().collect();
-    v.sort_by(|a, b| {
-        let (aw, ah) = a.1.dip_dimensions();
-        let (bw, bh) = b.1.dip_dimensions();
-        (aw * ah).total_cmp(&(bw * bh)).then(a.0.cmp(&b.0))
-    });
-    v
+impl Default for ShelfState {
+    fn default() -> Self {
+        Self {
+            category: super::ia::SHELF_CATEGORY_ALL.to_string(),
+            choices: BTreeMap::new(),
+            touched: HashSet::new(),
+        }
+    }
 }
 
-/// 縮圖格：由左到右排列、放不下換行；同一列垂直置中且各列左緣對齊，尺寸名稱在同一條基線上。
-fn layout_cells(sizes: &[WidgetSize], width: f32) -> (Vec<ThumbCell>, f32) {
-    // 每格：(在 sizes 中的索引, 尺寸, 格左緣, 格寬, 縮圖高)
-    type Pending = (usize, WidgetSize, f32, f32, f32);
-    let left = BLOCK_PAD;
-    let right = (width - BLOCK_PAD).max(left + 1.0);
-    let mut rows: Vec<Vec<Pending>> = Vec::new();
-    let mut x = left;
-    for (idx, size) in by_area(sizes) {
-        let (tw, th) = thumb_dims(size);
-        let cell_w = tw.max(THUMB_CELL_MIN_W);
-        let need_new_row = rows
-            .last()
-            .is_none_or(|r| !r.is_empty() && x + cell_w > right);
-        if need_new_row {
-            rows.push(Vec::new());
-            x = left;
+impl ShelfState {
+    /// 套件目前的顯示方式：使用者選的（已不支援的模式或尺寸換回預設）→ 預設；搜尋選到的模式優先，
+    /// 直到使用者自己改過。
+    #[must_use]
+    pub fn choice(
+        &self,
+        package: &str,
+        modes: &[(String, String)],
+        sizes: &[WidgetSize],
+        current_mode: Option<&str>,
+        searched: Option<&ShelfMatch>,
+    ) -> ShelfChoice {
+        let mut choice = ShelfChoice::initial(modes, sizes, current_mode);
+        if let Some(saved) = self.choices.get(package) {
+            if modes.len() > 1 {
+                choice.view = saved.view;
+            }
+            if modes.iter().any(|(m, _)| Some(m) == saved.mode.as_ref()) {
+                choice.mode.clone_from(&saved.mode);
+            }
+            if sizes.contains(&saved.size) {
+                choice.size = saved.size;
+            }
         }
-        if let Some(row) = rows.last_mut() {
-            row.push((idx, size, x, cell_w, th));
+        if let Some(ShelfMatch::Mode(mode)) = searched.filter(|_| !self.touched.contains(package)) {
+            choice.view = ShelfView::Sizes;
+            choice.mode = Some(mode.clone());
         }
-        x += cell_w + THUMB_GAP_X;
+        choice
     }
-    let mut cells = Vec::with_capacity(sizes.len());
-    let mut y = BLOCK_HEADER_H + 4.0;
-    for (r, row) in rows.iter().enumerate() {
-        let row_h = row.iter().map(|c| c.4).fold(0.0_f32, f32::max);
-        for &(size_idx, size, cell_x, cell_w, th) in row {
-            let (tw, _) = thumb_dims(size);
-            // 各列左緣對齊：第一格靠左起算，同列若高度不同則垂直置中
-            let card_left = cell_x + (cell_w - tw) * 0.5;
-            let card_top = y + (row_h - th) * 0.5;
-            let label_top = y + row_h + THUMB_LABEL_GAP;
-            cells.push(ThumbCell {
-                size_idx,
-                size,
-                card: FocusRect::new(card_left, card_top, card_left + tw, card_top + th),
-                label: FocusRect::new(
-                    cell_x,
-                    label_top,
-                    cell_x + cell_w,
-                    label_top + THUMB_LABEL_H,
-                ),
-            });
-        }
-        y += row_h + THUMB_LABEL_GAP + THUMB_LABEL_H;
-        if r + 1 < rows.len() {
-            y += THUMB_GAP_Y;
-        }
+
+    /// 記住使用者選的顯示方式。
+    pub fn set_choice(&mut self, package: &str, choice: ShelfChoice) {
+        self.choices.insert(package.to_string(), choice);
+        self.touched.insert(package.to_string());
     }
-    (cells, y + BLOCK_PAD)
+
+    /// 搜尋內容改變：重新套用搜尋選到的模式。
+    pub fn search_changed(&mut self) {
+        self.touched.clear();
+    }
 }
 
 /// 展示架可切換的模式 `(mode 設定值, 顯示名稱)`，依 manifest 順序；只為舊設定保留的選項不列出。
@@ -681,28 +526,236 @@ pub fn config_for_mode(
     values
 }
 
-/// 計算小工具庫清單的版面（`width` 為區塊寬度）。
+/// 實例目前顯示的模式：設定值 → manifest 預設 → 第一個模式（不認得或舊設定保留的值往後退）。
+/// 沒有模式的套件為 `None`。
 #[must_use]
-pub fn layout_gallery(items: &[GalleryItem], width: f32) -> GalleryLayout {
-    let mut layout = GalleryLayout::default();
-    let mut y = 0.0_f32;
-    for (i, item) in items.iter().enumerate() {
-        let (cells, height) = if item.failed || item.sizes.is_empty() {
-            (Vec::new(), BLOCK_HEADER_H + FAILED_BODY_H + BLOCK_PAD)
-        } else {
-            layout_cells(&item.sizes, width)
+pub fn instance_mode(
+    manifest: &WidgetManifest,
+    values: &BTreeMap<String, String>,
+) -> Option<String> {
+    let modes = shelf_modes(manifest);
+    let default = manifest
+        .config
+        .iter()
+        .find(|field| field.key == MODE_CONFIG_KEY)
+        .map(|field| field.default.as_str());
+    [values.get(MODE_CONFIG_KEY).map(String::as_str), default]
+        .into_iter()
+        .flatten()
+        .find(|value| modes.iter().any(|(m, _)| m == value))
+        .or_else(|| modes.first().map(|(m, _)| m.as_str()))
+        .map(str::to_string)
+}
+
+/// 「桌面 N 個」：目前真的顯示在桌面上（已啟用、沒有被安全模式暫停），且套件、模式與尺寸都和卡片
+/// 相同的實例數。`instances` 為每個實例的 `(套件 ID, 是否顯示在桌面, 模式, 尺寸)`。
+#[must_use]
+pub fn desktop_count<'a>(
+    instances: impl IntoIterator<Item = (&'a str, bool, Option<String>, WidgetSize)>,
+    package: &str,
+    card: &ShelfCard,
+) -> usize {
+    instances
+        .into_iter()
+        .filter(|(id, shown, mode, size)| {
+            *shown && *id == package && *mode == card.mode && *size == card.size
+        })
+        .count()
+}
+
+// ---------------------------------------------------------------------------------------------
+// 展示架版面
+// ---------------------------------------------------------------------------------------------
+
+/// 區塊內的一張卡片（座標相對於區塊左上角）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShelfCell {
+    /// 縮圖卡片（不含陰影）
+    pub card: FocusRect,
+    /// 卡片下方的名稱列（尺寸或模式名稱、「登入後預覽」）
+    pub title: FocusRect,
+    /// 名稱下方的「加入」與「桌面 N 個」
+    pub action: FocusRect,
+}
+
+/// 一個套件的區塊（`top` 相對於清單頂端）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShelfBlock {
+    /// 區塊頂端
+    pub top: f32,
+    /// 區塊高度
+    pub height: f32,
+    /// 模式或尺寸膠囊
+    pub pills: Vec<FocusRect>,
+    /// 顯示方式切換鈕（只有一個模式時沒有）
+    pub toggle: Option<FocusRect>,
+    /// 卡片（載入失敗時為空）
+    pub cells: Vec<ShelfCell>,
+}
+
+/// 展示架清單的版面。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShelfLayout {
+    /// 依顯示順序的區塊
+    pub blocks: Vec<ShelfBlock>,
+    /// 清單總高度（最後一個區塊的底端）
+    pub height: f32,
+    /// 卡片相對於桌面實際大小的比例（整個展示架共用）
+    pub scale: f32,
+}
+
+/// 版面計算的輸入：一個套件要排的內容（文字寬度由繪製端量測）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShelfItem {
+    /// 說明要排成兩行（窄視窗放不下一行）
+    pub tall_header: bool,
+    /// 每張卡片的尺寸，依顯示順序；空的表示以原因說明取代卡片（載入失敗、不相容）
+    pub cards: Vec<WidgetSize>,
+    /// 每個膠囊的寬度
+    pub pills: Vec<f32>,
+    /// 顯示方式切換鈕的寬度（`None` 為沒有）
+    pub toggle: Option<f32>,
+}
+
+/// 由小到大的尺寸順序（面積），同面積保留原順序。
+#[must_use]
+pub fn by_area(sizes: &[WidgetSize]) -> Vec<WidgetSize> {
+    let mut v = sizes.to_vec();
+    v.sort_by(|a, b| {
+        let area = |s: &WidgetSize| {
+            let (w, h) = s.dip_dimensions();
+            w * h
         };
-        layout.blocks.push(GalleryBlock {
-            widget: item.widget,
-            top: y,
-            height,
-            cells,
-            failed: item.failed || item.sizes.is_empty(),
-        });
-        y += height;
-        if i + 1 < items.len() {
+        area(a).total_cmp(&area(b))
+    });
+    v
+}
+
+/// 區塊寬度 `width` 時卡片的顯示比例：在 [`SHELF_SCALE_MIN`]～[`SHELF_SCALE_MAX`] 之間，先讓一列
+/// 放得下最多張中型 4×2，再放大到剛好填滿。
+#[must_use]
+pub fn shelf_scale(width: f32) -> f32 {
+    let inner = width - 2.0 * BLOCK_PAD + CARD_GAP_X;
+    let (medium, _) = WidgetSize::Medium4x2.dip_dimensions();
+    let columns = (inner / (medium * SHELF_SCALE_MIN + CARD_GAP_X))
+        .floor()
+        .max(1.0);
+    ((inner / columns - CARD_GAP_X) / medium).clamp(SHELF_SCALE_MIN, SHELF_SCALE_MAX)
+}
+
+/// 膠囊與切換鈕：膠囊由左到右、放不下換行，不進入右側切換鈕的範圍。回傳 `(膠囊, 切換鈕, 總高度)`。
+fn layout_controls(item: &ShelfItem, width: f32) -> (Vec<FocusRect>, Option<FocusRect>, f32) {
+    let right = width - BLOCK_PAD;
+    let top = item.header_h();
+    let toggle = item
+        .toggle
+        .map(|w| FocusRect::new(right - w, top, right, top + PILL_H));
+    let limit = toggle.map_or(right, |t| t.left - PILL_TOGGLE_GAP);
+    let (mut x, mut y) = (BLOCK_PAD, top);
+    let mut pills = Vec::with_capacity(item.pills.len());
+    for &w in &item.pills {
+        let w = w.min(limit - BLOCK_PAD);
+        if x > BLOCK_PAD && x + w > limit + 0.01 {
+            x = BLOCK_PAD;
+            y += PILL_H + PILL_GAP;
+        }
+        pills.push(FocusRect::new(x, y, x + w, y + PILL_H));
+        x += w + PILL_GAP;
+    }
+    let height = if pills.is_empty() && toggle.is_none() {
+        0.0
+    } else {
+        y + PILL_H - top + CONTROLS_GAP
+    };
+    (pills, toggle, height)
+}
+
+/// 卡片：由左到右、放不下換行；同一列底部對齊，名稱與「加入」因此各在同一條線上。回傳 `(卡片, 底端)`。
+fn layout_cells(cards: &[WidgetSize], width: f32, top: f32, scale: f32) -> (Vec<ShelfCell>, f32) {
+    let right = width - BLOCK_PAD;
+    // 每格：(格左緣, 格寬, 卡片寬, 卡片高)
+    let mut rows: Vec<Vec<(f32, f32, f32, f32)>> = Vec::new();
+    let mut x = BLOCK_PAD;
+    for size in cards {
+        let (w, h) = size.dip_dimensions();
+        let (card_w, card_h) = (w * scale, h * scale);
+        let cell_w = card_w.max(CELL_MIN_W);
+        if rows.is_empty() || x + cell_w > right + 0.01 {
+            rows.push(Vec::new());
+            x = BLOCK_PAD;
+        }
+        if let Some(row) = rows.last_mut() {
+            row.push((x, cell_w, card_w, card_h));
+        }
+        x += cell_w + CARD_GAP_X;
+    }
+    let mut cells = Vec::with_capacity(cards.len());
+    let mut y = top;
+    for (r, row) in rows.iter().enumerate() {
+        if r > 0 {
+            y += CARD_GAP_Y;
+        }
+        let bottom = y + row.iter().map(|c| c.3).fold(0.0_f32, f32::max);
+        let title_top = bottom + TITLE_GAP;
+        let action_top = title_top + TITLE_H + ACTION_GAP;
+        for &(left, cell_w, card_w, card_h) in row {
+            cells.push(ShelfCell {
+                card: FocusRect::new(left, bottom - card_h, left + card_w, bottom),
+                title: FocusRect::new(left, title_top, left + cell_w, title_top + TITLE_H),
+                action: FocusRect::new(left, action_top, left + cell_w, action_top + ACTION_H),
+            });
+        }
+        y = action_top + ACTION_H;
+    }
+    (cells, y)
+}
+
+impl ShelfItem {
+    /// 標題列的高度。
+    const fn header_h(&self) -> f32 {
+        if self.tall_header {
+            BLOCK_HEADER_H + BLOCK_DESC_LINE_H
+        } else {
+            BLOCK_HEADER_H
+        }
+    }
+}
+
+/// 計算展示架清單的版面（`width` 為區塊寬度）。
+#[must_use]
+pub fn layout_shelf(items: &[ShelfItem], width: f32) -> ShelfLayout {
+    let scale = shelf_scale(width);
+    let mut layout = ShelfLayout {
+        scale,
+        ..ShelfLayout::default()
+    };
+    let mut y = 0.0_f32;
+    for item in items {
+        if y > 0.0 {
             y += BLOCK_GAP;
         }
+        let block = if item.cards.is_empty() {
+            ShelfBlock {
+                top: y,
+                height: item.header_h() + FAILED_BODY_H + BLOCK_PAD,
+                pills: Vec::new(),
+                toggle: None,
+                cells: Vec::new(),
+            }
+        } else {
+            let (pills, toggle, controls_h) = layout_controls(item, width);
+            let (cells, bottom) =
+                layout_cells(&item.cards, width, item.header_h() + controls_h, scale);
+            ShelfBlock {
+                top: y,
+                height: bottom + BLOCK_PAD,
+                pills,
+                toggle,
+                cells,
+            }
+        };
+        y += block.height;
+        layout.blocks.push(block);
     }
     layout.height = y;
     layout
@@ -721,6 +774,8 @@ pub struct ThumbKey {
     pub instance: String,
     /// 尺寸
     pub size: WidgetSize,
+    /// 展示架選的模式（`None` 為小工具目前的設定）：同尺寸的不同模式各自保留縮圖
+    pub mode: Option<String>,
     /// 外觀（主題、高對比系統色）的摘要
     pub look: u64,
     /// 設定內容的摘要
@@ -783,7 +838,7 @@ impl ThumbCache {
         }
         self.entries
             .iter()
-            .find(|(k, _)| k.instance == key.instance && k.size == key.size)
+            .find(|(k, _)| k.instance == key.instance && k.size == key.size && k.mode == key.mode)
             .map_or(ThumbLookup::Missing, |(k, s)| ThumbLookup::Stale(k, s))
     }
 
@@ -798,7 +853,9 @@ impl ThumbCache {
         let replaced: Vec<ThumbKey> = self
             .entries
             .keys()
-            .filter(|k| k.instance == key.instance && k.size == key.size && **k != key)
+            .filter(|k| {
+                k.instance == key.instance && k.size == key.size && k.mode == key.mode && **k != key
+            })
             .cloned()
             .collect();
         for k in &replaced {
@@ -817,8 +874,8 @@ impl ThumbCache {
         }
     }
 
-    /// GPU 裝置遺失：已上傳（CPU 端像素已釋放）的縮圖無法再畫，全部移除，讓排程器重新向宿主要
-    /// （宿主從磁碟快取讀回，不必重跑沙盒）。回傳被移除的鍵。
+    /// GPU 裝置遺失：已上傳（CPU 端像素已釋放）的縮圖無法再畫，全部移除，讓排程器重新向宿主要。
+    /// 回傳被移除的鍵。
     pub fn forget_uploaded(&mut self) -> Vec<ThumbKey> {
         let gone: Vec<ThumbKey> = self
             .entries
@@ -1016,58 +1073,213 @@ mod tests {
         a.cmp(b)
     }
 
-    #[test]
-    fn search_matches_name_description_and_id_case_insensitively() {
-        let terms = query_terms("  WEATHER ");
-        assert_eq!(terms, ["weather"]);
-        assert!(matches_query(
-            &terms,
-            "天氣",
-            "目前天氣",
-            "com.deskkit.weather"
-        ));
-        assert!(matches_query(&query_terms("天氣"), "天氣", "", "x"));
-        assert!(matches_query(&query_terms("目前"), "天氣", "目前天氣", "x"));
-        // 多個詞：每個詞都要比對得到
-        assert!(matches_query(
-            &query_terms("天氣 deskkit"),
-            "天氣",
-            "",
-            "com.deskkit.weather"
-        ));
-        assert!(!matches_query(
-            &query_terms("天氣 股票"),
-            "天氣",
-            "",
-            "com.deskkit.weather"
-        ));
-        // 沒有搜尋詞：全部符合
-        assert!(matches_query(&query_terms("   "), "A", "", "a"));
-        // 全形與半形照字面比對（不互相轉換）
-        assert!(!matches_query(
-            &query_terms("ＣＰＵ"),
-            "CPU 使用率",
-            "",
-            "cpu"
-        ));
-        assert!(matches_query(&query_terms("Cpu"), "CPU 使用率", "", "x"));
+    /// 官方小工具的 manifest（模式、名稱與說明以實際內容測試）。
+    fn official(toml: &str) -> WidgetManifest {
+        WidgetManifest::from_toml_str(toml).expect("manifest")
+    }
+
+    fn officials() -> Vec<WidgetManifest> {
+        [
+            include_str!("../../../../widgets/widget-system-monitor/manifest.toml"),
+            include_str!("../../../../widgets/widget-io-network/manifest.toml"),
+            include_str!("../../../../widgets/widget-power/manifest.toml"),
+            include_str!("../../../../widgets/widget-time/manifest.toml"),
+            include_str!("../../../../widgets/widget-focus/manifest.toml"),
+            include_str!("../../../../widgets/widget-media/manifest.toml"),
+            include_str!("../../../../widgets/widget-weather/manifest.toml"),
+            include_str!("../../../../widgets/widget-stocks/manifest.toml"),
+            include_str!("../../../../widgets/widget-ai-usage/manifest.toml"),
+            include_str!("../../../../widgets/widget-launcher/manifest.toml"),
+        ]
+        .into_iter()
+        .map(official)
+        .collect()
+    }
+
+    fn search(query: &str, manifest: &WidgetManifest) -> Option<ShelfMatch> {
+        let modes = shelf_modes(manifest);
+        match_shelf_package(
+            &query_terms(query),
+            &ShelfPackage {
+                id: &manifest.widget.id,
+                name: &manifest.widget.name,
+                description: &manifest.widget.description,
+                category: "",
+                modes: &modes,
+            },
+        )
+    }
+
+    /// 符合搜尋的官方套件 ID 與命中的模式。
+    fn found(query: &str) -> Vec<(String, Option<String>)> {
+        officials()
+            .iter()
+            .filter_map(|m| {
+                let mode = match search(query, m)? {
+                    ShelfMatch::Package => None,
+                    ShelfMatch::Mode(mode) => Some(mode),
+                };
+                let id = m.widget.id.trim_start_matches("com.deskkit.");
+                Some((id.to_string(), mode))
+            })
+            .collect()
     }
 
     #[test]
-    fn gallery_filter_keeps_display_order() {
-        let data = [
-            ("天氣", "目前天氣", "com.deskkit.weather"),
-            ("時鐘", "數位時鐘", "com.deskkit.clock"),
-            ("世界時鐘", "多時區", "com.deskkit.world-clock"),
-        ];
-        let fields = |i: usize| data.get(i).map(|(a, b, c)| (*a, *b, *c));
-        let order = [2, 0, 1];
-        assert_eq!(filter_gallery(&order, &query_terms("時鐘"), fields), [2, 1]);
-        assert_eq!(filter_gallery(&order, &query_terms(""), fields), [2, 0, 1]);
+    fn search_matches_name_description_category_and_id() {
+        let package = ShelfPackage {
+            id: "com.example.rain",
+            name: "天氣",
+            description: "目前天氣",
+            category: "工作必看",
+            modes: &[],
+        };
+        let matches = |query: &str| {
+            match_shelf_package(&query_terms(query), &package) == Some(ShelfMatch::Package)
+        };
+        for query in ["  RAIN ", "天氣", "目前", "必看", "天氣 example", "   "] {
+            assert!(matches(query), "{query}");
+        }
+        // 每個詞都要比對得到；全形與半形不互相轉換
+        for query in ["天氣 股票", "ＲＡＩＮ"] {
+            assert!(!matches(query), "{query}");
+        }
+    }
+
+    #[test]
+    fn search_finds_modes_and_selects_them() {
+        for (query, package, mode) in [
+            ("番茄鐘", "focus", "pomodoro"),
+            ("記憶體", "system-monitor", "memory"),
+            ("GPU", "system-monitor", "gpu"),
+            ("農曆", "time", "clock"),
+            ("行事曆", "time", "calendar"),
+            ("處理序排行", "system-monitor", "processes"),
+            ("單一裝置電量", "power", "single-device"),
+        ] {
+            let hits = found(query);
+            assert!(
+                hits.contains(&(package.to_string(), Some(mode.to_string()))),
+                "{query}：{hits:?}"
+            );
+        }
+        // 套件名稱命中：不改變顯示方式
+        assert!(found("系統監測").contains(&("system-monitor".to_string(), None)));
+        assert_eq!(found("天氣"), [("weather".to_string(), None)]);
+        assert_eq!(found("不存在的小工具"), Vec::new());
+        assert_eq!(found("").len(), 10);
+    }
+
+    #[test]
+    fn renamed_legacy_packages_are_not_on_the_shelf() {
+        for legacy in ["com.deskkit.cpu-cores", "com.deskkit.pomodoro"] {
+            assert!(!listed_on_shelf(legacy), "{legacy}");
+        }
+        for manifest in officials() {
+            assert!(
+                listed_on_shelf(&manifest.widget.id),
+                "{}",
+                manifest.widget.id
+            );
+        }
+        assert!(listed_on_shelf("com.example.weather"));
+    }
+
+    #[test]
+    fn shelf_starts_with_compare_for_modes_and_sizes_for_the_rest() {
+        for manifest in officials() {
+            let modes = shelf_modes(&manifest);
+            let sizes = &manifest.widget.sizes;
+            let choice = ShelfChoice::initial(&modes, sizes, None);
+            let cards = choice.cards(&modes, sizes);
+            if modes.len() > 1 {
+                assert_eq!(choice.view, ShelfView::Compare);
+                assert_eq!(cards.len(), modes.len());
+                assert!(cards.iter().all(|c| c.size == WidgetSize::Medium4x2));
+            } else {
+                assert_eq!(choice.view, ShelfView::Sizes);
+                let shown: Vec<WidgetSize> = cards.iter().map(|c| c.size).collect();
+                assert_eq!(shown, by_area(sizes));
+                assert!(cards.iter().all(|c| c.mode.is_none()));
+            }
+        }
+        // 沒有中型的套件：用最小的尺寸
+        let choice = ShelfChoice::initial(&[], &[WidgetSize::Large4x4, WidgetSize::Small2x2], None);
+        assert_eq!(choice.size, WidgetSize::Small2x2);
+    }
+
+    #[test]
+    fn shelf_state_keeps_choices_and_search_overlays_the_mode_until_touched() {
+        let modes =
+            [("a", "甲"), ("b", "乙"), ("c", "丙")].map(|(v, l)| (v.to_string(), l.to_string()));
+        let sizes = [WidgetSize::Small2x2, WidgetSize::Medium4x2];
+        let mut state = ShelfState::default();
+        let choose = |state: &ShelfState, hit: Option<&ShelfMatch>| {
+            state.choice("p", &modes, &sizes, Some("b"), hit)
+        };
+        // 展開尺寸時先看桌面上目前的模式
+        assert_eq!(choose(&state, None).mode.as_deref(), Some("b"));
+        let hit = ShelfMatch::Mode("c".to_string());
+        let searched = choose(&state, Some(&hit));
         assert_eq!(
-            filter_gallery(&order, &query_terms("不存在"), fields),
-            Vec::<usize>::new()
+            (searched.view, searched.mode.as_deref()),
+            (ShelfView::Sizes, Some("c"))
         );
+        // 使用者自己切換後以他的選擇為準；搜尋內容改變才重新套用
+        let mine = ShelfChoice {
+            view: ShelfView::Compare,
+            mode: Some("a".to_string()),
+            size: WidgetSize::Small2x2,
+        };
+        state.set_choice("p", mine.clone());
+        assert_eq!(choose(&state, Some(&hit)), mine);
+        state.search_changed();
+        assert_eq!(choose(&state, Some(&hit)).mode.as_deref(), Some("c"));
+        assert_eq!(choose(&state, None), mine);
+        // 套件更新後不再支援的模式與尺寸：換回預設
+        let fallback = state.choice("p", &modes[1..], &[WidgetSize::Medium4x2], None, None);
+        assert_eq!(fallback.mode.as_deref(), Some("b"));
+        assert_eq!(fallback.size, WidgetSize::Medium4x2);
+    }
+
+    #[test]
+    fn desktop_count_matches_package_mode_and_size_of_shown_instances() {
+        let manifest = official(include_str!(
+            "../../../../widgets/widget-system-monitor/manifest.toml"
+        ));
+        let id = manifest.widget.id.as_str();
+        let mode = |value: Option<&str>| {
+            let values = value
+                .map(|v| (MODE_CONFIG_KEY.to_string(), v.to_string()))
+                .into_iter()
+                .collect();
+            instance_mode(&manifest, &values)
+        };
+        // 沒有設定、或不認得的值：以預設模式計算
+        assert_eq!(mode(None), mode(Some("overview")));
+        assert_eq!(mode(Some("no-such-mode")), mode(Some("overview")));
+        let (small, medium) = (WidgetSize::Small2x2, WidgetSize::Medium4x2);
+        let instances = || {
+            [
+                (id, true, mode(Some("memory")), small),
+                (id, true, mode(Some("memory")), small),
+                (id, false, mode(Some("memory")), small),
+                (id, true, mode(Some("memory")), medium),
+                (id, true, mode(None), small),
+                ("com.example.x", true, mode(Some("memory")), small),
+            ]
+        };
+        let count = |mode: &str, size| {
+            let card = ShelfCard {
+                mode: Some(mode.to_string()),
+                size,
+            };
+            desktop_count(instances(), id, &card)
+        };
+        assert_eq!(count("memory", small), 2);
+        assert_eq!(count("memory", medium), 1);
+        assert_eq!(count("overview", small), 1);
+        assert_eq!(count("cpu", small), 0);
     }
 
     #[test]
@@ -1079,7 +1291,7 @@ mod tests {
             ("處理器核心", true, "com.deskkit.cpu-cores"),
             ("第三方", true, "com.example.unknown"),
         ];
-        let layout = SidebarLayout::build(&entries, SidebarView::OnDesktop, &code_point);
+        let layout = SidebarLayout::build(&entries, SidebarView::OnDesktop, &[], &code_point);
         let rows: Vec<SidebarRow> = layout.rows.iter().map(|(r, _)| r.clone()).collect();
         // 家族順序（硬體效能 → 日期與時間 → …）→ 顯示名；停用實例不列；無法對應家族者排最後
         assert_eq!(
@@ -1104,6 +1316,7 @@ mod tests {
         let all_hidden = SidebarLayout::build(
             &[("A", false, "com.deskkit.weather")],
             SidebarView::OnDesktop,
+            &[],
             &code_point,
         );
         assert_eq!(all_hidden.rows.len(), 0);
@@ -1113,213 +1326,13 @@ mod tests {
     }
 
     #[test]
-    fn search_gallery_acceptance_anchors_locate_family_and_variant() {
-        // 驗收錨點：搜尋 1 步命中「家族＋款式」；已安裝者附實例索引、未安裝者為 None
-        let keys = [
-            "com.deskkit.top-processes",
-            "com.deskkit.device-battery",
-            "com.deskkit.clock",
-            "com.deskkit.gpu-monitor",
-            "com.deskkit.pomodoro",
-        ];
-        let names = [
-            "處理序排行",
-            "單一裝置電量",
-            "時鐘與農曆",
-            "顯示卡監測",
-            "專注番茄鐘",
-        ];
-        let order: Vec<usize> = (0..keys.len()).collect();
-        let fields = |i: usize| Some((names[i], "", keys[i], "", ""));
-        let cases = [
-            ("處理序排行", "hardware-performance", "processes", Some(0)),
-            ("單一裝置電量", "power-devices", "single-device", Some(1)),
-            ("農曆", "date-time", "clock", Some(2)),
-            ("GPU", "hardware-performance", "gpu", Some(3)),
-            ("番茄鐘", "focus-tasks", "pomodoro", Some(4)),
-        ];
-        for (query, family_id, variant_id, instance) in cases {
-            let (hits, shown) = search_gallery(query, &order, &keys, fields);
-            let hit = hits.iter().find(|h| h.family_id == family_id);
-            assert!(hit.is_some(), "{query} 無 {family_id} 命中：{hits:?}");
-            let hit = hit.expect("上方斷言已確認命中");
-            assert_eq!(hit.variant_id.as_deref(), Some(variant_id), "{query}");
-            assert_eq!(hit.instance, instance, "{query}");
-            // 清單顯示該實例
-            assert!(shown.contains(&instance.unwrap()), "{query}");
-        }
-    }
-
-    #[test]
-    fn search_gallery_unions_legacy_matches_and_handles_not_installed_variants() {
-        let keys = ["com.deskkit.weather", "com.example.custom"];
-        let order: Vec<usize> = (0..keys.len()).collect();
-        // weather 的名稱／說明／ID 都不含「行事曆」；calendar 未安裝
-        let fields = |i: usize| match i {
-            0 => Some(("天氣", "目前天氣與預報", "com.deskkit.weather", "", "")),
-            1 => Some(("自訂工具", "第三方", "com.example.custom", "", "")),
-            _ => None,
-        };
-        // 未安裝款式：家族＋款式命中、instance 為 None（跳家族檢視並預選）
-        let (hits, shown) = search_gallery("行事曆", &order, &keys, fields);
-        let hit = hits
-            .iter()
-            .find(|h| h.family_id == "date-time")
-            .expect("行事曆 應命中 date-time");
-        assert_eq!(hit.variant_id.as_deref(), Some("calendar"));
-        assert_eq!(hit.instance, None);
-        assert_eq!(shown.len(), 0);
-        // 舊有比對（說明文字）仍命中：weather 說明含「預報」
-        let (hits2, shown2) = search_gallery("預報", &order, &keys, fields);
-        assert!(shown2.contains(&0));
-        assert!(
-            hits2
-                .iter()
-                .any(|h| h.family_id == "weather" && h.instance == Some(0))
-        );
-        // 第三方實例（無法對應官方家族）→「未分類」命中
-        let (hits3, shown3) = search_gallery("自訂", &order, &keys, fields);
-        assert!(shown3.contains(&1));
-        assert!(
-            hits3
-                .iter()
-                .any(|h| h.family_id == FAMILY_OTHER.id && h.instance == Some(1))
-        );
-        // 空查詢：全部顯示、10 個官方家族都命中（第三方實例另歸「未分類」）
-        let (hits4, shown4) = search_gallery("  ", &order, &keys, fields);
-        assert_eq!(shown4, order);
-        for family in FAMILIES {
-            assert!(
-                hits4.iter().any(|h| h.family_id == family.id),
-                "{} 未命中",
-                family.id
-            );
-        }
-        assert!(
-            hits4
-                .iter()
-                .any(|h| h.family_id == FAMILY_OTHER.id && h.instance == Some(1))
-        );
-    }
-
-    #[test]
-    fn family_variant_rows_lists_registered_variants_with_installed_instances() {
-        // 硬體效能家族：5 個款式依註冊順序；實例鍵（含 #n）正確歸屬
-        let keys = [
-            "com.deskkit.system-usage",
-            "com.deskkit.cpu-cores#2",
-            "com.deskkit.memory",
-            "com.deskkit.gpu-monitor",
-            "com.deskkit.top-processes",
-        ];
-        let rows = family_variant_rows(&keys, "hardware-performance");
-        let ids: Vec<(&str, &str, Vec<usize>)> = rows
-            .iter()
-            .map(|r| {
-                (
-                    r.variant_id.as_str(),
-                    r.variant_name.as_str(),
-                    r.instances.clone(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            ids,
-            [
-                ("overview", "系統總覽", vec![0]),
-                ("cpu", "處理器核心", vec![1]),
-                ("memory", "記憶體", vec![2]),
-                ("gpu", "顯示卡監測", vec![3]),
-                ("processes", "處理序排行", vec![4]),
-            ]
-        );
-        // 未安裝的款式：列仍存在、實例為空（繪製「尚未安裝」提示）
-        let keys2 = ["com.deskkit.weather"];
-        let rows2 = family_variant_rows(&keys2, "hardware-performance");
-        assert_eq!(rows2.len(), 5);
-        assert!(rows2.iter().all(|r| r.instances.is_empty()));
-        // 未知家族：空
-        assert_eq!(family_variant_rows(&keys, "no-such-family").len(), 0);
-        // 「未分類」：只收無法對應官方家族的實例；全官方時為空
-        let keys3 = [
-            "com.deskkit.weather",
-            "com.example.foo",
-            "com.example.bar#2",
-        ];
-        let rows3 = family_variant_rows(&keys3, FAMILY_OTHER.id);
-        assert_eq!(rows3.len(), 1);
-        assert_eq!(rows3[0].variant_name, "未分類個體");
-        assert_eq!(rows3[0].instances, [1, 2]);
-        assert_eq!(family_variant_rows(&keys2, FAMILY_OTHER.id).len(), 0);
-    }
-
-    #[test]
-    fn sidebar_library_view_lists_families_and_gallery_category_filter_works() {
-        // 小工具庫視圖：無第三方實例時恰好 10 個家族列（官方家族的順序即顯示順序）
-        let entries = [
-            ("天氣", true, "com.deskkit.weather"),
-            ("時鐘", false, "com.deskkit.clock"),
-        ];
-        let layout = SidebarLayout::build(&entries, SidebarView::Library, &code_point);
-        let ids: Vec<&str> = layout
-            .rows
-            .iter()
-            .map(|(row, _)| match row {
-                SidebarRow::Family(id) => id.as_str(),
-                SidebarRow::Widget(_) => "",
-            })
-            .collect();
-        assert_eq!(
-            ids.len(),
-            deskkit_common::family::registry::official_family_count()
-        );
-        assert_eq!(ids.first().copied(), Some("hardware-performance"));
-        assert!(!ids.contains(&"other"));
-        for family in deskkit_common::family::registry::FAMILIES {
-            assert!(ids.contains(&family.id), "{} 未出現", family.id);
-        }
-        // 有第三方（無法對應官方家族）的實例時，最後附加「未分類」列
-        let entries2 = [("第三方", true, "com.example.unknown")];
-        let layout2 = SidebarLayout::build(&entries2, SidebarView::Library, &code_point);
-        let ids2: Vec<&str> = layout2
-            .rows
-            .iter()
-            .map(|(row, _)| match row {
-                SidebarRow::Family(id) => id.as_str(),
-                SidebarRow::Widget(_) => "",
-            })
-            .collect();
-        assert_eq!(ids2.len(), 11);
-        assert_eq!(ids2[10], deskkit_common::family::registry::FAMILY_OTHER.id);
-
-        // 類別篩選（小工具庫清單仍使用）
-        let order = [0, 1, 2, 3];
-        let meta = [
-            (
-                "天氣",
-                "目前天氣",
-                "com.deskkit.weather",
-                "custom:1",
-                "工作必看",
-            ),
-            (
-                "系統使用量",
-                "CPU",
-                "com.deskkit.system-usage",
-                "system",
-                "系統監測",
-            ),
-            ("時鐘", "數位", "com.deskkit.clock", "time", "時間效率"),
-            ("記憶體", "RAM", "com.deskkit.memory", "system", "系統監測"),
-        ];
-        let filtered =
-            filter_gallery_with_category(&order, Some("system"), &[], |i| meta.get(i).copied());
-        assert_eq!(filtered, [1, 3]);
-        let by_cat_search =
-            filter_gallery_with_category(&order, None, &query_terms("工作必看"), |i| {
-                meta.get(i).copied()
-            });
-        assert_eq!(by_cat_search, [0]);
+    fn sidebar_library_view_lists_the_given_categories() {
+        let entries = [("天氣", true, "com.deskkit.weather")];
+        let categories = ["all".to_string(), "system".to_string()];
+        let layout = SidebarLayout::build(&entries, SidebarView::Library, &categories, &code_point);
+        let rows: Vec<SidebarRow> = layout.rows.iter().map(|(r, _)| r.clone()).collect();
+        assert_eq!(rows, categories.map(SidebarRow::Category));
+        assert!((layout.height - 2.0 * super::super::SIDEBAR_ROW_PITCH).abs() < 0.01);
     }
 
     #[test]
@@ -1332,73 +1345,145 @@ mod tests {
         assert!(max_sidebar_scroll(200.0, 400.0).abs() < 0.01);
     }
 
+    /// 支援的視窗寬度（最小、預設、一般、寬、1600）對應的區塊寬度。
+    const BLOCK_WIDTHS: [f32; 6] = [468.0, 548.0, 728.0, 848.0, 1008.0, 1328.0];
+
+    /// 十個官方套件、第三方套件與載入失敗的區塊，以 `view` 顯示（膠囊寬度以文字長度估計）。
+    fn shelf_items(view: ShelfView, size: WidgetSize) -> Vec<ShelfItem> {
+        let mut items: Vec<ShelfItem> = officials()
+            .iter()
+            .map(|manifest| {
+                let modes = shelf_modes(manifest);
+                let sizes = &manifest.widget.sizes;
+                let mut choice = ShelfChoice::initial(&modes, sizes, None);
+                if modes.len() > 1 {
+                    choice.view = view;
+                    choice.size = size;
+                }
+                let labels: Vec<&str> = match (modes.len(), choice.view) {
+                    (0 | 1, _) => Vec::new(),
+                    (_, ShelfView::Compare) => sizes.iter().map(|s| size_name(*s)).collect(),
+                    (_, ShelfView::Sizes) => modes.iter().map(|(_, l)| l.as_str()).collect(),
+                };
+                #[allow(clippy::cast_precision_loss)]
+                let pills = labels
+                    .iter()
+                    .map(|l| l.chars().count() as f32 * 12.0 + 22.0)
+                    .collect();
+                ShelfItem {
+                    cards: choice.cards(&modes, sizes).iter().map(|c| c.size).collect(),
+                    pills,
+                    toggle: (modes.len() > 1).then_some(140.0),
+                    tall_header: false,
+                }
+            })
+            .collect();
+        // 名稱很長、模式很多的第三方套件，以及載入失敗的套件
+        items.push(ShelfItem {
+            cards: vec![size; 14],
+            pills: vec![180.0; 14],
+            toggle: Some(140.0),
+            tall_header: true,
+        });
+        items.push(ShelfItem::default());
+        items
+    }
+
     #[test]
-    fn gallery_layout_keeps_true_proportions_wraps_and_bottom_aligns() {
-        let width = 548.0;
-        let items = vec![
-            GalleryItem {
-                widget: 4,
-                sizes: vec![
-                    WidgetSize::Large4x4,
-                    WidgetSize::Small2x2,
-                    WidgetSize::Medium4x2,
-                    WidgetSize::XLarge6x4,
-                ],
-                failed: false,
-            },
-            GalleryItem {
-                widget: 1,
-                sizes: vec![WidgetSize::Small2x2],
-                failed: true,
-            },
+    fn shelf_layout_never_overlaps_and_rows_align_at_every_window_size() {
+        let sizes = [
+            WidgetSize::Small2x2,
+            WidgetSize::Medium4x2,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
         ];
-        let layout = layout_gallery(&items, width);
-        assert_eq!(layout.blocks.len(), 2);
-        let first = &layout.blocks[0];
-        assert_eq!(first.widget, 4);
-        // 由小到大排列（size_idx 指回 manifest 中的順序）
-        let order: Vec<WidgetSize> = first.cells.iter().map(|c| c.size).collect();
-        assert_eq!(
-            order,
-            [
-                WidgetSize::Small2x2,
-                WidgetSize::Medium4x2,
-                WidgetSize::Large4x4,
-                WidgetSize::XLarge6x4
-            ]
-        );
-        assert_eq!(first.cells[0].size_idx, 1);
-        // 實際比例：中型的寬是小型的 2.1 倍，高度相同
-        let small = first.cells[0].card;
-        let medium = first.cells[1].card;
-        assert!((medium.height() - small.height()).abs() < 0.01);
-        assert!((medium.width() / small.width() - 336.0 / 160.0).abs() < 0.01);
-        // 每個縮圖都在區塊內，且彼此不重疊
-        for c in &first.cells {
-            assert!(c.card.left >= BLOCK_PAD - 0.01 && c.card.right <= width - BLOCK_PAD + 0.01);
-            assert!(c.label.top >= c.card.bottom);
-            assert!(c.card.top >= BLOCK_HEADER_H - 0.01);
-        }
-        for (i, a) in first.cells.iter().enumerate() {
-            for b in first.cells.iter().skip(i + 1) {
-                assert!(a.card.intersect(&b.card).is_none());
-                assert!(a.label.intersect(&b.label).is_none());
+        let views = sizes
+            .map(|s| (ShelfView::Compare, s))
+            .into_iter()
+            .chain([(ShelfView::Sizes, WidgetSize::Medium4x2)]);
+        for (view, size) in views {
+            let items = shelf_items(view, size);
+            for width in BLOCK_WIDTHS {
+                let layout = layout_shelf(&items, width);
+                let at = format!("{view:?} {size:?} 寬 {width}");
+                assert!(
+                    (SHELF_SCALE_MIN..=SHELF_SCALE_MAX).contains(&layout.scale),
+                    "{at}"
+                );
+                let mut end = 0.0_f32;
+                for (item, block) in items.iter().zip(&layout.blocks) {
+                    assert!(block.top >= end - 0.01, "{at}：區塊重疊");
+                    end = block.top + block.height;
+                    assert_eq!(block.cells.len(), item.cards.len());
+                    check_block(item, block, layout.scale, width, &at);
+                }
+                assert!((layout.height - end).abs() < 0.01);
             }
         }
-        // 放不下時換行：大型 4×4 與寬型 6×4 各自換列，各列左緣精確對齊
-        assert!(first.cells[2].card.top > first.cells[0].label.bottom);
-        assert!(first.cells[3].card.top > first.cells[2].label.bottom);
-        assert!((first.cells[0].card.left - first.cells[2].card.left).abs() < 0.01);
-        assert!((first.cells[0].card.left - first.cells[3].card.left).abs() < 0.01);
-        // 同一列（2×2 與 4×2）垂直置中對齊且尺寸名稱在同一條基線上
-        assert!((first.cells[0].card.bottom - first.cells[1].card.bottom).abs() < 0.01);
-        assert!((first.cells[0].label.top - first.cells[1].label.top).abs() < 0.01);
-        // 區塊高度涵蓋所有縮圖與名稱；失敗區塊以原因說明取代縮圖
-        assert!(first.height >= first.cells[3].label.bottom + BLOCK_PAD - 0.01);
-        let failed = &layout.blocks[1];
-        assert!(failed.failed && failed.cells.is_empty());
-        assert!((failed.top - (first.height + BLOCK_GAP)).abs() < 0.01);
-        assert!((layout.height - (failed.top + failed.height)).abs() < 0.01);
+    }
+
+    /// 一個區塊：每一塊都在內距以內、互不重疊；卡片維持實際比例，同一列的底緣、名稱與「加入」對齊。
+    fn check_block(item: &ShelfItem, block: &ShelfBlock, scale: f32, width: f32, at: &str) {
+        let mut parts: Vec<FocusRect> = block.pills.clone();
+        parts.extend(block.toggle);
+        for (size, cell) in item.cards.iter().zip(&block.cells) {
+            let (w, h) = size.dip_dimensions();
+            assert!((cell.card.width() - w * scale).abs() < 0.01, "{at}");
+            assert!((cell.card.height() - h * scale).abs() < 0.01, "{at}");
+            assert!(cell.title.top > cell.card.bottom && cell.action.top > cell.title.bottom);
+            assert!(cell.action.width() >= CELL_MIN_W - 0.01);
+            parts.extend([cell.card, cell.title, cell.action]);
+        }
+        for (i, a) in parts.iter().enumerate() {
+            assert!(
+                a.left >= BLOCK_PAD - 0.01
+                    && a.right <= width - BLOCK_PAD + 0.01
+                    && a.top >= item.header_h() - 0.01
+                    && a.bottom <= block.height - BLOCK_PAD + 0.01,
+                "{at}：超出區塊 {a:?}"
+            );
+            for b in parts.iter().skip(i + 1) {
+                assert!(a.intersect(b).is_none(), "{at}：{a:?} 與 {b:?} 重疊");
+            }
+        }
+        for pair in block.cells.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if b.card.left > a.card.left {
+                // 同一列
+                assert!((a.card.bottom - b.card.bottom).abs() < 0.01, "{at}");
+                assert!((a.title.top - b.title.top).abs() < 0.01, "{at}");
+                assert!((a.action.top - b.action.top).abs() < 0.01, "{at}");
+            } else {
+                // 換行：回到同一條左緣
+                assert!((b.card.left - BLOCK_PAD).abs() < 0.01, "{at}");
+                assert!(b.card.top > a.action.bottom, "{at}");
+            }
+        }
+    }
+
+    #[test]
+    fn shelf_scale_fits_two_medium_cards_from_the_default_window_up() {
+        let columns = |window: f32| {
+            let width = window - 272.0;
+            let layout = layout_shelf(
+                &[ShelfItem {
+                    cards: vec![WidgetSize::Medium4x2; 8],
+                    ..ShelfItem::default()
+                }],
+                width,
+            );
+            let top = layout.blocks[0].cells[0].card.top;
+            layout.blocks[0]
+                .cells
+                .iter()
+                .filter(|c| (c.card.top - top).abs() < 0.01)
+                .count()
+        };
+        assert_eq!(columns(740.0), 1);
+        assert_eq!(columns(820.0), 2);
+        assert_eq!(columns(1000.0), 2);
+        assert_eq!(columns(1120.0), 3);
+        assert_eq!(columns(1600.0), 5);
     }
 
     fn key(id: &str, size: WidgetSize, config: u64) -> ThumbKey {
@@ -1406,6 +1491,7 @@ mod tests {
             widget_id: id.to_string(),
             instance: id.to_string(),
             size,
+            mode: None,
             look: 1,
             config,
             content: "v1".to_string(),
@@ -1470,6 +1556,31 @@ mod tests {
     }
 
     #[test]
+    fn modes_of_the_same_size_keep_their_own_thumbnails() {
+        let moded = |mode: &str, config| ThumbKey {
+            mode: Some(mode.to_string()),
+            ..key("a", WidgetSize::Small2x2, config)
+        };
+        let (cpu, memory) = (moded("cpu", 1), moded("memory", 2));
+        let mut cache = ThumbCache::default();
+        cache.insert(cpu.clone(), ready());
+        // 另一個模式還沒有縮圖：顯示佔位框，不拿別的模式暫代
+        assert_eq!(cache.lookup(&memory), ThumbLookup::Missing);
+        assert_eq!(cache.insert(memory.clone(), ready()), Vec::new());
+        assert!(cache.contains(&cpu) && cache.contains(&memory));
+        // 設定改變：只用同一個模式的舊縮圖暫代，也只取代同一個模式
+        let next = moded("memory", 3);
+        assert!(matches!(cache.lookup(&next), ThumbLookup::Stale(k, _) if *k == memory));
+        assert_eq!(cache.insert(next, ready()), vec![memory]);
+        assert!(cache.contains(&cpu));
+        // 目前設定（沒有指定模式）與各模式分開
+        assert_eq!(
+            cache.lookup(&key("a", WidgetSize::Small2x2, 1)),
+            ThumbLookup::Missing
+        );
+    }
+
+    #[test]
     fn device_loss_forgets_only_uploaded_thumbnails() {
         let mut cache = ThumbCache::default();
         let uploaded = key("a", WidgetSize::Small2x2, 1);
@@ -1514,8 +1625,8 @@ mod tests {
             look_signature(ThemeMode::HighContrast, neutral, Some(&black)),
             look_signature(ThemeMode::HighContrast, neutral, Some(&white))
         );
-        assert_eq!(density_milli(1.5), 930);
-        assert_eq!(density_milli(1.0), 620);
+        assert_eq!(density_milli(1.5), 1125);
+        assert_eq!(density_milli(1.0), 750);
     }
 
     #[test]
@@ -1550,39 +1661,5 @@ mod tests {
             Vec::<usize>::new()
         );
         assert_eq!(thumb_schedule(&[]), Vec::<usize>::new());
-    }
-
-    #[test]
-    fn size_names_and_thumbnail_dimensions() {
-        assert_eq!(size_name(WidgetSize::Medium4x2), "中型 4×2");
-        let (w, h) = thumb_dims(WidgetSize::Small2x2);
-        assert!((w - 160.0 * THUMB_SCALE).abs() < 0.01);
-        assert!((h - w).abs() < 0.01);
-    }
-
-    #[test]
-    fn hover_preview_places_beside_anchor_and_stays_inside_viewport() {
-        let viewport = FocusRect::new(224.0, 0.0, 820.0, 580.0);
-        // 1. 靠左的 2×2 縮圖：優先開在右側，不蓋住縮圖且卡片比縮圖明顯放大
-        let left_anchor = FocusRect::new(260.0, 200.0, 359.0, 299.0);
-        let right_pop = compute_hover_preview_layout(left_anchor, WidgetSize::Small2x2, viewport);
-        assert!(right_pop.popover.left >= left_anchor.right);
-        assert!(right_pop.popover.right <= viewport.right);
-        assert!(right_pop.card.width() > left_anchor.width() * 1.3);
-
-        // 2. 靠右的 2×2 縮圖：右側空間不足自動翻轉到左側
-        let right_anchor = FocusRect::new(660.0, 200.0, 759.0, 299.0);
-        let left_pop = compute_hover_preview_layout(right_anchor, WidgetSize::Small2x2, viewport);
-        assert!(left_pop.popover.right <= right_anchor.left);
-        assert!(left_pop.popover.left >= viewport.left);
-
-        // 3. 大尺寸 6×4 在小視窗（740×480）下仍嚴格留在可視範圍內不溢位
-        let tight_vp = FocusRect::new(224.0, 0.0, 740.0, 480.0);
-        let xl_anchor = FocusRect::new(260.0, 220.0, 560.0, 420.0);
-        let xl_pop = compute_hover_preview_layout(xl_anchor, WidgetSize::XLarge6x4, tight_vp);
-        assert!(xl_pop.popover.left >= tight_vp.left);
-        assert!(xl_pop.popover.right <= tight_vp.right + 0.5);
-        assert!(xl_pop.popover.top >= tight_vp.top);
-        assert!(xl_pop.popover.bottom <= tight_vp.bottom + 0.5);
     }
 }
