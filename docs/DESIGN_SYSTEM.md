@@ -27,7 +27,7 @@
 2. **內容比卡片重要。** 卡片底透明度由使用者調整（18–100%），但文字對比度靠語意色自動加深（`resolve_text_semantic`），不靠加大字級。
 3. **狀態用動線表達，不用圖示堆疊。** 所有狀態轉換走彈簧（零過衝或受控過衝），見 §12 參數表。
 4. **四種尺寸是四種版面，不是縮放。** 每個宣告尺寸都必須是獨立完整的版面（`WIDGET_DEVELOPMENT.md` §6.8），通過 `--audit-layout`。
-5. **小工具只說語意，不說顏色。** 小工具回傳 `SemanticColor::*` 與節點樹；深色、淺色、tinted、高對比、玻璃_boost 全部由宿主決定（`WIDGET_DEVELOPMENT.md` §6.9）。實測：22 個官方小工具零硬編碼 RGB（§10 例外清單）。
+5. **小工具只說語意，不說顏色。** 小工具回傳 `SemanticColor::*` 與節點樹；深色、淺色、tinted、高對比、玻璃_boost 全部由宿主決定（`WIDGET_DEVELOPMENT.md` §6.9）。10 個官方小工具的原始碼沒有硬編碼 RGB（§10 例外清單）。
 
 ---
 
@@ -132,7 +132,7 @@
 
 **實作對照（`theme.rs` 深色模式）**：`accent` (0.039,0.518,1.0) = #0A84FF；`success` (0.188,0.82,0.345) = #30D158；`warning` (1.0,0.624,0.039) = #FF9F0A；`danger` (1.0,0.271,0.227) = #FF453A；`purple` (0.749,0.353,0.949) = #BF5AF2（記憶體等非 spec 色票用途，沿用 Apple System Purple）。小工具一律引用 `SemanticColor::*`，hex 僅存在宿主。
 
-**Manifest 強調色（`manifest.toml`，§3.2 色票）**：ai-usage #0A84FF、calendar #FF453A、countdown #FF9F0A、device-battery #64D2FF、disk-activity #0A84FF、gpu-monitor #0A84FF、media-player #FF453A；既有校准色（network #32ADE6、weather #38BDF8、quick-actions #636366、memory #BF5AF2、time-progress #FF9500）為 Apple 校準值，保留。
+**Manifest 強調色（`manifest.toml`，§3.2 色票）**：system-monitor、io-network、ai-usage、launcher #0A84FF；power、stocks #30D158；time #FF9F0A；focus #FFD60A；media #FF453A；weather #38BDF8。目前沒有任何介面使用這個欄位（側邊欄圖示為單色）。
 
 ### 3.3 透明度與 Liquid Glass（`tone.rs` + `apply_widget_tone_with_backdrop`）
 
@@ -191,7 +191,7 @@
 - 圖示庫：`crates/deskkit-render/src/icons.rs`（內建單一家族，`split_inline_icon` 解析 `[name]` 前綴；`down`/`up` 為極簡細箭頭、圓端圓角——§9.3 已合規）。筆畫粗細 `(s × 0.115).clamp(1.35, 2.5)`，接近 §5.2 帶。
 - 環心裝置圖示（`painter.rs` RingGauge 路徑）：純白 **α0.9**；高對比模式改用 `palette.text_primary`。
 - 清單／標籤圖示（`painter.rs` ProgressBar inline-icon 路徑與 RingGauge label-icon 路徑）：`drive` → **Tertiary 38%**（§9.2 明確），其餘 → **Secondary ≈65%**（§9.1「純白 65%」≈ 深色 `text_secondary` α0.62–0.64）。無彩色圓底徽章。
-- 電池清單圖示（`widget-battery`）：純白線性 @32/@28；外圈進度條 `#30D158`（Success）。
+- 電池清單圖示（`widget-power`）：純白線性 @32/@28；外圈進度條 `#30D158`（Success）。
 - **記錄在案的例外**：電池 `[bolt]` 維持 Success 綠（充電狀態指示，非清單圖示，§9.1 綠底禁令只約束環內圖示）；磁碟方向箭頭維持色彩（[down] Accent / [up] Success——圖例↔折線同色是功能性映射，§9.2 未禁止）。
 - 天氣（`icons_weather.rs`）：太陽 #FFD60A、雨滴 #64D2FF、雲朵柔和分層（§9.4 已合規）。
 
@@ -206,7 +206,7 @@
 - **端點樣式**：進度弧線兩端強制圓角（`round`）。
 
 **實作對照（`painter.rs` `draw_radial_gauge`）**：
-- 引擎預設線寬 `(avail × 0.092).clamp(5.0, 12.0)`；明確覆蓋：gpu-monitor large 10.5 / xlarge 11.0、pomodoro large 11.0 / xlarge 12.0。實測環寬佔可用直徑 **3.5%–9.3%**（§9.2「縮細 25–30%」以 GPU 為參考基準，GPU 已是最輕；永久守門測試 `ring_gauge_strokes_stay_light`（`layout.rs` tests）釘住 3%–10% 帶）。
+- 引擎預設線寬 `(avail × 0.092).clamp(5.0, 12.0)`；小工具可明確覆蓋。合併前的套件實測環寬佔可用直徑 **3.5%–9.3%**（§9.2「縮細 25–30%」以 GPU 為參考基準，GPU 已是最輕；永久守門測試 `ring_gauge_strokes_stay_light`（`layout.rs` tests）釘住 3%–10% 帶）。
 - 軌道：非高對比一律 `palette.gauge_track`（白 α0.12）；高對比改實線外框軌道。
 - 端點：圓角（round caps）；頂亮底暗漸層套用於 arcs。
 
@@ -286,10 +286,10 @@ AI 代理在產出或修改任何程式碼時，**絕對不可出現以下特徵
 | 狀態 | 規格 | 既有典範（照這個做） |
 | :--- | :--- | :--- |
 | **正常** | 語意色、`tabular_nums`、無硬編碼色 | `stocks` |
-| **載入中** | 明確的「等待資料」或進度指示；**不得用 0 或空值冒充** | `cpu-cores`「等待資料」、`memory`「等待資料」+「--」、`ai-usage` `Shown::Syncing` |
-| **空** | 說明「為什麼是空的」（沒有硬體／尚未設定／無資料），給下一步動作 | `device-battery` 的 `EmptyReason` 三分支、`launcher` 的 `render_empty` 新增提示 |
-| **錯誤降級** | 保留舊資料＋標記「已 N 天未更新／無法取得」；不閃退、不空白 | `stocks`：`last_failed` →「無法取得報價」、stale →「已 N 天未更新」；`calendar` 的 `SyncStatus::Failed` |
-| **尺寸變體** | manifest 宣告的每個尺寸都是獨立完整版面；代碼分支與 manifest 一致 | 全部 22 個（實測一致） |
+| **載入中** | 明確的「等待資料」或進度指示；**不得用 0 或空值冒充** | `system-monitor`、`io-network` 在第一筆資料到達前不顯示任何數值 |
+| **空** | 說明「為什麼是空的」（沒有硬體／尚未設定／無資料），給下一步動作 | `power` 的單一裝置（說明找不到哪一部裝置）、`launcher` 的 `render_empty` 新增提示 |
+| **錯誤降級** | 保留舊資料＋標記「已 N 天未更新／無法取得」；不閃退、不空白 | `stocks`：`last_failed` →「無法取得報價」、stale →「已 N 天未更新」；`time` 行事曆的 `SyncStatus::Failed` |
+| **尺寸變體** | manifest 宣告的每個尺寸都是獨立完整版面；代碼分支與 manifest 一致 | 全部 10 個（`--audit-layout --audit-strict` 檢查） |
 
 更新頻率規則（效能面）：
 - 畫面每分鐘才變 → `on_wakeup` 尾端 `host_request_wakeup(下一個整分)`。

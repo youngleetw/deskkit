@@ -7,7 +7,30 @@
 
 ---
 
-## 總覽矩陣
+## 目前的 10 個官方小工具
+
+官方小工具已由 22 個合併為 10 個，原始碼在 `widgets/`。多數套件以設定 `mode` 切換顯示內容；舊套件的原始碼已移除，
+使用者的設定與資料在啟動時自動換到新套件（對照表：`crates/deskkit-common/src/family/migration.rs`）。
+下方以 `BW-*` 編號的規格沿用合併前的套件 ID，仍是各顯示內容要做到的事；尺寸以這張表為準。
+
+| 小工具 | 套件 ID | 支援尺寸 | 顯示內容（`mode`） | 對應的規格與舊套件 | 實機確認 |
+| :--- | :--- | :--- | :--- | :--- | :---: |
+| **系統監測** | `com.deskkit.system-monitor` | `2×2`, `4×2`, `4×4`, `6×4` | 系統總覽 `overview`<br>處理器 `cpu`<br>記憶體 `memory`<br>顯示卡 `gpu`<br>程式排行 `processes` | `BW-01` system-usage<br>`BW-18` cpu-cores<br>`BW-23` memory<br>`BW-21` gpu-monitor<br>`BW-19` top-processes | `[ ]` 尚未實測 |
+| **磁碟與網路** | `com.deskkit.io-network` | `2×2`, `4×2`, `4×4`, `6×4` | 磁碟活動 `disk-io`<br>儲存空間 `disk-space`<br>網路狀態 `network` | `BW-20` disk-activity<br>`BW-03` storage<br>`BW-02` network-status | `[ ]` 尚未實測 |
+| **電力與裝置** | `com.deskkit.power` | `2×2`, `4×2`, `4×4`, `6×4` | 裝置電量 `multi-device`<br>單一裝置 `single-device` | `BW-04a`／`BW-04b` battery<br>device-battery | `[ ]` 尚未實測 |
+| **日期與時間** | `com.deskkit.time` | `2×2`, `4×2`, `4×4`, `6×4` | 行事曆 `calendar`<br>時鐘 `clock`<br>倒數日 `countdown`<br>時間進度 `progress` | `BW-11` calendar<br>`BW-05` clock<br>`BW-24` countdown<br>`BW-25` time-progress | `[ ]` 尚未實測 |
+| **專注與待辦** | `com.deskkit.focus` | `2×2`, `4×2`, `4×4`, `6×4` | 待辦 `todo`<br>番茄鐘 `pomodoro` | `BW-08` notes-todo<br>`BW-09` pomodoro | `[ ]` 尚未實測 |
+| **媒體與音效** | `com.deskkit.media` | `2×2`, `4×2`, `4×4`, `6×4` | 正在播放 `now-playing`<br>音量 `volume-mixer` | `BW-06` media-player<br>`BW-13`／`BW-14` quick-actions | `[ ]` 尚未實測 |
+| **天氣預報** | `com.deskkit.weather` | `2×2`, `4×2`, `4×4`, `6×4` | — | `BW-07`（ID 不變） | `[ ]` 尚未實測 |
+| **股市資訊** | `com.deskkit.stocks` | `2×2`, `4×2`, `4×4`, `6×4` | — | `BW-22`（ID 不變） | `[ ]` 尚未實測 |
+| **AI 使用量** | `com.deskkit.ai-usage` | `2×2`, `4×2`, `4×4`, `6×4` | — | ID 不變 | `[ ]` 尚未實測 |
+| **啟動器** | `com.deskkit.launcher` | `2×2`, `4×2`, `4×4` | — | `BW-10`（ID 不變） | `[ ]` 尚未實測 |
+
+「尚未實測」：已通過單元測試與沙盒載入檢查，還沒有在真實桌面上逐項操作；行事曆、待辦與 AI 使用量也沒有以真實帳號登入驗證。
+
+---
+
+## 總覽矩陣（合併前的規格編號）
 
 | 編號 | 小工具名稱 | 套件 ID | 優先級 | 目標階段 | 支援尺寸 | 需管理員權限 | 確認狀態 |
 | :--- | :--- | :--- | :---: | :---: | :--- | :---: | :---: |
