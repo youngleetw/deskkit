@@ -9,7 +9,7 @@ use deskkit_sdk::{
 
 use crate::history::History;
 use crate::shared::{
-    LABEL_SIZE, Levels, WAITING, bar, card, chart, display_bytes, empty_card, fixed_column,
+    Blank, LABEL_SIZE, Levels, WAITING, bar, card, chart, display_bytes, empty_card, fixed_column,
     flex_column, format_bytes, format_pair, header, hero, meter, note, number, percent, ratio_of,
     read_threshold, ring, row, split_card, stack, stat_row, text, title, trend_block, whole_pct,
 };
@@ -186,7 +186,13 @@ impl Memory {
     pub fn render(&self, size: WidgetSize) -> UiNode {
         self.history.begin_frame();
         let Some(m) = &self.latest else {
-            return empty_card(HEADING, WAITING);
+            let names = &["可用", COMMIT_LABEL, "快取"];
+            let blank = match self.style {
+                Style::Ring => Blank::Ring(names),
+                Style::Trend => Blank::Chart(names),
+                Style::Bar => Blank::Tracks(&[""]),
+            };
+            return empty_card(size, HEADING, WAITING, blank);
         };
         match size {
             WidgetSize::Small2x2 => self.render_small(m),

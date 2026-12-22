@@ -219,7 +219,7 @@ fn services_without_a_client_are_not_available_but_saved_ids_still_work() {
 #[test]
 fn ai_services_come_from_the_catalogue() {
     let ai: Vec<_> = Account::all().filter(|a| a.is_ai()).collect();
-    assert!(!ai.is_empty());
+    assert_ne!(ai.len(), 0);
     for account in ai {
         let Account::Ai(key) = account else { continue };
         assert_eq!(Account::from_service(key), Some(account));

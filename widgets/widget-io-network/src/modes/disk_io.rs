@@ -153,7 +153,7 @@ impl DiskIo {
     fn rate(&self, bytes_per_sec: u64) -> Rate {
         // 尚未收到資料，或系統沒有實體磁碟：都不以 0 冒充
         if self.devices.is_empty() {
-            Rate::waiting()
+            Rate::none()
         } else {
             Rate::bytes(bytes_per_sec)
         }
@@ -217,7 +217,7 @@ impl DiskIo {
     /// 最忙碌磁碟的活動時間圓環。
     fn ring(&self) -> UiNode {
         let (pct, value_text, label) = self.ranked().first().map_or_else(
-            || (0.0, "--".to_string(), self.empty_label().to_string()),
+            || (0.0, String::new(), self.empty_label().to_string()),
             |d| {
                 (
                     d.active_pct,
@@ -490,12 +490,17 @@ mod tests {
     }
 
     #[test]
-    fn waiting_state_never_shows_zero() {
+    fn waiting_state_shows_no_value_at_all() {
         let mode = DiskIo::default();
         for size in SIZES {
             let texts = texts(&mode.render(size));
-            assert!(texts.contains(&"--".to_string()), "{size:?}");
-            assert!(texts.iter().all(|t| !t.contains("KB/s")), "{size:?}");
+            assert!(texts.contains(&"等待資料".to_string()), "{size:?}");
+            for text in texts {
+                assert!(
+                    !text.contains(|c: char| c.is_ascii_digit() || c == '-'),
+                    "{size:?} {text}"
+                );
+            }
         }
     }
 

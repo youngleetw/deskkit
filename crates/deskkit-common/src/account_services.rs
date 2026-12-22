@@ -261,7 +261,7 @@ mod tests {
             for key in keys {
                 let field = manifest.config.iter().find(|f| f.key == *key).expect(key);
                 assert_eq!(field.tier, crate::ConfigTier::Internal, "{dir} {key}");
-                assert!(field.default.is_empty());
+                assert_eq!(field.default, "");
             }
             assert!(!manifest.actions.iter().any(|a| a.id == "connect_apple"));
             for action in &manifest.actions {

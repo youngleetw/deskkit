@@ -143,6 +143,7 @@ pub fn is_supported_icon(name: &str) -> bool {
             | "processes"
             | "disk_io"
     ) || crate::icons_actions::is_action_icon(name)
+        || crate::icons_metrics::is_metric_icon(name)
         || crate::icons_services::is_service_icon(name)
 }
 
@@ -247,6 +248,9 @@ pub unsafe fn draw_vector_icon_on(
             return Ok(());
         }
         if crate::icons_weather::draw_weather_icon(&pen, name, color, surface)? {
+            return Ok(());
+        }
+        if crate::icons_metrics::draw_metric_icon(&pen, name)? {
             return Ok(());
         }
         if crate::icons_services::draw_service_icon(&pen, name, color, surface)? {

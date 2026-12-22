@@ -279,7 +279,7 @@ impl DiskSpace {
     /// 依尺寸與風格產生版面。
     pub fn render(&self, size: WidgetSize) -> UiNode {
         let Some(selected) = self.volumes.get(self.selected_index()) else {
-            return self.render_empty();
+            return self.render_empty(size);
         };
         match (size, self.style) {
             (WidgetSize::Small2x2, _) => self.render_small(selected),
@@ -305,23 +305,67 @@ impl DiskSpace {
         }
     }
 
-    fn render_empty(&self) -> UiNode {
-        let (headline, detail) = if self.seen {
-            ("尚無磁碟資料", "未找到本機磁碟")
+    /// 沒有磁碟可顯示：保留圓環（或橫條）與項目名稱，數值留空。
+    fn render_empty(&self, size: WidgetSize) -> UiNode {
+        let message = if self.seen {
+            "未找到本機磁碟"
         } else {
-            ("等待資料", "正在讀取磁碟容量")
+            "等待資料"
         };
-        let centered = |node| row(0.0, vec![UiNode::Spacer, node, UiNode::Spacer]);
-        card(
-            4.0,
-            vec![
-                title("儲存空間"),
-                UiNode::Spacer,
-                centered(secondary(headline)),
-                centered(note(detail)),
-                UiNode::Spacer,
-            ],
-        )
+        let graphic = |label: &str| {
+            if self.style == Style::Ring || size == WidgetSize::Small2x2 {
+                UiNode::RingGauge {
+                    label: label.to_string(),
+                    ratio: 0.0,
+                    value_text: String::new(),
+                    color: SemanticColor::Tertiary,
+                }
+            } else {
+                UiNode::ProgressBar {
+                    label: String::new(),
+                    ratio: 0.0,
+                    value_text: String::new(),
+                    color: SemanticColor::Tertiary,
+                }
+            }
+        };
+        let says = || colored(message, 15.0, SemanticColor::Secondary);
+        let labels = || [USED, FREE, "總容量"].map(|label| detail_row(label, ""));
+        let heading = title("儲存空間");
+        let children = match size {
+            WidgetSize::Small2x2 => vec![heading, graphic(message)],
+            WidgetSize::Large4x4 => {
+                let mut children = vec![heading, says(), graphic("")];
+                if self.style != Style::Ring {
+                    children.push(UiNode::Spacer);
+                }
+                children.extend(labels());
+                children
+            }
+            WidgetSize::Medium4x2 | WidgetSize::XLarge6x4 => {
+                let mut info = vec![says(), UiNode::Spacer];
+                // 4×2 放不下第三列
+                let rows = if size == WidgetSize::Medium4x2 { 2 } else { 3 };
+                info.extend(labels().into_iter().take(rows));
+                let picture = if size == WidgetSize::Medium4x2 {
+                    column(0.0, vec![graphic("")]).with_width(112.0)
+                } else {
+                    column(0.0, vec![graphic("")]).with_flex_share(1.0)
+                };
+                vec![
+                    heading,
+                    row(
+                        16.0,
+                        vec![
+                            picture,
+                            column(CARD_GAP_COMPACT_DIP, info).with_flex_share(1.0),
+                        ],
+                    )
+                    .with_flex_share(1.0),
+                ]
+            }
+        };
+        card(CARD_GAP_COMPACT_DIP, children)
     }
 
     /// 標題列。磁碟分段持續缺席時保留舊資料，並在右側提示，不讓使用者把舊數字當成現況；
@@ -744,9 +788,21 @@ mod tests {
     #[test]
     fn loading_empty_and_degraded_states_are_distinct() {
         let mut mode = DiskSpace::default();
-        assert!(texts(&mode.render(WidgetSize::Small2x2)).contains(&"等待資料".to_string()));
+        let says = |mode: &DiskSpace, size, message: &str| {
+            let node = mode.render(size);
+            let ring = rings(&node);
+            assert!(ring.iter().all(|(_, value)| value.is_empty()), "{size:?}");
+            let all = texts(&node);
+            assert!(!all.iter().any(|t| t.contains("GB") || t.contains('%')));
+            all.iter().any(|t| t == message) || ring.iter().any(|(label, _)| label == message)
+        };
+        for size in SIZES {
+            assert!(says(&mode, size, "等待資料"), "{size:?}");
+        }
         assert!(mode.on_telemetry(&batch(Vec::new())));
-        assert!(texts(&mode.render(WidgetSize::Small2x2)).contains(&"尚無磁碟資料".to_string()));
+        for size in SIZES {
+            assert!(says(&mode, size, "未找到本機磁碟"), "{size:?}");
+        }
 
         mode.on_telemetry(&batch(vec![vol("C:\\", 141, 200)]));
         // 4 Hz 的空批次不會提早觸發；持續 3 秒才標示

@@ -772,7 +772,7 @@ fn a_long_service_menu_scrolls_to_the_last_item() {
     for n in menu.entries.len()..16 {
         menu.entries.push(MenuEntry::Item(MenuItem {
             icon: Some("spark"),
-            ..MenuItem::new(&format!("s{n}"), &format!("服務 {n}"))
+            ..MenuItem::new(format!("s{n}"), format!("服務 {n}"))
         }));
     }
     menu.anim.snap();

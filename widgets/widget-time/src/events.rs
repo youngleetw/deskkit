@@ -199,8 +199,6 @@ pub(crate) struct EventsState {
     pub tz_minutes: Option<i32>,
     /// 同步結果
     pub status: SyncStatus,
-    /// 宿主提供的示範行程（`preview=1`）：尚未連結任何來源時的預覽，不是使用者的資料
-    pub preview: bool,
     marks_base: i64,
     marks: Vec<bool>,
     rows: Vec<EventRow>,
@@ -255,7 +253,7 @@ fn parse_row(text: &str) -> Option<EventRow> {
 }
 
 impl EventsState {
-    /// 解析 `v1;tz=…;at=…;st=…[;preview=1];marks=<YYYYMMDD>:<0/1…>;ev=…` 線路字串；版本不符時回傳 `None`。
+    /// 解析 `v1;tz=…;at=…;st=…;marks=<YYYYMMDD>:<0/1…>;ev=…` 線路字串；版本不符時回傳 `None`。
     pub(crate) fn parse(wire: &str) -> Option<Self> {
         let mut fields = wire.trim().split(';');
         if fields.next()? != "v1" {
@@ -282,7 +280,6 @@ impl EventsState {
                         _ => SyncStatus::Unknown,
                     };
                 }
-                "preview" => state.preview = value == "1",
                 "marks" => {
                     if let Some((base, bits)) = value.split_once(':') {
                         if let Some(day) = parse_compact_date(base) {
@@ -423,8 +420,6 @@ ev=20261210|1000||m|牙醫 a=b|診所;ev=20261222|A||i|冬至|";
         let state = EventsState::parse(WIRE).unwrap();
         assert_eq!(state.tz_minutes, Some(480));
         assert_eq!(state.status, SyncStatus::Ok);
-        assert!(!state.preview);
-        assert!(EventsState::parse("v1;st=none;preview=1").is_some_and(|s| s.preview));
         assert!(state.has_mark(day(12, 9)));
         assert!(state.has_mark(day(12, 10)));
         assert!(!state.has_mark(day(12, 8)));

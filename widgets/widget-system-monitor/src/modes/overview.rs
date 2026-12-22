@@ -8,10 +8,10 @@ use deskkit_sdk::{MaskedTelemetryBatch, SemanticColor, UiNode, WidgetSize};
 
 use crate::history::{History, Presence};
 use crate::shared::{
-    Levels, TITLE_SIZE, WAITING, bar, caption, card, chart, clock, display_bytes, display_mhz,
-    empty_card, fixed_column, flex_column, format_pair, header, hero, meter, note, number, percent,
-    read_bool, read_threshold, ring, row, short_adapter_name, split_card, spread, stack, text,
-    title, trend_block, whole_pct,
+    Blank, Levels, TITLE_SIZE, WAITING, bar, caption, card, chart, clock, display_bytes,
+    display_mhz, empty_card, fixed_column, flex_column, format_pair, header, hero, meter, note,
+    number, percent, read_bool, read_threshold, ring, row, short_adapter_name, split_card, spread,
+    stack, text, title, trend_block, whole_pct,
 };
 
 /// 偏高負載起點（%）。
@@ -297,7 +297,7 @@ impl Overview {
                         .flatten()
                         .collect();
                 return if metrics.is_empty() {
-                    empty_card("系統", WAITING)
+                    self.empty_all(size)
                 } else {
                     self.render_all(size, &metrics)
                 };
@@ -309,9 +309,29 @@ impl Overview {
         match metric {
             Some(metric) => self.render_single(size, &metric),
             None if self.shown == Shown::Gpu && self.gpu_missing => {
-                empty_card(heading, "未偵測到顯示卡")
+                empty_card(size, heading, "未偵測到顯示卡", self.empty_single())
             }
-            None => empty_card(heading, WAITING),
+            None => empty_card(size, heading, WAITING, self.empty_single()),
+        }
+    }
+
+    /// 還沒有任何讀數時的總覽。
+    fn empty_all(&self, size: WidgetSize) -> UiNode {
+        let names = &["CPU", "GPU", "RAM"];
+        let blank = match self.style {
+            ChartStyle::Rings => Blank::Rings(names),
+            ChartStyle::Bars => Blank::Tracks(names),
+            ChartStyle::Trend => Blank::Chart(names),
+        };
+        empty_card(size, "系統", WAITING, blank)
+    }
+
+    /// 只看一項、而那一項沒有資料時的骨架。
+    const fn empty_single(&self) -> Blank<'static> {
+        match self.style {
+            ChartStyle::Rings => Blank::Ring(&[]),
+            ChartStyle::Bars => Blank::Tracks(&[""]),
+            ChartStyle::Trend => Blank::Chart(&[]),
         }
     }
 
@@ -393,7 +413,7 @@ impl Overview {
     /// 2×2 曲線：處理器數字與走勢，其餘指標併為底部一列。
     fn small_trend(&self, metrics: &[Metric]) -> UiNode {
         let Some((first, rest)) = metrics.split_first() else {
-            return empty_card("系統", WAITING);
+            return self.empty_all(WidgetSize::Small2x2);
         };
         let mut children = vec![
             title(first.name),

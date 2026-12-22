@@ -41,20 +41,22 @@ impl Drop for WinHttpHandleGuard {
     }
 }
 
-/// 單日預報摘要。
+/// 單日預報摘要。沒有取得的欄位為 `None`，不以其他數值代替。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DailyForecastItem {
     /// 日期或星期標籤（例如 `"週一"` 或 `"05/12"`）
     pub label: String,
     /// WMO 天氣代碼
-    pub wmo_code: u16,
+    pub wmo_code: Option<u16>,
     /// 當日最高溫（°C，四捨五入整數）
-    pub high_c: i32,
+    pub high_c: Option<i32>,
     /// 當日最低溫（°C，四捨五入整數）
-    pub low_c: i32,
+    pub low_c: Option<i32>,
+    /// 當日最高降雨機率 (`0..=100`)
+    pub rain_pct: Option<u8>,
 }
 
-/// 結構化即時天氣快照。
+/// 結構化即時天氣快照。只有目前氣溫一定有值；其餘欄位沒有取得時為 `None`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WeatherLiveState {
     /// 顯示城市名稱
@@ -62,24 +64,24 @@ pub struct WeatherLiveState {
     /// 目前氣溫（°C，四捨五入整數）
     pub temp_c: i32,
     /// 體感溫度（°C）
-    pub feels_like_c: i32,
+    pub feels_like_c: Option<i32>,
     /// 相對濕度 (`0..=100`)
-    pub humidity_pct: u8,
+    pub humidity_pct: Option<u8>,
     /// 風速 (`km/h`)
-    pub wind_kmh: u16,
+    pub wind_kmh: Option<u16>,
     /// WMO 天氣代碼
-    pub wmo_code: u16,
+    pub wmo_code: Option<u16>,
     /// 今日最高溫（°C）
-    pub today_high_c: i32,
+    pub today_high_c: Option<i32>,
     /// 今日最低溫（°C）
-    pub today_low_c: i32,
+    pub today_low_c: Option<i32>,
     /// 未來數日預報（最多 5 天）
     pub daily: Vec<DailyForecastItem>,
 }
 
 impl WeatherLiveState {
     /// 編碼為供 `com.deskkit.weather` 設定通道使用之精簡單行字串：
-    /// `city|temp|feels|hum|wind|wmo|hi|lo|label,wmo,hi,lo;...`
+    /// `city|temp|feels|hum|wind|wmo|hi|lo|label,wmo,hi,lo,rain;...`；沒有取得的欄位留空。
     #[must_use]
     pub fn to_wire_string(&self) -> String {
         let safe_city = self.city.replace(['|', ';', '\n', '\r'], " ");
@@ -89,21 +91,32 @@ impl WeatherLiveState {
             .take(5)
             .map(|d| {
                 let lbl = d.label.replace(['|', ';', ',', '\n', '\r'], " ");
-                format!("{lbl},{},{},{}", d.wmo_code, d.high_c, d.low_c)
+                format!(
+                    "{lbl},{},{},{},{}",
+                    field(d.wmo_code),
+                    field(d.high_c),
+                    field(d.low_c),
+                    field(d.rain_pct)
+                )
             })
             .collect::<Vec<_>>()
             .join(";");
         format!(
             "{safe_city}|{}|{}|{}|{}|{}|{}|{}|{days}",
             self.temp_c,
-            self.feels_like_c,
-            self.humidity_pct,
-            self.wind_kmh,
-            self.wmo_code,
-            self.today_high_c,
-            self.today_low_c
+            field(self.feels_like_c),
+            field(self.humidity_pct),
+            field(self.wind_kmh),
+            field(self.wmo_code),
+            field(self.today_high_c),
+            field(self.today_low_c)
         )
     }
+}
+
+/// 線路欄位：沒有取得的值為空字串。
+fn field(value: Option<impl ToString>) -> String {
+    value.map_or_else(String::new, |v| v.to_string())
 }
 
 /// 透過原生 `WinHTTP` 同步 Open-Meteo 即時天氣（應由背景執行緒呼叫，絕不阻塞 UI）。
@@ -118,11 +131,15 @@ pub fn fetch_live_weather_state(city: &str) -> Result<WeatherLiveState, String> 
     };
 
     let (resolved_name, lat, lon) = resolve_city_coordinates(query_city)?;
-    let forecast_path = format!(
-        "/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=5"
-    );
-    let body = https_get_utf8("api.open-meteo.com", &forecast_path)?;
+    let body = https_get_utf8("api.open-meteo.com", &forecast_path(lat, lon))?;
     parse_open_meteo_forecast(&resolved_name, &body)
+}
+
+/// 目前天氣與 5 日預報的請求路徑。
+fn forecast_path(lat: f64, lon: f64) -> String {
+    format!(
+        "/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days=5"
+    )
 }
 
 fn resolve_city_coordinates(city: &str) -> Result<(String, f64, f64), String> {
@@ -197,7 +214,7 @@ pub fn parse_geocoding_result(
 /// 解析 Open-Meteo Forecast JSON 回應。
 ///
 /// # Errors
-/// JSON 缺少必要欄位時回傳錯誤。
+/// JSON 格式無效或缺少目前氣溫時回傳錯誤；其他欄位缺少時為 `None`。
 pub fn parse_open_meteo_forecast(city: &str, json_str: &str) -> Result<WeatherLiveState, String> {
     let root: Value =
         serde_json::from_str(json_str).map_err(|e| format!("Forecast JSON 解析失敗: {e}"))?;
@@ -211,70 +228,43 @@ pub fn parse_open_meteo_forecast(city: &str, json_str: &str) -> Result<WeatherLi
             .and_then(Value::as_f64)
             .ok_or_else(|| "缺少 temperature_2m".to_string())?,
     );
-    let feels_like_c = round_i32(
-        current
-            .get("apparent_temperature")
-            .and_then(Value::as_f64)
-            .unwrap_or(f64::from(temp_c)),
-    );
-    let humidity_pct = clamp_u8(
-        current
-            .get("relative_humidity_2m")
-            .and_then(Value::as_f64)
-            .unwrap_or(60.0),
-    );
-    let wind_kmh = clamp_u16(
-        current
-            .get("wind_speed_10m")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0),
-    );
-    let wmo_code = clamp_u16(
-        current
-            .get("weather_code")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0),
-    );
+    let now = |key: &str| current.get(key).and_then(Value::as_f64);
 
     let mut daily_items = Vec::new();
     if let Some(daily) = root.get("daily") {
-        let times = daily.get("time").and_then(Value::as_array);
-        let codes = daily.get("weather_code").and_then(Value::as_array);
-        let highs = daily.get("temperature_2m_max").and_then(Value::as_array);
-        let lows = daily.get("temperature_2m_min").and_then(Value::as_array);
-
-        if let (Some(ts), Some(cs), Some(hs), Some(ls)) = (times, codes, highs, lows) {
-            let count = ts.len().min(cs.len()).min(hs.len()).min(ls.len()).min(5);
-            for i in 0..count {
-                let date_str = ts[i].as_str().unwrap_or("");
-                let label = if i == 0 {
+        let dates = daily.get("time").and_then(Value::as_array);
+        // 某一欄缺少或較短時，只有那一欄的值未知
+        let value = |key: &str, day: usize| {
+            daily
+                .get(key)
+                .and_then(|column| column.get(day))
+                .and_then(Value::as_f64)
+        };
+        for (day, date) in dates.into_iter().flatten().take(5).enumerate() {
+            daily_items.push(DailyForecastItem {
+                label: if day == 0 {
                     "今天".to_string()
                 } else {
-                    short_date_label(date_str)
-                };
-                daily_items.push(DailyForecastItem {
-                    label,
-                    wmo_code: clamp_u16(cs[i].as_f64().unwrap_or(f64::from(wmo_code))),
-                    high_c: round_i32(hs[i].as_f64().unwrap_or(f64::from(temp_c + 2))),
-                    low_c: round_i32(ls[i].as_f64().unwrap_or(f64::from(temp_c - 3))),
-                });
-            }
+                    short_date_label(date.as_str().unwrap_or(""))
+                },
+                wmo_code: value("weather_code", day).map(clamp_u16),
+                high_c: value("temperature_2m_max", day).map(round_i32),
+                low_c: value("temperature_2m_min", day).map(round_i32),
+                rain_pct: value("precipitation_probability_max", day).and_then(percent),
+            });
         }
     }
-
-    let (today_high_c, today_low_c) = daily_items
-        .first()
-        .map_or((temp_c + 3, temp_c - 3), |d| (d.high_c, d.low_c));
+    let today = daily_items.first();
 
     Ok(WeatherLiveState {
         city: city.to_string(),
         temp_c,
-        feels_like_c,
-        humidity_pct,
-        wind_kmh,
-        wmo_code,
-        today_high_c,
-        today_low_c,
+        feels_like_c: now("apparent_temperature").map(round_i32),
+        humidity_pct: now("relative_humidity_2m").and_then(percent),
+        wind_kmh: now("wind_speed_10m").map(clamp_u16),
+        wmo_code: now("weather_code").map(clamp_u16),
+        today_high_c: today.and_then(|d| d.high_c),
+        today_low_c: today.and_then(|d| d.low_c),
         daily: daily_items,
     })
 }
@@ -295,11 +285,10 @@ fn round_i32(v: f64) -> i32 {
     }
 }
 
-fn clamp_u8(v: f64) -> u8 {
+/// 整數百分比；超出 0–100 的值不可信，視為未知。
+fn percent(v: f64) -> Option<u8> {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    {
-        v.round().clamp(0.0, 100.0) as u8
-    }
+    (0.0..=100.0).contains(&v).then(|| v.round() as u8)
 }
 
 fn clamp_u16(v: f64) -> u16 {
@@ -438,24 +427,74 @@ mod tests {
                 "time": ["2026-05-01", "2026-05-02", "2026-05-03", "2026-05-04", "2026-05-05"],
                 "weather_code": [2, 61, 0, 3, 95],
                 "temperature_2m_max": [29.2, 25.1, 30.8, 27.4, 24.9],
-                "temperature_2m_min": [21.3, 20.0, 22.1, 21.8, 19.6]
+                "temperature_2m_min": [21.3, 20.0, 22.1, 21.8, 19.6],
+                "precipitation_probability_max": [10, 85, 0, null, 140]
             }
         }"#;
         let state = parse_open_meteo_forecast("台北", sample).expect("parse forecast");
         assert_eq!(state.city, "台北");
         assert_eq!(state.temp_c, 26);
-        assert_eq!(state.feels_like_c, 29);
-        assert_eq!(state.humidity_pct, 72);
-        assert_eq!(state.wind_kmh, 14);
-        assert_eq!(state.wmo_code, 2);
-        assert_eq!(state.today_high_c, 29);
-        assert_eq!(state.today_low_c, 21);
+        assert_eq!(state.feels_like_c, Some(29));
+        assert_eq!(state.humidity_pct, Some(72));
+        assert_eq!(state.wind_kmh, Some(14));
+        assert_eq!(state.wmo_code, Some(2));
+        assert_eq!(state.today_high_c, Some(29));
+        assert_eq!(state.today_low_c, Some(21));
         assert_eq!(state.daily.len(), 5);
         assert_eq!(state.daily[0].label, "今天");
         assert_eq!(state.daily[1].label, "05/02");
+        // 0% 是真實數值；`null` 與超出範圍的值都是未知
+        let rain: Vec<Option<u8>> = state.daily.iter().map(|d| d.rain_pct).collect();
+        assert_eq!(rain, [Some(10), Some(85), Some(0), None, None]);
 
         let wire = state.to_wire_string();
-        assert!(wire.starts_with("台北|26|29|72|14|2|29|21|今天,2,29,21;05/02,61,25,20;"));
+        assert_eq!(
+            wire,
+            "台北|26|29|72|14|2|29|21|今天,2,29,21,10;05/02,61,25,20,85;\
+             05/03,0,31,22,0;05/04,3,27,22,;05/05,95,25,20,"
+        );
+    }
+
+    #[test]
+    fn missing_fields_stay_unknown_instead_of_invented() {
+        let parse = |json: &str| parse_open_meteo_forecast("台北", json);
+        let only_temp = parse(r#"{"current": {"temperature_2m": 26.4}}"#).expect("temperature");
+        assert_eq!(only_temp.to_wire_string(), "台北|26|||||||");
+        assert_eq!(only_temp.daily, [] as [DailyForecastItem; 0]);
+
+        // 沒有降雨機率、最高溫較短、最低溫整欄缺少：其他欄位照常
+        let partial = parse(
+            r#"{
+            "current": {"temperature_2m": -3.6, "relative_humidity_2m": 130, "wind_speed_10m": null},
+            "daily": {
+                "time": ["2026-05-01", "2026-05-02"],
+                "weather_code": [null, 61],
+                "temperature_2m_max": [-1.2]
+            }
+        }"#,
+        )
+        .expect("partial");
+        assert_eq!(
+            partial.to_wire_string(),
+            "台北|-4|||||-1||今天,,-1,,;05/02,61,,,"
+        );
+
+        assert!(parse(r#"{"current": {"relative_humidity_2m": 60}}"#).is_err());
+    }
+
+    #[test]
+    fn one_request_asks_for_the_chance_of_rain_too() {
+        let path = forecast_path(25.033, 121.5654);
+        assert!(path.starts_with("/v1/forecast?latitude=25.0330&longitude=121.5654&"));
+        let daily = path
+            .split('&')
+            .find_map(|part| part.strip_prefix("daily="))
+            .expect("daily");
+        assert!(
+            daily
+                .split(',')
+                .any(|v| v == "precipitation_probability_max")
+        );
     }
 
     #[test]

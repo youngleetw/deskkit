@@ -33,9 +33,9 @@ use super::gallery::{
 use super::ia;
 use super::{
     ButtonKind, CARD_PAD, GROUP_GAP, HitId, HitZone, MANAGER_TAB_GALLERY, ManagerColors,
-    ManagerUiState, ManagerWidgetEntry, PageCtx, SYS_NAV_LABELS, ThumbnailSample, button_width,
-    draw_ui_paragraph, draw_ui_text, draw_widget_badge, measure_ui_text, no_widget_enabled,
-    paint_empty_state_card, paint_recovery_card, paint_welcome_card, solid, stroke_inset_rounded,
+    ManagerUiState, ManagerWidgetEntry, PageCtx, SYS_NAV_LABELS, button_width, draw_ui_paragraph,
+    draw_ui_text, draw_widget_badge, measure_ui_text, no_widget_enabled, paint_empty_state_card,
+    paint_recovery_card, paint_welcome_card, solid, stroke_inset_rounded,
 };
 use crate::RenderError;
 use crate::focus::FocusRect;
@@ -529,17 +529,6 @@ pub fn card_desktop_count(ui: &ManagerUiState, w: usize, card: &ShelfCard) -> us
         package,
         card,
     )
-}
-
-/// 目前顯示的縮圖是不是示意樣本，以及原因。
-pub fn card_sample(ui: &ManagerUiState, w: usize, card: &ShelfCard) -> ThumbnailSample {
-    thumb_key(ui, w, card.size, card.mode.as_deref())
-        .and_then(|key| match ui.thumbs.lookup(&key) {
-            ThumbLookup::Exact(ThumbState::Ready(img))
-            | ThumbLookup::Stale(_, ThumbState::Ready(img)) => Some(img.sample),
-            _ => None,
-        })
-        .unwrap_or_default()
 }
 
 /// 膠囊與切換鈕的文字大小。
@@ -1357,7 +1346,7 @@ unsafe fn paint_shelf_cell(
     unsafe {
         if action.bottom >= list_clip && title.top <= ui.window_height_dip {
             let count = card_desktop_count(ui, w, card);
-            let title_end = draw_cell_title(page, section, card, title)?;
+            draw_cell_title(page, section, card, title)?;
             // 滑到卡片上時「加入」也亮起：提示要按的是這裡
             let lit = !paused
                 && [&card_hit, &add_hit]
@@ -1366,18 +1355,6 @@ unsafe fn paint_shelf_cell(
             draw_add_button(page, add, lit, paused)?;
             if count > 0 {
                 draw_count_badge(page, count, add.right + 10.0, action)?;
-            }
-            if let Some(label) = card_sample(ui, w, card).label() {
-                let tag_w = measure_ui_text(page.dwrite(), label, 10.5, 400).ceil() + 12.0;
-                // 名稱後面放得下就放那裡；小型卡片名稱太長時改放在「加入」右邊
-                let slot = if title_end + 8.0 + tag_w <= title.right {
-                    Some((title_end + 8.0, title))
-                } else {
-                    (count == 0).then_some((add.right + 8.0, action))
-                };
-                if let Some((left, row)) = slot {
-                    draw_sample_tag(page, label, left, tag_w, row)?;
-                }
             }
         }
     }
@@ -1402,19 +1379,18 @@ const ADD_LABEL: &str = "+ 加入";
 /// 名稱列寬於這個值時，並排比較的模式名稱後面再寫尺寸（小型卡片放不下，上方膠囊已標明）。
 const TITLE_WITH_SIZE_MIN_W: f32 = 200.0;
 
-/// 卡片名稱：尺寸展開為尺寸，並排比較為模式（放得下時後面加上尺寸）。回傳文字右緣。
+/// 卡片名稱：尺寸展開為尺寸，並排比較為模式（放得下時後面加上尺寸）。
 unsafe fn draw_cell_title(
     page: &PageCtx<'_>,
     section: &ShelfSection,
     card: &ShelfCard,
     row: FocusRect,
-) -> Result<f32, RenderError> {
+) -> Result<(), RenderError> {
     let size = gallery::size_name(card.size);
     let mode = (section.choice.view == ShelfView::Compare)
         .then(|| mode_label(&section.modes, card.mode.as_deref()))
         .flatten();
     let name = mode.unwrap_or(size);
-    let name_end = row.left + measure_ui_text(page.dwrite(), name, 12.5, 600).ceil();
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
         draw_ui_text(
@@ -1428,9 +1404,9 @@ unsafe fn draw_cell_title(
             0,
         )?;
         if mode.is_none() || row.width() < TITLE_WITH_SIZE_MIN_W {
-            return Ok(name_end);
+            return Ok(());
         }
-        let left = name_end + 6.0;
+        let left = row.left + measure_ui_text(page.dwrite(), name, 12.5, 600).ceil() + 6.0;
         draw_ui_text(
             page.ctx,
             page.dwrite(),
@@ -1440,8 +1416,7 @@ unsafe fn draw_cell_title(
             D2D_RECT_F { left, ..rect(row) },
             page.colors.text_secondary,
             0,
-        )?;
-        Ok(left + measure_ui_text(page.dwrite(), size, 12.0, 400).ceil())
+        )
     }
 }
 
@@ -1526,37 +1501,6 @@ unsafe fn draw_count_badge(
             },
             page.colors.text_secondary,
             0,
-        )
-    }
-}
-
-/// 示意樣本的標示（畫在卡片外，不蓋住小工具的畫面）。
-unsafe fn draw_sample_tag(
-    page: &PageCtx<'_>,
-    label: &str,
-    left: f32,
-    width: f32,
-    row: FocusRect,
-) -> Result<(), RenderError> {
-    let mid = f32::midpoint(row.top, row.bottom);
-    let bounds = FocusRect::new(left, mid - 8.0, left + width, mid + 8.0);
-    let color = if page.colors.high_contrast {
-        page.colors.text_primary
-    } else {
-        page.colors.hairline
-    };
-    // SAFETY: 呼叫端確保位於有效繪製階段。
-    unsafe {
-        stroke_inset_rounded(page.ctx, rect(bounds), 8.0, color, 1.0)?;
-        draw_ui_text(
-            page.ctx,
-            page.dwrite(),
-            label,
-            10.5,
-            400,
-            rect(bounds),
-            page.colors.text_secondary,
-            1,
         )
     }
 }
