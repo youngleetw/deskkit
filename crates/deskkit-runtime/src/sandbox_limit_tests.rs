@@ -500,6 +500,57 @@ fn ephemeral_instances_share_the_cache_but_never_add_to_it_or_touch_disk() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// 只用來確認有沒有接上的通知處理。
+struct NoopSink;
+
+impl crate::NotifySink for NoopSink {
+    fn notify(
+        &self,
+        _origin: crate::NotifyOrigin<'_>,
+        _note: deskkit_common::notify_policy::Notification,
+    ) -> Result<(), deskkit_common::notify_policy::NotifyError> {
+        Ok(())
+    }
+
+    fn schedule(
+        &self,
+        _origin: crate::NotifyOrigin<'_>,
+        _id: &str,
+        _at_ms: u64,
+        _note: deskkit_common::notify_policy::Notification,
+    ) -> Result<(), deskkit_common::notify_policy::NotifyError> {
+        Ok(())
+    }
+
+    fn cancel(&self, _origin: crate::NotifyOrigin<'_>, _id: &str) -> bool {
+        true
+    }
+
+    fn cancel_all(&self, _origin: crate::NotifyOrigin<'_>) {}
+}
+
+/// 預覽與桌面實例同一個 ID：預覽接上通知處理的話，會改寫或取消使用者真正的提醒。
+#[test]
+fn only_resident_instances_can_reach_the_notification_sink() {
+    let host = WasmComponentHost::new(SandboxLimits::default()).expect("host");
+    host.set_notify_sink(std::sync::Arc::new(NoopSink));
+    let msha = sha256_hex(b"manifest");
+    let cwasm = host
+        .precompile_component(host_api_wat().as_bytes())
+        .expect("precompile");
+    host.trust_artifact("com.example.hostapi", &sha256_hex(&cwasm), &msha);
+    let mut declared = host_api_manifest();
+    declared.permissions.notifications = true;
+    let preview = host
+        .instantiate_precompiled_ephemeral(declared.clone(), &msha, || Ok(cwasm.clone()))
+        .expect("ephemeral");
+    assert!(!preview.has_notify_sink());
+    let resident = host
+        .instantiate_precompiled_cached(declared, &msha, || Ok(cwasm.clone()))
+        .expect("resident");
+    assert!(resident.has_notify_sink());
+}
+
 /// WIT 0.6.0（寬度鎖定 style-props）元件 AOT 預編譯成 `.cwasm` 後可正常載入。
 #[test]
 fn widget_built_against_wit_0_6_0_loads_from_cwasm_on_the_0_6_0_host() {

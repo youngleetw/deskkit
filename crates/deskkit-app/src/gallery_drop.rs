@@ -881,7 +881,7 @@ mod tests {
             bgra_pixels: vec![0; 64],
             outset_dip: CARD_SHADOW_OUTSET_DIP,
             revision,
-            sample: false,
+            sample: deskkit_render::ThumbnailSample::None,
         };
         let mut desk = Desk::new();
         assert!(desk.drop.picture_due(desk.now, ThemeMode::Dark).is_none());
