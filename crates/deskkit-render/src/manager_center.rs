@@ -8118,7 +8118,7 @@ fn caption_button_colors(
 }
 
 /// 捲動時承托視窗三鍵的膠囊：100% 不透明底（集中 token `sheet_bg`）杜絕底層透字，
-/// D2D 高斯模糊軟陰影＋頂緣高光（與 Quick Look 預覽、按鈕頂高光同一語彙）取代
+/// D2D 高斯模糊軟陰影＋均勻髮絲邊框（與 Quick Look 預覽同一語彙）取代
 /// 未模糊黑矩形；高對比為實心底色。
 ///
 /// # Safety
@@ -8160,21 +8160,6 @@ unsafe fn paint_caption_cluster_pill(
         let bg_brush = solid(ctx, colors.sheet_bg)?;
         ctx.FillRoundedRectangle(&raw const pill_rr, &bg_brush);
         stroke_inset_rounded(ctx, rect, 9.0, colors.hairline, 1.0)?;
-        // 頂緣高光（與按鈕頂高光同一語彙）
-        let highlight = solid(ctx, colors.button_top_highlight)?;
-        ctx.DrawLine(
-            Vector2 {
-                X: rect.left + 9.0,
-                Y: rect.top + 0.5,
-            },
-            Vector2 {
-                X: rect.right - 9.0,
-                Y: rect.top + 0.5,
-            },
-            &highlight,
-            1.0,
-            None,
-        );
         Ok(())
     }
 }
@@ -8318,7 +8303,7 @@ unsafe fn paint_floating_undo_toast(
     ui.floating_toast_rect = Some(rect);
     let radius = pill_h * 0.5;
     let dark_ui = !matches!(ui.theme, ThemeMode::Light);
-    // 集中 token：面板底色（不透明）、髮絲外框與頂緣高光；高維持實心底色加實線框
+    // 集中 token：面板底色（不透明）、髮絲外框；高維持實心底色加實線框
     let (bg_col, border_col, border_w) = if colors.high_contrast {
         (colors.window_bg, colors.text_primary, 2.0)
     } else {
@@ -8355,24 +8340,6 @@ unsafe fn paint_floating_undo_toast(
         }
         ctx.FillRoundedRectangle(&raw const rr, &solid(ctx, bg_col)?);
         stroke_inset_rounded(ctx, rect, radius, border_col, border_w)?;
-        if !colors.high_contrast {
-            // 頂緣高光（與按鈕頂高光同一語彙）
-            let highlight = solid(ctx, colors.button_top_highlight)?;
-            ctx.DrawLine(
-                Vector2 {
-                    X: rect.left + radius,
-                    Y: rect.top + 0.5,
-                },
-                Vector2 {
-                    X: rect.right - radius,
-                    Y: rect.top + 0.5,
-                },
-                &highlight,
-                1.0,
-                None,
-            );
-        }
-
         let mut text_right = rect.right - pad_x;
         if let Some(hit_id) = undo_hit {
             let page = PageCtx {
@@ -12368,7 +12335,7 @@ unsafe fn draw_sidebar_glyph(
 }
 
 /// 繪製側邊欄選中列底色：Quiet Glass 克制玻璃膠囊（§10.1）——比未選中列略亮的底槽、
-/// 頂緣高光與左側細強調色指示條；高對比時改實心強調色並加外環（選取狀態不只靠顏色）。
+/// 左側細強調色指示條；高對比時改實心強調色並加外環（選取狀態不只靠顏色）。
 unsafe fn draw_sidebar_selection_pill(
     ctx: &ID2D1DeviceContext,
     rect: D2D_RECT_F,
@@ -12403,25 +12370,11 @@ unsafe fn draw_sidebar_selection_pill(
             )?;
             return Ok(());
         }
-        // 玻璃膠囊：略亮底槽＋頂緣高光（與按鈕頂高光同一語彙）
+        // 玻璃膠囊：略亮底槽
         ctx.FillRoundedRectangle(&raw const rr, &solid(ctx, colors.control_hover)?);
         if let Some(hairline) = colors.accent_border {
             stroke_inset_rounded(ctx, rect, SIDEBAR_PILL_RADIUS, hairline, 0.5)?;
         }
-        let highlight = solid(ctx, colors.button_top_highlight)?;
-        ctx.DrawLine(
-            Vector2 {
-                X: rect.left + SIDEBAR_PILL_RADIUS,
-                Y: rect.top + 0.5,
-            },
-            Vector2 {
-                X: rect.right - SIDEBAR_PILL_RADIUS,
-                Y: rect.top + 0.5,
-            },
-            &highlight,
-            1.0,
-            None,
-        );
         // 細強調色指示條（左側、垂直置中）：選中態的克制識別
         let mid_y = f32::midpoint(rect.top, rect.bottom);
         let bar = D2D1_ROUNDED_RECT {
@@ -12469,7 +12422,7 @@ unsafe fn draw_sidebar_icon_slot(
             colors.control_bg
         };
         ctx.FillRoundedRectangle(&raw const rr, &solid(ctx, slot)?);
-        // 極細內微光邊框：讓玻璃底槽有邊界而不靠彩色（頂高光語彙）
+        // 極細均勻內框：讓玻璃底槽有邊界而不靠彩色
         let inner = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: rect.left + 0.5,
@@ -12483,7 +12436,7 @@ unsafe fn draw_sidebar_icon_slot(
         let glow = if selected {
             colors.accent_text
         } else {
-            colors.button_top_highlight
+            colors.card_border
         };
         ctx.DrawRoundedRectangle(&raw const inner, &solid(ctx, glow)?, 0.7, None);
         Ok(())
@@ -12636,47 +12589,13 @@ unsafe fn draw_group_card(
         let bg = solid(ctx, colors.card_bg)?;
         ctx.FillRoundedRectangle(&raw const rr, &bg);
 
-        // 2. 頂部柔和鏡面光（alpha 為 0 時跳過，例如高對比軌道）
-        if colors.surface_top_sheen.a > 0.001 {
-            let stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: to_d2d(colors.surface_top_sheen),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: to_d2d(ColorRgba::new(1.0, 1.0, 1.0, 0.0)),
-                },
-            ];
-            if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
-                ctx,
-                &stops,
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            ) {
-                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: Vector2 {
-                        X: 0.0,
-                        Y: rect.top,
-                    },
-                    endPoint: Vector2 {
-                        X: 0.0,
-                        Y: rect.top + (rect.bottom - rect.top) * 0.55,
-                    },
-                };
-                if let Ok(gb) = ctx.CreateLinearGradientBrush(&raw const props, None, &sc) {
-                    ctx.FillRoundedRectangle(&raw const rr, &gb);
-                }
-            }
-        }
-
-        // 3. 外緣極淡陰影髮絲線（在亮色桌布上仍保有清晰輪廓；alpha 為 0 時跳過）
+        // 2. 外緣極淡陰影髮絲線（在亮色桌布上仍保有清晰輪廓；alpha 為 0 時跳過）
         if colors.surface_edge_shadow.a > 0.001 {
             let edge = solid(ctx, colors.surface_edge_shadow)?;
             ctx.DrawRoundedRectangle(&raw const rr, &edge, 1.0, None);
         }
 
-        // 4. 唯一的髮絲內緣框
+        // 3. 唯一的髮絲內緣框
         if colors.card_border.a > 0.001 {
             let inset = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
@@ -12690,52 +12609,6 @@ unsafe fn draw_group_card(
             };
             let bd = solid(ctx, colors.card_border)?;
             ctx.DrawRoundedRectangle(&raw const inset, &bd, 1.0, None);
-        } else {
-            // Quiet Glass：深色卡片的「割邊」——垂直漸層髮絲線（頂 0.22 → 底 0.04），
-            // 模擬上方光源；漸層不可用時退回均一的 0.10 髮絲線。
-            let stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: to_d2d(ColorRgba::new(1.0, 1.0, 1.0, 0.22)),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: to_d2d(ColorRgba::new(1.0, 1.0, 1.0, 0.04)),
-                },
-            ];
-            let inset = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: rect.left + 0.5,
-                    top: rect.top + 0.5,
-                    right: rect.right - 0.5,
-                    bottom: rect.bottom - 0.5,
-                },
-                radiusX: 9.5,
-                radiusY: 9.5,
-            };
-            if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
-                ctx,
-                &stops,
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            ) {
-                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: Vector2 {
-                        X: rect.left,
-                        Y: rect.top,
-                    },
-                    endPoint: Vector2 {
-                        X: rect.left,
-                        Y: rect.bottom,
-                    },
-                };
-                if let Ok(gb) = ctx.CreateLinearGradientBrush(&raw const props, None, &sc) {
-                    ctx.DrawRoundedRectangle(&raw const inset, &gb, 1.0, None);
-                } else {
-                    let b = solid(ctx, ColorRgba::new(1.0, 1.0, 1.0, 0.10))?;
-                    ctx.DrawRoundedRectangle(&raw const inset, &b, 1.0, None);
-                }
-            }
         }
         Ok(())
     }
@@ -13222,30 +13095,6 @@ unsafe fn draw_mac_button(
         } else if let Some(hairline) = colors.accent_border {
             // 淺色強調色在卡片上看不出按鈕邊界：加髮絲外框（`FP-23`）
             stroke_inset_rounded(ctx, rect, radius, hairline, 0.5)?;
-        }
-        // Quiet Glass §2.1：按鈕頂緣 1 DIP 微高光（模擬上方光源）；高對比與停用時不畫。
-        // 膠囊頂部是兩半圓端之間的直線段，高光自兩端以圓角半徑向內縮，避免跨越弧線。
-        let hl = colors.button_top_highlight;
-        if !colors.high_contrast && kind != ButtonKind::Disabled && hl.a > 0.001 {
-            let half_w = (rect.right - rect.left) * 0.5;
-            let inset = radius.min((half_w - 0.5).max(0.0));
-            if half_w - inset > 0.5 {
-                let brush = solid(ctx, hl)?;
-                let y = rect.top + 0.5;
-                ctx.DrawLine(
-                    Vector2 {
-                        X: rect.left + inset,
-                        Y: y,
-                    },
-                    Vector2 {
-                        X: rect.right - inset,
-                        Y: y,
-                    },
-                    &brush,
-                    1.0,
-                    None,
-                );
-            }
         }
         draw_ui_text(ctx, dwrite, label, 13.0, 400, rect, text_col, 1)
     }
@@ -13867,80 +13716,13 @@ unsafe fn paint_sheet_backdrop(
             )?;
             return Ok(());
         }
-        // Quiet Glass §11.1-1（M06① 統一）：面板切邊＝1px 垂直漸層細邊（頂 0.22 → 底 0.04，
-        // 與群組卡片 `draw_group_card` 同一語彙；淺色以深墨同比例），取代舊四邊均質實線框。
-        let (edge_top, edge_bottom, fallback) = if light {
-            (
-                ColorRgba::new(0.0, 0.0, 0.0, 0.14),
-                ColorRgba::new(0.0, 0.0, 0.0, 0.03),
-                ColorRgba::new(0.0, 0.0, 0.0, 0.10),
-            )
+        // 面板切邊：四周均勻的 1px 髮絲線（與群組卡片同一語彙）
+        let edge = if light {
+            ColorRgba::new(0.0, 0.0, 0.0, 0.08)
         } else {
-            (
-                ColorRgba::new(1.0, 1.0, 1.0, 0.22),
-                ColorRgba::new(1.0, 1.0, 1.0, 0.04),
-                ColorRgba::new(1.0, 1.0, 1.0, 0.12),
-            )
+            ColorRgba::new(1.0, 1.0, 1.0, 0.10)
         };
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: to_d2d(edge_top),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: to_d2d(edge_bottom),
-            },
-        ];
-        let mut drew_gradient = false;
-        if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
-            ctx,
-            &stops,
-            D2D1_GAMMA_2_2,
-            D2D1_EXTEND_MODE_CLAMP,
-        ) {
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: Vector2 {
-                    X: sheet_rr.rect.left,
-                    Y: sheet_rr.rect.top,
-                },
-                endPoint: Vector2 {
-                    X: sheet_rr.rect.left,
-                    Y: sheet_rr.rect.bottom,
-                },
-            };
-            if let Ok(gb) = ctx.CreateLinearGradientBrush(&raw const props, None, &sc) {
-                ctx.DrawRoundedRectangle(&raw const sheet_rr, &gb, 1.0, None);
-                drew_gradient = true;
-            }
-        }
-        if !drew_gradient {
-            // 後備：漸層不可用時退回舊均質細邊（與群組卡片後備語彙一致）
-            let b = solid(ctx, fallback)?;
-            ctx.DrawRoundedRectangle(&raw const sheet_rr, &b, 1.0, None);
-        }
-        // 頂緣超薄內高光（§11.1-1；與按鈕頂高光同一 token，內縮規避 14 DIP 圓角）
-        let hl = colors.button_top_highlight;
-        if hl.a > 0.001 {
-            let left = sheet_rr.rect.left + 14.0;
-            let right = sheet_rr.rect.right - 14.0;
-            if right - left > 1.0 {
-                let brush = solid(ctx, hl)?;
-                ctx.DrawLine(
-                    Vector2 {
-                        X: left,
-                        Y: sheet_rr.rect.top + 0.5,
-                    },
-                    Vector2 {
-                        X: right,
-                        Y: sheet_rr.rect.top + 0.5,
-                    },
-                    &brush,
-                    1.0,
-                    None,
-                );
-            }
-        }
+        ctx.DrawRoundedRectangle(&raw const sheet_rr, &solid(ctx, edge)?, 1.0, None);
     }
     Ok(())
 }
@@ -16226,7 +16008,6 @@ default = "true"
             assert_eq!(c.card_border, pal.surface_border);
             assert_eq!(c.separator, pal.separator);
             assert_eq!(c.hairline, pal.separator);
-            assert_eq!(c.surface_top_sheen, pal.surface_top_sheen);
             assert_eq!(c.surface_edge_shadow, pal.surface_edge_shadow);
             assert_eq!(c.text_primary, pal.text_primary);
             assert!(!c.high_contrast);
@@ -16241,8 +16022,7 @@ default = "true"
         ] {
             let c = ManagerColors::resolve(ThemeMode::HighContrast, false, &palette);
             assert!(c.high_contrast);
-            // 鏡面光與邊緣陰影在高對比下停用（alpha 0，繪製時跳過）
-            assert!(c.surface_top_sheen.a.abs() < f32::EPSILON);
+            // 邊緣陰影在高對比下停用（alpha 0，繪製時跳過）
             assert!(c.surface_edge_shadow.a.abs() < f32::EPSILON);
             assert!(c.control_shadow.a.abs() < f32::EPSILON);
         }
@@ -16366,8 +16146,8 @@ default = "true"
     fn dark_text_and_separator_use_quiet_glass_alphas() {
         let colors = ManagerColors::base_for_theme(ThemeMode::Dark, false);
         assert_eq!(colors.text_primary.a, 0.96);
-        assert_eq!(colors.text_secondary.a, 0.62);
-        assert_eq!(colors.text_muted.a, 0.38);
+        assert_eq!(colors.text_secondary.a, 0.70);
+        assert_eq!(colors.text_muted.a, 0.50);
         assert_eq!(colors.hairline.a, 0.11);
     }
 

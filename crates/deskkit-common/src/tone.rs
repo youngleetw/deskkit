@@ -128,6 +128,105 @@ pub const TINT_SWATCHES: [TintSwatch; 12] = [
     },
 ];
 
+/// 卡片材質風格（皆為素雅霧面，沒有任何鏡面高光選項）。
+///
+/// 設定檔若出現較新版本才有的風格名稱，讀取時退回 [`Self::SatinGlass`]，不會使整份版面檔失效。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaterialStyle {
+    /// 近乎不透明的霧面實色
+    MatteSolid,
+    /// 較通透的淡彩玻璃
+    TranslucentTint,
+    /// 無投影，僅以髮絲邊框勾勒輪廓
+    MinimalHairline,
+    /// 絲緞霧面玻璃（預設）
+    #[default]
+    #[serde(other)]
+    SatinGlass,
+}
+
+impl MaterialStyle {
+    /// 依設定介面展示順序排列的全部風格。
+    pub const ALL: [Self; 4] = [
+        Self::SatinGlass,
+        Self::MatteSolid,
+        Self::TranslucentTint,
+        Self::MinimalHairline,
+    ];
+
+    /// 顯示名稱。
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SatinGlass => "絲緞",
+            Self::MatteSolid => "霧面",
+            Self::TranslucentTint => "淡彩",
+            Self::MinimalHairline => "極簡",
+        }
+    }
+
+    /// 於 [`Self::ALL`] 中的索引。
+    #[must_use]
+    pub const fn index(self) -> u8 {
+        match self {
+            Self::SatinGlass => 0,
+            Self::MatteSolid => 1,
+            Self::TranslucentTint => 2,
+            Self::MinimalHairline => 3,
+        }
+    }
+}
+
+/// 卡片邊框強度（未知名稱讀取時退回 [`Self::Standard`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BorderStrength {
+    /// 不畫邊框
+    None,
+    /// 極細淡邊
+    Hairline,
+    /// 標準髮絲邊框（預設）
+    #[default]
+    #[serde(other)]
+    Standard,
+}
+
+impl BorderStrength {
+    /// 依強度由弱至強排列。
+    pub const ALL: [Self; 3] = [Self::None, Self::Hairline, Self::Standard];
+
+    /// 顯示名稱。
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "無",
+            Self::Hairline => "極細",
+            Self::Standard => "標準",
+        }
+    }
+
+    /// 於 [`Self::ALL`] 中的索引。
+    #[must_use]
+    pub const fn index(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Hairline => 1,
+            Self::Standard => 2,
+        }
+    }
+
+    /// 邊框不透明度倍率。
+    #[must_use]
+    pub const fn alpha_factor(self) -> f32 {
+        match self {
+            Self::None => 0.0,
+            Self::Hairline => 0.55,
+            Self::Standard => 1.0,
+        }
+    }
+}
+
 /// 小工具卡片色調自訂設定（整數化量化欄位：支援 `Eq`/`Hash`、零浮點誤差、向下相容 `layout.json`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WidgetToneConfig {
@@ -149,6 +248,15 @@ pub struct WidgetToneConfig {
     /// 是否為「純白／霧白（Frost White）」高明度無彩玻璃著色（向下相容，舊設定檔預設 `false`）
     #[serde(default)]
     pub frost_white: bool,
+    /// 卡片材質風格（舊設定檔預設絲緞玻璃）
+    #[serde(default)]
+    pub material: MaterialStyle,
+    /// 卡片邊框強度（舊設定檔預設標準）
+    #[serde(default)]
+    pub border: BorderStrength,
+    /// 強調色色相覆寫（1..=360 度；`None` = 跟隨主題與著色色調）
+    #[serde(default)]
+    pub accent_hue_deg: Option<u16>,
 }
 
 impl Default for WidgetToneConfig {
@@ -160,6 +268,9 @@ impl Default for WidgetToneConfig {
             strength_pct: DEFAULT_TINT_STRENGTH_PCT,
             opacity_pct: DEFAULT_CARD_OPACITY_PCT,
             frost_white: false,
+            material: MaterialStyle::SatinGlass,
+            border: BorderStrength::Standard,
+            accent_hue_deg: None,
         }
     }
 }
@@ -190,6 +301,12 @@ impl WidgetToneConfig {
         } else {
             self.opacity_pct
         };
+        // 0° 與 360° 同色：一律存成 360，讓介面能以 0 表示「跟隨」
+        let accent_hue_deg = match self.accent_hue_deg {
+            Some(h) if h % 360 == 0 => Some(360),
+            Some(h) => Some(h % 360),
+            None => None,
+        };
         Self {
             enabled: self.enabled,
             hue_deg: hue,
@@ -197,14 +314,21 @@ impl WidgetToneConfig {
             strength_pct: strength,
             opacity_pct: opacity,
             frost_white: self.frost_white,
+            material: self.material,
+            border: self.border,
+            accent_hue_deg,
         }
     }
 
-    /// 是否完全等同未自訂的預設外觀（著色關閉或強度為 0，且不透明度為 100%）。
+    /// 是否完全等同未自訂的預設外觀（著色關閉或強度為 0、不透明度為 100%，且材質、邊框與強調色皆為預設）。
     #[must_use]
     pub const fn is_neutral(self) -> bool {
         let s = self.sanitized();
-        (!s.enabled || s.strength_pct == 0) && s.opacity_pct == DEFAULT_CARD_OPACITY_PCT
+        (!s.enabled || s.strength_pct == 0)
+            && s.opacity_pct == DEFAULT_CARD_OPACITY_PCT
+            && matches!(s.material, MaterialStyle::SatinGlass)
+            && matches!(s.border, BorderStrength::Standard)
+            && s.accent_hue_deg.is_none()
     }
 
     /// 是否處於「動態全玻璃（Liquid Glass）」高通透不透明度區間。
@@ -233,9 +357,8 @@ impl WidgetToneConfig {
                 enabled: true,
                 hue_deg,
                 saturation_pct,
-                strength_pct: s.strength_pct,
-                opacity_pct: s.opacity_pct,
                 frost_white: sw.frost_white,
+                ..s
             },
         }
     }
@@ -316,9 +439,14 @@ impl WidgetToneConfig {
 
     /// 供縮圖快取鍵使用的固定摘要位元（確保色調改變時縮圖自動刷新，且 `0°` 與 `360°` 正規化為同一快取鍵）。
     #[must_use]
-    pub const fn cache_bits(self) -> [u8; 7] {
+    pub const fn cache_bits(self) -> [u8; 11] {
         let s = self.sanitized();
         let hue = (s.hue_deg % 360).to_le_bytes();
+        // 0 = 未覆寫；`sanitized` 保證覆寫值落在 1..=360
+        let accent = match s.accent_hue_deg {
+            Some(h) => h.to_le_bytes(),
+            None => [0, 0],
+        };
         [
             if s.enabled { 1 } else { 0 },
             hue[0],
@@ -327,6 +455,10 @@ impl WidgetToneConfig {
             s.strength_pct,
             s.opacity_pct,
             if s.enabled && s.frost_white { 1 } else { 0 },
+            s.material.index(),
+            s.border.index(),
+            accent[0],
+            accent[1],
         ]
     }
 }
@@ -417,6 +549,7 @@ mod tests {
             strength_pct: 90,
             opacity_pct: 75,
             frost_white: false,
+            ..WidgetToneConfig::default()
         };
         let back_original = strong.with_swatch(0);
         assert!(!back_original.enabled);
@@ -439,6 +572,7 @@ mod tests {
                     strength_pct: strength,
                     opacity_pct: opacity,
                     frost_white: false,
+                    ..WidgetToneConfig::default()
                 };
                 for from in 0..TINT_SWATCHES.len() {
                     cur = cur.with_swatch(from);
@@ -487,6 +621,7 @@ mod tests {
             strength_pct: 150,
             opacity_pct: 10,
             frost_white: false,
+            ..WidgetToneConfig::default()
         }
         .sanitized();
         assert_eq!(dirty.hue_deg, 5);
@@ -516,5 +651,78 @@ mod tests {
         let raw = serde_json::to_string(&custom).unwrap();
         let back: WidgetToneConfig = serde_json::from_str(&raw).unwrap();
         assert_eq!(back, custom);
+    }
+
+    #[test]
+    fn legacy_config_keeps_default_material_border_and_accent() {
+        // v0.10.0 寫出的欄位集合：新欄位缺席時必須等同預設材質
+        let raw = r#"{"enabled":true,"hue_deg":280,"saturation_pct":72,"strength_pct":64,"opacity_pct":88,"frost_white":false}"#;
+        let tone: WidgetToneConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            (tone.hue_deg, tone.strength_pct, tone.opacity_pct),
+            (280, 64, 88)
+        );
+        assert_eq!(tone.material, MaterialStyle::SatinGlass);
+        assert_eq!(tone.border, BorderStrength::Standard);
+        assert_eq!(tone.accent_hue_deg, None);
+        let off: WidgetToneConfig = serde_json::from_str(r#"{"enabled":false}"#).unwrap();
+        assert!(off.is_neutral());
+    }
+
+    #[test]
+    fn unknown_style_names_fall_back_instead_of_failing() {
+        let tone: WidgetToneConfig =
+            serde_json::from_str(r#"{"material":"future_style","border":"future_border"}"#)
+                .unwrap();
+        assert_eq!(tone, WidgetToneConfig::default());
+    }
+
+    #[test]
+    fn material_border_and_accent_roundtrip_and_change_the_cache_key() {
+        let base = WidgetToneConfig::default();
+        let mut keys = vec![base.cache_bits()];
+        for tone in [
+            WidgetToneConfig {
+                material: MaterialStyle::MatteSolid,
+                ..base
+            },
+            WidgetToneConfig {
+                border: BorderStrength::None,
+                ..base
+            },
+            WidgetToneConfig {
+                accent_hue_deg: Some(135),
+                ..base
+            },
+            WidgetToneConfig {
+                accent_hue_deg: Some(0),
+                ..base
+            },
+        ] {
+            assert!(!tone.is_neutral());
+            assert!(!keys.contains(&tone.cache_bits()));
+            keys.push(tone.cache_bits());
+            // 換色票不得動到材質、邊框與強調色
+            let swapped = tone.with_swatch(3);
+            assert_eq!(swapped.material, tone.material);
+            assert_eq!(swapped.border, tone.border);
+            assert_eq!(swapped.accent_hue_deg, tone.sanitized().accent_hue_deg);
+            let raw = serde_json::to_string(&tone).unwrap();
+            assert_eq!(
+                serde_json::from_str::<WidgetToneConfig>(&raw).unwrap(),
+                tone
+            );
+        }
+        for (i, m) in MaterialStyle::ALL.into_iter().enumerate() {
+            assert_eq!(usize::from(m.index()), i);
+        }
+        for (i, b) in BorderStrength::ALL.into_iter().enumerate() {
+            assert_eq!(usize::from(b.index()), i);
+        }
+        let wrapped = WidgetToneConfig {
+            accent_hue_deg: Some(725),
+            ..base
+        };
+        assert_eq!(wrapped.sanitized().accent_hue_deg, Some(5));
     }
 }

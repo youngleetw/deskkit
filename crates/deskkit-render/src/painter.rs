@@ -1394,62 +1394,17 @@ unsafe fn draw_packet_into_context(
                 palette.surface_bg_fallback
             };
 
-            // 2. 材質著色層 + 頂部柔和鏡面光
+            // 2. 霧面材質著色層（單一均勻色，沒有鏡面高光）
             let bg_brush = make_brush(ctx, glass_tint)?;
             ctx.FillGeometry(&card_shape, &bg_brush, None);
 
-            if palette.surface_top_sheen.a > 0.001 {
-                let sheen_stops = [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: to_d2d_color(palette.surface_top_sheen),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: to_d2d_color(ColorRgba::new(1.0, 1.0, 1.0, 0.0)),
-                    },
-                ];
-                if let Some(sheen_brush) = linear_gradient_brush(
-                    ctx,
-                    &sheen_stops,
-                    (0.0, card_rect.top),
-                    (
-                        0.0,
-                        card_rect.top + (card_rect.bottom - card_rect.top) * 0.55,
-                    ),
-                ) {
-                    ctx.FillGeometry(&card_shape, &sheen_brush, None);
-                }
-            }
-
-            // 3. 邊緣定義：外緣極淡陰影髮絲線（讓卡片在亮色桌布上仍有清晰輪廓）+ 內緣由上而下衰減的折射高光
+            // 3. 邊緣定義：外緣極淡陰影髮絲線（讓卡片在亮色桌布上仍有清晰輪廓）+ 內緣四周均勻的髮絲邊框
             if palette.surface_edge_shadow.a > 0.001 {
                 let edge_brush = make_brush(ctx, palette.surface_edge_shadow)?;
                 ctx.DrawGeometry(&card_shape, &edge_brush, 1.0, None);
             }
-            let rim_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: to_d2d_color(palette.surface_border),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.6,
-                    color: to_d2d_color(palette.surface_border_bottom),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: to_d2d_color(palette.surface_border_bottom),
-                },
-            ];
-            if let Some(rim_brush) = linear_gradient_brush(
-                ctx,
-                &rim_stops,
-                (0.0, card_rect.top),
-                (0.0, card_rect.bottom),
-            ) {
-                ctx.DrawGeometry(&rim_shape, &rim_brush, 1.0, None);
-            } else {
-                let border_brush = make_brush(ctx, palette.surface_border_bottom)?;
+            if palette.surface_border.a > 0.001 {
+                let border_brush = make_brush(ctx, palette.surface_border)?;
                 ctx.DrawGeometry(&rim_shape, &border_brush, 1.0, None);
             }
 
@@ -2162,32 +2117,6 @@ unsafe fn draw_primitive(
                 } else {
                     let bg_brush = make_brush(ctx, bg_color)?;
                     ctx.FillRoundedRectangle(&raw const pill, &bg_brush);
-                }
-                // Quiet Glass §2.1／§9.5：膠囊二級容器帶微弱頂部高光邊線（頂 0.14 → 下緣淡出），
-                // 與卡片玻璃切邊同一個方向性光源；高對比模式已有實色邊框，不疊加。
-                if !checkbox && !primary && !plain && !palette.high_contrast {
-                    let pill_rim_stops = [
-                        D2D1_GRADIENT_STOP {
-                            position: 0.0,
-                            color: to_d2d_color(ColorRgba::new(1.0, 1.0, 1.0, 0.14)),
-                        },
-                        D2D1_GRADIENT_STOP {
-                            position: 0.65,
-                            color: to_d2d_color(ColorRgba::new(1.0, 1.0, 1.0, 0.03)),
-                        },
-                        D2D1_GRADIENT_STOP {
-                            position: 1.0,
-                            color: to_d2d_color(ColorRgba::new(1.0, 1.0, 1.0, 0.0)),
-                        },
-                    ];
-                    if let Some(rim) = linear_gradient_brush(
-                        ctx,
-                        &pill_rim_stops,
-                        (0.0, pill_rect.top),
-                        (0.0, pill_rect.bottom),
-                    ) {
-                        ctx.DrawRoundedRectangle(&raw const pill, &rim, 1.0, None);
-                    }
                 }
                 if !checkbox && !primary && !plain && palette.button_border.a > 0.001 {
                     let outline_brush = make_brush(ctx, palette.button_border)?;
@@ -5136,6 +5065,61 @@ mod tests {
         assert!(bytes.len() > 100);
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn card_surface_has_no_vertical_sheen_in_any_theme_or_tone() {
+        use deskkit_common::tone::MaterialStyle;
+        use deskkit_common::{ThemeMode, WidgetToneConfig};
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let mut renderer = OffscreenRenderer::new(&gpu);
+        let empty = UiNode::VStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: Vec::new(),
+        };
+        for theme in [
+            ThemeMode::Dark,
+            ThemeMode::Light,
+            ThemeMode::Tinted,
+            ThemeMode::HighContrast,
+        ] {
+            for material in MaterialStyle::ALL {
+                for (swatch, opacity_pct) in [(0, 100), (0, 18), (1, 26), (3, 84)] {
+                    let mut packet =
+                        RenderPacket::from_tree(120.0, 120.0, 1.0, theme, (0, 0), &empty);
+                    packet.high_contrast = Some(crate::HighContrastPalette::high_contrast_black());
+                    packet.tone = WidgetToneConfig {
+                        material,
+                        opacity_pct,
+                        strength_pct: 100,
+                        ..WidgetToneConfig::default()
+                    }
+                    .with_swatch(swatch);
+                    let frame = renderer
+                        .render_to_frame(&gpu, &packet, None)
+                        .expect("WARP render succeeds");
+                    let reference = frame.pixel_bgra(60, 110).expect("bottom pixel");
+                    for y in 5..115 {
+                        assert_eq!(
+                            frame.pixel_bgra(60, y).expect("pixel"),
+                            reference,
+                            "{theme:?} {:?} y={y}",
+                            packet.tone
+                        );
+                    }
+                    // 邊框四周均勻：上下緣中央像素相同
+                    for inset in 0..4 {
+                        assert_eq!(
+                            frame.pixel_bgra(60, inset),
+                            frame.pixel_bgra(60, 119 - inset),
+                            "{theme:?} {:?} inset={inset}",
+                            packet.tone
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -1,26 +1,24 @@
 //! macOS Sonoma / Sequoia 風格淺色 / 深色 / 桌布取色（Tinted）/ 高對比無障礙（HighContrast）視覺調色盤。
 //!
-//! 色彩數值對齊 Apple Human Interface Guidelines（macOS System Colors）與毛玻璃高光折射層次。
+//! 色彩數值對齊 Apple Human Interface Guidelines（macOS System Colors）。材質為「霧面絲緞玻璃」：
+//! 沒有任何頂部鏡面柔光或按鈕亮線，層次只靠均勻髮絲邊框、環境投影與明度階層。
 
 #![forbid(unsafe_code)]
 
+use deskkit_common::tone::{BorderStrength, MaterialStyle};
 use deskkit_common::{ColorRgba, SemanticColor, ThemeMode, WidgetToneConfig, hsl_to_rgba};
 
 use crate::manager_center::HighContrastPalette;
 
-/// 小工具卡片調色盤（涵蓋毛玻璃材質、邊緣折射高光、按鈕三態與全語意色彩）。
+/// 小工具卡片調色盤（涵蓋霧面玻璃材質、髮絲邊框、按鈕三態與全語意色彩）。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ThemePalette {
     /// 卡片材質著色層（疊於自模糊桌布之上，決定玻璃的明度與通透度）
     pub surface_bg: ColorRgba,
     /// 無桌布降級時的近不透明基底
     pub surface_bg_fallback: ColorRgba,
-    /// 卡片頂部鏡面柔光起始色（向下衰減至透明）
-    pub surface_top_sheen: ColorRgba,
-    /// 內緣折射高光（頂部）
+    /// 四周均勻的低對比髮絲邊框
     pub surface_border: ColorRgba,
-    /// 內緣折射高光（下半部衰減後）
-    pub surface_border_bottom: ColorRgba,
     /// 外緣陰影髮絲線（確保卡片在亮色桌布上輪廓清晰）
     pub surface_edge_shadow: ColorRgba,
     /// 卡片投影靜止時的不透明度（拿起時再加深）
@@ -33,8 +31,6 @@ pub(crate) struct ThemePalette {
     pub button_hover_bg: ColorRgba,
     /// 按鈕膠囊按壓底色
     pub button_pressed_bg: ColorRgba,
-    /// 按鈕膠囊頂部極細微高光（一般主題供 Elevated 按鈕立體折射，高對比為透明）
-    pub button_top_highlight: ColorRgba,
     /// 按鈕膠囊描邊（一般主題為透明，僅高對比模式啟用）
     pub button_border: ColorRgba,
     /// 主文字色
@@ -81,9 +77,7 @@ impl ThemePalette {
                 // Apple 毛玻璃預設通透度（0.86）：自模糊桌布柔和透色，同時保持深色文字高對比
                 surface_bg: ColorRgba::new(0.985, 0.988, 0.995, 0.86),
                 surface_bg_fallback: ColorRgba::new(0.965, 0.968, 0.978, 0.90),
-                surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
-                surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.82),
-                surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.44),
+                surface_border: ColorRgba::new(0.0, 0.0, 0.0, 0.07),
                 surface_edge_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.05),
                 shadow_alpha: 0.18,
 
@@ -91,7 +85,6 @@ impl ThemePalette {
                 button_bg: ColorRgba::new(0.46, 0.46, 0.50, 0.12),
                 button_hover_bg: ColorRgba::new(0.46, 0.46, 0.50, 0.22),
                 button_pressed_bg: ColorRgba::new(0.46, 0.46, 0.50, 0.32),
-                button_top_highlight: ColorRgba::new(1.0, 1.0, 1.0, 0.50),
                 button_border: CLEAR,
                 text_primary: ColorRgba::new(0.0, 0.0, 0.0, 0.88),
                 text_secondary: ColorRgba::new(0.235, 0.235, 0.263, 0.78),
@@ -107,14 +100,10 @@ impl ThemePalette {
             },
             ThemeMode::Dark => Self {
                 // Quiet Glass 深色玻璃：--surface-glass rgba(24, 26, 34, 0.52)，
-                // 搭配頂亮底暗漸層邊框、頂緣內縮高光與 0 8px 32px rgba(0,0,0,0.24) 投影
+                // 搭配均勻髮絲邊框與 0 8px 32px rgba(0,0,0,0.24) 投影
                 surface_bg: ColorRgba::new(0.094, 0.102, 0.133, 0.52),
                 surface_bg_fallback: ColorRgba::new(0.094, 0.102, 0.133, 0.86),
-                // inset 0 1px 0 rgba(255,255,255,0.14)
-                surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
-                // 內緣折射高光：頂亮 0.22 → 底暗 0.04
-                surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.22),
-                surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.04),
+                surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.09),
                 surface_edge_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.36),
                 shadow_alpha: 0.24,
 
@@ -123,12 +112,11 @@ impl ThemePalette {
                 button_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.08),
                 button_hover_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
                 button_pressed_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.22),
-                button_top_highlight: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
                 button_border: CLEAR,
-                // 純白三級文字階層 96% / 62% / 38%
+                // 純白三級文字階層 96% / 70% / 50%（下限見 `deskkit_common::design`）
                 text_primary: ColorRgba::new(1.0, 1.0, 1.0, 0.96),
-                text_secondary: ColorRgba::new(1.0, 1.0, 1.0, 0.62),
-                text_tertiary: ColorRgba::new(1.0, 1.0, 1.0, 0.38),
+                text_secondary: ColorRgba::new(1.0, 1.0, 1.0, 0.70),
+                text_tertiary: ColorRgba::new(1.0, 1.0, 1.0, 0.50),
                 // --track-neutral rgba(255,255,255,0.12)
                 gauge_track: ColorRgba::new(1.0, 1.0, 1.0, 0.12),
                 accent: ColorRgba::new(0.039, 0.518, 1.0, 1.0),
@@ -147,9 +135,7 @@ impl ThemePalette {
                 Self {
                     surface_bg: ColorRgba::new(bg_r, bg_g, bg_b, 0.50),
                     surface_bg_fallback: ColorRgba::new(bg_r, bg_g, bg_b, 0.90),
-                    surface_top_sheen: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
-                    surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.22),
-                    surface_border_bottom: ColorRgba::new(1.0, 1.0, 1.0, 0.04),
+                    surface_border: ColorRgba::new(1.0, 1.0, 1.0, 0.09),
                     surface_edge_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.26),
                     shadow_alpha: 0.24,
 
@@ -157,11 +143,10 @@ impl ThemePalette {
                     button_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.08),
                     button_hover_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
                     button_pressed_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.22),
-                    button_top_highlight: ColorRgba::new(1.0, 1.0, 1.0, 0.18),
                     button_border: CLEAR,
                     text_primary: ColorRgba::new(1.0, 1.0, 1.0, 0.95),
-                    text_secondary: ColorRgba::new(1.0, 1.0, 1.0, 0.62),
-                    text_tertiary: ColorRgba::new(1.0, 1.0, 1.0, 0.38),
+                    text_secondary: ColorRgba::new(1.0, 1.0, 1.0, 0.70),
+                    text_tertiary: ColorRgba::new(1.0, 1.0, 1.0, 0.50),
                     gauge_track: ColorRgba::new(1.0, 1.0, 1.0, 0.12),
                     accent: ColorRgba::new(0.95, 0.96, 0.99, 0.95),
                     success: ColorRgba::new(0.80, 0.96, 0.85, 0.94),
@@ -194,9 +179,7 @@ impl ThemePalette {
         Self {
             surface_bg: with_alpha(sys.window, 0.96),
             surface_bg_fallback: with_alpha(sys.window, 1.0),
-            surface_top_sheen: CLEAR,
             surface_border: sys.window_text,
-            surface_border_bottom: sys.window_text,
             surface_edge_shadow: CLEAR,
             shadow_alpha: 0.0,
 
@@ -204,7 +187,6 @@ impl ThemePalette {
             button_bg: sys.window,
             button_hover_bg: with_alpha(sys.highlight, 0.30),
             button_pressed_bg: with_alpha(sys.highlight, 0.55),
-            button_top_highlight: CLEAR,
             button_border: sys.button_text,
             text_primary: sys.window_text,
             text_secondary: sys.window_text,
@@ -243,8 +225,7 @@ impl ThemePalette {
     #[must_use]
     pub fn resolve_text_semantic(self, semantic: SemanticColor) -> ColorRgba {
         let base = self.resolve_semantic(semantic);
-        let light_surface = self.text_primary.r + self.text_primary.g + self.text_primary.b < 1.5;
-        if self.high_contrast || !light_surface {
+        if self.high_contrast || !self.has_dark_ink() {
             return base;
         }
         let (r, g, b) = match semantic {
@@ -284,7 +265,7 @@ impl ThemePalette {
 
         let opacity = tone.opacity_factor();
         let strength = tone.effective_strength();
-        let mut out = self;
+        let mut out = self.apply_material(tone.material);
         if opacity < 0.999 {
             let min_op = f32::from(deskkit_common::MIN_CARD_OPACITY_PCT) / 100.0;
             let norm = ((opacity - min_op) / (1.0 - min_op)).clamp(0.0, 1.0);
@@ -300,40 +281,72 @@ impl ThemePalette {
             out.shadow_alpha *= 0.45 + 0.55 * norm;
 
             // 進入「動態全玻璃（Liquid Glass）」區間（<= LIQUID_GLASS_THRESHOLD_PCT）：
-            // 強化折射高光邊緣、提升次要文字不透明度，並以柔和文字微陰影維持可讀性（零模糊著色器成本）
+            // 略為加深髮絲邊框、提升次要文字不透明度，並以柔和文字微陰影維持可讀性（零模糊著色器成本）
             let liquid_threshold = f32::from(deskkit_common::LIQUID_GLASS_THRESHOLD_PCT) / 100.0;
             let glass_boost =
                 ((liquid_threshold - opacity) / (liquid_threshold - min_op)).clamp(0.0, 1.0);
             if glass_boost > 0.001 {
-                out.surface_border = mix_rgb_add_alpha(
-                    out.surface_border,
-                    ColorRgba::new(1.0, 1.0, 1.0, 1.0),
-                    glass_boost * 0.55,
-                    glass_boost * 0.24,
-                    0.68,
-                );
-                out.surface_border_bottom = mix_rgb_add_alpha(
-                    out.surface_border_bottom,
-                    ColorRgba::new(1.0, 1.0, 1.0, 1.0),
-                    glass_boost * 0.40,
-                    glass_boost * 0.12,
-                    0.34,
-                );
-                out.surface_top_sheen = mix_rgb_add_alpha(
-                    out.surface_top_sheen,
-                    ColorRgba::new(1.0, 1.0, 1.0, 1.0),
-                    glass_boost * 0.50,
-                    glass_boost * 0.14,
-                    0.28,
-                );
+                // 極通透時邊框略為加深以保住輪廓，仍是四周均勻的低對比髮絲線
+                out.surface_border.a = (out.surface_border.a + glass_boost * 0.04).min(0.14);
                 out.text_secondary.a = out.text_secondary.a.max(0.76 + 0.12 * glass_boost);
                 out.text_shadow_alpha = glass_boost * 0.24;
             }
         }
-        if strength <= 0.001 {
-            return out;
+        if strength > 0.001 {
+            out = out.apply_tint_hue(mode, tone, strength, backdrop_luma);
         }
-        out.apply_tint_hue(mode, tone, strength, backdrop_luma)
+        if let Some(hue) = tone.accent_hue_deg {
+            out = out.apply_accent_hue(hue);
+        }
+        out.apply_border_strength(tone.border)
+    }
+
+    /// 依材質風格調整卡面不透明度與投影；絲緞玻璃為基準，不做任何變更。
+    fn apply_material(mut self, material: MaterialStyle) -> Self {
+        match material {
+            MaterialStyle::SatinGlass => {}
+            MaterialStyle::MatteSolid => {
+                self.surface_bg.a = 0.97;
+                self.surface_bg_fallback.a = 0.98;
+            }
+            MaterialStyle::TranslucentTint => {
+                self.surface_bg.a *= 0.76;
+                self.surface_bg_fallback.a *= 0.92;
+                self.shadow_alpha *= 0.80;
+                self.text_secondary.a = self.text_secondary.a.max(0.80);
+            }
+            MaterialStyle::MinimalHairline => {
+                self.shadow_alpha = 0.0;
+                self.surface_edge_shadow.a *= 0.35;
+            }
+        }
+        self
+    }
+
+    /// 以使用者指定色相覆寫強調色，並確保圖形對卡面至少 3:1。
+    fn apply_accent_hue(mut self, hue_deg: u16) -> Self {
+        use deskkit_common::system_prefs::{MIN_UI_CONTRAST, ensure_contrast};
+        let light = if self.has_dark_ink() { 0.46 } else { 0.62 };
+        let card = ColorRgba {
+            a: 1.0,
+            ..self.surface_bg_fallback
+        };
+        let accent = hsl_to_rgba(f32::from(hue_deg), 0.78, light, 1.0);
+        self.accent = ensure_contrast(accent, card, MIN_UI_CONTRAST);
+        self
+    }
+
+    /// 依邊框強度縮放內緣邊框與外緣陰影線。
+    fn apply_border_strength(mut self, border: BorderStrength) -> Self {
+        let factor = border.alpha_factor();
+        self.surface_border.a *= factor;
+        self.surface_edge_shadow.a *= factor;
+        self
+    }
+
+    /// 文字是否為深色墨（即卡面為淺色）。
+    fn has_dark_ink(&self) -> bool {
+        self.text_primary.r + self.text_primary.g + self.text_primary.b < 1.5
     }
 
     fn apply_tint_hue(
@@ -359,10 +372,11 @@ impl ThemePalette {
                 } else {
                     hsl_to_rgba(hue, sat * 0.46, 0.91, 1.0)
                 };
+                // 淺色卡面的邊框是深色髮絲線：只往同色相的深色靠，不往白色靠
                 let rim_target = if is_graphite {
-                    ColorRgba::new(0.98, 0.98, 0.99, 1.0)
+                    ColorRgba::new(0.10, 0.10, 0.12, 1.0)
                 } else {
-                    hsl_to_rgba(hue, sat * 0.40, 0.97, 1.0)
+                    hsl_to_rgba(hue, sat * 0.50, 0.20, 1.0)
                 };
                 let accent_target = if is_graphite {
                     ColorRgba::new(0.38, 0.38, 0.42, 1.0)
@@ -374,8 +388,6 @@ impl ThemePalette {
                 self.surface_bg_fallback =
                     mix_rgb(self.surface_bg_fallback, surface_target, bg_mix);
                 self.surface_border = mix_rgb(self.surface_border, rim_target, strength * 0.55);
-                self.surface_top_sheen =
-                    mix_rgb(self.surface_top_sheen, rim_target, strength * 0.45);
                 self.button_bg = mix_rgb(self.button_bg, accent_target, strength * 0.28);
                 self.button_hover_bg =
                     mix_rgb(self.button_hover_bg, accent_target, strength * 0.34);
@@ -402,20 +414,7 @@ impl ThemePalette {
                 self.surface_bg = mix_rgb(self.surface_bg, surface_target, bg_mix);
                 self.surface_bg_fallback =
                     mix_rgb(self.surface_bg_fallback, surface_target, bg_mix);
-                self.surface_border = mix_rgb_add_alpha(
-                    self.surface_border,
-                    rim_target,
-                    strength * 0.70,
-                    strength * 0.10,
-                    0.42,
-                );
-                self.surface_top_sheen = mix_rgb_add_alpha(
-                    self.surface_top_sheen,
-                    rim_target,
-                    strength * 0.65,
-                    strength * 0.04,
-                    0.16,
-                );
+                self.surface_border = mix_rgb(self.surface_border, rim_target, strength * 0.70);
                 self.button_bg = mix_rgb(self.button_bg, rim_target, strength * 0.26);
                 self.button_hover_bg = mix_rgb(self.button_hover_bg, rim_target, strength * 0.32);
                 self.gauge_track = mix_rgb(self.gauge_track, rim_target, strength * 0.24);
@@ -461,20 +460,6 @@ impl ThemePalette {
                 let bg_mix = (strength * 0.85).clamp(0.0, 0.85);
                 self.surface_bg = mix_rgb(self.surface_bg, pure_white, bg_mix);
                 self.surface_bg_fallback = mix_rgb(self.surface_bg_fallback, pure_white, bg_mix);
-                self.surface_border = mix_rgb_add_alpha(
-                    self.surface_border,
-                    pure_white,
-                    strength * 0.85,
-                    strength * 0.22,
-                    0.95,
-                );
-                self.surface_top_sheen = mix_rgb_add_alpha(
-                    self.surface_top_sheen,
-                    pure_white,
-                    strength * 0.85,
-                    strength * 0.14,
-                    0.32,
-                );
                 self.accent = mix_rgb(
                     self.accent,
                     ColorRgba::new(0.18, 0.44, 0.88, 1.0),
@@ -487,20 +472,6 @@ impl ThemePalette {
                 let bg_mix = (strength * 0.94).clamp(0.0, 0.94);
                 self.surface_bg = mix_rgb(self.surface_bg, pure_white, bg_mix);
                 self.surface_bg_fallback = mix_rgb(self.surface_bg_fallback, pure_white, bg_mix);
-                self.surface_border = mix_rgb_add_alpha(
-                    self.surface_border,
-                    pure_white,
-                    strength * 0.85,
-                    strength * 0.28,
-                    0.82,
-                );
-                self.surface_top_sheen = mix_rgb_add_alpha(
-                    self.surface_top_sheen,
-                    pure_white,
-                    strength * 0.85,
-                    strength * 0.14,
-                    0.32,
-                );
                 let eff_alpha = if backdrop_luma.is_some() {
                     self.surface_bg.a
                 } else {
@@ -519,6 +490,11 @@ impl ThemePalette {
                     >= wcag_contrast_ratio(white_ink, composited)
                 {
                     self.text_primary = dark_ink;
+                    // 卡面已轉為淺色：白色邊框會變成亮邊，改用同不透明度的深色髮絲線
+                    self.surface_border = ColorRgba {
+                        a: self.surface_border.a,
+                        ..ColorRgba::new(0.0, 0.0, 0.0, 1.0)
+                    };
                     self.text_secondary = ColorRgba::new(0.14, 0.16, 0.21, 0.86);
                     self.text_tertiary = ColorRgba::new(0.18, 0.20, 0.26, 0.60);
                     self.separator = ColorRgba::new(0.14, 0.16, 0.20, 0.18);
@@ -577,18 +553,6 @@ impl ThemePalette {
                 self.surface_bg_fallback.b,
                 self.surface_bg_fallback.a * (1.0 - 0.14 * t),
             ),
-            surface_top_sheen: ColorRgba::new(
-                self.surface_top_sheen.r,
-                self.surface_top_sheen.g,
-                self.surface_top_sheen.b,
-                self.surface_top_sheen.a * (1.0 - 0.45 * t),
-            ),
-            button_top_highlight: ColorRgba::new(
-                self.button_top_highlight.r,
-                self.button_top_highlight.g,
-                self.button_top_highlight.b,
-                self.button_top_highlight.a * (1.0 - 0.45 * t),
-            ),
             text_primary: desat(self.text_primary, 0.78),
             text_secondary: desat(self.text_secondary, 0.72),
             text_tertiary: desat(self.text_tertiary, 0.68),
@@ -610,23 +574,6 @@ fn mix_rgb(base: ColorRgba, target: ColorRgba, t: f32) -> ColorRgba {
         base.g + (target.g - base.g) * t,
         base.b + (target.b - base.b) * t,
         base.a,
-    )
-}
-
-/// 混合 RGB 並同步微幅提升不透明度（供深色玻璃邊緣高光使用）。
-fn mix_rgb_add_alpha(
-    base: ColorRgba,
-    target: ColorRgba,
-    t: f32,
-    alpha_add: f32,
-    alpha_max: f32,
-) -> ColorRgba {
-    let mixed = mix_rgb(base, target, t);
-    ColorRgba::new(
-        mixed.r,
-        mixed.g,
-        mixed.b,
-        (base.a + alpha_add).clamp(0.0, alpha_max),
     )
 }
 
@@ -663,6 +610,9 @@ pub fn verify_high_contrast_palettes() -> Vec<String> {
         strength_pct: 100,
         opacity_pct: 20,
         frost_white: true,
+        material: MaterialStyle::TranslucentTint,
+        border: BorderStrength::None,
+        accent_hue_deg: Some(60),
     };
     for (name, sys) in [
         ("高對比黑", HighContrastPalette::high_contrast_black()),
@@ -729,11 +679,16 @@ mod tests {
             strength_pct: 100,
             opacity_pct: 60,
             frost_white: false,
+            material: MaterialStyle::TranslucentTint,
+            border: BorderStrength::None,
+            accent_hue_deg: Some(60),
         };
         let hc_after = hc.apply_widget_tone(ThemeMode::HighContrast, strong);
         assert_eq!(hc_after.surface_bg, hc.surface_bg);
         assert_eq!(hc_after.accent, hc.accent);
         assert!(hc_after.high_contrast);
+        assert_eq!(hc_after.surface_border, hc.surface_border);
+        assert_eq!(hc_after.surface_bg_fallback, hc.surface_bg_fallback);
 
         // 高對比模式下 Sonoma 前景淡化也不得改動任何文字、強調或背景色
         let hc_faded = hc.apply_sonoma_fade(1.0);
@@ -773,7 +728,7 @@ mod tests {
         let a100 = at_opacity(100);
         assert!(a18 < a35 && a35 < a55 && a55 < a75 && a75 < a100);
 
-        // 動態全玻璃（<= 52%）啟用高光邊框、次要文字補亮與柔和微陰影保護，高對比模式固定停用
+        // 動態全玻璃（<= 52%）略為加深髮絲邊框、次要文字補亮與柔和微陰影保護，高對比模式固定停用
         let liquid = ThemePalette::for_mode(ThemeMode::Dark).apply_widget_tone(
             ThemeMode::Dark,
             WidgetToneConfig {
@@ -894,5 +849,155 @@ mod tests {
             dark.resolve_text_semantic(SemanticColor::Warning),
             dark.resolve_semantic(SemanticColor::Warning)
         );
+    }
+
+    /// 主題 × 材質 × 邊框 × 強調色 × 色票 × 不透明度的所有組合。
+    fn all_tones() -> Vec<WidgetToneConfig> {
+        let mut out = Vec::new();
+        for material in MaterialStyle::ALL {
+            for border in BorderStrength::ALL {
+                for accent_hue_deg in [None, Some(60), Some(240)] {
+                    for swatch in 0..deskkit_common::TINT_SWATCHES.len() {
+                        for opacity_pct in [18, 40, 70, 100] {
+                            for strength_pct in [1, 50, 100] {
+                                out.push(
+                                    WidgetToneConfig {
+                                        material,
+                                        border,
+                                        accent_hue_deg,
+                                        opacity_pct,
+                                        strength_pct,
+                                        ..WidgetToneConfig::default()
+                                    }
+                                    .with_swatch(swatch),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn borders_stay_low_contrast_and_follow_the_ink_in_every_path() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted] {
+            let base = ThemePalette::for_mode(mode);
+            assert!((0.06..=0.10).contains(&base.surface_border.a));
+            for tone in all_tones() {
+                for backdrop in [None, Some(0.1), Some(0.9)] {
+                    let pal = base.apply_widget_tone_with_backdrop(mode, tone, backdrop);
+                    let b = pal.surface_border;
+                    assert!(b.a <= 0.14 + 1e-6, "{mode:?} {tone:?}: {b:?}");
+                    if tone.border == BorderStrength::None {
+                        assert!(b.a.abs() < 1e-6 && pal.surface_edge_shadow.a.abs() < 1e-6);
+                    }
+                    if pal.has_dark_ink() {
+                        let luma = b.r * 0.299 + b.g * 0.587 + b.b * 0.114;
+                        assert!(luma < 0.5, "淺色卡面不得出現亮邊：{mode:?} {tone:?} {b:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn default_material_leaves_the_palette_untouched() {
+        // 舊設定檔（新欄位缺席）讀入後即為此組預設值
+        let legacy: WidgetToneConfig = WidgetToneConfig {
+            opacity_pct: 70,
+            ..WidgetToneConfig::default()
+        };
+        for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted] {
+            let base = ThemePalette::for_mode(mode);
+            let pal = base.apply_widget_tone(mode, legacy);
+            assert_eq!(pal.accent, base.accent);
+            assert_eq!(pal.surface_border, base.surface_border);
+            assert_eq!(pal.surface_edge_shadow, base.surface_edge_shadow);
+            assert!(pal.surface_bg.a < base.surface_bg.a);
+        }
+    }
+
+    #[test]
+    fn material_styles_order_opacity_and_shadow() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted] {
+            let base = ThemePalette::for_mode(mode);
+            let with = |material, opacity_pct| {
+                base.apply_widget_tone(
+                    mode,
+                    WidgetToneConfig {
+                        material,
+                        opacity_pct,
+                        ..WidgetToneConfig::default()
+                    },
+                )
+            };
+            let solid = with(MaterialStyle::MatteSolid, 100);
+            let tint = with(MaterialStyle::TranslucentTint, 100);
+            assert!(solid.surface_bg.a > base.surface_bg.a);
+            assert!(tint.surface_bg.a < base.surface_bg.a);
+            assert!(with(MaterialStyle::MinimalHairline, 100).shadow_alpha.abs() < f32::EPSILON);
+            for material in MaterialStyle::ALL {
+                let alphas = [18, 40, 70, 100].map(|o| with(material, o).surface_bg.a);
+                assert!(
+                    alphas.windows(2).all(|w| w[0] < w[1]),
+                    "{mode:?} {material:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn accent_override_keeps_graphics_visible_on_the_card() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted] {
+            for swatch in 0..deskkit_common::TINT_SWATCHES.len() {
+                for hue in (15..=360).step_by(15) {
+                    let tone = WidgetToneConfig {
+                        accent_hue_deg: Some(hue),
+                        ..WidgetToneConfig::default()
+                    }
+                    .with_swatch(swatch);
+                    let pal = ThemePalette::for_mode(mode).apply_widget_tone(mode, tone);
+                    let ratio = wcag_contrast_ratio(pal.accent, pal.surface_bg_fallback);
+                    assert!(ratio >= 2.99, "{mode:?} swatch={swatch} hue={hue}: {ratio}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dark_text_tiers_meet_the_design_floor() {
+        use deskkit_common::design::{DARK_TEXT_SECONDARY_MIN_ALPHA, DARK_TEXT_TERTIARY_MIN_ALPHA};
+        for mode in [ThemeMode::Dark, ThemeMode::Tinted] {
+            let base = ThemePalette::for_mode(mode);
+            for pal in all_tones()
+                .into_iter()
+                .map(|t| base.apply_widget_tone(mode, t))
+                .chain([base])
+            {
+                assert!(pal.text_secondary.a >= DARK_TEXT_SECONDARY_MIN_ALPHA);
+                assert!(pal.text_tertiary.a >= DARK_TEXT_TERTIARY_MIN_ALPHA);
+            }
+        }
+    }
+
+    #[test]
+    fn opaque_fallback_stays_readable_for_every_material() {
+        // 沒有模糊桌布可用（含減少透明）時使用 `surface_bg_fallback`：任何材質在 100% 不透明度下都不得變透
+        for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted] {
+            for material in MaterialStyle::ALL {
+                let pal = ThemePalette::for_mode(mode).apply_widget_tone(
+                    mode,
+                    WidgetToneConfig {
+                        material,
+                        ..WidgetToneConfig::default()
+                    },
+                );
+                let card = pal.surface_bg_fallback;
+                assert!(card.a >= 0.78, "{mode:?} {material:?}: {}", card.a);
+                assert!(wcag_contrast_ratio(pal.text_primary, card) >= 7.0);
+            }
+        }
     }
 }

@@ -744,24 +744,6 @@ pub unsafe fn draw_category_pill(
             border,
             if colors.high_contrast { 1.5 } else { 1.0 },
         )?;
-        // Quiet Glass §2.1：膠囊頂緣 1 DIP 微高光（Elevated 玻璃語彙，模擬上方光源）；
-        // 高對比不畫。頂部直線段自兩端以圓角半徑向內縮，避免跨越弧線。
-        let hl = colors.button_top_highlight;
-        if !colors.high_contrast && hl.a > 0.001 {
-            let y = bounds.top + 0.5;
-            let left = bounds.left + radius;
-            let right = bounds.right - radius;
-            if right - left > 1.0 {
-                let brush = solid(ctx, hl)?;
-                ctx.DrawLine(
-                    Vector2 { X: left, Y: y },
-                    Vector2 { X: right, Y: y },
-                    &brush,
-                    1.0,
-                    None,
-                );
-            }
-        }
         let mut text_left = bounds.left + 9.0;
         if pill.dot_hue.is_some() {
             let dot_el = circle(
@@ -912,24 +894,6 @@ unsafe fn paint_search_field(
             colors.hairline
         };
         stroke_inset_rounded(ctx, rect(field), SEARCH_RADIUS, border, 1.0)?;
-        // Quiet Glass §2.1：搜尋欄頂緣 1 DIP 微高光（與按鈕頂高光同一語彙，模擬上方光源）；
-        // 高對比不畫。膠囊頂部直線段自兩端以圓角半徑向內縮，避免跨越弧線。
-        let hl = colors.button_top_highlight;
-        if !colors.high_contrast && hl.a > 0.001 {
-            let y = field.top + 0.5;
-            let left = field.left + SEARCH_RADIUS;
-            let right = field.right - SEARCH_RADIUS;
-            if right - left > 1.0 {
-                let brush = solid(ctx, hl)?;
-                ctx.DrawLine(
-                    Vector2 { X: left, Y: y },
-                    Vector2 { X: right, Y: y },
-                    &brush,
-                    1.0,
-                    None,
-                );
-            }
-        }
         if ui.search_focused {
             // 文字欄位擁有焦點時一律顯示外框（macOS 慣例，滑鼠點進去也一樣）；與焦點環同色同不透明度，
             // 對卡片至少 3:1（原本 55% 的柔和外框只有約 2:1）。2 DIP 緊貼欄位外緣，比 3 DIP 輕，
