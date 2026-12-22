@@ -110,6 +110,15 @@ fn value_text(sort: SortBy, entry: &ProcessSample) -> String {
     }
 }
 
+/// 「--」在內建字型裡特別窄，換成等寬字型會放不下：預留最寬的寬度。
+fn fit_missing(node: UiNode, value: &str, size: f32) -> UiNode {
+    if value == "--" {
+        node.with_width((size * 0.95).ceil())
+    } else {
+        node
+    }
+}
+
 fn load_color(sort: SortBy, entry: &ProcessSample, normal: SemanticColor) -> SemanticColor {
     match sort {
         SortBy::Cpu if entry.cpu_pct >= CPU_DANGER_PCT => SemanticColor::Danger,
@@ -123,7 +132,7 @@ fn hero_value(sort: SortBy, entry: &ProcessSample, size: f32) -> UiNode {
     let value = value_text(sort, entry);
     let color = load_color(sort, entry, SemanticColor::Primary);
     let Some((digits, unit)) = value.split_once(' ') else {
-        return hero(value, size, color);
+        return fit_missing(hero(value.as_str(), size, color), &value, size);
     };
     let plain = |content: &str, size: f32| UiNode::Text {
         content: content.to_string(),
@@ -176,11 +185,11 @@ fn list_row(sort: SortBy, entry: &ProcessSample, size: f32, show_instances: bool
         children.truncate(1);
     }
     children.push(UiNode::Spacer);
-    children.push(number(
-        value_text(sort, entry),
+    let value = value_text(sort, entry);
+    children.push(fit_missing(
+        number(value.as_str(), size, 500, SemanticColor::Secondary),
+        &value,
         size,
-        500,
-        SemanticColor::Secondary,
     ));
     row(6.0, children)
 }

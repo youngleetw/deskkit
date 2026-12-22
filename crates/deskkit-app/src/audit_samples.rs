@@ -678,33 +678,36 @@ fn weather() -> Vec<AuditSample> {
 
 /// 計數器讀不到：頻率、使用率與引擎都沒有數值。
 fn unreadable_counters() -> AuditSample {
-    AuditSample::new("unreadable-counters", &[])
-        .steady()
-        .tune(|batch, perf| {
-            if let Some(cpu) = &mut batch.cpu {
-                cpu.frequency_mhz = 0;
+    AuditSample::new(
+        "unreadable-counters",
+        &["overview", "cpu", "gpu", "processes"],
+    )
+    .steady()
+    .tune(|batch, perf| {
+        if let Some(cpu) = &mut batch.cpu {
+            cpu.frequency_mhz = 0;
+        }
+        if let Some(gpu) = &mut batch.gpu {
+            gpu.vram_used_bytes = 0;
+            gpu.vram_total_bytes = 0;
+        }
+        if let Some(gpu) = &mut perf.gpu_detail {
+            gpu.engines.clear();
+            gpu.dedicated_used_bytes = 0;
+            gpu.dedicated_total_bytes = 0;
+            gpu.shared_used_bytes = 0;
+            gpu.shared_total_bytes = 0;
+        }
+        if let Some(processes) = &mut perf.processes {
+            for process in processes
+                .top_cpu
+                .iter_mut()
+                .chain(&mut processes.top_memory)
+            {
+                process.cpu_pct = UNKNOWN_PCT;
             }
-            if let Some(gpu) = &mut batch.gpu {
-                gpu.vram_used_bytes = 0;
-                gpu.vram_total_bytes = 0;
-            }
-            if let Some(gpu) = &mut perf.gpu_detail {
-                gpu.engines.clear();
-                gpu.dedicated_used_bytes = 0;
-                gpu.dedicated_total_bytes = 0;
-                gpu.shared_used_bytes = 0;
-                gpu.shared_total_bytes = 0;
-            }
-            if let Some(processes) = &mut perf.processes {
-                for process in processes
-                    .top_cpu
-                    .iter_mut()
-                    .chain(&mut processes.top_memory)
-                {
-                    process.cpu_pct = UNKNOWN_PCT;
-                }
-            }
-        })
+        }
+    })
 }
 
 fn system_monitor() -> Vec<AuditSample> {

@@ -414,6 +414,8 @@ mod tests {
             gpu.render(WidgetSize::Medium4x2, "").to_flat_nodes()
         );
         assert!(shown.contains("--") && !shown.contains("\"0%"), "{shown}");
+        let large = format!("{:?}", gpu.render(WidgetSize::Large4x4, "").to_flat_nodes());
+        assert!(!large.contains("峰值"), "{large}");
     }
 
     #[test]

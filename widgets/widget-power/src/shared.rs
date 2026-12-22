@@ -114,9 +114,14 @@ impl Device {
         self.level.clone()
     }
 
+    /// 電量是「約 N%」這種刻度值。
+    pub fn is_step(&self) -> bool {
+        self.precision == BatteryPrecision::Step
+    }
+
     /// 電量文字的字級：「約 N%」比百分比寬，放不下 `width_dip`（含充電圖示）時縮小。
     pub fn percent_size(&self, size: f32, width_dip: f32) -> f32 {
-        if self.precision != BatteryPrecision::Step {
+        if !self.is_step() {
             return size;
         }
         // 百分號比一般數字寬，另留圖示與間距

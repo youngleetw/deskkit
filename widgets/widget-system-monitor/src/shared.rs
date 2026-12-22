@@ -525,17 +525,19 @@ pub fn trend_block(
     color: SemanticColor,
     grid_lines: u8,
 ) -> UiNode {
+    // 還沒有任何讀數時沒有涵蓋時間與峰值可寫，只保留說明列的高度
+    let (span, peak) = if history.points().is_empty() {
+        (" ".to_string(), " ".to_string())
+    } else {
+        (
+            format!("{prefix}{}", history.span()),
+            format!("峰值 {}", percent(history.peak())),
+        )
+    };
     stack(
         4.0,
         vec![
-            row(
-                8.0,
-                vec![
-                    caption(format!("{prefix}{}", history.span())),
-                    UiNode::Spacer,
-                    caption(format!("峰值 {}", percent(history.peak()))),
-                ],
-            ),
+            row(8.0, vec![caption(span), UiNode::Spacer, caption(peak)]),
             chart(history, color, grid_lines),
         ],
     )
