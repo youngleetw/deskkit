@@ -633,7 +633,7 @@ impl WindowRuntime<'_, '_> {
                     .set(Some(super::a11y::shelf_mode_key(w, mode)));
             }
             None => {
-                self.ui.status_banner = Some("按卡片下方的「加入」，就會放到桌面".to_string());
+                self.ui.status_banner = Some("把卡片拖到桌面，或按下方的「加入」".to_string());
             }
         }
     }
@@ -785,7 +785,9 @@ impl WindowRuntime<'_, '_> {
         let field_rect = self
             .ui
             .search_rect
-            .filter(|_| self.ui.active_tab == MANAGER_TAB_GALLERY && self.ui.consent.is_none());
+            .filter(|_| self.ui.active_tab == MANAGER_TAB_GALLERY && self.ui.consent.is_none())
+            // 原生子視窗不會跟著合成層變淡：拖移淡出期間隱藏，改由 Direct2D 畫出內容
+            .filter(|_| !self.ui.drag_hint.faded());
         let Some(field_rect) = field_rect else {
             if let Some(field) = self.search.as_mut() {
                 if field.has_focus() {
@@ -1066,13 +1068,28 @@ impl WindowRuntime<'_, '_> {
         }) {
             return;
         }
-        let Some(entry) = self.ui.widgets.get(w) else {
-            return;
-        };
-        if entry.load_failed || (entry.enabled && entry.safe_mode_paused) {
+        if self
+            .ui
+            .widgets
+            .get(w)
+            .is_none_or(|e| e.load_failed || (e.enabled && e.safe_mode_paused))
+        {
             return;
         }
         self.ui.last_instance_add = Some((now, pressed));
+        self.place_from_shelf(w, mode, size);
+    }
+
+    /// 放一個到桌面並回報結果（「加入」與從展示架拖到桌面共用）。
+    pub(super) fn place_from_shelf(
+        &mut self,
+        w: usize,
+        mode: Option<&str>,
+        size: deskkit_common::WidgetSize,
+    ) {
+        let Some(entry) = self.ui.widgets.get(w) else {
+            return;
+        };
         let name = entry.manifest.widget.name.clone();
         let modes = gallery::shelf_modes(&entry.manifest);
         let detail = gallery_paint::card_detail(&modes, mode, size);
@@ -1082,13 +1099,8 @@ impl WindowRuntime<'_, '_> {
             self.ui.widgets.get(w).map(|e| e.instance_key.clone())
         } else {
             let package = entry_package(&self.ui, w);
-            if super::instance_count(&self.ui, &package)
-                >= usize::from(deskkit_common::MAX_INSTANCES_PER_WIDGET)
-            {
-                self.ui.status_banner = Some(format!(
-                    "「{name}」已達上限（{} 個）",
-                    deskkit_common::MAX_INSTANCES_PER_WIDGET
-                ));
+            if let Some(notice) = super::shelf_drag::limit_notice(&self.ui, w) {
+                self.ui.status_banner = Some(notice);
                 return;
             }
             let before: Vec<String> = self
@@ -1176,11 +1188,11 @@ impl WindowRuntime<'_, '_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// 兩個模式的小工具一個（停用），設定裡另有使用者自己的值。
-    fn shelf_ui() -> super::super::ManagerUiState {
+    pub(in crate::manager_center) fn shelf_ui() -> super::super::ManagerUiState {
         let manifest = deskkit_common::WidgetManifest::from_toml_str(
             r#"
 [widget]

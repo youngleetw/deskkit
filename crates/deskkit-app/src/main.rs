@@ -19,6 +19,7 @@ mod crash_recovery;
 mod desktop_toast;
 mod diagnostics;
 mod first_run_network;
+mod gallery_drop;
 mod host_lifecycle;
 mod launcher_host;
 mod launcher_preview;
@@ -3511,6 +3512,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         };
                         // 「重新排列小工具」前的位置快照（供 A9 一鍵復原使用）
                         let mut pre_reset_snapshot: Option<Vec<(String, String, RectI32)>> = None;
+                        let mut gallery_drop = gallery_drop::GalleryDrop::default();
+                        let mut gallery_ghost: Option<deskkit_desktop::GhostWindow> = None;
                         let mut event_cb = |ev: ManagerHostEvent<'_>| -> bool {
                             match ev {
                                 ManagerHostEvent::DesktopTick => {
@@ -3571,9 +3574,55 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         persisted: &persisted,
                                         tray: tray.as_mut(),
                                     });
+                                    // 從小工具庫拖到桌面：鎖定或套件被移除時取消，並推進分身與交接
+                                    let drag_busy = if gallery_drop.is_idle() {
+                                        false
+                                    } else {
+                                        let now_ms = gallery_drop::clock_ms(process_started);
+                                        let occupied = occupied_rects(&widgets, None);
+                                        let around = gallery_drop::Surroundings {
+                                            monitors: &monitors,
+                                            occupied: &occupied,
+                                            desktop_icons: &desktop_icons,
+                                            reduce_motion:
+                                                deskkit_common::system_prefs::reduce_motion(),
+                                        };
+                                        let mut layer = gallery_drop::WindowLayer {
+                                            ghost: &mut gallery_ghost,
+                                            preview: drop_preview.as_mut(),
+                                        };
+                                        let busy = gallery_drop.tick(
+                                            now_ms,
+                                            &around,
+                                            &mut layer,
+                                            session_locked || power_suspended,
+                                            &|id, size| {
+                                                gallery_drop::package_usable(&registry, id, size)
+                                            },
+                                            &|key| widgets.iter().any(|w| w.id() == key),
+                                        );
+                                        if let Some(mut request) =
+                                            gallery_drop.picture_due(now_ms, active_theme)
+                                        {
+                                            render_live_thumbnail(
+                                                &mut thumb_host,
+                                                (&gpu, &wasm_host, wallpaper.as_ref()),
+                                                (&registry, &worker, &widgets),
+                                                &configs_dir,
+                                                &mut request,
+                                            );
+                                            gallery_drop.picture_ready(request, now_ms, &mut layer);
+                                        }
+                                        gallery_drop::show_revealed(
+                                            &mut gallery_drop,
+                                            &widgets,
+                                            hidden_all,
+                                        );
+                                        busy
+                                    };
                                     if hidden_all || session_locked || power_suspended {
                                         scenes.pause_upkeep(Instant::now());
-                                        return false;
+                                        return drag_busy;
                                     }
                                     let (active_motion, _) = step_desktop_widgets_frame(
                                         &gpu,
@@ -3597,6 +3646,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         active_theme,
                                         sonoma_fade,
                                         peeking,
+                                        gallery_drop.is_dragging(),
                                         &mut dummy_w,
                                         &mut dummy_d,
                                     );
@@ -3672,7 +3722,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     // 換成員的轉場與頁碼是在上面的維護中才開始：一併回報，
                                     // 管理中心才不會以閒置間隔（250 ms）等待而讓轉場卡住；
                                     // 提示的淡入淡出與排隊中的堆疊變更也一樣
-                                    active_motion
+                                    drag_busy
+                                        || active_motion
                                         || retiring
                                         || scenes.has_queued_work()
                                         || stack_toast.toast.is_animating()
@@ -4197,35 +4248,49 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     false
                                 }
                                 ManagerHostEvent::RenderThumbnail(request) => {
-                                    let data_dir = configs_dir.parent().unwrap_or(&configs_dir);
-                                    let host = thumb_host.get_or_insert_with(|| {
-                                        live_thumbs::remove_legacy_disk_cache(
-                                            data_dir.join("cache").join("thumbnails"),
-                                        );
-                                        let mut th = live_thumbs::ThumbnailHost::new(
-                                            &gpu,
-                                            data_dir,
-                                            live_thumbs::MAX_LIVE_SANDBOXES,
-                                        );
-                                        th.reload_custom_fonts(&imported_font_paths(&fonts_root));
-                                        th
-                                    });
-                                    let now_ms = current_unix_ms();
-                                    if host.wants_feed(now_ms) {
-                                        host.observe(live_thumbs::LiveFeed::from_desktop(
-                                            &worker, &widgets, now_ms,
-                                        ));
-                                    }
-                                    host.render(
-                                        &gpu,
-                                        &wasm_host,
-                                        &registry,
-                                        wallpaper.as_ref(),
+                                    render_live_thumbnail(
+                                        &mut thumb_host,
+                                        (&gpu, &wasm_host, wallpaper.as_ref()),
+                                        (&registry, &worker, &widgets),
+                                        &configs_dir,
                                         request,
                                     );
-                                    if host.take_channels_changed() {
-                                        sync_telemetry_worker(&worker, &widgets);
+                                    false
+                                }
+                                ManagerHostEvent::GalleryDrag { input, view } => {
+                                    if matches!(input, deskkit_render::ManagerDragInput::Start(_)) {
+                                        // 以目前的螢幕與圖示決定落點；螢幕組合改變時小工具還沒重排，先不能拖
+                                        let fresh = usable_monitors();
+                                        if compute_topology_fingerprint(&fresh) != monitor_fp {
+                                            view.notice = Some(
+                                                gallery_drop::NOTE_DISPLAY_CHANGED.to_string(),
+                                            );
+                                            return false;
+                                        }
+                                        monitors = fresh;
+                                        icon_watcher.request_refresh();
                                     }
+                                    let occupied = occupied_rects(&widgets, None);
+                                    *view = gallery_drop.on_input(
+                                        input,
+                                        gallery_drop::clock_ms(process_started),
+                                        &gallery_drop::Surroundings {
+                                            monitors: &monitors,
+                                            occupied: &occupied,
+                                            desktop_icons: &desktop_icons,
+                                            reduce_motion:
+                                                deskkit_common::system_prefs::reduce_motion(),
+                                        },
+                                        &mut gallery_drop::WindowLayer {
+                                            ghost: &mut gallery_ghost,
+                                            preview: drop_preview.as_mut(),
+                                        },
+                                    );
+                                    gallery_drop::show_revealed(
+                                        &mut gallery_drop,
+                                        &widgets,
+                                        hidden_all,
+                                    );
                                     false
                                 }
                                 ManagerHostEvent::ThumbnailsSettled(stats) => {
@@ -4590,6 +4655,18 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             );
                                         }
                                     }
+                                    // 剛從小工具庫拖到桌面：新實例放在放開的位置
+                                    if let Some(placement) = gallery_drop.bind_new_instance(
+                                        &persisted.enabled_widgets,
+                                        &previously_enabled,
+                                    ) {
+                                        let saved = persisted
+                                            .monitor_layouts
+                                            .entry(monitor_fp.clone())
+                                            .or_default();
+                                        saved.retain(|p| p.stem != placement.stem);
+                                        saved.push(placement);
+                                    }
                                     // 清理指向已刪除自訂類別的殘留覆寫（含暫時未載入套件）
                                     deskkit_common::sanitize_categories(
                                         &mut persisted.custom_categories,
@@ -4657,6 +4734,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             &mut widget_notes,
                                             &weather_tx,
                                         );
+                                        gallery_drop::place_landed_widget(
+                                            &gallery_drop,
+                                            &mut widgets,
+                                        );
                                         last_telemetry_ts = 0;
                                     } else {
                                         for w in &mut widgets {
@@ -4713,7 +4794,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             .map(str::to_string);
                                         if hidden_all {
                                             w.window.hide();
-                                        } else {
+                                        } else if !gallery_drop.holds(w.id()) {
                                             w.window.show_no_activate();
                                         }
                                         w.animator.snap_to_full_opacity();
@@ -4817,6 +4898,25 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 }
                             }
                         }
+                        // 拖移不會留到管理中心關閉之後：收掉分身，剛放下的小工具立即顯示
+                        {
+                            let occupied = occupied_rects(&widgets, None);
+                            gallery_drop.finish(
+                                gallery_drop::clock_ms(process_started),
+                                &gallery_drop::Surroundings {
+                                    monitors: &monitors,
+                                    occupied: &occupied,
+                                    desktop_icons: &desktop_icons,
+                                    reduce_motion: deskkit_common::system_prefs::reduce_motion(),
+                                },
+                                &mut gallery_drop::WindowLayer {
+                                    ghost: &mut gallery_ghost,
+                                    preview: drop_preview.as_mut(),
+                                },
+                            );
+                            gallery_drop::show_revealed(&mut gallery_drop, &widgets, hidden_all);
+                        }
+                        drop(gallery_ghost.take());
                         // 管理中心關閉後清理所有已放棄復原的暫存移除字型檔（B5）
                         deskkit_common::purge_staged_removed_fonts(&fonts_root);
                         // 預覽的沙盒、離屏資源、走勢歷史與頻道租約在這裡釋放，
@@ -5313,6 +5413,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             active_theme,
             sonoma_fade,
             peeking,
+            false,
             &mut dummy_w,
             &mut dummy_d,
         );
@@ -5651,6 +5752,8 @@ fn step_desktop_widgets_frame(
     active_theme: ThemeMode,
     sonoma_fade: bool,
     peeking: bool,
+    // 從小工具庫拖移中：落點框由拖移控制
+    gallery_dragging: bool,
     dummy_w: &mut Vec<u64>,
     dummy_d: &mut Vec<u64>,
 ) -> (bool, Option<String>) {
@@ -5752,7 +5855,7 @@ fn step_desktop_widgets_frame(
                 ),
             }
         }
-    } else if let Some(preview) = drop_preview.as_mut() {
+    } else if let Some(preview) = drop_preview.as_mut().filter(|_| !gallery_dragging) {
         preview.hide();
     }
 
@@ -6201,6 +6304,36 @@ fn add_widget_instance(
     persisted.enabled_widgets.push(key.clone());
     persisted.widget_sizes.insert(key.clone(), size);
     Some(key)
+}
+
+/// 以即時預覽沙盒產生一張小工具圖片（小工具庫的卡片與拖移分身共用；第一次使用時建立預覽宿主）。
+fn render_live_thumbnail(
+    thumb_host: &mut Option<live_thumbs::ThumbnailHost>,
+    (gpu, wasm_host, wallpaper): (
+        &SharedGpuDevice,
+        &WasmComponentHost,
+        Option<&WallpaperBlurCache>,
+    ),
+    (registry, worker, widgets): (&PackageRegistry, &TelemetryWorker, &[ActiveWidget]),
+    configs_dir: &Path,
+    request: &mut deskkit_render::ManagerThumbnailRequest,
+) {
+    let host = thumb_host.get_or_insert_with(|| {
+        let data_dir = configs_dir.parent().unwrap_or(configs_dir);
+        live_thumbs::remove_legacy_disk_cache(data_dir.join("cache").join("thumbnails"));
+        let mut host =
+            live_thumbs::ThumbnailHost::new(gpu, data_dir, live_thumbs::MAX_LIVE_SANDBOXES);
+        host.reload_custom_fonts(&imported_font_paths(&fonts_root_for(configs_dir)));
+        host
+    });
+    let now_ms = current_unix_ms();
+    if host.wants_feed(now_ms) {
+        host.observe(live_thumbs::LiveFeed::from_desktop(worker, widgets, now_ms));
+    }
+    host.render(gpu, wasm_host, registry, wallpaper, request);
+    if host.take_channels_changed() {
+        sync_telemetry_worker(worker, widgets);
+    }
 }
 
 /// 把新實例的顯示模式寫進它的設定檔（沒有指定模式時使用套件預設，不寫檔）。
@@ -8993,6 +9126,13 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             },
         ),
         ("compare_820", category("system", in_window(820.0, 580.0))),
+        (
+            "drag_cancel",
+            ManagerPreviewOverlay {
+                drag_cancel_area: true,
+                ..category("system", in_window(1000.0, 720.0))
+            },
+        ),
         (
             "compare_small_820",
             ManagerPreviewOverlay {

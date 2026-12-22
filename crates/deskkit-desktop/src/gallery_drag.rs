@@ -109,6 +109,8 @@ pub enum CancelReason {
     DisplayChanged,
     /// 管理中心關閉
     ManagerClosed,
+    /// 拖移中的小工具已不能使用（例如套件被移除）
+    Unavailable,
     /// 又開始了另一次拖移
     Superseded,
 }
@@ -530,6 +532,7 @@ impl GalleryDrag {
                 CancelReason::SessionLocked
                 | CancelReason::DisplayChanged
                 | CancelReason::ManagerClosed
+                | CancelReason::Unavailable
                 | CancelReason::Superseded => s.finish_now(out),
             },
         }

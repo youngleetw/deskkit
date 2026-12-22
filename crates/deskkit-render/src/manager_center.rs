@@ -57,9 +57,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN,
-    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetKeyState, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
@@ -75,8 +75,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENTERSIZEMOVE,
     WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
-    WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE, WM_TIMER,
-    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_SIZE,
+    WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
@@ -104,6 +104,7 @@ mod keyboard;
 mod notify_ui;
 mod scene_ui;
 mod search_field;
+mod shelf_drag;
 mod stack_ui;
 mod tone_model;
 mod tone_ui;
@@ -116,6 +117,7 @@ pub use ia::{
     MANAGER_FIRST_WIDGET_TAB, MANAGER_FOCUS_APPEARANCE, MANAGER_TAB_APPEARANCE,
     MANAGER_TAB_GALLERY, MANAGER_TAB_PACKAGES,
 };
+pub use shelf_drag::{ManagerDragCancel, ManagerDragInput, ManagerDragStart, ManagerDragView};
 pub use update_ui::{
     ManagerUpdateAction, ManagerUpdateActivity, ManagerUpdateCommand, ManagerUpdateProgress,
     ManagerUpdateTone, ManagerUpdateView,
@@ -156,6 +158,8 @@ const PREFS_RETRY_MS: u32 = 50;
 /// `DWMSBT_NONE`：不要系統背景材質。
 const DWMSBT_NONE: u32 = 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// 滑鼠訊息 `wParam`：左鍵按住。
+const MK_LBUTTON: usize = 0x0001;
 
 /// 管理中心預設邏輯寬度 (DIP)。
 pub const MANAGER_WIDTH_DIP: f32 = 820.0;
@@ -744,6 +748,14 @@ pub enum ManagerHostEvent<'a> {
     /// 產生一張小工具縮圖（在 UI 執行緒分批呼叫，每批之間處理訊息）。宿主必須使用獨立的沙盒實例，
     /// 不得改動桌面上正在執行的實例；把結果填入 `result`
     RenderThumbnail(&'a mut ManagerThumbnailRequest),
+    /// 從展示架把卡片拖到桌面（`T3.1`）：宿主處理分身、落點與放下後的交接，並回填目前狀態。
+    /// `view` 維持預設值代表沒有進行中的拖移，管理中心隨即恢復
+    GalleryDrag {
+        /// 發生的事
+        input: ManagerDragInput,
+        /// 宿主回填的目前狀態
+        view: &'a mut ManagerDragView,
+    },
     /// 一輪縮圖全部完成（開啟時與每次設定改變後各一次），供宿主記錄量測結果
     ThumbnailsSettled(ManagerThumbnailStats),
     /// 使用者點選「匯入字型…」並選取本機檔案後，由宿主驗證匯入，結果填入 `outcome`
@@ -1044,6 +1056,7 @@ struct TransientInteraction {
     dragging_slider: Option<(ToneTarget, ToneSliderKind, D2D_RECT_F)>,
     slider_dirty: bool,
     inline_edit: Option<InlineEditState>,
+    drag_hint: shelf_drag::DragHint,
 }
 
 fn take_transient_interaction(ui: &mut ManagerUiState) -> TransientInteraction {
@@ -1053,6 +1066,7 @@ fn take_transient_interaction(ui: &mut ManagerUiState) -> TransientInteraction {
         dragging_slider: ui.dragging_slider.take(),
         slider_dirty: ui.slider_dirty,
         inline_edit: ui.inline_edit.take(),
+        drag_hint: ui.drag_hint,
     }
 }
 
@@ -1062,6 +1076,7 @@ fn restore_transient_interaction(ui: &mut ManagerUiState, interaction: Transient
     ui.dragging_slider = interaction.dragging_slider;
     ui.slider_dirty = interaction.slider_dirty;
     ui.inline_edit = interaction.inline_edit;
+    ui.drag_hint = interaction.drag_hint;
 }
 
 #[derive(Debug, Clone)]
@@ -1530,6 +1545,8 @@ struct ManagerUiState {
     dragging_slider: Option<(ToneTarget, ToneSliderKind, D2D_RECT_F)>,
     /// 拖曳滑桿期間是否已修改色調（放開滑鼠／放開按鍵時才寫檔持久化一次）
     slider_dirty: bool,
+    /// 從展示架拖移小工具時的呈現方式
+    drag_hint: shelf_drag::DragHint,
     /// 本次尚未送出給宿主的設定異動套件 ID 清單（避免純色調／開關更新掃描 21 份 TOML）
     config_dirty_widgets: HashSet<String>,
     /// 本幀繪製的所有色調滑桿精確軌道矩形（供點擊與拖曳換算數值）
@@ -1822,6 +1839,7 @@ impl ManagerUiState {
             widget_tone: input.widget_tone.sanitized(),
             dragging_slider: None,
             slider_dirty: false,
+            drag_hint: shelf_drag::DragHint::None,
             config_dirty_widgets: HashSet::new(),
             slider_tracks: HashMap::new(),
             sidebar_view: gallery::SidebarView::default(),
@@ -2845,6 +2863,7 @@ const fn should_borrow_runtime_for_message(msg: u32) -> bool {
             | WM_MOUSELEAVE
             | WM_LBUTTONDOWN
             | WM_LBUTTONUP
+            | WM_RBUTTONDOWN
             | WM_CAPTURECHANGED
             | WM_DPICHANGED
             | WM_SETTINGCHANGE
@@ -2938,6 +2957,20 @@ impl ManagerWindowSlot<'_, '_> {
         }
     }
 
+    /// 螢幕或縮放比改變：取消進行中的拖移（借用中時由下一個影格的視窗位置檢查處理）。
+    fn cancel_shelf_drag(&self, hwnd: HWND) {
+        let release = {
+            let Ok(mut runtime) = self.runtime.try_borrow_mut() else {
+                return;
+            };
+            runtime.cancel_shelf_drag(hwnd, ManagerDragCancel::DisplayChanged);
+            runtime.shelf_drag.take_release_capture()
+        };
+        if release {
+            shelf_drag::release_own_capture(hwnd);
+        }
+    }
+
     /// 借用中無法處理系統偏好變更：保留「已投遞」旗標，以計時器稍後重投（不忙碌重投）。
     fn retry_prefs_later(&self, hwnd: HWND) {
         self.prefs_dirty.set(true);
@@ -3010,6 +3043,8 @@ struct WindowRuntime<'a, 'b> {
     pending_modal: Option<PendingModal>,
     /// 縮圖產生的計時（量測開啟到第一畫格、到全部縮圖完成）
     thumb_clock: gallery_runtime::ThumbClock,
+    /// 從展示架把卡片拖到桌面
+    shelf_drag: shelf_drag::ShelfDrag,
 }
 
 impl WindowRuntime<'_, '_> {
@@ -5446,6 +5481,7 @@ pub fn show_manager_center(
             pending_window_cmd: None,
             pending_modal: None,
             thumb_clock,
+            shelf_drag: shelf_drag::ShelfDrag::default(),
         }),
     });
 
@@ -5844,16 +5880,17 @@ pub fn show_manager_center(
                 }
                 continue;
             }
-            let (exit_pending, wait_ms) = {
+            let (exit_pending, wait_ms, release_capture) = {
                 let mut runtime = slot.runtime.borrow_mut();
                 // 系統匣「結束」、`--quit` 或登出／關機：立即關閉（不播退場動畫），由宿主寫入資料並結束
                 let mut exit_pending = false;
                 let _ = (runtime.on_event)(ManagerHostEvent::ExitPending(&mut exit_pending));
                 if exit_pending {
-                    (true, 0)
+                    (true, 0, false)
                 } else {
                     // 管理中心開啟期間同步推進桌面小工具的拖移落點預覽、自動磁吸歸位、彈簧動畫與遙測刷新
                     let desktop_busy = (runtime.on_event)(ManagerHostEvent::DesktopTick);
+                    runtime.poll_shelf_drag(hwnd);
                     // 背景工作（安裝、匯出診斷包）進度與復原橫幅到期檢查
                     runtime.poll_install_request();
                     if runtime.poll_show_updates()
@@ -5870,7 +5907,12 @@ pub fn show_manager_center(
                     let thumbs = runtime.pump_thumbnails(hwnd);
                     let wait = match thumbs {
                         gallery_runtime::ThumbPump::Busy => 0,
-                        _ if desktop_busy || runtime.ui.animating => 8,
+                        _ if desktop_busy
+                            || runtime.ui.animating
+                            || runtime.shelf_drag.is_active() =>
+                        {
+                            8
+                        }
                         gallery_runtime::ThumbPump::Waiting => {
                             runtime.ui.thumb_progress.poll_wait_ms(Instant::now())
                         }
@@ -5879,9 +5921,13 @@ pub fn show_manager_center(
                             runtime.idle_wait_ms().min(runtime.refresh_wait_ms())
                         }
                     };
-                    (false, wait)
+                    (false, wait, runtime.shelf_drag.take_release_capture())
                 }
             };
+            // 拖移由宿主或 Esc 結束：釋放借用後才放開滑鼠擷取
+            if release_capture {
+                shelf_drag::release_own_capture(hwnd);
+            }
             if exit_pending {
                 skip_exit_animation = true;
                 break;
@@ -5896,6 +5942,8 @@ pub fn show_manager_center(
                 runtime.timer_running = false;
             }
             let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
+            // 拖移中關閉（Alt+F4、系統匣結束）：先收掉分身並恢復不透明，再播退場動畫
+            runtime.cancel_shelf_drag(hwnd, ManagerDragCancel::Closed);
             // 同意面板開著就關閉視窗 = 取消安裝（宿主丟棄待安裝工作）
             // 匯入工作表開著就關閉視窗 = 取消匯入
             runtime.close_import_sheet(ManagerImportChoice::Cancel);
@@ -5915,6 +5963,9 @@ pub fn show_manager_center(
                 false
             }
         };
+        if slot.runtime.borrow_mut().shelf_drag.take_release_capture() {
+            shelf_drag::release_own_capture(hwnd);
+        }
         // 退場：縮小並淡出。動畫在合成器執行緒上推進，這裡只需讓訊息佇列繼續運轉到動畫結束
         if play_exit {
             let exit_end = Instant::now() + Duration::from_millis(EXIT_MS);
@@ -5980,6 +6031,7 @@ pub(crate) fn render_manager_preview_png(
 
 /// 預覽圖額外呈現的執行期狀態（實機由使用者操作產生，預覽時直接指定）。
 #[derive(Debug, Clone, Default, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // 彼此獨立的預覽選項
 pub struct ManagerPreviewOverlay {
     /// 剛移除、可「復原」的小工具 ID（標題列顯示「已移除…」與「復原」按鈕）
     pub undo_widget_id: Option<String>,
@@ -6027,6 +6079,8 @@ pub struct ManagerPreviewOverlay {
     pub scene_hover_row: Option<usize>,
     /// 預覽第 n 個情境正在列內改名
     pub scene_rename_row: Option<usize>,
+    /// 預覽拖移小工具時側邊欄的取消區（`T3.1`）
+    pub drag_cancel_area: bool,
     /// 捲到指定群組的標題（依實際版面計算，覆寫 `content_scroll`；例如 README 的示意圖）
     pub scroll_to_section: Option<ManagerPreviewSection>,
 }
@@ -6184,6 +6238,9 @@ fn apply_preview_shelf(ui: &mut ManagerUiState, overlay: &ManagerPreviewOverlay)
         if sizes_of.is_some() || overlay.shelf_compare_size.is_some() {
             ui.shelf.set_choice(&package, choice);
         }
+    }
+    if overlay.drag_cancel_area {
+        ui.drag_hint = shelf_drag::DragHint::Sidebar { faded: false };
     }
     if let Some(n) = overlay.hover_shelf_card {
         ui.hovered = gallery_paint::shelf_sections(ui)
@@ -6772,6 +6829,9 @@ unsafe extern "system" fn manager_wndproc(
                     area.as_deref(),
                 )
             };
+            if msg == WM_DISPLAYCHANGE {
+                slot.cancel_shelf_drag(hwnd);
+            }
             if relevant {
                 slot.post_prefs_changed(hwnd);
             }
@@ -6813,6 +6873,7 @@ unsafe extern "system" fn manager_wndproc(
 
         // `WM_DPICHANGED` 需在釋放 `RefCell` 借用後呼叫 `SetWindowPos`，再重新借用重建繪圖表面
         if msg == WM_DPICHANGED {
+            slot.cancel_shelf_drag(hwnd);
             let new_dpi = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(96);
             let suggested = (lparam.0 as *const RECT).as_ref().copied();
             let prepared = {
@@ -7055,8 +7116,11 @@ unsafe extern "system" fn manager_wndproc(
                         rt.tracking_mouse = true;
                     }
                     let (dx, dy) = lparam_to_dip(lparam, rt.dpi_scale);
+                    let left_down = wparam.0 & MK_LBUTTON != 0;
                     if let Some((target, kind, track)) = rt.ui.dragging_slider {
                         rt.update_slider_from_x(hwnd, target, kind, track, dx);
+                    } else if rt.move_shelf_drag(hwnd, (dx, dy), lparam.0, left_down) {
+                        // 拖移中：滑過狀態已結束，由分身跟著游標
                     } else {
                         let new_hover = rt.ui.hit_at(dx, dy);
                         let press_changed = rt.ui.press.moved(new_hover.as_ref());
@@ -7080,6 +7144,7 @@ unsafe extern "system" fn manager_wndproc(
                     // 滑鼠操作：隱藏焦點環，焦點移到按下的控制項
                     rt.focus_from_pointer(dx, dy);
                     let hit = rt.ui.hit_at(dx, dy);
+                    rt.arm_shelf_drag(hit.as_ref(), (dx, dy));
                     if let Some(HitId::ToneSlider(target, kind)) = hit {
                         if let Some(&track) = rt.ui.slider_tracks.get(&(target, kind)) {
                             rt.ui.dragging_slider = Some((target, kind, track));
@@ -7100,6 +7165,8 @@ unsafe extern "system" fn manager_wndproc(
                             rt.emit_live_change();
                         }
                         rt.redraw(hwnd);
+                    } else if rt.release_shelf_drag(hwnd, lparam.0) {
+                        capture_op = Some(false);
                     } else {
                         let (dx, dy) = lparam_to_dip(lparam, rt.dpi_scale);
                         let released_on = rt.ui.hit_at(dx, dy);
@@ -7112,7 +7179,12 @@ unsafe extern "system" fn manager_wndproc(
                     }
                     Some(LRESULT(0))
                 }
+                WM_RBUTTONDOWN => {
+                    rt.cancel_shelf_drag(hwnd, ManagerDragCancel::RightClick);
+                    None
+                }
                 WM_CAPTURECHANGED => {
+                    rt.cancel_shelf_drag(hwnd, ManagerDragCancel::CaptureLost);
                     let was_slider = rt.ui.dragging_slider.take().is_some();
                     if was_slider && std::mem::take(&mut rt.ui.slider_dirty) {
                         rt.emit_live_change();
@@ -7129,7 +7201,13 @@ unsafe extern "system" fn manager_wndproc(
                     // GetKeyState 的最高位元（負值）表示按住
                     let shift = GetKeyState(i32::from(VK_SHIFT.0)) < 0;
                     // Ctrl+F：搜尋小工具（必要時先切到小工具庫）
-                    if vk == u16::from(b'F') && GetKeyState(i32::from(VK_CONTROL.0)) < 0 {
+                    if rt.shelf_drag.is_active() {
+                        // 拖移中只接受 Esc，其他按鍵不操作底下的介面
+                        if vk == VK_ESCAPE.0 {
+                            rt.cancel_shelf_drag(hwnd, ManagerDragCancel::Escape);
+                        }
+                        Some(LRESULT(0))
+                    } else if vk == u16::from(b'F') && GetKeyState(i32::from(VK_CONTROL.0)) < 0 {
                         rt.focus_search(hwnd);
                         Some(LRESULT(0))
                     } else {
@@ -7165,6 +7243,9 @@ unsafe extern "system" fn manager_wndproc(
                 WM_ACTIVATE => {
                     // 視窗離開前景時隱藏焦點環，回到前景時再出現
                     let active = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(0) != WA_INACTIVE;
+                    if !active {
+                        rt.cancel_shelf_drag(hwnd, ManagerDragCancel::CaptureLost);
+                    }
                     if active != rt.ui.window_active {
                         rt.ui.window_active = active;
                         rt.redraw(hwnd);
@@ -7181,6 +7262,9 @@ unsafe extern "system" fn manager_wndproc(
                 }
                 _ => None,
             };
+            if rt.shelf_drag.take_release_capture() {
+                capture_op = Some(false);
+            }
             let window_cmd = rt.pending_window_cmd.take();
             (result, window_cmd)
         };
@@ -7190,9 +7274,7 @@ unsafe extern "system" fn manager_wndproc(
             Some(true) => {
                 let _ = SetCapture(hwnd);
             }
-            Some(false) => {
-                let _ = ReleaseCapture();
-            }
+            Some(false) => shelf_drag::release_own_capture(hwnd),
             None => {}
         }
         if let Some(cmd) = pending_window_cmd {
@@ -7786,6 +7868,9 @@ unsafe fn paint_manager_window(
             radiusY: (corner_r - 0.5).max(0.0),
         };
         ctx.DrawRoundedRectangle(&raw const edge_rr, &edge_brush, 1.0, None);
+
+        // 5.5 拖移小工具時，側邊欄換成取消區
+        shelf_drag::paint_cancel_panel(ctx, dwrite, colors, ui)?;
 
         // 6. 安裝同意面板：蓋在整個視窗上，期間只接受面板內的按鈕
         if ui.consent.is_some() {
@@ -15873,6 +15958,7 @@ default = "true"
             pending_window_cmd: None,
             pending_modal: None,
             thumb_clock: gallery_runtime::ThumbClock::new(Instant::now()),
+            shelf_drag: shelf_drag::ShelfDrag::default(),
         };
         let mut slot = ManagerWindowSlot {
             edit_colors: Rc::clone(&edit_colors),
@@ -15949,6 +16035,7 @@ default = "true"
             pending_window_cmd: None,
             pending_modal: None,
             thumb_clock: gallery_runtime::ThumbClock::new(Instant::now()),
+            shelf_drag: shelf_drag::ShelfDrag::default(),
         };
         // 預設「堆疊」收合；宿主回報可復原的解散時橫幅送達，群組隨之展開
         assert!(runtime.ui.collapsed.collapsed(CollapsibleGroup::Stacks));
