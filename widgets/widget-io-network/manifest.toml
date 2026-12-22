@@ -30,126 +30,123 @@ preferred_interval_ms = 1000
 
 [[config]]
 key = "mode"
-label = "模式"
-description = "這張卡片要顯示的內容"
+label = "顯示內容"
 type = "choice"
 default = "disk-io"
-presentation = "dropdown"
-group = "顯示"
+presentation = "tiles"
 
 [[config.options]]
 value = "disk-io"
 label = "磁碟活動"
+picture = "icon:disk_io"
 
 [[config.options]]
 value = "disk-space"
 label = "儲存空間"
+picture = "icon:drive"
 
 [[config.options]]
 value = "network"
 label = "網路狀態"
+picture = "icon:wifi"
 
 [[config]]
 key = "disk_io_display_style"
 label = "顯示風格"
-description = "走勢看變化、圓環看忙碌程度"
 type = "choice"
 default = "trend"
-presentation = "segmented"
-group = "顯示"
+presentation = "tiles"
 visible_when = { key = "mode", equals = "disk-io" }
 
 [[config.options]]
 value = "trend"
 label = "走勢"
+picture = "lines_two"
 
 [[config.options]]
 value = "ring"
 label = "圓環"
+picture = "ring_lines"
 
 [[config]]
 key = "disk_space_display_style"
 label = "顯示風格"
-description = "2×2 固定為圓環；較大的尺寸依此呈現"
+description = "2×2 一律顯示圓環"
 type = "choice"
 default = "ring_hero"
-presentation = "dropdown"
-group = "顯示"
+presentation = "tiles"
 visible_when = { key = "mode", equals = "disk-space" }
 
 [[config.options]]
 value = "ring_hero"
-label = "圓環"
+label = "總量圓環"
+picture = "ring_bars"
 
 [[config.options]]
 value = "bars_list"
-label = "條狀清單"
+label = "橫條"
+picture = "value_bars"
 
 [[config.options]]
 value = "minimal_cards"
-label = "極簡格狀"
+label = "各磁碟圓環"
+picture = "rings_two"
 
 [[config]]
 key = "network_display_style"
 label = "顯示風格"
-description = "合併走勢、分開走勢，或以數字為主的統計摘要"
 type = "choice"
 default = "sparkline"
-presentation = "dropdown"
-group = "顯示"
+presentation = "tiles"
 visible_when = { key = "mode", equals = "network" }
 
 [[config.options]]
 value = "sparkline"
-label = "雙線走勢"
+label = "合併走勢"
+picture = "lines_two"
 
 [[config.options]]
 value = "speed_gauges"
-label = "分欄速度"
+label = "分開走勢"
+picture = "lines_split"
 
 [[config.options]]
 value = "compact_cards"
-label = "統計摘要"
+label = "只有數字"
+picture = "values_two"
 
 [[config]]
 key = "show_free"
 label = "顯示剩餘空間"
-description = "關閉時大數字顯示已使用的容量"
 type = "bool"
 default = "false"
-group = "顯示"
 visible_when = { key = "mode", equals = "disk-space" }
 
 [[config]]
 key = "privacy_mask"
 label = "隱藏 IP 與 Wi-Fi 名稱"
-description = "在桌面卡片上隱藏這台電腦的區域網路 IP 與 Wi-Fi 名稱"
 type = "bool"
 default = "false"
-group = "顯示"
 visible_when = { key = "mode", equals = "network" }
 
 [[config]]
 key = "decimal_bits"
 label = "以 Kbps / Mbps 顯示速度"
-description = "關閉時以 KB/s、MB/s 顯示"
 type = "bool"
 default = "false"
 tier = "advanced"
-group = "顯示"
 visible_when = { key = "mode", equals = "network" }
 
 [[config]]
 key = "high_activity_threshold"
 label = "高活動提醒（%）"
-description = "磁碟活動時間達到這個比例時改用提醒色"
+description = "磁碟忙碌達到這個比例時改用提醒色"
 type = "number"
 default = "80"
 min = 50
 max = 99
 step = 5
 tier = "advanced"
-group = "提醒"
 visible_when = { key = "mode", equals = "disk-io" }
 
 [[actions]]
@@ -187,7 +184,7 @@ description = "在 MB/s 與 Mbps 之間切換"
 [[actions]]
 id = "next_drive"
 visible_when = { key = "mode", equals = "disk-space" }
-label = "切換儲存空間的磁碟"
+label = "切換 2×2 卡片的磁碟"
 button_label = "切換"
 description = "2×2 儲存空間卡片有多個磁碟時，換到下一個"
 

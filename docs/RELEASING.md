@@ -108,6 +108,26 @@ Windows 10/11 `supportedOS`、`asInvoker`）編進執行檔，不需要任何額
 找不到 `rc.exe` 時：release 建置直接失敗（避免發出沒有圖示、DPI 宣告的執行檔）；debug 建置只顯示警告並繼續，
 執行檔沒有圖示與版本資訊，DPI 仍由程式在啟動時設定。圖示由 `deskkit-desktop` 的 `app_icon` 模組產生，
 修改繪製後以 `$env:DESKKIT_REGEN_ICON='1'; cargo test -p deskkit-desktop app_icon` 重新產生並提交。
+### 內建的登入用戶端（Google、Microsoft）
+
+行事曆與待辦的 Google／Microsoft 登入需要發行者自己註冊的 OAuth 用戶端。值在**編譯時**由環境變數提供，
+Google 與 Microsoft 的值只有 `crates/deskkit-connect/src/calendar/oauth.rs` 會讀取，
+Hugging Face 與 Poe 的識別碼（AI 用量）由 `crates/deskkit-common/src/ai_providers.rs` 讀取；**不可寫進版本庫、設定檔或記錄**。
+
+| 環境變數 | 內容 |
+| :--- | :--- |
+| `DESKKIT_GOOGLE_CLIENT_ID` | Google Cloud Console「電腦版應用程式」用戶端的 ID |
+| `DESKKIT_GOOGLE_CLIENT_SECRET` | 同一個用戶端的密鑰（Google 的權杖端點要求；ID 與密鑰要一起提供） |
+| `DESKKIT_MS_CLIENT_ID` | Microsoft Entra 公用用戶端的應用程式 ID（重新導向 URI 為 `http://localhost`） |
+| `DESKKIT_HF_CLIENT_ID` | Hugging Face 的公開（沒有密鑰）OAuth 應用程式 ID；範圍只需要 `read-billing` |
+| `DESKKIT_POE_CLIENT_ID` | Poe 的 OAuth 應用程式 ID |
+
+- 沒有提供時照常編譯，但那個版本的「新增帳號」選單不會出現對應的服務。
+- 使用者以前在設定裡填過的值優先於內建值，已連結的帳號會繼續更新。
+- 由 GitHub Actions 發佈時，把三個值存成 repository secrets，並在 `release.yml` 編譯主程式的步驟以 `env:` 傳入。
+  目前的 `release.yml` 還沒有傳入，發佈出的版本不提供 Google／Microsoft 登入。
+- 這些值會編進執行檔，任何人都能從執行檔取出；桌面程式的用戶端密鑰不能當成真正的秘密，濫用時請在主控台重新核發。
+
 ## 安裝腳本做了什麼
 
 `scripts/install.ps1`（不需要系統管理員權限）：

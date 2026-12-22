@@ -313,6 +313,10 @@ fn balances_have_an_amount_and_no_percentage() {
     };
     let credits = r#"{"balanceUsd":1.999,"billingMode":"prepaid","balances":[]}"#;
     assert_eq!(amount("huggingface", credits), dollars(199));
+    assert_eq!(
+        amount("huggingface", r#"{"balanceUsd":19.99}"#),
+        dollars(1999)
+    );
     let profile = r#"{"account":{"id":"a","name":"n","email":"someone@example.com"},
         "organization":null,"balance":{"credits":14.25,"isDepleted":false}}"#;
     assert_eq!(amount("kilo", profile), dollars(1425));

@@ -1,0 +1,274 @@
+//! `--render-preview` 的「帳號」清單：示意狀態，不讀取使用者的登入資料。
+
+use std::path::Path;
+
+use anyhow::Result;
+use deskkit_common::ThemeMode;
+use deskkit_common::package::PackageRegistry;
+use deskkit_render::{
+    HighContrastPalette, MANAGER_FIRST_WIDGET_TAB, ManagerAccountNotice, ManagerAccountOffers,
+    ManagerAccountState, ManagerAccountStatus, ManagerAccountsView, ManagerCenterInput,
+    ManagerPreviewAccounts, ManagerPreviewOverlay, SharedGpuDevice,
+    render_manager_preview_png_with,
+};
+
+use super::{account_services, group};
+use crate::PreviewThumbnails;
+
+const AI: &str = "com.deskkit.ai-usage";
+const TIME: &str = "com.deskkit.time";
+const FOCUS: &str = "com.deskkit.focus";
+
+/// 示範的兩個訂閱網址。
+const FEEDS: &[(&str, &str)] = &[(
+    "ics_url",
+    "https://calendar.google.com/a.ics https://p52-caldav.icloud.com/b.ics",
+)];
+
+/// 一張帳號預覽。
+struct AccountShot {
+    package: &'static str,
+    name: &'static str,
+    accounts: ManagerPreviewAccounts,
+    /// 示範的設定值
+    config: &'static [(&'static str, &'static str)],
+}
+
+fn view(package: &str, states: &[(&str, ManagerAccountState)]) -> ManagerAccountsView {
+    ManagerAccountsView {
+        statuses: states
+            .iter()
+            .map(|(service, state)| ManagerAccountStatus {
+                package: package.to_string(),
+                service: (*service).to_string(),
+                state: *state,
+                code: None,
+            })
+            .collect(),
+        // 示範有內建用戶端的版本
+        offers: account_services::groups()
+            .iter()
+            .map(|g| ManagerAccountOffers {
+                instance_key: g.package.to_string(),
+                services: g
+                    .services
+                    .iter()
+                    .filter(|s| s.sign_in)
+                    .map(|s| s.id.to_string())
+                    .collect(),
+            })
+            .collect(),
+        ..ManagerAccountsView::default()
+    }
+}
+
+#[allow(clippy::too_many_lines)] // 每張預覽一段資料
+fn shots() -> Vec<AccountShot> {
+    use ManagerAccountState::{Failed, Linked, NeedsSignIn, WaitingBrowser};
+    let shot = |package, name, view: ManagerAccountsView| AccountShot {
+        package,
+        name,
+        accounts: ManagerPreviewAccounts {
+            view,
+            ..ManagerPreviewAccounts::default()
+        },
+        config: &[],
+    };
+    let ai_some = view(AI, &[("codex", Linked), ("claude", Linked)]);
+    let time_some = view(TIME, &[("calendar_google", Linked)]);
+    let focus_some = view(FOCUS, &[("todo_google", Linked), ("todo_apple", Linked)]);
+    let mut out = vec![
+        shot(AI, "ai_none", view("", &[])),
+        shot(AI, "ai_some", ai_some.clone()),
+        shot(TIME, "time_none", view("", &[])),
+        shot(FOCUS, "focus_none", view("", &[])),
+        shot(FOCUS, "focus_some", focus_some.clone()),
+        AccountShot {
+            config: FEEDS,
+            ..shot(TIME, "time_some", time_some.clone())
+        },
+    ];
+    // 等待瀏覽器
+    for (package, name, states) in [
+        (
+            AI,
+            "ai_waiting",
+            &[("codex", Linked), ("claude", WaitingBrowser)][..],
+        ),
+        (
+            TIME,
+            "time_waiting",
+            &[("calendar_google", WaitingBrowser)][..],
+        ),
+        (
+            FOCUS,
+            "focus_waiting",
+            &[("todo_google", Linked), ("todo_microsoft", WaitingBrowser)][..],
+        ),
+    ] {
+        let mut v = view(package, states);
+        v.signing_in = vec![package.to_string()];
+        out.push(shot(package, name, v));
+    }
+    // 要在瀏覽器輸入代碼的登入
+    let mut code = view(AI, &[("codex", Linked), ("openrouter", WaitingBrowser)]);
+    code.signing_in = vec![AI.to_string()];
+    for status in &mut code.statuses {
+        if status.state == WaitingBrowser {
+            status.code = Some("WDJB-MJHT".to_string());
+        }
+    }
+    out.push(shot(AI, "ai_waiting_code", code));
+    // 更新失敗與需要重新登入；下方是上一次登入失敗的原因
+    let mut ai_failed = view(AI, &[("codex", Failed), ("claude", NeedsSignIn)]);
+    ai_failed.notice = Some(notice(
+        AI,
+        "gemini",
+        "Google Antigravity：登入沒有完成，請再試一次",
+    ));
+    let mut time_failed = view(
+        TIME,
+        &[
+            ("calendar_google", NeedsSignIn),
+            ("calendar_microsoft", Failed),
+        ],
+    );
+    time_failed.failed_feeds = vec![deskkit_common::ics_sources::fingerprint(
+        "https://p52-caldav.icloud.com/b.ics",
+    )];
+    let mut focus_failed = view(FOCUS, &[("todo_google", NeedsSignIn)]);
+    focus_failed.notice = Some(notice(
+        FOCUS,
+        "todo_microsoft",
+        "Microsoft To Do：等待授權逾時，請重新連結",
+    ));
+    out.push(shot(AI, "ai_failed", ai_failed.clone()));
+    out.push(AccountShot {
+        config: FEEDS,
+        ..shot(TIME, "time_failed", time_failed)
+    });
+    out.push(shot(FOCUS, "focus_failed", focus_failed));
+    let mut feed = shot(TIME, "time_step_feed", view("", &[]));
+    feed.accounts.feed = true;
+    out.push(feed);
+    // 沒有內建用戶端的版本
+    out.push(shot(TIME, "time_no_client", ManagerAccountsView::default()));
+    out.push(shot(
+        FOCUS,
+        "focus_no_client",
+        ManagerAccountsView::default(),
+    ));
+    // 登入前的說明
+    for (name, service, about) in [
+        ("ai_notice_claude", "claude", false),
+        ("ai_notice_antigravity", "gemini", false),
+        ("ai_notice_kimi", "kimi", false),
+        ("ai_notice_poe", "poe", false),
+        ("ai_about_claude", "claude", true),
+    ] {
+        let mut s = shot(AI, name, ai_some.clone());
+        let shown = Some(service.to_string());
+        if about {
+            s.accounts.about = shown;
+        } else {
+            s.accounts.notice = shown;
+        }
+        out.push(s);
+    }
+    // 開啟的選單
+    for (package, name, v, menu) in [
+        (AI, "ai_menu", ai_some.clone(), "claude"),
+        (AI, "ai_menu_expired", ai_failed, "claude"),
+        (AI, "ai_add", ai_some.clone(), "add"),
+        (AI, "ai_add_none", view("", &[]), "add"),
+        (TIME, "time_menu", time_some, "calendar_google"),
+        (TIME, "time_add", view("", &[]), "add"),
+        (FOCUS, "focus_menu", focus_some.clone(), "todo_apple"),
+        (FOCUS, "focus_add", view("", &[]), "add"),
+    ] {
+        let mut s = shot(package, name, v);
+        s.accounts.menu = Some(menu.to_string());
+        out.push(s);
+    }
+    // 登出確認
+    for (package, name, v, service) in [
+        (AI, "ai_confirm", ai_some, "claude"),
+        (FOCUS, "focus_confirm", focus_some, "todo_apple"),
+    ] {
+        let mut s = shot(package, name, v);
+        s.accounts.confirm = Some(service.to_string());
+        out.push(s);
+    }
+    out
+}
+
+fn notice(package: &str, service: &str, text: &str) -> ManagerAccountNotice {
+    ManagerAccountNotice {
+        id: 1,
+        package: package.to_string(),
+        failed_service: Some(service.to_string()),
+        text: text.to_string(),
+    }
+}
+
+/// 輸出帳號清單的預覽：每個狀態各有深色、淺色與高對比，另有最小視窗與文字大小 150%。
+pub fn render_previews(
+    gpu: &SharedGpuDevice,
+    registry: &PackageRegistry,
+    base: &ManagerCenterInput,
+    thumbs: &mut PreviewThumbnails,
+    out_dir: &Path,
+) -> Result<()> {
+    // (標籤, 主題, 視窗大小, 倍率)
+    let variants = [
+        ("dark", ThemeMode::Dark, None, 1.5),
+        ("light", ThemeMode::Light, None, 1.5),
+        ("hc", ThemeMode::HighContrast, None, 1.5),
+        ("min", ThemeMode::Light, Some((740.0, 480.0)), 1.5),
+        // 文字大小 150%：與實機相同，以 DPI 倍率 × 文字倍率整體放大，視窗內可用的寬度變小
+        ("text150", ThemeMode::Dark, Some((740.0, 480.0)), 2.25),
+    ];
+    for shot in shots() {
+        let Some(idx) = base
+            .widgets
+            .iter()
+            .position(|w| w.manifest.widget.id == shot.package)
+        else {
+            continue;
+        };
+        debug_assert!(group(shot.package).is_some());
+        for (tag, theme, window_size_dip, scale) in variants {
+            let mut input = base.clone();
+            input.theme = theme;
+            if theme == ThemeMode::HighContrast {
+                input.system_high_contrast = true;
+                input.high_contrast_palette = Some(HighContrastPalette::high_contrast_black());
+            }
+            if let Some(entry) = input.widgets.get_mut(idx) {
+                entry.enabled = true;
+                for (key, value) in shot.config {
+                    entry
+                        .config_values
+                        .insert((*key).to_string(), (*value).to_string());
+                }
+            }
+            let overlay = ManagerPreviewOverlay {
+                thumbnails: thumbs.for_input(gpu, registry, &input, true),
+                window_size_dip,
+                accounts: Some(shot.accounts.clone()),
+                ..ManagerPreviewOverlay::default()
+            };
+            let path = out_dir.join(format!("manager_accounts_{}_{tag}.png", shot.name));
+            render_manager_preview_png_with(
+                gpu,
+                &input,
+                &overlay,
+                MANAGER_FIRST_WIDGET_TAB + idx,
+                scale,
+                &path,
+            )?;
+            println!("[PREVIEW] 已輸出 {}", path.display());
+        }
+    }
+    Ok(())
+}

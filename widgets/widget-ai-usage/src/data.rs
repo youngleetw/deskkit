@@ -206,7 +206,8 @@ impl LiveUsage {
     ///   `,balance,,,<數量>,<points 或 usd>`（已用百分比留空，舊版讀取端會略過）。
     /// - v1：`v1|<宿主狀態>|<更新時間>|<服務>,<狀態>,<5h 已用>,<每週已用>,<5h 重置>,<每週重置>|…`。
     ///
-    /// 宿主狀態是 `ok`、`failed` 或 `syncing`；其他狀態與版本一律忽略。
+    /// 宿主狀態是 `ok`、`failed` 或 `syncing`；不認得的狀態視為 `failed` 而且不採用其中的數值，
+    /// 不認得的版本忽略。
     pub fn apply_wire(&mut self, wire: &str) {
         let mut parts = wire.split('|');
         let parse_entry = match parts.next() {
@@ -215,11 +216,11 @@ impl LiveUsage {
             _ => return,
         };
         let host_status = parts.next().unwrap_or("");
-        if !matches!(host_status, "ok" | "failed" | "syncing") {
+        self.host_failed = !matches!(host_status, "ok" | "syncing");
+        self.syncing = host_status == "syncing";
+        if self.host_failed && host_status != "failed" {
             return;
         }
-        self.host_failed = host_status == "failed";
-        self.syncing = host_status == "syncing";
         if let Some(at) = parts.next().and_then(parse_time) {
             self.updated_s = Some(at);
         }

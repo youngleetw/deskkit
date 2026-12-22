@@ -847,13 +847,18 @@ fn minute_redraws_need_a_countdown() {
     assert!(!idle.on_wakeup(NOW_MS));
 }
 
-/// 宿主不再提供示意資料：不認得的宿主狀態（包括舊版的 `preview`）整筆忽略，不會顯示任何數值。
+/// 宿主不再提供示意資料：不認得的宿主狀態（包括舊版的 `preview`）視為更新失敗，不會顯示任何數值。
 #[test]
 fn sample_data_is_never_shown() {
-    let w = widget("ai_live_state = v2|preview|1|codex;ok;Plus;,18000,42,");
-    assert_eq!(w.usage, LiveUsage::default());
-    let old = widget("ai_live_state = v1|preview|1|codex,ok,42,29,,");
-    assert_eq!(old.usage, LiveUsage::default());
+    let failed = widget("ai_live_state = v2|failed||").usage;
+    assert_ne!(failed, LiveUsage::default());
+    for wire in [
+        "v2|preview|1|codex;ok;Plus;,18000,42,",
+        "v1|preview|1|codex,ok,42,29,,",
+        "v2|helper_missing|",
+    ] {
+        assert_eq!(widget(&format!("ai_live_state = {wire}")).usage, failed);
+    }
 }
 
 /// 既有使用者的設定鍵、選項值與預設值不變；更新間隔改為下拉選單後，

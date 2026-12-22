@@ -105,7 +105,7 @@
   - **Wave 7 雲端同步**：
     - **外部待辦（`crates/deskkit-connect/src/todo.rs` + `todo/todo_caldav.rs`）**：宿主背景執行緒同步 **Google 工作**、**Microsoft To Do**（授權碼 + PKCE、系統預設瀏覽器 OAuth，與行事曆共用 `calendar/oauth.rs` 的回路埠與 DPAPI 權杖保存）與 **iCloud 提醒事項**（CalDAV，Apple ID + 應用程式密碼 Basic auth）；同步結果以 `todo_state`／`todo_account_state` 回寫小工具設定（30 秒節流）。
     - **小工具端**：雲端項目接在本機項目之後顯示（本機項目仍持久化於 `notes_raw`，雲端項目不寫入）；勾選雲端項目本地樂觀更新並回寫完成狀態；卡片顯示「雲端同步：<帳號>」狀態列、同步訊息與失敗提示；提供立即同步與各帳號連結／中斷動作。
-    - 用戶端 ID／密鑰與 Apple 帳密須由使用者自行註冊後填入小工具設定（專案不內嵌）；Apple 應用程式密碼以 DPAPI 加密保存。**僅有單元測試，尚未以真實帳號實機驗證。**
+    - 登入一律在預設瀏覽器完成，設定頁沒有任何帳號、密碼或用戶端 ID 的輸入欄；用戶端由編譯時的環境變數提供（見 `docs/RELEASING.md`），沒有提供的版本不顯示該服務。iCloud 沒有瀏覽器登入，不能再新增；已連結的照常同步並可中斷連結。**僅有單元測試，尚未以真實帳號實機驗證。**
 - `BW-09` **番茄鐘 / 倒數計時器（審核新增）**：`2×2` / `4×2`，直接驗證 `request-wakeup`、`Button` 互動（開始/暫停/重置）與 Toast 通知（需 Package Identity）。
 - `BW-10` **App / 捷徑啟動器（審核新增）**：`2×2` / `4×2` / `4×4`，將常用應用程式、資料夾或網址釘選為整齊圖示網格，透過 `open-uri` / `open-path` 安全啟動。**Wave 11A 已實作、待實機驗證**：改以宿主動作 `launcher.open`（小工具只送出第 N 個項目，目標由宿主從設定讀取並在背景驗證後以 `ShellExecuteExW` 開啟），支援 `https://`、`http://`、`mailto:`、本機資料夾、App 與常見文件；拒絕網路位置、指令碼與帶參數的系統程式捷徑。
 - **確認項目**：`[ ]` 確認 P1 清單與優先級
@@ -117,7 +117,7 @@
   - **外部行事曆（`crates/deskkit-connect/src/calendar.rs` + `calendar/`）**：宿主背景執行緒抓取今天起 14 天的行程並回寫 `calendar_events_state`；小工具於 `4×2`／`4×4`／`6×4` 顯示近期行程，並在月曆上以小圓點標記有行程的日期。
     - **ICS 訂閱網址**（`https://`／`webcal://`，最多 4 個）：已以 Google 公開的台灣節日行事曆實際連線驗證。時區以 ICS 內附 `VTIMEZONE` 換算；未附者退回內建固定偏移表（不含日光節約）或本機時區。不支援 `RDATE` 與次日以下頻率。
     - **Google 日曆 OAuth**（`calendar.readonly`）與 **Microsoft 365 OAuth**（Graph `Calendars.Read offline_access`，`/common` 租戶、公用用戶端）：授權碼 + PKCE、系統預設瀏覽器、`127.0.0.1` 隨機埠回呼。**僅有單元測試（網址組裝、PKCE、回呼解析、權杖與行程 JSON 解析），尚未以真實帳號實機驗證。**
-    - 用戶端 ID／密鑰須由使用者自行向 Google Cloud／Microsoft Entra 註冊後填入設定（專案不內嵌任何用戶端）；refresh token 僅以 DPAPI 保存於 `%LOCALAPPDATA%\DeskKit\secrets\`。ICS 網址與用戶端 ID／密鑰以明文保存在本機小工具設定檔。
+    - 用戶端 ID／密鑰由編譯時的環境變數提供（見 `docs/RELEASING.md`），使用者不需要填入；舊版填過的值繼續有效。refresh token 僅以 DPAPI 保存於 `%LOCALAPPDATA%\DeskKit\secrets\`。ICS 網址與舊版填過的用戶端密鑰以 DPAPI 加密保存在本機小工具設定檔。
 - `BW-12` **照片相框**：本機資料夾低記憶體 GPU 縮圖快取輪播。→ `NW-D5`：宿主以 WIC 解碼縮圖，新增「指定資料夾唯讀」權限，影像位元組不進沙盒。
 - `BW-13` **音訊輸出切換與音量控制**：Core Audio API 一鍵切換耳機/喇叭與靜音。
 - `BW-14` **系統運行時間與快速動作（審核新增）**：顯示開機時長並提供鎖定螢幕、睡眠、勿擾模式快捷按鈕。
@@ -235,13 +235,14 @@
 - **卡面內容**：每個服務顯示官方視窗的**已用量、剩餘量與重置倒數**（多數服務為 5 小時與每週兩個視窗；OpenRouter 只有點數額度一種指標，每週顯示「—」，標籤為「額度」）。大數字可選剩餘或已用，另一個以小字並列。所有數字與重置時間都來自官方回應；官方沒有回報的欄位顯示「—」或「重置時間未提供」，不以固定週期推估。
 - **尺寸與多帳號版面（`0.6.0` 起）**：`4×2`、`4×4` 與 `6×4` 一次顯示最多 3 個有資料的已登入服務（`MAX_ACCOUNTS = 3`，有資料者在前、依 `show_*` 設定順序）——`4×2` 與 `6×4` 為並列欄、`4×4` 為垂直堆疊組；`2×2` 維持單帳號聚焦與「切換服務」按鈕（`ai_display` 設定）。宿主每次喚醒推送全部四個供應商的狀態，小工具自行挑選顯示哪些。
 - **未登入時不顯示任何數字**：卡面顯示「尚未登入」與「登入 Codex／登入 Claude／登入 Gemini／登入 OpenRouter」按鈕（設定頁也有相同動作）。其他狀態：同步中、無法取得用量（附「重試」）；更新失敗時保留上一次的官方數值並標示「無法更新，為上次結果」。宿主狀態只有「同步成功」與「同步失敗」兩種。
-- **支援的服務**：ChatGPT / Codex、Claude、Gemini（Antigravity OAuth）與 OpenRouter（登入取得 API 權杖，永不逾期、不需刷新）。Cursor、Copilot 仍沒有可用的官方登入同步。
+- **支援的服務**：ChatGPT / Codex、Claude、Gemini（Antigravity OAuth）與 OpenRouter（登入取得 API 權杖，永不逾期、不需刷新）。另有 Kimi Code、OpenCode Go、Mistral、MiniMax、Kilo Code，以及編譯時提供用戶端識別碼才開放的 Hugging Face 與 Poe（皆尚未以真實帳號驗證）。Copilot 的公開 API 沒有額度上限、Grok 的用量服務只接受官方程式的標頭，兩者都不提供登入。
 - **運作方式**：宿主定期（預設 15 分鐘、最低 10 分鐘；宿主端另有一分鐘下限）直接在宿主程序中向各供應商的用量端點取得額度，寫入 `%LOCALAPPDATA%\DeskKit\ai-usage.json`，再以 `ai_live_state` 回寫小工具。登入時宿主開啟**預設瀏覽器**完成 OAuth（PKCE S256），本機迴路接聽埠接收回呼（Codex `http://127.0.0.1:<port>/auth/callback`、Claude `http://localhost:<port>/callback`、Gemini `http://127.0.0.1:<port>/oauth2callback`、OpenRouter `http://127.0.0.1:<port>/callback`），等待上限 600 秒（與官方 Codex CLI 一致）；登入成功後立即抓取一次。**啟用此小工具即會產生對官方網站的網路呼叫，且本機會保存登入權杖。**
 - **無 WebView**：登入與抓取都在宿主程序中完成，全程式庫沒有任何 WebView 元件（原本的 `deskkit-login.exe` 輔助程式已刪除）。
 - **安全設計**：
   - 權杖以 DPAPI 加密後存在 `%LOCALAPPDATA%\DeskKit\secrets`（`ai-codex`、`ai-claude`、`ai-gemini`、`ai-openrouter`、`ai-host-id`）；不寫入任何記錄檔。小工具沙盒只收到狀態、百分比與時間。
   - 回呼接聽只讀請求行、只受理 `state` 相符的請求；授權碼換權杖與刷新都只在宿主內進行，權杖不經過小工具。
   - 只有 `com.deskkit.ai-usage` 且其 Manifest 宣告 `ai.usage` 權限時可以發出 `ai/login`、`ai/logout`、`ai/fetch` 宿主動作；同一時間只允許一個帳號工作。
+  - Claude 與 Google Antigravity 每次登入前都先顯示風險說明，使用者選擇「繼續」才會開啟瀏覽器；卡片上的按鈕會改為開啟設定頁並顯示同一段說明（關卡在 `ai_login::handle`，小工具的動作不能略過）。
   - Codex 登出時盡力向官方撤銷端點作廢刷新權杖（網路失敗不影響本機登出）。
 - **已知限制與風險**：
   - 各家訂閱額度沒有公開 API；這裡使用的是各網站的**內部端點**（chatgpt.com `/backend-api/wham/usage`、api.anthropic.com `/api/oauth/usage`、Gemini Antigravity 的 `cloudcode-pa.googleapis.com`／`daily-cloudcode-pa.googleapis.com`），欄位形狀為假設，**未經真實帳號驗證**，可能隨時失效，也可能違反供應商的服務條款。只有 OpenRouter 用官方公開 API（`openrouter.ai/api/v1/credits`，備援 `/api/v1/key`）。端點與欄位路徑集中在 `crates/deskkit-connect/src/ai_login.rs`。端點若與假設不符，卡面會顯示「無法取得用量」而沒有任何替代數值。

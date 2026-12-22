@@ -17,7 +17,7 @@ use crate::shared::{
 /// 定期重新同步行程的間隔（毫秒）。
 const RESYNC_INTERVAL_MS: u64 = 15 * 60 * 1_000;
 
-/// 行程來源設定；任一有值即視為已連結。
+/// 行程來源設定；任一有值，或宿主回報有已連結的帳號，即視為有來源。
 const SOURCE_KEYS: [&str; 4] = [
     "ics_url",
     "google_client_id",
@@ -134,6 +134,8 @@ pub(crate) struct Calendar {
     /// 來源設定的指紋（只用來偵測變更，不保存設定內容）；`None` 表示還沒收到來源設定
     source_fingerprint: Option<u64>,
     has_source: bool,
+    /// 來源設定中有值（不含宿主回報的帳號）
+    configured_source: bool,
     last_sync_ms: u64,
     last_epoch_day: Option<i64>,
     /// 上次喚醒時行程區的可見狀態
@@ -152,6 +154,7 @@ impl Default for Calendar {
             account: AccountState::default(),
             source_fingerprint: None,
             has_source: false,
+            configured_source: false,
             last_sync_ms: 0,
             last_epoch_day: None,
             visible_signature: (0, false),
@@ -213,17 +216,21 @@ impl Calendar {
         if source_seen {
             changed = self.source_fingerprint != Some(fingerprint);
             self.source_fingerprint = Some(fingerprint);
-            self.has_source = linked;
-            if was_linked != linked {
-                // 剛移除來源：舊行程不留在卡面上
-                self.events = EventsState::default();
-            }
+            self.configured_source = linked;
         }
         for (key, value) in config_pairs(&config) {
-            match key {
-                "calendar_events_state" => self.apply_events(value),
-                "calendar_account_state" => self.account.apply(value),
-                _ => {}
+            if key == "calendar_account_state" {
+                self.account.apply(value);
+            }
+        }
+        self.has_source = self.configured_source || self.account.any_linked();
+        if was_linked != self.has_source {
+            // 來源剛加入或剛移除：舊行程不留在卡面上
+            self.events = EventsState::default();
+        }
+        for (key, value) in config_pairs(&config) {
+            if key == "calendar_events_state" {
+                self.apply_events(value);
             }
         }
         // 移除最後一個來源時也同步一次，讓宿主清掉它保存的舊行程；從未連結則完全不打擾宿主
@@ -350,7 +357,7 @@ impl Calendar {
             None
         } else if self.events.status == SyncStatus::Failed {
             Some("無法更新行程")
-        } else if self.account.google_error || self.account.microsoft_error {
+        } else if self.account.needs_reconnect() {
             Some("帳號需要重新連結")
         } else if self.events.status == SyncStatus::Unknown {
             None

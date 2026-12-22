@@ -120,21 +120,35 @@ fn each_mode_shows_only_its_own_settings() {
 }
 
 #[test]
-fn credentials_are_advanced_and_no_action_row_is_left_in_the_manager() {
+fn credentials_are_internal_and_no_action_row_is_left_in_the_manager() {
     let manifest = manifest();
-    let advanced: Vec<&str> = manifest
+    let internal: Vec<&str> = manifest
         .config
         .iter()
-        .filter(|f| format!("{:?}", f.tier) == "Advanced")
+        .filter(|f| format!("{:?}", f.tier) == "Internal")
         .map(|f| f.key.as_str())
         .collect();
     assert_eq!(
-        advanced,
+        internal,
         ["google_client_id", "google_client_secret", "ms_client_id"]
     );
-    // 目前的管理中心把 `account` 分組畫成不看 `visible_when` 的帳號卡：不能用這個名稱
-    assert!(manifest.config.iter().all(|f| f.group != "account"));
-    assert!(manifest.actions.iter().all(|a| !a.shown_in_manager()));
+    // 帳號與同步動作由設定頁的「帳號」清單取代；其他動作只對應設定
+    let account_actions: Vec<&str> = manifest
+        .actions
+        .iter()
+        .filter(|a| a.shown_in_manager())
+        .map(|a| a.id.as_str())
+        .collect();
+    assert_eq!(
+        account_actions,
+        [
+            "sync_calendar",
+            "connect_google",
+            "disconnect_google",
+            "connect_microsoft",
+            "disconnect_microsoft"
+        ]
+    );
 }
 
 /// 每個動作只屬於一種模式：對應的設定在該模式才顯示，小工具也只在該模式回應。
@@ -149,8 +163,11 @@ fn every_action_belongs_to_the_mode_of_the_setting_it_mirrors() {
         for mode in MODES {
             let own = condition.equals == mode;
             let what = format!("{mode} {}", action.id);
-            let visible = visible_keys(&manifest, mode).contains(&action.mirrors_setting);
-            assert_eq!(visible, own, "{what}");
+            // 帳號與同步動作不對應任何設定
+            if !action.mirrors_setting.is_empty() {
+                let visible = visible_keys(&manifest, mode).contains(&action.mirrors_setting);
+                assert_eq!(visible, own, "{what}");
+            }
             let handled = widget(&format!("mode = {mode}")).on_action(&action.id);
             assert_eq!(handled, own, "{what}");
         }
@@ -277,6 +294,23 @@ fn only_a_ticking_clock_wakes_every_second() {
 }
 
 // ---- 同步 ----
+
+#[test]
+fn an_account_linked_without_any_setting_is_a_source_too() {
+    let mut c = Calendar::default();
+    // 載入：設定裡沒有來源，宿主告知已有連結的帳號
+    assert!(c.configure(
+        "ics_url = \ngoogle_client_id = \ncalendar_account_state = v1;g=connected;m=none"
+    ));
+    assert!(!c.sync_due(TS));
+    assert!(c.sync_due(TS + 15 * 60_000));
+    // 登入中、失效都還算有連結；中斷連結後不再同步
+    assert!(!c.configure("calendar_account_state = v1;g=error;m=pending;at=1;msg=x"));
+    c.mark_synced(TS);
+    assert!(c.sync_due(TS + 15 * 60_000));
+    assert!(!c.configure("calendar_account_state = v1;g=none;m=none"));
+    assert!(!c.sync_due(TS + 60 * 60_000));
+}
 
 #[test]
 fn sync_is_requested_only_with_a_source_and_when_it_changes() {

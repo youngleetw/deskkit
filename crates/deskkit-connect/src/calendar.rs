@@ -31,6 +31,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use self::ics::{LocalOffset, Window};
 use self::oauth::{AuthError, Provider};
 use self::time::{civil_from_days, compact_date, days_from_civil};
+use crate::accounts::{self, Account, ConnectTrack, Health};
 use crate::http::{self, HttpRequest};
 use crate::{ActionContext, LiveUpdate, spawn_job};
 
@@ -286,6 +287,14 @@ pub(crate) fn account_wire(google: &str, microsoft: &str, message: Option<(i64, 
     wire
 }
 
+/// 本機已有連結時的帳號狀態（`calendar_account_state` 的值）；都沒有連結時為 `None`。
+pub(crate) fn linked_wire(widget_id: &str, data_dir: &std::path::Path) -> Option<String> {
+    let label = |linked: bool| if linked { "connected" } else { "none" };
+    let google = oauth::is_connected(widget_id, Provider::Google, data_dir);
+    let microsoft = oauth::is_connected(widget_id, Provider::Microsoft, data_dir);
+    (google || microsoft).then(|| account_wire(label(google), label(microsoft), None))
+}
+
 /// 刪除指定小工具在 `<data_dir>\secrets` 保存的 Google／Microsoft 行事曆權杖（只刪本機檔案，不連網）。
 ///
 /// 移除第三方小工具套件時呼叫；權杖本來就依小工具 ID 隔離，不會影響其他小工具。
@@ -505,9 +514,15 @@ impl Job {
         );
         let mut events = Vec::new();
         let (mut attempted, mut failed) = (0_u32, 0_u32);
+        let mut feeds = Vec::new();
         for url in ics_urls(&self.config) {
             attempted += 1;
-            match fetch_ics(&url, window, local) {
+            let fetched = fetch_ics(&url, window, local);
+            feeds.push((
+                deskkit_common::ics_sources::fingerprint(&url),
+                fetched.is_ok(),
+            ));
+            match fetched {
                 Ok(mut found) => events.append(&mut found),
                 Err(reason) => {
                     failed += 1;
@@ -516,6 +531,7 @@ impl Job {
             }
         }
         let mut account_failed = [false, false];
+        let mut health = Vec::new();
         for (slot, provider) in [Provider::Google, Provider::Microsoft]
             .into_iter()
             .enumerate()
@@ -525,8 +541,10 @@ impl Job {
                 Some(Ok(mut found)) => {
                     attempted += 1;
                     events.append(&mut found);
+                    health.push((Account::from_oauth(provider), Health::Ok));
                 }
-                Some(Err(_)) => {
+                Some(Err(reason)) => {
+                    health.push((Account::from_oauth(provider), Health::from_auth(&reason)));
                     attempted += 1;
                     failed += 1;
                     if let Some(flag) = account_failed.get_mut(slot) {
@@ -535,6 +553,7 @@ impl Job {
                 }
             }
         }
+        accounts::record_sync(&self.widget_id, &health, &feeds);
         let status = match (attempted, failed) {
             (0, _) => "none",
             (_, 0) => "ok",
@@ -545,23 +564,29 @@ impl Job {
         self.send_account(account_failed[0], account_failed[1], None);
     }
 
-    fn connect(&self, provider: Provider) {
+    fn connect(&self, provider: Provider, track: ConnectTrack) {
         let client = match oauth::client_config(provider, &self.config) {
             Ok(client) => client,
             Err(message) => {
+                track.finish(Err(&message));
                 self.send_account(false, false, Some(&message));
                 return;
             }
         };
         let waiting = format!("請在瀏覽器登入 {}", provider.label());
-        let on_waiting = || self.send_pending(provider, &waiting);
-        match oauth::run_connect(
+        let on_waiting = || {
+            track.waiting();
+            self.send_pending(provider, &waiting);
+        };
+        let result = oauth::run_connect(
             &self.widget_id,
             provider,
             &client,
             &self.data_dir,
             &on_waiting,
-        ) {
+        );
+        track.finish(result.as_ref().map_err(String::as_str));
+        match result {
             Ok(()) => {
                 let done = format!("{} 日曆已連結", provider.label());
                 self.send_account(false, false, Some(&done));
@@ -582,8 +607,10 @@ impl Job {
         self.send(ACCOUNT_KEY, wire);
     }
 
-    fn disconnect(&self, provider: Provider) {
+    fn disconnect(&self, provider: Provider, leaving: ConnectTrack) {
         oauth::disconnect(&self.widget_id, provider, &self.data_dir);
+        drop(leaving);
+        accounts::record_disconnect(Account::from_oauth(provider), &self.widget_id);
         let done = format!("{} 日曆已中斷連結", provider.label());
         self.send_account(false, false, Some(&done));
         self.sync();
@@ -632,14 +659,18 @@ pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<Liv
         tx: tx.clone(),
     };
     match (verb, provider) {
-        ("connect", Some(provider)) => spawn_job("calendar-connect", move || {
-            job.adopt_legacy_tokens();
-            job.connect(provider);
-        }),
+        ("connect", Some(provider)) => {
+            let track = ConnectTrack::begin(Account::from_oauth(provider), &job.widget_id);
+            spawn_job("calendar-connect", move || {
+                job.adopt_legacy_tokens();
+                job.connect(provider, track);
+            });
+        }
         ("disconnect", Some(provider)) => {
+            let leaving = ConnectTrack::leaving(Account::from_oauth(provider), &job.widget_id);
             spawn_job("calendar-disconnect", move || {
                 job.adopt_legacy_tokens();
-                job.disconnect(provider);
+                job.disconnect(provider, leaving);
             });
         }
         _ => spawn_job("calendar-sync", move || {

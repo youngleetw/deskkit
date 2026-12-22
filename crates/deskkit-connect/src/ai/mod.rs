@@ -471,7 +471,8 @@ fn time_of(value: Option<&Value>) -> Option<u64> {
 fn balance(amount: Option<f64>, dollars: bool) -> Result<UsageSnapshot, Fault> {
     let hundredths = amount
         .filter(|a| (0.0..1e9).contains(a))
-        .map(|a| (a * 100.0).floor() as u64)
+        // 無條件捨去到分；先補上浮點誤差，19.99 才不會變成 19.98
+        .map(|a| (a * 100.0 + 1e-4).floor() as u64)
         .ok_or_else(unreadable)?;
     let window = Window::Balance {
         hundredths,

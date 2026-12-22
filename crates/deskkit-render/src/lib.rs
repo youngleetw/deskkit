@@ -14,6 +14,7 @@ pub(crate) mod icons_services;
 pub(crate) mod icons_weather;
 pub mod layout;
 pub mod manager_center;
+mod option_art;
 pub mod painter;
 pub mod stack_dots;
 pub mod theme;
@@ -37,12 +38,14 @@ pub use layout::{
 pub use manager_center::{
     AutostartView, HighContrastPalette, MANAGER_FIRST_WIDGET_TAB, MANAGER_FOCUS_APPEARANCE,
     MANAGER_TAB_APPEARANCE, MANAGER_TAB_GALLERY, MANAGER_TAB_PACKAGES, MANAGER_WINDOW_CLASS_NAME,
+    ManagerAccountAction, ManagerAccountCommand, ManagerAccountNotice, ManagerAccountOffers,
+    ManagerAccountPage, ManagerAccountState, ManagerAccountStatus, ManagerAccountsView,
     ManagerActionTrigger, ManagerCenterInput, ManagerCenterResult, ManagerConsentView,
     ManagerHostCallbacks, ManagerHostEvent, ManagerImportChoice, ManagerImportPrompt,
     ManagerInstanceAdd, ManagerNotifyRow, ManagerNotifySystem, ManagerNotifyView,
-    ManagerPreviewFocus, ManagerPreviewOverlay, ManagerPreviewSection, ManagerPreviewThumbnail,
-    ManagerRecoveryNotice, ManagerSceneCommand, ManagerSceneMessage, ManagerSceneRow,
-    ManagerScenesView, ManagerStackEdit, ManagerStackMember, ManagerStackNotice,
+    ManagerPreviewAccounts, ManagerPreviewFocus, ManagerPreviewOverlay, ManagerPreviewSection,
+    ManagerPreviewThumbnail, ManagerRecoveryNotice, ManagerSceneCommand, ManagerSceneMessage,
+    ManagerSceneRow, ManagerScenesView, ManagerStackEdit, ManagerStackMember, ManagerStackNotice,
     ManagerStackNoticeKind, ManagerStackUndo, ManagerStackView, ManagerStacksUpdate,
     ManagerTaskStatus, ManagerTextScaleLayout, ManagerThumbnail, ManagerThumbnailRequest,
     ManagerThumbnailStats, ManagerUpdateAction, ManagerUpdateActivity, ManagerUpdateCommand,

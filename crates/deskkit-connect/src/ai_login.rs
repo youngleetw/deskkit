@@ -2,7 +2,7 @@
 //!
 //! 這是 AI 使用量小工具唯一的資料來源：沒有手動輸入、也不讀取其他工具產生的本機檔案。
 //!
-//! 宿主本身**不載入任何 `WebView` 元件**，也沒有獨立的登入輔助程式：
+//! 宿主本身**不載入任何 `WebView` 元件**：
 //! - ChatGPT／Codex 走 `OpenAI` Sign in with ChatGPT（SIWC）授權；用量取自
 //!   `chatgpt.com/backend-api/wham/usage`（第一方內部端點，非正式發布的 API 契約）。
 //! - Claude 走與官方 Claude Code CLI 相同的 `OAuth` 流程；用量取自
@@ -54,7 +54,7 @@ use crate::{ActionContext, LiveUpdate, spawn_job};
 mod ai;
 
 /// 小工具識別鍵。
-const WIDGET_ID: &str = "com.deskkit.ai-usage";
+pub(crate) const WIDGET_ID: &str = "com.deskkit.ai-usage";
 /// 推送給小工具的即時狀態鍵。
 const LIVE_KEY: &str = "ai_live_state";
 /// 同步快取檔（與即時推送同一份內容）。
@@ -172,12 +172,22 @@ static LOGIN_CANCEL: AtomicBool = AtomicBool::new(false);
 /// 使用者取消登入時的結果文字（不算失敗）。
 const LOGIN_CANCELLED: &str = "已取消登入";
 
+/// 取消正在等待瀏覽器的登入（沒有登入時沒有作用）。
+pub(crate) fn cancel_login() {
+    LOGIN_CANCEL.store(true, Ordering::SeqCst);
+}
+
 /// 上次用量抓取時間（節流用）。
 static LAST_FETCH: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// 可登入與同步的供應商（唯一來源是 [`deskkit_common::ai_providers`]）。
 fn provider_ids() -> impl Iterator<Item = &'static str> {
     deskkit_common::ai_providers::offered_ai_providers().map(|p| p.id)
+}
+
+/// 是否有這個服務的登入流程（目錄先列出、流程還沒做好的服務不提供登入）。
+pub(crate) fn supports(id: &str) -> bool {
+    known_provider(id).is_some()
 }
 
 fn known_provider(id: &str) -> Option<&'static str> {
@@ -2235,6 +2245,7 @@ fn run_job(job: &Job, data_dir: &Path) -> &'static str {
                 record_fetch(data_dir);
                 "ok"
             }
+            Err(error) if error == LOGIN_CANCELLED => "ok",
             Err(error) => {
                 tracing::warn!(provider, %error, "登入未完成");
                 "failed"
@@ -2269,23 +2280,57 @@ fn run_job(job: &Job, data_dir: &Path) -> &'static str {
     }
 }
 
-/// 處理屬於本模組的宿主動作；非本模組路徑回傳 `false`。
-pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<LiveUpdate>) -> bool {
+/// 這個動作登入的服務需要先顯示的說明（服務鍵）；其他動作與不需要說明的服務為 `None`。
+pub(crate) fn notice_required(action_path: &str) -> Option<&'static str> {
+    let (name, arg) = action_path.trim().split_once('?')?;
+    (name == "ai/login")
+        .then(|| known_provider(arg.trim()))?
+        .filter(|p| deskkit_common::account_services::notice_for(p).is_some())
+}
+
+/// [`handle`] 的結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Handled {
+    /// 不屬於本模組
+    NotMine,
+    /// 屬於本模組但沒有執行
+    Skipped,
+    /// 已開始執行
+    Started,
+}
+
+/// 處理屬於本模組的宿主動作。
+///
+/// 登入只從這裡開始：需要先說明的服務，除非使用者剛剛看過說明並選擇繼續
+/// （`notice_accepted`，只有宿主的帳號介面能給），否則不會開瀏覽器。
+pub(crate) fn handle(
+    action_path: &str,
+    ctx: &ActionContext<'_>,
+    tx: &Sender<LiveUpdate>,
+    notice_accepted: bool,
+) -> Handled {
     let job = match parse_job(action_path, ctx) {
-        Parsed::NotMine => return false,
+        Parsed::NotMine => return Handled::NotMine,
         Parsed::Rejected => {
             tracing::debug!(path = %action_path.trim(), "帳號動作未執行（來源、參數或設定不符）");
-            return true;
+            return Handled::Skipped;
         }
         Parsed::Run(job) => job,
     };
+    if !notice_accepted && notice_required(action_path).is_some() {
+        tracing::info!("這個服務要先讓使用者看過說明，沒有開始登入");
+        return Handled::Skipped;
+    }
     // 先取得忙碌權、再蓋 60 秒節流戳記：否則工作因前一個工作仍在執行而被擱置時，
     // 節流視窗已被浪費，下一次真正能執行的抓取還得再等 60 秒
     let Some(guard) = BusyGuard::acquire() else {
-        return true;
+        return Handled::Skipped;
     };
     if matches!(job, Job::Fetch(_)) && !fetch_allowed_now() {
-        return true;
+        return Handled::Skipped;
+    }
+    if matches!(job, Job::Login(_)) {
+        LOGIN_CANCEL.store(false, Ordering::SeqCst);
     }
     let widget_id = ctx.instance_key.to_string();
     let data_dir = ctx.data_dir.to_path_buf();
@@ -2299,7 +2344,7 @@ pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<Liv
         let host_status = run_job(&job, &data_dir);
         publish(&tx, &widget_id, &data_dir, host_status);
     });
-    true
+    Handled::Started
 }
 
 /// loopback 回呼請求的判定結果。
@@ -2525,13 +2570,14 @@ fn run_login(provider: Provider, data_dir: &Path) -> Result<(), String> {
         .map_err(|_| "授權網址未通過安全檢查".to_string())?;
     calendar_sys::open_in_browser(&url)?;
     let deadline = Instant::now() + CALLBACK_TIMEOUT;
-    match wait_for_callback(
+    let callback = wait_for_callback(
         &listeners,
         provider.callback_path(),
         &state,
         deadline,
         &LOGIN_CANCEL,
-    )? {
+    )?;
+    match callback {
         CallbackOutcome::Code {
             code, client_id, ..
         } => match provider {
@@ -2653,6 +2699,41 @@ fn build_openrouter_auth_url(state: &str, challenge: &str, redirect_uri: &str) -
     url
 }
 
+// ── 帳號狀態（`crate::accounts` 使用；唯讀，不含憑證內容）─────────────────────────────
+
+/// 是否有登入、登出或抓取正在進行（新的工作不會被受理）。
+pub(crate) fn busy() -> bool {
+    JOB_BUSY.load(Ordering::SeqCst)
+}
+
+/// 本機是否存有指定供應商的憑證（只看有沒有）。
+pub(crate) fn has_credential(provider: &str, data_dir: &Path) -> bool {
+    known_provider(provider)
+        .is_some_and(|p| secret_store::load(data_dir, &format!("ai-{p}")).is_some())
+}
+
+/// 用量快取裡指定供應商最近一次抓取的狀態（`<供應商>_status`）。
+pub(crate) fn cached_status(provider: &str, data_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(data_dir.join(CACHE_FILE)).ok()?;
+    let cache: Value = serde_json::from_str(&text).ok()?;
+    cache
+        .get(format!("{provider}_status"))?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// 還要幾秒才能再抓一次用量（0＝現在就可以）。
+pub(crate) fn fetch_wait_secs() -> u64 {
+    let last = LAST_FETCH.lock().ok().and_then(|last| *last);
+    last.and_then(|at| MIN_FETCH_GAP.checked_sub(at.elapsed()))
+        .map_or(0, |left| left.as_secs() + 1)
+}
+
+/// 把目前的用量快取重新送給一個實例（不連網）。
+pub(crate) fn republish(tx: &Sender<LiveUpdate>, instance_key: &str, data_dir: &Path) {
+    publish(tx, instance_key, data_dir, "ok");
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -2726,6 +2807,24 @@ mod tests {
         update_cache(&dir, "kilo", &FetchOutcome::SignedOut);
         assert!(build_live_state(&read(), "ok").ends_with("|kilo;signed_out;"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 小工具送出的動作：是否由本模組處理。
+    fn handle(path: &str, ctx: &ActionContext<'_>, tx: &Sender<LiveUpdate>) -> bool {
+        super::handle(path, ctx, tx, false) != Handled::NotMine
+    }
+
+    #[test]
+    fn waiting_for_the_browser_can_be_cancelled() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let result = wait_for_callback(
+            &[listener],
+            "/callback",
+            "state",
+            Instant::now() + Duration::from_secs(20),
+            &AtomicBool::new(true),
+        );
+        assert_eq!(result.err().as_deref(), Some(LOGIN_CANCELLED));
     }
 
     #[test]
@@ -2815,8 +2914,8 @@ mod tests {
              |codex;ok;;,18000,17,1767322800;,604800,63,|openrouter;ok;;,credits,26,"
         );
         assert_eq!(
-            build_live_state("", "helper_missing"),
-            "v2|helper_missing||gemini;unknown;|claude;unknown;|codex;unknown;|openrouter;unknown;"
+            build_live_state("", "failed"),
+            "v2|failed||gemini;unknown;|claude;unknown;|codex;unknown;|openrouter;unknown;"
         );
         assert_eq!(
             build_live_state(r#"{"claude_status": "weird|,\n"}"#, "failed"),

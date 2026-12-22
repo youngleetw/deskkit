@@ -45,7 +45,7 @@ pub const PERM_CALENDAR_SYNC: &str = "calendar.sync";
 pub const PERM_CALENDAR_ACCOUNTS: &str = "calendar.accounts";
 /// 權限名稱：讀取此小工具連結的 Google 工作、Microsoft To Do 與 iCloud 提醒事項。
 pub const PERM_TODO_SYNC: &str = "todo.sync";
-/// 權限名稱：連結或中斷 Google / Microsoft To Do 帳號，或保存 iCloud 應用程式密碼。
+/// 權限名稱：連結或中斷 Google / Microsoft To Do 帳號。
 pub const PERM_TODO_ACCOUNTS: &str = "todo.accounts";
 /// 權限名稱：把待辦事項的完成狀態回寫到已連結的帳號。
 pub const PERM_TODO_WRITE: &str = "todo.write";
@@ -150,7 +150,7 @@ pub(crate) const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
     },
     HostActionPermission {
         name: PERM_TODO_ACCOUNTS,
-        description_zh: "開啟瀏覽器連結或中斷 Google／Microsoft To Do 帳號，或保存 iCloud 應用程式密碼（憑證只供此小工具使用）",
+        description_zh: "開啟瀏覽器連結或中斷 Google／Microsoft To Do 帳號（憑證只供此小工具使用）",
         verbs: &["todo/connect", "todo/disconnect"],
         requires_clipboard_write: false,
     },
@@ -163,7 +163,7 @@ pub(crate) const KNOWN_HOST_ACTION_PERMISSIONS: &[HostActionPermission] = &[
     HostActionPermission {
         name: PERM_AI_USAGE,
         description_zh: "以預設瀏覽器登入 ChatGPT／Claude 網站，並讀取你的用量與額度",
-        verbs: &["ai/fetch", "ai/login", "ai/logout"],
+        verbs: &["ai/fetch", "ai/login", "ai/logout", "ai/accounts"],
         requires_clipboard_write: false,
     },
     HostActionPermission {
@@ -634,6 +634,7 @@ preferred_interval_ms = 1000
             "calendar/disconnect?microsoft",
             "ai/login?claude",
             "ai/logout?all",
+            "ai/accounts",
             "devices/copy-report",
             "media/play-pause",
             "audio/set-default?{dev}",

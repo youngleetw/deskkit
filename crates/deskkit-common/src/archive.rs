@@ -38,7 +38,7 @@ impl ArchiveLimits {
         max_file_bytes: 32 * MIB,
         max_total_bytes: 40 * MIB,
     };
-    /// 應用程式內更新的發行安裝包（主程式、`wgt`、登入輔助程式與全部內建套件）。
+    /// 應用程式內更新的發行安裝包（主程式、`wgt` 與全部內建套件）。
     pub const RELEASE_BUNDLE: Self = Self {
         max_archive_bytes: 200 * MIB,
         max_entries: 4096,

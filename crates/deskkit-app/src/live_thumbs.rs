@@ -411,13 +411,12 @@ fn ai_state(desktop: Option<&String>, local: &LocalState) -> String {
         .or_else(|| local.ai_state.as_ref().filter(has_result))
         .cloned()
         .unwrap_or_else(|| {
-            let status = if local.ai_credentials {
-                "unknown"
-            } else {
-                "signed_out"
-            };
             let providers: Vec<String> = deskkit_common::ai_providers::offered_ai_providers()
-                .map(|provider| format!("{};{status};", provider.id))
+                .map(|provider| {
+                    let linked = local.ai_credentials.contains(&provider.id);
+                    let status = if linked { "unknown" } else { "signed_out" };
+                    format!("{};{status};", provider.id)
+                })
                 .collect();
             format!("v2|ok||{}", providers.join("|"))
         })
@@ -426,8 +425,8 @@ fn ai_state(desktop: Option<&String>, local: &LocalState) -> String {
 /// 沒有桌面小工具可參考時，預覽自己從本機得知的狀態。
 #[derive(Debug, Clone, Default)]
 struct LocalState {
-    /// 有任何 AI 服務的憑證檔
-    ai_credentials: bool,
+    /// 有憑證檔的 AI 服務
+    ai_credentials: Vec<&'static str>,
     /// 最近一次同步的 AI 用量
     ai_state: Option<String>,
     /// 音訊輸出裝置（時間, 狀態字串）
@@ -787,7 +786,9 @@ impl ThumbnailHost {
         let secrets = self.data_dir.join("secrets");
         self.local.ai_state = deskkit_connect::last_live_state(&self.data_dir);
         self.local.ai_credentials = deskkit_common::ai_providers::offered_ai_providers()
-            .any(|p| secrets.join(format!("ai-{}.bin", p.id)).is_file());
+            .map(|p| p.id)
+            .filter(|id| secrets.join(format!("ai-{id}.bin")).is_file())
+            .collect();
         self.feed = Some(feed);
     }
 
@@ -1186,7 +1187,7 @@ mod tests {
         };
         let nobody = LocalState::default();
         let signed_in = LocalState {
-            ai_credentials: true,
+            ai_credentials: vec!["claude"],
             ..LocalState::default()
         };
         // 任一服務有結果，或明確未登入：照桌面上的狀態
@@ -1202,12 +1203,10 @@ mod tests {
         // 桌面上沒有 AI 小工具：只看得出有沒有登入，沒有任何數值
         for (local, status) in [(&nobody, "signed_out"), (&signed_in, "unknown")] {
             let wire = build(None, local);
-            assert_eq!(
-                wire,
-                format!(
-                    "v2|ok||gemini;{status};|claude;{status};|codex;{status};|openrouter;{status};"
-                )
+            let start = format!(
+                "v2|ok||gemini;signed_out;|claude;{status};|codex;signed_out;|openrouter;signed_out;|"
             );
+            assert!(wire.starts_with(&start), "{wire}");
         }
         // 桌面上沒有，或桌面上的還沒同步過：用最近一次同步的結果
         let last = "v2|ok|1|codex;ok;;,18000,17,;,604800,63,|claude;unknown;";

@@ -32,40 +32,42 @@ preferred_interval_ms = 1000
 
 [[config]]
 key = "mode"
-label = "監測項目"
-description = "這個小工具要顯示的內容"
+label = "顯示內容"
 type = "choice"
 default = "overview"
-presentation = "dropdown"
+presentation = "tiles"
 
 [[config.options]]
 value = "overview"
 label = "系統總覽"
+picture = "icon:activity"
 
 [[config.options]]
 value = "cpu"
-label = "處理器核心"
+label = "處理器"
+picture = "icon:cpu"
 
 [[config.options]]
 value = "memory"
 label = "記憶體"
+picture = "icon:ram"
 
 [[config.options]]
 value = "gpu"
-label = "顯示卡監測"
+label = "顯示卡"
+picture = "icon:gpu"
 
 [[config.options]]
 value = "processes"
-label = "處理序排行"
+label = "程式排行"
+picture = "icon:processes"
 
 [[config]]
 key = "display_mode"
 label = "顯示項目"
-description = "同時顯示處理器、顯示卡與記憶體，或只顯示其中一項"
 type = "choice"
 default = "all"
 presentation = "dropdown"
-group = "顯示"
 visible_when = { key = "mode", equals = "overview" }
 
 [[config.options]]
@@ -90,173 +92,167 @@ legacy = true
 [[config]]
 key = "chart_style"
 label = "顯示風格"
-description = "圓環、橫條或走勢曲線"
 type = "choice"
 default = "rings"
-presentation = "dropdown"
-group = "顯示"
+presentation = "tiles"
 visible_when = { key = "mode", equals = "overview" }
 
 [[config.options]]
 value = "rings"
-label = "圓環儀表"
+label = "圓環"
+picture = "rings_three"
 
 [[config.options]]
 value = "bars"
-label = "條狀進度"
+label = "橫條"
+picture = "bars_three"
 
 [[config.options]]
 value = "sparkline_combo"
-label = "走勢曲線"
+label = "走勢"
+picture = "values_trend"
 
 [[config]]
 key = "show_freq"
 label = "顯示處理器時脈"
-description = "在處理器明細中列出目前時脈"
 type = "bool"
 default = "true"
-group = "顯示"
 tier = "advanced"
 visible_when = { key = "mode", equals = "overview" }
 
 [[config]]
 key = "overview_high_load_threshold"
 label = "高負載提醒（%）"
-description = "使用率達到這個比例時改用提醒色"
+description = "達到這個比例時改用提醒色"
 type = "number"
 default = "90"
 min = 50
 max = 99
 step = 5
-group = "提醒"
 tier = "advanced"
 visible_when = { key = "mode", equals = "overview" }
 
 [[config]]
 key = "cpu_display_style"
 label = "顯示風格"
-description = "走勢看變化，圓環看目前用量，逐核心看負載分布"
 type = "choice"
 default = "trend"
-presentation = "dropdown"
-group = "顯示"
+presentation = "tiles"
 visible_when = { key = "mode", equals = "cpu" }
 
 [[config.options]]
 value = "trend"
-label = "走勢曲線"
+label = "走勢"
+picture = "value_trend"
 
 [[config.options]]
 value = "ring"
-label = "圓環儀表"
+label = "圓環"
+picture = "ring_details"
 
 [[config.options]]
 value = "cores"
-label = "逐核心負載"
+label = "各核心"
+picture = "bar_grid"
 
 [[config]]
 key = "cpu_show_temperature"
 label = "顯示溫度"
-description = "電腦有提供溫度感測器時顯示"
+description = "沒有溫度感測器的電腦不會顯示"
 type = "bool"
 default = "true"
-group = "顯示"
 visible_when = { key = "mode", equals = "cpu" }
 
 [[config]]
 key = "cpu_high_load_threshold"
 label = "高負載提醒（%）"
-description = "處理器負載達到這個比例時改用提醒色"
+description = "達到這個比例時改用提醒色"
 type = "number"
 default = "85"
 min = 50
 max = 99
 step = 5
-group = "提醒"
 tier = "advanced"
 visible_when = { key = "mode", equals = "cpu" }
 
 [[config]]
 key = "memory_display_style"
 label = "顯示風格"
-description = "圓環與橫條看目前用量，走勢看最近 30 分鐘的變化"
 type = "choice"
 default = "ring"
-presentation = "dropdown"
-group = "顯示"
+presentation = "tiles"
 visible_when = { key = "mode", equals = "memory" }
 
 [[config.options]]
 value = "ring"
-label = "圓環儀表"
+label = "圓環"
+picture = "ring_details"
 
 [[config.options]]
 value = "bar"
-label = "數字與橫條"
+label = "橫條"
+picture = "value_bar"
 
 [[config.options]]
 value = "trend"
-label = "30 分鐘走勢"
+label = "走勢"
+picture = "value_trend"
 
 [[config]]
 key = "high_threshold"
 label = "高用量提醒（%）"
-description = "記憶體使用率達到這個比例時改用提醒色"
+description = "達到這個比例時改用提醒色"
 type = "number"
 default = "85"
 min = 50
 max = 99
 step = 5
-group = "提醒"
 tier = "advanced"
 visible_when = { key = "mode", equals = "memory" }
 
 [[config]]
 key = "gpu_display_style"
 label = "顯示風格"
-description = "走勢看變化，圓環看目前用量"
 type = "choice"
 default = "trend"
-group = "顯示"
+presentation = "tiles"
 visible_when = { key = "mode", equals = "gpu" }
 
 [[config.options]]
 value = "trend"
-label = "走勢曲線"
+label = "走勢"
+picture = "value_trend"
 
 [[config.options]]
 value = "ring"
-label = "圓環儀表"
+label = "圓環"
+picture = "ring_details"
 
 [[config]]
 key = "gpu_show_temperature"
 label = "顯示溫度"
-description = "顯示卡驅動程式有提供溫度時顯示"
+description = "顯示卡沒有提供溫度時不會顯示"
 type = "bool"
 default = "true"
-group = "顯示"
 visible_when = { key = "mode", equals = "gpu" }
 
 [[config]]
 key = "gpu_high_load_threshold"
 label = "高負載提醒（%）"
-description = "顯示卡負載達到這個比例時改用提醒色"
+description = "達到這個比例時改用提醒色"
 type = "number"
 default = "85"
 min = 50
 max = 99
 step = 5
-group = "提醒"
 tier = "advanced"
 visible_when = { key = "mode", equals = "gpu" }
 
 [[config]]
 key = "sort_by"
 label = "排行依據"
-description = "依處理器使用率或記憶體用量排序（6×4 會同時顯示兩份排行）"
 type = "choice"
 default = "cpu"
-group = "顯示"
 visible_when = { key = "mode", equals = "processes" }
 
 [[config.options]]
@@ -270,19 +266,20 @@ label = "記憶體"
 [[config]]
 key = "processes_display_style"
 label = "顯示風格"
-description = "清單突顯第一名，比例橫條看出各程式的差距"
 type = "choice"
 default = "list"
-group = "顯示"
+presentation = "tiles"
 visible_when = { key = "mode", equals = "processes" }
 
 [[config.options]]
 value = "list"
 label = "清單"
+picture = "top_list"
 
 [[config.options]]
 value = "bars"
-label = "比例橫條"
+label = "橫條"
+picture = "list_bars"
 
 [[actions]]
 id = "cycle_mode"

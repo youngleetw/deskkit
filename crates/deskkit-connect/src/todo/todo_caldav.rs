@@ -244,17 +244,6 @@ pub(super) fn put_collection(
     }
 }
 
-/// 驗證 iCloud 帳密：對主體送出 PROPFIND，2xx 即視為通過。
-pub(super) fn verify_credentials(apple_id: &str, password: &str) -> Result<(), String> {
-    let auth = basic_auth(apple_id, password);
-    let body = propfind(ICLOUD_HOST, "/", &auth, "0", PRINCIPAL_QUERY.as_bytes())?;
-    if extract_hrefs(&body).is_empty() {
-        Err("iCloud 回應缺少主體 URI".to_string())
-    } else {
-        Ok(())
-    }
-}
-
 /// 抓取所有行事曆-collection 的 VTODO；單一 collection 失敗時跳過。
 pub(super) fn fetch_all(host: &str, auth: &str) -> Result<Vec<TodoTask>, String> {
     let principal_body = propfind(host, "/", auth, "0", PRINCIPAL_QUERY.as_bytes())?;

@@ -298,7 +298,7 @@ impl TodoMode {
             match key.trim() {
                 STATE_KEY => self.cloud = Self::parse_cloud_state(value.trim()),
                 ACCOUNT_KEY => self.accounts = Self::parse_account_links(value.trim()),
-                // 其他設定（用戶端 ID、App 密碼、番茄鐘設定等）：卡面忽略
+                // 其他設定（舊版的帳號設定、番茄鐘設定等）：卡面忽略
                 _ => {}
             }
         }
@@ -823,7 +823,6 @@ impl Widget for TodoMode {
             "disconnect_google" => Some("todo/disconnect?google"),
             "connect_microsoft" => Some("todo/connect?microsoft"),
             "disconnect_microsoft" => Some("todo/disconnect?microsoft"),
-            "connect_apple" => Some("todo/connect?apple"),
             "disconnect_apple" => Some("todo/disconnect?apple"),
             _ => None,
         };
