@@ -1012,13 +1012,11 @@ impl PerformanceCollectors {
     }
 
     pub(crate) fn sample_gpu_detail(&mut self, perf: &mut PerformanceBatch) {
-        if let Some(snapshot) = self
+        // 取不到就清空（顯示卡停用或移除）：保留前值會讓卡片一直顯示已不存在的顯示卡
+        perf.gpu_detail = self
             .gpu_detail
             .get_or_init(GpuDetailQuery::open)
-            .and_then(GpuDetailQuery::sample)
-        {
-            perf.gpu_detail = Some(snapshot);
-        }
+            .and_then(GpuDetailQuery::sample);
     }
 
     pub(crate) fn sample_memory_detail(perf: &mut PerformanceBatch) {
