@@ -457,6 +457,13 @@ impl PackageRegistry {
     }
 }
 
+/// 解析套件的 `manifest.toml`，並檢查 `[[config]]` 的條件顯示設定。
+fn parse_package_manifest(raw: &str) -> Result<WidgetManifest, PackageError> {
+    let manifest = WidgetManifest::from_toml_str(raw)?;
+    crate::widget_config::check_config_visibility(&manifest.config)?;
+    Ok(manifest)
+}
+
 /// 載入並驗證單一**已安裝**小工具套件目錄（檢查 `manifest.toml` 與 `widget.cwasm`）。
 ///
 /// 只讀取中繼資料；`.cwasm` 是否可信由宿主在反序列化前以信任紀錄比對（見 [`crate::trust`]）。
@@ -488,7 +495,7 @@ pub fn load_package_dir(
         MAX_MANIFEST_FILE_BYTES,
         PACKAGE_MANIFEST_FILE,
     )?;
-    let manifest = WidgetManifest::from_toml_str(&raw)?;
+    let manifest = parse_package_manifest(&raw)?;
     Ok(InstalledWidgetPackage {
         manifest,
         package_dir: dir.to_path_buf(),
@@ -643,7 +650,7 @@ pub fn load_package_source_dir(dir: &Path) -> Result<WidgetPackageSource, Packag
         MAX_MANIFEST_FILE_BYTES,
         PACKAGE_MANIFEST_FILE,
     )?;
-    let manifest = WidgetManifest::from_toml_str(&raw)?;
+    let manifest = parse_package_manifest(&raw)?;
     manifest.check_host_compatibility()?;
     let manifest_sha256 = sha256_hex(raw.as_bytes());
     Ok(WidgetPackageSource {
@@ -1819,5 +1826,30 @@ default = "true"
         assert!(uninstall_package("com.example.victim.", &user_root).is_err());
         assert!(stage_package_removal("con.example", &user_root).is_err());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 永遠不會成立的 `visible_when` 在安裝來源與已安裝套件載入時都要被拒絕。
+    #[test]
+    fn package_loading_rejects_impossible_visible_when() {
+        let dir = std::env::temp_dir().join(format!("deskkit-visible-when-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        write_sample_package(&dir, "com.example.visibility", "1.0.0");
+        let path = dir.join(PACKAGE_MANIFEST_FILE);
+        let base = fs::read_to_string(&path).expect("read manifest");
+        for (value, ok) in [("true", true), ("yes", false)] {
+            let extra = format!(
+                "\n[[config]]\nkey = \"dep\"\nlabel = \"D\"\nvisible_when = {{ key = \"use_24h\", equals = \"{value}\" }}\n"
+            );
+            fs::write(&path, format!("{base}{extra}")).expect("write manifest");
+            let source = load_package_source_dir(&dir).map(|_| ());
+            let installed = load_package_dir(&dir, PackageSource::UserInstalled).map(|_| ());
+            for result in [source, installed] {
+                match result {
+                    Ok(()) => assert!(ok, "'{value}' must be rejected"),
+                    Err(e) => assert!(!ok && e.to_string().contains("'yes'"), "{e}"),
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
