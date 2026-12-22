@@ -19,10 +19,12 @@ const AI: &str = "com.deskkit.ai-usage";
 const TIME: &str = "com.deskkit.time";
 const FOCUS: &str = "com.deskkit.focus";
 
-/// 示範的兩個訂閱網址。
+/// 示範中知道名稱的訂閱網址。
+const NAMED_FEED: &str = "https://calendar.google.com/a.ics";
+/// 示範的訂閱網址。
 const FEEDS: &[(&str, &str)] = &[(
     "ics_url",
-    "https://calendar.google.com/a.ics https://p52-caldav.icloud.com/b.ics",
+    "https://calendar.google.com/a.ics https://calendar.google.com/c.ics https://p52-caldav.icloud.com/b.ics",
 )];
 
 /// 一張帳號預覽。
@@ -58,6 +60,10 @@ fn view(package: &str, states: &[(&str, ManagerAccountState)]) -> ManagerAccount
                     .collect(),
             })
             .collect(),
+        feed_names: vec![(
+            deskkit_common::ics_sources::fingerprint(NAMED_FEED),
+            "家庭行事曆".to_string(),
+        )],
         ..ManagerAccountsView::default()
     }
 }
@@ -248,6 +254,19 @@ pub fn render_previews(
                     entry
                         .config_values
                         .insert((*key).to_string(), (*value).to_string());
+                }
+                // 卡片縮圖的提示與這張預覽示範的版本一致
+                if shot.package == TIME {
+                    let offered = shot
+                        .accounts
+                        .view
+                        .offers
+                        .iter()
+                        .any(|o| o.instance_key == TIME && !o.services.is_empty());
+                    entry.config_values.insert(
+                        "calendar_sign_in_state".to_string(),
+                        if offered { "available" } else { "none" }.to_string(),
+                    );
                 }
             }
             let overlay = ManagerPreviewOverlay {

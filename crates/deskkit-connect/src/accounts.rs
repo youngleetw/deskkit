@@ -226,6 +226,8 @@ struct Registry {
     health: BTreeMap<Key, Health>,
     notices: BTreeMap<Key, (u64, String)>,
     failed_feeds: BTreeSet<u64>,
+    /// 訂閱的行事曆名稱（已整理；只留在記憶體，下次同步會再取得）
+    feed_names: BTreeMap<u64, String>,
     /// 各套件完成過的同步次數（行事曆與待辦）
     syncs: BTreeMap<String, u64>,
     ai_busy: bool,
@@ -240,6 +242,7 @@ static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     health: BTreeMap::new(),
     notices: BTreeMap::new(),
     failed_feeds: BTreeSet::new(),
+    feed_names: BTreeMap::new(),
     syncs: BTreeMap::new(),
     ai_busy: false,
     ai_login: None,
@@ -351,6 +354,16 @@ pub fn notice(account: Account, package: &str) -> Option<(u64, String)> {
 #[must_use]
 pub fn failed_feeds() -> Vec<u64> {
     registry().failed_feeds.iter().copied().collect()
+}
+
+/// 已知的訂閱行事曆名稱（識別碼、可以直接顯示的名稱）。
+#[must_use]
+pub fn feed_names() -> Vec<(u64, String)> {
+    let reg = registry();
+    reg.feed_names
+        .iter()
+        .map(|(id, name)| (*id, name.clone()))
+        .collect()
 }
 
 /// 指定套件完成過幾次同步（判斷「立即更新」做完了沒）。
@@ -506,6 +519,35 @@ pub fn linked_state(package: &str, data_dir: &Path) -> Option<(&'static str, Str
     calendar().or_else(todo)
 }
 
+/// 行事曆小工具要知道的一件事（設定鍵、值）：這個版本能不能登入 Google 或 Microsoft。
+///
+/// 小工具在沒有連結時據此顯示「請登入帳號」或「尚未連結行事曆」。不是行事曆套件時為 `None`。
+#[must_use]
+pub fn calendar_sign_in_state(
+    package: &str,
+    connection_config: &BTreeMap<String, String>,
+) -> Option<(&'static str, &'static str)> {
+    let group = account_services::groups()
+        .iter()
+        .find(|g| g.package == package)?;
+    let calendars: Vec<Account> = group
+        .services
+        .iter()
+        .filter_map(|s| Account::from_service(s.id))
+        .filter(|a| matches!(a, Account::CalendarGoogle | Account::CalendarMicrosoft))
+        .collect();
+    if calendars.is_empty() {
+        return None;
+    }
+    let available = calendars
+        .iter()
+        .any(|a| a.sign_in_available(connection_config));
+    Some((
+        "calendar_sign_in_state",
+        if available { "available" } else { "none" },
+    ))
+}
+
 /// 重新送出 AI 用量快取給一個實例（帳號由另一個實例變更之後）。
 pub fn republish_ai(instance_key: &str, data_dir: &Path, tx: &Sender<LiveUpdate>) {
     ai_login::republish(tx, instance_key, data_dir);
@@ -624,17 +666,33 @@ pub(crate) fn record_disconnect(account: Account, package: &str) {
     reg.revision += 1;
 }
 
+/// 一個訂閱網址的下載結果（識別碼見 [`deskkit_common::ics_sources::fingerprint`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FeedSync {
+    /// 成功；`name` 為可以顯示的行事曆名稱
+    Done { id: u64, name: Option<String> },
+    /// 失敗：保留之前知道的名稱
+    Failed { id: u64 },
+}
+
 /// 一次同步完成：各帳號的結果與各訂閱網址是否成功。
-pub(crate) fn record_sync(package: &str, accounts: &[(Account, Health)], feeds: &[(u64, bool)]) {
+pub(crate) fn record_sync(package: &str, accounts: &[(Account, Health)], feeds: &[FeedSync]) {
     let mut reg = registry();
     for (account, health) in accounts {
         reg.health.insert((*account, package.to_string()), *health);
     }
-    for (feed, ok) in feeds {
-        if *ok {
-            reg.failed_feeds.remove(feed);
-        } else {
-            reg.failed_feeds.insert(*feed);
+    for feed in feeds {
+        match feed {
+            FeedSync::Done { id, name } => {
+                reg.failed_feeds.remove(id);
+                match name {
+                    Some(name) => reg.feed_names.insert(*id, name.clone()),
+                    None => reg.feed_names.remove(id),
+                };
+            }
+            FeedSync::Failed { id } => {
+                reg.failed_feeds.insert(*id);
+            }
         }
     }
     *reg.syncs.entry(package.to_string()).or_default() += 1;

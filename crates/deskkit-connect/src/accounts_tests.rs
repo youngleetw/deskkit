@@ -75,10 +75,21 @@ fn sync_results_and_disconnect_drive_the_state() {
     secret_store::delete(&dir, &name);
     assert_eq!(state(account, package, &dir), AccountState::NotLinked);
     // 訂閱網址的失敗只以識別碼回報，成功後清除
-    record_sync(package, &[], &[(987_654, false)]);
+    record_sync(package, &[], &[FeedSync::Failed { id: 987_654 }]);
     assert!(failed_feeds().contains(&987_654));
-    record_sync(package, &[], &[(987_654, true)]);
+    let done = |name: Option<&str>| FeedSync::Done {
+        id: 987_654,
+        name: name.map(str::to_string),
+    };
+    let known = || feed_names().into_iter().find(|(id, _)| *id == 987_654);
+    record_sync(package, &[], &[done(Some("工作"))]);
     assert!(!failed_feeds().contains(&987_654));
+    assert_eq!(known(), Some((987_654, "工作".to_string())));
+    // 下載失敗時保留名稱；成功但沒有名稱時清掉
+    record_sync(package, &[], &[FeedSync::Failed { id: 987_654 }]);
+    assert!(known().is_some());
+    record_sync(package, &[], &[done(None)]);
+    assert_eq!(known(), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -213,6 +224,14 @@ fn services_without_a_client_are_not_available_but_saved_ids_still_work() {
         assert!(account.sign_in_available(&saved));
     }
     assert!(Account::Ai("codex").sign_in_available(&empty));
+    // 行事曆小工具由宿主告知能不能登入
+    let any = option_env!("DESKKIT_GOOGLE_CLIENT_ID").is_some()
+        || option_env!("DESKKIT_MS_CLIENT_ID").is_some();
+    let state = |package: &str, config| calendar_sign_in_state(package, config).map(|(_, v)| v);
+    let built_in = if any { "available" } else { "none" };
+    assert_eq!(state("com.deskkit.time", &empty), Some(built_in));
+    assert_eq!(state("com.deskkit.time", &saved), Some("available"));
+    assert_eq!(state("com.deskkit.focus", &saved), None);
 }
 
 /// 目錄裡的每個 AI 服務都有登入流程；要說明的服務只看目錄那一欄。

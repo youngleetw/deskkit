@@ -465,6 +465,8 @@ fn preview_config(
         values.insert(AI_STATE_KEY.to_string(), state);
         has_host_state = true;
     }
+    // 沒有連結行事曆時的提示與桌面卡片一致
+    crate::accounts::apply_sign_in_state(&mut values, manifest);
     // 預覽不會去取得天氣與報價：明確告知沒有資料，小工具才不會一直等到逾時
     let feed_key = match id {
         WEATHER_ID => Some(WEATHER_STATE_KEY),
@@ -1260,6 +1262,13 @@ mod tests {
         // 沒有連結行事曆：不帶任何行程，由小工具顯示真實日期與登入提示
         let calendar = build("time", &[(MODE_CONFIG_KEY, "calendar")], None);
         assert!(!calendar.values.contains_key(CALENDAR_STATE_KEY));
+        assert!(!calendar.has_host_state);
+        // 提示用的狀態由宿主決定：存過自己的用戶端就能登入
+        let saved = [("google_client_id", "id"), ("google_client_secret", "s")];
+        let calendar = build("time", &saved, None);
+        assert_eq!(calendar.values["calendar_sign_in_state"], "available");
+        let plain = build("time", &[], None);
+        assert!(plain.values.contains_key("calendar_sign_in_state"));
     }
 
     #[test]

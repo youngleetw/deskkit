@@ -105,7 +105,14 @@ pub fn requested_page() -> Option<String> {
     page_request().as_ref().map(|r| r.instance_key.clone())
 }
 
-/// 載入設定時補上「已有連結的帳號」：小工具據此決定要不要定期同步。
+/// 告訴行事曆小工具這個版本能不能登入（桌面卡片與設定頁預覽共用）。
+pub fn apply_sign_in_state(values: &mut BTreeMap<String, String>, manifest: &WidgetManifest) {
+    if let Some((key, value)) = link::calendar_sign_in_state(&manifest.widget.id, values) {
+        values.insert(key.to_string(), value.to_string());
+    }
+}
+
+/// 載入設定時補上「能不能登入」與「已有連結的帳號」：小工具據此決定提示文字與要不要定期同步。
 pub fn apply_linked_state(
     values: &mut BTreeMap<String, String>,
     manifest: &WidgetManifest,
@@ -114,6 +121,7 @@ pub fn apply_linked_state(
     if account_services::group_for(manifest).is_none() {
         return;
     }
+    apply_sign_in_state(values, manifest);
     if let Some((key, value)) = configs_dir
         .parent()
         .and_then(|dir| link::linked_state(&manifest.widget.id, dir))
@@ -407,6 +415,7 @@ impl AccountDesk {
         let view = ManagerAccountsView {
             statuses,
             failed_feeds: link::failed_feeds(),
+            feed_names: link::feed_names(),
             syncing: self.syncing.iter().map(|s| s.package.clone()).collect(),
             signing_in,
             notice,

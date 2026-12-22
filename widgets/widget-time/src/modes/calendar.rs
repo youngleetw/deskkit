@@ -1,6 +1,7 @@
 //! 行事曆模式：今日焦點、月曆、農曆與近期行程。
 //!
-//! 未連結任何來源時日期與月曆照常顯示，只有行程區說明「請登入帳號」，也不請宿主同步。
+//! 未連結任何來源時日期與月曆照常顯示，只有行程區說明「請登入帳號」
+//! （宿主表示這個版本不能登入時為「尚未連結行事曆」），也不請宿主同步。
 
 use deskkit_sdk::time::{LocalDateTime, config_pairs, days_from_civil, days_in_month};
 use deskkit_sdk::{
@@ -43,8 +44,10 @@ const MONTH_NAMES: [&str; 12] = [
     "十二月",
 ];
 
-/// 尚未連結任何來源時，行程區的說明。
+/// 尚未連結任何來源時，行程區的說明：宿主表示可以登入。
 const SIGN_IN_LABEL: &str = "請登入帳號";
+/// 同上：宿主沒有提供登入（只能加入訂閱網址）。
+const NOT_LINKED_LABEL: &str = "尚未連結行事曆";
 
 /// 4×2 與 4×4 左側日期欄寬度 (DIP)。
 const DATE_COLUMN_DIP: f32 = 84.0;
@@ -54,7 +57,7 @@ const FOCUS_COLUMN_DIP: f32 = 164.0;
 const XLARGE_MONTH_WEEKS: usize = 6;
 /// 行程色條字級 (DIP)：色條高約為字級 1.25 倍，跨滿兩行。
 const EVENT_BAR_DIP: f32 = 24.0;
-/// 「請登入帳號」前的空色條字級 (DIP)：一行高。
+/// 未連結提示前的空色條字級 (DIP)：一行高。
 const SIGN_IN_BAR_DIP: f32 = 12.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +139,8 @@ pub(crate) struct Calendar {
     has_source: bool,
     /// 來源設定中有值（不含宿主回報的帳號）
     configured_source: bool,
+    /// 宿主告知這個版本可以登入 Google 或 Microsoft
+    sign_in_available: bool,
     last_sync_ms: u64,
     last_epoch_day: Option<i64>,
     /// 上次喚醒時行程區的可見狀態
@@ -155,6 +160,7 @@ impl Default for Calendar {
             source_fingerprint: None,
             has_source: false,
             configured_source: false,
+            sign_in_available: false,
             last_sync_ms: 0,
             last_epoch_day: None,
             visible_signature: (0, false),
@@ -202,6 +208,7 @@ impl Calendar {
                         _ => Style::AppleSplit,
                     };
                 }
+                "calendar_sign_in_state" => self.sign_in_available = value == "available",
                 key if SOURCE_KEYS.contains(&key) => {
                     source_seen = true;
                     linked |= !value.is_empty();
@@ -332,7 +339,7 @@ impl Calendar {
         )
     }
 
-    /// 尚未連結任何來源、也沒有行程可列時的說明：灰色的空色條與「請登入帳號」。
+    /// 尚未連結任何來源、也沒有行程可列時的說明：灰色的空色條與提示文字。
     fn sign_in_hint(&self, today: &Today) -> Option<UiNode> {
         (self.show_events && !self.has_source && self.upcoming(today).is_empty()).then(|| {
             hstack(
@@ -340,7 +347,11 @@ impl Calendar {
                 vec![
                     text("[bar]", SIGN_IN_BAR_DIP, 400, SemanticColor::Tertiary),
                     flexible_text(
-                        SIGN_IN_LABEL,
+                        if self.sign_in_available {
+                            SIGN_IN_LABEL
+                        } else {
+                            NOT_LINKED_LABEL
+                        },
                         FONT_SECONDARY_MIN_DIP,
                         500,
                         SemanticColor::Secondary,
@@ -599,7 +610,14 @@ impl Calendar {
             }
             Style::AppleSplit => {
                 let mut left = vec![weekday_node(today), day_node(today, 44.0)];
-                left.extend(self.sign_in_hint(today));
+                // 這一欄很窄：較長的提示不畫色條才放得下
+                left.extend(self.sign_in_hint(today).map(|hint| {
+                    if self.sign_in_available {
+                        hint
+                    } else {
+                        caption(NOT_LINKED_LABEL)
+                    }
+                }));
                 left.push(UiNode::Spacer);
                 left.push(caption(month_name(today.date.month)));
                 left.extend(self.lunar_short(today).map(caption));
@@ -626,7 +644,7 @@ impl Calendar {
 
     // ---- 4×4 ----
 
-    /// 沒有行程時日期旁的資訊：年月、干支農曆與行程的狀態（未連結來源時為「請登入帳號」）。
+    /// 沒有行程時日期旁的資訊：年月、干支農曆與行程的狀態（未連結來源時為提示文字）。
     fn date_details(&self, today: &Today) -> Vec<UiNode> {
         let mut nodes = vec![text(year_month(today), 15.0, 600, SemanticColor::Primary)];
         nodes.extend(self.lunar_full(today).map(caption));

@@ -28,10 +28,12 @@ use std::sync::Mutex;
 use std::sync::mpsc::Sender;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use deskkit_common::ics_sources;
+
 use self::ics::{LocalOffset, Window};
 use self::oauth::{AuthError, Provider};
 use self::time::{civil_from_days, compact_date, days_from_civil};
-use crate::accounts::{self, Account, ConnectTrack, Health};
+use crate::accounts::{self, Account, ConnectTrack, FeedSync, Health};
 use crate::http::{self, HttpRequest};
 use crate::{ActionContext, LiveUpdate, spawn_job};
 
@@ -376,7 +378,7 @@ fn fetch_ics(
     url: &str,
     window: Window,
     local: LocalOffset<'_>,
-) -> Result<Vec<CalEvent>, &'static str> {
+) -> Result<ics::Calendar, &'static str> {
     // 正式 URL 解析 + 只允許公開位址的 https（本機、內網、雲端中繼資料位址在送出前就拒絕）
     let target = deskkit_common::net_guard::parse_outbound_url(url).map_err(|denied| {
         if denied == deskkit_common::net_guard::OutboundDenied::PrivateAddress {
@@ -396,7 +398,7 @@ fn fetch_ics(
     if !ics::looks_like_calendar(&response.body) {
         return Err("內容不是 iCalendar");
     }
-    Ok(ics::parse_events(&response.body, window, local))
+    Ok(ics::parse_calendar(&response.body, window, local))
 }
 
 /// 一次背景工作所需的設定快照（不含任何權杖）。
@@ -518,13 +520,18 @@ impl Job {
         for url in ics_urls(&self.config) {
             attempted += 1;
             let fetched = fetch_ics(&url, window, local);
-            feeds.push((
-                deskkit_common::ics_sources::fingerprint(&url),
-                fetched.is_ok(),
-            ));
+            let id = ics_sources::fingerprint(&url);
             match fetched {
-                Ok(mut found) => events.append(&mut found),
+                Ok(mut found) => {
+                    let name = found.name.take();
+                    feeds.push(FeedSync::Done {
+                        id,
+                        name: name.and_then(|n| ics_sources::display_name(&url, &n)),
+                    });
+                    events.append(&mut found.events);
+                }
                 Err(reason) => {
+                    feeds.push(FeedSync::Failed { id });
                     failed += 1;
                     tracing::debug!(reason, "ICS 訂閱同步失敗");
                 }
