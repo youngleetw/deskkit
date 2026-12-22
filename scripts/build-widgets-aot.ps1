@@ -8,6 +8,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
+# 與 cargo 一致：設了 CARGO_TARGET_DIR（例如多個 worktree 共用）時使用該目錄
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot "target" }
 Push-Location $repoRoot
 try {
     $widgets = @(
@@ -32,7 +34,13 @@ try {
         @{ Pkg = "widget-memory";            Stem = "widget_memory";            Id = "com.deskkit.memory" },
         @{ Pkg = "widget-countdown";         Stem = "widget_countdown";         Id = "com.deskkit.countdown" },
         @{ Pkg = "widget-time-progress";     Stem = "widget_time_progress";     Id = "com.deskkit.time-progress" },
-        @{ Pkg = "widget-launcher";          Stem = "widget_launcher";          Id = "com.deskkit.launcher" }
+        @{ Pkg = "widget-launcher";          Stem = "widget_launcher";          Id = "com.deskkit.launcher" },
+        @{ Pkg = "widget-system-monitor"; Stem = "widget_system_monitor"; Id = "com.deskkit.system-monitor" },
+        @{ Pkg = "widget-io-network"; Stem = "widget_io_network"; Id = "com.deskkit.io-network" },
+        @{ Pkg = "widget-power"; Stem = "widget_power"; Id = "com.deskkit.power" },
+        @{ Pkg = "widget-time"; Stem = "widget_time"; Id = "com.deskkit.time" },
+        @{ Pkg = "widget-focus"; Stem = "widget_focus"; Id = "com.deskkit.focus" },
+        @{ Pkg = "widget-media"; Stem = "widget_media"; Id = "com.deskkit.media" }
     )
 
     Write-Host "[1/3] 編譯 wgt 套件 CLI (release)..." -ForegroundColor Cyan
@@ -63,13 +71,19 @@ try {
         -p widget-countdown `
         -p widget-time-progress `
         -p widget-launcher `
+        -p widget-system-monitor `
+        -p widget-io-network `
+        -p widget-power `
+        -p widget-time `
+        -p widget-focus `
+        -p widget-media `
         --target wasm32-wasip2 --profile release-wasm --features wasm-component
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "[3/3] 驗證 Manifest、在本機預編譯並打包小工具套件 (target\packages\<id>)，同時記入本機信任紀錄..." -ForegroundColor Cyan
-    $wgt = Join-Path $repoRoot "target\release\wgt.exe"
-    $packagesDir = Join-Path $repoRoot "target\packages"
-    $aotDir = Join-Path $repoRoot "target\aot-widgets"
+    $wgt = Join-Path $targetDir "release\wgt.exe"
+    $packagesDir = Join-Path $targetDir "packages"
+    $aotDir = Join-Path $targetDir "aot-widgets"
     New-Item -ItemType Directory -Force -Path $packagesDir | Out-Null
     New-Item -ItemType Directory -Force -Path $aotDir | Out-Null
 
@@ -78,7 +92,7 @@ try {
         & $wgt verify $manifest
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-        $wasm = Join-Path $repoRoot "target\wasm32-wasip2\release-wasm\$($w.Stem).wasm"
+        $wasm = Join-Path $targetDir "wasm32-wasip2\release-wasm\$($w.Stem).wasm"
         $pkgOut = Join-Path $packagesDir $w.Id
         & $wgt pack-pkg $wasm $manifest $pkgOut
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
