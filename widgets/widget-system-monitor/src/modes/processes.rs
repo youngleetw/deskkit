@@ -1,17 +1,21 @@
 //! 處理序排行：最耗處理器或記憶體的應用程式（同名處理序由宿主合併）。
 
+use std::cell::Cell;
+
 use deskkit_sdk::{
     MemoryDetailSnapshot, PerformanceBatch, ProcessSample, SemanticColor, UiNode, WidgetSize,
 };
 
 use crate::shared::{
-    LABEL_SIZE, WAITING, caption, card, empty_card, fixed_column, flex_column, format_bytes,
-    format_pair, hero, meter, number, row, split_card, spread, stack, text, title,
+    LABEL_SIZE, WAITING, caption, card, display_bytes, empty_card, fixed_column, flex_column,
+    format_bytes, format_pair, hero, meter, number, row, split_card, spread, stack, text, title,
 };
 
 /// 處理器用量的警示起點（%）。
 const CPU_WARNING_PCT: f32 = 50.0;
 const CPU_DANGER_PCT: f32 = 80.0;
+/// 最大的版面一份排行列出的名次數。
+const MAX_ENTRIES: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SortBy {
@@ -35,6 +39,8 @@ pub struct Processes {
     process_count: u32,
     thread_count: u32,
     memory_detail: Option<MemoryDetailSnapshot>,
+    /// 上一次繪製的尺寸：看不見的排行與頁尾改變時不重繪
+    drawn: Cell<Option<WidgetSize>>,
 }
 
 impl Default for Processes {
@@ -47,8 +53,27 @@ impl Default for Processes {
             process_count: 0,
             thread_count: 0,
             memory_detail: None,
+            drawn: Cell::new(None),
         }
     }
+}
+
+/// 收斂到畫面顯示的精細度，並只留下列得出來的名次。
+fn visible_entries(entries: &[ProcessSample]) -> Vec<ProcessSample> {
+    entries
+        .iter()
+        .filter(|e| e.cpu_pct.is_finite())
+        .take(MAX_ENTRIES)
+        .map(|e| ProcessSample {
+            cpu_pct: if e.cpu_pct >= 9.95 {
+                e.cpu_pct.round()
+            } else {
+                (e.cpu_pct * 10.0).round() / 10.0
+            },
+            memory_bytes: display_bytes(e.memory_bytes),
+            ..e.clone()
+        })
+        .collect()
 }
 
 /// 處理器佔用：低於 10% 保留一位小數；極低時寫「<0.1%」，不寫成像是閒置的 0.0%。
@@ -192,31 +217,60 @@ impl Processes {
         true
     }
 
-    /// 收下一筆進階效能資料。
-    pub fn performance(&mut self, batch: &PerformanceBatch) {
-        if let Some(processes) = &batch.processes {
-            // 剛啟動還沒有前次基線時處理器榜單為空：保留前一份，不閃成空白
-            if !processes.top_cpu.is_empty() {
-                self.top_cpu.clone_from(&processes.top_cpu);
-            }
-            self.top_memory.clone_from(&processes.top_memory);
-            self.process_count = processes.process_count;
-            self.thread_count = processes.thread_count;
-        }
-        if let Some(detail) = &batch.memory_detail {
-            self.memory_detail = Some(detail.clone());
-        }
+    /// 模式切換後捨棄舊讀數。
+    pub fn suspend(&mut self) {
+        self.top_cpu.clear();
+        self.top_memory.clear();
+        self.process_count = 0;
+        self.thread_count = 0;
+        self.memory_detail = None;
     }
 
-    /// 排行項目；處理器數值無效的樣本不列出。
-    fn entries(&self, sort: SortBy) -> Vec<&ProcessSample> {
+    /// 收下一筆進階效能資料；回傳看得見的內容是否改變。
+    pub fn performance(&mut self, batch: &PerformanceBatch) -> bool {
+        let size = self.drawn.get();
+        let both = size.is_none_or(|s| s == WidgetSize::XLarge6x4);
+        let footer = both || size == Some(WidgetSize::Large4x4);
+        let shows = |sort| both || self.sort_by == sort;
+        let (shows_cpu, shows_memory) = (shows(SortBy::Cpu), shows(SortBy::Memory));
+        let mut dirty = false;
+        if let Some(processes) = &batch.processes {
+            // 剛啟動還沒有前次基線時處理器榜單為空：保留前一份，不閃成空白
+            let cpu = visible_entries(&processes.top_cpu);
+            if !cpu.is_empty() && cpu != self.top_cpu {
+                self.top_cpu = cpu;
+                dirty |= shows_cpu;
+            }
+            let memory = visible_entries(&processes.top_memory);
+            if memory != self.top_memory {
+                self.top_memory = memory;
+                dirty |= shows_memory;
+            }
+            let counts = (processes.process_count, processes.thread_count);
+            if counts != (self.process_count, self.thread_count) {
+                (self.process_count, self.thread_count) = counts;
+                dirty |= footer && shows_cpu;
+            }
+        }
+        if let Some(detail) = &batch.memory_detail {
+            let next = MemoryDetailSnapshot {
+                committed_bytes: display_bytes(detail.committed_bytes),
+                commit_limit_bytes: display_bytes(detail.commit_limit_bytes),
+                ..MemoryDetailSnapshot::default()
+            };
+            if self.memory_detail.as_ref() != Some(&next) {
+                self.memory_detail = Some(next);
+                dirty |= footer && shows_memory;
+            }
+        }
+        dirty
+    }
+
+    /// 排行項目。
+    fn entries(&self, sort: SortBy) -> &[ProcessSample] {
         match sort {
-            SortBy::Cpu => self
-                .top_cpu
-                .iter()
-                .filter(|e| e.cpu_pct.is_finite())
-                .collect(),
-            SortBy::Memory => self.top_memory.iter().collect(),
+            SortBy::Cpu => &self.top_cpu,
+            SortBy::Memory => &self.top_memory,
         }
     }
 
@@ -228,7 +282,7 @@ impl Processes {
     }
 
     /// 前 `count` 名的比例橫條：處理器以 100% 為全長，記憶體沒有上限而以第一名為全長。
-    fn bar_rows(sort: SortBy, entries: &[&ProcessSample], count: usize) -> Vec<UiNode> {
+    fn bar_rows(sort: SortBy, entries: &[ProcessSample], count: usize) -> Vec<UiNode> {
         #[allow(clippy::cast_precision_loss)]
         let magnitude = |e: &ProcessSample| match sort {
             SortBy::Cpu => f64::from(e.cpu_pct),
@@ -278,6 +332,7 @@ impl Processes {
     /// 產生版面。
     #[must_use]
     pub fn render(&self, size: WidgetSize) -> UiNode {
+        self.drawn.set(Some(size));
         let sort = self.sort_by;
         let entries = self.entries(sort);
         let Some((leader, rest)) = entries.split_first() else {
@@ -306,7 +361,7 @@ impl Processes {
             }
             (WidgetSize::Small2x2, Style::Bars) => {
                 let mut children = vec![title(Self::heading(sort)), UiNode::Spacer];
-                children.extend(Self::bar_rows(sort, &entries, 3));
+                children.extend(Self::bar_rows(sort, entries, 3));
                 card(3.0, children)
             }
             (WidgetSize::Medium4x2, Style::List) => {
@@ -331,7 +386,7 @@ impl Processes {
                 )
             }
             (WidgetSize::Medium4x2, Style::Bars) => {
-                let mut rows = Self::bar_rows(sort, &entries, 6);
+                let mut rows = Self::bar_rows(sort, entries, 6);
                 let right = rows.split_off(rows.len().min(3));
                 let mut columns = vec![flex_column(2.0, spread(rows))];
                 if !right.is_empty() {
@@ -340,7 +395,7 @@ impl Processes {
                 card(6.0, vec![title(Self::heading(sort)), row(20.0, columns)])
             }
             (WidgetSize::Large4x4, _) => {
-                let children = self.ranking(sort, &entries);
+                let children = self.ranking(sort, entries);
                 card(10.0, children)
             }
             (WidgetSize::XLarge6x4, _) => self.render_wide(),
@@ -348,7 +403,7 @@ impl Processes {
     }
 
     /// 大尺寸的一份完整排行：第一名在上，其後為清單（或比例橫條），最下為頁尾。
-    fn ranking(&self, sort: SortBy, entries: &[&ProcessSample]) -> Vec<UiNode> {
+    fn ranking(&self, sort: SortBy, entries: &[ProcessSample]) -> Vec<UiNode> {
         let Some((leader, rest)) = entries.split_first() else {
             return vec![
                 title(Self::heading(sort)),
@@ -400,7 +455,7 @@ impl Processes {
     }
 
     fn render_wide(&self) -> UiNode {
-        let column = |sort: SortBy| flex_column(10.0, self.ranking(sort, &self.entries(sort)));
+        let column = |sort: SortBy| flex_column(10.0, self.ranking(sort, self.entries(sort)));
         split_card(
             18.0,
             vec![

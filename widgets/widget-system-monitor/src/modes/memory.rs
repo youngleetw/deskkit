@@ -1,23 +1,20 @@
 //! 記憶體：使用率、可用量、已配置量與系統快取。
 //!
-//! 焦點永遠是使用率；走勢每 30 秒一點，累積足夠的點之前以其他數據填滿版面。
+//! 焦點永遠是使用率；走勢最長 30 分鐘，從第一筆資料就開始畫，說明列寫明實際涵蓋的時間。
 
 use deskkit_sdk::{
     MaskedTelemetryBatch, MemoryDetailSnapshot, MemorySnapshot, PerformanceBatch, SemanticColor,
     UiNode, WidgetSize,
 };
 
+use crate::history::History;
 use crate::shared::{
-    History, LABEL_SIZE, Levels, WAITING, bar, card, chart, empty_card, fixed_column, flex_column,
-    format_bytes, format_pair, header, hero, meter, note, number, percent, ratio_of,
-    read_threshold, ring, row, split_card, spread, stack, stat_row, text, title, trend_block,
+    LABEL_SIZE, Levels, WAITING, bar, card, chart, display_bytes, empty_card, fixed_column,
+    flex_column, format_bytes, format_pair, header, hero, meter, note, number, percent, ratio_of,
+    read_threshold, ring, row, split_card, stack, stat_row, text, title, trend_block, whole_pct,
 };
 
 const HEADING: &str = "記憶體";
-/// 走勢取樣間隔：記憶體變化緩慢，60 點涵蓋 30 分鐘才看得出起伏。
-const TREND_STEP_MS: u64 = 30_000;
-/// 少於此點數不畫圖：一兩個點只會是一條水平線，看起來像壞掉的圖表。
-const TREND_MIN_POINTS: usize = 8;
 /// 系統已承諾給應用程式的記憶體量（實體記憶體加分頁檔）。
 const COMMIT_LABEL: &str = "已配置";
 
@@ -36,7 +33,6 @@ pub struct Memory {
     latest: Option<MemorySnapshot>,
     detail: Option<MemoryDetailSnapshot>,
     history: History,
-    last_trend_ms: u64,
 }
 
 impl Default for Memory {
@@ -46,8 +42,7 @@ impl Default for Memory {
             high_threshold: 85.0,
             latest: None,
             detail: None,
-            history: History::new(),
-            last_trend_ms: 0,
+            history: History::half_hour(),
         }
     }
 }
@@ -68,27 +63,43 @@ impl Memory {
         }
     }
 
-    /// 收下一筆遙測。
-    pub fn telemetry(&mut self, batch: &MaskedTelemetryBatch) {
-        let Some(memory) = &batch.memory else {
-            return;
-        };
-        // 以批次時間戳計算，不依賴宿主的取樣頻率；時鐘往回調時立即重新起算
-        let due = self.latest.is_none()
-            || batch.timestamp_ms < self.last_trend_ms
-            || batch.timestamp_ms - self.last_trend_ms >= TREND_STEP_MS;
-        if due {
-            self.history.push((memory.used_pct / 100.0).clamp(0.0, 1.0));
-            self.last_trend_ms = batch.timestamp_ms;
-        }
-        self.latest = Some(memory.clone());
+    /// 模式切換後捨棄舊讀數；走勢依時間戳判斷是否還接得上。
+    pub fn suspend(&mut self) {
+        self.latest = None;
+        self.detail = None;
     }
 
-    /// 收下一筆進階效能資料。
-    pub fn performance(&mut self, batch: &PerformanceBatch) {
-        if let Some(detail) = &batch.memory_detail {
-            self.detail = Some(detail.clone());
-        }
+    /// 收下一筆遙測；回傳看得見的內容是否改變。
+    pub fn telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
+        let Some(memory) = &batch.memory else {
+            return false;
+        };
+        let next = MemorySnapshot {
+            used_pct: whole_pct(memory.used_pct),
+            used_bytes: display_bytes(memory.used_bytes),
+            available_bytes: display_bytes(memory.available_bytes),
+            ..memory.clone()
+        };
+        let scrolled = self.history.record(batch.timestamp_ms, next.used_pct);
+        let changed = self.latest.as_ref() != Some(&next);
+        self.latest = Some(next);
+        changed || scrolled
+    }
+
+    /// 收下同一批的進階效能資料；回傳看得見的內容是否改變。
+    pub fn performance(&mut self, batch: &PerformanceBatch) -> bool {
+        let Some(detail) = &batch.memory_detail else {
+            return false;
+        };
+        let next = MemoryDetailSnapshot {
+            committed_bytes: display_bytes(detail.committed_bytes),
+            commit_limit_bytes: display_bytes(detail.commit_limit_bytes),
+            cached_bytes: display_bytes(detail.cached_bytes),
+            ..MemoryDetailSnapshot::default()
+        };
+        let changed = self.detail.as_ref() != Some(&next);
+        self.detail = Some(next);
+        changed
     }
 
     fn levels(&self) -> Levels {
@@ -98,23 +109,8 @@ impl Memory {
         }
     }
 
-    /// 走勢點：歷史加上目前讀數作為最右端；點數不足時為 `None`。
-    fn trend_points(&self, m: &MemorySnapshot) -> Option<Vec<f32>> {
-        let mut points = self.history.to_ordered_vec();
-        points.push(whole(m.used_pct));
-        (points.len() >= TREND_MIN_POINTS).then_some(points)
-    }
-
-    fn trend(&self, m: &MemorySnapshot, grid_lines: u8) -> Option<UiNode> {
-        let points = self.trend_points(m)?;
-        #[allow(clippy::cast_possible_truncation)]
-        let minutes = self.history.len() as u64 * TREND_STEP_MS / 60_000;
-        Some(trend_block(
-            format!("過去 {minutes} 分鐘"),
-            &points,
-            self.levels().color(m.used_pct),
-            grid_lines,
-        ))
+    fn trend(&self, m: &MemorySnapshot) -> UiNode {
+        trend_block("", &self.history, self.levels().color(m.used_pct), 3)
     }
 
     fn focus(&self, m: &MemorySnapshot, size: f32) -> UiNode {
@@ -188,6 +184,7 @@ impl Memory {
     /// 產生版面。
     #[must_use]
     pub fn render(&self, size: WidgetSize) -> UiNode {
+        self.history.begin_frame();
         let Some(m) = &self.latest else {
             return empty_card(HEADING, WAITING);
         };
@@ -215,15 +212,14 @@ impl Memory {
                 ],
             );
         }
-        let points = self.trend_points(m).filter(|_| self.style == Style::Trend);
-        if let Some(points) = points {
+        if self.style == Style::Trend {
             return card(
                 3.0,
                 vec![
                     title(HEADING),
                     self.focus(m, 34.0),
                     note(Self::pair(m)),
-                    chart(&points, self.levels().color(m.used_pct), 2),
+                    chart(&self.history, self.levels().color(m.used_pct), 2),
                 ],
             );
         }
@@ -274,18 +270,12 @@ impl Memory {
                     UiNode::Spacer,
                     note(Self::pair(m)),
                 ];
-                let right = self.trend(m, 3).map_or_else(
-                    || {
-                        let mut rows = vec![UiNode::Spacer];
-                        rows.extend(self.stats(m, LABEL_SIZE));
-                        rows.push(UiNode::Spacer);
-                        rows
-                    },
-                    |trend| vec![trend],
-                );
                 split_card(
                     18.0,
-                    vec![fixed_column(100.0, 2.0, left), flex_column(10.0, right)],
+                    vec![
+                        fixed_column(100.0, 2.0, left),
+                        flex_column(0.0, vec![self.trend(m)]),
+                    ],
                 )
             }
         }
@@ -321,17 +311,10 @@ impl Memory {
             Style::Ring => children.push(self.ring(m, true).with_value_font_size(36.0)),
             Style::Bar | Style::Trend => {
                 children.push(self.focus(m, 46.0));
-                let trend = self.trend(m, 3);
-                if self.style == Style::Bar || trend.is_none() {
+                if self.style == Style::Bar {
                     children.push(self.usage_bar(m));
                 }
-                let Some(trend) = trend else {
-                    // 走勢還不夠長：明細放大並均分剩餘高度，不留一塊空白
-                    children.push(UiNode::divider());
-                    children.push(stack(4.0, spread(self.detailed_stats(m, 15.0))));
-                    return card(12.0, children);
-                };
-                children.push(trend);
+                children.push(self.trend(m));
             }
         }
         children.push(UiNode::divider());
@@ -339,9 +322,11 @@ impl Memory {
         card(10.0, children)
     }
 
+    /// 6×4：左欄為使用率與明細，右欄整欄留給走勢；圓環較高，明細改排在走勢下方。
     fn render_wide(&self, m: &MemorySnapshot) -> UiNode {
-        let trend = self.trend(m, 3);
         let mut left = vec![title(HEADING)];
+        let mut right = vec![self.trend(m)];
+        let details = stack(11.0, self.detailed_stats(m, 13.0));
         if self.style == Style::Ring {
             left.push(self.ring(m, true).with_value_font_size(38.0));
             left.push(text(
@@ -350,31 +335,17 @@ impl Memory {
                 500,
                 SemanticColor::Secondary,
             ));
+            right.push(UiNode::divider());
+            right.push(details);
         } else {
-            // 右欄沒有走勢圖撐高時，焦點與右欄明細一樣垂直置中
-            if trend.is_none() {
-                left.push(UiNode::Spacer);
-            }
             left.push(self.focus(m, 54.0));
-            if self.style == Style::Bar || trend.is_none() {
+            if self.style == Style::Bar {
                 left.push(self.usage_bar(m));
             }
-            left.push(note(Self::pair(m)));
+            left.push(text(Self::pair(m), 13.0, 400, SemanticColor::Secondary));
             left.push(UiNode::Spacer);
+            left.push(details);
         }
-        let right = match trend {
-            Some(trend) => vec![
-                trend,
-                UiNode::divider(),
-                stack(9.0, self.detailed_stats(m, 13.0)),
-            ],
-            // 走勢還不夠長：明細置中並放寬列距，不留半欄空白
-            None => vec![
-                UiNode::Spacer,
-                stack(24.0, self.detailed_stats(m, 14.0)),
-                UiNode::Spacer,
-            ],
-        };
         split_card(
             18.0,
             vec![
@@ -384,9 +355,4 @@ impl Memory {
             ],
         )
     }
-}
-
-/// 目前讀數以整數百分比畫進走勢，看不見的小數變動不會觸發重繪。
-fn whole(pct: f32) -> f32 {
-    (pct.clamp(0.0, 100.0)).round() / 100.0
 }

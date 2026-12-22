@@ -2,13 +2,16 @@
 //!
 //! 沒有顯示卡資料的電腦只列出處理器與記憶體，版面依項目數重新分配，不留空位。
 
-use deskkit_sdk::{MaskedTelemetryBatch, MemorySnapshot, SemanticColor, UiNode, WidgetSize};
+use std::cell::Cell;
 
+use deskkit_sdk::{MaskedTelemetryBatch, SemanticColor, UiNode, WidgetSize};
+
+use crate::history::{History, Presence};
 use crate::shared::{
-    History, Levels, TITLE_SIZE, WAITING, bar, caption, card, chart, clock, empty_card,
-    fixed_column, flex_column, format_pair, header, hero, meter, note, number, peak_pct, percent,
-    read_bool, read_threshold, ring, row, seconds_span, short_adapter_name, split_card, spread,
-    stack, text, title, trend_block,
+    Levels, TITLE_SIZE, WAITING, bar, caption, card, chart, clock, display_bytes, display_mhz,
+    empty_card, fixed_column, flex_column, format_pair, header, hero, meter, note, number, percent,
+    read_bool, read_threshold, ring, row, short_adapter_name, split_card, spread, stack, text,
+    title, trend_block, whole_pct,
 };
 
 /// 偏高負載起點（%）。
@@ -38,15 +41,27 @@ enum ChartStyle {
 }
 
 /// 單一指標在畫面上需要的內容。
-struct Metric {
-    /// 簡稱（圓環與窄版面）
-    short: &'static str,
-    /// 全名
-    name: String,
+struct Metric<'a> {
+    /// 名稱：整個模式一律用 CPU／GPU／RAM
+    name: &'static str,
     /// 時脈、容量等明細
     detail: String,
     pct: f32,
-    points: Vec<f32>,
+    history: &'a History,
+}
+
+/// 目前讀數；一律收斂到畫面顯示的精細度，兩份相等就代表看起來一樣。
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Reading {
+    pct: f32,
+    /// 已用與總容量
+    used: u64,
+    total: u64,
+    /// 處理器時脈與核心數
+    mhz: u32,
+    cores: u16,
+    /// 顯示卡名稱（沒有專用記憶體時才顯示）
+    adapter: String,
 }
 
 /// 系統總覽模式的狀態。
@@ -56,9 +71,13 @@ pub struct Overview {
     style: ChartStyle,
     show_freq: bool,
     high_load_threshold: f32,
-    cpu: Option<(f32, u32, u16)>,
-    gpu: Option<deskkit_sdk::GpuSnapshot>,
-    memory: Option<MemorySnapshot>,
+    cpu: Option<Reading>,
+    gpu: Option<Reading>,
+    ram: Option<Reading>,
+    gpu_presence: Presence,
+    gpu_missing: bool,
+    /// 上一次繪製的版面有沒有時脈、容量等明細
+    details_drawn: Cell<bool>,
     cpu_history: History,
     gpu_history: History,
     ram_history: History,
@@ -73,10 +92,13 @@ impl Default for Overview {
             high_load_threshold: 90.0,
             cpu: None,
             gpu: None,
-            memory: None,
-            cpu_history: History::new(),
-            gpu_history: History::new(),
-            ram_history: History::new(),
+            ram: None,
+            gpu_presence: Presence::default(),
+            gpu_missing: false,
+            details_drawn: Cell::new(true),
+            cpu_history: History::seconds(),
+            gpu_history: History::seconds(),
+            ram_history: History::seconds(),
         }
     }
 }
@@ -130,23 +152,78 @@ impl Overview {
         }
     }
 
-    /// 收下一筆遙測。
-    pub fn telemetry(&mut self, batch: &MaskedTelemetryBatch) {
+    /// 模式切換後捨棄舊讀數；走勢依時間戳判斷是否還接得上。
+    pub fn suspend(&mut self) {
+        self.cpu = None;
+        self.gpu = None;
+        self.ram = None;
+        self.gpu_presence = Presence::default();
+        self.gpu_missing = false;
+    }
+
+    /// 收下一筆遙測；回傳看得見的內容是否改變。
+    pub fn telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
+        let now = batch.timestamp_ms;
+        let details = self.details_drawn.get();
+        let mut dirty = false;
+        let mut update = |slot: &mut Option<Reading>, history: &mut History, next: Reading, on| {
+            let same = slot.as_ref().is_some_and(|old| {
+                if details {
+                    *old == next
+                } else {
+                    old.pct.to_bits() == next.pct.to_bits()
+                }
+            });
+            let scrolled = history.record(now, next.pct);
+            *slot = Some(next);
+            dirty |= on && (!same || scrolled);
+        };
+        let shows = |which| self.shown == Shown::All || self.shown == which;
         if let Some(cpu) = &batch.cpu {
-            let pct = cpu.total_utility_pct.clamp(0.0, 100.0);
-            self.cpu = Some((pct, cpu.frequency_mhz, cpu.logical_cores));
-            self.cpu_history.push(pct / 100.0);
+            let next = Reading {
+                pct: whole_pct(cpu.total_utility_pct),
+                mhz: if self.show_freq {
+                    display_mhz(cpu.frequency_mhz)
+                } else {
+                    0
+                },
+                cores: cpu.logical_cores,
+                ..Reading::default()
+            };
+            let on = shows(Shown::Cpu);
+            update(&mut self.cpu, &mut self.cpu_history, next, on);
         }
         if let Some(gpu) = &batch.gpu {
-            self.gpu_history
-                .push((gpu.utilization_pct / 100.0).clamp(0.0, 1.0));
-            self.gpu = Some(gpu.clone());
+            let next = Reading {
+                pct: whole_pct(gpu.utilization_pct),
+                used: display_bytes(gpu.vram_used_bytes),
+                total: gpu.vram_total_bytes,
+                adapter: gpu.adapter_name.clone(),
+                ..Reading::default()
+            };
+            let on = shows(Shown::Gpu);
+            update(&mut self.gpu, &mut self.gpu_history, next, on);
         }
         if let Some(memory) = &batch.memory {
-            self.ram_history
-                .push((memory.used_pct / 100.0).clamp(0.0, 1.0));
-            self.memory = Some(memory.clone());
+            let next = Reading {
+                pct: whole_pct(memory.used_pct),
+                used: display_bytes(memory.used_bytes),
+                total: memory.total_bytes,
+                ..Reading::default()
+            };
+            let on = shows(Shown::Ram);
+            update(&mut self.ram, &mut self.ram_history, next, on);
         }
+        // 顯示卡被移除或停用：不再顯示最後一次的讀數
+        let missing = self.gpu_presence.missing(now, batch.gpu.is_some());
+        if missing != self.gpu_missing {
+            self.gpu_missing = missing;
+            dirty |= matches!(self.shown, Shown::All | Shown::Gpu);
+        }
+        if missing && self.gpu.take().is_some() {
+            self.gpu_history.clear();
+        }
+        dirty
     }
 
     fn levels(&self) -> Levels {
@@ -156,57 +233,62 @@ impl Overview {
         }
     }
 
-    fn cpu_metric(&self) -> Option<Metric> {
-        let (pct, mhz, cores) = self.cpu?;
+    fn cpu_metric(&self) -> Option<Metric<'_>> {
+        let cpu = self.cpu.as_ref()?;
         let mut parts = Vec::with_capacity(2);
         if self.show_freq {
-            parts.extend(clock(mhz));
+            parts.extend(clock(cpu.mhz));
         }
-        if cores > 0 {
-            parts.push(format!("{cores} 核心"));
+        if cpu.cores > 0 {
+            parts.push(format!("{} 核心", cpu.cores));
         }
         Some(Metric {
-            short: "CPU",
-            name: "處理器".to_string(),
+            name: "CPU",
             detail: parts.join(" · "),
-            pct,
-            points: self.cpu_history.to_ordered_vec(),
+            pct: cpu.pct,
+            history: &self.cpu_history,
         })
     }
 
-    fn gpu_metric(&self) -> Option<Metric> {
+    fn gpu_metric(&self) -> Option<Metric<'_>> {
         let gpu = self.gpu.as_ref()?;
         Some(Metric {
-            short: "GPU",
-            name: short_adapter_name(&gpu.adapter_name),
-            detail: if gpu.vram_total_bytes > 0 {
-                format_pair(gpu.vram_used_bytes, gpu.vram_total_bytes)
+            name: "GPU",
+            detail: if gpu.total > 0 {
+                format_pair(gpu.used, gpu.total)
             } else {
-                String::new()
+                short_adapter_name(&gpu.adapter)
             },
-            pct: gpu.utilization_pct.clamp(0.0, 100.0),
-            points: self.gpu_history.to_ordered_vec(),
+            pct: gpu.pct,
+            history: &self.gpu_history,
         })
     }
 
-    fn ram_metric(&self) -> Option<Metric> {
-        let memory = self.memory.as_ref()?;
+    fn ram_metric(&self) -> Option<Metric<'_>> {
+        let ram = self.ram.as_ref()?;
         Some(Metric {
-            short: "RAM",
-            name: "記憶體".to_string(),
-            detail: if memory.total_bytes > 0 {
-                format_pair(memory.used_bytes, memory.total_bytes)
+            name: "RAM",
+            detail: if ram.total > 0 {
+                format_pair(ram.used, ram.total)
             } else {
                 String::new()
             },
-            pct: memory.used_pct.clamp(0.0, 100.0),
-            points: self.ram_history.to_ordered_vec(),
+            pct: ram.pct,
+            history: &self.ram_history,
         })
     }
 
     /// 產生版面。
     #[must_use]
     pub fn render(&self, size: WidgetSize) -> UiNode {
+        for history in [&self.cpu_history, &self.gpu_history, &self.ram_history] {
+            history.begin_frame();
+        }
+        self.details_drawn.set(
+            self.shown != Shown::All
+                || matches!(size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4)
+                || (size == WidgetSize::Medium4x2 && self.style == ChartStyle::Bars),
+        );
         let (heading, metric) = match self.shown {
             Shown::All => {
                 let metrics: Vec<Metric> =
@@ -220,14 +302,13 @@ impl Overview {
                     self.render_all(size, &metrics)
                 };
             }
-            Shown::Cpu => ("處理器", self.cpu_metric()),
-            Shown::Gpu => ("顯示卡", self.gpu_metric()),
-            Shown::Ram => ("記憶體", self.ram_metric()),
+            Shown::Cpu => ("CPU", self.cpu_metric()),
+            Shown::Gpu => ("GPU", self.gpu_metric()),
+            Shown::Ram => ("RAM", self.ram_metric()),
         };
         match metric {
             Some(metric) => self.render_single(size, &metric),
-            // 其他指標都到了，只有顯示卡沒有：這台電腦沒有可讀的顯示卡資料
-            None if self.shown == Shown::Gpu && self.cpu.is_some() => {
+            None if self.shown == Shown::Gpu && self.gpu_missing => {
                 empty_card(heading, "未偵測到顯示卡")
             }
             None => empty_card(heading, WAITING),
@@ -255,7 +336,7 @@ impl Overview {
                     .iter()
                     .map(|m| {
                         meter(
-                            m.short,
+                            m.name,
                             percent(m.pct),
                             m.pct / 100.0,
                             self.levels().color(m.pct),
@@ -305,7 +386,7 @@ impl Overview {
     fn ring_columns(&self, metrics: &[Metric]) -> Vec<UiNode> {
         metrics
             .iter()
-            .map(|m| flex_column(0.0, vec![self.metric_ring(m.short, m)]))
+            .map(|m| flex_column(0.0, vec![self.metric_ring(m.name, m)]))
             .collect()
     }
 
@@ -315,16 +396,16 @@ impl Overview {
             return empty_card("系統", WAITING);
         };
         let mut children = vec![
-            title(first.short),
+            title(first.name),
             self.metric_hero(first, 32.0),
-            chart(&first.points, SemanticColor::Accent, 2),
+            chart(first.history, SemanticColor::Accent, 2),
         ];
         if !rest.is_empty() {
             children.push(row(
                 4.0,
                 spread(
                     rest.iter()
-                        .map(|m| note(format!("{} {}", m.short, percent(m.pct))))
+                        .map(|m| note(format!("{} {}", m.name, percent(m.pct))))
                         .collect(),
                 ),
             ));
@@ -340,7 +421,7 @@ impl Overview {
                 row(
                     8.0,
                     vec![
-                        number(m.short, TITLE_SIZE, 600, SemanticColor::Primary),
+                        number(m.name, TITLE_SIZE, 600, SemanticColor::Primary),
                         note(m.detail.clone()),
                         UiNode::Spacer,
                         number(
@@ -364,7 +445,7 @@ impl Overview {
                 row(
                     6.0,
                     vec![
-                        note(m.short),
+                        note(m.name),
                         UiNode::Spacer,
                         number(percent(m.pct), 18.0, 600, self.levels().text_color(m.pct)),
                     ],
@@ -384,8 +465,8 @@ impl Overview {
 
     fn labelled_trend(m: &Metric, grid_lines: u8) -> UiNode {
         trend_block(
-            format!("{} · {}", m.short, seconds_span(m.points.len())),
-            &m.points,
+            &format!("{} · ", m.name),
+            m.history,
             SemanticColor::Accent,
             grid_lines,
         )
@@ -402,14 +483,7 @@ impl Overview {
         let details: Vec<UiNode> = metrics
             .iter()
             .filter(|m| !m.detail.is_empty())
-            .map(|m| {
-                let label = if m.short == "GPU" {
-                    "顯示記憶體"
-                } else {
-                    m.name.as_str()
-                };
-                crate::shared::stat_row(label, m.detail.clone(), 12.5)
-            })
+            .map(|m| crate::shared::stat_row(m.name, m.detail.clone(), 12.5))
             .collect();
         if !details.is_empty() {
             children.push(UiNode::divider());
@@ -437,7 +511,7 @@ impl Overview {
     }
 
     fn info(m: &Metric) -> Vec<UiNode> {
-        let mut out = vec![text(m.name.clone(), 15.0, 600, SemanticColor::Primary)];
+        let mut out = vec![text(m.name, 15.0, 600, SemanticColor::Primary)];
         if !m.detail.is_empty() {
             out.push(note(m.detail.clone()));
         }
@@ -445,7 +519,7 @@ impl Overview {
     }
 
     fn info_with_value(&self, m: &Metric) -> Vec<UiNode> {
-        let mut out = vec![title(m.name.clone()), self.metric_hero(m, 28.0)];
+        let mut out = vec![title(m.name), self.metric_hero(m, 28.0)];
         if !m.detail.is_empty() {
             out.push(note(m.detail.clone()));
         }
@@ -453,7 +527,7 @@ impl Overview {
     }
 
     fn chart_column(m: &Metric) -> UiNode {
-        flex_column(0.0, vec![chart(&m.points, SemanticColor::Accent, 2)])
+        flex_column(0.0, vec![chart(m.history, SemanticColor::Accent, 2)])
     }
 
     /// 4×4 條狀的一列：名稱與明細在左、大數字在右，其下為全寬橫條。
@@ -477,7 +551,7 @@ impl Overview {
         let mut info = Self::info(m);
         let columns = match style {
             ChartStyle::Rings => {
-                info.push(caption(format!("峰值 {}", percent(peak_pct(&m.points)))));
+                info.push(caption(format!("峰值 {}", percent(m.history.peak()))));
                 let ring_width = if count > 2 { 88.0 } else { 116.0 };
                 vec![
                     fixed_column(ring_width, 0.0, vec![self.metric_ring("", m)]),
@@ -517,14 +591,7 @@ impl Overview {
     /// 單一指標：依風格以圓環、橫條或大數字為主角，配上該指標自己的走勢。
     fn render_single(&self, size: WidgetSize, m: &Metric) -> UiNode {
         let detail = || (!m.detail.is_empty()).then(|| note(m.detail.clone()));
-        let trend = |grid| {
-            trend_block(
-                seconds_span(m.points.len()),
-                &m.points,
-                SemanticColor::Accent,
-                grid,
-            )
-        };
+        let trend = |grid| trend_block("", m.history, SemanticColor::Accent, grid);
         let focus = |number_size: f32| -> Vec<UiNode> {
             match self.style {
                 ChartStyle::Rings => vec![self.metric_ring("", m)],
@@ -534,7 +601,7 @@ impl Overview {
         };
         match size {
             WidgetSize::Small2x2 => {
-                let mut children = vec![title(m.name.clone())];
+                let mut children = vec![title(m.name)];
                 match self.style {
                     ChartStyle::Rings => {
                         children.push(self.metric_ring("", m));
@@ -549,7 +616,7 @@ impl Overview {
                     ChartStyle::Trend => {
                         children.push(self.metric_hero(m, 34.0));
                         children.extend(detail());
-                        children.push(chart(&m.points, SemanticColor::Accent, 2));
+                        children.push(chart(m.history, SemanticColor::Accent, 2));
                     }
                 }
                 card(3.0, children)
@@ -558,14 +625,14 @@ impl Overview {
                 let left = if self.style == ChartStyle::Rings {
                     vec![self.metric_ring("", m)]
                 } else {
-                    let mut left = vec![title(m.name.clone())];
+                    let mut left = vec![title(m.name)];
                     left.extend(focus(38.0));
                     left.extend(detail());
                     left
                 };
                 let mut right = Vec::new();
                 if self.style == ChartStyle::Rings {
-                    right.push(title(m.name.clone()));
+                    right.push(title(m.name));
                     right.extend(detail());
                 }
                 right.push(trend(2));
@@ -575,7 +642,7 @@ impl Overview {
                 )
             }
             WidgetSize::Large4x4 => {
-                let mut children = vec![header(m.name.clone(), Some(m.detail.clone()))];
+                let mut children = vec![header(m.name, Some(m.detail.clone()))];
                 if self.style == ChartStyle::Rings {
                     children.push(stack(0.0, focus(0.0)).with_flex_share(2.0));
                 } else {
@@ -585,7 +652,7 @@ impl Overview {
                 card(10.0, children)
             }
             WidgetSize::XLarge6x4 => {
-                let mut left = vec![title(m.name.clone())];
+                let mut left = vec![title(m.name)];
                 left.extend(focus(52.0));
                 if self.style == ChartStyle::Rings {
                     left.extend(Self::centered_detail(m));

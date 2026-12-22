@@ -2,15 +2,14 @@
 //!
 //! 沒有溫度感測器或逐核心資料時，對應的列與區塊整個不出現，空間讓給走勢圖。
 
-use deskkit_sdk::{
-    CpuCoreSample, MaskedTelemetryBatch, PerformanceBatch, SemanticColor, UiNode, WidgetSize,
-};
+use deskkit_sdk::{MaskedTelemetryBatch, PerformanceBatch, SemanticColor, UiNode, WidgetSize};
 
+use crate::history::{History, Presence};
 use crate::shared::{
-    History, LABEL_SIZE, Levels, WAITING, bar, caption, card, celsius, chart, clock, empty_card,
-    fixed_column, flex_column, header, hero, meter, note, number, percent, read_bool,
-    read_threshold, ring, row, seconds_span, split_card, spread, stack, stat_row, text, title,
-    trend_block,
+    LABEL_SIZE, Levels, WAITING, bar, caption, card, celsius, chart, clock, display_mhz,
+    empty_card, fixed_column, flex_column, header, hero, meter, note, number, percent, read_bool,
+    read_threshold, ring, row, split_card, spread, stack, stat_row, text, title, trend_block,
+    whole_pct,
 };
 
 const HEADING: &str = "處理器";
@@ -32,12 +31,17 @@ pub struct Cpu {
     style: Style,
     high_load_threshold: f32,
     show_temperature: bool,
-    /// 畫面上的整體負載：有逐核心資料時為同一次取樣的平均，否則為宿主回報的總量
-    total_pct: Option<f32>,
-    /// 走勢最後一點取自總量，等待同批次的逐核心平均取代
-    pending_total_sample: bool,
+    /// 宿主回報的整體負載；只在沒有逐核心資料時採用
+    reported_pct: Option<f32>,
+    /// 各核心負載；全部讀數都收斂到畫面顯示的精細度
+    cores: Vec<f32>,
+    /// 逐核心資料同一次取樣的平均
+    average_pct: f32,
+    core_presence: Presence,
+    /// 這一批資料是否附有逐核心負載
+    cores_arrived: bool,
+    now_ms: u64,
     frequency_mhz: u32,
-    cores: Vec<CpuCoreSample>,
     temperature: Option<f32>,
     history: History,
 }
@@ -48,23 +52,23 @@ impl Default for Cpu {
             style: Style::Trend,
             high_load_threshold: 85.0,
             show_temperature: true,
-            total_pct: None,
-            pending_total_sample: false,
-            frequency_mhz: 0,
+            reported_pct: None,
             cores: Vec::new(),
+            average_pct: 0.0,
+            core_presence: Presence::default(),
+            cores_arrived: false,
+            now_ms: 0,
+            frequency_mhz: 0,
             temperature: None,
-            history: History::new(),
+            history: History::seconds(),
         }
     }
 }
 
-fn core_average(cores: &[CpuCoreSample]) -> Option<f32> {
-    if cores.is_empty() {
-        return None;
-    }
+fn average(cores: &[f32]) -> f32 {
     #[allow(clippy::cast_precision_loss)]
-    let average = cores.iter().map(|c| c.utility_pct).sum::<f32>() / cores.len() as f32;
-    Some(average.clamp(0.0, 100.0))
+    let count = cores.len().max(1) as f32;
+    cores.iter().sum::<f32>() / count
 }
 
 impl Cpu {
@@ -84,57 +88,92 @@ impl Cpu {
         }
     }
 
-    /// 收下一筆遙測。
-    pub fn telemetry(&mut self, batch: &MaskedTelemetryBatch) {
-        let Some(cpu) = &batch.cpu else {
-            return;
-        };
-        if cpu.frequency_mhz > 0 {
-            self.frequency_mhz = cpu.frequency_mhz;
-        }
-        // 有逐核心資料時整體負載一律取核心平均，大數字才不會與各核心數值互相矛盾
-        self.pending_total_sample = self.cores.is_empty();
-        if self.pending_total_sample {
-            let total = cpu.total_utility_pct.clamp(0.0, 100.0);
-            self.total_pct = Some(total);
-            self.history.push(total / 100.0);
+    /// 模式切換後捨棄舊讀數；走勢依時間戳判斷是否還接得上。
+    pub fn suspend(&mut self) {
+        self.reported_pct = None;
+        self.cores.clear();
+        self.core_presence = Presence::default();
+        self.cores_arrived = false;
+        self.frequency_mhz = 0;
+        self.temperature = None;
+    }
+
+    /// 目前的整體負載：有逐核心資料時為核心平均，大數字才不會與各核心數值互相矛盾。
+    fn total_pct(&self) -> Option<f32> {
+        if self.cores.is_empty() {
+            self.reported_pct
+        } else {
+            Some(self.average_pct)
         }
     }
 
-    /// 收下一筆進階效能資料。
-    pub fn performance(&mut self, batch: &PerformanceBatch) {
-        if let Some(snapshot) = &batch.cpu_cores {
-            self.cores.clone_from(&snapshot.cores);
-            if let Some(average) = core_average(&self.cores) {
-                if self.pending_total_sample {
-                    // 同一批次稍早以總量推入的走勢點改由核心平均取代
-                    let mut kept = self.history.to_ordered_vec();
-                    kept.pop();
-                    self.history = History::new();
-                    for value in kept {
-                        self.history.push(value);
-                    }
-                    self.pending_total_sample = false;
-                }
-                self.total_pct = Some(average);
-                self.history.push(average / 100.0);
+    /// 收下一筆遙測；回傳看得見的內容是否改變。
+    pub fn telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
+        self.now_ms = batch.timestamp_ms;
+        // 逐核心資料與這一批同時送達但稍後才收下，因此這裡判斷的是上一批
+        let arrived = std::mem::take(&mut self.cores_arrived);
+        let no_cores = self.core_presence.missing(self.now_ms, arrived);
+        let mut dirty = false;
+        if no_cores && !self.cores.is_empty() {
+            self.cores.clear();
+            dirty = true;
+        }
+        let Some(cpu) = &batch.cpu else {
+            return dirty;
+        };
+        let mhz = display_mhz(cpu.frequency_mhz);
+        if mhz > 0 && mhz != self.frequency_mhz {
+            self.frequency_mhz = mhz;
+            dirty = true;
+        }
+        let reported = whole_pct(cpu.total_utility_pct);
+        if self.cores.is_empty() {
+            dirty |= self.reported_pct != Some(reported);
+            // 確定沒有逐核心資料才以總量畫走勢，同一條曲線不混用兩種來源
+            if no_cores {
+                dirty |= self.history.record(self.now_ms, reported);
             }
-            if self.frequency_mhz == 0 {
-                self.frequency_mhz = self
+        }
+        self.reported_pct = Some(reported);
+        dirty
+    }
+
+    /// 收下同一批的進階效能資料；回傳看得見的內容是否改變。
+    pub fn performance(&mut self, batch: &PerformanceBatch) -> bool {
+        let mut dirty = false;
+        if let Some(snapshot) = batch.cpu_cores.as_ref().filter(|s| !s.cores.is_empty()) {
+            self.cores_arrived = true;
+            let same = self.cores.len() == snapshot.cores.len()
+                && self
                     .cores
                     .iter()
-                    .map(|c| c.frequency_mhz)
-                    .max()
-                    .unwrap_or(0);
+                    .zip(&snapshot.cores)
+                    .all(|(old, new)| old.to_bits() == whole_pct(new.utility_pct).to_bits());
+            let raw: Vec<f32> = snapshot.cores.iter().map(|c| c.utility_pct).collect();
+            let average_pct = whole_pct(average(&raw));
+            dirty |= !same || average_pct.to_bits() != self.average_pct.to_bits();
+            if !same {
+                self.cores = raw.into_iter().map(whole_pct).collect();
+            }
+            self.average_pct = average_pct;
+            dirty |= self.history.record(self.now_ms, average_pct);
+            if self.frequency_mhz == 0 {
+                let mhz = snapshot.cores.iter().map(|c| c.frequency_mhz).max();
+                self.frequency_mhz = display_mhz(mhz.unwrap_or(0));
+                dirty |= self.frequency_mhz > 0;
             }
         }
         if let Some(zones) = &batch.thermal_zones {
-            self.temperature = zones
+            let hottest = zones
                 .iter()
                 .map(|z| z.celsius)
                 .filter(|c| c.is_finite())
-                .reduce(f32::max);
+                .reduce(f32::max)
+                .map(f32::round);
+            dirty |= hottest != self.temperature && self.show_temperature;
+            self.temperature = hottest;
         }
+        dirty
     }
 
     fn levels(&self) -> Levels {
@@ -164,8 +203,8 @@ impl Cpu {
         self.cores
             .iter()
             .enumerate()
-            .max_by(|a, b| a.1.utility_pct.total_cmp(&b.1.utility_pct))
-            .map(|(idx, core)| (idx + 1, core.utility_pct))
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(idx, pct)| (idx + 1, *pct))
     }
 
     fn busiest_text(&self) -> Option<String> {
@@ -176,7 +215,8 @@ impl Cpu {
     /// 產生版面。
     #[must_use]
     pub fn render(&self, size: WidgetSize) -> UiNode {
-        let Some(pct) = self.total_pct else {
+        self.history.begin_frame();
+        let Some(pct) = self.total_pct() else {
             return empty_card(HEADING, WAITING);
         };
         // 讀不到逐核心資料時，逐核心風格改以走勢呈現，不留空白清單
@@ -202,12 +242,7 @@ impl Cpu {
     }
 
     fn trend(&self, pct: f32, grid_lines: u8) -> UiNode {
-        trend_block(
-            seconds_span(self.history.len()),
-            &self.history.to_ordered_vec(),
-            self.levels().color(pct),
-            grid_lines,
-        )
+        trend_block("", &self.history, self.levels().color(pct), grid_lines)
     }
 
     /// 時脈、溫度、最忙核心與核心數（沒有資料的項目不出現）。
@@ -236,7 +271,7 @@ impl Cpu {
             .div_ceil(rows)
             .clamp(1, max_columns.clamp(1, MAX_GRID_COLUMNS));
         let group = self.cores.len().div_ceil(columns * rows).max(1);
-        let cells: Vec<f32> = self.cores.chunks(group).filter_map(core_average).collect();
+        let cells: Vec<f32> = self.cores.chunks(group).map(average).collect();
         cells
             .chunks(columns)
             .map(|line| {
@@ -272,12 +307,12 @@ impl Cpu {
             .cores
             .iter()
             .enumerate()
-            .map(|(idx, core)| {
+            .map(|(idx, pct)| {
                 meter(
                     &format!("核心 {}", idx + 1),
-                    percent(core.utility_pct),
-                    core.utility_pct / 100.0,
-                    self.levels().color(core.utility_pct),
+                    percent(*pct),
+                    *pct / 100.0,
+                    self.levels().color(*pct),
                     LABEL_SIZE,
                 )
             })
@@ -314,11 +349,7 @@ impl Cpu {
             Style::Trend => {
                 let mut children = vec![title(HEADING), self.focus(pct, 34.0)];
                 children.extend(self.detail().map(note));
-                children.push(chart(
-                    &self.history.to_ordered_vec(),
-                    self.levels().color(pct),
-                    2,
-                ));
+                children.push(chart(&self.history, self.levels().color(pct), 2));
                 card(3.0, children)
             }
             Style::Ring => {

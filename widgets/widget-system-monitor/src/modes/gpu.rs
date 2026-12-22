@@ -4,20 +4,19 @@
 //! 完全讀不到顯示卡時顯示一行說明，而不是一張全是 0 的卡片。
 
 use deskkit_sdk::{
-    GpuDetailSnapshot, GpuEngineUsage, PerformanceBatch, SemanticColor, UiNode, WidgetSize,
+    GpuDetailSnapshot, GpuEngineUsage, MaskedTelemetryBatch, PerformanceBatch, SemanticColor,
+    UiNode, WidgetSize,
 };
 
+use crate::history::{History, Presence};
 use crate::shared::{
-    History, LABEL_SIZE, Levels, WAITING, card, celsius, chart, empty_card, fixed_column,
+    LABEL_SIZE, Levels, WAITING, card, celsius, chart, display_bytes, empty_card, fixed_column,
     flex_column, format_bytes, format_pair, header, hero, meter, note, percent, ratio_of,
-    read_bool, read_threshold, ring, seconds_span, short_adapter_name, split_card, stack, stat_row,
-    text, title, trend_block,
+    read_bool, read_threshold, ring, short_adapter_name, split_card, stack, stat_row, text, title,
+    trend_block, whole_pct,
 };
 
 const HEADING: &str = "顯示卡";
-/// 連續幾批效能資料都沒有顯示卡，才判定為讀不到。
-const MISSING_AFTER: u8 = 5;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Style {
     Trend,
@@ -32,7 +31,11 @@ pub struct Gpu {
     show_temperature: bool,
     detail: Option<GpuDetailSnapshot>,
     history: History,
-    missed_batches: u8,
+    presence: Presence,
+    /// 這一批資料是否附有顯示卡細項
+    arrived: bool,
+    missing: bool,
+    now_ms: u64,
 }
 
 impl Default for Gpu {
@@ -42,8 +45,11 @@ impl Default for Gpu {
             high_load_threshold: 85.0,
             show_temperature: true,
             detail: None,
-            history: History::new(),
-            missed_batches: 0,
+            history: History::seconds(),
+            presence: Presence::default(),
+            arrived: false,
+            missing: false,
+            now_ms: 0,
         }
     }
 }
@@ -108,15 +114,49 @@ impl Gpu {
         }
     }
 
-    /// 收下一筆進階效能資料。
-    pub fn performance(&mut self, batch: &PerformanceBatch) {
-        if let Some(detail) = &batch.gpu_detail {
-            // 宿主未更新時會重送同一份快照：每批記一點，時間軸才對應真實秒數
-            self.history.push(overall_pct(detail) / 100.0);
-            self.detail = Some(detail.clone());
-        } else if self.detail.is_none() {
-            self.missed_batches = self.missed_batches.saturating_add(1);
+    /// 模式切換後捨棄舊讀數；走勢依時間戳判斷是否還接得上。
+    pub fn suspend(&mut self) {
+        self.detail = None;
+        self.presence = Presence::default();
+        self.arrived = false;
+        self.missing = false;
+    }
+
+    /// 每批資料先到這裡：顯示卡消失時宿主可能完全不送進階資料，只能由時間判斷。
+    /// 回傳看得見的內容是否改變。
+    pub fn telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
+        self.now_ms = batch.timestamp_ms;
+        let arrived = std::mem::take(&mut self.arrived);
+        let missing = self.presence.missing(self.now_ms, arrived);
+        let changed = missing != self.missing;
+        self.missing = missing;
+        if missing && self.detail.take().is_some() {
+            self.history.clear();
         }
+        changed
+    }
+
+    /// 收下同一批的進階效能資料；回傳看得見的內容是否改變。
+    pub fn performance(&mut self, batch: &PerformanceBatch) -> bool {
+        let Some(detail) = &batch.gpu_detail else {
+            return false;
+        };
+        self.arrived = true;
+        self.missing = false;
+        let mut next = detail.clone();
+        for engine in &mut next.engines {
+            engine.utilization_pct = whole_pct(engine.utilization_pct);
+        }
+        next.dedicated_used_bytes = display_bytes(next.dedicated_used_bytes);
+        next.shared_used_bytes = display_bytes(next.shared_used_bytes);
+        next.temperature_c = next
+            .temperature_c
+            .filter(|c| self.show_temperature && c.is_finite())
+            .map(f32::round);
+        let scrolled = self.history.record(self.now_ms, overall_pct(&next));
+        let changed = self.detail.as_ref() != Some(&next);
+        self.detail = Some(next);
+        changed || scrolled
     }
 
     fn levels(&self) -> Levels {
@@ -128,7 +168,7 @@ impl Gpu {
 
     fn temperature(&self, d: &GpuDetailSnapshot) -> Option<String> {
         d.temperature_c
-            .filter(|c| self.show_temperature && c.is_finite())
+            .filter(|_| self.show_temperature)
             .map(celsius)
     }
 
@@ -191,19 +231,15 @@ impl Gpu {
     }
 
     fn trend(&self, color: SemanticColor) -> UiNode {
-        trend_block(
-            seconds_span(self.history.len()),
-            &self.history.to_ordered_vec(),
-            color,
-            3,
-        )
+        trend_block("", &self.history, color, 3)
     }
 
     /// 產生版面。
     #[must_use]
     pub fn render(&self, size: WidgetSize) -> UiNode {
+        self.history.begin_frame();
         let Some(d) = &self.detail else {
-            let message = if self.missed_batches >= MISSING_AFTER {
+            let message = if self.missing {
                 "未偵測到顯示卡"
             } else {
                 WAITING
@@ -233,7 +269,7 @@ impl Gpu {
                     }));
                 } else {
                     children.extend(memory.map(|t| text(t, 11.5, 400, SemanticColor::Secondary)));
-                    children.push(chart(&self.history.to_ordered_vec(), color, 2));
+                    children.push(chart(&self.history, color, 2));
                 }
                 card(3.0, children)
             }
