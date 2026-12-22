@@ -664,6 +664,74 @@ fn paired_groups_share_rows_on_the_wide_card() {
     }
 }
 
+/// 6×4 兩、三個服務：左右兩欄的額度都緊接在服務名稱下方，距離相同；各列額度的間距一致，
+/// 剩餘的高度都留在底部，兩欄的百分比一樣大。
+#[test]
+fn both_columns_start_right_under_the_service_name() {
+    let at = NOW_S + DAY;
+    let mut wire = format!(
+        "ai_live_state = v2|ok|1|gemini;ok;Pro;Gemini,604800,93,{at};Gemini,18000,0,{at};\
+         Claude/GPT,604800,85,{at};Claude/GPT,18000,0,{at}"
+    );
+    for id in ["claude", "codex"] {
+        let _ = write!(wire, "|{id};ok;;,18000,0,{at};,604800,20,{at}");
+        let flat = flat_for(&widget(&wire), WidgetSize::XLarge6x4);
+        let node = |id: u32| flat.iter().find(|n| n.id == id);
+        let ancestors = |n: &FlatUiNode| {
+            std::iter::successors(n.parent.and_then(node), |n| n.parent.and_then(node))
+                .map(|n| n.id)
+                .collect::<Vec<_>>()
+        };
+        let is_column = |id: Option<u32>| {
+            id.and_then(node)
+                .is_some_and(|n| matches!(n.kind, FlatNodeKind::VStack))
+        };
+        let icons: Vec<usize> = (0..flat.len())
+            .filter(|&i| !services(&flat[i..=i]).is_empty())
+            .collect();
+        let mut leads = Vec::new();
+        for (nth, &icon) in icons.iter().enumerate() {
+            let end = icons.get(nth + 1).copied().unwrap_or(flat.len());
+            let bars: Vec<usize> = (icon..end)
+                .filter(|&i| matches!(flat[i].kind, FlatNodeKind::RangeBar { .. }))
+                .collect();
+            // 名稱到最後一列額度之間沒有會撐開的空白
+            let last = bars.last().copied().expect("bars");
+            assert!(
+                !flat[icon..last]
+                    .iter()
+                    .any(|n| matches!(n.kind, FlatNodeKind::Spacer) && is_column(n.parent)),
+                "{id}: {nth}"
+            );
+            let shared = |a: usize, b: usize| {
+                let of_b = ancestors(&flat[b]);
+                let common = ancestors(&flat[a]).into_iter().find(|id| of_b.contains(id));
+                common.and_then(node).map_or(0.0, |n| n.style.gap)
+            };
+            leads.push(shared(icon, bars[0]));
+            if nth == 0 {
+                // 兩列額度之間比名稱到額度寬，但不會離得很遠
+                let between = shared(bars[0], last);
+                assert!(between > leads[0] && between <= 16.0, "{between}");
+            }
+        }
+        assert!(leads[0] > 0.0);
+        assert!(
+            leads.iter().all(|gap| (gap - leads[0]).abs() < 0.01),
+            "{leads:?}"
+        );
+        let mut sizes: Vec<f32> = flat
+            .iter()
+            .filter_map(|n| match &n.kind {
+                FlatNodeKind::Text { content, size, .. } if content.contains('%') => Some(*size),
+                _ => None,
+            })
+            .collect();
+        sizes.dedup();
+        assert_eq!(sizes, [18.0], "{id}");
+    }
+}
+
 /// 6×4 四個服務：旁邊的區塊比較高時 `ChatGPT` 的兩項額度上下排列，順序不變。
 #[test]
 fn four_services_fill_the_wide_card() {

@@ -72,6 +72,8 @@ const ROW: f32 = 24.0;
 const STACK_GAP: f32 = 1.0;
 /// 兩個區塊之間至少佔用的高度：四段 [`STACK_GAP`] 加分隔線。
 const SEPARATOR: f32 = STACK_GAP * 4.0 + 1.0;
+/// 6×4 左右兩欄：各列額度之間與分隔線上下最多再加的距離 (DIP)。
+const ROW_AIR: f32 = 10.0;
 /// 4×2 精簡列的名稱欄寬度 (DIP)：圖示加「Antigravity」。
 const COMPACT_NAME_WIDTH: f32 = 92.0;
 /// 不精簡的區塊版面最多容納幾個服務。
@@ -153,6 +155,15 @@ impl Scale {
     const HERO: Self = Self::new(22.0, 15.0, 13.0, 30.0, 13.0, 6.0);
     const LARGE: Self = Self::new(22.0, 15.0, 13.0, 20.0, 12.0, 6.0);
     const MEDIUM: Self = Self::new(20.0, 14.0, 12.0, 15.0, 12.0, 5.0);
+    /// 6×4 左右兩欄：一格只有四分之一張卡片寬，在「剩 100%」放得下的範圍內取最大的百分比
+    const WIDE: Self = Self::new(
+        20.0,
+        14.0,
+        FONT_CAPTION_MIN_DIP,
+        18.0,
+        FONT_CAPTION_MIN_DIP,
+        5.0,
+    );
     /// 省略部分重置倒數時：名稱列與額度之間仍留一點空隙
     const COZY: Self = Self {
         gap: 2.0,
@@ -486,6 +497,18 @@ impl<'a> Column<'a> {
         blocks + separators + if self.quiet { ROW } else { 0.0 }
     }
 
+    /// 放進 `budget` 後，每個列距與分隔線的上下各能再加多少距離。
+    fn row_air(&self, budget: f32) -> f32 {
+        let rows: usize = self
+            .blocks
+            .iter()
+            .map(|b| b.rows.len().saturating_sub(1))
+            .sum();
+        let separators = (self.blocks.len() + usize::from(self.quiet)).saturating_sub(1);
+        let slots = f32::from(u8::try_from(rows + 2 * separators).unwrap_or(u8::MAX));
+        ((budget - self.height()) / slots.max(1.0)).clamp(0.0, ROW_AIR)
+    }
+
     /// 左右兩欄額度的寬度比例，整欄一致：平時各半；名稱長到兩側都快碰到百分比時，
     /// 依實際需要分配，兩側留一樣的空隙。
     fn shares(&self) -> [f32; 2] {
@@ -543,6 +566,15 @@ impl<'a> Column<'a> {
         }
         this
     }
+}
+
+/// 服務區塊內剩餘高度的用法。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Spacing {
+    /// 靠上；各列額度之間另加這段距離
+    Top(f32),
+    /// 分到名稱列與各列額度之間（卡片上只有這個服務時）
+    Spread,
 }
 
 /// 6×4 左右兩欄共用列高的排法：同一列的兩個服務、分隔線與下一列的名稱都在同一個高度。
@@ -1023,14 +1055,14 @@ impl<'a> View<'a> {
         ))
     }
 
-    /// 一個服務區塊；`spread` 時把剩餘高度分到名稱列與各列額度之間（卡片上只有這個服務時）。
+    /// 一個服務區塊。
     fn block(
         &self,
         block: &Block<'_>,
         scale: Scale,
         shares: [f32; 2],
         wide: bool,
-        spread: bool,
+        spacing: Spacing,
     ) -> UiNode {
         let mut children = vec![Self::head(&block.section, scale, block.width, wide)];
         if let Some(groups) = block.groups {
@@ -1038,14 +1070,14 @@ impl<'a> View<'a> {
                 let name = text(name, scale.label, 600, SemanticColor::Secondary, true);
                 hstack(0.0, vec![name, UiNode::Spacer]).with_flex_share(share)
             });
-            if spread {
+            if spacing == Spacing::Spread {
                 children.push(UiNode::Spacer);
             }
             children.push(hstack(CELL_GAP, names.collect()));
         }
         for (at, row) in block.rows.iter().enumerate() {
             // 群組名稱緊貼第一列
-            if spread && (at > 0 || block.groups.is_none()) {
+            if spacing == Spacing::Spread && (at > 0 || block.groups.is_none()) {
                 children.push(UiNode::Spacer);
             }
             let cells: Vec<UiNode> = row
@@ -1069,14 +1101,23 @@ impl<'a> View<'a> {
             });
         }
         if block.section.balance_row() {
-            if spread {
+            if spacing == Spacing::Spread {
                 children.push(UiNode::Spacer);
             }
             children.extend(Self::balance(&block.section, scale));
         }
         // 每個彈性間隔都多一段間距：減半後總高度與沒有間隔時相同
-        let gap = if spread { scale.gap / 2.0 } else { scale.gap };
-        vstack(gap, children)
+        match spacing {
+            Spacing::Spread => vstack(scale.gap / 2.0, children),
+            Spacing::Top(air) if block.rows.len() > 1 => {
+                // 名稱列（與群組名稱）到第一列的距離不變，只加大各列之間
+                let lead = if block.groups.is_some() { 3 } else { 2 };
+                let mut rows = children.split_off(lead);
+                rows.insert(0, vstack(scale.gap, children));
+                vstack(scale.gap + air, rows)
+            }
+            Spacing::Top(_) => vstack(scale.gap, children),
+        }
     }
 
     /// 多個服務共同的狀態：都相同時照寫；都失敗但原因不同時是「無法取得用量」；
@@ -1167,26 +1208,42 @@ impl<'a> View<'a> {
     }
 
     /// 一欄的節點：服務區塊與安靜列，以分隔線隔開。
-    fn column(
-        &self,
-        column: &Column<'_>,
-        rest: &[usize],
-        wide: bool,
-        refresh: bool,
-    ) -> Vec<UiNode> {
+    fn column(&self, column: &Column<'_>, rest: &[usize], refresh: bool) -> Vec<UiNode> {
         let shares = column.shares();
-        // 並排的兩欄中只有一列的區塊靠上，與另一欄對齊
-        let spread = matches!(column.blocks.as_slice(), [only] if wide || only.rows.len() > 1)
-            && rest.is_empty();
+        let spacing = if column.blocks.len() == 1 && rest.is_empty() {
+            Spacing::Spread
+        } else {
+            Spacing::Top(0.0)
+        };
         let mut parts: Vec<UiNode> = column
             .blocks
             .iter()
-            .map(|b| self.block(b, column.scale, shares, wide, spread))
+            .map(|b| self.block(b, column.scale, shares, true, spacing))
             .collect();
         if !rest.is_empty() {
             parts.push(self.quiet_row(rest, refresh));
         }
         separated(parts)
+    }
+
+    /// 6×4 左右兩欄之一：內容由上而下、間距固定，剩餘的高度都留在底部。
+    fn side(&self, column: &Column<'_>, rest: &[usize], air: f32) -> UiNode {
+        let shares = column.shares();
+        let mut parts: Vec<UiNode> = Vec::new();
+        for block in &column.blocks {
+            if !parts.is_empty() {
+                parts.push(UiNode::divider());
+            }
+            parts.push(self.block(block, column.scale, shares, false, Spacing::Top(air)));
+        }
+        if !rest.is_empty() {
+            if !parts.is_empty() {
+                parts.push(UiNode::divider());
+            }
+            parts.push(self.quiet_row(rest, false));
+        }
+        let parts = vstack(STACK_GAP * 2.0 + air, parts);
+        vstack(0.0, vec![parts, UiNode::Spacer]).with_flex_share(1.0)
     }
 
     /// 左右兩欄共用列高：每一列是並排的兩格，列與列之間是左右各一段分隔線。
@@ -1205,7 +1262,7 @@ impl<'a> View<'a> {
         for row in 0..grid.rows() {
             let [left, right] = sides.map(|(column, shares)| {
                 if let Some(block) = column.blocks.get(row) {
-                    self.block(block, column.scale, shares, false, false)
+                    self.block(block, column.scale, shares, false, Spacing::Top(0.0))
                 } else if column.quiet && row == column.blocks.len() {
                     vstack(0.0, vec![self.quiet_row(rest, false)])
                 } else {
@@ -1258,7 +1315,7 @@ impl<'a> View<'a> {
             (separated(rows), 0)
         } else {
             let column = Self::fit(&sections, !rest.is_empty(), INNER, budget);
-            (self.column(&column, rest, true, false), column.hidden)
+            (self.column(&column, rest, false), column.hidden)
         };
         children.push(UiNode::Spacer);
         children.push(self.footer(hidden, page.others));
@@ -1296,10 +1353,17 @@ impl<'a> View<'a> {
                     && column.blocks.iter().all(|b| b.groups_fit(column.scale))
             })
         };
-        // 兩欄字級一致：由大到小找第一組兩欄都不必省略任何內容的字級
-        [Scale::MEDIUM, Scale::ROOMY]
+        let per_row = |columns: &[Column<'_>; 2]| -> Vec<usize> {
+            let blocks = columns.iter().flat_map(|c| &c.blocks);
+            blocks.map(|b| b.per_row).collect()
+        };
+        // 兩欄字級一致：由大到小找第一組兩欄都不必省略任何內容的字級；
+        // 最大的一級不能讓原本並排的額度改成一列一項
+        let medium = build(Scale::MEDIUM);
+        Some(build(Scale::WIDE))
+            .filter(|wide| per_row(wide) == per_row(&medium))
             .into_iter()
-            .map(build)
+            .chain([medium, build(Scale::ROOMY)])
             .find(|columns| fits(columns))
             .or_else(|| {
                 Some(build(Scale::COZY).map(|c| c.drop_notes_to(budget))).filter(|c| fits(c))
@@ -1317,7 +1381,7 @@ impl<'a> View<'a> {
         let budget = HEIGHT - ROW - CARD_GAP_TIGHT_DIP;
         if sections.len() == 1 {
             let column = Self::fit(&sections, quiet, WIDTH, budget);
-            let mut children = self.column(&column, rest, true, false);
+            let mut children = self.column(&column, rest, false);
             children.push(UiNode::Spacer);
             children.push(self.footer(column.hidden, page.others));
             return card(STACK_GAP, children);
@@ -1332,16 +1396,13 @@ impl<'a> View<'a> {
         }
         let [left, right] = Self::split_columns(&sections, quiet, HALF, budget);
         let hidden = left.hidden + right.hidden;
-        let stack = |mut children: Vec<UiNode>| {
-            children.push(UiNode::Spacer);
-            vstack(STACK_GAP, children).with_flex_share(1.0)
-        };
+        let air = left.row_air(budget).min(right.row_air(budget));
         let columns = hstack(
             COLUMN_GAP,
             vec![
-                stack(self.column(&left, &[], false, false)),
+                self.side(&left, &[], air),
                 UiNode::v_divider(),
-                stack(self.column(&right, rest, false, false)),
+                self.side(&right, rest, air),
             ],
         );
         card(
@@ -1364,7 +1425,7 @@ impl<'a> View<'a> {
                 let budget = HEIGHT - line(FONT_CAPTION_MIN_DIP) - STACK_GAP;
                 column = Column::new(&sections, quiet, WIDTH, Scale::NORMAL).shrink_to(budget);
             }
-            let mut children = self.column(&column, rest, true, true);
+            let mut children = self.column(&column, rest, true);
             if children.len() == 1 {
                 children.push(UiNode::Spacer);
             }
