@@ -1,0 +1,153 @@
+[widget]
+id = "com.deskkit.power"
+name = "電力與裝置"
+version = "0.1.0"
+min_host_version = "0.7.0"
+wit_version = "0.6.0"
+sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
+default_size = "medium_4x2"
+description = "本機電池與無線滑鼠、鍵盤、耳機的電量，可看總覽或專注一部裝置"
+author = "DeskKit Official"
+accent_color = "#30D158"
+category = "power"
+family = "power-devices"
+variant = "multi-device"
+
+[permissions]
+telemetry = ["power.battery", "power.wireless_devices"]
+network_http = []
+filesystem = "none"
+clipboard_write = true
+host_actions = ["devices.copy_report"]
+
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 10000
+
+[[config]]
+key = "mode"
+label = "顯示內容"
+description = "列出所有裝置，或只專注一部裝置"
+type = "choice"
+default = "multi-device"
+presentation = "segmented"
+
+[[config.options]]
+value = "multi-device"
+label = "多裝置總覽"
+
+[[config.options]]
+value = "single-device"
+label = "單一裝置"
+
+[[config]]
+key = "multi_device_display_style"
+label = "顯示風格"
+description = "2×2 與 4×2 的排法；較大的尺寸一律以圓環呈現"
+type = "choice"
+default = "bars"
+presentation = "segmented"
+visible_when = { key = "mode", equals = "multi-device" }
+
+[[config.options]]
+value = "bars"
+label = "條列進度"
+
+[[config.options]]
+value = "rings"
+label = "圓環網格"
+
+[[config]]
+key = "include_host_battery"
+label = "顯示本機電池"
+description = "筆電會把本機電池和無線裝置列在一起"
+type = "bool"
+default = "true"
+visible_when = { key = "mode", equals = "multi-device" }
+
+[[config]]
+key = "show_wireless"
+label = "顯示無線裝置電量"
+description = "顯示以藍牙或無線接收器連接的滑鼠、鍵盤、耳機與手把電量"
+type = "bool"
+default = "true"
+visible_when = { key = "mode", equals = "multi-device" }
+
+[[config]]
+key = "target_mode"
+label = "顯示哪部裝置"
+description = "選擇固定顯示的裝置，或自動顯示電量最低的裝置"
+type = "choice"
+default = "auto_lowest"
+presentation = "dropdown"
+visible_when = { key = "mode", equals = "single-device" }
+
+[[config.options]]
+value = "auto_lowest"
+label = "電量最低的裝置"
+
+[[config.options]]
+value = "host"
+label = "本機電池"
+
+[[config.options]]
+value = "slot_1"
+label = "無線裝置 #1"
+
+[[config.options]]
+value = "slot_2"
+label = "無線裝置 #2"
+
+[[config.options]]
+value = "slot_3"
+label = "無線裝置 #3"
+
+[[config]]
+key = "device_keyword"
+label = "依名稱指定裝置（選填）"
+description = "輸入裝置名稱中的關鍵字（例如 AirPods、MX Master）就會優先顯示那部裝置；留空時依上方的選擇"
+type = "text"
+default = ""
+visible_when = { key = "mode", equals = "single-device" }
+
+[[config]]
+key = "single_device_display_style"
+label = "顯示風格"
+description = "以圓環或大數字搭配進度條呈現電量"
+type = "choice"
+default = "ring"
+presentation = "segmented"
+visible_when = { key = "mode", equals = "single-device" }
+
+[[config.options]]
+value = "ring"
+label = "圓環儀表"
+
+[[config.options]]
+value = "horizontal_bar"
+label = "橫式詳情"
+
+[[config]]
+key = "low_battery_warn"
+label = "低電量提醒（%）"
+description = "沒在充電的裝置電量低於或等於這個數值時會變成紅色"
+type = "number"
+default = "15"
+min = 5
+max = 40
+step = 5
+tier = "advanced"
+
+[[config]]
+key = "show_protocol"
+label = "顯示連線方式"
+description = "標示裝置是用藍牙還是無線接收器連線；2×2 與圖示圓環空間有限，不顯示"
+type = "bool"
+default = "false"
+tier = "advanced"
+
+[[actions]]
+id = "copy_report"
+label = "複製裝置電量報告"
+button_label = "複製"
+description = "把目前所有裝置的電量與連線方式複製到剪貼簿"

@@ -1,0 +1,359 @@
+//! 兩種模式的資料、字詞與版面測試；實際排版由宿主的版面稽核檢查。
+
+use deskkit_sdk::{
+    BatterySnapshot, FONT_CAPTION_MIN_DIP, FlatNodeKind, FlatUiNode, FrameContext,
+    MaskedTelemetryBatch, SemanticColor, ThemeMode, Widget, WidgetManifest, WidgetSize,
+    WirelessDeviceBattery, WirelessDeviceKind,
+};
+
+use super::PowerWidget;
+use crate::shared::wrap_name;
+
+const SIZES: [WidgetSize; 4] = [
+    WidgetSize::Small2x2,
+    WidgetSize::Medium4x2,
+    WidgetSize::Large4x4,
+    WidgetSize::XLarge6x4,
+];
+
+const STYLES: [&str; 4] = [
+    "mode = multi-device\nmulti_device_display_style = bars",
+    "mode = multi-device\nmulti_device_display_style = rings",
+    "mode = single-device\nsingle_device_display_style = ring",
+    "mode = single-device\nsingle_device_display_style = horizontal_bar",
+];
+
+fn device(name: &str, percent: u8, charging: bool) -> WirelessDeviceBattery {
+    WirelessDeviceBattery {
+        name: name.to_string(),
+        kind: WirelessDeviceKind::Mouse,
+        percent,
+        charging,
+        protocol: "BLE".to_string(),
+    }
+}
+
+/// `host` 為 `None` 代表沒有電池的桌機（遙測仍會到達）。
+fn batch(host: Option<u8>, wireless: Vec<WirelessDeviceBattery>) -> MaskedTelemetryBatch {
+    MaskedTelemetryBatch {
+        battery: Some(BatterySnapshot {
+            percent: host,
+            ac_powered: host.is_none(),
+            ..BatterySnapshot::default()
+        }),
+        wireless_devices: Some(wireless),
+        ..MaskedTelemetryBatch::default()
+    }
+}
+
+fn widget(config: &str, batch: &MaskedTelemetryBatch) -> PowerWidget {
+    let mut widget = PowerWidget::default();
+    widget.on_init(config).expect("init");
+    widget.on_telemetry(batch);
+    widget
+}
+
+fn flat(widget: &PowerWidget, size: WidgetSize) -> Vec<FlatUiNode> {
+    widget.on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+}
+
+/// 所有看得到的文字（含圓環中央）。
+fn texts(widget: &PowerWidget, size: WidgetSize) -> Vec<String> {
+    flat(widget, size)
+        .into_iter()
+        .filter_map(|n| match n.kind {
+            FlatNodeKind::Text { content, .. } => {
+                Some(content.trim_start_matches("[center]").to_string())
+            }
+            FlatNodeKind::RingGauge { value_text, .. } => Some(value_text),
+            _ => None,
+        })
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn has(widget: &PowerWidget, size: WidgetSize, text: &str) -> bool {
+    texts(widget, size).iter().any(|t| t == text)
+}
+
+fn rings(widget: &PowerWidget, size: WidgetSize) -> Vec<(f32, SemanticColor)> {
+    flat(widget, size)
+        .iter()
+        .filter_map(|n| match &n.kind {
+            FlatNodeKind::RingGauge { ratio, color, .. } => Some((*ratio, *color)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn manifest_matches_the_code() {
+    let manifest = WidgetManifest::from_toml_str(include_str!("../manifest.toml")).expect("toml");
+    assert_eq!(manifest.widget.id, PowerWidget::default().id());
+    let config: Vec<String> = manifest
+        .config
+        .iter()
+        .map(|field| format!("{} = {}", field.key, field.default))
+        .collect();
+    let config = config.join("\n");
+    // Manifest 預設值與程式內建預設值必須畫出相同的卡片
+    let data = batch(
+        Some(80),
+        vec![device("A", 40, false), device("B", 60, true)],
+    );
+    for mode in ["multi-device", "single-device"] {
+        let only_mode = widget(&format!("mode = {mode}"), &data);
+        let all_defaults = widget(&format!("{config}\nmode = {mode}"), &data);
+        for size in SIZES {
+            assert_eq!(flat(&only_mode, size), flat(&all_defaults, size));
+        }
+    }
+}
+
+#[test]
+fn unknown_or_missing_mode_is_the_overview() {
+    let data = batch(Some(80), vec![device("A", 40, false)]);
+    let expected = flat(&widget("mode = multi-device", &data), WidgetSize::Large4x4);
+    for config in ["", "mode = nope"] {
+        assert_eq!(flat(&widget(config, &data), WidgetSize::Large4x4), expected);
+    }
+}
+
+#[test]
+fn switching_modes_leaves_nothing_behind() {
+    let data = batch(
+        Some(80),
+        vec![device("A", 40, false), device("B", 9, false)],
+    );
+    let mut switched = widget("mode = single-device\ndevice_keyword = A", &data);
+    switched
+        .on_config_changed("mode = multi-device")
+        .expect("config");
+    let fresh = widget("mode = multi-device", &data);
+    for size in SIZES {
+        assert_eq!(flat(&switched, size), flat(&fresh, size));
+    }
+    // 只送出其他鍵時維持目前的模式
+    let mut single = widget("mode = single-device", &data);
+    let before = flat(&single, WidgetSize::Small2x2);
+    single
+        .on_config_changed("show_wireless = true")
+        .expect("ok");
+    assert_eq!(flat(&single, WidgetSize::Small2x2), before);
+}
+
+#[test]
+fn every_device_count_keeps_text_readable() {
+    let names = [
+        "羅技 MX Master 3S 無線滑鼠",
+        "WH-1000XM5 無線降噪耳機",
+        "Keychron K3 Pro",
+    ];
+    for count in 0..=10 {
+        let wireless: Vec<_> = (0..count)
+            .map(|i: u8| device(names[usize::from(i) % 3], i * 10, i % 4 == 1))
+            .collect();
+        for host in [None, Some(55)] {
+            let data = batch(host, wireless.clone());
+            for style in STYLES {
+                let widget = widget(style, &data);
+                for size in SIZES {
+                    for node in flat(&widget, size) {
+                        if let FlatNodeKind::Text { content, size, .. } = node.kind {
+                            assert!(size >= FONT_CAPTION_MIN_DIP, "{content} {size}");
+                            assert!(!content.ends_with('…'), "{content}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn overflow_is_always_counted() {
+    let wireless: Vec<_> = (0..9)
+        .map(|i| device(&format!("D{i}"), 20 + i, false))
+        .collect();
+    let widget = widget("", &batch(Some(90), wireless));
+    for (size, hidden) in SIZES.into_iter().zip([8, 6, 5, 2]) {
+        assert!(has(&widget, size, &format!("另有 {hidden} 台")), "{size:?}");
+        // 電量最低的一定看得到
+        assert!(has(&widget, size, "20%"), "{size:?}");
+    }
+    // 放得下時不寫
+    let few = self::widget("", &batch(None, vec![device("A", 1, false)]));
+    assert!(
+        !texts(&few, WidgetSize::Medium4x2)
+            .iter()
+            .any(|t| t.starts_with("另有"))
+    );
+}
+
+#[test]
+fn large_list_shows_the_fifth_device_percent() {
+    let wireless: Vec<_> = (0..5)
+        .map(|i| device(&format!("D{i}"), 50 + i, false))
+        .collect();
+    let widget = widget("", &batch(None, wireless));
+    assert_eq!(rings(&widget, WidgetSize::Large4x4).len(), 4);
+    assert!(has(&widget, WidgetSize::Large4x4, "54%"));
+}
+
+#[test]
+fn loading_differs_from_a_desktop_without_devices() {
+    for style in STYLES {
+        let loading = PowerWidget::default();
+        assert!(has(&loading, WidgetSize::Small2x2, "等待資料"));
+        let desktop = widget(style, &batch(None, Vec::new()));
+        for size in SIZES {
+            assert!(has(&desktop, size, "沒有可顯示的裝置"), "{style} {size:?}");
+            assert!(!has(&desktop, size, "等待資料"));
+        }
+    }
+    // 桌機接上無線裝置後正常顯示
+    let desktop = widget("", &batch(None, vec![device("A", 40, false)]));
+    assert!(has(&desktop, WidgetSize::Medium4x2, "40%"));
+}
+
+#[test]
+fn turning_everything_off_points_to_settings() {
+    let data = batch(Some(50), vec![device("A", 40, false)]);
+    let widget = widget("include_host_battery = false\nshow_wireless = false", &data);
+    assert!(has(&widget, WidgetSize::Large4x4, "沒有選擇裝置"));
+}
+
+#[test]
+fn colours_follow_the_threshold_and_charging() {
+    let color = |percent, charging, config: &str| {
+        let data = batch(None, vec![device("A", percent, charging)]);
+        rings(
+            &widget(&format!("mode = single-device\n{config}"), &data),
+            WidgetSize::Small2x2,
+        )[0]
+        .1
+    };
+    assert_eq!(color(15, false, ""), SemanticColor::Danger);
+    assert_eq!(color(16, false, ""), SemanticColor::Warning);
+    assert_eq!(color(31, false, ""), SemanticColor::Success);
+    assert_eq!(color(5, true, ""), SemanticColor::Success);
+    assert_eq!(
+        color(35, false, "low_battery_warn = 40"),
+        SemanticColor::Danger
+    );
+    // 超出範圍的值收斂到 5–40
+    assert_eq!(
+        color(41, false, "low_battery_warn = 90"),
+        SemanticColor::Success
+    );
+}
+
+#[test]
+fn status_words_match_the_state() {
+    let mut data = batch(
+        Some(80),
+        vec![device("A", 100, true), device("B", 9, false)],
+    );
+    if let Some(battery) = data.battery.as_mut() {
+        battery.remaining_secs = Some(3 * 3600 + 5 * 60);
+    }
+    data.wireless_devices
+        .get_or_insert_default()
+        .extend([device("C", 60, false), device("D", 60, true)]);
+    let words = texts(&widget("", &data), WidgetSize::Large4x4);
+    for word in ["已充飽", "電量偏低", "已連線", "充電中", "剩餘 3 小時 5 分"] {
+        assert!(words.iter().any(|w| w == word), "{word}");
+    }
+    let shown = widget("show_protocol = true", &data);
+    assert!(has(&shown, WidgetSize::Large4x4, "藍牙 · 電量偏低"));
+}
+
+#[test]
+fn target_selection_and_keyword() {
+    let data = batch(
+        Some(70),
+        vec![
+            device("MX Master", 50, false),
+            device("AirPods", 8, true),
+            device("K3", 30, false),
+        ],
+    );
+    let title = |config: &str| {
+        texts(
+            &widget(&format!("mode = single-device\n{config}"), &data),
+            WidgetSize::Small2x2,
+        )[0]
+        .clone()
+    };
+    // 充電中的裝置排在未充電之後
+    assert_eq!(title(""), "K3");
+    assert_eq!(title("target_mode = host"), "本機");
+    assert_eq!(title("target_mode = slot_1"), "MX Master");
+    assert_eq!(title("target_mode = slot_2"), "AirPods");
+    assert_eq!(
+        title("target_mode = host\ndevice_keyword = airpods"),
+        "AirPods"
+    );
+    assert_eq!(title("target_mode = host\ndevice_keyword = none"), "本機");
+}
+
+#[test]
+fn missing_targets_explain_themselves() {
+    let data = batch(None, vec![device("A", 50, false)]);
+    let shows = |config: &str, text: &str| {
+        let widget = widget(&format!("mode = single-device\n{config}"), &data);
+        SIZES.into_iter().all(|size| has(&widget, size, text))
+    };
+    assert!(shows("target_mode = host", "未偵測到電池"));
+    assert!(shows("target_mode = slot_3", "找不到 第 3 台裝置"));
+    assert!(shows(
+        "target_mode = slot_3\ndevice_keyword = Buds",
+        "找不到 Buds"
+    ));
+}
+
+#[test]
+fn host_facts_appear_only_when_reported() {
+    let mut data = batch(Some(80), Vec::new());
+    let config = "mode = single-device\ntarget_mode = host";
+    let bare = texts(&widget(config, &data), WidgetSize::Large4x4);
+    assert!(!bare.iter().any(|t| t == "電池健康度" || t == "剩餘時間"));
+    if let Some(battery) = data.battery.as_mut() {
+        battery.health_pct = Some(92);
+        battery.cycle_count = Some(214);
+    }
+    let full = widget(config, &data);
+    assert!(has(&full, WidgetSize::Large4x4, "92%"));
+    assert!(has(&full, WidgetSize::Large4x4, "214 次"));
+}
+
+#[test]
+fn telemetry_redraws_only_on_visible_changes() {
+    let mut data = batch(Some(80), vec![device("A", 50, false)]);
+    if let Some(battery) = data.battery.as_mut() {
+        battery.remaining_secs = Some(600);
+    }
+    let mut widget = widget("", &data);
+    assert!(!widget.on_telemetry(&data));
+    if let Some(battery) = data.battery.as_mut() {
+        battery.remaining_secs = Some(630);
+    }
+    assert!(!widget.on_telemetry(&data));
+    if let Some(battery) = data.battery.as_mut() {
+        battery.remaining_secs = Some(660);
+    }
+    assert!(widget.on_telemetry(&data));
+    // 桌機的首筆資料沒有電量，仍要離開載入畫面
+    assert!(PowerWidget::default().on_telemetry(&batch(None, Vec::new())));
+}
+
+#[test]
+fn long_names_wrap_at_spaces() {
+    assert_eq!(wrap_name("Keychron K3 Pro", 13.0, 107.0).len(), 1);
+    assert_eq!(
+        wrap_name("WH-1000XM5 無線降噪耳機", 13.0, 128.0),
+        ["WH-1000XM5", "無線降噪耳機"]
+    );
+    // 沒有空白可斷時維持一行，由引擎省略
+    assert_eq!(wrap_name("超級長的藍牙裝置名稱測試", 13.0, 100.0).len(), 1);
+}
