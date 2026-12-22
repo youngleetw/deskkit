@@ -1,7 +1,7 @@
 //! 官方整合小工具：磁碟與網路（磁碟活動、儲存空間、網路狀態）。
 //!
-//! 三種模式各自保存狀態並持續接收遙測，因此切換模式後走勢立即可用，也不會混入其他模式的資料；
-//! 只有目前模式的變化會要求重繪。
+//! 宿主只採集目前模式需要的頻道，小工具也只處理目前模式的資料。切換模式時清空新模式的即時資料，
+//! 由宿主隨即重新採集的第一筆批次補上，不會顯示上次離開時的舊數值。
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
@@ -49,6 +49,8 @@ pub struct IoNetworkWidget {
     disk_io: DiskIo,
     disk_space: DiskSpace,
     network: Network,
+    /// 最近一筆批次的時間：宿主在同一次呼叫中先送 `on_telemetry` 再送沒有時間戳的 `on_performance`
+    batch_ms: u64,
 }
 
 impl IoNetworkWidget {
@@ -59,7 +61,15 @@ impl IoNetworkWidget {
         for (key, value) in config.lines().filter_map(|line| line.split_once('=')) {
             let (key, value) = (key.trim(), value.trim().trim_matches('"'));
             if key == "mode" {
-                self.mode = Mode::parse(value);
+                let mode = Mode::parse(value);
+                if mode != self.mode {
+                    self.mode = mode;
+                    match mode {
+                        Mode::DiskIo => self.disk_io.reset_live(),
+                        Mode::DiskSpace => self.disk_space.reset_live(),
+                        Mode::Network => self.network.reset_live(),
+                    }
+                }
             }
             self.disk_io.configure(key, value);
             self.disk_space.configure(key, value);
@@ -85,17 +95,17 @@ impl Widget for IoNetworkWidget {
     }
 
     fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
-        let disk_space = self.disk_space.on_telemetry(batch);
-        let network = self.network.on_telemetry(batch);
+        self.batch_ms = batch.timestamp_ms;
         match self.mode {
+            // 磁碟活動的資料隨 `on_performance` 送達
             Mode::DiskIo => false,
-            Mode::DiskSpace => disk_space,
-            Mode::Network => network,
+            Mode::DiskSpace => self.disk_space.on_telemetry(batch),
+            Mode::Network => self.network.on_telemetry(batch),
         }
     }
 
     fn on_performance(&mut self, batch: &PerformanceBatch) -> bool {
-        self.disk_io.on_performance(batch) && self.mode == Mode::DiskIo
+        self.mode == Mode::DiskIo && self.disk_io.on_performance(batch, self.batch_ms)
     }
 
     fn on_action(&mut self, action_id: &str) -> bool {

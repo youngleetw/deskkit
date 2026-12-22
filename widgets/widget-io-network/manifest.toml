@@ -19,6 +19,11 @@ network_http = []
 filesystem = "none"
 clipboard_write = true
 
+[permissions.telemetry_by_mode]
+disk-io = ["disk.io"]
+disk-space = ["disk.space"]
+network = ["network.throughput", "network.interfaces", "network.wifi", "network.latency"]
+
 [refresh]
 mode = "telemetry_push"
 preferred_interval_ms = 1000
@@ -149,6 +154,7 @@ visible_when = { key = "mode", equals = "disk-io" }
 
 [[actions]]
 id = "toggle_metric"
+visible_when = { key = "mode", equals = "disk-space" }
 mirrors_setting = "show_free"
 label = "切換已用／剩餘空間"
 button_label = "切換"
@@ -156,6 +162,7 @@ description = "在剩餘空間與已使用空間之間切換"
 
 [[actions]]
 id = "cycle_disk_space_style"
+visible_when = { key = "mode", equals = "disk-space" }
 mirrors_setting = "disk_space_display_style"
 label = "切換儲存空間的顯示風格"
 button_label = "切換"
@@ -163,6 +170,7 @@ description = "在圓環、條狀清單與極簡格狀之間輪替"
 
 [[actions]]
 id = "cycle_network_style"
+visible_when = { key = "mode", equals = "network" }
 mirrors_setting = "network_display_style"
 label = "切換網路狀態的顯示風格"
 button_label = "切換"
@@ -170,6 +178,7 @@ description = "在雙線走勢、分欄速度與統計摘要之間輪替"
 
 [[actions]]
 id = "toggle_unit"
+visible_when = { key = "mode", equals = "network" }
 mirrors_setting = "decimal_bits"
 label = "切換速度單位（MB/s ↔ Mbps）"
 button_label = "切換"
@@ -177,12 +186,14 @@ description = "在 MB/s 與 Mbps 之間切換"
 
 [[actions]]
 id = "next_drive"
+visible_when = { key = "mode", equals = "disk-space" }
 label = "切換儲存空間的磁碟"
 button_label = "切換"
 description = "2×2 儲存空間卡片有多個磁碟時，換到下一個"
 
 [[actions]]
 id = "copy_ip"
+visible_when = { key = "mode", equals = "network" }
 label = "複製這台電腦的 IP"
 button_label = "複製"
 description = "網路狀態模式：把目前使用中網路的 IPv4 位址複製到剪貼簿"
