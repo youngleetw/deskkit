@@ -1,0 +1,541 @@
+//! 時間進度模式：今天、本週、本月、今年各自過了多少。
+//!
+//! 只在畫面上的整數百分比或剩餘時間改變時才重繪。
+
+use deskkit_sdk::time::{LocalDateTime, config_pairs, days_in_month, is_leap_year};
+use deskkit_sdk::{CARD_GAP_COMPACT_DIP, ConfigMemory, SemanticColor, UiNode, WidgetSize};
+
+use crate::shared::{Env, caption, card, card_row, hstack, is_on, text, title, vstack};
+
+const DAY_SECS: u64 = 86_400;
+
+/// 可被卡片動作改變的設定鍵（見 [`ConfigMemory`]）。
+const ACTION_MIRRORED_KEYS: &[&str] = &["progress_display_style"];
+
+/// 時間範圍。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Day,
+    Week,
+    Month,
+    Year,
+}
+
+const ALL_SCOPES: [Scope; 4] = [Scope::Day, Scope::Week, Scope::Month, Scope::Year];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Style {
+    Bars,
+    Rings,
+}
+
+/// 單一時間範圍目前的進度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScopeProgress {
+    elapsed_secs: u64,
+    total_secs: u64,
+}
+
+impl ScopeProgress {
+    fn ratio(self) -> f32 {
+        if self.total_secs == 0 {
+            return 0.0;
+        }
+        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+        let ratio = (self.elapsed_secs as f64 / self.total_secs as f64) as f32;
+        ratio.clamp(0.0, 1.0)
+    }
+
+    /// 四捨五入的整數百分比；0% 與 100% 只出現在範圍的確切起點與終點。
+    fn percent(self) -> u64 {
+        if self.total_secs == 0 || self.elapsed_secs == 0 {
+            return 0;
+        }
+        if self.elapsed_secs >= self.total_secs {
+            return 100;
+        }
+        let rounded = (self.elapsed_secs * 200 + self.total_secs) / (self.total_secs * 2);
+        rounded.clamp(1, 99)
+    }
+
+    const fn remaining_secs(self) -> u64 {
+        self.total_secs.saturating_sub(self.elapsed_secs)
+    }
+}
+
+impl Scope {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Day => "今天",
+            Self::Week => "本週",
+            Self::Month => "本月",
+            Self::Year => "今年",
+        }
+    }
+
+    fn progress(self, now: &LocalDateTime, week_starts_monday: bool) -> ScopeProgress {
+        let (days_before, total_days) = match self {
+            Self::Day => (0, 1),
+            Self::Week => {
+                let index = if week_starts_monday {
+                    now.weekday
+                } else {
+                    (now.weekday + 1) % 7
+                };
+                (u64::from(index), 7)
+            }
+            Self::Month => (
+                u64::from(now.day.saturating_sub(1)),
+                u64::from(days_in_month(now.year, now.month)),
+            ),
+            Self::Year => (
+                u64::from(now.day_of_year().saturating_sub(1)),
+                if is_leap_year(now.year) { 366 } else { 365 },
+            ),
+        };
+        ScopeProgress {
+            elapsed_secs: days_before * DAY_SECS + u64::from(now.seconds_of_day()),
+            total_secs: total_days * DAY_SECS,
+        }
+    }
+
+    /// 剩餘時間：今天以小時計，其餘以天計；不足一個單位時改用下一級單位。
+    fn remaining(self, progress: ScopeProgress) -> (u64, &'static str) {
+        let secs = progress.remaining_secs();
+        if self != Self::Day && secs >= DAY_SECS {
+            (secs / DAY_SECS, "天")
+        } else if secs >= 3_600 {
+            (secs / 3_600, "小時")
+        } else {
+            ((secs / 60).max(1), "分鐘")
+        }
+    }
+
+    fn remaining_text(self, progress: ScopeProgress) -> String {
+        let (amount, unit) = self.remaining(progress);
+        format!("還剩 {amount} {unit}")
+    }
+}
+
+/// 畫面上會變動的數字：每個範圍的百分比與剩餘時間。
+type Signature = [(u64, (u64, &'static str)); 4];
+
+/// 時間進度模式的狀態。
+#[derive(Debug)]
+pub(crate) struct Progress {
+    memory: ConfigMemory,
+    style: Style,
+    focus: Scope,
+    week_starts_monday: bool,
+    last_signature: Option<Signature>,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self {
+            memory: ConfigMemory::default(),
+            style: Style::Bars,
+            focus: Scope::Year,
+            week_starts_monday: false,
+            last_signature: None,
+        }
+    }
+}
+
+impl Progress {
+    pub(crate) fn configure(&mut self, config: &str) {
+        let config = self.memory.changed_only(config, ACTION_MIRRORED_KEYS);
+        for (key, value) in config_pairs(&config) {
+            match key {
+                "progress_display_style" => {
+                    self.style = if value == "rings" {
+                        Style::Rings
+                    } else {
+                        Style::Bars
+                    };
+                }
+                "focus_scope" => {
+                    self.focus = match value {
+                        "day" => Scope::Day,
+                        "week" => Scope::Week,
+                        "month" => Scope::Month,
+                        _ => Scope::Year,
+                    };
+                }
+                "start_monday" => self.week_starts_monday = is_on(value),
+                _ => {}
+            }
+        }
+        self.last_signature = None;
+    }
+
+    pub(crate) const fn cycle_style(&mut self) -> bool {
+        self.style = match self.style {
+            Style::Bars => Style::Rings,
+            Style::Rings => Style::Bars,
+        };
+        true
+    }
+
+    pub(crate) fn wakeup(&mut self, env: Env) -> bool {
+        let now = LocalDateTime::from_unix_ms(env.now_ms, env.offset_minutes);
+        let signature = Some(ALL_SCOPES.map(|scope| {
+            let progress = self.of(scope, &now);
+            (progress.percent(), scope.remaining(progress))
+        }));
+        let changed = self.last_signature != signature;
+        self.last_signature = signature;
+        changed
+    }
+
+    fn of(&self, scope: Scope, now: &LocalDateTime) -> ScopeProgress {
+        scope.progress(now, self.week_starts_monday)
+    }
+
+    pub(crate) fn render(&self, size: WidgetSize, env: Env) -> UiNode {
+        let now = LocalDateTime::from_unix_ms(env.now_ms, env.offset_minutes);
+        match (size, self.style) {
+            (WidgetSize::Small2x2, _) => self.render_small(&now),
+            (WidgetSize::Medium4x2, Style::Bars) => self.render_medium_bars(&now),
+            (WidgetSize::Medium4x2, Style::Rings) => card_row(12.0, self.rings(&now, &ALL_SCOPES)),
+            (WidgetSize::Large4x4, Style::Bars) => self.render_large_bars(&now),
+            (WidgetSize::Large4x4, Style::Rings) => card(
+                CARD_GAP_COMPACT_DIP,
+                vec![
+                    header(&now),
+                    hstack(12.0, self.rings(&now, &ALL_SCOPES[..2])),
+                    hstack(12.0, self.rings(&now, &ALL_SCOPES[2..])),
+                ],
+            ),
+            (WidgetSize::XLarge6x4, Style::Bars) => self.render_xlarge_bars(&now),
+            (WidgetSize::XLarge6x4, Style::Rings) => self.render_xlarge_rings(&now),
+        }
+    }
+
+    fn number(progress: ScopeProgress, size: f32) -> UiNode {
+        text(
+            format!("{}%", progress.percent()),
+            size,
+            500,
+            SemanticColor::Primary,
+        )
+    }
+
+    /// 主要範圍的粗條：不帶標籤，上方配大數字。
+    fn focus_bar(progress: ScopeProgress) -> UiNode {
+        UiNode::ProgressBar {
+            label: String::new(),
+            ratio: progress.ratio(),
+            value_text: String::new(),
+            color: SemanticColor::Accent,
+        }
+    }
+
+    /// 其餘範圍的細條：帶標籤與百分比。
+    fn secondary_bar(scope: Scope, progress: ScopeProgress) -> UiNode {
+        UiNode::ProgressBar {
+            label: scope.label().to_string(),
+            ratio: progress.ratio(),
+            value_text: format!("{}%", progress.percent()),
+            color: SemanticColor::Accent,
+        }
+    }
+
+    fn ring(label: &str, progress: ScopeProgress) -> UiNode {
+        UiNode::RingGauge {
+            label: label.to_string(),
+            ratio: progress.ratio(),
+            value_text: format!("{}%", progress.percent()),
+            color: SemanticColor::Accent,
+        }
+    }
+
+    fn rings(&self, now: &LocalDateTime, scopes: &[Scope]) -> Vec<UiNode> {
+        scopes
+            .iter()
+            .map(|&scope| Self::ring(scope.label(), self.of(scope, now)))
+            .collect()
+    }
+
+    fn others(&self) -> impl Iterator<Item = Scope> + '_ {
+        ALL_SCOPES.into_iter().filter(|&scope| scope != self.focus)
+    }
+
+    fn render_small(&self, now: &LocalDateTime) -> UiNode {
+        let progress = self.of(self.focus, now);
+        let remaining = self.focus.remaining_text(progress);
+        card(
+            4.0,
+            match self.style {
+                Style::Rings => vec![
+                    title(self.focus.label()),
+                    Self::ring("", progress),
+                    caption(format!("[center]{remaining}")),
+                ],
+                Style::Bars => vec![
+                    title(self.focus.label()),
+                    Self::number(progress, 40.0),
+                    caption(remaining),
+                    UiNode::Spacer,
+                    Self::focus_bar(progress),
+                ],
+            },
+        )
+    }
+
+    fn render_medium_bars(&self, now: &LocalDateTime) -> UiNode {
+        let progress = self.of(self.focus, now);
+        let left = vstack(
+            2.0,
+            vec![
+                title(self.focus.label()),
+                Self::number(progress, 40.0),
+                caption(self.focus.remaining_text(progress)),
+                UiNode::Spacer,
+                Self::focus_bar(progress),
+            ],
+        );
+        // 右欄三列上下撐滿。帶標籤細條的條底距列底 3 DIP、左欄粗條 4 DIP：欄底墊 1 DIP 對齊
+        let mut right = Vec::with_capacity(6);
+        for scope in self.others() {
+            if !right.is_empty() {
+                right.push(UiNode::Spacer);
+            }
+            right.push(Self::secondary_bar(scope, self.of(scope, now)));
+        }
+        right.push(UiNode::HStack {
+            gap: 0.0,
+            padding: 0.5,
+            children: Vec::new(),
+        });
+        card_row(
+            20.0,
+            vec![
+                left.with_flex_share(1.0),
+                vstack(0.0, right).with_flex_share(1.0),
+            ],
+        )
+    }
+
+    fn render_large_bars(&self, now: &LocalDateTime) -> UiNode {
+        let progress = self.of(self.focus, now);
+        let mut children = vec![
+            header(now),
+            Self::number(progress, 56.0),
+            caption(format!(
+                "{}已過 · {}",
+                self.focus.label(),
+                self.focus.remaining_text(progress)
+            )),
+            Self::focus_bar(progress),
+        ];
+        for scope in self.others() {
+            children.push(UiNode::Spacer);
+            children.push(Self::secondary_bar(scope, self.of(scope, now)));
+        }
+        card(CARD_GAP_COMPACT_DIP, children)
+    }
+
+    /// 6×4 長條：左為主要範圍的大字，右為其餘三個範圍與各自的剩餘時間。
+    fn render_xlarge_bars(&self, now: &LocalDateTime) -> UiNode {
+        let progress = self.of(self.focus, now);
+        let left = vstack(
+            4.0,
+            vec![
+                title(self.focus.label()),
+                UiNode::Spacer,
+                Self::number(progress, 88.0),
+                text(
+                    self.focus.remaining_text(progress),
+                    15.0,
+                    500,
+                    SemanticColor::Secondary,
+                ),
+                UiNode::Spacer,
+                Self::focus_bar(progress),
+            ],
+        );
+        let mut right = vec![caption(date_text(now))];
+        for scope in self.others() {
+            let progress = self.of(scope, now);
+            right.push(UiNode::Spacer);
+            right.push(Self::secondary_bar(scope, progress));
+            right.push(caption(scope.remaining_text(progress)));
+        }
+        card_row(
+            32.0,
+            vec![
+                left.with_flex_share(1.0),
+                vstack(4.0, right).with_flex_share(1.0),
+            ],
+        )
+    }
+
+    /// 6×4 圓環：主要範圍一個大環，其餘三個在右側各配剩餘時間。
+    fn render_xlarge_rings(&self, now: &LocalDateTime) -> UiNode {
+        let focus = self.of(self.focus, now);
+        let mut right = Vec::with_capacity(3);
+        for scope in self.others() {
+            let progress = self.of(scope, now);
+            right.push(hstack(
+                16.0,
+                vec![
+                    Self::ring("", progress).with_width(80.0),
+                    vstack(
+                        2.0,
+                        vec![
+                            text(scope.label(), 15.0, 600, SemanticColor::Primary),
+                            caption(scope.remaining_text(progress)),
+                        ],
+                    ),
+                ],
+            ));
+        }
+        card_row(
+            28.0,
+            vec![
+                vstack(
+                    8.0,
+                    vec![
+                        header(now),
+                        Self::ring("", focus).with_value_font_size(52.0),
+                        text(
+                            format!(
+                                "[center]{} · {}",
+                                self.focus.label(),
+                                self.focus.remaining_text(focus)
+                            ),
+                            FOCUS_CAPTION_DIP,
+                            500,
+                            SemanticColor::Secondary,
+                        ),
+                    ],
+                )
+                .with_flex_share(3.0),
+                vstack(12.0, right).with_flex_share(2.0),
+            ],
+        )
+    }
+}
+
+/// 6×4 大圓環下方說明的字級 (DIP)。
+const FOCUS_CAPTION_DIP: f32 = 14.0;
+
+fn date_text(now: &LocalDateTime) -> String {
+    format!("{} 月 {} 日", now.month, now.day)
+}
+
+fn header(now: &LocalDateTime) -> UiNode {
+    hstack(
+        CARD_GAP_COMPACT_DIP,
+        vec![title("時間進度"), UiNode::Spacer, caption(date_text(now))],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::visible_texts;
+
+    /// 2026-12-10（週四）18:00 台北時間。
+    const NOW_MS: u64 = (20_797 * 86_400 + 10 * 3_600) * 1_000;
+
+    fn env(now_ms: u64) -> Env {
+        Env {
+            now_ms,
+            offset_minutes: 480,
+        }
+    }
+
+    fn widget(config: &str) -> Progress {
+        let mut w = Progress::default();
+        w.configure(config);
+        assert!(w.wakeup(env(NOW_MS)));
+        w
+    }
+
+    fn now(now_ms: u64) -> LocalDateTime {
+        LocalDateTime::from_unix_ms(now_ms, 480)
+    }
+
+    #[test]
+    fn computes_each_scope_from_local_time() {
+        let w = widget("");
+        let at = now(NOW_MS);
+        assert_eq!(
+            ALL_SCOPES.map(|s| w.of(s, &at).percent()),
+            // 今天 18/24；週日起算 4.75/7；9.75/31；343.75/365
+            [75, 68, 31, 94]
+        );
+        let monday_first = widget("start_monday = true");
+        assert_eq!(monday_first.of(Scope::Week, &at).percent(), 54);
+        // 週日 00:00 是「本週 0%」；週一起算時已過 6/7
+        let sunday = now(NOW_MS + (2 * 86_400 + 6 * 3_600) * 1_000);
+        assert_eq!(w.of(Scope::Week, &sunday).percent(), 0);
+        assert_eq!(monday_first.of(Scope::Week, &sunday).percent(), 86);
+    }
+
+    #[test]
+    fn percent_rounds_but_never_shows_the_end_points_early() {
+        let p = |elapsed_secs: u64, total_secs: u64| {
+            ScopeProgress {
+                elapsed_secs,
+                total_secs,
+            }
+            .percent()
+        };
+        assert_eq!((p(2, 3), p(505, 1_000), p(314, 1_000)), (67, 51, 31));
+        assert_eq!((p(996, 1_000), p(1_000, 1_000)), (99, 100));
+        assert_eq!((p(3, 1_000), p(0, 1_000), p(5, 0)), (1, 0, 0));
+    }
+
+    #[test]
+    fn describes_remaining_time_in_natural_units() {
+        let w = widget("");
+        let at = now(NOW_MS);
+        assert_eq!(
+            ALL_SCOPES.map(|s| s.remaining_text(w.of(s, &at))),
+            ["還剩 6 小時", "還剩 2 天", "還剩 21 天", "還剩 21 天"]
+        );
+        let last = ScopeProgress {
+            elapsed_secs: 365 * DAY_SECS - 90,
+            total_secs: 365 * DAY_SECS,
+        };
+        assert_eq!(Scope::Year.remaining_text(last), "還剩 1 分鐘");
+    }
+
+    #[test]
+    fn every_size_and_style_shows_the_focus_and_the_other_scopes() {
+        for style in ["bars", "rings"] {
+            let w = widget(&format!(
+                "progress_display_style = {style}\nfocus_scope = month"
+            ));
+            let small = visible_texts(&w.render(WidgetSize::Small2x2, env(NOW_MS)));
+            assert_eq!(small[0], "本月");
+            assert_eq!(small[1], "31%");
+            assert!(small[2].ends_with("還剩 21 天"));
+            for size in [
+                WidgetSize::Medium4x2,
+                WidgetSize::Large4x4,
+                WidgetSize::XLarge6x4,
+            ] {
+                let all = visible_texts(&w.render(size, env(NOW_MS))).join("|");
+                for expected in ["今天", "75%", "本週", "68%", "本月", "31%", "今年", "94%"]
+                {
+                    assert!(all.contains(expected), "{style} {size:?}: {all}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn redraws_only_when_a_visible_number_changes() {
+        let mut w = widget("");
+        // 18:00 過後一分鐘，「還剩 6 小時」變成「還剩 5 小時」
+        assert!(w.wakeup(env(NOW_MS + 60_000)));
+        assert!(!w.wakeup(env(NOW_MS + 120_000)));
+        assert!(w.wakeup(env(NOW_MS + 15 * 60_000)));
+        w.configure("progress_display_style = rings");
+        assert!(w.wakeup(env(NOW_MS + 15 * 60_000 + 1_000)));
+    }
+}
