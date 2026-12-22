@@ -1,0 +1,427 @@
+//! 處理序排行：最耗處理器或記憶體的應用程式（同名處理序由宿主合併）。
+
+use deskkit_sdk::{
+    MemoryDetailSnapshot, PerformanceBatch, ProcessSample, SemanticColor, UiNode, WidgetSize,
+};
+
+use crate::shared::{
+    LABEL_SIZE, WAITING, caption, card, empty_card, fixed_column, flex_column, format_bytes,
+    format_pair, hero, meter, number, row, split_card, spread, stack, text, title,
+};
+
+/// 處理器用量的警示起點（%）。
+const CPU_WARNING_PCT: f32 = 50.0;
+const CPU_DANGER_PCT: f32 = 80.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortBy {
+    Cpu,
+    Memory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Style {
+    List,
+    Bars,
+}
+
+/// 處理序排行模式的狀態。
+#[derive(Debug)]
+pub struct Processes {
+    sort_by: SortBy,
+    style: Style,
+    top_cpu: Vec<ProcessSample>,
+    top_memory: Vec<ProcessSample>,
+    process_count: u32,
+    thread_count: u32,
+    memory_detail: Option<MemoryDetailSnapshot>,
+}
+
+impl Default for Processes {
+    fn default() -> Self {
+        Self {
+            sort_by: SortBy::Cpu,
+            style: Style::List,
+            top_cpu: Vec::new(),
+            top_memory: Vec::new(),
+            process_count: 0,
+            thread_count: 0,
+            memory_detail: None,
+        }
+    }
+}
+
+/// 處理器佔用：低於 10% 保留一位小數；極低時寫「<0.1%」，不寫成像是閒置的 0.0%。
+fn format_cpu(pct: f32) -> String {
+    if pct < 0.05 {
+        "<0.1%".to_string()
+    } else if pct >= 9.95 {
+        format!("{pct:.0}%")
+    } else {
+        format!("{pct:.1}%")
+    }
+}
+
+/// 整數加上千分位分隔符（`1931` → `1,931`）。
+fn group_thousands(value: u32) -> String {
+    let digits = value.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn value_text(sort: SortBy, entry: &ProcessSample) -> String {
+    match sort {
+        SortBy::Cpu => format_cpu(entry.cpu_pct),
+        SortBy::Memory => format_bytes(entry.memory_bytes),
+    }
+}
+
+fn load_color(sort: SortBy, entry: &ProcessSample, normal: SemanticColor) -> SemanticColor {
+    match sort {
+        SortBy::Cpu if entry.cpu_pct >= CPU_DANGER_PCT => SemanticColor::Danger,
+        SortBy::Cpu if entry.cpu_pct >= CPU_WARNING_PCT => SemanticColor::Warning,
+        _ => normal,
+    }
+}
+
+/// 焦點大數字：容量的單位以較小的次要色字貼齊數字基線。
+fn hero_value(sort: SortBy, entry: &ProcessSample, size: f32) -> UiNode {
+    let value = value_text(sort, entry);
+    let color = load_color(sort, entry, SemanticColor::Primary);
+    let Some((digits, unit)) = value.split_once(' ') else {
+        return hero(value, size, color);
+    };
+    let plain = |content: &str, size: f32| UiNode::Text {
+        content: content.to_string(),
+        size,
+        weight: 500,
+        color: SemanticColor::Secondary,
+        tabular_nums: false,
+        ellipsis: false,
+    };
+    // 橫列只能垂直置中：單位上方墊一個空白文字，把單位往下推到數字基線
+    row(
+        4.0,
+        vec![
+            hero(digits, size, color),
+            stack(
+                0.0,
+                vec![
+                    plain("", size * 0.346),
+                    plain(unit, (size * 0.45).round().max(12.0)),
+                ],
+            ),
+        ],
+    )
+}
+
+/// 名稱與同名處理序數量（`chrome ×23`）；只有一個時只寫名稱。
+fn name_parts(entry: &ProcessSample, size: f32, weight: u16) -> Vec<UiNode> {
+    let mut parts = vec![UiNode::Text {
+        content: entry.name.clone(),
+        size,
+        weight,
+        color: SemanticColor::Primary,
+        tabular_nums: false,
+        ellipsis: true,
+    }];
+    if entry.instances > 1 {
+        parts.push(number(
+            format!("×{}", entry.instances),
+            LABEL_SIZE,
+            400,
+            SemanticColor::Tertiary,
+        ));
+    }
+    parts
+}
+
+fn list_row(sort: SortBy, entry: &ProcessSample, size: f32, show_instances: bool) -> UiNode {
+    let mut children = name_parts(entry, size, 400);
+    if !show_instances {
+        children.truncate(1);
+    }
+    children.push(UiNode::Spacer);
+    children.push(number(
+        value_text(sort, entry),
+        size,
+        500,
+        SemanticColor::Secondary,
+    ));
+    row(6.0, children)
+}
+
+impl Processes {
+    /// 套用一筆設定。
+    pub fn apply(&mut self, key: &str, value: &str) {
+        match key {
+            "sort_by" => {
+                self.sort_by = if value == "memory" {
+                    SortBy::Memory
+                } else {
+                    SortBy::Cpu
+                };
+            }
+            "processes_display_style" => {
+                self.style = if value == "bars" {
+                    Style::Bars
+                } else {
+                    Style::List
+                };
+            }
+            _ => {}
+        }
+    }
+
+    /// 執行卡片動作；回傳是否已處理。
+    pub fn action(&mut self, action_id: &str) -> bool {
+        if action_id != "toggle_sort" {
+            return false;
+        }
+        self.sort_by = match self.sort_by {
+            SortBy::Cpu => SortBy::Memory,
+            SortBy::Memory => SortBy::Cpu,
+        };
+        true
+    }
+
+    /// 收下一筆進階效能資料。
+    pub fn performance(&mut self, batch: &PerformanceBatch) {
+        if let Some(processes) = &batch.processes {
+            // 剛啟動還沒有前次基線時處理器榜單為空：保留前一份，不閃成空白
+            if !processes.top_cpu.is_empty() {
+                self.top_cpu.clone_from(&processes.top_cpu);
+            }
+            self.top_memory.clone_from(&processes.top_memory);
+            self.process_count = processes.process_count;
+            self.thread_count = processes.thread_count;
+        }
+        if let Some(detail) = &batch.memory_detail {
+            self.memory_detail = Some(detail.clone());
+        }
+    }
+
+    /// 排行項目；處理器數值無效的樣本不列出。
+    fn entries(&self, sort: SortBy) -> Vec<&ProcessSample> {
+        match sort {
+            SortBy::Cpu => self
+                .top_cpu
+                .iter()
+                .filter(|e| e.cpu_pct.is_finite())
+                .collect(),
+            SortBy::Memory => self.top_memory.iter().collect(),
+        }
+    }
+
+    const fn heading(sort: SortBy) -> &'static str {
+        match sort {
+            SortBy::Cpu => "最耗處理器",
+            SortBy::Memory => "最耗記憶體",
+        }
+    }
+
+    /// 前 `count` 名的比例橫條：處理器以 100% 為全長，記憶體沒有上限而以第一名為全長。
+    fn bar_rows(sort: SortBy, entries: &[&ProcessSample], count: usize) -> Vec<UiNode> {
+        #[allow(clippy::cast_precision_loss)]
+        let magnitude = |e: &ProcessSample| match sort {
+            SortBy::Cpu => f64::from(e.cpu_pct),
+            SortBy::Memory => e.memory_bytes as f64,
+        };
+        let full = match sort {
+            SortBy::Cpu => 100.0,
+            SortBy::Memory => entries.first().map_or(1.0, |e| magnitude(e).max(1.0)),
+        };
+        entries
+            .iter()
+            .take(count)
+            .map(|entry| {
+                #[allow(clippy::cast_possible_truncation)]
+                let ratio = (magnitude(entry) / full) as f32;
+                meter(
+                    &entry.name,
+                    value_text(sort, entry),
+                    ratio,
+                    load_color(sort, entry, SemanticColor::Accent),
+                    LABEL_SIZE,
+                )
+            })
+            .collect()
+    }
+
+    /// 頁尾：處理器排行附處理序與執行緒數，記憶體排行附已配置量。
+    fn footer(&self, sort: SortBy) -> Option<UiNode> {
+        match sort {
+            SortBy::Cpu => (self.process_count > 0).then(|| {
+                format!(
+                    "{} 個處理序 · {} 個執行緒",
+                    group_thousands(self.process_count),
+                    group_thousands(self.thread_count)
+                )
+            }),
+            SortBy::Memory => self.memory_detail.as_ref().map(|m| {
+                format!(
+                    "已配置 {}",
+                    format_pair(m.committed_bytes, m.commit_limit_bytes)
+                )
+            }),
+        }
+        .map(caption)
+    }
+
+    /// 產生版面。
+    #[must_use]
+    pub fn render(&self, size: WidgetSize) -> UiNode {
+        let sort = self.sort_by;
+        let entries = self.entries(sort);
+        let Some((leader, rest)) = entries.split_first() else {
+            // 6×4 同時列出兩份排行：其中一份先到就先顯示
+            if size == WidgetSize::XLarge6x4
+                && !(self.top_cpu.is_empty() && self.top_memory.is_empty())
+            {
+                return self.render_wide();
+            }
+            return empty_card(Self::heading(sort), WAITING);
+        };
+        match (size, self.style) {
+            (WidgetSize::Small2x2, Style::List) => {
+                let mut children = vec![
+                    title(Self::heading(sort)),
+                    text(leader.name.clone(), 15.0, 600, SemanticColor::Primary),
+                    hero_value(sort, leader, 30.0),
+                    UiNode::Spacer,
+                ];
+                children.extend(
+                    rest.iter()
+                        .take(2)
+                        .map(|e| list_row(sort, e, LABEL_SIZE, false)),
+                );
+                card(1.0, children)
+            }
+            (WidgetSize::Small2x2, Style::Bars) => {
+                let mut children = vec![title(Self::heading(sort)), UiNode::Spacer];
+                children.extend(Self::bar_rows(sort, &entries, 3));
+                card(3.0, children)
+            }
+            (WidgetSize::Medium4x2, Style::List) => {
+                let left = vec![
+                    title(Self::heading(sort)),
+                    UiNode::Spacer,
+                    row(5.0, name_parts(leader, 15.0, 600)),
+                    hero_value(sort, leader, 36.0),
+                ];
+                let mut right = spread(
+                    rest.iter()
+                        .take(5)
+                        .map(|e| list_row(sort, e, 12.5, true))
+                        .collect(),
+                );
+                if rest.len() < 5 {
+                    right.push(UiNode::Spacer);
+                }
+                split_card(
+                    18.0,
+                    vec![fixed_column(122.0, 2.0, left), flex_column(2.0, right)],
+                )
+            }
+            (WidgetSize::Medium4x2, Style::Bars) => {
+                let mut rows = Self::bar_rows(sort, &entries, 6);
+                let right = rows.split_off(rows.len().min(3));
+                let mut columns = vec![flex_column(2.0, spread(rows))];
+                if !right.is_empty() {
+                    columns.push(flex_column(2.0, spread(right)));
+                }
+                card(6.0, vec![title(Self::heading(sort)), row(20.0, columns)])
+            }
+            (WidgetSize::Large4x4, _) => {
+                let children = self.ranking(sort, &entries);
+                card(10.0, children)
+            }
+            (WidgetSize::XLarge6x4, _) => self.render_wide(),
+        }
+    }
+
+    /// 大尺寸的一份完整排行：第一名在上，其後為清單（或比例橫條），最下為頁尾。
+    fn ranking(&self, sort: SortBy, entries: &[&ProcessSample]) -> Vec<UiNode> {
+        let Some((leader, rest)) = entries.split_first() else {
+            return vec![
+                title(Self::heading(sort)),
+                UiNode::Spacer,
+                text(
+                    format!("[center]{WAITING}"),
+                    13.0,
+                    400,
+                    SemanticColor::Secondary,
+                ),
+                UiNode::Spacer,
+            ];
+        };
+        let mut children = Vec::with_capacity(8);
+        let (rows, full) = if self.style == Style::Bars {
+            children.push(title(Self::heading(sort)));
+            (Self::bar_rows(sort, entries, 6), 6)
+        } else {
+            children.push(row(
+                10.0,
+                vec![
+                    flex_column(
+                        2.0,
+                        vec![
+                            title(Self::heading(sort)),
+                            row(5.0, name_parts(leader, 16.0, 600)),
+                        ],
+                    ),
+                    hero_value(sort, leader, 34.0),
+                ],
+            ));
+            children.push(UiNode::divider());
+            let rows = rest
+                .iter()
+                .take(7)
+                .map(|e| list_row(sort, e, 13.0, true))
+                .collect();
+            (rows, 7)
+        };
+        // 滿版時均分高度；項目不足時由上往下排，頁尾仍貼齊底部
+        if rows.len() >= full {
+            children.push(stack(2.0, spread(rows)));
+        } else {
+            children.push(stack(10.0, rows));
+            children.push(UiNode::Spacer);
+        }
+        children.extend(self.footer(sort));
+        children
+    }
+
+    fn render_wide(&self) -> UiNode {
+        let column = |sort: SortBy| flex_column(10.0, self.ranking(sort, &self.entries(sort)));
+        split_card(
+            18.0,
+            vec![
+                column(SortBy::Cpu),
+                UiNode::v_divider(),
+                column(SortBy::Memory),
+            ],
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiny_cpu_shares_are_not_shown_as_idle() {
+        assert_eq!(format_cpu(0.0), "<0.1%");
+        assert_eq!(format_cpu(0.31), "0.3%");
+        assert_eq!(format_cpu(9.96), "10%");
+        assert_eq!(group_thousands(3140), "3,140");
+        assert_eq!(group_thousands(12), "12");
+    }
+}
