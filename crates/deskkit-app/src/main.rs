@@ -7240,6 +7240,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                     strength_pct: 64,
                     opacity_pct: 84,
                     frost_white: false,
+                    ..WidgetToneConfig::default()
                 };
                 let purple_frame =
                     offscreen.render_to_frame(&gpu, &purple_pkt, preview_wallpaper.as_ref())?;
@@ -7268,6 +7269,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                     strength_pct: 52,
                     opacity_pct: 26,
                     frost_white: true,
+                    ..WidgetToneConfig::default()
                 };
                 let frost_frame =
                     offscreen.render_to_frame(&gpu, &frost_pkt, preview_wallpaper.as_ref())?;
@@ -8599,6 +8601,7 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
             strength_pct: 58,
             opacity_pct: 84,
             frost_white: false,
+            ..WidgetToneConfig::default()
         };
         push(
             &custom_tone_base,
@@ -8614,6 +8617,7 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
             strength_pct: 48,
             opacity_pct: 28,
             frost_white: true,
+            ..WidgetToneConfig::default()
         };
         push(
             &frost_liquid_base,
@@ -8683,6 +8687,7 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
                 strength_pct: 64,
                 opacity_pct: 88,
                 frost_white: false,
+                ..WidgetToneConfig::default()
             });
         }
         push(

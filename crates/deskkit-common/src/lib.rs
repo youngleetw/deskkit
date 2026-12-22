@@ -104,8 +104,9 @@ pub use font::{
     stage_remove_imported_font, verify_and_import_font_bytes,
 };
 pub use tone::{
-    DEFAULT_CARD_OPACITY_PCT, DEFAULT_TINT_SATURATION_PCT, LIQUID_GLASS_THRESHOLD_PCT,
-    MIN_CARD_OPACITY_PCT, TINT_SWATCHES, TintSwatch, WidgetToneConfig, hsl_to_rgba,
+    BorderStrength, DEFAULT_CARD_OPACITY_PCT, DEFAULT_TINT_SATURATION_PCT,
+    LIQUID_GLASS_THRESHOLD_PCT, MIN_CARD_OPACITY_PCT, MaterialStyle, TINT_SWATCHES, TintSwatch,
+    WidgetToneConfig, hsl_to_rgba,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use widget_config::{
@@ -118,8 +119,10 @@ pub use consent::{
 };
 pub use design::{
     CARD_GAP_COMPACT_DIP, CARD_GAP_DIP, CARD_GAP_TIGHT_DIP, CARD_INNER_MIN_RADIUS_DIP,
-    CARD_PADDING_COMPACT_DIP, CARD_PADDING_DIP, CARD_PADDING_RELAXED_DIP, SPACING_UNIT_DIP,
-    clean_hardware_name, concentric_radius, snap_to_4px,
+    CARD_PADDING_COMPACT_DIP, CARD_PADDING_DIP, CARD_PADDING_RELAXED_DIP,
+    DARK_TEXT_SECONDARY_MIN_ALPHA, DARK_TEXT_TERTIARY_MIN_ALPHA, FONT_BODY_MIN_DIP,
+    FONT_CAPTION_MIN_DIP, FONT_SECONDARY_MIN_DIP, SPACING_UNIT_DIP, clean_hardware_name,
+    concentric_radius, snap_to_4px,
 };
 pub use host_actions::{HOST_ACTION_SCHEME, HostActionDenied, HostActionPermission};
 

@@ -370,7 +370,7 @@ const FONT_PILL_H: f32 = 28.0;
 const FONT_PILL_RADIUS: f32 = FONT_PILL_H * 0.5;
 
 /// 字型膠囊外殼（Quiet Glass 膠囊語彙）：半徑＝高度/2；
-/// 色彩語彙沿用類別膠囊（選中＝強調色＋白色頂高光邊、未選中＝控制底色＋髮絲邊、高對比＝系統色）。
+/// 色彩語彙沿用類別膠囊（選中＝強調色、未選中＝控制底色＋髮絲邊、高對比＝系統色）。
 unsafe fn draw_font_pill_shell(
     page: &PageCtx<'_>,
     rect: D2D_RECT_F,
