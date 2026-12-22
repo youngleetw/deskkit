@@ -17,11 +17,12 @@ use std::time::{Duration, Instant};
 use deskkit_common::consent::{OFFICIAL_ID_WARNING, permission_items};
 use deskkit_common::package::PackageSource;
 use deskkit_common::{
-    ColorRgba, ConfigFieldType, ConsentSummary, CustomCategory, HOST_VERSION, ImportedFontEntry,
-    RECOMMENDED_OPEN_SOURCE_FONTS, ThemeMode, WidgetActionDecl, WidgetConfigField, WidgetManifest,
-    WidgetSize, WidgetToneConfig, add_custom_category, default_category_for, hsl_to_rgba,
-    is_sensitive_config_key, remove_custom_category, rename_custom_category,
-    resolve_category_descriptor, resolve_effective_theme, sanitize_font_family,
+    ColorRgba, ConfigFieldType, ConfigPresentation, ConfigTier, ConsentSummary, CustomCategory,
+    HOST_VERSION, ImportedFontEntry, RECOMMENDED_OPEN_SOURCE_FONTS, ThemeMode, WidgetActionDecl,
+    WidgetConfigField, WidgetManifest, WidgetSize, WidgetToneConfig, add_custom_category,
+    default_category_for, hsl_to_rgba, is_sensitive_config_key, remove_custom_category,
+    rename_custom_category, resolve_category_descriptor, resolve_effective_theme,
+    sanitize_font_family,
 };
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -93,6 +94,7 @@ use crate::{RenderError, WallpaperBlurCache};
 mod a11y;
 mod collate;
 mod colors;
+mod dropdown;
 mod focus_ring;
 mod font_ui;
 mod gallery;
@@ -124,6 +126,7 @@ pub use update_ui::{
 use colors::ManagerColors;
 #[cfg(test)]
 use colors::colorref_to_rgba;
+use dropdown::{MenuEntry, MenuItem, MenuKind, MenuOwner, MenuPopover};
 use gallery::{SidebarLayout, ThumbCache, ThumbKey, ThumbState};
 use gallery_paint::ThumbWant;
 use ia::{CollapsedGroups, CollapsibleGroup, SYS_NAV_LABELS, initial_tab_for};
@@ -875,6 +878,14 @@ enum HitId {
     WidgetSizeSeg(usize, usize),
     ConfigBool(usize, String),
     ConfigChoice(usize, String, usize),
+    /// 選項較多的設定：開啟下拉選單 `(小工具索引, 設定鍵)`
+    ConfigDropdown(usize, String),
+    /// 開啟中選單的第 n 列
+    MenuItem(usize),
+    /// 開啟中選單的底板（項目以外的留白；不做任何事）
+    MenuPanel,
+    /// 開啟中選單以外的區域：關閉選單，不觸發底下的控制項
+    MenuBackdrop,
     ConfigNumberDec(usize, String),
     ConfigNumberInc(usize, String),
     ConfigTextEdit(usize, String),
@@ -939,8 +950,6 @@ enum HitId {
     SidebarView(usize),
     /// 側邊欄「小工具庫」的類別列：展示架只列出該類別（類別識別鍵）
     ShelfCategory(String),
-    /// 單一小工具設定頁的款式膠囊：開啟該款式的實例，或到展示架看這個模式
-    FamilyVariant(String),
     /// 小工具庫「+ 新增類別」按鈕
     GalleryAddCategory,
     /// 單一小工具設定頁標題列「ⓘ」：開啟／關閉套件資訊 Popover
@@ -949,6 +958,8 @@ enum HitId {
     WidgetInfoCopyId(usize),
     /// 套件資訊 Popover 開啟時點擊面板以外區域：關閉 Popover
     WidgetInfoDismiss,
+    /// 單一小工具設定頁「進階設定」列：展開／收合較少用的設定
+    WidgetAdvancedToggle(usize),
     /// 單一小工具設定頁「外觀與字型」揭密列：展開／收合卡片外觀設定
     WidgetAppearanceToggle(usize),
     /// 「套件與診斷」重新命名自訂類別
@@ -1542,6 +1553,10 @@ struct ManagerUiState {
     info_popover: Option<usize>,
     /// 已展開「外觀與字型」揭密列的小工具索引集合
     disclosed: HashSet<usize>,
+    /// 已展開「進階設定」的小工具（實例鍵；見 [`session_advanced_open`]）
+    advanced_open: HashSet<String>,
+    /// 開啟中的下拉選單
+    menu: Option<MenuPopover>,
     /// 使用者自訂的小工具類別清單
     custom_categories: Vec<CustomCategory>,
     /// 全域小工具字族名稱（空字串 = 系統預設）
@@ -1667,13 +1682,10 @@ fn initial_widget_springs(widgets: &[ManagerWidgetEntry]) -> HashMap<String, Spr
                     );
                 }
                 ConfigFieldType::Choice => {
-                    let idx = field
-                        .options
-                        .iter()
-                        .position(|o| o.value == val)
-                        .unwrap_or(0);
-                    #[allow(clippy::cast_precision_loss)]
-                    springs.insert(format!("cfg:{i}:{}", field.key), SpringVal::new(idx as f32));
+                    springs.insert(
+                        format!("cfg:{i}:{}", field.key),
+                        SpringVal::new(choice_segment(field, val)),
+                    );
                 }
                 ConfigFieldType::Text | ConfigFieldType::Number => {}
             }
@@ -1828,6 +1840,8 @@ impl ManagerUiState {
             shelf: gallery::ShelfState::default(),
             info_popover: None,
             disclosed: HashSet::new(),
+            advanced_open: session_advanced_open(),
+            menu: None,
             custom_categories: input.custom_categories.clone(),
             widget_font: sanitize_font_family(&input.widget_font),
             imported_fonts: input.imported_fonts.clone(),
@@ -1896,6 +1910,20 @@ impl ManagerUiState {
     /// - 捲動後右上角視窗控制鈕承托底囊遮擋底層按鈕，只允許命中三顆視窗控制鈕（避免點擊間隙穿透誤觸）；
     /// - 捲到小工具庫頁首（搜尋欄）底下的清單項目不接受點擊。
     fn hit_at(&self, x: f32, y: f32) -> Option<HitId> {
+        if self.menu.is_some() {
+            // 選單開啟中：只有選單接受指標，其他地方都是「關閉選單」
+            return self.hits.iter().rev().find_map(|hz| {
+                let inside = x >= hz.rect.left
+                    && x <= hz.rect.right
+                    && y >= hz.rect.top
+                    && y <= hz.rect.bottom;
+                let in_menu = matches!(
+                    hz.id,
+                    HitId::MenuItem(_) | HitId::MenuPanel | HitId::MenuBackdrop
+                );
+                (inside && in_menu).then(|| hz.id.clone())
+            });
+        }
         if self.consent.is_none() {
             if let Some(pill) = self.caption_pill_rect {
                 if x >= pill.left && x <= pill.right && y >= pill.top && y <= pill.bottom {
@@ -1931,6 +1959,27 @@ impl ManagerUiState {
             let covered = y < self.list_clip_top && self.in_gallery_list(&hz.id);
             (inside && !covered).then(|| hz.id.clone())
         })
+    }
+
+    /// 關閉選單並把焦點還給開啟它的控制項；有開啟中的選單時回傳 `true`。
+    fn close_menu(&mut self) -> bool {
+        let Some(menu) = self.menu.take() else {
+            return false;
+        };
+        self.focus.set(Some(a11y::hit_key(&menu.anchor)));
+        self.hovered = None;
+        true
+    }
+
+    /// 選單目前反白的項目同時是鍵盤焦點。
+    fn sync_menu_focus(&mut self) {
+        if let Some(key) = self
+            .menu
+            .as_ref()
+            .and_then(|m| m.highlighted.and_then(|i| m.item_key(i)))
+        {
+            self.focus.set(Some(key));
+        }
     }
 
     /// 位於小工具庫可捲動清單內的控制項。
@@ -2047,13 +2096,7 @@ impl ManagerUiState {
                             .set(target);
                     }
                     ConfigFieldType::Choice => {
-                        let idx = field
-                            .options
-                            .iter()
-                            .position(|o| o.value == val)
-                            .unwrap_or(0);
-                        #[allow(clippy::cast_precision_loss)]
-                        let target = idx as f32;
+                        let target = choice_segment(field, val);
                         self.springs
                             .entry(format!("cfg:{i}:{}", field.key))
                             .or_insert_with(|| SpringVal::new(target))
@@ -2178,6 +2221,12 @@ impl ManagerUiState {
                 24.0
             };
             active |= sp.step(dt, omega);
+        }
+        if let Some(menu) = self.menu.as_mut() {
+            if reduce {
+                menu.anim.snap();
+            }
+            active |= menu.anim.step(dt, dropdown::OPEN_OMEGA);
         }
         active |= self.thumb_progress.step_fades(now);
         self.animating = active;
@@ -3328,6 +3377,7 @@ impl WindowRuntime<'_, '_> {
         self.metrics.radius = if maximized { 0.0 } else { MANAGER_RADIUS_DIP };
 
         if size_changed {
+            self.ui.close_menu();
             let repaint_shadow = !self.resizing && !maximized;
             if self.resizing && !maximized {
                 self.shadow_dirty = true;
@@ -3537,6 +3587,7 @@ impl WindowRuntime<'_, '_> {
         } else {
             self.ui.active_tab
         };
+        self.ui.close_menu();
         let banner = self.ui.status_banner.take();
         // 安裝完成的回饋（FP-33）：安裝本身就會觸發重新整理，須跨重新整理保留，
         // 否則 `poll_host_task` 設立的回饋會被 `from_input` 抹掉而永遠看不到。
@@ -4205,6 +4256,23 @@ impl WindowRuntime<'_, '_> {
                     }
                 }
             }
+            HitId::ConfigDropdown(w_idx, key) => {
+                // 再按一次同一個控制項：關閉
+                if !self.ui.close_menu() {
+                    if let Some(menu) = config_choice_menu(&self.ui, w_idx, &key) {
+                        self.open_menu(hwnd, menu);
+                        return;
+                    }
+                }
+            }
+            HitId::MenuItem(index) => {
+                self.pick_menu_item(hwnd, index);
+                return;
+            }
+            HitId::MenuPanel => return,
+            HitId::MenuBackdrop => {
+                self.ui.close_menu();
+            }
             HitId::ConfigNumberDec(w_idx, key) => {
                 self.step_number_config(w_idx, &key, false);
                 live_changed = true;
@@ -4341,6 +4409,15 @@ impl WindowRuntime<'_, '_> {
                     self.ui.status_banner = Some(format!("已複製識別碼「{id}」"));
                 }
             }
+            HitId::WidgetAdvancedToggle(w_idx) => {
+                if let Some(entry) = self.ui.widgets.get(w_idx) {
+                    let key = entry.instance_key.clone();
+                    if !self.ui.advanced_open.remove(&key) {
+                        self.ui.advanced_open.insert(key);
+                    }
+                    remember_advanced_open(&self.ui.advanced_open);
+                }
+            }
             HitId::WidgetAppearanceToggle(w_idx) => {
                 if !self.ui.disclosed.insert(w_idx) {
                     self.ui.disclosed.remove(&w_idx);
@@ -4353,7 +4430,6 @@ impl WindowRuntime<'_, '_> {
             | HitId::UndoCategoryDelete => {
                 live_changed = self.handle_category_click(hwnd, hit);
             }
-            HitId::FamilyVariant(variant_id) => self.open_variant(&variant_id),
             HitId::GlobalFont(_)
             | HitId::ImportFontFile
             | HitId::RemoveImportedFont(_)
@@ -4389,11 +4465,82 @@ impl WindowRuntime<'_, '_> {
                 live_changed = true;
             }
         }
+        self.drop_hidden_inline_edit(hwnd);
         if live_changed {
             self.emit_live_change();
         }
         self.ui.last_frame = Instant::now();
         self.redraw(hwnd);
+    }
+
+    /// 編輯中的文字設定已不在頁面上（條件不再成立，或「進階設定」收合了）：取消編輯，
+    /// 鍵盤輸入不會繼續送到看不見的輸入欄。
+    fn drop_hidden_inline_edit(&mut self, hwnd: HWND) {
+        if inline_edit_hidden(&self.ui) {
+            self.cancel_inline_edit(hwnd);
+        }
+    }
+
+    /// 開啟選單：先把錨點控制項捲到看得見（輔助技術可能展開畫面外的控制項），再顯示並移入焦點。
+    ///
+    /// 選定後由 [`Self::menu_picked`] 依 [`MenuOwner`] 處理；關閉後焦點回到錨點控制項。
+    pub(super) fn open_menu(&mut self, hwnd: HWND, mut menu: MenuPopover) {
+        self.ui.close_menu();
+        let anchor = a11y::hit_key(&menu.anchor);
+        self.ui.focus.set(Some(anchor));
+        self.scroll_focus_into_view();
+        // 捲動直接到位：選單以控制項的位置定位，開啟後不能再移動
+        self.ui.content_scroll.snap();
+        if deskkit_common::system_prefs::reduce_motion() {
+            menu.anim.snap();
+        }
+        // 正在輸入文字時按鍵會送到原生輸入欄：先收回鍵盤焦點，方向鍵與輸入找項目才會作用在選單
+        search_field::focus_window(hwnd);
+        self.ui.menu = Some(menu);
+        self.ui.sync_menu_focus();
+        self.ui.animating = true;
+        self.after_input(hwnd);
+    }
+
+    /// 選定選單的第 `index` 列（滑鼠、鍵盤與輔助技術共用）：停用的項目不做任何事。
+    pub(super) fn pick_menu_item(&mut self, hwnd: HWND, index: usize) {
+        let Some(menu) = self.ui.menu.as_mut() else {
+            return;
+        };
+        let Some(id) = menu
+            .item(index)
+            .filter(|item| !item.disabled)
+            .map(|item| item.id.clone())
+        else {
+            return;
+        };
+        let owner = menu.owner.clone();
+        if menu.kind == MenuKind::Choice {
+            // 選單消失前先讓輔助技術讀到新的選取狀態（`SelectionItem` 事件）
+            menu.check(&id);
+            a11y::refresh(&mut self.ui);
+            self.sync_uia();
+        }
+        self.ui.close_menu();
+        self.menu_picked(hwnd, owner, &id);
+    }
+
+    /// 選單選定項目後的動作。新的選單用途在這裡加上 [`MenuOwner`] 的一個分支。
+    fn menu_picked(&mut self, hwnd: HWND, owner: MenuOwner, id: &str) {
+        match owner {
+            MenuOwner::ConfigChoice(w_idx, key) => {
+                let option = self
+                    .ui
+                    .widgets
+                    .get(w_idx)
+                    .and_then(|e| e.manifest.config.iter().find(|f| f.key == key))
+                    .and_then(|f| f.options.iter().position(|o| o.value == id));
+                match option {
+                    Some(o) => self.handle_click(hwnd, HitId::ConfigChoice(w_idx, key, o)),
+                    None => self.after_input(hwnd),
+                }
+            }
+        }
     }
 
     /// 開啟指定文字設定列的就地編輯欄位（預填現值，機密欄位預設以 `•` 遮罩；若靠近視區底端則自動捲入視野，對應 A3 / P0-3）。
@@ -4523,6 +4670,8 @@ impl WindowRuntime<'_, '_> {
         let visible_rect = edit.field_rect.filter(|r| {
             self.ui.active_tab == expected_tab
                 && self.ui.consent.is_none()
+                // 原生輸入欄會蓋在自繪的選單上：選單開啟期間改由自繪文字顯示草稿
+                && self.ui.menu.is_none()
                 && r.top >= 4.0
                 && r.bottom <= self.ui.window_height_dip - 4.0
         });
@@ -4660,34 +4809,6 @@ impl WindowRuntime<'_, '_> {
             HitId::DeleteCustomCategory(cat_id) => self.handle_delete_custom_category(&cat_id),
             HitId::UndoCategoryDelete => self.handle_undo_category_delete(),
             _ => false,
-        }
-    }
-
-    /// 單一小工具設定頁的款式膠囊：已安裝的款式開啟它第一個實例的設定頁；
-    /// 其餘（整併後套件的其他模式）到展示架看這個模式的所有尺寸。
-    fn open_variant(&mut self, variant_id: &str) {
-        use deskkit_common::family::registry::{family_by_id, variant_by_id, variant_of_package};
-        if let Some(w) =
-            self.ui.widgets.iter().position(|w| {
-                variant_of_package(&w.instance_key).is_some_and(|v| v.id == variant_id)
-            })
-        {
-            self.switch_tab(MANAGER_FIRST_WIDGET_TAB + w);
-            return;
-        }
-        let Some(variant) = variant_by_id(variant_id) else {
-            return;
-        };
-        let category = family_by_id(variant.family_id)
-            .map_or(ia::SHELF_CATEGORY_ALL, |family| family.category_id);
-        self.open_shelf_category(&ia::shelf_category_of(category, &[]));
-        if let Some(w) = self
-            .ui
-            .widgets
-            .iter()
-            .position(|w| w.is_primary_instance() && w.manifest.widget.id == variant.package_id)
-        {
-            self.show_mode_sizes(w, variant_id);
         }
     }
 
@@ -5192,7 +5313,8 @@ impl WindowRuntime<'_, '_> {
                 u.left_origin = true;
             }
         }
-        // 切頁時收合列內編輯並隱藏原生輸入欄，並關閉套件資訊 Popover
+        // 切頁時收合列內編輯並隱藏原生輸入欄，並關閉選單與套件資訊 Popover
+        self.ui.close_menu();
         self.ui.inline_edit = None;
         self.ui.info_popover = None;
         if let Some(field) = self.inline_field.as_mut() {
@@ -5974,6 +6096,7 @@ pub(crate) fn render_manager_preview_png(
 
 /// 預覽圖額外呈現的執行期狀態（實機由使用者操作產生，預覽時直接指定）。
 #[derive(Debug, Clone, Default, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ManagerPreviewOverlay {
     /// 剛移除、可「復原」的小工具 ID（標題列顯示「已移除…」與「復原」按鈕）
     pub undo_widget_id: Option<String>,
@@ -6023,6 +6146,10 @@ pub struct ManagerPreviewOverlay {
     pub scene_rename_row: Option<usize>,
     /// 捲到指定群組的標題（依實際版面計算，覆寫 `content_scroll`；例如 README 的示意圖）
     pub scroll_to_section: Option<ManagerPreviewSection>,
+    /// 小工具設定頁展開「進階設定」
+    pub advanced_open: bool,
+    /// 小工具設定頁開啟指定設定（`config` 鍵名）的下拉選單
+    pub open_dropdown: Option<String>,
 }
 
 /// 預覽圖要捲到的群組：群組標題放在視窗頂端（[`PREVIEW_SECTION_MARGIN`]），上方不露出前一張卡片。
@@ -6097,12 +6224,15 @@ pub enum ManagerPreviewFocus {
     Segment(usize),
     /// 安裝同意面板的「取消」
     ConsentCancel,
+    /// 第一個下拉選單
+    FirstDropdown,
 }
 
 impl ManagerPreviewFocus {
     const fn target(self) -> a11y::PreviewFocusTarget {
         match self {
             Self::Sidebar(n) => a11y::PreviewFocusTarget::Sidebar(n),
+            Self::FirstDropdown => a11y::PreviewFocusTarget::FirstDropdown,
             Self::ShelfAdd(n) => a11y::PreviewFocusTarget::ShelfAdd(n),
             Self::ShelfPill(n) => a11y::PreviewFocusTarget::ShelfPill(n),
             Self::FirstToggle => a11y::PreviewFocusTarget::FirstToggle,
@@ -6256,10 +6386,34 @@ fn preview_ui_state(
         });
     }
     ui.font_links_expanded = overlay.expand_font_links;
+    if overlay.advanced_open {
+        ui.advanced_open = ui.widgets.iter().map(|w| w.instance_key.clone()).collect();
+    }
     if let Some(edit_key) = &overlay.inline_edit_key {
         preview_inline_edit(&mut ui, edit_key, tab);
     }
     ui
+}
+
+/// 預覽：開啟小工具設定頁上 `key` 的下拉選單，並讓它的控制項落在畫面內。
+fn open_preview_dropdown(ui: &mut ManagerUiState, key: &str) {
+    let Some(w_idx) = ui.active_tab.checked_sub(MANAGER_FIRST_WIDGET_TAB) else {
+        return;
+    };
+    let anchor = HitId::ConfigDropdown(w_idx, key.to_string());
+    if let Some(zone) = ui.hits.iter().find(|z| z.id == anchor) {
+        let below = zone.rect.bottom + 60.0 - ui.window_height_dip;
+        if below > 0.0 {
+            let max = compute_max_content_scroll(ui);
+            let next = (ui.content_scroll.current + below).clamp(0.0, max);
+            ui.content_scroll = SpringVal::new(next);
+        }
+    }
+    if let Some(mut menu) = config_choice_menu(ui, w_idx, key) {
+        menu.anim.snap();
+        ui.menu = Some(menu);
+        ui.sync_menu_focus();
+    }
 }
 
 /// 預覽的一個畫面：第一次繪製後才知道內容高度與命中區，必要時夾住捲動位移、設定焦點後重畫
@@ -6280,6 +6434,11 @@ unsafe fn paint_preview_frame(
         let max_scroll = compute_max_content_scroll(ui);
         if ui.content_scroll.current > max_scroll {
             ui.content_scroll = SpringVal::new(max_scroll);
+            paint_manager_window(ctx, gpu, ui, false)?;
+        }
+        // 下拉選單：知道控制項的位置後捲到看得見的地方再開啟
+        if let Some(key) = &overlay.open_dropdown {
+            open_preview_dropdown(ui, key);
             paint_manager_window(ctx, gpu, ui, false)?;
         }
         // 焦點環：產生命中區後才知道要聚焦哪個控制項
@@ -6912,7 +7071,9 @@ unsafe extern "system" fn manager_wndproc(
                         rt.ui.window_height_dip,
                         rt.ui.window_maximized,
                         has_interactive,
-                        rt.ui.consent.is_some() || rt.ui.scenes.sheet.is_some(),
+                        rt.ui.consent.is_some()
+                            || rt.ui.scenes.sheet.is_some()
+                            || rt.ui.menu.is_some(),
                     );
                     Some(LRESULT(isize::try_from(code).unwrap_or(1)))
                 }
@@ -7005,7 +7166,14 @@ unsafe extern "system" fn manager_wndproc(
                     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                     let delta = f32::from(((wparam.0 >> 16) & 0xFFFF) as i16);
                     let step = -(delta / 120.0) * 32.0;
-                    if rt.ui.consent.is_some() {
+                    let mut at = POINT::default();
+                    let _ = GetCursorPos(&raw mut at);
+                    let _ = ScreenToClient(hwnd, &raw mut at);
+                    #[allow(clippy::cast_precision_loss)]
+                    let (at_x, at_y) = (at.x as f32 / rt.dpi_scale, at.y as f32 / rt.dpi_scale);
+                    if rt.wheel_over_menu(at_x, at_y, step) {
+                        rt.redraw(hwnd);
+                    } else if rt.ui.consent.is_some() {
                         rt.ui.consent_scroll =
                             (rt.ui.consent_scroll + step).clamp(0.0, rt.ui.consent_scroll_max);
                         rt.redraw(hwnd);
@@ -7054,6 +7222,7 @@ unsafe extern "system" fn manager_wndproc(
                     } else {
                         let new_hover = rt.ui.hit_at(dx, dy);
                         let press_changed = rt.ui.press.moved(new_hover.as_ref());
+                        rt.hover_menu_item(new_hover.as_ref());
                         if new_hover != rt.ui.hovered || press_changed {
                             rt.ui.hovered = new_hover;
                             rt.redraw(hwnd);
@@ -7071,10 +7240,18 @@ unsafe extern "system" fn manager_wndproc(
                 }
                 WM_LBUTTONDOWN => {
                     let (dx, dy) = lparam_to_dip(lparam, rt.dpi_scale);
-                    // 滑鼠操作：隱藏焦點環，焦點移到按下的控制項
-                    rt.focus_from_pointer(dx, dy);
                     let hit = rt.ui.hit_at(dx, dy);
-                    if let Some(HitId::ToneSlider(target, kind)) = hit {
+                    if rt.ui.menu.is_some() {
+                        rt.ui.focus.visible = false;
+                    } else {
+                        // 滑鼠操作：隱藏焦點環，焦點移到按下的控制項
+                        rt.focus_from_pointer(dx, dy);
+                    }
+                    if hit == Some(HitId::MenuBackdrop) {
+                        // 點選單以外的地方：只關閉選單，這次點擊不觸發底下的控制項
+                        rt.ui.close_menu();
+                        rt.redraw(hwnd);
+                    } else if let Some(HitId::ToneSlider(target, kind)) = hit {
                         if let Some(&track) = rt.ui.slider_tracks.get(&(target, kind)) {
                             rt.ui.dragging_slider = Some((target, kind, track));
                             capture_op = Some(true);
@@ -7149,6 +7326,13 @@ unsafe extern "system" fn manager_wndproc(
                     rt.answer_search_uia(hwnd, wparam, lparam)
                         .unwrap_or(LRESULT(0)),
                 ),
+                WM_CHAR if rt.ui.menu.is_some() => {
+                    let unit = u16::try_from(wparam.0 & 0xFFFF).unwrap_or(0);
+                    if let Some(ch) = char::from_u32(u32::from(unit)) {
+                        rt.menu_type_ahead(hwnd, ch);
+                    }
+                    Some(LRESULT(0))
+                }
                 WM_COMMAND
                 | WM_CHAR
                 | search_field::WM_CTLCOLOREDIT
@@ -7161,6 +7345,7 @@ unsafe extern "system" fn manager_wndproc(
                     let active = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(0) != WA_INACTIVE;
                     if active != rt.ui.window_active {
                         rt.ui.window_active = active;
+                        rt.ui.close_menu();
                         rt.redraw(hwnd);
                     }
                     // 回到前景（例如切回這個虛擬桌面）：重畫看不到時錯過的畫面，恢復動畫
@@ -7249,6 +7434,10 @@ unsafe fn paint_manager_window(
     ui.slider_tracks.clear();
     ui.floating_toast_rect = None;
     ui.caption_pill_rect = None;
+    if ui.consent.is_some() || ui.scenes.sheet.is_some() {
+        // 工作表蓋上來：選單先關閉，工作表關閉後焦點才會回到開啟選單的控制項
+        ui.close_menu();
+    }
     ui.material = material;
     let palette = ui
         .hc_palette
@@ -7780,6 +7969,9 @@ unsafe fn paint_manager_window(
             radiusY: (corner_r - 0.5).max(0.0),
         };
         ctx.DrawRoundedRectangle(&raw const edge_rr, &edge_brush, 1.0, None);
+
+        // 5.5 開啟中的下拉選單（命中區在所有內容之後，永遠在最上層）
+        dropdown::paint_menu(ctx, gpu, round_stroke.as_ref(), colors, ui)?;
 
         // 6. 安裝同意面板：蓋在整個視窗上，期間只接受面板內的按鈕
         if ui.consent.is_some() {
@@ -8414,8 +8606,7 @@ fn press_overlay_radius(id: &HitId, rect: D2D_RECT_F) -> f32 {
         // 搜尋欄：與自繪外框同半徑
         HitId::GallerySearch => gallery_paint::SEARCH_RADIUS,
         // 分類／字型 pill：與自繪 pill 同半徑
-        HitId::FamilyVariant(_)
-        | HitId::GalleryAddCategory
+        HitId::GalleryAddCategory
         | HitId::GlobalFont(_)
         | HitId::WidgetFont(_, _)
         | HitId::OpenRecommendedFont(_) => gallery_paint::CAT_PILL_RADIUS,
@@ -8428,6 +8619,7 @@ fn press_overlay_radius(id: &HitId, rect: D2D_RECT_F) -> f32 {
         | HitId::ConfigChoice(_, _, _) => CONTROL_H * 0.5,
         // 数字進位器的小方钮
         HitId::ConfigNumberDec(_, _) | HitId::ConfigNumberInc(_, _) => 5.0,
+        HitId::ConfigDropdown(..) => dropdown::BUTTON_RADIUS,
         // 展示架的卡片：與桌面卡片同比例縮小的圓角
         HitId::ShelfCard(..) => deskkit_common::CARD_CORNER_RADIUS_DIP * gallery::THUMB_SCALE,
         // 側邊欄分組模式切換與標題列「ⓘ」：小型膠囊／圓角方鈕
@@ -8445,6 +8637,8 @@ fn press_overlay_radius(id: &HitId, rect: D2D_RECT_F) -> f32 {
         | HitId::NotifyGlobal
         | HitId::NotifyWidget(_)
         | HitId::ToggleFontLinks
+        | HitId::WidgetAdvancedToggle(_)
+        | HitId::WidgetAppearanceToggle(_)
         | HitId::NavTab(_) => 8.0,
         // 其餘（重设 pill 等）：膠囊
         _ => h * 0.5,
@@ -8457,7 +8651,13 @@ fn pressed_overlay_rect(ui: &ManagerUiState) -> Option<(D2D_RECT_F, f32)> {
     // 右上角視窗控制鈕已於 `paint_window_caption_controls` 直接以視覺矩形繪製專屬按下態（避免最大化 Fitts's Law 延伸區爆框，P1-2）
     if matches!(
         pressed,
-        HitId::MinimizeButton | HitId::MaximizeButton | HitId::CloseButton
+        HitId::MinimizeButton
+            | HitId::MaximizeButton
+            | HitId::CloseButton
+            // 選單項目以反白表示，不另外疊按下狀態
+            | HitId::MenuItem(_)
+            | HitId::MenuPanel
+            | HitId::MenuBackdrop
     ) {
         return None;
     }
@@ -11050,59 +11250,7 @@ unsafe fn paint_tab_widget_detail(
         // 預覽：目前尺寸與設定的實際外觀（與小工具庫共用縮圖管線與快取）
         y = gallery_paint::paint_detail_preview(page, ui, w_idx, y)? + GROUP_GAP;
 
-        // 家族款式膠囊列（第一層）：所屬家族有多個款式時並列顯示，點擊跳轉到該款式
-        // （已安裝 → 開啟其個體檢視；整併後套件的其他模式 → 展示架看這個模式）。單一款式家族不顯示
-        {
-            let mut pills: Vec<gallery_paint::CategoryPillSpec> = Vec::new();
-            if let Some((family, _)) =
-                deskkit_common::family::registry::family_of_package(&entry.instance_key)
-            {
-                let current_id =
-                    deskkit_common::family::registry::variant_of_package(&entry.instance_key)
-                        .map(|v| v.id);
-                for variant in deskkit_common::family::registry::VARIANTS {
-                    if variant.family_id != family.id {
-                        continue;
-                    }
-                    pills.push(gallery_paint::CategoryPillSpec {
-                        label: variant.name.to_string(),
-                        dot_hue: None,
-                        selected: current_id == Some(variant.id),
-                        is_action: false,
-                        is_danger: false,
-                        hit: HitId::FamilyVariant(variant.id.to_string()),
-                    });
-                }
-            }
-            if pills.len() > 1 {
-                let pills_left = page.x0 + CARD_PAD;
-                let pills_w = (page.x1 - CARD_PAD) - pills_left;
-                let (rel_rects, pills_h) =
-                    gallery_paint::layout_category_pills(page.dwrite(), &pills, 0.0, 0.0, pills_w);
-                for (pill, rel) in pills.iter().zip(rel_rects.iter()) {
-                    let bounds = crate::focus::FocusRect::new(
-                        pills_left + rel.left,
-                        y + rel.top,
-                        pills_left + rel.right,
-                        y + rel.bottom,
-                    );
-                    let hovered = ui.hovered.as_ref() == Some(&pill.hit);
-                    gallery_paint::draw_category_pill(page, pill, bounds, hovered)?;
-                    ui.hits.push(HitZone {
-                        id: pill.hit.clone(),
-                        rect: D2D_RECT_F {
-                            left: bounds.left,
-                            top: bounds.top,
-                            right: bounds.right,
-                            bottom: bounds.bottom,
-                        },
-                    });
-                }
-                y += pills_h + 14.0;
-            }
-        }
-
-        // 卡片 A：顯示開關 + 尺寸
+        // 卡片 A：顯示開關 + 模式 + 尺寸（決定「這張卡片是什麼」的三件事放在一起）
         let note = entry.status_note.as_deref().filter(|_| entry.enabled);
         let paused = entry.safe_mode_paused && entry.enabled;
         // 額外的實例：說明它是第幾個，以及關閉就是移除這一個（可在 20 秒內復原）
@@ -11129,7 +11277,10 @@ unsafe fn paint_tab_widget_detail(
             page.choice_layout("尺寸", &size_labels, 0.0).height
         };
         let enable_h = row_height(caption);
-        page.card(y, enable_h + size_h)?;
+        let form = form_sections(manifest, &entry.config_values);
+        let mode_rows = page.field_rows(ui, w_idx, &entry.config_values, form.mode.as_slice());
+        let mode_h: f32 = mode_rows.iter().map(|r| r.height).sum();
+        page.card(y, enable_h + mode_h + size_h)?;
         let en_anim = ui.spring_value(
             &format!("w_en:{w_idx}"),
             if entry.enabled { 1.0 } else { 0.0 },
@@ -11177,6 +11328,11 @@ unsafe fn paint_tab_widget_detail(
         // 後加入的命中區優先：「載入」按鈕蓋過整列的開關
         ui.hits.extend(load_btn);
         y += enable_h;
+        for row in &mode_rows {
+            page.divider(y)?;
+            paint_config_row(page, ui, w_idx, &entry.config_values, row, y)?;
+            y += row.height;
+        }
         if !size_labels.is_empty() {
             page.divider(y)?;
             let sel_idx = manifest
@@ -11204,106 +11360,64 @@ unsafe fn paint_tab_widget_detail(
         let account_fields: Vec<&WidgetConfigField> = manifest
             .config
             .iter()
-            .filter(|f| f.group == "account")
+            .filter(|f| {
+                f.group == ACCOUNT_GROUP && field_visible_when(manifest, &entry.config_values, f)
+            })
             .collect();
-        let has_account_group = !account_fields.is_empty();
+        // 是否為「有帳號的小工具」由宣告決定，不受目前設定影響：帳號欄位全部隱藏時，
+        // 剩下的動作仍在帳號卡片，不會跳到另一張卡片
+        let has_account_group = manifest.config.iter().any(|f| f.group == ACCOUNT_GROUP);
         if has_account_group {
             y = paint_account_card(page, ui, w_idx, &entry, manifest, &account_fields, y)?;
         }
 
-        // 卡片 B：小工具自己的選項（依 `[[config]]` 生成對應控制項）。
-        // 帳號分組欄位改由帳號卡片繪製；`visible_when` 條件未成立的欄位不繪製——
-        // 但其值保留在 `config_values`（隱藏 ≠ 刪除，規格 C），條件再次成立時原選擇會回來
-        let visible_fields: Vec<&WidgetConfigField> = manifest
+        // 小工具自己的設定：常用的依 `group` 分卡（宣告順序），較少用的收在下方「進階設定」。
+        // `visible_when` 未成立的欄位不繪製，但值保留在 `config_values`（隱藏 ≠ 刪除，規格 C），
+        // 條件再次成立時原選擇會回來
+        for section in &form.basic {
+            let title = if section.title.is_empty() {
+                "選項"
+            } else {
+                section.title
+            };
+            y = page.group_header(title, y)?;
+            y = paint_field_card(page, ui, w_idx, &entry.config_values, &section.fields, y)?
+                + GROUP_GAP;
+        }
+        // 卡片上的快速切換只改變執行期狀態、不寫回設定：在設定卡片下方說明兩者可能不同
+        let changed_labels: Vec<&str> = manifest
             .config
             .iter()
-            .filter(|f| {
-                f.group != "account" && field_visible_when(manifest, &entry.config_values, f)
-            })
+            .filter(|f| entry.card_changed_settings.contains(&f.key))
+            .map(|f| f.label.as_str())
             .collect();
-        if !visible_fields.is_empty() {
-            y = page.group_header("選項", y)?;
-            // 同一張卡片內段數相同的分段控制共用同一寬度，左緣才會對齊
-            let mut seg_widths: HashMap<usize, f32> = HashMap::new();
-            for f in &visible_fields {
-                if matches!(f.field_type, ConfigFieldType::Choice) {
-                    let labels: Vec<&str> = f.options.iter().map(|o| o.label.as_str()).collect();
-                    let width = page.segmented_width(&labels);
-                    let slot = seg_widths.entry(labels.len()).or_insert(0.0);
-                    *slot = slot.max(width);
-                }
-            }
-            let shared_seg_width = |count: usize| seg_widths.get(&count).copied().unwrap_or(0.0);
-            let row_heights: Vec<f32> = visible_fields
-                .iter()
-                .map(|f| match f.field_type {
-                    ConfigFieldType::Choice => {
-                        let labels: Vec<&str> =
-                            f.options.iter().map(|o| o.label.as_str()).collect();
-                        page.choice_layout(&f.label, &labels, shared_seg_width(f.options.len()))
-                            .height
-                    }
-                    ConfigFieldType::Bool | ConfigFieldType::Number => row_height(&f.description),
-                    ConfigFieldType::Text => {
-                        let editing = ui
-                            .inline_edit
-                            .as_ref()
-                            .is_some_and(|e| e.w_idx == w_idx && e.key == f.key);
-                        if editing { 78.0 } else { ROW_H_CAPTION }
-                    }
-                })
-                .collect();
-            page.card(y, row_heights.iter().sum())?;
-
-            for (v_i, field) in visible_fields.iter().enumerate() {
-                let rh = row_heights.get(v_i).copied().unwrap_or(ROW_H);
-                let seg_w = if matches!(field.field_type, ConfigFieldType::Choice) {
-                    shared_seg_width(field.options.len())
-                } else {
-                    0.0
-                };
-                paint_config_row(page, ui, w_idx, &entry.config_values, field, y, rh, seg_w)?;
-                y += rh;
-                if v_i + 1 < visible_fields.len() {
-                    page.divider(y)?;
-                }
-            }
-            // 卡片上的快速切換只改變執行期狀態、不寫回設定：在設定卡片下方說明兩者可能不同
-            let changed_labels: Vec<&str> = manifest
-                .config
-                .iter()
-                .filter(|f| entry.card_changed_settings.contains(&f.key))
-                .map(|f| f.label.as_str())
-                .collect();
-            if let Some(note) = card_changed_settings_note(&changed_labels) {
-                let note_r = D2D_RECT_F {
+        if let Some(note) = card_changed_settings_note(&changed_labels) {
+            y -= GROUP_GAP;
+            draw_ui_text_in(
+                page.ctx,
+                page.dwrite(),
+                &note,
+                TextStyle {
+                    size: 11.0,
+                    weight: 400,
+                    align: 0,
+                    wrap: true,
+                    top: false,
+                },
+                D2D_RECT_F {
                     left: page.x0 + CARD_PAD,
                     top: y + 6.0,
                     right: page.x1 - CARD_PAD,
                     bottom: y + 6.0 + 32.0,
-                };
-                draw_ui_text_in(
-                    page.ctx,
-                    page.dwrite(),
-                    &note,
-                    TextStyle {
-                        size: 11.0,
-                        weight: 400,
-                        align: 0,
-                        wrap: true,
-                        top: false,
-                    },
-                    note_r,
-                    colors.text_secondary,
-                )?;
-                y += 38.0;
-            }
-            y += GROUP_GAP;
+                },
+                colors.text_secondary,
+            )?;
+            y += 38.0 + GROUP_GAP;
         }
 
         // 卡片 C：小工具自己的動作（依 `[[actions]]` 生成；一列一個，名稱在左、按鈕在右）。
         // 只是快速切換某個設定的動作（`mirrors_setting`）不重複列出：上方已經有那個設定
-        let shown_actions = manager_action_indices(manifest);
+        let shown_actions = visible_actions(manifest, &entry.config_values);
         // 有帳號分組的小工具：動作重新分配到帳號卡片（登入 → 供應商列；其餘 → 捷徑按鈕），
         // 不再顯示獨立「動作」卡片（規格 D）；其他小工具維持原來的動作卡片
         if !has_account_group && !shown_actions.is_empty() {
@@ -11344,66 +11458,79 @@ unsafe fn paint_tab_widget_detail(
             y += GROUP_GAP;
         }
 
-        // 揭密列（第三層）：「外觀與字型」——卡片外觀設定預設收合（規格 B）；
+        // 較少用的設定預設收合（漸進式揭露）：「進階設定」與「外觀與字型」。
         // 原「關於」卡片內容移至此頁標題列的 ⓘ Popover（見 paint_info_popover），內容不丟
-        let overridden = entry.tone_override.is_some() || entry.font_override.is_some();
-        let disclosed = ui.disclosed.contains(&w_idx);
-        let disclosure_label = appearance_disclosure_label(overridden);
-        let disclosure_h = 44.0;
-        let disclosure_mid = y + disclosure_h * 0.5;
-        draw_ui_text(
-            page.ctx,
-            page.dwrite(),
-            disclosure_label,
-            13.0,
-            500,
-            D2D_RECT_F {
-                left: page.x0 + CARD_PAD,
-                top: disclosure_mid - 9.0,
-                right: page.x1 - CARD_PAD - 28.0,
-                bottom: disclosure_mid + 9.0,
-            },
-            colors.text_primary,
-            0,
-        )?;
-        let _ = draw_vector_icon_on(
-            page.ctx,
-            page.gpu,
-            page.stroke,
-            if disclosed {
-                "chevron_down"
+        let advanced_open = ui.advanced_open.contains(&entry.instance_key);
+        let appearance_row = DisclosureRow {
+            title: "外觀與字型",
+            status: appearance_status(
+                entry.tone_override.is_some() || entry.font_override.is_some(),
+            )
+            .to_string(),
+            open: ui.disclosed.contains(&w_idx),
+            hit: HitId::WidgetAppearanceToggle(w_idx),
+        };
+        if form.advanced.is_empty() {
+            page.card(y, ROW_H)?;
+        } else {
+            let row = DisclosureRow {
+                title: "進階設定",
+                status: advanced_status(&form.advanced, &entry.config_values),
+                open: advanced_open,
+                hit: HitId::WidgetAdvancedToggle(w_idx),
+            };
+            if advanced_open {
+                // 項目少或只有一組：全部接在這一列下面。項目多：沒有分組的接在下面，有分組的各自成卡
+                let single_card = form.advanced.len() == 1
+                    || form.advanced.iter().map(|s| s.fields.len()).sum::<usize>()
+                        <= ADVANCED_INLINE_MAX;
+                let (inline, grouped): (Vec<_>, Vec<_>) = form
+                    .advanced
+                    .iter()
+                    .partition(|s| single_card || s.title.is_empty());
+                let fields: Vec<&WidgetConfigField> = inline
+                    .iter()
+                    .flat_map(|s| s.fields.iter().copied())
+                    .collect();
+                let rows = page.field_rows(ui, w_idx, &entry.config_values, &fields);
+                page.card(y, ROW_H + rows.iter().map(|r| r.height).sum::<f32>())?;
+                paint_disclosure_row(page, ui, row, y)?;
+                y += ROW_H;
+                for row in &rows {
+                    page.divider(y)?;
+                    paint_config_row(page, ui, w_idx, &entry.config_values, row, y)?;
+                    y += row.height;
+                }
+                y += GROUP_GAP;
+                for section in grouped {
+                    y = page.group_header(section.title, y)?;
+                    y = paint_field_card(
+                        page,
+                        ui,
+                        w_idx,
+                        &entry.config_values,
+                        &section.fields,
+                        y,
+                    )? + GROUP_GAP;
+                }
+                page.card(y, ROW_H)?;
             } else {
-                "chevron_right"
-            },
-            D2D_RECT_F {
-                left: page.x1 - CARD_PAD - 16.0,
-                top: disclosure_mid - 8.0,
-                right: page.x1 - CARD_PAD,
-                bottom: disclosure_mid + 8.0,
-            },
-            colors.text_muted,
-            IconSurface {
-                high_contrast: colors.high_contrast,
-                light_surface: false,
-            },
-        );
-        ui.hits.push(HitZone {
-            id: HitId::WidgetAppearanceToggle(w_idx),
-            rect: D2D_RECT_F {
-                left: page.x0,
-                top: y,
-                right: page.x1,
-                bottom: y + disclosure_h,
-            },
-        });
-        y += disclosure_h;
-        if disclosed {
-            y = tone_ui::paint_widget_appearance_body(page, ui, w_idx, y)? + GROUP_GAP;
+                page.card(y, ROW_H * 2.0)?;
+                paint_disclosure_row(page, ui, row, y)?;
+                y += ROW_H;
+                page.divider(y)?;
+            }
+        }
+        let appearance_open = appearance_row.open;
+        paint_disclosure_row(page, ui, appearance_row, y)?;
+        y += ROW_H;
+        if appearance_open {
+            y = tone_ui::paint_widget_appearance_body(page, ui, w_idx, y + 10.0)?;
         }
 
         // 破壞性動作放在最底、靠右，與資訊卡片分開。額外的實例（「天氣預報 2」）只移除這一個，
         // 解除安裝整個小工具留在第一個實例的頁面（`FP-30`）
-        y += 14.0;
+        y += GROUP_GAP;
         let (hit, label) = if entry.is_primary_instance() {
             (
                 HitId::WidgetUninstall(w_idx),
@@ -11445,85 +11572,672 @@ fn field_visible_when(
     deskkit_common::is_config_field_visible(&manifest.config, values, field)
 }
 
-/// 揭密列標籤（規格 B）：已有色調或字型覆寫時顯示「自訂」，否則顯示「跟隨全域」。
+/// 整合型帳號欄位的分組名稱（`[[config]] group`）。
+const ACCOUNT_GROUP: &str = "account";
+
+/// 「進階設定」不超過這個數量時不分組，全部放在同一張卡片。
+const ADVANCED_INLINE_MAX: usize = 3;
+
+/// 「外觀與字型」列右側的狀態（規格 B）：已有色調或字型覆寫時為「自訂」，否則「跟隨全域」。
 #[must_use]
-fn appearance_disclosure_label(overridden: bool) -> &'static str {
-    if overridden {
-        "外觀與字型 · 自訂"
+const fn appearance_status(overridden: bool) -> &'static str {
+    if overridden { "自訂" } else { "跟隨全域" }
+}
+
+/// 「進階設定」列右側的狀態：有幾項和預設值不同（收合時也看得出來）；全部是預設值時為空字串。
+fn advanced_status(sections: &[FormSection<'_>], values: &BTreeMap<String, String>) -> String {
+    let changed = sections
+        .iter()
+        .flat_map(|s| &s.fields)
+        .filter(|f| values.get(&f.key).is_some_and(|v| *v != f.default))
+        .count();
+    if changed == 0 {
+        String::new()
     } else {
-        "外觀與字型 · 跟隨全域"
+        format!("已自訂 {changed} 項")
     }
 }
 
-/// 繪製設定卡片中的一列設定：依欄位型別生成 Bool/Choice/Number/Text 控制項。
+/// 設定頁的一組欄位（一張卡片）；`title` 為宣告的 `group`，空字串 = 沒有分組。
+#[derive(Debug, Clone, PartialEq)]
+struct FormSection<'a> {
+    title: &'a str,
+    fields: Vec<&'a WidgetConfigField>,
+}
+
+/// 設定頁要顯示的欄位：隱藏的（`visible_when`）與只剩一個選項的都已排除，不含帳號分組。
+#[derive(Debug, Clone, PartialEq)]
+struct FormSections<'a> {
+    /// `mode` 設定：決定卡片顯示什麼，與「顯示在桌面」「尺寸」放在同一張卡片
+    mode: Option<&'a WidgetConfigField>,
+    /// 常用設定
+    basic: Vec<FormSection<'a>>,
+    /// 較少用的設定（`tier = "advanced"`）
+    advanced: Vec<FormSection<'a>>,
+}
+
+/// 依宣告順序把欄位分到各組；同名分組即使不相鄰也合併成一張卡片。
+fn form_sections<'a>(
+    manifest: &'a WidgetManifest,
+    values: &BTreeMap<String, String>,
+) -> FormSections<'a> {
+    let mut form = FormSections {
+        mode: None,
+        basic: Vec::new(),
+        advanced: Vec::new(),
+    };
+    for field in &manifest.config {
+        if field.group == ACCOUNT_GROUP || !field_visible_when(manifest, values, field) {
+            continue;
+        }
+        let is_choice = field.field_type == ConfigFieldType::Choice;
+        if is_choice && listed_options(field, field_value(field, values)).len() < 2 {
+            // 只剩一個選項：沒有東西可選
+            continue;
+        }
+        let basic = field.tier == ConfigTier::Basic;
+        if is_choice && basic && field.key == "mode" {
+            form.mode = Some(field);
+            continue;
+        }
+        let sections = if basic {
+            &mut form.basic
+        } else {
+            &mut form.advanced
+        };
+        match sections.iter_mut().find(|s| s.title == field.group) {
+            Some(section) => section.fields.push(field),
+            None => sections.push(FormSection {
+                title: &field.group,
+                fields: vec![field],
+            }),
+        }
+    }
+    form
+}
+
+/// 欄位目前的值（沒有儲存值時為預設值）。
+fn field_value<'a>(field: &'a WidgetConfigField, values: &'a BTreeMap<String, String>) -> &'a str {
+    values
+        .get(&field.key)
+        .map_or(field.default.as_str(), String::as_str)
+}
+
+/// 要列出的選項（`field.options` 的索引）：舊選項（`legacy`）只在它就是目前的值時列出。
+fn listed_options(field: &WidgetConfigField, current: &str) -> Vec<usize> {
+    field
+        .options
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| !o.legacy || o.value == current)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// 目前選取的選項索引；值不在選項中時為預設值，再沒有則為第一項。
+fn current_option(field: &WidgetConfigField, current: &str) -> usize {
+    let find = |value: &str| field.options.iter().position(|o| o.value == value);
+    find(current).or_else(|| find(&field.default)).unwrap_or(0)
+}
+
+/// 目前的值在分段控制中是第幾段（只計入列出的選項）。
+#[allow(clippy::cast_precision_loss)]
+fn choice_segment(field: &WidgetConfigField, current: &str) -> f32 {
+    let selected = current_option(field, current);
+    listed_options(field, current)
+        .iter()
+        .position(|&i| i == selected)
+        .unwrap_or(0) as f32
+}
+
+/// 選項適合用分段控制：2～3 項、沒有指定下拉選單，且 `segment_width` 不超過可用寬度的六成
+/// （還要留空間給標題與說明）。其餘一律用下拉選單，不換行、不擠成一團。
+fn fits_segmented(
+    field: &WidgetConfigField,
+    listed: usize,
+    segment_width: f32,
+    inner: f32,
+) -> bool {
+    (2..=deskkit_common::MAX_SEGMENTED_OPTIONS).contains(&listed)
+        && field.presentation != Some(ConfigPresentation::Dropdown)
+        && segment_width <= inner * 0.6
+}
+
+/// 管理中心目前要列出的動作：略過拖曳型動作（只有在卡片上拖曳才有意義）與 `visible_when` 未成立的動作。
+fn visible_actions<'a>(
+    manifest: &'a WidgetManifest,
+    values: &BTreeMap<String, String>,
+) -> Vec<(usize, &'a WidgetActionDecl)> {
+    manager_action_indices(manifest)
+        .into_iter()
+        .filter(|(_, act)| {
+            if act.drag {
+                return false;
+            }
+            let Some(condition) = &act.visible_when else {
+                return true;
+            };
+            // 規則與設定欄位完全相同（含條件鏈）：以帶著同一條件的欄位代入同一個判斷
+            manifest.config.first().is_some_and(|template| {
+                let probe = WidgetConfigField {
+                    visible_when: Some(condition.clone()),
+                    ..template.clone()
+                };
+                field_visible_when(manifest, values, &probe)
+            })
+        })
+        .collect()
+}
+
+/// 編輯中的文字設定是否已不在頁面上（條件不成立，或位於收合的「進階設定」）。
+fn inline_edit_hidden(ui: &ManagerUiState) -> bool {
+    let Some(edit) = ui.inline_edit.as_ref() else {
+        return false;
+    };
+    let Some(entry) = ui.widgets.get(edit.w_idx) else {
+        return false;
+    };
+    let Some(field) = entry.manifest.config.iter().find(|f| f.key == edit.key) else {
+        // 不是小工具設定（情境名稱等其他列內編輯）
+        return false;
+    };
+    let collapsed = field.tier == ConfigTier::Advanced
+        && field.group != ACCOUNT_GROUP
+        && !ui.advanced_open.contains(&entry.instance_key);
+    collapsed || !field_visible_when(&entry.manifest, &entry.config_values, field)
+}
+
+/// 某個選項設定的下拉選單；欄位不存在或沒有可選的項目時為 `None`。
+fn config_choice_menu(ui: &ManagerUiState, w_idx: usize, key: &str) -> Option<MenuPopover> {
+    let entry = ui.widgets.get(w_idx)?;
+    let field = entry.manifest.config.iter().find(|f| f.key == key)?;
+    let current = field_value(field, &entry.config_values);
+    let selected = current_option(field, current);
+    let entries: Vec<MenuEntry> = listed_options(field, current)
+        .into_iter()
+        .filter_map(|i| field.options.get(i).map(|o| (i, o)))
+        .map(|(i, o)| {
+            MenuEntry::Item(MenuItem {
+                checked: i == selected,
+                ..MenuItem::new(o.value.clone(), o.label.clone())
+            })
+        })
+        .collect();
+    (!entries.is_empty()).then(|| {
+        MenuPopover::new(
+            MenuOwner::ConfigChoice(w_idx, key.to_string()),
+            HitId::ConfigDropdown(w_idx, key.to_string()),
+            field.label.clone(),
+            MenuKind::Choice,
+            entries,
+        )
+    })
+}
+
+thread_local! {
+    /// 展開過「進階設定」的小工具（實例鍵）：管理中心關閉再開啟時沿用，程式結束後恢復收合。
+    static ADVANCED_OPEN: std::cell::RefCell<HashSet<String>> =
+        std::cell::RefCell::new(HashSet::new());
+}
+
+/// 這次執行期間展開過「進階設定」的小工具。
+fn session_advanced_open() -> HashSet<String> {
+    ADVANCED_OPEN.with(|open| open.borrow().clone())
+}
+
+/// 記住目前展開「進階設定」的小工具。
+fn remember_advanced_open(current: &HashSet<String>) {
+    ADVANCED_OPEN.with(|open| open.borrow_mut().clone_from(current));
+}
+
+/// 收合列：標題在左、狀態與箭頭在右，整列可點。
+struct DisclosureRow {
+    title: &'static str,
+    status: String,
+    open: bool,
+    hit: HitId,
+}
+
+/// 畫收合列（高 [`ROW_H`]，卡片底由呼叫端繪製）並登記命中區。
 ///
-/// 「選項」卡片與帳號卡片的通用設定列共用。`seg_width` 為段數相同的分段控制共用寬度
-/// （非 Choice 欄位傳 0.0）；`rh` 為列高（由呼叫端依卡片高度同一規則決定）。
-/// 快速切換只改變執行期狀態、不寫回設定。
+/// # Safety
+/// 呼叫端確保位於有效 Direct2D `BeginDraw`/`EndDraw` 期間。
+unsafe fn paint_disclosure_row(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    row: DisclosureRow,
+    y: f32,
+) -> Result<(), RenderError> {
+    let colors = page.colors;
+    let rect = D2D_RECT_F {
+        left: page.x0,
+        top: y,
+        right: page.x1,
+        bottom: y + ROW_H,
+    };
+    let right = page.x1 - CARD_PAD;
+    let mid = y + ROW_H * 0.5;
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        if ui.hovered.as_ref() == Some(&row.hit) {
+            paint_row_hover_capsule(page.ctx, rect, colors)?;
+        }
+        let _ = draw_vector_icon_on(
+            page.ctx,
+            page.gpu,
+            page.stroke,
+            if row.open {
+                "chevron_down"
+            } else {
+                "chevron_right"
+            },
+            D2D_RECT_F {
+                left: right - 12.0,
+                top: mid - 6.0,
+                right,
+                bottom: mid + 6.0,
+            },
+            colors.text_secondary,
+            IconSurface {
+                high_contrast: colors.high_contrast,
+                light_surface: false,
+            },
+        );
+        let status_right = right - 20.0;
+        let status_w = measure_ui_text(page.dwrite(), &row.status, 13.0, 400) + 2.0;
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            &row.status,
+            13.0,
+            400,
+            D2D_RECT_F {
+                left: status_right - status_w,
+                right: status_right,
+                ..rect
+            },
+            colors.text_secondary,
+            2,
+        )?;
+        page.row_label(
+            y,
+            ROW_H,
+            status_right - status_w - 12.0,
+            row.title,
+            "",
+            colors.text_secondary,
+        )?;
+    }
+    ui.hits.push(HitZone { id: row.hit, rect });
+    Ok(())
+}
+
+/// 設定列右側的控制項。
+#[derive(Debug, Clone, PartialEq)]
+enum FieldControl {
+    Toggle,
+    /// 分段控制：各段對應的選項索引與總寬度
+    Segmented {
+        listed: Vec<usize>,
+        width: f32,
+    },
+    /// 下拉按鈕的寬度
+    Dropdown {
+        width: f32,
+    },
+    Stepper,
+    /// 文字設定；`editing` 時改為就地輸入欄
+    Text {
+        editing: bool,
+    },
+}
+
+/// 一列設定的版面：高度與繪製都由同一份結果決定，卡片高度才會和內容一致。
+struct FieldRow<'a> {
+    field: &'a WidgetConfigField,
+    control: FieldControl,
+    /// 標題與說明可用的右界
+    label_right: f32,
+    /// 說明換行後的行數
+    caption_lines: u32,
+    height: f32,
+}
+
+/// 說明文字每多一行增加的列高（DIP）。
+const CAPTION_LINE_H: f32 = 16.0;
+/// 文字設定目前的值最多佔用的寬度（DIP；超過時以刪節號截斷）。
+const TEXT_VALUE_MAX_W: f32 = 200.0;
+
+/// 有 `lines` 行說明的列高。
+#[allow(clippy::cast_precision_loss)]
+fn described_row_height(lines: u32) -> f32 {
+    match lines {
+        0 => ROW_H,
+        n => ROW_H_CAPTION + (n - 1) as f32 * CAPTION_LINE_H,
+    }
+}
+
+/// 文字設定顯示的值：機密與私人訂閱網址不在設定頁明文顯示（避免螢幕分享或旁人窺見）。
+fn shown_text_value<'a>(key: &str, value: &'a str) -> &'a str {
+    if value.trim().is_empty() {
+        "未設定"
+    } else if is_sensitive_config_key(key) {
+        "已設定 ••••••"
+    } else {
+        value
+    }
+}
+
+impl PageCtx<'_> {
+    /// 一張卡片內各列的版面；段數相同的分段控制共用同一寬度，左緣才會對齊。
+    fn field_rows<'a>(
+        &self,
+        ui: &ManagerUiState,
+        w_idx: usize,
+        values: &BTreeMap<String, String>,
+        fields: &[&'a WidgetConfigField],
+    ) -> Vec<FieldRow<'a>> {
+        let mut rows: Vec<FieldRow<'a>> = fields
+            .iter()
+            .map(|&field| self.field_row(ui, w_idx, values, field))
+            .collect();
+        let mut shared: HashMap<usize, f32> = HashMap::new();
+        for row in &rows {
+            if let FieldControl::Segmented { listed, width } = &row.control {
+                let slot = shared.entry(listed.len()).or_insert(0.0);
+                *slot = slot.max(*width);
+            }
+        }
+        for row in &mut rows {
+            if let FieldControl::Segmented { listed, width } = &mut row.control {
+                let wide = shared.get(&listed.len()).copied().unwrap_or(*width);
+                let title_w = measure_ui_text(self.dwrite(), &row.field.label, 13.0, 500);
+                if self.x0 + CARD_PAD + title_w + 20.0 + wide <= self.x1 - CARD_PAD {
+                    *width = wide;
+                }
+                row.label_right = self.x1 - CARD_PAD - *width - 12.0;
+            }
+            self.finish_row(row);
+        }
+        rows
+    }
+
+    /// 單一欄位的控制項與寬度（高度由 [`Self::finish_row`] 決定）。
+    fn field_row<'a>(
+        &self,
+        ui: &ManagerUiState,
+        w_idx: usize,
+        values: &BTreeMap<String, String>,
+        field: &'a WidgetConfigField,
+    ) -> FieldRow<'a> {
+        let left = self.x0 + CARD_PAD;
+        let right = self.x1 - CARD_PAD;
+        let value = field_value(field, values);
+        let (control, control_w) = match field.field_type {
+            ConfigFieldType::Bool => (FieldControl::Toggle, TOGGLE_W),
+            ConfigFieldType::Choice => {
+                let listed = listed_options(field, value);
+                let labels: Vec<&str> = listed
+                    .iter()
+                    .filter_map(|&i| field.options.get(i).map(|o| o.label.as_str()))
+                    .collect();
+                let seg_w = self.segmented_width(&labels);
+                let title_w = measure_ui_text(self.dwrite(), &field.label, 13.0, 500);
+                if fits_segmented(field, listed.len(), seg_w, right - left)
+                    && title_w + 20.0 + seg_w <= right - left
+                {
+                    let width = seg_w;
+                    (FieldControl::Segmented { listed, width }, width)
+                } else {
+                    let label = field
+                        .options
+                        .get(current_option(field, value))
+                        .map_or("", |o| o.label.as_str());
+                    let width =
+                        dropdown::dropdown_button_width(self.dwrite(), label, (right - left) * 0.6);
+                    (FieldControl::Dropdown { width }, width)
+                }
+            }
+            ConfigFieldType::Number => {
+                let text = number_value_text(field, value);
+                let value_w = measure_ui_text(self.dwrite(), &text, 13.0, 400) + 2.0;
+                (FieldControl::Stepper, STEPPER_W + 8.0 + value_w)
+            }
+            ConfigFieldType::Text => {
+                let editing = ui
+                    .inline_edit
+                    .as_ref()
+                    .is_some_and(|e| e.w_idx == w_idx && e.key == field.key);
+                let width = if editing {
+                    0.0
+                } else {
+                    let shown = shown_text_value(&field.key, value);
+                    button_width(self.dwrite(), "編輯")
+                        + 10.0
+                        + (measure_ui_text(self.dwrite(), shown, 13.0, 400) + 2.0)
+                            .min(TEXT_VALUE_MAX_W)
+                };
+                (FieldControl::Text { editing }, width)
+            }
+        };
+        let gap = if control_w > 0.0 { 12.0 } else { 0.0 };
+        FieldRow {
+            field,
+            control,
+            label_right: right - control_w - gap,
+            caption_lines: 0,
+            height: ROW_H,
+        }
+    }
+
+    /// 依最後的標題寬度量測說明行數與列高。
+    #[allow(clippy::cast_precision_loss)]
+    fn finish_row(&self, row: &mut FieldRow<'_>) {
+        let width = (row.label_right - self.x0 - CARD_PAD).max(80.0);
+        row.caption_lines =
+            measure_paragraph_lines(self.dwrite(), row.field.description.trim(), 12.0, width);
+        row.height = if row.control == (FieldControl::Text { editing: true }) {
+            // 標題與提示、輸入欄，說明在輸入欄下方（輸入時最需要看到格式說明）
+            78.0 + row.caption_lines as f32 * CAPTION_LINE_H
+        } else {
+            described_row_height(row.caption_lines)
+        };
+    }
+
+    /// 設定列的標題與（可換行的）說明，整體垂直置中。
+    unsafe fn field_label(
+        &self,
+        y: f32,
+        row: &FieldRow<'_>,
+        title: &str,
+    ) -> Result<(), RenderError> {
+        let caption = row.field.description.trim();
+        let color = self.colors.text_secondary;
+        // SAFETY: 呼叫端保證位於有效繪製階段。
+        unsafe {
+            if row.caption_lines < 2 {
+                return self.row_label(y, row.height, row.label_right, title, caption, color);
+            }
+            let left = self.x0 + CARD_PAD;
+            let rect = D2D_RECT_F {
+                left,
+                top: y + 7.0,
+                right: row.label_right,
+                bottom: y + 26.0,
+            };
+            draw_ui_text(
+                self.ctx,
+                self.dwrite(),
+                title,
+                13.0,
+                500,
+                rect,
+                self.colors.text_primary,
+                0,
+            )?;
+            draw_ui_paragraph_top(
+                self.ctx,
+                self.dwrite(),
+                caption,
+                12.0,
+                D2D_RECT_F {
+                    top: y + 27.0,
+                    bottom: y + row.height,
+                    ..rect
+                },
+                color,
+            )
+        }
+    }
+}
+
+/// 數值設定顯示的文字：標籤尾端括號內的單位移到數值後面（「更新間隔（分鐘）」→「15 分鐘」）。
+fn number_value_text(field: &WidgetConfigField, value: &str) -> String {
+    let (_, unit) = split_label_unit(&field.label);
+    if unit.is_empty() {
+        value.to_string()
+    } else {
+        format!("{value} {unit}")
+    }
+}
+
+/// 畫一張設定卡片（底、每一列與分隔線）；回傳卡片底端的 Y 座標。
+///
+/// # Safety
+/// 呼叫端確保位於有效 Direct2D `BeginDraw`/`EndDraw` 期間。
+unsafe fn paint_field_card(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    w_idx: usize,
+    values: &BTreeMap<String, String>,
+    fields: &[&WidgetConfigField],
+    mut y: f32,
+) -> Result<f32, RenderError> {
+    let rows = page.field_rows(ui, w_idx, values, fields);
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        page.card(y, rows.iter().map(|r| r.height).sum())?;
+        for (i, row) in rows.iter().enumerate() {
+            if i > 0 {
+                page.divider(y)?;
+            }
+            paint_config_row(page, ui, w_idx, values, row, y)?;
+            y += row.height;
+        }
+    }
+    Ok(y)
+}
+
+/// 繪製設定卡片中的一列設定（版面由 [`PageCtx::field_rows`] 決定），並登記命中區。
+/// 設定頁各卡片與帳號卡片的通用設定列共用。
 ///
 /// # Safety
 /// 呼叫端確保位於有效 Direct2D `BeginDraw`/`EndDraw` 期間。
 #[allow(clippy::too_many_lines)]
-#[allow(clippy::too_many_arguments)]
 unsafe fn paint_config_row(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
     w_idx: usize,
     values: &BTreeMap<String, String>,
-    field: &WidgetConfigField,
+    row: &FieldRow<'_>,
     y: f32,
-    rh: f32,
-    seg_width: f32,
 ) -> Result<(), RenderError> {
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
         let colors = page.colors;
         let right = page.x1 - CARD_PAD;
-        let cur_val = values
-            .get(&field.key)
-            .map_or(field.default.as_str(), String::as_str);
-        match field.field_type {
-            ConfigFieldType::Bool => {
+        let field = row.field;
+        let rh = row.height;
+        let cur_val = field_value(field, values);
+        match &row.control {
+            FieldControl::Toggle => {
                 let on = cur_val == "true" || cur_val == "1";
                 let anim = ui.spring_value(
                     &format!("cfg:{w_idx}:{}", field.key),
                     if on { 1.0 } else { 0.0 },
                 );
-                page.toggle_row(
-                    y,
-                    &field.label,
-                    &field.description,
-                    colors.text_secondary,
+                let id = HitId::ConfigBool(w_idx, field.key.clone());
+                let rect = D2D_RECT_F {
+                    left: page.x0,
+                    top: y,
+                    right: page.x1,
+                    bottom: y + rh,
+                };
+                if ui.hovered.as_ref() == Some(&id) {
+                    paint_row_hover_capsule(page.ctx, rect, colors)?;
+                }
+                page.field_label(y, row, &field.label)?;
+                draw_mac_toggle(
+                    page.ctx,
+                    right - TOGGLE_W,
+                    y + (rh - TOGGLE_H) * 0.5,
                     anim,
+                    colors,
                 )?;
-                ui.hits.push(HitZone {
-                    id: HitId::ConfigBool(w_idx, field.key.clone()),
-                    rect: D2D_RECT_F {
-                        left: page.x0,
-                        top: y,
-                        right: page.x1,
-                        bottom: y + rh,
-                    },
-                });
+                ui.hits.push(HitZone { id, rect });
             }
-            ConfigFieldType::Choice => {
-                let labels: Vec<&str> = field.options.iter().map(|o| o.label.as_str()).collect();
-                let sel_idx = field
-                    .options
+            FieldControl::Segmented { listed, width } => {
+                let labels: Vec<&str> = listed
                     .iter()
-                    .position(|o| o.value == cur_val)
-                    .unwrap_or(0);
+                    .filter_map(|&i| field.options.get(i).map(|o| o.label.as_str()))
+                    .collect();
+                let anim = ui.spring_value(
+                    &format!("cfg:{w_idx}:{}", field.key),
+                    choice_segment(field, cur_val),
+                );
+                let top = y + (rh - CONTROL_H) * 0.5;
+                let seg = D2D_RECT_F {
+                    left: right - width,
+                    top,
+                    right,
+                    bottom: top + CONTROL_H,
+                };
+                page.field_label(y, row, &field.label)?;
+                draw_segmented_control(page.ctx, page.dwrite(), seg, &labels, anim, colors)?;
                 #[allow(clippy::cast_precision_loss)]
-                let anim = ui.spring_value(&format!("cfg:{w_idx}:{}", field.key), sel_idx as f32);
-                let zones = page.choice_row(y, &field.label, &labels, anim, seg_width)?;
-                for (o_i, rect) in zones.into_iter().enumerate() {
+                let seg_w = width / listed.len().max(1) as f32;
+                let mut left = seg.left;
+                for &option in listed {
                     ui.hits.push(HitZone {
-                        id: HitId::ConfigChoice(w_idx, field.key.clone(), o_i),
-                        rect,
+                        id: HitId::ConfigChoice(w_idx, field.key.clone(), option),
+                        rect: D2D_RECT_F {
+                            left,
+                            top: seg.top - 4.0,
+                            right: left + seg_w,
+                            bottom: seg.bottom + 4.0,
+                        },
                     });
+                    left += seg_w;
                 }
             }
-            ConfigFieldType::Number => {
+            FieldControl::Dropdown { width } => {
+                let id = HitId::ConfigDropdown(w_idx, field.key.clone());
+                let top = y + (rh - CONTROL_H) * 0.5;
+                let rect = D2D_RECT_F {
+                    left: right - width,
+                    top,
+                    right,
+                    bottom: top + CONTROL_H,
+                };
+                let label = field
+                    .options
+                    .get(current_option(field, cur_val))
+                    .map_or("", |o| o.label.as_str());
+                let active = ui.hovered.as_ref() == Some(&id)
+                    || ui.menu.as_ref().is_some_and(|m| m.anchor == id);
+                page.field_label(y, row, &field.label)?;
+                dropdown::draw_dropdown_button(
+                    page.ctx,
+                    page.dwrite(),
+                    page.stroke,
+                    crate::focus::FocusRect::new(rect.left, rect.top, rect.right, rect.bottom),
+                    label,
+                    active,
+                    colors,
+                )?;
+                ui.hits.push(HitZone { id, rect });
+            }
+            FieldControl::Stepper => {
                 let top = y + (rh - STEPPER_H) * 0.5;
                 let stepper = D2D_RECT_F {
                     left: right - STEPPER_W,
@@ -11539,13 +12253,8 @@ unsafe fn paint_config_row(
                     top: top + STEPPER_H * 0.5,
                     ..stepper
                 };
-                // 標籤尾端括號內的單位移到數值後面顯示（「更新間隔（分鐘）」→「15 分鐘」）
-                let (name, unit) = split_label_unit(&field.label);
-                let value_text = if unit.is_empty() {
-                    cur_val.to_string()
-                } else {
-                    format!("{cur_val} {unit}")
-                };
+                let (name, _) = split_label_unit(&field.label);
+                let value_text = number_value_text(field, cur_val);
                 let value_w = measure_ui_text(page.dwrite(), &value_text, 13.0, 400) + 2.0;
                 let value_r = D2D_RECT_F {
                     left: stepper.left - 8.0 - value_w,
@@ -11553,14 +12262,7 @@ unsafe fn paint_config_row(
                     right: stepper.left - 8.0,
                     bottom: y + rh,
                 };
-                page.row_label(
-                    y,
-                    rh,
-                    value_r.left - 12.0,
-                    name,
-                    &field.description,
-                    colors.text_secondary,
-                )?;
+                page.field_label(y, row, name)?;
                 draw_ui_text(
                     page.ctx,
                     page.dwrite(),
@@ -11599,12 +12301,8 @@ unsafe fn paint_config_row(
                     },
                 });
             }
-            ConfigFieldType::Text => {
-                let editing_here = ui
-                    .inline_edit
-                    .as_ref()
-                    .is_some_and(|e| e.w_idx == w_idx && e.key == field.key);
-                if editing_here {
+            FieldControl::Text { editing } => {
+                if *editing {
                     let is_sensitive = ui.inline_edit.as_ref().is_some_and(|e| e.sensitive);
                     let is_revealed = ui.inline_edit.as_ref().is_some_and(|e| e.revealed);
                     let draft_preview = ui
@@ -11753,16 +12451,20 @@ unsafe fn paint_config_row(
                             0,
                         )?;
                     }
+                    draw_ui_paragraph_top(
+                        page.ctx,
+                        page.dwrite(),
+                        field.description.trim(),
+                        12.0,
+                        D2D_RECT_F {
+                            left: page.x0 + CARD_PAD,
+                            top: y + 70.0,
+                            right: row.label_right,
+                            bottom: y + rh,
+                        },
+                        colors.text_secondary,
+                    )?;
                 } else {
-                    // 機密與私人訂閱網址不在設定頁明文顯示（避免螢幕分享或旁人窺見）
-                    let shown_val =
-                        if is_sensitive_config_key(&field.key) && !cur_val.trim().is_empty() {
-                            "••••••••（已設定）"
-                        } else if cur_val.trim().is_empty() {
-                            "未設定"
-                        } else {
-                            cur_val
-                        };
                     let edit_id = HitId::ConfigTextEdit(w_idx, field.key.clone());
                     let edit_r = page.button_right(
                         right,
@@ -11772,13 +12474,21 @@ unsafe fn paint_config_row(
                         ButtonKind::Normal,
                         ui.hovered.as_ref() == Some(&edit_id),
                     )?;
-                    page.row_label(
-                        y,
-                        rh,
-                        edit_r.left - 12.0,
-                        &field.label,
-                        shown_val,
+                    page.field_label(y, row, &field.label)?;
+                    draw_ui_text(
+                        page.ctx,
+                        page.dwrite(),
+                        shown_text_value(&field.key, cur_val),
+                        13.0,
+                        400,
+                        D2D_RECT_F {
+                            left: row.label_right + 12.0,
+                            top: y,
+                            right: edit_r.left - 10.0,
+                            bottom: y + rh,
+                        },
                         colors.text_secondary,
+                        2,
                     )?;
                     ui.hits.push(HitZone {
                         id: edit_id,
@@ -11818,7 +12528,6 @@ unsafe fn paint_account_card(
     unsafe {
         let colors = page.colors;
         let right = page.x1 - CARD_PAD;
-        let mut cur_y = page.group_header("帳號", y)?;
 
         // 通用設定列：帳號分組中非 `show_X` 布林欄位（如 active_provider）
         let generic_fields: Vec<&&WidgetConfigField> = account_fields
@@ -11832,60 +12541,41 @@ unsafe fn paint_account_card(
             .collect();
 
         // 被供应商列吸收的登入動作（`login_{供應商鍵}`）
+        let actions = visible_actions(manifest, &entry.config_values);
         let consumed: Vec<usize> = provider_fields
             .iter()
             .filter_map(|f| {
                 let key = f.key.strip_prefix("show_").unwrap_or(f.key.as_str());
-                manager_action_indices(manifest)
+                actions
                     .iter()
                     .find(|(_, a)| a.id == format!("login_{key}"))
                     .map(|(idx, _)| *idx)
             })
             .collect();
         // 剩餘動作 → 頁腳捷徑按鈕
-        let remaining: Vec<(usize, &WidgetActionDecl)> = manager_action_indices(manifest)
-            .into_iter()
+        let remaining: Vec<(usize, &WidgetActionDecl)> = actions
+            .iter()
+            .copied()
             .filter(|(idx, _)| !consumed.contains(idx))
             .collect();
 
-        // 預計算列高與卡片高度（分隔線繪在列邊界、不佔額外高度）
-        let mut generic_heights: Vec<f32> = Vec::new();
-        for f in &generic_fields {
-            let h = match f.field_type {
-                ConfigFieldType::Choice => {
-                    let labels: Vec<&str> = f.options.iter().map(|o| o.label.as_str()).collect();
-                    page.choice_layout(&f.label, &labels, page.segmented_width(&labels))
-                        .height
-                }
-                ConfigFieldType::Bool | ConfigFieldType::Number => row_height(&f.description),
-                ConfigFieldType::Text => {
-                    let editing = ui
-                        .inline_edit
-                        .as_ref()
-                        .is_some_and(|e| e.w_idx == w_idx && e.key == f.key);
-                    if editing { 78.0 } else { ROW_H_CAPTION }
-                }
-            };
-            generic_heights.push(h);
+        // 列高與卡片高度（分隔線繪在列邊界、不佔額外高度）
+        let generic: Vec<&WidgetConfigField> = generic_fields.iter().map(|f| **f).collect();
+        let generic_rows = page.field_rows(ui, w_idx, &entry.config_values, &generic);
+        if generic_rows.is_empty() && provider_fields.is_empty() && remaining.is_empty() {
+            return Ok(y);
         }
+        let mut cur_y = page.group_header("帳號", y)?;
         #[allow(clippy::cast_precision_loss)]
-        let card_h = generic_heights.iter().sum::<f32>()
+        let card_h = generic_rows.iter().map(|r| r.height).sum::<f32>()
             + ROW_H * (providers_len(provider_fields.len(), remaining.len()) as f32);
         page.card(cur_y, card_h)?;
 
-        // 通用設定列（與「選項」卡片共用列繪製器）
-        for (gi, f) in generic_fields.iter().enumerate() {
-            let rh = generic_heights[gi];
-            let seg_w = if matches!(f.field_type, ConfigFieldType::Choice) {
-                let labels: Vec<&str> = f.options.iter().map(|o| o.label.as_str()).collect();
-                page.segmented_width(&labels)
-            } else {
-                0.0
-            };
-            paint_config_row(page, ui, w_idx, &entry.config_values, f, cur_y, rh, seg_w)?;
-            cur_y += rh;
-            if gi + 1 < generic_fields.len() || !provider_fields.is_empty() || !remaining.is_empty()
-            {
+        // 通用設定列（與其他設定卡片共用列繪製器）
+        for (gi, row) in generic_rows.iter().enumerate() {
+            paint_config_row(page, ui, w_idx, &entry.config_values, row, cur_y)?;
+            cur_y += row.height;
+            if gi + 1 < generic_rows.len() || !provider_fields.is_empty() || !remaining.is_empty() {
                 page.divider(cur_y)?;
             }
         }
@@ -11979,18 +12669,8 @@ unsafe fn paint_account_card(
                     bottom: row_y + ROW_H,
                 },
             });
-            if let (Some(a_idx), Some(act)) = (
-                manager_action_indices(manifest)
-                    .iter()
-                    .find(|(_, a)| a.id == format!("login_{key}"))
-                    .map(|(idx, _)| *idx),
-                manifest.actions.get(
-                    manager_action_indices(manifest)
-                        .iter()
-                        .find(|(_, a)| a.id == format!("login_{key}"))
-                        .map_or(0, |(idx, _)| *idx),
-                ),
-            ) {
+            let login = format!("login_{key}");
+            if let Some(&(a_idx, act)) = actions.iter().find(|(_, a)| a.id == login) {
                 let btn = page.button_right(
                     toggle_x - 12.0,
                     row_y,
@@ -12035,10 +12715,10 @@ unsafe fn paint_account_card(
     }
 }
 
-/// 供應商列與頁腳列的列數（卡片高度計算用）
+/// 供應商列與頁腳列的列數（卡片高度計算用）：頁腳的動作並排在同一列。
 #[must_use]
 fn providers_len(provider_count: usize, foot_count: usize) -> usize {
-    provider_count + foot_count
+    provider_count + foot_count.min(1)
 }
 
 /// 套件資訊 Popover（標題列「ⓘ」）：版本／作者／來源／識別碼／權限＋「複製識別碼」。
@@ -16029,9 +16709,9 @@ default = "true"
             press_overlay_radius(&HitId::GallerySearch, row),
             gallery_paint::SEARCH_RADIUS
         );
-        // 款式膠囊：與自繪 pill 同半徑
+        // 類別膠囊：與自繪 pill 同半徑
         assert_eq!(
-            press_overlay_radius(&HitId::FamilyVariant("gpu".to_string()), row),
+            press_overlay_radius(&HitId::GalleryAddCategory, row),
             gallery_paint::CAT_PILL_RADIUS
         );
         // 分段控制：膠囊（高度即直徑）
@@ -16198,9 +16878,9 @@ default = "true"
     /// 規格 B：揭密列標籤與切換語義——第一次按展開、第二次按收合；
     /// 有色調或字型覆寫時標籤為「自訂」，否則「跟隨全域」。
     #[test]
-    fn appearance_disclosure_label_and_toggle_semantics() {
-        assert_eq!(appearance_disclosure_label(true), "外觀與字型 · 自訂");
-        assert_eq!(appearance_disclosure_label(false), "外觀與字型 · 跟隨全域");
+    fn appearance_status_and_toggle_semantics() {
+        assert_eq!(appearance_status(true), "自訂");
+        assert_eq!(appearance_status(false), "跟隨全域");
         // 切換語義與 dispatch 臂相同：`if !insert { remove }`
         let mut disclosed: HashSet<usize> = HashSet::new();
         if !disclosed.insert(3) {
@@ -16211,5 +16891,587 @@ default = "true"
             disclosed.remove(&3);
         }
         assert!(!disclosed.contains(&3));
+    }
+
+    /// 設定頁測試用的小工具：模式、舊選項、進階設定、條件式欄位與動作各至少一個。
+    const FORM_MANIFEST: &str = r#"
+[widget]
+id = "com.example.form"
+name = "表單"
+version = "1.0.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2", "medium_4x2"]
+default_size = "small_2x2"
+
+[permissions]
+telemetry = []
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 1000
+
+[[config]]
+key = "mode"
+label = "模式"
+type = "choice"
+default = "clock"
+options = [
+  { value = "clock", label = "時鐘" },
+  { value = "world", label = "世界時間" },
+  { value = "calendar", label = "行事曆" },
+  { value = "countdown", label = "倒數日" },
+]
+
+[[config]]
+key = "style"
+label = "樣式"
+description = "選擇卡片的呈現方式"
+type = "choice"
+default = "ring"
+group = "外觀"
+options = [
+  { value = "ring", label = "圓環" },
+  { value = "bar", label = "長條" },
+  { value = "dash", label = "儀表板", legacy = true },
+]
+
+[[config]]
+key = "seconds"
+label = "顯示秒數"
+description = "每秒更新一次；關閉時每分鐘更新一次，較省電。這段說明刻意寫得很長，長到一行放不下，需要換行才能完整讀完，而且列高必須跟著變高，不能把後面的文字截掉。"
+type = "bool"
+default = "false"
+visible_when = { key = "mode", equals = "clock" }
+
+[[config]]
+key = "city"
+label = "城市"
+type = "text"
+default = ""
+visible_when = { key = "mode", equals = "world" }
+
+[[config]]
+key = "only_old"
+label = "只剩一個選項"
+type = "choice"
+default = "a"
+options = [{ value = "a", label = "甲" }, { value = "b", label = "乙", legacy = true }]
+
+[[config]]
+key = "warn"
+label = "提醒門檻（%）"
+type = "number"
+default = "20"
+min = 5
+max = 50
+step = 5
+tier = "advanced"
+
+[[config]]
+key = "token"
+label = "權杖"
+type = "text"
+default = ""
+group = "憑證"
+tier = "advanced"
+
+[[actions]]
+id = "sync"
+label = "立即同步"
+visible_when = { key = "mode", equals = "calendar" }
+
+[[actions]]
+id = "volume"
+label = "音量"
+drag = true
+
+[[actions]]
+id = "refresh"
+label = "重新整理"
+"#;
+
+    fn form_entry(values: &[(&str, &str)]) -> ManagerWidgetEntry {
+        let manifest = WidgetManifest::from_toml_str(FORM_MANIFEST).expect("manifest");
+        ManagerWidgetEntry {
+            instance_key: manifest.widget.id.clone(),
+            instance_index: 1,
+            selected_size: manifest.widget.default_size,
+            manifest,
+            source: PackageSource::Bundled,
+            enabled: true,
+            config_values: values
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            status_note: None,
+            load_failed: false,
+            safe_mode_paused: false,
+            card_changed_settings: Vec::new(),
+            content_tag: String::new(),
+            tone_override: None,
+            category_id: "other".to_string(),
+            font_override: None,
+        }
+    }
+
+    fn form_ui(values: &[(&str, &str)]) -> ManagerUiState {
+        let mut input = manager_input_stub();
+        input.widgets = vec![form_entry(values)];
+        let mut ui = ManagerUiState::from_input(&input, false, MANAGER_FIRST_WIDGET_TAB);
+        ui.entrance = SpringVal::new(1.0);
+        ui
+    }
+
+    fn field<'a>(entry: &'a ManagerWidgetEntry, key: &str) -> &'a WidgetConfigField {
+        entry
+            .manifest
+            .config
+            .iter()
+            .find(|f| f.key == key)
+            .expect("field")
+    }
+
+    fn keys<'a>(sections: &[FormSection<'a>]) -> Vec<(&'a str, Vec<&'a str>)> {
+        sections
+            .iter()
+            .map(|s| (s.title, s.fields.iter().map(|f| f.key.as_str()).collect()))
+            .collect()
+    }
+
+    /// 離屏畫一幀（命中區、無障礙清單與內容高度和實機相同），不輸出圖檔。
+    fn paint_offscreen(gpu: &SharedGpuDevice, ui: &mut ManagerUiState) {
+        // SAFETY: 於測試擁有的裝置建立離屏目標並成對呼叫 `BeginDraw`/`EndDraw`。
+        unsafe {
+            let ctx = gpu
+                .d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .expect("ctx");
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                ..Default::default()
+            };
+            let size = D2D_SIZE_U {
+                width: 820,
+                height: 580,
+            };
+            let target = ctx
+                .CreateBitmap(size, None, 0, &raw const props)
+                .expect("target");
+            ctx.SetTarget(&target);
+            ctx.BeginDraw();
+            let painted = paint_manager_window(&ctx, gpu, ui, false);
+            ctx.EndDraw(None, None).expect("end");
+            painted.expect("paint");
+        }
+    }
+
+    fn hit_rect(ui: &ManagerUiState, id: &HitId) -> Option<D2D_RECT_F> {
+        ui.hits.iter().find(|z| &z.id == id).map(|z| z.rect)
+    }
+
+    fn with_form_runtime(ui: ManagerUiState, test: impl FnOnce(&mut WindowRuntime<'_, '_>)) {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+        let mut on_event = |_: ManagerHostEvent<'_>| -> bool { false };
+        let mut runtime = WindowRuntime {
+            gpu: &gpu,
+            presenter: Presenter::Pending,
+            shadow_hwnd: None,
+            metrics: HostMetrics {
+                card_width: MANAGER_WIDTH_DIP,
+                card_height: MANAGER_HEIGHT_DIP,
+                margin: SHADOW_MARGIN_DIP,
+                radius: MANAGER_RADIUS_DIP,
+                scale: 1.0,
+            },
+            ui,
+            dpi_scale: 1.0,
+            ui_zoom: 1.0,
+            zoom_resizing: false,
+            on_event: &mut on_event,
+            edit_colors: Rc::new(EditColorTable::default()),
+            resizing: false,
+            shadow_dirty: false,
+            tracking_mouse: false,
+            timer_running: false,
+            stale_while_hidden: false,
+            accepted: false,
+            done: false,
+            want_material: false,
+            shadow_alpha: 0.36,
+            uia: None,
+            search: None,
+            inline_field: None,
+            pending_window_cmd: None,
+            pending_modal: None,
+            thumb_clock: gallery_runtime::ThumbClock::new(Instant::now()),
+        };
+        paint_offscreen(&gpu, &mut runtime.ui);
+        test(&mut runtime);
+    }
+
+    fn value<'a>(rt: &'a WindowRuntime<'_, '_>, key: &str) -> Option<&'a str> {
+        rt.ui.widgets[0].config_values.get(key).map(String::as_str)
+    }
+
+    #[test]
+    fn form_sections_split_tiers_and_groups_and_hide_what_does_not_apply() {
+        let entry = form_entry(&[]);
+        let form = form_sections(&entry.manifest, &entry.config_values);
+        assert_eq!(form.mode.map(|f| f.key.as_str()), Some("mode"));
+        // 只剩一個選項的設定不列出；條件不成立的欄位不列出
+        assert_eq!(
+            keys(&form.basic),
+            [("外觀", vec!["style"]), ("", vec!["seconds"])]
+        );
+        assert_eq!(
+            keys(&form.advanced),
+            [("", vec!["warn"]), ("憑證", vec!["token"])]
+        );
+        // 換模式後即時改變；舊選項是目前的值時該設定重新出現
+        let entry = form_entry(&[("mode", "world"), ("only_old", "b")]);
+        let form = form_sections(&entry.manifest, &entry.config_values);
+        assert_eq!(
+            keys(&form.basic),
+            [("外觀", vec!["style"]), ("", vec!["city", "only_old"])]
+        );
+    }
+
+    #[test]
+    fn legacy_options_are_listed_only_while_selected() {
+        let entry = form_entry(&[]);
+        let style = field(&entry, "style");
+        assert_eq!(listed_options(style, "ring"), [0, 1]);
+        assert_eq!(listed_options(style, "dash"), [0, 1, 2]);
+        assert!((choice_segment(style, "dash") - 2.0).abs() < f32::EPSILON);
+        // 不認得的值視為預設值
+        assert_eq!(current_option(style, "gone"), 0);
+        // 分段控制的位置只計入列出的選項
+        let mut first_is_old = style.clone();
+        first_is_old.options.rotate_right(1);
+        assert_eq!(listed_options(&first_is_old, "bar"), [1, 2]);
+        assert!((choice_segment(&first_is_old, "bar") - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn short_choices_stay_segmented_and_the_rest_use_the_dropdown() {
+        let entry = form_entry(&[]);
+        let style = field(&entry, "style");
+        assert!(fits_segmented(style, 2, 160.0, 500.0));
+        assert!(fits_segmented(style, 3, 240.0, 500.0));
+        assert!(!fits_segmented(style, 4, 240.0, 500.0));
+        // 標籤太長：即使只有兩項也改用下拉選單，不換行
+        assert!(!fits_segmented(style, 2, 320.0, 500.0));
+        let explicit = WidgetConfigField {
+            presentation: Some(ConfigPresentation::Dropdown),
+            ..style.clone()
+        };
+        assert!(!fits_segmented(&explicit, 2, 160.0, 500.0));
+    }
+
+    #[test]
+    fn actions_follow_visible_when_and_never_list_drag_actions() {
+        let ids = |values: &[(&str, &str)]| -> Vec<String> {
+            let entry = form_entry(values);
+            visible_actions(&entry.manifest, &entry.config_values)
+                .iter()
+                .map(|(_, a)| a.id.clone())
+                .collect()
+        };
+        assert_eq!(ids(&[]), ["refresh"]);
+        assert_eq!(ids(&[("mode", "calendar")]), ["sync", "refresh"]);
+    }
+
+    #[test]
+    fn collapsed_advanced_row_reports_customised_settings() {
+        let status = |values: &[(&str, &str)]| {
+            let entry = form_entry(values);
+            let form = form_sections(&entry.manifest, &entry.config_values);
+            advanced_status(&form.advanced, &entry.config_values)
+        };
+        assert_eq!(status(&[]), "");
+        // 存著預設值、或只改了常用設定：不算
+        assert_eq!(status(&[("warn", "20"), ("style", "bar")]), "");
+        assert_eq!(status(&[("warn", "25"), ("token", "x")]), "已自訂 2 項");
+    }
+
+    #[test]
+    fn advanced_settings_open_per_widget_and_are_remembered_for_the_session() {
+        let hwnd = HWND::default();
+        let toggle = HitId::WidgetAdvancedToggle(0);
+        let warn = HitId::ConfigNumberInc(0, "warn".to_string());
+        with_form_runtime(form_ui(&[]), |rt| {
+            assert!(hit_rect(&rt.ui, &toggle).is_some());
+            assert!(hit_rect(&rt.ui, &warn).is_none());
+            rt.handle_click(hwnd, toggle.clone());
+            paint_offscreen(rt.gpu, &mut rt.ui);
+            assert!(hit_rect(&rt.ui, &warn).is_some());
+        });
+        // 管理中心重新開啟（同一次執行期間）：仍然展開
+        let reopened = form_ui(&[]);
+        assert!(reopened.advanced_open.contains("com.example.form"));
+        with_form_runtime(reopened, |rt| {
+            rt.handle_click(hwnd, toggle.clone());
+        });
+        assert!(form_ui(&[]).advanced_open.is_empty());
+    }
+
+    #[test]
+    fn row_heights_match_what_is_painted() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+        for advanced in [false, true] {
+            for mode in ["clock", "world", "calendar"] {
+                let mut ui = form_ui(&[("mode", mode)]);
+                if advanced {
+                    ui.advanced_open.insert("com.example.form".to_string());
+                }
+                paint_offscreen(&gpu, &mut ui);
+                // 內容高度剛好包住最後一個控制項（「解除安裝」）
+                let last = hit_rect(&ui, &HitId::WidgetUninstall(0)).expect("uninstall");
+                assert!(ui.content_extent >= last.bottom, "{mode} {advanced}");
+                assert!(ui.content_extent - last.bottom <= 40.0, "{mode} {advanced}");
+                // 設定頁的控制項彼此不重疊
+                let rows: Vec<&HitZone> = ui
+                    .hits
+                    .iter()
+                    .filter(|z| {
+                        matches!(
+                            z.id,
+                            HitId::WidgetEnabledToggle(_)
+                                | HitId::ConfigBool(..)
+                                | HitId::ConfigDropdown(..)
+                                | HitId::ConfigTextEdit(..)
+                                | HitId::WidgetAction(..)
+                                | HitId::WidgetAdvancedToggle(_)
+                                | HitId::WidgetAppearanceToggle(_)
+                                | HitId::WidgetUninstall(_)
+                        )
+                    })
+                    .collect();
+                for (i, a) in rows.iter().enumerate() {
+                    for b in rows.iter().skip(i + 1) {
+                        assert!(
+                            a.rect.bottom <= b.rect.top + 0.01
+                                || b.rect.bottom <= a.rect.top + 0.01,
+                            "{:?} {:?}",
+                            a.id,
+                            b.id
+                        );
+                    }
+                }
+            }
+        }
+        // 長說明換行：列變高，而且每一行都放得進列內
+        let mut ui = form_ui(&[]);
+        paint_offscreen(&gpu, &mut ui);
+        let row = hit_rect(&ui, &HitId::ConfigBool(0, "seconds".to_string())).expect("row");
+        assert!(row.bottom - row.top >= described_row_height(2) - 0.01);
+        assert!((described_row_height(1) - ROW_H_CAPTION).abs() < f32::EPSILON);
+        for lines in 2..6 {
+            #[allow(clippy::cast_precision_loss)]
+            let text_bottom = 27.0 + lines as f32 * CAPTION_LINE_H;
+            assert!(described_row_height(lines) >= text_bottom);
+        }
+    }
+
+    #[test]
+    fn dropdown_opens_picks_and_returns_focus_with_the_keyboard() {
+        let hwnd = HWND::default();
+        let anchor = "w0:cfg:mode";
+        with_form_runtime(form_ui(&[]), |rt| {
+            rt.ui.focus.set(Some(anchor.to_string()));
+            assert!(rt.handle_nav_key(hwnd, NavKey::Down, false));
+            paint_offscreen(rt.gpu, &mut rt.ui);
+            assert_eq!(rt.ui.focus.current.as_deref(), Some("menu:clock"));
+            // 開啟的那次按鍵不放（自動重複）：不會接著選定
+            assert!(rt.handle_nav_key(hwnd, NavKey::Enter, true));
+            assert!(rt.ui.menu.is_some());
+            rt.handle_nav_key(hwnd, NavKey::Down, false);
+            rt.handle_nav_key(hwnd, NavKey::Enter, false);
+            assert!(rt.ui.menu.is_none());
+            assert_eq!(value(rt, "mode"), Some("world"));
+            paint_offscreen(rt.gpu, &mut rt.ui);
+            assert_eq!(rt.ui.focus.current.as_deref(), Some(anchor));
+            // 欄位隨模式即時換掉
+            assert!(hit_rect(&rt.ui, &HitId::ConfigTextEdit(0, "city".into())).is_some());
+            assert!(hit_rect(&rt.ui, &HitId::ConfigBool(0, "seconds".into())).is_none());
+            // Esc 只關閉選單：設定不變、視窗不關
+            rt.activate(hwnd, anchor);
+            assert!(rt.ui.menu.is_some());
+            rt.handle_nav_key(hwnd, NavKey::End, false);
+            rt.handle_nav_key(hwnd, NavKey::Escape, false);
+            assert!(rt.ui.menu.is_none() && !rt.done);
+            assert_eq!(value(rt, "mode"), Some("world"));
+            assert_eq!(rt.ui.focus.current.as_deref(), Some(anchor));
+        });
+    }
+
+    #[test]
+    fn clicking_outside_an_open_menu_only_closes_it() {
+        let hwnd = HWND::default();
+        let dropdown = HitId::ConfigDropdown(0, "mode".to_string());
+        with_form_runtime(form_ui(&[]), |rt| {
+            rt.handle_click(hwnd, dropdown.clone());
+            paint_offscreen(rt.gpu, &mut rt.ui);
+            // 選單外的任何地方（包含關閉鈕與側邊欄）都是「關閉選單」
+            for (x, y) in [(40.0, 60.0), (800.0, 20.0), (300.0, 560.0)] {
+                assert_eq!(rt.ui.hit_at(x, y), Some(HitId::MenuBackdrop));
+            }
+            let menu = rt.ui.menu.as_ref().expect("menu");
+            let row = menu.row_rect(2).expect("row");
+            let (x, y) = (row.left + 20.0, row.top + 10.0);
+            assert_eq!(rt.ui.hit_at(x, y), Some(HitId::MenuItem(2)));
+            rt.handle_click(hwnd, HitId::MenuBackdrop);
+            assert!(rt.ui.menu.is_none());
+            assert!(rt.ui.widgets[0].enabled && value(rt, "mode").is_none());
+            // 再按一次同一個控制項：開啟後關閉
+            rt.handle_click(hwnd, dropdown.clone());
+            assert!(rt.ui.menu.is_some());
+            rt.handle_click(hwnd, dropdown.clone());
+            assert!(rt.ui.menu.is_none());
+            // 滾輪在選單外：關閉並讓頁面照常捲動；在選單內：捲動選單
+            rt.handle_click(hwnd, dropdown.clone());
+            paint_offscreen(rt.gpu, &mut rt.ui);
+            assert!(rt.wheel_over_menu(x, y, 32.0));
+            assert!(rt.ui.menu.is_some());
+            assert!(!rt.wheel_over_menu(40.0, 60.0, 32.0));
+            assert!(rt.ui.menu.is_none());
+            // 換頁關閉選單
+            rt.handle_click(hwnd, dropdown);
+            rt.switch_tab(MANAGER_TAB_APPEARANCE);
+            assert!(rt.ui.menu.is_none());
+        });
+    }
+
+    #[test]
+    fn open_menu_is_the_top_list_and_the_only_place_for_focus() {
+        use a11y::{A11yTree, ContainerKind, MENU_KEY, NodeRole, Role};
+        let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+        let mut ui = form_ui(&[]);
+        let mode = &mut ui.widgets[0].manifest.config[0];
+        for n in 4..40 {
+            mode.options.push(deskkit_common::ConfigChoiceOption {
+                value: format!("v{n}"),
+                label: format!("選項 {n}"),
+                legacy: false,
+            });
+        }
+        let mut menu = config_choice_menu(&ui, 0, "mode").expect("menu");
+        if let Some(MenuEntry::Item(item)) = menu.entries.get_mut(2) {
+            item.disabled = true;
+        }
+        ui.menu = Some(menu);
+        ui.sync_menu_focus();
+        paint_offscreen(&gpu, &mut ui);
+        let item = |key: &str| {
+            ui.a11y_items
+                .iter()
+                .find(|i| i.key == key)
+                .expect("a11y item")
+        };
+        assert_eq!(item("w0:cfg:mode").expanded, Some(true));
+        // 焦點只在選單內；停用的項目看得到但不能選
+        assert_eq!(ui.focus.current.as_deref(), Some("menu:clock"));
+        assert!(
+            a11y::focus_items(&ui.a11y_items)
+                .iter()
+                .all(|i| i.key.starts_with("menu:"))
+        );
+        let first = item("menu:clock");
+        assert_eq!((first.role, first.selected), (Role::Option, Some(true)));
+        assert!(!item("menu:calendar").enabled);
+        // 全部選項都在樹中（含捲出範圍的），清單是根節點的最後一個子節點
+        let tree = A11yTree::build(&ui.a11y_items, &a11y::tree_context(&ui, 1.0));
+        let list = tree.find(MENU_KEY).expect("menu node");
+        assert_eq!(tree.nodes[0].children.last(), Some(&list));
+        assert_eq!(tree.nodes[list].children.len(), 40);
+        assert_eq!(
+            tree.nodes[list].role,
+            NodeRole::Container(ContainerKind::OptionList)
+        );
+        assert_eq!(tree.nodes[list].name, "模式");
+        assert!(tree.nodes[list].selection_container());
+        let bottom = tree.find("menu:v39").expect("last option");
+        assert!(tree.nodes[bottom].visible_bounds().is_none());
+        assert!(tree.nodes[bottom].selectable());
+        // 選單蓋住的位置讀到的是選單項目
+        let r = first.rect;
+        let hit = tree.hit_test(r.left + 20.0, r.top + 10.0);
+        assert_eq!(tree.nodes[hit].key, "menu:clock");
+    }
+
+    #[test]
+    fn focus_moves_to_a_neighbour_when_its_field_disappears() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+        let mut ui = form_ui(&[]);
+        paint_offscreen(&gpu, &mut ui);
+        ui.focus.set(Some("w0:cfg:seconds".to_string()));
+        paint_offscreen(&gpu, &mut ui);
+        assert_eq!(ui.focus.current.as_deref(), Some("w0:cfg:seconds"));
+        ui.widgets[0]
+            .config_values
+            .insert("mode".to_string(), "calendar".to_string());
+        paint_offscreen(&gpu, &mut ui);
+        let focus = ui.focus.current.clone().expect("focus");
+        assert!(focus.starts_with("w0:"), "{focus}");
+        // 選掉舊選項後下拉選單變成分段控制：焦點跟到新的控制項
+        let mut ui = form_ui(&[("only_old", "b")]);
+        ui.widgets[0].manifest.config.retain(|f| f.key != "seconds");
+        if let Some(f) = ui.widgets[0]
+            .manifest
+            .config
+            .iter_mut()
+            .find(|f| f.key == "style")
+        {
+            f.options.push(deskkit_common::ConfigChoiceOption {
+                value: "older".to_string(),
+                label: "更舊的".to_string(),
+                legacy: true,
+            });
+            f.options.push(deskkit_common::ConfigChoiceOption {
+                value: "third".to_string(),
+                label: "點陣".to_string(),
+                legacy: false,
+            });
+        }
+        ui.widgets[0]
+            .config_values
+            .insert("style".to_string(), "older".to_string());
+        ui.focus.set(Some("w0:cfg:style".to_string()));
+        paint_offscreen(&gpu, &mut ui);
+        assert_eq!(ui.focus.current.as_deref(), Some("w0:cfg:style"));
+        ui.widgets[0]
+            .config_values
+            .insert("style".to_string(), "bar".to_string());
+        paint_offscreen(&gpu, &mut ui);
+        assert_eq!(ui.focus.current.as_deref(), Some("w0:cfg:style:1"));
+    }
+
+    #[test]
+    fn hidden_or_collapsed_text_fields_stop_editing() {
+        let editing = |values: &[(&str, &str)], key: &str| {
+            let mut ui = form_ui(values);
+            preview_inline_edit(&mut ui, key, MANAGER_FIRST_WIDGET_TAB);
+            assert!(ui.inline_edit.is_some());
+            ui
+        };
+        assert!(!inline_edit_hidden(&editing(&[("mode", "world")], "city")));
+        assert!(inline_edit_hidden(&editing(&[], "city")));
+        let mut ui = editing(&[], "token");
+        assert!(inline_edit_hidden(&ui));
+        ui.advanced_open.insert("com.example.form".to_string());
+        assert!(!inline_edit_hidden(&ui));
+    }
+
+    #[test]
+    fn account_card_height_counts_the_shared_footer_once() {
+        assert_eq!(providers_len(3, 0), 3);
+        assert_eq!(providers_len(3, 1), 4);
+        assert_eq!(providers_len(3, 2), 4);
     }
 }

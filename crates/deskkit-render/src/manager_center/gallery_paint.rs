@@ -11,8 +11,7 @@
 use std::time::Instant;
 
 use deskkit_common::{
-    CARD_CORNER_RADIUS_DIP, ColorRgba, ThemeMode, WidgetSize, hsl_to_rgba,
-    resolve_category_descriptor,
+    CARD_CORNER_RADIUS_DIP, ColorRgba, ThemeMode, WidgetSize, resolve_category_descriptor,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
@@ -621,7 +620,7 @@ fn shelf_layout(
     gallery::layout_shelf(&items, width)
 }
 
-/// 單一類別膠囊項目（供小工具庫篩選列與單一小工具設定頁共用排版與繪製）。
+/// 單一膠囊項目（字型選擇列共用的換列排版）。
 pub struct CategoryPillSpec {
     /// 顯示文字
     pub label: String,
@@ -629,10 +628,6 @@ pub struct CategoryPillSpec {
     pub dot_hue: Option<u16>,
     /// 是否為目前選中狀態
     pub selected: bool,
-    /// 是否為次要動作鈕（例如「+ 新增類別」／「刪除類別」）
-    pub is_action: bool,
-    /// 是否為破壞性動作（例如「刪除類別」）
-    pub is_danger: bool,
     /// 命中區識別碼
     pub hit: HitId,
 }
@@ -667,130 +662,6 @@ pub fn layout_category_pills(
         (y + CAT_PILL_H) - top
     };
     (rects, total_h)
-}
-
-/// 計算單顆類別膠囊的 `(背景, 外框, 文字, 標籤圓點)` 配色（同時處理一般深淺色、懸停、破壞性與高對比）。
-fn category_pill_colors(
-    colors: &ManagerColors,
-    pill: &CategoryPillSpec,
-    hovered: bool,
-) -> (ColorRgba, ColorRgba, ColorRgba, ColorRgba) {
-    if colors.high_contrast {
-        return if pill.selected {
-            (
-                colors.accent,
-                colors.text_primary,
-                colors.selected_text,
-                colors.selected_text,
-            )
-        } else {
-            (
-                colors.window_bg,
-                colors.text_primary,
-                if pill.is_danger {
-                    colors.danger_text
-                } else {
-                    colors.text_primary
-                },
-                colors.accent,
-            )
-        };
-    }
-    if pill.selected {
-        return (
-            colors.accent,
-            ColorRgba::new(1.0, 1.0, 1.0, 0.18),
-            colors.selected_text,
-            ColorRgba::new(1.0, 1.0, 1.0, 0.96),
-        );
-    }
-    if pill.is_danger {
-        let d = colors.danger_text;
-        let fill = ColorRgba::new(d.r, d.g, d.b, if hovered { 0.18 } else { 0.10 });
-        return (fill, ColorRgba::new(d.r, d.g, d.b, 0.28), d, d);
-    }
-    let fill = if hovered {
-        colors.control_hover
-    } else {
-        colors.control_bg
-    };
-    let border_col = if pill.is_action {
-        ColorRgba::new(colors.accent.r, colors.accent.g, colors.accent.b, 0.36)
-    } else {
-        colors.hairline
-    };
-    let txt = if pill.is_action {
-        colors.link_text
-    } else {
-        colors.text_primary
-    };
-    let dot = pill.dot_hue.map_or(colors.text_muted, |h| {
-        hsl_to_rgba(f32::from(h), 0.78, 0.56, 1.0)
-    });
-    (fill, border_col, txt, dot)
-}
-
-/// 繪製一顆 Apple 風格類別標籤膠囊（支援彩色圓點、選中強調色、懸停微亮與高對比模式）。
-///
-/// # Safety
-/// 呼叫端必須確保 `page.ctx` 位於有效的 Direct2D `BeginDraw`/`EndDraw` 區間內。
-pub unsafe fn draw_category_pill(
-    page: &PageCtx<'_>,
-    pill: &CategoryPillSpec,
-    bounds: FocusRect,
-    hovered: bool,
-) -> Result<(), RenderError> {
-    let ctx = page.ctx;
-    let colors = page.colors;
-    let (bg, border, text_col, dot_col) = category_pill_colors(colors, pill, hovered);
-
-    // SAFETY: 呼叫端確保位於有效繪製階段。
-    unsafe {
-        // 全圓端膠囊：半徑鉗制至高度一半（`CAT_PILL_RADIUS` 為 14 DIP 字型膠囊語彙，
-        // 類別膠囊高 24 DIP → 半徑 12）
-        let radius = CAT_PILL_RADIUS.min(bounds.height() * 0.5);
-        let rr = D2D1_ROUNDED_RECT {
-            rect: rect(bounds),
-            radiusX: radius,
-            radiusY: radius,
-        };
-        ctx.FillRoundedRectangle(&raw const rr, &solid(ctx, bg)?);
-        stroke_inset_rounded(
-            ctx,
-            rect(bounds),
-            radius,
-            border,
-            if colors.high_contrast { 1.5 } else { 1.0 },
-        )?;
-        let mut text_left = bounds.left + 9.0;
-        if pill.dot_hue.is_some() {
-            let dot_el = circle(
-                Vector2 {
-                    X: bounds.left + 11.5,
-                    Y: f32::midpoint(bounds.top, bounds.bottom),
-                },
-                3.0,
-            );
-            ctx.FillEllipse(&raw const dot_el, &solid(ctx, dot_col)?);
-            text_left = bounds.left + 18.5;
-        }
-        draw_ui_text(
-            ctx,
-            page.dwrite(),
-            &pill.label,
-            11.5,
-            if pill.selected { 600 } else { 400 },
-            D2D_RECT_F {
-                left: text_left,
-                top: bounds.top,
-                right: bounds.right - 7.0,
-                bottom: bounds.bottom,
-            },
-            text_col,
-            u8::from(pill.dot_hue.is_none()),
-        )?;
-    }
-    Ok(())
 }
 
 /// 「小工具庫」分頁。回傳內容底端的 Y 座標。

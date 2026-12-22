@@ -53,6 +53,12 @@ pub enum Role {
     Slider,
     /// 純資訊文字
     Text,
+    /// 下拉選單的按鈕（UIA `ComboBox` + `ExpandCollapse`，值為目前的選項）
+    ComboBox,
+    /// 開啟中選單的選項（UIA `ListItem` + `SelectionItem`）
+    Option,
+    /// 開啟中動作選單的項目（UIA `MenuItem` + `Invoke`）
+    MenuItem,
 }
 
 /// 滑桿的數值與範圍（供 UIA `RangeValuePattern` 讀取與設定）。
@@ -81,6 +87,10 @@ pub enum ContainerKind {
     List,
     /// 一般群組（UIA `Group`；小工具庫的每個套件區塊）
     Group,
+    /// 下拉選單的選項清單（List + Selection）
+    OptionList,
+    /// 動作選單（Menu）
+    Menu,
 }
 
 /// 項目所屬的容器。
@@ -109,6 +119,8 @@ pub enum Region {
     GalleryList,
     /// 安裝同意面板
     Dialog,
+    /// 開啟中的下拉選單（最上層；鍵盤焦點限制在裡面）
+    Menu,
 }
 
 /// 焦點環形狀。
@@ -176,6 +188,10 @@ pub struct A11yItem {
     pub toggled: Option<bool>,
     /// 選取狀態
     pub selected: Option<bool>,
+    /// 展開狀態（下拉選單、收合列）
+    pub expanded: Option<bool>,
+    /// 目前的值（下拉選單顯示的選項）
+    pub value: Option<String>,
     /// 滑桿範圍資訊（`Role::Slider`）
     pub range: Option<RangeInfo>,
     /// 所屬容器
@@ -198,6 +214,8 @@ struct Description {
     help: String,
     toggled: Option<bool>,
     selected: Option<bool>,
+    expanded: Option<bool>,
+    value: Option<String>,
     range: Option<RangeInfo>,
     container: Option<Container>,
     /// 不同於容器的鍵盤分組（`None` = 依容器分組）
@@ -212,6 +230,8 @@ impl Description {
             help: help.into(),
             toggled: None,
             selected: None,
+            expanded: None,
+            value: None,
             range: None,
             container: None,
             focus_group: None,
@@ -226,6 +246,14 @@ impl Description {
         Self {
             toggled: Some(on),
             ..Self::new(Role::Toggle, name, help)
+        }
+    }
+
+    /// 收合列：按鈕加上展開狀態。
+    fn disclosure(name: impl Into<String>, help: impl Into<String>, open: bool) -> Self {
+        Self {
+            expanded: Some(open),
+            ..Self::button(name, help)
         }
     }
 
@@ -270,7 +298,7 @@ fn shelf_card_key(w: usize, part: &str, mode: Option<&str>, size: WidgetSize) ->
 // 每個命中區一列、刻意保持窮舉（不用 `_`）：新增 `HitId` 時編譯器要求補上 UIA 識別碼，
 // 不會悄悄得到空字串
 #[allow(clippy::too_many_lines)]
-fn hit_key(hit: &HitId) -> String {
+pub(super) fn hit_key(hit: &HitId) -> String {
     match hit {
         HitId::ToggleGroup(group) => format!("group:{group:?}"),
         HitId::CloseButton => "close".to_string(),
@@ -293,8 +321,12 @@ fn hit_key(hit: &HitId) -> String {
         HitId::BtnExportDiagnostics => "export".to_string(),
         HitId::WidgetEnabledToggle(w) => format!("w{w}:enabled"),
         HitId::WidgetSizeSeg(w, s) => format!("w{w}:size:{s}"),
-        HitId::ConfigBool(w, k) => format!("w{w}:cfg:{k}"),
         HitId::ConfigChoice(w, k, o) => format!("w{w}:cfg:{k}:{o}"),
+        HitId::ConfigBool(w, k) | HitId::ConfigDropdown(w, k) => format!("w{w}:cfg:{k}"),
+        // 項目的識別碼由選單產生（見 `menu_items`），這裡只求唯一
+        HitId::MenuItem(i) => format!("menu-row:{i}"),
+        HitId::MenuPanel => "menu-panel".to_string(),
+        HitId::MenuBackdrop => "menu-backdrop".to_string(),
         HitId::ConfigNumberDec(w, k) => format!("w{w}:cfg:{k}:dec"),
         HitId::ConfigNumberInc(w, k) => format!("w{w}:cfg:{k}:inc"),
         HitId::ConfigTextEdit(w, k) => format!("w{w}:cfg:{k}:edit"),
@@ -339,11 +371,11 @@ fn hit_key(hit: &HitId) -> String {
         HitId::ToneReset(ToneTarget::Widget(w)) => format!("w{w}:tone:reset"),
         HitId::WidgetToneMode(w, m) => format!("w{w}:tone:mode:{m}"),
         HitId::SidebarView(m) => format!("sidebar:view:{m}"),
-        HitId::FamilyVariant(id) => format!("family:variant:{id}"),
         HitId::GalleryAddCategory => "gallery:cat:add".to_string(),
         HitId::WidgetInfoToggle(w) => format!("w{w}:info"),
         HitId::WidgetInfoCopyId(w) => format!("w{w}:info:copy"),
         HitId::WidgetInfoDismiss => "info:dismiss".to_string(),
+        HitId::WidgetAdvancedToggle(w) => format!("w{w}:advanced"),
         HitId::WidgetAppearanceToggle(w) => format!("w{w}:appearance"),
         HitId::RenameCustomCategory(id) => format!("cat:rename:{id}"),
         HitId::DeleteCustomCategory(id) => format!("cat:del:{id}"),
@@ -618,7 +650,7 @@ fn describe_gallery(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
     Some(d)
 }
 
-/// 側邊欄視圖切換、款式膠囊、單一小工具類別指派與自訂類別管理按鈕的無障礙說明。
+/// 側邊欄視圖切換、收合列、單一小工具類別指派與自訂類別管理按鈕的無障礙說明。
 fn describe_category_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
     let d = match hit {
         HitId::GalleryAddCategory => {
@@ -636,21 +668,6 @@ fn describe_category_control(ui: &ManagerUiState, hit: &HitId) -> Option<Descrip
                 radio_group("sidebar:view-mode".to_string(), "側邊欄視圖"),
             )
         }
-        HitId::FamilyVariant(id) => {
-            let name = deskkit_common::family::registry::variant_by_id(id)
-                .map_or_else(|| id.clone(), |v| v.name.to_string());
-            let selected = ui
-                .active_tab
-                .checked_sub(MANAGER_FIRST_WIDGET_TAB)
-                .and_then(|w| ui.widgets.get(w))
-                .and_then(|e| deskkit_common::family::registry::variant_of_package(&e.instance_key))
-                .is_some_and(|v| v.id == id.as_str());
-            Description::radio(
-                name,
-                selected,
-                radio_group("family:variants".to_string(), "款式"),
-            )
-        }
         HitId::WidgetInfoToggle(_) => Description::button(
             "套件資訊",
             "顯示版本、作者、來源、識別碼與權限，並可複製識別碼",
@@ -659,6 +676,23 @@ fn describe_category_control(ui: &ManagerUiState, hit: &HitId) -> Option<Descrip
             Description::button("複製識別碼", "複製這個小工具的套件識別碼到剪貼簿")
         }
         HitId::WidgetInfoDismiss => Description::button("關閉", "關閉套件資訊面板"),
+        HitId::WidgetAdvancedToggle(w) => {
+            let entry = ui.widgets.get(*w)?;
+            let open = ui.advanced_open.contains(&entry.instance_key);
+            let form = super::form_sections(&entry.manifest, &entry.config_values);
+            let status = super::advanced_status(&form.advanced, &entry.config_values);
+            let detail = if open {
+                "收合較少用的設定"
+            } else {
+                "展開較少用的設定"
+            };
+            let help = if status.is_empty() {
+                detail.to_string()
+            } else {
+                format!("{status}；{detail}")
+            };
+            Description::disclosure("進階設定", help, open)
+        }
         HitId::WidgetAppearanceToggle(w) => {
             let disclosed = ui.disclosed.contains(w);
             let detail = if disclosed {
@@ -666,7 +700,7 @@ fn describe_category_control(ui: &ManagerUiState, hit: &HitId) -> Option<Descrip
             } else {
                 "展開「外觀與字型」設定（卡片色調與字型覆寫）"
             };
-            Description::button("外觀與字型", detail)
+            Description::disclosure("外觀與字型", detail, disclosed)
         }
         HitId::RenameCustomCategory(id) => {
             let name = resolve_category_descriptor(id, &ui.custom_categories).name;
@@ -1007,6 +1041,7 @@ fn describe_package_button(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
 }
 
 /// 小工具設定頁上的控制項。
+#[allow(clippy::too_many_lines)]
 fn describe_widget_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
     let d = match hit {
         HitId::WidgetEnabledToggle(w) => {
@@ -1042,16 +1077,36 @@ fn describe_widget_control(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
                 .find(|f| &f.key == k)?;
             let option = field.options.get(*o)?;
             let current = config_value(ui, *w, k).unwrap_or_default();
-            let selected_idx = field
-                .options
-                .iter()
-                .position(|opt| opt.value == current)
-                .unwrap_or(0);
-            Description::radio(
+            let selected = super::current_option(field, current) == *o;
+            let mut d = Description::radio(
                 option.label.clone(),
-                selected_idx == *o,
+                selected,
                 radio_group(format!("w{w}:choice:{k}"), &field.label),
-            )
+            );
+            // 說明只放在目前的選項：Tab 進入分組時朗讀一次，方向鍵切換時不重複
+            if selected {
+                d.help.clone_from(&field.description);
+            }
+            d
+        }
+        HitId::ConfigDropdown(w, k) => {
+            let (label, caption) = config_label(ui, *w, k);
+            let field = ui
+                .widgets
+                .get(*w)?
+                .manifest
+                .config
+                .iter()
+                .find(|f| &f.key == k)?;
+            let current = config_value(ui, *w, k).unwrap_or_default();
+            Description {
+                value: field
+                    .options
+                    .get(super::current_option(field, current))
+                    .map(|o| o.label.clone()),
+                expanded: Some(ui.menu.as_ref().is_some_and(|m| m.anchor == *hit)),
+                ..Description::new(Role::ComboBox, label, caption)
+            }
         }
         HitId::ConfigNumberDec(w, k) | HitId::ConfigNumberInc(w, k) => {
             describe_number_config(ui, *w, k, matches!(hit, HitId::ConfigNumberInc(..)))
@@ -1245,8 +1300,7 @@ fn describe(ui: &ManagerUiState, hit: &HitId) -> Description {
 fn is_category_pill_hit(hit: &HitId, bounds: FocusRect) -> bool {
     matches!(
         hit,
-        HitId::FamilyVariant(_)
-            | HitId::GalleryAddCategory
+        HitId::GalleryAddCategory
             | HitId::GlobalFont(_)
             | HitId::ImportFontFile
             | HitId::RemoveImportedFont(_)
@@ -1257,6 +1311,7 @@ fn is_category_pill_hit(hit: &HitId, bounds: FocusRect) -> bool {
 }
 
 /// 控制項的視覺範圍與焦點環形狀（由命中區推算：開關列的命中區是整列、分段與增減器的命中區比圖形大）。
+#[allow(clippy::too_many_lines)]
 fn visual_and_ring(hit: &HitId, bounds: FocusRect, role: Role) -> (FocusRect, RingShape) {
     if is_category_pill_hit(hit, bounds) {
         return (
@@ -1317,6 +1372,9 @@ fn visual_and_ring(hit: &HitId, bounds: FocusRect, role: Role) -> (FocusRect, Ri
             )
         }
         (HitId::ToneSlider(..), _) => (bounds, RingShape::Outset { radius: 8.0 }),
+        (HitId::WidgetAdvancedToggle(_) | HitId::WidgetAppearanceToggle(_), _) => {
+            (bounds.inflate(-4.0), RingShape::Inset { radius: 8.0 })
+        }
         (HitId::SidebarView(_) | HitId::ShelfView(..), _) => {
             (bounds, RingShape::Inset { radius: 4.5 })
         }
@@ -1400,6 +1458,8 @@ fn hit_item(ui: &ManagerUiState, zone: &HitZone, region: Region, enabled: bool) 
         ),
         toggled: d.toggled,
         selected: d.selected,
+        expanded: d.expanded,
+        value: d.value,
         range: d.range,
         // 一般群組（小工具庫區塊）只是結構：裡面的按鈕各自是停駐點，不依容器分組
         focus_group: d.focus_group.or_else(|| {
@@ -1437,6 +1497,8 @@ fn text_item(zone: &InfoZone, region: Region) -> A11yItem {
         focusable: false,
         toggled: None,
         selected: None,
+        expanded: None,
+        value: None,
         range: None,
         container: None,
         focus_group: None,
@@ -1487,6 +1549,8 @@ fn sidebar_items(ui: &ManagerUiState) -> (Vec<A11yItem>, Vec<A11yItem>) {
             focusable: true,
             toggled: None,
             selected: Some(ui.active_tab == tab),
+            expanded: None,
+            value: None,
             range: None,
             container: Some(container.clone()),
             focus_group: Some(container.key.clone()),
@@ -1538,6 +1602,8 @@ fn sidebar_items(ui: &ManagerUiState) -> (Vec<A11yItem>, Vec<A11yItem>) {
                     focusable: true,
                     toggled: None,
                     selected: Some(selected),
+                    expanded: None,
+                    value: None,
                     range: None,
                     container: Some(container.clone()),
                     focus_group: Some(container.key.clone()),
@@ -1659,7 +1725,11 @@ pub fn collect_items(ui: &ManagerUiState) -> Vec<A11yItem> {
             HitId::CloseButton
             | HitId::MinimizeButton
             | HitId::MaximizeButton
-            | HitId::SidebarView(_) => false,
+            | HitId::SidebarView(_)
+            // 選單的項目另外加在最後（含捲出範圍的項目）
+            | HitId::MenuItem(_)
+            | HitId::MenuPanel
+            | HitId::MenuBackdrop => false,
             // 側邊欄的列已由狀態產生（含捲出範圍的列）
             HitId::NavTab(_) | HitId::ShelfCategory(_) => z.rect.left >= SIDEBAR_WIDTH_DIP,
             _ => true,
@@ -1686,15 +1756,65 @@ pub fn collect_items(ui: &ManagerUiState) -> Vec<A11yItem> {
     sort_items(&mut content);
     out.extend(content);
     dedupe_keys(&mut out);
+    out.extend(menu_items(ui));
     out
 }
 
+/// 開啟中選單的項目（依清單順序，含捲出可視範圍的項目，輔助技術才讀得到全部選項）。
+fn menu_items(ui: &ManagerUiState) -> Vec<A11yItem> {
+    let Some(menu) = ui.menu.as_ref() else {
+        return Vec::new();
+    };
+    let choice = menu.kind == super::dropdown::MenuKind::Choice;
+    let container = Container {
+        key: MENU_KEY.to_string(),
+        name: menu.name.clone(),
+        kind: if choice {
+            ContainerKind::OptionList
+        } else {
+            ContainerKind::Menu
+        },
+    };
+    menu.items()
+        .filter_map(|(i, item)| {
+            let rect = menu.row_rect(i)?;
+            Some(A11yItem {
+                key: menu.item_key(i)?,
+                hit: Some(HitId::MenuItem(i)),
+                role: if choice { Role::Option } else { Role::MenuItem },
+                name: item.label.clone(),
+                help: item.description.clone(),
+                rect,
+                bounds: rect,
+                enabled: !item.disabled,
+                focusable: true,
+                toggled: None,
+                selected: choice.then_some(item.checked),
+                expanded: None,
+                value: None,
+                range: None,
+                container: Some(container.clone()),
+                focus_group: None,
+                region: Region::Menu,
+                ring: RingShape::Inset { radius: 5.0 },
+                live: false,
+            })
+        })
+        .collect()
+}
+
+/// 開啟中選單的節點識別碼。
+pub const MENU_KEY: &str = "menu";
+
 /// 鍵盤焦點模型的輸入：可聚焦的項目；同一容器（側邊欄、分段控制、清單）為同一分組。
+///
+/// 選單開啟中只提供選單的項目：焦點不會跑到底下的控制項。
 pub fn focus_items(items: &[A11yItem]) -> Vec<FocusItem<String>> {
     let mut groups: Vec<&str> = Vec::new();
+    let menu_open = items.iter().any(|i| i.region == Region::Menu);
     items
         .iter()
-        .filter(|i| i.focusable)
+        .filter(|i| i.focusable && (!menu_open || i.region == Region::Menu))
         .map(|i| {
             let group = i.focus_group.as_deref().map(|key| {
                 let idx = groups.iter().position(|g| *g == key).unwrap_or_else(|| {
@@ -1714,9 +1834,35 @@ pub fn focus_items(items: &[A11yItem]) -> Vec<FocusItem<String>> {
         .collect()
 }
 
+/// 同一個選項設定換了控制項（選掉舊選項後，下拉選單變成分段控制，或反過來）：焦點跟著移到新的控制項。
+fn swapped_choice_key(items: &[A11yItem], key: &str) -> Option<String> {
+    if !key.contains(":cfg:") || items.iter().any(|i| i.key == key) {
+        return None;
+    }
+    let segment = format!("{key}:");
+    items
+        .iter()
+        .find(|i| i.role == Role::Radio && i.selected == Some(true) && i.key.starts_with(&segment))
+        .or_else(|| {
+            let (field, _) = key.rsplit_once(':')?;
+            items
+                .iter()
+                .find(|i| i.role == Role::ComboBox && i.key == field)
+        })
+        .map(|i| i.key.clone())
+}
+
 /// 重繪後更新項目清單並同步焦點（同意面板開啟時焦點移到「取消」並限制在面板內）。
 pub fn refresh(ui: &mut ManagerUiState) {
     ui.a11y_items = collect_items(ui);
+    if let Some(key) = ui
+        .focus
+        .current
+        .as_deref()
+        .and_then(|key| swapped_choice_key(&ui.a11y_items, key))
+    {
+        ui.focus.current = Some(key);
+    }
     let items = focus_items(&ui.a11y_items);
     let dialog_default = if ui.consent.is_some() {
         Some(CONSENT_CANCEL_KEY.to_string())
@@ -1749,7 +1895,9 @@ pub fn region_viewport(region: Region, gallery_list_top: f32, win_w: f32, win_h:
             win_w,
             win_h,
         ),
-        Region::Chrome | Region::Sidebar | Region::Dialog => FocusRect::new(0.0, 0.0, win_w, win_h),
+        Region::Chrome | Region::Sidebar | Region::Dialog | Region::Menu => {
+            FocusRect::new(0.0, 0.0, win_w, win_h)
+        }
     }
 }
 
@@ -1939,6 +2087,10 @@ pub struct TreeNode {
     pub toggled: Option<bool>,
     /// 選取狀態
     pub selected: Option<bool>,
+    /// 展開狀態（`ExpandCollapse`）
+    pub expanded: Option<bool>,
+    /// 目前的值（唯讀的 `Value`）
+    pub value: Option<String>,
     /// 滑桿數值範圍（`Role::Slider`）
     pub range: Option<RangeInfo>,
     /// 內容改變時主動朗讀
@@ -1964,6 +2116,8 @@ impl TreeNode {
             focusable: false,
             toggled: None,
             selected: None,
+            expanded: None,
+            value: None,
             range: None,
             live: false,
             scroll: None,
@@ -1980,6 +2134,8 @@ impl TreeNode {
             focusable: item.focusable && item.enabled,
             toggled: item.toggled,
             selected: item.selected,
+            expanded: item.expanded,
+            value: item.value.clone(),
             range: item.range,
             live: item.live,
             ..Self::new(&item.key, NodeRole::Item(item.role), item.name.clone())
@@ -1995,13 +2151,19 @@ impl TreeNode {
     /// 是否支援 Invoke。
     #[must_use]
     pub const fn invokable(&self) -> bool {
-        matches!(self.role, NodeRole::Item(Role::Button | Role::ListItem))
+        matches!(
+            self.role,
+            NodeRole::Item(Role::Button | Role::ListItem | Role::MenuItem)
+        )
     }
 
     /// 是否支援 `SelectionItem`。
     #[must_use]
     pub const fn selectable(&self) -> bool {
-        matches!(self.role, NodeRole::Item(Role::Radio | Role::TabItem))
+        matches!(
+            self.role,
+            NodeRole::Item(Role::Radio | Role::TabItem | Role::Option)
+        )
     }
 
     /// 是否支援 Selection（選項容器）。
@@ -2009,7 +2171,9 @@ impl TreeNode {
     pub const fn selection_container(&self) -> bool {
         matches!(
             self.role,
-            NodeRole::Container(ContainerKind::TabList | ContainerKind::RadioGroup)
+            NodeRole::Container(
+                ContainerKind::TabList | ContainerKind::RadioGroup | ContainerKind::OptionList
+            )
         )
     }
 }
@@ -2057,6 +2221,7 @@ impl A11yTree {
 
     /// 由項目清單建立節點樹。
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn build(items: &[A11yItem], context: &TreeContext) -> Self {
         let mut tree = Self {
             focus: context.focus.clone(),
@@ -2084,10 +2249,20 @@ impl A11yTree {
         }
         let mut sidebar: Option<usize> = None;
         let mut pane_idx: Option<usize> = None;
+        let mut menu_idx: Option<usize> = None;
         let mut containers: Vec<(String, usize)> = Vec::new();
         for item in items {
             let parent = match item.region {
                 Region::Chrome | Region::Dialog => 0,
+                Region::Menu => *menu_idx.get_or_insert_with(|| {
+                    let (kind, name) = item.container.as_ref().map_or_else(
+                        || (ContainerKind::Menu, String::new()),
+                        |c| (c.kind, c.name.clone()),
+                    );
+                    let mut node = TreeNode::new(MENU_KEY, NodeRole::Container(kind), name);
+                    node.viewport = context.menu_viewport;
+                    tree.push(0, node)
+                }),
                 Region::Sidebar | Region::SidebarList => {
                     if let Some(c) = item
                         .container
@@ -2147,6 +2322,9 @@ impl A11yTree {
                 }
             };
             let mut node = TreeNode::from_item(item, gallery_top, win_w, win_h);
+            if item.region == Region::Menu {
+                node.viewport = context.menu_viewport;
+            }
             if item.key == SEARCH_KEY {
                 node.hosted_hwnd = context.search_hwnd;
             }
@@ -2235,6 +2413,8 @@ pub struct TreeContext {
     pub window_width_dip: f32,
     /// 目前管理中心視窗高度（DIP）
     pub window_height_dip: f32,
+    /// 開啟中選單的清單可視範圍
+    pub menu_viewport: FocusRect,
 }
 
 /// 同意面板節點的資訊。
@@ -2299,6 +2479,10 @@ pub fn tree_context(ui: &ManagerUiState, scale: f32) -> TreeContext {
         gallery_list_top: ui.list_clip_top.max(GALLERY_LIST_TOP),
         window_width_dip: ui.window_width_dip,
         window_height_dip: ui.window_height_dip,
+        menu_viewport: ui
+            .menu
+            .as_ref()
+            .map_or_else(FocusRect::default, super::dropdown::MenuPopover::list_view),
     }
 }
 
@@ -2315,6 +2499,8 @@ pub enum PreviewFocusTarget {
     FirstToggle,
     /// 頁面上第一個按鈕
     FirstButton,
+    /// 頁面上第一個下拉選單
+    FirstDropdown,
     /// 頁面上第一個分段控制的第 n 段
     Segment(usize),
     /// 同意面板的「取消」
@@ -2342,6 +2528,7 @@ pub fn resolve_preview_focus(items: &[A11yItem], target: PreviewFocusTarget) -> 
         PreviewFocusTarget::FirstButton => items
             .iter()
             .find(|i| i.role == Role::Button && i.focusable && i.region == Region::Content),
+        PreviewFocusTarget::FirstDropdown => items.iter().find(|i| i.role == Role::ComboBox),
         PreviewFocusTarget::Segment(n) => {
             let first_group = items
                 .iter()
@@ -3305,17 +3492,12 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             .push(zone(HitId::SidebarView(0), 10.0, 136.0, 114.0, 160.0));
         ui.hits
             .push(zone(HitId::SidebarView(1), 114.0, 136.0, 218.0, 160.0));
-        ui.hits.push(zone(
-            HitId::FamilyVariant("gpu".to_string()),
-            248.0,
-            78.0,
-            308.0,
-            102.0,
-        ));
+        ui.hits
+            .push(zone(HitId::GalleryAddCategory, 248.0, 78.0, 308.0, 102.0));
         refresh(&mut ui);
 
-        // 款式膠囊採 CompactOutset 避免 8 DIP 間距內重疊
-        let pill = item(&ui, "family:variant:gpu");
+        // 類別膠囊採 CompactOutset 避免 8 DIP 間距內重疊
+        let pill = item(&ui, &hit_key(&HitId::GalleryAddCategory));
         assert!(matches!(pill.ring, RingShape::CompactOutset { .. }));
 
         // SidebarView 位於固定分頁與右側搜尋欄之間（視覺由上到下 Tab 順序）
@@ -3350,5 +3532,44 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             A11yTree::build(&scrolled_ui.a11y_items, &tree_context(&scrolled_ui, 1.0));
         let hidden_idx = scrolled_tree.find("g0:settings").expect("hidden settings");
         assert!(scrolled_tree.nodes[hidden_idx].visible_bounds().is_none());
+    }
+
+    #[test]
+    fn closed_dropdown_is_a_combo_box_with_value_and_expand_state() {
+        let mut ui = widget_page();
+        let anchor = HitId::ConfigDropdown(0, "units".to_string());
+        ui.hits.push(zone(anchor, 640.0, 262.0, 782.0, 286.0));
+        refresh(&mut ui);
+        let combo = item(&ui, "w0:cfg:units");
+        assert_eq!(combo.role, Role::ComboBox);
+        assert_eq!(combo.name, "單位");
+        assert_eq!(combo.value.as_deref(), Some("華氏"));
+        assert_eq!(combo.expanded, Some(false));
+        assert!(combo.focusable && combo.enabled);
+        let tree = A11yTree::build(&ui.a11y_items, &tree_context(&ui, 1.0));
+        let node = &tree.nodes[tree.find("w0:cfg:units").expect("node")];
+        assert_eq!(node.value.as_deref(), Some("華氏"));
+        assert_eq!(node.expanded, Some(false));
+        assert!(!node.invokable() && !node.selectable());
+        assert!(tree.find(MENU_KEY).is_none());
+    }
+
+    #[test]
+    fn advanced_row_is_a_disclosure_button() {
+        let mut ui = widget_page();
+        ui.hits.push(zone(
+            HitId::WidgetAdvancedToggle(0),
+            248.0,
+            400.0,
+            796.0,
+            440.0,
+        ));
+        refresh(&mut ui);
+        let row = item(&ui, "w0:advanced");
+        assert_eq!((row.role, row.expanded), (Role::Button, Some(false)));
+        let key = ui.widgets[0].instance_key.clone();
+        ui.advanced_open.insert(key);
+        refresh(&mut ui);
+        assert_eq!(item(&ui, "w0:advanced").expanded, Some(true));
     }
 }

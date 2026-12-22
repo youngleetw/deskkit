@@ -24,13 +24,15 @@ use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::Accessibility::{
-    IRawElementProviderSimple, StructureChangeType_ChildrenInvalidated, ToggleState_Off,
-    ToggleState_On, UIA_AutomationFocusChangedEventId, UIA_EVENT_ID, UIA_IsEnabledPropertyId,
+    ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IRawElementProviderSimple,
+    StructureChangeType_ChildrenInvalidated, ToggleState_Off, ToggleState_On,
+    UIA_AutomationFocusChangedEventId, UIA_EVENT_ID,
+    UIA_ExpandCollapseExpandCollapseStatePropertyId, UIA_IsEnabledPropertyId,
     UIA_LiveRegionChangedEventId, UIA_NamePropertyId, UIA_PROPERTY_ID,
     UIA_RangeValueValuePropertyId, UIA_SelectionItem_ElementSelectedEventId,
-    UIA_SelectionItemIsSelectedPropertyId, UIA_ToggleToggleStatePropertyId, UiaAppendRuntimeId,
-    UiaClientsAreListening, UiaDisconnectProvider, UiaRaiseAutomationEvent,
-    UiaRaiseAutomationPropertyChangedEvent, UiaRaiseStructureChangedEvent,
+    UIA_SelectionItemIsSelectedPropertyId, UIA_ToggleToggleStatePropertyId,
+    UIA_ValueValuePropertyId, UiaAppendRuntimeId, UiaClientsAreListening, UiaDisconnectProvider,
+    UiaRaiseAutomationEvent, UiaRaiseAutomationPropertyChangedEvent, UiaRaiseStructureChangedEvent,
     UiaReturnRawElementProvider, UiaRootObjectId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, PostMessageW, WM_APP};
@@ -183,31 +185,37 @@ mod providers {
     use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
     use windows::Win32::System::Variant::{VARIANT, VT_UNKNOWN};
     use windows::Win32::UI::Accessibility::{
+        ExpandCollapseState, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
+        ExpandCollapseState_LeafNode, IExpandCollapseProvider, IExpandCollapseProvider_Impl,
         IInvokeProvider, IInvokeProvider_Impl, IRangeValueProvider, IRangeValueProvider_Impl,
         IRawElementProviderFragment, IRawElementProviderFragment_Impl,
         IRawElementProviderFragmentRoot, IRawElementProviderFragmentRoot_Impl,
         IRawElementProviderSimple, IRawElementProviderSimple_Impl, IScrollProvider,
         IScrollProvider_Impl, ISelectionItemProvider, ISelectionItemProvider_Impl,
         ISelectionProvider, ISelectionProvider_Impl, IToggleProvider, IToggleProvider_Impl,
-        NavigateDirection, NavigateDirection_FirstChild, NavigateDirection_LastChild,
-        NavigateDirection_NextSibling, NavigateDirection_Parent, NavigateDirection_PreviousSibling,
-        ProviderOptions, ProviderOptions_ServerSideProvider, ScrollAmount,
-        ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement, ScrollAmount_SmallDecrement,
-        ScrollAmount_SmallIncrement, ToggleState, ToggleState_Off, ToggleState_On,
-        UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId, UIA_ClassNamePropertyId,
-        UIA_ControlTypePropertyId, UIA_EditControlTypeId, UIA_FrameworkIdPropertyId,
+        IValueProvider, IValueProvider_Impl, NavigateDirection, NavigateDirection_FirstChild,
+        NavigateDirection_LastChild, NavigateDirection_NextSibling, NavigateDirection_Parent,
+        NavigateDirection_PreviousSibling, ProviderOptions, ProviderOptions_ServerSideProvider,
+        ScrollAmount, ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement,
+        ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, ToggleState, ToggleState_Off,
+        ToggleState_On, UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId,
+        UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
+        UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_FrameworkIdPropertyId,
         UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId,
         UIA_InvokePatternId, UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId,
         UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
         UIA_IsOffscreenPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
-        UIA_LiveSettingPropertyId, UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId,
-        UIA_PATTERN_ID, UIA_PROPERTY_ID, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
-        UIA_RangeValuePatternId, UIA_ScrollPatternId, UIA_ScrollPatternNoScroll,
-        UIA_SelectionItemPatternId, UIA_SelectionPatternId, UIA_SliderControlTypeId,
-        UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
+        UIA_LiveSettingPropertyId, UIA_LocalizedControlTypePropertyId, UIA_MenuControlTypeId,
+        UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PATTERN_ID, UIA_PROPERTY_ID,
+        UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId, UIA_RangeValuePatternId,
+        UIA_ScrollPatternId, UIA_ScrollPatternNoScroll, UIA_SelectionItemPatternId,
+        UIA_SelectionPatternId, UIA_SliderControlTypeId, UIA_TabControlTypeId,
+        UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId, UIA_ValuePatternId,
         UiaHostProviderFromHwnd, UiaRect,
     };
-    use windows::core::{BOOL, BSTR, Error, IUnknown, IUnknownImpl, Interface, Result, implement};
+    use windows::core::{
+        BOOL, BSTR, Error, IUnknown, IUnknownImpl, Interface, PCWSTR, Result, implement,
+    };
 
     use super::{
         SharedRef, UiaRequest, enqueue, invalid_operation, lock, not_available, not_enabled,
@@ -235,7 +243,9 @@ mod providers {
         ISelectionItemProvider,
         ISelectionProvider,
         IScrollProvider,
-        IRangeValueProvider
+        IRangeValueProvider,
+        IExpandCollapseProvider,
+        IValueProvider
     )]
     pub struct NodeProvider {
         pub shared: SharedRef,
@@ -321,11 +331,16 @@ mod providers {
             NodeRole::Container(ContainerKind::RadioGroup | ContainerKind::Group) => {
                 UIA_GroupControlTypeId.0
             }
-            NodeRole::Container(ContainerKind::List) => UIA_ListControlTypeId.0,
+            NodeRole::Container(ContainerKind::List | ContainerKind::OptionList) => {
+                UIA_ListControlTypeId.0
+            }
+            NodeRole::Container(ContainerKind::Menu) => UIA_MenuControlTypeId.0,
             NodeRole::Item(Role::Button | Role::Toggle) => UIA_ButtonControlTypeId.0,
             NodeRole::Item(Role::Radio) => UIA_RadioButtonControlTypeId.0,
             NodeRole::Item(Role::TabItem) => UIA_TabItemControlTypeId.0,
-            NodeRole::Item(Role::ListItem) => UIA_ListItemControlTypeId.0,
+            NodeRole::Item(Role::ListItem | Role::Option) => UIA_ListItemControlTypeId.0,
+            NodeRole::Item(Role::ComboBox) => UIA_ComboBoxControlTypeId.0,
+            NodeRole::Item(Role::MenuItem) => UIA_MenuItemControlTypeId.0,
             NodeRole::Item(Role::Text) => UIA_TextControlTypeId.0,
             NodeRole::Item(Role::Edit) => UIA_EditControlTypeId.0,
             NodeRole::Item(Role::Slider) => UIA_SliderControlTypeId.0,
@@ -346,6 +361,8 @@ mod providers {
                     UIA_SelectionPatternId => node.selection_container(),
                     UIA_ScrollPatternId => node.scroll.is_some_and(|s| s.max > 0.0),
                     UIA_RangeValuePatternId => node.range.is_some(),
+                    UIA_ExpandCollapsePatternId => node.expanded.is_some(),
+                    UIA_ValuePatternId => node.value.is_some(),
                     _ => false,
                 })
             })?;
@@ -358,6 +375,10 @@ mod providers {
                 UIA_SelectionItemPatternId => self.to_interface::<ISelectionItemProvider>().into(),
                 UIA_SelectionPatternId => self.to_interface::<ISelectionProvider>().into(),
                 UIA_RangeValuePatternId => self.to_interface::<IRangeValueProvider>().into(),
+                UIA_ExpandCollapsePatternId => {
+                    self.to_interface::<IExpandCollapseProvider>().into()
+                }
+                UIA_ValuePatternId => self.to_interface::<IValueProvider>().into(),
                 _ => self.to_interface::<IScrollProvider>().into(),
             };
             Ok(unknown)
@@ -488,6 +509,47 @@ mod providers {
                     ToggleState_Off
                 })
             })
+        }
+    }
+
+    impl IExpandCollapseProvider_Impl for NodeProvider_Impl {
+        fn Expand(&self) -> Result<()> {
+            if self.with_node(|_, _, node| Ok(node.expanded == Some(true)))? {
+                return Ok(());
+            }
+            self.activate(|n| n.expanded.is_some())
+        }
+
+        fn Collapse(&self) -> Result<()> {
+            if self.with_node(|_, _, node| Ok(node.expanded == Some(false)))? {
+                return Ok(());
+            }
+            self.activate(|n| n.expanded.is_some())
+        }
+
+        fn ExpandCollapseState(&self) -> Result<ExpandCollapseState> {
+            self.with_node(|_, _, node| {
+                Ok(match node.expanded {
+                    Some(true) => ExpandCollapseState_Expanded,
+                    Some(false) => ExpandCollapseState_Collapsed,
+                    None => ExpandCollapseState_LeafNode,
+                })
+            })
+        }
+    }
+
+    impl IValueProvider_Impl for NodeProvider_Impl {
+        fn SetValue(&self, _val: &PCWSTR) -> Result<()> {
+            // 唯讀：值由選單的項目決定
+            Err(invalid_operation())
+        }
+
+        fn Value(&self) -> Result<BSTR> {
+            self.with_node(|_, _, node| Ok(BSTR::from(node.value.as_deref().unwrap_or_default())))
+        }
+
+        fn IsReadOnly(&self) -> Result<BOOL> {
+            Ok(BOOL::from(true))
         }
     }
 
@@ -865,6 +927,34 @@ fn diff_node_properties(
             ));
         }
     }
+    if prev.expanded != node.expanded {
+        if let (Some(a), Some(b)) = (prev.expanded, node.expanded) {
+            let state = |open: bool| {
+                VARIANT::from(if open {
+                    ExpandCollapseState_Expanded.0
+                } else {
+                    ExpandCollapseState_Collapsed.0
+                })
+            };
+            events.push(PendingEvent::Property {
+                key: node.key.clone(),
+                property: UIA_ExpandCollapseExpandCollapseStatePropertyId,
+                old: state(a),
+                new: state(b),
+            });
+        }
+    }
+    if prev.value != node.value {
+        let text = |v: &Option<String>| {
+            VARIANT::from(windows::core::BSTR::from(v.as_deref().unwrap_or_default()))
+        };
+        events.push(PendingEvent::Property {
+            key: node.key.clone(),
+            property: UIA_ValueValuePropertyId,
+            old: text(&prev.value),
+            new: text(&node.value),
+        });
+    }
     if prev.enabled != node.enabled {
         events.push(PendingEvent::Property {
             key: node.key.clone(),
@@ -1106,6 +1196,8 @@ mod tests {
             focusable: true,
             toggled: None,
             selected: None,
+            expanded: None,
+            value: None,
             range: None,
             live: false,
             scroll: None,
@@ -1177,5 +1269,44 @@ mod tests {
             PendingEvent::Property { key, property, .. }
             if key == "tone:slider:hue" && *property == UIA_RangeValueValuePropertyId
         )));
+    }
+
+    #[test]
+    fn diff_reports_dropdown_expand_value_and_selection_changes() {
+        let make = |open: bool, picked: bool, value: &str| {
+            let mut t = A11yTree::default();
+            let mut combo = node("combo", Some(0), NodeRole::Item(Role::ComboBox));
+            combo.expanded = Some(open);
+            combo.value = Some(value.to_string());
+            t.nodes.push(combo);
+            t.nodes[0].children.push(1);
+            if open {
+                let mut option = node("menu:b", Some(0), NodeRole::Item(Role::Option));
+                option.selected = Some(picked);
+                t.nodes.push(option);
+                t.nodes[0].children.push(2);
+            }
+            t
+        };
+        let has = |events: &[PendingEvent], want: &str, prop: UIA_PROPERTY_ID| {
+            events.iter().any(|e| {
+                matches!(e, PendingEvent::Property { key, property, .. }
+                    if key == want && *property == prop)
+            })
+        };
+        let state = UIA_ExpandCollapseExpandCollapseStatePropertyId;
+        let opened = diff_events(&make(false, false, "甲"), &make(true, false, "甲"));
+        assert!(has(&opened, "combo", state));
+        // 選定：選單關閉前先回報新的選取項目
+        let picked = diff_events(&make(true, false, "甲"), &make(true, true, "甲"));
+        assert!(
+            picked
+                .iter()
+                .any(|e| matches!(e, PendingEvent::Automation(k, id)
+            if k == "menu:b" && *id == UIA_SelectionItem_ElementSelectedEventId))
+        );
+        let closed = diff_events(&make(true, true, "甲"), &make(false, false, "乙"));
+        assert!(has(&closed, "combo", state));
+        assert!(has(&closed, "combo", UIA_ValueValuePropertyId));
     }
 }
