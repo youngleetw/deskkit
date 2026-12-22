@@ -291,6 +291,16 @@ mod tests {
             "{names:?}"
         );
 
+        // 設定頁列出的每一個服務都在內
+        for service in deskkit_common::account_services::groups()
+            .iter()
+            .filter(|group| group.package == "com.deskkit.ai-usage")
+            .flat_map(|group| group.services)
+        {
+            let name = format!("ai-{}", service.id);
+            assert!(names.contains(name.as_str()), "{name}");
+        }
+
         let dir = temp("ai");
         let bases = [
             "",

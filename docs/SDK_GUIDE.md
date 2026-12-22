@@ -412,7 +412,7 @@ IP 位址、反斜線、空白或控制字元的網址。主機名稱會轉小�
 | `notes.storage` | `notes/save`、`notes/add` | `save` 背景、`add` 點擊 | 由宿主儲存便條內容 |
 | `weather.sync` / `stocks.sync` / `calendar.sync` | `weather/…`、`stocks/sync`、`calendar/sync` | 背景 | 由宿主代為下載天氣、股價、行事曆資料 |
 | `calendar.accounts` | `calendar/connect`、`calendar/disconnect` | 點擊 | 登入或登出行事曆帳號（憑證依小工具隔離） |
-| `ai.usage` | `ai/fetch`、`ai/login`、`ai/logout` | `fetch` 背景、其他點擊 | 讀取 AI 服務用量（目前只開放官方小工具） |
+| `ai.usage` | `ai/fetch`、`ai/login`、`ai/logout`、`ai/accounts` | `fetch` 背景、其他點擊 | 讀取 AI 服務用量（目前只開放官方小工具）；`ai/accounts` 開啟設定頁的「新增帳號」 |
 
 完整定義在 `crates/deskkit-common/src/host_actions.rs`（`KNOWN_HOST_ACTION_PERMISSIONS`）；未知的權限名稱會讓 `wgt verify` 失敗。
 
@@ -488,9 +488,12 @@ label = "顯示樣式"
 description = ""                      # 選填，顯示在標籤下方
 type = "choice"                       # bool / choice / text / number
 default = "bars"
+presentation = "tiles"                # 選填：控制項樣式（dropdown / segmented / tiles / toggle / stepper / text），見下方說明
+tier = "basic"                        # 選填：advanced 收在「進階設定」；internal 不在設定頁顯示（小工具自己維護的狀態）
 [[config.options]]                    # 只有 choice 需要
 value = "bars"
 label = "進度條"
+picture = "bars_three"                # 選填：tiles 的示意圖名稱，見下方說明
 [[config.options]]
 value = "rings"
 label = "圓環"
@@ -515,6 +518,7 @@ description = ""
 primary = false                       # true 時以強調色呈現
 prompt_text = false                   # true 時先跳出文字輸入框，內容經 on_action_with_payload 傳入
 prompt_title = ""
+card_only = false                     # true 時只在卡片上使用（例如「下一首」），管理中心不列出
 drag = false                          # true 時卡片上同 id 的 Button 或 Slider 成為卡片內拖曳區域（見下方說明）
 visible_when = { key = "style", equals = "bars" }   # 選填：這個動作只在設定符合時才有意義，見下方說明
 ```
@@ -532,6 +536,21 @@ visible_when = { key = "style", equals = "bars" }   # 選填：這個動作只�
 適合音量條、刷具粗細等拖曳式控制。若 manifest 沒有任何 `drag` 動作，這組機制完全不啟用；
 動作沒有對應的 `Button` 或 `Slider` 原語時，卡片上點不到它（點擊判定只認 `Button` 與 `Slider` 原語），
 只能從管理中心的動作區觸發，且不會帶位置負載。
+
+**圖磚選項（`presentation = "tiles"`）**：選項「選了看起來會不同」時，用圖片讓使用者一眼看出差別；
+單位、間隔、排序這類純數值請用 `segmented` 或 `dropdown`。每個選項以 `picture` 指定示意圖，標籤請控制在 5 個字以內。
+省略 `picture` 或名稱不認得時，該選項改以文字顯示；全部選項都沒有可用的圖時，整個設定改用一般的分段控制或下拉選單，
+因此 Manifest 可以放心使用較新版本才有的名稱。圖片由管理中心依主題色繪製，可用的名稱：
+
+| 用途 | `picture` |
+| :--- | :--- |
+| 日期與時鐘 | `date_agenda`、`month_grid`、`date_lunar`、`clock_split`、`clock_world`、`clock_large`、`clock_lunar`、`dial_details`、`dial`、`digits` |
+| 倒數與進度 | `countdown_bar`、`countdown_ring`、`countdown_precise`、`progress_bars`、`rings_four`、`timer_ring`、`timer_value` |
+| 圓環、橫條、走勢、清單 | `rings_three`、`rings_two`、`ring_details`、`ring_bars`、`ring_lines`、`bars_three`、`bar_grid`、`value_bar`、`value_bars`、`value_trend`、`values_trend`、`values_two`、`lines_two`、`lines_split`、`top_list`、`list_bars` |
+| 電池 | `battery_bars`、`battery_rings`、`battery_ring`、`battery_value` |
+| 媒體 | `player`、`player_volume`、`player_cover` |
+| 天氣與股市 | `weather_forecast`、`weather_now`、`weather_details`、`quotes_list`、`quote_chart`、`up_red`、`up_green` |
+| 內容種類（較矮的圖示） | `icon:activity`、`icon:battery`、`icon:calendar`、`icon:checklist`、`icon:clock`、`icon:cloud_sun`、`icon:cpu`、`icon:devices`、`icon:disk_io`、`icon:drive`、`icon:gpu`、`icon:hourglass`、`icon:music`、`icon:processes`、`icon:progress`、`icon:ram`、`icon:speaker`、`icon:stocks`、`icon:stopwatch`、`icon:wifi` |
 
 ### 多模式小工具的欄位
 
@@ -574,11 +593,11 @@ visible_when = { key = "mode", any_of = ["disk-io", "all"] }
   這個區段不會擴大權限：鍵必須是 `mode` 的選項，頻道必須已寫在 `telemetry`，否則 `wgt verify` 失敗。
   其他小工具也在用的頻道照樣會採集，你的小工具仍可能在別的模式收到有權限的資料。
 - **選項 `legacy = true`**：只為已存過這個值的使用者保留。小工具庫的模式切換不列出標成 `legacy` 的 `mode` 選項；
-  小工具仍須照常處理這個值。管理中心的設定頁目前仍會列出所有選項，包括 `legacy`。
+  設定頁同樣只在目前的值就是它時才列出。小工具仍須照常處理這個值。
 - **`visible_when`**（`[[config]]` 與 `[[actions]]`）：`key` 是同一份 Manifest 已宣告的設定；`equals`（單一值）與
   `any_of`（多個值，任一相符）必須恰好填一個，而且值必須是該設定可能出現的值，否則 `wgt verify` 失敗。
   設定欄位不符條件時從設定頁隱藏，已存的值保留；它依賴的欄位被隱藏時也一起隱藏，條件不可互相循環。
-  動作的條件目前只做上述檢查，管理中心還不會依它隱藏動作，所以 `on_action` 要能在任何模式下安全地收到這個動作。
+  動作不符條件時不列在設定頁；卡片上的按鈕不受影響，所以 `on_action` 仍要能在任何模式下安全地收到這個動作。
 
 介面版本相容規則：主版號相同；`0.x` 期間次版號也必須相同；且小工具的版本不能比主程式的介面版本新。
 `min_host_version` 只比較 `主.次.修`（忽略 `-beta` 等預先發行標記）。

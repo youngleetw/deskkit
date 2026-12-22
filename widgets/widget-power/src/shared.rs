@@ -341,11 +341,6 @@ pub fn column(gap: f32, children: Vec<UiNode>) -> UiNode {
     }
 }
 
-/// 水平置中。
-pub fn centered(node: UiNode) -> UiNode {
-    row(0.0, vec![UiNode::Spacer, node, UiNode::Spacer])
-}
-
 /// 估計單行文字的寬度 (DIP)。小工具量不到實際字寬，依字元種類以略寬的比例計算。
 pub fn text_width(text: &str, size: f32) -> f32 {
     let em: f32 = text
@@ -485,11 +480,9 @@ impl Card {
 /// 沒有電量可顯示時的說明。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
-    /// 圖示名稱
-    pub icon: &'static str,
     /// 主文字
     pub headline: String,
-    /// 說明；2×2 寬度有限，每段各佔一行，其他尺寸接成一行
+    /// 說明；每段一行，2×2 放不下時省略
     pub details: &'static [&'static str],
 }
 
@@ -497,7 +490,6 @@ impl Notice {
     /// 首筆資料尚未到達。
     pub fn loading() -> Self {
         Self {
-            icon: "battery",
             headline: "等待資料".to_string(),
             details: &[],
         }
@@ -506,46 +498,62 @@ impl Notice {
     /// 沒有電池也沒有無線裝置（例如桌機）。
     pub fn no_devices() -> Self {
         Self {
-            icon: "battery",
             headline: "沒有可顯示的裝置".to_string(),
             details: &["連接藍牙或無線裝置", "後會顯示電量"],
         }
     }
 
-    /// 標題之下置中的圖示、主文字與說明。
+    /// 與有資料時相同的骨架：標題、空的圓環與說明，沒有任何數值。
     pub fn card(self, size: WidgetSize) -> Card {
-        let large = matches!(size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4);
-        let (icon_dip, headline_size, detail_size) = if large {
-            (48, 17.0, FONT_BODY_MIN_DIP)
-        } else {
-            (28, FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP)
+        let ring = || UiNode::RingGauge {
+            label: String::new(),
+            ratio: 0.0,
+            value_text: String::new(),
+            color: SemanticColor::Tertiary,
         };
-        let mut card = Card::new(CARD_GAP_TIGHT_DIP)
-            .fixed(header(TITLE, None))
-            .space(1.0)
-            .fixed(centered(icon(self.icon, icon_dip)))
-            .fixed(centered(label(
-                self.headline,
-                headline_size,
-                600,
-                SemanticColor::Primary,
-            )));
-        let lines = if size == WidgetSize::Small2x2 {
-            self.details.iter().map(ToString::to_string).collect()
-        } else if self.details.is_empty() {
-            Vec::new()
-        } else {
-            vec![self.details.concat()]
+        let lines = |align: &str, headline_dip: f32| {
+            let mut lines = vec![label(
+                format!("{align}{}", self.headline),
+                headline_dip,
+                500,
+                SemanticColor::Secondary,
+            )];
+            if size != WidgetSize::Small2x2 {
+                lines.extend(self.details.iter().map(|line| {
+                    label(
+                        format!("{align}{line}"),
+                        FONT_SECONDARY_MIN_DIP,
+                        400,
+                        SemanticColor::Secondary,
+                    )
+                }));
+            }
+            lines
         };
-        if !lines.is_empty() {
-            card = card.fixed(column(
-                0.0,
-                lines
-                    .into_iter()
-                    .map(|line| centered(label(line, detail_size, 400, SemanticColor::Secondary)))
-                    .collect(),
-            ));
+        let beside = |ring_dip: f32, gap: f32| {
+            let mut info = vec![header(TITLE, None)];
+            info.extend(lines("", 15.0));
+            row(
+                gap,
+                vec![
+                    ring().with_width(ring_dip),
+                    column(4.0, info).with_flex_share(1.0),
+                ],
+            )
+        };
+        match size {
+            WidgetSize::Small2x2 => Card::new(CARD_GAP_TIGHT_DIP)
+                .fixed(header(TITLE, None))
+                .rings(row(0.0, vec![ring()]), 86.0)
+                .fixed(column(0.0, lines("[center]", FONT_BODY_MIN_DIP))),
+            WidgetSize::Medium4x2 => Card::new(0.0).rings(beside(128.0, 18.0), 128.0),
+            WidgetSize::Large4x4 => Card::new(CARD_GAP_TIGHT_DIP)
+                .fixed(header(TITLE, None))
+                .space(8.0)
+                .rings(row(0.0, vec![ring()]), 195.0)
+                .space(12.0)
+                .fixed(column(2.0, lines("[center]", 15.0))),
+            WidgetSize::XLarge6x4 => Card::new(0.0).rings(beside(232.0, 28.0), 304.0),
         }
-        card.space(1.0)
     }
 }

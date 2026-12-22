@@ -11,6 +11,7 @@
 // 從終端執行自檢、預覽、稽核等模式時由 `attach_parent_console` 接回父主控台輸出。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod accounts;
 mod apply_update;
 mod audit_samples;
 mod background;
@@ -105,8 +106,8 @@ use deskkit_render::{
     ManagerActionTrigger, ManagerCenterInput, ManagerConsentView, ManagerHostCallbacks,
     ManagerHostEvent, ManagerPreviewFocus, ManagerPreviewOverlay, ManagerTaskStatus,
     ManagerWidgetEntry, ManagerWidgetUpdate, OffscreenRenderer, PaintResourceCache, RenderError,
-    RenderPacket, SharedGpuDevice, ThumbnailSample, WallpaperBlurCache, WidgetAnimator,
-    WidgetSurface, compute_layout_flat, render_manager_preview_png_with, show_manager_center,
+    RenderPacket, SharedGpuDevice, WallpaperBlurCache, WidgetAnimator, WidgetSurface,
+    compute_layout_flat, render_manager_preview_png_with, show_manager_center,
 };
 use deskkit_runtime::{
     ComponentFrameContext, HostActionRequest, QueuedHostAction, RuntimeError, SandboxLimits,
@@ -2488,7 +2489,10 @@ fn load_package_sandbox_as(
         ),
         _ => {}
     }
-    let config_values = loaded.values;
+    let mut config_values = loaded.values;
+    if !preview {
+        accounts::apply_linked_state(&mut config_values, &pkg.manifest, configs_dir);
+    }
     let init_kv = serialize_config_kv(&config_values);
     let manifest = pkg.manifest.clone();
     let cwasm_path = pkg.cwasm_path.clone();
@@ -3464,6 +3468,15 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             open_manager_on_start = true;
         }
 
+        // 剛中斷連結的帳號：同一個套件的每一個小工具都放掉存過的密鑰
+        accounts::apply_cleared(&mut widgets);
+
+        // 卡片上的登入要先說明，或要新增帳號：開啟那張卡片的設定頁
+        if let Some(widget_id) = accounts::requested_page() {
+            manager_focus = Some(widget_id);
+            open_manager_on_start = true;
+        }
+
         // 小工具通知（`FP-34`）：送出到期的排程；使用者點了通知時顯示那個小工具（或在管理中心開啟它）
         notifier.tick(notifications::NotifyTick {
             now_ms: current_unix_ms(),
@@ -3713,6 +3726,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         let mut removed_instance: Option<RemovedInstance> = None;
                         let mut gallery_drop = gallery_drop::GalleryDrop::default();
                         let mut gallery_ghost: Option<deskkit_desktop::GhostWindow> = None;
+                        let mut account_desk = accounts::AccountDesk::default();
                         let mut event_cb = |ev: ManagerHostEvent<'_>| -> bool {
                             match ev {
                                 ManagerHostEvent::DesktopTick => {
@@ -4341,6 +4355,27 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 ManagerHostEvent::SceneCommand(cmd) => {
                                     // 下一個 `DesktopTick` 於桌面維護中處理（需要桌面狀態）
                                     scenes.enqueue(cmd);
+                                    true
+                                }
+                                ManagerHostEvent::QueryAccounts(seen, slot) => {
+                                    let env = accounts::AccountEnv {
+                                        widgets: &widgets,
+                                        registry: &registry,
+                                        configs_dir: &configs_dir,
+                                        tx: &weather_tx,
+                                    };
+                                    *slot = account_desk.query(seen, &env);
+                                    false
+                                }
+                                ManagerHostEvent::AccountCommand(command) => {
+                                    let env = accounts::AccountEnv {
+                                        widgets: &widgets,
+                                        registry: &registry,
+                                        configs_dir: &configs_dir,
+                                        tx: &weather_tx,
+                                    };
+                                    account_desk.command(&command, &env);
+                                    accounts::apply_cleared(&mut widgets);
                                     true
                                 }
                                 ManagerHostEvent::QueryNotes(notes) => {
@@ -6484,10 +6519,11 @@ fn apply_widget_update(
         let defaults = pkg
             .map(|p| p.manifest.default_config_map())
             .unwrap_or_default();
+        let mut values = wu.config_values.clone();
+        accounts::keep_cleared(configs_dir, key, &mut values);
         save_status::check_config(
             key,
-            save_user_edited_widget_config_dpapi(configs_dir, key, &defaults, &wu.config_values)
-                .map(|_| ()),
+            save_user_edited_widget_config_dpapi(configs_dir, key, &defaults, &values).map(|_| ()),
         );
     }
 }
@@ -7153,6 +7189,10 @@ fn execute_host_actions(
                         }
                         continue;
                     }
+                    // 要先說明風險的登入與「新增帳號」：改由設定頁處理，不在這裡開始
+                    if accounts::open_page_for(widget, action_path) {
+                        continue;
+                    }
                     if let (Some(tx), Some(data_dir)) = (weather_tx, configs_dir.parent()) {
                         // 會拿去連線或當憑證的設定：使用者安裝的套件只給使用者輸入過的鍵
                         let connection = deskkit_common::widget_config::connection_settings(
@@ -7169,6 +7209,11 @@ fn execute_host_actions(
                             host_actions: &widget.pkg.manifest.permissions.host_actions,
                         };
                         if deskkit_connect::dispatch(action_path, &ctx, tx) {
+                            accounts::clear_for_action(
+                                configs_dir,
+                                widget.package_id(),
+                                action_path,
+                            );
                             continue;
                         }
                     }
@@ -7983,6 +8028,7 @@ fn render_manager_previews(
     shots.extend(focus_preview_shots(&base, registry));
     shots.extend(shelf_preview_shots(&base));
     shots.extend(instances::preview_shots(&base));
+    shots.extend(settings_preview_shots(&base));
     // 「情境」群組、匯入工作表與訊息（`R-27`；淺色、深色與高對比）
     shots.extend(scenes::preview_shots(&base));
     // 小工具庫與設定頁的縮圖：與實機相同，以獨立的沙盒實例與固定示意資料產生
@@ -7996,22 +8042,11 @@ fn render_manager_previews(
             || tab_idx >= MANAGER_FIRST_WIDGET_TAB)
             && !name.contains("loading");
         if wants_thumbnails && overlay.thumbnails.is_empty() {
-            overlay.thumbnails = thumbs.for_input(gpu, registry, &input);
+            // 「沒有資料」：未登入、尚未更新時各小工具自己畫的空狀態
+            overlay.thumbnails = thumbs.for_input(gpu, registry, &input, name.contains("empty"));
             // 「部分完成」：看得見的前幾張已經好了，其餘仍是骨架佔位框（`FP-15`）
             if name.contains("partial") {
                 overlay.thumbnails.truncate(PREVIEW_PARTIAL_THUMBNAILS);
-            }
-        }
-        // 示意樣本的標示：假設 AI 使用量還沒登入、天氣與股票還沒有資料
-        if name.contains("sample") {
-            for thumb in &mut overlay.thumbnails {
-                if let Ok(image) = &mut thumb.result {
-                    image.sample = match thumb.widget_id.as_str() {
-                        "com.deskkit.ai-usage" => ThumbnailSample::SignedOut,
-                        "com.deskkit.weather" | "com.deskkit.stocks" => ThumbnailSample::NoData,
-                        _ => ThumbnailSample::None,
-                    };
-                }
             }
         }
         let path = out_dir.join(format!("{name}.png"));
@@ -8022,6 +8057,7 @@ fn render_manager_previews(
             tab_idx
         );
     }
+    accounts::render_previews(gpu, registry, &base, &mut thumbs, out_dir)?;
     render_system_prefs_previews(gpu, registry, &base, &mut thumbs, out_dir)?;
     render_readme_previews(gpu, &base, out_dir)
 }
@@ -8051,7 +8087,7 @@ fn readme_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         entry.status_note = None;
         entry.load_failed = false;
     }
-    // 「情境」：工作（作用中，6 個小工具）、居家、簡報模式；下方「通知」列出倒數日與專注番茄鐘
+    // 「情境」：工作（作用中，6 個小工具）、居家、簡報模式；下方「通知」列出倒數日與番茄鐘
     let mut rows: Vec<deskkit_render::ManagerNotifyRow> = clean
         .widgets
         .iter()
@@ -8166,6 +8202,7 @@ fn system_prefs_preview_shots() -> Vec<SystemPrefsShot> {
         ("text150_gallery_dark", 0, true, true, gallery, false),
         ("text150_instances_light", 0, true, false, widget, false),
         ("text150_instances_dark", 0, true, true, widget, false),
+        ("text150_widget_light", 0, true, false, widget, false),
     ];
     rows.into_iter()
         .map(
@@ -8250,7 +8287,7 @@ fn render_system_prefs_shots(
             thumbnails: if tab_idx == MANAGER_TAB_APPEARANCE {
                 Vec::new()
             } else {
-                thumbs.for_input(gpu, registry, &input)
+                thumbs.for_input(gpu, registry, &input, false)
             },
             content_scroll: if toggles_on {
                 PREVIEW_TOGGLES_SCROLL_DIP
@@ -8479,6 +8516,166 @@ fn instance_preview_shots(
             "manager_instance_packages",
         ),
     ]
+}
+
+/// 小工具設定頁（T4.1）：每個官方套件的整頁（深色收合「進階設定」、淺色展開、高對比展開），
+/// 以及開啟中的下拉選單（往下、往上翻、23 個選項捲動）與最小視窗大小。
+#[allow(clippy::too_many_lines)]
+fn settings_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
+    // 高到放得下整頁：一張圖就看得到全部設定
+    const PAGE: (f32, f32) = (820.0, 1700.0);
+    let mut shots: Vec<PreviewShot> = Vec::new();
+    let mut page = |input: &ManagerCenterInput, idx: usize, name: String, tag: &str| {
+        let mut input = input.clone();
+        match tag {
+            "light" => input.theme = ThemeMode::Light,
+            "hc" => {
+                input.theme = ThemeMode::HighContrast;
+                input.system_high_contrast = true;
+                input.high_contrast_palette = Some(HighContrastPalette::high_contrast_black());
+            }
+            _ => input.theme = ThemeMode::Dark,
+        }
+        let overlay = ManagerPreviewOverlay {
+            window_size_dip: Some(PAGE),
+            advanced_open: tag != "dark",
+            ..ManagerPreviewOverlay::default()
+        };
+        shots.push((input, overlay, MANAGER_FIRST_WIDGET_TAB + idx, name));
+    };
+    for (idx, entry) in base.widgets.iter().enumerate() {
+        let id = &entry.manifest.widget.id;
+        let short = id.strip_prefix("com.deskkit.").unwrap_or(id);
+        for tag in ["dark", "light", "hc"] {
+            page(base, idx, format!("manager_settings_{short}_{tag}"), tag);
+        }
+        // 其他模式有各自的設定
+        let modes = entry.manifest.config.iter().find(|f| f.key == "mode");
+        for option in modes.into_iter().flat_map(|f| &f.options) {
+            if modes.is_some_and(|f| f.default == option.value) {
+                continue;
+            }
+            let mut input = base.clone();
+            input.widgets[idx]
+                .config_values
+                .insert("mode".to_string(), option.value.clone());
+            for tag in ["dark", "light"] {
+                let name = format!("manager_settings_{short}_{}_{tag}", option.value);
+                page(&input, idx, name, tag);
+            }
+        }
+    }
+    // 最窄的視窗：七個時鐘樣式換行、五種監測內容仍在一列
+    for (id, mode, name) in [
+        ("com.deskkit.time", "clock", "time_clock_min_width"),
+        (
+            "com.deskkit.system-monitor",
+            "cpu",
+            "system-monitor_cpu_min_width",
+        ),
+    ] {
+        let Some(idx) = base.widgets.iter().position(|w| w.manifest.widget.id == id) else {
+            continue;
+        };
+        let mut input = base.clone();
+        input.widgets[idx]
+            .config_values
+            .insert("mode".to_string(), mode.to_string());
+        let overlay = ManagerPreviewOverlay {
+            window_size_dip: Some((740.0, 1000.0)),
+            focus: Some(ManagerPreviewFocus::Tile(10)),
+            ..ManagerPreviewOverlay::default()
+        };
+        shots.push((
+            input,
+            overlay,
+            MANAGER_FIRST_WIDGET_TAB + idx,
+            format!("manager_settings_{name}"),
+        ));
+    }
+    // 進階設定有幾項不是預設值（收合時顯示）、焦點在下拉選單上、文字設定正在編輯（說明在輸入欄下方）
+    if let Some(idx) = base
+        .widgets
+        .iter()
+        .position(|w| w.manifest.widget.id == "com.deskkit.weather")
+    {
+        let mut input = base.clone();
+        input.widgets[idx]
+            .config_values
+            .insert("show_details".to_string(), "false".to_string());
+        shots.push((
+            input,
+            ManagerPreviewOverlay {
+                window_size_dip: Some((820.0, 1000.0)),
+                inline_edit_key: Some("city".to_string()),
+                focus: Some(ManagerPreviewFocus::FirstDropdown),
+                ..ManagerPreviewOverlay::default()
+            },
+            MANAGER_FIRST_WIDGET_TAB + idx,
+            "manager_settings_states".to_string(),
+        ));
+    }
+    // (套件, 設定鍵, 主題, 視窗大小, 檔名)
+    let menus = [
+        (
+            "com.deskkit.ai-usage",
+            "sync_interval_min",
+            ThemeMode::Dark,
+            None,
+            "interval_dark",
+        ),
+        (
+            "com.deskkit.ai-usage",
+            "sync_interval_min",
+            ThemeMode::Light,
+            Some((740.0, 480.0)),
+            "interval_min_window",
+        ),
+        (
+            "com.deskkit.system-monitor",
+            "mode",
+            ThemeMode::Light,
+            None,
+            "monitor_light",
+        ),
+        (
+            "com.deskkit.time",
+            "mode",
+            ThemeMode::Dark,
+            None,
+            "time_dark",
+        ),
+        (
+            "com.deskkit.system-monitor",
+            "mode",
+            ThemeMode::HighContrast,
+            None,
+            "monitor_hc",
+        ),
+    ];
+    for (id, key, theme, window_size_dip, name) in menus {
+        let Some(idx) = base.widgets.iter().position(|w| w.manifest.widget.id == id) else {
+            continue;
+        };
+        let mut input = base.clone();
+        input.theme = theme;
+        if theme == ThemeMode::HighContrast {
+            input.system_high_contrast = true;
+            input.high_contrast_palette = Some(HighContrastPalette::high_contrast_black());
+        }
+        let overlay = ManagerPreviewOverlay {
+            window_size_dip,
+            open_dropdown: Some(key.to_string()),
+            ..ManagerPreviewOverlay::default()
+        };
+        shots.push((
+            input,
+            overlay,
+            MANAGER_FIRST_WIDGET_TAB + idx,
+            format!("manager_settings_menu_{name}"),
+        ));
+    }
+    shots
 }
 
 /// 狀態類預覽（歡迎、載入失敗、復原、安裝中、被 Windows 停用的自動啟動、同意面板）：
@@ -9311,7 +9508,7 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         gallery_query: query.to_string(),
         ..in_window(1000.0, 720.0)
     };
-    let cases = [
+    let cases = vec![
         ("compare_1000", category("system", in_window(1000.0, 720.0))),
         (
             "sizes_1000",
@@ -9361,11 +9558,13 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             "tools_1000",
             category("ai-tools", in_window(1000.0, 1000.0)),
         ),
-        ("sample_820", category("ai-tools", in_window(820.0, 1000.0))),
+        ("empty_820", category("ai-tools", in_window(820.0, 1000.0))),
         (
-            "sample_life_820",
+            "empty_life_820",
             category("life-finance", in_window(820.0, 1000.0)),
         ),
+        ("empty_time_820", category("time", in_window(820.0, 1000.0))),
+        ("empty_all_1600", category("all", in_window(1600.0, 1000.0))),
         ("focus_1000", category("focus", in_window(1000.0, 720.0))),
         ("media_1000", category("media", in_window(1000.0, 720.0))),
         (
@@ -9821,6 +10020,8 @@ struct LayoutAuditor<'a> {
     gpu: &'a SharedGpuDevice,
     offscreen: OffscreenRenderer,
     png_dir: Option<&'a Path>,
+    /// PNG 的主題（`--theme`；未指定時為深色）。版面與主題無關
+    theme: ThemeMode,
     tally: AuditTally,
 }
 
@@ -9926,7 +10127,7 @@ impl LayoutAuditor<'_> {
                 width_dip: w_dip,
                 height_dip: h_dip,
                 dpi_scale: scale,
-                theme: ThemeMode::Dark,
+                theme: self.theme,
                 screen_origin_px: (0, 0),
                 nodes: nodes.to_vec().into(),
                 opacity: 1.0,
@@ -10063,6 +10264,7 @@ fn run_layout_audit(
         gpu: &gpu,
         offscreen: OffscreenRenderer::new(&gpu),
         png_dir,
+        theme: opts.theme_explicit.unwrap_or(ThemeMode::Dark),
         tally: AuditTally::default(),
     };
     let wasm_host = new_wasm_host(opts, None)?;
@@ -11146,7 +11348,7 @@ fn render_toast_shot(
         material: shot.material,
         high_contrast: shot
             .high_contrast
-            .then(deskkit_render::HighContrastPalette::high_contrast_black),
+            .then(HighContrastPalette::high_contrast_black),
         cache: None,
     };
     Ok(offscreen.render_toast_to_frame(gpu, &packet, wallpaper)?)

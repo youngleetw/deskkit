@@ -20,10 +20,6 @@ marks=20261201:00000000110000000000010;ev=20261209|1400|1530|g|設計評審|3F �
 ev=20261210|A||i|繳信用卡費|;ev=20261210|1000|1030|m|牙醫回診|;ev=20261222|A||i|冬至|";
 const SOURCE: &str = "ics_url = https://example.com/a.ics";
 
-fn preview_events() -> String {
-    EVENTS.replace("st=ok", "st=none;preview=1")
-}
-
 fn widget(config: &str) -> TimeWidget {
     let mut w = TimeWidget::default();
     assert!(w.on_init(config).is_ok());
@@ -124,21 +120,35 @@ fn each_mode_shows_only_its_own_settings() {
 }
 
 #[test]
-fn credentials_are_advanced_and_no_action_row_is_left_in_the_manager() {
+fn credentials_are_internal_and_no_action_row_is_left_in_the_manager() {
     let manifest = manifest();
-    let advanced: Vec<&str> = manifest
+    let internal: Vec<&str> = manifest
         .config
         .iter()
-        .filter(|f| format!("{:?}", f.tier) == "Advanced")
+        .filter(|f| format!("{:?}", f.tier) == "Internal")
         .map(|f| f.key.as_str())
         .collect();
     assert_eq!(
-        advanced,
+        internal,
         ["google_client_id", "google_client_secret", "ms_client_id"]
     );
-    // 目前的管理中心把 `account` 分組畫成不看 `visible_when` 的帳號卡：不能用這個名稱
-    assert!(manifest.config.iter().all(|f| f.group != "account"));
-    assert!(manifest.actions.iter().all(|a| !a.shown_in_manager()));
+    // 帳號與同步動作由設定頁的「帳號」清單取代；其他動作只對應設定
+    let account_actions: Vec<&str> = manifest
+        .actions
+        .iter()
+        .filter(|a| a.shown_in_manager())
+        .map(|a| a.id.as_str())
+        .collect();
+    assert_eq!(
+        account_actions,
+        [
+            "sync_calendar",
+            "connect_google",
+            "disconnect_google",
+            "connect_microsoft",
+            "disconnect_microsoft"
+        ]
+    );
 }
 
 /// 每個動作只屬於一種模式：對應的設定在該模式才顯示，小工具也只在該模式回應。
@@ -153,8 +163,11 @@ fn every_action_belongs_to_the_mode_of_the_setting_it_mirrors() {
         for mode in MODES {
             let own = condition.equals == mode;
             let what = format!("{mode} {}", action.id);
-            let visible = visible_keys(&manifest, mode).contains(&action.mirrors_setting);
-            assert_eq!(visible, own, "{what}");
+            // 帳號與同步動作不對應任何設定
+            if !action.mirrors_setting.is_empty() {
+                let visible = visible_keys(&manifest, mode).contains(&action.mirrors_setting);
+                assert_eq!(visible, own, "{what}");
+            }
             let handled = widget(&format!("mode = {mode}")).on_action(&action.id);
             assert_eq!(handled, own, "{what}");
         }
@@ -283,6 +296,23 @@ fn only_a_ticking_clock_wakes_every_second() {
 // ---- 同步 ----
 
 #[test]
+fn an_account_linked_without_any_setting_is_a_source_too() {
+    let mut c = Calendar::default();
+    // 載入：設定裡沒有來源，宿主告知已有連結的帳號
+    assert!(c.configure(
+        "ics_url = \ngoogle_client_id = \ncalendar_account_state = v1;g=connected;m=none"
+    ));
+    assert!(!c.sync_due(TS));
+    assert!(c.sync_due(TS + 15 * 60_000));
+    // 登入中、失效都還算有連結；中斷連結後不再同步
+    assert!(!c.configure("calendar_account_state = v1;g=error;m=pending;at=1;msg=x"));
+    c.mark_synced(TS);
+    assert!(c.sync_due(TS + 15 * 60_000));
+    assert!(!c.configure("calendar_account_state = v1;g=none;m=none"));
+    assert!(!c.sync_due(TS + 60 * 60_000));
+}
+
+#[test]
 fn sync_is_requested_only_with_a_source_and_when_it_changes() {
     let mut c = Calendar::default();
     assert!(!c.configure("ics_url = \ngoogle_client_id = "));
@@ -316,50 +346,36 @@ fn calendar_actions_are_ignored_outside_calendar_mode() {
 
 // ---- 行事曆 ----
 
-/// 未連結時卡面只有日期資訊與月曆，沒有登入、連結或「沒有行程」之類的字。
+/// 尚未連結任何來源：日期與月曆都是真的，只有行程區說「請登入帳號」。
 #[test]
-fn signed_out_calendar_is_complete_and_never_asks_to_sign_in() {
+fn unlinked_calendar_keeps_the_real_month_and_asks_to_sign_in_once() {
     for style in ["apple_split", "month_grid", "lunar_focus"] {
         let mut w = widget(&format!("calendar_display_style = {style}"));
         // 舊宿主仍可能回覆「沒有來源」
         push(&mut w, "calendar_events_state = v1;tz=480;st=none");
         for size in ALL_SIZES {
-            let all = texts(&w, size).join("|");
-            for word in ["連結", "登入", "帳號", "設定", "沒有", "無法"] {
-                assert!(!all.contains(word), "{style} {size:?}: {all}");
-            }
-            assert!(all.contains('9'), "{style} {size:?}: {all}");
+            let all = texts(&w, size);
+            let label = format!("{style} {size:?}: {all:?}");
+            // 整月月曆與 2×2／4×2 農曆卡沒有行程區
+            let has_events = style == "apple_split"
+                || (style == "lunar_focus" && size.dip_dimensions().1 > 200.0);
+            let asked = all.iter().filter(|t| *t == "請登入帳號").count();
+            assert_eq!(asked, usize::from(has_events), "{label}");
+            assert!(all.join("|").contains('9'), "{label}");
+            assert!(!all.iter().any(|t| t.starts_with("[dot]")), "{label}");
         }
         for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
             assert!(has(&texts(&w, size), "[today] 9"), "{style} {size:?}");
         }
+        // 關掉行程或連結來源後不再出現
+        for config in ["show_events = false", SOURCE] {
+            let mut w = widget(&format!("calendar_display_style = {style}"));
+            push(&mut w, config);
+            for size in ALL_SIZES {
+                assert!(!has(&texts(&w, size), "請登入帳號"), "{style} {config}");
+            }
+        }
     }
-}
-
-#[test]
-fn preview_events_are_labelled_and_give_way_to_a_real_source() {
-    let mut w = widget("");
-    push(&mut w, &preview_events());
-    let assert_preview = |w: &TimeWidget| {
-        for size in ALL_SIZES {
-            assert!(has(&texts(w, size), "設計評審"), "{size:?}");
-        }
-        for size in &ALL_SIZES[1..] {
-            assert!(has(&texts(w, *size), "行程範例"), "{size:?}");
-        }
-        assert!(has(&texts(w, WidgetSize::Small2x2), "範例 · 14:00"));
-    };
-    assert_preview(&w);
-    // 「沒有來源」的同步結果不清掉示範行程
-    push(&mut w, "calendar_events_state = v1;tz=480;st=none");
-    assert_preview(&w);
-    // 使用者設定來源：示範行程立刻消失，之後送來也不採用
-    push(&mut w, SOURCE);
-    push(&mut w, &preview_events());
-    assert!(!has(&texts(&w, WidgetSize::Medium4x2), "設計評審"));
-    push(&mut w, EVENTS);
-    let real = texts(&w, WidgetSize::Medium4x2);
-    assert!(has(&real, "設計評審") && !has(&real, "行程範例"));
 }
 
 #[test]

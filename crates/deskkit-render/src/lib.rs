@@ -9,9 +9,12 @@ pub mod device;
 pub(crate) mod focus;
 pub(crate) mod icons;
 pub(crate) mod icons_actions;
+pub(crate) mod icons_metrics;
+pub(crate) mod icons_services;
 pub(crate) mod icons_weather;
 pub mod layout;
 pub mod manager_center;
+mod option_art;
 pub mod painter;
 pub mod stack_dots;
 pub mod theme;
@@ -35,20 +38,22 @@ pub use layout::{
 pub use manager_center::{
     AutostartView, HighContrastPalette, MANAGER_FIRST_WIDGET_TAB, MANAGER_FOCUS_APPEARANCE,
     MANAGER_TAB_APPEARANCE, MANAGER_TAB_GALLERY, MANAGER_TAB_PACKAGES, MANAGER_WINDOW_CLASS_NAME,
+    ManagerAccountAction, ManagerAccountCommand, ManagerAccountNotice, ManagerAccountOffers,
+    ManagerAccountPage, ManagerAccountState, ManagerAccountStatus, ManagerAccountsView,
     ManagerActionTrigger, ManagerCenterInput, ManagerCenterResult, ManagerConsentView,
     ManagerDragCancel, ManagerDragInput, ManagerDragStart, ManagerDragView, ManagerHostCallbacks,
     ManagerHostEvent, ManagerImportChoice, ManagerImportPrompt, ManagerInstanceAdd,
-    ManagerNotifyRow, ManagerNotifySystem, ManagerNotifyView, ManagerPreviewFocus,
-    ManagerPreviewOverlay, ManagerPreviewSection, ManagerPreviewThumbnail, ManagerRecoveryNotice,
-    ManagerSceneCommand, ManagerSceneMessage, ManagerSceneRow, ManagerScenesView, ManagerStackEdit,
-    ManagerStackMember, ManagerStackNotice, ManagerStackNoticeKind, ManagerStackUndo,
-    ManagerStackView, ManagerStacksUpdate, ManagerTaskStatus, ManagerTextScaleLayout,
-    ManagerThumbnail, ManagerThumbnailRequest, ManagerThumbnailStats, ManagerUpdateAction,
-    ManagerUpdateActivity, ManagerUpdateCommand, ManagerUpdateProgress, ManagerUpdateTone,
-    ManagerUpdateView, ManagerWidgetEntry, ManagerWidgetUpdate, TextPromptRequest, ThumbnailSample,
-    UNDO_REMOVAL_WINDOW, manager_instance_labels, manager_instance_mode, manager_instance_name,
-    manager_text_scale_layout, manager_thumbnail_requests, render_manager_preview_png_with,
-    show_manager_center,
+    ManagerNotifyRow, ManagerNotifySystem, ManagerNotifyView, ManagerPreviewAccounts,
+    ManagerPreviewFocus, ManagerPreviewOverlay, ManagerPreviewSection, ManagerPreviewThumbnail,
+    ManagerRecoveryNotice, ManagerSceneCommand, ManagerSceneMessage, ManagerSceneRow,
+    ManagerScenesView, ManagerStackEdit, ManagerStackMember, ManagerStackNotice,
+    ManagerStackNoticeKind, ManagerStackUndo, ManagerStackView, ManagerStacksUpdate,
+    ManagerTaskStatus, ManagerTextScaleLayout, ManagerThumbnail, ManagerThumbnailRequest,
+    ManagerThumbnailStats, ManagerUpdateAction, ManagerUpdateActivity, ManagerUpdateCommand,
+    ManagerUpdateProgress, ManagerUpdateTone, ManagerUpdateView, ManagerWidgetEntry,
+    ManagerWidgetUpdate, TextPromptRequest, UNDO_REMOVAL_WINDOW, manager_instance_labels,
+    manager_instance_mode, manager_instance_name, manager_text_scale_layout,
+    manager_thumbnail_requests, render_manager_preview_png_with, show_manager_center,
 };
 pub use painter::{OffscreenRenderer, PaintResourceCache, ToastDrawCache, WidgetSurface};
 pub use theme::verify_high_contrast_palettes;

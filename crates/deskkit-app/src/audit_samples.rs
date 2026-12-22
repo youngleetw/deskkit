@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use anyhow::Result;
 use deskkit_common::family::registry::MODE_CONFIG_KEY;
@@ -231,11 +232,11 @@ pub fn demo_state_wires(package_id: &str, now_ms: u64) -> Vec<String> {
             now_ms,
             "台北|26|28|66|14|2|29|21",
             &[
-                (2, 29, 21),
-                (0, 31, 22),
-                (61, 25, 20),
-                (3, 27, 21),
-                (1, 29, 22),
+                (2, 29, 21, Some(20)),
+                (0, 31, 22, Some(0)),
+                (61, 25, 20, Some(85)),
+                (3, 27, 21, Some(35)),
+                (1, 29, 22, Some(10)),
             ],
         )],
         "com.deskkit.calendar" | "com.deskkit.time" => vec![format!(
@@ -248,9 +249,34 @@ pub fn demo_state_wires(package_id: &str, now_ms: u64) -> Vec<String> {
         "com.deskkit.ai-usage" => vec![ai_wire(
             now_ms,
             "ok",
-            &[&ai_ok("codex", 42, 29, now_ms), "claude,signed_out,,,,"],
+            &[
+                &ai_entry("codex", "ok", "ChatGPT Plus", &ai_windows(42, 29), now_ms),
+                &ai_entry("claude", "ok", "", &ai_windows(18, 36), now_ms),
+                "gemini;signed_out;",
+                "openrouter;signed_out;",
+            ],
         )],
         "com.deskkit.stocks" => vec![DEMO_QUOTES.to_string()],
+        "com.deskkit.focus" => vec!["[ ] 回覆會議邀請\n[ ] 預約牙醫\n[x] 買牛奶".to_string()],
+        _ => Vec::new(),
+    }
+}
+
+/// 天氣：宿主沒有資料，也沒有正在進行的更新。
+const WEATHER_NO_DATA: &str = "weather_live_state = none";
+/// 股票：宿主沒有資料，也沒有正在進行的更新。
+const STOCKS_NO_DATA: &str = "stocks_live_state = none";
+
+/// 沒有登入、也沒有任何資料時，宿主告訴小工具的真實狀態（空狀態的預覽圖使用）。
+#[must_use]
+pub fn empty_state_wires(package_id: &str) -> Vec<String> {
+    match package_id {
+        "com.deskkit.weather" => vec![WEATHER_NO_DATA.to_string()],
+        "com.deskkit.stocks" => vec![STOCKS_NO_DATA.to_string()],
+        "com.deskkit.ai-usage" => vec![
+            "ai_live_state = v2|ok||codex;signed_out;|claude;signed_out;|gemini;signed_out;|openrouter;signed_out;"
+                .to_string(),
+        ],
         _ => Vec::new(),
     }
 }
@@ -285,41 +311,75 @@ pub fn quotes_with_price_length(wire: &str, busy: bool) -> String {
 }
 
 /// 天氣資料。`current` 為 `城市|氣溫|體感|濕度|風速|天氣代碼|最高|最低`，`days` 為今天起每天的
-/// （天氣代碼, 最高, 最低）；日期以「今天」往後推算（本地時區），星期才會連續。
-fn weather_wire(now_ms: u64, current: &str, days: &[(u16, i32, i32)]) -> String {
+/// （天氣代碼, 最高, 最低, 降雨機率）；日期以「今天」往後推算（本地時區），星期才會連續。
+fn weather_wire(now_ms: u64, current: &str, days: &[(u16, i32, i32, Option<u8>)]) -> String {
     let offset_secs = i64::from(deskkit_connect::local_utc_offset_minutes()) * 60;
     let today = (i64::try_from(now_ms / 1_000).unwrap_or(0) + offset_secs).div_euclid(86_400);
     let daily: Vec<String> = (today..)
         .zip(days)
-        .map(|(epoch_day, (code, high, low))| {
+        .map(|(epoch_day, (code, high, low, rain))| {
             let label = if epoch_day == today {
                 "今天".to_string()
             } else {
                 let (_, month, day) = crate::crash_recovery::civil_from_days(epoch_day);
                 format!("{month:02}/{day:02}")
             };
-            format!("{label},{code},{high},{low}")
+            let rain = rain.map(|pct| pct.to_string()).unwrap_or_default();
+            format!("{label},{code},{high},{low},{rain}")
         })
         .collect();
     format!("weather_live_state = {current}|{}", daily.join(";"))
 }
 
-/// AI 用量資料：`v1|<宿主狀態>|<更新時間>|<服務>…`。
+/// AI 用量資料：`v2|<宿主狀態>|<更新時間>|<服務>…`（格式見 `deskkit_connect` 的 `build_live_state`）。
 fn ai_wire(now_ms: u64, host_status: &str, providers: &[&str]) -> String {
     format!(
-        "ai_live_state = v1|{host_status}|{}|{}",
-        now_ms / 1_000,
+        "ai_live_state = v2|{host_status}|{}|{}",
+        now_ms / 1_000 - 60,
         providers.join("|")
     )
 }
 
-/// 一個已登入服務的用量（5 小時與每週已用百分比）與重置時間。
-fn ai_ok(provider: &str, session: u8, weekly: u8, now_ms: u64) -> String {
-    let now = now_ms / 1_000;
-    format!(
-        "{provider},ok,{session},{weekly},{},{}",
-        now + 2 * 3_600 + 6 * 60,
-        now + 3 * 86_400 + 11 * 3_600
+/// 一項額度：（群組, 時段, 已用百分比, 距離重置的秒數）。
+type AiQuota = (&'static str, &'static str, u8, Option<u64>);
+
+const AI_5H: &str = "18000";
+const AI_WEEK: &str = "604800";
+const AI_MONTH: &str = "2592000";
+
+/// 一個服務的狀態、方案與額度清單。
+fn ai_entry(provider: &str, status: &str, plan: &str, quotas: &[AiQuota], now_ms: u64) -> String {
+    let mut out = format!("{provider};{status};{plan}");
+    for (group, window, used, left) in quotas {
+        let reset = left.map_or_else(String::new, |secs| (now_ms / 1_000 + secs).to_string());
+        let _ = write!(out, ";{group},{window},{used},{reset}");
+    }
+    out
+}
+
+/// 5 小時與每週兩項額度。
+fn ai_windows(session: u8, weekly: u8) -> [AiQuota; 2] {
+    [
+        ("", AI_5H, session, Some(2 * 3_600 + 6 * 60)),
+        ("", AI_WEEK, weekly, Some(3 * 86_400 + 11 * 3_600)),
+    ]
+}
+
+/// 全部服務都登入後的 AI 用量（開發用的管理中心預覽圖使用）。
+#[must_use]
+pub fn ai_all_signed_in(now_ms: u64) -> String {
+    let entry = |provider: &str, session: u8, weekly: u8| {
+        ai_entry(provider, "ok", "", &ai_windows(session, weekly), now_ms)
+    };
+    ai_wire(
+        now_ms,
+        "ok",
+        &[
+            &entry("codex", 42, 29),
+            &entry("claude", 18, 36),
+            &entry("gemini", 63, 51),
+            &ai_entry("openrouter", "ok", "", &[("", AI_MONTH, 26, None)], now_ms),
+        ],
     )
 }
 
@@ -340,15 +400,31 @@ pub fn samples_for(package_id: &str) -> Vec<AuditSample> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn ai_usage() -> Vec<AuditSample> {
     let now = DEMO_NOW_MS;
-    let codex = ai_ok("codex", 42, 29, now);
-    let claude = ai_ok("claude", 0, 100, now);
-    let gemini = ai_ok("gemini", 93, 85, now);
-    // OpenRouter 只有點數比例，沒有每週額度與重置時間
-    let openrouter = "openrouter,ok,63,,,";
-    let signed_out = |provider: &str| format!("{provider},signed_out,,,,");
-    let error = |provider: &str| format!("{provider},error,,,,");
+    let hour = 3_600;
+    let day = 24 * hour;
+    let entry = |provider: &str, plan: &str, quotas: &[AiQuota]| {
+        ai_entry(provider, "ok", plan, quotas, now)
+    };
+    let codex = entry("codex", "ChatGPT Plus", &ai_windows(42, 29));
+    let claude = entry("claude", "", &ai_windows(0, 100));
+    // 四項額度都有重置時間
+    let antigravity = entry(
+        "gemini",
+        "Google AI Pro",
+        &[
+            ("Gemini", AI_WEEK, 93, Some(6 * day + 23 * hour)),
+            ("Gemini", AI_5H, 0, Some(4 * hour + 59 * 60)),
+            ("Claude/GPT", AI_WEEK, 85, Some(6 * day + 23 * hour)),
+            ("Claude/GPT", AI_5H, 0, Some(4 * hour + 59 * 60)),
+        ],
+    );
+    // OpenRouter 只有點數比例，沒有重置時間
+    let openrouter = entry("openrouter", "", &[("", "credits", 63, None)]);
+    let bare = |provider: &str, status: &str| format!("{provider};{status};");
+    let wire = |providers: &[&str]| ai_wire(now, "ok", providers);
     let sample = |name, wires: &[String]| {
         wires
             .iter()
@@ -356,68 +432,140 @@ fn ai_usage() -> Vec<AuditSample> {
                 sample.push(wire.clone())
             })
     };
+    let all_bare = |status: &str| {
+        let entries = ["codex", "claude", "gemini", "openrouter"].map(|p| bare(p, status));
+        wire(&entries.each_ref().map(String::as_str))
+    };
+    let four = wire(&[&codex, &claude, &antigravity, &openrouter]);
     vec![
+        sample("signed-out", &[all_bare("signed_out")]),
         sample(
-            "signed-out",
+            "syncing",
             &[ai_wire(
                 now,
-                "ok",
-                &[
-                    &signed_out("codex"),
-                    &signed_out("claude"),
-                    &signed_out("gemini"),
-                    &signed_out("openrouter"),
-                ],
+                "syncing",
+                &["codex;unknown;", "claude;unknown;", "gemini;signed_out;"],
             )],
+        ),
+        sample("no-data", &[all_bare("unknown")]),
+        sample("all-failed", &[all_bare("error")]),
+        // 使用者提供的設計圖：Antigravity 四項（第二列沒有重置時間）、Claude 兩項、ChatGPT 每月一項
+        sample(
+            "reference",
+            &[wire(&[
+                &entry(
+                    "gemini",
+                    "Google AI Pro",
+                    &[
+                        ("Gemini", AI_WEEK, 0, Some(6 * day + 23 * hour + 30)),
+                        ("Gemini", AI_5H, 0, Some(4 * hour + 59 * 60 + 30)),
+                        ("Claude/GPT", AI_WEEK, 0, None),
+                        ("Claude/GPT", AI_5H, 0, None),
+                    ],
+                ),
+                &entry(
+                    "claude",
+                    "",
+                    &[
+                        ("", AI_5H, 3, Some(4 * hour + 54 * 60 + 30)),
+                        ("", AI_WEEK, 82, Some(day + 17 * hour + 30)),
+                    ],
+                ),
+                &entry(
+                    "codex",
+                    "ChatGPT Free",
+                    &[("", AI_MONTH, 0, Some(29 * day + 23 * hour + 30))],
+                ),
+                &openrouter,
+            ])],
         ),
         sample(
             "one-provider",
-            &[ai_wire(
-                now,
-                "ok",
-                &[
-                    &codex,
-                    &signed_out("claude"),
-                    &signed_out("gemini"),
-                    &signed_out("openrouter"),
-                ],
-            )],
+            &[wire(&[
+                &codex,
+                &bare("claude", "signed_out"),
+                &bare("gemini", "signed_out"),
+                &bare("openrouter", "signed_out"),
+            ])],
         ),
         sample(
             "three-providers",
-            &[ai_wire(
-                now,
-                "ok",
-                &[&codex, &claude, &gemini, &signed_out("openrouter")],
-            )],
+            &[wire(&[
+                &codex,
+                &claude,
+                &antigravity,
+                &bare("openrouter", "signed_out"),
+            ])],
         ),
-        sample(
-            "four-providers",
-            &[ai_wire(now, "ok", &[&codex, &claude, &gemini, openrouter])],
-        ),
+        sample("four-providers", std::slice::from_ref(&four)),
         // 先成功取得一次，之後更新失敗：保留上一次的數值並標示
-        sample(
-            "stale",
-            &[
-                ai_wire(now, "ok", &[&codex, &claude, &gemini, openrouter]),
-                ai_wire(
-                    now,
-                    "ok",
-                    &[
-                        &error("codex"),
-                        &error("claude"),
-                        &error("gemini"),
-                        &error("openrouter"),
-                    ],
-                ),
-            ],
-        ),
+        sample("stale", &[four, all_bare("error")]),
         sample(
             "one-failed",
-            &[ai_wire(
-                now,
-                "ok",
-                &[&codex, &error("claude"), &gemini, &signed_out("openrouter")],
+            &[wire(&[
+                &codex,
+                &bare("claude", "error"),
+                &antigravity,
+                &bare("openrouter", "signed_out"),
+            ])],
+        ),
+        // 只啟用一個服務
+        sample("only-antigravity", &[wire(&[&antigravity])])
+            .with_config("show_codex", "false")
+            .with_config("show_claude", "false")
+            .with_config("show_openrouter", "false")
+            .with_config("active_provider", "gemini"),
+        sample(
+            "only-monthly",
+            &[wire(&[&entry(
+                "codex",
+                "ChatGPT Free",
+                &[("", AI_MONTH, 12, Some(29 * day))],
+            )])],
+        )
+        .with_config("show_gemini", "false")
+        .with_config("show_claude", "false")
+        .with_config("show_openrouter", "false"),
+        sample("two-providers", &[wire(&[&antigravity, &codex])])
+            .with_config("show_claude", "false")
+            .with_config("show_openrouter", "false"),
+        // 名稱與數量都到上限
+        sample(
+            "crowded",
+            &[wire(&[
+                &entry(
+                    "codex",
+                    "ChatGPT Business Extended Trial",
+                    &ai_windows(100, 100),
+                ),
+                &claude,
+                &entry(
+                    "gemini",
+                    "Google AI Ultra for Business EDU",
+                    &[
+                        ("Gemini", AI_WEEK, 1, Some(day)),
+                        ("Gemini", AI_5H, 2, Some(hour)),
+                        ("Claude/GPT", AI_WEEK, 3, Some(day)),
+                        ("Claude/GPT", AI_5H, 100, Some(hour)),
+                        ("Image and video creation", AI_WEEK, 5, Some(day)),
+                        ("Image and video creation", AI_5H, 6, Some(hour)),
+                        ("Agents", AI_WEEK, 7, Some(day)),
+                        ("Agents", AI_5H, 8, Some(hour)),
+                    ],
+                ),
+                &openrouter,
+            ])],
+        )
+        .with_config("metric_mode", "used")
+        .with_config("active_provider", "gemini"),
+        // 舊版宿主或快取的格式
+        sample(
+            "wire-v1",
+            &[format!(
+                "ai_live_state = v1|ok|{t}|codex,ok,42,29,{a},{b}|claude,signed_out,,,,|gemini,ok,93,85,{a},{b}|openrouter,ok,63,,,",
+                t = now / 1_000,
+                a = now / 1_000 + 7_560,
+                b = now / 1_000 + 298_800,
             )],
         ),
     ]
@@ -428,6 +576,13 @@ fn stocks() -> Vec<AuditSample> {
     let spark = "101,104,99,97,103,108,112,107,110,115,111,118";
     let sample = |name| AuditSample::new(name, &[]);
     vec![
+        sample("no-data").push(STOCKS_NO_DATA),
+        // 喚醒後已送出要求，還沒有回應
+        sample("updating").waiting(),
+        // 從來沒有取得過
+        sample("failed").push(format!(
+            "stocks_live_state = 1|{now_s}|480;2330||||||;0050||||||;AAPL||||||;NVDA||||||;^TWII||||||"
+        )),
         // 最後一次成功是四天前，之後沒有任何回應
         sample("stale").push(DEMO_QUOTES.replacen("1796901472", &(now_s - 4 * 86_400).to_string(), 1)),
         // 取得過報價，但最近一次全部失敗
@@ -461,18 +616,35 @@ fn weather() -> Vec<AuditSample> {
     let malformed = "weather_live_state = 台北|";
     let demo = || demo_state_wires("com.deskkit.weather", now).concat();
     vec![
+        // 喚醒時的同步要求也以同樣的狀態回覆，不停在「更新中」
+        sample("no-data")
+            .step(Step::Wakeup(now))
+            .push(WEATHER_NO_DATA),
         sample("waiting").waiting(),
         sample("failed").push(malformed),
+        // 舊版留下的狀態：每天沒有降雨機率
+        sample("without-rain").push(
+            "weather_live_state = 台北|26|28|66|14|2|29|21|\
+             今天,2,29,21;12/23,0,31,22;12/24,61,25,20;12/25,3,27,21;12/26,1,29,22",
+        ),
+        // 只有氣溫，其餘服務都沒有回報
+        sample("only-temperature").push("weather_live_state = 台北|26|||||||"),
+        // 每一天都是 100%，城市名稱與數值也都最長
+        sample("certain-rain").push(weather_wire(
+            now,
+            "乞拉朋齊國際機場|-28|-41|100|118|95|-19|-34",
+            &[(95, -19, -34, Some(100)); 5],
+        )),
         sample("stale").push(demo()).push(malformed),
         sample("negative").push(weather_wire(
             now,
             "諾里爾斯克|-28|-41|78|46|75|-19|-34",
             &[
-                (75, -19, -34),
-                (71, -21, -36),
-                (86, -9, -30),
-                (3, -11, -27),
-                (0, -24, -40),
+                (75, -19, -34, Some(100)),
+                (71, -21, -36, Some(90)),
+                (86, -9, -30, None),
+                (3, -11, -27, Some(5)),
+                (0, -24, -40, Some(0)),
             ],
         )),
         // 47°C = 117°F：主氣溫、體感與預報全部是三位數
@@ -482,11 +654,11 @@ fn weather() -> Vec<AuditSample> {
                 now,
                 "巴格達國際機場|47|52|100|118|95|49|39",
                 &[
-                    (95, 49, 39),
-                    (0, 50, 40),
-                    (1, 51, 41),
-                    (45, 48, 38),
-                    (82, 46, 38),
+                    (95, 49, 39, Some(100)),
+                    (0, 50, 40, Some(100)),
+                    (1, 51, 41, Some(100)),
+                    (45, 48, 38, Some(100)),
+                    (82, 46, 38, Some(100)),
                 ],
             )),
     ]
@@ -608,6 +780,7 @@ fn io_network() -> Vec<AuditSample> {
             .tune(|batch, _| {
                 batch.network = Some(NetworkSnapshot::default());
             }),
+        volumes("no-volumes", Vec::new()),
         volumes("one-volume", vec![volume("C", 871, 952)]),
         volumes(
             "six-volumes",
@@ -731,6 +904,11 @@ fn time() -> Vec<AuditSample> {
         AuditSample::new("six-week-month", &["calendar"])
             .push(preview(SIX_WEEK_MONTH_MS))
             .at(SIX_WEEK_MONTH_MS, Varies::Date),
+        // 沒有連結任何行事曆：真實月曆，行程區只有登入提示
+        AuditSample::new("unlinked", &["calendar"]).push(format!(
+            "calendar_events_state = v1;tz={};st=none",
+            deskkit_connect::local_utc_offset_minutes()
+        )),
         // 已連結行事曆，但接下來沒有行程
         AuditSample::new("no-events", &["calendar"])
             .with_config("ics_url", "https://example.com/calendar.ics")
@@ -791,6 +969,8 @@ fn media() -> Vec<AuditSample> {
     };
     let demo = DEMO_AUDIO_DEVICES;
     vec![
+        sample("no-output", &["volume-mixer"], "").tune(|batch, _| batch.audio = None),
+        AuditSample::new("waiting", &["now-playing", "volume-mixer"]).waiting(),
         sample("nothing-playing", &["now-playing"], demo).tune(|batch, _| batch.media = None),
         sample("long-title", &["now-playing"], demo).tune(|batch, _| {
             batch.media = Some(MediaSnapshot {

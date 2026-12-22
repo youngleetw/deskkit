@@ -1923,6 +1923,81 @@ fn 情境寫不進去時提醒仍會換鍵() {
     assert_clean(&dir);
 }
 
+/// 新鍵底下有以前留下的過期提醒：搬過去的（未來的）那一則留下。整併後新的小工具自己重新預約的則以
+/// 新的為準，收尾重做也一樣。
+#[test]
+fn 過期的提醒不會蓋過搬過去的提醒() {
+    let dir = build("stale-reminder", false);
+    let mut layout = dir.layout();
+    layout
+        .enabled_widgets
+        .retain(|key| !key.contains("pomodoro") && !key.contains("notes-todo"));
+    layout.enabled_widgets.push(id("pomodoro"));
+    dir.save(&layout);
+    let note = |entries: &[(&str, &str, i64)]| {
+        let scheduled: Vec<_> = entries
+            .iter()
+            .map(|(key, name, at)| {
+                serde_json::json!({"instance_key": id(key), "id": name, "at_ms": at,
+                    "notification": {"title": "t", "body": ""}})
+            })
+            .collect();
+        let store = serde_json::json!({"version": 1, "global_enabled": true,
+            "per_widget": {}, "scheduled": scheduled});
+        dir.write(NOTIFICATIONS_FILE, store.to_string());
+    };
+    let scheduled = || -> Vec<(String, String, i64)> {
+        let raw = fs::read_to_string(dir.0.join(NOTIFICATIONS_FILE)).unwrap();
+        let store: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let entries = store["scheduled"].as_array().unwrap();
+        entries
+            .iter()
+            .map(|e| {
+                let text = |f: &str| e[f].as_str().unwrap().to_string();
+                (
+                    text("instance_key"),
+                    text("id"),
+                    e["at_ms"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let future = 2_000_000_000_000;
+    // 不確定會配到第幾個：每一個可能的新鍵都放一則過期的
+    let mut before = vec![("pomodoro", "phase-end", future)];
+    before.extend(["focus", "focus#2", "focus#3", "focus#4"].map(|key| (key, "phase-end", 5)));
+    note(&before);
+    // 情境檔寫不進去：收尾未完成，下次啟動會重做
+    let lock = open_shared(&dir.0.join("scenes.json"), 1);
+    let summary = migrated(launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap());
+    let new_key = summary
+        .moved
+        .iter()
+        .find(|m| m.old_key == id("pomodoro"))
+        .map(|m| m.new_key.clone())
+        .unwrap();
+    let phase = |key: &str| -> Vec<i64> {
+        scheduled()
+            .into_iter()
+            .filter(|(k, name, _)| k == key && name == "phase-end")
+            .map(|(_, _, at)| at)
+            .collect()
+    };
+    assert_eq!(phase(&new_key), [future]);
+    // 新的小工具重新預約，檔案裡又有舊鍵的（舊版寫入）：收尾時以新的為準
+    let short = new_key.strip_prefix("com.deskkit.").unwrap().to_string();
+    note(&[
+        (&short, "phase-end", future + 7),
+        ("pomodoro", "phase-end", future),
+    ]);
+    drop(lock);
+    launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap();
+    assert_eq!(
+        scheduled(),
+        [(new_key, "phase-end".to_string(), future + 7)]
+    );
+}
+
 /// 一個步驟裡有好幾次檔案動作的，停在動作之間：版面寫入（暫存檔、備份輪替）與版面備份更新。
 #[test]
 fn 步驟做到一半中斷() {

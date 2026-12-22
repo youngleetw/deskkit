@@ -424,19 +424,75 @@ fn rename_by_map(list: &mut [String], keys: &KeyMap) {
     }
 }
 
+/// 一則預約中的提醒（不含內容）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reminder {
+    instance_key: String,
+    id: String,
+    at_ms: serde_json::Value,
+}
+
+impl Reminder {
+    fn of(entry: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            instance_key: text(entry, "instance_key")?,
+            id: text(entry, "id")?,
+            at_ms: entry.get("at_ms")?.clone(),
+        })
+    }
+}
+
+fn text(entry: &serde_json::Value, field: &str) -> Option<String> {
+    entry
+        .get(field)
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+/// 整併前就在新鍵底下的提醒：新鍵是剛配置的，桌面上沒有這個小工具，所以是以前留下的，不可蓋過
+/// 搬過去的那一則。只在第一次計畫時收集；整併後新的小工具自己預約的不在內，之後仍以它為準。
+pub fn stale_reminders(raw: &str, keys: &KeyMap) -> Vec<Reminder> {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return Vec::new();
+    };
+    let all: Vec<Reminder> = root
+        .get("scheduled")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Reminder::of)
+        .collect();
+    let new_keys: HashSet<&String> = keys.values().collect();
+    // 與搬過去的那一則完全相同時不必捨棄（捨棄會連搬好的一起刪掉）
+    let moved = |stale: &Reminder| {
+        all.iter().any(|r| {
+            keys.get(&r.instance_key) == Some(&stale.instance_key)
+                && r.id == stale.id
+                && r.at_ms == stale.at_ms
+        })
+    };
+    all.iter()
+        .filter(|r| new_keys.contains(&r.instance_key) && !moved(r))
+        .cloned()
+        .collect()
+}
+
 /// 改寫 `notifications.json`：尚未送出的提醒跟著實例走（時間、內容與 id 不變，因此新的小工具重新預約
 /// 時會覆寫同一則，不會響兩次），套件的通知開關合併。直接改 JSON：讀不懂的欄位原樣保留。
+/// `stale` 是整併前就在新鍵底下的提醒（見 [`stale_reminders`]），一律捨棄。
 /// 不需要改寫（或不是 JSON）時回傳 `None`。
-pub fn migrate_notifications(raw: &str, keys: &KeyMap, held: &Held) -> Option<String> {
+pub fn migrate_notifications(
+    raw: &str,
+    keys: &KeyMap,
+    stale: &[Reminder],
+    held: &Held,
+) -> Option<String> {
     let mut root: serde_json::Value = serde_json::from_str(raw).ok()?;
     let mut changed = false;
     if let Some(entries) = root.get_mut("scheduled").and_then(|v| v.as_array_mut()) {
-        let text = |entry: &serde_json::Value, field: &str| {
-            entry
-                .get(field)
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-        };
+        let before = entries.len();
+        entries.retain(|entry| Reminder::of(entry).is_none_or(|r| !stale.contains(&r)));
+        changed |= entries.len() != before;
         // 新的小工具已經自己重新預約過的那一則以新的為準
         let renewed: HashSet<(Option<String>, Option<String>)> = entries
             .iter()

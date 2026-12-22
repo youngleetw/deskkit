@@ -7,11 +7,10 @@
 //!   第一筆可信的讀數送達前回覆「處理中」，管理中心維持骨架或上一張圖。
 //! - **走勢歷史**：開啟期間保留最近 [`HISTORY_LEN`] 筆真實批次，新載入的沙盒重播這些批次；只有一筆讀數時
 //!   小工具自己畫成水平線，不補造數值。
-//! - **沙盒**：每個「套件＋模式＋樣本」一個暫時性沙盒（KV 只在記憶體、不能發通知），最多 [`MAX_LIVE_SANDBOXES`]
+//! - **沙盒**：每個「套件＋模式」一個暫時性沙盒（KV 只在記憶體、不能發通知），最多 [`MAX_LIVE_SANDBOXES`]
 //!   個；同模式的不同尺寸共用。每秒更新時不會為了重新載入沙盒而擠掉其他看得見的卡片。
 //! - **內容版次**：UI 節點與背景都沒變時回覆 `unchanged`，不繪製、不回讀、不上傳。
-//! - **示意樣本**：尚未登入的 AI 用量與行事曆、還沒有任何資料的天氣與股票使用示意資料，並註明原因
-//!   （[`ThumbnailSample`]）；一有真實資料就換掉。樣本與真實資料用不同的沙盒，不會混在一起。
+//! - **沒有資料時**：只把真實狀態（未登入、沒有資料）告訴小工具，由它自己畫空狀態；這裡不提供任何示意資料。
 //!
 //! 預覽圖不寫入磁碟：內容可能含行程標題等個人資料，而且一秒後就過期。
 
@@ -31,8 +30,7 @@ use deskkit_common::{
     WidgetSize, ui_copy,
 };
 use deskkit_render::{
-    ManagerThumbnailRequest, OffscreenRenderer, SharedGpuDevice, ThumbnailSample, TileImages,
-    WallpaperBlurCache,
+    ManagerThumbnailRequest, OffscreenRenderer, SharedGpuDevice, TileImages, WallpaperBlurCache,
 };
 use deskkit_runtime::{ComponentFrameContext, SandboxedComponentWidget, WasmComponentHost};
 use deskkit_telemetry::{TelemetryChannel, TelemetryWorker};
@@ -65,10 +63,9 @@ const WARM_INTERVAL_MS: u64 = 900;
 const DEFAULT_ORIGIN_PX: (i32, i32) = (96, 96);
 
 pub const AI_USAGE_ID: &str = "com.deskkit.ai-usage";
-const TIME_ID: &str = "com.deskkit.time";
 const WEATHER_ID: &str = "com.deskkit.weather";
 const STOCKS_ID: &str = "com.deskkit.stocks";
-/// 有待辦清單的套件：預覽只顯示小工具內建的範例，不帶入帳號設定。
+/// 有待辦清單的套件：預覽不帶入待辦內容與帳號設定，只顯示空清單。
 const TODO_IDS: [&str; 2] = ["com.deskkit.focus", "com.deskkit.notes"];
 /// 待辦的帳號設定。
 const TODO_ACCOUNT_KEYS: [&str; 5] = [
@@ -78,18 +75,13 @@ const TODO_ACCOUNT_KEYS: [&str; 5] = [
     "apple_id",
     "apple_app_password",
 ];
-/// 行事曆的來源設定（與 `widget-time` 的 `SOURCE_KEYS` 一致）：任一項有值即視為已連結。
-const CALENDAR_SOURCE_KEYS: [&str; 4] = [
-    "ics_url",
-    "google_client_id",
-    "google_client_secret",
-    "ms_client_id",
-];
 pub const AI_STATE_KEY: &str = "ai_live_state";
 const AUDIO_STATE_KEY: &str = "audio_devices_state";
 const CALENDAR_STATE_KEY: &str = "calendar_events_state";
 const WEATHER_STATE_KEY: &str = "weather_live_state";
 const STOCKS_STATE_KEY: &str = "stocks_live_state";
+/// 天氣與股票的狀態：宿主沒有資料，也沒有正在進行的更新。
+const NO_DATA_WIRE: &str = "none";
 /// 由宿主回寫、可以帶進預覽的資料。待辦內容（`notes_raw`、`todo_state`）不在其中。
 const HOST_STATE_KEYS: [&str; 6] = [
     WEATHER_STATE_KEY,
@@ -317,9 +309,7 @@ impl History {
 struct PreviewConfig {
     /// 設定值與宿主回寫的資料
     values: BTreeMap<String, String>,
-    /// 內容是不是示意樣本
-    sample: ThumbnailSample,
-    /// 有宿主回寫的資料或樣本：用來回覆小工具的同步要求
+    /// 有宿主回寫的狀態：用來回覆小工具的同步要求
     has_host_state: bool,
 }
 
@@ -401,131 +391,35 @@ fn matching_desktop<'a>(
         })
 }
 
-/// AI 用量該顯示真實資料還是哪一種樣本。
-///
-/// 有明確狀態時以狀態為準：`ok` 與 `error`（登入過、這次連不上）都是真實狀態，全部 `signed_out` 才是未登入；
-/// 沒有明確狀態時看有沒有憑證：已登入但從未同步過的是「還沒有資料」。
-fn ai_sample_kind(state: Option<&str>, has_credentials: bool) -> ThumbnailSample {
-    let statuses: Vec<&str> = state
-        .unwrap_or_default()
-        .split('|')
+/// AI 用量的狀態中，各服務是否有任何一個符合 `wanted`（`v2|<宿主狀態>|<時間>|<服務>;<狀態>;…`；
+/// 舊版 `v1` 以逗號分欄）。
+fn ai_any_status(wire: &str, wanted: &[&str]) -> bool {
+    wire.split('|')
         .skip(3)
-        .filter_map(|entry| entry.split(',').nth(1))
-        .collect();
-    if statuses.iter().any(|s| matches!(*s, "ok" | "error")) {
-        return ThumbnailSample::None;
-    }
-    let signed_out = statuses.contains(&"signed_out") && !statuses.contains(&"unknown");
-    if has_credentials && !signed_out {
-        ThumbnailSample::NoData
-    } else {
-        ThumbnailSample::SignedOut
-    }
+        .filter_map(|entry| entry.split([';', ',']).nth(1))
+        .any(|status| wanted.contains(&status))
 }
 
-/// 全部服務都登入後的 AI 用量樣本（格式見 `widget-ai-usage` 的 `apply_live_state`）。
-/// 狀態欄 `status` 為 `preview` 時，小工具收到真實資料後會清掉這些數值。
-pub fn ai_sample(now_ms: u64, status: &str) -> String {
-    let now = now_ms / 1_000;
-    let (session, weekly) = (now + 2 * 3_600 + 6 * 60, now + 3 * 86_400 + 11 * 3_600);
-    format!(
-        "v1|{status}|{now}|codex,ok,42,29,{session},{weekly}|claude,ok,18,36,{},{}\
-         |gemini,ok,63,51,{},{}|openrouter,ok,26,,,",
-        session + 35 * 60,
-        weekly + 86_400,
-        session + 80 * 60,
-        weekly + 2 * 86_400,
-    )
-}
-
-/// 登入後的行程樣本：示意行程加上 `preview=1`，小工具會標明是範例，連結來源後自動丟棄。
-fn calendar_sample(now_ms: u64) -> String {
-    let secs = i64::try_from(now_ms / 1_000).unwrap_or(0);
-    deskkit_connect::calendar::preview_events_state(secs).replacen(";st=ok", ";st=ok;preview=1", 1)
-}
-
-/// `package` 的示意宿主資料（與版面稽核相同的一般示意資料），去掉開頭的設定鍵。
-fn demo_wire(package: &str, now_ms: u64) -> String {
-    crate::audit_samples::demo_state_wires(package, now_ms)
-        .first()
-        .and_then(|wire| wire.split_once(" = "))
-        .map(|(_, wire)| wire.to_string())
-        .unwrap_or_default()
-}
-
-/// 天氣樣本：數值是示意的，城市用使用者設定的城市。
-fn weather_sample(wire: &str, city: Option<&String>) -> String {
-    let Some((demo_city, rest)) = wire.split_once('|') else {
-        return String::new();
-    };
-    let city = city.map_or("", |c| c.trim());
-    let city = if city.is_empty() || city.contains(['|', ';']) {
-        demo_city
-    } else {
-        city
-    };
-    format!("{city}|{rest}")
-}
-
-/// 股票樣本：時間移到現在，否則會被標示為過期。
-fn stocks_sample(now_ms: u64) -> String {
-    let wire = demo_wire(STOCKS_ID, now_ms);
-    let fetched = wire
-        .split('|')
-        .nth(1)
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or_default();
-    let shift = (now_ms / 1_000).saturating_sub(fetched);
-    wire.split(';')
-        .enumerate()
-        .map(|(i, record)| {
-            // 標頭 `1|取得時間|時區`；報價 `代號|名稱|幣別|價格|昨收|報價時間|走勢`
-            let time_column = if i == 0 { 1 } else { 5 };
-            record
-                .split('|')
-                .enumerate()
-                .map(|(column, field)| match field.parse::<u64>() {
-                    Ok(at) if column == time_column => (at + shift).to_string(),
-                    _ => field.to_string(),
-                })
-                .collect::<Vec<_>>()
-                .join("|")
+/// AI 用量的真實狀態。`ok` 與 `error`（登入過、這次連不上）都是結果；依序取桌面上的結果、桌面上明確的
+/// 未登入、最近一次同步的結果。都沒有時只回報登入狀態：沒有憑證是未登入，有憑證是還沒有資料。
+fn ai_state(desktop: Option<&String>, local: &LocalState) -> String {
+    let has_result = |wire: &&String| ai_any_status(wire, &["ok", "error"]);
+    let signed_out =
+        |wire: &&String| ai_any_status(wire, &["signed_out"]) && !ai_any_status(wire, &["unknown"]);
+    desktop
+        .filter(|wire| has_result(wire) || signed_out(wire))
+        .or_else(|| local.ai_state.as_ref().filter(has_result))
+        .cloned()
+        .unwrap_or_else(|| {
+            let status = if local.ai_credentials {
+                "unknown"
+            } else {
+                "signed_out"
+            };
+            let providers = ["codex", "claude", "gemini", "openrouter"]
+                .map(|provider| format!("{provider};{status};"));
+            format!("v2|ok||{}", providers.join("|"))
         })
-        .collect::<Vec<_>>()
-        .join(";")
-}
-
-/// 股票樣本涵蓋的代號。
-fn sample_symbols(wire: &str) -> String {
-    wire.split(';')
-        .skip(1)
-        .filter_map(|record| record.split('|').next())
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-/// 示意樣本（同一段時間內固定，避免數值每秒跳動而每秒重畫）。
-#[derive(Debug, Default)]
-struct Samples {
-    /// 產生時間所在的半小時（示意行程以下一個半小時開始）
-    half_hour: Option<u64>,
-    ai: String,
-    calendar: String,
-    weather: String,
-    stocks: String,
-}
-
-impl Samples {
-    fn refresh(&mut self, now_ms: u64) {
-        let half_hour = now_ms / 1_800_000;
-        if self.half_hour != Some(half_hour) {
-            self.half_hour = Some(half_hour);
-            self.ai = ai_sample(now_ms, "preview");
-            self.weather = demo_wire(WEATHER_ID, now_ms);
-            self.stocks = stocks_sample(now_ms);
-            self.calendar = calendar_sample(now_ms);
-        }
-    }
 }
 
 /// 沒有桌面小工具可參考時，預覽自己從本機得知的狀態。
@@ -539,12 +433,11 @@ struct LocalState {
     audio_devices: Option<(u64, String)>,
 }
 
-/// 組出這張預覽的設定：桌面上或本機已有的真實資料；沒有時改用示意樣本並註明原因。
+/// 組出這張預覽的設定：桌面上或本機已有的真實資料；沒有時如實告知小工具，不補造任何內容。
 fn preview_config(
     manifest: &WidgetManifest,
     settings: BTreeMap<String, String>,
     desktop: Option<&DesktopState>,
-    samples: &Samples,
     local: &LocalState,
 ) -> PreviewConfig {
     let id = manifest.widget.id.as_str();
@@ -567,50 +460,26 @@ fn preview_config(
             .entry(AUDIO_STATE_KEY.to_string())
             .or_insert_with(|| devices.clone());
     }
-    let mut sample = ThumbnailSample::None;
     if id == AI_USAGE_ID {
-        let kind = |state: Option<&String>| {
-            ai_sample_kind(state.map(String::as_str), local.ai_credentials)
-        };
-        sample = kind(values.get(AI_STATE_KEY));
-        if sample != ThumbnailSample::None {
-            // 桌面上沒有這個小工具，或它還沒同步過：用最近一次同步的結果
-            let last = local.ai_state.as_ref();
-            sample = kind(last.or_else(|| values.get(AI_STATE_KEY)));
-            let wire = last
-                .filter(|_| sample == ThumbnailSample::None)
-                .unwrap_or(&samples.ai);
-            values.insert(AI_STATE_KEY.to_string(), wire.clone());
-            has_host_state = true;
-        }
+        let state = ai_state(values.get(AI_STATE_KEY), local);
+        values.insert(AI_STATE_KEY.to_string(), state);
+        has_host_state = true;
     }
-    if id == WEATHER_ID && !values.contains_key(WEATHER_STATE_KEY) {
-        let wire = weather_sample(&samples.weather, values.get("city"));
-        values.insert(WEATHER_STATE_KEY.to_string(), wire);
-        sample = ThumbnailSample::NoData;
-    }
-    if id == STOCKS_ID && !values.get(STOCKS_STATE_KEY).is_some_and(|w| has_quote(w)) {
-        // 只有固定幾檔有示意報價：整份清單換成這幾檔，不為使用者的代號捏造價格
-        values.insert("symbols".to_string(), sample_symbols(&samples.stocks));
-        values.insert(STOCKS_STATE_KEY.to_string(), samples.stocks.clone());
-        sample = ThumbnailSample::NoData;
-    }
-    if id == TIME_ID && mode_of(manifest, &values) == "calendar" {
-        let linked = CALENDAR_SOURCE_KEYS
-            .iter()
-            .any(|key| values.get(*key).is_some_and(|v| !v.is_empty()));
-        if !linked {
-            values.insert(CALENDAR_STATE_KEY.to_string(), samples.calendar.clone());
-            // 使用者關掉行程顯示時，卡片上沒有任何樣本內容
-            if values.get("show_events").is_none_or(|v| v == "true") {
-                sample = ThumbnailSample::SignedOut;
-            }
-        }
+    // 預覽不會去取得天氣與報價：明確告知沒有資料，小工具才不會一直等到逾時
+    let feed_key = match id {
+        WEATHER_ID => Some(WEATHER_STATE_KEY),
+        STOCKS_ID => Some(STOCKS_STATE_KEY),
+        _ => None,
+    };
+    if let Some(key) = feed_key {
+        values
+            .entry(key.to_string())
+            .or_insert_with(|| NO_DATA_WIRE.to_string());
+        has_host_state = true;
     }
     PreviewConfig {
         values,
-        sample,
-        has_host_state: has_host_state || sample != ThumbnailSample::None,
+        has_host_state,
     }
 }
 
@@ -645,12 +514,10 @@ impl Rendered {
     }
 }
 
-/// 一個「套件＋模式＋樣本」的預覽沙盒。
+/// 一個「套件＋模式」的預覽沙盒。
 struct LiveInstance {
     package: String,
     mode: String,
-    /// 樣本與真實資料分開：小工具會保留舊資料（例如這次沒取得的報價），不能讓示意數值留在真實畫面上
-    sample: ThumbnailSample,
     sandbox: SandboxedComponentWidget,
     /// 已送進沙盒的設定
     config: BTreeMap<String, String>,
@@ -668,7 +535,7 @@ impl LiveInstance {
     fn load(
         wasm_host: &WasmComponentHost,
         pkg: &InstalledWidgetPackage,
-        (mode, sample): (String, ThumbnailSample),
+        mode: String,
         defaults_dir: &Path,
     ) -> Result<Self, String> {
         let (sandbox, _) =
@@ -680,7 +547,6 @@ impl LiveInstance {
         Ok(Self {
             package: pkg.id().to_string(),
             mode,
-            sample,
             sandbox,
             config: BTreeMap::new(),
             fed_ts: 0,
@@ -851,7 +717,6 @@ pub struct ThumbnailHost {
     feed: Option<LiveFeed>,
     history: History,
     leases: ChannelLeases,
-    samples: Samples,
     /// DeskKit 資料根目錄：只用來確認 AI 服務的憑證檔存不存在（不讀取內容）
     data_dir: PathBuf,
     local: LocalState,
@@ -879,7 +744,6 @@ impl ThumbnailHost {
             feed: None,
             history: History::default(),
             leases: ChannelLeases::default(),
-            samples: Samples::default(),
             data_dir: data_dir.to_path_buf(),
             local: LocalState::default(),
             defaults_dir: std::env::temp_dir().join("deskkit-thumbnail-defaults"),
@@ -919,7 +783,6 @@ impl ThumbnailHost {
     /// 換上最新的來源資料，並記入走勢歷史。
     pub fn observe(&mut self, feed: LiveFeed) {
         self.history.push(&feed.telemetry, &feed.performance);
-        self.samples.refresh(feed.now_ms);
         let secrets = self.data_dir.join("secrets");
         self.local.ai_state = deskkit_connect::last_live_state(&self.data_dir);
         self.local.ai_credentials = ["ai-codex", "ai-claude", "ai-gemini", "ai-openrouter"]
@@ -1043,10 +906,9 @@ impl ThumbnailHost {
                 .filter(|state| settings.iter().all(|(k, v)| state.config.get(k) == Some(v)))
                 .and_then(|state| state.tiles.clone()),
         };
-        let config = preview_config(&pkg.manifest, settings, desktop, &self.samples, &self.local);
+        let config = preview_config(&pkg.manifest, settings, desktop, &self.local);
         let mode = mode_of(&pkg.manifest, &config.values);
-        let kind = (mode, config.sample);
-        let Some(index) = self.instance_index(wasm_host, pkg, kind, now_ms, req)? else {
+        let Some(index) = self.instance_index(wasm_host, pkg, mode, now_ms, req)? else {
             req.unchanged = true;
             return Ok(());
         };
@@ -1056,12 +918,7 @@ impl ThumbnailHost {
         instance.last_used_ms = now_ms;
         instance.advance(pkg, &config, &self.history, ready_at_ms, now_ms);
         let (nodes, revision) = instance
-            .nodes_for(
-                req,
-                backdrop.signature(config.sample),
-                now_ms,
-                &mut self.revisions,
-            )
+            .nodes_for(req, backdrop.signature(), now_ms, &mut self.revisions)
             .map_err(RenderFailure::Message)?;
         // 卡片投影的模糊依尺寸與深淺各做一次：趁每秒更新先備好另一個主題，切換主題時才不必等
         if let Some(other) = opposite_theme(req).filter(|_| {
@@ -1085,7 +942,6 @@ impl ThumbnailHost {
         let mut thumb = rasterize(&mut self.offscreen, gpu, req, nodes, &backdrop)?;
         self.stats.raster_time += began.elapsed();
         thumb.revision = revision;
-        thumb.sample = config.sample;
         self.device_rebuilds = 0;
         self.stats.rendered += 1;
         req.result = Some(Ok(thumb));
@@ -1121,7 +977,7 @@ impl ThumbnailHost {
         &mut self,
         wasm_host: &WasmComponentHost,
         pkg: &InstalledWidgetPackage,
-        kind: (String, ThumbnailSample),
+        mode: String,
         now_ms: u64,
         req: &ManagerThumbnailRequest,
     ) -> Result<Option<usize>, RenderFailure> {
@@ -1133,7 +989,7 @@ impl ThumbnailHost {
         if let Some(index) = self
             .live
             .iter()
-            .position(|i| i.package == pkg.id() && i.mode == kind.0 && i.sample == kind.1)
+            .position(|i| i.package == pkg.id() && i.mode == mode)
         {
             return Ok(Some(index));
         }
@@ -1151,7 +1007,7 @@ impl ThumbnailHost {
                 None => return Ok(None),
             }
         }
-        match LiveInstance::load(wasm_host, pkg, kind, &self.defaults_dir) {
+        match LiveInstance::load(wasm_host, pkg, mode, &self.defaults_dir) {
             Ok(instance) => {
                 self.live.push(instance);
                 self.stats.sandbox_loads += 1;
@@ -1170,10 +1026,9 @@ impl ThumbnailHost {
 }
 
 impl Backdrop<'_> {
-    /// 節點以外會改變像素的背景（桌布、裁切位置、啟動器圖示），以及示意樣本種類的摘要。
-    fn signature(&self, sample: ThumbnailSample) -> u64 {
+    /// 節點以外會改變像素的背景（桌布、裁切位置、啟動器圖示）的摘要。
+    fn signature(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
-        sample.hash(&mut hasher);
         if let Some(wallpaper) = self.wallpaper {
             wallpaper.source_path().hash(&mut hasher);
             let tint = wallpaper.dominant_tint();
@@ -1241,12 +1096,6 @@ mod tests {
             timestamp_ms,
             ..MaskedTelemetryBatch::default()
         }
-    }
-
-    fn samples() -> Samples {
-        let mut samples = Samples::default();
-        samples.refresh(1_796_869_800_000);
-        samples
     }
 
     #[test]
@@ -1323,98 +1172,57 @@ mod tests {
     }
 
     #[test]
-    fn ai_usage_shows_a_sample_only_while_signed_out() {
+    fn ai_usage_reports_the_true_state() {
         let manifest = manifest("ai-usage");
-        let samples = samples();
-        let state = |wire: &str| DesktopState {
-            package: AI_USAGE_ID.to_string(),
-            config: values(&[(AI_STATE_KEY, wire)]),
-            ..DesktopState::default()
+        let build = |wire: Option<&str>, local: &LocalState| {
+            let desktop = wire.map(|wire| DesktopState {
+                package: AI_USAGE_ID.to_string(),
+                config: values(&[(AI_STATE_KEY, wire)]),
+                ..DesktopState::default()
+            });
+            let config = preview_config(&manifest, BTreeMap::new(), desktop.as_ref(), local);
+            assert!(config.has_host_state);
+            config.values[AI_STATE_KEY].clone()
         };
-        let build = |desktop: Option<&DesktopState>, credentials| {
-            preview_config(
-                &manifest,
-                BTreeMap::new(),
-                desktop,
-                &samples,
-                &LocalState {
-                    ai_credentials: credentials,
-                    ..LocalState::default()
-                },
-            )
+        let nobody = LocalState::default();
+        let signed_in = LocalState {
+            ai_credentials: true,
+            ..LocalState::default()
         };
-        let signed_out = state("v1|ok|1|codex,signed_out,,,,|claude,signed_out,,,,");
-        let config = build(Some(&signed_out), false);
-        assert_eq!(config.sample, ThumbnailSample::SignedOut);
-        assert!(config.values[AI_STATE_KEY].starts_with("v1|preview|"));
-        assert_eq!(
-            config.values[AI_STATE_KEY].matches(",ok,").count(),
-            4,
-            "每個服務都是登入後的樣子"
-        );
-        // 任一服務已登入：真實資料；連不上也不拿樣本冒充
+        // 任一服務有結果，或明確未登入：照桌面上的狀態
         for wire in [
+            "v2|ok|1|codex;ok;Plus;,18000,10,1;,604800,20,2|claude;signed_out;",
+            "v2|ok|1|codex;error;",
+            "v2|ok|1|codex;signed_out;|claude;signed_out;",
+            // 舊版格式仍可讀
             "v1|ok|1|codex,ok,10,20,1,2|claude,signed_out,,,,",
-            "v1|ok|1|codex,error,,,,",
         ] {
-            let real = state(wire);
-            let config = build(Some(&real), false);
-            assert_eq!(config.sample, ThumbnailSample::None, "{wire}");
-            assert_eq!(config.values[AI_STATE_KEY], wire);
+            assert_eq!(build(Some(wire), &nobody), wire);
         }
-        // 桌面上沒有 AI 小工具：看有沒有憑證
-        assert_eq!(build(None, false).sample, ThumbnailSample::SignedOut);
-        assert_eq!(
-            build(None, true).sample,
-            ThumbnailSample::NoData,
-            "已登入但從未同步過"
-        );
+        // 桌面上沒有 AI 小工具：只看得出有沒有登入，沒有任何數值
+        for (local, status) in [(&nobody, "signed_out"), (&signed_in, "unknown")] {
+            let wire = build(None, local);
+            assert_eq!(
+                wire,
+                format!(
+                    "v2|ok||codex;{status};|claude;{status};|gemini;{status};|openrouter;{status};"
+                )
+            );
+        }
         // 桌面上沒有，或桌面上的還沒同步過：用最近一次同步的結果
-        let last = "v1|ok|1|codex,ok,17,63,,|claude,unknown,,,,";
+        let last = "v2|ok|1|codex;ok;;,18000,17,;,604800,63,|claude;unknown;";
         let local = LocalState {
             ai_state: Some(last.to_string()),
             ..LocalState::default()
         };
-        let waiting = state("v1|ok||codex,unknown,,,,|claude,unknown,,,,");
-        for desktop in [None, Some(&waiting)] {
-            let config = preview_config(&manifest, BTreeMap::new(), desktop, &samples, &local);
-            assert_eq!(config.sample, ThumbnailSample::None);
-            assert_eq!(config.values[AI_STATE_KEY], last);
+        let waiting = "v2|ok||codex;unknown;|claude;unknown;";
+        for desktop in [None, Some(waiting)] {
+            assert_eq!(build(desktop, &local), last);
         }
     }
 
     #[test]
-    fn calendar_shows_a_sample_only_until_a_source_is_linked() {
-        let manifest = manifest("time");
-        let samples = samples();
-        let build = |pairs: &[(&str, &str)]| {
-            preview_config(
-                &manifest,
-                values(pairs),
-                None,
-                &samples,
-                &LocalState::default(),
-            )
-        };
-        let unlinked = build(&[(MODE_CONFIG_KEY, "calendar"), ("show_events", "true")]);
-        assert_eq!(unlinked.sample, ThumbnailSample::SignedOut);
-        assert!(unlinked.values[CALENDAR_STATE_KEY].contains(";st=ok;preview=1;"));
-        for key in CALENDAR_SOURCE_KEYS {
-            let linked = build(&[(MODE_CONFIG_KEY, "calendar"), (key, "x")]);
-            assert_eq!(linked.sample, ThumbnailSample::None, "{key}");
-            assert!(!linked.values.contains_key(CALENDAR_STATE_KEY));
-        }
-        assert_eq!(
-            build(&[(MODE_CONFIG_KEY, "digital")]).sample,
-            ThumbnailSample::None
-        );
-    }
-
-    #[test]
-    fn weather_and_stocks_show_labelled_samples_until_real_data_arrives() {
-        let now_ms = 1_800_000_000_000;
-        let mut samples = Samples::default();
-        samples.refresh(now_ms);
+    fn previews_never_invent_weather_quotes_or_events() {
         let build = |id: &str, pairs: &[(&str, &str)], live: Option<(&str, &str)>| {
             let manifest = manifest(id);
             let desktop = live.map(|live| DesktopState {
@@ -1426,34 +1234,32 @@ mod tests {
                 &manifest,
                 values(pairs),
                 desktop.as_ref(),
-                &samples,
                 &LocalState::default(),
             )
         };
+        // 沒有資料：明確告知，城市與代號仍是使用者自己的
         let weather = build("weather", &[("city", "高雄")], None);
-        assert_eq!(weather.sample, ThumbnailSample::NoData);
-        assert!(weather.values[WEATHER_STATE_KEY].starts_with("高雄|26|"));
-        let real = build("weather", &[], Some((WEATHER_STATE_KEY, "台北|21|")));
-        assert_eq!(real.sample, ThumbnailSample::None);
-        assert_eq!(real.values[WEATHER_STATE_KEY], "台北|21|");
-
+        assert_eq!(weather.values[WEATHER_STATE_KEY], NO_DATA_WIRE);
+        assert_eq!(weather.values["city"], "高雄");
+        assert!(weather.has_host_state, "同步要求要立即得到回覆");
         let stocks = build("stocks", &[("symbols", "TSLA")], None);
-        assert_eq!(stocks.sample, ThumbnailSample::NoData);
-        assert_eq!(stocks.values["symbols"], "2330,0050,AAPL,NVDA,^TWII");
-        let wire = &stocks.values[STOCKS_STATE_KEY];
-        assert!(wire.starts_with("1|1800000000|"), "{wire}");
-        assert!(wire.contains(";2330|台積電|TWD|2110|2115|"), "{wire}");
-        // 全部取得失敗還是沒有資料；有任何一筆報價就用真實資料與使用者自己的代號
-        let failed = (STOCKS_STATE_KEY, "1|1|480;TSLA||||||");
-        assert_eq!(
-            build("stocks", &[("symbols", "TSLA")], Some(failed)).sample,
-            ThumbnailSample::NoData
-        );
-        let quote = (STOCKS_STATE_KEY, "1|1|480;TSLA|Tesla|USD|300|290|1|");
-        let real = build("stocks", &[("symbols", "TSLA")], Some(quote));
-        assert_eq!(real.sample, ThumbnailSample::None);
-        assert_eq!(real.values["symbols"], "TSLA");
-        assert_eq!(real.values[STOCKS_STATE_KEY], quote.1);
+        assert_eq!(stocks.values[STOCKS_STATE_KEY], NO_DATA_WIRE);
+        assert_eq!(stocks.values["symbols"], "TSLA");
+        // 桌面上的真實狀態原樣使用，包括全部取得失敗
+        for (id, key, wire) in [
+            ("weather", WEATHER_STATE_KEY, "台北|21|"),
+            ("stocks", STOCKS_STATE_KEY, "1|1|480;TSLA||||||"),
+            (
+                "stocks",
+                STOCKS_STATE_KEY,
+                "1|1|480;TSLA|Tesla|USD|300|290|1|",
+            ),
+        ] {
+            assert_eq!(build(id, &[], Some((key, wire))).values[key], wire);
+        }
+        // 沒有連結行事曆：不帶任何行程，由小工具顯示真實日期與登入提示
+        let calendar = build("time", &[(MODE_CONFIG_KEY, "calendar")], None);
+        assert!(!calendar.values.contains_key(CALENDAR_STATE_KEY));
     }
 
     #[test]

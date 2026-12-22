@@ -138,7 +138,7 @@ pub fn instance_name(manifest: &WidgetManifest, values: &BTreeMap<String, String
         return manifest.widget.name.clone();
     };
     deskkit_common::family::registry::resolve_variant(&manifest.widget.id, mode.as_deref())
-        .map_or(label, |variant| official_name(variant.id, variant.name))
+        .map_or(label, |variant| variant.name)
         .to_string()
 }
 
@@ -171,19 +171,6 @@ pub fn name_stack_members(widgets: &[ManagerWidgetEntry], stacks: &mut [ManagerS
         if let Some(i) = on_desktop.iter().position(|e| e.instance_key == member.key) {
             member.name.clone_from(&labels[i]);
         }
-    }
-}
-
-/// 內建模式單獨出現（沒有套件名稱在旁邊）時的名稱。
-const fn official_name(id: &str, name: &'static str) -> &'static str {
-    match id.as_bytes() {
-        b"cpu" => "處理器",
-        b"gpu" => "顯示卡",
-        b"disk-space" => "儲存空間",
-        b"multi-device" => "裝置電量",
-        b"pomodoro" => "番茄鐘",
-        b"now-playing" => "正在播放",
-        _ => name,
     }
 }
 
@@ -1113,7 +1100,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         let buttons = row_actions(0, 0.0, true);
         let room = buttons[0].1.left - 4.0 - 18.0 - ROW_TEXT_LEFT;
         for variant in deskkit_common::family::registry::VARIANTS {
-            let name = official_name(variant.id, variant.name);
+            let name = variant.name;
             // 13 DIP 的全形字寬 13；半形不會更寬
             let width: f32 = name.chars().map(|_| 13.0_f32).sum();
             assert!(width <= room, "{name}: {width} > {room}");

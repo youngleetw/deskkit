@@ -1992,6 +1992,8 @@ fn from_wit_color(c: wit_types::SemanticColor) -> SemanticColor {
         wit_types::SemanticColor::Danger => SemanticColor::Danger,
         wit_types::SemanticColor::Tertiary => SemanticColor::Tertiary,
         wit_types::SemanticColor::Purple => SemanticColor::Purple,
+        wit_types::SemanticColor::Coral => SemanticColor::Coral,
+        wit_types::SemanticColor::Teal => SemanticColor::Teal,
     }
 }
 

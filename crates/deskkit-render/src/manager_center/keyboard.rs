@@ -10,7 +10,8 @@ use std::time::Instant;
 use windows::Win32::Foundation::HWND;
 
 use super::a11y::{
-    A11yItem, Region, Role, SCROLL_MARGIN_DIP, focus_items, region_viewport, scroll_delta_into_view,
+    A11yItem, Region, Role, SCROLL_MARGIN_DIP, focus_items, region_viewport,
+    scroll_delta_into_view, tile_in_adjacent_row,
 };
 use super::{HitId, WindowRuntime, compute_max_content_scroll, compute_max_sidebar_scroll};
 use crate::focus::{TabDirection, group_edge, next_tab_stop, step_in_group};
@@ -90,8 +91,95 @@ impl WindowRuntime<'_, '_> {
         true
     }
 
+    /// 下拉選單的按鍵：開啟中時全部由選單處理；未開啟時，焦點在下拉按鈕上按 ↑／↓ 會開啟選單。
+    fn handle_menu_key(&mut self, hwnd: HWND, key: NavKey, repeat: bool) -> bool {
+        let Some(menu) = self.ui.menu.as_mut() else {
+            let combo = self
+                .focused_item()
+                .filter(|i| i.role == Role::ComboBox && i.enabled)
+                .map(|i| i.key.clone());
+            return match combo {
+                Some(combo) if matches!(key, NavKey::Up | NavKey::Down) => {
+                    self.ui.focus.visible = true;
+                    self.activate(hwnd, &combo);
+                    true
+                }
+                _ => false,
+            };
+        };
+        match key {
+            NavKey::Up => menu.step(-1),
+            NavKey::Down => menu.step(1),
+            NavKey::Home => menu.edge(false),
+            NavKey::End => menu.edge(true),
+            NavKey::PageUp => menu.page(false),
+            NavKey::PageDown => menu.page(true),
+            // 直向清單沒有左右
+            NavKey::Previous | NavKey::Next => {}
+            NavKey::Escape | NavKey::Tab { .. } => {
+                self.ui.close_menu();
+                self.ui.focus.visible = true;
+            }
+            NavKey::Space | NavKey::Enter => {
+                // 按住不放：開啟選單的那次按鍵不會接著選定項目
+                if !repeat {
+                    let highlighted = menu.highlighted;
+                    self.ui.focus.visible = true;
+                    if let Some(index) = highlighted {
+                        self.pick_menu_item(hwnd, index);
+                    }
+                }
+                return true;
+            }
+        }
+        self.ui.sync_menu_focus();
+        self.after_input(hwnd);
+        true
+    }
+
+    /// 選單開啟中輸入文字：移到開頭符合的項目。
+    pub(super) fn menu_type_ahead(&mut self, hwnd: HWND, ch: char) {
+        let found = self
+            .ui
+            .menu
+            .as_mut()
+            .is_some_and(|m| m.type_ahead(ch, Instant::now()));
+        if found {
+            self.ui.sync_menu_focus();
+            self.after_input(hwnd);
+        }
+    }
+
+    /// 游標移到選單的另一個項目：反白跟著移動（與鍵盤共用同一個反白）。
+    pub(super) fn hover_menu_item(&mut self, hovered: Option<&HitId>) {
+        if hovered == self.ui.hovered.as_ref() {
+            return;
+        }
+        if let (Some(HitId::MenuItem(index)), Some(menu)) = (hovered, self.ui.menu.as_mut()) {
+            if menu.highlight(*index, false) {
+                self.ui.sync_menu_focus();
+            }
+        }
+    }
+
+    /// 選單開啟中的滾輪：在選單內捲動選單；在選單外則關閉選單，並由呼叫端照常捲動頁面（回傳 `false`）。
+    pub(super) fn wheel_over_menu(&mut self, x: f32, y: f32, delta: f32) -> bool {
+        let Some(menu) = self.ui.menu.as_mut() else {
+            return false;
+        };
+        if menu.bounds().is_some_and(|b| b.contains(x, y)) {
+            menu.scroll_by(delta);
+            return true;
+        }
+        self.ui.close_menu();
+        false
+    }
+
     /// 處理一個按鍵；有處理時回傳 `true`。
     pub(super) fn handle_nav_key(&mut self, hwnd: HWND, key: NavKey, repeat: bool) -> bool {
+        if self.handle_menu_key(hwnd, key, repeat) {
+            return true;
+        }
         if self.try_slider_nav_key(hwnd, key) {
             return true;
         }
@@ -108,6 +196,8 @@ impl WindowRuntime<'_, '_> {
                 } else if self.ui.scenes.sheet.is_some() {
                     // 匯入工作表：Esc = 取消
                     self.close_import_sheet(super::ManagerImportChoice::Cancel);
+                    self.after_input(hwnd);
+                } else if self.escape_accounts(hwnd) {
                     self.after_input(hwnd);
                 } else {
                     self.request_close(hwnd, true);
@@ -132,12 +222,13 @@ impl WindowRuntime<'_, '_> {
                     (1, 40.0)
                 };
                 let items = focus_items(&self.ui.a11y_items);
-                let stepped = self
-                    .ui
-                    .focus
-                    .current
-                    .as_ref()
-                    .and_then(|k| step_in_group(&items, k, delta));
+                let stepped = self.ui.focus.current.as_ref().and_then(|k| {
+                    // 排成好幾列的圖磚：上下鍵移到上一列或下一列
+                    let across = matches!(key, NavKey::Up | NavKey::Down)
+                        .then(|| tile_in_adjacent_row(&self.ui.a11y_items, k, delta > 0))
+                        .flatten();
+                    across.or_else(|| step_in_group(&items, k, delta))
+                });
                 if let Some(next) = stepped {
                     self.move_focus(hwnd, Some(next));
                 } else if consent_open && matches!(key, NavKey::Up | NavKey::Down) {
@@ -214,6 +305,15 @@ impl WindowRuntime<'_, '_> {
             return;
         }
         self.flush_slider_dirty();
+        if let Some(menu) = self.ui.menu.as_mut() {
+            // 輔助技術把焦點移到選單項目：反白它；移到其他控制項：關閉選單
+            if key.as_deref().is_some_and(|k| menu.highlight_key(k)) {
+                self.ui.sync_menu_focus();
+                self.after_input(hwnd);
+                return;
+            }
+            self.ui.close_menu();
+        }
         self.ui.focus.set(key);
         self.ui.focus.visible = true;
         self.scroll_focus_into_view();
@@ -221,7 +321,7 @@ impl WindowRuntime<'_, '_> {
     }
 
     /// 把目前焦點項目捲入可視範圍（上下各留一點距離）。
-    fn scroll_focus_into_view(&mut self) {
+    pub(super) fn scroll_focus_into_view(&mut self) {
         let Some(item) = self.focused_item() else {
             return;
         };
@@ -254,7 +354,7 @@ impl WindowRuntime<'_, '_> {
                 let next = (self.ui.sidebar_scroll.current + delta).clamp(0.0, max);
                 self.ui.sidebar_scroll.set(next);
             }
-            Region::Chrome | Region::Sidebar | Region::Dialog => return,
+            Region::Chrome | Region::Sidebar | Region::Dialog | Region::Menu => return,
         }
         // 減少動態：鍵盤移動焦點時直接捲到位（途中才關掉動畫時由 `step_animations` 收尾）
         self.ui.keyboard_scrolling = true;
@@ -277,6 +377,7 @@ impl WindowRuntime<'_, '_> {
                 self.ui.consent_scroll = next.clamp(0.0, max);
             }
             ScrollTarget::Content | ScrollTarget::Sidebar => {
+                self.ui.close_menu();
                 let (spring, max) = if target == ScrollTarget::Content {
                     let max = compute_max_content_scroll(&self.ui);
                     (&mut self.ui.content_scroll, max)
@@ -308,6 +409,11 @@ impl WindowRuntime<'_, '_> {
             return;
         };
         let role = item.role;
+        let in_menu = matches!(hit, HitId::MenuItem(_));
+        if !in_menu && self.ui.menu.as_ref().is_some_and(|m| m.anchor != hit) {
+            // 輔助技術啟動選單以外的控制項：先關閉選單（啟動錨點本身則由它自己關閉）
+            self.ui.close_menu();
+        }
         if let (Role::ListItem, HitId::NavTab(tab)) = (role, &hit) {
             // 「已安裝」清單的列：進入該小工具的設定頁後，焦點移到側邊欄對應的分頁（內容已換頁）
             let tab = *tab;

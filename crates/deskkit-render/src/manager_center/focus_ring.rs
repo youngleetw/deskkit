@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ROUNDED_RECT, ID2D1DeviceContext,
 };
 
-use super::a11y::{A11yItem, RingShape, Role, region_viewport};
+use super::a11y::{A11yItem, Region, RingShape, Role, region_viewport};
 use super::{ManagerColors, ManagerUiState, scale_alpha, solid};
 use crate::RenderError;
 use crate::focus::FocusRect;
@@ -99,6 +99,10 @@ pub unsafe fn paint_focus_ring(
     let Some(item) = ui.a11y_items.iter().find(|i| i.key == key) else {
         return Ok(());
     };
+    if item.region == Region::Menu {
+        // 選單的焦點以反白表示
+        return Ok(());
+    }
     let gallery_top = ui.list_clip_top.max(super::gallery_paint::GALLERY_LIST_TOP);
     let viewport = region_viewport(
         item.region,
@@ -160,7 +164,6 @@ unsafe fn draw_ring(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manager_center::a11y::Region;
 
     fn item(ring: RingShape, rect: FocusRect) -> A11yItem {
         A11yItem {
@@ -175,6 +178,8 @@ mod tests {
             focusable: true,
             toggled: None,
             selected: None,
+            expanded: None,
+            value: None,
             range: None,
             container: None,
             focus_group: None,

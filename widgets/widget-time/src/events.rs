@@ -199,8 +199,6 @@ pub(crate) struct EventsState {
     pub tz_minutes: Option<i32>,
     /// 同步結果
     pub status: SyncStatus,
-    /// 宿主提供的示範行程（`preview=1`）：尚未連結任何來源時的預覽，不是使用者的資料
-    pub preview: bool,
     marks_base: i64,
     marks: Vec<bool>,
     rows: Vec<EventRow>,
@@ -255,7 +253,7 @@ fn parse_row(text: &str) -> Option<EventRow> {
 }
 
 impl EventsState {
-    /// 解析 `v1;tz=…;at=…;st=…[;preview=1];marks=<YYYYMMDD>:<0/1…>;ev=…` 線路字串；版本不符時回傳 `None`。
+    /// 解析 `v1;tz=…;at=…;st=…;marks=<YYYYMMDD>:<0/1…>;ev=…` 線路字串；版本不符時回傳 `None`。
     pub(crate) fn parse(wire: &str) -> Option<Self> {
         let mut fields = wire.trim().split(';');
         if fields.next()? != "v1" {
@@ -282,7 +280,6 @@ impl EventsState {
                         _ => SyncStatus::Unknown,
                     };
                 }
-                "preview" => state.preview = value == "1",
                 "marks" => {
                     if let Some((base, bits)) = value.split_once(':') {
                         if let Some(day) = parse_compact_date(base) {
@@ -331,11 +328,31 @@ impl EventsState {
 /// 帳號連結狀態（只含狀態與提示訊息）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct AccountState {
-    /// Google 帳號授權已失效
-    pub google_error: bool,
-    /// Microsoft 帳號授權已失效
-    pub microsoft_error: bool,
+    google: AccountLink,
+    microsoft: AccountLink,
     message: Option<(i64, String)>,
+}
+
+/// 宿主回報的一個帳號。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum AccountLink {
+    /// 沒有連結
+    #[default]
+    None,
+    /// 已連結
+    Connected,
+    /// 已連結但授權已失效
+    Error,
+}
+
+impl AccountLink {
+    fn parse(value: &str) -> Self {
+        match value {
+            "connected" => Self::Connected,
+            "error" => Self::Error,
+            _ => Self::None,
+        }
+    }
 }
 
 impl AccountState {
@@ -352,8 +369,9 @@ impl AccountState {
                 continue;
             };
             match key {
-                "g" => self.google_error = value == "error",
-                "m" => self.microsoft_error = value == "error",
+                // `pending` 是正在登入：連結與否維持上一次的結果
+                "g" if value != "pending" => self.google = AccountLink::parse(value),
+                "m" if value != "pending" => self.microsoft = AccountLink::parse(value),
                 "at" => at = value.parse::<i64>().ok(),
                 "msg" => message = Some(value.chars().take(60).collect::<String>()),
                 _ => {}
@@ -362,6 +380,16 @@ impl AccountState {
         if let (Some(at), Some(text)) = (at, message) {
             self.message = Some((at, text));
         }
+    }
+
+    /// 是否有任何帳號已連結（含授權已失效）。
+    pub(crate) fn any_linked(&self) -> bool {
+        self.google != AccountLink::None || self.microsoft != AccountLink::None
+    }
+
+    /// 是否有帳號的授權已失效。
+    pub(crate) fn needs_reconnect(&self) -> bool {
+        self.google == AccountLink::Error || self.microsoft == AccountLink::Error
     }
 
     /// 仍在顯示期限內的狀態訊息。
@@ -392,8 +420,6 @@ ev=20261210|1000||m|牙醫 a=b|診所;ev=20261222|A||i|冬至|";
         let state = EventsState::parse(WIRE).unwrap();
         assert_eq!(state.tz_minutes, Some(480));
         assert_eq!(state.status, SyncStatus::Ok);
-        assert!(!state.preview);
-        assert!(EventsState::parse("v1;st=none;preview=1").is_some_and(|s| s.preview));
         assert!(state.has_mark(day(12, 9)));
         assert!(state.has_mark(day(12, 10)));
         assert!(!state.has_mark(day(12, 8)));
@@ -529,8 +555,8 @@ ev=20261210|1000||m|牙醫 a=b|診所;ev=20261222|A||i|冬至|";
         );
         // 之後的同步結果不帶訊息：保留上一則直到過期
         account.apply("v1;g=connected;m=error");
-        assert!(account.microsoft_error);
-        assert!(!account.google_error);
+        assert_eq!(account.microsoft, AccountLink::Error);
+        assert_ne!(account.google, AccountLink::Error);
         assert_eq!(
             account.fresh_message(1_100),
             Some("請在瀏覽器完成 Google 授權")
@@ -538,8 +564,8 @@ ev=20261210|1000||m|牙醫 a=b|診所;ev=20261222|A||i|冬至|";
         assert_eq!(account.fresh_message(1_000 + MESSAGE_TTL_SECS), None);
         assert_eq!(account.fresh_message(900), None);
         account.apply("v2;g=error");
-        assert!(!account.google_error);
+        assert_ne!(account.google, AccountLink::Error);
         account.apply("not a wire");
-        assert!(account.microsoft_error);
+        assert_eq!(account.microsoft, AccountLink::Error);
     }
 }

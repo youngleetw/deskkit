@@ -226,23 +226,7 @@ pub struct TodoMode {
 impl Default for TodoMode {
     fn default() -> Self {
         Self {
-            items: vec![
-                TodoItem {
-                    done: false,
-                    text: "點擊完成項目".to_string(),
-                    cloud: None,
-                },
-                TodoItem {
-                    done: false,
-                    text: "拖移磁吸對齊".to_string(),
-                    cloud: None,
-                },
-                TodoItem {
-                    done: true,
-                    text: "Win+D 桌面常駐".to_string(),
-                    cloud: None,
-                },
-            ],
+            items: Vec::new(),
             style: NotesStyle::Checklist,
             accounts: AccountLinks::default(),
             cloud: CloudSync::default(),
@@ -314,7 +298,7 @@ impl TodoMode {
             match key.trim() {
                 STATE_KEY => self.cloud = Self::parse_cloud_state(value.trim()),
                 ACCOUNT_KEY => self.accounts = Self::parse_account_links(value.trim()),
-                // 其他設定（用戶端 ID、App 密碼、番茄鐘設定等）：卡面忽略
+                // 其他設定（舊版的帳號設定、番茄鐘設定等）：卡面忽略
                 _ => {}
             }
         }
@@ -587,10 +571,8 @@ impl TodoMode {
     }
 
     /// 待完成數的大數字與說明（4×2 與 6×4 左側摘要欄的焦點）。
-    fn summary(&self, pending_count: usize, size: f32) -> [UiNode; 2] {
-        let (color, label) = if self.items.is_empty() {
-            (SemanticColor::Secondary, "尚無待辦")
-        } else if pending_count == 0 {
+    fn summary(pending_count: usize, size: f32) -> [UiNode; 2] {
+        let (color, label) = if pending_count == 0 {
             (SemanticColor::Success, "全部完成")
         } else {
             (SemanticColor::Accent, "項待完成")
@@ -617,11 +599,14 @@ impl TodoMode {
 
     /// 6×4：左欄為待完成數與完成進度，右欄為互動清單，中間以細線區隔。
     fn wide_summary_body(&self, entries: &[(usize, &TodoItem)], pending_count: usize) -> UiNode {
-        let mut left: Vec<UiNode> = self.summary(pending_count, 56.0).into();
+        if self.items.is_empty() {
+            return Self::empty_list();
+        }
+        let mut left: Vec<UiNode> = Self::summary(pending_count, 56.0).into();
         left.push(UiNode::Spacer);
         left.extend(self.progress_bar());
         let right = if entries.is_empty() {
-            Self::finished_hint(self.items.is_empty())
+            Self::finished_hint()
         } else {
             Self::divided_list(
                 entries,
@@ -643,20 +628,34 @@ impl TodoMode {
     }
 
     /// 空狀態提示：勾勾圖示與一行說明，於剩餘空間垂直置中。
-    fn finished_hint(empty: bool) -> UiNode {
-        let text = if empty {
-            "沒有待辦事項"
-        } else {
-            "全部完成"
-        };
+    fn finished_hint() -> UiNode {
+        Self::hint(
+            UiNode::Image {
+                asset_id: "icon:check:success@40".to_string(),
+                corner_radius: 20.0,
+            },
+            "全部完成",
+        )
+    }
+
+    /// 清單裡一項都沒有：灰色圖示與一行說明；沒有項目就沒有進度可畫。
+    fn empty_list() -> UiNode {
+        Self::hint(
+            UiNode::Image {
+                asset_id: "icon:checklist:secondary:plain@30".to_string(),
+                corner_radius: 0.0,
+            },
+            "沒有待辦事項",
+        )
+    }
+
+    /// 置中的圖示與一行說明。
+    fn hint(icon: UiNode, text: &str) -> UiNode {
         column(
             8.0,
             vec![
                 UiNode::Spacer,
-                centered(UiNode::Image {
-                    asset_id: "icon:check:success@40".to_string(),
-                    corner_radius: 20.0,
-                }),
+                centered(icon),
                 centered(UiNode::Text {
                     content: text.to_string(),
                     size: 15.0,
@@ -779,8 +778,7 @@ impl Widget for TodoMode {
     }
 
     fn on_init(&mut self, config: &str) -> Result<(), String> {
-        // 清空過的清單在設定中沒有任何筆記行，只有 KV 分得出「使用者清空了」與「第一次使用」：
-        // 先還原 KV，設定裡有筆記行時再以設定為準，示範內容才不會在重新載入時復活
+        // 先還原 KV，設定裡有筆記行時再以設定為準
         if let Some(saved) = host_kv_get(NOTES_KV_KEY) {
             self.restore_items(&saved);
         }
@@ -825,7 +823,6 @@ impl Widget for TodoMode {
             "disconnect_google" => Some("todo/disconnect?google"),
             "connect_microsoft" => Some("todo/connect?microsoft"),
             "disconnect_microsoft" => Some("todo/disconnect?microsoft"),
-            "connect_apple" => Some("todo/connect?apple"),
             "disconnect_apple" => Some("todo/disconnect?apple"),
             _ => None,
         };
@@ -998,14 +995,13 @@ impl TodoMode {
             WidgetSize::Medium4x2 => row(
                 16.0,
                 vec![
-                    column(0.0, self.summary(pending_count, 40.0).into())
+                    column(0.0, Self::summary(pending_count, 40.0).into())
                         .with_width(MEDIUM_SUMMARY_WIDTH),
                     short_list(ordered, COMPACT_TEXT_SIZE).with_flex_share(1.0),
                 ],
             ),
-            WidgetSize::Large4x4 if ordered.is_empty() => {
-                Self::finished_hint(self.items.is_empty())
-            }
+            WidgetSize::Large4x4 if self.items.is_empty() => Self::empty_list(),
+            WidgetSize::Large4x4 if ordered.is_empty() => Self::finished_hint(),
             WidgetSize::Large4x4 if grid_style => {
                 let rows = self.tall_rows(TALL_ROWS);
                 let list = |entries: &[(usize, &TodoItem)], text_size: f32| {

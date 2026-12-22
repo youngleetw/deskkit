@@ -3,7 +3,8 @@
 //! 宿主動作（由待辦小工具以 `deskkit-action://` 發出）：
 //! - `todo/sync`：抓取所有已連結帳號的待辦項目並回寫 `todo_state`；
 //! - `todo/connect?google|microsoft`：以系統瀏覽器進行 `OAuth` 授權碼 + PKCE 連結；
-//! - `todo/connect?apple`：驗證 iCloud 帳號與應用程式密碼後以 DPAPI 保存；
+//! - iCloud 提醒事項沒有瀏覽器登入，不再接受新的連結；舊版以 DPAPI 保存的應用程式密碼繼續用於同步，
+//!   `todo/disconnect?apple` 刪除它；
 //! - `todo/disconnect?google|microsoft|apple`：刪除保存的憑證；
 //! - `todo/set_done?<src>~<handle>~<done>`：把單一項目的完成狀態回寫到帳號。
 //!
@@ -21,11 +22,12 @@ mod todo_caldav;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::mpsc::Sender;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::accounts::{self, Account, ConnectTrack, Health};
 use crate::calendar::oauth::{self, Provider};
 use crate::http::{self, HttpRequest, percent_encode};
 use crate::{ActionContext, LiveUpdate, secret_store, spawn_job};
@@ -211,6 +213,15 @@ fn now_utc_secs() -> i64 {
         .unwrap_or(0)
 }
 
+impl Target {
+    const fn account(self) -> Account {
+        match self {
+            Self::Apple => Account::TodoApple,
+            Self::Provider(provider) => Account::from_oauth(provider),
+        }
+    }
+}
+
 /// 一次背景工作所需的設定快照（不含任何權杖）。
 struct Job {
     /// 套件 ID：帳號憑證以套件為單位共用（同一套件的多個實例連結同一個帳號）
@@ -248,10 +259,7 @@ impl Job {
 
     /// iCloud 提醒事項密碼的保存名稱（DPAPI 加密）。
     fn apple_secret_name(&self) -> Option<String> {
-        Some(format!(
-            "{APPLE_SECRET_PREFIX}--{}",
-            oauth::encode_widget_id_suffix(&self.widget_id)?
-        ))
+        apple_secret_name(&self.widget_id)
     }
 
     fn apple_password(&self) -> Option<String> {
@@ -298,18 +306,14 @@ impl Job {
     }
 
     /// 連結進行中的提示狀態。
-    fn send_pending(&self, target: Target, message: &str) {
+    fn send_pending(&self, provider: Provider, message: &str) {
         let connected = self.account_connected();
         let mut labels = [
             Self::account_label(connected[0], false),
             Self::account_label(connected[1], false),
             Self::account_label(connected[2], false),
         ];
-        let slot = match target {
-            Target::Provider(Provider::MicrosoftTodo) => 1,
-            Target::Apple => 2,
-            Target::Provider(_) => 0,
-        };
+        let slot = usize::from(provider == Provider::MicrosoftTodo);
         labels[slot] = "pending";
         let wire = build_account_wire(
             labels[0],
@@ -340,6 +344,7 @@ impl Job {
         let mut attempted = 0_u32;
         let mut failed = 0_u32;
         let mut account_failed = [false; 3];
+        let mut health: Vec<(Account, Health)> = Vec::new();
 
         for (slot, provider) in [Provider::GoogleTasks, Provider::MicrosoftTodo]
             .into_iter()
@@ -350,20 +355,26 @@ impl Job {
             }
             attempted += 1;
             let fetched = oauth::client_config(provider, &self.config)
-                .map_err(|_| "需要重新連結".to_string())
+                .map_err(|_| (Health::NeedsSignIn, "需要重新連結".to_string()))
                 .and_then(|client| {
                     oauth::access_token(&self.widget_id, provider, &client, &self.data_dir)
-                        .map_err(|_| "需要重新連結".to_string())
+                        .map_err(|err| (Health::from_auth(&err), "需要重新連結".to_string()))
                 })
-                .and_then(|token| match provider {
-                    Provider::MicrosoftTodo => fetch_microsoft_tasks(&token),
-                    _ => fetch_google_tasks(&token),
+                .and_then(|token| {
+                    match provider {
+                        Provider::MicrosoftTodo => fetch_microsoft_tasks(&token),
+                        _ => fetch_google_tasks(&token),
+                    }
+                    .map_err(|reason| (Health::from_error(&reason), reason))
                 });
+            let account = Account::from_oauth(provider);
             match fetched {
                 Ok(mut found) => {
                     tasks.append(&mut found);
+                    health.push((account, Health::Ok));
                 }
-                Err(reason) => {
+                Err((state, reason)) => {
+                    health.push((account, state));
                     failed += 1;
                     account_failed[slot] = true;
                     tracing::debug!(provider = provider.label(), %reason, "待辦帳號同步失敗");
@@ -375,19 +386,25 @@ impl Job {
             attempted += 1;
             if let Some(id) = clean_setting(&self.config, "apple_id") {
                 match fetch_apple_tasks(&id, &password) {
-                    Ok(mut found) => tasks.append(&mut found),
+                    Ok(mut found) => {
+                        tasks.append(&mut found);
+                        health.push((Account::TodoApple, Health::Ok));
+                    }
                     Err(reason) => {
+                        health.push((Account::TodoApple, Health::from_error(&reason)));
                         failed += 1;
                         account_failed[2] = true;
                         tracing::debug!(%reason, "iCloud 提醒事項同步失敗");
                     }
                 }
             } else {
+                health.push((Account::TodoApple, Health::NeedsSignIn));
                 failed += 1;
                 account_failed[2] = true;
             }
         }
 
+        accounts::record_sync(&self.widget_id, &health, &[]);
         let message = (failed > 0).then_some("部分帳號連線失敗");
         let status = match (attempted, failed) {
             (0, _) => "none",
@@ -470,65 +487,39 @@ impl Job {
             .map_err(|_| "需要重新連結".to_string())
     }
 
-    fn connect(&self, target: Target) {
-        match target {
-            Target::Apple => self.connect_apple(),
-            Target::Provider(provider) => {
-                let client = match oauth::client_config(provider, &self.config) {
-                    Ok(client) => client,
-                    Err(message) => {
-                        self.send_account([false; 3], Some(&message));
-                        return;
-                    }
-                };
-                let waiting = format!("請在瀏覽器登入 {}", provider.label());
-                let on_waiting = move || self.send_pending(target, &waiting);
-                match oauth::run_connect(
-                    &self.widget_id,
-                    provider,
-                    &client,
-                    &self.data_dir,
-                    &on_waiting,
-                ) {
-                    Ok(()) => {
-                        let done = format!("{} 待辦帳號已連結", provider.label());
-                        self.send_account([false; 3], Some(&done));
-                        self.sync();
-                    }
-                    Err(message) => self.send_account([false; 3], Some(&message)),
-                }
+    fn connect(&self, provider: Provider, track: ConnectTrack) {
+        let client = match oauth::client_config(provider, &self.config) {
+            Ok(client) => client,
+            Err(message) => {
+                track.finish(Err(&message));
+                self.send_account([false; 3], Some(&message));
+                return;
             }
-        }
-    }
-
-    /// iCloud 連結：驗證帳密後以 DPAPI 保存應用程式密碼。
-    fn connect_apple(&self) {
-        let Some(apple_id) = clean_setting(&self.config, "apple_id") else {
-            self.send_account([false; 3], Some("請先在設定填入 Apple ID"));
-            return;
         };
-        let Some(password) = clean_setting(&self.config, "apple_app_password") else {
-            self.send_account([false; 3], Some("請先在設定填入 App 密碼"));
-            return;
+        let waiting = format!("請在瀏覽器登入 {}", provider.label());
+        let on_waiting = || {
+            track.waiting();
+            self.send_pending(provider, &waiting);
         };
-        let Some(name) = self.apple_secret_name() else {
-            self.send_account([false; 3], Some("無法保存 iCloud 憑證"));
-            return;
-        };
-        match todo_caldav::verify_credentials(&apple_id, &password) {
+        let result = oauth::run_connect(
+            &self.widget_id,
+            provider,
+            &client,
+            &self.data_dir,
+            &on_waiting,
+        );
+        track.finish(result.as_ref().map_err(String::as_str));
+        match result {
             Ok(()) => {
-                if secret_store::save(&self.data_dir, &name, &password).is_err() {
-                    self.send_account([false; 3], Some("iCloud 憑證保存失敗"));
-                    return;
-                }
-                self.send_account([false; 3], Some("iCloud 提醒事項已連結"));
+                let done = format!("{} 待辦帳號已連結", provider.label());
+                self.send_account([false; 3], Some(&done));
                 self.sync();
             }
             Err(message) => self.send_account([false; 3], Some(&message)),
         }
     }
 
-    fn disconnect(&self, target: Target) {
+    fn disconnect(&self, target: Target, leaving: ConnectTrack) {
         match target {
             Target::Apple => {
                 if let Some(name) = self.apple_secret_name() {
@@ -539,18 +530,44 @@ impl Job {
                         &self.widget_id,
                     );
                 }
+                drop(leaving);
+                accounts::record_disconnect(Account::TodoApple, &self.widget_id);
                 let done = "iCloud 提醒事項已中斷連結";
                 self.send_account([false; 3], Some(done));
                 self.sync();
             }
             Target::Provider(provider) => {
                 oauth::disconnect(&self.widget_id, provider, &self.data_dir);
+                drop(leaving);
+                accounts::record_disconnect(Account::from_oauth(provider), &self.widget_id);
                 let done = format!("{} 待辦帳號已中斷連結", provider.label());
                 self.send_account([false; 3], Some(&done));
                 self.sync();
             }
         }
     }
+}
+
+/// 本機已有連結時的帳號狀態（`todo_account_state` 的值）；都沒有連結時為 `None`。
+pub(crate) fn linked_wire(widget_id: &str, data_dir: &Path) -> Option<String> {
+    let label = |linked: bool| if linked { "connected" } else { "none" };
+    let google = oauth::is_connected(widget_id, Provider::GoogleTasks, data_dir);
+    let microsoft = oauth::is_connected(widget_id, Provider::MicrosoftTodo, data_dir);
+    let apple = apple_connected(widget_id, data_dir);
+    (google || microsoft || apple)
+        .then(|| build_account_wire(label(google), label(microsoft), label(apple), None))
+}
+
+fn apple_secret_name(widget_id: &str) -> Option<String> {
+    Some(format!(
+        "{APPLE_SECRET_PREFIX}--{}",
+        oauth::encode_widget_id_suffix(widget_id)?
+    ))
+}
+
+/// 指定小工具是否已保存 iCloud 提醒事項的密碼（只看有沒有）。
+pub(crate) fn apple_connected(widget_id: &str, data_dir: &Path) -> bool {
+    apple_secret_name(widget_id).is_some_and(|name| secret_store::load(data_dir, &name).is_some())
 }
 
 /// 讀取設定值：去除首尾空白後不得為空，並限制長度。
@@ -770,13 +787,16 @@ pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<Liv
     match verb {
         "sync" => spawn_job("todo-sync", move || job.sync()),
         "connect" => {
-            if let Some(target) = target_for(arg) {
-                spawn_job("todo-connect", move || job.connect(target));
+            // iCloud 沒有瀏覽器登入：不再接受新的連結（已連結的照常同步）
+            if let Some(Target::Provider(provider)) = target_for(arg) {
+                let track = ConnectTrack::begin(Account::from_oauth(provider), &job.widget_id);
+                spawn_job("todo-connect", move || job.connect(provider, track));
             }
         }
         "disconnect" => {
             if let Some(target) = target_for(arg) {
-                spawn_job("todo-disconnect", move || job.disconnect(target));
+                let leaving = ConnectTrack::leaving(target.account(), &job.widget_id);
+                spawn_job("todo-disconnect", move || job.disconnect(target, leaving));
             }
         }
         _ => {

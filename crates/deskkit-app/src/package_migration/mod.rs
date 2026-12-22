@@ -55,7 +55,7 @@ use files::{
     Disk, FileRecord, StepHook, blame, list_available, list_files, make_writable, read_optional,
 };
 pub use transform::Held;
-use transform::{DiskKeys, KeyMap};
+use transform::{DiskKeys, KeyMap, Reminder};
 
 const LAYOUT_FILE: &str = "layout.json";
 const SCENE_FILES: [&str; 2] = ["scenes.json", "scenes.json.bak"];
@@ -69,7 +69,7 @@ const BACKUP_MANIFEST: &str = "backup-files.json";
 const BACKUP_README: &str = "還原說明.txt";
 const BACKUP_SKIPPED: &str = "未備份的項目.txt";
 const JOURNAL_DIR: &str = "package-migration";
-const JOURNAL_FILE: &str = "package-migration/journal.json";
+pub const JOURNAL_FILE: &str = "package-migration/journal.json";
 const JOURNAL_VERSION: u32 = 1;
 
 /// 與整併無關的檔案放進備份的上限：每個小工具的資料、合計大小與檔案數。備份在啟動時進行，必須遠快於
@@ -93,6 +93,9 @@ struct Journal {
     owns_backup: bool,
     /// 舊鍵 → 新鍵
     keys: KeyMap,
+    /// 整併前就在新鍵底下的提醒（以前留下的，捨棄）
+    #[serde(default)]
+    stale: Vec<Reminder>,
     /// 這次沒有處理的舊套件
     held: Held,
     /// 提交後必須保留的停用實例
@@ -238,7 +241,7 @@ pub fn rename_pending_notifications(data_dir: &Path, raw: &str) -> Option<String
     };
     match status_of(&disk, &journal, &layout) {
         Ok(Status::Committed | Status::Inferred) => {
-            transform::migrate_notifications(raw, &journal.keys, &journal.held)
+            transform::migrate_notifications(raw, &journal.keys, &journal.stale, &journal.held)
         }
         _ => None,
     }
@@ -254,6 +257,11 @@ fn pending_renames(data_dir: &Path) -> BTreeMap<String, String> {
     pending_journal(data_dir)
         .map(|journal| journal.keys)
         .unwrap_or_default()
+}
+
+/// 有尚未收尾的整併（備份仍要用來確認與補回內容）。
+pub fn is_unfinished(data_dir: &Path) -> bool {
+    data_dir.join(JOURNAL_FILE).exists()
 }
 
 /// 進行中（尚未收尾）的整併用到的新舊鍵：清除流程不可刪除它們的檔案。
@@ -344,6 +352,7 @@ fn run_with_hook(options: &Options<'_>, hook: StepHook<'_>) -> Result<Outcome> {
         backup: backup.rel.clone(),
         owns_backup: backup.fresh,
         keys: work.keys,
+        stale: work.stale,
         held,
         retained: work.layout.retained_instances.clone(),
         created: work.created.iter().map(|f| f.record.clone()).collect(),
@@ -671,6 +680,7 @@ struct NewFile {
 struct Work {
     id: String,
     keys: KeyMap,
+    stale: Vec<Reminder>,
     layout: PersistedLayout,
     layout_bytes: Vec<u8>,
     created: Vec<NewFile>,
@@ -836,8 +846,13 @@ fn prepare(
         .iter()
         .map(|e| (e.old_key.clone(), e.new_key.clone()))
         .collect();
-    let notifications_change = read_notifications(root)?
-        .is_some_and(|raw| transform::migrate_notifications(&raw, &keys, held).is_some());
+    let notifications = read_notifications(root)?;
+    let stale = notifications
+        .as_deref()
+        .map(|raw| transform::stale_reminders(raw, &keys))
+        .unwrap_or_default();
+    let notifications_change = notifications
+        .is_some_and(|raw| transform::migrate_notifications(&raw, &keys, &stale, held).is_some());
     if plan.is_noop()
         && summary.credentials == 0
         && !notifications_change
@@ -879,6 +894,7 @@ fn prepare(
     Ok(Some(Work {
         id,
         keys,
+        stale,
         layout: new_layout,
         layout_bytes,
         created,
@@ -1363,7 +1379,9 @@ fn finish(disk: &Disk<'_>, journal: &Journal, now: SystemTime) -> Result<()> {
 
 fn finish_notifications(disk: &Disk<'_>, journal: &Journal) -> Result<()> {
     if let Some(raw) = read_notifications(disk.root)? {
-        if let Some(text) = transform::migrate_notifications(&raw, &journal.keys, &journal.held) {
+        let migrated =
+            transform::migrate_notifications(&raw, &journal.keys, &journal.stale, &journal.held);
+        if let Some(text) = migrated {
             disk.write(NOTIFICATIONS_FILE, text.as_bytes())?;
         }
     }

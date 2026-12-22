@@ -339,6 +339,28 @@ fn instances_that_only_live_in_a_scene_are_never_reused_or_purged() {
     assert_eq!(keys.map(|key| world.content(key)), before);
 }
 
+/// 第一個實例只在別的情境裡：在這裡加入同一種小工具會另外新增，不共用那個情境的清單。
+#[test]
+fn a_primary_that_only_lives_in_a_scene_is_not_shared() {
+    let world = World::new("scene-primary");
+    let focus = id("focus");
+    world.used(&focus, "todo");
+    let before = world.content(&focus);
+    let mut layout = PersistedLayout::default();
+    save_scenes(&world.root.join("scenes.json"), &scene_with(&[&focus])).unwrap();
+    assert_eq!(
+        world.add(&mut layout, &focus, "todo"),
+        Some(format!("{focus}#2"))
+    );
+    assert!(!layout.enabled_widgets.contains(&focus));
+    assert_eq!(world.content(&focus), before);
+    // 不在任何情境裡時，仍由第一個實例帶回原本的內容
+    save_scenes(&world.root.join("scenes.json"), &scene_with(&[])).unwrap();
+    let mut layout = PersistedLayout::default();
+    assert_eq!(world.add(&mut layout, &focus, "todo"), Some(focus.clone()));
+    assert_eq!(world.content(&focus), before);
+}
+
 /// 只在小工具資料夾有內容、設定全是預設值的第一個實例：不當成沒用過。達到上限時仍能放回來。
 #[test]
 fn a_primary_with_only_content_is_never_turned_into_another_mode() {

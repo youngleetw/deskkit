@@ -2,7 +2,7 @@
 id = "com.deskkit.weather"
 name = "天氣預報"
 version = "0.1.0"
-min_host_version = "0.7.0"
+min_host_version = "0.10.0"
 wit_version = "0.6.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
@@ -26,19 +26,16 @@ local_time = true
 
 [[config]]
 key = "city"
-label = "顯示城市"
-description = "輸入中文或英文城市名稱（例如台北、東京、London），按「立即更新天氣」後生效"
+label = "城市"
+description = "中文或英文，例如台北、London"
 type = "text"
 default = "台北"
-group = "天氣"
 
 [[config]]
 key = "unit"
 label = "溫度單位"
-description = "攝氏（°C）或華氏（°F）"
 type = "choice"
 default = "celsius"
-group = "天氣"
 presentation = "segmented"
 
 [[config.options]]
@@ -52,31 +49,31 @@ label = "華氏 °F"
 [[config]]
 key = "display_style"
 label = "顯示風格"
-description = "標準為目前天氣與預報；極簡只留氣溫；氣象指標強調體感、濕度與風速"
 type = "choice"
 default = "standard"
-group = "外觀"
-presentation = "dropdown"
+presentation = "tiles"
 
 [[config.options]]
 value = "standard"
-label = "標準預報"
+label = "天氣預報"
+picture = "weather_forecast"
 
 [[config.options]]
 value = "minimal"
-label = "極簡氣溫"
+label = "只看氣溫"
+picture = "weather_now"
 
 [[config.options]]
 value = "metrics"
-label = "氣象指標"
+label = "詳細數值"
+picture = "weather_details"
 
 [[config]]
 key = "show_details"
 label = "顯示體感、濕度與風速"
-description = "用於標準樣式的 4×4 與 6×4 卡片"
+description = "用於 4×4 與 6×4"
 type = "bool"
 default = "true"
-group = "外觀"
 tier = "advanced"
 visible_when = { key = "display_style", equals = "standard" }
 

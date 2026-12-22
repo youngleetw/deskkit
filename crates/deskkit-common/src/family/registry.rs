@@ -155,10 +155,10 @@ pub const VARIANTS: &[WidgetVariant] = &[
     },
     WidgetVariant {
         id: "cpu",
-        name: "處理器核心",
+        name: "處理器",
         package_id: "com.deskkit.system-monitor",
         family_id: "hardware-performance",
-        aliases: &["CPU", "CPU 核心"],
+        aliases: &["CPU", "CPU 核心", "處理器核心"],
     },
     WidgetVariant {
         id: "memory",
@@ -169,17 +169,17 @@ pub const VARIANTS: &[WidgetVariant] = &[
     },
     WidgetVariant {
         id: "gpu",
-        name: "顯示卡監測",
+        name: "顯示卡",
         package_id: "com.deskkit.system-monitor",
         family_id: "hardware-performance",
-        aliases: &["GPU", "顯示卡"],
+        aliases: &["GPU", "顯示卡監測"],
     },
     WidgetVariant {
         id: "processes",
-        name: "處理序排行",
+        name: "程式排行",
         package_id: "com.deskkit.system-monitor",
         family_id: "hardware-performance",
-        aliases: &["處理序", "程序", "工作管理員"],
+        aliases: &["處理序排行", "程序", "工作管理員"],
     },
     // com.deskkit.io-network
     WidgetVariant {
@@ -191,10 +191,10 @@ pub const VARIANTS: &[WidgetVariant] = &[
     },
     WidgetVariant {
         id: "disk-space",
-        name: "磁碟儲存空間",
+        name: "儲存空間",
         package_id: "com.deskkit.io-network",
         family_id: "storage-network",
-        aliases: &["磁碟", "硬碟", "儲存空間"],
+        aliases: &["磁碟", "硬碟", "磁碟儲存空間"],
     },
     WidgetVariant {
         id: "network",
@@ -206,17 +206,17 @@ pub const VARIANTS: &[WidgetVariant] = &[
     // com.deskkit.power
     WidgetVariant {
         id: "multi-device",
-        name: "多裝置總覽",
+        name: "裝置電量",
         package_id: "com.deskkit.power",
         family_id: "power-devices",
-        aliases: &["電池", "筆電電池", "週邊電量"],
+        aliases: &["電池", "筆電電池", "週邊電量", "多裝置總覽", "所有裝置"],
     },
     WidgetVariant {
         id: "single-device",
-        name: "單一裝置電量",
+        name: "單一裝置",
         package_id: "com.deskkit.power",
         family_id: "power-devices",
-        aliases: &["裝置電量", "藍牙裝置", "滑鼠電量"],
+        aliases: &["單一裝置電量", "藍牙裝置", "滑鼠電量"],
     },
     // com.deskkit.time
     WidgetVariant {
@@ -228,10 +228,10 @@ pub const VARIANTS: &[WidgetVariant] = &[
     },
     WidgetVariant {
         id: "clock",
-        name: "時鐘與農曆",
+        name: "時鐘",
         package_id: "com.deskkit.time",
         family_id: "date-time",
-        aliases: &["時鐘", "農曆", "時間", "干支"],
+        aliases: &["時鐘與農曆", "農曆", "時間", "干支"],
     },
     WidgetVariant {
         id: "countdown",
@@ -250,32 +250,32 @@ pub const VARIANTS: &[WidgetVariant] = &[
     // com.deskkit.focus
     WidgetVariant {
         id: "todo",
-        name: "待辦便條",
+        name: "待辦",
         package_id: "com.deskkit.focus",
         family_id: "focus-tasks",
-        aliases: &["待辦", "便條", "備忘錄", "Todo", "待辦清單"],
+        aliases: &["待辦便條", "便條", "備忘錄", "Todo", "待辦清單"],
     },
     WidgetVariant {
         id: "pomodoro",
-        name: "專注番茄鐘",
+        name: "番茄鐘",
         package_id: "com.deskkit.focus",
         family_id: "focus-tasks",
-        aliases: &["番茄鐘", "番茄", "專注"],
+        aliases: &["專注番茄鐘", "番茄", "專注"],
     },
     // com.deskkit.media
     WidgetVariant {
         id: "now-playing",
-        name: "媒體正在播放",
+        name: "正在播放",
         package_id: "com.deskkit.media",
         family_id: "media-audio",
-        aliases: &["音樂", "媒體", "播放器"],
+        aliases: &["音樂", "媒體", "播放器", "媒體正在播放"],
     },
     WidgetVariant {
         id: "volume-mixer",
-        name: "音量與混音器",
+        name: "音量",
         package_id: "com.deskkit.media",
         family_id: "media-audio",
-        aliases: &["音量", "混音器", "音量輸出"],
+        aliases: &["音量與混音器", "混音器", "音量輸出"],
     },
     // com.deskkit.weather
     WidgetVariant {

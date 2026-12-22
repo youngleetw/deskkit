@@ -204,7 +204,8 @@ impl InstanceAdder<'_> {
         if let Some(font) = persisted.widget_fonts.get(source_key).cloned() {
             persisted.widget_fonts.insert(key.clone(), font);
         }
-        // 設定檔原樣複製：DPAPI 加密的欄位維持密文（屬於同一位使用者，複製後仍可解密），不解密也不記錄
+        // 設定檔原樣複製：DPAPI 加密的欄位維持密文（屬於同一位使用者，複製後仍可解密），不解密也不記錄。
+        // 中斷帳號連結時會清空每一份（見 `accounts::saved_login`）
         let config_of = |key: &str| self.paths.configs_dir.join(format!("{key}.toml"));
         let from = config_of(source_key);
         persist::flush_path(&from);
@@ -291,6 +292,8 @@ impl InstanceAdder<'_> {
             .filter_map(|key| InstanceKey::parse(key))
             .filter(|key| key.package() == add.package && !key.is_primary())
             .chain(InstanceKey::primary(&add.package).filter(|_| primary_is_off && has_files))
+            // 只在別的情境裡的不沿用（含第一個）：否則兩個情境會共用同一份內容
+            .filter(|key| !self.reserved.in_scenes.contains(&key.to_string()))
             .collect();
         candidates.sort_by_key(InstanceKey::index);
         let same_mode = candidates
@@ -831,7 +834,7 @@ default = ""
         // 不在桌面上的、找不到套件的
         assert_eq!(name(&persisted, &key(5)), "記憶體");
         assert_eq!(name(&persisted, "com.example.gone#2"), "小工具");
-        assert_eq!(name(&persisted, "com.deskkit.pomodoro#2"), "專注番茄鐘");
+        assert_eq!(name(&persisted, "com.deskkit.pomodoro#2"), "番茄鐘");
         let _ = fs::remove_dir_all(root);
     }
 

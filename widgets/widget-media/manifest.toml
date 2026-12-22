@@ -2,7 +2,7 @@
 id = "com.deskkit.media"
 name = "媒體與音效"
 version = "0.1.0"
-min_host_version = "0.9.0"
+min_host_version = "0.10.0"
 wit_version = "0.6.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
@@ -29,44 +29,47 @@ preferred_interval_ms = 1500
 
 [[config]]
 key = "mode"
-label = "模式"
-description = "播放控制或音量與輸出裝置"
+label = "顯示內容"
 type = "choice"
 default = "now-playing"
+presentation = "tiles"
 
 [[config.options]]
 value = "now-playing"
-label = "媒體正在播放"
+label = "正在播放"
+picture = "icon:music"
 
 [[config.options]]
 value = "volume-mixer"
-label = "音量與混音器"
+label = "音量"
+picture = "icon:speaker"
 
 [[config]]
 key = "display_style"
 label = "顯示風格"
-description = "經典播放卡、極簡曲目或錄音室混音（含主音量）"
 type = "choice"
 default = "classic"
-presentation = "dropdown"
+presentation = "tiles"
 visible_when = { key = "mode", equals = "now-playing" }
 
 [[config.options]]
 value = "classic"
-label = "經典播放卡"
+label = "經典"
+picture = "player"
 
 [[config.options]]
 value = "minimal"
-label = "極簡曲目"
+label = "大封面"
+picture = "player_cover"
 
 [[config.options]]
 value = "studio"
-label = "錄音室混音"
+label = "含音量"
+picture = "player_volume"
 
 [[config]]
 key = "show_source_app"
-label = "顯示播放來源"
-description = "顯示正在播放的應用程式（例如 Spotify、Apple Music、Chrome）"
+label = "顯示播放程式名稱"
 type = "bool"
 default = "true"
 visible_when = { key = "mode", equals = "now-playing" }
@@ -74,7 +77,6 @@ visible_when = { key = "mode", equals = "now-playing" }
 [[config]]
 key = "show_timeline"
 label = "顯示播放進度"
-description = "播放器有提供時，顯示目前播放到哪裡與總長度"
 type = "bool"
 default = "true"
 visible_when = { key = "mode", equals = "now-playing" }
@@ -82,7 +84,6 @@ visible_when = { key = "mode", equals = "now-playing" }
 [[config]]
 key = "volume_step"
 label = "每次調整音量（%）"
-description = "按一下 + 或 − 時增減的音量（建議 5% 或 10%）"
 type = "number"
 default = "5"
 min = 2
@@ -97,13 +98,14 @@ label = "音訊輸出裝置清單"
 description = "由 DeskKit 自動偵測並更新，不需要填寫"
 type = "text"
 default = ""
-tier = "advanced"
+tier = "internal"
 
 [[actions]]
 id = "play_pause"
 label = "播放／暫停"
 button_label = "播放／暫停"
 description = "播放或暫停目前的音樂"
+card_only = true
 visible_when = { key = "mode", equals = "now-playing" }
 
 [[actions]]
@@ -111,6 +113,7 @@ id = "prev"
 label = "上一首"
 button_label = "上一首"
 description = "回到上一首"
+card_only = true
 visible_when = { key = "mode", equals = "now-playing" }
 
 [[actions]]
@@ -118,6 +121,7 @@ id = "next"
 label = "下一首"
 button_label = "下一首"
 description = "跳到下一首"
+card_only = true
 visible_when = { key = "mode", equals = "now-playing" }
 
 [[actions]]
@@ -131,12 +135,14 @@ id = "refresh_devices"
 label = "重新掃描音訊輸出裝置"
 button_label = "重新掃描"
 description = "重新找出目前連接的喇叭、耳機、螢幕與藍牙音訊裝置"
+visible_when = { key = "mode", equals = "volume-mixer" }
 
 [[actions]]
 id = "open_taskmgr"
 label = "開啟工作管理員"
 button_label = "開啟"
 description = "開啟 Windows 工作管理員"
+card_only = true
 visible_when = { key = "mode", equals = "volume-mixer" }
 
 [[actions]]
@@ -144,4 +150,5 @@ id = "lock_pc"
 label = "鎖定電腦"
 button_label = "鎖定"
 description = "鎖定電腦，回到登入畫面"
+card_only = true
 visible_when = { key = "mode", equals = "volume-mixer" }

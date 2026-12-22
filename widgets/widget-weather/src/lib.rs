@@ -3,8 +3,9 @@
 //! 小工具本身維持零網路直連沙盒，透過宿主授權之 `deskkit-action://weather/sync?<city>`
 //! 在背景執行緒以原生 `WinHTTP` 取得 Open-Meteo 即時氣象並透過 `weather_live_state` 回傳渲染。
 //!
-//! 五狀態（`DESIGN_SYSTEM` §11）：首次即時同步完成前顯示「等待資料」；同步失敗且無資料時
-//! 顯示「無法取得天氣資料」並自動重試；已有資料但最近一次同步失敗時保留舊資料並標記「已過期」。
+//! 五狀態（`DESIGN_SYSTEM` §11）：沒有資料時維持卡片的骨架（標題、灰色圖示、空的軌道），不出現任何數值；
+//! 正在向宿主要求時顯示「更新中…」、同步失敗時顯示「無法取得天氣資料」並自動重試、兩者皆非時顯示
+//! 「無資料」。已有資料但最近一次同步失敗時保留舊資料並標記「已過期」。
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
@@ -19,7 +20,9 @@ use deskkit_sdk::{
 /// 有資料但最近一次同步失敗時的標記。
 const STALE_LABEL: &str = "已過期";
 /// 官方資料缺少的欄位在卡面上的顯示。
-const MISSING: &str = "—";
+const MISSING: &str = "--";
+/// 宿主明確表示沒有資料、也沒有進行中的請求（小工具庫的預覽不連網）。
+const NO_DATA_WIRE: &str = "none";
 
 /// 宿主未提供本機時區時的預設偏移（UTC+8，分鐘）。
 const DEFAULT_OFFSET_MINUTES: i32 = 8 * 60;
@@ -51,6 +54,8 @@ struct DayForecast {
     wmo_code: Option<u16>,
     high_c: Option<i32>,
     low_c: Option<i32>,
+    /// 當日最高降雨機率（%）；宿主沒有提供時為 `None`，不是 0%
+    rain_pct: Option<u8>,
 }
 
 /// 即時天氣資料：僅在首次成功同步後存在（無示範資料兜底，見 `SyncState`）。
@@ -72,8 +77,10 @@ struct WeatherData {
 /// 失敗且無資料時顯示錯誤降級狀態；有資料但最近一次同步失敗時保留舊資料並標記過期。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SyncState {
-    /// 尚無即時資料，等待首次同步完成
-    Waiting,
+    /// 尚無即時資料，也沒有進行中的請求
+    NoData,
+    /// 尚無即時資料，已向宿主要求、等待回應
+    Updating,
     /// 尚無即時資料，最近一次同步失敗
     Failed,
     /// 有即時資料但最近一次同步失敗（資料已過期）
@@ -214,6 +221,12 @@ impl WeatherWidget {
                     "show_details" => {
                         self.show_details = val == "true" || val == "1";
                     }
+                    "weather_live_state" if val == NO_DATA_WIRE => {
+                        self.data = None;
+                        self.sync_requested = false;
+                        self.last_failed = false;
+                        self.last_wire.clear();
+                    }
                     "weather_live_state" if !val.is_empty() => {
                         // 無待回應請求且內容相同：宿主重推完整設定（管理中心變更、時區變更），
                         // 不重新解析——保留「已過期」標記與 5 分鐘重試節奏；
@@ -269,6 +282,11 @@ impl WeatherWidget {
                     wmo_code: cols.get(1).and_then(|c| c.trim().parse::<u16>().ok()),
                     high_c: number(2),
                     low_c: number(3),
+                    // 舊版宿主的資料沒有這一欄
+                    rain_pct: cols
+                        .get(4)
+                        .and_then(|c| c.trim().parse::<u8>().ok())
+                        .filter(|p| *p <= 100),
                 });
             }
         }
@@ -318,63 +336,142 @@ impl WeatherWidget {
             (Some(_), true) => SyncState::Stale,
             (Some(_), false) => SyncState::Ready,
             (None, true) => SyncState::Failed,
-            (None, false) => SyncState::Waiting,
+            (None, false) if self.sync_requested => SyncState::Updating,
+            (None, false) => SyncState::NoData,
         }
     }
 
-    /// 無即時資料時的降級版面：城市標題在上，狀態文字居中於剩餘空間。
-    ///
-    /// 等待為兩行次要色說明（「等待資料」＋「天氣資料尚未送達」，與 widget-storage 的
-    /// 等待模式一致；不以 0° 或示範資料充數）；失敗時為主要色標題行加
-    /// 次要色重試提示（與 widget-ai-usage、widget-stocks 的錯誤模式一致）。
-    fn render_status(&self, size: WidgetSize) -> UiNode {
-        let compact = matches!(size, WidgetSize::Small2x2);
-        let note_size = FONT_SECONDARY_MIN_DIP;
-        let lines: Vec<UiNode> = if self.last_failed {
-            vec![
-                UiNode::Text {
-                    content: "無法取得天氣資料".to_string(),
-                    size: 13.0,
-                    weight: 600,
-                    color: SemanticColor::Primary,
-                    tabular_nums: false,
-                    ellipsis: true,
-                },
-                note_text("稍後會自動重試", note_size, false),
-            ]
-        } else {
-            vec![
-                note_text("等待資料", note_size, false),
-                note_text("天氣資料尚未送達", note_size, false),
-            ]
+    /// 沒有即時資料時的一行說明；同步失敗時第二行說明會自動重試。
+    fn empty_message(&self) -> Vec<UiNode> {
+        let text = match self.sync_state() {
+            SyncState::Failed => "無法取得天氣資料",
+            SyncState::Updating => "更新中…",
+            _ => "無資料",
         };
-        // 水平置中（兩端彈性間隔）且在自身區域內垂直置中
-        //（HStack 預設 align Center、justify SpaceBetween）
-        let group = UiNode::HStack {
-            gap: 0.0,
-            padding: 0.0,
-            children: vec![
-                UiNode::Spacer,
-                UiNode::VStack {
-                    gap: 2.0,
-                    padding: 0.0,
-                    children: lines,
-                },
-                UiNode::Spacer,
-            ],
-        };
-        let mut children = vec![self.city_title()];
-        if compact {
-            // 2×2：`on_render_flat` 會把根下第一個 HStack 設為頂端對齊，
-            // 加一段彈性間隔讓狀態群組落在卡片中央
-            children.push(UiNode::Spacer);
+        let mut lines = vec![UiNode::Text {
+            content: text.to_string(),
+            size: EMPTY_MESSAGE_SIZE,
+            weight: 500,
+            color: SemanticColor::Secondary,
+            tabular_nums: false,
+            ellipsis: true,
+        }];
+        if self.last_failed {
+            lines.push(note_text("稍後會自動重試", FONT_SECONDARY_MIN_DIP, false));
         }
-        children.push(group);
-        UiNode::VStack {
-            gap: 1.0,
+        lines
+    }
+
+    /// 沒有即時資料時的卡片：與有資料時相同的骨架，圖示為三級灰、溫度區間為空的軌道，不出現任何數值。
+    /// 城市是使用者的設定、星期是真實日期，因此照常顯示。
+    fn render_empty(&self, size: WidgetSize, now_ms: u64) -> UiNode {
+        let column = |gap: f32, children: Vec<UiNode>| UiNode::VStack {
+            gap,
+            padding: 0.0,
+            children,
+        };
+        let card = |gap: f32, children: Vec<UiNode>| UiNode::VStack {
+            gap,
             padding: CARD_PADDING_DIP,
             children,
+        };
+        let mut children = vec![self.city_title()];
+        match size {
+            WidgetSize::Small2x2 if self.style == WeatherStyle::Metrics => {
+                children.extend(self.empty_message());
+                children.push(UiNode::Spacer);
+                for metric in self.metrics(None, false) {
+                    children.push(metric.row(FONT_SECONDARY_MIN_DIP));
+                }
+                card(1.0, children)
+            }
+            WidgetSize::Small2x2 => {
+                children.push(UiNode::Spacer);
+                children.extend(self.empty_message());
+                children.push(empty_bar());
+                card(2.0, children)
+            }
+            WidgetSize::Medium4x2 => {
+                children.push(UiNode::Spacer);
+                children.extend(self.empty_message());
+                if self.style == WeatherStyle::Minimal {
+                    children.push(empty_bar());
+                    return card(2.0, children);
+                }
+                let right = if self.style == WeatherStyle::Metrics {
+                    divided_rows(self.metrics(None, true))
+                } else {
+                    let mut rows = Vec::with_capacity(7);
+                    for row in self.empty_forecast_rows((1, 4), now_ms) {
+                        if !rows.is_empty() {
+                            rows.push(UiNode::Spacer);
+                        }
+                        rows.push(row);
+                    }
+                    rows
+                };
+                UiNode::HStack {
+                    gap: MEDIUM_COLUMN_GAP,
+                    padding: CARD_PADDING_DIP,
+                    children: vec![
+                        column(1.0, children).with_flex_share(1.0),
+                        column(4.0, right).with_width(MEDIUM_RIGHT_WIDTH),
+                    ],
+                }
+            }
+            WidgetSize::Large4x4 => {
+                children.push(column(2.0, self.empty_message()));
+                let days = if self.details_visible() {
+                    children.push(UiNode::divider());
+                    children.push(self.metrics_strip(None, FONT_BODY_MIN_DIP));
+                    LARGE_FORECAST_DAYS_WITH_DETAILS
+                } else {
+                    LARGE_FORECAST_DAYS
+                };
+                children.push(UiNode::divider());
+                children.push(column(
+                    LARGE_FORECAST_ROW_GAP,
+                    self.empty_forecast_rows((0, days), now_ms),
+                ));
+                card(10.0, children)
+            }
+            WidgetSize::XLarge6x4 => {
+                children.push(UiNode::Spacer);
+                children.push(column(2.0, self.empty_message()));
+                children.push(UiNode::Spacer);
+                if self.details_visible() {
+                    children.push(details_block(self.metrics(None, true)));
+                }
+                Self::two_columns(
+                    children,
+                    self.empty_forecast_rows((0, WIDE_FORECAST_DAYS), now_ms),
+                )
+            }
         }
+    }
+
+    /// 沒有預報時的各列：真實的星期與空的軌道。
+    fn empty_forecast_rows(&self, (first, count): (usize, usize), now_ms: u64) -> Vec<UiNode> {
+        let today = local_today(now_ms, self.local_offset_minutes);
+        (first..first + count)
+            .map(|index| UiNode::HStack {
+                gap: RANGE_ROW_GAP,
+                padding: 0.0,
+                children: vec![
+                    note_text(
+                        forecast_day_label(index, "", today),
+                        FONT_BODY_MIN_DIP,
+                        false,
+                    ),
+                    UiNode::VStack {
+                        gap: 0.0,
+                        padding: 0.0,
+                        children: vec![empty_bar()],
+                    }
+                    .with_flex_share(1.0),
+                ],
+            })
+            .collect()
     }
 
     /// 有即時資料但最近一次同步失敗時的過期標記（警告色，`DESIGN_SYSTEM` §11 錯誤降級列）。
@@ -389,7 +486,7 @@ impl WeatherWidget {
         })
     }
 
-    /// `node` 與過期標記同列；沒有過期時只有 `node`。2×2 與 4×2 沒有多一行的高度，標記不另起一行。
+    /// `node` 與過期標記同列；沒有過期時只有 `node`。2×2 與 4×2 沒有多一行的高度，6×4 左欄的明細已排滿，標記都不另起一行。
     fn with_stale_marker(&self, node: UiNode) -> UiNode {
         match self.stale_marker() {
             Some(marker) => UiNode::HStack {
@@ -492,19 +589,50 @@ impl WeatherWidget {
         }
     }
 
-    /// 體感／濕度／風速三項之 `(標籤, 數值)`（皆為純數字，不使用進度條）。
-    fn metric_pairs(&self, data: &WeatherData) -> [(&'static str, String); 3] {
+    /// 今天的明細：體感、濕度、（`with_rain` 時）降雨機率、風速，各有一個小圖示，數值皆為純數字。
+    /// 沒有資料（`None`）時圖示為三級灰、數值留空。
+    fn metrics(&self, data: Option<&WeatherData>, with_rain: bool) -> Vec<Metric> {
+        let or_missing = |text: Option<String>| text.unwrap_or_else(|| MISSING.to_string());
+        let metric = |icon, color, label, value: &dyn Fn(&WeatherData) -> Option<String>| Metric {
+            icon,
+            color: if data.is_some() {
+                color
+            } else {
+                SemanticColor::Tertiary
+            },
+            label,
+            value: data.map_or_else(String::new, |d| or_missing(value(d))),
+        };
+        let mut out = vec![
+            metric("thermometer", SemanticColor::Warning, "體感", &|d| {
+                d.feels_like_c.map(|c| self.format_temp(c))
+            }),
+            metric("drop", SemanticColor::Accent, "濕度", &|d| {
+                d.humidity_pct.map(|v| format!("{v}%"))
+            }),
+        ];
+        if with_rain {
+            out.push(metric(
+                "umbrella",
+                SemanticColor::Accent,
+                RAIN_LABEL,
+                &|d| Some(percent_text(d.rain_today())),
+            ));
+        }
+        out.push(metric("breeze", SemanticColor::Secondary, "風速", &|d| {
+            d.wind_kmh.map(|v| format!("{v} km/h"))
+        }));
+        out
+    }
+
+    /// 極簡樣式的今日降雨機率：雨傘圖示與「降雨機率 30%」。
+    fn rain_note(data: &WeatherData) -> [UiNode; 2] {
         [
-            ("體感", self.temp_or_missing(data.feels_like_c)),
-            (
-                "濕度",
-                data.humidity_pct
-                    .map_or_else(|| MISSING.to_string(), |v| format!("{v}%")),
-            ),
-            (
-                "風速",
-                data.wind_kmh
-                    .map_or_else(|| MISSING.to_string(), |v| format!("{v} km/h")),
+            icon_text("umbrella", SemanticColor::Accent, METRIC_ICON_SIZE),
+            note_text(
+                format!("{RAIN_LABEL} {}", percent_text(data.rain_today())),
+                FONT_SECONDARY_MIN_DIP,
+                true,
             ),
         ]
     }
@@ -520,21 +648,13 @@ impl WeatherWidget {
                 )
             })
             .collect();
-        // 破折號約佔兩個數字寬
-        let columns = |text: &str| {
-            if text == MISSING {
-                2
-            } else {
-                text.chars().count()
-            }
-        };
         let width = raw
             .iter()
-            .flat_map(|(lo, hi)| [columns(lo), columns(hi)])
+            .flat_map(|(lo, hi)| [lo.chars().count(), hi.chars().count()])
             .max()
             .unwrap_or(0);
         let pad = |text: &str| {
-            let missing = width.saturating_sub(columns(text));
+            let missing = width.saturating_sub(text.chars().count());
             let mut out = "\u{2007}".repeat(missing);
             out.push_str(text);
             out
@@ -542,10 +662,10 @@ impl WeatherWidget {
         raw.iter().map(|(lo, hi)| (pad(lo), pad(hi))).collect()
     }
 
-    /// 預報列：星期、天氣圖示；4×4 / 6×4 以 Apple Weather 漸層溫度區間條連接最低與最高溫，
+    /// 預報列：星期、天氣圖示、（極簡以外的樣式）當天的降雨機率；4×4 / 6×4 以 Apple Weather 漸層溫度區間條連接最低與最高溫，
     /// 4×2 窄欄則以彈性間隔對齊右側「低 高」兩欄數字。
     ///
-    /// 各列的星期、圖示與補齊位數後的溫度寬度一致，因此不需格線即可逐欄對齊。
+    /// 各列的星期、圖示、固定寬度的降雨機率與補齊位數後的溫度寬度一致，因此不需格線即可逐欄對齊。
     /// `first` 為第一列對應的預報日（今天為 `0`），自該日起列出 `count` 天；
     /// `icon_size` 為圖示所用字級（行內圖示邊長約為字級 1.12 倍、上限 22 DIP）。
     #[allow(clippy::too_many_arguments)]
@@ -585,6 +705,9 @@ impl WeatherWidget {
                     body_text(forecast_day_label(index, &day.label, today), size),
                     icon,
                 ];
+                if self.style != WeatherStyle::Minimal {
+                    children.push(rain_cell(day.rain_pct));
+                }
                 if with_range_bar {
                     // 高低溫不齊就不畫區間條，位置留白
                     #[allow(clippy::cast_precision_loss)]
@@ -607,7 +730,7 @@ impl WeatherWidget {
                     children.push(body_text(high, size));
                 }
                 UiNode::HStack {
-                    gap: if with_range_bar { RANGE_ROW_GAP } else { 10.0 },
+                    gap: if with_range_bar { RANGE_ROW_GAP } else { 8.0 },
                     padding: 0.0,
                     children,
                 }
@@ -615,24 +738,33 @@ impl WeatherWidget {
             .collect()
     }
 
-    /// 4×4 的體感／濕度／風速三欄指標列（標籤次要色在上、數值在下），三欄等寬。
-    fn metrics_strip(&self, data: &WeatherData, value_size: f32) -> UiNode {
+    /// 4×4 的四欄指標列（圖示與標籤在上、數值在下）；欄寬依 [`STRIP_SHARES`]，與數值長短無關。
+    fn metrics_strip(&self, data: Option<&WeatherData>, value_size: f32) -> UiNode {
         UiNode::HStack {
-            gap: 10.0,
+            gap: 8.0,
             padding: 0.0,
             children: self
-                .metric_pairs(data)
+                .metrics(data, true)
                 .into_iter()
-                .map(|(label, value)| {
+                .zip(STRIP_SHARES)
+                .map(|(metric, share)| {
                     UiNode::VStack {
                         gap: 2.0,
                         padding: 0.0,
                         children: vec![
-                            note_text(label, FONT_SECONDARY_MIN_DIP, false),
-                            body_text(value, value_size),
+                            UiNode::HStack {
+                                gap: 4.0,
+                                padding: 0.0,
+                                children: vec![
+                                    icon_text(metric.icon, metric.color, METRIC_ICON_SIZE),
+                                    note_text(metric.label, FONT_SECONDARY_MIN_DIP, false),
+                                    UiNode::Spacer,
+                                ],
+                            },
+                            body_text(metric.value, value_size),
                         ],
                     }
-                    .with_flex_share(1.0)
+                    .with_flex_share(share)
                 })
                 .collect(),
         }
@@ -654,8 +786,9 @@ impl WeatherWidget {
             WeatherStyle::Metrics => {
                 children.push(self.with_stale_marker(self.hero_temp(data, 32.0)));
                 children.push(UiNode::Spacer);
-                for (label, value) in self.metric_pairs(data) {
-                    children.push(detail_row(label, value, FONT_SECONDARY_MIN_DIP));
+                // 高度只放得下三列：2×2 不列降雨機率
+                for metric in self.metrics(Some(data), false) {
+                    children.push(metric.row(FONT_SECONDARY_MIN_DIP));
                 }
             }
             WeatherStyle::Standard => {
@@ -683,7 +816,7 @@ impl WeatherWidget {
     }
 
     /// 4×2：左欄城市、主氣溫、天氣描述與今天高低溫；右欄（標準樣式）為明天起 4 天預報。
-    /// 氣象指標樣式的右欄改列體感／濕度／風速，極簡樣式見 [`Self::render_medium_minimal`]。
+    /// 氣象指標樣式的右欄改列今天的四項明細，極簡樣式見 [`Self::render_medium_minimal`]。
     fn render_medium(&self, data: &WeatherData, now_ms: u64) -> UiNode {
         if self.style == WeatherStyle::Minimal {
             return self.render_medium_minimal(data);
@@ -694,10 +827,10 @@ impl WeatherWidget {
                 .map(|(icon, _, color)| icon_text(icon, color, FONT_BODY_MIN_DIP)),
         );
         condition.push(Self::desc_text(data));
-        condition.extend(self.stale_marker());
         condition.push(UiNode::Spacer);
         let left_children = vec![
-            self.city_title(),
+            // 天氣描述列已有圖示與四個字，過期標記放在城市旁才放得下
+            self.with_stale_marker(self.city_title()),
             self.hero_temp(data, 40.0),
             UiNode::Spacer,
             UiNode::HStack {
@@ -737,13 +870,13 @@ impl WeatherWidget {
                 }
             }
             WeatherStyle::Minimal | WeatherStyle::Metrics => {
-                right = divided_rows(self.metric_pairs(data));
+                right = divided_rows(self.metrics(Some(data), true));
             }
         }
 
         // 右欄固定寬度：星期、圖示與兩欄溫度靠攏，不在中間留下大片空白；左欄取得其餘寬度
         UiNode::HStack {
-            gap: 24.0,
+            gap: MEDIUM_COLUMN_GAP,
             padding: CARD_PADDING_DIP,
             children: vec![
                 left.with_flex_share(1.0),
@@ -757,7 +890,7 @@ impl WeatherWidget {
         }
     }
 
-    /// 4×2 極簡：左上城市與大氣溫，右側大天氣圖示，底部一行天氣描述與今天高低溫。
+    /// 4×2 極簡：左上城市與大氣溫，右側大天氣圖示，底部一行天氣描述與今天高低溫；右上角為降雨機率。
     fn render_medium_minimal(&self, data: &WeatherData) -> UiNode {
         let mut footer = vec![Self::desc_text(data)];
         footer.extend(self.stale_marker());
@@ -769,7 +902,7 @@ impl WeatherWidget {
             gap: 0.0,
             padding: CARD_PADDING_DIP,
             children: vec![
-                self.city_title(),
+                self.header_row(data),
                 UiNode::HStack {
                     gap: 12.0,
                     padding: 0.0,
@@ -782,6 +915,19 @@ impl WeatherWidget {
                     children: footer,
                 },
             ],
+        }
+    }
+
+    /// 標題列：城市在左；極簡樣式沒有明細，右側放今天的降雨機率。
+    fn header_row(&self, data: &WeatherData) -> UiNode {
+        let mut children = vec![self.city_title(), UiNode::Spacer];
+        if self.style == WeatherStyle::Minimal {
+            children.extend(Self::rain_note(data));
+        }
+        UiNode::HStack {
+            gap: 4.0,
+            padding: 0.0,
+            children,
         }
     }
 
@@ -810,22 +956,17 @@ impl WeatherWidget {
             children: hero_row,
         };
 
-        // 標題列只有純文字標題（卡面不放重新整理鈕）；天氣圖示置於氣溫旁
-        let header = UiNode::HStack {
-            gap: 8.0,
-            padding: 0.0,
-            children: vec![self.city_title(), UiNode::Spacer],
-        };
-        let mut children = vec![header, hero];
+        // 卡面不放重新整理鈕；天氣圖示置於氣溫旁
+        let mut children = vec![self.header_row(data), hero];
         let days = if self.details_visible() {
             children.push(UiNode::divider());
-            // 溫度區下方一整列三欄；氣象指標樣式以較大的數值作為重點
+            // 溫度區下方一整列四欄；氣象指標樣式以較大的數值作為重點
             let value_size = if self.style == WeatherStyle::Metrics {
                 18.0
             } else {
                 FONT_BODY_MIN_DIP
             };
-            children.push(self.metrics_strip(data, value_size));
+            children.push(self.metrics_strip(Some(data), value_size));
             LARGE_FORECAST_DAYS_WITH_DETAILS
         } else {
             LARGE_FORECAST_DAYS
@@ -878,11 +1019,18 @@ impl WeatherWidget {
             },
             note_text(self.high_low_text(data), FONT_BODY_MIN_DIP, true),
         ];
-        // 過期標記：有資料但最近一次同步失敗（`DESIGN_SYSTEM` §11 錯誤降級列）
-        hero_detail.extend(self.stale_marker());
+        if self.style == WeatherStyle::Minimal {
+            let mut rain = Vec::from(Self::rain_note(data));
+            rain.push(UiNode::Spacer);
+            hero_detail.push(UiNode::HStack {
+                gap: 4.0,
+                padding: 0.0,
+                children: rain,
+            });
+        }
         // 主視覺組在標題與指標（或卡片底緣）之間上下置中
         let mut left = vec![
-            self.city_title(),
+            self.with_stale_marker(self.city_title()),
             UiNode::Spacer,
             UiNode::VStack {
                 gap: 2.0,
@@ -892,9 +1040,8 @@ impl WeatherWidget {
             UiNode::Spacer,
         ];
         if self.details_visible() {
-            // 左欄下半：體感／濕度／風速各一列，與右欄的預報列同為「標籤 …… 數值」並以細分隔線區隔
-            left.push(UiNode::divider());
-            left.extend(divided_rows(self.metric_pairs(data)));
+            // 左欄下半：四項明細各一列，與右欄的預報列同為「標籤 …… 數值」並以細分隔線區隔
+            left.push(details_block(self.metrics(Some(data), true)));
         }
 
         // 右欄：小標與左上城市標題同列，其下五日預報各含漸層溫度區間條並以細分隔線區隔
@@ -906,6 +1053,14 @@ impl WeatherWidget {
             FORECAST_ICON_SIZE,
             true,
         );
+        Self::two_columns(left, rows)
+    }
+
+    /// 6×4 的骨架：左欄｜垂直細分隔線｜小標與以細分隔線區隔的預報列
+    /// （`on_render_flat` 依 [`XLARGE_LEFT_GROW`] : [`XLARGE_RIGHT_GROW`] 分配寬度）。
+    fn two_columns(left: Vec<UiNode>, rows: Vec<UiNode>) -> UiNode {
+        // 「沒有預報資料」：說明緊接在小標之下，不被平均分佈推到卡片底部
+        let only_note = matches!(rows[..], [UiNode::Text { .. }]);
         let mut right = vec![note_text("5 日預報", WIDE_CAPTION_SIZE, true)];
         for (idx, row) in rows.into_iter().enumerate() {
             if idx > 0 {
@@ -913,12 +1068,9 @@ impl WeatherWidget {
             }
             right.push(row);
         }
-        if data.daily.is_empty() {
-            // 說明緊接在小標之下，不被平均分佈推到卡片底部
+        if only_note {
             right.push(UiNode::Spacer);
         }
-
-        // 根橫列為左欄｜垂直細分隔線｜右欄（`on_render_flat` 依 1.05 : 1.30 分配寬度）
         UiNode::HStack {
             gap: 18.0,
             padding: CARD_PADDING_DIP,
@@ -939,6 +1091,46 @@ impl WeatherWidget {
     }
 }
 
+impl WeatherData {
+    /// 今天的降雨機率（%）。
+    fn rain_today(&self) -> Option<u8> {
+        self.daily.first().and_then(|d| d.rain_pct)
+    }
+}
+
+/// 一項明細。
+struct Metric {
+    icon: &'static str,
+    color: SemanticColor,
+    label: &'static str,
+    value: String,
+}
+
+impl Metric {
+    /// 「圖示 標籤 …… 數值」；圖示同寬，各列的標籤左緣對齊。
+    fn row(self, size: f32) -> UiNode {
+        UiNode::HStack {
+            gap: 6.0,
+            padding: 0.0,
+            children: vec![
+                icon_text(self.icon, self.color, METRIC_ICON_SIZE),
+                note_text(self.label, size, false),
+                UiNode::Spacer,
+                body_text(self.value, size),
+            ],
+        }
+    }
+}
+
+const RAIN_LABEL: &str = "降雨機率";
+/// 沒有資料時說明文字的字級 (DIP)。
+const EMPTY_MESSAGE_SIZE: f32 = 15.0;
+/// 明細圖示的字級：行內圖示方框邊長為字級 1.12 倍，12.5 即 14 DIP。
+const METRIC_ICON_SIZE: f32 = 12.5;
+/// 4×4 明細列各欄（體感、濕度、降雨機率、風速）的寬度比例：後兩欄的標籤或數值較長。
+const STRIP_SHARES: [f32; 4] = [1.0, 1.0, 1.4, 1.45];
+/// 預報列降雨機率欄的寬度 (DIP)：放得下 12 DIP 的 `100%`。
+const RAIN_COLUMN_WIDTH: f32 = 32.0;
 /// 2×2 標題列右側主天氣圖示的邊長 (DIP)。
 const SMALL_HERO_ICON: u8 = 28;
 /// 4×4 主氣溫字級 (DIP)。
@@ -951,10 +1143,12 @@ const XLARGE_HERO_TEMP: f32 = 56.0;
 const XLARGE_HERO_ICON: u8 = 44;
 /// 4×2 極簡樣式右側天氣圖示的邊長 (DIP)。
 const MEDIUM_MINIMAL_ICON: u8 = 52;
-/// 4×2 右欄（4 日預報或三項指標）的寬度 (DIP)：放得下華氏三位數的高低溫。
-const MEDIUM_RIGHT_WIDTH: f32 = 148.0;
+/// 4×2 右欄（4 日預報或四項明細）的寬度 (DIP)：放得下 `100%` 與華氏三位數的高低溫。
+const MEDIUM_RIGHT_WIDTH: f32 = 176.0;
+/// 4×2 左右兩欄的距離 (DIP)。
+const MEDIUM_COLUMN_GAP: f32 = 16.0;
 /// 含溫度區間條的預報列中，各欄之間的距離 (DIP)：區間條兩端與高低溫數字保持距離。
-const RANGE_ROW_GAP: f32 = 12.0;
+const RANGE_ROW_GAP: f32 = 10.0;
 /// 主氣溫數字字形視覺中心低於文字行框中心的距離（相對字級）：
 /// 行框上方含字型上緣留白、數字只佔大寫高度，實測約 0.12 倍字級。
 const HERO_ICON_DROP_EM: f32 = 0.12;
@@ -964,9 +1158,9 @@ const fn color_tone(color: SemanticColor) -> &'static str {
     match color {
         SemanticColor::Primary => "primary",
         SemanticColor::Secondary | SemanticColor::Tertiary => "secondary",
-        SemanticColor::Accent | SemanticColor::Purple => "accent",
+        SemanticColor::Accent | SemanticColor::Purple | SemanticColor::Teal => "accent",
         SemanticColor::Success => "success",
-        SemanticColor::Warning => "warning",
+        SemanticColor::Warning | SemanticColor::Coral => "warning",
         SemanticColor::Danger => "danger",
     }
 }
@@ -979,14 +1173,14 @@ const WIDE_FORECAST_DAYS: usize = 5;
 const WIDE_CAPTION_SIZE: f32 = 12.0;
 /// 4×4 預報列的最小列間距 (DIP)。
 const LARGE_FORECAST_ROW_GAP: f32 = 10.0;
-/// 4×4 顯示體感／濕度／風速時的預報天數。
+/// 4×4 顯示明細時的預報天數。
 const LARGE_FORECAST_DAYS_WITH_DETAILS: usize = 4;
 /// 4×4 不顯示明細時的預報天數。
 const LARGE_FORECAST_DAYS: usize = 5;
-/// 6×4 左欄（現況與三欄指標）的寬度配比。
-const XLARGE_LEFT_GROW: f32 = 1.05;
+/// 6×4 左欄（現況與明細）的寬度配比。
+const XLARGE_LEFT_GROW: f32 = 1.0;
 /// 6×4 右欄（5 日區間條預報）的寬度配比。
-const XLARGE_RIGHT_GROW: f32 = 1.30;
+const XLARGE_RIGHT_GROW: f32 = 1.35;
 
 /// 讀者會看的小字（高低溫、標籤、狀態）：次要色而非更淡的三級色，淺色主題下也清楚。
 fn note_text(content: impl Into<String>, size: f32, tabular_nums: bool) -> UiNode {
@@ -1002,14 +1196,31 @@ fn note_text(content: impl Into<String>, size: f32, tabular_nums: bool) -> UiNod
 
 /// 內文文字（500 字重、主文字色、等寬數字）。
 fn body_text(content: impl Into<String>, size: f32) -> UiNode {
+    let content = content.into();
+    if content == MISSING {
+        return missing_text(size, SemanticColor::Primary);
+    }
     UiNode::Text {
-        content: content.into(),
+        tabular_nums: true,
+        content,
         size,
         weight: 500,
         color: SemanticColor::Primary,
-        tabular_nums: true,
         ellipsis: false,
     }
+}
+
+/// 未知數值的「--」：不是數字，用一般字距；最小寬度避免窄字在部分字型因座標取整而少 1 DIP。
+fn missing_text(size: f32, color: SemanticColor) -> UiNode {
+    UiNode::Text {
+        content: MISSING.to_string(),
+        size,
+        weight: 500,
+        color,
+        tabular_nums: false,
+        ellipsis: false,
+    }
+    .with_width_range(Some(size), None)
 }
 
 /// 僅含行內向量圖示的文字節點（圖示帶天氣語意色）。
@@ -1024,29 +1235,64 @@ fn icon_text(icon: &str, color: SemanticColor, size: f32) -> UiNode {
     }
 }
 
-/// 「標籤 …… 數值」純數字列。
-fn detail_row(label: &str, value: String, size: f32) -> UiNode {
-    UiNode::HStack {
-        gap: 8.0,
-        padding: 0.0,
-        children: vec![
-            note_text(label, size, false),
-            UiNode::Spacer,
-            body_text(value, size),
-        ],
+/// 沒有資料時的空軌道。
+fn empty_bar() -> UiNode {
+    UiNode::ProgressBar {
+        label: String::new(),
+        ratio: 0.0,
+        value_text: String::new(),
+        color: SemanticColor::Tertiary,
     }
 }
 
-/// 「標籤 …… 數值」各一列，列與列之間以細分隔線區隔。
-fn divided_rows(pairs: [(&'static str, String); 3]) -> Vec<UiNode> {
-    let mut rows = Vec::with_capacity(5);
-    for (idx, (label, value)) in pairs.into_iter().enumerate() {
+/// 百分比；未知為 [`MISSING`]，0% 是真實數值。
+fn percent_text(value: Option<u8>) -> String {
+    value.map_or_else(|| MISSING.to_string(), |v| format!("{v}%"))
+}
+
+/// 預報列的降雨機率：固定寬度、靠右對齊的雨藍色小字；未知時為次要色的「--」。
+fn rain_cell(value: Option<u8>) -> UiNode {
+    let size = FONT_SECONDARY_MIN_DIP;
+    let text = match value {
+        Some(pct) => UiNode::Text {
+            content: format!("{pct}%"),
+            size,
+            weight: 600,
+            color: SemanticColor::Accent,
+            tabular_nums: true,
+            ellipsis: false,
+        },
+        None => missing_text(size, SemanticColor::Secondary),
+    };
+    UiNode::HStack {
+        gap: 0.0,
+        padding: 0.0,
+        children: vec![UiNode::Spacer, text],
+    }
+    .with_width(RAIN_COLUMN_WIDTH)
+}
+
+/// 各項明細各一列，列與列之間以細分隔線區隔。
+fn divided_rows(metrics: Vec<Metric>) -> Vec<UiNode> {
+    let mut rows = Vec::with_capacity(metrics.len() * 2);
+    for (idx, metric) in metrics.into_iter().enumerate() {
         if idx > 0 {
             rows.push(UiNode::divider());
         }
-        rows.push(detail_row(label, value, FONT_BODY_MIN_DIP));
+        rows.push(metric.row(FONT_BODY_MIN_DIP));
     }
     rows
+}
+
+/// 6×4 左欄底部的明細：上緣一條分隔線，其下各項一列。
+fn details_block(metrics: Vec<Metric>) -> UiNode {
+    let mut children = vec![UiNode::divider()];
+    children.extend(divided_rows(metrics));
+    UiNode::VStack {
+        gap: 6.0,
+        padding: 0.0,
+        children,
+    }
 }
 
 /// 星期名稱（索引 `0` 為週一，與 [`weekday_from_days`] 一致）。
@@ -1129,37 +1375,34 @@ impl Widget for WeatherWidget {
 
     fn on_wakeup(&mut self, timestamp_ms: u64) -> bool {
         self.clock_ms = timestamp_ms;
+        let shown = self.sync_state();
         if self.last_request_ms == 0 && self.sync_requested {
             // 時鐘建立前發出的請求：補蓋請求時間，逾時看門狗才有效
             self.last_request_ms = timestamp_ms;
             return false;
         }
         let since_request = timestamp_ms.saturating_sub(self.last_request_ms);
-        let mut dirty = false;
         if self.sync_requested && since_request > SYNC_TIMEOUT_MS {
-            // 宿主未回應（離線、逾時或請求遭節流）：標記失敗，保留既有資料；
-            // 僅在狀態真的改變時回傳 dirty，不提高重繪頻率
+            // 宿主未回應（離線、逾時或請求遭節流）：標記失敗，保留既有資料
             self.sync_requested = false;
-            if !self.last_failed {
-                self.last_failed = true;
-                dirty = true;
-            }
+            self.last_failed = true;
         }
         // 週期性同步：一般每 15 分鐘、失敗後每 5 分鐘重發請求；
         // 首次啟動（`last_request_ms == 0`）立即同步，維持原有行為
         if !self.sync_requested && since_request >= self.retry_interval_ms() {
             self.trigger_sync();
         }
-        dirty
+        // 僅在顯示的狀態真的改變時重繪，不提高重繪頻率
+        self.sync_state() != shown
     }
 
     fn on_action(&mut self, action_id: &str) -> bool {
         match action_id {
             "sync_weather" => {
-                // 點按當下無任何可見內容改變（同步狀態顯示為「等待資料」或原狀態，
-                // 與 ai-usage 的 `fetch_now` 一致）；宿主 action 照常送達
+                // 已有資料或已標示失敗時沒有可見的改變；宿主 action 照常送達
+                let shown = self.sync_state();
                 self.trigger_sync();
-                false
+                self.sync_state() != shown
             }
             "toggle_unit" => {
                 self.unit = match self.unit {
@@ -1183,9 +1426,9 @@ impl Widget for WeatherWidget {
     fn on_render_flat(&self, ctx: &FrameContext) -> Vec<deskkit_sdk::FlatUiNode> {
         let mut nodes = self.on_render(ctx).to_flat_nodes();
         if ctx.size == WidgetSize::Large4x4 {
-            // 標題、主氣溫與三欄指標橫列皆維持內容高度（不搶佔預報清單空間）
+            // 標題、主氣溫（或沒有資料的說明）與明細列皆維持內容高度（不搶佔預報清單空間）
             for child in nodes.iter_mut().filter(|n| n.parent == Some(0)) {
-                if matches!(child.kind, FlatNodeKind::HStack) {
+                if matches!(child.kind, FlatNodeKind::HStack | FlatNodeKind::VStack) {
                     child.style.flex_grow = 0.0;
                 }
             }
@@ -1196,7 +1439,7 @@ impl Widget for WeatherWidget {
             }
         }
         if ctx.size == WidgetSize::XLarge6x4 {
-            // 6×4 左右欄以 1.05 : 1.30 分配寬度；右欄採平均分佈，小標貼頂、末列貼底
+            // 6×4 左右欄依固定比例分配寬度；右欄採平均分佈，小標貼頂、末列貼底
             let mut cols = nodes
                 .iter_mut()
                 .filter(|n| n.parent == Some(0) && matches!(n.kind, FlatNodeKind::VStack));
@@ -1208,7 +1451,7 @@ impl Widget for WeatherWidget {
                 right.style.flex_grow = XLARGE_RIGHT_GROW;
                 right.style.justify = JustifyMode::SpaceBetween;
             }
-            // 左欄內主視覺組與底部三欄指標皆固定內容高度，讓唯一 Spacer 承擔中段呼吸留白
+            // 左欄內主視覺組與底部各列明細皆固定內容高度，讓唯一 Spacer 承擔中段呼吸留白
             if let Some(lid) = left_id {
                 for node in nodes.iter_mut().filter(|n| n.parent == Some(lid)) {
                     if matches!(node.kind, FlatNodeKind::VStack | FlatNodeKind::HStack) {
@@ -1228,16 +1471,14 @@ impl Widget for WeatherWidget {
                 node.style.flex_grow = 0.0;
             }
         }
-        // 狀態說明與過期標記所在列只取內容大小：說明真正置中，描述緊鄰高低溫
+        // 描述與過期標記所在列只取內容大小：描述緊鄰高低溫
         let compact = matches!(ctx.size, WidgetSize::Small2x2 | WidgetSize::Medium4x2);
-        let no_data = self.data.is_none();
         let desc = self.data.as_ref().map(|d| Self::wmo_desc(d.wmo_code));
         let tight: Vec<u32> = nodes
             .iter()
             .filter(|n| match &n.kind {
                 FlatNodeKind::Text { content, .. } => {
-                    no_data
-                        || (compact && (Some(content.as_str()) == desc || content == STALE_LABEL))
+                    compact && (Some(content.as_str()) == desc || content == STALE_LABEL)
                 }
                 _ => false,
             })
@@ -1245,8 +1486,7 @@ impl Widget for WeatherWidget {
             .filter(|id| *id != 0)
             .collect();
         for node in nodes.iter_mut().filter(|n| tight.contains(&n.id)) {
-            let row = matches!(node.kind, FlatNodeKind::HStack);
-            if row || no_data {
+            if matches!(node.kind, FlatNodeKind::HStack) {
                 node.style.flex_grow = 0.0;
             }
         }
@@ -1263,13 +1503,8 @@ impl Widget for WeatherWidget {
     }
 
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
-        // 五狀態降級（DESIGN_SYSTEM §11）：等待／失敗時不渲染預報版面
-        if matches!(self.sync_state(), SyncState::Waiting | SyncState::Failed) {
-            return self.render_status(ctx.size);
-        }
         let Some(data) = &self.data else {
-            // 理論上不可達：`Stale`/`Ready` 必帶即時資料
-            return self.render_status(ctx.size);
+            return self.render_empty(ctx.size, ctx.timestamp_ms);
         };
         match ctx.size {
             WidgetSize::Small2x2 => self.render_small(data),
@@ -1343,7 +1578,10 @@ mod tests {
                 .iter()
                 .filter_map(|n| match &n.kind {
                     deskkit_sdk::FlatNodeKind::Text { content, size, .. }
-                        if content.starts_with('[') && content.ends_with(']') =>
+                        if content.starts_with('[')
+                            && content.ends_with(']')
+                            && !["[thermometer]", "[drop]", "[umbrella]", "[breeze]"]
+                                .contains(&content.as_str()) =>
                     {
                         Some(*size)
                     }
@@ -1698,7 +1936,7 @@ mod tests {
                 ))
         );
         assert_inline_icons(&wide, &texts_and_bars(&w, WidgetSize::Medium4x2));
-        // 4x4：體感／濕度／風速為溫度區下方一列三欄（標籤 12 DIP、數值 13 DIP）
+        // 4x4：明細為溫度區下方一列四欄（標籤 12 DIP、數值 13 DIP）
         let large = texts_and_bars(&w, WidgetSize::Large4x4);
         assert_bottom_anchored(&large, &wide);
         assert!(large.iter().any(|n| matches!(
@@ -1797,63 +2035,143 @@ mod tests {
         assert_eq!(w.sync_state(), SyncState::Ready);
     }
 
-    /// 首次即時同步完成前：所有尺寸都顯示明確的「等待資料」狀態——
-    /// 不用示範資料、不出現虛假氣溫（`DESIGN_SYSTEM` §11 載入中列）。
+    /// 沒有資料時每個尺寸與樣式都是同一種骨架：城市、一行說明、灰色圖示與空軌道，沒有任何數字。
     #[test]
-    fn waiting_state_shows_explicit_loading_at_all_sizes() {
-        let w = WeatherWidget::default();
-        assert!(w.data.is_none());
-        assert_eq!(w.sync_state(), SyncState::Waiting);
-        for size in [
-            WidgetSize::Small2x2,
-            WidgetSize::Medium4x2,
-            WidgetSize::Large4x4,
-            WidgetSize::XLarge6x4,
-        ] {
-            let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
-            let flat = w.on_render_flat(&ctx);
-            let texts = flat_texts(&flat);
-            // 狀態文字為次要語意色（caption）
-            assert!(
-                flat.iter().any(|n| matches!(
-                    &n.kind,
-                    deskkit_sdk::FlatNodeKind::Text { content, color, .. }
-                        if content.contains("等待資料") && *color == SemanticColor::Secondary
-                )),
-                "{size:?} {texts:?}"
-            );
-            // 等待第二行文案（與 widget-storage 等待模式一致）同為次要語意色
-            assert!(
-                flat.iter().any(|n| matches!(
-                    &n.kind,
-                    deskkit_sdk::FlatNodeKind::Text { content, color, .. }
-                        if content == "天氣資料尚未送達" && *color == SemanticColor::Secondary
-                )),
-                "{size:?} {texts:?}"
-            );
-            // 說明行字級：各尺寸皆為次要文字下限
-            let expected_note_size = FONT_SECONDARY_MIN_DIP;
-            for want in ["等待資料", "天氣資料尚未送達"] {
+    fn empty_cards_keep_the_skeleton_without_any_numbers() {
+        let mut updating = WeatherWidget::default();
+        assert_eq!(updating.sync_state(), SyncState::NoData);
+        assert!(updating.on_wakeup(1_800_000_000_000), "開始更新要重繪");
+        assert_eq!(updating.sync_state(), SyncState::Updating);
+        let mut failed = WeatherWidget::default();
+        failed.parse_live_state("台北|");
+        let cases = [
+            (WeatherWidget::default(), "無資料"),
+            (updating, "更新中…"),
+            (failed, "無法取得天氣資料"),
+        ];
+        for (mut w, message) in cases {
+            for style in ["standard", "minimal", "metrics"] {
                 assert!(
-                    flat.iter().any(|n| matches!(
-                        &n.kind,
-                        deskkit_sdk::FlatNodeKind::Text { content, size: s, .. }
-                            if content == want && (*s - expected_note_size).abs() < f32::EPSILON
-                    )),
-                    "{size:?}「{want}」應為 {expected_note_size} DIP: {texts:?}"
+                    w.on_config_changed(&format!("display_style = {style}"))
+                        .is_ok()
                 );
+                for size in ALL_SIZES {
+                    let mut ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+                    ctx.timestamp_ms = 1_800_000_000_000;
+                    let flat = w.on_render_flat(&ctx);
+                    let texts = flat_texts(&flat);
+                    let label = format!("{message} {style} {size:?}: {texts:?}");
+                    assert_eq!(texts.iter().filter(|t| *t == message).count(), 1, "{label}");
+                    assert!(texts.contains(&"台北".to_string()), "{label}");
+                    assert!(
+                        !texts.iter().any(|t| t != "5 日預報"
+                            && (t.contains(|c: char| c.is_ascii_digit()) || t.contains("--"))),
+                        "{label}"
+                    );
+                    for node in &flat {
+                        match &node.kind {
+                            FlatNodeKind::Text { content, color, .. }
+                                if content.starts_with('[') =>
+                            {
+                                assert_eq!(*color, SemanticColor::Tertiary, "{label}");
+                            }
+                            FlatNodeKind::ProgressBar { ratio, .. } => {
+                                assert!(ratio.abs() < f32::EPSILON, "{label}");
+                            }
+                            other => assert!(
+                                !matches!(
+                                    other,
+                                    FlatNodeKind::RangeBar { .. } | FlatNodeKind::Image { .. }
+                                ),
+                                "{label}"
+                            ),
+                        }
+                    }
+                }
             }
-            // 無示範資料、無虛假氣溫、無預報區間條
-            assert!(!texts.iter().any(|t| t.contains("26°")), "{texts:?}");
-            assert!(!texts.iter().any(|t| t == "晴朗"), "{texts:?}");
+        }
+    }
+
+    /// 宿主表示沒有資料（預覽不連網）：清掉另一個城市的舊資料與等待中的請求，不會變成「更新失敗」。
+    #[test]
+    fn explicit_no_data_settles_instead_of_timing_out() {
+        let mut w = live_widget();
+        w.trigger_sync();
+        assert!(w.on_config_changed("weather_live_state = none").is_ok());
+        assert_eq!(w.sync_state(), SyncState::NoData);
+        // 之後收到資料照常顯示，與先前相同的內容也一樣
+        assert!(
+            w.on_config_changed(&format!("weather_live_state = {LIVE_WIRE_5D}"))
+                .is_ok()
+        );
+        assert_eq!(w.sync_state(), SyncState::Ready);
+    }
+
+    /// 降雨機率：0% 是真實數值；缺欄（舊版宿主）、空白與超出範圍的值都是未知。
+    #[test]
+    fn chance_of_rain_is_shown_on_every_size_above_the_smallest() {
+        let mut w = WeatherWidget::default();
+        assert!(
+            w.on_init(
+                "weather_live_state = 台北|26|28|66|14|2|29|21|今天,2,29,21,35;12/19,0,31,22,0;\
+                 12/20,61,25,20,100;12/21,3,27,21;12/22,1,29,22,140"
+            )
+            .is_ok()
+        );
+        let rain: Vec<Option<u8>> = w
+            .data
+            .iter()
+            .flat_map(|d| d.daily.iter().map(|day| day.rain_pct))
+            .collect();
+        assert_eq!(rain, [Some(35), Some(0), Some(100), None, None]);
+        let texts = |w: &WeatherWidget, size| {
+            flat_texts(&w.on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.0)))
+        };
+        let count = |texts: &[String], text: &str| texts.iter().filter(|t| *t == text).count();
+        // 明細一次、每日一次
+        for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+            let shown = texts(&w, size);
+            assert_eq!(count(&shown, "35%"), 2, "{size:?} {shown:?}");
+            assert_eq!(count(&shown, "降雨機率"), 1, "{size:?}");
+            assert!(count(&shown, "0%") == 1 && count(&shown, "100%") == 1);
+            assert!(count(&shown, "--") >= 1, "{size:?} 未知不是 0%");
+        }
+        assert_eq!(count(&texts(&w, WidgetSize::Medium4x2), "100%"), 1);
+        assert_eq!(count(&texts(&w, WidgetSize::Small2x2), "35%"), 0);
+        // 關閉明細只影響明細
+        assert!(w.on_config_changed("show_details = false").is_ok());
+        let shown = texts(&w, WidgetSize::Large4x4);
+        assert!(count(&shown, "35%") == 1 && count(&shown, "降雨機率") == 0);
+        // 極簡只有今天的一個數值；氣象指標的 4×2 沒有預報列，放在明細
+        for (style, expected) in [("minimal", "降雨機率 35%"), ("metrics", "35%")] {
             assert!(
-                !flat
-                    .iter()
-                    .any(|n| matches!(n.kind, deskkit_sdk::FlatNodeKind::RangeBar { .. })),
-                "{size:?}"
+                w.on_config_changed(&format!("display_style = {style}"))
+                    .is_ok()
             );
-            // 城市標題仍為設定城市（城市名稱不是即時資料）
-            assert!(texts.contains(&"台北".to_string()), "{texts:?}");
+            let shown = texts(&w, WidgetSize::Medium4x2);
+            assert_eq!(count(&shown, expected), 1, "{shown:?}");
+        }
+        assert!(w.on_config_changed("display_style = minimal").is_ok());
+        for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+            let shown = texts(&w, size);
+            assert_eq!(count(&shown, "降雨機率 35%"), 1, "{size:?}");
+            assert_eq!(count(&shown, "100%"), 0, "{size:?}");
+        }
+    }
+
+    /// 明細各有一個圖示，每張卡片不重複，且是繪製端支援的名稱。
+    #[test]
+    fn details_have_one_icon_each() {
+        let mut w = live_widget();
+        assert!(w.on_config_changed("display_style = metrics").is_ok());
+        for size in ALL_SIZES {
+            let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+            let shown = flat_texts(&w.on_render_flat(&ctx));
+            for icon in ["[thermometer]", "[drop]", "[breeze]", "[umbrella]"] {
+                let expected = usize::from(size != WidgetSize::Small2x2 || icon != "[umbrella]");
+                let count = shown.iter().filter(|t| *t == icon).count();
+                assert_eq!(count, expected, "{size:?} {icon}");
+            }
         }
     }
 
@@ -1878,7 +2196,7 @@ mod tests {
             let flat = w.on_render_flat(&ctx);
             let texts = flat_texts(&flat);
             assert!(texts.contains(&"21°".to_string()), "{size:?}");
-            assert!(!texts.iter().any(|t| t.contains("等待資料")), "{texts:?}");
+            assert!(!texts.iter().any(|t| t == "更新中…"), "{texts:?}");
             assert!(!texts.iter().any(|t| t == "已過期"), "{texts:?}");
         }
     }
@@ -1890,7 +2208,7 @@ mod tests {
         let mut w = WeatherWidget::default();
         let t0 = 1_800_000_000_000_u64; // 真實的 UNIX 毫秒時間戳
         // 首次喚醒：發出同步請求並蓋上請求時間
-        assert!(!w.on_wakeup(t0));
+        assert!(w.on_wakeup(t0), "「無資料」換成「更新中…」");
         assert!(w.sync_requested);
         assert_eq!(w.last_request_ms, t0);
 
@@ -2127,7 +2445,7 @@ mod tests {
                 let texts = flat_texts(&w.on_render_flat(&ctx));
                 assert!(texts.contains(&"26°".to_string()), "{style} {size:?}");
                 assert!(
-                    texts.contains(&"最高 —  最低 —".to_string()) || style == "metrics",
+                    texts.contains(&"最高 --  最低 --".to_string()) || style == "metrics",
                     "{style} {size:?}: {texts:?}"
                 );
                 for invented in ["65%", "10 km/h", "多雲時晴", "23°"] {

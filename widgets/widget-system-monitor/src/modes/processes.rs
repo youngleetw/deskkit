@@ -7,8 +7,9 @@ use deskkit_sdk::{
 };
 
 use crate::shared::{
-    LABEL_SIZE, WAITING, caption, card, display_bytes, empty_card, fixed_column, flex_column,
-    format_bytes, format_pair, hero, meter, number, row, split_card, spread, stack, text, title,
+    Blank, LABEL_SIZE, WAITING, caption, card, display_bytes, empty_card, fixed_column,
+    flex_column, format_bytes, format_pair, hero, meter, number, row, split_card, spread, stack,
+    text, title,
 };
 
 /// 處理器用量的警示起點（%）。
@@ -342,7 +343,9 @@ impl Processes {
             {
                 return self.render_wide();
             }
-            return empty_card(Self::heading(sort), WAITING);
+            let rows = if size == WidgetSize::Medium4x2 { 4 } else { 6 };
+            let blank = Blank::Tracks(&[""; 6][..rows]);
+            return empty_card(size, Self::heading(sort), WAITING, blank);
         };
         match (size, self.style) {
             (WidgetSize::Small2x2, Style::List) => {

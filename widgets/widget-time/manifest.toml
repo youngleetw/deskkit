@@ -2,11 +2,11 @@
 id = "com.deskkit.time"
 name = "日期與時間"
 version = "0.1.0"
-min_host_version = "0.7.0"
+min_host_version = "0.10.0"
 wit_version = "0.6.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
-description = "行事曆、時鐘與農曆、倒數日、時間進度，一張卡片隨時切換"
+description = "行事曆、時鐘、倒數日、時間進度，一張卡片隨時切換"
 author = "DeskKit Official"
 accent_color = "#FF9F0A"
 category = "time"
@@ -29,54 +29,58 @@ local_time = true
 [[config]]
 key = "mode"
 label = "顯示內容"
-description = "這張卡片要顯示什麼"
 type = "choice"
 default = "calendar"
-presentation = "dropdown"
+presentation = "tiles"
 
 [[config.options]]
 value = "calendar"
 label = "行事曆"
+picture = "icon:calendar"
 
 [[config.options]]
 value = "clock"
-label = "時鐘與農曆"
+label = "時鐘"
+picture = "icon:clock"
 
 [[config.options]]
 value = "countdown"
 label = "倒數日"
+picture = "icon:hourglass"
 
 [[config.options]]
 value = "progress"
 label = "時間進度"
+picture = "icon:progress"
 
 # ---- 行事曆 ----
 
 [[config]]
 key = "calendar_display_style"
 label = "顯示風格"
-description = "經典雙欄、滿版月曆或今日焦點"
 type = "choice"
 default = "apple_split"
-presentation = "dropdown"
+presentation = "tiles"
 visible_when = { key = "mode", equals = "calendar" }
 
 [[config.options]]
 value = "apple_split"
-label = "經典雙欄"
+label = "日期與行程"
+picture = "date_agenda"
 
 [[config.options]]
 value = "month_grid"
-label = "滿版月曆"
+label = "月曆"
+picture = "month_grid"
 
 [[config.options]]
 value = "lunar_focus"
 label = "今日焦點"
+picture = "date_lunar"
 
 [[config]]
 key = "calendar_show_lunar"
-label = "顯示農曆日期"
-description = "在今天的日期旁顯示農曆月日"
+label = "顯示農曆"
 type = "bool"
 default = "true"
 visible_when = { key = "mode", equals = "calendar" }
@@ -84,7 +88,6 @@ visible_when = { key = "mode", equals = "calendar" }
 [[config]]
 key = "show_events"
 label = "顯示近期行程"
-description = "列出接下來的行程，並在月曆上標出有行程的日子"
 type = "bool"
 default = "true"
 group = "行程"
@@ -97,16 +100,16 @@ description = "Google、Outlook 或 iCloud 行事曆的私人連結（https:// �
 type = "text"
 default = ""
 presentation = "account_source"
-group = "行程"
+group = "account"
 visible_when = { key = "mode", equals = "calendar" }
 
 [[config]]
 key = "google_client_id"
 label = "Google 用戶端 ID"
-description = "在 Google Cloud Console 建立「電腦版應用程式」用戶端後填入（DeskKit 沒有內建）"
+description = "舊版設定保留的值；沒有值時使用 DeskKit 內建的登入"
 type = "text"
 default = ""
-tier = "advanced"
+tier = "internal"
 presentation = "account_source"
 group = "Google 日曆"
 visible_when = { key = "mode", equals = "calendar" }
@@ -114,10 +117,10 @@ visible_when = { key = "mode", equals = "calendar" }
 [[config]]
 key = "google_client_secret"
 label = "Google 用戶端密鑰"
-description = "同一個 Google 用戶端的密鑰（登入後取得的授權會另外加密保存）"
+description = "舊版設定保留的值；沒有值時使用 DeskKit 內建的登入"
 type = "text"
 default = ""
-tier = "advanced"
+tier = "internal"
 presentation = "account_source"
 group = "Google 日曆"
 visible_when = { key = "mode", equals = "calendar" }
@@ -125,10 +128,10 @@ visible_when = { key = "mode", equals = "calendar" }
 [[config]]
 key = "ms_client_id"
 label = "Microsoft 應用程式 ID"
-description = "在 Microsoft Entra 註冊公用用戶端（重新導向 URI 填 http://localhost）後填入"
+description = "舊版設定保留的值；沒有值時使用 DeskKit 內建的登入"
 type = "text"
 default = ""
-tier = "advanced"
+tier = "internal"
 presentation = "account_source"
 group = "Microsoft 365"
 visible_when = { key = "mode", equals = "calendar" }
@@ -138,44 +141,49 @@ visible_when = { key = "mode", equals = "calendar" }
 [[config]]
 key = "clock_display_style"
 label = "顯示風格"
-description = "經典、世界時鐘、極簡大字、農曆、圓形時鐘、指針或純數字"
 type = "choice"
 default = "classic"
-presentation = "dropdown"
+presentation = "tiles"
 visible_when = { key = "mode", equals = "clock" }
 
 [[config.options]]
 value = "classic"
 label = "經典"
+picture = "clock_split"
 
 [[config.options]]
 value = "world_clock"
 label = "世界時鐘"
+picture = "clock_world"
 
 [[config.options]]
 value = "minimal_giant"
-label = "極簡大字"
+label = "大字"
+picture = "clock_large"
 
 [[config.options]]
 value = "editorial_lunar"
 label = "農曆"
+picture = "clock_lunar"
 
 [[config.options]]
 value = "analog_full"
 label = "圓形時鐘"
+picture = "dial_details"
 
 [[config.options]]
 value = "analog_hands"
-label = "指針"
+label = "只有指針"
+picture = "dial"
 
 [[config.options]]
 value = "digits"
-label = "純數字"
+label = "只有數字"
+picture = "digits"
 
 [[config]]
 key = "use_24h"
 label = "24 小時制"
-description = "關閉時以 12 小時制顯示上午、下午"
 type = "bool"
 default = "true"
 visible_when = { key = "mode", equals = "clock" }
@@ -183,15 +191,13 @@ visible_when = { key = "mode", equals = "clock" }
 [[config]]
 key = "show_seconds"
 label = "顯示秒數"
-description = "關閉可節省電力"
 type = "bool"
 default = "false"
 visible_when = { key = "mode", equals = "clock" }
 
 [[config]]
 key = "clock_show_lunar"
-label = "顯示農曆與干支紀年"
-description = "在日期旁顯示農曆日期與生肖"
+label = "顯示農曆"
 type = "bool"
 default = "true"
 visible_when = { key = "mode", equals = "clock" }
@@ -201,7 +207,7 @@ visible_when = { key = "mode", equals = "clock" }
 [[config]]
 key = "title"
 label = "名稱"
-description = "這個日子的名稱，例如「生日」「發表會」；留空時顯示「新年」"
+description = "留空時顯示「新年」"
 type = "text"
 default = ""
 visible_when = { key = "mode", equals = "countdown" }
@@ -209,7 +215,7 @@ visible_when = { key = "mode", equals = "countdown" }
 [[config]]
 key = "target_date"
 label = "日期"
-description = "格式 2027-03-15；留空時倒數到下一個元旦，日子過了則改為正數"
+description = "例如 2027-03-15；留空為下一個元旦"
 type = "text"
 default = ""
 visible_when = { key = "mode", equals = "countdown" }
@@ -217,7 +223,6 @@ visible_when = { key = "mode", equals = "countdown" }
 [[config]]
 key = "repeat_yearly"
 label = "每年重複"
-description = "生日與紀念日：過了之後自動倒數到明年同一天"
 type = "bool"
 default = "false"
 visible_when = { key = "mode", equals = "countdown" }
@@ -225,47 +230,49 @@ visible_when = { key = "mode", equals = "countdown" }
 [[config]]
 key = "countdown_display_style"
 label = "顯示風格"
-description = "大字天數、圓環（隨日子接近而耗盡），或精確到分鐘"
 type = "choice"
 default = "days"
-presentation = "dropdown"
+presentation = "tiles"
 visible_when = { key = "mode", equals = "countdown" }
 
 [[config.options]]
 value = "days"
-label = "大字天數"
+label = "天數"
+picture = "countdown_bar"
 
 [[config.options]]
 value = "ring"
 label = "圓環"
+picture = "countdown_ring"
 
 [[config.options]]
 value = "precise"
-label = "天時分"
+label = "精確到分"
+picture = "countdown_precise"
 
 # ---- 時間進度 ----
 
 [[config]]
 key = "progress_display_style"
 label = "顯示風格"
-description = "進度條或圓環"
 type = "choice"
 default = "bars"
-presentation = "segmented"
+presentation = "tiles"
 visible_when = { key = "mode", equals = "progress" }
 
 [[config.options]]
 value = "bars"
 label = "進度條"
+picture = "progress_bars"
 
 [[config.options]]
 value = "rings"
 label = "圓環"
+picture = "rings_four"
 
 [[config]]
 key = "focus_scope"
-label = "主要範圍"
-description = "以大字呈現的時間範圍"
+label = "大字顯示"
 type = "choice"
 default = "year"
 presentation = "dropdown"
@@ -292,7 +299,6 @@ label = "今年"
 [[config]]
 key = "start_monday"
 label = "一週從週一開始"
-description = "關閉時一週從週日開始"
 type = "bool"
 default = "false"
 visible_when = { key = "mode", any_of = ["calendar", "progress"] }
@@ -343,7 +349,6 @@ visible_when = { key = "mode", equals = "clock" }
 
 [[actions]]
 id = "sync_calendar"
-mirrors_setting = "show_events"
 label = "立即同步行程"
 button_label = "立即同步"
 description = "重新取得訂閱行事曆與已連結帳號的近期行程"
@@ -351,16 +356,14 @@ visible_when = { key = "mode", equals = "calendar" }
 
 [[actions]]
 id = "connect_google"
-mirrors_setting = "google_client_id"
 label = "連結 Google 日曆"
 button_label = "連結帳號"
-description = "用預設瀏覽器登入，允許 DeskKit 讀取你的行程（要先填入 Google 用戶端 ID 與密鑰）"
+description = "用預設瀏覽器登入，允許 DeskKit 讀取你的行程"
 primary = true
 visible_when = { key = "mode", equals = "calendar" }
 
 [[actions]]
 id = "disconnect_google"
-mirrors_setting = "google_client_id"
 label = "中斷 Google 日曆連結"
 button_label = "中斷連結"
 description = "刪除這台電腦上保存的 Google 登入授權"
@@ -368,16 +371,14 @@ visible_when = { key = "mode", equals = "calendar" }
 
 [[actions]]
 id = "connect_microsoft"
-mirrors_setting = "ms_client_id"
 label = "連結 Microsoft 365 行事曆"
 button_label = "連結帳號"
-description = "用預設瀏覽器登入，允許 DeskKit 讀取你的行程（要先填入 Microsoft 應用程式 ID）"
+description = "用預設瀏覽器登入，允許 DeskKit 讀取你的行程"
 primary = true
 visible_when = { key = "mode", equals = "calendar" }
 
 [[actions]]
 id = "disconnect_microsoft"
-mirrors_setting = "ms_client_id"
 label = "中斷 Microsoft 365 連結"
 button_label = "中斷連結"
 description = "刪除這台電腦上保存的 Microsoft 登入授權"

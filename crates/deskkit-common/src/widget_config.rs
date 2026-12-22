@@ -1599,6 +1599,43 @@ visible_when = { key = "mode", any_of = ["a", "b"] }
     }
 
     #[test]
+    fn tiles_accept_any_picture_name_and_keep_older_manifests_unchanged() {
+        let m = manifest(
+            r#"
+[[config]]
+key = "style"
+label = "樣式"
+type = "choice"
+default = "a"
+presentation = "tiles"
+options = [{ value = "a", label = "A", picture = "from_the_future" }, { value = "b", label = "B" }]
+
+[[config]]
+key = "cache"
+label = "內部"
+type = "text"
+tier = "internal"
+
+[[actions]]
+id = "next"
+label = "下一首"
+card_only = true
+"#,
+        );
+        assert_eq!(
+            m.config[0].effective_presentation(),
+            ConfigPresentation::Tiles
+        );
+        assert_eq!(m.config[0].options[0].picture, "from_the_future");
+        assert_eq!(m.config[0].options[1].picture, "");
+        assert_eq!(m.config[1].tier, ConfigTier::Internal);
+        assert!(!m.actions[0].shown_in_manager());
+        let text = toml::to_string(&m).expect("serialize");
+        assert_eq!(text.matches("picture").count(), 1, "{text}");
+        assert_eq!(WidgetManifest::from_toml_str(&text).expect("reparse"), m);
+    }
+
+    #[test]
     fn schema_rejects_mismatched_presentation_and_ambiguous_conditions() {
         let four = "options = [{ value = \"a\", label = \"A\" }, { value = \"b\", label = \"B\" }, { value = \"c\", label = \"C\" }, { value = \"d\", label = \"D\" }]";
         for (rest, needle) in [
@@ -1613,6 +1650,10 @@ visible_when = { key = "mode", any_of = ["a", "b"] }
             (
                 "type = \"number\"\npresentation = \"account_source\"".to_string(),
                 "AccountSource",
+            ),
+            (
+                "type = \"text\"\npresentation = \"tiles\"".to_string(),
+                "Tiles",
             ),
             ("tier = \"expert\"".to_string(), "expert"),
             (
