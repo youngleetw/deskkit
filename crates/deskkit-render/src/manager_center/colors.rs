@@ -25,8 +25,6 @@ pub(super) struct ManagerColors {
     pub(super) hairline: ColorRgba,
     /// 卡片內的分隔線語意色（與 [`Self::hairline`] 同源；命名以表達用途）
     pub(super) separator: ColorRgba,
-    /// 卡片頂部鏡面柔光（向下衰減至透明；高對比為全透明＝不畫）
-    pub(super) surface_top_sheen: ColorRgba,
     /// 卡片外緣陰影髮絲線（高對比為全透明＝不畫）
     pub(super) surface_edge_shadow: ColorRgba,
     pub(super) text_primary: ColorRgba,
@@ -51,8 +49,6 @@ pub(super) struct ManagerColors {
     pub(super) accent_ui: ColorRgba,
     pub(super) control_bg: ColorRgba,
     pub(super) control_hover: ColorRgba,
-    /// 按鈕頂緣微高光（1 DIP 亮線，模擬上方光源；高對比為全透明）
-    pub(super) button_top_highlight: ColorRgba,
     pub(super) control_border: ColorRgba,
     /// 控制項下緣的接觸陰影（淺色主題才有）
     pub(super) control_shadow: ColorRgba,
@@ -178,7 +174,6 @@ impl ManagerColors {
             card_border: p.window_text,
             hairline: p.window_text,
             separator: p.window_text,
-            surface_top_sheen: ColorRgba::new(0.0, 0.0, 0.0, 0.0),
             surface_edge_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.0),
             text_primary: p.window_text,
             text_secondary: p.window_text,
@@ -197,7 +192,6 @@ impl ManagerColors {
             accent_ui: p.highlight,
             control_bg: p.window,
             control_hover: p.window,
-            button_top_highlight: ColorRgba::new(1.0, 1.0, 1.0, 0.0),
             control_border: p.button_text,
             control_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.0),
             danger_text: p.window_text,
@@ -339,7 +333,6 @@ impl ManagerColors {
                 card_border: pal.surface_border,
                 hairline: pal.separator,
                 separator: pal.separator,
-                surface_top_sheen: pal.surface_top_sheen,
                 surface_edge_shadow: pal.surface_edge_shadow,
                 text_primary: pal.text_primary,
                 text_secondary: pal.text_secondary,
@@ -358,7 +351,6 @@ impl ManagerColors {
                 accent_ui: pal.accent,
                 control_bg: ColorRgba::new(1.0, 1.0, 1.0, 1.0),
                 control_hover: ColorRgba::new(0.965, 0.965, 0.965, 1.0),
-                button_top_highlight: ColorRgba::new(1.0, 1.0, 1.0, 0.50),
                 control_border: ColorRgba::new(0.0, 0.0, 0.0, 0.11),
                 control_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.10),
                 danger_text: pal.resolve_text_semantic(SemanticColor::Danger),
@@ -380,7 +372,6 @@ impl ManagerColors {
                 card_border: pal.surface_border,
                 hairline: pal.separator,
                 separator: pal.separator,
-                surface_top_sheen: pal.surface_top_sheen,
                 surface_edge_shadow: pal.surface_edge_shadow,
                 text_primary: pal.text_primary,
                 text_secondary: pal.text_secondary,
@@ -399,7 +390,6 @@ impl ManagerColors {
                 accent_ui: pal.accent,
                 control_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.10),
                 control_hover: ColorRgba::new(1.0, 1.0, 1.0, 0.16),
-                button_top_highlight: ColorRgba::new(1.0, 1.0, 1.0, 0.14),
                 control_border: ColorRgba::new(1.0, 1.0, 1.0, 0.04),
                 control_shadow: ColorRgba::new(0.0, 0.0, 0.0, 0.0),
                 danger_text: pal.danger,
@@ -423,4 +413,19 @@ thread_local! {
     /// [`ManagerColors::for_theme`] 的單格快取。
     static COLORS_CACHE: std::cell::Cell<Option<(ColorsKey, ManagerColors)>> =
         const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reduced_transparency_keeps_the_manager_chrome_opaque() {
+        for theme in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted] {
+            let c = ManagerColors::base_for_theme(theme, false);
+            for solid in [c.window_bg, c.sidebar_bg, c.sheet_bg] {
+                assert!((solid.a - 1.0).abs() < f32::EPSILON, "{theme:?}");
+            }
+        }
+    }
 }

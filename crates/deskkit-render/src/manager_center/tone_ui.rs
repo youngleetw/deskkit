@@ -1,9 +1,10 @@
-//! Apple 風格「小工具色調自訂」控制項（精選色盤、色相光譜滑桿、著色強度滑桿、玻璃不透明度滑桿與即時預覽）。
+//! Apple 風格「小工具色調自訂」控制項（精選色盤、色相光譜滑桿、著色強度與玻璃不透明度滑桿、材質與邊框分段控制、強調色覆寫與即時預覽）。
 //!
 //! 同時支援「外觀與螢幕」全域色調與單一小工具設定頁的色調覆寫；支援滑鼠拖曳、鍵盤微調與無障礙聚焦。
 
 #![allow(unsafe_code)]
 
+use deskkit_common::tone::{BorderStrength, MaterialStyle};
 use deskkit_common::{
     ColorRgba, TINT_SWATCHES, ThemeMode, WidgetToneConfig, concentric_radius, font_display_name,
     hsl_to_rgba, sanitize_font_family,
@@ -33,6 +34,9 @@ use super::{
 use crate::RenderError;
 use crate::theme::ThemePalette;
 use crate::typography::FontSystem;
+
+/// 完整色調控制區（色盤、三條著色滑桿、材質、邊框與強調色）的高度。
+const TONE_ROWS_H: f32 = SWATCH_ROW_H + SLIDER_ROW_H * 4.0 + ROW_H * 2.0;
 
 /// 滑桿軌道寬度（DIP）：4 DIP 網格的 54 倍。
 const SLIDER_TRACK_W: f32 = 216.0;
@@ -88,44 +92,91 @@ pub unsafe fn paint_global_tone_group(
             return Ok(y + ROW_H_CAPTION);
         }
 
-        let card_h = SWATCH_ROW_H + SLIDER_ROW_H * 3.0 + PREVIEW_ROW_H;
+        let card_h = TONE_ROWS_H + PREVIEW_ROW_H;
         page.card(y, card_h)?;
 
         let tone = ui.widget_tone;
-        let mut cy = y;
-        paint_swatch_row(page, ui, ToneTarget::Global, tone, cy)?;
-        cy += SWATCH_ROW_H;
-        page.divider(cy)?;
-
-        paint_slider_row(page, ui, ToneTarget::Global, ToneSliderKind::Hue, tone, cy)?;
-        cy += SLIDER_ROW_H;
-        page.divider(cy)?;
-
-        paint_slider_row(
-            page,
-            ui,
-            ToneTarget::Global,
-            ToneSliderKind::Strength,
-            tone,
-            cy,
-        )?;
-        cy += SLIDER_ROW_H;
-        page.divider(cy)?;
-
-        paint_slider_row(
-            page,
-            ui,
-            ToneTarget::Global,
-            ToneSliderKind::Opacity,
-            tone,
-            cy,
-        )?;
-        cy += SLIDER_ROW_H;
+        let cy = paint_tone_rows(page, ui, ToneTarget::Global, tone, y)?;
         page.divider(cy)?;
 
         paint_live_preview_row(page, ui, tone, cy)?;
         Ok(y + card_h)
     }
+}
+
+/// 繪製完整色調控制區（全域與個別覆寫共用），回傳底端的 Y 座標。
+unsafe fn paint_tone_rows(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    target: ToneTarget,
+    tone: WidgetToneConfig,
+    y: f32,
+) -> Result<f32, RenderError> {
+    // SAFETY: 呼叫端確保位於有效 Direct2D 繪製階段。
+    unsafe {
+        paint_swatch_row(page, ui, target, tone, y)?;
+        let mut cy = y + SWATCH_ROW_H;
+        for kind in [
+            ToneSliderKind::Hue,
+            ToneSliderKind::Strength,
+            ToneSliderKind::Opacity,
+        ] {
+            page.divider(cy)?;
+            paint_slider_row(page, ui, target, kind, tone, cy)?;
+            cy += SLIDER_ROW_H;
+        }
+        page.divider(cy)?;
+        paint_option_row(
+            page,
+            ui,
+            target,
+            ToneSliderKind::Material,
+            &MaterialStyle::ALL.map(MaterialStyle::label),
+            tone.material.index(),
+            cy,
+        )?;
+        cy += ROW_H;
+        page.divider(cy)?;
+        paint_option_row(
+            page,
+            ui,
+            target,
+            ToneSliderKind::Border,
+            &BorderStrength::ALL.map(BorderStrength::label),
+            tone.border.index(),
+            cy,
+        )?;
+        cy += ROW_H;
+        page.divider(cy)?;
+        paint_slider_row(page, ui, target, ToneSliderKind::Accent, tone, cy)?;
+        Ok(cy + SLIDER_ROW_H)
+    }
+}
+
+/// 繪製離散選項列（分段控制）。整段控制項登記為一個滑桿命中區：點選、拖曳、方向鍵與 UIA 數值
+/// 都走 [`ToneSliderKind`] 的既有流程。
+unsafe fn paint_option_row(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    target: ToneTarget,
+    kind: ToneSliderKind,
+    labels: &[&str],
+    selected: u8,
+    y: f32,
+) -> Result<(), RenderError> {
+    let id = HitId::ToneSlider(target, kind);
+    let anim = ui.spring_value(&format!("tone_opt:{id:?}"), f32::from(selected));
+    // SAFETY: 呼叫端確保位於有效 Direct2D 繪製階段。
+    let zones = unsafe { page.choice_row(y, kind.label(), labels, anim, 0.0)? };
+    if let (Some(first), Some(last)) = (zones.first(), zones.last()) {
+        let rect = D2D_RECT_F {
+            right: last.right,
+            ..*first
+        };
+        ui.slider_tracks.insert((target, kind), rect);
+        ui.hits.push(HitZone { id, rect });
+    }
+    Ok(())
 }
 
 /// 繪製單一小工具設定頁的「卡片外觀」內容本體（色調覆寫 + 字型覆寫 + 區塊內即時預覽，對應 B3）。
@@ -168,7 +219,7 @@ pub unsafe fn paint_widget_appearance_body(
     let tone_section_h = if ui.system_high_contrast {
         ROW_H_CAPTION
     } else if tone_custom {
-        ROW_H + SWATCH_ROW_H + SLIDER_ROW_H * 3.0
+        ROW_H + TONE_ROWS_H
     } else {
         ROW_H
     };
@@ -223,31 +274,7 @@ pub unsafe fn paint_widget_appearance_body(
             if tone_custom {
                 let target = ToneTarget::Widget(w_idx);
                 page.divider(cur_y)?;
-                paint_swatch_row(page, ui, target, effective_tone, cur_y)?;
-                cur_y += SWATCH_ROW_H;
-                page.divider(cur_y)?;
-                paint_slider_row(page, ui, target, ToneSliderKind::Hue, effective_tone, cur_y)?;
-                cur_y += SLIDER_ROW_H;
-                page.divider(cur_y)?;
-                paint_slider_row(
-                    page,
-                    ui,
-                    target,
-                    ToneSliderKind::Strength,
-                    effective_tone,
-                    cur_y,
-                )?;
-                cur_y += SLIDER_ROW_H;
-                page.divider(cur_y)?;
-                paint_slider_row(
-                    page,
-                    ui,
-                    target,
-                    ToneSliderKind::Opacity,
-                    effective_tone,
-                    cur_y,
-                )?;
-                cur_y += SLIDER_ROW_H;
+                cur_y = paint_tone_rows(page, ui, target, effective_tone, cur_y)?;
             }
         }
 
@@ -661,9 +688,14 @@ unsafe fn draw_slider_thumb(
         ctx.FillEllipse(&raw const thumb, &solid(ctx, knob_col)?);
         ctx.DrawEllipse(&raw const thumb, &solid(ctx, rim_col)?, 0.8, None);
 
-        if matches!(kind, ToneSliderKind::Hue) {
+        if matches!(kind, ToneSliderKind::Hue | ToneSliderKind::Accent) {
             let s = tone.sanitized();
-            let hue_dot_col = if !s.enabled || s.strength_pct == 0 {
+            let hue_dot_col = if matches!(kind, ToneSliderKind::Accent) {
+                s.accent_hue_deg
+                    .map_or(ColorRgba::new(0.62, 0.63, 0.67, 0.85), |h| {
+                        hsl_to_rgba(f32::from(h), 0.78, 0.54, 1.0)
+                    })
+            } else if !s.enabled || s.strength_pct == 0 {
                 ColorRgba::new(0.62, 0.63, 0.67, 0.85)
             } else {
                 hsl_to_rgba(
@@ -753,9 +785,12 @@ unsafe fn paint_slider_row(
     let hue_idle = matches!(kind, ToneSliderKind::Hue)
         && !(tone.enabled && !tone.is_frost_white() && !tone.is_graphite())
         && !is_hovered;
+    let accent_idle =
+        matches!(kind, ToneSliderKind::Accent) && tone.accent_hue_deg.is_none() && !is_hovered;
     // 整列停用（色相無作用，或未著色時的著色強度）：標籤、圓鈕與讀數一起變淡
-    let row_muted =
-        hue_idle || (matches!(kind, ToneSliderKind::Strength) && !tone.enabled && !is_hovered);
+    let row_muted = hue_idle
+        || accent_idle
+        || (matches!(kind, ToneSliderKind::Strength) && !tone.enabled && !is_hovered);
 
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
@@ -798,6 +833,21 @@ unsafe fn paint_slider_row(
                     HueTrackState::Muted
                 },
             )?,
+            ToneSliderKind::Accent => draw_hue_spectrum_track(
+                ctx,
+                track_rect,
+                track_r,
+                dark_ui,
+                if tone.accent_hue_deg.is_some() {
+                    HueTrackState::Active
+                } else if accent_idle {
+                    HueTrackState::Idle
+                } else {
+                    HueTrackState::Muted
+                },
+            )?,
+            // 離散選項由 `paint_option_row` 以分段控制繪製，不會走到滑桿列
+            ToneSliderKind::Material | ToneSliderKind::Border => return Ok(()),
             ToneSliderKind::Strength => {
                 let rr = D2D1_ROUNDED_RECT {
                     rect: track_rect,
@@ -1121,23 +1171,6 @@ unsafe fn draw_mini_preview_card(
             radiusY: mini_radius,
         };
         ctx.FillRoundedRectangle(&raw const mini_rr, &solid(ctx, card_pal.surface_bg)?);
-        if card_pal.button_top_highlight.a > 0.01 {
-            // 頂高光語彙（Quiet Glass `button_top_highlight`）：內嵌 0，同心半徑等於外層 mini
-            let sheen_rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: mini.left,
-                    top: mini.top,
-                    right: mini.right,
-                    bottom: mini.top + (mini.bottom - mini.top) * 0.5,
-                },
-                radiusX: concentric_radius(mini_radius, 0.0),
-                radiusY: concentric_radius(mini_radius, 0.0),
-            };
-            ctx.FillRoundedRectangle(
-                &raw const sheen_rr,
-                &solid(ctx, card_pal.button_top_highlight)?,
-            );
-        }
         stroke_inset_rounded(ctx, mini, mini_radius, card_pal.surface_border, 1.0)?;
 
         let center = Vector2 {

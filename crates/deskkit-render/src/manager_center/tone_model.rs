@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+use deskkit_common::tone::{BorderStrength, MaterialStyle};
 use deskkit_common::{
     DEFAULT_CARD_OPACITY_PCT, DEFAULT_TINT_SATURATION_PCT, MIN_CARD_OPACITY_PCT, TINT_SWATCHES,
     WidgetToneConfig,
@@ -18,7 +19,7 @@ pub enum ToneTarget {
     Widget(usize),
 }
 
-/// 色調滑桿種類。
+/// 色調控制項種類（材質與邊框以分段控制呈現，但共用滑桿的命中、鍵盤與 UIA 數值流程）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToneSliderKind {
     /// 色相角（0°..=360°）
@@ -27,6 +28,41 @@ pub enum ToneSliderKind {
     Strength,
     /// 卡片玻璃不透明度（18%..=100%）
     Opacity,
+    /// 材質風格（離散選項）
+    Material,
+    /// 邊框強度（離散選項）
+    Border,
+    /// 強調色色相覆寫（0 = 跟隨主題）
+    Accent,
+}
+
+/// 由軌道比例取得離散選項索引（每個選項等寬）。
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn index_from_ratio(ratio: f32, count: usize) -> usize {
+    ((ratio.clamp(0.0, 1.0) * count as f32) as usize).min(count.saturating_sub(1))
+}
+
+/// 依數值（四捨五入後的索引）取得選項，超出範圍時收斂至端點。
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn option_at<T: Copy>(all: &[T], value: f64, fallback: T) -> T {
+    let last = all.len().saturating_sub(1);
+    let idx = value.clamp(0.0, last as f64).round() as usize;
+    all.get(idx).copied().unwrap_or(fallback)
+}
+
+/// 0 度代表取消覆寫。
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn accent_from_degrees(deg: f64) -> Option<u16> {
+    let deg = deg.clamp(0.0, 360.0).round() as u16;
+    (deg > 0).then_some(deg)
 }
 
 impl ToneSliderKind {
@@ -37,6 +73,9 @@ impl ToneSliderKind {
             Self::Hue => "色相",
             Self::Strength => "著色強度",
             Self::Opacity => "玻璃不透明度",
+            Self::Material => "材質",
+            Self::Border => "邊框",
+            Self::Accent => "強調色",
         }
     }
 
@@ -47,6 +86,9 @@ impl ToneSliderKind {
             Self::Hue => "hue",
             Self::Strength => "strength",
             Self::Opacity => "opacity",
+            Self::Material => "material",
+            Self::Border => "border",
+            Self::Accent => "accent",
         }
     }
 
@@ -62,6 +104,13 @@ impl ToneSliderKind {
                 (f32::from(s.opacity_pct.saturating_sub(MIN_CARD_OPACITY_PCT)) / span)
                     .clamp(0.0, 1.0)
             }
+            #[allow(clippy::cast_precision_loss)]
+            Self::Material => {
+                (f32::from(s.material.index()) + 0.5) / MaterialStyle::ALL.len() as f32
+            }
+            #[allow(clippy::cast_precision_loss)]
+            Self::Border => (f32::from(s.border.index()) + 0.5) / BorderStrength::ALL.len() as f32,
+            Self::Accent => f32::from(s.accent_hue_deg.unwrap_or(0)) / 360.0,
         }
     }
 
@@ -79,6 +128,11 @@ impl ToneSliderKind {
             }
             Self::Strength => format!("{}%", s.strength_pct),
             Self::Opacity => format!("{}%", s.opacity_pct),
+            Self::Material => s.material.label().to_string(),
+            Self::Border => s.border.label().to_string(),
+            Self::Accent => s
+                .accent_hue_deg
+                .map_or_else(|| "跟隨".to_string(), |h| format!("{h}°")),
         }
     }
 
@@ -93,6 +147,15 @@ impl ToneSliderKind {
                 f64::from(s.opacity_pct),
                 f64::from(MIN_CARD_OPACITY_PCT),
                 100.0,
+                5.0,
+                15.0,
+            ),
+            Self::Material => (f64::from(s.material.index()), 0.0, 3.0, 1.0, 1.0),
+            Self::Border => (f64::from(s.border.index()), 0.0, 2.0, 1.0, 1.0),
+            Self::Accent => (
+                f64::from(s.accent_hue_deg.unwrap_or(0)),
+                0.0,
+                360.0,
                 5.0,
                 15.0,
             ),
@@ -124,6 +187,11 @@ impl ToneSliderKind {
                 let pct = value.clamp(f64::from(MIN_CARD_OPACITY_PCT), 100.0).round() as u8;
                 next.opacity_pct = pct;
             }
+            Self::Material => {
+                next.material = option_at(&MaterialStyle::ALL, value, next.material);
+            }
+            Self::Border => next.border = option_at(&BorderStrength::ALL, value, next.border),
+            Self::Accent => next.accent_hue_deg = accent_from_degrees(value),
         }
         next.sanitized()
     }
@@ -173,6 +241,15 @@ pub fn apply_slider_ratio(
             let span = f32::from(100 - MIN_CARD_OPACITY_PCT);
             next.opacity_pct = MIN_CARD_OPACITY_PCT + (r * span).round() as u8;
         }
+        ToneSliderKind::Material => {
+            next.material = MaterialStyle::ALL[index_from_ratio(r, MaterialStyle::ALL.len())];
+        }
+        ToneSliderKind::Border => {
+            next.border = BorderStrength::ALL[index_from_ratio(r, BorderStrength::ALL.len())];
+        }
+        ToneSliderKind::Accent => {
+            next.accent_hue_deg = accent_from_degrees(f64::from(r) * 360.0);
+        }
     }
     next.sanitized()
 }
@@ -203,6 +280,19 @@ pub fn step_slider(tone: WidgetToneConfig, kind: ToneSliderKind, delta: i32) -> 
                 (i32::from(next.opacity_pct) + delta).clamp(i32::from(MIN_CARD_OPACITY_PCT), 100);
             next.opacity_pct = u8::try_from(v).unwrap_or(DEFAULT_CARD_OPACITY_PCT);
         }
+        // 離散選項：不論步距大小一次只移動一格
+        ToneSliderKind::Material => {
+            let v = i32::from(next.material.index()) + delta.signum();
+            next.material = option_at(&MaterialStyle::ALL, f64::from(v), next.material);
+        }
+        ToneSliderKind::Border => {
+            let v = i32::from(next.border.index()) + delta.signum();
+            next.border = option_at(&BorderStrength::ALL, f64::from(v), next.border);
+        }
+        ToneSliderKind::Accent => {
+            let v = i32::from(next.accent_hue_deg.unwrap_or(0)) + delta;
+            next.accent_hue_deg = accent_from_degrees(f64::from(v));
+        }
     }
     next.sanitized()
 }
@@ -214,25 +304,36 @@ pub fn tone_summary_text(tone: WidgetToneConfig) -> String {
     if s.is_neutral() {
         return "目前維持外觀預設色調與不透明度".to_string();
     }
-    let color_label = match s.matched_swatch() {
-        Some(0) => "原色".to_string(),
-        Some(idx) => TINT_SWATCHES
-            .get(idx)
-            .map_or_else(|| format!("色相 {}°", s.hue_deg), |sw| sw.name.to_string()),
-        None => format!("自訂 {}°", s.hue_deg),
-    };
-    let opacity_text = if s.is_liquid_glass() {
-        format!("動態全玻璃 {}%", s.opacity_pct)
-    } else {
-        format!("不透明度 {}%", s.opacity_pct)
-    };
-    if !s.enabled || s.strength_pct == 0 {
-        format!("原色 · {opacity_text}")
-    } else if s.opacity_pct == DEFAULT_CARD_OPACITY_PCT {
-        format!("{color_label} · 強度 {}%", s.strength_pct)
-    } else {
-        format!("{color_label} · 強度 {}% · {opacity_text}", s.strength_pct)
+    let mut parts = Vec::new();
+    if s.material != MaterialStyle::default() {
+        parts.push(format!("{}材質", s.material.label()));
     }
+    if s.enabled && s.strength_pct > 0 {
+        let color_label = match s.matched_swatch() {
+            Some(0) => "原色".to_string(),
+            Some(idx) => TINT_SWATCHES
+                .get(idx)
+                .map_or_else(|| format!("色相 {}°", s.hue_deg), |sw| sw.name.to_string()),
+            None => format!("自訂 {}°", s.hue_deg),
+        };
+        parts.push(format!("{color_label} · 強度 {}%", s.strength_pct));
+    } else {
+        parts.push("原色".to_string());
+    }
+    if s.is_liquid_glass() {
+        parts.push(format!("動態全玻璃 {}%", s.opacity_pct));
+    } else if s.opacity_pct != DEFAULT_CARD_OPACITY_PCT {
+        parts.push(format!("不透明度 {}%", s.opacity_pct));
+    }
+    match s.border {
+        BorderStrength::None => parts.push("無邊框".to_string()),
+        BorderStrength::Hairline => parts.push("極細邊框".to_string()),
+        BorderStrength::Standard => {}
+    }
+    if let Some(h) = s.accent_hue_deg {
+        parts.push(format!("強調色 {h}°"));
+    }
+    parts.join(" · ")
 }
 
 #[cfg(test)]
@@ -270,6 +371,7 @@ mod tests {
             strength_pct: 85,
             opacity_pct: 64,
             frost_white: false,
+            ..WidgetToneConfig::default()
         };
         let next = apply_slider_ratio(preserved, ToneSliderKind::Hue, 0.25);
         assert!(next.enabled);
@@ -310,5 +412,47 @@ mod tests {
         // 20 DIP 圓點 + 兩側 (1.0 gap + 2.0 ring) = 26.0 DIP，嚴格小於 28.0 DIP 中心距
         let outer_diameter = SWATCH_DIAMETER + 2.0 * (1.0 + 2.0);
         assert!(outer_diameter < SWATCH_PITCH);
+    }
+
+    #[test]
+    fn material_border_and_accent_share_the_slider_input_paths() {
+        let base = WidgetToneConfig::default();
+        // 滑鼠：每個分段的中央都選到該分段
+        for m in MaterialStyle::ALL {
+            let want = WidgetToneConfig {
+                material: m,
+                ..base
+            };
+            let kind = ToneSliderKind::Material;
+            assert_eq!(apply_slider_ratio(base, kind, kind.normalized(want)), want);
+            assert_eq!(kind.apply_numeric_value(base, f64::from(m.index())), want);
+        }
+        for b in BorderStrength::ALL {
+            let want = WidgetToneConfig { border: b, ..base };
+            let kind = ToneSliderKind::Border;
+            assert_eq!(apply_slider_ratio(base, kind, kind.normalized(want)), want);
+            assert_eq!(kind.apply_numeric_value(base, f64::from(b.index())), want);
+        }
+        // 鍵盤：步距 5／15 對離散選項都只移動一格，端點不越界
+        let one = step_slider(base, ToneSliderKind::Material, 5);
+        assert_eq!(one.material, MaterialStyle::MatteSolid);
+        assert_eq!(step_slider(one, ToneSliderKind::Material, -15), base);
+        assert_eq!(step_slider(base, ToneSliderKind::Material, -5), base);
+        assert_eq!(step_slider(base, ToneSliderKind::Border, 5), base);
+        // 強調色：最左端為跟隨主題，且不會開啟卡面著色
+        let accent = apply_slider_ratio(base, ToneSliderKind::Accent, 0.5);
+        assert_eq!(accent.accent_hue_deg, Some(180));
+        assert!(!accent.enabled);
+        assert_eq!(
+            apply_slider_ratio(accent, ToneSliderKind::Accent, 0.0),
+            base
+        );
+        assert_eq!(
+            tone_summary_text(WidgetToneConfig {
+                border: BorderStrength::None,
+                ..one
+            }),
+            "霧面材質 · 原色 · 無邊框"
+        );
     }
 }

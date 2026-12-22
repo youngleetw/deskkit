@@ -13,8 +13,23 @@ pub const CARD_PADDING_DIP: f32 = 16.0;
 /// 緊湊型卡片內邊距（DIP，適用於 `2x2` 等精簡尺寸）。
 pub const CARD_PADDING_COMPACT_DIP: f32 = 16.0;
 
-/// 舒展型卡片內邊距（DIP，適用於 `4x2` / `4x4` / `6x4` 寬鬆呼吸版面）。
-pub const CARD_PADDING_RELAXED_DIP: f32 = 20.0;
+/// 舒展型卡片內邊距（DIP，適用於 `4x2` / `4x4` / `6x4` 寬鬆呼吸版面；標準內距範圍 16–18 的上限）。
+pub const CARD_PADDING_RELAXED_DIP: f32 = 18.0;
+
+/// 正文字級下限（DIP）。
+pub const FONT_BODY_MIN_DIP: f32 = 13.0;
+
+/// 次要資訊字級下限（DIP）。
+pub const FONT_SECONDARY_MIN_DIP: f32 = 12.0;
+
+/// 輔助標註字級下限（DIP）；小工具內任何文字都不得小於此值。
+pub const FONT_CAPTION_MIN_DIP: f32 = 11.5;
+
+/// 暗色卡面次要文字的不透明度下限。
+pub const DARK_TEXT_SECONDARY_MIN_ALPHA: f32 = 0.68;
+
+/// 暗色卡面第三級文字的不透明度下限。
+pub const DARK_TEXT_TERTIARY_MIN_ALPHA: f32 = 0.48;
 
 /// 緊密子項目間距（DIP，1×4px）。
 pub const CARD_GAP_TIGHT_DIP: f32 = 4.0;
