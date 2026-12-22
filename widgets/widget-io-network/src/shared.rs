@@ -2,12 +2,14 @@
 //!
 //! 版面規則：走勢圖旁的欄位一律固定寬度，或與走勢圖同以比例分寬，數值長短不會推動圖形。
 
+use std::collections::VecDeque;
+
 use deskkit_sdk::{
     CARD_GAP_COMPACT_DIP, FONT_BODY_MIN_DIP, FONT_CAPTION_MIN_DIP, FONT_SECONDARY_MIN_DIP,
-    RingBuffer, SemanticColor, UiNode,
+    SemanticColor, UiNode,
 };
 
-/// 走勢視窗的樣本數（每秒一筆，共 60 秒）。
+/// 走勢視窗的長度（秒，每秒一格）。
 pub const HISTORY_LEN: usize = 60;
 /// 4×2 走勢圖左側數據欄的寬度 (DIP)：放得下 34 DIP 的四字元速率與單位。
 pub const SIDE_WIDTH: f32 = 128.0;
@@ -113,44 +115,83 @@ impl Rate {
     }
 }
 
-/// 兩個方向的 60 秒速率歷史。
+/// 時鐘小幅回撥（校時）時仍併入目前這一秒的容許秒數；超過視為時間重設。
+const CLOCK_STEP_TOLERANCE_SECS: u64 = 5;
+
+/// 兩個方向最近 60 秒的速率歷史：每秒一格，與批次到達的頻率無關。
 #[derive(Debug, Default)]
 pub struct FlowHistory {
-    inbound: RingBuffer<f32, HISTORY_LEN>,
-    outbound: RingBuffer<f32, HISTORY_LEN>,
+    /// 每格為（讀取／下載、寫入／上傳）在該秒內的最高速率
+    slots: VecDeque<(f32, f32)>,
+    /// 最後一格的時間（Unix 秒）
+    last_sec: u64,
 }
 
 impl FlowHistory {
-    /// 記錄一秒的速率。
+    /// 記錄一筆速率；走勢圖形狀因此改變時回傳 `true`。
+    ///
+    /// 遙測速率是自上次採樣以來的平均值，所以中間缺漏的秒數以這一筆補上；
+    /// 缺漏達整個視窗時重新開始。
     #[allow(clippy::cast_precision_loss)]
-    pub fn push(&mut self, inbound: u64, outbound: u64) {
-        self.inbound.push(inbound as f32);
-        self.outbound.push(outbound as f32);
+    pub fn record(&mut self, timestamp_ms: u64, inbound: u64, outbound: u64) -> bool {
+        let sec = timestamp_ms / 1000;
+        let value = (inbound as f32, outbound as f32);
+        let elapsed = sec.saturating_sub(self.last_sec);
+        if elapsed >= HISTORY_LEN as u64 || self.last_sec > sec + CLOCK_STEP_TOLERANCE_SECS {
+            self.slots.clear();
+        } else if elapsed == 0 {
+            if let Some(slot) = self.slots.back_mut() {
+                let raised = (slot.0.max(value.0), slot.1.max(value.1));
+                return std::mem::replace(slot, raised) != raised;
+            }
+        }
+        let was_flat = self.slots.len() > 1 && self.is_flat();
+        let missing = if self.slots.is_empty() { 1 } else { elapsed };
+        for _ in 0..missing {
+            if self.slots.len() == HISTORY_LEN {
+                self.slots.pop_front();
+            }
+            self.slots.push_back(value);
+        }
+        self.last_sec = sec;
+        !(was_flat && self.is_flat())
     }
 
-    /// 已記錄的樣本數。
+    /// 清空歷史。
+    pub fn clear(&mut self) {
+        self.slots.clear();
+    }
+
+    /// 已涵蓋的秒數。
+    #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.inbound.len()
+        self.slots.len()
+    }
+
+    /// 兩條線都是水平線：再推進一格畫面也不會變。
+    fn is_flat(&self) -> bool {
+        self.slots
+            .front()
+            .is_none_or(|first| self.slots.iter().all(|slot| slot == first))
     }
 
     fn max(&self) -> f32 {
-        self.inbound
+        self.slots
             .iter()
-            .chain(self.outbound.iter())
-            .fold(0.0_f32, f32::max)
+            .fold(0.0_f32, |acc, slot| acc.max(slot.0).max(slot.1))
     }
 
     /// 視窗內兩個方向的最大速率，也就是走勢圖頂端代表的速率；尚無資料時為 `None`。
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn peak(&self) -> Option<u64> {
-        (self.len() > 0).then(|| self.max().round() as u64)
+        (!self.slots.is_empty()).then(|| self.max().round() as u64)
     }
 
     /// 雙線走勢圖：主線為讀取／下載，次線為寫入／上傳。
     pub fn chart(&self) -> UiNode {
         UiNode::Sparkline {
-            points: self.inbound.to_ordered_vec(),
-            secondary: Some(self.outbound.to_ordered_vec()),
+            points: self.slots.iter().map(|slot| slot.0).collect(),
+            secondary: Some(self.slots.iter().map(|slot| slot.1).collect()),
             auto_scale: true,
             color: SemanticColor::Accent,
         }
@@ -161,16 +202,20 @@ impl FlowHistory {
     pub fn lane_charts(&self) -> [UiNode; 2] {
         // 頂端保留 15% 留白，與引擎自動縮放一致
         let top = (self.max() * 1.15).max(0.001);
-        [
-            (&self.inbound, SemanticColor::Accent),
-            (&self.outbound, SemanticColor::Success),
-        ]
-        .map(|(history, color)| UiNode::Sparkline {
-            points: history.iter().map(|v| (v / top).clamp(0.0, 1.0)).collect(),
+        let lane = |pick: fn(&(f32, f32)) -> f32, color| UiNode::Sparkline {
+            points: self
+                .slots
+                .iter()
+                .map(|slot| (pick(slot) / top).clamp(0.0, 1.0))
+                .collect(),
             secondary: None,
             auto_scale: false,
             color,
-        })
+        };
+        [
+            lane(|slot| slot.0, SemanticColor::Accent),
+            lane(|slot| slot.1, SemanticColor::Success),
+        ]
     }
 }
 
@@ -262,6 +307,21 @@ pub fn detail_row(label: &str, value: impl Into<String>) -> UiNode {
             },
         ],
     )
+}
+
+/// 等寬統計格：標籤在上、數值在下；`trailing` 為緊接數值的按鈕。
+pub fn stat_cell(label: &str, value: impl Into<String>, trailing: Option<UiNode>) -> UiNode {
+    let mut line = vec![UiNode::Text {
+        content: value.into(),
+        size: 15.0,
+        weight: 600,
+        color: SemanticColor::Primary,
+        tabular_nums: true,
+        ellipsis: false,
+    }];
+    line.extend(trailing);
+    line.push(UiNode::Spacer);
+    column(2.0, vec![secondary(label), row(CARD_GAP_COMPACT_DIP, line)]).with_flex_share(1.0)
 }
 
 /// 大數字與單位：單位約 0.45 倍字級，貼齊數字基線。

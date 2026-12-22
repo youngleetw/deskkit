@@ -10,13 +10,13 @@ use deskkit_sdk::{
 
 use crate::shared::{
     SIDE_WIDTH, WIDE_SIDE_WIDTH, big_number, colored, column, detail_row, header, note, row,
-    secondary, title,
+    secondary, stat_cell, title,
 };
 
 const USED: &str = "已使用";
 const FREE: &str = "可用";
-/// 磁碟分段連續缺席幾次後標記「無法取得」（宿主約每秒推送一次）。
-const DEGRADED_MISSING_STREAK: u32 = 3;
+/// 磁碟分段持續缺席多久後標記「無法取得」。
+const DEGRADED_AFTER_MS: u64 = 3_000;
 /// 2×2 卡片選定的磁碟（掛載點）在 KV 中的鍵；重新啟動後每個實例仍顯示各自的磁碟。
 const SELECTED_DRIVE_KEY: &str = "disk_space_drive";
 
@@ -38,7 +38,10 @@ pub struct DiskSpace {
     style: Style,
     /// 收過至少一次磁碟分段：區分「載入中」與「真的沒有磁碟」
     seen: bool,
-    missing_streak: u32,
+    /// 磁碟分段開始缺席的時間
+    missing_since_ms: Option<u64>,
+    /// 缺席已久，卡面標示「無法取得資料」
+    degraded: bool,
 }
 
 /// 容量文字：二進位換算、依 Windows 慣例標示 `GB`／`TB`。
@@ -175,32 +178,44 @@ impl DiskSpace {
         }
     }
 
+    /// 切換到這個模式：清空即時資料，等待宿主重新採集；選定的磁碟保留。
+    pub fn reset_live(&mut self) {
+        self.volumes.clear();
+        self.seen = false;
+        self.missing_since_ms = None;
+        self.degraded = false;
+    }
+
     /// 接收磁碟容量；只有卡面文字會改變時才需要重繪。
     pub fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
-        let was_degraded = self.is_degraded();
         let Some(disk) = &batch.disk else {
-            self.missing_streak = self.missing_streak.saturating_add(1);
-            return was_degraded != self.is_degraded();
+            let since = *self.missing_since_ms.get_or_insert(batch.timestamp_ms);
+            let degraded = !self.volumes.is_empty()
+                && batch.timestamp_ms.saturating_sub(since) >= DEGRADED_AFTER_MS;
+            return std::mem::replace(&mut self.degraded, degraded) != degraded;
         };
-        self.missing_streak = 0;
+        self.missing_since_ms = None;
+        let recovered = std::mem::take(&mut self.degraded);
         let first = !std::mem::replace(&mut self.seen, true);
-        let shown = |v: &DiskVolumeSnapshot| {
-            (
-                v.mount.clone(),
-                [v.used_bytes, v.free_bytes, v.total_bytes].map(format_bytes),
-                used_pct_text(v),
-            )
+        // 宿主重送同一份快照時不必再格式化比較
+        let changed = self.volumes != disk.volumes && {
+            let shown = |v: &DiskVolumeSnapshot| {
+                (
+                    [v.used_bytes, v.free_bytes, v.total_bytes].map(format_bytes),
+                    used_pct_text(v),
+                )
+            };
+            self.volumes.len() != disk.volumes.len()
+                || self
+                    .volumes
+                    .iter()
+                    .zip(&disk.volumes)
+                    .any(|(a, b)| a.mount != b.mount || shown(a) != shown(b))
         };
-        let changed = self.volumes.len() != disk.volumes.len()
-            || self
-                .volumes
-                .iter()
-                .zip(&disk.volumes)
-                .any(|(a, b)| shown(a) != shown(b));
         if changed {
             self.volumes.clone_from(&disk.volumes);
         }
-        changed || first || was_degraded
+        changed || first || recovered
     }
 
     /// 處理卡片動作。
@@ -231,10 +246,6 @@ impl DiskSpace {
             }
             _ => false,
         }
-    }
-
-    fn is_degraded(&self) -> bool {
-        !self.volumes.is_empty() && self.missing_streak >= DEGRADED_MISSING_STREAK
     }
 
     fn selected_index(&self) -> usize {
@@ -272,8 +283,24 @@ impl DiskSpace {
         };
         match (size, self.style) {
             (WidgetSize::Small2x2, _) => self.render_small(selected),
+            (WidgetSize::Large4x4 | WidgetSize::XLarge6x4, Style::Bars)
+                if self.volumes.len() == 1 =>
+            {
+                self.render_single_bar(size, selected)
+            }
+            (_, Style::Ring | Style::Grid) if self.volumes.len() == 1 => {
+                self.render_single(size, selected)
+            }
             (_, Style::Grid) => self.render_grid(size),
-            (_, Style::Ring) if self.volumes.len() == 1 => self.render_single(size, selected),
+            (WidgetSize::Large4x4, Style::Bars) if self.volumes.len() == 2 => {
+                let all = format!("共 {}", format_bytes(self.all_disks().total_bytes));
+                let heading = if self.degraded {
+                    self.heading("儲存空間", 0)
+                } else {
+                    header(title("儲存空間"), Some(note(all)))
+                };
+                card(CARD_GAP_COMPACT_DIP, vec![heading, self.blocks()])
+            }
             _ => self.render_list(size),
         }
     }
@@ -300,7 +327,7 @@ impl DiskSpace {
     /// 標題列。磁碟分段持續缺席時保留舊資料，並在右側提示，不讓使用者把舊數字當成現況；
     /// 其餘情況在右側標明放不下的磁碟數。
     fn heading(&self, text: &str, hidden: usize) -> UiNode {
-        let trailing = if self.is_degraded() {
+        let trailing = if self.degraded {
             Some(colored(
                 "無法取得資料",
                 FONT_CAPTION_MIN_DIP,
@@ -314,7 +341,7 @@ impl DiskSpace {
 
     fn render_small(&self, vol: &DiskVolumeSnapshot) -> UiNode {
         // 2×2 放不下完整標題與提示，提示出現時只留磁碟代號
-        let heading = if self.is_degraded() {
+        let heading = if self.degraded {
             drive_name(vol).to_string()
         } else {
             drive_heading(vol)
@@ -422,6 +449,56 @@ impl DiskSpace {
         card(CARD_GAP_COMPACT_DIP, children)
     }
 
+    /// 單顆磁碟的條狀版面：大數字在上，比例條與明細靠底。
+    fn render_single_bar(&self, size: WidgetSize, vol: &DiskVolumeSnapshot) -> UiNode {
+        let mut children = vec![
+            self.heading(&drive_heading(vol), 0),
+            UiNode::Spacer,
+            secondary(self.metric_label()),
+            capacity(self.metric(vol), 56.0),
+            UiNode::Spacer,
+            bar(vol, format!("{USED} {}", used_pct_text(vol))),
+        ];
+        let figures = [self.other_metric(vol), ("總容量", vol.total_bytes)];
+        if size == WidgetSize::XLarge6x4 {
+            let cells = figures.map(|(label, bytes)| stat_cell(label, format_bytes(bytes), None));
+            children.push(row(12.0, cells.into()));
+        } else {
+            children.extend(figures.map(|(label, bytes)| detail_row(label, format_bytes(bytes))));
+        }
+        card(CARD_GAP_COMPACT_DIP, children)
+    }
+
+    /// 兩顆磁碟各佔一半高度：名稱與比例條在上，選定口徑與另一口徑的容量並列在下。
+    fn blocks(&self) -> UiNode {
+        let figure = |label: &str, bytes| {
+            column(0.0, vec![secondary(label), capacity(bytes, 30.0)]).with_flex_share(1.0)
+        };
+        let mut children = Vec::new();
+        for vol in &self.volumes {
+            if !children.is_empty() {
+                children.push(UiNode::divider());
+            }
+            let (other_label, other_bytes) = self.other_metric(vol);
+            children.push(UiNode::Spacer);
+            children.push(column(
+                CARD_GAP_COMPACT_DIP,
+                vec![
+                    bar(vol, format!("{USED} {}", used_pct_text(vol))),
+                    row(
+                        16.0,
+                        vec![
+                            figure(self.metric_label(), self.metric(vol)),
+                            figure(other_label, other_bytes),
+                        ],
+                    ),
+                ],
+            ));
+            children.push(UiNode::Spacer);
+        }
+        column(0.0, children).with_flex_share(1.0)
+    }
+
     /// 多顆磁碟：合計（圓環或大數字）+ 每顆一列；放不下的磁碟以「另有 n 顆」標明。
     fn render_list(&self, size: WidgetSize) -> UiNode {
         let all = self.all_disks();
@@ -507,12 +584,14 @@ impl DiskSpace {
         } else {
             (SIDE_WIDTH, 16.0, 2.0)
         };
+        let list = if wide && count == 2 {
+            self.blocks()
+        } else {
+            column(0.0, vec![UiNode::Spacer, rows, UiNode::Spacer]).with_flex_share(1.0)
+        };
         let body = row(
             gap,
-            vec![
-                column(totals_gap, totals).with_width(width),
-                column(0.0, vec![UiNode::Spacer, rows, UiNode::Spacer]).with_flex_share(1.0),
-            ],
+            vec![column(totals_gap, totals).with_width(width), list],
         );
         card(4.0, vec![heading, body.with_flex_share(1.0)])
     }
@@ -529,6 +608,8 @@ impl DiskSpace {
     /// 每顆磁碟一個圓環。
     fn render_grid(&self, size: WidgetSize) -> UiNode {
         let (cols, max) = match size {
+            // 四顆排成 2×2，不留下落單的一格
+            WidgetSize::XLarge6x4 if self.volumes.len() == 4 => (2, 4),
             WidgetSize::XLarge6x4 => (3, 6),
             WidgetSize::Large4x4 => (2, 4),
             WidgetSize::Small2x2 | WidgetSize::Medium4x2 => (3, 3),
@@ -536,20 +617,28 @@ impl DiskSpace {
         let shown: Vec<&DiskVolumeSnapshot> = self.volumes.iter().take(max).collect();
         let hidden = self.volumes.len() - shown.len();
         let mut children = vec![self.heading("儲存空間", hidden)];
-        // 磁碟數少於欄數時仍等分整列，圓環置中於各自的欄位
+        // 大尺寸只有一列圓環時，下方補上各磁碟的容量明細
+        let detailed = size != WidgetSize::Medium4x2 && shown.len() <= cols;
         for chunk in shown.chunks(cols) {
-            children.push(
-                row(
-                    12.0,
-                    chunk
-                        .iter()
-                        .map(|vol| {
-                            column(0.0, vec![ring(vol, drive_label(vol))]).with_flex_share(1.0)
-                        })
-                        .collect(),
-                )
-                .with_flex_share(1.0),
-            );
+            let mut cells: Vec<UiNode> = chunk
+                .iter()
+                .map(|vol| {
+                    let mut cell = vec![ring(vol, drive_label(vol))];
+                    if detailed {
+                        cell.extend([
+                            detail_row(USED, format_bytes(vol.used_bytes)),
+                            detail_row(FREE, format_bytes(vol.free_bytes)),
+                            detail_row("總容量", format_bytes(vol.total_bytes)),
+                        ]);
+                    }
+                    column(CARD_GAP_COMPACT_DIP, cell).with_flex_share(1.0)
+                })
+                .collect();
+            // 最後一列不滿時補上空欄，圓環大小與位置和上一列對齊
+            if !detailed && shown.len() > cols {
+                cells.resize_with(cols, || column(0.0, Vec::new()).with_flex_share(1.0));
+            }
+            children.push(row(if detailed { 24.0 } else { 12.0 }, cells).with_flex_share(1.0));
         }
         card(CARD_GAP_COMPACT_DIP, children)
     }
@@ -660,17 +749,23 @@ mod tests {
         assert!(texts(&mode.render(WidgetSize::Small2x2)).contains(&"尚無磁碟資料".to_string()));
 
         mode.on_telemetry(&batch(vec![vol("C:\\", 141, 200)]));
-        let missing = MaskedTelemetryBatch::default();
-        assert!(!mode.on_telemetry(&missing));
-        assert!(!mode.on_telemetry(&missing));
-        assert!(mode.on_telemetry(&missing));
+        // 4 Hz 的空批次不會提早觸發；持續 3 秒才標示
+        let missing = |ms| MaskedTelemetryBatch {
+            timestamp_ms: ms,
+            ..MaskedTelemetryBatch::default()
+        };
+        for ms in (10_000..13_000).step_by(250) {
+            assert!(!mode.on_telemetry(&missing(ms)));
+        }
+        assert!(mode.on_telemetry(&missing(13_000)));
+        assert!(!mode.on_telemetry(&missing(14_000)));
         for size in SIZES {
             let texts = texts(&mode.render(size));
             assert!(texts.contains(&"無法取得資料".to_string()), "{size:?}");
         }
         // 恢復後提示消失
         assert!(mode.on_telemetry(&batch(vec![vol("C:\\", 141, 200)])));
-        assert!(!mode.is_degraded());
+        assert!(!mode.degraded);
     }
 
     #[test]

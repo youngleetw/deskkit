@@ -4,15 +4,20 @@ use deskkit_sdk::{
 };
 
 use super::*;
-use crate::shared::Rate;
-use crate::test_support::{SIZES, chart_widths, texts};
+use crate::shared::{FlowHistory, Rate};
+use crate::test_support::{SIZES, chart_widths, charts, texts};
 
 fn render(widget: &IoNetworkWidget, size: WidgetSize) -> UiNode {
     widget.on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
 }
 
 fn telemetry(rx: u64, tx: u64) -> MaskedTelemetryBatch {
+    telemetry_at(1_000, rx, tx)
+}
+
+fn telemetry_at(timestamp_ms: u64, rx: u64, tx: u64) -> MaskedTelemetryBatch {
     MaskedTelemetryBatch {
+        timestamp_ms,
         network: Some(NetworkSnapshot {
             interface_name: "Ethernet".to_string(),
             is_connected: true,
@@ -95,7 +100,7 @@ fn chart_width_never_moves_while_rates_climb() {
                 seen_units.insert(Rate::bytes(rate).unit);
                 #[allow(clippy::cast_possible_truncation)]
                 let active = (f64::from(frame) / 59.0 * 100.0) as f32;
-                widget.on_telemetry(&telemetry(rate, rate / 7));
+                widget.on_telemetry(&telemetry_at(u64::from(frame) * 1_000, rate, rate / 7));
                 widget.on_performance(&performance(rate, rate / 7, active));
                 let widths: Vec<Vec<f32>> = SIZES
                     .iter()
@@ -132,25 +137,107 @@ fn unknown_or_missing_mode_falls_back_to_disk_activity() {
 }
 
 #[test]
-fn only_the_visible_mode_requests_redraws_or_reacts_to_actions() {
+fn only_the_active_mode_ingests_data_and_reacts_to_actions() {
     let mut widget = IoNetworkWidget::default();
     assert!(!widget.on_telemetry(&telemetry(5_000_000, 0)));
-    assert!(widget.on_performance(&performance(1, 1, 1.0)));
+    assert!(widget.on_performance(&performance(1 << 20, 0, 1.0)));
     for action in ["toggle_metric", "toggle_unit", "next_drive", "copy_ip"] {
         assert!(!widget.on_action(action), "{action}");
     }
+    // 切換後先等待新資料，不顯示隱藏期間收到的內容
     widget.on_config_changed("mode = network").expect("config");
+    assert!(texts(&render(&widget, WidgetSize::Medium4x2)).contains(&"--".to_string()));
     assert!(widget.on_telemetry(&telemetry(6_000_000, 0)));
-    assert!(!widget.on_performance(&performance(2, 2, 2.0)));
+    assert!(!widget.on_performance(&performance(9 << 20, 0, 9.0)));
     assert!(!widget.on_action("toggle_metric"));
     assert!(widget.on_action("toggle_unit"));
-    // 切到儲存空間：沒有殘留網路的內容，且隱藏期間的動作沒有改到它
     widget
         .on_config_changed("mode = disk-space")
         .expect("config");
+    assert!(widget.on_telemetry(&telemetry(0, 0)));
     let texts = texts(&render(&widget, WidgetSize::Medium4x2));
     assert!(texts.contains(&"612".to_string()), "{texts:?}");
     assert!(texts.iter().all(|t| !t.contains("bps")), "{texts:?}");
+}
+
+/// 切回某個模式：第一筆新資料就恢復，歷史與數值都不沿用離開前的內容。
+#[test]
+fn returning_to_a_mode_recovers_on_the_first_fresh_sample() {
+    let headline = |w: &IoNetworkWidget| texts(&render(w, WidgetSize::Medium4x2));
+    let has = |w: &IoNetworkWidget, text: &str| headline(w).iter().any(|t| t == text);
+
+    let mut widget = IoNetworkWidget::default();
+    widget.on_init("mode = network").expect("init");
+    widget.on_telemetry(&telemetry_at(1_000, 9 << 20, 0));
+    widget.on_config_changed("mode = disk-io").expect("config");
+    widget.on_telemetry(&telemetry_at(5_000, 9 << 20, 0));
+    widget.on_performance(&performance(7 << 20, 0, 5.0));
+    assert!(has(&widget, "7.00"));
+
+    widget.on_config_changed("mode = network").expect("config");
+    // 宿主重新採集前重送的舊快照不算數
+    assert!(!widget.on_telemetry(&telemetry_at(5_100, 9 << 20, 0)));
+    assert!(has(&widget, "--"));
+    assert!(widget.on_telemetry(&telemetry_at(5_250, 2 << 20, 0)));
+    assert!(has(&widget, "2.00") && has(&widget, "60 秒峰值 2.00 MB/s"));
+
+    widget.on_config_changed("mode = disk-io").expect("config");
+    widget.on_telemetry(&telemetry_at(9_000, 0, 0));
+    assert!(!widget.on_performance(&performance(7 << 20, 0, 5.0)));
+    assert!(has(&widget, "--"));
+    widget.on_telemetry(&telemetry_at(9_250, 0, 0));
+    assert!(widget.on_performance(&performance(3 << 20, 0, 5.0)));
+    assert!(has(&widget, "3.00") && has(&widget, "60 秒峰值 3.00 MB/s"));
+
+    // 閒置（速率為 0）的相同快照仍立即採用，不會一直等待
+    widget.on_telemetry(&telemetry_at(9_500, 0, 0));
+    widget.on_performance(&performance(0, 0, 0.0));
+    widget
+        .on_config_changed("mode = disk-space")
+        .expect("config");
+    widget.on_config_changed("mode = disk-io").expect("config");
+    widget.on_telemetry(&telemetry_at(9_750, 0, 0));
+    assert!(widget.on_performance(&performance(0, 0, 0.0)));
+    assert!(has(&widget, "0"));
+}
+
+/// 「60 秒峰值」以時間計算：與批次頻率無關，也不受漏拍影響。
+#[test]
+fn history_covers_sixty_seconds_whatever_the_batch_rate() {
+    // 4 Hz：每秒仍只有一格，取該秒最高值；60 秒後峰值才離開視窗
+    let mut history = FlowHistory::default();
+    history.record(250, 900, 0);
+    for ms in (500..60_000).step_by(250) {
+        history.record(ms, 10, 5);
+    }
+    assert_eq!((history.len(), history.peak()), (60, Some(900)));
+    history.record(60_000, 10, 5);
+    assert_eq!((history.len(), history.peak()), (60, Some(10)));
+
+    // 不規則到達：格數等於經過的秒數，缺漏的秒數以下一筆平均值補上
+    let mut history = FlowHistory::default();
+    for (ms, rate) in [(1_900, 800), (2_050, 20), (2_990, 40), (7_400, 30)] {
+        history.record(ms, rate, 0);
+    }
+    assert_eq!(history.len(), 7);
+    assert_eq!(
+        charts(&history.chart()),
+        [[800.0, 40.0, 30.0, 30.0, 30.0, 30.0, 30.0]]
+    );
+    // 峰值在第 1 秒：第 60 秒仍在視窗內，第 61 秒離開
+    history.record(60_500, 30, 0);
+    assert_eq!(history.peak(), Some(800));
+    history.record(61_000, 30, 0);
+    assert_eq!(history.peak(), Some(40));
+
+    // 中斷超過整個視窗（睡眠、全螢幕暫停）或時鐘大幅回撥：重新開始
+    history.record(200_000, 7, 0);
+    assert_eq!((history.len(), history.peak()), (1, Some(7)));
+    history.record(100_000, 6, 0);
+    assert_eq!((history.len(), history.peak()), (1, Some(6)));
+    // 校時回撥一兩秒：併入目前這一格
+    history.record(98_500, 9, 0);
+    assert_eq!((history.len(), history.peak()), (1, Some(9)));
 }
 
 #[test]

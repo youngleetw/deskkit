@@ -15,7 +15,6 @@ use crate::shared::{
 /// 進度條的最小可見比例：1–5% 的活動仍畫成一小段橫條，而不是一個圓點。
 const MIN_VISIBLE_RATIO: f32 = 0.06;
 const ACTIVE_TIME: &str = "活動時間";
-const WAITING: &str = "等待資料";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Style {
@@ -24,12 +23,23 @@ enum Style {
     Ring,
 }
 
+/// 卡面上會隨批次改變的數值（速率、依忙碌程度排序的磁碟與整數百分比）。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Shown {
+    rates: Option<(Rate, Rate)>,
+    devices: Vec<(String, String)>,
+}
+
 /// 磁碟活動模式的狀態。
 #[derive(Debug)]
 pub struct DiskIo {
     style: Style,
     devices: Vec<DiskIoDevice>,
     has_data: bool,
+    /// 切換模式前的最後一筆資料：宿主重新採集前可能先送來同一筆，不當成現況
+    left_behind: Vec<DiskIoDevice>,
+    /// 卡面目前的數值；每次收到批次只計算一次，內容改變才重繪
+    shown: Shown,
     history: FlowHistory,
     high_activity_threshold: f32,
 }
@@ -40,6 +50,8 @@ impl Default for DiskIo {
             style: Style::default(),
             devices: Vec::new(),
             has_data: false,
+            left_behind: Vec::new(),
+            shown: Shown::default(),
             history: FlowHistory::default(),
             high_activity_threshold: 80.0,
         }
@@ -84,19 +96,46 @@ impl DiskIo {
         }
     }
 
-    /// 接收磁碟活動快照；只有內容改變才需要重繪，但走勢每秒都推進一格。
-    pub fn on_performance(&mut self, batch: &PerformanceBatch) -> bool {
+    /// 切換到這個模式：清空即時資料，等待宿主重新採集。
+    pub fn reset_live(&mut self) {
+        self.left_behind = std::mem::take(&mut self.devices);
+        self.has_data = false;
+        self.shown = Shown::default();
+        self.history.clear();
+    }
+
+    /// 接收磁碟活動快照；卡面數值或走勢改變時回傳 `true`。
+    pub fn on_performance(&mut self, batch: &PerformanceBatch, timestamp_ms: u64) -> bool {
         let Some(snapshot) = &batch.disk_io else {
             return false;
         };
-        let devices_changed = self.devices != snapshot.devices;
-        let changed = devices_changed || !self.has_data;
-        if devices_changed {
+        let left_behind = std::mem::take(&mut self.left_behind);
+        let busy = |d: &DiskIoDevice| d.read_bytes_per_sec > 0 || d.write_bytes_per_sec > 0;
+        if left_behind == snapshot.devices && left_behind.iter().any(busy) {
+            return false;
+        }
+        let first = !std::mem::replace(&mut self.has_data, true);
+        if self.devices != snapshot.devices {
             self.devices.clone_from(&snapshot.devices);
         }
-        self.has_data = true;
-        self.history.push(self.total_read(), self.total_write());
-        changed
+        let chart_moved = if self.devices.is_empty() {
+            self.history.clear();
+            false
+        } else {
+            self.history
+                .record(timestamp_ms, self.total_read(), self.total_write())
+        };
+        let shown = Shown {
+            rates: Some((self.read(), self.write())),
+            devices: self
+                .ranked()
+                .iter()
+                .map(|d| (d.name.clone(), format!("{:.0}%", d.active_pct)))
+                .collect(),
+        };
+        let changed = self.shown != shown;
+        self.shown = shown;
+        first || changed || chart_moved
     }
 
     fn total_read(&self) -> u64 {
@@ -112,10 +151,11 @@ impl DiskIo {
     }
 
     fn rate(&self, bytes_per_sec: u64) -> Rate {
-        if self.has_data {
-            Rate::bytes(bytes_per_sec)
-        } else {
+        // 尚未收到資料，或系統沒有實體磁碟：都不以 0 冒充
+        if self.devices.is_empty() {
             Rate::waiting()
+        } else {
+            Rate::bytes(bytes_per_sec)
         }
     }
 
@@ -134,7 +174,18 @@ impl DiskIo {
         ranked
     }
 
+    /// 沒有磁碟可顯示時的說明：等待第一筆資料，或系統回報沒有實體磁碟。
+    const fn empty_label(&self) -> &'static str {
+        if self.has_data {
+            "沒有實體磁碟"
+        } else {
+            "等待資料"
+        }
+    }
+
+    /// 依卡面顯示的整數百分比判斷，顏色與數字不會互相矛盾。
     fn activity_color(&self, pct: f32) -> SemanticColor {
+        let pct = pct.round();
         if pct >= self.high_activity_threshold {
             SemanticColor::Danger
         } else if pct >= (self.high_activity_threshold - 20.0).max(40.0) {
@@ -147,11 +198,7 @@ impl DiskIo {
     /// 最忙碌磁碟的說明「C: 活動時間 37%」；偏高時才上警示色。
     fn activity_line(&self) -> UiNode {
         let Some(busiest) = self.ranked().first().copied() else {
-            return note(if self.has_data {
-                "沒有實體磁碟"
-            } else {
-                WAITING
-            });
+            return note(self.empty_label());
         };
         colored(
             format!(
@@ -170,7 +217,7 @@ impl DiskIo {
     /// 最忙碌磁碟的活動時間圓環。
     fn ring(&self) -> UiNode {
         let (pct, value_text, label) = self.ranked().first().map_or_else(
-            || (0.0, "--".to_string(), WAITING.to_string()),
+            || (0.0, "--".to_string(), self.empty_label().to_string()),
             |d| {
                 (
                     d.active_pct,
@@ -213,7 +260,11 @@ impl DiskIo {
             })
             .collect();
         if bars.is_empty() {
-            return bars;
+            return if self.devices.is_empty() && skip == 0 {
+                vec![note(self.empty_label())]
+            } else {
+                bars
+            };
         }
         let heading = if skip == 0 {
             ACTIVE_TIME
@@ -375,8 +426,8 @@ mod tests {
     #[test]
     fn trend_shows_both_rates_and_activity_in_every_size() {
         let mut mode = DiskIo::default();
-        assert!(!mode.on_performance(&PerformanceBatch::default()));
-        assert!(mode.on_performance(&batch(37.0)));
+        assert!(!mode.on_performance(&PerformanceBatch::default(), 0));
+        assert!(mode.on_performance(&batch(37.0), 1_000));
         for size in SIZES {
             let node = mode.render(size);
             let texts = texts(&node);
@@ -394,7 +445,7 @@ mod tests {
     #[test]
     fn device_bars_are_ranked_and_keep_small_activity_visible() {
         let mut mode = DiskIo::default();
-        mode.on_performance(&batch(37.0));
+        mode.on_performance(&batch(37.0), 1_000);
         let list = bars(&mode.render(WidgetSize::Large4x4));
         let labels: Vec<&str> = list.iter().map(|(l, _)| l.as_str()).collect();
         assert_eq!(labels, ["[drive] C:", "[drive] D: E:", "[drive] 磁碟 2"]);
@@ -407,7 +458,7 @@ mod tests {
     fn ring_style_never_repeats_the_ringed_disk_in_the_bars() {
         let mut mode = DiskIo::default();
         mode.configure("disk_io_display_style", "ring");
-        mode.on_performance(&batch(37.0));
+        mode.on_performance(&batch(37.0), 1_000);
         for size in SIZES {
             let node = mode.render(size);
             assert_eq!(
@@ -427,12 +478,12 @@ mod tests {
                 .iter()
                 .all(|t| !t.contains("峰值"))
         );
-        mode.on_performance(&batch(37.0));
+        mode.on_performance(&batch(37.0), 1_000);
         let mut quiet = batch(1.0);
         if let Some(io) = quiet.disk_io.as_mut() {
             io.devices[1].read_bytes_per_sec = 0;
         }
-        mode.on_performance(&quiet);
+        mode.on_performance(&quiet, 2_000);
         assert!(
             texts(&mode.render(WidgetSize::Medium4x2)).contains(&"60 秒峰值 12.0 MB/s".to_string())
         );
@@ -449,12 +500,49 @@ mod tests {
     }
 
     #[test]
-    fn identical_snapshot_skips_redraw_but_advances_the_chart() {
+    fn redraws_only_when_the_card_would_look_different() {
         let mut mode = DiskIo::default();
-        assert!(mode.on_performance(&batch(37.0)));
-        assert!(!mode.on_performance(&batch(37.0)));
-        assert_eq!(mode.history.len(), 2);
-        assert!(mode.on_performance(&batch(91.0)));
+        assert!(mode.on_performance(&batch(37.0), 1_000));
+        // 同一秒的相同資料、卡面看不出的變化：不重繪
+        assert!(!mode.on_performance(&batch(37.0), 1_250));
+        assert!(!mode.on_performance(&batch(37.2), 1_500));
+        assert!(mode.on_performance(&batch(38.0), 1_750));
+        // 走勢仍為水平線時，推進一秒也不重繪；有起伏時才重繪
+        assert!(mode.on_performance(&batch(38.0), 2_000));
+        assert!(!mode.on_performance(&batch(38.0), 3_000));
+        let mut burst = batch(38.0);
+        if let Some(io) = burst.disk_io.as_mut() {
+            io.devices[0].write_bytes_per_sec *= 9;
+        }
+        assert!(mode.on_performance(&burst, 4_000));
+        assert!(mode.on_performance(&burst, 5_000));
+        assert_eq!(mode.history.len(), 5);
+    }
+
+    #[test]
+    fn missing_disk_is_not_reported_as_waiting() {
+        let diskless = PerformanceBatch {
+            disk_io: Some(DiskIoSnapshot::default()),
+            ..PerformanceBatch::default()
+        };
+        for style in ["trend", "ring"] {
+            let mut mode = DiskIo::default();
+            mode.configure("disk_io_display_style", style);
+            let has = |mode: &DiskIo, size, text: &str| {
+                let node = mode.render(size);
+                texts(&node).iter().any(|t| t == text)
+                    || rings(&node).iter().any(|(label, _)| label == text)
+            };
+            for size in SIZES {
+                assert!(has(&mode, size, "等待資料"), "{style} {size:?}");
+            }
+            assert!(mode.on_performance(&diskless, 1_000));
+            assert!(!mode.on_performance(&diskless, 2_000));
+            for size in SIZES {
+                assert!(has(&mode, size, "沒有實體磁碟"), "{style} {size:?}");
+                assert!(!has(&mode, size, "等待資料"), "{style} {size:?}");
+            }
+        }
     }
 
     #[test]
