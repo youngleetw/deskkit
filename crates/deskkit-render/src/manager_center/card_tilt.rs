@@ -2003,7 +2003,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             bgra_pixels: frame.bgra_pixels,
             outset_dip: THUMB_OUTSET_DIP,
             revision: 1,
-            sample: false,
+            sample: super::super::ThumbnailSample::None,
         }
     }
 
