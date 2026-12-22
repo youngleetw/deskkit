@@ -287,6 +287,14 @@ pub(crate) fn account_wire(google: &str, microsoft: &str, message: Option<(i64, 
     wire
 }
 
+/// 本機已有連結時的帳號狀態（`calendar_account_state` 的值）；都沒有連結時為 `None`。
+pub(crate) fn linked_wire(widget_id: &str, data_dir: &std::path::Path) -> Option<String> {
+    let label = |linked: bool| if linked { "connected" } else { "none" };
+    let google = oauth::is_connected(widget_id, Provider::Google, data_dir);
+    let microsoft = oauth::is_connected(widget_id, Provider::Microsoft, data_dir);
+    (google || microsoft).then(|| account_wire(label(google), label(microsoft), None))
+}
+
 /// 刪除指定小工具在 `<data_dir>\secrets` 保存的 Google／Microsoft 行事曆權杖（只刪本機檔案，不連網）。
 ///
 /// 移除第三方小工具套件時呼叫；權杖本來就依小工具 ID 隔離，不會影響其他小工具。

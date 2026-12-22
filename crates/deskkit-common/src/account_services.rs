@@ -1,19 +1,10 @@
 //! 「帳號」清單的服務目錄：哪個官方套件可以連結哪些服務（全部集中在這一個地方）。
 //!
-//! 只有靜態資料：名稱、圖示、登入前要填的設定與對應的顯示開關。不含權杖、不讀檔；
+//! 只有靜態資料：名稱、圖示、對應的顯示開關與登入前的說明。不含權杖、不讀檔；
 //! 目前的連結狀態由宿主另外提供。manifest 以 `presentation = "account_source"` 的欄位啟用清單。
 #![forbid(unsafe_code)]
 
 use crate::{ConfigPresentation, WidgetManifest};
-
-/// 登入前要使用者先填的一個設定。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AccountField {
-    /// 設定鍵（與 manifest 的 `[[config]]` 相同）
-    pub key: &'static str,
-    /// 欄位標題
-    pub label: &'static str,
-}
 
 /// 一個可以連結的服務。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,14 +17,15 @@ pub struct AccountService {
     pub icons: &'static [&'static str],
     /// 控制「顯示在卡片上」的布林設定
     pub show_key: Option<&'static str>,
-    /// 登入前必填的設定（都有值時直接登入）
-    pub fields: &'static [AccountField],
-    /// 到哪裡取得這些值
-    pub help: &'static str,
     /// 登出或中斷連結的用詞
     pub sign_out: &'static str,
-    /// 登入本身就是輸入密碼（沒有瀏覽器步驟）：每次登入都先顯示輸入欄
-    pub ask_every_time: bool,
+    /// 可以用瀏覽器登入；`false` 為只保留給已經連結的使用者，不能新增或重新登入
+    pub sign_in: bool,
+    /// 每次登入前都要先讓使用者看過的說明；宿主沒有收到確認就不會開始登入
+    /// （替其他服務加上說明只要填這一欄）
+    pub notice: Option<&'static str>,
+    /// 中斷連結時一併清空的設定（舊版存在設定裡的帳號與密碼）
+    pub clear_keys: &'static [&'static str],
 }
 
 /// 一個套件的帳號清單。
@@ -49,40 +41,47 @@ pub struct AccountGroup {
     pub actions: &'static [&'static str],
 }
 
-const GOOGLE_FIELDS: &[AccountField] = &[
-    AccountField {
-        key: "google_client_id",
-        label: "用戶端 ID",
-    },
-    AccountField {
-        key: "google_client_secret",
-        label: "用戶端密鑰",
-    },
-];
-const GOOGLE_HELP: &str =
-    "到 Google Cloud Console 建立「電腦版應用程式」用戶端，貼上它的 ID 與密鑰。";
-const MICROSOFT_FIELDS: &[AccountField] = &[AccountField {
-    key: "ms_client_id",
-    label: "應用程式 ID",
-}];
-const MICROSOFT_HELP: &str =
-    "到 Microsoft Entra 註冊公用用戶端（重新導向 URI 填 http://localhost），貼上應用程式 ID。";
+/// 登入前說明的標題。
+pub const NOTICE_TITLE: &str = "登入前請先了解";
+const CLAUDE_NOTICE: &str = "Anthropic 不允許第三方程式使用 Claude 帳號登入。DeskKit 不是官方程式，登入後帳號可能受到限制，由你自行決定是否繼續。\n\
+     DeskKit 只讀取用量，登入資料加密保存在這台電腦。";
+const ANTIGRAVITY_NOTICE: &str = "Google 表示不允許第三方程式使用個人 Antigravity 帳號登入。DeskKit 不是官方程式，登入後帳號可能受到限制，由你自行決定是否繼續。\n\
+     DeskKit 只讀取用量與方案名稱；帳號還沒開通 Antigravity 時，會先以預設方案替你開通。登入資料加密保存在這台電腦。";
 
 const fn ai(
     id: &'static str,
     name: &'static str,
     icons: &'static [&'static str],
     show_key: &'static str,
+    notice: Option<&'static str>,
 ) -> AccountService {
     AccountService {
         id,
         name,
         icons,
         show_key: Some(show_key),
-        fields: &[],
-        help: "",
         sign_out: "登出",
-        ask_every_time: false,
+        sign_in: true,
+        notice,
+        clear_keys: &[],
+    }
+}
+
+/// 行事曆與待辦：以套件為單位連結，沒有顯示開關。
+const fn oauth(
+    id: &'static str,
+    name: &'static str,
+    icons: &'static [&'static str],
+) -> AccountService {
+    AccountService {
+        id,
+        name,
+        icons,
+        show_key: None,
+        sign_out: "中斷連結",
+        sign_in: true,
+        notice: None,
+        clear_keys: &[],
     }
 }
 
@@ -95,19 +94,28 @@ const GROUPS: &[AccountGroup] = &[
                 "ChatGPT / Codex",
                 &["openai", "spark"],
                 "show_codex",
+                None,
             ),
-            ai("claude", "Claude", &["claude", "spark"], "show_claude"),
+            ai(
+                "claude",
+                "Claude",
+                &["claude", "spark"],
+                "show_claude",
+                Some(CLAUDE_NOTICE),
+            ),
             ai(
                 "gemini",
                 "Google Antigravity",
                 &["antigravity", "gemini", "spark"],
                 "show_gemini",
+                Some(ANTIGRAVITY_NOTICE),
             ),
             ai(
                 "openrouter",
                 "OpenRouter",
                 &["openrouter", "spark"],
                 "show_openrouter",
+                None,
             ),
         ],
         feeds_key: None,
@@ -123,26 +131,8 @@ const GROUPS: &[AccountGroup] = &[
     AccountGroup {
         package: "com.deskkit.time",
         services: &[
-            AccountService {
-                id: "calendar_google",
-                name: "Google 日曆",
-                icons: &["calendar"],
-                show_key: None,
-                fields: GOOGLE_FIELDS,
-                help: GOOGLE_HELP,
-                sign_out: "中斷連結",
-                ask_every_time: false,
-            },
-            AccountService {
-                id: "calendar_microsoft",
-                name: "Microsoft 365",
-                icons: &["calendar"],
-                show_key: None,
-                fields: MICROSOFT_FIELDS,
-                help: MICROSOFT_HELP,
-                sign_out: "中斷連結",
-                ask_every_time: false,
-            },
+            oauth("calendar_google", "Google 日曆", &["calendar"]),
+            oauth("calendar_microsoft", "Microsoft 365", &["calendar"]),
         ],
         feeds_key: Some("ics_url"),
         actions: &[
@@ -156,44 +146,13 @@ const GROUPS: &[AccountGroup] = &[
     AccountGroup {
         package: "com.deskkit.focus",
         services: &[
+            oauth("todo_google", "Google 工作", &["checklist"]),
+            oauth("todo_microsoft", "Microsoft To Do", &["checklist"]),
+            // 沒有瀏覽器登入可用：只保留給已經連結的使用者（繼續同步、可以中斷連結）
             AccountService {
-                id: "todo_google",
-                name: "Google 工作",
-                icons: &["checklist"],
-                show_key: None,
-                fields: GOOGLE_FIELDS,
-                help: GOOGLE_HELP,
-                sign_out: "中斷連結",
-                ask_every_time: false,
-            },
-            AccountService {
-                id: "todo_microsoft",
-                name: "Microsoft To Do",
-                icons: &["checklist"],
-                show_key: None,
-                fields: MICROSOFT_FIELDS,
-                help: MICROSOFT_HELP,
-                sign_out: "中斷連結",
-                ask_every_time: false,
-            },
-            AccountService {
-                id: "todo_apple",
-                name: "iCloud 提醒事項",
-                icons: &["checklist"],
-                show_key: None,
-                fields: &[
-                    AccountField {
-                        key: "apple_id",
-                        label: "Apple ID",
-                    },
-                    AccountField {
-                        key: "apple_app_password",
-                        label: "App 專用密碼",
-                    },
-                ],
-                help: "到 account.apple.com 建立「App 專用密碼」（不是你的 iCloud 密碼）。",
-                sign_out: "中斷連結",
-                ask_every_time: true,
+                sign_in: false,
+                clear_keys: &["apple_id", "apple_app_password"],
+                ..oauth("todo_apple", "iCloud 提醒事項", &["checklist"])
             },
         ],
         feeds_key: None,
@@ -202,7 +161,6 @@ const GROUPS: &[AccountGroup] = &[
             "disconnect_google",
             "connect_microsoft",
             "disconnect_microsoft",
-            "connect_apple",
             "disconnect_apple",
             "sync_todo",
         ],
@@ -221,6 +179,12 @@ impl AccountGroup {
 #[must_use]
 pub fn groups() -> &'static [AccountGroup] {
     GROUPS
+}
+
+/// 登入這個服務之前要先讓使用者看過的說明；不需要時為 `None`。
+#[must_use]
+pub fn notice_for(service_id: &str) -> Option<&'static str> {
+    GROUPS.iter().find_map(|g| g.service(service_id))?.notice
 }
 
 /// 這個小工具的帳號清單；目錄裡沒有，或 manifest 沒有宣告 `account_source` 欄位時為 `None`。
@@ -258,12 +222,8 @@ mod tests {
             let has_key = |key: &str| manifest.config.iter().any(|f| f.key == key);
             for service in group.services {
                 assert!(!service.icons.is_empty() && !service.name.is_empty());
-                assert_eq!(service.fields.is_empty(), service.help.is_empty());
-                for field in service.fields {
-                    assert!(has_key(field.key), "{dir} {}", field.key);
-                    // 填過之後只留在收合的「進階設定」
-                    let f = manifest.config.iter().find(|f| f.key == field.key);
-                    assert_eq!(f.map(|f| f.tier), Some(crate::ConfigTier::Advanced));
+                for key in service.clear_keys {
+                    assert!(has_key(key), "{dir} {key}");
                 }
                 if let Some(key) = service.show_key {
                     assert!(has_key(key), "{dir} {key}");
@@ -276,6 +236,52 @@ mod tests {
                 assert!(manifest.actions.iter().any(|a| a.id == *id), "{dir} {id}");
             }
         }
+    }
+
+    #[test]
+    fn credentials_are_kept_but_never_asked_for() {
+        // 鍵還在（舊值繼續有效），但設定頁不列出
+        for (dir, keys) in [
+            (
+                "widget-time",
+                &["google_client_id", "google_client_secret", "ms_client_id"][..],
+            ),
+            (
+                "widget-focus",
+                &[
+                    "google_client_id",
+                    "google_client_secret",
+                    "ms_client_id",
+                    "apple_id",
+                    "apple_app_password",
+                ][..],
+            ),
+        ] {
+            let manifest = official(dir);
+            for key in keys {
+                let field = manifest.config.iter().find(|f| f.key == *key).expect(key);
+                assert_eq!(field.tier, crate::ConfigTier::Internal, "{dir} {key}");
+                assert!(field.default.is_empty());
+            }
+            assert!(!manifest.actions.iter().any(|a| a.id == "connect_apple"));
+            for action in &manifest.actions {
+                assert!(!action.description.contains("填入"), "{}", action.id);
+            }
+        }
+    }
+
+    #[test]
+    fn only_claude_and_antigravity_need_a_notice() {
+        let ids: Vec<&str> = GROUPS
+            .iter()
+            .flat_map(|g| g.services)
+            .filter(|s| s.notice.is_some())
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, ["claude", "gemini"]);
+        assert!(notice_for("claude").is_some_and(|t| t.starts_with("Anthropic 不允許")));
+        assert_eq!(notice_for("codex"), None);
+        assert_eq!(notice_for("unknown"), None);
     }
 
     #[test]

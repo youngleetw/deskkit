@@ -10,6 +10,8 @@ use std::sync::mpsc::Sender;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use deskkit_common::account_services;
+
 use crate::LiveUpdate;
 use crate::ai_login;
 use crate::calendar::oauth::{self, AuthError, Provider};
@@ -28,14 +30,8 @@ pub enum Account {
     TodoMicrosoft,
     /// iCloud 提醒事項
     TodoApple,
-    /// ChatGPT／Codex
-    AiCodex,
-    /// Claude
-    AiClaude,
-    /// Google Antigravity（鍵名沿用 `gemini`）
-    AiGemini,
-    /// `OpenRouter`
-    AiOpenRouter,
+    /// AI 用量的服務（識別碼與供應商鍵相同，由 [`account_services`] 的目錄決定）
+    Ai(&'static str),
 }
 
 /// 帳號目前的狀態。
@@ -58,49 +54,58 @@ pub enum AccountState {
 }
 
 impl Account {
-    /// 全部帳號。
-    pub const ALL: [Self; 9] = [
-        Self::CalendarGoogle,
-        Self::CalendarMicrosoft,
-        Self::TodoGoogle,
-        Self::TodoMicrosoft,
-        Self::TodoApple,
-        Self::AiCodex,
-        Self::AiClaude,
-        Self::AiGemini,
-        Self::AiOpenRouter,
-    ];
+    /// 目錄中全部服務的帳號（新增 AI 服務只要在目錄加一筆）。
+    pub fn all() -> impl Iterator<Item = Self> {
+        account_services::groups()
+            .iter()
+            .flat_map(|g| g.services)
+            .filter_map(|s| Self::from_service(s.id))
+    }
 
-    /// 開始登入的宿主動作路徑（與卡片按鈕相同）。
+    /// 目錄裡的服務識別碼對應的帳號。
     #[must_use]
-    pub const fn connect_action(self) -> &'static str {
-        match self {
+    pub fn from_service(id: &str) -> Option<Self> {
+        Some(match id {
+            "calendar_google" => Self::CalendarGoogle,
+            "calendar_microsoft" => Self::CalendarMicrosoft,
+            "todo_google" => Self::TodoGoogle,
+            "todo_microsoft" => Self::TodoMicrosoft,
+            "todo_apple" => Self::TodoApple,
+            _ => {
+                let group = account_services::groups()
+                    .iter()
+                    .find(|g| g.package == ai_login::WIDGET_ID)?;
+                Self::Ai(group.service(id)?.id)
+            }
+        })
+    }
+
+    /// 開始登入的宿主動作路徑（與卡片按鈕相同）；沒有瀏覽器登入的帳號為 `None`。
+    #[must_use]
+    pub fn connect_action(self) -> Option<String> {
+        let path = match self {
             Self::CalendarGoogle => "calendar/connect?google",
             Self::CalendarMicrosoft => "calendar/connect?microsoft",
             Self::TodoGoogle => "todo/connect?google",
             Self::TodoMicrosoft => "todo/connect?microsoft",
-            Self::TodoApple => "todo/connect?apple",
-            Self::AiCodex => "ai/login?codex",
-            Self::AiClaude => "ai/login?claude",
-            Self::AiGemini => "ai/login?gemini",
-            Self::AiOpenRouter => "ai/login?openrouter",
-        }
+            Self::TodoApple => return None,
+            Self::Ai(key) => return Some(format!("ai/login?{key}")),
+        };
+        Some(path.to_string())
     }
 
     /// 登出／中斷連結的宿主動作路徑。
     #[must_use]
-    pub const fn disconnect_action(self) -> &'static str {
-        match self {
+    pub fn disconnect_action(self) -> String {
+        let path = match self {
             Self::CalendarGoogle => "calendar/disconnect?google",
             Self::CalendarMicrosoft => "calendar/disconnect?microsoft",
             Self::TodoGoogle => "todo/disconnect?google",
             Self::TodoMicrosoft => "todo/disconnect?microsoft",
             Self::TodoApple => "todo/disconnect?apple",
-            Self::AiCodex => "ai/logout?codex",
-            Self::AiClaude => "ai/logout?claude",
-            Self::AiGemini => "ai/logout?gemini",
-            Self::AiOpenRouter => "ai/logout?openrouter",
-        }
+            Self::Ai(key) => return format!("ai/logout?{key}"),
+        };
+        path.to_string()
     }
 
     /// 立即更新的宿主動作路徑。
@@ -109,34 +114,28 @@ impl Account {
         match self {
             Self::CalendarGoogle | Self::CalendarMicrosoft => "calendar/sync",
             Self::TodoGoogle | Self::TodoMicrosoft | Self::TodoApple => "todo/sync",
-            Self::AiCodex | Self::AiClaude | Self::AiGemini | Self::AiOpenRouter => "ai/fetch",
-        }
-    }
-
-    /// AI 用量的供應商鍵；其他帳號為 `None`。
-    const fn ai_key(self) -> Option<&'static str> {
-        match self {
-            Self::AiCodex => Some("codex"),
-            Self::AiClaude => Some("claude"),
-            Self::AiGemini => Some("gemini"),
-            Self::AiOpenRouter => Some("openrouter"),
-            _ => None,
+            Self::Ai(_) => "ai/fetch",
         }
     }
 
     /// 是否為 AI 用量帳號（登入、登出與抓取一次只能進行一項）。
     #[must_use]
     pub const fn is_ai(self) -> bool {
-        self.ai_key().is_some()
+        matches!(self, Self::Ai(_))
     }
 
-    /// 等待瀏覽器時能不能真的取消（AI 登入的等待迴圈沒有取消點）。
+    /// 使用這份設定時能不能登入：行事曆與待辦需要內建（或舊設定留下）的用戶端。
     #[must_use]
-    pub const fn can_cancel(self) -> bool {
-        matches!(
-            self,
-            Self::CalendarGoogle | Self::CalendarMicrosoft | Self::TodoGoogle | Self::TodoMicrosoft
-        )
+    pub fn sign_in_available(self, connection_config: &BTreeMap<String, String>) -> bool {
+        let provider = match self {
+            Self::CalendarGoogle => Provider::Google,
+            Self::CalendarMicrosoft => Provider::Microsoft,
+            Self::TodoGoogle => Provider::GoogleTasks,
+            Self::TodoMicrosoft => Provider::MicrosoftTodo,
+            Self::TodoApple => return false,
+            Self::Ai(key) => return ai_login::supports(key),
+        };
+        oauth::client_config(provider, connection_config).is_ok()
     }
 
     pub(crate) const fn from_oauth(provider: Provider) -> Self {
@@ -156,9 +155,7 @@ impl Account {
             Self::TodoGoogle => oauth::is_connected(package, Provider::GoogleTasks, data_dir),
             Self::TodoMicrosoft => oauth::is_connected(package, Provider::MicrosoftTodo, data_dir),
             Self::TodoApple => todo::apple_connected(package, data_dir),
-            Self::AiCodex | Self::AiClaude | Self::AiGemini | Self::AiOpenRouter => self
-                .ai_key()
-                .is_some_and(|key| ai_login::has_credential(key, data_dir)),
+            Self::Ai(key) => ai_login::has_credential(key, data_dir),
         }
     }
 }
@@ -216,6 +213,10 @@ struct AiLogin {
     data_dir: PathBuf,
     /// 開始前是否已有憑證（重新登入）
     had_credential: bool,
+    /// 使用者取消了：不算失敗
+    cancelled: bool,
+    /// 要在瀏覽器輸入的裝置代碼
+    code: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -272,9 +273,10 @@ impl Registry {
         self.revision += u64::from(self.phases.len() != before);
         if let Some(login) = self.ai_login.take() {
             self.revision += 1;
-            if !login
-                .account
-                .has_credential(&login.package, &login.data_dir)
+            if !login.cancelled
+                && !login
+                    .account
+                    .has_credential(&login.package, &login.data_dir)
             {
                 self.note((login.account, login.package), "登入沒有完成，請再試一次");
             }
@@ -304,7 +306,7 @@ pub fn state(account: Account, package: &str, data_dir: &Path) -> AccountState {
         Some(Phase::Leaving | Phase::QueuedLeave) => return AccountState::SigningOut,
         None => {}
     }
-    let health = if let Some(provider) = account.ai_key() {
+    let health = if let Account::Ai(provider) = account {
         if let Some(login) = reg.ai_login.as_ref().filter(|l| l.account == account) {
             // 憑證剛寫入：登入已完成，正在抓第一次用量
             return if linked && !login.had_credential {
@@ -369,6 +371,28 @@ pub fn ai_fetch_wait_secs() -> u64 {
     ai_login::fetch_wait_secs()
 }
 
+/// 進行中的 AI 登入改用裝置代碼時，由登入流程回報要顯示的代碼（只顯示與複製，不需要輸入）。
+///
+/// 只收可列印的 ASCII，最多 32 個字元；其他內容不顯示。代碼隨這次登入結束而消失。
+#[allow(dead_code)] // 目前的服務都用瀏覽器回呼；使用裝置代碼的服務加入後呼叫
+pub(crate) fn show_device_code(code: &str) {
+    let code = code.trim();
+    let valid = !code.is_empty() && code.len() <= 32 && code.chars().all(|c| c.is_ascii_graphic());
+    let mut reg = registry();
+    if let Some(login) = reg.ai_login.as_mut().filter(|_| valid) {
+        login.code = Some(code.to_string());
+        reg.revision += 1;
+    }
+}
+
+/// 這個帳號正在等待使用者到瀏覽器輸入的代碼。
+#[must_use]
+pub fn device_code(account: Account) -> Option<String> {
+    let reg = registry();
+    let login = reg.ai_login.as_ref().filter(|l| l.account == account)?;
+    login.code.clone()
+}
+
 /// 是否有登入正在進行：AI 帳號之間、行事曆與待辦帳號之間，同一時間都只能登入一個。
 #[must_use]
 pub fn sign_in_active(ai: bool) -> bool {
@@ -380,26 +404,47 @@ pub fn sign_in_active(ai: bool) -> bool {
     reg.phases.iter().any(connecting) || (ai && reg.ai_login.is_some())
 }
 
+/// 小工具送出的動作要登入需要先說明的服務時，回傳那個服務的識別碼：連結層不會執行它，
+/// 宿主應改為開啟設定頁並顯示說明。
+#[must_use]
+pub fn notice_required(action_path: &str) -> Option<&'static str> {
+    ai_login::notice_required(action_path)
+}
+
+/// 帳號介面要求的 AI 帳號操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiRequest {
+    /// 登入
+    SignIn {
+        /// 使用者剛剛看過登入前的說明並選擇繼續（不需要說明的服務不看這個值）
+        notice_accepted: bool,
+    },
+    /// 登出
+    SignOut,
+}
+
 /// 執行 AI 帳號的登入或登出；用量抓取正在進行時先等它結束（直接派發會被略過）。
 pub fn dispatch_ai_when_idle(
     account: Account,
-    sign_out: bool,
+    request: AiRequest,
     ctx: &crate::ActionContext<'_>,
     tx: &Sender<LiveUpdate>,
 ) {
-    let path = if sign_out {
-        account.disconnect_action()
-    } else {
-        account.connect_action()
+    let (path, accepted) = match request {
+        AiRequest::SignOut => (Some(account.disconnect_action()), false),
+        AiRequest::SignIn { notice_accepted } => (account.connect_action(), notice_accepted),
+    };
+    let Some(path) = path.filter(|p| accepted || notice_required(p).is_none()) else {
+        return;
     };
     if !ai_busy() {
-        let _ = crate::dispatch(path, ctx, tx);
+        let _ = crate::dispatch_ai(&path, ctx, tx, accepted);
         return;
     }
     let queued = ConnectTrack::start(
         account,
         ctx.widget_id,
-        if sign_out {
+        if request == AiRequest::SignOut {
             Phase::QueuedLeave
         } else {
             Phase::Connecting
@@ -423,22 +468,42 @@ pub fn dispatch_ai_when_idle(
             data_dir: &data_dir,
             host_actions: &perms,
         };
-        let _ = crate::dispatch(path, &ctx, &tx);
+        let _ = crate::dispatch_ai(&path, &ctx, &tx, accepted);
     });
 }
 
 /// 取消等待中的瀏覽器登入；回傳是否真的有東西可以取消。
 #[must_use]
 pub fn cancel(account: Account, package: &str) -> bool {
-    let waiting = registry()
-        .phases
-        .get(&(account, package.to_string()))
-        .is_some_and(|phase| *phase == Phase::Waiting);
-    if waiting && account.can_cancel() {
-        oauth::cancel_flow();
+    let mut reg = registry();
+    if account.is_ai() {
+        let Some(login) = reg.ai_login.as_mut().filter(|l| l.account == account) else {
+            return false;
+        };
+        login.cancelled = true;
+        ai_login::cancel_login();
         return true;
     }
-    false
+    let waiting = reg.phases.get(&(account, package.to_string())) == Some(&Phase::Waiting);
+    if waiting {
+        oauth::cancel_flow();
+    }
+    waiting
+}
+
+/// 小工具載入時就要知道的帳號狀態（設定鍵、值）：本機已有連結的行事曆或待辦帳號。
+///
+/// 行事曆與待辦小工具看這個值決定要不要定期同步；沒有連結時為 `None`。
+#[must_use]
+pub fn linked_state(package: &str, data_dir: &Path) -> Option<(&'static str, String)> {
+    let calendar = || {
+        Some((
+            "calendar_account_state",
+            crate::calendar::linked_wire(package, data_dir)?,
+        ))
+    };
+    let todo = || Some(("todo_account_state", todo::linked_wire(package, data_dir)?));
+    calendar().or_else(todo)
 }
 
 /// 重新送出 AI 用量快取給一個實例（帳號由另一個實例變更之後）。
@@ -446,30 +511,26 @@ pub fn republish_ai(instance_key: &str, data_dir: &Path, tx: &Sender<LiveUpdate>
     ai_login::republish(tx, instance_key, data_dir);
 }
 
-/// 記下即將派發的 AI 動作：登入中的是哪個帳號、哪些帳號原本有憑證。
-/// 回傳目前是否閒置（閒置時動作會被受理，接著呼叫 [`after_ai_dispatch`]）。
-pub(crate) fn before_ai_dispatch(path: &str, data_dir: &Path) -> bool {
+/// 記下即將派發的 AI 動作之前哪些帳號有憑證。
+pub(crate) fn before_ai_dispatch(path: &str, data_dir: &Path) {
     if !path.trim_start().starts_with("ai/") {
-        return false;
+        return;
     }
     let busy = ai_login::busy();
-    let linked: Vec<Account> = Account::ALL
-        .into_iter()
+    let linked: Vec<Account> = Account::all()
         .filter(|a| a.is_ai() && a.has_credential("", data_dir))
         .collect();
     let mut reg = registry();
     reg.track_ai(busy);
     reg.ai_seen.extend(linked);
-    !busy
 }
 
 /// AI 動作受理之後。
 pub(crate) fn after_ai_dispatch(path: &str, package: &str, data_dir: &Path) {
     let path = path.trim();
     let mut reg = registry();
-    if let Some(account) = Account::ALL
-        .into_iter()
-        .find(|a| a.is_ai() && a.connect_action() == path)
+    if let Some(account) =
+        Account::all().find(|a| a.is_ai() && a.connect_action().as_deref() == Some(path))
     {
         reg.notices.remove(&(account, package.to_string()));
         reg.ai_login = Some(AiLogin {
@@ -477,10 +538,12 @@ pub(crate) fn after_ai_dispatch(path: &str, package: &str, data_dir: &Path) {
             package: package.to_string(),
             data_dir: data_dir.to_path_buf(),
             had_credential: account.has_credential(package, data_dir),
+            cancelled: false,
+            code: None,
         });
     } else {
         // 使用者自己登出：不是授權失效
-        for account in Account::ALL.into_iter().filter(|a| a.is_ai()) {
+        for account in Account::all().filter(|a| a.is_ai()) {
             if path == "ai/logout?all" || account.disconnect_action() == path {
                 reg.ai_seen.remove(&account);
                 reg.notices.remove(&(account, package.to_string()));

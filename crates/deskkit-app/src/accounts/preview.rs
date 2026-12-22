@@ -6,12 +6,13 @@ use anyhow::Result;
 use deskkit_common::ThemeMode;
 use deskkit_common::package::PackageRegistry;
 use deskkit_render::{
-    HighContrastPalette, MANAGER_FIRST_WIDGET_TAB, ManagerAccountNotice, ManagerAccountState,
-    ManagerAccountStatus, ManagerAccountsView, ManagerCenterInput, ManagerPreviewAccounts,
-    ManagerPreviewOverlay, SharedGpuDevice, render_manager_preview_png_with,
+    HighContrastPalette, MANAGER_FIRST_WIDGET_TAB, ManagerAccountNotice, ManagerAccountOffers,
+    ManagerAccountState, ManagerAccountStatus, ManagerAccountsView, ManagerCenterInput,
+    ManagerPreviewAccounts, ManagerPreviewOverlay, SharedGpuDevice,
+    render_manager_preview_png_with,
 };
 
-use super::{account_of, group};
+use super::{account_services, group};
 use crate::PreviewThumbnails;
 
 const AI: &str = "com.deskkit.ai-usage";
@@ -41,8 +42,20 @@ fn view(package: &str, states: &[(&str, ManagerAccountState)]) -> ManagerAccount
                 package: package.to_string(),
                 service: (*service).to_string(),
                 state: *state,
-                can_cancel: account_of(service)
-                    .is_some_and(deskkit_connect::accounts::Account::can_cancel),
+                code: None,
+            })
+            .collect(),
+        // 示範有內建用戶端的版本
+        offers: account_services::groups()
+            .iter()
+            .map(|g| ManagerAccountOffers {
+                instance_key: g.package.to_string(),
+                services: g
+                    .services
+                    .iter()
+                    .filter(|s| s.sign_in)
+                    .map(|s| s.id.to_string())
+                    .collect(),
             })
             .collect(),
         ..ManagerAccountsView::default()
@@ -65,10 +78,10 @@ fn shots() -> Vec<AccountShot> {
     let time_some = view(TIME, &[("calendar_google", Linked)]);
     let focus_some = view(FOCUS, &[("todo_google", Linked), ("todo_apple", Linked)]);
     let mut out = vec![
-        shot(AI, "ai_none", ManagerAccountsView::default()),
+        shot(AI, "ai_none", view("", &[])),
         shot(AI, "ai_some", ai_some.clone()),
-        shot(TIME, "time_none", ManagerAccountsView::default()),
-        shot(FOCUS, "focus_none", ManagerAccountsView::default()),
+        shot(TIME, "time_none", view("", &[])),
+        shot(FOCUS, "focus_none", view("", &[])),
         shot(FOCUS, "focus_some", focus_some.clone()),
         AccountShot {
             config: FEEDS,
@@ -97,6 +110,15 @@ fn shots() -> Vec<AccountShot> {
         v.signing_in = vec![package.to_string()];
         out.push(shot(package, name, v));
     }
+    // 要在瀏覽器輸入代碼的登入
+    let mut code = view(AI, &[("codex", Linked), ("openrouter", WaitingBrowser)]);
+    code.signing_in = vec![AI.to_string()];
+    for status in &mut code.statuses {
+        if status.state == WaitingBrowser {
+            status.code = Some("WDJB-MJHT".to_string());
+        }
+    }
+    out.push(shot(AI, "ai_waiting_code", code));
     // 更新失敗與需要重新登入；下方是上一次登入失敗的原因
     let mut ai_failed = view(AI, &[("codex", Failed), ("claude", NeedsSignIn)]);
     ai_failed.notice = Some(notice(
@@ -117,8 +139,8 @@ fn shots() -> Vec<AccountShot> {
     let mut focus_failed = view(FOCUS, &[("todo_google", NeedsSignIn)]);
     focus_failed.notice = Some(notice(
         FOCUS,
-        "todo_apple",
-        "iCloud 提醒事項：帳號或密碼不正確，請再確認一次",
+        "todo_microsoft",
+        "Microsoft To Do：等待授權逾時，請重新連結",
     ));
     out.push(shot(AI, "ai_failed", ai_failed.clone()));
     out.push(AccountShot {
@@ -126,16 +148,29 @@ fn shots() -> Vec<AccountShot> {
         ..shot(TIME, "time_failed", time_failed)
     });
     out.push(shot(FOCUS, "focus_failed", focus_failed));
-    // 登入前要先填的值、訂閱網址
-    for (package, name, step, submitted) in [
-        (TIME, "time_step", "calendar_google", false),
-        (TIME, "time_step_feed", "feed", false),
-        (FOCUS, "focus_step", "todo_apple", true),
-        (FOCUS, "focus_step_ms", "todo_microsoft", false),
+    let mut feed = shot(TIME, "time_step_feed", view("", &[]));
+    feed.accounts.feed = true;
+    out.push(feed);
+    // 沒有內建用戶端的版本
+    out.push(shot(TIME, "time_no_client", ManagerAccountsView::default()));
+    out.push(shot(
+        FOCUS,
+        "focus_no_client",
+        ManagerAccountsView::default(),
+    ));
+    // 登入前的說明
+    for (name, service, about) in [
+        ("ai_notice_claude", "claude", false),
+        ("ai_notice_antigravity", "gemini", false),
+        ("ai_about_claude", "claude", true),
     ] {
-        let mut s = shot(package, name, ManagerAccountsView::default());
-        s.accounts.step = Some(step.to_string());
-        s.accounts.step_submitted = submitted;
+        let mut s = shot(AI, name, ai_some.clone());
+        let shown = Some(service.to_string());
+        if about {
+            s.accounts.about = shown;
+        } else {
+            s.accounts.notice = shown;
+        }
         out.push(s);
     }
     // 開啟的選單
@@ -143,11 +178,11 @@ fn shots() -> Vec<AccountShot> {
         (AI, "ai_menu", ai_some.clone(), "claude"),
         (AI, "ai_menu_expired", ai_failed, "claude"),
         (AI, "ai_add", ai_some.clone(), "add"),
-        (AI, "ai_add_none", ManagerAccountsView::default(), "add"),
+        (AI, "ai_add_none", view("", &[]), "add"),
         (TIME, "time_menu", time_some, "calendar_google"),
-        (TIME, "time_add", ManagerAccountsView::default(), "add"),
+        (TIME, "time_add", view("", &[]), "add"),
         (FOCUS, "focus_menu", focus_some.clone(), "todo_apple"),
-        (FOCUS, "focus_add", ManagerAccountsView::default(), "add"),
+        (FOCUS, "focus_add", view("", &[]), "add"),
     ] {
         let mut s = shot(package, name, v);
         s.accounts.menu = Some(menu.to_string());

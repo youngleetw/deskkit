@@ -5,16 +5,17 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
+use deskkit_common::WidgetManifest;
 use deskkit_common::account_services::{self, AccountGroup};
 use deskkit_common::package::{PackageRegistry, PackageSource};
-use deskkit_connect::accounts::{self as link, Account, AccountState};
+use deskkit_connect::accounts::{self as link, Account, AccountState, AiRequest};
 use deskkit_connect::{ActionContext, LiveUpdate};
 use deskkit_render::{
-    ManagerAccountAction, ManagerAccountCommand, ManagerAccountNotice, ManagerAccountState,
-    ManagerAccountStatus, ManagerAccountsView,
+    ManagerAccountAction, ManagerAccountCommand, ManagerAccountNotice, ManagerAccountOffers,
+    ManagerAccountPage, ManagerAccountState, ManagerAccountStatus, ManagerAccountsView,
 };
 
 use super::{ActiveWidget, load_widget_config_dpapi};
@@ -28,18 +29,7 @@ const FOLLOW_UP_TIMEOUT: Duration = Duration::from_secs(660);
 
 /// 服務識別碼對應的帳號（識別碼見 [`account_services`]）。
 fn account_of(service: &str) -> Option<Account> {
-    Some(match service {
-        "codex" => Account::AiCodex,
-        "claude" => Account::AiClaude,
-        "gemini" => Account::AiGemini,
-        "openrouter" => Account::AiOpenRouter,
-        "calendar_google" => Account::CalendarGoogle,
-        "calendar_microsoft" => Account::CalendarMicrosoft,
-        "todo_google" => Account::TodoGoogle,
-        "todo_microsoft" => Account::TodoMicrosoft,
-        "todo_apple" => Account::TodoApple,
-        _ => return None,
-    })
+    Account::from_service(service)
 }
 
 /// 套件的更新動作與它是否為 AI 用量。
@@ -53,6 +43,83 @@ fn group(package: &str) -> Option<&'static AccountGroup> {
     account_services::groups()
         .iter()
         .find(|g| g.package == package)
+}
+
+/// 卡片要求開啟的帳號頁。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PageRequest {
+    instance_key: String,
+    page: Page,
+}
+
+/// 等待設定頁處理的要求（只留最新一筆；設定頁開啟後由 [`AccountDesk::query`] 取走）。
+static PAGE_REQUEST: Mutex<Option<PageRequest>> = Mutex::new(None);
+
+fn page_request() -> MutexGuard<'static, Option<PageRequest>> {
+    PAGE_REQUEST.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 「新增帳號」：開啟這張卡片的設定頁。
+const ADD_ACCOUNT_ACTION: &str = "ai/accounts";
+
+/// 設定頁要顯示的內容。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    /// 「新增帳號」選單
+    Add,
+    /// 這個服務的登入前說明
+    Notice(&'static str),
+}
+
+/// 這個動作要改由設定頁處理時，要顯示的內容。
+fn page_for(action_path: &str) -> Option<Page> {
+    if action_path.trim() == ADD_ACCOUNT_ACTION {
+        return Some(Page::Add);
+    }
+    link::notice_required(action_path).map(Page::Notice)
+}
+
+/// 小工具送出的動作要先說明風險，或是要新增帳號時，改為要求開啟設定頁並回傳 `true`。
+///
+/// 只能在權限與「使用者點擊」檢查之後呼叫。這裡不會開始登入；連結層也不接受小工具直接開始這類登入。
+pub fn open_page_for(widget: &ActiveWidget, action_path: &str) -> bool {
+    let Some(page) = page_for(action_path) else {
+        return false;
+    };
+    request_page(widget.id(), widget.package_id(), page);
+    true
+}
+
+fn request_page(instance_key: &str, package: &str, page: Page) {
+    // 只有官方的 AI 用量小工具有這個清單
+    if group(package).is_some_and(|g| g.services.iter().any(|s| s.notice.is_some())) {
+        *page_request() = Some(PageRequest {
+            instance_key: instance_key.to_string(),
+            page,
+        });
+    }
+}
+
+/// 有等待中的要求時，要開啟設定頁的實例。要求留給設定頁自己取走。
+pub fn requested_page() -> Option<String> {
+    page_request().as_ref().map(|r| r.instance_key.clone())
+}
+
+/// 載入設定時補上「已有連結的帳號」：小工具據此決定要不要定期同步。
+pub fn apply_linked_state(
+    values: &mut BTreeMap<String, String>,
+    manifest: &WidgetManifest,
+    configs_dir: &Path,
+) {
+    if account_services::group_for(manifest).is_none() {
+        return;
+    }
+    if let Some((key, value)) = configs_dir
+        .parent()
+        .and_then(|dir| link::linked_state(&manifest.widget.id, dir))
+    {
+        values.insert(key.to_string(), value);
+    }
 }
 
 const fn view_state(state: AccountState) -> ManagerAccountState {
@@ -128,6 +195,35 @@ impl AccountEnv<'_> {
         }
     }
 
+    /// 各實例可以登入的服務（沒有內建也沒有存過用戶端的服務不提供）。
+    fn offers(&self) -> Vec<ManagerAccountOffers> {
+        let mut out = Vec::new();
+        for group in account_services::groups() {
+            // 還沒放到桌面上的套件以套件 ID 的設定為準
+            let mut keys = self.siblings(group.package, group.package);
+            keys.push(group.package.to_string());
+            for key in keys {
+                let Some(instance) = self.instance(group.package, &key) else {
+                    continue;
+                };
+                let services = group
+                    .services
+                    .iter()
+                    .filter(|s| s.sign_in)
+                    .filter(|s| {
+                        account_of(s.id).is_some_and(|a| a.sign_in_available(&instance.connection))
+                    })
+                    .map(|s| s.id.to_string())
+                    .collect();
+                out.push(ManagerAccountOffers {
+                    instance_key: key,
+                    services,
+                });
+            }
+        }
+        out
+    }
+
     /// 桌面上同一個套件的其他實例。
     fn siblings(&self, package: &str, except: &str) -> Vec<String> {
         self.widgets
@@ -194,6 +290,8 @@ pub struct AccountDesk {
     /// 已經處理過的登入失敗訊息
     link_notices: BTreeMap<Account, u64>,
     notice_seq: u64,
+    /// 讀取 `offers` 時桌面上的實例
+    instances: Vec<String>,
 }
 
 impl AccountDesk {
@@ -203,8 +301,28 @@ impl AccountDesk {
         known: u64,
         env: &AccountEnv<'_>,
     ) -> Option<(u64, ManagerAccountsView)> {
+        if let Some(request) = page_request().take() {
+            self.open_page(&request);
+        }
         self.refresh(env, Instant::now());
         (self.version != known).then(|| (self.version, self.view.clone()))
+    }
+
+    /// 請設定頁切換到這個實例，並顯示登入前的說明或「新增帳號」選單。
+    fn open_page(&mut self, request: &PageRequest) {
+        self.notice_seq += 1;
+        let view = ManagerAccountsView {
+            page: Some(ManagerAccountPage {
+                id: self.notice_seq,
+                instance_key: request.instance_key.clone(),
+                service: match request.page {
+                    Page::Add => None,
+                    Page::Notice(service) => Some(service.to_string()),
+                },
+            }),
+            ..self.view.clone()
+        };
+        self.set_view(view);
     }
 
     fn refresh(&mut self, env: &AccountEnv<'_>, now: Instant) {
@@ -224,6 +342,11 @@ impl AccountDesk {
             stale |= stamp != self.cache_stamp;
             self.cache_stamp = stamp;
         }
+        let instances: Vec<String> = env.widgets.iter().map(|w| w.id().to_string()).collect();
+        if instances != self.instances {
+            self.instances = instances;
+            stale = true;
+        }
         let running = self.syncing.len();
         self.syncing.retain(|s| !s.done(now));
         stale |= self.syncing.len() != running;
@@ -232,12 +355,12 @@ impl AccountDesk {
         }
         let first = !std::mem::replace(&mut self.loaded, true);
         self.source = Some(source);
-        self.rebuild(data_dir, first);
+        self.rebuild(env, data_dir, first);
         self.follow_up(env, data_dir, now);
     }
 
     /// 重新讀取全部帳號的狀態；內容真的改變時才換版本。
-    fn rebuild(&mut self, data_dir: &Path, first: bool) {
+    fn rebuild(&mut self, env: &AccountEnv<'_>, data_dir: &Path, first: bool) {
         let mut statuses = Vec::new();
         let mut signing_in = Vec::new();
         let mut notice = self.view.notice.clone();
@@ -252,7 +375,7 @@ impl AccountDesk {
                         package: group.package.to_string(),
                         service: service.id.to_string(),
                         state,
-                        can_cancel: account.can_cancel(),
+                        code: link::device_code(account),
                     });
                 }
                 let latest = link::notice(account, group.package);
@@ -287,6 +410,8 @@ impl AccountDesk {
             syncing: self.syncing.iter().map(|s| s.package.clone()).collect(),
             signing_in,
             notice,
+            offers: env.offers(),
+            page: self.view.page.clone(),
         };
         self.set_view(view);
     }
@@ -357,11 +482,28 @@ impl AccountDesk {
             (ManagerAccountAction::Cancel, Some(account)) => {
                 let _ = link::cancel(account, &command.package);
             }
-            (ManagerAccountAction::SignIn, Some(account)) => {
-                self.sign(account, false, command, env, data_dir);
+            (ManagerAccountAction::SignIn { notice_accepted }, Some(account)) => {
+                let unread = account
+                    .connect_action()
+                    .and_then(|path| link::notice_required(&path));
+                if let Some(service) = unread.filter(|_| !notice_accepted) {
+                    // 還沒看過說明：先顯示，不開始登入
+                    self.open_page(&PageRequest {
+                        instance_key: command.instance_key.clone(),
+                        page: Page::Notice(service),
+                    });
+                } else {
+                    let request = AiRequest::SignIn { notice_accepted };
+                    self.sign(account, request, command, env, data_dir);
+                }
+            }
+            (ManagerAccountAction::CopyCode, Some(account)) => {
+                if let Some(code) = link::device_code(account) {
+                    let _ = super::write_clipboard_text(&code);
+                }
             }
             (ManagerAccountAction::SignOut, Some(account)) => {
-                self.sign(account, true, command, env, data_dir);
+                self.sign(account, AiRequest::SignOut, command, env, data_dir);
             }
             (_, None) => {}
         }
@@ -373,11 +515,12 @@ impl AccountDesk {
     fn sign(
         &mut self,
         account: Account,
-        sign_out: bool,
+        request: AiRequest,
         command: &ManagerAccountCommand,
         env: &AccountEnv<'_>,
         data_dir: &Path,
     ) {
+        let sign_out = request == AiRequest::SignOut;
         if sign_out && account.is_ai() && link::sign_in_active(true) {
             let notice = self.new_notice(
                 &command.package,
@@ -392,14 +535,16 @@ impl AccountDesk {
         };
         instance.with_context(data_dir, |ctx| {
             if account.is_ai() {
-                link::dispatch_ai_when_idle(account, sign_out, ctx, env.tx);
+                link::dispatch_ai_when_idle(account, request, ctx, env.tx);
             } else {
                 let path = if sign_out {
-                    account.disconnect_action()
+                    Some(account.disconnect_action())
                 } else {
                     account.connect_action()
                 };
-                let _ = deskkit_connect::dispatch(path, ctx, env.tx);
+                if let Some(path) = path {
+                    let _ = deskkit_connect::dispatch(&path, ctx, env.tx);
+                }
             }
         });
         self.follow_ups.push(FollowUp {

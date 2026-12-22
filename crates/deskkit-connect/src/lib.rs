@@ -85,17 +85,27 @@ pub fn dispatch(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<LiveUpda
     stocks::handle(action_path, ctx, tx)
         || calendar::handle(action_path, ctx, tx)
         || todo::handle(action_path, ctx, tx)
-        || dispatch_ai(action_path, ctx, tx)
+        || dispatch_ai(action_path, ctx, tx, false)
 }
 
-/// AI 用量動作：派發時若閒置就會被受理，讓 [`accounts`] 知道是哪個帳號正在登入。
-fn dispatch_ai(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<LiveUpdate>) -> bool {
-    let was_idle = accounts::before_ai_dispatch(action_path, ctx.data_dir);
-    let handled = ai_login::handle(action_path, ctx, tx);
-    if handled && was_idle && ctx.permits(deskkit_common::host_actions::PERM_AI_USAGE) {
-        accounts::after_ai_dispatch(action_path, ctx.widget_id, ctx.data_dir);
+/// AI 用量動作；受理時讓 [`accounts`] 知道是哪個帳號正在登入。
+///
+/// `notice_accepted`：使用者剛剛看過登入前的說明並選擇繼續。小工具的動作（[`dispatch`]）一律是 `false`。
+fn dispatch_ai(
+    action_path: &str,
+    ctx: &ActionContext<'_>,
+    tx: &Sender<LiveUpdate>,
+    notice_accepted: bool,
+) -> bool {
+    accounts::before_ai_dispatch(action_path, ctx.data_dir);
+    match ai_login::handle(action_path, ctx, tx, notice_accepted) {
+        ai_login::Handled::NotMine => return false,
+        ai_login::Handled::Skipped => {}
+        ai_login::Handled::Started => {
+            accounts::after_ai_dispatch(action_path, ctx.widget_id, ctx.data_dir);
+        }
     }
-    handled
+    true
 }
 
 /// 以具名背景執行緒執行連結工作；建立失敗時僅記錄，不影響宿主。

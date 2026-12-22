@@ -106,10 +106,10 @@ visible_when = { key = "mode", equals = "calendar" }
 [[config]]
 key = "google_client_id"
 label = "Google 用戶端 ID"
-description = "在 Google Cloud Console 建立「電腦版應用程式」用戶端後填入（DeskKit 沒有內建）"
+description = "舊版設定保留的值；沒有值時使用 DeskKit 內建的登入"
 type = "text"
 default = ""
-tier = "advanced"
+tier = "internal"
 presentation = "account_source"
 group = "Google 日曆"
 visible_when = { key = "mode", equals = "calendar" }
@@ -117,10 +117,10 @@ visible_when = { key = "mode", equals = "calendar" }
 [[config]]
 key = "google_client_secret"
 label = "Google 用戶端密鑰"
-description = "同一個 Google 用戶端的密鑰（登入後取得的授權會另外加密保存）"
+description = "舊版設定保留的值；沒有值時使用 DeskKit 內建的登入"
 type = "text"
 default = ""
-tier = "advanced"
+tier = "internal"
 presentation = "account_source"
 group = "Google 日曆"
 visible_when = { key = "mode", equals = "calendar" }
@@ -128,10 +128,10 @@ visible_when = { key = "mode", equals = "calendar" }
 [[config]]
 key = "ms_client_id"
 label = "Microsoft 應用程式 ID"
-description = "在 Microsoft Entra 註冊公用用戶端（重新導向 URI 填 http://localhost）後填入"
+description = "舊版設定保留的值；沒有值時使用 DeskKit 內建的登入"
 type = "text"
 default = ""
-tier = "advanced"
+tier = "internal"
 presentation = "account_source"
 group = "Microsoft 365"
 visible_when = { key = "mode", equals = "calendar" }
@@ -358,7 +358,7 @@ visible_when = { key = "mode", equals = "calendar" }
 id = "connect_google"
 label = "連結 Google 日曆"
 button_label = "連結帳號"
-description = "用預設瀏覽器登入，允許 DeskKit 讀取你的行程（要先填入 Google 用戶端 ID 與密鑰）"
+description = "用預設瀏覽器登入，允許 DeskKit 讀取你的行程"
 primary = true
 visible_when = { key = "mode", equals = "calendar" }
 
@@ -373,7 +373,7 @@ visible_when = { key = "mode", equals = "calendar" }
 id = "connect_microsoft"
 label = "連結 Microsoft 365 行事曆"
 button_label = "連結帳號"
-description = "用預設瀏覽器登入，允許 DeskKit 讀取你的行程（要先填入 Microsoft 應用程式 ID）"
+description = "用預設瀏覽器登入，允許 DeskKit 讀取你的行程"
 primary = true
 visible_when = { key = "mode", equals = "calendar" }
 

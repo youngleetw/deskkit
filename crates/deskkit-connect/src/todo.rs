@@ -3,7 +3,8 @@
 //! 宿主動作（由待辦小工具以 `deskkit-action://` 發出）：
 //! - `todo/sync`：抓取所有已連結帳號的待辦項目並回寫 `todo_state`；
 //! - `todo/connect?google|microsoft`：以系統瀏覽器進行 `OAuth` 授權碼 + PKCE 連結；
-//! - `todo/connect?apple`：驗證 iCloud 帳號與應用程式密碼後以 DPAPI 保存；
+//! - iCloud 提醒事項沒有瀏覽器登入，不再接受新的連結；舊版以 DPAPI 保存的應用程式密碼繼續用於同步，
+//!   `todo/disconnect?apple` 刪除它；
 //! - `todo/disconnect?google|microsoft|apple`：刪除保存的憑證；
 //! - `todo/set_done?<src>~<handle>~<done>`：把單一項目的完成狀態回寫到帳號。
 //!
@@ -303,18 +304,14 @@ impl Job {
     }
 
     /// 連結進行中的提示狀態。
-    fn send_pending(&self, target: Target, message: &str) {
+    fn send_pending(&self, provider: Provider, message: &str) {
         let connected = self.account_connected();
         let mut labels = [
             Self::account_label(connected[0], false),
             Self::account_label(connected[1], false),
             Self::account_label(connected[2], false),
         ];
-        let slot = match target {
-            Target::Provider(Provider::MicrosoftTodo) => 1,
-            Target::Apple => 2,
-            Target::Provider(_) => 0,
-        };
+        let slot = usize::from(provider == Provider::MicrosoftTodo);
         labels[slot] = "pending";
         let wire = build_account_wire(
             labels[0],
@@ -488,67 +485,36 @@ impl Job {
             .map_err(|_| "需要重新連結".to_string())
     }
 
-    fn connect(&self, target: Target, track: ConnectTrack) {
-        match target {
-            Target::Apple => self.connect_apple(track),
-            Target::Provider(provider) => {
-                let client = match oauth::client_config(provider, &self.config) {
-                    Ok(client) => client,
-                    Err(message) => {
-                        track.finish(Err(&message));
-                        self.send_account([false; 3], Some(&message));
-                        return;
-                    }
-                };
-                let waiting = format!("請在瀏覽器登入 {}", provider.label());
-                let on_waiting = || {
-                    track.waiting();
-                    self.send_pending(target, &waiting);
-                };
-                let result = oauth::run_connect(
-                    &self.widget_id,
-                    provider,
-                    &client,
-                    &self.data_dir,
-                    &on_waiting,
-                );
-                track.finish(result.as_ref().map_err(String::as_str));
-                match result {
-                    Ok(()) => {
-                        let done = format!("{} 待辦帳號已連結", provider.label());
-                        self.send_account([false; 3], Some(&done));
-                        self.sync();
-                    }
-                    Err(message) => self.send_account([false; 3], Some(&message)),
-                }
+    fn connect(&self, provider: Provider, track: ConnectTrack) {
+        let client = match oauth::client_config(provider, &self.config) {
+            Ok(client) => client,
+            Err(message) => {
+                track.finish(Err(&message));
+                self.send_account([false; 3], Some(&message));
+                return;
             }
-        }
-    }
-
-    /// iCloud 連結：驗證帳密後以 DPAPI 保存應用程式密碼。
-    fn connect_apple(&self, track: ConnectTrack) {
-        let result = self.verify_and_save_apple();
+        };
+        let waiting = format!("請在瀏覽器登入 {}", provider.label());
+        let on_waiting = || {
+            track.waiting();
+            self.send_pending(provider, &waiting);
+        };
+        let result = oauth::run_connect(
+            &self.widget_id,
+            provider,
+            &client,
+            &self.data_dir,
+            &on_waiting,
+        );
         track.finish(result.as_ref().map_err(String::as_str));
         match result {
             Ok(()) => {
-                self.send_account([false; 3], Some("iCloud 提醒事項已連結"));
+                let done = format!("{} 待辦帳號已連結", provider.label());
+                self.send_account([false; 3], Some(&done));
                 self.sync();
             }
             Err(message) => self.send_account([false; 3], Some(&message)),
         }
-    }
-
-    fn verify_and_save_apple(&self) -> Result<(), String> {
-        let apple_id = clean_setting(&self.config, "apple_id")
-            .ok_or_else(|| "請先在設定填入 Apple ID".to_string())?;
-        let password = clean_setting(&self.config, "apple_app_password")
-            .ok_or_else(|| "請先在設定填入 App 密碼".to_string())?;
-        let name = self
-            .apple_secret_name()
-            .ok_or_else(|| "無法保存 iCloud 憑證".to_string())?;
-        todo_caldav::verify_credentials(&apple_id, &password)?;
-        secret_store::save(&self.data_dir, &name, &password)
-            .map_err(|_| "iCloud 憑證保存失敗".to_string())
     }
 
     fn disconnect(&self, target: Target, leaving: ConnectTrack) {
@@ -573,6 +539,16 @@ impl Job {
             }
         }
     }
+}
+
+/// 本機已有連結時的帳號狀態（`todo_account_state` 的值）；都沒有連結時為 `None`。
+pub(crate) fn linked_wire(widget_id: &str, data_dir: &Path) -> Option<String> {
+    let label = |linked: bool| if linked { "connected" } else { "none" };
+    let google = oauth::is_connected(widget_id, Provider::GoogleTasks, data_dir);
+    let microsoft = oauth::is_connected(widget_id, Provider::MicrosoftTodo, data_dir);
+    let apple = apple_connected(widget_id, data_dir);
+    (google || microsoft || apple)
+        .then(|| build_account_wire(label(google), label(microsoft), label(apple), None))
 }
 
 fn apple_secret_name(widget_id: &str) -> Option<String> {
@@ -804,9 +780,10 @@ pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<Liv
     match verb {
         "sync" => spawn_job("todo-sync", move || job.sync()),
         "connect" => {
-            if let Some(target) = target_for(arg) {
-                let track = ConnectTrack::begin(target.account(), &job.widget_id);
-                spawn_job("todo-connect", move || job.connect(target, track));
+            // iCloud 沒有瀏覽器登入：不再接受新的連結（已連結的照常同步）
+            if let Some(Target::Provider(provider)) = target_for(arg) {
+                let track = ConnectTrack::begin(Account::from_oauth(provider), &job.widget_id);
+                spawn_job("todo-connect", move || job.connect(provider, track));
             }
         }
         "disconnect" => {

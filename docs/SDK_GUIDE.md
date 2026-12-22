@@ -412,7 +412,7 @@ IP 位址、反斜線、空白或控制字元的網址。主機名稱會轉小�
 | `notes.storage` | `notes/save`、`notes/add` | `save` 背景、`add` 點擊 | 由宿主儲存便條內容 |
 | `weather.sync` / `stocks.sync` / `calendar.sync` | `weather/…`、`stocks/sync`、`calendar/sync` | 背景 | 由宿主代為下載天氣、股價、行事曆資料 |
 | `calendar.accounts` | `calendar/connect`、`calendar/disconnect` | 點擊 | 登入或登出行事曆帳號（憑證依小工具隔離） |
-| `ai.usage` | `ai/fetch`、`ai/login`、`ai/logout` | `fetch` 背景、其他點擊 | 讀取 AI 服務用量（目前只開放官方小工具） |
+| `ai.usage` | `ai/fetch`、`ai/login`、`ai/logout`、`ai/accounts` | `fetch` 背景、其他點擊 | 讀取 AI 服務用量（目前只開放官方小工具）；`ai/accounts` 開啟設定頁的「新增帳號」 |
 
 完整定義在 `crates/deskkit-common/src/host_actions.rs`（`KNOWN_HOST_ACTION_PERMISSIONS`）；未知的權限名稱會讓 `wgt verify` 失敗。
 

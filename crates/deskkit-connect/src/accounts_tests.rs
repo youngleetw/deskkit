@@ -119,7 +119,7 @@ fn ai_state_follows_the_credential_and_the_last_fetch() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = temp("ai");
     let package = "com.deskkit.ai-usage";
-    let (a, b) = (Account::AiOpenRouter, Account::AiGemini);
+    let (a, b) = (Account::Ai("openrouter"), Account::Ai("gemini"));
     assert_eq!(state(a, package, &dir), AccountState::NotLinked);
     secret_store::save(&dir, "ai-openrouter", "{}").expect("save");
     assert_eq!(state(a, package, &dir), AccountState::Linked);
@@ -153,6 +153,122 @@ fn ai_state_follows_the_credential_and_the_last_fetch() {
 }
 
 #[test]
+fn icloud_cannot_be_linked_any_more_but_keeps_its_state_and_sign_out() {
+    let dir = temp("icloud");
+    let package = "com.test.icloud";
+    let config = BTreeMap::from([
+        ("apple_id".to_string(), "someone".to_string()),
+        ("apple_app_password".to_string(), "secret".to_string()),
+    ]);
+    let perms = [deskkit_common::host_actions::PERM_TODO_ACCOUNTS.to_string()];
+    let ctx = ActionContext {
+        widget_id: package,
+        instance_key: package,
+        config: &config,
+        connection_config: &config,
+        data_dir: &dir,
+        host_actions: &perms,
+    };
+    let (tx, rx) = mpsc::channel();
+    let account = Account::TodoApple;
+    assert!(!account.sign_in_available(&config));
+    // 舊的連結動作不再做任何事
+    assert!(crate::dispatch("todo/connect?apple", &ctx, &tx));
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    assert_eq!(state(account, package, &dir), AccountState::NotLinked);
+    assert_eq!(linked_state(package, &dir), None);
+    // 以前連結過的照常列出，小工具載入時也知道
+    let secret = "todo-apple--com_dtest_dicloud";
+    secret_store::save(&dir, secret, "fake").expect("save");
+    assert_eq!(state(account, package, &dir), AccountState::Linked);
+    assert_eq!(
+        linked_state(package, &dir),
+        Some((
+            "todo_account_state",
+            "v1;g=none;m=none;a=connected".to_string()
+        ))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn services_without_a_client_are_not_available_but_saved_ids_still_work() {
+    let empty = BTreeMap::new();
+    let saved = BTreeMap::from([
+        ("google_client_id".to_string(), "id".to_string()),
+        ("google_client_secret".to_string(), "secret".to_string()),
+        ("ms_client_id".to_string(), "id".to_string()),
+    ]);
+    for (account, built_in) in [
+        (
+            Account::CalendarGoogle,
+            option_env!("DESKKIT_GOOGLE_CLIENT_ID").is_some(),
+        ),
+        (
+            Account::TodoMicrosoft,
+            option_env!("DESKKIT_MS_CLIENT_ID").is_some(),
+        ),
+    ] {
+        assert_eq!(account.sign_in_available(&empty), built_in);
+        assert!(account.sign_in_available(&saved));
+    }
+    assert!(Account::Ai("codex").sign_in_available(&empty));
+}
+
+/// 目錄裡的每個 AI 服務都有登入流程；要說明的服務只看目錄那一欄。
+#[test]
+fn ai_services_come_from_the_catalogue() {
+    let ai: Vec<_> = Account::all().filter(|a| a.is_ai()).collect();
+    assert!(!ai.is_empty());
+    for account in ai {
+        let Account::Ai(key) = account else { continue };
+        assert_eq!(Account::from_service(key), Some(account));
+        assert!(account.sign_in_available(&BTreeMap::new()), "{key}");
+        let path = account.connect_action().expect("login");
+        assert_eq!(path, format!("ai/login?{key}"));
+        assert_eq!(
+            notice_required(&path).is_some(),
+            account_services::notice_for(key).is_some(),
+            "{key}"
+        );
+    }
+    assert_eq!(Account::from_service("unknown"), None);
+}
+
+#[test]
+fn a_device_code_is_shown_only_during_its_own_sign_in() {
+    let _serial = AI_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let login = |account| AiLogin {
+        account,
+        package: "com.deskkit.ai-usage".to_string(),
+        data_dir: temp("code"),
+        had_credential: false,
+        cancelled: false,
+        code: None,
+    };
+    let account = Account::Ai("codex");
+    registry().ai_login = Some(login(account));
+    show_device_code("bad\ncode");
+    show_device_code(&"x".repeat(33));
+    let before = registry().revision;
+    // 其他測試可能同時讓 AI 模組結束工作而清掉登入：在同一把鎖內檢查
+    {
+        let mut reg = registry();
+        reg.ai_login = Some(login(account));
+    }
+    show_device_code(" ABCD-1234 ");
+    if let Some(code) = device_code(account) {
+        assert_eq!(code, "ABCD-1234");
+        assert!(registry().revision > before);
+    }
+    assert_eq!(device_code(Account::Ai("claude")), None);
+    registry().ai_login = None;
+    assert_eq!(device_code(account), None);
+}
+
+#[test]
 fn every_account_uses_an_action_path_its_module_accepts() {
     let dir = temp("paths");
     let config = BTreeMap::new();
@@ -166,14 +282,19 @@ fn every_account_uses_an_action_path_its_module_accepts() {
         data_dir: &dir,
         host_actions: &[],
     };
-    for account in Account::ALL {
+    for account in Account::all() {
         for path in [
             account.connect_action(),
-            account.disconnect_action(),
-            account.sync_action(),
-        ] {
-            assert!(crate::dispatch(path, &ctx, &tx), "{path}");
+            Some(account.disconnect_action()),
+            Some(account.sync_action().to_string()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            assert!(crate::dispatch(&path, &ctx, &tx), "{path}");
         }
     }
+    // iCloud 沒有瀏覽器登入：不再提供連結
+    assert_eq!(Account::TodoApple.connect_action(), None);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -99,10 +99,10 @@ visible_when = { key = "mode", equals = "pomodoro" }
 [[config]]
 key = "google_client_id"
 label = "Google 用戶端 ID"
-description = "在 Google Cloud Console 建立「電腦版應用程式」用戶端後填入（DeskKit 沒有內建）。這個值不會加密"
+description = "舊版設定保留的值；沒有值時使用 DeskKit 內建的登入"
 type = "text"
 default = ""
-tier = "advanced"
+tier = "internal"
 presentation = "account_source"
 group = "Google"
 visible_when = { key = "mode", equals = "todo" }
@@ -110,10 +110,10 @@ visible_when = { key = "mode", equals = "todo" }
 [[config]]
 key = "google_client_secret"
 label = "Google 用戶端密鑰"
-description = "同一個 Google 用戶端的密鑰。以 DPAPI 加密保存（登入後取得的授權會另外加密保存）"
+description = "舊版設定保留的值；沒有值時使用 DeskKit 內建的登入"
 type = "text"
 default = ""
-tier = "advanced"
+tier = "internal"
 presentation = "account_source"
 group = "Google"
 visible_when = { key = "mode", equals = "todo" }
@@ -121,10 +121,10 @@ visible_when = { key = "mode", equals = "todo" }
 [[config]]
 key = "ms_client_id"
 label = "Microsoft 應用程式 ID"
-description = "在 Microsoft Entra 註冊公用用戶端（重新導向 URI 填 http://localhost）後填入。這個值不會加密"
+description = "舊版設定保留的值；沒有值時使用 DeskKit 內建的登入"
 type = "text"
 default = ""
-tier = "advanced"
+tier = "internal"
 presentation = "account_source"
 group = "Microsoft"
 visible_when = { key = "mode", equals = "todo" }
@@ -132,10 +132,10 @@ visible_when = { key = "mode", equals = "todo" }
 [[config]]
 key = "apple_id"
 label = "Apple ID"
-description = "iCloud 帳號（用於提醒事項的 CalDAV 連結）。這個值不會加密"
+description = "舊版連結的 iCloud 帳號，中斷連結時清除"
 type = "text"
 default = ""
-tier = "advanced"
+tier = "internal"
 presentation = "account_source"
 group = "iCloud"
 visible_when = { key = "mode", equals = "todo" }
@@ -143,10 +143,10 @@ visible_when = { key = "mode", equals = "todo" }
 [[config]]
 key = "apple_app_password"
 label = "Apple 應用程式密碼"
-description = "在 appleid.apple.com 核發的 16 位應用程式密碼（不是 iCloud 密碼）。以 DPAPI 加密保存"
+description = "舊版連結的 iCloud 帳號，中斷連結時清除"
 type = "text"
 default = ""
-tier = "advanced"
+tier = "internal"
 presentation = "account_source"
 group = "iCloud"
 visible_when = { key = "mode", equals = "todo" }
@@ -187,7 +187,7 @@ visible_when = { key = "mode", equals = "todo" }
 id = "connect_google"
 label = "連結 Google 工作"
 button_label = "連結帳號"
-description = "用預設瀏覽器登入，允許 DeskKit 讀取與勾選你的 Google 工作（要先填入 Google 用戶端 ID 與密鑰）"
+description = "用預設瀏覽器登入，允許 DeskKit 讀取與勾選你的 Google 工作"
 visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]
@@ -201,7 +201,7 @@ visible_when = { key = "mode", equals = "todo" }
 id = "connect_microsoft"
 label = "連結 Microsoft To Do"
 button_label = "連結帳號"
-description = "用預設瀏覽器登入，允許 DeskKit 讀取與勾選你的 Microsoft To Do 清單（要先填入 Microsoft 應用程式 ID）"
+description = "用預設瀏覽器登入，允許 DeskKit 讀取與勾選你的 Microsoft To Do 清單"
 visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]
@@ -209,13 +209,6 @@ id = "disconnect_microsoft"
 label = "中斷 Microsoft To Do 連結"
 button_label = "中斷連結"
 description = "刪除這台電腦上保存的 Microsoft 登入授權"
-visible_when = { key = "mode", equals = "todo" }
-
-[[actions]]
-id = "connect_apple"
-label = "連結 iCloud 提醒事項"
-button_label = "連結帳號"
-description = "填入 Apple ID 與應用程式密碼後，通過 CalDAV 讀取與勾選 iCloud 提醒事項"
 visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]

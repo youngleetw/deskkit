@@ -28,21 +28,44 @@ fn ms_client() -> ClientConfig {
 }
 
 #[test]
-fn client_config_requires_user_supplied_ids() {
+fn saved_clients_win_over_built_in_ones_and_neither_means_unavailable() {
+    let none = BuiltInClients::default();
+    let client_config = |provider, config: &_| client_from(provider, config, none);
     let empty = config(&[]);
     assert_eq!(
         client_config(Provider::Google, &empty).err().as_deref(),
-        Some("請先在設定填入 Google 用戶端 ID")
+        Some("這個版本沒有提供 Google 登入")
     );
     assert_eq!(
         client_config(Provider::Microsoft, &empty).err().as_deref(),
-        Some("請先在設定填入 Microsoft 應用程式 ID")
+        Some("這個版本沒有提供 Microsoft 登入")
     );
     let id_only = config(&[("google_client_id", " 123-abc.apps.googleusercontent.com ")]);
-    assert_eq!(
-        client_config(Provider::Google, &id_only).err().as_deref(),
-        Some("請先在設定填入 Google 用戶端密鑰")
-    );
+    assert!(client_config(Provider::Google, &id_only).is_err());
+    let built_in = BuiltInClients {
+        google_id: Some("built-in-id"),
+        google_secret: Some("built-in-secret"),
+        microsoft_id: Some("built-in-ms"),
+    };
+    // 沒有存過的值，或只存了一半：用內建的整組，不混用
+    for config in [&empty, &id_only] {
+        let google = client_from(Provider::GoogleTasks, config, built_in).ok();
+        assert!(
+            google
+                == Some(ClientConfig {
+                    client_id: "built-in-id".to_string(),
+                    client_secret: Some("built-in-secret".to_string()),
+                })
+        );
+    }
+    let microsoft = client_from(Provider::Microsoft, &empty, built_in).ok();
+    assert!(microsoft.is_some_and(|c| c.client_id == "built-in-ms"));
+    // 建置環境裡的空字串等於沒有提供
+    let blank = BuiltInClients {
+        microsoft_id: Some(" "),
+        ..none
+    };
+    assert!(client_from(Provider::Microsoft, &empty, blank).is_err());
     let full = config(&[
         ("google_client_id", " 123-abc.apps.googleusercontent.com "),
         ("google_client_secret", "GOCSPX-s3cr3t"),
@@ -50,6 +73,8 @@ fn client_config_requires_user_supplied_ids() {
     ]);
     assert!(client_config(Provider::Google, &full).ok() == Some(google_client()));
     assert!(client_config(Provider::Microsoft, &full).ok() == Some(ms_client()));
+    assert!(client_from(Provider::Google, &full, built_in).ok() == Some(google_client()));
+    assert!(client_from(Provider::Microsoft, &full, built_in).ok() == Some(ms_client()));
     // 含空白、控制字元或引號的值視為未填
     let bad = config(&[("ms_client_id", "abc def"), ("google_client_id", "a\"b")]);
     assert!(client_config(Provider::Microsoft, &bad).is_err());

@@ -4,16 +4,18 @@
 //!   [`ManagerHostEvent::QueryAccounts`] 提供（版本號沒變時宿主不回傳內容）。這裡不接觸權杖、也不讀檔。
 //! - 操作以 [`ManagerAccountCommand`] 送回宿主，由宿主執行既有的登入、同步與登出流程。
 //! - 行事曆訂閱網址是秘密：畫面、朗讀與選單都只出現主機名稱，輸入時一律遮罩。
+//! - 登入一律在預設瀏覽器完成，這裡沒有任何帳號或密碼的輸入欄；有風險的服務先顯示一段說明。
 //! - 登出與移除用視窗內的工作表確認一次（與匯入版面相同的做法）。
 
 #![allow(unsafe_code)] // Direct2D 繪圖邊界
 
 use deskkit_common::account_services::{self, AccountGroup, AccountService};
-use deskkit_common::{ColorRgba, ThemeMode, WidgetManifest, ics_sources, is_sensitive_config_key};
+use deskkit_common::{ColorRgba, ThemeMode, WidgetManifest, ics_sources};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1DeviceContext};
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
+use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
 use windows_numerics::Vector2;
 
 use super::{
@@ -58,8 +60,28 @@ pub struct ManagerAccountStatus {
     pub service: String,
     /// 目前的狀態
     pub state: ManagerAccountState,
-    /// 等待瀏覽器時能不能真的取消
-    pub can_cancel: bool,
+    /// 等待瀏覽器時要使用者到網頁輸入的代碼（只顯示與複製）
+    pub code: Option<String>,
+}
+
+/// 一個實例可以登入的服務。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagerAccountOffers {
+    /// 實例鍵
+    pub instance_key: String,
+    /// 服務識別碼
+    pub services: Vec<String>,
+}
+
+/// 宿主要求顯示的帳號頁（卡片上的登入或「新增帳號」按鈕）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagerAccountPage {
+    /// 識別碼（新的要求一定比較大）
+    pub id: u64,
+    /// 要切換到的實例
+    pub instance_key: String,
+    /// 顯示這個服務的登入前說明；`None` 為開啟「新增帳號」選單
+    pub service: Option<String>,
 }
 
 /// 要讓使用者知道的一句話（登入失敗的原因、更新太頻繁…）。
@@ -88,15 +110,24 @@ pub struct ManagerAccountsView {
     pub signing_in: Vec<String>,
     /// 目前的訊息
     pub notice: Option<ManagerAccountNotice>,
+    /// 各實例可以登入的服務；沒有列出的實例比照套件本身
+    pub offers: Vec<ManagerAccountOffers>,
+    /// 要顯示的帳號頁
+    pub page: Option<ManagerAccountPage>,
 }
 
 /// 使用者對帳號的操作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagerAccountAction {
     /// 登入或連結
-    SignIn,
+    SignIn {
+        /// 使用者剛剛看過登入前的說明並選擇繼續
+        notice_accepted: bool,
+    },
     /// 取消等待中的登入
     Cancel,
+    /// 複製要到網頁輸入的代碼
+    CopyCode,
     /// 立即更新
     Sync,
     /// 登出或中斷連結（已確認）
@@ -125,12 +156,14 @@ pub enum AccountHit {
     Add,
     /// 取消等待中的登入
     Cancel(String),
-    /// 登入步驟的第 n 個輸入框
-    StepField(usize),
-    /// 登入步驟的「繼續」
-    StepContinue,
-    /// 登入步驟的「取消」
-    StepDismiss,
+    /// 複製要到網頁輸入的代碼
+    CopyCode(String),
+    /// 新增訂閱網址的輸入框
+    FeedField,
+    /// 「加入」訂閱網址
+    FeedAdd,
+    /// 取消新增訂閱網址
+    FeedDismiss,
     /// 確認工作表的按鈕（`true` = 執行）
     Confirm(bool),
 }
@@ -153,64 +186,52 @@ pub enum AccountMenu {
     Row(AccountRow),
 }
 
-/// 登入步驟的一個輸入框。
+/// 新增行事曆訂閱網址（訂閱不是登入，沒有其他輸入步驟）。
 #[derive(Debug, Clone)]
-struct StepField {
-    /// 設定鍵；訂閱網址為空字串（另外驗證後才寫入）
-    key: &'static str,
-    label: &'static str,
-    value: String,
-}
-
-impl StepField {
-    fn sensitive(&self) -> bool {
-        self.key.is_empty() || is_sensitive_config_key(self.key)
-    }
-}
-
-/// 要先填值才能登入（或新增訂閱網址）的步驟。
-#[derive(Debug, Clone)]
-struct AccountStep {
+struct FeedStep {
     instance_key: String,
-    /// `None` 為新增訂閱網址
-    service: Option<&'static AccountService>,
-    fields: Vec<StepField>,
-    active: usize,
+    url: String,
     message: Option<&'static str>,
-    /// 缺值訊息（帶欄位名稱）
-    missing: Option<&'static str>,
 }
 
-impl AccountStep {
-    fn title(&self) -> String {
-        self.service.map_or_else(
-            || "新增行事曆訂閱".to_string(),
-            |s| format!("登入 {}", s.name),
-        )
-    }
+const FEED_TITLE: &str = "新增行事曆訂閱";
+const FEED_HELP: &str =
+    "貼上 Google、Outlook 或 iCloud 行事曆的私人網址（https:// 或 webcal:// 開頭）。";
+const FEED_LABEL: &str = "訂閱網址";
 
-    fn help(&self) -> &'static str {
-        self.service.map_or(
-            "貼上 Google、Outlook 或 iCloud 行事曆的私人網址（https:// 或 webcal:// 開頭）。",
-            |s| s.help,
-        )
-    }
-
-    fn message(&self) -> Option<String> {
-        self.missing
-            .map(|label| format!("請先填入「{label}」"))
-            .or_else(|| self.message.map(str::to_string))
-    }
+/// 確認之後要做的事。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConfirmKind {
+    /// 登出或移除一列
+    Remove(AccountRow),
+    /// 看過說明後開始登入
+    SignIn(&'static str),
+    /// 只看說明
+    About(&'static str),
 }
 
-/// 等待確認的登出或移除。
+/// 顯示中的確認工作表。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AccountConfirm {
     instance_key: String,
-    row: AccountRow,
+    kind: ConfirmKind,
     title: String,
     body: String,
-    button: &'static str,
+    /// 執行的按鈕；只看說明時為 `None`（只有一個「關閉」）
+    button: Option<&'static str>,
+    /// 關閉後焦點回到哪裡
+    origin: AccountHit,
+}
+
+impl AccountConfirm {
+    /// 不執行任何事的按鈕（預設按鈕，也是 Esc）。
+    const fn dismiss_label(&self) -> &'static str {
+        if self.button.is_some() {
+            "取消"
+        } else {
+            "關閉"
+        }
+    }
 }
 
 /// 帳號清單的介面狀態。
@@ -218,10 +239,12 @@ struct AccountConfirm {
 pub(super) struct AccountUi {
     revision: u64,
     view: ManagerAccountsView,
-    step: Option<AccountStep>,
+    step: Option<FeedStep>,
     confirm: Option<AccountConfirm>,
     /// 換頁後不再顯示到這個識別碼為止的訊息
     seen_notice: u64,
+    /// 處理過的 [`ManagerAccountPage`]
+    seen_page: u64,
 }
 
 impl AccountUi {
@@ -251,10 +274,10 @@ impl AccountUi {
     }
 }
 
-/// 列內編輯屬於登入步驟時的鍵（不是小工具設定）。
-const STEP_EDIT_KEY: &str = "account:step";
+/// 列內編輯屬於新增訂閱網址時的鍵（不是小工具設定）。
+const STEP_EDIT_KEY: &str = "account:feed";
 
-/// 列內編輯是否屬於登入步驟。
+/// 列內編輯是否屬於新增訂閱網址。
 pub(super) fn is_step_edit(edit: &InlineEditState) -> bool {
     edit.key == STEP_EDIT_KEY
 }
@@ -288,7 +311,18 @@ struct RowModel {
     name: String,
     icon: &'static str,
     state: ManagerAccountState,
-    can_cancel: bool,
+    /// 等待瀏覽器時要輸入的代碼
+    code: Option<String>,
+}
+
+impl RowModel {
+    /// 狀態文字；有代碼時說明要輸入什麼。
+    fn status_text(&self) -> String {
+        match &self.code {
+            Some(code) => format!("請在瀏覽器輸入代碼 {code}"),
+            None => state_text(self.state).to_string(),
+        }
+    }
 }
 
 fn service_icon(service: &AccountService) -> &'static str {
@@ -301,13 +335,26 @@ fn service_icon(service: &AccountService) -> &'static str {
 }
 
 impl ManagerAccountsView {
-    fn status(&self, package: &str, service: &str) -> (ManagerAccountState, bool) {
+    fn status(&self, package: &str, service: &str) -> ManagerAccountState {
         self.statuses
             .iter()
             .find(|s| s.package == package && s.service == service)
-            .map_or((ManagerAccountState::NotLinked, false), |s| {
-                (s.state, s.can_cancel)
-            })
+            .map_or(ManagerAccountState::NotLinked, |s| s.state)
+    }
+
+    fn device_code(&self, package: &str, service: &str) -> Option<&str> {
+        self.statuses
+            .iter()
+            .find(|s| s.package == package && s.service == service)
+            .and_then(|s| s.code.as_deref())
+    }
+
+    /// 這個實例能不能登入某個服務。
+    fn offers_sign_in(&self, entry: &ManagerWidgetEntry, service: &str) -> bool {
+        let of = |key: &str| self.offers.iter().find(|o| o.instance_key == key);
+        of(&entry.instance_key)
+            .or_else(|| of(&entry.manifest.widget.id))
+            .is_some_and(|o| o.services.iter().any(|s| s == service))
     }
 
     fn is_signing_in(&self, package: &str) -> bool {
@@ -342,13 +389,16 @@ fn rows(
         .services
         .iter()
         .filter_map(|s| {
-            let (state, can_cancel) = view.status(group.package, s.id);
+            let state = view.status(group.package, s.id);
             (state != S::NotLinked).then(|| RowModel {
                 row: AccountRow::Service(s.id.to_string()),
                 name: s.name.to_string(),
                 icon: service_icon(s),
                 state: shown(state),
-                can_cancel,
+                code: view
+                    .device_code(group.package, s.id)
+                    .filter(|_| state == S::WaitingBrowser)
+                    .map(str::to_string),
             })
         })
         .collect();
@@ -366,7 +416,7 @@ fn rows(
                     name,
                     icon: "link",
                     state: shown(if failed { S::Failed } else { S::Linked }),
-                    can_cancel: false,
+                    code: None,
                 }
             }),
     );
@@ -378,7 +428,7 @@ const fn state_text(state: ManagerAccountState) -> &'static str {
     match state {
         ManagerAccountState::NotLinked => "未連結",
         ManagerAccountState::Connecting => "連線中…",
-        ManagerAccountState::WaitingBrowser => "請在瀏覽器完成登入…",
+        ManagerAccountState::WaitingBrowser => "請在瀏覽器完成登入",
         ManagerAccountState::Linked => "已連結",
         ManagerAccountState::NeedsSignIn => "需要重新登入",
         ManagerAccountState::Failed => "更新失敗",
@@ -417,7 +467,10 @@ fn add_entries(
     let mut out: Vec<MenuEntry> = group
         .services
         .iter()
-        .filter(|s| view.status(group.package, s.id).0 == ManagerAccountState::NotLinked)
+        .filter(|s| {
+            view.status(group.package, s.id) == ManagerAccountState::NotLinked
+                && view.offers_sign_in(entry, s.id)
+        })
         .map(|s| {
             MenuEntry::Item(MenuItem {
                 icon: Some(service_icon(s)),
@@ -446,6 +499,7 @@ const FEED_ITEM: &str = "feed";
 const ITEM_SYNC: &str = "sync";
 const ITEM_SIGN_IN: &str = "sign-in";
 const ITEM_SHOW: &str = "show";
+const ITEM_ABOUT: &str = "about";
 const ITEM_SIGN_OUT: &str = "sign-out";
 
 /// 布林設定目前是否開啟。
@@ -496,7 +550,9 @@ fn row_entries(
             };
             let shown = service.show_key.is_none_or(|key| is_on(entry, key));
             let mut out = vec![sync(!shown)];
-            if view.status(group.package, id).0 == ManagerAccountState::NeedsSignIn {
+            if view.status(group.package, id) == ManagerAccountState::NeedsSignIn
+                && view.offers_sign_in(entry, id)
+            {
                 out.push(MenuEntry::Item(MenuItem {
                     disabled: view.is_signing_in(group.package),
                     ..MenuItem::new(ITEM_SIGN_IN, "重新登入")
@@ -509,30 +565,13 @@ fn row_entries(
                     ..MenuItem::new(ITEM_SHOW, "顯示在卡片上")
                 }));
             }
+            if service.notice.is_some() {
+                out.push(MenuEntry::Item(MenuItem::new(ITEM_ABOUT, "關於這個登入…")));
+            }
             out.extend(remove(service.sign_out));
             out
         }
     }
-}
-
-/// 登入前是否要先顯示輸入步驟：缺值、上一次登入失敗，或登入本身就是輸入密碼。
-fn needs_step(
-    view: &ManagerAccountsView,
-    group: &AccountGroup,
-    service: &AccountService,
-    entry: &ManagerWidgetEntry,
-) -> bool {
-    let missing = service.fields.iter().any(|f| {
-        entry
-            .config_values
-            .get(f.key)
-            .is_none_or(|v| v.trim().is_empty())
-    });
-    let failed = view.notice.as_ref().is_some_and(|n| {
-        n.package == group.package && n.failed_service.as_deref() == Some(service.id)
-    });
-    let by_password = service.ask_every_time;
-    !service.fields.is_empty() && (missing || failed || by_password)
 }
 
 /// 目前要顯示的訊息。
@@ -546,7 +585,7 @@ fn visible_notice<'a>(ui: &'a ManagerUiState, package: &str) -> Option<&'a str> 
 }
 
 /// 這個實例開著的輸入步驟。
-fn step_of<'a>(ui: &'a ManagerUiState, entry: &ManagerWidgetEntry) -> Option<&'a AccountStep> {
+fn step_of<'a>(ui: &'a ManagerUiState, entry: &ManagerWidgetEntry) -> Option<&'a FeedStep> {
     ui.accounts
         .step
         .as_ref()
@@ -626,10 +665,36 @@ fn build_confirm(
     };
     Some(AccountConfirm {
         instance_key: entry.instance_key.clone(),
-        row: row.clone(),
+        kind: ConfirmKind::Remove(row.clone()),
         title,
         body,
-        button,
+        button: Some(button),
+        origin: AccountHit::More(row.clone()),
+    })
+}
+
+/// 登入前的說明（`about` 時只看說明）；不需要說明的服務為 `None`。
+fn build_notice(
+    entry: &ManagerWidgetEntry,
+    service: &AccountService,
+    about: bool,
+    origin: AccountHit,
+) -> Option<AccountConfirm> {
+    Some(AccountConfirm {
+        instance_key: entry.instance_key.clone(),
+        kind: if about {
+            ConfirmKind::About(service.id)
+        } else {
+            ConfirmKind::SignIn(service.id)
+        },
+        title: if about {
+            format!("關於 {} 的登入", service.name)
+        } else {
+            account_services::NOTICE_TITLE.to_string()
+        },
+        body: service.notice?.to_string(),
+        button: (!about).then_some("繼續"),
+        origin,
     })
 }
 
@@ -656,7 +721,49 @@ impl WindowRuntime<'_, '_> {
         if changed {
             self.refresh_account_menu();
         }
-        changed
+        self.show_requested_page(hwnd) || changed
+    }
+
+    /// 宿主要求的帳號頁：切換到那個小工具，顯示登入前的說明或「新增帳號」選單。
+    /// 其他工作表開著時先等它關閉。
+    fn show_requested_page(&mut self, hwnd: HWND) -> bool {
+        let seen = self.ui.accounts.seen_page;
+        let Some(page) = self.ui.accounts.view.page.clone().filter(|p| p.id > seen) else {
+            return false;
+        };
+        if self.ui.consent.is_some() || self.ui.scenes.sheet.is_some() {
+            return false;
+        }
+        self.ui.accounts.seen_page = page.id;
+        let Some(w_idx) = self
+            .ui
+            .widgets
+            .iter()
+            .position(|w| w.instance_key == page.instance_key)
+        else {
+            return false;
+        };
+        self.ui.close_menu();
+        self.cancel_inline_edit(hwnd);
+        self.ui.accounts.confirm = None;
+        self.switch_tab(MANAGER_FIRST_WIDGET_TAB + w_idx);
+        // 先畫出新的頁面，清單的位置才正確
+        self.redraw(hwnd);
+        if hwnd != HWND::default() {
+            // SAFETY: `hwnd` 是目前執行緒擁有的管理中心視窗；使用者剛點擊了同一個程式的卡片。
+            let _ = unsafe { SetForegroundWindow(hwnd) };
+        }
+        let service = page.service.as_deref().and_then(|id| {
+            let entry = self.ui.widgets.get(w_idx)?;
+            group_of(entry)?.service(id)
+        });
+        if page.service.is_some() {
+            self.sign_in(w_idx, service, AccountHit::Add);
+            self.after_input(hwnd);
+        } else if let Some(menu) = build_menu(&self.ui, w_idx, &AccountMenu::Add) {
+            self.open_menu(hwnd, menu);
+        }
+        true
     }
 
     /// 選單開著時狀態改變：換成新的項目，反白留在同一個項目上。
@@ -721,9 +828,12 @@ impl WindowRuntime<'_, '_> {
             AccountHit::Cancel(service) => {
                 self.send_account(w_idx, Some(&service), ManagerAccountAction::Cancel);
             }
-            AccountHit::StepField(index) => self.open_step_field(hwnd, index),
-            AccountHit::StepContinue => self.continue_account_step(hwnd),
-            AccountHit::StepDismiss => self.close_account_step(hwnd),
+            AccountHit::CopyCode(service) => {
+                self.send_account(w_idx, Some(&service), ManagerAccountAction::CopyCode);
+            }
+            AccountHit::FeedField => self.open_feed_field(hwnd),
+            AccountHit::FeedAdd => self.submit_step_field(hwnd),
+            AccountHit::FeedDismiss => self.close_account_step(hwnd),
             AccountHit::Confirm(accept) => self.close_account_confirm(hwnd, accept),
         }
     }
@@ -743,8 +853,10 @@ impl WindowRuntime<'_, '_> {
             return;
         };
         match (target, id) {
-            (AccountMenu::Add, FEED_ITEM) => self.open_account_step(hwnd, w_idx, None),
-            (AccountMenu::Add, service) => self.sign_in(hwnd, w_idx, group.service(service)),
+            (AccountMenu::Add, FEED_ITEM) => self.open_feed_step(hwnd, w_idx),
+            (AccountMenu::Add, service) => {
+                self.sign_in(w_idx, group.service(service), AccountHit::Add);
+            }
             (AccountMenu::Row(row), ITEM_SYNC) => {
                 let service = match row {
                     AccountRow::Service(id) => Some(id.as_str()),
@@ -753,7 +865,14 @@ impl WindowRuntime<'_, '_> {
                 self.send_account(w_idx, service, ManagerAccountAction::Sync);
             }
             (AccountMenu::Row(AccountRow::Service(service)), ITEM_SIGN_IN) => {
-                self.sign_in(hwnd, w_idx, group.service(service));
+                let origin = AccountHit::More(AccountRow::Service(service.clone()));
+                self.sign_in(w_idx, group.service(service), origin);
+            }
+            (AccountMenu::Row(AccountRow::Service(service)), ITEM_ABOUT) => {
+                let origin = AccountHit::More(AccountRow::Service(service.clone()));
+                self.ui.accounts.confirm = group
+                    .service(service)
+                    .and_then(|s| build_notice(&entry, s, true, origin));
             }
             (AccountMenu::Row(AccountRow::Service(service)), ITEM_SHOW) => {
                 if let Some(key) = group.service(service).and_then(|s| s.show_key) {
@@ -770,22 +889,24 @@ impl WindowRuntime<'_, '_> {
         self.after_input(hwnd);
     }
 
-    /// 開始登入：缺值時先顯示輸入步驟，否則直接執行既有的登入流程。
-    fn sign_in(&mut self, hwnd: HWND, w_idx: usize, service: Option<&'static AccountService>) {
+    /// 開始登入：有風險的服務先顯示說明，其他的直接開啟瀏覽器。
+    fn sign_in(
+        &mut self,
+        w_idx: usize,
+        service: Option<&'static AccountService>,
+        origin: AccountHit,
+    ) {
         let Some((entry, service)) = self.ui.widgets.get(w_idx).zip(service) else {
             return;
         };
-        let Some(group) = group_of(entry) else {
-            return;
-        };
-        if needs_step(&self.ui.accounts.view, group, service, entry) {
-            self.open_account_step(hwnd, w_idx, Some(service));
+        if let Some(notice) = build_notice(entry, service, false, origin) {
+            self.ui.accounts.confirm = Some(notice);
         } else {
-            self.start_sign_in(w_idx, service);
+            self.start_sign_in(w_idx, service, false);
         }
     }
 
-    fn start_sign_in(&mut self, w_idx: usize, service: &AccountService) {
+    fn start_sign_in(&mut self, w_idx: usize, service: &AccountService, notice_accepted: bool) {
         // 剛新增的帳號一定要看得到：之前隱藏過的服務重新顯示在卡片上
         if let Some(key) = service.show_key {
             let hidden = self
@@ -800,27 +921,21 @@ impl WindowRuntime<'_, '_> {
         if !self.ui.config_dirty_widgets.is_empty() {
             self.emit_live_change();
         }
-        self.send_account(w_idx, Some(service.id), ManagerAccountAction::SignIn);
+        self.send_account(
+            w_idx,
+            Some(service.id),
+            ManagerAccountAction::SignIn { notice_accepted },
+        );
     }
 
-    fn open_account_step(
-        &mut self,
-        hwnd: HWND,
-        w_idx: usize,
-        service: Option<&'static AccountService>,
-    ) {
+    fn open_feed_step(&mut self, hwnd: HWND, w_idx: usize) {
         let Some(entry) = self.ui.widgets.get(w_idx) else {
             return;
         };
-        let step = new_step(entry, service);
+        let step = new_feed_step(entry);
         self.cancel_inline_edit(hwnd);
-        let first = step
-            .fields
-            .iter()
-            .position(|f| f.value.trim().is_empty())
-            .unwrap_or(step.fields.len().saturating_sub(1));
         self.ui.accounts.step = Some(step);
-        self.open_step_field(hwnd, first);
+        self.open_feed_field(hwnd);
     }
 
     /// Esc：先關閉確認工作表，再收起輸入步驟；都沒有開啟時回傳 `false`。
@@ -856,34 +971,16 @@ impl WindowRuntime<'_, '_> {
             .position(|w| w.instance_key == step.instance_key)
     }
 
-    /// 把原生輸入欄移到第 `index` 個欄位。
-    fn open_step_field(&mut self, hwnd: HWND, index: usize) {
+    /// 在訂閱網址欄顯示原生輸入欄。
+    fn open_feed_field(&mut self, hwnd: HWND) {
         self.stash_step_draft();
         let Some(w_idx) = self.step_widget() else {
             return;
         };
-        let Some(step) = self.ui.accounts.step.as_mut() else {
+        let Some(draft) = self.ui.accounts.step.as_ref().map(|s| s.url.clone()) else {
             return;
         };
-        let Some(field) = step.fields.get(index) else {
-            return;
-        };
-        step.active = index;
-        let (label, sensitive, draft) = (field.label, field.sensitive(), field.value.clone());
-        self.begin_inline_edit(
-            hwnd,
-            InlineEditState {
-                w_idx,
-                key: STEP_EDIT_KEY.to_string(),
-                sensitive,
-                revealed: false,
-                draft,
-                field_rect: None,
-                scene: None,
-            },
-            label,
-            "",
-        );
+        self.begin_inline_edit(hwnd, feed_edit(w_idx, draft), FEED_LABEL, "");
     }
 
     /// 把輸入中的內容收回步驟（換欄位、繼續與失去輸入欄之前）。
@@ -896,49 +993,12 @@ impl WindowRuntime<'_, '_> {
             .as_ref()
             .map_or_else(|| edit.draft.clone(), inline_field::InlineTextField::text);
         if let Some(step) = self.ui.accounts.step.as_mut() {
-            if let Some(field) = step.fields.get_mut(step.active) {
-                field.value = text.trim().to_string();
-            }
+            step.url = text.trim().to_string();
         }
     }
 
-    /// 在輸入欄按 Enter：移到下一個空的欄位，都填好了就繼續。
-    pub(super) fn submit_step_field(&mut self, hwnd: HWND) {
-        self.stash_step_draft();
-        let next = self.ui.accounts.step.as_ref().and_then(|step| {
-            let after = step.active + 1;
-            step.fields
-                .iter()
-                .skip(after)
-                .position(|f| f.value.is_empty())
-                .map(|i| i + after)
-        });
-        match next {
-            Some(index) => self.open_step_field(hwnd, index),
-            None => self.continue_account_step(hwnd),
-        }
-    }
-
-    /// 在輸入欄按 Tab：下一個（或上一個）欄位；到頭時回傳接下來要聚焦的按鈕。
+    /// 在輸入欄按 Tab：移到旁邊的按鈕或前一個控制項。
     pub(super) fn tab_step_field(&mut self, hwnd: HWND, backward: bool) {
-        let Some((active, count)) = self
-            .ui
-            .accounts
-            .step
-            .as_ref()
-            .map(|s| (s.active, s.fields.len()))
-        else {
-            return;
-        };
-        let next = if backward {
-            active.checked_sub(1)
-        } else {
-            Some(active + 1).filter(|i| *i < count)
-        };
-        if let Some(index) = next {
-            self.open_step_field(hwnd, index);
-            return;
-        }
         self.stash_step_draft();
         search_field::focus_window(hwnd);
         let Some(w_idx) = self.step_widget() else {
@@ -946,47 +1006,19 @@ impl WindowRuntime<'_, '_> {
         };
         let key = |hit: AccountHit| a11y::hit_key(&HitId::Account(w_idx, hit));
         if backward {
-            self.ui.focus.set(Some(key(AccountHit::StepField(active))));
+            self.ui.focus.set(Some(key(AccountHit::FeedField)));
             self.handle_nav_key(hwnd, super::NavKey::Tab { shift: true }, false);
         } else {
-            self.move_focus(hwnd, Some(key(AccountHit::StepDismiss)));
+            self.move_focus(hwnd, Some(key(AccountHit::FeedDismiss)));
         }
     }
 
-    /// 「繼續」：檢查必填欄位、保存，然後開始登入（或加入訂閱網址）。
-    fn continue_account_step(&mut self, hwnd: HWND) {
+    /// 「加入」或在輸入欄按 Enter：檢查網址、保存並同步。
+    pub(super) fn submit_step_field(&mut self, hwnd: HWND) {
         self.stash_step_draft();
         let Some(w_idx) = self.step_widget() else {
             return;
         };
-        let Some(step) = self.ui.accounts.step.as_mut() else {
-            return;
-        };
-        (step.message, step.missing) = (None, None);
-        let Some(service) = step.service else {
-            self.add_feed(hwnd, w_idx);
-            return;
-        };
-        if let Some(index) = step.fields.iter().position(|f| f.value.is_empty()) {
-            step.missing = step.fields.get(index).map(|f| f.label);
-            self.open_step_field(hwnd, index);
-            return;
-        }
-        let values: Vec<(&'static str, String)> = step
-            .fields
-            .iter()
-            .map(|f| (f.key, f.value.clone()))
-            .collect();
-        for (key, value) in values {
-            self.set_account_config(w_idx, key, value);
-        }
-        self.close_account_step(hwnd);
-        self.emit_live_change();
-        self.start_sign_in(w_idx, service);
-        let _ = self.poll_accounts(hwnd);
-    }
-
-    fn add_feed(&mut self, hwnd: HWND, w_idx: usize) {
         let Some(entry) = self.ui.widgets.get(w_idx) else {
             return;
         };
@@ -997,8 +1029,7 @@ impl WindowRuntime<'_, '_> {
         let Some(step) = self.ui.accounts.step.as_mut() else {
             return;
         };
-        let input = step.fields.first().map_or("", |f| f.value.as_str());
-        match ics_sources::add(&raw, input) {
+        match ics_sources::add(&raw, &step.url) {
             Ok(value) => {
                 self.set_account_config(w_idx, key, value);
                 self.close_account_step(hwnd);
@@ -1008,12 +1039,12 @@ impl WindowRuntime<'_, '_> {
             }
             Err(message) => {
                 step.message = Some(message);
-                self.open_step_field(hwnd, 0);
+                self.open_feed_field(hwnd);
             }
         }
     }
 
-    /// 關閉確認工作表；`accept` 時執行登出或移除。
+    /// 關閉確認工作表；`accept` 時執行登出、移除或開始登入。
     pub(super) fn close_account_confirm(&mut self, hwnd: HWND, accept: bool) {
         let Some(confirm) = self.ui.accounts.confirm.take() else {
             return;
@@ -1023,12 +1054,13 @@ impl WindowRuntime<'_, '_> {
             .widgets
             .iter()
             .position(|w| w.instance_key == confirm.instance_key);
-        // 焦點回到原來那一列；執行後那一列會消失，改到「新增帳號」
+        let accept = accept && confirm.button.is_some();
+        // 焦點回到原來的控制項；執行後那一列會消失，改到「新增帳號」
         if let Some(w_idx) = w_idx {
             let hit = if accept {
                 AccountHit::Add
             } else {
-                AccountHit::More(confirm.row.clone())
+                confirm.origin.clone()
             };
             let key = a11y::hit_key(&HitId::Account(w_idx, hit));
             self.ui.focus.set(Some(key));
@@ -1036,11 +1068,23 @@ impl WindowRuntime<'_, '_> {
         let Some(w_idx) = w_idx.filter(|_| accept) else {
             return;
         };
-        match &confirm.row {
-            AccountRow::Service(id) => {
-                self.send_account(w_idx, Some(id), ManagerAccountAction::SignOut);
+        match &confirm.kind {
+            ConfirmKind::About(_) => {}
+            ConfirmKind::SignIn(id) => {
+                let service = self
+                    .ui
+                    .widgets
+                    .get(w_idx)
+                    .and_then(|entry| group_of(entry)?.service(id));
+                if let Some(service) = service {
+                    self.start_sign_in(w_idx, service, true);
+                }
             }
-            AccountRow::Feed(index) => {
+            ConfirmKind::Remove(AccountRow::Service(id)) => {
+                self.send_account(w_idx, Some(id), ManagerAccountAction::SignOut);
+                self.clear_saved_login(id);
+            }
+            ConfirmKind::Remove(AccountRow::Feed(index)) => {
                 let updated = self.ui.widgets.get(w_idx).and_then(|entry| {
                     let group = group_of(entry)?;
                     let key = group.feeds_key?;
@@ -1057,33 +1101,50 @@ impl WindowRuntime<'_, '_> {
     }
 }
 
-fn new_step(entry: &ManagerWidgetEntry, service: Option<&'static AccountService>) -> AccountStep {
-    let fields = service.map_or_else(
-        || {
-            vec![StepField {
-                key: "",
-                label: "訂閱網址",
-                value: String::new(),
-            }]
-        },
-        |s| {
-            s.fields
-                .iter()
-                .map(|f| StepField {
-                    key: f.key,
-                    label: f.label,
-                    value: entry.config_values.get(f.key).cloned().unwrap_or_default(),
-                })
-                .collect()
-        },
-    );
-    AccountStep {
+impl WindowRuntime<'_, '_> {
+    /// 中斷連結時一併清空這個套件存在設定裡的帳號與密碼（設定頁已經沒有地方可以清除）。
+    fn clear_saved_login(&mut self, service: &str) {
+        let mut cleared = Vec::new();
+        for (w_idx, entry) in self.ui.widgets.iter().enumerate() {
+            let keys = account_services::group_for(&entry.manifest)
+                .and_then(|g| g.service(service))
+                .map_or(&[][..], |s| s.clear_keys);
+            let filled = |key: &&&str| {
+                entry
+                    .config_values
+                    .get(**key)
+                    .is_some_and(|v| !v.is_empty())
+            };
+            cleared.extend(keys.iter().filter(filled).map(|key| (w_idx, *key)));
+        }
+        if cleared.is_empty() {
+            return;
+        }
+        for (w_idx, key) in cleared {
+            self.set_account_config(w_idx, key, String::new());
+        }
+        self.emit_live_change();
+    }
+}
+
+fn new_feed_step(entry: &ManagerWidgetEntry) -> FeedStep {
+    FeedStep {
         instance_key: entry.instance_key.clone(),
-        service,
-        fields,
-        active: 0,
+        url: String::new(),
         message: None,
-        missing: None,
+    }
+}
+
+/// 訂閱網址的列內編輯（網址是秘密：一律遮罩）。
+fn feed_edit(w_idx: usize, draft: String) -> InlineEditState {
+    InlineEditState {
+        w_idx,
+        key: STEP_EDIT_KEY.to_string(),
+        sensitive: true,
+        revealed: false,
+        draft,
+        field_rect: None,
+        scene: None,
     }
 }
 
@@ -1113,14 +1174,27 @@ pub(super) unsafe fn paint_accounts(
     let models = rows(&ui.accounts.view, group, entry);
     let step = step_of(ui, entry).cloned();
     let can_add = !add_entries(&ui.accounts.view, group, entry).is_empty();
+    let sign_in = group
+        .services
+        .iter()
+        .any(|s| ui.accounts.view.offers_sign_in(entry, s.id));
+    let notice = visible_notice(ui, group.package).map(str::to_string);
+    // 這個版本沒有可以登入的服務，也沒有連結過：不留下一個什麼都不能做的區塊
+    if models.is_empty() && !can_add && !sign_in && notice.is_none() {
+        return Ok(y);
+    }
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
         let mut y = page.group_header("帳號", y)?;
         let foot = FootLayout::new(
             page,
-            models.is_empty(),
+            match (models.is_empty(), sign_in) {
+                (false, _) => "",
+                (true, true) => "請登入帳號",
+                (true, false) => "尚未連結行事曆",
+            },
             can_add,
-            visible_notice(ui, group.package).map(str::to_string),
+            notice,
         );
         let foot_h = step
             .as_ref()
@@ -1230,17 +1304,27 @@ unsafe fn paint_row(
             );
             ui.hits.push(HitZone { id, rect });
             right = rect.left - 6.0;
-        } else if let Some(service) = service
-            .filter(|_| model.can_cancel && model.state == ManagerAccountState::WaitingBrowser)
+        } else if let Some(service) =
+            service.filter(|_| model.state == ManagerAccountState::WaitingBrowser)
         {
-            let id = HitId::Account(w_idx, AccountHit::Cancel(service));
-            let hovered = ui.hovered.as_ref() == Some(&id);
-            let rect = page.button_right(right, y, ROW_H, "取消", ButtonKind::Normal, hovered)?;
-            ui.hits.push(HitZone { id, rect });
-            right = rect.left - 10.0;
+            let copy = model
+                .code
+                .as_ref()
+                .map(|_| (AccountHit::CopyCode(service.clone()), "複製"));
+            for (hit, label) in std::iter::once((AccountHit::Cancel(service), "取消")).chain(copy)
+            {
+                let id = HitId::Account(w_idx, hit);
+                let hovered = ui.hovered.as_ref() == Some(&id);
+                let rect =
+                    page.button_right(right, y, ROW_H, label, ButtonKind::Normal, hovered)?;
+                ui.hits.push(HitZone { id, rect });
+                right = rect.left - 8.0;
+            }
+            right -= 2.0;
         }
         // 狀態：小圓點加文字（顏色只是輔助）
-        let text = state_text(model.state);
+        let text = model.status_text();
+        let text = text.as_str();
         let text_w = measure_ui_text(page.dwrite(), text, 12.0, 400).ceil() + 1.0;
         let text_left = right - text_w;
         draw_ui_text(
@@ -1317,7 +1401,7 @@ struct FootLayout {
 const ADD_LABEL: &str = "＋ 新增帳號";
 
 impl FootLayout {
-    fn new(page: &PageCtx<'_>, empty: bool, can_add: bool, notice: Option<String>) -> Self {
+    fn new(page: &PageCtx<'_>, title: &'static str, can_add: bool, notice: Option<String>) -> Self {
         let right = page.x1 - CARD_PAD;
         let button_w = if can_add {
             dropdown::dropdown_button_width(page.dwrite(), ADD_LABEL, right - page.x0 - CARD_PAD)
@@ -1330,7 +1414,7 @@ impl FootLayout {
             measure_paragraph_lines(page.dwrite(), text, 12.0, width)
         });
         Self {
-            title: if empty { "請登入帳號" } else { "" },
+            title,
             notice,
             button_w,
             lines,
@@ -1441,23 +1525,20 @@ impl FootLayout {
     }
 }
 
-/// 輸入步驟各段的高度：`(說明行數, 訊息行數)`。
-fn step_lines(page: &PageCtx<'_>, step: &AccountStep) -> (u32, u32) {
+/// 新增訂閱網址各段的高度：`(說明行數, 訊息行數)`。
+fn step_lines(page: &PageCtx<'_>, step: &FeedStep) -> (u32, u32) {
     let width = page.x1 - page.x0 - 2.0 * CARD_PAD;
     let lines = |text: &str| measure_paragraph_lines(page.dwrite(), text, 12.0, width);
-    (
-        lines(step.help()),
-        step.message().as_deref().map_or(0, lines),
-    )
+    (lines(FEED_HELP), step.message.map_or(0, lines))
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn step_height(page: &PageCtx<'_>, step: &AccountStep) -> f32 {
+fn step_height(page: &PageCtx<'_>, step: &FeedStep) -> f32 {
     let (help, message) = step_lines(page, step);
     10.0 + 19.0
         + help as f32 * CAPTION_LINE_H
         + 8.0
-        + step.fields.len() as f32 * FIELD_H
+        + FIELD_H
         + message as f32 * CAPTION_LINE_H
         + 42.0
 }
@@ -1467,7 +1548,7 @@ unsafe fn paint_step(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
     w_idx: usize,
-    step: &AccountStep,
+    step: &FeedStep,
     y: f32,
 ) -> Result<(), RenderError> {
     let colors = page.colors;
@@ -1482,11 +1563,10 @@ unsafe fn paint_step(
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
         let mut y = y + 10.0;
-        let title = step.title();
         draw_ui_text(
             page.ctx,
             page.dwrite(),
-            &title,
+            FEED_TITLE,
             13.0,
             500,
             block(y, 18.0),
@@ -1499,7 +1579,7 @@ unsafe fn paint_step(
         draw_ui_paragraph_top(
             page.ctx,
             page.dwrite(),
-            step.help(),
+            FEED_HELP,
             12.0,
             block(y, help_h + 2.0),
             colors.text_secondary,
@@ -1507,21 +1587,19 @@ unsafe fn paint_step(
         y += help_h + 8.0;
         ui.info_zones.push(a11y::InfoZone {
             key: format!("w{w_idx}:account:step"),
-            name: title,
-            help: step.help().to_string(),
+            name: FEED_TITLE.to_string(),
+            help: FEED_HELP.to_string(),
             rect: FocusRect::new(left, title_top, right, y - 8.0),
             live: false,
         });
-        for (i, field) in step.fields.iter().enumerate() {
-            paint_step_field(page, ui, w_idx, (i, field, i == step.active), y)?;
-            y += FIELD_H;
-        }
-        if let Some(message) = step.message() {
+        paint_feed_field(page, ui, w_idx, &step.url, y)?;
+        y += FIELD_H;
+        if let Some(message) = step.message {
             let rect = block(y, message_lines as f32 * CAPTION_LINE_H + 2.0);
             draw_ui_paragraph_top(
                 page.ctx,
                 page.dwrite(),
-                &message,
+                message,
                 12.0,
                 rect,
                 colors.danger_text,
@@ -1529,21 +1607,16 @@ unsafe fn paint_step(
             y += message_lines as f32 * CAPTION_LINE_H;
             ui.info_zones.push(a11y::InfoZone {
                 key: format!("w{w_idx}:account:step-message"),
-                name: message,
+                name: message.to_string(),
                 help: String::new(),
                 rect: to_focus(rect),
                 live: true,
             });
         }
-        let go = if step.service.is_some() {
-            "繼續"
-        } else {
-            "加入"
-        };
         let mut edge = right;
         for (hit, label, kind) in [
-            (AccountHit::StepContinue, go, ButtonKind::Primary),
-            (AccountHit::StepDismiss, "取消", ButtonKind::Normal),
+            (AccountHit::FeedAdd, "加入", ButtonKind::Primary),
+            (AccountHit::FeedDismiss, "取消", ButtonKind::Normal),
         ] {
             let id = HitId::Account(w_idx, hit);
             let hovered = ui.hovered.as_ref() == Some(&id);
@@ -1555,11 +1628,11 @@ unsafe fn paint_step(
     Ok(())
 }
 
-unsafe fn paint_step_field(
+unsafe fn paint_feed_field(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
     w_idx: usize,
-    (index, field, active): (usize, &StepField, bool),
+    url: &str,
     y: f32,
 ) -> Result<(), RenderError> {
     let colors = page.colors;
@@ -1575,7 +1648,7 @@ unsafe fn paint_step_field(
         draw_ui_text(
             page.ctx,
             page.dwrite(),
-            field.label,
+            FEED_LABEL,
             13.0,
             400,
             D2D_RECT_F {
@@ -1594,10 +1667,7 @@ unsafe fn paint_step_field(
         let fill = gallery_paint::search_fill(colors);
         page.ctx
             .FillRoundedRectangle(&raw const rr, &solid(page.ctx, fill)?);
-        let edit = ui
-            .inline_edit
-            .as_mut()
-            .filter(|e| active && is_step_edit(e));
+        let edit = ui.inline_edit.as_mut().filter(|e| is_step_edit(e));
         let (stroke, width) = if edit.is_some() {
             (colors.accent_ui, 1.5)
         } else {
@@ -1609,16 +1679,12 @@ unsafe fn paint_step_field(
                 edit.field_rect = Some(to_focus(rect));
                 edit.draft.clone()
             }
-            None => field.value.clone(),
+            None => url.to_string(),
         };
         // 原生輸入欄顯示中的那一格由它自己畫
-        let native = active && ui.inline_visible && ui.inline_hwnd != 0;
+        let native = ui.inline_visible && ui.inline_hwnd != 0;
         if !native && !value.is_empty() {
-            let shown = if field.sensitive() {
-                "•".repeat(value.chars().count().clamp(8, 20))
-            } else {
-                value
-            };
+            let shown = "•".repeat(value.chars().count().clamp(8, 20));
             draw_ui_text(
                 page.ctx,
                 page.dwrite(),
@@ -1635,7 +1701,7 @@ unsafe fn paint_step_field(
             )?;
         }
         ui.hits.push(HitZone {
-            id: HitId::Account(w_idx, AccountHit::StepField(index)),
+            id: HitId::Account(w_idx, AccountHit::FeedField),
             rect,
         });
     }
@@ -1645,7 +1711,7 @@ unsafe fn paint_step_field(
 /// 確認工作表的寬度。
 const CONFIRM_W: f32 = 400.0;
 
-/// 登出與移除的確認工作表：「取消」是預設按鈕，底下的設定頁不會誤觸。
+/// 登出、移除與登入前說明的確認工作表：「取消」是預設按鈕，底下的設定頁不會誤觸。
 ///
 /// # Safety
 /// 呼叫端確保位於有效 Direct2D `BeginDraw`/`EndDraw` 期間。
@@ -1720,10 +1786,13 @@ pub(super) unsafe fn paint_confirm_sheet(
         let w_idx = ui.active_tab.saturating_sub(MANAGER_FIRST_WIDGET_TAB);
         let btn_top = geom.bottom - SHEET_FOOTER_H + (SHEET_FOOTER_H - CONTROL_H) * 0.5;
         let mut right = geom.text_r;
-        for (accept, label, kind) in [
-            (false, "取消", ButtonKind::Primary),
-            (true, confirm.button, ButtonKind::Destructive),
-        ] {
+        let accept_kind = match confirm.kind {
+            ConfirmKind::Remove(_) => ButtonKind::Destructive,
+            ConfirmKind::SignIn(_) | ConfirmKind::About(_) => ButtonKind::Normal,
+        };
+        let accept = confirm.button.map(|label| (true, label, accept_kind));
+        let dismiss = (false, confirm.dismiss_label(), ButtonKind::Primary);
+        for (accept, label, kind) in std::iter::once(dismiss).chain(accept) {
             let w = button_width(dwrite, label).max(76.0);
             let rect = D2D_RECT_F {
                 left: right - w,
@@ -1764,9 +1833,10 @@ pub(super) fn hit_key(w_idx: usize, hit: &AccountHit) -> String {
         AccountHit::More(row) => format!("{}:more", row_key(row)),
         AccountHit::Add => "add".to_string(),
         AccountHit::Cancel(id) => format!("{id}:cancel"),
-        AccountHit::StepField(i) => format!("step:field{i}"),
-        AccountHit::StepContinue => "step:continue".to_string(),
-        AccountHit::StepDismiss => "step:dismiss".to_string(),
+        AccountHit::CopyCode(id) => format!("{id}:copy"),
+        AccountHit::FeedField => "feed:field".to_string(),
+        AccountHit::FeedAdd => "feed:add".to_string(),
+        AccountHit::FeedDismiss => "feed:dismiss".to_string(),
         AccountHit::Confirm(accept) => return confirm_key(*accept).to_string(),
     };
     format!("w{w_idx}:account:{part}")
@@ -1807,27 +1877,29 @@ pub(super) fn describe(
                 .name;
             button(format!("取消登入 {name}"), "")
         }
-        AccountHit::StepField(i) => {
-            let field = ui.accounts.step.as_ref()?.fields.get(*i)?;
-            // 內容不朗讀（ID 與密鑰都可能被旁人聽到），只說有沒有填
-            let state = if field.value.is_empty() {
-                "未填"
-            } else {
-                "已填"
+        AccountHit::CopyCode(_) => button("複製代碼".to_string(), ""),
+        AccountHit::FeedField => {
+            // 內容不朗讀（網址是秘密），只說有沒有填
+            let empty = ui.accounts.step.as_ref()?.url.is_empty();
+            button(
+                format!("{FEED_LABEL}：編輯"),
+                if empty { "未填" } else { "已填" },
+            )
+        }
+        AccountHit::FeedAdd => button("加入".to_string(), "加入這個訂閱網址"),
+        AccountHit::FeedDismiss => button("取消".to_string(), "不加入，回到帳號清單"),
+        AccountHit::Confirm(false) => button(
+            ui.accounts.confirm.as_ref()?.dismiss_label().to_string(),
+            "",
+        ),
+        AccountHit::Confirm(true) => {
+            let confirm = ui.accounts.confirm.as_ref()?;
+            let help = match confirm.kind {
+                ConfirmKind::SignIn(_) => "開啟瀏覽器登入",
+                _ => "",
             };
-            button(format!("{}：編輯", field.label), state)
+            button(confirm.button?.to_string(), help)
         }
-        AccountHit::StepContinue => {
-            let step = ui.accounts.step.as_ref()?;
-            if step.service.is_some() {
-                button("繼續".to_string(), "儲存並開始登入")
-            } else {
-                button("加入".to_string(), "加入這個訂閱網址")
-            }
-        }
-        AccountHit::StepDismiss => button("取消".to_string(), "不登入，回到帳號清單"),
-        AccountHit::Confirm(false) => button("取消".to_string(), ""),
-        AccountHit::Confirm(true) => button(ui.accounts.confirm.as_ref()?.button.to_string(), ""),
     }
 }
 
@@ -1838,17 +1910,19 @@ pub(super) fn describe(
 pub struct ManagerPreviewAccounts {
     /// 各帳號的狀態
     pub view: ManagerAccountsView,
-    /// 開啟輸入步驟：服務識別碼，或 `"feed"` 為新增訂閱網址
-    pub step: Option<String>,
-    /// 步驟中按過「繼續」（顯示缺少的欄位）
-    pub step_submitted: bool,
+    /// 開啟新增訂閱網址的步驟
+    pub feed: bool,
     /// 開啟選單：`"add"`，或要開啟「⋯」的服務識別碼
     pub menu: Option<String>,
     /// 顯示登出這個服務的確認工作表
     pub confirm: Option<String>,
+    /// 顯示這個服務的登入前說明
+    pub notice: Option<String>,
+    /// 顯示「關於這個登入」
+    pub about: Option<String>,
 }
 
-/// 預覽：套用帳號狀態與輸入步驟。
+/// 預覽：套用帳號狀態與開啟中的步驟或工作表。
 pub(super) fn apply_preview(ui: &mut ManagerUiState, preview: &ManagerPreviewAccounts, tab: usize) {
     ui.accounts.view = preview.view.clone();
     let Some(w_idx) = tab.checked_sub(MANAGER_FIRST_WIDGET_TAB) else {
@@ -1860,30 +1934,14 @@ pub(super) fn apply_preview(ui: &mut ManagerUiState, preview: &ManagerPreviewAcc
     let Some(group) = group_of(&entry) else {
         return;
     };
-    if let Some(id) = &preview.step {
-        let mut step = new_step(&entry, group.service(id));
-        if preview.step_submitted {
-            step.missing = step
-                .fields
-                .iter()
-                .find(|f| f.value.is_empty())
-                .map(|f| f.label);
+    if preview.feed {
+        ui.accounts.step = Some(new_feed_step(&entry));
+        ui.inline_edit = Some(feed_edit(w_idx, String::new()));
+    }
+    for (id, about) in [(&preview.notice, false), (&preview.about, true)] {
+        if let Some(service) = id.as_deref().and_then(|id| group.service(id)) {
+            ui.accounts.confirm = build_notice(&entry, service, about, AccountHit::Add);
         }
-        step.active = step
-            .fields
-            .iter()
-            .position(|f| f.value.is_empty())
-            .unwrap_or(0);
-        ui.inline_edit = Some(InlineEditState {
-            w_idx,
-            key: STEP_EDIT_KEY.to_string(),
-            sensitive: true,
-            revealed: false,
-            draft: String::new(),
-            field_rect: None,
-            scene: None,
-        });
-        ui.accounts.step = Some(step);
     }
     if let Some(id) = &preview.confirm {
         ui.accounts.confirm = build_confirm(&entry, group, &AccountRow::Service(id.clone()));

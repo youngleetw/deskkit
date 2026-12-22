@@ -76,11 +76,28 @@ fn view(package: &str, states: &[(&str, S)]) -> ManagerAccountsView {
                 package: package.to_string(),
                 service: (*service).to_string(),
                 state: *state,
-                can_cancel: package != AI,
+                code: None,
+            })
+            .collect(),
+        offers: account_services::groups()
+            .iter()
+            .map(|g| ManagerAccountOffers {
+                instance_key: g.package.to_string(),
+                services: g
+                    .services
+                    .iter()
+                    .filter(|s| s.sign_in)
+                    .map(|s| s.id.to_string())
+                    .collect(),
             })
             .collect(),
         ..ManagerAccountsView::default()
     }
+}
+
+/// 沒有連結任何帳號，全部服務都可以登入。
+fn nothing_linked() -> ManagerAccountsView {
+    view("", &[])
 }
 
 fn labels(entries: &[MenuEntry]) -> Vec<String> {
@@ -177,11 +194,11 @@ fn only_linked_accounts_are_listed_with_their_state() {
     ] {
         let e = entry(package, &[]);
         let group = group_of(&e).expect("group");
-        assert_eq!(rows(&ManagerAccountsView::default(), group, &e), []);
+        assert_eq!(rows(&nothing_linked(), group, &e), []);
         for (state, text) in [
             (S::Linked, "已連結"),
             (S::Connecting, "連線中…"),
-            (S::WaitingBrowser, "請在瀏覽器完成登入…"),
+            (S::WaitingBrowser, "請在瀏覽器完成登入"),
             (S::NeedsSignIn, "需要重新登入"),
             (S::Failed, "更新失敗"),
             (S::SigningOut, "登出中…"),
@@ -247,7 +264,7 @@ fn feeds_are_named_by_host_and_counted_against_the_limit() {
     let group = group_of(&e).expect("group");
     let mut v = ManagerAccountsView {
         failed_feeds: vec![ics_sources::fingerprint(SECRET_URL)],
-        ..ManagerAccountsView::default()
+        ..nothing_linked()
     };
     let models = rows(&v, group, &e);
     assert_eq!(
@@ -288,7 +305,14 @@ fn row_menus_offer_only_what_applies() {
     let claude = row_entries(&v, group, &e, &AccountRow::Service("claude".into()));
     assert_eq!(
         labels(&claude),
-        ["立即更新", "重新登入", "顯示在卡片上", "—", "登出"]
+        [
+            "立即更新",
+            "重新登入",
+            "顯示在卡片上",
+            "關於這個登入…",
+            "—",
+            "登出"
+        ]
     );
     assert!(!item(&claude, ITEM_SHOW).checked);
     // 沒有顯示在卡片上的帳號不會抓資料
@@ -296,9 +320,17 @@ fn row_menus_offer_only_what_applies() {
 
     let e = entry(FOCUS, &[]);
     let group = group_of(&e).expect("group");
-    let v = view(FOCUS, &[("todo_apple", S::Linked)]);
-    let apple = row_entries(&v, group, &e, &AccountRow::Service("todo_apple".into()));
-    assert_eq!(labels(&apple), ["立即更新", "—", "中斷連結"]);
+    for state in [S::Linked, S::Failed, S::NeedsSignIn] {
+        // iCloud 不能再登入：只能更新或中斷連結，也不會出現在新增選單
+        let v = view(FOCUS, &[("todo_apple", state)]);
+        assert_eq!(rows(&v, group, &e).len(), 1);
+        let apple = row_entries(&v, group, &e, &AccountRow::Service("todo_apple".into()));
+        assert_eq!(labels(&apple), ["立即更新", "—", "中斷連結"]);
+    }
+    assert_eq!(
+        labels(&add_entries(&nothing_linked(), group, &e)),
+        ["Google 工作", "Microsoft To Do"]
+    );
     let e = entry(TIME, &[("ics_url", SECRET_URL)]);
     let group = group_of(&e).expect("group");
     let feed = row_entries(&v, group, &e, &AccountRow::Feed(0));
@@ -348,10 +380,7 @@ fn accounts_disappear_in_modes_that_do_not_use_them() {
 
 #[test]
 fn picking_a_service_signs_in_at_once_and_shows_it_on_the_card() {
-    let ui = ui_with(
-        entry(AI, &[("show_claude", "false")]),
-        ManagerAccountsView::default(),
-    );
+    let ui = ui_with(entry(AI, &[("show_openrouter", "false")]), nothing_linked());
     drive(ui, |rt, host| {
         rt.handle_account_click(w(), 0, AccountHit::Add);
         assert!(rt.ui.menu.is_some());
@@ -363,105 +392,245 @@ fn picking_a_service_signs_in_at_once_and_shows_it_on_the_card() {
             AccountHit::More(AccountRow::Service("codex".into())),
         );
         assert_eq!(rt.ui.menu.as_ref().expect("menu").highlighted, Some(0));
-        pick(rt, &AccountMenu::Add, "claude");
+        pick(rt, &AccountMenu::Add, "openrouter");
         let host = host.borrow();
         assert_eq!(host.commands.len(), 1);
-        assert_eq!(host.commands[0].action, ManagerAccountAction::SignIn);
-        assert_eq!(host.commands[0].service.as_deref(), Some("claude"));
+        assert_eq!(host.commands[0].action, sign_in(false));
+        assert_eq!(host.commands[0].service.as_deref(), Some("openrouter"));
         assert_eq!(host.commands[0].package, AI);
-        assert_eq!(host.live.last().expect("live")["show_claude"], "true");
-        assert!(rt.ui.accounts.step.is_none());
+        assert_eq!(host.live.last().expect("live")["show_openrouter"], "true");
+        assert!(rt.ui.accounts.step.is_none() && !rt.ui.accounts.sheet_open());
     });
 }
 
+fn sign_in(notice_accepted: bool) -> ManagerAccountAction {
+    ManagerAccountAction::SignIn { notice_accepted }
+}
+
+/// 除了訂閱網址，沒有任何項目會開啟輸入欄；選了服務就直接請宿主開啟瀏覽器。
 #[test]
-fn missing_credentials_are_asked_for_once_and_named() {
-    let ui = ui_with(entry(TIME, &[]), ManagerAccountsView::default());
-    drive(ui, |rt, host| {
-        pick(rt, &AccountMenu::Add, "calendar_google");
-        let step = rt.ui.accounts.step.as_ref().expect("step");
-        assert_eq!(step.title(), "登入 Google 日曆");
-        assert_eq!(
-            step.fields.iter().map(|f| f.label).collect::<Vec<_>>(),
-            ["用戶端 ID", "用戶端密鑰"]
-        );
-        type_step(rt, "id-1");
-        // Enter：移到下一個空的欄位
-        rt.submit_step_field(w());
-        let step = rt.ui.accounts.step.as_ref().expect("step");
-        assert_eq!(step.active, 1);
-        rt.handle_account_click(w(), 0, AccountHit::StepContinue);
-        let step = rt.ui.accounts.step.as_ref().expect("step");
-        assert_eq!(step.message().as_deref(), Some("請先填入「用戶端密鑰」"));
-        assert!(host.borrow().commands.is_empty() && host.borrow().live.is_empty());
-        type_step(rt, "secret-1");
-        rt.submit_step_field(w());
-        assert!(rt.ui.accounts.step.is_none() && rt.ui.inline_edit.is_none());
-        let host = host.borrow();
-        let live = host.live.last().expect("saved");
-        assert_eq!(live["google_client_id"], "id-1");
-        assert_eq!(live["google_client_secret"], "secret-1");
-        assert_eq!(host.commands[0].action, ManagerAccountAction::SignIn);
-    });
-    // 都填過了：直接登入
-    let ready = entry(
-        TIME,
-        &[("google_client_id", "a"), ("google_client_secret", "b")],
-    );
-    drive(
-        ui_with(ready.clone(), ManagerAccountsView::default()),
-        |rt, host| {
-            pick(rt, &AccountMenu::Add, "calendar_google");
-            assert!(rt.ui.accounts.step.is_none());
-            assert_eq!(host.borrow().commands.len(), 1);
+fn no_service_ever_opens_a_form() {
+    for (package, services) in [
+        (AI, &["codex", "openrouter", "claude", "gemini"][..]),
+        (TIME, &["calendar_google", "calendar_microsoft"][..]),
+        (FOCUS, &["todo_google", "todo_microsoft"][..]),
+    ] {
+        for service in services {
+            // 上一次失敗過也一樣
+            let mut v = nothing_linked();
+            v.notice = Some(ManagerAccountNotice {
+                id: 1,
+                package: package.to_string(),
+                failed_service: Some((*service).to_string()),
+                text: "失敗".to_string(),
+            });
+            drive(ui_with(entry(package, &[]), v), |rt, host| {
+                pick(rt, &AccountMenu::Add, service);
+                let risky = rt.ui.accounts.sheet_open();
+                assert_eq!(risky, ["claude", "gemini"].contains(service));
+                assert!(rt.ui.accounts.step.is_none() && rt.ui.inline_edit.is_none());
+                if risky {
+                    assert_eq!(host.borrow().commands.len(), 0);
+                    rt.handle_account_click(w(), 0, AccountHit::Confirm(true));
+                    assert!(rt.ui.accounts.step.is_none() && rt.ui.inline_edit.is_none());
+                }
+                let host = host.borrow();
+                assert_eq!(host.commands.len(), 1);
+                assert_eq!(host.commands[0].action, sign_in(risky));
+                assert_eq!(host.commands[0].service.as_deref(), Some(*service));
+            });
+        }
+    }
+    // 設定頁的其他區塊也沒有憑證欄位
+    for package in [TIME, FOCUS] {
+        let mut ui = ui_with(entry(package, &[]), nothing_linked());
+        ui.advanced_open.insert(package.to_string());
+        paint_offscreen(&SharedGpuDevice::new_warp().expect("WARP device"), &mut ui);
+        for name in names(&ui) {
+            for word in ["用戶端", "密鑰", "密碼", "Apple ID", "應用程式 ID"] {
+                assert!(!name.contains(word), "{package}: {name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn services_without_a_client_are_hidden() {
+    let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+    let mut v = ManagerAccountsView::default();
+    let time = entry(TIME, &[]);
+    let group = group_of(&time).expect("group");
+    assert_eq!(labels(&add_entries(&v, group, &time)), ["行事曆訂閱網址…"]);
+    // 這個實例存過自己的用戶端：只有它看得到；沒有列出的實例比照套件
+    v.offers = vec![
+        ManagerAccountOffers {
+            instance_key: "com.deskkit.time#2".to_string(),
+            services: vec!["calendar_google".to_string()],
         },
+        ManagerAccountOffers {
+            instance_key: TIME.to_string(),
+            services: Vec::new(),
+        },
+    ];
+    let mut second = time.clone();
+    second.instance_key = "com.deskkit.time#2".to_string();
+    assert!(v.offers_sign_in(&second, "calendar_google"));
+    assert!(!v.offers_sign_in(&time, "calendar_google"));
+    second.instance_key = "com.deskkit.time#3".to_string();
+    assert!(!v.offers_sign_in(&second, "calendar_google"));
+    // 待辦沒有任何可以新增的帳號：整個區塊不出現，不留下沒有作用的按鈕
+    let mut ui = ui_with(entry(FOCUS, &[]), ManagerAccountsView::default());
+    paint_offscreen(&gpu, &mut ui);
+    assert!(!ui.hits.iter().any(|z| matches!(z.id, HitId::Account(..))));
+    assert!(!names(&ui).iter().any(|n| n == "請登入帳號"));
+    // 需要重新登入但這個版本不能登入：不顯示「重新登入」
+    v.statuses = view(TIME, &[("calendar_google", S::NeedsSignIn)]).statuses;
+    let menu = row_entries(
+        &v,
+        group,
+        &time,
+        &AccountRow::Service("calendar_google".into()),
     );
-    // 上一次登入失敗：回到輸入步驟修正
-    let failed = ManagerAccountsView {
-        notice: Some(ManagerAccountNotice {
-            id: 1,
-            package: TIME.to_string(),
-            failed_service: Some("calendar_google".to_string()),
-            text: "失敗".to_string(),
-        }),
-        ..ManagerAccountsView::default()
-    };
-    drive(ui_with(ready, failed), |rt, host| {
-        pick(rt, &AccountMenu::Add, "calendar_google");
-        assert!(rt.ui.accounts.step.is_some());
+    assert_eq!(labels(&menu), ["立即更新", "—", "中斷連結"]);
+}
+
+#[test]
+fn risky_sign_ins_show_the_notice_every_time_and_cancel_starts_nothing() {
+    for (service, company) in [("claude", "Anthropic"), ("gemini", "Google")] {
+        drive(ui_with(entry(AI, &[]), nothing_linked()), |rt, host| {
+            for _ in 0..2 {
+                pick(rt, &AccountMenu::Add, service);
+                let sheet = rt.ui.accounts.confirm.clone().expect("notice");
+                assert_eq!(sheet.title, "登入前請先了解");
+                assert!(sheet.body.starts_with(company) && sheet.body.contains("由你自行決定"));
+                assert!(sheet.body.contains("加密保存在這台電腦"));
+                // 預設按鈕是「取消」；按 Esc 也是取消
+                assert_eq!(
+                    a11y::hit_key(&HitId::Account(0, AccountHit::Confirm(false))),
+                    confirm_key(false)
+                );
+                rt.handle_nav_key(w(), NavKey::Escape, false);
+                assert!(!rt.ui.accounts.sheet_open() && !rt.done);
+                pick(rt, &AccountMenu::Add, service);
+                rt.handle_account_click(w(), 0, AccountHit::Confirm(false));
+                assert!(!rt.ui.accounts.sheet_open());
+            }
+            assert!(host.borrow().commands.is_empty() && host.borrow().live.is_empty());
+            pick(rt, &AccountMenu::Add, service);
+            rt.handle_account_click(w(), 0, AccountHit::Confirm(true));
+            assert_eq!(host.borrow().commands[0].action, sign_in(true));
+            // 重新登入也一樣，不記住上次的選擇
+            rt.ui.accounts.view = view(AI, &[(service, S::NeedsSignIn)]);
+            pick(rt, &service_row(service), ITEM_SIGN_IN);
+            assert!(rt.ui.accounts.sheet_open());
+            assert_eq!(host.borrow().commands.len(), 1);
+            rt.handle_account_click(w(), 0, AccountHit::Confirm(false));
+            // 立即更新不需要說明
+            pick(rt, &service_row(service), ITEM_SYNC);
+            assert!(!rt.ui.accounts.sheet_open());
+            assert_eq!(host.borrow().commands[1].action, ManagerAccountAction::Sync);
+        });
+    }
+}
+
+#[test]
+fn an_existing_sign_in_can_show_the_same_text_without_doing_anything() {
+    let v = view(AI, &[("claude", S::Linked), ("codex", S::Linked)]);
+    drive(ui_with(entry(AI, &[]), v), |rt, host| {
+        pick(rt, &service_row("claude"), ITEM_ABOUT);
+        let sheet = rt.ui.accounts.confirm.clone().expect("about");
+        assert_eq!(
+            Some(sheet.body.as_str()),
+            account_services::notice_for("claude")
+        );
+        let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+        paint_offscreen(&gpu, &mut rt.ui);
+        let buttons: Vec<String> = a11y::collect_items(&rt.ui)
+            .into_iter()
+            .filter(|i| i.key.starts_with("account-sheet:") && !i.key.ends_with("title"))
+            .map(|i| i.name)
+            .collect();
+        assert_eq!(buttons, ["關閉"]);
+        rt.handle_account_click(w(), 0, AccountHit::Confirm(true));
+        assert!(!rt.ui.accounts.sheet_open());
+        assert_eq!(host.borrow().commands.len(), 0);
+    });
+}
+
+/// 卡片上的登入與「新增帳號」按鈕：宿主要求開啟這一頁。
+#[test]
+fn a_request_from_the_card_shows_the_notice_or_the_menu_once() {
+    let mut ui = ui_with(entry(AI, &[]), nothing_linked());
+    ui.active_tab = super::super::MANAGER_TAB_APPEARANCE;
+    drive(ui, |rt, host| {
+        let page = |id, service: Option<&str>| {
+            let mut v = nothing_linked();
+            v.page = Some(ManagerAccountPage {
+                id,
+                instance_key: AI.to_string(),
+                service: service.map(str::to_string),
+            });
+            Some((id, v))
+        };
+        host.borrow_mut().answer = page(1, Some("claude"));
+        assert!(rt.poll_accounts(w()));
+        assert_eq!(rt.ui.active_tab, MANAGER_FIRST_WIDGET_TAB);
+        assert!(rt.ui.accounts.sheet_open());
+        assert_eq!(host.borrow().commands.len(), 0);
+        rt.close_account_confirm(w(), false);
+        // 同一個要求只處理一次
+        assert!(!rt.poll_accounts(w()));
+        assert!(!rt.ui.accounts.sheet_open());
+        host.borrow_mut().answer = page(2, None);
+        assert!(rt.poll_accounts(w()));
+        let menu = rt.ui.menu.as_ref().expect("add menu");
+        assert_eq!(labels(&menu.entries).len(), 4);
+        assert!(!rt.ui.accounts.sheet_open());
         assert_eq!(host.borrow().commands.len(), 0);
     });
 }
 
 #[test]
-fn dismissing_the_step_saves_nothing() {
-    let ui = ui_with(entry(FOCUS, &[]), ManagerAccountsView::default());
-    drive(ui, |rt, host| {
-        pick(rt, &AccountMenu::Add, "todo_apple");
-        type_step(rt, "someone");
+fn disconnecting_icloud_clears_the_saved_login() {
+    let e = entry(
+        FOCUS,
+        &[("apple_id", "someone"), ("apple_app_password", "secret")],
+    );
+    let v = view(FOCUS, &[("todo_apple", S::Linked)]);
+    drive(ui_with(e, v), |rt, host| {
+        pick(rt, &service_row("todo_apple"), ITEM_SIGN_OUT);
+        rt.handle_account_click(w(), 0, AccountHit::Confirm(false));
+        assert_eq!(rt.ui.widgets[0].config_values["apple_id"], "someone");
+        pick(rt, &service_row("todo_apple"), ITEM_SIGN_OUT);
+        rt.handle_account_click(w(), 0, AccountHit::Confirm(true));
+        let host = host.borrow();
+        assert_eq!(host.commands[0].action, ManagerAccountAction::SignOut);
+        let live = host.live.last().expect("live");
+        assert!(live["apple_id"].is_empty() && live["apple_app_password"].is_empty());
+    });
+}
+
+#[test]
+fn dismissing_the_feed_step_saves_nothing() {
+    drive(ui_with(entry(TIME, &[]), nothing_linked()), |rt, host| {
+        pick(rt, &AccountMenu::Add, FEED_ITEM);
+        type_step(rt, SECRET_URL);
         rt.cancel_inline_edit(w());
         assert!(rt.ui.accounts.step.is_none() && rt.ui.inline_edit.is_none());
         assert!(host.borrow().live.is_empty() && host.borrow().commands.is_empty());
-        assert_eq!(
-            rt.ui.widgets[0]
-                .config_values
-                .get("apple_id")
-                .map(String::as_str),
-            Some("")
-        );
     });
 }
 
 #[test]
 fn feeds_are_validated_added_and_removed() {
-    let ui = ui_with(entry(TIME, &[]), ManagerAccountsView::default());
+    let ui = ui_with(entry(TIME, &[]), nothing_linked());
     drive(ui, |rt, host| {
         pick(rt, &AccountMenu::Add, FEED_ITEM);
         for bad in ["", "not a url", "file:///c:/x.ics"] {
             type_step(rt, bad);
-            rt.handle_account_click(w(), 0, AccountHit::StepContinue);
+            rt.handle_account_click(w(), 0, AccountHit::FeedAdd);
             let step = rt.ui.accounts.step.as_ref().expect("still open");
-            assert!(step.message().is_some(), "{bad}");
+            assert!(step.message.is_some(), "{bad}");
             assert_eq!(host.borrow().live.len(), 0);
         }
         type_step(rt, SECRET_URL);
@@ -547,21 +716,83 @@ fn cancel_sync_and_reconnect_are_sent_to_the_host() {
             [ManagerAccountAction::Cancel, ManagerAccountAction::Sync]
         );
     });
-    // 不能取消的登入不顯示「取消」
+    // AI 帳號也一樣，而且等待中的那一列只有「取消」
     let v = view(AI, &[("claude", S::WaitingBrowser)]);
     drive(ui_with(entry(AI, &[]), v), |rt, _| {
-        assert!(
-            !rt.ui
-                .hits
-                .iter()
-                .any(|z| matches!(z.id, HitId::Account(_, AccountHit::Cancel(_))))
+        let on_row = |z: &&HitZone| {
+            matches!(
+                &z.id,
+                HitId::Account(_, AccountHit::Cancel(_) | AccountHit::More(_))
+            )
+        };
+        let hits: Vec<_> = rt.ui.hits.iter().filter(on_row).collect();
+        assert_eq!(hits.len(), 1);
+        assert!(matches!(
+            hits[0].id,
+            HitId::Account(_, AccountHit::Cancel(_))
+        ));
+    });
+}
+
+#[test]
+fn a_device_code_can_be_read_and_copied_but_not_typed() {
+    let mut v = view(AI, &[("codex", S::WaitingBrowser), ("claude", S::Linked)]);
+    for status in &mut v.statuses {
+        status.code = Some("WDJB-MJHT".to_string());
+    }
+    drive(ui_with(entry(AI, &[]), v), |rt, host| {
+        let all = names(&rt.ui);
+        for name in [
+            "ChatGPT / Codex，請在瀏覽器輸入代碼 WDJB-MJHT",
+            "複製代碼",
+            "取消登入 ChatGPT / Codex",
+            // 已經完成登入的帳號不再顯示代碼
+            "Claude，已連結",
+        ] {
+            assert!(all.iter().any(|n| n == name), "{name}: {all:?}");
+        }
+        rt.handle_account_click(w(), 0, AccountHit::CopyCode("codex".to_string()));
+        assert_eq!(
+            host.borrow().commands[0].action,
+            ManagerAccountAction::CopyCode
         );
+        assert!(rt.ui.inline_edit.is_none());
+    });
+}
+
+/// 服務變多時選單可以捲動，方向鍵走得到最後一項。
+#[test]
+fn a_long_service_menu_scrolls_to_the_last_item() {
+    let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+    let mut ui = ui_with(entry(AI, &[]), nothing_linked());
+    ui.window_width_dip = 740.0;
+    ui.window_height_dip = 480.0;
+    paint_offscreen(&gpu, &mut ui);
+    let mut menu = build_menu(&ui, 0, &AccountMenu::Add).expect("menu");
+    for n in menu.entries.len()..16 {
+        menu.entries.push(MenuEntry::Item(MenuItem {
+            icon: Some("spark"),
+            ..MenuItem::new(&format!("s{n}"), &format!("服務 {n}"))
+        }));
+    }
+    menu.anim.snap();
+    ui.menu = Some(menu);
+    ui.sync_menu_focus();
+    drive(ui, |rt, _| {
+        rt.handle_nav_key(w(), NavKey::End, false);
+        paint_offscreen(&gpu, &mut rt.ui);
+        assert_eq!(rt.ui.menu.as_ref().expect("menu").highlighted, Some(15));
+        let last = a11y::collect_items(&rt.ui)
+            .into_iter()
+            .find(|i| i.name == "服務 15")
+            .expect("last item");
+        assert!(last.rect.bottom <= rt.ui.window_height_dip && last.rect.top >= 0.0);
     });
 }
 
 #[test]
 fn status_changes_arrive_while_the_page_is_open() {
-    let ui = ui_with(entry(AI, &[]), ManagerAccountsView::default());
+    let ui = ui_with(entry(AI, &[]), nothing_linked());
     drive(ui, |rt, host| {
         assert!(!rt.poll_accounts(w()));
         let mut waiting = view(AI, &[("claude", S::WaitingBrowser)]);
@@ -621,7 +852,7 @@ fn names_say_the_account_and_state_without_secrets() {
 fn nothing_linked_is_one_line_and_one_button() {
     let gpu = SharedGpuDevice::new_warp().expect("WARP device");
     for package in [AI, TIME, FOCUS] {
-        let mut ui = ui_with(entry(package, &[]), ManagerAccountsView::default());
+        let mut ui = ui_with(entry(package, &[]), nothing_linked());
         paint_offscreen(&gpu, &mut ui);
         let hits: Vec<_> = ui
             .hits

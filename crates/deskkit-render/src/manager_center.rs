@@ -116,8 +116,9 @@ mod uia;
 mod update_ui;
 
 pub use accounts::{
-    ManagerAccountAction, ManagerAccountCommand, ManagerAccountNotice, ManagerAccountState,
-    ManagerAccountStatus, ManagerAccountsView, ManagerPreviewAccounts,
+    ManagerAccountAction, ManagerAccountCommand, ManagerAccountNotice, ManagerAccountOffers,
+    ManagerAccountPage, ManagerAccountState, ManagerAccountStatus, ManagerAccountsView,
+    ManagerPreviewAccounts,
 };
 pub use colors::HighContrastPalette;
 pub use gallery_runtime::manager_thumbnail_requests;
@@ -8742,7 +8743,7 @@ fn press_overlay_radius(id: &HitId, rect: D2D_RECT_F) -> f32 {
         | HitId::Account(_, accounts::AccountHit::More(_) | accounts::AccountHit::Add) => {
             dropdown::BUTTON_RADIUS
         }
-        HitId::Account(_, accounts::AccountHit::StepField(_)) => 7.0,
+        HitId::Account(_, accounts::AccountHit::FeedField) => 7.0,
         // 展示架的卡片：與桌面卡片同比例縮小的圓角
         HitId::ShelfCard(..) => deskkit_common::CARD_CORNER_RADIUS_DIP * gallery::THUMB_SCALE,
         // 側邊欄分組模式切換與標題列「ⓘ」：小型膠囊／圓角方鈕

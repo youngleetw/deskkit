@@ -334,17 +334,16 @@ fn handle_claims_only_calendar_actions() {
     assert!(!handle("calendar/connect?yahoo", &ctx, &tx));
     assert!(!handle("calendar/connect", &ctx, &tx));
 
-    // 未填用戶端 ID：回寫清楚的狀態訊息，不開瀏覽器也不連線
+    // 沒有可用的用戶端：回寫清楚的狀態訊息，不開瀏覽器也不連線
+    if oauth::client_config(Provider::Google, &config).is_ok() {
+        return; // 有內建用戶端的建置會真的開啟瀏覽器
+    }
     assert!(handle("calendar/connect?google", &ctx, &tx));
     let update = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
     assert_eq!(update.widget_id, "com.deskkit.calendar");
     assert_eq!(update.key, "calendar_account_state");
     assert!(update.value.starts_with("v1;g=none;m=none;at="));
-    assert!(
-        update
-            .value
-            .ends_with(";msg=請先在設定填入 Google 用戶端 ID")
-    );
+    assert!(update.value.ends_with(";msg=這個版本沒有提供 Google 登入"));
 
     // 沒有任何來源時的同步：不連線，回報 st=none 與未連結狀態
     assert!(handle("calendar/sync", &ctx, &tx));

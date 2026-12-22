@@ -1,7 +1,7 @@
 //! `OAuth` 2.0 授權碼流程 + PKCE：系統預設瀏覽器授權、`127.0.0.1` loopback 回呼與權杖保存。
 //!
 //! 安全原則：
-//! - 用戶端 ID／密鑰由使用者自行註冊後填入小工具設定，本模組不內嵌任何憑證；
+//! - 用戶端 ID／密鑰在編譯時由環境變數提供（見 [`BUILT_IN`]），原始碼不含任何值；舊版使用者填過的值優先；
 //! - refresh token 只經 [`secret_store`] 以 DPAPI 保存；access token 只留在行程記憶體；
 //! - 授權碼、權杖與用戶端密鑰不進入記錄、錯誤訊息或任何回寫給小工具的內容；
 //! - 回呼只接受 loopback 連線並驗證 `state`，逾時自動關閉監聽。
@@ -135,7 +135,22 @@ impl Provider {
     }
 }
 
-/// 使用者自行註冊的 `OAuth` 用戶端設定（刻意不實作 `Debug`，避免密鑰被印出）。
+/// 編譯時提供的用戶端（全部可以沒有；沒有時就不提供該服務的登入）。
+#[derive(Clone, Copy, Default)]
+struct BuiltInClients {
+    google_id: Option<&'static str>,
+    google_secret: Option<&'static str>,
+    microsoft_id: Option<&'static str>,
+}
+
+/// 這個版本內建的用戶端。值只存在發行者的建置環境，不可寫進版本庫（見 `docs/RELEASING.md`）。
+const BUILT_IN: BuiltInClients = BuiltInClients {
+    google_id: option_env!("DESKKIT_GOOGLE_CLIENT_ID"),
+    google_secret: option_env!("DESKKIT_GOOGLE_CLIENT_SECRET"),
+    microsoft_id: option_env!("DESKKIT_MS_CLIENT_ID"),
+};
+
+/// `OAuth` 用戶端設定（刻意不實作 `Debug`，避免密鑰被印出）。
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ClientConfig {
     client_id: String,
@@ -143,24 +158,41 @@ pub(crate) struct ClientConfig {
 }
 
 fn clean_setting(config: &BTreeMap<String, String>, key: &str) -> Option<String> {
-    let value = config.get(key)?.trim();
+    clean_value(config.get(key)?)
+}
+
+fn clean_value(value: &str) -> Option<String> {
+    let value = value.trim();
     let valid = !value.is_empty()
         && value.len() <= 256
         && value.chars().all(|c| c.is_ascii_graphic() && c != '"');
     valid.then(|| value.to_string())
 }
 
-/// 由小工具設定取出某供應商的用戶端設定；未填或格式不合時回傳可直接顯示的訊息。
+/// 某供應商的用戶端：設定裡已有的值優先（舊的連結才能繼續更新），否則用內建的；
+/// 都沒有時回傳可直接顯示的訊息。
 pub(crate) fn client_config(
     provider: Provider,
     config: &BTreeMap<String, String>,
 ) -> Result<ClientConfig, String> {
+    client_from(provider, config, BUILT_IN)
+}
+
+fn client_from(
+    provider: Provider,
+    config: &BTreeMap<String, String>,
+    built_in: BuiltInClients,
+) -> Result<ClientConfig, String> {
     match provider {
         Provider::Google | Provider::GoogleTasks => {
-            let client_id = clean_setting(config, "google_client_id")
-                .ok_or_else(|| "請先在設定填入 Google 用戶端 ID".to_string())?;
-            let client_secret = clean_setting(config, "google_client_secret")
-                .ok_or_else(|| "請先在設定填入 Google 用戶端密鑰".to_string())?;
+            // ID 與密鑰是一對：不可以一個取自設定、另一個取自內建
+            let (client_id, client_secret) = clean_setting(config, "google_client_id")
+                .zip(clean_setting(config, "google_client_secret"))
+                .or_else(|| {
+                    let id = built_in.google_id.and_then(clean_value)?;
+                    Some((id, built_in.google_secret.and_then(clean_value)?))
+                })
+                .ok_or_else(|| "這個版本沒有提供 Google 登入".to_string())?;
             Ok(ClientConfig {
                 client_id,
                 client_secret: Some(client_secret),
@@ -168,7 +200,8 @@ pub(crate) fn client_config(
         }
         Provider::Microsoft | Provider::MicrosoftTodo => {
             let client_id = clean_setting(config, "ms_client_id")
-                .ok_or_else(|| "請先在設定填入 Microsoft 應用程式 ID".to_string())?;
+                .or_else(|| built_in.microsoft_id.and_then(clean_value))
+                .ok_or_else(|| "這個版本沒有提供 Microsoft 登入".to_string())?;
             Ok(ClientConfig {
                 client_id,
                 client_secret: None,

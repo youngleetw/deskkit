@@ -153,7 +153,6 @@ fn todo_host_actions_forward_to_host() {
     assert!(w.on_action("disconnect_google"));
     assert!(w.on_action("connect_microsoft"));
     assert!(w.on_action("disconnect_microsoft"));
-    assert!(w.on_action("connect_apple"));
     assert!(w.on_action("disconnect_apple"));
     assert!(!w.on_action("unknown_action"));
 }

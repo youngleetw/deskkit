@@ -2289,7 +2289,10 @@ fn load_package_sandbox_as(
         ),
         _ => {}
     }
-    let config_values = loaded.values;
+    let mut config_values = loaded.values;
+    if !preview {
+        accounts::apply_linked_state(&mut config_values, &pkg.manifest, configs_dir);
+    }
     let init_kv = serialize_config_kv(&config_values);
     let manifest = pkg.manifest.clone();
     let cwasm_path = pkg.cwasm_path.clone();
@@ -3264,6 +3267,12 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             stack_desktop::notify_launcher(&widgets, &mut stack_ops, notice);
         }
         if let Some(widget_id) = launcher_configure {
+            manager_focus = Some(widget_id);
+            open_manager_on_start = true;
+        }
+
+        // 卡片上的登入要先說明，或要新增帳號：開啟那張卡片的設定頁
+        if let Some(widget_id) = accounts::requested_page() {
             manager_focus = Some(widget_id);
             open_manager_on_start = true;
         }
@@ -6852,6 +6861,10 @@ fn execute_host_actions(
                                     }
                                 });
                         }
+                        continue;
+                    }
+                    // 要先說明風險的登入與「新增帳號」：改由設定頁處理，不在這裡開始
+                    if accounts::open_page_for(widget, action_path) {
                         continue;
                     }
                     if let (Some(tx), Some(data_dir)) = (weather_tx, configs_dir.parent()) {

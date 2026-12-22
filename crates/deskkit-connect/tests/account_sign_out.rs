@@ -5,7 +5,39 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use deskkit_connect::ActionContext;
-use deskkit_connect::accounts::{self, Account, AccountState};
+use deskkit_connect::accounts::{self, Account, AccountState, AiRequest};
+
+/// 小工具送出的登入動作不會開始這兩個服務的登入，也不會被當成正在登入。
+fn refused_without_the_notice(
+    ctx: &ActionContext<'_>,
+    tx: &mpsc::Sender<deskkit_connect::LiveUpdate>,
+    rx: &mpsc::Receiver<deskkit_connect::LiveUpdate>,
+) {
+    for (path, account, service) in [
+        ("ai/login?claude", Account::Ai("claude"), "claude"),
+        ("ai/login?gemini", Account::Ai("gemini"), "gemini"),
+        (" ai/login? claude ", Account::Ai("claude"), "claude"),
+    ] {
+        assert_eq!(accounts::notice_required(path), Some(service));
+        assert!(deskkit_connect::dispatch(path, ctx, tx), "路徑仍然認得");
+        let refused = AiRequest::SignIn {
+            notice_accepted: false,
+        };
+        accounts::dispatch_ai_when_idle(account, refused, ctx, tx);
+        assert!(!accounts::ai_busy(), "{path}");
+        assert!(!accounts::sign_in_active(true), "{path}");
+    }
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    // 其他服務、更新與登出不需要說明
+    for path in [
+        "ai/login?codex",
+        "ai/login?openrouter",
+        "ai/fetch",
+        "ai/logout?claude",
+    ] {
+        assert_eq!(accounts::notice_required(path), None, "{path}");
+    }
+}
 
 #[test]
 fn signing_out_removes_only_that_credential() {
@@ -29,15 +61,16 @@ fn signing_out_removes_only_that_credential() {
         host_actions: &perms,
     };
     let (tx, rx) = mpsc::channel();
-    accounts::dispatch_ai_when_idle(Account::AiClaude, true, &ctx, &tx);
+    accounts::dispatch_ai_when_idle(Account::Ai("claude"), AiRequest::SignOut, &ctx, &tx);
     rx.recv_timeout(Duration::from_secs(20)).expect("update");
     let deadline = Instant::now() + Duration::from_secs(20);
     while accounts::ai_busy() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
     let _ = accounts::revision();
+    refused_without_the_notice(&ctx, &tx, &rx);
     assert_eq!(
-        accounts::state(Account::AiClaude, package, &dir),
+        accounts::state(Account::Ai("claude"), package, &dir),
         AccountState::NotLinked
     );
     assert!(!secrets.join("ai-claude.bin").exists());
