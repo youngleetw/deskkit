@@ -533,6 +533,11 @@ impl Job {
             Target::Apple => {
                 if let Some(name) = self.apple_secret_name() {
                     secret_store::delete(&self.data_dir, &name);
+                    crate::credential_files::forget_everywhere(
+                        &self.data_dir,
+                        APPLE_SECRET_PREFIX,
+                        &self.widget_id,
+                    );
                 }
                 let done = "iCloud 提醒事項已中斷連結";
                 self.send_account([false; 3], Some(done));

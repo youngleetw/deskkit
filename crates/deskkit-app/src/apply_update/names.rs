@@ -102,6 +102,78 @@ mod tests {
         assert!(uninstall.contains(&format!("updates\\{SNAPSHOT_DIR_NAME}\\configs")));
     }
 
+    /// 保留資料的解除安裝：實際執行腳本中清除憑證的段落（不執行其餘部分），備份裡的副本也要清掉。
+    #[test]
+    fn uninstall_scrubs_credentials_from_the_migration_backups() {
+        use std::fs;
+
+        let text = script("uninstall.ps1");
+        let from = text.find("    # 登入憑證不隨設定保留").unwrap();
+        let to = text.find("    # 應用程式內更新的快取").unwrap();
+        let root = std::env::temp_dir().join(format!("deskkit-uninstall-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let data = root.join("data");
+        let backup = "backups/before-widget-merge-2026-09-21-221320";
+        let kept = format!("{backup}/superseded/0123456789ab");
+        let secret = "[values]\nics_url = \"dpapi:v1:x\"\n";
+        let plain = "[values]\nmode = \"clock\"\nics_url = \"\"\n";
+        let mut gone = Vec::new();
+        let mut stays = Vec::new();
+        for base in ["", backup, kept.as_str(), "updates/data-snapshot"] {
+            let mut write = |rel: &str, body: &str, removed: bool| {
+                let path = data.join(base).join(rel);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, body).unwrap();
+                if removed { &mut gone } else { &mut stays }.push(path);
+            };
+            if !base.starts_with("updates") {
+                write("secrets/calendar-google.bin", "cipher", true);
+            }
+            write("configs/com.deskkit.calendar.toml", secret, true);
+            write("configs/com.deskkit.calendar.toml.bak", secret, true);
+            write("configs/com.deskkit.clock.toml", plain, false);
+            write("widget-data/com.deskkit.notes-todo/kv.json", "{}", false);
+            write("layout.json", "{}", false);
+        }
+        // 不是 DeskKit 建立的備份不動
+        let other = data.join("backups/mine/secrets/a.bin");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, "x").unwrap();
+        stays.push(other);
+
+        let run = root.join("scrub.ps1");
+        let body = format!(
+            "\u{feff}$ErrorActionPreference = 'Stop'\r\n$userData = '{}'\r\n{}\r\nWrite-Output $script:removedConfigs\r\n",
+            data.display(),
+            &text[from..to]
+        );
+        fs::write(&run, body).unwrap();
+        let output = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&run)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "8");
+        for path in &gone {
+            assert!(!path.exists(), "{}", path.display());
+        }
+        for path in &stays {
+            assert!(path.exists(), "{}", path.display());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// 解除安裝時清除含憑證的設定檔：規則必須涵蓋還原舊版時另存的副本與暫存檔（以 .NET 規則實際比對）。
     #[test]
     fn the_uninstall_scrub_matches_every_config_copy_name() {

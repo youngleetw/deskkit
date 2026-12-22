@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::fs;
 use std::io;
 use std::path::Path;
 
@@ -44,6 +45,53 @@ fn file_name(prefix: &str, package_id: &str) -> Option<String> {
         "{prefix}--{}.bin",
         encode_widget_id_suffix(package_id)?
     ))
+}
+
+/// 使用者中斷了帳號連結：`package_id` 的這一種憑證（檔名前綴 `prefix`）連同整併前的舊名稱，以及
+/// 整併備份（`backups\*`）裡的副本一併刪除，否則備份會留下仍可使用的權杖。
+pub(crate) fn forget_everywhere(data_dir: &Path, prefix: &str, package_id: &str) {
+    let had_shared_file = kinds()
+        .iter()
+        .any(|(kind, shared)| *kind == prefix && *shared);
+    let mut names: Vec<String> = file_name(prefix, package_id).into_iter().collect();
+    for legacy in LEGACY_MIGRATION_MAP
+        .iter()
+        .filter(|legacy| legacy.package_id == package_id || legacy.legacy_id == package_id)
+    {
+        names.extend(file_name(prefix, legacy.legacy_id));
+        names.extend(file_name(prefix, legacy.package_id));
+        if had_shared_file && legacy.legacy_id == LEGACY_TOKEN_OWNER {
+            names.push(format!("{prefix}.bin"));
+        }
+    }
+    let forget_in = |base: &Path| {
+        for name in &names {
+            let path = base.join(SECRETS_DIR).join(name);
+            match fs::remove_file(&path) {
+                Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                    tracing::warn!(error = %err, "刪除備份中的帳號憑證失敗");
+                }
+                _ => {}
+            }
+        }
+    };
+    forget_in(data_dir);
+    for backup in folders_in(&data_dir.join("backups")) {
+        forget_in(&backup);
+        for kept in folders_in(&backup.join("superseded")) {
+            forget_in(&kept);
+        }
+    }
+}
+
+fn folders_in(dir: &Path) -> Vec<std::path::PathBuf> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|entry| entry.path())
+        .collect()
 }
 
 /// 列出舊官方套件的憑證檔要改成的檔名。新套件已有同一種憑證時不搬（絕不覆寫）；`is_held` 為
@@ -162,6 +210,50 @@ mod tests {
         );
         // 已經搬過：不再列出（不覆寫之後輪替過的權杖）
         assert_eq!(plan_credential_moves(&dir, &|_| false).unwrap(), Vec::new());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 中斷連結後，備份裡不可留下仍可使用的權杖；別的帳號與別的小工具不受影響。
+    #[test]
+    fn 中斷連結時一併刪除備份中的權杖() {
+        let dir = temp("forget");
+        let secret = |provider: Provider, id: &str| {
+            format!("secrets/{}.bin", provider.secret_name(id).unwrap())
+        };
+        let backup = "backups/before-widget-merge-2026-09-21-221320";
+        let superseded = format!("{backup}/superseded/0123456789ab");
+        let bases = ["", backup, superseded.as_str()];
+        let gone = [
+            secret(Provider::Microsoft, CALENDAR),
+            secret(Provider::Microsoft, TIME),
+            "secrets/calendar-microsoft.bin".to_string(),
+        ];
+        let kept = [
+            secret(Provider::Google, CALENDAR),
+            secret(Provider::MicrosoftTodo, NOTES),
+            secret(Provider::Microsoft, "com.example.other"),
+            "secrets/calendar-google.bin".to_string(),
+            "configs/com.deskkit.calendar.toml".to_string(),
+        ];
+        for base in bases {
+            for rel in gone.iter().chain(&kept) {
+                let path = dir.join(base).join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, b"cipher").unwrap();
+            }
+        }
+        // 第三方小工具中斷自己的帳號：備份中官方行事曆的不受影響
+        crate::calendar::oauth::disconnect("com.example.third", Provider::Microsoft, &dir);
+        assert!(dir.join(backup).join(&gone[0]).exists());
+        crate::calendar::oauth::disconnect(TIME, Provider::Microsoft, &dir);
+        for base in bases {
+            for rel in &gone {
+                assert!(!dir.join(base).join(rel).exists(), "{base}/{rel}");
+            }
+            for rel in &kept {
+                assert!(dir.join(base).join(rel).exists(), "{base}/{rel}");
+            }
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

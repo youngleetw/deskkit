@@ -617,6 +617,7 @@ pub(crate) fn disconnect(widget_id: &str, provider: Provider, data_dir: &Path) {
         }
     }
     secret_store::delete(data_dir, &name);
+    crate::credential_files::forget_everywhere(data_dir, provider.legacy_secret_name(), widget_id);
     clear_cached_token(widget_id, provider);
 }
 

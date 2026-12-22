@@ -187,12 +187,32 @@ else {
         $path = Join-Path $userData $sensitive
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
     }
+    # 小工具整併前的備份（backups\before-widget-merge-*）是同一批資料的副本：登入憑證一樣刪除，設定檔一樣檢查。
+    # 整併期間又改動過的檔案另存在 superseded\<雜湊>\ 之下，結構相同
+    $backupRoots = @()
+    $backupsDir = Join-Path $userData "backups"
+    if (Test-Path -LiteralPath $backupsDir) {
+        foreach ($backup in @(Get-ChildItem -LiteralPath $backupsDir -Directory -Force -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Name -like "before-widget-merge-*" })) {
+            $backupRoots += $backup.FullName
+            $kept = Join-Path $backup.FullName "superseded"
+            if (Test-Path -LiteralPath $kept) {
+                $backupRoots += @(Get-ChildItem -LiteralPath $kept -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+            }
+        }
+    }
+    foreach ($root in $backupRoots) {
+        $path = Join-Path $root "secrets"
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+    }
     # 含連線網址或憑證的小工具設定檔（例如行事曆的私人 ICS 網址、OAuth 用戶端密鑰）也一併刪除，
     # 連同備份與暫存檔；其他小工具設定與版面保留
     # 應用程式內更新的資料快照（updates\data-snapshot\configs）是同一批設定檔的副本，一併檢查
     $script:removedConfigs = 0
     $secretKey = '(?m)^\s*"?(ics_url|[a-z_]*client_secret|[a-z_]*client_id|[a-z_]*token|[a-z_]*api_key|[a-z_]*password)"?\s*=\s*"[^"]+"'
-    foreach ($configsDir in @((Join-Path $userData "configs"), (Join-Path $userData "updates\data-snapshot\configs"))) {
+    $configDirs = @((Join-Path $userData "configs"), (Join-Path $userData "updates\data-snapshot\configs"))
+    $configDirs += @($backupRoots | ForEach-Object { Join-Path $_ "configs" })
+    foreach ($configsDir in $configDirs) {
         if (-not (Test-Path -LiteralPath $configsDir)) { continue }
         # 設定檔與它所有的副本（*.bak、*.tmp、*.corrupt-*、還原舊版時另存的 *.<換版編號>.pre-rollback、
         # 還原暫存檔 *.restore-tmp）：.toml 之後接任何後綴都算（名稱定義於 apply_update\names.rs，有測試比對）
