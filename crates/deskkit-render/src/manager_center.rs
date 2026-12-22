@@ -91,6 +91,7 @@ use crate::typography::{FontSystem, soften_weight};
 use crate::{RenderError, WallpaperBlurCache};
 
 mod a11y;
+pub mod card_tilt;
 mod collate;
 mod colors;
 mod focus_ring;
@@ -1551,6 +1552,8 @@ struct ManagerUiState {
     thumb_wants: Vec<ThumbWant>,
     /// 縮圖的執行期進度：宿主背景讀取中的、淡入中的與每格時間預算（`FP-15`）
     thumb_progress: gallery_runtime::ThumbProgress,
+    /// 滑鼠停在展示架卡片上時的傾斜（`T2.3`）
+    shelf_tilt: card_tilt::ShelfTilt,
     /// 搜尋欄文字區在視窗中的範圍（DIP；小工具庫分頁以外為 `None`，原生 `EDIT` 子視窗據此定位）
     search_rect: Option<crate::focus::FocusRect>,
     /// 原生搜尋欄目前是否擁有鍵盤焦點
@@ -1854,6 +1857,7 @@ impl ManagerUiState {
             thumb_bitmaps: HashMap::new(),
             thumb_wants: Vec::new(),
             thumb_progress: gallery_runtime::ThumbProgress::default(),
+            shelf_tilt: card_tilt::ShelfTilt::default(),
             search_rect: None,
             search_focused: false,
             search_hwnd: 0,
@@ -1925,11 +1929,13 @@ impl ManagerUiState {
         self.thumb_bitmaps.clear();
         self.thumb_wants.clear();
         self.thumb_progress.clear();
+        self.shelf_tilt.release();
     }
 
     /// GPU 裝置遺失：舊裝置上的位圖全部作廢，已上傳的縮圖重新向宿主要。
     fn drop_gpu_thumbnails(&mut self) {
         self.thumb_bitmaps.clear();
+        self.shelf_tilt.renderer.release();
         let _ = self.thumbs.forget_uploaded();
     }
 
@@ -2222,6 +2228,7 @@ impl ManagerUiState {
             active |= sp.step(dt, omega);
         }
         active |= self.thumb_progress.step_fades(now);
+        active |= self.shelf_tilt.deck.advance(now).animating;
         self.animating = active;
         active
     }
@@ -3528,6 +3535,7 @@ impl WindowRuntime<'_, '_> {
         self.sync_inline_field(hwnd);
         self.thumb_clock.frame_drawn();
         self.sync_uia();
+        self.ui.recheck_card_hover(Instant::now());
         self.ensure_anim_timer(hwnd);
     }
 
@@ -3626,6 +3634,7 @@ impl WindowRuntime<'_, '_> {
         let mut thumbs = std::mem::take(&mut self.ui.thumbs);
         let mut bitmaps = std::mem::take(&mut self.ui.thumb_bitmaps);
         let thumb_progress = std::mem::take(&mut self.ui.thumb_progress);
+        let shelf_tilt = std::mem::take(&mut self.ui.shelf_tilt);
         let (search_focused, search_hwnd, inline_hwnd, dpi_scale) = (
             self.ui.search_focused,
             self.ui.search_hwnd,
@@ -3682,6 +3691,7 @@ impl WindowRuntime<'_, '_> {
         self.ui.thumbs = thumbs;
         self.ui.thumb_bitmaps = bitmaps;
         self.ui.thumb_progress = thumb_progress;
+        self.ui.shelf_tilt = shelf_tilt;
         self.ui.search_focused = search_focused;
         self.ui.search_hwnd = search_hwnd;
         self.ui.inline_hwnd = inline_hwnd;
@@ -7121,6 +7131,7 @@ unsafe extern "system" fn manager_wndproc(
                             let next = (rt.ui.content_scroll.target + step).clamp(0.0, max_ct);
                             rt.ui.content_scroll.set(next);
                         }
+                        let _ = rt.ui.end_card_hover(Instant::now());
                         rt.ui.animating = true;
                         rt.ui.last_frame = Instant::now();
                         rt.redraw(hwnd);
@@ -7148,17 +7159,25 @@ unsafe extern "system" fn manager_wndproc(
                     } else {
                         let new_hover = rt.ui.hit_at(dx, dy);
                         let press_changed = rt.ui.press.moved(new_hover.as_ref());
-                        if new_hover != rt.ui.hovered || press_changed {
+                        let at = (dx, dy);
+                        let outline =
+                            rt.ui
+                                .point_shelf_card(new_hover.as_ref(), at, Instant::now());
+                        if new_hover != rt.ui.hovered || press_changed || outline {
                             rt.ui.hovered = new_hover;
                             rt.redraw(hwnd);
+                        } else if rt.ui.animating && !rt.timer_running {
+                            // 傾斜由計時器逐格重畫，不隨每則滑鼠訊息重畫
+                            rt.ensure_anim_timer(hwnd);
                         }
                     }
                     Some(LRESULT(0))
                 }
                 WM_MOUSELEAVE => {
                     rt.tracking_mouse = false;
+                    let outline = rt.ui.end_card_hover(Instant::now());
                     let had_hover = rt.ui.hovered.take().is_some();
-                    if had_hover {
+                    if had_hover || outline {
                         rt.redraw(hwnd);
                     }
                     Some(LRESULT(0))

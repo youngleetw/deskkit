@@ -9,6 +9,7 @@
 #![allow(unsafe_code)] // 游標、滑鼠擷取與視窗位置查詢，以及 Direct2D 繪圖邊界
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use deskkit_common::{WidgetSize, WidgetToneConfig};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
@@ -373,6 +374,12 @@ impl WindowRuntime<'_, '_> {
         // 之後不論能不能拖，這次按下都不再是點擊
         self.ui.press.cancel();
         self.ui.hovered = None;
+        // 滑過時傾斜的卡片放平；拖移中不再更新滑過狀態，直到放開後滑鼠再移動
+        if self.ui.end_card_hover(Instant::now()) {
+            self.redraw(hwnd);
+        } else {
+            self.ensure_anim_timer(hwnd);
+        }
         let HitId::ShelfCard(w, ref mode, size) = press.hit else {
             return;
         };
@@ -638,7 +645,7 @@ pub(super) unsafe fn paint_cancel_panel(
 mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
-    use std::time::Instant;
+    use std::time::Duration;
 
     use super::super::gallery_runtime::ThumbClock;
     use super::super::gallery_runtime::tests::shelf_ui;
@@ -814,6 +821,46 @@ mod tests {
                 mode: Some("memory".to_string()),
             }]
         );
+    }
+
+    #[test]
+    fn dragging_a_tilted_card_lays_it_flat_and_keeps_it_flat() {
+        let host = Rc::new(RefCell::new(Host {
+            reply: dragging(true),
+            ..Host::default()
+        }));
+        with_runtime(&host, shelf_ui(), |rt| {
+            let mut now = Instant::now();
+            let settle = |rt: &mut WindowRuntime<'_, '_>, now: &mut Instant| {
+                for _ in 0..200 {
+                    *now += Duration::from_millis(8);
+                    rt.ui.step_animations(*now);
+                }
+            };
+            // 滑到靠右上的位置：卡片傾斜
+            let at = (480.0, 110.0);
+            rt.ui.point_shelf_card(Some(&card_hit()), at, now);
+            settle(rt, &mut now);
+            assert!(rt.ui.shelf_tilt.deck.hovered().is_some());
+            assert_eq!(rt.ui.shelf_tilt.deck.active_cards(), 1);
+
+            rt.arm_shelf_drag(Some(&card_hit()), at);
+            assert!(rt.ui.press.press(Some(card_hit())));
+            assert!(rt.move_shelf_drag(NO_WINDOW, (490.0, 110.0), client(490, 110), true));
+            assert!(rt.shelf_drag.is_active());
+            assert!(rt.ui.shelf_tilt.deck.hovered().is_none());
+            // 抓取點以平放的卡片計算
+            let grab = match host.borrow().inputs.first() {
+                Some(ManagerDragInput::Start(start)) => start.grab,
+                _ => (-1.0, -1.0),
+            };
+            assert!((grab.0 - 0.9).abs() < 0.001 && (grab.1 - 0.1).abs() < 0.001);
+            // 拖移中再經過卡片：不會重新傾斜，彈簧放平後完全停止
+            assert!(rt.move_shelf_drag(NO_WINDOW, (400.0, 150.0), client(400, 150), true));
+            assert!(rt.ui.shelf_tilt.deck.hovered().is_none());
+            settle(rt, &mut now);
+            assert_eq!(rt.ui.shelf_tilt.deck.active_cards(), 0);
+        });
     }
 
     #[test]
