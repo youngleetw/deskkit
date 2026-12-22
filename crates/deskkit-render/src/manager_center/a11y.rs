@@ -548,8 +548,8 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
             if count > 0 {
                 notes.push(format!("桌面上有 {count} 個"));
             }
-            if gallery_paint::card_is_sample(ui, *w, &card) {
-                notes.push(gallery_paint::SAMPLE_LABEL.to_string());
+            if let Some(label) = gallery_paint::card_sample(ui, *w, &card).label() {
+                notes.push(label.to_string());
             }
             let help = notes.join("；");
             if matches!(hit, HitId::ShelfAdd(..)) {

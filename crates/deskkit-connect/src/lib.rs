@@ -14,6 +14,8 @@ pub(crate) mod stocks;
 pub(crate) mod todo;
 pub mod updates;
 
+pub use ai_login::last_live_state;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::mpsc::Sender;
