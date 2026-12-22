@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use deskkit_sdk::{FONT_CAPTION_MIN_DIP, SemanticColor, ThemeMode};
 
 use super::*;
@@ -123,15 +125,11 @@ fn all_with_status(host: &str, status: &str) -> String {
 /// 四個服務都有資料，每項額度都有重置時間；方案名稱到長度上限。
 fn crowded() -> String {
     let at = NOW_S + DAY;
-    let many: String = (0..8)
-        .map(|i| {
-            format!(
-                ";Group {i},{},{},{at}",
-                if i % 2 == 0 { 18_000 } else { 604_800 },
-                i * 9
-            )
-        })
-        .collect();
+    let mut many = String::new();
+    for i in 0..8 {
+        let window = if i % 2 == 0 { 18_000 } else { 604_800 };
+        let _ = write!(many, ";Group {i},{window},{},{at}", i * 9);
+    }
     let plan = "Google AI Ultra for Business EDU";
     format!(
         "host_tz_offset_min=480\nai_live_state = v2|ok|{NOW_S}|gemini;ok;{plan}{many}\
@@ -181,7 +179,7 @@ fn still_reads_v1() {
     assert_eq!(claude.len(), 1);
     assert_eq!(claude[0].window.label(), "每週");
     assert_eq!(shown(&w, "gemini"), Shown::SignedOut);
-    assert!(usage(&w, "gemini").quotas.is_empty());
+    assert_eq!(usage(&w, "gemini").quotas, []);
     assert_eq!(usage(&w, "openrouter").quotas[0].window.label(), "點數");
     // 不認得的版本一律忽略
     let mut w = w;
@@ -259,7 +257,7 @@ fn failed_update_keeps_last_official_values_and_says_so() {
     // 登出後不保留任何數值
     configure(&mut w, "ai_live_state = v2|ok|6|codex;signed_out;");
     assert_eq!(shown(&w, "codex"), Shown::SignedOut);
-    assert!(usage(&w, "codex").quotas.is_empty());
+    assert_eq!(usage(&w, "codex").quotas, []);
 }
 
 #[test]
@@ -293,6 +291,7 @@ fn reset_countdowns() {
 /// 4×4 與設計圖相同的資料：區塊順序、名稱、方案、額度名稱、百分比、重置倒數與頁尾。
 #[test]
 fn large_card_matches_the_reference_content() {
+    use SemanticColor::{Accent, Coral, Teal, Warning};
     let mut w = widget(&reference());
     configure(&mut w, "show_openrouter = false");
     let flat = flat_for(&w, WidgetSize::Large4x4);
@@ -325,7 +324,6 @@ fn large_card_matches_the_reference_content() {
     ];
     assert_eq!(texts(&flat), expected);
     let colors: Vec<SemanticColor> = bars(&flat).iter().map(|(_, c)| *c).collect();
-    use SemanticColor::{Accent, Coral, Teal, Warning};
     assert_eq!(
         colors,
         [Accent, Accent, Accent, Accent, Coral, Warning, Teal]
@@ -360,7 +358,7 @@ fn states_without_data_are_finished_at_every_size() {
             );
             // 只有灰色空底軌
             let tracks = bars(&flat);
-            assert!(!tracks.is_empty());
+            assert_ne!(tracks, []);
             for (ratio, color) in tracks {
                 assert!(ratio.abs() < f32::EPSILON && color == SemanticColor::Tertiary);
             }

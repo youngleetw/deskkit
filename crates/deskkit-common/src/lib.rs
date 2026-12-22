@@ -703,7 +703,9 @@ pub enum FlatNodeKind {
         /// 語意色
         color: SemanticColor,
     },
-    /// 區間條（Apple Weather 溫度區間條與通用範圍膠囊）
+    /// 區間條（Apple Weather 溫度區間條與通用範圍膠囊）。
+    ///
+    /// `end` 為 0 且起訖同色時是單色的細比例條：由左填到 `start`，底軌是同色系的淡色。
     RangeBar {
         /// 區間起點比例 (`0.0..=1.0`)
         start: f32,

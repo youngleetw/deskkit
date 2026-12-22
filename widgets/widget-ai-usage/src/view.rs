@@ -211,11 +211,11 @@ impl<'a> Block<'a> {
             per_row: if fits { 2 } else { 1 },
             rows: Vec::new(),
         };
-        block.arrange(section.usage.quotas.iter().collect());
+        block.arrange(&section.usage.quotas.iter().collect::<Vec<_>>());
         block
     }
 
-    fn arrange(&mut self, quotas: Vec<&'a Quota>) {
+    fn arrange(&mut self, quotas: &[&'a Quota]) {
         self.rows = quotas
             .chunks(self.per_row)
             .map(|pair| {
@@ -244,7 +244,7 @@ impl<'a> Block<'a> {
         if let Some(at) = (0..quotas.len()).min_by_key(|&i| quotas[i].used_pct) {
             quotas.remove(at);
         }
-        self.arrange(quotas);
+        self.arrange(&quotas);
         for row in &mut self.rows {
             row.notes = false;
         }
@@ -731,7 +731,7 @@ impl<'a> View<'a> {
     }
 
     /// 由大到小找第一組不必省略任何內容的字級；都放不下時用最小字級並精簡內容。
-    fn fit(&self, sections: &[Section<'a>], quiet: bool, width: f32, budget: f32) -> Column<'a> {
+    fn fit(sections: &[Section<'a>], quiet: bool, width: f32, budget: f32) -> Column<'a> {
         // 大數字只給唯一的一個服務：多個服務並列時字級一致，不搶版面
         let scales: &[Scale] = if sections.len() == 1 {
             &[Scale::HERO, Scale::LARGE, Scale::MEDIUM, Scale::ROOMY]
@@ -750,7 +750,7 @@ impl<'a> View<'a> {
         const INNER: f32 = 336.0 - 2.0 * PADDING;
         let sections = self.sections(data);
         let budget = INNER - ROW - 2.0 * STACK_GAP;
-        let column = self.fit(&sections, !rest.is_empty(), INNER, budget);
+        let column = Self::fit(&sections, !rest.is_empty(), INNER, budget);
         let mut children = self.column(&column, rest, true, false);
         children.push(UiNode::Spacer);
         children.push(self.footer(column.hidden));
@@ -766,7 +766,7 @@ impl<'a> View<'a> {
         let quiet = !rest.is_empty();
         let budget = HEIGHT - ROW - CARD_GAP_TIGHT_DIP;
         if sections.len() == 1 {
-            let column = self.fit(&sections, quiet, WIDTH, budget);
+            let column = Self::fit(&sections, quiet, WIDTH, budget);
             let mut children = self.column(&column, rest, true, false);
             children.push(UiNode::Spacer);
             children.push(self.footer(column.hidden));
@@ -783,8 +783,8 @@ impl<'a> View<'a> {
                 taller(a).total_cmp(&taller(b))
             })
             .unwrap_or(sections.len());
-        let mut left = self.fit(&sections[..split], false, HALF, budget);
-        let mut right = self.fit(&sections[split..], quiet, HALF, budget);
+        let mut left = Self::fit(&sections[..split], false, HALF, budget);
+        let mut right = Self::fit(&sections[split..], quiet, HALF, budget);
         // 兩欄字級一致：取較小的一組
         let scale = if (left.scale.value, left.scale.gap) < (right.scale.value, right.scale.gap) {
             left.scale
@@ -822,7 +822,7 @@ impl<'a> View<'a> {
         let quiet = !rest.is_empty();
         if data.len() + usize::from(quiet) <= 2 {
             let sections = self.sections(data);
-            let mut column = self.fit(&sections, quiet, WIDTH, HEIGHT);
+            let mut column = Self::fit(&sections, quiet, WIDTH, HEIGHT);
             if column.hidden > 0 {
                 // 收起的項數也要有位置寫
                 let budget = HEIGHT - line(FONT_CAPTION_MIN_DIP) - STACK_GAP;

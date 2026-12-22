@@ -361,6 +361,7 @@ pub fn samples_for(package_id: &str) -> Vec<AuditSample> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn ai_usage() -> Vec<AuditSample> {
     let now = DEMO_NOW_MS;
     let hour = 3_600;
@@ -457,7 +458,7 @@ fn ai_usage() -> Vec<AuditSample> {
                 &bare("openrouter", "signed_out"),
             ])],
         ),
-        sample("four-providers", &[four.clone()]),
+        sample("four-providers", std::slice::from_ref(&four)),
         // 先成功取得一次，之後更新失敗：保留上一次的數值並標示
         sample("stale", &[four, all_bare("error")]),
         sample(

@@ -732,8 +732,15 @@ fn clean_label(raw: &str, max_chars: usize) -> String {
         .chars()
         .take(max_chars.saturating_mul(8))
         .map(|c| match c {
-            '|' | ';' | ',' | '=' | '"' | '[' | ']' | '\\' => ' ',
-            '\u{ad}'
+            '|'
+            | ';'
+            | ','
+            | '='
+            | '"'
+            | '['
+            | ']'
+            | '\\'
+            | '\u{ad}'
             | '\u{61c}'
             | '\u{180e}'
             | '\u{200b}'..='\u{200f}'
