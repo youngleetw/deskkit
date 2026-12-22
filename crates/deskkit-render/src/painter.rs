@@ -2251,6 +2251,7 @@ unsafe fn draw_primitive(
                             "danger" => sem_col = palette.danger,
                             "primary" => sem_col = palette.text_primary,
                             "secondary" => sem_col = palette.text_secondary,
+                            "tertiary" => sem_col = palette.text_tertiary,
                             _ => {}
                         }
                     }
@@ -3141,6 +3142,9 @@ unsafe fn draw_analog_clock(
     Ok(())
 }
 
+/// 單色比例條底軌的不透明度（相對於填色）。
+const SOLID_TRACK_ALPHA: f32 = 0.24;
+
 /// 繪製 Apple Weather 風格區間條（4.5 DIP 圓角底軌、漸層區間膠囊與選配目前位置白圓點，`FP-163`）。
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 unsafe fn draw_range_bar(
@@ -3158,6 +3162,11 @@ unsafe fn draw_range_bar(
     }
     let start = if start.is_finite() { start } else { 0.0 };
     let end = if end.is_finite() { end } else { start };
+    // 起訖同色、且由終點 0 倒寫到起點：單色的比例條（溫標區間的終點一定大於起點，不會是 0）。
+    // 底軌用該色的淡色，比例為 0 時不畫填色
+    let solid = start_color == end_color && end <= 0.0;
+    let solid_color = palette.resolve_semantic(start_color);
+    let empty = solid && (end - start).abs() <= 0.005;
     let marker = marker.filter(|m| m.is_finite());
     let bar_h = 4.5_f32;
     let bar_r = bar_h * 0.5;
@@ -3194,8 +3203,24 @@ unsafe fn draw_range_bar(
         if palette.high_contrast {
             let outline_brush = make_brush(ctx, palette.text_primary)?;
             ctx.DrawRoundedRectangle(&raw const track, &outline_brush, 1.0, None);
-            let fill_brush = make_brush(ctx, palette.accent)?;
-            ctx.FillRoundedRectangle(&raw const capsule, &fill_brush);
+            if !empty {
+                let fill = if solid { solid_color } else { palette.accent };
+                let fill_brush = make_brush(ctx, fill)?;
+                ctx.FillRoundedRectangle(&raw const capsule, &fill_brush);
+            }
+        } else if solid {
+            let track_brush = make_brush(
+                ctx,
+                ColorRgba {
+                    a: solid_color.a * SOLID_TRACK_ALPHA,
+                    ..solid_color
+                },
+            )?;
+            ctx.FillRoundedRectangle(&raw const track, &track_brush);
+            if !empty {
+                let fill_brush = make_brush(ctx, solid_color)?;
+                ctx.FillRoundedRectangle(&raw const capsule, &fill_brush);
+            }
         } else {
             let track_brush = make_brush(ctx, palette.gauge_track)?;
             ctx.FillRoundedRectangle(&raw const track, &track_brush);
@@ -4860,7 +4885,7 @@ unsafe fn squircle_geometry(
 }
 
 /// 建立線性漸層筆刷（建立失敗時回傳 `None`，由呼叫端降級為純色）。
-unsafe fn linear_gradient_brush(
+pub(crate) unsafe fn linear_gradient_brush(
     ctx: &ID2D1DeviceContext,
     stops: &[D2D1_GRADIENT_STOP],
     start: (f32, f32),

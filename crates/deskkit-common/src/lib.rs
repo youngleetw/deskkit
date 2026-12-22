@@ -448,6 +448,10 @@ pub enum SemanticColor {
     Tertiary,
     /// 紫色（Apple System Purple）
     Purple,
+    /// 珊瑚／陶土色（分類用色，沒有狀態含意）
+    Coral,
+    /// 藍綠色（分類用色，沒有狀態含意）
+    Teal,
 }
 
 /// 容器交錯軸對齊模式（對應 `wit/widget.wit` `align-mode`）。

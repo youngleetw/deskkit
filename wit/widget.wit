@@ -25,6 +25,10 @@ interface types {
         danger,
         tertiary,
         purple,
+        /// 珊瑚／陶土色（分類用色，沒有狀態含意）
+        coral,
+        /// 藍綠色（分類用色，沒有狀態含意）
+        teal,
     }
 
     enum align-mode {
