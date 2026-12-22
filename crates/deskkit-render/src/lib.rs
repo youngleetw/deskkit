@@ -9,6 +9,7 @@ pub mod device;
 pub(crate) mod focus;
 pub(crate) mod icons;
 pub(crate) mod icons_actions;
+pub(crate) mod icons_metrics;
 pub(crate) mod icons_weather;
 pub mod layout;
 pub mod manager_center;
