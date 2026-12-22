@@ -188,7 +188,7 @@ pub fn sweep_removed_instances(enabled: &[String], paths: &RemovalPaths) -> Vec<
 }
 
 /// 掃描磁碟，列出留有設定檔或資料夾的額外實例鍵（`#2` 起；不含各套件的第一個實例）。
-fn extra_instance_keys_on_disk(paths: &RemovalPaths) -> std::collections::BTreeSet<String> {
+pub fn extra_instance_keys_on_disk(paths: &RemovalPaths) -> std::collections::BTreeSet<String> {
     let mut keys = std::collections::BTreeSet::new();
     for dir in [&paths.configs_dir, &paths.data_root] {
         let Ok(entries) = fs::read_dir(dir) else {
