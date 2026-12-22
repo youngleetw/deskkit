@@ -724,6 +724,7 @@ mod tests {
     #[test]
     fn 整合套件宣告了所有遷移過來的設定() {
         let widgets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../widgets");
+        let mut checked = std::collections::BTreeSet::new();
         for dir in std::fs::read_dir(widgets).expect("widgets").flatten() {
             let Ok(raw) = std::fs::read_to_string(dir.path().join("manifest.toml")) else {
                 continue;
@@ -734,6 +735,7 @@ mod tests {
             if members.is_empty() {
                 continue;
             }
+            checked.insert(id.to_string());
             let find = |key: &str| manifest.config.iter().find(|f| f.key == key);
             let mode = find(MODE_CONFIG_KEY).expect("mode field");
             let declared: Vec<&str> = mode.options.iter().map(|o| o.value.as_str()).collect();
@@ -746,6 +748,9 @@ mod tests {
                     assert!(new.is_some(), "{id} 缺少設定 {key}");
                     let Some(new) = new else { continue };
                     assert_eq!(new.field_type, old.field_type, "{id} {key}");
+                    // 沒改過這項設定的使用者沿用預設值：預設改變等於默默改變行為
+                    assert_eq!(new.default, old.default, "{id} {key} 預設值");
+                    assert_eq!(new.step, old.step, "{id} {key} 步進");
                     for option in &old.options {
                         assert!(
                             new.options.iter().any(|o| o.value == option.value),
@@ -764,6 +769,13 @@ mod tests {
                 }
             }
         }
+        let expected: std::collections::BTreeSet<String> = FAMILIES
+            .iter()
+            .filter(|f| renamed_members(f.package_id).next().is_some())
+            .map(|f| f.package_id.to_string())
+            .collect();
+        assert_eq!(expected.len(), 6);
+        assert_eq!(checked, expected);
     }
 
     /// 以真實 Manifest 核對改名表：合併後共用的鍵必須型別、選項、範圍與預設值都相同；

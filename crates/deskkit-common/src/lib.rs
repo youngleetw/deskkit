@@ -2403,6 +2403,9 @@ pub struct ConfigChoiceOption {
     pub value: String,
     /// 管理中心顯示名稱
     pub label: String,
+    /// 僅為舊設定保留的選項：管理中心只在它是目前值時列出，新卡片不提供；小工具仍須照常處理這個值
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy: bool,
 }
 
 /// 宣告於 `manifest.toml` `[[config]]` 的小工具專屬獨立設定項目。
@@ -2540,6 +2543,10 @@ pub struct WidgetActionDecl {
     /// 純點擊也帶相同負載（點擊即設定）。
     #[serde(default)]
     pub drag: bool,
+    /// 條件式顯示：僅當指定設定的值相符時，管理中心才列出這個動作（例如只屬於某個 `mode` 的動作）；
+    /// 規則與 `[[config]].visible_when` 相同，不影響卡片上的點擊
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_when: Option<VisibleWhen>,
 }
 
 /// 動作未宣告 `button_label` 時，管理中心按鈕顯示的文字。
@@ -2640,6 +2647,11 @@ pub struct ManifestPermissionsSection {
     /// 什麼時候會提醒（顯示在管理中心「通知」群組該小工具的開關下方；留空時用通用說明）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notifications_usage: Option<String>,
+    /// 各 `mode` 實際需要的遙測頻道（`[permissions.telemetry_by_mode]`，鍵為 `mode` 選項值，
+    /// 值必須是 `telemetry` 的子集）。宿主只採集目前模式列出的頻道；未列出的模式沿用整份 `telemetry`。
+    /// 只影響採集，不擴大權限
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub telemetry_by_mode: BTreeMap<String, Vec<String>>,
 }
 
 /// `manifest.toml` `[refresh]` 區段。
@@ -2821,6 +2833,7 @@ impl WidgetManifest {
         }
         #[cfg(not(target_arch = "wasm32"))]
         widget_config::check_config_visibility(&self.config)?;
+        self.check_telemetry_by_mode()?;
         let (family, variant) = (self.widget.family.trim(), self.widget.variant.trim());
         if family.is_empty() != variant.is_empty() {
             return Err(ManifestError::Validation(
@@ -2836,6 +2849,14 @@ impl WidgetManifest {
                 &action.button_label,
                 MAX_ACTION_BUTTON_LABEL_CHARS,
             )?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(cond) = &action.visible_when {
+                widget_config::check_visibility_condition(
+                    &self.config,
+                    &format!("action '{}'", action.id),
+                    cond,
+                )?;
+            }
             let mirrored = action.mirrors_setting.trim();
             if !mirrored.is_empty() && !self.config.iter().any(|f| f.key.trim() == mirrored) {
                 return Err(ManifestError::Validation(format!(
@@ -2891,6 +2912,47 @@ impl WidgetManifest {
     /// 見 [`Self::check_compatibility_with`]。
     pub fn check_host_compatibility(&self) -> Result<(), CompatibilityError> {
         self.check_compatibility_with(&host_version(), &host_wit_version())
+    }
+
+    /// `[permissions.telemetry_by_mode]` 的鍵必須是 `mode` 的選項，頻道必須已在 `telemetry` 宣告。
+    fn check_telemetry_by_mode(&self) -> Result<(), ManifestError> {
+        let modes = self
+            .config
+            .iter()
+            .find(|f| f.key == family::registry::MODE_CONFIG_KEY)
+            .map_or(&[][..], |f| f.options.as_slice());
+        for (mode, channels) in &self.permissions.telemetry_by_mode {
+            if !modes.iter().any(|o| o.value == *mode) {
+                return Err(ManifestError::Validation(format!(
+                    "permissions.telemetry_by_mode: '{mode}' is not an option of config 'mode'"
+                )));
+            }
+            if let Some(extra) = channels
+                .iter()
+                .find(|c| !self.permissions.telemetry.contains(c))
+            {
+                return Err(ManifestError::Validation(format!(
+                    "permissions.telemetry_by_mode.{mode}: '{extra}' is not declared in permissions.telemetry"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// 以目前設定值實際需要採集的遙測頻道（見 [`ManifestPermissionsSection::telemetry_by_mode`]）。
+    #[must_use]
+    pub fn active_telemetry(&self, values: &BTreeMap<String, String>) -> &[String] {
+        let key = family::registry::MODE_CONFIG_KEY;
+        values
+            .get(key)
+            .or_else(|| {
+                self.config
+                    .iter()
+                    .find(|f| f.key == key)
+                    .map(|f| &f.default)
+            })
+            .and_then(|mode| self.permissions.telemetry_by_mode.get(mode))
+            .unwrap_or(&self.permissions.telemetry)
     }
 
     /// 檢查此小工具是否宣告了指定的遙測權限。
@@ -3127,6 +3189,23 @@ mod tests {
         }
         // 22 個舊套件＋6 個整合套件（舊套件移除後只剩 10 個）
         assert_eq!(checked, 28);
+    }
+
+    #[test]
+    fn telemetry_follows_the_active_mode() {
+        let manifest = |by_mode: &str| {
+            WidgetManifest::from_toml_str(&format!(
+                "[widget]\nid = \"com.example.x\"\nname = \"X\"\nversion = \"1.0.0\"\nmin_host_version = \"0.1.0\"\nsizes = [\"small_2x2\"]\ndefault_size = \"small_2x2\"\n\n[permissions]\ntelemetry = [\"cpu.utility\", \"disk.space\"]\n\n[permissions.telemetry_by_mode]\n{by_mode}\n\n[refresh]\nmode = \"telemetry_push\"\npreferred_interval_ms = 1000\n\n[[config]]\nkey = \"mode\"\nlabel = \"模式\"\ntype = \"choice\"\ndefault = \"disk\"\noptions = [{{ value = \"disk\", label = \"D\" }}, {{ value = \"all\", label = \"A\", legacy = true }}]\n"
+            ))
+        };
+        let parsed = manifest("disk = [\"disk.space\"]").expect("valid");
+        assert!(parsed.config[0].options[1].legacy);
+        let with = |mode: &str| BTreeMap::from([("mode".to_string(), mode.to_string())]);
+        assert_eq!(parsed.active_telemetry(&BTreeMap::new()), ["disk.space"]);
+        assert_eq!(parsed.active_telemetry(&with("disk")), ["disk.space"]);
+        assert_eq!(parsed.active_telemetry(&with("all")).len(), 2);
+        assert!(manifest("other = []").is_err());
+        assert!(manifest("disk = [\"cpu.cores\"]").is_err());
     }
 
     #[test]

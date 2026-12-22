@@ -2402,11 +2402,11 @@ fn resolve_enabled_instances(
 }
 
 /// 依活躍套件清單動態計算所有需訂閱之遙測頻道並啟動背景工作執行緒。
-/// 桌面上所有小工具宣告的遙測頻道（去重）。
+/// 桌面上所有小工具以目前模式需要的遙測頻道（去重）。
 fn telemetry_channels_for(widgets: &[ActiveWidget]) -> Vec<TelemetryChannel> {
     let mut active_channels: Vec<TelemetryChannel> = Vec::new();
     for w in widgets {
-        for perm in &w.pkg.manifest.permissions.telemetry {
+        for perm in w.pkg.manifest.active_telemetry(&w.config_values) {
             if let Some(ch) = TelemetryChannel::from_permission_name(perm) {
                 if !active_channels.contains(&ch) {
                     active_channels.push(ch);
@@ -4643,6 +4643,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             );
                                             w.config_values = fresh;
                                         }
+                                        // 模式可能改變：只採集目前模式需要的頻道
+                                        sync_telemetry_worker(&worker, &widgets);
                                     }
 
                                     // D. 立即執行小工具專屬動作

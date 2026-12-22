@@ -824,27 +824,8 @@ pub fn check_config_visibility(fields: &[WidgetConfigField]) -> Result<(), Manif
         let Some(cond) = &field.visible_when else {
             continue;
         };
-        let Some(controller) = field_by_key(fields, &cond.key) else {
-            return Err(ManifestError::Validation(format!(
-                "config field '{}' visible_when references undeclared config key '{}'",
-                field.key,
-                cond.key.trim()
-            )));
-        };
-        if cond.equals.is_empty() == cond.any_of.is_empty() {
-            return Err(ManifestError::Validation(format!(
-                "config field '{}' visible_when must set exactly one of 'equals' or 'any_of'",
-                field.key
-            )));
-        }
-        for value in accepted_values(cond) {
-            if let Some(expected) = impossible_value_reason(controller, value) {
-                return Err(ManifestError::Validation(format!(
-                    "config field '{}' visible_when can never match: '{}' is never '{value}' ({expected})",
-                    field.key, controller.key
-                )));
-            }
-        }
+        let controller =
+            check_visibility_condition(fields, &format!("config field '{}'", field.key), cond)?;
         let mut next = Some(controller);
         for _ in 0..fields.len() {
             next = next
@@ -860,6 +841,37 @@ pub fn check_config_visibility(fields: &[WidgetConfigField]) -> Result<(), Manif
         }
     }
     Ok(())
+}
+
+/// 檢查單一 `visible_when` 條件，並回傳它引用的欄位；`owner` 用於錯誤訊息。
+///
+/// # Errors
+/// 引用的鍵未宣告、`equals` 與 `any_of` 未擇一填寫，或比較值不可能出現時回傳 [`ManifestError::Validation`]。
+pub(crate) fn check_visibility_condition<'a>(
+    fields: &'a [WidgetConfigField],
+    owner: &str,
+    cond: &VisibleWhen,
+) -> Result<&'a WidgetConfigField, ManifestError> {
+    let Some(controller) = field_by_key(fields, &cond.key) else {
+        return Err(ManifestError::Validation(format!(
+            "{owner} visible_when references undeclared config key '{}'",
+            cond.key.trim()
+        )));
+    };
+    if cond.equals.is_empty() == cond.any_of.is_empty() {
+        return Err(ManifestError::Validation(format!(
+            "{owner} visible_when must set exactly one of 'equals' or 'any_of'"
+        )));
+    }
+    for value in accepted_values(cond) {
+        if let Some(expected) = impossible_value_reason(controller, value) {
+            return Err(ManifestError::Validation(format!(
+                "{owner} visible_when can never match: '{}' is never '{value}' ({expected})",
+                controller.key
+            )));
+        }
+    }
+    Ok(controller)
 }
 
 /// `value` 不可能是 `controller` 的值時，回傳可接受值的說明；可能出現時回傳 `None`。
