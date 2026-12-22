@@ -5,12 +5,14 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
+# 與 cargo 一致：設了 CARGO_TARGET_DIR（例如多個 worktree 共用）時使用該目錄
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot "target" }
 Push-Location $repoRoot
 try {
-    $releaseExe = Join-Path $repoRoot "target\release\deskkit-app.exe"
+    $releaseExe = Join-Path $targetDir "release\deskkit-app.exe"
     if (Test-Path $releaseExe) {
         # release 建置不會自動掃描開發用的 target\packages，需明確指定
-        $devPackages = Join-Path $repoRoot "target\packages"
+        $devPackages = Join-Path $targetDir "packages"
         $packageArgs = @()
         if (Test-Path $devPackages) { $packageArgs = @("--packages-dir", $devPackages) }
         Write-Host "[DeskKit] 以 Debug 模式啟動 $releaseExe ..." -ForegroundColor Cyan

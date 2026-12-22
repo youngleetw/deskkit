@@ -35,8 +35,10 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+# 與 cargo 一致：設了 CARGO_TARGET_DIR（例如多個 worktree 共用）時使用該目錄
+$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot "target" }
 if (-not $OutDir) { $OutDir = Join-Path $RepoRoot "target\perf" }
-if (-not $PackagesDir) { $PackagesDir = Join-Path $RepoRoot "target\packages" }
+if (-not $PackagesDir) { $PackagesDir = Join-Path $TargetDir "packages" }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 $HeadSha = "unknown"
@@ -49,7 +51,6 @@ if (-not $Exe -and -not $Reuse) {
         cargo build --release -j 2 -p deskkit-app
         if ($LASTEXITCODE -ne 0) { throw "release 建置失敗" }
     } finally { Pop-Location }
-    $TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot "target" }
     $Exe = Join-Path $TargetDir "release\deskkit-app.exe"
     $dirty = (git -C $RepoRoot status --porcelain)
     if (-not $Git) { $Git = if ($dirty) { "$HeadSha+dirty" } else { $HeadSha } }

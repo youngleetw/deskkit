@@ -11,6 +11,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
+# 與 cargo 一致：設了 CARGO_TARGET_DIR（例如多個 worktree 共用）時使用該目錄
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot "target" }
 if (-not $OutDir) { $OutDir = Join-Path $repoRoot "dist" }
 
 function Invoke-Step {
@@ -45,15 +47,15 @@ try {
         }
     }
 
-    $release = Join-Path $repoRoot "target\release"
-    $packages = Join-Path $repoRoot "target\packages"
+    $release = Join-Path $targetDir "release"
+    $packages = Join-Path $targetDir "packages"
     $binaries = @("deskkit-app.exe", "wgt.exe")
     foreach ($bin in $binaries) {
-        if (-not (Test-Path (Join-Path $release $bin))) { throw "找不到 target\release\$bin，請先建置（不要加 -SkipBuild）" }
+        if (-not (Test-Path (Join-Path $release $bin))) { throw "找不到 $release\$bin，請先建置（不要加 -SkipBuild）" }
     }
     $packageDirs = @(Get-ChildItem -Directory $packages -ErrorAction SilentlyContinue |
             Where-Object { (Test-Path (Join-Path $_.FullName "manifest.toml")) -and (Test-Path (Join-Path $_.FullName "widget.cwasm")) })
-    if ($packageDirs.Count -eq 0) { throw "target\packages 內沒有任何小工具套件" }
+    if ($packageDirs.Count -eq 0) { throw "$packages 內沒有任何小工具套件" }
 
     # 發行的主程式必須是 Windows（GUI）子系統，並內嵌圖示、版本資訊與應用程式資訊清單（見 crates\deskkit-app\build.rs）
     $appExe = Join-Path $release "deskkit-app.exe"

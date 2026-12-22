@@ -67,7 +67,8 @@ pub fn demo_telemetry_batch(now_ms: u64) -> MaskedTelemetryBatch {
             tx_bytes_per_sec: 380_000,
             wifi_ssid: Some("DeskKit-5G".to_string()),
             wifi_signal_pct: Some(82),
-            latency_ms: Some(12.0),
+            // 正式版的收集器目前不量測延遲，一律回報 `None`
+            latency_ms: None,
             local_ipv4: Some("192.168.1.24".to_string()),
         }),
         battery: Some(BatterySnapshot {
@@ -746,6 +747,7 @@ fn instance_nodes(
             telemetry,
             performance,
             now_ms,
+            &req.config_values,
             false,
         );
     }
@@ -864,7 +866,15 @@ fn load_instance(
             tracing::info!(id = %pkg.id(), error = %err, "小工具庫無法載入套件預覽");
             crate::load_failure_note(&err)
         })?;
-    crate::feed_preview_samples(&mut sandbox, pkg, telemetry, performance, now_ms, false);
+    crate::feed_preview_samples(
+        &mut sandbox,
+        pkg,
+        telemetry,
+        performance,
+        now_ms,
+        &config,
+        false,
+    );
     Ok(ThumbInstance {
         sandbox,
         config,

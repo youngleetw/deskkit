@@ -18,18 +18,33 @@ pub struct StyleCase {
     pub config: BTreeMap<String, String>,
     /// 是否為某個模式的預設樣式（另外稽核替代字型與全部縮放比）
     pub is_base: bool,
+    /// 是否由開關產生（示意狀態只套用在模式與樣式上，不再與每個開關交叉）
+    pub is_toggle: bool,
 }
 
-/// 會改變版面的選項鍵。
+/// 會改變版面的選項鍵（配色與同步間隔之類不影響版面的選項不列入）。
 fn affects_layout(key: &str) -> bool {
-    key.ends_with("display_style")
+    is_style(key)
         || matches!(
             key,
-            "chart_style" | "display_mode" | "view_mode" | "metric_mode" | "active_provider"
+            "display_mode"
+                | "view_mode"
+                | "metric_mode"
+                | "active_provider"
+                | "sort_by"
+                | "target_mode"
+                | "focus_scope"
+                | "phase"
+                | "unit"
         )
 }
 
-/// 列出套件的所有模式，以及每個模式下可見樣式欄位的每個非預設選項。
+/// 整張卡片換版面的樣式鍵：開關要與它的每個選項交叉（例如每種時鐘風格各自加上秒數）。
+fn is_style(key: &str) -> bool {
+    key.ends_with("display_style") || key == "chart_style"
+}
+
+/// 列出套件的所有模式、每個模式下可見版面選項的每個非預設值，以及每種樣式下可見開關的相反值。
 #[must_use]
 pub fn style_cases(manifest: &WidgetManifest, base: &BTreeMap<String, String>) -> Vec<StyleCase> {
     let modes = manifest
@@ -61,8 +76,9 @@ pub fn style_cases(manifest: &WidgetManifest, base: &BTreeMap<String, String>) -
             },
             config: config.clone(),
             is_base: true,
+            is_toggle: false,
         });
-        let separator = if prefix.is_empty() { "" } else { "," };
+        push_toggles(&mut cases, manifest, &prefix, &config);
         for field in manifest.config.iter().filter(|f| {
             f.field_type == ConfigFieldType::Choice
                 && affects_layout(&f.key)
@@ -71,15 +87,56 @@ pub fn style_cases(manifest: &WidgetManifest, base: &BTreeMap<String, String>) -
             for option in field.options.iter().filter(|o| o.value != field.default) {
                 let mut styled = config.clone();
                 styled.insert(field.key.clone(), option.value.clone());
+                let name = join(&prefix, &field.key, &option.value);
                 cases.push(StyleCase {
-                    name: format!("{prefix}{separator}{}={}", field.key, option.value),
-                    config: styled,
+                    name: name.clone(),
+                    config: styled.clone(),
                     is_base: false,
+                    is_toggle: false,
                 });
+                if is_style(&field.key) {
+                    push_toggles(&mut cases, manifest, &name, &styled);
+                }
             }
         }
     }
     cases
+}
+
+/// 在 `config` 之上，把每個可見的開關各自切到相反值。
+fn push_toggles(
+    cases: &mut Vec<StyleCase>,
+    manifest: &WidgetManifest,
+    prefix: &str,
+    config: &BTreeMap<String, String>,
+) {
+    for field in manifest.config.iter().filter(|f| {
+        f.field_type == ConfigFieldType::Bool
+            && is_config_field_visible(&manifest.config, config, f)
+    }) {
+        let flipped = if config.get(&field.key).is_some_and(|v| v == "true") {
+            "false"
+        } else {
+            "true"
+        };
+        let mut toggled = config.clone();
+        toggled.insert(field.key.clone(), flipped.to_string());
+        cases.push(StyleCase {
+            name: join(prefix, &field.key, flipped),
+            config: toggled,
+            is_base: false,
+            is_toggle: true,
+        });
+    }
+}
+
+/// `前綴,鍵=值`（沒有前綴時只有 `鍵=值`）。
+fn join(prefix: &str, key: &str, value: &str) -> String {
+    if prefix.is_empty() {
+        format!("{key}={value}")
+    } else {
+        format!("{prefix},{key}={value}")
+    }
 }
 
 #[cfg(test)]
@@ -122,5 +179,27 @@ mod tests {
         ));
         let names: Vec<&str> = list.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["預設", "display_style=b"]);
+    }
+
+    #[test]
+    fn switches_are_crossed_with_every_style_but_not_with_other_choices() {
+        let list = cases(&format!(
+            "\n[[config]]\nkey = \"display_style\"\nlabel = \"S\"\n{STYLE}\n[[config]]\nkey = \"sort_by\"\nlabel = \"O\"\n{STYLE}\n[[config]]\nkey = \"color_scheme\"\nlabel = \"C\"\n{STYLE}\n[[config]]\nkey = \"show_seconds\"\nlabel = \"B\"\ntype = \"bool\"\ndefault = \"false\"\nvisible_when = {{ key = \"display_style\", equals = \"b\" }}\n\n[[config]]\nkey = \"use_24h\"\nlabel = \"H\"\ntype = \"bool\"\ndefault = \"true\"\n"
+        ));
+        let names: Vec<(&str, bool)> = list
+            .iter()
+            .map(|c| (c.name.as_str(), c.is_toggle))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("預設", false),
+                ("use_24h=false", true),
+                ("display_style=b", false),
+                ("display_style=b,show_seconds=true", true),
+                ("display_style=b,use_24h=false", true),
+                ("sort_by=b", false),
+            ]
+        );
     }
 }
