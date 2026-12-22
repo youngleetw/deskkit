@@ -46,7 +46,7 @@ fn telemetry(pct: f32, seq: u64) -> MaskedTelemetryBatch {
     let total = if busy { 128 * GB } else { 8 * GB };
     let used = if busy { 127 * GB } else { GB };
     MaskedTelemetryBatch {
-        timestamp_ms: 1_000_000 + seq * 30_000,
+        timestamp_ms: 1_000_000 + seq * 1_000,
         cpu: Some(CpuSnapshot {
             total_utility_pct: pct,
             frequency_mhz: if busy { 5250 } else { 800 },
@@ -130,7 +130,7 @@ fn performance(pct: f32) -> PerformanceBatch {
     }
 }
 
-/// 收過 10 批資料（足以畫出記憶體走勢）的小工具。
+/// 收過 10 秒資料的小工具。
 fn fed(config: &str, pct: f32) -> SystemMonitorWidget {
     let mut widget = SystemMonitorWidget::default();
     assert!(widget.on_init(config).is_ok());
@@ -182,11 +182,11 @@ fn unknown_mode_falls_back_to_the_first_registered_mode() {
     }
 }
 
-/// 切到其他模式再切回來，畫面必須與從未切換過完全相同。
+/// 切到其他模式再切回來，收到下一批資料後的畫面必須與從未切換過完全相同。
 #[test]
 fn switching_modes_does_not_leak_state() {
     for look in looks() {
-        let steady = fed(&look, 40.0);
+        let mut steady = fed(&look, 40.0);
         let mut switched = fed(&look, 40.0);
         for other in ["cpu", "processes", "memory", "gpu", "overview"] {
             assert!(
@@ -194,17 +194,54 @@ fn switching_modes_does_not_leak_state() {
                     .on_config_changed(&format!("mode = {other}"))
                     .is_ok()
             );
-            for size in SIZES {
-                let _ = flat(&switched, size);
-            }
         }
         assert!(switched.on_config_changed(&look).is_ok());
+        for widget in [&mut steady, &mut switched] {
+            widget.on_telemetry(&telemetry(40.0, 10));
+            widget.on_performance(&performance(40.0));
+        }
         for size in SIZES {
             assert_eq!(
                 flat(&switched, size),
                 flat(&steady, size),
                 "{look} {size:?}"
             );
+        }
+    }
+}
+
+/// 離開一陣子再切回來：先顯示等待而不是舊數字，第一批資料到了就立即恢復，
+/// 走勢重新起算，不把離開期間畫成一條線。
+#[test]
+fn returning_to_a_mode_never_shows_old_values() {
+    for look in looks() {
+        let mut widget = fed(&look, 90.0);
+        for other in ["cpu", "gpu", "memory"] {
+            assert!(widget.on_config_changed(&format!("mode = {other}")).is_ok());
+        }
+        assert!(widget.on_config_changed(&look).is_ok());
+        for size in SIZES {
+            let shown = texts(&flat(&widget, size));
+            assert!(!shown.iter().any(|t| t.contains('%')), "{look}: {shown:?}");
+        }
+        widget.on_telemetry(&telemetry(20.0, 300));
+        widget.on_performance(&performance(20.0));
+        for size in SIZES {
+            let nodes = flat(&widget, size);
+            let shown = texts(&nodes);
+            assert!(
+                !shown.iter().any(|t| t.contains("90%")),
+                "{look}: {shown:?}"
+            );
+            assert!(
+                !shown.iter().any(|t| t.contains("等待")),
+                "{look}: {shown:?}"
+            );
+            for node in &nodes {
+                if let FlatNodeKind::Sparkline { primary, .. } = &node.kind {
+                    assert_eq!(primary, &vec![0.2, 0.2], "{look} {size:?}");
+                }
+            }
         }
     }
 }
@@ -253,9 +290,13 @@ fn overview_without_a_gpu_shows_two_metrics_and_no_gap() {
     for style in ["rings", "bars", "sparkline_combo"] {
         let mut widget = SystemMonitorWidget::default();
         assert!(widget.on_init(&format!("chart_style = {style}")).is_ok());
-        let mut batch = telemetry(40.0, 0);
-        batch.gpu = None;
-        widget.on_telemetry(&batch);
+        // 顯示卡原本存在、之後消失：幾秒後改排兩項，不停留在最後一次的讀數
+        widget.on_telemetry(&telemetry(40.0, 0));
+        for seq in 1..=7 {
+            let mut batch = telemetry(40.0, seq);
+            batch.gpu = None;
+            widget.on_telemetry(&batch);
+        }
         for size in SIZES {
             let nodes = flat(&widget, size);
             let shown = texts(&nodes);
@@ -270,9 +311,11 @@ fn overview_without_a_gpu_shows_two_metrics_and_no_gap() {
     }
     let mut only_gpu = SystemMonitorWidget::default();
     assert!(only_gpu.on_init("display_mode = gpu").is_ok());
-    let mut batch = telemetry(40.0, 0);
-    batch.gpu = None;
-    only_gpu.on_telemetry(&batch);
+    for seq in 0..=6 {
+        let mut batch = telemetry(40.0, seq);
+        batch.gpu = None;
+        only_gpu.on_telemetry(&batch);
+    }
     let shown = texts(&flat(&only_gpu, WidgetSize::Medium4x2));
     assert!(shown.iter().any(|t| t.contains("未偵測到顯示卡")));
 }
@@ -293,7 +336,7 @@ fn missing_sensors_leave_no_empty_rows() {
             gpu.dedicated_total_bytes = 0;
             gpu.shared_total_bytes = 0;
         }
-        for seq in 0..3 {
+        for seq in 0..8 {
             widget.on_telemetry(&telemetry(40.0, seq));
             widget.on_performance(&perf);
         }
@@ -313,17 +356,36 @@ fn missing_sensors_leave_no_empty_rows() {
     }
 }
 
+/// 顯示卡消失（或從來沒有）：不論宿主是送來沒有顯示卡的批次，還是完全不送進階資料。
 #[test]
-fn a_computer_without_a_gpu_gets_an_explanation() {
-    let mut widget = SystemMonitorWidget::default();
-    assert!(widget.on_init("mode = gpu").is_ok());
-    let mut perf = performance(40.0);
-    perf.gpu_detail = None;
-    for _ in 0..5 {
-        widget.on_performance(&perf);
+fn a_missing_gpu_gets_an_explanation_instead_of_old_values() {
+    for (had_gpu, sends_batches) in [(false, true), (false, false), (true, true), (true, false)] {
+        let mut widget = if had_gpu {
+            fed("mode = gpu", 40.0)
+        } else {
+            let mut widget = SystemMonitorWidget::default();
+            assert!(widget.on_init("mode = gpu").is_ok());
+            widget
+        };
+        let mut perf = performance(40.0);
+        perf.gpu_detail = None;
+        let mut redrawn = false;
+        for seq in 10..=17 {
+            redrawn |= widget.on_telemetry(&telemetry(40.0, seq));
+            if sends_batches {
+                widget.on_performance(&perf);
+            }
+        }
+        assert!(redrawn);
+        let shown = texts(&flat(&widget, WidgetSize::Medium4x2));
+        assert!(
+            shown.iter().any(|t| t.contains("未偵測到顯示卡")),
+            "{shown:?}"
+        );
+        assert!(widget.on_performance(&performance(40.0)), "重新出現");
+        let shown = texts(&flat(&widget, WidgetSize::Medium4x2));
+        assert!(shown.contains(&"40%".to_string()));
     }
-    let shown = texts(&flat(&widget, WidgetSize::Medium4x2));
-    assert!(shown.iter().any(|t| t.contains("未偵測到顯示卡")));
 }
 
 /// 大數字與走勢取同一次取樣的核心平均，不與逐核心數值互相矛盾。
@@ -339,7 +401,7 @@ fn cpu_total_is_the_average_of_the_listed_cores() {
         FlatNodeKind::Sparkline { primary, .. } => Some(primary.clone()),
         _ => None,
     });
-    assert_eq!(points, Some(vec![0.2]));
+    assert_eq!(points, Some(vec![0.2, 0.2]));
 }
 
 /// 核心數由 1 到 128 都放得下：含編號的清單最多 6 列，超過就改為最多 10 列的橫條。
@@ -380,11 +442,86 @@ fn any_core_count_fits_the_card() {
 #[test]
 fn redraws_only_when_the_picture_changes() {
     let mut widget = fed("mode = memory\nmemory_display_style = ring", 40.0);
-    assert!(widget.on_telemetry(&telemetry(40.0, 9)), "還沒繪製過");
     let _ = flat(&widget, WidgetSize::Small2x2);
-    assert!(!widget.on_telemetry(&telemetry(40.0, 9)));
+    assert!(!widget.on_telemetry(&telemetry(40.0, 10)));
     assert!(!widget.on_performance(&performance(90.0)), "其他模式的資料");
-    assert!(widget.on_telemetry(&telemetry(41.0, 9)));
+    let mut invisible = telemetry(40.0, 11);
+    if let Some(memory) = &mut invisible.memory {
+        memory.used_pct += 0.2;
+        memory.used_bytes += 1_000_000;
+    }
+    assert!(!widget.on_telemetry(&invisible), "看不見的差異");
+    assert!(widget.on_telemetry(&telemetry(41.0, 12)));
+}
+
+/// 每一種外觀與尺寸：畫面真的變了就一定要求重繪；資料完全相同時一定不要求。
+#[test]
+fn no_visible_change_is_ever_missed() {
+    for look in looks() {
+        for size in SIZES {
+            let mut widget = fed(&look, 40.0);
+            for (seq, pct) in [(10, 40.0), (10, 41.0), (11, 41.0), (12, 96.0), (12, 96.0)] {
+                let before = flat(&widget, size);
+                let mut dirty = widget.on_telemetry(&telemetry(pct, seq));
+                dirty |= widget.on_performance(&performance(pct));
+                let changed = flat(&widget, size) != before;
+                assert!(dirty || !changed, "{look} {size:?} 第 {seq} 秒漏了重繪");
+            }
+            let _ = flat(&widget, size);
+            let mut dirty = widget.on_telemetry(&telemetry(96.0, 12));
+            dirty |= widget.on_performance(&performance(96.0));
+            assert!(!dirty, "{look} {size:?} 沒有變化卻要求重繪");
+        }
+    }
+}
+
+/// 走勢從第一筆資料就畫出來，標示的時間等於真正經過的時間（每秒 4 批）。
+#[test]
+fn trends_are_drawn_from_the_first_batch_with_true_spans() {
+    for look in [
+        "mode = overview\nchart_style = sparkline_combo",
+        "mode = cpu",
+        "mode = memory\nmemory_display_style = trend",
+        "mode = gpu",
+    ] {
+        let mut widget = SystemMonitorWidget::default();
+        assert!(widget.on_init(look).is_ok());
+        for quarter in 0..80_u64 {
+            let mut batch = telemetry(40.0, 0);
+            batch.timestamp_ms += quarter * 250;
+            widget.on_telemetry(&batch);
+            widget.on_performance(&performance(40.0));
+            if quarter == 0 {
+                for size in SIZES {
+                    assert!(count(&flat(&widget, size), is_chart) > 0, "{look} {size:?}");
+                }
+            }
+        }
+        let shown = texts(&flat(&widget, WidgetSize::Medium4x2));
+        let seconds: Vec<u64> = shown
+            .iter()
+            .filter_map(|t| t.split_once("過去 ")?.1.strip_suffix(" 秒")?.parse().ok())
+            .collect();
+        assert_eq!(seconds.len(), 1, "{look}: {shown:?}");
+        assert!(seconds[0].abs_diff(20) <= 2, "{look}: {seconds:?}");
+    }
+}
+
+/// 總覽只用一種名稱：CPU／GPU／RAM，不與中文名稱混用。
+#[test]
+fn overview_uses_one_naming_style() {
+    for look in looks().iter().filter(|l| l.contains("overview")) {
+        let widget = fed(look, 40.0);
+        for size in SIZES {
+            let shown = texts(&flat(&widget, size));
+            assert!(
+                !shown
+                    .iter()
+                    .any(|t| ["處理器", "顯示卡", "記憶體"].iter().any(|n| t.contains(n))),
+                "{look} {size:?}: {shown:?}"
+            );
+        }
+    }
 }
 
 /// 剛啟動時處理器榜單為空：保留前一份，不閃成空白。

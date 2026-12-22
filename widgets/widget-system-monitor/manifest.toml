@@ -19,6 +19,13 @@ network_http = []
 filesystem = "none"
 host_actions = ["system.task_manager"]
 
+[permissions.telemetry_by_mode]
+overview = ["cpu.utility", "memory.summary", "gpu.engine"]
+cpu = ["cpu.utility", "cpu.cores", "sensors.thermal"]
+memory = ["memory.summary", "memory.detail"]
+gpu = ["gpu.detail"]
+processes = ["process.top", "memory.detail"]
+
 [refresh]
 mode = "telemetry_push"
 preferred_interval_ms = 1000
@@ -68,14 +75,17 @@ label = "全部"
 [[config.options]]
 value = "cpu"
 label = "只看處理器"
+legacy = true
 
 [[config.options]]
 value = "gpu"
 label = "只看顯示卡"
+legacy = true
 
 [[config.options]]
 value = "ram"
 label = "只看記憶體"
+legacy = true
 
 [[config]]
 key = "chart_style"
@@ -169,7 +179,7 @@ visible_when = { key = "mode", equals = "cpu" }
 [[config]]
 key = "memory_display_style"
 label = "顯示風格"
-description = "走勢需要累積約 4 分鐘的資料才會出現"
+description = "圓環與橫條看目前用量，走勢看最近 30 分鐘的變化"
 type = "choice"
 default = "ring"
 presentation = "dropdown"
@@ -276,24 +286,27 @@ label = "比例橫條"
 
 [[actions]]
 id = "cycle_mode"
+visible_when = { key = "display_mode", any_of = ["cpu", "gpu", "ram"] }
 mirrors_setting = "display_mode"
 label = "切換顯示項目"
 button_label = "切換"
-description = "系統總覽：在全部、處理器、顯示卡與記憶體之間輪替"
+description = "在全部、處理器、顯示卡與記憶體之間輪替"
 
 [[actions]]
 id = "cycle_chart"
+visible_when = { key = "mode", equals = "overview" }
 mirrors_setting = "chart_style"
 label = "切換顯示風格"
 button_label = "切換"
-description = "系統總覽：在圓環、條狀進度與走勢曲線之間輪替"
+description = "在圓環、條狀進度與走勢曲線之間輪替"
 
 [[actions]]
 id = "toggle_sort"
+visible_when = { key = "mode", equals = "processes" }
 mirrors_setting = "sort_by"
 label = "切換排行依據"
 button_label = "切換"
-description = "處理序排行：在處理器使用率與記憶體用量之間切換"
+description = "在處理器使用率與記憶體用量之間切換"
 
 [[actions]]
 id = "open_taskmgr"

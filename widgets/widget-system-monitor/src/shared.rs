@@ -4,14 +4,12 @@
 //! 或 [`flex_column`] 建立：欄寬不看內容長度，數值從 9% 變成 100% 時走勢圖不會移動。
 
 use deskkit_sdk::{
-    CARD_PADDING_DIP, FONT_CAPTION_MIN_DIP, FlatNodeKind, FlatUiNode, JustifyMode, RingBuffer,
-    SemanticColor, UiNode,
+    CARD_PADDING_DIP, FONT_CAPTION_MIN_DIP, FlatNodeKind, FlatUiNode, JustifyMode, SemanticColor,
+    UiNode,
 };
 
-/// 走勢保留的點數。
-pub const HISTORY_LEN: usize = 60;
-/// 每秒（記憶體為每 30 秒）一點的走勢紀錄，值為 `0.0..=1.0`。
-pub type History = RingBuffer<f32, HISTORY_LEN>;
+use crate::history::History;
+
 /// 標題字級 (DIP)。
 pub const TITLE_SIZE: f32 = 13.0;
 /// 標籤與數值列的字級 (DIP)。
@@ -86,15 +84,51 @@ pub fn celsius(value: f32) -> String {
 
 const MIB: f64 = 1024.0 * 1024.0;
 const GIB: f64 = MIB * 1024.0;
+/// 進位後會顯示成「1.0 GB」「100 GB」的起點：在這之前換單位，不出現「1024 MB」「100.0 GB」。
+const GB_FROM: f64 = MIB * 1023.5;
+const WHOLE_GB_FROM: f64 = GIB * 99.95;
+
+/// 收斂到畫面顯示的精細度（GB 一位小數、MB 整數）：看不見的差異不算改變。
+#[must_use]
+pub fn display_bytes(bytes: u64) -> u64 {
+    #[allow(clippy::cast_precision_loss)]
+    let value = bytes as f64;
+    let unit = if value >= WHOLE_GB_FROM {
+        GIB
+    } else if value >= GB_FROM {
+        GIB / 10.0
+    } else {
+        MIB
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let rounded = ((value / unit).round() * unit).ceil() as u64;
+    rounded
+}
+
+/// 收斂到整數百分比；無效數值視為 0。
+#[must_use]
+pub fn whole_pct(pct: f32) -> f32 {
+    if pct.is_finite() {
+        pct.clamp(0.0, 100.0).round()
+    } else {
+        0.0
+    }
+}
+
+/// 時脈收斂到畫面顯示的 0.01 GHz。
+#[must_use]
+pub const fn display_mhz(mhz: u32) -> u32 {
+    mhz.saturating_add(5) / 10 * 10
+}
 
 /// 易讀容量（二進位換算，依 Windows 慣例標示 GB / MB）。
 #[must_use]
 pub fn format_bytes(bytes: u64) -> String {
     #[allow(clippy::cast_precision_loss)]
     let value = bytes as f64;
-    if value >= GIB * 100.0 {
+    if value >= WHOLE_GB_FROM {
         format!("{:.0} GB", value / GIB)
-    } else if value >= GIB {
+    } else if value >= GB_FROM {
         format!("{:.1} GB", value / GIB)
     } else {
         format!("{:.0} MB", value / MIB)
@@ -338,9 +372,14 @@ pub fn ring(label: &str, pct: f32, value_text: String, color: SemanticColor) -> 
 
 /// 固定 0–100% 刻度的走勢圖：低使用率就貼近圖底，不依峰值放大。
 #[must_use]
-pub fn chart(points: &[f32], color: SemanticColor, grid_lines: u8) -> UiNode {
+pub fn chart(history: &History, color: SemanticColor, grid_lines: u8) -> UiNode {
+    let mut points = history.points();
+    // 只有第一筆讀數時畫成水平線，而不是角落的一顆圓點
+    if let [only] = points[..] {
+        points.push(only);
+    }
     UiNode::Sparkline {
-        points: points.iter().map(|p| p.clamp(0.0, 1.0)).collect(),
+        points,
         secondary: None,
         auto_scale: false,
         color,
@@ -348,41 +387,28 @@ pub fn chart(points: &[f32], color: SemanticColor, grid_lines: u8) -> UiNode {
     .with_grid_lines(grid_lines)
 }
 
-/// 走勢的峰值（%）。
-#[must_use]
-pub fn peak_pct(points: &[f32]) -> f32 {
-    points
-        .iter()
-        .copied()
-        .filter(|p| p.is_finite())
-        .fold(0.0_f32, f32::max)
-        .clamp(0.0, 1.0)
-        * 100.0
-}
-
 /// 走勢區塊：說明列（實際涵蓋時間與峰值）緊貼走勢圖上緣，走勢圖填滿其餘高度。
 #[must_use]
-pub fn trend_block(span: String, points: &[f32], color: SemanticColor, grid_lines: u8) -> UiNode {
+pub fn trend_block(
+    prefix: &str,
+    history: &History,
+    color: SemanticColor,
+    grid_lines: u8,
+) -> UiNode {
     stack(
         4.0,
         vec![
             row(
                 8.0,
                 vec![
-                    caption(span),
+                    caption(format!("{prefix}{}", history.span())),
                     UiNode::Spacer,
-                    caption(format!("峰值 {}", percent(peak_pct(points)))),
+                    caption(format!("峰值 {}", percent(history.peak()))),
                 ],
             ),
-            chart(points, color, grid_lines),
+            chart(history, color, grid_lines),
         ],
     )
-}
-
-/// 每秒一點的走勢實際涵蓋的時間（未滿 60 秒時不謊報）。
-#[must_use]
-pub fn seconds_span(points: usize) -> String {
-    format!("過去 {points} 秒")
 }
 
 /// 列與列之間插入彈性間隔，均分剩餘高度。
@@ -460,6 +486,19 @@ mod tests {
         assert_eq!(clock(0), None);
     }
 
+    /// 收斂後的數值必須顯示成相同的文字，否則畫面會與實際值不符。
+    #[test]
+    fn display_rounding_never_changes_the_text() {
+        for step in 0..4_000_u64 {
+            let bytes = step * 37 * 1024 * 1024 + step * 977;
+            assert_eq!(format_bytes(display_bytes(bytes)), format_bytes(bytes));
+        }
+        for bytes in [GB - 1, GB - 600 * 1024, 100 * GB - 1, 100 * GB] {
+            assert_eq!(format_bytes(display_bytes(bytes)), format_bytes(bytes));
+        }
+        assert_eq!(clock(display_mhz(3_796)), clock(3_796));
+    }
+
     #[test]
     fn adapter_names_drop_vendor_noise_but_keep_the_model() {
         for (raw, short) in [
@@ -491,7 +530,7 @@ mod tests {
             4.0,
             vec![
                 header("標題", Some("右側".to_string())),
-                trend_block(seconds_span(2), &[0.1, 0.2], SemanticColor::Accent, 2),
+                trend_block("", &History::seconds(), SemanticColor::Accent, 2),
                 meter("甲", "1", 0.5, SemanticColor::Accent, LABEL_SIZE),
             ],
         );
