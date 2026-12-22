@@ -9,8 +9,8 @@
 
 #![allow(unsafe_code)] // Direct2D 繪圖邊界
 
-use deskkit_common::account_services::{self, AccountGroup, AccountService};
-use deskkit_common::{ColorRgba, ThemeMode, WidgetManifest, ics_sources};
+use deskkit_common::account_services::{self, AccountGroup, AccountService, DeviceCode};
+use deskkit_common::{ColorRgba, ThemeMode, WidgetConfigField, WidgetManifest, ics_sources};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1DeviceContext};
@@ -60,8 +60,8 @@ pub struct ManagerAccountStatus {
     pub service: String,
     /// 目前的狀態
     pub state: ManagerAccountState,
-    /// 等待瀏覽器時要使用者到網頁輸入的代碼（只顯示與複製）
-    pub code: Option<String>,
+    /// 等待瀏覽器時要使用者到網頁輸入或核對的代碼（只顯示與複製）
+    pub code: Option<DeviceCode>,
 }
 
 /// 一個實例可以登入的服務。
@@ -311,15 +311,16 @@ struct RowModel {
     name: String,
     icon: &'static str,
     state: ManagerAccountState,
-    /// 等待瀏覽器時要輸入的代碼
-    code: Option<String>,
+    /// 等待瀏覽器時要輸入或核對的代碼
+    code: Option<DeviceCode>,
 }
 
 impl RowModel {
-    /// 狀態文字；有代碼時說明要輸入什麼。
+    /// 狀態文字；有代碼時說明要輸入或核對什麼。
     fn status_text(&self) -> String {
         match &self.code {
-            Some(code) => format!("請在瀏覽器輸入代碼 {code}"),
+            Some(code) if code.prefilled => format!("請在瀏覽器確認代碼 {}", code.text),
+            Some(code) => format!("請在瀏覽器輸入代碼 {}", code.text),
             None => state_text(self.state).to_string(),
         }
     }
@@ -342,11 +343,11 @@ impl ManagerAccountsView {
             .map_or(ManagerAccountState::NotLinked, |s| s.state)
     }
 
-    fn device_code(&self, package: &str, service: &str) -> Option<&str> {
+    fn device_code(&self, package: &str, service: &str) -> Option<&DeviceCode> {
         self.statuses
             .iter()
             .find(|s| s.package == package && s.service == service)
-            .and_then(|s| s.code.as_deref())
+            .and_then(|s| s.code.as_ref())
     }
 
     /// 這個實例能不能登入某個服務。
@@ -398,7 +399,7 @@ fn rows(
                 code: view
                     .device_code(group.package, s.id)
                     .filter(|_| state == S::WaitingBrowser)
-                    .map(str::to_string),
+                    .cloned(),
             })
         })
         .collect();
@@ -590,6 +591,40 @@ fn step_of<'a>(ui: &'a ManagerUiState, entry: &ManagerWidgetEntry) -> Option<&'a
         .step
         .as_ref()
         .filter(|s| s.instance_key == entry.instance_key)
+}
+
+/// 用來選服務的選項設定（每個選項都是目錄裡的服務，例如「預設顯示的服務」）要列出的選項：
+/// 可以登入或已經連結的服務。少於兩個已連結時沒有東西可選，回傳空清單；其他設定為 `None`。
+pub(super) fn service_options(
+    ui: &ManagerUiState,
+    entry: &ManagerWidgetEntry,
+    field: &WidgetConfigField,
+) -> Option<Vec<usize>> {
+    use ManagerAccountState as S;
+    let group = group_of(entry)?;
+    let is_picker = !field.options.is_empty()
+        && field
+            .options
+            .iter()
+            .all(|o| group.service(&o.value).is_some());
+    if !is_picker {
+        return None;
+    }
+    let view = &ui.accounts.view;
+    let linked = |service: &str| {
+        let state = view.status(group.package, service);
+        matches!(state, S::Linked | S::Failed | S::NeedsSignIn)
+    };
+    if group.services.iter().filter(|s| linked(s.id)).count() < 2 {
+        return Some(Vec::new());
+    }
+    let listed = field.options.iter().enumerate();
+    Some(
+        listed
+            .filter(|(_, o)| linked(&o.value) || view.offers_sign_in(entry, &o.value))
+            .map(|(i, _)| i)
+            .collect(),
+    )
 }
 
 /// 輸入步驟是否還在頁面上（模式改變後帳號清單會消失）。

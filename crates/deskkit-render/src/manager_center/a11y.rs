@@ -691,7 +691,7 @@ fn describe_category_control(ui: &ManagerUiState, hit: &HitId) -> Option<Descrip
         HitId::WidgetAdvancedToggle(w) => {
             let entry = ui.widgets.get(*w)?;
             let open = ui.advanced_open.contains(&entry.instance_key);
-            let form = super::form_sections(&entry.manifest, &entry.config_values);
+            let form = super::visible_form(ui, entry);
             let status = super::advanced_status(&form.advanced, &entry.config_values);
             let detail = if open {
                 "收合較少用的設定"

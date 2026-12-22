@@ -41,8 +41,19 @@ pub struct AccountGroup {
     pub actions: &'static [&'static str],
 }
 
+/// 使用裝置授權登入時，授權頁上會出現的代碼（只顯示與複製）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceCode {
+    /// 代碼
+    pub text: String,
+    /// 開啟的網址已經帶入代碼：使用者只要核對，不必輸入
+    pub prefilled: bool,
+}
+
 /// 登入前說明的標題。
 pub const NOTICE_TITLE: &str = "登入前請先了解";
+const CODEX_NOTICE: &str = "OpenAI 允許開放原始碼程式使用 ChatGPT 登入，但沒有公開查詢剩餘用量的方式。DeskKit 讀取的是未公開的資料來源，之後可能失效，或被 OpenAI 停用。\n\
+     登入後會定期在背景更新，只讀取用量與方案名稱，不會送出任何對話。登入資料加密保存在這台電腦。";
 const CLAUDE_NOTICE: &str = "Anthropic 不允許第三方程式使用 Claude 帳號登入。DeskKit 不是官方程式，登入後帳號可能受到限制，由你自行決定是否繼續。\n\
      DeskKit 只讀取用量，登入資料加密保存在這台電腦。";
 const ANTIGRAVITY_NOTICE: &str = "Google 表示不允許第三方程式使用個人 Antigravity 帳號登入。DeskKit 不是官方程式，登入後帳號可能受到限制，由你自行決定是否繼續。\n\
@@ -104,7 +115,7 @@ const GROUPS: &[AccountGroup] = &[
                 "ChatGPT / Codex",
                 &["openai", "spark"],
                 "show_codex",
-                None,
+                Some(CODEX_NOTICE),
             ),
             ai(
                 "claude",
@@ -342,11 +353,11 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "claude", "gemini", "kimi", "opencode", "mistral", "minimax", "poe"
+                "codex", "claude", "gemini", "kimi", "opencode", "mistral", "minimax", "poe"
             ]
         );
         assert!(notice_for("claude").is_some_and(|t| t.starts_with("Anthropic 不允許")));
-        assert_eq!(notice_for("codex"), None);
+        assert_eq!(notice_for("openrouter"), None);
         assert_eq!(notice_for("unknown"), None);
     }
 

@@ -241,7 +241,7 @@ pub(super) trait World {
     /// 以預設瀏覽器開啟網址
     fn browse(&self, url: &str) -> Result<(), String>;
     /// 顯示要在瀏覽器核對的代碼
-    fn show_code(&self, code: &str);
+    fn show_code(&self, code: &str, prefilled: bool);
     /// 等待；使用者取消登入時回傳錯誤
     fn pause(&self, wait: Duration) -> Result<(), String>;
     fn now(&self) -> i64;
@@ -361,10 +361,11 @@ impl<'a> Link<'a> {
         })
     }
 
-    /// 開啟瀏覽器並等待裝置授權：`url` 是已帶入代碼的授權頁，`code` 是頁面上會出現的代碼。
+    /// 開啟裝置授權頁並顯示代碼。
     fn show_device_page(&self, url: &str, code: &str) -> Result<(), String> {
         self.browse(url)?;
-        self.world.show_code(code);
+        // 網址裡已經有代碼的頁面會自己填好，使用者只要核對
+        self.world.show_code(code, url.contains(code));
         Ok(())
     }
 
@@ -699,8 +700,8 @@ impl World for System {
         crate::calendar_sys::open_in_browser(url)
     }
 
-    fn show_code(&self, code: &str) {
-        crate::accounts::show_device_code(code);
+    fn show_code(&self, code: &str, prefilled: bool) {
+        crate::accounts::show_device_code(code, prefilled);
     }
 
     fn pause(&self, wait: Duration) -> Result<(), String> {

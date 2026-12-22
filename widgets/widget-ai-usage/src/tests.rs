@@ -603,6 +603,35 @@ fn every_quota_is_read_as_one_sentence() {
     );
 }
 
+/// 6×4 四個服務以上：兩個群組、各有相同時段的服務一欄一個群組，朗讀時仍說出群組。
+#[test]
+fn paired_groups_share_rows_on_the_wide_card() {
+    let at = NOW_S + DAY;
+    let mut wire = format!(
+        "ai_live_state = v2|ok|1|gemini;ok;Pro;Gemini,604800,7,{at};Gemini,18000,30,{at};\
+         Claude/GPT,604800,42,{at};Claude/GPT,18000,0,{at}"
+    );
+    for id in ["claude", "codex", "openrouter"] {
+        let _ = write!(wire, "|{id};ok;;,604800,20,{at}");
+    }
+    let flat = flat_for(&widget(&wire), WidgetSize::XLarge6x4);
+    for name in ["Gemini", "Claude/GPT"] {
+        assert_eq!(texts(&flat).iter().filter(|t| **t == name).count(), 1);
+    }
+    let spoken: Vec<&str> = flat
+        .iter()
+        .filter_map(|n| n.accessible_label.as_deref())
+        .collect();
+    for start in [
+        "Google Antigravity Gemini 每週 剩 93%",
+        "Google Antigravity Claude/GPT 每週 剩 58%",
+        "Google Antigravity Gemini 5 小時 剩 70%",
+        "Google Antigravity Claude/GPT 5 小時 剩 100%",
+    ] {
+        assert!(spoken.iter().any(|s| s.starts_with(start)), "{spoken:?}");
+    }
+}
+
 // ---- 許多服務 ----
 
 /// 前 `n` 個服務都有 5 小時與每週兩項額度。

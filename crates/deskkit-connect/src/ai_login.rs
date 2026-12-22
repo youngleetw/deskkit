@@ -80,7 +80,9 @@ const CODEX_DYNAMIC_CLIENT_ID: &str = "dynamic_agent_client";
 /// Codex SIWC 授權與權杖端點。
 const CODEX_AUTHORIZE_URL: &str = "https://auth.openai.com/api/accounts/authorize";
 const CODEX_TOKEN_URL: &str = "https://auth.openai.com/api/accounts/oauth/token";
-/// Codex `OpenID` discovery 端點（讀取撤銷端點）。
+/// Codex 的權杖發行者。
+const CODEX_ISSUER: &str = "https://auth.openai.com";
+/// Codex `OpenID` discovery 端點（讀取發行者與撤銷端點）。
 const CODEX_DISCOVERY_URL: &str = "https://auth.openai.com/.well-known/openid-configuration";
 /// Codex 用量端點（第一方內部端點）。
 const CODEX_USAGE_HOST: &str = "chatgpt.com";
@@ -1169,9 +1171,7 @@ fn split_https_url(url: &str) -> Option<(&str, &str)> {
 
 /// 由 ID 權杖的 JWT 載荷讀取 `chatgpt_account_id`（只解碼、不驗章）。
 fn jwt_account_id(id_token: &str) -> Option<String> {
-    let payload = id_token.split('.').nth(1)?;
-    let bytes = base64url_decode(payload)?;
-    let parsed: Value = serde_json::from_slice(&bytes).ok()?;
+    let parsed = jwt_claims(id_token)?;
     let claim = parsed
         .get("https://api.openai.com/auth")?
         .get("chatgpt_account_id")?
@@ -1181,6 +1181,11 @@ fn jwt_account_id(id_token: &str) -> Option<String> {
     } else {
         Some(claim.to_string())
     }
+}
+
+/// JWT 的內容（不驗證簽章）。
+fn jwt_claims(token: &str) -> Option<Value> {
+    serde_json::from_slice(&base64url_decode(token.split('.').nth(1)?)?).ok()
 }
 
 /// 權杖端點回應中共同欄位的擷取。
@@ -1223,6 +1228,8 @@ fn exchange_codex_code(
     verifier: &str,
     redirect_uri: &str,
     client_id: &str,
+    nonce: &str,
+    previous: Option<&CodexCredential>,
 ) -> Result<CodexCredential, String> {
     let form = form_encode(&[
         ("grant_type", "authorization_code"),
@@ -1236,24 +1243,55 @@ fn exchange_codex_code(
     let Some(parsed) = parse_token_response(post_form(host, path, &form, &[]))? else {
         return Err("授權碼已失效，請重新登入".to_string());
     };
+    // 發行者以 discovery 公布的為準；取不到時用官方文件寫明的值
+    let issuer = discovery_value("issuer").unwrap_or_else(|| CODEX_ISSUER.to_string());
+    codex_credential(&parsed, &issuer, client_id, nonce, previous)
+}
+
+/// 核對權杖回應並組成憑證。
+///
+/// ID 權杖直接由發行者的 HTTPS 端點取得，這裡核對發行者、對象、到期時間、`nonce` 與帳號；
+/// 沒有以公開金鑰驗證簽章（內容只用來確認是這次登入，不當成身分證明）。
+fn codex_credential(
+    parsed: &Value,
+    issuer: &str,
+    client_id: &str,
+    nonce: &str,
+    previous: Option<&CodexCredential>,
+) -> Result<CodexCredential, String> {
     let (access_token, refresh_token, expires_at) =
-        token_set_from_value(&parsed).ok_or("權杖回應欄位不完整")?;
-    let id_token = parsed
-        .get("id_token")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let account_id = id_token
-        .as_deref()
-        .and_then(jwt_account_id)
-        .unwrap_or_default();
+        token_set_from_value(parsed).ok_or("權杖回應欄位不完整")?;
+    let text = |key: &str| parsed.get(key).and_then(Value::as_str);
+    let id_token = text("id_token").ok_or("權杖回應欄位不完整")?;
+    let claims = jwt_claims(id_token).ok_or("權杖回應欄位不完整")?;
+    let claim = |key: &str| claims.get(key).and_then(Value::as_str);
+    let for_us = match claims.get("aud") {
+        Some(Value::Array(list)) => list.iter().any(|aud| aud.as_str() == Some(client_id)),
+        aud => aud.and_then(Value::as_str) == Some(client_id),
+    };
+    let expires = claims.get("exp").and_then(Value::as_i64).unwrap_or(0);
+    let current = expires + 300 > now_unix();
+    if claim("iss") != Some(issuer) || !for_us || !current || claim("nonce") != Some(nonce) {
+        return Err("登入回應不屬於這次登入，請重新登入".to_string());
+    }
+    // 重新登入必須是同一個帳號
+    let subject = previous
+        .and_then(|cred| cred.id_token.as_deref())
+        .and_then(jwt_claims)
+        .and_then(|old| old.get("sub")?.as_str().map(str::to_string));
+    if subject.is_some_and(|old| claim("sub") != Some(old.as_str())) {
+        return Err("這不是原本的帳號；要換帳號請先登出".to_string());
+    }
     Ok(CodexCredential {
         client_id: client_id.to_string(),
-        account_id,
+        account_id: jwt_account_id(id_token).unwrap_or_default(),
         access_token,
         refresh_token,
-        id_token,
+        id_token: Some(id_token.to_string()),
         expires_at,
-        scopes: CODEX_SCOPES
+        // 實際取得的範圍；回應沒有寫時與要求的相同
+        scopes: text("scope")
+            .unwrap_or(CODEX_SCOPES)
             .split(' ')
             .map(str::to_string)
             .collect::<Vec<String>>(),
@@ -1492,14 +1530,16 @@ fn refresh_codex(credential: &CodexCredential) -> Result<CodexCredential, Refres
     let Some((access_token, refresh_token, expires_at)) = token_set_from_value(&parsed) else {
         return Err(RefreshOutcome::Unavailable);
     };
+    // 更新的回應不一定附上 ID 權杖：沒有時沿用上次的，帳號識別碼與重新登入的提示才不會遺失
     let id_token = parsed
         .get("id_token")
         .and_then(Value::as_str)
-        .map(str::to_string);
+        .map(str::to_string)
+        .or_else(|| credential.id_token.clone());
     let account_id = id_token
         .as_deref()
         .and_then(jwt_account_id)
-        .unwrap_or_default();
+        .unwrap_or_else(|| credential.account_id.clone());
     Ok(CodexCredential {
         client_id: credential.client_id.clone(),
         account_id,
@@ -2546,9 +2586,12 @@ fn run_login(provider: Provider, data_dir: &Path) -> Result<(), String> {
     let state = random_base64url(16)?;
     let verifier = random_base64url(32)?;
     let challenge = code_challenge_s256(&verifier);
+    let nonce = random_base64url(16)?;
     let redirect_uri = provider.redirect_uri(port);
     let existing = match provider {
-        Provider::Codex => load_credential::<CodexCredential>(data_dir, "ai-codex"),
+        // 登錄沒有完成的舊憑證（仍是共用的識別碼）不能拿來重新授權：當作第一次登入
+        Provider::Codex => load_credential::<CodexCredential>(data_dir, "ai-codex")
+            .filter(|cred| cred.client_id != CODEX_DYNAMIC_CLIENT_ID),
         Provider::Claude | Provider::Gemini | Provider::OpenRouter => None,
     };
     let url = match provider {
@@ -2559,6 +2602,7 @@ fn run_login(provider: Provider, data_dir: &Path) -> Result<(), String> {
                 &challenge,
                 &redirect_uri,
                 &host_id,
+                &nonce,
                 existing.as_ref(),
             )
         }
@@ -2589,9 +2633,17 @@ fn run_login(provider: Provider, data_dir: &Path) -> Result<(), String> {
                     }
                     (Some(issued), _) => issued,
                     (None, Some(cred)) => cred.client_id.clone(),
-                    (None, None) => CODEX_DYNAMIC_CLIENT_ID.to_string(),
+                    // 第一次登入一定要發回正式的識別碼，否則登錄沒有完成
+                    (None, None) => return Err("登入沒有完成，請重新登入".to_string()),
                 };
-                let credential = exchange_codex_code(&code, &verifier, &redirect_uri, &client_id)?;
+                let credential = exchange_codex_code(
+                    &code,
+                    &verifier,
+                    &redirect_uri,
+                    &client_id,
+                    &nonce,
+                    existing.as_ref(),
+                )?;
                 save_credential(data_dir, "ai-codex", &credential)
             }
             Provider::Claude => {
@@ -2617,6 +2669,7 @@ fn build_codex_auth_url(
     challenge: &str,
     redirect_uri: &str,
     host_id: &str,
+    nonce: &str,
     existing: Option<&CodexCredential>,
 ) -> String {
     let mut pairs: Vec<(&str, String)> = vec![
@@ -2631,6 +2684,7 @@ fn build_codex_auth_url(
         ("redirect_uri", redirect_uri.to_string()),
         ("scope", CODEX_SCOPES.to_string()),
         ("state", state.to_string()),
+        ("nonce", nonce.to_string()),
         ("code_challenge", challenge.to_string()),
         ("code_challenge_method", "S256".to_string()),
         ("resource", "https://api.openai.com/v1".to_string()),
@@ -3642,6 +3696,7 @@ mod tests {
             "challenge1",
             "http://127.0.0.1:9/auth/callback",
             "urn:uuid:host",
+            "nonce1",
             None,
         );
         assert!(first.starts_with("https://auth.openai.com/api/accounts/authorize?"));
@@ -3652,6 +3707,8 @@ mod tests {
         assert!(first.contains("code_challenge=challenge1"));
         assert!(first.contains("code_challenge_method=S256"));
         assert!(first.contains("state=state1"));
+        assert!(first.contains("nonce=nonce1"));
+        assert!(first.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fauth%2Fcallback"));
         assert!(first.contains("resource=https%3A%2F%2Fapi.openai.com%2Fv1"));
         let cred = CodexCredential {
             client_id: "oaiapp_abc".to_string(),
@@ -3667,11 +3724,59 @@ mod tests {
             "challenge2",
             "http://127.0.0.1:9/auth/callback",
             "urn:uuid:host",
+            "nonce2",
             Some(&cred),
         );
         assert!(reauth.contains("client_id=oaiapp_abc"));
         assert!(reauth.contains("id_token_hint=idt"));
         assert!(!reauth.contains("agent_name_hint"));
+    }
+
+    /// ID 權杖的發行者、對象、到期、`nonce` 與帳號都要相符才保存。
+    #[test]
+    fn codex_sign_in_checks_the_id_token() {
+        let response = |claims: Value| {
+            let id_token = format!(
+                "h.{}.s",
+                base64url_encode(&serde_json::to_vec(&claims).unwrap())
+            );
+            serde_json::json!({
+                "access_token": "at", "refresh_token": "rt", "expires_in": 3600,
+                "id_token": id_token, "scope": "openid offline_access"
+            })
+        };
+        let claims = |key: &str, value: Value| {
+            let mut claims = serde_json::json!({
+                "iss": CODEX_ISSUER, "aud": "oaiapp_a", "nonce": "n", "sub": "user-1",
+                "exp": now_unix() + 600
+            });
+            claims[key] = value;
+            response(claims)
+        };
+        let check = |parsed: &Value, previous: Option<&CodexCredential>| {
+            codex_credential(parsed, CODEX_ISSUER, "oaiapp_a", "n", previous)
+        };
+        let good = check(&claims("nonce", "n".into()), None).expect("valid");
+        assert_eq!(good.client_id, "oaiapp_a");
+        assert_eq!(good.scopes, ["openid", "offline_access"]);
+        assert!(check(&claims("aud", serde_json::json!(["x", "oaiapp_a"])), None).is_ok());
+        for (key, value) in [
+            ("iss", Value::from("https://evil.example")),
+            ("aud", Value::from("oaiapp_b")),
+            ("nonce", Value::from("other")),
+            ("nonce", Value::Null),
+            ("exp", Value::from(1)),
+        ] {
+            assert!(
+                check(&claims(key, value.clone()), None).is_err(),
+                "{key} {value}"
+            );
+        }
+        let bare = serde_json::json!({"access_token": "at", "refresh_token": "rt"});
+        assert!(check(&bare, None).is_err());
+        // 重新登入：同一個帳號才接受
+        assert!(check(&claims("nonce", "n".into()), Some(&good)).is_ok());
+        assert!(check(&claims("sub", "user-2".into()), Some(&good)).is_err());
     }
 
     #[test]

@@ -29,12 +29,7 @@ fn refused_without_the_notice(
     }
     assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
     // 其他服務、更新與登出不需要說明
-    for path in [
-        "ai/login?codex",
-        "ai/login?openrouter",
-        "ai/fetch",
-        "ai/logout?claude",
-    ] {
+    for path in ["ai/login?openrouter", "ai/fetch", "ai/logout?claude"] {
         assert_eq!(accounts::notice_required(path), None, "{path}");
     }
 }

@@ -254,6 +254,8 @@ struct Block<'a> {
     width: f32,
     /// 每列幾項
     per_row: usize,
+    /// 每欄一個群組：群組名稱寫在欄首，格子裡只寫時段
+    groups: Option<[&'a str; 2]>,
     rows: Vec<Row<'a>>,
 }
 
@@ -267,10 +269,43 @@ impl<'a> Block<'a> {
             section,
             width,
             per_row: if fits { 2 } else { 1 },
+            groups: None,
             rows: Vec::new(),
         };
         block.arrange(&section.usage.quotas.iter().collect::<Vec<_>>());
         block
+    }
+
+    /// 名稱太長而一列一項，但額度剛好是兩個群組各有相同的時段時，改為一欄一個群組。
+    fn split_groups(mut self) -> Self {
+        let quotas = &self.section.usage.quotas;
+        let (first, second) = quotas.split_at(quotas.len() / 2);
+        let group_of = |part: &'a [Quota]| {
+            let name = part.first()?.group.as_str();
+            let same = part.iter().all(|q| q.group == name);
+            (same && !name.is_empty()).then_some(name)
+        };
+        let windows = |part: &[Quota]| part.iter().map(|q| q.window).collect::<Vec<_>>();
+        if self.per_row == 1
+            && let (Some(a), Some(b)) = (group_of(first), group_of(second))
+            && a != b
+            && windows(first) == windows(second)
+        {
+            self.groups = Some([a, b]);
+            self.per_row = 2;
+            let paired: Vec<&Quota> = first.iter().zip(second).flat_map(<[_; 2]>::from).collect();
+            self.arrange(&paired);
+        }
+        self
+    }
+
+    /// 格子裡的額度名稱。
+    fn label(&self, quota: &Quota) -> String {
+        if self.groups.is_some() {
+            quota.window.label()
+        } else {
+            quota_label(quota)
+        }
     }
 
     fn arrange(&mut self, quotas: &[&'a Quota]) {
@@ -298,7 +333,12 @@ impl<'a> Block<'a> {
         } else {
             0.0
         };
-        scale.head() + rows + balance
+        let groups = if self.groups.is_some() {
+            scale.gap + line(scale.label)
+        } else {
+            0.0
+        };
+        scale.head() + groups + rows + balance
     }
 
     /// 最不需要的重置倒數：剩餘最多的一列（完全沒用到的最先），一樣時取較下方的；
@@ -329,10 +369,26 @@ impl<'a> Block<'a> {
             self.drop_note(at);
             return Some(0);
         }
+        if self.groups.is_some() {
+            return Some(self.hide_row());
+        }
         (self.rows.len() > 1).then(|| {
             self.hide_one();
             1
         })
+    }
+
+    /// 分欄時收起剩餘最多的一列；只剩一列時不再分欄，只留剩餘最少的一項。
+    fn hide_row(&mut self) -> usize {
+        let used = |row: &Row<'_>| row.quotas.iter().map(|q| q.used_pct).max();
+        if self.rows.len() > 1 {
+            let spare = (0..self.rows.len()).min_by_key(|&at| used(&self.rows[at]));
+            return spare.map_or(0, |at| self.rows.remove(at).quotas.len());
+        }
+        self.groups = None;
+        self.per_row = 1;
+        self.hide_one();
+        1
     }
 
     /// 收起剩餘最多的一項（最不需要注意的）。
@@ -388,7 +444,7 @@ impl<'a> Column<'a> {
             width = block.width - CELL_GAP;
             for row in &block.rows {
                 for (side, quota) in row.quotas.iter().enumerate().take(2) {
-                    let label = text_ems(&quota_label(quota)) * self.scale.label;
+                    let label = text_ems(&block.label(quota)) * self.scale.label;
                     let value = block.section.value_ems * self.scale.value;
                     needed[side] = needed[side].max(label + value);
                 }
@@ -449,9 +505,47 @@ struct Grid<'a> {
 impl<'a> Grid<'a> {
     fn new(sections: &[Section<'a>], quiet: bool, width: f32, scale: Scale) -> Self {
         let (left, right) = sections.split_at(sections.len().div_ceil(2));
-        Self {
-            left: Column::new(left, false, width, scale),
-            right: Column::new(right, quiet, width, scale),
+        let column = |part, quiet| {
+            let mut column = Column::new(part, quiet, width, scale);
+            column.blocks = column.blocks.into_iter().map(Block::split_groups).collect();
+            column
+        };
+        let mut grid = Self {
+            left: column(left, false),
+            right: column(right, quiet),
+        };
+        grid.level();
+        grid
+    }
+
+    /// 分成兩個群組的服務比同一列的另一格高出太多時，先省略較不需要的重置倒數，
+    /// 不在另一格留下大片空白。只有兩列時高度充裕，倒數全部保留。
+    fn level(&mut self) {
+        const MAX_STEP: f32 = 56.0;
+        if self.rows() <= 2 {
+            return;
+        }
+        for row in 0..self.rows() {
+            for side in 0..2 {
+                loop {
+                    let cells = self.cells(row);
+                    let column = if side == 0 {
+                        &mut self.left
+                    } else {
+                        &mut self.right
+                    };
+                    let Some(block) = column.blocks.get_mut(row) else {
+                        break;
+                    };
+                    let spare = block.spare_note().filter(|_| block.groups.is_some());
+                    match spare {
+                        Some((_, at)) if cells[side] - cells[1 - side] > MAX_STEP => {
+                            block.drop_note(at);
+                        }
+                        _ => break,
+                    }
+                }
+            }
         }
     }
 
@@ -814,7 +908,12 @@ impl<'a> View<'a> {
         }
         // 連幾個字都放不下時省略方案名稱，不留下只有一兩個字的殘段
         if !section.usage.plan.is_empty() && room >= scale.title * 5.0 {
-            let plan = note(section.usage.plan.as_str(), scale.title);
+            let full = section.usage.plan.as_str();
+            // 放不下時先去掉和服務名稱重複的開頭（ChatGPT Plus → Plus），再不行才以省略號結尾
+            let short = full.strip_prefix(provider.short).map(str::trim_start);
+            let tight = text_ems(full) * scale.title * 1.05 > room;
+            let plan = short.filter(|s| tight && !s.is_empty()).unwrap_or(full);
+            let plan = note(plan, scale.title);
             children.push(plan.with_width_range(None, Some(room)));
         }
         children.push(UiNode::Spacer);
@@ -856,6 +955,13 @@ impl<'a> View<'a> {
         spread: bool,
     ) -> UiNode {
         let mut children = vec![Self::head(&block.section, scale, block.width, wide)];
+        if let Some(groups) = block.groups {
+            let names = groups.into_iter().zip(shares).map(|(name, share)| {
+                let name = text(name, scale.label, 600, SemanticColor::Secondary, true);
+                hstack(0.0, vec![name, UiNode::Spacer]).with_flex_share(share)
+            });
+            children.push(hstack(CELL_GAP, names.collect()));
+        }
         for row in &block.rows {
             if spread {
                 children.push(UiNode::Spacer);
@@ -868,7 +974,7 @@ impl<'a> View<'a> {
                         .notes
                         .then(|| reset_phrase(quota.reset_s, self.now_ms))
                         .flatten();
-                    let label = quota_label(quota);
+                    let label = block.label(quota);
                     self.cell(block.section.provider, quota, label, below, scale)
                 })
                 .collect();
@@ -1293,7 +1399,7 @@ impl<'a> View<'a> {
             true,
         );
         let mut title = vec![hstack(
-            6.0,
+            5.0,
             vec![icon(provider, Scale::NORMAL.icon), name, UiNode::Spacer],
         )];
         if total > 1 {
@@ -1491,10 +1597,14 @@ fn others_text(count: usize) -> String {
 /// （卡片摘要會合併重複的片段，分開唸時相同的百分比會消失）；圖示不朗讀，純圖示按鈕補上名稱。
 pub fn describe(flat: &mut [FlatUiNode]) {
     let mut service = String::new();
+    // 一欄一個群組時：欄首的群組名稱與節點，以及這個服務已經唸過幾條進度條
+    let (mut groups, mut bars): (Vec<(usize, String)>, usize) = (Vec::new(), 0);
     let mut spoken: Vec<(usize, Option<String>)> = Vec::new();
     for (i, node) in flat.iter().enumerate() {
         match &node.kind {
             FlatNodeKind::Image { asset_id, .. } => {
+                groups.clear();
+                bars = 0;
                 service = PROVIDERS
                     .iter()
                     .find(|p| {
@@ -1534,6 +1644,12 @@ pub fn describe(flat: &mut [FlatUiNode]) {
                     spoken.push((j, Some(line.trim().to_string())));
                 }
             }
+            FlatNodeKind::Text {
+                content,
+                weight: 600,
+                color: SemanticColor::Secondary,
+                ..
+            } => groups.push((i, content.clone())),
             // 空底軌沒有內容可唸
             FlatNodeKind::RangeBar {
                 start_color: SemanticColor::Tertiary,
@@ -1546,6 +1662,12 @@ pub fn describe(flat: &mut [FlatUiNode]) {
                     .and_then(|id| usize::try_from(id).ok())
                     .unwrap_or(0);
                 let mut words = vec![service.clone()];
+                if let [left, right] = groups.as_slice() {
+                    let (at, name) = if bars % 2 == 0 { left } else { right };
+                    words.push(name.clone());
+                    spoken.push((*at, None));
+                }
+                bars += 1;
                 for (j, part) in flat.iter().enumerate().skip(cell + 1) {
                     if part.parent < node.parent {
                         break;

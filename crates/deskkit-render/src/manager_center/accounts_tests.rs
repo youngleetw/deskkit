@@ -298,7 +298,11 @@ fn row_menus_offer_only_what_applies() {
     let group = group_of(&e).expect("group");
     let v = view(AI, &[("codex", S::Linked), ("claude", S::NeedsSignIn)]);
     let codex = row_entries(&v, group, &e, &AccountRow::Service("codex".into()));
-    assert_eq!(labels(&codex), ["立即更新", "顯示在卡片上", "—", "登出"]);
+    let with_notice = ["立即更新", "顯示在卡片上", "關於這個登入…", "—", "登出"];
+    assert_eq!(labels(&codex), with_notice);
+    let plain = view(AI, &[("openrouter", S::Linked)]);
+    let plain = row_entries(&plain, group, &e, &AccountRow::Service("openrouter".into()));
+    assert_eq!(labels(&plain), ["立即更新", "顯示在卡片上", "—", "登出"]);
     let show = item(&codex, ITEM_SHOW);
     assert!(show.toggle && show.checked);
     assert!(item(&codex, ITEM_SIGN_OUT).destructive);
@@ -427,7 +431,7 @@ fn no_service_ever_opens_a_form() {
             drive(ui_with(entry(package, &[]), v), |rt, host| {
                 pick(rt, &AccountMenu::Add, service);
                 let risky = rt.ui.accounts.sheet_open();
-                assert_eq!(risky, ["claude", "gemini"].contains(service));
+                assert_eq!(risky, ["codex", "claude", "gemini"].contains(service));
                 assert!(rt.ui.accounts.step.is_none() && rt.ui.inline_edit.is_none());
                 if risky {
                     assert_eq!(host.borrow().commands.len(), 0);
@@ -741,8 +745,14 @@ fn cancel_sync_and_reconnect_are_sent_to_the_host() {
 #[test]
 fn a_device_code_can_be_read_and_copied_but_not_typed() {
     let mut v = view(AI, &[("codex", S::WaitingBrowser), ("claude", S::Linked)]);
+    let code = |prefilled| {
+        Some(account_services::DeviceCode {
+            text: "WDJB-MJHT".to_string(),
+            prefilled,
+        })
+    };
     for status in &mut v.statuses {
-        status.code = Some("WDJB-MJHT".to_string());
+        status.code = code(false);
     }
     drive(ui_with(entry(AI, &[]), v), |rt, host| {
         let all = names(&rt.ui);
@@ -762,6 +772,62 @@ fn a_device_code_can_be_read_and_copied_but_not_typed() {
         );
         assert!(rt.ui.inline_edit.is_none());
     });
+    // 網頁已經填好代碼：只要核對
+    let mut v = view(AI, &[("kimi", S::WaitingBrowser)]);
+    v.statuses[0].code = code(true);
+    drive(ui_with(entry(AI, &[]), v), |rt, _| {
+        let all = names(&rt.ui);
+        let wanted = "Kimi Code，請在瀏覽器確認代碼 WDJB-MJHT";
+        assert!(all.iter().any(|n| n == wanted), "{all:?}");
+    });
+}
+
+/// 「預設顯示的服務」：少於兩個已連結時不列出；列出的選項都能登入或已經連結。
+#[test]
+fn the_service_picker_lists_only_usable_services() {
+    let widget = entry(AI, &[]);
+    let field = widget
+        .manifest
+        .config
+        .iter()
+        .find(|f| f.key == "active_provider")
+        .cloned()
+        .expect("picker");
+    let listed = |v: ManagerAccountsView| -> Option<Vec<String>> {
+        let ui = ui_with(widget.clone(), v);
+        let shown = super::super::visible_form(&ui, &widget)
+            .basic
+            .iter()
+            .any(|s| s.fields.iter().any(|f| f.key == field.key));
+        let options = service_options(&ui, &widget, &field)?;
+        assert_eq!(shown, options.len() > 1);
+        let menu = super::super::config_choice_menu(&ui, 0, &field.key);
+        assert_eq!(menu.map_or(0, |m| m.entries.len()), options.len());
+        Some(
+            options
+                .into_iter()
+                .map(|i| field.options[i].value.clone())
+                .collect(),
+        )
+    };
+    assert_eq!(listed(nothing_linked()), Some(Vec::new()));
+    assert_eq!(listed(view(AI, &[("codex", S::Linked)])), Some(Vec::new()));
+    let mut v = view(AI, &[("claude", S::Failed), ("poe", S::Linked)]);
+    v.offers = vec![ManagerAccountOffers {
+        instance_key: AI.to_string(),
+        services: vec!["codex".to_string(), "claude".to_string()],
+    }];
+    // Poe 在這個版本不能登入，但已經連結
+    let expected = ["codex", "claude", "poe"].map(str::to_string);
+    assert_eq!(listed(v), Some(expected.to_vec()));
+    // 其他選項設定不受影響
+    let plain = widget
+        .manifest
+        .config
+        .iter()
+        .find(|f| f.key == "metric_mode");
+    let ui = ui_with(widget.clone(), nothing_linked());
+    assert_eq!(service_options(&ui, &widget, plain.expect("mode")), None);
 }
 
 /// 服務變多時選單可以捲動，方向鍵走得到最後一項。

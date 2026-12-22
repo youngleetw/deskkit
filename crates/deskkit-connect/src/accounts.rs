@@ -10,7 +10,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use deskkit_common::account_services;
+use deskkit_common::account_services::{self, DeviceCode};
 
 use crate::LiveUpdate;
 use crate::ai_login;
@@ -216,7 +216,7 @@ struct AiLogin {
     /// 使用者取消了：不算失敗
     cancelled: bool,
     /// 要在瀏覽器輸入的裝置代碼
-    code: Option<String>,
+    code: Option<DeviceCode>,
 }
 
 #[derive(Debug, Default)]
@@ -374,19 +374,22 @@ pub fn ai_fetch_wait_secs() -> u64 {
 /// 進行中的 AI 登入改用裝置代碼時，由登入流程回報要顯示的代碼（只顯示與複製，不需要輸入）。
 ///
 /// 只收可列印的 ASCII，最多 32 個字元；其他內容不顯示。代碼隨這次登入結束而消失。
-pub(crate) fn show_device_code(code: &str) {
+pub(crate) fn show_device_code(code: &str, prefilled: bool) {
     let code = code.trim();
     let valid = !code.is_empty() && code.len() <= 32 && code.chars().all(|c| c.is_ascii_graphic());
     let mut reg = registry();
     if let Some(login) = reg.ai_login.as_mut().filter(|_| valid) {
-        login.code = Some(code.to_string());
+        login.code = Some(DeviceCode {
+            text: code.to_string(),
+            prefilled,
+        });
         reg.revision += 1;
     }
 }
 
-/// 這個帳號正在等待使用者到瀏覽器輸入的代碼。
+/// 這個帳號正在等待使用者到瀏覽器輸入或核對的代碼。
 #[must_use]
-pub fn device_code(account: Account) -> Option<String> {
+pub fn device_code(account: Account) -> Option<DeviceCode> {
     let reg = registry();
     let login = reg.ai_login.as_ref().filter(|l| l.account == account)?;
     login.code.clone()

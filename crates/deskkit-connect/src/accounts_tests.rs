@@ -260,17 +260,18 @@ fn a_device_code_is_shown_only_during_its_own_sign_in() {
     };
     let account = Account::Ai("codex");
     registry().ai_login = Some(login(account));
-    show_device_code("bad\ncode");
-    show_device_code(&"x".repeat(33));
+    show_device_code("bad\ncode", false);
+    show_device_code(&"x".repeat(33), false);
     let before = registry().revision;
     // 其他測試可能同時讓 AI 模組結束工作而清掉登入：在同一把鎖內檢查
     {
         let mut reg = registry();
         reg.ai_login = Some(login(account));
     }
-    show_device_code(" ABCD-1234 ");
+    show_device_code(" ABCD-1234 ", true);
     if let Some(code) = device_code(account) {
-        assert_eq!(code, "ABCD-1234");
+        assert_eq!(code.text, "ABCD-1234");
+        assert!(code.prefilled);
         assert!(registry().revision > before);
     }
     assert_eq!(device_code(Account::Ai("claude")), None);

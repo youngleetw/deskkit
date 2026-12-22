@@ -173,12 +173,7 @@ fn risky_sign_ins_only_open_the_page_until_the_user_continues() {
     }
     assert!(rx.try_recv().is_err());
     // 其他服務與動作照舊
-    for path in [
-        "ai/login?codex",
-        "ai/login?openrouter",
-        "ai/fetch",
-        "todo/sync",
-    ] {
+    for path in ["ai/login?openrouter", "ai/fetch", "todo/sync"] {
         assert_eq!(page_for(path), None, "{path}");
     }
     // 「新增帳號」按鈕；其他套件不能開啟

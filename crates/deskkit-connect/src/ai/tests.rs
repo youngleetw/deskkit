@@ -28,7 +28,7 @@ struct Script {
     replies: RefCell<VecDeque<Result<Reply, Lost>>>,
     sent: RefCell<Vec<Sent>>,
     opened: RefCell<Vec<String>>,
-    codes: RefCell<Vec<String>>,
+    codes: RefCell<Vec<(String, bool)>>,
     pauses: RefCell<Vec<u64>>,
     randoms: Cell<u32>,
     issuer: Option<String>,
@@ -122,8 +122,8 @@ impl World for Script {
         Ok(())
     }
 
-    fn show_code(&self, code: &str) {
-        self.codes.borrow_mut().push(code.to_string());
+    fn show_code(&self, code: &str, prefilled: bool) {
+        self.codes.borrow_mut().push((code.to_string(), prefilled));
     }
 
     fn pause(&self, wait: Duration) -> Result<(), String> {
@@ -438,7 +438,7 @@ fn device_sign_in_waits_until_the_user_agrees() {
         *world.opened.borrow(),
         ["https://auth.kimi.com/verify?user_code=WDJB-MJHT"]
     );
-    assert_eq!(*world.codes.borrow(), ["WDJB-MJHT"]);
+    assert_eq!(*world.codes.borrow(), [("WDJB-MJHT".to_string(), true)]);
     let calls = world.calls();
     assert_eq!(
         calls[0].body,
@@ -691,7 +691,7 @@ fn minimax_follows_its_own_device_flow() {
     sign_in_with(connector("minimax"), &world, &dir.0, &Backoff::new()).expect("sign in");
     world.assert_done();
     assert_eq!(*world.pauses.borrow(), [3, 3]);
-    assert_eq!(*world.codes.borrow(), ["TEST-CODE"]);
+    assert_eq!(*world.codes.borrow(), [("TEST-CODE".to_string(), false)]);
     assert!(world.calls()[0].body.contains("scope=coding_plan&"));
     assert!(
         world.calls()[1]
@@ -778,7 +778,7 @@ fn registered_clients_ask_for_one_scope_only() {
     let hf = hf.expect("hf");
     assert_eq!((hf.client_id.as_str(), hf.refresh.as_str()), ("own-id", ""));
     assert_eq!(world.calls()[0].body, "client_id=own-id&scope=read-billing");
-    assert_eq!(*world.codes.borrow(), ["HF12"]);
+    assert_eq!(*world.codes.borrow(), [("HF12".to_string(), false)]);
 
     let world = Script::new([reply(
         200,
