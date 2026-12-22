@@ -7,20 +7,28 @@
 //!   `chatgpt.com/backend-api/wham/usage`（第一方內部端點，非正式發布的 API 契約）。
 //! - Claude 走與官方 Claude Code CLI 相同的 `OAuth` 流程；用量取自
 //!   `api.anthropic.com/api/oauth/usage`（同樣未正式發布，標頭模擬官方 CLI）。
-//! - Gemini 走 Antigravity 用戶端的 Google `OAuth` 流程（含 `loadCodeAssist`／
-//!   `onboardUser` 開通）；用量取自 `daily-cloudcode-pa.googleapis.com` 的配額摘要。
+//! - Google Antigravity（內部識別碼沿用 `gemini`）走 Antigravity 用戶端的 Google `OAuth`
+//!   流程（含 `loadCodeAssist`／`onboardUser` 開通）；用量取自
+//!   `daily-cloudcode-pa.googleapis.com` 的配額摘要，依模型群組（Gemini、Claude/GPT）分列。
+//!   它不含 Gemini App 或 Gemini Code Assist 的額度，因此不另列「Google Gemini」。
 //! - `OpenRouter` 走官方授權頁（PKCE）取得 API 金鑰；用量取自 `/api/v1/credits`，
 //!   失敗時退回 `/api/v1/key` 的預算資訊。
 //!
 //! 權杖以 DPAPI 加密保存在 `secrets/` 目錄，只有同一位 Windows 使用者可解密；
-//! 小工具只收到狀態、百分比與重置時間，看不到任何權杖。
+//! 小工具只收到狀態、方案名稱、額度名稱、百分比與重置時間，看不到任何權杖。
+//!
+//! 每個服務的用量是一份**額度清單**：群組、時段長度、已用百分比與重置時間。時段一律以
+//! 官方回報的長度表示（5 小時、每週、每月或任何其他長度），不認得的也照樣保留。
+//! 方案名稱只取自既有回應的欄位（`plan_type`、`paidTier`／`currentTier`），沒有就不顯示。
+//! 線路格式見 [`build_live_state`]；快取檔 `ai-usage.json` 仍讀得懂舊版的固定兩欄，
+//! 也繼續寫出這兩欄。更新失敗時保留上一次的數值，只改狀態。
 //!
 //! 動作（由 `handle()` 解析）：
 //! - `ai/login?<provider>`：開啟預設瀏覽器完成授權，收到回呼後保存權杖。
 //! - `ai/logout?<provider>`：刪除本機權杖；Codex 另盡力呼叫撤銷端點。
 //! - `ai/fetch?<provider>`：刷新必要時取得的權杖並抓取用量快照。
 //!
-//! 宿主狀態只有 `ok`（最近一次同步成功）與 `failed`（最近一次同步失敗）；
+//! 宿主狀態是 `ok`（最近一次同步成功）、`failed`（最近一次同步失敗）或 `syncing`（正在同步）；
 //! 權杖不存在或遭撤銷時，各供應商的狀態為 `signed_out`。
 #![forbid(unsafe_code)]
 
@@ -272,6 +280,9 @@ struct GeminiCredential {
     /// Antigravity 方案層級（開通時取得；預設為空字串）。
     #[serde(default)]
     tier_id: String,
+    /// 方案的官方顯示名稱（開通時取得；舊版憑證沒有這一欄，重新登入後才有）。
+    #[serde(default)]
+    plan_name: String,
 }
 
 /// `OpenRouter` 憑證（DPAPI 加密後保存在 `secrets/ai-openrouter.bin`）。
@@ -620,124 +631,249 @@ fn request_openrouter_key(api_key: &str) -> UsageHttp {
     get_json(OPENROUTER_HOST, OPENROUTER_KEY_PATH, &headers)
 }
 
-/// 用量快照。
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct UsageSnapshot {
-    /// 工作區／方案區間（例如 5 小時）的已用百分比（0–100）；端點未提供時為 `None`。
-    session_used: Option<u8>,
-    /// 週間／週區間的已用百分比（0–100）；端點未提供時為 `None`。
-    weekly_used: Option<u8>,
-    /// 工作區區間重置時間（Unix 秒）。
-    session_reset: Option<u64>,
-    /// 週間區間重置時間（Unix 秒）。
-    weekly_reset: Option<u64>,
+/// 額度的時段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Window {
+    /// 固定長度（秒）
+    Seconds(u64),
+    /// 帳戶點數：沒有時段
+    Credits,
+    /// 官方沒有說明長度
+    Unknown,
 }
 
-/// 解析 wham/usage 回應。以 `limit_window_seconds` 辨識區間：18000 為 5 小時區間、
-/// 604800 為週間區間；無法辨識的區間直接跳過（不假設哪個是主要區間）。
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn parse_wham_usage(body: &str) -> Option<UsageSnapshot> {
-    let parsed: Value = serde_json::from_str(body).ok()?;
-    let buckets = parsed.get("rate_limit")?.as_array()?;
-    let mut session: Option<(u8, Option<u64>)> = None;
-    let mut weekly: Option<(u8, Option<u64>)> = None;
-    for bucket in buckets {
-        // 單一區間欄位異常時跳過該筆，不拖垮整個回應（與文件註解「直接跳過」一致）。
-        let Some(window) = bucket.get("limit_window_seconds").and_then(Value::as_u64) else {
-            continue;
-        };
-        let Some(primary) = bucket.get("primary_window") else {
-            continue;
-        };
-        let Some(used) = primary.get("used_percent").and_then(Value::as_f64) else {
-            continue;
-        };
-        let reset = primary.get("expires_at").and_then(Value::as_u64);
-        let used = used.clamp(0.0, 100.0).round() as u8;
-        match window {
-            18_000 => session = Some((used, reset)),
-            604_800 => weekly = Some((used, reset)),
-            _ => {}
+const FIVE_HOURS: u64 = 18_000;
+const ONE_DAY: u64 = 86_400;
+const ONE_WEEK: u64 = 604_800;
+/// 官方只寫「每月」而沒有給秒數時使用的長度。
+const ONE_MONTH: u64 = 30 * ONE_DAY;
+
+impl Window {
+    /// 線路格式與快取檔中的寫法：秒數、`credits` 或空字串。
+    fn token(self) -> String {
+        match self {
+            Self::Seconds(secs) => secs.to_string(),
+            Self::Credits => "credits".to_string(),
+            Self::Unknown => String::new(),
         }
     }
-    // 一個已知區間都沒有：無法辨識的回應（例如 Team 計劃只有週間區間，屬正常）。
-    if session.is_none() && weekly.is_none() {
-        return None;
+
+    /// 讀回 [`Self::token`]；不認得的內容視為沒有說明長度。
+    fn from_token(token: &str) -> Self {
+        if token == "credits" {
+            return Self::Credits;
+        }
+        token
+            .parse::<u64>()
+            .ok()
+            .filter(|secs| *secs > 0)
+            .map_or(Self::Unknown, Self::Seconds)
     }
-    Some(UsageSnapshot {
-        session_used: session.map(|(used, _)| used),
-        weekly_used: weekly.map(|(used, _)| used),
-        session_reset: session.and_then(|(_, reset)| reset),
-        weekly_reset: weekly.and_then(|(_, reset)| reset),
+}
+
+/// 一項額度。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Quota {
+    /// 所屬群組（例：`Gemini`、`Claude/GPT`）；服務只有一組額度時為空字串
+    group: String,
+    window: Window,
+    /// 已用百分比（0–100）
+    used: u8,
+    /// 重置時間（Unix 秒）；端點未提供時為 `None`
+    reset: Option<u64>,
+}
+
+impl Quota {
+    const fn plain(window: Window, used: u8, reset: Option<u64>) -> Self {
+        Self {
+            group: String::new(),
+            window,
+            used,
+            reset,
+        }
+    }
+}
+
+/// 用量快照：至少有一項額度，順序與官方回應相同。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UsageSnapshot {
+    /// 方案名稱（官方回應有提供時）
+    plan: Option<String>,
+    quotas: Vec<Quota>,
+}
+
+impl UsageSnapshot {
+    /// 沒有任何額度時視為無法辨識的回應。
+    fn new(plan: Option<String>, mut quotas: Vec<Quota>) -> Option<Self> {
+        quotas.truncate(MAX_QUOTAS);
+        (!quotas.is_empty()).then_some(Self { plan, quotas })
+    }
+
+    /// 補上另外取得的方案名稱（空字串表示沒有）。
+    fn with_plan(mut self, plan: &str) -> Self {
+        let plan = clean_label(plan, MAX_PLAN_CHARS);
+        if !plan.is_empty() {
+            self.plan = Some(plan);
+        }
+        self
+    }
+}
+
+/// 單一服務最多保留的額度數。
+const MAX_QUOTAS: usize = 8;
+/// 額度群組名稱與方案名稱的長度上限（字元）。
+const MAX_GROUP_CHARS: usize = 24;
+const MAX_PLAN_CHARS: usize = 32;
+
+/// 清理來自網路的名稱：控制字元、不可見的方向與格式字元，以及線路格式、設定字串與卡面標記
+/// 用到的符號一律換成空白，連續空白合併，最後限制長度。
+fn clean_label(raw: &str, max_chars: usize) -> String {
+    let spaced: String = raw
+        .chars()
+        .take(max_chars.saturating_mul(8))
+        .map(|c| match c {
+            '|'
+            | ';'
+            | ','
+            | '='
+            | '"'
+            | '['
+            | ']'
+            | '\\'
+            | '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let joined = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut: String = joined.chars().take(max_chars).collect();
+    cut.trim_end().to_string()
+}
+
+/// 百分比（0–100）取整數；非有限值回傳 `None`。
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn percent(value: f64) -> Option<u8> {
+    value
+        .is_finite()
+        .then(|| value.clamp(0.0, 100.0).round() as u8)
+}
+
+/// 解析 wham/usage 回應。
+///
+/// 官方用戶端（openai/codex 的 `RateLimitStatusPayload`）的格式是 `rate_limit` 物件，內含
+/// `primary_window` 與 `secondary_window`，各有 `used_percent`、`limit_window_seconds` 與
+/// `reset_at`；另接受舊的陣列寫法。所有時段都保留，長度由 `limit_window_seconds` 決定
+/// （免費帳號只有一個月的時段）。
+fn parse_wham_usage(body: &str) -> Option<UsageSnapshot> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let rate_limit = parsed.get("rate_limit")?;
+    let mut quotas = Vec::new();
+    let mut push = |window: Option<&Value>, seconds: Option<u64>| {
+        let Some(window) = window else { return };
+        // 單一時段欄位異常時跳過該筆，不拖垮整個回應
+        let Some(used) = window
+            .get("used_percent")
+            .and_then(Value::as_f64)
+            .and_then(percent)
+        else {
+            return;
+        };
+        let length = window
+            .get("limit_window_seconds")
+            .and_then(Value::as_u64)
+            .or(seconds)
+            .filter(|secs| *secs > 0)
+            .map_or(Window::Unknown, Window::Seconds);
+        let reset = ["reset_at", "expires_at"]
+            .iter()
+            .find_map(|key| window.get(key).and_then(Value::as_u64))
+            .filter(|at| *at > 0);
+        quotas.push(Quota::plain(length, used, reset));
+    };
+    if let Some(buckets) = rate_limit.as_array() {
+        for bucket in buckets {
+            push(
+                bucket.get("primary_window"),
+                bucket.get("limit_window_seconds").and_then(Value::as_u64),
+            );
+        }
+    } else {
+        push(rate_limit.get("primary_window"), None);
+        push(rate_limit.get("secondary_window"), None);
+    }
+    let plan = parsed
+        .get("plan_type")
+        .and_then(Value::as_str)
+        .and_then(chatgpt_plan_name)
+        .map(str::to_string);
+    UsageSnapshot::new(plan, quotas)
+}
+
+/// `plan_type` 的顯示名稱；沒有把握的內部代號不顯示。
+fn chatgpt_plan_name(plan_type: &str) -> Option<&'static str> {
+    Some(match plan_type {
+        "free" => "ChatGPT Free",
+        "go" => "ChatGPT Go",
+        "plus" => "ChatGPT Plus",
+        "pro" => "ChatGPT Pro",
+        "team" => "ChatGPT Team",
+        "business" => "ChatGPT Business",
+        "enterprise" => "ChatGPT Enterprise",
+        "edu" | "education" => "ChatGPT Edu",
+        _ => return None,
     })
 }
 
 /// 解析 Claude usage 端點回應。優先讀取新版 `limits[]` 結構，退回舊版
-/// `five_hour`／`seven_day` 結構；`weekly_scoped` 不覆寫既有的週間資料。
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+/// `five_hour`／`seven_day` 結構；單一模型的 `weekly_scoped` 不是整體額度，不列入。
+/// 回應沒有方案名稱。
 fn parse_claude_usage(body: &str) -> Option<UsageSnapshot> {
     let parsed: Value = serde_json::from_str(body).ok()?;
-    if let Some(limits) = parsed.get("limits").and_then(Value::as_array) {
-        let mut session: Option<(u8, Option<u64>)> = None;
-        let mut weekly: Option<(u8, Option<u64>)> = None;
-        for entry in limits {
-            let kind = entry
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let Some(percent) = entry.get("percent").and_then(Value::as_u64) else {
-                continue;
-            };
-            let reset = entry
-                .get("resets_at")
-                .and_then(Value::as_str)
-                .and_then(parse_iso8601_unix);
-            let value = u8::try_from(percent.min(100)).unwrap_or(0);
-            match kind {
-                "session" => session = Some((value, reset)),
-                "weekly_all" => weekly = Some((value, reset)),
-                _ => {}
-            }
-        }
-        if session.is_none() && weekly.is_none() {
-            return None;
-        }
-        return Some(UsageSnapshot {
-            session_used: session.map(|(used, _)| used),
-            weekly_used: weekly.map(|(used, _)| used),
-            session_reset: session.and_then(|(_, reset)| reset),
-            weekly_reset: weekly.and_then(|(_, reset)| reset),
-        });
-    }
-    let percent_of = |key: &str| -> Option<u8> {
-        let value = parsed
-            .get(key)?
-            .get("utilization")
-            .and_then(Value::as_f64)?;
-        Some(value.clamp(0.0, 100.0).round() as u8)
-    };
-    let reset_of = |key: &str| -> Option<u64> {
-        parsed
-            .get(key)?
+    let reset_of = |entry: &Value| {
+        entry
             .get("resets_at")
             .and_then(Value::as_str)
             .and_then(parse_iso8601_unix)
     };
-    let session_used = percent_of("five_hour")?;
-    let weekly_used = percent_of("seven_day");
-    Some(UsageSnapshot {
-        session_used: Some(session_used),
-        weekly_used,
-        session_reset: reset_of("five_hour"),
-        weekly_reset: reset_of("seven_day"),
-    })
+    if let Some(limits) = parsed.get("limits").and_then(Value::as_array) {
+        let find = |kind: &str, seconds: u64| {
+            let entry = limits
+                .iter()
+                .rfind(|e| e.get("kind").and_then(Value::as_str) == Some(kind))?;
+            let used = percent(entry.get("percent")?.as_f64()?)?;
+            Some(Quota::plain(
+                Window::Seconds(seconds),
+                used,
+                reset_of(entry),
+            ))
+        };
+        let quotas = [find("session", FIVE_HOURS), find("weekly_all", ONE_WEEK)];
+        return UsageSnapshot::new(None, quotas.into_iter().flatten().collect());
+    }
+    let find = |key: &str, seconds: u64| {
+        let entry = parsed.get(key)?;
+        let used = percent(entry.get("utilization")?.as_f64()?)?;
+        Some(Quota::plain(
+            Window::Seconds(seconds),
+            used,
+            reset_of(entry),
+        ))
+    };
+    let quotas = [find("five_hour", FIVE_HOURS), find("seven_day", ONE_WEEK)];
+    UsageSnapshot::new(None, quotas.into_iter().flatten().collect())
 }
 
-/// 解析 Antigravity 配額摘要回應。`groups[].buckets[]` 中每種區間取第一筆符合者：
-/// 5 小時／每日區間映射為 session、週間區間映射為 weekly；已用百分比 =
-/// `(1 − remainingFraction) × 100`。被上游停用（`disabled`）的週間桶直接跳過；
-/// 停用的 session 桶視為耗盡（100%）。重置時間可能是毫秒／秒 time戳或 ISO-8601 字串。
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+/// 解析 Antigravity 配額摘要回應：`groups[].buckets[]` 的每一桶都是一項額度，標上所屬的
+/// 模型群組；已用百分比 = `(1 − remainingFraction) × 100`。同群組同時段只取第一筆。
+/// 被上游停用（`disabled`）的桶直接跳過，但停用的 5 小時／每日桶視為耗盡（100%）。
+/// 重置時間可能是毫秒／秒時間戳或 ISO-8601 字串。
 fn parse_antigravity_usage(body: &str) -> Option<UsageSnapshot> {
     let parsed: Value = serde_json::from_str(body).ok()?;
     // groups 可能在頂層或包在 quotaSummary 裡（上游兩種格式都遇過）。
@@ -747,78 +883,102 @@ fn parse_antigravity_usage(body: &str) -> Option<UsageSnapshot> {
             .and_then(|summary| summary.get("groups"))
             .and_then(Value::as_array)
     })?;
-    let mut session: Option<(u8, Option<u64>)> = None;
-    let mut weekly: Option<(u8, Option<u64>)> = None;
+    let mut quotas: Vec<Quota> = Vec::new();
     for group in groups {
         let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
             continue;
         };
         for bucket in buckets {
-            let window = bucket
-                .get("window")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let text = format!(
-                "{} {}",
-                bucket
-                    .get("bucketId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-                bucket
-                    .get("displayName")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            )
-            .to_ascii_lowercase();
-            let disabled = bucket
+            let window = antigravity_window(bucket);
+            let used = if bucket
                 .get("disabled")
                 .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let is_weekly = window == "weekly" || text.contains("weekly");
-            let is_session = !is_weekly
-                && (window == "5h"
-                    || window == "daily"
-                    || text.contains("5h")
-                    || text.contains("five hour")
-                    || text.contains("daily"));
-            if !is_weekly && !is_session {
-                continue;
-            }
-            // 每種區間只取第一筆符合的桶。
-            if (is_weekly && weekly.is_some()) || (is_session && session.is_some()) {
-                continue;
-            }
-            let remaining = if disabled {
-                if is_weekly {
-                    // 停用的週間桶是真正停用：跳過，不顯示。
+                .unwrap_or(false)
+            {
+                if !matches!(window, Window::Seconds(FIVE_HOURS | ONE_DAY)) {
                     continue;
                 }
-                0.0
+                100
             } else {
-                match bucket.get("remainingFraction").and_then(Value::as_f64) {
-                    Some(value) if value.is_finite() => value,
-                    _ => continue,
-                }
+                let Some(used) = bucket
+                    .get("remainingFraction")
+                    .and_then(Value::as_f64)
+                    .and_then(|left| percent((1.0 - left) * 100.0))
+                else {
+                    continue;
+                };
+                used
             };
-            let used = ((1.0 - remaining) * 100.0).clamp(0.0, 100.0).round() as u8;
-            let reset = parse_antigravity_reset(bucket.get("resetTime"));
-            if is_weekly {
-                weekly = Some((used, reset));
-            } else {
-                session = Some((used, reset));
+            let label = antigravity_group(group, bucket);
+            if quotas
+                .iter()
+                .any(|q| q.group == label && q.window == window)
+            {
+                continue;
             }
+            quotas.push(Quota {
+                group: label,
+                window,
+                used,
+                reset: parse_antigravity_reset(bucket.get("resetTime")),
+            });
         }
     }
-    if session.is_none() && weekly.is_none() {
-        return None;
+    UsageSnapshot::new(None, quotas)
+}
+
+/// 讀取物件中的名稱欄位，依序接成一段文字。
+fn joined_names(value: &Value, keys: &[&str]) -> String {
+    keys.iter()
+        .filter_map(|key| value.get(key).and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Antigravity 桶的時段：先看 `window`，再看名稱裡的字樣。
+fn antigravity_window(bucket: &Value) -> Window {
+    let text = joined_names(bucket, &["window", "bucketId", "displayName"]).to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
+    if has(&["weekly"]) {
+        Window::Seconds(ONE_WEEK)
+    } else if has(&["5h", "five hour", "5 hour", "5-hour"]) {
+        Window::Seconds(FIVE_HOURS)
+    } else if has(&["daily"]) {
+        Window::Seconds(ONE_DAY)
+    } else if has(&["monthly"]) {
+        Window::Seconds(ONE_MONTH)
+    } else {
+        Window::Unknown
     }
-    Some(UsageSnapshot {
-        session_used: session.map(|(used, _)| used),
-        weekly_used: weekly.map(|(used, _)| used),
-        session_reset: session.and_then(|(_, reset)| reset),
-        weekly_reset: weekly.and_then(|(_, reset)| reset),
-    })
+}
+
+/// Antigravity 額度的群組名稱：先看群組本身的名稱，看不出是哪個模型家族時看桶的名稱，
+/// 都看不出來時使用官方的群組名稱。
+fn antigravity_group(group: &Value, bucket: &Value) -> String {
+    let family = |text: &str| {
+        let text = text.to_ascii_lowercase();
+        let third_party = text.contains("3p") || text.contains("third");
+        let claude = text.contains("claude");
+        let gpt = text.contains("gpt");
+        match (text.contains("gemini"), claude, gpt) {
+            (true, false, false) => Some("Gemini"),
+            (false, true, true) => Some("Claude/GPT"),
+            (false, true, false) => Some("Claude"),
+            (false, false, true) => Some("GPT"),
+            (false, false, false) if third_party => Some("Claude/GPT"),
+            _ => None,
+        }
+    };
+    let own = joined_names(group, &["groupId", "id", "name", "displayName"]);
+    let inner = joined_names(bucket, &["bucketId", "displayName"]);
+    if let Some(known) = family(&own).or_else(|| family(&inner)) {
+        return known.to_string();
+    }
+    ["displayName", "name"]
+        .iter()
+        .find_map(|key| group.get(key).and_then(Value::as_str))
+        .map(|name| clean_label(name, MAX_GROUP_CHARS))
+        .unwrap_or_default()
 }
 
 /// Antigravity 重置時間：毫秒／秒 Unix time戳或 ISO-8601 字串。
@@ -837,48 +997,36 @@ fn parse_antigravity_reset(value: Option<&Value>) -> Option<u64> {
 }
 
 /// 解析 `OpenRouter` 點數回應：已用百分比 = `total_usage ÷ total_credits × 100`。
-/// `OpenRouter` 沒有時間區間重置，因此重置欄位皆為 `None`。
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+/// `OpenRouter` 沒有時間區間重置，因此沒有重置時間。
 fn parse_openrouter_credits(body: &str) -> Option<UsageSnapshot> {
     let parsed: Value = serde_json::from_str(body).ok()?;
     let data = parsed.get("data")?;
     let total = data.get("total_credits").and_then(Value::as_f64)?;
     let usage = data.get("total_usage").and_then(Value::as_f64)?;
-    if total <= 0.0 || !total.is_finite() || !usage.is_finite() {
+    if total <= 0.0 || !total.is_finite() {
         return None;
     }
-    let used = (usage / total * 100.0).clamp(0.0, 100.0).round() as u8;
-    Some(UsageSnapshot {
-        session_used: Some(used),
-        weekly_used: None,
-        session_reset: None,
-        weekly_reset: None,
-    })
+    let used = percent(usage / total * 100.0)?;
+    UsageSnapshot::new(None, vec![Quota::plain(Window::Credits, used, None)])
 }
 
 /// 解析 `OpenRouter` `/api/v1/key` 回應（點數端點回 403 時的退回來源）：
 /// 以作用中的預算（`effective_budget`）計算已用百分比與重置時間。
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn parse_openrouter_key(body: &str) -> Option<UsageSnapshot> {
     let parsed: Value = serde_json::from_str(body).ok()?;
     let data = parsed.get("data").unwrap_or(&parsed);
     let budget = data.get("effective_budget")?;
     let limit = budget.get("limit_usd").and_then(Value::as_f64)?;
     let spend = budget.get("spend_usd").and_then(Value::as_f64)?;
-    if limit <= 0.0 || !limit.is_finite() || !spend.is_finite() {
+    if limit <= 0.0 || !limit.is_finite() {
         return None;
     }
-    let used = (spend / limit * 100.0).clamp(0.0, 100.0).round() as u8;
+    let used = percent(spend / limit * 100.0)?;
     let reset = budget
         .get("resets_at")
         .and_then(Value::as_str)
         .and_then(parse_iso8601_unix);
-    Some(UsageSnapshot {
-        session_used: Some(used),
-        weekly_used: None,
-        session_reset: reset,
-        weekly_reset: None,
-    })
+    UsageSnapshot::new(None, vec![Quota::plain(Window::Credits, used, reset)])
 }
 
 /// ISO-8601 時間字串轉 Unix 秒（無萬年曆相依）；無法解析時回傳 `None`。
@@ -1141,14 +1289,14 @@ fn exchange_gemini_code(
         token_set_from_value(&parsed).ok_or("權杖回應欄位不完整")?;
     // 開通 Antigravity（盡力而為）：取得專案識別碼；失敗時仍保存憑證，
     // 之後抓取用量時會再試一次並回報錯誤。
-    let (project_id, tier_id) =
-        antigravity_onboard(&access_token).unwrap_or_else(|(project, tier)| (project, tier));
+    let account = antigravity_onboard(&access_token);
     Ok(GeminiCredential {
         access_token,
         refresh_token,
         expires_at,
-        project_id,
-        tier_id,
+        project_id: account.project_id,
+        tier_id: account.tier_id,
+        plan_name: account.plan_name,
     })
 }
 
@@ -1181,8 +1329,8 @@ fn exchange_openrouter_code(code: &str, verifier: &str) -> Result<OpenRouterCred
 
 /// Antigravity 開通：先以 `loadCodeAssist` 查詢既有專案；沒有時以
 /// `onboardUser` 建立並輪詢至完成（最多 6 次、每次間隔 2 秒）。
-/// 回傳 `(專案識別碼, 方案層級)`；失敗時回傳已取得的欄位（可能皆為空字串）。
-fn antigravity_onboard(access_token: &str) -> Result<(String, String), (String, String)> {
+/// 失敗時回傳已取得的欄位（可能皆為空字串）。
+fn antigravity_onboard(access_token: &str) -> AntigravityAccount {
     let metadata = format!(r#"{{"ideType":9,"platform":{ANTIGRAVITY_PLATFORM},"pluginType":2}}"#);
     let headers = gemini_api_headers(access_token);
     let header_refs: Vec<(&str, &str)> = headers
@@ -1190,7 +1338,7 @@ fn antigravity_onboard(access_token: &str) -> Result<(String, String), (String, 
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
     let load_body = format!(r#"{{"metadata":{metadata}}}"#);
-    let (project_id, tier_id) = match post_json(
+    let mut account = match post_json(
         GEMINI_CODEASSIST_HOST,
         GEMINI_LOAD_PATH,
         &load_body,
@@ -1198,14 +1346,14 @@ fn antigravity_onboard(access_token: &str) -> Result<(String, String), (String, 
     ) {
         UsageHttp::Ok(body) => antigravity_project_fields(&body),
         UsageHttp::Unauthorized | UsageHttp::Failed(_) => {
-            return Err((String::new(), String::new()));
+            return AntigravityAccount::default();
         }
     };
-    if !project_id.is_empty() {
-        return Ok((project_id, tier_id));
+    if !account.project_id.is_empty() {
+        return account;
     }
     // 尚未開通：建立預設層級的專案並輪詢。
-    let tier = tier_id_or_default(&tier_id);
+    let tier = tier_id_or_default(&account.tier_id);
     let onboard_body = format!(r#"{{"tier_id":"{tier}","metadata":{metadata}}}"#);
     for _ in 0..6 {
         match post_json(
@@ -1218,9 +1366,14 @@ fn antigravity_onboard(access_token: &str) -> Result<(String, String), (String, 
                 let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                 if parsed.get("done").and_then(Value::as_bool).unwrap_or(false) {
                     let result = parsed.get("result").cloned().unwrap_or(Value::Null);
-                    let (project, tier) = antigravity_project_fields(&result.to_string());
-                    if !project.is_empty() {
-                        return Ok((project, tier));
+                    let done = antigravity_project_fields(&result.to_string());
+                    if !done.project_id.is_empty() {
+                        account.project_id = done.project_id;
+                        account.tier_id = done.tier_id;
+                        if !done.plan_name.is_empty() {
+                            account.plan_name = done.plan_name;
+                        }
+                        return account;
                     }
                 }
             }
@@ -1228,16 +1381,26 @@ fn antigravity_onboard(access_token: &str) -> Result<(String, String), (String, 
         }
         std::thread::sleep(Duration::from_secs(2));
     }
-    Err((project_id, tier_id))
+    account
+}
+
+/// 開通回應中會用到的 Antigravity 帳號欄位。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AntigravityAccount {
+    project_id: String,
+    tier_id: String,
+    /// 方案的官方顯示名稱；回應沒有提供時為空字串
+    plan_name: String,
 }
 
 /// 由 Antigravity 回應取出專案識別碼與預設層級。
 /// `cloudaicompanionProject` 可能是字串或 `{id}` 物件；`allowedTiers` 中
-/// `isDefault` 為 true 者即預設層級（找不到時退回 `legacy-tier`）。
-fn antigravity_project_fields(body: &str) -> (String, String) {
+/// `isDefault` 為 true 者即預設層級（找不到時退回 `legacy-tier`）。方案名稱取自 `paidTier.name`，
+/// 沒有付費方案時取 `currentTier.name`（與官方 gemini-cli 的順序相同）。
+fn antigravity_project_fields(body: &str) -> AntigravityAccount {
     let parsed: Value = match serde_json::from_str(body) {
         Ok(value) => value,
-        Err(_) => return (String::new(), String::new()),
+        Err(_) => return AntigravityAccount::default(),
     };
     let project = match parsed.get("cloudaicompanionProject") {
         Some(Value::String(text)) => text.clone(),
@@ -1261,7 +1424,16 @@ fn antigravity_project_fields(body: &str) -> (String, String) {
         })
         .unwrap_or("legacy-tier")
         .to_string();
-    (project, tier)
+    let plan_name = ["paidTier", "currentTier"]
+        .iter()
+        .find_map(|key| parsed.get(key)?.get("name")?.as_str())
+        .map(|name| clean_label(name, MAX_PLAN_CHARS))
+        .unwrap_or_default();
+    AntigravityAccount {
+        project_id: project,
+        tier_id: tier,
+        plan_name,
+    }
 }
 
 /// 層級識別碼的空值退回。
@@ -1385,6 +1557,7 @@ fn refresh_gemini(credential: &GeminiCredential) -> Result<GeminiCredential, Ref
         expires_at,
         project_id: credential.project_id.clone(),
         tier_id: credential.tier_id.clone(),
+        plan_name: credential.plan_name.clone(),
     })
 }
 
@@ -1598,17 +1771,17 @@ fn fetch_gemini(data_dir: &Path) -> FetchOutcome {
         TokenState::Unavailable => return FetchOutcome::Err("暫時無法連線".to_string()),
     };
     if credential.project_id.is_empty() {
-        let (project, tier) =
-            antigravity_onboard(&credential.access_token).unwrap_or((String::new(), String::new()));
-        if !project.is_empty() {
-            credential.project_id = project;
-            credential.tier_id = tier;
+        let account = antigravity_onboard(&credential.access_token);
+        if !account.project_id.is_empty() {
+            credential.project_id = account.project_id;
+            credential.tier_id = account.tier_id;
+            credential.plan_name = account.plan_name;
             let _ = save_credential(data_dir, "ai-gemini", &credential);
         }
     }
     match request_gemini_usage(&credential.access_token, &credential.project_id) {
         UsageHttp::Ok(body) => match parse_antigravity_usage(&body) {
-            Some(snapshot) => FetchOutcome::Ok(snapshot),
+            Some(snapshot) => FetchOutcome::Ok(snapshot.with_plan(&credential.plan_name)),
             None => FetchOutcome::Err("用量回應無法解析".to_string()),
         },
         UsageHttp::Unauthorized => {
@@ -1618,7 +1791,9 @@ fn fetch_gemini(data_dir: &Path) -> FetchOutcome {
                     let _ = save_credential(data_dir, "ai-gemini", &fresh);
                     match request_gemini_usage(&fresh.access_token, &fresh.project_id) {
                         UsageHttp::Ok(body) => match parse_antigravity_usage(&body) {
-                            Some(snapshot) => FetchOutcome::Ok(snapshot),
+                            Some(snapshot) => {
+                                FetchOutcome::Ok(snapshot.with_plan(&credential.plan_name))
+                            }
                             None => FetchOutcome::Err("用量回應無法解析".to_string()),
                         },
                         UsageHttp::Unauthorized => {
@@ -1708,36 +1883,101 @@ fn number_field(obj: Option<&serde_json::Map<String, Value>>, key: &str, max: u6
         .map_or_else(String::new, |n| n.to_string())
 }
 
-/// 把 `ai-usage.json` 的內容轉成回寫給小工具的線路格式（只含狀態、百分比與時間）。
+/// 把 `ai-usage.json` 的內容轉成回寫給小工具的線路格式（只含狀態、名稱、百分比與時間）。
 ///
-/// 格式：`v1|<宿主狀態>|<更新時間>|<供應商>,<狀態>,<5h 已用>,<每週已用>,<5h 重置>,<每週重置>|…`；
-/// 缺少的欄位留空，狀態僅可能是 `ok` / `signed_out` / `error` / `unknown`。
+/// 格式：`v2|<宿主狀態>|<更新時間>|<供應商>;<狀態>;<方案>;<額度>;<額度>…|<供應商>…`，
+/// 每項額度是 `<群組>,<時段>,<已用百分比>,<重置時間>`：
+/// - 更新時間與重置時間是 Unix 秒；更新時間是最近一次**成功**取得用量的時間。
+/// - 時段是秒數、`credits`（帳戶點數）或空字串（官方沒有說明）。
+/// - 狀態僅可能是 `ok` / `signed_out` / `error` / `unknown`；缺少的欄位留空。
+/// - 方案與群組名稱已去除控制字元與所有分隔符號並限制長度（見 [`clean_label`]）。
+///
+/// 快取檔沒有額度清單（舊版寫入）時，由舊的 5 小時／每週兩欄換算，升級後不必等下一次同步。
 #[must_use]
 pub fn build_live_state(usage_json: &str, host_status: &str) -> String {
     let parsed: Option<Value> = serde_json::from_str(usage_json).ok();
     let obj = parsed.as_ref().and_then(Value::as_object);
     let mut out = format!(
-        "v1|{host_status}|{}",
+        "v2|{host_status}|{}",
         number_field(obj, "updated_at", u64::MAX)
     );
     for provider in PROVIDERS {
-        let status = obj
-            .and_then(|o| o.get(&format!("{provider}_status")))
-            .and_then(Value::as_str)
+        let text = |suffix: &str| {
+            obj.and_then(|o| o.get(&format!("{provider}_{suffix}")))
+                .and_then(Value::as_str)
+        };
+        let status = text("status")
             .filter(|s| matches!(*s, "ok" | "signed_out" | "error"))
             .unwrap_or("unknown");
-        let field =
-            |suffix: &str, max: u64| number_field(obj, &format!("{provider}_{suffix}"), max);
-        let _ = write!(
-            out,
-            "|{provider},{status},{},{},{},{}",
-            field("session", 100),
-            field("weekly", 100),
-            field("session_resets_at", u64::MAX),
-            field("weekly_resets_at", u64::MAX),
-        );
+        let plan = clean_label(text("plan").unwrap_or_default(), MAX_PLAN_CHARS);
+        let _ = write!(out, "|{provider};{status};{plan}");
+        // 未登入：不帶任何殘留的數值
+        if status == "signed_out" {
+            continue;
+        }
+        for quota in obj.map_or_else(Vec::new, |o| cached_quotas(o, provider)) {
+            let reset = quota.reset.map_or_else(String::new, |at| at.to_string());
+            let _ = write!(
+                out,
+                ";{},{},{},{reset}",
+                clean_label(&quota.group, MAX_GROUP_CHARS),
+                quota.window.token(),
+                quota.used,
+            );
+        }
     }
     out
+}
+
+/// 快取檔中一個供應商的額度；沒有清單時由舊版的固定兩欄換算。
+fn cached_quotas(cache: &serde_json::Map<String, Value>, provider: &str) -> Vec<Quota> {
+    let used_of = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_u64)
+            .filter(|used| *used <= 100)
+            .and_then(|used| u8::try_from(used).ok())
+    };
+    if let Some(list) = cache
+        .get(&format!("{provider}_quotas"))
+        .and_then(Value::as_array)
+    {
+        let text = |entry: &Value, key: &str| {
+            entry
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        return list
+            .iter()
+            .filter_map(|entry| {
+                Some(Quota {
+                    group: text(entry, "group"),
+                    window: Window::from_token(&text(entry, "window")),
+                    used: used_of(entry.get("used"))?,
+                    reset: entry.get("resets_at").and_then(Value::as_u64),
+                })
+            })
+            .take(MAX_QUOTAS)
+            .collect();
+    }
+    let first = if provider == "openrouter" {
+        Window::Credits
+    } else {
+        Window::Seconds(FIVE_HOURS)
+    };
+    [("session", first), ("weekly", Window::Seconds(ONE_WEEK))]
+        .into_iter()
+        .filter_map(|(key, window)| {
+            Some(Quota::plain(
+                window,
+                used_of(cache.get(&format!("{provider}_{key}")))?,
+                cache
+                    .get(&format!("{provider}_{key}_resets_at"))
+                    .and_then(Value::as_u64),
+            ))
+        })
+        .collect()
 }
 
 /// 最近一次同步的結果（`ai_live_state` 線路格式）；從未同步過時為 `None`。
@@ -1828,6 +2068,8 @@ fn revoke_codex_session(credential: &CodexCredential) {
 }
 
 /// 更新 `ai-usage.json` 快取中指定供應商的鍵（保留其他鍵）。
+///
+/// 更新失敗時只改狀態與錯誤說明：上一次的數值與更新時間都保留，重新啟動後仍能顯示為上次結果。
 fn update_cache(data_dir: &Path, provider: &str, outcome: &FetchOutcome) {
     let path = data_dir.join(CACHE_FILE);
     let mut cache: Value = std::fs::read_to_string(&path)
@@ -1837,44 +2079,68 @@ fn update_cache(data_dir: &Path, provider: &str, outcome: &FetchOutcome) {
     let Some(obj) = cache.as_object_mut() else {
         return;
     };
-    for key in [
-        format!("{provider}_status"),
-        format!("{provider}_session"),
-        format!("{provider}_weekly"),
-        format!("{provider}_session_resets_at"),
-        format!("{provider}_weekly_resets_at"),
-        format!("{provider}_error"),
-    ] {
-        obj.remove(&key);
+    let key = |suffix: &str| format!("{provider}_{suffix}");
+    obj.remove(&key("error"));
+    if !matches!(outcome, FetchOutcome::Err(_)) {
+        for suffix in [
+            "plan",
+            "quotas",
+            "session",
+            "weekly",
+            "session_resets_at",
+            "weekly_resets_at",
+        ] {
+            obj.remove(&key(suffix));
+        }
     }
     match outcome {
         FetchOutcome::SignedOut => {
-            obj.insert(format!("{provider}_status"), Value::from("signed_out"));
+            obj.insert(key("status"), Value::from("signed_out"));
         }
         FetchOutcome::Ok(snapshot) => {
-            obj.insert(format!("{provider}_status"), Value::from("ok"));
-            if let Some(used) = snapshot.session_used {
-                obj.insert(format!("{provider}_session"), Value::from(u64::from(used)));
+            obj.insert(key("status"), Value::from("ok"));
+            if let Some(plan) = &snapshot.plan {
+                obj.insert(key("plan"), Value::from(plan.as_str()));
             }
-            if let Some(weekly) = snapshot.weekly_used {
-                obj.insert(format!("{provider}_weekly"), Value::from(u64::from(weekly)));
+            let quotas: Vec<Value> = snapshot
+                .quotas
+                .iter()
+                .map(|quota| {
+                    serde_json::json!({
+                        "group": quota.group,
+                        "window": quota.window.token(),
+                        "used": quota.used,
+                        "resets_at": quota.reset,
+                    })
+                })
+                .collect();
+            obj.insert(key("quotas"), Value::from(quotas));
+            // 舊版 DeskKit 只讀這兩欄：降版後仍看得到用量
+            let find =
+                |wanted: fn(Window) -> bool| snapshot.quotas.iter().find(|q| wanted(q.window));
+            for (name, quota) in [
+                (
+                    "session",
+                    find(|w| matches!(w, Window::Credits | Window::Seconds(FIVE_HOURS | ONE_DAY))),
+                ),
+                ("weekly", find(|w| w == Window::Seconds(ONE_WEEK))),
+            ] {
+                let Some(quota) = quota else { continue };
+                obj.insert(key(name), Value::from(quota.used));
+                if let Some(reset) = quota.reset {
+                    obj.insert(key(&format!("{name}_resets_at")), Value::from(reset));
+                }
             }
-            if let Some(reset) = snapshot.session_reset {
-                obj.insert(format!("{provider}_session_resets_at"), Value::from(reset));
-            }
-            if let Some(reset) = snapshot.weekly_reset {
-                obj.insert(format!("{provider}_weekly_resets_at"), Value::from(reset));
-            }
+            obj.insert(
+                "updated_at".to_string(),
+                Value::from(u64::try_from(now_unix().max(0)).unwrap_or(0)),
+            );
         }
         FetchOutcome::Err(error) => {
-            obj.insert(format!("{provider}_status"), Value::from("error"));
-            obj.insert(format!("{provider}_error"), Value::from(error.as_str()));
+            obj.insert(key("status"), Value::from("error"));
+            obj.insert(key("error"), Value::from(error.as_str()));
         }
     }
-    obj.insert(
-        "updated_at".to_string(),
-        Value::from(u64::try_from(now_unix().max(0)).unwrap_or(0)),
-    );
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -1965,6 +2231,10 @@ pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<Liv
     let tx = tx.clone();
     spawn_job("ai-login", move || {
         let _guard = guard;
+        // 只有真的開始向官方網站取得時才回報「同步中」；被忙碌或節流擋下的要求不會走到這裡
+        if matches!(job, Job::Fetch(_)) {
+            publish(&tx, &widget_id, &data_dir, "syncing");
+        }
         let host_status = run_job(&job, &data_dir);
         publish(&tx, &widget_id, &data_dir, host_status);
     });
@@ -2409,27 +2679,122 @@ mod tests {
         );
     }
 
+    /// 舊版快取（固定兩欄、沒有額度清單）升級後直接可用；不認得的欄位與狀態不外流。
     #[test]
-    fn live_state_contains_only_status_numbers_and_times() {
+    fn live_state_reads_the_old_cache_layout() {
         let raw = r#"{
             "updated_at": 1767000000,
             "codex_status": "ok", "codex_session": 17, "codex_weekly": 63,
             "codex_session_resets_at": 1767322800,
-            "claude_status": "signed_out", "claude_session": 420,
+            "claude_status": "signed_out", "claude_session": 42,
+            "gemini_status": "error", "gemini_session": 420,
+            "openrouter_status": "ok", "openrouter_session": 26,
             "claude_error": "<script>", "cursor_session": 5
         }"#;
         assert_eq!(
             build_live_state(raw, "ok"),
-            "v1|ok|1767000000|codex,ok,17,63,1767322800,|claude,signed_out,,,,|gemini,unknown,,,,|openrouter,unknown,,,,"
+            "v2|ok|1767000000|codex;ok;;,18000,17,1767322800;,604800,63,|claude;signed_out;\
+             |gemini;error;|openrouter;ok;;,credits,26,"
         );
         assert_eq!(
             build_live_state("", "helper_missing"),
-            "v1|helper_missing||codex,unknown,,,,|claude,unknown,,,,|gemini,unknown,,,,|openrouter,unknown,,,,"
+            "v2|helper_missing||codex;unknown;|claude;unknown;|gemini;unknown;|openrouter;unknown;"
         );
         assert_eq!(
             build_live_state(r#"{"claude_status": "weird|,\n"}"#, "failed"),
-            "v1|failed||codex,unknown,,,,|claude,unknown,,,,|gemini,unknown,,,,|openrouter,unknown,,,,"
+            "v2|failed||codex;unknown;|claude;unknown;|gemini;unknown;|openrouter;unknown;"
         );
+    }
+
+    /// 名稱來自網路：分隔符號、控制字元、不可見字元與卡面標記都不得進入線路格式，長度有上限。
+    #[test]
+    fn hostile_labels_cannot_break_the_wire_format() {
+        let evil = "A|b;c,d=e\"[today]\n\r\t\u{0}\u{202e}\u{200b}x";
+        assert_eq!(clean_label(evil, 40), "A b c d e today x");
+        assert_eq!(clean_label(&"長".repeat(5_000), 24).chars().count(), 24);
+        assert_eq!(clean_label("|;,\n", 24), "");
+        assert_eq!(clean_label("abc def", 4), "abc");
+        let raw = serde_json::json!({
+            "gemini_status": "ok",
+            "gemini_plan": "Pro|codex;ok;;,18000,1,\nshow_codex = false",
+            "gemini_quotas": [
+                {"group": evil, "window": "18000|x", "used": 5, "resets_at": 9},
+                {"group": "G", "window": "604800", "used": 101},
+                {"group": "G", "window": "604800", "used": 7, "resets_at": "x"}
+            ]
+        })
+        .to_string();
+        let wire = build_live_state(&raw, "ok");
+        assert!(!wire.contains(['\n', '=', '[', '"']), "{wire}");
+        assert_eq!(wire.matches('|').count(), 6, "{wire}");
+        assert!(
+            wire.contains(
+                "|gemini;ok;Pro codex ok 18000 1 show_codex;A b c d e today x,,5,9;G,604800,7,|"
+            ),
+            "{wire}"
+        );
+        // 額度數量有上限
+        let many: Vec<Value> = (0..50)
+            .map(|i| serde_json::json!({"group": format!("G{i}"), "window": "", "used": 1}))
+            .collect();
+        let raw = serde_json::json!({"codex_status": "ok", "codex_quotas": many}).to_string();
+        assert_eq!(
+            build_live_state(&raw, "ok").matches(",1,").count(),
+            MAX_QUOTAS
+        );
+    }
+
+    /// 成功的結果寫入清單與舊版欄位；之後失敗只改狀態，登出則清除所有數值。
+    #[test]
+    fn cache_keeps_the_last_result_until_sign_out() {
+        let dir =
+            std::env::temp_dir().join(format!("deskkit-ai-login-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CACHE_FILE);
+        std::fs::write(
+            &path,
+            r#"{"updated_at": 5, "claude_status": "ok", "claude_session": 3, "note": "keep"}"#,
+        )
+        .unwrap();
+        let read = || std::fs::read_to_string(&path).unwrap();
+        // 升級後第一次更新就失敗：舊版欄位的數值與更新時間都還在
+        update_cache(&dir, "claude", &FetchOutcome::Err("離線".to_string()));
+        let wire = build_live_state(&read(), "failed");
+        assert!(wire.starts_with("v2|failed|5|"), "{wire}");
+        assert!(wire.contains("|claude;error;;,18000,3,|"), "{wire}");
+
+        let snapshot = UsageSnapshot {
+            plan: Some("ChatGPT Free".to_string()),
+            quotas: vec![Quota::plain(Window::Seconds(2_592_000), 40, Some(77))],
+        };
+        update_cache(&dir, "codex", &FetchOutcome::Ok(snapshot));
+        update_cache(&dir, "codex", &FetchOutcome::Err("離線".to_string()));
+        let wire = build_live_state(&read(), "failed");
+        assert!(
+            wire.contains("|codex;error;ChatGPT Free;,2592000,40,77|"),
+            "{wire}"
+        );
+
+        let weekly = UsageSnapshot {
+            plan: None,
+            quotas: vec![
+                Quota::plain(Window::Seconds(FIVE_HOURS), 1, None),
+                Quota::plain(Window::Seconds(ONE_WEEK), 2, Some(9)),
+            ],
+        };
+        update_cache(&dir, "claude", &FetchOutcome::Ok(weekly));
+        let cache: Value = serde_json::from_str(&read()).unwrap();
+        assert_eq!(cache["claude_session"], 1);
+        assert_eq!(cache["claude_weekly"], 2);
+        assert_eq!(cache["claude_weekly_resets_at"], 9);
+        assert_eq!(cache["note"], "keep");
+        assert!(cache["updated_at"].as_u64().unwrap() > 5);
+
+        update_cache(&dir, "codex", &FetchOutcome::SignedOut);
+        assert!(!read().contains("codex_quotas") && !read().contains("codex_plan"));
+        assert!(build_live_state(&read(), "ok").contains("|codex;signed_out;|"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2447,7 +2812,7 @@ mod tests {
         assert_eq!(
             last_live_state(&dir).as_deref(),
             Some(
-                "v1|ok|5|codex,ok,17,,,|claude,unknown,,,,|gemini,unknown,,,,|openrouter,unknown,,,,"
+                "v2|ok|5|codex;ok;;,18000,17,|claude;unknown;|gemini;unknown;|openrouter;unknown;"
             )
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -2489,14 +2854,16 @@ mod tests {
         assert!(rx.try_recv().is_err());
         // 無憑證：背景工作回報 signed_out，宿主狀態為 ok（不需要網路連線）
         assert!(handle("ai/fetch", &ctx, &tx));
+        let started = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(started.value.starts_with("v2|syncing|"));
         let update = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(update.widget_id, WIDGET_ID);
         assert_eq!(update.key, LIVE_KEY);
-        assert!(update.value.starts_with("v1|ok|"));
-        assert!(update.value.contains("codex,signed_out,,,,"));
-        assert!(update.value.contains("claude,signed_out,,,,"));
-        assert!(update.value.contains("gemini,signed_out,,,,"));
-        assert!(update.value.contains("openrouter,signed_out,,,,"));
+        assert!(update.value.starts_with("v2|ok|"));
+        assert!(update.value.contains("|codex;signed_out;"));
+        assert!(update.value.contains("|claude;signed_out;"));
+        assert!(update.value.contains("|gemini;signed_out;"));
+        assert!(update.value.contains("|openrouter;signed_out;"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2642,39 +3009,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn quota(seconds: u64, used: u8, reset: Option<u64>) -> Quota {
+        Quota::plain(Window::Seconds(seconds), used, reset)
+    }
+
+    /// 官方格式：`rate_limit` 是物件，內含 `primary_window` 與 `secondary_window`。
     #[test]
-    fn parse_wham_usage_maps_known_windows() {
+    fn parse_wham_usage_reads_the_official_object_layout() {
+        let plus = r#"{"plan_type": "plus", "rate_limit": {"allowed": true, "limit_reached": false,
+            "primary_window": {"used_percent": 17, "limit_window_seconds": 18000,
+                "reset_after_seconds": 60, "reset_at": 1767322800},
+            "secondary_window": {"used_percent": 63, "limit_window_seconds": 604800,
+                "reset_after_seconds": 60, "reset_at": 1767927600}}}"#;
+        assert_eq!(
+            parse_wham_usage(plus),
+            Some(UsageSnapshot {
+                plan: Some("ChatGPT Plus".to_string()),
+                quotas: vec![
+                    quota(18_000, 17, Some(1_767_322_800)),
+                    quota(604_800, 63, Some(1_767_927_600)),
+                ],
+            })
+        );
+        // 免費帳號只有一個月的時段
+        let free = r#"{"plan_type": "free", "rate_limit": {"primary_window":
+            {"used_percent": 0, "limit_window_seconds": 2592000, "reset_at": 1769500000},
+            "secondary_window": null}}"#;
+        assert_eq!(
+            parse_wham_usage(free),
+            Some(UsageSnapshot {
+                plan: Some("ChatGPT Free".to_string()),
+                quotas: vec![quota(2_592_000, 0, Some(1_769_500_000))],
+            })
+        );
+        // 不認得的方案代號不猜；沒有長度的時段仍保留
+        let odd = r#"{"plan_type": "hc_consumption", "rate_limit": {"primary_window":
+            {"used_percent": 140}}}"#;
+        assert_eq!(
+            parse_wham_usage(odd),
+            Some(UsageSnapshot {
+                plan: None,
+                quotas: vec![Quota::plain(Window::Unknown, 100, None)],
+            })
+        );
+        for unusable in [
+            "not json",
+            r#"{"usage": 1}"#,
+            r#"{"rate_limit": null}"#,
+            r#"{"plan_type": "free", "rate_limit": {"primary_window": {"used_percent": "x"}}}"#,
+        ] {
+            assert_eq!(parse_wham_usage(unusable), None, "{unusable}");
+        }
+    }
+
+    #[test]
+    fn parse_wham_usage_still_reads_the_array_layout() {
         let both = r#"{"rate_limit": [
             {"limit_window_seconds": 18000, "primary_window": {"used_percent": 17.0, "expires_at": 1767322800}},
-            {"limit_window_seconds": 604800, "primary_window": {"used_percent": 63.0, "expires_at": 1767927600}}
+            {"limit_window_seconds": 999},
+            {"limit_window_seconds": 604800, "primary_window": {"used_percent": 63.0}}
         ]}"#;
-        let snapshot = parse_wham_usage(both).unwrap();
-        assert_eq!(snapshot.session_used, Some(17));
-        assert_eq!(snapshot.weekly_used, Some(63));
-        assert_eq!(snapshot.session_reset, Some(1_767_322_800));
-        assert_eq!(snapshot.weekly_reset, Some(1_767_927_600));
-        // Team 計劃只有週間區間：5 小時區間留空
-        let team = r#"{"rate_limit": [
-            {"limit_window_seconds": 604800, "primary_window": {"used_percent": 9.0}}
-        ]}"#;
-        let snapshot = parse_wham_usage(team).unwrap();
-        assert_eq!(snapshot.session_used, None);
-        assert_eq!(snapshot.weekly_used, Some(9));
-        assert_eq!(snapshot.session_reset, None);
-        // 超過 100 的百分比收斂到 100
-        let over = r#"{"rate_limit": [
-            {"limit_window_seconds": 18000, "primary_window": {"used_percent": 140.0}}
-        ]}"#;
-        assert_eq!(parse_wham_usage(over).unwrap().session_used, Some(100));
-        // 只有無法辨識的區間、非 JSON 回應、缺少 rate_limit：None
         assert_eq!(
-            parse_wham_usage(
-                r#"{"rate_limit": [{"limit_window_seconds": 999, "primary_window": {"used_percent": 1.0}}]}"#
-            ),
-            None
+            parse_wham_usage(both).unwrap().quotas,
+            [
+                quota(18_000, 17, Some(1_767_322_800)),
+                quota(604_800, 63, None)
+            ]
         );
-        assert_eq!(parse_wham_usage("not json"), None);
-        assert_eq!(parse_wham_usage(r#"{"usage": 1}"#), None);
     }
 
     #[test]
@@ -2685,19 +3086,30 @@ mod tests {
             {"kind": "weekly_scoped", "percent": 99}
         ]}"#;
         let snapshot = parse_claude_usage(limits).unwrap();
-        assert_eq!(snapshot.session_used, Some(17));
-        // weekly_scoped 不得覆寫 weekly_all
-        assert_eq!(snapshot.weekly_used, Some(63));
+        assert_eq!(snapshot.plan, None);
+        // weekly_scoped 不列入，也不覆寫 weekly_all
         assert_eq!(
-            snapshot.session_reset,
-            Some(parse_iso8601_unix("2026-07-06T10:59:59Z").unwrap())
+            snapshot.quotas,
+            [
+                quota(18_000, 17, parse_iso8601_unix("2026-07-06T10:59:59Z")),
+                quota(604_800, 63, parse_iso8601_unix("2026-07-13T10:59:59Z")),
+            ]
         );
         // 舊版結構：five_hour／seven_day
         let legacy = r#"{"five_hour": {"utilization": 17.0, "resets_at": "2026-07-06T10:59:59Z"}, "seven_day": {"utilization": 63.0}}"#;
-        let snapshot = parse_claude_usage(legacy).unwrap();
-        assert_eq!(snapshot.session_used, Some(17));
-        assert_eq!(snapshot.weekly_used, Some(63));
-        assert_eq!(snapshot.weekly_reset, None);
+        assert_eq!(
+            parse_claude_usage(legacy).unwrap().quotas,
+            [
+                quota(18_000, 17, parse_iso8601_unix("2026-07-06T10:59:59Z")),
+                quota(604_800, 63, None),
+            ]
+        );
+        // 只有每週
+        let weekly = r#"{"five_hour": null, "seven_day": {"utilization": 5}}"#;
+        assert_eq!(
+            parse_claude_usage(weekly).unwrap().quotas,
+            [quota(604_800, 5, None)]
+        );
         assert_eq!(parse_claude_usage("{}"), None);
         assert_eq!(parse_claude_usage("not json"), None);
     }
@@ -2840,49 +3252,83 @@ mod tests {
     }
 
     #[test]
-    fn parse_antigravity_usage_maps_buckets() {
-        let body = r#"{
-            "groups": [{
-                "buckets": [
-                    {"bucketId": "claude-5h", "displayName": "Claude 5 hour",
-                     "window": "5h", "remainingFraction": 0.7, "resetTime": 1767322800000},
-                    {"bucketId": "gemini-weekly", "displayName": "Gemini Weekly",
-                     "window": "weekly", "remainingFraction": 0.4,
-                     "resetTime": "2026-12-21T00:00:00Z"},
-                    {"bucketId": "other-weekly", "displayName": "Other Weekly",
-                     "window": "weekly", "remainingFraction": 1.0, "disabled": true}
-                ]
-            }, {
-                "buckets": [
-                    {"bucketId": "dup-5h", "displayName": "Dup", "window": "5h",
-                     "remainingFraction": 0.1}
-                ]
-            }]
-        }"#;
+    fn parse_antigravity_usage_keeps_every_group() {
+        let body = r#"{"groups": [
+            {"displayName": "Gemini Models", "buckets": [
+                {"bucketId": "gemini-weekly", "displayName": "Weekly Limit", "window": "weekly",
+                 "remainingFraction": 1, "resetTime": "2026-12-21T00:00:00Z"},
+                {"bucketId": "gemini-5h", "displayName": "Five Hour Limit", "window": "5h",
+                 "remainingFraction": 0.7, "resetTime": 1767322800000}]},
+            {"displayName": "Claude and GPT models", "buckets": [
+                {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 0.4},
+                {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 0.1},
+                {"bucketId": "3p-5h-dup", "window": "5h", "remainingFraction": 0.9}]}
+        ]}"#;
+        let named = |group: &str, seconds, used, reset| Quota {
+            group: group.to_string(),
+            ..quota(seconds, used, reset)
+        };
         let snapshot = parse_antigravity_usage(body).unwrap();
-        assert_eq!(snapshot.session_used, Some(30));
-        assert_eq!(snapshot.session_reset, Some(1_767_322_800));
-        assert_eq!(snapshot.weekly_used, Some(60));
         assert_eq!(
-            snapshot.weekly_reset,
-            parse_iso8601_unix("2026-12-21T00:00:00Z")
+            snapshot.quotas,
+            [
+                named(
+                    "Gemini",
+                    604_800,
+                    0,
+                    parse_iso8601_unix("2026-12-21T00:00:00Z")
+                ),
+                named("Gemini", 18_000, 30, Some(1_767_322_800)),
+                named("Claude/GPT", 604_800, 60, None),
+                named("Claude/GPT", 18_000, 90, None),
+            ]
         );
-        // quotaSummary 包裝格式也接受
+        // quotaSummary 包裝格式也接受；方案名稱另外補上
         let wrapped = format!(r#"{{"quotaSummary":{body}}}"#);
-        assert_eq!(parse_antigravity_usage(&wrapped), Some(snapshot));
-        // 完全沒有已知桶：None
-        assert!(
-            parse_antigravity_usage(
-                r#"{"groups":[{"buckets":[{"window":"monthly","remainingFraction":0.5}]}]}"#
-            )
-            .is_none()
+        assert_eq!(parse_antigravity_usage(&wrapped), Some(snapshot.clone()));
+        assert_eq!(snapshot.clone().with_plan("").plan, None);
+        assert_eq!(
+            snapshot.with_plan("Google AI Pro").plan.as_deref(),
+            Some("Google AI Pro")
+        );
+    }
+
+    #[test]
+    fn parse_antigravity_usage_labels_odd_buckets() {
+        // 群組沒有名稱：由桶的名稱判斷；停用的每週桶跳過
+        let body = r#"{"groups": [{"buckets": [
+            {"bucketId": "claude-5h", "displayName": "Claude 5 hour", "remainingFraction": 0.7},
+            {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.4},
+            {"bucketId": "other-weekly", "window": "weekly", "remainingFraction": 1.0, "disabled": true}
+        ]}, {"displayName": "Images|;\u202e and video", "buckets": [
+            {"window": "monthly", "remainingFraction": 0.5},
+            {"window": "yearly", "remainingFraction": 0.5},
+            {"window": "5h"}
+        ]}]}"#;
+        let found: Vec<(String, Window, u8)> = parse_antigravity_usage(body)
+            .unwrap()
+            .quotas
+            .into_iter()
+            .map(|q| (q.group, q.window, q.used))
+            .collect();
+        let row = |group: &str, window, used| (group.to_string(), window, used);
+        assert_eq!(
+            found,
+            [
+                row("Claude", Window::Seconds(FIVE_HOURS), 30),
+                row("Gemini", Window::Seconds(ONE_WEEK), 60),
+                row("Images and video", Window::Seconds(ONE_MONTH), 50),
+                row("Images and video", Window::Unknown, 50),
+            ]
         );
         assert!(parse_antigravity_usage("{}").is_none());
-        // 停用的 session 桶視為耗盡（100%）
-        let disabled_session = r#"{"groups":[{"buckets":[{"window":"5h","disabled":true}]}]}"#;
-        let snapshot = parse_antigravity_usage(disabled_session).unwrap();
-        assert_eq!(snapshot.session_used, Some(100));
-        assert_eq!(snapshot.session_reset, None);
+        assert!(parse_antigravity_usage(r#"{"groups":[]}"#).is_none());
+        // 停用的 5 小時桶視為耗盡（100%）
+        let disabled = r#"{"groups":[{"buckets":[{"window":"5h","disabled":true}]}]}"#;
+        assert_eq!(
+            parse_antigravity_usage(disabled).unwrap().quotas,
+            [quota(FIVE_HOURS, 100, None)]
+        );
     }
 
     #[test]
@@ -2912,10 +3358,7 @@ mod tests {
         let credits =
             parse_openrouter_credits(r#"{"data":{"total_credits":100.0,"total_usage":25.5}}"#)
                 .unwrap();
-        assert_eq!(credits.session_used, Some(26));
-        assert_eq!(credits.weekly_used, None);
-        assert_eq!(credits.session_reset, None);
-        assert_eq!(credits.weekly_reset, None);
+        assert_eq!(credits.quotas, [Quota::plain(Window::Credits, 26, None)]);
         // 點數為零或欄位缺失：None
         assert!(
             parse_openrouter_credits(r#"{"data":{"total_credits":0,"total_usage":5}}"#).is_none()
@@ -2928,40 +3371,53 @@ mod tests {
                "resets_at":"2026-12-31T00:00:00Z"}}}"#,
         )
         .unwrap();
-        assert_eq!(key.session_used, Some(25));
         assert_eq!(
-            key.session_reset,
-            parse_iso8601_unix("2026-12-31T00:00:00Z")
+            key.quotas,
+            [Quota::plain(
+                Window::Credits,
+                25,
+                parse_iso8601_unix("2026-12-31T00:00:00Z")
+            )]
         );
         // 沒有 data 包裝時讀取頂層
         let top = parse_openrouter_key(r#"{"effective_budget":{"limit_usd":10,"spend_usd":10}}"#)
             .unwrap();
-        assert_eq!(top.session_used, Some(100));
+        assert_eq!(top.quotas[0].used, 100);
         assert!(parse_openrouter_key(r#"{"data":{}}"#).is_none());
     }
 
     #[test]
     fn antigravity_project_fields_and_tier_fallback() {
         // 字串形式的專案識別碼＋isDefault 層級
-        let (project, tier) = antigravity_project_fields(
+        let account = antigravity_project_fields(
             r#"{"cloudaicompanionProject":"proj-1",
                 "allowedTiers":[{"id":"free","isDefault":false},{"id":"std","isDefault":true}]}"#,
         );
-        assert_eq!(project, "proj-1");
-        assert_eq!(tier, "std");
+        assert_eq!(account.project_id, "proj-1");
+        assert_eq!(account.tier_id, "std");
         // {id} 物件形式；沒有 allowedTiers 時退回 legacy-tier
-        let (project, tier) =
-            antigravity_project_fields(r#"{"cloudaicompanionProject":{"id":"proj-2"}}"#);
-        assert_eq!(project, "proj-2");
-        assert_eq!(tier, "legacy-tier");
+        let account = antigravity_project_fields(r#"{"cloudaicompanionProject":{"id":"proj-2"}}"#);
+        assert_eq!(account.project_id, "proj-2");
+        assert_eq!(account.tier_id, "legacy-tier");
         // 完全沒有專案：空字串＋legacy-tier
-        let (project, tier) = antigravity_project_fields("{}");
-        assert_eq!(project, "");
-        assert_eq!(tier, "legacy-tier");
+        let account = antigravity_project_fields("{}");
+        assert_eq!(account.project_id, "");
+        assert_eq!(account.tier_id, "legacy-tier");
         // 無法解析：皆空字串
-        let (project, tier) = antigravity_project_fields("not json");
-        assert_eq!(project, "");
-        assert_eq!(tier, "");
+        let account = antigravity_project_fields("not json");
+        assert_eq!(account.project_id, "");
+        assert_eq!(account.tier_id, "");
+        // 方案名稱：付費方案優先，其次目前層級；沒有就留空
+        let plan = |body: &str| antigravity_project_fields(body).plan_name;
+        assert_eq!(
+            plan(r#"{"currentTier":{"name":"Free"},"paidTier":{"name":"Google AI Pro"}}"#),
+            "Google AI Pro"
+        );
+        assert_eq!(
+            plan(r#"{"currentTier":{"name":"Free"},"paidTier":null}"#),
+            "Free"
+        );
+        assert_eq!(plan(r#"{"currentTier":{"id":"free-tier"}}"#), "");
         // 層級空值退回
         assert_eq!(tier_id_or_default(""), "legacy-tier");
         assert_eq!(tier_id_or_default("std"), "std");
@@ -3048,6 +3504,13 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<ClaudeCredential>(&text).unwrap(),
             claude
+        );
+        // 舊版 Antigravity 憑證沒有方案名稱：仍可使用
+        let legacy = r#"{"access_token":"a","refresh_token":"r","expires_at":1,"project_id":"p","tier_id":"t"}"#;
+        let parsed = serde_json::from_str::<GeminiCredential>(legacy).unwrap();
+        assert_eq!(
+            (parsed.project_id.as_str(), parsed.plan_name.as_str()),
+            ("p", "")
         );
     }
 }

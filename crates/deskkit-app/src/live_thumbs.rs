@@ -391,11 +391,12 @@ fn matching_desktop<'a>(
         })
 }
 
-/// AI 用量的狀態中，各服務是否有任何一個符合 `wanted`（`v1|<宿主狀態>|<時間>|<服務>,<狀態>,…`）。
+/// AI 用量的狀態中，各服務是否有任何一個符合 `wanted`（`v2|<宿主狀態>|<時間>|<服務>;<狀態>;…`；
+/// 舊版 `v1` 以逗號分欄）。
 fn ai_any_status(wire: &str, wanted: &[&str]) -> bool {
     wire.split('|')
         .skip(3)
-        .filter_map(|entry| entry.split(',').nth(1))
+        .filter_map(|entry| entry.split([';', ',']).nth(1))
         .any(|status| wanted.contains(&status))
 }
 
@@ -416,8 +417,8 @@ fn ai_state(desktop: Option<&String>, local: &LocalState) -> String {
                 "signed_out"
             };
             let providers = ["codex", "claude", "gemini", "openrouter"]
-                .map(|provider| format!("{provider},{status},,,,"));
-            format!("v1|ok||{}", providers.join("|"))
+                .map(|provider| format!("{provider};{status};"));
+            format!("v2|ok||{}", providers.join("|"))
         })
 }
 
@@ -1190,24 +1191,31 @@ mod tests {
         };
         // 任一服務有結果，或明確未登入：照桌面上的狀態
         for wire in [
+            "v2|ok|1|codex;ok;Plus;,18000,10,1;,604800,20,2|claude;signed_out;",
+            "v2|ok|1|codex;error;",
+            "v2|ok|1|codex;signed_out;|claude;signed_out;",
+            // 舊版格式仍可讀
             "v1|ok|1|codex,ok,10,20,1,2|claude,signed_out,,,,",
-            "v1|ok|1|codex,error,,,,",
-            "v1|ok|1|codex,signed_out,,,,|claude,signed_out,,,,",
         ] {
             assert_eq!(build(Some(wire), &nobody), wire);
         }
         // 桌面上沒有 AI 小工具：只看得出有沒有登入，沒有任何數值
         for (local, status) in [(&nobody, "signed_out"), (&signed_in, "unknown")] {
             let wire = build(None, local);
-            assert_eq!(wire.matches(&format!(",{status},,,,")).count(), 4, "{wire}");
+            assert_eq!(
+                wire,
+                format!(
+                    "v2|ok||codex;{status};|claude;{status};|gemini;{status};|openrouter;{status};"
+                )
+            );
         }
         // 桌面上沒有，或桌面上的還沒同步過：用最近一次同步的結果
-        let last = "v1|ok|1|codex,ok,17,63,,|claude,unknown,,,,";
+        let last = "v2|ok|1|codex;ok;;,18000,17,;,604800,63,|claude;unknown;";
         let local = LocalState {
             ai_state: Some(last.to_string()),
             ..LocalState::default()
         };
-        let waiting = "v1|ok||codex,unknown,,,,|claude,unknown,,,,";
+        let waiting = "v2|ok||codex;unknown;|claude;unknown;";
         for desktop in [None, Some(waiting)] {
             assert_eq!(build(desktop, &local), last);
         }

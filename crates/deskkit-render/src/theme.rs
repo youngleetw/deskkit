@@ -53,6 +53,10 @@ pub(crate) struct ThemePalette {
     pub danger: ColorRgba,
     /// 紫色（Apple System Purple）
     pub purple: ColorRgba,
+    /// 珊瑚／陶土色
+    pub coral: ColorRgba,
+    /// 藍綠色
+    pub teal: ColorRgba,
     /// 是否為系統高對比模式（進度條改以實線外框軌道取代雙飽和實心色）
     pub high_contrast: bool,
     /// 動態全玻璃（低不透明度）模式下的文字輕量對比微陰影強度（`0.0` = 停用，高對比恆為 `0.0`）
@@ -96,6 +100,8 @@ impl ThemePalette {
                 warning: ColorRgba::new(1.0, 0.584, 0.0, 1.0),
                 danger: ColorRgba::new(1.0, 0.231, 0.188, 1.0),
                 purple: ColorRgba::new(0.686, 0.322, 0.871, 1.0),
+                coral: ColorRgba::new(0.82, 0.42, 0.29, 1.0),
+                teal: ColorRgba::new(0.06, 0.56, 0.46, 1.0),
                 high_contrast: false,
                 text_shadow_alpha: 0.0,
             },
@@ -125,6 +131,8 @@ impl ThemePalette {
                 warning: ColorRgba::new(1.0, 0.624, 0.039, 1.0),
                 danger: ColorRgba::new(1.0, 0.271, 0.227, 1.0),
                 purple: ColorRgba::new(0.749, 0.353, 0.949, 1.0),
+                coral: ColorRgba::new(0.851, 0.467, 0.341, 1.0),
+                teal: ColorRgba::new(0.29, 0.64, 0.53, 1.0),
                 high_contrast: false,
                 text_shadow_alpha: 0.0,
             },
@@ -154,6 +162,8 @@ impl ThemePalette {
                     warning: ColorRgba::new(0.99, 0.90, 0.72, 0.94),
                     danger: ColorRgba::new(0.99, 0.76, 0.76, 0.94),
                     purple: ColorRgba::new(0.90, 0.80, 0.99, 0.94),
+                    coral: ColorRgba::new(0.99, 0.82, 0.74, 0.94),
+                    teal: ColorRgba::new(0.76, 0.95, 0.90, 0.94),
                     high_contrast: false,
                     text_shadow_alpha: 0.0,
                 }
@@ -198,6 +208,8 @@ impl ThemePalette {
             warning: sys.hot_light,
             danger: sys.hot_light,
             purple: sys.highlight,
+            coral: sys.highlight,
+            teal: sys.highlight,
             high_contrast: true,
             text_shadow_alpha: 0.0,
         }
@@ -215,6 +227,8 @@ impl ThemePalette {
             SemanticColor::Danger => self.danger,
             SemanticColor::Tertiary => self.text_tertiary,
             SemanticColor::Purple => self.purple,
+            SemanticColor::Coral => self.coral,
+            SemanticColor::Teal => self.teal,
         }
     }
 
@@ -235,6 +249,8 @@ impl ThemePalette {
             SemanticColor::Warning => (0.62, 0.62, 0.60),
             SemanticColor::Danger => (0.84, 0.30, 0.45),
             SemanticColor::Purple => (0.78, 0.78, 0.78),
+            SemanticColor::Coral => (0.80, 0.80, 0.80),
+            SemanticColor::Teal => (0.86, 0.86, 0.86),
             _ => return base,
         };
         ColorRgba::new(base.r * r, base.g * g, base.b * b, base.a)
@@ -556,6 +572,8 @@ impl ThemePalette {
                     self.warning = ColorRgba::new(0.84, 0.45, 0.0, 1.0);
                     self.danger = ColorRgba::new(0.86, 0.16, 0.14, 1.0);
                     self.purple = ColorRgba::new(0.54, 0.24, 0.72, 1.0);
+                    self.coral = ColorRgba::new(0.74, 0.34, 0.21, 1.0);
+                    self.teal = ColorRgba::new(0.04, 0.48, 0.40, 1.0);
                     self.text_shadow_alpha = 0.0;
                 } else {
                     self.text_primary = white_ink;
@@ -630,6 +648,8 @@ impl ThemePalette {
             warning: desat(self.warning, 0.72),
             danger: desat(self.danger, 0.74),
             purple: desat(self.purple, 0.72),
+            coral: desat(self.coral, 0.72),
+            teal: desat(self.teal, 0.72),
             ..self
         }
     }
@@ -921,6 +941,31 @@ mod tests {
             dark.resolve_text_semantic(SemanticColor::Warning),
             dark.resolve_semantic(SemanticColor::Warning)
         );
+    }
+
+    /// 珊瑚與藍綠：圖形對卡面至少 3:1，淺色卡面的文字至少 4.5:1，高對比直接用系統選取色。
+    #[test]
+    fn coral_and_teal_stay_legible_in_every_theme() {
+        let colors = [SemanticColor::Coral, SemanticColor::Teal];
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Tinted] {
+            let pal = ThemePalette::for_mode(mode);
+            let card = pal.surface_bg_fallback;
+            for color in colors {
+                let ratio = wcag_contrast_ratio(pal.resolve_semantic(color), card);
+                assert!(ratio >= 3.0, "{mode:?} {color:?}: {ratio}");
+                let ratio = wcag_contrast_ratio(pal.resolve_text_semantic(color), card);
+                assert!(ratio >= 4.5, "{mode:?} {color:?} 文字: {ratio}");
+            }
+        }
+        for sys in [
+            HighContrastPalette::high_contrast_black(),
+            HighContrastPalette::high_contrast_white(),
+        ] {
+            let pal = ThemePalette::high_contrast_from(&sys);
+            for color in colors {
+                assert_eq!(pal.resolve_semantic(color), sys.highlight);
+            }
+        }
     }
 
     /// 主題 × 材質 × 邊框 × 強調色 × 色票 × 不透明度的所有組合。

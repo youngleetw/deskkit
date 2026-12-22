@@ -25,6 +25,10 @@ interface types {
         danger,
         tertiary,
         purple,
+        /// 珊瑚／陶土色（分類用色，沒有狀態含意）
+        coral,
+        /// 藍綠色（分類用色，沒有狀態含意）
+        teal,
     }
 
     enum align-mode {
@@ -99,6 +103,7 @@ interface types {
         minimal-face: bool,
     }
 
+    /// 區間條；`end` 為 0 且起訖同色時是單色的細比例條（由左填到 `start`，底軌為同色系淡色）
     record range-bar-props {
         /// 區間起點比例 (0.0..=1.0)
         start: f32,

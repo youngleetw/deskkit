@@ -459,20 +459,6 @@ impl PreviewThumbnails {
     }
 }
 
-/// 全部服務都登入後的 AI 用量（開發用示意資料；格式見 `widget-ai-usage` 的 `apply_live_state`）。
-fn ai_all_signed_in(now_ms: u64) -> String {
-    let now = now_ms / 1_000;
-    let (session, weekly) = (now + 2 * 3_600 + 6 * 60, now + 3 * 86_400 + 11 * 3_600);
-    format!(
-        "v1|ok|{now}|codex,ok,42,29,{session},{weekly}|claude,ok,18,36,{},{}\
-         |gemini,ok,63,51,{},{}|openrouter,ok,26,,,",
-        session + 35 * 60,
-        weekly + 86_400,
-        session + 80 * 60,
-        weekly + 2 * 86_400,
-    )
-}
-
 fn feed_demo(
     instance: &mut DemoInstance,
     pkg: &InstalledWidgetPackage,
@@ -502,10 +488,9 @@ fn feed_demo(
     );
     // 一般示意資料（與版面稽核共用）刻意混入尚未登入的服務；展示架上要是全部登入後的完整樣子
     if pkg.id() == crate::live_thumbs::AI_USAGE_ID {
-        let wire = ai_all_signed_in(DEMO_NOW_MS);
         let _ = instance
             .sandbox
-            .on_config_changed(&format!("{} = {wire}", crate::live_thumbs::AI_STATE_KEY));
+            .on_config_changed(&crate::audit_samples::ai_all_signed_in(DEMO_NOW_MS));
         let _ = instance.sandbox.on_wakeup(DEMO_NOW_MS);
     }
 }
