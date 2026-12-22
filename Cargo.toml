@@ -32,6 +32,12 @@ members = [
     "widgets/widget-countdown",
     "widgets/widget-time-progress",
     "widgets/widget-launcher",
+    "widgets/widget-system-monitor",
+    "widgets/widget-io-network",
+    "widgets/widget-power",
+    "widgets/widget-time",
+    "widgets/widget-focus",
+    "widgets/widget-media",
 ]
 
 [workspace.package]

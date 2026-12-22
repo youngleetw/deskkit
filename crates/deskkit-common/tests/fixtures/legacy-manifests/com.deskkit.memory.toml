@@ -1,0 +1,52 @@
+[widget]
+id = "com.deskkit.memory"
+name = "記憶體"
+version = "0.1.0"
+min_host_version = "0.7.0"
+wit_version = "0.6.0"
+sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
+default_size = "small_2x2"
+description = "一眼看出記憶體還夠不夠：使用率、可用量、已認可與系統快取"
+author = "DeskKit Official"
+accent_color = "#BF5AF2"
+category = "system"
+family = "hardware-performance"
+variant = "memory"
+
+[permissions]
+telemetry = ["memory.summary", "memory.detail"]
+network_http = []
+filesystem = "none"
+
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 2000
+
+[[config]]
+key = "display_style"
+label = "顯示風格"
+description = "圓環看佔比、進度條最精簡、走勢看變化"
+type = "choice"
+default = "ring"
+
+[[config.options]]
+value = "ring"
+label = "圓環"
+
+[[config.options]]
+value = "bar"
+label = "數字與進度條"
+
+[[config.options]]
+value = "trend"
+label = "30 分鐘走勢"
+
+[[config]]
+key = "high_threshold"
+label = "高用量提醒（%）"
+description = "使用率達到這個比例時改用提醒色"
+type = "number"
+default = "85"
+min = 50
+max = 99
+step = 5

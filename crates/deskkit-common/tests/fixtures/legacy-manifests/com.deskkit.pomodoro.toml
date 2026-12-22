@@ -1,0 +1,87 @@
+[widget]
+id = "com.deskkit.pomodoro"
+name = "專注番茄鐘"
+version = "0.2.0"
+# 需要 WIT 0.2.1（通知）：v0.6.0 是第一個內含它的版本，更早的 DeskKit 依 wit_version 拒絕載入。
+min_host_version = "0.7.0"
+wit_version = "0.6.0"
+sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
+default_size = "medium_4x2"
+description = "專注與休息的倒數計時"
+author = "DeskKit Official"
+accent_color = "#FF453A"
+category = "time"
+family = "focus-tasks"
+variant = "pomodoro"
+
+[permissions]
+telemetry = []
+network_http = []
+filesystem = "none"
+notifications = true
+notifications_usage = "專注或休息結束時提醒你"
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 1000
+
+[[config]]
+key = "phase"
+label = "目前階段"
+description = "切換後會從這個階段的完整時間重新倒數"
+type = "choice"
+default = "work"
+
+[[config.options]]
+value = "work"
+label = "專注 25 分鐘"
+
+[[config.options]]
+value = "short_break"
+label = "短休息 5 分鐘"
+
+[[config.options]]
+value = "long_break"
+label = "長休息 15 分鐘"
+
+[[config]]
+key = "work_minutes"
+label = "專注時間（分鐘）"
+description = "每次專注要倒數幾分鐘（預設 25 分鐘）"
+type = "number"
+default = "25"
+min = 10
+max = 60
+step = 5
+
+[[config]]
+key = "display_style"
+label = "顯示風格"
+description = "圓環焦點、極簡進度條或專注控制台"
+type = "choice"
+default = "ring_focus"
+
+[[config.options]]
+value = "ring_focus"
+label = "圓環焦點"
+
+[[config.options]]
+value = "bar_minimal"
+label = "極簡進度條"
+
+[[config.options]]
+value = "dashboard"
+label = "專注控制台"
+
+[[actions]]
+id = "switch_phase"
+mirrors_setting = "phase"
+label = "切換專注／休息階段"
+button_label = "切換"
+description = "在專注、短休息與長休息之間循環切換"
+
+[[actions]]
+id = "reset"
+label = "重置目前計時"
+button_label = "重置"
+description = "停止計時，回到這個階段的完整時間"

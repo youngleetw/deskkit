@@ -33,6 +33,7 @@ mod scenes;
 mod smart_stack;
 mod stack_desktop;
 mod stack_ops;
+mod style_matrix;
 mod thumb_bench;
 mod thumb_disk_cache;
 mod thumbnails;
@@ -64,9 +65,9 @@ use deskkit_common::widget_config::{
     LoadedWidgetConfig, load_instance_config_state, save_user_edited_widget_config_with_cipher,
 };
 use deskkit_common::{
-    CARD_SHADOW_OUTSET_DIP, ConfigFieldType, FlatUiNode, HOST_ACTION_SCHEME, MaskedTelemetryBatch,
-    MediaSnapshot, RefreshMode, ThemeMode, WidgetManifest, WidgetSize, WidgetToneConfig,
-    WirelessDeviceBattery, WirelessDeviceKind, build_consent_summary,
+    CARD_SHADOW_OUTSET_DIP, FlatUiNode, HOST_ACTION_SCHEME, MaskedTelemetryBatch, MediaSnapshot,
+    RefreshMode, ThemeMode, WidgetManifest, WidgetSize, WidgetToneConfig, WirelessDeviceBattery,
+    WirelessDeviceKind, build_consent_summary,
 };
 use deskkit_connect::LiveUpdate;
 use deskkit_desktop::{
@@ -531,6 +532,8 @@ struct CliOptions {
     log_file: Option<PathBuf>,
     render_preview_dir: Option<PathBuf>,
     audit_layout: bool,
+    /// `--audit-strict`：字級過小與走勢圖抖動也讓 `--audit-layout` 失敗
+    audit_strict: bool,
     audit_png_dir: Option<PathBuf>,
     open_manager: bool,
     /// `--quit`：請正在執行的實例正常結束並等待它結束（安裝／解除安裝腳本使用）
@@ -610,6 +613,7 @@ impl CliOptions {
             log_file: None,
             render_preview_dir: None,
             audit_layout: false,
+            audit_strict: false,
             audit_png_dir: None,
             open_manager: false,
             quit: false,
@@ -670,6 +674,7 @@ impl CliOptions {
                 apply_update::AFTER_UPDATE_ARG => opts.apply.after_update = true,
                 apply_update::EXIT_WHEN_READY_ARG => opts.apply.exit_when_ready = true,
                 crash_recovery::RESTARTED_ARG => opts.restarted = true,
+                "--audit-strict" => opts.audit_strict = true,
                 "--audit-layout" => {
                     opts.audit_layout = true;
                     if let Some(dir) = args.get(i + 1).filter(|a| !a.starts_with('-')) {
@@ -1815,6 +1820,7 @@ fn print_usage() {
     println!(
         "      --audit-layout [目錄]   稽核顯示器適配與所有小工具版面（給目錄時另輸出各縮放比 PNG）"
     );
+    println!("      --audit-strict          搭配 --audit-layout：字級過小與走勢圖抖動也視為失敗");
     println!(
         "      --text-scale <百分比>   搭配 --audit-layout：另外稽核管理中心在此 Windows 文字大小（100–225，預設 150）"
     );
@@ -7329,62 +7335,55 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
         }
 
         // 每個「顯示風格」選項 × 全部支援尺寸（基準主題、帶自模糊桌布），供逐一檢視各種樣式組合
-        for field in pkg.manifest.config.iter().filter(|f| {
-            f.field_type == ConfigFieldType::Choice
-                && matches!(
-                    f.key.as_str(),
-                    "display_style" | "chart_style" | "view_mode"
-                )
-        }) {
-            for option in field.options.iter().filter(|o| o.value != field.default) {
-                let mut styled = preview_config.clone();
-                styled.insert(field.key.clone(), option.value.clone());
-                let _ = sandbox.on_config_changed(&serialize_config_kv(&styled));
-                let _ = sandbox.on_wakeup(now_ms + 1_000);
-                for (slot, size) in pkg.manifest.widget.sizes.iter().enumerate() {
-                    let (w_dip, h_dip) = size.dip_dimensions();
-                    let (nodes, _) = sandbox.on_render(ComponentFrameContext {
-                        size: *size,
-                        width_dip: w_dip,
-                        height_dip: h_dip,
-                        dpi_scale: 1.5,
-                        theme: preview_base_theme,
-                        accent_rgba: 0x0A84_FFFF,
-                        timestamp_ms: now_ms,
-                    })?;
-                    let packet = RenderPacket {
-                        width_dip: w_dip,
-                        height_dip: h_dip,
-                        dpi_scale: 1.5,
-                        theme: preview_base_theme,
-                        screen_origin_px: (
-                            160 + i32::try_from((pkg_index * 7 + slot * 3) % 9).unwrap_or(0) * 190,
-                            120 + i32::try_from((pkg_index * 5 + slot) % 4).unwrap_or(0) * 170,
-                        ),
-                        nodes: nodes.into(),
-                        opacity: 1.0,
-                        sonoma_fade: 0.0,
-                        stack: deskkit_render::StackVisual::default(),
-                        scale: 1.0,
-                        outset_dip: CARD_SHADOW_OUTSET_DIP,
-                        lift: 0.0,
-                        button_states: Vec::new(),
-                        high_contrast: None,
-                        tone: WidgetToneConfig::default(),
-                        font_family: None,
-                        tile_images: None,
-                    };
-                    let frame =
-                        offscreen.render_to_frame(&gpu, &packet, preview_wallpaper.as_ref())?;
-                    let (cols, rows) = size.grid_span();
-                    let path = out_dir
-                        .join("styles")
-                        .join(format!("{safe_name}_{}_{cols}x{rows}.png", option.value));
-                    frame.save_png(&path)?;
-                }
+        for case in style_matrix::style_cases(&pkg.manifest, &preview_config)
+            .iter()
+            .filter(|case| case.config != preview_config)
+        {
+            let style_tag = case.name.replace('=', "-").replace(',', "_");
+            let _ = sandbox.on_config_changed(&serialize_config_kv(&case.config));
+            let _ = sandbox.on_wakeup(now_ms + 1_000);
+            for (slot, size) in pkg.manifest.widget.sizes.iter().enumerate() {
+                let (w_dip, h_dip) = size.dip_dimensions();
+                let (nodes, _) = sandbox.on_render(ComponentFrameContext {
+                    size: *size,
+                    width_dip: w_dip,
+                    height_dip: h_dip,
+                    dpi_scale: 1.5,
+                    theme: preview_base_theme,
+                    accent_rgba: 0x0A84_FFFF,
+                    timestamp_ms: now_ms,
+                })?;
+                let packet = RenderPacket {
+                    width_dip: w_dip,
+                    height_dip: h_dip,
+                    dpi_scale: 1.5,
+                    theme: preview_base_theme,
+                    screen_origin_px: (
+                        160 + i32::try_from((pkg_index * 7 + slot * 3) % 9).unwrap_or(0) * 190,
+                        120 + i32::try_from((pkg_index * 5 + slot) % 4).unwrap_or(0) * 170,
+                    ),
+                    nodes: nodes.into(),
+                    opacity: 1.0,
+                    sonoma_fade: 0.0,
+                    stack: deskkit_render::StackVisual::default(),
+                    scale: 1.0,
+                    outset_dip: CARD_SHADOW_OUTSET_DIP,
+                    lift: 0.0,
+                    button_states: Vec::new(),
+                    high_contrast: None,
+                    tone: WidgetToneConfig::default(),
+                    font_family: None,
+                    tile_images: None,
+                };
+                let frame = offscreen.render_to_frame(&gpu, &packet, preview_wallpaper.as_ref())?;
+                let (cols, rows) = size.grid_span();
+                let path = out_dir
+                    .join("styles")
+                    .join(format!("{safe_name}_{style_tag}_{cols}x{rows}.png"));
+                frame.save_png(&path)?;
             }
-            let _ = sandbox.on_config_changed(&serialize_config_kv(&preview_config));
         }
+        let _ = sandbox.on_config_changed(&serialize_config_kv(&preview_config));
         if pkg.id() == deskkit_common::launcher::LAUNCHER_WIDGET_ID {
             launcher_preview::render_samples(
                 &mut launcher_preview::PreviewTarget {
@@ -9003,11 +9002,6 @@ fn audit_manager_text_scale(opts: &CliOptions, monitors: &[MonitorDescriptor]) {
     }
 }
 
-/// 字級過小（`TextTooSmall`）與走勢圖抖動（`WidthDrift`）是否讓 `--audit-layout` 失敗。
-///
-/// 舊版小工具還有這兩類問題，目前只列出與計數；小工具全部整併改版後改為 `true`。
-const AUDIT_FAILS_ON_SMALL_TEXT_AND_CHART_DRIFT: bool = false;
-
 /// 走勢圖抖動稽核用的遙測：`busy` 為 `false` 時所有即時數值都很短（例如 0 B/s），
 /// 為 `true` 時都很長（例如 1.85 GB/s、100%）。名稱、容量等不會即時變動的內容維持示意資料。
 fn drift_probe_telemetry(
@@ -9090,15 +9084,16 @@ fn audit_chart_drift(
     wasm_host: &WasmComponentHost,
     pkg: &InstalledWidgetPackage,
     configs_dir: &Path,
-    styles: &[(String, BTreeMap<String, String>)],
+    styles: &[style_matrix::StyleCase],
     batch: &MaskedTelemetryBatch,
     perf: &deskkit_common::PerformanceBatch,
     now_ms: u64,
 ) -> Result<(usize, usize)> {
     let (mut sandbox, _) = load_package_sandbox(wasm_host, pkg, pkg.id(), configs_dir)?;
     let (mut checked, mut drifting) = (0usize, 0usize);
-    for (style_name, style_config) in styles {
-        sandbox.on_config_changed(&serialize_config_kv(style_config))?;
+    for case in styles {
+        let style_name = &case.name;
+        sandbox.on_config_changed(&serialize_config_kv(&case.config))?;
         feed_preview_samples(&mut sandbox, pkg, batch, perf, now_ms, false);
         let mut frames: Vec<Vec<Vec<DrawPrimitive>>> =
             vec![Vec::new(); pkg.manifest.widget.sizes.len()];
@@ -9245,28 +9240,23 @@ fn run_layout_audit(
             now_ms,
             false,
         );
-        // 預設樣式 + 每個版面相關選項
-        let mut styles: Vec<(String, BTreeMap<String, String>)> =
-            vec![("預設".to_string(), base_config.clone())];
-        for field in pkg.manifest.config.iter().filter(|f| {
-            f.field_type == ConfigFieldType::Choice
-                && matches!(
-                    f.key.as_str(),
-                    "display_style"
-                        | "chart_style"
-                        | "view_mode"
-                        | "metric_mode"
-                        | "active_provider"
-                )
-        }) {
-            for option in field.options.iter().filter(|o| o.value != field.default) {
-                let mut variant = base_config.clone();
-                variant.insert(field.key.clone(), option.value.clone());
-                styles.push((format!("{}={}", field.key, option.value), variant));
-            }
-        }
-        styles.extend(launcher_preview::audit_styles(pkg.id(), &base_config));
-        for (style_name, style_config) in &styles {
+        // 每個模式的預設樣式 + 每個版面相關選項
+        let mut styles = style_matrix::style_cases(&pkg.manifest, &base_config);
+        styles.extend(
+            launcher_preview::audit_styles(pkg.id(), &base_config)
+                .into_iter()
+                .map(|(name, config)| style_matrix::StyleCase {
+                    name,
+                    config,
+                    is_base: false,
+                }),
+        );
+        for style_matrix::StyleCase {
+            name: style_name,
+            config: style_config,
+            is_base,
+        } in &styles
+        {
             let _ = sandbox.on_config_changed(&serialize_config_kv(style_config));
             feed_preview_samples(
                 &mut sandbox,
@@ -9289,7 +9279,7 @@ fn run_layout_audit(
                     timestamp_ms: now_ms,
                 })?;
                 // 預設樣式另以 Windows 內建的寬字型各稽核一次，涵蓋自訂字型（`FP-29b`）
-                let audit_fonts: &[Option<&str>] = if style_name == "預設" {
+                let audit_fonts: &[Option<&str>] = if *is_base {
                     &[None, Some(AUDIT_ALT_FONTS[0]), Some(AUDIT_ALT_FONTS[1])]
                 } else {
                     &[None]
@@ -9329,16 +9319,15 @@ fn run_layout_audit(
                 }
                 if let Some(dir) = png_dir {
                     // 預設樣式輸出全部縮放比；其他樣式只輸出 100%
-                    let is_default = style_name == "預設";
-                    let scales: &[f32] = if is_default {
+                    let scales: &[f32] = if *is_base {
                         &AUDIT_SCALES
                     } else {
                         &AUDIT_SCALES[..1]
                     };
-                    let style_tag = if is_default {
+                    let style_tag = if style_name == "預設" {
                         String::new()
                     } else {
-                        format!("_{}", style_name.replace('=', "-"))
+                        format!("_{}", style_name.replace('=', "-").replace(',', "_"))
                     };
                     for &scale in scales {
                         let packet = RenderPacket {
@@ -9390,10 +9379,10 @@ fn run_layout_audit(
     println!(
         "[AUDIT] 字級低於 {:.1} DIP {small_text} 處；含走勢圖的版面 {charts} 個，其中 {drifting} 個的圖寬會隨數值長短改變{}",
         deskkit_common::FONT_CAPTION_MIN_DIP,
-        if AUDIT_FAILS_ON_SMALL_TEXT_AND_CHART_DRIFT {
+        if opts.audit_strict {
             ""
         } else {
-            "（僅提示，不影響結果）"
+            "（僅提示；加上 --audit-strict 才會判定失敗）"
         }
     );
     let hc_issues = deskkit_render::verify_high_contrast_palettes();
@@ -9408,7 +9397,7 @@ fn run_layout_audit(
     if broken > 0 {
         bail!("版面稽核發現 {broken} 處跑版");
     }
-    if AUDIT_FAILS_ON_SMALL_TEXT_AND_CHART_DRIFT && small_text + drifting > 0 {
+    if opts.audit_strict && small_text + drifting > 0 {
         bail!("版面稽核發現 {small_text} 處字級過小、{drifting} 個版面的走勢圖會抖動");
     }
     Ok(())
@@ -9425,11 +9414,13 @@ fn feed_preview_samples(
     live_devices: bool,
 ) {
     let mut sample_batch = live_batch.clone();
-    if (pkg.id() == "com.deskkit.battery" || pkg.id() == "com.deskkit.device-battery")
-        && sample_batch
-            .wireless_devices
-            .as_ref()
-            .is_none_or(Vec::is_empty)
+    if matches!(
+        pkg.id(),
+        "com.deskkit.battery" | "com.deskkit.device-battery" | "com.deskkit.power"
+    ) && sample_batch
+        .wireless_devices
+        .as_ref()
+        .is_none_or(Vec::is_empty)
     {
         sample_batch.wireless_devices = Some(vec![
             WirelessDeviceBattery {
@@ -9469,7 +9460,9 @@ fn feed_preview_samples(
         };
         let _ = sandbox.on_config_changed(&format!("audio_devices_state = {state_str}"));
     }
-    if pkg.id() == "com.deskkit.media-player" && sample_batch.media.is_none() {
+    if matches!(pkg.id(), "com.deskkit.media-player" | "com.deskkit.media")
+        && sample_batch.media.is_none()
+    {
         sample_batch.media = Some(MediaSnapshot {
             title: "Midnight City".to_string(),
             artist: "M83".to_string(),
@@ -9496,7 +9489,7 @@ fn feed_preview_samples(
             day(4)
         ));
     }
-    if pkg.id() == "com.deskkit.calendar" {
+    if matches!(pkg.id(), "com.deskkit.calendar" | "com.deskkit.time") {
         let now_secs = i64::try_from(now_ms / 1_000).unwrap_or(0);
         let _ = sandbox.on_config_changed(&format!(
             "calendar_events_state = {}",

@@ -1982,6 +1982,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "widget-focus"
+version = "0.10.0"
+dependencies = [
+ "deskkit-sdk",
+]
+
+[[package]]
 name = "widget-gpu-monitor"
 version = "0.10.0"
 dependencies = [
@@ -1989,7 +1996,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "widget-io-network"
+version = "0.10.0"
+dependencies = [
+ "deskkit-sdk",
+]
+
+[[package]]
 name = "widget-launcher"
+version = "0.10.0"
+dependencies = [
+ "deskkit-sdk",
+]
+
+[[package]]
+name = "widget-media"
 version = "0.10.0"
 dependencies = [
  "deskkit-sdk",
@@ -2031,6 +2052,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "widget-power"
+version = "0.10.0"
+dependencies = [
+ "deskkit-sdk",
+]
+
+[[package]]
 name = "widget-quick-actions"
 version = "0.10.0"
 dependencies = [
@@ -2052,7 +2080,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "widget-system-monitor"
+version = "0.10.0"
+dependencies = [
+ "deskkit-sdk",
+]
+
+[[package]]
 name = "widget-system-usage"
+version = "0.10.0"
+dependencies = [
+ "deskkit-sdk",
+]
+
+[[package]]
+name = "widget-time"
 version = "0.10.0"
 dependencies = [
  "deskkit-sdk",

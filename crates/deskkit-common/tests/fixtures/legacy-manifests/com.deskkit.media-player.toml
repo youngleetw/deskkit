@@ -1,0 +1,94 @@
+[widget]
+id = "com.deskkit.media-player"
+name = "媒體正在播放"
+version = "0.1.0"
+min_host_version = "0.7.0"
+wit_version = "0.6.0"
+sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
+default_size = "medium_4x2"
+description = "目前播放的音樂與播放控制"
+author = "DeskKit Official"
+accent_color = "#FF453A"
+category = "life"
+family = "media-audio"
+variant = "now-playing"
+
+[permissions]
+telemetry = ["media.now_playing", "audio.volume"]
+network_http = []
+filesystem = "none"
+host_actions = ["media.control", "audio.control"]
+
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 1500
+
+[[config]]
+key = "display_style"
+label = "顯示風格"
+description = "經典播放卡、極簡曲目或錄音室混音（含主音量）"
+type = "choice"
+default = "classic"
+
+[[config.options]]
+value = "classic"
+label = "經典播放卡"
+
+[[config.options]]
+value = "minimal"
+label = "極簡曲目"
+
+[[config.options]]
+value = "studio"
+label = "錄音室混音"
+
+[[config]]
+key = "show_source_app"
+label = "顯示播放來源"
+description = "顯示正在播放的應用程式（例如 Spotify、Apple Music、Chrome）"
+type = "bool"
+default = "true"
+
+[[config]]
+key = "show_timeline"
+label = "顯示播放進度"
+description = "播放器有提供時，顯示目前播放到哪裡與總長度"
+type = "bool"
+default = "true"
+
+[[config]]
+key = "audio_devices_state"
+label = "音訊輸出裝置狀態"
+description = "宿主自動注入的輸出裝置清單（id|名稱|音量|靜音|預設，以分號分隔）；音訊操作後自動更新"
+type = "text"
+default = ""
+
+[[actions]]
+id = "play_pause"
+label = "播放／暫停"
+button_label = "播放／暫停"
+description = "播放或暫停目前的音樂"
+
+[[actions]]
+id = "prev"
+label = "上一首"
+button_label = "上一首"
+description = "回到上一首"
+
+[[actions]]
+id = "next"
+label = "下一首"
+button_label = "下一首"
+description = "跳到下一首"
+
+[[actions]]
+id = "volume_set"
+label = "設定主音量"
+description = "在卡片上的音量條按住拖曳或點擊，直接設定主音量（0–100%）；錄音室混音風格提供音量條"
+drag = true
+
+[[actions]]
+id = "refresh_devices"
+label = "重新掃描音訊輸出裝置"
+button_label = "重新掃描"
+description = "重新找出目前連接的喇叭、耳機、螢幕與藍牙音訊裝置"

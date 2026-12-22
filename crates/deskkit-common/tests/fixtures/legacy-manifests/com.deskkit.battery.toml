@@ -1,0 +1,77 @@
+[widget]
+id = "com.deskkit.battery"
+name = "電池"
+version = "0.2.0"
+min_host_version = "0.7.0"
+wit_version = "0.6.0"
+sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
+default_size = "medium_4x2"
+description = "本機電池與無線滑鼠、鍵盤、耳機的電量"
+author = "DeskKit Official"
+accent_color = "#30D158"
+category = "power"
+family = "power-devices"
+variant = "multi-device"
+
+[permissions]
+telemetry = ["power.battery", "power.wireless_devices"]
+network_http = []
+filesystem = "none"
+clipboard_write = true
+host_actions = ["devices.copy_report"]
+
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 10000
+
+[[config]]
+key = "include_host_battery"
+label = "在清單最上方顯示本機電池"
+description = "筆電會把本機電池和無線裝置列在一起"
+type = "bool"
+default = "true"
+
+[[config]]
+key = "show_wireless"
+label = "顯示無線裝置電量"
+description = "顯示以藍牙或無線接收器連接的滑鼠、鍵盤、耳機與手把電量"
+type = "bool"
+default = "true"
+
+[[config]]
+key = "show_protocol"
+label = "顯示連線方式"
+description = "在裝置名稱旁標示它是用藍牙還是無線接收器連線"
+type = "bool"
+default = "false"
+
+[[config]]
+key = "low_battery_warn"
+label = "低電量提醒（%）"
+description = "沒在充電的裝置電量低於或等於這個數值時，進度條會變成紅色"
+type = "number"
+default = "15"
+min = 5
+max = 40
+step = 5
+
+[[config]]
+key = "display_style"
+label = "顯示風格"
+description = "條列進度或圓環網格"
+type = "choice"
+default = "bars"
+
+[[config.options]]
+value = "bars"
+label = "條列進度"
+
+[[config.options]]
+value = "rings"
+label = "圓環網格"
+
+[[actions]]
+id = "copy_report"
+label = "複製裝置電量報告"
+button_label = "複製"
+description = "把目前所有裝置的電量與連線方式複製到剪貼簿"

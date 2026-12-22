@@ -1,0 +1,132 @@
+[widget]
+id = "com.deskkit.calendar"
+name = "行事曆"
+version = "0.1.0"
+min_host_version = "0.7.0"
+wit_version = "0.6.0"
+sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
+default_size = "medium_4x2"
+description = "月曆、農曆與近期行程，可連結 ICS、Google 與 Microsoft 365"
+author = "DeskKit Official"
+accent_color = "#FF453A"
+category = "time"
+family = "date-time"
+variant = "calendar"
+
+[permissions]
+telemetry = []
+network_http = []
+filesystem = "none"
+host_actions = ["calendar.sync", "calendar.accounts"]
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 60000
+local_time = true
+
+[[config]]
+key = "start_monday"
+label = "一週從週一開始"
+description = "關閉時一週從週日開始"
+type = "bool"
+default = "false"
+
+[[config]]
+key = "show_lunar"
+label = "顯示農曆日期"
+description = "在今天的日期下方顯示農曆月日"
+type = "bool"
+default = "true"
+
+[[config]]
+key = "display_style"
+label = "顯示風格"
+description = "經典雙欄、滿版月曆或今日焦點"
+type = "choice"
+default = "apple_split"
+
+[[config.options]]
+value = "apple_split"
+label = "經典雙欄"
+
+[[config.options]]
+value = "month_grid"
+label = "滿版月曆"
+
+[[config.options]]
+value = "lunar_focus"
+label = "今日焦點"
+
+[[config]]
+key = "show_events"
+label = "顯示近期行程"
+description = "在卡片上列出接下來的行程，並在月曆上用小圓點標出有行程的日子（要先設定下方任一來源）"
+type = "bool"
+default = "true"
+
+[[config]]
+key = "ics_url"
+label = "行事曆訂閱網址（ICS）"
+description = "Google、Outlook 或 iCloud 行事曆的私人連結（https:// 或 webcal:// 開頭，最多 4 個，用空白分隔）。網址不會加密，拿到網址的人就能看到這份行事曆"
+type = "text"
+default = ""
+
+[[config]]
+key = "google_client_id"
+label = "Google 用戶端 ID"
+description = "在 Google Cloud Console 建立「電腦版應用程式」用戶端後填入（DeskKit 沒有內建）。這個值不會加密"
+type = "text"
+default = ""
+
+[[config]]
+key = "google_client_secret"
+label = "Google 用戶端密鑰"
+description = "同一個 Google 用戶端的密鑰。這個值不會加密（登入後取得的授權會另外加密保存）"
+type = "text"
+default = ""
+
+[[config]]
+key = "ms_client_id"
+label = "Microsoft 應用程式 ID"
+description = "在 Microsoft Entra 註冊公用用戶端（重新導向 URI 填 http://localhost）後填入。這個值不會加密"
+type = "text"
+default = ""
+
+[[actions]]
+id = "cycle_style"
+mirrors_setting = "display_style"
+label = "切換顯示風格"
+button_label = "切換"
+description = "在經典雙欄、滿版月曆與今日焦點之間輪替"
+
+[[actions]]
+id = "sync_calendar"
+label = "立即同步行程"
+button_label = "立即同步"
+description = "重新取得訂閱行事曆與已連結帳號的近期行程"
+
+[[actions]]
+id = "connect_google"
+label = "連結 Google 日曆"
+button_label = "連結帳號"
+description = "用預設瀏覽器登入，允許 DeskKit 讀取你的行程（要先填入 Google 用戶端 ID 與密鑰）"
+primary = true
+
+[[actions]]
+id = "disconnect_google"
+label = "中斷 Google 日曆連結"
+button_label = "中斷連結"
+description = "刪除這台電腦上保存的 Google 登入授權"
+
+[[actions]]
+id = "connect_microsoft"
+label = "連結 Microsoft 365 行事曆"
+button_label = "連結帳號"
+description = "用預設瀏覽器登入，允許 DeskKit 讀取你的行程（要先填入 Microsoft 應用程式 ID）"
+primary = true
+
+[[actions]]
+id = "disconnect_microsoft"
+label = "中斷 Microsoft 365 連結"
+button_label = "中斷連結"
+description = "刪除這台電腦上保存的 Microsoft 登入授權"

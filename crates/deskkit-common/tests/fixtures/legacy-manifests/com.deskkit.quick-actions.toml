@@ -1,0 +1,58 @@
+[widget]
+id = "com.deskkit.quick-actions"
+name = "音量與混音器"
+version = "0.4.0"
+min_host_version = "0.9.0"
+wit_version = "0.6.0"
+sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
+default_size = "medium_4x2"
+description = "主音量與各輸出裝置的音量"
+author = "DeskKit Official"
+accent_color = "#636366"
+category = "life"
+family = "media-audio"
+variant = "volume-mixer"
+
+[permissions]
+telemetry = ["audio.volume"]
+network_http = []
+filesystem = "none"
+host_actions = ["audio.control", "power.lock", "system.task_manager"]
+
+[refresh]
+mode = "telemetry_push"
+preferred_interval_ms = 2000
+
+[[config]]
+key = "volume_step"
+label = "每次調整音量（%）"
+description = "按一下 + 或 − 時增減的音量（建議 5% 或 10%）"
+type = "number"
+default = "5"
+min = 2
+max = 20
+step = 1
+
+[[actions]]
+id = "volume_set"
+label = "設定主音量"
+description = "在卡片上的音量滑桿按住拖曳或點擊，直接設定主音量（0–100%）"
+drag = true
+
+[[actions]]
+id = "refresh_devices"
+label = "重新掃描音訊輸出裝置"
+button_label = "重新掃描"
+description = "重新找出目前連接的喇叭、耳機、螢幕與藍牙音訊裝置"
+
+[[actions]]
+id = "open_taskmgr"
+label = "開啟工作管理員"
+button_label = "開啟"
+description = "開啟 Windows 工作管理員"
+
+[[actions]]
+id = "lock_pc"
+label = "鎖定電腦"
+button_label = "鎖定"
+description = "鎖定電腦，回到登入畫面"

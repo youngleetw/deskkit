@@ -1,0 +1,123 @@
+[widget]
+id = "com.deskkit.notes-todo"
+name = "待辦便條"
+version = "0.1.0"
+min_host_version = "0.7.0"
+wit_version = "0.6.0"
+sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
+default_size = "medium_4x2"
+description = "桌面上的待辦清單，點一下就完成"
+author = "DeskKit Official"
+accent_color = "#FFD60A"
+category = "life"
+family = "focus-tasks"
+variant = "todo"
+
+[permissions]
+telemetry = []
+network_http = []
+filesystem = "none"
+host_actions = ["notes.storage", "todo.sync", "todo.accounts", "todo.write"]
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 60000
+
+[[config]]
+key = "google_client_id"
+label = "Google 用戶端 ID"
+description = "在 Google Cloud Console 建立「電腦版應用程式」用戶端後填入（DeskKit 沒有內建）。這個值不會加密"
+type = "text"
+default = ""
+
+[[config]]
+key = "google_client_secret"
+label = "Google 用戶端密鑰"
+description = "同一個 Google 用戶端的密鑰。以 DPAPI 加密保存（登入後取得的授權會另外加密保存）"
+type = "text"
+default = ""
+
+[[config]]
+key = "ms_client_id"
+label = "Microsoft 應用程式 ID"
+description = "在 Microsoft Entra 註冊公用用戶端（重新導向 URI 填 http://localhost）後填入。這個值不會加密"
+type = "text"
+default = ""
+
+[[config]]
+key = "apple_id"
+label = "Apple ID"
+description = "iCloud 帳號（用於提醒事項的 CalDAV 連結）。這個值不會加密"
+type = "text"
+default = ""
+
+[[config]]
+key = "apple_app_password"
+label = "Apple 應用程式密碼"
+description = "在 appleid.apple.com 核發的 16 位應用程式密碼（不是 iCloud 密碼）。以 DPAPI 加密保存"
+type = "text"
+default = ""
+
+[[actions]]
+id = "add_note"
+label = "新增待辦事項…"
+button_label = "新增"
+description = "輸入一則新的待辦事項"
+prompt_text = true
+prompt_title = "新增待辦事項"
+primary = true
+
+[[actions]]
+id = "clear_done"
+label = "清除已完成項目"
+button_label = "清除"
+description = "移除所有已打勾的項目"
+
+[[actions]]
+id = "cycle_style"
+label = "切換版面（清單／雙欄／焦點）"
+button_label = "切換"
+description = "在清單、雙欄與焦點（只看未完成）之間切換"
+
+[[actions]]
+id = "sync_todo"
+label = "立即同步雲端待辦"
+button_label = "立即同步"
+description = "重新取得已連結帳號（Google 工作、Microsoft To Do、iCloud 提醒事項）的待辦項目"
+primary = true
+
+[[actions]]
+id = "connect_google"
+label = "連結 Google 工作"
+button_label = "連結帳號"
+description = "用預設瀏覽器登入，允許 DeskKit 讀取與勾選你的 Google 工作（要先填入 Google 用戶端 ID 與密鑰）"
+
+[[actions]]
+id = "disconnect_google"
+label = "中斷 Google 工作連結"
+button_label = "中斷連結"
+description = "刪除這台電腦上保存的 Google 登入授權"
+
+[[actions]]
+id = "connect_microsoft"
+label = "連結 Microsoft To Do"
+button_label = "連結帳號"
+description = "用預設瀏覽器登入，允許 DeskKit 讀取與勾選你的 Microsoft To Do 清單（要先填入 Microsoft 應用程式 ID）"
+
+[[actions]]
+id = "disconnect_microsoft"
+label = "中斷 Microsoft To Do 連結"
+button_label = "中斷連結"
+description = "刪除這台電腦上保存的 Microsoft 登入授權"
+
+[[actions]]
+id = "connect_apple"
+label = "連結 iCloud 提醒事項"
+button_label = "連結帳號"
+description = "填入 Apple ID 與應用程式密碼後，通過 CalDAV 讀取與勾選 iCloud 提醒事項"
+
+[[actions]]
+id = "disconnect_apple"
+label = "中斷 iCloud 提醒事項連結"
+button_label = "中斷連結"
+description = "刪除這台電腦上保存的 iCloud 帳密"

@@ -708,14 +708,60 @@ mod tests {
         }
     }
 
-    /// 倉庫裡各舊套件 Manifest 的 `[[config]]`（套件退役後檔案不存在，由下方測試略過）。
-    fn legacy_manifest_fields(legacy_id: &str) -> Option<Vec<crate::WidgetConfigField>> {
+    /// 整併前各舊套件的 Manifest 快照（`tests/fixtures/legacy-manifests`）；舊套件目錄退役後仍可核對。
+    fn legacy_manifest_fields(legacy_id: &str) -> Vec<crate::WidgetConfigField> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/legacy-manifests")
+            .join(format!("{legacy_id}.toml"));
+        let raw = std::fs::read_to_string(&path).expect("legacy manifest snapshot");
+        WidgetManifest::from_toml_str(&raw)
+            .expect("legacy manifest")
+            .config
+    }
+
+    /// 整合套件的 Manifest 必須接得住遷移過來的設定：每個舊鍵（改名後）都已宣告、型別相同，
+    /// 且舊的選項與數值範圍仍然合法。尚未建立的整合套件略過。
+    #[test]
+    fn 整合套件宣告了所有遷移過來的設定() {
         let widgets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../widgets");
-        std::fs::read_dir(widgets).ok()?.flatten().find_map(|dir| {
-            let raw = std::fs::read_to_string(dir.path().join("manifest.toml")).ok()?;
-            let manifest = WidgetManifest::from_toml_str(&raw).ok()?;
-            (manifest.widget.id == legacy_id).then_some(manifest.config)
-        })
+        for dir in std::fs::read_dir(widgets).expect("widgets").flatten() {
+            let Ok(raw) = std::fs::read_to_string(dir.path().join("manifest.toml")) else {
+                continue;
+            };
+            let manifest = WidgetManifest::from_toml_str(&raw).expect("manifest");
+            let id = manifest.widget.id.as_str();
+            let members: Vec<_> = renamed_members(id).collect();
+            if members.is_empty() {
+                continue;
+            }
+            let find = |key: &str| manifest.config.iter().find(|f| f.key == key);
+            let mode = find(MODE_CONFIG_KEY).expect("mode field");
+            let declared: Vec<&str> = mode.options.iter().map(|o| o.value.as_str()).collect();
+            let expected: Vec<&str> = modes_of_package(id).map(|m| m.id).collect();
+            assert_eq!(declared, expected, "{id} modes");
+            for legacy in members {
+                for old in legacy_manifest_fields(legacy.legacy_id) {
+                    let key = legacy.new_config_key(&old.key);
+                    let new = find(key).unwrap_or_else(|| panic!("{id} 缺少設定 {key}"));
+                    assert_eq!(new.field_type, old.field_type, "{id} {key}");
+                    for option in &old.options {
+                        assert!(
+                            new.options.iter().any(|o| o.value == option.value),
+                            "{id} {key} 不再接受 {}",
+                            option.value
+                        );
+                    }
+                    assert!(
+                        new.min.is_none_or(|n| old.min.is_some_and(|o| n <= o)),
+                        "{id} {key}"
+                    );
+                    assert!(
+                        new.max.is_none_or(|n| old.max.is_some_and(|o| n >= o)),
+                        "{id} {key}"
+                    );
+                }
+            }
+        }
     }
 
     /// 以真實 Manifest 核對改名表：合併後共用的鍵必須型別、選項、範圍與預設值都相同；
@@ -725,9 +771,7 @@ mod tests {
         for family in FAMILIES {
             let mut merged: BTreeMap<String, crate::WidgetConfigField> = BTreeMap::new();
             for legacy in renamed_members(family.package_id) {
-                let Some(fields) = legacy_manifest_fields(legacy.legacy_id) else {
-                    continue;
-                };
+                let fields = legacy_manifest_fields(legacy.legacy_id);
                 for (old, new) in legacy.renamed_keys {
                     assert!(fields.iter().any(|f| f.key == *old), "{old}");
                     assert_eq!(*new, format!("{}_{old}", legacy.mode.replace('-', "_")));
