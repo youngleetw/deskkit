@@ -70,6 +70,8 @@ const WIDE_COLUMN_WIDTH: f32 = 223.5;
 const TITLE: &str = "待辦事項";
 /// 宿主回寫項目資料的設定鍵（`deskkit-connect` 的 todo 模組）。
 const STATE_KEY: &str = "todo_state";
+/// 顯示風格的設定鍵。
+const LAYOUT_KEY: &str = "todo_layout";
 /// 宿主回寫帳號連結狀態的設定鍵。
 const ACCOUNT_KEY: &str = "todo_account_state";
 
@@ -208,11 +210,24 @@ enum NotesStyle {
     FocusTop,
 }
 
+impl NotesStyle {
+    /// 從 `todo_layout` 設定取得；不認得的值為清單。
+    fn from_setting(value: &str) -> Self {
+        match value {
+            "grid" => Self::CompactGrid,
+            "focus" => Self::FocusTop,
+            _ => Self::Checklist,
+        }
+    }
+}
+
 /// 快速便條與待辦清單小工具。
 #[derive(Debug)]
 pub struct TodoMode {
     items: Vec<TodoItem>,
     style: NotesStyle,
+    /// 最近一次套用的顯示風格設定；設定沒有變時保留卡片上切換過的樣式
+    layout_setting: Option<NotesStyle>,
     /// 三個帳號的連結狀態（宿主以 `todo_account_state` 回寫）。
     accounts: AccountLinks,
     /// 雲端同步狀態（宿主以 `todo_state` 回寫）。
@@ -228,6 +243,7 @@ impl Default for TodoMode {
         Self {
             items: Vec::new(),
             style: NotesStyle::Checklist,
+            layout_setting: None,
             accounts: AccountLinks::default(),
             cloud: CloudSync::default(),
             last_timestamp_ms: 0,
@@ -298,6 +314,13 @@ impl TodoMode {
             match key.trim() {
                 STATE_KEY => self.cloud = Self::parse_cloud_state(value.trim()),
                 ACCOUNT_KEY => self.accounts = Self::parse_account_links(value.trim()),
+                LAYOUT_KEY => {
+                    let layout = NotesStyle::from_setting(value.trim());
+                    if self.layout_setting != Some(layout) {
+                        self.layout_setting = Some(layout);
+                        self.style = layout;
+                    }
+                }
                 // 其他設定（舊版的帳號設定、番茄鐘設定等）：卡面忽略
                 _ => {}
             }

@@ -194,6 +194,17 @@ const fn block(x: f32, y: f32, w: f32, h: f32, ink: Ink) -> Shape {
     Shape::Block(x, y, w, h, ink)
 }
 
+/// 待辦的一列：圓圈（`cx` 為圓心）與文字；完成的為實心圓與淡色文字。
+fn todo_row(s: &mut Vec<Shape>, cx: f32, y: f32, w: f32, done: bool) {
+    if done {
+        s.push(Shape::Dot(cx, y, 4.8, Ink::Accent));
+    } else {
+        s.push(Shape::Ring(cx, y, 4.0, 1.6, 1.0, Ink::Soft));
+    }
+    let ink = if done { Ink::Soft } else { Ink::Strong };
+    s.push(block(cx + 10.0, y - 2.0, w, 4.0, ink));
+}
+
 /// 靠左的數字，`top` 為文字框上緣。
 const fn digits(x: f32, top: f32, text: &'static str, size: f32, weight: u16) -> Shape {
     Shape::Text {
@@ -585,6 +596,31 @@ fn art(name: &str) -> Option<Vec<Shape>> {
                 s.push(block(x + 9.0, 44.0, 20.0, 4.0, ink));
             }
         }
+        // ---- 待辦 ----
+        // 空心圓為未完成，實心圓為已完成；「焦點」只列未完成的
+        "todo_list" => {
+            for (y, w, done) in [(14.0, 52.0, false), (32.0, 40.0, false), (50.0, 46.0, true)] {
+                todo_row(&mut s, 17.0, y, w, done);
+            }
+        }
+        "todo_grid" => {
+            for (x, y, w, done) in [
+                (14.0, 14.0, 20.0, false),
+                (14.0, 32.0, 16.0, false),
+                (14.0, 50.0, 20.0, false),
+                (56.0, 14.0, 16.0, false),
+                (56.0, 32.0, 20.0, true),
+                (56.0, 50.0, 14.0, true),
+            ] {
+                todo_row(&mut s, x, y, w, done);
+            }
+        }
+        "todo_focus" => {
+            for (y, w) in [(21.0, 52.0), (43.0, 40.0)] {
+                s.push(Shape::Ring(19.0, y, 6.0, 2.0, 1.0, Accent));
+                s.push(block(33.0, y - 3.0, w, 6.0, Strong));
+            }
+        }
         // ---- 番茄鐘 ----
         "timer_ring" => {
             s.push(Shape::Ring(31.0, 32.0, 19.0, 5.0, 0.7, Accent));
@@ -876,6 +912,9 @@ mod tests {
         "quote_chart",
         "up_red",
         "up_green",
+        "todo_list",
+        "todo_grid",
+        "todo_focus",
         "timer_ring",
         "timer_value",
     ];
