@@ -3,7 +3,7 @@
 //! 圓環與橫條一律畫「已使用」比例；`show_free` 只改變大數字的口徑。
 
 use deskkit_sdk::{
-    CARD_GAP_COMPACT_DIP, CARD_PADDING_DIP, DiskVolumeSnapshot, FONT_BODY_MIN_DIP,
+    CARD_GAP_COMPACT_DIP, CARD_PADDING_DIP, DataWait, DiskVolumeSnapshot, FONT_BODY_MIN_DIP,
     FONT_CAPTION_MIN_DIP, MaskedTelemetryBatch, SemanticColor, UiNode, WidgetSize, host_kv_get,
     host_kv_set,
 };
@@ -38,6 +38,7 @@ pub struct DiskSpace {
     style: Style,
     /// 收過至少一次磁碟分段：區分「載入中」與「真的沒有磁碟」
     seen: bool,
+    wait: DataWait,
     /// 磁碟分段開始缺席的時間
     missing_since_ms: Option<u64>,
     /// 缺席已久，卡面標示「無法取得資料」
@@ -182,6 +183,7 @@ impl DiskSpace {
     pub fn reset_live(&mut self) {
         self.volumes.clear();
         self.seen = false;
+        self.wait.restart();
         self.missing_since_ms = None;
         self.degraded = false;
     }
@@ -192,7 +194,8 @@ impl DiskSpace {
             let since = *self.missing_since_ms.get_or_insert(batch.timestamp_ms);
             let degraded = !self.volumes.is_empty()
                 && batch.timestamp_ms.saturating_sub(since) >= DEGRADED_AFTER_MS;
-            return std::mem::replace(&mut self.degraded, degraded) != degraded;
+            let waited = self.wait.observe(batch.timestamp_ms, self.seen);
+            return std::mem::replace(&mut self.degraded, degraded) != degraded || waited;
         };
         self.missing_since_ms = None;
         let recovered = std::mem::take(&mut self.degraded);
@@ -310,7 +313,7 @@ impl DiskSpace {
         let message = if self.seen {
             "未找到本機磁碟"
         } else {
-            "等待資料"
+            self.wait.label()
         };
         let graphic = |label: &str| {
             if self.style == Style::Ring || size == WidgetSize::Small2x2 {
@@ -505,7 +508,8 @@ impl DiskSpace {
         ];
         let figures = [self.other_metric(vol), ("總容量", vol.total_bytes)];
         if size == WidgetSize::XLarge6x4 {
-            let cells = figures.map(|(label, bytes)| stat_cell(label, format_bytes(bytes), None));
+            let cells =
+                figures.map(|(label, bytes)| stat_cell(label, format_bytes(bytes), 15.0, None));
             children.push(row(12.0, cells.into()));
         } else {
             children.extend(figures.map(|(label, bytes)| detail_row(label, format_bytes(bytes))));
@@ -797,7 +801,7 @@ mod tests {
             all.iter().any(|t| t == message) || ring.iter().any(|(label, _)| label == message)
         };
         for size in SIZES {
-            assert!(says(&mode, size, "等待資料"), "{size:?}");
+            assert!(says(&mode, size, "更新中…"), "{size:?}");
         }
         assert!(mode.on_telemetry(&batch(Vec::new())));
         for size in SIZES {

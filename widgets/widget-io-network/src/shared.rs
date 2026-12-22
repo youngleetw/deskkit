@@ -318,19 +318,25 @@ pub fn detail_row(label: &str, value: impl Into<String>) -> UiNode {
     )
 }
 
-/// 等寬統計格：標籤在上、數值在下；`trailing` 為緊接數值的按鈕。
-pub fn stat_cell(label: &str, value: impl Into<String>, trailing: Option<UiNode>) -> UiNode {
-    let mut line = vec![UiNode::Text {
+/// 等寬統計格：標籤在上、數值在下；`trailing` 為兩行文字右側的按鈕，不影響數值與其他格對齊。
+pub fn stat_cell(
+    label: &str,
+    value: impl Into<String>,
+    size: f32,
+    trailing: Option<UiNode>,
+) -> UiNode {
+    let value = UiNode::Text {
         content: value.into(),
-        size: 15.0,
+        size,
         weight: 600,
         color: SemanticColor::Primary,
         tabular_nums: true,
         ellipsis: false,
-    }];
+    };
+    let mut line = vec![column(2.0, vec![secondary(label), value])];
     line.extend(trailing);
     line.push(UiNode::Spacer);
-    column(2.0, vec![secondary(label), row(CARD_GAP_COMPACT_DIP, line)]).with_flex_share(1.0)
+    row(4.0, line).with_flex_share(1.0)
 }
 
 /// 大數字與單位：單位約 0.45 倍字級，貼齊數字基線。

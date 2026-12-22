@@ -97,8 +97,8 @@ impl Widget for IoNetworkWidget {
     fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
         self.batch_ms = batch.timestamp_ms;
         match self.mode {
-            // 磁碟活動的資料隨 `on_performance` 送達
-            Mode::DiskIo => false,
+            // 磁碟活動的資料隨 `on_performance` 送達，這裡只推進等待的計時
+            Mode::DiskIo => self.disk_io.tick(batch.timestamp_ms),
             Mode::DiskSpace => self.disk_space.on_telemetry(batch),
             Mode::Network => self.network.on_telemetry(batch),
         }
