@@ -1,3 +1,100 @@
-//! 整合小工具 `com.deskkit.media`（骨架，由 Phase 1 實作）。
+//! 整合小工具 `com.deskkit.media`：媒體正在播放（`now-playing`）與音量混音器（`volume-mixer`）。
+//!
+//! 兩種模式各自保有狀態、同時接收遙測與裝置清單，切換 `mode` 後立即有正確的畫面。
 
-#![forbid(unsafe_code)]
+// `export_widget!` 在 `wasm-component` 下會產生 WIT 綁定的 FFI 程式碼，其餘組建一律禁止 unsafe
+#![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
+
+pub mod modes;
+pub mod shared;
+
+use deskkit_sdk::{FlatUiNode, FrameContext, MaskedTelemetryBatch, UiNode, Widget};
+
+use modes::{now_playing::NowPlayingMode, volume_mixer::VolumeMixerMode};
+use shared::{MediaMode, PACKAGE_ID};
+
+/// 媒體與音效小工具。
+#[derive(Debug, Default)]
+pub struct MediaWidget {
+    mode: MediaMode,
+    now_playing: NowPlayingMode,
+    mixer: VolumeMixerMode,
+}
+
+impl MediaWidget {
+    /// 目前顯示的模式。
+    #[must_use]
+    pub const fn mode(&self) -> MediaMode {
+        self.mode
+    }
+
+    /// 動作所屬的模式：播放控制與系統捷徑固定屬於一方，音量類動作屬於目前顯示的模式。
+    fn owner_of(&self, action_id: &str) -> MediaMode {
+        match action_id {
+            "play_pause" | "prev" | "next" => MediaMode::NowPlaying,
+            "refresh_devices" | "open_taskmgr" | "lock_pc" => MediaMode::VolumeMixer,
+            _ => self.mode,
+        }
+    }
+}
+
+impl Widget for MediaWidget {
+    fn id(&self) -> &'static str {
+        PACKAGE_ID
+    }
+
+    fn on_init(&mut self, config: &str) -> Result<(), String> {
+        self.mode = MediaMode::from_config(config).unwrap_or_default();
+        self.now_playing.on_init(config)?;
+        self.mixer.on_init(config)
+    }
+
+    fn on_config_changed(&mut self, config: &str) -> Result<(), String> {
+        if let Some(mode) = MediaMode::from_config(config) {
+            self.mode = mode;
+        }
+        self.now_playing.on_config_changed(config)?;
+        self.mixer.on_config_changed(config)
+    }
+
+    fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
+        let playing_changed = self.now_playing.on_telemetry(batch);
+        let mixer_changed = self.mixer.on_telemetry(batch);
+        match self.mode {
+            MediaMode::NowPlaying => playing_changed,
+            MediaMode::VolumeMixer => mixer_changed,
+        }
+    }
+
+    fn on_action(&mut self, action_id: &str) -> bool {
+        self.on_action_with_payload(action_id, None)
+    }
+
+    fn on_action_with_payload(&mut self, action_id: &str, payload: Option<&str>) -> bool {
+        let owner = self.owner_of(action_id);
+        let changed = match owner {
+            MediaMode::NowPlaying => self.now_playing.on_action_with_payload(action_id, payload),
+            MediaMode::VolumeMixer => self.mixer.on_action_with_payload(action_id, payload),
+        };
+        changed && owner == self.mode
+    }
+
+    fn on_render(&self, ctx: &FrameContext) -> UiNode {
+        match self.mode {
+            MediaMode::NowPlaying => self.now_playing.on_render(ctx),
+            MediaMode::VolumeMixer => self.mixer.on_render(ctx),
+        }
+    }
+
+    fn on_render_flat(&self, ctx: &FrameContext) -> Vec<FlatUiNode> {
+        match self.mode {
+            MediaMode::NowPlaying => self.now_playing.on_render_flat(ctx),
+            MediaMode::VolumeMixer => self.mixer.on_render_flat(ctx),
+        }
+    }
+}
+
+deskkit_sdk::export_widget!(MediaWidget);
+
+#[cfg(test)]
+mod tests;
