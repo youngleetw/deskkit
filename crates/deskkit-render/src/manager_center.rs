@@ -12417,12 +12417,13 @@ unsafe fn draw_sidebar_icon_slot(
             radiusX: (radius - 0.5).max(1.0),
             radiusY: (radius - 0.5).max(1.0),
         };
-        let glow = if selected {
+        // 選中時同樣只用髮絲邊；高對比需要明確外框才改用強調色上的文字色
+        let edge = if selected && colors.high_contrast {
             colors.accent_text
         } else {
             colors.card_border
         };
-        ctx.DrawRoundedRectangle(&raw const inner, &solid(ctx, glow)?, 0.7, None);
+        ctx.DrawRoundedRectangle(&raw const inner, &solid(ctx, edge)?, 0.7, None);
         Ok(())
     }
 }
