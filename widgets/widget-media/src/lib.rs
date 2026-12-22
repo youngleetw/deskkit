@@ -1,6 +1,7 @@
 //! 整合小工具 `com.deskkit.media`：媒體正在播放（`now-playing`）與音量混音器（`volume-mixer`）。
 //!
-//! 兩種模式各自保有狀態、同時接收遙測與裝置清單，切換 `mode` 後立即有正確的畫面。
+//! 兩種模式各自保有狀態，並同時接收裝置清單與宿主送來的遙測。混音器模式不採集播放會話
+//! （`telemetry_by_mode`），切回正在播放時由下一次遙測補上曲目。
 
 // `export_widget!` 在 `wasm-component` 下會產生 WIT 綁定的 FFI 程式碼，其餘組建一律禁止 unsafe
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]

@@ -10,7 +10,7 @@ use deskkit_sdk::{
     Widget, WidgetSize, host_kv_get, host_kv_set, host_open_uri,
 };
 
-use crate::shared::{PACKAGE_ID, card_title, centered, column, flatten, row};
+use crate::shared::{PACKAGE_ID, card_title, centered, column, flatten, row, split_config};
 
 /// 本機待辦在隔離 KV 中的鍵名（沿用舊待辦便條）。
 pub const NOTES_KV_KEY: &str = "notes_v1";
@@ -69,25 +69,12 @@ const WIDE_COLUMN_WIDTH: f32 = 223.5;
 /// 卡片標題：清單名稱（狀態改由標題列右側的完成數與清單下方的完成提示表達）。
 const TITLE: &str = "待辦事項";
 /// 宿主回寫項目資料的設定鍵（`deskkit-connect` 的 todo 模組）。
-const STATE_PREFIX: &str = "todo_state=";
+const STATE_KEY: &str = "todo_state";
 /// 宿主回寫帳號連結狀態的設定鍵。
-const ACCOUNT_PREFIX: &str = "todo_account_state=";
+const ACCOUNT_KEY: &str = "todo_account_state";
 
 /// 帳號狀態訊息的顯示期限（秒），與行事曆小工具的 `MESSAGE_TTL_SECS` 一致。
 const ACCOUNT_MESSAGE_TTL_SECS: i64 = 150;
-
-/// 其他 Manifest 設定鍵（宿主或番茄鐘模式使用），不可當成待辦內容。
-const CONFIG_KEYS: [&str; 9] = [
-    "mode",
-    "display_style",
-    "phase",
-    "work_minutes",
-    "google_client_id",
-    "google_client_secret",
-    "ms_client_id",
-    "apple_id",
-    "apple_app_password",
-];
 
 /// 雲端待辦項目的來源（線路格式以單字元 `g` / `m` / `a` 表示）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,40 +305,28 @@ impl TodoMode {
     /// 套用設定字串：分隔筆記內容行、`todo_state`、`todo_account_state` 與其他
     /// Manifest 設定行，再重建清單（本機項目在前、雲端項目在後）。
     fn apply_config(&mut self, config: &str) {
-        let mut note_lines: Vec<&str> = Vec::new();
-        let mut state: Option<&str> = None;
-        let mut accounts: Option<&str> = None;
-        for line in config.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(rest) = trimmed.strip_prefix(STATE_PREFIX) {
-                state = Some(rest);
-            } else if let Some(rest) = trimmed.strip_prefix(ACCOUNT_PREFIX) {
-                accounts = Some(rest);
-            } else if Self::is_config_line(trimmed) {
-                // 其他 Manifest 設定（用戶端 ID、App 密碼等）：由宿主讀取，卡面忽略
-            } else {
-                note_lines.push(trimmed);
+        let split = split_config(config);
+        for (key, value) in split
+            .settings
+            .lines()
+            .filter_map(|line| line.split_once('='))
+        {
+            match key.trim() {
+                STATE_KEY => self.cloud = Self::parse_cloud_state(value.trim()),
+                ACCOUNT_KEY => self.accounts = Self::parse_account_links(value.trim()),
+                // 其他設定（用戶端 ID、App 密碼、番茄鐘設定等）：卡面忽略
+                _ => {}
             }
         }
-        if let Some(wire) = accounts {
-            self.accounts = Self::parse_account_links(wire);
-        }
-        if let Some(wire) = state {
-            self.cloud = Self::parse_cloud_state(wire);
-        }
-        let parsed = Self::parse_note_lines(&note_lines);
-        let mut items: Vec<TodoItem> = if parsed.is_empty() {
-            // 無筆記行：保留既有本機項目（與舊版 `load_from_lines` 行為一致）
-            self.items
+        let mut items = match split.notes {
+            Some(lines) => Self::parse_note_lines(&lines),
+            // 沒有待辦內容：保留既有的本機項目
+            None => self
+                .items
                 .iter()
                 .filter(|it| it.cloud.is_none())
                 .cloned()
-                .collect()
-        } else {
-            parsed
+                .collect(),
         };
         items.extend(self.cloud.tasks.iter().map(|task| TodoItem {
             done: task.done,
@@ -359,12 +334,6 @@ impl TodoMode {
             cloud: Some((task.src, task.handle.clone())),
         }));
         self.items = items;
-    }
-
-    /// 判斷是否為 Manifest 設定行（`key=value`，鍵名在 [`CONFIG_KEYS`] 內）。
-    fn is_config_line(line: &str) -> bool {
-        line.split_once('=')
-            .is_some_and(|(key, _)| CONFIG_KEYS.contains(&key.trim()))
     }
 
     /// 解析帳號連結狀態線路（`todo_account_state`）。
@@ -865,7 +834,9 @@ impl Widget for TodoMode {
             return true;
         }
         if action_id == "add_item" || action_id == "add_note" {
-            if let Some(text) = payload.map(str::trim).filter(|s| !s.is_empty()) {
+            // 待辦以一行一項保存，貼上的多行文字合成一行
+            let text = payload.map(|raw| raw.lines().map(str::trim).collect::<Vec<_>>().join(" "));
+            if let Some(text) = text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 // 上限只針對本機項目：避免新的本機項目把雲端待辦擠出清單。
                 if self.items.iter().filter(|it| it.cloud.is_none()).count() >= 12 {
                     if let Some(pos) = self.items.iter().rposition(|it| it.cloud.is_none()) {

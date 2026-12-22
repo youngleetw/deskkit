@@ -19,6 +19,10 @@ network_http = []
 filesystem = "none"
 host_actions = ["media.control", "audio.control", "power.lock", "system.task_manager"]
 
+[permissions.telemetry_by_mode]
+now-playing = ["media.now_playing", "audio.volume"]
+volume-mixer = ["audio.volume"]
+
 [refresh]
 mode = "telemetry_push"
 preferred_interval_ms = 1500
@@ -100,18 +104,21 @@ id = "play_pause"
 label = "播放／暫停"
 button_label = "播放／暫停"
 description = "播放或暫停目前的音樂"
+visible_when = { key = "mode", equals = "now-playing" }
 
 [[actions]]
 id = "prev"
 label = "上一首"
 button_label = "上一首"
 description = "回到上一首"
+visible_when = { key = "mode", equals = "now-playing" }
 
 [[actions]]
 id = "next"
 label = "下一首"
 button_label = "下一首"
 description = "跳到下一首"
+visible_when = { key = "mode", equals = "now-playing" }
 
 [[actions]]
 id = "volume_set"
@@ -130,9 +137,11 @@ id = "open_taskmgr"
 label = "開啟工作管理員"
 button_label = "開啟"
 description = "開啟 Windows 工作管理員"
+visible_when = { key = "mode", equals = "volume-mixer" }
 
 [[actions]]
 id = "lock_pc"
 label = "鎖定電腦"
 button_label = "鎖定"
 description = "鎖定電腦，回到登入畫面"
+visible_when = { key = "mode", equals = "volume-mixer" }

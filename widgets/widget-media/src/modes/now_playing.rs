@@ -11,9 +11,9 @@ use deskkit_sdk::{
 };
 
 use crate::shared::{
-    MixerDevice, PACKAGE_ID, card, centered, column, fit_font_size, flatten, icon_button, label,
-    parse_devices, row, text_fits, trailing_value, value, volume_from_payload, volume_slider,
-    volume_text,
+    MixerDevice, PACKAGE_ID, apply_device_push, card, centered, column, fit_font_size, flatten,
+    icon_button, label, row, sync_default_device, text_fits, trailing_value, value,
+    volume_from_payload, volume_slider, volume_text,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +27,8 @@ enum PlayerStyle {
 #[derive(Debug)]
 pub struct NowPlayingMode {
     media: Option<MediaSnapshot>,
-    volume_pct: u8,
+    /// 主音量；尚未收到音訊遙測或裝置清單時為 `None`
+    volume_pct: Option<u8>,
     muted: bool,
     style: PlayerStyle,
     show_source_app: bool,
@@ -39,7 +40,7 @@ impl Default for NowPlayingMode {
     fn default() -> Self {
         Self {
             media: None,
-            volume_pct: 65,
+            volume_pct: None,
             muted: false,
             style: PlayerStyle::Classic,
             show_source_app: true,
@@ -254,7 +255,8 @@ impl NowPlayingMode {
             8.0,
             vec![
                 value(icon, 13.0, 500, SemanticColor::Secondary),
-                volume_slider(f32::from(self.volume_pct) / 100.0, self.muted).with_flex_share(1.0),
+                volume_slider(f32::from(self.volume_pct.unwrap_or(0)) / 100.0, self.muted)
+                    .with_flex_share(1.0),
                 trailing_value(
                     value(self.volume_text(), 13.0, 600, SemanticColor::Primary),
                     VOLUME_TEXT_WIDTH,
@@ -279,7 +281,8 @@ impl NowPlayingMode {
     }
 
     fn volume_text(&self) -> String {
-        volume_text(self.volume_pct, self.muted)
+        self.volume_pct
+            .map_or_else(|| "--".to_string(), |pct| volume_text(pct, self.muted))
     }
 
     /// 輸出裝置列：每列一個 `set_device:{idx}` 按鈕，點擊設為系統預設輸出。
@@ -304,8 +307,20 @@ impl NowPlayingMode {
     }
 
     fn parse_devices_state(&mut self, raw: &str) {
-        if let Some(devices) = parse_devices(raw) {
-            self.devices = devices;
+        let mut live = self.volume_pct.map(|pct| (pct, self.muted));
+        apply_device_push(&mut self.devices, raw, &mut live);
+        self.volume_pct = live.map(|(pct, _)| pct);
+        if let Some((_, muted)) = live {
+            self.muted = muted;
+        }
+    }
+
+    /// 設定主音量，並同步使用中裝置列的百分比。
+    fn set_master(&mut self, volume_pct: Option<u8>, muted: bool) {
+        self.volume_pct = volume_pct;
+        self.muted = muted;
+        if let Some(pct) = volume_pct {
+            sync_default_device(&mut self.devices, pct, muted);
         }
     }
 
@@ -315,14 +330,11 @@ impl NowPlayingMode {
         let Some(pct) = volume_from_payload(payload) else {
             return false;
         };
-        let changed = self.volume_pct != pct || (pct > 0 && self.muted);
+        let changed = self.volume_pct != Some(pct) || (pct > 0 && self.muted);
         if !changed {
             return false;
         }
-        self.volume_pct = pct;
-        if pct > 0 {
-            self.muted = false;
-        }
+        self.set_master(Some(pct), self.muted && pct == 0);
         let _ = host_open_uri(&format!("deskkit-action://audio/set-volume?{pct}"));
         true
     }
@@ -359,7 +371,13 @@ impl NowPlayingMode {
 
     /// 封面旁的文字欄，最多 `max_lines` 行：曲名、演出者與專輯、來源。
     /// 演出者與專輯合成一行放不下時拆成兩行；行數不夠時先省去來源。
-    fn track_column(&self, width: f32, title_sizes: &[f32], max_lines: usize) -> UiNode {
+    fn track_column(
+        &self,
+        width: f32,
+        title_sizes: &[f32],
+        max_lines: usize,
+        source: &str,
+    ) -> UiNode {
         let line = |text: &str, color: SemanticColor| {
             let size = fit_font_size(text, width, &[13.0, FONT_SECONDARY_MIN_DIP]);
             label(text, size, 500, color)
@@ -377,21 +395,28 @@ impl NowPlayingMode {
                 }
             }
         }
-        if !self.source_name().is_empty() {
-            lines.push(line(self.source_name(), SemanticColor::Tertiary));
+        if !source.is_empty() {
+            lines.push(line(source, SemanticColor::Tertiary));
         }
         lines.truncate(max_lines);
         column(1.0, lines).with_flex_share(1.0)
     }
 
     /// 封面在左、曲目資訊在右的標頭列。
-    fn header_row(&self, width: f32, cover: u16, title_sizes: &[f32], max_lines: usize) -> UiNode {
+    fn header_row(
+        &self,
+        width: f32,
+        cover: u16,
+        title_sizes: &[f32],
+        max_lines: usize,
+        source: &str,
+    ) -> UiNode {
         let text_width = width - f32::from(cover) - HEADER_GAP_DIP;
         row(
             HEADER_GAP_DIP,
             vec![
                 Self::cover(cover),
-                self.track_column(text_width, title_sizes, max_lines),
+                self.track_column(text_width, title_sizes, max_lines, source),
             ],
         )
     }
@@ -405,7 +430,13 @@ impl NowPlayingMode {
         let studio = self.style == PlayerStyle::Studio;
         let timeline = self.timeline_visible();
         let mut items = vec![
-            self.header_row(width, MEDIUM_COVER_DIP, &[17.0, 15.0, 14.0, 13.0], 3),
+            self.header_row(
+                width,
+                MEDIUM_COVER_DIP,
+                &[17.0, 15.0, 14.0, 13.0],
+                3,
+                self.source_name(),
+            ),
             UiNode::Spacer,
         ];
         if studio {
@@ -450,7 +481,12 @@ impl NowPlayingMode {
                     vec![
                         row(
                             0.0,
-                            vec![self.track_column(text_width, &[17.0, 15.0, 14.0, 13.0], 4)],
+                            vec![self.track_column(
+                                text_width,
+                                &[17.0, 15.0, 14.0, 13.0],
+                                4,
+                                self.source_name(),
+                            )],
                         ),
                         self.transport(TransportKeys {
                             side: 36.0,
@@ -488,7 +524,19 @@ impl NowPlayingMode {
         let studio = self.style == PlayerStyle::Studio;
         let mut items = Vec::with_capacity(9);
         if has_devices && self.style != PlayerStyle::Minimal {
-            items.push(self.header_row(width, SIDE_COVER_DIP, &[20.0, 17.0, 15.0, 14.0, 13.0], 4));
+            // 錄音室混音沒有頁尾：來源與播放狀態放在標頭；其他風格放在頁尾
+            let source = if studio {
+                self.source_line()
+            } else {
+                String::new()
+            };
+            items.push(self.header_row(
+                width,
+                SIDE_COVER_DIP,
+                &[20.0, 17.0, 15.0, 14.0, 13.0],
+                4,
+                &source,
+            ));
         } else {
             let cover = if has_devices || studio {
                 SIDE_COVER_DIP
@@ -523,18 +571,19 @@ impl NowPlayingMode {
             items.push(self.volume_row());
         }
         items.push(UiNode::Spacer);
-        items.push(if has_devices {
-            self.device_rows(width)
-        } else if studio {
-            centered(label(
+        if has_devices {
+            items.push(self.device_rows(width));
+        }
+        if !studio {
+            items.push(self.large_footer());
+        } else if !has_devices {
+            items.push(centered(label(
                 self.source_line(),
                 FONT_SECONDARY_MIN_DIP,
                 500,
                 SemanticColor::Secondary,
-            ))
-        } else {
-            self.large_footer()
-        });
+            )));
+        }
         card(4.0, items)
     }
 
@@ -577,7 +626,8 @@ impl NowPlayingMode {
         }
         if !self.devices.is_empty() {
             right.push(self.device_rows(right_width));
-        } else if !studio {
+        }
+        if !studio {
             right.push(row(0.0, vec![UiNode::Spacer, self.volume_caption()]));
         }
         UiNode::HStack {
@@ -652,9 +702,8 @@ impl Widget for NowPlayingMode {
             changed = true;
         }
         if let Some(ref audio) = batch.audio {
-            if self.volume_pct != audio.volume_pct || self.muted != audio.muted {
-                self.volume_pct = audio.volume_pct;
-                self.muted = audio.muted;
+            if self.volume_pct != Some(audio.volume_pct) || self.muted != audio.muted {
+                self.set_master(Some(audio.volume_pct), audio.muted);
                 changed = true;
             }
         }
@@ -685,18 +734,21 @@ impl Widget for NowPlayingMode {
             }
             "vol_down" => {
                 // 與宿主 AdjustVolumePercent 同步：每次 10%
-                self.volume_pct = self.volume_pct.saturating_sub(10);
+                self.set_master(
+                    self.volume_pct.map(|pct| pct.saturating_sub(10)),
+                    self.muted,
+                );
                 let _ = host_open_uri("deskkit-action://audio/vol-down");
                 true
             }
             "vol_up" => {
-                self.volume_pct = self.volume_pct.saturating_add(10).min(100);
-                self.muted = false;
+                let next = self.volume_pct.map(|pct| pct.saturating_add(10).min(100));
+                self.set_master(next, false);
                 let _ = host_open_uri("deskkit-action://audio/vol-up");
                 true
             }
             "toggle_mute" => {
-                self.muted = !self.muted;
+                self.set_master(self.volume_pct, !self.muted);
                 let _ = host_open_uri("deskkit-action://audio/mute");
                 true
             }

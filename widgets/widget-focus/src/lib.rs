@@ -13,7 +13,7 @@ pub mod shared;
 use deskkit_sdk::{FlatUiNode, FrameContext, UiNode, Widget, host_request_wakeup};
 
 use modes::{pomodoro::PomodoroMode, todo::TodoMode};
-use shared::{FocusMode, PACKAGE_ID};
+use shared::{FocusMode, PACKAGE_ID, split_config};
 
 /// 待辦模式兩次喚醒的間隔（宿主允許延後的上限）。
 const IDLE_WAKEUP_MS: u64 = 60_000;
@@ -55,17 +55,20 @@ impl Widget for FocusWidget {
     }
 
     fn on_init(&mut self, config: &str) -> Result<(), String> {
-        self.mode = FocusMode::from_config(config).unwrap_or_default();
+        // 模式與計時只看設定行：待辦內容不能切換模式或停掉計時
+        let settings = split_config(config).settings;
+        self.mode = FocusMode::from_config(&settings).unwrap_or_default();
         self.todo.on_init(config)?;
-        self.pomodoro.on_init(config)
+        self.pomodoro.on_init(&settings)
     }
 
     fn on_config_changed(&mut self, config: &str) -> Result<(), String> {
-        if let Some(mode) = FocusMode::from_config(config) {
+        let settings = split_config(config).settings;
+        if let Some(mode) = FocusMode::from_config(&settings) {
             self.mode = mode;
         }
         self.todo.on_config_changed(config)?;
-        self.pomodoro.on_config_changed(config)
+        self.pomodoro.on_config_changed(&settings)
     }
 
     fn on_wakeup(&mut self, timestamp_ms: u64) -> bool {
