@@ -670,7 +670,8 @@ fn layout_controls(item: &ShelfItem, width: f32) -> (Vec<FocusRect>, Option<Focu
     (pills, toggle, height)
 }
 
-/// 卡片：由左到右、放不下換行；同一列底部對齊，名稱與「加入」因此各在同一條線上。回傳 `(卡片, 底端)`。
+/// 卡片：由左到右，放不下或高度不同就換行：同一列的卡片等高，上下緣、名稱與「加入」各在同一條線上，
+/// 小卡片上方也不會留白。回傳 `(卡片, 底端)`。
 fn layout_cells(cards: &[WidgetSize], width: f32, top: f32, scale: f32) -> (Vec<ShelfCell>, f32) {
     let right = width - BLOCK_PAD;
     // 每格：(格左緣, 格寬, 卡片寬, 卡片高)
@@ -680,7 +681,11 @@ fn layout_cells(cards: &[WidgetSize], width: f32, top: f32, scale: f32) -> (Vec<
         let (w, h) = size.dip_dimensions();
         let (card_w, card_h) = (w * scale, h * scale);
         let cell_w = card_w.max(CELL_MIN_W);
-        if rows.is_empty() || x + cell_w > right + 0.01 {
+        let same_height = rows
+            .last()
+            .and_then(|row| row.first())
+            .is_some_and(|first| (first.3 - card_h).abs() < 0.01);
+        if !same_height || x + cell_w > right + 0.01 {
             rows.push(Vec::new());
             x = BLOCK_PAD;
         }
@@ -1448,6 +1453,7 @@ mod tests {
             let (a, b) = (&pair[0], &pair[1]);
             if b.card.left > a.card.left {
                 // 同一列
+                assert!((a.card.top - b.card.top).abs() < 0.01, "{at}");
                 assert!((a.card.bottom - b.card.bottom).abs() < 0.01, "{at}");
                 assert!((a.title.top - b.title.top).abs() < 0.01, "{at}");
                 assert!((a.action.top - b.action.top).abs() < 0.01, "{at}");

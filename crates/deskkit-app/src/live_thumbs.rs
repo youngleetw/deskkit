@@ -4,7 +4,9 @@
 //!   音訊裝置。預覽自己不連網、不執行動作：沙盒送出的宿主動作一律丟棄。
 //! - **頻道租約**（[`ChannelLeases`]）：預覽的模式需要而桌面沒有訂閱的頻道，只在卡片看得見時訂閱；
 //!   [`LEASE_IDLE_MS`] 沒有人要就退訂。租約清單由 [`preview_channels`] 併入遙測執行緒的頻道清單。
-//!   第一筆可信的讀數送達前回覆「處理中」，管理中心維持骨架或上一張圖。
+//!   第一筆可信的讀數送達前回覆「處理中」，管理中心維持骨架或上一張圖；換外觀時若先前已有可信的讀數
+//!   （[`ChannelLeases::trusts`]），先用它們立刻重畫，新的讀數由每秒更新另外取得。
+//! - **本機狀態**（[`LocalProbe`]）：音訊裝置與 AI 用量的快取在背景執行緒讀取，UI 執行緒只讀結果。
 //! - **走勢歷史**：開啟期間保留最近 [`HISTORY_LEN`] 筆真實批次，新載入的沙盒重播這些批次；只有一筆讀數時
 //!   小工具自己畫成水平線，不補造數值。
 //! - **沙盒**：每個「套件＋模式」一個暫時性沙盒（KV 只在記憶體、不能發通知），最多 [`MAX_LIVE_SANDBOXES`]
@@ -21,6 +23,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use deskkit_common::family::registry::MODE_CONFIG_KEY;
@@ -53,6 +56,8 @@ const HOT_MS: u64 = 1_500;
 const FEED_MAX_AGE_MS: u64 = 250;
 /// 音訊裝置清單重新列舉的間隔（桌面上沒有音量小工具時才由預覽自己列舉）。
 const AUDIO_REFRESH_MS: u64 = 10_000;
+/// 本機的 AI 用量快取與登入狀態重新讀取的間隔。
+const AI_REFRESH_MS: u64 = 1_000;
 /// 離屏繪製遺失 GPU 裝置後，等這麼久再重建離屏資源重試。
 const DEVICE_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// 重建離屏資源的次數上限：仍遺失裝置就回報失敗，不再重試（重新開啟管理中心才再試）。
@@ -196,10 +201,20 @@ struct Lease {
     last_wanted_ms: u64,
 }
 
+/// 已退訂的頻道曾經有可信讀數的期間（批次時間戳，含頭尾）。
+#[derive(Debug, Clone, Copy)]
+struct PastSpan {
+    channel: TelemetryChannel,
+    from_ms: u64,
+    to_ms: u64,
+}
+
 /// 看得見的預覽需要的遙測頻道；釋放時清空 [`preview_channels`]。
 #[derive(Debug, Default)]
 struct ChannelLeases {
     leases: Vec<Lease>,
+    /// 退訂前的可信期間：走勢歷史中這段時間的批次仍可重播
+    past: Vec<PastSpan>,
     changed: bool,
 }
 
@@ -241,12 +256,44 @@ impl ChannelLeases {
 
     /// 退訂太久沒有人要的頻道。
     fn expire(&mut self, now_ms: u64) {
-        let before = self.leases.len();
-        self.leases
-            .retain(|l| now_ms.abs_diff(l.last_wanted_ms) < LEASE_IDLE_MS);
-        if self.leases.len() != before {
-            self.publish();
+        let (kept, expired): (Vec<Lease>, Vec<Lease>) = self
+            .leases
+            .iter()
+            .copied()
+            .partition(|l| now_ms.abs_diff(l.last_wanted_ms) < LEASE_IDLE_MS);
+        if expired.is_empty() {
+            return;
         }
+        self.leases = kept;
+        self.past.extend(
+            expired
+                .iter()
+                .filter(|l| l.ready_at_ms <= now_ms)
+                .map(|l| PastSpan {
+                    channel: l.channel,
+                    from_ms: l.ready_at_ms,
+                    to_ms: now_ms,
+                }),
+        );
+        self.publish();
+    }
+
+    /// `ts` 的批次是否有 `channels` 全部的可信讀數（目前的租約，或退訂以前的期間）。
+    fn trusts(&self, channels: &[TelemetryChannel], ts: u64) -> bool {
+        channels.iter().all(|channel| {
+            self.leases
+                .iter()
+                .any(|l| l.channel == *channel && l.ready_at_ms <= ts)
+                || self
+                    .past
+                    .iter()
+                    .any(|p| p.channel == *channel && (p.from_ms..=p.to_ms).contains(&ts))
+        })
+    }
+
+    /// 放掉早於 `oldest_ms`（走勢歷史最舊的一筆）的期間。
+    fn forget_before(&mut self, oldest_ms: u64) {
+        self.past.retain(|p| p.to_ms >= oldest_ms);
     }
 
     fn next_expiry_ms(&self) -> Option<u64> {
@@ -292,15 +339,41 @@ impl History {
             .push_back((telemetry.clone(), performance.clone()));
     }
 
-    /// 晚於 `after_ms`、且不早於 `ready_at_ms` 的批次。
-    fn since(
-        &self,
+    /// 晚於 `after_ms`、且 `channels` 都有可信讀數的批次。
+    fn since<'a>(
+        &'a self,
         after_ms: u64,
-        ready_at_ms: u64,
-    ) -> impl Iterator<Item = &(MaskedTelemetryBatch, PerformanceBatch)> {
+        channels: &'a [TelemetryChannel],
+        leases: &'a ChannelLeases,
+    ) -> impl Iterator<Item = &'a (MaskedTelemetryBatch, PerformanceBatch)> {
         self.entries.iter().filter(move |(batch, _)| {
-            batch.timestamp_ms > after_ms && batch.timestamp_ms >= ready_at_ms
+            batch.timestamp_ms > after_ms && leases.trusts(channels, batch.timestamp_ms)
         })
+    }
+
+    /// 最舊一筆的時間（沒有任何一筆時為 `None`）。
+    fn oldest_ms(&self) -> Option<u64> {
+        self.entries.front().map(|(batch, _)| batch.timestamp_ms)
+    }
+}
+
+/// 一張預覽的讀數狀況。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Readiness {
+    /// 目前的批次就有可信的讀數
+    Fresh,
+    /// 新的讀數還沒到，但有先前的可以立刻重畫
+    Earlier,
+    /// 從來沒有可信的讀數
+    Nothing,
+}
+
+/// 換外觀（沒有已知版次）時有先前的讀數就先畫；每秒更新只收新的讀數。
+const fn may_draw(readiness: Readiness, refresh: bool) -> bool {
+    match readiness {
+        Readiness::Fresh => true,
+        Readiness::Earlier => !refresh,
+        Readiness::Nothing => false,
     }
 }
 
@@ -429,8 +502,134 @@ struct LocalState {
     ai_credentials: bool,
     /// 最近一次同步的 AI 用量
     ai_state: Option<String>,
-    /// 音訊輸出裝置（時間, 狀態字串）
-    audio_devices: Option<(u64, String)>,
+    /// 音訊輸出裝置的狀態字串
+    audio_devices: Option<String>,
+}
+
+/// 請背景執行緒讀取的本機狀態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalQuery {
+    /// 最近一次同步的 AI 用量與登入狀態
+    Ai,
+    /// 音訊輸出裝置
+    Audio,
+}
+
+/// 背景執行緒的回覆。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LocalAnswer {
+    Ai {
+        credentials: bool,
+        state: Option<String>,
+    },
+    Audio(String),
+}
+
+/// 一種本機狀態的查詢進度。
+#[derive(Debug, Clone, Copy, Default)]
+struct QueryProgress {
+    /// 最近一次詢問的時間
+    asked_ms: Option<u64>,
+    waiting: bool,
+    answered: bool,
+}
+
+impl QueryProgress {
+    /// 該不該再問一次。
+    fn is_due(&self, now_ms: u64, every_ms: u64) -> bool {
+        !self.waiting
+            && self
+                .asked_ms
+                .is_none_or(|at| now_ms.abs_diff(at) >= every_ms)
+    }
+}
+
+/// 在背景執行緒讀取本機狀態（Core Audio 列舉、AI 快取與憑證檔）：UI 執行緒只送出要求與收回覆，不等待。
+/// 釋放時要求通道關閉，執行緒自行結束。
+struct LocalProbe {
+    ask: Option<Sender<LocalQuery>>,
+    answers: Receiver<LocalAnswer>,
+    ai: QueryProgress,
+    audio: QueryProgress,
+}
+
+impl LocalProbe {
+    fn spawn(answer: impl Fn(LocalQuery) -> LocalAnswer + Send + 'static) -> Self {
+        let (ask, queries) = mpsc::channel::<LocalQuery>();
+        let (reply, answers) = mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("deskkit-preview-local".to_string())
+            .spawn(move || {
+                for query in queries {
+                    if reply.send(answer(query)).is_err() {
+                        break;
+                    }
+                }
+            });
+        if let Err(err) = &started {
+            tracing::warn!(error = %err, "無法啟動預覽的本機狀態執行緒");
+        }
+        Self {
+            ask: started.is_ok().then_some(ask),
+            answers,
+            ai: QueryProgress::default(),
+            audio: QueryProgress::default(),
+        }
+    }
+
+    /// 收下已完成的回覆。
+    fn collect(&mut self, local: &mut LocalState) {
+        while let Ok(answer) = self.answers.try_recv() {
+            let progress = match answer {
+                LocalAnswer::Ai { credentials, state } => {
+                    local.ai_credentials = credentials;
+                    local.ai_state = state;
+                    &mut self.ai
+                }
+                LocalAnswer::Audio(devices) => {
+                    local.audio_devices = Some(devices);
+                    &mut self.audio
+                }
+            };
+            progress.waiting = false;
+            progress.answered = true;
+        }
+    }
+
+    /// 需要 `query`：太舊時請背景重新讀取。回傳是否已有結果可用（背景執行緒無法使用時不再等待）。
+    fn want(&mut self, query: LocalQuery, now_ms: u64) -> bool {
+        let (progress, every_ms) = match query {
+            LocalQuery::Ai => (&mut self.ai, AI_REFRESH_MS),
+            LocalQuery::Audio => (&mut self.audio, AUDIO_REFRESH_MS),
+        };
+        if progress.is_due(now_ms, every_ms) {
+            progress.asked_ms = Some(now_ms);
+            if self.ask.as_ref().is_some_and(|ask| ask.send(query).is_ok()) {
+                progress.waiting = true;
+            } else {
+                self.ask = None;
+            }
+        }
+        progress.answered || self.ask.is_none()
+    }
+}
+
+/// 讀取本機狀態（背景執行緒）：只讀本機，不連網；憑證檔只確認存不存在。
+fn read_local(data_dir: &Path, query: LocalQuery) -> LocalAnswer {
+    match query {
+        LocalQuery::Ai => {
+            let secrets = data_dir.join("secrets");
+            LocalAnswer::Ai {
+                credentials: ["ai-codex", "ai-claude", "ai-gemini", "ai-openrouter"]
+                    .iter()
+                    .any(|name| secrets.join(format!("{name}.bin")).is_file()),
+                state: deskkit_connect::last_live_state(data_dir),
+            }
+        }
+        LocalQuery::Audio => LocalAnswer::Audio(deskkit_telemetry::serialize_audio_devices_state(
+            &deskkit_telemetry::enumerate_audio_output_devices(),
+        )),
+    }
 }
 
 /// 組出這張預覽的設定：桌面上或本機已有的真實資料；沒有時如實告知小工具，不補造任何內容。
@@ -451,7 +650,7 @@ fn preview_config(
             }
         }
     }
-    if let Some((_, devices)) = local
+    if let Some(devices) = local
         .audio_devices
         .as_ref()
         .filter(|_| manifest.has_telemetry_permission("audio.volume"))
@@ -562,10 +761,10 @@ impl LiveInstance {
         &mut self,
         pkg: &InstalledWidgetPackage,
         config: &PreviewConfig,
-        history: &History,
-        ready_at_ms: u64,
+        readings: (&History, &ChannelLeases, &[TelemetryChannel]),
         now_ms: u64,
     ) {
+        let (history, leases, channels) = readings;
         if self.config != config.values {
             self.config.clone_from(&config.values);
             self.push_config();
@@ -581,7 +780,7 @@ impl LiveInstance {
             // 系統時間被往回調：從新的時間重新開始
             self.fed_ts = 0;
         }
-        for (batch, performance) in history.since(self.fed_ts, ready_at_ms) {
+        for (batch, performance) in history.since(self.fed_ts, channels, leases) {
             self.fed_ts = batch.timestamp_ms;
             if self
                 .sandbox
@@ -717,9 +916,9 @@ pub struct ThumbnailHost {
     feed: Option<LiveFeed>,
     history: History,
     leases: ChannelLeases,
-    /// DeskKit 資料根目錄：只用來確認 AI 服務的憑證檔存不存在（不讀取內容）
-    data_dir: PathBuf,
+    /// 背景執行緒最近一次讀到的本機狀態
     local: LocalState,
+    probe: LocalProbe,
     /// 只用來讀取各套件的預設設定（不存在的資料夾：一律使用預設值）
     defaults_dir: PathBuf,
     revisions: u64,
@@ -735,6 +934,7 @@ pub struct ThumbnailHost {
 impl ThumbnailHost {
     /// 建立預覽產生器。`data_dir` 為 DeskKit 資料根目錄（`configs` 的上一層）。
     pub fn new(gpu: &SharedGpuDevice, data_dir: &Path, max_live: usize) -> Self {
+        let data_dir = data_dir.to_path_buf();
         Self {
             offscreen: OffscreenRenderer::new(gpu),
             font_files: Vec::new(),
@@ -744,8 +944,12 @@ impl ThumbnailHost {
             feed: None,
             history: History::default(),
             leases: ChannelLeases::default(),
-            data_dir: data_dir.to_path_buf(),
-            local: LocalState::default(),
+            local: LocalState {
+                // 讀到結果以前不宣稱未登入
+                ai_credentials: true,
+                ..LocalState::default()
+            },
+            probe: LocalProbe::spawn(move |query| read_local(&data_dir, query)),
             defaults_dir: std::env::temp_dir().join("deskkit-thumbnail-defaults"),
             revisions: 0,
             warmed: HashSet::new(),
@@ -783,11 +987,9 @@ impl ThumbnailHost {
     /// 換上最新的來源資料，並記入走勢歷史。
     pub fn observe(&mut self, feed: LiveFeed) {
         self.history.push(&feed.telemetry, &feed.performance);
-        let secrets = self.data_dir.join("secrets");
-        self.local.ai_state = deskkit_connect::last_live_state(&self.data_dir);
-        self.local.ai_credentials = ["ai-codex", "ai-claude", "ai-gemini", "ai-openrouter"]
-            .iter()
-            .any(|name| secrets.join(format!("{name}.bin")).is_file());
+        if let Some(oldest) = self.history.oldest_ms() {
+            self.leases.forget_before(oldest);
+        }
         self.feed = Some(feed);
     }
 
@@ -888,12 +1090,29 @@ impl ThumbnailHost {
             .iter()
             .filter_map(|name| TelemetryChannel::from_permission_name(name))
             .collect();
-        self.refresh_audio_devices(&pkg.manifest, now_ms);
+        let local_ready = self.want_local_state(&pkg.manifest, now_ms);
         let Some(feed) = self.feed.as_ref() else {
             return Ok(());
         };
         let ready_at_ms = self.leases.want(&channels, &feed.desktop_channels, now_ms);
-        if !channels.is_empty() && feed.telemetry.timestamp_ms < ready_at_ms {
+        let mode = mode_of(&pkg.manifest, &settings);
+        let readiness = if channels.is_empty() || feed.telemetry.timestamp_ms >= ready_at_ms {
+            Readiness::Fresh
+        } else if self
+            .live
+            .iter()
+            .any(|i| i.package == pkg.id() && i.mode == mode && i.fed_ts > 0)
+            || self
+                .history
+                .since(0, &channels, &self.leases)
+                .next()
+                .is_some()
+        {
+            Readiness::Earlier
+        } else {
+            Readiness::Nothing
+        };
+        if !local_ready || !may_draw(readiness, req.known_revision.is_some()) {
             req.pending = true;
             return Ok(());
         }
@@ -907,7 +1126,6 @@ impl ThumbnailHost {
                 .and_then(|state| state.tiles.clone()),
         };
         let config = preview_config(&pkg.manifest, settings, desktop, &self.local);
-        let mode = mode_of(&pkg.manifest, &config.values);
         let Some(index) = self.instance_index(wasm_host, pkg, mode, now_ms, req)? else {
             req.unchanged = true;
             return Ok(());
@@ -916,7 +1134,12 @@ impl ThumbnailHost {
             return Ok(());
         };
         instance.last_used_ms = now_ms;
-        instance.advance(pkg, &config, &self.history, ready_at_ms, now_ms);
+        instance.advance(
+            pkg,
+            &config,
+            (&self.history, &self.leases, &channels),
+            now_ms,
+        );
         let (nodes, revision) = instance
             .nodes_for(req, backdrop.signature(), now_ms, &mut self.revisions)
             .map_err(RenderFailure::Message)?;
@@ -948,28 +1171,21 @@ impl ThumbnailHost {
         Ok(())
     }
 
-    /// 桌面上沒有音量小工具時，預覽自己列舉音訊輸出裝置（只讀本機，不連網）。
-    fn refresh_audio_devices(&mut self, manifest: &WidgetManifest, now_ms: u64) {
-        if !manifest.has_telemetry_permission("audio.volume") {
-            return;
+    /// 這個套件需要的本機狀態：收下背景讀到的結果，太舊時請背景重新讀取；回傳是否已有結果可用。
+    /// 桌面上已有音量小工具時用它的裝置清單，預覽不另外列舉。
+    fn want_local_state(&mut self, manifest: &WidgetManifest, now_ms: u64) -> bool {
+        self.probe.collect(&mut self.local);
+        if manifest.widget.id == AI_USAGE_ID {
+            return self.probe.want(LocalQuery::Ai, now_ms);
         }
         let from_desktop = self.feed.as_ref().is_some_and(|feed| {
             feed.desktop.iter().any(|state| {
                 state.package == manifest.widget.id && state.config.contains_key(AUDIO_STATE_KEY)
             })
         });
-        let fresh = self
-            .local
-            .audio_devices
-            .as_ref()
-            .is_some_and(|(at, _)| now_ms.abs_diff(*at) < AUDIO_REFRESH_MS);
-        if !from_desktop && !fresh {
-            let devices = deskkit_telemetry::enumerate_audio_output_devices();
-            self.local.audio_devices = Some((
-                now_ms,
-                deskkit_telemetry::serialize_audio_devices_state(&devices),
-            ));
-        }
+        !manifest.has_telemetry_permission("audio.volume")
+            || from_desktop
+            || self.probe.want(LocalQuery::Audio, now_ms)
     }
 
     /// 取得（必要時載入）這個「套件＋模式」的沙盒；沙盒已滿且都在畫面上、而這只是每秒更新時為 `None`。
@@ -1145,6 +1361,84 @@ mod tests {
         assert_eq!(leases.want(&[], &[], 10_000), 0);
     }
 
+    /// 視窗離開前景 35 秒：頻道已退訂、沙盒已釋放。回來換外觀時先用先前的讀數立刻重畫，新的讀數另外取得。
+    #[test]
+    fn a_restyle_after_35_seconds_draws_from_the_earlier_readings() {
+        let cpu = [TelemetryChannel::CpuUtility];
+        let performance = PerformanceBatch::default();
+        let (mut leases, mut history) = (ChannelLeases::default(), History::default());
+        for second in 10..=14 {
+            leases.want(&cpu, &[], second * 1_000);
+            history.push(&batch(second * 1_000), &performance);
+        }
+        leases.expire(17_000);
+        assert!(preview_channels().is_empty(), "看不見時不訂閱");
+        // 期間其他頻道仍有批次：其中沒有這個頻道的讀數
+        history.push(&batch(30_000), &performance);
+        leases.forget_before(10_000);
+
+        let back = 49_000;
+        let ready_at = leases.want(&cpu, &[], back);
+        assert!(ready_at > back, "新的讀數還沒到");
+        assert_eq!(preview_channels(), cpu, "同時重新訂閱");
+        let replayed = |leases: &ChannelLeases, history: &History| -> Vec<u64> {
+            history
+                .since(0, &cpu, leases)
+                .map(|(b, _)| b.timestamp_ms)
+                .collect()
+        };
+        // 第一筆（10 秒）是剛訂閱時的讀數，不可信
+        assert_eq!(
+            replayed(&leases, &history),
+            [11_000, 12_000, 13_000, 14_000]
+        );
+        history.push(&batch(back + 250), &performance);
+        assert_eq!(replayed(&leases, &history).last(), Some(&(back + 250)));
+
+        assert!(may_draw(Readiness::Earlier, false), "換外觀立刻重畫");
+        assert!(!may_draw(Readiness::Earlier, true), "每秒更新等新的讀數");
+        assert!(!may_draw(Readiness::Nothing, false));
+        assert!(may_draw(Readiness::Fresh, true));
+        // 走勢歷史不再有那段時間：一併放掉
+        leases.forget_before(18_000);
+        assert!(leases.past.is_empty());
+    }
+
+    #[test]
+    fn local_state_is_read_off_the_ui_thread() {
+        let ui = std::thread::current().id();
+        let mut probe = LocalProbe::spawn(move |query| {
+            assert_ne!(std::thread::current().id(), ui);
+            match query {
+                LocalQuery::Ai => LocalAnswer::Ai {
+                    credentials: false,
+                    state: Some("v2|ok".to_string()),
+                },
+                LocalQuery::Audio => LocalAnswer::Audio("1|喇叭".to_string()),
+            }
+        });
+        let mut local = LocalState::default();
+        assert!(!probe.want(LocalQuery::Audio, 1_000), "還沒有結果：不等待");
+        assert!(!probe.want(LocalQuery::Ai, 1_000));
+        let started = Instant::now();
+        while !(probe.audio.answered && probe.ai.answered) {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::yield_now();
+            probe.collect(&mut local);
+        }
+        assert_eq!(local.audio_devices.as_deref(), Some("1|喇叭"));
+        assert_eq!(local.ai_state.as_deref(), Some("v2|ok"));
+        // 有結果後一直可用；到期才在背景重新讀取
+        assert!(probe.want(LocalQuery::Audio, 5_000));
+        assert_eq!(probe.audio.asked_ms, Some(1_000));
+        assert!(probe.want(LocalQuery::Audio, 1_000 + AUDIO_REFRESH_MS));
+        assert_eq!(probe.audio.asked_ms, Some(1_000 + AUDIO_REFRESH_MS));
+        // 背景執行緒無法使用：不無限等待
+        probe.ask = None;
+        probe.ai = QueryProgress::default();
+        assert!(probe.want(LocalQuery::Ai, 1_000));
+    }
+
     #[test]
     fn history_keeps_only_real_batches_in_order() {
         let mut history = History::default();
@@ -1154,15 +1448,21 @@ mod tests {
         for ts in [1_000, 1_000, 2_000, 3_000] {
             history.push(&batch(ts), &performance);
         }
-        let stamps = |after, ready| -> Vec<u64> {
+        let cpu = [TelemetryChannel::CpuUtility];
+        let mut leases = ChannelLeases::default();
+        let stamps = |after, leases: &ChannelLeases| -> Vec<u64> {
             history
-                .since(after, ready)
+                .since(after, &cpu, leases)
                 .map(|(b, _)| b.timestamp_ms)
                 .collect()
         };
-        assert_eq!(stamps(0, 0), [1_000, 2_000, 3_000]);
-        assert_eq!(stamps(2_000, 0), [3_000]);
-        assert_eq!(stamps(0, 2_000), [2_000, 3_000], "訂閱前的讀數不採用");
+        assert!(stamps(0, &leases).is_empty(), "沒有訂閱過");
+        leases.want(&cpu, &[], 1_750);
+        assert_eq!(stamps(0, &leases), [2_000, 3_000], "訂閱前的讀數不採用");
+        assert_eq!(stamps(2_000, &leases), [3_000]);
+        let mut desktop = ChannelLeases::default();
+        desktop.want(&cpu, &cpu, 3_000);
+        assert_eq!(stamps(0, &desktop), [1_000, 2_000, 3_000]);
         for ts in 4..200 {
             history.push(&batch(ts * 1_000), &performance);
         }

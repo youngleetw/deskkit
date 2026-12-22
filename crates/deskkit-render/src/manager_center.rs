@@ -2184,7 +2184,12 @@ impl ManagerUiState {
             active |= sp.step(dt, omega);
         }
         active |= self.thumb_progress.step_fades(now);
-        active |= self.shelf_tilt.deck.advance(now).animating;
+        let tilting = self.shelf_tilt.deck.advance(now).animating;
+        active |= tilting;
+        if scrolling || tilting {
+            // 傾斜與捲動期間不更新資料，兩者停下來後再補
+            self.thumb_progress.hold_refresh(now);
+        }
         self.animating = active;
         active
     }
@@ -5880,7 +5885,8 @@ pub fn show_manager_center(
                         gallery_runtime::ThumbPump::Busy => 0,
                         _ if desktop_busy || runtime.ui.animating => 8,
                         gallery_runtime::ThumbPump::Waiting => {
-                            runtime.ui.thumb_progress.poll_wait_ms(Instant::now())
+                            let poll = runtime.ui.thumb_progress.poll_wait_ms(Instant::now());
+                            poll.min(runtime.refresh_wait_ms())
                         }
                         // 閒置等待（`FP-11`）：只等到宿主的下一個期限、需要輪詢的狀態或下一次預覽更新
                         gallery_runtime::ThumbPump::Idle => {
@@ -11405,10 +11411,7 @@ unsafe fn paint_tab_widget_detail(
                 bottom: disclosure_mid + 8.0,
             },
             colors.text_muted,
-            IconSurface {
-                high_contrast: colors.high_contrast,
-                light_surface: false,
-            },
+            IconSurface::behind(colors.text_muted, colors.high_contrast),
         );
         ui.hits.push(HitZone {
             id: HitId::WidgetAppearanceToggle(w_idx),
@@ -11935,10 +11938,7 @@ unsafe fn paint_account_card(
                     bottom: row_mid + 8.0,
                 },
                 colors.text_secondary,
-                IconSurface {
-                    high_contrast: colors.high_contrast,
-                    light_surface: false,
-                },
+                IconSurface::behind(colors.text_secondary, colors.high_contrast),
             );
             let name_left = page.x0 + CARD_PAD + 24.0;
             draw_ui_text(
@@ -12250,10 +12250,7 @@ unsafe fn draw_widget_badge(
                 bottom: rect.bottom - 3.5,
             },
             sidebar_glyph_color(colors, selected),
-            IconSurface {
-                high_contrast: colors.high_contrast,
-                light_surface: false,
-            },
+            IconSurface::behind(sidebar_glyph_color(colors, selected), colors.high_contrast),
         );
     }
     Ok(())

@@ -8,6 +8,8 @@
 //! 次要內容收進可收合群組（漸進式揭露，`DESIGN_SYSTEM` §15）：預設收合，點擊群組標題展開；
 //! 收合時群組內容不繪製，但浮動復原提示與復原時限不受影響。
 
+#![forbid(unsafe_code)]
+
 use deskkit_common::{CATEGORY_OTHER, CustomCategory};
 
 use super::ManagerCenterInput;

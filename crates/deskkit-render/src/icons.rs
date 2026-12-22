@@ -33,6 +33,8 @@ pub enum ButtonStyle {
     Primary,
     /// `:plain`：只有圖示，平時不畫底色（次要的媒體控制等）
     Plain,
+    /// `:disabled`：變淡、不回應滑鼠與鍵盤（目前沒有作用對象的動作）
+    Disabled,
 }
 
 /// 拆出按鈕圖示名稱與樣式後綴：`"play:primary"` → `(Some("play"), Primary)`；
@@ -50,6 +52,8 @@ pub fn button_style(icon: Option<&str>) -> (Option<&str>, ButtonStyle) {
         (base, ButtonStyle::Primary)
     } else if let Some(base) = name.strip_suffix(":plain") {
         (base, ButtonStyle::Plain)
+    } else if let Some(base) = name.strip_suffix(":disabled") {
+        (base, ButtonStyle::Disabled)
     } else {
         (name, ButtonStyle::Standard)
     };
@@ -154,6 +158,18 @@ pub struct IconSurface {
     pub high_contrast: bool,
     /// 繪製於淺色卡片表面（如淺色主題卡片）：雲朵與天氣飾色自動調整為高對比淺色系
     pub light_surface: bool,
+}
+
+impl IconSurface {
+    /// 由單色圖示在這個表面上的顏色推得明暗：深色圖示代表淺色表面（含選取列的強調色底槽）。
+    #[must_use]
+    pub fn behind(glyph: ColorRgba, high_contrast: bool) -> Self {
+        let luma = glyph.r * 0.299 + glyph.g * 0.587 + glyph.b * 0.114;
+        Self {
+            high_contrast,
+            light_surface: !high_contrast && luma < 0.45,
+        }
+    }
 }
 
 /// 在指定矩形範圍內置中繪製圓潤 SF Symbols 風格 Direct2D 向量圖示（預設深色／彩色徽章語境）。
@@ -2175,6 +2191,10 @@ mod tests {
             (Some("play"), ButtonStyle::Primary)
         );
         assert_eq!(button_style(Some(":primary")), (None, ButtonStyle::Primary));
+        assert_eq!(
+            button_style(Some("vol_up:disabled")),
+            (Some("vol_up"), ButtonStyle::Disabled)
+        );
         assert_eq!(
             button_style(Some("next:plain")),
             (Some("next"), ButtonStyle::Plain)
