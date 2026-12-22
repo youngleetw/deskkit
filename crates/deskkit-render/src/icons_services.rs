@@ -173,16 +173,16 @@ unsafe fn draw_openai(pen: &IconPen<'_>) -> Result<(), RenderError> {
             .map_err(|e| classify_dx_error("openai icon open", &e))?;
         for step in 0..6_u8 {
             let (sin, cos) = (f32::from(step) * std::f32::consts::FRAC_PI_3).sin_cos();
-            let spin = |(x, y): (f32, f32)| at(pen, (x * cos - y * sin, x * sin + y * cos));
-            sink.BeginFigure(spin(STRAND[0]), D2D1_FIGURE_BEGIN_HOLLOW);
+            let rotate = |(x, y): (f32, f32)| at(pen, (x * cos - y * sin, x * sin + y * cos));
+            sink.BeginFigure(rotate(STRAND[0]), D2D1_FIGURE_BEGIN_HOLLOW);
             for corner in STRAND.windows(3) {
-                sink.AddLine(spin(toward(corner[1], corner[0])));
+                sink.AddLine(rotate(toward(corner[1], corner[0])));
                 sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
-                    point1: spin(corner[1]),
-                    point2: spin(toward(corner[1], corner[2])),
+                    point1: rotate(corner[1]),
+                    point2: rotate(toward(corner[1], corner[2])),
                 });
             }
-            sink.AddLine(spin(STRAND[4]));
+            sink.AddLine(rotate(STRAND[4]));
             sink.EndFigure(D2D1_FIGURE_END_OPEN);
         }
         sink.Close()
