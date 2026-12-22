@@ -285,10 +285,12 @@ pub fn empty_state_wires(package_id: &str) -> Vec<String> {
     match package_id {
         "com.deskkit.weather" => vec![WEATHER_NO_DATA.to_string()],
         "com.deskkit.stocks" => vec![STOCKS_NO_DATA.to_string()],
-        "com.deskkit.ai-usage" => vec![
-            "ai_live_state = v2|ok||codex;signed_out;|claude;signed_out;|gemini;signed_out;|openrouter;signed_out;"
-                .to_string(),
-        ],
+        "com.deskkit.ai-usage" => {
+            let all = deskkit_common::ai_providers::AI_PROVIDERS
+                .map(|p| format!("{};signed_out;", p.id))
+                .join("|");
+            vec![format!("ai_live_state = v2|ok||{all}")]
+        }
         _ => Vec::new(),
     }
 }
@@ -393,6 +395,72 @@ pub fn ai_all_signed_in(now_ms: u64) -> String {
             &ai_entry("openrouter", "ok", "", &[("", AI_MONTH, 26, None)], now_ms),
         ],
     )
+}
+
+/// 帳號清單的預覽圖：與清單相符的小工具狀態（設定鍵、值）。`linked` 是已連結的服務與最近一次
+/// 更新是否成功；沒有列出的服務都是未登入。沒有任何服務時為空清單。
+#[must_use]
+pub fn account_state_wires(
+    package_id: &str,
+    linked: &[(&str, bool)],
+    feeds: bool,
+    now_ms: u64,
+) -> Vec<(String, String)> {
+    let connected = |service: &str| {
+        if linked.iter().any(|(id, _)| *id == service) {
+            "connected"
+        } else {
+            "none"
+        }
+    };
+    if linked.is_empty() && !feeds {
+        return Vec::new();
+    }
+    let split = |wire: String| {
+        wire.split_once('=')
+            .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
+    };
+    let wires = match package_id {
+        "com.deskkit.ai-usage" => {
+            let entries: Vec<String> = deskkit_common::ai_providers::AI_PROVIDERS
+                .iter()
+                .zip(0_u8..)
+                .map(|(p, at)| {
+                    let Some((_, fresh)) = linked.iter().find(|(id, _)| *id == p.id) else {
+                        return format!("{};signed_out;", p.id);
+                    };
+                    let status = if *fresh { "ok" } else { "error" };
+                    let quotas = ai_windows(18 + at * 9, 62 - at * 5);
+                    ai_entry(p.id, status, "", &quotas, now_ms)
+                })
+                .collect();
+            let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
+            vec![ai_wire(now_ms, "ok", &entries)]
+        }
+        "com.deskkit.time" => {
+            let mut wires = demo_state_wires(package_id, now_ms);
+            wires.push(format!(
+                "calendar_account_state = v1;g={};m={}",
+                connected("calendar_google"),
+                connected("calendar_microsoft")
+            ));
+            wires
+        }
+        "com.deskkit.focus" => vec![
+            format!(
+                "todo_account_state = v1;g={};m={};a={}",
+                connected("todo_google"),
+                connected("todo_microsoft"),
+                connected("todo_apple")
+            ),
+            format!(
+                "todo_state = v1;st=ok;at={};t=g~a~0~回覆會議邀請;t=g~b~0~預約牙醫;t=g~c~1~買牛奶",
+                now_ms / 1_000
+            ),
+        ],
+        _ => Vec::new(),
+    };
+    wires.into_iter().filter_map(split).collect()
 }
 
 /// 這個套件要另外稽核的狀態；沒有的回傳空清單。
@@ -630,8 +698,11 @@ fn stocks() -> Vec<AuditSample> {
         sample("missing-symbol")
             .with_config("symbols", "1199,DEMO,NOPE,^IDX")
             .push(format!(
-                "stocks_live_state = 1|{now_s}|480;1199|測試電子|TWD|118|111|{now_s}|{spark};DEMO|Demo Labs|USD|118|121.5|{now_s}|{spark};NOPE||||||;^IDX|示範指數|USD|4118.2|4100.1|{now_s}|{spark}"
+                "stocks_live_state = 1|{now_s}|480;1199|測試電子|TWD|118|111|{now_s}|{spark};DEMO|Demo Labs|USD|118|121.5|{now_s}|{spark};NOPE|?|||||;^IDX|示範指數|USD|4118.2|4100.1|{now_s}|{spark}"
             )),
+        sample("unknown-symbols")
+            .with_config("symbols", "NOPE,NADA")
+            .push(format!("stocks_live_state = 1|{now_s}|480;NOPE|?|||||;NADA|?|||||")),
         sample("long-names")
             .with_config("symbols", "009988A.TW,LONGCO-B.EX,^LONGINDEX,1199")
             .push(format!(

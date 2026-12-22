@@ -1,4 +1,5 @@
-//! AI 服務圖示（清單見 [`deskkit_common::ai_providers`]，另有 Gemini）。
+//! 帳號服務的圖示：AI 服務（清單見 [`deskkit_common::ai_providers`]，另有 Gemini），以及行事曆與待辦的
+//! Google、Microsoft 與 iCloud。
 //!
 //! 全部是自行繪製的向量近似圖形，不含任何外部圖檔；14–20 DIP 時以輪廓與配色辨識。
 //! 品牌本身是多色或有固定色的圖示使用自己的顏色；標誌是黑白的（`OpenAI`、`OpenRouter`、Grok、
@@ -143,6 +144,9 @@ fn shapes_of(name: &str, mono: bool) -> Option<&'static [Shape]> {
         "huggingface" => HUGGINGFACE,
         "kilo" => KILO,
         "poe" => POE,
+        "google" => GOOGLE,
+        "microsoft" => MICROSOFT,
+        "icloud" => ICLOUD,
         _ => return None,
     })
 }
@@ -403,6 +407,97 @@ const POE: &[Shape] = &[fill(
         C(14.2, 8.0, 14.9, 8.7, 14.9, 9.9),
         C(14.9, 11.1, 14.2, 11.8, 12.6, 11.8),
         L(10.3, 11.8),
+        Z,
+    ],
+)];
+
+/// 四色的字母 G：右側是藍色的橫槓與弧線，往下接綠、黃、紅。
+const GOOGLE: &[Shape] = &[
+    fill(
+        Tint::Solid(BLUE),
+        &[
+            M(12.0, 9.9),
+            L(22.39, 9.9),
+            C(23.13, 13.57, 21.88, 17.37, 19.09, 19.88),
+            L(16.15, 16.61),
+            C(16.91, 15.92, 17.49, 15.06, 17.83, 14.1),
+            L(12.0, 14.1),
+            Z,
+        ],
+    ),
+    fill(
+        Tint::Solid(GREEN),
+        &[
+            M(19.09, 19.88),
+            C(16.72, 22.02, 13.5, 22.97, 10.34, 22.47),
+            C(7.18, 21.97, 4.42, 20.07, 2.82, 17.3),
+            L(6.63, 15.1),
+            C(7.57, 16.72, 9.18, 17.83, 11.03, 18.12),
+            C(12.88, 18.42, 14.76, 17.86, 16.15, 16.61),
+            Z,
+        ],
+    ),
+    fill(
+        Tint::Solid(YELLOW),
+        &[
+            M(2.82, 17.3),
+            C(0.93, 14.02, 0.93, 9.98, 2.82, 6.7),
+            L(6.63, 8.9),
+            C(5.52, 10.82, 5.52, 13.18, 6.63, 15.1),
+            Z,
+        ],
+    ),
+    fill(
+        Tint::Solid(RED),
+        &[
+            M(2.82, 6.7),
+            C(4.48, 3.82, 7.41, 1.88, 10.71, 1.48),
+            C(14.01, 1.07, 17.31, 2.24, 19.63, 4.64),
+            L(16.46, 7.69),
+            C(15.11, 6.29, 13.18, 5.61, 11.24, 5.85),
+            C(9.31, 6.08, 7.6, 7.21, 6.63, 8.9),
+            Z,
+        ],
+    ),
+];
+
+/// 四色方塊。
+const MICROSOFT: &[Shape] = &[
+    fill(
+        Tint::Solid(rgb(242, 80, 34)),
+        &[M(2.0, 2.0), L(11.4, 2.0), L(11.4, 11.4), L(2.0, 11.4), Z],
+    ),
+    fill(
+        Tint::Solid(rgb(127, 186, 0)),
+        &[M(12.6, 2.0), L(22.0, 2.0), L(22.0, 11.4), L(12.6, 11.4), Z],
+    ),
+    fill(
+        Tint::Solid(rgb(0, 164, 239)),
+        &[M(2.0, 12.6), L(11.4, 12.6), L(11.4, 22.0), L(2.0, 22.0), Z],
+    ),
+    fill(
+        Tint::Solid(rgb(255, 185, 0)),
+        &[
+            M(12.6, 12.6),
+            L(22.0, 12.6),
+            L(22.0, 22.0),
+            L(12.6, 22.0),
+            Z,
+        ],
+    ),
+];
+
+/// 由淺到深的藍色雲朵：一般的雲朵圖形，不是 Apple 的標誌。
+const ICLOUD: &[Shape] = &[fill(
+    Tint::Across(rgb(90, 200, 250), rgb(0, 122, 255)),
+    &[
+        M(6.4, 19.4),
+        C(3.2, 19.4, 1.0, 17.2, 1.0, 14.4),
+        C(1.0, 11.9, 2.7, 10.0, 5.0, 9.5),
+        C(5.7, 6.5, 8.3, 4.6, 11.3, 4.6),
+        C(14.6, 4.6, 17.2, 6.7, 18.0, 9.7),
+        C(20.9, 9.9, 23.0, 12.0, 23.0, 14.6),
+        C(23.0, 17.3, 20.8, 19.4, 18.0, 19.4),
         Z,
     ],
 )];
@@ -904,10 +999,21 @@ mod tests {
     #[test]
     fn service_icons_are_reachable_by_name() {
         let providers = deskkit_common::ai_providers::AI_PROVIDERS;
-        for name in providers.iter().map(|p| p.icon).chain(["gemini"]) {
+        for name in
+            providers
+                .iter()
+                .map(|p| p.icon)
+                .chain(["gemini", "google", "microsoft", "icloud"])
+        {
             assert!(is_service_icon(name), "{name}");
             assert!(crate::icons::is_supported_icon(name));
             assert!(crate::icons::is_supported_icon(&format!("{name}-mono")));
+        }
+        for service in deskkit_common::account_services::groups()
+            .iter()
+            .flat_map(|g| g.services)
+        {
+            assert!(is_service_icon(service.icons[0]), "{}", service.id);
         }
         assert!(!is_service_icon("cpu"));
     }

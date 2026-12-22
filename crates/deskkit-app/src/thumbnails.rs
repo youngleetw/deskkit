@@ -466,7 +466,13 @@ fn feed_demo(
     performance: &PerformanceBatch,
 ) {
     if instance.empty {
-        let wires = crate::audit_samples::empty_state_wires(pkg.id());
+        // 這張預覽指定的狀態（例如示範的帳號已經登入）優先
+        let given = |wire: &String| {
+            let key = wire.split_once('=').map_or("", |(key, _)| key.trim());
+            instance.config.contains_key(key)
+        };
+        let mut wires = crate::audit_samples::empty_state_wires(pkg.id());
+        wires.retain(|wire| !given(wire));
         for wire in &wires {
             let _ = instance.sandbox.on_config_changed(wire);
         }

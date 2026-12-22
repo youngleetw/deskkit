@@ -299,6 +299,24 @@ impl<'a> Block<'a> {
         self
     }
 
+    /// 兩項並排的服務改為一列一項的樣子；本來就是一列一項或一欄一個群組時為 `None`。
+    fn stacked(&self) -> Option<Self> {
+        if self.per_row != 2 || self.groups.is_some() || self.section.usage.quotas.len() < 2 {
+            return None;
+        }
+        let quotas: Vec<&Quota> = self.rows.iter().flat_map(|r| r.quotas.clone()).collect();
+        let complete = self.rows.iter().all(|r| r.notes == r.has_reset());
+        let mut block = self.clone();
+        block.per_row = 1;
+        block.arrange(&quotas);
+        if !complete {
+            for row in &mut block.rows {
+                row.notes = false;
+            }
+        }
+        Some(block)
+    }
+
     /// 格子裡的額度名稱。
     fn label(&self, quota: &Quota) -> String {
         if self.groups.is_some() {
@@ -549,6 +567,37 @@ impl<'a> Grid<'a> {
         }
     }
 
+    /// 同一列的另一格比較高時，兩項並排的服務改為一列一項，用額度填滿空白；總高度不變。
+    fn fill(mut self) -> Self {
+        for row in 0..self.rows() {
+            for side in 0..2 {
+                let room = self.cells(row)[1 - side];
+                let column = if side == 0 {
+                    &mut self.left
+                } else {
+                    &mut self.right
+                };
+                let scale = column.scale;
+                if let Some(block) = column.blocks.get_mut(row)
+                    && let Some(stacked) = block.stacked()
+                    && stacked.height(scale) <= room
+                {
+                    *block = stacked;
+                }
+            }
+        }
+        self
+    }
+
+    /// 是否有一列的左右兩格高度差很多（較矮的服務下方會留下大片空白）。
+    fn is_uneven(&self) -> bool {
+        const MAX_BLANK: f32 = 40.0;
+        (0..self.rows()).any(|row| {
+            let [left, right] = self.cells(row);
+            (left - right).abs() > MAX_BLANK
+        })
+    }
+
     /// 列數：安靜列接在右欄的服務之後。
     fn rows(&self) -> usize {
         let right = self.right.blocks.len() + usize::from(self.right.quiet);
@@ -615,6 +664,7 @@ impl<'a> Grid<'a> {
             .map(|scale| Self::new(sections, quiet, width, scale))
             .find(|grid| grid.height() <= budget)
             .unwrap_or_else(|| Self::new(sections, quiet, width, Scale::NORMAL).shrink_to(budget))
+            .fill()
     }
 }
 
@@ -1180,6 +1230,44 @@ impl<'a> View<'a> {
         card(STACK_GAP, children)
     }
 
+    /// 四個以內的服務依高度分成左右兩欄，各欄由上而下；兩欄字級一致。
+    fn split_columns(
+        sections: &[Section<'a>],
+        quiet: bool,
+        width: f32,
+        budget: f32,
+    ) -> [Column<'a>; 2] {
+        // 一欄可能只有一個內容較多的服務
+        let split = (1..sections.len())
+            .min_by(|&a, &b| {
+                let taller = |at: usize| {
+                    let measure = |part: &[Section<'a>], quiet| {
+                        Column::new(part, quiet, width, Scale::NORMAL).height()
+                    };
+                    measure(&sections[..at], false).max(measure(&sections[at..], quiet))
+                };
+                taller(a).total_cmp(&taller(b))
+            })
+            .unwrap_or(sections.len());
+        let mut left = Self::fit(&sections[..split], false, width, budget);
+        let mut right = Self::fit(&sections[split..], quiet, width, budget);
+        // 兩欄字級一致：取較小的一組
+        let scale = if (left.scale.value, left.scale.gap) < (right.scale.value, right.scale.gap) {
+            left.scale
+        } else {
+            right.scale
+        };
+        for (column, part, quiet) in [
+            (&mut left, &sections[..split], false),
+            (&mut right, &sections[split..], quiet),
+        ] {
+            if column.scale != scale {
+                *column = Column::new(part, quiet, width, scale).shrink_to(budget);
+            }
+        }
+        [left, right]
+    }
+
     /// 6×4：服務分成高度相近的左右兩欄，沒有資料的服務排在右欄最後；只有一個服務時不分欄。
     pub fn xlarge(&self, page: &Page, rest: &[usize]) -> UiNode {
         const WIDTH: f32 = 512.0 - 2.0 * PADDING;
@@ -1195,40 +1283,23 @@ impl<'a> View<'a> {
             children.push(self.footer(column.hidden, page.others));
             return card(STACK_GAP, children);
         }
-        if sections.len() >= DETAILED_MAX {
-            let grid = Grid::fit(&sections, quiet, HALF, budget);
+        let aligned = |grid: &Grid<'_>| {
             let hidden = grid.left.hidden + grid.right.hidden;
-            let mut children = self.grid(&grid, rest);
+            let mut children = self.grid(grid, rest);
             children.push(UiNode::Spacer);
             children.push(self.footer(hidden, page.others));
-            return card(STACK_GAP, children);
-        }
-        // 三個以內：一欄可能只有一個內容較多的服務，依高度分配
-        let split = (1..sections.len())
-            .min_by(|&a, &b| {
-                let taller = |at: usize| {
-                    let measure = |part: &[Section<'a>], quiet| {
-                        Column::new(part, quiet, HALF, Scale::NORMAL).height()
-                    };
-                    measure(&sections[..at], false).max(measure(&sections[at..], quiet))
-                };
-                taller(a).total_cmp(&taller(b))
-            })
-            .unwrap_or(sections.len());
-        let mut left = Self::fit(&sections[..split], false, HALF, budget);
-        let mut right = Self::fit(&sections[split..], quiet, HALF, budget);
-        // 兩欄字級一致：取較小的一組
-        let scale = if (left.scale.value, left.scale.gap) < (right.scale.value, right.scale.gap) {
-            left.scale
-        } else {
-            right.scale
+            card(STACK_GAP, children)
         };
-        for (column, part, quiet) in [
-            (&mut left, &sections[..split], false),
-            (&mut right, &sections[split..], quiet),
-        ] {
-            if column.scale != scale {
-                *column = Column::new(part, quiet, HALF, scale).shrink_to(budget);
+        if sections.len() > DETAILED_MAX {
+            return aligned(&Grid::fit(&sections, quiet, HALF, budget));
+        }
+        let [left, right] = Self::split_columns(&sections, quiet, HALF, budget);
+        if sections.len() == DETAILED_MAX {
+            // 左右對齊會留下大片空白時，改為兩欄各依內容排列（順序不變）
+            let grid = Grid::fit(&sections, quiet, HALF, budget);
+            let more_hidden = left.hidden + right.hidden > grid.left.hidden + grid.right.hidden;
+            if !grid.is_uneven() || more_hidden {
+                return aligned(&grid);
             }
         }
         let hidden = left.hidden + right.hidden;

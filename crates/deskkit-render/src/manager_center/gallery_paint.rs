@@ -33,9 +33,9 @@ use super::gallery::{
 use super::ia;
 use super::{
     ButtonKind, CARD_PAD, GROUP_GAP, HitId, HitZone, MANAGER_TAB_GALLERY, ManagerColors,
-    ManagerUiState, ManagerWidgetEntry, PageCtx, SYS_NAV_LABELS, button_width, draw_ui_paragraph,
-    draw_ui_text, draw_widget_badge, measure_ui_text, no_widget_enabled, paint_empty_state_card,
-    paint_recovery_card, paint_welcome_card, solid, stroke_inset_rounded,
+    ManagerUiState, ManagerWidgetEntry, PageCtx, SYS_NAV_LABELS, button_width, draw_icon_badge,
+    draw_ui_paragraph, draw_ui_text, instances, measure_ui_text, no_widget_enabled,
+    paint_empty_state_card, paint_recovery_card, paint_welcome_card, solid, stroke_inset_rounded,
 };
 use crate::RenderError;
 use crate::focus::FocusRect;
@@ -1063,11 +1063,11 @@ unsafe fn paint_section_header(
         if !visible {
             return Ok(());
         }
-        draw_widget_badge(
+        draw_icon_badge(
             page.ctx,
             page.gpu,
             page.stroke,
-            manifest,
+            instances::package_icon(&manifest.widget.id),
             D2D_RECT_F {
                 left: page.x0 + CARD_PAD,
                 top: top + 14.0,

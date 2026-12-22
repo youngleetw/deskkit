@@ -41,6 +41,9 @@ pub struct WidgetVariant {
     pub id: &'static str,
     /// 管理中心顯示名稱（繁體中文）
     pub name: &'static str,
+    /// 圖示名稱。側邊欄、小工具庫、堆疊與通知清單都用這一個；設定頁的內容圖塊寫在 manifest
+    /// （`picture = "icon:<名稱>"`），由測試確認相同
+    pub icon: &'static str,
     /// 所屬官方套件 ID（如 `com.deskkit.system-monitor`；同套件的模式共用）
     pub package_id: &'static str,
     /// 所屬家族的 [`WidgetFamily::id`]
@@ -149,6 +152,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "overview",
         name: "系統總覽",
+        icon: "activity",
         package_id: "com.deskkit.system-monitor",
         family_id: "hardware-performance",
         aliases: &["系統使用量", "效能總覽"],
@@ -156,6 +160,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "cpu",
         name: "處理器",
+        icon: "cpu",
         package_id: "com.deskkit.system-monitor",
         family_id: "hardware-performance",
         aliases: &["CPU", "CPU 核心", "處理器核心"],
@@ -163,6 +168,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "memory",
         name: "記憶體",
+        icon: "ram",
         package_id: "com.deskkit.system-monitor",
         family_id: "hardware-performance",
         aliases: &["RAM"],
@@ -170,6 +176,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "gpu",
         name: "顯示卡",
+        icon: "gpu",
         package_id: "com.deskkit.system-monitor",
         family_id: "hardware-performance",
         aliases: &["GPU", "顯示卡監測"],
@@ -177,6 +184,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "processes",
         name: "程式排行",
+        icon: "processes",
         package_id: "com.deskkit.system-monitor",
         family_id: "hardware-performance",
         aliases: &["處理序排行", "程序", "工作管理員"],
@@ -185,6 +193,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "disk-io",
         name: "磁碟活動",
+        icon: "disk_io",
         package_id: "com.deskkit.io-network",
         family_id: "storage-network",
         aliases: &["磁碟輸送量", "IO"],
@@ -192,6 +201,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "disk-space",
         name: "儲存空間",
+        icon: "drive",
         package_id: "com.deskkit.io-network",
         family_id: "storage-network",
         aliases: &["磁碟", "硬碟", "磁碟儲存空間"],
@@ -199,6 +209,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "network",
         name: "網路狀態",
+        icon: "wifi",
         package_id: "com.deskkit.io-network",
         family_id: "storage-network",
         aliases: &["網路", "網速", "流量"],
@@ -207,6 +218,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "multi-device",
         name: "裝置電量",
+        icon: "devices",
         package_id: "com.deskkit.power",
         family_id: "power-devices",
         aliases: &["電池", "筆電電池", "週邊電量", "多裝置總覽", "所有裝置"],
@@ -214,6 +226,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "single-device",
         name: "單一裝置",
+        icon: "battery",
         package_id: "com.deskkit.power",
         family_id: "power-devices",
         aliases: &["單一裝置電量", "藍牙裝置", "滑鼠電量"],
@@ -222,6 +235,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "calendar",
         name: "行事曆",
+        icon: "calendar",
         package_id: "com.deskkit.time",
         family_id: "date-time",
         aliases: &["日曆", "事件"],
@@ -229,6 +243,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "clock",
         name: "時鐘",
+        icon: "clock",
         package_id: "com.deskkit.time",
         family_id: "date-time",
         aliases: &["時鐘與農曆", "農曆", "時間", "干支"],
@@ -236,6 +251,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "countdown",
         name: "倒數日",
+        icon: "hourglass",
         package_id: "com.deskkit.time",
         family_id: "date-time",
         aliases: &["倒數", "紀念日"],
@@ -243,6 +259,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "progress",
         name: "時間進度",
+        icon: "progress",
         package_id: "com.deskkit.time",
         family_id: "date-time",
         aliases: &["年度進度", "進度條", "今年進度"],
@@ -251,6 +268,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "todo",
         name: "待辦",
+        icon: "checklist",
         package_id: "com.deskkit.focus",
         family_id: "focus-tasks",
         aliases: &["待辦便條", "便條", "備忘錄", "Todo", "待辦清單"],
@@ -258,6 +276,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "pomodoro",
         name: "番茄鐘",
+        icon: "stopwatch",
         package_id: "com.deskkit.focus",
         family_id: "focus-tasks",
         aliases: &["專注番茄鐘", "番茄", "專注"],
@@ -266,6 +285,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "now-playing",
         name: "正在播放",
+        icon: "music",
         package_id: "com.deskkit.media",
         family_id: "media-audio",
         aliases: &["音樂", "媒體", "播放器", "媒體正在播放"],
@@ -273,6 +293,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "volume-mixer",
         name: "音量",
+        icon: "speaker",
         package_id: "com.deskkit.media",
         family_id: "media-audio",
         aliases: &["音量與混音器", "混音器", "音量輸出"],
@@ -281,6 +302,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "forecast",
         name: "天氣預報",
+        icon: "cloud_sun",
         package_id: "com.deskkit.weather",
         family_id: "weather",
         aliases: &["天氣", "溫度", "預報"],
@@ -289,6 +311,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "watchlist",
         name: "股市資訊",
+        icon: "stocks",
         package_id: "com.deskkit.stocks",
         family_id: "stocks",
         aliases: &["股票", "大盤", "加權指數", "台股"],
@@ -297,6 +320,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "usage",
         name: "AI 使用量",
+        icon: "spark",
         package_id: "com.deskkit.ai-usage",
         family_id: "ai-usage",
         aliases: &["AI 用量", "Codex 用量", "Claude 用量", "額度"],
@@ -305,6 +329,7 @@ pub const VARIANTS: &[WidgetVariant] = &[
     WidgetVariant {
         id: "grid",
         name: "快速啟動器",
+        icon: "app_grid",
         package_id: "com.deskkit.launcher",
         family_id: "launcher",
         aliases: &["啟動器", "啟動", "快速啟動", "程式啟動"],

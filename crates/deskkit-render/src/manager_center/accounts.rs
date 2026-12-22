@@ -154,6 +154,8 @@ pub struct ManagerAccountCommand {
 pub enum AccountHit {
     /// 一列的「⋯」
     More(AccountRow),
+    /// 一列的「重新登入」（登入已過期）
+    SignIn(String),
     /// 「新增帳號」
     Add,
     /// 取消等待中的登入
@@ -317,6 +319,8 @@ struct RowModel {
     state: ManagerAccountState,
     /// 等待瀏覽器時要輸入或核對的代碼
     code: Option<DeviceCode>,
+    /// 登入已過期，而且這個版本可以重新登入
+    can_sign_in: bool,
 }
 
 impl RowModel {
@@ -378,6 +382,12 @@ impl ManagerAccountsView {
             .is_some_and(|o| o.services.iter().any(|s| s == service))
     }
 
+    /// 登入已過期而且可以重新登入：除了重新登入，其他更新都不會成功。
+    fn is_expired(&self, group: &AccountGroup, entry: &ManagerWidgetEntry, service: &str) -> bool {
+        self.status(group.package, service) == ManagerAccountState::NeedsSignIn
+            && self.offers_sign_in(entry, service)
+    }
+
     fn is_signing_in(&self, package: &str) -> bool {
         self.signing_in.iter().any(|p| p == package)
     }
@@ -421,6 +431,7 @@ fn rows(
                     .device_code(group.package, s.id)
                     .filter(|_| state == S::WaitingBrowser)
                     .cloned(),
+                can_sign_in: view.is_expired(group, entry, s.id),
             })
         })
         .collect();
@@ -440,6 +451,7 @@ fn rows(
                     icon: "link",
                     state: shown(if failed { S::Failed } else { S::Linked }),
                     code: None,
+                    can_sign_in: false,
                 }
             }),
     );
@@ -524,6 +536,8 @@ const ITEM_SIGN_IN: &str = "sign-in";
 const ITEM_SHOW: &str = "show";
 const ITEM_ABOUT: &str = "about";
 const ITEM_SIGN_OUT: &str = "sign-out";
+/// 登入過期時列上的按鈕與選單第一項。
+const SIGN_IN_AGAIN: &str = "重新登入";
 
 /// 布林設定目前是否開啟。
 fn is_on(entry: &ManagerWidgetEntry, key: &str) -> bool {
@@ -572,15 +586,15 @@ fn row_entries(
                 return Vec::new();
             };
             let shown = service.show_key.is_none_or(|key| is_on(entry, key));
-            let mut out = vec![sync(!shown)];
-            if view.status(group.package, id) == ManagerAccountState::NeedsSignIn
-                && view.offers_sign_in(entry, id)
-            {
-                out.push(MenuEntry::Item(MenuItem {
+            let first = if view.is_expired(group, entry, id) {
+                MenuEntry::Item(MenuItem {
                     disabled: view.is_signing_in(group.package),
-                    ..MenuItem::new(ITEM_SIGN_IN, "重新登入")
-                }));
-            }
+                    ..MenuItem::new(ITEM_SIGN_IN, SIGN_IN_AGAIN)
+                })
+            } else {
+                sync(!shown)
+            };
+            let mut out = vec![first];
             if service.show_key.is_some() {
                 out.push(MenuEntry::Item(MenuItem {
                     checked: shown,
@@ -882,6 +896,23 @@ impl WindowRuntime<'_, '_> {
                 };
                 if let Some(menu) = build_menu(&self.ui, w_idx, &target) {
                     self.open_menu(hwnd, menu);
+                }
+            }
+            AccountHit::SignIn(service) => {
+                let known = self
+                    .ui
+                    .widgets
+                    .get(w_idx)
+                    .and_then(|entry| group_of(entry)?.service(&service));
+                // 另一個登入進行中時宿主不會受理
+                let busy = self
+                    .ui
+                    .widgets
+                    .get(w_idx)
+                    .is_none_or(|e| self.ui.accounts.view.is_signing_in(&e.manifest.widget.id));
+                if !busy {
+                    self.sign_in(w_idx, known, AccountHit::SignIn(service));
+                    let _ = self.poll_accounts(hwnd);
                 }
             }
             AccountHit::Cancel(service) => {
@@ -1364,6 +1395,17 @@ unsafe fn paint_row(
             );
             ui.hits.push(HitZone { id, rect });
             right = rect.left - 6.0;
+            // 登入過期：唯一有用的動作直接放在列上；另一個登入進行中時先不顯示
+            if let Some(service) = service
+                .filter(|_| model.can_sign_in && !ui.accounts.view.is_signing_in(group.package))
+            {
+                let id = HitId::Account(w_idx, AccountHit::SignIn(service));
+                let hovered = ui.hovered.as_ref() == Some(&id);
+                let rect =
+                    page.button_right(right, y, row_h, SIGN_IN_AGAIN, ButtonKind::Normal, hovered)?;
+                ui.hits.push(HitZone { id, rect });
+                right = rect.left - 10.0;
+            }
         } else if let Some(service) =
             service.filter(|_| model.state == ManagerAccountState::WaitingBrowser)
         {
@@ -1914,6 +1956,7 @@ pub(super) fn hit_key(w_idx: usize, hit: &AccountHit) -> String {
     let part = match hit {
         AccountHit::More(row) => format!("{}:more", row_key(row)),
         AccountHit::Add => "add".to_string(),
+        AccountHit::SignIn(id) => format!("{id}:signin"),
         AccountHit::Cancel(id) => format!("{id}:cancel"),
         AccountHit::CopyCode(id) => format!("{id}:copy"),
         AccountHit::FeedField => "feed:field".to_string(),
@@ -1958,6 +2001,12 @@ pub(super) fn describe(
                 .service(id)?
                 .name;
             button(format!("取消登入 {name}"), "")
+        }
+        AccountHit::SignIn(id) => {
+            let name = account_services::group_for(&entry?.manifest)?
+                .service(id)?
+                .name;
+            button(format!("重新登入 {name}"), "開啟瀏覽器登入")
         }
         AccountHit::CopyCode(_) => button("複製代碼".to_string(), ""),
         AccountHit::FeedField => {

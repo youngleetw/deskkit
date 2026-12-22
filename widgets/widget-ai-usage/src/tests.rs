@@ -612,7 +612,7 @@ fn paired_groups_share_rows_on_the_wide_card() {
          Claude/GPT,604800,42,{at};Claude/GPT,18000,0,{at}"
     );
     for id in ["claude", "codex", "openrouter"] {
-        let _ = write!(wire, "|{id};ok;;,604800,20,{at}");
+        let _ = write!(wire, "|{id};ok;;,18000,10,{at};,604800,20,{at}");
     }
     let flat = flat_for(&widget(&wire), WidgetSize::XLarge6x4);
     for name in ["Gemini", "Claude/GPT"] {
@@ -629,6 +629,54 @@ fn paired_groups_share_rows_on_the_wide_card() {
         "Google Antigravity Claude/GPT 5 小時 剩 100%",
     ] {
         assert!(spoken.iter().any(|s| s.starts_with(start)), "{spoken:?}");
+    }
+}
+
+/// 6×4 四個服務：`ChatGPT` 與 `OpenRouter` 旁邊的區塊比較高時不留大片空白，順序不變。
+#[test]
+fn four_services_fill_the_wide_card() {
+    let at = NOW_S + DAY;
+    let antigravity = format!(
+        "gemini;ok;Pro;Gemini,604800,7,{at};Gemini,18000,30,{at};\
+         Claude/GPT,604800,42,{at};Claude/GPT,18000,0,{at}"
+    );
+    let pair = |id: &str| format!("{id};ok;;,18000,42,{at};,604800,29,{at}");
+    let build = |codex: &str| {
+        let wire = format!(
+            "ai_live_state = v2|ok|1|{antigravity}|{}|{codex}|openrouter;ok;;,credits,63,",
+            pair("claude")
+        );
+        flat_for(&widget(&wire), WidgetSize::XLarge6x4)
+    };
+    // 兩項額度：一列一項，各自佔滿整欄的寬度
+    let flat = build(&pair("codex"));
+    let parent = |id: Option<u32>| id.and_then(|id| flat[usize::try_from(id).ok()?].parent);
+    let mut rows: Vec<_> = flat
+        .iter()
+        .filter(|n| matches!(n.kind, FlatNodeKind::RangeBar { .. }))
+        .map(|n| parent(n.parent))
+        .collect();
+    assert_eq!(rows.len(), 9);
+    rows.dedup();
+    // 兩個群組兩列、Claude 兩項並排一列、OpenRouter 一列；ChatGPT 的兩項上下排列
+    assert_eq!(rows.len(), 2 + 1 + 1 + 2);
+    assert_eq!(services(&flat), ["gemini", "codex", "claude", "openrouter"]);
+    // 只有一項額度：改為兩欄各依內容排列，仍是固定的順序
+    let flat = build(&format!("codex;ok;;,2592000,12,{at}"));
+    assert_eq!(services(&flat), ["gemini", "claude", "codex", "openrouter"]);
+}
+
+/// 已登入的服務都設為不顯示時，不會說「請登入帳號」。
+#[test]
+fn hidden_linked_services_are_not_called_signed_out() {
+    let wire = format!(
+        "show_codex = false\nai_live_state = v2|ok|{NOW_S}|gemini;signed_out;|claude;signed_out;\
+         |codex;ok;;,18000,42,|openrouter;signed_out;"
+    );
+    for size in ALL_SIZES {
+        let flat = flat_for(&widget(&wire), size);
+        assert!(!has_text(&flat, "請登入帳號"), "{size:?}");
+        assert!(has_text(&flat, "未選擇任何服務"), "{size:?}");
     }
 }
 

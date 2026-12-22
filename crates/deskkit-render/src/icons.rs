@@ -143,6 +143,7 @@ pub fn is_supported_icon(name: &str) -> bool {
             | "next"
             | "stocks"
             | "hourglass"
+            | "progress"
             | "stopwatch"
             | "processes"
             | "disk_io"
@@ -1772,8 +1773,21 @@ pub unsafe fn draw_vector_icon_on(
                 ];
                 draw_filled_polygon(ctx, gpu, &sand, &brush)?;
             }
+            "progress" => {
+                // 進度圓環：淡色底軌與七成的粗弧線
+                const RADIUS: f32 = 0.77;
+                let width = r * 0.32;
+                let track = D2D1_ELLIPSE {
+                    point: Vector2 { X: cx, Y: cy },
+                    radiusX: r * RADIUS,
+                    radiusY: r * RADIUS,
+                };
+                ctx.DrawEllipse(&raw const track, &soft_brush, width, round_stroke);
+                let ring = crate::icons_actions::IconPen { sw: width, ..pen };
+                ring.arc(RADIUS, -90.0, 162.0)?;
+            }
             "stopwatch" => {
-                // Apple SF Symbols stopwatch（倒數日專用，與時鐘清楚區別）：頂部按鈕 + 側按鈕 + 錶面指針
+                // Apple SF Symbols stopwatch（與時鐘清楚區別）：頂部按鈕 + 側按鈕 + 錶面指針
                 let face = D2D1_ELLIPSE {
                     point: Vector2 {
                         X: cx,

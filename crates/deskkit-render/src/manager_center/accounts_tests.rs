@@ -318,18 +318,13 @@ fn row_menus_offer_only_what_applies() {
     let claude = row_entries(&v, group, &e, &AccountRow::Service("claude".into()));
     assert_eq!(
         labels(&claude),
-        [
-            "立即更新",
-            "重新登入",
-            "顯示在卡片上",
-            "關於這個登入…",
-            "—",
-            "登出"
-        ]
+        ["重新登入", "顯示在卡片上", "關於這個登入…", "—", "登出"]
     );
     assert!(!item(&claude, ITEM_SHOW).checked);
     // 沒有顯示在卡片上的帳號不會抓資料
-    assert!(item(&claude, ITEM_SYNC).disabled);
+    let hidden = view(AI, &[("claude", S::Linked)]);
+    let hidden = row_entries(&hidden, group, &e, &AccountRow::Service("claude".into()));
+    assert!(item(&hidden, ITEM_SYNC).disabled);
 
     let e = entry(FOCUS, &[]);
     let group = group_of(&e).expect("group");
@@ -529,13 +524,22 @@ fn risky_sign_ins_show_the_notice_every_time_and_cancel_starts_nothing() {
             pick(rt, &AccountMenu::Add, service);
             rt.handle_account_click(w(), 0, AccountHit::Confirm(true));
             assert_eq!(host.borrow().commands[0].action, sign_in(true));
-            // 重新登入也一樣，不記住上次的選擇
+            // 重新登入也一樣，不記住上次的選擇；取消後焦點回到按下的那一個
             rt.ui.accounts.view = view(AI, &[(service, S::NeedsSignIn)]);
             pick(rt, &service_row(service), ITEM_SIGN_IN);
             assert!(rt.ui.accounts.sheet_open());
+            rt.handle_account_click(w(), 0, AccountHit::Confirm(false));
+            let button = AccountHit::SignIn(service.to_string());
+            rt.handle_account_click(w(), 0, button.clone());
+            assert!(rt.ui.accounts.sheet_open());
             assert_eq!(host.borrow().commands.len(), 1);
             rt.handle_account_click(w(), 0, AccountHit::Confirm(false));
+            assert_eq!(
+                rt.ui.focus.current.as_ref(),
+                Some(&a11y::hit_key(&HitId::Account(0, button)))
+            );
             // 立即更新不需要說明
+            rt.ui.accounts.view = view(AI, &[(service, S::Linked)]);
             pick(rt, &service_row(service), ITEM_SYNC);
             assert!(!rt.ui.accounts.sheet_open());
             assert_eq!(host.borrow().commands[1].action, ManagerAccountAction::Sync);
@@ -746,6 +750,54 @@ fn cancel_sync_and_reconnect_are_sent_to_the_host() {
             HitId::Account(_, AccountHit::Cancel(_))
         ));
     });
+}
+
+/// 登入過期的列直接有「重新登入」；不能登入的版本、進行中的登入與正常的列沒有。
+#[test]
+fn an_expired_row_offers_to_sign_in_again() {
+    let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+    let sign_ins = |ui: &ManagerUiState| {
+        ui.hits
+            .iter()
+            .filter(|z| matches!(z.id, HitId::Account(_, AccountHit::SignIn(_))))
+            .count()
+    };
+    for (package, service) in [
+        (AI, "openrouter"),
+        (TIME, "calendar_google"),
+        (FOCUS, "todo_microsoft"),
+    ] {
+        let v = view(package, &[(service, S::NeedsSignIn)]);
+        let mut ui = ui_with(entry(package, &[]), v.clone());
+        paint_offscreen(&gpu, &mut ui);
+        assert_eq!(sign_ins(&ui), 1, "{package}");
+        // 按鍵順序：先「重新登入」，再「更多動作」
+        let said = names(&ui);
+        let at = |start: &str| said.iter().position(|n| n.starts_with(start));
+        let more = said.iter().position(|n| n.ends_with("：更多動作"));
+        assert!(at("重新登入 ").expect("button") < more.expect("more"));
+
+        for state in [S::Linked, S::Failed, S::WaitingBrowser] {
+            let mut ui = ui_with(entry(package, &[]), view(package, &[(service, state)]));
+            paint_offscreen(&gpu, &mut ui);
+            assert_eq!(sign_ins(&ui), 0, "{package} {state:?}");
+        }
+        let mut no_client = v.clone();
+        no_client.offers.clear();
+        let mut ui = ui_with(entry(package, &[]), no_client);
+        paint_offscreen(&gpu, &mut ui);
+        assert_eq!(sign_ins(&ui), 0);
+
+        let button = AccountHit::SignIn(service.to_string());
+        drive(ui_with(entry(package, &[]), v), |rt, host| {
+            rt.handle_account_click(w(), 0, button.clone());
+            assert_eq!(host.borrow().commands[0].action, sign_in(false));
+            // 登入進行中再按不會重複送出
+            rt.ui.accounts.view.signing_in = vec![package.to_string()];
+            rt.handle_account_click(w(), 0, button.clone());
+            assert_eq!(host.borrow().commands.len(), 1);
+        });
+    }
 }
 
 #[test]

@@ -20,7 +20,7 @@ use windows_numerics::Vector2;
 
 use super::{
     ButtonKind, CARD_PAD, CollapsibleGroup, GROUP_GAP, HitId, HitZone, ManagerUiState, PageCtx,
-    ROW_H, ROW_H_CAPTION, draw_ui_text, draw_widget_badge, measure_ui_text, solid,
+    ROW_H, ROW_H_CAPTION, draw_icon_badge, draw_ui_text, instances, measure_ui_text, solid,
 };
 use crate::RenderError;
 
@@ -608,11 +608,11 @@ unsafe fn paint_member_icon(
     };
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        draw_widget_badge(
+        draw_icon_badge(
             page.ctx,
             page.gpu,
             page.stroke,
-            &entry.manifest,
+            instances::entry_icon(entry),
             D2D_RECT_F {
                 left,
                 top,

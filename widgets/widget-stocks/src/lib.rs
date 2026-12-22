@@ -3,6 +3,7 @@
 //! 小工具本身維持零網路直連沙盒，透過宿主動作 `deskkit-action://stocks/sync?<代號,...>`
 //! 請宿主在背景執行緒向公開端點取得報價，結果經 `stocks_live_state` 設定鍵回傳。
 //! 卡面只顯示實際取得的數字：某一檔沒有報價時顯示「—」，失敗時保留上一筆資料與更新時間；
+//! 「查無報價」只用於來源明確說沒有的代號，連不上來源時只在狀態列說明一次；
 //! 完全沒有報價時維持卡片骨架（代號、空的圖表格線）與一行說明，不出現任何數值。
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
@@ -26,6 +27,12 @@ const MANUAL_GAP_MS: u64 = 20_000;
 /// 送出同步要求後等待回應的上限，逾時視為失敗。
 const RESPONSE_TIMEOUT_MS: u64 = 45_000;
 const PLACEHOLDER: &str = "—";
+/// 線路格式的名稱欄：來源明確回覆沒有這個代號。
+const UNKNOWN_SYMBOL: &str = "?";
+/// 來源沒有這個代號。
+const NOT_FOUND: &str = "查無報價";
+/// 沒有連上來源，或來源沒有給出任何報價。
+const UPDATE_FAILED: &str = "無法取得報價";
 /// 宿主明確表示沒有資料、也沒有進行中的要求（小工具庫的預覽不連網）。
 const NO_DATA_WIRE: &str = "none";
 /// 完全沒有報價時說明文字的字級 (DIP)。
@@ -114,6 +121,8 @@ struct Entry {
     quote: Option<Quote>,
     /// 最近一次回應中此代號沒有報價（查無代號或來源失敗）
     missing: bool,
+    /// 來源明確回覆沒有這個代號
+    unknown: bool,
     /// 這一檔最近一次成功取得報價的時間（UNIX 秒）
     ok_s: Option<u64>,
 }
@@ -181,6 +190,7 @@ fn entries_from(raw: &str, existing: &[Entry]) -> Vec<Entry> {
         out.push(Entry {
             quote: kept.and_then(|e| e.quote.clone()),
             missing: kept.is_some_and(|e| e.missing),
+            unknown: kept.is_some_and(|e| e.unknown),
             ok_s: kept.and_then(|e| e.ok_s),
             symbol,
         });
@@ -550,7 +560,8 @@ impl StocksWidget {
         match live {
             Some(NO_DATA_WIRE) => {
                 for entry in &mut self.entries {
-                    (entry.quote, entry.missing, entry.ok_s) = (None, false, None);
+                    (entry.quote, entry.ok_s) = (None, None);
+                    (entry.missing, entry.unknown) = (false, false);
                 }
                 (self.last_ok_s, self.last_failed, self.syncing) = (None, false, false);
             }
@@ -572,7 +583,7 @@ impl StocksWidget {
         };
         let tz_offset = header.get(2).and_then(|f| f.trim().parse::<i32>().ok());
 
-        let (mut matched, mut succeeded) = (0_usize, 0_usize);
+        let (mut matched, mut succeeded, mut unknown) = (0_usize, 0_usize, 0_usize);
         for record in records {
             let fields: Vec<&str> = record.split('|').collect();
             let symbol = fields.first().map_or("", |f| f.trim());
@@ -580,6 +591,7 @@ impl StocksWidget {
                 continue;
             };
             matched += 1;
+            entry.unknown = fields.get(1).is_some_and(|f| f.trim() == UNKNOWN_SYMBOL);
             if let Some(quote) = parse_quote(&fields) {
                 entry.quote = Some(quote);
                 entry.missing = false;
@@ -588,6 +600,7 @@ impl StocksWidget {
             } else {
                 // 保留上一筆報價，只標記這次沒有取得
                 entry.missing = true;
+                unknown += usize::from(entry.unknown);
             }
         }
         if matched == 0 {
@@ -597,7 +610,8 @@ impl StocksWidget {
             self.tz_offset_min = tz;
         }
         self.syncing = false;
-        self.last_failed = succeeded == 0;
+        // 代號有錯不是連線失敗
+        self.last_failed = succeeded == 0 && unknown < matched;
         if succeeded > 0 {
             self.last_ok_s = Some(fetched_s);
         }
@@ -653,6 +667,16 @@ impl StocksWidget {
         }
     }
 
+    /// 最短的本機時間：今天寫時分，其他日子只寫日期。
+    fn format_local_short(&self, unix_s: u64, now_ms: u64) -> String {
+        let (month, day, .., days) = self.local_parts(unix_s);
+        if now_ms > 0 && days != self.local_parts(now_ms / 1000).4 {
+            format!("{month}/{day}")
+        } else {
+            self.format_local_time(unix_s, now_ms)
+        }
+    }
+
     /// 報價已超過一天沒有更新（以最後一次成功取得報價的時間計；時間未知時視為未過期）。
     fn is_stale(&self, now_ms: u64) -> bool {
         now_ms > 0
@@ -671,6 +695,11 @@ impl StocksWidget {
     /// 完全沒有報價：卡片只留骨架與一行說明。
     fn is_empty(&self) -> bool {
         self.entries.iter().all(|e| e.quote.is_none())
+    }
+
+    /// 每一個代號都查無報價。
+    fn all_unknown(&self) -> bool {
+        !self.entries.is_empty() && self.entries.iter().all(|e| e.unknown && e.quote.is_none())
     }
 
     /// 完全沒有報價時的說明，放在價格的位置。
@@ -697,15 +726,16 @@ impl StocksWidget {
             Some(at) => {
                 let time = self.format_local_time(at, now_ms);
                 if self.last_failed {
-                    format!("離線 · 更新於 {time}")
+                    format!("{UPDATE_FAILED} · 更新於 {time}")
                 } else if self.is_stale(now_ms) {
                     format!("{time} · 已 {} 天未更新", self.stale_days(at, now_ms))
                 } else {
                     format!("更新於 {time}")
                 }
             }
-            None if self.last_failed => "無法取得報價".to_string(),
+            None if self.last_failed => UPDATE_FAILED.to_string(),
             None if self.syncing => "更新中…".to_string(),
+            None if self.all_unknown() => NOT_FOUND.to_string(),
             None => "無資料".to_string(),
         }
     }
@@ -774,7 +804,8 @@ impl StocksWidget {
         let name = match (&entry.quote, index_code(&entry.symbol)) {
             (Some(_), Some(code)) => index_alias(code).to_string(),
             (Some(quote), None) => clip_name(&quote.name, max_units),
-            (None, _) if entry.missing => "查無報價".to_string(),
+            // 每一檔都查無報價時由狀態文字說一次
+            (None, _) if entry.unknown && !self.all_unknown() => NOT_FOUND.to_string(),
             (None, _) => String::new(),
         };
         small_text(name, size, false)
@@ -931,11 +962,11 @@ impl StocksWidget {
         }
     }
 
-    /// 4×2 的狀態小字：欄寬放不下完整日期時間，過期與離線時改用短句。
+    /// 4×2 的狀態小字：欄寬放不下完整日期時間，過期與無法取得報價時改用短句（不是今天時只寫日期）。
     fn compact_status_node(&self, now_ms: u64) -> UiNode {
         let (content, color) = match self.last_ok_s {
             Some(at) if self.last_failed => (
-                format!("離線 · {}", self.format_local_time(at, now_ms)),
+                format!("{UPDATE_FAILED} · {}", self.format_local_short(at, now_ms)),
                 SemanticColor::Secondary,
             ),
             Some(at) if self.is_stale(now_ms) => (
@@ -1188,19 +1219,19 @@ impl StocksWidget {
                 .any(|at_ms| market_open(&entry.symbol, at_ms))
     }
 
-    /// 2×2 漲跌列末尾的提示：報價過期時為警示色的報價日期；離線且價格可能已經變動時為次要色的
-    /// 「離線」（與較大尺寸狀態列的用詞、顏色相同）。一切正常時為 `None`。
+    /// 2×2 漲跌列末尾的提示：報價過期時為警示色的報價日期；沒有更新成功且價格可能已經變動時
+    /// 為次要色的「未更新」。一切正常時為 `None`。
     fn small_mark(&self, first: &Entry, now_ms: u64) -> Option<(String, SemanticColor)> {
         self.stale_date(now_ms)
             .map(|date| (date, SemanticColor::Warning))
             .or_else(|| {
                 self.offline_and_outdated(first, now_ms)
-                    .then(|| ("離線".to_string(), SemanticColor::Secondary))
+                    .then(|| ("未更新".to_string(), SemanticColor::Secondary))
             })
     }
 
     /// 2×2 漲跌列：需要時在漲跌末尾接 12 DIP 的提示（見 [`Self::small_mark`]，2×2 唯一的過期與
-    /// 離線提示）；漲跌字串太長、同列放不下時提示改放下一行。
+    /// 未更新提示）；漲跌字串太長、同列放不下時提示改放下一行。
     fn small_change_rows(&self, first: &Entry, now_ms: u64) -> Vec<UiNode> {
         let change = self.change_node(first, FONT_SECONDARY_MIN_DIP);
         let Some((mark, color)) = self.small_mark(first, now_ms) else {
@@ -1213,7 +1244,8 @@ impl StocksWidget {
         };
         if change_chars <= SMALL_CHANGE_INLINE_CHARS {
             vec![UiNode::HStack {
-                gap: 6.0,
+                // 兩側各一個間距：再大就放不下 14 個字元的漲跌與三個字的提示
+                gap: 4.0,
                 padding: 0.0,
                 children: vec![change, UiNode::Spacer, mark_node],
             }]
@@ -1224,7 +1256,7 @@ impl StocksWidget {
 
     /// 2×2：只顯示焦點檔（清單第一檔）——代號與名稱、走勢線、價格與漲跌；
     /// 不論樣式都不塞多檔清單，也不放更新時間（尚無報價時才以狀態文字說明原因）。
-    /// 報價過期或離線時，漲跌列末尾加一個小提示（見 [`Self::small_mark`]）。
+    /// 報價過期或沒有更新成功時，漲跌列末尾加一個小提示（見 [`Self::small_mark`]）。
     fn render_small(&self, first: &Entry, now_ms: u64) -> UiNode {
         let mut children = vec![
             self.symbol_name_row(first, 10, now_ms),
@@ -1710,7 +1742,7 @@ stocks_live_state = {LIVE}"
         assert!(change.is_some() && style_of(&fresh, "\u{25BC} 5.00 (0.24%)").is_some());
     }
 
-    /// 2×2 離線：價格可能已經變動時才標「離線」；收盤後斷線（價格仍是收盤價）不標，
+    /// 2×2 無法取得報價：價格可能已經變動時才標「未更新」；收盤後斷線（價格仍是收盤價）不標，
     /// 超過一天改為報價日期。
     #[test]
     fn small_card_marks_offline_only_when_the_price_may_have_moved() {
@@ -1726,11 +1758,11 @@ stocks_live_state = {LIVE}"
             ctx.timestamp_ms = now_ms;
             let nodes = w.on_render_flat(&ctx);
             let has_date = texts(&nodes).iter().any(|t| t == "12/10");
-            (color_of(&nodes, "離線"), has_date)
+            (color_of(&nodes, "未更新"), has_date)
         };
         let quiet = (None, false);
         let offline = (Some(SemanticColor::Secondary), false);
-        // 台股已收盤：當晚離線不標；隔天 09:18 開盤後才標，收盤後仍標
+        // 台股已收盤：當晚不標；隔天 09:18 開盤後才標，收盤後仍標
         assert_eq!(mark_at("2330", true, NOW_MS), quiet);
         assert_eq!(mark_at("2330", true, NOW_MS + 14 * HOUR_MS), offline);
         assert_eq!(mark_at("2330", true, NOW_MS + 20 * HOUR_MS), offline);
@@ -2104,7 +2136,7 @@ stocks_live_state = {LIVE}"
     #[test]
     fn keeps_previous_quote_and_flags_failure() {
         let mut w = widget_with(&format!("symbols = 2330,AAPL\nstocks_live_state = {LIVE}"));
-        // 下一次同步全數失敗：保留上一筆數字並標示離線
+        // 下一次同步全數失敗：保留上一筆數字並說明無法取得
         w.on_config_changed(
             "symbols = 2330,AAPL\nstocks_live_state = 1|1796904774|480;2330||||||;AAPL||||||",
         )
@@ -2113,7 +2145,17 @@ stocks_live_state = {LIVE}"
         assert_eq!(w.last_ok_s, Some(1_796_901_174));
         let all = texts(&render(&w, WidgetSize::Medium4x2));
         assert!(all.iter().any(|t| t == "2,110.00"));
-        assert!(all.iter().any(|t| t == "離線 · 19:12"));
+        assert!(all.iter().any(|t| t == "無法取得報價 · 19:12"));
+        assert_eq!(w.status_text(NOW_MS), "無法取得報價 · 更新於 19:12");
+        // 隔天：4×2 只寫日期，沒有任何一檔被說成查無報價
+        assert_eq!(
+            w.format_local_short(1_796_901_174, NOW_MS + 86_400_000),
+            "12/10"
+        );
+        for size in SIZES {
+            let all = texts(&render(&w, size));
+            assert!(!all.iter().any(|t| t == "查無報價"), "{size:?} {all:?}");
+        }
 
         // 其他實例的回應（不含本小工具任何代號）與格式不符的資料一律忽略
         w.on_config_changed(
@@ -2135,7 +2177,37 @@ stocks_live_state = {LIVE}"
             .expect("config");
         let all = texts(&render(&fresh, WidgetSize::Large4x4));
         assert!(all.iter().any(|t| t == "無法取得報價"));
-        assert!(all.iter().any(|t| t == "查無報價"));
+        // 整體失敗：每一檔的價格是「—」，不說代號有錯
+        assert!(!all.iter().any(|t| t == "查無報價"));
+        assert_eq!(all.iter().filter(|t| *t == PLACEHOLDER).count(), 2);
+
+        // 只有來源說沒有的那一檔寫「查無報價」；其他檔照樣是「—」與整體的狀態
+        fresh
+            .on_config_changed("stocks_live_state = 1|1796904774|480;2330||||||;AAPL|?|||||")
+            .expect("config");
+        assert!(fresh.last_failed);
+        let all = texts(&render(&fresh, WidgetSize::Large4x4));
+        assert_eq!(all.iter().filter(|t| *t == "查無報價").count(), 1);
+        assert!(all.iter().any(|t| t == "無法取得報價"));
+        // 全部都沒有：不是更新失敗，也不必更快重試；每個尺寸只說一次
+        fresh
+            .on_config_changed("stocks_live_state = 1|1796904774|480;2330|?|||||;AAPL|?|||||")
+            .expect("config");
+        assert!(!fresh.last_failed);
+        for size in SIZES {
+            let all = texts(&render(&fresh, size));
+            assert_eq!(
+                all.iter().filter(|t| *t == "查無報價").count(),
+                1,
+                "{size:?} {all:?}"
+            );
+            assert!(!all.iter().any(|t| t == "無法取得報價"), "{size:?}");
+        }
+        // 之後查得到就恢復
+        fresh
+            .on_config_changed(&format!("stocks_live_state = {LIVE}"))
+            .expect("config");
+        assert!(fresh.entries.iter().all(|e| !e.unknown && !e.missing));
 
         // 宿主表示沒有資料：不等到逾時，也不說更新失敗；每個尺寸只說一次、沒有任何數字；
         // 清單中每一檔的價格都是「—」

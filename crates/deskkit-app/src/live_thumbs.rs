@@ -83,6 +83,8 @@ const TODO_ACCOUNT_KEYS: [&str; 5] = [
 pub const AI_STATE_KEY: &str = "ai_live_state";
 const AUDIO_STATE_KEY: &str = "audio_devices_state";
 const CALENDAR_STATE_KEY: &str = "calendar_events_state";
+const CALENDAR_ACCOUNT_KEY: &str = "calendar_account_state";
+const CALENDAR_ID: &str = "com.deskkit.time";
 const WEATHER_STATE_KEY: &str = "weather_live_state";
 const STOCKS_STATE_KEY: &str = "stocks_live_state";
 /// 天氣與股票的狀態：宿主沒有資料，也沒有正在進行的更新。
@@ -92,7 +94,7 @@ const HOST_STATE_KEYS: [&str; 6] = [
     WEATHER_STATE_KEY,
     STOCKS_STATE_KEY,
     CALENDAR_STATE_KEY,
-    "calendar_account_state",
+    CALENDAR_ACCOUNT_KEY,
     AI_STATE_KEY,
     AUDIO_STATE_KEY,
 ];
@@ -474,24 +476,43 @@ fn ai_any_status(wire: &str, wanted: &[&str]) -> bool {
 }
 
 /// AI 用量的真實狀態。`ok` 與 `error`（登入過、這次連不上）都是結果；依序取桌面上的結果、桌面上明確的
-/// 未登入、最近一次同步的結果。都沒有時只回報登入狀態：沒有憑證是未登入，有憑證是還沒有資料。
+/// 未登入、最近一次同步的結果。都沒有時只回報登入狀態：沒有憑證是未登入，有憑證是還沒有資料
+/// （正在取得時為更新中）。
+///
+/// 桌面上的「未登入」可能是登入之前留下的：本機已有憑證時不採用，預覽不會和帳號清單互相矛盾。
 fn ai_state(desktop: Option<&String>, local: &LocalState) -> String {
     let has_result = |wire: &&String| ai_any_status(wire, &["ok", "error"]);
     let signed_out =
         |wire: &&String| ai_any_status(wire, &["signed_out"]) && !ai_any_status(wire, &["unknown"]);
     desktop
-        .filter(|wire| has_result(wire) || signed_out(wire))
+        .filter(|wire| has_result(wire) || (local.ai_credentials.is_empty() && signed_out(wire)))
         .or_else(|| local.ai_state.as_ref().filter(has_result))
         .cloned()
         .unwrap_or_else(|| {
+            // 有憑證但登入已過期；正在登入或取得時以憑證為準
+            let expired = |id: &str| {
+                !local.ai_busy
+                    && local
+                        .ai_state
+                        .as_ref()
+                        .is_some_and(|wire| wire.contains(&format!("|{id};signed_out;")))
+            };
+            let mut waiting = false;
             let providers: Vec<String> = deskkit_common::ai_providers::offered_ai_providers()
                 .map(|provider| {
-                    let linked = local.ai_credentials.contains(&provider.id);
+                    let linked =
+                        local.ai_credentials.contains(&provider.id) && !expired(provider.id);
+                    waiting |= linked;
                     let status = if linked { "unknown" } else { "signed_out" };
                     format!("{};{status};", provider.id)
                 })
                 .collect();
-            format!("v2|ok||{}", providers.join("|"))
+            let host = if waiting && local.ai_busy {
+                "syncing"
+            } else {
+                "ok"
+            };
+            format!("v2|{host}||{}", providers.join("|"))
         })
 }
 
@@ -502,6 +523,10 @@ struct LocalState {
     ai_credentials: Vec<&'static str>,
     /// 最近一次同步的 AI 用量
     ai_state: Option<String>,
+    /// 正在登入或取得 AI 用量
+    ai_busy: bool,
+    /// 已連結的行事曆帳號（`calendar_account_state`）
+    calendar_accounts: Option<String>,
     /// 音訊輸出裝置的狀態字串
     audio_devices: Option<String>,
 }
@@ -511,6 +536,8 @@ struct LocalState {
 enum LocalQuery {
     /// 最近一次同步的 AI 用量與登入狀態
     Ai,
+    /// 已連結的行事曆帳號
+    Calendar,
     /// 音訊輸出裝置
     Audio,
 }
@@ -521,7 +548,9 @@ enum LocalAnswer {
     Ai {
         credentials: Vec<&'static str>,
         state: Option<String>,
+        busy: bool,
     },
+    Calendar(Option<String>),
     Audio(String),
 }
 
@@ -550,6 +579,7 @@ struct LocalProbe {
     ask: Option<Sender<LocalQuery>>,
     answers: Receiver<LocalAnswer>,
     ai: QueryProgress,
+    calendar: QueryProgress,
     audio: QueryProgress,
 }
 
@@ -573,6 +603,7 @@ impl LocalProbe {
             ask: started.is_ok().then_some(ask),
             answers,
             ai: QueryProgress::default(),
+            calendar: QueryProgress::default(),
             audio: QueryProgress::default(),
         }
     }
@@ -581,10 +612,19 @@ impl LocalProbe {
     fn collect(&mut self, local: &mut LocalState) {
         while let Ok(answer) = self.answers.try_recv() {
             let progress = match answer {
-                LocalAnswer::Ai { credentials, state } => {
+                LocalAnswer::Ai {
+                    credentials,
+                    state,
+                    busy,
+                } => {
                     local.ai_credentials = credentials;
                     local.ai_state = state;
+                    local.ai_busy = busy;
                     &mut self.ai
+                }
+                LocalAnswer::Calendar(accounts) => {
+                    local.calendar_accounts = accounts;
+                    &mut self.calendar
                 }
                 LocalAnswer::Audio(devices) => {
                     local.audio_devices = Some(devices);
@@ -600,6 +640,7 @@ impl LocalProbe {
     fn want(&mut self, query: LocalQuery, now_ms: u64) -> bool {
         let (progress, every_ms) = match query {
             LocalQuery::Ai => (&mut self.ai, AI_REFRESH_MS),
+            LocalQuery::Calendar => (&mut self.calendar, AI_REFRESH_MS),
             LocalQuery::Audio => (&mut self.audio, AUDIO_REFRESH_MS),
         };
         if progress.is_due(now_ms, every_ms) {
@@ -625,8 +666,12 @@ fn read_local(data_dir: &Path, query: LocalQuery) -> LocalAnswer {
                     .filter(|id| secrets.join(format!("ai-{id}.bin")).is_file())
                     .collect(),
                 state: deskkit_connect::last_live_state(data_dir),
+                busy: deskkit_connect::accounts::ai_busy(),
             }
         }
+        LocalQuery::Calendar => LocalAnswer::Calendar(
+            deskkit_connect::accounts::linked_state(CALENDAR_ID, data_dir).map(|(_, wire)| wire),
+        ),
         LocalQuery::Audio => LocalAnswer::Audio(deskkit_telemetry::serialize_audio_devices_state(
             &deskkit_telemetry::enumerate_audio_output_devices(),
         )),
@@ -664,6 +709,16 @@ fn preview_config(
         let state = ai_state(values.get(AI_STATE_KEY), local);
         values.insert(AI_STATE_KEY.to_string(), state);
         has_host_state = true;
+    }
+    // 桌面上沒有行事曆小工具：本機已有連結的帳號時不說還沒連結
+    if let Some(accounts) = local
+        .calendar_accounts
+        .as_ref()
+        .filter(|_| id == CALENDAR_ID)
+    {
+        values
+            .entry(CALENDAR_ACCOUNT_KEY.to_string())
+            .or_insert_with(|| accounts.clone());
     }
     // 沒有連結行事曆時的提示與桌面卡片一致
     crate::accounts::apply_sign_in_state(&mut values, manifest);
@@ -1183,6 +1238,9 @@ impl ThumbnailHost {
         if manifest.widget.id == AI_USAGE_ID {
             return self.probe.want(LocalQuery::Ai, now_ms);
         }
+        if manifest.widget.id == CALENDAR_ID {
+            return self.probe.want(LocalQuery::Calendar, now_ms);
+        }
         let from_desktop = self.feed.as_ref().is_some_and(|feed| {
             feed.desktop.iter().any(|state| {
                 state.package == manifest.widget.id && state.config.contains_key(AUDIO_STATE_KEY)
@@ -1418,7 +1476,9 @@ mod tests {
                 LocalQuery::Ai => LocalAnswer::Ai {
                     credentials: vec!["kimi"],
                     state: Some("v2|ok".to_string()),
+                    busy: true,
                 },
+                LocalQuery::Calendar => LocalAnswer::Calendar(None),
                 LocalQuery::Audio => LocalAnswer::Audio("1|喇叭".to_string()),
             }
         });
@@ -1434,6 +1494,7 @@ mod tests {
         assert_eq!(local.audio_devices.as_deref(), Some("1|喇叭"));
         assert_eq!(local.ai_state.as_deref(), Some("v2|ok"));
         assert_eq!(local.ai_credentials, ["kimi"]);
+        assert!(local.ai_busy);
         // 有結果後一直可用；到期才在背景重新讀取
         assert!(probe.want(LocalQuery::Audio, 5_000));
         assert_eq!(probe.audio.asked_ms, Some(1_000));
@@ -1538,10 +1599,61 @@ mod tests {
             ai_state: Some(last.to_string()),
             ..LocalState::default()
         };
+        // 剛登入：桌面上的卡片還停在登入之前。帳號清單已連結時預覽不能說「請登入帳號」；
+        // 正在取得第一次用量時是更新中
+        let before = "v2|ok|1|codex;signed_out;|claude;signed_out;";
+        for (busy, host) in [(false, "ok"), (true, "syncing")] {
+            let local = LocalState {
+                ai_busy: busy,
+                ..signed_in.clone()
+            };
+            let wire = build(Some(before), &local);
+            assert!(wire.starts_with(&format!("v2|{host}||")), "{wire}");
+            assert!(wire.contains("|claude;unknown;"), "{wire}");
+        }
+        // 沒有任何憑證時，登入中（還在瀏覽器）照樣是未登入
+        let browsing = LocalState {
+            ai_busy: true,
+            ..LocalState::default()
+        };
+        assert_eq!(build(Some(before), &browsing), before);
+        // 登入已過期（帳號清單是「需要重新登入」）
+        let expired = LocalState {
+            ai_state: Some("v2|ok|1|codex;unknown;|claude;signed_out;".to_string()),
+            ..signed_in.clone()
+        };
+        assert!(build(None, &expired).contains("|claude;signed_out;"));
         let waiting = "v2|ok||codex;unknown;|claude;unknown;";
         for desktop in [None, Some(waiting)] {
             assert_eq!(build(desktop, &local), last);
         }
+    }
+
+    /// 桌面上沒有行事曆小工具時，預覽也知道本機已連結的帳號；桌面上有的以桌面為準。
+    #[test]
+    fn calendar_preview_knows_the_linked_accounts() {
+        let manifest = manifest("time");
+        let local = LocalState {
+            calendar_accounts: Some("v1;g=connected;m=none".to_string()),
+            ..LocalState::default()
+        };
+        let build = |desktop: Option<&DesktopState>, local: &LocalState| {
+            preview_config(&manifest, BTreeMap::new(), desktop, local)
+                .values
+                .get(CALENDAR_ACCOUNT_KEY)
+                .cloned()
+        };
+        assert_eq!(build(None, &LocalState::default()), None);
+        assert_eq!(build(None, &local), local.calendar_accounts);
+        let desktop = DesktopState {
+            package: CALENDAR_ID.to_string(),
+            config: values(&[(CALENDAR_ACCOUNT_KEY, "v1;g=error;m=none")]),
+            ..DesktopState::default()
+        };
+        assert_eq!(
+            build(Some(&desktop), &local).as_deref(),
+            Some("v1;g=error;m=none")
+        );
     }
 
     #[test]

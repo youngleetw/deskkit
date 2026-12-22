@@ -31,7 +31,7 @@ pub(crate) const COMPACT_W: f32 = 64.0;
 pub(crate) const COMPACT_H: f32 = 40.0;
 /// 圖示的邊長（DIP）。
 const ICON_SIDE: f32 = 22.0;
-/// `icon:` 可用的圖示（另有 `icon:progress`：進度圓環）。
+/// `icon:` 可用的圖示。
 const ICONS: &[&str] = &[
     "activity",
     "battery",
@@ -47,6 +47,7 @@ const ICONS: &[&str] = &[
     "hourglass",
     "music",
     "processes",
+    "progress",
     "ram",
     "speaker",
     "stocks",
@@ -156,13 +157,9 @@ pub(crate) struct Picture {
 pub(crate) fn picture(name: &str) -> Option<Picture> {
     if let Some(icon) = name.strip_prefix(ICON_PREFIX) {
         let (cx, cy) = (COMPACT_W * 0.5, COMPACT_H * 0.5);
-        let shape = if icon == "progress" {
-            Shape::Ring(cx, cy, 8.5, 3.5, 0.7, Ink::Accent)
-        } else {
-            let half = ICON_SIDE * 0.5;
-            let known = ICONS.iter().find(|known| **known == icon)?;
-            Shape::Icon(known, cx - half, cy - half, ICON_SIDE, Ink::Accent)
-        };
+        let half = ICON_SIDE * 0.5;
+        let known = ICONS.iter().find(|known| **known == icon)?;
+        let shape = Shape::Icon(known, cx - half, cy - half, ICON_SIDE, Ink::Accent);
         return Some(Picture {
             shapes: vec![shape],
             compact: true,

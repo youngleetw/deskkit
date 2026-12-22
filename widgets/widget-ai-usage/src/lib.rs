@@ -144,6 +144,18 @@ impl AiUsageWidget {
             .collect()
     }
 
+    /// 有已登入的服務，只是都沒有顯示在卡片上。
+    fn only_hidden_linked(&self) -> bool {
+        (0..PROVIDER_COUNT)
+            .filter(|idx| !self.enabled[*idx])
+            .any(|idx| {
+                matches!(
+                    self.usage.providers[idx].status,
+                    data::LiveStatus::Ok | data::LiveStatus::Error
+                )
+            })
+    }
+
     /// 2×2 顯示的服務：使用者選擇的服務不在卡面上時，改用第一個。
     fn current(&self, visible: &[usize]) -> Option<usize> {
         if visible.contains(&self.active_idx) {
@@ -295,6 +307,10 @@ impl Widget for AiUsageWidget {
         }
         let visible = self.visible_indices();
         let Some(current) = self.current(&visible) else {
+            // 已登入的服務都設為不顯示：不能說還沒登入
+            if self.only_hidden_linked() {
+                return view::empty_card();
+            }
             return view::View::unlinked(self.usage.overall(), ctx.size);
         };
         if ctx.size == WidgetSize::Small2x2 {

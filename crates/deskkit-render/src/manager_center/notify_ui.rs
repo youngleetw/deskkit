@@ -25,8 +25,8 @@ use windows_numerics::{Matrix3x2, Vector2};
 use super::{
     ButtonKind, CARD_PAD, CONTROL_H, CollapsibleGroup, ColorRgba, GROUP_GAP, HitId, HitZone,
     ManagerColors, ManagerUiState, PageCtx, ROW_H, ROW_H_CAPTION, SpringVal, TOGGLE_H, TOGGLE_W,
-    draw_mac_toggle, draw_squircle_badge, draw_ui_text, draw_widget_badge, recovery_badge_color,
-    solid,
+    draw_icon_badge, draw_mac_toggle, draw_squircle_badge, draw_ui_text, instances,
+    recovery_badge_color, solid,
 };
 use crate::RenderError;
 
@@ -470,20 +470,19 @@ unsafe fn paint_rows_inner(
         }
         let icon_left = page.x0 + CARD_PAD;
         let icon_top = y + (ROW_H_CAPTION - ICON) * 0.5;
-        let manifest = ui
+        let known = ui
             .widgets
             .iter()
-            .find(|e| e.manifest.widget.id == row.widget_id)
-            .map(|e| e.manifest.clone());
+            .any(|e| e.manifest.widget.id == row.widget_id);
         let toggle_x = page.x1 - CARD_PAD - TOGGLE_W;
         // SAFETY: 呼叫端確保位於有效繪製階段。
         unsafe {
-            if let Some(m) = manifest.as_ref() {
-                draw_widget_badge(
+            if known {
+                draw_icon_badge(
                     page.ctx,
                     page.gpu,
                     page.stroke,
-                    m,
+                    instances::package_icon(&row.widget_id),
                     D2D_RECT_F {
                         left: icon_left,
                         top: icon_top,

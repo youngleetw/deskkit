@@ -174,29 +174,18 @@ pub fn name_stack_members(widgets: &[ManagerWidgetEntry], stacks: &mut [ManagerS
     }
 }
 
-/// 側邊欄列的圖示：內建模式各有自己的圖示，其餘用套件的圖示。
-fn row_icon(entry: &ManagerWidgetEntry) -> &'static str {
-    match entry.variant().map(|variant| variant.id) {
-        Some("overview") => "activity",
-        Some("cpu") => "cpu",
-        Some("memory") => "ram",
-        Some("gpu") => "gpu",
-        Some("processes") => "processes",
-        Some("disk-io") => "disk_io",
-        Some("disk-space") => "drive",
-        Some("network") => "wifi",
-        Some("multi-device") => "devices",
-        Some("single-device") => "battery",
-        Some("calendar") => "calendar",
-        Some("clock") => "clock",
-        Some("countdown") => "stopwatch",
-        Some("progress") => "hourglass",
-        Some("todo") => "checklist",
-        Some("pomodoro") => "flame",
-        Some("now-playing") => "music",
-        Some("volume-mixer") => "speaker",
-        _ => super::widget_sidebar_icon(&entry.manifest.widget.id),
-    }
+/// 一個小工具目前內容的圖示（側邊欄與堆疊）：內建模式用目錄裡的圖示，與設定頁「內容」的圖塊相同。
+pub(super) fn entry_icon(entry: &ManagerWidgetEntry) -> &'static str {
+    entry.variant().map_or_else(
+        || super::third_party_icon(&entry.manifest.widget.id),
+        |variant| variant.icon,
+    )
+}
+
+/// 整個套件的圖示（小工具庫、已安裝與通知清單，一列代表所有內容）：預設內容的圖示。
+pub(super) fn package_icon(package: &str) -> &'static str {
+    deskkit_common::family::registry::variant_of_package(package)
+        .map_or_else(|| super::third_party_icon(package), |variant| variant.icon)
 }
 
 /// 名稱相同的列之間的分辨文字；`rows` 為清單順序的 `(名稱, 尺寸)`。名稱只出現一次時不需要；
@@ -476,7 +465,7 @@ pub unsafe fn paint_sidebar_row(
             ctx,
             page.gpu,
             page.stroke,
-            row_icon(entry),
+            entry_icon(entry),
             D2D_RECT_F {
                 left: 18.0,
                 top: top + 3.0,
@@ -959,6 +948,50 @@ mod tests {
     use super::super::{HitId, ManagerUiState, a11y, tests::manager_input_stub};
     use super::*;
     use crate::focus::{TabDirection, next_tab_stop};
+
+    /// 官方套件的每一種內容只有一個圖示：設定頁的圖塊、側邊欄與堆疊相同，套件清單用預設內容的圖示。
+    #[test]
+    fn every_content_has_one_icon_everywhere() {
+        use deskkit_common::family::registry::{FAMILIES, modes_of_package};
+        let mut seen = Vec::new();
+        for family in FAMILIES {
+            let dir = family.package_id.replace("com.deskkit.", "widget-");
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../widgets")
+                .join(dir)
+                .join("manifest.toml");
+            let text = std::fs::read_to_string(path).expect("manifest");
+            let mut entry = desktop_input().widgets.remove(0);
+            entry.manifest = WidgetManifest::from_toml_str(&text).expect("valid manifest");
+            entry.instance_key = format!("{}#2", family.package_id);
+            let tiles = entry
+                .manifest
+                .config
+                .iter()
+                .find(|f| f.key == "mode")
+                .map(|f| f.options.clone())
+                .unwrap_or_default();
+            let modes: Vec<_> = modes_of_package(family.package_id).collect();
+            assert!(tiles.len() == modes.len() || (tiles.is_empty() && modes.len() == 1));
+            for mode in &modes {
+                entry
+                    .config_values
+                    .insert("mode".to_string(), mode.id.to_string());
+                assert_eq!(entry_icon(&entry), mode.icon, "{}", mode.id);
+                assert!(crate::icons::is_supported_icon(mode.icon), "{}", mode.icon);
+                if let Some(tile) = tiles.iter().find(|o| o.value == mode.id) {
+                    assert_eq!(tile.picture, format!("icon:{}", mode.icon), "{}", mode.id);
+                }
+                seen.push(mode.icon);
+            }
+            assert!(tiles.iter().all(|o| modes.iter().any(|m| m.id == o.value)));
+            assert_eq!(package_icon(family.package_id), modes[0].icon);
+        }
+        assert_eq!(seen.len(), 22);
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 22, "每種內容的圖示都不同");
+    }
 
     /// 桌面上三個系統監測（第 1、2 個同模式同尺寸），另有一個不在桌面上的。
     fn desktop_input() -> super::super::ManagerCenterInput {

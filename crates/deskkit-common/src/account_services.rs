@@ -204,8 +204,12 @@ const GROUPS: &[AccountGroup] = &[
     AccountGroup {
         package: "com.deskkit.time",
         services: &[
-            oauth("calendar_google", "Google 日曆", &["calendar"]),
-            oauth("calendar_microsoft", "Microsoft 365", &["calendar"]),
+            oauth("calendar_google", "Google 日曆", &["google", "calendar"]),
+            oauth(
+                "calendar_microsoft",
+                "Microsoft 365",
+                &["microsoft", "calendar"],
+            ),
         ],
         feeds_key: Some("ics_url"),
         actions: &[
@@ -219,13 +223,17 @@ const GROUPS: &[AccountGroup] = &[
     AccountGroup {
         package: "com.deskkit.focus",
         services: &[
-            oauth("todo_google", "Google 工作", &["checklist"]),
-            oauth("todo_microsoft", "Microsoft To Do", &["checklist"]),
+            oauth("todo_google", "Google 工作", &["google", "checklist"]),
+            oauth(
+                "todo_microsoft",
+                "Microsoft To Do",
+                &["microsoft", "checklist"],
+            ),
             // 沒有瀏覽器登入可用：只保留給已經連結的使用者（繼續同步、可以中斷連結）
             AccountService {
                 sign_in: false,
                 clear_keys: &["apple_id", "apple_app_password"],
-                ..oauth("todo_apple", "iCloud 提醒事項", &["checklist"])
+                ..oauth("todo_apple", "iCloud 提醒事項", &["icloud", "checklist"])
             },
         ],
         feeds_key: None,
@@ -295,6 +303,13 @@ mod tests {
             let has_key = |key: &str| manifest.config.iter().any(|f| f.key == key);
             for service in group.services {
                 assert!(!service.icons.is_empty() && !service.name.is_empty());
+                // 每個服務有自己的標誌，不共用內容的圖示
+                assert!(!["calendar", "checklist", "link"].contains(&service.icons[0]));
+                let same = group
+                    .services
+                    .iter()
+                    .filter(|s| s.icons[0] == service.icons[0]);
+                assert_eq!(same.count(), 1, "{}", service.id);
                 for key in service.clear_keys {
                     assert!(has_key(key), "{dir} {key}");
                 }

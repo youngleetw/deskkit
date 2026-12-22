@@ -11,7 +11,8 @@
 //!
 //! 線路格式（單行）：`1|<抓取時間 UNIX 秒>|<本機時區偏移分鐘>` 後接多筆以 `;` 分隔的
 //! `<代號>|<名稱>|<幣別>|<現價>|<昨收>|<報價時間 UNIX 秒>|<走勢點,以逗號分隔>`；
-//! 抓取失敗的代號只保留代號、其餘欄位留空，由小工具保留上一筆資料。
+//! 抓取失敗的代號只保留代號、其餘欄位留空，由小工具保留上一筆資料；來源明確回覆沒有這個代號時，
+//! 名稱欄為 [`UNKNOWN_SYMBOL`]、其餘留空（舊版小工具視為抓取失敗）。
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -28,6 +29,8 @@ use crate::{ActionContext, LiveUpdate, local_time, spawn_job};
 const ACTION_PREFIX: &str = "stocks/sync?";
 const LIVE_KEY: &str = "stocks_live_state";
 const WIRE_VERSION: &str = "1";
+/// 線路格式中，來源沒有這個代號的記號。
+const UNKNOWN_SYMBOL: &str = "?";
 const MAX_SYMBOLS: usize = 12;
 const MAX_SYMBOL_LEN: usize = 16;
 const MAX_NAME_CHARS: usize = 48;
@@ -165,6 +168,24 @@ struct Quote {
     spark: Vec<f64>,
 }
 
+/// 一個代號的查詢結果。
+#[derive(Debug, Clone, PartialEq)]
+enum Outcome {
+    Quote(Quote),
+    /// 來源明確回覆沒有這個代號
+    Unknown,
+    /// 沒有連上來源，或回應不完整：不能說代號有錯
+    Failed,
+}
+
+/// 證交所 MIS 的一次回應。
+#[derive(Debug, Clone, PartialEq)]
+struct TwseReply {
+    items: Vec<TwseItem>,
+    /// 有這一檔、但目前沒有任何價格的代號
+    unpriced: Vec<String>,
+}
+
 /// 證交所 MIS 回應中的一檔商品。
 #[derive(Debug, Clone, PartialEq)]
 struct TwseItem {
@@ -219,17 +240,27 @@ fn twse_price(item: &Value) -> Option<(f64, Option<f64>)> {
 }
 
 /// 解析證交所 MIS `getStockInfo.jsp` 回應；查無資料的佔位項目會被略過。
-fn parse_twse(body: &str) -> Result<Vec<TwseItem>, String> {
+///
+/// 每個查詢的頻道至少有一個佔位項目：回報錯誤碼或完全沒有項目時是服務異常，不是查無代號。
+fn parse_twse(body: &str) -> Result<TwseReply, String> {
     let root: Value =
         serde_json::from_str(body.trim()).map_err(|e| format!("證交所回應不是合法 JSON: {e}"))?;
     let items = root["msgArray"]
         .as_array()
-        .ok_or_else(|| "證交所回應缺少 msgArray".to_string())?;
-    Ok(items
+        .filter(|items| !items.is_empty())
+        .ok_or_else(|| "證交所回應沒有 msgArray".to_string())?;
+    if let Some(code) = root["rtcode"].as_str().filter(|code| *code != "0000") {
+        return Err(format!("證交所回應錯誤碼 {code}"));
+    }
+    let mut unpriced = Vec::new();
+    let items = items
         .iter()
         .filter_map(|item| {
             let code = item["c"].as_str().filter(|c| !c.is_empty())?;
-            let (price, prev_close) = twse_price(item)?;
+            let Some((price, prev_close)) = twse_price(item) else {
+                unpriced.push(code.to_string());
+                return None;
+            };
             let time_ms = match &item["tlong"] {
                 Value::String(s) => s.trim().parse::<u64>().ok(),
                 other => other.as_u64(),
@@ -243,7 +274,14 @@ fn parse_twse(body: &str) -> Result<Vec<TwseItem>, String> {
                 time_s: time_ms.unwrap_or(0) / 1000,
             })
         })
-        .collect())
+        .collect();
+    Ok(TwseReply { items, unpriced })
+}
+
+/// Yahoo 自己回覆的「沒有這個代號」（代理伺服器或網址改變造成的 404 不算）。
+fn yahoo_says_unknown(body: &str) -> bool {
+    serde_json::from_str::<Value>(body.trim())
+        .is_ok_and(|root| root["chart"]["error"]["code"].as_str() == Some("Not Found"))
 }
 
 /// 解析 Yahoo Finance chart 回應。
@@ -386,7 +424,7 @@ fn fetch_yahoo(symbol: &str, net: &mut NetGuard) -> Result<YahooChart, FetchErro
                     Err(err) => last = FetchError::Failed(err),
                 }
             }
-            Ok(resp) if resp.status == 404 => {
+            Ok(resp) if resp.status == 404 && yahoo_says_unknown(&resp.body) => {
                 net.record(true);
                 return Err(FetchError::NotFound);
             }
@@ -428,12 +466,12 @@ fn twse_path(targets: &[Target]) -> Option<String> {
 }
 
 /// 批次查詢證交所；沒有台股代號或請求失敗時回傳 `None`。
-fn fetch_twse(targets: &[Target], net: &mut NetGuard) -> Option<Vec<TwseItem>> {
+fn fetch_twse(targets: &[Target], net: &mut NetGuard) -> Option<TwseReply> {
     let path = twse_path(targets)?;
     let parsed = http::get_text(TWSE_HOST, &path, &[]).and_then(|body| parse_twse(&body));
     net.record(parsed.is_ok());
     match parsed {
-        Ok(items) => Some(items),
+        Ok(reply) => Some(reply),
         Err(err) => {
             tracing::debug!(error = %err, "證交所即時報價查詢失敗，改以備援來源查詢");
             None
@@ -509,39 +547,59 @@ fn quote_from_twse(target: &Target, item: &TwseItem, net: &mut NetGuard) -> Quot
     }
 }
 
-fn fetch_yahoo_quote(display: &str, symbol: &str, net: &mut NetGuard) -> Option<Quote> {
-    match fetch_yahoo(symbol, net) {
-        Ok(chart) => Some(quote_from_yahoo(display, chart)),
-        Err(err) => {
-            tracing::debug!(symbol, error = %err, "報價查詢失敗");
-            None
+/// 依序向 Yahoo 查詢 `symbols`，取第一個有報價的；全部都明確沒有時才是查無代號。
+fn yahoo_outcome(display: &str, symbols: &[String], net: &mut NetGuard) -> Outcome {
+    let mut outcome = Outcome::Unknown;
+    for symbol in symbols {
+        match fetch_yahoo(symbol, net) {
+            Ok(chart) => return Outcome::Quote(quote_from_yahoo(display, chart)),
+            Err(err) => {
+                tracing::debug!(symbol, error = %err, "報價查詢失敗");
+                if !matches!(err, FetchError::NotFound) {
+                    outcome = Outcome::Failed;
+                }
+            }
         }
+    }
+    outcome
+}
+
+/// 證交所的回應中的這一檔。
+fn find_in_twse<'a>(reply: &'a TwseReply, code: &str, channels: &[&str]) -> Option<&'a TwseItem> {
+    reply.items.iter().find(|item| {
+        item.code.eq_ignore_ascii_case(code) && channels.contains(&item.channel.as_str())
+    })
+}
+
+/// 證交所的回應中沒有這一檔的報價：有這一檔但沒有價格不是查無代號。
+fn missing_in_twse(reply: &TwseReply, code: &str) -> Outcome {
+    if reply.unpriced.iter().any(|c| c.eq_ignore_ascii_case(code)) {
+        Outcome::Failed
+    } else {
+        Outcome::Unknown
     }
 }
 
-/// 逐一取得各代號報價；失敗者為 `None`（由小工具保留上一筆）。
-fn collect_quotes(targets: &[Target]) -> Vec<(String, Option<Quote>)> {
+/// 逐一取得各代號報價；失敗者由小工具保留上一筆。
+fn collect_quotes(targets: &[Target]) -> Vec<(String, Outcome)> {
     let mut net = NetGuard::default();
     let twse = fetch_twse(targets, &mut net);
     targets
         .iter()
         .map(|target| {
-            let quote = match (&target.route, twse.as_deref()) {
-                (Route::Twse { code, channels }, Some(items)) => items
-                    .iter()
-                    .find(|item| {
-                        item.code.eq_ignore_ascii_case(code)
-                            && channels.contains(&item.channel.as_str())
-                    })
-                    .map(|item| quote_from_twse(target, item, &mut net)),
-                // 證交所端點失敗：退回 Yahoo 的台股代號
-                (Route::Twse { .. }, None) => target
-                    .yahoo_symbols()
-                    .iter()
-                    .find_map(|symbol| fetch_yahoo_quote(&target.display, symbol, &mut net)),
-                (Route::Yahoo, _) => fetch_yahoo_quote(&target.display, &target.display, &mut net),
+            let outcome = match (&target.route, twse.as_ref()) {
+                (Route::Twse { code, channels }, Some(reply)) => {
+                    match find_in_twse(reply, code, channels) {
+                        Some(item) => Outcome::Quote(quote_from_twse(target, item, &mut net)),
+                        None => missing_in_twse(reply, code),
+                    }
+                }
+                // 證交所端點失敗時台股也退回 Yahoo
+                (Route::Twse { .. }, None) | (Route::Yahoo, _) => {
+                    yahoo_outcome(&target.display, &target.yahoo_symbols(), &mut net)
+                }
             };
-            (target.display.clone(), quote)
+            (target.display.clone(), outcome)
         })
         .collect()
 }
@@ -570,12 +628,12 @@ fn sanitize_name(name: &str) -> String {
 }
 
 /// 序列化為 `stocks_live_state` 線路格式（見模組說明）。
-fn to_wire(fetched_s: u64, tz_offset_min: i32, rows: &[(String, Option<Quote>)]) -> String {
+fn to_wire(fetched_s: u64, tz_offset_min: i32, rows: &[(String, Outcome)]) -> String {
     let mut out = format!("{WIRE_VERSION}|{fetched_s}|{tz_offset_min}");
-    for (symbol, quote) in rows {
+    for (symbol, outcome) in rows {
         out.push(';');
-        match quote {
-            Some(q) => {
+        match outcome {
+            Outcome::Quote(q) => {
                 let spark: Vec<String> = q.spark.iter().map(|p| fmt_num(*p)).collect();
                 let _ = write!(
                     out,
@@ -588,7 +646,10 @@ fn to_wire(fetched_s: u64, tz_offset_min: i32, rows: &[(String, Option<Quote>)])
                     spark.join(",")
                 );
             }
-            None => {
+            Outcome::Unknown => {
+                let _ = write!(out, "{symbol}|{UNKNOWN_SYMBOL}|||||");
+            }
+            Outcome::Failed => {
                 let _ = write!(out, "{symbol}||||||");
             }
         }
@@ -692,7 +753,7 @@ mod tests {
 
     #[test]
     fn parses_real_twse_response() {
-        let items = parse_twse(TWSE_SAMPLE).expect("parse twse sample");
+        let items = parse_twse(TWSE_SAMPLE).expect("parse twse sample").items;
         // 7 個查詢頻道中 3 個為查無資料佔位項（`c` 為空），應被略過
         assert_eq!(items.len(), 4);
         let tsmc = &items[0];
@@ -719,25 +780,55 @@ mod tests {
             r#""y":"2115.0000","z":"-""#,
         );
         assert_ne!(no_trade, TWSE_SAMPLE);
-        let items = parse_twse(&no_trade).expect("parse");
+        let items = parse_twse(&no_trade).expect("parse").items;
         assert!(close_to(items[0].price, 2110.0));
 
         // 無買價時取最佳賣價；買賣皆無時取昨收；全無則略過該檔
         let ask_only = r#"{"msgArray":[{"c":"1234","n":"測試","ex":"otc","z":"-","b":"-","a":"50.5000_50.6000_","y":"50.0000","tlong":"1796884200000"}]}"#;
         assert!(close_to(
-            parse_twse(ask_only).expect("parse")[0].price,
+            parse_twse(ask_only).expect("parse").items[0].price,
             50.5
         ));
         let prev_only =
             r#"{"msgArray":[{"c":"1234","n":"測試","ex":"otc","z":"-","y":"50.0000"}]}"#;
-        let items = parse_twse(prev_only).expect("parse");
+        let items = parse_twse(prev_only).expect("parse").items;
         assert!(close_to(items[0].price, 50.0));
         assert_eq!(items[0].prev_close, None, "今天沒有價格，不能算漲跌");
         assert_eq!(items[0].time_s, 0);
         let nothing = r#"{"msgArray":[{"c":"1234","z":"-","y":"-"}]}"#;
-        assert_eq!(parse_twse(nothing).expect("parse"), Vec::new());
+        let reply = parse_twse(nothing).expect("parse");
+        assert_eq!(reply.items, Vec::new());
+        assert_eq!(reply.unpriced, ["1234"]);
         assert!(parse_twse("<html>busy</html>").is_err());
         assert!(parse_twse(r#"{"rtcode":"9999"}"#).is_err());
+        assert!(parse_twse(r#"{"msgArray":[],"rtcode":"0000"}"#).is_err());
+        assert!(parse_twse(r#"{"msgArray":[{"c":""}],"rtcode":"5000"}"#).is_err());
+    }
+
+    /// 只有來源明確說沒有的代號才是查無代號；連不上、錯誤頁與沒有價格都不是。
+    #[test]
+    fn unknown_symbols_are_told_apart_from_failures() {
+        let reply = parse_twse(TWSE_SAMPLE).expect("parse twse sample");
+        assert!(find_in_twse(&reply, "2330", &["tse", "otc"]).is_some());
+        assert!(find_in_twse(&reply, "9999", &["tse", "otc"]).is_none());
+        assert_eq!(missing_in_twse(&reply, "9999"), Outcome::Unknown);
+        let halted = parse_twse(r#"{"msgArray":[{"c":"1234","z":"-","y":"-"}]}"#).expect("parse");
+        assert!(find_in_twse(&halted, "1234", &["tse"]).is_none());
+        assert_eq!(missing_in_twse(&halted, "1234"), Outcome::Failed);
+
+        assert!(yahoo_says_unknown(
+            r#"{"chart":{"result":null,"error":{"code":"Not Found","description":"No data found, symbol may be delisted"}}}"#
+        ));
+        for page in ["", "<html>404 Not Found</html>", r#"{"error":"Not Found"}"#] {
+            assert!(!yahoo_says_unknown(page), "{page}");
+        }
+        // 已判定離線：沒有發出任何請求，也不說代號有錯
+        let mut offline = NetGuard { failures: 2 };
+        let symbols = ["2330.TW".to_string(), "2330.TWO".to_string()];
+        assert_eq!(
+            yahoo_outcome("2330", &symbols, &mut offline),
+            Outcome::Failed
+        );
     }
 
     #[test]
@@ -788,7 +879,7 @@ mod tests {
         let rows = vec![
             (
                 "2330".to_string(),
-                Some(Quote {
+                Outcome::Quote(Quote {
                     symbol: "2330".to_string(),
                     name: "台積|電;".to_string(),
                     currency: "TWD".to_string(),
@@ -798,11 +889,12 @@ mod tests {
                     spark: vec![2100.5, 2113.0, 2110.0],
                 }),
             ),
-            ("NOPE".to_string(), None),
+            ("NOPE".to_string(), Outcome::Unknown),
+            ("AAPL".to_string(), Outcome::Failed),
         ];
         assert_eq!(
             to_wire(1_796_900_000, 480, &rows),
-            "1|1796900000|480;2330|台積 電|TWD|2110|2115|1796884200|2100.5,2113,2110;NOPE||||||"
+            "1|1796900000|480;2330|台積 電|TWD|2110|2115|1796884200|2100.5,2113,2110;NOPE|?|||||;AAPL||||||"
         );
         assert_eq!(to_wire(5, -300, &[]), "1|5|-300");
         assert_eq!(fmt_num(352.269_989), "352.27");
@@ -871,7 +963,11 @@ mod tests {
             to_wire(unix_now_s(), local_time::utc_offset_minutes(), &rows)
         );
         for (symbol, quote) in &rows {
-            let quote = quote.as_ref().expect("live quote");
+            let quote = match quote {
+                Outcome::Quote(quote) => Some(quote),
+                Outcome::Unknown | Outcome::Failed => None,
+            }
+            .expect("live quote");
             assert_eq!(&quote.symbol, symbol);
             assert!(quote.price > 0.0);
             assert!(quote.prev_close.is_some());

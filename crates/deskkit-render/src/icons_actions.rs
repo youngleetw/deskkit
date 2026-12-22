@@ -95,7 +95,12 @@ impl<'a> IconPen<'a> {
     }
 
     /// 以角度（度，順時針，0 為正右）畫圓弧。
-    unsafe fn arc(&self, radius: f32, start_deg: f32, end_deg: f32) -> Result<(), RenderError> {
+    pub(crate) unsafe fn arc(
+        &self,
+        radius: f32,
+        start_deg: f32,
+        end_deg: f32,
+    ) -> Result<(), RenderError> {
         let rad = self.r * radius;
         let at = |deg: f32| Vector2 {
             X: self.cx + rad * deg.to_radians().cos(),

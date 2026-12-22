@@ -1309,61 +1309,37 @@ fn gallery_name_order(widgets: &[ManagerWidgetEntry]) -> Vec<usize> {
         .collect()
 }
 
-/// 依套件 ID 自動映射對應之 Apple SF Symbols 向量圖示名稱（主程式零小工具硬編碼相依）。
-fn widget_sidebar_icon(widget_id: &str) -> &'static str {
-    if widget_id.contains("calendar") {
-        "calendar"
-    } else if widget_id.contains("launcher") {
-        "app_grid"
-    } else if widget_id.contains("countdown") {
-        "stopwatch"
-    } else if widget_id.contains("time-progress") {
-        "hourglass"
-    } else if widget_id == "com.deskkit.time" {
-        "clock"
-    } else if widget_id == "com.deskkit.focus" {
-        "checklist"
-    } else if widget_id == "com.deskkit.power" {
-        "battery"
-    } else if widget_id.contains("gpu") {
-        "gpu"
-    } else if widget_id.contains("memory") {
-        "ram"
-    } else if widget_id.contains("top-processes") {
-        "processes"
-    } else if widget_id.contains("disk-activity") {
-        "disk_io"
-    } else if widget_id.contains("stocks") {
-        "stocks"
-    } else if widget_id.contains("system-usage") {
-        "activity"
-    } else if widget_id.contains("device-battery") {
-        "battery"
-    } else if widget_id.contains("battery") || widget_id.contains("device") {
-        "devices"
-    } else if widget_id.contains("ai-usage") || widget_id.contains("ai") {
-        "spark"
-    } else if widget_id.contains("clock") {
-        "clock"
-    } else if widget_id.contains("network") {
-        "wifi"
-    } else if widget_id.contains("notes") || widget_id.contains("todo") {
-        "checklist"
-    } else if widget_id.contains("pomodoro") {
-        "flame"
-    } else if widget_id.contains("quick-actions") || widget_id.contains("audio") {
-        "speaker"
-    } else if widget_id.contains("storage") || widget_id.contains("disk") {
-        "drive"
-    } else if widget_id.contains("weather") {
-        "cloud_sun"
-    } else if widget_id.contains("media") || widget_id.contains("music") {
-        "music"
-    } else if widget_id.contains("system") || widget_id.contains("cpu") {
-        "cpu"
-    } else {
-        "spark"
-    }
+/// 不在官方目錄裡的套件：依套件 ID 的用詞選一個圖示。官方小工具的圖示見 [`instances::entry_icon`]。
+fn third_party_icon(widget_id: &str) -> &'static str {
+    const WORDS: &[(&str, &str)] = &[
+        ("calendar", "calendar"),
+        ("launcher", "app_grid"),
+        ("countdown", "hourglass"),
+        ("progress", "progress"),
+        ("gpu", "gpu"),
+        ("memory", "ram"),
+        ("process", "processes"),
+        ("stocks", "stocks"),
+        ("battery", "battery"),
+        ("device", "devices"),
+        ("clock", "clock"),
+        ("network", "wifi"),
+        ("notes", "checklist"),
+        ("todo", "checklist"),
+        ("pomodoro", "stopwatch"),
+        ("audio", "speaker"),
+        ("storage", "drive"),
+        ("disk", "drive"),
+        ("weather", "cloud_sun"),
+        ("media", "music"),
+        ("music", "music"),
+        ("system", "cpu"),
+        ("cpu", "cpu"),
+    ];
+    WORDS
+        .iter()
+        .find(|(word, _)| widget_id.contains(word))
+        .map_or("spark", |(_, icon)| icon)
 }
 
 /// 剛刪除、可一鍵復原的自訂類別與原本歸屬的小工具 ID 清單。
@@ -10756,11 +10732,11 @@ unsafe fn paint_installed_rows(
                         .FillRoundedRectangle(&raw const row, &solid(page.ctx, tint)?);
                 }
             }
-            draw_widget_badge(
+            draw_icon_badge(
                 page.ctx,
                 page.gpu,
                 page.stroke,
-                &entry.manifest,
+                instances::package_icon(&entry.manifest.widget.id),
                 D2D_RECT_F {
                     left: page.x0 + CARD_PAD,
                     top: y + 10.0,
@@ -12937,23 +12913,9 @@ unsafe fn paint_info_popover(
     }
 }
 
-/// 繪製小工具的圖示底槽（側邊欄、套件清單與堆疊成員共用）：Quiet Glass 克制玻璃底槽
+/// 繪製小工具的圖示底槽（側邊欄、套件清單、通知與堆疊成員共用）：Quiet Glass 克制玻璃底槽
 /// ＋單色線性圖示（§10.1），取代彩色實心方塊；`selected` 為側邊欄選中列時底槽帶強調色。
-unsafe fn draw_widget_badge(
-    ctx: &ID2D1DeviceContext,
-    gpu: &SharedGpuDevice,
-    stroke: Option<&ID2D1StrokeStyle>,
-    manifest: &WidgetManifest,
-    rect: D2D_RECT_F,
-    colors: &ManagerColors,
-    selected: bool,
-) -> Result<(), RenderError> {
-    let icon = widget_sidebar_icon(&manifest.widget.id);
-    // SAFETY: 呼叫端保證位於有效繪製階段。
-    unsafe { draw_icon_badge(ctx, gpu, stroke, icon, rect, colors, selected) }
-}
-
-/// [`draw_widget_badge`] 的底槽加上指定的圖示（側邊欄的列依模式選圖示）。
+/// 圖示來自 [`instances::entry_icon`] 或 [`instances::package_icon`]。
 unsafe fn draw_icon_badge(
     ctx: &ID2D1DeviceContext,
     gpu: &SharedGpuDevice,

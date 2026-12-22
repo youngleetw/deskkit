@@ -14,6 +14,8 @@ use deskkit_render::{
 
 use super::{account_services, group};
 use crate::PreviewThumbnails;
+use crate::audit_samples::account_state_wires;
+use crate::thumbnails::DEMO_NOW_MS;
 
 const AI: &str = "com.deskkit.ai-usage";
 const TIME: &str = "com.deskkit.time";
@@ -282,6 +284,26 @@ pub fn render_previews(
                         if offered { "available" } else { "none" }.to_string(),
                     );
                 }
+            }
+            // 卡片縮圖與這張預覽示範的帳號一致：已連結的帳號有資料，過期的沒有
+            if let Some(entry) = input.widgets.get_mut(idx) {
+                let linked: Vec<(&str, bool)> = shot
+                    .accounts
+                    .view
+                    .statuses
+                    .iter()
+                    .filter_map(|s| match s.state {
+                        ManagerAccountState::Linked => Some((s.service.as_str(), true)),
+                        ManagerAccountState::Failed => Some((s.service.as_str(), false)),
+                        _ => None,
+                    })
+                    .collect();
+                entry.config_values.extend(account_state_wires(
+                    shot.package,
+                    &linked,
+                    !shot.config.is_empty(),
+                    DEMO_NOW_MS,
+                ));
             }
             let overlay = ManagerPreviewOverlay {
                 thumbnails: thumbs.for_input(gpu, registry, &input, true),
