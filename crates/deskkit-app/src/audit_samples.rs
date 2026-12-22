@@ -1,0 +1,982 @@
+//! 版面稽核的示意狀態：資料驅動的小工具在「沒有資料、資料過期、極端數值、數量極少或極多」時的畫面。
+//!
+//! 一般的示意資料（[`demo_state_wires`] 與 [`crate::thumbnails`]）只有一切正常的一種狀態；這裡的
+//! [`samples_for`] 補上實際會遇到的其他狀態。每個狀態都在全新的沙盒套用到對應模式的每種樣式，
+//! 並與相同設定下的一般示意資料比較：畫面完全相同代表狀態沒有生效（例如鍵名打錯），視為稽核失敗。
+//!
+//! 所有名稱、代號與數值都是虛構的。
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+
+use anyhow::Result;
+use deskkit_common::family::registry::MODE_CONFIG_KEY;
+use deskkit_common::package::serialize_config_kv;
+use deskkit_common::{
+    BatterySnapshot, CpuCoreSample, DiskIoDevice, DiskVolumeSnapshot, MaskedTelemetryBatch,
+    MediaSnapshot, NetworkSnapshot, PerformanceBatch, WirelessDeviceBattery, WirelessDeviceKind,
+};
+use deskkit_runtime::SandboxedComponentWidget;
+
+use crate::style_matrix::StyleCase;
+use crate::thumbnails::{DEMO_NOW_MS, demo_performance_batch, demo_telemetry_batch};
+use crate::{TelemetrySeries, feed_telemetry_series};
+
+const GIB: u64 = 1024 * 1024 * 1024;
+const MINUTE_MS: u64 = 60_000;
+const DAY_MS: u64 = 86_400_000;
+/// 2026-08-15 10:30（UTC+8）：八月一日是週六，不論每週由週日或週一開始都要排六列。
+const SIX_WEEK_MONTH_MS: u64 = DEMO_NOW_MS - 117 * DAY_MS;
+/// 2026-12-10 22:58:48（UTC+8）：12 小時制加秒數時字串最長。
+const LATE_EVENING_MS: u64 = DEMO_NOW_MS + (12 * 3_600 + 28 * 60 + 48) * 1_000;
+
+/// 與一般示意資料的差別在哪裡：決定拿什麼畫面來確認這個狀態真的有作用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Varies {
+    /// 資料不同：與「相同設定、相同時間」的一般示意資料比較
+    Data,
+    /// 只有設定不同：與「未加上這些設定、相同時間」比較
+    Config,
+    /// 只有日期不同：與一般示意時間比較
+    Date,
+}
+
+/// 收到遙測之後依序執行的動作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// 推送設定字串（宿主回寫的資料或筆記內容；空字串代表清空）
+    Push(String),
+    /// 點按卡片動作
+    Action(&'static str),
+    /// 在指定時間喚醒
+    Wakeup(u64),
+}
+
+/// 一個示意狀態。
+#[derive(Debug, Clone)]
+pub struct AuditSample {
+    /// 名稱（出現在稽核訊息與 PNG 檔名）
+    pub name: &'static str,
+    /// 套用的模式；空清單代表全部（或套件沒有模式）
+    pub modes: &'static [&'static str],
+    /// 疊加在樣式設定之上的設定值
+    pub config: Vec<(&'static str, &'static str)>,
+    /// 遙測；`None` 代表尚未收到任何資料
+    pub telemetry: Option<(MaskedTelemetryBatch, PerformanceBatch)>,
+    /// 走勢的起伏方式
+    pub series: TelemetrySeries,
+    /// 收到遙測之後的動作
+    pub steps: Vec<Step>,
+    /// 目前時間
+    pub now_ms: u64,
+    /// 與一般示意資料的差別
+    pub varies: Varies,
+}
+
+impl AuditSample {
+    fn new(name: &'static str, modes: &'static [&'static str]) -> Self {
+        Self {
+            name,
+            modes,
+            config: Vec::new(),
+            telemetry: Some((demo_telemetry_batch(DEMO_NOW_MS), demo_performance_batch())),
+            series: TelemetrySeries::Wave,
+            steps: Vec::new(),
+            now_ms: DEMO_NOW_MS,
+            varies: Varies::Data,
+        }
+    }
+
+    fn with_config(mut self, key: &'static str, value: &'static str) -> Self {
+        self.config.push((key, value));
+        self
+    }
+
+    fn push(mut self, wire: impl Into<String>) -> Self {
+        self.steps.push(Step::Push(wire.into()));
+        self
+    }
+
+    fn step(mut self, step: Step) -> Self {
+        self.steps.push(step);
+        self
+    }
+
+    fn tune(mut self, edit: impl FnOnce(&mut MaskedTelemetryBatch, &mut PerformanceBatch)) -> Self {
+        if let Some((batch, perf)) = &mut self.telemetry {
+            edit(batch, perf);
+        }
+        self
+    }
+
+    /// 數值固定不起伏（極端值不會被走勢的起伏拉回來）。
+    fn steady(mut self) -> Self {
+        self.series = TelemetrySeries::Steady;
+        self
+    }
+
+    fn waiting(mut self) -> Self {
+        self.telemetry = None;
+        self
+    }
+
+    fn at(mut self, now_ms: u64, varies: Varies) -> Self {
+        self.now_ms = now_ms;
+        self.varies = varies;
+        self
+    }
+
+    /// 這個狀態要檢查的設定：對應模式的預設與每種樣式。
+    pub fn cases(&self, styles: &[StyleCase]) -> Vec<SampleCase> {
+        let mut cases: Vec<SampleCase> = Vec::new();
+        for style in styles.iter().filter(|s| !s.is_toggle) {
+            let mode = style.config.get(MODE_CONFIG_KEY).map(String::as_str);
+            if !(self.modes.is_empty() || mode.is_some_and(|m| self.modes.contains(&m))) {
+                continue;
+            }
+            let mut config = style.config.clone();
+            for (key, value) in &self.config {
+                config.insert((*key).to_string(), (*value).to_string());
+            }
+            // 狀態本身指定了樣式選項時，不同樣式疊加後可能是同一組設定
+            if cases.iter().any(|c| c.style.config == config) {
+                continue;
+            }
+            cases.push(SampleCase {
+                mode: mode.unwrap_or_default().to_string(),
+                baseline_config: if self.varies == Varies::Data {
+                    config.clone()
+                } else {
+                    style.config.clone()
+                },
+                style: StyleCase {
+                    name: if style.config.contains_key(MODE_CONFIG_KEY) || !style.is_base {
+                        format!("sample={},{}", self.name, style.name)
+                    } else {
+                        format!("sample={}", self.name)
+                    },
+                    config,
+                    is_base: style.is_base,
+                    is_toggle: false,
+                },
+            });
+        }
+        cases
+    }
+
+    /// 比較用畫面的時間。
+    pub const fn baseline_now_ms(&self) -> u64 {
+        match self.varies {
+            Varies::Date => DEMO_NOW_MS,
+            Varies::Data | Varies::Config => self.now_ms,
+        }
+    }
+
+    /// 最後一次回寫的股票報價（走勢圖抖動稽核以同一批代號換上長短不同的價格）。
+    pub fn stock_quotes(&self) -> Option<&str> {
+        self.steps.iter().rev().find_map(|step| match step {
+            Step::Push(wire) if wire.starts_with(STOCKS_KEY) => Some(wire.as_str()),
+            _ => None,
+        })
+    }
+
+    /// 把這個狀態套用到剛載入的沙盒。
+    ///
+    /// # Errors
+    /// 小工具執行失敗時回傳錯誤。
+    pub fn apply(
+        &self,
+        sandbox: &mut SandboxedComponentWidget,
+        config: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        sandbox.on_config_changed(&serialize_config_kv(config))?;
+        if let Some((batch, perf)) = &self.telemetry {
+            feed_telemetry_series(sandbox, batch, perf, self.now_ms, self.series, config);
+        }
+        for step in &self.steps {
+            match step {
+                Step::Push(wire) => {
+                    sandbox.on_config_changed(wire)?;
+                }
+                Step::Action(id) => {
+                    sandbox.on_action(id, None)?;
+                }
+                Step::Wakeup(at_ms) => {
+                    sandbox.on_wakeup(*at_ms)?;
+                }
+            }
+        }
+        sandbox.on_wakeup(self.now_ms)?;
+        Ok(())
+    }
+}
+
+/// 一個示意狀態套用在一種樣式上。
+#[derive(Debug, Clone)]
+pub struct SampleCase {
+    /// 名稱與完整設定
+    pub style: StyleCase,
+    /// 所屬模式（沒有模式的套件為空字串）
+    pub mode: String,
+    /// 比較用畫面的設定
+    pub baseline_config: BTreeMap<String, String>,
+}
+
+/// 一般示意資料中由宿主回寫的狀態（天氣、行程、AI 用量、股票報價）。
+#[must_use]
+pub fn demo_state_wires(package_id: &str, now_ms: u64) -> Vec<String> {
+    match package_id {
+        "com.deskkit.weather" => vec![weather_wire(
+            now_ms,
+            "台北|26|28|66|14|2|29|21",
+            &[
+                (2, 29, 21),
+                (0, 31, 22),
+                (61, 25, 20),
+                (3, 27, 21),
+                (1, 29, 22),
+            ],
+        )],
+        "com.deskkit.calendar" | "com.deskkit.time" => vec![format!(
+            "calendar_events_state = {}",
+            deskkit_connect::calendar::preview_events_state(
+                i64::try_from(now_ms / 1_000).unwrap_or(0)
+            ),
+        )],
+        // Codex 已登入、Claude 未登入，兩種卡面狀態都看得到
+        "com.deskkit.ai-usage" => vec![ai_wire(
+            now_ms,
+            "ok",
+            &[&ai_ok("codex", 42, 29, now_ms), "claude,signed_out,,,,"],
+        )],
+        "com.deskkit.stocks" => vec![DEMO_QUOTES.to_string()],
+        _ => Vec::new(),
+    }
+}
+
+/// 股票報價的設定鍵。
+const STOCKS_KEY: &str = "stocks_live_state";
+/// 2026-12-10 實際取得的報價快照（證交所 MIS + Yahoo Finance），僅供離屏預覽。
+pub const DEMO_QUOTES: &str = "stocks_live_state = 1|1796901472|480;2330|台積電|TWD|2110|2115|1796884200|2285,2395,2340,2350,2215,2170,2175,2100,2000,2030,2230,2150,2145,2180,2280,2280,2310,2315,2260,2140,2130,2120,2110;0050|元大台灣50|TWD|91.1|90.45|1796884200|99.7,103.2,100.95,102.5,96.45,94,94.1,90.2,84.45,87,95.7,90.3,92.85,92.4,96.9,97.9,97.3,99.2,96.4,91.65,91.3,90.45,91.1;AAPL|Apple Inc.|USD|352.27|354.05|1796850001|348.51,355.63,354.88,356.27,352.78,351.91,352.45,349.21,342.56,349.08,354.07,355.58,358.54,354,351.19,350.95,346.85,345.87,349.46,354.05,352.27;NVDA|NVIDIA Corporation|USD|132.82|129.86|1796850001|168.89,173.73,166.19,162.85,156.14,155.46,150.96,145.98,125.53,165.05,155.38,149.3,150.49,152.55,156.67,151.72,150.57,138.81,130.87,129.86,132.82;^TWII|加權指數|TWD|38880.12|38633.29|1796880780|42711.9219,44257.1484,43091.8711,43675.1211,41040.0781,40092.1094,40194.9102,38426.8906,36033.2891,36811.8906,40122.3516,38195.4297,39151.8086,39308.0781,41119.5508,41540.0391,41252.0117,42043.0898,40963.4609,38886.2812,38976.8086,38633.2891,38880.12";
+
+/// 把 `wire` 內每一筆報價換成很短（`busy` 為 `false`）或很長的價格，代號、名稱與更新時間不變。
+#[must_use]
+pub fn quotes_with_price_length(wire: &str, busy: bool) -> String {
+    let (price, previous, spark) = if busy {
+        ("138880.12", "118633.29", "118633,125000,138880")
+    } else {
+        ("2", "2", "2,2,2")
+    };
+    let mut records = wire.split(';');
+    let mut out = records.next().unwrap_or_default().to_string();
+    for record in records {
+        let mut fields: Vec<&str> = record.split('|').collect();
+        // 沒有取得報價的代號維持原樣
+        if let [_, _, _, current, prev, _, points] = fields.as_mut_slice() {
+            if !current.is_empty() {
+                (*current, *prev, *points) = (price, previous, spark);
+            }
+        }
+        out.push(';');
+        out.push_str(&fields.join("|"));
+    }
+    out
+}
+
+/// 天氣資料。`current` 為 `城市|氣溫|體感|濕度|風速|天氣代碼|最高|最低`，`days` 為今天起每天的
+/// （天氣代碼, 最高, 最低）；日期以「今天」往後推算（本地時區），星期才會連續。
+fn weather_wire(now_ms: u64, current: &str, days: &[(u16, i32, i32)]) -> String {
+    let offset_secs = i64::from(deskkit_connect::local_utc_offset_minutes()) * 60;
+    let today = (i64::try_from(now_ms / 1_000).unwrap_or(0) + offset_secs).div_euclid(86_400);
+    let daily: Vec<String> = (today..)
+        .zip(days)
+        .map(|(epoch_day, (code, high, low))| {
+            let label = if epoch_day == today {
+                "今天".to_string()
+            } else {
+                let (_, month, day) = crate::crash_recovery::civil_from_days(epoch_day);
+                format!("{month:02}/{day:02}")
+            };
+            format!("{label},{code},{high},{low}")
+        })
+        .collect();
+    format!("weather_live_state = {current}|{}", daily.join(";"))
+}
+
+/// AI 用量資料：`v1|<宿主狀態>|<更新時間>|<服務>…`。
+fn ai_wire(now_ms: u64, host_status: &str, providers: &[&str]) -> String {
+    format!(
+        "ai_live_state = v1|{host_status}|{}|{}",
+        now_ms / 1_000,
+        providers.join("|")
+    )
+}
+
+/// 一個已登入服務的用量（5 小時與每週已用百分比）與重置時間。
+fn ai_ok(provider: &str, session: u8, weekly: u8, now_ms: u64) -> String {
+    let now = now_ms / 1_000;
+    format!(
+        "{provider},ok,{session},{weekly},{},{}",
+        now + 2 * 3_600 + 6 * 60,
+        now + 3 * 86_400 + 11 * 3_600
+    )
+}
+
+/// 這個套件要另外稽核的狀態；沒有的回傳空清單。
+#[must_use]
+pub fn samples_for(package_id: &str) -> Vec<AuditSample> {
+    match package_id {
+        "com.deskkit.ai-usage" => ai_usage(),
+        "com.deskkit.stocks" => stocks(),
+        "com.deskkit.weather" => weather(),
+        "com.deskkit.system-monitor" => system_monitor(),
+        "com.deskkit.io-network" => io_network(),
+        "com.deskkit.power" => power(),
+        "com.deskkit.time" => time(),
+        "com.deskkit.focus" => focus(),
+        "com.deskkit.media" => media(),
+        _ => Vec::new(),
+    }
+}
+
+fn ai_usage() -> Vec<AuditSample> {
+    let now = DEMO_NOW_MS;
+    let codex = ai_ok("codex", 42, 29, now);
+    let claude = ai_ok("claude", 0, 100, now);
+    let gemini = ai_ok("gemini", 93, 85, now);
+    // OpenRouter 只有點數比例，沒有每週額度與重置時間
+    let openrouter = "openrouter,ok,63,,,";
+    let signed_out = |provider: &str| format!("{provider},signed_out,,,,");
+    let error = |provider: &str| format!("{provider},error,,,,");
+    let sample = |name, wires: &[String]| {
+        wires
+            .iter()
+            .fold(AuditSample::new(name, &[]), |sample, wire| {
+                sample.push(wire.clone())
+            })
+    };
+    vec![
+        sample(
+            "signed-out",
+            &[ai_wire(
+                now,
+                "ok",
+                &[
+                    &signed_out("codex"),
+                    &signed_out("claude"),
+                    &signed_out("gemini"),
+                    &signed_out("openrouter"),
+                ],
+            )],
+        ),
+        sample(
+            "one-provider",
+            &[ai_wire(
+                now,
+                "ok",
+                &[
+                    &codex,
+                    &signed_out("claude"),
+                    &signed_out("gemini"),
+                    &signed_out("openrouter"),
+                ],
+            )],
+        ),
+        sample(
+            "three-providers",
+            &[ai_wire(
+                now,
+                "ok",
+                &[&codex, &claude, &gemini, &signed_out("openrouter")],
+            )],
+        ),
+        sample(
+            "four-providers",
+            &[ai_wire(now, "ok", &[&codex, &claude, &gemini, openrouter])],
+        ),
+        // 先成功取得一次，之後更新失敗：保留上一次的數值並標示
+        sample(
+            "stale",
+            &[
+                ai_wire(now, "ok", &[&codex, &claude, &gemini, openrouter]),
+                ai_wire(
+                    now,
+                    "ok",
+                    &[
+                        &error("codex"),
+                        &error("claude"),
+                        &error("gemini"),
+                        &error("openrouter"),
+                    ],
+                ),
+            ],
+        ),
+        sample(
+            "one-failed",
+            &[ai_wire(
+                now,
+                "ok",
+                &[&codex, &error("claude"), &gemini, &signed_out("openrouter")],
+            )],
+        ),
+    ]
+}
+
+fn stocks() -> Vec<AuditSample> {
+    let now_s = DEMO_NOW_MS / 1_000;
+    let spark = "101,104,99,97,103,108,112,107,110,115,111,118";
+    let sample = |name| AuditSample::new(name, &[]);
+    vec![
+        // 最後一次成功是四天前，之後沒有任何回應
+        sample("stale").push(DEMO_QUOTES.replacen("1796901472", &(now_s - 4 * 86_400).to_string(), 1)),
+        // 取得過報價，但最近一次全部失敗
+        sample("offline")
+            .push(DEMO_QUOTES)
+            .push(format!(
+                "stocks_live_state = 1|{now_s}|480;2330||||||;0050||||||;AAPL||||||;NVDA||||||;^TWII||||||"
+            )),
+        sample("missing-symbol")
+            .with_config("symbols", "1199,DEMO,NOPE,^IDX")
+            .push(format!(
+                "stocks_live_state = 1|{now_s}|480;1199|測試電子|TWD|118|111|{now_s}|{spark};DEMO|Demo Labs|USD|118|121.5|{now_s}|{spark};NOPE||||||;^IDX|示範指數|USD|4118.2|4100.1|{now_s}|{spark}"
+            )),
+        sample("long-names")
+            .with_config("symbols", "009988A.TW,LONGCO-B.EX,^LONGINDEX,1199")
+            .push(format!(
+                "stocks_live_state = 1|{now_s}|480;009988A.TW|環球永續半導體先進封裝設備股份有限公司|TWD|1180|1115.5|{now_s}|{spark};LONGCO-B.EX|Intercontinental Hypothetical Semiconductor Holdings Inc.|USD|118.4|121.5|{now_s}|{spark};^LONGINDEX|亞太地區永續發展科技領導企業加權指數|USD|24118.25|24100.1|{now_s}|{spark};1199|測試電子|TWD|118|111|{now_s}|{spark}"
+            )),
+        sample("extreme-prices")
+            .with_config("symbols", "HUGE,TINY,^BIG,1199")
+            .push(format!(
+                "stocks_live_state = 1|{now_s}|480;HUGE|Huge Holdings|USD|1234567.89|1098765.43|{now_s}|{spark};TINY|Tiny Mining|USD|0.0042|0.0061|{now_s}|{spark};^BIG|示範大型指數|TWD|987654.32|1012345.67|{now_s}|{spark};1199|測試電子|TWD|0.01|0.01|{now_s}|0.01,0.01,0.01"
+            )),
+    ]
+}
+
+fn weather() -> Vec<AuditSample> {
+    let now = DEMO_NOW_MS;
+    let sample = |name| AuditSample::new(name, &[]);
+    // 欄位不足的回應視為同步失敗
+    let malformed = "weather_live_state = 台北|";
+    let demo = || demo_state_wires("com.deskkit.weather", now).concat();
+    vec![
+        sample("waiting").waiting(),
+        sample("failed").push(malformed),
+        sample("stale").push(demo()).push(malformed),
+        sample("negative").push(weather_wire(
+            now,
+            "諾里爾斯克|-28|-41|78|46|75|-19|-34",
+            &[
+                (75, -19, -34),
+                (71, -21, -36),
+                (86, -9, -30),
+                (3, -11, -27),
+                (0, -24, -40),
+            ],
+        )),
+        // 47°C = 117°F：主氣溫、體感與預報全部是三位數
+        sample("three-digit-fahrenheit")
+            .with_config("unit", "fahrenheit")
+            .push(weather_wire(
+                now,
+                "巴格達國際機場|47|52|100|118|95|49|39",
+                &[
+                    (95, 49, 39),
+                    (0, 50, 40),
+                    (1, 51, 41),
+                    (45, 48, 38),
+                    (82, 46, 38),
+                ],
+            )),
+    ]
+}
+
+fn system_monitor() -> Vec<AuditSample> {
+    let cores = |count: u16, busy: bool| -> Vec<CpuCoreSample> {
+        (0..count)
+            .map(|i| CpuCoreSample {
+                utility_pct: if busy {
+                    100.0
+                } else {
+                    f32::from((i * 37 + 11) % 83) + 4.0
+                },
+                frequency_mhz: 5_250,
+            })
+            .collect()
+    };
+    vec![
+        AuditSample::new("no-gpu", &["overview", "gpu"]).tune(|batch, perf| {
+            batch.gpu = None;
+            perf.gpu_detail = None;
+        }),
+        AuditSample::new("no-thermal", &["cpu", "gpu"]).tune(|_, perf| {
+            perf.thermal_zones = Some(Vec::new());
+            if let Some(gpu) = &mut perf.gpu_detail {
+                gpu.temperature_c = None;
+            }
+        }),
+        AuditSample::new("32-processors", &["overview", "cpu"]).tune(|batch, perf| {
+            if let Some(cpu) = &mut batch.cpu {
+                cpu.logical_cores = 32;
+            }
+            if let Some(snapshot) = &mut perf.cpu_cores {
+                snapshot.cores = cores(32, false);
+            }
+        }),
+        AuditSample::new("all-at-100", &[])
+            .steady()
+            .tune(|batch, perf| {
+                if let Some(cpu) = &mut batch.cpu {
+                    cpu.total_utility_pct = 100.0;
+                    cpu.frequency_mhz = 5_250;
+                }
+                if let Some(memory) = &mut batch.memory {
+                    memory.used_bytes = memory.total_bytes;
+                    memory.available_bytes = 0;
+                    memory.used_pct = 100.0;
+                }
+                if let Some(gpu) = &mut batch.gpu {
+                    gpu.utilization_pct = 100.0;
+                    gpu.vram_used_bytes = gpu.vram_total_bytes;
+                }
+                if let Some(snapshot) = &mut perf.cpu_cores {
+                    snapshot.cores = cores(12, true);
+                }
+                if let Some(gpu) = &mut perf.gpu_detail {
+                    for engine in &mut gpu.engines {
+                        engine.utilization_pct = 100.0;
+                    }
+                    gpu.dedicated_used_bytes = gpu.dedicated_total_bytes;
+                    gpu.shared_used_bytes = gpu.shared_total_bytes;
+                    gpu.temperature_c = Some(105.0);
+                }
+                if let Some(detail) = &mut perf.memory_detail {
+                    detail.committed_bytes = detail.commit_limit_bytes;
+                }
+                if let Some(processes) = &mut perf.processes {
+                    for process in processes
+                        .top_cpu
+                        .iter_mut()
+                        .chain(&mut processes.top_memory)
+                    {
+                        process.cpu_pct = 100.0;
+                        process.memory_bytes = 128 * GIB;
+                    }
+                }
+                for zone in perf.thermal_zones.iter_mut().flatten() {
+                    zone.celsius = 105.0;
+                }
+            }),
+        AuditSample::new("waiting", &[]).waiting(),
+    ]
+}
+
+fn io_network() -> Vec<AuditSample> {
+    let volume = |letter: &str, used: u64, total: u64| {
+        #[allow(clippy::cast_precision_loss)]
+        let used_pct = used as f32 / total as f32 * 100.0;
+        DiskVolumeSnapshot {
+            mount: format!("{letter}:\\"),
+            used_bytes: used * GIB,
+            total_bytes: total * GIB,
+            free_bytes: (total - used) * GIB,
+            used_pct,
+        }
+    };
+    let volumes = move |name, volumes: Vec<DiskVolumeSnapshot>| {
+        AuditSample::new(name, &["disk-space"]).tune(|batch, _| {
+            if let Some(disk) = &mut batch.disk {
+                disk.volumes = volumes;
+            }
+        })
+    };
+    let drive = |name: &str, read, write, active_pct| DiskIoDevice {
+        name: name.to_string(),
+        read_bytes_per_sec: read,
+        write_bytes_per_sec: write,
+        active_pct,
+    };
+    let rates = [
+        drive("0 C:", 14_200_000_000, 11_900_000_000, 100.0),
+        drive("1 D: E:", 7_400_000_000, 6_800_000_000, 100.0),
+    ];
+    vec![
+        // 起伏會替流量補上下限，斷線時必須固定為 0
+        AuditSample::new("disconnected", &["network"])
+            .steady()
+            .tune(|batch, _| {
+                batch.network = Some(NetworkSnapshot::default());
+            }),
+        volumes("one-volume", vec![volume("C", 871, 952)]),
+        volumes(
+            "six-volumes",
+            vec![
+                volume("C", 948, 952),
+                volume("D", 1_210, 1_863),
+                volume("E", 14_010, 14_901),
+                volume("F", 0, 119),
+                volume("G", 3_300, 7_452),
+                volume("H", 465, 465),
+            ],
+        ),
+        AuditSample::new("no-physical-disk", &["disk-io"]).tune(|_, perf| {
+            if let Some(io) = &mut perf.disk_io {
+                io.devices.clear();
+            }
+        }),
+        AuditSample::new("very-high-rates", &["disk-io", "network"])
+            .steady()
+            .tune(|batch, perf| {
+                if let Some(network) = &mut batch.network {
+                    network.interface_name = "Ethernet".to_string();
+                    network.wifi_ssid = None;
+                    network.wifi_signal_pct = None;
+                    network.rx_bytes_per_sec = 12_400_000_000;
+                    network.tx_bytes_per_sec = 11_100_000_000;
+                    network.local_ipv4 = Some("192.168.100.200".to_string());
+                }
+                if let Some(io) = &mut perf.disk_io {
+                    io.devices = rates.to_vec();
+                }
+            }),
+        AuditSample::new("waiting", &[]).waiting(),
+    ]
+}
+
+fn power() -> Vec<AuditSample> {
+    let device = |name: &str, kind, percent, charging| WirelessDeviceBattery {
+        name: name.to_string(),
+        kind,
+        percent,
+        charging,
+        protocol: "Bluetooth".to_string(),
+    };
+    let devices = [
+        device(
+            "會議室共用無線降噪耳機（三樓東側）",
+            WirelessDeviceKind::Headset,
+            100,
+            true,
+        ),
+        device(
+            "設計部人體工學藍牙滑鼠第二代",
+            WirelessDeviceKind::Mouse,
+            8,
+            false,
+        ),
+        device(
+            "客廳機械式無線鍵盤青軸紀念版",
+            WirelessDeviceKind::Keyboard,
+            54,
+            false,
+        ),
+        device(
+            "兒童房無線遊戲手把限定款",
+            WirelessDeviceKind::Gamepad,
+            31,
+            false,
+        ),
+        device("書房專業繪圖板觸控筆", WirelessDeviceKind::Other, 76, false),
+        device(
+            "備用旅行折疊式藍牙鍵盤",
+            WirelessDeviceKind::Keyboard,
+            15,
+            true,
+        ),
+        device("小型會議簡報遙控器", WirelessDeviceKind::Other, 3, false),
+    ];
+    // 桌上型電腦：系統仍回報電源狀態，但沒有電池百分比
+    let desktop = || BatterySnapshot {
+        ac_powered: true,
+        ..BatterySnapshot::default()
+    };
+    let sample = |name, count: usize, has_battery: bool| {
+        AuditSample::new(name, &[]).tune(|batch, _| {
+            batch.wireless_devices = Some(devices.iter().take(count).cloned().collect());
+            if !has_battery {
+                batch.battery = Some(desktop());
+            }
+        })
+    };
+    vec![
+        sample("no-devices", 0, false),
+        sample("one-device", 1, false),
+        sample("three-devices", 3, true),
+        sample("seven-devices", 7, true),
+        sample("low-battery", 0, true).tune(|batch, _| {
+            if let Some(battery) = &mut batch.battery {
+                battery.percent = Some(9);
+                battery.remaining_secs = Some(24 * 60);
+            }
+        }),
+        AuditSample::new("waiting", &[]).waiting(),
+    ]
+}
+
+fn time() -> Vec<AuditSample> {
+    let preview = |now_ms| demo_state_wires("com.deskkit.time", now_ms).concat();
+    let config_only = |name, modes| AuditSample::new(name, modes).at(DEMO_NOW_MS, Varies::Config);
+    vec![
+        config_only("12-hour-seconds", &["clock"])
+            .with_config("use_24h", "false")
+            .with_config("show_seconds", "true")
+            .at(LATE_EVENING_MS, Varies::Config),
+        config_only("five-digit-countdown", &["countdown"])
+            .with_config("title", "全家人一起環遊世界的約定")
+            .with_config("target_date", "2060-10-01"),
+        config_only("past-countdown", &["countdown"])
+            .with_config("title", "搬進新家的那一天")
+            .with_config("target_date", "2026-03-15"),
+        AuditSample::new("six-week-month", &["calendar"])
+            .push(preview(SIX_WEEK_MONTH_MS))
+            .at(SIX_WEEK_MONTH_MS, Varies::Date),
+        // 已連結行事曆，但接下來沒有行程
+        AuditSample::new("no-events", &["calendar"])
+            .with_config("ics_url", "https://example.com/calendar.ics")
+            .push(format!(
+                "calendar_events_state = v1;tz={};at={};st=ok;marks=20261201:0",
+                deskkit_connect::local_utc_offset_minutes(),
+                DEMO_NOW_MS / 1_000
+            )),
+    ]
+}
+
+fn focus() -> Vec<AuditSample> {
+    const TITLES: [&str; 5] = [
+        "整理下半年度跨部門合作專案的會議紀錄並寄給所有與會者確認",
+        "預約牙醫",
+        "回覆房東關於冷氣維修時間與費用分攤方式的訊息",
+        "Review the quarterly accessibility report before Friday afternoon",
+        "買牛奶、雞蛋、全麥吐司、無糖優格與週末露營要用的瓦斯罐",
+    ];
+    // 本機筆記最多 12 筆，其餘來自雲端帳號，合計 20 筆
+    let mut notes: Vec<String> = TITLES
+        .iter()
+        .cycle()
+        .take(12)
+        .enumerate()
+        .map(|(i, title)| format!("[{}] {title}", if i % 4 == 3 { 'x' } else { ' ' }))
+        .collect();
+    notes.push("todo_account_state=v1;g=connected;m=none;a=none".to_string());
+    let cloud: Vec<String> = TITLES
+        .iter()
+        .cycle()
+        .take(8)
+        .enumerate()
+        .map(|(i, title)| format!("t=g~task{i}~{}~{title}", u8::from(i % 3 == 2)))
+        .collect();
+    notes.push(format!(
+        "todo_state=v1;st=ok;at={};{}",
+        DEMO_NOW_MS / 1_000,
+        cloud.join(";")
+    ));
+    let started = |name, ago_ms: u64| {
+        AuditSample::new(name, &["pomodoro"])
+            .step(Step::Action("start_pause"))
+            .step(Step::Wakeup(DEMO_NOW_MS - ago_ms))
+    };
+    vec![
+        AuditSample::new("empty-list", &["todo"]).push(""),
+        AuditSample::new("twenty-long-todos", &["todo"]).push(notes.join("\n")),
+        // 最短的階段是 5 分鐘：開始 3 分 7 秒後每種階段都還在計時
+        started("running", 3 * MINUTE_MS + 7_000),
+        started("finished", 61 * MINUTE_MS),
+    ]
+}
+
+fn media() -> Vec<AuditSample> {
+    let sample = |name, modes, devices: &str| {
+        AuditSample::new(name, modes).push(format!("audio_devices_state = {devices}"))
+    };
+    let demo = DEMO_AUDIO_DEVICES;
+    vec![
+        sample("nothing-playing", &["now-playing"], demo).tune(|batch, _| batch.media = None),
+        sample("long-title", &["now-playing"], demo).tune(|batch, _| {
+            batch.media = Some(MediaSnapshot {
+                title: "雨夜的便利商店與最後一班開往海邊的電車（2026 年巡迴演唱會完整版）"
+                    .to_string(),
+                artist: "城市夜行管弦樂團 feat. 遠方的合唱團 & The Hypothetical Strings"
+                    .to_string(),
+                album: "寫給還沒睡著的人：十週年紀念豪華重製盤".to_string(),
+                source_app: "Microsoft Edge".to_string(),
+                is_playing: true,
+                position_secs: 3_905,
+                duration_secs: 12_345,
+            });
+        }),
+        sample(
+            "muted",
+            &[],
+            "d1|Realtek(R) Audio|62|1|1;d2|AirPods Pro|55|0|0;d3|DELL U2723QE|40|0|0",
+        )
+        .tune(|batch, _| {
+            if let Some(audio) = &mut batch.audio {
+                audio.muted = true;
+            }
+        }),
+        sample(
+            "one-output",
+            &["volume-mixer"],
+            "d1|Realtek(R) Audio|62|0|1",
+        ),
+        sample(
+            "five-outputs",
+            &["volume-mixer"],
+            "d1|喇叭 (Realtek(R) Audio)|100|0|1;d2|耳機 (會議室共用藍牙降噪耳機第二代)|55|0|0;d3|客廳家庭劇院環繞音響 (Demo Display Audio)|40|1|0;d4|Headphones (2- USB Studio Interface Pro)|0|0|0;d5|DELL U2723QE|7|0|0",
+        ),
+    ]
+}
+
+/// 一般示意資料的輸出裝置清單（`<id>|<名稱>|<音量>|<靜音>|<預設>`）。
+pub const DEMO_AUDIO_DEVICES: &str =
+    "d1|Realtek(R) Audio|62|0|1;d2|AirPods Pro|55|0|0;d3|DELL U2723QE|40|0|0";
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    use deskkit_common::package::PackageRegistry;
+    use deskkit_common::{ConfigFieldType, WidgetManifest};
+
+    use super::*;
+    use crate::style_matrix::style_cases;
+
+    /// 有示意狀態的套件（套件 ID 去掉前綴，同時是 `widgets/widget-*` 的資料夾名稱）。
+    const PACKAGES: [&str; 9] = [
+        "ai-usage",
+        "stocks",
+        "weather",
+        "system-monitor",
+        "io-network",
+        "power",
+        "time",
+        "focus",
+        "media",
+    ];
+
+    fn manifest(name: &str) -> WidgetManifest {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../widgets/widget-{name}/manifest.toml"));
+        WidgetManifest::from_toml_str(&std::fs::read_to_string(path).expect("manifest"))
+            .expect("valid manifest")
+    }
+
+    /// 不需要建置套件就能擋下的錯誤：模式、設定鍵與選項值必須真的存在，遙測必須在權限遮罩後仍不同。
+    #[test]
+    fn samples_only_use_declared_modes_settings_and_telemetry() {
+        for name in PACKAGES {
+            let id = format!("com.deskkit.{name}");
+            let manifest = manifest(name);
+            let styles = style_cases(&manifest, &manifest.default_config_map());
+            let samples = samples_for(&id);
+            assert!(!samples.is_empty(), "{id}");
+            for sample in samples {
+                let label = format!("{id} {}", sample.name);
+                let cases = sample.cases(&styles);
+                assert!(!cases.is_empty(), "{label}: 沒有任何樣式");
+                for mode in sample.modes {
+                    assert!(cases.iter().any(|c| c.mode == *mode), "{label}: {mode}");
+                }
+                for (key, value) in &sample.config {
+                    let field = manifest
+                        .config
+                        .iter()
+                        .find(|f| f.key == *key)
+                        .expect(&label);
+                    match field.field_type {
+                        ConfigFieldType::Choice => {
+                            assert!(field.options.iter().any(|o| o.value == *value), "{label}");
+                        }
+                        ConfigFieldType::Bool => {
+                            assert!(matches!(*value, "true" | "false"), "{label}");
+                        }
+                        ConfigFieldType::Text | ConfigFieldType::Number => {}
+                    }
+                    assert_ne!(field.default, *value, "{label}: {key} 與預設相同");
+                }
+                if sample.steps.is_empty() && sample.varies == Varies::Data {
+                    // 只靠遙測的狀態：遮罩後必須與一般示意資料不同（等待資料則是完全沒有遙測）
+                    let demo = AuditSample::new("demo", &[]).telemetry.expect("demo");
+                    let masked = |t: &(MaskedTelemetryBatch, PerformanceBatch)| {
+                        (
+                            t.0.mask_for_manifest(&manifest),
+                            t.1.mask_for_manifest(&manifest),
+                        )
+                    };
+                    if let Some(telemetry) = &sample.telemetry {
+                        assert!(
+                            masked(telemetry) != masked(&demo),
+                            "{label}: 遙測與一般示意資料相同"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn requested_dates_have_the_shape_they_claim() {
+        let local = |ms: u64| i64::try_from(ms / 1_000).expect("secs") + 8 * 3_600;
+        let day = local(SIX_WEEK_MONTH_MS).div_euclid(86_400);
+        assert_eq!(crate::crash_recovery::civil_from_days(day), (2026, 8, 15));
+        // 1970-01-01 是週四：八月一日為週六，週日開頭要空 6 格、週一開頭要空 5 格
+        let sunday_based = (day - 14 + 4).rem_euclid(7);
+        assert_eq!(sunday_based, 6);
+        assert!((sunday_based - 1 + 31) > 35);
+        assert_eq!(
+            local(LATE_EVENING_MS).rem_euclid(86_400),
+            22 * 3_600 + 58 * 60 + 48
+        );
+    }
+
+    #[test]
+    fn quote_probe_changes_only_the_prices() {
+        let wire = "stocks_live_state = 1|9|480;AAA|甲|TWD|10|11|8|1,2;BBB||||||";
+        assert_eq!(
+            quotes_with_price_length(wire, false),
+            "stocks_live_state = 1|9|480;AAA|甲|TWD|2|2|8|2,2,2;BBB||||||"
+        );
+        assert!(quotes_with_price_length(wire, true).contains("AAA|甲|TWD|138880.12|"));
+    }
+
+    /// 每個狀態在每個模式都要讓畫面與一般示意資料不同。
+    ///
+    /// 主程式不相依任何小工具，只能以建置好的套件驗證：由環境變數 `DESKKIT_AUDIT_PACKAGES_DIR` 指定
+    /// （`scripts/check-all.ps1` 在套件齊全時設定），未設定時略過。`--audit-layout` 每次執行都做同一項檢查。
+    #[test]
+    fn every_sample_changes_the_rendered_tree() {
+        let Some(dir) = std::env::var_os("DESKKIT_AUDIT_PACKAGES_DIR").map(PathBuf::from) else {
+            eprintln!("略過：沒有設定 DESKKIT_AUDIT_PACKAGES_DIR");
+            return;
+        };
+        let opts = crate::CliOptions {
+            trust_store: std::env::var_os("DESKKIT_AUDIT_TRUST_STORE").map(PathBuf::from),
+            ..crate::CliOptions::defaults(false)
+        };
+        let registry = PackageRegistry::discover(&crate::resolve_package_search_dirs(Some(&dir)));
+        let host = crate::new_wasm_host(&opts, None).expect("wasm host");
+        let mut unchanged = Vec::new();
+        for name in PACKAGES {
+            let id = format!("com.deskkit.{name}");
+            let pkg = registry
+                .all()
+                .into_iter()
+                .find(|p| p.id() == id)
+                .expect(&id);
+            let styles = style_cases(&pkg.manifest, &pkg.manifest.default_config_map());
+            let mut baselines = HashMap::new();
+            for sample in samples_for(&id) {
+                unchanged.extend(
+                    crate::render_sample(&host, pkg, &sample, &styles, &mut baselines)
+                        .expect("render")
+                        .unchanged_modes
+                        .into_iter()
+                        .map(|mode| format!("{id} {} [{mode}]", sample.name)),
+                );
+            }
+        }
+        assert!(unchanged.is_empty(), "沒有作用的狀態：{unchanged:#?}");
+    }
+}

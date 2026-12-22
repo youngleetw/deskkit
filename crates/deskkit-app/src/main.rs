@@ -12,6 +12,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod apply_update;
+mod audit_samples;
 mod background;
 mod callback_timing;
 mod crash_recovery;
@@ -7172,6 +7173,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
             &live_batch,
             &preview_performance,
             now_ms,
+            &preview_config,
             true,
         );
 
@@ -9031,7 +9033,8 @@ fn drift_probe_telemetry(
     if let Some(n) = &mut batch.network {
         n.rx_bytes_per_sec = fast;
         n.tx_bytes_per_sec = slow;
-        n.latency_ms = Some(if busy { 1_250.0 } else { 1.0 });
+        // 收集器沒有量測延遲時維持沒有，不製造正式版不會出現的數值
+        n.latency_ms = n.latency_ms.map(|_| if busy { 1_250.0 } else { 1.0 });
     }
     if let Some(g) = &mut batch.gpu {
         g.utilization_pct = pct;
@@ -9068,20 +9071,10 @@ fn drift_probe_telemetry(
     (batch, perf)
 }
 
-/// 股票小工具的抖動稽核報價：代號與筆數相同，只有價格長短不同。
-const fn drift_probe_quotes(busy: bool) -> &'static str {
-    if busy {
-        "stocks_live_state = 1|1796901472|480;2330|台積電|TWD|12110.55|10115.25|1796884200|10115,11200,12110;0050|元大台灣50|TWD|10091.15|11090.45|1796884200|11090,10500,10091;AAPL|Apple Inc.|USD|13352.27|11354.05|1796850001|11354,12000,13352;NVDA|NVIDIA Corporation|USD|10132.82|12129.86|1796850001|12129,11000,10132;^TWII|加權指數|TWD|138880.12|118633.29|1796880780|118633,125000,138880"
-    } else {
-        "stocks_live_state = 1|1796901472|480;2330|台積電|TWD|2|2|1796884200|2,2,2;0050|元大台灣50|TWD|1|1|1796884200|1,1,1;AAPL|Apple Inc.|USD|3|3|1796850001|3,3,3;NVDA|NVIDIA Corporation|USD|4|4|1796850001|4,4,4;^TWII|加權指數|TWD|5|5|1796880780|5,5,5"
-    }
-}
-
 /// 稽核單一套件的走勢圖是否隨數值長短移動：同一樣式與尺寸分別以短數值、長數值各繪製一次再比較。
 /// 回傳（比較過的含走勢圖版面數，會抖動的版面數）。
 ///
 /// 使用獨立的沙盒，極端數值不會混入主稽核的歷史曲線與 PNG。文字寬度以估算量測器計算。
-#[allow(clippy::too_many_arguments)]
 fn audit_chart_drift(
     wasm_host: &WasmComponentHost,
     pkg: &InstalledWidgetPackage,
@@ -9091,63 +9084,362 @@ fn audit_chart_drift(
     perf: &deskkit_common::PerformanceBatch,
     now_ms: u64,
 ) -> Result<(usize, usize)> {
-    let (mut sandbox, _) = load_package_sandbox(wasm_host, pkg, pkg.id(), configs_dir)?;
+    let (mut sandbox, _) = load_preview_sandbox(wasm_host, pkg, configs_dir)?;
     let (mut checked, mut drifting) = (0usize, 0usize);
+    let quotes = (pkg.id() == "com.deskkit.stocks").then_some(audit_samples::DEMO_QUOTES);
     for case in styles {
-        let style_name = &case.name;
         sandbox.on_config_changed(&serialize_config_kv(&case.config))?;
-        feed_preview_samples(&mut sandbox, pkg, batch, perf, now_ms, false);
-        let mut frames: Vec<Vec<Vec<DrawPrimitive>>> =
-            vec![Vec::new(); pkg.manifest.widget.sizes.len()];
-        for busy in [false, true] {
-            let (probe, probe_perf) = drift_probe_telemetry(batch, perf, busy);
-            if pkg.id() == "com.deskkit.stocks" {
-                sandbox.on_config_changed(drift_probe_quotes(busy))?;
-            }
-            sandbox.on_telemetry_with_performance(&probe, &probe_perf)?;
-            sandbox.on_wakeup(now_ms)?;
-            for (size, frames) in pkg.manifest.widget.sizes.iter().zip(&mut frames) {
-                let (w_dip, h_dip) = size.dip_dimensions();
-                let (nodes, _) = sandbox.on_render(ComponentFrameContext {
-                    size: *size,
-                    width_dip: w_dip,
-                    height_dip: h_dip,
-                    dpi_scale: 1.0,
-                    theme: ThemeMode::Dark,
-                    accent_rgba: 0x0A84_FFFF,
-                    timestamp_ms: now_ms,
-                })?;
-                frames.push(compute_layout_flat(
-                    &nodes,
-                    w_dip,
-                    h_dip,
-                    &ApproxTextMeasurer,
-                )?);
-            }
+        feed_preview_samples(&mut sandbox, pkg, batch, perf, now_ms, &case.config, false);
+        let (case_checked, case_drifting) =
+            probe_chart_drift(&mut sandbox, pkg, &case.name, (batch, perf), quotes, now_ms)?;
+        checked += case_checked;
+        drifting += case_drifting;
+    }
+    Ok((checked, drifting))
+}
+
+/// 以目前的設定與狀態繪製短數值、長數值各一次並比較走勢圖寬度；回傳值同 [`audit_chart_drift`]。
+fn probe_chart_drift(
+    sandbox: &mut SandboxedComponentWidget,
+    pkg: &InstalledWidgetPackage,
+    style_name: &str,
+    (batch, perf): (&MaskedTelemetryBatch, &deskkit_common::PerformanceBatch),
+    quotes: Option<&str>,
+    now_ms: u64,
+) -> Result<(usize, usize)> {
+    let (mut checked, mut drifting) = (0usize, 0usize);
+    let mut frames: Vec<Vec<Vec<DrawPrimitive>>> =
+        vec![Vec::new(); pkg.manifest.widget.sizes.len()];
+    for busy in [false, true] {
+        let (probe, probe_perf) = drift_probe_telemetry(batch, perf, busy);
+        if let Some(wire) = quotes {
+            sandbox.on_config_changed(&audit_samples::quotes_with_price_length(wire, busy))?;
         }
-        for (size, frames) in pkg.manifest.widget.sizes.iter().zip(&frames) {
-            if !frames
-                .iter()
-                .flatten()
-                .any(|p| matches!(p.kind, PrimitiveKind::Sparkline { .. }))
-            {
-                continue;
-            }
-            checked += 1;
-            let issues = deskkit_render::layout::audit_sparkline_width_invariance(frames);
-            drifting += usize::from(!issues.is_empty());
-            let (cols, rows) = size.grid_span();
-            for issue in issues {
-                println!(
-                    "[AUDIT] 抖動 {} {cols}x{rows} [{style_name}] {:?}: {}",
-                    pkg.id(),
-                    issue.kind,
-                    issue.detail
-                );
-            }
+        sandbox.on_telemetry_with_performance(&probe, &probe_perf)?;
+        sandbox.on_wakeup(now_ms)?;
+        for ((size, nodes), frames) in pkg
+            .manifest
+            .widget
+            .sizes
+            .iter()
+            .zip(render_all_sizes(sandbox, pkg, now_ms)?)
+            .zip(&mut frames)
+        {
+            let (w_dip, h_dip) = size.dip_dimensions();
+            frames.push(compute_layout_flat(
+                &nodes,
+                w_dip,
+                h_dip,
+                &ApproxTextMeasurer,
+            )?);
+        }
+    }
+    for (size, frames) in pkg.manifest.widget.sizes.iter().zip(&frames) {
+        if !frames
+            .iter()
+            .flatten()
+            .any(|p| matches!(p.kind, PrimitiveKind::Sparkline { .. }))
+        {
+            continue;
+        }
+        checked += 1;
+        let issues = deskkit_render::layout::audit_sparkline_width_invariance(frames);
+        drifting += usize::from(!issues.is_empty());
+        let (cols, rows) = size.grid_span();
+        for issue in issues {
+            println!(
+                "[AUDIT] 抖動 {} {cols}x{rows} [{style_name}] {:?}: {}",
+                pkg.id(),
+                issue.kind,
+                issue.detail
+            );
         }
     }
     Ok((checked, drifting))
+}
+
+/// 以目前的狀態繪製套件支援的每個尺寸（順序同 Manifest 的 `sizes`）。
+fn render_all_sizes(
+    sandbox: &mut SandboxedComponentWidget,
+    pkg: &InstalledWidgetPackage,
+    now_ms: u64,
+) -> Result<Vec<Vec<FlatUiNode>>> {
+    let mut rendered = Vec::with_capacity(pkg.manifest.widget.sizes.len());
+    for size in &pkg.manifest.widget.sizes {
+        let (width_dip, height_dip) = size.dip_dimensions();
+        let (nodes, _) = sandbox.on_render(ComponentFrameContext {
+            size: *size,
+            width_dip,
+            height_dip,
+            dpi_scale: 1.0,
+            theme: ThemeMode::Dark,
+            accent_rgba: 0x0A84_FFFF,
+            timestamp_ms: now_ms,
+        })?;
+        rendered.push(nodes);
+    }
+    Ok(rendered)
+}
+
+/// 示意狀態的比較用畫面：鍵為（完整設定, 時間, 走勢方式），值為每個尺寸的節點。
+type SampleBaselines = HashMap<(String, u64, TelemetrySeries), Vec<Vec<FlatUiNode>>>;
+
+/// 一個示意狀態在各樣式的繪製結果。
+struct RenderedSample {
+    /// 每種樣式：名稱與設定、已套用狀態的沙盒、每個尺寸的節點
+    cases: Vec<(
+        style_matrix::StyleCase,
+        SandboxedComponentWidget,
+        Vec<Vec<FlatUiNode>>,
+    )>,
+    /// 所有樣式與尺寸都和一般示意資料完全相同的模式（代表狀態沒有生效）
+    unchanged_modes: Vec<String>,
+}
+
+/// 在全新的沙盒以每種樣式繪製示意狀態，並與一般示意資料比較。
+fn render_sample(
+    wasm_host: &WasmComponentHost,
+    pkg: &InstalledWidgetPackage,
+    sample: &audit_samples::AuditSample,
+    styles: &[style_matrix::StyleCase],
+    baselines: &mut SampleBaselines,
+) -> Result<RenderedSample> {
+    let configs_dir = audit_configs_dir();
+    // 每個模式是否至少有一個畫面不同
+    let mut changed: BTreeMap<String, bool> = BTreeMap::new();
+    let mut cases = Vec::new();
+    for case in sample.cases(styles) {
+        let (mut sandbox, _) = load_preview_sandbox(wasm_host, pkg, &configs_dir)?;
+        sample
+            .apply(&mut sandbox, &case.style.config)
+            .with_context(|| format!("{} [{}]", pkg.id(), case.style.name))?;
+        let nodes = render_all_sizes(&mut sandbox, pkg, sample.now_ms)?;
+
+        let baseline_ms = sample.baseline_now_ms();
+        let config_kv = serialize_config_kv(&case.baseline_config);
+        let key = (config_kv, baseline_ms, sample.series);
+        if !baselines.contains_key(&key) {
+            let (mut plain, _) = load_preview_sandbox(wasm_host, pkg, &configs_dir)?;
+            plain.on_config_changed(&key.0)?;
+            push_demo_states(&mut plain, pkg, baseline_ms, false);
+            feed_telemetry_series(
+                &mut plain,
+                &thumbnails::demo_telemetry_batch(baseline_ms),
+                &thumbnails::demo_performance_batch(),
+                baseline_ms,
+                sample.series,
+                &case.baseline_config,
+            );
+            plain.on_wakeup(baseline_ms)?;
+            let tree = render_all_sizes(&mut plain, pkg, baseline_ms)?;
+            baselines.insert(key.clone(), tree);
+        }
+        let differs = baselines.get(&key) != Some(&nodes);
+        *changed.entry(case.mode).or_default() |= differs;
+        cases.push((case.style, sandbox, nodes));
+    }
+    Ok(RenderedSample {
+        cases,
+        unchanged_modes: changed
+            .into_iter()
+            .filter_map(|(mode, differs)| (!differs).then_some(mode))
+            .collect(),
+    })
+}
+
+/// 稽核使用套件預設設定：指向不存在的資料夾，不讀取使用者的個人設定檔。
+fn audit_configs_dir() -> PathBuf {
+    env::temp_dir().join("deskkit-audit-no-configs")
+}
+
+/// 版面稽核的累計結果。
+#[derive(Debug, Default)]
+struct AuditTally {
+    cases: usize,
+    broken: usize,
+    truncated: usize,
+    squeezed: usize,
+    small_text: usize,
+    charts: usize,
+    drifting: usize,
+    /// 示意狀態的數量，以及其中沒有作用的（狀態, 模式）數量
+    samples: usize,
+    unchanged_samples: usize,
+}
+
+/// 版面稽核的繪製資源、輸出位置與累計結果。
+struct LayoutAuditor<'a> {
+    gpu: &'a SharedGpuDevice,
+    offscreen: OffscreenRenderer,
+    png_dir: Option<&'a Path>,
+    tally: AuditTally,
+}
+
+impl LayoutAuditor<'_> {
+    /// 檢查一種樣式在每個尺寸的版面；指定輸出目錄時另存 PNG。
+    ///
+    /// `all_scales` 為 `false` 時只輸出 100% 的 PNG。
+    fn check(
+        &mut self,
+        pkg: &InstalledWidgetPackage,
+        style: &style_matrix::StyleCase,
+        rendered: &[Vec<FlatUiNode>],
+        all_scales: bool,
+    ) -> Result<()> {
+        for (size, nodes) in pkg.manifest.widget.sizes.iter().zip(rendered) {
+            // 預設樣式另以 Windows 內建的寬字型各稽核一次，涵蓋自訂字型（`FP-29b`）
+            let audit_fonts: &[Option<&str>] = if style.is_base {
+                &[None, Some(AUDIT_ALT_FONTS[0]), Some(AUDIT_ALT_FONTS[1])]
+            } else {
+                &[None]
+            };
+            for &audit_font in audit_fonts {
+                self.check_nodes(pkg, style, *size, nodes, audit_font)?;
+            }
+            if let Some(dir) = self.png_dir {
+                let scales: &[f32] = if all_scales {
+                    &AUDIT_SCALES
+                } else {
+                    &AUDIT_SCALES[..1]
+                };
+                self.save_pngs(dir, pkg, style, *size, nodes, scales)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_nodes(
+        &mut self,
+        pkg: &InstalledWidgetPackage,
+        style: &style_matrix::StyleCase,
+        size: WidgetSize,
+        nodes: &[FlatUiNode],
+        audit_font: Option<&str>,
+    ) -> Result<()> {
+        let (w_dip, h_dip) = size.dip_dimensions();
+        let (cols, rows) = size.grid_span();
+        self.tally.cases += 1;
+        let font_tag = audit_font.map_or_else(String::new, |f| format!(" [字型 {f}]"));
+        for issue in self
+            .offscreen
+            .audit_layout(self.gpu, nodes, w_dip, h_dip, audit_font)?
+        {
+            let tag = if issue.kind == deskkit_render::LayoutIssueKind::TextTooSmall {
+                // 字級與字型無關，只在預設字型計一次
+                if audit_font.is_some() {
+                    continue;
+                }
+                self.tally.small_text += 1;
+                "字小"
+            } else if issue.kind.is_breakage() {
+                self.tally.broken += 1;
+                "跑版"
+            } else if matches!(
+                issue.kind,
+                deskkit_render::LayoutIssueKind::Squeezed
+                    | deskkit_render::LayoutIssueKind::PaddingIntrusion
+            ) {
+                self.tally.squeezed += 1;
+                "偏緊"
+            } else {
+                self.tally.truncated += 1;
+                "截斷"
+            };
+            println!(
+                "[AUDIT] {tag} {} {cols}x{rows} [{}]{font_tag} {:?}: {}",
+                pkg.id(),
+                style.name,
+                issue.kind,
+                issue.detail
+            );
+        }
+        Ok(())
+    }
+
+    fn save_pngs(
+        &mut self,
+        dir: &Path,
+        pkg: &InstalledWidgetPackage,
+        style: &style_matrix::StyleCase,
+        size: WidgetSize,
+        nodes: &[FlatUiNode],
+        scales: &[f32],
+    ) -> Result<()> {
+        let (w_dip, h_dip) = size.dip_dimensions();
+        let (cols, rows) = size.grid_span();
+        let style_tag = if style.name == "預設" {
+            String::new()
+        } else {
+            format!("_{}", style.name.replace('=', "-").replace(',', "_"))
+        };
+        for &scale in scales {
+            let packet = RenderPacket {
+                width_dip: w_dip,
+                height_dip: h_dip,
+                dpi_scale: scale,
+                theme: ThemeMode::Dark,
+                screen_origin_px: (0, 0),
+                nodes: nodes.to_vec().into(),
+                opacity: 1.0,
+                sonoma_fade: 0.0,
+                stack: deskkit_render::StackVisual::default(),
+                scale: 1.0,
+                outset_dip: CARD_SHADOW_OUTSET_DIP,
+                lift: 0.0,
+                button_states: Vec::new(),
+                high_contrast: None,
+                tone: WidgetToneConfig::default(),
+                font_family: None,
+                tile_images: None,
+            };
+            let frame = self.offscreen.render_to_frame(self.gpu, &packet, None)?;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let pct = (scale * 100.0).round() as u32;
+            frame.save_png(&dir.join(format!(
+                "{}_{cols}x{rows}{style_tag}_{pct}.png",
+                pkg.id().replace('.', "_")
+            )))?;
+        }
+        Ok(())
+    }
+
+    /// 檢查這個套件的每個示意狀態：與樣式相同的版面與抖動檢查，另確認狀態真的改變了畫面。
+    fn check_samples(
+        &mut self,
+        wasm_host: &WasmComponentHost,
+        pkg: &InstalledWidgetPackage,
+        styles: &[style_matrix::StyleCase],
+    ) -> Result<()> {
+        let mut baselines = SampleBaselines::new();
+        for sample in audit_samples::samples_for(pkg.id()) {
+            self.tally.samples += 1;
+            let rendered = render_sample(wasm_host, pkg, &sample, styles, &mut baselines)?;
+            for mode in &rendered.unchanged_modes {
+                self.tally.unchanged_samples += 1;
+                println!(
+                    "[AUDIT] 無效 {} [sample={}] 模式「{mode}」的畫面與一般示意資料完全相同",
+                    pkg.id(),
+                    sample.name
+                );
+            }
+            for (style, mut sandbox, nodes) in rendered.cases {
+                self.check(pkg, &style, &nodes, false)?;
+                if let Some((batch, perf)) = &sample.telemetry {
+                    let (charts, drifting) = probe_chart_drift(
+                        &mut sandbox,
+                        pkg,
+                        &style.name,
+                        (batch, perf),
+                        sample.stock_quotes(),
+                        sample.now_ms,
+                    )?;
+                    self.tally.charts += charts;
+                    self.tally.drifting += drifting;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `--audit-layout`：回報目前顯示器的適配結果，並以實際文字量測稽核所有小工具 × 尺寸 × 樣式。
@@ -9216,32 +9508,27 @@ fn run_layout_audit(
     audit_manager_text_scale(opts, &monitors);
 
     // 2. 內容稽核
+    let started = Instant::now();
     let gpu = SharedGpuDevice::new().or_else(|_| SharedGpuDevice::new_warp())?;
-    let mut offscreen = OffscreenRenderer::new(&gpu);
+    let mut auditor = LayoutAuditor {
+        gpu: &gpu,
+        offscreen: OffscreenRenderer::new(&gpu),
+        png_dir,
+        tally: AuditTally::default(),
+    };
     let wasm_host = new_wasm_host(opts, None)?;
     // 固定的時間與示意資料（不取樣本機）：每次稽核的內容與結果都相同
     let now_ms = thumbnails::DEMO_NOW_MS;
     let live_batch = thumbnails::demo_telemetry_batch(now_ms);
     let preview_performance = thumbnails::demo_performance_batch();
-    // 稽核使用套件預設設定，不讀取使用者的個人設定檔
-    let configs_dir = env::temp_dir().join("deskkit-audit-no-configs");
+    let configs_dir = audit_configs_dir();
     if let Some(dir) = png_dir {
         fs::create_dir_all(dir)?;
     }
 
-    let (mut cases, mut broken, mut truncated, mut squeezed) = (0usize, 0usize, 0usize, 0usize);
-    let (mut small_text, mut charts, mut drifting) = (0usize, 0usize, 0usize);
     for pkg in registry.all() {
-        let (mut sandbox, base_config) =
-            load_package_sandbox(&wasm_host, pkg, pkg.id(), &configs_dir)?;
-        feed_preview_samples(
-            &mut sandbox,
-            pkg,
-            &live_batch,
-            &preview_performance,
-            now_ms,
-            false,
-        );
+        // 暫時性沙盒：不讀寫使用者的小工具資料（待辦、計時狀態等）
+        let (mut sandbox, base_config) = load_preview_sandbox(&wasm_host, pkg, &configs_dir)?;
         // 每個模式的預設樣式 + 每個版面相關選項
         let mut styles = style_matrix::style_cases(&pkg.manifest, &base_config);
         styles.extend(
@@ -9251,116 +9538,23 @@ fn run_layout_audit(
                     name,
                     config,
                     is_base: false,
+                    is_toggle: false,
                 }),
         );
-        for style_matrix::StyleCase {
-            name: style_name,
-            config: style_config,
-            is_base,
-        } in &styles
-        {
-            let _ = sandbox.on_config_changed(&serialize_config_kv(style_config));
+        for style in &styles {
+            let _ = sandbox.on_config_changed(&serialize_config_kv(&style.config));
             feed_preview_samples(
                 &mut sandbox,
                 pkg,
                 &live_batch,
                 &preview_performance,
                 now_ms,
+                &style.config,
                 false,
             );
-            for size in &pkg.manifest.widget.sizes {
-                let (w_dip, h_dip) = size.dip_dimensions();
-                let (cols, rows) = size.grid_span();
-                let (nodes, _) = sandbox.on_render(ComponentFrameContext {
-                    size: *size,
-                    width_dip: w_dip,
-                    height_dip: h_dip,
-                    dpi_scale: 1.0,
-                    theme: ThemeMode::Dark,
-                    accent_rgba: 0x0A84_FFFF,
-                    timestamp_ms: now_ms,
-                })?;
-                // 預設樣式另以 Windows 內建的寬字型各稽核一次，涵蓋自訂字型（`FP-29b`）
-                let audit_fonts: &[Option<&str>] = if *is_base {
-                    &[None, Some(AUDIT_ALT_FONTS[0]), Some(AUDIT_ALT_FONTS[1])]
-                } else {
-                    &[None]
-                };
-                for &audit_font in audit_fonts {
-                    cases += 1;
-                    let font_tag = audit_font.map_or_else(String::new, |f| format!(" [字型 {f}]"));
-                    for issue in offscreen.audit_layout(&gpu, &nodes, w_dip, h_dip, audit_font)? {
-                        let tag = if issue.kind == deskkit_render::LayoutIssueKind::TextTooSmall {
-                            // 字級與字型無關，只在預設字型計一次
-                            if audit_font.is_some() {
-                                continue;
-                            }
-                            small_text += 1;
-                            "字小"
-                        } else if issue.kind.is_breakage() {
-                            broken += 1;
-                            "跑版"
-                        } else if matches!(
-                            issue.kind,
-                            deskkit_render::LayoutIssueKind::Squeezed
-                                | deskkit_render::LayoutIssueKind::PaddingIntrusion
-                        ) {
-                            squeezed += 1;
-                            "偏緊"
-                        } else {
-                            truncated += 1;
-                            "截斷"
-                        };
-                        println!(
-                            "[AUDIT] {tag} {} {cols}x{rows} [{style_name}]{font_tag} {:?}: {}",
-                            pkg.id(),
-                            issue.kind,
-                            issue.detail
-                        );
-                    }
-                }
-                if let Some(dir) = png_dir {
-                    // 預設樣式輸出全部縮放比；其他樣式只輸出 100%
-                    let scales: &[f32] = if *is_base {
-                        &AUDIT_SCALES
-                    } else {
-                        &AUDIT_SCALES[..1]
-                    };
-                    let style_tag = if style_name == "預設" {
-                        String::new()
-                    } else {
-                        format!("_{}", style_name.replace('=', "-").replace(',', "_"))
-                    };
-                    for &scale in scales {
-                        let packet = RenderPacket {
-                            width_dip: w_dip,
-                            height_dip: h_dip,
-                            dpi_scale: scale,
-                            theme: ThemeMode::Dark,
-                            screen_origin_px: (0, 0),
-                            nodes: nodes.clone().into(),
-                            opacity: 1.0,
-                            sonoma_fade: 0.0,
-                            stack: deskkit_render::StackVisual::default(),
-                            scale: 1.0,
-                            outset_dip: CARD_SHADOW_OUTSET_DIP,
-                            lift: 0.0,
-                            button_states: Vec::new(),
-                            high_contrast: None,
-                            tone: WidgetToneConfig::default(),
-                            font_family: None,
-                            tile_images: None,
-                        };
-                        let frame = offscreen.render_to_frame(&gpu, &packet, None)?;
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                        let pct = (scale * 100.0).round() as u32;
-                        frame.save_png(&dir.join(format!(
-                            "{}_{cols}x{rows}{style_tag}_{pct}.png",
-                            pkg.id().replace('.', "_")
-                        )))?;
-                    }
-                }
-            }
+            let rendered = render_all_sizes(&mut sandbox, pkg, now_ms)?;
+            // 預設樣式輸出全部縮放比；其他樣式只輸出 100%
+            auditor.check(pkg, style, &rendered, style.is_base)?;
         }
         let (pkg_charts, pkg_drifting) = audit_chart_drift(
             &wasm_host,
@@ -9371,15 +9565,28 @@ fn run_layout_audit(
             &preview_performance,
             now_ms,
         )?;
-        charts += pkg_charts;
-        drifting += pkg_drifting;
+        auditor.tally.charts += pkg_charts;
+        auditor.tally.drifting += pkg_drifting;
+        auditor.check_samples(&wasm_host, pkg, &styles)?;
     }
+    let AuditTally {
+        cases,
+        broken,
+        truncated,
+        squeezed,
+        small_text,
+        charts,
+        drifting,
+        samples,
+        unchanged_samples,
+    } = auditor.tally;
     println!(
-        "[AUDIT] 已稽核 {cases} 個版面（{} 個套件 × 支援尺寸 × 樣式，示意資料）：跑版 {broken} 處，內容偏緊 {squeezed} 處，省略號截斷 {truncated} 處",
-        registry.len()
+        "[AUDIT] 已稽核 {cases} 個版面（{} 個套件 × 支援尺寸 × 樣式與 {samples} 種示意狀態）：跑版 {broken} 處，內容偏緊 {squeezed} 處，省略號截斷 {truncated} 處；耗時 {:.1} 秒",
+        registry.len(),
+        started.elapsed().as_secs_f32()
     );
     println!(
-        "[AUDIT] 字級低於 {:.1} DIP {small_text} 處；含走勢圖的版面 {charts} 個，其中 {drifting} 個的圖寬會隨數值長短改變{}",
+        "[AUDIT] 字級低於 {:.1} DIP {small_text} 處；含走勢圖的版面 {charts} 個，其中 {drifting} 個的圖寬會隨數值長短改變；沒有作用的示意狀態 {unchanged_samples} 個{}",
         deskkit_common::FONT_CAPTION_MIN_DIP,
         if opts.audit_strict {
             ""
@@ -9399,20 +9606,39 @@ fn run_layout_audit(
     if broken > 0 {
         bail!("版面稽核發現 {broken} 處跑版");
     }
-    if opts.audit_strict && small_text + drifting > 0 {
-        bail!("版面稽核發現 {small_text} 處字級過小、{drifting} 個版面的走勢圖會抖動");
+    if opts.audit_strict && small_text + drifting + unchanged_samples > 0 {
+        bail!(
+            "版面稽核發現 {small_text} 處字級過小、{drifting} 個版面的走勢圖會抖動、{unchanged_samples} 個示意狀態沒有作用"
+        );
     }
     Ok(())
 }
 
+/// 遙測序列的起伏方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TelemetrySeries {
+    /// 加上決定性的起伏，走勢圖有可辨識的形狀
+    Wave,
+    /// 每一筆都相同（檢查極端值時不被起伏拉回來）
+    Steady,
+}
+
+/// 每秒一筆的遙測筆數。
+const SERIES_STEPS: u64 = 12;
+/// 記憶體走勢每 30 秒取一點：另外餵入的筆數，足以畫出數分鐘的走勢。
+const MEMORY_SERIES_STEPS: u64 = 24;
+const MEMORY_SERIES_INTERVAL_MS: u64 = 30_000;
+
 /// 為離屏預覽與版面稽核餵入代表性的示意資料（真實遙測缺項時以固定樣本補齊）。
-#[allow(clippy::too_many_lines)]
+///
+/// `config` 為小工具目前的設定（決定是否需要較長的記憶體走勢）。
 fn feed_preview_samples(
     sandbox: &mut SandboxedComponentWidget,
     pkg: &InstalledWidgetPackage,
     live_batch: &MaskedTelemetryBatch,
     preview_performance: &deskkit_common::PerformanceBatch,
     now_ms: u64,
+    config: &BTreeMap<String, String>,
     live_devices: bool,
 ) {
     let mut sample_batch = live_batch.clone();
@@ -9448,20 +9674,6 @@ fn feed_preview_samples(
             },
         ]);
     }
-    if pkg.manifest.has_telemetry_permission("audio.volume") {
-        // 稽核與縮圖使用固定的裝置清單（結果可重現）；預覽圖優先使用本機實際裝置
-        let live_devs = if live_devices {
-            enumerate_audio_output_devices()
-        } else {
-            Vec::new()
-        };
-        let state_str = if live_devs.len() >= 2 {
-            serialize_audio_devices_state(&live_devs)
-        } else {
-            "d1|Realtek(R) Audio|62|0|1;d2|AirPods Pro|55|0|0;d3|DELL U2723QE|40|0|0".to_string()
-        };
-        let _ = sandbox.on_config_changed(&format!("audio_devices_state = {state_str}"));
-    }
     if matches!(pkg.id(), "com.deskkit.media-player" | "com.deskkit.media")
         && sample_batch.media.is_none()
     {
@@ -9475,47 +9687,102 @@ fn feed_preview_samples(
             duration_secs: 243,
         });
     }
-    if pkg.id() == "com.deskkit.weather" {
-        // 預報日期以「今天」往後推算（本地時區），星期才會連續；天氣代碼與溫度為示意資料
-        let offset_secs = i64::from(deskkit_connect::local_utc_offset_minutes()) * 60;
-        let today = (i64::try_from(now_ms / 1_000).unwrap_or(0) + offset_secs).div_euclid(86_400);
-        let day = |n: i64| {
-            let (_, month, day) = crash_recovery::civil_from_days(today + n);
-            format!("{month:02}/{day:02}")
+    push_demo_states(sandbox, pkg, now_ms, live_devices);
+    feed_telemetry_series(
+        sandbox,
+        &sample_batch,
+        preview_performance,
+        now_ms,
+        TelemetrySeries::Wave,
+        config,
+    );
+    let _ = sandbox.on_wakeup(now_ms);
+}
+
+/// 推送一般示意資料中由宿主回寫的狀態（輸出裝置、天氣、行程、AI 用量、股票報價）。
+fn push_demo_states(
+    sandbox: &mut SandboxedComponentWidget,
+    pkg: &InstalledWidgetPackage,
+    now_ms: u64,
+    live_devices: bool,
+) {
+    if pkg.manifest.has_telemetry_permission("audio.volume") {
+        // 稽核與縮圖使用固定的裝置清單（結果可重現）；預覽圖優先使用本機實際裝置
+        let live_devs = if live_devices {
+            enumerate_audio_output_devices()
+        } else {
+            Vec::new()
         };
-        let _ = sandbox.on_config_changed(&format!(
-            "weather_live_state = 台北|26|28|66|14|2|29|21|今天,2,29,21;{},0,31,22;{},61,25,20;{},3,27,21;{},1,29,22",
-            day(1),
-            day(2),
-            day(3),
-            day(4)
-        ));
+        let state_str = if live_devs.len() >= 2 {
+            serialize_audio_devices_state(&live_devs)
+        } else {
+            audit_samples::DEMO_AUDIO_DEVICES.to_string()
+        };
+        let _ = sandbox.on_config_changed(&format!("audio_devices_state = {state_str}"));
     }
-    if matches!(pkg.id(), "com.deskkit.calendar" | "com.deskkit.time") {
-        let now_secs = i64::try_from(now_ms / 1_000).unwrap_or(0);
-        let _ = sandbox.on_config_changed(&format!(
-            "calendar_events_state = {}",
-            deskkit_connect::calendar::preview_events_state(now_secs),
-        ));
+    for wire in audit_samples::demo_state_wires(pkg.id(), now_ms) {
+        let _ = sandbox.on_config_changed(&wire);
     }
-    if pkg.id() == "com.deskkit.ai-usage" {
-        // 示意資料（非任何帳號的實際用量）：Codex 已登入、Claude 未登入，兩種卡面狀態都看得到
-        let unix_secs = now_ms / 1_000;
-        let _ = sandbox.on_config_changed(&format!(
-            "ai_live_state = v1|ok|{unix_secs}|codex,ok,42,29,{},{}|claude,signed_out,,,,",
-            unix_secs + 2 * 3_600 + 6 * 60,
-            unix_secs + 3 * 86_400 + 11 * 3_600
-        ));
+}
+
+/// 只顯示記憶體的卡片（舊的記憶體套件，或整合套件的記憶體模式）：走勢每 30 秒才取一點。
+///
+/// 其他模式不餵較長的記憶體歷史：它們以每秒一點標示涵蓋時間，多出來的點會讓說明文字失真。
+fn wants_long_memory_series(manifest: &WidgetManifest, config: &BTreeMap<String, String>) -> bool {
+    manifest.has_telemetry_permission("memory.detail")
+        && config
+            .get(deskkit_common::family::registry::MODE_CONFIG_KEY)
+            .map_or_else(
+                || manifest.widget.id == "com.deskkit.memory",
+                |mode| mode == "memory",
+            )
+}
+
+/// 餵入一段走勢：時間戳每筆前進 1 秒並結束於 `now_ms`；只顯示記憶體的卡片先補上數分鐘、
+/// 每 30 秒一筆的記憶體用量。
+fn feed_telemetry_series(
+    sandbox: &mut SandboxedComponentWidget,
+    batch: &MaskedTelemetryBatch,
+    perf: &deskkit_common::PerformanceBatch,
+    now_ms: u64,
+    series: TelemetrySeries,
+    config: &BTreeMap<String, String>,
+) {
+    if let Some(memory) = batch
+        .memory
+        .as_ref()
+        .filter(|_| wants_long_memory_series(sandbox.manifest(), config))
+    {
+        for step in 0..MEMORY_SERIES_STEPS {
+            let mut memory = memory.clone();
+            if series == TelemetrySeries::Wave {
+                // 兩個週期疊加：在示意值下方 0–12% 之間起伏
+                #[allow(clippy::cast_precision_loss)]
+                let phase = step as f32;
+                let dip = (phase * 0.45).sin().mul_add(4.0, (phase * 1.3).cos() * 2.0) + 6.0;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let delta = memory.total_bytes / 1_000 * (dip * 10.0) as u64;
+                lower_memory(&mut memory, delta);
+            }
+            let earlier = MaskedTelemetryBatch {
+                timestamp_ms: now_ms.saturating_sub(
+                    SERIES_STEPS * 1_000 + (MEMORY_SERIES_STEPS - step) * MEMORY_SERIES_INTERVAL_MS,
+                ),
+                memory: Some(memory),
+                ..MaskedTelemetryBatch::default()
+            };
+            let _ = sandbox.on_telemetry(&earlier);
+        }
     }
-    if pkg.id() == "com.deskkit.stocks" {
-        // 2026-12-10 實際取得的報價快照（證交所 MIS + Yahoo Finance），僅供離屏預覽
-        let _ = sandbox.on_config_changed(
-            "stocks_live_state = 1|1796901472|480;2330|台積電|TWD|2110|2115|1796884200|2285,2395,2340,2350,2215,2170,2175,2100,2000,2030,2230,2150,2145,2180,2280,2280,2310,2315,2260,2140,2130,2120,2110;0050|元大台灣50|TWD|91.1|90.45|1796884200|99.7,103.2,100.95,102.5,96.45,94,94.1,90.2,84.45,87,95.7,90.3,92.85,92.4,96.9,97.9,97.3,99.2,96.4,91.65,91.3,90.45,91.1;AAPL|Apple Inc.|USD|352.27|354.05|1796850001|348.51,355.63,354.88,356.27,352.78,351.91,352.45,349.21,342.56,349.08,354.07,355.58,358.54,354,351.19,350.95,346.85,345.87,349.46,354.05,352.27;NVDA|NVIDIA Corporation|USD|132.82|129.86|1796850001|168.89,173.73,166.19,162.85,156.14,155.46,150.96,145.98,125.53,165.05,155.38,149.3,150.49,152.55,156.67,151.72,150.57,138.81,130.87,129.86,132.82;^TWII|加權指數|TWD|38880.12|38633.29|1796880780|42711.9219,44257.1484,43091.8711,43675.1211,41040.0781,40092.1094,40194.9102,38426.8906,36033.2891,36811.8906,40122.3516,38195.4297,39151.8086,39308.0781,41119.5508,41540.0391,41252.0117,42043.0898,40963.4609,38886.2812,38976.8086,38633.2891,38880.12",
-        );
-    }
-    for step in 0..12u64 {
-        let mut sample = sample_batch.clone();
-        let perf = preview_performance_step(preview_performance, step);
+    for step in 0..SERIES_STEPS {
+        let mut sample = batch.clone();
+        // 每秒一筆，最後一筆是現在
+        sample.timestamp_ms = now_ms.saturating_sub((SERIES_STEPS - 1 - step) * 1_000);
+        if series == TelemetrySeries::Steady {
+            let _ = sandbox.on_telemetry_with_performance(&sample, perf);
+            continue;
+        }
+        let perf = preview_performance_step(perf, step);
         if let Some(ref mut c) = sample.cpu {
             // 總使用率與逐核心資料取自同一組（已套用相同起伏的）數值，畫面上不會出現
             // 「總量 89%、各核心都在 20% 上下」這種互相矛盾的數字
@@ -9559,16 +9826,20 @@ fn feed_preview_samples(
                 .copied()
                 .unwrap_or(0)
                 * (m.total_bytes / 100);
-            m.used_bytes = m.used_bytes.saturating_sub(delta);
-            m.available_bytes = m.total_bytes.saturating_sub(m.used_bytes);
-            #[allow(clippy::cast_precision_loss)]
-            {
-                m.used_pct = (m.used_bytes as f32) / (m.total_bytes.max(1) as f32) * 100.0;
-            }
+            lower_memory(m, delta);
         }
         let _ = sandbox.on_telemetry_with_performance(&sample, &perf);
     }
-    let _ = sandbox.on_wakeup(now_ms);
+}
+
+/// 記憶體用量減少 `delta` 位元組，可用量與百分比同步。
+fn lower_memory(memory: &mut deskkit_common::MemorySnapshot, delta: u64) {
+    memory.used_bytes = memory.used_bytes.saturating_sub(delta);
+    memory.available_bytes = memory.total_bytes.saturating_sub(memory.used_bytes);
+    #[allow(clippy::cast_precision_loss)]
+    {
+        memory.used_pct = (memory.used_bytes as f32) / (memory.total_bytes.max(1) as f32) * 100.0;
+    }
 }
 
 /// 為離屏預覽取得進階效能批次：差值型計數器需要基線，故間隔約 1 秒再取樣一次；
