@@ -6,14 +6,14 @@
 #![forbid(unsafe_code)]
 
 use deskkit_sdk::{
-    CARD_PADDING_DIP, FONT_SECONDARY_MIN_DIP, FlatUiNode, FrameContext, MaskedTelemetryBatch,
-    MediaSnapshot, SemanticColor, UiNode, Widget, WidgetSize, host_open_uri,
+    CARD_GAP_DIP, CARD_PADDING_DIP, FONT_SECONDARY_MIN_DIP, FlatNodeKind, FlatUiNode, FrameContext,
+    MaskedTelemetryBatch, MediaSnapshot, SemanticColor, UiNode, Widget, WidgetSize, host_open_uri,
 };
 
 use crate::shared::{
     MixerDevice, PACKAGE_ID, apply_device_push, card, centered, column, fit_font_size, flatten,
-    icon_button, label, row, sync_default_device, text_fits, trailing_value, value,
-    volume_from_payload, volume_slider, volume_text,
+    icon_button, label, name_with_suffix, row, sync_default_device, text_fits, trailing_value,
+    value, volume_from_payload, volume_slider, volume_text,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,7 +286,7 @@ impl NowPlayingMode {
     }
 
     /// 輸出裝置列：每列一個 `set_device:{idx}` 按鈕，點擊設為系統預設輸出。
-    /// 按鈕鎖定為 `width_dip` 寬，過長的名稱不會把卡片撐開。
+    /// 按鈕鎖定為 `width_dip` 寬，過長的名稱縮短後音量仍看得見。
     fn device_rows(&self, width_dip: f32) -> UiNode {
         let rows = self
             .devices
@@ -297,7 +297,12 @@ impl NowPlayingMode {
                 let icon = if dev.is_default { "check" } else { dev.icon() };
                 UiNode::Button {
                     action_id: format!("set_device:{idx}"),
-                    label: format!("{} {}", dev.name, dev.value_text()),
+                    label: name_with_suffix(
+                        &dev.name,
+                        &dev.value_text(),
+                        width_dip - DEVICE_LABEL_INSET_DIP,
+                        FONT_SECONDARY_MIN_DIP,
+                    ),
                     icon: Some(icon.to_string()),
                 }
                 .with_width(width_dip)
@@ -571,12 +576,17 @@ impl NowPlayingMode {
             items.push(self.volume_row());
         }
         items.push(UiNode::Spacer);
+        let mut bottom = Vec::with_capacity(2);
         if has_devices {
-            items.push(self.device_rows(width));
+            bottom.push(self.device_rows(width));
         }
         if !studio {
-            items.push(self.large_footer());
-        } else if !has_devices {
+            bottom.push(self.large_footer());
+        }
+        if !bottom.is_empty() {
+            items.push(column(CARD_GAP_DIP, bottom));
+        }
+        if studio && !has_devices {
             items.push(centered(label(
                 self.source_line(),
                 FONT_SECONDARY_MIN_DIP,
@@ -624,11 +634,15 @@ impl NowPlayingMode {
         if studio {
             right.push(self.volume_row());
         }
+        let mut bottom = Vec::with_capacity(2);
         if !self.devices.is_empty() {
-            right.push(self.device_rows(right_width));
+            bottom.push(self.device_rows(right_width));
         }
         if !studio {
-            right.push(row(0.0, vec![UiNode::Spacer, self.volume_caption()]));
+            bottom.push(row(0.0, vec![UiNode::Spacer, self.volume_caption()]));
+        }
+        if !bottom.is_empty() {
+            right.push(column(CARD_GAP_DIP, bottom));
         }
         UiNode::HStack {
             gap: WIDE_COLUMN_GAP_DIP,
@@ -677,6 +691,8 @@ const HEADER_GAP_DIP: f32 = 12.0;
 const WIDE_COLUMN_GAP_DIP: f32 = 20.0;
 /// 音量百分比的固定寬度 (DIP)：數字變動時滑桿長度不變。
 const VOLUME_TEXT_WIDTH: f32 = 40.0;
+/// 輸出裝置按鈕內，文字以外的寬度 (DIP)：左側圖示與間距 32，右側內距 10。
+const DEVICE_LABEL_INSET_DIP: f32 = 42.0;
 /// 卡面最多列出的輸出裝置數。
 const DEVICE_ROW_MAX: usize = 2;
 
@@ -793,7 +809,20 @@ impl Widget for NowPlayingMode {
     }
 
     fn on_render_flat(&self, ctx: &FrameContext) -> Vec<FlatUiNode> {
-        flatten(&self.on_render(ctx))
+        let mut flat = flatten(&self.on_render(ctx));
+        // 按鈕上的名稱可能縮短過：螢幕閱讀器仍唸完整名稱
+        for node in &mut flat {
+            let FlatNodeKind::Button { action_id, .. } = &node.kind else {
+                continue;
+            };
+            let device = action_id
+                .strip_prefix("set_device:")
+                .and_then(|idx| self.devices.get(idx.parse::<usize>().ok()?));
+            if let Some(dev) = device {
+                node.accessible_label = Some(format!("{} {}", dev.name, dev.value_text()));
+            }
+        }
+        flat
     }
 
     fn on_render(&self, ctx: &FrameContext) -> UiNode {

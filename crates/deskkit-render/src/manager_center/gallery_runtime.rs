@@ -1,16 +1,21 @@
 //! 小工具庫的互動與縮圖排程（實機視窗）。
 //!
 //! ## 縮圖的執行緒模型與排程（`FP-15`）
-//! 小工具是 WASM 元件，宿主的沙盒實例與 Direct2D 離屏渲染都只在 UI 執行緒使用。宿主把**讀寫磁碟快取**
-//! （讀檔、解壓縮、壓縮、寫檔）放在背景執行緒：已快取的縮圖先回覆「處理中」（[`ManagerThumbnailRequest::pending`]），
-//! 背景讀好後下一次詢問就直接拿到，UI 執行緒只做 GPU 上傳。快取沒有時才在 UI 執行緒跑沙盒渲染。
+//! 小工具是 WASM 元件，宿主的沙盒實例與 Direct2D 離屏渲染都只在 UI 執行緒使用。宿主還在等第一筆真實讀數時
+//! 回覆「處理中」（[`ManagerThumbnailRequest::pending`]），稍後再問；期間維持骨架或上一張圖。
 //!
 //! 管理中心的訊息迴圈每輪處理完所有訊息後呼叫 [`WindowRuntime::pump_thumbnails`]：
 //! - 只要**看得見的與上下半個視窗內**的縮圖（[`gallery::thumb_priority`]），看得見的先；較遠的捲到附近才要。
 //! - 每個畫格最多花 [`THUMB_FRAME_BUDGET`]：依過去的產生時間估計下一張，估計會超過就留到下一個畫格
 //!   （[`ThumbBudget`]；每格至少做一張，沙盒渲染本身無法切開）。佇列中一有輸入就讓出。
-//! - 只剩「處理中」的縮圖時迴圈短暫等待（[`THUMB_POLL_WAIT_MS`]），不空轉。
+//! - 只剩「處理中」的縮圖時迴圈短暫等待（[`THUMB_POLL_WAIT_MS`]，久候後放慢），不空轉。
 //! - 新縮圖在骨架佔位框上淡入（[`THUMB_FADE`]）。
+//!
+//! ## 即時更新（[`RefreshSchedule`]）
+//! - 看得見的卡片每秒向宿主確認一次（遙測對齊整秒，在其後 [`REFRESH_OFFSET_MS`] 開始），附上已有的內容版次；
+//!   內容沒變時不更新位圖也不重畫。同樣受每格時間預算限制，一輪結束後只重畫一次。
+//! - 外觀或設定改變時，看得見的卡片在同一輪內全部重畫（上限 [`RESTYLE_BUDGET`]），不逐張跳動。
+//! - 視窗失去焦點、最小化、被遮蔽，桌面暫停，或在其他分頁時不更新，也不喚醒訊息迴圈。
 
 #![forbid(unsafe_code)]
 
@@ -21,7 +26,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_RETURN,
 use windows::Win32::UI::WindowsAndMessaging::WM_COMMAND;
 
 use super::a11y::Region;
-use super::gallery::{self, THUMB_OUTSET_DIP, THUMB_SCALE, ThumbImage, ThumbLookup, ThumbState};
+use super::gallery::{
+    self, ShelfView, THUMB_OUTSET_DIP, THUMB_SCALE, ThumbImage, ThumbLookup, ThumbState,
+};
 use super::gallery_paint::{self, SEARCH_KEY, ThumbWant};
 use super::keyboard::NavKey;
 use super::search_field::{
@@ -31,13 +38,23 @@ use super::search_field::{
 use super::{
     HitId, MANAGER_FIRST_WIDGET_TAB, MANAGER_TAB_GALLERY, ManagerColors, ManagerHostEvent,
     ManagerInstanceAdd, ManagerThumbnail, ManagerThumbnailRequest, ManagerThumbnailStats,
-    SpringVal, WindowRuntime, compute_max_sidebar_scroll,
+    SpringVal, WindowRuntime, WindowVisibility, compute_max_sidebar_scroll, window_visibility,
 };
 
 /// 每個畫格花在縮圖上的時間上限：超過就先讓訊息迴圈處理輸入與重繪（120 Hz 一格約 8 ms 的一半）。
 pub const THUMB_FRAME_BUDGET: Duration = Duration::from_millis(4);
-/// 只剩等待宿主背景讀取的縮圖時，訊息迴圈的等待時間（毫秒）。
-pub const THUMB_POLL_WAIT_MS: u32 = 12;
+/// 只剩等待宿主第一筆讀數的縮圖時，訊息迴圈的等待時間（毫秒）。
+pub const THUMB_POLL_WAIT_MS: u32 = 50;
+/// 等超過 [`THUMB_POLL_PATIENCE`] 後改用的等待時間（毫秒）。
+const THUMB_POLL_SLOW_MS: u32 = 500;
+/// 多久沒等到就放慢詢問。
+const THUMB_POLL_PATIENCE: Duration = Duration::from_secs(2);
+/// 每秒更新在整秒後多久開始：遙測約在整秒後 5 ms 採集。
+const REFRESH_OFFSET_MS: u64 = 80;
+/// 更新時宿主回覆「處理中」：多久後再問。
+const REFRESH_RETRY: Duration = Duration::from_millis(250);
+/// 外觀或設定改變後，一輪內重畫看得見的卡片的時間上限。
+const RESTYLE_BUDGET: Duration = Duration::from_millis(100);
 /// 新縮圖在骨架佔位框上淡入的時間。
 pub const THUMB_FADE: Duration = Duration::from_millis(150);
 
@@ -81,6 +98,116 @@ impl ThumbBudget {
     }
 }
 
+/// 目前時間（UTC 毫秒）。
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// 一張卡片最近一次更新。
+#[derive(Debug, Clone, Copy)]
+struct RefreshEntry {
+    slot: u64,
+    /// 宿主回覆「處理中」：到這個時間再問
+    retry_at: Option<Instant>,
+}
+
+/// 看得見的卡片的每秒更新：以整秒為格，同一張卡片每格最多問一次（鍵含模式）。
+#[derive(Debug, Clone)]
+pub struct RefreshSchedule {
+    cards: std::collections::HashMap<super::ThumbKey, RefreshEntry>,
+    budget: ThumbBudget,
+    /// 這一輪有卡片換了內容，結束時要重畫
+    dirty: bool,
+    /// 正在每秒更新（決定訊息迴圈要不要在下一格醒來）
+    active: bool,
+}
+
+impl Default for RefreshSchedule {
+    fn default() -> Self {
+        Self {
+            cards: std::collections::HashMap::new(),
+            budget: ThumbBudget::new(THUMB_FRAME_BUDGET),
+            dirty: false,
+            active: false,
+        }
+    }
+}
+
+impl RefreshSchedule {
+    /// `unix_ms` 所在的格。
+    const fn slot(unix_ms: u64) -> u64 {
+        unix_ms.saturating_sub(REFRESH_OFFSET_MS) / 1_000
+    }
+
+    /// 到下一格還有幾毫秒（1..=1000）。
+    fn ms_to_next_slot(unix_ms: u64) -> u32 {
+        let into = unix_ms.saturating_sub(REFRESH_OFFSET_MS) % 1_000;
+        u32::try_from(1_000 - into).unwrap_or(1_000)
+    }
+
+    /// `key` 在這一格是否還要更新。
+    fn is_due(&self, key: &super::ThumbKey, slot: u64, now: Instant) -> bool {
+        self.cards
+            .get(key)
+            .is_none_or(|entry| entry.slot != slot && entry.retry_at.is_none_or(|at| now >= at))
+    }
+
+    /// `key` 這一格已是最新。
+    fn done(&mut self, key: super::ThumbKey, slot: u64) {
+        let entry = RefreshEntry {
+            slot,
+            retry_at: None,
+        };
+        self.cards.insert(key, entry);
+    }
+
+    /// 宿主還在等讀數：稍後再問。
+    fn retry_later(&mut self, key: super::ThumbKey, slot: u64, now: Instant) {
+        let entry = RefreshEntry {
+            // 不等於目前的格：仍視為還沒更新
+            slot: slot.wrapping_sub(1),
+            retry_at: Some(now + REFRESH_RETRY),
+        };
+        self.cards.insert(key, entry);
+    }
+
+    /// 只留下還看得見的卡片。
+    fn retain(&mut self, visible: &std::collections::HashSet<super::ThumbKey>) {
+        self.cards.retain(|key, _| visible.contains(key));
+    }
+
+    /// 下一次該醒來的等待時間；沒有在更新時為 `None`。
+    fn wait_ms(&self, unix_ms: u64, now: Instant) -> Option<u32> {
+        if !self.active {
+            return None;
+        }
+        let retry = self
+            .cards
+            .values()
+            .filter_map(|entry| entry.retry_at)
+            .map(|at| at.saturating_duration_since(now).as_millis())
+            .min()
+            .map_or(u32::MAX, |ms| {
+                u32::try_from(ms).unwrap_or(u32::MAX).saturating_add(1)
+            });
+        Some(Self::ms_to_next_slot(unix_ms).min(retry))
+    }
+
+    /// 停止更新並放掉紀錄（管理中心關閉）。
+    fn clear(&mut self) {
+        self.cards.clear();
+        self.dirty = false;
+        self.active = false;
+    }
+}
+
+/// 可不可以每秒更新：視窗在前景、看得到，而且桌面沒有暫停。
+const fn may_refresh(window_active: bool, shown: bool, desktop_paused: bool) -> bool {
+    window_active && shown && !desktop_paused
+}
+
 /// 縮圖的執行期進度：宿主回覆「處理中」的鍵、淡入中的縮圖與時間預算（管理中心關閉時一併釋放）。
 #[derive(Debug, Clone)]
 pub struct ThumbProgress {
@@ -91,6 +218,10 @@ pub struct ThumbProgress {
     /// 預覽圖固定的淡入進度（`--render-preview` 示範淡入中的外觀）
     fade_override: Option<f32>,
     budget: ThumbBudget,
+    /// 開始只剩「處理中」的時間（[`Self::poll_wait_ms`]）
+    waiting_since: Option<Instant>,
+    /// 看得見的卡片每秒更新
+    refresh: RefreshSchedule,
 }
 
 impl Default for ThumbProgress {
@@ -100,6 +231,8 @@ impl Default for ThumbProgress {
             fades: std::collections::HashMap::new(),
             fade_override: None,
             budget: ThumbBudget::new(THUMB_FRAME_BUDGET),
+            waiting_since: None,
+            refresh: RefreshSchedule::default(),
         }
     }
 }
@@ -148,10 +281,22 @@ impl ThumbProgress {
         self.pending.contains(key)
     }
 
+    /// 只剩「處理中」時訊息迴圈該等多久；等超過 [`THUMB_POLL_PATIENCE`] 就放慢。
+    pub fn poll_wait_ms(&mut self, now: Instant) -> u32 {
+        let since = *self.waiting_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= THUMB_POLL_PATIENCE {
+            THUMB_POLL_SLOW_MS
+        } else {
+            THUMB_POLL_WAIT_MS
+        }
+    }
+
     /// 全部清掉（管理中心關閉）。
     pub fn clear(&mut self) {
         self.pending.clear();
         self.fades.clear();
+        self.waiting_since = None;
+        self.refresh.clear();
     }
 }
 
@@ -162,12 +307,22 @@ pub enum ThumbPump {
     Idle,
     /// 還有可以馬上做的縮圖（不等待）
     Busy,
-    /// 只剩宿主背景讀取中的縮圖（短暫等待）
+    /// 只剩宿主還在等讀數的縮圖（短暫等待）
     Waiting,
 }
 
+/// 宿主對一張縮圖的回覆。
+enum ThumbReply {
+    /// 還在等讀數
+    Pending,
+    /// 與已有的內容相同
+    Unchanged,
+    /// 新內容或失敗原因
+    New(ThumbState),
+}
+
 /// 縮圖渲染像素密度：一律以設定頁預覽的顯示比例（[`gallery::DETAIL_PREVIEW_SCALE`]）產生，
-/// 小工具庫縮小顯示、設定頁與 Quick Look 放大預覽都銳利清晰（對應 P2-2）。
+/// 小工具庫縮小顯示、設定頁放大顯示都銳利清晰（對應 P2-2）。
 #[must_use]
 fn thumb_pixels_per_dip(_size: deskkit_common::WidgetSize, dpi_scale: f32) -> f32 {
     gallery::DETAIL_PREVIEW_SCALE.max(THUMB_SCALE) * dpi_scale.max(0.5)
@@ -343,51 +498,68 @@ fn starts_search(ch: usize) -> bool {
     code > 0x20 && code != 0x7F && char::from_u32(code).is_some_and(|c| !c.is_control())
 }
 
-/// 「+」連按的忽略間隔（Windows 預設雙擊間隔 500 ms）：連按兩下不會一次放兩個。
+/// 「加入」連按的忽略間隔（Windows 預設雙擊間隔 500 ms）：連按兩下不會一次放兩個。
 const INSTANCE_ADD_DEBOUNCE: Duration = Duration::from_millis(500);
 
+/// 第 `w` 個小工具的套件 ID。
+fn entry_package(ui: &super::ManagerUiState, w: usize) -> String {
+    ui.widgets
+        .get(w)
+        .map(|e| e.manifest.widget.id.clone())
+        .unwrap_or_default()
+}
+
+/// 第一個實例還沒放到桌面時，以 `mode` 與 `size` 啟用它並回傳 `true`；已在桌面上時不改任何東西。
+fn enable_primary(
+    ui: &mut super::ManagerUiState,
+    w: usize,
+    mode: Option<&str>,
+    size: deskkit_common::WidgetSize,
+) -> bool {
+    let Some(entry) = ui.widgets.get_mut(w).filter(|e| !e.enabled) else {
+        return false;
+    };
+    entry.enabled = true;
+    entry.selected_size = size;
+    let key = deskkit_common::family::registry::MODE_CONFIG_KEY;
+    if let Some(mode) = mode.filter(|m| entry.config_values.get(key).map(String::as_str) != Some(m))
+    {
+        entry
+            .config_values
+            .insert(key.to_string(), mode.to_string());
+        entry.card_changed_settings.retain(|k| k != key);
+        ui.config_dirty_widgets.insert(entry.instance_key.clone());
+    }
+    true
+}
+
 impl WindowRuntime<'_, '_> {
-    /// 小工具庫的按鈕：以某尺寸加入（或切換尺寸）、設定、從桌面移除、搜尋欄。回傳是否需要通知宿主（即時生效）。
+    /// 展示架的控制項：類別、模式、尺寸、顯示方式、加入、設定、從桌面移除、搜尋欄。
+    /// 回傳是否需要通知宿主（即時生效）。
     pub(super) fn handle_gallery_click(&mut self, hwnd: HWND, hit: &HitId) -> bool {
         match *hit {
-            HitId::GalleryAdd(w, s) => {
-                let Some(entry) = self.ui.widgets.get_mut(w) else {
-                    return false;
-                };
-                let Some(&size) = entry.manifest.widget.sizes.get(s) else {
-                    return false;
-                };
-                let name = entry.manifest.widget.name.clone();
-                let size_name = gallery::size_name(size);
-                if entry.enabled && entry.selected_size == size {
-                    // 已在桌面的尺寸：按縮圖本身不做事（連按兩下也不會多放一個），再放一個要按左上角的「+」
-                    let paused = entry.safe_mode_paused;
-                    let package = entry.manifest.widget.id.clone();
-                    let full = super::instance_count(&self.ui, &package)
-                        >= usize::from(deskkit_common::MAX_INSTANCES_PER_WIDGET);
-                    self.ui.status_banner = Some(if full || paused {
-                        format!("「{name}」已在桌面（{size_name}）")
-                    } else {
-                        format!("「{name}」已在桌面（{size_name}）· 按左上角的 + 可再放一個")
-                    });
-                    return false;
-                }
-                let was_enabled = entry.enabled;
-                entry.enabled = true;
-                entry.selected_size = size;
-                self.ui.animating = true;
-                // 先套用，才知道桌面上放不放得下（宿主回報的說明會出現在狀態列）
-                self.emit_live_change();
-                let note = self.ui.widgets.get(w).and_then(|e| e.status_note.clone());
-                self.ui.status_banner = Some(match (note, was_enabled) {
-                    (Some(note), _) => format!("「{name}」：{note}"),
-                    (None, true) => format!("已將「{name}」改為{size_name}"),
-                    (None, false) => format!("已加入「{name}」（{size_name}）"),
-                });
+            HitId::ShelfCategory(ref id) => {
+                self.open_shelf_category(id);
                 false
             }
-            HitId::GalleryAddAnother(w, s) => {
-                self.add_another_instance(w, s);
+            HitId::ShelfMode(w, ref mode) => {
+                self.change_shelf_choice(w, |choice| choice.mode = Some(mode.clone()));
+                false
+            }
+            HitId::ShelfSize(w, size) => {
+                self.change_shelf_choice(w, |choice| choice.size = size);
+                false
+            }
+            HitId::ShelfView(w, view) => {
+                self.change_shelf_choice(w, |choice| choice.view = view);
+                false
+            }
+            HitId::ShelfCard(w, ref mode, _) => {
+                self.click_shelf_card(w, mode.as_deref());
+                false
+            }
+            HitId::ShelfAdd(w, ref mode, size) => {
+                self.add_from_shelf(w, mode.as_deref(), size);
                 false
             }
             HitId::GalleryRemove(w) => {
@@ -414,6 +586,55 @@ impl WindowRuntime<'_, '_> {
                 false
             }
             _ => false,
+        }
+    }
+
+    /// 展示架只列出類別 `id`（離開搜尋、回到頂端）；目前在其他頁面時切過去。
+    pub(super) fn open_shelf_category(&mut self, id: &str) {
+        self.ui.shelf.category = id.to_string();
+        self.clear_search();
+        self.switch_tab(MANAGER_TAB_GALLERY);
+        self.ui.content_scroll = SpringVal::new(0.0);
+        self.ui.animating = true;
+    }
+
+    /// 改變第 `w` 個小工具在展示架上的顯示方式（只影響展示架，不改它的設定）。
+    fn change_shelf_choice(&mut self, w: usize, change: impl FnOnce(&mut gallery::ShelfChoice)) {
+        let Some(section) = gallery_paint::shelf_section(&self.ui, w) else {
+            return;
+        };
+        let Some(entry) = self.ui.widgets.get(w) else {
+            return;
+        };
+        let mut choice = section.choice;
+        change(&mut choice);
+        self.ui.shelf.set_choice(&entry.manifest.widget.id, choice);
+        self.ui.animating = true;
+    }
+
+    /// 展示架以「尺寸展開」顯示第 `w` 個小工具的 `mode`。
+    pub(super) fn show_mode_sizes(&mut self, w: usize, mode: &str) {
+        self.change_shelf_choice(w, |choice| {
+            choice.view = ShelfView::Sizes;
+            choice.mode = Some(mode.to_string());
+        });
+    }
+
+    /// 點卡片本身：不改變桌面。並排比較時改看這個模式的所有尺寸；尺寸展開時說明要按「加入」。
+    fn click_shelf_card(&mut self, w: usize, mode: Option<&str>) {
+        let comparing = gallery_paint::shelf_section(&self.ui, w)
+            .is_some_and(|s| s.choice.view == ShelfView::Compare);
+        match mode.filter(|_| comparing) {
+            Some(mode) => {
+                self.show_mode_sizes(w, mode);
+                // 卡片換了一組：鍵盤焦點移到剛選的模式膠囊
+                self.ui
+                    .focus
+                    .set(Some(super::a11y::shelf_mode_key(w, mode)));
+            }
+            None => {
+                self.ui.status_banner = Some("按卡片下方的「加入」，就會放到桌面".to_string());
+            }
         }
     }
 
@@ -451,70 +672,25 @@ impl WindowRuntime<'_, '_> {
         self.redraw(hwnd);
     }
 
-    /// 搜尋欄按 Enter：一步定位到第一個搜尋命中——已安裝→開啟該個體檢視；
-    /// 未安裝（或家族層級命中）→開啟家族檢視並預選款式。
-    fn jump_to_first_search_hit(&mut self, hwnd: HWND) {
-        let query = self.ui.gallery_query.clone();
-        let order = self.ui.gallery_order.clone();
-        let keys: Vec<&str> = self
-            .ui
-            .widgets
-            .iter()
-            .map(|w| w.instance_key.as_str())
-            .collect();
-        let cat_names: Vec<String> = self
-            .ui
-            .widgets
-            .iter()
-            .map(|w| {
-                deskkit_common::resolve_category_descriptor(
-                    &w.category_id,
-                    &self.ui.custom_categories,
-                )
-                .name
-                .clone()
-            })
-            .collect();
-        let (hits, _shown) = gallery::search_gallery(&query, &order, &keys, |i| {
-            self.ui.widgets.get(i).map(|w| {
-                let cat_name = cat_names.get(i).map_or("", String::as_str);
-                (
-                    w.manifest.widget.name.as_str(),
-                    w.manifest.widget.description.as_str(),
-                    w.manifest.widget.id.as_str(),
-                    w.category_id.as_str(),
-                    cat_name,
-                )
-            })
-        });
-        let Some(hit) = hits.first() else {
-            self.after_input(hwnd);
-            return;
-        };
-        // 已安裝：開啟該個體的檢視（與點「設定…」相同路徑）
-        if let Some(w) = hit.instance {
-            self.switch_tab(super::MANAGER_FIRST_WIDGET_TAB + w);
-            self.reveal_sidebar_row(w);
-            self.after_input(hwnd);
-        } else {
-            // 未安裝或家族層級：開啟家族檢視（預選命中款式）
-            self.ui.family_view = Some(super::FamilyViewSel {
-                family_id: hit.family_id.clone(),
-                selected_variant: hit.variant_id.clone(),
-            });
-            self.switch_tab(super::MANAGER_TAB_GALLERY);
-            self.after_input(hwnd);
+    /// 清空搜尋欄（回到依類別列出的展示架）。
+    fn clear_search(&mut self) {
+        if let Some(field) = self.search.as_ref() {
+            if !field.text().is_empty() {
+                field.clear();
+            }
         }
+        self.ui.gallery_query.clear();
+        self.ui.shelf.search_changed();
     }
 
-    /// 焦點移到第一個搜尋結果（搜尋欄按 Esc 或 ↓）。
+    /// 焦點移到第一個搜尋結果（搜尋欄按 Enter、Esc 或 ↓）：第一張卡片的「加入」。
     fn focus_first_result(&mut self, hwnd: HWND) {
         let first = self
             .ui
             .a11y_items
             .iter()
             .filter(|i| i.region == Region::GalleryList && i.focusable && i.enabled)
-            .find(|i| matches!(i.hit, Some(HitId::GalleryAdd(..))))
+            .find(|i| matches!(i.hit, Some(HitId::ShelfAdd(..))))
             .or_else(|| {
                 self.ui
                     .a11y_items
@@ -548,6 +724,7 @@ impl WindowRuntime<'_, '_> {
                         let text = field.text();
                         if text != self.ui.gallery_query {
                             self.ui.gallery_query = text;
+                            self.ui.shelf.search_changed();
                             // 搜尋結果改變：回到清單頂端
                             self.ui.content_scroll = SpringVal::new(0.0);
                             self.after_input(hwnd);
@@ -576,17 +753,10 @@ impl WindowRuntime<'_, '_> {
                     self.handle_nav_key(hwnd, NavKey::Tab { shift }, false);
                 } else if vk == VK_ESCAPE.0 {
                     // Esc：清除搜尋並回到清單（搜尋欄已空白時只回到清單）
-                    if let Some(field) = self.search.as_ref() {
-                        if !field.text().is_empty() {
-                            field.clear();
-                        }
-                    }
-                    self.ui.gallery_query.clear();
+                    self.clear_search();
                     self.redraw(hwnd);
                     self.focus_first_result(hwnd);
-                } else if vk == VK_RETURN.0 {
-                    self.jump_to_first_search_hit(hwnd);
-                } else if vk == VK_DOWN.0 {
+                } else if vk == VK_RETURN.0 || vk == VK_DOWN.0 {
                     self.focus_first_result(hwnd);
                 }
                 Some(LRESULT(0))
@@ -684,9 +854,113 @@ impl WindowRuntime<'_, '_> {
 
     /// 這一個畫格的縮圖工作（UI 執行緒；見模組說明）：回傳訊息迴圈該不該等待。滑桿拖曳期間暫緩，放開即刷新。
     pub(super) fn pump_thumbnails(&mut self, hwnd: HWND) -> ThumbPump {
-        if self.ui.dragging_slider.is_some() || !self.ui.thumbnails_outstanding() {
+        if self.ui.dragging_slider.is_some() {
             return ThumbPump::Idle;
         }
+        let missing = if !self.ui.thumbnails_outstanding() {
+            ThumbPump::Idle
+        } else if window_visibility(hwnd) == WindowVisibility::Hidden {
+            // 最小化：還原時再做
+            self.ui.thumb_progress.refresh.active = false;
+            return ThumbPump::Idle;
+        } else {
+            self.pump_missing(hwnd)
+        };
+        if missing != ThumbPump::Waiting {
+            self.ui.thumb_progress.waiting_since = None;
+        }
+        if missing == ThumbPump::Busy {
+            return ThumbPump::Busy;
+        }
+        // 一張卡片還在等讀數時，其他卡片照常更新
+        if self.pump_refresh(hwnd) == ThumbPump::Busy {
+            return ThumbPump::Busy;
+        }
+        missing
+    }
+
+    /// 每秒更新到下一次該醒來的毫秒數（沒有在更新時為 `u32::MAX`）。
+    pub(super) fn refresh_wait_ms(&self) -> u32 {
+        self.ui
+            .thumb_progress
+            .refresh
+            .wait_ms(unix_ms(), Instant::now())
+            .unwrap_or(u32::MAX)
+    }
+
+    /// 看得見、已有圖而且宿主提供版次的卡片，以及各自的版次。
+    fn live_cards(&self) -> Vec<(ThumbWant, u64)> {
+        let mut seen = std::collections::HashSet::new();
+        self.ui
+            .thumb_wants
+            .iter()
+            .filter(|want| want.priority == gallery::ThumbPriority::Visible)
+            .filter_map(|want| match self.ui.thumbs.lookup(&want.key) {
+                ThumbLookup::Exact(ThumbState::Ready(img)) if img.revision != 0 => {
+                    seen.insert(&want.key).then(|| (want.clone(), img.revision))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 向宿主確認看得見的卡片有沒有新內容（每張每秒最多一次）。
+    fn pump_refresh(&mut self, hwnd: HWND) -> ThumbPump {
+        let cards = if self.ui.window_active {
+            self.live_cards()
+        } else {
+            Vec::new()
+        };
+        let slot = RefreshSchedule::slot(unix_ms());
+        let start = Instant::now();
+        let visible = cards.iter().map(|(want, _)| want.key.clone()).collect();
+        let refresh = &mut self.ui.thumb_progress.refresh;
+        refresh.retain(&visible);
+        let due: Vec<(ThumbWant, u64)> = cards
+            .into_iter()
+            .filter(|(want, _)| refresh.is_due(&want.key, slot, start))
+            .collect();
+        if !due.is_empty() {
+            let shown = window_visibility(hwnd) == WindowVisibility::Shown;
+            if !may_refresh(self.ui.window_active, shown, self.desktop_paused()) {
+                self.ui.thumb_progress.refresh.active = false;
+                return ThumbPump::Idle;
+            }
+        }
+        self.ui.thumb_progress.refresh.active = !visible.is_empty();
+        for (asked, (want, revision)) in due.into_iter().enumerate() {
+            let budget = &self.ui.thumb_progress.refresh.budget;
+            if !budget.may_start(start.elapsed(), asked)
+                || (asked > 0 && search_field::input_pending())
+            {
+                return ThumbPump::Busy;
+            }
+            let began = Instant::now();
+            let reply = self.render_thumbnail(&want, Some(revision));
+            let refresh = &mut self.ui.thumb_progress.refresh;
+            refresh.budget.record(began.elapsed());
+            match reply {
+                ThumbReply::Pending => refresh.retry_later(want.key, slot, began),
+                // 偶爾更新失敗：維持上一張
+                ThumbReply::Unchanged | ThumbReply::New(ThumbState::Failed(_)) => {
+                    refresh.done(want.key, slot);
+                }
+                ThumbReply::New(state) => {
+                    refresh.done(want.key.clone(), slot);
+                    refresh.dirty = true;
+                    self.ui.store_thumbnail(want.key, state);
+                }
+            }
+        }
+        if std::mem::take(&mut self.ui.thumb_progress.refresh.dirty) {
+            self.ui.last_frame = Instant::now();
+            self.redraw(hwnd);
+        }
+        ThumbPump::Idle
+    }
+
+    /// 產生還沒有的縮圖，以及外觀或設定改變後要換掉的縮圖。
+    fn pump_missing(&mut self, hwnd: HWND) -> ThumbPump {
         let start = Instant::now();
         self.thumb_clock.round_started(start);
         let flags: Vec<(gallery::ThumbPriority, bool)> = self
@@ -707,8 +981,12 @@ impl WindowRuntime<'_, '_> {
                 continue;
             }
             let spent = start.elapsed();
-            let out_of_time = !self.ui.thumb_progress.budget.may_start(spent, produced)
-                || (produced > 0 && search_field::input_pending());
+            // 外觀或設定改變：看得見的卡片一次換完，不逐張跳動
+            let restyle = want.priority == gallery::ThumbPriority::Visible
+                && matches!(self.ui.thumbs.lookup(&want.key), ThumbLookup::Stale(..));
+            let in_budget = self.ui.thumb_progress.budget.may_start(spent, produced)
+                || (restyle && spent < RESTYLE_BUDGET);
+            let out_of_time = !in_budget || (produced > 0 && search_field::input_pending());
             if out_of_time {
                 // 處理中的縮圖之後再問；還沒開始的留到下一格
                 runnable_left = order.get(pos..).unwrap_or_default().iter().any(|&i| {
@@ -720,16 +998,20 @@ impl WindowRuntime<'_, '_> {
                 break;
             }
             let began = Instant::now();
-            match self.render_thumbnail(&want) {
-                Some(state) => {
+            match self.render_thumbnail(&want, None) {
+                ThumbReply::New(state) => {
                     let took = began.elapsed();
                     self.thumb_clock.add_render(took);
                     self.ui.thumb_progress.budget.record(took);
                     self.ui.thumb_progress.pending.remove(&want.key);
+                    self.ui
+                        .thumb_progress
+                        .refresh
+                        .done(want.key.clone(), RefreshSchedule::slot(unix_ms()));
                     self.store_new_thumbnail(want.key, state);
                     produced += 1;
                 }
-                None => {
+                ThumbReply::Pending | ThumbReply::Unchanged => {
                     self.ui.thumb_progress.pending.insert(want.key);
                 }
             }
@@ -773,68 +1055,78 @@ impl WindowRuntime<'_, '_> {
         }
     }
 
-    /// 「+」：在桌面上再放一個同樣的小工具（`FP-30`）。連按兩下（系統雙擊間隔內）只算一次。
-    fn add_another_instance(&mut self, w: usize, s: usize) {
+    /// 「+ 加入」：以 `mode` 與 `size` 在桌面上放一個。第一個實例還沒放到桌面時直接啟用它
+    /// （沿用使用者先前的設定，只換模式與尺寸），否則新增一個實例（`FP-30`）；已在桌面上的一律不動。
+    /// 同一張卡片連按兩下（系統雙擊間隔內）只算一次。
+    fn add_from_shelf(&mut self, w: usize, mode: Option<&str>, size: deskkit_common::WidgetSize) {
         let now = Instant::now();
-        if self
-            .ui
-            .last_instance_add
-            .is_some_and(|t| now.duration_since(t) < INSTANCE_ADD_DEBOUNCE)
-        {
+        let pressed = HitId::ShelfAdd(w, mode.map(str::to_string), size);
+        if self.ui.last_instance_add.as_ref().is_some_and(|(t, hit)| {
+            *hit == pressed && now.duration_since(*t) < INSTANCE_ADD_DEBOUNCE
+        }) {
             return;
         }
         let Some(entry) = self.ui.widgets.get(w) else {
             return;
         };
-        let Some(&size) = entry.manifest.widget.sizes.get(s) else {
-            return;
-        };
-        let name = entry.manifest.widget.name.clone();
-        let package = entry.manifest.widget.id.clone();
-        if super::instance_count(&self.ui, &package)
-            >= usize::from(deskkit_common::MAX_INSTANCES_PER_WIDGET)
-        {
-            self.ui.status_banner = Some(format!(
-                "「{name}」已達上限（{} 個）",
-                deskkit_common::MAX_INSTANCES_PER_WIDGET
-            ));
+        if entry.load_failed || (entry.enabled && entry.safe_mode_paused) {
             return;
         }
-        self.ui.last_instance_add = Some(now);
-        let before: Vec<String> = self
-            .ui
-            .widgets
-            .iter()
-            .map(|e| e.instance_key.clone())
-            .collect();
-        self.clear_all_undos();
-        self.ui.add_instances.push(ManagerInstanceAdd {
-            package,
-            size,
-            mode: None,
-        });
-        self.ui.animating = true;
-        self.emit_live_change();
-        // 清單重新整理後多出來的那一個就是新實例：回報放置結果
-        let size_name = gallery::size_name(size);
-        let added = self
-            .ui
-            .widgets
-            .iter()
-            .find(|e| !before.contains(&e.instance_key));
+        self.ui.last_instance_add = Some((now, pressed));
+        let name = entry.manifest.widget.name.clone();
+        let modes = gallery::shelf_modes(&entry.manifest);
+        let detail = gallery_paint::card_detail(&modes, mode, size);
+        let key = if enable_primary(&mut self.ui, w, mode, size) {
+            self.ui.animating = true;
+            self.emit_live_change();
+            self.ui.widgets.get(w).map(|e| e.instance_key.clone())
+        } else {
+            let package = entry_package(&self.ui, w);
+            if super::instance_count(&self.ui, &package)
+                >= usize::from(deskkit_common::MAX_INSTANCES_PER_WIDGET)
+            {
+                self.ui.status_banner = Some(format!(
+                    "「{name}」已達上限（{} 個）",
+                    deskkit_common::MAX_INSTANCES_PER_WIDGET
+                ));
+                return;
+            }
+            let before: Vec<String> = self
+                .ui
+                .widgets
+                .iter()
+                .map(|e| e.instance_key.clone())
+                .collect();
+            self.clear_all_undos();
+            self.ui.add_instances.push(ManagerInstanceAdd {
+                package,
+                size,
+                mode: mode.map(str::to_string),
+            });
+            self.ui.animating = true;
+            self.emit_live_change();
+            // 清單重新整理後多出來的那一個就是新實例
+            self.ui
+                .widgets
+                .iter()
+                .find(|e| !before.contains(&e.instance_key))
+                .map(|e| e.instance_key.clone())
+        };
+        // 套用後才知道桌面上放不放得下（宿主回報的說明）：回報放置結果
+        let added = key.and_then(|key| self.ui.widgets.iter().find(|e| e.instance_key == key));
         self.ui.status_banner = Some(match added {
             Some(e) => match &e.status_note {
                 Some(note) => format!("「{}」：{note}", e.display_name()),
-                None => format!("已加入「{}」（{size_name}）", e.display_name()),
+                None => format!("已加入「{}」（{detail}）", e.display_name()),
             },
-            None => format!("無法再放一個「{name}」"),
+            None => format!("無法加入「{name}」"),
         });
     }
 
-    /// 請宿主產生一張縮圖；宿主還在背景讀取時回傳 `None`（之後再問）。
-    fn render_thumbnail(&mut self, want: &ThumbWant) -> Option<ThumbState> {
+    /// 請宿主產生一張縮圖。`known_revision` 為已有內容的版次：宿主據此略過沒有改變的內容。
+    fn render_thumbnail(&mut self, want: &ThumbWant, known_revision: Option<u64>) -> ThumbReply {
         let Some(entry) = self.ui.widgets.get(want.widget) else {
-            return Some(ThumbState::Failed("小工具已不存在".to_string()));
+            return ThumbReply::New(ThumbState::Failed("小工具已不存在".to_string()));
         };
         let mut request = ManagerThumbnailRequest {
             widget_id: entry.manifest.widget.id.clone(),
@@ -850,18 +1142,20 @@ impl WindowRuntime<'_, '_> {
             outset_dip: THUMB_OUTSET_DIP,
             config_values: gallery::config_for_mode(&entry.config_values, want.mode.as_deref()),
             mode: want.mode.clone(),
-            known_revision: None,
+            known_revision,
             unchanged: false,
             result: None,
             pending: false,
         };
         let _ = (self.on_event)(ManagerHostEvent::RenderThumbnail(&mut request));
-        if request.pending && request.result.is_none() {
-            return None;
+        match request.result {
+            Some(result) => ThumbReply::New(thumb_state_from(result)),
+            None if request.pending => ThumbReply::Pending,
+            None if request.unchanged => ThumbReply::Unchanged,
+            None => ThumbReply::New(ThumbState::Failed(
+                "這個版本的 DeskKit 無法產生預覽".to_string(),
+            )),
         }
-        Some(thumb_state_from(request.result.unwrap_or_else(|| {
-            Err("這個版本的 DeskKit 無法產生預覽".to_string())
-        })))
     }
 
     /// GPU 上的縮圖位圖數與位元組數。
@@ -884,6 +1178,110 @@ impl WindowRuntime<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 兩個模式的小工具一個（停用），設定裡另有使用者自己的值。
+    fn shelf_ui() -> super::super::ManagerUiState {
+        let manifest = deskkit_common::WidgetManifest::from_toml_str(
+            r#"
+[widget]
+id = "com.example.monitor"
+name = "監測"
+version = "1.0.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2", "medium_4x2"]
+default_size = "small_2x2"
+description = "電腦狀態"
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 60000
+
+[[config]]
+key = "mode"
+label = "顯示內容"
+type = "choice"
+default = "cpu"
+options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "記憶體" }]
+"#,
+        )
+        .expect("manifest");
+        let mut input = super::super::tests::manager_input_stub();
+        input.widgets = vec![super::super::ManagerWidgetEntry {
+            instance_key: manifest.widget.id.clone(),
+            instance_index: 1,
+            manifest,
+            source: deskkit_common::package::PackageSource::Bundled,
+            enabled: false,
+            selected_size: deskkit_common::WidgetSize::Small2x2,
+            config_values: [("theme".to_string(), "mine".to_string())].into(),
+            status_note: None,
+            load_failed: false,
+            safe_mode_paused: false,
+            card_changed_settings: vec!["mode".to_string()],
+            content_tag: String::new(),
+            tone_override: None,
+            category_id: "system".to_string(),
+            font_override: None,
+        }];
+        super::super::ManagerUiState::from_input(&input, false, MANAGER_TAB_GALLERY)
+    }
+
+    #[test]
+    fn adding_reuses_a_hidden_primary_and_never_touches_a_shown_one() {
+        use deskkit_common::WidgetSize::{Medium4x2, Small2x2};
+        let mut ui = shelf_ui();
+        assert!(enable_primary(&mut ui, 0, Some("memory"), Medium4x2));
+        let entry = &ui.widgets[0];
+        assert!(entry.enabled);
+        assert_eq!(entry.selected_size, Medium4x2);
+        assert_eq!(entry.config_values["mode"], "memory");
+        // 使用者先前的其他設定保留；模式的改動要寫回
+        assert_eq!(entry.config_values["theme"], "mine");
+        assert_eq!(entry.card_changed_settings, Vec::<String>::new());
+        assert!(ui.config_dirty_widgets.contains("com.example.monitor"));
+        // 已在桌面上：不改它（改由宿主新增一個實例）
+        assert!(!enable_primary(&mut ui, 0, Some("cpu"), Small2x2));
+        assert_eq!(ui.widgets[0].config_values["mode"], "memory");
+        assert_eq!(ui.widgets[0].selected_size, Medium4x2);
+        assert!(!enable_primary(&mut ui, 9, None, Small2x2));
+    }
+
+    #[test]
+    fn adding_a_package_without_modes_leaves_its_config_alone() {
+        let mut ui = shelf_ui();
+        assert!(enable_primary(
+            &mut ui,
+            0,
+            None,
+            deskkit_common::WidgetSize::Small2x2
+        ));
+        assert!(!ui.widgets[0].config_values.contains_key("mode"));
+        assert!(ui.config_dirty_widgets.is_empty());
+    }
+
+    #[test]
+    fn shelf_lists_the_selected_category_and_search_ignores_it() {
+        let mut ui = shelf_ui();
+        let shown = |ui: &super::super::ManagerUiState| gallery_paint::shelf_sections(ui).len();
+        assert_eq!(shown(&ui), 1);
+        ui.shelf.category = "system".to_string();
+        assert_eq!(shown(&ui), 1);
+        ui.shelf.category = "time".to_string();
+        assert_eq!(shown(&ui), 0);
+        // 搜尋找全部類別，並直接選到命中的模式
+        ui.gallery_query = "記憶體".to_string();
+        let sections = gallery_paint::shelf_sections(&ui);
+        assert_eq!(sections[0].choice.view, ShelfView::Sizes);
+        assert_eq!(sections[0].choice.mode.as_deref(), Some("memory"));
+        assert_eq!(gallery_paint::active_shelf_category(&ui).name, "全部");
+        // 選中的自訂類別被刪除：回到全部
+        ui.gallery_query.clear();
+        ui.shelf.category = "custom:9".to_string();
+        assert_eq!(shown(&ui), 1);
+        // 載入失敗：沒有卡片，改顯示原因
+        ui.widgets[0].load_failed = true;
+        assert_eq!(gallery_paint::shelf_sections(&ui)[0].cards.len(), 0);
+    }
 
     #[test]
     fn clock_measures_first_frame_and_rounds() {
@@ -945,6 +1343,7 @@ mod tests {
             widget_id: "a".into(),
             instance: "a".into(),
             size: deskkit_common::WidgetSize::Small2x2,
+            mode: None,
             look: 0,
             config: 0,
             content: String::new(),
@@ -968,6 +1367,88 @@ mod tests {
         assert!((progress.fade_alpha(&key, t0 + THUMB_FADE * 4) - 0.4).abs() < 1e-6);
     }
 
+    fn mode_key(mode: &str) -> super::super::ThumbKey {
+        super::super::ThumbKey {
+            widget_id: "a".into(),
+            instance: "a".into(),
+            size: deskkit_common::WidgetSize::Small2x2,
+            mode: Some(mode.into()),
+            look: 0,
+            config: 0,
+            content: String::new(),
+            density_milli: 1000,
+        }
+    }
+
+    #[test]
+    fn each_mode_refreshes_at_most_once_per_second() {
+        let now = Instant::now();
+        let mut refresh = RefreshSchedule::default();
+        let (cpu, memory) = (mode_key("cpu"), mode_key("memory"));
+        // 整秒後 80 ms 才換格
+        assert_eq!(
+            RefreshSchedule::slot(5_079) + 1,
+            RefreshSchedule::slot(5_080)
+        );
+        assert_eq!(RefreshSchedule::slot(5_080), RefreshSchedule::slot(6_079));
+        assert_eq!(RefreshSchedule::ms_to_next_slot(5_080), 1_000);
+        assert_eq!(RefreshSchedule::ms_to_next_slot(6_079), 1);
+        let slot = RefreshSchedule::slot(5_100);
+        assert!(refresh.is_due(&cpu, slot, now));
+        refresh.done(cpu.clone(), slot);
+        assert!(!refresh.is_due(&cpu, slot, now));
+        assert!(
+            refresh.is_due(&memory, slot, now),
+            "同尺寸的另一個模式分開計算"
+        );
+        assert!(refresh.is_due(&cpu, slot + 1, now));
+        // 系統時間被往回調也會繼續更新
+        assert!(refresh.is_due(&cpu, slot - 1, now));
+    }
+
+    #[test]
+    fn a_pending_refresh_is_asked_again_after_a_short_wait() {
+        let now = Instant::now();
+        let mut refresh = RefreshSchedule {
+            active: true,
+            ..RefreshSchedule::default()
+        };
+        refresh.retry_later(mode_key("cpu"), 5, now);
+        assert!(!refresh.is_due(&mode_key("cpu"), 5, now));
+        assert!(refresh.is_due(&mode_key("cpu"), 5, now + REFRESH_RETRY));
+        assert_eq!(refresh.wait_ms(5_080, now), Some(251));
+    }
+
+    #[test]
+    fn refresh_stops_waking_the_loop_when_paused_or_closed() {
+        assert!(may_refresh(true, true, false));
+        assert!(!may_refresh(false, true, false), "失去焦點");
+        assert!(!may_refresh(true, false, false), "最小化或被遮蔽");
+        assert!(!may_refresh(true, true, true), "桌面暫停");
+        let now = Instant::now();
+        let mut progress = ThumbProgress::default();
+        assert_eq!(progress.refresh.wait_ms(5_080, now), None);
+        progress.refresh.active = true;
+        progress.refresh.done(mode_key("cpu"), 5);
+        assert_eq!(progress.refresh.wait_ms(5_580, now), Some(500));
+        // 捲出畫面或切到其他分頁：紀錄放掉
+        progress.refresh.retain(&std::collections::HashSet::new());
+        assert!(progress.refresh.cards.is_empty());
+        progress.clear();
+        assert_eq!(progress.refresh.wait_ms(5_580, now), None);
+    }
+
+    #[test]
+    fn long_waits_for_the_first_reading_slow_down() {
+        let now = Instant::now();
+        let mut progress = ThumbProgress::default();
+        assert_eq!(progress.poll_wait_ms(now), THUMB_POLL_WAIT_MS);
+        assert_eq!(
+            progress.poll_wait_ms(now + THUMB_POLL_PATIENCE),
+            THUMB_POLL_SLOW_MS
+        );
+    }
+
     #[test]
     fn only_visible_characters_start_a_search() {
         assert!(starts_search(usize::from(b'a')));
@@ -986,7 +1467,7 @@ mod tests {
             bgra_pixels: vec![0; 8],
             outset_dip: 16.0,
             revision: 0,
-            sample: false,
+            sample: super::super::ThumbnailSample::None,
         }));
         assert!(matches!(&ok, ThumbState::Ready(img)
             if img.pixels.as_ref().map(Vec::len) == Some(8)

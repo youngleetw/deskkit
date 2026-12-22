@@ -91,6 +91,7 @@ use crate::typography::{FontSystem, soften_weight};
 use crate::{RenderError, WallpaperBlurCache};
 
 mod a11y;
+pub mod card_tilt;
 mod collate;
 mod colors;
 mod focus_ring;
@@ -149,9 +150,6 @@ const ANIM_TIMER_ID: usize = 9001;
 const WAKE_TIMER_ID: usize = 9005;
 /// 原生系統檔案／資料夾選擇器開啟期間持續推進桌面小工具的計時器（避免時鐘等卡片停住，對應 A1）。
 const DESKTOP_TICK_TIMER_ID: usize = 9002;
-/// 小工具庫緊湊縮圖懸停停留 260 ms 後觸發 Quick Look 放大預覽的單次計時器（避免掃過誤彈，對應 P1-2）。
-const HOVER_PREVIEW_TIMER_ID: usize = 9003;
-const HOVER_PREVIEW_DWELL_MS: u32 = 260;
 /// 系統偏好／倍率變更遇到 `WindowRuntime` 借用中（重入）時的重試計時器（`FP-23`）：保留「已投遞」
 /// 旗標，稍後再投遞一次，不遺失這次變更，也不會在模態迴圈中忙碌重投。
 const PREFS_RETRY_TIMER_ID: usize = 9004;
@@ -296,6 +294,30 @@ pub struct ManagerWidgetEntry {
     pub font_override: Option<String>,
 }
 
+/// 縮圖的內容是不是示意樣本。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ThumbnailSample {
+    /// 真實內容
+    #[default]
+    None,
+    /// 尚未登入或連結：顯示登入後的樣子
+    SignedOut,
+    /// 還沒有取得資料：顯示有資料時的樣子
+    NoData,
+}
+
+impl ThumbnailSample {
+    /// 展示架在卡片外的標示（也由螢幕閱讀器讀出）；真實內容沒有標示。
+    #[must_use]
+    pub const fn label(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::SignedOut => Some("登入後預覽"),
+            Self::NoData => Some("示意資料"),
+        }
+    }
+}
+
 /// 宿主為小工具庫與設定頁預覽產生的縮圖（以獨立的沙盒實例離屏渲染，不影響桌面上的實例）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ManagerThumbnail {
@@ -309,8 +331,8 @@ pub struct ManagerThumbnail {
     pub outset_dip: f32,
     /// 畫面內容的版次（同一張縮圖內容改變時不同；`0` 表示宿主不提供，一律視為已改變）
     pub revision: u64,
-    /// 內容是登入前的示意樣本：展示架在卡片外標示「登入後預覽」
-    pub sample: bool,
+    /// 內容是不是示意樣本：展示架在卡片外標示原因
+    pub sample: ThumbnailSample,
 }
 
 /// 管理中心要求宿主產生一張縮圖（[`ManagerHostEvent::RenderThumbnail`]）。
@@ -342,7 +364,7 @@ pub struct ManagerThumbnailRequest {
     pub unchanged: bool,
     /// 宿主填入的結果；失敗時為顯示給使用者的原因（不填且 `pending` 為 `false` 表示宿主不支援縮圖）
     pub result: Option<Result<ManagerThumbnail, String>>,
-    /// 宿主正在背景準備（讀取磁碟快取）：`result` 留空，管理中心稍後再問（`FP-15`）
+    /// 宿主還在等第一筆真實讀數：`result` 留空，管理中心稍後再問（`FP-15`）
     pub pending: bool,
 }
 
@@ -914,13 +936,19 @@ enum HitId {
     UndoResetLayout,
     ConsentInstall,
     ConsentCancel,
-    /// 小工具庫的縮圖：以該尺寸加入桌面（已在桌面則切換成該尺寸）`(小工具, 尺寸索引)`
-    GalleryAdd(usize, usize),
-    /// 已在桌面的縮圖左上角的「+」：在桌面上再放一個 `(小工具, 尺寸索引)`（`FP-30`）
-    GalleryAddAnother(usize, usize),
+    /// 展示架的卡片 `(小工具, 模式, 尺寸)`：不會改變桌面；並排比較時點它看該模式的所有尺寸
+    ShelfCard(usize, Option<String>, WidgetSize),
+    /// 展示架卡片下方的「+ 加入」：以該模式與尺寸在桌面上放一個 `(小工具, 模式, 尺寸)`
+    ShelfAdd(usize, Option<String>, WidgetSize),
+    /// 展示架區塊的模式膠囊 `(小工具, 模式)`
+    ShelfMode(usize, String),
+    /// 展示架區塊的尺寸膠囊
+    ShelfSize(usize, WidgetSize),
+    /// 展示架區塊的顯示方式切換（並排比較／尺寸展開）
+    ShelfView(usize, gallery::ShelfView),
     /// 小工具庫區塊的「設定…」
     GallerySettings(usize),
-    /// 小工具庫區塊的「從桌面移除」
+    /// 額外實例設定頁底部的「從桌面移除這一個」
     GalleryRemove(usize),
     /// 小工具庫的搜尋欄（原生 `EDIT` 子視窗位於其上）
     GallerySearch,
@@ -934,11 +962,9 @@ enum HitId {
     WidgetToneMode(usize, usize),
     /// 側邊欄視圖切換 `(0 = 桌面中 / 1 = 小工具庫)`
     SidebarView(usize),
-    /// 側邊欄家族列：開啟家族檢視（家族 ID）
-    FamilyOpen(String),
-    /// 家族檢視：返回小工具庫清單
-    FamilyViewBack,
-    /// 家族檢視款式膠囊：選擇款式（已安裝 → 開啟該實例檢視；未安裝 → 預選）
+    /// 側邊欄「小工具庫」的類別列：展示架只列出該類別（類別識別鍵）
+    ShelfCategory(String),
+    /// 單一小工具設定頁的款式膠囊：開啟該款式的實例，或到展示架看這個模式
     FamilyVariant(String),
     /// 小工具庫「+ 新增類別」按鈕
     GalleryAddCategory,
@@ -1141,10 +1167,11 @@ fn sidebar_widget_local_y(layout: &SidebarLayout, tab: usize) -> f32 {
         .unwrap_or(0.0)
 }
 
-/// 側邊欄清單的版面（「桌面中」列已啟用實例、「小工具庫」列家族；皆依 Windows 繁中語系排序）。
+/// 側邊欄清單的版面：「桌面中」列已啟用實例（名稱依 Windows 繁中語系排序）、「小工具庫」列 `categories`。
 fn build_sidebar_layout(
     widgets: &[ManagerWidgetEntry],
     view: gallery::SidebarView,
+    categories: &[String],
 ) -> SidebarLayout {
     // 同一小工具的其他實例以「名稱 2」區分（`FP-30`），排序時緊接在第一個實例之後
     let names: Vec<std::borrow::Cow<'_, str>> = widgets
@@ -1156,21 +1183,7 @@ fn build_sidebar_layout(
         .zip(&names)
         .map(|(w, name)| (name.as_ref(), w.enabled, w.instance_key.as_str()))
         .collect();
-    SidebarLayout::build(&entries, view, &collate::compare_display_names)
-}
-
-/// 家族已安裝的個體數量（`"other"` 為未分類：無法對應任何官方家族的實例）。
-#[must_use]
-pub(super) fn family_widget_count(widgets: &[ManagerWidgetEntry], family_id: &str) -> usize {
-    widgets
-        .iter()
-        .filter(
-            |w| match deskkit_common::family::registry::family_of_package(&w.instance_key) {
-                Some((family, _)) => family.id == family_id,
-                None => family_id == deskkit_common::family::registry::FAMILY_OTHER.id,
-            },
-        )
-        .count()
+    SidebarLayout::build(&entries, view, categories, &collate::compare_display_names)
 }
 
 /// 類別屬於套件：改了其中一個實例的類別，同套件的其他實例一起改（`FP-30`）。
@@ -1228,17 +1241,9 @@ fn instance_count(ui: &ManagerUiState, package_id: &str) -> usize {
     )
 }
 
-/// 同一小工具目前在桌面上（已啟用）的實例數。
-fn on_desktop_count(ui: &ManagerUiState, package_id: &str) -> usize {
-    ui.widgets
-        .iter()
-        .filter(|w| w.enabled && w.manifest.widget.id == package_id)
-        .count()
-}
-
-/// 小工具庫的顯示順序：依顯示名稱（Windows 繁中語系排序），加入桌面後位置不變。
+/// 展示架列出的套件，依顯示名稱（Windows 繁中語系排序），加入桌面後位置不變。
 ///
-/// 小工具庫每個套件只列一個區塊：同一小工具的其他實例不另列（以「再加入一個」新增）。
+/// 每個套件只列一次（第一個實例）；整併後改名的舊官方套件不列（[`gallery::listed_on_shelf`]）。
 fn gallery_name_order(widgets: &[ManagerWidgetEntry]) -> Vec<usize> {
     let names: Vec<&str> = widgets
         .iter()
@@ -1247,9 +1252,9 @@ fn gallery_name_order(widgets: &[ManagerWidgetEntry]) -> Vec<usize> {
     gallery::sorted_by_name(&names, &collate::compare_display_names)
         .into_iter()
         .filter(|&i| {
-            widgets
-                .get(i)
-                .is_some_and(ManagerWidgetEntry::is_primary_instance)
+            widgets.get(i).is_some_and(|w| {
+                w.is_primary_instance() && gallery::listed_on_shelf(&w.manifest.widget.id)
+            })
         })
         .collect()
 }
@@ -1384,15 +1389,6 @@ enum PendingModal {
     },
 }
 
-/// 目前開啟的家族檢視（家族 → 款式 → 實例三層架構的中間層）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FamilyViewSel {
-    /// 家族 ID（官方家族見 `deskkit_common::family::registry::FAMILIES`；`"other"` = 未分類）
-    family_id: String,
-    /// 目前選中的款式 ID（`None` = 未選；點擊已安裝款式會直接開啟其個體檢視）
-    selected_variant: Option<String>,
-}
-
 /// 管理中心執行期互動與動畫狀態。
 #[allow(clippy::struct_excessive_bools)]
 struct ManagerUiState {
@@ -1442,7 +1438,7 @@ struct ManagerUiState {
     triggered_actions: Vec<ManagerActionTrigger>,
     uninstall_widget_ids: Vec<String>,
     restore_bundled: bool,
-    /// 「再加入一個」的待送出要求（`FP-30`）
+    /// 展示架「加入」的待送出要求（`FP-30`）
     add_instances: Vec<ManagerInstanceAdd>,
     /// 桌面上的 Smart Stack（`FP-70`；操作後先就地更新）
     stacks: Vec<ManagerStackView>,
@@ -1456,8 +1452,8 @@ struct ManagerUiState {
     stacks_revision: u64,
     /// 「通知」群組（`FP-34`；切換後先就地更新）
     notify: ManagerNotifyView,
-    /// 上一次按「+」再放一個的時間（連按兩下只算一次）
-    last_instance_add: Option<Instant>,
+    /// 上一次按「加入」的時間與卡片（同一張連按兩下只算一次）
+    last_instance_add: Option<(Instant, HitId)>,
     removed_bundled_count: usize,
     autostart: AutostartView,
     /// 宿主背景工作進行中時的說明；期間停用安裝與匯出按鈕
@@ -1529,7 +1525,7 @@ struct ManagerUiState {
     animating: bool,
     /// 側邊欄小工具清單的版面（分組小標與排序）
     sidebar: SidebarLayout,
-    /// 小工具庫的顯示順序（依名稱）
+    /// 展示架列出的套件（依名稱）
     gallery_order: Vec<usize>,
     /// 小工具庫搜尋欄的內容
     gallery_query: String,
@@ -1541,6 +1537,8 @@ struct ManagerUiState {
     thumb_wants: Vec<ThumbWant>,
     /// 縮圖的執行期進度：宿主背景讀取中的、淡入中的與每格時間預算（`FP-15`）
     thumb_progress: gallery_runtime::ThumbProgress,
+    /// 滑鼠停在展示架卡片上時的傾斜（`T2.3`）
+    shelf_tilt: card_tilt::ShelfTilt,
     /// 搜尋欄文字區在視窗中的範圍（DIP；小工具庫分頁以外為 `None`，原生 `EDIT` 子視窗據此定位）
     search_rect: Option<crate::focus::FocusRect>,
     /// 原生搜尋欄目前是否擁有鍵盤焦點
@@ -1565,8 +1563,8 @@ struct ManagerUiState {
     slider_tracks: HashMap<(ToneTarget, ToneSliderKind), D2D_RECT_F>,
     /// 側邊欄視圖（桌面中／小工具庫）
     sidebar_view: gallery::SidebarView,
-    /// 目前開啟的家族檢視（`None` = 未開啟）
-    family_view: Option<FamilyViewSel>,
+    /// 展示架的類別與每個套件的顯示方式（只在這次開啟期間保留，不寫入設定）
+    shelf: gallery::ShelfState,
     /// 目前開啟套件資訊 Popover 的小工具索引（`None` = 未開啟）
     info_popover: Option<usize>,
     /// 已展開「外觀與字型」揭密列的小工具索引集合
@@ -1608,10 +1606,6 @@ struct ManagerUiState {
     preferred_window_dip: (f32, f32),
     /// 目前的捲動是鍵盤移動焦點造成的（減少動態時直接到位；滑鼠滾輪的平滑捲動不受影響）
     keyboard_scrolling: bool,
-    /// 本幀小工具庫中被懸停或鍵盤聚焦的縮圖 `(widget_idx, size, anchor_rect)`（供繪製放大預覽彈層，對應 B2）
-    gallery_hover_card: Option<(usize, WidgetSize, crate::focus::FocusRect)>,
-    /// 游標停留在緊湊縮圖已達停留門檻（260 ms），可顯示 Quick Look 放大預覽（對應 P1-2）
-    hover_preview_ready: bool,
 }
 
 /// 按下／放開的點擊判定（與 macOS 相同：按下時顯示按下狀態，放開在同一個控制項上才觸發；
@@ -1725,7 +1719,7 @@ impl ManagerUiState {
         let max_tab = MANAGER_FIRST_WIDGET_TAB - 1 + input.widgets.len();
         let tab = initial_tab.min(max_tab);
         let springs = initial_widget_springs(&input.widgets);
-        let sidebar = build_sidebar_layout(&input.widgets, gallery::SidebarView::OnDesktop);
+        let sidebar = build_sidebar_layout(&input.widgets, gallery::SidebarView::OnDesktop, &[]);
         let effective = resolve_effective_theme(
             input.theme_follows_system,
             input.theme,
@@ -1846,6 +1840,7 @@ impl ManagerUiState {
             thumb_bitmaps: HashMap::new(),
             thumb_wants: Vec::new(),
             thumb_progress: gallery_runtime::ThumbProgress::default(),
+            shelf_tilt: card_tilt::ShelfTilt::default(),
             search_rect: None,
             search_focused: false,
             search_hwnd: 0,
@@ -1858,7 +1853,7 @@ impl ManagerUiState {
             config_dirty_widgets: HashSet::new(),
             slider_tracks: HashMap::new(),
             sidebar_view: gallery::SidebarView::default(),
-            family_view: None,
+            shelf: gallery::ShelfState::default(),
             info_popover: None,
             disclosed: HashSet::new(),
             custom_categories: input.custom_categories.clone(),
@@ -1879,8 +1874,6 @@ impl ManagerUiState {
             restored_window_dip: (init_win_w, init_win_h),
             preferred_window_dip: (init_win_w, init_win_h),
             keyboard_scrolling: false,
-            gallery_hover_card: None,
-            hover_preview_ready: false,
         }
     }
 
@@ -1891,7 +1884,11 @@ impl ManagerUiState {
 
     /// 啟用狀態或視圖改變後重新排列側邊欄，選中列的底色跟著移到新位置。
     fn rebuild_sidebar(&mut self) {
-        self.sidebar = build_sidebar_layout(&self.widgets, self.sidebar_view);
+        let categories: Vec<String> = gallery_paint::shelf_category_rows(self)
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        self.sidebar = build_sidebar_layout(&self.widgets, self.sidebar_view, &categories);
         if self.active_tab >= MANAGER_FIRST_WIDGET_TAB {
             self.sidebar_widget_pill_y
                 .set(sidebar_widget_local_y(&self.sidebar, self.active_tab));
@@ -1914,11 +1911,13 @@ impl ManagerUiState {
         self.thumb_bitmaps.clear();
         self.thumb_wants.clear();
         self.thumb_progress.clear();
+        self.shelf_tilt.release();
     }
 
-    /// GPU 裝置遺失：舊裝置上的位圖全部作廢，已上傳的縮圖重新向宿主要（宿主從磁碟快取讀回）。
+    /// GPU 裝置遺失：舊裝置上的位圖全部作廢，已上傳的縮圖重新向宿主要。
     fn drop_gpu_thumbnails(&mut self) {
         self.thumb_bitmaps.clear();
+        self.shelf_tilt.renderer.release();
         let _ = self.thumbs.forget_uploaded();
     }
 
@@ -1969,14 +1968,15 @@ impl ManagerUiState {
         self.active_tab == MANAGER_TAB_GALLERY
             && matches!(
                 id,
-                HitId::GalleryAdd(..)
-                    | HitId::GalleryAddAnother(..)
+                HitId::ShelfCard(..)
+                    | HitId::ShelfAdd(..)
+                    | HitId::ShelfMode(..)
+                    | HitId::ShelfSize(..)
+                    | HitId::ShelfView(..)
                     | HitId::GallerySettings(_)
-                    | HitId::GalleryRemove(_)
+                    | HitId::RetryWidget(_)
                     | HitId::ReinstallWidget(_)
                     | HitId::WidgetUninstall(_)
-                    | HitId::FamilyViewBack
-                    | HitId::FamilyVariant(_)
                     | HitId::WelcomeDismiss
                     | HitId::RecoveryDismiss
                     | HitId::RecoveryOpenReports
@@ -2210,6 +2210,7 @@ impl ManagerUiState {
             active |= sp.step(dt, omega);
         }
         active |= self.thumb_progress.step_fades(now);
+        active |= self.shelf_tilt.deck.advance(now).animating;
         self.animating = active;
         active
     }
@@ -3499,6 +3500,7 @@ impl WindowRuntime<'_, '_> {
         self.sync_inline_field(hwnd);
         self.thumb_clock.frame_drawn();
         self.sync_uia();
+        self.ui.recheck_card_hover(Instant::now());
         self.ensure_anim_timer(hwnd);
     }
 
@@ -3578,8 +3580,8 @@ impl WindowRuntime<'_, '_> {
         let undo_layout = self.ui.undo_layout.take();
         let undo_banner = self.ui.undo_banner.take();
         let scenes = std::mem::take(&mut self.ui.scenes);
-        // 「+」的連按防護與目前的滑過狀態：重新整理後保留（否則連按兩下的第二下會再放一個）
-        let last_instance_add = self.ui.last_instance_add;
+        // 「加入」的連按防護與目前的滑過狀態：重新整理後保留（否則連按兩下的第二下會再放一個）
+        let last_instance_add = self.ui.last_instance_add.take();
         let hovered = self.ui.hovered.take();
         let font_links_expanded = self.ui.font_links_expanded;
         let collapsed = self.ui.collapsed;
@@ -3593,9 +3595,11 @@ impl WindowRuntime<'_, '_> {
         let window_active = self.ui.window_active;
         let query = std::mem::take(&mut self.ui.gallery_query);
         let sidebar_view = self.ui.sidebar_view;
-        let family_view = self.ui.family_view.take();
+        let shelf_state = std::mem::take(&mut self.ui.shelf);
         let mut thumbs = std::mem::take(&mut self.ui.thumbs);
         let mut bitmaps = std::mem::take(&mut self.ui.thumb_bitmaps);
+        let thumb_progress = std::mem::take(&mut self.ui.thumb_progress);
+        let shelf_tilt = std::mem::take(&mut self.ui.shelf_tilt);
         let (search_focused, search_hwnd, inline_hwnd, dpi_scale) = (
             self.ui.search_focused,
             self.ui.search_hwnd,
@@ -3647,10 +3651,12 @@ impl WindowRuntime<'_, '_> {
         self.ui.window_active = window_active;
         self.ui.gallery_query = query;
         self.ui.sidebar_view = sidebar_view;
-        self.ui.family_view = family_view;
+        self.ui.shelf = shelf_state;
         self.ui.rebuild_sidebar();
         self.ui.thumbs = thumbs;
         self.ui.thumb_bitmaps = bitmaps;
+        self.ui.thumb_progress = thumb_progress;
+        self.ui.shelf_tilt = shelf_tilt;
         self.ui.search_focused = search_focused;
         self.ui.search_hwnd = search_hwnd;
         self.ui.inline_hwnd = inline_hwnd;
@@ -4003,8 +4009,8 @@ impl WindowRuntime<'_, '_> {
             }
             HitId::NavTab(tab) => {
                 if tab == MANAGER_TAB_GALLERY {
-                    // 點「小工具庫」導覽列：返回清單（關閉家族檢視）
-                    self.ui.family_view = None;
+                    // 點「小工具」：回到全部類別的頂端
+                    self.ui.shelf.category = ia::SHELF_CATEGORY_ALL.to_string();
                     self.ui.content_scroll = SpringVal::new(0.0);
                     self.ui.animating = true;
                 }
@@ -4014,8 +4020,12 @@ impl WindowRuntime<'_, '_> {
             HitId::ToggleGroup(group) => {
                 self.ui.collapsed.toggle(group);
             }
-            HitId::GalleryAdd(..)
-            | HitId::GalleryAddAnother(..)
+            HitId::ShelfCategory(_)
+            | HitId::ShelfCard(..)
+            | HitId::ShelfAdd(..)
+            | HitId::ShelfMode(..)
+            | HitId::ShelfSize(..)
+            | HitId::ShelfView(..)
             | HitId::GallerySettings(_)
             | HitId::GalleryRemove(_)
             | HitId::GallerySearch => {
@@ -4379,9 +4389,7 @@ impl WindowRuntime<'_, '_> {
             | HitId::UndoCategoryDelete => {
                 live_changed = self.handle_category_click(hwnd, hit);
             }
-            HitId::FamilyOpen(_) | HitId::FamilyViewBack | HitId::FamilyVariant(_) => {
-                live_changed = self.handle_family_view_click(hwnd, hit);
-            }
+            HitId::FamilyVariant(variant_id) => self.open_variant(&variant_id),
             HitId::GlobalFont(_)
             | HitId::ImportFontFile
             | HitId::RemoveImportedFont(_)
@@ -4691,52 +4699,31 @@ impl WindowRuntime<'_, '_> {
         }
     }
 
-    /// 處理側邊欄家族列、家族檢視返回鍵與家族檢視款式膠囊的點擊。
-    ///
-    /// - [`HitId::FamilyOpen`]：開啟家族檢視（切到小工具庫頁）。
-    /// - [`HitId::FamilyViewBack`]：返回小工具庫清單（關閉家族檢視）。
-    /// - [`HitId::FamilyVariant`]：選擇款式——已安裝的款式直接開啟其個體檢視；
-    ///   未安裝的款式僅預選（安裝於「套件與診斷」完成）。
-    fn handle_family_view_click(&mut self, _hwnd: HWND, hit: HitId) -> bool {
-        match hit {
-            HitId::FamilyOpen(family_id) => {
-                self.ui.family_view = Some(FamilyViewSel {
-                    family_id,
-                    selected_variant: None,
-                });
-                self.switch_tab(MANAGER_TAB_GALLERY);
-                false
-            }
-            HitId::FamilyViewBack => {
-                self.ui.family_view = None;
-                self.ui.content_scroll = SpringVal::new(0.0);
-                self.ui.animating = true;
-                false
-            }
-            HitId::FamilyVariant(variant_id) => {
-                // 已安裝的款式：直接開啟該款式第一個實例的檢視
-                if let Some(w_idx) = self.ui.widgets.iter().position(|w| {
-                    deskkit_common::family::registry::variant_of_package(&w.instance_key)
-                        .is_some_and(|v| v.id == variant_id)
-                }) {
-                    self.ui.family_view = None;
-                    self.switch_tab(MANAGER_FIRST_WIDGET_TAB + w_idx);
-                    return false;
-                }
-                // 未安裝的款式：開啟家族檢視並預選該款式（可於「套件與診斷」安裝）。
-                // 單一小工具設定頁的款式膠囊也走此路徑：以該款式的家族建立家族檢視
-                if let Some(variant) = deskkit_common::family::registry::variant_by_id(&variant_id)
-                {
-                    self.ui.family_view = Some(FamilyViewSel {
-                        family_id: variant.family_id.to_string(),
-                        selected_variant: Some(variant_id.clone()),
-                    });
-                    self.switch_tab(MANAGER_TAB_GALLERY);
-                }
-                self.ui.animating = true;
-                false
-            }
-            _ => false,
+    /// 單一小工具設定頁的款式膠囊：已安裝的款式開啟它第一個實例的設定頁；
+    /// 其餘（整併後套件的其他模式）到展示架看這個模式的所有尺寸。
+    fn open_variant(&mut self, variant_id: &str) {
+        use deskkit_common::family::registry::{family_by_id, variant_by_id, variant_of_package};
+        if let Some(w) =
+            self.ui.widgets.iter().position(|w| {
+                variant_of_package(&w.instance_key).is_some_and(|v| v.id == variant_id)
+            })
+        {
+            self.switch_tab(MANAGER_FIRST_WIDGET_TAB + w);
+            return;
+        }
+        let Some(variant) = variant_by_id(variant_id) else {
+            return;
+        };
+        let category = family_by_id(variant.family_id)
+            .map_or(ia::SHELF_CATEGORY_ALL, |family| family.category_id);
+        self.open_shelf_category(&ia::shelf_category_of(category, &[]));
+        if let Some(w) = self
+            .ui
+            .widgets
+            .iter()
+            .position(|w| w.is_primary_instance() && w.manifest.widget.id == variant.package_id)
+        {
+            self.show_mode_sizes(w, variant_id);
         }
     }
 
@@ -5918,9 +5905,13 @@ pub fn show_manager_center(
                     let wait = match thumbs {
                         gallery_runtime::ThumbPump::Busy => 0,
                         _ if desktop_busy || runtime.ui.animating => 8,
-                        gallery_runtime::ThumbPump::Waiting => gallery_runtime::THUMB_POLL_WAIT_MS,
-                        // 閒置等待（`FP-11`）：只等到宿主的下一個期限或需要輪詢的狀態
-                        gallery_runtime::ThumbPump::Idle => runtime.idle_wait_ms(),
+                        gallery_runtime::ThumbPump::Waiting => {
+                            runtime.ui.thumb_progress.poll_wait_ms(Instant::now())
+                        }
+                        // 閒置等待（`FP-11`）：只等到宿主的下一個期限、需要輪詢的狀態或下一次預覽更新
+                        gallery_runtime::ThumbPump::Idle => {
+                            runtime.idle_wait_ms().min(runtime.refresh_wait_ms())
+                        }
                     };
                     (false, wait)
                 }
@@ -5939,8 +5930,6 @@ pub fn show_manager_center(
                 runtime.timer_running = false;
             }
             let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
-            let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-            runtime.ui.hover_preview_ready = false;
             // 同意面板開著就關閉視窗 = 取消安裝（宿主丟棄待安裝工作）
             // 匯入工作表開著就關閉視窗 = 取消匯入
             runtime.close_import_sheet(ManagerImportChoice::Cancel);
@@ -6056,8 +6045,14 @@ pub struct ManagerPreviewOverlay {
     pub undo_font_family: Option<String>,
     /// 預覽自訂管理中心視窗大小（DIP `(寬, 高)`；`None` 採用 `input.window_size_dip` 或預設 820×580，對應 B1）
     pub window_size_dip: Option<(f32, f32)>,
-    /// 預覽小工具庫懸停放大預覽彈層 `(widget_id, size)`（對應 B2）
-    pub hover_gallery_preview: Option<(String, WidgetSize)>,
+    /// 展示架選中的類別（空字串為全部；見側邊欄「小工具庫」）
+    pub shelf_category: String,
+    /// 展示架以「尺寸展開」顯示的 `(套件 ID, 模式)`；其餘維持預設的「並排比較」
+    pub shelf_sizes_of: Vec<(String, String)>,
+    /// 「並排比較」的尺寸（`None` 為預設的中型 4×2）
+    pub shelf_compare_size: Option<WidgetSize>,
+    /// 滑鼠停在展示架第一個區塊的第 n 張卡片上
+    pub hover_shelf_card: Option<usize>,
     /// 預覽縮圖剛產生、在骨架佔位框上淡入到這個進度（0–1；`None` 為已完成，`FP-15`）
     pub thumb_fade: Option<f32>,
     /// 預覽「情境」群組（`R-27`）：宿主回報的清單、匯入工作表與訊息
@@ -6130,8 +6125,10 @@ fn preview_section_scroll(
 pub enum ManagerPreviewFocus {
     /// 側邊欄第 n 個分頁（0..3 為固定分頁，[`MANAGER_FIRST_WIDGET_TAB`] 起為小工具）
     Sidebar(usize),
-    /// 小工具庫第一個區塊的第 n 個縮圖
-    GalleryThumbnail(usize),
+    /// 展示架第一個區塊的第 n 個「加入」
+    ShelfAdd(usize),
+    /// 展示架第一個區塊的第 n 個膠囊（尺寸或模式）
+    ShelfPill(usize),
     /// 頁面上第一個開關
     FirstToggle,
     /// 頁面上第一個按鈕
@@ -6146,7 +6143,8 @@ impl ManagerPreviewFocus {
     const fn target(self) -> a11y::PreviewFocusTarget {
         match self {
             Self::Sidebar(n) => a11y::PreviewFocusTarget::Sidebar(n),
-            Self::GalleryThumbnail(n) => a11y::PreviewFocusTarget::GalleryThumbnail(n),
+            Self::ShelfAdd(n) => a11y::PreviewFocusTarget::ShelfAdd(n),
+            Self::ShelfPill(n) => a11y::PreviewFocusTarget::ShelfPill(n),
             Self::FirstToggle => a11y::PreviewFocusTarget::FirstToggle,
             Self::FirstButton => a11y::PreviewFocusTarget::FirstButton,
             Self::Segment(n) => a11y::PreviewFocusTarget::Segment(n),
@@ -6198,24 +6196,40 @@ fn apply_preview_notices(ui: &mut ManagerUiState, overlay: &ManagerPreviewOverla
     }
 }
 
-/// 預覽：滑鼠停在小工具庫某個尺寸的「加入」上（顯示放大預覽）。
-fn preview_hover_gallery(ui: &mut ManagerUiState, widget_id: &str, size: WidgetSize) {
-    let Some(w_idx) = ui
-        .widgets
-        .iter()
-        .position(|w| w.manifest.widget.id == widget_id)
-    else {
-        return;
-    };
-    if let Some(s_idx) = ui.widgets[w_idx]
-        .manifest
-        .widget
-        .sizes
-        .iter()
-        .position(|&s| s == size)
-    {
-        ui.hovered = Some(HitId::GalleryAdd(w_idx, s_idx));
-        ui.hover_preview_ready = true;
+/// 預覽：展示架的類別與每個套件的顯示方式。
+fn apply_preview_shelf(ui: &mut ManagerUiState, overlay: &ManagerPreviewOverlay) {
+    if !overlay.shelf_category.is_empty() {
+        ui.shelf.category.clone_from(&overlay.shelf_category);
+    }
+    for section in gallery_paint::shelf_sections(ui) {
+        let Some(entry) = ui.widgets.get(section.widget) else {
+            continue;
+        };
+        let package = entry.manifest.widget.id.clone();
+        let mut choice = section.choice;
+        let sizes_of = overlay.shelf_sizes_of.iter().find(|(id, _)| *id == package);
+        if let Some((_, mode)) = sizes_of {
+            choice.view = gallery::ShelfView::Sizes;
+            choice.mode = Some(mode.clone());
+        }
+        if let Some(size) = overlay.shelf_compare_size {
+            choice.size = size;
+        }
+        if sizes_of.is_some() || overlay.shelf_compare_size.is_some() {
+            ui.shelf.set_choice(&package, choice);
+        }
+    }
+    if let Some(n) = overlay.hover_shelf_card {
+        ui.hovered = gallery_paint::shelf_sections(ui)
+            .first()
+            .and_then(|section| {
+                let card = section.cards.get(n)?;
+                Some(HitId::ShelfCard(
+                    section.widget,
+                    card.mode.clone(),
+                    card.size,
+                ))
+            });
     }
 }
 
@@ -6235,6 +6249,7 @@ fn preview_ui_state(
         ui.collapsed.notify = false;
     }
     ui.gallery_query.clone_from(&overlay.gallery_query);
+    apply_preview_shelf(&mut ui, overlay);
     if overlay.sidebar_library {
         ui.sidebar_view = gallery::SidebarView::Library;
         ui.rebuild_sidebar();
@@ -6242,9 +6257,6 @@ fn preview_ui_state(
     ui.content_scroll = SpringVal::new(overlay.content_scroll.max(0.0));
     ui.thumb_progress.set_fade_override(overlay.thumb_fade);
     store_preview_thumbnails(&mut ui, overlay);
-    if let Some((widget_id, size)) = &overlay.hover_gallery_preview {
-        preview_hover_gallery(&mut ui, widget_id, *size);
-    }
     ui.busy_task.clone_from(&overlay.busy_task);
     apply_preview_notices(&mut ui, overlay);
     if overlay.pressed_install_button {
@@ -6960,8 +6972,6 @@ unsafe extern "system" fn manager_wndproc(
                 WM_ENTERSIZEMOVE => {
                     rt.resizing = true;
                     rt.shadow_dirty = false;
-                    let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-                    rt.ui.hover_preview_ready = false;
                     Some(LRESULT(0))
                 }
                 WM_EXITSIZEMOVE => {
@@ -7031,21 +7041,7 @@ unsafe extern "system" fn manager_wndproc(
                     let _ = (rt.on_event)(ManagerHostEvent::DesktopTick);
                     Some(LRESULT(0))
                 }
-                WM_TIMER if wparam.0 == HOVER_PREVIEW_TIMER_ID => {
-                    let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-                    if rt.ui.window_active
-                        && matches!(rt.ui.hovered, Some(HitId::GalleryAdd(..)))
-                        && rt.ui.active_tab == MANAGER_TAB_GALLERY
-                        && rt.ui.consent.is_none()
-                    {
-                        rt.ui.hover_preview_ready = true;
-                        rt.redraw(hwnd);
-                    }
-                    Some(LRESULT(0))
-                }
                 WM_MOUSEWHEEL => {
-                    let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-                    rt.ui.hover_preview_ready = false;
                     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                     let delta = f32::from(((wparam.0 >> 16) & 0xFFFF) as i16);
                     let step = -(delta / 120.0) * 32.0;
@@ -7074,6 +7070,7 @@ unsafe extern "system" fn manager_wndproc(
                             let next = (rt.ui.content_scroll.target + step).clamp(0.0, max_ct);
                             rt.ui.content_scroll.set(next);
                         }
+                        let _ = rt.ui.end_card_hover(Instant::now());
                         rt.ui.animating = true;
                         rt.ui.last_frame = Instant::now();
                         rt.redraw(hwnd);
@@ -7098,51 +7095,30 @@ unsafe extern "system" fn manager_wndproc(
                     } else {
                         let new_hover = rt.ui.hit_at(dx, dy);
                         let press_changed = rt.ui.press.moved(new_hover.as_ref());
-                        if new_hover != rt.ui.hovered || press_changed {
-                            if new_hover != rt.ui.hovered {
-                                let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-                                rt.ui.hover_preview_ready = false;
-                                if let Some(HitId::GalleryAdd(w_idx, s_idx)) = new_hover {
-                                    let is_compact = rt
-                                        .ui
-                                        .widgets
-                                        .get(w_idx)
-                                        .and_then(|e| e.manifest.widget.sizes.get(s_idx))
-                                        .is_some_and(|s| {
-                                            matches!(
-                                                s,
-                                                WidgetSize::Small2x2 | WidgetSize::Medium4x2
-                                            )
-                                        });
-                                    if is_compact {
-                                        let _ = SetTimer(
-                                            Some(hwnd),
-                                            HOVER_PREVIEW_TIMER_ID,
-                                            HOVER_PREVIEW_DWELL_MS,
-                                            None,
-                                        );
-                                    }
-                                }
-                            }
+                        let at = (dx, dy);
+                        let outline =
+                            rt.ui
+                                .point_shelf_card(new_hover.as_ref(), at, Instant::now());
+                        if new_hover != rt.ui.hovered || press_changed || outline {
                             rt.ui.hovered = new_hover;
                             rt.redraw(hwnd);
+                        } else if rt.ui.animating && !rt.timer_running {
+                            // 傾斜由計時器逐格重畫，不隨每則滑鼠訊息重畫
+                            rt.ensure_anim_timer(hwnd);
                         }
                     }
                     Some(LRESULT(0))
                 }
                 WM_MOUSELEAVE => {
                     rt.tracking_mouse = false;
-                    let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-                    let had_hover = rt.ui.hovered.take().is_some()
-                        || std::mem::take(&mut rt.ui.hover_preview_ready);
-                    if had_hover {
+                    let outline = rt.ui.end_card_hover(Instant::now());
+                    let had_hover = rt.ui.hovered.take().is_some();
+                    if had_hover || outline {
                         rt.redraw(hwnd);
                     }
                     Some(LRESULT(0))
                 }
                 WM_LBUTTONDOWN => {
-                    let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-                    rt.ui.hover_preview_ready = false;
                     let (dx, dy) = lparam_to_dip(lparam, rt.dpi_scale);
                     // 滑鼠操作：隱藏焦點環，焦點移到按下的控制項
                     rt.focus_from_pointer(dx, dy);
@@ -7230,12 +7206,8 @@ unsafe extern "system" fn manager_wndproc(
                     .handle_inline_message(hwnd, msg, wparam, lparam)
                     .or_else(|| rt.handle_search_message(hwnd, msg, wparam, lparam)),
                 WM_ACTIVATE => {
-                    // 視窗離開前景時隱藏焦點環與 Quick Look 浮層，回到前景時再出現
+                    // 視窗離開前景時隱藏焦點環，回到前景時再出現
                     let active = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(0) != WA_INACTIVE;
-                    if !active {
-                        let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-                        rt.ui.hover_preview_ready = false;
-                    }
                     if active != rt.ui.window_active {
                         rt.ui.window_active = active;
                         rt.redraw(hwnd);
@@ -7326,7 +7298,6 @@ unsafe fn paint_manager_window(
     ui.slider_tracks.clear();
     ui.floating_toast_rect = None;
     ui.caption_pill_rect = None;
-    ui.gallery_hover_card = None;
     ui.material = material;
     let palette = ui
         .hc_palette
@@ -7614,6 +7585,8 @@ unsafe fn paint_manager_window(
                 )?;
             }
         }
+        let shelf_rows = gallery_paint::shelf_category_rows(ui);
+        let shelf_category = gallery_paint::active_shelf_category(ui).id;
         for (row, local_y) in &ui.sidebar.rows {
             let y = list_top + *local_y - ui.sidebar_scroll.current;
             if y + SIDEBAR_ROW_H < list_top || y > list_bottom {
@@ -7621,56 +7594,23 @@ unsafe fn paint_manager_window(
             }
             let i = match row {
                 gallery::SidebarRow::Widget(i) => *i,
-                gallery::SidebarRow::Family(family_id) => {
-                    // 家族列（「小工具庫」視圖）：家族名＋已安裝實例數；點擊 → 家族檢視
-                    let family = deskkit_common::family::registry::family_by_id(family_id)
-                        .unwrap_or(&deskkit_common::family::registry::FAMILY_OTHER);
-                    let count = family_widget_count(&ui.widgets, family_id);
-                    let family_row = D2D_RECT_F {
+                gallery::SidebarRow::Category(id) => {
+                    let Some(category) = shelf_rows.iter().find(|c| c.id == *id) else {
+                        continue;
+                    };
+                    let rect = D2D_RECT_F {
                         left: pill_left,
                         top: y,
                         right: pill_right,
                         bottom: y + SIDEBAR_ROW_H,
                     };
-                    if ui.hovered.as_ref() == Some(&HitId::FamilyOpen(family_id.clone())) {
-                        paint_row_hover_capsule(ctx, family_row, colors)?;
-                    }
-                    draw_ui_text(
-                        ctx,
-                        dwrite,
-                        family.name,
-                        13.0,
-                        400,
-                        D2D_RECT_F {
-                            left: 18.0,
-                            top: y,
-                            right: pill_right - 26.0,
-                            bottom: y + SIDEBAR_ROW_H,
-                        },
-                        colors.text_primary,
-                        0,
+                    let hit = HitId::ShelfCategory(id.clone());
+                    let selected = ui.active_tab == MANAGER_TAB_GALLERY && shelf_category == *id;
+                    let hovered = ui.hovered.as_ref() == Some(&hit);
+                    paint_sidebar_category_row(
+                        ctx, dwrite, category, rect, selected, hovered, colors,
                     )?;
-                    if count > 0 {
-                        draw_ui_text(
-                            ctx,
-                            dwrite,
-                            &count.to_string(),
-                            11.0,
-                            400,
-                            D2D_RECT_F {
-                                left: pill_right - 24.0,
-                                top: y,
-                                right: pill_right - 6.0,
-                                bottom: y + SIDEBAR_ROW_H,
-                            },
-                            colors.text_muted,
-                            0,
-                        )?;
-                    }
-                    ui.hits.push(HitZone {
-                        id: HitId::FamilyOpen(family_id.clone()),
-                        rect: family_row,
-                    });
+                    ui.hits.push(HitZone { id: hit, rect });
                     continue;
                 }
             };
@@ -7858,8 +7798,6 @@ unsafe fn paint_manager_window(
             compute_max_content_scroll(ui),
             colors,
         )?;
-        // 小工具庫縮圖懸停／聚焦放大預覽彈層（繪於捲動裁切之外、浮動復原膠囊之下，對應 B2）
-        gallery_paint::paint_gallery_hover_preview(ctx, gpu, ui, colors)?;
         // 浮動底部狀態／復原膠囊（位於捲動裁切之外：無論捲動深度皆即時可見且點擊優先於底層卡片，對應 P0-1）
         if use_floating_toast(ui) {
             paint_floating_undo_toast(
@@ -7907,6 +7845,91 @@ unsafe fn paint_manager_window(
         a11y::refresh(ui);
         focus_ring::paint_focus_ring(ctx, colors, ui)?;
         Ok(())
+    }
+}
+
+/// 側邊欄的類別列：色點（「全部」為四格、未分類為空心圓）與名稱；選中時為淡底與粗字
+/// （上方的「小工具」才是選中的頁面，兩者深淺分開），高對比時為實心強調色。
+unsafe fn paint_sidebar_category_row(
+    ctx: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    category: &ia::ShelfCategoryRow,
+    row: D2D_RECT_F,
+    selected: bool,
+    hovered: bool,
+    colors: &ManagerColors,
+) -> Result<(), RenderError> {
+    let inverted = selected && colors.high_contrast;
+    let fg = if inverted {
+        colors.selected_text
+    } else {
+        colors.text_primary
+    };
+    let mark = match category.hue {
+        Some(hue) if !colors.high_contrast => hsl_to_rgba(f32::from(hue), 0.78, 0.56, 1.0),
+        Some(_) => fg,
+        None if colors.high_contrast => fg,
+        None => colors.text_secondary,
+    };
+    let (cx, cy) = (28.0, f32::midpoint(row.top, row.bottom));
+    // SAFETY: 呼叫端保證位於有效的 `BeginDraw`/`EndDraw` 繪製區間。
+    unsafe {
+        if selected {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: row,
+                radiusX: SIDEBAR_PILL_RADIUS,
+                radiusY: SIDEBAR_PILL_RADIUS,
+            };
+            let fill = if inverted {
+                colors.accent
+            } else {
+                colors.seg_track
+            };
+            ctx.FillRoundedRectangle(&raw const rr, &solid(ctx, fill)?);
+        } else if hovered {
+            paint_row_hover_capsule(ctx, row, colors)?;
+        }
+        let brush = solid(ctx, mark)?;
+        if category.id == ia::SHELF_CATEGORY_ALL {
+            for (dx, dy) in [(-5.0, -5.0), (1.0, -5.0), (-5.0, 1.0), (1.0, 1.0)] {
+                let tile = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx + dx,
+                        top: cy + dy,
+                        right: cx + dx + 4.0,
+                        bottom: cy + dy + 4.0,
+                    },
+                    radiusX: 1.2,
+                    radiusY: 1.2,
+                };
+                ctx.FillRoundedRectangle(&raw const tile, &brush);
+            }
+        } else {
+            let dot = D2D1_ELLIPSE {
+                point: Vector2 { X: cx, Y: cy },
+                radiusX: 4.0,
+                radiusY: 4.0,
+            };
+            if category.hue.is_some() {
+                ctx.FillEllipse(&raw const dot, &brush);
+            } else {
+                ctx.DrawEllipse(&raw const dot, &brush, 1.3, None);
+            }
+        }
+        draw_ui_text(
+            ctx,
+            dwrite,
+            &category.name,
+            13.0,
+            if selected { 600 } else { 400 },
+            D2D_RECT_F {
+                left: 46.0,
+                right: row.right - 8.0,
+                ..row
+            },
+            fg,
+            0,
+        )
     }
 }
 
@@ -8158,7 +8181,7 @@ fn caption_button_colors(
 }
 
 /// 捲動時承托視窗三鍵的膠囊：100% 不透明底（集中 token `sheet_bg`）杜絕底層透字，
-/// D2D 高斯模糊軟陰影＋均勻髮絲邊框（與 Quick Look 預覽同一語彙）取代
+/// D2D 高斯模糊軟陰影＋均勻髮絲邊框取代
 /// 未模糊黑矩形；高對比為實心底色。
 ///
 /// # Safety
@@ -8357,7 +8380,7 @@ unsafe fn paint_floating_undo_toast(
             radiusY: radius,
         };
         if !colors.high_contrast {
-            // D2D 高斯模糊軟陰影（與 Quick Look 預覽同一畫法）取代未模糊黑矩形
+            // D2D 高斯模糊軟陰影取代未模糊黑矩形
             let max_alpha = if dark_ui { 0.30 } else { 0.14 };
             if !draw_gaussian_shadow(ctx, &rr, 8.0, max_alpha, 4.0) {
                 for (spread, alpha) in smooth_shadow_layers(12.0, max_alpha, 12) {
@@ -8454,12 +8477,11 @@ fn press_overlay_radius(id: &HitId, rect: D2D_RECT_F) -> f32 {
         | HitId::ConfigChoice(_, _, _) => CONTROL_H * 0.5,
         // 数字進位器的小方钮
         HitId::ConfigNumberDec(_, _) | HitId::ConfigNumberInc(_, _) => 5.0,
-        // 加入小工具的縮圖卡：與桌面卡片同比例縮小的圓角
-        HitId::GalleryAdd(_, _) | HitId::GalleryAddAnother(_, _) => {
-            deskkit_common::CARD_CORNER_RADIUS_DIP * gallery::THUMB_SCALE
-        }
+        // 展示架的卡片：與桌面卡片同比例縮小的圓角
+        HitId::ShelfCard(..) => deskkit_common::CARD_CORNER_RADIUS_DIP * gallery::THUMB_SCALE,
         // 側邊欄分組模式切換與標題列「ⓘ」：小型膠囊／圓角方鈕
-        HitId::SidebarView(_) | HitId::WidgetInfoToggle(_) => 6.0,
+        HitId::SidebarView(_) | HitId::ShelfView(..) | HitId::WidgetInfoToggle(_) => 6.0,
+        HitId::ShelfCategory(_) => SIDEBAR_PILL_RADIUS,
         // 列級開關與導覽頁签：列是寬矩形，按下態是圍繞控制項的小圓角矩形
         HitId::WidgetEnabledToggle(_)
         | HitId::ConfigBool(_, _)
@@ -9387,7 +9409,7 @@ unsafe fn paint_welcome_card(
 ) -> Result<f32, RenderError> {
     // 說明在逗號處明確換行：步驟方塊較窄，交給自動換行會把「字型」「桌面」這類詞拆到兩行
     const STEPS: [(&str, &str, &str); 3] = [
-        ("1", "加入小工具", "點選下方任一尺寸\n立即放上桌面"),
+        ("1", "加入小工具", "在下方挑選樣式\n按「加入」放上桌面"),
         ("2", "拖移調整", "直接拖曳卡片位置\n自動避開桌面圖示"),
         ("3", "右鍵設定", "隨時切換尺寸\n自訂色調與字型"),
     ];
@@ -10015,7 +10037,7 @@ unsafe fn paint_empty_state_card(page: &PageCtx<'_>, y: f32) -> Result<f32, Rend
         draw_ui_text(
             page.ctx,
             page.dwrite(),
-            "在下方小工具庫挑選卡片與尺寸，按一下即可加入桌面。",
+            "在下方挑選樣式與尺寸，按「加入」就會放到桌面。",
             12.0,
             400,
             D2D_RECT_F {
@@ -11078,7 +11100,7 @@ unsafe fn paint_tab_widget_detail(
         y = gallery_paint::paint_detail_preview(page, ui, w_idx, y)? + GROUP_GAP;
 
         // 家族款式膠囊列（第一層）：所屬家族有多個款式時並列顯示，點擊跳轉到該款式
-        // （已安裝 → 開啟其個體檢視；未安裝 → 開啟家族檢視並預選）。單一款式家族不顯示
+        // （已安裝 → 開啟其個體檢視；整併後套件的其他模式 → 展示架看這個模式）。單一款式家族不顯示
         {
             let mut pills: Vec<gallery_paint::CategoryPillSpec> = Vec::new();
             if let Some((family, _)) =
@@ -15816,7 +15838,7 @@ default = "true"
     }
 
     /// 管理中心測試用的空輸入（無小工具、預設外觀設定）。
-    fn manager_input_stub() -> ManagerCenterInput {
+    pub(super) fn manager_input_stub() -> ManagerCenterInput {
         ManagerCenterInput {
             theme: ThemeMode::Dark,
             theme_follows_system: false,
@@ -16056,7 +16078,7 @@ default = "true"
             press_overlay_radius(&HitId::GallerySearch, row),
             gallery_paint::SEARCH_RADIUS
         );
-        // 家族檢視款式 pill：與自繪 pill 同半徑
+        // 款式膠囊：與自繪 pill 同半徑
         assert_eq!(
             press_overlay_radius(&HitId::FamilyVariant("gpu".to_string()), row),
             gallery_paint::CAT_PILL_RADIUS
@@ -16092,7 +16114,7 @@ default = "true"
         );
         // 縮圖卡：與桌面卡片同比例縮小的圓角
         assert_eq!(
-            press_overlay_radius(&HitId::GalleryAdd(0, 0), row),
+            press_overlay_radius(&HitId::ShelfCard(0, None, WidgetSize::Small2x2), row),
             deskkit_common::CARD_CORNER_RADIUS_DIP * gallery::THUMB_SCALE
         );
     }

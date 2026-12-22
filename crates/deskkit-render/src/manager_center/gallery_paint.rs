@@ -1,40 +1,42 @@
-//! 小工具庫分頁與設定頁預覽的 Direct2D 繪製（版面計算在 [`super::gallery`]）。
+//! 展示架（小工具庫分頁）與設定頁預覽的 Direct2D 繪製（版面計算在 [`super::gallery`]）。
 //!
 //! - 頁首（標題、狀態訊息與搜尋欄）固定不捲動，下方的清單捲動並裁在搜尋欄下緣。
-//! - 每個套件一個區塊：圖示、名稱、一句說明、「設定…」與（已在桌面時）「從桌面移除」，
-//!   下方是每個支援尺寸的實際縮圖（宿主以獨立沙盒實例離屏渲染）；縮圖完成前畫骨架佔位框。
-//! - 已在桌面的尺寸：強調色外框、右上角勾選徽章與強調色的尺寸名稱（不只靠顏色）。
+//! - 每個套件一個區塊：圖示、名稱、一句說明與「設定…」；有多個模式時另有一列膠囊與顯示方式切換鈕
+//!   （「並排比較」選尺寸、「尺寸展開」選模式）。
+//! - 每張卡片是實際的縮圖（宿主以獨立沙盒實例離屏渲染），下方是名稱、「+ 加入」與「桌面 N 個」；
+//!   縮圖完成前畫骨架佔位框。只有「+ 加入」會改變桌面，點卡片本身不會。
 
 #![allow(unsafe_code)]
 
 use std::time::Instant;
 
 use deskkit_common::{
-    CARD_CORNER_RADIUS_DIP, ColorRgba, ThemeMode, WidgetSize,
-    family::registry::{FAMILY_OTHER, family_by_id},
-    hsl_to_rgba, resolve_category_descriptor,
+    CARD_CORNER_RADIUS_DIP, ColorRgba, ThemeMode, WidgetSize, hsl_to_rgba,
+    resolve_category_descriptor,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1,
-    D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT, ID2D1Bitmap1,
-    ID2D1DeviceContext,
+    D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1Bitmap1, ID2D1DeviceContext,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::Vector2;
 
 use super::a11y::InfoZone;
+use super::card_tilt::{CardPlace, CardPose, ShelfCardId, draw_static_emphasis};
 use super::gallery::{
-    self, GalleryItem, GalleryLayout, THUMB_LABEL_GAP, THUMB_LABEL_H, THUMB_SCALE, ThumbKey,
-    ThumbLookup, ThumbState,
+    self, ShelfBlock, ShelfCard, ShelfCell, ShelfChoice, ShelfItem, ShelfLayout, ShelfMatch,
+    ShelfPackage, ShelfView, THUMB_LABEL_GAP, THUMB_LABEL_H, THUMB_SCALE, ThumbKey, ThumbLookup,
+    ThumbState,
 };
+use super::ia;
 use super::{
     ButtonKind, CARD_PAD, GROUP_GAP, HitId, HitZone, MANAGER_TAB_GALLERY, ManagerColors,
-    ManagerUiState, ManagerWidgetEntry, PageCtx, SYS_NAV_LABELS, draw_ui_paragraph, draw_ui_text,
-    draw_widget_badge, measure_ui_text, no_widget_enabled, paint_empty_state_card,
-    paint_recovery_card, paint_welcome_card, solid, stroke_inset_rounded,
+    ManagerUiState, ManagerWidgetEntry, PageCtx, SYS_NAV_LABELS, ThumbnailSample, button_width,
+    draw_ui_paragraph, draw_ui_text, draw_widget_badge, measure_ui_text, no_widget_enabled,
+    paint_empty_state_card, paint_recovery_card, paint_welcome_card, solid, stroke_inset_rounded,
 };
 use crate::RenderError;
 use crate::focus::FocusRect;
@@ -68,16 +70,6 @@ const LIST_OFFSET: f32 = SEARCH_OFFSET + SEARCH_H + 10.0;
 pub const GALLERY_LIST_TOP: f32 = 8.0 + LIST_OFFSET;
 /// 清單頂端與第一個項目之間的距離。
 const LIST_LEAD: f32 = 4.0;
-/// 家族檢視各區段（返回列、標題、款式膠囊、款式區塊）之間的垂直間距（DIP）。
-const FAM_SECTION_GAP: f32 = 12.0;
-/// 家族檢視家族標題列高度（DIP）。
-const FAM_TITLE_H: f32 = 24.0;
-/// 家族檢視款式區塊標題列高度（DIP）。
-const FAM_VAR_HEADER_H: f32 = 28.0;
-/// 家族檢視單一已安裝個體列高度（DIP）。
-const FAM_INST_ROW_H: f32 = 30.0;
-/// 家族檢視提示文字列高度（DIP）。
-const FAM_HINT_H: f32 = 20.0;
 /// 搜尋欄的無障礙識別碼（焦點模型與原生欄位同步用）。
 pub const SEARCH_KEY: &str = "gallery:search";
 
@@ -141,6 +133,7 @@ pub fn thumb_key(
         widget_id: entry.manifest.widget.id.clone(),
         instance: entry.instance_key.clone(),
         size,
+        mode: mode.map(str::to_string),
         look: gallery::look_signature_with_font(
             ui.theme,
             tone,
@@ -195,11 +188,6 @@ pub fn search_text_rect(field: FocusRect, text_h: f32) -> FocusRect {
         field.right - SEARCH_TEXT_INSET_RIGHT,
         top + text_h.min(field.height()),
     )
-}
-
-/// 縮圖卡片的圓角（與桌面卡片同比例縮小）。
-fn thumb_radius() -> f32 {
-    CARD_CORNER_RADIUS_DIP * THUMB_SCALE
 }
 
 /// 以 `center` 為圓心、半徑 `r` 的圓。
@@ -264,16 +252,19 @@ fn bitmap_for(
     Some(bmp)
 }
 
-/// 畫一張縮圖（含佔位、失敗與舊縮圖暫代）；`card` 為縮圖卡片（不含陰影）。
+/// 畫一張卡片的縮圖（含佔位、失敗與舊縮圖暫代）；`card` 為縮圖卡片（不含陰影），`display_scale` 為它
+/// 相對於桌面實際大小的比例。展示架與設定頁預覽的卡片都只由這裡繪製。
 ///
 /// 剛產生的縮圖在骨架佔位框上以約 150 ms 淡入（`FP-15`）；骨架的示意條同時以 `1 - 不透明度` 淡出，
-/// 不會從半透明的縮圖底下透出來。舊縮圖暫代時直接換上，不閃爍。
+/// 不會從半透明的縮圖底下透出來。舊縮圖暫代時直接換上，不閃爍。`tilt` 為展示架的卡片身分，滑過時依它
+/// 傾斜或加上靜態外框（`T2.3`）；設定頁預覽沒有。
 unsafe fn draw_thumbnail(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
     key: &ThumbKey,
     card: FocusRect,
     display_scale: f32,
+    tilt: Option<&ShelfCardId>,
 ) -> Result<(), RenderError> {
     let (image_key, outset, failed) = match ui.thumbs.lookup(key) {
         ThumbLookup::Exact(ThumbState::Ready(img)) => (Some(key.clone()), img.outset_dip, None),
@@ -292,19 +283,20 @@ unsafe fn draw_thumbnail(
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
         if opacity < 1.0 {
-            draw_thumb_skeleton(page, card, failed.is_some(), 1.0 - opacity)?;
+            // 骨架與桌面卡片同形：圓角依顯示比例縮小
+            let radius = CARD_CORNER_RADIUS_DIP * display_scale;
+            draw_thumb_skeleton(page, card, radius, failed.is_some(), 1.0 - opacity)?;
         }
         if let Some(bmp) = bitmap {
             // 快取的陰影外擴以縮圖比例記錄；以其他比例顯示（設定頁預覽）時等比換算
-            let dest = rect(card.inflate(outset * display_scale / THUMB_SCALE));
-            page.ctx.DrawBitmap(
-                &bmp,
-                Some(&raw const dest),
-                opacity,
-                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                None,
-                None,
-            );
+            let place = CardPlace {
+                card: rect(card),
+                outset: outset * display_scale / THUMB_SCALE,
+                radius: CARD_CORNER_RADIUS_DIP * display_scale,
+            };
+            let pose = tilt.map_or(CardPose::FLAT, |id| ui.shelf_tilt.deck.pose(id));
+            let renderer = &mut ui.shelf_tilt.renderer;
+            renderer.draw(page.ctx, &bmp, &place, pose, opacity)?;
         } else if failed.is_some() {
             draw_ui_text(
                 page.ctx,
@@ -317,6 +309,19 @@ unsafe fn draw_thumbnail(
                 1,
             )?;
         }
+        if tilt.is_some_and(|id| ui.shelf_tilt.deck.emphasized(id)) {
+            let place = CardPlace {
+                card: rect(card),
+                outset: 0.0,
+                radius: CARD_CORNER_RADIUS_DIP * display_scale,
+            };
+            let color = if page.colors.high_contrast {
+                page.colors.accent
+            } else {
+                page.colors.accent_ui
+            };
+            draw_static_emphasis(page.ctx, &place, color)?;
+        }
     }
     Ok(())
 }
@@ -326,12 +331,12 @@ unsafe fn draw_thumbnail(
 unsafe fn draw_thumb_skeleton(
     page: &PageCtx<'_>,
     card: FocusRect,
+    radius: f32,
     failed: bool,
     bars_alpha: f32,
 ) -> Result<(), RenderError> {
     let ctx = page.ctx;
     let colors = page.colors;
-    let radius = thumb_radius();
     let rr = D2D1_ROUNDED_RECT {
         rect: rect(card),
         radiusX: radius,
@@ -384,232 +389,250 @@ fn skeleton_bars(card: FocusRect) -> [(f32, f32, f32, f32); 2] {
     ]
 }
 
-/// 縮圖上的徽章：已在桌面的勾選（只有其他實例用這個尺寸時淡化）、尚未加入時滑過的「加入」、
-/// 已在桌面時的「再放一個」（`FP-30`）。
-unsafe fn draw_cell_badges(
-    page: &PageCtx<'_>,
+/// 展示架上一個套件這一幀要排的內容。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShelfSection {
+    /// `ui.widgets` 的索引（套件的第一個實例）
+    pub widget: usize,
+    /// 可切換的模式
+    pub modes: Vec<(String, String)>,
+    /// 目前的顯示方式
+    pub choice: ShelfChoice,
+    /// 要排出的卡片（載入失敗時為空：改顯示原因）
+    pub cards: Vec<ShelfCard>,
+}
+
+/// 目前生效的類別：搜尋時找全部；選中的自訂類別已刪除時回到全部。
+pub fn active_shelf_category(ui: &ManagerUiState) -> ia::ShelfCategoryRow {
+    let rows = shelf_category_rows(ui);
+    let searching = !gallery::query_terms(&ui.gallery_query).is_empty();
+    rows.iter()
+        .find(|row| !searching && row.id == ui.shelf.category)
+        .or_else(|| rows.first())
+        .cloned()
+        .unwrap_or(ia::ShelfCategoryRow {
+            id: ia::SHELF_CATEGORY_ALL.to_string(),
+            name: String::new(),
+            hue: None,
+        })
+}
+
+/// 側邊欄列出的類別（有未分類的套件時才有「未分類」）。
+pub fn shelf_category_rows(ui: &ManagerUiState) -> Vec<ia::ShelfCategoryRow> {
+    let has_other = ui.gallery_order.iter().any(|&w| {
+        ui.widgets.get(w).is_some_and(|e| {
+            ia::shelf_category_of(&e.category_id, &ui.custom_categories)
+                == deskkit_common::CATEGORY_OTHER
+        })
+    });
+    ia::shelf_categories(&ui.custom_categories, has_other)
+}
+
+/// 第 `w` 個小工具對目前搜尋的比對結果（沒有搜尋時為整個套件符合）。
+fn search_match(
     ui: &ManagerUiState,
     entry: &ManagerWidgetEntry,
-    card: FocusRect,
-    size: WidgetSize,
-    hovered: bool,
-    show_another: bool,
-) -> Result<(), RenderError> {
-    let on_desktop = entry.enabled && entry.selected_size == size;
-    // 只有其他實例用這個尺寸時也打勾（淡化），與標題的「桌面上 N 個」一致
-    let copy_on_size = !on_desktop
-        && ui.widgets.iter().any(|e| {
-            e.enabled && e.selected_size == size && e.manifest.widget.id == entry.manifest.widget.id
-        });
-    // SAFETY: 呼叫端保證位於有效繪製階段。
-    unsafe {
-        if copy_on_size {
-            draw_on_desktop_mark(page, card, true)?;
-            if hovered {
-                draw_add_badge(page, card)?;
-            }
-        } else if on_desktop {
-            draw_on_desktop_mark(page, card, entry.safe_mode_paused)?;
-            if show_another {
-                draw_add_badge_at(page, another_badge_center(card), 0.88)?;
-            }
-        } else if hovered {
-            draw_add_badge(page, card)?;
-        }
-    }
-    Ok(())
+    modes: &[(String, String)],
+) -> Option<ShelfMatch> {
+    let category = resolve_category_descriptor(&entry.category_id, &ui.custom_categories).name;
+    gallery::match_shelf_package(
+        &gallery::query_terms(&ui.gallery_query),
+        &ShelfPackage {
+            id: &entry.manifest.widget.id,
+            name: &entry.manifest.widget.name,
+            description: &entry.manifest.widget.description,
+            category: &category,
+            modes,
+        },
+    )
 }
 
-/// 「再放一個」徽章的點擊範圍：以徽章圓心為中心 24×24 DIP（比徽章大，容易按中）。
-fn add_badge_hit_rect(card: FocusRect) -> D2D_RECT_F {
-    let c = another_badge_center(card);
-    D2D_RECT_F {
-        left: c.X - 12.0,
-        top: c.Y - 12.0,
-        right: c.X + 12.0,
-        bottom: c.Y + 12.0,
-    }
+/// 展示架上第 `w` 個小工具的區塊內容；不符合目前搜尋時為 `None`。
+pub fn shelf_section(ui: &ManagerUiState, w: usize) -> Option<ShelfSection> {
+    let entry = ui.widgets.get(w)?;
+    let widget = &entry.manifest.widget;
+    let modes = gallery::shelf_modes(&entry.manifest);
+    let found = search_match(ui, entry, &modes)?;
+    let current = gallery::instance_mode(&entry.manifest, &entry.config_values);
+    let choice = ui.shelf.choice(
+        &widget.id,
+        &modes,
+        &widget.sizes,
+        current.as_deref(),
+        Some(&found),
+    );
+    let cards = if entry.load_failed {
+        Vec::new()
+    } else {
+        choice.cards(&modes, &widget.sizes)
+    };
+    Some(ShelfSection {
+        widget: w,
+        modes,
+        choice,
+        cards,
+    })
 }
 
-/// 已在桌面的尺寸：右上角的勾選徽章。
-///
-/// `dimmed`：安全模式暫停中（已選用此尺寸但目前不在桌面上）——勾選徽章以 40% 不透明度顯示。
-unsafe fn draw_on_desktop_mark(
-    page: &PageCtx<'_>,
-    card: FocusRect,
-    dimmed: bool,
-) -> Result<(), RenderError> {
-    let ctx = page.ctx;
-    let colors = page.colors;
-    let alpha = if dimmed { 0.4 } else { 1.0 };
-    let fade = |c: ColorRgba| ColorRgba::new(c.r, c.g, c.b, c.a * alpha);
-    // 只畫勾選徽章（加上強調色的尺寸名稱）：外框留給鍵盤焦點環，兩者才不會混淆
-    // SAFETY: 呼叫端保證位於有效繪製階段。
-    unsafe {
-        let accent = solid(ctx, fade(colors.accent))?;
-        // 跨在卡片右上角上（與「加入」徽章同一套位置），不蓋住縮圖裡的文字；
-        // 外圈以卡片底色描邊，與焦點環或縮圖邊緣交會時仍清楚分開
-        let center = Vector2 {
-            X: card.right - 1.0,
-            Y: card.top + 1.0,
-        };
-        let back = solid(ctx, colors.card_bg_opaque())?;
-        let outer = circle(center, 8.8);
-        ctx.FillEllipse(&raw const outer, &back);
-        let inner = circle(center, 7.0);
-        ctx.FillEllipse(&raw const inner, &accent);
-        let glyph = solid(ctx, fade(colors.accent_text))?;
-        ctx.DrawLine(
-            Vector2 {
-                X: center.X - 3.2,
-                Y: center.Y + 0.2,
-            },
-            Vector2 {
-                X: center.X - 0.8,
-                Y: center.Y + 2.5,
-            },
-            &glyph,
-            1.7,
-            page.stroke,
-        );
-        ctx.DrawLine(
-            Vector2 {
-                X: center.X - 0.8,
-                Y: center.Y + 2.5,
-            },
-            Vector2 {
-                X: center.X + 3.4,
-                Y: center.Y - 2.4,
-            },
-            &glyph,
-            1.8,
-            page.stroke,
-        );
-    }
-    Ok(())
-}
-
-/// 滑鼠停在未加入的縮圖上：左上角的「加入」徽章（與 macOS 編輯小工具相同的提示）。
-unsafe fn draw_add_badge(page: &PageCtx<'_>, card: FocusRect) -> Result<(), RenderError> {
-    // SAFETY: 呼叫端保證位於有效繪製階段。
-    unsafe {
-        draw_add_badge_at(
-            page,
-            Vector2 {
-                X: card.left + 1.0,
-                Y: card.top + 1.0,
-            },
-            1.0,
-        )
-    }
-}
-
-/// 已在桌面的縮圖上「再放一個」的「+」圓心：與右上角的勾選徽章左右對稱、同樣跨在卡片角上，
-/// 畫在焦點環之上，外圈卡片底色描邊讓兩者清楚分開。
-fn another_badge_center(card: FocusRect) -> Vector2 {
-    Vector2 {
-        X: card.left + 1.0,
-        Y: card.top + 1.0,
-    }
-}
-
-/// `scale`：1.0 為跨在卡片角上的「加入」徽章；內縮的「再放一個」用 0.88（與勾選徽章同大）。
-unsafe fn draw_add_badge_at(
-    page: &PageCtx<'_>,
-    center: Vector2,
-    scale: f32,
-) -> Result<(), RenderError> {
-    let ctx = page.ctx;
-    let colors = page.colors;
-    // SAFETY: 呼叫端保證位於有效繪製階段。
-    unsafe {
-        let back = solid(ctx, colors.card_bg_opaque())?;
-        let outer = circle(center, 10.0 * scale);
-        ctx.FillEllipse(&raw const outer, &back);
-        let fill = solid(
-            ctx,
-            if colors.high_contrast {
-                colors.accent
-            } else {
-                colors.status_on
-            },
-        )?;
-        let inner = circle(center, 8.0 * scale);
-        ctx.FillEllipse(&raw const inner, &fill);
-        // 綠色狀態徽章上一律白勾（不跟隨強調色的文字色）
-        let glyph = solid(
-            ctx,
-            if colors.high_contrast {
-                colors.accent_text
-            } else {
-                ColorRgba::new(1.0, 1.0, 1.0, 1.0)
-            },
-        )?;
-        ctx.DrawLine(
-            Vector2 {
-                X: center.X - 4.0 * scale,
-                Y: center.Y,
-            },
-            Vector2 {
-                X: center.X + 4.0 * scale,
-                Y: center.Y,
-            },
-            &glyph,
-            1.8,
-            page.stroke,
-        );
-        ctx.DrawLine(
-            Vector2 {
-                X: center.X,
-                Y: center.Y - 4.0 * scale,
-            },
-            Vector2 {
-                X: center.X,
-                Y: center.Y + 4.0 * scale,
-            },
-            &glyph,
-            1.8,
-            page.stroke,
-        );
-    }
-    Ok(())
-}
-
-/// 小工具庫的區塊（依名稱排序，套用搜尋）與版面。
-///
-/// 搜尋為聯集：舊有名稱／說明／套件 ID／類別比對，加上家族註冊表搜尋
-/// （家族與款式的 ID、名稱、別名）——見 [`gallery::search_gallery`]。
-pub fn gallery_layout(ui: &ManagerUiState, width: f32) -> GalleryLayout {
-    let keys: Vec<&str> = ui.widgets.iter().map(|w| w.instance_key.as_str()).collect();
-    let cat_names: Vec<String> = ui
-        .widgets
+/// 展示架要列出的區塊：符合選中的類別（搜尋時為全部），依類別順序，同一類別依名稱。
+pub fn shelf_sections(ui: &ManagerUiState) -> Vec<ShelfSection> {
+    let rows = shelf_category_rows(ui);
+    let active = active_shelf_category(ui).id;
+    let mut ranked: Vec<(usize, ShelfSection)> = ui
+        .gallery_order
         .iter()
-        .map(|w| resolve_category_descriptor(&w.category_id, &ui.custom_categories).name)
-        .collect();
-    let (_hits, shown) =
-        gallery::search_gallery(&ui.gallery_query, &ui.gallery_order, &keys, |i| {
-            ui.widgets.get(i).map(|w| {
-                let cat_name = cat_names.get(i).map_or("", String::as_str);
-                (
-                    w.manifest.widget.name.as_str(),
-                    w.manifest.widget.description.as_str(),
-                    w.manifest.widget.id.as_str(),
-                    w.category_id.as_str(),
-                    cat_name,
-                )
-            })
-        });
-    let items: Vec<GalleryItem> = shown
-        .iter()
-        .filter_map(|&i| {
-            ui.widgets.get(i).map(|w| GalleryItem {
-                widget: i,
-                sizes: w.manifest.widget.sizes.clone(),
-                failed: w.load_failed,
-            })
+        .filter_map(|&w| {
+            let entry = ui.widgets.get(w)?;
+            let category = ia::shelf_category_of(&entry.category_id, &ui.custom_categories);
+            if active != ia::SHELF_CATEGORY_ALL && active != category {
+                return None;
+            }
+            let rank = rows.iter().position(|row| row.id == category)?;
+            Some((rank, shelf_section(ui, w)?))
         })
         .collect();
-    gallery::layout_gallery(&items, width)
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.into_iter().map(|(_, section)| section).collect()
+}
+
+/// 模式的顯示名稱（沒有模式時為 `None`）。
+pub fn mode_label<'a>(modes: &'a [(String, String)], mode: Option<&str>) -> Option<&'a str> {
+    modes
+        .iter()
+        .find(|(value, _)| Some(value.as_str()) == mode)
+        .map(|(_, label)| label.as_str())
+}
+
+/// 卡片的模式與尺寸（「記憶體，中型 4×2」；沒有模式的套件只有尺寸）：狀態訊息與螢幕閱讀器共用。
+pub fn card_detail(modes: &[(String, String)], mode: Option<&str>, size: WidgetSize) -> String {
+    let size = gallery::size_name(size);
+    mode_label(modes, mode).map_or_else(|| size.to_string(), |label| format!("{label}，{size}"))
+}
+
+/// 桌面上與這張卡片相同（套件、模式、尺寸）的實例數（見 [`gallery::desktop_count`]）。
+pub fn card_desktop_count(ui: &ManagerUiState, w: usize, card: &ShelfCard) -> usize {
+    let Some(entry) = ui.widgets.get(w) else {
+        return 0;
+    };
+    let package = &entry.manifest.widget.id;
+    gallery::desktop_count(
+        ui.widgets
+            .iter()
+            .filter(|e| e.enabled && e.manifest.widget.id == *package)
+            .map(|e| {
+                (
+                    e.manifest.widget.id.as_str(),
+                    !e.safe_mode_paused,
+                    gallery::instance_mode(&e.manifest, &e.config_values),
+                    e.selected_size,
+                )
+            }),
+        package,
+        card,
+    )
+}
+
+/// 目前顯示的縮圖是不是示意樣本，以及原因。
+pub fn card_sample(ui: &ManagerUiState, w: usize, card: &ShelfCard) -> ThumbnailSample {
+    thumb_key(ui, w, card.size, card.mode.as_deref())
+        .and_then(|key| match ui.thumbs.lookup(&key) {
+            ThumbLookup::Exact(ThumbState::Ready(img))
+            | ThumbLookup::Stale(_, ThumbState::Ready(img)) => Some(img.sample),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// 膠囊與切換鈕的文字大小。
+const SHELF_CONTROL_TEXT: f32 = 12.0;
+
+/// 區塊的膠囊：並排比較時選尺寸、尺寸展開時選模式 `(文字, 是否選中, 命中區)`。只有一個模式時沒有。
+fn section_pills(ui: &ManagerUiState, section: &ShelfSection) -> Vec<(String, bool, HitId)> {
+    let w = section.widget;
+    if section.modes.len() < 2 {
+        return Vec::new();
+    }
+    match section.choice.view {
+        ShelfView::Compare => ui
+            .widgets
+            .get(w)
+            .map(|e| gallery::by_area(&e.manifest.widget.sizes))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|size| {
+                (
+                    gallery::size_name(size).to_string(),
+                    size == section.choice.size,
+                    HitId::ShelfSize(w, size),
+                )
+            })
+            .collect(),
+        ShelfView::Sizes => section
+            .modes
+            .iter()
+            .map(|(value, label)| {
+                (
+                    label.clone(),
+                    section.choice.mode.as_ref() == Some(value),
+                    HitId::ShelfMode(w, value.clone()),
+                )
+            })
+            .collect(),
+    }
+}
+
+/// 區塊標題列的文字與內容左緣的距離（圖示 28 DIP 加間距）。
+const HEADER_TEXT_INSET: f32 = 40.0;
+/// 標題列文字與右側按鈕的最小距離。
+const HEADER_BUTTON_GAP: f32 = 12.0;
+/// 開啟設定頁的按鈕文字。
+const SETTINGS_LABEL: &str = "設定…";
+
+/// 標題列名稱下方的說明；安全模式暫停中改為狀態。
+fn header_caption(entry: &ManagerWidgetEntry) -> &str {
+    if entry.enabled && entry.safe_mode_paused {
+        "已暫停 · 安全模式"
+    } else {
+        &entry.manifest.widget.description
+    }
+}
+
+/// 展示架的版面（量測膠囊文字後交給 [`gallery::layout_shelf`]）。
+fn shelf_layout(
+    dwrite: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
+    ui: &ManagerUiState,
+    sections: &[ShelfSection],
+    width: f32,
+) -> ShelfLayout {
+    // 以選中時的字重量測：切換選取不會讓膠囊跟著變寬
+    let text_w = |text: &str| measure_ui_text(dwrite, text, SHELF_CONTROL_TEXT, 600).ceil();
+    let toggle_w = ShelfView::ALL
+        .iter()
+        .map(|view| text_w(view.label()) + 22.0)
+        .fold(0.0_f32, f32::max)
+        * 2.0;
+    // 說明可用的寬度：扣掉內距、圖示與右側的「設定…」
+    let caption_w = width
+        - 2.0 * CARD_PAD
+        - HEADER_TEXT_INSET
+        - HEADER_BUTTON_GAP
+        - button_width(dwrite, SETTINGS_LABEL);
+    let items: Vec<ShelfItem> = sections
+        .iter()
+        .map(|section| ShelfItem {
+            cards: section.cards.iter().map(|c| c.size).collect(),
+            pills: section_pills(ui, section)
+                .iter()
+                .map(|(label, ..)| text_w(label) + 22.0)
+                .collect(),
+            toggle: (section.modes.len() > 1).then_some(toggle_w),
+            tall_header: ui.widgets.get(section.widget).is_some_and(|entry| {
+                let text = header_caption(entry);
+                measure_ui_text(dwrite, text, 12.0, 400).ceil() > caption_w
+            }),
+        })
+        .collect();
+    gallery::layout_shelf(&items, width)
 }
 
 /// 單一類別膠囊項目（供小工具庫篩選列與單一小工具設定頁共用排版與繪製）。
@@ -811,7 +834,7 @@ pub unsafe fn paint_tab_gallery(
     };
     // SAFETY: 呼叫端確保位於有效繪製階段；裁切區間成對推入與彈出。
     unsafe {
-        // 1. 可捲動的清單（裁在類別列下緣）
+        // 1. 可捲動的清單（裁在搜尋欄下緣）
         ctx.PushAxisAlignedClip(
             &D2D_RECT_F {
                 left: page.x0 - 8.0,
@@ -821,14 +844,7 @@ pub unsafe fn paint_tab_gallery(
             },
             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
         );
-        // 家族檢視（側邊欄家族列開啟）：以家族→款式→實例三層內容取代一般清單；
-        // 搜尋中則維持一般清單（搜尋直接命中家族＋款式，不經過家族檢視）
-        let family_view = ui.family_view.is_some() && ui.gallery_query.trim().is_empty();
-        let list_res = if family_view {
-            paint_family_inspector(&list_page, ui, list_clip)
-        } else {
-            paint_gallery_list(&list_page, ui, list_clip)
-        };
+        let list_res = paint_gallery_list(&list_page, ui, list_clip);
         ctx.PopAxisAlignedClip();
         let list_end = list_res?;
 
@@ -837,7 +853,14 @@ pub unsafe fn paint_tab_gallery(
             top: fixed_top,
             ..list_page
         };
-        header_page.header(SYS_NAV_LABELS[MANAGER_TAB_GALLERY], ui)?;
+        // 選了類別時標題就是類別名稱：側邊欄在「桌面中」時也看得出目前只列哪一類
+        let category = active_shelf_category(ui);
+        let title = if category.id == ia::SHELF_CATEGORY_ALL {
+            SYS_NAV_LABELS[MANAGER_TAB_GALLERY]
+        } else {
+            category.name.as_str()
+        };
+        header_page.header(title, ui)?;
 
         // 3. 搜尋欄
         let field = FocusRect::new(
@@ -968,297 +991,6 @@ unsafe fn paint_search_field(
     Ok(())
 }
 
-/// 家族檢視內容：返回膠囊、家族標題、款式膠囊，以及每個款式一個區塊。
-///
-/// 已安裝款式列出其實例（名稱、狀態、「設定…」與桌面動作）；未安裝款式顯示
-/// 「尚未安裝 — 可於『套件與診斷』安裝」提示。家族檢視與一般清單共用外層捲動，
-/// 不產生第二層巢狀捲動。
-///
-/// # Safety
-/// 呼叫端必須確保 `page.ctx` 位於有效的 Direct2D `BeginDraw`/`EndDraw` 區間內。
-unsafe fn paint_family_inspector(
-    page: &PageCtx<'_>,
-    ui: &mut ManagerUiState,
-    list_clip: f32,
-) -> Result<f32, RenderError> {
-    let Some(fv) = ui.family_view.clone() else {
-        return Ok(page.top);
-    };
-    let family = family_by_id(&fv.family_id).unwrap_or(&FAMILY_OTHER);
-    let keys: Vec<&str> = ui.widgets.iter().map(|w| w.instance_key.as_str()).collect();
-    let rows = gallery::family_variant_rows(&keys, &fv.family_id);
-    let ctx = page.ctx;
-    let colors = page.colors;
-    let dwrite = page.dwrite();
-    let max_w = page.x1 - page.x0;
-    let mut y = page.top;
-    // SAFETY: 呼叫端確保位於有效繪製階段。
-    unsafe {
-        // 1. 返回膠囊（與類別膠囊同一語彙）
-        let back = CategoryPillSpec {
-            label: "‹ 返回小工具庫".to_string(),
-            dot_hue: None,
-            selected: false,
-            is_action: true,
-            is_danger: false,
-            hit: HitId::FamilyViewBack,
-        };
-        let (back_rects, _) =
-            layout_category_pills(dwrite, std::slice::from_ref(&back), page.x0, y, max_w);
-        if let Some(b) = back_rects.first().copied() {
-            let hovered = ui.hovered.as_ref() == Some(&back.hit);
-            draw_category_pill(page, &back, b, hovered)?;
-            let hit = back.hit.clone();
-            ui.hits.push(HitZone {
-                id: hit,
-                rect: rect(b),
-            });
-        }
-        y += CAT_PILL_H + FAM_SECTION_GAP;
-
-        // 2. 家族標題
-        draw_ui_text(
-            ctx,
-            dwrite,
-            family.name,
-            15.0,
-            600,
-            D2D_RECT_F {
-                left: page.x0,
-                top: y,
-                right: page.x1,
-                bottom: y + FAM_TITLE_H,
-            },
-            colors.text_primary,
-            1,
-        )?;
-        y += FAM_TITLE_H + FAM_SECTION_GAP;
-
-        // 3. 款式膠囊（選中款式強調；點擊已安裝款式→個體檢視、未安裝→預選）
-        let pills: Vec<CategoryPillSpec> = rows
-            .iter()
-            .filter(|r| !r.variant_id.is_empty())
-            .map(|r| CategoryPillSpec {
-                label: r.variant_name.clone(),
-                dot_hue: None,
-                selected: fv.selected_variant.as_deref() == Some(r.variant_id.as_str()),
-                is_action: false,
-                is_danger: false,
-                hit: HitId::FamilyVariant(r.variant_id.clone()),
-            })
-            .collect();
-        if !pills.is_empty() {
-            let (pill_rects, pills_h) = layout_category_pills(dwrite, &pills, page.x0, y, max_w);
-            for (pill, pr) in pills.iter().zip(pill_rects.iter()) {
-                let hovered = ui.hovered.as_ref() == Some(&pill.hit);
-                draw_category_pill(page, pill, *pr, hovered)?;
-                let hit = pill.hit.clone();
-                ui.hits.push(HitZone {
-                    id: hit,
-                    rect: rect(*pr),
-                });
-            }
-            y += pills_h + FAM_SECTION_GAP;
-        }
-
-        // 4. 款式區塊
-        for row in &rows {
-            y = paint_family_variant_block(page, ui, row, y, list_clip)?;
-        }
-        if rows.is_empty() {
-            draw_ui_text(
-                ctx,
-                dwrite,
-                "這個家族還沒有任何個體。",
-                12.0,
-                400,
-                D2D_RECT_F {
-                    left: page.x0,
-                    top: y,
-                    right: page.x1,
-                    bottom: y + FAM_HINT_H,
-                },
-                colors.text_muted,
-                1,
-            )?;
-            y += FAM_HINT_H;
-        }
-        Ok(y)
-    }
-}
-
-/// 家族檢視的單一款式區塊：卡片標題列＋各已安裝個體列（或尚未安裝提示）。
-///
-/// # Safety
-/// 呼叫端必須確保 `page.ctx` 位於有效的 Direct2D `BeginDraw`/`EndDraw` 區間內。
-#[allow(clippy::too_many_lines)]
-unsafe fn paint_family_variant_block(
-    page: &PageCtx<'_>,
-    ui: &mut ManagerUiState,
-    row: &gallery::FamilyVariantRow,
-    top: f32,
-    list_clip: f32,
-) -> Result<f32, RenderError> {
-    #[allow(clippy::cast_precision_loss)]
-    let body_h = if row.instances.is_empty() {
-        FAM_HINT_H
-    } else {
-        row.instances.len() as f32 * FAM_INST_ROW_H
-    };
-    let height = gallery::BLOCK_PAD * 2.0 + FAM_VAR_HEADER_H + body_h;
-    let visible_block = top + height >= list_clip && top <= ui.window_height_dip;
-    // SAFETY: 呼叫端確保位於有效繪製階段。
-    unsafe {
-        if visible_block {
-            page.card(top, height)?;
-        }
-        let text_left = page.x0 + gallery::BLOCK_PAD;
-        let text_right = page.x1 - gallery::BLOCK_PAD;
-        // 款式標題
-        if visible_block {
-            draw_ui_text(
-                page.ctx,
-                page.dwrite(),
-                &row.variant_name,
-                13.0,
-                600,
-                D2D_RECT_F {
-                    left: text_left,
-                    top: top + gallery::BLOCK_PAD,
-                    right: text_right,
-                    bottom: top + gallery::BLOCK_PAD + FAM_VAR_HEADER_H,
-                },
-                page.colors.text_primary,
-                1,
-            )?;
-        }
-        if row.instances.is_empty() {
-            // 尚未安裝：提示到「套件與診斷」安裝（與標題列同樣只在可見時繪製；此列無 hit）
-            if visible_block {
-                let hint_top = top + gallery::BLOCK_PAD + FAM_VAR_HEADER_H;
-                draw_ui_text(
-                    page.ctx,
-                    page.dwrite(),
-                    "尚未安裝 — 可於「套件與診斷」安裝",
-                    12.0,
-                    400,
-                    D2D_RECT_F {
-                        left: text_left,
-                        top: hint_top,
-                        right: text_right,
-                        bottom: hint_top + FAM_HINT_H,
-                    },
-                    page.colors.text_muted,
-                    1,
-                )?;
-            }
-            return Ok(top + height + gallery::BLOCK_GAP);
-        }
-        let mut row_y = top + gallery::BLOCK_PAD + FAM_VAR_HEADER_H;
-        for &w in &row.instances {
-            let Some(entry) = ui.widgets.get(w) else {
-                row_y += FAM_INST_ROW_H;
-                continue;
-            };
-            let name = entry.display_name();
-            let status = if entry.enabled {
-                "顯示中"
-            } else if entry.safe_mode_paused {
-                "安全模式暫停中"
-            } else {
-                "未加入桌面"
-            };
-            // 右側動作鈕：一律提供「設定…」；已在桌面再加「移除」、暫停中改「載入」
-            let settings = page.button_right(
-                page.x1 - gallery::BLOCK_PAD,
-                row_y + 3.0,
-                24.0,
-                "設定…",
-                ButtonKind::Normal,
-                ui.hovered == Some(HitId::GallerySettings(w)),
-            )?;
-            ui.hits.push(HitZone {
-                id: HitId::GallerySettings(w),
-                rect: settings,
-            });
-            let mut text_right = settings.left - 12.0;
-            if entry.enabled && entry.safe_mode_paused {
-                let load = page.button_right(
-                    settings.left - 8.0,
-                    row_y + 3.0,
-                    24.0,
-                    "載入",
-                    ButtonKind::Normal,
-                    ui.hovered == Some(HitId::RetryWidget(w)),
-                )?;
-                ui.hits.push(HitZone {
-                    id: HitId::RetryWidget(w),
-                    rect: load,
-                });
-                text_right = load.left - 12.0;
-            } else if entry.enabled {
-                let label = if super::on_desktop_count(ui, &entry.manifest.widget.id) > 1 {
-                    std::borrow::Cow::Owned(format!("移除「{}」", entry.manifest.widget.name))
-                } else {
-                    std::borrow::Cow::Borrowed(deskkit_common::ui_copy::LABEL_REMOVE_FROM_DESKTOP)
-                };
-                let remove = page.button_right(
-                    settings.left - 8.0,
-                    row_y + 3.0,
-                    24.0,
-                    &label,
-                    ButtonKind::Normal,
-                    ui.hovered == Some(HitId::GalleryRemove(w)),
-                )?;
-                ui.hits.push(HitZone {
-                    id: HitId::GalleryRemove(w),
-                    rect: remove,
-                });
-                text_right = remove.left - 12.0;
-            }
-            if visible_block {
-                let name_w = measure_ui_text(page.dwrite(), &name, 12.5, 500);
-                draw_ui_text(
-                    page.ctx,
-                    page.dwrite(),
-                    &name,
-                    12.5,
-                    500,
-                    D2D_RECT_F {
-                        left: text_left,
-                        top: row_y,
-                        right: (text_left + name_w + 8.0).min(text_right),
-                        bottom: row_y + FAM_INST_ROW_H,
-                    },
-                    page.colors.text_primary,
-                    1,
-                )?;
-                draw_ui_text(
-                    page.ctx,
-                    page.dwrite(),
-                    status,
-                    11.5,
-                    400,
-                    D2D_RECT_F {
-                        left: text_left + name_w + 8.0,
-                        top: row_y,
-                        right: text_right,
-                        bottom: row_y + FAM_INST_ROW_H,
-                    },
-                    if entry.enabled {
-                        page.colors.accent
-                    } else {
-                        page.colors.text_muted
-                    },
-                    1,
-                )?;
-            }
-            row_y += FAM_INST_ROW_H;
-        }
-        Ok(top + height + gallery::BLOCK_GAP)
-    }
-}
-
 /// 清單內容：歡迎說明、空狀態、找不到結果的說明與每個套件的區塊。回傳內容底端的 Y 座標。
 unsafe fn paint_gallery_list(
     page: &PageCtx<'_>,
@@ -1290,30 +1022,35 @@ unsafe fn paint_gallery_list(
                 y = paint_empty_state_card(page, y)? + GROUP_GAP;
             }
         }
-        let layout = gallery_layout(ui, page.x1 - page.x0);
-        if layout.blocks.is_empty() {
+        let sections = shelf_sections(ui);
+        if sections.is_empty() {
             return paint_no_results(page, ui, y, searching);
         }
-        for block in &layout.blocks {
-            let top = y + block.top;
-            let visible_block = top + block.height >= list_clip && top <= ui.window_height_dip;
-            paint_block(page, ui, block, top, list_clip, visible_block)?;
+        let layout = shelf_layout(page.dwrite(), ui, &sections, page.x1 - page.x0);
+        for (section, block) in sections.iter().zip(&layout.blocks) {
+            paint_section(page, ui, section, block, (y, layout.scale), list_clip)?;
         }
         Ok(y + layout.height)
     }
 }
 
-/// 沒有任何區塊：搜尋沒有結果，或根本沒有安裝任何小工具。
+/// 沒有任何區塊：搜尋沒有結果、類別裡沒有小工具，或根本沒有安裝任何小工具。
 unsafe fn paint_no_results(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
     y: f32,
     searching: bool,
 ) -> Result<f32, RenderError> {
+    let category = active_shelf_category(ui);
     let (title, caption) = if searching {
         (
             format!("找不到符合「{}」的小工具", ui.gallery_query.trim()),
-            "請試試其他名稱、類別、說明或套件 ID；按 Esc 清除搜尋。",
+            "請試試其他名稱、模式或說明；按 Esc 清除搜尋。",
+        )
+    } else if category.id != ia::SHELF_CATEGORY_ALL {
+        (
+            format!("「{}」裡還沒有小工具", category.name),
+            "安裝屬於這個類別的小工具後，會出現在這裡。",
         )
     } else {
         (
@@ -1358,68 +1095,87 @@ unsafe fn paint_no_results(
     Ok(top + 60.0)
 }
 
-/// 一個套件的區塊：標題列，加上各尺寸的預覽或載入失敗的原因。
-unsafe fn paint_block(
+/// 一個套件的區塊：標題列、模式或尺寸膠囊與顯示方式切換鈕，下方是卡片或載入失敗的原因。
+unsafe fn paint_section(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
-    block: &gallery::GalleryBlock,
-    top: f32,
+    section: &ShelfSection,
+    block: &ShelfBlock,
+    (list_top, scale): (f32, f32),
     list_clip: f32,
-    visible_block: bool,
 ) -> Result<(), RenderError> {
-    let Some(entry) = ui.widgets.get(block.widget).cloned() else {
+    let Some(entry) = ui.widgets.get(section.widget).cloned() else {
         return Ok(());
     };
+    let top = list_top + block.top;
+    let visible = top + block.height >= list_clip && top <= ui.window_height_dip;
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        paint_block_header(page, ui, &entry, block, top, visible_block)?;
-        if block.failed {
-            paint_block_failure(page, ui, &entry, block.widget, top, visible_block)
-        } else {
-            paint_block_cells(page, ui, &entry, block, top, list_clip)
+        if visible {
+            page.card(top, block.height)?;
+        }
+        paint_section_header(page, ui, &entry, section.widget, top, visible)?;
+        if section.cards.is_empty() {
+            let body = top + block.height - gallery::BLOCK_PAD - gallery::FAILED_BODY_H;
+            return paint_section_failure(page, ui, &entry, section.widget, body, visible);
+        }
+        paint_section_controls(page, ui, section, block, top, visible)?;
+        // 卡片的畫面先畫完、傾斜中的最後畫；名稱與「加入」再依原順序疊上，永遠平放且不被投影蓋住
+        let mut pictures = Vec::with_capacity(section.cards.len());
+        for (card, cell) in section.cards.iter().zip(&block.cells) {
+            let id = ui.shelf_card_id(section.widget, card.mode.as_deref(), card.size);
+            let layer = id
+                .as_ref()
+                .map_or(0, |id| ui.shelf_tilt.deck.paint_layer(id));
+            pictures.push((layer, id, card, cell));
+        }
+        pictures.sort_by_key(|(layer, ..)| *layer);
+        for (_, id, card, cell) in pictures {
+            let picture = FocusRect::new(
+                page.x0 + cell.card.left,
+                top + cell.card.top,
+                page.x0 + cell.card.right,
+                top + cell.card.bottom,
+            );
+            let priority = gallery::thumb_priority(
+                picture.top,
+                picture.bottom,
+                list_clip,
+                ui.window_height_dip,
+            );
+            if priority == gallery::ThumbPriority::Visible {
+                if let Some(key) = thumb_key(ui, section.widget, card.size, card.mode.as_deref()) {
+                    draw_thumbnail(page, ui, &key, picture, scale, id.as_ref())?;
+                }
+            }
+        }
+        for (card, cell) in section.cards.iter().zip(&block.cells) {
+            paint_shelf_cell(page, ui, &entry, section, card, cell, top, list_clip)?;
         }
     }
+    Ok(())
 }
 
-/// 區塊標題列：徽章、名稱、說明，以及「設定…」與（已在桌面時）「從桌面移除」。
-unsafe fn paint_block_header(
+/// 區塊標題列：徽章、名稱、一句說明與「設定…」；安全模式暫停中另有「載入」。
+unsafe fn paint_section_header(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
     entry: &ManagerWidgetEntry,
-    block: &gallery::GalleryBlock,
+    w: usize,
     top: f32,
-    visible_block: bool,
+    visible: bool,
 ) -> Result<(), RenderError> {
-    let w = block.widget;
-    let ctx = page.ctx;
     let colors = page.colors;
     let manifest = &entry.manifest;
+    let button_y = top + 16.0;
+    let paused = entry.enabled && entry.safe_mode_paused;
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        if visible_block {
-            page.card(top, block.height)?;
-            draw_widget_badge(
-                ctx,
-                page.gpu,
-                page.stroke,
-                manifest,
-                D2D_RECT_F {
-                    left: page.x0 + CARD_PAD,
-                    top: top + 13.0,
-                    right: page.x0 + CARD_PAD + 28.0,
-                    bottom: top + 41.0,
-                },
-                colors,
-                false,
-            )?;
-        }
-        // 右上角的按鈕：「設定…」，已在桌面時左邊再加「從桌面移除」
-        let header_y = top + 14.0;
         let settings = page.button_right(
             page.x1 - CARD_PAD,
-            header_y,
+            button_y,
             24.0,
-            "設定…",
+            SETTINGS_LABEL,
             ButtonKind::Normal,
             ui.hovered == Some(HitId::GallerySettings(w)),
         )?;
@@ -1427,12 +1183,12 @@ unsafe fn paint_block_header(
             id: HitId::GallerySettings(w),
             rect: settings,
         });
-        let mut text_right = settings.left - 12.0;
-        if entry.enabled && entry.safe_mode_paused {
-            // 安全模式暫停中（`FP-18`）：還不在桌面上，所以提供「載入」而非「從桌面移除」
+        let mut text_right = settings.left - HEADER_BUTTON_GAP;
+        if paused {
+            // 安全模式暫停中（`FP-18`）：還不在桌面上，先提供「載入」
             let load = page.button_right(
                 settings.left - 8.0,
-                header_y,
+                button_y,
                 24.0,
                 "載入",
                 ButtonKind::Normal,
@@ -1442,178 +1198,500 @@ unsafe fn paint_block_header(
                 id: HitId::RetryWidget(w),
                 rect: load,
             });
-            text_right = load.left - 12.0;
-        } else if entry.enabled {
-            // 桌面上還有其他實例時，這顆按鈕只移除第一個：直接寫在按鈕上（`FP-30`）
-            // 以側邊欄上的名稱指明是哪一個
-            let label = if super::on_desktop_count(ui, &manifest.widget.id) > 1 {
-                std::borrow::Cow::Owned(format!("移除「{}」", manifest.widget.name))
-            } else {
-                std::borrow::Cow::Borrowed(deskkit_common::ui_copy::LABEL_REMOVE_FROM_DESKTOP)
-            };
-            let remove = page.button_right(
-                settings.left - 8.0,
-                header_y,
-                24.0,
-                &label,
-                ButtonKind::Normal,
-                ui.hovered == Some(HitId::GalleryRemove(w)),
-            )?;
-            ui.hits.push(HitZone {
-                id: HitId::GalleryRemove(w),
-                rect: remove,
-            });
-            text_right = remove.left - 12.0;
+            text_right = load.left - HEADER_BUTTON_GAP;
         }
-        if visible_block {
-            paint_block_header_text(page, ui, entry, top, text_right)?;
+        if !visible {
+            return Ok(());
         }
-    }
-    Ok(())
-}
-
-/// 繪製小工具庫區塊標題列的名稱、內嵌類別標籤與單行說明。
-unsafe fn paint_block_header_text(
-    page: &PageCtx<'_>,
-    ui: &ManagerUiState,
-    entry: &ManagerWidgetEntry,
-    top: f32,
-    text_right: f32,
-) -> Result<(), RenderError> {
-    let ctx = page.ctx;
-    let colors = page.colors;
-    let manifest = &entry.manifest;
-    let text_left = page.x0 + CARD_PAD + 40.0;
-    let name_w = measure_ui_text(page.dwrite(), &manifest.widget.name, 13.0, 600);
-    let cat_desc = resolve_category_descriptor(&entry.category_id, &ui.custom_categories);
-    let tag_text_w = measure_ui_text(page.dwrite(), &cat_desc.name, 10.0, 400);
-    let tag_dot_w = if cat_desc.color_hue.is_some() {
-        9.0
-    } else {
-        0.0
-    };
-    let tag_w = tag_text_w + tag_dot_w + 12.0;
-    let tag_left = text_left + name_w + 8.0;
-    let show_tag = tag_left + tag_w <= text_right;
-    let name_right = if show_tag {
-        (tag_left - 6.0).max(text_left + 20.0)
-    } else {
-        text_right
-    };
-    // SAFETY: 呼叫端確保位於有效繪製階段。
-    unsafe {
+        draw_widget_badge(
+            page.ctx,
+            page.gpu,
+            page.stroke,
+            manifest,
+            D2D_RECT_F {
+                left: page.x0 + CARD_PAD,
+                top: top + 14.0,
+                right: page.x0 + CARD_PAD + 28.0,
+                bottom: top + 42.0,
+            },
+            colors,
+            false,
+        )?;
+        let line = |y: f32, h: f32| D2D_RECT_F {
+            left: page.x0 + CARD_PAD + HEADER_TEXT_INSET,
+            top: top + y,
+            right: text_right,
+            bottom: top + y + h,
+        };
         draw_ui_text(
-            ctx,
+            page.ctx,
             page.dwrite(),
             &manifest.widget.name,
-            13.0,
+            14.0,
             600,
-            D2D_RECT_F {
-                left: text_left,
-                top: top + 11.0,
-                right: name_right,
-                bottom: top + 29.0,
-            },
+            line(10.0, 20.0),
             colors.text_primary,
             0,
         )?;
-        if show_tag {
-            draw_inline_category_badge(page, &cat_desc, tag_left, top + 12.0, tag_w)?;
+        let caption = header_caption(entry);
+        let row = line(30.0, 17.0);
+        if measure_ui_text(page.dwrite(), caption, 12.0, 400).ceil() > row.right - row.left {
+            // 放不下一行：排成兩行（版面已多留一行，見 [`ShelfItem::tall_header`]）
+            return super::draw_ui_paragraph_top(
+                page.ctx,
+                page.dwrite(),
+                caption,
+                12.0,
+                line(30.0, 17.0 + gallery::BLOCK_DESC_LINE_H),
+                colors.text_secondary,
+            );
         }
-        // 桌面上有幾個（`FP-30`）：放了不只一個，或第一個已移除但其他實例仍在時，寫在說明前面
-        let on_desktop = super::on_desktop_count(ui, &manifest.widget.id);
-        let description = if entry.enabled && entry.safe_mode_paused {
-            "已暫停 · 安全模式".to_string()
-        } else if on_desktop > 1 || (on_desktop == 1 && !entry.enabled) {
-            format!("桌面上 {on_desktop} 個 · {}", manifest.widget.description)
-        } else {
-            manifest.widget.description.clone()
-        };
         draw_ui_text(
-            ctx,
+            page.ctx,
             page.dwrite(),
-            &description,
+            caption,
             12.0,
             400,
-            D2D_RECT_F {
-                left: text_left,
-                top: top + 28.0,
-                right: text_right,
-                bottom: top + 44.0,
-            },
+            row,
             colors.text_secondary,
             0,
         )
     }
 }
 
-/// 繪製小工具庫區塊標題旁的小巧類別標籤徽章。
-unsafe fn draw_inline_category_badge(
+/// 膠囊（模式或尺寸）與顯示方式切換鈕。
+unsafe fn paint_section_controls(
     page: &PageCtx<'_>,
-    cat_desc: &deskkit_common::CategoryDescriptor,
-    left: f32,
+    ui: &mut ManagerUiState,
+    section: &ShelfSection,
+    block: &ShelfBlock,
     top: f32,
-    width: f32,
+    visible: bool,
 ) -> Result<(), RenderError> {
-    let ctx = page.ctx;
+    let place = |r: FocusRect| {
+        FocusRect::new(
+            page.x0 + r.left,
+            top + r.top,
+            page.x0 + r.right,
+            top + r.bottom,
+        )
+    };
+    let pills = section_pills(ui, section);
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        for ((label, selected, hit), bounds) in pills.into_iter().zip(&block.pills) {
+            let bounds = place(*bounds);
+            if visible {
+                let hovered = ui.hovered.as_ref() == Some(&hit);
+                draw_choice_pill(page, &label, bounds, selected, hovered)?;
+            }
+            ui.hits.push(HitZone {
+                id: hit,
+                rect: rect(bounds),
+            });
+        }
+        let Some(toggle) = block.toggle.map(place) else {
+            return Ok(());
+        };
+        if visible {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect(toggle),
+                radiusX: VIEW_TOGGLE_RADIUS,
+                radiusY: VIEW_TOGGLE_RADIUS,
+            };
+            if page.colors.high_contrast {
+                stroke_inset_rounded(
+                    page.ctx,
+                    rect(toggle),
+                    VIEW_TOGGLE_RADIUS,
+                    page.colors.text_primary,
+                    1.0,
+                )?;
+            } else {
+                page.ctx
+                    .FillRoundedRectangle(&raw const rr, &solid(page.ctx, page.colors.seg_track)?);
+            }
+        }
+        let mid = f32::midpoint(toggle.left, toggle.right);
+        for (view, left, right) in [
+            (ShelfView::Compare, toggle.left, mid),
+            (ShelfView::Sizes, mid, toggle.right),
+        ] {
+            let seg = FocusRect::new(left, toggle.top, right, toggle.bottom);
+            let hit = HitId::ShelfView(section.widget, view);
+            if visible {
+                let hovered = ui.hovered.as_ref() == Some(&hit);
+                draw_view_segment(
+                    page,
+                    view.label(),
+                    seg,
+                    section.choice.view == view,
+                    hovered,
+                )?;
+            }
+            ui.hits.push(HitZone {
+                id: hit,
+                rect: rect(seg),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// 顯示方式切換鈕的圓角（與側邊欄的分段切換相同）。
+const VIEW_TOGGLE_RADIUS: f32 = 6.0;
+
+/// 切換鈕的一段：選中時浮起的底塊，高對比時為實心強調色。
+unsafe fn draw_view_segment(
+    page: &PageCtx<'_>,
+    label: &str,
+    seg: FocusRect,
+    selected: bool,
+    hovered: bool,
+) -> Result<(), RenderError> {
     let colors = page.colors;
-    let tag_rect = D2D_RECT_F {
-        left,
-        top,
-        right: left + width,
-        bottom: top + 16.0,
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        if selected {
+            let thumb = seg.inflate(-2.0);
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect(thumb),
+                radiusX: VIEW_TOGGLE_RADIUS - 1.5,
+                radiusY: VIEW_TOGGLE_RADIUS - 1.5,
+            };
+            let fill = if colors.high_contrast {
+                colors.accent
+            } else {
+                colors.seg_thumb
+            };
+            page.ctx
+                .FillRoundedRectangle(&raw const rr, &solid(page.ctx, fill)?);
+        }
+        let color = match (selected, colors.high_contrast) {
+            (true, true) => colors.selected_text,
+            (false, false) if !hovered => colors.text_secondary,
+            _ => colors.text_primary,
+        };
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            label,
+            SHELF_CONTROL_TEXT,
+            if selected { 600 } else { 400 },
+            rect(seg),
+            color,
+            1,
+        )
+    }
+}
+
+/// 以主文字色的低透明度當膠囊底色：深色與淺色的區塊底上都看得出來（淺色的控制項底色與區塊同為白色）。
+fn neutral_fill(colors: &ManagerColors, alpha: f32) -> ColorRgba {
+    let c = colors.text_primary;
+    ColorRgba::new(c.r, c.g, c.b, alpha)
+}
+
+/// 模式或尺寸膠囊：選中時為中性底色加粗字（強調色留給焦點環），高對比時為實心強調色與外框。
+unsafe fn draw_choice_pill(
+    page: &PageCtx<'_>,
+    label: &str,
+    bounds: FocusRect,
+    selected: bool,
+    hovered: bool,
+) -> Result<(), RenderError> {
+    let colors = page.colors;
+    let radius = bounds.height() * 0.5;
+    let rr = D2D1_ROUNDED_RECT {
+        rect: rect(bounds),
+        radiusX: radius,
+        radiusY: radius,
     };
-    let tag_rr = D2D1_ROUNDED_RECT {
-        rect: tag_rect,
-        radiusX: 8.0,
-        radiusY: 8.0,
-    };
-    let (tag_bg, tag_border, tag_txt) = if colors.high_contrast {
-        (colors.window_bg, colors.text_primary, colors.text_primary)
+    let (fill, border, text) = if colors.high_contrast {
+        if selected {
+            (Some(colors.accent), None, colors.selected_text)
+        } else {
+            (None, Some(colors.text_primary), colors.text_primary)
+        }
+    } else if selected {
+        (Some(neutral_fill(colors, 0.14)), None, colors.text_primary)
+    } else if hovered {
+        (Some(neutral_fill(colors, 0.06)), None, colors.text_primary)
     } else {
-        (colors.control_bg, colors.hairline, colors.text_secondary)
+        (None, Some(colors.hairline), colors.text_secondary)
     };
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        ctx.FillRoundedRectangle(&raw const tag_rr, &solid(ctx, tag_bg)?);
-        stroke_inset_rounded(ctx, tag_rect, 8.0, tag_border, 0.8)?;
-        let mut t_left = tag_rect.left + 6.0;
-        if let Some(hue) = cat_desc.color_hue {
-            let dot_col = if colors.high_contrast {
-                colors.accent
-            } else {
-                hsl_to_rgba(f32::from(hue), 0.78, 0.56, 1.0)
-            };
-            let dot = circle(
-                Vector2 {
-                    X: tag_rect.left + 8.5,
-                    Y: f32::midpoint(tag_rect.top, tag_rect.bottom),
-                },
-                2.5,
-            );
-            ctx.FillEllipse(&raw const dot, &solid(ctx, dot_col)?);
-            t_left = tag_rect.left + 14.0;
+        if let Some(fill) = fill {
+            page.ctx
+                .FillRoundedRectangle(&raw const rr, &solid(page.ctx, fill)?);
+        }
+        if let Some(border) = border {
+            stroke_inset_rounded(page.ctx, rect(bounds), radius, border, 1.0)?;
         }
         draw_ui_text(
-            ctx,
+            page.ctx,
             page.dwrite(),
-            &cat_desc.name,
-            10.0,
+            label,
+            SHELF_CONTROL_TEXT,
+            if selected { 600 } else { 400 },
+            rect(bounds),
+            text,
+            1,
+        )
+    }
+}
+
+/// 展示架的一格：名稱列與「加入」列（卡片的畫面已由 [`paint_section`] 畫好）。命中區與待產生的縮圖全部登記，只畫看得見的。
+#[allow(clippy::too_many_arguments)]
+unsafe fn paint_shelf_cell(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    entry: &ManagerWidgetEntry,
+    section: &ShelfSection,
+    card: &ShelfCard,
+    cell: &ShelfCell,
+    top: f32,
+    list_clip: f32,
+) -> Result<(), RenderError> {
+    let w = section.widget;
+    let place = |r: FocusRect| {
+        FocusRect::new(
+            page.x0 + r.left,
+            top + r.top,
+            page.x0 + r.right,
+            top + r.bottom,
+        )
+    };
+    let picture = place(cell.card);
+    let title = place(cell.title);
+    let action = place(cell.action);
+    let Some(key) = thumb_key(ui, w, card.size, card.mode.as_deref()) else {
+        return Ok(());
+    };
+    let priority =
+        gallery::thumb_priority(picture.top, picture.bottom, list_clip, ui.window_height_dip);
+    ui.thumb_wants.push(ThumbWant {
+        key: key.clone(),
+        widget: w,
+        size: card.size,
+        mode: card.mode.clone(),
+        priority,
+    });
+    let card_hit = HitId::ShelfCard(w, card.mode.clone(), card.size);
+    let add_hit = HitId::ShelfAdd(w, card.mode.clone(), card.size);
+    let paused = entry.enabled && entry.safe_mode_paused;
+    let add_w = measure_ui_text(page.dwrite(), ADD_LABEL, 12.0, 500).ceil() + 22.0;
+    let add = FocusRect::new(action.left, action.top, action.left + add_w, action.bottom);
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        if action.bottom >= list_clip && title.top <= ui.window_height_dip {
+            let count = card_desktop_count(ui, w, card);
+            let title_end = draw_cell_title(page, section, card, title)?;
+            // 滑到卡片上時「加入」也亮起：提示要按的是這裡
+            let lit = !paused
+                && [&card_hit, &add_hit]
+                    .into_iter()
+                    .any(|hit| ui.hovered.as_ref() == Some(hit));
+            draw_add_button(page, add, lit, paused)?;
+            if count > 0 {
+                draw_count_badge(page, count, add.right + 10.0, action)?;
+            }
+            if let Some(label) = card_sample(ui, w, card).label() {
+                let tag_w = measure_ui_text(page.dwrite(), label, 10.5, 400).ceil() + 12.0;
+                // 名稱後面放得下就放那裡；小型卡片名稱太長時改放在「加入」右邊
+                let slot = if title_end + 8.0 + tag_w <= title.right {
+                    Some((title_end + 8.0, title))
+                } else {
+                    (count == 0).then_some((add.right + 8.0, action))
+                };
+                if let Some((left, row)) = slot {
+                    draw_sample_tag(page, label, left, tag_w, row)?;
+                }
+            }
+        }
+    }
+    ui.hits.push(HitZone {
+        id: card_hit,
+        rect: rect(picture),
+    });
+    let zone = HitZone {
+        id: add_hit,
+        rect: rect(add),
+    };
+    if paused {
+        ui.inert_hits.push(zone);
+    } else {
+        ui.hits.push(zone);
+    }
+    Ok(())
+}
+
+/// 卡片下方按鈕的文字。
+const ADD_LABEL: &str = "+ 加入";
+/// 名稱列寬於這個值時，並排比較的模式名稱後面再寫尺寸（小型卡片放不下，上方膠囊已標明）。
+const TITLE_WITH_SIZE_MIN_W: f32 = 200.0;
+
+/// 卡片名稱：尺寸展開為尺寸，並排比較為模式（放得下時後面加上尺寸）。回傳文字右緣。
+unsafe fn draw_cell_title(
+    page: &PageCtx<'_>,
+    section: &ShelfSection,
+    card: &ShelfCard,
+    row: FocusRect,
+) -> Result<f32, RenderError> {
+    let size = gallery::size_name(card.size);
+    let mode = (section.choice.view == ShelfView::Compare)
+        .then(|| mode_label(&section.modes, card.mode.as_deref()))
+        .flatten();
+    let name = mode.unwrap_or(size);
+    let name_end = row.left + measure_ui_text(page.dwrite(), name, 12.5, 600).ceil();
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            name,
+            12.5,
+            600,
+            rect(row),
+            page.colors.text_primary,
+            0,
+        )?;
+        if mode.is_none() || row.width() < TITLE_WITH_SIZE_MIN_W {
+            return Ok(name_end);
+        }
+        let left = name_end + 6.0;
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            size,
+            12.0,
+            400,
+            D2D_RECT_F { left, ..rect(row) },
+            page.colors.text_secondary,
+            0,
+        )?;
+        Ok(left + measure_ui_text(page.dwrite(), size, 12.0, 400).ceil())
+    }
+}
+
+/// 「+ 加入」：平時是安靜的淡底膠囊，滑鼠移到卡片或按鈕上時變成強調色。
+unsafe fn draw_add_button(
+    page: &PageCtx<'_>,
+    bounds: FocusRect,
+    lit: bool,
+    disabled: bool,
+) -> Result<(), RenderError> {
+    let colors = page.colors;
+    let radius = bounds.height() * 0.5;
+    let rr = D2D1_ROUNDED_RECT {
+        rect: rect(bounds),
+        radiusX: radius,
+        radiusY: radius,
+    };
+    let (fill, text) = if disabled {
+        let fill = (!colors.high_contrast).then(|| neutral_fill(colors, 0.04));
+        (fill, colors.disabled_text)
+    } else if lit {
+        (Some(colors.accent), colors.accent_text)
+    } else if colors.high_contrast {
+        (None, colors.text_primary)
+    } else {
+        (Some(neutral_fill(colors, 0.07)), colors.link_text)
+    };
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        if let Some(fill) = fill {
+            page.ctx
+                .FillRoundedRectangle(&raw const rr, &solid(page.ctx, fill)?);
+        }
+        if colors.high_contrast {
+            let border = if disabled {
+                colors.disabled_text
+            } else {
+                colors.text_primary
+            };
+            stroke_inset_rounded(page.ctx, rect(bounds), radius, border, 1.0)?;
+        }
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            ADD_LABEL,
+            12.0,
+            500,
+            rect(bounds),
+            text,
+            1,
+        )
+    }
+}
+
+/// 「桌面 N 個」：綠點與側邊欄「顯示在桌面」的標記相同。
+unsafe fn draw_count_badge(
+    page: &PageCtx<'_>,
+    count: usize,
+    left: f32,
+    row: FocusRect,
+) -> Result<(), RenderError> {
+    let dot = circle(
+        Vector2 {
+            X: left + 3.0,
+            Y: f32::midpoint(row.top, row.bottom),
+        },
+        3.0,
+    );
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        page.ctx
+            .FillEllipse(&raw const dot, &solid(page.ctx, page.colors.status_on)?);
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            &format!("桌面 {count} 個"),
+            11.5,
             400,
             D2D_RECT_F {
-                left: t_left,
-                top: tag_rect.top,
-                right: tag_rect.right - 4.0,
-                bottom: tag_rect.bottom,
+                left: left + 10.0,
+                ..rect(row)
             },
-            tag_txt,
+            page.colors.text_secondary,
             0,
         )
     }
 }
 
+/// 示意樣本的標示（畫在卡片外，不蓋住小工具的畫面）。
+unsafe fn draw_sample_tag(
+    page: &PageCtx<'_>,
+    label: &str,
+    left: f32,
+    width: f32,
+    row: FocusRect,
+) -> Result<(), RenderError> {
+    let mid = f32::midpoint(row.top, row.bottom);
+    let bounds = FocusRect::new(left, mid - 8.0, left + width, mid + 8.0);
+    let color = if page.colors.high_contrast {
+        page.colors.text_primary
+    } else {
+        page.colors.hairline
+    };
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        stroke_inset_rounded(page.ctx, rect(bounds), 8.0, color, 1.0)?;
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            label,
+            10.5,
+            400,
+            rect(bounds),
+            page.colors.text_secondary,
+            1,
+        )
+    }
+}
+
 /// 載入失敗或不相容：顯示原因，並直接附上「重新安裝…」與「解除安裝」按鈕（不畫空白縮圖）。
-unsafe fn paint_block_failure(
+unsafe fn paint_section_failure(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
     entry: &ManagerWidgetEntry,
@@ -1626,13 +1704,8 @@ unsafe fn paint_block_failure(
         .clone()
         .unwrap_or_else(|| "這個小工具無法載入，暫時無法預覽或加入桌面。".to_string());
     let text_left = page.x0 + CARD_PAD + 40.0;
-    let reason_rect = FocusRect::new(
-        text_left,
-        top + gallery::BLOCK_HEADER_H,
-        page.x1 - CARD_PAD,
-        top + gallery::BLOCK_HEADER_H + 40.0,
-    );
-    let btn_y = top + gallery::BLOCK_HEADER_H + 44.0;
+    let reason_rect = FocusRect::new(text_left, top, page.x1 - CARD_PAD, top + 40.0);
+    let btn_y = top + 44.0;
     let busy = ui.busy_task.is_some();
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
@@ -1700,119 +1773,6 @@ unsafe fn paint_block_failure(
         rect: reason_rect,
         live: false,
     });
-    Ok(())
-}
-
-/// 各尺寸的預覽、尺寸名稱與已在桌面的標記（只畫可見的；命中區與待產生清單全部登記）。
-unsafe fn paint_block_cells(
-    page: &PageCtx<'_>,
-    ui: &mut ManagerUiState,
-    entry: &ManagerWidgetEntry,
-    block: &gallery::GalleryBlock,
-    top: f32,
-    list_clip: f32,
-) -> Result<(), RenderError> {
-    let w = block.widget;
-    let ctx = page.ctx;
-    let colors = page.colors;
-    // SAFETY: 呼叫端確保位於有效繪製階段。
-    unsafe {
-        for cell in &block.cells {
-            let card = FocusRect::new(
-                page.x0 + cell.card.left,
-                top + cell.card.top,
-                page.x0 + cell.card.right,
-                top + cell.card.bottom,
-            );
-            let label = FocusRect::new(
-                page.x0 + cell.label.left,
-                top + cell.label.top,
-                page.x0 + cell.label.right,
-                top + cell.label.bottom,
-            );
-            let Some(key) = thumb_key(ui, w, cell.size, None) else {
-                continue;
-            };
-            let priority =
-                gallery::thumb_priority(card.top, card.bottom, list_clip, ui.window_height_dip);
-            let visible = priority == gallery::ThumbPriority::Visible;
-            ui.thumb_wants.push(ThumbWant {
-                key: key.clone(),
-                widget: w,
-                size: cell.size,
-                mode: None,
-                priority,
-            });
-            let hit = HitId::GalleryAdd(w, cell.size_idx);
-            let another = HitId::GalleryAddAnother(w, cell.size_idx);
-            let on_desktop = entry.enabled && entry.selected_size == cell.size;
-            let hovered = ui.hovered.as_ref() == Some(&hit);
-            // 已在桌面的尺寸：滑鼠移上去時左上角出現「+」（與尚未加入時同一個位置與樣式），按它再放一個
-            let can_add_another = on_desktop
-                && !entry.safe_mode_paused
-                && super::instance_count(ui, &entry.manifest.widget.id)
-                    < usize::from(deskkit_common::MAX_INSTANCES_PER_WIDGET);
-            // 鍵盤焦點的鍵與 `a11y::hit_key` 相同（縮圖 `g{w}:size:{s}`、「+」`g{w}:another:{s}`）
-            let focus_key = ui.focus.current.as_deref().filter(|_| ui.focus.visible);
-            let focused_thumb =
-                focus_key.is_some_and(|k| k == format!("g{w}:size:{}", cell.size_idx));
-            let focused_another =
-                focus_key.is_some_and(|k| k == format!("g{w}:another:{}", cell.size_idx));
-            // 鍵盤焦點在縮圖或「+」上時也顯示「+」並登記，Tab 可以走到它
-            let show_another = can_add_another
-                && (hovered
-                    || ui.hovered.as_ref() == Some(&another)
-                    || focused_thumb
-                    || focused_another);
-            if visible {
-                draw_thumbnail(page, ui, &key, card, THUMB_SCALE)?;
-                draw_cell_badges(page, ui, entry, card, cell.size, hovered, show_another)?;
-                let compact_size =
-                    matches!(cell.size, WidgetSize::Small2x2 | WidgetSize::Medium4x2);
-                let scroll_settled =
-                    (ui.content_scroll.current - ui.content_scroll.target).abs() <= 1.0;
-                if compact_size
-                    && scroll_settled
-                    && ((hovered && ui.hover_preview_ready) || focused_thumb)
-                    && ui.consent.is_none()
-                {
-                    ui.gallery_hover_card = Some((w, cell.size, card));
-                }
-                let (label_color, weight) = if on_desktop && entry.safe_mode_paused {
-                    (colors.text_secondary, 600)
-                } else if on_desktop {
-                    if colors.high_contrast {
-                        (colors.accent, 700)
-                    } else {
-                        (colors.link_text, 600)
-                    }
-                } else {
-                    (colors.text_secondary, 400)
-                };
-                draw_ui_text(
-                    ctx,
-                    page.dwrite(),
-                    gallery::size_name(cell.size),
-                    11.5,
-                    weight,
-                    rect(label),
-                    label_color,
-                    1,
-                )?;
-            }
-            ui.hits.push(HitZone {
-                id: hit,
-                rect: rect(card),
-            });
-            // 後登記者優先於整張縮圖
-            if show_another {
-                ui.hits.push(HitZone {
-                    id: another,
-                    rect: add_badge_hit_rect(card),
-                });
-            }
-        }
-    }
     Ok(())
 }
 
@@ -1888,7 +1848,7 @@ pub unsafe fn paint_detail_preview(
                 mode: None,
                 priority: gallery::ThumbPriority::Visible,
             });
-            draw_thumbnail(page, ui, &key, card, scale)?;
+            draw_thumbnail(page, ui, &key, card, scale, None)?;
         }
         let caption = format!(
             "{}{}",
@@ -1918,180 +1878,6 @@ pub unsafe fn paint_detail_preview(
         });
     }
     Ok(y + card_h)
-}
-
-/// 繪製小工具庫縮圖的 Apple Quick Look 風格放大預覽彈層（對應 B2，繪於捲動裁切之外、不搶指標事件）。
-///
-/// 僅在該縮圖 GPU 位圖已就緒時呈現，以近 `0.90x` 實機比例清晰呈現文字細節，底部附上名稱、尺寸與點擊提示。
-///
-/// # Safety
-/// 呼叫端必須確保 `ctx` 位於有效的 Direct2D `BeginDraw`/`EndDraw` 區間內。
-#[allow(clippy::too_many_lines)]
-pub unsafe fn paint_gallery_hover_preview(
-    ctx: &ID2D1DeviceContext,
-    gpu: &crate::device::SharedGpuDevice,
-    ui: &mut ManagerUiState,
-    colors: &ManagerColors,
-) -> Result<(), RenderError> {
-    if ui.active_tab != MANAGER_TAB_GALLERY || ui.consent.is_some() {
-        return Ok(());
-    }
-    let Some((w_idx, size, anchor)) = ui.gallery_hover_card else {
-        return Ok(());
-    };
-    let Some(entry) = ui.widgets.get(w_idx).cloned() else {
-        return Ok(());
-    };
-    let Some(key) = thumb_key(ui, w_idx, size, None) else {
-        return Ok(());
-    };
-    let (image_key, outset_thumb) = match ui.thumbs.lookup(&key) {
-        ThumbLookup::Exact(ThumbState::Ready(img)) => (key.clone(), img.outset_dip),
-        ThumbLookup::Stale(old, ThumbState::Ready(img)) => (old.clone(), img.outset_dip),
-        _ => return Ok(()),
-    };
-    let Some(bmp) = bitmap_for(ctx, ui, &image_key) else {
-        return Ok(());
-    };
-
-    let bottom_reserve = if super::use_floating_toast(ui) {
-        58.0
-    } else {
-        0.0
-    };
-    let viewport = FocusRect::new(
-        super::SIDEBAR_WIDTH_DIP + 1.0,
-        0.0,
-        ui.window_width_dip,
-        (ui.window_height_dip - bottom_reserve).max(160.0),
-    );
-    let layout = gallery::compute_hover_preview_layout(anchor, size, viewport);
-    let pop_rect = rect(layout.popover);
-    // 同心圓角（與 `HoverPreviewLayout::popover_radius` 同源）：外徑＝內嵌卡片可見半徑＋內距，
-    // 修復圓角倒置
-    let radius = layout.popover_radius;
-    let dark_ui = !matches!(ui.theme, ThemeMode::Light);
-    let (bg_col, border_col, border_w) = if colors.high_contrast {
-        (colors.window_bg, colors.text_primary, 2.0)
-    } else if dark_ui {
-        (
-            ColorRgba::new(0.145, 0.15, 0.17, 0.97),
-            ColorRgba::new(1.0, 1.0, 1.0, 0.16),
-            1.0,
-        )
-    } else {
-        (
-            ColorRgba::new(0.995, 0.995, 1.0, 0.98),
-            ColorRgba::new(0.0, 0.0, 0.0, 0.12),
-            1.0,
-        )
-    };
-
-    let scale_ratio = layout.card.width() / gallery::thumb_dims(size).0.max(1.0);
-    let dest = rect(layout.card.inflate(outset_thumb * scale_ratio));
-    let on_desktop = entry.enabled && entry.selected_size == size;
-    let title = format!(
-        "{} · {}",
-        entry.manifest.widget.name,
-        gallery::size_name(size)
-    );
-    // 三態精準提示文案（對應 P1-1，與 handle_gallery_click 實際行為完全一致）
-    let at_limit = super::instance_count(ui, &entry.manifest.widget.id)
-        >= usize::from(deskkit_common::MAX_INSTANCES_PER_WIDGET);
-    let limit_hint = format!(
-        "已在桌面 · 已達上限（{} 個）",
-        deskkit_common::MAX_INSTANCES_PER_WIDGET
-    );
-    let hint = if on_desktop && entry.safe_mode_paused {
-        "已在桌面"
-    } else if on_desktop && at_limit {
-        limit_hint.as_str()
-    } else if on_desktop {
-        "已在桌面 · 按縮圖左上角的 + 再放一個"
-    } else if entry.enabled {
-        "按一下切換為此尺寸"
-    } else {
-        "按一下立即加入桌面"
-    };
-
-    // SAFETY: 呼叫端保證位於有效的 Direct2D `BeginDraw`/`EndDraw` 區間。
-    unsafe {
-        let rr = D2D1_ROUNDED_RECT {
-            rect: pop_rect,
-            radiusX: radius,
-            radiusY: radius,
-        };
-        if !colors.high_contrast {
-            let max_alpha = if dark_ui { 0.44 } else { 0.18 };
-            if !super::draw_gaussian_shadow(ctx, &rr, 10.0, max_alpha, 6.0) {
-                for (spread, alpha) in super::smooth_shadow_layers(14.0, max_alpha, 14) {
-                    let sh_rr = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: pop_rect.left - spread,
-                            top: pop_rect.top - spread + 6.0,
-                            right: pop_rect.right + spread,
-                            bottom: pop_rect.bottom + spread + 6.0,
-                        },
-                        radiusX: radius + spread,
-                        radiusY: radius + spread,
-                    };
-                    ctx.FillRoundedRectangle(
-                        &raw const sh_rr,
-                        &solid(ctx, ColorRgba::new(0.0, 0.0, 0.0, alpha))?,
-                    );
-                }
-            }
-        }
-        ctx.FillRoundedRectangle(&raw const rr, &solid(ctx, bg_col)?);
-        stroke_inset_rounded(ctx, pop_rect, radius, border_col, border_w)?;
-
-        // 放大後的實際卡片預覽圖（高階雙三次插值）
-        ctx.DrawBitmap(
-            &bmp,
-            Some(&raw const dest),
-            1.0,
-            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-            None,
-            None,
-        );
-
-        let dwrite = &gpu.dwrite_factory;
-        draw_ui_text(
-            ctx,
-            dwrite,
-            &title,
-            12.0,
-            600,
-            D2D_RECT_F {
-                left: layout.footer.left,
-                top: layout.footer.top,
-                right: layout.footer.right,
-                bottom: layout.footer.top + 17.0,
-            },
-            colors.text_primary,
-            1,
-        )?;
-        draw_ui_text(
-            ctx,
-            dwrite,
-            hint,
-            11.0,
-            400,
-            D2D_RECT_F {
-                left: layout.footer.left,
-                top: layout.footer.top + 17.0,
-                right: layout.footer.right,
-                bottom: layout.footer.bottom,
-            },
-            if on_desktop {
-                colors.link_text
-            } else {
-                colors.text_secondary
-            },
-            1,
-        )?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
