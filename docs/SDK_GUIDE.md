@@ -3,7 +3,7 @@
 這份文件是 `deskkit-sdk`、`manifest.toml` 與 `wgt` 的參考手冊。第一次寫小工具請先看
 [小工具開發指南](./WIDGET_DEVELOPMENT.md)，那裡有從零開始的流程與開發守則。
 
-- 介面版本：`deskkit:widget@0.5.0`（定義在 [`wit/widget.wit`](../wit/widget.wit)，是宿主與小工具之間唯一的契約）。
+- 介面版本：`deskkit:widget@0.6.0`（定義在 [`wit/widget.wit`](../wit/widget.wit)，是宿主與小工具之間唯一的契約）。
   1.0 凍結之前仍可能調整。
 - SDK 還沒有發佈到 crates.io，目前以路徑相依的方式使用 DeskKit 原始碼內的 `crates/deskkit-sdk`。
 - 小工具編譯目標是 `wasm32-wasip2`；同一份程式碼也能以原生方式編譯來跑單元測試。
@@ -420,7 +420,7 @@ id = "com.example.hello"              # 反向網域格式，只能用小寫英�
 name = "Hello 小工具"                  # 顯示名稱，最多 64 字元
 version = "0.1.0"                     # SemVer；升級時必須提高
 min_host_version = "0.1.0"            # 需要的最低 DeskKit 版本；比目前主程式新時，安裝與載入都會被拒絕
-wit_version = "0.5.0"                 # 編譯時使用的 deskkit:widget 介面版本（wit/widget.wit）；省略時視為 0.2.0（舊套件相容路徑），宿主現行版本為 0.5.0
+wit_version = "0.6.0"                 # 編譯時使用的 deskkit:widget 介面版本（wit/widget.wit）；省略時視為 0.2.0（舊套件相容路徑），宿主現行版本為 0.5.0
 sizes = ["small_2x2", "medium_4x2"]   # small_2x2 / medium_4x2 / large_4x4 / xlarge_6x4
 default_size = "small_2x2"            # 必須在 sizes 內
 description = "一句話說明"             # 顯示在管理中心，最多 200 字元

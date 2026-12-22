@@ -1,4 +1,4 @@
-;; 沙盒限額測試用的最小 WIT 0.5 `widget` world 元件（手寫 WAT，只供 deskkit-runtime 單元測試）。
+;; 沙盒限額測試用的最小 WIT 0.6 `widget` world 元件（手寫 WAT，只供 deskkit-runtime 單元測試）。
 ;;
 ;; 匯出型別與 `wit/widget.wit` 結構完全相同（wasmtime 以結構比對匯出函式型別）；
 ;; 不匯入任何宿主介面。`on-wakeup(timestamp-ms)` 依參數做不同的事：
@@ -56,7 +56,7 @@
     (func (export "on-action") (param i32 i32 i32 i32 i32) (result i32) (i32.const 0))
     ;; list<ui-node>：位址 32 起為 (ptr, len)。依 frame-context 的 timestamp-ms（第 7 個參數）：
     ;;   2      => 600 個全零節點（全零的 ui-node 是合法的 vstack）：超過節點數上限
-    ;;   3      => 成長到 8 MiB 並宣稱回傳 75000 個節點：超過 hostcall fuel，宿主配置前就中止
+    ;;   3      => 成長到 8 MiB 並宣稱回傳 60000 個節點：超過 hostcall fuel，宿主配置前就中止
     ;;   >= 100 => 成長到 8 MiB，對整段記憶體 memory.fill (timestamp - 100) 次後回傳空清單
     ;;             （模擬很慢的呼叫；測試時把 fuel 放到無上限，只留牆鐘期限與慢呼叫預算）
     ;;   其他   => 空清單
@@ -72,7 +72,7 @@
         (then
           (drop (memory.grow (i32.sub (i32.const 128) (memory.size))))
           (i32.store (i32.const 32) (i32.const 4096))
-          (i32.store (i32.const 36) (i32.const 75000))
+          (i32.store (i32.const 36) (i32.const 60000))
           (return (i32.const 32))))
       (if (i64.ge_u (local.get 6) (i64.const 100))
         (then
@@ -110,7 +110,9 @@
   (export $justify-mode "justify-mode" (type $justify-mode'))
   (type $style-props' (record
     (field "gap" f32) (field "padding" f32) (field "flex-grow" f32)
-    (field "align" $align-mode) (field "justify" $justify-mode)))
+    (field "align" $align-mode) (field "justify" $justify-mode)
+    (field "width-dip" (option f32)) (field "min-width-dip" (option f32))
+    (field "max-width-dip" (option f32)) (field "flex-basis-zero" bool)))
   (export $style-props "style-props" (type $style-props'))
   (type $text-props' (record
     (field "content" string) (field "size" f32) (field "weight" u16)
