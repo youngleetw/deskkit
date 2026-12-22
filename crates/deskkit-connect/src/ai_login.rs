@@ -49,6 +49,10 @@ use crate::http::{self, HttpRequest};
 use crate::secret_store;
 use crate::{ActionContext, LiveUpdate, spawn_job};
 
+// 其他服務各有一個檔案；放在這個模組之下，共用這裡的額度型別、本機回呼與編碼函式。
+#[path = "ai/mod.rs"]
+mod ai;
+
 /// 小工具識別鍵。
 const WIDGET_ID: &str = "com.deskkit.ai-usage";
 /// 推送給小工具的即時狀態鍵。
@@ -161,6 +165,12 @@ impl Drop for BusyGuard {
         JOB_BUSY.store(false, Ordering::SeqCst);
     }
 }
+
+/// 使用者要求取消等待中的登入（受理新的登入時清除）。
+static LOGIN_CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// 使用者取消登入時的結果文字（不算失敗）。
+const LOGIN_CANCELLED: &str = "已取消登入";
 
 /// 上次用量抓取時間（節流用）。
 static LAST_FETCH: Mutex<Option<Instant>> = Mutex::new(None);
@@ -641,6 +651,10 @@ enum Window {
     Seconds(u64),
     /// 帳戶點數：沒有時段
     Credits,
+    /// 官方只說會滾動重置，沒有說明長度
+    Rolling,
+    /// 沒有上限的餘額（單位的百分之一；美元或點數）：沒有時段，也沒有已用百分比
+    Balance { hundredths: u64, dollars: bool },
     /// 官方沒有說明長度
     Unknown,
 }
@@ -652,19 +666,23 @@ const ONE_WEEK: u64 = 604_800;
 const ONE_MONTH: u64 = 30 * ONE_DAY;
 
 impl Window {
-    /// 線路格式與快取檔中的寫法：秒數、`credits` 或空字串。
+    /// 線路格式與快取檔中的寫法：秒數、`credits`、`rolling`、`balance` 或空字串。
     fn token(self) -> String {
         match self {
             Self::Seconds(secs) => secs.to_string(),
             Self::Credits => "credits".to_string(),
+            Self::Rolling => "rolling".to_string(),
+            Self::Balance { .. } => "balance".to_string(),
             Self::Unknown => String::new(),
         }
     }
 
     /// 讀回 [`Self::token`]；不認得的內容視為沒有說明長度。
     fn from_token(token: &str) -> Self {
-        if token == "credits" {
-            return Self::Credits;
+        match token {
+            "credits" => return Self::Credits,
+            "rolling" => return Self::Rolling,
+            _ => {}
         }
         token
             .parse::<u64>()
@@ -1661,6 +1679,28 @@ enum FetchOutcome {
     Ok(UsageSnapshot),
     /// 暫時性失敗（錯誤文字）。
     Err(String),
+    /// 服務先前拒絕或限流，還沒到下次可以嘗試的時間：沒有連線，保留上次的結果與狀態。
+    Later,
+}
+
+/// 以識別碼抓取用量：有獨立檔案的服務交給 [`ai`]。
+fn fetch_by_id(id: &str, data_dir: &Path) -> FetchOutcome {
+    if let Some(connector) = ai::find(id) {
+        return ai::fetch(connector, data_dir);
+    }
+    Provider::from_arg(id).map_or_else(
+        || FetchOutcome::Err("未知的供應商".to_string()),
+        |provider| fetch_provider(provider, data_dir),
+    )
+}
+
+/// 以識別碼登入。
+fn login_by_id(id: &str, data_dir: &Path) -> Result<(), String> {
+    if let Some(connector) = ai::find(id) {
+        return ai::sign_in(connector, data_dir);
+    }
+    let provider = Provider::from_arg(id).ok_or("未知的供應商")?;
+    run_login(provider, data_dir)
 }
 
 /// 抓取指定供應商的用量。
@@ -1887,9 +1927,10 @@ fn number_field(obj: Option<&serde_json::Map<String, Value>>, key: &str, max: u6
 /// 把 `ai-usage.json` 的內容轉成回寫給小工具的線路格式（只含狀態、名稱、百分比與時間）。
 ///
 /// 格式：`v2|<宿主狀態>|<更新時間>|<供應商>;<狀態>;<方案>;<額度>;<額度>…|<供應商>…`，
-/// 每項額度是 `<群組>,<時段>,<已用百分比>,<重置時間>`：
+/// 每項額度是 `<群組>,<時段>,<已用百分比>,<重置時間>`；沒有上限的餘額是
+/// `,balance,,,<數量>,<usd 或 points>`：
 /// - 更新時間與重置時間是 Unix 秒；更新時間是最近一次**成功**取得用量的時間。
-/// - 時段是秒數、`credits`（帳戶點數）或空字串（官方沒有說明）。
+/// - 時段是秒數、`credits`（帳戶點數）、`rolling`（滾動時段）或空字串（官方沒有說明）。
 /// - 狀態僅可能是 `ok` / `signed_out` / `error` / `unknown`；缺少的欄位留空。
 /// - 方案與群組名稱已去除控制字元與所有分隔符號並限制長度（見 [`clean_label`]）。
 ///
@@ -1907,6 +1948,10 @@ pub fn build_live_state(usage_json: &str, host_status: &str) -> String {
             obj.and_then(|o| o.get(&format!("{provider}_{suffix}")))
                 .and_then(Value::as_str)
         };
+        // 後來才加入的服務在舊快取中沒有紀錄：不提，卡片就不會列出使用者沒有連結的服務
+        if text("status").is_none() && ai::find(provider).is_some() {
+            continue;
+        }
         let status = text("status")
             .filter(|s| matches!(*s, "ok" | "signed_out" | "error"))
             .unwrap_or("unknown");
@@ -1917,6 +1962,16 @@ pub fn build_live_state(usage_json: &str, host_status: &str) -> String {
             continue;
         }
         for quota in obj.map_or_else(Vec::new, |o| cached_quotas(o, provider)) {
+            if let Window::Balance {
+                hundredths,
+                dollars,
+            } = quota.window
+            {
+                let unit = if dollars { "usd" } else { "points" };
+                let (whole, cents) = (hundredths / 100, hundredths % 100);
+                let _ = write!(out, ";,balance,,,{whole}.{cents:02},{unit}");
+                continue;
+            }
             let reset = quota.reset.map_or_else(String::new, |at| at.to_string());
             let _ = write!(
                 out,
@@ -1952,6 +2007,13 @@ fn cached_quotas(cache: &serde_json::Map<String, Value>, provider: &str) -> Vec<
         return list
             .iter()
             .filter_map(|entry| {
+                if text(entry, "window") == "balance" {
+                    let window = Window::Balance {
+                        hundredths: entry.get("hundredths").and_then(Value::as_u64)?,
+                        dollars: entry.get("dollars").and_then(Value::as_bool)?,
+                    };
+                    return Some(Quota::plain(window, 0, None));
+                }
                 Some(Quota {
                     group: text(entry, "group"),
                     window: Window::from_token(&text(entry, "window")),
@@ -2032,7 +2094,11 @@ fn logout(target: &str, data_dir: &Path) -> Result<(), String> {
         // OpenRouter 的金鑰在網站上管理：只刪除本機憑證。
         delete_credential(data_dir, "ai-openrouter");
     }
-    if matches!(target, "codex" | "claude" | "gemini" | "openrouter" | "all") {
+    let others: Vec<_> = ai::matching(target).collect();
+    for connector in &others {
+        ai::sign_out(*connector, data_dir);
+    }
+    if !others.is_empty() || matches!(target, "codex" | "claude" | "gemini" | "openrouter") {
         Ok(())
     } else {
         Err(format!("未知的供應商: {target}"))
@@ -2072,6 +2138,9 @@ fn revoke_codex_session(credential: &CodexCredential) {
 ///
 /// 更新失敗時只改狀態與錯誤說明：上一次的數值與更新時間都保留，重新啟動後仍能顯示為上次結果。
 fn update_cache(data_dir: &Path, provider: &str, outcome: &FetchOutcome) {
+    if matches!(outcome, FetchOutcome::Later) {
+        return;
+    }
     let path = data_dir.join(CACHE_FILE);
     let mut cache: Value = std::fs::read_to_string(&path)
         .ok()
@@ -2107,6 +2176,18 @@ fn update_cache(data_dir: &Path, provider: &str, outcome: &FetchOutcome) {
                 .quotas
                 .iter()
                 .map(|quota| {
+                    // 餘額沒有 `used`：舊版讀取端會略過這一項，不會當成百分比
+                    if let Window::Balance {
+                        hundredths,
+                        dollars,
+                    } = quota.window
+                    {
+                        return serde_json::json!({
+                            "window": quota.window.token(),
+                            "hundredths": hundredths,
+                            "dollars": dollars,
+                        });
+                    }
                     serde_json::json!({
                         "group": quota.group,
                         "window": quota.window.token(),
@@ -2137,6 +2218,7 @@ fn update_cache(data_dir: &Path, provider: &str, outcome: &FetchOutcome) {
                 Value::from(u64::try_from(now_unix().max(0)).unwrap_or(0)),
             );
         }
+        FetchOutcome::Later => {}
         FetchOutcome::Err(error) => {
             obj.insert(key("status"), Value::from("error"));
             obj.insert(key("error"), Value::from(error.as_str()));
@@ -2151,29 +2233,22 @@ fn update_cache(data_dir: &Path, provider: &str, outcome: &FetchOutcome) {
 /// 登入成功後：同步抓取全部供應商並更新快取。
 fn record_fetch(data_dir: &Path) {
     for provider in provider_ids() {
-        let Some(provider) = Provider::from_arg(provider) else {
-            continue;
-        };
-        let outcome = fetch_provider(provider, data_dir);
-        update_cache(data_dir, provider.key(), &outcome);
+        update_cache(data_dir, provider, &fetch_by_id(provider, data_dir));
     }
 }
 
 /// 執行一個工作；回傳宿主狀態（`ok` / `failed`）。
 fn run_job(job: &Job, data_dir: &Path) -> &'static str {
     match job {
-        Job::Login(provider) => match Provider::from_arg(provider) {
-            Some(provider) => match run_login(provider, data_dir) {
-                Ok(()) => {
-                    record_fetch(data_dir);
-                    "ok"
-                }
-                Err(error) => {
-                    tracing::warn!(provider = provider.key(), %error, "登入未完成");
-                    "failed"
-                }
-            },
-            None => "failed",
+        Job::Login(provider) => match login_by_id(provider, data_dir) {
+            Ok(()) => {
+                record_fetch(data_dir);
+                "ok"
+            }
+            Err(error) => {
+                tracing::warn!(provider, %error, "登入未完成");
+                "failed"
+            }
         },
         Job::Logout(target) => {
             if logout(target, data_dir).is_ok() {
@@ -2183,9 +2258,7 @@ fn run_job(job: &Job, data_dir: &Path) -> &'static str {
                     if *target != "all" && name != *target {
                         continue;
                     }
-                    if let Some(provider) = Provider::from_arg(name) {
-                        update_cache(data_dir, provider.key(), &FetchOutcome::SignedOut);
-                    }
+                    update_cache(data_dir, name, &FetchOutcome::SignedOut);
                 }
                 "ok"
             } else {
@@ -2195,14 +2268,11 @@ fn run_job(job: &Job, data_dir: &Path) -> &'static str {
         Job::Fetch(providers) => {
             let mut failed = false;
             for provider in providers {
-                let Some(provider) = Provider::from_arg(provider) else {
-                    continue;
-                };
-                let outcome = fetch_provider(provider, data_dir);
+                let outcome = fetch_by_id(provider, data_dir);
                 if matches!(outcome, FetchOutcome::Err(_)) {
                     failed = true;
                 }
-                update_cache(data_dir, provider.key(), &outcome);
+                update_cache(data_dir, provider, &outcome);
             }
             if failed { "failed" } else { "ok" }
         }
@@ -2251,6 +2321,8 @@ enum CallbackOutcome {
         code: String,
         /// 授權伺服器發給本應用的用戶端識別碼（僅 Codex 會附帶）。
         client_id: Option<String>,
+        /// 授權伺服器的識別（RFC 9207 的 `iss`；多數服務沒有附上）。
+        issuer: Option<String>,
     },
     /// 授權伺服器回報錯誤（例如使用者按「拒絕」）。
     Denied,
@@ -2298,6 +2370,7 @@ fn parse_callback(request: &str, expected_path: &str, expected_state: &str) -> C
         Some(code) if !code.is_empty() && code.len() <= MAX_CODE_LEN => CallbackOutcome::Code {
             code,
             client_id: lookup("client_id").filter(|id| !id.is_empty()),
+            issuer: lookup("iss").filter(|iss| !iss.is_empty()),
         },
         other => {
             tracing::debug!(
@@ -2376,6 +2449,7 @@ fn wait_for_callback(
     expected_path: &str,
     expected_state: &str,
     deadline: Instant,
+    cancel: &AtomicBool,
 ) -> Result<CallbackOutcome, String> {
     for listener in listeners {
         listener
@@ -2383,6 +2457,9 @@ fn wait_for_callback(
             .map_err(|_| "無法啟動本機回呼監聽".to_string())?;
     }
     while Instant::now() < deadline {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(LOGIN_CANCELLED.to_string());
+        }
         let mut idle = true;
         for listener in listeners {
             match listener.accept() {
@@ -2458,8 +2535,16 @@ fn run_login(provider: Provider, data_dir: &Path) -> Result<(), String> {
         .map_err(|_| "授權網址未通過安全檢查".to_string())?;
     calendar_sys::open_in_browser(&url)?;
     let deadline = Instant::now() + CALLBACK_TIMEOUT;
-    match wait_for_callback(&listeners, provider.callback_path(), &state, deadline)? {
-        CallbackOutcome::Code { code, client_id } => match provider {
+    match wait_for_callback(
+        &listeners,
+        provider.callback_path(),
+        &state,
+        deadline,
+        &LOGIN_CANCEL,
+    )? {
+        CallbackOutcome::Code {
+            code, client_id, ..
+        } => match provider {
             Provider::Codex => {
                 // 重新登入時回呼發來的用戶端識別碼必須與暫存一致；不一致視為新註冊，拒絕。
                 let client_id = match (client_id, existing.as_ref()) {
@@ -2606,6 +2691,53 @@ mod tests {
         }
     }
 
+    /// 每個服務都不顯示。
+    fn all_hidden() -> BTreeMap<String, String> {
+        provider_ids()
+            .map(|id| (format!("show_{id}"), "false".to_string()))
+            .collect()
+    }
+
+    /// 除了 `hidden` 以外的全部服務，依對照表的順序。
+    fn all_except(hidden: &[&str]) -> Vec<&'static str> {
+        provider_ids().filter(|id| !hidden.contains(id)).collect()
+    }
+
+    /// 其他服務的餘額與滾動時段：寫進快取再送出，數值不變；沒有紀錄的服務不提。
+    #[test]
+    fn balances_and_rolling_windows_survive_the_cache() {
+        let dir =
+            std::env::temp_dir().join(format!("deskkit-ai-login-balance-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let balance = |hundredths, dollars| Window::Balance {
+            hundredths,
+            dollars,
+        };
+        let quotas = vec![
+            Quota::plain(Window::Rolling, 42, Some(9)),
+            Quota::plain(balance(1_425, true), 0, None),
+            Quota::plain(balance(125_000, false), 0, None),
+        ];
+        let snapshot = UsageSnapshot::new(None, quotas).expect("snapshot");
+        update_cache(&dir, "kilo", &FetchOutcome::Ok(snapshot));
+        let read = || std::fs::read_to_string(dir.join(CACHE_FILE)).unwrap();
+        let wire = build_live_state(&read(), "ok");
+        assert!(
+            wire.ends_with(
+                "|kilo;ok;;,rolling,42,9;,balance,,,14.25,usd;,balance,,,1250.00,points"
+            ),
+            "{wire}"
+        );
+        assert!(!wire.contains("kimi"));
+        // 限流等待中：快取完全不動
+        let before = read();
+        update_cache(&dir, "kilo", &FetchOutcome::Later);
+        assert_eq!(read(), before);
+        update_cache(&dir, "kilo", &FetchOutcome::SignedOut);
+        assert!(build_live_state(&read(), "ok").ends_with("|kilo;signed_out;"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn rejects_account_actions_without_ai_usage_permission() {
         let cfg = config(&[]);
@@ -2630,12 +2762,7 @@ mod tests {
         let on = config(&[("show_codex", "false")]);
         let defaults = config(&[]);
         let hidden_codex_claude = config(&[("show_codex", "false"), ("show_claude", "false")]);
-        let none = config(&[
-            ("show_codex", "false"),
-            ("show_claude", "false"),
-            ("show_gemini", "false"),
-            ("show_openrouter", "false"),
-        ]);
+        let none = all_hidden();
         let c = ctx(WIDGET_ID, &on);
         assert_eq!(parse_job("ai/sync", &c), Parsed::NotMine);
         assert_eq!(parse_job("stocks/sync", &c), Parsed::NotMine);
@@ -2653,20 +2780,20 @@ mod tests {
             parse_job(" ai/logout?all ", &c),
             Parsed::Run(Job::Logout("all"))
         );
-        // 只隱藏 codex：其余三家仍會抓取
+        // 只隱藏 codex：其餘服務仍會抓取
         assert_eq!(
             parse_job("ai/fetch", &c),
-            Parsed::Run(Job::Fetch(vec!["gemini", "claude", "openrouter"]))
+            Parsed::Run(Job::Fetch(all_except(&["codex"])))
         );
         // 預設同步全部支援的供應商（登入是唯一的資料來源，沒有需要另外開啟的開關）
         assert_eq!(
             parse_job("ai/fetch", &ctx(WIDGET_ID, &defaults)),
-            Parsed::Run(Job::Fetch(vec!["gemini", "claude", "codex", "openrouter"]))
+            Parsed::Run(Job::Fetch(all_except(&[])))
         );
-        // 只隱藏 codex／claude：仍抓取 gemini／openrouter
+        // 只隱藏 codex／claude：仍抓取其他服務
         assert_eq!(
             parse_job("ai/fetch", &ctx(WIDGET_ID, &hidden_codex_claude)),
-            Parsed::Run(Job::Fetch(vec!["gemini", "openrouter"]))
+            Parsed::Run(Job::Fetch(all_except(&["codex", "claude"])))
         );
         // 設定中全部隱藏時不抓取
         assert_eq!(
@@ -2825,12 +2952,7 @@ mod tests {
             std::env::temp_dir().join(format!("deskkit-ai-login-handle-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cfg = config(&[]);
-        let hidden = config(&[
-            ("show_codex", "false"),
-            ("show_claude", "false"),
-            ("show_gemini", "false"),
-            ("show_openrouter", "false"),
-        ]);
+        let hidden = all_hidden();
         let ctx = ActionContext {
             widget_id: WIDGET_ID,
             instance_key: WIDGET_ID,
@@ -2910,6 +3032,7 @@ mod tests {
             CallbackOutcome::Code {
                 code: "abc".to_string(),
                 client_id: None,
+                issuer: None,
             }
         );
         let with_client = "GET /auth/callback?code=abc&client_id=oaiapp_1&state=xyz HTTP/1.1";
@@ -2918,6 +3041,7 @@ mod tests {
             CallbackOutcome::Code {
                 code: "abc".to_string(),
                 client_id: Some("oaiapp_1".to_string()),
+                issuer: None,
             }
         );
         // state 不符、缺少 state、非 GET、路徑不符、沒有查詢字串：一律忽略
@@ -2982,6 +3106,7 @@ mod tests {
             CallbackOutcome::Code {
                 code: "abc".to_string(),
                 client_id: None,
+                issuer: None,
             }
         );
     }

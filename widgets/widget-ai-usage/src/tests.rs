@@ -754,15 +754,12 @@ fn balances_have_no_bar_and_no_percentage() {
 fn only_offered_services_have_a_login_action() {
     let manifest = include_str!("../manifest.toml");
     for provider in &PROVIDERS {
+        // Hugging Face 與 Poe 要看編譯時有沒有用戶端識別碼；欄位固定宣告，開放與否由宿主決定
+        let declared = provider.offered || matches!(provider.id, "huggingface" | "poe");
         let action = format!("id = \"login_{}\"", provider.id);
-        assert_eq!(
-            manifest.contains(&action),
-            provider.offered,
-            "{}",
-            provider.id
-        );
+        assert_eq!(manifest.contains(&action), declared, "{}", provider.id);
         let key = format!("key = \"show_{}\"", provider.id);
-        assert_eq!(manifest.contains(&key), provider.offered, "{}", provider.id);
+        assert_eq!(manifest.contains(&key), declared, "{}", provider.id);
     }
     for action in ["next_page", "open_accounts"] {
         assert!(manifest.contains(&format!("id = \"{action}\"")));
@@ -811,10 +808,12 @@ fn switch_button_only_sits_on_the_small_card() {
             "{size:?}"
         );
     }
-    configure(
-        &mut w,
-        "show_claude = false\nshow_gemini = false\nshow_openrouter = false",
-    );
+    let others: Vec<String> = PROVIDERS
+        .iter()
+        .filter(|p| p.id != "codex")
+        .map(|p| format!("show_{} = false", p.id))
+        .collect();
+    configure(&mut w, &others.join("\n"));
     assert_eq!(buttons(&flat_for(&w, WidgetSize::Small2x2)), Vec::new());
     assert!(!w.on_action("next_provider"));
     configure(&mut w, "show_codex = false");
@@ -883,12 +882,31 @@ fn manifest_keeps_every_saved_key_and_value() {
             "active_provider",
             "choice",
             "codex",
-            owned(&["codex", "claude", "gemini", "openrouter"]),
+            owned(&[
+                "codex",
+                "claude",
+                "gemini",
+                "openrouter",
+                "kimi",
+                "opencode",
+                "mistral",
+                "minimax",
+                "huggingface",
+                "kilo",
+                "poe",
+            ]),
         ),
         ("show_codex", "bool", "true", Vec::new()),
         ("show_claude", "bool", "true", Vec::new()),
         ("show_gemini", "bool", "true", Vec::new()),
         ("show_openrouter", "bool", "true", Vec::new()),
+        ("show_kimi", "bool", "true", Vec::new()),
+        ("show_opencode", "bool", "true", Vec::new()),
+        ("show_mistral", "bool", "true", Vec::new()),
+        ("show_minimax", "bool", "true", Vec::new()),
+        ("show_huggingface", "bool", "true", Vec::new()),
+        ("show_kilo", "bool", "true", Vec::new()),
+        ("show_poe", "bool", "true", Vec::new()),
         ("sync_interval_min", "choice", "15", intervals.clone()),
     ];
     assert_eq!(blocks.len(), expected.len());

@@ -5,8 +5,8 @@
 //! - `id` 是線路格式、設定鍵（`show_<id>`）、動作參數與登入資料檔名（`ai-<id>`）共用的識別碼，
 //!   發行後不得更改；線路中不在表內的識別碼由讀取端略過。
 //! - 表的順序就是卡面上的固定順序。
-//! - 只有 `offered` 的服務會出現在登入清單並由宿主同步；其餘只備妥名稱、圖示與顏色，
-//!   等到有官方的瀏覽器登入與真實用量來源才開放。
+//! - 只有 `offered` 的服務會出現在登入清單並由宿主同步；其餘只備妥名稱、圖示與顏色。
+//!   需要自己登錄用戶端的服務，編譯時有提供識別碼才開放。
 #![forbid(unsafe_code)]
 
 use crate::{Hue, SemanticColor};
@@ -43,14 +43,28 @@ pub struct AiProvider {
     pub offered: bool,
 }
 
-/// 還沒有開放登入的服務：完整名稱與一般名稱相同。
-const fn planned(
+/// 編譯時提供的 Hugging Face 用戶端識別碼（`DESKKIT_HF_CLIENT_ID`；公開資訊，不是密鑰）。
+pub const HUGGINGFACE_CLIENT_ID: Option<&str> = filled(option_env!("DESKKIT_HF_CLIENT_ID"));
+/// 編譯時提供的 Poe 用戶端識別碼（`DESKKIT_POE_CLIENT_ID`；公開資訊，不是密鑰）。
+pub const POE_CLIENT_ID: Option<&str> = filled(option_env!("DESKKIT_POE_CLIENT_ID"));
+
+/// 空字串（發行流程沒有設定變數）視為沒有提供。
+const fn filled(value: Option<&'static str>) -> Option<&'static str> {
+    match value {
+        Some(id) if !id.is_empty() => Some(id),
+        _ => None,
+    }
+}
+
+/// 完整名稱與一般名稱相同的服務。
+const fn service(
     id: &'static str,
     name: &'static str,
     short: &'static str,
     icon: &'static str,
     hue: Hue,
     quota: AiQuotaKind,
+    offered: bool,
 ) -> AiProvider {
     AiProvider {
         id,
@@ -60,7 +74,7 @@ const fn planned(
         icon,
         color: SemanticColor::Hue(hue),
         quota,
-        offered: false,
+        offered,
     }
 }
 
@@ -108,50 +122,79 @@ pub const AI_PROVIDERS: [AiProvider; 13] = {
             quota: Credits,
             offered: true,
         },
-        planned(
+        service(
             "copilot",
             "GitHub Copilot",
             "Copilot",
             "copilot",
             Hue::Leaf,
             Windows,
+            false,
         ),
-        planned("grok", "Grok", "Grok", "grok", Hue::Graphite, Windows),
-        planned("kimi", "Kimi", "Kimi", "kimi", Hue::Sky, Windows),
-        planned(
+        service(
+            "grok",
+            "Grok",
+            "Grok",
+            "grok",
+            Hue::Graphite,
+            Windows,
+            false,
+        ),
+        service("kimi", "Kimi", "Kimi", "kimi", Hue::Sky, Windows, true),
+        service(
             "opencode",
             "OpenCode",
             "OpenCode",
             "opencode",
             Hue::Bronze,
             Windows,
+            true,
         ),
-        planned(
+        service(
             "mistral",
             "Mistral",
             "Mistral",
             "mistral",
             Hue::Indigo,
             Windows,
+            true,
         ),
-        planned(
+        service(
             "minimax",
             "MiniMax",
             "MiniMax",
             "minimax",
             Hue::Pink,
             Windows,
+            true,
         ),
-        planned(
+        service(
             "huggingface",
             "Hugging Face",
             "Hugging Face",
             "huggingface",
             Hue::Lime,
             Balance,
+            HUGGINGFACE_CLIENT_ID.is_some(),
         ),
-        planned("kilo", "Kilo Code", "Kilo", "kilo", Hue::Cyan, Balance),
-        planned("poe", "Poe", "Poe", "poe", Hue::Violet, Balance),
+        service(
+            "kilo",
+            "Kilo Code",
+            "Kilo",
+            "kilo",
+            Hue::Cyan,
+            Balance,
+            true,
+        ),
+        service(
+            "poe",
+            "Poe",
+            "Poe",
+            "poe",
+            Hue::Violet,
+            Balance,
+            POE_CLIENT_ID.is_some(),
+        ),
     ]
 };
 
@@ -194,10 +237,30 @@ mod tests {
         assert_eq!(ai_provider_index("nobody"), None);
     }
 
-    /// 已發行的識別碼不得更改；新的服務還沒有開放。
+    /// 已發行的識別碼不得更改；沒有登入流程或沒有用戶端識別碼的服務不開放。
     #[test]
-    fn only_the_released_services_are_offered() {
-        let ids: Vec<&str> = offered_ai_providers().map(|p| p.id).collect();
-        assert_eq!(ids, ["gemini", "claude", "codex", "openrouter"]);
+    fn only_services_that_can_sign_in_are_offered() {
+        let ids: Vec<&str> = offered_ai_providers()
+            .map(|p| p.id)
+            .filter(|id| !matches!(*id, "huggingface" | "poe"))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "gemini",
+                "claude",
+                "codex",
+                "openrouter",
+                "kimi",
+                "opencode",
+                "mistral",
+                "minimax",
+                "kilo"
+            ]
+        );
+        let offered = |id: &str| offered_ai_providers().any(|p| p.id == id);
+        assert_eq!(offered("huggingface"), HUGGINGFACE_CLIENT_ID.is_some());
+        assert_eq!(offered("poe"), POE_CLIENT_ID.is_some());
+        assert_eq!(filled(Some("")), None);
     }
 }

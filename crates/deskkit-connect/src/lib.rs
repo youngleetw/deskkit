@@ -97,3 +97,8 @@ pub(crate) fn spawn_job(name: &str, job: impl FnOnce() + Send + 'static) {
         tracing::debug!(error = %err, "連結層背景執行緒建立失敗");
     }
 }
+
+/// 登入代碼的顯示在 `p4-accounts` 分支；合併時由該分支的模組取代。
+pub(crate) mod accounts {
+    pub(crate) fn show_device_code(_code: &str) {}
+}
