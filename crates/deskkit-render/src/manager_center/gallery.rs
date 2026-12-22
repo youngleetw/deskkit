@@ -821,8 +821,8 @@ impl ThumbCache {
         }
     }
 
-    /// GPU 裝置遺失：已上傳（CPU 端像素已釋放）的縮圖無法再畫，全部移除，讓排程器重新向宿主要
-    /// （宿主從磁碟快取讀回，不必重跑沙盒）。回傳被移除的鍵。
+    /// GPU 裝置遺失：已上傳（CPU 端像素已釋放）的縮圖無法再畫，全部移除，讓排程器重新向宿主要。
+    /// 回傳被移除的鍵。
     pub fn forget_uploaded(&mut self) -> Vec<ThumbKey> {
         let gone: Vec<ThumbKey> = self
             .entries
