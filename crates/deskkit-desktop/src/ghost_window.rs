@@ -499,6 +499,27 @@ mod tests {
     #[test]
     fn repeated_drags_leave_no_windows_or_gdi_objects() {
         const ROUNDS: u32 = 300;
+        const CHILD: &str = "DESKKIT_GHOST_LEAK_CHILD";
+        // 計數是整個行程的：另開只跑這項測試的行程，才不會算進同時執行的其他測試
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test exe"))
+                .args([
+                    "ghost_window::tests::repeated_drags_leave_no_windows_or_gdi_objects",
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("child test process");
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && text.contains("1 passed"),
+                "{text}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let _guard = serial();
         let mut preview = DropPreviewWindow::try_create();
         let mut ghost = None;
@@ -544,13 +565,13 @@ mod tests {
         drop(preview);
         assert_eq!(ghost_windows(), 0);
         println!("before {before:?}\nafter  {after:?}");
-        // 同一行程的其他測試會同時建立視窗，因此容許少量波動；每輪洩漏一個就會超過 300
+        // 容許系統快取的少量波動；每輪洩漏一個就會超過 300
         for (name, was, now) in [
             ("GDI", before.gdi_objects, after.gdi_objects),
             ("USER", before.user_objects, after.user_objects),
             ("handle", before.handle_count, after.handle_count),
         ] {
-            assert!(now < was + ROUNDS / 5, "{name}: {was} -> {now}");
+            assert!(now < was + ROUNDS / 20, "{name}: {was} -> {now}");
         }
     }
 }

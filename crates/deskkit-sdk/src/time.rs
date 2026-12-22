@@ -3,6 +3,7 @@
 //! 沙盒內沒有時區資料庫；宣告 `[refresh] local_time = true` 的小工具會在設定字串收到
 //! [`HOST_TZ_CONFIG_KEY`]（本機相對 UTC 的分鐘偏移，已含日光節約），以 [`parse_host_tz`] 取出後
 //! 交給 [`LocalDateTime::from_unix_ms`] 換算當地時間。
+#![forbid(unsafe_code)]
 
 /// 宿主附加於設定字串的本機時區鍵名。
 pub const HOST_TZ_CONFIG_KEY: &str = "host_tz_offset_min";

@@ -55,10 +55,10 @@ pub struct DeviceCode {
 pub const NOTICE_TITLE: &str = "登入前請先了解";
 const CODEX_NOTICE: &str = "OpenAI 允許開放原始碼程式使用 ChatGPT 登入，但沒有公開查詢剩餘用量的方式。DeskKit 讀取的是未公開的資料來源，之後可能失效，或被 OpenAI 停用。\n\
      登入後會定期在背景更新，只讀取用量與方案名稱，不會送出任何對話。登入資料加密保存在這台電腦。";
-const CLAUDE_NOTICE: &str = "Anthropic 不允許第三方程式使用 Claude 帳號登入。DeskKit 不是官方程式，登入後帳號可能受到限制，由你自行決定是否繼續。\n\
-     DeskKit 只讀取用量，登入資料加密保存在這台電腦。";
-const ANTIGRAVITY_NOTICE: &str = "Google 表示不允許第三方程式使用個人 Antigravity 帳號登入。DeskKit 不是官方程式，登入後帳號可能受到限制，由你自行決定是否繼續。\n\
-     DeskKit 只讀取用量與方案名稱；帳號還沒開通 Antigravity 時，會先以預設方案替你開通。登入資料加密保存在這台電腦。";
+const CLAUDE_NOTICE: &str = "Anthropic 不允許第三方程式使用 Claude 帳號登入，而 DeskKit 會使用官方程式 Claude Code 的登入身分（用戶端 ID）。登入後帳號可能受到限制，由你自行決定是否繼續。\n\
+     登入的權限包含用你的帳號使用 Claude，但 DeskKit 只讀取用量，不會送出任何對話。Anthropic 也可能拒絕 DeskKit 的連線，這時用量無法更新。登入資料加密保存在這台電腦。";
+const ANTIGRAVITY_NOTICE: &str = "Google 表示不允許第三方程式使用個人 Antigravity 帳號登入，而 DeskKit 會使用官方程式 Antigravity 的登入身分（用戶端 ID）。登入後帳號可能受到限制，由你自行決定是否繼續。\n\
+     Google 沒有只能讀取用量的權限：登入後的權限可以查看、編輯、設定和刪除你的 Google Cloud 資料，並查看你的電子郵件地址。DeskKit 只用它讀取用量與方案名稱；帳號還沒開通 Antigravity 時，會先以預設方案替你開通。Google 也可能拒絕 DeskKit 的連線，這時用量無法更新。登入資料加密保存在這台電腦。";
 const KIMI_NOTICE: &str = "Kimi 的使用守則要求不要冒用用戶端身分，而 DeskKit 會使用 Kimi Code 的登入身分。登入後帳號可能受到限制，由你自行決定是否繼續。\n\
      DeskKit 只讀取用量，登入資料加密保存在這台電腦。";
 const OPENCODE_NOTICE: &str = "DeskKit 會使用 OpenCode 的登入身分，OpenCode 沒有明確允許這種做法。登入後帳號可能受到限制，由你自行決定是否繼續。\n\
@@ -390,6 +390,18 @@ mod tests {
             ]
         );
         assert!(notice_for("claude").is_some_and(|t| t.starts_with("Anthropic 不允許")));
+        // 使用官方程式的登入身分時一定要說，權限很大也要說
+        for (id, words) in [
+            ("claude", &["Claude Code 的登入身分", "使用 Claude"][..]),
+            (
+                "gemini",
+                &["Antigravity 的登入身分", "刪除你的 Google Cloud 資料"],
+            ),
+            ("kimi", &["Kimi Code 的登入身分"]),
+        ] {
+            let text = notice_for(id).unwrap_or_default();
+            assert!(words.iter().all(|w| text.contains(w)), "{id}");
+        }
         assert_eq!(notice_for("openrouter"), None);
         assert_eq!(notice_for("unknown"), None);
     }

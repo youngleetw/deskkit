@@ -49,7 +49,14 @@ fn file_name(prefix: &str, package_id: &str) -> Option<String> {
 
 /// 使用者中斷了帳號連結：`package_id` 的這一種憑證（檔名前綴 `prefix`）連同整併前的舊名稱，以及
 /// 整併備份（`backups\*`）裡的副本一併刪除，否則備份會留下仍可使用的權杖。
-pub(crate) fn forget_everywhere(data_dir: &Path, prefix: &str, package_id: &str) {
+///
+/// # Errors
+/// 有檔案刪不掉。
+pub(crate) fn forget_everywhere(
+    data_dir: &Path,
+    prefix: &str,
+    package_id: &str,
+) -> Result<(), String> {
     let had_shared_file = kinds()
         .iter()
         .any(|(kind, shared)| *kind == prefix && *shared);
@@ -64,28 +71,31 @@ pub(crate) fn forget_everywhere(data_dir: &Path, prefix: &str, package_id: &str)
             names.push(format!("{prefix}.bin"));
         }
     }
-    forget_files(data_dir, &names);
+    forget_files(data_dir, &names)
 }
 
 /// 刪除名稱固定的憑證（例如 AI 帳號的 `ai-codex`），連同整併備份裡的副本。
-pub(crate) fn forget_secret(data_dir: &Path, name: &str) {
-    crate::secret_store::delete(data_dir, name);
+///
+/// # Errors
+/// 有檔案刪不掉。
+pub(crate) fn forget_secret(data_dir: &Path, name: &str) -> Result<(), String> {
+    let deleted = crate::secret_store::delete(data_dir, name);
     let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
-    if !name.is_empty() && name.chars().all(plain) {
-        forget_files(data_dir, &[format!("{name}.bin")]);
+    if name.is_empty() || !name.chars().all(plain) {
+        return deleted;
     }
+    deleted.and(forget_files(data_dir, &[format!("{name}.bin")]))
 }
 
-/// 從資料資料夾與每一份整併備份（含 `superseded`）刪除這些憑證檔。
-fn forget_files(data_dir: &Path, names: &[String]) {
-    let forget_in = |base: &Path| {
+/// 從資料資料夾與每一份整併備份（含 `superseded`）刪除這些憑證檔；一個刪不掉時仍繼續刪其他的。
+fn forget_files(data_dir: &Path, names: &[String]) -> Result<(), String> {
+    let mut result = Ok(());
+    let mut forget_in = |base: &Path| {
         for name in names {
-            let path = base.join(SECRETS_DIR).join(name);
-            match fs::remove_file(&path) {
-                Err(err) if err.kind() != io::ErrorKind::NotFound => {
-                    tracing::warn!(error = %err, "刪除備份中的帳號憑證失敗");
-                }
-                _ => {}
+            let removed = crate::secret_store::remove(&base.join(SECRETS_DIR).join(name));
+            if let Err(err) = removed {
+                tracing::warn!(error = %err, "刪除帳號憑證失敗");
+                result = Err(err);
             }
         }
     };
@@ -96,6 +106,7 @@ fn forget_files(data_dir: &Path, names: &[String]) {
             forget_in(&kept);
         }
     }
+    result
 }
 
 fn folders_in(dir: &Path) -> Vec<std::path::PathBuf> {
@@ -257,9 +268,9 @@ mod tests {
             }
         }
         // 第三方小工具中斷自己的帳號：備份中官方行事曆的不受影響
-        crate::calendar::oauth::disconnect("com.example.third", Provider::Microsoft, &dir);
+        crate::calendar::oauth::disconnect("com.example.third", Provider::Microsoft, &dir).unwrap();
         assert!(dir.join(backup).join(&gone[0]).exists());
-        crate::calendar::oauth::disconnect(TIME, Provider::Microsoft, &dir);
+        crate::calendar::oauth::disconnect(TIME, Provider::Microsoft, &dir).unwrap();
         for base in bases {
             for rel in &gone {
                 assert!(!dir.join(base).join(rel).exists(), "{base}/{rel}");
@@ -327,7 +338,7 @@ mod tests {
         }
         // 名稱不可用來跳出憑證資料夾
         std::fs::write(dir.join("keep.bin"), b"x").unwrap();
-        forget_secret(&dir, "../keep");
+        forget_secret(&dir, "../keep").unwrap();
         assert!(dir.join("keep.bin").exists());
         let _ = std::fs::remove_dir_all(dir);
     }

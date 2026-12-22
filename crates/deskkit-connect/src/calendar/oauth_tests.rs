@@ -352,9 +352,67 @@ fn connection_state_follows_secret_store() {
     secret_store::save(&dir, &name, "rt").unwrap();
     assert!(is_connected(OWNER, Provider::Microsoft, &dir));
     // Microsoft 中斷連結不需連線：只刪除本機權杖
-    disconnect(OWNER, Provider::Microsoft, &dir);
+    disconnect(OWNER, Provider::Microsoft, &dir).unwrap();
     assert!(!is_connected(OWNER, Provider::Microsoft, &dir));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 換發進行到一半時中斷連結、移除小工具或重新登入：換回來的權杖不寫回、不快取、不使用。
+#[test]
+fn a_refresh_never_brings_back_a_disconnected_account() {
+    let answer = r#"{"access_token":"at-late","refresh_token":"rt-late","expires_in":3600}"#;
+    for (idx, provider) in [Provider::Microsoft, Provider::MicrosoftTodo]
+        .into_iter()
+        .enumerate()
+    {
+        let dir =
+            std::env::temp_dir().join(format!("deskkit-oauth-race-{}-{idx}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let widget = format!("com.example.race{idx}");
+        let name = provider.secret_name(&widget).unwrap();
+        let load = || secret_store::load(&dir, &name);
+        // `meanwhile` 在伺服器回應送達之前執行
+        let refresh = |meanwhile: &dyn Fn()| {
+            secret_store::save(&dir, &name, "rt").unwrap();
+            access_token_with(&widget, provider, &ms_client(), &dir, &|_, _, form| {
+                assert!(form.contains("refresh_token=rt"));
+                meanwhile();
+                Ok((200, answer.to_string()))
+            })
+        };
+        let gone = Err(AuthError::NotConnected);
+        assert_eq!(
+            refresh(&|| disconnect(&widget, provider, &dir).unwrap()),
+            gone
+        );
+        assert_eq!(load(), None);
+        assert_eq!(refresh(&|| forget_widget_tokens(&widget, &dir)), gone);
+        assert_eq!(load(), None);
+        // 換成另一次登入：保留新的登入
+        let sign_in = || secret_store::save(&dir, &name, "rt-other").unwrap();
+        assert_eq!(refresh(&sign_in), gone);
+        assert_eq!(load().as_deref(), Some("rt-other"));
+        assert!(cached_token(&widget, provider, &ms_client()).is_none());
+        // 沒有人插隊：照常輪替並快取
+        assert_eq!(refresh(&|| {}), Ok("at-late".to_string()));
+        assert_eq!(load().as_deref(), Some("rt-late"));
+        assert!(cached_token(&widget, provider, &ms_client()).is_some());
+
+        // 登入途中中斷連結：登入取得的權杖也不保存
+        let tokens = parse_token_response(200, answer).unwrap();
+        let claim = Claim::begin(&dir, &name).unwrap();
+        disconnect(&widget, provider, &dir).unwrap();
+        assert!(keep_tokens(claim, &widget, provider, &ms_client(), &tokens).is_err());
+        assert_eq!(load(), None);
+        assert!(cached_token(&widget, provider, &ms_client()).is_none());
+        let claim = Claim::begin(&dir, &name).unwrap();
+        assert_eq!(
+            keep_tokens(claim, &widget, provider, &ms_client(), &tokens),
+            Ok(())
+        );
+        assert_eq!(load().as_deref(), Some("rt-late"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]
@@ -406,7 +464,7 @@ fn other_widgets_cannot_use_tokens_connected_by_calendar() {
         Some(AuthError::NotConnected)
     );
     // 它的中斷連結也不會刪掉別人的權杖
-    disconnect(intruder, Provider::Microsoft, &dir);
+    disconnect(intruder, Provider::Microsoft, &dir).unwrap();
     assert!(is_connected(OWNER, Provider::Microsoft, &dir));
     let _ = std::fs::remove_dir_all(&dir);
 }

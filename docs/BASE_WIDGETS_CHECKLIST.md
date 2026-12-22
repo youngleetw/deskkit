@@ -258,18 +258,22 @@
 - **卡面內容**：每個服務一個區塊，每項額度一條進度條與一個百分比，可選「剩餘」（預設）或「已用」，附重置倒數；有群組額度的服務分開列出。沒有上限的服務（Kilo Code、Hugging Face、Poe）只顯示餘額。所有數字與重置時間都來自官方回應，官方沒有回報的不顯示、不推估。
 - **尺寸與多帳號版面**：只列出已連結的服務。`2×2` 一次一個服務，用「切換」換下一個；`4×2` 四個以內完整顯示，更多時改為精簡列並分頁；`4×4` 最多 8 個、`6×4` 分成兩欄最多 10 個，放不下時按「下一頁」。服務清單、順序、名稱與顏色取自 `crates/deskkit-common/src/ai_providers.rs`。
 - **沒有資料時不顯示任何數字**：沒有連結帳號時顯示「請登入帳號」與「新增帳號」按鈕（開啟設定頁的「帳號」清單）；其他狀態是「更新中…」「無資料」「無法取得用量」（後兩者附「重試」）。更新失敗時保留上一次的官方數值並標示「上次結果」。
-- **支援的服務**：ChatGPT / Codex、Claude、Gemini（Antigravity OAuth）與 OpenRouter（登入取得 API 權杖，永不逾期、不需刷新）。另有 Kimi Code、OpenCode Go、Mistral、MiniMax、Kilo Code，以及編譯時提供用戶端識別碼才開放的 Hugging Face 與 Poe（皆尚未以真實帳號驗證）。Copilot 的公開 API 沒有額度上限、Grok 的用量服務只接受官方程式的標頭，兩者都不提供登入。
+- **支援的服務**：ChatGPT / Codex、Claude、Gemini（Antigravity OAuth）與 OpenRouter（登入取得 API 權杖，永不逾期、不需刷新）。另有 Kimi Code、OpenCode Go、Mistral、MiniMax、Kilo Code，以及編譯時提供用戶端識別碼才開放的 Hugging Face 與 Poe（皆尚未以真實帳號驗證）。Copilot 的公開 API 沒有額度上限、Grok 的用量服務只接受官方程式的標頭，兩者都不提供登入。Claude 與 Antigravity 改用 DeskKit 自己的標頭後是否仍接受連線**尚未實測**。
 - **運作方式**：宿主定期（預設 15 分鐘、最低 10 分鐘；宿主端另有一分鐘下限）直接在宿主程序中向各供應商的用量端點取得額度，寫入 `%LOCALAPPDATA%\DeskKit\ai-usage.json`，再以 `ai_live_state` 回寫小工具。登入時宿主開啟**預設瀏覽器**完成 OAuth（PKCE S256），本機迴路接聽埠接收回呼（Codex `http://127.0.0.1:<port>/auth/callback`、Claude `http://localhost:<port>/callback`、Gemini `http://127.0.0.1:<port>/oauth2callback`、OpenRouter `http://127.0.0.1:<port>/callback`），等待上限 600 秒（與官方 Codex CLI 一致）；登入成功後立即抓取一次。**啟用此小工具即會產生對官方網站的網路呼叫，且本機會保存登入權杖。**
 - **無 WebView**：登入與抓取都在宿主程序中完成，全程式庫沒有任何 WebView 元件（原本的 `deskkit-login.exe` 輔助程式已刪除）。
 - **安全設計**：
   - 權杖以 DPAPI 加密後存在 `%LOCALAPPDATA%\DeskKit\secrets`（每個服務一個 `ai-<識別碼>`，另有安裝識別碼 `ai-host-id`）；登出時連同小工具整併備份裡的副本一起刪除；不寫入任何記錄檔。小工具沙盒只收到狀態、百分比與時間。
   - 回呼接聽只讀請求行、只受理 `state` 相符的請求；授權碼換權杖與刷新都只在宿主內進行，權杖不經過小工具。
-  - 只有 `com.deskkit.ai-usage` 且其 Manifest 宣告 `ai.usage` 權限時可以發出 `ai/login`、`ai/logout`、`ai/fetch` 宿主動作；同一時間只允許一個帳號工作。
+  - 只有 `com.deskkit.ai-usage` 且其 Manifest 宣告 `ai.usage` 權限時可以發出 `ai/login`、`ai/logout`、`ai/fetch` 宿主動作；同一時間只允許一個登入或抓取。
   - ChatGPT／Codex、Claude、Google Antigravity、Kimi Code、OpenCode、Mistral、MiniMax 與 Poe 每次登入前都先顯示說明，使用者選擇「繼續」才會開啟瀏覽器；卡片上的按鈕會改為開啟設定頁並顯示同一段說明（關卡在 `ai_login::handle`，小工具的動作不能略過）。
-  - Codex 登出時盡力向官方撤銷端點作廢刷新權杖（網路失敗不影響本機登出）。
+  - Codex 登出時盡力向官方撤銷端點作廢刷新權杖（網路失敗不影響本機登出）。登出不排隊：進行中的抓取、更新或登入之後都不會把權杖寫回來；檔案刪不掉時會說明沒有完成登出。
+  - **每個請求都以 `DeskKit/<版本>` 作為 `User-Agent`**，不帶其他程式的名稱、版本、平台或用戶端標頭（測試 `older_services_only_ever_say_they_are_deskkit` 逐一檢查）。額外的協定標頭只有 Claude 的 `anthropic-beta: oauth-2025-04-20`、Codex 的 `ChatGPT-Account-Id`，以及 OpenCode、Mistral 的組織／工作區標頭。Antigravity 開通請求必填的 `metadata` 一律寫「未指明」（`*_UNSPECIFIED`）。Claude、Antigravity、Kimi、OpenCode、Mistral 與 MiniMax 仍使用官方程式的用戶端識別碼登入，登入前的說明會寫明。
+  - 服務拒絕（403）、限流（429）或回報其他 4xx 時，所有服務共用同一個間隔：15 分鐘起、每次加倍、最長 6 小時，並遵守 `Retry-After`（最多一天）。被拒絕時帳號清單說明「服務拒絕了 DeskKit 的連線，無法更新」，登入資料保留。只有權杖端點回報更新權杖失效才算登出。
+  - 服務的錯誤內容不保存、不記錄，只留狀態碼與固定清單中的錯誤代碼。權杖檔與用量快取都以「暫存檔、落盤、改名」寫入；更新後的權杖寫不進磁碟時先留在記憶體並於下次補寫。
 - **已知限制與風險**：
-  - 各家訂閱額度沒有公開 API；這裡使用的是各網站的**內部端點**（chatgpt.com `/backend-api/wham/usage`、api.anthropic.com `/api/oauth/usage`、Gemini Antigravity 的 `cloudcode-pa.googleapis.com`／`daily-cloudcode-pa.googleapis.com`），欄位形狀為假設，**未經真實帳號驗證**，可能隨時失效，也可能違反供應商的服務條款。只有 OpenRouter 用官方公開 API（`openrouter.ai/api/v1/credits`，備援 `/api/v1/key`）。端點與欄位路徑集中在 `crates/deskkit-connect/src/ai_login.rs`。端點若與假設不符，卡面會顯示「無法取得用量」而沒有任何替代數值。
+  - 各家訂閱額度沒有公開 API；這裡使用的是各網站的**內部端點**（chatgpt.com `/backend-api/wham/usage`、api.anthropic.com `/api/oauth/usage`、Gemini Antigravity 的 `cloudcode-pa.googleapis.com`／`daily-cloudcode-pa.googleapis.com`），欄位形狀為假設，**未經真實帳號驗證**，可能隨時失效，也可能違反供應商的服務條款。只有 OpenRouter 用官方公開 API（`openrouter.ai/api/v1/credits`，備援 `/api/v1/key`）。端點與解析在 `crates/deskkit-connect/src/ai_login.rs`，各服務的請求在 `crates/deskkit-connect/src/ai/`。端點若與假設不符，卡面會顯示「無法取得用量」而沒有任何替代數值。
   - Codex 以 SIWC 動態用戶端登入後，將 SIWC 權杖用於第一方用量端點（`ChatGPT-Account-Id` 取自 ID 權杖載荷；JWT 只解碼、不驗章）——此組合未經官方文件保證。
+  - Antigravity 登入要求 `cloud-platform`（Code Assist 端點需要，沒有更小的範圍），能查看、編輯與刪除使用者的 Google Cloud 資料；DeskKit 只用來讀取用量、方案名稱與第一次開通。`0.10.0` 以前要求的帳號資料、使用記錄與實驗設定範圍不再要求；既有登入照常有效，重新登入後才會縮小。
   - 使用預設瀏覽器登入：授權流程、帳號切換與企業 SSO 都由瀏覽器處理，本機不再維護登入 cookie 或 profile。
 - **使用步驟**：啟用小工具 → 按卡面上的「新增帳號」並選擇服務（部分服務先顯示說明）→ 預設瀏覽器開啟官方授權頁 → 授權後自動回到 DeskKit → 卡面顯示官方用量。「登出」刪除本機權杖（Codex 另盡力撤銷）。
 - **確認項目**：`[ ]` 已實作、**未以真實帳號實機驗證**。已驗證：宿主 `ai_login` 20 項單元測試（動作解析與權限、回呼判定、用量解析、授權網址參數、權杖序列化、無憑證時的端到端同步）、小工具單元測試、四種尺寸 × 已登入／未登入的離屏渲染與版面稽核（示意資料，含 `0.6.0` 三帳號並列／堆疊版面）。未驗證：真實登入後端點的實際回應與欄位解析、預設瀏覽器回呼的完整流程
