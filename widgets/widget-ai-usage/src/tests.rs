@@ -633,7 +633,7 @@ fn every_quota_is_read_as_one_sentence() {
     );
 }
 
-/// 6×4 四個服務以上：兩個群組、各有相同時段的服務一欄一個群組，朗讀時仍說出群組。
+/// 6×4：兩個群組、各有相同時段的服務一欄一個群組，不論旁邊有幾個服務；朗讀時仍說出群組。
 #[test]
 fn paired_groups_share_rows_on_the_wide_card() {
     let at = NOW_S + DAY;
@@ -641,12 +641,14 @@ fn paired_groups_share_rows_on_the_wide_card() {
         "ai_live_state = v2|ok|1|gemini;ok;Pro;Gemini,604800,7,{at};Gemini,18000,30,{at};\
          Claude/GPT,604800,42,{at};Claude/GPT,18000,0,{at}"
     );
+    let mut flat = Vec::new();
     for id in ["claude", "codex", "openrouter"] {
         let _ = write!(wire, "|{id};ok;;,18000,10,{at};,604800,20,{at}");
-    }
-    let flat = flat_for(&widget(&wire), WidgetSize::XLarge6x4);
-    for name in ["Gemini", "Claude/GPT"] {
-        assert_eq!(texts(&flat).iter().filter(|t| **t == name).count(), 1);
+        flat = flat_for(&widget(&wire), WidgetSize::XLarge6x4);
+        for name in ["Gemini", "Claude/GPT"] {
+            assert_eq!(count(&flat, name), 1, "{id}");
+        }
+        assert!(!texts(&flat).iter().any(|t| t.contains("Gemini\u{200a}")));
     }
     let spoken: Vec<&str> = flat
         .iter()
@@ -662,7 +664,7 @@ fn paired_groups_share_rows_on_the_wide_card() {
     }
 }
 
-/// 6×4 四個服務：`ChatGPT` 與 `OpenRouter` 旁邊的區塊比較高時不留大片空白，順序不變。
+/// 6×4 四個服務：旁邊的區塊比較高時 `ChatGPT` 的兩項額度上下排列，順序不變。
 #[test]
 fn four_services_fill_the_wide_card() {
     let at = NOW_S + DAY;
@@ -691,9 +693,12 @@ fn four_services_fill_the_wide_card() {
     // 兩個群組兩列、Claude 兩項並排一列、OpenRouter 一列；ChatGPT 的兩項上下排列
     assert_eq!(rows.len(), 2 + 1 + 1 + 2);
     assert_eq!(services(&flat), ["gemini", "codex", "claude", "openrouter"]);
-    // 只有一項額度：改為兩欄各依內容排列，仍是固定的順序
+    // 只有一項額度：位置與兩個群組的並排都不變
     let flat = build(&format!("codex;ok;;,2592000,12,{at}"));
-    assert_eq!(services(&flat), ["gemini", "claude", "codex", "openrouter"]);
+    assert_eq!(services(&flat), ["gemini", "codex", "claude", "openrouter"]);
+    for name in ["Gemini", "Claude/GPT"] {
+        assert_eq!(count(&flat, name), 1);
+    }
 }
 
 /// 已登入的服務都設為不顯示時，不會說「請登入帳號」。

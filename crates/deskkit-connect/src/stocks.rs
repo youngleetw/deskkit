@@ -13,6 +13,8 @@
 //! `<代號>|<名稱>|<幣別>|<現價>|<昨收>|<報價時間 UNIX 秒>|<走勢點,以逗號分隔>`；
 //! 抓取失敗的代號只保留代號、其餘欄位留空，由小工具保留上一筆資料；來源明確回覆沒有這個代號時，
 //! 名稱欄為 [`UNKNOWN_SYMBOL`]、其餘留空（舊版小工具視為抓取失敗）。
+//! 抓取失敗但先前成功過的代號帶著上一次的報價，並在第八欄寫明那一次的抓取時間（見 [`remember`]）；
+//! 沒有第八欄的就是這一次取得的報價。
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -28,6 +30,8 @@ use crate::{ActionContext, LiveUpdate, local_time, spawn_job};
 
 const ACTION_PREFIX: &str = "stocks/sync?";
 const LIVE_KEY: &str = "stocks_live_state";
+/// 顯示這些報價的套件。
+const WIDGET_ID: &str = "com.deskkit.stocks";
 const WIRE_VERSION: &str = "1";
 /// 線路格式中，來源沒有這個代號的記號。
 const UNKNOWN_SYMBOL: &str = "?";
@@ -657,6 +661,86 @@ fn to_wire(fetched_s: u64, tz_offset_min: i32, rows: &[(String, Outcome)]) -> St
     out
 }
 
+/// 每個實例最近的線路資料，其中至少有一筆報價；只留在記憶體。
+static LAST_QUOTES: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+/// 線路格式中一筆報價的欄位數（不含上一次的抓取時間）。
+const RECORD_FIELDS: usize = 7;
+
+/// 一筆資料有沒有現價。
+fn has_price(fields: &[&str]) -> bool {
+    fields.get(3).is_some_and(|price| !price.is_empty())
+}
+
+/// 這一次失敗的代號沿用上一次的報價，並註明那是什麼時候取得的；從未成功的照樣留空。
+fn keep_last_quotes(previous: &str, fresh: &str) -> String {
+    let mut records = previous.split(';');
+    let fetched = records
+        .next()
+        .and_then(|header| header.split('|').nth(1))
+        .unwrap_or_default();
+    let kept: BTreeMap<&str, Vec<&str>> = records
+        .map(|record| record.split('|').collect::<Vec<_>>())
+        .filter(|fields| has_price(fields))
+        .filter_map(|fields| Some((*fields.first()?, fields)))
+        .collect();
+    let record = |record: &str| {
+        let mut fields = record.split('|');
+        let symbol = fields.next().unwrap_or_default();
+        let failed = fields.all(str::is_empty);
+        match kept.get(symbol).filter(|_| failed) {
+            Some(old) => {
+                // 連續失敗：時間仍是最後一次成功的時間
+                let at = old.get(RECORD_FIELDS).copied().unwrap_or(fetched);
+                let quote: Vec<&str> = old.iter().copied().take(RECORD_FIELDS).collect();
+                format!("{}|{at}", quote.join("|"))
+            }
+            None => record.to_string(),
+        }
+    };
+    let mut parts = fresh.split(';');
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        out.push(';');
+        out.push_str(&record(part));
+    }
+    out
+}
+
+/// 記住一次抓取的結果，回傳要交給小工具的內容：失敗不會蓋掉上一次取得的報價。
+fn remember(instance_key: &str, fresh: &str) -> String {
+    let mut last = LAST_QUOTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let wire = last.get(instance_key).map_or_else(
+        || fresh.to_string(),
+        |previous| keep_last_quotes(previous, fresh),
+    );
+    let quoted = wire
+        .split(';')
+        .skip(1)
+        .any(|record| has_price(&record.split('|').collect::<Vec<_>>()));
+    if quoted {
+        last.insert(instance_key.to_string(), wire.clone());
+    } else {
+        last.remove(instance_key);
+    }
+    wire
+}
+
+/// 小工具重新載入時補回最近取得的報價；從未取得時不動。
+pub fn restore_quotes(package: &str, instance_key: &str, config: &mut BTreeMap<String, String>) {
+    if package != WIDGET_ID {
+        return;
+    }
+    let last = LAST_QUOTES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(wire) = last.get(instance_key) {
+        config.insert(LIVE_KEY.to_string(), wire.clone());
+    }
+}
+
 fn unix_now_s() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -698,6 +782,7 @@ pub(crate) fn handle(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<Liv
     spawn_job("stocks", move || {
         let rows = collect_quotes(&targets);
         let value = to_wire(unix_now_s(), local_time::utc_offset_minutes(), &rows);
+        let value = remember(&widget_id, &value);
         let _ = tx.send(LiveUpdate {
             widget_id,
             key: LIVE_KEY.to_string(),
@@ -718,6 +803,47 @@ mod tests {
 
     fn close_to(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-6
+    }
+
+    /// 成功、失敗、重新載入：報價與取得的時間都還在，並標明不是這一次的；從未成功時沒有任何數字。
+    #[test]
+    fn a_failed_update_keeps_the_last_quotes_across_a_reload() {
+        const KEY: &str = "com.deskkit.stocks#test-keeps";
+        let reload = |key: &str| {
+            let mut config = BTreeMap::from([("symbols".to_string(), "2330,AAPL".to_string())]);
+            restore_quotes(WIDGET_ID, key, &mut config);
+            config.remove(LIVE_KEY)
+        };
+        let good = "1|100|480;2330|台積電|TWD|2110|2115|90|1,2;AAPL|Apple|USD|350|349|91|";
+        assert_eq!(remember(KEY, good), good);
+        assert_eq!(reload(KEY).as_deref(), Some(good));
+
+        let kept = "1|200|480;2330|台積電|TWD|2110|2115|90|1,2|100;AAPL|Apple|USD|350|349|91||100";
+        assert_eq!(remember(KEY, "1|200|480;2330||||||;AAPL||||||"), kept);
+        assert_eq!(reload(KEY).as_deref(), Some(kept));
+        // 又失敗一次，只有一檔恢復：另一檔仍是最初成功的時間
+        assert_eq!(
+            remember(
+                KEY,
+                "1|300|480;2330||||||;AAPL|Apple|USD|351|349|299|;NEW||||||"
+            ),
+            "1|300|480;2330|台積電|TWD|2110|2115|90|1,2|100;AAPL|Apple|USD|351|349|299|;NEW||||||"
+        );
+        // 來源明確說沒有的代號不沿用；已移除的代號不再保留
+        assert_eq!(
+            remember(KEY, "1|400|480;2330|?|||||"),
+            "1|400|480;2330|?|||||"
+        );
+        assert_eq!(reload(KEY), None);
+
+        let never = "com.deskkit.stocks#test-never";
+        let failed = "1|200|480;2330||||||";
+        assert_eq!(remember(never, failed), failed);
+        assert_eq!(reload(never), None);
+        let mut other = BTreeMap::new();
+        remember(KEY, good);
+        restore_quotes("com.example.other", KEY, &mut other);
+        assert_eq!(other.len(), 0);
     }
 
     #[test]

@@ -1689,6 +1689,12 @@ mod tests {
                 STOCKS_STATE_KEY,
                 "1|1|480;TSLA|Tesla|USD|300|290|1|",
             ),
+            // 更新失敗、沿用上一次的報價
+            (
+                "stocks",
+                STOCKS_STATE_KEY,
+                "1|9|480;TSLA|Tesla|USD|300|290|1||5",
+            ),
         ] {
             assert_eq!(build(id, &[], Some((key, wire))).values[key], wire);
         }

@@ -393,13 +393,7 @@ impl<'a> Block<'a> {
             self.drop_note(at);
             return Some(0);
         }
-        if self.groups.is_some() {
-            return Some(self.hide_row());
-        }
-        (self.rows.len() > 1).then(|| {
-            self.hide_one();
-            1
-        })
+        (self.groups.is_some() || self.rows.len() > 1).then(|| self.hide_some())
     }
 
     /// 分欄時收起剩餘最多的一列；只剩一列時不再分欄，只留剩餘最少的一項。
@@ -413,6 +407,32 @@ impl<'a> Block<'a> {
         self.per_row = 1;
         self.hide_one();
         1
+    }
+
+    /// 收起一部分額度；回傳收起的項數。
+    fn hide_some(&mut self) -> usize {
+        if self.groups.is_some() {
+            return self.hide_row();
+        }
+        self.hide_one();
+        1
+    }
+
+    /// 一欄一個群組時，每一列的兩格並排放得下。
+    fn groups_fit(&self, scale: Scale) -> bool {
+        let needed = |row: &Row<'_>| -> f32 {
+            let cell = |q: &&Quota| {
+                text_ems(&self.label(q)) * scale.label
+                    + self.section.value_ems * scale.value
+                    + CELL_AIR
+            };
+            row.quotas.iter().map(cell).sum()
+        };
+        self.groups.is_none()
+            || self
+                .rows
+                .iter()
+                .all(|row| needed(row) <= self.width - CELL_GAP)
     }
 
     /// 收起剩餘最多的一項（最不需要注意的）。
@@ -449,6 +469,13 @@ impl<'a> Column<'a> {
             quiet,
             hidden: 0,
         }
+    }
+
+    /// 6×4 的半寬欄：兩個群組、時段相同的服務一欄一個群組。
+    fn grouped(sections: &[Section<'a>], quiet: bool, width: f32, scale: Scale) -> Self {
+        let mut column = Self::new(sections, quiet, width, scale);
+        column.blocks = column.blocks.into_iter().map(Block::split_groups).collect();
+        column
     }
 
     fn height(&self) -> f32 {
@@ -506,8 +533,7 @@ impl<'a> Column<'a> {
                 .max_by_key(|&b| this.blocks[b].rows.len())
                 .filter(|&b| this.blocks[b].rows.len() > 1);
             if let Some(b) = longest {
-                this.blocks[b].hide_one();
-                this.hidden += 1;
+                this.hidden += this.blocks[b].hide_some();
             } else if let Some(last) = this.blocks.pop() {
                 let quotas = last.rows.iter().map(|r| r.quotas.len()).sum::<usize>();
                 this.hidden += quotas + usize::from(last.section.balance_row());
@@ -529,14 +555,9 @@ struct Grid<'a> {
 impl<'a> Grid<'a> {
     fn new(sections: &[Section<'a>], quiet: bool, width: f32, scale: Scale) -> Self {
         let (left, right) = sections.split_at(sections.len().div_ceil(2));
-        let column = |part, quiet| {
-            let mut column = Column::new(part, quiet, width, scale);
-            column.blocks = column.blocks.into_iter().map(Block::split_groups).collect();
-            column
-        };
         let mut grid = Self {
-            left: column(left, false),
-            right: column(right, quiet),
+            left: Column::grouped(left, false, width, scale),
+            right: Column::grouped(right, quiet, width, scale),
         };
         grid.level();
         grid
@@ -593,15 +614,6 @@ impl<'a> Grid<'a> {
             }
         }
         self
-    }
-
-    /// 是否有一列的左右兩格高度差很多（較矮的服務下方會留下大片空白）。
-    fn is_uneven(&self) -> bool {
-        const MAX_BLANK: f32 = 40.0;
-        (0..self.rows()).any(|row| {
-            let [left, right] = self.cells(row);
-            (left - right).abs() > MAX_BLANK
-        })
     }
 
     /// 列數：安靜列接在右欄的服務之後。
@@ -1026,10 +1038,14 @@ impl<'a> View<'a> {
                 let name = text(name, scale.label, 600, SemanticColor::Secondary, true);
                 hstack(0.0, vec![name, UiNode::Spacer]).with_flex_share(share)
             });
+            if spread {
+                children.push(UiNode::Spacer);
+            }
             children.push(hstack(CELL_GAP, names.collect()));
         }
-        for row in &block.rows {
-            if spread {
+        for (at, row) in block.rows.iter().enumerate() {
+            // 群組名稱緊貼第一列
+            if spread && (at > 0 || block.groups.is_none()) {
                 children.push(UiNode::Spacer);
             }
             let cells: Vec<UiNode> = row
@@ -1249,7 +1265,7 @@ impl<'a> View<'a> {
         card(STACK_GAP, children)
     }
 
-    /// 四個以內的服務依高度分成左右兩欄，各欄由上而下；兩欄字級一致。
+    /// 三個以內的服務依高度分成左右兩欄，各欄由上而下；兩欄字級一致。
     fn split_columns(
         sections: &[Section<'a>],
         quiet: bool,
@@ -1261,30 +1277,34 @@ impl<'a> View<'a> {
             .min_by(|&a, &b| {
                 let taller = |at: usize| {
                     let measure = |part: &[Section<'a>], quiet| {
-                        Column::new(part, quiet, width, Scale::NORMAL).height()
+                        Column::grouped(part, quiet, width, Scale::NORMAL).height()
                     };
                     measure(&sections[..at], false).max(measure(&sections[at..], quiet))
                 };
                 taller(a).total_cmp(&taller(b))
             })
             .unwrap_or(sections.len());
-        let mut left = Self::fit(&sections[..split], false, width, budget);
-        let mut right = Self::fit(&sections[split..], quiet, width, budget);
-        // 兩欄字級一致：取較小的一組
-        let scale = if (left.scale.value, left.scale.gap) < (right.scale.value, right.scale.gap) {
-            left.scale
-        } else {
-            right.scale
+        let build = |scale| {
+            [
+                Column::grouped(&sections[..split], false, width, scale),
+                Column::grouped(&sections[split..], quiet, width, scale),
+            ]
         };
-        for (column, part, quiet) in [
-            (&mut left, &sections[..split], false),
-            (&mut right, &sections[split..], quiet),
-        ] {
-            if column.scale != scale {
-                *column = Column::new(part, quiet, width, scale).shrink_to(budget);
-            }
-        }
-        [left, right]
+        let fits = |columns: &[Column<'_>; 2]| {
+            columns.iter().all(|column| {
+                column.height() <= budget
+                    && column.blocks.iter().all(|b| b.groups_fit(column.scale))
+            })
+        };
+        // 兩欄字級一致：由大到小找第一組兩欄都不必省略任何內容的字級
+        [Scale::MEDIUM, Scale::ROOMY]
+            .into_iter()
+            .map(build)
+            .find(|columns| fits(columns))
+            .or_else(|| {
+                Some(build(Scale::COZY).map(|c| c.drop_notes_to(budget))).filter(|c| fits(c))
+            })
+            .unwrap_or_else(|| build(Scale::NORMAL).map(|c| c.shrink_to(budget)))
     }
 
     /// 6×4：服務分成高度相近的左右兩欄，沒有資料的服務排在右欄最後；只有一個服務時不分欄。
@@ -1302,25 +1322,15 @@ impl<'a> View<'a> {
             children.push(self.footer(column.hidden, page.others));
             return card(STACK_GAP, children);
         }
-        let aligned = |grid: &Grid<'_>| {
+        if sections.len() >= DETAILED_MAX {
+            let grid = Grid::fit(&sections, quiet, HALF, budget);
             let hidden = grid.left.hidden + grid.right.hidden;
-            let mut children = self.grid(grid, rest);
+            let mut children = self.grid(&grid, rest);
             children.push(UiNode::Spacer);
             children.push(self.footer(hidden, page.others));
-            card(STACK_GAP, children)
-        };
-        if sections.len() > DETAILED_MAX {
-            return aligned(&Grid::fit(&sections, quiet, HALF, budget));
+            return card(STACK_GAP, children);
         }
         let [left, right] = Self::split_columns(&sections, quiet, HALF, budget);
-        if sections.len() == DETAILED_MAX {
-            // 左右對齊會留下大片空白時，改為兩欄各依內容排列（順序不變）
-            let grid = Grid::fit(&sections, quiet, HALF, budget);
-            let more_hidden = left.hidden + right.hidden > grid.left.hidden + grid.right.hidden;
-            if !grid.is_uneven() || more_hidden {
-                return aligned(&grid);
-            }
-        }
         let hidden = left.hidden + right.hidden;
         let stack = |mut children: Vec<UiNode>| {
             children.push(UiNode::Spacer);

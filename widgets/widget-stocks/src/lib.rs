@@ -584,6 +584,7 @@ impl StocksWidget {
         let tz_offset = header.get(2).and_then(|f| f.trim().parse::<i32>().ok());
 
         let (mut matched, mut succeeded, mut unknown) = (0_usize, 0_usize, 0_usize);
+        let mut kept_s: Option<u64> = None;
         for record in records {
             let fields: Vec<&str> = record.split('|').collect();
             let symbol = fields.first().map_or("", |f| f.trim());
@@ -592,11 +593,15 @@ impl StocksWidget {
             };
             matched += 1;
             entry.unknown = fields.get(1).is_some_and(|f| f.trim() == UNKNOWN_SYMBOL);
+            // 有第八欄：這一次失敗，宿主帶回上一次取得的報價與當時的時間。
+            // 時間比這次晚（系統時鐘往回調）也一樣是舊報價，不能當成剛更新
+            let kept = fields.get(7).map(|f| f.trim().parse::<u64>().ok());
             if let Some(quote) = parse_quote(&fields) {
                 entry.quote = Some(quote);
-                entry.missing = false;
-                entry.ok_s = Some(fetched_s);
-                succeeded += 1;
+                entry.missing = kept.is_some();
+                entry.ok_s = kept.unwrap_or(Some(fetched_s));
+                kept_s = kept_s.max(kept.flatten());
+                succeeded += usize::from(kept.is_none());
             } else {
                 // 保留上一筆報價，只標記這次沒有取得
                 entry.missing = true;
@@ -614,6 +619,8 @@ impl StocksWidget {
         self.last_failed = succeeded == 0 && unknown < matched;
         if succeeded > 0 {
             self.last_ok_s = Some(fetched_s);
+        } else {
+            self.last_ok_s = self.last_ok_s.max(kept_s);
         }
     }
 
@@ -2131,6 +2138,41 @@ stocks_live_state = {LIVE}"
                 && n.parent == change.and_then(|i| nodes[i].parent))
         );
         assert!(!texts(&nodes).iter().any(|t| t == PERIOD_LABEL));
+    }
+
+    /// 更新失敗後重新載入：宿主帶回的報價照常顯示，並寫明是什麼時候更新的。
+    #[test]
+    fn a_reload_after_a_failure_still_shows_the_last_quotes() {
+        let kept =
+            "1|1796904774|480;2330|台積電|TWD|2110|2115|1796901000|2100,2110|1796901174;AAPL||||||";
+        let w = widget_with(&format!("symbols = 2330,AAPL\nstocks_live_state = {kept}"));
+        assert!(w.last_failed && w.entries[0].missing);
+        assert_eq!(w.last_ok_s, Some(1_796_901_174));
+        assert_eq!(w.status_text(NOW_MS), "無法取得報價 · 更新於 19:12");
+        for size in SIZES {
+            let all = texts(&render(&w, size));
+            assert!(all.iter().any(|t| t == "2,110.00"), "{size:?} {all:?}");
+        }
+        // 時鐘往回調，或時間讀不出來：仍標明不是這一次的報價
+        for (kept_at, text) in [
+            ("1796901174", "無法取得報價 · 更新於 19:12"),
+            ("x", "無法取得報價"),
+        ] {
+            let w = widget_with(&format!(
+                "symbols = 2330\nstocks_live_state = 1|1796880000|480;2330|台積電|TWD|2110|2115|1796879000||{kept_at}"
+            ));
+            assert!(w.last_failed && w.entries[0].quote.is_some());
+            assert_eq!(w.status_text(NOW_MS), text);
+        }
+        // 之後有一檔更新成功：另一檔仍記得自己的時間，整體不再是失敗
+        let mut w = w;
+        w.on_config_changed(
+            "stocks_live_state = 1|1796908374|480;2330|台積電|TWD|2110|2115|1796901000||1796901174;AAPL|Apple|USD|350|349|1796908000|",
+        )
+        .expect("config");
+        assert!(!w.last_failed);
+        assert_eq!(w.last_ok_s, Some(1_796_908_374));
+        assert_eq!(w.entries[0].ok_s, Some(1_796_901_174));
     }
 
     #[test]

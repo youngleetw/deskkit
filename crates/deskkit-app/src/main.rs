@@ -2495,6 +2495,8 @@ fn load_package_sandbox_as(
     let mut config_values = loaded.values;
     if !preview {
         accounts::apply_linked_state(&mut config_values, &pkg.manifest, configs_dir);
+        // 改尺寸或重新安裝後重建：先顯示最近取得的報價，不必等下一次更新成功
+        deskkit_connect::restore_quotes(pkg.id(), instance_key, &mut config_values);
     }
     let init_kv = serialize_config_kv(&config_values);
     let manifest = pkg.manifest.clone();

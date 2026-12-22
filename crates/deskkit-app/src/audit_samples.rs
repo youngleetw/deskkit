@@ -687,6 +687,18 @@ fn ai_usage() -> Vec<AuditSample> {
     ]
 }
 
+/// 更新失敗、每一檔都帶著上一次報價的線路資料。
+fn kept_quotes(now_s: u64) -> String {
+    let (header, records) = DEMO_QUOTES.split_once(';').unwrap_or((DEMO_QUOTES, ""));
+    let mut parts = header.split('|');
+    let (_, at) = (parts.next(), parts.next().unwrap_or_default());
+    let mut out = format!("stocks_live_state = 1|{now_s}|480");
+    for record in records.split(';') {
+        let _ = write!(out, ";{record}|{at}");
+    }
+    out
+}
+
 fn stocks() -> Vec<AuditSample> {
     let now_s = DEMO_NOW_MS / 1_000;
     let spark = "101,104,99,97,103,108,112,107,110,115,111,118";
@@ -707,6 +719,8 @@ fn stocks() -> Vec<AuditSample> {
             .push(format!(
                 "stocks_live_state = 1|{now_s}|480;2330||||||;0050||||||;AAPL||||||;NVDA||||||;^TWII||||||"
             )),
+        // 同上，但更新失敗之後又重新載入：只有宿主帶回的上一次報價
+        sample("offline-reloaded").push(kept_quotes(now_s)),
         sample("missing-symbol")
             .with_config("symbols", "1199,DEMO,NOPE,^IDX")
             .push(format!(
