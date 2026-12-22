@@ -1,0 +1,497 @@
+//! 兩種模式共用的資料、狀態字詞、配色與版面元件。
+
+#![forbid(unsafe_code)]
+
+use deskkit_sdk::{
+    BatterySnapshot, CARD_GAP_TIGHT_DIP, CARD_PADDING_DIP, FONT_BODY_MIN_DIP,
+    FONT_SECONDARY_MIN_DIP, FlatUiNode, MaskedTelemetryBatch, SemanticColor, UiNode, WidgetSize,
+    WirelessDeviceBattery, WirelessDeviceKind,
+};
+
+/// 多裝置總覽與沒有裝置時的卡片標題。
+pub const TITLE: &str = "電池";
+
+/// 圓環的最小邊長 (DIP)，由版面引擎規定。
+const RING_MIN_DIP: f32 = 64.0;
+
+/// 剩餘高度的分配權重倍率：遠大於引擎給格線與圓環列的下限 1，分配結果只取決於 [`Card`] 的設計值。
+const GROW_SCALE: f32 = 1_000.0;
+
+/// 解析布林設定值。
+pub fn parse_bool(value: &str) -> bool {
+    matches!(value, "true" | "1")
+}
+
+/// 一部裝置（本機電池或無線週邊）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    /// 圖示名稱
+    pub icon: &'static str,
+    /// 裝置類型
+    pub kind: &'static str,
+    /// 裝置名稱
+    pub name: String,
+    /// 電量百分比
+    pub percent: u8,
+    /// 是否充電中（本機為接上電源）
+    pub charging: bool,
+    /// 連線方式；本機為空字串
+    pub protocol: String,
+    /// 本機電池才有的資訊
+    pub host: Option<HostFacts>,
+}
+
+/// 本機電池才有的資訊；系統沒有提供時為 `None`，不估算。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostFacts {
+    /// 剩餘使用分鐘數
+    pub remaining_mins: Option<u32>,
+    /// 電池健康度百分比
+    pub health_pct: Option<u8>,
+    /// 充電循環次數
+    pub cycle_count: Option<u32>,
+}
+
+impl Device {
+    fn wireless(dev: &WirelessDeviceBattery) -> Self {
+        let (icon, kind) = match dev.kind {
+            WirelessDeviceKind::Mouse => ("mouse", "滑鼠"),
+            WirelessDeviceKind::Keyboard => ("keyboard", "鍵盤"),
+            WirelessDeviceKind::Headset => ("headset", "耳機"),
+            WirelessDeviceKind::Gamepad => ("gamepad", "手把"),
+            WirelessDeviceKind::Other => ("battery", "週邊"),
+        };
+        Self {
+            icon,
+            kind,
+            name: dev.name.clone(),
+            percent: dev.percent.min(100),
+            charging: dev.charging,
+            protocol: match dev.protocol.as_str() {
+                "BLE" | "Bluetooth" => "藍牙".to_string(),
+                other => other.to_string(),
+            },
+            host: None,
+        }
+    }
+
+    fn from_host(battery: &BatterySnapshot) -> Option<Self> {
+        battery.percent.map(|percent| Self {
+            icon: "laptop",
+            kind: "本機電池",
+            name: "本機".to_string(),
+            percent: percent.min(100),
+            charging: battery.ac_powered,
+            protocol: String::new(),
+            host: Some(HostFacts {
+                remaining_mins: battery.remaining_secs.map(|s| s / 60).filter(|m| *m > 0),
+                health_pct: battery.health_pct,
+                cycle_count: battery.cycle_count,
+            }),
+        })
+    }
+
+    /// 電量比例。
+    pub fn ratio(&self) -> f32 {
+        f32::from(self.percent) / 100.0
+    }
+
+    /// 百分比文字。
+    pub fn percent_text(&self) -> String {
+        format!("{}%", self.percent)
+    }
+}
+
+/// 剩餘時間文字。
+pub fn duration_text(mins: u32) -> String {
+    match (mins / 60, mins % 60) {
+        (0, m) => format!("{m} 分鐘"),
+        (h, 0) => format!("{h} 小時"),
+        (h, m) => format!("{h} 小時 {m} 分"),
+    }
+}
+
+/// 兩種模式共用的遙測資料與共用設定。
+#[derive(Debug)]
+pub struct PowerData {
+    battery: Option<BatterySnapshot>,
+    wireless: Vec<WirelessDeviceBattery>,
+    /// 低電量門檻百分比
+    pub low_battery_warn: u8,
+    /// 是否顯示連線方式
+    pub show_protocol: bool,
+}
+
+impl Default for PowerData {
+    fn default() -> Self {
+        Self {
+            battery: None,
+            wireless: Vec::new(),
+            low_battery_warn: 15,
+            show_protocol: false,
+        }
+    }
+}
+
+impl PowerData {
+    /// 寫入遙測；畫面會改變時回傳 `true`。
+    pub fn update(&mut self, batch: &MaskedTelemetryBatch) -> bool {
+        let before = (self.is_loading(), self.host());
+        if let Some(battery) = &batch.battery {
+            self.battery = Some(battery.clone());
+        }
+        // 剩餘時間以分鐘比較：秒數變動不重繪
+        let mut changed = before != (self.is_loading(), self.host());
+        if let Some(wireless) = &batch.wireless_devices {
+            if self.wireless != *wireless {
+                self.wireless.clone_from(wireless);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// 首筆電池資料尚未到達，也沒有任何無線裝置。桌機沒有電池時資料仍會到達，不算載入中。
+    pub fn is_loading(&self) -> bool {
+        self.battery.is_none() && self.wireless.is_empty()
+    }
+
+    /// 本機電池。
+    pub fn host(&self) -> Option<Device> {
+        self.battery.as_ref().and_then(Device::from_host)
+    }
+
+    /// 無線裝置，依宿主回報的順序。
+    pub fn wireless(&self) -> impl Iterator<Item = Device> + '_ {
+        self.wireless.iter().map(Device::wireless)
+    }
+
+    /// 是否達到低電量門檻（充電中不算）。
+    pub const fn is_low(&self, dev: &Device) -> bool {
+        !dev.charging && dev.percent <= self.low_battery_warn
+    }
+
+    /// 圓環與進度條的顏色。
+    pub const fn level_color(&self, dev: &Device) -> SemanticColor {
+        if self.is_low(dev) {
+            SemanticColor::Danger
+        } else if !dev.charging && dev.percent <= 30 {
+            SemanticColor::Warning
+        } else {
+            SemanticColor::Success
+        }
+    }
+
+    /// 狀態字詞。
+    pub const fn state(&self, dev: &Device) -> &'static str {
+        if dev.charging {
+            if dev.percent == 100 {
+                "已充飽"
+            } else {
+                "充電中"
+            }
+        } else if self.is_low(dev) {
+            "電量偏低"
+        } else if dev.host.is_some() {
+            "使用電池"
+        } else {
+            "已連線"
+        }
+    }
+
+    /// 狀態文字：本機使用電池時改寫剩餘時間；開啟「顯示連線方式」時把連線方式接在前面。
+    pub fn status(&self, dev: &Device) -> String {
+        let state = self.state(dev);
+        let remaining = dev.host.and_then(|host| host.remaining_mins);
+        if let Some(mins) = remaining.filter(|_| !dev.charging && !self.is_low(dev)) {
+            format!("剩餘 {}", duration_text(mins))
+        } else if self.show_protocol && !dev.protocol.is_empty() {
+            format!("{} · {state}", dev.protocol)
+        } else {
+            state.to_string()
+        }
+    }
+
+    /// 狀態文字的顏色：只有需要處理的低電量用警示色。
+    pub const fn status_color(&self, dev: &Device) -> SemanticColor {
+        if self.is_low(dev) {
+            SemanticColor::Danger
+        } else {
+            SemanticColor::Secondary
+        }
+    }
+
+    /// 狀態文字節點。
+    pub fn status_node(&self, dev: &Device, size: f32) -> UiNode {
+        label(self.status(dev), size, 500, self.status_color(dev))
+    }
+
+    /// 百分比數字；低電量為警示色。
+    pub fn percent_node(&self, dev: &Device, size: f32) -> UiNode {
+        let color = if self.is_low(dev) {
+            SemanticColor::Danger
+        } else {
+            SemanticColor::Primary
+        };
+        number(dev.percent_text(), size, color)
+    }
+
+    /// 圓環，中央為 `value`（百分比或裝置圖示）。
+    pub fn ring(&self, dev: &Device, value: String) -> UiNode {
+        UiNode::RingGauge {
+            label: String::new(),
+            ratio: dev.ratio(),
+            value_text: value,
+            color: self.level_color(dev),
+        }
+    }
+
+    /// 不帶文字的電量條。
+    pub fn bar(&self, dev: &Device) -> UiNode {
+        UiNode::ProgressBar {
+            label: String::new(),
+            ratio: dev.ratio(),
+            value_text: String::new(),
+            color: self.level_color(dev),
+        }
+    }
+}
+
+/// 單行文字，放不下時由引擎省略。
+pub fn label(content: impl Into<String>, size: f32, weight: u16, color: SemanticColor) -> UiNode {
+    UiNode::Text {
+        content: content.into(),
+        size,
+        weight,
+        color,
+        tabular_nums: true,
+        ellipsis: true,
+    }
+}
+
+/// 等寬數字，不省略。
+pub fn number(content: String, size: f32, color: SemanticColor) -> UiNode {
+    UiNode::Text {
+        content,
+        size,
+        weight: 600,
+        color,
+        tabular_nums: true,
+        ellipsis: false,
+    }
+}
+
+/// 充電中的閃電圖示。
+pub fn bolt(size: f32) -> UiNode {
+    let node = UiNode::Text {
+        content: "[bolt]".to_string(),
+        size,
+        weight: 600,
+        color: SemanticColor::Success,
+        tabular_nums: false,
+        ellipsis: false,
+    };
+    // 圖示寬約 1.12 個字級，版面會捨去小數；指定整數寬度才不會被切掉邊緣
+    node.with_width((size * 1.15).ceil())
+}
+
+/// 單色裝置圖示。
+pub fn icon(name: &str, dip: u8) -> UiNode {
+    UiNode::Image {
+        asset_id: format!("icon:{name}:secondary:plain@{dip}"),
+        corner_radius: 0.0,
+    }
+}
+
+/// 橫列。
+pub fn row(gap: f32, children: Vec<UiNode>) -> UiNode {
+    UiNode::HStack {
+        gap,
+        padding: 0.0,
+        children,
+    }
+}
+
+/// 直欄。
+pub fn column(gap: f32, children: Vec<UiNode>) -> UiNode {
+    UiNode::VStack {
+        gap,
+        padding: 0.0,
+        children,
+    }
+}
+
+/// 水平置中。
+pub fn centered(node: UiNode) -> UiNode {
+    row(0.0, vec![UiNode::Spacer, node, UiNode::Spacer])
+}
+
+/// 把裝置名稱排進 `width_dip`：放不下時在空白處換行，至多兩行；仍放不下的部分由引擎省略。
+///
+/// 小工具量不到實際字寬，依字元種類以略寬的比例估計。
+pub fn wrap_name(name: &str, size: f32, width_dip: f32) -> Vec<String> {
+    let fits = |text: &str| {
+        let em: f32 = text
+            .chars()
+            .map(|c| match c {
+                _ if u32::from(c) >= 0x2E80 => 1.0,
+                'M' | 'W' => 0.88,
+                'A'..='Z' => 0.7,
+                ' ' | '-' | '.' | '\'' => 0.35,
+                'a'..='z' => 0.53,
+                _ => 0.56,
+            })
+            .sum();
+        em * size <= width_dip
+    };
+    if fits(name) {
+        return vec![name.to_string()];
+    }
+    // 第一行盡量排滿：取放得下的最後一個空白
+    name.match_indices(' ')
+        .rfind(|(at, _)| fits(&name[..*at]))
+        .map_or_else(
+            || vec![name.to_string()],
+            |(at, _)| vec![name[..at].to_string(), name[at + 1..].to_string()],
+        )
+}
+
+/// 卡片標題列：左為標題，右側選配補充（同字級，基線一致）。
+pub fn header(title: impl Into<String>, trailing: Option<UiNode>) -> UiNode {
+    let mut children =
+        vec![label(title, FONT_BODY_MIN_DIP, 600, SemanticColor::Secondary).with_flex_share(1.0)];
+    children.extend(trailing);
+    row(6.0, children)
+}
+
+/// 卡面：一個直欄，並指定剩餘高度如何分給各子節點。
+///
+/// 圓環沒有固定高度，由所在列分到的高度決定。每個子節點的權重就是設計上要多分到的 DIP，
+/// 權重總和等於實際剩餘高度時恰為設計值；字高與估計不同時，誤差依比例分攤。
+#[derive(Debug)]
+pub struct Card {
+    gap: f32,
+    items: Vec<(UiNode, f32)>,
+}
+
+impl Card {
+    /// 建立卡面；`gap` 為各子節點之間的固定間距。
+    pub const fn new(gap: f32) -> Self {
+        Self {
+            gap,
+            items: Vec::new(),
+        }
+    }
+
+    /// 高度等於內容的節點。
+    pub fn fixed(self, node: UiNode) -> Self {
+        self.grow(node, 0.0)
+    }
+
+    /// 在內容高度之外多分到 `extra_dip` 的節點。
+    pub fn grow(mut self, node: UiNode, extra_dip: f32) -> Self {
+        self.items.push((node, extra_dip.max(0.0)));
+        self
+    }
+
+    /// 高度約 `dip` 的留白。
+    pub fn space(self, dip: f32) -> Self {
+        self.grow(UiNode::Spacer, dip)
+    }
+
+    /// 直徑約 `diameter_dip` 的圓環列。
+    pub fn rings(self, node: UiNode, diameter_dip: f32) -> Self {
+        self.grow(node, diameter_dip - RING_MIN_DIP)
+    }
+
+    /// 樹狀節點。
+    pub fn into_node(self) -> UiNode {
+        UiNode::VStack {
+            gap: self.gap,
+            padding: CARD_PADDING_DIP,
+            children: self.items.into_iter().map(|(node, _)| node).collect(),
+        }
+    }
+
+    /// 扁平節點，套用高度分配。
+    pub fn into_flat(self) -> Vec<FlatUiNode> {
+        let grows: Vec<f32> = self.items.iter().map(|(_, dip)| dip * GROW_SCALE).collect();
+        let mut flat = self.into_node().to_flat_nodes();
+        let root = flat.first().map(|node| node.id);
+        let children = flat
+            .iter_mut()
+            .filter(|node| node.parent.is_some() && node.parent == root);
+        for (node, grow) in children.zip(grows) {
+            node.style.flex_grow = grow;
+        }
+        flat
+    }
+}
+
+/// 沒有電量可顯示時的說明。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    /// 圖示名稱
+    pub icon: &'static str,
+    /// 主文字
+    pub headline: String,
+    /// 說明；2×2 寬度有限，每段各佔一行，其他尺寸接成一行
+    pub details: &'static [&'static str],
+}
+
+impl Notice {
+    /// 首筆資料尚未到達。
+    pub fn loading() -> Self {
+        Self {
+            icon: "battery",
+            headline: "等待資料".to_string(),
+            details: &[],
+        }
+    }
+
+    /// 沒有電池也沒有無線裝置（例如桌機）。
+    pub fn no_devices() -> Self {
+        Self {
+            icon: "battery",
+            headline: "沒有可顯示的裝置".to_string(),
+            details: &["連接藍牙或無線裝置", "後會顯示電量"],
+        }
+    }
+
+    /// 標題之下置中的圖示、主文字與說明。
+    pub fn card(self, size: WidgetSize) -> Card {
+        let large = matches!(size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4);
+        let (icon_dip, headline_size, detail_size) = if large {
+            (48, 17.0, FONT_BODY_MIN_DIP)
+        } else {
+            (28, FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP)
+        };
+        let mut card = Card::new(CARD_GAP_TIGHT_DIP)
+            .fixed(header(TITLE, None))
+            .space(1.0)
+            .fixed(centered(icon(self.icon, icon_dip)))
+            .fixed(centered(label(
+                self.headline,
+                headline_size,
+                600,
+                SemanticColor::Primary,
+            )));
+        let lines = if size == WidgetSize::Small2x2 {
+            self.details.iter().map(ToString::to_string).collect()
+        } else if self.details.is_empty() {
+            Vec::new()
+        } else {
+            vec![self.details.concat()]
+        };
+        if !lines.is_empty() {
+            card = card.fixed(column(
+                0.0,
+                lines
+                    .into_iter()
+                    .map(|line| centered(label(line, detail_size, 400, SemanticColor::Secondary)))
+                    .collect(),
+            ));
+        }
+        card.space(1.0)
+    }
+}
