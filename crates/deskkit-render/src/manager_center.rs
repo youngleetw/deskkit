@@ -91,6 +91,7 @@ use crate::typography::{FontSystem, soften_weight};
 use crate::{RenderError, WallpaperBlurCache};
 
 mod a11y;
+pub mod card_tilt;
 mod collate;
 mod colors;
 mod focus_ring;
