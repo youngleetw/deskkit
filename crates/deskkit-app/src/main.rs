@@ -7620,6 +7620,7 @@ fn render_manager_previews(
     shots.extend(high_contrast_preview_shots(&base, registry));
     shots.extend(focus_preview_shots(&base, registry));
     shots.extend(shelf_preview_shots(&base));
+    shots.extend(settings_preview_shots(&base));
     // 「情境」群組、匯入工作表與訊息（`R-27`；淺色、深色與高對比）
     shots.extend(scenes::preview_shots(&base));
     // 小工具庫與設定頁的縮圖：與實機相同，以獨立的沙盒實例與固定示意資料產生
@@ -7797,6 +7798,7 @@ fn system_prefs_preview_shots() -> Vec<SystemPrefsShot> {
         ("deskkit_blue_toggles_light", 2, false, false, appearance, true),
         ("text150_appearance_light", 0, true, false, appearance, false),
         ("text150_gallery_dark", 0, true, true, gallery, false),
+        ("text150_widget_light", 0, true, false, widget, false),
     ];
     rows.into_iter()
         .map(
@@ -8106,6 +8108,123 @@ fn instance_preview_shots(
             "manager_instance_packages",
         ),
     ]
+}
+
+/// 小工具設定頁（T4.1）：每個官方套件的整頁（深色收合「進階設定」、淺色展開、高對比展開），
+/// 以及開啟中的下拉選單（往下、往上翻、23 個選項捲動）與最小視窗大小。
+#[allow(clippy::too_many_lines)]
+fn settings_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
+    // 高到放得下整頁：一張圖就看得到全部設定
+    const PAGE: (f32, f32) = (820.0, 1500.0);
+    let mut shots: Vec<PreviewShot> = Vec::new();
+    let mut page = |input: &ManagerCenterInput, idx: usize, name: String, tag: &str| {
+        let mut input = input.clone();
+        match tag {
+            "light" => input.theme = ThemeMode::Light,
+            "hc" => {
+                input.theme = ThemeMode::HighContrast;
+                input.system_high_contrast = true;
+                input.high_contrast_palette = Some(HighContrastPalette::high_contrast_black());
+            }
+            _ => input.theme = ThemeMode::Dark,
+        }
+        let overlay = ManagerPreviewOverlay {
+            window_size_dip: Some(PAGE),
+            advanced_open: tag != "dark",
+            ..ManagerPreviewOverlay::default()
+        };
+        shots.push((input, overlay, MANAGER_FIRST_WIDGET_TAB + idx, name));
+    };
+    for (idx, entry) in base.widgets.iter().enumerate() {
+        let id = &entry.manifest.widget.id;
+        let short = id.strip_prefix("com.deskkit.").unwrap_or(id);
+        for tag in ["dark", "light", "hc"] {
+            page(base, idx, format!("manager_settings_{short}_{tag}"), tag);
+        }
+    }
+    // 進階設定有幾項不是預設值（收合時顯示）、焦點在下拉選單上、文字設定正在編輯（說明在輸入欄下方）
+    if let Some(idx) = base
+        .widgets
+        .iter()
+        .position(|w| w.manifest.widget.id == "com.deskkit.weather")
+    {
+        let mut input = base.clone();
+        input.widgets[idx]
+            .config_values
+            .insert("show_details".to_string(), "false".to_string());
+        shots.push((
+            input,
+            ManagerPreviewOverlay {
+                window_size_dip: Some((820.0, 1000.0)),
+                inline_edit_key: Some("city".to_string()),
+                focus: Some(ManagerPreviewFocus::FirstDropdown),
+                ..ManagerPreviewOverlay::default()
+            },
+            MANAGER_FIRST_WIDGET_TAB + idx,
+            "manager_settings_states".to_string(),
+        ));
+    }
+    // (套件, 設定鍵, 主題, 視窗大小, 檔名)
+    let menus = [
+        (
+            "com.deskkit.ai-usage",
+            "sync_interval_min",
+            ThemeMode::Dark,
+            None,
+            "interval_dark",
+        ),
+        (
+            "com.deskkit.ai-usage",
+            "sync_interval_min",
+            ThemeMode::Light,
+            Some((740.0, 480.0)),
+            "interval_min_window",
+        ),
+        (
+            "com.deskkit.system-monitor",
+            "mode",
+            ThemeMode::Light,
+            None,
+            "monitor_light",
+        ),
+        (
+            "com.deskkit.time",
+            "mode",
+            ThemeMode::Dark,
+            None,
+            "time_dark",
+        ),
+        (
+            "com.deskkit.system-monitor",
+            "mode",
+            ThemeMode::HighContrast,
+            None,
+            "monitor_hc",
+        ),
+    ];
+    for (id, key, theme, window_size_dip, name) in menus {
+        let Some(idx) = base.widgets.iter().position(|w| w.manifest.widget.id == id) else {
+            continue;
+        };
+        let mut input = base.clone();
+        input.theme = theme;
+        if theme == ThemeMode::HighContrast {
+            input.system_high_contrast = true;
+            input.high_contrast_palette = Some(HighContrastPalette::high_contrast_black());
+        }
+        let overlay = ManagerPreviewOverlay {
+            window_size_dip,
+            open_dropdown: Some(key.to_string()),
+            ..ManagerPreviewOverlay::default()
+        };
+        shots.push((
+            input,
+            overlay,
+            MANAGER_FIRST_WIDGET_TAB + idx,
+            format!("manager_settings_menu_{name}"),
+        ));
+    }
+    shots
 }
 
 /// 狀態類預覽（歡迎、載入失敗、復原、安裝中、被 Windows 停用的自動啟動、同意面板）：
@@ -10728,7 +10847,7 @@ fn render_toast_shot(
         material: shot.material,
         high_contrast: shot
             .high_contrast
-            .then(deskkit_render::HighContrastPalette::high_contrast_black),
+            .then(HighContrastPalette::high_contrast_black),
         cache: None,
     };
     Ok(offscreen.render_toast_to_frame(gpu, &packet, wallpaper)?)
