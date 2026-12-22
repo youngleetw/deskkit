@@ -1973,6 +1973,15 @@ fn cached_quotas(cache: &serde_json::Map<String, Value>, provider: &str) -> Vec<
         .collect()
 }
 
+/// 最近一次同步的結果（`ai_live_state` 線路格式）；從未同步過時為 `None`。
+///
+/// 只讀本機快取檔，不連網、不讀憑證：給管理中心的預覽在桌面上沒有這個小工具時使用。
+#[must_use]
+pub fn last_live_state(data_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(data_dir.join(CACHE_FILE)).ok()?;
+    Some(build_live_state(&raw, "ok"))
+}
+
 fn publish(tx: &Sender<LiveUpdate>, widget_id: &str, data_dir: &Path, host_status: &str) {
     let raw = std::fs::read_to_string(data_dir.join(CACHE_FILE)).unwrap_or_default();
     let _ = tx.send(LiveUpdate {
@@ -2778,6 +2787,27 @@ mod tests {
         update_cache(&dir, "codex", &FetchOutcome::SignedOut);
         assert!(!read().contains("codex_quotas") && !read().contains("codex_plan"));
         assert!(build_live_state(&read(), "ok").contains("|codex;signed_out;|"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn last_state_comes_from_the_local_cache_only() {
+        let dir =
+            std::env::temp_dir().join(format!("deskkit-ai-login-last-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        assert_eq!(last_live_state(&dir), None);
+        std::fs::write(
+            dir.join(CACHE_FILE),
+            r#"{"updated_at": 5, "codex_status": "ok", "codex_session": 17}"#,
+        )
+        .expect("cache");
+        assert_eq!(
+            last_live_state(&dir).as_deref(),
+            Some(
+                "v2|ok|5|codex;ok;;,18000,17,|claude;unknown;|gemini;unknown;|openrouter;unknown;"
+            )
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
