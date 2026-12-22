@@ -1,4 +1,4 @@
-//! OpenCode Go。
+//! `OpenCode` Go。
 //!
 //! 出處（官方程式 `anomalyco/opencode`，`packages/core/src`）：`plugin/provider/opencode.ts` 的
 //! 用戶端識別碼、裝置授權、更新與撤銷，`usage-limits.ts` 的用量端點與欄位（`percent` 是已用比例）。

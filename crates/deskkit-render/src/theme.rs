@@ -23,7 +23,7 @@ const fn rgb(r: f32, g: f32, b: f32) -> ColorRgba {
 /// 深色卡面。
 const HUES_DARK: HueSet = [
     rgb(0.346, 0.751, 0.992),
-    rgb(0.318, 0.869, 0.926),
+    rgb(0.320, 0.869, 0.926),
     rgb(0.420, 0.473, 0.978),
     rgb(0.714, 0.624, 0.999),
     rgb(0.996, 0.454, 0.700),
@@ -314,9 +314,8 @@ impl ThemePalette {
             SemanticColor::Warning => (0.62, 0.62, 0.60),
             SemanticColor::Danger => (0.84, 0.30, 0.45),
             SemanticColor::Purple => (0.78, 0.78, 0.78),
-            SemanticColor::Coral => (0.80, 0.80, 0.80),
+            SemanticColor::Coral | SemanticColor::Hue(_) => (0.80, 0.80, 0.80),
             SemanticColor::Teal => (0.86, 0.86, 0.86),
-            SemanticColor::Hue(_) => (0.80, 0.80, 0.80),
             _ => return base,
         };
         ColorRgba::new(base.r * r, base.g * g, base.b * b, base.a)

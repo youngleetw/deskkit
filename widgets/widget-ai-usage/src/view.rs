@@ -876,8 +876,8 @@ impl<'a> View<'a> {
                 vstack(0.0, cells)
             } else {
                 let cells = cells.into_iter().zip(shares);
-                let shared = cells.map(|(cell, share)| cell.with_flex_share(share));
-                hstack(CELL_GAP, shared.collect())
+                let sized = cells.map(|(cell, share)| cell.with_flex_share(share));
+                hstack(CELL_GAP, sized.collect())
             });
         }
         if block.section.balance_row() {
@@ -1372,7 +1372,7 @@ impl<'a> View<'a> {
     }
 
     /// 沒有任何已連結的服務：寫明狀態與唯一的動作，不列出服務，也沒有任何數字。
-    pub fn unlinked(&self, state: Shown<'_>, size: WidgetSize) -> UiNode {
+    pub fn unlinked(state: Shown<'_>, size: WidgetSize) -> UiNode {
         let (headline, detail) = state_message(state);
         let headline = text(headline, 15.0, 600, SemanticColor::Primary, false);
         if size == WidgetSize::Small2x2 {

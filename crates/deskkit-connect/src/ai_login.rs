@@ -215,16 +215,6 @@ impl Provider {
         }
     }
 
-    /// 供應商鍵（快取檔與動作參數使用）。
-    fn key(self) -> &'static str {
-        match self {
-            Self::Codex => "codex",
-            Self::Claude => "claude",
-            Self::Gemini => "gemini",
-            Self::OpenRouter => "openrouter",
-        }
-    }
-
     /// 本機回呼路徑（不同供應商對回呼路徑的要求不同）。
     fn callback_path(self) -> &'static str {
         match self {
@@ -3323,9 +3313,6 @@ mod tests {
         assert_eq!(Provider::from_arg("gemini"), Some(Provider::Gemini));
         assert_eq!(Provider::from_arg("openrouter"), Some(Provider::OpenRouter));
         assert_eq!(Provider::from_arg("cursor"), None);
-        assert_eq!(Provider::Codex.key(), "codex");
-        assert_eq!(Provider::Gemini.key(), "gemini");
-        assert_eq!(Provider::OpenRouter.key(), "openrouter");
         assert_eq!(Provider::Claude.callback_path(), "/callback");
         assert_eq!(Provider::Gemini.callback_path(), "/oauth2callback");
         assert_eq!(Provider::OpenRouter.callback_path(), "/callback");

@@ -295,7 +295,7 @@ impl Widget for AiUsageWidget {
         }
         let visible = self.visible_indices();
         let Some(current) = self.current(&visible) else {
-            return view.unlinked(self.usage.overall(), ctx.size);
+            return view::View::unlinked(self.usage.overall(), ctx.size);
         };
         if ctx.size == WidgetSize::Small2x2 {
             return view.small(current, visible.len());

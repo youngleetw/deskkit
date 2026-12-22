@@ -37,6 +37,7 @@ struct Script {
     ports: Rc<RefCell<Vec<Option<u16>>>>,
 }
 
+#[allow(clippy::unnecessary_wraps)] // 與 `lost` 排在同一個清單裡
 fn reply(status: u32, body: &str) -> Result<Reply, Lost> {
     Ok(Reply {
         status,
@@ -113,7 +114,7 @@ impl World for Script {
         self.replies
             .borrow_mut()
             .pop_front()
-            .unwrap_or_else(|| panic!("沒有準備 {}{} 的回應", call.host, call.path))
+            .expect("a prepared reply")
     }
 
     fn browse(&self, url: &str) -> Result<(), String> {
@@ -328,7 +329,7 @@ fn balances_have_an_amount_and_no_percentage() {
 #[test]
 fn unusable_content_is_never_turned_into_a_number() {
     let huge = format!(r#"{{"usages":{{"limit_5h":"{}"}}}}"#, "x".repeat(10_000));
-    for id in CONNECTORS.map(|c| c.id()) {
+    for id in CONNECTORS.map(Connector::id) {
         for body in [
             "",
             "<html>login</html>",
@@ -951,14 +952,16 @@ fn refusals_and_rate_limits_back_off() {
 #[test]
 fn error_text_never_repeats_the_response() {
     let nasty = r#"{"error":"someone@example.com access-SECRET","message":"refresh-SECRET"}"#;
-    for id in CONNECTORS.map(|c| c.id()) {
+    for id in CONNECTORS.map(Connector::id) {
         for status in [200, 400, 403, 418, 429, 500] {
             let dir = Dir::new();
             dir.save(id, &session());
             let world = Script::new([reply(status, nasty)]);
-            let FetchOutcome::Err(text) = fetch_once(id, &world, &dir) else {
-                panic!("{id} {status}");
+            let text = match fetch_once(id, &world, &dir) {
+                FetchOutcome::Err(text) => Some(text),
+                _ => None,
             };
+            let text = text.expect("a temporary failure");
             assert!(
                 !text.contains("SECRET") && !text.contains('@'),
                 "{id}: {text}"

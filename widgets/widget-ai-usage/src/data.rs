@@ -122,7 +122,7 @@ impl Balance {
         let whole = (self.hundredths / 100).to_string();
         let mut out = String::new();
         for (at, digit) in whole.chars().enumerate() {
-            if at > 0 && (whole.len() - at).is_multiple_of(3) {
+            if at > 0 && (whole.len() - at) % 3 == 0 {
                 out.push(',');
             }
             out.push(digit);
