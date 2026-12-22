@@ -934,7 +934,9 @@ fn a_lost_renewal_is_not_replayed_when_the_service_forbids_it() {
     for (id, answer, keeps) in [
         ("kimi", lost(), true),
         ("kilo", lost(), false),
-        ("kilo", reply(503, ""), false),
+        ("kilo", reply(500, ""), false),
+        ("kilo", reply(503, ""), true),
+        ("kilo", busy(502, 1800), true),
         (
             "kilo",
             reply(429, r#"{"error":"temporarily_unavailable"}"#),
@@ -956,6 +958,56 @@ fn a_lost_renewal_is_not_replayed_when_the_service_forbids_it() {
         assert_eq!(dir.load(id).is_some(), keeps, "{id}");
         assert_eq!(matches!(outcome, FetchOutcome::Err(_)), keeps, "{id}");
     }
+    // 暫時不處理：照服務要求的時間延後，不會馬上重送
+    for (answer, minutes) in [(reply(503, ""), 15), (busy(502, 1800), 30)] {
+        let dir = Dir::new();
+        dir.save("kilo", &expiring);
+        let (backoff, start) = (Backoff::new(), Instant::now());
+        let world = Script::new([answer]);
+        let _ = fetch_with(connector("kilo"), &world, &dir.0, &backoff, start);
+        let at = |minute: u64| start + Duration::from_secs(minute * 60);
+        assert!(backoff.holds("kilo", at(minutes - 1)) && !backoff.holds("kilo", at(minutes + 1)));
+    }
+}
+
+/// 更新途中憑證檔被別的程式鎖住：照常使用新權杖、不作廢也不刪除，解除後補寫；
+/// 一開始就讀不到時不連網，也不當成已登出。
+#[test]
+fn a_locked_credential_keeps_the_renewed_token() {
+    let dir = Dir::new();
+    dir.save(
+        "kilo",
+        &Session {
+            expires_at: 1,
+            ..session()
+        },
+    );
+    let file = dir.0.join("secrets").join("ai-kilo.bin");
+    let held = Rc::new(RefCell::new(None));
+    let (slot, path) = (Rc::clone(&held), file.clone());
+    let world = Script {
+        meanwhile: Some((
+            0,
+            Box::new(move || {
+                *slot.borrow_mut() = Some(crate::secret_store::tests::lock(&path));
+            }),
+        )),
+        ..Script::new([
+            reply(200, KILO_TOKENS),
+            reply(200, r#"{"balance":{"credits":1}}"#),
+        ])
+    };
+    let outcome = fetch_once("kilo", &world, &dir);
+    assert!(matches!(outcome, FetchOutcome::Ok(_)));
+    world.assert_done();
+    assert!(dir.load("kilo").is_some_and(|s| s.refresh == "next-SECRET"));
+    held.borrow_mut().take();
+    assert!(dir.load("kilo").is_some_and(|s| s.refresh == "next-SECRET"));
+
+    let _lock = crate::secret_store::tests::lock(&file);
+    let world = Script::new([]);
+    let outcome = fetch_once("kilo", &world, &dir);
+    assert!(matches!(outcome, FetchOutcome::Err(_)));
 }
 
 /// 403 與 429：保留登入、拉長間隔，等待期間完全不連線。
