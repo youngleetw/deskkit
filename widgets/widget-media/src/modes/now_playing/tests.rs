@@ -152,6 +152,47 @@ fn idle_state_has_no_fake_progress() {
     }
 }
 
+/// 長度未知（直播、瀏覽器分頁）：不顯示進度與時間，也不自行標成直播。
+#[test]
+fn unknown_length_shows_no_timeline() {
+    for style in ["classic", "minimal", "studio"] {
+        let mut w = player(&format!("display_style = {style}"));
+        let mut batch = track("Lo-fi Radio", "", "");
+        if let Some(media) = &mut batch.media {
+            media.position_secs = 0;
+            media.duration_secs = 0;
+        }
+        assert!(w.on_telemetry(&batch));
+        for size in SIZES {
+            assert!(has(&w, size, "Lo-fi Radio"), "{style} {size:?}");
+            let shown = texts(&w, size);
+            assert!(
+                !shown.iter().any(|t| t == "LIVE" || t.contains(':')),
+                "{style} {size:?} {shown:?}"
+            );
+            assert!(
+                !flat(&w, size)
+                    .iter()
+                    .any(|n| matches!(n.kind, FlatNodeKind::ProgressBar { .. }))
+            );
+        }
+    }
+}
+
+/// 沒有播放中的項目：播放鍵是中性色，不以強調色提示可以播放。
+#[test]
+fn the_play_key_is_neutral_when_nothing_is_playing() {
+    let w = player("display_style = classic");
+    for size in SIZES {
+        let keys = buttons(&w, size);
+        assert!(keys.iter().any(|(id, ..)| id == "play_pause"), "{size:?}");
+        assert!(
+            !keys.iter().any(|(_, _, icon)| icon.ends_with(":primary")),
+            "{size:?} {keys:?}"
+        );
+    }
+}
+
 /// 工作室風格在 4×2 以上提供音量滑桿；其他風格為純顯示。
 #[test]
 fn studio_style_has_a_real_volume_slider() {

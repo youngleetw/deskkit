@@ -3,9 +3,9 @@
 #![forbid(unsafe_code)]
 
 use deskkit_sdk::{
-    BatterySnapshot, CARD_GAP_TIGHT_DIP, CARD_PADDING_DIP, FONT_BODY_MIN_DIP,
-    FONT_SECONDARY_MIN_DIP, FlatUiNode, MaskedTelemetryBatch, SemanticColor, UiNode, WidgetSize,
-    WirelessDeviceBattery, WirelessDeviceKind,
+    BatteryPrecision, BatterySnapshot, CARD_GAP_TIGHT_DIP, CARD_PADDING_DIP, DataWait,
+    FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP, FlatUiNode, MaskedTelemetryBatch, SemanticColor,
+    UiNode, WidgetSize, WirelessDeviceBattery, WirelessDeviceKind,
 };
 
 /// 多裝置總覽與沒有裝置時的卡片標題。
@@ -31,8 +31,14 @@ pub struct Device {
     pub kind: &'static str,
     /// 裝置名稱
     pub name: String,
-    /// 電量百分比
+    /// 電量百分比；來源只給等級時為代表值，只用來排序與判斷低電量
     pub percent: u8,
+    /// 給人看的電量（`85%`、`約 70%`、`低`）
+    level: String,
+    /// 圓環與電量條的填滿比例（百分之一）
+    fill_pct: u8,
+    /// 電量的精確程度
+    precision: BatteryPrecision,
     /// 是否充電中（本機為接上電源）
     pub charging: bool,
     /// 連線方式；本機為空字串
@@ -66,8 +72,12 @@ impl Device {
             kind,
             name: dev.name.clone(),
             percent: dev.percent.min(100),
+            level: dev.level_text(),
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            fill_pct: (dev.level_ratio() * 100.0).round() as u8,
+            precision: dev.precision(),
             charging: dev.charging,
-            protocol: match dev.protocol.as_str() {
+            protocol: match dev.source() {
                 "BLE" | "Bluetooth" => "藍牙".to_string(),
                 other => other.to_string(),
             },
@@ -81,6 +91,9 @@ impl Device {
             kind: "本機電池",
             name: "本機".to_string(),
             percent: percent.min(100),
+            level: format!("{}%", percent.min(100)),
+            fill_pct: percent.min(100),
+            precision: BatteryPrecision::Exact,
             charging: battery.ac_powered,
             protocol: String::new(),
             host: Some(HostFacts {
@@ -93,12 +106,23 @@ impl Device {
 
     /// 電量比例。
     pub fn ratio(&self) -> f32 {
-        f32::from(self.percent) / 100.0
+        f32::from(self.fill_pct) / 100.0
     }
 
-    /// 百分比文字。
+    /// 電量文字：百分比，或來源只給等級時的「約 N%」與低／中／高。
     pub fn percent_text(&self) -> String {
-        format!("{}%", self.percent)
+        self.level.clone()
+    }
+
+    /// 電量文字的字級：「約 N%」比百分比寬，放不下 `width_dip`（含充電圖示）時縮小。
+    pub fn percent_size(&self, size: f32, width_dip: f32) -> f32 {
+        if self.precision != BatteryPrecision::Step {
+            return size;
+        }
+        // 百分號比一般數字寬，另留圖示與間距
+        let em = text_width(&self.level, 1.0) + 0.3 + if self.charging { 1.0 } else { 0.0 };
+        size.min((width_dip / em).floor())
+            .max(FONT_SECONDARY_MIN_DIP)
     }
 }
 
@@ -128,6 +152,8 @@ pub struct PowerData {
     pub low_battery_warn: u8,
     /// 是否顯示連線方式
     pub show_protocol: bool,
+    /// 等待首筆資料的計時
+    wait: DataWait,
 }
 
 impl Default for PowerData {
@@ -137,6 +163,7 @@ impl Default for PowerData {
             wireless: Vec::new(),
             low_battery_warn: 15,
             show_protocol: false,
+            wait: DataWait::default(),
         }
     }
 }
@@ -156,7 +183,13 @@ impl PowerData {
                 changed = true;
             }
         }
-        changed
+        let has_data = !self.is_loading();
+        self.wait.observe(batch.timestamp_ms, has_data) || changed
+    }
+
+    /// 還沒有資料時的說法。
+    pub const fn waiting_label(&self) -> &'static str {
+        self.wait.label()
     }
 
     /// 首筆電池資料尚未到達，也沒有任何無線裝置。桌機沒有電池時資料仍會到達，不算載入中。
@@ -193,7 +226,7 @@ impl PowerData {
     /// 狀態字詞。
     pub const fn state(&self, dev: &Device) -> &'static str {
         if dev.charging {
-            if dev.percent == 100 {
+            if dev.percent == 100 && matches!(dev.precision, BatteryPrecision::Exact) {
                 "已充飽"
             } else {
                 "充電中"
@@ -487,10 +520,10 @@ pub struct Notice {
 }
 
 impl Notice {
-    /// 首筆資料尚未到達。
-    pub fn loading() -> Self {
+    /// 首筆資料尚未到達，或等不到資料。
+    pub fn loading(data: &PowerData) -> Self {
         Self {
-            headline: "等待資料".to_string(),
+            headline: data.waiting_label().to_string(),
             details: &[],
         }
     }

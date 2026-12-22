@@ -147,7 +147,7 @@ fn a_single_device_uses_the_whole_card() {
 fn waiting_state_shows_no_value_at_all() {
     let mut w = VolumeMixerMode::default();
     for size in SIZES {
-        assert!(has(&w, size, "等待資料"), "{size:?}");
+        assert!(has(&w, size, "更新中…"), "{size:?}");
         assert!(!has(&w, size, "--") && !has(&w, size, "0%"), "{size:?}");
     }
     // 沒有狀態時調整音量不需重繪
@@ -175,6 +175,15 @@ fn device_pushes_follow_the_windows_default() {
     // 空推送：全部拔除
     assert!(w.on_config_changed("audio_devices_state = ").is_ok());
     assert!(has(&w, small, "沒有輸出裝置"));
+    // 沒有東西可調：按鍵都變淡、不能按
+    for size in SIZES {
+        let keys = buttons(&w, size);
+        assert!(!keys.is_empty(), "{size:?}");
+        assert!(
+            keys.iter().all(|(_, _, icon)| icon.ends_with(":disabled")),
+            "{size:?} {keys:?}"
+        );
+    }
 }
 
 #[test]

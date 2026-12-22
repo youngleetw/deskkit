@@ -14,8 +14,6 @@ use crate::history::History;
 pub const TITLE_SIZE: f32 = 13.0;
 /// 標籤與數值列的字級 (DIP)。
 pub const LABEL_SIZE: f32 = 12.0;
-/// 尚未收到資料時的說明。
-pub const WAITING: &str = "等待資料";
 
 /// 警示門檻：達 `danger` 為紅色、達 `warning` 為橘色，其餘為強調色。
 #[derive(Debug, Clone, Copy, PartialEq)]

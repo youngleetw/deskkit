@@ -16,7 +16,7 @@ use std::time::Instant;
 use deskkit_common::{
     CpuCoreSample, CpuCoresSnapshot, DiskIoDevice, DiskIoSnapshot, GpuDetailSnapshot,
     GpuEngineUsage, MemoryDetailSnapshot, PerformanceBatch, ProcessSample, ProcessSnapshot,
-    ThermalZone,
+    ThermalZone, UNKNOWN_PCT,
 };
 use windows::Wdk::Graphics::Direct3D::{
     D3DKMT_ADAPTER_PERFDATA, D3DKMT_CLOSEADAPTER, D3DKMT_OPENADAPTERFROMLUID,
@@ -105,6 +105,8 @@ impl Drop for PdhQuery {
 #[derive(Default)]
 struct PdhArrayReader {
     items: Vec<PDH_FMT_COUNTERVALUE_ITEM_W>,
+    /// 最近一次 [`Self::read`] 是否成功（沒有任何實例也算成功）
+    ok: bool,
 }
 
 impl PdhArrayReader {
@@ -112,6 +114,7 @@ impl PdhArrayReader {
     fn read(&mut self, counter: PDH_HCOUNTER) -> &[PDH_FMT_COUNTERVALUE_ITEM_W] {
         let item_size = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>().max(1);
         let mut valid = 0usize;
+        self.ok = false;
         for _ in 0..2 {
             let mut buf_size = u32::try_from(self.items.len() * item_size).unwrap_or(0);
             let mut item_count: u32 = 0;
@@ -127,6 +130,7 @@ impl PdhArrayReader {
                 )
             };
             if status == 0 {
+                self.ok = true;
                 valid = (item_count as usize).min(self.items.len());
                 break;
             }
@@ -248,7 +252,8 @@ impl CpuCoresQuery {
                 key,
                 utility_pct: value,
                 base_mhz: 0.0,
-                performance_pct: 100.0,
+                // 未知：時脈以 0 回報，不假設正以基準時脈執行
+                performance_pct: 0.0,
             });
         }
         if self.rows.is_empty() {
@@ -325,53 +330,73 @@ impl DiskIoQuery {
         if !self.query.collect() {
             return None;
         }
-        let mut devices: Vec<DiskIoDevice> = Vec::new();
+        let mut rows: Vec<DiskRow> = Vec::new();
         for item in self.reader.read(self.read_bytes) {
             let name = String::from_utf16_lossy(item_name(item));
             if name.eq_ignore_ascii_case("_Total") {
                 continue;
             }
-            let Some(value) = item_value(item) else {
-                continue;
-            };
-            devices.push(DiskIoDevice {
+            rows.push(DiskRow {
                 name,
-                read_bytes_per_sec: round_u64(value),
-                write_bytes_per_sec: 0,
-                active_pct: 0.0,
+                read: item_value(item).map(round_u64),
+                write: None,
+                active_pct: None,
             });
         }
-        if devices.is_empty() {
+        if !self.reader.ok {
             return None;
         }
         for item in self.reader.read(self.write_bytes) {
-            let Some(value) = item_value(item) else {
-                continue;
-            };
-            if let Some(dev) = find_device(&mut devices, item_name(item)) {
-                dev.write_bytes_per_sec = round_u64(value);
+            if let Some(row) = find_row(&mut rows, item_name(item)) {
+                row.write = item_value(item).map(round_u64);
             }
         }
         if let Some(counter) = self.idle_time {
             for item in self.reader.read(counter) {
-                let Some(value) = item_value(item) else {
-                    continue;
-                };
-                if let Some(dev) = find_device(&mut devices, item_name(item)) {
-                    dev.active_pct = pct_f32(100.0 - value);
+                if let Some(row) = find_row(&mut rows, item_name(item)) {
+                    row.active_pct = item_value(item).map(|idle| pct_f32(100.0 - idle));
                 }
             }
         }
-        devices.sort_by(|a, b| a.name.cmp(&b.name));
-        Some(DiskIoSnapshot { devices })
+        disk_snapshot(rows)
     }
 }
 
+/// 一顆實體磁碟的原始讀數；計數器沒有回報的項目為 `None`。
+struct DiskRow {
+    name: String,
+    read: Option<u64>,
+    write: Option<u64>,
+    active_pct: Option<f32>,
+}
+
+/// 讀數整理為快照。
+///
+/// 系統沒有實體磁碟時為空清單；有磁碟但全部讀不到速率時為 `None`，兩者不混為一談。
+fn disk_snapshot(rows: Vec<DiskRow>) -> Option<DiskIoSnapshot> {
+    let none_installed = rows.is_empty();
+    let mut devices: Vec<DiskIoDevice> = rows
+        .into_iter()
+        .filter_map(|row| {
+            Some(DiskIoDevice {
+                name: row.name,
+                read_bytes_per_sec: row.read?,
+                write_bytes_per_sec: row.write?,
+                active_pct: row.active_pct.unwrap_or(UNKNOWN_PCT),
+            })
+        })
+        .collect();
+    if devices.is_empty() && !none_installed {
+        return None;
+    }
+    devices.sort_by(|a, b| a.name.cmp(&b.name));
+    Some(DiskIoSnapshot { devices })
+}
+
 /// 以 UTF-16 實例名稱比對已建立的磁碟項目（不配置暫存字串）。
-fn find_device<'a>(devices: &'a mut [DiskIoDevice], wide: &[u16]) -> Option<&'a mut DiskIoDevice> {
-    devices
-        .iter_mut()
-        .find(|dev| dev.name.encode_utf16().eq(wide.iter().copied()))
+fn find_row<'a>(rows: &'a mut [DiskRow], wide: &[u16]) -> Option<&'a mut DiskRow> {
+    rows.iter_mut()
+        .find(|row| row.name.encode_utf16().eq(wide.iter().copied()))
 }
 
 /// ACPI 溫度區域查詢（PDH `\Thermal Zone Information(*)`，單位為絕對溫度）。
@@ -540,7 +565,8 @@ struct GpuDetailQuery {
     shared_usage: Option<PDH_HCOUNTER>,
     reader: PdhArrayReader,
     name_buf: String,
-    buckets: Vec<(String, f64)>,
+    /// 引擎種類與這一輪的使用率；`None` 為這一輪沒有讀到
+    buckets: Vec<(String, Option<f64>)>,
     adapter: Option<(Instant, Option<GpuAdapterInfo>)>,
     kmt: Option<KmtAdapter>,
 }
@@ -587,7 +613,7 @@ impl GpuDetailQuery {
         let luid_key = adapter.as_ref().map(|a| luid_instance_key(a.luid));
 
         for bucket in &mut self.buckets {
-            bucket.1 = 0.0;
+            bucket.1 = None;
         }
         for item in self.reader.read(self.engines) {
             decode_into(&mut self.name_buf, item_name(item));
@@ -601,16 +627,19 @@ impl GpuDetailQuery {
             else {
                 continue;
             };
-            let value = item_value(item).unwrap_or(0.0).max(0.0);
+            // 讀不到的實例略過：全部讀不到時沒有引擎資料，不是 0%
+            let Some(value) = item_value(item).map(|v| v.max(0.0)) else {
+                continue;
+            };
             if let Some(bucket) = self.buckets.iter_mut().find(|(k, _)| k == kind) {
-                bucket.1 += value;
+                bucket.1 = Some(bucket.1.unwrap_or(0.0) + value);
             } else {
-                self.buckets.push((kind.to_string(), value));
+                self.buckets.push((kind.to_string(), Some(value)));
             }
         }
 
-        let mut dedicated_used = 0u64;
-        let mut shared_used = 0u64;
+        let mut dedicated_used: Option<u64> = None;
+        let mut shared_used: Option<u64> = None;
         for (counter, target) in [
             (self.dedicated_usage, &mut dedicated_used),
             (self.shared_usage, &mut shared_used),
@@ -620,22 +649,27 @@ impl GpuDetailQuery {
             };
             for item in self.reader.read(counter) {
                 decode_into(&mut self.name_buf, item_name(item));
-                if instance_matches_luid(&self.name_buf, luid_key.as_deref()) {
-                    *target = target.saturating_add(round_u64(item_value(item).unwrap_or(0.0)));
+                if !instance_matches_luid(&self.name_buf, luid_key.as_deref()) {
+                    continue;
+                }
+                if let Some(value) = item_value(item) {
+                    *target = Some(target.unwrap_or(0).saturating_add(round_u64(value)));
                 }
             }
         }
 
-        if adapter.is_none() && self.buckets.is_empty() {
+        if adapter.is_none() && self.buckets.iter().all(|(_, value)| value.is_none()) {
             return None;
         }
 
         let mut engines: Vec<GpuEngineUsage> = self
             .buckets
             .iter()
-            .map(|(kind, value)| GpuEngineUsage {
-                kind: kind.clone(),
-                utilization_pct: pct_f32(*value),
+            .filter_map(|(kind, value)| {
+                value.map(|value| GpuEngineUsage {
+                    kind: kind.clone(),
+                    utilization_pct: pct_f32(value),
+                })
             })
             .collect();
         engines.sort_by(|a, b| {
@@ -653,10 +687,11 @@ impl GpuDetailQuery {
         Some(GpuDetailSnapshot {
             adapter_name,
             engines,
-            dedicated_used_bytes: dedicated_used,
-            dedicated_total_bytes: dedicated_total,
-            shared_used_bytes: shared_used,
-            shared_total_bytes: shared_total,
+            // 用量讀不到的記憶體總量回報 0（未知），不寫成「已用 0」
+            dedicated_used_bytes: dedicated_used.unwrap_or(0),
+            dedicated_total_bytes: dedicated_used.map_or(0, |_| dedicated_total),
+            shared_used_bytes: shared_used.unwrap_or(0),
+            shared_total_bytes: shared_used.map_or(0, |_| shared_total),
             temperature_c,
         })
     }
@@ -850,7 +885,7 @@ impl ProcessSampler {
                 .map(|r| r.unwrap_or('\u{FFFD}'))
                 .collect();
             #[allow(clippy::cast_precision_loss)]
-            let cpu_pct = capacity_100ns.map_or(0.0, |capacity| {
+            let cpu_pct = capacity_100ns.map_or(UNKNOWN_PCT, |capacity| {
                 pct_f32(group.cpu_time_delta as f64 / capacity as f64 * 100.0)
             });
             ProcessSample {
@@ -1040,6 +1075,36 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn disks_without_readings_are_unknown_and_no_disks_is_an_empty_list() {
+        let row = |name: &str, read, write, active_pct| DiskRow {
+            name: name.to_string(),
+            read,
+            write,
+            active_pct,
+        };
+        // 真的沒有磁碟
+        assert_eq!(disk_snapshot(Vec::new()), Some(DiskIoSnapshot::default()));
+        // 有磁碟但讀不到寫入速率：沒有快照，不寫成 0，也不說「沒有磁碟」
+        assert_eq!(disk_snapshot(vec![row("0 C:", Some(5), None, None)]), None);
+        // 讀不到活動時間：速率照常，活動時間標為未知
+        let snapshot = disk_snapshot(vec![
+            row("1 D:", Some(0), Some(0), Some(0.0)),
+            row("0 C:", Some(5), Some(7), None),
+        ])
+        .expect("snapshot");
+        assert_eq!(snapshot.devices.len(), 2);
+        assert_eq!(snapshot.devices[0].write_bytes_per_sec, 7);
+        assert_eq!(
+            deskkit_common::known_pct(snapshot.devices[0].active_pct),
+            None
+        );
+        assert_eq!(
+            deskkit_common::known_pct(snapshot.devices[1].active_pct),
+            Some(0.0)
+        );
+    }
 
     #[test]
     fn parses_processor_instance_names() {

@@ -278,7 +278,7 @@ fn nothing_is_shown_as_zero_before_data_arrives() {
         assert!(widget.on_init(&look).is_ok());
         for size in SIZES {
             let shown = texts(&flat(&widget, size));
-            assert!(shown.iter().any(|t| t.contains("等待資料")), "{look}");
+            assert!(shown.iter().any(|t| t.contains("更新中…")), "{look}");
             assert!(!shown.iter().any(|t| t.contains('%')), "{look}: {shown:?}");
         }
     }

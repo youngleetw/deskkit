@@ -185,7 +185,8 @@ impl PdhCpuQuery {
             let perf_pct: f64 = self
                 .perf_pct_counter
                 .and_then(|c| read_pdh_double(c))
-                .unwrap_or(100.0);
+                // 讀不到效能百分比時不把基準時脈當成目前時脈，以 0（未知）表示
+                .unwrap_or(0.0);
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let freq_mhz = if base_mhz > 0.0 {
                 (base_mhz * (perf_pct / 100.0)).max(0.0).round() as u32
@@ -278,8 +279,9 @@ impl PdhGpuQuery {
                 &raw mut item_count,
                 None,
             );
+            // 讀不到任何引擎實例是「未知」，不是閒置的 0%
             if first != PDH_MORE_DATA || buf_size == 0 {
-                return Some(0.0);
+                return None;
             }
             let item_size = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>().max(1);
             let slots = (buf_size as usize).div_ceil(item_size) + 1;
@@ -293,21 +295,29 @@ impl PdhGpuQuery {
                 Some(buf.as_mut_ptr()),
             );
             if second != 0 {
-                return Some(0.0);
+                return None;
             }
             let valid_count = (item_count as usize).min(buf.len());
             let mut buckets: HashMap<String, f64> = HashMap::new();
+            let mut readable = false;
             for item in &buf[..valid_count] {
                 if item.FmtValue.CStatus != 0 {
                     continue;
                 }
                 let val = item.FmtValue.Anonymous.doubleValue;
-                if !val.is_finite() || val <= 0.0 {
+                if !val.is_finite() {
+                    continue;
+                }
+                readable = true;
+                if val <= 0.0 {
                     continue;
                 }
                 let inst = item.szName.to_string().unwrap_or_default();
                 let key = gpu_engine_bucket_key(&inst);
                 *buckets.entry(key).or_insert(0.0) += val;
+            }
+            if !readable {
+                return None;
             }
             let peak = buckets
                 .into_values()
@@ -376,10 +386,11 @@ fn query_primary_gpu_vram() -> Option<(String, u64, u64)> {
                     };
                     (mem_info.CurrentUsage, total)
                 } else {
-                    (0, total_dedicated)
+                    (0, 0)
                 }
             } else {
-                (0, total_dedicated)
+                // 用量讀不到時總量也回報 0（未知），不寫成「已用 0」
+                (0, 0)
             };
 
             let replace = best
@@ -475,23 +486,6 @@ fn query_default_route_interface() -> Option<(u64, Option<String>)> {
         };
         Some((luid, ip))
     }
-}
-
-/// 逐介面計算流量增量（純函式，便於單元測試驗證介面熱插拔零尖峰不變條件）。
-#[must_use]
-pub fn compute_luid_delta<S: std::hash::BuildHasher>(
-    prev: &HashMap<u64, (u64, u64), S>,
-    current: &[(u64, u64, u64)],
-) -> (u64, u64) {
-    let mut drx: u64 = 0;
-    let mut dtx: u64 = 0;
-    for &(luid, in_octets, out_octets) in current {
-        if let Some(&(prev_in, prev_out)) = prev.get(&luid) {
-            drx = drx.saturating_add(in_octets.saturating_sub(prev_in));
-            dtx = dtx.saturating_add(out_octets.saturating_sub(prev_out));
-        }
-    }
-    (drx, dtx)
 }
 
 /// 主音訊輸出控制命令（免管理員權限，經 Core Audio `IAudioEndpointVolume` 立即生效）。
@@ -799,14 +793,20 @@ impl TelemetryProvider for WindowsTelemetryProvider {
     #[allow(clippy::too_many_lines)]
     fn sample_network(&mut self, batch: &mut MaskedTelemetryBatch) {
         let Some(guard) = MibIfTableGuard::query() else {
-            batch.network = Some(NetworkSnapshot {
-                is_connected: false,
-                ..NetworkSnapshot::default()
-            });
+            // 查詢失敗不等於沒有連線：不發布快照
+            batch.network = None;
             return;
         };
 
         let now = Instant::now();
+        // 間隔太短算不出可信的速率：保留基線，等下一次取樣
+        if self
+            .net_baseline
+            .sampled_at
+            .is_some_and(|at| now.duration_since(at).as_secs_f64() <= MIN_RATE_INTERVAL_SECS)
+        {
+            return;
+        }
         let route_fresh = self
             .net_baseline
             .cached_route
@@ -870,34 +870,22 @@ impl TelemetryProvider for WindowsTelemetryProvider {
             primary_name = fallback_name;
         }
 
-        let mut rx_bps: u64 = 0;
-        let mut tx_bps: u64 = 0;
-
-        if let Some(prev_at) = self.net_baseline.sampled_at {
-            let elapsed = now.duration_since(prev_at).as_secs_f64();
-            if elapsed > 0.05 {
-                let mut drx: u64 = 0;
-                let mut dtx: u64 = 0;
-                for (&luid, curr) in &next_per_luid {
-                    if let Some(prev) = self.net_baseline.per_luid.get(&luid) {
-                        drx = drx.saturating_add(curr.in_octets.saturating_sub(prev.in_octets));
-                        dtx = dtx.saturating_add(curr.out_octets.saturating_sub(prev.out_octets));
-                    }
-                }
-                #[allow(
-                    clippy::cast_precision_loss,
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss
-                )]
-                {
-                    rx_bps = ((drx as f64) / elapsed).round() as u64;
-                    tx_bps = ((dtx as f64) / elapsed).round() as u64;
-                }
-            }
-        }
+        let rates = self.net_baseline.sampled_at.and_then(|prev_at| {
+            network_rates(
+                &self.net_baseline.per_luid,
+                &next_per_luid,
+                default_luid,
+                now.duration_since(prev_at).as_secs_f64(),
+            )
+        });
 
         self.net_baseline.sampled_at = Some(now);
         self.net_baseline.per_luid = next_per_luid;
+
+        // 已連線但還沒有前一次讀數可比較：不發布 0 速率，下一次取樣才有第一筆
+        let Some((rx_bps, tx_bps)) = rates.or_else(|| (!any_up).then_some((0, 0))) else {
+            return;
+        };
 
         batch.network = Some(NetworkSnapshot {
             interface_name: primary_name,
@@ -1109,6 +1097,41 @@ impl TelemetryProvider for WindowsTelemetryProvider {
     }
 }
 
+/// 兩次網路取樣的最短間隔（秒）；更短時位元組差除以時間不可信。
+const MIN_RATE_INTERVAL_SECS: f64 = 0.05;
+
+/// 由兩次累計位元組計算上下傳速率 (Bytes/s)；新出現的介面只作為下一次的基線。
+///
+/// 主要介面（或所有介面）都沒有前一次讀數時為 `None`：此時的速率未知，不是 0。
+fn network_rates(
+    previous: &HashMap<u64, InterfaceCounters>,
+    current: &HashMap<u64, InterfaceCounters>,
+    primary: Option<u64>,
+    elapsed_secs: f64,
+) -> Option<(u64, u64)> {
+    if elapsed_secs <= MIN_RATE_INTERVAL_SECS
+        || primary.is_some_and(|luid| current.contains_key(&luid) && !previous.contains_key(&luid))
+    {
+        return None;
+    }
+    let mut known = false;
+    let (mut rx, mut tx) = (0u64, 0u64);
+    for (luid, now) in current {
+        if let Some(before) = previous.get(luid) {
+            known = true;
+            rx = rx.saturating_add(now.in_octets.saturating_sub(before.in_octets));
+            tx = tx.saturating_add(now.out_octets.saturating_sub(before.out_octets));
+        }
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    let per_sec = |bytes: u64| (bytes as f64 / elapsed_secs).round() as u64;
+    known.then(|| (per_sec(rx), per_sec(tx)))
+}
+
 /// 精準過濾實體網卡：
 /// 1. `OperStatus == IfOperStatusUp`
 /// 2. 排除 Loopback / Tunnel
@@ -1154,13 +1177,18 @@ mod tests {
         provider.sample_system(&mut batch);
         provider.sample_gpu(&mut batch);
 
+        // 第一次取樣沒有基線，算不出速率：已連線時不發布，只有確定沒有連線時才有快照
+        assert!(batch.network.as_ref().is_none_or(|n| !n.is_connected));
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        provider.sample_network(&mut batch);
+        assert!(batch.network.is_some());
+
         let cpu = batch.cpu.expect("cpu snapshot");
         assert!(cpu.logical_cores >= 1);
 
         let mem = batch.memory.expect("memory snapshot");
         assert!(mem.total_bytes > 0);
         assert!(mem.used_pct > 0.0 && mem.used_pct <= 100.0);
-        assert!(batch.network.is_some());
         assert!(batch.battery.is_some());
         let disk = batch.disk.expect("disk snapshot");
         assert!(
@@ -1172,14 +1200,34 @@ mod tests {
     }
 
     #[test]
-    fn per_luid_delta_ignores_newly_appeared_interface_without_spike() {
-        let mut prev = HashMap::new();
-        prev.insert(100_u64, (1_000_u64, 500_u64));
-
-        // 介面 100 正常增加 +200/+100；介面 200（新插入 VPN/Wi-Fi）累計已有 999_999 bytes
-        let current = [(100_u64, 1_200_u64, 600_u64), (200_u64, 999_999, 888_888)];
-        let (drx, dtx) = compute_luid_delta(&prev, &current);
-        assert_eq!(drx, 200);
-        assert_eq!(dtx, 100);
+    fn network_rates_need_a_baseline_and_ignore_new_interfaces() {
+        let counters = |rows: &[(u64, u64, u64)]| -> HashMap<u64, InterfaceCounters> {
+            rows.iter()
+                .map(|&(luid, in_octets, out_octets)| {
+                    (
+                        luid,
+                        InterfaceCounters {
+                            in_octets,
+                            out_octets,
+                        },
+                    )
+                })
+                .collect()
+        };
+        let before = counters(&[(100, 1_000, 500)]);
+        // 介面 200（新插入的 VPN／Wi-Fi）累計已有大量位元組，不算進速率
+        let after = counters(&[(100, 1_200, 600), (200, 999_999, 888_888)]);
+        assert_eq!(
+            network_rates(&before, &after, Some(100), 1.0),
+            Some((200, 100))
+        );
+        assert_eq!(
+            network_rates(&before, &after, Some(100), 2.0),
+            Some((100, 50))
+        );
+        // 主要介面剛換成 200：速率未知，不是 0
+        assert_eq!(network_rates(&before, &after, Some(200), 1.0), None);
+        assert_eq!(network_rates(&HashMap::new(), &after, None, 1.0), None);
+        assert_eq!(network_rates(&before, &after, Some(100), 0.01), None);
     }
 }

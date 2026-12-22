@@ -69,7 +69,7 @@ impl Settings {
 pub fn render(data: &PowerData, settings: &Settings, size: WidgetSize) -> Card {
     let devices = settings.devices(data);
     match devices.as_slice() {
-        [] if data.is_loading() => Notice::loading().card(size),
+        [] if data.is_loading() => Notice::loading(data).card(size),
         [] if !settings.include_host && !settings.show_wireless => Notice {
             headline: "沒有選擇裝置".to_string(),
             details: &["請在設定中開啟", "要顯示的裝置"],
@@ -122,7 +122,8 @@ fn grid(columns: usize, gap: f32, children: Vec<UiNode>) -> UiNode {
 }
 
 /// 百分比與充電中的閃電圖示，水平置中。
-fn centered_percent(data: &PowerData, dev: &Device, size: f32) -> UiNode {
+fn centered_percent(data: &PowerData, dev: &Device, size: f32, width_dip: f32) -> UiNode {
+    let size = dev.percent_size(size, width_dip);
     let mut children = vec![UiNode::Spacer, data.percent_node(dev, size)];
     if dev.charging {
         children.push(bolt((size * 0.8).max(FONT_SECONDARY_MIN_DIP)));
@@ -143,8 +144,19 @@ fn icon_rings(data: &PowerData, devices: &[Device], gap: f32) -> UiNode {
     )
 }
 
-fn percent_grid(data: &PowerData, devices: &[Device], gap: f32, size: f32) -> UiNode {
-    let cells = devices.iter().map(|d| centered_percent(data, d, size));
+/// 圓環下方的電量；`width_dip` 為整列寬度。
+fn percent_grid(
+    data: &PowerData,
+    devices: &[Device],
+    gap: f32,
+    size: f32,
+    width_dip: f32,
+) -> UiNode {
+    #[allow(clippy::cast_precision_loss)]
+    let cell_dip = (width_dip + gap) / devices.len().max(1) as f32 - gap;
+    let cells = devices
+        .iter()
+        .map(|d| centered_percent(data, d, size, cell_dip));
     grid(devices.len(), gap, cells.collect())
 }
 
@@ -207,6 +219,7 @@ fn trailing(content: UiNode, width_dip: f32) -> UiNode {
 
 /// 靠右對齊的百分比欄，充電中在百分比左側加閃電圖示。
 fn percent_column(data: &PowerData, dev: &Device, size: f32, width_dip: f32) -> UiNode {
+    let size = dev.percent_size(size, width_dip);
     let mut children = vec![UiNode::Spacer];
     if dev.charging {
         children.push(bolt(FONT_SECONDARY_MIN_DIP));
@@ -232,7 +245,10 @@ fn small_list(data: &PowerData, devices: &[Device]) -> Card {
     };
     let mut card = Card::new(0.0).fixed(title(devices.len(), shown.len()));
     for (dev, name) in shown.iter().zip(names) {
-        let mut top = vec![icon(dev.icon, 20), data.percent_node(dev, percent_size)];
+        let mut top = vec![
+            icon(dev.icon, 20),
+            data.percent_node(dev, dev.percent_size(percent_size, 82.0)),
+        ];
         if dev.charging {
             top.push(bolt(FONT_BODY_MIN_DIP));
         }
@@ -262,7 +278,7 @@ fn small_rings(data: &PowerData, devices: &[Device]) -> Card {
         .fixed(title(devices.len(), shown.len()))
         .space(1.0)
         .fixed(row(8.0, pair))
-        .fixed(percent_grid(data, shown, 8.0, 15.0))
+        .fixed(percent_grid(data, shown, 8.0, 15.0, 128.0))
         .space(1.0)
 }
 
@@ -343,7 +359,7 @@ fn medium_rings(data: &PowerData, devices: &[Device]) -> Card {
         .fixed(title(devices.len(), shown.len()))
         .space(4.0)
         .rings(icon_rings(data, shown, 12.0), 72.0)
-        .fixed(percent_grid(data, shown, 12.0, 15.0))
+        .fixed(percent_grid(data, shown, 12.0, 15.0, 304.0))
 }
 
 /// 大尺寸條列的一格：圖示與名稱、大數字、電量條；`wide` 時狀態在名稱右側，否則自成一行。
@@ -472,7 +488,7 @@ fn large_rings(data: &PowerData, devices: &[Device]) -> Card {
         .fixed(title(devices.len(), listed.len()))
         .space(8.0)
         .rings(icon_rings(data, ringed, 12.0), ring)
-        .fixed(percent_grid(data, ringed, 12.0, percent_size))
+        .fixed(percent_grid(data, ringed, 12.0, percent_size, 304.0))
         .space(10.0)
         .grow(column(0.0, rows), list_extra)
 }
@@ -488,7 +504,7 @@ fn xlarge_rings(data: &PowerData, devices: &[Device]) -> Card {
             card.space(10.0)
                 .rings(icon_rings(data, shown, gap), 156.0)
                 .space(4.0)
-                .fixed(percent_grid(data, shown, gap, 26.0))
+                .fixed(percent_grid(data, shown, gap, 26.0, 480.0))
                 .fixed(caption_grids(data, shown, count, gap, width, 15.0))
                 .space(10.0)
         }

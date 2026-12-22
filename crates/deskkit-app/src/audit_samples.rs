@@ -15,8 +15,9 @@ use anyhow::Result;
 use deskkit_common::family::registry::MODE_CONFIG_KEY;
 use deskkit_common::package::serialize_config_kv;
 use deskkit_common::{
-    BatterySnapshot, CpuCoreSample, DiskIoDevice, DiskVolumeSnapshot, MaskedTelemetryBatch,
-    MediaSnapshot, NetworkSnapshot, PerformanceBatch, WirelessDeviceBattery, WirelessDeviceKind,
+    BatteryPrecision, BatterySnapshot, CpuCoreSample, DiskIoDevice, DiskVolumeSnapshot,
+    MaskedTelemetryBatch, MediaSnapshot, NetworkSnapshot, PerformanceBatch, UNKNOWN_PCT,
+    WirelessDeviceBattery, WirelessDeviceKind,
 };
 use deskkit_runtime::SandboxedComponentWidget;
 
@@ -120,6 +121,17 @@ impl AuditSample {
     fn waiting(mut self) -> Self {
         self.telemetry = None;
         self
+    }
+
+    /// 持續收到批次，但系統一直沒有提供讀數：等待期限過後的畫面。
+    fn no_readings(self) -> Self {
+        self.steady().tune(|batch, perf| {
+            *batch = MaskedTelemetryBatch {
+                timestamp_ms: batch.timestamp_ms,
+                ..MaskedTelemetryBatch::default()
+            };
+            *perf = PerformanceBatch::default();
+        })
     }
 
     fn at(mut self, now_ms: u64, varies: Varies) -> Self {
@@ -664,6 +676,37 @@ fn weather() -> Vec<AuditSample> {
     ]
 }
 
+/// 計數器讀不到：頻率、使用率與引擎都沒有數值。
+fn unreadable_counters() -> AuditSample {
+    AuditSample::new("unreadable-counters", &[])
+        .steady()
+        .tune(|batch, perf| {
+            if let Some(cpu) = &mut batch.cpu {
+                cpu.frequency_mhz = 0;
+            }
+            if let Some(gpu) = &mut batch.gpu {
+                gpu.vram_used_bytes = 0;
+                gpu.vram_total_bytes = 0;
+            }
+            if let Some(gpu) = &mut perf.gpu_detail {
+                gpu.engines.clear();
+                gpu.dedicated_used_bytes = 0;
+                gpu.dedicated_total_bytes = 0;
+                gpu.shared_used_bytes = 0;
+                gpu.shared_total_bytes = 0;
+            }
+            if let Some(processes) = &mut perf.processes {
+                for process in processes
+                    .top_cpu
+                    .iter_mut()
+                    .chain(&mut processes.top_memory)
+                {
+                    process.cpu_pct = UNKNOWN_PCT;
+                }
+            }
+        })
+}
+
 fn system_monitor() -> Vec<AuditSample> {
     let cores = |count: u16, busy: bool| -> Vec<CpuCoreSample> {
         (0..count)
@@ -740,6 +783,8 @@ fn system_monitor() -> Vec<AuditSample> {
                     zone.celsius = 105.0;
                 }
             }),
+        unreadable_counters(),
+        AuditSample::new("no-readings", &[]).no_readings(),
         AuditSample::new("waiting", &[]).waiting(),
     ]
 }
@@ -798,6 +843,14 @@ fn io_network() -> Vec<AuditSample> {
                 io.devices.clear();
             }
         }),
+        AuditSample::new("unknown-activity", &["disk-io"])
+            .steady()
+            .tune(|_, perf| {
+                for device in perf.disk_io.iter_mut().flat_map(|io| &mut io.devices) {
+                    device.active_pct = UNKNOWN_PCT;
+                }
+            }),
+        AuditSample::new("no-readings", &[]).no_readings(),
         AuditSample::new("very-high-rates", &["disk-io", "network"])
             .steady()
             .tune(|batch, perf| {
@@ -877,6 +930,18 @@ fn power() -> Vec<AuditSample> {
         sample("one-device", 1, false),
         sample("three-devices", 3, true),
         sample("seven-devices", 7, true),
+        // 只回報刻度或字詞的裝置：「約 N%」與「低／中／高」
+        sample("coarse-levels", 7, false).tune(|batch, _| {
+            for (i, dev) in batch.wireless_devices.iter_mut().flatten().enumerate() {
+                let precision = if i % 2 == 0 {
+                    BatteryPrecision::Step
+                } else {
+                    BatteryPrecision::Level
+                };
+                dev.set_source("XInput", precision);
+            }
+        }),
+        AuditSample::new("no-readings", &[]).no_readings(),
         sample("low-battery", 0, true).tune(|batch, _| {
             if let Some(battery) = &mut batch.battery {
                 battery.percent = Some(9);
@@ -971,6 +1036,13 @@ fn media() -> Vec<AuditSample> {
     vec![
         sample("no-output", &["volume-mixer"], "").tune(|batch, _| batch.audio = None),
         AuditSample::new("waiting", &["now-playing", "volume-mixer"]).waiting(),
+        AuditSample::new("no-readings", &["now-playing", "volume-mixer"]).no_readings(),
+        sample("unknown-length", &["now-playing"], demo).tune(|batch, _| {
+            if let Some(media) = &mut batch.media {
+                media.position_secs = 0;
+                media.duration_secs = 0;
+            }
+        }),
         sample("nothing-playing", &["now-playing"], demo).tune(|batch, _| batch.media = None),
         sample("long-title", &["now-playing"], demo).tune(|batch, _| {
             batch.media = Some(MediaSnapshot {
@@ -1077,7 +1149,7 @@ mod tests {
                     assert_ne!(field.default, *value, "{label}: {key} 與預設相同");
                 }
                 if sample.steps.is_empty() && sample.varies == Varies::Data {
-                    // 只靠遙測的狀態：遮罩後必須與一般示意資料不同（等待資料則是完全沒有遙測）
+                    // 只靠遙測的狀態：遮罩後必須與一般示意資料不同（等待中則是完全沒有遙測）
                     let demo = AuditSample::new("demo", &[]).telemetry.expect("demo");
                     let masked = |t: &(MaskedTelemetryBatch, PerformanceBatch)| {
                         (

@@ -8,10 +8,10 @@ use deskkit_sdk::{MaskedTelemetryBatch, SemanticColor, UiNode, WidgetSize};
 
 use crate::history::{History, Presence};
 use crate::shared::{
-    Blank, Levels, TITLE_SIZE, WAITING, bar, caption, card, chart, clock, display_bytes,
-    display_mhz, empty_card, fixed_column, flex_column, format_pair, header, hero, meter, note,
-    number, percent, read_bool, read_threshold, ring, row, short_adapter_name, split_card, spread,
-    stack, text, title, trend_block, whole_pct,
+    Blank, Levels, TITLE_SIZE, bar, caption, card, chart, clock, display_bytes, display_mhz,
+    empty_card, fixed_column, flex_column, format_pair, header, hero, meter, note, number, percent,
+    read_bool, read_threshold, ring, row, short_adapter_name, split_card, spread, stack, text,
+    title, trend_block, whole_pct,
 };
 
 /// 偏高負載起點（%）。
@@ -161,6 +161,17 @@ impl Overview {
         self.gpu_missing = false;
     }
 
+    /// 是否已有可顯示的讀數。
+    #[must_use]
+    pub const fn has_data(&self) -> bool {
+        match self.shown {
+            Shown::All => self.cpu.is_some() || self.gpu.is_some() || self.ram.is_some(),
+            Shown::Cpu => self.cpu.is_some(),
+            Shown::Gpu => self.gpu.is_some(),
+            Shown::Ram => self.ram.is_some(),
+        }
+    }
+
     /// 收下一筆遙測；回傳看得見的內容是否改變。
     pub fn telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
         let now = batch.timestamp_ms;
@@ -280,7 +291,7 @@ impl Overview {
 
     /// 產生版面。
     #[must_use]
-    pub fn render(&self, size: WidgetSize) -> UiNode {
+    pub fn render(&self, size: WidgetSize, waiting: &str) -> UiNode {
         for history in [&self.cpu_history, &self.gpu_history, &self.ram_history] {
             history.begin_frame();
         }
@@ -297,7 +308,7 @@ impl Overview {
                         .flatten()
                         .collect();
                 return if metrics.is_empty() {
-                    self.empty_all(size)
+                    self.empty_all(size, waiting)
                 } else {
                     self.render_all(size, &metrics)
                 };
@@ -311,19 +322,19 @@ impl Overview {
             None if self.shown == Shown::Gpu && self.gpu_missing => {
                 empty_card(size, heading, "未偵測到顯示卡", self.empty_single())
             }
-            None => empty_card(size, heading, WAITING, self.empty_single()),
+            None => empty_card(size, heading, waiting, self.empty_single()),
         }
     }
 
     /// 還沒有任何讀數時的總覽。
-    fn empty_all(&self, size: WidgetSize) -> UiNode {
+    fn empty_all(&self, size: WidgetSize, waiting: &str) -> UiNode {
         let names = &["CPU", "GPU", "RAM"];
         let blank = match self.style {
             ChartStyle::Rings => Blank::Rings(names),
             ChartStyle::Bars => Blank::Tracks(names),
             ChartStyle::Trend => Blank::Chart(names),
         };
-        empty_card(size, "系統", WAITING, blank)
+        empty_card(size, "系統", waiting, blank)
     }
 
     /// 只看一項、而那一項沒有資料時的骨架。
@@ -413,7 +424,7 @@ impl Overview {
     /// 2×2 曲線：處理器數字與走勢，其餘指標併為底部一列。
     fn small_trend(&self, metrics: &[Metric]) -> UiNode {
         let Some((first, rest)) = metrics.split_first() else {
-            return self.empty_all(WidgetSize::Small2x2);
+            return self.empty_all(WidgetSize::Small2x2, deskkit_sdk::NO_DATA_TEXT);
         };
         let mut children = vec![
             title(first.name),

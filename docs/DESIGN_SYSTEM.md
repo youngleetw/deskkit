@@ -286,7 +286,7 @@ AI 代理在產出或修改任何程式碼時，**絕對不可出現以下特徵
 | 狀態 | 規格 | 既有典範（照這個做） |
 | :--- | :--- | :--- |
 | **正常** | 語意色、`tabular_nums`、無硬編碼色 | `stocks` |
-| **載入中** | 明確的「等待資料」或進度指示；**不得用 0 或空值冒充** | `cpu-cores`「等待資料」、`memory`「等待資料」+「--」、`ai-usage` `Shown::Syncing` |
+| **載入中** | 等待期間一律「更新中…」，逾時仍沒有資料改為「無資料」（`deskkit_sdk::DataWait`）；讀不到的單一數值顯示「--」；**不得用 0 或空值冒充** | `system-monitor`、`io-network`、`power`、`ai-usage` `Shown::Syncing` |
 | **空** | 說明「為什麼是空的」（沒有硬體／尚未設定／無資料），給下一步動作 | `device-battery` 的 `EmptyReason` 三分支、`launcher` 的 `render_empty` 新增提示 |
 | **錯誤降級** | 保留舊資料＋標記「已 N 天未更新／無法取得」；不閃退、不空白 | `stocks`：`last_failed` →「無法取得報價」、stale →「已 N 天未更新」；`calendar` 的 `SyncStatus::Failed` |
 | **尺寸變體** | manifest 宣告的每個尺寸都是獨立完整版面；代碼分支與 manifest 一致 | 全部 22 個（實測一致） |

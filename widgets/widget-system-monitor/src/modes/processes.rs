@@ -3,13 +3,13 @@
 use std::cell::Cell;
 
 use deskkit_sdk::{
-    MemoryDetailSnapshot, PerformanceBatch, ProcessSample, SemanticColor, UiNode, WidgetSize,
+    MemoryDetailSnapshot, PerformanceBatch, ProcessSample, SemanticColor, UNKNOWN_PCT, UiNode,
+    WidgetSize, known_pct,
 };
 
 use crate::shared::{
-    Blank, LABEL_SIZE, WAITING, caption, card, display_bytes, empty_card, fixed_column,
-    flex_column, format_bytes, format_pair, hero, meter, number, row, split_card, spread, stack,
-    text, title,
+    Blank, LABEL_SIZE, caption, card, display_bytes, empty_card, fixed_column, flex_column,
+    format_bytes, format_pair, hero, meter, number, row, split_card, spread, stack, text, title,
 };
 
 /// 處理器用量的警示起點（%）。
@@ -63,13 +63,12 @@ impl Default for Processes {
 fn visible_entries(entries: &[ProcessSample]) -> Vec<ProcessSample> {
     entries
         .iter()
-        .filter(|e| e.cpu_pct.is_finite())
         .take(MAX_ENTRIES)
         .map(|e| ProcessSample {
-            cpu_pct: if e.cpu_pct >= 9.95 {
-                e.cpu_pct.round()
-            } else {
-                (e.cpu_pct * 10.0).round() / 10.0
+            cpu_pct: match known_pct(e.cpu_pct) {
+                Some(pct) if pct >= 9.95 => pct.round(),
+                Some(pct) => (pct * 10.0).round() / 10.0,
+                None => UNKNOWN_PCT,
             },
             memory_bytes: display_bytes(e.memory_bytes),
             ..e.clone()
@@ -77,9 +76,11 @@ fn visible_entries(entries: &[ProcessSample]) -> Vec<ProcessSample> {
         .collect()
 }
 
-/// 處理器佔用：低於 10% 保留一位小數；極低時寫「<0.1%」，不寫成像是閒置的 0.0%。
+/// 處理器佔用；還無法計算時為「--」。低於 10% 保留一位小數；極低時寫「<0.1%」，不寫成像是閒置的 0.0%。
 fn format_cpu(pct: f32) -> String {
-    if pct < 0.05 {
+    if known_pct(pct).is_none() {
+        "--".to_string()
+    } else if pct < 0.05 {
         "<0.1%".to_string()
     } else if pct >= 9.95 {
         format!("{pct:.0}%")
@@ -227,6 +228,12 @@ impl Processes {
         self.memory_detail = None;
     }
 
+    /// 是否已有可顯示的讀數。
+    #[must_use]
+    pub fn has_data(&self) -> bool {
+        !self.top_cpu.is_empty() || !self.top_memory.is_empty()
+    }
+
     /// 收下一筆進階效能資料；回傳看得見的內容是否改變。
     pub fn performance(&mut self, batch: &PerformanceBatch) -> bool {
         let size = self.drawn.get();
@@ -286,7 +293,7 @@ impl Processes {
     fn bar_rows(sort: SortBy, entries: &[ProcessSample], count: usize) -> Vec<UiNode> {
         #[allow(clippy::cast_precision_loss)]
         let magnitude = |e: &ProcessSample| match sort {
-            SortBy::Cpu => f64::from(e.cpu_pct),
+            SortBy::Cpu => f64::from(e.cpu_pct.max(0.0)),
             SortBy::Memory => e.memory_bytes as f64,
         };
         let full = match sort {
@@ -332,7 +339,7 @@ impl Processes {
 
     /// 產生版面。
     #[must_use]
-    pub fn render(&self, size: WidgetSize) -> UiNode {
+    pub fn render(&self, size: WidgetSize, waiting: &str) -> UiNode {
         self.drawn.set(Some(size));
         let sort = self.sort_by;
         let entries = self.entries(sort);
@@ -341,11 +348,11 @@ impl Processes {
             if size == WidgetSize::XLarge6x4
                 && !(self.top_cpu.is_empty() && self.top_memory.is_empty())
             {
-                return self.render_wide();
+                return self.render_wide(waiting);
             }
             let rows = if size == WidgetSize::Medium4x2 { 4 } else { 6 };
             let blank = Blank::Tracks(&[""; 6][..rows]);
-            return empty_card(size, Self::heading(sort), WAITING, blank);
+            return empty_card(size, Self::heading(sort), waiting, blank);
         };
         match (size, self.style) {
             (WidgetSize::Small2x2, Style::List) => {
@@ -398,21 +405,21 @@ impl Processes {
                 card(6.0, vec![title(Self::heading(sort)), row(20.0, columns)])
             }
             (WidgetSize::Large4x4, _) => {
-                let children = self.ranking(sort, entries);
+                let children = self.ranking(sort, entries, waiting);
                 card(10.0, children)
             }
-            (WidgetSize::XLarge6x4, _) => self.render_wide(),
+            (WidgetSize::XLarge6x4, _) => self.render_wide(waiting),
         }
     }
 
     /// 大尺寸的一份完整排行：第一名在上，其後為清單（或比例橫條），最下為頁尾。
-    fn ranking(&self, sort: SortBy, entries: &[ProcessSample]) -> Vec<UiNode> {
+    fn ranking(&self, sort: SortBy, entries: &[ProcessSample], waiting: &str) -> Vec<UiNode> {
         let Some((leader, rest)) = entries.split_first() else {
             return vec![
                 title(Self::heading(sort)),
                 UiNode::Spacer,
                 text(
-                    format!("[center]{WAITING}"),
+                    format!("[center]{waiting}"),
                     13.0,
                     400,
                     SemanticColor::Secondary,
@@ -457,8 +464,9 @@ impl Processes {
         children
     }
 
-    fn render_wide(&self) -> UiNode {
-        let column = |sort: SortBy| flex_column(10.0, self.ranking(sort, self.entries(sort)));
+    fn render_wide(&self, waiting: &str) -> UiNode {
+        let column =
+            |sort: SortBy| flex_column(10.0, self.ranking(sort, self.entries(sort), waiting));
         split_card(
             18.0,
             vec![
@@ -477,6 +485,8 @@ mod tests {
     #[test]
     fn tiny_cpu_shares_are_not_shown_as_idle() {
         assert_eq!(format_cpu(0.0), "<0.1%");
+        // 剛啟動還沒有基線：不寫成閒置
+        assert_eq!(format_cpu(UNKNOWN_PCT), "--");
         assert_eq!(format_cpu(0.31), "0.3%");
         assert_eq!(format_cpu(9.96), "10%");
         assert_eq!(group_thousands(3140), "3,140");

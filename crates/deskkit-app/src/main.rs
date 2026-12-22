@@ -6341,7 +6341,7 @@ fn build_manager_input(
                 .take(3)
                 .map(|d| {
                     let chg = if d.charging { "⚡" } else { "" };
-                    format!("{} {chg}{}%", d.name, d.percent)
+                    format!("{} {chg}{}", d.name, d.level_text())
                 })
                 .collect();
             format!("無線週邊（{} 部）：{}", devs.len(), items.join(" · "))
@@ -6903,8 +6903,12 @@ fn execute_host_actions(
                                     .iter()
                                     .map(|d| {
                                         format!(
-                                            "- {} [{:?}] {}% (charging={}, protocol={})",
-                                            d.name, d.kind, d.percent, d.charging, d.protocol
+                                            "- {} [{:?}] {} (charging={}, protocol={})",
+                                            d.name,
+                                            d.kind,
+                                            d.level_text(),
+                                            d.charging,
+                                            d.source()
                                         )
                                     })
                                     .collect();
@@ -7421,7 +7425,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
         {
             let style_tag = case.name.replace('=', "-").replace(',', "_");
             let _ = sandbox.on_config_changed(&serialize_config_kv(&case.config));
-            // 切換模式後小工具會放掉前一個模式的資料：重新餵入，否則只會畫出「等待資料」
+            // 切換模式後小工具會放掉前一個模式的資料：重新餵入，否則只會畫出「更新中…」
             feed_preview_samples(
                 &mut sandbox,
                 pkg,
@@ -11511,7 +11515,7 @@ fn dodge_overlapping_desktop_icons(
 /// 讀取系統最新音訊輸出端點清單並即時推送回小工具（供音量與混音器毫秒級同步硬體狀態）。
 fn sync_audio_devices_into_widget(widget: &mut ActiveWidget) {
     let devs = enumerate_audio_output_devices();
-    // 空清單也推送：小工具據此清除幽靈裝置並回落「等待資料」（見 `parse_devices_state`）。
+    // 空清單也推送：小工具據此清除幽靈裝置並改為「沒有輸出裝置」（見 `parse_devices_state`）。
     widget.config_values.insert(
         "audio_devices_state".to_string(),
         serialize_audio_devices_state(&devs),
@@ -11753,6 +11757,7 @@ fn render_dirty_widgets(
 fn accessible_buttons(prims: &[DrawPrimitive], nodes: &[FlatUiNode]) -> Vec<AccessibleButton> {
     prims
         .iter()
+        .filter(|p| p.is_enabled())
         .filter_map(|p| match &p.kind {
             PrimitiveKind::Button {
                 action_id,
