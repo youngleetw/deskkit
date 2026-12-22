@@ -13,9 +13,10 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1DeviceContext, ID2D1RenderTarget,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    ID2D1DeviceContext, ID2D1RenderTarget,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -29,9 +30,11 @@ pub use super::tone_model::{
 };
 use super::{
     ButtonKind, CARD_PAD, CONTROL_H, HitId, HitZone, ManagerUiState, PageCtx, ROW_H, ROW_H_CAPTION,
-    draw_ui_text, solid, stroke_inset_rounded, to_d2d,
+    draw_gaussian_shadow, draw_ui_text, measure_ui_text, scale_alpha, solid, stroke_inset_rounded,
+    tiles, to_d2d,
 };
 use crate::RenderError;
+use crate::option_art::COMPACT_H;
 use crate::theme::ThemePalette;
 use crate::typography::FontSystem;
 
@@ -42,8 +45,11 @@ fn tone_rows_height(tone: WidgetToneConfig) -> f32 {
     } else {
         0.0
     };
-    SWATCH_ROW_H + SLIDER_ROW_H * 3.0 + ROW_H * 3.0 + accent_slider
+    SWATCH_ROW_H + SLIDER_ROW_H * 3.0 + LOOK_ROW_H * 2.0 + ROW_H + accent_slider
 }
+
+/// 以圖片選擇的一列（材質、邊框）的高度：至多四張較矮的圖磚，最窄的視窗也放得下一列。
+const LOOK_ROW_H: f32 = COMPACT_H + tiles::LABEL_H + tiles::PAD_Y * 2.0;
 
 /// 滑桿軌道寬度（DIP）：4 DIP 網格的 54 倍。
 const SLIDER_TRACK_W: f32 = 216.0;
@@ -133,27 +139,29 @@ unsafe fn paint_tone_rows(
             cy += SLIDER_ROW_H;
         }
         page.divider(cy)?;
-        paint_option_row(
+        let looks = MaterialStyle::ALL.map(|m| (m.label(), Look::material(m)));
+        let selected = usize::from(tone.material.index());
+        paint_look_row(
             page,
             ui,
-            target,
-            ToneSliderKind::Material,
-            &MaterialStyle::ALL.map(MaterialStyle::label),
-            tone.material.index(),
+            (target, ToneSliderKind::Material),
+            &looks,
+            selected,
             cy,
         )?;
-        cy += ROW_H;
+        cy += LOOK_ROW_H;
         page.divider(cy)?;
-        paint_option_row(
+        let looks = BorderStrength::ALL.map(|b| (b.label(), Look::border(b)));
+        let selected = usize::from(tone.border.index());
+        paint_look_row(
             page,
             ui,
-            target,
-            ToneSliderKind::Border,
-            &BorderStrength::ALL.map(BorderStrength::label),
-            tone.border.index(),
+            (target, ToneSliderKind::Border),
+            &looks,
+            selected,
             cy,
         )?;
-        cy += ROW_H;
+        cy += LOOK_ROW_H;
         page.divider(cy)?;
         paint_option_row(
             page,
@@ -196,6 +204,174 @@ unsafe fn paint_option_row(
         };
         ui.slider_tracks.insert((target, kind), rect);
         ui.hits.push(HitZone { id, rect });
+    }
+    Ok(())
+}
+
+/// 材質與邊框圖磚裡的迷你卡片。真實卡片的差別很細，縮到這個大小會看不出來，
+/// 所以這裡刻意畫得比實際明顯：不透明度、投影與邊框各自拉開。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Look {
+    /// 卡片底色的不透明度
+    alpha: f32,
+    shadow: bool,
+    /// 邊框的 `(線寬, 不透明度)`
+    border: (f32, f32),
+}
+
+impl Look {
+    const fn material(material: MaterialStyle) -> Self {
+        let (alpha, shadow, border) = match material {
+            MaterialStyle::SatinGlass => (0.72, true, (1.0, 0.30)),
+            MaterialStyle::MatteSolid => (1.0, true, (1.0, 0.12)),
+            MaterialStyle::TranslucentTint => (0.34, true, (1.0, 0.30)),
+            MaterialStyle::MinimalHairline => (0.72, false, (1.0, 0.75)),
+        };
+        Self {
+            alpha,
+            shadow,
+            border,
+        }
+    }
+
+    const fn border(border: BorderStrength) -> Self {
+        let border = match border {
+            BorderStrength::None => (0.0, 0.0),
+            BorderStrength::Hairline => (1.0, 0.5),
+            BorderStrength::Standard => (2.0, 0.85),
+        };
+        Self {
+            alpha: 0.86,
+            shadow: false,
+            border,
+        }
+    }
+}
+
+/// 以圖磚繪製離散選項列。整排登記為一個滑桿命中區（同 [`paint_option_row`]）；
+/// 命中區左右各多出半個間距，等分後每一段正好對準一張圖磚。
+unsafe fn paint_look_row(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    (target, kind): (ToneTarget, ToneSliderKind),
+    looks: &[(&str, Look)],
+    selected: usize,
+    y: f32,
+) -> Result<(), RenderError> {
+    let left = page.x0 + CARD_PAD;
+    let right = page.x1 - CARD_PAD;
+    let title_w = measure_ui_text(page.dwrite(), kind.label(), 13.0, 500);
+    let (grid, _) = tiles::TileGrid::place(looks.len(), true, title_w, right - left);
+    let origin = (right - grid.width(), y + tiles::PAD_Y);
+    // SAFETY: 呼叫端確保位於有效 Direct2D 繪製階段。
+    unsafe {
+        page.row_label(
+            y,
+            LOOK_ROW_H,
+            origin.0 - 12.0,
+            kind.label(),
+            "",
+            page.colors.text_secondary,
+        )?;
+        for (i, (label, look)) in looks.iter().enumerate() {
+            let rect = grid.tile(origin, i);
+            let picture = D2D_RECT_F {
+                bottom: rect.bottom - tiles::LABEL_H,
+                ..rect
+            };
+            paint_look(page, ui.theme, *look, picture)?;
+            tiles::paint_frame(page, rect, label, i == selected, false)?;
+        }
+    }
+    let rect = D2D_RECT_F {
+        left: origin.0 - tiles::GAP_X * 0.5,
+        top: origin.1,
+        right: right + tiles::GAP_X * 0.5,
+        bottom: origin.1 + grid.height(),
+    };
+    ui.slider_tracks.insert((target, kind), rect);
+    ui.hits.push(HitZone {
+        id: HitId::ToneSlider(target, kind),
+        rect,
+    });
+    Ok(())
+}
+
+/// 畫一張材質或邊框的示意圖：桌布、壓在卡片下的圓（看得出透不透光）與迷你卡片。
+unsafe fn paint_look(
+    page: &PageCtx<'_>,
+    theme: ThemeMode,
+    look: Look,
+    rect: D2D_RECT_F,
+) -> Result<(), RenderError> {
+    let ctx = page.ctx;
+    let light = theme == ThemeMode::Light;
+    let base = ThemePalette::for_mode(theme).surface_bg;
+    let ink = if light {
+        ColorRgba::new(0.0, 0.0, 0.0, 1.0)
+    } else {
+        ColorRgba::new(1.0, 1.0, 1.0, 1.0)
+    };
+    let card = D2D_RECT_F {
+        left: rect.left + 11.0,
+        top: rect.top + 8.0,
+        right: rect.right - 11.0,
+        bottom: rect.bottom - 8.0,
+    };
+    let radius = 6.0;
+    let rr = D2D1_ROUNDED_RECT {
+        rect: card,
+        radiusX: radius,
+        radiusY: radius,
+    };
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        fill_mini_wallpaper(ctx, theme, rect, tiles::RADIUS);
+        let disc = D2D1_ELLIPSE {
+            point: Vector2 {
+                X: card.right - 9.0,
+                Y: card.top + 6.0,
+            },
+            radiusX: 11.0,
+            radiusY: 11.0,
+        };
+        let disc_color = if light {
+            ColorRgba::new(0.16, 0.36, 0.86, 1.0)
+        } else {
+            ColorRgba::new(0.98, 0.72, 0.34, 1.0)
+        };
+        let disc_brush = solid(ctx, disc_color)?;
+        ctx.FillEllipse(&raw const disc, &disc_brush);
+        if look.shadow {
+            draw_gaussian_shadow(ctx, &rr, 3.0, if light { 0.34 } else { 0.6 }, 2.0);
+            // 投影只留在卡片外圍：半透明的卡片透出的是桌布，不是投影
+            ctx.PushAxisAlignedClip(&raw const card, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            fill_mini_wallpaper(ctx, theme, rect, tiles::RADIUS);
+            ctx.FillEllipse(&raw const disc, &disc_brush);
+            ctx.PopAxisAlignedClip();
+        }
+        let fill = ColorRgba {
+            a: look.alpha,
+            ..base
+        };
+        ctx.FillRoundedRectangle(&raw const rr, &solid(ctx, fill)?);
+        for (row, width, alpha) in [(0.0, 16.0, 0.75), (7.0, 25.0, 0.4)] {
+            let line = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: card.left + 6.0,
+                    top: card.top + 7.0 + row,
+                    right: card.left + 6.0 + width,
+                    bottom: card.top + 10.0 + row,
+                },
+                radiusX: 1.5,
+                radiusY: 1.5,
+            };
+            ctx.FillRoundedRectangle(&raw const line, &solid(ctx, scale_alpha(ink, alpha))?);
+        }
+        let (width, alpha) = look.border;
+        if width > 0.0 {
+            stroke_inset_rounded(ctx, card, radius, scale_alpha(ink, alpha), width)?;
+        }
     }
     Ok(())
 }
@@ -1087,17 +1263,16 @@ pub unsafe fn draw_preview_wallpaper_stage(
     }
 }
 
-/// 繪製迷你桌布背景與其上的色調＋字型小工具卡片縮影。
-#[allow(clippy::too_many_lines)]
-unsafe fn draw_mini_preview_card(
-    page: &PageCtx<'_>,
+/// 縮圖背後的迷你桌布（不透明漸層）。
+///
+/// # Safety
+/// 呼叫端必須確保 `ctx` 位於有效的 Direct2D `BeginDraw`/`EndDraw` 區間內。
+unsafe fn fill_mini_wallpaper(
+    ctx: &ID2D1DeviceContext,
     theme: ThemeMode,
-    tone: WidgetToneConfig,
-    fonts: Option<&FontSystem>,
-    font_family: &str,
-    preview_rect: D2D_RECT_F,
-) -> Result<(), RenderError> {
-    let ctx = page.ctx;
+    rect: D2D_RECT_F,
+    radius: f32,
+) {
     let wp_stops = if theme == ThemeMode::Light {
         [
             D2D1_GRADIENT_STOP {
@@ -1129,10 +1304,10 @@ unsafe fn draw_mini_preview_card(
             },
         ]
     };
-    let wp_rr = D2D1_ROUNDED_RECT {
-        rect: preview_rect,
-        radiusX: 10.0,
-        radiusY: 10.0,
+    let rr = D2D1_ROUNDED_RECT {
+        rect,
+        radiusX: radius,
+        radiusY: radius,
     };
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
@@ -1144,18 +1319,35 @@ unsafe fn draw_mini_preview_card(
         ) {
             let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                 startPoint: Vector2 {
-                    X: preview_rect.left,
-                    Y: preview_rect.top,
+                    X: rect.left,
+                    Y: rect.top,
                 },
                 endPoint: Vector2 {
-                    X: preview_rect.right,
-                    Y: preview_rect.bottom,
+                    X: rect.right,
+                    Y: rect.bottom,
                 },
             };
             if let Ok(grad) = ctx.CreateLinearGradientBrush(&raw const props, None, &sc) {
-                ctx.FillRoundedRectangle(&raw const wp_rr, &grad);
+                ctx.FillRoundedRectangle(&raw const rr, &grad);
             }
         }
+    }
+}
+
+/// 繪製迷你桌布背景與其上的色調＋字型小工具卡片縮影。
+#[allow(clippy::too_many_lines)]
+unsafe fn draw_mini_preview_card(
+    page: &PageCtx<'_>,
+    theme: ThemeMode,
+    tone: WidgetToneConfig,
+    fonts: Option<&FontSystem>,
+    font_family: &str,
+    preview_rect: D2D_RECT_F,
+) -> Result<(), RenderError> {
+    let ctx = page.ctx;
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        fill_mini_wallpaper(ctx, theme, preview_rect, 10.0);
         stroke_inset_rounded(ctx, preview_rect, 10.0, page.colors.card_border, 1.0)?;
 
         let preview_back_luma = Some(if page.colors.window_bg.r < 0.5 {
@@ -1457,4 +1649,66 @@ unsafe fn paint_live_preview_row_for(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{manager_input_stub, paint_offscreen};
+    use super::super::{MANAGER_TAB_APPEARANCE, ManagerUiState, TITLE_BAR_H};
+    use super::*;
+    use crate::device::SharedGpuDevice;
+
+    fn appearance(gpu: &SharedGpuDevice, scroll: f32) -> ManagerUiState {
+        let mut ui =
+            ManagerUiState::from_input(&manager_input_stub(), false, MANAGER_TAB_APPEARANCE);
+        ui.window_width_dip = 740.0;
+        ui.window_height_dip = 1600.0;
+        ui.content_scroll = super::super::SpringVal::new(scroll);
+        paint_offscreen(gpu, &mut ui);
+        ui
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn each_look_tile_sits_in_its_own_share_of_the_hit_zone() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP");
+        let ui = appearance(&gpu, 0.0);
+        for (kind, count) in [
+            (ToneSliderKind::Material, MaterialStyle::ALL.len()),
+            (ToneSliderKind::Border, BorderStrength::ALL.len()),
+        ] {
+            let track = ui.slider_tracks[&(ToneTarget::Global, kind)];
+            let width = track.right - track.left;
+            let (grid, _) = tiles::TileGrid::place(count, true, 40.0, 600.0);
+            assert!((width - grid.width() - tiles::GAP_X).abs() < 0.01);
+            for i in 0..count {
+                let tile = grid.tile((track.left + tiles::GAP_X * 0.5, track.top), i);
+                for x in [tile.left + 0.5, tile.right - 0.5] {
+                    let share = (x - track.left) / width * count as f32;
+                    assert!(share > i as f32 && share < (i + 1) as f32, "{kind:?} {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn looks_differ_from_each_other() {
+        let mut looks: Vec<Look> = MaterialStyle::ALL.map(Look::material).to_vec();
+        looks.extend(BorderStrength::ALL.map(Look::border));
+        for (i, a) in looks.iter().enumerate() {
+            assert!(!looks[i + 1..].contains(a), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn title_bar_appears_only_after_scrolling_and_covers_the_content() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP");
+        assert!(appearance(&gpu, 0.0).title_bar_rect.is_none());
+        let ui = appearance(&gpu, 200.0);
+        let bar = ui.title_bar_rect.expect("title bar");
+        assert!((bar.bottom - TITLE_BAR_H).abs() < 0.01);
+        for x in [bar.left + 60.0, bar.right - 160.0] {
+            assert_eq!(ui.hit_at(x, 20.0), None);
+        }
+    }
 }

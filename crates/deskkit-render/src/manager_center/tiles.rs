@@ -16,11 +16,11 @@ use crate::icons::{IconSurface, draw_vector_icon_on};
 use crate::option_art::{ART_H, ART_W, ArtColors, ArtPen, COMPACT_H, COMPACT_W, Picture};
 
 /// 圖磚的水平間距（DIP）。
-const GAP_X: f32 = 10.0;
+pub(super) const GAP_X: f32 = 10.0;
 /// 換行時的垂直間距（DIP）。
 const GAP_Y: f32 = 10.0;
 /// 圖片下方的標籤高度（DIP）。
-const LABEL_H: f32 = 20.0;
+pub(super) const LABEL_H: f32 = 20.0;
 /// 圖片外框的圓角（DIP）。
 pub(super) const RADIUS: f32 = 9.0;
 /// 圖磚列的上下內距（DIP）。
@@ -204,31 +204,58 @@ pub(super) unsafe fn paint_tile(
                 colors.text_primary,
             )?;
         }
-        if tile.selected {
+        let label = if tile.picture.is_some() {
+            tile.label
+        } else {
+            ""
+        };
+        paint_frame(page, rect, label, tile.selected, tile.hovered)
+    }
+}
+
+/// 圖磚的外框、勾選標記與下方標籤（圖片由呼叫端先畫好）。
+///
+/// # Safety
+/// 呼叫端確保位於有效 Direct2D `BeginDraw`/`EndDraw` 期間。
+pub(super) unsafe fn paint_frame(
+    page: &PageCtx<'_>,
+    rect: D2D_RECT_F,
+    label: &str,
+    selected: bool,
+    hovered: bool,
+) -> Result<(), RenderError> {
+    let colors = page.colors;
+    let pic = D2D_RECT_F {
+        bottom: rect.bottom - LABEL_H,
+        ..rect
+    };
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        if selected {
             stroke_inset_rounded(page.ctx, pic, RADIUS, colors.accent_ui, 2.0)?;
             paint_check(page, pic)?;
-        } else if colors.high_contrast || tile.hovered {
+        } else if colors.high_contrast || hovered {
             stroke_inset_rounded(page.ctx, pic, RADIUS, colors.control_border, 1.0)?;
         }
-        if tile.picture.is_some() {
-            draw_ui_text(
-                page.ctx,
-                page.dwrite(),
-                tile.label,
-                11.5,
-                if tile.selected { 600 } else { 400 },
-                D2D_RECT_F {
-                    left: rect.left - GAP_X * 0.4,
-                    top: pic.bottom + 2.0,
-                    right: rect.right + GAP_X * 0.4,
-                    bottom: rect.bottom,
-                },
-                colors.text_primary,
-                1,
-            )?;
+        if label.is_empty() {
+            return Ok(());
         }
+        draw_ui_text(
+            page.ctx,
+            page.dwrite(),
+            label,
+            11.5,
+            if selected { 600 } else { 400 },
+            D2D_RECT_F {
+                left: rect.left - GAP_X * 0.4,
+                top: pic.bottom + 2.0,
+                right: rect.right + GAP_X * 0.4,
+                bottom: rect.bottom,
+            },
+            colors.text_primary,
+            1,
+        )
     }
-    Ok(())
 }
 
 /// 在 `pic` 範圍正中央畫示意圖（同一組混用兩種大小的圖時也置中）。
