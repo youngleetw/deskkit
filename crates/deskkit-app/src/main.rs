@@ -3509,7 +3509,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     // 管理中心開啟時不顯示小工具右鍵選單：選單上的動作都已在管理中心內提供，
                                     // 舊選單與新介面並存會造成兩套入口。對應關係——
                                     // 尺寸 → 小工具設定頁的尺寸區段；從桌面移除 → 桌面「顯示在桌面」切換與
-                                    // 小工具分頁的移除；再放一個 → 小工具分頁的「+」（`GalleryAddAnother`）；
+                                    // 小工具分頁的移除；再放一個 → 展示架的「加入」（`ShelfAdd`）；
                                     // 堆疊相關 → 「系統」分頁的「堆疊」群組。
                                     // 小工具 KV 照常在最小寫入間隔到期後寫入（管理中心可能開很久）
                                     for w in &mut widgets {
@@ -7619,6 +7619,7 @@ fn render_manager_previews(
     let mut shots = themed_preview_shots(&base, registry);
     shots.extend(high_contrast_preview_shots(&base, registry));
     shots.extend(focus_preview_shots(&base, registry));
+    shots.extend(shelf_preview_shots(&base));
     // 「情境」群組、匯入工作表與訊息（`R-27`；淺色、深色與高對比）
     shots.extend(scenes::preview_shots(&base));
     // 小工具庫與設定頁的縮圖：與實機相同，以獨立的沙盒實例與固定示意資料產生
@@ -7636,6 +7637,14 @@ fn render_manager_previews(
             // 「部分完成」：看得見的前幾張已經好了，其餘仍是骨架佔位框（`FP-15`）
             if name.contains("partial") {
                 overlay.thumbnails.truncate(PREVIEW_PARTIAL_THUMBNAILS);
+            }
+        }
+        // 「登入後預覽」標示：假設 AI 使用量還沒登入
+        if name.contains("sample") {
+            for thumb in &mut overlay.thumbnails {
+                if let Ok(image) = &mut thumb.result {
+                    image.sample = thumb.widget_id == "com.deskkit.ai-usage";
+                }
             }
         }
         let path = out_dir.join(format!("{name}.png"));
@@ -8887,6 +8896,134 @@ fn high_contrast_preview_shots(
     }
     shots
 }
+
+/// 展示架的預覽：並排比較與尺寸展開、各類別、最小到最寬的視窗，深色、淺色與高對比。
+#[allow(clippy::too_many_lines)]
+fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
+    let in_window = |width: f32, height: f32| ManagerPreviewOverlay {
+        window_size_dip: Some((width, height)),
+        ..ManagerPreviewOverlay::default()
+    };
+    let sizes_of = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(package, mode)| (format!("com.deskkit.{package}"), (*mode).to_string()))
+            .collect()
+    };
+    // 桌面上有幾個不同模式與尺寸的系統監測：「桌面 N 個」
+    let mut placed = base.clone();
+    if let Some(idx) = placed
+        .widgets
+        .iter()
+        .position(|w| w.manifest.widget.id == "com.deskkit.system-monitor")
+    {
+        for (n, mode) in [(2, "memory"), (3, "memory"), (4, "cpu")] {
+            let mut entry = placed.widgets[idx].clone();
+            entry.instance_key = format!("{}#{n}", entry.manifest.widget.id);
+            entry.instance_index = n;
+            entry.enabled = true;
+            entry.selected_size = WidgetSize::Medium4x2;
+            entry
+                .config_values
+                .insert("mode".to_string(), mode.to_string());
+            placed.widgets.push(entry);
+        }
+    }
+    let category = |id: &str, overlay: ManagerPreviewOverlay| ManagerPreviewOverlay {
+        sidebar_library: true,
+        shelf_category: id.to_string(),
+        ..overlay
+    };
+    let searching = |query: &str| ManagerPreviewOverlay {
+        gallery_query: query.to_string(),
+        ..in_window(1000.0, 720.0)
+    };
+    let cases = [
+        ("compare_1000", category("system", in_window(1000.0, 720.0))),
+        (
+            "sizes_1000",
+            ManagerPreviewOverlay {
+                shelf_sizes_of: sizes_of(&[("system-monitor", "memory")]),
+                ..category("system", in_window(1000.0, 1000.0))
+            },
+        ),
+        ("compare_820", category("system", in_window(820.0, 580.0))),
+        (
+            "compare_small_820",
+            ManagerPreviewOverlay {
+                shelf_compare_size: Some(WidgetSize::Small2x2),
+                hover_shelf_card: Some(1),
+                ..category("all", in_window(820.0, 580.0))
+            },
+        ),
+        (
+            "sizes_820",
+            ManagerPreviewOverlay {
+                shelf_sizes_of: sizes_of(&[("time", "calendar")]),
+                ..category("time", in_window(820.0, 1000.0))
+            },
+        ),
+        ("all_1600", category("all", in_window(1600.0, 1000.0))),
+        (
+            "sizes_1600",
+            ManagerPreviewOverlay {
+                shelf_sizes_of: sizes_of(&[("focus", "pomodoro"), ("media", "now-playing")]),
+                content_scroll: 1100.0,
+                ..in_window(1600.0, 1000.0)
+            },
+        ),
+        ("minimum", category("power", in_window(740.0, 480.0))),
+        (
+            "life_1000",
+            category("life-finance", in_window(1000.0, 1000.0)),
+        ),
+        (
+            "tools_1000",
+            category("ai-tools", in_window(1000.0, 1000.0)),
+        ),
+        ("sample_820", category("ai-tools", in_window(820.0, 1000.0))),
+        ("focus_1000", category("focus", in_window(1000.0, 720.0))),
+        ("media_1000", category("media", in_window(1000.0, 720.0))),
+        (
+            "storage_1000",
+            category("storage", in_window(1000.0, 720.0)),
+        ),
+        ("search_mode", searching("番茄鐘")),
+        ("search_memory", searching("記憶體")),
+    ];
+    let mut shots = Vec::new();
+    for tag in ["dark", "light", "high_contrast"] {
+        let mut input = placed.clone();
+        match tag {
+            "dark" => input.theme = ThemeMode::Dark,
+            "light" => input.theme = ThemeMode::Light,
+            _ => {
+                input.system_high_contrast = true;
+                input.high_contrast_palette = Some(HighContrastPalette::high_contrast_black());
+            }
+        }
+        for (name, overlay) in &cases {
+            shots.push((
+                input.clone(),
+                overlay.clone(),
+                MANAGER_TAB_GALLERY,
+                format!("manager_shelf_{name}_{tag}"),
+            ));
+        }
+        // 安全模式暫停中：標題列的「載入」與不可用的「加入」
+        for entry in &mut input.widgets {
+            entry.safe_mode_paused = true;
+        }
+        shots.push((
+            input,
+            category("ai-tools", in_window(820.0, 580.0)),
+            MANAGER_TAB_GALLERY,
+            format!("manager_shelf_paused_{tag}"),
+        ));
+    }
+    shots
+}
+
 /// 鍵盤焦點環的預覽（深色、淺色、高對比黑）：側邊欄列、開關、按鈕、分段控制與同意面板的「取消」。
 fn focus_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -> Vec<PreviewShot> {
     let mut consent = base.clone();
@@ -8924,9 +9061,15 @@ fn focus_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) ->
             ),
             (
                 base,
-                ManagerPreviewFocus::GalleryThumbnail(1),
+                ManagerPreviewFocus::ShelfAdd(1),
                 MANAGER_TAB_GALLERY,
-                "gallery_thumbnail",
+                "shelf_add",
+            ),
+            (
+                base,
+                ManagerPreviewFocus::ShelfPill(1),
+                MANAGER_TAB_GALLERY,
+                "shelf_pill",
             ),
             (
                 base,
