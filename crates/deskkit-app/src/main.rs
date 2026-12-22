@@ -23,6 +23,7 @@ mod first_run_network;
 mod host_lifecycle;
 mod launcher_host;
 mod launcher_preview;
+mod live_thumbs;
 mod logging;
 mod notifications;
 mod package_file;
@@ -37,7 +38,6 @@ mod stack_desktop;
 mod stack_ops;
 mod style_matrix;
 mod thumb_bench;
-mod thumb_disk_cache;
 mod thumbnails;
 mod updater;
 mod virtual_desktops;
@@ -103,8 +103,8 @@ use deskkit_render::{
     ManagerActionTrigger, ManagerCenterInput, ManagerConsentView, ManagerHostCallbacks,
     ManagerHostEvent, ManagerPreviewFocus, ManagerPreviewOverlay, ManagerTaskStatus,
     ManagerWidgetEntry, ManagerWidgetUpdate, OffscreenRenderer, PaintResourceCache, RenderError,
-    RenderPacket, SharedGpuDevice, WallpaperBlurCache, WidgetAnimator, WidgetSurface,
-    compute_layout_flat, render_manager_preview_png_with, show_manager_center,
+    RenderPacket, SharedGpuDevice, ThumbnailSample, WallpaperBlurCache, WidgetAnimator,
+    WidgetSurface, compute_layout_flat, render_manager_preview_png_with, show_manager_center,
 };
 use deskkit_runtime::{
     ComponentFrameContext, HostActionRequest, QueuedHostAction, RuntimeError, SandboxLimits,
@@ -526,7 +526,7 @@ struct CliOptions {
     benchmark: bool,
     /// `--bench-thumbnails`：量測小工具庫縮圖的記憶體與時間（`FP-15`）
     bench_thumbnails: bool,
-    /// `--bench-scenario <cold|warm|legacy>`：只跑一個情境（每個情境各用一個程序量記憶體最準）
+    /// `--bench-scenario <live|live12,…>`：展示架同時看得見幾張卡片（見 [`thumb_bench`]）
     bench_scenario: Option<String>,
     debug: bool,
     pause_on_exit: bool,
@@ -1102,7 +1102,7 @@ fn finalize_downloaded_font(
     paint_resources: &mut PaintResourceCache,
     desktop_fonts_loaded: &mut Option<Vec<PathBuf>>,
     widgets: &mut [ActiveWidget],
-    thumb_host: Option<&mut thumbnails::ThumbnailHost>,
+    thumb_host: Option<&mut live_thumbs::ThumbnailHost>,
 ) -> HostTaskDone {
     match done {
         HostTaskDone::DownloadFont(Ok(entry)) => {
@@ -1810,7 +1810,7 @@ fn print_usage() {
     println!("      --dry-run               無頭端對端套件與沙盒管線自檢");
     println!("      --benchmark             執行 P0-06 實機效能基準壓測（--widgets <1-20>）");
     println!(
-        "      --bench-thumbnails      量測小工具庫縮圖的記憶體與產生時間（舊做法／冷快取／熱快取）"
+        "      --bench-thumbnails      量測小工具庫即時預覽的首圖、每秒更新、外觀切換時間與記憶體"
     );
     println!(
         "      --perf-report <檔案.json>  量測閒置效能並寫出 JSON 報告（暖機 5 秒 + --seconds，預設 60）"
@@ -2291,20 +2291,17 @@ fn load_package_sandbox_as(
     }
     let config_values = loaded.values;
     let init_kv = serialize_config_kv(&config_values);
+    let manifest = pkg.manifest.clone();
     let cwasm_path = pkg.cwasm_path.clone();
     let read_cwasm = move || {
         fs::read(&cwasm_path)
             .map_err(|e| RuntimeError::WasmEngine(format!("read {}: {e}", cwasm_path.display())))
     };
     let instantiated = if preview {
-        wasm_host.instantiate_precompiled_ephemeral(
-            pkg.manifest.clone(),
-            &pkg.manifest_sha256,
-            read_cwasm,
-        )
+        wasm_host.instantiate_precompiled_ephemeral(manifest, &pkg.manifest_sha256, read_cwasm)
     } else {
         wasm_host.instantiate_precompiled_instance(
-            pkg.manifest.clone(),
+            manifest,
             &pkg.manifest_sha256,
             instance_key,
             read_cwasm,
@@ -2433,9 +2430,16 @@ fn spawn_telemetry_worker_for_widgets(widgets: &[ActiveWidget]) -> TelemetryWork
 }
 
 /// 小工具增刪後就地調整遙測頻道與通知視窗（`FP-14`：不重建執行緒、不 `join`、不推空快照）。
+/// 展示架看得見的預覽額外需要的頻道一併訂閱（[`live_thumbs::preview_channels`]）。
 fn sync_telemetry_worker(worker: &TelemetryWorker, widgets: &[ActiveWidget]) {
     worker.set_notify_ui_thread(!widgets.is_empty());
-    worker.set_channels(telemetry_channels_for(widgets));
+    let mut channels = telemetry_channels_for(widgets);
+    for channel in live_thumbs::preview_channels() {
+        if !channels.contains(&channel) {
+            channels.push(channel);
+        }
+    }
+    worker.set_channels(channels);
 }
 
 /// DeskKit 資料根目錄（`%LOCALAPPDATA%\\DeskKit`，與 `layout.json` 同層）。
@@ -3484,8 +3488,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         center_input.update = updates.view();
                         center_input.notify = notifier.manager_view(&registry);
                         notifier.refresh_system_setting();
-                        // 小工具庫縮圖：管理中心開啟期間與桌面共用引擎的暫時性沙盒與磁碟快取（關閉時整組釋放）
-                        let mut thumb_host: Option<thumbnails::ThumbnailHost> = None;
+                        // 小工具庫的即時預覽：管理中心開啟期間與桌面共用引擎的暫時性沙盒（關閉時整組釋放）
+                        let mut thumb_host: Option<live_thumbs::ThumbnailHost> = None;
                         let private_at_open = sample_process_health().private_bytes;
                         let mut prompt_cb = |req: &deskkit_render::TextPromptRequest<'_>| {
                             deskkit_desktop::actions::show_text_input_dialog(
@@ -3520,6 +3524,13 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     }
                                     for parked in parked_sandboxes_mut(&mut widgets) {
                                         parked.flush_storage_if_due();
+                                    }
+                                    // 預覽捲出畫面或管理中心失去焦點後，退訂頻道並釋放沙盒
+                                    if let Some(th) = thumb_host.as_mut() {
+                                        th.release_idle(current_unix_ms());
+                                        if th.take_channels_changed() {
+                                            sync_telemetry_worker(&worker, &widgets);
+                                        }
                                     }
                                     persist::flush_due(Instant::now());
                                     for item in removals.take_due(Instant::now()) {
@@ -3890,6 +3901,15 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         removals.next_due(),
                                         WakeReason::Removal,
                                     ));
+                                    inputs.push(WakeInput::always(
+                                        thumb_host.as_ref().and_then(|th| {
+                                            let wait = th
+                                                .next_release_ms()?
+                                                .saturating_sub(current_unix_ms());
+                                            wake_plan::after_ms(now, u32::try_from(wait).ok())
+                                        }),
+                                        WakeReason::Removal,
+                                    ));
                                     inputs.push(WakeInput::active(
                                         stack_save_due.map(|_| now),
                                         WakeReason::Stack,
@@ -4195,18 +4215,35 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     false
                                 }
                                 ManagerHostEvent::RenderThumbnail(request) => {
+                                    let data_dir = configs_dir.parent().unwrap_or(&configs_dir);
                                     let host = thumb_host.get_or_insert_with(|| {
-                                        let mut th = thumbnails::ThumbnailHost::new(
+                                        live_thumbs::remove_legacy_disk_cache(
+                                            data_dir.join("cache").join("thumbnails"),
+                                        );
+                                        let mut th = live_thumbs::ThumbnailHost::new(
                                             &gpu,
-                                            thumbnails::ThumbnailHostOptions::live(Some(
-                                                thumbnail_cache_dir(&configs_dir),
-                                            )),
+                                            data_dir,
+                                            live_thumbs::MAX_LIVE_SANDBOXES,
                                         );
                                         th.reload_custom_fonts(&imported_font_paths(&fonts_root));
-                                        th.sweep_disk_cache(&registry);
                                         th
                                     });
-                                    host.render(&gpu, &wasm_host, &registry, request);
+                                    let now_ms = current_unix_ms();
+                                    if host.wants_feed(now_ms) {
+                                        host.observe(live_thumbs::LiveFeed::from_desktop(
+                                            &worker, &widgets, now_ms,
+                                        ));
+                                    }
+                                    host.render(
+                                        &gpu,
+                                        &wasm_host,
+                                        &registry,
+                                        wallpaper.as_ref(),
+                                        request,
+                                    );
+                                    if host.take_channels_changed() {
+                                        sync_telemetry_worker(&worker, &widgets);
+                                    }
                                     false
                                 }
                                 ManagerHostEvent::ThumbnailsSettled(stats) => {
@@ -4800,9 +4837,22 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         }
                         // 管理中心關閉後清理所有已放棄復原的暫存移除字型檔（B5）
                         deskkit_common::purge_staged_removed_fonts(&fonts_root);
-                        // 小工具庫的縮圖沙盒、離屏資源與磁碟快取工作者在這裡釋放，
+                        // 預覽的沙盒、離屏資源、走勢歷史與頻道租約在這裡釋放，
                         // 再整理堆積，讓 Private Bytes 回到開啟前的水準（`FP-15`）
-                        drop(thumb_host);
+                        if let Some(th) = thumb_host.take() {
+                            let stats = th.stats();
+                            drop(th);
+                            sync_telemetry_worker(&worker, &widgets);
+                            tracing::info!(
+                                rendered = stats.rendered,
+                                unchanged = stats.unchanged,
+                                sandbox_loads = stats.sandbox_loads,
+                                peak_live = stats.peak_live,
+                                remaining_sandboxes = live_thumbs::live_sandbox_count(),
+                                remaining_channels = live_thumbs::preview_channels().len(),
+                                "小工具庫即時預覽已釋放"
+                            );
+                        }
                         let _ = deskkit_desktop::health_monitor::compact_process_heap();
                         // 使用者已看過歡迎說明（關閉管理中心）：保留的連網同步照常送出
                         release_first_run_network(&mut widgets, &configs_dir, &weather_tx);
@@ -6397,13 +6447,13 @@ fn build_manager_input(
 /// 記錄一輪縮圖產生的量測結果（開啟到第一個畫格、到全部完成、記憶體增加量）。
 fn log_thumbnail_stats(
     stats: &deskkit_render::ManagerThumbnailStats,
-    host: Option<&thumbnails::ThumbnailHost>,
+    host: Option<&live_thumbs::ThumbnailHost>,
     private_at_open: u64,
     private_now: u64,
 ) {
-    let instances = host.map_or(0, thumbnails::ThumbnailHost::instance_count);
+    let instances = host.map_or(0, live_thumbs::ThumbnailHost::instance_count);
     let counts = host
-        .map(thumbnails::ThumbnailHost::stats)
+        .map(live_thumbs::ThumbnailHost::stats)
         .unwrap_or_default();
     #[allow(clippy::cast_precision_loss)]
     let mib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
@@ -6418,8 +6468,8 @@ fn log_thumbnail_stats(
         rendered = stats.rendered,
         render_ms = stats.render_time.as_millis(),
         longest_batch_ms = stats.longest_batch.as_millis(),
-        disk_hits = counts.disk_hits,
-        sandbox_renders = counts.sandbox_renders,
+        sandbox_renders = counts.rendered,
+        unchanged = counts.unchanged,
         sandbox_loads = counts.sandbox_loads,
         gpu_bitmaps = stats.gpu_bitmaps,
         gpu_kib = stats.gpu_bytes / 1024,
@@ -6430,15 +6480,6 @@ fn log_thumbnail_stats(
         private_delta_mib = format!("{delta_mib:+.1}"),
         "小工具庫縮圖已全部產生"
     );
-}
-
-/// 小工具庫縮圖的磁碟快取資料夾（`%LOCALAPPDATA%\DeskKit\cache\thumbnails`，與設定資料夾同層）。
-fn thumbnail_cache_dir(configs_dir: &Path) -> PathBuf {
-    configs_dir
-        .parent()
-        .unwrap_or(configs_dir)
-        .join("cache")
-        .join("thumbnails")
 }
 
 /// 套件內容標記（版本、`manifest.toml` 雜湊、`.cwasm` 大小與修改時間）：重新安裝或升級時改變，
@@ -7662,11 +7703,15 @@ fn render_manager_previews(
                 overlay.thumbnails.truncate(PREVIEW_PARTIAL_THUMBNAILS);
             }
         }
-        // 「登入後預覽」標示：假設 AI 使用量還沒登入
+        // 示意樣本的標示：假設 AI 使用量還沒登入、天氣與股票還沒有資料
         if name.contains("sample") {
             for thumb in &mut overlay.thumbnails {
                 if let Ok(image) = &mut thumb.result {
-                    image.sample = thumb.widget_id == "com.deskkit.ai-usage";
+                    image.sample = match thumb.widget_id.as_str() {
+                        "com.deskkit.ai-usage" => ThumbnailSample::SignedOut,
+                        "com.deskkit.weather" | "com.deskkit.stocks" => ThumbnailSample::NoData,
+                        _ => ThumbnailSample::None,
+                    };
                 }
             }
         }
@@ -9167,6 +9212,10 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             category("ai-tools", in_window(1000.0, 1000.0)),
         ),
         ("sample_820", category("ai-tools", in_window(820.0, 1000.0))),
+        (
+            "sample_life_820",
+            category("life-finance", in_window(820.0, 1000.0)),
+        ),
         ("focus_1000", category("focus", in_window(1000.0, 720.0))),
         ("media_1000", category("media", in_window(1000.0, 720.0))),
         (

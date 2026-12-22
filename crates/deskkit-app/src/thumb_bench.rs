@@ -1,376 +1,457 @@
-//! `--bench-thumbnails`：量測小工具庫縮圖的記憶體與時間（`FP-15`），無視窗、可重複。
+//! `--bench-thumbnails`：量測小工具庫即時預覽的時間與記憶體，無視窗、可重複。
 //!
-//! 先以共用的 WASM 宿主載入幾個「桌面上的」小工具（與實機開著小工具庫時相同），再依序跑三種情境，
-//! 每個情境前後以 `GetProcessMemoryInfo` 取 Private Bytes：
-//! 1. **冷快取**：共用宿主、暫時性沙盒（最多 [`thumbnails::MAX_LIVE_SANDBOXES`] 個）、空的磁碟快取。
-//! 2. **熱快取**：同上，磁碟快取已有全部縮圖（第二次開啟小工具庫）。
-//! 3. **舊做法**（對照）：另建一個 WASM 宿主、每個套件一個沙盒且全部保留、沒有磁碟快取。
+//! 使用真實的遙測執行緒與真實時鐘，模擬展示架同時看得見 N 張卡片（每個「套件＋模式」一張）：
+//! 1. **首圖**：開啟到第一張、到全部完成；含載入沙盒與等待第一筆遙測。
+//! 2. **每秒更新**：[`ROUNDS`] 輪，每輪每張各問一次；分開計算有重畫與內容沒變的次數和時間。
+//! 3. **外觀切換**：換主題與色調後，全部看得見的卡片重畫一次的總時間（目標 100 ms）。
+//! 4. **關閉**：釋放後剩餘的沙盒數、頻道數與記憶體。
 //!
-//! 每個情境都模擬管理中心的排程：每一輪把還沒拿到的縮圖問一次（讀取中的下一輪再問），
-//! 輪與輪之間等 1 ms，直到全部完成；記錄開始到第一張、到全部完成、單次呼叫最長與結束後的殘留記憶體。
+//! 只量宿主端（沙盒、離屏繪製、回讀）：不含上傳 GPU 位圖與重畫管理中心視窗。
+//! 最後一輪的圖存到 `%TEMP%\deskkit-thumb-bench\live`，供人工比對。
 //!
-//! 只量縮圖宿主（查表、背景讀檔、沙盒、離屏繪製）：沒有視窗、沒有上傳 GPU 位圖、沒有畫管理中心，
-//! 所以實機的「開啟到縮圖出現」會比這裡的數字長，這裡是下限。
-//!
-//! `--bench-scenario days` 另外檢查哪些套件的縮圖會隨示意日期改變（決定快取鍵要不要含日序）。
+//! `--bench-scenario live,live20`：依序跑幾種卡片數（`live` 為 [`DEFAULT_CARDS`] 張）。
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use deskkit_common::family::registry::MODE_CONFIG_KEY;
 use deskkit_common::package::PackageRegistry;
+use deskkit_common::{ThemeMode, WidgetToneConfig};
 use deskkit_desktop::health_monitor::sample_process_health;
-use deskkit_render::{ManagerThumbnailRequest, SharedGpuDevice, manager_thumbnail_requests};
+use deskkit_render::{
+    ManagerThumbnail, ManagerThumbnailRequest, SharedGpuDevice, ThumbnailSample,
+    WallpaperBlurCache, manager_thumbnail_requests,
+};
 use deskkit_runtime::{SandboxedComponentWidget, WasmComponentHost};
+use deskkit_telemetry::{TelemetryWorker, TelemetryWorkerConfig};
 
-use crate::thumbnails::{self, ThumbnailHost, ThumbnailHostOptions, preview_clock_ms};
+use crate::live_thumbs::{
+    LiveFeed, MAX_LIVE_SANDBOXES, ThumbHostStats, ThumbnailHost, live_sandbox_count,
+    preview_channels,
+};
 use crate::{CliOptions, load_package_sandbox, new_wasm_host, preview_manager_input};
 
 /// 模擬「桌面上已有」的小工具數。
 const DESKTOP_WIDGETS: usize = 3;
 /// 縮圖的縮放比（與 `--render-preview` 相同的 150%）。
 const BENCH_DPI_SCALE: f32 = 1.5;
-/// 全部情境的逾時（避免異常時卡住）。
-const SCENARIO_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// 一個情境的量測結果。
-#[derive(Debug, Clone, Default)]
-struct ScenarioResult {
-    name: &'static str,
-    thumbnails: usize,
-    failed: usize,
-    first: Duration,
-    all: Duration,
-    longest_call: Duration,
-    peak_delta_mib: f64,
-    residual_mib: f64,
-    counts: thumbnails::ThumbHostStats,
-}
+/// 預設同時看得見的卡片數。
+const DEFAULT_CARDS: usize = 12;
+/// 每秒更新的輪數。
+const ROUNDS: usize = 10;
+/// 首圖的逾時（避免異常時卡住）。
+const SCENARIO_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[allow(clippy::cast_precision_loss)]
 fn private_mib() -> f64 {
     sample_process_health().private_bytes as f64 / (1024.0 * 1024.0)
 }
 
-/// 等配置器與背景執行緒（磁碟快取寫入）安定下來再取記憶體。
+/// 等配置器安定下來再取記憶體。
 fn settle(wait: Duration) -> f64 {
     std::thread::sleep(wait);
     let _ = deskkit_desktop::health_monitor::compact_process_heap();
     private_mib()
 }
 
-/// 要跑的情境（`--bench-scenario`；沒指定時依序跑全部）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Scenario {
-    Cold,
-    Warm,
-    Legacy,
-    /// 縮圖是否隨日期改變（不量記憶體與時間）
-    Days,
-}
-
-/// `--bench-scenario` 的值：`cold`、`warm`、`legacy` 或以逗號串接（例如 `cold,cold` 看第二次開啟是否還會累積）。
-fn scenarios_for(names: Option<&str>) -> Result<Vec<Scenario>> {
+/// `--bench-scenario` 的值：以逗號串接的 `live`（預設張數）或 `live<張數>`。
+fn card_counts(names: Option<&str>) -> Result<Vec<usize>> {
     let Some(names) = names.filter(|n| *n != "all") else {
-        return Ok(vec![Scenario::Cold, Scenario::Warm, Scenario::Legacy]);
+        return Ok(vec![DEFAULT_CARDS]);
     };
     names
         .split(',')
-        .map(|name| match name.trim() {
-            "cold" => Ok(Scenario::Cold),
-            "warm" => Ok(Scenario::Warm),
-            "legacy" => Ok(Scenario::Legacy),
-            "days" => Ok(Scenario::Days),
-            other => Err(anyhow::anyhow!(
-                "不認得的量測情境「{other}」（可用 cold、warm、legacy、days，以逗號串接）"
-            )),
+        .map(|name| {
+            match name.trim().strip_prefix("live") {
+                Some("") => Some(DEFAULT_CARDS),
+                Some(count) => count.parse::<usize>().ok().filter(|n| *n > 0),
+                None => None,
+            }
+            .ok_or_else(|| anyhow::anyhow!("不認得的量測情境「{name}」（可用 live 或 live<張數>）"))
         })
         .collect()
 }
 
-/// 執行 `--bench-thumbnails`。單獨跑 `warm` 時沿用上一次 `cold` 留下的磁碟快取
-/// （`%TEMP%\deskkit-thumb-bench\thumbnails`）。`--seconds` 為每個情境結束後量殘留記憶體前的等待秒數。
+/// 執行 `--bench-thumbnails`。`--seconds` 為關閉後量殘留記憶體前的等待秒數。
 ///
 /// # Errors
 /// GPU、WASM 宿主或示意輸入無法建立、情境名稱不正確時回傳錯誤。
 pub fn run(opts: &CliOptions, registry: &PackageRegistry) -> Result<()> {
-    let scenarios = scenarios_for(opts.bench_scenario.as_deref())?;
+    let counts = card_counts(opts.bench_scenario.as_deref())?;
     let gpu = SharedGpuDevice::new().or_else(|_| SharedGpuDevice::new_warp())?;
     let scratch = std::env::temp_dir().join("deskkit-thumb-bench");
     let configs_dir = scratch.join("configs");
-    let cache_dir = scratch.join("thumbnails");
-    let residual_wait = Duration::from_secs(opts.duration_secs.unwrap_or(1));
-    let shared = new_wasm_host(opts, Some(scratch.join("data")))?;
-    // 桌面上的小工具：共用宿主的元件快取裡有它們（縮圖命中時不再反序列化）
+    let wasm_host = new_wasm_host(opts, Some(scratch.join("data")))?;
+    // 桌面上的小工具：共用宿主的元件快取裡有它們（預覽命中時不再反序列化）
     let desktop: Vec<SandboxedComponentWidget> = registry
         .all()
         .into_iter()
         .take(DESKTOP_WIDGETS)
-        .filter_map(|pkg| load_package_sandbox(&shared, pkg, pkg.id(), &configs_dir).ok())
+        .filter_map(|pkg| load_package_sandbox(&wasm_host, pkg, pkg.id(), &configs_dir).ok())
         .map(|(sandbox, _)| sandbox)
         .collect();
+    let wallpaper = WallpaperBlurCache::try_build_from_desktop(&gpu, 1920, 1080, 28.0)
+        .ok()
+        .flatten();
     let input = preview_manager_input(registry, &configs_dir);
-    let requests = manager_thumbnail_requests(&input, BENCH_DPI_SCALE);
-    let baseline = settle(Duration::from_millis(600));
+    let requests = one_card_per_mode(manager_thumbnail_requests(&input, BENCH_DPI_SCALE));
     println!(
-        "[BENCH-THUMBS] 套件 {} 個、縮圖 {} 張、桌面小工具 {} 個；基線 Private Bytes {baseline:.1} MiB；殘留在關閉 {} 秒後量",
+        "[BENCH-THUMBS] 套件 {} 個、可用的「套件＋模式」{} 種、桌面小工具 {} 個、桌布 {}",
         registry.len(),
         requests.len(),
         desktop.len(),
-        residual_wait.as_secs()
+        if wallpaper.is_some() { "有" } else { "無" },
     );
-    let ctx = BenchCtx {
+    let bench = Bench {
         gpu: &gpu,
+        wasm_host: &wasm_host,
         registry,
-        requests: &requests,
-        residual_wait,
+        wallpaper: wallpaper.as_ref(),
+        data_dir: scratch.clone(),
+        residual_wait: Duration::from_secs(opts.duration_secs.unwrap_or(1)),
     };
-    let mut results = Vec::new();
-    for scenario in scenarios {
-        results.push(match scenario {
-            Scenario::Cold => {
-                let _ = std::fs::remove_dir_all(&cache_dir);
-                run_shared(&ctx, &shared, &cache_dir, "冷快取（新）")
-            }
-            Scenario::Warm => run_shared(&ctx, &shared, &cache_dir, "熱快取（新）"),
-            Scenario::Legacy => run_legacy(&ctx, new_wasm_host(opts, None)?),
-            Scenario::Days => {
-                run_day_sensitivity(&ctx, &shared);
-                continue;
-            }
-        });
+    for count in counts {
+        let cards: Vec<ManagerThumbnailRequest> = requests.iter().take(count).cloned().collect();
+        bench.run(cards, &scratch.join("live"));
     }
-    print_results(&results);
     drop(desktop);
     Ok(())
 }
 
-/// 各情境共用的輸入。
-struct BenchCtx<'a> {
-    gpu: &'a SharedGpuDevice,
-    registry: &'a PackageRegistry,
-    requests: &'a [ManagerThumbnailRequest],
-    residual_wait: Duration,
-}
-
-fn run_shared(
-    ctx: &BenchCtx<'_>,
-    wasm_host: &WasmComponentHost,
-    cache_dir: &Path,
-    name: &'static str,
-) -> ScenarioResult {
-    let before = settle(Duration::from_millis(600));
-    let mut host = ThumbnailHost::new(
-        ctx.gpu,
-        ThumbnailHostOptions::live(Some(PathBuf::from(cache_dir))),
-    );
-    let mut result = drive(ctx, wasm_host, &mut host, name);
-    result.peak_delta_mib = private_mib() - before;
-    result.counts = host.stats();
-    drop(host);
-    // 讓背景執行緒寫完磁碟快取（下一個情境要讀）
-    wait_for_cache_files(cache_dir, result.thumbnails - result.failed);
-    result.residual_mib = settle(ctx.residual_wait) - before;
-    result
-}
-
-fn run_legacy(ctx: &BenchCtx<'_>, legacy_host: WasmComponentHost) -> ScenarioResult {
-    let before = settle(Duration::from_millis(600));
-    let mut host = ThumbnailHost::new(
-        ctx.gpu,
-        ThumbnailHostOptions {
-            disk_dir: None,
-            max_live: usize::MAX,
-            ..ThumbnailHostOptions::live(None)
-        },
-    );
-    let mut result = drive(ctx, &legacy_host, &mut host, "舊做法（對照）");
-    result.peak_delta_mib = private_mib() - before;
-    result.counts = host.stats();
-    drop(host);
-    drop(legacy_host);
-    result.residual_mib = settle(ctx.residual_wait) - before;
-    result
-}
-
-/// 模擬管理中心的排程：每一輪把還沒拿到的縮圖問一次，直到全部完成。
-fn drive(
-    ctx: &BenchCtx<'_>,
-    wasm_host: &WasmComponentHost,
-    host: &mut ThumbnailHost,
-    name: &'static str,
-) -> ScenarioResult {
-    let requests = ctx.requests;
-    let start = Instant::now();
-    let mut done = vec![false; requests.len()];
-    let mut result = ScenarioResult {
-        name,
-        thumbnails: requests.len(),
-        ..ScenarioResult::default()
-    };
-    let mut first: Option<Duration> = None;
-    while done.iter().any(|d| !d) && start.elapsed() < SCENARIO_TIMEOUT {
-        for (slot, template) in done.iter_mut().zip(requests) {
-            if *slot {
-                continue;
-            }
-            let mut req = template.clone();
-            let began = Instant::now();
-            host.render(ctx.gpu, wasm_host, ctx.registry, &mut req);
-            result.longest_call = result.longest_call.max(began.elapsed());
-            if req.pending && req.result.is_none() {
-                continue;
-            }
-            *slot = true;
-            match req.result {
-                Some(Ok(_)) => {
-                    first.get_or_insert_with(|| start.elapsed());
-                }
-                _ => result.failed += 1,
-            }
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    result.first = first.unwrap_or_default();
-    result.all = start.elapsed();
-    result
-}
-
-/// 示意時間往後移的天數（隔天、隔幾天換星期、跨月、跨季與跨年）。
-const DAY_SHIFTS: [u64; 4] = [1, 3, 40, 200];
-const DAY_MS: u64 = 86_400_000;
-
-/// 以 `days` 天後的示意時間產生全部縮圖（不用磁碟快取），回傳每張縮圖像素的雜湊（失敗為 `None`）。
-fn thumbnail_hashes_at(
-    ctx: &BenchCtx<'_>,
-    wasm_host: &WasmComponentHost,
-    days: u64,
-) -> Vec<Option<u64>> {
-    let now = crate::current_unix_ms() + days * DAY_MS;
-    let mut host = ThumbnailHost::new(
-        ctx.gpu,
-        ThumbnailHostOptions {
-            disk_dir: None,
-            clock: preview_clock_ms(now, deskkit_connect::local_utc_offset_minutes()),
-            ..ThumbnailHostOptions::live(None)
-        },
-    );
-    ctx.requests
+/// 每個「套件＋模式」取一張，尺寸輪流。
+fn one_card_per_mode(requests: Vec<ManagerThumbnailRequest>) -> Vec<ManagerThumbnailRequest> {
+    let mut seen = HashSet::new();
+    let has_modes: HashSet<String> = requests
         .iter()
-        .map(|template| {
-            let mut req = template.clone();
-            host.render(ctx.gpu, wasm_host, ctx.registry, &mut req);
-            req.result.and_then(Result::ok).map(|thumb| {
-                let mut hasher = DefaultHasher::new();
-                thumb.bgra_pixels.hash(&mut hasher);
-                hasher.finish()
-            })
+        .filter(|r| r.mode.is_some())
+        .map(|r| r.widget_id.clone())
+        .collect();
+    let mut groups: Vec<Vec<ManagerThumbnailRequest>> = Vec::new();
+    for req in requests {
+        if req.mode.is_none() && has_modes.contains(&req.widget_id) {
+            continue;
+        }
+        if seen.insert((req.widget_id.clone(), req.mode.clone())) {
+            groups.push(Vec::new());
+        }
+        if let Some(group) = groups.last_mut() {
+            group.push(req);
+        }
+    }
+    groups
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, mut group)| {
+            let index = i % group.len().max(1);
+            (index < group.len()).then(|| group.swap_remove(index))
         })
         .collect()
 }
 
-/// `--bench-scenario days`：今天產生兩次（檢查結果是否穩定），再分別往後移 [`DAY_SHIFTS`] 天，
-/// 逐套件列出縮圖像素有沒有改變。
-fn run_day_sensitivity(ctx: &BenchCtx<'_>, wasm_host: &WasmComponentHost) {
-    let today = thumbnail_hashes_at(ctx, wasm_host, 0);
-    let again = thumbnail_hashes_at(ctx, wasm_host, 0);
-    let shifted: Vec<(u64, Vec<Option<u64>>)> = DAY_SHIFTS
-        .iter()
-        .map(|&days| (days, thumbnail_hashes_at(ctx, wasm_host, days)))
-        .collect();
-    // 套件 → (今天兩次不同, 改變的天數)
-    let mut verdicts: BTreeMap<&str, (bool, Vec<u64>)> = BTreeMap::new();
-    for (i, req) in ctx.requests.iter().enumerate() {
-        let entry = verdicts.entry(req.widget_id.as_str()).or_default();
-        entry.0 |= today.get(i) != again.get(i);
-        for (days, hashes) in &shifted {
-            if hashes.get(i) != today.get(i) && !entry.1.contains(days) {
-                entry.1.push(*days);
+/// 一張看得見的卡片。
+struct Card {
+    request: ManagerThumbnailRequest,
+    image: Option<ManagerThumbnail>,
+    failed: Option<String>,
+}
+
+/// 多次呼叫的時間統計。
+#[derive(Default)]
+struct Timing {
+    count: usize,
+    total: Duration,
+    longest: Duration,
+}
+
+impl Timing {
+    fn add(&mut self, took: Duration) {
+        self.count += 1;
+        self.total += took;
+        self.longest = self.longest.max(took);
+    }
+
+    fn line(&self) -> String {
+        #[allow(clippy::cast_precision_loss)]
+        let mean = self.total.as_secs_f64() * 1_000.0 / self.count.max(1) as f64;
+        format!(
+            "{} 次、平均 {mean:.2} ms、最長 {:.2} ms",
+            self.count,
+            self.longest.as_secs_f64() * 1_000.0
+        )
+    }
+}
+
+struct Bench<'a> {
+    gpu: &'a SharedGpuDevice,
+    wasm_host: &'a WasmComponentHost,
+    registry: &'a PackageRegistry,
+    wallpaper: Option<&'a WallpaperBlurCache>,
+    data_dir: PathBuf,
+    residual_wait: Duration,
+}
+
+impl Bench<'_> {
+    fn run(&self, requests: Vec<ManagerThumbnailRequest>, out_dir: &Path) {
+        let worker = TelemetryWorker::spawn(TelemetryWorkerConfig {
+            period_ms: 250,
+            tolerable_delay_ms: 50,
+            channels: Vec::new(),
+            notify_ui_thread: false,
+        });
+        let before = settle(Duration::from_millis(600));
+        let mut host = ThumbnailHost::new(self.gpu, &self.data_dir, MAX_LIVE_SANDBOXES);
+        let mut cards: Vec<Card> = requests
+            .into_iter()
+            .map(|request| Card {
+                request,
+                image: None,
+                failed: None,
+            })
+            .collect();
+
+        let first_pass = self.first_images(&mut host, &worker, &mut cards);
+        let (changed, unchanged, max_age_ms) = self.refresh_rounds(&mut host, &worker, &mut cards);
+        let peak = private_mib();
+        // 停一秒後不改外觀重畫一次：與換主題比較，分出「閒置後第一次繪製」的時間
+        std::thread::sleep(Duration::from_secs(1));
+        let same_ms = self.restyle(&mut host, &worker, &mut cards, |_| {});
+        std::thread::sleep(Duration::from_secs(1));
+        // 第一次換主題含首次使用的資源；來回幾次看穩定後的時間
+        let themes: Vec<String> = (0..4)
+            .map(|_| {
+                let raster_before = host.stats().raster_time;
+                let total = self.restyle(&mut host, &worker, &mut cards, |req| {
+                    req.theme = match req.theme {
+                        ThemeMode::Light => ThemeMode::Dark,
+                        _ => ThemeMode::Light,
+                    };
+                });
+                let raster = host.stats().raster_time.saturating_sub(raster_before);
+                format!(
+                    "{:.1}（繪製 {:.1}）",
+                    total.as_secs_f64() * 1_000.0,
+                    raster.as_secs_f64() * 1_000.0
+                )
+            })
+            .collect();
+        let tone_ms = self.restyle(&mut host, &worker, &mut cards, |req| {
+            req.tone = WidgetToneConfig {
+                opacity_pct: 40,
+                ..req.tone
+            };
+        });
+        save_images(&cards, out_dir);
+
+        let channels = preview_channels().len();
+        let sandboxes = live_sandbox_count();
+        let stats: ThumbHostStats = host.stats();
+        drop(host);
+        worker.set_channels(preview_channels());
+        let after = settle(self.residual_wait);
+
+        let failed: Vec<&Card> = cards.iter().filter(|c| c.failed.is_some()).collect();
+        println!(
+            "[BENCH-THUMBS] {} 張卡片（失敗 {}）：第一張 {} ms、全部 {} ms、首圖單次最長 {} ms",
+            cards.len(),
+            failed.len(),
+            first_pass.0.as_millis(),
+            first_pass.1.as_millis(),
+            first_pass.2.as_millis(),
+        );
+        println!("[BENCH-THUMBS]   每秒更新・有重畫：{}", changed.line());
+        println!("[BENCH-THUMBS]   每秒更新・沒改變：{}", unchanged.line());
+        println!("[BENCH-THUMBS]   遙測資料最舊 {max_age_ms} ms");
+        println!(
+            "[BENCH-THUMBS]   全部卡片：閒置後原樣重畫 {:.1} ms；換主題 {} ms、換色調 {:.1} ms",
+            same_ms.as_secs_f64() * 1_000.0,
+            themes.join("、"),
+            tone_ms.as_secs_f64() * 1_000.0
+        );
+        println!(
+            "[BENCH-THUMBS]   沙盒 {sandboxes} 個（載入 {} 次、同時最多 {}）、頻道 {channels} 個；繪製 {}、未改變 {}",
+            stats.sandbox_loads, stats.peak_live, stats.rendered, stats.unchanged
+        );
+        println!(
+            "[BENCH-THUMBS]   Private Bytes 開啟前 {before:.1}、使用中 {peak:.1}（{:+.1}）、關閉後 {after:.1} MiB（{:+.1}）；剩餘沙盒 {}、頻道 {}",
+            peak - before,
+            after - before,
+            live_sandbox_count(),
+            preview_channels().len()
+        );
+        for card in failed {
+            println!(
+                "[BENCH-THUMBS]   失敗 {}：{}",
+                card.request.widget_id,
+                card.failed.as_deref().unwrap_or_default()
+            );
+        }
+    }
+
+    /// 問一次一張卡片；回傳 `(花費時間, 是否重畫)`。
+    fn ask(
+        &self,
+        host: &mut ThumbnailHost,
+        worker: &TelemetryWorker,
+        card: &mut Card,
+    ) -> (Duration, bool) {
+        let began = Instant::now();
+        let now_ms = crate::current_unix_ms();
+        if host.wants_feed(now_ms) {
+            host.observe(LiveFeed::from_desktop(worker, &[], now_ms));
+        }
+        let mut req = card.request.clone();
+        req.known_revision = card.image.as_ref().map(|image| image.revision);
+        host.render(
+            self.gpu,
+            self.wasm_host,
+            self.registry,
+            self.wallpaper,
+            &mut req,
+        );
+        if host.take_channels_changed() {
+            worker.set_channels(preview_channels());
+        }
+        let drawn = match req.result {
+            Some(Ok(image)) => {
+                card.image = Some(image);
+                true
+            }
+            Some(Err(reason)) => {
+                card.failed = Some(reason);
+                false
+            }
+            None => false,
+        };
+        (began.elapsed(), drawn)
+    }
+
+    /// 首圖：回傳（第一張, 全部, 單次最長）。
+    fn first_images(
+        &self,
+        host: &mut ThumbnailHost,
+        worker: &TelemetryWorker,
+        cards: &mut [Card],
+    ) -> (Duration, Duration, Duration) {
+        let start = Instant::now();
+        let (mut first, mut longest) = (None, Duration::ZERO);
+        while start.elapsed() < SCENARIO_TIMEOUT {
+            let mut waiting = false;
+            for card in cards.iter_mut() {
+                if card.image.is_some() || card.failed.is_some() {
+                    continue;
+                }
+                let (took, drawn) = self.ask(host, worker, card);
+                longest = longest.max(took);
+                if drawn {
+                    first.get_or_insert_with(|| start.elapsed());
+                }
+                waiting |= card.image.is_none() && card.failed.is_none();
+            }
+            if !waiting {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        (first.unwrap_or_default(), start.elapsed(), longest)
+    }
+
+    /// 每秒更新：回傳（有重畫, 沒改變, 使用中的遙測最舊幾毫秒）。
+    fn refresh_rounds(
+        &self,
+        host: &mut ThumbnailHost,
+        worker: &TelemetryWorker,
+        cards: &mut [Card],
+    ) -> (Timing, Timing, u64) {
+        let (mut changed, mut unchanged) = (Timing::default(), Timing::default());
+        let mut max_age = 0;
+        for _ in 0..ROUNDS {
+            let into_second = crate::current_unix_ms() % 1_000;
+            std::thread::sleep(Duration::from_millis(1_080 - into_second));
+            for card in cards.iter_mut().filter(|c| c.failed.is_none()) {
+                let (took, drawn) = self.ask(host, worker, card);
+                if drawn {
+                    changed.add(took);
+                } else {
+                    unchanged.add(took);
+                }
+            }
+            let stamp = worker.latest_snapshot().timestamp_ms;
+            if stamp != 0 {
+                max_age = max_age.max(crate::current_unix_ms().saturating_sub(stamp));
             }
         }
+        (changed, unchanged, max_age)
     }
-    for (id, (unstable, changed)) in &verdicts {
-        let verdict = if *unstable {
-            "不穩定（同一天兩次不同）".to_string()
-        } else if changed.is_empty() {
-            "與日期無關".to_string()
-        } else {
-            format!("隨日期改變（+{changed:?} 天）")
-        };
-        let listed = thumbnails::thumbnail_depends_on_day(id);
-        println!("[BENCH-DAYS] {id:<32} {verdict}；快取鍵含日序：{listed}");
-    }
-}
 
-fn wait_for_cache_files(dir: &Path, expected: usize) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline {
-        let count = std::fs::read_dir(dir).map_or(0, |entries| {
-            entries
-                .filter_map(Result::ok)
-                .filter(|e| e.path().extension().is_some_and(|x| x == "dkt"))
-                .count()
-        });
-        if count >= expected {
-            return;
+    /// 外觀改變：全部看得見的卡片各重畫一次的總時間。
+    fn restyle(
+        &self,
+        host: &mut ThumbnailHost,
+        worker: &TelemetryWorker,
+        cards: &mut [Card],
+        change: impl Fn(&mut ManagerThumbnailRequest),
+    ) -> Duration {
+        for card in cards.iter_mut() {
+            change(&mut card.request);
+            // 外觀改變後是另一個快取鍵：沒有已知版次
+            card.image = None;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        let start = Instant::now();
+        for card in cards.iter_mut().filter(|c| c.failed.is_none()) {
+            let _ = self.ask(host, worker, card);
+        }
+        start.elapsed()
     }
 }
 
-fn print_results(results: &[ScenarioResult]) {
-    println!(
-        "[BENCH-THUMBS] {:<14} {:>5} {:>5} {:>10} {:>10} {:>10} {:>9} {:>9} {:>6} {:>6} {:>6} {:>5}",
-        "情境",
-        "張數",
-        "失敗",
-        "第一張ms",
-        "全部ms",
-        "單次最長ms",
-        "增量MiB",
-        "殘留MiB",
-        "磁碟",
-        "沙盒",
-        "載入",
-        "同時"
-    );
-    for r in results {
-        println!(
-            "[BENCH-THUMBS] {:<14} {:>5} {:>5} {:>10} {:>10} {:>10} {:>9.1} {:>9.1} {:>6} {:>6} {:>6} {:>5}",
-            r.name,
-            r.thumbnails,
-            r.failed,
-            r.first.as_millis(),
-            r.all.as_millis(),
-            r.longest_call.as_millis(),
-            r.peak_delta_mib,
-            r.residual_mib,
-            r.counts.disk_hits,
-            r.counts.sandbox_renders,
-            r.counts.sandbox_loads,
-            r.counts.peak_live
-        );
+/// 存下目前的圖（檔名：套件、模式與尺寸）。
+fn save_images(cards: &[Card], out_dir: &Path) {
+    if std::fs::create_dir_all(out_dir).is_err() {
+        return;
     }
+    for card in cards {
+        let Some(image) = &card.image else { continue };
+        let mode = card
+            .request
+            .config_values
+            .get(MODE_CONFIG_KEY)
+            .map_or("", String::as_str);
+        let (cols, rows) = card.request.size.grid_span();
+        let sample = match image.sample {
+            ThumbnailSample::None => "",
+            ThumbnailSample::SignedOut => "_signed-out",
+            ThumbnailSample::NoData => "_no-data",
+        };
+        let name = format!(
+            "{}_{mode}_{cols}x{rows}{sample}.png",
+            card.request.widget_id
+        );
+        let frame = deskkit_render::painter::OffscreenFrame {
+            width_px: image.width_px,
+            height_px: image.height_px,
+            bgra_pixels: image.bgra_pixels.clone(),
+        };
+        let _ = frame.save_png(&out_dir.join(name));
+    }
+    println!("[BENCH-THUMBS] 圖片存到 {}", out_dir.display());
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Scenario, scenarios_for};
+    use super::{DEFAULT_CARDS, card_counts};
 
     #[test]
     fn scenario_names_parse_in_order_and_reject_unknown() {
-        let all = vec![Scenario::Cold, Scenario::Warm, Scenario::Legacy];
-        assert_eq!(scenarios_for(None).ok(), Some(all.clone()));
-        assert_eq!(scenarios_for(Some("all")).ok(), Some(all));
+        assert_eq!(card_counts(None).ok(), Some(vec![DEFAULT_CARDS]));
         assert_eq!(
-            scenarios_for(Some("cold, cold,warm")).ok(),
-            Some(vec![Scenario::Cold, Scenario::Cold, Scenario::Warm])
+            card_counts(Some("live, live20")).ok(),
+            Some(vec![DEFAULT_CARDS, 20])
         );
-        assert_eq!(scenarios_for(Some("days")).ok(), Some(vec![Scenario::Days]));
-        assert!(scenarios_for(Some("cold,hot")).is_err());
+        assert!(card_counts(Some("live0")).is_err());
+        assert!(card_counts(Some("live,hot")).is_err());
     }
 }

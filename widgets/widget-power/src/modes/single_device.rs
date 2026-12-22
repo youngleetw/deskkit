@@ -9,7 +9,7 @@ use deskkit_sdk::{
 
 use crate::shared::{
     Card, Device, Notice, PowerData, bolt, column, duration_text, header, label, number, row,
-    wrap_name,
+    wrap_name, wrap_name_anywhere,
 };
 
 /// 要追蹤的裝置。
@@ -264,7 +264,7 @@ fn beside_ring(
 ) -> UiNode {
     // 右欄寬：4×2 為 304 − 128 − 18，6×4 為 480 − 232 − 28
     let info_width = if ring_dip > 200.0 { 220.0 } else { 158.0 };
-    let name = wrap_name(&dev.name, name_size, info_width)
+    let name = wrap_name_anywhere(&dev.name, name_size, info_width)
         .into_iter()
         .map(|line| label(line, name_size, 600, SemanticColor::Primary))
         .collect();

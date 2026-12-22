@@ -1,16 +1,21 @@
 //! 小工具庫的互動與縮圖排程（實機視窗）。
 //!
 //! ## 縮圖的執行緒模型與排程（`FP-15`）
-//! 小工具是 WASM 元件，宿主的沙盒實例與 Direct2D 離屏渲染都只在 UI 執行緒使用。宿主把**讀寫磁碟快取**
-//! （讀檔、解壓縮、壓縮、寫檔）放在背景執行緒：已快取的縮圖先回覆「處理中」（[`ManagerThumbnailRequest::pending`]），
-//! 背景讀好後下一次詢問就直接拿到，UI 執行緒只做 GPU 上傳。快取沒有時才在 UI 執行緒跑沙盒渲染。
+//! 小工具是 WASM 元件，宿主的沙盒實例與 Direct2D 離屏渲染都只在 UI 執行緒使用。宿主還在等第一筆真實讀數時
+//! 回覆「處理中」（[`ManagerThumbnailRequest::pending`]），稍後再問；期間維持骨架或上一張圖。
 //!
 //! 管理中心的訊息迴圈每輪處理完所有訊息後呼叫 [`WindowRuntime::pump_thumbnails`]：
 //! - 只要**看得見的與上下半個視窗內**的縮圖（[`gallery::thumb_priority`]），看得見的先；較遠的捲到附近才要。
 //! - 每個畫格最多花 [`THUMB_FRAME_BUDGET`]：依過去的產生時間估計下一張，估計會超過就留到下一個畫格
 //!   （[`ThumbBudget`]；每格至少做一張，沙盒渲染本身無法切開）。佇列中一有輸入就讓出。
-//! - 只剩「處理中」的縮圖時迴圈短暫等待（[`THUMB_POLL_WAIT_MS`]），不空轉。
+//! - 只剩「處理中」的縮圖時迴圈短暫等待（[`THUMB_POLL_WAIT_MS`]，久候後放慢），不空轉。
 //! - 新縮圖在骨架佔位框上淡入（[`THUMB_FADE`]）。
+//!
+//! ## 即時更新（[`RefreshSchedule`]）
+//! - 看得見的卡片每秒向宿主確認一次（遙測對齊整秒，在其後 [`REFRESH_OFFSET_MS`] 開始），附上已有的內容版次；
+//!   內容沒變時不更新位圖也不重畫。同樣受每格時間預算限制，一輪結束後只重畫一次。
+//! - 外觀或設定改變時，看得見的卡片在同一輪內全部重畫（上限 [`RESTYLE_BUDGET`]），不逐張跳動。
+//! - 視窗失去焦點、最小化、被遮蔽，桌面暫停，或在其他分頁時不更新，也不喚醒訊息迴圈。
 
 #![forbid(unsafe_code)]
 
@@ -33,13 +38,23 @@ use super::search_field::{
 use super::{
     HitId, MANAGER_FIRST_WIDGET_TAB, MANAGER_TAB_GALLERY, ManagerColors, ManagerHostEvent,
     ManagerInstanceAdd, ManagerThumbnail, ManagerThumbnailRequest, ManagerThumbnailStats,
-    SpringVal, WindowRuntime, compute_max_sidebar_scroll,
+    SpringVal, WindowRuntime, WindowVisibility, compute_max_sidebar_scroll, window_visibility,
 };
 
 /// 每個畫格花在縮圖上的時間上限：超過就先讓訊息迴圈處理輸入與重繪（120 Hz 一格約 8 ms 的一半）。
 pub const THUMB_FRAME_BUDGET: Duration = Duration::from_millis(4);
-/// 只剩等待宿主背景讀取的縮圖時，訊息迴圈的等待時間（毫秒）。
-pub const THUMB_POLL_WAIT_MS: u32 = 12;
+/// 只剩等待宿主第一筆讀數的縮圖時，訊息迴圈的等待時間（毫秒）。
+pub const THUMB_POLL_WAIT_MS: u32 = 50;
+/// 等超過 [`THUMB_POLL_PATIENCE`] 後改用的等待時間（毫秒）。
+const THUMB_POLL_SLOW_MS: u32 = 500;
+/// 多久沒等到就放慢詢問。
+const THUMB_POLL_PATIENCE: Duration = Duration::from_secs(2);
+/// 每秒更新在整秒後多久開始：遙測約在整秒後 5 ms 採集。
+const REFRESH_OFFSET_MS: u64 = 80;
+/// 更新時宿主回覆「處理中」：多久後再問。
+const REFRESH_RETRY: Duration = Duration::from_millis(250);
+/// 外觀或設定改變後，一輪內重畫看得見的卡片的時間上限。
+const RESTYLE_BUDGET: Duration = Duration::from_millis(100);
 /// 新縮圖在骨架佔位框上淡入的時間。
 pub const THUMB_FADE: Duration = Duration::from_millis(150);
 
@@ -83,6 +98,116 @@ impl ThumbBudget {
     }
 }
 
+/// 目前時間（UTC 毫秒）。
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// 一張卡片最近一次更新。
+#[derive(Debug, Clone, Copy)]
+struct RefreshEntry {
+    slot: u64,
+    /// 宿主回覆「處理中」：到這個時間再問
+    retry_at: Option<Instant>,
+}
+
+/// 看得見的卡片的每秒更新：以整秒為格，同一張卡片每格最多問一次（鍵含模式）。
+#[derive(Debug, Clone)]
+pub struct RefreshSchedule {
+    cards: std::collections::HashMap<super::ThumbKey, RefreshEntry>,
+    budget: ThumbBudget,
+    /// 這一輪有卡片換了內容，結束時要重畫
+    dirty: bool,
+    /// 正在每秒更新（決定訊息迴圈要不要在下一格醒來）
+    active: bool,
+}
+
+impl Default for RefreshSchedule {
+    fn default() -> Self {
+        Self {
+            cards: std::collections::HashMap::new(),
+            budget: ThumbBudget::new(THUMB_FRAME_BUDGET),
+            dirty: false,
+            active: false,
+        }
+    }
+}
+
+impl RefreshSchedule {
+    /// `unix_ms` 所在的格。
+    const fn slot(unix_ms: u64) -> u64 {
+        unix_ms.saturating_sub(REFRESH_OFFSET_MS) / 1_000
+    }
+
+    /// 到下一格還有幾毫秒（1..=1000）。
+    fn ms_to_next_slot(unix_ms: u64) -> u32 {
+        let into = unix_ms.saturating_sub(REFRESH_OFFSET_MS) % 1_000;
+        u32::try_from(1_000 - into).unwrap_or(1_000)
+    }
+
+    /// `key` 在這一格是否還要更新。
+    fn is_due(&self, key: &super::ThumbKey, slot: u64, now: Instant) -> bool {
+        self.cards
+            .get(key)
+            .is_none_or(|entry| entry.slot != slot && entry.retry_at.is_none_or(|at| now >= at))
+    }
+
+    /// `key` 這一格已是最新。
+    fn done(&mut self, key: super::ThumbKey, slot: u64) {
+        let entry = RefreshEntry {
+            slot,
+            retry_at: None,
+        };
+        self.cards.insert(key, entry);
+    }
+
+    /// 宿主還在等讀數：稍後再問。
+    fn retry_later(&mut self, key: super::ThumbKey, slot: u64, now: Instant) {
+        let entry = RefreshEntry {
+            // 不等於目前的格：仍視為還沒更新
+            slot: slot.wrapping_sub(1),
+            retry_at: Some(now + REFRESH_RETRY),
+        };
+        self.cards.insert(key, entry);
+    }
+
+    /// 只留下還看得見的卡片。
+    fn retain(&mut self, visible: &std::collections::HashSet<super::ThumbKey>) {
+        self.cards.retain(|key, _| visible.contains(key));
+    }
+
+    /// 下一次該醒來的等待時間；沒有在更新時為 `None`。
+    fn wait_ms(&self, unix_ms: u64, now: Instant) -> Option<u32> {
+        if !self.active {
+            return None;
+        }
+        let retry = self
+            .cards
+            .values()
+            .filter_map(|entry| entry.retry_at)
+            .map(|at| at.saturating_duration_since(now).as_millis())
+            .min()
+            .map_or(u32::MAX, |ms| {
+                u32::try_from(ms).unwrap_or(u32::MAX).saturating_add(1)
+            });
+        Some(Self::ms_to_next_slot(unix_ms).min(retry))
+    }
+
+    /// 停止更新並放掉紀錄（管理中心關閉）。
+    fn clear(&mut self) {
+        self.cards.clear();
+        self.dirty = false;
+        self.active = false;
+    }
+}
+
+/// 可不可以每秒更新：視窗在前景、看得到，而且桌面沒有暫停。
+const fn may_refresh(window_active: bool, shown: bool, desktop_paused: bool) -> bool {
+    window_active && shown && !desktop_paused
+}
+
 /// 縮圖的執行期進度：宿主回覆「處理中」的鍵、淡入中的縮圖與時間預算（管理中心關閉時一併釋放）。
 #[derive(Debug, Clone)]
 pub struct ThumbProgress {
@@ -93,6 +218,10 @@ pub struct ThumbProgress {
     /// 預覽圖固定的淡入進度（`--render-preview` 示範淡入中的外觀）
     fade_override: Option<f32>,
     budget: ThumbBudget,
+    /// 開始只剩「處理中」的時間（[`Self::poll_wait_ms`]）
+    waiting_since: Option<Instant>,
+    /// 看得見的卡片每秒更新
+    refresh: RefreshSchedule,
 }
 
 impl Default for ThumbProgress {
@@ -102,6 +231,8 @@ impl Default for ThumbProgress {
             fades: std::collections::HashMap::new(),
             fade_override: None,
             budget: ThumbBudget::new(THUMB_FRAME_BUDGET),
+            waiting_since: None,
+            refresh: RefreshSchedule::default(),
         }
     }
 }
@@ -150,10 +281,22 @@ impl ThumbProgress {
         self.pending.contains(key)
     }
 
+    /// 只剩「處理中」時訊息迴圈該等多久；等超過 [`THUMB_POLL_PATIENCE`] 就放慢。
+    pub fn poll_wait_ms(&mut self, now: Instant) -> u32 {
+        let since = *self.waiting_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= THUMB_POLL_PATIENCE {
+            THUMB_POLL_SLOW_MS
+        } else {
+            THUMB_POLL_WAIT_MS
+        }
+    }
+
     /// 全部清掉（管理中心關閉）。
     pub fn clear(&mut self) {
         self.pending.clear();
         self.fades.clear();
+        self.waiting_since = None;
+        self.refresh.clear();
     }
 }
 
@@ -164,8 +307,18 @@ pub enum ThumbPump {
     Idle,
     /// 還有可以馬上做的縮圖（不等待）
     Busy,
-    /// 只剩宿主背景讀取中的縮圖（短暫等待）
+    /// 只剩宿主還在等讀數的縮圖（短暫等待）
     Waiting,
+}
+
+/// 宿主對一張縮圖的回覆。
+enum ThumbReply {
+    /// 還在等讀數
+    Pending,
+    /// 與已有的內容相同
+    Unchanged,
+    /// 新內容或失敗原因
+    New(ThumbState),
 }
 
 /// 縮圖渲染像素密度：一律以設定頁預覽的顯示比例（[`gallery::DETAIL_PREVIEW_SCALE`]）產生，
@@ -701,9 +854,113 @@ impl WindowRuntime<'_, '_> {
 
     /// 這一個畫格的縮圖工作（UI 執行緒；見模組說明）：回傳訊息迴圈該不該等待。滑桿拖曳期間暫緩，放開即刷新。
     pub(super) fn pump_thumbnails(&mut self, hwnd: HWND) -> ThumbPump {
-        if self.ui.dragging_slider.is_some() || !self.ui.thumbnails_outstanding() {
+        if self.ui.dragging_slider.is_some() {
             return ThumbPump::Idle;
         }
+        let missing = if !self.ui.thumbnails_outstanding() {
+            ThumbPump::Idle
+        } else if window_visibility(hwnd) == WindowVisibility::Hidden {
+            // 最小化：還原時再做
+            self.ui.thumb_progress.refresh.active = false;
+            return ThumbPump::Idle;
+        } else {
+            self.pump_missing(hwnd)
+        };
+        if missing != ThumbPump::Waiting {
+            self.ui.thumb_progress.waiting_since = None;
+        }
+        if missing == ThumbPump::Busy {
+            return ThumbPump::Busy;
+        }
+        // 一張卡片還在等讀數時，其他卡片照常更新
+        if self.pump_refresh(hwnd) == ThumbPump::Busy {
+            return ThumbPump::Busy;
+        }
+        missing
+    }
+
+    /// 每秒更新到下一次該醒來的毫秒數（沒有在更新時為 `u32::MAX`）。
+    pub(super) fn refresh_wait_ms(&self) -> u32 {
+        self.ui
+            .thumb_progress
+            .refresh
+            .wait_ms(unix_ms(), Instant::now())
+            .unwrap_or(u32::MAX)
+    }
+
+    /// 看得見、已有圖而且宿主提供版次的卡片，以及各自的版次。
+    fn live_cards(&self) -> Vec<(ThumbWant, u64)> {
+        let mut seen = std::collections::HashSet::new();
+        self.ui
+            .thumb_wants
+            .iter()
+            .filter(|want| want.priority == gallery::ThumbPriority::Visible)
+            .filter_map(|want| match self.ui.thumbs.lookup(&want.key) {
+                ThumbLookup::Exact(ThumbState::Ready(img)) if img.revision != 0 => {
+                    seen.insert(&want.key).then(|| (want.clone(), img.revision))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 向宿主確認看得見的卡片有沒有新內容（每張每秒最多一次）。
+    fn pump_refresh(&mut self, hwnd: HWND) -> ThumbPump {
+        let cards = if self.ui.window_active {
+            self.live_cards()
+        } else {
+            Vec::new()
+        };
+        let slot = RefreshSchedule::slot(unix_ms());
+        let start = Instant::now();
+        let visible = cards.iter().map(|(want, _)| want.key.clone()).collect();
+        let refresh = &mut self.ui.thumb_progress.refresh;
+        refresh.retain(&visible);
+        let due: Vec<(ThumbWant, u64)> = cards
+            .into_iter()
+            .filter(|(want, _)| refresh.is_due(&want.key, slot, start))
+            .collect();
+        if !due.is_empty() {
+            let shown = window_visibility(hwnd) == WindowVisibility::Shown;
+            if !may_refresh(self.ui.window_active, shown, self.desktop_paused()) {
+                self.ui.thumb_progress.refresh.active = false;
+                return ThumbPump::Idle;
+            }
+        }
+        self.ui.thumb_progress.refresh.active = !visible.is_empty();
+        for (asked, (want, revision)) in due.into_iter().enumerate() {
+            let budget = &self.ui.thumb_progress.refresh.budget;
+            if !budget.may_start(start.elapsed(), asked)
+                || (asked > 0 && search_field::input_pending())
+            {
+                return ThumbPump::Busy;
+            }
+            let began = Instant::now();
+            let reply = self.render_thumbnail(&want, Some(revision));
+            let refresh = &mut self.ui.thumb_progress.refresh;
+            refresh.budget.record(began.elapsed());
+            match reply {
+                ThumbReply::Pending => refresh.retry_later(want.key, slot, began),
+                // 偶爾更新失敗：維持上一張
+                ThumbReply::Unchanged | ThumbReply::New(ThumbState::Failed(_)) => {
+                    refresh.done(want.key, slot);
+                }
+                ThumbReply::New(state) => {
+                    refresh.done(want.key.clone(), slot);
+                    refresh.dirty = true;
+                    self.ui.store_thumbnail(want.key, state);
+                }
+            }
+        }
+        if std::mem::take(&mut self.ui.thumb_progress.refresh.dirty) {
+            self.ui.last_frame = Instant::now();
+            self.redraw(hwnd);
+        }
+        ThumbPump::Idle
+    }
+
+    /// 產生還沒有的縮圖，以及外觀或設定改變後要換掉的縮圖。
+    fn pump_missing(&mut self, hwnd: HWND) -> ThumbPump {
         let start = Instant::now();
         self.thumb_clock.round_started(start);
         let flags: Vec<(gallery::ThumbPriority, bool)> = self
@@ -724,8 +981,12 @@ impl WindowRuntime<'_, '_> {
                 continue;
             }
             let spent = start.elapsed();
-            let out_of_time = !self.ui.thumb_progress.budget.may_start(spent, produced)
-                || (produced > 0 && search_field::input_pending());
+            // 外觀或設定改變：看得見的卡片一次換完，不逐張跳動
+            let restyle = want.priority == gallery::ThumbPriority::Visible
+                && matches!(self.ui.thumbs.lookup(&want.key), ThumbLookup::Stale(..));
+            let in_budget = self.ui.thumb_progress.budget.may_start(spent, produced)
+                || (restyle && spent < RESTYLE_BUDGET);
+            let out_of_time = !in_budget || (produced > 0 && search_field::input_pending());
             if out_of_time {
                 // 處理中的縮圖之後再問；還沒開始的留到下一格
                 runnable_left = order.get(pos..).unwrap_or_default().iter().any(|&i| {
@@ -737,16 +998,20 @@ impl WindowRuntime<'_, '_> {
                 break;
             }
             let began = Instant::now();
-            match self.render_thumbnail(&want) {
-                Some(state) => {
+            match self.render_thumbnail(&want, None) {
+                ThumbReply::New(state) => {
                     let took = began.elapsed();
                     self.thumb_clock.add_render(took);
                     self.ui.thumb_progress.budget.record(took);
                     self.ui.thumb_progress.pending.remove(&want.key);
+                    self.ui
+                        .thumb_progress
+                        .refresh
+                        .done(want.key.clone(), RefreshSchedule::slot(unix_ms()));
                     self.store_new_thumbnail(want.key, state);
                     produced += 1;
                 }
-                None => {
+                ThumbReply::Pending | ThumbReply::Unchanged => {
                     self.ui.thumb_progress.pending.insert(want.key);
                 }
             }
@@ -858,10 +1123,10 @@ impl WindowRuntime<'_, '_> {
         });
     }
 
-    /// 請宿主產生一張縮圖；宿主還在背景讀取時回傳 `None`（之後再問）。
-    fn render_thumbnail(&mut self, want: &ThumbWant) -> Option<ThumbState> {
+    /// 請宿主產生一張縮圖。`known_revision` 為已有內容的版次：宿主據此略過沒有改變的內容。
+    fn render_thumbnail(&mut self, want: &ThumbWant, known_revision: Option<u64>) -> ThumbReply {
         let Some(entry) = self.ui.widgets.get(want.widget) else {
-            return Some(ThumbState::Failed("小工具已不存在".to_string()));
+            return ThumbReply::New(ThumbState::Failed("小工具已不存在".to_string()));
         };
         let mut request = ManagerThumbnailRequest {
             widget_id: entry.manifest.widget.id.clone(),
@@ -877,18 +1142,20 @@ impl WindowRuntime<'_, '_> {
             outset_dip: THUMB_OUTSET_DIP,
             config_values: gallery::config_for_mode(&entry.config_values, want.mode.as_deref()),
             mode: want.mode.clone(),
-            known_revision: None,
+            known_revision,
             unchanged: false,
             result: None,
             pending: false,
         };
         let _ = (self.on_event)(ManagerHostEvent::RenderThumbnail(&mut request));
-        if request.pending && request.result.is_none() {
-            return None;
+        match request.result {
+            Some(result) => ThumbReply::New(thumb_state_from(result)),
+            None if request.pending => ThumbReply::Pending,
+            None if request.unchanged => ThumbReply::Unchanged,
+            None => ThumbReply::New(ThumbState::Failed(
+                "這個版本的 DeskKit 無法產生預覽".to_string(),
+            )),
         }
-        Some(thumb_state_from(request.result.unwrap_or_else(|| {
-            Err("這個版本的 DeskKit 無法產生預覽".to_string())
-        })))
     }
 
     /// GPU 上的縮圖位圖數與位元組數。
@@ -1100,6 +1367,88 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         assert!((progress.fade_alpha(&key, t0 + THUMB_FADE * 4) - 0.4).abs() < 1e-6);
     }
 
+    fn mode_key(mode: &str) -> super::super::ThumbKey {
+        super::super::ThumbKey {
+            widget_id: "a".into(),
+            instance: "a".into(),
+            size: deskkit_common::WidgetSize::Small2x2,
+            mode: Some(mode.into()),
+            look: 0,
+            config: 0,
+            content: String::new(),
+            density_milli: 1000,
+        }
+    }
+
+    #[test]
+    fn each_mode_refreshes_at_most_once_per_second() {
+        let now = Instant::now();
+        let mut refresh = RefreshSchedule::default();
+        let (cpu, memory) = (mode_key("cpu"), mode_key("memory"));
+        // 整秒後 80 ms 才換格
+        assert_eq!(
+            RefreshSchedule::slot(5_079) + 1,
+            RefreshSchedule::slot(5_080)
+        );
+        assert_eq!(RefreshSchedule::slot(5_080), RefreshSchedule::slot(6_079));
+        assert_eq!(RefreshSchedule::ms_to_next_slot(5_080), 1_000);
+        assert_eq!(RefreshSchedule::ms_to_next_slot(6_079), 1);
+        let slot = RefreshSchedule::slot(5_100);
+        assert!(refresh.is_due(&cpu, slot, now));
+        refresh.done(cpu.clone(), slot);
+        assert!(!refresh.is_due(&cpu, slot, now));
+        assert!(
+            refresh.is_due(&memory, slot, now),
+            "同尺寸的另一個模式分開計算"
+        );
+        assert!(refresh.is_due(&cpu, slot + 1, now));
+        // 系統時間被往回調也會繼續更新
+        assert!(refresh.is_due(&cpu, slot - 1, now));
+    }
+
+    #[test]
+    fn a_pending_refresh_is_asked_again_after_a_short_wait() {
+        let now = Instant::now();
+        let mut refresh = RefreshSchedule {
+            active: true,
+            ..RefreshSchedule::default()
+        };
+        refresh.retry_later(mode_key("cpu"), 5, now);
+        assert!(!refresh.is_due(&mode_key("cpu"), 5, now));
+        assert!(refresh.is_due(&mode_key("cpu"), 5, now + REFRESH_RETRY));
+        assert_eq!(refresh.wait_ms(5_080, now), Some(251));
+    }
+
+    #[test]
+    fn refresh_stops_waking_the_loop_when_paused_or_closed() {
+        assert!(may_refresh(true, true, false));
+        assert!(!may_refresh(false, true, false), "失去焦點");
+        assert!(!may_refresh(true, false, false), "最小化或被遮蔽");
+        assert!(!may_refresh(true, true, true), "桌面暫停");
+        let now = Instant::now();
+        let mut progress = ThumbProgress::default();
+        assert_eq!(progress.refresh.wait_ms(5_080, now), None);
+        progress.refresh.active = true;
+        progress.refresh.done(mode_key("cpu"), 5);
+        assert_eq!(progress.refresh.wait_ms(5_580, now), Some(500));
+        // 捲出畫面或切到其他分頁：紀錄放掉
+        progress.refresh.retain(&std::collections::HashSet::new());
+        assert!(progress.refresh.cards.is_empty());
+        progress.clear();
+        assert_eq!(progress.refresh.wait_ms(5_580, now), None);
+    }
+
+    #[test]
+    fn long_waits_for_the_first_reading_slow_down() {
+        let now = Instant::now();
+        let mut progress = ThumbProgress::default();
+        assert_eq!(progress.poll_wait_ms(now), THUMB_POLL_WAIT_MS);
+        assert_eq!(
+            progress.poll_wait_ms(now + THUMB_POLL_PATIENCE),
+            THUMB_POLL_SLOW_MS
+        );
+    }
+
     #[test]
     fn only_visible_characters_start_a_search() {
         assert!(starts_search(usize::from(b'a')));
@@ -1118,7 +1467,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             bgra_pixels: vec![0; 8],
             outset_dip: 16.0,
             revision: 0,
-            sample: false,
+            sample: super::super::ThumbnailSample::None,
         }));
         assert!(matches!(&ok, ThumbState::Ready(img)
             if img.pixels.as_ref().map(Vec::len) == Some(8)

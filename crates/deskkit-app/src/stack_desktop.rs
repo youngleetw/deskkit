@@ -185,6 +185,17 @@ pub(super) fn parked_sandboxes_mut(
         .flat_map(|w| w.stack.parked.iter_mut().map(|p| &mut p.sandbox))
 }
 
+/// 暫存中成員的（套件 ID, 設定與宿主回寫的資料）；唯讀，供小工具庫的預覽取用已有的資料。
+pub(super) fn parked_configs(
+    widget: &ActiveWidget,
+) -> impl Iterator<Item = (&str, &BTreeMap<String, String>)> {
+    widget
+        .stack
+        .parked
+        .iter()
+        .map(|p| (p.pkg.id(), &p.config_values))
+}
+
 /// 暫存成員是否還該留著：仍可用、仍與顯示它的卡片在**同一個**堆疊中，而且沒有被另一張卡片顯示
 /// （同一個實例鍵同時只能有一個活的沙盒，否則兩邊各自寫 KV 會互相覆蓋）。
 fn keep_parked(

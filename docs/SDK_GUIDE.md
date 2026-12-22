@@ -195,7 +195,7 @@ fn apply_config(&mut self, config: &str) {
 | :--- | :--- | :--- |
 | `.with_width(124.0)` | `width-dip` | 固定寬度；在 `HStack` 中不伸展也不收縮 |
 | `.with_width_range(Some(80.0), Some(160.0))` | `min-width-dip`, `max-width-dip` | 限制寬度範圍；上限小於下限時以下限為準 |
-| `.with_flex_share(2.0)` | `flex-grow` + `flex-basis-zero` | 在 `HStack` 中只依比例分配寬度，不看內容長度；數值須大於 0 |
+| `.with_flex_share(2.0)` | `flex-grow` + `flex-basis-zero` | 在 `HStack` 中只依比例分配寬度，不看內容長度，例如兩欄 `2.0` 與 `1.0` 固定為 2:1；數值須大於 0。容器放在 `VStack` 裡時則是分配剩餘高度的比例 |
 
 ```rust
 UiNode::HStack {
@@ -463,7 +463,7 @@ sizes = ["small_2x2", "medium_4x2"]   # small_2x2 / medium_4x2 / large_4x4 / xla
 default_size = "small_2x2"            # 必須在 sizes 內
 description = "一句話說明"             # 顯示在管理中心，最多 200 字元
 author = "你的名字"                     # 最多 64 字元
-accent_color = "#0A84FF"              # 管理中心側邊欄圖示的顏色
+accent_color = "#0A84FF"              # 選填。舊套件相容欄位：仍會解析，但目前沒有任何介面使用（側邊欄圖示為單色）
 
 [permissions]
 telemetry = []                        # 見第 5 節
@@ -473,6 +473,9 @@ clipboard_write = false
 open_uri = false                      # 只代表開啟外部 https 連結
 open_uri_domains = []                 # 選填：限制外部連結的網域，例如 ["example.com", "*.example.com"]；需 open_uri = true
 host_actions = []                     # 宿主動作權限，見第 6 節，例如 ["media.control"]
+
+# [permissions.telemetry_by_mode]     # 選填：各模式實際需要的頻道，見下方說明
+# overview = ["cpu.utility"]
 
 [refresh]
 mode = "on_wakeup"                    # "on_wakeup" / "telemetry_push" / "interval"
@@ -494,6 +497,7 @@ picture = "bars_three"                # 選填：tiles 的示意圖名稱，見�
 [[config.options]]
 value = "rings"
 label = "圓環"
+legacy = false                        # 選填：true 表示只為舊設定保留的選項，見下方說明
 
 [[config]]
 key = "interval"
@@ -516,6 +520,7 @@ prompt_text = false                   # true 時先跳出文字輸入框，內�
 prompt_title = ""
 card_only = false                     # true 時只在卡片上使用（例如「下一首」），管理中心不列出
 drag = false                          # true 時卡片上同 id 的 Button 或 Slider 成為卡片內拖曳區域（見下方說明）
+visible_when = { key = "style", equals = "bars" }   # 選填：這個動作只在設定符合時才有意義，見下方說明
 ```
 
 `wgt verify manifest.toml` 會檢查語法、ID 格式、版本號、尺寸、頻道名稱、宿主動作權限、設定項目，
@@ -546,6 +551,53 @@ drag = false                          # true 時卡片上同 id 的 Button 或 S
 | 媒體 | `player`、`player_volume`、`player_cover` |
 | 天氣與股市 | `weather_forecast`、`weather_now`、`weather_details`、`quotes_list`、`quote_chart`、`up_red`、`up_green` |
 | 內容種類（較矮的圖示） | `icon:activity`、`icon:battery`、`icon:calendar`、`icon:checklist`、`icon:clock`、`icon:cloud_sun`、`icon:cpu`、`icon:devices`、`icon:disk_io`、`icon:drive`、`icon:gpu`、`icon:hourglass`、`icon:music`、`icon:processes`、`icon:progress`、`icon:ram`、`icon:speaker`、`icon:stocks`、`icon:stopwatch`、`icon:wifi` |
+
+### 多模式小工具的欄位
+
+一個套件用鍵名為 `mode` 的 `choice` 設定提供多種模式時，可以再宣告以下欄位：
+
+```toml
+[permissions]
+telemetry = ["disk.space", "disk.io"]          # 權限仍以這份清單為準，使用者同意的也是這份
+
+[permissions.telemetry_by_mode]
+disk-space = ["disk.space"]                    # 鍵是 mode 的選項值
+
+[[config]]
+key = "mode"
+label = "模式"
+type = "choice"
+default = "disk-space"
+options = [
+    { value = "disk-space", label = "儲存空間" },
+    { value = "disk-io", label = "磁碟活動" },
+    { value = "all", label = "全部", legacy = true },
+]
+
+[[config]]
+key = "sort_by"
+label = "排序"
+type = "choice"
+default = "name"
+options = [{ value = "name", label = "名稱" }, { value = "free", label = "剩餘空間" }]
+visible_when = { key = "mode", equals = "disk-space" }
+
+[[actions]]
+id = "reset_peak"
+label = "重設峰值"
+visible_when = { key = "mode", any_of = ["disk-io", "all"] }
+```
+
+- **`[permissions.telemetry_by_mode]`**：宿主只採集桌面上各小工具「目前模式」列出的頻道，省下用不到的背景工作。
+  沒有列出的模式（上例的 `disk-io`、`all`）沿用整份 `telemetry`；設定裡還沒有 `mode` 時以它的 `default` 判斷。
+  這個區段不會擴大權限：鍵必須是 `mode` 的選項，頻道必須已寫在 `telemetry`，否則 `wgt verify` 失敗。
+  其他小工具也在用的頻道照樣會採集，你的小工具仍可能在別的模式收到有權限的資料。
+- **選項 `legacy = true`**：只為已存過這個值的使用者保留。小工具庫的模式切換不列出標成 `legacy` 的 `mode` 選項；
+  設定頁同樣只在目前的值就是它時才列出。小工具仍須照常處理這個值。
+- **`visible_when`**（`[[config]]` 與 `[[actions]]`）：`key` 是同一份 Manifest 已宣告的設定；`equals`（單一值）與
+  `any_of`（多個值，任一相符）必須恰好填一個，而且值必須是該設定可能出現的值，否則 `wgt verify` 失敗。
+  設定欄位不符條件時從設定頁隱藏，已存的值保留；它依賴的欄位被隱藏時也一起隱藏，條件不可互相循環。
+  動作不符條件時不列在設定頁；卡片上的按鈕不受影響，所以 `on_action` 仍要能在任何模式下安全地收到這個動作。
 
 介面版本相容規則：主版號相同；`0.x` 期間次版號也必須相同；且小工具的版本不能比主程式的介面版本新。
 `min_host_version` 只比較 `主.次.修`（忽略 `-beta` 等預先發行標記）。

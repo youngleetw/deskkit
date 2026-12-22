@@ -6,7 +6,7 @@ min_host_version = "0.7.0"
 wit_version = "0.6.0"
 sizes = ["small_2x2", "medium_4x2", "large_4x4", "xlarge_6x4"]
 default_size = "medium_4x2"
-description = "登入後顯示 Codex、Claude、Gemini 與 OpenRouter 官方的已用量、剩餘量與重置時間"
+description = "登入後顯示 Google Antigravity、Claude、ChatGPT / Codex 與 OpenRouter 官方的剩餘量、已用量與重置時間"
 author = "DeskKit Official"
 accent_color = "#0A84FF"
 category = "life"
@@ -22,6 +22,8 @@ host_actions = ["ai.usage"]
 [refresh]
 mode = "on_wakeup"
 preferred_interval_ms = 60000
+# 頁尾「更新於 19:35」以本機時間顯示
+local_time = true
 
 [[config]]
 key = "metric_mode"
@@ -50,7 +52,7 @@ presentation = "dropdown"
 
 [[config.options]]
 value = "codex"
-label = "Codex"
+label = "ChatGPT / Codex"
 
 [[config.options]]
 value = "claude"
@@ -58,7 +60,7 @@ label = "Claude"
 
 [[config.options]]
 value = "gemini"
-label = "Gemini"
+label = "Google Antigravity"
 
 [[config.options]]
 value = "openrouter"
@@ -84,7 +86,7 @@ presentation = "account_source"
 
 [[config]]
 key = "show_gemini"
-label = "顯示 Gemini"
+label = "顯示 Google Antigravity"
 description = ""
 type = "bool"
 default = "true"
@@ -239,7 +241,7 @@ description = "以預設瀏覽器開啟 claude.ai 官方授權頁；授權後自
 
 [[actions]]
 id = "login_gemini"
-label = "登入 Gemini…"
+label = "登入 Google Antigravity…"
 button_label = "登入"
 description = "以預設瀏覽器開啟 Google 官方授權頁；授權後自動回到 DeskKit 並顯示用量"
 

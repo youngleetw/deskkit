@@ -215,6 +215,49 @@ fn device_rows_mark_the_default_and_switch_output() {
     }
 }
 
+/// 名稱再長，按鈕上也看得到音量；螢幕閱讀器唸完整名稱。
+#[test]
+fn long_device_names_never_hide_their_volume() {
+    let name = "會議室專用藍牙喇叭 Jabra Speak2 75 UC Wireless Edition";
+    let w = player(&format!(
+        "audio_devices_state = a|{name}|100|0|1;b|{name} 2|7|1|0"
+    ));
+    for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+        let labels: Vec<_> = flat(&w, size)
+            .into_iter()
+            .filter_map(|n| match n.kind {
+                FlatNodeKind::Button { label, .. } if !label.is_empty() => {
+                    Some((label, n.accessible_label.unwrap_or_default()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels.len(), 2, "{size:?}");
+        assert!(labels[0].0.starts_with("會議室") && labels[0].0.ends_with("… 100%"));
+        assert!(labels[1].0.ends_with("… 靜音"), "{size:?}");
+        assert_eq!(labels[0].1, format!("{name} 100%"));
+    }
+}
+
+/// 頁尾與輸出裝置之間是標準間距，不貼著按鈕。
+#[test]
+fn the_footer_keeps_its_distance_from_the_devices() {
+    for style in ["classic", "minimal"] {
+        let w = player(&format!("display_style = {style}\n{DEVICES}"));
+        for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+            let nodes = flat(&w, size);
+            let parent = |id: Option<u32>| nodes.iter().find(|n| Some(n.id) == id);
+            let gap = nodes
+                .iter()
+                .find(|n| matches!(&n.kind, FlatNodeKind::Button { action_id, .. } if action_id == "set_device:0"))
+                .and_then(|button| parent(button.parent))
+                .and_then(|rows| parent(rows.parent))
+                .map(|block| block.style.gap);
+            assert_eq!(gap, Some(CARD_GAP_DIP), "{style} {size:?}");
+        }
+    }
+}
+
 /// 長曲名、演出者與裝置名稱：完整交給排版引擎省略，裝置鍵寬度固定、不撐開卡片。
 #[test]
 fn long_names_never_push_the_layout() {

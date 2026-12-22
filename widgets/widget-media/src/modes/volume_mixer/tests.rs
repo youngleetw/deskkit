@@ -218,3 +218,28 @@ fn a_stale_device_push_keeps_the_live_volume() {
     assert!(w.on_config_changed(TWO).is_ok());
     assert!(has(&w, WidgetSize::Small2x2, "30%"));
 }
+
+/// 名稱再長，音量也在自己的固定寬度欄位，不會被名稱擠掉。
+#[test]
+fn long_device_names_leave_the_volume_column_alone() {
+    let name = "Meeting Room Wireless Conference Speakerphone Extended Edition Number Two";
+    let w = mixer(&format!(
+        "audio_devices_state = d1|Realtek Audio|82|0|1;d2|{name}|100|0|0"
+    ));
+    for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+        let nodes = flat(&w, size);
+        let text = |wanted: &str| {
+            nodes.iter().find_map(|n| match &n.kind {
+                FlatNodeKind::Text {
+                    content, ellipsis, ..
+                } if content == wanted => Some((*ellipsis, n.parent)),
+                _ => None,
+            })
+        };
+        // 名稱由排版引擎省略；百分比不省略
+        assert_eq!(text(name).map(|t| t.0), Some(true), "{size:?}");
+        assert_eq!(text("100%").map(|t| t.0), Some(false), "{size:?}");
+        let column = text("100%").and_then(|t| nodes.iter().find(|n| Some(n.id) == t.1));
+        assert_eq!(column.and_then(|n| n.style.width_dip), Some(VALUE_WIDTH));
+    }
+}

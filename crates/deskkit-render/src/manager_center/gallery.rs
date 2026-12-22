@@ -572,7 +572,7 @@ pub fn desktop_count<'a>(
 pub struct ShelfCell {
     /// 縮圖卡片（不含陰影）
     pub card: FocusRect,
-    /// 卡片下方的名稱列（尺寸或模式名稱、「登入後預覽」）
+    /// 卡片下方的名稱列（尺寸或模式名稱、示意樣本的標示）
     pub title: FocusRect,
     /// 名稱下方的「加入」與「桌面 N 個」
     pub action: FocusRect,
@@ -799,8 +799,8 @@ pub struct ThumbImage {
     pub outset_dip: f32,
     /// 宿主給的內容版次（見 [`super::ManagerThumbnail::revision`]）
     pub revision: u64,
-    /// 登入前的示意樣本：卡片外標示「登入後預覽」
-    pub sample: bool,
+    /// 內容是不是示意樣本：卡片外標示原因
+    pub sample: super::ThumbnailSample,
 }
 
 /// 縮圖的狀態。
@@ -874,8 +874,8 @@ impl ThumbCache {
         }
     }
 
-    /// GPU 裝置遺失：已上傳（CPU 端像素已釋放）的縮圖無法再畫，全部移除，讓排程器重新向宿主要
-    /// （宿主從磁碟快取讀回，不必重跑沙盒）。回傳被移除的鍵。
+    /// GPU 裝置遺失：已上傳（CPU 端像素已釋放）的縮圖無法再畫，全部移除，讓排程器重新向宿主要。
+    /// 回傳被移除的鍵。
     pub fn forget_uploaded(&mut self) -> Vec<ThumbKey> {
         let gone: Vec<ThumbKey> = self
             .entries
@@ -1506,7 +1506,7 @@ mod tests {
             pixels: Some(vec![0; 400]),
             outset_dip: 7.2,
             revision: 0,
-            sample: false,
+            sample: super::super::ThumbnailSample::None,
         })
     }
 

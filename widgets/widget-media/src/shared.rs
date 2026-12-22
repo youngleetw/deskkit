@@ -354,6 +354,42 @@ pub fn text_fits(text: &str, width_dip: f32, size: f32) -> bool {
     ems * size <= width_dip
 }
 
+/// 估計單行文字的寬度 (DIP)：小工具量不到實際字寬，依字元種類以略寬的比例計算。
+fn text_width(text: &str, size: f32) -> f32 {
+    let ems: f32 = text
+        .chars()
+        .map(|ch| match ch {
+            _ if u32::from(ch) >= 0x2E80 => 1.0,
+            'M' | 'W' | 'm' | 'w' => 0.92,
+            'A'..='Z' => 0.7,
+            ' ' | '-' | '.' | '\'' => 0.35,
+            'a'..='z' => 0.53,
+            _ => 0.56,
+        })
+        .sum();
+    ems * size
+}
+
+/// 把 `name` 縮短到與 `suffix` 合起來放得進 `width_dip`，讓接在名稱後面的 `suffix` 一定看得見。
+/// 用在名稱與數值共用一個文字欄位的按鈕：排版引擎只會省略整串文字的尾端，也就是數值。
+#[must_use]
+pub fn name_with_suffix(name: &str, suffix: &str, width_dip: f32, size: f32) -> String {
+    let full = format!("{name} {suffix}");
+    if text_width(&full, size) <= width_dip {
+        return full;
+    }
+    let room = width_dip - text_width(&format!("… {suffix}"), size);
+    let mut kept = String::new();
+    for ch in name.chars() {
+        kept.push(ch);
+        if text_width(&kept, size) > room {
+            kept.pop();
+            break;
+        }
+    }
+    format!("{}… {suffix}", kept.trim_end())
+}
+
 /// 從 `sizes`（由大到小）挑出能讓 `text` 放進 `width_dip` 的最大字級；都放不下時用最小的，
 /// 剩下的交給排版引擎省略。
 #[must_use]

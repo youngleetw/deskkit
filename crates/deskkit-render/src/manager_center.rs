@@ -93,6 +93,7 @@ use crate::{RenderError, WallpaperBlurCache};
 
 mod a11y;
 mod accounts;
+pub mod card_tilt;
 mod collate;
 mod colors;
 mod dropdown;
@@ -302,6 +303,30 @@ pub struct ManagerWidgetEntry {
     pub font_override: Option<String>,
 }
 
+/// 縮圖的內容是不是示意樣本。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ThumbnailSample {
+    /// 真實內容
+    #[default]
+    None,
+    /// 尚未登入或連結：顯示登入後的樣子
+    SignedOut,
+    /// 還沒有取得資料：顯示有資料時的樣子
+    NoData,
+}
+
+impl ThumbnailSample {
+    /// 展示架在卡片外的標示（也由螢幕閱讀器讀出）；真實內容沒有標示。
+    #[must_use]
+    pub const fn label(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::SignedOut => Some("登入後預覽"),
+            Self::NoData => Some("示意資料"),
+        }
+    }
+}
+
 /// 宿主為小工具庫與設定頁預覽產生的縮圖（以獨立的沙盒實例離屏渲染，不影響桌面上的實例）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ManagerThumbnail {
@@ -315,8 +340,8 @@ pub struct ManagerThumbnail {
     pub outset_dip: f32,
     /// 畫面內容的版次（同一張縮圖內容改變時不同；`0` 表示宿主不提供，一律視為已改變）
     pub revision: u64,
-    /// 內容是登入前的示意樣本：展示架在卡片外標示「登入後預覽」
-    pub sample: bool,
+    /// 內容是不是示意樣本：展示架在卡片外標示原因
+    pub sample: ThumbnailSample,
 }
 
 /// 管理中心要求宿主產生一張縮圖（[`ManagerHostEvent::RenderThumbnail`]）。
@@ -348,7 +373,7 @@ pub struct ManagerThumbnailRequest {
     pub unchanged: bool,
     /// 宿主填入的結果；失敗時為顯示給使用者的原因（不填且 `pending` 為 `false` 表示宿主不支援縮圖）
     pub result: Option<Result<ManagerThumbnail, String>>,
-    /// 宿主正在背景準備（讀取磁碟快取）：`result` 留空，管理中心稍後再問（`FP-15`）
+    /// 宿主還在等第一筆真實讀數：`result` 留空，管理中心稍後再問（`FP-15`）
     pub pending: bool,
 }
 
@@ -1537,6 +1562,8 @@ struct ManagerUiState {
     thumb_wants: Vec<ThumbWant>,
     /// 縮圖的執行期進度：宿主背景讀取中的、淡入中的與每格時間預算（`FP-15`）
     thumb_progress: gallery_runtime::ThumbProgress,
+    /// 滑鼠停在展示架卡片上時的傾斜（`T2.3`）
+    shelf_tilt: card_tilt::ShelfTilt,
     /// 搜尋欄文字區在視窗中的範圍（DIP；小工具庫分頁以外為 `None`，原生 `EDIT` 子視窗據此定位）
     search_rect: Option<crate::focus::FocusRect>,
     /// 原生搜尋欄目前是否擁有鍵盤焦點
@@ -1840,6 +1867,7 @@ impl ManagerUiState {
             thumb_bitmaps: HashMap::new(),
             thumb_wants: Vec::new(),
             thumb_progress: gallery_runtime::ThumbProgress::default(),
+            shelf_tilt: card_tilt::ShelfTilt::default(),
             search_rect: None,
             search_focused: false,
             search_hwnd: 0,
@@ -1912,11 +1940,13 @@ impl ManagerUiState {
         self.thumb_bitmaps.clear();
         self.thumb_wants.clear();
         self.thumb_progress.clear();
+        self.shelf_tilt.release();
     }
 
-    /// GPU 裝置遺失：舊裝置上的位圖全部作廢，已上傳的縮圖重新向宿主要（宿主從磁碟快取讀回）。
+    /// GPU 裝置遺失：舊裝置上的位圖全部作廢，已上傳的縮圖重新向宿主要。
     fn drop_gpu_thumbnails(&mut self) {
         self.thumb_bitmaps.clear();
+        self.shelf_tilt.renderer.release();
         let _ = self.thumbs.forget_uploaded();
     }
 
@@ -2244,6 +2274,7 @@ impl ManagerUiState {
             active |= menu.anim.step(dt, dropdown::OPEN_OMEGA);
         }
         active |= self.thumb_progress.step_fades(now);
+        active |= self.shelf_tilt.deck.advance(now).animating;
         self.animating = active;
         active
     }
@@ -3534,6 +3565,7 @@ impl WindowRuntime<'_, '_> {
         self.sync_inline_field(hwnd);
         self.thumb_clock.frame_drawn();
         self.sync_uia();
+        self.ui.recheck_card_hover(Instant::now());
         self.ensure_anim_timer(hwnd);
     }
 
@@ -3633,6 +3665,8 @@ impl WindowRuntime<'_, '_> {
         let shelf_state = std::mem::take(&mut self.ui.shelf);
         let mut thumbs = std::mem::take(&mut self.ui.thumbs);
         let mut bitmaps = std::mem::take(&mut self.ui.thumb_bitmaps);
+        let thumb_progress = std::mem::take(&mut self.ui.thumb_progress);
+        let shelf_tilt = std::mem::take(&mut self.ui.shelf_tilt);
         let (search_focused, search_hwnd, inline_hwnd, dpi_scale) = (
             self.ui.search_focused,
             self.ui.search_hwnd,
@@ -3689,6 +3723,8 @@ impl WindowRuntime<'_, '_> {
         self.ui.rebuild_sidebar();
         self.ui.thumbs = thumbs;
         self.ui.thumb_bitmaps = bitmaps;
+        self.ui.thumb_progress = thumb_progress;
+        self.ui.shelf_tilt = shelf_tilt;
         self.ui.search_focused = search_focused;
         self.ui.search_hwnd = search_hwnd;
         self.ui.inline_hwnd = inline_hwnd;
@@ -6045,9 +6081,13 @@ pub fn show_manager_center(
                     let wait = match thumbs {
                         gallery_runtime::ThumbPump::Busy => 0,
                         _ if desktop_busy || runtime.ui.animating => 8,
-                        gallery_runtime::ThumbPump::Waiting => gallery_runtime::THUMB_POLL_WAIT_MS,
-                        // 閒置等待（`FP-11`）：只等到宿主的下一個期限或需要輪詢的狀態
-                        gallery_runtime::ThumbPump::Idle => runtime.idle_wait_ms(),
+                        gallery_runtime::ThumbPump::Waiting => {
+                            runtime.ui.thumb_progress.poll_wait_ms(Instant::now())
+                        }
+                        // 閒置等待（`FP-11`）：只等到宿主的下一個期限、需要輪詢的狀態或下一次預覽更新
+                        gallery_runtime::ThumbPump::Idle => {
+                            runtime.idle_wait_ms().min(runtime.refresh_wait_ms())
+                        }
                     };
                     (false, wait)
                 }
@@ -7265,6 +7305,7 @@ unsafe extern "system" fn manager_wndproc(
                             let next = (rt.ui.content_scroll.target + step).clamp(0.0, max_ct);
                             rt.ui.content_scroll.set(next);
                         }
+                        let _ = rt.ui.end_card_hover(Instant::now());
                         rt.ui.animating = true;
                         rt.ui.last_frame = Instant::now();
                         rt.redraw(hwnd);
@@ -7290,17 +7331,25 @@ unsafe extern "system" fn manager_wndproc(
                         let new_hover = rt.ui.hit_at(dx, dy);
                         let press_changed = rt.ui.press.moved(new_hover.as_ref());
                         rt.hover_menu_item(new_hover.as_ref());
-                        if new_hover != rt.ui.hovered || press_changed {
+                        let at = (dx, dy);
+                        let outline =
+                            rt.ui
+                                .point_shelf_card(new_hover.as_ref(), at, Instant::now());
+                        if new_hover != rt.ui.hovered || press_changed || outline {
                             rt.ui.hovered = new_hover;
                             rt.redraw(hwnd);
+                        } else if rt.ui.animating && !rt.timer_running {
+                            // 傾斜由計時器逐格重畫，不隨每則滑鼠訊息重畫
+                            rt.ensure_anim_timer(hwnd);
                         }
                     }
                     Some(LRESULT(0))
                 }
                 WM_MOUSELEAVE => {
                     rt.tracking_mouse = false;
+                    let outline = rt.ui.end_card_hover(Instant::now());
                     let had_hover = rt.ui.hovered.take().is_some();
-                    if had_hover {
+                    if had_hover || outline {
                         rt.redraw(hwnd);
                     }
                     Some(LRESULT(0))
