@@ -603,7 +603,19 @@ fn ai_usage() -> Vec<AuditSample> {
             }],
         ),
         // 先成功取得一次，之後更新失敗：保留上一次的數值並標示
-        sample("stale", &[four, all_bare("error")]),
+        sample("stale", &[four.clone(), all_bare("error")]),
+        // 服務拒絕連線：有、沒有上一次的數值
+        sample("refused", &[four, all_bare("refused")]),
+        sample("all-refused", &[all_bare("refused")]),
+        sample(
+            "one-refused",
+            &[wire(&[
+                &codex,
+                &bare("claude", "refused"),
+                &antigravity,
+                &bare("openrouter", "signed_out"),
+            ])],
+        ),
         sample(
             "one-failed",
             &[wire(&[

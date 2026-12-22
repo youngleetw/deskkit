@@ -337,7 +337,28 @@ fn large_card_matches_the_reference_content() {
     assert_eq!(dividers, 2);
 }
 
-/// 沒有資料的四種狀態在每種尺寸都有完整的說明與動作，而且沒有任何數字、方案或倒數。
+/// 服務拒絕連線：保留上一次的數值並寫明原因；恢復後標示消失。
+#[test]
+fn refused_connection_is_named_on_the_card() {
+    let mut w = widget(&codex_only());
+    let before = usage(&w, "codex").quotas.clone();
+    configure(&mut w, "ai_live_state = v2|ok|5|codex;refused;");
+    assert_eq!(usage(&w, "codex").quotas, before);
+    let marked = |w: &AiUsageWidget, size, mark: &str| {
+        texts(&flat_for(w, size)).iter().any(|t| t.contains(mark))
+    };
+    for size in ALL_SIZES {
+        assert!(has_text(&flat_for(&w, size), "剩 58%"), "{size:?}");
+        assert!(marked(&w, size, "服務拒絕連線"), "{size:?}");
+    }
+    configure(&mut w, &codex_only());
+    for size in ALL_SIZES {
+        assert!(!marked(&w, size, "服務拒絕連線"), "{size:?}");
+        assert!(!marked(&w, size, "上次結果"), "{size:?}");
+    }
+}
+
+/// 沒有資料的五種狀態在每種尺寸都有完整的說明與動作，而且沒有任何數字、方案或倒數。
 #[test]
 fn states_without_data_are_finished_at_every_size() {
     for (host, status, headline, action) in [
@@ -347,6 +368,7 @@ fn states_without_data_are_finished_at_every_size() {
         ("ok", "unknown", "無資料", Some("fetch_now")),
         ("ok", "ok", "無資料", Some("fetch_now")),
         ("failed", "error", "無法取得用量", Some("fetch_now")),
+        ("ok", "refused", "服務拒絕連線", Some("fetch_now")),
     ] {
         let w = widget(&all_with_status(host, status));
         for size in ALL_SIZES {
@@ -428,6 +450,14 @@ fn services_without_a_result_share_one_quiet_row() {
             "unknown",
             "Claude 訂閱,OpenRouter",
             "更新中…",
+        ),
+        ("ok", "refused", "signed_out", "Claude", "服務拒絕連線"),
+        (
+            "ok",
+            "refused",
+            "error",
+            "Claude 訂閱,OpenRouter",
+            "無法取得用量",
         ),
         ("ok", "unknown", "signed_out", "Claude", "無資料"),
         ("ok", "error", "unknown", "Claude 訂閱,OpenRouter", "無資料"),

@@ -151,7 +151,7 @@ impl AiUsageWidget {
             .any(|idx| {
                 matches!(
                     self.usage.providers[idx].status,
-                    data::LiveStatus::Ok | data::LiveStatus::Error
+                    data::LiveStatus::Ok | data::LiveStatus::Error | data::LiveStatus::Refused
                 )
             })
     }

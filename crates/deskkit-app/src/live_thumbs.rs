@@ -481,7 +481,7 @@ fn ai_any_status(wire: &str, wanted: &[&str]) -> bool {
 ///
 /// 桌面上的「未登入」可能是登入之前留下的：本機已有憑證時不採用，預覽不會和帳號清單互相矛盾。
 fn ai_state(desktop: Option<&String>, local: &LocalState) -> String {
-    let has_result = |wire: &&String| ai_any_status(wire, &["ok", "error"]);
+    let has_result = |wire: &&String| ai_any_status(wire, &["ok", "error", "refused"]);
     let signed_out =
         |wire: &&String| ai_any_status(wire, &["signed_out"]) && !ai_any_status(wire, &["unknown"]);
     desktop

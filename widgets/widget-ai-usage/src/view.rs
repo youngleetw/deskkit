@@ -10,7 +10,9 @@ use deskkit_sdk::{
     WidgetSize,
 };
 
-use crate::data::{LiveUsage, PROVIDERS, Provider, ProviderUsage, Quota, Shown, Window};
+use crate::data::{
+    LiveStatus, LiveUsage, PROVIDERS, Provider, ProviderUsage, Quota, Shown, Window,
+};
 
 /// 卡面百分比的語意：「剩餘」（預設）或「已用」；整張卡只用其中一種，不並列另一個數值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +202,8 @@ struct Section<'a> {
     provider: Provider,
     usage: &'a ProviderUsage,
     stale: bool,
+    /// 最近一次更新是被服務拒絕連線
+    refused: bool,
     /// 左右兩欄最長的額度名稱與最長的百分比文字（以字級為單位的寬度）
     label_ems: [f32; 2],
     value_ems: f32,
@@ -207,6 +211,7 @@ struct Section<'a> {
 
 impl<'a> Section<'a> {
     fn new(provider: Provider, usage: &'a ProviderUsage, stale: bool, mode: MetricMode) -> Self {
+        let refused = usage.status == LiveStatus::Refused;
         let (mut label_ems, mut value_ems) = ([0.0_f32; 2], 0.0_f32);
         for (at, quota) in usage.quotas.iter().enumerate() {
             let (pct, _) = mode.metric(quota.used_pct, provider.color);
@@ -222,6 +227,7 @@ impl<'a> Section<'a> {
             provider,
             usage,
             stale,
+            refused,
             label_ems,
             value_ems,
         }
@@ -733,6 +739,21 @@ fn most_urgent(quotas: &[Quota], max: usize) -> Vec<&Quota> {
 
 /// 上次更新失敗、卡面仍是上一次結果時的標示。
 const STALE_NOTE: &str = "上次結果";
+/// 服務不接受 `DeskKit` 的連線；完整說明在設定的帳號清單。
+const REFUSED_NOTE: &str = "服務拒絕連線";
+
+/// 更新失敗時的標示：被服務拒絕時寫明原因；`room` 放不下兩者時只寫原因。
+fn stale_note(refused: bool, room: f32) -> String {
+    if !refused {
+        return STALE_NOTE.to_string();
+    }
+    let full = format!("{STALE_NOTE}\u{200a}·\u{200a}{REFUSED_NOTE}");
+    if text_ems(&full) * FONT_CAPTION_MIN_DIP * 1.05 <= room {
+        full
+    } else {
+        REFUSED_NOTE.to_string()
+    }
+}
 /// 沒有上限的餘額的名稱。
 const BALANCE_LABEL: &str = "餘額";
 /// 沒有啟用任何服務時的標題。
@@ -832,7 +853,7 @@ fn text_button(action_id: &str, label: &str) -> UiNode {
 fn state_button(shown: Shown<'_>) -> Option<UiNode> {
     match shown {
         Shown::SignedOut => Some(text_button("open_accounts", "新增帳號")),
-        Shown::Failed | Shown::NoData => Some(text_button("fetch_now", "重試")),
+        Shown::Failed | Shown::Refused | Shown::NoData => Some(text_button("fetch_now", "重試")),
         Shown::Data { .. } | Shown::Syncing | Shown::Absent => None,
     }
 }
@@ -863,6 +884,7 @@ const fn state_message(shown: Shown<'_>) -> (&'static str, &'static str) {
         Shown::NoData | Shown::Absent => ("無資料", "尚未取得官方用量"),
         Shown::SignedOut => ("請登入帳號", "登入後顯示官方用量"),
         Shown::Failed => ("無法取得用量", "稍後會自動重試"),
+        Shown::Refused => (REFUSED_NOTE, "稍後會自動重試"),
     }
 }
 
@@ -884,7 +906,7 @@ impl<'a> View<'a> {
     fn sections(&self, data: &[usize]) -> Vec<Section<'a>> {
         data.iter()
             .filter_map(|&idx| match self.usage.shown(idx) {
-                Shown::Data { usage, stale } => {
+                Shown::Data { usage, stale, .. } => {
                     Some(Section::new(PROVIDERS[idx], usage, stale, self.mode))
                 }
                 _ => None,
@@ -945,9 +967,6 @@ impl<'a> View<'a> {
             text(name, scale.title, 700, SemanticColor::Primary, false),
         ];
         let mut room = width - scale.icon - text_ems(name) * scale.title * 1.05 - GAP * 3.0 - 3.0;
-        if section.stale {
-            room -= text_ems(STALE_NOTE) * FONT_CAPTION_MIN_DIP + GAP;
-        }
         let balance = section
             .usage
             .balance
@@ -955,6 +974,12 @@ impl<'a> View<'a> {
             .map(|b| format!("{BALANCE_LABEL} {}", b.text()));
         if let Some(line) = &balance {
             room -= text_ems(line) * scale.label * 1.05 + GAP;
+        }
+        let mark = section
+            .stale
+            .then(|| stale_note(section.refused, room - GAP));
+        if let Some(line) = &mark {
+            room -= text_ems(line) * FONT_CAPTION_MIN_DIP + GAP;
         }
         // 連幾個字都放不下時省略方案名稱，不留下只有一兩個字的殘段
         if !section.usage.plan.is_empty() && room >= scale.title * 5.0 {
@@ -970,9 +995,9 @@ impl<'a> View<'a> {
         if let Some(line) = balance {
             children.push(text(line, scale.label, 600, SemanticColor::Primary, false));
         }
-        if section.stale {
+        if let Some(line) = mark {
             children.push(text(
-                STALE_NOTE,
+                line,
                 FONT_CAPTION_MIN_DIP,
                 500,
                 SemanticColor::Secondary,
@@ -1047,12 +1072,15 @@ impl<'a> View<'a> {
         vstack(gap, children)
     }
 
-    /// 多個服務共同的狀態：都相同時照寫；有失敗也有還沒取得的，一律是「無資料」。
+    /// 多個服務共同的狀態：都相同時照寫；都失敗但原因不同時是「無法取得用量」；
+    /// 有失敗也有還沒取得的，一律是「無資料」。
     fn common_state(&self, idxs: &[usize]) -> Shown<'a> {
-        let mut states = idxs.iter().map(|&idx| self.usage.shown(idx));
-        let first = states.next().unwrap_or(Shown::NoData);
-        if states.all(|state| state == first) {
+        let states = || idxs.iter().map(|&idx| self.usage.shown(idx));
+        let first = states().next().unwrap_or(Shown::NoData);
+        if states().all(|state| state == first) {
             first
+        } else if states().all(|state| matches!(state, Shown::Failed | Shown::Refused)) {
+            Shown::Failed
         } else {
             Shown::NoData
         }
@@ -1353,18 +1381,24 @@ impl<'a> View<'a> {
             rows.push(self.quiet_row(rest, true));
         }
         // 每列都沒有多餘的寬度：上次結果的標示集中寫在底部一行
-        let stale: Vec<&str> = sections
-            .iter()
-            .filter(|s| s.stale)
-            .map(|s| s.provider.short)
+        let marks: Vec<String> = [(false, STALE_NOTE), (true, REFUSED_NOTE)]
+            .into_iter()
+            .filter_map(|(refused, mark)| {
+                let names: Vec<&str> = sections
+                    .iter()
+                    .filter(|s| s.stale && s.refused == refused)
+                    .map(|s| s.provider.short)
+                    .collect();
+                if names.is_empty() {
+                    None
+                } else if names.len() == sections.len() {
+                    Some(mark.to_string())
+                } else {
+                    Some(format!("{mark}：{}", names.join("、")))
+                }
+            })
             .collect();
-        let stale_note = if stale.is_empty() {
-            None
-        } else if stale.len() == sections.len() {
-            Some(STALE_NOTE.to_string())
-        } else {
-            Some(format!("{STALE_NOTE}：{}", stale.join("、")))
-        };
+        let stale_note = (!marks.is_empty()).then(|| marks.join(" · "));
         // 四列（或三列加頁尾）已用掉整張卡的高度，不再畫分隔線
         let mut children = if rows.len() > 3 || paged {
             let mut out = Vec::new();
@@ -1478,7 +1512,11 @@ impl<'a> View<'a> {
         }
         let mut children = vec![hstack(0.0, title), UiNode::Spacer];
         match shown {
-            Shown::Data { usage, stale } => {
+            Shown::Data {
+                usage,
+                stale,
+                refused,
+            } => {
                 let picked = most_urgent(&usage.quotas, 2);
                 let hidden = usage.quotas.len() - picked.len();
                 let balance = usage.balance.map(super::data::Balance::text);
@@ -1508,7 +1546,10 @@ impl<'a> View<'a> {
                 }
                 let mut notes = Vec::new();
                 if stale {
-                    notes.push(STALE_NOTE.to_string());
+                    // 同一行還有其他說明時只寫原因
+                    let alone = hidden == 0 && (usage.balance.is_none() || usage.quotas.is_empty());
+                    let room = if alone { 160.0 - 2.0 * PADDING } else { 0.0 };
+                    notes.push(stale_note(refused, room));
                 }
                 match balance {
                     // 只有餘額：與單一額度相同的大字
@@ -1597,7 +1638,7 @@ impl<'a> View<'a> {
             heading.push(note(detail, FONT_SECONDARY_MIN_DIP));
         }
         heading.push(UiNode::Spacer);
-        if matches!(state, Shown::Failed | Shown::NoData) {
+        if matches!(state, Shown::Failed | Shown::Refused | Shown::NoData) {
             heading.push(icon_button("fetch_now", "refresh:plain"));
         }
         let cell = |idx: usize| {

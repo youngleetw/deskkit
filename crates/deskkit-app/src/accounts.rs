@@ -530,15 +530,6 @@ impl AccountDesk {
         data_dir: &Path,
     ) {
         let sign_out = request == AiRequest::SignOut;
-        if sign_out && account.is_ai() && link::sign_in_active(true) {
-            let notice = self.new_notice(
-                &command.package,
-                None,
-                "先在瀏覽器完成目前的登入，再登出這個帳號。".to_string(),
-            );
-            self.show_notice(Some(notice));
-            return;
-        }
         let Some(instance) = env.instance(&command.package, &command.instance_key) else {
             return;
         };

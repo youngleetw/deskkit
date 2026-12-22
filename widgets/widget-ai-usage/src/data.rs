@@ -17,6 +17,8 @@ pub enum LiveStatus {
     Ok,
     SignedOut,
     Error,
+    /// 服務拒絕了 `DeskKit` 的連線
+    Refused,
 }
 
 /// 額度的時段。
@@ -168,6 +170,8 @@ pub enum Shown<'a> {
     Data {
         usage: &'a ProviderUsage,
         stale: bool,
+        /// 最近一次更新是被服務拒絕連線
+        refused: bool,
     },
     /// 還沒有結果，宿主正在向官方網站取得用量
     Syncing,
@@ -179,6 +183,8 @@ pub enum Shown<'a> {
     Absent,
     /// 取得失敗且沒有任何先前的結果
     Failed,
+    /// 服務拒絕連線，也沒有任何先前的結果
+    Refused,
 }
 
 /// 宿主回報的全部用量。
@@ -228,7 +234,10 @@ impl LiveUsage {
             let slot = &mut self.providers[idx];
             match incoming.status {
                 // 這次失敗或沒有結果時，保留上一次成功取得的官方數值（標示為上次結果）
-                LiveStatus::Error | LiveStatus::Unknown | LiveStatus::Absent
+                LiveStatus::Error
+                | LiveStatus::Refused
+                | LiveStatus::Unknown
+                | LiveStatus::Absent
                     if incoming.is_empty() =>
                 {
                     slot.status = incoming.status;
@@ -249,9 +258,11 @@ impl LiveUsage {
             status if !usage.is_empty() => Shown::Data {
                 usage,
                 stale: status != LiveStatus::Ok,
+                refused: status == LiveStatus::Refused,
             },
             _ if self.syncing => Shown::Syncing,
             LiveStatus::Error => Shown::Failed,
+            LiveStatus::Refused => Shown::Refused,
             LiveStatus::Unknown if self.host_failed => Shown::Failed,
             // 官方回應中沒有任何額度，或還沒同步過
             LiveStatus::Ok | LiveStatus::Unknown => Shown::NoData,
@@ -281,6 +292,7 @@ fn parse_status(text: Option<&str>) -> LiveStatus {
         Some("ok") => LiveStatus::Ok,
         Some("signed_out") => LiveStatus::SignedOut,
         Some("error") => LiveStatus::Error,
+        Some("refused") => LiveStatus::Refused,
         _ => LiveStatus::Unknown,
     }
 }

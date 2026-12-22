@@ -1249,7 +1249,8 @@ fn number_field(obj: Option<&serde_json::Map<String, Value>>, key: &str, max: u6
 /// `,balance,,,<數量>,<usd 或 points>`：
 /// - 更新時間與重置時間是 Unix 秒；更新時間是最近一次**成功**取得用量的時間。
 /// - 時段是秒數、`credits`（帳戶點數）、`rolling`（滾動時段）或空字串（官方沒有說明）。
-/// - 狀態僅可能是 `ok` / `signed_out` / `error` / `unknown`；缺少的欄位留空。
+/// - 狀態僅可能是 `ok` / `signed_out` / `error` / `refused` / `unknown`；缺少的欄位留空。
+///   `refused` 表示服務拒絕了這個程式的連線，只有這個字，不含狀態碼或回應內容。
 /// - 方案與群組名稱已去除控制字元與所有分隔符號並限制長度（見 [`clean_label`]）。
 ///
 /// 快取檔沒有額度清單（舊版寫入）時，由舊的 5 小時／每週兩欄換算，升級後不必等下一次同步。
@@ -1273,6 +1274,9 @@ pub fn build_live_state(usage_json: &str, host_status: &str) -> String {
         let status = text("status")
             .filter(|s| matches!(*s, "ok" | "signed_out" | "error"))
             .unwrap_or("unknown");
+        let refused =
+            status == "error" && text("error").is_some_and(|error| error.starts_with(REFUSED));
+        let status = if refused { "refused" } else { status };
         let plan = clean_label(text("plan").unwrap_or_default(), MAX_PLAN_CHARS);
         let _ = write!(out, "|{provider};{status};{plan}");
         // 未登入：不帶任何殘留的數值
@@ -2310,6 +2314,15 @@ mod tests {
             build_live_state(raw, "ok"),
             "v2|ok|1767000000|gemini;error;|claude;signed_out;\
              |codex;ok;;,18000,17,1767322800;,604800,63,|openrouter;ok;;,credits,26,"
+        );
+        // 服務拒絕連線：只帶出這個狀態，不帶代碼
+        let refused = format!(
+            r#"{{"claude_status": "error", "claude_error": "{REFUSED}（invalid_client）",
+                "codex_status": "error", "codex_error": "HTTP 503"}}"#
+        );
+        assert_eq!(
+            build_live_state(&refused, "ok"),
+            "v2|ok||gemini;unknown;|claude;refused;|codex;error;|openrouter;unknown;"
         );
         assert_eq!(
             build_live_state("", "failed"),
