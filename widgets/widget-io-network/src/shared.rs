@@ -338,13 +338,19 @@ pub fn big_number(number: &str, unit: &str, size: f32) -> UiNode {
     } else {
         unit_node
     };
-    let mut children = vec![UiNode::Text {
+    let number_node = UiNode::Text {
         content: number.to_string(),
         size,
         weight: 500,
         color: SemanticColor::Primary,
         tabular_nums: true,
         ellipsis: false,
+    };
+    let mut children = vec![if number == "--" {
+        // 等寬字型的連字號比預設字型寬：保留足夠寬度，換字型時才不會被切掉
+        number_node.with_width_range(Some((size * 1.15).ceil()), None)
+    } else {
+        number_node
     }];
     if !unit.is_empty() {
         children.push(unit_slot);

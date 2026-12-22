@@ -241,7 +241,8 @@ fn hero_number(dev: &Device, size: f32) -> UiNode {
         children.push(bolt((size * 0.45).round()));
     }
     children.push(UiNode::Spacer);
-    row(6.0, children)
+    // 間距 4：2×2 充電到「100%」時，數字與閃電圖示仍完整放得下
+    row(4.0, children)
 }
 
 fn ring_row(data: &PowerData, dev: &Device) -> UiNode {

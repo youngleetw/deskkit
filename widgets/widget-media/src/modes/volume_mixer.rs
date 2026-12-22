@@ -367,6 +367,8 @@ impl VolumeMixerMode {
     /// 4×2：標題與裝置名稱貼頂，大數字、按鍵與全寬滑桿貼底。
     fn render_medium(&self, width: f32) -> UiNode {
         let out = self.active_output();
+        // 「靜音」兩字的行高比數字高，縮小一級滑桿才不會超出下緣內距
+        let hero_size = if out.muted { 36.0 } else { 40.0 };
         card(
             2.0,
             vec![
@@ -376,7 +378,7 @@ impl VolumeMixerMode {
                 row(
                     0.0,
                     vec![
-                        Self::hero(&out, 40.0),
+                        Self::hero(&out, hero_size),
                         UiNode::Spacer,
                         row(8.0, Self::volume_keys(Some(&out))).with_width(KEYS_WIDTH),
                     ],

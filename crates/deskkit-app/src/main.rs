@@ -7161,6 +7161,9 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
     let now_ms = current_unix_ms();
     let live_batch = hub.tick(now_ms).clone();
     let preview_performance = collect_preview_performance(&mut hub, now_ms);
+    // 樣式圖使用固定的示意資料，每次輸出的數值都相同
+    let style_batch = thumbnails::demo_telemetry_batch(now_ms);
+    let style_performance = thumbnails::demo_performance_batch();
     let configs_dir = default_widget_configs_dir();
     let (preview_base_theme, preview_themes) = preview_widget_themes(opts.theme_explicit);
 
@@ -7345,7 +7348,16 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
         {
             let style_tag = case.name.replace('=', "-").replace(',', "_");
             let _ = sandbox.on_config_changed(&serialize_config_kv(&case.config));
-            let _ = sandbox.on_wakeup(now_ms + 1_000);
+            // 切換模式後小工具會放掉前一個模式的資料：重新餵入，否則只會畫出「等待資料」
+            feed_preview_samples(
+                &mut sandbox,
+                pkg,
+                &style_batch,
+                &style_performance,
+                now_ms,
+                &case.config,
+                false,
+            );
             for (slot, size) in pkg.manifest.widget.sizes.iter().enumerate() {
                 let (w_dip, h_dip) = size.dip_dimensions();
                 let (nodes, _) = sandbox.on_render(ComponentFrameContext {
