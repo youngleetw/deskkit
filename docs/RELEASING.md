@@ -37,7 +37,8 @@ DeskKit 以 GitHub Releases 發佈。推送一個 `v*` 標籤，GitHub Actions �
 1. 檢查標籤與 `Cargo.toml` 版本一致。
 2. `cargo test --workspace`。
 3. `scripts/package-release.ps1`：
-   - `build-widgets-aot.ps1` 建置全部官方小工具套件；
+   - `build-widgets-aot.ps1` 建置全部官方小工具套件（目前 10 個），並清掉 `target\packages` 裡已不再發行的官方套件；
+   - 只打包 `widgets/` 裡還有的官方小工具，缺少任何一個就中止；`target\packages` 裡的其他套件不會進入發行包；
    - 以 `--no-default-features` 建置 `deskkit-app`（發行版不含 JIT 編譯器，只載入預編譯的 `.cwasm`），
      以及 `wgt`；
    - 確認 `deskkit-app.exe` 是 GUI 子系統（PE 標頭 Subsystem = 2）且內嵌了版本資訊；
@@ -108,6 +109,7 @@ Windows 10/11 `supportedOS`、`asInvoker`）編進執行檔，不需要任何額
 找不到 `rc.exe` 時：release 建置直接失敗（避免發出沒有圖示、DPI 宣告的執行檔）；debug 建置只顯示警告並繼續，
 執行檔沒有圖示與版本資訊，DPI 仍由程式在啟動時設定。圖示由 `deskkit-desktop` 的 `app_icon` 模組產生，
 修改繪製後以 `$env:DESKKIT_REGEN_ICON='1'; cargo test -p deskkit-desktop app_icon` 重新產生並提交。
+
 ### 內建的登入用戶端（Google、Microsoft）
 
 行事曆與待辦的 Google／Microsoft 登入需要發行者自己註冊的 OAuth 用戶端。值在**編譯時**由環境變數提供，
@@ -124,8 +126,9 @@ Hugging Face 與 Poe 的識別碼（AI 用量）由 `crates/deskkit-common/src/a
 
 - 沒有提供時照常編譯，但那個版本的「新增帳號」選單不會出現對應的服務。
 - 使用者以前在設定裡填過的值優先於內建值，已連結的帳號會繼續更新。
-- 由 GitHub Actions 發佈時，把三個值存成 repository secrets，並在 `release.yml` 編譯主程式的步驟以 `env:` 傳入。
-  目前的 `release.yml` 還沒有傳入，發佈出的版本不提供 Google／Microsoft 登入。
+- 由 GitHub Actions 發佈時，把值存成 repository secrets（ID 也可以存成 variables；密鑰只能用 secrets），`release.yml` 的打包步驟
+  會傳給編譯器。沒有設定時傳入空字串，程式視同沒有提供。帶著真實用戶端 ID 的發佈流程尚未實測。
+- `release.yml` 也會傳入 `DESKKIT_HF_CLIENT_ID` 與 `DESKKIT_POE_CLIENT_ID`，留給之後的 AI 服務使用；目前的程式還沒有讀取這兩個值。
 - 這些值會編進執行檔，任何人都能從執行檔取出；桌面程式的用戶端密鑰不能當成真正的秘密，濫用時請在主控台重新核發。
 
 ## 安裝腳本做了什麼
@@ -137,7 +140,7 @@ Hugging Face 與 Poe 的識別碼（AI 用量）由 `crates/deskkit-common/src/a
    腳本放在已解壓縮的安裝包內執行時，直接使用旁邊的檔案，不會連網。
 3. 請安裝目錄內正在執行的舊版正常結束（以新版的 `deskkit-app.exe --quit` 送出結束要求，舊版會先儲存版面、設定與
    小工具資料），最多等 5 秒；仍未結束（例如不認得這個要求的舊版本）才強制終止並顯示警告。`uninstall.ps1` 同樣先正常結束再強制終止。
-   之後把檔案複製到 `%LOCALAPPDATA%\Programs\DeskKit`（內建小工具整個換新）。
+   之後把檔案複製到 `%LOCALAPPDATA%\Programs\DeskKit`（內建小工具的 `packages` 資料夾先刪除再換新，不會留下舊版的套件）。
    DeskKit 同時只會執行一份（具名互斥鎖 `Local\DeskKit.SingleInstance`）：腳本只關閉安裝目錄內的那一份，
    別處另有一份在執行時只會顯示警告——新安裝的這份啟動時會請那一份開啟管理中心後自行結束，請先結束那一份。
 4. 建立開始功能表捷徑；加 `-Autostart` 時寫入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `DeskKit` 值

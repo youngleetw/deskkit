@@ -8,14 +8,14 @@
 
 ## 1. 總體分層與單向依賴邊界（Crate DAG）
 
-DeskKit 採用**微核心宿主 + 獨立自包含 WASM Component AOT 套件**架構。主程式 `deskkit-app` 在編譯期**零相依任何小工具 crate**，僅透過 `wit/widget.wit` v0.2 與 `PackageRegistry` 於執行期動態探索、驗證權限、載入並沙盒隔離每個小工具。
+DeskKit 採用**微核心宿主 + 獨立自包含 WASM Component AOT 套件**架構。主程式 `deskkit-app` 在編譯期**零相依任何小工具 crate**，僅透過 `wit/widget.wit`（目前 0.6）與 `PackageRegistry` 於執行期動態探索、驗證權限、載入並沙盒隔離每個小工具。
 
 ```mermaid
 flowchart TD
-    WIT["wit/widget.wit (v0.2 唯一契約真相)"]
+    WIT["wit/widget.wit (0.6，唯一契約真相)"]
     COMMON["deskkit-common\n(#![forbid(unsafe_code)])\nDIP 網格 / RingBuffer / FlatUiNode\n強型別 Manifest / PackageRegistry"]
     SDK["deskkit-sdk\n(#![forbid(unsafe_code)])\nWidget trait + export_widget!"]
-    WIDGETS["widgets/* (21 個官方套件)\n編譯為 wasm32-wasip2 -> .cwasm AOT"]
+    WIDGETS["widgets/* (10 個官方套件)\n編譯為 wasm32-wasip2 -> .cwasm AOT"]
 
     DESKTOP["deskkit-desktop\nWin32 宿主 / Shell COM IFolderView\nUIA Provider / 系統事件自癒\nEDID 拓撲 / 佈局持久化 / Minidump"]
     RENDER["deskkit-render\nDirect2D / DirectWrite / DComp\nIDCompositionSurface / Taffy\n自模糊桌布快取 / 彈簧微動畫"]
@@ -134,11 +134,13 @@ flowchart LR
 - **每小工具隔離儲存**：`%LOCALAPPDATA%\DeskKit\widget-data\<widget-id>\kv.json` 與 `files\`（僅授予 `filesystem = "isolated_data"` 時啟用）。
 - **本機當機診斷**：`%LOCALAPPDATA%\DeskKit\crashes\crash-<unix_secs>.{log,dmp}`（動態載入 `dbghelp.dll` 呼叫 `MiniDumpWriteDump`，預設絕不上傳）。
 - **使用者獨立安裝套件**：`%LOCALAPPDATA%\DeskKit\packages\<widget-id>\`（支援免更新主程式之 SemVer 獨立安裝、升級、防降級與移除）。
+- **官方套件**：主程式旁的 `packages\<widget-id>\`，更新時整個資料夾換新。合併前的舊官方套件若仍留在旁邊，取代它的新套件存在時 `PackageRegistry` 會略過舊的（不刪檔）。
+- **舊小工具的合併**：啟動時由 `deskkit-app` 的 `package_migration` 把舊套件的設定、資料、憑證、版面、情境與提醒換到新套件，先備份到 `%LOCALAPPDATA%\DeskKit\backups\before-widget-merge-<時間>`。
 
 ---
 
 ## 5. CI/CD 與供應鏈守門（`S0-07` / `SC-39`）
 
-- `.github/workflows/ci.yml`（`windows-latest`）：自動執行 `check-all.ps1`（格式、`clippy -D warnings`、全 Workspace 測試含 WARP 離屏渲染與沙盒熔斷測試、全部 21 個小工具 WASM 檢查）、`build-widgets-aot.ps1`（`wasm32-wasip2` + `wgt verify` + `wgt pack-pkg`）、純零 JIT `deskkit-app --no-default-features --dry-run` 冒煙測試與 `cargo-deny`。
+- `.github/workflows/ci.yml`（`windows-latest`）：自動執行 `check-all.ps1`（格式、`clippy -D warnings`、全 Workspace 測試含 WARP 離屏渲染與沙盒熔斷測試、全部 10 個官方小工具 WASM 檢查）、`build-widgets-aot.ps1`（`wasm32-wasip2` + `wgt verify` + `wgt pack-pkg`）、純零 JIT `deskkit-app --no-default-features --dry-run` 冒煙測試與 `cargo-deny`。
 - `deny.toml`：強制授權白名單、拒絕通配符依賴與未知來源、檢查已知資安弱點。
 - `.github/dependabot.yml`：每週自動追蹤 `windows`、`wasmtime`、`wit-bindgen`、`taffy` 與 GitHub Actions 更新。

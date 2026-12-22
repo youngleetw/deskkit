@@ -47,7 +47,7 @@ pub struct SmartStackGroup {
 /// 單一小工具之邏輯網格放置資訊（儲存所屬螢幕與邏輯網格 `(col, row)`，與 DPI 無關）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WidgetPlacement {
-    /// 小工具類型識別鍵（例如 `"widget_system_usage"`）
+    /// 實例鍵（例如 `"com.deskkit.time"`；早期版面為 `"widget_system_usage"`，由套件整併換成新的鍵）
     pub stem: String,
     /// 小工具尺寸
     pub size: WidgetSize,
@@ -158,7 +158,7 @@ pub struct PersistedLayout {
     /// 第一次疊成堆疊時的一次性操作說明是否已顯示過（`FP-69`）
     #[serde(default)]
     pub stack_tip_shown: bool,
-    /// 便條 / 待辦清單持久化項目（供 `widget-notes` 重啟後自動還原）
+    /// 便條 / 待辦清單持久化項目（供待辦小工具重啟後自動還原）
     #[serde(default)]
     pub notes: Vec<String>,
     /// 全域小工具色調自訂（色盤色相、飽和度、著色強度與卡片不透明度）

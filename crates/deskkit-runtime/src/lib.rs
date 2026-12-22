@@ -666,12 +666,15 @@ preferred_interval_ms = 1000
 
     #[test]
     fn end_to_end_aot_cwasm_component_lifecycle_if_built() {
-        let wasm_path =
-            Path::new("../../target/wasm32-wasip2/release-wasm/widget_system_usage.wasm");
+        let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"),
+            std::path::PathBuf::from,
+        );
+        let wasm_path = target.join("wasm32-wasip2/release-wasm/widget_system_monitor.wasm");
         if !wasm_path.is_file() {
             return;
         }
-        let wasm_bytes = std::fs::read(wasm_path).expect("read compiled wasm component");
+        let wasm_bytes = std::fs::read(&wasm_path).expect("read compiled wasm component");
         let host = WasmComponentHost::new(SandboxLimits::default()).expect("component host");
 
         // 1. AOT 預編譯為 .cwasm，再用零 JIT Deserialize 載入

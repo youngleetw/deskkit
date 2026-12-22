@@ -7,7 +7,30 @@
 
 ---
 
-## 總覽矩陣
+## 目前的 10 個官方小工具
+
+官方小工具已由 22 個合併為 10 個，原始碼在 `widgets/`。多數套件以設定 `mode` 切換顯示內容；舊套件的原始碼已移除，
+使用者的設定與資料在啟動時自動換到新套件（對照表：`crates/deskkit-common/src/family/migration.rs`）。
+下方以 `BW-*` 編號的規格沿用合併前的套件 ID，仍是各顯示內容要做到的事；尺寸以這張表為準。
+
+| 小工具 | 套件 ID | 支援尺寸 | 顯示內容（`mode`） | 對應的規格與舊套件 | 實機確認 |
+| :--- | :--- | :--- | :--- | :--- | :---: |
+| **系統監測** | `com.deskkit.system-monitor` | `2×2`, `4×2`, `4×4`, `6×4` | 系統總覽 `overview`<br>處理器 `cpu`<br>記憶體 `memory`<br>顯示卡 `gpu`<br>程式排行 `processes` | `BW-01` system-usage<br>`BW-18` cpu-cores<br>`BW-23` memory<br>`BW-21` gpu-monitor<br>`BW-19` top-processes | `[ ]` 尚未實測 |
+| **磁碟與網路** | `com.deskkit.io-network` | `2×2`, `4×2`, `4×4`, `6×4` | 磁碟活動 `disk-io`<br>儲存空間 `disk-space`<br>網路狀態 `network` | `BW-20` disk-activity<br>`BW-03` storage<br>`BW-02` network-status | `[ ]` 尚未實測 |
+| **電力與裝置** | `com.deskkit.power` | `2×2`, `4×2`, `4×4`, `6×4` | 裝置電量 `multi-device`<br>單一裝置 `single-device` | `BW-04a`／`BW-04b` battery<br>device-battery | `[ ]` 尚未實測 |
+| **日期與時間** | `com.deskkit.time` | `2×2`, `4×2`, `4×4`, `6×4` | 行事曆 `calendar`<br>時鐘 `clock`<br>倒數日 `countdown`<br>時間進度 `progress` | `BW-11` calendar<br>`BW-05` clock<br>`BW-24` countdown<br>`BW-25` time-progress | `[ ]` 尚未實測 |
+| **專注與待辦** | `com.deskkit.focus` | `2×2`, `4×2`, `4×4`, `6×4` | 待辦 `todo`<br>番茄鐘 `pomodoro` | `BW-08` notes-todo<br>`BW-09` pomodoro | `[ ]` 尚未實測 |
+| **媒體與音效** | `com.deskkit.media` | `2×2`, `4×2`, `4×4`, `6×4` | 正在播放 `now-playing`<br>音量 `volume-mixer` | `BW-06` media-player<br>`BW-13`／`BW-14` quick-actions | `[ ]` 尚未實測 |
+| **天氣預報** | `com.deskkit.weather` | `2×2`, `4×2`, `4×4`, `6×4` | — | `BW-07`（ID 不變） | `[ ]` 尚未實測 |
+| **股市資訊** | `com.deskkit.stocks` | `2×2`, `4×2`, `4×4`, `6×4` | — | `BW-22`（ID 不變） | `[ ]` 尚未實測 |
+| **AI 使用量** | `com.deskkit.ai-usage` | `2×2`, `4×2`, `4×4`, `6×4` | — | ID 不變 | `[ ]` 尚未實測 |
+| **啟動器** | `com.deskkit.launcher` | `2×2`, `4×2`, `4×4` | — | `BW-10`（ID 不變） | `[ ]` 尚未實測 |
+
+「尚未實測」：已通過單元測試與沙盒載入檢查，還沒有在真實桌面上逐項操作；行事曆、待辦與 AI 使用量也沒有以真實帳號登入驗證。
+
+---
+
+## 總覽矩陣（合併前的規格編號）
 
 | 編號 | 小工具名稱 | 套件 ID | 優先級 | 目標階段 | 支援尺寸 | 需管理員權限 | 確認狀態 |
 | :--- | :--- | :--- | :---: | :---: | :--- | :---: | :---: |
@@ -99,7 +122,7 @@
 
 ### `BW-06` ~ `BW-10`（P1 — v1.0 正式版基礎體驗小工具）
 - `BW-06` **媒體正在播放（SMTC）**：`2×2` / `4×2`，使用 `Image` 顯示專輯封面與 `Button` 控制上一首/播放暫停/下一首，無縫連動 Spotify / Apple Music / Chrome / Edge。
-- `BW-07` **天氣**：`2×2` / `4×2` / `4×4`，透過宿主白名單 `http-fetch` 代理查詢（如 Open-Meteo），本機快取 15–30 分鐘，手動搜尋城市優先。
+- `BW-07` **天氣**：`2×2` / `4×2` / `4×4` / `6×4`（`2×2` 以外都顯示今天的降雨機率，未知時顯示「--」），透過宿主白名單 `http-fetch` 代理查詢（如 Open-Meteo），本機快取 15–30 分鐘，手動搜尋城市優先。
 - `BW-08` **快速便條 / 待辦清單**：`2×2` / `4×2` / `4×4`，桌面直接打勾完成；新增/編輯文字時彈出**Windows 標準控制項迷你輸入視窗**（完整支援中文輸入法、選取與螢幕閱讀器，送出即關閉）。
   - **Wave 7 對話框重新設計**：輸入對話框改以自繪（owner-draw）方式實作，配色與小工具主題同步（淺色／深色玻璃表面、`Segoe UI` + ClearType 文字）、圓角面板與強調色按鈕（Hover／Pressed 態），取代舊版樸素系統樣式。
   - **Wave 7 雲端同步**：
@@ -232,22 +255,22 @@
 
 ### AI 使用量（`com.deskkit.ai-usage`）— 一律登入後顯示官方用量（2026-12-11 改版，`0.1.0` 起；2026-12-19 改為預設瀏覽器 OAuth，並新增 Gemini 與 OpenRouter；`0.6.0` 大尺寸同時顯示三個帳號）
 - **唯一資料來源是官方登入**：已移除全部手動輸入的用量數值（`*_session` / `*_weekly` / `reset_hours`，含原本的示意預設值）、「同步本機 CodexBar / ai-usage.json」與「重置本週期」動作、`account_sync` 開關，以及宿主端讀取本機 JSON／CodexBar 檔的 `ai/sync`。舊設定檔殘留的這些鍵值會被忽略。
-- **卡面內容**：每個服務顯示官方視窗的**已用量、剩餘量與重置倒數**（多數服務為 5 小時與每週兩個視窗；OpenRouter 只有點數額度一種指標，每週顯示「—」，標籤為「額度」）。大數字可選剩餘或已用，另一個以小字並列。所有數字與重置時間都來自官方回應；官方沒有回報的欄位顯示「—」或「重置時間未提供」，不以固定週期推估。
-- **尺寸與多帳號版面（`0.6.0` 起）**：`4×2`、`4×4` 與 `6×4` 一次顯示最多 3 個有資料的已登入服務（`MAX_ACCOUNTS = 3`，有資料者在前、依 `show_*` 設定順序）——`4×2` 與 `6×4` 為並列欄、`4×4` 為垂直堆疊組；`2×2` 維持單帳號聚焦與「切換服務」按鈕（`ai_display` 設定）。宿主每次喚醒推送全部四個供應商的狀態，小工具自行挑選顯示哪些。
-- **未登入時不顯示任何數字**：卡面顯示「尚未登入」與「登入 Codex／登入 Claude／登入 Gemini／登入 OpenRouter」按鈕（設定頁也有相同動作）。其他狀態：同步中、無法取得用量（附「重試」）；更新失敗時保留上一次的官方數值並標示「無法更新，為上次結果」。宿主狀態只有「同步成功」與「同步失敗」兩種。
+- **卡面內容**：每個服務一個區塊，每項額度一條進度條與一個百分比，可選「剩餘」（預設）或「已用」，附重置倒數；有群組額度的服務分開列出。沒有上限的服務（Kilo Code、Hugging Face、Poe）只顯示餘額。所有數字與重置時間都來自官方回應，官方沒有回報的不顯示、不推估。
+- **尺寸與多帳號版面**：只列出已連結的服務。`2×2` 一次一個服務，用「切換」換下一個；`4×2` 四個以內完整顯示，更多時改為精簡列並分頁；`4×4` 最多 8 個、`6×4` 分成兩欄最多 10 個，放不下時按「下一頁」。服務清單、順序、名稱與顏色取自 `crates/deskkit-common/src/ai_providers.rs`。
+- **沒有資料時不顯示任何數字**：沒有連結帳號時顯示「請登入帳號」與「新增帳號」按鈕（開啟設定頁的「帳號」清單）；其他狀態是「更新中…」「無資料」「無法取得用量」（後兩者附「重試」）。更新失敗時保留上一次的官方數值並標示「上次結果」。
 - **支援的服務**：ChatGPT / Codex、Claude、Gemini（Antigravity OAuth）與 OpenRouter（登入取得 API 權杖，永不逾期、不需刷新）。另有 Kimi Code、OpenCode Go、Mistral、MiniMax、Kilo Code，以及編譯時提供用戶端識別碼才開放的 Hugging Face 與 Poe（皆尚未以真實帳號驗證）。Copilot 的公開 API 沒有額度上限、Grok 的用量服務只接受官方程式的標頭，兩者都不提供登入。
 - **運作方式**：宿主定期（預設 15 分鐘、最低 10 分鐘；宿主端另有一分鐘下限）直接在宿主程序中向各供應商的用量端點取得額度，寫入 `%LOCALAPPDATA%\DeskKit\ai-usage.json`，再以 `ai_live_state` 回寫小工具。登入時宿主開啟**預設瀏覽器**完成 OAuth（PKCE S256），本機迴路接聽埠接收回呼（Codex `http://127.0.0.1:<port>/auth/callback`、Claude `http://localhost:<port>/callback`、Gemini `http://127.0.0.1:<port>/oauth2callback`、OpenRouter `http://127.0.0.1:<port>/callback`），等待上限 600 秒（與官方 Codex CLI 一致）；登入成功後立即抓取一次。**啟用此小工具即會產生對官方網站的網路呼叫，且本機會保存登入權杖。**
 - **無 WebView**：登入與抓取都在宿主程序中完成，全程式庫沒有任何 WebView 元件（原本的 `deskkit-login.exe` 輔助程式已刪除）。
 - **安全設計**：
-  - 權杖以 DPAPI 加密後存在 `%LOCALAPPDATA%\DeskKit\secrets`（`ai-codex`、`ai-claude`、`ai-gemini`、`ai-openrouter`、`ai-host-id`）；不寫入任何記錄檔。小工具沙盒只收到狀態、百分比與時間。
+  - 權杖以 DPAPI 加密後存在 `%LOCALAPPDATA%\DeskKit\secrets`（每個服務一個 `ai-<識別碼>`，另有安裝識別碼 `ai-host-id`）；登出時連同小工具整併備份裡的副本一起刪除；不寫入任何記錄檔。小工具沙盒只收到狀態、百分比與時間。
   - 回呼接聽只讀請求行、只受理 `state` 相符的請求；授權碼換權杖與刷新都只在宿主內進行，權杖不經過小工具。
   - 只有 `com.deskkit.ai-usage` 且其 Manifest 宣告 `ai.usage` 權限時可以發出 `ai/login`、`ai/logout`、`ai/fetch` 宿主動作；同一時間只允許一個帳號工作。
-  - Claude 與 Google Antigravity 每次登入前都先顯示風險說明，使用者選擇「繼續」才會開啟瀏覽器；卡片上的按鈕會改為開啟設定頁並顯示同一段說明（關卡在 `ai_login::handle`，小工具的動作不能略過）。
+  - ChatGPT／Codex、Claude、Google Antigravity、Kimi Code、OpenCode、Mistral、MiniMax 與 Poe 每次登入前都先顯示說明，使用者選擇「繼續」才會開啟瀏覽器；卡片上的按鈕會改為開啟設定頁並顯示同一段說明（關卡在 `ai_login::handle`，小工具的動作不能略過）。
   - Codex 登出時盡力向官方撤銷端點作廢刷新權杖（網路失敗不影響本機登出）。
 - **已知限制與風險**：
   - 各家訂閱額度沒有公開 API；這裡使用的是各網站的**內部端點**（chatgpt.com `/backend-api/wham/usage`、api.anthropic.com `/api/oauth/usage`、Gemini Antigravity 的 `cloudcode-pa.googleapis.com`／`daily-cloudcode-pa.googleapis.com`），欄位形狀為假設，**未經真實帳號驗證**，可能隨時失效，也可能違反供應商的服務條款。只有 OpenRouter 用官方公開 API（`openrouter.ai/api/v1/credits`，備援 `/api/v1/key`）。端點與欄位路徑集中在 `crates/deskkit-connect/src/ai_login.rs`。端點若與假設不符，卡面會顯示「無法取得用量」而沒有任何替代數值。
   - Codex 以 SIWC 動態用戶端登入後，將 SIWC 權杖用於第一方用量端點（`ChatGPT-Account-Id` 取自 ID 權杖載荷；JWT 只解碼、不驗章）——此組合未經官方文件保證。
   - 使用預設瀏覽器登入：授權流程、帳號切換與企業 SSO 都由瀏覽器處理，本機不再維護登入 cookie 或 profile。
-- **使用步驟**：啟用小工具 → 按卡面上的「登入 …」→ 預設瀏覽器開啟官方授權頁 → 授權後自動回到 DeskKit → 卡面顯示官方用量。「登出」刪除本機權杖（Codex 另盡力撤銷）。
+- **使用步驟**：啟用小工具 → 按卡面上的「新增帳號」並選擇服務（部分服務先顯示說明）→ 預設瀏覽器開啟官方授權頁 → 授權後自動回到 DeskKit → 卡面顯示官方用量。「登出」刪除本機權杖（Codex 另盡力撤銷）。
 - **確認項目**：`[ ]` 已實作、**未以真實帳號實機驗證**。已驗證：宿主 `ai_login` 20 項單元測試（動作解析與權限、回呼判定、用量解析、授權網址參數、權杖序列化、無憑證時的端到端同步）、小工具單元測試、四種尺寸 × 已登入／未登入的離屏渲染與版面稽核（示意資料，含 `0.6.0` 三帳號並列／堆疊版面）。未驗證：真實登入後端點的實際回應與欄位解析、預設瀏覽器回呼的完整流程
 

@@ -8,7 +8,8 @@ DeskKit 的每個小工具都是一個獨立套件：一個資料夾，裡面有
 這份文件帶你從零做出一個小工具並分享給別人，後半是開發守則。API 與欄位的完整參考在 [SDK 使用說明](./SDK_GUIDE.md)。
 
 > 現況（2026-12-11）：SDK 尚未發佈到 crates.io，開發時需要一份 DeskKit 原始碼；套件沒有數位簽章與市集；
-> 第三方小工具還不能連網。介面版本為 `deskkit:widget@0.6.0`，在凍結 1.0 之前可能調整（舊套件未填 `wit_version` 時以 0.2.0 的相容路徑載入）。
+> 第三方小工具還不能連網。介面版本為 `deskkit:widget@0.6.0`，在凍結 1.0 之前可能調整。
+> 以 0.5.0 或更早版本建置的小工具（含未填 `wit_version` 的套件，視為 0.2.0）不會載入，必須重新建置，見 [升級說明](./SDK_GUIDE.md#從-wit-05-升級到-06)。
 
 ## 1. 準備環境
 
@@ -92,8 +93,9 @@ deskkit_sdk::export_widget!(Hello);
 3. **畫面長怎樣**：`on_render` 回傳一棵 `UiNode` 樹（`VStack`、`HStack`、`Text`、`RingGauge`、`ProgressBar`、`Sparkline`、`Button`…），
    每個尺寸各寫一種版面。
 
-各自的寫法、所有節點與欄位見 [SDK 使用說明](./SDK_GUIDE.md)。想看完整的例子，`widgets/` 目錄下的 21 個官方小工具都是用同一套 SDK 寫的：
-`widget-countdown`、`widget-time-progress` 適合入門（只用時間），`widget-memory`、`widget-system-usage` 示範遙測資料。
+各自的寫法、所有節點與欄位見 [SDK 使用說明](./SDK_GUIDE.md)。想看完整的例子，`widgets/` 目錄下的 10 個官方小工具都是用同一套 SDK 寫的：
+`widget-launcher` 適合入門（單一畫面、不用遙測），`widget-power` 示範遙測資料與兩種模式，
+`widget-time` 示範多種模式與定點喚醒。
 
 ## 4. 檢查
 

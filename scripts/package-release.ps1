@@ -55,7 +55,19 @@ try {
     }
     $packageDirs = @(Get-ChildItem -Directory $packages -ErrorAction SilentlyContinue |
             Where-Object { (Test-Path (Join-Path $_.FullName "manifest.toml")) -and (Test-Path (Join-Path $_.FullName "widget.cwasm")) })
-    if ($packageDirs.Count -eq 0) { throw "$packages 內沒有任何小工具套件" }
+    # 只發行原始碼裡還有的官方小工具，而且一個都不能少：target\packages 可能留有以前建置的舊套件或
+    # 開發用的第三方套件，不可跟著打包
+    $officialIds = @(Get-ChildItem -Path (Join-Path $repoRoot "widgets\*\manifest.toml") | ForEach-Object {
+            $idLine = Select-String -LiteralPath $_.FullName -Pattern '^\s*id\s*=\s*"([^"]+)"' | Select-Object -First 1
+            if (-not $idLine) { throw "$($_.FullName) 找不到 widget id" }
+            $idLine.Matches[0].Groups[1].Value
+        })
+    if ($officialIds.Count -eq 0) { throw "$repoRoot\widgets 內沒有任何官方小工具" }
+    $skippedDirs = @($packageDirs | Where-Object { $officialIds -notcontains $_.Name })
+    foreach ($dir in $skippedDirs) { Write-Warning "不打包 $($dir.Name)：不是目前的官方小工具" }
+    $packageDirs = @($packageDirs | Where-Object { $officialIds -contains $_.Name })
+    $missingIds = @($officialIds | Where-Object { @($packageDirs | ForEach-Object { $_.Name }) -notcontains $_ })
+    if ($missingIds.Count -gt 0) { throw "$packages 內缺少 $($missingIds -join '、')，請先建置（不要加 -SkipBuild）" }
 
     # 發行的主程式必須是 Windows（GUI）子系統，並內嵌圖示、版本資訊與應用程式資訊清單（見 crates\deskkit-app\build.rs）
     $appExe = Join-Path $release "deskkit-app.exe"

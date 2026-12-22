@@ -458,7 +458,7 @@ id = "com.example.hello"              # 反向網域格式，只能用小寫英�
 name = "Hello 小工具"                  # 顯示名稱，最多 64 字元
 version = "0.1.0"                     # SemVer；升級時必須提高
 min_host_version = "0.1.0"            # 需要的最低 DeskKit 版本；比目前主程式新時，安裝與載入都會被拒絕
-wit_version = "0.6.0"                 # 編譯時使用的 deskkit:widget 介面版本（wit/widget.wit）；省略時視為 0.2.0（舊套件相容路徑），宿主現行版本為 0.6.0
+wit_version = "0.6.0"                 # 編譯時使用的 deskkit:widget 介面版本（wit/widget.wit）；省略時視為 0.2.0，目前的宿主（0.6.0）會拒絕載入
 sizes = ["small_2x2", "medium_4x2"]   # small_2x2 / medium_4x2 / large_4x4 / xlarge_6x4
 default_size = "small_2x2"            # 必須在 sizes 內
 description = "一句話說明"             # 顯示在管理中心，最多 200 字元
@@ -602,6 +602,18 @@ visible_when = { key = "mode", any_of = ["disk-io", "all"] }
 介面版本相容規則：主版號相同；`0.x` 期間次版號也必須相同；且小工具的版本不能比主程式的介面版本新。
 `min_host_version` 只比較 `主.次.修`（忽略 `-beta` 等預先發行標記）。
 
+### 從 WIT 0.5 升級到 0.6
+
+以 0.5.0 或更早版本建置的小工具，新版 DeskKit 會拒絕安裝與載入，並說明需要重新建置。
+
+1. 更新 DeskKit 原始碼（`crates/deskkit-sdk` 與 `wit/widget.wit`），`wgt.exe` 也換成同一版。
+2. `manifest.toml` 改成 `wit_version = "0.6.0"`，`min_host_version` 改成你測試過、支援 WIT 0.6 的 DeskKit 版本，並提高 `version`。
+3. 自行建立 `StyleProps` 或 `FlatUiNode` 的程式要補上新欄位：`width_dip`、`min_width_dip`、`max_width_dip` 填 `None`，
+   `flex_basis_zero` 填 `false`，效果與以前相同。只用 `UiNode` 的程式不必改。
+4. 重新執行 `wgt build`，再以 `--dry-run` 與 `--audit-layout` 檢查每個尺寸。
+
+0.6 新增：固定與限制欄寬（見第 4 節「寬度」），以及分類用的語意色 `Coral` 與 `Teal`。
+
 安裝第三方套件時，管理中心會在視窗內的同意面板列出名稱、版本、作者（標示「作者為自行填寫、未經驗證」）、來源資料夾，
 以及每項權限的白話說明（原始識別字以次要文字顯示）；升級時顯示「取代 vA → vB」並標出新增的權限。按鈕為左「取消」、右「安裝」，預設按鈕是「取消」（Enter 與 Esc 都是取消），
 要按「安裝」才會開始。`wgt install` 在終端機輸出同一份內容。
@@ -637,7 +649,7 @@ visible_when = { key = "mode", any_of = ["disk-io", "all"] }
 | `host_request_wakeup` | 最短 100 ms、最長 60 秒後 | 夾到範圍內 |
 | 專屬資料夾 | 4 MiB | 寫入失敗 |
 
-官方 21 個小工具實測（`--dry-run` 每個尺寸 × 深／淺／高對比各 12 輪）：`on_render` 最多 112 個節點（行事曆）、
+合併為 10 個之前的 21 個官方小工具實測（`--dry-run` 每個尺寸 × 深／淺／高對比各 12 輪）：`on_render` 最多 112 個節點（行事曆）、
 文字最多 2206 位元組、最長單一字串 63 位元組；`on_render` 最慢 0.87 ms（debug 建置），遠低於上述上限。
 發佈前請以 `deskkit-app --dry-run --packages-dir <目錄>` 檢查自己的小工具：每個小工具會列出一行 `[TIMING]`，
 有失敗時加上 `FAULTS n`。
