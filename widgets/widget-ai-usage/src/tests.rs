@@ -44,7 +44,7 @@ fn flat_for(w: &AiUsageWidget, size: WidgetSize) -> Vec<FlatUiNode> {
 fn texts(flat: &[FlatUiNode]) -> Vec<String> {
     flat.iter()
         .filter_map(|n| match &n.kind {
-            FlatNodeKind::Text { content, .. } => Some(content.replace('\u{2009}', " ")),
+            FlatNodeKind::Text { content, .. } => Some(content.replace('\u{200a}', " ")),
             _ => None,
         })
         .collect()
@@ -406,34 +406,33 @@ fn services_without_a_result_share_one_quiet_row() {
         )
     };
     for (host, claude, openrouter, name, state) in [
-        (
-            "failed",
-            "error",
-            "signed_out",
-            "Claude 訂閱",
-            "無法取得用量",
-        ),
+        ("failed", "error", "signed_out", "Claude", "無法取得用量"),
         (
             "failed",
             "error",
             "error",
-            "Claude、OpenRouter",
+            "Claude 訂閱,OpenRouter",
             "無法取得用量",
         ),
         (
             "syncing",
             "unknown",
             "unknown",
-            "Claude、OpenRouter",
+            "Claude 訂閱,OpenRouter",
             "更新中…",
         ),
-        ("ok", "unknown", "signed_out", "Claude 訂閱", "無資料"),
-        ("ok", "error", "unknown", "Claude、OpenRouter", "無資料"),
+        ("ok", "unknown", "signed_out", "Claude", "無資料"),
+        ("ok", "error", "unknown", "Claude 訂閱,OpenRouter", "無資料"),
     ] {
         let w = widget(&wire(host, claude, openrouter));
         for size in &ALL_SIZES[1..] {
             let flat = flat_for(&w, *size);
-            assert!(has_text(&flat, name), "{size:?} {:?}", texts(&flat));
+            // 只有一個服務時寫出名稱；多個時只有圖示，名稱留給朗讀
+            let spoken: Vec<&str> = flat
+                .iter()
+                .filter_map(|n| n.accessible_label.as_deref())
+                .collect();
+            assert!(name.split(',').all(|n| spoken.contains(&n)), "{spoken:?}");
             assert_eq!(count(&flat, state), 1, "{size:?}");
             assert_eq!(bars(&flat).len(), 1);
         }
@@ -460,12 +459,7 @@ fn nothing_is_dropped_without_saying_so() {
         ),
         (
             WidgetSize::XLarge6x4,
-            [
-                "Google Antigravity",
-                "Claude 訂閱",
-                "ChatGPT / Codex",
-                "OpenRouter",
-            ],
+            ["Antigravity", "Claude", "ChatGPT", "OpenRouter"],
         ),
     ] {
         let flat = flat_for(&w, size);

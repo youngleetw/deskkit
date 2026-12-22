@@ -230,41 +230,35 @@ impl Widget for AiUsageWidget {
     /// 另外把每項額度整理成一句完整的朗讀文字。
     fn on_render_flat(&self, ctx: &FrameContext) -> Vec<FlatUiNode> {
         let mut flat = self.on_render(ctx).to_flat_nodes();
-        let has_spacer = |id: u32| {
-            flat.iter()
-                .any(|c| c.parent == Some(id) && matches!(c.kind, FlatNodeKind::Spacer))
-        };
-        let columns_row = |id: u32| {
-            let mut children = flat
-                .iter()
-                .filter(|c| c.parent == Some(id))
-                .filter(|c| !matches!(c.kind, FlatNodeKind::Divider { .. }))
-                .peekable();
-            children.peek().is_some()
-                && children.all(|c| matches!(c.kind, FlatNodeKind::VStack) && has_spacer(c.id))
-        };
-        let fixed: Vec<u32> = flat
-            .iter()
-            .filter(|n| match n.kind {
-                // 橫列中的直欄用 `flex_grow` 分配寬度，不能清掉
-                FlatNodeKind::VStack => {
-                    !has_spacer(n.id)
-                        && flat.iter().any(|p| {
-                            Some(p.id) == n.parent && matches!(p.kind, FlatNodeKind::VStack)
-                        })
-                }
-                FlatNodeKind::HStack => {
-                    !columns_row(n.id)
-                        && flat.iter().any(|p| {
-                            Some(p.id) == n.parent && matches!(p.kind, FlatNodeKind::VStack)
-                        })
-                }
+        // 節點依前序排列，編號就是索引：各走訪一次即可（沙盒的運算量有上限）
+        let parent_of = |node: &FlatUiNode| node.parent.and_then(|id| usize::try_from(id).ok());
+        let mut has_spacer = vec![false; flat.len()];
+        for node in &flat {
+            if let (FlatNodeKind::Spacer, Some(parent)) = (&node.kind, parent_of(node)) {
+                has_spacer[parent] = true;
+            }
+        }
+        let mut only_columns = vec![true; flat.len()];
+        for (at, node) in flat.iter().enumerate() {
+            let column = matches!(node.kind, FlatNodeKind::VStack) && has_spacer[at];
+            if let (false, Some(parent)) = (column, parent_of(node))
+                && !matches!(node.kind, FlatNodeKind::Divider { .. })
+            {
+                only_columns[parent] = false;
+            }
+        }
+        for at in 0..flat.len() {
+            // 橫列中的直欄用 `flex_grow` 分配寬度，不能清掉
+            let in_column = parent_of(&flat[at])
+                .is_some_and(|parent| matches!(flat[parent].kind, FlatNodeKind::VStack));
+            let fixed = match flat[at].kind {
+                FlatNodeKind::VStack => !has_spacer[at],
+                FlatNodeKind::HStack => !only_columns[at],
                 _ => false,
-            })
-            .map(|n| n.id)
-            .collect();
-        for node in flat.iter_mut().filter(|n| fixed.contains(&n.id)) {
-            node.style.flex_grow = 0.0;
+            };
+            if in_column && fixed {
+                flat[at].style.flex_grow = 0.0;
+            }
         }
         view::describe(&mut flat);
         flat

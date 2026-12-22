@@ -5,7 +5,7 @@
 
 use deskkit_sdk::time::LocalDateTime;
 use deskkit_sdk::{
-    CARD_GAP_COMPACT_DIP, CARD_GAP_DIP, CARD_GAP_TIGHT_DIP, CARD_PADDING_DIP, FONT_BODY_MIN_DIP,
+    CARD_GAP_COMPACT_DIP, CARD_GAP_DIP, CARD_GAP_TIGHT_DIP, FONT_BODY_MIN_DIP,
     FONT_CAPTION_MIN_DIP, FONT_SECONDARY_MIN_DIP, FlatNodeKind, FlatUiNode, SemanticColor, UiNode,
     WidgetSize,
 };
@@ -54,10 +54,12 @@ pub struct View<'a> {
     pub tz_offset_min: Option<i32>,
 }
 
-/// 4×4 的外距 (DIP)：比其他尺寸少一階，四個服務與所有重置倒數才放得下。
-const LARGE_PADDING: f32 = 12.0;
+/// 卡片外距 (DIP)：比一般小工具少一階，四個服務與名稱較長的兩欄額度才放得下。
+const PADDING: f32 = 12.0;
 /// 同一服務的兩欄額度之間 (DIP)。
 const CELL_GAP: f32 = 12.0;
+/// 差幾 DIP 才放得下兩欄時改用的間距。
+const CELL_GAP_TIGHT: f32 = 8.0;
 /// 6×4 左右兩欄之間 (DIP)，中間有一條垂直分隔線。
 const COLUMN_GAP: f32 = 16.0;
 /// 進度條佔用的高度 (DIP)：由 `RangeBar` 節點決定。
@@ -65,30 +67,31 @@ const BAR: f32 = 10.0;
 /// 安靜列與頁尾的高度 (DIP)：由按鈕的最小高度決定。
 const ROW: f32 = 24.0;
 /// 區塊、分隔線與彈性間隔之間的距離 (DIP)。
-const STACK_GAP: f32 = 1.5;
+const STACK_GAP: f32 = 1.0;
 /// 兩個區塊之間至少佔用的高度：四段 [`STACK_GAP`] 加分隔線。
 const SEPARATOR: f32 = STACK_GAP * 4.0 + 1.0;
 /// 4×2 精簡列的名稱欄寬度 (DIP)：圖示加「Antigravity」。
-const COMPACT_NAME_WIDTH: f32 = 88.0;
+const COMPACT_NAME_WIDTH: f32 = 92.0;
 /// 一行文字的估計高度。
 fn line(size: f32) -> f32 {
-    size * 1.36
+    // 每行各自進位，另加字型後援造成的差距
+    (size * 1.36).ceil() + 1.0
 }
 
-/// 一段文字的估計寬度：漢字與全形符號一個字寬，其餘取平均。
-fn text_width(text: &str, size: f32) -> f32 {
-    let ems: f32 = text
-        .chars()
+/// 一段文字的估計寬度，以字級為單位：漢字與全形符號一個字寬，其餘取平均。
+fn text_ems(text: &str) -> f32 {
+    text.chars()
         .map(|c| match c {
             c if c >= '\u{2e80}' => 1.0,
-            '\u{2009}' | '·' => 0.2,
+            '\u{200a}' | '·' => 0.2,
             ' ' => 0.26,
             '/' => 0.36,
-            '%' => 0.8,
-            _ => 0.54,
+            '%' => 0.85,
+            'f' | 'i' | 'j' | 'l' | 'r' | 't' | 'I' | '-' | '.' => 0.32,
+            'A'..='Z' => 0.66,
+            _ => 0.56,
         })
-        .sum();
-    ems * size
+        .sum()
 }
 
 /// 一組字級。
@@ -99,27 +102,35 @@ struct Scale {
     label: f32,
     value: f32,
     note: f32,
+    /// 名稱列與各列額度之間
+    gap: f32,
 }
 
 impl Scale {
-    const HERO: Self = Self::new(22.0, 15.0, 13.0, 30.0, 13.0);
-    const LARGE: Self = Self::new(22.0, 15.0, 13.0, 20.0, 12.0);
-    const MEDIUM: Self = Self::new(20.0, 14.0, 12.0, 15.0, 12.0);
+    const HERO: Self = Self::new(22.0, 15.0, 13.0, 30.0, 13.0, 6.0);
+    const LARGE: Self = Self::new(22.0, 15.0, 13.0, 20.0, 12.0, 6.0);
+    const MEDIUM: Self = Self::new(20.0, 14.0, 12.0, 15.0, 12.0, 5.0);
+    const ROOMY: Self = Self {
+        gap: 4.0,
+        ..Self::NORMAL
+    };
     const NORMAL: Self = Self::new(
         18.0,
         FONT_BODY_MIN_DIP,
         FONT_CAPTION_MIN_DIP,
-        12.5,
+        FONT_SECONDARY_MIN_DIP,
         FONT_CAPTION_MIN_DIP,
+        0.0,
     );
 
-    const fn new(icon: f32, title: f32, label: f32, value: f32, note: f32) -> Self {
+    const fn new(icon: f32, title: f32, label: f32, value: f32, note: f32, gap: f32) -> Self {
         Self {
             icon,
             title,
             label,
             value,
             note,
+            gap,
         }
     }
 
@@ -138,6 +149,32 @@ struct Section<'a> {
     provider: Provider,
     usage: &'a ProviderUsage,
     stale: bool,
+    /// 最長的額度名稱與百分比文字（以字級為單位的寬度）
+    label_ems: f32,
+    value_ems: f32,
+}
+
+impl<'a> Section<'a> {
+    fn new(provider: Provider, usage: &'a ProviderUsage, stale: bool, mode: MetricMode) -> Self {
+        let (mut label_ems, mut value_ems) = (0.0_f32, 0.0_f32);
+        for quota in &usage.quotas {
+            let (pct, _) = mode.metric(quota.used_pct, provider.color);
+            let digits = match pct {
+                100.. => 3.0,
+                10.. => 2.0,
+                _ => 1.0,
+            };
+            label_ems = label_ems.max(text_ems(&quota_label(quota)));
+            value_ems = value_ems.max(text_ems(mode.word()) + text_ems(" %") + digits * 0.56);
+        }
+        Self {
+            provider,
+            usage,
+            stale,
+            label_ems,
+            value_ems,
+        }
+    }
 }
 
 /// 一列額度（一項或等寬兩項）。
@@ -158,29 +195,27 @@ impl Row<'_> {
 #[derive(Debug, Clone)]
 struct Block<'a> {
     section: Section<'a>,
+    width: f32,
     /// 每列幾項
     per_row: usize,
+    /// 兩欄之間的距離
+    cell_gap: f32,
     rows: Vec<Row<'a>>,
 }
 
 impl<'a> Block<'a> {
-    fn new(section: Section<'a>, width: f32, scale: Scale, mode: MetricMode) -> Self {
-        let cell = (width - CELL_GAP) / 2.0;
-        let fits = |q: &Quota| {
-            let (pct, _) = mode.metric(q.used_pct, section.provider.color);
-            let value = format!("{} {pct}%", mode.word());
-            let label = text_width(&quota_label(q), scale.label);
-            label + CARD_GAP_TIGHT_DIP + text_width(&value, scale.value) <= cell
-        };
+    fn new(section: Section<'a>, width: f32, scale: Scale) -> Self {
+        let needed =
+            section.label_ems * scale.label + CARD_GAP_TIGHT_DIP + section.value_ems * scale.value;
         // 有一項放不進半寬，整個服務就改為一列一項，各列對齊
-        let per_row = if section.usage.quotas.iter().all(fits) {
-            2
-        } else {
-            1
-        };
+        let cell_gap = [CELL_GAP, CELL_GAP_TIGHT]
+            .into_iter()
+            .find(|gap| needed <= (width - gap) / 2.0);
         let mut block = Self {
             section,
-            per_row,
+            width,
+            per_row: if cell_gap.is_some() { 2 } else { 1 },
+            cell_gap: cell_gap.unwrap_or(CELL_GAP),
             rows: Vec::new(),
         };
         block.arrange(section.usage.quotas.iter().collect());
@@ -205,7 +240,7 @@ impl<'a> Block<'a> {
         let rows: f32 = self
             .rows
             .iter()
-            .map(|row| scale.row() + if row.notes { line(scale.note) } else { 0.0 })
+            .map(|row| scale.gap + scale.row() + if row.notes { line(scale.note) } else { 0.0 })
             .sum();
         scale.head() + rows
     }
@@ -234,18 +269,12 @@ struct Column<'a> {
 }
 
 impl<'a> Column<'a> {
-    fn new(
-        sections: &[Section<'a>],
-        quiet: bool,
-        width: f32,
-        scale: Scale,
-        mode: MetricMode,
-    ) -> Self {
+    fn new(sections: &[Section<'a>], quiet: bool, width: f32, scale: Scale) -> Self {
         Self {
             scale,
             blocks: sections
                 .iter()
-                .map(|s| Block::new(*s, width, scale, mode))
+                .map(|s| Block::new(*s, width, scale))
                 .collect(),
             quiet,
             hidden: 0,
@@ -274,7 +303,16 @@ impl<'a> Column<'a> {
                 })
                 .max();
             if let Some((r, b)) = deepest {
-                self.blocks[b].rows[r].notes = false;
+                let rows = &mut self.blocks[b].rows;
+                // 一列一項時全部一起省略，不留下只有第一項有倒數
+                let from = if rows.iter().all(|row| row.quotas.len() == 1) {
+                    0
+                } else {
+                    r
+                };
+                for row in &mut rows[from..] {
+                    row.notes = false;
+                }
                 continue;
             }
             let longest = (0..self.blocks.len())
@@ -299,8 +337,8 @@ fn quota_label(quota: &Quota) -> String {
         ("", window) => window.label(),
         // 官方沒有說明時段：只寫群組
         (group, Window::Unknown) => group.to_string(),
-        // 窄空白：半寬欄才放得下「Claude/GPT · 5 小時」
-        (group, window) => format!("{group}\u{2009}·\u{2009}{}", window.label()),
+        // 極窄空白：半寬欄才放得下「Claude/GPT · 5 小時」
+        (group, window) => format!("{group}\u{200a}·\u{200a}{}", window.label()),
     }
 }
 
@@ -315,6 +353,8 @@ pub fn reset_phrase(reset_s: Option<u64>, now_ms: u64) -> Option<String> {
     );
     Some(if remain == 0 {
         "即將重置".to_string()
+    } else if days > 0 && hours == 0 {
+        format!("{days} 天後重置")
     } else if days > 0 {
         format!("{days} 天 {hours} 小時後重置")
     } else if hours > 0 {
@@ -475,7 +515,6 @@ const fn state_message(shown: Shown<'_>) -> (&'static str, &'static str) {
 /// 沒有啟用任何服務時的卡面。
 pub fn empty_card() -> UiNode {
     card(
-        CARD_PADDING_DIP,
         CARD_GAP_TIGHT_DIP,
         vec![
             text(OVERVIEW_TITLE, 13.0, 600, SemanticColor::Secondary, true),
@@ -491,11 +530,9 @@ impl<'a> View<'a> {
     fn sections(&self, data: &[usize]) -> Vec<Section<'a>> {
         data.iter()
             .filter_map(|&idx| match self.usage.shown(idx) {
-                Shown::Data { usage, stale } => Some(Section {
-                    provider: PROVIDERS[idx],
-                    usage,
-                    stale,
-                }),
+                Shown::Data { usage, stale } => {
+                    Some(Section::new(PROVIDERS[idx], usage, stale, self.mode))
+                }
                 _ => None,
             })
             .collect()
@@ -530,7 +567,7 @@ impl<'a> View<'a> {
         let (pct, color) = self.mode.metric(quota.used_pct, provider.color);
         let mut children = vec![
             hstack(
-                CARD_GAP_TIGHT_DIP,
+                CARD_GAP_TIGHT_DIP / 2.0,
                 vec![
                     note(label, scale.label),
                     UiNode::Spacer,
@@ -544,15 +581,22 @@ impl<'a> View<'a> {
     }
 
     /// 服務圖示、名稱與方案；更新失敗時右側標示為上次結果。寬度不足時方案名稱先省略。
-    fn head(section: &Section<'_>, scale: Scale, wide: bool) -> UiNode {
+    fn head(section: &Section<'_>, scale: Scale, width: f32, wide: bool) -> UiNode {
+        const GAP: f32 = 7.0;
         let provider = section.provider;
-        let name = if wide { provider.title } else { provider.name };
+        let name = if wide { provider.title } else { provider.short };
         let mut children = vec![
             service_icon(provider, scale.icon),
             text(name, scale.title, 700, SemanticColor::Primary, false),
         ];
-        if !section.usage.plan.is_empty() {
-            children.push(note(section.usage.plan.as_str(), scale.title));
+        let mut room = width - scale.icon - text_ems(name) * scale.title * 1.05 - GAP * 3.0 - 3.0;
+        if section.stale {
+            room -= text_ems(STALE_NOTE) * FONT_CAPTION_MIN_DIP + GAP;
+        }
+        // 連幾個字都放不下時省略方案名稱，不留下只有一兩個字的殘段
+        if !section.usage.plan.is_empty() && room >= scale.title * 5.0 {
+            let plan = note(section.usage.plan.as_str(), scale.title);
+            children.push(plan.with_width_range(None, Some(room)));
         }
         children.push(UiNode::Spacer);
         if section.stale {
@@ -564,12 +608,16 @@ impl<'a> View<'a> {
                 false,
             ));
         }
-        hstack(7.0, children)
+        hstack(GAP, children)
     }
 
-    fn block(&self, block: &Block<'_>, scale: Scale, wide: bool) -> UiNode {
-        let mut children = vec![Self::head(&block.section, scale, wide)];
+    /// 一個服務區塊；`spread` 時把剩餘高度分到名稱列與各列額度之間（卡片上只有這個服務時）。
+    fn block(&self, block: &Block<'_>, scale: Scale, wide: bool, spread: bool) -> UiNode {
+        let mut children = vec![Self::head(&block.section, scale, block.width, wide)];
         for row in &block.rows {
+            if spread {
+                children.push(UiNode::Spacer);
+            }
             let cells: Vec<UiNode> = row
                 .quotas
                 .iter()
@@ -586,10 +634,12 @@ impl<'a> View<'a> {
                 vstack(0.0, cells)
             } else {
                 let shared = cells.into_iter().map(|c| c.with_flex_share(1.0)).collect();
-                hstack(CELL_GAP, shared)
+                hstack(block.cell_gap, shared)
             });
         }
-        vstack(0.0, children)
+        // 每個彈性間隔都多一段間距：減半後總高度與沒有間隔時相同
+        let gap = if spread { scale.gap / 2.0 } else { scale.gap };
+        vstack(gap, children)
     }
 
     /// 多個服務共同的狀態：都相同時照寫；有失敗也有還沒取得的，一律是「無資料」。
@@ -603,24 +653,24 @@ impl<'a> View<'a> {
         }
     }
 
-    /// 已登入但沒有資料的服務合併為一列：圖示、名稱、狀態與重新整理鈕；同步中沒有按鈕。
-    fn quiet_row(&self, rest: &[usize]) -> UiNode {
+    /// 已登入但沒有資料的服務合併為一列：圖示與狀態，只有一個服務時寫出名稱。
+    /// 卡片沒有頁尾的重新整理鈕時由 `refresh` 補上；同步中沒有按鈕。
+    fn quiet_row(&self, rest: &[usize], refresh: bool) -> UiNode {
         let state = self.common_state(rest);
-        let providers = || rest.iter().map(|&idx| PROVIDERS[idx]);
-        let names: Vec<&str> = providers()
-            .map(|p| if rest.len() == 1 { p.name } else { p.short })
+        let mut children: Vec<UiNode> = rest
+            .iter()
+            .map(|&idx| service_icon(PROVIDERS[idx], Scale::NORMAL.icon))
             .collect();
-        let mut children: Vec<UiNode> = providers()
-            .map(|p| service_icon(p, Scale::NORMAL.icon))
-            .collect();
-        children.extend([
-            text(
-                names.join("、"),
+        if let [only] = rest {
+            children.push(text(
+                PROVIDERS[*only].short,
                 FONT_BODY_MIN_DIP,
                 600,
                 SemanticColor::Secondary,
                 true,
-            ),
+            ));
+        }
+        children.extend([
             UiNode::Spacer,
             text(
                 state_message(state).0,
@@ -630,7 +680,7 @@ impl<'a> View<'a> {
                 false,
             ),
         ]);
-        if state != Shown::Syncing {
+        if refresh && state != Shown::Syncing {
             children.push(icon_button("fetch_now", "refresh:plain"));
         }
         hstack(7.0, children)
@@ -665,14 +715,23 @@ impl<'a> View<'a> {
     }
 
     /// 一欄的節點：服務區塊與安靜列，以分隔線隔開。
-    fn column(&self, column: &Column<'_>, rest: &[usize], wide: bool) -> Vec<UiNode> {
+    fn column(
+        &self,
+        column: &Column<'_>,
+        rest: &[usize],
+        wide: bool,
+        refresh: bool,
+    ) -> Vec<UiNode> {
+        // 並排的兩欄中只有一列的區塊靠上，與另一欄對齊
+        let spread = matches!(column.blocks.as_slice(), [only] if wide || only.rows.len() > 1)
+            && rest.is_empty();
         let mut parts: Vec<UiNode> = column
             .blocks
             .iter()
-            .map(|b| self.block(b, column.scale, wide))
+            .map(|b| self.block(b, column.scale, wide, spread))
             .collect();
         if !rest.is_empty() {
-            parts.push(self.quiet_row(rest));
+            parts.push(self.quiet_row(rest, refresh));
         }
         separated(parts)
     }
@@ -681,51 +740,49 @@ impl<'a> View<'a> {
     fn fit(&self, sections: &[Section<'a>], quiet: bool, width: f32, budget: f32) -> Column<'a> {
         // 大數字只給唯一的一個服務：多個服務並列時字級一致，不搶版面
         let scales: &[Scale] = if sections.len() == 1 {
-            &[Scale::HERO, Scale::LARGE, Scale::MEDIUM]
+            &[Scale::HERO, Scale::LARGE, Scale::MEDIUM, Scale::ROOMY]
         } else {
-            &[Scale::MEDIUM]
+            &[Scale::MEDIUM, Scale::ROOMY]
         };
         scales
             .iter()
-            .map(|&scale| Column::new(sections, quiet, width, scale, self.mode))
+            .map(|&scale| Column::new(sections, quiet, width, scale))
             .find(|column| column.height() <= budget)
-            .unwrap_or_else(|| {
-                Column::new(sections, quiet, width, Scale::NORMAL, self.mode).shrink_to(budget)
-            })
+            .unwrap_or_else(|| Column::new(sections, quiet, width, Scale::NORMAL).shrink_to(budget))
     }
 
     /// 4×4：所有服務由上而下，底部是更新時間。
     pub fn large(&self, data: &[usize], rest: &[usize]) -> UiNode {
-        const INNER: f32 = 336.0 - 2.0 * LARGE_PADDING;
+        const INNER: f32 = 336.0 - 2.0 * PADDING;
         let sections = self.sections(data);
         let budget = INNER - ROW - 2.0 * STACK_GAP;
         let column = self.fit(&sections, !rest.is_empty(), INNER, budget);
-        let mut children = self.column(&column, rest, true);
+        let mut children = self.column(&column, rest, true, false);
         children.push(UiNode::Spacer);
         children.push(self.footer(column.hidden));
-        card(LARGE_PADDING, STACK_GAP, children)
+        card(PADDING, STACK_GAP, children)
     }
 
     /// 6×4：服務分成高度相近的左右兩欄，沒有資料的服務排在右欄最後；只有一個服務時不分欄。
     pub fn xlarge(&self, data: &[usize], rest: &[usize]) -> UiNode {
-        const WIDTH: f32 = 512.0 - 2.0 * CARD_PADDING_DIP;
-        const HEIGHT: f32 = 336.0 - 2.0 * CARD_PADDING_DIP;
+        const WIDTH: f32 = 512.0 - 2.0 * PADDING;
+        const HEIGHT: f32 = 336.0 - 2.0 * PADDING;
         const HALF: f32 = (WIDTH - 2.0 * COLUMN_GAP - 1.0) / 2.0;
         let sections = self.sections(data);
         let quiet = !rest.is_empty();
         let budget = HEIGHT - ROW - CARD_GAP_TIGHT_DIP;
         if sections.len() == 1 {
             let column = self.fit(&sections, quiet, WIDTH, budget);
-            let mut children = self.column(&column, rest, true);
-            children.insert(1.min(children.len()), UiNode::Spacer);
+            let mut children = self.column(&column, rest, true, false);
+            children.push(UiNode::Spacer);
             children.push(self.footer(column.hidden));
-            return card(CARD_PADDING_DIP, STACK_GAP, children);
+            return card(PADDING, STACK_GAP, children);
         }
         let split = (1..sections.len())
             .min_by(|&a, &b| {
                 let taller = |at: usize| {
                     let measure = |part: &[Section<'a>], quiet| {
-                        Column::new(part, quiet, HALF, Scale::NORMAL, self.mode).height()
+                        Column::new(part, quiet, HALF, Scale::NORMAL).height()
                     };
                     measure(&sections[..at], false).max(measure(&sections[at..], quiet))
                 };
@@ -735,7 +792,7 @@ impl<'a> View<'a> {
         let mut left = self.fit(&sections[..split], false, HALF, budget);
         let mut right = self.fit(&sections[split..], quiet, HALF, budget);
         // 兩欄字級一致：取較小的一組
-        let scale = if left.scale.title < right.scale.title {
+        let scale = if (left.scale.value, left.scale.gap) < (right.scale.value, right.scale.gap) {
             left.scale
         } else {
             right.scale
@@ -745,7 +802,7 @@ impl<'a> View<'a> {
             (&mut right, &sections[split..], quiet),
         ] {
             if column.scale != scale {
-                *column = Column::new(part, quiet, HALF, scale, self.mode).shrink_to(budget);
+                *column = Column::new(part, quiet, HALF, scale).shrink_to(budget);
             }
         }
         let hidden = left.hidden + right.hidden;
@@ -756,22 +813,18 @@ impl<'a> View<'a> {
         let columns = hstack(
             COLUMN_GAP,
             vec![
-                stack(self.column(&left, &[], false)),
+                stack(self.column(&left, &[], false, false)),
                 UiNode::v_divider(),
-                stack(self.column(&right, rest, false)),
+                stack(self.column(&right, rest, false, false)),
             ],
         );
-        card(
-            CARD_PADDING_DIP,
-            CARD_GAP_TIGHT_DIP,
-            vec![columns, self.footer(hidden)],
-        )
+        card(CARD_GAP_TIGHT_DIP, vec![columns, self.footer(hidden)])
     }
 
     /// 4×2：兩個服務以內與大卡片相同的區塊；更多服務時每個服務精簡為一列。
     pub fn medium(&self, data: &[usize], rest: &[usize]) -> UiNode {
-        const WIDTH: f32 = 336.0 - 2.0 * CARD_PADDING_DIP;
-        const HEIGHT: f32 = 160.0 - 2.0 * CARD_PADDING_DIP;
+        const WIDTH: f32 = 336.0 - 2.0 * PADDING;
+        const HEIGHT: f32 = 160.0 - 2.0 * PADDING;
         let quiet = !rest.is_empty();
         if data.len() + usize::from(quiet) <= 2 {
             let sections = self.sections(data);
@@ -779,28 +832,37 @@ impl<'a> View<'a> {
             if column.hidden > 0 {
                 // 收起的項數也要有位置寫
                 let budget = HEIGHT - line(FONT_CAPTION_MIN_DIP) - STACK_GAP;
-                column = Column::new(&sections, quiet, WIDTH, Scale::NORMAL, self.mode)
-                    .shrink_to(budget);
+                column = Column::new(&sections, quiet, WIDTH, Scale::NORMAL).shrink_to(budget);
             }
-            let mut children = self.column(&column, rest, true);
+            let mut children = self.column(&column, rest, true, true);
             if children.len() == 1 {
                 children.push(UiNode::Spacer);
             }
             if column.hidden > 0 {
                 children.push(note(hidden_text(column.hidden), FONT_CAPTION_MIN_DIP));
             }
-            return card(CARD_PADDING_DIP, STACK_GAP, children);
+            return card(PADDING, STACK_GAP, children);
         }
-        let mut rows: Vec<UiNode> = self
-            .sections(data)
-            .iter()
-            .map(|section| self.compact_row(section))
-            .collect();
+        let sections = self.sections(data);
+        let mut rows: Vec<UiNode> = sections.iter().map(|s| self.compact_row(s)).collect();
         if quiet {
-            rows.push(self.quiet_row(rest));
+            rows.push(self.quiet_row(rest, true));
         }
+        // 每列都沒有多餘的寬度：上次結果的標示集中寫在底部一行
+        let stale: Vec<&str> = sections
+            .iter()
+            .filter(|s| s.stale)
+            .map(|s| s.provider.short)
+            .collect();
+        let stale_note = if stale.is_empty() {
+            None
+        } else if stale.len() == sections.len() {
+            Some(STALE_NOTE.to_string())
+        } else {
+            Some(format!("{STALE_NOTE}：{}", stale.join("、")))
+        };
         // 四列已用掉整張卡的高度，不再畫分隔線
-        let children = if rows.len() > 3 {
+        let mut children = if rows.len() > 3 {
             let mut out = Vec::new();
             for row in rows {
                 if !out.is_empty() {
@@ -812,7 +874,10 @@ impl<'a> View<'a> {
         } else {
             separated(rows)
         };
-        card(CARD_PADDING_DIP, 0.0, children)
+        if let Some(line) = stale_note {
+            children.extend([UiNode::Spacer, note(line, FONT_CAPTION_MIN_DIP)]);
+        }
+        card(PADDING, 0.0, children)
     }
 
     /// 4×2 精簡列：圖示與短名稱，右側是最多兩項額度；額度更多時只列剩餘最少的一項與收起的項數。
@@ -826,18 +891,16 @@ impl<'a> View<'a> {
             SemanticColor::Primary,
             true,
         );
-        let mut lines = vec![name];
-        if section.stale {
-            lines.push(note(STALE_NOTE, FONT_CAPTION_MIN_DIP));
-        }
         let title = hstack(
             CARD_GAP_TIGHT_DIP,
-            vec![service_icon(provider, 16.0), vstack(0.0, lines)],
+            vec![service_icon(provider, 16.0), name, UiNode::Spacer],
         );
         let quotas = &section.usage.quotas;
         let picked = if quotas.len() > 2 {
+            // 一樣緊時取官方排在前面的
             quotas
                 .iter()
+                .rev()
                 .max_by_key(|q| q.used_pct)
                 .into_iter()
                 .collect()
@@ -847,20 +910,26 @@ impl<'a> View<'a> {
         let hidden = quotas.len() - picked.len();
         let cells = picked.into_iter().map(|quota| {
             let (pct, color) = self.mode.metric(quota.used_pct, provider.color);
-            let mut top = vec![note(quota_label(quota), scale.label)];
+            let mut label = quota_label(quota);
+            let mut top = Vec::new();
             if hidden > 0 {
-                top.push(text(
-                    hidden_text(hidden),
-                    scale.label,
-                    500,
-                    SemanticColor::Tertiary,
-                    true,
-                ));
+                let more = hidden_text(hidden);
+                let used = text_ems(&label) + text_ems(&more) + section.value_ems * 1.1;
+                let room = 336.0 - 2.0 * PADDING - COMPACT_NAME_WIDTH - CARD_GAP_COMPACT_DIP - 8.0;
+                // 放不下時先省略時段，群組與收起的項數一定寫完整
+                if used * scale.label > room && !quota.group.is_empty() {
+                    label.clone_from(&quota.group);
+                }
+                top.push(text(more, scale.label, 500, SemanticColor::Tertiary, false));
             }
+            top.insert(0, note(label, scale.label));
             top.extend([UiNode::Spacer, self.value(pct, scale.value)]);
             vstack(
                 0.0,
-                vec![hstack(CARD_GAP_TIGHT_DIP, top), Self::bar(pct, color)],
+                vec![
+                    hstack(if hidden > 0 { 4.0 } else { 2.0 }, top),
+                    Self::bar(pct, color),
+                ],
             )
             .with_flex_share(1.0)
         });
@@ -875,21 +944,21 @@ impl<'a> View<'a> {
         let shown = self.usage.shown(idx);
         let has_data = matches!(shown, Shown::Data { .. });
         let icon = if has_data { service_icon } else { muted_icon };
-        let mut title = vec![
-            icon(provider, Scale::NORMAL.icon),
-            text(
-                provider.short,
-                FONT_BODY_MIN_DIP,
-                700,
-                SemanticColor::Primary,
-                true,
-            ),
-            UiNode::Spacer,
-        ];
+        let name = text(
+            provider.short,
+            FONT_BODY_MIN_DIP,
+            700,
+            SemanticColor::Primary,
+            true,
+        );
+        let mut title = vec![hstack(
+            6.0,
+            vec![icon(provider, Scale::NORMAL.icon), name, UiNode::Spacer],
+        )];
         if switchable {
             title.push(icon_button("next_provider", "chevron_right:plain"));
         }
-        let mut children = vec![hstack(6.0, title), UiNode::Spacer];
+        let mut children = vec![hstack(0.0, title), UiNode::Spacer];
         match shown {
             Shown::Data { usage, stale } => {
                 let picked = most_urgent(&usage.quotas, 2);
@@ -910,7 +979,7 @@ impl<'a> View<'a> {
                     } else {
                         let window = quota.window.label();
                         let below = match reset {
-                            Some(reset) => format!("{window}\u{2009}·\u{2009}{reset}"),
+                            Some(reset) => format!("{window}\u{200a}·\u{200a}{reset}"),
                             None => window,
                         };
                         (quota.group.clone(), Some(below))
@@ -950,7 +1019,7 @@ impl<'a> View<'a> {
                 });
             }
         }
-        card(CARD_PADDING_DIP, 0.0, children)
+        card(PADDING, 0.0, children)
     }
 
     /// 4×2 以上沒有任何服務有資料：標題寫明狀態，下方是同一套版面的灰色骨架，沒有任何數字。
@@ -979,11 +1048,17 @@ impl<'a> View<'a> {
             } else {
                 provider.name
             };
-            let mut head = vec![
+            let size = if compact {
+                FONT_SECONDARY_MIN_DIP
+            } else {
+                FONT_BODY_MIN_DIP
+            };
+            let label = vec![
                 muted_icon(provider, Scale::NORMAL.icon),
-                text(name, FONT_BODY_MIN_DIP, 600, SemanticColor::Secondary, true),
+                text(name, size, 600, SemanticColor::Secondary, true),
                 UiNode::Spacer,
             ];
+            let mut head = vec![hstack(6.0, label)];
             if state == Shown::SignedOut {
                 head.push(login_button(provider).with_size_hint(ROW));
             }
@@ -993,7 +1068,7 @@ impl<'a> View<'a> {
             } else {
                 empty_track()
             };
-            vstack(CARD_GAP_TIGHT_DIP, vec![hstack(6.0, head), track])
+            vstack(CARD_GAP_TIGHT_DIP, vec![hstack(0.0, head), track])
         };
         let rows: Vec<UiNode> = idxs
             .chunks(columns)
@@ -1022,7 +1097,7 @@ impl<'a> View<'a> {
         if !compact {
             children.push(UiNode::Spacer);
         }
-        card(CARD_PADDING_DIP, 0.0, children)
+        card(PADDING, 0.0, children)
     }
 }
 
@@ -1040,10 +1115,17 @@ pub fn describe(flat: &mut [FlatUiNode]) {
             FlatNodeKind::Image { asset_id, .. } => {
                 service = PROVIDERS
                     .iter()
-                    .find(|p| asset_id.starts_with(&format!("icon:{}:", p.icon)))
+                    .find(|p| {
+                        let rest = asset_id.strip_prefix("icon:");
+                        rest.and_then(|name| name.split(':').next()) == Some(p.icon)
+                    })
                     .map(|p| p.name.to_string())
                     .unwrap_or_default();
-                spoken.push((i, None));
+                // 圖示後面沒有名稱時才朗讀
+                let named = flat.get(i + 1).is_some_and(|next| {
+                    !matches!(next.kind, FlatNodeKind::Image { .. } | FlatNodeKind::Spacer)
+                });
+                spoken.push((i, (!named).then(|| service.clone())));
             }
             FlatNodeKind::Button {
                 action_id, label, ..
@@ -1064,16 +1146,18 @@ pub fn describe(flat: &mut [FlatUiNode]) {
                 ..
             } => spoken.push((i, None)),
             FlatNodeKind::RangeBar { .. } => {
-                let row_of = |n: &FlatUiNode| {
-                    n.parent == node.parent
-                        || flat
-                            .iter()
-                            .any(|p| Some(p.id) == n.parent && p.parent == node.parent)
-                };
+                // 節點依前序排列：同一格的文字緊接在格子的容器之後，直到離開這個子樹
+                let cell = node
+                    .parent
+                    .and_then(|id| usize::try_from(id).ok())
+                    .unwrap_or(0);
                 let mut words = vec![service.clone()];
-                for (j, part) in flat.iter().enumerate().filter(|(_, n)| row_of(n)) {
+                for (j, part) in flat.iter().enumerate().skip(cell + 1) {
+                    if part.parent < node.parent {
+                        break;
+                    }
                     if let FlatNodeKind::Text { content, .. } = &part.kind {
-                        words.push(content.replace('\u{2009}', " "));
+                        words.push(content.replace('\u{200a}', " "));
                         spoken.push((j, None));
                     }
                 }
@@ -1100,21 +1184,10 @@ pub fn assert_five_sections_fit() {
         quotas: vec![quota(10), quota(20), quota(30), quota(95)],
         ..ProviderUsage::default()
     };
-    let sections = [Section {
-        provider: PROVIDERS[0],
-        usage: &usage,
-        stale: false,
-    }; 5];
-    for (width, budget) in [(312.0, 285.0), (223.0, 276.0), (304.0, 128.0)] {
+    let sections = [Section::new(PROVIDERS[0], &usage, false, MetricMode::Remaining); 5];
+    for (width, budget) in [(312.0, 286.0), (227.0, 284.0), (312.0, 136.0)] {
         for quiet in [false, true] {
-            let column = Column::new(
-                &sections,
-                quiet,
-                width,
-                Scale::NORMAL,
-                MetricMode::Remaining,
-            )
-            .shrink_to(budget);
+            let column = Column::new(&sections, quiet, width, Scale::NORMAL).shrink_to(budget);
             assert!(column.height() <= budget, "{width}: {}", column.height());
             let visible: Vec<&Quota> = column
                 .blocks
