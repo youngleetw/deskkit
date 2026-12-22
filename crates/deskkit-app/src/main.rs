@@ -7321,7 +7321,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
         }
 
         // 番茄鐘專注結束後的卡片（`FP-34`）
-        if pkg.id() == "com.deskkit.pomodoro" {
+        if matches!(pkg.id(), "com.deskkit.pomodoro" | "com.deskkit.focus") {
             notifications::render_pomodoro_finished_preview(
                 &gpu,
                 &mut offscreen,
@@ -9456,7 +9456,7 @@ fn feed_preview_samples(
         let state_str = if live_devs.len() >= 2 {
             serialize_audio_devices_state(&live_devs)
         } else {
-            "d1|Realtek(R) Audio|82|0|1;d2|AirPods Pro|55|0|0;d3|DELL U2723QE|40|0|0".to_string()
+            "d1|Realtek(R) Audio|62|0|1;d2|AirPods Pro|55|0|0;d3|DELL U2723QE|40|0|0".to_string()
         };
         let _ = sandbox.on_config_changed(&format!("audio_devices_state = {state_str}"));
     }
@@ -9546,9 +9546,22 @@ fn feed_preview_samples(
             }
         }
         if let Some(ref mut n) = sample.network {
-            if n.rx_bytes_per_sec == 0 {
-                n.rx_bytes_per_sec = 1_200_000 + (step % 5) * 650_000;
-                n.tx_bytes_per_sec = 240_000 + (step % 4) * 140_000;
+            // 固定樣本的走勢圖會是一條直線；流量加上起伏，最後一筆仍接近示意值
+            n.rx_bytes_per_sec = n.rx_bytes_per_sec.max(1_200_000) / 2 + (step * 7 % 5) * 460_000;
+            n.tx_bytes_per_sec = n.tx_bytes_per_sec.max(240_000) / 2 + (step * 5 % 4) * 95_000;
+        }
+        if let Some(ref mut m) = sample.memory {
+            // 記憶體變化平緩：在示意值附近緩升緩降，用量與百分比同步
+            let delta = [0u64, 1, 2, 4, 5, 5, 4, 3, 3, 2, 1, 0]
+                .get(usize::try_from(step).unwrap_or(0))
+                .copied()
+                .unwrap_or(0)
+                * (m.total_bytes / 100);
+            m.used_bytes = m.used_bytes.saturating_sub(delta);
+            m.available_bytes = m.total_bytes.saturating_sub(m.used_bytes);
+            #[allow(clippy::cast_precision_loss)]
+            {
+                m.used_pct = (m.used_bytes as f32) / (m.total_bytes.max(1) as f32) * 100.0;
             }
         }
         let _ = sandbox.on_telemetry_with_performance(&sample, &perf);

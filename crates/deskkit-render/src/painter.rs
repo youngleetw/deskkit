@@ -1867,7 +1867,8 @@ unsafe fn draw_primitive(
                     D2D_RECT_F {
                         left: val_left - 1.0,
                         top: primitive.y,
-                        right: right_edge + 1.0,
+                        // 與下方軌道的右緣切齊
+                        right: right_edge,
                         bottom: primitive.y + 16.0,
                     },
                     palette.text_primary,

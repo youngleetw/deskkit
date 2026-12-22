@@ -702,6 +702,9 @@ pub(super) fn render_pomodoro_finished_preview(
 ) -> anyhow::Result<()> {
     let default_size = pkg.manifest.widget.default_size;
     let (mut finished, _) = load_package_sandbox(wasm_host, pkg, pkg.id(), configs_dir)?;
+    if pkg.id() == "com.deskkit.focus" {
+        let _ = finished.on_config_changed("mode = pomodoro");
+    }
     let _ = finished.on_action("start_pause", None);
     let _ = finished.on_wakeup(now_ms);
     let _ = finished.on_wakeup(now_ms + 3_600_000);

@@ -1,12 +1,12 @@
 //! 按鈕的「圖示磚」外觀（啟動器、捷徑一類的 App 圖示網格）。
 //!
 //! `Button.icon` 以 `tile:` 開頭時，宿主把整顆按鈕畫成一個圖示磚：上方是邊長 `side` DIP 的
-//! 圓角方形底（色調漸層、霜玻璃或淡色）與字符，下方一行置中、省略號截斷的按鈕文字；
+//! 圓角方形底（平面色調、霜玻璃或淡色）與字符，下方一行置中、省略號截斷的按鈕文字；
 //! 按壓時圖示等比縮小並變暗，懸停時整格淡淡亮起。版面高度固定為 [`tile_height_dip`]，
 //! 寬度填滿所在的格線欄位，因此同一個網格內每一格的位置都一致。
 //!
 //! 編碼：`tile:<side>:<RRGGBB、~ 或 ->:<sym|txt>:<內容>`
-//! - `RRGGBB` 為色調（漸層色塊與白色字符）
+//! - `RRGGBB` 為色調（平面色塊與白色字符）
 //! - `~` 為中性霜玻璃底與主要文字色字符（沒有真實圖示的項目）
 //! - `-` 為淡色底與次要色字符（「新增」之類的次要動作）
 //! - `sym:<名稱>` 為宿主內建向量圖示（例如 `folder`、`envelope`、`plus`）
@@ -23,9 +23,9 @@ pub const MAX_TILE_SIDE_DIP: u8 = 72;
 /// 圖示與文字之間的距離 (DIP)。
 pub const TILE_LABEL_GAP_DIP: f32 = 4.0;
 /// 文字行高 (DIP)。
-pub const TILE_LABEL_LINE_DIP: f32 = 14.0;
-/// 文字字級 (DIP)。
-pub const TILE_LABEL_SIZE_DIP: f32 = 11.0;
+pub const TILE_LABEL_LINE_DIP: f32 = 15.0;
+/// 文字字級 (DIP)：輔助標註的下限（版面稽核看不到按鈕文字，由常數保證）。
+pub const TILE_LABEL_SIZE_DIP: f32 = crate::design::FONT_CAPTION_MIN_DIP;
 /// 圖示上方的留白 (DIP)，懸停底色由此開始。
 pub const TILE_TOP_INSET_DIP: f32 = 2.0;
 /// 字母圖示最多幾個字元。
@@ -34,7 +34,7 @@ const MAX_TEXT_GLYPH_CHARS: usize = 2;
 /// 圖示磚的底。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TileFill {
-    /// 色調 `0xRRGGBB` 的漸層色塊（白色字符）
+    /// 色調 `0xRRGGBB` 的平面色塊（白色字符）
     Tint(u32),
     /// 中性霜玻璃（主要文字色字符）
     Glass,
@@ -208,8 +208,8 @@ mod tests {
 
     #[test]
     fn heights_follow_the_side() {
-        assert!((tile_height_dip(40.0) - 60.0).abs() < f32::EPSILON);
-        assert!((side_for_cell_height(60.0, 56.0) - 40.0).abs() < f32::EPSILON);
+        assert!((tile_height_dip(40.0) - 61.0).abs() < f32::EPSILON);
+        assert!((side_for_cell_height(61.0, 56.0) - 40.0).abs() < f32::EPSILON);
         assert!((side_for_cell_height(200.0, 56.0) - 56.0).abs() < f32::EPSILON);
         assert!((side_for_cell_height(10.0, 56.0) - 20.0).abs() < f32::EPSILON);
     }

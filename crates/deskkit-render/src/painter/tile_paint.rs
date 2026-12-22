@@ -4,12 +4,12 @@
 //! - 宿主提供了點陣圖示（[`crate::TileImage`]，例如啟動器的 App 圖示）時畫那張圖示本身：
 //!   四角不透明的滿版圖示（例如小算盤）裁成與鄰居相同的圓角方形；有透明外形的圖示（資料夾、
 //!   大多數 App）縮到 [`TRANSPARENT_ICON_SCALE`]，視覺大小與玻璃圖示磚一致。
-//! - 否則畫圓角方形底（色調漸層、中性霜玻璃或淡色）與字符。
+//! - 否則畫圓角方形底（平面色調、中性霜玻璃或淡色）與字符。
 //!
 //! 互動回饋與一般按鈕一致：懸停時整格淡淡亮起，按壓時圖示等比縮小並略微變暗（Apple 觸控回饋）。
 //! 高對比模式不畫色調與玻璃，改以系統前景色描邊與單色字符繪製（點陣圖示照常顯示，與檔案總管一致）。
 //!
-//! 漸層筆刷依「玻璃（深／淺）或色調」快取，每次繪製只移動起訖點；點陣圖示的 GPU 點陣圖與筆刷
+//! 底色一律是平面色（緞面玻璃語彙沒有頂部高光）；點陣圖示的 GPU 點陣圖與筆刷
 //! 依像素緩衝區快取，宿主換掉圖示後舊的那份在下次建立時釋放。
 
 use std::collections::HashMap;
@@ -21,20 +21,17 @@ use deskkit_common::tile_icon::{
     TileGlyph, TileIcon,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1,
     D2D1_BRUSH_PROPERTIES, D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
     D2D1_ROUNDED_RECT, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1DeviceContext,
-    ID2D1LinearGradientBrush,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows_numerics::{Matrix3x2, Vector2};
+use windows_numerics::Matrix3x2;
 
-use super::{
-    PaintResourceCache, draw_text, linear_gradient_brush, make_brush, mix_color, to_d2d_color,
-};
+use super::{PaintResourceCache, draw_text, make_brush, mix_color};
 use crate::device::SharedGpuDevice;
 use crate::icons::{IconSurface, draw_vector_icon_on};
 use crate::layout::DrawPrimitive;
@@ -58,15 +55,6 @@ pub(super) const TRANSPARENT_ICON_SCALE: f32 = 0.86;
 /// GPU 點陣圖快取的上限（一張卡片最多 16 個圖示；超過時先釋放沒人用的，再不行才整批清空）。
 const MAX_CACHED_BITMAPS: usize = 64;
 
-/// 漸層筆刷的快取鍵：起訖點每次繪製時移動，顏色只依主題或色調。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum GradientKey {
-    /// 霜玻璃（`true` 為深色卡片）
-    Glass(bool),
-    /// 色調 `0xRRGGBB`
-    Tint(u32),
-}
-
 /// 一張點陣圖示在 GPU 上的資源。
 struct CachedBitmap {
     /// 像素緩衝區（保留一份，位址在快取期間不會被重用；只剩快取持有時代表宿主已換掉它）
@@ -76,13 +64,12 @@ struct CachedBitmap {
     brush: Option<ID2D1BitmapBrush1>,
 }
 
-/// 圖示磚的繪圖資源快取：點陣圖示的 GPU 點陣圖（鍵為像素緩衝區的位址）與漸層筆刷。
+/// 圖示磚的繪圖資源快取：點陣圖示的 GPU 點陣圖（鍵為像素緩衝區的位址）。
 /// 所有繪圖內容都來自同一個共用 `ID2D1Device`，資源可跨卡片與離屏繪製共用；裝置重建時
 /// 整個 `PaintResourceCache` 跟著重建。
 #[derive(Default)]
 pub(super) struct TileBitmapCache {
     entries: HashMap<usize, CachedBitmap>,
-    gradients: HashMap<GradientKey, ID2D1LinearGradientBrush>,
 }
 
 impl TileBitmapCache {
@@ -144,40 +131,6 @@ impl TileBitmapCache {
             self.entries.clear();
         }
     }
-
-    /// 取得（必要時建立）漸層筆刷並把起訖點移到 `shape` 的上下緣。
-    ///
-    /// # Safety
-    /// `ctx` 必須是有效的裝置內容。
-    unsafe fn gradient(
-        &mut self,
-        ctx: &ID2D1DeviceContext,
-        key: GradientKey,
-        stops: &[D2D1_GRADIENT_STOP; 2],
-        shape: &D2D1_ROUNDED_RECT,
-    ) -> Option<ID2D1LinearGradientBrush> {
-        let top = (0.0, shape.rect.top);
-        let bottom = (0.0, shape.rect.bottom);
-        if let Some(brush) = self.gradients.get(&key) {
-            // SAFETY: 快取的筆刷來自同一個共用裝置；只更新起訖點。
-            unsafe {
-                brush.SetStartPoint(Vector2 { X: top.0, Y: top.1 });
-                brush.SetEndPoint(Vector2 {
-                    X: bottom.0,
-                    Y: bottom.1,
-                });
-            }
-            return Some(brush.clone());
-        }
-        // SAFETY: 由呼叫端保證 `ctx` 有效。
-        let brush = unsafe { linear_gradient_brush(ctx, stops, top, bottom) }?;
-        // 色調只有少數幾種；異常成長時整批清空
-        if self.gradients.len() >= 32 {
-            self.gradients.clear();
-        }
-        self.gradients.insert(key, brush.clone());
-        Some(brush)
-    }
 }
 
 /// 單一圖示磚的互動狀態與內容。
@@ -232,7 +185,7 @@ pub(super) unsafe fn draw_tile(
         if let Some(image) = draw.image {
             draw_image(ctx, resources, image, &shape, draw.press)?;
         } else {
-            let glyph_color = fill_icon(ctx, resources, palette, draw, &shape)?;
+            let glyph_color = fill_icon(ctx, palette, draw, &shape)?;
             draw_glyph(
                 ctx,
                 gpu,
@@ -367,8 +320,8 @@ unsafe fn draw_image(
 
 /// 填滿圖示底色，回傳字符應使用的顏色。
 ///
-/// - 色調：由上而下略亮到原色的漸層，下方一道極淡投影讓圖示浮在卡片上，白色字符
-/// - 霜玻璃：前景色極淡的漸層與一道細邊（深色卡片上偏亮、淺色卡片上偏白），主要文字色字符
+/// - 色調：平面色塊，下方一道極淡投影讓圖示浮在卡片上，白色字符
+/// - 霜玻璃：前景色極淡的平面底與一道細邊（深色卡片上偏亮、淺色卡片上偏白），主要文字色字符
 /// - 淡色（例如「新增」）：按鈕底色，懸停時加深，次要文字色字符
 /// - 高對比：按鈕底色加前景色描邊，前景色字符
 ///
@@ -376,7 +329,6 @@ unsafe fn draw_image(
 /// 呼叫端必須位於有效的 Direct2D `BeginDraw` / `EndDraw` 區間內。
 unsafe fn fill_icon(
     ctx: &ID2D1DeviceContext,
-    resources: &PaintResourceCache,
     palette: &ThemePalette,
     draw: &TileDraw<'_>,
     shape: &D2D1_ROUNDED_RECT,
@@ -411,11 +363,11 @@ unsafe fn fill_icon(
                 )
             }
             TileFill::Glass => {
-                fill_glass(ctx, resources, palette, draw.hover, shape)?;
+                fill_glass(ctx, palette, draw.hover, shape)?;
                 Ok(palette.text_primary)
             }
             TileFill::Tint(rgb) => {
-                fill_tint(ctx, resources, rgb, shape)?;
+                fill_tint(ctx, rgb, shape)?;
                 Ok(ColorRgba::new(1.0, 1.0, 1.0, 0.98))
             }
         }
@@ -428,27 +380,13 @@ fn dark_card(palette: &ThemePalette) -> bool {
     t.r * 0.299 + t.g * 0.587 + t.b * 0.114 > 0.5
 }
 
-/// 霜玻璃漸層的上下不透明度與細邊顏色（深色卡片／淺色卡片）。
-fn glass_style(dark: bool) -> (f32, f32, ColorRgba) {
+/// 霜玻璃的不透明度與細邊顏色（深色卡片／淺色卡片）。
+fn glass_style(dark: bool) -> (f32, ColorRgba) {
     if dark {
-        (0.20, 0.11, ColorRgba::new(1.0, 1.0, 1.0, 0.10))
+        (0.15, ColorRgba::new(1.0, 1.0, 1.0, 0.10))
     } else {
-        (0.92, 0.70, ColorRgba::new(0.0, 0.0, 0.0, 0.07))
+        (0.80, ColorRgba::new(0.0, 0.0, 0.0, 0.07))
     }
-}
-
-/// 兩個停駐點的垂直漸層。
-fn two_stops(top: ColorRgba, bottom: ColorRgba) -> [D2D1_GRADIENT_STOP; 2] {
-    [
-        D2D1_GRADIENT_STOP {
-            position: 0.0,
-            color: to_d2d_color(top),
-        },
-        D2D1_GRADIENT_STOP {
-            position: 1.0,
-            color: to_d2d_color(bottom),
-        },
-    ]
 }
 
 /// 圖示下方一道極淡投影。
@@ -476,39 +414,27 @@ unsafe fn drop_shadow(
     Ok(())
 }
 
-/// 中性霜玻璃底：深色卡片上是由上而下漸淡的白，淺色卡片上是近乎不透明的白並帶極淡投影；
+/// 中性霜玻璃底：深色卡片上是極淡的白，淺色卡片上是近乎不透明的白並帶極淡投影；
 /// 一道細邊勾出外形。懸停時疊上一層淡白。
 ///
 /// # Safety
 /// 呼叫端必須位於有效的 Direct2D `BeginDraw` / `EndDraw` 區間內。
 unsafe fn fill_glass(
     ctx: &ID2D1DeviceContext,
-    resources: &PaintResourceCache,
     palette: &ThemePalette,
     hover: f32,
     shape: &D2D1_ROUNDED_RECT,
 ) -> Result<(), RenderError> {
     let dark = dark_card(palette);
-    let (top_a, bottom_a, border) = glass_style(dark);
+    let (alpha, border) = glass_style(dark);
     let white = |a: f32| ColorRgba::new(1.0, 1.0, 1.0, a);
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
         if !dark {
             drop_shadow(ctx, shape, 0.06)?;
         }
-        let stops = two_stops(white(top_a), white(bottom_a));
-        let gradient = resources.tile_bitmaps.borrow_mut().gradient(
-            ctx,
-            GradientKey::Glass(dark),
-            &stops,
-            shape,
-        );
-        if let Some(gradient) = gradient {
-            ctx.FillRoundedRectangle(shape, &gradient);
-        } else {
-            let solid = make_brush(ctx, white(bottom_a))?;
-            ctx.FillRoundedRectangle(shape, &solid);
-        }
+        let base = make_brush(ctx, white(alpha))?;
+        ctx.FillRoundedRectangle(shape, &base);
         if hover > 0.01 {
             let lift = if dark {
                 GLASS_HOVER_ALPHA.0
@@ -524,13 +450,12 @@ unsafe fn fill_glass(
     Ok(())
 }
 
-/// 色調漸層色塊與極淡投影。
+/// 平面色調色塊與極淡投影。
 ///
 /// # Safety
 /// 呼叫端必須位於有效的 Direct2D `BeginDraw` / `EndDraw` 區間內。
 unsafe fn fill_tint(
     ctx: &ID2D1DeviceContext,
-    resources: &PaintResourceCache,
     rgb: u32,
     shape: &D2D1_ROUNDED_RECT,
 ) -> Result<(), RenderError> {
@@ -538,20 +463,8 @@ unsafe fn fill_tint(
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
         drop_shadow(ctx, shape, 0.14)?;
-        let top = mix_color(tint, ColorRgba::new(1.0, 1.0, 1.0, 1.0), 0.20);
-        let stops = two_stops(top, tint);
-        let gradient = resources.tile_bitmaps.borrow_mut().gradient(
-            ctx,
-            GradientKey::Tint(rgb & 0x00FF_FFFF),
-            &stops,
-            shape,
-        );
-        if let Some(gradient) = gradient {
-            ctx.FillRoundedRectangle(shape, &gradient);
-        } else {
-            let solid = make_brush(ctx, tint)?;
-            ctx.FillRoundedRectangle(shape, &solid);
-        }
+        let solid = make_brush(ctx, tint)?;
+        ctx.FillRoundedRectangle(shape, &solid);
     }
     Ok(())
 }

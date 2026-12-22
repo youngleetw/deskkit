@@ -1230,6 +1230,12 @@ fn widget_sidebar_icon(widget_id: &str) -> &'static str {
         "stopwatch"
     } else if widget_id.contains("time-progress") {
         "hourglass"
+    } else if widget_id == "com.deskkit.time" {
+        "clock"
+    } else if widget_id == "com.deskkit.focus" {
+        "checklist"
+    } else if widget_id == "com.deskkit.power" {
+        "battery"
     } else if widget_id.contains("gpu") {
         "gpu"
     } else if widget_id.contains("memory") {
