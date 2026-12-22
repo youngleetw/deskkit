@@ -1459,6 +1459,7 @@ fn settle_instances(
     if startup.layout_loaded && startup.migrate {
         notice = migrate_legacy_packages(startup, persisted);
     }
+    accounts::finish_deferred(startup.data_dir);
     let pruned =
         startup.layout_loaded && package_migration::prune_retained(persisted, startup.data_dir);
     let scenes = scenes::SceneHost::load_from(startup.data_dir);
@@ -3468,7 +3469,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             open_manager_on_start = true;
         }
 
-        // 剛中斷連結的帳號：同一個套件的每一個小工具都放掉存過的密鑰
+        // 剛中斷連結的帳號：同一個套件的每一個小工具都放掉存過的密碼
         accounts::apply_cleared(&mut widgets);
 
         // 卡片上的登入要先說明，或要新增帳號：開啟那張卡片的設定頁

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use super::*;
 
 const TIME: &str = "com.deskkit.time";
+const FOCUS: &str = "com.deskkit.focus";
 const AI: &str = "com.deskkit.ai-usage";
 
 /// 連結層的登入進度整個程式共用一份：會登入的測試與檢查「沒有帳號」的測試輪流執行。
@@ -19,14 +20,19 @@ fn temp(name: &str) -> PathBuf {
     dir
 }
 
-/// 官方行事曆套件的登錄表（`.cwasm` 是假的：這裡不執行小工具）。
+/// 官方行事曆與待辦套件的登錄表（`.cwasm` 是假的：這裡不執行小工具）。
 fn official_registry(dir: &Path) -> PackageRegistry {
-    let manifest =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../widgets/widget-time/manifest.toml");
-    let package = dir.join("bundled").join(TIME);
-    std::fs::create_dir_all(&package).expect("dir");
-    std::fs::copy(manifest, package.join("manifest.toml")).expect("manifest");
-    std::fs::write(package.join("widget.cwasm"), "cwasm").expect("cwasm");
+    let widgets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../widgets");
+    for (id, folder) in [(TIME, "widget-time"), (FOCUS, "widget-focus")] {
+        let package = dir.join("bundled").join(id);
+        std::fs::create_dir_all(&package).expect("dir");
+        std::fs::copy(
+            widgets.join(folder).join("manifest.toml"),
+            package.join("manifest.toml"),
+        )
+        .expect("manifest");
+        std::fs::write(package.join("widget.cwasm"), "cwasm").expect("cwasm");
+    }
     let registry = PackageRegistry::discover(&[(dir.join("bundled"), PackageSource::Bundled)]);
     assert!(registry.get(TIME).is_some());
     registry
@@ -242,150 +248,195 @@ fn a_requested_update_ends_when_the_link_layer_reports_or_times_out() {
     assert!(syncing.done(now));
 }
 
-/// 複製有訂閱與 Google 用戶端密鑰的行事曆，再中斷連結：複製品的保護與原本相同，密鑰從每一份清除。
-#[test]
-#[allow(clippy::too_many_lines)]
-fn disconnecting_clears_the_secret_in_every_copy() {
-    use crate::instances::{InstanceAdder, ReservedKeys};
-    use crate::removal::RemovalPaths;
+/// 設定檔裡 `key` 的原始值（含引號）。
+fn stored(folder: &Path, name: &str, key: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(folder.join(name)).expect(name);
+    raw.lines()
+        .find_map(|line| line.strip_prefix(&format!("{key} = ")).map(str::to_string))
+}
 
-    let _turn = LINK_STATE.lock();
-    let dir = temp("copies");
+fn is_encrypted(value: Option<String>) -> bool {
+    value.is_some_and(|v| v.starts_with("\"dpapi:v1:"))
+}
+
+/// 以官方設定存兩次（`.bak` 裡也有機密），再複製一個；回傳設定、複製品的實例鍵與資料夾。
+fn saved_and_duplicated(
+    dir: &Path,
+    registry: &PackageRegistry,
+    package: &str,
+    settings: &[(&str, &str)],
+) -> (
+    BTreeMap<String, String>,
+    String,
+    crate::removal::RemovalPaths,
+) {
+    use crate::instances::{InstanceAdder, ReservedKeys};
     let configs = dir.join("configs");
-    let registry = official_registry(&dir);
-    let paths = RemovalPaths {
+    let paths = crate::removal::RemovalPaths {
         user_packages_dir: dir.join("packages"),
         configs_dir: configs.clone(),
         data_root: dir.join("widget-data"),
         trust_path: dir.join("trust.json"),
     };
+    let manifest = &registry.get(package).expect("package").manifest;
+    let mut values = manifest.default_config_map();
+    for (key, value) in settings {
+        values.insert((*key).to_string(), (*value).to_string());
+    }
+    crate::save_widget_config_dpapi(&configs, package, &values).expect("save");
+    values.insert("test_marker".to_string(), "second".to_string());
+    crate::save_widget_config_dpapi(&configs, package, &values).expect("save");
     let mut persisted = deskkit_desktop::PersistedLayout {
-        enabled_widgets: vec![TIME.to_string()],
+        enabled_widgets: vec![package.to_string()],
         ..Default::default()
     };
+    let copy = InstanceAdder {
+        registry,
+        paths: &paths,
+        reserved: ReservedKeys::collect(&[package.to_string()], &[], &paths),
+    }
+    .duplicate(&mut persisted, package)
+    .expect("copy");
+    (values, copy, paths)
+}
+
+/// 複製行事曆會帶走訂閱與使用者自己的 Google 用戶端，保護與原本相同。中斷 Google 帳號不影響它們
+/// （沒有地方可以重新輸入），解除安裝才全部刪除。
+#[test]
+fn a_copied_calendar_keeps_its_own_google_client_until_uninstalled() {
+    let _turn = LINK_STATE.lock();
+    let dir = temp("client");
+    let configs = dir.join("configs");
+    let registry = official_registry(&dir);
     let feed = "https://example.com/private-feed.ics";
-    let manifest = registry.get(TIME).expect("package").manifest.clone();
-    let mut values = manifest.default_config_map();
-    for (key, value) in [
+    let settings = [
         ("google_client_id", "id-1.apps"),
         ("google_client_secret", "shh-secret"),
         ("ics_url", feed),
-    ] {
-        values.insert(key.to_string(), value.to_string());
-    }
-    // 存兩次：`.bak` 裡也有密鑰
-    crate::save_widget_config_dpapi(&configs, TIME, &values).expect("save");
-    values.insert("show_events".to_string(), "false".to_string());
-    crate::save_widget_config_dpapi(&configs, TIME, &values).expect("save");
-
-    let copy = InstanceAdder {
-        registry: &registry,
-        paths: &paths,
-        reserved: ReservedKeys::collect(&[TIME.to_string()], &[], &paths),
-    }
-    .duplicate(&mut persisted, TIME)
-    .expect("copy");
-    let load = |configs: &Path, key: &str| load_widget_config_dpapi(configs, &manifest, key);
-    let raw = |configs: &Path, name: &str| std::fs::read_to_string(configs.join(name)).expect(name);
-    assert_eq!(load(&configs, &copy), load(&configs, TIME));
-    assert_eq!(load(&configs, &copy)["ics_url"], feed);
-
-    // 移除後保留的實例、整併備份裡的舊套件，以及不相干的小工具
-    let backup = dir.join("backups/before-widget-merge-1/configs");
-    let superseded = dir.join("backups/before-widget-merge-1/superseded/abc/configs");
-    let source = configs.join(format!("{TIME}.toml"));
-    for (folder, name) in [
-        (&configs, "com.deskkit.time#7.toml"),
-        (&backup, "com.deskkit.calendar.toml"),
-        (&superseded, "com.deskkit.time.toml"),
-        (&configs, "com.example.other.toml"),
-    ] {
-        std::fs::create_dir_all(folder).expect("dir");
-        std::fs::copy(&source, folder.join(name)).expect("copy");
-    }
-    let bak = format!("{TIME}.toml.bak");
-    let copy_file = format!("{copy}.toml");
-    let all = [
-        (&configs, "com.deskkit.time.toml"),
-        (&configs, bak.as_str()),
-        (&configs, copy_file.as_str()),
-        (&configs, "com.deskkit.time#7.toml"),
-        (&backup, "com.deskkit.calendar.toml"),
-        (&superseded, "com.deskkit.time.toml"),
     ];
-    let stored_secret = |folder: &Path, name: &str| {
-        raw(folder, name)
-            .lines()
-            .find_map(|line| line.strip_prefix("google_client_secret = "))
-            .map(str::to_string)
-    };
-    for (folder, name) in all {
-        let text = raw(folder, name);
-        assert!(
-            !text.contains("shh-secret") && !text.contains("private-feed"),
-            "{name}"
-        );
-        assert!(
-            stored_secret(folder, name).is_some_and(|s| s.starts_with("\"dpapi:v1:")),
-            "{name}"
-        );
+    let (_, copy, paths) = saved_and_duplicated(&dir, &registry, TIME, &settings);
+    let manifest = &registry.get(TIME).expect("package").manifest;
+    let files = [
+        format!("{TIME}.toml"),
+        format!("{TIME}.toml.bak"),
+        format!("{copy}.toml"),
+    ];
+    for name in &files {
+        for key in ["google_client_secret", "ics_url"] {
+            assert!(is_encrypted(stored(&configs, name, key)), "{name} {key}");
+        }
     }
-
-    // 中斷別的帳號不影響；中斷 Google 後每一份都清空，訂閱留著
-    clear_for_action(&configs, TIME, "calendar/disconnect?microsoft");
-    assert_eq!(load(&configs, &copy)["google_client_secret"], "shh-secret");
     clear_for_action(&configs, TIME, "calendar/disconnect?google");
-    for (folder, name) in all {
-        assert_eq!(
-            stored_secret(folder, name).as_deref(),
-            Some("\"\""),
-            "{name}"
-        );
-    }
     for key in [TIME, copy.as_str()] {
-        let left = load(&configs, key);
-        assert_eq!(left["ics_url"], feed);
-        assert_eq!(left["google_client_id"], "id-1.apps");
-        assert_eq!(left["show_events"], "false");
+        let left = load_widget_config_dpapi(&configs, manifest, key);
+        for (name, value) in settings {
+            assert_eq!(left[name], value, "{key} {name}");
+        }
+        assert!(Account::CalendarGoogle.sign_in_available(&left), "{key}");
     }
-    assert!(stored_secret(&configs, "com.example.other.toml").is_some_and(|s| s.len() > 4));
-
-    // 設定頁不知道剛才的清除，送回舊值時不會寫回去
-    let mut stale = values.clone();
-    keep_cleared(&configs, &copy, &mut stale);
-    assert_eq!(stale["google_client_secret"], "");
-    assert_eq!(stale["ics_url"], feed);
-
-    // 解除安裝：每一份設定都刪除
     crate::removal::purge_widget_user_data(TIME, &paths);
     let left: Vec<_> = std::fs::read_dir(&configs)
         .expect("configs")
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with(TIME))
         .collect();
     assert!(left.is_empty(), "{left:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// 整併還沒收尾時不改動備份（內容要用來確認與補回）。
+/// 中斷 iCloud：複製品、`.bak`、移除後保留的與整併備份裡的帳號密碼都清空，其他設定與小工具不受影響。
 #[test]
-fn unfinished_migration_backups_are_left_alone() {
+fn disconnecting_clears_the_saved_password_in_every_copy() {
+    let _turn = LINK_STATE.lock();
+    let dir = temp("copies");
+    let configs = dir.join("configs");
+    let registry = official_registry(&dir);
+    let settings = [
+        ("apple_id", "me@example.com"),
+        ("apple_app_password", "abcd-secret"),
+        ("google_client_secret", "shh-secret"),
+    ];
+    let (values, copy, _) = saved_and_duplicated(&dir, &registry, FOCUS, &settings);
+    let backup = dir.join("backups/before-widget-merge-1/configs");
+    let superseded = dir.join("backups/before-widget-merge-1/superseded/abc/configs");
+    let source = configs.join(format!("{FOCUS}.toml"));
+    let kept = "com.deskkit.focus#7.toml";
+    let other = "com.example.other.toml";
+    for (folder, name) in [
+        (&configs, kept),
+        (&backup, "com.deskkit.notes-todo.toml"),
+        (&superseded, "com.deskkit.focus.toml"),
+        (&configs, other),
+    ] {
+        std::fs::create_dir_all(folder).expect("dir");
+        std::fs::copy(&source, folder.join(name)).expect("copy");
+    }
+    let (main, bak, copied) = (
+        format!("{FOCUS}.toml"),
+        format!("{FOCUS}.toml.bak"),
+        format!("{copy}.toml"),
+    );
+    let all = [
+        (&configs, main.as_str()),
+        (&configs, bak.as_str()),
+        (&configs, copied.as_str()),
+        (&configs, kept),
+        (&backup, "com.deskkit.notes-todo.toml"),
+        (&superseded, "com.deskkit.focus.toml"),
+    ];
+    let password = |folder: &Path, name: &str| stored(folder, name, "apple_app_password");
+    // 中斷別的帳號不影響
+    clear_for_action(&configs, FOCUS, "todo/disconnect?google");
+    for (folder, name) in all {
+        assert!(is_encrypted(password(folder, name)), "{name}");
+    }
+    clear_for_action(&configs, FOCUS, "todo/disconnect?apple");
+    for (folder, name) in all {
+        for key in ["apple_id", "apple_app_password"] {
+            assert_eq!(stored(folder, name, key).as_deref(), Some("\"\""), "{name}");
+        }
+        assert!(
+            is_encrypted(stored(folder, name, "google_client_secret")),
+            "{name}"
+        );
+    }
+    assert!(is_encrypted(password(&configs, other)));
+
+    // 設定頁不知道剛才的清除，送回舊值時不會寫回去
+    let mut stale = values.clone();
+    keep_cleared(&configs, &copy, &mut stale);
+    assert!(stale["apple_id"].is_empty() && stale["apple_app_password"].is_empty());
+    assert_eq!(stale["google_client_secret"], "shh-secret");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 整併還沒收尾時不改動備份（內容要用來確認與補回）；先記下來，收尾後的啟動再清除。
+#[test]
+fn unfinished_migration_backups_are_cleared_after_it_finishes() {
     let _turn = LINK_STATE.lock();
     let dir = temp("unfinished");
     let backup = dir.join("backups/b1/configs");
     std::fs::create_dir_all(&backup).expect("dir");
-    let values = BTreeMap::from([("google_client_secret".to_string(), "s".to_string())]);
-    crate::save_widget_config_dpapi(&backup, "com.deskkit.calendar", &values).expect("save");
-    let file = backup.join("com.deskkit.calendar.toml");
-    let before = std::fs::read(&file).expect("backup");
+    let values = BTreeMap::from([("apple_app_password".to_string(), "s".to_string())]);
+    crate::save_widget_config_dpapi(&backup, "com.deskkit.notes-todo", &values).expect("save");
+    let name = "com.deskkit.notes-todo.toml";
+    let before = std::fs::read(backup.join(name)).expect("backup");
     let journal = dir.join(crate::package_migration::JOURNAL_FILE);
-    std::fs::create_dir_all(journal.parent().expect("parent")).expect("dir");
+    let folder = journal.parent().expect("parent");
+    std::fs::create_dir_all(folder).expect("dir");
     std::fs::write(&journal, "{}").expect("journal");
-    clear_for_action(&dir.join("configs"), TIME, "calendar/disconnect?google");
-    assert_eq!(std::fs::read(&file).expect("backup"), before);
+    for _ in 0..2 {
+        clear_for_action(&dir.join("configs"), FOCUS, "todo/disconnect?apple");
+    }
+    // 下次啟動仍未收尾：維持原樣，繼續等
+    finish_deferred(&dir);
+    assert_eq!(std::fs::read(backup.join(name)).expect("backup"), before);
     std::fs::remove_file(&journal).expect("journal");
-    clear_for_action(&dir.join("configs"), TIME, "calendar/disconnect?google");
-    assert_ne!(std::fs::read(&file).expect("backup"), before);
+    finish_deferred(&dir);
+    assert_eq!(
+        stored(&backup, name, "apple_app_password").as_deref(),
+        Some("\"\"")
+    );
+    assert!(!folder.exists(), "清除後不留下記錄");
     let _ = std::fs::remove_dir_all(&dir);
 }

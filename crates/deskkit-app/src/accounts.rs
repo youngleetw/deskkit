@@ -601,7 +601,7 @@ impl AccountDesk {
 }
 
 mod saved_login;
-pub use saved_login::{apply_cleared, clear_for_action, keep_cleared};
+pub use saved_login::{apply_cleared, clear_for_action, finish_deferred, keep_cleared};
 
 mod preview;
 pub use preview::render_previews;

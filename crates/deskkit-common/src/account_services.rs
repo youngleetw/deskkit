@@ -24,7 +24,8 @@ pub struct AccountService {
     /// 每次登入前都要先讓使用者看過的說明；宿主沒有收到確認就不會開始登入
     /// （替其他服務加上說明只要填這一欄）
     pub notice: Option<&'static str>,
-    /// 中斷連結時一併清空的設定（舊版存在設定裡的帳號、密碼與用戶端密鑰），複製出來的每一份都清空
+    /// 中斷連結時一併清空的設定（舊版存在設定裡的帳號與密碼），複製出來的每一份都清空。
+    /// 使用者自己的 Google 用戶端不列在這裡：它不是帳號，而且沒有地方可以重新輸入
     pub clear_keys: &'static [&'static str],
 }
 
@@ -131,10 +132,7 @@ const GROUPS: &[AccountGroup] = &[
     AccountGroup {
         package: "com.deskkit.time",
         services: &[
-            AccountService {
-                clear_keys: &["google_client_secret"],
-                ..oauth("calendar_google", "Google 日曆", &["calendar"])
-            },
+            oauth("calendar_google", "Google 日曆", &["calendar"]),
             oauth("calendar_microsoft", "Microsoft 365", &["calendar"]),
         ],
         feeds_key: Some("ics_url"),
@@ -149,10 +147,7 @@ const GROUPS: &[AccountGroup] = &[
     AccountGroup {
         package: "com.deskkit.focus",
         services: &[
-            AccountService {
-                clear_keys: &["google_client_secret"],
-                ..oauth("todo_google", "Google 工作", &["checklist"])
-            },
+            oauth("todo_google", "Google 工作", &["checklist"]),
             oauth("todo_microsoft", "Microsoft To Do", &["checklist"]),
             // 沒有瀏覽器登入可用：只保留給已經連結的使用者（繼續同步、可以中斷連結）
             AccountService {
