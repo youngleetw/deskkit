@@ -27,48 +27,48 @@ preferred_interval_ms = 10000
 [[config]]
 key = "mode"
 label = "顯示內容"
-description = "列出所有裝置，或只專注一部裝置"
 type = "choice"
 default = "multi-device"
-presentation = "segmented"
+presentation = "tiles"
 
 [[config.options]]
 value = "multi-device"
-label = "多裝置總覽"
+label = "裝置電量"
+picture = "icon:devices"
 
 [[config.options]]
 value = "single-device"
 label = "單一裝置"
+picture = "icon:battery"
 
 [[config]]
 key = "multi_device_display_style"
 label = "顯示風格"
-description = "以電量條或圓環呈現；放不下的裝置會標示台數"
 type = "choice"
 default = "bars"
-presentation = "segmented"
+presentation = "tiles"
 visible_when = { key = "mode", equals = "multi-device" }
 
 [[config.options]]
 value = "bars"
-label = "條列進度"
+label = "橫條"
+picture = "battery_bars"
 
 [[config.options]]
 value = "rings"
-label = "圓環網格"
+label = "圓環"
+picture = "battery_rings"
 
 [[config]]
 key = "include_host_battery"
 label = "顯示本機電池"
-description = "筆電會把本機電池和無線裝置列在一起"
 type = "bool"
 default = "true"
 visible_when = { key = "mode", equals = "multi-device" }
 
 [[config]]
 key = "show_wireless"
-label = "顯示無線裝置電量"
-description = "顯示以藍牙或無線接收器連接的滑鼠、鍵盤、耳機與手把電量"
+label = "顯示無線裝置"
 type = "bool"
 default = "true"
 visible_when = { key = "mode", equals = "multi-device" }
@@ -76,7 +76,6 @@ visible_when = { key = "mode", equals = "multi-device" }
 [[config]]
 key = "target_mode"
 label = "顯示哪部裝置"
-description = "選擇固定顯示的裝置，或自動顯示電量最低的裝置"
 type = "choice"
 default = "auto_lowest"
 presentation = "dropdown"
@@ -104,8 +103,8 @@ label = "無線裝置 #3"
 
 [[config]]
 key = "device_keyword"
-label = "依名稱指定裝置（選填）"
-description = "輸入裝置名稱中的關鍵字（例如 AirPods、MX Master）就會優先顯示那部裝置；留空時依上方的選擇"
+label = "依名稱指定裝置"
+description = "例如 AirPods；留空時依上方的選擇"
 type = "text"
 default = ""
 visible_when = { key = "mode", equals = "single-device" }
@@ -113,24 +112,25 @@ visible_when = { key = "mode", equals = "single-device" }
 [[config]]
 key = "single_device_display_style"
 label = "顯示風格"
-description = "以圓環或大數字搭配進度條呈現電量"
 type = "choice"
 default = "ring"
-presentation = "segmented"
+presentation = "tiles"
 visible_when = { key = "mode", equals = "single-device" }
 
 [[config.options]]
 value = "ring"
-label = "圓環儀表"
+label = "圓環"
+picture = "battery_ring"
 
 [[config.options]]
 value = "horizontal_bar"
-label = "橫式詳情"
+label = "大數字"
+picture = "battery_value"
 
 [[config]]
 key = "low_battery_warn"
 label = "低電量提醒（%）"
-description = "沒在充電的裝置電量低於或等於這個數值時會變成紅色"
+description = "低於或等於這個電量時變成紅色"
 type = "number"
 default = "15"
 min = 5
@@ -141,7 +141,7 @@ tier = "advanced"
 [[config]]
 key = "show_protocol"
 label = "顯示連線方式"
-description = "標示裝置是用藍牙還是無線接收器連線；空間有限的版面不顯示"
+description = "藍牙或無線接收器"
 type = "bool"
 default = "false"
 tier = "advanced"

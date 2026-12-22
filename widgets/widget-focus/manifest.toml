@@ -27,35 +27,38 @@ preferred_interval_ms = 1000
 
 [[config]]
 key = "mode"
-label = "模式"
-description = "待辦清單或專注倒數；切換後另一邊的內容與計時都會保留"
+label = "顯示內容"
 type = "choice"
 default = "todo"
+presentation = "tiles"
 
 [[config.options]]
 value = "todo"
-label = "待辦便條"
+label = "待辦"
+picture = "icon:checklist"
 
 [[config.options]]
 value = "pomodoro"
-label = "專注番茄鐘"
+label = "番茄鐘"
+picture = "icon:stopwatch"
 
 [[config]]
 key = "display_style"
 label = "顯示風格"
-description = "以圓環或大字搭配進度條顯示剩餘時間"
 type = "choice"
 default = "ring_focus"
-presentation = "dropdown"
+presentation = "tiles"
 visible_when = { key = "mode", equals = "pomodoro" }
 
 [[config.options]]
 value = "ring_focus"
-label = "圓環焦點"
+label = "圓環"
+picture = "timer_ring"
 
 [[config.options]]
 value = "bar_minimal"
-label = "極簡進度條"
+label = "大數字"
+picture = "timer_value"
 
 [[config.options]]
 value = "dashboard"
@@ -65,7 +68,7 @@ legacy = true
 [[config]]
 key = "phase"
 label = "目前階段"
-description = "切換後會從這個階段的完整時間重新倒數"
+description = "切換後重新倒數"
 type = "choice"
 default = "work"
 presentation = "dropdown"
@@ -86,7 +89,6 @@ label = "長休息 15 分鐘"
 [[config]]
 key = "work_minutes"
 label = "專注時間（分鐘）"
-description = "每次專注要倒數幾分鐘（預設 25 分鐘）"
 type = "number"
 default = "25"
 min = 10
