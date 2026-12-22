@@ -2,15 +2,43 @@
 //!
 //! # 契約
 //! - **版面與設定一起遷移**：[`migrate_instances`] 同時改寫實例鍵與該實例的設定（寫入
-//!   [`MODE_CONFIG_KEY`]），版面資料（座標、尺寸、色調…）與其餘設定值原樣帶著走。以實例鍵為索引的
-//!   其他資料（堆疊成員、情境、通知、KV 資料夾、各螢幕位置…）由呼叫端以
-//!   [`MigrationPlan::new_key`] 換鍵。
+//!   [`MODE_CONFIG_KEY`]，並依 [`LegacyPackage::renamed_keys`] 改名），版面資料與其餘設定值原樣帶著走。
 //! - **絕不覆寫**：已使用新套件 ID 的實例保留原鍵並先佔位；舊實例只會分到未使用的鍵。
 //! - **確定性**：啟用中的實例依清單順序分配，其餘依（套件 ID、序號）排序後分配，與呼叫端的
 //!   走訪順序無關。
 //! - **冪等**：輸出再遷移一次不會有任何變動。
 //! - ID 未改變的套件（`weather`／`stocks`／`ai-usage`／`launcher`）、第三方套件與無法解析的鍵
 //!   一律原樣保留，不重新編號、不加設定。
+//!
+//! # 停用中的實例：[`MigrationPlan::retained`]
+//! 宿主啟動時會刪除「不在啟用清單中的 `#n`」的設定、資料與外觀。舊套件的主實例停用時沒有後綴，
+//! 不會被清除；遷移後卻可能變成 `#n`。這些新鍵列在 `retained`，宿主必須：
+//! 1. 與新的啟用清單在**同一次原子寫入**中存進版面檔的持久欄位，以**聯集**加入，不可用之後
+//!    （通常為空）的計畫取代；
+//! 2. **每次啟動**都以 [`instance_keys_to_keep`] 的結果作為清除（設定、KV、外觀、位置、通知排程）的
+//!    保留清單，而不是只在遷移那一次；
+//! 3. 分配新實例時把它們當成已佔用（[`crate::instance::allocate_instance_key`]），否則新實例會拿到
+//!    同一個鍵並清掉它的資料；
+//! 4. 只在使用者重新啟用或明確刪除該實例、或解除安裝套件時移出清單。
+//!
+//! 舊版已移除、等待清除的 `#n` 不列入：它們照原規則在下次清除時刪除。情境使用中的 `#n` 由改寫後的
+//! 情境檔保留。
+//!
+//! # 以實例鍵為索引的資料
+//! 一律以 [`MigrationPlan::new_key`] 換鍵：`configs/<鍵>.toml`、`widget-data/<鍵>`、尺寸、色調、字型、
+//! 各螢幕位置、休眠位置、堆疊成員、情境實例（設定另以 [`LegacyPackage::migrate_config`] 改寫）與
+//! 通知排程。
+//!
+//! # 以套件 ID 為索引的資料
+//! | 資料 | 處理 |
+//! | --- | --- |
+//! | 內建套件移除清單 | [`migrate_removed_packages`] |
+//! | 類別覆寫 | [`migrate_package_categories`] |
+//! | 通知開關 | [`migrate_package_notifications`] |
+//! | 帳號權杖與 iCloud 密碼（`secrets/`） | [`plan_package_moves`]；檔名含套件 ID，密文不綁定名稱 |
+//! | 信任紀錄 | **不可搬移**：它證明的是舊 `.cwasm` 與舊 Manifest 的雜湊，不是套件名稱；新檔案必須由官方清單或本機編譯重新取得信任 |
+//! | 安全模式允許清單 | **不搬移**：只是當次復原期間對特定第三方程式碼的允許，新程式碼須重新允許 |
+//! | 縮圖與元件快取 | **不搬移**：由套件內容重新產生 |
 //!
 //! 本模組不做 I/O，也不會自動執行：宿主須在新套件可載入後、清除「不在啟用清單中的額外實例」
 //! 之前呼叫，並負責落盤順序（先寫新鍵的設定與資料 → 原子儲存版面 → 最後才刪除舊鍵檔案）。
@@ -37,6 +65,9 @@ pub struct LegacyPackage {
     pub mode: &'static str,
     /// 舊 Manifest 宣告的款式 ID（舊套件退役前仍須通過 [`check_manifest_family`]）
     pub legacy_variant: &'static str,
+    /// 需要改名的設定鍵（舊鍵、新鍵）：合併後同名但定義不同的鍵改為
+    /// `<模式的 snake_case>_<舊鍵>`；未列出的鍵沿用原名
+    pub renamed_keys: &'static [(&'static str, &'static str)],
 }
 
 impl LegacyPackage {
@@ -45,6 +76,48 @@ impl LegacyPackage {
     pub fn is_renamed(&self) -> bool {
         self.legacy_id != self.package_id
     }
+
+    /// 舊設定鍵在新套件中的名稱。
+    #[must_use]
+    pub fn new_config_key<'a>(&self, key: &'a str) -> &'a str
+    where
+        'static: 'a,
+    {
+        self.renamed_keys
+            .iter()
+            .find(|(old, _)| *old == key)
+            .map_or(key, |(_, new)| *new)
+    }
+
+    /// 把舊套件的一份設定改寫成新套件的格式：改名（含 `user_set`）並寫入模式。
+    ///
+    /// 值不解讀也不修改，加密值可直接傳入。ID 未改變的套件不做任何事。每份設定只應呼叫一次；
+    /// 重複呼叫也不會再有變動。
+    pub fn migrate_config(&self, config: &mut StoredConfig) {
+        if !self.is_renamed() {
+            return;
+        }
+        for (old, new) in self.renamed_keys {
+            if let Some(value) = config.values.remove(*old) {
+                config.values.insert((*new).to_string(), value);
+            }
+            if config.user_set.remove(*old) {
+                config.user_set.insert((*new).to_string());
+            }
+        }
+        config
+            .values
+            .insert(MODE_CONFIG_KEY.to_string(), self.mode.to_string());
+    }
+}
+
+/// 一份設定檔的內容（磁碟上的原始值，機密可維持加密）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoredConfig {
+    /// 設定值
+    pub values: BTreeMap<String, String>,
+    /// 使用者親自輸入過的鍵（見 [`crate::widget_config`]）
+    pub user_set: BTreeSet<String>,
 }
 
 /// 舊套件 ID →（新套件 ID、模式）的確定性對照表（22 條，涵蓋全部舊官方套件）。
@@ -54,132 +127,168 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
         package_id: "com.deskkit.system-monitor",
         mode: "overview",
         legacy_variant: "overview",
+        renamed_keys: &[("high_load_threshold", "overview_high_load_threshold")],
     },
     LegacyPackage {
         legacy_id: "com.deskkit.cpu-cores",
         package_id: "com.deskkit.system-monitor",
         mode: "cpu",
         legacy_variant: "cpu-cores",
+        renamed_keys: &[
+            ("high_load_threshold", "cpu_high_load_threshold"),
+            ("show_temperature", "cpu_show_temperature"),
+            ("display_style", "cpu_display_style"),
+        ],
     },
     LegacyPackage {
         legacy_id: "com.deskkit.memory",
         package_id: "com.deskkit.system-monitor",
         mode: "memory",
         legacy_variant: "memory",
+        renamed_keys: &[("display_style", "memory_display_style")],
     },
     LegacyPackage {
         legacy_id: "com.deskkit.gpu-monitor",
         package_id: "com.deskkit.system-monitor",
         mode: "gpu",
         legacy_variant: "gpu",
+        renamed_keys: &[
+            ("high_load_threshold", "gpu_high_load_threshold"),
+            ("show_temperature", "gpu_show_temperature"),
+            ("display_style", "gpu_display_style"),
+        ],
     },
     LegacyPackage {
         legacy_id: "com.deskkit.top-processes",
         package_id: "com.deskkit.system-monitor",
         mode: "processes",
         legacy_variant: "processes",
+        renamed_keys: &[("display_style", "processes_display_style")],
     },
     LegacyPackage {
         legacy_id: "com.deskkit.storage",
         package_id: "com.deskkit.io-network",
         mode: "disk-space",
         legacy_variant: "disk-space",
+        renamed_keys: &[("display_style", "disk_space_display_style")],
     },
     LegacyPackage {
         legacy_id: "com.deskkit.disk-activity",
         package_id: "com.deskkit.io-network",
         mode: "disk-io",
         legacy_variant: "disk-io",
+        renamed_keys: &[("display_style", "disk_io_display_style")],
     },
     LegacyPackage {
         legacy_id: "com.deskkit.network-status",
         package_id: "com.deskkit.io-network",
         mode: "network",
         legacy_variant: "network",
+        renamed_keys: &[("display_style", "network_display_style")],
     },
     LegacyPackage {
         legacy_id: "com.deskkit.battery",
         package_id: "com.deskkit.power",
         mode: "multi-device",
         legacy_variant: "multi-device",
+        renamed_keys: &[("display_style", "multi_device_display_style")],
     },
     LegacyPackage {
         legacy_id: "com.deskkit.device-battery",
         package_id: "com.deskkit.power",
         mode: "single-device",
         legacy_variant: "single-device",
+        renamed_keys: &[("display_style", "single_device_display_style")],
     },
     LegacyPackage {
         legacy_id: "com.deskkit.calendar",
         package_id: "com.deskkit.time",
         mode: "calendar",
         legacy_variant: "calendar",
+        renamed_keys: &[
+            ("show_lunar", "calendar_show_lunar"),
+            ("display_style", "calendar_display_style"),
+        ],
     },
     LegacyPackage {
         legacy_id: "com.deskkit.clock",
         package_id: "com.deskkit.time",
         mode: "clock",
         legacy_variant: "clock-lunar",
+        renamed_keys: &[
+            ("show_lunar", "clock_show_lunar"),
+            ("display_style", "clock_display_style"),
+        ],
     },
     LegacyPackage {
         legacy_id: "com.deskkit.countdown",
         package_id: "com.deskkit.time",
         mode: "countdown",
         legacy_variant: "countdown",
+        renamed_keys: &[("display_style", "countdown_display_style")],
     },
     LegacyPackage {
         legacy_id: "com.deskkit.time-progress",
         package_id: "com.deskkit.time",
         mode: "progress",
         legacy_variant: "time-progress",
+        renamed_keys: &[("display_style", "progress_display_style")],
     },
     LegacyPackage {
         legacy_id: "com.deskkit.notes-todo",
         package_id: "com.deskkit.focus",
         mode: "todo",
         legacy_variant: "todo",
+        renamed_keys: &[],
     },
     LegacyPackage {
         legacy_id: "com.deskkit.pomodoro",
         package_id: "com.deskkit.focus",
         mode: "pomodoro",
         legacy_variant: "pomodoro",
+        renamed_keys: &[],
     },
     LegacyPackage {
         legacy_id: "com.deskkit.media-player",
         package_id: "com.deskkit.media",
         mode: "now-playing",
         legacy_variant: "now-playing",
+        renamed_keys: &[],
     },
     LegacyPackage {
         legacy_id: "com.deskkit.quick-actions",
         package_id: "com.deskkit.media",
         mode: "volume-mixer",
         legacy_variant: "volume-mixer",
+        renamed_keys: &[],
     },
     LegacyPackage {
         legacy_id: "com.deskkit.weather",
         package_id: "com.deskkit.weather",
         mode: "forecast",
         legacy_variant: "weather",
+        renamed_keys: &[],
     },
     LegacyPackage {
         legacy_id: "com.deskkit.stocks",
         package_id: "com.deskkit.stocks",
         mode: "watchlist",
         legacy_variant: "stocks",
+        renamed_keys: &[],
     },
     LegacyPackage {
         legacy_id: "com.deskkit.ai-usage",
         package_id: "com.deskkit.ai-usage",
         mode: "usage",
         legacy_variant: "ai-usage",
+        renamed_keys: &[],
     },
     LegacyPackage {
         legacy_id: "com.deskkit.launcher",
         package_id: "com.deskkit.launcher",
         mode: "grid",
         legacy_variant: "launcher",
+        renamed_keys: &[],
     },
 ];
 
@@ -205,8 +314,8 @@ pub struct KeyMigration {
     pub old_key: String,
     /// 新實例鍵
     pub new_key: String,
-    /// 要寫入該實例設定 [`MODE_CONFIG_KEY`] 的模式
-    pub mode: &'static str,
+    /// 舊套件的對照（以 [`LegacyPackage::migrate_config`] 改寫這個實例的設定）
+    pub legacy: &'static LegacyPackage,
 }
 
 /// 遷移計畫：哪些實例鍵要換成什麼（不含未變動的鍵）。
@@ -215,6 +324,8 @@ pub struct KeyMigration {
 pub struct MigrationPlan {
     /// 要換鍵的實例，依分配順序排列
     pub entries: Vec<KeyMigration>,
+    /// 停用中、但清除流程必須保留的**新**實例鍵（宿主的義務見模組說明）
+    pub retained: Vec<String>,
     /// 非官方套件或格式不合法的鍵（原樣保留）
     pub unknown: Vec<String>,
     /// 目標套件的序號已用完而無法換鍵的舊實例（原樣保留，不遺失）
@@ -295,13 +406,31 @@ pub fn plan_instance_migration(enabled: &[String], others: &[String]) -> Migrati
             continue;
         };
         taken.insert(new_key.index());
+        // 停用的舊主實例原本不會被清除；停用的舊 `#n` 則是已移除、等待清除的實例
+        if !new_key.is_primary() && package_of(key) == *key && !enabled.iter().any(|e| e == key) {
+            plan.retained.push(new_key.to_string());
+        }
         plan.entries.push(KeyMigration {
             old_key: (*key).to_string(),
             new_key: new_key.to_string(),
-            mode: legacy.mode,
+            legacy,
         });
     }
     plan
+}
+
+/// 啟動清除流程必須保留的實例鍵：啟用中、[`MigrationPlan::retained`] 累積下來的，以及情境使用中的。
+#[must_use]
+pub fn instance_keys_to_keep<'a>(
+    enabled: &'a [String],
+    retained: &'a [String],
+    scene_keys: &'a [String],
+) -> BTreeSet<&'a str> {
+    [enabled, retained, scene_keys]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect()
 }
 
 /// 一個實例的完整持久化狀態：版面資料與設定。
@@ -313,11 +442,11 @@ pub struct StoredInstance<L> {
     pub enabled: bool,
     /// 呼叫端的版面資料（座標、尺寸、色調…）；遷移不解讀、不修改
     pub layout: L,
-    /// 該實例設定檔的鍵值（沒有設定檔時為 `None`）
-    pub config: Option<BTreeMap<String, String>>,
+    /// 該實例的設定（沒有設定檔時為 `None`）
+    pub config: Option<StoredConfig>,
 }
 
-/// 遷移一組實例：換鍵、寫入模式，版面與其餘設定值原樣保留；數量與順序不變。
+/// 遷移一組實例：換鍵、改寫設定，版面原樣保留；數量與順序不變。
 ///
 /// 純函數且冪等（保證見模組說明）。`instances` 必須包含所有仍有資料的實例。
 pub fn migrate_instances<L>(
@@ -336,9 +465,9 @@ pub fn migrate_instances<L>(
         .map(|mut item| {
             if let Some(entry) = plan.entry(&item.instance_key) {
                 item.instance_key.clone_from(&entry.new_key);
-                item.config
-                    .get_or_insert_default()
-                    .insert(MODE_CONFIG_KEY.to_string(), entry.mode.to_string());
+                entry
+                    .legacy
+                    .migrate_config(item.config.get_or_insert_default());
             }
             item
         })
@@ -358,10 +487,7 @@ pub fn migrate_removed_packages(removed: &[String]) -> Vec<String> {
         .cloned()
         .collect();
     for family in FAMILIES {
-        let mut members = LEGACY_MIGRATION_MAP
-            .iter()
-            .filter(|legacy| legacy.package_id == family.package_id && legacy.is_renamed())
-            .peekable();
+        let mut members = renamed_members(family.package_id).peekable();
         let all_removed = members.peek().is_some()
             && members.all(|legacy| removed.iter().any(|id| id == legacy.legacy_id));
         if all_removed && !out.iter().any(|id| id == family.package_id) {
@@ -369,6 +495,93 @@ pub fn migrate_removed_packages(removed: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// 某個整合套件的舊成員（只含 ID 有改變的），依對照表順序。
+fn renamed_members(package_id: &str) -> impl Iterator<Item = &'static LegacyPackage> + '_ {
+    LEGACY_MIGRATION_MAP
+        .iter()
+        .filter(move |legacy| legacy.package_id == package_id && legacy.is_renamed())
+}
+
+/// 遷移類別覆寫（套件 ID → 類別 ID）。
+///
+/// 整合套件只能有一個類別。多個舊套件的覆寫不同時，依序採用：
+/// 1. 整合套件本身已有的覆寫；
+/// 2. 使用者自訂類別（`custom:*`）優先於內建類別——那是使用者刻意建立的分類；
+/// 3. 其中有實例啟用的套件優先，依啟用清單順序；其餘依對照表順序。
+///
+/// 沒有覆寫的舊套件不參與：例如 `cpu-cores` 在 `custom:1`、`memory` 維持預設時，整合後的
+/// 系統監測歸入 `custom:1`。`enabled` 為遷移**前**的啟用清單。
+#[must_use]
+pub fn migrate_package_categories(
+    overrides: &BTreeMap<String, String>,
+    enabled: &[String],
+) -> BTreeMap<String, String> {
+    let mut out = without_renamed(overrides);
+    for family in FAMILIES {
+        let winner = renamed_members(family.package_id)
+            .filter_map(|legacy| Some((legacy, overrides.get(legacy.legacy_id)?)))
+            // `min_by_key` 同分時取第一個，也就是對照表順序
+            .min_by_key(|(legacy, category)| {
+                let rank = enabled
+                    .iter()
+                    .position(|key| package_of(key) == legacy.legacy_id)
+                    .unwrap_or(usize::MAX);
+                (!category.starts_with("custom:"), rank)
+            });
+        if let Some((_, category)) = winner {
+            out.entry(family.package_id.to_string())
+                .or_insert_with(|| category.clone());
+        }
+    }
+    out
+}
+
+/// 遷移各套件的通知開關。
+///
+/// 整合套件已有設定時沿用；否則只要有一個舊套件被使用者關閉就關閉——絕不重新開啟使用者關掉的通知。
+#[must_use]
+pub fn migrate_package_notifications(
+    per_package: &BTreeMap<String, bool>,
+) -> BTreeMap<String, bool> {
+    let mut out = without_renamed(per_package);
+    for family in FAMILIES {
+        let merged = renamed_members(family.package_id)
+            .filter_map(|legacy| per_package.get(legacy.legacy_id).copied())
+            .reduce(|a, b| a && b);
+        if let Some(on) = merged {
+            out.entry(family.package_id.to_string()).or_insert(on);
+        }
+    }
+    out
+}
+
+/// 去掉已改名的舊套件，其餘項目原樣保留。
+fn without_renamed<T: Clone>(by_package: &BTreeMap<String, T>) -> BTreeMap<String, T> {
+    by_package
+        .iter()
+        .filter(|(id, _)| legacy_package(id).is_none_or(|legacy| !legacy.is_renamed()))
+        .map(|(id, value)| (id.clone(), value.clone()))
+        .collect()
+}
+
+/// 以套件 ID 命名、不能合併的資料（帳號權杖、iCloud 密碼）該從哪個 ID 搬到哪個 ID。
+///
+/// `owners` 為目前擁有**同一種**資料的套件 ID（每種憑證分開計算）。目標已有資料時不搬移（絕不覆寫）；
+/// 同一目標有多個來源時只搬對照表順序的第一個。未列出的來源原樣留在原處，由呼叫端決定去留。
+#[must_use]
+pub fn plan_package_moves(owners: &[String]) -> Vec<(&'static str, &'static str)> {
+    let owns = |id: &str| owners.iter().any(|owner| owner == id);
+    FAMILIES
+        .iter()
+        .filter(|family| !owns(family.package_id))
+        .filter_map(|family| {
+            renamed_members(family.package_id)
+                .find(|legacy| owns(legacy.legacy_id))
+                .map(|legacy| (legacy.legacy_id, legacy.package_id))
+        })
+        .collect()
 }
 
 /// 解析實例鍵（含 `#n` 後綴）成（家族、款式）；多模式套件回傳預設模式（見 [`family_of_package`]）。
@@ -460,18 +673,259 @@ mod tests {
             instance_key: key.to_string(),
             enabled,
             layout,
-            config: Some(BTreeMap::from([(
-                "display_style".to_string(),
-                format!("style-{layout}"),
-            )])),
+            config: Some(StoredConfig {
+                values: BTreeMap::from([
+                    ("display_style".to_string(), format!("style-{layout}")),
+                    ("host_injected".to_string(), layout.to_string()),
+                ]),
+                user_set: strings(&["display_style"]).into_iter().collect(),
+            }),
         }
     }
 
     fn mode_of(item: &StoredInstance<u32>) -> Option<&str> {
         item.config
             .as_ref()
-            .and_then(|config| config.get(MODE_CONFIG_KEY))
+            .and_then(|config| config.values.get(MODE_CONFIG_KEY))
             .map(String::as_str)
+    }
+
+    /// 除了改名與新增的模式之外，設定值與 `user_set` 一個都不能少、不能多。
+    fn assert_config_carried_over(
+        legacy: &LegacyPackage,
+        old: &StoredInstance<u32>,
+        new: &StoredInstance<u32>,
+    ) {
+        let old = old.config.as_ref().expect("old config");
+        let new = new.config.as_ref().expect("new config");
+        assert_eq!(new.values.len(), old.values.len() + 1);
+        assert_eq!(new.user_set.len(), old.user_set.len());
+        for (key, value) in &old.values {
+            assert_eq!(new.values.get(legacy.new_config_key(key)), Some(value));
+        }
+        for key in &old.user_set {
+            assert!(new.user_set.contains(legacy.new_config_key(key)), "{key}");
+        }
+    }
+
+    /// 倉庫裡各舊套件 Manifest 的 `[[config]]`（套件退役後檔案不存在，由下方測試略過）。
+    fn legacy_manifest_fields(legacy_id: &str) -> Option<Vec<crate::WidgetConfigField>> {
+        let widgets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../widgets");
+        std::fs::read_dir(widgets).ok()?.flatten().find_map(|dir| {
+            let raw = std::fs::read_to_string(dir.path().join("manifest.toml")).ok()?;
+            let manifest = WidgetManifest::from_toml_str(&raw).ok()?;
+            (manifest.widget.id == legacy_id).then_some(manifest.config)
+        })
+    }
+
+    /// 以真實 Manifest 核對改名表：合併後共用的鍵必須型別、選項、範圍與預設值都相同；
+    /// 改名的鍵必須真的存在、遵守命名規則，且機密判定不變（否則會改以明文落地）。
+    #[test]
+    fn 改名表與舊_manifest_一致且合併後沒有衝突() {
+        for family in FAMILIES {
+            let mut merged: BTreeMap<String, crate::WidgetConfigField> = BTreeMap::new();
+            for legacy in renamed_members(family.package_id) {
+                let Some(fields) = legacy_manifest_fields(legacy.legacy_id) else {
+                    continue;
+                };
+                for (old, new) in legacy.renamed_keys {
+                    assert!(fields.iter().any(|f| f.key == *old), "{old}");
+                    assert_eq!(*new, format!("{}_{old}", legacy.mode.replace('-', "_")));
+                    assert_eq!(
+                        crate::is_sensitive_config_key(old),
+                        crate::is_sensitive_config_key(new)
+                    );
+                }
+                for field in fields {
+                    let key = legacy.new_config_key(&field.key).to_string();
+                    assert_ne!(key, MODE_CONFIG_KEY);
+                    let Some(other) = merged.get(&key) else {
+                        merged.insert(key, field);
+                        continue;
+                    };
+                    let shape = |f: &crate::WidgetConfigField| {
+                        let mut f = f.clone();
+                        f.description = String::new();
+                        format!("{f:?}")
+                    };
+                    assert_eq!(shape(other), shape(&field), "{} {key}", family.package_id);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn 設定改名含使用者輸入標記且重複執行不變() {
+        let clock = legacy_package("com.deskkit.clock").expect("clock");
+        let mut config = StoredConfig {
+            values: BTreeMap::from([
+                ("display_style".to_string(), "digits".to_string()),
+                ("show_lunar".to_string(), "false".to_string()),
+                ("use_24h".to_string(), "false".to_string()),
+            ]),
+            user_set: strings(&["show_lunar", "use_24h"]).into_iter().collect(),
+        };
+        clock.migrate_config(&mut config);
+        let expected = StoredConfig {
+            values: BTreeMap::from([
+                ("clock_display_style".to_string(), "digits".to_string()),
+                ("clock_show_lunar".to_string(), "false".to_string()),
+                ("use_24h".to_string(), "false".to_string()),
+                ("mode".to_string(), "clock".to_string()),
+            ]),
+            user_set: strings(&["clock_show_lunar", "use_24h"])
+                .into_iter()
+                .collect(),
+        };
+        assert_eq!(config, expected);
+        clock.migrate_config(&mut config);
+        assert_eq!(config, expected);
+        // ID 未變的套件：設定完全不動
+        let weather = legacy_package("com.deskkit.weather").expect("weather");
+        let mut untouched = StoredConfig::default();
+        weather.migrate_config(&mut untouched);
+        assert_eq!(untouched, StoredConfig::default());
+    }
+
+    /// 宿主啟動清除規則的模型（deskkit-app `removal::sweep_removed_instances`）：
+    /// 刪除磁碟上不在保留清單中的 `#n`；沒有後綴的鍵永遠不刪。
+    fn sweep_model(disk: &mut BTreeSet<String>, keep: &BTreeSet<&str>) {
+        disk.retain(|key| {
+            InstanceKey::parse(key).is_none_or(|k| k.is_primary()) || keep.contains(key.as_str())
+        });
+    }
+
+    #[test]
+    fn 停用中的實例在之後每次啟動的清除中都保留() {
+        // 時鐘啟用；行事曆停用但存有訂閱網址；`clock#2` 是上次移除、等待清除的副本
+        let (after, plan) = migrate_instances(vec![
+            stored("com.deskkit.clock", true, 1),
+            stored("com.deskkit.calendar", false, 2),
+            stored("com.deskkit.clock#2", false, 3),
+        ]);
+        assert_eq!(after[1].instance_key, "com.deskkit.time#2");
+        assert_eq!(plan.retained, strings(&["com.deskkit.time#2"]));
+        let all: BTreeSet<String> = after.iter().map(|i| i.instance_key.clone()).collect();
+        let enabled = strings(&["com.deskkit.time"]);
+
+        // 沒有遵守契約時，行事曆的資料確實會被刪除（模型有效）
+        let mut naive = all.clone();
+        sweep_model(&mut naive, &instance_keys_to_keep(&enabled, &[], &[]));
+        assert!(!naive.contains("com.deskkit.time#2"));
+
+        let mut disk = all;
+        let mut retained: Vec<String> = Vec::new();
+        for launch in 1..=3 {
+            // 第一次啟動取得計畫；之後重跑沒有新內容，聯集不會清空既有清單
+            let new = if launch == 1 {
+                plan.retained.clone()
+            } else {
+                let again = plan_instance_migration(&enabled, &retained);
+                assert!(again.is_noop());
+                again.retained
+            };
+            retained.extend(new);
+            sweep_model(&mut disk, &instance_keys_to_keep(&enabled, &retained, &[]));
+            assert_eq!(
+                disk.iter().map(String::as_str).collect::<Vec<_>>(),
+                ["com.deskkit.time", "com.deskkit.time#2"],
+                "第 {launch} 次啟動"
+            );
+        }
+        // 新增的實例不可拿到保留中的鍵
+        let occupied = instance_keys_to_keep(&enabled, &retained, &[]);
+        let next = instance::allocate_instance_key("com.deskkit.time", occupied);
+        assert_eq!(next.map(|k| k.index()), Some(3));
+    }
+
+    #[test]
+    fn 停用中的實例取得主鍵時不需要保留清單() {
+        let plan = plan_instance_migration(&[], &strings(&["com.deskkit.calendar"]));
+        assert_eq!(plan.entries[0].new_key, "com.deskkit.time");
+        assert_eq!(plan.retained.len(), 0);
+    }
+
+    fn owned<T: Clone>(items: &[(&str, T)]) -> BTreeMap<String, T> {
+        items
+            .iter()
+            .map(|(id, value)| ((*id).to_string(), value.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn 類別覆寫的衝突規則() {
+        let id = |tail: &str| format!("com.deskkit.{tail}");
+        let run = |items: &[(&str, &str)], enabled: &[&str]| {
+            let overrides: BTreeMap<String, String> = items
+                .iter()
+                .map(|(tail, category)| (id(tail), (*category).to_string()))
+                .collect();
+            let enabled: Vec<String> = enabled.iter().map(|tail| id(tail)).collect();
+            let out = migrate_package_categories(&overrides, &enabled);
+            assert_eq!(migrate_package_categories(&out, &enabled), out, "冪等");
+            assert!(out.keys().all(|key| renamed_legacy(key).is_none()));
+            out.get("com.deskkit.system-monitor").cloned()
+        };
+        // 自訂類別優先於內建類別，即使後者啟用中
+        let mixed = [("cpu-cores", "custom:1"), ("memory", "tools")];
+        assert_eq!(run(&mixed, &["memory"]).as_deref(), Some("custom:1"));
+        // 都是自訂：啟用清單順序決定，其次對照表順序
+        let both = [("cpu-cores", "custom:1"), ("memory", "custom:2")];
+        let order = ["memory#2", "cpu-cores"];
+        assert_eq!(run(&both, &order).as_deref(), Some("custom:2"));
+        assert_eq!(run(&both, &[]).as_deref(), Some("custom:1"));
+        // 整合套件已有的覆寫不被取代
+        let existing = [("cpu-cores", "custom:1"), ("system-monitor", "media")];
+        assert_eq!(run(&existing, &[]).as_deref(), Some("media"));
+        // 不相關的項目原樣保留
+        let other = owned(&[
+            ("com.other.x", "custom:9".to_string()),
+            ("com.deskkit.weather", "custom:3".to_string()),
+        ]);
+        assert_eq!(migrate_package_categories(&other, &[]), other);
+    }
+
+    #[test]
+    fn 通知開關_關閉優先且不重新開啟() {
+        let before = owned(&[
+            ("com.deskkit.pomodoro", false),
+            ("com.deskkit.notes-todo", true),
+            ("com.deskkit.countdown", true),
+            ("com.other.x", false),
+        ]);
+        let after = migrate_package_notifications(&before);
+        let expected = owned(&[
+            ("com.deskkit.focus", false),
+            ("com.deskkit.time", true),
+            ("com.other.x", false),
+        ]);
+        assert_eq!(after, expected);
+        assert_eq!(migrate_package_notifications(&after), after);
+        // 整合套件已有的開關不被取代
+        let decided = owned(&[("com.deskkit.focus", true), ("com.deskkit.pomodoro", false)]);
+        assert_eq!(
+            migrate_package_notifications(&decided).get("com.deskkit.focus"),
+            Some(&true)
+        );
+    }
+
+    #[test]
+    fn 帳號資料搬移不覆寫目標() {
+        let owners = strings(&[
+            "com.deskkit.notes-todo",
+            "com.deskkit.calendar",
+            "com.deskkit.ai-usage",
+            "com.other.x",
+        ]);
+        assert_eq!(
+            plan_package_moves(&owners),
+            [
+                ("com.deskkit.calendar", "com.deskkit.time"),
+                ("com.deskkit.notes-todo", "com.deskkit.focus"),
+            ]
+        );
+        let taken = strings(&["com.deskkit.calendar", "com.deskkit.time"]);
+        assert_eq!(plan_package_moves(&taken).len(), 0);
     }
 
     /// 規格表逐條鎖定：22 個舊 ID 的去向。
@@ -559,9 +1013,7 @@ mod tests {
             assert!(plan.unknown.is_empty() && plan.unallocated.is_empty());
             if legacy.is_renamed() {
                 assert_eq!(mode_of(&after[0]), Some(legacy.mode));
-                let mut config = after[0].config.clone().expect("config");
-                config.remove(MODE_CONFIG_KEY);
-                assert_eq!(Some(config), before.config);
+                assert_config_carried_over(legacy, &before, &after[0]);
             } else {
                 assert!(plan.is_noop());
                 assert_eq!(after[0], before, "ID 未變的套件不可有任何變動");
@@ -610,8 +1062,8 @@ mod tests {
             assert_eq!(old.layout, new.layout);
             assert!(InstanceKey::parse(&new.instance_key).is_some());
             assert!(renamed_legacy(&new.instance_key).is_none());
-            for (key, value) in old.config.iter().flatten() {
-                assert_eq!(new.config.as_ref().and_then(|c| c.get(key)), Some(value));
+            if let Some(legacy) = renamed_legacy(&old.instance_key) {
+                assert_config_carried_over(legacy, old, new);
             }
         }
         let (again, second) = migrate_instances(after.clone());

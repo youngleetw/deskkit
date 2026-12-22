@@ -215,6 +215,13 @@ pub fn find_builtin_category(key_or_name: &str) -> Option<BuiltinCategory> {
         .find(|c| c.id.eq_ignore_ascii_case(key) || c.name == key)
 }
 
+/// 顯示名稱是否與內建類別相同（使用者自訂類別的撞名判斷）。
+///
+/// 只比對名稱、不比對識別鍵：使用者把類別取名為「AI」「Media」並不等於內建的 `ai`、`media`。
+fn builtin_with_name(name: &str) -> Option<&'static BuiltinCategory> {
+    BUILTIN_CATEGORIES.iter().find(|c| c.name == name)
+}
+
 /// 官方小工具（含整併前的舊套件 ID）的內建類別；非官方套件為 `None`。
 fn official_category(widget_id: &str) -> Option<&'static str> {
     family_of_package(widget_id).map(|(family, _)| family.category_id)
@@ -334,7 +341,7 @@ fn is_duplicate_name(
     if name == "全部" || name.eq_ignore_ascii_case("all") {
         return true;
     }
-    if find_builtin_category(name).is_some() {
+    if builtin_with_name(name).is_some() {
         return true;
     }
     let lower = name.to_lowercase();
@@ -450,7 +457,7 @@ pub fn sanitize_categories<S: BuildHasher>(
         if name == "全部" || name.eq_ignore_ascii_case("all") {
             continue;
         }
-        if let Some(builtin) = find_builtin_category(&name) {
+        if let Some(builtin) = builtin_with_name(&name) {
             for target in overrides.values_mut().filter(|target| **target == id) {
                 *target = builtin.id.to_string();
             }
@@ -497,6 +504,28 @@ mod tests {
         assert_eq!(
             category("com.example.thirdparty", "時間效率"),
             CATEGORY_TIME
+        );
+    }
+
+    #[test]
+    fn custom_categories_named_like_a_builtin_id_are_kept() {
+        let mut custom = Vec::new();
+        for name in ["AI", "Media", "Tools", "Focus", "Storage", "Finance"] {
+            add_custom_category(&mut custom, name).expect(name);
+        }
+        let before = custom.clone();
+        let mut overrides: HashMap<String, String> = custom
+            .iter()
+            .map(|c| (format!("com.example.{}", c.color_hue), c.id.clone()))
+            .collect();
+        let overrides_before = overrides.clone();
+        sanitize_categories(&mut custom, &mut overrides);
+        assert_eq!(custom, before);
+        assert_eq!(overrides, overrides_before);
+        rename_custom_category(&mut custom, "custom:1", "system").expect("rename");
+        assert_eq!(
+            add_custom_category(&mut custom, "AI 與開發"),
+            Err(CategoryError::DuplicateName)
         );
     }
 
