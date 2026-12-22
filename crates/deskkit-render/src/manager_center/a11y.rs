@@ -334,6 +334,7 @@ pub(super) fn hit_key(hit: &HitId) -> String {
         HitId::InlineEditCommit => "inline:commit".to_string(),
         HitId::InlineEditCancel => "inline:cancel".to_string(),
         HitId::WidgetAction(w, a) => format!("w{w}:action:{a}"),
+        HitId::Account(w, hit) => super::accounts::hit_key(*w, hit),
         HitId::WidgetUninstall(w) => format!("w{w}:uninstall"),
         HitId::WelcomeDismiss => "welcome".to_string(),
         HitId::RecoveryDismiss => "recovery:dismiss".to_string(),
@@ -432,6 +433,20 @@ fn scene_sheet_key(choice: ManagerImportChoice) -> String {
         ManagerImportChoice::ReplaceDesktop => "scene-sheet:replace",
     }
     .to_string()
+}
+
+/// 「帳號」清單的控制項：開啟選單的按鈕帶展開狀態。
+fn describe_account_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
+    let HitId::Account(w, account) = hit else {
+        return None;
+    };
+    let (name, help, menu) = super::accounts::describe(ui, *w, account)?;
+    Some(if menu {
+        let open = ui.menu.as_ref().is_some_and(|m| m.anchor == *hit);
+        Description::disclosure(name, help, open)
+    } else {
+        Description::button(name, help)
+    })
 }
 
 /// 「情境」群組與匯入工作表的控制項（`R-27`）：名稱帶上情境名稱。
@@ -1292,6 +1307,7 @@ fn describe(ui: &ManagerUiState, hit: &HitId) -> Description {
         .or_else(|| describe_stack_control(ui, hit))
         .or_else(|| describe_scene_control(ui, hit))
         .or_else(|| describe_notify_control(ui, hit))
+        .or_else(|| describe_account_control(ui, hit))
         .or_else(|| describe_collapsible_group(ui, hit))
         .unwrap_or_else(|| Description::button(hit_key(hit), ""))
 }
@@ -1698,6 +1714,19 @@ pub fn collect_items(ui: &ManagerUiState) -> Vec<A11yItem> {
         dedupe_keys(&mut out);
         return out;
     }
+    if ui.accounts.sheet_open() {
+        // 登出的確認工作表：焦點同樣限制在工作表內
+        out.extend(ui.info_zones.iter().map(|z| text_item(z, Region::Dialog)));
+        out.extend(
+            ui.hits
+                .iter()
+                .filter(|z| matches!(z.id, HitId::Account(..)))
+                .map(|z| hit_item(ui, z, Region::Dialog, true)),
+        );
+        sort_items(&mut out);
+        dedupe_keys(&mut out);
+        return out;
+    }
     // 依 Windows 右上角視覺順序（由左至右：最小化 → 最大化／還原 → 關閉，對應 B12）
     for chrome_id in [
         HitId::MinimizeButton,
@@ -1788,7 +1817,7 @@ fn menu_items(ui: &ManagerUiState) -> Vec<A11yItem> {
                 bounds: rect,
                 enabled: !item.disabled,
                 focusable: true,
-                toggled: None,
+                toggled: item.toggle.then_some(item.checked),
                 selected: choice.then_some(item.checked),
                 expanded: None,
                 value: None,
@@ -1866,6 +1895,8 @@ pub fn refresh(ui: &mut ManagerUiState) {
     let items = focus_items(&ui.a11y_items);
     let dialog_default = if ui.consent.is_some() {
         Some(CONSENT_CANCEL_KEY.to_string())
+    } else if ui.scenes.sheet.is_none() && ui.accounts.sheet_open() {
+        Some(super::accounts::confirm_key(false).to_string())
     } else {
         // 匯入工作表的預設按鈕是「取代目前的桌面」（可復原）
         ui.scenes
@@ -2459,6 +2490,13 @@ pub fn tree_context(ui: &ManagerUiState, scale: f32) -> TreeContext {
                 ui.scenes.sheet.as_ref().map(|sheet| DialogInfo {
                     name: sheet.name.clone(),
                     help: sheet.details.join("；"),
+                    scroll: None,
+                })
+            })
+            .or_else(|| {
+                super::accounts::sheet_text(ui).map(|(name, help)| DialogInfo {
+                    name: name.to_string(),
+                    help: help.to_string(),
                     scroll: None,
                 })
             }),

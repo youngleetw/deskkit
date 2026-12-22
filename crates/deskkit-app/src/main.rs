@@ -11,6 +11,7 @@
 // 從終端執行自檢、預覽、稽核等模式時由 `attach_parent_console` 接回父主控台輸出。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod accounts;
 mod apply_update;
 mod audit_samples;
 mod background;
@@ -3503,6 +3504,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         };
                         // 「重新排列小工具」前的位置快照（供 A9 一鍵復原使用）
                         let mut pre_reset_snapshot: Option<Vec<(String, String, RectI32)>> = None;
+                        let mut account_desk = accounts::AccountDesk::default();
                         let mut event_cb = |ev: ManagerHostEvent<'_>| -> bool {
                             match ev {
                                 ManagerHostEvent::DesktopTick => {
@@ -4059,6 +4061,26 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 ManagerHostEvent::SceneCommand(cmd) => {
                                     // 下一個 `DesktopTick` 於桌面維護中處理（需要桌面狀態）
                                     scenes.enqueue(cmd);
+                                    true
+                                }
+                                ManagerHostEvent::QueryAccounts(seen, slot) => {
+                                    let env = accounts::AccountEnv {
+                                        widgets: &widgets,
+                                        registry: &registry,
+                                        configs_dir: &configs_dir,
+                                        tx: &weather_tx,
+                                    };
+                                    *slot = account_desk.query(seen, &env);
+                                    false
+                                }
+                                ManagerHostEvent::AccountCommand(command) => {
+                                    let env = accounts::AccountEnv {
+                                        widgets: &widgets,
+                                        registry: &registry,
+                                        configs_dir: &configs_dir,
+                                        tx: &weather_tx,
+                                    };
+                                    account_desk.command(&command, &env);
                                     true
                                 }
                                 ManagerHostEvent::QueryNotes(notes) => {
@@ -7656,6 +7678,7 @@ fn render_manager_previews(
             tab_idx
         );
     }
+    accounts::render_previews(gpu, registry, &base, &mut thumbs, out_dir)?;
     render_system_prefs_previews(gpu, registry, &base, &mut thumbs, out_dir)?;
     render_readme_previews(gpu, &base, out_dir)
 }

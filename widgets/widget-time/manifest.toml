@@ -97,7 +97,7 @@ description = "Google、Outlook 或 iCloud 行事曆的私人連結（https:// �
 type = "text"
 default = ""
 presentation = "account_source"
-group = "行程"
+group = "account"
 visible_when = { key = "mode", equals = "calendar" }
 
 [[config]]
@@ -343,7 +343,6 @@ visible_when = { key = "mode", equals = "clock" }
 
 [[actions]]
 id = "sync_calendar"
-mirrors_setting = "show_events"
 label = "立即同步行程"
 button_label = "立即同步"
 description = "重新取得訂閱行事曆與已連結帳號的近期行程"
@@ -351,7 +350,6 @@ visible_when = { key = "mode", equals = "calendar" }
 
 [[actions]]
 id = "connect_google"
-mirrors_setting = "google_client_id"
 label = "連結 Google 日曆"
 button_label = "連結帳號"
 description = "用預設瀏覽器登入，允許 DeskKit 讀取你的行程（要先填入 Google 用戶端 ID 與密鑰）"
@@ -360,7 +358,6 @@ visible_when = { key = "mode", equals = "calendar" }
 
 [[actions]]
 id = "disconnect_google"
-mirrors_setting = "google_client_id"
 label = "中斷 Google 日曆連結"
 button_label = "中斷連結"
 description = "刪除這台電腦上保存的 Google 登入授權"
@@ -368,7 +365,6 @@ visible_when = { key = "mode", equals = "calendar" }
 
 [[actions]]
 id = "connect_microsoft"
-mirrors_setting = "ms_client_id"
 label = "連結 Microsoft 365 行事曆"
 button_label = "連結帳號"
 description = "用預設瀏覽器登入，允許 DeskKit 讀取你的行程（要先填入 Microsoft 應用程式 ID）"
@@ -377,7 +373,6 @@ visible_when = { key = "mode", equals = "calendar" }
 
 [[actions]]
 id = "disconnect_microsoft"
-mirrors_setting = "ms_client_id"
 label = "中斷 Microsoft 365 連結"
 button_label = "中斷連結"
 description = "刪除這台電腦上保存的 Microsoft 登入授權"

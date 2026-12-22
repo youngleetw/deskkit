@@ -4,6 +4,7 @@
 //! [`LiveUpdate`] 回寫到對應小工具的設定鍵，再由宿主觸發 `on_config_changed`。
 //! 小工具以 `deskkit-action://<path>` 宿主動作要求同步，宿主把路徑交給 [`dispatch`]。
 
+pub mod accounts;
 pub(crate) mod ai_login;
 pub mod calendar;
 mod calendar_sys;
@@ -82,7 +83,17 @@ pub fn dispatch(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<LiveUpda
     stocks::handle(action_path, ctx, tx)
         || calendar::handle(action_path, ctx, tx)
         || todo::handle(action_path, ctx, tx)
-        || ai_login::handle(action_path, ctx, tx)
+        || dispatch_ai(action_path, ctx, tx)
+}
+
+/// AI 用量動作：派發時若閒置就會被受理，讓 [`accounts`] 知道是哪個帳號正在登入。
+fn dispatch_ai(action_path: &str, ctx: &ActionContext<'_>, tx: &Sender<LiveUpdate>) -> bool {
+    let was_idle = accounts::before_ai_dispatch(action_path, ctx.data_dir);
+    let handled = ai_login::handle(action_path, ctx, tx);
+    if handled && was_idle && ctx.permits(deskkit_common::host_actions::PERM_AI_USAGE) {
+        accounts::after_ai_dispatch(action_path, ctx.widget_id, ctx.data_dir);
+    }
+    handled
 }
 
 /// 以具名背景執行緒執行連結工作；建立失敗時僅記錄，不影響宿主。

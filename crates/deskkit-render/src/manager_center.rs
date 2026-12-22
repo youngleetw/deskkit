@@ -92,6 +92,7 @@ use crate::typography::{FontSystem, soften_weight};
 use crate::{RenderError, WallpaperBlurCache};
 
 mod a11y;
+mod accounts;
 mod collate;
 mod colors;
 mod dropdown;
@@ -112,6 +113,10 @@ mod tone_ui;
 mod uia;
 mod update_ui;
 
+pub use accounts::{
+    ManagerAccountAction, ManagerAccountCommand, ManagerAccountNotice, ManagerAccountState,
+    ManagerAccountStatus, ManagerAccountsView, ManagerPreviewAccounts,
+};
 pub use colors::HighContrastPalette;
 pub use gallery_runtime::manager_thumbnail_requests;
 pub use ia::{
@@ -794,6 +799,10 @@ pub enum ManagerHostEvent<'a> {
     QueryScenes(u64, &'a mut Option<ManagerScenesView>),
     /// 使用者對情境的操作（切換、新增、改名、刪除、匯出、匯入與復原；結果以下次 `QueryScenes` 回報）
     SceneCommand(ManagerSceneCommand),
+    /// 定期向宿主查詢帳號狀態。第一個值為管理中心看過的版本：宿主只在版本不同時填入（新版本, 內容）
+    QueryAccounts(u64, &'a mut Option<(u64, ManagerAccountsView)>),
+    /// 使用者對帳號的操作（登入、取消、立即更新、登出；結果以下次 `QueryAccounts` 回報）
+    AccountCommand(ManagerAccountCommand),
     /// 將文字寫入系統剪貼簿（單一小工具設定頁「複製識別碼」）
     CopyToClipboard(String),
 }
@@ -889,6 +898,8 @@ enum HitId {
     ConfigNumberDec(usize, String),
     ConfigNumberInc(usize, String),
     ConfigTextEdit(usize, String),
+    /// 帳號清單的控制項 `(小工具索引, 控制項)`
+    Account(usize, accounts::AccountHit),
     /// 列內文字編輯：切換機密欄位的顯示／遮罩狀態
     InlineEditReveal,
     /// 列內文字編輯：儲存目前輸入內容
@@ -1411,6 +1422,8 @@ struct ManagerUiState {
     undo_layout: Option<PendingLayoutUndo>,
     /// 「情境」群組、匯入工作表與它們的「復原」（`R-27`）
     scenes: scene_ui::SceneUiState,
+    /// 設定頁的「帳號」清單
+    accounts: accounts::AccountUi,
     locked: bool,
     hidden_all: bool,
     sonoma_fade: bool,
@@ -1731,6 +1744,7 @@ impl ManagerUiState {
             undo_font: None,
             undo_layout: None,
             scenes: scene_ui::SceneUiState::default(),
+            accounts: accounts::AccountUi::default(),
             locked: input.locked,
             hidden_all: input.hidden_all,
             sonoma_fade: input.sonoma_fade,
@@ -3599,6 +3613,7 @@ impl WindowRuntime<'_, '_> {
         let undo_layout = self.ui.undo_layout.take();
         let undo_banner = self.ui.undo_banner.take();
         let scenes = std::mem::take(&mut self.ui.scenes);
+        let accounts = std::mem::take(&mut self.ui.accounts);
         // 「加入」的連按防護與目前的滑過狀態：重新整理後保留（否則連按兩下的第二下會再放一個）
         let last_instance_add = self.ui.last_instance_add.take();
         let hovered = self.ui.hovered.take();
@@ -3649,6 +3664,7 @@ impl WindowRuntime<'_, '_> {
         self.ui.undo_layout = undo_layout;
         self.ui.undo_banner = undo_banner;
         self.ui.scenes = scenes;
+        self.ui.accounts = accounts;
         self.ui.last_instance_add = last_instance_add;
         self.ui.hovered = hovered;
         self.ui.font_links_expanded = font_links_expanded;
@@ -3944,6 +3960,7 @@ impl WindowRuntime<'_, '_> {
             || self.ui.undo_font.is_some()
             || self.ui.undo_layout.is_some()
             || self.ui.scenes.undo.is_some()
+            || self.ui.accounts.busy()
             || self.ui.stack_banner.is_some();
         let mut host: Option<u32> = None;
         let mut paused = false;
@@ -4284,6 +4301,7 @@ impl WindowRuntime<'_, '_> {
             HitId::ConfigTextEdit(w_idx, key) => {
                 self.open_inline_edit(hwnd, w_idx, &key);
             }
+            HitId::Account(w_idx, hit) => self.handle_account_click(hwnd, w_idx, hit),
             HitId::InlineEditReveal => {
                 if let Some(edit) = self.ui.inline_edit.as_mut() {
                     if edit.sensitive {
@@ -4528,6 +4546,7 @@ impl WindowRuntime<'_, '_> {
     /// 選單選定項目後的動作。新的選單用途在這裡加上 [`MenuOwner`] 的一個分支。
     fn menu_picked(&mut self, hwnd: HWND, owner: MenuOwner, id: &str) {
         match owner {
+            MenuOwner::Account(w_idx, target) => self.account_menu_picked(hwnd, w_idx, &target, id),
             MenuOwner::ConfigChoice(w_idx, key) => {
                 let option = self
                     .ui
@@ -4555,28 +4574,43 @@ impl WindowRuntime<'_, '_> {
             .find(|f| f.key == key)
             .map_or_else(|| key.to_string(), |f| f.label.clone());
         let sensitive = is_sensitive_config_key(key);
-        let initial = entry.config_values.get(key).cloned().unwrap_or_default();
-        self.ui.inline_edit = Some(InlineEditState {
+        let edit = InlineEditState {
             w_idx,
             key: key.to_string(),
             sensitive,
             revealed: false,
-            draft: initial.clone(),
+            draft: entry.config_values.get(key).cloned().unwrap_or_default(),
             field_rect: None,
             scene: None,
-        });
+        };
+        let placeholder = if sensitive {
+            "輸入密鑰或私人網址（留空儲存可清除）"
+        } else {
+            "輸入內容（留空儲存可清除）"
+        };
+        self.begin_inline_edit(hwnd, edit, &field_label, placeholder);
+    }
+
+    /// 顯示原生輸入欄並開始編輯（文字設定列與帳號的輸入步驟共用）。
+    fn begin_inline_edit(
+        &mut self,
+        hwnd: HWND,
+        edit: InlineEditState,
+        accessible_name: &str,
+        placeholder: &str,
+    ) {
+        // 改到別的欄位編輯：帳號步驟中已輸入的內容先收回
+        self.stash_step_draft();
+        let (sensitive, initial) = (edit.sensitive, edit.draft.clone());
+        self.ui.inline_edit = Some(edit);
         if self.inline_field.is_none() {
             self.inline_field = inline_field::InlineTextField::create(hwnd);
         }
         if let Some(field) = self.inline_field.as_mut() {
             self.ui.inline_hwnd = field.hwnd_value();
-            field.set_accessible_name(&field_label);
+            field.set_accessible_name(accessible_name);
             field.set_masked(sensitive);
-            field.set_placeholder(if sensitive {
-                "輸入密鑰或私人網址（留空儲存可清除）"
-            } else {
-                "輸入內容（留空儲存可清除）"
-            });
+            field.set_placeholder(placeholder);
             field.set_text(&initial);
             field.select_all();
         }
@@ -4609,6 +4643,11 @@ impl WindowRuntime<'_, '_> {
 
     /// 儲存列內編輯的文字設定（允許清空）並收合輸入框。
     fn commit_inline_edit(&mut self, hwnd: HWND) -> bool {
+        let editing = self.ui.inline_edit.as_ref();
+        if editing.is_some_and(accounts::is_step_edit) {
+            self.submit_step_field(hwnd);
+            return false;
+        }
         let Some(edit) = self.ui.inline_edit.take() else {
             return false;
         };
@@ -4643,8 +4682,12 @@ impl WindowRuntime<'_, '_> {
 
     /// 取消列內編輯並恢復焦點至管理中心。
     fn cancel_inline_edit(&mut self, hwnd: HWND) {
-        if self.ui.inline_edit.take().is_none() {
+        let Some(edit) = self.ui.inline_edit.take() else {
             return;
+        };
+        if accounts::is_step_edit(&edit) {
+            // 帳號的輸入步驟：取消輸入就是收起整個步驟
+            self.close_account_step(hwnd);
         }
         if let Some(field) = self.inline_field.as_mut() {
             field.hide();
@@ -4670,6 +4713,7 @@ impl WindowRuntime<'_, '_> {
         let visible_rect = edit.field_rect.filter(|r| {
             self.ui.active_tab == expected_tab
                 && self.ui.consent.is_none()
+                && !self.ui.accounts.sheet_open()
                 // 原生輸入欄會蓋在自繪的選單上：選單開啟期間改由自繪文字顯示草稿
                 && self.ui.menu.is_none()
                 && r.top >= 4.0
@@ -4758,6 +4802,12 @@ impl WindowRuntime<'_, '_> {
                 } else if vk == VK_TAB.0 {
                     // Tab 在列內編輯按鈕間順暢導覽（不意外提前提交，對應 P1-2）
                     let shift = lparam.0 != 0;
+                    let editing = self.ui.inline_edit.as_ref();
+                    if editing.is_some_and(accounts::is_step_edit) {
+                        self.tab_step_field(hwnd, shift);
+                        self.redraw(hwnd);
+                        return Some(LRESULT(0));
+                    }
                     search_field::focus_window(hwnd);
                     let sensitive = self.ui.inline_edit.as_ref().is_some_and(|e| e.sensitive);
                     let first_btn = if sensitive {
@@ -5316,6 +5366,7 @@ impl WindowRuntime<'_, '_> {
         // 切頁時收合列內編輯並隱藏原生輸入欄，並關閉選單與套件資訊 Popover
         self.ui.close_menu();
         self.ui.inline_edit = None;
+        self.ui.accounts.leave_page();
         self.ui.info_popover = None;
         if let Some(field) = self.inline_field.as_mut() {
             field.hide();
@@ -5754,6 +5805,7 @@ pub fn show_manager_center(
             let mut runtime = slot.runtime.borrow_mut();
             // 第一個畫格就有情境清單（不先閃過空狀態）
             let _ = runtime.poll_scenes(Instant::now());
+            let _ = runtime.poll_accounts(hwnd);
             runtime.redraw(hwnd);
             if let Presenter::Composition(host) = &runtime.presenter {
                 host.play_entrance();
@@ -5982,6 +6034,7 @@ pub fn show_manager_center(
                         | runtime.expire_undo(Instant::now())
                         | runtime.poll_stacks(Instant::now())
                         | runtime.poll_scenes(Instant::now())
+                        | runtime.poll_accounts(hwnd)
                     {
                         runtime.ui.last_frame = Instant::now();
                         runtime.redraw(hwnd);
@@ -6150,6 +6203,8 @@ pub struct ManagerPreviewOverlay {
     pub advanced_open: bool,
     /// 小工具設定頁開啟指定設定（`config` 鍵名）的下拉選單
     pub open_dropdown: Option<String>,
+    /// 預覽「帳號」清單的狀態、選單、輸入步驟與確認工作表
+    pub accounts: Option<ManagerPreviewAccounts>,
 }
 
 /// 預覽圖要捲到的群組：群組標題放在視窗頂端（[`PREVIEW_SECTION_MARGIN`]），上方不露出前一張卡片。
@@ -6392,6 +6447,9 @@ fn preview_ui_state(
     if let Some(edit_key) = &overlay.inline_edit_key {
         preview_inline_edit(&mut ui, edit_key, tab);
     }
+    if let Some(preview) = &overlay.accounts {
+        accounts::apply_preview(&mut ui, preview, tab);
+    }
     ui
 }
 
@@ -6439,6 +6497,10 @@ unsafe fn paint_preview_frame(
         // 下拉選單：知道控制項的位置後捲到看得見的地方再開啟
         if let Some(key) = &overlay.open_dropdown {
             open_preview_dropdown(ui, key);
+            paint_manager_window(ctx, gpu, ui, false)?;
+        }
+        if let Some(preview) = &overlay.accounts {
+            accounts::open_preview_menu(ui, preview);
             paint_manager_window(ctx, gpu, ui, false)?;
         }
         // 焦點環：產生命中區後才知道要聚焦哪個控制項
@@ -7073,6 +7135,7 @@ unsafe extern "system" fn manager_wndproc(
                         has_interactive,
                         rt.ui.consent.is_some()
                             || rt.ui.scenes.sheet.is_some()
+                            || rt.ui.accounts.sheet_open()
                             || rt.ui.menu.is_some(),
                     );
                     Some(LRESULT(isize::try_from(code).unwrap_or(1)))
@@ -7434,7 +7497,7 @@ unsafe fn paint_manager_window(
     ui.slider_tracks.clear();
     ui.floating_toast_rect = None;
     ui.caption_pill_rect = None;
-    if ui.consent.is_some() || ui.scenes.sheet.is_some() {
+    if ui.consent.is_some() || ui.scenes.sheet.is_some() || ui.accounts.sheet_open() {
         // 工作表蓋上來：選單先關閉，工作表關閉後焦點才會回到開啟選單的控制項
         ui.close_menu();
     }
@@ -7979,6 +8042,8 @@ unsafe fn paint_manager_window(
         } else if ui.scenes.sheet.is_some() {
             // 匯入版面的工作表（`R-27`）：同樣蓋在整個視窗上
             scene_ui::paint_import_sheet(ctx, dwrite, colors, ui)?;
+        } else if ui.accounts.sheet_open() {
+            accounts::paint_confirm_sheet(ctx, dwrite, colors, ui)?;
         }
         // 7. 按下狀態：滑鼠按住的控制項（游標仍在上面時）蓋一層變暗／變亮，放開才觸發
         if let Some((rect, radius)) = pressed_overlay_rect(ui) {
@@ -8619,7 +8684,11 @@ fn press_overlay_radius(id: &HitId, rect: D2D_RECT_F) -> f32 {
         | HitId::ConfigChoice(_, _, _) => CONTROL_H * 0.5,
         // 数字進位器的小方钮
         HitId::ConfigNumberDec(_, _) | HitId::ConfigNumberInc(_, _) => 5.0,
-        HitId::ConfigDropdown(..) => dropdown::BUTTON_RADIUS,
+        HitId::ConfigDropdown(..)
+        | HitId::Account(_, accounts::AccountHit::More(_) | accounts::AccountHit::Add) => {
+            dropdown::BUTTON_RADIUS
+        }
+        HitId::Account(_, accounts::AccountHit::StepField(_)) => 7.0,
         // 展示架的卡片：與桌面卡片同比例縮小的圓角
         HitId::ShelfCard(..) => deskkit_common::CARD_CORNER_RADIUS_DIP * gallery::THUMB_SCALE,
         // 側邊欄分組模式切換與標題列「ⓘ」：小型膠囊／圓角方鈕
@@ -11354,21 +11423,23 @@ unsafe fn paint_tab_widget_detail(
         }
         y += GROUP_GAP;
 
-        // 帳號卡片（第二層）：僅宣告帳號分組設定的小工具（如 AI 使用量）——
-        // 供應商列（圖示＋名稱＋狀態點＋登入按鈕＋顯示開關）＋剩餘動作捷徑按鈕（規格 D：
-        // 這類小工具不再顯示獨立「動作」卡片）
-        let account_fields: Vec<&WidgetConfigField> = manifest
-            .config
-            .iter()
-            .filter(|f| {
-                f.group == ACCOUNT_GROUP && field_visible_when(manifest, &entry.config_values, f)
-            })
-            .collect();
-        // 是否為「有帳號的小工具」由宣告決定，不受目前設定影響：帳號欄位全部隱藏時，
-        // 剩下的動作仍在帳號卡片，不會跳到另一張卡片
-        let has_account_group = manifest.config.iter().any(|f| f.group == ACCOUNT_GROUP);
-        if has_account_group {
-            y = paint_account_card(page, ui, w_idx, &entry, manifest, &account_fields, y)?;
+        // 帳號：目錄裡的官方小工具顯示已連結的帳號清單；其他小工具的帳號分組就是一張設定卡片
+        if let Some(group) = accounts::group_of(&entry) {
+            y = accounts::paint_accounts(page, ui, w_idx, &entry, group, y)?;
+        } else if deskkit_common::account_services::group_for(manifest).is_none() {
+            let account_fields: Vec<&WidgetConfigField> = manifest
+                .config
+                .iter()
+                .filter(|f| {
+                    f.group == ACCOUNT_GROUP
+                        && field_visible_when(manifest, &entry.config_values, f)
+                })
+                .collect();
+            if !account_fields.is_empty() {
+                y = page.group_header("帳號", y)?;
+                y = paint_field_card(page, ui, w_idx, &entry.config_values, &account_fields, y)?
+                    + GROUP_GAP;
+            }
         }
 
         // 小工具自己的設定：常用的依 `group` 分卡（宣告順序），較少用的收在下方「進階設定」。
@@ -11418,9 +11489,7 @@ unsafe fn paint_tab_widget_detail(
         // 卡片 C：小工具自己的動作（依 `[[actions]]` 生成；一列一個，名稱在左、按鈕在右）。
         // 只是快速切換某個設定的動作（`mirrors_setting`）不重複列出：上方已經有那個設定
         let shown_actions = visible_actions(manifest, &entry.config_values);
-        // 有帳號分組的小工具：動作重新分配到帳號卡片（登入 → 供應商列；其餘 → 捷徑按鈕），
-        // 不再顯示獨立「動作」卡片（規格 D）；其他小工具維持原來的動作卡片
-        if !has_account_group && !shown_actions.is_empty() {
+        if !shown_actions.is_empty() {
             y = page.group_header("動作", y)?;
             #[allow(clippy::cast_precision_loss)]
             let card_h = ROW_H * (shown_actions.len() as f32);
@@ -11711,7 +11780,8 @@ fn visible_actions<'a>(
     manager_action_indices(manifest)
         .into_iter()
         .filter(|(_, act)| {
-            if act.drag {
+            // 登入、同步與登出由「帳號」清單取代；卡片上的按鈕照常可用
+            if act.drag || accounts::replaces_action(manifest, &act.id) {
                 return false;
             }
             let Some(condition) = &act.visible_when else {
@@ -11734,6 +11804,9 @@ fn inline_edit_hidden(ui: &ManagerUiState) -> bool {
     let Some(edit) = ui.inline_edit.as_ref() else {
         return false;
     };
+    if accounts::is_step_edit(edit) {
+        return accounts::step_hidden(ui);
+    }
     let Some(entry) = ui.widgets.get(edit.w_idx) else {
         return false;
     };
@@ -12499,226 +12572,6 @@ unsafe fn paint_config_row(
         }
         Ok(())
     }
-}
-
-/// 帳號卡片（第二層）：僅宣告帳號分組設定的小工具（如 AI 使用量）。
-///
-/// 版面（規格 D）：通用設定列（非 `show_X` 布林欄位，如 `active_provider`）與「選項」卡片
-/// 共用列繪製器；每個供應商一列——左側圖示＋名稱＋狀態點，右側登入按鈕＋顯示開關；
-/// 頁腳放剩餘動作（立即更新／全部登出等）捷徑按鈕。`login_*` 動作由供應商列吸收，
-/// 因此有帳號分組的小工具不再顯示獨立「動作」卡片。
-///
-/// 狀態點反映實例健康度：宿主契約沒有 per-provider 登入狀態通道
-/// （`ManagerWidgetEntry` 只有斷路器／安全模式／狀態提示），因此只在實例啟用、
-/// 載入、安全模式與狀態提示都正常時顯示綠色。
-///
-/// # Safety
-/// 呼叫端確保位於有效 Direct2D `BeginDraw`/`EndDraw` 期間。
-#[allow(clippy::too_many_lines)]
-unsafe fn paint_account_card(
-    page: &PageCtx<'_>,
-    ui: &mut ManagerUiState,
-    w_idx: usize,
-    entry: &ManagerWidgetEntry,
-    manifest: &WidgetManifest,
-    account_fields: &[&WidgetConfigField],
-    y: f32,
-) -> Result<f32, RenderError> {
-    // SAFETY: 呼叫端確保位於有效繪製階段。
-    unsafe {
-        let colors = page.colors;
-        let right = page.x1 - CARD_PAD;
-
-        // 通用設定列：帳號分組中非 `show_X` 布林欄位（如 active_provider）
-        let generic_fields: Vec<&&WidgetConfigField> = account_fields
-            .iter()
-            .filter(|f| !f.key.starts_with("show_"))
-            .collect();
-        // 供應商列：`show_X` 布林欄位（X 即供應商鍵）
-        let provider_fields: Vec<&&WidgetConfigField> = account_fields
-            .iter()
-            .filter(|f| f.key.starts_with("show_"))
-            .collect();
-
-        // 被供应商列吸收的登入動作（`login_{供應商鍵}`）
-        let actions = visible_actions(manifest, &entry.config_values);
-        let consumed: Vec<usize> = provider_fields
-            .iter()
-            .filter_map(|f| {
-                let key = f.key.strip_prefix("show_").unwrap_or(f.key.as_str());
-                actions
-                    .iter()
-                    .find(|(_, a)| a.id == format!("login_{key}"))
-                    .map(|(idx, _)| *idx)
-            })
-            .collect();
-        // 剩餘動作 → 頁腳捷徑按鈕
-        let remaining: Vec<(usize, &WidgetActionDecl)> = actions
-            .iter()
-            .copied()
-            .filter(|(idx, _)| !consumed.contains(idx))
-            .collect();
-
-        // 列高與卡片高度（分隔線繪在列邊界、不佔額外高度）
-        let generic: Vec<&WidgetConfigField> = generic_fields.iter().map(|f| **f).collect();
-        let generic_rows = page.field_rows(ui, w_idx, &entry.config_values, &generic);
-        if generic_rows.is_empty() && provider_fields.is_empty() && remaining.is_empty() {
-            return Ok(y);
-        }
-        let mut cur_y = page.group_header("帳號", y)?;
-        #[allow(clippy::cast_precision_loss)]
-        let card_h = generic_rows.iter().map(|r| r.height).sum::<f32>()
-            + ROW_H * (providers_len(provider_fields.len(), remaining.len()) as f32);
-        page.card(cur_y, card_h)?;
-
-        // 通用設定列（與其他設定卡片共用列繪製器）
-        for (gi, row) in generic_rows.iter().enumerate() {
-            paint_config_row(page, ui, w_idx, &entry.config_values, row, cur_y)?;
-            cur_y += row.height;
-            if gi + 1 < generic_rows.len() || !provider_fields.is_empty() || !remaining.is_empty() {
-                page.divider(cur_y)?;
-            }
-        }
-
-        // 供應商列：圖示＋名稱＋狀態點｜登入按鈕＋顯示開關
-        let healthy = entry.enabled
-            && !entry.load_failed
-            && !entry.safe_mode_paused
-            && entry.status_note.is_none();
-        for (pi, f) in provider_fields.iter().enumerate() {
-            let key = f.key.strip_prefix("show_").unwrap_or(f.key.as_str());
-            let name = f.label.strip_prefix("顯示 ").unwrap_or(f.label.as_str());
-            let row_y = cur_y;
-            let row_mid = row_y + ROW_H * 0.5;
-            let _ = draw_vector_icon_on(
-                page.ctx,
-                page.gpu,
-                page.stroke,
-                widget_sidebar_icon(&manifest.widget.id),
-                D2D_RECT_F {
-                    left: page.x0 + CARD_PAD,
-                    top: row_mid - 8.0,
-                    right: page.x0 + CARD_PAD + 16.0,
-                    bottom: row_mid + 8.0,
-                },
-                colors.text_secondary,
-                IconSurface {
-                    high_contrast: colors.high_contrast,
-                    light_surface: false,
-                },
-            );
-            let name_left = page.x0 + CARD_PAD + 24.0;
-            draw_ui_text(
-                page.ctx,
-                page.dwrite(),
-                name,
-                13.0,
-                500,
-                D2D_RECT_F {
-                    left: name_left,
-                    top: row_mid - 9.0,
-                    right: name_left + 140.0,
-                    bottom: row_mid + 9.0,
-                },
-                colors.text_primary,
-                0,
-            )?;
-            let name_w = measure_ui_text(page.dwrite(), name, 13.0, 500);
-            // 狀態點：無 per-provider 登入狀態通道，反映實例健康度（見函式註解）
-            let dot_col = if healthy {
-                colors.status_on
-            } else {
-                colors.text_muted
-            };
-            let dot = D2D1_ELLIPSE {
-                point: Vector2 {
-                    X: name_left + name_w + 12.0,
-                    Y: row_mid,
-                },
-                radiusX: 3.5,
-                radiusY: 3.5,
-            };
-            // SAFETY: 呼叫端確保位於有效繪製階段。
-            page.ctx
-                .FillEllipse(&raw const dot, &solid(page.ctx, dot_col)?);
-            // 右側：顯示開關（整列 hit 先推、登入按鈕後推——最後推入者優先）
-            let raw = entry
-                .config_values
-                .get(&f.key)
-                .map_or(f.default.as_str(), String::as_str);
-            let on = raw == "true" || raw == "1";
-            #[allow(clippy::cast_precision_loss)]
-            let anim = ui.spring_value(
-                &format!("cfg:{w_idx}:{}", f.key),
-                if on { 1.0 } else { 0.0 },
-            );
-            let toggle_x = right - TOGGLE_W;
-            draw_mac_toggle(
-                page.ctx,
-                toggle_x,
-                row_y + (ROW_H - TOGGLE_H) * 0.5,
-                anim,
-                colors,
-            )?;
-            ui.hits.push(HitZone {
-                id: HitId::ConfigBool(w_idx, f.key.clone()),
-                rect: D2D_RECT_F {
-                    left: page.x0,
-                    top: row_y,
-                    right: page.x1,
-                    bottom: row_y + ROW_H,
-                },
-            });
-            let login = format!("login_{key}");
-            if let Some(&(a_idx, act)) = actions.iter().find(|(_, a)| a.id == login) {
-                let btn = page.button_right(
-                    toggle_x - 12.0,
-                    row_y,
-                    ROW_H,
-                    act.effective_button_label(),
-                    ButtonKind::Normal,
-                    ui.hovered == Some(HitId::WidgetAction(w_idx, a_idx)),
-                )?;
-                ui.hits.push(HitZone {
-                    id: HitId::WidgetAction(w_idx, a_idx),
-                    rect: btn,
-                });
-            }
-            cur_y += ROW_H;
-            if pi + 1 < provider_fields.len() || !remaining.is_empty() {
-                page.divider(cur_y)?;
-            }
-        }
-
-        // 頁腳：剩餘動作捷徑按鈕（由右向左排列）
-        if !remaining.is_empty() {
-            let mut cursor = right;
-            for &(a_idx, act) in &remaining {
-                let btn = page.button_right(
-                    cursor,
-                    cur_y,
-                    ROW_H,
-                    act.effective_button_label(),
-                    ButtonKind::Normal,
-                    ui.hovered == Some(HitId::WidgetAction(w_idx, a_idx)),
-                )?;
-                ui.hits.push(HitZone {
-                    id: HitId::WidgetAction(w_idx, a_idx),
-                    rect: btn,
-                });
-                cursor = btn.left - 8.0;
-            }
-        }
-        #[allow(clippy::cast_precision_loss)]
-        let foot_h = if remaining.is_empty() { 0.0 } else { ROW_H };
-        Ok(cur_y + foot_h + GROUP_GAP)
-    }
-}
-
-/// 供應商列與頁腳列的列數（卡片高度計算用）：頁腳的動作並排在同一列。
-#[must_use]
-fn providers_len(provider_count: usize, foot_count: usize) -> usize {
-    provider_count + foot_count.min(1)
 }
 
 /// 套件資訊 Popover（標題列「ⓘ」）：版本／作者／來源／識別碼／權限＋「複製識別碼」。
@@ -17039,7 +16892,7 @@ label = "重新整理"
     }
 
     /// 離屏畫一幀（命中區、無障礙清單與內容高度和實機相同），不輸出圖檔。
-    fn paint_offscreen(gpu: &SharedGpuDevice, ui: &mut ManagerUiState) {
+    pub(super) fn paint_offscreen(gpu: &SharedGpuDevice, ui: &mut ManagerUiState) {
         // SAFETY: 於測試擁有的裝置建立離屏目標並成對呼叫 `BeginDraw`/`EndDraw`。
         unsafe {
             let ctx = gpu
@@ -17076,8 +16929,16 @@ label = "重新整理"
     }
 
     fn with_form_runtime(ui: ManagerUiState, test: impl FnOnce(&mut WindowRuntime<'_, '_>)) {
+        with_runtime(ui, &mut |_: ManagerHostEvent<'_>| false, test);
+    }
+
+    /// 以指定的宿主回呼執行（不建立視窗；已先畫過一幀）。
+    pub(super) fn with_runtime(
+        ui: ManagerUiState,
+        on_event: &mut dyn FnMut(ManagerHostEvent<'_>) -> bool,
+        test: impl FnOnce(&mut WindowRuntime<'_, '_>),
+    ) {
         let gpu = SharedGpuDevice::new_warp().expect("WARP device");
-        let mut on_event = |_: ManagerHostEvent<'_>| -> bool { false };
         let mut runtime = WindowRuntime {
             gpu: &gpu,
             presenter: Presenter::Pending,
@@ -17093,7 +16954,7 @@ label = "重新整理"
             dpi_scale: 1.0,
             ui_zoom: 1.0,
             zoom_resizing: false,
-            on_event: &mut on_event,
+            on_event,
             edit_colors: Rc::new(EditColorTable::default()),
             resizing: false,
             shadow_dirty: false,
@@ -17466,12 +17327,5 @@ label = "重新整理"
         assert!(inline_edit_hidden(&ui));
         ui.advanced_open.insert("com.example.form".to_string());
         assert!(!inline_edit_hidden(&ui));
-    }
-
-    #[test]
-    fn account_card_height_counts_the_shared_footer_once() {
-        assert_eq!(providers_len(3, 0), 3);
-        assert_eq!(providers_len(3, 1), 4);
-        assert_eq!(providers_len(3, 2), 4);
     }
 }

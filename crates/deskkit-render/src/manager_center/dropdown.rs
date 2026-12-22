@@ -73,6 +73,7 @@ pub const BUTTON_RADIUS: f32 = 6.0;
 
 /// 選單的一個項目。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // 各自獨立的顯示旗標
 pub struct MenuItem {
     /// 選定時交回給擁有者的識別碼（同一個選單內不可重複）
     pub id: String,
@@ -88,6 +89,8 @@ pub struct MenuItem {
     pub destructive: bool,
     /// 停用：看得到但不能選
     pub disabled: bool,
+    /// 動作選單中的開關項目（輔助技術讀出目前是開或關）
+    pub toggle: bool,
 }
 
 impl MenuItem {
@@ -107,8 +110,6 @@ pub enum MenuEntry {
     /// 可選的項目
     Item(MenuItem),
     /// 分隔線
-    // 設定頁的選項清單不用分隔線；帳號來源選單（T4.2）會用到
-    #[allow(dead_code)]
     Separator,
 }
 
@@ -127,6 +128,8 @@ impl MenuEntry {
 pub enum MenuOwner {
     /// 小工具設定的選項 `(小工具索引, 設定鍵)`；項目識別碼為選項的值
     ConfigChoice(usize, String),
+    /// 帳號清單 `(小工具索引, 選單)`；項目識別碼見 `accounts`
+    Account(usize, super::accounts::AccountMenu),
 }
 
 /// 選單的種類（決定 UI Automation 的角色）。
@@ -135,8 +138,6 @@ pub enum MenuKind {
     /// 從清單中選一個值（`List` + `SelectionItem`）
     Choice,
     /// 一組動作（`Menu` + `Invoke`）
-    // 帳號來源的「已連線 ▾」「+ 新增來源 ▾」（T4.2）使用
-    #[allow(dead_code)]
     Commands,
 }
 
@@ -206,13 +207,30 @@ impl MenuPopover {
         let mut selectable = menu.items().filter(|(_, item)| !item.disabled);
         let first = selectable.next();
         let start = first
-            .filter(|(_, item)| item.checked)
-            .or_else(|| selectable.find(|(_, item)| item.checked))
+            .filter(|(_, item)| item.checked && !item.toggle)
+            .or_else(|| selectable.find(|(_, item)| item.checked && !item.toggle))
             .or(first)
             .map(|(i, _)| i);
         drop(selectable);
         menu.highlighted = start;
         menu
+    }
+
+    /// 開啟中換掉項目（狀態改變）：反白留在同一個識別碼上，不見了就移到第一個可選的項目。
+    pub fn replace_entries(&mut self, entries: Vec<MenuEntry>) {
+        let kept = self
+            .highlighted
+            .and_then(|i| self.item(i))
+            .map(|item| item.id.clone());
+        self.entries = entries;
+        self.content_w = None;
+        let next = self
+            .items()
+            .filter(|(_, item)| !item.disabled)
+            .find(|(_, item)| Some(&item.id) == kept.as_ref())
+            .or_else(|| self.items().find(|(_, item)| !item.disabled))
+            .map(|(i, _)| i);
+        self.highlighted = next;
     }
 
     /// 全部項目（不含分隔線）與它們的列索引。

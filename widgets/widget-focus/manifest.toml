@@ -101,6 +101,7 @@ description = "在 Google Cloud Console 建立「電腦版應用程式」用戶�
 type = "text"
 default = ""
 tier = "advanced"
+presentation = "account_source"
 group = "Google"
 visible_when = { key = "mode", equals = "todo" }
 
@@ -111,6 +112,7 @@ description = "同一個 Google 用戶端的密鑰。以 DPAPI 加密保存（�
 type = "text"
 default = ""
 tier = "advanced"
+presentation = "account_source"
 group = "Google"
 visible_when = { key = "mode", equals = "todo" }
 
@@ -121,6 +123,7 @@ description = "在 Microsoft Entra 註冊公用用戶端（重新導向 URI 填 
 type = "text"
 default = ""
 tier = "advanced"
+presentation = "account_source"
 group = "Microsoft"
 visible_when = { key = "mode", equals = "todo" }
 
@@ -131,6 +134,7 @@ description = "iCloud 帳號（用於提醒事項的 CalDAV 連結）。這個�
 type = "text"
 default = ""
 tier = "advanced"
+presentation = "account_source"
 group = "iCloud"
 visible_when = { key = "mode", equals = "todo" }
 
@@ -141,6 +145,7 @@ description = "在 appleid.apple.com 核發的 16 位應用程式密碼（不是
 type = "text"
 default = ""
 tier = "advanced"
+presentation = "account_source"
 group = "iCloud"
 visible_when = { key = "mode", equals = "todo" }
 

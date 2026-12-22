@@ -2298,6 +2298,41 @@ fn build_openrouter_auth_url(state: &str, challenge: &str, redirect_uri: &str) -
     url
 }
 
+// ── 帳號狀態（`crate::accounts` 使用；唯讀，不含憑證內容）─────────────────────────────
+
+/// 是否有登入、登出或抓取正在進行（新的工作不會被受理）。
+pub(crate) fn busy() -> bool {
+    JOB_BUSY.load(Ordering::SeqCst)
+}
+
+/// 本機是否存有指定供應商的憑證（只看有沒有）。
+pub(crate) fn has_credential(provider: &str, data_dir: &Path) -> bool {
+    known_provider(provider)
+        .is_some_and(|p| secret_store::load(data_dir, &format!("ai-{p}")).is_some())
+}
+
+/// 用量快取裡指定供應商最近一次抓取的狀態（`<供應商>_status`）。
+pub(crate) fn cached_status(provider: &str, data_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(data_dir.join(CACHE_FILE)).ok()?;
+    let cache: Value = serde_json::from_str(&text).ok()?;
+    cache
+        .get(format!("{provider}_status"))?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// 還要幾秒才能再抓一次用量（0＝現在就可以）。
+pub(crate) fn fetch_wait_secs() -> u64 {
+    let last = LAST_FETCH.lock().ok().and_then(|last| *last);
+    last.and_then(|at| MIN_FETCH_GAP.checked_sub(at.elapsed()))
+        .map_or(0, |left| left.as_secs() + 1)
+}
+
+/// 把目前的用量快取重新送給一個實例（不連網）。
+pub(crate) fn republish(tx: &Sender<LiveUpdate>, instance_key: &str, data_dir: &Path) {
+    publish(tx, instance_key, data_dir, "ok");
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

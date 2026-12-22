@@ -431,11 +431,12 @@ fn handle_connection(mut stream: TcpStream, expected_state: &str) -> Callback {
     outcome
 }
 
-/// 在 loopback 監聽端等待授權回呼，直到取得授權碼、被拒絕或逾時。
+/// 在 loopback 監聽端等待授權回呼，直到取得授權碼、被拒絕、逾時或 `cancel` 被設定。
 pub(super) fn wait_for_callback(
     listeners: &[TcpListener],
     expected_state: &str,
     deadline: Instant,
+    cancel: &AtomicBool,
 ) -> Result<String, String> {
     for listener in listeners {
         listener
@@ -443,6 +444,9 @@ pub(super) fn wait_for_callback(
             .map_err(|_| "無法啟動本機回呼監聽".to_string())?;
     }
     while Instant::now() < deadline {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(FLOW_CANCELLED.to_string());
+        }
         let mut idle = true;
         for listener in listeners {
             match listener.accept() {
@@ -479,6 +483,17 @@ struct CachedToken {
 
 static TOKEN_CACHE: Mutex<Vec<CachedToken>> = Mutex::new(Vec::new());
 static FLOW_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// 使用者要求取消目前的授權流程（開始新的流程時清除）。
+static FLOW_CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// 使用者取消授權時的結果文字。
+pub(crate) const FLOW_CANCELLED: &str = "已取消登入";
+
+/// 取消正在等待瀏覽器的授權流程（沒有流程時沒有作用）。
+pub(crate) fn cancel_flow() {
+    FLOW_CANCEL.store(true, Ordering::SeqCst);
+}
 
 fn cache_token(widget_id: &str, provider: Provider, client: &ClientConfig, tokens: &TokenSet) {
     let mut cache = TOKEN_CACHE
@@ -683,6 +698,7 @@ pub(crate) fn run_connect(
         return Err("已有授權流程進行中，請先在瀏覽器完成".to_string());
     }
     let _guard = FlowGuard;
+    FLOW_CANCEL.store(false, Ordering::SeqCst);
     let (listeners, port) = bind_loopback(provider)?;
     let redirect_uri = provider.redirect_uri(port);
     let verifier = random_token(32)?;
@@ -696,7 +712,12 @@ pub(crate) fn run_connect(
     );
     winapi::open_in_browser(&url)?;
     on_waiting();
-    let code = wait_for_callback(&listeners, &state, Instant::now() + CALLBACK_TIMEOUT)?;
+    let code = wait_for_callback(
+        &listeners,
+        &state,
+        Instant::now() + CALLBACK_TIMEOUT,
+        &FLOW_CANCEL,
+    )?;
     drop(listeners);
     let (host, path) = provider.token_endpoint();
     let form = build_code_form(client, &code, &verifier, &redirect_uri);

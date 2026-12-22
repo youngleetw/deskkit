@@ -254,6 +254,7 @@ fn loopback_listener_accepts_only_matching_state() {
         &[listener],
         "expected",
         Instant::now() + Duration::from_secs(20),
+        &AtomicBool::new(false),
     );
     assert_eq!(code.as_deref(), Ok("real/code"));
     let (forged, icon, real) = client.join().unwrap();
@@ -276,6 +277,7 @@ fn loopback_listener_reports_denial_and_timeout() {
         &[listener],
         "expected",
         Instant::now() + Duration::from_secs(20),
+        &AtomicBool::new(false),
     );
     assert_eq!(denied.err().as_deref(), Some("授權被拒絕或已取消"));
     assert!(client.join().unwrap().starts_with("HTTP/1.1 200"));
@@ -285,8 +287,30 @@ fn loopback_listener_reports_denial_and_timeout() {
         &[idle],
         "expected",
         Instant::now() + Duration::from_millis(150),
+        &AtomicBool::new(false),
     );
     assert_eq!(timed_out.err().as_deref(), Some("等待授權逾時，請重新連結"));
+}
+
+#[test]
+fn waiting_for_the_browser_can_be_cancelled() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let started = Instant::now();
+    let result = wait_for_callback(
+        &[listener],
+        "expected",
+        started + Duration::from_secs(20),
+        &cancel,
+    );
+    canceller.join().unwrap();
+    assert_eq!(result.err().as_deref(), Some(FLOW_CANCELLED));
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 const OWNER: &str = "com.deskkit.calendar";

@@ -48,6 +48,14 @@ pub mod archive;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod net_guard;
 
+/// 行事曆訂閱網址（ICS）清單的拆解、檢查與顯示名稱。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ics_sources;
+
+/// 「帳號」清單的服務目錄（官方小工具可以連結哪些服務）。
+#[cfg(not(target_arch = "wasm32"))]
+pub mod account_services;
+
 /// 小工具 ID 格式規則（擋 Win32 尾點別名與保留裝置名）。
 pub mod widget_id;
 

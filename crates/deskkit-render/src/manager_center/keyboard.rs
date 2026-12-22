@@ -196,6 +196,8 @@ impl WindowRuntime<'_, '_> {
                     // 匯入工作表：Esc = 取消
                     self.close_import_sheet(super::ManagerImportChoice::Cancel);
                     self.after_input(hwnd);
+                } else if self.escape_accounts(hwnd) {
+                    self.after_input(hwnd);
                 } else {
                     self.request_close(hwnd, true);
                 }
