@@ -34,6 +34,8 @@ use crate::{ActionContext, LiveUpdate, secret_store, spawn_job};
 const STATE_KEY: &str = "todo_state";
 /// 回寫帳號連結狀態的設定鍵。
 const ACCOUNT_KEY: &str = "todo_account_state";
+/// iCloud 應用程式密碼的憑證名稱前綴（之後接 `--<編碼後的套件 ID>`）。
+pub(crate) const APPLE_SECRET_PREFIX: &str = "todo-apple";
 /// 卡面清單最多回寫的項目筆數。
 const MAX_WIRE_TASKS: usize = 60;
 /// 單一帳號在同步時保留的項目上限。
@@ -247,7 +249,7 @@ impl Job {
     /// iCloud 提醒事項密碼的保存名稱（DPAPI 加密）。
     fn apple_secret_name(&self) -> Option<String> {
         Some(format!(
-            "todo-apple--{}",
+            "{APPLE_SECRET_PREFIX}--{}",
             oauth::encode_widget_id_suffix(&self.widget_id)?
         ))
     }

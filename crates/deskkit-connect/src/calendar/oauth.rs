@@ -57,7 +57,7 @@ impl Provider {
     }
 
     /// 舊版（所有小工具共用一份）權杖的憑證名稱；只用於遷移給官方行事曆小工具。
-    const fn legacy_secret_name(self) -> &'static str {
+    pub(crate) const fn legacy_secret_name(self) -> &'static str {
         match self {
             Self::Google => "calendar-google",
             Self::Microsoft => "calendar-microsoft",

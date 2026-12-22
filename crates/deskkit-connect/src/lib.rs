@@ -7,6 +7,7 @@
 pub(crate) mod ai_login;
 pub mod calendar;
 mod calendar_sys;
+pub mod credential_files;
 pub mod http;
 mod local_time;
 pub(crate) mod secret_store;
