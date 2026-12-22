@@ -98,23 +98,6 @@ impl Quote {
             Trend::Flat
         })
     }
-
-    /// 走勢線（近一個月日收盤）自身的方向：依序列 `最後 − 最初` 的正負決定，與當日漲跌無關。
-    ///
-    /// 正規化是單調線性轉換，正規化後首尾的大小關係與原始收盤價一致；點數不足時為 `None`。
-    fn spark_trend(&self) -> Option<Trend> {
-        let (first, last) = (self.spark.first()?, self.spark.last()?);
-        if self.spark.len() < 2 {
-            return None;
-        }
-        Some(if last > first {
-            Trend::Up
-        } else if last < first {
-            Trend::Down
-        } else {
-            Trend::Flat
-        })
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -123,6 +106,8 @@ struct Entry {
     quote: Option<Quote>,
     /// 最近一次回應中此代號沒有報價（查無代號或來源失敗）
     missing: bool,
+    /// 這一檔最近一次成功取得報價的時間（UNIX 秒）
+    ok_s: Option<u64>,
 }
 
 /// 股市資訊小工具（支援 2×2 / 4×2 / 4×4 / 6×4、觀察清單與單一焦點風格）。
@@ -168,6 +153,8 @@ impl Default for StocksWidget {
 
 /// 報價超過此秒數沒有更新即視為過期（1 天）。
 const STALE_AFTER_S: u64 = 86_400;
+/// 某一檔比其他檔落後這麼久（秒）即視為舊報價，即使沒有收到失敗紀錄（兩倍收盤同步間隔）。
+const LAGGING_AFTER_S: u64 = 2 * CLOSED_INTERVAL_MS / 1000;
 
 /// 解析代號清單（轉大寫、去重、濾除不合法字元、限制數量），並沿用既有報價。
 fn entries_from(raw: &str, existing: &[Entry]) -> Vec<Entry> {
@@ -186,6 +173,7 @@ fn entries_from(raw: &str, existing: &[Entry]) -> Vec<Entry> {
         out.push(Entry {
             quote: kept.and_then(|e| e.quote.clone()),
             missing: kept.is_some_and(|e| e.missing),
+            ok_s: kept.and_then(|e| e.ok_s),
             symbol,
         });
         if out.len() >= MAX_SYMBOLS {
@@ -328,34 +316,51 @@ fn format_pct(pct: f64) -> String {
     signed(pct, &body, body == "0.00%")
 }
 
-fn format_delta(delta: f64) -> String {
-    let body = format_price(delta);
+/// 漲跌金額：小數位數與現價相同（現價 1 以上取 2 位、低於 1 取 4 位），`91.10` 旁邊不會出現
+/// `0.6500`；四捨五入後變成 0 的微小漲跌才改用 4 位，避免「0.00」配上不為零的漲跌幅。
+fn format_delta(delta: f64, price: f64) -> String {
+    let abs = delta.abs();
+    let decimals = if price.abs() < 1.0 || (abs > 0.0 && abs < 0.005) {
+        4
+    } else {
+        2
+    };
+    let text = format!("{abs:.decimals$}");
+    let body = match text.split_once('.') {
+        Some((int, frac)) => format!("{}.{frac}", group_thousands(int)),
+        None => group_thousands(&text),
+    };
     let is_zero = body.chars().all(|c| matches!(c, '0' | '.' | ','));
     signed(delta, &body, is_zero)
 }
 
-/// 依顯示寬度（全形字計 2、半形計 1）決定名稱次行要顯示什麼，絕不產生省略號。
+/// 顯示寬度：全形字計 2、半形計 1。
+fn display_units(text: &str) -> usize {
+    text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+}
+
+/// 依顯示寬度（見 [`display_units`]）決定名稱要顯示什麼。
 ///
 /// 放得下就原樣顯示；放不下時只保留開頭幾個完整的詞（`NVIDIA Corporation` → `NVIDIA`）；
-/// 連第一個詞都放不下（例如沒有空白的長中文名稱）就回傳空字串，該列只留代號。
+/// 連第一個詞都放不下（例如沒有空白的長中文名稱）時回傳完整名稱，由版面引擎在實際欄寬處省略。
 fn clip_name(name: &str, max_units: usize) -> String {
-    let units =
-        |text: &str| -> usize { text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum() };
     let name = name.trim();
-    if units(name) <= max_units {
+    if display_units(name) <= max_units {
         return name.to_string();
     }
     let mut kept = "";
     for (idx, _) in name.match_indices(' ') {
         let head = name[..idx].trim_end();
-        if units(head) > max_units {
+        if display_units(head) > max_units {
             break;
         }
         kept = head;
     }
-    kept.trim_end_matches([',', '-', '&'])
-        .trim_end()
-        .to_string()
+    let kept = kept.trim_end_matches([',', '-', '&']).trim_end();
+    if !kept.is_empty() {
+        return kept.to_string();
+    }
+    name.to_string()
 }
 
 /// 指數代號（`^` 開頭）去掉 `^` 後的代碼；個股回傳 `None`。
@@ -398,6 +403,18 @@ fn fit_size(text: &str, base: f32, fit_chars: u8) -> f32 {
     }
 }
 
+/// 讀者會看的小字（名稱、期間、最高／最低）：次要色而非更淡的三級色，淺色主題下也清楚。
+fn small_text(content: impl Into<String>, size: f32, tabular_nums: bool) -> UiNode {
+    UiNode::Text {
+        content: content.into(),
+        size,
+        weight: 500,
+        color: SemanticColor::Secondary,
+        tabular_nums,
+        ellipsis: true,
+    }
+}
+
 fn text_node(
     content: impl Into<String>,
     size: f32,
@@ -430,7 +447,7 @@ fn detail_row(label: &str, value: String) -> UiNode {
         gap: 8.0,
         padding: 0.0,
         children: vec![
-            UiNode::caption(label, FONT_BODY_MIN_DIP, false),
+            small_text(label, FONT_BODY_MIN_DIP, false),
             UiNode::Spacer,
             text_node(value, FONT_BODY_MIN_DIP, 500, SemanticColor::Primary, true),
         ],
@@ -451,7 +468,7 @@ fn table_gap(rows: usize, available: f32) -> f32 {
 
 /// 走勢期間標註（12 DIP 次要色「近 1 個月」）。
 fn period_caption() -> UiNode {
-    UiNode::caption(PERIOD_LABEL, FONT_SECONDARY_MIN_DIP, false)
+    small_text(PERIOD_LABEL, FONT_SECONDARY_MIN_DIP, false)
 }
 
 fn refresh_button() -> UiNode {
@@ -542,6 +559,7 @@ impl StocksWidget {
             if let Some(quote) = parse_quote(&fields) {
                 entry.quote = Some(quote);
                 entry.missing = false;
+                entry.ok_s = Some(fetched_s);
                 succeeded += 1;
             } else {
                 // 保留上一筆報價，只標記這次沒有取得
@@ -666,27 +684,32 @@ impl StocksWidget {
         }
     }
 
+    /// 這一檔的報價比卡片的更新時間舊：最近一次更新沒有取得它，或明顯落後其他檔。
+    fn outdated_since(&self, entry: &Entry) -> Option<u64> {
+        let (own, latest) = (entry.ok_s?, self.last_ok_s?);
+        let lag = latest.saturating_sub(own);
+        (lag > 0 && (entry.missing || lag > LAGGING_AFTER_S)).then_some(own)
+    }
+
+    /// 當日漲跌的紅綠；舊報價改為次要色，不讓過去的漲跌看起來像現在的行情。
     fn entry_color(&self, entry: &Entry) -> SemanticColor {
+        if self.outdated_since(entry).is_some() {
+            return SemanticColor::Secondary;
+        }
         self.trend_color(entry.quote.as_ref().and_then(Quote::trend))
     }
 
-    /// 走勢線顏色：依走勢期間自身的首尾漲跌（同一套紅綠慣例），而非當日漲跌；持平為次要色。
-    fn spark_color(&self, entry: &Entry) -> SemanticColor {
-        self.trend_color(entry.quote.as_ref().and_then(Quote::spark_trend))
-    }
-
     /// 主名稱（粗體）：個股為代號；指數（`^` 開頭）為中文名稱，尚無名稱時為去掉 `^` 的代碼。
-    fn symbol_node(entry: &Entry, size: f32) -> UiNode {
+    fn symbol_node(entry: &Entry, size: f32, max_units: usize) -> UiNode {
         let label = match index_code(&entry.symbol) {
             Some(code) => entry
                 .quote
                 .as_ref()
-                .map(|q| q.name.trim())
+                .map(|q| clip_name(&q.name, max_units))
                 .filter(|name| !name.is_empty())
-                .map_or_else(|| code.to_string(), str::to_string),
+                .unwrap_or_else(|| code.to_string()),
             None => entry.symbol.clone(),
         };
-        // 指數的中文名稱長度不定：放不下時省略，不蓋到旁邊的走勢線
         UiNode::Text {
             content: label,
             size,
@@ -700,7 +723,16 @@ impl StocksWidget {
     /// 名稱小字；沒有報價時顯示狀態而非任何替代數字。
     ///
     /// 指數的中文名稱已是主名稱，次行改放常見英文代號（`^TWII` → `TAIEX`；未知者為去掉 `^` 的代碼）。
-    fn name_node(&self, entry: &Entry, size: f32, max_units: usize) -> UiNode {
+    ///
+    /// 舊報價（見 [`Self::outdated_since`]）的次行改為它自己的報價時間。
+    fn name_node(&self, entry: &Entry, size: f32, max_units: usize, now_ms: u64) -> UiNode {
+        if let Some(at) = self.outdated_since(entry) {
+            return small_text(
+                format!("{} 報價", self.format_local_time(at, now_ms)),
+                size,
+                true,
+            );
+        }
         let name = match (&entry.quote, index_code(&entry.symbol)) {
             (Some(_), Some(code)) => index_alias(code).to_string(),
             (Some(quote), None) => clip_name(&quote.name, max_units),
@@ -708,15 +740,30 @@ impl StocksWidget {
             (None, _) if self.last_failed => "無資料".to_string(),
             (None, _) => String::new(),
         };
-        UiNode::caption(name, size, false)
+        small_text(name, size, false)
     }
 
-    fn price_node(entry: &Entry, size: f32, weight: u16) -> UiNode {
-        let text = entry
+    fn price_text(entry: &Entry) -> String {
+        entry
             .quote
             .as_ref()
-            .map_or_else(|| PLACEHOLDER.to_string(), |q| format_price(q.price));
-        text_node(text, size, weight, SemanticColor::Primary, true)
+            .map_or_else(|| PLACEHOLDER.to_string(), |q| format_price(q.price))
+    }
+
+    /// 現價：平時主色；舊報價或沒有報價時為次要色。
+    fn price_node(&self, entry: &Entry, size: f32) -> UiNode {
+        let color = if entry.quote.is_none() || self.outdated_since(entry).is_some() {
+            SemanticColor::Secondary
+        } else {
+            SemanticColor::Primary
+        };
+        text_node(Self::price_text(entry), size, 500, color, true)
+    }
+
+    /// 焦點檔的大字價格：位數多時縮小字級。
+    fn big_price_node(&self, entry: &Entry, base: f32, fit_chars: u8) -> UiNode {
+        let size = fit_size(&Self::price_text(entry), base, fit_chars);
+        self.price_node(entry, size)
     }
 
     /// 漲跌幅（依配色慣例上色）。
@@ -734,9 +781,9 @@ impl StocksWidget {
         let text = entry
             .quote
             .as_ref()
-            .and_then(Quote::change)
-            .map_or_else(String::new, |(delta, pct)| {
-                format!("{} ({:.2}%)", format_delta(delta), pct.abs())
+            .and_then(|q| q.change().map(|(delta, pct)| (delta, pct, q.price)))
+            .map_or_else(String::new, |(delta, pct, price)| {
+                format!("{} ({:.2}%)", format_delta(delta, price), pct.abs())
             });
         text_node(text, size, 600, self.entry_color(entry), true)
     }
@@ -758,7 +805,8 @@ impl StocksWidget {
         }
     }
 
-    /// 走勢線（顏色依走勢期間自身漲跌，見 [`Self::spark_color`]）；
+    /// 走勢線：形狀是近一個月收盤，顏色一律與旁邊的當日漲跌相同（見 [`Self::entry_color`]）。
+    /// 卡面上的紅綠因此只有「當日漲跌」一種意思，線與數字不會互相矛盾；
     /// 沒有歷史資料時回傳空圖（維持欄位對齊但不畫任何線）。
     fn spark_node(&self, entry: &Entry) -> UiNode {
         UiNode::Sparkline {
@@ -768,7 +816,7 @@ impl StocksWidget {
                 .map_or_else(Vec::new, |q| q.spark.clone()),
             secondary: None,
             auto_scale: false,
-            color: self.spark_color(entry),
+            color: self.entry_color(entry),
         }
     }
 
@@ -789,13 +837,13 @@ impl StocksWidget {
                     bottom.push(period_caption());
                 }
                 bottom.push(UiNode::Spacer);
-                bottom.push(UiNode::caption(
+                bottom.push(small_text(
                     format!("最低 {}", format_price(low)),
                     FONT_SECONDARY_MIN_DIP,
                     true,
                 ));
                 vec![
-                    flush_right(UiNode::caption(
+                    flush_right(small_text(
                         format!("最高 {}", format_price(high)),
                         FONT_SECONDARY_MIN_DIP,
                         true,
@@ -832,7 +880,7 @@ impl StocksWidget {
         }
     }
 
-    /// 4×2 右欄的狀態小字：欄寬放不下完整日期時間，過期與離線時改用短句。
+    /// 4×2 的狀態小字：欄寬放不下完整日期時間，過期與離線時改用短句。
     fn compact_status_node(&self, now_ms: u64) -> UiNode {
         let (content, color) = match self.last_ok_s {
             Some(at) if self.last_failed => (
@@ -855,11 +903,6 @@ impl StocksWidget {
         }
     }
 
-    /// 報價是最近一天內成功取得的。
-    fn is_fresh(&self, now_ms: u64) -> bool {
-        self.last_ok_s.is_some() && !self.last_failed && !self.is_stale(now_ms)
-    }
-
     /// 底部狀態列：更新時間在左、重新整理鈕在右。
     fn footer(&self, now_ms: u64) -> UiNode {
         UiNode::HStack {
@@ -870,7 +913,7 @@ impl StocksWidget {
     }
 
     /// 兩行式清單列：上行代號與價格、下行名稱與漲跌幅。
-    fn compact_row(&self, entry: &Entry, max_units: usize) -> UiNode {
+    fn compact_row(&self, entry: &Entry, max_units: usize, now_ms: u64) -> UiNode {
         column(
             0.0,
             vec![
@@ -878,16 +921,16 @@ impl StocksWidget {
                     gap: 6.0,
                     padding: 0.0,
                     children: vec![
-                        Self::symbol_node(entry, FONT_BODY_MIN_DIP),
+                        Self::symbol_node(entry, FONT_BODY_MIN_DIP, 10),
                         UiNode::Spacer,
-                        Self::price_node(entry, FONT_BODY_MIN_DIP, 500),
+                        self.price_node(entry, FONT_BODY_MIN_DIP),
                     ],
                 },
                 UiNode::HStack {
                     gap: 6.0,
                     padding: 0.0,
                     children: vec![
-                        self.name_node(entry, FONT_SECONDARY_MIN_DIP, max_units),
+                        self.name_node(entry, FONT_SECONDARY_MIN_DIP, max_units, now_ms),
                         UiNode::Spacer,
                         self.pct_node(entry, FONT_SECONDARY_MIN_DIP),
                     ],
@@ -908,11 +951,12 @@ impl StocksWidget {
         gap: f32,
         max_units: usize,
         name_share: f32,
+        now_ms: u64,
     ) -> UiNode {
         UiNode::HStack {
             gap: TABLE_COLUMN_GAP,
             padding: 0.0,
-            children: self.watch_columns(entries, gap, max_units, name_share),
+            children: self.watch_columns(entries, gap, max_units, name_share, now_ms),
         }
     }
 
@@ -940,6 +984,7 @@ impl StocksWidget {
         gap: f32,
         max_units: usize,
         name_share: f32,
+        now_ms: u64,
     ) -> Vec<UiNode> {
         let centered = |children: Vec<UiNode>| {
             let mut slot = vec![UiNode::Spacer];
@@ -951,8 +996,8 @@ impl StocksWidget {
             .iter()
             .map(|e| {
                 centered(vec![
-                    Self::symbol_node(e, 13.0),
-                    self.name_node(e, FONT_SECONDARY_MIN_DIP, max_units),
+                    Self::symbol_node(e, 13.0, max_units),
+                    self.name_node(e, FONT_SECONDARY_MIN_DIP, max_units, now_ms),
                 ])
             })
             .collect();
@@ -960,7 +1005,7 @@ impl StocksWidget {
             .iter()
             .map(|e| {
                 centered(vec![
-                    flush_right(Self::price_node(e, 13.0, 500)),
+                    flush_right(self.price_node(e, 13.0)),
                     flush_right(self.pct_node(e, FONT_SECONDARY_MIN_DIP)),
                 ])
             })
@@ -977,15 +1022,22 @@ impl StocksWidget {
     }
 
     /// 代號（13 DIP 600）與名稱（12 DIP 次要色）同一行，名稱接在代號右側；各尺寸焦點檔一致。
-    fn symbol_name_row(&self, entry: &Entry, max_units: usize) -> UiNode {
+    fn symbol_name_row(&self, entry: &Entry, max_units: usize, now_ms: u64) -> UiNode {
+        let mut children = vec![Self::symbol_node(entry, 13.0, max_units.min(16))];
+        // 很長的指數名稱獨佔整行，不把代碼擠成「T…」；舊報價的時間一定保留
+        let long_index_name = index_code(&entry.symbol).is_some()
+            && entry
+                .quote
+                .as_ref()
+                .is_some_and(|q| display_units(&clip_name(&q.name, max_units)) > max_units);
+        if !long_index_name || self.outdated_since(entry).is_some() {
+            children.push(self.name_node(entry, FONT_SECONDARY_MIN_DIP, max_units, now_ms));
+        }
+        children.push(UiNode::Spacer);
         UiNode::HStack {
             gap: 6.0,
             padding: 0.0,
-            children: vec![
-                Self::symbol_node(entry, 13.0),
-                self.name_node(entry, FONT_SECONDARY_MIN_DIP, max_units),
-                UiNode::Spacer,
-            ],
+            children,
         }
     }
 
@@ -997,15 +1049,11 @@ impl StocksWidget {
         price_size: f32,
         fit_chars: u8,
         with_period: bool,
+        now_ms: u64,
     ) -> Vec<UiNode> {
-        let price = entry
-            .quote
-            .as_ref()
-            .map_or_else(|| PLACEHOLDER.to_string(), |q| format_price(q.price));
-        let size = fit_size(&price, price_size, fit_chars);
         vec![
-            self.symbol_name_row(entry, 18),
-            text_node(price, size, 500, SemanticColor::Primary, true),
+            self.symbol_name_row(entry, 18, now_ms),
+            self.big_price_node(entry, price_size, fit_chars),
             if with_period {
                 self.change_with_period(entry, FONT_BODY_MIN_DIP)
             } else {
@@ -1089,18 +1137,13 @@ impl StocksWidget {
     /// 不論樣式都不塞多檔清單，也不放更新時間（尚無報價時才以狀態文字說明原因）。
     /// 報價超過一天沒有更新時，漲跌列末尾加警示色報價日期（見 [`Self::small_change_rows`]）。
     fn render_small(&self, first: &Entry, now_ms: u64) -> UiNode {
-        let mut children = vec![self.symbol_name_row(first, 10)];
+        let mut children = vec![self.symbol_name_row(first, 10, now_ms)];
         if Self::has_spark(first) {
             children.push(self.spark_node(first));
         } else {
             children.push(UiNode::Spacer);
         }
-        let price = first
-            .quote
-            .as_ref()
-            .map_or_else(|| PLACEHOLDER.to_string(), |q| format_price(q.price));
-        let size = fit_size(&price, 24.0, 9);
-        children.push(text_node(price, size, 500, SemanticColor::Primary, true));
+        children.push(self.big_price_node(first, 24.0, 9));
         if first.quote.is_some() {
             children.extend(self.small_change_rows(first, now_ms));
         } else {
@@ -1114,49 +1157,45 @@ impl StocksWidget {
     }
 
     /// 4×2 清單樣式的焦點欄：代號與名稱同列（同 2×2）、大字價格、漲跌列（只放漲跌），
-    /// 其下緊接走勢線（顏色依走勢期間自身漲跌）撐滿欄寬與剩餘高度。
+    /// 其下緊接走勢線撐滿欄寬與剩餘高度，底部是更新時間。
     /// 4×2 不標「1 個月走勢」：夾在漲跌與走勢線之間的小字像是漂浮的孤行，期間說明留給
-    /// 4×4 標題列與 6×4 右欄小標。更新時間放在右欄底部（見 [`Self::render_medium`]）。
-    fn medium_watch_focus(&self, first: &Entry) -> Vec<UiNode> {
-        let price = first
-            .quote
-            .as_ref()
-            .map_or_else(|| PLACEHOLDER.to_string(), |q| format_price(q.price));
-        let size = fit_size(&price, 28.0, 8);
+    /// 4×4 標題列與 6×4 右欄小標。
+    fn medium_watch_focus(&self, first: &Entry, now_ms: u64) -> Vec<UiNode> {
         let mut children = vec![
-            self.symbol_name_row(first, 12),
-            text_node(price, size, 500, SemanticColor::Primary, true),
-            self.change_node(first, 12.0),
+            self.symbol_name_row(first, 12, now_ms),
+            self.big_price_node(first, 28.0, 8),
+            self.change_node(first, FONT_SECONDARY_MIN_DIP),
         ];
         if Self::has_spark(first) {
             children.push(self.spark_node(first));
         } else {
             children.push(UiNode::Spacer);
         }
+        children.push(self.compact_status_node(now_ms));
         children
     }
 
     fn render_medium(&self, first: &Entry, now_ms: u64) -> UiNode {
-        // 4×2 版面窄，不放重新整理鈕。清單樣式：報價正常時右欄是三檔報價；
-        // 過期、離線或尚無報價時改列兩檔，騰出底部一行說明狀態
+        // 4×2 版面窄，不放重新整理鈕。清單樣式：左欄是焦點檔與更新時間，右欄固定三檔報價
         let (left, right) = match self.style {
             StockStyle::Watchlist => {
-                let rows = if self.is_fresh(now_ms) { 3 } else { 2 };
-                let mut right = Vec::with_capacity(6);
-                for entry in self.entries.iter().skip(1).take(rows) {
+                let rows = self
+                    .entries
+                    .iter()
+                    .skip(1)
+                    .take(3)
+                    .map(|e| self.compact_row(e, 12, now_ms));
+                let mut right = Vec::with_capacity(5);
+                for row in rows {
                     if !right.is_empty() {
                         right.push(UiNode::Spacer);
                     }
-                    right.push(self.compact_row(entry, 12));
+                    right.push(row);
                 }
-                if rows == 2 || right.is_empty() {
-                    right.push(UiNode::Spacer);
-                    right.push(self.compact_status_node(now_ms));
-                }
-                (self.medium_watch_focus(first), right)
+                (self.medium_watch_focus(first, now_ms), right)
             }
             StockStyle::Focus => {
-                let mut left = self.hero(first, 28.0, 8, false);
+                let mut left = self.hero(first, 28.0, 8, false, now_ms);
                 left.push(UiNode::Spacer);
                 // 左欄底部與右欄狀態列同高：昨收
                 if let Some(prev) = first.quote.as_ref().and_then(|q| q.prev_close) {
@@ -1192,11 +1231,11 @@ impl StocksWidget {
                 children.push(Self::large_title_row(shown.iter().any(Self::has_spark)));
                 // 可用高度 = 卡片內高 304 − 狀態列（重新整理鈕與捨入餘裕 42）− 列距 6 − 標題列
                 let gap = table_gap(shown.len(), 256.0 - TITLE_ROW_DIP);
-                children.push(self.watch_table(&shown, gap, 14, 1.0));
+                children.push(self.watch_table(&shown, gap, 14, 1.0, now_ms));
                 children.push(UiNode::Spacer);
             }
             StockStyle::Focus => {
-                children.extend(self.hero(first, 36.0, 12, true));
+                children.extend(self.hero(first, 36.0, 12, true, now_ms));
                 if Self::has_spark(first) {
                     children.push(self.spark_node(first));
                 } else {
@@ -1214,7 +1253,7 @@ impl StocksWidget {
     }
 
     fn render_xlarge(&self, first: &Entry, now_ms: u64) -> UiNode {
-        let mut left = self.hero(first, 34.0, 9, false);
+        let mut left = self.hero(first, 34.0, 9, false, now_ms);
         let right = match self.style {
             StockStyle::Watchlist => {
                 let rest: Vec<Entry> = self.entries.iter().skip(1).take(6).cloned().collect();
@@ -1231,7 +1270,13 @@ impl StocksWidget {
                         right.push(period_caption());
                         available -= PERIOD_ROW_DIP;
                     }
-                    right.push(self.watch_table(&rest, table_gap(rest.len(), available), 12, 1.4));
+                    right.push(self.watch_table(
+                        &rest,
+                        table_gap(rest.len(), available),
+                        12,
+                        1.4,
+                        now_ms,
+                    ));
                     right.push(UiNode::Spacer);
                     right
                 }
@@ -1521,10 +1566,9 @@ stocks_live_state = {LIVE}"
             );
             ctx.timestamp_ms = fresh_ms;
             let nodes = w.on_render(&ctx).to_flat_nodes();
-            // 4×2 清單樣式：報價正常時整欄都是報價，不寫更新時間
             assert_eq!(
                 color_of(&nodes, "更新於 12/10 19:12"),
-                (size != WidgetSize::Medium4x2).then_some(SemanticColor::Secondary),
+                Some(SemanticColor::Secondary),
                 "{size:?}"
             );
         }
@@ -1607,13 +1651,13 @@ stocks_live_state = {LIVE}"
                 "symbols = 2330,AAPL\ndisplay_style = {style}\nstocks_live_state = {LIVE}"
             ));
             let nodes = render(&w, WidgetSize::XLarge6x4);
-            // 2330 一個月收盤最高 2,395、最低 2,000：12 DIP 三級色，位於大走勢圖的右上與右下
+            // 2330 一個月收盤最高 2,395、最低 2,000：12 DIP 次要色，位於大走勢圖的右上與右下
             // （觀察清單另有其他檔的小走勢線，只看前三個）
             for text in ["最高 2,395.00", "最低 2,000.00"] {
                 assert!(
                     nodes.iter().any(|n| matches!(
                         &n.kind,
-                        FlatNodeKind::Text { content, size, color: SemanticColor::Tertiary, .. }
+                        FlatNodeKind::Text { content, size, color: SemanticColor::Secondary, .. }
                             if content == text && (*size - FONT_SECONDARY_MIN_DIP).abs() < 0.01
                     )),
                     "{style}: {text}"
@@ -1665,12 +1709,7 @@ stocks_live_state = {LIVE}"
                         .count();
                     assert_eq!(sparks, 1, "{style}");
                 } else {
-                    let quotes_only = size == WidgetSize::Medium4x2 && style == "watchlist";
-                    assert_eq!(
-                        all.iter().any(|t| t == "更新於 19:12"),
-                        !quotes_only,
-                        "{style} {size:?}"
-                    );
+                    assert!(all.iter().any(|t| t == "更新於 19:12"), "{style} {size:?}");
                 }
                 if size == WidgetSize::Medium4x2 {
                     // 4×2 兩種樣式的焦點檔都有一條走勢線（清單樣式畫在焦點欄、焦點樣式畫在右欄）
@@ -1720,17 +1759,23 @@ stocks_live_state = {LIVE}"
         // 顏色不是唯一線索：上漲 ▲、下跌 ▼、平盤不加
         assert_eq!(format_pct(1.236), "\u{25B2} 1.24%");
         assert_eq!(format_pct(-0.5), "\u{25BC} 0.50%");
-        assert_eq!(format_delta(-5.0), "\u{25BC} 5.00");
-        assert_eq!(format_delta(246.83), "\u{25B2} 246.83");
-        assert_eq!(format_delta(0.0), "0.0000");
+        assert_eq!(format_delta(-5.0, 2110.0), "\u{25BC} 5.00");
+        assert_eq!(format_delta(246.83, 38_880.12), "\u{25B2} 246.83");
+        assert_eq!(format_delta(1_234.5, 38_880.12), "\u{25B2} 1,234.50");
+        // 小數位數與現價一致：91.10 旁邊是 0.65；低於 1 的現價才用 4 位
+        assert_eq!(format_delta(0.65, 91.1), "\u{25B2} 0.65");
+        assert_eq!(format_delta(-0.0514, 0.6512), "\u{25BC} 0.0514");
+        assert_eq!(format_delta(0.0, 91.1), "0.00");
+        // 不為零的微小漲跌不會變成「0.00」
+        assert_eq!(format_delta(0.004, 1.2), "\u{25B2} 0.0040");
         assert_eq!(format_price(38_880.12), "38,880.12");
         assert_eq!(format_price(1_234_567.891), "1,234,567.89");
         assert_eq!(format_price(0.1234), "0.1234");
         assert_eq!(clip_name("Apple Inc.", 12), "Apple Inc.");
-        // 放不下時只留完整的詞，或整行隱藏；任何情況都不出現省略號
+        // 放不下時只留完整的詞；沒有詞可留的長中文名稱交給版面引擎省略
         assert_eq!(clip_name("NVIDIA Corporation", 14), "NVIDIA");
         assert_eq!(clip_name("NVIDIA Corporation", 18), "NVIDIA Corporation");
-        assert_eq!(clip_name("發行量加權股價指數", 12), "");
+        assert_eq!(clip_name("發行量加權股價指數", 12), "發行量加權股價指數");
         assert_eq!(clip_name("TAIWAN SEMICONDUCTOR MANUFACTUR", 12), "TAIWAN");
         assert_eq!(
             clip_name("Berkshire Hathaway Inc.", 20),
@@ -1739,46 +1784,81 @@ stocks_live_state = {LIVE}"
         assert_eq!(clip_name("Alphabet Inc. - Class A", 16), "Alphabet Inc.");
     }
 
-    /// 走勢線為近一個月日收盤：顏色依序列自身首尾漲跌，不跟當日漲跌；並標註「近 1 個月」。
+    /// 走勢線的顏色在每個尺寸都與旁邊的當日漲跌相同，即使一個月走勢的方向相反。
     #[test]
-    fn sparkline_color_follows_its_own_period() {
-        let mut w = widget_with(&format!("symbols = 2330,AAPL\nstocks_live_state = {LIVE}"));
-        let spark_colors = |w: &StocksWidget, size: WidgetSize| -> Vec<SemanticColor> {
-            render(w, size)
-                .iter()
-                .filter_map(|n| match &n.kind {
+    fn sparkline_color_always_matches_the_day_change() {
+        let mut w = widget_with(&format!("symbols = AAPL\nstocks_live_state = {LIVE}"));
+        // AAPL：一個月 348.51 → 352.27（漲）、當日跌 0.50%
+        for expected in [SemanticColor::Success, SemanticColor::Danger] {
+            for size in SIZES {
+                let nodes = render(&w, size);
+                let line = nodes.iter().find_map(|n| match &n.kind {
                     FlatNodeKind::Sparkline { color, .. } => Some(*color),
                     _ => None,
-                })
-                .collect()
-        };
-        // 2330：一個月 2,285 → 2,110（跌）、當日也跌；AAPL：一個月 348.51 → 352.27（漲）、當日跌
-        let aapl = w.entries[1].quote.as_ref().expect("AAPL quote");
-        assert_eq!(aapl.spark_trend(), Some(Trend::Up));
-        assert_eq!(aapl.trend(), Some(Trend::Down));
-        assert_eq!(
-            spark_colors(&w, WidgetSize::Large4x4),
-            [SemanticColor::Success, SemanticColor::Danger],
-            "台股慣例：一個月下跌為綠、上漲為紅"
+                });
+                let change = nodes.iter().find_map(|n| match &n.kind {
+                    FlatNodeKind::Text { content, color, .. } if content.contains("0.50%") => {
+                        Some(*color)
+                    }
+                    _ => None,
+                });
+                assert_eq!(line, Some(expected), "{size:?}");
+                assert_eq!(change, Some(expected), "{size:?}");
+            }
+            assert!(w.on_action("toggle_scheme"));
+        }
+    }
+
+    /// 最近一次更新沒有取得的那一檔：價格、漲跌與走勢線改為次要色，次行寫它自己的報價時間；
+    /// 其他檔不受影響，下次取得後恢復。
+    #[test]
+    fn a_symbol_missing_from_the_latest_fetch_is_dimmed_with_its_own_time() {
+        let mut w = widget_with(&format!("symbols = 2330,AAPL\nstocks_live_state = {LIVE}"));
+        let partial = LIVE.replace("1796901174|480", "1796904774|480").replacen(
+            "AAPL|Apple Inc.|USD|352.27|354.05|",
+            "AAPL|||||",
+            1,
         );
-        // AAPL 當日漲跌仍依當日方向（台股慣例下跌為綠）
-        assert_eq!(
-            color_of(&render(&w, WidgetSize::Large4x4), "\u{25BC} 0.50%"),
-            Some(SemanticColor::Success)
+        assert!(
+            w.on_config_changed(&format!("stocks_live_state = {partial}"))
+                .is_ok()
         );
-        assert!(w.on_action("toggle_scheme"));
-        assert_eq!(
-            spark_colors(&w, WidgetSize::Large4x4),
-            [SemanticColor::Danger, SemanticColor::Success],
-            "美股慣例：一個月下跌為紅、上漲為綠"
+        assert!(!w.last_failed);
+        for size in [
+            WidgetSize::Medium4x2,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ] {
+            let nodes = render(&w, size);
+            assert_eq!(
+                color_of(&nodes, "352.27"),
+                Some(SemanticColor::Secondary),
+                "{size:?}"
+            );
+            assert_eq!(
+                color_of(&nodes, "\u{25BC} 0.50%"),
+                Some(SemanticColor::Secondary),
+                "{size:?}"
+            );
+            assert_eq!(
+                color_of(&nodes, "2,110.00"),
+                Some(SemanticColor::Primary),
+                "{size:?}"
+            );
+            let all = texts(&nodes);
+            assert!(all.contains(&"19:12 報價".to_string()), "{size:?}: {all:?}");
+            assert!(all.contains(&"更新於 20:12".to_string()), "{size:?}");
+        }
+        assert!(
+            w.on_config_changed(&format!(
+                "stocks_live_state = {}",
+                LIVE.replace("1796901174|480", "1796908374|480")
+            ))
+            .is_ok()
         );
-        // 首尾持平：次要色
-        let flat = widget_with(
-            "symbols = 2330\nstocks_live_state = 1|1796901174|480;2330|台積電|TWD|2110|2115|1796884200|2100,2150,2100",
-        );
         assert_eq!(
-            spark_colors(&flat, WidgetSize::Small2x2),
-            [SemanticColor::Secondary]
+            color_of(&render(&w, WidgetSize::Large4x4), "352.27"),
+            Some(SemanticColor::Primary)
         );
     }
 
@@ -1788,7 +1868,7 @@ stocks_live_state = {LIVE}"
             render(w, size).iter().any(|n| {
                 matches!(
                     &n.kind,
-                    FlatNodeKind::Text { content, size, color: SemanticColor::Tertiary, .. }
+                    FlatNodeKind::Text { content, size, color: SemanticColor::Secondary, .. }
                         if content == PERIOD_LABEL && (*size - FONT_SECONDARY_MIN_DIP).abs() < 0.01
                 )
             })
@@ -1817,7 +1897,7 @@ stocks_live_state = {LIVE}"
         assert!(TITLE_ROW_DIP + 6.0 * TABLE_ROW_DIP + 5.0 * gap <= 256.0);
     }
 
-    /// 4×4 清單樣式：頂端是標題列（左「股市」13 DIP 600、右「1 個月走勢」12 DIP 三級色），
+    /// 4×4 清單樣式：頂端是標題列（左「股市」13 DIP 600、右「1 個月走勢」12 DIP 次要色），
     /// 期間標註只出現一次，清單沒有空白佔位欄首。
     #[test]
     fn large_watchlist_has_title_row_with_period() {
@@ -1832,7 +1912,7 @@ stocks_live_state = {LIVE}"
         ));
         assert!(matches!(
             &title_row[2].kind,
-            FlatNodeKind::Text { content, size, color: SemanticColor::Tertiary, .. }
+            FlatNodeKind::Text { content, size, color: SemanticColor::Secondary, .. }
                 if content == PERIOD_LABEL && (*size - FONT_SECONDARY_MIN_DIP).abs() < 0.01
         ));
         let all = texts(&nodes);
@@ -1873,7 +1953,7 @@ stocks_live_state = {LIVE}"
         )));
         assert!(name.as_ref().is_some_and(|(_, kind)| matches!(
             kind,
-            FlatNodeKind::Text { size, color: SemanticColor::Tertiary, .. }
+            FlatNodeKind::Text { size, color: SemanticColor::Secondary, .. }
                 if (*size - FONT_SECONDARY_MIN_DIP).abs() < 0.01
         )));
         let row = symbol.and_then(|(parent, _)| parent);
@@ -2036,9 +2116,9 @@ stocks_live_state = {LIVE}"
         }
     }
 
-    /// 4×2 清單樣式：報價正常時列三檔；過期時列兩檔並說明狀態。
+    /// 4×2 清單樣式固定列三檔，更新時間（或過期說明）在焦點檔下方，兩者不互相取代。
     #[test]
-    fn medium_watchlist_trades_a_row_for_the_status_line() {
+    fn medium_watchlist_keeps_three_rows_and_the_update_time() {
         let w = widget_with(&format!(
             "symbols = 2330,AAPL,NVDA,0050\nstocks_live_state = {LIVE}"
         ));
@@ -2047,10 +2127,14 @@ stocks_live_state = {LIVE}"
             ctx.timestamp_ms = now_ms;
             texts(&w.on_render_flat(&ctx))
         };
-        assert!(at(NOW_MS).iter().any(|t| t == "0050"));
-        let stale = at(NOW_MS + 8 * 86_400_000);
-        assert!(!stale.iter().any(|t| t == "0050"));
-        assert!(stale.iter().any(|t| t == "已 8 天未更新"));
+        for (now_ms, status) in [
+            (NOW_MS, "更新於 19:12"),
+            (NOW_MS + 8 * 86_400_000, "已 8 天未更新"),
+        ] {
+            let all = at(now_ms);
+            assert!(all.iter().any(|t| t == "0050"), "{all:?}");
+            assert!(all.iter().any(|t| t == status), "{all:?}");
+        }
     }
 
     /// 既有使用者的設定鍵、選項值與預設值不變。

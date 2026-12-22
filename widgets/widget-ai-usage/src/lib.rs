@@ -383,8 +383,8 @@ impl AiUsageWidget {
                     gap: 0.0,
                     padding: 0.0,
                     children: vec![
-                        UiNode::caption("", baseline_pad_size(size), false),
-                        UiNode::caption(self.metric_word(), METRIC_WORD_SIZE, false),
+                        note_text("", baseline_pad_size(size), false),
+                        note_text(self.metric_word(), METRIC_WORD_SIZE, false),
                     ],
                 },
                 UiNode::Spacer,
@@ -447,13 +447,18 @@ impl AiUsageWidget {
         }
     }
 
-    /// 焦點大數字（平時主前景色，僅在低於門檻時轉為警示色；無數值時以次要色顯示破折號）。
-    fn hero_node(metric: Option<(u8, SemanticColor)>, size: f32) -> UiNode {
-        let (content, color) = match metric {
+    /// 百分比文字與顏色：平時主色，剩餘偏低時為警示色，沒有數值時為次要色破折號。
+    fn value_text(metric: Option<(u8, SemanticColor)>) -> (String, SemanticColor) {
+        match metric {
             Some((value, SemanticColor::Accent)) => (format!("{value}%"), SemanticColor::Primary),
             Some((value, status)) => (format!("{value}%"), status),
             None => ("—".to_string(), SemanticColor::Secondary),
-        };
+        }
+    }
+
+    /// 焦點大數字（平時主前景色，僅在低於門檻時轉為警示色；無數值時以次要色顯示破折號）。
+    fn hero_node(metric: Option<(u8, SemanticColor)>, size: f32) -> UiNode {
+        let (content, color) = Self::value_text(metric);
         UiNode::Text {
             content,
             size,
@@ -508,7 +513,7 @@ impl AiUsageWidget {
             padding: 0.0,
             children: vec![
                 Self::title_node(provider.name),
-                UiNode::caption(provider.session_window, FONT_SECONDARY_MIN_DIP, false),
+                note_text(provider.session_window, FONT_SECONDARY_MIN_DIP, false),
                 UiNode::Spacer,
             ],
         }
@@ -526,14 +531,8 @@ impl AiUsageWidget {
 
     /// 一行每週額度（如 `每週剩餘 71%`）：平時主色，剩餘偏低時改用警示色，沒有數值時為破折號。
     fn weekly_line(&self, metric: Option<(u8, SemanticColor)>, size: f32) -> UiNode {
-        let label = self.weekly_label();
-        match metric {
-            Some((value, SemanticColor::Accent)) => {
-                Self::info(format!("{label} {value}%"), size, SemanticColor::Primary)
-            }
-            Some((value, status)) => Self::info(format!("{label} {value}%"), size, status),
-            None => Self::info(format!("{label} —"), size, SemanticColor::Secondary),
-        }
+        let (value, color) = Self::value_text(metric);
+        Self::info(format!("{} {value}", self.weekly_label()), size, color)
     }
 
     /// 這個服務是否要顯示每週額度與重置時間（官方沒有這些欄位的服務不留破折號）。
@@ -550,6 +549,18 @@ impl AiUsageWidget {
         } else {
             Self::reset_phrase(quota.session_reset_s, ts)
                 .unwrap_or_else(|| Self::NO_RESET.to_string())
+        }
+    }
+
+    /// 窄欄版的 [`Self::session_note`]。
+    fn short_session_note(provider: Provider, quota: &LiveQuota, stale: bool, ts: u64) -> String {
+        if stale {
+            Self::STALE_NOTE_SHORT.to_string()
+        } else if !provider.has_windows && quota.session_reset_s.is_none() {
+            "帳戶點數".to_string()
+        } else {
+            Self::short_reset_phrase(quota.session_reset_s, ts)
+                .unwrap_or_else(|| "重置時間 —".to_string())
         }
     }
 
@@ -581,7 +592,7 @@ impl AiUsageWidget {
         let mut children = vec![
             Self::title_node(provider.name),
             UiNode::Spacer,
-            UiNode::caption(
+            note_text(
                 note.unwrap_or(Self::state_message(shown).0),
                 FONT_SECONDARY_MIN_DIP,
                 false,
@@ -595,25 +606,48 @@ impl AiUsageWidget {
         }
     }
 
-    /// 窄欄版的安靜列：名稱在上、狀態在下，`with_action` 時右側有「›」。
-    fn quiet_block(idx: usize, shown: Shown, with_action: bool) -> UiNode {
+    /// 兩行式的安靜列：名稱在上、狀態在下，右側有「›」。
+    fn quiet_block(idx: usize, shown: Shown) -> UiNode {
         let provider = PROVIDERS[idx];
         let text = UiNode::VStack {
             gap: 1.0,
             padding: 0.0,
             children: vec![
                 Self::title_node(provider.name),
-                UiNode::caption(Self::state_message(shown).0, FONT_SECONDARY_MIN_DIP, false),
+                note_text(Self::state_message(shown).0, FONT_SECONDARY_MIN_DIP, false),
             ],
         };
         let mut children = vec![text, UiNode::Spacer];
-        if with_action {
-            children.extend(Self::row_action(provider, shown));
-        }
+        children.extend(Self::row_action(provider, shown));
         UiNode::HStack {
             gap: CARD_GAP_TIGHT_DIP,
             padding: 0.0,
             children,
+        }
+    }
+
+    /// 窄格版的安靜列（三格並排約 93 DIP 寬）：名稱獨佔一行，「›」緊接在下一行的狀態之後。
+    fn quiet_cell(idx: usize, shown: Shown) -> UiNode {
+        let provider = PROVIDERS[idx];
+        let state = if shown == Shown::Failed {
+            "無法取得"
+        } else {
+            Self::state_message(shown).0
+        };
+        let mut children = vec![note_text(state, FONT_SECONDARY_MIN_DIP, false)];
+        children.extend(Self::row_action(provider, shown));
+        children.push(UiNode::Spacer);
+        UiNode::VStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: vec![
+                Self::title_node(provider.name),
+                UiNode::HStack {
+                    gap: 0.0,
+                    padding: 0.0,
+                    children,
+                },
+            ],
         }
     }
 
@@ -646,7 +680,7 @@ impl AiUsageWidget {
                 Self::title_node(OVERVIEW_TITLE),
                 UiNode::Spacer,
                 Self::headline("未選擇任何服務", 15.0),
-                UiNode::caption("請在設定中啟用服務", FONT_SECONDARY_MIN_DIP, false),
+                note_text("請在設定中啟用服務", FONT_SECONDARY_MIN_DIP, false),
                 UiNode::Spacer,
             ],
         }
@@ -689,7 +723,7 @@ impl AiUsageWidget {
             Self::title_node(OVERVIEW_TITLE),
             UiNode::Spacer,
             Self::headline(title, title_size),
-            UiNode::caption(detail, detail_size, false),
+            note_text(detail, detail_size, false),
             UiNode::Spacer,
         ];
         if size == WidgetSize::Large4x4 {
@@ -731,7 +765,7 @@ impl AiUsageWidget {
         let shown = self.shown(idx);
         let mut title = vec![Self::title_node(provider.name)];
         if matches!(shown, Shown::Data { .. }) && provider.has_windows {
-            title.push(UiNode::caption(
+            title.push(note_text(
                 provider.session_window,
                 FONT_SECONDARY_MIN_DIP,
                 false,
@@ -771,7 +805,7 @@ impl AiUsageWidget {
                 children.extend([
                     UiNode::Spacer,
                     Self::headline(headline, 15.0),
-                    UiNode::caption(detail, FONT_SECONDARY_MIN_DIP, false),
+                    note_text(detail, FONT_SECONDARY_MIN_DIP, false),
                     UiNode::Spacer,
                 ]);
                 let button = match other {
@@ -794,16 +828,27 @@ impl AiUsageWidget {
     }
 
     /// 4×2：最多三欄等寬。有資料的服務各佔一欄，其餘服務收在最後一欄的安靜清單；
-    /// 四個服務都有資料時改為四列表格。
+    /// 三欄放不下所有已啟用的服務時改為 2×2 四格，任何服務都不會被略過。
     fn render_medium(&self, data: &[usize], rest: &[usize], ts: u64) -> UiNode {
-        if data.len() > 3 {
+        if data.len() > 3 || (data.len() == 3 && !rest.is_empty()) {
+            let cells: Vec<usize> = data.iter().chain(rest).copied().collect();
             return UiNode::VStack {
-                gap: 0.0,
+                gap: CARD_GAP_DIP,
                 padding: CARD_PADDING_DIP,
-                children: spread(data.iter().map(|&idx| self.table_row(idx)).collect()),
+                children: cells
+                    .chunks(2)
+                    .map(|pair| UiNode::HStack {
+                        gap: COLUMN_GAP,
+                        padding: 0.0,
+                        children: pair
+                            .iter()
+                            .map(|&idx| self.medium_cell(idx, ts).with_flex_share(1.0))
+                            .collect(),
+                    })
+                    .collect(),
             };
         }
-        let with_rest = data.len() < 3 && !rest.is_empty();
+        let with_rest = !rest.is_empty();
         let narrow = data.len() + usize::from(with_rest) > 2;
         let mut columns: Vec<UiNode> = data
             .iter()
@@ -812,7 +857,13 @@ impl AiUsageWidget {
         if with_rest {
             let rows = rest
                 .iter()
-                .map(|&idx| Self::quiet_block(idx, self.shown(idx), !narrow))
+                .map(|&idx| {
+                    if narrow {
+                        Self::quiet_cell(idx, self.shown(idx))
+                    } else {
+                        Self::quiet_block(idx, self.shown(idx))
+                    }
+                })
                 .collect();
             columns.push(
                 UiNode::VStack {
@@ -834,7 +885,7 @@ impl AiUsageWidget {
     fn medium_column(&self, idx: usize, narrow: bool, ts: u64) -> UiNode {
         let provider = PROVIDERS[idx];
         let Shown::Data { quota, stale } = self.shown(idx) else {
-            return Self::quiet_block(idx, self.shown(idx), true);
+            return Self::quiet_block(idx, self.shown(idx));
         };
         let sess = self.metric(quota.session_used_pct);
         let title = if narrow && !provider.has_windows {
@@ -842,21 +893,17 @@ impl AiUsageWidget {
         } else {
             Self::provider_title(provider)
         };
-        // 窄欄放不下「100% 剩餘」：只留數字，每週一行仍寫明是剩餘或已用
-        let hero = if narrow && sess.is_some_and(|(value, _)| value == 100) {
-            Self::hero_node(sess, MEDIUM_HERO_SIZE)
+        // 窄欄的字級以「100% 剩餘」放得下為準：每一欄都寫明指標，數字也一樣大
+        let hero_size = if narrow {
+            NARROW_HERO_SIZE
         } else {
-            self.hero_with_word(sess, MEDIUM_HERO_SIZE)
+            MEDIUM_HERO_SIZE
         };
-        let note = if !narrow {
-            Self::session_note(provider, &quota, stale, ts)
-        } else if stale {
-            Self::STALE_NOTE_SHORT.to_string()
-        } else if provider.has_windows {
-            Self::short_reset_phrase(quota.session_reset_s, ts)
-                .unwrap_or_else(|| "重置時間 —".to_string())
+        let hero = self.hero_with_word(sess, hero_size);
+        let note = if narrow {
+            Self::short_session_note(provider, &quota, stale, ts)
         } else {
-            "帳戶點數".to_string()
+            Self::session_note(provider, &quota, stale, ts)
         };
         let mut children = vec![title, UiNode::Spacer, hero];
         children.extend(Self::plain_bar(sess));
@@ -877,68 +924,115 @@ impl AiUsageWidget {
         }
     }
 
-    /// 4×2 四個服務都有資料時的一列：名稱、進度條、百分比、每週額度。
-    fn table_row(&self, idx: usize) -> UiNode {
+    /// 4×2 四格版面的一格：名稱與重置倒數（或「上次結果」）、同一個指標的短時段與每週額度、
+    /// 短時段的進度條。沒有資料的服務是名稱與狀態。
+    fn medium_cell(&self, idx: usize, ts: u64) -> UiNode {
         let provider = PROVIDERS[idx];
-        let quota = self.live[idx];
+        let Shown::Data { quota, stale } = self.shown(idx) else {
+            return UiNode::VStack {
+                gap: 0.0,
+                padding: 0.0,
+                children: vec![Self::quiet_block(idx, self.shown(idx))],
+            };
+        };
         let sess = self.metric(quota.session_used_pct);
-        let (text, color) = match sess {
-            Some((value, SemanticColor::Accent)) => (format!("{value}%"), SemanticColor::Primary),
-            Some((value, status)) => (format!("{value}%"), status),
-            None => ("—".to_string(), SemanticColor::Secondary),
-        };
-        let weekly = match quota.weekly_used_pct {
-            _ if !Self::shows_windows(provider, &quota) => "點數".to_string(),
-            Some(used) => format!("每週 {}%", self.display_metric(used).0),
-            None => "每週 —".to_string(),
-        };
-        // 沒有數值時留空，欄位仍對齊
-        let bar = Self::plain_bar(sess).unwrap_or_else(|| UiNode::VStack {
-            gap: 0.0,
+        let (value, color) = Self::value_text(sess);
+        // 指標名稱寫在行首，同時說明右側的每週額度
+        let mut figures = vec![
+            Self::info(
+                format!("{} {value}", self.metric_word()),
+                FONT_BODY_MIN_DIP,
+                color,
+            ),
+            UiNode::Spacer,
+        ];
+        if Self::shows_windows(provider, &quota) {
+            let (value, color) = Self::value_text(self.metric(quota.weekly_used_pct));
+            figures.push(Self::info(
+                format!("每週 {value}"),
+                FONT_SECONDARY_MIN_DIP,
+                color,
+            ));
+        }
+        let mut children = vec![
+            Self::spread_row(
+                Self::title_node(provider.name),
+                note_text(
+                    Self::short_session_note(provider, &quota, stale, ts),
+                    FONT_SECONDARY_MIN_DIP,
+                    true,
+                ),
+            ),
+            UiNode::HStack {
+                gap: CARD_GAP_COMPACT_DIP,
+                padding: 0.0,
+                children: figures,
+            },
+        ];
+        children.extend(Self::plain_bar(sess));
+        UiNode::VStack {
+            gap: 1.0,
             padding: 0.0,
-            children: vec![UiNode::Spacer],
-        });
-        UiNode::HStack {
-            gap: 10.0,
-            padding: 0.0,
-            children: vec![
-                Self::title_node(provider.name).with_width(74.0),
-                bar.with_flex_share(1.0),
-                Self::info(text, FONT_BODY_MIN_DIP, color).with_width(38.0),
-                Self::info(weekly, FONT_SECONDARY_MIN_DIP, SemanticColor::Secondary)
-                    .with_width(62.0),
-            ],
+            children,
         }
     }
 
-    /// 4×4：只啟用一個服務時用完整的直欄；其餘情況各服務一組上下堆疊
-    /// （數量越多每組越精簡），沒有資料的服務在底部各佔一列。
+    /// 4×4：一個服務有資料時是完整的直欄（短時段與每週各有大數字）；兩個以上時各服務一組
+    /// 上下堆疊，數量越多每組越精簡。沒有資料的服務並排收在底部一列，不各自佔掉一大列。
     fn render_large(&self, data: &[usize], rest: &[usize], ts: u64) -> UiNode {
-        let mut children = match data {
-            [only] if rest.is_empty() => vec![self.tall_column(*only, 48.0, ts)],
-            [only] => vec![self.group(*only, Density::Roomy, ts)],
-            _ => {
-                let density = match data.len() {
-                    0..=2 => Density::Full,
-                    3 if rest.is_empty() => Density::WeeklyLine,
-                    _ => Density::Compact,
-                };
-                separated(
-                    data.iter()
-                        .map(|&idx| self.group(idx, density, ts))
-                        .collect(),
-                )
+        // 主體取得頁尾以外的全部高度
+        let body = if let [only] = data {
+            self.tall_column(*only, 48.0, ts)
+        } else {
+            let density = match (data.len(), rest.is_empty()) {
+                (0..=2, true) => Density::Roomy,
+                (0..=2, false) => Density::Full,
+                (3, true) => Density::WeeklyLine,
+                _ => Density::Compact,
+            };
+            let groups = data
+                .iter()
+                .map(|&idx| self.group(idx, density, ts))
+                .collect();
+            UiNode::VStack {
+                gap: 0.0,
+                padding: 0.0,
+                children: spread(separated(groups)),
             }
         };
+        let mut children = vec![body];
         if !rest.is_empty() {
             children.push(UiNode::divider());
-            children.extend(self.quiet_list(rest));
+            children.push(self.quiet_footer(rest));
         }
-        // 組與分隔線之間均分剩餘高度
         UiNode::VStack {
-            gap: 0.0,
+            gap: CARD_GAP_COMPACT_DIP,
             padding: CARD_PADDING_DIP,
-            children: spread(children),
+            children,
+        }
+    }
+
+    /// 4×4 底部的其他服務：一個時為單列，兩三個時並排等寬。
+    fn quiet_footer(&self, rest: &[usize]) -> UiNode {
+        if let [only] = rest {
+            return Self::quiet_row(*only, self.shown(*only), None);
+        }
+        let cells = rest.iter().map(|&idx| {
+            let cell = if rest.len() > 2 {
+                Self::quiet_cell(idx, self.shown(idx))
+            } else {
+                UiNode::VStack {
+                    gap: 0.0,
+                    padding: 0.0,
+                    children: vec![Self::quiet_block(idx, self.shown(idx))],
+                }
+            };
+            cell.with_flex_share(1.0)
+        });
+        UiNode::HStack {
+            gap: CARD_GAP_DIP,
+            padding: 0.0,
+            children: cells.collect(),
         }
     }
 
@@ -958,7 +1052,7 @@ impl AiUsageWidget {
         );
         let mut header = vec![Self::title_node(provider.name)];
         if provider.has_windows {
-            header.push(UiNode::caption(
+            header.push(note_text(
                 provider.session_window,
                 FONT_SECONDARY_MIN_DIP,
                 false,
@@ -1026,7 +1120,7 @@ impl AiUsageWidget {
                 let mut list = vec![Self::title_node("其他服務"), UiNode::Spacer];
                 list.extend(spread(separated(
                     rest.iter()
-                        .map(|&idx| Self::quiet_block(idx, self.shown(idx), true))
+                        .map(|&idx| Self::quiet_block(idx, self.shown(idx)))
                         .collect(),
                 )));
                 list.push(UiNode::Spacer);
@@ -1088,7 +1182,7 @@ impl AiUsageWidget {
     fn tall_column(&self, idx: usize, hero_size: f32, ts: u64) -> UiNode {
         let provider = PROVIDERS[idx];
         let Shown::Data { quota, stale } = self.shown(idx) else {
-            return Self::quiet_block(idx, self.shown(idx), true);
+            return Self::quiet_block(idx, self.shown(idx));
         };
         let sess = self.metric(quota.session_used_pct);
         let week = self.metric(quota.weekly_used_pct);
@@ -1105,7 +1199,7 @@ impl AiUsageWidget {
         ));
         children.push(UiNode::Spacer);
         if Self::shows_windows(provider, &quota) {
-            children.push(UiNode::caption("每週", FONT_SECONDARY_MIN_DIP, false));
+            children.push(note_text("每週", FONT_SECONDARY_MIN_DIP, false));
             children.push(self.hero_with_word(week, WEEKLY_HERO_SIZE));
             children.extend(Self::plain_bar(week));
             children.push(Self::info(
@@ -1127,6 +1221,18 @@ impl AiUsageWidget {
         }
         self.last_fetch_request_ms = self.last_timestamp_ms.max(1);
         let _ = host_open_uri("deskkit-action://ai/fetch");
+    }
+}
+
+/// 讀者會看的小字（狀態、視窗名稱、指標名稱）：次要色而非更淡的三級色，淺色主題下也清楚。
+fn note_text(content: impl Into<String>, size: f32, tabular_nums: bool) -> UiNode {
+    UiNode::Text {
+        content: content.into(),
+        size,
+        weight: 500,
+        color: SemanticColor::Secondary,
+        tabular_nums,
+        ellipsis: true,
     }
 }
 
@@ -1172,6 +1278,8 @@ const ROW_BUTTON_DIP: f32 = 24.0;
 const WEEKLY_HERO_SIZE: f32 = 24.0;
 /// 4×2 並列欄大數字字級 (DIP)。
 const MEDIUM_HERO_SIZE: f32 = 28.0;
+/// 4×2 三欄並列時的大數字字級 (DIP)。
+const NARROW_HERO_SIZE: f32 = 24.0;
 /// 大數字後指標名稱（「剩餘」／「已用」）的字級 (DIP)。
 const METRIC_WORD_SIZE: f32 = 13.0;
 
@@ -1273,10 +1381,11 @@ impl Widget for AiUsageWidget {
         }
     }
 
-    /// 只有彈性間隔與並列多欄的橫列會伸展：文字列與服務組一律只取內容高度，
-    /// 剩餘高度全部留給 [`UiNode::Spacer`]。
+    /// 只有彈性間隔、含彈性間隔的直欄與並列多欄的橫列會伸展：文字列、服務組與 4×4 頁尾
+    /// 一律只取內容高度，剩餘高度全部留給 [`UiNode::Spacer`]。
     fn on_render_flat(&self, ctx: &FrameContext) -> Vec<FlatUiNode> {
         let mut flat = self.on_render(ctx).to_flat_nodes();
+        let root = flat.first().map(|n| n.id);
         let is_stack = |id: Option<u32>| {
             flat.iter()
                 .any(|n| Some(n.id) == id && matches!(n.kind, FlatNodeKind::VStack))
@@ -1284,11 +1393,22 @@ impl Widget for AiUsageWidget {
         let fixed: Vec<u32> = flat
             .iter()
             .filter(|n| match n.kind {
-                FlatNodeKind::VStack => is_stack(n.parent),
-                FlatNodeKind::HStack => flat.iter().any(|c| {
-                    c.parent == Some(n.id)
-                        && matches!(c.kind, FlatNodeKind::Text { .. } | FlatNodeKind::Spacer)
-                }),
+                FlatNodeKind::VStack => {
+                    is_stack(n.parent)
+                        && !flat.iter().any(|c| {
+                            c.parent == Some(n.id) && matches!(c.kind, FlatNodeKind::Spacer)
+                        })
+                }
+                FlatNodeKind::HStack => {
+                    (ctx.size == WidgetSize::Large4x4 && n.parent == root)
+                        || flat.iter().any(|c| {
+                            c.parent == Some(n.id)
+                                && matches!(
+                                    c.kind,
+                                    FlatNodeKind::Text { .. } | FlatNodeKind::Spacer
+                                )
+                        })
+                }
                 _ => false,
             })
             .map(|n| n.id)
@@ -1578,7 +1698,9 @@ mod tests {
         assert!(has_text(&large, "Codex"));
         assert!(has_text(&large, "2 小時 06 分後重置"));
         assert!(has_text(&large, "3 天 11 小時後重置"));
-        assert!(has_text(&large, "每週剩餘 71%"));
+        // 只有它有資料：每週額度也是大數字
+        assert!(has_text(&large, "每週"));
+        assert!(has_text(&large, "71%"));
         assert!(large.iter().any(|n| matches!(
             &n.kind,
             FlatNodeKind::ProgressBar { ratio, .. } if (ratio - 0.71).abs() < 1e-4
@@ -1628,7 +1750,7 @@ mod tests {
         assert!(
             in_row.iter().any(|n| matches!(
                 &n.kind,
-                FlatNodeKind::Text { content, size, color: SemanticColor::Tertiary, .. }
+                FlatNodeKind::Text { content, size, color: SemanticColor::Secondary, .. }
                     if content == word && (*size - 13.0).abs() < 0.01
             )),
             "{number} {word}: {:?}",
@@ -1806,7 +1928,7 @@ mod tests {
         let b = bars(&flat);
         assert_eq!(b.len(), 1, "{b:?}");
         assert_eq!(b[0].0, "");
-        // 「Claude」與「尚未登入」同在一欄，狀態為三級色
+        // 「Claude」與「尚未登入」同在一欄，狀態為次要色
         let row = flat
             .iter()
             .find(|n| matches!(&n.kind, FlatNodeKind::Text { content, .. } if content == "Claude"))
@@ -1814,7 +1936,7 @@ mod tests {
         assert!(flat.iter().any(|n| n.parent == row
             && matches!(
                 &n.kind,
-                FlatNodeKind::Text { content, color: SemanticColor::Tertiary, .. }
+                FlatNodeKind::Text { content, color: SemanticColor::Secondary, .. }
                     if content == "尚未登入"
             )));
         assert!(has_text(&flat, "每週剩餘 71%"));
@@ -1851,9 +1973,15 @@ mod tests {
         assert!(w.on_config_changed("show_openrouter = false").is_ok());
         let flat = flat_for(&w, WidgetSize::Large4x4);
         assert!(matches!(flat[0].kind, FlatNodeKind::VStack));
+        // 沒有未登入的服務時，根節點只有服務組所在的主體
+        let body = flat
+            .iter()
+            .find(|n| n.parent == Some(flat[0].id))
+            .map(|n| n.id);
+        assert!(body.is_some());
         let kinds: String = flat
             .iter()
-            .filter(|n| n.parent == Some(flat[0].id))
+            .filter(|n| n.parent == body)
             .map(|n| match n.kind {
                 FlatNodeKind::VStack if n.style.flex_grow.abs() < f32::EPSILON => 'G',
                 FlatNodeKind::Spacer => 's',
@@ -1865,6 +1993,33 @@ mod tests {
         for weekly in ["每週剩餘 71%", "每週剩餘 90%", "每週剩餘 10%"] {
             assert!(has_text(&flat, weekly), "{weekly}");
         }
+    }
+
+    /// 4×4 只有一個服務有資料：它是完整的直欄（短時段與每週各一條進度條），
+    /// 其餘服務全部列在底部的一列，不略過任何一個。
+    #[test]
+    fn large_with_one_service_gives_it_the_whole_body() {
+        let mut w = AiUsageWidget::default();
+        assert!(w.on_init(&signed_in_codex()).is_ok());
+        assert!(
+            w.on_config_changed("show_gemini = true\nshow_openrouter = true")
+                .is_ok()
+        );
+        let flat = flat_for(&w, WidgetSize::Large4x4);
+        assert_eq!(bars(&flat).len(), 2);
+        for name in ["Codex", "Claude", "Gemini", "OpenRouter"] {
+            assert!(has_text(&flat, name), "{name}");
+        }
+        let footer = flat
+            .iter()
+            .rfind(|n| n.parent == Some(flat[0].id))
+            .filter(|n| matches!(n.kind, FlatNodeKind::HStack));
+        assert!(footer.is_some_and(|n| n.style.flex_grow.abs() < f32::EPSILON));
+        let cells = flat
+            .iter()
+            .filter(|n| n.parent == footer.map(|f| f.id))
+            .count();
+        assert_eq!(cells, 3);
     }
 
     /// 「›」切換鈕只在 2×2 的標題列（與服務名稱同列）；4×2 以上是並列／堆疊版面，
@@ -1951,7 +2106,7 @@ mod tests {
         assert!(texts(&flat).iter().all(|t| !t.contains("每週")));
     }
 
-    /// 有服務已登入時，未登入的服務只有一列名稱、三級色狀態與不畫底色的「›」，沒有文字按鈕。
+    /// 有服務已登入時，未登入的服務只有一列名稱、次要色狀態與不畫底色的「›」，沒有文字按鈕。
     #[test]
     fn signed_out_services_are_quiet_rows() {
         let mut w = AiUsageWidget::default();
@@ -1984,11 +2139,12 @@ mod tests {
         assert!(!w.on_action("login_claude"));
     }
 
-    /// 4×2：三個服務有資料時是三個等寬直欄，寬度與內容長短無關；四個時為四列表格。
+    /// 4×2：只有三個服務時是三個等寬直欄，寬度與內容長短無關；四個時為 2×2 四格。
     #[test]
-    fn medium_columns_are_equal_and_four_services_become_a_table() {
+    fn medium_columns_are_equal_and_four_services_become_a_grid() {
         let mut w = AiUsageWidget::default();
         assert!(w.on_init(&three_signed_in()).is_ok());
+        assert!(w.on_config_changed("show_openrouter = false").is_ok());
         let flat = flat_for(&w, WidgetSize::Medium4x2);
         assert!(matches!(flat[0].kind, FlatNodeKind::HStack));
         let columns: Vec<&FlatUiNode> = flat
@@ -2003,6 +2159,17 @@ mod tests {
         }
         // 窄欄的倒數只留最大單位
         assert!(has_text(&flat, "2 小時後重置"));
+        // 第四個服務尚未登入時也不會被略過
+        w.apply_live_state(&format!("v1|ok|{NOW_S}|openrouter,signed_out,,,,"));
+        assert!(w.on_config_changed("show_openrouter = true").is_ok());
+        let flat = flat_for(&w, WidgetSize::Medium4x2);
+        assert_eq!(bars(&flat).len(), 3);
+        assert!(has_text(&flat, "OpenRouter"));
+        assert!(
+            buttons(&flat)
+                .iter()
+                .any(|(action, _)| action == "login_openrouter")
+        );
         w.apply_live_state(&format!("v1|ok|{NOW_S}|openrouter,ok,26,,,"));
         let flat = flat_for(&w, WidgetSize::Medium4x2);
         assert!(matches!(flat[0].kind, FlatNodeKind::VStack));
@@ -2010,6 +2177,24 @@ mod tests {
         for name in ["Codex", "Claude", "Gemini", "OpenRouter"] {
             assert!(has_text(&flat, name), "{name}");
         }
+        // 每一格都寫明指標、每週額度與重置倒數
+        for wanted in [
+            "剩餘 58%",
+            "剩餘 74%",
+            "每週 71%",
+            "2 小時後重置",
+            "帳戶點數",
+        ] {
+            assert!(has_text(&flat, wanted), "{wanted}");
+        }
+        // 更新失敗的服務保留數值並標示為上次結果，其他服務不受影響
+        w.apply_live_state(&format!("v1|ok|{NOW_S}|codex,error,,,,"));
+        let flat = flat_for(&w, WidgetSize::Medium4x2);
+        assert!(has_text(&flat, "剩餘 58%"));
+        let stale = texts(&flat).iter().filter(|t| *t == "上次結果").count();
+        assert_eq!(stale, 1);
+        assert!(w.on_config_changed("metric_mode = used").is_ok());
+        assert!(has_text(&flat_for(&w, WidgetSize::Medium4x2), "已用 42%"));
     }
 
     /// 6×4：三個服務各佔一直欄，每欄有 5 小時與每週兩條進度條與重置倒數。
@@ -2188,7 +2373,10 @@ mod tests {
     fn metric_mode_used_applies_to_every_account() {
         let mut w = AiUsageWidget::default();
         assert!(w.on_init(&three_signed_in()).is_ok());
-        assert!(w.on_config_changed("metric_mode = used").is_ok());
+        assert!(
+            w.on_config_changed("metric_mode = used\nshow_openrouter = false")
+                .is_ok()
+        );
         for size in ALL_SIZES {
             let flat = flat_for(&w, size);
             assert!(texts(&flat).iter().all(|t| !t.contains("剩餘")), "{size:?}");
