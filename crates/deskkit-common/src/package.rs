@@ -39,6 +39,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::family::migration::LEGACY_MIGRATION_MAP;
 use crate::fs_lock::FileLock;
 use crate::trust::{record_local_trust, sha256_hex};
 use crate::{CompatibilityError, ManifestError, WidgetManifest};
@@ -340,6 +341,8 @@ impl PackageRegistry {
     /// `min_host_version` 或 WIT 介面版本與目前宿主不相容的套件不參與挑選，改記錄於
     /// [`Self::rejected`]（因此較舊但相容的內建版本仍可使用）。
     ///
+    /// 整併前的舊官方套件（例如 `com.deskkit.clock`）在取代它的套件也存在時一律略過。
+    ///
     /// 使用者安裝目錄（[`PackageSource::UserInstalled`]）在掃描前先執行
     /// [`recover_interrupted_installs`]；以 `.` 開頭的目錄（暫存、備份）一律不當成套件。
     #[must_use]
@@ -394,6 +397,23 @@ impl PackageRegistry {
                 }
             }
         }
+
+        // 整併後不再發行的官方套件：新套件也在時，舊的只是更新前留下的檔案。不載入也不列為問題，
+        // 桌面上才不會同時有新舊兩份（只從清單略過，不刪除檔案；使用者的設定與資料由整併程式搬移）
+        let superseded: Vec<&str> = LEGACY_MIGRATION_MAP
+            .iter()
+            .filter(|legacy| legacy.is_renamed() && packages.contains_key(legacy.package_id))
+            .map(|legacy| legacy.legacy_id)
+            .collect();
+        packages.retain(|id, _| !superseded.contains(&id.as_str()));
+        // 使用者安裝目錄裡冒用官方 ID 的套件仍要列出
+        let bundled = |dir: &Path| {
+            search_dirs
+                .iter()
+                .any(|(root, source)| *source == PackageSource::Bundled && dir.starts_with(root))
+        };
+        rejected
+            .retain(|r| !(superseded.contains(&r.widget_id.as_str()) && bundled(&r.package_dir)));
 
         Self { packages, rejected }
     }
@@ -1471,6 +1491,48 @@ default = "true"
         let hidden =
             PackageRegistry::discover_excluding_bundled(&dirs, &["com.deskkit.calendar".into()]);
         assert!(hidden.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 更新後舊的官方套件資料夾還留在新的旁邊：只載入新的，舊檔案不刪除；沒有新套件時舊的照常可用。
+    #[test]
+    fn leftover_packages_replaced_by_a_merged_one_are_ignored() {
+        let root = std::env::temp_dir().join("deskkit_pkg_superseded_test");
+        let _ = fs::remove_dir_all(&root);
+        let write = |id: &str, version: &str| write_sample_package(&root.join(id), id, version);
+        write("com.deskkit.clock", "9.0.0");
+        write("com.deskkit.pomodoro", "0.1.0");
+        write("com.deskkit.time", "0.1.0");
+        write("com.deskkit.weather", "0.1.0");
+        write("com.example.clock", "0.1.0");
+        // 舊套件多半也與新的宿主不相容：同樣不列為問題
+        write_sample_package_with_host(
+            &root.join("com.deskkit.calendar"),
+            "com.deskkit.calendar",
+            "0.1.0",
+            "99.0.0",
+        );
+        let reg = PackageRegistry::discover(&[(root.clone(), PackageSource::Bundled)]);
+        let ids: Vec<&str> = reg
+            .all()
+            .into_iter()
+            .map(InstalledWidgetPackage::id)
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "com.deskkit.pomodoro",
+                "com.deskkit.time",
+                "com.deskkit.weather",
+                "com.example.clock"
+            ]
+        );
+        assert_eq!(reg.rejected().len(), 0);
+        assert!(
+            root.join("com.deskkit.clock")
+                .join("manifest.toml")
+                .exists()
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
