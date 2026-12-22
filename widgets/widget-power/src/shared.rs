@@ -111,6 +111,14 @@ pub fn duration_text(mins: u32) -> String {
     }
 }
 
+/// 本機使用電池時的剩餘時間。
+fn remaining_text(dev: &Device) -> Option<String> {
+    dev.host
+        .and_then(|host| host.remaining_mins)
+        .filter(|_| !dev.charging)
+        .map(|mins| format!("剩餘 {}", duration_text(mins)))
+}
+
 /// 兩種模式共用的遙測資料與共用設定。
 #[derive(Debug)]
 pub struct PowerData {
@@ -199,17 +207,29 @@ impl PowerData {
         }
     }
 
-    /// 狀態文字：本機使用電池時改寫剩餘時間；開啟「顯示連線方式」時把連線方式接在前面。
-    pub fn status(&self, dev: &Device) -> String {
+    /// 電量偏低的本機還能用多久；其他情況或系統沒有回報時為 `None`。
+    pub fn low_remaining(&self, dev: &Device) -> Option<String> {
+        remaining_text(dev).filter(|_| self.is_low(dev))
+    }
+
+    /// 狀態的各段文字，窄的版面一段一行。
+    ///
+    /// 本機使用電池時寫剩餘時間，電量偏低時兩者都寫；開啟「顯示連線方式」時連線方式接在狀態前面。
+    pub fn status_lines(&self, dev: &Device) -> Vec<String> {
         let state = self.state(dev);
-        let remaining = dev.host.and_then(|host| host.remaining_mins);
-        if let Some(mins) = remaining.filter(|_| !dev.charging && !self.is_low(dev)) {
-            format!("剩餘 {}", duration_text(mins))
-        } else if self.show_protocol && !dev.protocol.is_empty() {
-            format!("{} · {state}", dev.protocol)
-        } else {
-            state.to_string()
+        match remaining_text(dev) {
+            Some(remaining) if self.is_low(dev) => vec![state.to_string(), remaining],
+            Some(remaining) => vec![remaining],
+            None if self.show_protocol && !dev.protocol.is_empty() => {
+                vec![format!("{} · {state}", dev.protocol)]
+            }
+            None => vec![state.to_string()],
         }
+    }
+
+    /// 寫成一行的狀態文字。
+    pub fn status(&self, dev: &Device) -> String {
+        self.status_lines(dev).join(" · ")
     }
 
     /// 狀態文字的顏色：只有需要處理的低電量用警示色。
@@ -326,24 +346,25 @@ pub fn centered(node: UiNode) -> UiNode {
     row(0.0, vec![UiNode::Spacer, node, UiNode::Spacer])
 }
 
+/// 估計單行文字的寬度 (DIP)。小工具量不到實際字寬，依字元種類以略寬的比例計算。
+pub fn text_width(text: &str, size: f32) -> f32 {
+    let em: f32 = text
+        .chars()
+        .map(|c| match c {
+            _ if u32::from(c) >= 0x2E80 => 1.0,
+            'M' | 'W' => 0.88,
+            'A'..='Z' => 0.7,
+            ' ' | '-' | '.' | '\'' => 0.35,
+            'a'..='z' => 0.53,
+            _ => 0.56,
+        })
+        .sum();
+    em * size
+}
+
 /// 把裝置名稱排進 `width_dip`：放不下時在空白處換行，至多兩行；仍放不下的部分由引擎省略。
-///
-/// 小工具量不到實際字寬，依字元種類以略寬的比例估計。
 pub fn wrap_name(name: &str, size: f32, width_dip: f32) -> Vec<String> {
-    let fits = |text: &str| {
-        let em: f32 = text
-            .chars()
-            .map(|c| match c {
-                _ if u32::from(c) >= 0x2E80 => 1.0,
-                'M' | 'W' => 0.88,
-                'A'..='Z' => 0.7,
-                ' ' | '-' | '.' | '\'' => 0.35,
-                'a'..='z' => 0.53,
-                _ => 0.56,
-            })
-            .sum();
-        em * size <= width_dip
-    };
+    let fits = |text: &str| text_width(text, size) <= width_dip;
     if fits(name) {
         return vec![name.to_string()];
     }
