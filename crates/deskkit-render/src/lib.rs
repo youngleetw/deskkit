@@ -46,9 +46,8 @@ pub use manager_center::{
     ManagerTaskStatus, ManagerTextScaleLayout, ManagerThumbnail, ManagerThumbnailRequest,
     ManagerThumbnailStats, ManagerUpdateAction, ManagerUpdateActivity, ManagerUpdateCommand,
     ManagerUpdateProgress, ManagerUpdateTone, ManagerUpdateView, ManagerWidgetEntry,
-    ManagerWidgetUpdate, TextPromptRequest, ThumbnailSample, UNDO_REMOVAL_WINDOW,
-    manager_text_scale_layout, manager_thumbnail_requests, render_manager_preview_png_with,
-    show_manager_center,
+    ManagerWidgetUpdate, TextPromptRequest, UNDO_REMOVAL_WINDOW, manager_text_scale_layout,
+    manager_thumbnail_requests, render_manager_preview_png_with, show_manager_center,
 };
 pub use painter::{OffscreenRenderer, PaintResourceCache, ToastDrawCache, WidgetSurface};
 pub use theme::verify_high_contrast_palettes;

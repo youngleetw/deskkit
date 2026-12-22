@@ -337,7 +337,6 @@ pub fn thumb_state_from(result: Result<ManagerThumbnail, String>) -> ThumbState 
             pixels: Some(t.bgra_pixels),
             outset_dip: t.outset_dip * THUMB_SCALE,
             revision: t.revision,
-            sample: t.sample,
         }),
         Err(reason) => ThumbState::Failed(reason),
     }
@@ -1467,7 +1466,6 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             bgra_pixels: vec![0; 8],
             outset_dip: 16.0,
             revision: 0,
-            sample: super::super::ThumbnailSample::None,
         }));
         assert!(matches!(&ok, ThumbState::Ready(img)
             if img.pixels.as_ref().map(Vec::len) == Some(8)
