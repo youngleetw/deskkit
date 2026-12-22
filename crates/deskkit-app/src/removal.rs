@@ -145,24 +145,8 @@ fn remove_dir_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
-/// 為新的實例清掉同鍵舊實例的殘留。`referenced`（情境、保留清單或尚未收尾的整併用到的鍵）中的一律
-/// 拒絕：那是使用者的資料。回傳是否可以使用這個鍵。
-#[must_use]
-pub fn purge_for_new_instance(
-    instance_key: &str,
-    paths: &RemovalPaths,
-    referenced: &std::collections::BTreeSet<String>,
-) -> bool {
-    if referenced.contains(instance_key) {
-        tracing::error!(id = %instance_key, "這個實例仍有人使用，拒絕清除它的資料");
-        return false;
-    }
-    purge_instance_data(instance_key, paths);
-    true
-}
-
 /// 刪除單一實例的設定檔（含暫存、備份與損毀另存檔）與隔離資料夾。呼叫端須先確認沒有人使用它。
-fn purge_instance_data(instance_key: &str, paths: &RemovalPaths) {
+pub fn purge_instance_data(instance_key: &str, paths: &RemovalPaths) {
     // 設定檔將被刪除：延後寫入佇列不能再以「上次寫過相同內容」略過之後的寫入（`FP-14`）
     crate::persist::forget_all();
     let Some(data) = widget_user_data(instance_key, paths) else {
@@ -204,7 +188,7 @@ pub fn sweep_removed_instances(enabled: &[String], paths: &RemovalPaths) -> Vec<
 }
 
 /// 掃描磁碟，列出留有設定檔或資料夾的額外實例鍵（`#2` 起；不含各套件的第一個實例）。
-fn extra_instance_keys_on_disk(paths: &RemovalPaths) -> std::collections::BTreeSet<String> {
+pub fn extra_instance_keys_on_disk(paths: &RemovalPaths) -> std::collections::BTreeSet<String> {
     let mut keys = std::collections::BTreeSet::new();
     for dir in [&paths.configs_dir, &paths.data_root] {
         let Ok(entries) = fs::read_dir(dir) else {

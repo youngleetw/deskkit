@@ -36,8 +36,9 @@ use super::{
     ActiveWidget, CARD_SHADOW_OUTSET_DIP, ComponentFrameContext, HighContrastPalette,
     InstalledWidgetPackage, OffscreenRenderer, PackageRegistry, PersistedLayout, RenderPacket,
     SharedGpuDevice, StackRequest, ThemeMode, WallpaperBlurCache, WidgetToneConfig,
-    instance_display_name, load_package_sandbox, preview_theme_tag,
+    load_package_sandbox, preview_theme_tag,
 };
+use crate::instances::desktop_name;
 use crate::smart_stack;
 
 /// 啟動後多久才送出保存的排程（讓桌面先穩定，補發不會和啟動畫面擠在一起）。
@@ -338,6 +339,7 @@ pub(super) struct NotifyTick<'a> {
     pub now_ms: u64,
     pub registry: &'a PackageRegistry,
     pub persisted: &'a PersistedLayout,
+    pub configs_dir: &'a Path,
     pub tray: Option<&'a mut SystemTrayHost>,
 }
 
@@ -376,6 +378,7 @@ impl Notifier {
             now_ms,
             registry,
             persisted,
+            configs_dir,
             mut tray,
         } = ctx;
         let outgoing = {
@@ -390,7 +393,8 @@ impl Notifier {
             center.take_outbox()
         };
         for out in outgoing {
-            self.deliver(out, registry, now_ms, tray.as_deref_mut());
+            let name = desktop_name(registry, persisted, configs_dir, &out.instance_key);
+            self.deliver(out, &name, now_ms, tray.as_deref_mut());
         }
         for token in self.toast.take_failures() {
             if let Some(d) = self.recent.iter().find(|d| d.token == token).cloned() {
@@ -408,11 +412,10 @@ impl Notifier {
     fn deliver(
         &mut self,
         out: Outgoing,
-        registry: &PackageRegistry,
+        name: &str,
         now_ms: u64,
         tray: Option<&mut SystemTrayHost>,
     ) {
-        let name = sender_name(&out.instance_key, registry);
         let token = self.next_token;
         self.next_token += 1;
         let n = out.notification;
@@ -432,7 +435,7 @@ impl Notifier {
             token,
             title: n.title,
             body: n.body,
-            attribution: ui_copy::NOTIFY_ATTRIBUTION.replace("{name}", &name),
+            attribution: ui_copy::NOTIFY_ATTRIBUTION.replace("{name}", name),
             passive: n.urgency == Urgency::Passive,
             expires_at_ms: delivered.expires_at_ms,
             tag: toast_tag(&delivered.instance_key),
@@ -618,21 +621,6 @@ fn load_store(path: &Path) -> (NotifyStore, bool, bool) {
         );
     }
     (store, reset_notice, was_renamed)
-}
-
-/// 通知署名用的小工具名稱；沒有安裝對應套件時（例如還沒整併的舊小工具）用它的中文名稱，
-/// 絕不顯示套件 ID。
-fn sender_name(instance_key: &str, registry: &PackageRegistry) -> String {
-    registry
-        .get(deskkit_common::package_of(instance_key))
-        .map_or_else(
-            || {
-                deskkit_common::family::registry::variant_of_package(instance_key)
-                    .map_or("小工具", |variant| variant.name)
-                    .to_string()
-            },
-            |p| instance_display_name(&p.manifest.widget.name, instance_key),
-        )
 }
 
 /// 使用者點了通知：`reveal-widget` 在桌面上顯示它（堆疊中換到它並輕輕提示一下）；
@@ -882,9 +870,6 @@ mod tests {
         assert!(keeps("com.deskkit.pomodoro#2"));
         assert!(!keeps("com.deskkit.pomodoro"), "不在桌面上");
         assert!(!keeps("com.example.gone"), "套件已移除");
-        // 還沒整併的舊小工具：署名用中文名稱，不是套件 ID
-        assert_eq!(sender_name("com.deskkit.pomodoro#2", &registry), "番茄鐘");
-        assert_eq!(sender_name("com.example.gone", &registry), "小工具");
     }
 
     /// 開關已併到新的套件之後，還沒整併的舊小工具的提醒同樣遵守它。
@@ -897,7 +882,7 @@ mod tests {
             h.lock().send_now("com.deskkit.pomodoro", note("a"), t0),
             Ok(())
         );
-        assert!(h.lock().take_outbox().is_empty());
+        assert_eq!(h.lock().take_outbox().len(), 0);
         h.lock().set_enabled(Some("com.deskkit.focus"), true);
         assert_eq!(
             h.lock().send_now("com.deskkit.pomodoro", note("a"), t0),
@@ -959,13 +944,15 @@ mod tests {
         let h = CenterHandle(Arc::new(Mutex::new(NotifyCenter::new(store, t0))));
         // 新的小工具啟動後依自己的狀態重新預約（時間差了幾毫秒）
         assert!(
-            h.schedule(
-                origin("com.deskkit.focus"),
-                &waiting.id,
-                waiting.at_ms + 5,
-                waiting.notification.clone()
-            )
-            .is_ok()
+            h.lock()
+                .schedule_entry(
+                    ScheduledNotification {
+                        at_ms: waiting.at_ms + 5,
+                        ..waiting.clone()
+                    },
+                    t0
+                )
+                .is_ok()
         );
         assert!(h.lock().poll(waiting.at_ms + 5));
         let out = h.lock().take_outbox();

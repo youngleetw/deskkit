@@ -99,8 +99,6 @@ pub(super) fn build_font_pills(
             label,
             dot_hue: None,
             selected,
-            is_action: false,
-            is_danger: false,
             hit: make_hit(family),
         });
     };
@@ -187,8 +185,6 @@ fn build_recommended_font_links(ui: &ManagerUiState) -> Vec<CategoryPillSpec> {
                 label,
                 dot_hue: None,
                 selected: false,
-                is_action: false,
-                is_danger: false,
                 hit: HitId::OpenRecommendedFont(idx),
             }
         })

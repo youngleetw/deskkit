@@ -19,8 +19,9 @@ mod crash_recovery;
 mod desktop_toast;
 mod diagnostics;
 mod first_run_network;
+mod gallery_drop;
 mod host_lifecycle;
-mod instance_slots;
+mod instances;
 mod launcher_host;
 mod launcher_preview;
 mod live_thumbs;
@@ -125,6 +126,9 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::background::{BackgroundTask, TaskPoll};
 use crate::diagnostics::{DiagnosticsReport, IssueLine, PackageLine};
+use crate::instances::{
+    InstanceAdder, RemovedInstance, ReservedKeys, desktop_name, instance_count_of,
+};
 use crate::policy::{
     InstanceIdentity, WakeSlot, describe_host_request, host_request_gate, instance_is_current,
     package_search_dirs,
@@ -471,9 +475,9 @@ impl ActiveWidget {
         &self.instance_key
     }
 
-    /// 給使用者看的名稱：第一個實例為小工具名稱，其餘加上序號（「天氣預報 2」；與管理中心一致）。
+    /// 給使用者看的名稱：卡片顯示的內容（「記憶體」；與管理中心的列和設定頁標題一致）。
     fn display_name(&self) -> String {
-        instance_display_name(&self.pkg.manifest.widget.name, &self.instance_key)
+        deskkit_render::manager_instance_name(&self.pkg.manifest, &self.config_values)
     }
 
     /// 所屬套件 ID（信任、元件快取、安全模式、套件移除使用）。
@@ -1249,19 +1253,12 @@ const fn theme_follows_system(opts: &CliOptions, persisted: &PersistedLayout) ->
     opts.theme_explicit.is_none() && persisted.theme_follows_system
 }
 
-/// 實例的顯示名稱：額外的實例為「名稱 2」（與管理中心側邊欄、設定頁標題一致）。
-fn instance_display_name(widget_name: &str, instance_key: &str) -> String {
-    match deskkit_common::InstanceKey::parse(instance_key) {
-        Some(key) if !key.is_primary() => format!("{widget_name} {}", key.index()),
-        _ => widget_name.to_string(),
-    }
-}
-
 /// 取出小工具卡片上的右鍵要求並顯示選單；回傳被右鍵的小工具 ID 與使用者選的指令。
 fn poll_widget_context_menu(
     widgets: &mut [ActiveWidget],
     registry: &PackageRegistry,
     persisted: &PersistedLayout,
+    configs_dir: &Path,
     (locked, stack_undo): (bool, (Option<stack_ops::LastUndo>, &[String])),
 ) -> Option<(String, WidgetMenuCommand, Vec<String>)> {
     let mut request = None;
@@ -1275,8 +1272,9 @@ fn poll_widget_context_menu(
     let widget = &w.pkg.manifest.widget;
     let can_duplicate = instance_count_of(persisted, w.package_id())
         < usize::from(deskkit_common::MAX_INSTANCES_PER_WIDGET);
-    // 額外的實例用「名稱 2」：與管理中心側邊欄、設定頁標題一致
     let name = w.display_name();
+    // 選單裡要從好幾個之中挑一個：同名的加上分辨文字
+    let name_of = |key: &str| desktop_name(registry, persisted, configs_dir, key);
     let stack_index = smart_stack::stack_index_of(&persisted.smart_stacks, w.id());
     let stack = stack_index.map(|i| persisted.smart_stacks[i].auto_rotate);
     // 堆疊成員（「顯示 ▸」子選單）與成員不支援的尺寸（整組改尺寸時變灰並註明是誰）
@@ -1295,15 +1293,7 @@ fn poll_widget_context_menu(
             }
             let pkg =
                 deskkit_common::InstanceKey::parse(key).and_then(|k| registry.get(k.package()));
-            let member_name = pkg.map_or_else(
-                || key.clone(),
-                |p| instance_display_name(&p.manifest.widget.name, key),
-            );
-            let member_name = if key == w.id() {
-                name.clone()
-            } else {
-                member_name
-            };
+            let member_name = name_of(key);
             if let Some(p) = pkg {
                 for &size in &widget.sizes {
                     if !p.manifest.widget.sizes.contains(&size)
@@ -1316,7 +1306,7 @@ fn poll_widget_context_menu(
             stack_members.push((member_name, available.iter().any(|a| a == key)));
         }
     }
-    let candidates = stack_menu_candidates(widgets, &persisted.smart_stacks, idx);
+    let candidates = stack_menu_candidates(widgets, &persisted.smart_stacks, idx, &name_of);
     let stack_names: Vec<(String, bool)> = candidates
         .iter()
         .map(|(_, name, stacked)| (name.clone(), *stacked))
@@ -1427,6 +1417,23 @@ fn keys_in_use(
     .into_iter()
     .map(str::to_string)
     .collect()
+}
+
+/// 加入或複製小工具時不可覆蓋的實例。整併後保留的、以及尚未收尾的整併寫出的，可以由同一種小工具沿用，
+/// 但絕不配給新的小工具。
+fn reserved_keys(
+    persisted: &PersistedLayout,
+    scenes: &scenes::SceneHost,
+    data_dir: &Path,
+    paths: &RemovalPaths,
+) -> ReservedKeys {
+    let mut retained = persisted.retained_instances.clone();
+    retained.extend(package_migration::protected_keys(data_dir));
+    ReservedKeys::collect(
+        &scenes.keep_keys(&persisted.enabled_widgets),
+        &retained,
+        paths,
+    )
 }
 
 /// 啟動時整理實例資料的條件。
@@ -1609,14 +1616,6 @@ fn migration_failed_notice(err: Option<&anyhow::Error>) -> (String, String) {
     (title, format!("你的設定和資料都還在，沒有遺失。{advice}"))
 }
 
-/// 同一小工具已佔用的實例數（第一個的位置永遠保留；與管理中心同一規則，`FP-30`）。
-fn instance_count_of(persisted: &PersistedLayout, package: &str) -> usize {
-    deskkit_common::slots_in_use(
-        persisted.enabled_widgets.iter().map(String::as_str),
-        package,
-    )
-}
-
 /// 把右鍵選單的「調整大小」或「從桌面移除」寫入佈局。第一個實例移除只是停用（保留設定）；
 /// 額外的實例移除後就不存在了，它的設定與資料在下次啟動時由 [`sweep_removed_instances`] 清除。
 fn apply_widget_menu_layout_change(
@@ -1652,42 +1651,14 @@ fn apply_widget_menu_layout_change(
     }
 }
 
-/// 右鍵「再放一個到桌面」：以相同尺寸、色調、字型與設定在桌面上再放一個（`FP-30`）。
-/// 回傳新的實例鍵（已達上限時 `None`）。
-fn duplicate_widget_instance(
-    persisted: &mut PersistedLayout,
-    registry: &PackageRegistry,
-    source_key: &str,
-    paths: &RemovalPaths,
-    reserved: &BTreeSet<String>,
-) -> Option<String> {
-    let package = deskkit_common::package_of(source_key);
-    let size = persisted
-        .widget_sizes
-        .get(source_key)
-        .copied()
-        .or_else(|| {
-            registry
-                .get(package)
-                .map(|p| p.manifest.widget.default_size)
-        })?;
-    let key = add_widget_instance(persisted, registry, package, size, paths, reserved)?;
-    let configs_dir = paths.configs_dir.as_path();
-    if let Some(tone) = persisted.widget_tones.get(source_key).copied() {
-        persisted.widget_tones.insert(key.clone(), tone);
+/// 立即寫出每個小工具（含堆疊中暫存的成員）尚未落盤的 KV。
+fn flush_widget_storage(widgets: &mut [ActiveWidget]) {
+    for w in widgets.iter_mut() {
+        w.sandbox.flush_storage();
     }
-    if let Some(font) = persisted.widget_fonts.get(source_key).cloned() {
-        persisted.widget_fonts.insert(key.clone(), font);
+    for parked in parked_sandboxes_mut(widgets) {
+        parked.flush_storage();
     }
-    // 設定檔原樣複製（DPAPI 加密的欄位屬於同一位使用者，複製後仍可解密）；KV 資料不複製
-    let from = configs_dir.join(format!("{source_key}.toml"));
-    let to = configs_dir.join(format!("{key}.toml"));
-    if from.is_file() {
-        if let Err(err) = fs::copy(&from, &to) {
-            tracing::warn!(from = %from.display(), error = %err, "複製小工具設定失敗，新的一個使用預設設定");
-        }
-    }
-    Some(key)
 }
 
 /// 主題或外觀改變後讓所有小工具整張重繪。
@@ -3476,6 +3447,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         weather_tx: &weather_tx,
                         locked,
                         hidden_all,
+                        held: None,
                     },
                 );
             });
@@ -3497,6 +3469,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             now_ms: current_unix_ms(),
             registry: &registry,
             persisted: &persisted,
+            configs_dir: &configs_dir,
             tray: tray.as_mut(),
         });
         for (key, action) in notifier.take_clicks() {
@@ -3515,6 +3488,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             &mut widgets,
             &registry,
             &persisted,
+            &configs_dir,
             (
                 locked,
                 (menu_undo, stack_ops.watched_members().unwrap_or_default()),
@@ -3582,16 +3556,14 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 | WidgetMenuCommand::RemoveFromDesktop
                 | WidgetMenuCommand::Duplicate => {
                     if command == WidgetMenuCommand::Duplicate {
-                        let reserved = keys_in_use(&persisted, &scenes, &data_dir)
-                            .into_iter()
-                            .collect();
-                        let _ = duplicate_widget_instance(
-                            &mut persisted,
-                            &registry,
-                            &widget_id,
-                            &removal_paths,
-                            &reserved,
-                        );
+                        // 卡片上剛打的待辦等內容可能還沒寫入磁碟：先寫出再複製檔案
+                        flush_widget_storage(&mut widgets);
+                        let _ = InstanceAdder {
+                            registry: &registry,
+                            paths: &removal_paths,
+                            reserved: reserved_keys(&persisted, &scenes, &data_dir, &removal_paths),
+                        }
+                        .duplicate(&mut persisted, &widget_id);
                     } else {
                         apply_widget_menu_layout_change(&mut persisted, &widget_id, command);
                         // 堆疊整組改尺寸時，不支援這個尺寸的成員不留下無效的尺寸紀錄
@@ -3629,6 +3601,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                             weather_tx: &weather_tx,
                             locked,
                             hidden_all,
+                            held: None,
                         },
                     );
                 }
@@ -3736,13 +3709,17 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                         };
                         // 「重新排列小工具」前的位置快照（供 A9 一鍵復原使用）
                         let mut pre_reset_snapshot: Option<Vec<(String, String, RectI32)>> = None;
+                        // 剛從桌面移除的小工具（管理中心的「復原」放回原位、原本的堆疊與順序）
+                        let mut removed_instance: Option<RemovedInstance> = None;
+                        let mut gallery_drop = gallery_drop::GalleryDrop::default();
+                        let mut gallery_ghost: Option<deskkit_desktop::GhostWindow> = None;
                         let mut event_cb = |ev: ManagerHostEvent<'_>| -> bool {
                             match ev {
                                 ManagerHostEvent::DesktopTick => {
                                     // 管理中心開啟時不顯示小工具右鍵選單：選單上的動作都已在管理中心內提供，
                                     // 舊選單與新介面並存會造成兩套入口。對應關係——
-                                    // 尺寸 → 小工具設定頁的尺寸區段；從桌面移除 → 桌面「顯示在桌面」切換與
-                                    // 小工具分頁的移除；再放一個 → 展示架的「加入」（`ShelfAdd`）；
+                                    // 尺寸 → 小工具設定頁的尺寸區段；從桌面移除與再放一個 → 側邊欄「桌面中」的列與
+                                    // 設定頁開頭的「複製此實例」「從桌面移除」；
                                     // 堆疊相關 → 「系統」分頁的「堆疊」群組。
                                     // 小工具 KV 照常在最小寫入間隔到期後寫入（管理中心可能開很久）
                                     for w in &mut widgets {
@@ -3794,11 +3771,58 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         now_ms: current_unix_ms(),
                                         registry: &registry,
                                         persisted: &persisted,
+                                        configs_dir: &configs_dir,
                                         tray: tray.as_mut(),
                                     });
+                                    // 從小工具庫拖到桌面：鎖定或套件被移除時取消，並推進分身與交接
+                                    let drag_busy = if gallery_drop.is_idle() {
+                                        false
+                                    } else {
+                                        let now_ms = gallery_drop::clock_ms(process_started);
+                                        let occupied = occupied_rects(&widgets, None);
+                                        let around = gallery_drop::Surroundings {
+                                            monitors: &monitors,
+                                            occupied: &occupied,
+                                            desktop_icons: &desktop_icons,
+                                            reduce_motion:
+                                                deskkit_common::system_prefs::reduce_motion(),
+                                        };
+                                        let mut layer = gallery_drop::WindowLayer {
+                                            ghost: &mut gallery_ghost,
+                                            preview: drop_preview.as_mut(),
+                                        };
+                                        let busy = gallery_drop.tick(
+                                            now_ms,
+                                            &around,
+                                            &mut layer,
+                                            session_locked || power_suspended,
+                                            &|id, size| {
+                                                gallery_drop::package_usable(&registry, id, size)
+                                            },
+                                            &|key| widgets.iter().any(|w| w.id() == key),
+                                        );
+                                        if let Some(mut request) =
+                                            gallery_drop.picture_due(now_ms, active_theme)
+                                        {
+                                            render_live_thumbnail(
+                                                &mut thumb_host,
+                                                (&gpu, &wasm_host, wallpaper.as_ref()),
+                                                (&registry, &worker, &widgets),
+                                                &configs_dir,
+                                                &mut request,
+                                            );
+                                            gallery_drop.picture_ready(request, now_ms, &mut layer);
+                                        }
+                                        gallery_drop::show_revealed(
+                                            &mut gallery_drop,
+                                            &widgets,
+                                            hidden_all,
+                                        );
+                                        busy
+                                    };
                                     if hidden_all || session_locked || power_suspended {
                                         scenes.pause_upkeep(Instant::now());
-                                        return false;
+                                        return drag_busy;
                                     }
                                     let (active_motion, _) = step_desktop_widgets_frame(
                                         &gpu,
@@ -3822,6 +3846,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         active_theme,
                                         sonoma_fade,
                                         peeking,
+                                        gallery_drop.is_dragging(),
                                         &mut dummy_w,
                                         &mut dummy_d,
                                     );
@@ -3856,6 +3881,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             weather_tx: &weather_tx,
                                             locked,
                                             hidden_all,
+                                            held: gallery_drop.held(),
                                         };
                                         run_stack_upkeep(
                                             ctx,
@@ -3897,7 +3923,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     // 換成員的轉場與頁碼是在上面的維護中才開始：一併回報，
                                     // 管理中心才不會以閒置間隔（250 ms）等待而讓轉場卡住；
                                     // 提示的淡入淡出與排隊中的堆疊變更也一樣
-                                    active_motion
+                                    drag_busy
+                                        || active_motion
                                         || retiring
                                         || scenes.has_queued_work()
                                         || stack_toast.toast.is_animating()
@@ -4104,6 +4131,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             weather_tx: &weather_tx,
                                             locked,
                                             hidden_all,
+                                            held: gallery_drop.held(),
                                         },
                                     );
                                     false
@@ -4229,6 +4257,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         // 重新讀取信任紀錄並丟棄快取的程式碼，再重新嘗試載入
                                         wasm_host.set_trusted_artifacts(load_host_trust(opts));
                                         wasm_host.evict_widget(id);
+                                    } else if let Some(removed) =
+                                        removed_instance.take_if(|removed| removed.key() == id)
+                                    {
+                                        removed.restore(&mut persisted, &monitor_fp);
                                     } else if let Some(key) = deskkit_common::InstanceKey::parse(id)
                                         .filter(|k| !k.is_primary())
                                     {
@@ -4281,6 +4313,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             weather_tx: &weather_tx,
                                             locked,
                                             hidden_all,
+                                            held: gallery_drop.held(),
                                         },
                                     );
                                     false
@@ -4293,7 +4326,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                     {
                                         *slot = stack_desktop::manager_stacks_update(
                                             &registry,
-                                            &persisted,
+                                            (&persisted, &configs_dir),
                                             &widget_notes,
                                             &mut stack_ops,
                                             seen,
@@ -4416,41 +4449,56 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                                 weather_tx: &weather_tx,
                                                 locked,
                                                 hidden_all,
+                                                held: gallery_drop.held(),
                                             },
                                         );
                                     });
                                     false
                                 }
                                 ManagerHostEvent::RenderThumbnail(request) => {
-                                    let data_dir = configs_dir.parent().unwrap_or(&configs_dir);
-                                    let host = thumb_host.get_or_insert_with(|| {
-                                        live_thumbs::remove_legacy_disk_cache(
-                                            data_dir.join("cache").join("thumbnails"),
-                                        );
-                                        let mut th = live_thumbs::ThumbnailHost::new(
-                                            &gpu,
-                                            data_dir,
-                                            live_thumbs::MAX_LIVE_SANDBOXES,
-                                        );
-                                        th.reload_custom_fonts(&imported_font_paths(&fonts_root));
-                                        th
-                                    });
-                                    let now_ms = current_unix_ms();
-                                    if host.wants_feed(now_ms) {
-                                        host.observe(live_thumbs::LiveFeed::from_desktop(
-                                            &worker, &widgets, now_ms,
-                                        ));
-                                    }
-                                    host.render(
-                                        &gpu,
-                                        &wasm_host,
-                                        &registry,
-                                        wallpaper.as_ref(),
+                                    render_live_thumbnail(
+                                        &mut thumb_host,
+                                        (&gpu, &wasm_host, wallpaper.as_ref()),
+                                        (&registry, &worker, &widgets),
+                                        &configs_dir,
                                         request,
                                     );
-                                    if host.take_channels_changed() {
-                                        sync_telemetry_worker(&worker, &widgets);
+                                    false
+                                }
+                                ManagerHostEvent::GalleryDrag { input, view } => {
+                                    if matches!(input, deskkit_render::ManagerDragInput::Start(_)) {
+                                        // 以目前的螢幕與圖示決定落點；螢幕組合改變時小工具還沒重排，先不能拖
+                                        let fresh = usable_monitors();
+                                        if compute_topology_fingerprint(&fresh) != monitor_fp {
+                                            view.notice = Some(
+                                                gallery_drop::NOTE_DISPLAY_CHANGED.to_string(),
+                                            );
+                                            return false;
+                                        }
+                                        monitors = fresh;
+                                        icon_watcher.request_refresh();
                                     }
+                                    let occupied = occupied_rects(&widgets, None);
+                                    *view = gallery_drop.on_input(
+                                        input,
+                                        gallery_drop::clock_ms(process_started),
+                                        &gallery_drop::Surroundings {
+                                            monitors: &monitors,
+                                            occupied: &occupied,
+                                            desktop_icons: &desktop_icons,
+                                            reduce_motion:
+                                                deskkit_common::system_prefs::reduce_motion(),
+                                        },
+                                        &mut gallery_drop::WindowLayer {
+                                            ghost: &mut gallery_ghost,
+                                            preview: drop_preview.as_mut(),
+                                        },
+                                    );
+                                    gallery_drop::show_revealed(
+                                        &mut gallery_drop,
+                                        &widgets,
+                                        hidden_all,
+                                    );
                                     false
                                 }
                                 ManagerHostEvent::ThumbnailsSettled(stats) => {
@@ -4703,6 +4751,8 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         let was_hidden_bundled =
                                             persisted.removed_bundled.contains(un_id);
                                         let was_enabled = persisted.enabled_widgets.contains(un_id);
+                                        // 之後的「復原」是還原整個套件
+                                        removed_instance = None;
                                         match stage_package_removal(un_id, &user_packages_dir) {
                                             Ok(staged) => {
                                                 if !was_hidden_bundled {
@@ -4796,6 +4846,14 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         &previously_enabled,
                                         &registry,
                                     );
+                                    if let Some(removed) = RemovedInstance::find(
+                                        &previously_enabled,
+                                        &persisted,
+                                        &res.uninstall_widget_ids,
+                                        &monitor_fp,
+                                    ) {
+                                        removed_instance = Some(removed);
+                                    }
                                     // 新增實例可能重用序號並清除舊資料：先釋放停用的暫存成員（寫回 KV
                                     // 發生在清除之前，舊資料不會復活）
                                     release_orphan_parked(
@@ -4805,19 +4863,29 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         false,
                                     );
                                     if !res.add_instances.is_empty() {
-                                        let reserved = keys_in_use(&persisted, &scenes, &data_dir)
-                                            .into_iter()
-                                            .collect();
-                                        for add in &res.add_instances {
-                                            let _ = place_instance(
-                                                &mut persisted,
-                                                &registry,
-                                                add,
+                                        // 卡片上剛打的待辦等內容可能還沒寫入磁碟：先寫出再複製檔案
+                                        flush_widget_storage(&mut widgets);
+                                        let adder = InstanceAdder {
+                                            registry: &registry,
+                                            paths: &removal_paths,
+                                            reserved: reserved_keys(
+                                                &persisted,
+                                                &scenes,
+                                                &data_dir,
                                                 &removal_paths,
-                                                &reserved,
-                                            );
+                                            ),
+                                        };
+                                        for add in &res.add_instances {
+                                            let _ = adder.add(&mut persisted, add);
                                         }
                                     }
+                                    // 剛從小工具庫拖到桌面：新實例放在放開的位置
+                                    // （沿用保留的小工具時也是，不回到它以前的位置）
+                                    gallery_drop.place_new_instance(
+                                        &mut persisted,
+                                        &previously_enabled,
+                                        &monitor_fp,
+                                    );
                                     // 清理指向已刪除自訂類別的殘留覆寫（含暫時未載入套件）
                                     deskkit_common::sanitize_categories(
                                         &mut persisted.custom_categories,
@@ -4885,6 +4953,10 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             &mut widget_notes,
                                             &weather_tx,
                                         );
+                                        gallery_drop::place_landed_widget(
+                                            &gallery_drop,
+                                            &mut widgets,
+                                        );
                                         last_telemetry_ts = 0;
                                     } else {
                                         for w in &mut widgets {
@@ -4941,7 +5013,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                             .map(str::to_string);
                                         if hidden_all {
                                             w.window.hide();
-                                        } else {
+                                        } else if !gallery_drop.holds(w.id()) {
                                             w.window.show_no_activate();
                                         }
                                         w.animator.snap_to_full_opacity();
@@ -5045,6 +5117,25 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                 }
                             }
                         }
+                        // 拖移不會留到管理中心關閉之後：收掉分身，剛放下的小工具立即顯示
+                        {
+                            let occupied = occupied_rects(&widgets, None);
+                            gallery_drop.finish(
+                                gallery_drop::clock_ms(process_started),
+                                &gallery_drop::Surroundings {
+                                    monitors: &monitors,
+                                    occupied: &occupied,
+                                    desktop_icons: &desktop_icons,
+                                    reduce_motion: deskkit_common::system_prefs::reduce_motion(),
+                                },
+                                &mut gallery_drop::WindowLayer {
+                                    ghost: &mut gallery_ghost,
+                                    preview: drop_preview.as_mut(),
+                                },
+                            );
+                            gallery_drop::show_revealed(&mut gallery_drop, &widgets, hidden_all);
+                        }
+                        drop(gallery_ghost.take());
                         // 管理中心關閉後清理所有已放棄復原的暫存移除字型檔（B5）
                         deskkit_common::purge_staged_removed_fonts(&fonts_root);
                         // 預覽的沙盒、離屏資源、走勢歷史與頻道租約在這裡釋放，
@@ -5502,8 +5593,11 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 activate_new_widgets(
                     &mut widgets,
                     first_new,
-                    locked,
-                    hidden_all,
+                    Showing {
+                        locked,
+                        hidden_all,
+                        held: None,
+                    },
                     &worker.latest_snapshot(),
                     &configs_dir,
                     &weather_tx,
@@ -5541,6 +5635,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
             active_theme,
             sonoma_fade,
             peeking,
+            false,
             &mut dummy_w,
             &mut dummy_d,
         );
@@ -5576,6 +5671,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 weather_tx: &weather_tx,
                 locked,
                 hidden_all,
+                held: None,
             };
             run_stack_upkeep(
                 ctx,
@@ -5879,6 +5975,8 @@ fn step_desktop_widgets_frame(
     active_theme: ThemeMode,
     sonoma_fade: bool,
     peeking: bool,
+    // 從小工具庫拖移中：落點框由拖移控制
+    gallery_dragging: bool,
     dummy_w: &mut Vec<u64>,
     dummy_d: &mut Vec<u64>,
 ) -> (bool, Option<String>) {
@@ -5980,7 +6078,7 @@ fn step_desktop_widgets_frame(
                 ),
             }
         }
-    } else if let Some(preview) = drop_preview.as_mut() {
+    } else if let Some(preview) = drop_preview.as_mut().filter(|_| !gallery_dragging) {
         preview.hide();
     }
 
@@ -6394,80 +6492,6 @@ fn apply_widget_update(
     }
 }
 
-/// 在桌面上再放一個同樣的小工具（`FP-30`）：配置新的序號，以預設設定與指定尺寸啟用。
-/// 序號 1 永遠保留給第一個實例（它停用時保留的設定不會被新實例取代）。回傳新實例鍵（已達上限或套件
-/// 不存在時 `None`）。`reserved` 為仍有人使用的鍵（見 [`keys_in_use`]），不會配給新實例。
-fn add_widget_instance(
-    persisted: &mut PersistedLayout,
-    registry: &PackageRegistry,
-    package: &str,
-    size: WidgetSize,
-    paths: &RemovalPaths,
-    reserved: &BTreeSet<String>,
-) -> Option<String> {
-    let pkg = registry.get(package)?;
-    if !pkg.manifest.widget.sizes.contains(&size) {
-        return None;
-    }
-    let key = instance_slots::allocate(&persisted.enabled_widgets, reserved, package)?;
-    if !removal::purge_for_new_instance(&key, paths, reserved) {
-        return None;
-    }
-    // 同序號的舊實例（已移除、尚未清除）留下的外觀設定與各螢幕組合的位置不沿用
-    persisted.widget_tones.remove(&key);
-    persisted.widget_fonts.remove(&key);
-    for placements in persisted.monitor_layouts.values_mut() {
-        placements.retain(|p| p.stem != key);
-    }
-    persisted.dormant_placements.remove(&key);
-    allow_user_added(pkg);
-    persisted.enabled_widgets.push(key.clone());
-    persisted.widget_sizes.insert(key.clone(), size);
-    Some(key)
-}
-
-/// 展示架的「加入」：停用中的同一種小工具連同設定與內容（例如待辦）回到桌面，沒有才放一個新的
-/// （見 [`instance_slots`]）。模式不同的停用實例不動。
-fn place_instance(
-    persisted: &mut PersistedLayout,
-    registry: &PackageRegistry,
-    add: &deskkit_render::ManagerInstanceAdd,
-    paths: &RemovalPaths,
-    reserved: &BTreeSet<String>,
-) -> Option<String> {
-    let pkg = registry.get(&add.package)?;
-    if !pkg.manifest.widget.sizes.contains(&add.size) {
-        return None;
-    }
-    let reuse = instance_slots::reusable(
-        persisted,
-        &pkg.manifest,
-        paths,
-        add.mode.as_deref(),
-        reserved,
-    );
-    let key = match &reuse {
-        Some(reuse) => {
-            allow_user_added(pkg);
-            persisted.widget_sizes.insert(reuse.key.clone(), add.size);
-            persisted.enabled_widgets.push(reuse.key.clone());
-            reuse.key.clone()
-        }
-        None => add_widget_instance(persisted, registry, &add.package, add.size, paths, reserved)?,
-    };
-    if reuse.is_none_or(|reuse| reuse.is_blank) {
-        set_new_instance_mode(registry, &paths.configs_dir, &key, add);
-    }
-    Some(key)
-}
-
-/// 安全模式中使用者親自加入的第三方小工具：視同逐一允許載入。
-fn allow_user_added(pkg: &InstalledWidgetPackage) {
-    if pkg.source == PackageSource::UserInstalled && crash_recovery::safe_mode_blocks(pkg.id()) {
-        crash_recovery::allow_in_safe_mode(pkg.id());
-    }
-}
-
 /// 管理中心只列出已安裝的套件：整併失敗而暫時沒有套件可載入的舊小工具留在啟用清單，下次啟動再試。
 fn keep_unmigrated_widgets(
     persisted: &mut PersistedLayout,
@@ -6484,29 +6508,33 @@ fn keep_unmigrated_widgets(
     }
 }
 
-/// 把新實例的顯示模式寫進它的設定檔（沒有指定模式時使用套件預設，不寫檔）。
-fn set_new_instance_mode(
-    registry: &PackageRegistry,
+/// 以即時預覽沙盒產生一張小工具圖片（小工具庫的卡片與拖移分身共用；第一次使用時建立預覽宿主）。
+fn render_live_thumbnail(
+    thumb_host: &mut Option<live_thumbs::ThumbnailHost>,
+    (gpu, wasm_host, wallpaper): (
+        &SharedGpuDevice,
+        &WasmComponentHost,
+        Option<&WallpaperBlurCache>,
+    ),
+    (registry, worker, widgets): (&PackageRegistry, &TelemetryWorker, &[ActiveWidget]),
     configs_dir: &Path,
-    key: &str,
-    add: &deskkit_render::ManagerInstanceAdd,
+    request: &mut deskkit_render::ManagerThumbnailRequest,
 ) {
-    let (Some(pkg), Some(mode)) = (registry.get(&add.package), &add.mode) else {
-        return;
-    };
-    let mode_key = deskkit_common::family::registry::MODE_CONFIG_KEY;
-    let known = pkg.manifest.config.iter().any(|field| {
-        field.key == mode_key && field.options.iter().any(|option| option.value == *mode)
+    let host = thumb_host.get_or_insert_with(|| {
+        let data_dir = configs_dir.parent().unwrap_or(configs_dir);
+        live_thumbs::remove_legacy_disk_cache(data_dir.join("cache").join("thumbnails"));
+        let mut host =
+            live_thumbs::ThumbnailHost::new(gpu, data_dir, live_thumbs::MAX_LIVE_SANDBOXES);
+        host.reload_custom_fonts(&imported_font_paths(&fonts_root_for(configs_dir)));
+        host
     });
-    if !known {
-        tracing::warn!(id = %key, %mode, "套件沒有這個模式，改用預設模式");
-        return;
+    let now_ms = current_unix_ms();
+    if host.wants_feed(now_ms) {
+        host.observe(live_thumbs::LiveFeed::from_desktop(worker, widgets, now_ms));
     }
-    let defaults = pkg.manifest.default_config_map();
-    let mut values = defaults.clone();
-    values.insert(mode_key.to_string(), mode.clone());
-    if let Err(err) = save_user_edited_widget_config_dpapi(configs_dir, key, &defaults, &values) {
-        tracing::warn!(id = %key, error = %err, "儲存新小工具的模式失敗");
+    host.render(gpu, wasm_host, registry, wallpaper, request);
+    if host.take_channels_changed() {
+        sync_telemetry_worker(worker, widgets);
     }
 }
 
@@ -6578,7 +6606,11 @@ fn manager_entry_for(
         enabled,
         selected_size,
         config_values,
-        load_failed: status_note.as_deref().is_some_and(is_load_failure_note),
+        // 只看宿主記錄的原因：安全模式暫停與堆疊中被蓋住都不是載入失敗
+        load_failed: env
+            .widget_notes
+            .get(key)
+            .is_some_and(|note| is_load_failure_note(note)),
         safe_mode_paused: safe_mode_paused(pkg, enabled),
         status_note,
         card_changed_settings: active
@@ -6699,7 +6731,11 @@ fn build_manager_input(
             )
         }),
         recovery_notice: crash_recovery::manager_notice(),
-        stacks: stack_desktop::manager_stack_views(registry, persisted, widget_notes),
+        stacks: stack_desktop::manager_stack_views(
+            registry,
+            (persisted, configs_dir),
+            widget_notes,
+        ),
         // 重新開啟管理中心時的「已解散堆疊 · 復原」由第一次 `QueryStacks` 帶入
         stack_undo: None,
         update: deskkit_render::ManagerUpdateView::default(),
@@ -7946,6 +7982,7 @@ fn render_manager_previews(
     shots.extend(high_contrast_preview_shots(&base, registry));
     shots.extend(focus_preview_shots(&base, registry));
     shots.extend(shelf_preview_shots(&base));
+    shots.extend(instances::preview_shots(&base));
     // 「情境」群組、匯入工作表與訊息（`R-27`；淺色、深色與高對比）
     shots.extend(scenes::preview_shots(&base));
     // 小工具庫與設定頁的縮圖：與實機相同，以獨立的沙盒實例與固定示意資料產生
@@ -8127,6 +8164,8 @@ fn system_prefs_preview_shots() -> Vec<SystemPrefsShot> {
         ("deskkit_blue_toggles_light", 2, false, false, appearance, true),
         ("text150_appearance_light", 0, true, false, appearance, false),
         ("text150_gallery_dark", 0, true, true, gallery, false),
+        ("text150_instances_light", 0, true, false, widget, false),
+        ("text150_instances_dark", 0, true, true, widget, false),
     ];
     rows.into_iter()
         .map(
@@ -8194,7 +8233,11 @@ fn render_system_prefs_shots(
             system_accent_light: accent.map(|a| a.1),
             text_scale,
         });
-        let mut input = base.clone();
+        let mut input = if name.contains("instances") {
+            instances::preview_desktop(base, 16)
+        } else {
+            base.clone()
+        };
         input.theme = theme;
         input.theme_follows_system = false;
         input.accent_follows_system = follow_system;
@@ -9278,6 +9321,13 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             },
         ),
         ("compare_820", category("system", in_window(820.0, 580.0))),
+        (
+            "drag_cancel",
+            ManagerPreviewOverlay {
+                drag_cancel_area: true,
+                ..category("system", in_window(1000.0, 720.0))
+            },
+        ),
         (
             "compare_small_820",
             ManagerPreviewOverlay {
@@ -10623,8 +10673,9 @@ fn place_starter_widgets(
             package: package.to_string(),
             size,
             mode: mode.map(str::to_string),
+            copy_of: None,
         };
-        set_new_instance_mode(registry, configs_dir, package, &add);
+        instances::write_mode(registry, configs_dir, package, &add);
     }
     ids
 }
@@ -11439,6 +11490,8 @@ struct InstalledApplyEnv<'a> {
     weather_tx: &'a mpsc::Sender<LiveUpdate>,
     locked: bool,
     hidden_all: bool,
+    /// 剛拖到桌面、等分身到位才顯示的小工具（[`gallery_drop::GalleryDrop::held`]）
+    held: Option<&'a str>,
 }
 
 /// 背景安裝成功後在 UI 執行緒套用：重新載入信任紀錄、啟用新套件、重新探索並差異重建小工具、保存佈局。
@@ -11494,7 +11547,7 @@ fn reload_and_rebuild(
         w.window.set_locked(env_.locked);
         if env_.hidden_all {
             w.window.hide();
-        } else {
+        } else if env_.held != Some(w.id()) {
             w.window.show_no_activate();
         }
         w.dirty = true;
@@ -11607,32 +11660,55 @@ fn reconcile_widgets_live(
     (notes, first_new)
 }
 
+/// 剛建立的小工具要不要鎖定、現在能不能顯示。
+#[derive(Debug, Clone, Copy)]
+struct Showing<'a> {
+    locked: bool,
+    hidden_all: bool,
+    /// 見 [`InstalledApplyEnv::held`]
+    held: Option<&'a str>,
+}
+
+impl Showing<'_> {
+    fn shows(self, key: &str) -> bool {
+        !self.hidden_all && self.held != Some(key)
+    }
+}
+
+impl InstalledApplyEnv<'_> {
+    const fn showing(&self) -> Showing<'_> {
+        Showing {
+            locked: self.locked,
+            hidden_all: self.hidden_all,
+            held: self.held,
+        }
+    }
+}
+
 /// 讓剛建立的小工具（`widgets[first_new..]`）進入運作狀態：套用鎖定、送出首次喚醒與遙測、
 /// 執行其初始宿主動作並顯示視窗。
 fn activate_new_widgets(
     widgets: &mut [ActiveWidget],
     first_new: usize,
-    locked: bool,
-    hidden_all: bool,
+    showing: Showing<'_>,
     snapshot: &MaskedTelemetryBatch,
     configs_dir: &Path,
     weather_tx: &mpsc::Sender<LiveUpdate>,
 ) {
     for w in widgets.iter_mut().skip(first_new) {
-        activate_widget(w, locked, hidden_all, snapshot, configs_dir, weather_tx);
+        activate_widget(w, showing, snapshot, configs_dir, weather_tx);
     }
 }
 
 /// 讓一個剛建立的小工具進入運作狀態（見 [`activate_new_widgets`]）。
 fn activate_widget(
     w: &mut ActiveWidget,
-    locked: bool,
-    hidden_all: bool,
+    showing: Showing<'_>,
     snapshot: &MaskedTelemetryBatch,
     configs_dir: &Path,
     weather_tx: &mpsc::Sender<LiveUpdate>,
 ) {
-    w.window.set_locked(locked);
+    w.window.set_locked(showing.locked);
     if w.uses_wakeup_timer() {
         let _ = w.sandbox.on_wakeup(current_unix_ms());
     }
@@ -11642,7 +11718,7 @@ fn activate_widget(
         let _ = dispatch_host_actions(w, &init_actions, configs_dir, Some(weather_tx));
     }
     w.dirty = true;
-    if !hidden_all {
+    if showing.shows(w.id()) {
         w.window.show_no_activate();
     }
 }
@@ -13317,16 +13393,6 @@ label = "開始／暫停"
         );
     }
 
-    fn instance_test_paths(root: &Path) -> RemovalPaths {
-        RemovalPaths {
-            user_packages_dir: root.join("packages"),
-            configs_dir: root.join("configs"),
-            data_root: root.join("widget-data"),
-            trust_path: root.join("trust.json"),
-        }
-    }
-
-    /// 臨時資料夾中一個最小的內建套件（`FP-30` 測試用）。
     fn instance_test_registry(tag: &str) -> (PathBuf, PackageRegistry) {
         let root = std::env::temp_dir().join(format!(
             "deskkit-instance-test-{tag}-{}",
@@ -13472,121 +13538,23 @@ preferred_interval_ms = 60000
         );
     }
 
+    /// 整併失敗時舊套件可能已不在安裝中：不可因管理中心沒有列出就丟掉；保留的實例不會忘掉外觀。
     #[test]
-    fn adding_instances_fills_gaps_and_stops_at_the_limit() {
-        let (root, registry) = instance_test_registry("add");
-        let paths = instance_test_paths(&root);
-        let mut persisted = PersistedLayout::default();
-        // 第一個實例不在桌面上（停用、保留設定）：新的一個不取代它，從 2 開始
-        assert_eq!(
-            add_widget_instance(
-                &mut persisted,
-                &registry,
-                "com.example.multi",
-                WidgetSize::Small2x2,
-                &paths,
-                &BTreeSet::new(),
-            )
-            .as_deref(),
-            Some("com.example.multi#2")
-        );
-        persisted.enabled_widgets.push("com.example.multi#4".into());
-        // 舊實例留下的外觀覆寫不沿用
-        persisted
-            .widget_fonts
-            .insert("com.example.multi#5".into(), "Old".into());
-        assert_eq!(
-            add_widget_instance(
-                &mut persisted,
-                &registry,
-                "com.example.multi",
-                WidgetSize::Medium4x2,
-                &paths,
-                &BTreeSet::new(),
-            )
-            .as_deref(),
-            Some("com.example.multi#5")
-        );
-        assert_eq!(
-            persisted.widget_sizes.get("com.example.multi#5"),
-            Some(&WidgetSize::Medium4x2)
-        );
-        assert!(!persisted.widget_fonts.contains_key("com.example.multi#5"));
-        // 不支援的尺寸、不存在的套件都不加
-        assert_eq!(
-            add_widget_instance(
-                &mut persisted,
-                &registry,
-                "com.example.multi",
-                WidgetSize::Large4x4,
-                &paths,
-                &BTreeSet::new(),
-            ),
-            None
-        );
-        assert_eq!(
-            add_widget_instance(
-                &mut persisted,
-                &registry,
-                "com.example.gone",
-                WidgetSize::Small2x2,
-                &paths,
-                &BTreeSet::new(),
-            ),
-            None
-        );
-        while add_widget_instance(
-            &mut persisted,
-            &registry,
-            "com.example.multi",
-            WidgetSize::Small2x2,
-            &paths,
-            &BTreeSet::new(),
-        )
-        .is_some()
-        {}
-        assert_eq!(
-            instance_count_of(&persisted, "com.example.multi"),
-            usize::from(deskkit_common::MAX_INSTANCES_PER_WIDGET)
-        );
-        let _ = fs::remove_dir_all(root);
-    }
-
-    /// 整併後停用但保留資料的實例：佔用序號、外觀不會被忘掉，套件缺席的舊小工具留在啟用清單。
-    #[test]
-    fn retained_instances_count_as_occupied_and_keep_their_looks() {
+    fn unmigrated_and_retained_widgets_are_not_forgotten() {
         let (root, registry) = instance_test_registry("retained");
-        let paths = instance_test_paths(&root);
         let retained = "com.example.multi#2".to_string();
         let mut persisted = PersistedLayout {
-            retained_instances: vec![retained.clone()],
+            widget_fonts: [(retained.clone(), "Inter".to_string())].into(),
             ..PersistedLayout::default()
         };
-        persisted
-            .widget_fonts
-            .insert(retained.clone(), "Inter".into());
-        let key = add_widget_instance(
+        assert!(!forget_removed_instance_looks(
             &mut persisted,
-            &registry,
-            "com.example.multi",
-            WidgetSize::Small2x2,
-            &paths,
-            &BTreeSet::from([retained.clone()]),
-        );
-        assert_eq!(key.as_deref(), Some("com.example.multi#3"));
-        let kept = [
-            persisted.enabled_widgets.clone(),
-            persisted.retained_instances.clone(),
-        ]
-        .concat();
-        assert!(!forget_removed_instance_looks(&mut persisted, &kept));
+            std::slice::from_ref(&retained)
+        ));
         assert!(persisted.widget_fonts.contains_key(&retained));
-
-        // 整併失敗時舊套件可能已不在安裝中：不可因管理中心沒有列出就丟掉
         let before = vec!["com.deskkit.clock#2".to_string(), "com.example.gone".into()];
         keep_unmigrated_widgets(&mut persisted, &before, &registry);
-        assert!(persisted.enabled_widgets.contains(&before[0]));
-        assert!(!persisted.enabled_widgets.contains(&before[1]));
+        assert_eq!(persisted.enabled_widgets, before[..1]);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -13647,78 +13615,6 @@ preferred_interval_ms = 60000
         let opts = CliOptions::parse(&args);
         assert_eq!(opts.migrate_dir.as_deref(), Some(Path::new("C:/copy")));
         assert!(!is_resident_mode(&opts) && wants_terminal_output(&opts));
-    }
-
-    #[test]
-    fn duplicating_copies_size_look_and_settings_and_removed_copies_are_forgotten_at_startup() {
-        let (root, registry) = instance_test_registry("dup");
-        let paths = instance_test_paths(&root);
-        let configs = paths.configs_dir.clone();
-        fs::create_dir_all(&configs).expect("configs");
-        // 同序號舊實例的殘留：複製前先清掉
-        fs::create_dir_all(paths.data_root.join("com.example.multi#2")).expect("stale data");
-        fs::write(configs.join("com.example.multi.toml"), "city = \"Taipei\"").expect("cfg");
-        let mut persisted = PersistedLayout {
-            enabled_widgets: vec!["com.example.multi".into()],
-            widget_sizes: [("com.example.multi".to_string(), WidgetSize::Medium4x2)]
-                .into_iter()
-                .collect(),
-            widget_fonts: [("com.example.multi".to_string(), "Inter".to_string())]
-                .into_iter()
-                .collect(),
-            ..PersistedLayout::default()
-        };
-        let key = duplicate_widget_instance(
-            &mut persisted,
-            &registry,
-            "com.example.multi",
-            &paths,
-            &BTreeSet::new(),
-        );
-        assert_eq!(key.as_deref(), Some("com.example.multi#2"));
-        assert!(!paths.data_root.join("com.example.multi#2").exists());
-        assert_eq!(
-            persisted.widget_sizes.get("com.example.multi#2"),
-            Some(&WidgetSize::Medium4x2)
-        );
-        assert_eq!(
-            persisted
-                .widget_fonts
-                .get("com.example.multi#2")
-                .map(String::as_str),
-            Some("Inter")
-        );
-        assert_eq!(
-            fs::read_to_string(configs.join("com.example.multi#2.toml"))
-                .ok()
-                .as_deref(),
-            Some("city = \"Taipei\"")
-        );
-
-        apply_widget_menu_layout_change(
-            &mut persisted,
-            "com.example.multi#2",
-            WidgetMenuCommand::RemoveFromDesktop,
-        );
-        assert_eq!(
-            persisted.enabled_widgets,
-            vec!["com.example.multi".to_string()]
-        );
-        // 移除的額外實例保留到下次啟動（可復原）；啟動時忘掉它的外觀覆寫
-        assert!(persisted.widget_fonts.contains_key("com.example.multi#2"));
-        let kept = persisted.enabled_widgets.clone();
-        assert!(forget_removed_instance_looks(&mut persisted, &kept));
-        assert!(!persisted.widget_sizes.contains_key("com.example.multi#2"));
-        assert!(!persisted.widget_fonts.contains_key("com.example.multi#2"));
-        assert!(persisted.widget_fonts.contains_key("com.example.multi"));
-        // 第一個實例只是停用：設定保留
-        apply_widget_menu_layout_change(
-            &mut persisted,
-            "com.example.multi",
-            WidgetMenuCommand::RemoveFromDesktop,
-        );
-        assert!(persisted.widget_sizes.contains_key("com.example.multi"));
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

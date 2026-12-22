@@ -34,7 +34,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail};
 use deskkit_common::atomic_file::sibling_with_suffix;
 use deskkit_common::family::migration::{
-    KeyMigration, LEGACY_MIGRATION_MAP, StoredConfig, renamed_legacy,
+    KeyMigration, LEGACY_MIGRATION_MAP, MigrationPlan, StoredConfig, renamed_legacy,
 };
 use deskkit_common::family::registry::MODE_CONFIG_KEY;
 use deskkit_common::package::{PackageRegistry, PackageSource};
@@ -754,28 +754,17 @@ fn read_scenes(root: &Path) -> Result<SceneFile> {
     Ok(SceneFile::default())
 }
 
-/// 計算整併後的一切內容；沒有舊資料時為 `None`。只讀取，不改動磁碟。
-///
-/// 某個實例的檔案讀不到時把它加進 `held`（原因記在 `waiting`），其餘照常整併。
-fn prepare(
+/// 換鍵計畫與要搬的檔案。檔案讀不到的實例加進 `held`（原因記在 `waiting`）後重新計畫，直到其餘都讀得到。
+fn plan_readable(
     disk: &Disk<'_>,
     layout: &PersistedLayout,
-    options: &Options<'_>,
+    (scenes, keys_on_disk): (&SceneFile, &DiskKeys),
+    first_run_order: &[&str],
     held: &mut Held,
     waiting: &mut Vec<HeldWidget>,
-) -> Result<Option<Work>> {
-    let root = options.data_dir;
-    let scenes = read_scenes(root)?;
-    let keys_on_disk = scan_disk(root)?;
-    let mut summary = Summary::default();
+) -> (MigrationPlan, Files) {
     let (plan, files) = loop {
-        let plan = transform::plan(
-            layout,
-            &scenes,
-            &keys_on_disk,
-            held,
-            options.first_run_order,
-        );
+        let plan = transform::plan(layout, scenes, keys_on_disk, held, first_run_order);
         let mut files = Files::default();
         let before = held.keys.len();
         for entry in &plan.entries {
@@ -794,6 +783,31 @@ fn prepare(
         }
     };
     waiting.sort_by(|a, b| a.key.cmp(&b.key));
+    (plan, files)
+}
+
+/// 計算整併後的一切內容；沒有舊資料時為 `None`。只讀取，不改動磁碟。
+///
+/// 某個實例的檔案讀不到時把它加進 `held`（原因記在 `waiting`），其餘照常整併。
+fn prepare(
+    disk: &Disk<'_>,
+    layout: &PersistedLayout,
+    options: &Options<'_>,
+    held: &mut Held,
+    waiting: &mut Vec<HeldWidget>,
+) -> Result<Option<Work>> {
+    let root = options.data_dir;
+    let scenes = read_scenes(root)?;
+    let keys_on_disk = scan_disk(root)?;
+    let mut summary = Summary::default();
+    let (plan, files) = plan_readable(
+        disk,
+        layout,
+        (&scenes, &keys_on_disk),
+        options.first_run_order,
+        held,
+        waiting,
+    );
     let Files {
         mut created,
         mut old,
@@ -1318,11 +1332,12 @@ fn skipped_list(skipped: &[String]) -> String {
 fn run_all<'s>(
     steps: impl IntoIterator<Item = Box<dyn FnOnce() -> Result<()> + 's>>,
 ) -> Result<()> {
-    join_errors(steps.into_iter().filter_map(|step| step().err()).collect())
+    let errors: Vec<_> = steps.into_iter().filter_map(|step| step().err()).collect();
+    join_errors(&errors)
 }
 
 /// 把好幾個錯誤合併成一個；第一個註明了檔案的（見 [`blame`]）仍可由合併後的錯誤取得。
-fn join_errors(errors: Vec<anyhow::Error>) -> Result<()> {
+fn join_errors(errors: &[anyhow::Error]) -> Result<()> {
     if errors.is_empty() {
         return Ok(());
     }
@@ -1446,7 +1461,7 @@ fn clean_up(disk: &Disk<'_>, journal: &Journal) -> Result<()> {
         })();
         errors.extend(retired.err());
     }
-    join_errors(errors).context("有舊檔案留在原處")?;
+    join_errors(&errors).context("有舊檔案留在原處")?;
     remove_journal(disk)
 }
 

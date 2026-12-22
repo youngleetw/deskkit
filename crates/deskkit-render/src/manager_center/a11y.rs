@@ -17,6 +17,7 @@ use deskkit_common::{TINT_SWATCHES, WidgetSize, resolve_category_descriptor};
 use super::gallery::{self, SidebarRow};
 use super::gallery_paint;
 use super::gallery_paint::{CAT_PILL_RADIUS, GALLERY_LIST_TOP, SEARCH_KEY, SEARCH_RADIUS};
+use super::instances::{self, InstanceState};
 use super::tone_model::{SWATCH_DIAMETER, ToneTarget};
 use super::{
     CARD_PAD, CollapsibleGroup, DESKTOP_TOGGLE_ROWS, HitId, HitZone, MANAGER_FIRST_WIDGET_TAB,
@@ -277,6 +278,9 @@ fn hit_key(hit: &HitId) -> String {
         HitId::MinimizeButton => "minimize".to_string(),
         HitId::MaximizeButton => "maximize".to_string(),
         HitId::NavTab(tab) => format!("row:{tab}"),
+        HitId::SidebarDuplicate(_) | HitId::SidebarRemove(_) => {
+            instances::row_action_key(hit).unwrap_or_default()
+        }
         HitId::ThemeSeg(i) => format!("theme:{i}"),
         HitId::AccentSeg(i) => format!("accent:{i}"),
         HitId::ToggleLocked => "locked".to_string(),
@@ -291,7 +295,9 @@ fn hit_key(hit: &HitId) -> String {
         HitId::ToggleAutoUpdate => "update:auto".to_string(),
         HitId::BtnRestoreBundled => "restore-bundled".to_string(),
         HitId::BtnExportDiagnostics => "export".to_string(),
-        HitId::WidgetEnabledToggle(w) => format!("w{w}:enabled"),
+        HitId::WidgetShow(w) => format!("w{w}:show"),
+        HitId::WidgetDuplicate(w) => format!("w{w}:duplicate"),
+        HitId::WidgetRemove(w) => format!("w{w}:remove"),
         HitId::WidgetSizeSeg(w, s) => format!("w{w}:size:{s}"),
         HitId::ConfigBool(w, k) => format!("w{w}:cfg:{k}"),
         HitId::ConfigChoice(w, k, o) => format!("w{w}:cfg:{k}:{o}"),
@@ -327,7 +333,6 @@ fn hit_key(hit: &HitId) -> String {
         HitId::ShelfView(w, gallery::ShelfView::Compare) => format!("g{w}:view:compare"),
         HitId::ShelfView(w, gallery::ShelfView::Sizes) => format!("g{w}:view:sizes"),
         HitId::GallerySettings(w) => format!("g{w}:settings"),
-        HitId::GalleryRemove(w) => format!("g{w}:remove"),
         HitId::GallerySearch => SEARCH_KEY.to_string(),
         HitId::ToneSwatch(ToneTarget::Global, i) => format!("tone:swatch:{i}"),
         HitId::ToneSwatch(ToneTarget::Widget(w), i) => format!("w{w}:tone:swatch:{i}"),
@@ -339,7 +344,6 @@ fn hit_key(hit: &HitId) -> String {
         HitId::ToneReset(ToneTarget::Widget(w)) => format!("w{w}:tone:reset"),
         HitId::WidgetToneMode(w, m) => format!("w{w}:tone:mode:{m}"),
         HitId::SidebarView(m) => format!("sidebar:view:{m}"),
-        HitId::FamilyVariant(id) => format!("family:variant:{id}"),
         HitId::GalleryAddCategory => "gallery:cat:add".to_string(),
         HitId::WidgetInfoToggle(w) => format!("w{w}:info"),
         HitId::WidgetInfoCopyId(w) => format!("w{w}:info:copy"),
@@ -590,7 +594,7 @@ fn describe_shelf(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
     Some(d)
 }
 
-/// 展示架的控制項：卡片與切換鈕、設定、從桌面移除與搜尋欄。
+/// 展示架的控制項：卡片與切換鈕、設定與搜尋欄。
 fn describe_gallery(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
     if let Some(d) = describe_shelf(ui, hit) {
         return Some(d);
@@ -602,11 +606,6 @@ fn describe_gallery(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
                 format!("「{}」設定…", widget_name(ui, *w)),
                 "開啟這個小工具的設定頁",
             )
-        },
-        // 額外實例設定頁底部的「從桌面移除這一個」也用這個命中：只有在小工具庫才屬於區塊群組
-        HitId::GalleryRemove(w) => Description {
-            container: (ui.active_tab == MANAGER_TAB_GALLERY).then(|| gallery_block(ui, *w)),
-            ..Description::button(format!("從桌面移除「{}」", widget_name(ui, *w)), "")
         },
         HitId::GallerySearch => Description::new(
             Role::Edit,
@@ -634,21 +633,6 @@ fn describe_category_control(ui: &ManagerUiState, hit: &HitId) -> Option<Descrip
                 label,
                 selected,
                 radio_group("sidebar:view-mode".to_string(), "側邊欄視圖"),
-            )
-        }
-        HitId::FamilyVariant(id) => {
-            let name = deskkit_common::family::registry::variant_by_id(id)
-                .map_or_else(|| id.clone(), |v| v.name.to_string());
-            let selected = ui
-                .active_tab
-                .checked_sub(MANAGER_FIRST_WIDGET_TAB)
-                .and_then(|w| ui.widgets.get(w))
-                .and_then(|e| deskkit_common::family::registry::variant_of_package(&e.instance_key))
-                .is_some_and(|v| v.id == id.as_str());
-            Description::radio(
-                name,
-                selected,
-                radio_group("family:variants".to_string(), "款式"),
             )
         }
         HitId::WidgetInfoToggle(_) => Description::button(
@@ -791,10 +775,32 @@ fn describe_font_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description
     Some(d)
 }
 
+/// 桌面上這一個小工具的名稱（與側邊欄的列和設定頁標題相同）。
+fn page_name(ui: &ManagerUiState, w: usize) -> String {
+    ui.widgets
+        .get(w)
+        .map_or_else(|| "小工具".to_string(), instances::row_name)
+}
+
+/// 套件的名稱（展示架、「已安裝」與解除安裝都以套件為單位）。
 fn widget_name(ui: &ManagerUiState, w: usize) -> String {
     ui.widgets
         .get(w)
         .map_or_else(|| "小工具".to_string(), |e| e.display_name().into_owned())
+}
+
+/// 實例的完整名稱（帶模式與尺寸），同一小工具放了好幾個時才分得出是哪一個。
+fn spoken_name(ui: &ManagerUiState, w: usize) -> String {
+    ui.widgets.get(w).map_or_else(
+        || "小工具".to_string(),
+        |entry| {
+            let tag = ui
+                .sidebar_labels
+                .get(&w)
+                .and_then(|label| label.tag.as_deref());
+            instances::spoken_name(entry, tag)
+        },
+    )
 }
 
 /// 設定欄位目前的值（未設定時為預設值）。
@@ -1009,15 +1015,18 @@ fn describe_package_button(ui: &ManagerUiState, hit: &HitId) -> Option<Descripti
 /// 小工具設定頁上的控制項。
 fn describe_widget_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
     let d = match hit {
-        HitId::WidgetEnabledToggle(w) => {
-            let entry = ui.widgets.get(*w)?;
-            let help = entry
-                .status_note
-                .clone()
-                .filter(|_| entry.enabled)
-                .unwrap_or_else(|| entry.manifest.widget.description.clone());
-            Description::toggle("顯示在桌面", help, entry.enabled)
-        }
+        HitId::WidgetShow(w) => Description::button(
+            format!("{}：{}", instances::LABEL_SHOW, page_name(ui, *w)),
+            "設定都還在，加入後會照原本的樣子顯示",
+        ),
+        HitId::WidgetDuplicate(w) | HitId::SidebarDuplicate(w) => Description::button(
+            format!("{}：{}", instances::LABEL_DUPLICATE, spoken_name(ui, *w)),
+            "設定、尺寸與外觀都相同；進行中的計時不會複製",
+        ),
+        HitId::WidgetRemove(w) | HitId::SidebarRemove(w) => Description::button(
+            format!("{}：{}", instances::LABEL_REMOVE, spoken_name(ui, *w)),
+            "20 秒內可以復原",
+        ),
         HitId::WidgetSizeSeg(w, s) => {
             let entry = ui.widgets.get(*w)?;
             let size = *entry.manifest.widget.sizes.get(*s)?;
@@ -1245,8 +1254,7 @@ fn describe(ui: &ManagerUiState, hit: &HitId) -> Description {
 fn is_category_pill_hit(hit: &HitId, bounds: FocusRect) -> bool {
     matches!(
         hit,
-        HitId::FamilyVariant(_)
-            | HitId::GalleryAddCategory
+        HitId::GalleryAddCategory
             | HitId::GlobalFont(_)
             | HitId::ImportFontFile
             | HitId::RemoveImportedFont(_)
@@ -1451,6 +1459,58 @@ fn slide_y(ui: &ManagerUiState) -> f32 {
     super::entrance_slide_y(ui)
 }
 
+/// 側邊欄列的說明：目前的狀態，需要注意時說明原因。
+fn sidebar_row_help(ui: &ManagerUiState, w: usize) -> String {
+    let Some(entry) = ui.widgets.get(w) else {
+        return String::new();
+    };
+    let state = instances::instance_state(ui, entry);
+    match state {
+        InstanceState::Shown | InstanceState::Hidden => state.label().to_string(),
+        _ => instances::state_caption(state, entry),
+    }
+}
+
+/// 側邊欄列尾的「複製此實例」與「從桌面移除」：螢幕閱讀器在每一列都找得到；鍵盤只在焦點所在的列上
+/// 停留（按 Tab 進入），不會讓清單的停駐點變成三倍。
+fn sidebar_row_actions(
+    ui: &ManagerUiState,
+    w: usize,
+    top: f32,
+    container: &Container,
+) -> Vec<A11yItem> {
+    let Some(entry) = ui.widgets.get(w) else {
+        return Vec::new();
+    };
+    let can_duplicate = instances::instance_state(ui, entry).can_duplicate();
+    let focusable = instances::row_has_focus(ui, w);
+    instances::row_actions(w, top, can_duplicate)
+        .into_iter()
+        .filter_map(|(hit, rect)| {
+            let d = describe_widget_control(ui, &hit)?;
+            Some(A11yItem {
+                key: hit_key(&hit),
+                hit: Some(hit),
+                role: d.role,
+                name: d.name,
+                help: d.help,
+                rect,
+                bounds: rect,
+                enabled: true,
+                focusable,
+                toggled: None,
+                selected: None,
+                range: None,
+                container: Some(container.clone()),
+                focus_group: None,
+                region: Region::SidebarList,
+                ring: RingShape::Inset { radius: 5.0 },
+                live: false,
+            })
+        })
+        .collect()
+}
+
 /// 側邊欄：固定分頁 +「桌面中」視圖的每個已啟用實例一頁（或「小工具庫」視圖的家族列；
 /// 包含捲出可視範圍的列，鍵盤才能到達）。
 #[allow(clippy::too_many_lines)]
@@ -1466,14 +1526,7 @@ fn sidebar_items(ui: &ManagerUiState) -> (Vec<A11yItem>, Vec<A11yItem>) {
             ((*label).to_string(), String::new())
         } else {
             let w = tab - MANAGER_FIRST_WIDGET_TAB;
-            (
-                widget_name(ui, w),
-                if ui.widgets.get(w).is_some_and(|e| e.enabled) {
-                    "顯示在桌面上".to_string()
-                } else {
-                    String::new()
-                },
-            )
+            (spoken_name(ui, w), sidebar_row_help(ui, w))
         };
         A11yItem {
             key: format!("nav:{tab}"),
@@ -1518,6 +1571,7 @@ fn sidebar_items(ui: &ManagerUiState) -> (Vec<A11yItem>, Vec<A11yItem>) {
                     rect,
                     Region::SidebarList,
                 ));
+                list_items.extend(sidebar_row_actions(ui, *w, top, &container));
             }
             SidebarRow::Category(id) => {
                 let Some(category) = categories.iter().find(|c| c.id == *id) else {
@@ -1659,7 +1713,9 @@ pub fn collect_items(ui: &ManagerUiState) -> Vec<A11yItem> {
             HitId::CloseButton
             | HitId::MinimizeButton
             | HitId::MaximizeButton
-            | HitId::SidebarView(_) => false,
+            | HitId::SidebarView(_)
+            | HitId::SidebarDuplicate(_)
+            | HitId::SidebarRemove(_) => false,
             // 側邊欄的列已由狀態產生（含捲出範圍的列）
             HitId::NavTab(_) | HitId::ShelfCategory(_) => z.rect.left >= SIDEBAR_WIDTH_DIP,
             _ => true,
@@ -1692,8 +1748,21 @@ pub fn collect_items(ui: &ManagerUiState) -> Vec<A11yItem> {
 /// 鍵盤焦點模型的輸入：可聚焦的項目；同一容器（側邊欄、分段控制、清單）為同一分組。
 pub fn focus_items(items: &[A11yItem]) -> Vec<FocusItem<String>> {
     let mut groups: Vec<&str> = Vec::new();
-    items
+    // 側邊欄整組只算一個停駐點，排在視圖切換之前；列上的按鈕緊接在它後面，按 Tab 就從列進到按鈕
+    let is_row_action = |i: &&A11yItem| {
+        matches!(
+            i.hit,
+            Some(HitId::SidebarDuplicate(_) | HitId::SidebarRemove(_))
+        )
+    };
+    let after_tabs = items
         .iter()
+        .position(|i| matches!(i.hit, Some(HitId::SidebarView(_))))
+        .unwrap_or(items.len());
+    let (head, tail) = items.split_at(after_tabs);
+    head.iter()
+        .chain(tail.iter().filter(is_row_action))
+        .chain(tail.iter().filter(|i| !is_row_action(i)))
         .filter(|i| i.focusable)
         .map(|i| {
             let group = i.focus_group.as_deref().map(|key| {
@@ -2256,7 +2325,7 @@ pub fn tree_context(ui: &ManagerUiState, scale: f32) -> TreeContext {
             .copied()
             .unwrap_or_default()
             .to_string(),
-        tab => widget_name(ui, tab - MANAGER_FIRST_WIDGET_TAB),
+        tab => page_name(ui, tab - MANAGER_FIRST_WIDGET_TAB),
     };
     let list_view = ui.sidebar_list_view_h();
     TreeContext {
@@ -2307,6 +2376,8 @@ pub fn tree_context(ui: &ManagerUiState, scale: f32) -> TreeContext {
 pub enum PreviewFocusTarget {
     /// 側邊欄第 n 列
     Sidebar(usize),
+    /// 側邊欄第 n 個小工具列上的「複製此實例」
+    SidebarDuplicate(usize),
     /// 展示架第一個區塊的第 n 個「加入」
     ShelfAdd(usize),
     /// 展示架第一個區塊的第 n 個膠囊（尺寸或模式）
@@ -2328,6 +2399,9 @@ pub fn resolve_preview_focus(items: &[A11yItem], target: PreviewFocusTarget) -> 
             let key = format!("nav:{tab}");
             items.iter().find(|i| i.key == key)
         }
+        PreviewFocusTarget::SidebarDuplicate(w) => items
+            .iter()
+            .find(|i| i.hit == Some(HitId::SidebarDuplicate(w))),
         PreviewFocusTarget::ShelfAdd(n) => items
             .iter()
             .filter(|i| matches!(i.hit, Some(HitId::ShelfAdd(..))))
@@ -2535,7 +2609,8 @@ default = ""
         let mut ui = ManagerUiState::from_input(&input(), false, MANAGER_FIRST_WIDGET_TAB);
         ui.hits = vec![
             zone(HitId::CloseButton, 776.0, 6.0, 812.0, 34.0),
-            zone(HitId::WidgetEnabledToggle(0), 248.0, 54.0, 796.0, 108.0),
+            zone(HitId::WidgetDuplicate(0), 590.0, 56.0, 690.0, 80.0),
+            zone(HitId::WidgetRemove(0), 698.0, 56.0, 782.0, 80.0),
             zone(HitId::WidgetSizeSeg(0, 0), 600.0, 112.0, 690.0, 144.0),
             zone(HitId::WidgetSizeSeg(0, 1), 690.0, 112.0, 782.0, 144.0),
             zone(
@@ -2633,7 +2708,7 @@ default = ""
         assert_eq!(item(&ui, "nav:0").role, Role::TabItem);
         assert_eq!(item(&ui, "nav:0").name, "小工具");
         assert_eq!(item(&ui, "nav:1").selected, Some(true));
-        assert_eq!(item(&ui, "nav:3").name, "天氣");
+        assert_eq!(item(&ui, "nav:3").name, "天氣，中型 4×2");
         // 側邊欄「小工具庫」視圖的類別列：可聚焦的頁籤式項目
         let mut library = appearance_page();
         library.sidebar_view = gallery::SidebarView::Library;
@@ -2659,7 +2734,8 @@ default = ""
         assert_eq!(item(&ui, "reset-layout").name, "重新排列小工具");
 
         let ui = widget_page();
-        assert_eq!(item(&ui, "w0:enabled").name, "顯示在桌面");
+        assert_eq!(item(&ui, "w0:duplicate").name, "複製此實例：天氣，中型 4×2");
+        assert_eq!(item(&ui, "w0:remove").name, "從桌面移除：天氣，中型 4×2");
         assert_eq!(item(&ui, "w0:size:1").selected, Some(true));
         assert_eq!(
             item(&ui, "w0:cfg:show_feels").help,
@@ -2786,8 +2862,23 @@ default = ""
         }
         // 側邊欄：每個分頁都是 TabItem，選中的是目前頁
         let sidebar = tree.find("sidebar").expect("sidebar");
-        // 三個固定分頁 +「桌面中」視圖的一個已啟用實例（家族重構後不再有分組小標）
-        assert_eq!(tree.nodes[sidebar].children.len(), 4);
+        // 三個固定分頁 + 一個已啟用實例與它的兩個按鈕
+        let sidebar_keys: Vec<&str> = tree.nodes[sidebar]
+            .children
+            .iter()
+            .map(|&c| tree.nodes[c].key.as_str())
+            .collect();
+        assert_eq!(
+            sidebar_keys,
+            [
+                "nav:0",
+                "nav:1",
+                "nav:2",
+                "nav:3",
+                "w0:row:duplicate",
+                "w0:row:remove"
+            ]
+        );
         let selected: Vec<&str> = tree.nodes[sidebar]
             .children
             .iter()
@@ -2795,10 +2886,10 @@ default = ""
             .map(|&c| tree.nodes[c].key.as_str())
             .collect();
         assert_eq!(selected, ["nav:3"]);
-        // 點選測試：開關列的任何位置都對應到開關
-        assert_eq!(tree.nodes[tree.hit_test(300.0, 80.0)].key, "w0:enabled");
-        // 「桌面中」視圖：第一個已啟用實例列位於清單頂端（SIDEBAR_LIST_TOP）下方
+        assert_eq!(tree.nodes[tree.hit_test(720.0, 70.0)].key, "w0:remove");
+        // 「桌面中」視圖：第一個已啟用實例列位於清單頂端
         assert_eq!(tree.nodes[tree.hit_test(100.0, 180.0)].key, "nav:3");
+        assert_eq!(tree.nodes[tree.hit_test(198.0, 180.0)].key, "w0:row:remove");
         assert_eq!(tree.hit_test(-5.0, -5.0), 0);
     }
 
@@ -3305,18 +3396,7 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
             .push(zone(HitId::SidebarView(0), 10.0, 136.0, 114.0, 160.0));
         ui.hits
             .push(zone(HitId::SidebarView(1), 114.0, 136.0, 218.0, 160.0));
-        ui.hits.push(zone(
-            HitId::FamilyVariant("gpu".to_string()),
-            248.0,
-            78.0,
-            308.0,
-            102.0,
-        ));
         refresh(&mut ui);
-
-        // 款式膠囊採 CompactOutset 避免 8 DIP 間距內重疊
-        let pill = item(&ui, "family:variant:gpu");
-        assert!(matches!(pill.ring, RingShape::CompactOutset { .. }));
 
         // SidebarView 位於固定分頁與右側搜尋欄之間（視覺由上到下 Tab 順序）
         let focus = focus_items(&ui.a11y_items);

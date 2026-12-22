@@ -524,8 +524,7 @@ fn spawn_next_batch(sc: &mut SceneCtx<'_, '_>, pending: &mut PendingApply) -> bo
     activate_new_widgets(
         state.widgets,
         first_new,
-        sc.env.locked,
-        sc.env.hidden_all,
+        sc.env.showing(),
         &state.worker.latest_snapshot(),
         sc.ctx.configs_dir,
         sc.env.weather_tx,

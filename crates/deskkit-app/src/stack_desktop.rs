@@ -150,7 +150,7 @@ pub(super) fn available_instance_keys(
 /// 管理中心「堆疊」群組的內容（`FP-70`）。
 pub(super) fn manager_stack_views(
     registry: &PackageRegistry,
-    persisted: &PersistedLayout,
+    (persisted, configs_dir): (&PersistedLayout, &Path),
     notes: &WidgetNotes,
 ) -> Vec<deskkit_render::ManagerStackView> {
     let available = available_instance_keys(registry, persisted);
@@ -164,7 +164,7 @@ pub(super) fn manager_stack_views(
                 .iter()
                 .map(|key| deskkit_render::ManagerStackMember {
                     key: key.clone(),
-                    name: member_display_name(registry, key),
+                    name: desktop_name(registry, persisted, configs_dir, key),
                     available: available.contains(key) && !failed_to_load(notes, key),
                     reason: unavailable_reason(registry, notes, key),
                 })
@@ -691,6 +691,7 @@ pub(super) fn stack_menu_candidates(
     widgets: &[ActiveWidget],
     stacks: &[deskkit_desktop::SmartStackGroup],
     idx: usize,
+    name_of: &dyn Fn(&str) -> String,
 ) -> Vec<(String, String, bool)> {
     let Some(me) = widgets.get(idx) else {
         return Vec::new();
@@ -699,7 +700,7 @@ pub(super) fn stack_menu_candidates(
         return Vec::new();
     }
     let r = me.window.screen_rect();
-    let mut found: Vec<(i64, String, String, bool)> = widgets
+    let mut found: Vec<(i64, String, bool)> = widgets
         .iter()
         .enumerate()
         .filter(|(i, w)| *i != idx && w.size == me.size && w.monitor_device == me.monitor_device)
@@ -717,19 +718,17 @@ pub(super) fn stack_menu_candidates(
             if dx * dx + dy * dy > reach * reach {
                 return None;
             }
-            Some((
-                dx * dx + dy * dy,
-                w.id().to_string(),
-                w.display_name(),
-                stacked.is_some(),
-            ))
+            Some((dx * dx + dy * dy, w.id().to_string(), stacked.is_some()))
         })
         .collect();
     found.sort_by_key(|(d, ..)| *d);
     found
         .into_iter()
         .take(3)
-        .map(|(_, key, name, stacked)| (key, name, stacked))
+        .map(|(_, key, stacked)| {
+            let name = name_of(&key);
+            (key, name, stacked)
+        })
         .collect()
 }
 
@@ -893,8 +892,7 @@ fn switch_stack_member(
     w.animator.start_content_transition(direction);
     activate_widget(
         w,
-        env_.locked,
-        env_.hidden_all,
+        env_.showing(),
         &state.worker.latest_snapshot(),
         ctx.configs_dir,
         env_.weather_tx,
@@ -2100,8 +2098,7 @@ fn mount_missing_after_restore(
     activate_new_widgets(
         state.widgets,
         first_new,
-        env_.locked,
-        env_.hidden_all,
+        env_.showing(),
         &state.worker.latest_snapshot(),
         ctx.configs_dir,
         env_.weather_tx,
@@ -2177,20 +2174,11 @@ fn unavailable_reason(
     }
 }
 
-/// 成員在管理中心顯示的名稱（找不到套件時用套件識別）。
-fn member_display_name(registry: &PackageRegistry, key: &str) -> String {
-    let package = deskkit_common::package_of(key);
-    registry.get(package).map_or_else(
-        || package.to_string(),
-        |p| instance_display_name(&p.manifest.widget.name, key),
-    )
-}
-
 /// 管理中心「堆疊」清單（`FP-70`／`FP-90`）：內容的摘要與管理中心看過的版本相同時不複製
 /// （`K4`：管理中心開著時每輪都會問）。
 pub(super) fn manager_stacks_update(
     registry: &PackageRegistry,
-    persisted: &PersistedLayout,
+    (persisted, configs_dir): (&PersistedLayout, &Path),
     notes: &WidgetNotes,
     ops: &mut StackOps,
     seen: u64,
@@ -2233,11 +2221,13 @@ pub(super) fn manager_stacks_update(
                     .get(g.active_index)
                     .or_else(|| g.widget_ids.first())
             })
-            .map_or_else(String::new, |key| member_display_name(registry, key));
+            .map_or_else(String::new, |key| {
+                desktop_name(registry, persisted, configs_dir, key)
+            });
         let count = group.map_or(0, |g| g.widget_ids.len());
         deskkit_render::ManagerStacksUpdate {
             revision,
-            stacks: manager_stack_views(registry, persisted, notes),
+            stacks: manager_stack_views(registry, (persisted, configs_dir), notes),
             undo: undo.map(|(op_id, position)| deskkit_render::ManagerStackUndo {
                 op_id,
                 position,
@@ -2310,8 +2300,7 @@ fn mount_stack_member(
     w.font_family = state.persisted.effective_font_for(key).map(str::to_string);
     activate_widget(
         &mut w,
-        env_.locked,
-        env_.hidden_all,
+        env_.showing(),
         &state.worker.latest_snapshot(),
         ctx.configs_dir,
         env_.weather_tx,

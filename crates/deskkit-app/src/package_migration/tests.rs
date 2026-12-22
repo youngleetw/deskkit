@@ -57,23 +57,22 @@ impl TempDir {
 
     /// 全部檔案的內容雜湊（`skip` 開頭的除外）。
     fn digest(&self, skip: &[&str]) -> BTreeMap<String, String> {
-        fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+        fn walk(root: &Path, dir: &Path, skip: &[&str], out: &mut BTreeMap<String, String>) {
             for entry in fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
-                    walk(root, &path, out);
+                    walk(root, &path, skip, out);
                 } else {
                     let rel = path.strip_prefix(root).unwrap().to_string_lossy();
-                    out.insert(
-                        rel.replace('\\', "/"),
-                        sha256_hex(&fs::read(&path).unwrap()),
-                    );
+                    let rel = rel.replace('\\', "/");
+                    if !skip.iter().any(|s| rel.starts_with(s)) {
+                        out.insert(rel, sha256_hex(&fs::read(&path).unwrap()));
+                    }
                 }
             }
         }
         let mut out = BTreeMap::new();
-        walk(&self.0, &self.0, &mut out);
-        out.retain(|rel, _| !skip.iter().any(|s| rel.starts_with(s)));
+        walk(&self.0, &self.0, skip, &mut out);
         out
     }
 }
@@ -1585,7 +1584,7 @@ fn 收尾完成的那次啟動就搬走留下的小工具() {
     drop(scenes);
     // 更新仍可能還原：只是等待，不怪任何檔案
     assert_eq!(waiting(CleanUp::Keep), [(id("clock"), None)]);
-    assert!(dir.0.join("configs/com.deskkit.memory.toml").exists());
+    assert!(dir.0.join("configs/com.deskkit.notes-todo.toml").exists());
 
     let second = migrated(launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap());
     assert!(second.finished_previous);
@@ -1593,7 +1592,7 @@ fn 收尾完成的那次啟動就搬走留下的小工具() {
     assert_eq!(second.moved[0].old_key, id("clock"));
     let text = describe(&Outcome::Migrated(second.clone()));
     assert!(text.contains("舊檔案已刪除") && text.contains("整併完成"));
-    assert!(!dir.0.join("configs/com.deskkit.memory.toml").exists());
+    assert!(!dir.0.join("configs/com.deskkit.notes-todo.toml").exists());
     assert!(dir.0.join(clock_rel).exists(), "剛整併的舊檔案不可刪除");
     assert!(second.backup.join(clock_rel).exists());
     assert_eq!(

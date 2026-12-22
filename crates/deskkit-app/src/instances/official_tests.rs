@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
-use deskkit_common::package::{PackageRegistry, PackageSource};
-use deskkit_common::{WidgetSize, package_of};
+use deskkit_common::family::registry::MODE_CONFIG_KEY;
 use deskkit_desktop::layout_bundle::{BundleInstance, BundleMonitor, SceneContent};
 use deskkit_desktop::scene_store::{Scene, SceneFile, load_scenes, save_scenes};
 use deskkit_desktop::{load_layout, save_layout_atomic};
@@ -15,8 +14,8 @@ use deskkit_render::ManagerInstanceAdd;
 
 use super::*;
 use crate::{
-    StartupInstances, duplicate_widget_instance, keys_in_use, migration_clean_up,
-    package_migration, place_instance, removal, scenes, settle_instances,
+    StartupInstances, migration_clean_up, package_migration, reserved_keys, scenes,
+    settle_instances,
 };
 
 const MERGED: [&str; 6] = [
@@ -96,26 +95,31 @@ impl World {
 
     fn mode(&self, key: &str) -> Option<String> {
         let pkg = self.registry.get(package_of(key)).unwrap();
-        mode_of(key, &pkg.manifest, &self.paths)
+        let values =
+            load_instance_config_state(&self.paths.configs_dir, &pkg.manifest, key, None).values;
+        manager_instance_mode(&pkg.manifest, &values)
+    }
+
+    fn adder(&self, layout: &PersistedLayout) -> InstanceAdder<'_> {
+        let scenes = scenes::SceneHost::load_from(&self.root);
+        InstanceAdder {
+            registry: &self.registry,
+            paths: &self.paths,
+            reserved: reserved_keys(layout, &scenes, &self.root, &self.paths),
+        }
     }
 
     fn add(&self, layout: &mut PersistedLayout, package: &str, mode: &str) -> Option<String> {
-        let reserved = keys_in_use(
+        let size = self.registry.get(package)?.manifest.widget.default_size;
+        let adder = self.adder(layout);
+        adder.add(
             layout,
-            &scenes::SceneHost::load_from(&self.root),
-            &self.root,
-        );
-        let manifest = &self.registry.get(package).unwrap().manifest;
-        place_instance(
-            layout,
-            &self.registry,
             &ManagerInstanceAdd {
                 package: package.to_string(),
-                size: manifest.widget.default_size,
+                size,
                 mode: Some(mode.to_string()),
+                copy_of: None,
             },
-            &self.paths,
-            &reserved.into_iter().collect(),
         )
     }
 
@@ -228,6 +232,7 @@ fn a_disabled_widget_comes_back_only_for_its_own_mode_in_either_order() {
                     assert_eq!(third, format!("{package}#3"));
                     assert_eq!(world.mode(&third).as_ref(), Some(first_mode));
                     assert_eq!((world.content(&package), world.content(&second)), before);
+                    removal::purge_instance_data(&third, &world.paths);
                     checked += 1;
                 }
             }
@@ -309,34 +314,64 @@ fn instances_that_only_live_in_a_scene_are_never_reused_or_purged() {
         world.add(&mut layout, &focus, "pomodoro"),
         Some(format!("{focus}#5"))
     );
-    let reserved: BTreeSet<String> = keys_in_use(
-        &layout,
-        &scenes::SceneHost::load_from(&world.root),
-        &world.root,
-    )
-    .into_iter()
-    .collect();
-    let copy = duplicate_widget_instance(
-        &mut layout,
-        &world.registry,
-        &focus,
-        &world.paths,
-        &reserved,
-    );
+    let copy = world.adder(&layout).duplicate(&mut layout, &focus);
     assert_eq!(copy, Some(format!("{focus}#6")));
-    for key in [&scene_only, &pending, &retained] {
-        assert!(!removal::purge_for_new_instance(
-            key,
-            &world.paths,
-            &reserved
-        ));
-    }
     assert_eq!(keys.map(|key| world.content(key)), before);
-    assert!(removal::purge_for_new_instance(
-        &format!("{focus}#7"),
-        &world.paths,
-        &reserved
-    ));
+
+    // 序號用完時也不覆蓋它們；同一種小工具仍可沿用保留的，情境的不沿用
+    let max = deskkit_common::MAX_INSTANCES_PER_WIDGET;
+    layout.enabled_widgets = (1..=max)
+        .filter(|n| !(2..=4).contains(n))
+        .filter_map(|n| InstanceKey::new(&focus, n))
+        .map(|key| key.to_string())
+        .collect();
+    assert_eq!(world.add(&mut layout, &focus, "pomodoro"), None);
+    assert_eq!(world.adder(&layout).duplicate(&mut layout, &focus), None);
+    assert_eq!(
+        world.add(&mut layout, &focus, "todo"),
+        Some(pending.clone())
+    );
+    assert_eq!(
+        world.add(&mut layout, &focus, "todo"),
+        Some(retained.clone())
+    );
+    assert_eq!(world.add(&mut layout, &focus, "todo"), None);
+    assert_eq!(keys.map(|key| world.content(key)), before);
+}
+
+/// 只在小工具資料夾有內容、設定全是預設值的第一個實例：不當成沒用過。達到上限時仍能放回來。
+#[test]
+fn a_primary_with_only_content_is_never_turned_into_another_mode() {
+    let world = World::new("content");
+    let focus = id("focus");
+    let kv = world.paths.data_root.join(&focus);
+    fs::create_dir_all(&kv).unwrap();
+    fs::write(kv.join("kv.json"), "{\"notes_v1\":\"[ ] 牛奶\"}").unwrap();
+    let default = world.mode(&focus).unwrap();
+    let other = if default == "todo" {
+        "pomodoro"
+    } else {
+        "todo"
+    };
+    let before = world.content(&focus);
+    let max = deskkit_common::MAX_INSTANCES_PER_WIDGET;
+    let mut layout = PersistedLayout {
+        enabled_widgets: (2..max)
+            .filter_map(|n| InstanceKey::new(&focus, n))
+            .map(|key| key.to_string())
+            .collect(),
+        ..PersistedLayout::default()
+    };
+    assert_eq!(
+        world.add(&mut layout, &focus, other),
+        Some(format!("{focus}#{max}"))
+    );
+    assert_eq!(world.add(&mut layout, &focus, other), None);
+    assert_eq!(
+        world.add(&mut layout, &focus, &default),
+        Some(focus.clone())
+    );
+    assert_eq!(world.content(&focus), before);
 }
 
 /// 舊版資料：啟用的時鐘與番茄鐘、停用的待辦、只在情境中的行事曆，以及已移除待清除的電池。
@@ -496,4 +531,57 @@ fn a_blocked_migration_changes_nothing_and_tells_the_user() {
             .key,
         id("time#2")
     );
+}
+
+/// 有小工具的檔案讀不到：說明原因（被佔用才提同步軟體，其他原因指出路徑），收尾做不完時照樣說；
+/// 使用者已移除的不提。
+#[test]
+fn a_waiting_widget_is_explained_on_every_launch() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let world = World::new("waiting");
+    let dirs = search_dirs(&world.root);
+    let layout_path = old_data(&world);
+    let startup = world.startup(&dirs, &layout_path);
+    let mut layout = load_layout(&layout_path);
+    let clock = world.paths.configs_dir.join("com.deskkit.clock.toml");
+    let mut exclusive = fs::OpenOptions::new();
+    exclusive.read(true).share_mode(0);
+    let lock = exclusive.open(&clock).unwrap();
+    // 整併的那次、收尾的那次，以及之後的每一次
+    for _ in 0..3 {
+        let (title, body) = settle_instances(&startup, &mut layout).1.unwrap();
+        assert!(title.contains("1 個小工具"), "{title}");
+        assert!(
+            body.contains("同步軟體") && !body.contains("clock"),
+            "{body}"
+        );
+        assert!(layout.enabled_widgets.contains(&id("clock")));
+    }
+    let mut hidden = layout.clone();
+    hidden.removed_bundled = vec![id("clock")];
+    save_layout_atomic(&layout_path, &hidden).unwrap();
+    assert_eq!(settle_instances(&startup, &mut hidden).1, None);
+    save_layout_atomic(&layout_path, &layout).unwrap();
+    drop(lock);
+
+    // 不是被佔用（檔名無法表示）：指出路徑，不怪同步軟體；路徑很長也放得進系統匣
+    let mut data = world.paths.data_root.join(id("clock"));
+    for _ in 0..4 {
+        data.push("很長的資料夾名稱".repeat(3));
+    }
+    fs::create_dir_all(&data).unwrap();
+    let odd: std::ffi::OsString =
+        std::os::windows::ffi::OsStringExt::from_wide(&[0xD800, u16::from(b'x')]);
+    let odd = data.join(odd);
+    fs::write(&odd, b"x").unwrap();
+    let (_, body) = settle_instances(&startup, &mut layout).1.unwrap();
+    assert!(!body.contains("同步軟體"), "{body}");
+    assert!(body.contains("很長的資料夾名稱\\") && body.encode_utf16().count() < 256);
+
+    // 檔案讀得到之後：同一次啟動就回到桌面，也不再提示
+    fs::remove_file(odd).unwrap();
+    assert_eq!(settle_instances(&startup, &mut layout).1, None);
+    assert!(!layout.enabled_widgets.contains(&id("clock")));
+    assert_eq!(layout.enabled_widgets.len(), 2);
 }
