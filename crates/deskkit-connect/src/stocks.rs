@@ -205,12 +205,17 @@ fn first_level(value: &Value) -> Option<f64> {
     positive(&Value::String(first.to_string()))
 }
 
-/// 成交價 `z` 可能為 `-`（尚未撮合）：依序退回最佳買價、最佳賣價、昨收。
-fn twse_price(item: &Value) -> Option<f64> {
+/// 目前價格與昨收。成交價 `z` 可能為 `-`（尚未撮合）：依序退回最佳買價、最佳賣價。
+/// 只有昨收時以昨收作為價格，但不提供昨收：今天還沒有價格，不能算出「漲跌 0%」。
+fn twse_price(item: &Value) -> Option<(f64, Option<f64>)> {
+    let previous = positive(&item["y"]);
     positive(&item["z"])
         .or_else(|| first_level(&item["b"]))
         .or_else(|| first_level(&item["a"]))
-        .or_else(|| positive(&item["y"]))
+        .map_or_else(
+            || previous.map(|close| (close, None)),
+            |price| Some((price, previous)),
+        )
 }
 
 /// 解析證交所 MIS `getStockInfo.jsp` 回應；查無資料的佔位項目會被略過。
@@ -224,7 +229,7 @@ fn parse_twse(body: &str) -> Result<Vec<TwseItem>, String> {
         .iter()
         .filter_map(|item| {
             let code = item["c"].as_str().filter(|c| !c.is_empty())?;
-            let price = twse_price(item)?;
+            let (price, prev_close) = twse_price(item)?;
             let time_ms = match &item["tlong"] {
                 Value::String(s) => s.trim().parse::<u64>().ok(),
                 other => other.as_u64(),
@@ -234,7 +239,7 @@ fn parse_twse(body: &str) -> Result<Vec<TwseItem>, String> {
                 channel: item["ex"].as_str().unwrap_or("tse").to_string(),
                 name: item["n"].as_str().unwrap_or(code).to_string(),
                 price,
-                prev_close: positive(&item["y"]),
+                prev_close,
                 time_s: time_ms.unwrap_or(0) / 1000,
             })
         })
@@ -727,6 +732,7 @@ mod tests {
             r#"{"msgArray":[{"c":"1234","n":"測試","ex":"otc","z":"-","y":"50.0000"}]}"#;
         let items = parse_twse(prev_only).expect("parse");
         assert!(close_to(items[0].price, 50.0));
+        assert_eq!(items[0].prev_close, None, "今天沒有價格，不能算漲跌");
         assert_eq!(items[0].time_s, 0);
         let nothing = r#"{"msgArray":[{"c":"1234","z":"-","y":"-"}]}"#;
         assert_eq!(parse_twse(nothing).expect("parse"), Vec::new());
