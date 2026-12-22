@@ -8115,7 +8115,7 @@ fn instance_preview_shots(
 #[allow(clippy::too_many_lines)]
 fn settings_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
     // 高到放得下整頁：一張圖就看得到全部設定
-    const PAGE: (f32, f32) = (820.0, 1500.0);
+    const PAGE: (f32, f32) = (820.0, 1700.0);
     let mut shots: Vec<PreviewShot> = Vec::new();
     let mut page = |input: &ManagerCenterInput, idx: usize, name: String, tag: &str| {
         let mut input = input.clone();
@@ -8141,6 +8141,49 @@ fn settings_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         for tag in ["dark", "light", "hc"] {
             page(base, idx, format!("manager_settings_{short}_{tag}"), tag);
         }
+        // 其他模式有各自的設定
+        let modes = entry.manifest.config.iter().find(|f| f.key == "mode");
+        for option in modes.into_iter().flat_map(|f| &f.options) {
+            if modes.is_some_and(|f| f.default == option.value) {
+                continue;
+            }
+            let mut input = base.clone();
+            input.widgets[idx]
+                .config_values
+                .insert("mode".to_string(), option.value.clone());
+            for tag in ["dark", "light"] {
+                let name = format!("manager_settings_{short}_{}_{tag}", option.value);
+                page(&input, idx, name, tag);
+            }
+        }
+    }
+    // 最窄的視窗：七個時鐘樣式換行、五種監測內容仍在一列
+    for (id, mode, name) in [
+        ("com.deskkit.time", "clock", "time_clock_min_width"),
+        (
+            "com.deskkit.system-monitor",
+            "cpu",
+            "system-monitor_cpu_min_width",
+        ),
+    ] {
+        let Some(idx) = base.widgets.iter().position(|w| w.manifest.widget.id == id) else {
+            continue;
+        };
+        let mut input = base.clone();
+        input.widgets[idx]
+            .config_values
+            .insert("mode".to_string(), mode.to_string());
+        let overlay = ManagerPreviewOverlay {
+            window_size_dip: Some((740.0, 1000.0)),
+            focus: Some(ManagerPreviewFocus::Tile(10)),
+            ..ManagerPreviewOverlay::default()
+        };
+        shots.push((
+            input,
+            overlay,
+            MANAGER_FIRST_WIDGET_TAB + idx,
+            format!("manager_settings_{name}"),
+        ));
     }
     // 進階設定有幾項不是預設值（收合時顯示）、焦點在下拉選單上、文字設定正在編輯（說明在輸入欄下方）
     if let Some(idx) = base
