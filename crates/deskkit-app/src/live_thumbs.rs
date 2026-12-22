@@ -416,8 +416,9 @@ fn ai_state(desktop: Option<&String>, local: &LocalState) -> String {
             } else {
                 "signed_out"
             };
-            let providers = ["codex", "claude", "gemini", "openrouter"]
-                .map(|provider| format!("{provider};{status};"));
+            let providers: Vec<String> = deskkit_common::ai_providers::offered_ai_providers()
+                .map(|provider| format!("{};{status};", provider.id))
+                .collect();
             format!("v2|ok||{}", providers.join("|"))
         })
 }
@@ -1204,7 +1205,7 @@ mod tests {
             assert_eq!(
                 wire,
                 format!(
-                    "v2|ok||codex;{status};|claude;{status};|gemini;{status};|openrouter;{status};"
+                    "v2|ok||gemini;{status};|claude;{status};|codex;{status};|openrouter;{status};"
                 )
             );
         }

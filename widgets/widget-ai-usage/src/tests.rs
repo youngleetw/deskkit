@@ -646,7 +646,12 @@ fn every_size_pages_through_all_linked_services() {
             let mut seen = Vec::new();
             for _ in 0..n.div_ceil(per_page) {
                 let flat = flat_for(&w, size);
-                let page = services(&flat);
+                let mut page = services(&flat);
+                if size == WidgetSize::XLarge6x4 && n >= 4 {
+                    // 左右對齊的版面逐列排出（左、右、左、右…）；固定順序是先左欄再右欄
+                    let side = |odd: usize| page.iter().copied().skip(odd).step_by(2);
+                    page = side(0).chain(side(1)).collect();
+                }
                 assert!(page.len() <= per_page, "{size:?} {n}: {page:?}");
                 let others = n - page.len();
                 assert_eq!(
