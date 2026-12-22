@@ -26,9 +26,11 @@ preferred_interval_ms = 60000
 [[config]]
 key = "metric_mode"
 label = "大數字顯示"
-description = "選擇以剩餘量或已用量作為主要數字；另一個數值會以小字並列"
+description = "整張卡片的百分比是剩餘量或已用量"
 type = "choice"
 default = "remaining"
+group = "顯示"
+presentation = "segmented"
 
 [[config.options]]
 value = "remaining"
@@ -41,10 +43,11 @@ label = "已用量"
 [[config]]
 key = "active_provider"
 label = "預設顯示的服務"
-description = "2×2 小卡片顯示哪個服務；較大的卡片最多同時顯示 3 個已啟用的服務，不使用此設定"
+description = "用於一次只顯示一個服務的 2×2 卡片；較大的卡片同時顯示所有已啟用的服務"
 type = "choice"
 default = "codex"
-group = "account"
+group = "顯示"
+presentation = "dropdown"
 
 [[config.options]]
 value = "codex"
@@ -69,6 +72,7 @@ description = ""
 type = "bool"
 default = "true"
 group = "account"
+presentation = "account_source"
 
 [[config]]
 key = "show_claude"
@@ -77,6 +81,7 @@ description = ""
 type = "bool"
 default = "true"
 group = "account"
+presentation = "account_source"
 
 [[config]]
 key = "show_gemini"
@@ -84,6 +89,8 @@ label = "顯示 Gemini"
 description = ""
 type = "bool"
 default = "true"
+group = "account"
+presentation = "account_source"
 
 [[config]]
 key = "show_openrouter"
@@ -91,16 +98,109 @@ label = "顯示 OpenRouter"
 description = ""
 type = "bool"
 default = "true"
+group = "account"
+presentation = "account_source"
 
 [[config]]
 key = "sync_interval_min"
-label = "更新間隔（分鐘）"
-description = "向官方網站取得最新用量的間隔，最短 10 分鐘"
-type = "number"
+label = "更新間隔"
+description = "多久向官方網站取得一次最新用量"
+type = "choice"
 default = "15"
-min = 10
-max = 120
-step = 5
+group = "更新"
+presentation = "dropdown"
+
+[[config.options]]
+value = "10"
+label = "10 分鐘"
+
+[[config.options]]
+value = "15"
+label = "15 分鐘"
+
+[[config.options]]
+value = "20"
+label = "20 分鐘"
+
+[[config.options]]
+value = "25"
+label = "25 分鐘"
+
+[[config.options]]
+value = "30"
+label = "30 分鐘"
+
+[[config.options]]
+value = "35"
+label = "35 分鐘"
+
+[[config.options]]
+value = "40"
+label = "40 分鐘"
+
+[[config.options]]
+value = "45"
+label = "45 分鐘"
+
+[[config.options]]
+value = "50"
+label = "50 分鐘"
+
+[[config.options]]
+value = "55"
+label = "55 分鐘"
+
+[[config.options]]
+value = "60"
+label = "1 小時"
+
+[[config.options]]
+value = "65"
+label = "65 分鐘"
+
+[[config.options]]
+value = "70"
+label = "70 分鐘"
+
+[[config.options]]
+value = "75"
+label = "75 分鐘"
+
+[[config.options]]
+value = "80"
+label = "80 分鐘"
+
+[[config.options]]
+value = "85"
+label = "85 分鐘"
+
+[[config.options]]
+value = "90"
+label = "90 分鐘"
+
+[[config.options]]
+value = "95"
+label = "95 分鐘"
+
+[[config.options]]
+value = "100"
+label = "100 分鐘"
+
+[[config.options]]
+value = "105"
+label = "105 分鐘"
+
+[[config.options]]
+value = "110"
+label = "110 分鐘"
+
+[[config.options]]
+value = "115"
+label = "115 分鐘"
+
+[[config.options]]
+value = "120"
+label = "2 小時"
 
 [[actions]]
 id = "next_provider"

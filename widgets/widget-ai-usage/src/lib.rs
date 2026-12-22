@@ -4,10 +4,11 @@
 //! - **只顯示官方數據**：所有百分比與重置時間都來自使用者登入後、由宿主向官方網站
 //!   取得的結果（以 `ai_live_state` 回寫）。小工具不提供任何手動輸入的數值，也不推估重置時間；
 //!   官方沒有回報的欄位一律顯示破折號。
-//! - **未登入就不顯示數字**：卡面改為登入引導與「登入」按鈕。
-//! - **較大的卡片並列多個服務**：4×2 以上一次最多顯示三個服務（有資料者在前、其後依
-//!   設定順序），每個服務各自顯示 5 小時與每週的剩餘量；2×2 維持單一服務聚焦，以標題列
-//!   右側的「›」按鈕切換。
+//! - **未登入就不顯示數字**：卡面只有安靜的一列「尚未登入」與「›」，不以大按鈕打斷桌面。
+//! - **較大的卡片並列所有服務**：有資料的服務佔用主要版面，沒有資料的收成清單列；
+//!   2×2 維持單一服務聚焦，以標題列右側的「›」切換。
+//! - **登入後預覽**：宿主把 `ai_live_state` 的狀態欄寫成 `preview` 時，內容是示意資料，
+//!   卡面與登入後完全相同，且不要求同步、不觸發登入；離開預覽時示意數值全部清除。
 //! - 針對支援官方登入同步的服務（Codex、Claude、Gemini、`OpenRouter`）追蹤官方用量：
 //!   多數服務有 5 小時與每週兩個視窗；`OpenRouter` 只有點數額度一種指標。
 //! - 隱私：小工具本身不接觸帳號密碼、cookie 或權杖；它只會收到狀態、百分比與時間。
@@ -15,8 +16,9 @@
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
 use deskkit_sdk::{
-    ConfigMemory, FlatNodeKind, FlatUiNode, FrameContext, SemanticColor, UiNode, Widget,
-    WidgetSize, host_open_uri,
+    CARD_GAP_COMPACT_DIP, CARD_GAP_DIP, CARD_GAP_TIGHT_DIP, CARD_PADDING_DIP, ConfigMemory,
+    FONT_BODY_MIN_DIP, FONT_SECONDARY_MIN_DIP, FlatNodeKind, FlatUiNode, FrameContext,
+    SemanticColor, UiNode, Widget, WidgetSize, host_open_uri,
 };
 
 /// 可被卡片動作（「切換服務」）改變的設定鍵：只在設定值與上次收到的不同時才套用，
@@ -79,10 +81,10 @@ struct Provider {
     name: &'static str,
     /// 卡面「登入」按鈕的動作 ID
     login_action: &'static str,
-    /// 短時段視窗的卡面標籤（每家服務各自擁有；`OpenRouter` 沒有 5 小時視窗）
-    session_label: &'static str,
-    /// 每週視窗的卡面標籤；該服務沒有每週指標時數值顯示為破折號
-    weekly_label: &'static str,
+    /// 大數字所指的額度，接在服務名稱之後（例：`5 小時`）；`OpenRouter` 只有點數額度
+    session_window: &'static str,
+    /// 官方是否有每週額度與重置時間（`OpenRouter` 只有點數）
+    has_windows: bool,
 }
 
 const PROVIDERS: [Provider; 4] = [
@@ -90,36 +92,33 @@ const PROVIDERS: [Provider; 4] = [
         key: "codex",
         name: "Codex",
         login_action: "login_codex",
-        session_label: "5 小時額度",
-        weekly_label: "每週額度",
+        session_window: "5 小時",
+        has_windows: true,
     },
     Provider {
         key: "claude",
         name: "Claude",
         login_action: "login_claude",
-        session_label: "5 小時額度",
-        weekly_label: "每週額度",
+        session_window: "5 小時",
+        has_windows: true,
     },
     Provider {
         key: "gemini",
         name: "Gemini",
         login_action: "login_gemini",
-        session_label: "5 小時額度",
-        weekly_label: "每週額度",
+        session_window: "5 小時",
+        has_windows: true,
     },
     Provider {
         key: "openrouter",
         name: "OpenRouter",
         login_action: "login_openrouter",
         // `OpenRouter` 沒有時間視窗：指標是帳戶點數的使用比例
-        session_label: "額度",
-        weekly_label: "每週額度",
+        session_window: "點數",
+        has_windows: false,
     },
 ];
 const PROVIDER_COUNT: usize = PROVIDERS.len();
-
-/// 4×2 與更大的卡片並列顯示的服務上限（有資料者在前、其後依設定順序）。
-const MAX_ACCOUNTS: usize = 3;
 
 /// 背景同步的最短 / 預設間隔（分鐘）。
 const MIN_SYNC_INTERVAL_MIN: u16 = 10;
@@ -140,6 +139,8 @@ pub struct AiUsageWidget {
     sync_interval_min: u16,
     /// 宿主回報最近一次登入 / 同步程序失敗
     host_failed: bool,
+    /// 宿主標記目前的 `ai_live_state` 是「登入後預覽」的示意資料
+    preview: bool,
     live: [LiveQuota; PROVIDER_COUNT],
     last_fetch_request_ms: u64,
     config_memory: ConfigMemory,
@@ -155,6 +156,7 @@ impl Default for AiUsageWidget {
             enabled: [true; PROVIDER_COUNT],
             sync_interval_min: DEFAULT_SYNC_INTERVAL_MIN,
             host_failed: false,
+            preview: false,
             live: [LiveQuota::default(); PROVIDER_COUNT],
             last_fetch_request_ms: 0,
             config_memory: ConfigMemory::default(),
@@ -214,13 +216,15 @@ impl AiUsageWidget {
         (0..PROVIDER_COUNT).filter(|idx| self.enabled[*idx])
     }
 
-    /// 4×2 與更大的卡片並列顯示的服務索引：最多 [`MAX_ACCOUNTS`] 個，有資料者在前
-    /// （依固定順序），其餘依設定順序。
-    fn display_indices(&self) -> Vec<usize> {
-        let mut idxs: Vec<usize> = self.enabled_indices().collect();
-        idxs.sort_by_key(|idx| (!matches!(self.shown(*idx), Shown::Data { .. }), *idx));
-        idxs.truncate(MAX_ACCOUNTS);
-        idxs
+    /// 較大卡片上的服務：（有資料者, 沒有資料者），各依固定順序。預覽時只列有示意資料的服務。
+    fn split_indices(&self) -> (Vec<usize>, Vec<usize>) {
+        let (data, mut rest): (Vec<usize>, Vec<usize>) = self
+            .enabled_indices()
+            .partition(|idx| matches!(self.shown(*idx), Shown::Data { .. }));
+        if self.preview && !data.is_empty() {
+            rest.clear();
+        }
+        (data, rest)
     }
 
     /// `idx` 已啟用時回傳它，否則回傳第一個已啟用的服務（都沒有時維持原值）。
@@ -234,6 +238,9 @@ impl AiUsageWidget {
 
     /// 解析宿主回寫的官方同步結果：
     /// `v1|<宿主狀態>|<更新時間>|<服務>,<狀態>,<5h 已用>,<每週已用>,<5h 重置>,<每週重置>|…`。
+    ///
+    /// 宿主狀態為 `preview` 時是「登入後預覽」的示意資料；進出預覽都先清空既有數值，
+    /// 示意數值不會在之後被當成「上次結果」留在真實卡面上，反之亦然。
     fn apply_live_state(&mut self, wire: &str) {
         let mut parts = wire.split('|');
         if parts.next() != Some("v1") {
@@ -241,6 +248,11 @@ impl AiUsageWidget {
         }
         let host_status = parts.next().unwrap_or("");
         self.host_failed = host_status == "failed";
+        let preview = host_status == "preview";
+        if preview != self.preview {
+            self.preview = preview;
+            self.live = [LiveQuota::default(); PROVIDER_COUNT];
+        }
         let _updated_at = parts.next();
         for entry in parts {
             let mut fields = entry.split(',');
@@ -311,15 +323,10 @@ impl AiUsageWidget {
     const fn state_message(shown: Shown) -> (&'static str, &'static str) {
         match shown {
             Shown::Data { .. } => ("", ""),
-            Shown::Syncing => ("同步中…", "正在向官方網站取得用量"),
-            Shown::SignedOut => ("尚未登入", "登入後顯示官方用量與重置時間"),
+            Shown::Syncing => ("同步中…", "正在取得官方用量"),
+            Shown::SignedOut => ("尚未登入", "登入後顯示官方用量"),
             Shown::Failed => ("無法取得用量", "稍後會自動重試"),
         }
-    }
-
-    /// 無法顯示數值時的短提示（用於並列佈局的狀態欄）。
-    const fn state_note(shown: Shown) -> &'static str {
-        Self::state_message(shown).0
     }
 
     /// 依閱讀模式把「已用 %」轉成（大數字, 語意色）；平時強調藍，剩餘低於 20% 轉橘、低於 10% 轉紅。
@@ -344,8 +351,7 @@ impl AiUsageWidget {
 
     /// 卡面上所有百分比共用的指標名稱（預設「剩餘」；設定為已使用時才是「已用」）。
     ///
-    /// 同一張卡只用一種語意：大數字、進度條與列標籤都是同一個指標，不再並列另一個指標
-    /// （「每週額度 · 已用 29%」右端卻是 71% 的寫法會讓人讀錯）。
+    /// 同一張卡只用一種語意：大數字、進度條與每週額度都是同一個指標，不再並列另一個指標。
     const fn metric_word(&self) -> &'static str {
         match self.metric_mode {
             MetricMode::Remaining => "剩餘",
@@ -353,11 +359,9 @@ impl AiUsageWidget {
         }
     }
 
-    /// 進度條／列標籤：視窗名稱接指標名稱（例：`每週額度剩餘`）。
-    ///
-    /// 視窗名稱本身帶「額度」，「5 小時額度剩餘」不會被讀成「還剩 5 小時」。
-    fn metric_label(&self, window: &str) -> String {
-        format!("{window}{}", self.metric_word())
+    /// 每週額度的標籤（`每週剩餘`／`每週已用`）。
+    fn weekly_label(&self) -> String {
+        format!("每週{}", self.metric_word())
     }
 
     /// 焦點大數字 + 緊接其後的指標名稱（13 DIP 次要色，貼齊數字基線，如 `58% 剩餘`）；
@@ -411,13 +415,27 @@ impl AiUsageWidget {
         })
     }
 
+    /// 只有最大單位的倒數（例：`2 小時後重置`），用於 4×2 三欄並列的窄欄。
+    fn short_reset_phrase(reset_s: Option<u64>, timestamp_ms: u64) -> Option<String> {
+        let remain = reset_s?.saturating_sub(timestamp_ms / 1_000);
+        Some(match remain {
+            0 => "即將重置".to_string(),
+            s if s >= 86_400 => format!("{} 天後重置", s / 86_400),
+            s if s >= 3_600 => format!("{} 小時後重置", s / 3_600),
+            s => format!("{} 分鐘後重置", (s / 60).max(1)),
+        })
+    }
+
     /// 沒有官方重置時間時的說明。
     const NO_RESET: &'static str = "重置時間未提供";
 
     /// 上次同步失敗、卡面仍顯示上次結果時的說明。
     const STALE_NOTE: &'static str = "無法更新，為上次結果";
 
-    /// 服務標題文字節點（13 / 600 主色）。
+    /// 窄欄版的 [`Self::STALE_NOTE`]。
+    const STALE_NOTE_SHORT: &'static str = "上次結果";
+
+    /// 服務標題文字節點（13 / 600 次要色）。
     fn title_node(name: &str) -> UiNode {
         UiNode::Text {
             content: name.to_string(),
@@ -451,8 +469,10 @@ impl AiUsageWidget {
         UiNode::Button {
             action_id: "next_provider".to_string(),
             label: String::new(),
-            icon: Some("chevron_right".to_string()),
+            icon: Some("chevron_right:plain".to_string()),
         }
+        .with_size_hint(ROW_BUTTON_DIP)
+        .with_width(ROW_BUTTON_DIP)
     }
 
     /// 是否有兩個以上的服務可切換（2×2 標題列右側才有「›」切換鈕）。
@@ -460,125 +480,42 @@ impl AiUsageWidget {
         self.enabled_indices().count() > 1
     }
 
-    /// 進度條；無數值時為空條、右側顯示破折號。
-    fn bar(label: String, metric: Option<(u8, SemanticColor)>) -> UiNode {
-        match metric {
-            Some((value, color)) => UiNode::ProgressBar {
-                label,
-                ratio: (f32::from(value) / 100.0).clamp(0.0, 1.0),
-                value_text: format!("{value}%"),
-                color,
-            },
-            None => UiNode::ProgressBar {
-                label,
-                ratio: 0.0,
-                value_text: "—".to_string(),
-                color: SemanticColor::Secondary,
-            },
-        }
-    }
-
-    /// 無法顯示數值時的引導區塊：狀態標題、說明，以及對應的動作按鈕（登入 / 重試）。
-    fn state_panel(provider: Provider, shown: Shown, compact: bool) -> Vec<UiNode> {
-        let (title, full_detail) = Self::state_message(shown);
-        // 2×2 的寬度放不下完整說明：改用不會被截斷的短句
-        let detail = match (compact, shown) {
-            (true, Shown::SignedOut) => "登入後顯示官方用量",
-            (true, Shown::Syncing) => "正在取得官方用量",
-            _ => full_detail,
-        };
-        let mut nodes = vec![
-            UiNode::Text {
-                content: title.to_string(),
-                size: if compact { 15.0 } else { 17.0 },
-                weight: 600,
-                color: SemanticColor::Primary,
-                tabular_nums: false,
-                ellipsis: true,
-            },
-            UiNode::caption(detail, 11.0, false),
-            UiNode::Spacer,
-        ];
-        match shown {
-            Shown::SignedOut => nodes.push(UiNode::Button {
-                action_id: provider.login_action.to_string(),
-                label: format!("登入 {}", provider.name),
-                icon: None,
-            }),
-            Shown::Failed => nodes.push(UiNode::Button {
-                action_id: "fetch_now".to_string(),
-                label: "重試".to_string(),
-                icon: None,
-            }),
-            Shown::Data { .. } | Shown::Syncing => {}
-        }
-        nodes
-    }
-
-    /// 並列欄頂部的服務名稱（12 / 600 次要色）。
-    fn provider_name_secondary(name: &str) -> UiNode {
+    /// 卡面說明文字（字重 500）：重置時間用次要色、每週數值用主色，比輔助標註更清楚。
+    fn info(content: impl Into<String>, size: f32, color: SemanticColor) -> UiNode {
         UiNode::Text {
-            content: name.to_string(),
-            size: 12.0,
-            weight: 600,
-            color: SemanticColor::Secondary,
-            tabular_nums: false,
+            content: content.into(),
+            size,
+            weight: 500,
+            color,
+            tabular_nums: true,
             ellipsis: true,
         }
     }
 
-    /// 沒有資料的服務欄：名稱加狀態提示；未登入與失敗的欄底部另有登入或重試按鈕。
-    fn state_column(idx: usize, shown: Shown) -> UiNode {
-        let provider = PROVIDERS[idx];
-        let mut children = vec![
-            Self::provider_name_secondary(provider.name),
-            UiNode::caption(Self::state_note(shown), 11.0, true),
-            UiNode::Spacer,
-        ];
-        match shown {
-            Shown::SignedOut => children.push(UiNode::Button {
-                action_id: provider.login_action.to_string(),
-                label: format!("登入 {}", provider.name),
-                icon: None,
-            }),
-            Shown::Failed => children.push(UiNode::Button {
-                action_id: "fetch_now".to_string(),
-                label: "重試".to_string(),
-                icon: None,
-            }),
-            Shown::Data { .. } | Shown::Syncing => {}
-        }
-        UiNode::VStack {
-            gap: 4.0,
+    /// 「左 …… 右」一列。
+    fn spread_row(left: UiNode, right: UiNode) -> UiNode {
+        UiNode::HStack {
+            gap: CARD_GAP_COMPACT_DIP,
             padding: 0.0,
-            children,
+            children: vec![left, UiNode::Spacer, right],
         }
     }
 
-    /// 沒有啟用任何服務時的卡面。
-    fn empty_card() -> UiNode {
-        UiNode::VStack {
-            gap: 4.0,
-            padding: 16.0,
+    /// 服務名稱與大數字所指的額度（例：`Codex` `5 小時`）。
+    fn provider_title(provider: Provider) -> UiNode {
+        UiNode::HStack {
+            gap: 6.0,
+            padding: 0.0,
             children: vec![
-                Self::title_node(OVERVIEW_TITLE),
-                UiNode::Spacer,
-                UiNode::Text {
-                    content: "未選擇任何服務".to_string(),
-                    size: 15.0,
-                    weight: 600,
-                    color: SemanticColor::Primary,
-                    tabular_nums: false,
-                    ellipsis: true,
-                },
-                UiNode::caption("請在設定中啟用至少一個服務", 11.0, false),
+                Self::title_node(provider.name),
+                UiNode::caption(provider.session_window, FONT_SECONDARY_MIN_DIP, false),
                 UiNode::Spacer,
             ],
         }
     }
 
-    /// 不帶標籤的細進度條（緊貼在大數字下方，與大數字是同一個指標）；沒有數值時不畫。
-    fn hero_bar(metric: Option<(u8, SemanticColor)>) -> Option<UiNode> {
+    /// 不帶標籤的進度條；沒有數值時不畫（空條會被看成剩 0%）。
+    fn plain_bar(metric: Option<(u8, SemanticColor)>) -> Option<UiNode> {
         metric.map(|(value, color)| UiNode::ProgressBar {
             label: String::new(),
             ratio: (f32::from(value) / 100.0).clamp(0.0, 1.0),
@@ -587,253 +524,654 @@ impl AiUsageWidget {
         })
     }
 
-    /// 單行的視窗數值文字（如「每週額度剩餘 71%」）：平時次要色，剩餘偏低時改用警示色；
-    /// 沒有數值時顯示破折號。
-    fn metric_line(&self, window: &str, metric: Option<(u8, SemanticColor)>) -> UiNode {
-        let label = self.metric_label(window);
+    /// 一行每週額度（如 `每週剩餘 71%`）：平時主色，剩餘偏低時改用警示色，沒有數值時為破折號。
+    fn weekly_line(&self, metric: Option<(u8, SemanticColor)>, size: f32) -> UiNode {
+        let label = self.weekly_label();
         match metric {
             Some((value, SemanticColor::Accent)) => {
-                UiNode::caption(format!("{label} {value}%"), 11.0, true)
+                Self::info(format!("{label} {value}%"), size, SemanticColor::Primary)
             }
-            Some((value, status)) => UiNode::Text {
-                content: format!("{label} {value}%"),
-                size: 11.0,
-                weight: 500,
-                color: status,
-                tabular_nums: true,
-                ellipsis: true,
-            },
-            None => UiNode::caption(format!("{label} —"), 11.0, true),
+            Some((value, status)) => Self::info(format!("{label} {value}%"), size, status),
+            None => Self::info(format!("{label} —"), size, SemanticColor::Secondary),
         }
     }
 
-    /// 2×2：單一服務的 5 小時大數字，正下方是同一個 5 小時額度的進度條；
-    /// 每週額度只留底部一行文字（不再畫第二條進度條，以免被誤讀為大數字的進度）。
-    fn render_small(&self, idx: usize, ts: u64) -> UiNode {
-        let provider = PROVIDERS[idx];
-        let shown = self.shown(idx);
-        // 單一服務聚焦佈局：有兩個以上服務時，標題列右側加「›」切換鈕
-        let title = if self.has_switch() {
-            UiNode::HStack {
-                gap: 8.0,
-                padding: 0.0,
-                children: vec![
-                    Self::title_node(provider.name),
-                    UiNode::Spacer,
-                    Self::next_button(),
-                ],
-            }
+    /// 這個服務是否要顯示每週額度與重置時間（官方沒有這些欄位的服務不留破折號）。
+    const fn shows_windows(provider: Provider, quota: &LiveQuota) -> bool {
+        provider.has_windows || quota.weekly_used_pct.is_some()
+    }
+
+    /// 大數字下方的說明：重置倒數；資料過期時改為上次結果的說明。
+    fn session_note(provider: Provider, quota: &LiveQuota, stale: bool, ts: u64) -> String {
+        if stale {
+            Self::STALE_NOTE.to_string()
+        } else if !provider.has_windows && quota.session_reset_s.is_none() {
+            "帳戶點數額度".to_string()
         } else {
-            Self::title_node(provider.name)
-        };
-        let mut children = vec![title];
-        match shown {
-            Shown::Data { quota, stale } => {
-                let reset = if stale {
-                    "無法更新，為上次結果".to_string()
-                } else {
-                    Self::reset_phrase(quota.session_reset_s, ts)
-                        .unwrap_or_else(|| Self::NO_RESET.to_string())
-                };
-                let sess = self.metric(quota.session_used_pct);
-                children.push(self.hero_with_word(sess, 34.0));
-                children.extend(Self::hero_bar(sess));
-                children.extend([
-                    UiNode::caption(provider.session_label, 11.0, true),
-                    UiNode::caption(reset, 11.0, true),
-                    UiNode::Spacer,
-                    self.metric_line(provider.weekly_label, self.metric(quota.weekly_used_pct)),
-                ]);
-            }
-            other => children.extend(Self::state_panel(provider, other, true)),
+            Self::reset_phrase(quota.session_reset_s, ts)
+                .unwrap_or_else(|| Self::NO_RESET.to_string())
         }
-        UiNode::VStack {
-            gap: 0.0,
-            padding: 16.0,
+    }
+
+    fn weekly_note(quota: &LiveQuota, ts: u64) -> String {
+        Self::reset_phrase(quota.weekly_reset_s, ts).unwrap_or_else(|| Self::NO_RESET.to_string())
+    }
+
+    /// 清單列右側的「›」（登入）或重新整理（重試）圖示鈕，平時不畫底色；同步中沒有動作。
+    fn row_action(provider: Provider, shown: Shown) -> Option<UiNode> {
+        let (action_id, icon) = match shown {
+            Shown::SignedOut => (provider.login_action, "chevron_right:plain"),
+            Shown::Failed => ("fetch_now", "refresh:plain"),
+            Shown::Data { .. } | Shown::Syncing => return None,
+        };
+        Some(
+            UiNode::Button {
+                action_id: action_id.to_string(),
+                label: String::new(),
+                icon: Some(icon.to_string()),
+            }
+            .with_size_hint(ROW_BUTTON_DIP)
+            .with_width(ROW_BUTTON_DIP),
+        )
+    }
+
+    /// 沒有資料的服務：一列「名稱 …… 狀態 ›」；`note` 為 `None` 時顯示完整狀態。
+    fn quiet_row(idx: usize, shown: Shown, note: Option<&str>) -> UiNode {
+        let provider = PROVIDERS[idx];
+        let mut children = vec![
+            Self::title_node(provider.name),
+            UiNode::Spacer,
+            UiNode::caption(
+                note.unwrap_or(Self::state_message(shown).0),
+                FONT_SECONDARY_MIN_DIP,
+                false,
+            ),
+        ];
+        children.extend(Self::row_action(provider, shown));
+        UiNode::HStack {
+            gap: CARD_GAP_TIGHT_DIP,
+            padding: 0.0,
             children,
         }
     }
 
-    /// 4×2：最多三個服務並列，每欄是 5 小時大數字、其進度條與一行每週剩餘量；
-    /// 沒有資料的服務得到一個狀態欄。
-    fn render_medium(&self) -> UiNode {
-        let columns: Vec<UiNode> = self
-            .display_indices()
-            .iter()
-            .map(|&idx| self.medium_column(idx))
-            .collect();
+    /// 窄欄版的安靜列：名稱在上、狀態在下，`with_action` 時右側有「›」。
+    fn quiet_block(idx: usize, shown: Shown, with_action: bool) -> UiNode {
+        let provider = PROVIDERS[idx];
+        let text = UiNode::VStack {
+            gap: 1.0,
+            padding: 0.0,
+            children: vec![
+                Self::title_node(provider.name),
+                UiNode::caption(Self::state_message(shown).0, FONT_SECONDARY_MIN_DIP, false),
+            ],
+        };
+        let mut children = vec![text, UiNode::Spacer];
+        if with_action {
+            children.extend(Self::row_action(provider, shown));
+        }
         UiNode::HStack {
-            gap: 8.0,
-            padding: CARD_PADDING,
+            gap: CARD_GAP_TIGHT_DIP,
+            padding: 0.0,
+            children,
+        }
+    }
+
+    /// 沒有資料的服務清單，列與列之間以細分隔線區隔。
+    fn quiet_list(&self, rest: &[usize]) -> Vec<UiNode> {
+        separated(
+            rest.iter()
+                .map(|&idx| Self::quiet_row(idx, self.shown(idx), None))
+                .collect(),
+        )
+    }
+
+    fn headline(content: &str, size: f32) -> UiNode {
+        UiNode::Text {
+            content: content.to_string(),
+            size,
+            weight: 600,
+            color: SemanticColor::Primary,
+            tabular_nums: false,
+            ellipsis: true,
+        }
+    }
+
+    /// 沒有啟用任何服務時的卡面。
+    fn empty_card() -> UiNode {
+        UiNode::VStack {
+            gap: CARD_GAP_TIGHT_DIP,
+            padding: CARD_PADDING_DIP,
+            children: vec![
+                Self::title_node(OVERVIEW_TITLE),
+                UiNode::Spacer,
+                Self::headline("未選擇任何服務", 15.0),
+                UiNode::caption("請在設定中啟用服務", FONT_SECONDARY_MIN_DIP, false),
+                UiNode::Spacer,
+            ],
+        }
+    }
+
+    /// 所有服務都沒有資料時的整體狀態：有服務尚未登入時以登入引導為主，其次是取得失敗。
+    fn overall_state(&self, rest: &[usize]) -> Shown {
+        let any = |wanted: Shown| rest.iter().any(|&idx| self.shown(idx) == wanted);
+        if any(Shown::SignedOut) {
+            Shown::SignedOut
+        } else if any(Shown::Failed) {
+            Shown::Failed
+        } else {
+            Shown::Syncing
+        }
+    }
+
+    /// 較大的卡片上沒有任何服務有資料：狀態標題與說明，加上每個服務一列。
+    fn render_no_data(&self, rest: &[usize], size: WidgetSize) -> UiNode {
+        let (title, detail) = Self::state_message(self.overall_state(rest));
+        let rows = separated(
+            rest.iter()
+                .map(|&idx| {
+                    let shown = self.shown(idx);
+                    let note = match shown {
+                        Shown::SignedOut => Some("登入"),
+                        Shown::Failed => Some("重試"),
+                        Shown::Data { .. } | Shown::Syncing => None,
+                    };
+                    Self::quiet_row(idx, shown, note)
+                })
+                .collect(),
+        );
+        let (title_size, detail_size) = if size == WidgetSize::Medium4x2 {
+            (15.0, FONT_SECONDARY_MIN_DIP)
+        } else {
+            (20.0, FONT_BODY_MIN_DIP)
+        };
+        let intro = vec![
+            Self::title_node(OVERVIEW_TITLE),
+            UiNode::Spacer,
+            Self::headline(title, title_size),
+            UiNode::caption(detail, detail_size, false),
+            UiNode::Spacer,
+        ];
+        if size == WidgetSize::Large4x4 {
+            let mut children = intro;
+            children.push(UiNode::divider());
+            children.extend(rows);
+            return UiNode::VStack {
+                gap: CARD_GAP_COMPACT_DIP,
+                padding: CARD_PADDING_DIP,
+                children,
+            };
+        }
+        let stack = |gap: f32, children: Vec<UiNode>| {
+            UiNode::VStack {
+                gap,
+                padding: 0.0,
+                children,
+            }
+            .with_flex_share(1.0)
+        };
+        let mut list = vec![UiNode::Spacer];
+        list.extend(rows);
+        list.push(UiNode::Spacer);
+        let row_gap = if size == WidgetSize::Medium4x2 {
+            2.0
+        } else {
+            CARD_GAP_DIP
+        };
+        UiNode::HStack {
+            gap: COLUMN_GAP,
+            padding: CARD_PADDING_DIP,
+            children: vec![stack(CARD_GAP_TIGHT_DIP, intro), stack(row_gap, list)],
+        }
+    }
+
+    /// 2×2：單一服務的大數字、進度條與重置倒數，底部一行每週額度。
+    fn render_small(&self, idx: usize, ts: u64) -> UiNode {
+        let provider = PROVIDERS[idx];
+        let shown = self.shown(idx);
+        let mut title = vec![Self::title_node(provider.name)];
+        if matches!(shown, Shown::Data { .. }) && provider.has_windows {
+            title.push(UiNode::caption(
+                provider.session_window,
+                FONT_SECONDARY_MIN_DIP,
+                false,
+            ));
+        }
+        title.push(UiNode::Spacer);
+        if self.has_switch() {
+            title.push(Self::next_button());
+        }
+        let mut children = vec![UiNode::HStack {
+            gap: CARD_GAP_TIGHT_DIP,
+            padding: 0.0,
+            children: title,
+        }];
+        match shown {
+            Shown::Data { quota, stale } => {
+                let sess = self.metric(quota.session_used_pct);
+                children.push(self.hero_with_word(sess, 32.0));
+                children.extend(Self::plain_bar(sess));
+                children.push(Self::info(
+                    Self::session_note(provider, &quota, stale, ts),
+                    FONT_SECONDARY_MIN_DIP,
+                    SemanticColor::Secondary,
+                ));
+                children.push(UiNode::Spacer);
+                if Self::shows_windows(provider, &quota) {
+                    children.push(
+                        self.weekly_line(
+                            self.metric(quota.weekly_used_pct),
+                            FONT_SECONDARY_MIN_DIP,
+                        ),
+                    );
+                }
+            }
+            other => {
+                let (headline, detail) = Self::state_message(other);
+                children.extend([
+                    UiNode::Spacer,
+                    Self::headline(headline, 15.0),
+                    UiNode::caption(detail, FONT_SECONDARY_MIN_DIP, false),
+                    UiNode::Spacer,
+                ]);
+                let button = match other {
+                    Shown::SignedOut => Some((provider.login_action, "登入")),
+                    Shown::Failed => Some(("fetch_now", "重試")),
+                    Shown::Data { .. } | Shown::Syncing => None,
+                };
+                children.extend(button.map(|(action_id, label)| UiNode::Button {
+                    action_id: action_id.to_string(),
+                    label: label.to_string(),
+                    icon: None,
+                }));
+            }
+        }
+        UiNode::VStack {
+            gap: 1.0,
+            padding: CARD_PADDING_DIP,
+            children,
+        }
+    }
+
+    /// 4×2：最多三欄等寬。有資料的服務各佔一欄，其餘服務收在最後一欄的安靜清單；
+    /// 四個服務都有資料時改為四列表格。
+    fn render_medium(&self, data: &[usize], rest: &[usize], ts: u64) -> UiNode {
+        if data.len() > 3 {
+            return UiNode::VStack {
+                gap: 0.0,
+                padding: CARD_PADDING_DIP,
+                children: spread(data.iter().map(|&idx| self.table_row(idx)).collect()),
+            };
+        }
+        let with_rest = data.len() < 3 && !rest.is_empty();
+        let narrow = data.len() + usize::from(with_rest) > 2;
+        let mut columns: Vec<UiNode> = data
+            .iter()
+            .map(|&idx| self.medium_column(idx, narrow, ts).with_flex_share(1.0))
+            .collect();
+        if with_rest {
+            let rows = rest
+                .iter()
+                .map(|&idx| Self::quiet_block(idx, self.shown(idx), !narrow))
+                .collect();
+            columns.push(
+                UiNode::VStack {
+                    gap: 0.0,
+                    padding: 0.0,
+                    children: spread(rows),
+                }
+                .with_flex_share(1.0),
+            );
+        }
+        UiNode::HStack {
+            gap: if narrow { CARD_GAP_DIP } else { COLUMN_GAP },
+            padding: CARD_PADDING_DIP,
             children: columns,
         }
     }
 
-    /// 4×2 單一服務欄：名稱、5 小時大數字與其進度條、每週剩餘量一行；
-    /// 資料過期時多一行說明這是上次結果。
-    fn medium_column(&self, idx: usize) -> UiNode {
+    /// 4×2 單一服務欄：名稱、大數字、進度條與重置倒數，底部一行每週額度。
+    fn medium_column(&self, idx: usize, narrow: bool, ts: u64) -> UiNode {
         let provider = PROVIDERS[idx];
-        match self.shown(idx) {
-            Shown::Data { quota, stale } => {
-                let sess = self.metric(quota.session_used_pct);
-                let week = self.metric(quota.weekly_used_pct);
-                let mut children = vec![
-                    Self::provider_name_secondary(provider.name),
-                    self.hero_with_word(sess, MEDIUM_HERO_SIZE),
-                ];
-                children.extend(Self::hero_bar(sess));
-                children.push(self.metric_line("每週", week));
-                if stale {
-                    children.push(UiNode::caption(Self::STALE_NOTE, 11.0, true));
-                }
-                UiNode::VStack {
-                    gap: 3.0,
-                    padding: 0.0,
-                    children,
-                }
-            }
-            other => Self::state_column(idx, other),
+        let Shown::Data { quota, stale } = self.shown(idx) else {
+            return Self::quiet_block(idx, self.shown(idx), true);
+        };
+        let sess = self.metric(quota.session_used_pct);
+        let title = if narrow && !provider.has_windows {
+            Self::title_node(provider.name)
+        } else {
+            Self::provider_title(provider)
+        };
+        // 窄欄放不下「100% 剩餘」：只留數字，每週一行仍寫明是剩餘或已用
+        let hero = if narrow && sess.is_some_and(|(value, _)| value == 100) {
+            Self::hero_node(sess, MEDIUM_HERO_SIZE)
+        } else {
+            self.hero_with_word(sess, MEDIUM_HERO_SIZE)
+        };
+        let note = if !narrow {
+            Self::session_note(provider, &quota, stale, ts)
+        } else if stale {
+            Self::STALE_NOTE_SHORT.to_string()
+        } else if provider.has_windows {
+            Self::short_reset_phrase(quota.session_reset_s, ts)
+                .unwrap_or_else(|| "重置時間 —".to_string())
+        } else {
+            "帳戶點數".to_string()
+        };
+        let mut children = vec![title, UiNode::Spacer, hero];
+        children.extend(Self::plain_bar(sess));
+        children.push(Self::info(
+            note,
+            FONT_SECONDARY_MIN_DIP,
+            SemanticColor::Secondary,
+        ));
+        children.push(UiNode::Spacer);
+        if Self::shows_windows(provider, &quota) {
+            children
+                .push(self.weekly_line(self.metric(quota.weekly_used_pct), FONT_SECONDARY_MIN_DIP));
+        }
+        UiNode::VStack {
+            gap: 1.0,
+            padding: 0.0,
+            children,
         }
     }
 
-    /// 4×4：最多三個服務垂直堆疊，每組是兩個視窗的完整資訊；
-    /// 各組只取內容高度，剩餘高度由組間的彈性間隔吸收。
-    fn render_large(&self, ts: u64) -> UiNode {
-        let groups: Vec<UiNode> = self
-            .display_indices()
-            .iter()
-            .map(|&idx| self.large_group(idx, ts))
-            .collect();
+    /// 4×2 四個服務都有資料時的一列：名稱、進度條、百分比、每週額度。
+    fn table_row(&self, idx: usize) -> UiNode {
+        let provider = PROVIDERS[idx];
+        let quota = self.live[idx];
+        let sess = self.metric(quota.session_used_pct);
+        let (text, color) = match sess {
+            Some((value, SemanticColor::Accent)) => (format!("{value}%"), SemanticColor::Primary),
+            Some((value, status)) => (format!("{value}%"), status),
+            None => ("—".to_string(), SemanticColor::Secondary),
+        };
+        let weekly = match quota.weekly_used_pct {
+            _ if !Self::shows_windows(provider, &quota) => "點數".to_string(),
+            Some(used) => format!("每週 {}%", self.display_metric(used).0),
+            None => "每週 —".to_string(),
+        };
+        // 沒有數值時留空，欄位仍對齊
+        let bar = Self::plain_bar(sess).unwrap_or_else(|| UiNode::VStack {
+            gap: 0.0,
+            padding: 0.0,
+            children: vec![UiNode::Spacer],
+        });
+        UiNode::HStack {
+            gap: 10.0,
+            padding: 0.0,
+            children: vec![
+                Self::title_node(provider.name).with_width(74.0),
+                bar.with_flex_share(1.0),
+                Self::info(text, FONT_BODY_MIN_DIP, color).with_width(38.0),
+                Self::info(weekly, FONT_SECONDARY_MIN_DIP, SemanticColor::Secondary)
+                    .with_width(62.0),
+            ],
+        }
+    }
+
+    /// 4×4：只啟用一個服務時用完整的直欄；其餘情況各服務一組上下堆疊
+    /// （數量越多每組越精簡），沒有資料的服務在底部各佔一列。
+    fn render_large(&self, data: &[usize], rest: &[usize], ts: u64) -> UiNode {
+        let mut children = match data {
+            [only] if rest.is_empty() => vec![self.tall_column(*only, 48.0, ts)],
+            [only] => vec![self.group(*only, Density::Roomy, ts)],
+            _ => {
+                let density = match data.len() {
+                    0..=2 => Density::Full,
+                    3 if rest.is_empty() => Density::WeeklyLine,
+                    _ => Density::Compact,
+                };
+                separated(
+                    data.iter()
+                        .map(|&idx| self.group(idx, density, ts))
+                        .collect(),
+                )
+            }
+        };
+        if !rest.is_empty() {
+            children.push(UiNode::divider());
+            children.extend(self.quiet_list(rest));
+        }
+        // 組與分隔線之間均分剩餘高度
         UiNode::VStack {
             gap: 0.0,
-            padding: CARD_PADDING,
-            children: vec![UiNode::VStack {
+            padding: CARD_PADDING_DIP,
+            children: spread(children),
+        }
+    }
+
+    /// 橫排版面的服務組：標題列右側是重置倒數、大數字，之後依密度顯示每週額度。
+    fn group(&self, idx: usize, density: Density, ts: u64) -> UiNode {
+        let provider = PROVIDERS[idx];
+        let Shown::Data { quota, stale } = self.shown(idx) else {
+            return Self::quiet_row(idx, self.shown(idx), None);
+        };
+        let sess = self.metric(quota.session_used_pct);
+        let week = self.metric(quota.weekly_used_pct);
+        let windows = Self::shows_windows(provider, &quota);
+        let note = Self::info(
+            Self::session_note(provider, &quota, stale, ts),
+            FONT_SECONDARY_MIN_DIP,
+            SemanticColor::Secondary,
+        );
+        let mut header = vec![Self::title_node(provider.name)];
+        if provider.has_windows {
+            header.push(UiNode::caption(
+                provider.session_window,
+                FONT_SECONDARY_MIN_DIP,
+                false,
+            ));
+        }
+        header.extend([UiNode::Spacer, note]);
+        let hero_size = match density {
+            Density::Roomy => 40.0,
+            Density::Full => 28.0,
+            Density::WeeklyLine => 24.0,
+            Density::Compact => 22.0,
+        };
+        let hero = if density == Density::Compact && windows {
+            Self::spread_row(
+                self.hero_with_word(sess, hero_size),
+                self.weekly_line(week, FONT_SECONDARY_MIN_DIP),
+            )
+        } else {
+            self.hero_with_word(sess, hero_size)
+        };
+        let mut children = vec![
+            UiNode::HStack {
+                gap: 6.0,
+                padding: 0.0,
+                children: header,
+            },
+            hero,
+        ];
+        children.extend(Self::plain_bar(sess));
+        if windows && density != Density::Compact {
+            children.push(Self::spread_row(
+                self.weekly_line(week, FONT_SECONDARY_MIN_DIP),
+                Self::info(
+                    Self::weekly_note(&quota, ts),
+                    FONT_SECONDARY_MIN_DIP,
+                    SemanticColor::Secondary,
+                ),
+            ));
+            if matches!(density, Density::Roomy | Density::Full) {
+                children.extend(Self::plain_bar(week));
+            }
+        }
+        UiNode::VStack {
+            gap: 0.0,
+            padding: 0.0,
+            children,
+        }
+    }
+
+    /// 6×4：三格以內為等高直欄（沒有資料的服務合為一格清單），四格時排成 2×2。
+    fn render_xlarge(&self, data: &[usize], rest: &[usize], ts: u64) -> UiNode {
+        let cells = data.len() + usize::from(!rest.is_empty());
+        if cells <= 3 {
+            let hero = if cells <= 2 { 48.0 } else { 36.0 };
+            let mut children = Vec::with_capacity(5);
+            for &idx in data {
+                if !children.is_empty() {
+                    children.push(UiNode::v_divider());
+                }
+                children.push(self.tall_column(idx, hero, ts).with_flex_share(1.0));
+            }
+            if !rest.is_empty() {
+                children.push(UiNode::v_divider());
+                // 列與分隔線之間均分剩餘高度，清單填滿整欄
+                let mut list = vec![Self::title_node("其他服務"), UiNode::Spacer];
+                list.extend(spread(separated(
+                    rest.iter()
+                        .map(|&idx| Self::quiet_block(idx, self.shown(idx), true))
+                        .collect(),
+                )));
+                list.push(UiNode::Spacer);
+                children.push(
+                    UiNode::VStack {
+                        gap: 0.0,
+                        padding: 0.0,
+                        children: list,
+                    }
+                    .with_flex_share(1.0),
+                );
+            }
+            return UiNode::HStack {
+                gap: if cells <= 2 { COLUMN_GAP } else { 14.0 },
+                padding: CARD_PADDING_DIP,
+                children,
+            };
+        }
+        let mut quadrants: Vec<UiNode> = data
+            .iter()
+            .map(|&idx| self.group(idx, Density::Roomy, ts))
+            .collect();
+        if !rest.is_empty() {
+            quadrants.push(UiNode::VStack {
+                gap: CARD_GAP_COMPACT_DIP,
+                padding: 0.0,
+                children: self.quiet_list(rest),
+            });
+        }
+        let mut rows = Vec::with_capacity(3);
+        let mut cells = quadrants.into_iter();
+        while let Some(left) = cells.next() {
+            if !rows.is_empty() {
+                rows.push(UiNode::divider());
+            }
+            let right = cells.next().unwrap_or(UiNode::VStack {
                 gap: 0.0,
                 padding: 0.0,
-                children: spread_groups(groups),
-            }],
+                children: Vec::new(),
+            });
+            rows.push(UiNode::HStack {
+                gap: COLUMN_GAP,
+                padding: 0.0,
+                children: vec![
+                    left.with_flex_share(1.0),
+                    UiNode::v_divider(),
+                    right.with_flex_share(1.0),
+                ],
+            });
+        }
+        UiNode::VStack {
+            gap: CARD_GAP_DIP,
+            padding: CARD_PADDING_DIP,
+            children: rows,
         }
     }
 
-    /// 4×4 單一服務組：大數字與名稱、重置倒數、5 小時進度條、
-    /// 每週進度條與每週重置倒數。
-    fn large_group(&self, idx: usize, ts: u64) -> UiNode {
+    /// 單一服務的完整直欄：上半是短時段額度，下半是每週額度，各有進度條與重置倒數。
+    fn tall_column(&self, idx: usize, hero_size: f32, ts: u64) -> UiNode {
         let provider = PROVIDERS[idx];
-        match self.shown(idx) {
-            Shown::Data { quota, stale } => {
-                let sess = self.metric(quota.session_used_pct);
-                let week = self.metric(quota.weekly_used_pct);
-                let session_reset = if stale {
-                    Self::STALE_NOTE.to_string()
-                } else {
-                    Self::reset_phrase(quota.session_reset_s, ts)
-                        .unwrap_or_else(|| Self::NO_RESET.to_string())
-                };
-                let weekly_reset = Self::reset_phrase(quota.weekly_reset_s, ts)
-                    .unwrap_or_else(|| Self::NO_RESET.to_string());
-                let mut children = vec![UiNode::HStack {
-                    gap: 12.0,
-                    padding: 0.0,
-                    children: vec![
-                        // 大數字只佔內容寬度；右側的名稱與重置倒數取得其餘寬度
-                        self.hero_with_word(sess, LARGE_HERO_SIZE),
-                        UiNode::VStack {
-                            gap: 1.0,
-                            padding: 0.0,
-                            children: vec![
-                                Self::title_node(provider.name),
-                                UiNode::caption(session_reset, 11.0, true),
-                            ],
-                        },
-                        UiNode::Spacer,
-                    ],
-                }];
-                children.extend(Self::hero_bar(sess));
-                children.push(Self::bar(self.metric_label(provider.weekly_label), week));
-                children.push(UiNode::caption(weekly_reset, 11.0, true));
-                UiNode::VStack {
-                    gap: 2.0,
-                    padding: 0.0,
-                    children,
-                }
-            }
-            other => Self::state_column(idx, other),
+        let Shown::Data { quota, stale } = self.shown(idx) else {
+            return Self::quiet_block(idx, self.shown(idx), true);
+        };
+        let sess = self.metric(quota.session_used_pct);
+        let week = self.metric(quota.weekly_used_pct);
+        let mut children = vec![
+            Self::provider_title(provider),
+            UiNode::Spacer,
+            self.hero_with_word(sess, hero_size),
+        ];
+        children.extend(Self::plain_bar(sess));
+        children.push(Self::info(
+            Self::session_note(provider, &quota, stale, ts),
+            FONT_BODY_MIN_DIP,
+            SemanticColor::Secondary,
+        ));
+        children.push(UiNode::Spacer);
+        if Self::shows_windows(provider, &quota) {
+            children.push(UiNode::caption("每週", FONT_SECONDARY_MIN_DIP, false));
+            children.push(self.hero_with_word(week, WEEKLY_HERO_SIZE));
+            children.extend(Self::plain_bar(week));
+            children.push(Self::info(
+                Self::weekly_note(&quota, ts),
+                FONT_BODY_MIN_DIP,
+                SemanticColor::Secondary,
+            ));
         }
-    }
-
-    /// 6×4：最多三個服務各佔一直欄，每欄有兩個視窗的完整資訊與重置倒數。
-    fn render_xlarge(&self, ts: u64) -> UiNode {
-        let columns: Vec<UiNode> = self
-            .display_indices()
-            .iter()
-            .map(|&idx| self.xlarge_column(idx, ts))
-            .collect();
-        UiNode::HStack {
-            gap: 8.0,
-            padding: CARD_PADDING,
-            children: columns,
-        }
-    }
-
-    /// 6×4 單一服務欄：名稱、大數字、兩個視窗的重置倒數與進度條。
-    fn xlarge_column(&self, idx: usize, ts: u64) -> UiNode {
-        let provider = PROVIDERS[idx];
-        match self.shown(idx) {
-            Shown::Data { quota, stale } => {
-                let sess = self.metric(quota.session_used_pct);
-                let week = self.metric(quota.weekly_used_pct);
-                let session_reset = if stale {
-                    Self::STALE_NOTE.to_string()
-                } else {
-                    Self::reset_phrase(quota.session_reset_s, ts)
-                        .unwrap_or_else(|| Self::NO_RESET.to_string())
-                };
-                let weekly_reset = Self::reset_phrase(quota.weekly_reset_s, ts).map_or_else(
-                    || Self::NO_RESET.to_string(),
-                    |p| format!("{} {p}", provider.weekly_label),
-                );
-                let mut children = vec![
-                    Self::provider_name_secondary(provider.name),
-                    self.hero_with_word(sess, XLARGE_HERO_SIZE),
-                    UiNode::caption(session_reset, 11.0, true),
-                    Self::bar(self.metric_label(provider.session_label), sess),
-                ];
-                children.push(Self::bar(self.metric_label(provider.weekly_label), week));
-                children.push(UiNode::caption(weekly_reset, 11.0, true));
-                UiNode::VStack {
-                    gap: 3.0,
-                    padding: 0.0,
-                    children,
-                }
-            }
-            other => Self::state_column(idx, other),
+        UiNode::VStack {
+            gap: 2.0,
+            padding: 0.0,
+            children,
         }
     }
 
     fn request_fetch(&mut self) {
+        if self.preview {
+            return;
+        }
         self.last_fetch_request_ms = self.last_timestamp_ms.max(1);
         let _ = host_open_uri("deskkit-action://ai/fetch");
     }
 }
 
-/// 在各組之後各插入一個彈性間隔（`[組, 間隔, 組, 間隔, …]`）：剩餘高度平均分到
-/// 各組之間與最後一組下方。
-fn spread_groups(groups: Vec<UiNode>) -> Vec<UiNode> {
-    let mut out = Vec::with_capacity(groups.len() * 2);
-    for group in groups {
-        out.push(group);
-        out.push(UiNode::Spacer);
+/// 服務組的精簡程度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Density {
+    /// 同 [`Density::Full`]，大數字更大
+    Roomy,
+    /// 每週額度有自己的進度條
+    Full,
+    /// 每週額度只有一行文字與重置倒數
+    WeeklyLine,
+    /// 每週額度與大數字同列
+    Compact,
+}
+
+/// 在各節點之間插入彈性間隔：首尾貼齊上下緣，剩餘高度平均分到各節點之間。
+fn spread(nodes: Vec<UiNode>) -> Vec<UiNode> {
+    intersperse(nodes, || UiNode::Spacer)
+}
+
+/// 在各節點之間插入細分隔線。
+fn separated(nodes: Vec<UiNode>) -> Vec<UiNode> {
+    intersperse(nodes, UiNode::divider)
+}
+
+fn intersperse(nodes: Vec<UiNode>, separator: impl Fn() -> UiNode) -> Vec<UiNode> {
+    let mut out = Vec::with_capacity(nodes.len() * 2);
+    for node in nodes {
+        if !out.is_empty() {
+            out.push(separator());
+        }
+        out.push(node);
     }
     out
 }
-/// 卡片內距 (DIP)：內容落在左上 16 DIP 內距處。
-const CARD_PADDING: f32 = 16.0;
+
+/// 並列兩欄之間的距離 (DIP)。
+const COLUMN_GAP: f32 = 20.0;
+/// 清單列與標題列圖示鈕的高度 (DIP)。
+const ROW_BUTTON_DIP: f32 = 24.0;
+/// 直欄下半每週額度的字級 (DIP)。
+const WEEKLY_HERO_SIZE: f32 = 24.0;
 /// 4×2 並列欄大數字字級 (DIP)。
 const MEDIUM_HERO_SIZE: f32 = 28.0;
-/// 4×4 堆疊組大數字字級 (DIP)。
-const LARGE_HERO_SIZE: f32 = 28.0;
-/// 6×4 並列欄大數字字級 (DIP)。
-const XLARGE_HERO_SIZE: f32 = 36.0;
 /// 大數字後指標名稱（「剩餘」／「已用」）的字級 (DIP)。
 const METRIC_WORD_SIZE: f32 = 13.0;
 
@@ -862,7 +1200,7 @@ impl Widget for AiUsageWidget {
 
     fn on_wakeup(&mut self, timestamp_ms: u64) -> bool {
         self.last_timestamp_ms = timestamp_ms;
-        if self.enabled_indices().next().is_some() {
+        if !self.preview && self.enabled_indices().next().is_some() {
             let interval_ms = u64::from(self.sync_interval_min.max(MIN_SYNC_INTERVAL_MIN)) * 60_000;
             if self.last_fetch_request_ms == 0
                 || timestamp_ms.saturating_sub(self.last_fetch_request_ms) >= interval_ms
@@ -890,6 +1228,10 @@ impl Widget for AiUsageWidget {
     }
 
     fn on_action(&mut self, action_id: &str) -> bool {
+        // 登入後預覽只是示意：不開啟登入頁、不登出、不同步
+        if self.preview && action_id != "next_provider" {
+            return false;
+        }
         match action_id {
             "next_provider" => {
                 let next = (1..=PROVIDER_COUNT)
@@ -931,22 +1273,28 @@ impl Widget for AiUsageWidget {
         }
     }
 
-    /// 4×4 主體直欄內的服務組只取內容高度（不均分剩餘高度），組間剩餘空間由
-    /// 彈性間隔吸收（見 [`spread_groups`]）。6×4 的並列欄保持等寬伸展，不受影響。
+    /// 只有彈性間隔與並列多欄的橫列會伸展：文字列與服務組一律只取內容高度，
+    /// 剩餘高度全部留給 [`UiNode::Spacer`]。
     fn on_render_flat(&self, ctx: &FrameContext) -> Vec<FlatUiNode> {
         let mut flat = self.on_render(ctx).to_flat_nodes();
-        if ctx.size == WidgetSize::Large4x4 {
-            // 主體直欄為根直欄的唯一子節點
-            let root = flat.first().map(|n| n.id);
-            let body = flat
-                .iter()
-                .find(|n| root.is_some() && n.parent == root)
-                .map(|n| n.id);
-            for group in flat.iter_mut().filter(|n| {
-                body.is_some() && n.parent == body && matches!(n.kind, FlatNodeKind::VStack)
-            }) {
-                group.style.flex_grow = 0.0;
-            }
+        let is_stack = |id: Option<u32>| {
+            flat.iter()
+                .any(|n| Some(n.id) == id && matches!(n.kind, FlatNodeKind::VStack))
+        };
+        let fixed: Vec<u32> = flat
+            .iter()
+            .filter(|n| match n.kind {
+                FlatNodeKind::VStack => is_stack(n.parent),
+                FlatNodeKind::HStack => flat.iter().any(|c| {
+                    c.parent == Some(n.id)
+                        && matches!(c.kind, FlatNodeKind::Text { .. } | FlatNodeKind::Spacer)
+                }),
+                _ => false,
+            })
+            .map(|n| n.id)
+            .collect();
+        for node in flat.iter_mut().filter(|n| fixed.contains(&n.id)) {
+            node.style.flex_grow = 0.0;
         }
         flat
     }
@@ -960,12 +1308,23 @@ impl Widget for AiUsageWidget {
         if self.enabled_indices().next().is_none() {
             return Self::empty_card();
         }
-        let active = self.nearest_enabled(self.active_idx);
+        let (data, rest) = self.split_indices();
+        if ctx.size == WidgetSize::Small2x2 {
+            let active = self.nearest_enabled(self.active_idx);
+            // 預覽沒有提供這個服務的示意資料時，改顯示第一個有資料的服務
+            let idx = match data.first() {
+                Some(&first) if self.preview && !data.contains(&active) => first,
+                _ => active,
+            };
+            return self.render_small(idx, ts);
+        }
+        if data.is_empty() {
+            return self.render_no_data(&rest, ctx.size);
+        }
         match ctx.size {
-            WidgetSize::Small2x2 => self.render_small(active, ts),
-            WidgetSize::Medium4x2 => self.render_medium(),
-            WidgetSize::Large4x4 => self.render_large(ts),
-            WidgetSize::XLarge6x4 => self.render_xlarge(ts),
+            WidgetSize::Small2x2 | WidgetSize::Medium4x2 => self.render_medium(&data, &rest, ts),
+            WidgetSize::Large4x4 => self.render_large(&data, &rest, ts),
+            WidgetSize::XLarge6x4 => self.render_xlarge(&data, &rest, ts),
         }
     }
 }
@@ -1134,10 +1493,14 @@ mod tests {
         for size in ALL_SIZES {
             let flat = flat_for(&w, size);
             assert!(has_text(&flat, "尚未登入"), "{size:?}");
+            // 2×2 是一顆「登入」鈕；較大的卡片每個服務一列，右側只有不畫底色的「›」
+            let label = if size == WidgetSize::Small2x2 {
+                "登入"
+            } else {
+                ""
+            };
             assert!(
-                buttons(&flat)
-                    .iter()
-                    .any(|(action, label)| action == "login_codex" && label == "登入 Codex"),
+                buttons(&flat).contains(&("login_codex".to_string(), label.to_string())),
                 "{size:?}: {:?}",
                 buttons(&flat)
             );
@@ -1149,7 +1512,7 @@ mod tests {
         assert!(
             buttons(&flat)
                 .iter()
-                .any(|(action, label)| action == "login_claude" && label == "登入 Claude")
+                .any(|(action, label)| action == "login_claude" && label == "登入")
         );
     }
 
@@ -1159,29 +1522,30 @@ mod tests {
         assert!(w.on_init(&signed_in_codex()).is_ok());
         let _ = w.on_wakeup(NOW_MS);
 
-        // 4×2：三個服務並列；Codex 欄是大數字「58% 剩餘」、進度條與每週剩餘一行；
-        // 未登入的 Claude 與同步中的 Gemini 欄只有狀態文字
+        // 4×2：Codex 欄是大數字「58% 剩餘」、進度條、重置倒數與每週剩餘一行；
+        // 未登入的 Claude 與同步中的服務在右欄只有狀態文字
         let flat = flat_for(&w, WidgetSize::Medium4x2);
         assert_hero_word(&flat, "58%", "剩餘");
-        for name in ["Codex", "Claude", "Gemini"] {
+        for name in ["Codex", "Claude", "Gemini", "OpenRouter"] {
             assert!(has_text(&flat, name), "{name}");
         }
         assert!(has_text(&flat, "每週剩餘 71%"));
+        assert!(has_text(&flat, "2 小時 06 分後重置"));
         let b = bars(&flat);
         assert_eq!(b.len(), 1, "{b:?}");
         assert!(b[0].0.is_empty() && b[0].2 == SemanticColor::Accent);
         assert!(has_text(&flat, "尚未登入"));
         assert!(has_text(&flat, "同步中…"));
-        assert!(buttons(&flat).contains(&("login_claude".to_string(), "登入 Claude".to_string())));
+        assert!(buttons(&flat).contains(&("login_claude".to_string(), String::new())));
         // 4×2 以上是並列／堆疊版面，沒有切換鈕
         assert!(buttons(&flat).iter().all(|(a, _)| a != "next_provider"));
 
         // 2×2：大數字正下方是 5 小時額度自己的進度條（58%），每週額度只剩一行文字
         let small = flat_for(&w, WidgetSize::Small2x2);
         assert_hero_word(&small, "58%", "剩餘");
-        assert!(has_text(&small, "5 小時額度"));
+        assert!(has_text(&small, "5 小時"));
         assert!(has_text(&small, "2 小時 06 分後重置"));
-        assert!(has_text(&small, "每週額度剩餘 71%"));
+        assert!(has_text(&small, "每週剩餘 71%"));
         let small_bars: Vec<(String, f32)> = small
             .iter()
             .filter_map(|n| match &n.kind {
@@ -1214,12 +1578,12 @@ mod tests {
         assert!(has_text(&large, "Codex"));
         assert!(has_text(&large, "2 小時 06 分後重置"));
         assert!(has_text(&large, "3 天 11 小時後重置"));
+        assert!(has_text(&large, "每週剩餘 71%"));
         assert!(large.iter().any(|n| matches!(
             &n.kind,
-            FlatNodeKind::ProgressBar { label, value_text, ratio, .. }
-                if label == "每週額度剩餘" && value_text == "71%" && (ratio - 0.71).abs() < 1e-4
+            FlatNodeKind::ProgressBar { ratio, .. } if (ratio - 0.71).abs() < 1e-4
         )));
-        // 其他服務（Claude 未登入）以狀態欄呈現
+        // 其他服務（Claude 未登入）各佔一列
         assert!(has_text(&large, "Claude"));
         assert!(has_text(&large, "尚未登入"));
         // 任何尺寸都不再並列「已用 N%」
@@ -1284,7 +1648,7 @@ mod tests {
         assert!(has_text(&flat, "83%"));
         // 缺少的每週數值以破折號呈現
         assert!(has_text(&flat, "每週剩餘 —"));
-        // 不以固定週期推估倒數（4×2 不顯示重置時間）
+        // 不以固定週期推估倒數
         assert!(texts(&flat).iter().all(|t| !t.contains("後重置")));
         // 4×4：官方沒有回報重置時間時，明說未提供
         let large = flat_for(&w, WidgetSize::Large4x4);
@@ -1337,7 +1701,7 @@ mod tests {
         fresh.apply_live_state("v1|failed||codex,error,,,,|claude,unknown,,,,");
         assert_eq!(fresh.shown(0), Shown::Failed);
         assert_eq!(fresh.shown(1), Shown::Failed);
-        let flat = flat_for(&fresh, WidgetSize::Medium4x2);
+        let flat = flat_for(&fresh, WidgetSize::Small2x2);
         assert!(has_text(&flat, "無法取得用量"));
         assert!(
             buttons(&flat)
@@ -1438,7 +1802,7 @@ mod tests {
         let mut w = AiUsageWidget::default();
         assert!(w.on_init(&signed_in_codex()).is_ok());
         let flat = flat_for(&w, WidgetSize::Medium4x2);
-        // 只有 Codex 欄有進度條（無標籤）；Claude／Gemini 沒有數字與進度條
+        // 只有 Codex 欄有進度條；Claude／Gemini 沒有數字與進度條
         let b = bars(&flat);
         assert_eq!(b.len(), 1, "{b:?}");
         assert_eq!(b[0].0, "");
@@ -1479,44 +1843,28 @@ mod tests {
         assert_eq!(w.last_fetch_request_ms, NOW_MS + 10 * 60_000);
     }
 
+    /// 4×4：各服務組只取內容高度，之間以「彈性間隔、分隔線、彈性間隔」隔開，首尾貼齊上下緣。
     #[test]
     fn large_groups_share_the_spare_height_between_them() {
         let mut w = AiUsageWidget::default();
         assert!(w.on_init(&three_signed_in()).is_ok());
+        assert!(w.on_config_changed("show_openrouter = false").is_ok());
         let flat = flat_for(&w, WidgetSize::Large4x4);
-        let root = &flat[0];
-        assert!(matches!(root.kind, FlatNodeKind::VStack));
-        // 根直欄的唯一子節點是主體直欄；主體裡三個服務組只取內容高度，
-        // 每組之後一個彈性間隔（剩餘高度平均分到組間與底部，不全堆在卡片底）
-        let top: Vec<&FlatUiNode> = flat.iter().filter(|n| n.parent == Some(root.id)).collect();
-        assert_eq!(top.len(), 1);
-        let body = top[0];
-        assert!(matches!(body.kind, FlatNodeKind::VStack));
-        let children: Vec<&FlatUiNode> =
-            flat.iter().filter(|n| n.parent == Some(body.id)).collect();
-        let kinds: Vec<&str> = children
+        assert!(matches!(flat[0].kind, FlatNodeKind::VStack));
+        let kinds: String = flat
             .iter()
+            .filter(|n| n.parent == Some(flat[0].id))
             .map(|n| match n.kind {
-                FlatNodeKind::VStack if n.style.flex_grow.abs() < f32::EPSILON => "G",
-                FlatNodeKind::Spacer => "S",
-                _ => "?",
+                FlatNodeKind::VStack if n.style.flex_grow.abs() < f32::EPSILON => 'G',
+                FlatNodeKind::Spacer => 's',
+                FlatNodeKind::Divider { .. } => '-',
+                _ => '?',
             })
             .collect();
-        assert_eq!(kinds, ["G", "S", "G", "S", "G", "S"]);
-        // 三組的每週進度條依序是 71%／90%／10%
-        let weekly: Vec<f32> = flat
-            .iter()
-            .filter_map(|n| match &n.kind {
-                FlatNodeKind::ProgressBar { label, ratio, .. } if label == "每週額度剩餘" => {
-                    Some(*ratio)
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(weekly.len(), 3, "{weekly:?}");
-        assert!((weekly[0] - 0.71).abs() < 1e-4);
-        assert!((weekly[1] - 0.90).abs() < 1e-4);
-        assert!((weekly[2] - 0.10).abs() < 1e-4);
+        assert_eq!(kinds, "Gs-sGs-sG");
+        for weekly in ["每週剩餘 71%", "每週剩餘 90%", "每週剩餘 10%"] {
+            assert!(has_text(&flat, weekly), "{weekly}");
+        }
     }
 
     /// 「›」切換鈕只在 2×2 的標題列（與服務名稱同列）；4×2 以上是並列／堆疊版面，
@@ -1560,8 +1908,7 @@ mod tests {
         assert_eq!(buttons(&flat), Vec::new());
     }
 
-    /// Gemini 與 `OpenRouter` 的登入動作、`OpenRouter` 自己的「額度」標籤（沒有 5 小時視窗、
-    /// 每週指標顯示破折號）。
+    /// Gemini 與 `OpenRouter` 的登入動作；`OpenRouter` 只有點數額度，不留 5 小時與每週的破折號。
     #[test]
     fn gemini_and_openrouter_have_login_actions_and_own_labels() {
         let mut w = AiUsageWidget::default();
@@ -1580,7 +1927,7 @@ mod tests {
         assert!(
             buttons(&flat)
                 .iter()
-                .any(|(action, label)| action == "login_gemini" && label == "登入 Gemini"),
+                .any(|(action, label)| action == "login_gemini" && label == "登入"),
             "{:?}",
             buttons(&flat)
         );
@@ -1591,93 +1938,78 @@ mod tests {
         assert!(
             buttons(&flat)
                 .iter()
-                .any(|(action, label)| action == "login_openrouter" && label == "登入 OpenRouter"),
+                .any(|(action, label)| action == "login_openrouter" && label == "登入"),
             "{:?}",
             buttons(&flat)
         );
-        // 有數據時：指標標籤是「額度」而不是「5 小時額度」，每週指標顯示破折號
+        // 有數據時：說明是帳戶點數額度，沒有 5 小時視窗與每週一行
         w.apply_live_state("v1|ok|2|openrouter,ok,26,,,");
         let flat = flat_for(&w, WidgetSize::Small2x2);
         assert_hero_word(&flat, "74%", "剩餘");
-        assert!(has_text(&flat, "額度"));
-        assert!(!has_text(&flat, "5 小時額度"));
-        assert!(has_text(&flat, "每週額度剩餘 —"));
+        assert!(has_text(&flat, "帳戶點數額度"));
+        assert!(!has_text(&flat, "5 小時"));
+        assert!(texts(&flat).iter().all(|t| !t.contains("每週")));
     }
 
-    /// 未登入的並列欄底部有一顆「登入」鈕觸發該服務的登入動作；它是無圖示的一般膠囊鈕。
+    /// 有服務已登入時，未登入的服務只有一列名稱、三級色狀態與不畫底色的「›」，沒有文字按鈕。
     #[test]
-    fn signed_out_columns_have_login_buttons() {
+    fn signed_out_services_are_quiet_rows() {
         let mut w = AiUsageWidget::default();
         assert!(w.on_init(&signed_in_codex()).is_ok());
-        let flat = flat_for(&w, WidgetSize::Medium4x2);
-        let row = flat
-            .iter()
-            .find(|n| matches!(&n.kind, FlatNodeKind::Text { content, .. } if content == "Claude"))
-            .and_then(|n| n.parent);
-        let in_row: Vec<(String, String, Option<String>)> = flat
-            .iter()
-            .filter(|n| row.is_some() && n.parent == row)
-            .filter_map(|n| match &n.kind {
-                FlatNodeKind::Button {
-                    action_id,
-                    label,
-                    icon,
-                    ..
-                } => Some((action_id.clone(), label.clone(), icon.clone())),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            in_row,
-            [("login_claude".to_string(), "登入 Claude".to_string(), None)]
-        );
+        for size in [
+            WidgetSize::Medium4x2,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ] {
+            let flat = flat_for(&w, size);
+            let found: Vec<(&str, &str, Option<&str>)> = flat
+                .iter()
+                .filter_map(|n| match &n.kind {
+                    FlatNodeKind::Button {
+                        action_id,
+                        label,
+                        icon,
+                        ..
+                    } => Some((action_id.as_str(), label.as_str(), icon.as_deref())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                found,
+                [("login_claude", "", Some("chevron_right:plain"))],
+                "{size:?}"
+            );
+            assert!(has_text(&flat, "尚未登入"), "{size:?}");
+        }
         assert!(!w.on_action("login_claude"));
-        // 兩個服務都未登入：4×4 的兩欄各自有登入鈕
-        let mut none = AiUsageWidget::default();
-        assert!(
-            none.on_init(&format!(
-                "ai_live_state = v1|ok|{NOW_S}|codex,signed_out,,,,|claude,signed_out,,,,"
-            ))
-            .is_ok()
-        );
-        let flat = flat_for(&none, WidgetSize::Large4x4);
-        assert!(buttons(&flat).contains(&("login_codex".to_string(), "登入 Codex".to_string())));
-        assert!(buttons(&flat).contains(&("login_claude".to_string(), "登入 Claude".to_string())));
     }
 
-    /// 4×2：最多三個服務並列，每欄是等寬伸展的直欄（有資料者在前、其後依設定順序）。
+    /// 4×2：三個服務有資料時是三個等寬直欄，寬度與內容長短無關；四個時為四列表格。
     #[test]
-    fn medium_shows_up_to_three_equal_columns() {
+    fn medium_columns_are_equal_and_four_services_become_a_table() {
         let mut w = AiUsageWidget::default();
         assert!(w.on_init(&three_signed_in()).is_ok());
         let flat = flat_for(&w, WidgetSize::Medium4x2);
-        let root = &flat[0];
-        assert!(matches!(root.kind, FlatNodeKind::HStack));
-        let columns: Vec<&FlatUiNode> = flat.iter().filter(|n| n.parent == Some(root.id)).collect();
+        assert!(matches!(flat[0].kind, FlatNodeKind::HStack));
+        let columns: Vec<&FlatUiNode> = flat
+            .iter()
+            .filter(|n| n.parent == Some(flat[0].id))
+            .collect();
         assert_eq!(columns.len(), 3);
         for column in &columns {
             assert!(matches!(column.kind, FlatNodeKind::VStack));
+            assert!(column.style.flex_basis_zero);
             assert!((column.style.flex_grow - 1.0).abs() < f32::EPSILON);
         }
-        // 三欄依序是 Codex、Claude、Gemini（都有數據，依固定順序）
-        let names: Vec<String> = columns
-            .iter()
-            .map(|c| {
-                flat.iter()
-                    .filter(|n| n.parent == Some(c.id))
-                    .find_map(|n| match &n.kind {
-                        FlatNodeKind::Text {
-                            content,
-                            weight: 600,
-                            color: SemanticColor::Secondary,
-                            ..
-                        } => Some(content.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_default()
-            })
-            .collect();
-        assert_eq!(names, ["Codex", "Claude", "Gemini"]);
+        // 窄欄的倒數只留最大單位
+        assert!(has_text(&flat, "2 小時後重置"));
+        w.apply_live_state(&format!("v1|ok|{NOW_S}|openrouter,ok,26,,,"));
+        let flat = flat_for(&w, WidgetSize::Medium4x2);
+        assert!(matches!(flat[0].kind, FlatNodeKind::VStack));
+        assert_eq!(bars(&flat).len(), 4);
+        for name in ["Codex", "Claude", "Gemini", "OpenRouter"] {
+            assert!(has_text(&flat, name), "{name}");
+        }
     }
 
     /// 6×4：三個服務各佔一直欄，每欄有 5 小時與每週兩條進度條與重置倒數。
@@ -1685,31 +2017,170 @@ mod tests {
     fn xlarge_shows_three_columns_with_both_bars() {
         let mut w = AiUsageWidget::default();
         assert!(w.on_init(&three_signed_in()).is_ok());
+        assert!(w.on_config_changed("show_openrouter = false").is_ok());
         let flat = flat_for(&w, WidgetSize::XLarge6x4);
-        let root = &flat[0];
-        assert!(matches!(root.kind, FlatNodeKind::HStack));
-        let columns: Vec<&FlatUiNode> = flat.iter().filter(|n| n.parent == Some(root.id)).collect();
-        assert_eq!(columns.len(), 3);
-        for column in &columns {
-            assert!(matches!(column.kind, FlatNodeKind::VStack));
-            assert!((column.style.flex_grow - 1.0).abs() < f32::EPSILON);
+        assert!(matches!(flat[0].kind, FlatNodeKind::HStack));
+        let columns = flat
+            .iter()
+            .filter(|n| {
+                n.parent == Some(flat[0].id)
+                    && matches!(n.kind, FlatNodeKind::VStack)
+                    && n.style.flex_basis_zero
+            })
+            .count();
+        assert_eq!(columns, 3);
+        assert_eq!(bars(&flat).len(), 6);
+        for reset in [
+            "3 天 0 小時後重置",
+            "5 天 0 小時後重置",
+            "1 天 0 小時後重置",
+        ] {
+            assert!(has_text(&flat, reset), "{reset}");
         }
-        // 每欄兩條有標籤的進度條：5 小時視窗與每週視窗
-        let labels: Vec<String> = bars(&flat).iter().map(|(l, _, _)| l.clone()).collect();
-        assert_eq!(
-            labels.iter().filter(|l| *l == "5 小時額度剩餘").count(),
-            3,
-            "{labels:?}"
+    }
+
+    /// 四個服務的示意資料（`status` 為宿主狀態欄）。
+    fn four_services(status: &str) -> String {
+        format!(
+            "ai_live_state = v1|{status}|{NOW_S}|codex,ok,42,29,{a},{b}|claude,ok,50,36,{a},{b}|gemini,ok,15,12,{a},{b}|openrouter,ok,26,,,",
+            a = NOW_S + 7_200,
+            b = NOW_S + 259_200,
+        )
+    }
+
+    /// 登入後預覽：卡面與真正登入後完全相同；不要求同步、不觸發登入；
+    /// 離開預覽後示意數值全部消失，不會變成「上次結果」。
+    #[test]
+    fn preview_state_renders_signed_in_layout_and_leaves_no_values_behind() {
+        let mut real = AiUsageWidget::default();
+        assert!(real.on_init(&four_services("ok")).is_ok());
+        let mut w = AiUsageWidget::default();
+        assert!(w.on_init(&four_services("preview")).is_ok());
+        assert!(w.preview && !real.preview);
+        for size in ALL_SIZES {
+            let flat = flat_for(&w, size);
+            assert_eq!(flat, flat_for(&real, size), "{size:?}");
+            assert!(
+                buttons(&flat).iter().all(|(a, _)| a == "next_provider"),
+                "{size:?}"
+            );
+        }
+        // 同步、登入與登出都不動作；切換服務仍可用
+        let _ = w.on_wakeup(NOW_MS);
+        assert!(!w.on_action("fetch_now"));
+        assert!(!w.on_action("login_codex"));
+        assert_eq!(w.last_fetch_request_ms, 0);
+        assert!(w.on_action("next_provider"));
+        // 同步失敗的真實狀態取代預覽：沒有任何示意數值殘留
+        w.apply_live_state("v1|failed|5|codex,error,,,,|claude,unknown,,,,");
+        assert!(!w.preview);
+        assert!(w.live.iter().all(|q| !q.has_data()));
+        let _ = w.on_wakeup(NOW_MS + 60_000);
+        assert_eq!(w.last_fetch_request_ms, NOW_MS + 60_000);
+    }
+
+    /// 預覽只提供部分服務時，不顯示沒有示意資料的服務。
+    #[test]
+    fn preview_hides_services_without_sample_data() {
+        let mut w = AiUsageWidget::default();
+        assert!(
+            w.on_init("active_provider = gemini\nai_live_state = v1|preview|1|codex,ok,42,29,,")
+                .is_ok()
         );
-        assert_eq!(
-            labels.iter().filter(|l| *l == "每週額度剩餘").count(),
-            3,
-            "{labels:?}"
-        );
-        // 每週重置倒數：Codex 3 天、Claude 5 天、Gemini 1 天
-        assert!(has_text(&flat, "每週額度 3 天 0 小時後重置"));
-        assert!(has_text(&flat, "每週額度 5 天 0 小時後重置"));
-        assert!(has_text(&flat, "每週額度 1 天 0 小時後重置"));
+        for size in ALL_SIZES {
+            let flat = flat_for(&w, size);
+            assert!(has_text(&flat, "Codex"), "{size:?}");
+            assert!(!has_text(&flat, "Gemini"), "{size:?}");
+            assert!(!has_text(&flat, "同步中…"), "{size:?}");
+        }
+    }
+
+    /// 任何狀態與尺寸的文字都不低於次要文字下限（墊高基線用的空白文字除外）。
+    #[test]
+    fn text_is_never_smaller_than_the_secondary_minimum() {
+        for config in [
+            String::new(),
+            signed_in_codex(),
+            three_signed_in(),
+            four_services("ok"),
+        ] {
+            let mut w = AiUsageWidget::default();
+            assert!(w.on_init(&config).is_ok());
+            for card in ALL_SIZES {
+                for node in flat_for(&w, card) {
+                    if let FlatNodeKind::Text { content, size, .. } = &node.kind {
+                        assert!(
+                            content.is_empty() || *size >= FONT_SECONDARY_MIN_DIP,
+                            "{card:?} {content}: {size}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// 既有使用者的設定鍵、選項值與預設值不變；更新間隔改為下拉選單後，
+    /// 舊的數值欄位存得出來的每個值（10–120、每 5 分鐘）仍是合法選項。
+    #[test]
+    fn manifest_keeps_every_saved_key_and_value() {
+        let manifest = include_str!("../manifest.toml").replace("\r\n", "\n");
+        let blocks: Vec<&str> = manifest
+            .split("[[actions]]")
+            .next()
+            .unwrap_or("")
+            .split("[[config]]\n")
+            .skip(1)
+            .collect();
+        let owned =
+            |values: &[&str]| -> Vec<String> { values.iter().map(ToString::to_string).collect() };
+        let intervals: Vec<String> = (10..=120).step_by(5).map(|n: u16| n.to_string()).collect();
+        let expected = [
+            (
+                "metric_mode",
+                "choice",
+                "remaining",
+                owned(&["remaining", "used"]),
+            ),
+            (
+                "active_provider",
+                "choice",
+                "codex",
+                owned(&["codex", "claude", "gemini", "openrouter"]),
+            ),
+            ("show_codex", "bool", "true", Vec::new()),
+            ("show_claude", "bool", "true", Vec::new()),
+            ("show_gemini", "bool", "true", Vec::new()),
+            ("show_openrouter", "bool", "true", Vec::new()),
+            ("sync_interval_min", "choice", "15", intervals.clone()),
+        ];
+        assert_eq!(blocks.len(), expected.len());
+        for (key, kind, default, options) in expected {
+            let block = blocks
+                .iter()
+                .find(|b| b.contains(&format!("key = \"{key}\"\n")))
+                .copied()
+                .unwrap_or("");
+            assert!(block.contains(&format!("type = \"{kind}\"\n")), "{key}");
+            assert!(
+                block.contains(&format!("default = \"{default}\"\n")),
+                "{key}"
+            );
+            assert_eq!(
+                block.contains("presentation = \"account_source\"\n"),
+                key.starts_with("show_"),
+                "{key}"
+            );
+            let values: Vec<&str> = block
+                .lines()
+                .filter_map(|l| l.strip_prefix("value = \"")?.strip_suffix('"'))
+                .collect();
+            assert_eq!(values, options, "{key}");
+        }
+        for minutes in intervals {
+            let mut w = AiUsageWidget::default();
+            assert!(w.on_init(&format!("sync_interval_min = {minutes}")).is_ok());
+            assert_eq!(w.sync_interval_min.to_string(), minutes);
+        }
     }
 
     /// 「已使用」閱讀模式套用到整張卡：任何尺寸都不出現「剩餘」，大數字換成已用值。

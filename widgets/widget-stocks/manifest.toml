@@ -29,6 +29,7 @@ label = "追蹤代號"
 description = "以逗號分隔；台股輸入數字代號（如 2330、0050），美股輸入代號（如 AAPL），指數以 ^ 開頭（如 ^TWII、^GSPC），最多 12 檔"
 type = "text"
 default = "2330,0050,AAPL,NVDA,^TWII"
+group = "追蹤清單"
 
 [[config]]
 key = "color_scheme"
@@ -36,6 +37,8 @@ label = "漲跌配色"
 description = "台股慣例為紅漲綠跌，美股慣例為綠漲紅跌"
 type = "choice"
 default = "tw"
+group = "外觀"
+presentation = "segmented"
 
 [[config.options]]
 value = "tw"
@@ -51,6 +54,8 @@ label = "顯示風格"
 description = "觀察清單同時顯示多檔；單一焦點只顯示清單中的第一檔與其走勢"
 type = "choice"
 default = "watchlist"
+group = "外觀"
+presentation = "segmented"
 
 [[config.options]]
 value = "watchlist"
