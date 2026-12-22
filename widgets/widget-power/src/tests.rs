@@ -170,24 +170,76 @@ fn every_device_count_keeps_text_readable() {
     }
 }
 
+/// 畫面上看得到幾台：每台的名稱或百分比都不同，圓環版面只有百分比。
+fn visible_devices(widget: &PowerWidget, size: WidgetSize, count: u8) -> usize {
+    let shown = texts(widget, size);
+    (0..count)
+        .filter(|i| shown.iter().any(|t| *t == format!("{}%", 20 + i)))
+        .count()
+}
+
 #[test]
-fn overflow_is_always_counted() {
-    let wireless: Vec<_> = (0..9)
+fn every_overview_shows_percentages_and_counts_the_rest() {
+    for style in &STYLES[..2] {
+        for count in 2..=12_u8 {
+            let wireless = (0..count).map(|i| device(&format!("D{i}"), 20 + i, false));
+            let widget = widget(style, &batch(None, wireless.collect()));
+            for size in SIZES {
+                let visible = visible_devices(&widget, size, count);
+                assert!(visible >= 2, "{style} {size:?} {count}");
+                let hidden = usize::from(count) - visible;
+                let note = texts(&widget, size)
+                    .into_iter()
+                    .find(|t| t.starts_with("另有"));
+                let expected = (hidden > 0).then(|| format!("另有 {hidden} 台"));
+                assert_eq!(note, expected, "{style} {size:?} {count}");
+            }
+        }
+    }
+}
+
+#[test]
+fn style_changes_every_size() {
+    let wireless: Vec<_> = (0..4)
         .map(|i| device(&format!("D{i}"), 20 + i, false))
         .collect();
-    let widget = widget("", &batch(Some(90), wireless));
-    for (size, hidden) in SIZES.into_iter().zip([8, 6, 5, 2]) {
-        assert!(has(&widget, size, &format!("另有 {hidden} 台")), "{size:?}");
-        // 電量最低的一定看得到
-        assert!(has(&widget, size, "20%"), "{size:?}");
+    for count in 2..=4 {
+        let data = batch(None, wireless[..count].to_vec());
+        let [bars, rings_style] = [STYLES[0], STYLES[1]].map(|style| widget(style, &data));
+        for size in SIZES {
+            assert!(rings(&bars, size).is_empty(), "{size:?}");
+            assert!(!rings(&rings_style, size).is_empty(), "{size:?}");
+        }
     }
-    // 放得下時不寫
-    let few = self::widget("", &batch(None, vec![device("A", 1, false)]));
-    assert!(
-        !texts(&few, WidgetSize::Medium4x2)
-            .iter()
-            .any(|t| t.starts_with("另有"))
-    );
+}
+
+#[test]
+fn a_low_host_battery_shows_state_and_remaining_time() {
+    let mut data = batch(Some(9), Vec::new());
+    if let Some(battery) = data.battery.as_mut() {
+        battery.remaining_secs = Some(25 * 60);
+    }
+    let shows = |widget: &PowerWidget, size, word: &str| {
+        texts(widget, size).iter().any(|t| t.contains(word))
+    };
+    // 本機與 1–3 台無線裝置一起、或單獨顯示時都要看得到還能用多久
+    for others in 0..=3 {
+        data.wireless_devices = Some((0..others).map(|i| device("A", 60 + i, false)).collect());
+        for style in STYLES {
+            let widget = widget(&format!("{style}\ntarget_mode = host"), &data);
+            for size in SIZES {
+                // 4×2 與 2×2 的多台圓環只有圖示與百分比，沒有文字欄
+                let icons_only = style == STYLES[1]
+                    && others > 0
+                    && matches!(size, WidgetSize::Small2x2 | WidgetSize::Medium4x2);
+                if !icons_only {
+                    assert!(shows(&widget, size, "25 分鐘"), "{style} {size:?} {others}");
+                }
+            }
+            assert!(shows(&widget, WidgetSize::Large4x4, "電量偏低"));
+            assert!(shows(&widget, WidgetSize::XLarge6x4, "電量偏低"));
+        }
+    }
 }
 
 #[test]
@@ -195,7 +247,7 @@ fn large_list_shows_the_fifth_device_percent() {
     let wireless: Vec<_> = (0..5)
         .map(|i| device(&format!("D{i}"), 50 + i, false))
         .collect();
-    let widget = widget("", &batch(None, wireless));
+    let widget = widget(STYLES[1], &batch(None, wireless));
     assert_eq!(rings(&widget, WidgetSize::Large4x4).len(), 4);
     assert!(has(&widget, WidgetSize::Large4x4, "54%"));
 }

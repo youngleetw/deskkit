@@ -125,10 +125,7 @@ pub fn render(data: &PowerData, settings: &Settings, size: WidgetSize) -> Card {
 pub fn device_card(data: &PowerData, dev: &Device, style: Style, size: WidgetSize) -> Card {
     match (style, size) {
         (Style::Ring, WidgetSize::Small2x2) => Card::new(6.0)
-            .fixed(small_title(
-                dev,
-                dev.charging.then(|| bolt(FONT_BODY_MIN_DIP)),
-            ))
+            .fixed(small_ring_title(data, dev))
             .rings(ring_row(data, dev), 104.0),
         (Style::Ring, WidgetSize::Medium4x2) => Card::new(0.0).rings(
             beside_ring(data, dev, 128.0, 17.0, medium_details(data, dev)),
@@ -186,6 +183,21 @@ fn small_title(dev: &Device, trailing: Option<UiNode>) -> UiNode {
     column(0.0, rows)
 }
 
+/// 2×2 圓環的標題：充電中帶閃電圖示，本機電量偏低時第二行寫剩餘時間。
+fn small_ring_title(data: &PowerData, dev: &Device) -> UiNode {
+    let title = small_title(dev, dev.charging.then(|| bolt(FONT_BODY_MIN_DIP)));
+    match data.low_remaining(dev) {
+        Some(text) => column(
+            0.0,
+            vec![
+                title,
+                label(text, FONT_SECONDARY_MIN_DIP, 500, data.status_color(dev)),
+            ],
+        ),
+        None => title,
+    }
+}
+
 /// 小尺寸的大數字卡面：標題、數字、狀態與進度條，進度條貼齊下緣內距。
 fn bar_card(data: &PowerData, dev: &Device, wide: bool) -> Card {
     let card = Card::new(2.0);
@@ -198,23 +210,27 @@ fn bar_card(data: &PowerData, dev: &Device, wide: bool) -> Card {
             .space(1.0)
             .fixed(data.bar(dev));
     }
-    // 寬度只有 128 DIP：不寫連線方式
-    let status = if data.show_protocol && dev.host.is_none() {
-        label(
-            data.state(dev),
-            FONT_BODY_MIN_DIP,
-            500,
-            data.status_color(dev),
-        )
+    // 寬度只有 128 DIP：不寫連線方式，狀態一段一行
+    let status = if dev.host.is_some() {
+        data.status_lines(dev)
     } else {
-        data.status_node(dev, FONT_BODY_MIN_DIP)
+        vec![data.state(dev).to_string()]
     };
     let wrapped = wrap_name(&dev.name, FONT_BODY_MIN_DIP, 128.0).len() > 1;
+    let number_size = if wrapped || status.len() > 1 {
+        30.0
+    } else {
+        40.0
+    };
+    let status = status
+        .into_iter()
+        .map(|line| label(line, FONT_BODY_MIN_DIP, 500, data.status_color(dev)))
+        .collect();
     card.fixed(small_title(dev, None))
         .space(1.0)
-        .fixed(hero_number(dev, if wrapped { 30.0 } else { 40.0 }))
+        .fixed(hero_number(dev, number_size))
         .space(1.0)
-        .fixed(status)
+        .fixed(column(0.0, status))
         .fixed(data.bar(dev))
 }
 
@@ -265,12 +281,16 @@ fn beside_ring(
 
 /// 4×2 名稱下方的狀態與一行補充。
 fn medium_details(data: &PowerData, dev: &Device) -> Vec<UiNode> {
-    let status = data.status_node(dev, FONT_BODY_MIN_DIP);
-    let mut lines = vec![if dev.charging {
-        row(4.0, vec![bolt(FONT_BODY_MIN_DIP), status, UiNode::Spacer])
-    } else {
-        status
-    }];
+    let mut lines: Vec<UiNode> = data
+        .status_lines(dev)
+        .into_iter()
+        .map(|line| label(line, FONT_BODY_MIN_DIP, 500, data.status_color(dev)))
+        .collect();
+    if dev.charging {
+        lines.insert(0, bolt(FONT_BODY_MIN_DIP));
+        lines.push(UiNode::Spacer);
+        lines = vec![row(4.0, lines)];
+    }
     let extra = dev.host.map_or_else(
         || Some(dev.kind.to_string()),
         |host| host.health_pct.map(|pct| format!("健康度 {pct}%")),
