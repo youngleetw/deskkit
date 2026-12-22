@@ -509,27 +509,25 @@ fn entry_package(ui: &super::ManagerUiState, w: usize) -> String {
         .unwrap_or_default()
 }
 
-/// 第一個實例還沒放到桌面時，以 `mode` 與 `size` 啟用它並回傳 `true`；已在桌面上時不改任何東西。
+/// 沒有模式的套件：第一個實例還沒放到桌面時，以 `size` 啟用它並回傳 `true`。
+///
+/// 有模式的套件一律回傳 `false`、不改任何東西：停用中的第一個實例可能是另一種模式、而且留有內容
+/// （例如待辦），要沿用哪一個由宿主依磁碟上的資料決定，這裡不可直接改它的模式。
 fn enable_primary(
     ui: &mut super::ManagerUiState,
     w: usize,
     mode: Option<&str>,
     size: deskkit_common::WidgetSize,
 ) -> bool {
-    let Some(entry) = ui.widgets.get_mut(w).filter(|e| !e.enabled) else {
+    let Some(entry) = ui
+        .widgets
+        .get_mut(w)
+        .filter(|e| !e.enabled && mode.is_none())
+    else {
         return false;
     };
     entry.enabled = true;
     entry.selected_size = size;
-    let key = deskkit_common::family::registry::MODE_CONFIG_KEY;
-    if let Some(mode) = mode.filter(|m| entry.config_values.get(key).map(String::as_str) != Some(m))
-    {
-        entry
-            .config_values
-            .insert(key.to_string(), mode.to_string());
-        entry.card_changed_settings.retain(|k| k != key);
-        ui.config_dirty_widgets.insert(entry.instance_key.clone());
-    }
     true
 }
 
@@ -1082,8 +1080,11 @@ impl WindowRuntime<'_, '_> {
             self.ui.widgets.get(w).map(|e| e.instance_key.clone())
         } else {
             let package = entry_package(&self.ui, w);
-            if super::instance_count(&self.ui, &package)
-                >= usize::from(deskkit_common::MAX_INSTANCES_PER_WIDGET)
+            // 第一個實例停用中時它的位置還空著，由宿主判斷能不能沿用
+            let first_in_use = self.ui.widgets.get(w).is_some_and(|e| e.enabled);
+            if first_in_use
+                && super::instance_count(&self.ui, &package)
+                    >= usize::from(deskkit_common::MAX_INSTANCES_PER_WIDGET)
             {
                 self.ui.status_banner = Some(format!(
                     "「{name}」已達上限（{} 個）",
@@ -1095,6 +1096,7 @@ impl WindowRuntime<'_, '_> {
                 .ui
                 .widgets
                 .iter()
+                .filter(|e| e.enabled)
                 .map(|e| e.instance_key.clone())
                 .collect();
             self.clear_all_undos();
@@ -1105,11 +1107,11 @@ impl WindowRuntime<'_, '_> {
             });
             self.ui.animating = true;
             self.emit_live_change();
-            // 清單重新整理後多出來的那一個就是新實例
+            // 清單重新整理後多出來的、或剛啟用的那一個就是它
             self.ui
                 .widgets
                 .iter()
-                .find(|e| !before.contains(&e.instance_key))
+                .find(|e| e.enabled && !before.contains(&e.instance_key))
                 .map(|e| e.instance_key.clone())
         };
         // 套用後才知道桌面上放不放得下（宿主回報的說明）：回報放置結果
@@ -1227,22 +1229,20 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
     }
 
     #[test]
-    fn adding_reuses_a_hidden_primary_and_never_touches_a_shown_one() {
+    fn adding_a_mode_never_changes_the_hidden_primary() {
         use deskkit_common::WidgetSize::{Medium4x2, Small2x2};
+        // 停用中的第一個實例可能留有另一種模式的內容：交給宿主決定，這裡什麼都不改
         let mut ui = shelf_ui();
-        assert!(enable_primary(&mut ui, 0, Some("memory"), Medium4x2));
-        let entry = &ui.widgets[0];
-        assert!(entry.enabled);
-        assert_eq!(entry.selected_size, Medium4x2);
-        assert_eq!(entry.config_values["mode"], "memory");
-        // 使用者先前的其他設定保留；模式的改動要寫回
-        assert_eq!(entry.config_values["theme"], "mine");
-        assert_eq!(entry.card_changed_settings, Vec::<String>::new());
-        assert!(ui.config_dirty_widgets.contains("com.example.monitor"));
-        // 已在桌面上：不改它（改由宿主新增一個實例）
-        assert!(!enable_primary(&mut ui, 0, Some("cpu"), Small2x2));
-        assert_eq!(ui.widgets[0].config_values["mode"], "memory");
-        assert_eq!(ui.widgets[0].selected_size, Medium4x2);
+        let before = ui.widgets[0].clone();
+        assert!(!enable_primary(&mut ui, 0, Some("memory"), Medium4x2));
+        assert_eq!(ui.widgets[0].config_values, before.config_values);
+        assert_eq!(ui.widgets[0].selected_size, before.selected_size);
+        assert!(!ui.widgets[0].enabled);
+        assert!(ui.config_dirty_widgets.is_empty());
+        // 已在桌面上：不改它（由宿主新增一個實例）
+        ui.widgets[0].enabled = true;
+        assert!(!enable_primary(&mut ui, 0, None, Medium4x2));
+        assert_eq!(ui.widgets[0].selected_size, Small2x2);
         assert!(!enable_primary(&mut ui, 9, None, Small2x2));
     }
 

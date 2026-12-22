@@ -1,0 +1,499 @@
+//! 以正式的整合套件 Manifest 驗證：加入小工具時找回同一種、不動別種；啟動時的整併與清除順序。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Instant;
+
+use deskkit_common::package::{PackageRegistry, PackageSource};
+use deskkit_common::{WidgetSize, package_of};
+use deskkit_desktop::layout_bundle::{BundleInstance, BundleMonitor, SceneContent};
+use deskkit_desktop::scene_store::{Scene, SceneFile, load_scenes, save_scenes};
+use deskkit_desktop::{load_layout, save_layout_atomic};
+use deskkit_render::ManagerInstanceAdd;
+
+use super::*;
+use crate::{
+    StartupInstances, duplicate_widget_instance, keys_in_use, migration_clean_up,
+    package_migration, place_instance, removal, scenes, settle_instances,
+};
+
+const MERGED: [&str; 6] = [
+    "system-monitor",
+    "io-network",
+    "power",
+    "time",
+    "focus",
+    "media",
+];
+
+struct World {
+    root: PathBuf,
+    paths: RemovalPaths,
+    registry: PackageRegistry,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+impl World {
+    fn new(tag: &str) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("deskkit-slots-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let widgets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../widgets");
+        for name in MERGED {
+            let dir = root.join("bundled").join(id(name));
+            fs::create_dir_all(&dir).unwrap();
+            fs::copy(
+                widgets.join(format!("widget-{name}/manifest.toml")),
+                dir.join("manifest.toml"),
+            )
+            .unwrap();
+            fs::write(dir.join("widget.cwasm"), b"stub").unwrap();
+            fs::write(dir.join("widget.wasm"), b"stub").unwrap();
+        }
+        let registry = PackageRegistry::discover(&search_dirs(&root));
+        assert_eq!(registry.all().len(), MERGED.len());
+        let paths = RemovalPaths {
+            user_packages_dir: root.join("packages"),
+            configs_dir: root.join("configs"),
+            data_root: root.join("widget-data"),
+            trust_path: root.join("trust.json"),
+        };
+        fs::create_dir_all(&paths.configs_dir).unwrap();
+        Self {
+            root,
+            paths,
+            registry,
+        }
+    }
+
+    /// 使用者用過的實例：設定檔與資料。
+    fn used(&self, key: &str, mode: &str) {
+        fs::write(
+            self.paths.configs_dir.join(format!("{key}.toml")),
+            format!("[values]\nmode = \"{mode}\"\nmine = \"{key}\"\n"),
+        )
+        .unwrap();
+        let data = self.paths.data_root.join(key);
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("kv.json"), format!("{{\"notes_v1\":\"{key}\"}}")).unwrap();
+    }
+
+    fn content(&self, key: &str) -> (Option<String>, Option<String>) {
+        (
+            fs::read_to_string(self.paths.configs_dir.join(format!("{key}.toml"))).ok(),
+            fs::read_to_string(self.paths.data_root.join(key).join("kv.json")).ok(),
+        )
+    }
+
+    fn mode(&self, key: &str) -> Option<String> {
+        let pkg = self.registry.get(package_of(key)).unwrap();
+        mode_of(key, &pkg.manifest, &self.paths)
+    }
+
+    fn add(&self, layout: &mut PersistedLayout, package: &str, mode: &str) -> Option<String> {
+        let reserved = keys_in_use(
+            layout,
+            &scenes::SceneHost::load_from(&self.root),
+            &self.root,
+        );
+        let manifest = &self.registry.get(package).unwrap().manifest;
+        place_instance(
+            layout,
+            &self.registry,
+            &ManagerInstanceAdd {
+                package: package.to_string(),
+                size: manifest.widget.default_size,
+                mode: Some(mode.to_string()),
+            },
+            &self.paths,
+            &reserved.into_iter().collect(),
+        )
+    }
+
+    fn startup<'a>(
+        &'a self,
+        dirs: &'a [(PathBuf, PackageSource)],
+        layout_path: &'a Path,
+    ) -> StartupInstances<'a> {
+        StartupInstances {
+            search_dirs: dirs,
+            data_dir: &self.root,
+            layout_path,
+            removal_paths: &self.paths,
+            layout_loaded: true,
+            migrate: true,
+        }
+    }
+}
+
+fn id(name: &str) -> String {
+    format!("com.deskkit.{name}")
+}
+
+fn search_dirs(root: &Path) -> Vec<(PathBuf, PackageSource)> {
+    vec![(root.join("bundled"), PackageSource::Bundled)]
+}
+
+fn scene_with(keys: &[&str]) -> SceneFile {
+    SceneFile {
+        scenes: vec![Scene {
+            id: "scene-1".into(),
+            name: "工作".into(),
+            content: SceneContent {
+                monitors: vec![BundleMonitor {
+                    ref_id: 0,
+                    primary: true,
+                    cols: 12,
+                    rows: 8,
+                    origin_dip: [0, 0],
+                }],
+                instances: (0i32..)
+                    .zip(keys)
+                    .map(|(col, key)| BundleInstance {
+                        key: (*key).to_string(),
+                        package_version: "1.0.0".into(),
+                        name: "名稱".into(),
+                        size: WidgetSize::Medium4x2,
+                        monitor_ref: 0,
+                        col,
+                        row: 0,
+                        config: BTreeMap::new(),
+                        tone: None,
+                        font: None,
+                        category: None,
+                    })
+                    .collect(),
+                stacks: Vec::new(),
+            },
+        }],
+        ..SceneFile::default()
+    }
+}
+
+/// 每個整合套件、每兩種模式、兩種先後順序：停用的主實例與保留的 `#2` 各自由同一種模式找回，
+/// 加入另一種模式時不佔用、不改動它們。
+#[test]
+fn a_disabled_widget_comes_back_only_for_its_own_mode_in_either_order() {
+    let mut checked = 0;
+    for name in MERGED {
+        let package = id(name);
+        let world = World::new("order");
+        let manifest = world.registry.get(&package).unwrap().manifest.clone();
+        let modes: Vec<String> = manifest
+            .config
+            .iter()
+            .find(|field| field.key == MODE_CONFIG_KEY)
+            .unwrap()
+            .options
+            .iter()
+            .map(|option| option.value.clone())
+            .collect();
+        let second = format!("{package}#2");
+        for first_mode in &modes {
+            for other in modes.iter().filter(|m| *m != first_mode) {
+                // 使用者的真實狀況：主實例是停用的待辦，`#2` 是保留的番茄鐘
+                for order in [[first_mode, other], [other, first_mode]] {
+                    world.used(&package, first_mode);
+                    world.used(&second, other);
+                    let before = (world.content(&package), world.content(&second));
+                    let mut layout = PersistedLayout {
+                        retained_instances: vec![second.clone()],
+                        ..PersistedLayout::default()
+                    };
+                    for mode in order {
+                        let key = world.add(&mut layout, &package, mode).unwrap();
+                        let expected = if mode == first_mode {
+                            &package
+                        } else {
+                            &second
+                        };
+                        assert_eq!(&key, expected, "{mode}");
+                        assert_eq!(
+                            (world.content(&package), world.content(&second)),
+                            before,
+                            "{package} {order:?}"
+                        );
+                    }
+                    // 兩個都在桌面上了：再加入就是新的一個，原本的不動
+                    let third = world.add(&mut layout, &package, first_mode).unwrap();
+                    assert_eq!(third, format!("{package}#3"));
+                    assert_eq!(world.mode(&third).as_ref(), Some(first_mode));
+                    assert_eq!((world.content(&package), world.content(&second)), before);
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 2 * (5 * 4 + 3 * 2 + 2 + 4 * 3 + 2 + 2));
+}
+
+/// 沒有保留的同一種小工具：停用的待辦仍留著，新的番茄鐘拿到自己的序號，待辦之後照樣找得回來。
+#[test]
+fn another_mode_gets_its_own_key_and_a_blank_primary_is_used_first() {
+    let world = World::new("blank");
+    let focus = id("focus");
+    world.used(&focus, "todo");
+    let todo = world.content(&focus);
+    let mut layout = PersistedLayout::default();
+    let pomodoro = world.add(&mut layout, &focus, "pomodoro").unwrap();
+    assert_eq!(pomodoro, format!("{focus}#2"));
+    assert_eq!(world.mode(&pomodoro).as_deref(), Some("pomodoro"));
+    assert_eq!(world.content(&focus), todo);
+    assert_eq!(world.add(&mut layout, &focus, "todo"), Some(focus.clone()));
+    assert_eq!(world.content(&focus), todo);
+
+    // 設定檔沒有寫出模式（一直是預設模式）也認得出來
+    let time = id("time");
+    fs::create_dir_all(world.paths.data_root.join(&time)).unwrap();
+    assert_eq!(
+        world.add(&mut layout, &time, "clock"),
+        Some(format!("{time}#2"))
+    );
+    assert_eq!(world.add(&mut layout, &time, "calendar"), Some(time));
+
+    // 從未用過：直接用第一個實例，並寫入模式
+    let power = id("power");
+    assert_eq!(
+        world.add(&mut layout, &power, "single-device"),
+        Some(power.clone())
+    );
+    assert_eq!(world.mode(&power).as_deref(), Some("single-device"));
+    assert_eq!(
+        world.mode("com.deskkit.media").as_deref(),
+        Some("now-playing")
+    );
+}
+
+/// 只在情境中的 `#2`、整併還沒收尾的鍵與保留清單：加入與複製都避開，清除本身也拒絕。
+#[test]
+fn instances_that_only_live_in_a_scene_are_never_reused_or_purged() {
+    let world = World::new("scene");
+    let focus = id("focus");
+    let (scene_only, pending, retained) = (
+        format!("{focus}#2"),
+        format!("{focus}#3"),
+        format!("{focus}#4"),
+    );
+    for key in [&focus, &scene_only, &pending, &retained] {
+        world.used(key, "todo");
+    }
+    save_scenes(&world.root.join("scenes.json"), &scene_with(&[&scene_only])).unwrap();
+    fs::create_dir_all(world.root.join("package-migration")).unwrap();
+    fs::write(
+        world.root.join("package-migration/journal.json"),
+        format!(
+            "{{\"version\":1,\"id\":\"x\",\"backup\":\"backups/b\",\"keys\":\
+             {{\"com.deskkit.notes-todo#9\":\"{pending}\"}},\"held\":{{\"packages\":[],\"keys\":[]}},\
+             \"retained\":[],\"created\":[],\"old\":[]}}"
+        ),
+    )
+    .unwrap();
+    let mut layout = PersistedLayout {
+        enabled_widgets: vec![focus.clone()],
+        retained_instances: vec![retained.clone()],
+        ..PersistedLayout::default()
+    };
+    let keys = [&focus, &scene_only, &pending, &retained];
+    let before = keys.map(|key| world.content(key));
+
+    assert_eq!(
+        world.add(&mut layout, &focus, "pomodoro"),
+        Some(format!("{focus}#5"))
+    );
+    let reserved: BTreeSet<String> = keys_in_use(
+        &layout,
+        &scenes::SceneHost::load_from(&world.root),
+        &world.root,
+    )
+    .into_iter()
+    .collect();
+    let copy = duplicate_widget_instance(
+        &mut layout,
+        &world.registry,
+        &focus,
+        &world.paths,
+        &reserved,
+    );
+    assert_eq!(copy, Some(format!("{focus}#6")));
+    for key in [&scene_only, &pending, &retained] {
+        assert!(!removal::purge_for_new_instance(
+            key,
+            &world.paths,
+            &reserved
+        ));
+    }
+    assert_eq!(keys.map(|key| world.content(key)), before);
+    assert!(removal::purge_for_new_instance(
+        &format!("{focus}#7"),
+        &world.paths,
+        &reserved
+    ));
+}
+
+/// 舊版資料：啟用的時鐘與番茄鐘、停用的待辦、只在情境中的行事曆，以及已移除待清除的電池。
+fn old_data(world: &World) -> PathBuf {
+    for (key, _) in [
+        ("clock", ""),
+        ("pomodoro", ""),
+        ("notes-todo", ""),
+        ("calendar#2", ""),
+        ("battery#4", ""),
+    ] {
+        world.used(&id(key), "ignored");
+    }
+    save_scenes(
+        &world.root.join("scenes.json"),
+        &scene_with(&[&id("clock"), &id("calendar#2")]),
+    )
+    .unwrap();
+    let path = world.root.join("layout.json");
+    let layout = PersistedLayout {
+        enabled_widgets: vec![id("clock"), id("pomodoro")],
+        onboarding_completed: true,
+        ..PersistedLayout::default()
+    };
+    save_layout_atomic(&path, &layout).unwrap();
+    path
+}
+
+/// 啟動順序：先整併、再讀情境、最後清除。任何一步對調，只在情境中的實例就會被當成已移除而刪掉。
+/// 更新仍可還原舊版時，舊檔案一直保留。
+#[test]
+fn startup_migrates_before_sweeping_and_keeps_old_files_while_an_update_can_roll_back() {
+    let world = World::new("startup");
+    let dirs = search_dirs(&world.root);
+    let layout_path = old_data(&world);
+    let snapshot = world.root.join("updates").join("data-snapshot");
+    fs::create_dir_all(&snapshot).unwrap();
+    assert_eq!(
+        migration_clean_up(&world.root),
+        package_migration::CleanUp::Keep
+    );
+    let startup = world.startup(&dirs, &layout_path);
+    let mut layout = load_layout(&layout_path);
+    let scene_only = id("time#2");
+    let calendar_kv = world.content(&id("calendar#2")).1;
+    let launch = |layout: &mut PersistedLayout| {
+        let (host, notice) = settle_instances(&startup, layout);
+        assert_eq!(notice, None);
+        let keep = host.keep_keys(&[]);
+        assert_eq!(keep, [id("time"), scene_only.clone()], "情境已是新的鍵");
+        assert_eq!(world.content(&scene_only).1, calendar_kv);
+        assert_eq!(world.mode(&scene_only).as_deref(), Some("calendar"));
+        assert_eq!(layout.enabled_widgets, [id("time"), id("focus")]);
+        assert_eq!(world.mode(&id("focus#2")).as_deref(), Some("todo"));
+    };
+    launch(&mut layout);
+    assert_eq!(
+        world.content(&id("battery#4")),
+        (None, None),
+        "已移除的才清除"
+    );
+    for _ in 0..2 {
+        // 舊檔案要等更新確定不會還原才刪除
+        launch(&mut layout);
+        assert!(world.content(&id("notes-todo")).1.is_some());
+        assert!(world.content(&id("calendar#2")).1.is_some());
+    }
+    fs::remove_dir_all(&snapshot).unwrap();
+    fs::write(
+        crate::apply_update::journal_path(&world.root.join("updates")),
+        b"{}",
+    )
+    .unwrap();
+    launch(&mut layout);
+    assert!(world.content(&id("notes-todo")).1.is_some());
+    fs::remove_dir_all(world.root.join("updates")).unwrap();
+    launch(&mut layout);
+    assert_eq!(world.content(&id("notes-todo")), (None, None));
+    assert_eq!(world.content(&id("calendar#2")), (None, None));
+    launch(&mut layout);
+
+    // 停用的待辦保留在 `#2`：先加入番茄鐘是新的一個，加入待辦才把它找回來
+    assert_eq!(layout.retained_instances, [id("focus#2")]);
+    assert_eq!(
+        world.add(&mut layout, &id("focus"), "pomodoro"),
+        Some(id("focus#3"))
+    );
+    assert_eq!(
+        world.add(&mut layout, &id("focus"), "todo"),
+        Some(id("focus#2"))
+    );
+}
+
+/// 前面排入的設定寫不出去、或版面檔被別的程式鎖住：不整併、不留下備份，並告訴使用者設定都還在。
+#[test]
+fn a_blocked_migration_changes_nothing_and_tells_the_user() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let world = World::new("blocked");
+    let dirs = search_dirs(&world.root);
+    let layout_path = old_data(&world);
+    let original = fs::read(&layout_path).unwrap();
+    let startup = world.startup(&dirs, &layout_path);
+    let assert_untouched = |layout: &PersistedLayout, notice: Option<(String, String)>| {
+        let (title, body) = notice.unwrap();
+        assert!(title.contains("還沒有更新完成"));
+        assert!(body.contains("你的設定和資料都還在") && body.contains("重新開啟"));
+        assert!(
+            title.chars().count() < 64 && body.chars().count() < 256,
+            "系統匣上限"
+        );
+        assert_eq!(layout.enabled_widgets, [id("clock"), id("pomodoro")]);
+        assert_eq!(fs::read(&layout_path).unwrap(), original);
+        assert!(world.content(&id("notes-todo")).1.is_some());
+        assert!(
+            world.content(&id("calendar#2")).1.is_some(),
+            "情境的實例沒有被清除"
+        );
+        let backups = fs::read_dir(world.root.join("backups"));
+        assert_eq!(backups.map_or(0, Iterator::count), 0, "失敗的備份已清掉");
+    };
+
+    // 目標是資料夾：寫不出去
+    let blocked = world.root.join("blocked.json");
+    fs::create_dir_all(&blocked).unwrap();
+    persist::submit(&blocked, b"{}".to_vec(), persist::WriteKind::Layout);
+    let mut layout = load_layout(&layout_path);
+    let (_, notice) = settle_instances(&startup, &mut layout);
+    assert_untouched(&layout, notice);
+    assert!(!world.root.join("package-migration").exists());
+    persist::discard(&blocked);
+
+    // 只允許別人讀取：版面無法取代
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&layout_path)
+        .unwrap();
+    for _ in 0..2 {
+        let (_, notice) = settle_instances(&startup, &mut layout);
+        assert_untouched(&layout, notice);
+    }
+    drop(lock);
+    let (_, notice) = settle_instances(&startup, &mut layout);
+    assert_eq!(notice, None);
+    assert_eq!(layout.enabled_widgets, [id("time"), id("focus")]);
+    // 整併後佇列裡不可還有舊的版面
+    persist::flush_due(Instant::now() + std::time::Duration::from_secs(60));
+    assert_eq!(
+        load_layout(&layout_path).enabled_widgets,
+        layout.enabled_widgets
+    );
+    assert_eq!(
+        load_scenes(&world.root.join("scenes.json")).scenes[0]
+            .content
+            .instances[1]
+            .key,
+        id("time#2")
+    );
+}

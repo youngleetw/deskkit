@@ -666,7 +666,8 @@ pub fn read_stored_config(configs_root: &Path, key: &str) -> std::io::Result<Sto
     let path = config_path(configs_root, key);
     let read = |path: &Path| match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // 同名的資料夾不是設定檔：一般載入時同樣當成沒有
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound || path.is_dir() => Ok(None),
         Err(err) => Err(err),
     };
     let Some(main) = read(&path)? else {

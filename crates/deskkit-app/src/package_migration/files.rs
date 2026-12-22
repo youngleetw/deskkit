@@ -40,35 +40,73 @@ pub fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// 一個資料夾的檔案清單。
+#[derive(Debug, Default)]
+pub struct Listing {
+    /// 檔案的相對路徑（已排序）
+    pub files: Vec<String>,
+    /// 無法列出的項目（檔名無法表示、沒有權限…）
+    pub skipped: Vec<String>,
+}
+
 /// 列出 `dir` 下所有檔案（相對於 `root`、已排序）；資料夾不存在時為空。連結與其他特殊項目不跟隨。
-pub fn list_files(root: &Path, dir: &str) -> Result<Vec<String>> {
-    fn walk(path: &Path, rel: &str, out: &mut Vec<String>) -> io::Result<()> {
-        for entry in fs::read_dir(path)? {
-            let entry = entry?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "unsupported file name"))?;
-            let child = format!("{rel}/{name}");
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                walk(&entry.path(), &child, out)?;
-            } else if kind.is_file() {
-                out.push(child);
+/// 個別項目列不出來時記在 `skipped`，不影響其他項目。
+pub fn list_available(root: &Path, dir: &str) -> Listing {
+    fn walk(path: &Path, rel: &str, out: &mut Listing) {
+        let Ok(entries) = fs::read_dir(path) else {
+            out.skipped.push(rel.to_string());
+            return;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                out.skipped.push(rel.to_string());
+                continue;
+            };
+            let raw = entry.file_name();
+            let child = format!("{rel}/{}", raw.to_string_lossy());
+            match entry.file_type() {
+                Ok(_) if raw.to_str().is_none() => out.skipped.push(child),
+                Ok(kind) if kind.is_dir() => walk(&entry.path(), &child, out),
+                Ok(kind) if kind.is_file() => out.files.push(child),
+                Ok(_) => {}
+                Err(_) => out.skipped.push(child),
             }
         }
-        Ok(())
     }
     let path = root.join(dir);
-    let mut out = Vec::new();
-    if path
-        .try_exists()
-        .with_context(|| format!("檢查 {dir} 失敗"))?
-    {
-        walk(&path, dir, &mut out).with_context(|| format!("列出 {dir} 失敗"))?;
+    let mut out = Listing::default();
+    // 「不存在」以外的錯誤交給 `walk` 記錄
+    if path.try_exists().unwrap_or(true) {
+        walk(&path, dir, &mut out);
     }
-    out.sort();
-    Ok(out)
+    out.files.sort();
+    out.skipped.sort();
+    out.skipped.dedup();
+    out
+}
+
+/// 同 [`list_available`]，但任何一項列不出來就是錯誤（要搬移的資料不可遺漏）。
+pub fn list_files(root: &Path, dir: &str) -> Result<Vec<String>> {
+    let listing = list_available(root, dir);
+    match listing.skipped.first() {
+        None => Ok(listing.files),
+        Some(rel) => bail!("無法讀取 {rel}"),
+    }
+}
+
+/// 取消唯讀屬性（唯讀的檔案不能被取代或刪除）。不存在時不做事。
+pub fn make_writable(path: &Path) -> io::Result<()> {
+    let Ok(meta) = fs::metadata(path) else {
+        return Ok(());
+    };
+    let mut permissions = meta.permissions();
+    if !permissions.readonly() {
+        return Ok(());
+    }
+    // 只在 Windows 執行：這只清除唯讀屬性，不改變存取權限
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    fs::set_permissions(path, permissions)
 }
 
 impl Disk<'_> {
@@ -99,7 +137,10 @@ impl Disk<'_> {
             }
             write_synced(&tmp, bytes)
         })?;
-        self.step(&format!("commit {rel}"), || commit_replace(&tmp, &path))?;
+        self.step(&format!("commit {rel}"), || {
+            make_writable(&path)?;
+            commit_replace(&tmp, &path)
+        })?;
         if self.read(rel)? != bytes {
             bail!("{rel} 寫入後的內容不一致");
         }
@@ -121,15 +162,17 @@ impl Disk<'_> {
     /// 刪除檔案（不存在也算成功）。
     pub fn remove(&self, rel: &str) -> Result<()> {
         self.step(&format!("remove {rel}"), || {
-            match fs::remove_file(self.path(rel)) {
+            let path = self.path(rel);
+            make_writable(&path)?;
+            match fs::remove_file(path) {
                 Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
                 _ => Ok(()),
             }
         })
     }
 
-    /// 讓一個不再使用的檔案離開原位：內容仍是 `known` 的副本就刪除；內容不同（之後又改過）
-    /// 則移到備份資料夾的 `superseded`，不刪除使用者的內容。
+    /// 讓一個不再使用的檔案離開原位：內容仍是 `known` 的副本就刪除；內容不同（之後又改過，或沒有
+    /// 別的地方留著它）則移到備份資料夾的 `superseded`，不刪除使用者的內容。
     pub fn retire(&self, rel: &str, known: Option<&FileRecord>, backup_rel: &str) -> Result<()> {
         let is_tmp = Path::new(rel)
             .extension()
@@ -150,24 +193,48 @@ impl Disk<'_> {
         self.remove(rel)
     }
 
-    /// 由內而外刪除空資料夾；還有檔案的留著。
-    pub fn remove_empty_dirs(&self, rel: &str) -> Result<()> {
-        fn walk(path: &Path) -> io::Result<()> {
-            for entry in fs::read_dir(path)? {
-                let entry = entry?;
-                if entry.file_type()?.is_dir() {
-                    walk(&entry.path())?;
-                }
-            }
-            match fs::remove_dir(path) {
-                Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
-                other => other,
-            }
+    /// `rel` 是整併前的檔案：刪除前先確認備份裡的那一份完好，不見了或不同就補寫一份。
+    pub fn ensure_backed_up(&self, record: &FileRecord, backup_rel: &str) -> Result<()> {
+        let live = read_optional(&self.path(&record.rel))?;
+        let Some(live) = live.filter(|bytes| sha256_hex(bytes) == record.sha256) else {
+            return Ok(());
+        };
+        let copy = format!("{backup_rel}/{}", record.rel);
+        let intact = read_optional(&self.path(&copy))
+            .ok()
+            .flatten()
+            .is_some_and(|bytes| bytes == live);
+        if intact {
+            return Ok(());
         }
+        self.write(&copy, &live)
+    }
+
+    /// 由內而外刪除空資料夾；還有檔案的留著。每個資料夾是一個步驟。
+    pub fn remove_empty_dirs(&self, rel: &str) -> Result<()> {
         let path = self.path(rel);
         if !path.is_dir() {
             return Ok(());
         }
-        self.step(&format!("rmdir {rel}"), || walk(&path))
+        for entry in fs::read_dir(&path).with_context(|| format!("列出 {rel} 失敗"))? {
+            let entry = entry.with_context(|| format!("列出 {rel} 失敗"))?;
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                if let Some(name) = entry.file_name().to_str() {
+                    self.remove_empty_dirs(&format!("{rel}/{name}"))?;
+                }
+            }
+        }
+        self.step(&format!("rmdir {rel}"), || match fs::remove_dir(&path) {
+            Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+            other => other,
+        })
+    }
+
+    /// 刪除一個由整併自己寫出的資料夾（逐檔，每個檔案是一個步驟）。
+    pub fn remove_tree(&self, rel: &str) -> Result<()> {
+        for file in list_available(self.root, rel).files {
+            self.remove(&file)?;
+        }
+        self.remove_empty_dirs(rel)
     }
 }

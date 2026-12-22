@@ -444,9 +444,9 @@ pub(super) struct SceneHost {
 }
 
 impl SceneHost {
-    /// 讀取情境檔（損毀時為空）。
-    pub(super) fn load() -> Self {
-        let path = scene_store::default_scenes_path();
+    /// 讀取 `data_dir` 裡的情境檔（損毀時為空）。
+    pub(super) fn load_from(data_dir: &Path) -> Self {
+        let path = data_dir.join("scenes.json");
         Self::with_file(scene_store::load_scenes(&path), path)
     }
 
@@ -1047,7 +1047,10 @@ impl SceneHost {
             ManagerSceneCommand::Delete(id) => self.delete(&id),
             ManagerSceneCommand::UndoDelete => self.undo_delete(),
             ManagerSceneCommand::Export { path } => self.start_export(path, sc),
-            ManagerSceneCommand::Import { path } => self.start_import(path),
+            ManagerSceneCommand::Import { path } => {
+                let in_use = self.keep_keys(&sc.state.persisted.enabled_widgets);
+                self.start_import(path, in_use);
+            }
             ManagerSceneCommand::ConfirmImport { id, choice } => {
                 return self.confirm_import(id, choice, sc);
             }
@@ -1190,14 +1193,23 @@ impl SceneHost {
         }
     }
 
-    fn start_import(&mut self, src: PathBuf) {
+    /// 在背景讀取版面檔。`in_use` 為桌面與情境用到的實例鍵。
+    fn start_import(&mut self, src: PathBuf, in_use: Vec<String>) {
         if self.task.is_some() {
             self.banner(ui_copy::LAYOUT_BUSY);
             return;
         }
+        let data_dir = self
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
         match BackgroundTask::spawn("deskkit-layout-import", "", move || {
             let file = File::open(&src)?;
-            layout_bundle::read_bundle(file)
+            let (mut bundle, stripped) = layout_bundle::read_bundle(file)?;
+            // 整併前的版本匯出的版面檔仍是舊套件：先換成新套件，否則每個都會顯示「尚未安裝」
+            crate::package_migration::migrate_imported(&mut bundle.content, &data_dir, &in_use);
+            Ok((bundle, stripped))
         }) {
             Ok(task) => {
                 self.task = Some(SceneTask::Import(task));

@@ -20,6 +20,7 @@ mod desktop_toast;
 mod diagnostics;
 mod first_run_network;
 mod host_lifecycle;
+mod instance_slots;
 mod launcher_host;
 mod launcher_preview;
 mod live_thumbs;
@@ -1409,8 +1410,9 @@ fn forget_removed_instance_looks(persisted: &mut PersistedLayout, kept: &[String
                 + persisted.widget_fonts.len()
 }
 
-/// 啟動清除時必須保留的實例鍵：啟用中、整併後保留的、情境用到的，以及尚未收尾的整併用到的。
-fn startup_keep_keys(
+/// 仍有人使用、不可清除也不可重新配置的實例鍵：啟用中、整併後保留的、情境用到的，以及尚未收尾的
+/// 整併用到的。
+fn keys_in_use(
     persisted: &PersistedLayout,
     scenes: &scenes::SceneHost,
     data_dir: &Path,
@@ -1427,53 +1429,145 @@ fn startup_keep_keys(
     .collect()
 }
 
-/// 啟動時把舊的單一用途套件整併為新套件（見 [`package_migration`]），並重新讀取改寫後的版面。
-/// 失敗時保留原本的設定並記錄，下次啟動再試。
-fn migrate_legacy_packages(
-    search_dirs: &[(PathBuf, PackageSource)],
-    layout_path: &Path,
+/// 啟動時整理實例資料的條件。
+struct StartupInstances<'a> {
+    search_dirs: &'a [(PathBuf, PackageSource)],
+    data_dir: &'a Path,
+    layout_path: &'a Path,
+    removal_paths: &'a RemovalPaths,
+    /// 真的讀到了佈局檔
+    layout_loaded: bool,
+    /// 整併舊套件（只在一般常駐執行時）
+    migrate: bool,
+}
+
+/// 整併舊套件 → 讀取情境 → 清除已移除的額外實例（`FP-30`）。**順序不可對調**：情境要在換鍵之後才讀，
+/// 清除時的保留清單才會是新的鍵。回傳情境與要給使用者看的訊息。
+fn settle_instances(
+    startup: &StartupInstances<'_>,
     persisted: &mut PersistedLayout,
-) {
-    // 前面的步驟可能有延後寫入的版面：先寫出，整併才會讀到
-    persist::flush_all();
-    let data_dir = default_data_dir();
-    let held = package_migration::held_packages(&PackageRegistry::discover(search_dirs));
-    // 更新失敗會還原舊版：在那之前保留舊檔案（更新快照不含小工具資料與憑證）
+) -> (scenes::SceneHost, Option<(String, String)>) {
+    let mut notice = None;
+    if startup.layout_loaded && startup.migrate {
+        notice = migrate_legacy_packages(startup, persisted);
+    }
+    let pruned =
+        startup.layout_loaded && package_migration::prune_retained(persisted, startup.data_dir);
+    let scenes = scenes::SceneHost::load_from(startup.data_dir);
+    // 只在真的讀到佈局檔時清除：讀不到（損毀、不支援的新版）時啟用清單是空的預設值，
+    // 清除會把所有副本的設定與資料當成已移除而永久刪掉
+    if !startup.layout_loaded {
+        return (scenes, notice);
+    }
+    // 情境（`R-27`）：其他情境用到的額外實例不在啟用清單中，但設定與資料不可被清除
+    let keep = keys_in_use(persisted, &scenes, startup.data_dir);
+    let swept = removal::sweep_removed_instances(&keep, startup.removal_paths);
+    if forget_removed_instance_looks(persisted, &keep) || pruned || !swept.is_empty() {
+        tracing::info!(count = swept.len(), "已清除移除的額外實例資料");
+        if let Err(err) = persist::save_layout_debounced(startup.layout_path, persisted) {
+            tracing::warn!(error = %err, "更新佈局失敗");
+        }
+    }
+    (scenes, notice)
+}
+
+/// 整併後何時刪除舊檔案。更新失敗會還原舊版：在那之前保留（更新快照不含小工具資料與憑證）。
+fn migration_clean_up(data_dir: &Path) -> package_migration::CleanUp {
     let updates = data_dir.join("updates");
     let can_roll_back = apply_update::journal_path(&updates).exists()
         || updates.join(apply_update::SNAPSHOT_DIR_NAME).exists();
+    if can_roll_back {
+        package_migration::CleanUp::Keep
+    } else {
+        package_migration::CleanUp::OnLaterLaunch
+    }
+}
+
+/// 啟動時把舊的單一用途套件整併為新套件（見 [`package_migration`]），並重新讀取改寫後的版面。
+/// 失敗時保留原本的設定並記錄，下次啟動再試；回傳要給使用者看的訊息。
+fn migrate_legacy_packages(
+    startup: &StartupInstances<'_>,
+    persisted: &mut PersistedLayout,
+) -> Option<(String, String)> {
+    let data_dir = startup.data_dir;
+    // 前面的步驟可能有延後寫入的內容：先寫出，整併才會讀到。寫不出去時不可用磁碟上的舊內容整併
+    let unsaved = persist::flush_all()
+        .into_iter()
+        .find(|(path, _)| path.starts_with(data_dir));
+    if let Some((path, err)) = unsaved {
+        tracing::error!(path = %path.display(), error = %err, "設定寫不出去，這次不整併舊小工具");
+        return Some(migration_failed_notice(None));
+    }
+    let held = package_migration::held_packages(&PackageRegistry::discover(startup.search_dirs));
     let result = package_migration::run(&package_migration::Options {
-        data_dir: &data_dir,
+        data_dir,
         held: &held,
         first_run_order: &LEGACY_STARTER_WIDGET_IDS,
         now: SystemTime::now(),
         utc_offset_minutes: deskkit_connect::local_utc_offset_minutes(),
-        clean_up: if can_roll_back {
-            package_migration::CleanUp::Keep
-        } else {
-            package_migration::CleanUp::OnLaterLaunch
-        },
+        clean_up: migration_clean_up(data_dir),
+        free_bytes: deskkit_desktop::free_disk_bytes(data_dir),
     });
     // 整併直接改寫檔案：延後寫入佇列不可再以「上次寫過相同內容」略過
     persist::forget_all();
-    match result {
+    let unreadable = match result {
         Ok(
             package_migration::Outcome::NotNeeded | package_migration::Outcome::LayoutUnavailable,
-        ) => return,
+        ) => return None,
         Ok(outcome) => {
             tracing::info!(
                 "舊小工具整併：{}",
                 package_migration::describe(&outcome).trim_end()
             );
+            match outcome {
+                package_migration::Outcome::Waiting(keys) => keys,
+                package_migration::Outcome::Migrated(summary) => summary.unreadable,
+                _ => Vec::new(),
+            }
         }
         Err(err) => {
             tracing::error!(error = %format!("{err:#}"), "舊小工具整併失敗，保留原本的設定，下次啟動再試");
+            return Some(migration_failed_notice(err.downcast_ref()));
         }
-    }
-    let (layout, loaded) = load_layout_checked(layout_path);
+    };
+    // 版面已由整併改寫：任何還沒寫出的舊版面都不可再蓋掉它
+    persist::discard(startup.layout_path);
+    let (layout, loaded) = load_layout_checked(startup.layout_path);
     if loaded {
         *persisted = layout;
     }
+    let missing = unreadable
+        .iter()
+        .filter(|key| persisted.enabled_widgets.contains(key))
+        .count();
+    (missing > 0).then(|| {
+        (
+            format!("有 {missing} 個小工具暫時沒有顯示"),
+            "它們的檔案目前打不開，可能正被其他程式使用。你的設定和資料都還在。\
+             請關閉備份或同步軟體，再重新開啟 DeskKit。"
+                .to_string(),
+        )
+    })
+}
+
+/// 整併沒有完成時的系統匣訊息：設定都還在，以及該怎麼做。
+fn migration_failed_notice(space: Option<&package_migration::NotEnoughSpace>) -> (String, String) {
+    let title = "小工具還沒有更新完成".to_string();
+    let body = space.map_or_else(
+        || {
+            "你的設定和資料都還在，沒有遺失。請結束 DeskKit 再重新開啟；\
+             如果又看到這則訊息，請先重新啟動電腦。"
+                .to_string()
+        },
+        |space| {
+            format!(
+                "磁碟空間不足。你的設定和資料都還在，沒有遺失。\
+                 請空出至少 {} MB，再重新開啟 DeskKit。",
+                space.needed_mb
+            )
+        },
+    );
+    (title, body)
 }
 
 /// 同一小工具已佔用的實例數（第一個的位置永遠保留；與管理中心同一規則，`FP-30`）。
@@ -1526,6 +1620,7 @@ fn duplicate_widget_instance(
     registry: &PackageRegistry,
     source_key: &str,
     paths: &RemovalPaths,
+    reserved: &BTreeSet<String>,
 ) -> Option<String> {
     let package = deskkit_common::package_of(source_key);
     let size = persisted
@@ -1537,8 +1632,7 @@ fn duplicate_widget_instance(
                 .get(package)
                 .map(|p| p.manifest.widget.default_size)
         })?;
-    let key = add_widget_instance(persisted, registry, package, size)?;
-    removal::purge_instance_data(&key, paths);
+    let key = add_widget_instance(persisted, registry, package, size, paths, reserved)?;
     let configs_dir = paths.configs_dir.as_path();
     if let Some(tone) = persisted.widget_tones.get(source_key).copied() {
         persisted.widget_tones.insert(key.clone(), tone);
@@ -2736,7 +2830,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         if !register_application_restart(&restart_command_line(&restart_args)) {
             tracing::warn!("無法向 Windows 註冊當機後自動重新啟動");
         }
-        note
+        note.map(|(title, body)| (title.to_string(), body.to_string()))
     } else {
         None
     };
@@ -2780,31 +2874,21 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
         &mut persisted,
         &layout_path,
     );
-    // 舊的單一用途套件整併為新套件：必須在清除額外實例之前（它們的設定要先搬走）
-    if layout_loaded && tracks_session {
-        migrate_legacy_packages(&search_dirs, &layout_path, &mut persisted);
-    }
-    let pruned =
-        layout_loaded && package_migration::prune_retained(&mut persisted, &default_data_dir());
-    // 上次移除的額外實例（`FP-30`）：復原時限已過，清除它們的設定、資料與外觀覆寫
-    // 只在真的讀到佈局檔時清除：讀不到（損毀、不支援的新版）時啟用清單是空的預設值，
-    // 清除會把所有副本的設定與資料當成已移除而永久刪掉
-    // 情境（`R-27`）：其他情境用到的額外實例不在啟用清單中，但設定與資料不可被清除
-    let mut scenes = scenes::SceneHost::load();
-    let keep = startup_keep_keys(&persisted, &scenes, &default_data_dir());
-    let swept = if layout_loaded {
-        removal::sweep_removed_instances(&keep, &removal_paths)
-    } else {
-        Vec::new()
-    };
-    if layout_loaded
-        && (forget_removed_instance_looks(&mut persisted, &keep) || pruned || !swept.is_empty())
-    {
-        tracing::info!(count = swept.len(), "已清除移除的額外實例資料");
-        if let Err(err) = persist::save_layout_debounced(&layout_path, &persisted) {
-            tracing::warn!(error = %err, "更新佈局失敗");
-        }
-    }
+    // 舊的單一用途套件整併為新套件，再清除上次移除的額外實例（`FP-30`，復原時限已過）
+    let data_dir = default_data_dir();
+    let (mut scenes, migration_notice) = settle_instances(
+        &StartupInstances {
+            search_dirs: &search_dirs,
+            data_dir: &data_dir,
+            layout_path: &layout_path,
+            removal_paths: &removal_paths,
+            layout_loaded,
+            migrate: tracks_session,
+        },
+        &mut persisted,
+    );
+    // 小工具沒有顯示的原因比上次意外結束更要緊：兩者都有時先說這個
+    pending_recovery_notification = migration_notice.or(pending_recovery_notification);
     let mut registry =
         PackageRegistry::discover_excluding_bundled(&search_dirs, &persisted.removed_bundled);
     // 舊版以 stem 記錄的啟用清單一次換成套件 ID（右鍵移除、再放一個等都以實例鍵比對）
@@ -2841,7 +2925,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
     if let Some(ref mut tray_host) = tray {
         tray_host.set_theme_follows_system(theme_follows_system(opts, &persisted));
         if let Some((title, body)) = pending_recovery_notification.take() {
-            let _ = tray_host.show_notification(title, body);
+            let _ = tray_host.show_notification(&title, &body);
         }
     }
     // GPU 裝置遺失後重建失敗時不結束主迴圈：依退避重試
@@ -3459,11 +3543,15 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                 | WidgetMenuCommand::RemoveFromDesktop
                 | WidgetMenuCommand::Duplicate => {
                     if command == WidgetMenuCommand::Duplicate {
+                        let reserved = keys_in_use(&persisted, &scenes, &data_dir)
+                            .into_iter()
+                            .collect();
                         let _ = duplicate_widget_instance(
                             &mut persisted,
                             &registry,
                             &widget_id,
                             &removal_paths,
+                            &reserved,
                         );
                     } else {
                         apply_widget_menu_layout_change(&mut persisted, &widget_id, command);
@@ -3516,7 +3604,7 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                     tray_retry.record_success();
                     tracing::info!("已重新建立系統匣");
                     if let Some((title, body)) = pending_recovery_notification.take() {
-                        let _ = host.show_notification(title, body);
+                        let _ = host.show_notification(&title, &body);
                     }
                     tray = Some(host);
                     tray_scene_rev = 0;
@@ -4677,26 +4765,17 @@ fn run_live_desktop_host(opts: &CliOptions, process_started: Instant) -> Result<
                                         &mut widgets,
                                         false,
                                     );
-                                    for add in &res.add_instances {
-                                        if restore_retained_instance(
-                                            &mut persisted,
-                                            &configs_dir,
-                                            add,
-                                        ) {
-                                            continue;
-                                        }
-                                        if let Some(key) = add_widget_instance(
-                                            &mut persisted,
-                                            &registry,
-                                            &add.package,
-                                            add.size,
-                                        ) {
-                                            removal::purge_instance_data(&key, &removal_paths);
-                                            set_new_instance_mode(
+                                    if !res.add_instances.is_empty() {
+                                        let reserved = keys_in_use(&persisted, &scenes, &data_dir)
+                                            .into_iter()
+                                            .collect();
+                                        for add in &res.add_instances {
+                                            let _ = place_instance(
+                                                &mut persisted,
                                                 &registry,
-                                                &configs_dir,
-                                                &key,
                                                 add,
+                                                &removal_paths,
+                                                &reserved,
                                             );
                                         }
                                     }
@@ -6278,28 +6357,23 @@ fn apply_widget_update(
 
 /// 在桌面上再放一個同樣的小工具（`FP-30`）：配置新的序號，以預設設定與指定尺寸啟用。
 /// 序號 1 永遠保留給第一個實例（它停用時保留的設定不會被新實例取代）。回傳新實例鍵（已達上限或套件
-/// 不存在時 `None`）；呼叫端應以 [`removal::purge_instance_data`] 清掉同序號舊實例殘留的檔案。
+/// 不存在時 `None`）。`reserved` 為仍有人使用的鍵（見 [`keys_in_use`]），不會配給新實例。
 fn add_widget_instance(
     persisted: &mut PersistedLayout,
     registry: &PackageRegistry,
     package: &str,
     size: WidgetSize,
+    paths: &RemovalPaths,
+    reserved: &BTreeSet<String>,
 ) -> Option<String> {
     let pkg = registry.get(package)?;
     if !pkg.manifest.widget.sizes.contains(&size) {
         return None;
     }
-    let used: Vec<u16> = persisted
-        .enabled_widgets
-        .iter()
-        // 停用但必須保留資料的實例同樣佔用序號，否則新實例會清掉它們
-        .chain(&persisted.retained_instances)
-        .filter_map(|k| deskkit_common::InstanceKey::parse(k))
-        .filter(|k| k.package() == package)
-        .map(|k| k.index())
-        .collect();
-    let index = deskkit_common::instance::next_free_index(used)?;
-    let key = deskkit_common::InstanceKey::new(package, index)?.to_string();
+    let key = instance_slots::allocate(&persisted.enabled_widgets, reserved, package)?;
+    if !removal::purge_for_new_instance(&key, paths, reserved) {
+        return None;
+    }
     // 同序號的舊實例（已移除、尚未清除）留下的外觀設定與各螢幕組合的位置不沿用
     persisted.widget_tones.remove(&key);
     persisted.widget_fonts.remove(&key);
@@ -6307,28 +6381,52 @@ fn add_widget_instance(
         placements.retain(|p| p.stem != key);
     }
     persisted.dormant_placements.remove(&key);
-    if pkg.source == PackageSource::UserInstalled && crash_recovery::safe_mode_blocks(package) {
-        crash_recovery::allow_in_safe_mode(package);
-    }
+    allow_user_added(pkg);
     persisted.enabled_widgets.push(key.clone());
     persisted.widget_sizes.insert(key.clone(), size);
     Some(key)
 }
 
-/// 新增的小工具有停用中的同模式保留實例時改為重新啟用它：設定與內容（例如待辦）都會回來。
-fn restore_retained_instance(
+/// 展示架的「加入」：停用中的同一種小工具連同設定與內容（例如待辦）回到桌面，沒有才放一個新的
+/// （見 [`instance_slots`]）。模式不同的停用實例不動。
+fn place_instance(
     persisted: &mut PersistedLayout,
-    configs_dir: &Path,
+    registry: &PackageRegistry,
     add: &deskkit_render::ManagerInstanceAdd,
-) -> bool {
-    let Some(key) = add.mode.as_deref().and_then(|mode| {
-        package_migration::retained_instance_for_mode(persisted, configs_dir, &add.package, mode)
-    }) else {
-        return false;
+    paths: &RemovalPaths,
+    reserved: &BTreeSet<String>,
+) -> Option<String> {
+    let pkg = registry.get(&add.package)?;
+    if !pkg.manifest.widget.sizes.contains(&add.size) {
+        return None;
+    }
+    let reuse = instance_slots::reusable(
+        persisted,
+        &pkg.manifest,
+        paths,
+        add.mode.as_deref(),
+        reserved,
+    );
+    let key = match &reuse {
+        Some(reuse) => {
+            allow_user_added(pkg);
+            persisted.widget_sizes.insert(reuse.key.clone(), add.size);
+            persisted.enabled_widgets.push(reuse.key.clone());
+            reuse.key.clone()
+        }
+        None => add_widget_instance(persisted, registry, &add.package, add.size, paths, reserved)?,
     };
-    persisted.widget_sizes.insert(key.clone(), add.size);
-    persisted.enabled_widgets.push(key);
-    true
+    if reuse.is_none_or(|reuse| reuse.is_blank) {
+        set_new_instance_mode(registry, &paths.configs_dir, &key, add);
+    }
+    Some(key)
+}
+
+/// 安全模式中使用者親自加入的第三方小工具：視同逐一允許載入。
+fn allow_user_added(pkg: &InstalledWidgetPackage) {
+    if pkg.source == PackageSource::UserInstalled && crash_recovery::safe_mode_blocks(pkg.id()) {
+        crash_recovery::allow_in_safe_mode(pkg.id());
+    }
 }
 
 /// 管理中心只列出已安裝的套件：整併失敗而暫時沒有套件可載入的舊小工具留在啟用清單，下次啟動再試。
@@ -13180,6 +13278,15 @@ label = "開始／暫停"
         );
     }
 
+    fn instance_test_paths(root: &Path) -> RemovalPaths {
+        RemovalPaths {
+            user_packages_dir: root.join("packages"),
+            configs_dir: root.join("configs"),
+            data_root: root.join("widget-data"),
+            trust_path: root.join("trust.json"),
+        }
+    }
+
     /// 臨時資料夾中一個最小的內建套件（`FP-30` 測試用）。
     fn instance_test_registry(tag: &str) -> (PathBuf, PackageRegistry) {
         let root = std::env::temp_dir().join(format!(
@@ -13329,6 +13436,7 @@ preferred_interval_ms = 60000
     #[test]
     fn adding_instances_fills_gaps_and_stops_at_the_limit() {
         let (root, registry) = instance_test_registry("add");
+        let paths = instance_test_paths(&root);
         let mut persisted = PersistedLayout::default();
         // 第一個實例不在桌面上（停用、保留設定）：新的一個不取代它，從 2 開始
         assert_eq!(
@@ -13336,7 +13444,9 @@ preferred_interval_ms = 60000
                 &mut persisted,
                 &registry,
                 "com.example.multi",
-                WidgetSize::Small2x2
+                WidgetSize::Small2x2,
+                &paths,
+                &BTreeSet::new(),
             )
             .as_deref(),
             Some("com.example.multi#2")
@@ -13351,7 +13461,9 @@ preferred_interval_ms = 60000
                 &mut persisted,
                 &registry,
                 "com.example.multi",
-                WidgetSize::Medium4x2
+                WidgetSize::Medium4x2,
+                &paths,
+                &BTreeSet::new(),
             )
             .as_deref(),
             Some("com.example.multi#5")
@@ -13367,7 +13479,9 @@ preferred_interval_ms = 60000
                 &mut persisted,
                 &registry,
                 "com.example.multi",
-                WidgetSize::Large4x4
+                WidgetSize::Large4x4,
+                &paths,
+                &BTreeSet::new(),
             ),
             None
         );
@@ -13376,7 +13490,9 @@ preferred_interval_ms = 60000
                 &mut persisted,
                 &registry,
                 "com.example.gone",
-                WidgetSize::Small2x2
+                WidgetSize::Small2x2,
+                &paths,
+                &BTreeSet::new(),
             ),
             None
         );
@@ -13385,6 +13501,8 @@ preferred_interval_ms = 60000
             &registry,
             "com.example.multi",
             WidgetSize::Small2x2,
+            &paths,
+            &BTreeSet::new(),
         )
         .is_some()
         {}
@@ -13399,6 +13517,7 @@ preferred_interval_ms = 60000
     #[test]
     fn retained_instances_count_as_occupied_and_keep_their_looks() {
         let (root, registry) = instance_test_registry("retained");
+        let paths = instance_test_paths(&root);
         let retained = "com.example.multi#2".to_string();
         let mut persisted = PersistedLayout {
             retained_instances: vec![retained.clone()],
@@ -13412,6 +13531,8 @@ preferred_interval_ms = 60000
             &registry,
             "com.example.multi",
             WidgetSize::Small2x2,
+            &paths,
+            &BTreeSet::from([retained.clone()]),
         );
         assert_eq!(key.as_deref(), Some("com.example.multi#3"));
         let kept = [
@@ -13421,36 +13542,6 @@ preferred_interval_ms = 60000
         .concat();
         assert!(!forget_removed_instance_looks(&mut persisted, &kept));
         assert!(persisted.widget_fonts.contains_key(&retained));
-
-        // 再新增同一模式：沿用保留的實例，而不是另開新的
-        let configs = root.join("configs");
-        fs::create_dir_all(&configs).expect("configs");
-        fs::write(
-            configs.join("com.example.multi#2.toml"),
-            "[values]\nmode = \"todo\"\n",
-        )
-        .expect("config");
-        let add = |mode: &str| deskkit_render::ManagerInstanceAdd {
-            package: "com.example.multi".into(),
-            size: WidgetSize::Medium4x2,
-            mode: Some(mode.into()),
-        };
-        assert!(!restore_retained_instance(
-            &mut persisted,
-            &configs,
-            &add("pomodoro")
-        ));
-        assert!(restore_retained_instance(
-            &mut persisted,
-            &configs,
-            &add("todo")
-        ));
-        assert!(persisted.enabled_widgets.contains(&retained));
-        assert!(!restore_retained_instance(
-            &mut persisted,
-            &configs,
-            &add("todo")
-        ));
 
         // 整併失敗時舊套件可能已不在安裝中：不可因管理中心沒有列出就丟掉
         let before = vec!["com.deskkit.clock#2".to_string(), "com.example.gone".into()];
@@ -13522,12 +13613,7 @@ preferred_interval_ms = 60000
     #[test]
     fn duplicating_copies_size_look_and_settings_and_removed_copies_are_forgotten_at_startup() {
         let (root, registry) = instance_test_registry("dup");
-        let paths = RemovalPaths {
-            user_packages_dir: root.join("packages"),
-            configs_dir: root.join("configs"),
-            data_root: root.join("widget-data"),
-            trust_path: root.join("trust.json"),
-        };
+        let paths = instance_test_paths(&root);
         let configs = paths.configs_dir.clone();
         fs::create_dir_all(&configs).expect("configs");
         // 同序號舊實例的殘留：複製前先清掉
@@ -13543,7 +13629,13 @@ preferred_interval_ms = 60000
                 .collect(),
             ..PersistedLayout::default()
         };
-        let key = duplicate_widget_instance(&mut persisted, &registry, "com.example.multi", &paths);
+        let key = duplicate_widget_instance(
+            &mut persisted,
+            &registry,
+            "com.example.multi",
+            &paths,
+            &BTreeSet::new(),
+        );
         assert_eq!(key.as_deref(), Some("com.example.multi#2"));
         assert!(!paths.data_root.join("com.example.multi#2").exists());
         assert_eq!(

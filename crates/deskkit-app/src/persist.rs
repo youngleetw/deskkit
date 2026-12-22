@@ -189,6 +189,12 @@ impl PersistQueue {
         self.last_written.remove(path);
     }
 
+    /// 見 [`discard`]。
+    pub fn discard(&mut self, path: &Path) {
+        self.pending.remove(path);
+        self.forget(path);
+    }
+
     /// 見 [`write_through`]：先寫出延後中的內容，再執行同步寫入 `write`，最後忘記雜湊。
     /// 先寫出失敗時舊內容仍在佇列（稍後重試）；`succeeded` 判定同步寫入成功時把它丟掉，
     /// 否則重試時會以舊內容蓋掉剛寫入的新內容。
@@ -314,6 +320,11 @@ pub fn write_through<T>(
     succeeded: impl FnOnce(&T) -> bool,
 ) -> T {
     lock().write_through(path, Instant::now(), write, succeeded)
+}
+
+/// 檔案已由別的寫入者完整改寫：丟掉它尚未寫出的舊內容（否則稍後會蓋掉新的），並忘記雜湊。
+pub fn discard(path: &Path) {
+    lock().discard(path);
 }
 
 /// 刪除了一批資料（例如移除小工具）：忘記全部雜湊，之後的寫入一律重新比對磁碟。
@@ -495,6 +506,21 @@ mod tests {
         assert_eq!(fs::read(&bad).expect("bad"), b"nope");
         assert!(q.flush_all(now).is_empty(), "再呼叫一次不做事");
         assert_eq!(q.next_due(), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discarded_content_never_overwrites_the_file() {
+        let root = temp_root("discard");
+        let file = root.join("layout.json");
+        let mut q = PersistQueue::default();
+        let now = Instant::now();
+        q.submit(&file, b"stale".to_vec(), cfg(), now);
+        fs::write(&file, b"migrated").expect("write");
+        q.discard(&file);
+        assert_eq!(q.next_due(), None);
+        assert!(q.flush_all(now).is_empty());
+        assert_eq!(fs::read(&file).expect("read"), b"migrated");
         let _ = fs::remove_dir_all(&root);
     }
 

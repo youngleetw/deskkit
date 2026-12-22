@@ -13,7 +13,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -318,6 +318,8 @@ struct Delivered {
 /// 主迴圈擁有的通知送出器。
 pub(super) struct Notifier {
     center: CenterHandle,
+    /// 啟動時尚未收尾的整併（舊鍵 → 新鍵）
+    renames: BTreeMap<String, String>,
     path: PathBuf,
     toast: SystemToast,
     recent: VecDeque<Delivered>,
@@ -352,6 +354,9 @@ impl Notifier {
         let icon = layout_path.with_file_name("deskkit-notify.ico");
         Self {
             center,
+            renames: crate::package_migration::pending_renames(
+                layout_path.parent().unwrap_or(layout_path),
+            ),
             path,
             toast: SystemToast::spawn(Some(icon)),
             recent: VecDeque::with_capacity(RECENT_DELIVERIES),
@@ -373,7 +378,10 @@ impl Notifier {
         let outgoing = {
             let mut center = self.center.lock();
             if !center.schedule.is_empty() {
-                center.retain(|key| keeps_schedule(key, persisted, registry), now_ms);
+                center.retain(
+                    |key| keeps_schedule(key, &self.renames, persisted, registry),
+                    now_ms,
+                );
             }
             center.poll(now_ms);
             if let Some(store) = center.take_save(now_ms) {
@@ -835,7 +843,14 @@ pub(super) fn preview_states(
 
 /// 這個實例的提醒是否還要保留：小工具在桌面上，且套件仍有通知權限。停用中（含整併後保留資料）的
 /// 小工具不提醒。
-fn keeps_schedule(key: &str, persisted: &PersistedLayout, registry: &PackageRegistry) -> bool {
+/// `renames` 為尚未收尾的整併（舊鍵 → 新鍵）：還記在舊鍵下的提醒依新的實例判斷，下次啟動才換鍵。
+fn keeps_schedule(
+    key: &str,
+    renames: &BTreeMap<String, String>,
+    persisted: &PersistedLayout,
+    registry: &PackageRegistry,
+) -> bool {
+    let key = renames.get(key).map_or(key, String::as_str);
     persisted.enabled_widgets.iter().any(|k| k == key)
         && registry.get(deskkit_common::package_of(key)).map_or_else(
             // 舊套件還沒整併成功（下次啟動會再試）：提醒要跟著搬，不可先刪
@@ -855,10 +870,34 @@ mod tests {
             enabled_widgets: vec!["com.deskkit.pomodoro#2".into(), "com.example.gone".into()],
             ..PersistedLayout::default()
         };
-        let keeps = |key: &str| keeps_schedule(key, &persisted, &registry);
+        let keeps = |key: &str| keeps_schedule(key, &BTreeMap::new(), &persisted, &registry);
         assert!(keeps("com.deskkit.pomodoro#2"));
         assert!(!keeps("com.deskkit.pomodoro"), "不在桌面上");
         assert!(!keeps("com.example.gone"), "套件已移除");
+
+        // 已整併、但提醒檔還沒改寫成功：依新的實例判斷
+        let renames = BTreeMap::from([
+            (
+                "com.deskkit.countdown".to_string(),
+                "com.deskkit.pomodoro#2".to_string(),
+            ),
+            (
+                "com.deskkit.clock".to_string(),
+                "com.deskkit.time".to_string(),
+            ),
+        ]);
+        assert!(keeps_schedule(
+            "com.deskkit.countdown",
+            &renames,
+            &persisted,
+            &registry
+        ));
+        assert!(!keeps_schedule(
+            "com.deskkit.clock",
+            &renames,
+            &persisted,
+            &registry
+        ));
     }
 
     fn note(title: &str) -> Notification {

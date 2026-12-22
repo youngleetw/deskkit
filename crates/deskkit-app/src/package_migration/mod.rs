@@ -3,16 +3,19 @@
 //! 換鍵規則是 [`deskkit_common::family::migration`] 的純函數；本模組負責落盤，原則是**任何一刻中斷
 //! 都不會遺失資料，下次啟動會接續或退回**：
 //!
-//! 1. 完整備份到 `backups\before-widget-merge-<時間>`（逐檔比對；含還原說明）。
+//! 1. 備份到 `backups\before-widget-merge-<時間>`（逐檔比對；含還原說明）。要搬移與改寫的檔案一定要
+//!    備份成功；與整併無關、讀不到或太大的檔案略過並列在說明裡。
 //! 2. 寫下日誌 `package-migration\journal.json`（換鍵對照與檔案雜湊；不含任何設定內容）。
 //! 3. 以新的鍵寫出設定、資料與憑證的**副本**。舊檔案完全不動。
 //! 4. 原子儲存版面，連同這次整併的編號——這是唯一的分界點：編號與日誌相同就是「已整併」，
 //!    否則一律視為沒有發生過，刪掉第 3 步的副本後重新開始。
 //! 5. 改寫情境、提醒與版面備份（可重複執行）。
 //! 6. **之後的啟動**才刪除舊檔案，而且必須沒有可復原的更新：更新失敗還原舊版時，更新快照
-//!    不含 `widget-data` 與 `secrets`，舊版仍要找得到它們。
+//!    不含 `widget-data` 與 `secrets`，舊版仍要找得到它們。刪除前逐一確認新的副本存在、備份完好；
+//!    只能推斷「應該整併過」時（版面沒有編號）先補上編號，不在同一次啟動刪除。
 //!
-//! 失敗時記錄原因並保留原本的設定，下次啟動再試。備份永遠不會自動刪除。
+//! 失敗時記錄原因並保留原本的設定，下次啟動再試；這次寫到一半或沒有用到的備份一併清掉。個別小工具的
+//! 檔案讀不到時只留下那一個，其餘照常整併。已完成的整併的備份永遠不會自動刪除。
 
 #![forbid(unsafe_code)]
 
@@ -26,17 +29,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
+use deskkit_common::atomic_file::sibling_with_suffix;
 use deskkit_common::family::migration::{
-    LEGACY_MIGRATION_MAP, MigrationPlan, StoredConfig, renamed_legacy,
+    KeyMigration, LEGACY_MIGRATION_MAP, StoredConfig, renamed_legacy,
 };
+use deskkit_common::family::registry::MODE_CONFIG_KEY;
 use deskkit_common::package::{PackageRegistry, PackageSource};
 use deskkit_common::trust::sha256_hex;
 use deskkit_common::widget_config::{StoredConfigFile, read_stored_config, stored_config_bytes};
 use deskkit_common::{InstanceKey, package_of};
 use deskkit_connect::credential_files::{CredentialMove, SECRETS_DIR, plan_credential_moves};
+use deskkit_desktop::layout_bundle::SceneContent;
 use deskkit_desktop::scene_store::{SceneFile, parse_scene_file, serialize_scenes};
 use deskkit_desktop::{
     PersistedLayout, load_layout_checked, refresh_backups_after_migration, serialize_layout,
@@ -44,7 +50,7 @@ use deskkit_desktop::{
 };
 use serde::{Deserialize, Serialize};
 
-use files::{Disk, FileRecord, StepHook, list_files, read_optional};
+use files::{Disk, FileRecord, StepHook, list_available, list_files, make_writable, read_optional};
 pub use transform::Held;
 use transform::{DiskKeys, KeyMap};
 
@@ -62,6 +68,14 @@ const JOURNAL_DIR: &str = "package-migration";
 const JOURNAL_FILE: &str = "package-migration/journal.json";
 const JOURNAL_VERSION: u32 = 1;
 
+/// 與整併無關的檔案放進備份的上限：每個小工具的資料、合計大小與檔案數。備份在啟動時進行，必須遠快於
+/// 更新程式等待新版就緒的時限（45 秒）。
+const OPTIONAL_GROUP_BYTES: u64 = 4 << 20;
+const OPTIONAL_TOTAL_BYTES: u64 = 24 << 20;
+const OPTIONAL_FILES: usize = 300;
+/// 備份與副本之外另外保留的磁碟空間
+const SPACE_MARGIN: u64 = 16 << 20;
+
 /// 進行中的整併。只記錄鍵、相對路徑與雜湊，不含設定內容、待辦文字或憑證。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Journal {
@@ -70,6 +84,9 @@ struct Journal {
     id: String,
     /// 備份資料夾的相對路徑
     backup: String,
+    /// 備份是這次整併建立的（沒有完成時可以一併移除）；沿用先前的備份時為 `false`
+    #[serde(default)]
+    owns_backup: bool,
     /// 舊鍵 → 新鍵
     keys: KeyMap,
     /// 這次沒有處理的舊套件
@@ -96,7 +113,24 @@ pub struct Options<'a> {
     pub utc_offset_minutes: i32,
     /// 何時刪除舊檔案
     pub clean_up: CleanUp,
+    /// 磁碟剩餘空間（位元組）；不知道時為 `None`（不檢查）
+    pub free_bytes: Option<u64>,
 }
+
+/// 磁碟空間不足，還沒有改動任何檔案。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotEnoughSpace {
+    /// 需要的空間（MB）
+    pub needed_mb: u64,
+}
+
+impl std::fmt::Display for NotEnoughSpace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "磁碟空間不足：需要 {} MB", self.needed_mb)
+    }
+}
+
+impl std::error::Error for NotEnoughSpace {}
 
 /// 何時刪除舊鍵的檔案。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +167,8 @@ pub struct Summary {
     pub scenes: usize,
     /// 備份資料夾
     pub backup: PathBuf,
+    /// 檔案目前讀不到而留在原處的小工具（下次啟動再試）
+    pub unreadable: Vec<String>,
     /// 需要留意的事項
     pub warnings: Vec<String>,
 }
@@ -142,6 +178,8 @@ pub struct Summary {
 pub enum Outcome {
     /// 沒有舊套件的資料（全新安裝或已整併完成）：沒有改動任何檔案
     NotNeeded,
+    /// 還沒整併的小工具目前都讀不到檔案：沒有改動任何檔案，下次啟動再試
+    Waiting(Vec<String>),
     /// 讀不到版面，或它來自更新的版本：不判斷、不改動
     LayoutUnavailable,
     /// 這次完成了整併
@@ -155,7 +193,7 @@ pub enum Outcome {
 
 /// 這次不能整併的舊套件：目標的整合套件不存在，或使用中的是使用者自己安裝的版本。
 pub fn held_packages(registry: &PackageRegistry) -> Held {
-    LEGACY_MIGRATION_MAP
+    let packages = LEGACY_MIGRATION_MAP
         .iter()
         .filter(|legacy| legacy.is_renamed())
         .filter(|legacy| {
@@ -165,22 +203,28 @@ pub fn held_packages(registry: &PackageRegistry) -> Held {
                     .is_some_and(|pkg| pkg.source == PackageSource::UserInstalled)
         })
         .map(|legacy| legacy.legacy_id.to_string())
-        .collect()
+        .collect();
+    Held {
+        packages,
+        keys: BTreeSet::new(),
+    }
+}
+
+/// 進行中（尚未收尾）的整併：舊鍵 → 新鍵。
+pub fn pending_renames(data_dir: &Path) -> BTreeMap<String, String> {
+    fs::read(data_dir.join(JOURNAL_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Journal>(&raw).ok())
+        .map(|journal| journal.keys)
+        .unwrap_or_default()
 }
 
 /// 進行中（尚未收尾）的整併用到的新舊鍵：清除流程不可刪除它們的檔案。
 pub fn protected_keys(data_dir: &Path) -> Vec<String> {
-    fs::read(data_dir.join(JOURNAL_FILE))
-        .ok()
-        .and_then(|raw| serde_json::from_slice::<Journal>(&raw).ok())
-        .map(|journal| {
-            journal
-                .keys
-                .into_iter()
-                .flat_map(|(old, new)| [old, new])
-                .collect()
-        })
-        .unwrap_or_default()
+    pending_renames(data_dir)
+        .into_iter()
+        .flat_map(|(old, new)| [old, new])
+        .collect()
 }
 
 /// 忘掉已經沒有任何檔案、也不在桌面上的保留實例（例如使用者移除了整個套件）。回傳是否有改變。
@@ -216,60 +260,56 @@ fn run_with_hook(options: &Options<'_>, hook: StepHook<'_>) -> Result<Outcome> {
         return Ok(Outcome::LayoutUnavailable);
     };
     if let Some(journal) = read_journal(&disk)? {
-        if is_committed(&journal, &layout) {
-            finish(&disk, &journal, options.now)?;
-            let cleaned = options.clean_up != CleanUp::Keep;
-            if cleaned {
-                clean_up(&disk, &journal)?;
-            }
-            return Ok(Outcome::Resumed { cleaned });
+        let status = status_of(&disk, &journal, &layout)?;
+        if status != Status::NotCommitted {
+            return Ok(Outcome::Resumed {
+                cleaned: resume(&disk, &journal, options, status),
+            });
         }
         tracing::warn!("上次的小工具整併沒有完成，已退回並重新開始");
         discard(&disk, &journal, &layout)?;
     }
 
     transform::normalize_stems(&mut layout);
-    let Some(work) = prepare(&disk, &layout, options)? else {
-        return Ok(Outcome::NotNeeded);
+    let mut held = options.held.clone();
+    let Some(work) = prepare(&disk, &layout, options, &mut held)? else {
+        return Ok(if held.keys.is_empty() {
+            Outcome::NotNeeded
+        } else {
+            Outcome::Waiting(held.keys.into_iter().collect())
+        });
     };
-    let backup = back_up(&disk, options)?;
+    let backup = stage_backup(&disk, options, &work.old)?;
     let journal = Journal {
         version: JOURNAL_VERSION,
         id: work.id,
-        backup: backup.clone(),
+        backup: backup.rel.clone(),
+        owns_backup: backup.fresh,
         keys: work.keys,
-        held: options.held.clone(),
+        held,
         retained: work.layout.retained_instances.clone(),
         created: work.created.iter().map(|f| f.record.clone()).collect(),
         old: work.old,
     };
     let mut summary = work.summary;
-    summary.backup = options.data_dir.join(&backup);
+    summary.backup = options.data_dir.join(&backup.rel);
+    summary.unreadable = journal.held.keys.iter().cloned().collect();
+    if !backup.skipped.is_empty() {
+        summary.warnings.push(format!(
+            "有 {} 個與整併無關的項目讀不到或太大，沒有放進備份（列在{BACKUP_README}）",
+            backup.skipped.len()
+        ));
+    }
 
-    let committed = (|| {
-        disk.write(JOURNAL_FILE, &serde_json::to_vec_pretty(&journal)?)?;
-        for file in &work.created {
-            let bytes = match &file.source {
-                Source::Bytes(bytes) => bytes.clone(),
-                Source::Copy(from) => disk.read(from)?,
-            };
-            if sha256_hex(&bytes) != file.record.sha256 {
-                bail!("{} 的來源在整併期間被改動", file.record.rel);
-            }
-            disk.write_new(&file.record.rel, &bytes)?;
-        }
-        disk.step("commit layout", || {
-            write_layout_bytes(
-                &disk.path(LAYOUT_FILE),
-                &work.layout_bytes,
-                options.now,
-                true,
-            )
-        })
-    })();
-    if let Err(err) = committed {
+    if let Err(err) = write_copies(
+        &disk,
+        &journal,
+        &work.created,
+        &work.layout_bytes,
+        options.now,
+    ) {
         let current = load_layout(options.data_dir)?.unwrap_or_default();
-        if !is_committed(&journal, &current) {
+        if !has_marker(&journal, &current) {
             if let Err(undo) = discard(&disk, &journal, &current) {
                 tracing::warn!(error = %format!("{undo:#}"), "清除未完成的整併失敗，下次啟動再試");
             }
@@ -290,6 +330,104 @@ fn run_with_hook(options: &Options<'_>, hook: StepHook<'_>) -> Result<Outcome> {
             .push("收尾步驟沒有完成，下次啟動會再試".to_string());
     }
     Ok(Outcome::Migrated(summary))
+}
+
+/// 接續已提交的整併。回傳舊檔案是否已刪除；做不完的部分記錄下來，下次啟動再試。
+fn resume(disk: &Disk<'_>, journal: &Journal, options: &Options<'_>, status: Status) -> bool {
+    let done = finish(disk, journal, options.now).and_then(|()| {
+        // 只是推斷已整併：這次補上編號，之後的啟動才刪除
+        if options.clean_up == CleanUp::Keep || status == Status::Inferred {
+            return Ok(false);
+        }
+        clean_up(disk, journal).map(|()| true)
+    });
+    done.unwrap_or_else(|err| {
+        tracing::warn!(error = %format!("{err:#}"), "小工具整併的收尾沒有完成，下次啟動再試");
+        false
+    })
+}
+
+/// 寫下日誌、把備份定案、寫出新鍵的副本，最後以版面提交。
+fn write_copies(
+    disk: &Disk<'_>,
+    journal: &Journal,
+    created: &[NewFile],
+    layout_bytes: &[u8],
+    now: SystemTime,
+) -> Result<()> {
+    // 日誌先於備份定案：在兩者之間中斷時，備份仍是 `.partial`，下次啟動會清掉
+    disk.write(JOURNAL_FILE, &serde_json::to_vec_pretty(journal)?)?;
+    if journal.owns_backup {
+        let partial = disk.path(&format!("{}{PARTIAL_SUFFIX}", journal.backup));
+        disk.step("commit backup", || {
+            rename_dir(&partial, &disk.path(&journal.backup))
+        })?;
+    }
+    for file in created {
+        let bytes = match &file.source {
+            Source::Bytes(bytes) => bytes.clone(),
+            Source::Copy(from) => disk.read(from)?,
+        };
+        if sha256_hex(&bytes) != file.record.sha256 {
+            bail!("{} 的來源在整併期間被改動", file.record.rel);
+        }
+        disk.write_new(&file.record.rel, &bytes)?;
+    }
+    let layout_path = disk.path(LAYOUT_FILE);
+    disk.step("commit layout", || {
+        make_layout_writable(&layout_path)?;
+        write_layout_bytes(&layout_path, layout_bytes, now, true)
+    })?;
+    Ok(())
+}
+
+/// 版面與它的備份被設成唯讀時取消唯讀，否則無法取代。
+fn make_layout_writable(path: &Path) -> std::io::Result<()> {
+    make_writable(path)?;
+    for n in 1..=3 {
+        make_writable(&sibling_with_suffix(path, &format!(".bak.{n}")))?;
+    }
+    Ok(())
+}
+
+/// 資料夾改名；剛寫好的檔案可能還被防毒軟體開著，短暫重試。
+fn rename_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match fs::rename(from, to) {
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && tries < 5 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// 改寫匯入的版面檔中的舊套件（見 [`transform::migrate_imported`]）。`in_use` 為桌面與情境用到的鍵。
+pub fn migrate_imported(content: &mut SceneContent, data_dir: &Path, in_use: &[String]) {
+    if !content
+        .instances
+        .iter()
+        .any(|inst| renamed_legacy(&inst.key).is_some())
+    {
+        return;
+    }
+    let mut keys = scan_disk(data_dir).unwrap_or_default().present;
+    keys.extend(in_use.iter().cloned());
+    let local = keys
+        .into_iter()
+        .map(|key| {
+            let mode = match read_stored_config(&data_dir.join(CONFIGS_DIR), &key) {
+                Ok(StoredConfigFile::Readable(config)) => {
+                    config.values.get(MODE_CONFIG_KEY).cloned()
+                }
+                _ => None,
+            };
+            (key, mode)
+        })
+        .collect();
+    transform::migrate_imported(content, &local);
 }
 
 /// 讀取版面。讀不到、不存在或來自較新的版本時為 `None`。
@@ -367,18 +505,48 @@ fn layout_keys(layout: &PersistedLayout) -> BTreeSet<&str> {
         .collect()
 }
 
-/// 版面是否已是這次整併之後的內容。舊版 `DeskKit` 存檔時會丟掉不認得的編號：新鍵在計畫時都未被
-/// 使用，因此版面用到其中任何一個、又沒有啟用任何舊鍵，也代表已提交。
-fn is_committed(journal: &Journal, layout: &PersistedLayout) -> bool {
-    if layout.package_migration.as_deref() == Some(journal.id.as_str()) {
-        return true;
+/// 日誌記錄的整併進行到哪裡。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    /// 版面帶有同一個編號
+    Committed,
+    /// 版面沒有編號，但用到新鍵、新的副本都在：應該整併過，之後被舊版 `DeskKit` 存過檔
+    Inferred,
+    /// 還沒提交
+    NotCommitted,
+}
+
+fn has_marker(journal: &Journal, layout: &PersistedLayout) -> bool {
+    layout.package_migration.as_deref() == Some(journal.id.as_str())
+}
+
+/// 舊版 `DeskKit` 存檔時會丟掉不認得的編號：新鍵在計畫時都未被使用，因此版面用到其中任何一個、又沒有
+/// 啟用任何舊鍵，**而且新的副本都在**，才視為已提交（使用者也可能自己放了一個同樣的新小工具）。
+fn status_of(disk: &Disk<'_>, journal: &Journal, layout: &PersistedLayout) -> Result<Status> {
+    if has_marker(journal, layout) {
+        return Ok(Status::Committed);
     }
     let used = layout_keys(layout);
-    journal.keys.values().any(|new| used.contains(new.as_str()))
+    let looks_migrated = journal.keys.values().any(|new| used.contains(new.as_str()))
         && !layout
             .enabled_widgets
             .iter()
-            .any(|key| journal.keys.contains_key(key))
+            .any(|key| journal.keys.contains_key(key));
+    if !looks_migrated {
+        return Ok(Status::NotCommitted);
+    }
+    for file in &journal.created {
+        if !exists(disk, &file.rel)? {
+            return Ok(Status::NotCommitted);
+        }
+    }
+    Ok(Status::Inferred)
+}
+
+fn exists(disk: &Disk<'_>, rel: &str) -> Result<bool> {
+    disk.path(rel)
+        .try_exists()
+        .with_context(|| format!("檢查 {rel} 失敗"))
 }
 
 enum Source {
@@ -411,27 +579,44 @@ fn key_of_config_file(name: &str) -> Option<&str> {
         .filter(|key| InstanceKey::parse(key).is_some())
 }
 
+/// `configs` 裡屬於某個實例的檔案：（檔名、實例鍵）。別的資料夾、名稱無法表示的項目不算。
+fn config_files(root: &Path) -> Result<Vec<(String, String)>> {
+    let dir = root.join(CONFIGS_DIR);
+    let mut found = Vec::new();
+    if !dir.try_exists().context("檢查 configs 失敗")? {
+        return Ok(found);
+    }
+    for entry in fs::read_dir(&dir).context("列出 configs 失敗")? {
+        let entry = entry.context("列出 configs 失敗")?;
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        if let Ok(name) = entry.file_name().into_string() {
+            if let Some(key) = key_of_config_file(&name).map(str::to_string) {
+                found.push((name, key));
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
 /// 屬於某個實例鍵的設定檔（主檔、備份、暫存與損毀另存檔）。
 fn config_files_of(root: &Path, key: &str) -> Result<Vec<String>> {
-    let mut found = list_files(root, CONFIGS_DIR)?;
-    found.retain(|rel| {
-        rel.strip_prefix("configs/")
-            .and_then(key_of_config_file)
-            .is_some_and(|owner| owner == key)
-    });
-    Ok(found)
+    Ok(config_files(root)?
+        .into_iter()
+        .filter(|(_, owner)| owner == key)
+        .map(|(name, _)| format!("{CONFIGS_DIR}/{name}"))
+        .collect())
 }
 
 fn scan_disk(root: &Path) -> Result<DiskKeys> {
     let mut keys = DiskKeys::default();
-    for rel in list_files(root, CONFIGS_DIR)? {
-        let name = rel.trim_start_matches("configs/");
-        if let Some(key) = key_of_config_file(name) {
-            keys.present.insert(key.to_string());
-            if name.len() == key.len() + ".toml".len() {
-                keys.live.insert(key.to_string());
-            }
+    for (name, key) in config_files(root)? {
+        if name.len() == key.len() + ".toml".len() {
+            keys.live.insert(key.clone());
         }
+        keys.present.insert(key);
     }
     let data = root.join(WIDGET_DATA_DIR);
     if data.try_exists().context("檢查 widget-data 失敗")? {
@@ -442,7 +627,8 @@ fn scan_disk(root: &Path) -> Result<DiskKeys> {
                 continue;
             }
             keys.present.insert(name.clone());
-            if !list_files(root, &format!("{WIDGET_DATA_DIR}/{name}"))?.is_empty() {
+            let listing = list_available(root, &format!("{WIDGET_DATA_DIR}/{name}"));
+            if !(listing.files.is_empty() && listing.skipped.is_empty()) {
                 keys.live.insert(name);
             }
         }
@@ -462,72 +648,83 @@ fn read_scenes(root: &Path) -> Result<SceneFile> {
 }
 
 /// 計算整併後的一切內容；沒有舊資料時為 `None`。只讀取，不改動磁碟。
+///
+/// 某個實例的檔案讀不到時把它加進 `held`，其餘照常整併。
 fn prepare(
     disk: &Disk<'_>,
     layout: &PersistedLayout,
     options: &Options<'_>,
+    held: &mut Held,
 ) -> Result<Option<Work>> {
     let root = options.data_dir;
-    let held = options.held;
     let scenes = read_scenes(root)?;
     let keys_on_disk = scan_disk(root)?;
-    let plan = transform::plan(
-        layout,
-        &scenes,
-        &keys_on_disk,
-        held,
-        options.first_run_order,
-    );
-    let credentials =
-        plan_credential_moves(root, &|id| held.contains(id)).context("檢查帳號憑證失敗")?;
+    let mut summary = Summary::default();
+    let (plan, files) = loop {
+        let plan = transform::plan(
+            layout,
+            &scenes,
+            &keys_on_disk,
+            held,
+            options.first_run_order,
+        );
+        let mut files = Files::default();
+        let before = held.keys.len();
+        for entry in &plan.entries {
+            if let Err(err) = collect_instance_files(disk, entry, &mut files) {
+                tracing::warn!(id = %entry.old_key, error = %format!("{err:#}"), "小工具的檔案讀不到，這次不整併它");
+                held.keys.insert(entry.old_key.clone());
+            }
+        }
+        if held.keys.len() == before {
+            break (plan, files);
+        }
+    };
+    let Files {
+        mut created,
+        mut old,
+        warnings,
+    } = files;
+    summary.warnings = warnings;
+    let credentials = plan_credential_moves(root, &|id| held.packages.contains(id))
+        .context("檢查帳號憑證失敗")?;
+    for credential in &credentials {
+        match collect_credential(disk, credential) {
+            Ok((file, source)) => {
+                created.push(file);
+                old.push(source);
+                summary.credentials += 1;
+            }
+            Err(err) => {
+                tracing::warn!(error = %format!("{err:#}"), "帳號憑證讀不到，下次啟動再搬");
+                summary
+                    .warnings
+                    .push("有一個帳號的登入資料目前讀不到，下次啟動會再試".to_string());
+            }
+        }
+    }
     let keys: KeyMap = plan
         .entries
         .iter()
         .map(|e| (e.old_key.clone(), e.new_key.clone()))
         .collect();
-    let notifications = read_notifications(root)?;
-    let notifications_change = notifications
-        .as_deref()
-        .is_some_and(|raw| transform::migrate_notifications(raw, &keys, held).is_some());
+    let notifications_change = read_notifications(root)?
+        .is_some_and(|raw| transform::migrate_notifications(&raw, &keys, held).is_some());
     if plan.is_noop()
-        && credentials.is_empty()
+        && summary.credentials == 0
         && !notifications_change
         && !transform::has_package_records(layout, held)
     {
         return Ok(None);
     }
-
-    let mut summary = Summary::default();
     if !plan.unallocated.is_empty() {
         summary.warnings.push(format!(
             "有 {} 個小工具因同一套件的數量已達上限而保留原樣",
             plan.unallocated.len()
         ));
     }
-    let mut created = Vec::new();
-    let mut old = Vec::new();
-    for entry in &plan.entries {
-        collect_instance_files(
-            disk,
-            &plan,
-            &entry.old_key,
-            &mut created,
-            &mut old,
-            &mut summary,
-        )?;
-    }
-    for credential in &credentials {
-        collect_credential(disk, credential, &mut created, &mut old)?;
-    }
-    summary.credentials = credentials.len();
 
-    let nanos = options
-        .now
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    // 加上內容雜湊：系統時鐘被調回時也不會與之前的整併同號
-    let digest = sha256_hex(serialize_layout(layout)?.as_bytes());
-    let id = format!("{nanos:x}-{}", &digest[..12]);
+    let id = migration_id(layout, options.now)?;
     let new_layout = transform::migrate_layout(layout, &plan, held, &id);
     let layout_bytes = serialize_layout(&new_layout)
         .context("整併後的版面無法序列化")?
@@ -562,53 +759,58 @@ fn prepare(
     }))
 }
 
-/// 列出一個憑證要寫出的副本與之後要刪除的舊檔案。
+/// 時間加上內容雜湊：系統時鐘被調回時也不會與之前的整併同號。
+fn migration_id(layout: &PersistedLayout, now: SystemTime) -> Result<String> {
+    let nanos = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let digest = sha256_hex(serialize_layout(layout)?.as_bytes());
+    Ok(format!("{nanos:x}-{}", &digest[..12]))
+}
+
+/// 一個憑證要寫出的副本，以及之後要刪除的舊檔案。
 fn collect_credential(
     disk: &Disk<'_>,
     credential: &CredentialMove,
-    created: &mut Vec<NewFile>,
-    old: &mut Vec<FileRecord>,
-) -> Result<()> {
+) -> Result<(NewFile, FileRecord)> {
     let from = format!("{SECRETS_DIR}/{}", credential.from);
     let sha256 = sha256_hex(&disk.read(&from)?);
-    old.push(FileRecord {
-        rel: from.clone(),
-        sha256: sha256.clone(),
-    });
-    created.push(NewFile {
+    let file = NewFile {
         record: FileRecord {
             rel: format!("{SECRETS_DIR}/{}", credential.to),
-            sha256,
+            sha256: sha256.clone(),
         },
-        source: Source::Copy(from),
-    });
-    Ok(())
+        source: Source::Copy(from.clone()),
+    };
+    Ok((file, FileRecord { rel: from, sha256 }))
 }
 
 fn read_notifications(root: &Path) -> Result<Option<String>> {
     Ok(read_optional(&root.join(NOTIFICATIONS_FILE))?.and_then(|raw| String::from_utf8(raw).ok()))
 }
 
-/// 列出一個實例要寫出的新檔案與之後要刪除的舊檔案。
-fn collect_instance_files(
-    disk: &Disk<'_>,
-    plan: &MigrationPlan,
-    old_key: &str,
-    created: &mut Vec<NewFile>,
-    old: &mut Vec<FileRecord>,
-    summary: &mut Summary,
-) -> Result<()> {
-    let Some(entry) = plan.entry(old_key) else {
-        return Ok(());
-    };
-    let new_key = &entry.new_key;
+/// 要寫出的新檔案與之後要刪除的舊檔案。
+#[derive(Default)]
+struct Files {
+    created: Vec<NewFile>,
+    old: Vec<FileRecord>,
+    warnings: Vec<String>,
+}
+
+/// 加入一個實例的檔案；任何一個讀不到時什麼都不加。
+fn collect_instance_files(disk: &Disk<'_>, entry: &KeyMigration, files: &mut Files) -> Result<()> {
+    let (old_key, new_key) = (&entry.old_key, &entry.new_key);
+    let mut created = Vec::new();
+    let mut old = Vec::new();
+    let mut warnings = Vec::new();
+    if disk.path(&format!("{CONFIGS_DIR}/{old_key}.toml")).is_dir() {
+        warnings.push(format!("{old_key} 的設定檔是一個資料夾，改用預設設定"));
+    }
     let mut config = match read_stored_config(&disk.path(CONFIGS_DIR), old_key)
         .with_context(|| format!("讀取 {old_key} 的設定失敗"))?
     {
         StoredConfigFile::Readable(config) => config,
         StoredConfigFile::Missing => StoredConfig::default(),
         StoredConfigFile::Unreadable => {
-            summary.warnings.push(format!(
+            warnings.push(format!(
                 "{old_key} 的設定檔原本就已損毀，改用預設設定（損毀的檔案已保留）"
             ));
             let from = format!("{CONFIGS_DIR}/{old_key}.toml");
@@ -662,6 +864,9 @@ fn collect_instance_files(
         });
         old.push(FileRecord { rel, sha256 });
     }
+    files.created.append(&mut created);
+    files.old.append(&mut old);
+    files.warnings.append(&mut warnings);
     Ok(())
 }
 
@@ -677,29 +882,126 @@ fn is_settings_file(name: &str) -> bool {
         })
 }
 
-/// 完整備份到新的資料夾並逐檔比對，回傳相對路徑。上次失敗的整併已留有內容完全相同的備份時沿用它。
-fn back_up(disk: &Disk<'_>, options: &Options<'_>) -> Result<String> {
-    let mut sources = Vec::new();
+/// 準備好的備份。
+struct Backup {
+    /// 定案後的資料夾（相對路徑）
+    rel: String,
+    /// 這次新寫的（目前仍是 `.partial`）；沿用先前內容完全相同的備份時為 `false`
+    fresh: bool,
+    /// 沒有放進備份的項目
+    skipped: Vec<String>,
+}
+
+/// 要備份的檔案。
+#[derive(Default)]
+struct BackupSources {
+    records: Vec<FileRecord>,
+    bytes: u64,
+    skipped: Vec<String>,
+}
+
+fn size_of_file(disk: &Disk<'_>, rel: &str) -> u64 {
+    fs::metadata(disk.path(rel)).map_or(0, |m| m.len())
+}
+
+/// 選出要備份的檔案。`old`（要搬移的）與這次會改寫的檔案必須讀得到；其餘讀不到或超過上限就略過。
+fn backup_sources(disk: &Disk<'_>, old: &[FileRecord]) -> Result<BackupSources> {
+    let mut out = BackupSources {
+        records: old.to_vec(),
+        ..BackupSources::default()
+    };
+    for name in [LAYOUT_FILE, SCENE_FILES[0], NOTIFICATIONS_FILE] {
+        if exists(disk, name)? {
+            out.records.push(FileRecord {
+                rel: name.to_string(),
+                sha256: sha256_hex(&disk.read(name)?),
+            });
+        }
+    }
+    out.bytes = out
+        .records
+        .iter()
+        .map(|record| size_of_file(disk, &record.rel))
+        .sum();
+    let required: BTreeSet<String> = out.records.iter().map(|r| r.rel.clone()).collect();
+
+    // 設定與憑證優先，小工具的資料以整個實例為單位
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
     for entry in fs::read_dir(disk.root).context("列出資料資料夾失敗")? {
         let entry = entry.context("列出資料資料夾失敗")?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if entry.file_type().is_ok_and(|t| t.is_file()) && is_settings_file(&name) {
-            sources.push(name);
+            groups.push((name.clone(), vec![name]));
         }
     }
-    for dir in [CONFIGS_DIR, WIDGET_DATA_DIR, SECRETS_DIR] {
-        sources.extend(list_files(disk.root, dir)?);
+    for dir in [CONFIGS_DIR, SECRETS_DIR] {
+        let listing = list_available(disk.root, dir);
+        out.skipped.extend(listing.skipped);
+        groups.extend(
+            listing
+                .files
+                .into_iter()
+                .map(|rel| (rel.clone(), vec![rel])),
+        );
     }
-    sources.sort();
-    let mut records = Vec::with_capacity(sources.len());
-    for rel in sources {
-        let sha256 = sha256_hex(&disk.read(&rel)?);
-        records.push(FileRecord { rel, sha256 });
+    let data = list_available(disk.root, WIDGET_DATA_DIR);
+    out.skipped.extend(data.skipped);
+    let mut instances: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for rel in data.files {
+        let owner: Vec<&str> = rel.split('/').take(2).collect();
+        instances.entry(owner.join("/")).or_default().push(rel);
     }
-    let manifest = serde_json::to_vec_pretty(&records)?;
+    groups.sort();
+    groups.extend(instances);
 
+    let (mut total, mut count) = (0_u64, 0_usize);
+    for (group, files) in groups {
+        let files: Vec<String> = files
+            .into_iter()
+            .filter(|rel| !required.contains(rel))
+            .collect();
+        let size: u64 = files.iter().map(|rel| size_of_file(disk, rel)).sum();
+        if size > OPTIONAL_GROUP_BYTES
+            || total + size > OPTIONAL_TOTAL_BYTES
+            || count + files.len() > OPTIONAL_FILES
+        {
+            out.skipped.push(group);
+            continue;
+        }
+        total += size;
+        count += files.len();
+        for rel in files {
+            match disk.read(&rel) {
+                Ok(bytes) => out.records.push(FileRecord {
+                    sha256: sha256_hex(&bytes),
+                    rel,
+                }),
+                Err(_) => out.skipped.push(rel),
+            }
+        }
+    }
+    out.bytes += total;
+    out.records.sort();
+    out.skipped.sort();
+    Ok(out)
+}
+
+/// `base` 裡每個檔案都與 `records` 相同。
+fn backup_is_intact(disk: &Disk<'_>, base: &str, records: &[FileRecord]) -> bool {
+    records.iter().all(|record| {
+        read_optional(&disk.path(&format!("{base}/{}", record.rel)))
+            .ok()
+            .flatten()
+            .is_some_and(|bytes| sha256_hex(&bytes) == record.sha256)
+    })
+}
+
+/// 把備份寫進 `.partial` 資料夾並逐檔比對（之後才改名定案，見 [`write_copies`]）。上次失敗的整併已留有
+/// 內容完全相同的備份時沿用它。失敗時清掉寫到一半的資料夾。
+fn stage_backup(disk: &Disk<'_>, options: &Options<'_>, old: &[FileRecord]) -> Result<Backup> {
+    let sources = backup_sources(disk, old)?;
+    let manifest = serde_json::to_vec_pretty(&sources.records)?;
     let backups = disk.path(BACKUPS_DIR);
-    let mut names: Vec<String> = Vec::new();
     if backups.try_exists().context("檢查備份資料夾失敗")? {
         for entry in fs::read_dir(&backups).context("列出備份資料夾失敗")? {
             let name = entry
@@ -707,33 +1009,34 @@ fn back_up(disk: &Disk<'_>, options: &Options<'_>) -> Result<String> {
                 .file_name()
                 .to_string_lossy()
                 .into_owned();
-            if name.starts_with(BACKUP_PREFIX) {
-                names.push(name);
+            if !name.starts_with(BACKUP_PREFIX) {
+                continue;
+            }
+            let base = format!("{BACKUPS_DIR}/{name}");
+            if name.ends_with(PARTIAL_SUFFIX) {
+                // 自己上次寫到一半的備份（來源都還在原處）
+                if let Err(err) = disk.remove_tree(&base) {
+                    tracing::warn!(error = %format!("{err:#}"), "清除寫到一半的備份失敗");
+                }
+            } else if fs::read(disk.path(&format!("{base}/{BACKUP_MANIFEST}")))
+                .is_ok_and(|raw| raw == manifest)
+                && backup_is_intact(disk, &base, &sources.records)
+            {
+                return Ok(Backup {
+                    rel: base,
+                    fresh: false,
+                    skipped: sources.skipped,
+                });
             }
         }
     }
-    let is_intact = |base: &str| -> Result<bool> {
-        for record in &records {
-            let copy = read_optional(&disk.path(&format!("{base}/{}", record.rel)))?;
-            if copy.is_none_or(|bytes| sha256_hex(&bytes) != record.sha256) {
-                return Ok(false);
-            }
+    let copies: u64 = old.iter().map(|r| size_of_file(disk, &r.rel)).sum();
+    let needed = sources.bytes + copies + SPACE_MARGIN;
+    if options.free_bytes.is_some_and(|free| free < needed) {
+        return Err(NotEnoughSpace {
+            needed_mb: needed.div_ceil(1 << 20),
         }
-        Ok(true)
-    };
-    for name in &names {
-        let base = format!("{BACKUPS_DIR}/{name}");
-        if name.ends_with(PARTIAL_SUFFIX) {
-            // 自己上次寫到一半的備份（來源都還在原處）
-            let _ = disk.step("remove partial backup", || {
-                fs::remove_dir_all(disk.path(&base))
-            });
-        } else if read_optional(&disk.path(&format!("{base}/{BACKUP_MANIFEST}")))?.as_deref()
-            == Some(manifest.as_slice())
-            && is_intact(&base)?
-        {
-            return Ok(base);
-        }
+        .into());
     }
 
     let secs = options
@@ -742,43 +1045,95 @@ fn back_up(disk: &Disk<'_>, options: &Options<'_>) -> Result<String> {
         .map_or(0, |d| d.as_secs());
     let (_, shown) = crate::diagnostics::local_timestamp(secs, options.utc_offset_minutes);
     let stamp = shown.replace(' ', "-").replace(':', "");
+    let taken = |name: &str| {
+        let base = disk.path(&format!("{BACKUPS_DIR}/{name}"));
+        base.exists() || sibling_with_suffix(&base, PARTIAL_SUFFIX).exists()
+    };
     let mut name = format!("{BACKUP_PREFIX}{stamp}");
     let mut n = 2;
-    while disk.path(&format!("{BACKUPS_DIR}/{name}")).exists() {
+    while taken(&name) {
         name = format!("{BACKUP_PREFIX}{stamp}-{n}");
         n += 1;
     }
     let target = format!("{BACKUPS_DIR}/{name}");
     let partial = format!("{target}{PARTIAL_SUFFIX}");
-    for record in &records {
+    let readme = restore_instructions(&shown, &sources.skipped);
+    if let Err(err) = fill_backup(disk, &partial, &sources.records, &readme, &manifest) {
+        if let Err(undo) = disk.remove_tree(&partial) {
+            tracing::warn!(error = %format!("{undo:#}"), "清除寫到一半的備份失敗，下次啟動再試");
+        }
+        return Err(err);
+    }
+    Ok(Backup {
+        rel: target,
+        fresh: true,
+        skipped: sources.skipped,
+    })
+}
+
+fn fill_backup(
+    disk: &Disk<'_>,
+    partial: &str,
+    records: &[FileRecord],
+    readme: &str,
+    manifest: &[u8],
+) -> Result<()> {
+    for record in records {
         let bytes = disk.read(&record.rel)?;
         if sha256_hex(&bytes) != record.sha256 {
             bail!("{} 在備份期間被改動", record.rel);
         }
         disk.write(&format!("{partial}/{}", record.rel), &bytes)?;
     }
-    disk.write(
-        &format!("{partial}/{BACKUP_README}"),
-        restore_instructions(&shown).as_bytes(),
-    )?;
-    disk.write(&format!("{partial}/{BACKUP_MANIFEST}"), &manifest)?;
-    disk.step("commit backup", || {
-        fs::rename(disk.path(&partial), disk.path(&target))
-    })?;
-    Ok(target)
+    disk.write(&format!("{partial}/{BACKUP_README}"), readme.as_bytes())?;
+    disk.write(&format!("{partial}/{BACKUP_MANIFEST}"), manifest)
 }
 
-/// 備份資料夾裡的還原說明（以記事本開啟：加上 BOM、使用 CRLF）。
-fn restore_instructions(when: &str) -> String {
-    let text = format!(
+/// 移除沒有完成的整併自己建立的備份。原本的檔案有任何一個不在原處，或備份裡另存了使用者的內容時留著。
+fn drop_backup(disk: &Disk<'_>, journal: &Journal) -> Result<()> {
+    if !journal.owns_backup {
+        return Ok(());
+    }
+    let partial = format!("{}{PARTIAL_SUFFIX}", journal.backup);
+    if exists(disk, &journal.backup)? {
+        let records = read_optional(&disk.path(&format!("{}/{BACKUP_MANIFEST}", journal.backup)))?
+            .and_then(|raw| serde_json::from_slice::<Vec<FileRecord>>(&raw).ok());
+        let mut intact =
+            records.is_some() && !exists(disk, &format!("{}/superseded", journal.backup))?;
+        // 版面備份（`layout.json.bak.*`）會輪替，少了一份不代表有東西遺失
+        let rotates = format!("{LAYOUT_FILE}.bak.");
+        for record in records.iter().flatten() {
+            if record.rel.starts_with(&rotates) {
+                continue;
+            }
+            intact = intact && exists(disk, &record.rel)?;
+        }
+        if !intact {
+            return Ok(());
+        }
+        // 先改名：刪到一半中斷時，下次啟動會把它當成寫到一半的備份清掉
+        disk.remove_tree(&partial)?;
+        disk.step("drop backup", || {
+            rename_dir(&disk.path(&journal.backup), &disk.path(&partial))
+        })?;
+    }
+    disk.remove_tree(&partial)
+}
+
+/// 備份資料夾裡的還原說明（以記事本開啟：加上 BOM、使用 CRLF）。`skipped` 為沒有放進備份的項目。
+fn restore_instructions(when: &str, skipped: &[String]) -> String {
+    let mut text = format!(
         "\u{feff}DeskKit 小工具整併前的備份\n\
          備份時間：{when}\n\
          \n\
          這個版本的 DeskKit 把功能相近的小工具合併成一個，例如時鐘、行事曆與倒數日合併為「日期與時間」。\n\
-         合併前，DeskKit 自動把你的設定完整複製到這個資料夾：桌面版面、情境、小工具設定、\n\
+         合併前，DeskKit 自動把你的設定複製到這個資料夾：桌面版面、情境、小工具設定、\n\
          待辦與計時資料，以及已連結帳號的登入憑證。\n\
          \n\
          一切正常時不需要理會這個資料夾。DeskKit 不會自動刪除它；確定用不到時可以自行刪除。\n\
+         \n\
+         還原會回到備份當時的樣子。備份之後的改變，例如新增或勾選的待辦、移動過的小工具與改過的設定，\n\
+         都不會留下。\n\
          \n\
          如何還原\n\
          1. 在系統匣的 DeskKit 圖示上按右鍵，選擇結束。\n\
@@ -790,19 +1145,80 @@ fn restore_instructions(when: &str) -> String {
          \n\
          注意\n\
          - secrets 裡的登入憑證已加密，只能在這台電腦、同一個 Windows 帳號下使用。\n\
+         - 在 DeskKit 中斷某個帳號的連結時，這裡的那份登入憑證也會一併刪除。\n\
+           還原後，那個帳號需要重新連結。\n\
          - 小工具設定裡的密碼與金鑰同樣維持加密。待辦內容等其他文字沒有加密，\n\
            請不要把這個資料夾分享給別人。\n\
          - 若有 superseded 資料夾，裡面是合併期間又被改動過、因此另外保留的檔案。\n"
     );
+    if !skipped.is_empty() {
+        text.push_str(
+            "\n\
+             沒有放進備份的項目\n\
+             下列項目與這次合併無關，因為太大或當時讀不到而沒有複製，也沒有被改動。\n\
+             還原時請在第 4 步之後，把它們從第 3 步移開的地方搬回原來的位置：\n",
+        );
+        for rel in skipped.iter().take(100) {
+            let _ = writeln!(text, "- {rel}");
+        }
+        if skipped.len() > 100 {
+            let _ = writeln!(text, "- 另外還有 {} 個", skipped.len() - 100);
+        }
+    }
     text.replace('\n', "\r\n")
 }
 
-/// 提交後的收尾：情境、提醒、版面備份。每一步都可以重複執行。
+/// 執行每一個步驟，前面的失敗不影響後面的；最後把所有錯誤合併回傳。
+fn run_all<'s>(
+    steps: impl IntoIterator<Item = Box<dyn FnOnce() -> Result<()> + 's>>,
+) -> Result<()> {
+    let errors: Vec<String> = steps
+        .into_iter()
+        .filter_map(|step| step().err())
+        .map(|err| format!("{err:#}"))
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        bail!("{}", errors.join("；"))
+    }
+}
+
+/// 提交後的收尾：提醒、情境、版面備份。每一步互不相依，都可以重複執行；提醒最急，先做。
 fn finish(disk: &Disk<'_>, journal: &Journal, now: SystemTime) -> Result<()> {
+    run_all([
+        Box::new(|| finish_notifications(disk, journal)) as Box<dyn FnOnce() -> Result<()>>,
+        Box::new(|| finish_scenes(disk, journal, SCENE_FILES[0])),
+        Box::new(|| finish_scenes(disk, journal, SCENE_FILES[1])),
+        Box::new(|| finish_layout(disk, journal, now)),
+    ])
+}
+
+fn finish_notifications(disk: &Disk<'_>, journal: &Journal) -> Result<()> {
+    if let Some(raw) = read_notifications(disk.root)? {
+        if let Some(text) = transform::migrate_notifications(&raw, &journal.keys, &journal.held) {
+            disk.write(NOTIFICATIONS_FILE, text.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn finish_scenes(disk: &Disk<'_>, journal: &Journal, name: &str) -> Result<()> {
+    let Some(file) = read_optional(&disk.path(name))?.and_then(|raw| parse_scene_file(&raw)) else {
+        return Ok(());
+    };
+    let migrated = transform::migrate_scenes(&file, &journal.keys);
+    if migrated == file {
+        return Ok(());
+    }
+    disk.write(name, &serialize_scenes(&migrated)?)
+}
+
+fn finish_layout(disk: &Disk<'_>, journal: &Journal, now: SystemTime) -> Result<()> {
     // 舊版 `DeskKit` 存過檔的版面會少了編號與保留清單：補回去
     let layout_path = disk.path(LAYOUT_FILE);
     if let Some(mut layout) = load_layout(disk.root)? {
-        if layout.package_migration.as_deref() != Some(journal.id.as_str()) {
+        if !has_marker(journal, &layout) {
             layout.package_migration = Some(journal.id.clone());
             for key in &journal.retained {
                 if !layout.retained_instances.contains(key) {
@@ -811,26 +1227,13 @@ fn finish(disk: &Disk<'_>, journal: &Journal, now: SystemTime) -> Result<()> {
             }
             let bytes = serialize_layout(&layout)?;
             disk.step("restore marker", || {
+                make_layout_writable(&layout_path)?;
                 write_layout_bytes(&layout_path, bytes.as_bytes(), now, true)
             })?;
         }
     }
-    for name in SCENE_FILES {
-        let Some(file) = read_optional(&disk.path(name))?.and_then(|raw| parse_scene_file(&raw))
-        else {
-            continue;
-        };
-        let migrated = transform::migrate_scenes(&file, &journal.keys);
-        if migrated != file {
-            disk.write(name, &serialize_scenes(&migrated)?)?;
-        }
-    }
-    if let Some(raw) = read_notifications(disk.root)? {
-        if let Some(text) = transform::migrate_notifications(&raw, &journal.keys, &journal.held) {
-            disk.write(NOTIFICATIONS_FILE, text.as_bytes())?;
-        }
-    }
     disk.step("refresh layout backups", || {
+        make_layout_writable(&layout_path)?;
         refresh_backups_after_migration(&layout_path, &journal.id)
     })
 }
@@ -852,16 +1255,113 @@ fn retire_key(
 }
 
 /// 刪除舊鍵的檔案與日誌，整併到此結束。
+///
+/// 每個小工具先確認新的副本都在（不見了就補寫）、備份裡有舊檔案，才刪除舊檔案；做不到的那一個
+/// 留著，日誌也留著，下次啟動再試。
 fn clean_up(disk: &Disk<'_>, journal: &Journal) -> Result<()> {
+    let layout = load_layout(disk.root)?.unwrap_or_default();
+    let scenes = read_scenes(disk.root)?;
+    let mut used = layout_keys(&layout);
+    used.extend(transform::scene_keys(&scenes));
     let known: BTreeMap<&str, &FileRecord> =
         journal.old.iter().map(|f| (f.rel.as_str(), f)).collect();
-    for key in journal.keys.keys() {
-        retire_key(disk, key, &known, &journal.backup)?;
+    let mut errors = Vec::new();
+    for (old_key, new_key) in &journal.keys {
+        let retired = (|| {
+            let primary = package_of(new_key) == new_key;
+            // 使用者之後明確刪掉的額外實例不補寫
+            if primary || used.contains(new_key.as_str()) {
+                restore_missing_copies(disk, journal, old_key, new_key)?;
+            }
+            for record in journal.old.iter().filter(|r| belongs_to(&r.rel, old_key)) {
+                disk.ensure_backed_up(record, &journal.backup)?;
+            }
+            retire_key(disk, old_key, &known, &journal.backup)
+        })();
+        errors.extend(retired.err());
     }
     for file in secrets_in(&journal.old) {
-        disk.retire(&file.rel, Some(file), &journal.backup)?;
+        let retired = (|| {
+            // 舊檔案還在而新的不見了：補回新的（中斷帳號連結時會把兩個都刪掉）
+            for copy in secrets_in(&journal.created).filter(|c| c.sha256 == file.sha256) {
+                if exists(disk, &file.rel)? && !exists(disk, &copy.rel)? {
+                    disk.write_new(&copy.rel, &disk.read(&file.rel)?)?;
+                }
+            }
+            disk.ensure_backed_up(file, &journal.backup)?;
+            disk.retire(&file.rel, Some(file), &journal.backup)
+        })();
+        errors.extend(retired.err());
+    }
+    if !errors.is_empty() {
+        let text: Vec<String> = errors.iter().map(|err| format!("{err:#}")).collect();
+        bail!("有舊檔案留在原處：{}", text.join("；"));
     }
     remove_journal(disk)
+}
+
+/// `rel` 是否為實例 `key` 的設定檔或資料。
+fn belongs_to(rel: &str, key: &str) -> bool {
+    match rel.split_once('/') {
+        Some((CONFIGS_DIR, name)) => key_of_config_file(name) == Some(key),
+        Some((WIDGET_DATA_DIR, rest)) => rest.split('/').next() == Some(key),
+        _ => false,
+    }
+}
+
+/// 新實例的設定或資料不見了：由舊檔案（或備份）補寫。補不回來時回傳錯誤（呼叫端就不刪舊檔案）。
+fn restore_missing_copies(
+    disk: &Disk<'_>,
+    journal: &Journal,
+    old_key: &str,
+    new_key: &str,
+) -> Result<()> {
+    for record in journal
+        .created
+        .iter()
+        .filter(|r| belongs_to(&r.rel, new_key))
+    {
+        if exists(disk, &record.rel)? {
+            continue;
+        }
+        let bytes = original_of(disk, journal, old_key, record)?
+            .with_context(|| format!("{} 不見了，而且補不回來", record.rel))?;
+        tracing::warn!(rel = %record.rel, "整併寫出的檔案不見了，已由原本的內容補回");
+        disk.write_new(&record.rel, &bytes)?;
+    }
+    Ok(())
+}
+
+/// 由整併前的內容重新產生一個副本；找不到內容相符的來源時為 `None`。
+fn original_of(
+    disk: &Disk<'_>,
+    journal: &Journal,
+    old_key: &str,
+    record: &FileRecord,
+) -> Result<Option<Vec<u8>>> {
+    for base in [String::new(), format!("{}/", journal.backup)] {
+        let same = journal.old.iter().filter(|r| r.sha256 == record.sha256);
+        for source in same {
+            let bytes = read_optional(&disk.path(&format!("{base}{}", source.rel)))?;
+            if let Some(bytes) = bytes.filter(|b| sha256_hex(b) == record.sha256) {
+                return Ok(Some(bytes));
+            }
+        }
+        // 設定檔改寫過，沒有內容相同的來源：再改寫一次
+        let configs = disk.path(&format!("{base}{CONFIGS_DIR}"));
+        let mut config = match read_stored_config(&configs, old_key)? {
+            StoredConfigFile::Readable(config) => config,
+            _ => StoredConfig::default(),
+        };
+        if let Some(legacy) = renamed_legacy(old_key) {
+            legacy.migrate_config(&mut config);
+        }
+        let bytes = stored_config_bytes(&config)?;
+        if sha256_hex(&bytes) == record.sha256 {
+            return Ok(Some(bytes));
+        }
+    }
+    Ok(None)
 }
 
 fn secrets_in(files: &[FileRecord]) -> impl Iterator<Item = &FileRecord> {
@@ -872,22 +1372,24 @@ fn secrets_in(files: &[FileRecord]) -> impl Iterator<Item = &FileRecord> {
 fn discard(disk: &Disk<'_>, journal: &Journal, layout: &PersistedLayout) -> Result<()> {
     let scenes = read_scenes(disk.root)?;
     let mut used = layout_keys(layout);
-    used.extend(
-        scenes
-            .scenes
-            .iter()
-            .flat_map(|s| &s.content.instances)
-            .map(|i| i.key.as_str()),
-    );
+    used.extend(transform::scene_keys(&scenes));
     let known: BTreeMap<&str, &FileRecord> = journal
         .created
         .iter()
         .map(|f| (f.rel.as_str(), f))
         .collect();
-    for key in journal.keys.values() {
-        if !used.contains(key.as_str()) {
-            retire_key(disk, key, &known, &journal.backup)?;
+    let nothing_known = BTreeMap::new();
+    for (old_key, key) in &journal.keys {
+        if used.contains(key.as_str()) {
+            continue;
         }
+        // 只有來源都還在原處時才刪除副本，否則另外保留
+        let mut has_source = true;
+        for record in journal.old.iter().filter(|r| belongs_to(&r.rel, old_key)) {
+            has_source = has_source && exists(disk, &record.rel)?;
+        }
+        let known = if has_source { &known } else { &nothing_known };
+        retire_key(disk, key, known, &journal.backup)?;
     }
     let packages: BTreeSet<&str> = used.iter().map(|key| package_of(key)).collect();
     for file in secrets_in(&journal.created) {
@@ -900,9 +1402,14 @@ fn discard(disk: &Disk<'_>, journal: &Journal, layout: &PersistedLayout) -> Resu
         });
         disk.remove(&format!("{}.tmp", file.rel))?;
         if !in_use {
-            disk.retire(&file.rel, Some(file), &journal.backup)?;
+            let mut has_source = false;
+            for source in secrets_in(&journal.old).filter(|old| old.sha256 == file.sha256) {
+                has_source = has_source || exists(disk, &source.rel)?;
+            }
+            disk.retire(&file.rel, has_source.then_some(file), &journal.backup)?;
         }
     }
+    drop_backup(disk, journal)?;
     remove_journal(disk)
 }
 
@@ -924,7 +1431,7 @@ pub fn run_on_copy(dir: &Path, live_dir: &Path, options: &CopyOptions<'_>) -> Re
             bail!("這是 DeskKit 正在使用的設定資料夾；請先複製到別的位置再試");
         }
     }
-    let held = Held::new();
+    let held = Held::default();
     let outcome = run(&Options {
         data_dir: &full,
         held: &held,
@@ -932,6 +1439,7 @@ pub fn run_on_copy(dir: &Path, live_dir: &Path, options: &CopyOptions<'_>) -> Re
         now: options.now,
         utc_offset_minutes: options.utc_offset_minutes,
         clean_up: CleanUp::Now,
+        free_bytes: deskkit_desktop::free_disk_bytes(&full),
     })?;
     Ok(describe(&outcome))
 }
@@ -955,6 +1463,13 @@ pub fn describe(outcome: &Outcome) -> String {
         Outcome::LayoutUnavailable => {
             return "找不到可讀取的 layout.json（或它來自較新的版本），沒有改動任何檔案。\n"
                 .to_string();
+        }
+        Outcome::Waiting(keys) => {
+            return format!(
+                "有 {} 個小工具的檔案目前讀不到，沒有改動任何檔案：{}\n",
+                keys.len(),
+                keys.join("、")
+            );
         }
         Outcome::Resumed { cleaned } => {
             return if *cleaned {
@@ -992,31 +1507,16 @@ pub fn describe(outcome: &Outcome) -> String {
     let backup = summary.backup.display().to_string();
     // `canonicalize` 會加上 Windows 的長路徑前綴，檔案總管不接受
     let _ = writeln!(text, "備份：{}", backup.trim_start_matches(r"\\?\"));
+    if !summary.unreadable.is_empty() {
+        let _ = writeln!(
+            text,
+            "注意：有 {} 個小工具的檔案目前讀不到，留在原處，下次啟動會再試：{}",
+            summary.unreadable.len(),
+            summary.unreadable.join("、")
+        );
+    }
     for warning in &summary.warnings {
         let _ = writeln!(text, "注意：{warning}");
     }
     text
-}
-
-/// 停用中、模式相同的保留實例：使用者再新增同一種小工具時沿用它，原本的內容（例如待辦）會回來，
-/// 與整併前「重新啟用」的行為相同。回傳要啟用的鍵。
-pub fn retained_instance_for_mode(
-    layout: &PersistedLayout,
-    configs_dir: &Path,
-    package: &str,
-    mode: &str,
-) -> Option<String> {
-    let mode_key = deskkit_common::family::registry::MODE_CONFIG_KEY;
-    layout
-        .retained_instances
-        .iter()
-        .filter(|key| package_of(key) == package && !layout.enabled_widgets.contains(key))
-        .find(|key| {
-            matches!(
-                read_stored_config(configs_dir, key),
-                Ok(StoredConfigFile::Readable(config))
-                    if config.values.get(mode_key).is_some_and(|m| m == mode)
-            )
-        })
-        .cloned()
 }

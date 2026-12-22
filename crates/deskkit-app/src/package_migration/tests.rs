@@ -501,11 +501,12 @@ fn launch(dir: &TempDir, clean_up: CleanUp, hook: StepHook<'_>) -> Result<Outcom
     run_with_hook(
         &Options {
             data_dir: &dir.0,
-            held: &Held::new(),
+            held: &Held::default(),
             first_run_order: &["com.deskkit.clock"],
             now: now(),
             utc_offset_minutes: 480,
             clean_up,
+            free_bytes: Some(1 << 40),
         },
         hook,
     )
@@ -666,17 +667,6 @@ fn 換鍵後的細節() {
         dir.0
             .join(format!("widget-data/{countdown}/kv.json"))
             .exists()
-    );
-
-    // 再新增同一種小工具：找回停用的那一個
-    assert_eq!(
-        retained_instance_for_mode(&layout, &removal.configs_dir, &id("time"), "countdown"),
-        Some(countdown.clone())
-    );
-    assert_eq!(
-        retained_instance_for_mode(&layout, &removal.configs_dir, &id("time"), "clock"),
-        None,
-        "啟用中的不算"
     );
 
     // 只移除其中一個舊小工具：整合套件仍可用；只記了尺寸的不產生實例
@@ -896,11 +886,20 @@ fn 舊版存檔後不會重複整併() {
     assert_ne!(retained, Vec::<String>::new());
     layout.package_migration = None;
     dir.save(&layout);
+    // 只是推斷：先補回編號，不在同一次啟動刪除任何舊檔案
+    let files = user_files(&dir);
+    assert_eq!(
+        launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
+        Outcome::Resumed { cleaned: false }
+    );
+    assert_eq!(dir.layout().retained_instances, retained);
+    for rel in files.keys() {
+        assert!(dir.0.join(rel).exists(), "{rel}");
+    }
     assert_eq!(
         launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
         Outcome::Resumed { cleaned: true }
     );
-    assert_eq!(dir.layout().retained_instances, retained);
     assert_eq!(world(&dir), expected);
     assert_clean(&dir);
 }
@@ -968,7 +967,10 @@ fn 已有新套件的實例時接在後面() {
 #[test]
 fn 保留中的套件完全不動() {
     let dir = build("held", false);
-    let held: Held = [id("notes-todo")].into();
+    let held = Held {
+        packages: [id("notes-todo")].into(),
+        ..Held::default()
+    };
     let before = dir.digest(&[]);
     let options = Options {
         data_dir: &dir.0,
@@ -977,6 +979,7 @@ fn 保留中的套件完全不動() {
         now: now(),
         utc_offset_minutes: 0,
         clean_up: CleanUp::Now,
+        free_bytes: None,
     };
     let summary = migrated(run(&options).unwrap());
     assert!(!summary.moved.iter().any(|m| m.old_key == id("notes-todo")));
@@ -994,7 +997,10 @@ fn 保留中的套件完全不動() {
     assert_clean(&dir);
 
     // 註冊表是空的（找不到任何套件）：全部保留
-    assert_eq!(held_packages(&PackageRegistry::default()).len(), 18);
+    assert_eq!(
+        held_packages(&PackageRegistry::default()).packages.len(),
+        18
+    );
 }
 
 /// 使用者已從 `DeskKit` 移除（隱藏）的舊小工具不因整併而回到桌面，內容仍保留。
@@ -1015,6 +1021,22 @@ fn 已移除的舊小工具不會重新出現() {
         assert_eq!(dir.config(&item.new_key).values[MARK], id(old));
         assert!(item.new_key == id("focus") || layout.retained_instances.contains(&item.new_key));
     }
+}
+
+/// 舊的媒體小工具都移除過，但桌面上已有新的「媒體」：整併後不可消失。
+#[test]
+fn 使用中的整合套件不會被隱藏() {
+    let dir = TempDir::new("in-use");
+    dir.save(&PersistedLayout {
+        enabled_widgets: vec![id("media")],
+        removed_bundled: vec![id("media-player"), id("quick-actions")],
+        onboarding_completed: true,
+        ..PersistedLayout::default()
+    });
+    migrated(launch(&dir, CleanUp::Now, OK).unwrap());
+    let layout = dir.layout();
+    assert_eq!(layout.enabled_widgets, [id("media")]);
+    assert_eq!(layout.removed_bundled, Vec::<String>::new());
 }
 
 #[test]
@@ -1076,7 +1098,8 @@ fn 被竄改的日誌不會用來刪除檔案() {
     let victim = TempDir::new("victim");
     victim.write("a.txt", b"keep");
     let mut journal = serde_json::json!({
-        "version": 1, "id": "x", "backup": "backups/b", "keys": {}, "held": [], "retained": [],
+        "version": 1, "id": "x", "backup": "backups/b", "keys": {},
+        "held": {"packages": [], "keys": []}, "retained": [],
         "created": [{"rel": "secrets/../../a.txt", "sha256": ""}], "old": []
     });
     let expected = world(&dir);
@@ -1138,4 +1161,707 @@ fn 絕不覆寫既有檔案() {
     };
     assert!(disk.write_new("a.toml", b"other").is_err());
     assert_eq!(fs::read(dir.0.join("a.toml")).unwrap(), b"mine");
+}
+
+/// （舊套件、新套件、模式、每個設定的（舊鍵、值、新鍵））
+type ExpectedRow = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str, &'static str)],
+);
+
+/// 改名的設定鍵與新的模式：手寫的對照，不由 `migrate_config` 推算。每個值都與預設值不同。
+const EXPECTED: &[ExpectedRow] = &[
+    (
+        "system-usage",
+        "system-monitor",
+        "overview",
+        &[
+            ("display_mode", "cpu", "display_mode"),
+            ("chart_style", "sparkline_combo", "chart_style"),
+            ("show_freq", "false", "show_freq"),
+            ("high_load_threshold", "71", "overview_high_load_threshold"),
+        ],
+    ),
+    (
+        "cpu-cores",
+        "system-monitor",
+        "cpu",
+        &[
+            ("high_load_threshold", "72", "cpu_high_load_threshold"),
+            ("show_temperature", "false", "cpu_show_temperature"),
+            ("display_style", "cores", "cpu_display_style"),
+        ],
+    ),
+    (
+        "memory",
+        "system-monitor",
+        "memory",
+        &[
+            ("display_style", "trend", "memory_display_style"),
+            ("high_threshold", "73", "high_threshold"),
+        ],
+    ),
+    (
+        "gpu-monitor",
+        "system-monitor",
+        "gpu",
+        &[
+            ("high_load_threshold", "74", "gpu_high_load_threshold"),
+            ("show_temperature", "false", "gpu_show_temperature"),
+            ("display_style", "ring", "gpu_display_style"),
+        ],
+    ),
+    (
+        "top-processes",
+        "system-monitor",
+        "processes",
+        &[
+            ("sort_by", "memory", "sort_by"),
+            ("display_style", "bars", "processes_display_style"),
+        ],
+    ),
+    (
+        "storage",
+        "io-network",
+        "disk-space",
+        &[
+            ("show_free", "true", "show_free"),
+            ("display_style", "bars_list", "disk_space_display_style"),
+        ],
+    ),
+    (
+        "disk-activity",
+        "io-network",
+        "disk-io",
+        &[
+            ("high_activity_threshold", "61", "high_activity_threshold"),
+            ("display_style", "ring", "disk_io_display_style"),
+        ],
+    ),
+    (
+        "network-status",
+        "io-network",
+        "network",
+        &[
+            ("decimal_bits", "true", "decimal_bits"),
+            ("privacy_mask", "true", "privacy_mask"),
+            ("display_style", "speed_gauges", "network_display_style"),
+        ],
+    ),
+    (
+        "battery",
+        "power",
+        "multi-device",
+        &[
+            ("include_host_battery", "false", "include_host_battery"),
+            ("show_wireless", "false", "show_wireless"),
+            ("show_protocol", "true", "show_protocol"),
+            ("low_battery_warn", "22", "low_battery_warn"),
+            ("display_style", "rings", "multi_device_display_style"),
+        ],
+    ),
+    (
+        "device-battery",
+        "power",
+        "single-device",
+        &[
+            ("target_mode", "slot_2", "target_mode"),
+            ("device_keyword", "滑鼠", "device_keyword"),
+            ("low_battery_warn", "23", "low_battery_warn"),
+            (
+                "display_style",
+                "horizontal_bar",
+                "single_device_display_style",
+            ),
+            ("show_protocol", "true", "show_protocol"),
+        ],
+    ),
+    (
+        "calendar",
+        "time",
+        "calendar",
+        &[
+            ("start_monday", "true", "start_monday"),
+            ("show_lunar", "false", "calendar_show_lunar"),
+            ("display_style", "month_grid", "calendar_display_style"),
+            ("show_events", "false", "show_events"),
+            ("ics_url", "dpapi:v1:ics", "ics_url"),
+            ("google_client_id", "gid", "google_client_id"),
+            (
+                "google_client_secret",
+                "dpapi:v1:gs",
+                "google_client_secret",
+            ),
+            ("ms_client_id", "mid", "ms_client_id"),
+        ],
+    ),
+    (
+        "clock",
+        "time",
+        "clock",
+        &[
+            ("use_24h", "false", "use_24h"),
+            ("show_seconds", "true", "show_seconds"),
+            ("show_lunar", "false", "clock_show_lunar"),
+            ("display_style", "analog_hands", "clock_display_style"),
+        ],
+    ),
+    (
+        "countdown",
+        "time",
+        "countdown",
+        &[
+            ("title", "旅行", "title"),
+            ("target_date", "2027-01-02", "target_date"),
+            ("repeat_yearly", "true", "repeat_yearly"),
+            ("display_style", "precise", "countdown_display_style"),
+        ],
+    ),
+    (
+        "time-progress",
+        "time",
+        "progress",
+        &[
+            ("display_style", "rings", "progress_display_style"),
+            ("focus_scope", "month", "focus_scope"),
+            ("start_monday", "true", "start_monday"),
+        ],
+    ),
+    (
+        "notes-todo",
+        "focus",
+        "todo",
+        &[
+            ("google_client_id", "gid", "google_client_id"),
+            (
+                "google_client_secret",
+                "dpapi:v1:gs",
+                "google_client_secret",
+            ),
+            ("ms_client_id", "mid", "ms_client_id"),
+            ("apple_id", "a@example.com", "apple_id"),
+            ("apple_app_password", "dpapi:v1:pw", "apple_app_password"),
+        ],
+    ),
+    (
+        "pomodoro",
+        "focus",
+        "pomodoro",
+        &[
+            ("phase", "long_break", "phase"),
+            ("work_minutes", "50", "work_minutes"),
+            ("display_style", "dashboard", "display_style"),
+        ],
+    ),
+    (
+        "media-player",
+        "media",
+        "now-playing",
+        &[
+            ("display_style", "studio", "display_style"),
+            ("show_source_app", "false", "show_source_app"),
+            ("show_timeline", "false", "show_timeline"),
+            ("audio_devices_state", "x", "audio_devices_state"),
+        ],
+    ),
+    (
+        "quick-actions",
+        "media",
+        "volume-mixer",
+        &[("volume_step", "10", "volume_step")],
+    ),
+];
+
+/// 逐一整併每個舊套件，結果必須與手寫的對照完全相同，而且是新 Manifest 認得的鍵與選項。
+#[test]
+fn 改名的設定與手寫的對照一致() {
+    assert_eq!(EXPECTED.len(), 18);
+    for (old, new, mode, keys) in EXPECTED {
+        let legacy = legacy_manifest(&id(old)).unwrap();
+        let mut covered: Vec<&str> = keys.iter().map(|(key, _, _)| *key).collect();
+        covered.sort_unstable();
+        let mut declared: Vec<&str> = legacy.config.iter().map(|f| f.key.as_str()).collect();
+        declared.sort_unstable();
+        assert_eq!(covered, declared, "{old}：對照表要涵蓋每一個設定");
+
+        let dir = TempDir::new("table");
+        dir.save(&PersistedLayout {
+            enabled_widgets: vec![id(old)],
+            onboarding_completed: true,
+            ..PersistedLayout::default()
+        });
+        let config = StoredConfig {
+            values: keys
+                .iter()
+                .map(|(key, value, _)| ((*key).to_string(), (*value).to_string()))
+                .collect(),
+            user_set: keys.iter().map(|(key, _, _)| (*key).to_string()).collect(),
+        };
+        dir.write(
+            &format!("configs/{}.toml", id(old)),
+            stored_config_bytes(&config).unwrap(),
+        );
+        migrated(launch(&dir, CleanUp::Now, OK).unwrap());
+        let mut expected: BTreeMap<String, String> = keys
+            .iter()
+            .map(|(_, value, key)| ((*key).to_string(), (*value).to_string()))
+            .collect();
+        let user_set: BTreeSet<String> = expected.keys().cloned().collect();
+        expected.insert("mode".to_string(), (*mode).to_string());
+        assert_eq!(dir.layout().enabled_widgets, [id(new)]);
+        let result = dir.config(&id(new));
+        assert_eq!(result.values, expected, "{old}");
+        assert_eq!(result.user_set, user_set, "{old}");
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../widgets/widget-{new}/manifest.toml"));
+        let manifest = WidgetManifest::from_toml_str(&fs::read_to_string(path).unwrap()).unwrap();
+        for (key, value) in &expected {
+            let field = manifest.config.iter().find(|f| f.key == *key);
+            let field = field.unwrap_or_else(|| unreachable!("{new} 沒有設定 {key}"));
+            assert!(
+                field.options.is_empty() || field.options.iter().any(|o| o.value == *value),
+                "{new}.{key} 沒有選項 {value}"
+            );
+        }
+    }
+}
+
+/// 以指定的共用模式開著檔案（0：別人不能讀寫；1：別人只能讀）。
+fn open_shared(path: &Path, share: u32) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(share)
+        .open(path)
+        .unwrap()
+}
+
+fn backups(dir: &TempDir) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir.0.join(BACKUPS_DIR)) else {
+        return Vec::new();
+    };
+    entries
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// 與整併無關的檔案讀不到、名稱奇怪或太大：略過並列在說明裡，不影響整併。
+#[test]
+fn 無關的檔案不會擋住整併() {
+    use std::os::windows::ffi::OsStringExt as _;
+
+    let dir = build("foreign", false);
+    dir.write("widget-data/com.example.third/kv.json", b"{}");
+    dir.write(
+        "widget-data/com.example.third/big/cache.db",
+        vec![7_u8; 5 << 20],
+    );
+    dir.write("foreign.json", b"{}");
+    dir.write("configs/com.example.third.toml.bak", b"locked");
+    fs::create_dir_all(dir.0.join("configs/com.deskkit.disk-activity.toml")).unwrap();
+    let odd = std::ffi::OsString::from_wide(&[0xD800, u16::from(b'x')]);
+    fs::write(dir.0.join(CONFIGS_DIR).join(odd), b"x").unwrap();
+    let expected = world(&dir);
+    let locked = open_shared(&dir.0.join("foreign.json"), 0);
+    let locked_config = open_shared(&dir.0.join("configs/com.example.third.toml.bak"), 0);
+    let summary = migrated(launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap());
+    assert_eq!(summary.unreadable, Vec::<String>::new());
+    let text = describe(&Outcome::Migrated(summary.clone()));
+    assert!(text.contains("沒有放進備份"), "{text}");
+    let readme = fs::read_to_string(summary.backup.join(BACKUP_README)).unwrap();
+    for name in [
+        "- foreign.json\r\n",
+        "- configs/com.example.third.toml.bak\r\n",
+        "- widget-data/com.example.third\r\n",
+    ] {
+        assert!(readme.contains(name), "{name}: {readme}");
+    }
+    assert!(readme.contains("備份之後的改變") && readme.contains("中斷某個帳號的連結"));
+    drop((locked, locked_config));
+    assert_eq!(
+        launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
+        Outcome::Resumed { cleaned: true }
+    );
+    assert_eq!(world(&dir), expected);
+}
+
+/// 一個小工具的設定被鎖住：只留下它（仍在啟用清單），其餘照常；讀得到之後再搬，不需要備份兩次。
+#[test]
+fn 讀不到的小工具單獨保留() {
+    let dir = build("bad-instance", false);
+    let expected = world(&dir);
+    let clock = dir.0.join("configs/com.deskkit.clock.toml");
+    let kv = dir.0.join("widget-data/com.deskkit.pomodoro#2/kv.json");
+    let locks = (open_shared(&clock, 0), open_shared(&kv, 0));
+    let summary = migrated(launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap());
+    assert_eq!(summary.unreadable, [id("clock"), id("pomodoro#2")]);
+    let layout = dir.layout();
+    assert!(layout.enabled_widgets.contains(&id("clock")));
+    assert!(layout.enabled_widgets.contains(&id("focus")));
+    // 收尾之後仍讀不到：不再備份、不改動任何檔案
+    launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap();
+    let count = backups(&dir).len();
+    assert_eq!(
+        launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
+        Outcome::Waiting(vec![id("clock"), id("pomodoro#2")])
+    );
+    assert_eq!(backups(&dir).len(), count);
+    drop(locks);
+    migrated(launch(&dir, CleanUp::Now, OK).unwrap());
+    let after = world(&dir);
+    assert_eq!(after.widgets, expected.widgets);
+    assert_eq!(after.credentials, expected.credentials);
+    assert_clean(&dir);
+}
+
+/// 唯讀的版面、備份與舊設定檔照樣整併。
+#[test]
+fn 唯讀的檔案不會擋住整併() {
+    let dir = build("readonly", false);
+    let expected = world(&dir);
+    for rel in [
+        "layout.json",
+        "layout.json.bak.2",
+        "scenes.json",
+        NOTIFICATIONS_FILE,
+        "configs/com.deskkit.clock.toml",
+        "widget-data/com.deskkit.notes-todo/kv.json",
+        "secrets/todo-google--com_ddeskkit_dnotes-todo.bin",
+    ] {
+        let path = dir.0.join(rel);
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+    }
+    let summary = migrated(launch(&dir, CleanUp::Now, OK).unwrap());
+    assert_eq!(summary.warnings, Vec::<String>::new());
+    assert_eq!(world(&dir), expected);
+    assert_clean(&dir);
+}
+
+/// 版面一直寫不進去：每次失敗都清掉自己的備份；磁碟空間不足時什麼都不寫。
+#[test]
+fn 重複失敗不會堆積備份() {
+    let dir = build("pile", false);
+    let originals = user_files(&dir);
+    let expected = world(&dir);
+    for n in 0..3 {
+        let mut layout = dir.layout();
+        layout.manager_window_dip = Some([900 + n, 600]);
+        dir.save(&layout);
+        let lock = open_shared(&dir.0.join(LAYOUT_FILE), 1);
+        assert!(launch(&dir, CleanUp::OnLaterLaunch, OK).is_err());
+        drop(lock);
+        assert_eq!(backups(&dir), Vec::<String>::new());
+        assert!(!dir.0.join(JOURNAL_DIR).exists());
+    }
+    // 行程在備份定案後結束：下次啟動換成新的備份，不留兩份
+    let dead_at_layout = |name: &str| {
+        if name == "commit layout" {
+            DEAD.with(|d| d.set(true));
+        }
+        if DEAD.with(Cell::get) {
+            return Err(io::Error::other("dead"));
+        }
+        Ok(())
+    };
+    thread_local!(static DEAD: Cell<bool> = const { Cell::new(false) });
+    assert!(launch(&dir, CleanUp::OnLaterLaunch, &dead_at_layout).is_err());
+    assert_eq!(backups(&dir).len(), 1);
+    let mut layout = dir.layout();
+    layout.manager_window_dip = Some([800, 600]);
+    dir.save(&layout);
+
+    let full_disk = run(&Options {
+        data_dir: &dir.0,
+        held: &Held::default(),
+        first_run_order: &[],
+        now: now(),
+        utc_offset_minutes: 0,
+        clean_up: CleanUp::Now,
+        free_bytes: Some(1 << 20),
+    })
+    .unwrap_err();
+    assert!(
+        full_disk
+            .downcast_ref::<NotEnoughSpace>()
+            .unwrap()
+            .needed_mb
+            >= 16
+    );
+    let settings = |files: BTreeMap<String, String>| -> BTreeMap<String, String> {
+        files
+            .into_iter()
+            .filter(|(rel, _)| !rel.starts_with("layout.json"))
+            .collect()
+    };
+    assert_eq!(settings(user_files(&dir)), settings(originals));
+    assert_eq!(backups(&dir), Vec::<String>::new());
+    migrated(launch(&dir, CleanUp::Now, OK).unwrap());
+    assert_eq!(backups(&dir).len(), 1);
+    assert_eq!(world(&dir), expected);
+}
+
+/// 日誌還沒提交、使用者自己放了同一種新小工具：不可猜成「已整併」而刪掉舊資料。
+#[test]
+fn 猜測不會造成刪除() {
+    let dir = build("guess", false);
+    let mut layout = dir.layout();
+    layout.enabled_widgets = vec![id("weather")];
+    dir.save(&layout);
+    let old = fs::read(dir.0.join("widget-data/com.deskkit.notes-todo/kv.json")).unwrap();
+    // 寫下日誌後、寫出副本前結束
+    let count = Cell::new(false);
+    let hook = |name: &str| {
+        if name == "commit backup" {
+            count.set(true);
+        }
+        if count.get() {
+            return Err(io::Error::other("dead"));
+        }
+        Ok(())
+    };
+    assert!(launch(&dir, CleanUp::OnLaterLaunch, &hook).is_err());
+    assert!(dir.0.join(JOURNAL_FILE).exists());
+    layout.enabled_widgets.push(id("focus"));
+    dir.save(&layout);
+    write_config(&dir, &id("focus"));
+    let mine = fs::read(dir.0.join("configs/com.deskkit.focus.toml")).unwrap();
+    for _ in 0..3 {
+        launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap();
+        assert_eq!(
+            fs::read(dir.0.join("configs/com.deskkit.focus.toml")).unwrap(),
+            mine
+        );
+    }
+    let layout = dir.layout();
+    let todo = layout
+        .retained_instances
+        .iter()
+        .find(|key| dir.config(key).values.get(MARK) == Some(&id("notes-todo")))
+        .unwrap();
+    assert_eq!(
+        fs::read(dir.0.join(format!("widget-data/{todo}/kv.json"))).unwrap(),
+        old
+    );
+}
+
+/// 刪除舊檔案之前：新的副本不見了就補回，備份壞了就重寫；補不回來時舊檔案與日誌都留著。
+#[test]
+fn 刪除前確認副本與備份() {
+    let dir = build("verify", false);
+    let expected = world(&dir);
+    let summary = migrated(launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap());
+    let new_key = |old: &str| {
+        let item = summary.moved.iter().find(|m| m.old_key == id(old));
+        item.unwrap().new_key.clone()
+    };
+    let (todo, clock) = (new_key("notes-todo"), new_key("clock"));
+    for rel in [
+        format!("widget-data/{todo}/kv.json"),
+        format!("widget-data/{todo}/files/附件/a.txt"),
+        format!("configs/{clock}.toml"),
+        format!("configs/{clock}.toml.bak"),
+        "secrets/calendar-google--com_ddeskkit_dtime.bin".to_string(),
+    ] {
+        fs::remove_file(dir.0.join(rel)).unwrap();
+    }
+    let saved = summary
+        .backup
+        .join("widget-data/com.deskkit.notes-todo/kv.json");
+    fs::write(&saved, "壞掉").unwrap();
+    fs::remove_dir_all(summary.backup.join("configs")).unwrap();
+    assert_eq!(
+        launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
+        Outcome::Resumed { cleaned: true }
+    );
+    assert_eq!(world(&dir), expected);
+    assert!(fs::read_to_string(&saved).unwrap().contains(TODO_TEXT));
+    assert!(
+        summary
+            .backup
+            .join("configs/com.deskkit.clock.toml")
+            .exists()
+    );
+    assert_clean(&dir);
+
+    // 補不回來：不刪除，也不影響其他小工具
+    let dir = build("verify-stop", false);
+    let summary = migrated(launch(&dir, CleanUp::Keep, OK).unwrap());
+    let todo = &summary
+        .moved
+        .iter()
+        .find(|m| m.old_key == id("notes-todo"))
+        .unwrap()
+        .new_key;
+    fs::remove_file(dir.0.join(format!("widget-data/{todo}/files/附件/a.txt"))).unwrap();
+    let old = dir
+        .0
+        .join("widget-data/com.deskkit.notes-todo/files/附件/a.txt");
+    fs::write(&old, "{\"notes_v1\":\"又改過\"}").unwrap();
+    fs::remove_dir_all(&summary.backup).unwrap();
+    assert_eq!(
+        launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
+        Outcome::Resumed { cleaned: false }
+    );
+    assert!(fs::read_to_string(&old).unwrap().contains("又改過"));
+    assert!(dir.0.join(JOURNAL_FILE).exists());
+    assert!(!dir.0.join("configs/com.deskkit.clock.toml").exists());
+}
+
+/// 收尾的步驟互不相依：情境檔被鎖住時，提醒照樣換鍵。
+#[test]
+fn 情境寫不進去時提醒仍會換鍵() {
+    let dir = build("finish", false);
+    let expected = world(&dir);
+    let lock = open_shared(&dir.0.join("scenes.json"), 1);
+    let summary = migrated(launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap());
+    assert_eq!(summary.warnings.len(), 1);
+    let raw = fs::read_to_string(dir.0.join(NOTIFICATIONS_FILE)).unwrap();
+    assert!(!raw.contains("com.deskkit.pomodoro") && raw.contains("com.deskkit.focus"));
+    assert!(
+        fs::read_to_string(dir.0.join("scenes.json.bak"))
+            .unwrap()
+            .contains("com.deskkit.focus")
+    );
+    assert_eq!(
+        pending_renames(&dir.0).get(&id("notes-todo")),
+        summary
+            .moved
+            .iter()
+            .find(|m| m.old_key == id("notes-todo"))
+            .map(|m| &m.new_key)
+    );
+    // 仍寫不進去：不刪除任何舊檔案
+    assert_eq!(
+        launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap(),
+        Outcome::Resumed { cleaned: false }
+    );
+    assert!(dir.0.join("configs/com.deskkit.clock.toml").exists());
+    drop(lock);
+    launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap();
+    assert_eq!(world(&dir), expected);
+    assert_clean(&dir);
+}
+
+/// 一個步驟裡有好幾次檔案動作的，停在動作之間：版面寫入（暫存檔、備份輪替）與版面備份更新。
+#[test]
+fn 步驟做到一半中斷() {
+    type Partial = fn(&Path);
+    let write_tmp: Partial = |root| {
+        fs::write(root.join("layout.json.tmp"), b"{ half").unwrap();
+    };
+    let rotate_two: Partial = |root| {
+        fs::rename(
+            root.join("layout.json.bak.2"),
+            root.join("layout.json.bak.3"),
+        )
+        .unwrap();
+        fs::write(root.join("layout.json.tmp"), b"{}").unwrap();
+    };
+    let rotate_all: Partial = |root| {
+        fs::rename(
+            root.join("layout.json.bak.2"),
+            root.join("layout.json.bak.3"),
+        )
+        .unwrap();
+        fs::rename(
+            root.join("layout.json.bak.1"),
+            root.join("layout.json.bak.2"),
+        )
+        .unwrap();
+        fs::copy(root.join("layout.json"), root.join("layout.json.bak.1")).unwrap();
+    };
+    let refresh_one: Partial = |root| {
+        fs::copy(root.join("layout.json"), root.join("layout.json.bak.1")).unwrap();
+        fs::write(root.join("layout.json.bak.2.tmp"), b"{ half").unwrap();
+    };
+    let refresh_two: Partial = |root| {
+        fs::copy(root.join("layout.json"), root.join("layout.json.bak.1")).unwrap();
+        fs::copy(root.join("layout.json"), root.join("layout.json.bak.2")).unwrap();
+    };
+    for (step, partial) in [
+        ("commit layout", write_tmp),
+        ("commit layout", rotate_two),
+        ("commit layout", rotate_all),
+        ("refresh layout backups", refresh_one),
+        ("refresh layout backups", refresh_two),
+    ] {
+        let dir = build("half", false);
+        let expected = world(&dir);
+        let dead = Cell::new(false);
+        let _ = launch(&dir, CleanUp::OnLaterLaunch, &|name: &str| {
+            if name == step && !dead.replace(true) {
+                partial(&dir.0);
+            }
+            if dead.get() {
+                return Err(io::Error::other("dead"));
+            }
+            Ok(())
+        });
+        assert!(dead.get(), "{step}");
+        for _ in 0..3 {
+            launch(&dir, CleanUp::OnLaterLaunch, OK).unwrap();
+        }
+        assert_eq!(world(&dir), expected, "{step}");
+        // 輪替到一半中斷會少一份版面備份，之後的儲存才補上
+        for n in 1..=3 {
+            let path = dir.0.join(format!("layout.json.bak.{n}"));
+            if !path.exists() {
+                fs::copy(dir.0.join(LAYOUT_FILE), path).unwrap();
+            }
+        }
+        let _ = fs::remove_file(dir.0.join("layout.json.tmp"));
+        assert_clean(&dir);
+        assert_eq!(backups(&dir).len(), 1, "{step}");
+    }
+}
+
+/// 整併前匯出的版面檔：舊鍵對到本機同一種小工具，不佔用別種模式的鍵。
+#[test]
+fn 匯入舊版匯出的版面檔() {
+    let dir = build("import", false);
+    let old = load_scenes(&dir.0.join("scenes.json"));
+    migrated(launch(&dir, CleanUp::Now, OK).unwrap());
+    let mine = load_scenes(&dir.0.join("scenes.json"));
+    // 自己匯出過的：與這台電腦整併的結果相同
+    for (old, mine) in old.scenes.iter().zip(&mine.scenes) {
+        let mut content = old.content.clone();
+        migrate_imported(&mut content, &dir.0, &[]);
+        let keys = |c: &SceneContent| -> Vec<String> {
+            c.instances.iter().map(|i| i.key.clone()).collect()
+        };
+        assert_eq!(keys(&content), keys(&mine.content));
+        assert_eq!(content.stacks, mine.content.stacks);
+        assert_eq!(
+            content.instances[0].config,
+            mine.content.instances[0].config
+        );
+    }
+
+    // 別人的電腦：本機的 `focus` 是待辦、桌面上還有剛加入的 `focus#2`
+    let local = TempDir::new("import-local");
+    let todo = StoredConfig {
+        values: [("mode".to_string(), "todo".to_string())].into(),
+        ..StoredConfig::default()
+    };
+    local.write(
+        "configs/com.deskkit.focus.toml",
+        stored_config_bytes(&todo).unwrap(),
+    );
+    let mut content = old.scenes[1].content.clone();
+    content.instances[1].key = id("pomodoro");
+    content.stacks[0].widget_ids[1] = id("pomodoro");
+    migrate_imported(&mut content, &local.0, &[id("focus#2")]);
+    assert_eq!(content.instances[0].key, id("focus"));
+    assert_eq!(content.instances[1].key, id("focus#3"));
+    assert_eq!(content.instances[1].config["mode"], "pomodoro");
+    assert_eq!(content.stacks[0].widget_ids, [id("focus"), id("focus#3")]);
+    // 已是新格式：不動
+    let same = content.clone();
+    migrate_imported(&mut content, &local.0, &[]);
+    assert_eq!(content, same);
 }

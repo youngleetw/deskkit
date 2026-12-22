@@ -9,10 +9,12 @@ use deskkit_common::family::migration::{
     migrate_package_notifications, migrate_removed_packages, plan_instance_migration,
     renamed_legacy,
 };
+use deskkit_common::instance::allocate_instance_key;
 use deskkit_common::{InstanceKey, package_of};
 use deskkit_desktop::PersistedLayout;
 use deskkit_desktop::layout_bundle::SceneContent;
 use deskkit_desktop::scene_store::SceneFile;
+use serde::{Deserialize, Serialize};
 
 /// 磁碟上留有檔案的實例鍵。
 #[derive(Debug, Default)]
@@ -23,12 +25,25 @@ pub struct DiskKeys {
     pub present: BTreeSet<String>,
 }
 
-/// 這次不處理的舊套件 ID（新套件缺席，或使用中的是使用者自己安裝的版本）。
-pub type Held = BTreeSet<String>;
+/// 這次不處理的舊小工具：原樣保留，之後的啟動再試。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    /// 整個套件（ID）：新套件缺席，或使用中的是使用者自己安裝的版本
+    pub packages: BTreeSet<String>,
+    /// 個別實例（鍵）：設定或資料目前讀不到
+    pub keys: BTreeSet<String>,
+}
 
-/// 要換鍵、而且沒有被保留的舊鍵。
-fn is_eligible(key: &str, held: &Held) -> bool {
-    renamed_legacy(key).is_some_and(|legacy| !held.contains(legacy.legacy_id))
+impl Held {
+    /// 這個舊套件以套件 ID 記錄的資料（類別、通知開關、帳號…）要一起整併。
+    pub fn allows_package(&self, id: &str) -> bool {
+        renamed_legacy(id).is_some_and(|legacy| !self.packages.contains(legacy.legacy_id))
+    }
+
+    /// 這個舊實例要換鍵。
+    pub fn allows_instance(&self, key: &str) -> bool {
+        self.allows_package(key) && !self.keys.contains(key)
+    }
 }
 
 /// 啟用清單裡、但套件已被使用者移除（隱藏）的舊實例：桌面上原本就看不到。
@@ -93,7 +108,7 @@ pub fn normalize_stems(layout: &mut PersistedLayout) {
 }
 
 /// 情境用到的實例鍵。
-fn scene_keys(scenes: &SceneFile) -> BTreeSet<&str> {
+pub fn scene_keys(scenes: &SceneFile) -> BTreeSet<&str> {
     scenes
         .scenes
         .iter()
@@ -149,7 +164,7 @@ pub fn plan(
             .collect();
     }
     enabled.retain(|key| {
-        renamed_legacy(key).is_none() || (is_eligible(key, held) && !is_hidden(layout, key))
+        renamed_legacy(key).is_none() || (held.allows_instance(key) && !is_hidden(layout, key))
     });
 
     let others: Vec<String> = all
@@ -162,7 +177,7 @@ pub fn plan(
             if renamed_legacy(key).is_some() {
                 // 停用的舊 `#n` 是已移除、等待清除的實例：不搬，照原規則由啟動清除刪掉
                 let hidden = layout.enabled_widgets.iter().any(|k| k == key);
-                return is_eligible(key, held)
+                return held.allows_instance(key)
                     && (hidden || meaningful.contains(key) || disk.live.contains(*key))
                     && (parsed.is_primary()
                         || hidden
@@ -183,7 +198,7 @@ pub fn has_package_records(layout: &PersistedLayout, held: &Held) -> bool {
         .removed_bundled
         .iter()
         .chain(layout.widget_categories.keys())
-        .any(|id| is_eligible(id, held))
+        .any(|id| held.allows_package(id))
 }
 
 /// 把 `map` 中的舊鍵換成新鍵；新鍵原有的（只有尺寸的）記錄由搬來的取代。
@@ -212,7 +227,7 @@ fn except_held<V: Clone>(
     let (kept, rest): (BTreeMap<_, _>, BTreeMap<_, _>) = map
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
-        .partition(|(k, _)| held.contains(k));
+        .partition(|(k, _)| held.packages.contains(k));
     let mut out = f(&rest);
     out.extend(kept);
     out
@@ -235,7 +250,7 @@ pub fn migrate_layout(
     }
     out.widget_sizes = rename_map(&layout.widget_sizes, plan);
     // 從未放上桌面的舊套件只留有尺寸：沒有對應的實例，不帶過去
-    out.widget_sizes.retain(|key, _| !is_eligible(key, held));
+    out.widget_sizes.retain(|key, _| !held.allows_instance(key));
     for entry in &plan.entries {
         // 沒有記錄尺寸的實例一直以舊套件的預設尺寸顯示：明確記下，不改用新套件的預設尺寸
         if !layout.widget_sizes.contains_key(&entry.old_key) {
@@ -260,8 +275,16 @@ pub fn migrate_layout(
         .removed_bundled
         .iter()
         .cloned()
-        .partition(|id| held.contains(id));
+        .partition(|id| held.packages.contains(id));
     out.removed_bundled = migrate_removed_packages(&removed);
+    // 舊套件全部移除過、桌面上卻已有整合套件的小工具：不可因此把它隱藏
+    out.removed_bundled.retain(|id| {
+        layout.removed_bundled.contains(id)
+            || !layout
+                .enabled_widgets
+                .iter()
+                .any(|key| package_of(key) == id)
+    });
     out.removed_bundled.extend(kept);
     let categories: BTreeMap<String, String> = layout
         .widget_categories
@@ -302,6 +325,47 @@ pub fn migrate_scenes(file: &SceneFile, keys: &KeyMap) -> SceneFile {
         migrate_scene(&mut scene.content, keys);
     }
     out
+}
+
+/// 改寫匯入的版面檔（可能由整併前的版本匯出）：舊鍵換成新鍵。`local` 為這台電腦上已有的實例與它們的
+/// 模式：同一種小工具沿用本機的那一個（與整併前相同的鍵會對到同一個），模式不同的鍵不可佔用，
+/// 否則會把別的小工具（例如待辦）改成另一種模式。
+pub fn migrate_imported(content: &mut SceneContent, local: &BTreeMap<String, Option<String>>) {
+    let mut taken: BTreeSet<String> = content
+        .instances
+        .iter()
+        .filter(|inst| renamed_legacy(&inst.key).is_none())
+        .map(|inst| inst.key.clone())
+        .collect();
+    let mut locals: Vec<(InstanceKey, &Option<String>)> = local
+        .iter()
+        .filter_map(|(key, mode)| Some((InstanceKey::parse(key)?, mode)))
+        .collect();
+    locals.sort_by_key(|(key, _)| key.index());
+    let mut map = KeyMap::new();
+    for inst in &content.instances {
+        let Some(legacy) = renamed_legacy(&inst.key) else {
+            continue;
+        };
+        let same_kind = locals
+            .iter()
+            .filter(|(key, mode)| {
+                key.package() == legacy.package_id && mode.as_deref() == Some(legacy.mode)
+            })
+            .map(|(key, _)| key.to_string())
+            .find(|key| !taken.contains(key));
+        let fresh = || {
+            let used = local.keys().chain(&taken).map(String::as_str);
+            allocate_instance_key(legacy.package_id, used).map(|key| key.to_string())
+        };
+        if let Some(new_key) = same_kind.or_else(fresh) {
+            taken.insert(new_key.clone());
+            map.insert(inst.key.clone(), new_key);
+        }
+    }
+    if !map.is_empty() {
+        migrate_scene(content, &map);
+    }
 }
 
 fn migrate_scene(content: &mut SceneContent, keys: &KeyMap) {
@@ -369,7 +433,7 @@ pub fn migrate_notifications(raw: &str, keys: &KeyMap, held: &Held) -> Option<St
     if let Some(switches) = root.get_mut("per_widget").and_then(|v| v.as_object_mut()) {
         let eligible: BTreeMap<String, bool> = switches
             .iter()
-            .filter(|(id, _)| is_eligible(id, held))
+            .filter(|(id, _)| held.allows_package(id))
             .filter_map(|(id, on)| Some((id.clone(), on.as_bool()?)))
             .collect();
         if !eligible.is_empty() {
