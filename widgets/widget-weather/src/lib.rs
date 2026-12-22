@@ -602,12 +602,12 @@ impl WeatherWidget {
             metric("thermometer", SemanticColor::Warning, "體感", &|d| {
                 d.feels_like_c.map(|c| self.format_temp(c))
             }),
-            metric("drop", SemanticColor::Accent, "濕度", &|d| {
+            metric("drop", SemanticColor::Water, "濕度", &|d| {
                 d.humidity_pct.map(|v| format!("{v}%"))
             }),
         ];
         if with_rain {
-            out.push(metric("umbrella", SemanticColor::Teal, RAIN_LABEL, &|d| {
+            out.push(metric("umbrella", SemanticColor::Water, RAIN_LABEL, &|d| {
                 Some(percent_text(d.rain_today()))
             }));
         }
@@ -620,7 +620,7 @@ impl WeatherWidget {
     /// 極簡樣式的今日降雨機率：雨傘圖示與「降雨機率 30%」。
     fn rain_note(data: &WeatherData) -> [UiNode; 2] {
         [
-            icon_text("umbrella", SemanticColor::Teal, METRIC_ICON_SIZE),
+            icon_text("umbrella", SemanticColor::Water, METRIC_ICON_SIZE),
             note_text(
                 format!("{RAIN_LABEL} {}", percent_text(data.rain_today())),
                 FONT_SECONDARY_MIN_DIP,
@@ -1171,7 +1171,10 @@ const fn color_tone(color: SemanticColor) -> &'static str {
     match color {
         SemanticColor::Primary => "primary",
         SemanticColor::Secondary | SemanticColor::Tertiary => "secondary",
-        SemanticColor::Accent | SemanticColor::Purple | SemanticColor::Teal => "accent",
+        SemanticColor::Accent
+        | SemanticColor::Purple
+        | SemanticColor::Teal
+        | SemanticColor::Water => "accent",
         SemanticColor::Success => "success",
         SemanticColor::Warning | SemanticColor::Coral => "warning",
         SemanticColor::Danger => "danger",
@@ -1294,11 +1297,11 @@ fn percent_text(value: Option<u8>) -> String {
     value.map_or_else(|| MISSING.to_string(), |v| format!("{v}%"))
 }
 
-/// 從這個機率起，預報列的降雨機率才以藍綠色粗體強調；更低時只是背景資訊。
+/// 從這個機率起，預報列的降雨機率才以水藍色粗體強調；更低時只是背景資訊。
 const LIKELY_RAIN_PCT: u8 = 30;
 
 /// 預報列的降雨機率：固定寬度、靠右對齊的小字；可能下雨時強調，未知時為次要色的「--」。
-/// 藍綠色當文字在深淺主題的卡面上都有 4.5:1 以上的對比（強調藍只有約 4:1）。
+/// 水藍色當文字在深淺主題的卡面上都有 4.5:1 以上的對比（強調藍只有約 4:1）。
 fn rain_cell(value: Option<u8>) -> UiNode {
     let size = FONT_SECONDARY_MIN_DIP;
     let text = match value {
@@ -1307,7 +1310,7 @@ fn rain_cell(value: Option<u8>) -> UiNode {
             size,
             weight: if pct >= LIKELY_RAIN_PCT { 600 } else { 500 },
             color: if pct >= LIKELY_RAIN_PCT {
-                SemanticColor::Teal
+                SemanticColor::Water
             } else {
                 SemanticColor::Secondary
             },
@@ -2245,7 +2248,7 @@ mod tests {
             _ => None,
         };
         assert_eq!(tone(Some(29)), Some((SemanticColor::Secondary, 500)));
-        assert_eq!(tone(Some(30)), Some((SemanticColor::Teal, 600)));
+        assert_eq!(tone(Some(30)), Some((SemanticColor::Water, 600)));
     }
 
     /// 4×4 的指標列：四欄份數相同且不看內容，短數值、最長數值、未知與沒有資料時完全一樣

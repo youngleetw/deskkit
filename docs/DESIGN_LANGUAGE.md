@@ -114,6 +114,7 @@ Quiet Glass 的光學質感以現代玻璃系統的「高飽和柔霧底圖 + �
 | **Warning (Orange)** | `SemanticColor::Warning` | **`#FF9F0A`** | **`#FF9500`**（小字壓暗至 `~#9E5A00`） | 柔和暖杏白 | `COLOR_HOTLIGHT` | 警戒、中高負載、溫暖氣溫 |
 | **Danger (Red)** | `SemanticColor::Danger` | **`#FF453A`** | **`#FF3B30`**（小字壓暗至 `~#D70015`） | 柔和淡珊瑚白 | `COLOR_HOTLIGHT` | 高負載、低電量、異常警示 |
 | **Purple** | `SemanticColor::Purple` | **`#BF5AF2`** | **`#AF52DE`**（小字壓暗） | 柔和淡薰衣草白 | `COLOR_HIGHLIGHT` | 記憶體／第二序列、媒體點綴 |
+| **Water** | `SemanticColor::Water` | **`#5CB0FF`** | **`#0066CC`** | 柔和淡藍白 | `COLOR_HIGHLIGHT` | 降雨機率、濕度（圖示與小字同色，對卡面至少 4.5:1；不受強調色影響） |
 | **Cyan** *(內建)* | `deskkit-render` 內建 | **`#64D2FF`** | **`#32ADE6`**（小字壓暗） | 柔和冰藍白 | `COLOR_HIGHLIGHT` | 下載次線、冷色溫標、雨滴／風線 |
 | **Yellow** *(內建)* | `deskkit-render` 內建 | **`#FFD60A`** | **`#FFCC00`**（圖示加柔邊／文字壓暗） | 柔和暖黃白 | `COLOR_HOTLIGHT` | 太陽圖示、閃電、中等暖溫標 |
 

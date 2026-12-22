@@ -452,6 +452,8 @@ pub enum SemanticColor {
     Coral,
     /// 藍綠色（分類用色，沒有狀態含意）
     Teal,
+    /// 水藍色（降雨機率與濕度；隨主題調整深淺，當文字也有足夠對比）
+    Water,
 }
 
 /// 容器交錯軸對齊模式（對應 `wit/widget.wit` `align-mode`）。

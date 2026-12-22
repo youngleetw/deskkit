@@ -286,6 +286,7 @@ fn to_wit_color(c: SemanticColor) -> wit_types::SemanticColor {
         SemanticColor::Purple => wit_types::SemanticColor::Purple,
         SemanticColor::Coral => wit_types::SemanticColor::Coral,
         SemanticColor::Teal => wit_types::SemanticColor::Teal,
+        SemanticColor::Water => wit_types::SemanticColor::Water,
     }
 }
 

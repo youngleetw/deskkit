@@ -29,6 +29,8 @@ interface types {
         coral,
         /// 藍綠色（分類用色，沒有狀態含意）
         teal,
+        /// 水藍色（降雨機率與濕度；隨主題調整深淺，當文字也有足夠對比）
+        water,
     }
 
     enum align-mode {
