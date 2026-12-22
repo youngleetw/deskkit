@@ -45,6 +45,7 @@ picture = "icon:stopwatch"
 [[config]]
 key = "todo_layout"
 label = "顯示風格"
+description = "2×2 放不下雙欄，會以一欄顯示"
 type = "choice"
 default = "checklist"
 presentation = "tiles"
@@ -196,7 +197,7 @@ id = "cycle_style"
 mirrors_setting = "todo_layout"
 label = "切換版面（清單／雙欄／焦點）"
 button_label = "切換"
-description = "在清單、雙欄與焦點（只看未完成）之間切換"
+description = "在清單、雙欄（2×2 為一欄）與焦點（只看未完成）之間切換"
 visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]

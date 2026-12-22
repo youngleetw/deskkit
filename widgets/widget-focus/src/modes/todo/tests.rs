@@ -339,7 +339,7 @@ fn legacy_kv_content_round_trips_and_an_emptied_list_stays_empty() {
 
 #[test]
 fn every_item_is_listed_or_counted() {
-    for (size, cap) in SIZES.into_iter().zip([3, 6, 7, 12]) {
+    for (size, cap) in SIZES.into_iter().zip([3, 3, 7, 7]) {
         for count in 1..=12 {
             let w = with_items(count);
             let shown = toggles(&w, size);
@@ -351,6 +351,81 @@ fn every_item_is_listed_or_counted() {
             assert_eq!(shown + hidden, count, "{size:?}");
             assert_eq!(hidden == 0, count <= cap, "{size:?} {count}");
         }
+    }
+}
+
+fn styled(style: NotesStyle, pending: usize, done: usize) -> TodoMode {
+    let mut w = with_items(pending + done);
+    for item in w.items.iter_mut().skip(pending) {
+        item.done = true;
+    }
+    w.style = style;
+    w
+}
+
+/// 勾選鈕分成幾欄並排（同一列裡有幾個子節點各自含有勾選鈕）。
+fn list_columns(node: &UiNode) -> usize {
+    let children = match node {
+        UiNode::VStack { children, .. }
+        | UiNode::HStack { children, .. }
+        | UiNode::Grid { children, .. } => children,
+        UiNode::Button { action_id, .. } => {
+            return usize::from(action_id.starts_with("toggle:"));
+        }
+        UiNode::Sized { node, .. } => return list_columns(node),
+        _ => return 0,
+    };
+    let counts = children.iter().map(list_columns);
+    if matches!(node, UiNode::HStack { .. }) {
+        counts.sum()
+    } else {
+        counts.max().unwrap_or(0)
+    }
+}
+
+/// 設定頁提供的三種樣式在每個尺寸都看得出差別，項目多寡都一樣。
+#[test]
+fn styles_differ_at_every_size_where_they_are_offered() {
+    for size in SIZES {
+        let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+        for (pending, done) in [(2, 0), (2, 1), (3, 0), (4, 2), (9, 3), (12, 0)] {
+            let [list, grid, focus] = [
+                NotesStyle::Checklist,
+                NotesStyle::CompactGrid,
+                NotesStyle::FocusTop,
+            ]
+            .map(|style| styled(style, pending, done).on_render(&ctx));
+            let at = format!("{size:?} {pending}+{done}");
+            assert_eq!(list_columns(&list), 1, "{at}");
+            assert_eq!(list_columns(&focus), 1, "{at}");
+            // 2×2 放不下兩欄：設定頁的說明寫明以一欄顯示
+            let two = usize::from(size != WidgetSize::Small2x2) + 1;
+            assert_eq!(list_columns(&grid), two, "{at}");
+            // 只有「焦點」把待完成的數量放在卡面上，而且不列已完成的項目
+            let has_count = |node: &UiNode| {
+                (texts(&node.to_flat_nodes()).iter()).any(|(t, _)| *t == pending.to_string())
+            };
+            assert!(
+                has_count(&focus) && !has_count(&list) && !has_count(&grid),
+                "{at}"
+            );
+            let shown = texts(&focus.to_flat_nodes());
+            let finished = |t: &str| (pending + 1..=12).any(|i| t == format!("項目 {i}"));
+            assert!(!shown.iter().any(|(t, _)| finished(t)), "{at}");
+        }
+    }
+}
+
+/// 雙欄左右平均，放不下的項目仍計入「還有 N 項」。
+#[test]
+fn two_columns_are_balanced_and_count_the_rest() {
+    let ctx = FrameContext::for_size(WidgetSize::Medium4x2, ThemeMode::Dark, 1.0);
+    for (count, shown, more) in [(3, 3, None), (6, 6, None), (9, 5, Some("還有 4 項"))] {
+        let w = styled(NotesStyle::CompactGrid, count, 0);
+        assert_eq!(toggles(&w, WidgetSize::Medium4x2), shown);
+        let all = texts(&w.on_render_flat(&ctx));
+        let rest = all.iter().find(|(t, _)| t.starts_with("還有"));
+        assert_eq!(rest.map(|(t, _)| t.as_str()), more);
     }
 }
 

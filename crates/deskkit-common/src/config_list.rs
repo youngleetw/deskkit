@@ -98,6 +98,24 @@ impl ConfigListSpec {
     }
 }
 
+/// 代號的顯示名稱：指數代號（`^TWII`）看不出是什麼，改用與卡片相同的中文名稱；其他代號照原樣顯示。
+/// 只影響顯示，存檔的值不變。
+#[must_use]
+pub fn index_name(symbol: &str) -> Option<&'static str> {
+    Some(match symbol {
+        "^TWII" => "加權指數",
+        "^TWOII" => "櫃買指數",
+        "^GSPC" => "S&P 500",
+        "^IXIC" => "那斯達克",
+        "^DJI" => "道瓊工業",
+        "^SOX" => "費城半導體",
+        "^VIX" => "VIX 波動率",
+        "^N225" => "日經 225",
+        "^HSI" => "恆生指數",
+        _ => return None,
+    })
+}
+
 /// 逐項拆開存在同一個鍵的清單。標籤可以含空白，代號不行。
 fn split_joined(kind: ListItemKind, raw: &str) -> Vec<String> {
     let mut items: Vec<String> = Vec::new();

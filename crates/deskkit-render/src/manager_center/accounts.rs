@@ -1834,12 +1834,15 @@ unsafe fn paint_feed_field(
 
 /// 確認工作表的寬度。
 const CONFIRM_W: f32 = 400.0;
+/// 條列說明的文字縮排與兩點之間的距離。
+const BULLET_INDENT: f32 = 15.0;
+const BULLET_GAP: f32 = 8.0;
 
 /// 登出、移除與登入前說明的確認工作表：「取消」是預設按鈕，底下的設定頁不會誤觸。
 ///
 /// # Safety
 /// 呼叫端確保位於有效 Direct2D `BeginDraw`/`EndDraw` 期間。
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)] // 依序畫標題、內文與按鈕
 pub(super) unsafe fn paint_confirm_sheet(
     ctx: &ID2D1DeviceContext,
     dwrite: &IDWriteFactory,
@@ -1855,7 +1858,21 @@ pub(super) unsafe fn paint_confirm_sheet(
     let title_h = 22.0
         * super::measure_wrapped_lines(dwrite, &confirm.title, 15.0, 600, text_w).clamp(1, 2)
             as f32;
-    let body_h = 18.0 * measure_paragraph_lines(dwrite, &confirm.body, 13.0, text_w).max(1) as f32;
+    // 登入說明是一行一點的條列；登出與移除是一段話
+    let bullets = !matches!(confirm.kind, ConfirmKind::Remove(_));
+    let indent = if bullets { BULLET_INDENT } else { 0.0 };
+    let gap = if bullets { BULLET_GAP } else { 0.0 };
+    let mut body_h = -gap;
+    let points: Vec<(&str, f32, f32)> = confirm
+        .body
+        .lines()
+        .map(|text| {
+            let lines = measure_paragraph_lines(dwrite, text, 13.0, text_w - indent).max(1);
+            let (y, h) = (body_h + gap, 18.0 * lines as f32);
+            body_h = y + h;
+            (text, y, h)
+        })
+        .collect();
     let height = 20.0 + title_h + 6.0 + body_h + 8.0 + SHEET_FOOTER_H;
     let left = (win_w - width) * 0.5;
     let top = ((win_h - height) * 0.5).max(SHEET_MARGIN_Y);
@@ -1898,14 +1915,23 @@ pub(super) unsafe fn paint_confirm_sheet(
             text(top + 20.0, title_h),
             colors.text_primary,
         )?;
-        draw_ui_paragraph_top(
-            ctx,
-            dwrite,
-            &confirm.body,
-            13.0,
-            text(top + 26.0 + title_h, body_h + 4.0),
-            colors.text_primary,
-        )?;
+        let body_top = top + 26.0 + title_h;
+        for (point, y, h) in points {
+            let mut rect = text(body_top + y, h + 4.0);
+            if bullets {
+                let dot = D2D1_ELLIPSE {
+                    point: windows_numerics::Vector2 {
+                        X: rect.left + 3.5,
+                        Y: rect.top + 9.5,
+                    },
+                    radiusX: 2.0,
+                    radiusY: 2.0,
+                };
+                ctx.FillEllipse(&raw const dot, &solid(ctx, colors.text_primary)?);
+            }
+            rect.left += indent;
+            draw_ui_paragraph_top(ctx, dwrite, point, 13.0, rect, colors.text_primary)?;
+        }
         ui.hits.clear();
         let w_idx = ui.active_tab.saturating_sub(MANAGER_FIRST_WIDGET_TAB);
         let btn_top = geom.bottom - SHEET_FOOTER_H + (SHEET_FOOTER_H - CONTROL_H) * 0.5;

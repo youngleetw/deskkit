@@ -15,13 +15,15 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-    ID2D1DeviceContext, ID2D1RenderTarget,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1DeviceContext, ID2D1Geometry,
+    ID2D1RenderTarget,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
-use windows_numerics::Vector2;
+use windows::core::Interface;
+use windows_numerics::{Matrix3x2, Vector2};
 
 use super::font_ui;
 pub use super::tone_model::{
@@ -34,6 +36,7 @@ use super::{
     tiles, to_d2d,
 };
 use crate::RenderError;
+use crate::device::classify_dx_error;
 use crate::option_art::COMPACT_H;
 use crate::theme::ThemePalette;
 use crate::typography::FontSystem;
@@ -237,8 +240,8 @@ impl Look {
     const fn border(border: BorderStrength) -> Self {
         let border = match border {
             BorderStrength::None => (0.0, 0.0),
-            BorderStrength::Hairline => (1.0, 0.5),
-            BorderStrength::Standard => (2.0, 0.85),
+            BorderStrength::Hairline => (1.0, 0.22),
+            BorderStrength::Standard => (1.25, 0.45),
         };
         Self {
             alpha: 0.86,
@@ -345,10 +348,25 @@ unsafe fn paint_look(
         if look.shadow {
             draw_gaussian_shadow(ctx, &rr, 3.0, if light { 0.34 } else { 0.6 }, 2.0);
             // 投影只留在卡片外圍：半透明的卡片透出的是桌布，不是投影
-            ctx.PushAxisAlignedClip(&raw const card, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let shape = ctx
+                .GetFactory()
+                .and_then(|factory| factory.CreateRoundedRectangleGeometry(&raw const rr))
+                .and_then(|shape| shape.cast::<ID2D1Geometry>())
+                .map_err(|e| classify_dx_error("CreateRoundedRectangleGeometry(look)", &e))?;
+            let layer = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: card,
+                geometricMask: std::mem::ManuallyDrop::new(Some(shape)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            ctx.PushLayer(&raw const layer, None);
             fill_mini_wallpaper(ctx, theme, rect, tiles::RADIUS);
             ctx.FillEllipse(&raw const disc, &disc_brush);
-            ctx.PopAxisAlignedClip();
+            ctx.PopLayer();
+            drop(std::mem::ManuallyDrop::into_inner(layer.geometricMask));
         }
         let fill = ColorRgba {
             a: look.alpha,
