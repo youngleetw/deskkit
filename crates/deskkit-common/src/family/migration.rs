@@ -40,19 +40,18 @@
 //! | 安全模式允許清單 | **不搬移**：只是當次復原期間對特定第三方程式碼的允許，新程式碼須重新允許 |
 //! | 縮圖與元件快取 | **不搬移**：由套件內容重新產生 |
 //!
-//! 本模組不做 I/O，也不會自動執行：宿主須在新套件可載入後、清除「不在啟用清單中的額外實例」
-//! 之前呼叫，並負責落盤順序（先寫新鍵的設定與資料 → 原子儲存版面 → 最後才刪除舊鍵檔案）。
+//! 本模組不做 I/O：落盤順序、備份與當機後的續作由宿主負責（`deskkit-app` 的 `package_migration`）。
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::WidgetManifest;
 use crate::family::registry::{
     FAMILIES, FAMILY_OTHER, MODE_CONFIG_KEY, WidgetFamily, WidgetVariant, family_by_id,
     family_of_package, modes_of_package,
 };
 use crate::instance::{InstanceKey, next_free_index, package_of};
+use crate::{WidgetManifest, WidgetSize};
 
 /// 一個整併前的官方套件，以及它在新架構中的位置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +64,9 @@ pub struct LegacyPackage {
     pub mode: &'static str,
     /// 舊 Manifest 宣告的款式 ID（舊套件退役前仍須通過 [`check_manifest_family`]）
     pub legacy_variant: &'static str,
+    /// 舊 Manifest 的預設尺寸：沒有記錄尺寸的實例一直以它顯示，換鍵時必須明確記下，
+    /// 否則會改用整合套件的預設尺寸
+    pub legacy_size: WidgetSize,
     /// 需要改名的設定鍵（舊鍵、新鍵）：合併後同名但定義不同的鍵改為
     /// `<模式的 snake_case>_<舊鍵>`；未列出的鍵沿用原名
     pub renamed_keys: &'static [(&'static str, &'static str)],
@@ -124,6 +126,7 @@ pub struct StoredConfig {
 pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     LegacyPackage {
         legacy_id: "com.deskkit.system-usage",
+        legacy_size: WidgetSize::Medium4x2,
         package_id: "com.deskkit.system-monitor",
         mode: "overview",
         legacy_variant: "overview",
@@ -131,6 +134,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     },
     LegacyPackage {
         legacy_id: "com.deskkit.cpu-cores",
+        legacy_size: WidgetSize::Medium4x2,
         package_id: "com.deskkit.system-monitor",
         mode: "cpu",
         legacy_variant: "cpu-cores",
@@ -142,6 +146,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     },
     LegacyPackage {
         legacy_id: "com.deskkit.memory",
+        legacy_size: WidgetSize::Small2x2,
         package_id: "com.deskkit.system-monitor",
         mode: "memory",
         legacy_variant: "memory",
@@ -149,6 +154,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     },
     LegacyPackage {
         legacy_id: "com.deskkit.gpu-monitor",
+        legacy_size: WidgetSize::Medium4x2,
         package_id: "com.deskkit.system-monitor",
         mode: "gpu",
         legacy_variant: "gpu",
@@ -160,6 +166,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     },
     LegacyPackage {
         legacy_id: "com.deskkit.top-processes",
+        legacy_size: WidgetSize::Medium4x2,
         package_id: "com.deskkit.system-monitor",
         mode: "processes",
         legacy_variant: "processes",
@@ -167,6 +174,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     },
     LegacyPackage {
         legacy_id: "com.deskkit.storage",
+        legacy_size: WidgetSize::Medium4x2,
         package_id: "com.deskkit.io-network",
         mode: "disk-space",
         legacy_variant: "disk-space",
@@ -174,6 +182,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     },
     LegacyPackage {
         legacy_id: "com.deskkit.disk-activity",
+        legacy_size: WidgetSize::Medium4x2,
         package_id: "com.deskkit.io-network",
         mode: "disk-io",
         legacy_variant: "disk-io",
@@ -181,6 +190,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     },
     LegacyPackage {
         legacy_id: "com.deskkit.network-status",
+        legacy_size: WidgetSize::Medium4x2,
         package_id: "com.deskkit.io-network",
         mode: "network",
         legacy_variant: "network",
@@ -188,6 +198,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     },
     LegacyPackage {
         legacy_id: "com.deskkit.battery",
+        legacy_size: WidgetSize::Medium4x2,
         package_id: "com.deskkit.power",
         mode: "multi-device",
         legacy_variant: "multi-device",
@@ -195,6 +206,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     },
     LegacyPackage {
         legacy_id: "com.deskkit.device-battery",
+        legacy_size: WidgetSize::Small2x2,
         package_id: "com.deskkit.power",
         mode: "single-device",
         legacy_variant: "single-device",
@@ -202,6 +214,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     },
     LegacyPackage {
         legacy_id: "com.deskkit.calendar",
+        legacy_size: WidgetSize::Medium4x2,
         package_id: "com.deskkit.time",
         mode: "calendar",
         legacy_variant: "calendar",
@@ -212,6 +225,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     },
     LegacyPackage {
         legacy_id: "com.deskkit.clock",
+        legacy_size: WidgetSize::Small2x2,
         package_id: "com.deskkit.time",
         mode: "clock",
         legacy_variant: "clock-lunar",
@@ -222,6 +236,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     },
     LegacyPackage {
         legacy_id: "com.deskkit.countdown",
+        legacy_size: WidgetSize::Small2x2,
         package_id: "com.deskkit.time",
         mode: "countdown",
         legacy_variant: "countdown",
@@ -229,6 +244,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     },
     LegacyPackage {
         legacy_id: "com.deskkit.time-progress",
+        legacy_size: WidgetSize::Small2x2,
         package_id: "com.deskkit.time",
         mode: "progress",
         legacy_variant: "time-progress",
@@ -236,6 +252,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     },
     LegacyPackage {
         legacy_id: "com.deskkit.notes-todo",
+        legacy_size: WidgetSize::Medium4x2,
         package_id: "com.deskkit.focus",
         mode: "todo",
         legacy_variant: "todo",
@@ -243,6 +260,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     },
     LegacyPackage {
         legacy_id: "com.deskkit.pomodoro",
+        legacy_size: WidgetSize::Medium4x2,
         package_id: "com.deskkit.focus",
         mode: "pomodoro",
         legacy_variant: "pomodoro",
@@ -250,6 +268,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     },
     LegacyPackage {
         legacy_id: "com.deskkit.media-player",
+        legacy_size: WidgetSize::Medium4x2,
         package_id: "com.deskkit.media",
         mode: "now-playing",
         legacy_variant: "now-playing",
@@ -257,6 +276,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     },
     LegacyPackage {
         legacy_id: "com.deskkit.quick-actions",
+        legacy_size: WidgetSize::Medium4x2,
         package_id: "com.deskkit.media",
         mode: "volume-mixer",
         legacy_variant: "volume-mixer",
@@ -264,6 +284,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     },
     LegacyPackage {
         legacy_id: "com.deskkit.weather",
+        legacy_size: WidgetSize::Medium4x2,
         package_id: "com.deskkit.weather",
         mode: "forecast",
         legacy_variant: "weather",
@@ -271,6 +292,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     },
     LegacyPackage {
         legacy_id: "com.deskkit.stocks",
+        legacy_size: WidgetSize::Medium4x2,
         package_id: "com.deskkit.stocks",
         mode: "watchlist",
         legacy_variant: "stocks",
@@ -278,6 +300,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     },
     LegacyPackage {
         legacy_id: "com.deskkit.ai-usage",
+        legacy_size: WidgetSize::Medium4x2,
         package_id: "com.deskkit.ai-usage",
         mode: "usage",
         legacy_variant: "ai-usage",
@@ -285,6 +308,7 @@ pub const LEGACY_MIGRATION_MAP: &[LegacyPackage] = &[
     },
     LegacyPackage {
         legacy_id: "com.deskkit.launcher",
+        legacy_size: WidgetSize::Medium4x2,
         package_id: "com.deskkit.launcher",
         mode: "grid",
         legacy_variant: "launcher",
@@ -302,9 +326,28 @@ pub fn legacy_package(key: &str) -> Option<&'static LegacyPackage> {
 }
 
 /// 需要改名的舊實例；ID 未變的套件、第三方套件與不合法的鍵回傳 `None`。
-fn renamed_legacy(key: &str) -> Option<&'static LegacyPackage> {
+#[must_use]
+pub fn renamed_legacy(key: &str) -> Option<&'static LegacyPackage> {
     InstanceKey::parse(key)?;
     legacy_package(key).filter(|legacy| legacy.is_renamed())
+}
+
+/// 早期版面檔以 stem 記錄的小工具（`widget_system_usage`）對應的舊套件 ID；不是 ID 有改變的
+/// 舊官方小工具時回傳 `None`。只做完整比對：舊套件退役後已無法從註冊表推斷。
+#[must_use]
+pub fn legacy_id_of_stem(stem: &str) -> Option<&'static str> {
+    let tail = stem.strip_prefix("widget_")?.replace('_', "-");
+    // 待辦便條的程式庫名稱與套件 ID 不同
+    let tail = if tail == "notes" {
+        "notes-todo"
+    } else {
+        tail.as_str()
+    };
+    LEGACY_MIGRATION_MAP
+        .iter()
+        .filter(|legacy| legacy.is_renamed())
+        .map(|legacy| legacy.legacy_id)
+        .find(|id| id.strip_prefix("com.deskkit.") == Some(tail))
 }
 
 /// 單一實例的換鍵結果。
@@ -717,6 +760,43 @@ mod tests {
         WidgetManifest::from_toml_str(&raw)
             .expect("legacy manifest")
             .config
+    }
+
+    /// 舊套件的預設尺寸與快照一致，且整合套件支援舊套件的每一種尺寸（桌面上的卡片不會變大變小）。
+    #[test]
+    fn 舊尺寸全部保留() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |path: std::path::PathBuf| {
+            let raw = std::fs::read_to_string(&path).expect("manifest");
+            WidgetManifest::from_toml_str(&raw).expect("parse").widget
+        };
+        for legacy in LEGACY_MIGRATION_MAP.iter().filter(|l| l.is_renamed()) {
+            let id = legacy.legacy_id;
+            let old = read(
+                root.join("tests/fixtures/legacy-manifests")
+                    .join(format!("{id}.toml")),
+            );
+            assert_eq!(old.default_size, legacy.legacy_size, "{id}");
+            let dir = legacy.package_id.replace("com.deskkit.", "widget-");
+            let new = read(root.join("../../widgets").join(dir).join("manifest.toml"));
+            for size in &old.sizes {
+                assert!(new.sizes.contains(size), "{id} {size:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn 早期版面的名稱對應到舊套件() {
+        for (stem, id) in [
+            ("widget_system_usage", Some("com.deskkit.system-usage")),
+            ("widget_battery", Some("com.deskkit.battery")),
+            ("widget_notes", Some("com.deskkit.notes-todo")),
+            ("widget_weather", None),
+            ("widget_other", None),
+            ("com.deskkit.clock", None),
+        ] {
+            assert_eq!(legacy_id_of_stem(stem), id, "{stem}");
+        }
     }
 
     /// 整合套件的 Manifest 必須接得住遷移過來的設定：每個舊鍵（改名後）都已宣告、型別相同，

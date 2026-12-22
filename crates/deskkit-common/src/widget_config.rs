@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::atomic_file::{backup_path, sibling_with_suffix, write_atomic};
+use crate::family::migration::StoredConfig;
 use crate::package::{PackageError, PackageSource};
 use crate::{ConfigFieldType, ManifestError, VisibleWhen, WidgetConfigField, WidgetManifest};
 
@@ -645,6 +646,71 @@ pub fn render_widget_config_with_cipher(
     Ok(config_payload(&file)?.into_bytes())
 }
 
+/// [`read_stored_config`] 的結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredConfigFile {
+    /// 沒有設定檔（全部使用預設值）
+    Missing,
+    /// 磁碟上的原始內容（機密維持加密）
+    Readable(StoredConfig),
+    /// 主檔損毀且沒有可用的備份（一般載入時會另存後改用預設值）
+    Unreadable,
+}
+
+/// 唯讀地讀取一份設定的**原始值**：不解密、不補預設值、不改寫或還原任何檔案。
+/// 採用主檔或 `.bak` 的規則與一般載入相同。
+///
+/// # Errors
+/// 檔案存在卻讀不到（權限、磁碟錯誤）時回傳 I/O 錯誤——不可當成「沒有設定」。
+pub fn read_stored_config(configs_root: &Path, key: &str) -> std::io::Result<StoredConfigFile> {
+    let path = config_path(configs_root, key);
+    let read = |path: &Path| match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    };
+    let Some(main) = read(&path)? else {
+        return Ok(StoredConfigFile::Missing);
+    };
+    let decode = |bytes: Vec<u8>| {
+        let raw = String::from_utf8(bytes).ok()?;
+        Some((has_end_marker(&raw), parse(&raw)?))
+    };
+    let backup = read(&backup_path(&path))?
+        .and_then(decode)
+        .filter(|(complete, _)| *complete);
+    let chosen = match decode(main) {
+        Some((complete, file)) if complete || backup.is_none() => Some(file),
+        _ => backup.map(|(_, file)| file),
+    };
+    Ok(chosen.map_or(StoredConfigFile::Unreadable, |file| {
+        StoredConfigFile::Readable(StoredConfig {
+            values: file.values,
+            user_set: file.user_set,
+        })
+    }))
+}
+
+/// 把原始值序列化成設定檔內容（含結尾標記）。值逐字寫入，加密值不會重新加密。
+///
+/// # Errors
+/// 序列化失敗，或讀回來的內容與輸入不同時回傳 [`PackageError`]。
+pub fn stored_config_bytes(config: &StoredConfig) -> Result<Vec<u8>, PackageError> {
+    let payload = config_payload(&PersistedWidgetConfigFile {
+        user_set: config.user_set.clone(),
+        values: config.values.clone(),
+    })?;
+    let intact = parse(&payload)
+        .is_some_and(|file| file.values == config.values && file.user_set == config.user_set);
+    if intact {
+        Ok(payload.into_bytes())
+    } else {
+        Err(PackageError::Incomplete(
+            "widget config does not survive a round trip".to_string(),
+        ))
+    }
+}
+
 /// 目前設定檔裡記錄的「使用者輸入過」的鍵（讀不到時為空：寧可少給連線設定）。
 #[must_use]
 pub fn user_set_keys(configs_root: &Path, widget_id: &str) -> BTreeSet<String> {
@@ -936,6 +1002,46 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect()
+    }
+
+    #[test]
+    fn 原始讀寫保留密文與使用者標記且不改動檔案() {
+        let root = temp_root("raw");
+        fs::create_dir_all(&root).expect("dir");
+        let config = StoredConfig {
+            values: map(&[
+                ("google_client_secret", "dpapi:v1:AQAA+/=="),
+                ("notes_raw", "[ ] 買牛奶\n[x] 引號\"與\\斜線\t'x'"),
+                ("empty", ""),
+            ]),
+            user_set: std::iter::once("google_client_secret".to_string()).collect(),
+        };
+        let bytes = stored_config_bytes(&config).expect("bytes");
+        let path = root.join("a.toml");
+        fs::write(&path, &bytes).expect("write");
+        assert_eq!(
+            read_stored_config(&root, "a").expect("read"),
+            StoredConfigFile::Readable(config.clone())
+        );
+        // 被截斷的主檔：採用完整的備份，且兩個檔案都不改動
+        let truncated = "[values]\nx = \"1\"\n";
+        fs::write(root.join("a.toml.bak"), &bytes).expect("bak");
+        fs::write(&path, truncated).expect("truncated");
+        assert_eq!(
+            read_stored_config(&root, "a").expect("read"),
+            StoredConfigFile::Readable(config)
+        );
+        assert_eq!(fs::read_to_string(&path).expect("main"), truncated);
+        fs::write(root.join("b.toml"), "not toml {").expect("bad");
+        assert_eq!(
+            read_stored_config(&root, "b").expect("read"),
+            StoredConfigFile::Unreadable
+        );
+        assert_eq!(
+            read_stored_config(&root, "c").expect("read"),
+            StoredConfigFile::Missing
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     /// 測試用可逆「加密器」：`dpapi:v1:` + 反轉字串；`fail` 時解密一律失敗（模擬換使用者）。
