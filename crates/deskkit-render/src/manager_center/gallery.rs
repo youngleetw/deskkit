@@ -721,6 +721,8 @@ pub struct ThumbKey {
     pub instance: String,
     /// 尺寸
     pub size: WidgetSize,
+    /// 展示架選的模式（`None` 為小工具目前的設定）：同尺寸的不同模式各自保留縮圖
+    pub mode: Option<String>,
     /// 外觀（主題、高對比系統色）的摘要
     pub look: u64,
     /// 設定內容的摘要
@@ -783,7 +785,7 @@ impl ThumbCache {
         }
         self.entries
             .iter()
-            .find(|(k, _)| k.instance == key.instance && k.size == key.size)
+            .find(|(k, _)| k.instance == key.instance && k.size == key.size && k.mode == key.mode)
             .map_or(ThumbLookup::Missing, |(k, s)| ThumbLookup::Stale(k, s))
     }
 
@@ -798,7 +800,9 @@ impl ThumbCache {
         let replaced: Vec<ThumbKey> = self
             .entries
             .keys()
-            .filter(|k| k.instance == key.instance && k.size == key.size && **k != key)
+            .filter(|k| {
+                k.instance == key.instance && k.size == key.size && k.mode == key.mode && **k != key
+            })
             .cloned()
             .collect();
         for k in &replaced {
@@ -1406,6 +1410,7 @@ mod tests {
             widget_id: id.to_string(),
             instance: id.to_string(),
             size,
+            mode: None,
             look: 1,
             config,
             content: "v1".to_string(),
@@ -1467,6 +1472,31 @@ mod tests {
         cache.insert(new, ready());
         cache.clear();
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn modes_of_the_same_size_keep_their_own_thumbnails() {
+        let moded = |mode: &str, config| ThumbKey {
+            mode: Some(mode.to_string()),
+            ..key("a", WidgetSize::Small2x2, config)
+        };
+        let (cpu, memory) = (moded("cpu", 1), moded("memory", 2));
+        let mut cache = ThumbCache::default();
+        cache.insert(cpu.clone(), ready());
+        // 另一個模式還沒有縮圖：顯示佔位框，不拿別的模式暫代
+        assert_eq!(cache.lookup(&memory), ThumbLookup::Missing);
+        assert_eq!(cache.insert(memory.clone(), ready()), Vec::new());
+        assert!(cache.contains(&cpu) && cache.contains(&memory));
+        // 設定改變：只用同一個模式的舊縮圖暫代，也只取代同一個模式
+        let next = moded("memory", 3);
+        assert!(matches!(cache.lookup(&next), ThumbLookup::Stale(k, _) if *k == memory));
+        assert_eq!(cache.insert(next, ready()), vec![memory]);
+        assert!(cache.contains(&cpu));
+        // 目前設定（沒有指定模式）與各模式分開
+        assert_eq!(
+            cache.lookup(&key("a", WidgetSize::Small2x2, 1)),
+            ThumbLookup::Missing
+        );
     }
 
     #[test]

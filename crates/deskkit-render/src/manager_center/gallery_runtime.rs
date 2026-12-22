@@ -945,6 +945,7 @@ mod tests {
             widget_id: "a".into(),
             instance: "a".into(),
             size: deskkit_common::WidgetSize::Small2x2,
+            mode: None,
             look: 0,
             config: 0,
             content: String::new(),

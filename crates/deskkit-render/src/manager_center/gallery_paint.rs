@@ -141,6 +141,7 @@ pub fn thumb_key(
         widget_id: entry.manifest.widget.id.clone(),
         instance: entry.instance_key.clone(),
         size,
+        mode: mode.map(str::to_string),
         look: gallery::look_signature_with_font(
             ui.theme,
             tone,
