@@ -149,9 +149,6 @@ const ANIM_TIMER_ID: usize = 9001;
 const WAKE_TIMER_ID: usize = 9005;
 /// 原生系統檔案／資料夾選擇器開啟期間持續推進桌面小工具的計時器（避免時鐘等卡片停住，對應 A1）。
 const DESKTOP_TICK_TIMER_ID: usize = 9002;
-/// 小工具庫緊湊縮圖懸停停留 260 ms 後觸發 Quick Look 放大預覽的單次計時器（避免掃過誤彈，對應 P1-2）。
-const HOVER_PREVIEW_TIMER_ID: usize = 9003;
-const HOVER_PREVIEW_DWELL_MS: u32 = 260;
 /// 系統偏好／倍率變更遇到 `WindowRuntime` 借用中（重入）時的重試計時器（`FP-23`）：保留「已投遞」
 /// 旗標，稍後再投遞一次，不遺失這次變更，也不會在模態迴圈中忙碌重投。
 const PREFS_RETRY_TIMER_ID: usize = 9004;
@@ -1608,10 +1605,6 @@ struct ManagerUiState {
     preferred_window_dip: (f32, f32),
     /// 目前的捲動是鍵盤移動焦點造成的（減少動態時直接到位；滑鼠滾輪的平滑捲動不受影響）
     keyboard_scrolling: bool,
-    /// 本幀小工具庫中被懸停或鍵盤聚焦的縮圖 `(widget_idx, size, anchor_rect)`（供繪製放大預覽彈層，對應 B2）
-    gallery_hover_card: Option<(usize, WidgetSize, crate::focus::FocusRect)>,
-    /// 游標停留在緊湊縮圖已達停留門檻（260 ms），可顯示 Quick Look 放大預覽（對應 P1-2）
-    hover_preview_ready: bool,
 }
 
 /// 按下／放開的點擊判定（與 macOS 相同：按下時顯示按下狀態，放開在同一個控制項上才觸發；
@@ -1879,8 +1872,6 @@ impl ManagerUiState {
             restored_window_dip: (init_win_w, init_win_h),
             preferred_window_dip: (init_win_w, init_win_h),
             keyboard_scrolling: false,
-            gallery_hover_card: None,
-            hover_preview_ready: false,
         }
     }
 
@@ -5939,8 +5930,6 @@ pub fn show_manager_center(
                 runtime.timer_running = false;
             }
             let _ = KillTimer(Some(hwnd), DESKTOP_TICK_TIMER_ID);
-            let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-            runtime.ui.hover_preview_ready = false;
             // 同意面板開著就關閉視窗 = 取消安裝（宿主丟棄待安裝工作）
             // 匯入工作表開著就關閉視窗 = 取消匯入
             runtime.close_import_sheet(ManagerImportChoice::Cancel);
@@ -6056,8 +6045,6 @@ pub struct ManagerPreviewOverlay {
     pub undo_font_family: Option<String>,
     /// 預覽自訂管理中心視窗大小（DIP `(寬, 高)`；`None` 採用 `input.window_size_dip` 或預設 820×580，對應 B1）
     pub window_size_dip: Option<(f32, f32)>,
-    /// 預覽小工具庫懸停放大預覽彈層 `(widget_id, size)`（對應 B2）
-    pub hover_gallery_preview: Option<(String, WidgetSize)>,
     /// 預覽縮圖剛產生、在骨架佔位框上淡入到這個進度（0–1；`None` 為已完成，`FP-15`）
     pub thumb_fade: Option<f32>,
     /// 預覽「情境」群組（`R-27`）：宿主回報的清單、匯入工作表與訊息
@@ -6198,27 +6185,6 @@ fn apply_preview_notices(ui: &mut ManagerUiState, overlay: &ManagerPreviewOverla
     }
 }
 
-/// 預覽：滑鼠停在小工具庫某個尺寸的「加入」上（顯示放大預覽）。
-fn preview_hover_gallery(ui: &mut ManagerUiState, widget_id: &str, size: WidgetSize) {
-    let Some(w_idx) = ui
-        .widgets
-        .iter()
-        .position(|w| w.manifest.widget.id == widget_id)
-    else {
-        return;
-    };
-    if let Some(s_idx) = ui.widgets[w_idx]
-        .manifest
-        .widget
-        .sizes
-        .iter()
-        .position(|&s| s == size)
-    {
-        ui.hovered = Some(HitId::GalleryAdd(w_idx, s_idx));
-        ui.hover_preview_ready = true;
-    }
-}
-
 /// 預覽用的介面狀態：在 `input` 的初始狀態上套用 `overlay` 指定的執行期狀態。
 fn preview_ui_state(
     input: &ManagerCenterInput,
@@ -6242,9 +6208,6 @@ fn preview_ui_state(
     ui.content_scroll = SpringVal::new(overlay.content_scroll.max(0.0));
     ui.thumb_progress.set_fade_override(overlay.thumb_fade);
     store_preview_thumbnails(&mut ui, overlay);
-    if let Some((widget_id, size)) = &overlay.hover_gallery_preview {
-        preview_hover_gallery(&mut ui, widget_id, *size);
-    }
     ui.busy_task.clone_from(&overlay.busy_task);
     apply_preview_notices(&mut ui, overlay);
     if overlay.pressed_install_button {
@@ -6960,8 +6923,6 @@ unsafe extern "system" fn manager_wndproc(
                 WM_ENTERSIZEMOVE => {
                     rt.resizing = true;
                     rt.shadow_dirty = false;
-                    let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-                    rt.ui.hover_preview_ready = false;
                     Some(LRESULT(0))
                 }
                 WM_EXITSIZEMOVE => {
@@ -7031,21 +6992,7 @@ unsafe extern "system" fn manager_wndproc(
                     let _ = (rt.on_event)(ManagerHostEvent::DesktopTick);
                     Some(LRESULT(0))
                 }
-                WM_TIMER if wparam.0 == HOVER_PREVIEW_TIMER_ID => {
-                    let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-                    if rt.ui.window_active
-                        && matches!(rt.ui.hovered, Some(HitId::GalleryAdd(..)))
-                        && rt.ui.active_tab == MANAGER_TAB_GALLERY
-                        && rt.ui.consent.is_none()
-                    {
-                        rt.ui.hover_preview_ready = true;
-                        rt.redraw(hwnd);
-                    }
-                    Some(LRESULT(0))
-                }
                 WM_MOUSEWHEEL => {
-                    let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-                    rt.ui.hover_preview_ready = false;
                     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                     let delta = f32::from(((wparam.0 >> 16) & 0xFFFF) as i16);
                     let step = -(delta / 120.0) * 32.0;
@@ -7099,31 +7046,6 @@ unsafe extern "system" fn manager_wndproc(
                         let new_hover = rt.ui.hit_at(dx, dy);
                         let press_changed = rt.ui.press.moved(new_hover.as_ref());
                         if new_hover != rt.ui.hovered || press_changed {
-                            if new_hover != rt.ui.hovered {
-                                let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-                                rt.ui.hover_preview_ready = false;
-                                if let Some(HitId::GalleryAdd(w_idx, s_idx)) = new_hover {
-                                    let is_compact = rt
-                                        .ui
-                                        .widgets
-                                        .get(w_idx)
-                                        .and_then(|e| e.manifest.widget.sizes.get(s_idx))
-                                        .is_some_and(|s| {
-                                            matches!(
-                                                s,
-                                                WidgetSize::Small2x2 | WidgetSize::Medium4x2
-                                            )
-                                        });
-                                    if is_compact {
-                                        let _ = SetTimer(
-                                            Some(hwnd),
-                                            HOVER_PREVIEW_TIMER_ID,
-                                            HOVER_PREVIEW_DWELL_MS,
-                                            None,
-                                        );
-                                    }
-                                }
-                            }
                             rt.ui.hovered = new_hover;
                             rt.redraw(hwnd);
                         }
@@ -7132,17 +7054,13 @@ unsafe extern "system" fn manager_wndproc(
                 }
                 WM_MOUSELEAVE => {
                     rt.tracking_mouse = false;
-                    let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-                    let had_hover = rt.ui.hovered.take().is_some()
-                        || std::mem::take(&mut rt.ui.hover_preview_ready);
+                    let had_hover = rt.ui.hovered.take().is_some();
                     if had_hover {
                         rt.redraw(hwnd);
                     }
                     Some(LRESULT(0))
                 }
                 WM_LBUTTONDOWN => {
-                    let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-                    rt.ui.hover_preview_ready = false;
                     let (dx, dy) = lparam_to_dip(lparam, rt.dpi_scale);
                     // 滑鼠操作：隱藏焦點環，焦點移到按下的控制項
                     rt.focus_from_pointer(dx, dy);
@@ -7230,12 +7148,8 @@ unsafe extern "system" fn manager_wndproc(
                     .handle_inline_message(hwnd, msg, wparam, lparam)
                     .or_else(|| rt.handle_search_message(hwnd, msg, wparam, lparam)),
                 WM_ACTIVATE => {
-                    // 視窗離開前景時隱藏焦點環與 Quick Look 浮層，回到前景時再出現
+                    // 視窗離開前景時隱藏焦點環，回到前景時再出現
                     let active = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(0) != WA_INACTIVE;
-                    if !active {
-                        let _ = KillTimer(Some(hwnd), HOVER_PREVIEW_TIMER_ID);
-                        rt.ui.hover_preview_ready = false;
-                    }
                     if active != rt.ui.window_active {
                         rt.ui.window_active = active;
                         rt.redraw(hwnd);
@@ -7326,7 +7240,6 @@ unsafe fn paint_manager_window(
     ui.slider_tracks.clear();
     ui.floating_toast_rect = None;
     ui.caption_pill_rect = None;
-    ui.gallery_hover_card = None;
     ui.material = material;
     let palette = ui
         .hc_palette
@@ -7858,8 +7771,6 @@ unsafe fn paint_manager_window(
             compute_max_content_scroll(ui),
             colors,
         )?;
-        // 小工具庫縮圖懸停／聚焦放大預覽彈層（繪於捲動裁切之外、浮動復原膠囊之下，對應 B2）
-        gallery_paint::paint_gallery_hover_preview(ctx, gpu, ui, colors)?;
         // 浮動底部狀態／復原膠囊（位於捲動裁切之外：無論捲動深度皆即時可見且點擊優先於底層卡片，對應 P0-1）
         if use_floating_toast(ui) {
             paint_floating_undo_toast(
@@ -8158,7 +8069,7 @@ fn caption_button_colors(
 }
 
 /// 捲動時承托視窗三鍵的膠囊：100% 不透明底（集中 token `sheet_bg`）杜絕底層透字，
-/// D2D 高斯模糊軟陰影＋均勻髮絲邊框（與 Quick Look 預覽同一語彙）取代
+/// D2D 高斯模糊軟陰影＋均勻髮絲邊框取代
 /// 未模糊黑矩形；高對比為實心底色。
 ///
 /// # Safety
@@ -8357,7 +8268,7 @@ unsafe fn paint_floating_undo_toast(
             radiusY: radius,
         };
         if !colors.high_contrast {
-            // D2D 高斯模糊軟陰影（與 Quick Look 預覽同一畫法）取代未模糊黑矩形
+            // D2D 高斯模糊軟陰影取代未模糊黑矩形
             let max_alpha = if dark_ui { 0.30 } else { 0.14 };
             if !draw_gaussian_shadow(ctx, &rr, 8.0, max_alpha, 4.0) {
                 for (spread, alpha) in smooth_shadow_layers(12.0, max_alpha, 12) {

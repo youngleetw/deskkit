@@ -167,7 +167,7 @@ pub enum ThumbPump {
 }
 
 /// 縮圖渲染像素密度：一律以設定頁預覽的顯示比例（[`gallery::DETAIL_PREVIEW_SCALE`]）產生，
-/// 小工具庫縮小顯示、設定頁與 Quick Look 放大預覽都銳利清晰（對應 P2-2）。
+/// 小工具庫縮小顯示、設定頁放大顯示都銳利清晰（對應 P2-2）。
 #[must_use]
 fn thumb_pixels_per_dip(_size: deskkit_common::WidgetSize, dpi_scale: f32) -> f32 {
     gallery::DETAIL_PREVIEW_SCALE.max(THUMB_SCALE) * dpi_scale.max(0.5)

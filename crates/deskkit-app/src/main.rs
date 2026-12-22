@@ -8065,7 +8065,7 @@ fn recovery_preview_shots(
     shots
 }
 
-/// 同一小工具放兩個（`FP-30`）：第二個實例的設定頁、「系統」與小工具懸停「再加入一個」。
+/// 同一小工具放兩個（`FP-30`）：第二個實例的設定頁與「系統」。
 fn instance_preview_shots(
     base: &ManagerCenterInput,
 ) -> Vec<(
@@ -8081,8 +8081,6 @@ fn instance_preview_shots(
     let mut second = first.clone();
     second.instance_key = format!("{}#2", second.manifest.widget.id);
     second.instance_index = 2;
-    let package = second.manifest.widget.id.clone();
-    let size = second.selected_size;
     input.widgets.insert(idx + 1, second);
     let none = ManagerPreviewOverlay::default();
     vec![
@@ -8093,19 +8091,10 @@ fn instance_preview_shots(
             "manager_instance_detail",
         ),
         (
-            input.clone(),
+            input,
             none,
             MANAGER_TAB_PACKAGES,
             "manager_instance_packages",
-        ),
-        (
-            input,
-            ManagerPreviewOverlay {
-                hover_gallery_preview: Some((package, size)),
-                ..ManagerPreviewOverlay::default()
-            },
-            MANAGER_TAB_GALLERY,
-            "manager_instance_hover",
         ),
     ]
 }
@@ -8582,17 +8571,6 @@ fn themed_preview_shots(base: &ManagerCenterInput, registry: &PackageRegistry) -
             &wide_overlay,
             MANAGER_TAB_GALLERY,
             "manager_gallery_wide",
-        );
-        // Wave 5 B2：小工具庫縮圖懸停放大預覽彈層（Quick Look 0.90x 清晰大圖）
-        let hover_overlay = ManagerPreviewOverlay {
-            hover_gallery_preview: Some(("com.deskkit.ai-usage".to_string(), WidgetSize::Small2x2)),
-            ..ManagerPreviewOverlay::default()
-        };
-        push(
-            base,
-            &hover_overlay,
-            MANAGER_TAB_GALLERY,
-            "manager_gallery_hover_preview",
         );
         push(
             base,
