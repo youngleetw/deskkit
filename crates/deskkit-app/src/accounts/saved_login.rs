@@ -66,7 +66,10 @@ pub fn apply_cleared(widgets: &mut [ActiveWidget]) {
     let cleared = std::mem::take(&mut *CLEARED.lock().unwrap_or_else(PoisonError::into_inner));
     for (package, keys) in cleared {
         for widget in widgets.iter_mut().filter(|w| w.package_id() == package) {
-            blank(&mut widget.config_values, keys);
+            if blank(&mut widget.config_values, keys) {
+                // 少了自己的用戶端，這個版本可能就不能登入：卡片的提示跟著改
+                super::apply_sign_in_state(&mut widget.config_values, &widget.pkg.manifest);
+            }
         }
     }
 }

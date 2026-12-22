@@ -405,7 +405,7 @@ fn live_fetch_public_holiday_ics() {
         end_day: horizon.today + 365,
     };
     let url = "webcal://calendar.google.com/calendar/ical/zh-tw.taiwan%23holiday%40group.v.calendar.google.com/public/basic.ics";
-    let mut events = fetch_ics(url, window, local).unwrap();
+    let mut events = fetch_ics(url, window, local).unwrap().events;
     events.sort_by_key(|e| e.start);
     println!("一年內行程數：{}", events.len());
     for event in events.iter().take(8) {

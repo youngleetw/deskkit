@@ -22,10 +22,10 @@ use super::{
     ButtonKind, CAPTION_LINE_H, CARD_PAD, CONTROL_H, GROUP_GAP, HitId, HitZone, InlineEditState,
     MANAGER_FIRST_WIDGET_TAB, MANAGER_RADIUS_DIP, ManagerColors, ManagerHostEvent, ManagerUiState,
     ManagerWidgetEntry, MenuEntry, MenuItem, MenuKind, MenuOwner, MenuPopover, PageCtx, ROW_H,
-    SHEET_FOOTER_H, SHEET_MARGIN_Y, SHEET_PAD, SheetGeom, WindowRuntime, a11y, button_width,
-    draw_mac_button, draw_ui_paragraph_top, draw_ui_text, dropdown, field_visible_when,
-    gallery_paint, inline_field, measure_paragraph_lines, measure_ui_text, paint_sheet_backdrop,
-    search_field, solid, stroke_inset_rounded,
+    ROW_H_CAPTION, SHEET_FOOTER_H, SHEET_MARGIN_Y, SHEET_PAD, SheetGeom, WindowRuntime, a11y,
+    button_width, draw_mac_button, draw_ui_paragraph_top, draw_ui_text, dropdown,
+    field_visible_when, gallery_paint, inline_field, measure_paragraph_lines, measure_ui_text,
+    paint_sheet_backdrop, search_field, solid, stroke_inset_rounded,
 };
 use crate::RenderError;
 use crate::focus::FocusRect;
@@ -104,6 +104,8 @@ pub struct ManagerAccountsView {
     pub statuses: Vec<ManagerAccountStatus>,
     /// 最近一次下載失敗的訂閱網址（[`ics_sources::fingerprint`]）
     pub failed_feeds: Vec<u64>,
+    /// 已知的訂閱行事曆名稱（[`ics_sources::fingerprint`]、[`ics_sources::display_name`]）
+    pub feed_names: Vec<(u64, String)>,
     /// 使用者要求的更新還在進行的套件
     pub syncing: Vec<String>,
     /// 目前不能開始新的登入的套件（另一個帳號正在登入）
@@ -309,6 +311,8 @@ pub(super) fn replaces_action(manifest: &WidgetManifest, action_id: &str) -> boo
 struct RowModel {
     row: AccountRow,
     name: String,
+    /// 名稱下方的灰字（訂閱網址的主機）
+    detail: Option<String>,
     icon: &'static str,
     state: ManagerAccountState,
     /// 等待瀏覽器時要輸入的代碼
@@ -316,6 +320,22 @@ struct RowModel {
 }
 
 impl RowModel {
+    const fn height(&self) -> f32 {
+        if self.detail.is_some() {
+            ROW_H_CAPTION
+        } else {
+            ROW_H
+        }
+    }
+
+    /// 朗讀用的名稱：有第二行時一併唸出。
+    fn spoken_name(&self) -> String {
+        match &self.detail {
+            Some(detail) => format!("{}，{detail}", self.name),
+            None => self.name.clone(),
+        }
+    }
+
     /// 狀態文字；有代碼時說明要輸入什麼。
     fn status_text(&self) -> String {
         match &self.code {
@@ -393,6 +413,7 @@ fn rows(
             (state != S::NotLinked).then(|| RowModel {
                 row: AccountRow::Service(s.id.to_string()),
                 name: s.name.to_string(),
+                detail: None,
                 icon: service_icon(s),
                 state: shown(state),
                 code: view
@@ -405,15 +426,16 @@ fn rows(
     let raw = feeds_raw(group, entry);
     let urls = ics_sources::split(raw);
     out.extend(
-        ics_sources::labels(raw)
+        ics_sources::labels(raw, &view.feed_names)
             .into_iter()
             .zip(urls)
             .enumerate()
-            .map(|(i, (name, url))| {
+            .map(|(i, (label, url))| {
                 let failed = view.failed_feeds.contains(&ics_sources::fingerprint(url));
                 RowModel {
                     row: AccountRow::Feed(i),
-                    name,
+                    name: label.title,
+                    detail: label.host,
                     icon: "link",
                     state: shown(if failed { S::Failed } else { S::Linked }),
                     code: None,
@@ -634,6 +656,7 @@ fn build_menu(ui: &ManagerUiState, w_idx: usize, target: &AccountMenu) -> Option
 
 /// 登出或移除的確認文字。
 fn build_confirm(
+    view: &ManagerAccountsView,
     entry: &ManagerWidgetEntry,
     group: &AccountGroup,
     row: &AccountRow,
@@ -653,9 +676,10 @@ fn build_confirm(
             (ask, body, service.sign_out)
         }
         AccountRow::Feed(i) => {
-            let name = ics_sources::labels(feeds_raw(group, entry))
+            let name = ics_sources::labels(feeds_raw(group, entry), &view.feed_names)
                 .into_iter()
-                .nth(*i)?;
+                .nth(*i)?
+                .title;
             (
                 format!("要移除 {name} 嗎？"),
                 "這張卡片不再顯示這份行事曆的行程；之後要重新貼上網址才能加回來。".to_string(),
@@ -881,7 +905,8 @@ impl WindowRuntime<'_, '_> {
                 }
             }
             (AccountMenu::Row(row), ITEM_SIGN_OUT) => {
-                self.ui.accounts.confirm = build_confirm(&entry, group, row);
+                self.ui.accounts.confirm =
+                    build_confirm(&self.ui.accounts.view, &entry, group, row);
             }
             _ => {}
         }
@@ -1191,7 +1216,7 @@ pub(super) unsafe fn paint_accounts(
             match (models.is_empty(), sign_in) {
                 (false, _) => "",
                 (true, true) => "請登入帳號",
-                (true, false) => "尚未連結行事曆",
+                (true, false) => "未連結行事曆",
             },
             can_add,
             notice,
@@ -1199,12 +1224,11 @@ pub(super) unsafe fn paint_accounts(
         let foot_h = step
             .as_ref()
             .map_or_else(|| foot.height(), |s| step_height(page, s));
-        #[allow(clippy::cast_precision_loss)]
-        let rows_h = ROW_H * models.len() as f32;
+        let rows_h: f32 = models.iter().map(RowModel::height).sum();
         page.card(y, rows_h + foot_h)?;
         for (i, model) in models.iter().enumerate() {
             paint_row(page, ui, w_idx, group, model, y)?;
-            y += ROW_H;
+            y += model.height();
             if i + 1 < models.len() || foot_h > 0.0 {
                 page.divider(y)?;
             }
@@ -1231,7 +1255,8 @@ unsafe fn paint_row(
     y: f32,
 ) -> Result<(), RenderError> {
     let colors = page.colors;
-    let mid = y + ROW_H * 0.5;
+    let row_h = model.height();
+    let mid = y + row_h * 0.5;
     let left = page.x0 + CARD_PAD;
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
@@ -1316,7 +1341,7 @@ unsafe fn paint_row(
                 let id = HitId::Account(w_idx, hit);
                 let hovered = ui.hovered.as_ref() == Some(&id);
                 let rect =
-                    page.button_right(right, y, ROW_H, label, ButtonKind::Normal, hovered)?;
+                    page.button_right(right, y, row_h, label, ButtonKind::Normal, hovered)?;
                 ui.hits.push(HitZone { id, rect });
                 right = rect.left - 8.0;
             }
@@ -1354,12 +1379,34 @@ unsafe fn paint_row(
             &raw const dot,
             &solid(page.ctx, state_color(model.state, colors))?,
         );
+        // 有第二行時名稱往上移，兩行一起置中
+        let name_mid = if model.detail.is_some() {
+            mid - 8.5
+        } else {
+            mid
+        };
         let name = D2D_RECT_F {
             left: left + ICON + 10.0,
-            top: mid - 9.0,
+            top: name_mid - 9.0,
             right: text_left - 24.0,
-            bottom: mid + 9.0,
+            bottom: name_mid + 9.0,
         };
+        if let Some(detail) = &model.detail {
+            draw_ui_text(
+                page.ctx,
+                page.dwrite(),
+                detail,
+                11.0,
+                400,
+                D2D_RECT_F {
+                    top: mid + 1.0,
+                    bottom: mid + 17.0,
+                    ..name
+                },
+                colors.text_secondary,
+                0,
+            )?;
+        }
         draw_ui_text(
             page.ctx,
             page.dwrite(),
@@ -1372,9 +1419,9 @@ unsafe fn paint_row(
         )?;
         ui.info_zones.push(a11y::InfoZone {
             key: format!("w{w_idx}:account:{}", row_key(&model.row)),
-            name: format!("{}，{text}", model.name),
+            name: format!("{}，{text}", model.spoken_name()),
             help: String::new(),
-            rect: FocusRect::new(left, y + 4.0, right, y + ROW_H - 4.0),
+            rect: FocusRect::new(left, y + 4.0, right, y + row_h - 4.0),
             live: true,
         });
     }
@@ -1944,7 +1991,12 @@ pub(super) fn apply_preview(ui: &mut ManagerUiState, preview: &ManagerPreviewAcc
         }
     }
     if let Some(id) = &preview.confirm {
-        ui.accounts.confirm = build_confirm(&entry, group, &AccountRow::Service(id.clone()));
+        ui.accounts.confirm = build_confirm(
+            &ui.accounts.view,
+            &entry,
+            group,
+            &AccountRow::Service(id.clone()),
+        );
     }
 }
 

@@ -413,6 +413,9 @@ impl RawObservance {
 #[derive(Default)]
 struct Document {
     tz: TzDb,
+    /// `X-WR-CALNAME`（多數服務使用）與 `NAME`（RFC 7986）
+    calname: Option<String>,
+    name: Option<String>,
     events: Vec<RawEvent>,
 }
 
@@ -481,6 +484,12 @@ fn read_document(text: &str) -> Document {
                 if let Some(current) = event.as_mut() {
                     current.apply(&prop);
                 }
+            }
+            ("X-WR-CALNAME", "VCALENDAR") if doc.calname.is_none() => {
+                doc.calname = Some(unescape_text(prop.value)).filter(|n| !n.is_empty());
+            }
+            ("NAME", "VCALENDAR") if doc.name.is_none() => {
+                doc.name = Some(unescape_text(prop.value)).filter(|n| !n.is_empty());
             }
             ("TZID", "VTIMEZONE") => tz_name = Some(prop.value.trim().to_string()),
             (name, "STANDARD" | "DAYLIGHT") => {
@@ -618,10 +627,19 @@ impl Expansion<'_> {
     }
 }
 
+/// 一份行事曆。
+#[derive(Debug, Default)]
+pub(crate) struct Calendar {
+    /// 行事曆自己的名稱（未清洗）
+    pub name: Option<String>,
+    /// 視窗內的行程
+    pub events: Vec<CalEvent>,
+}
+
 /// 解析 ICS 文字並展開落在 `window`（前後各放寬一天）內的行程。
 ///
 /// 全天行程的 `start`/`end` 為 epoch 天數（`end` 不含）；計時行程為 UNIX 秒。
-pub(crate) fn parse_events(text: &str, window: Window, local: LocalOffset<'_>) -> Vec<CalEvent> {
+pub(crate) fn parse_calendar(text: &str, window: Window, local: LocalOffset<'_>) -> Calendar {
     let doc = read_document(text);
     let resolver = Resolver { tz: &doc.tz, local };
     let overrides: HashSet<(String, InstantKey)> = doc
@@ -644,7 +662,10 @@ pub(crate) fn parse_events(text: &str, window: Window, local: LocalOffset<'_>) -
         }
         expansion.expand_event(raw, &mut out);
     }
-    out
+    Calendar {
+        name: doc.calname.or(doc.name),
+        events: out,
+    }
 }
 
 /// 粗略判斷內容是否為 iCalendar（避免把登入頁 HTML 當成空行事曆）。

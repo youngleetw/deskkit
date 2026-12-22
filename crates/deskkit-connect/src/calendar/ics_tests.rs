@@ -15,6 +15,27 @@ fn december() -> Window {
     }
 }
 
+fn parse_events(text: &str, window: Window, local: LocalOffset<'_>) -> Vec<CalEvent> {
+    parse_calendar(text, window, local).events
+}
+
+#[test]
+fn reads_the_calendar_name_only_from_the_calendar_itself() {
+    let name = |body: &str| {
+        let text = format!("BEGIN:VCALENDAR\r\n{body}END:VCALENDAR\r\n");
+        parse_calendar(&text, december(), &taipei).name
+    };
+    assert_eq!(
+        name("NAME:標準名稱\r\nX-WR-CALNAME;VALUE=TEXT:工作\\, 會\r\n 議\r\n").as_deref(),
+        Some("工作, 會議")
+    );
+    assert_eq!(
+        name("X-WR-CALNAME:\r\nNAME:標準名稱\r\n").as_deref(),
+        Some("標準名稱")
+    );
+    assert_eq!(name("BEGIN:VEVENT\r\nNAME:x\r\nEND:VEVENT\r\n"), None);
+}
+
 fn parse(body: &str) -> Vec<CalEvent> {
     let text = format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{body}END:VCALENDAR\r\n");
     parse_events(&text, december(), &taipei)

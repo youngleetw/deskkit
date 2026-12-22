@@ -277,6 +277,15 @@ fn feeds_are_named_by_host_and_counted_against_the_limit() {
     );
     assert_eq!(models[0].state, S::Failed);
     assert_eq!(models[1].state, S::Linked);
+    // 知道行事曆名稱時以名稱為標題，主機放第二行
+    v.feed_names = vec![(ics_sources::fingerprint(SECRET_URL), "工作".to_string())];
+    let models = rows(&v, group, &e);
+    assert_eq!(models[0].name, "工作");
+    assert_eq!(models[0].detail.as_deref(), Some("calendar.google.com"));
+    assert!(models[0].height() > models[1].height());
+    assert_eq!(models[2].name, "calendar.google.com");
+    let confirm = build_confirm(&v, &e, group, &AccountRow::Feed(0)).expect("confirm");
+    assert_eq!(confirm.title, "要移除 工作 嗎？");
     assert!(labels(&add_entries(&v, group, &e)).contains(&"行事曆訂閱網址…".to_string()));
     // 到四個就不能再加；全部都連結時不顯示新增按鈕
     let full = entry(TIME, &[("ics_url", &format!("{raw} https://d.example/x"))]);
@@ -831,6 +840,11 @@ fn names_say_the_account_and_state_without_secrets() {
         ],
     );
     let mut ui = ui_with(e, view(TIME, &[("calendar_google", S::Failed)]));
+    ui.accounts.view.feed_names = vec![(ics_sources::fingerprint(SECRET_URL), "工作".to_string())];
+    paint_offscreen(&gpu, &mut ui);
+    assert!(names(&ui).contains(&"工作，calendar.google.com，已連結".to_string()));
+    assert!(names(&ui).contains(&"工作：更多動作".to_string()));
+    ui.accounts.view.feed_names.clear();
     paint_offscreen(&gpu, &mut ui);
     let all = names(&ui);
     for name in [

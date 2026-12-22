@@ -17159,6 +17159,7 @@ label = "重新整理"
     ) {
         let gpu = SharedGpuDevice::new_warp().expect("WARP device");
         let mut runtime = WindowRuntime {
+            shelf_drag: shelf_drag::ShelfDrag::default(),
             gpu: &gpu,
             presenter: Presenter::Pending,
             shadow_hwnd: None,

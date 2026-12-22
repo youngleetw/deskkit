@@ -346,11 +346,28 @@ fn calendar_actions_are_ignored_outside_calendar_mode() {
 
 // ---- 行事曆 ----
 
-/// 尚未連結任何來源：日期與月曆都是真的，只有行程區說「請登入帳號」。
+/// 尚未連結任何來源：日期與月曆都是真的，只有行程區說明；能不能登入由宿主告知。
 #[test]
 fn unlinked_calendar_keeps_the_real_month_and_asks_to_sign_in_once() {
-    for style in ["apple_split", "month_grid", "lunar_focus"] {
-        let mut w = widget(&format!("calendar_display_style = {style}"));
+    let cases = [
+        (
+            "\ncalendar_sign_in_state = available",
+            "請登入帳號",
+            "未連結行事曆",
+        ),
+        (
+            "\ncalendar_sign_in_state = none",
+            "未連結行事曆",
+            "請登入帳號",
+        ),
+        // 宿主沒說時不提示登入
+        ("", "未連結行事曆", "請登入帳號"),
+    ];
+    for (style, (host, shown, other)) in ["apple_split", "month_grid", "lunar_focus"]
+        .into_iter()
+        .flat_map(|style| cases.map(|case| (style, case)))
+    {
+        let mut w = widget(&format!("calendar_display_style = {style}{host}"));
         // 舊宿主仍可能回覆「沒有來源」
         push(&mut w, "calendar_events_state = v1;tz=480;st=none");
         for size in ALL_SIZES {
@@ -359,8 +376,9 @@ fn unlinked_calendar_keeps_the_real_month_and_asks_to_sign_in_once() {
             // 整月月曆與 2×2／4×2 農曆卡沒有行程區
             let has_events = style == "apple_split"
                 || (style == "lunar_focus" && size.dip_dimensions().1 > 200.0);
-            let asked = all.iter().filter(|t| *t == "請登入帳號").count();
+            let asked = all.iter().filter(|t| *t == shown).count();
             assert_eq!(asked, usize::from(has_events), "{label}");
+            assert!(!has(&all, other), "{label}");
             assert!(all.join("|").contains('9'), "{label}");
             assert!(!all.iter().any(|t| t.starts_with("[dot]")), "{label}");
         }
@@ -369,10 +387,10 @@ fn unlinked_calendar_keeps_the_real_month_and_asks_to_sign_in_once() {
         }
         // 關掉行程或連結來源後不再出現
         for config in ["show_events = false", SOURCE] {
-            let mut w = widget(&format!("calendar_display_style = {style}"));
+            let mut w = widget(&format!("calendar_display_style = {style}{host}"));
             push(&mut w, config);
             for size in ALL_SIZES {
-                assert!(!has(&texts(&w, size), "請登入帳號"), "{style} {config}");
+                assert!(!has(&texts(&w, size), shown), "{style} {config}");
             }
         }
     }
