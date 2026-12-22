@@ -29,11 +29,16 @@ jobs:
 
       - name: Run check-all.ps1 (fmt, clippy, test, wasm check)
         shell: pwsh
-        run: ./scripts/check-all.ps1
+        run: ./scripts/check-all.ps1 -SkipLayoutAudit
 
       - name: Build all official WASM Component AOT packages
         shell: pwsh
         run: ./scripts/build-widgets-aot.ps1
+
+      # 稽核的是上一步剛建置的套件；缺少任何一個都視為失敗
+      - name: Strict layout audit of the packages built above
+        shell: pwsh
+        run: ./scripts/check-all.ps1 -LayoutAuditOnly
 
       - name: Verify pure zero-JIT AOT deskkit-app build & --dry-run smoke test
         shell: pwsh
