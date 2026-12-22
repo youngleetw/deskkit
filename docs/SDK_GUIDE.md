@@ -485,9 +485,12 @@ label = "顯示樣式"
 description = ""                      # 選填，顯示在標籤下方
 type = "choice"                       # bool / choice / text / number
 default = "bars"
+presentation = "tiles"                # 選填：控制項樣式（dropdown / segmented / tiles / toggle / stepper / text），見下方說明
+tier = "basic"                        # 選填：advanced 收在「進階設定」；internal 不在設定頁顯示（小工具自己維護的狀態）
 [[config.options]]                    # 只有 choice 需要
 value = "bars"
 label = "進度條"
+picture = "bars_three"                # 選填：tiles 的示意圖名稱，見下方說明
 [[config.options]]
 value = "rings"
 label = "圓環"
@@ -511,6 +514,7 @@ description = ""
 primary = false                       # true 時以強調色呈現
 prompt_text = false                   # true 時先跳出文字輸入框，內容經 on_action_with_payload 傳入
 prompt_title = ""
+card_only = false                     # true 時只在卡片上使用（例如「下一首」），管理中心不列出
 drag = false                          # true 時卡片上同 id 的 Button 或 Slider 成為卡片內拖曳區域（見下方說明）
 ```
 
@@ -527,6 +531,21 @@ drag = false                          # true 時卡片上同 id 的 Button 或 S
 適合音量條、刷具粗細等拖曳式控制。若 manifest 沒有任何 `drag` 動作，這組機制完全不啟用；
 動作沒有對應的 `Button` 或 `Slider` 原語時，卡片上點不到它（點擊判定只認 `Button` 與 `Slider` 原語），
 只能從管理中心的動作區觸發，且不會帶位置負載。
+
+**圖磚選項（`presentation = "tiles"`）**：選項「選了看起來會不同」時，用圖片讓使用者一眼看出差別；
+單位、間隔、排序這類純數值請用 `segmented` 或 `dropdown`。每個選項以 `picture` 指定示意圖，標籤請控制在 5 個字以內。
+省略 `picture` 或名稱不認得時，該選項改以文字顯示；全部選項都沒有可用的圖時，整個設定改用一般的分段控制或下拉選單，
+因此 Manifest 可以放心使用較新版本才有的名稱。圖片由管理中心依主題色繪製，可用的名稱：
+
+| 用途 | `picture` |
+| :--- | :--- |
+| 日期與時鐘 | `date_agenda`、`month_grid`、`date_lunar`、`clock_split`、`clock_world`、`clock_large`、`clock_lunar`、`dial_details`、`dial`、`digits` |
+| 倒數與進度 | `countdown_bar`、`countdown_ring`、`countdown_precise`、`progress_bars`、`rings_four`、`timer_ring`、`timer_value` |
+| 圓環、橫條、走勢、清單 | `rings_three`、`rings_two`、`ring_details`、`ring_bars`、`ring_lines`、`bars_three`、`bar_grid`、`value_bar`、`value_bars`、`value_trend`、`values_trend`、`values_two`、`lines_two`、`lines_split`、`top_list`、`list_bars` |
+| 電池 | `battery_bars`、`battery_rings`、`battery_ring`、`battery_value` |
+| 媒體 | `player`、`player_volume`、`player_cover` |
+| 天氣與股市 | `weather_forecast`、`weather_now`、`weather_details`、`quotes_list`、`quote_chart`、`up_red`、`up_green` |
+| 內容種類（較矮的圖示） | `icon:activity`、`icon:battery`、`icon:calendar`、`icon:checklist`、`icon:clock`、`icon:cloud_sun`、`icon:cpu`、`icon:devices`、`icon:disk_io`、`icon:drive`、`icon:gpu`、`icon:hourglass`、`icon:music`、`icon:processes`、`icon:progress`、`icon:ram`、`icon:speaker`、`icon:stocks`、`icon:stopwatch`、`icon:wifi` |
 
 介面版本相容規則：主版號相同；`0.x` 期間次版號也必須相同；且小工具的版本不能比主程式的介面版本新。
 `min_host_version` 只比較 `主.次.修`（忽略 `-beta` 等預先發行標記）。

@@ -2366,6 +2366,8 @@ pub enum ConfigTier {
     Basic,
     /// 收納於可摺疊的「進階設定」區塊
     Advanced,
+    /// 由宿主或小工具自行維護的內部狀態：照常儲存與傳遞，但不在設定頁列出
+    Internal,
 }
 
 impl ConfigTier {
@@ -2383,6 +2385,9 @@ pub enum ConfigPresentation {
     Dropdown,
     /// 分段控制（`choice`，至多 [`MAX_SEGMENTED_OPTIONS`] 項）
     Segmented,
+    /// 圖磚（`choice`）：上方示意圖、下方標籤，用於「選了看起來會不同」的選項；
+    /// 圖片由各選項的 [`ConfigChoiceOption::picture`] 指定
+    Tiles,
     /// 開關（`bool`）
     Toggle,
     /// 微調列（`number`）
@@ -2406,6 +2411,10 @@ pub struct ConfigChoiceOption {
     /// 僅為舊設定保留的選項：管理中心只在它是目前值時列出，新卡片不提供；小工具仍須照常處理這個值
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub legacy: bool,
+    /// `presentation = "tiles"` 時的示意圖名稱（清單見 `docs/SDK_GUIDE.md`）；
+    /// 省略或管理中心不認得時改以文字顯示
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub picture: String,
 }
 
 /// 宣告於 `manifest.toml` `[[config]]` 的小工具專屬獨立設定項目。
@@ -2471,7 +2480,9 @@ impl WidgetConfigField {
             return Ok(());
         };
         let supported = match presentation {
-            ConfigPresentation::Dropdown => self.field_type == ConfigFieldType::Choice,
+            ConfigPresentation::Dropdown | ConfigPresentation::Tiles => {
+                self.field_type == ConfigFieldType::Choice
+            }
             ConfigPresentation::Segmented => {
                 self.field_type == ConfigFieldType::Choice
                     && self.options.len() <= MAX_SEGMENTED_OPTIONS
@@ -2513,6 +2524,8 @@ pub const MAX_CONFIG_GROUP_CHARS: usize = 16;
 
 /// 宣告於 `manifest.toml` `[[actions]]` 的小工具專屬管理中心動作按鈕。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+// 各自獨立的清單旗標，直接對應 manifest 的欄位
+#[allow(clippy::struct_excessive_bools)]
 pub struct WidgetActionDecl {
     /// 動作識別碼（呼叫小工具 `on_action(id)` 或觸發宿主動作）
     pub id: String,
@@ -2547,6 +2560,9 @@ pub struct WidgetActionDecl {
     /// 規則與 `[[config]].visible_when` 相同，不影響卡片上的點擊
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible_when: Option<VisibleWhen>,
+    /// 為 `true` 時只在卡片上使用（例如「下一首」），管理中心不列出；卡片上的點擊不受影響
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub card_only: bool,
 }
 
 /// 動作未宣告 `button_label` 時，管理中心按鈕顯示的文字。
@@ -2566,10 +2582,10 @@ impl WidgetActionDecl {
         }
     }
 
-    /// 管理中心是否在動作區顯示這個動作（快速切換某個設定的動作不重複顯示）。
+    /// 管理中心是否在動作區顯示這個動作（快速切換某個設定的動作與只在卡片上使用的動作不顯示）。
     #[must_use]
     pub fn shown_in_manager(&self) -> bool {
-        self.mirrors_setting.trim().is_empty()
+        !self.card_only && self.mirrors_setting.trim().is_empty()
     }
 }
 
