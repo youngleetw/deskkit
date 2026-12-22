@@ -212,6 +212,20 @@ button_label = "切換"
 description = "在 2×2 小卡片顯示的服務之間切換；較大的卡片一次顯示多個服務，不需要切換"
 
 [[actions]]
+id = "next_page"
+label = "顯示其他服務"
+button_label = "下一頁"
+description = "連結的服務一頁放不下時，翻到下一頁"
+card_only = true
+
+[[actions]]
+id = "open_accounts"
+label = "新增帳號"
+button_label = "新增帳號"
+description = "開啟設定頁的帳號清單；不會直接登入"
+card_only = true
+
+[[actions]]
 id = "login_codex"
 label = "登入 ChatGPT / Codex…"
 button_label = "登入"
