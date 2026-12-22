@@ -1463,6 +1463,19 @@ fn collect_primitives(
     Ok(())
 }
 
+impl DrawPrimitive {
+    /// 互動元素是否可以使用；`:disabled` 的按鈕不回應點擊，也不列入鍵盤與螢幕閱讀器的可操作清單。
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        !matches!(
+            &self.kind,
+            PrimitiveKind::Button { icon, .. }
+                if crate::icons::button_style(icon.as_deref()).1
+                    == crate::icons::ButtonStyle::Disabled
+        )
+    }
+}
+
 /// 依點擊座標 `(x_dip, y_dip)` 在排版原語中查找命中的互動按鈕 `action_id`。
 #[must_use]
 pub fn hit_test_action(primitives: &[DrawPrimitive], x_dip: f32, y_dip: f32) -> Option<&str> {
@@ -1472,7 +1485,8 @@ pub fn hit_test_action(primitives: &[DrawPrimitive], x_dip: f32, y_dip: f32) -> 
         else {
             continue;
         };
-        if x_dip >= prim.x
+        if prim.is_enabled()
+            && x_dip >= prim.x
             && x_dip <= prim.x + prim.width
             && y_dip >= prim.y
             && y_dip <= prim.y + prim.height
@@ -1852,6 +1866,58 @@ mod tests {
                 tabular_nums: false,
                 ellipsis,
             },
+        }
+    }
+
+    /// 並排的指標列（天氣 4×4、網路 6×4）以相同份數分欄：不論欄數與數值長短，各欄都等寬並填滿整列。
+    #[test]
+    fn equal_shares_give_equal_columns_for_any_text_length() {
+        use deskkit_common::UiNode;
+        let cell = |value: &str| {
+            let text = UiNode::Text {
+                content: value.to_string(),
+                size: 13.0,
+                weight: 500,
+                color: SemanticColor::Primary,
+                tabular_nums: true,
+                ellipsis: false,
+            };
+            // 分隔線填滿整欄：量得到欄的左右緣
+            UiNode::VStack {
+                gap: 2.0,
+                padding: 0.0,
+                children: vec![UiNode::divider(), text],
+            }
+            .with_flex_share(1.0)
+        };
+        for values in [
+            &["28°", "100%", "--", "128 km/h"][..],
+            &["--", "--", "--", "--"],
+            &["", "192.168.100.200", "1"],
+            &["1", "最高下載 1,234 MB/s"],
+        ] {
+            let nodes = UiNode::HStack {
+                gap: 8.0,
+                padding: 16.0,
+                children: values.iter().map(|v| cell(v)).collect(),
+            }
+            .to_flat_nodes();
+            let columns: Vec<(f32, f32)> = LayoutEngine::new()
+                .compute_flat(&nodes, 336.0, 100.0, &ApproxTextMeasurer)
+                .expect("layout")
+                .into_iter()
+                .filter(|p| matches!(p.kind, PrimitiveKind::Divider { .. }))
+                .map(|p| (p.x, p.width))
+                .collect();
+            assert_eq!(columns.len(), values.len());
+            #[allow(clippy::cast_precision_loss)]
+            let expected = (304.0 - 8.0 * (values.len() - 1) as f32) / values.len() as f32;
+            for (i, (x, width)) in columns.iter().enumerate() {
+                assert!((width - expected).abs() <= 1.0, "{values:?} {columns:?}");
+                #[allow(clippy::cast_precision_loss)]
+                let left = 16.0 + (expected + 8.0) * i as f32;
+                assert!((x - left).abs() <= 1.0, "{values:?} {columns:?}");
+            }
         }
     }
 

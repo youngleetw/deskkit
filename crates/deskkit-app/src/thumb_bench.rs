@@ -4,7 +4,9 @@
 //! 1. **首圖**：開啟到第一張、到全部完成；含載入沙盒與等待第一筆遙測。
 //! 2. **每秒更新**：[`ROUNDS`] 輪，每輪每張各問一次；分開計算有重畫與內容沒變的次數和時間。
 //! 3. **外觀切換**：換主題與色調後，全部看得見的卡片重畫一次的總時間（目標 100 ms）。
-//! 4. **關閉**：釋放後剩餘的沙盒數、頻道數與記憶體。
+//! 4. **離開前景 35 秒後換外觀**：以模擬的時間讓頻道退訂、沙盒釋放（不真的等待），再換一次主題；新的讀數還沒到，
+//!    每張仍要立刻重畫。
+//! 5. **關閉**：釋放後剩餘的沙盒數、頻道數與記憶體。
 //!
 //! 只量宿主端（沙盒、離屏繪製、回讀）：不含上傳 GPU 位圖與重畫管理中心視窗。
 //! 最後一輪的圖存到 `%TEMP%\deskkit-thumb-bench\live`，供人工比對。
@@ -13,6 +15,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -45,6 +48,8 @@ const DEFAULT_CARDS: usize = 12;
 const ROUNDS: usize = 10;
 /// 首圖的逾時（避免異常時卡住）。
 const SCENARIO_TIMEOUT: Duration = Duration::from_secs(60);
+/// 模擬離開前景的時間（毫秒）：頻道與沙盒都已釋放。
+const AWAY_MS: u64 = 35_000;
 
 #[allow(clippy::cast_precision_loss)]
 fn private_mib() -> f64 {
@@ -113,6 +118,7 @@ pub fn run(opts: &CliOptions, registry: &PackageRegistry) -> Result<()> {
         wallpaper: wallpaper.as_ref(),
         data_dir: scratch.clone(),
         residual_wait: Duration::from_secs(opts.duration_secs.unwrap_or(1)),
+        clock_ahead_ms: Cell::new(0),
     };
     for count in counts {
         let cards: Vec<ManagerThumbnailRequest> = requests.iter().take(count).cloned().collect();
@@ -192,6 +198,8 @@ struct Bench<'a> {
     wallpaper: Option<&'a WallpaperBlurCache>,
     data_dir: PathBuf,
     residual_wait: Duration,
+    /// 模擬的時間比實際快多少（毫秒）
+    clock_ahead_ms: Cell<u64>,
 }
 
 impl Bench<'_> {
@@ -249,6 +257,7 @@ impl Bench<'_> {
         let channels = preview_channels().len();
         let sandboxes = live_sandbox_count();
         let stats: ThumbHostStats = host.stats();
+        let away = self.restyle_after_away(&mut host, &worker, &mut cards);
         drop(host);
         worker.set_channels(preview_channels());
         let after = settle(self.residual_wait);
@@ -271,6 +280,7 @@ impl Bench<'_> {
             themes.join("、"),
             tone_ms.as_secs_f64() * 1_000.0
         );
+        println!("[BENCH-THUMBS]   {away}");
         println!(
             "[BENCH-THUMBS]   沙盒 {sandboxes} 個（載入 {} 次、同時最多 {}）、頻道 {channels} 個；繪製 {}、未改變 {}",
             stats.sandbox_loads, stats.peak_live, stats.rendered, stats.unchanged
@@ -299,7 +309,7 @@ impl Bench<'_> {
         card: &mut Card,
     ) -> (Duration, bool) {
         let began = Instant::now();
-        let now_ms = crate::current_unix_ms();
+        let now_ms = crate::current_unix_ms() + self.clock_ahead_ms.get();
         if host.wants_feed(now_ms) {
             host.observe(LiveFeed::from_desktop(worker, &[], now_ms));
         }
@@ -385,6 +395,33 @@ impl Bench<'_> {
             }
         }
         (changed, unchanged, max_age)
+    }
+
+    /// 離開前景 [`AWAY_MS`] 後換主題：回傳立刻畫出來的張數與時間。
+    fn restyle_after_away(
+        &self,
+        host: &mut ThumbnailHost,
+        worker: &TelemetryWorker,
+        cards: &mut [Card],
+    ) -> String {
+        self.clock_ahead_ms.set(AWAY_MS);
+        host.release_idle(crate::current_unix_ms() + AWAY_MS);
+        let (left, channels) = (live_sandbox_count(), preview_channels().len());
+        worker.set_channels(preview_channels());
+        let took = self.restyle(host, worker, cards, |req| {
+            req.theme = match req.theme {
+                ThemeMode::Light => ThemeMode::Dark,
+                _ => ThemeMode::Light,
+            };
+        });
+        self.clock_ahead_ms.set(0);
+        let asked = cards.iter().filter(|c| c.failed.is_none()).count();
+        let drawn = cards.iter().filter(|c| c.image.is_some()).count();
+        format!(
+            "離開前景 {} 秒後換主題（剩餘沙盒 {left}、頻道 {channels}）：立刻重畫 {drawn}／{asked} 張、{:.1} ms",
+            AWAY_MS / 1_000,
+            took.as_secs_f64() * 1_000.0
+        )
     }
 
     /// 外觀改變：全部看得見的卡片各重畫一次的總時間。

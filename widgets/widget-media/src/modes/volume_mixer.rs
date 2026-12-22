@@ -7,8 +7,8 @@
 #![forbid(unsafe_code)]
 
 use deskkit_sdk::{
-    CARD_PADDING_DIP, FlatUiNode, FrameContext, MaskedTelemetryBatch, SemanticColor, UiNode,
-    Widget, WidgetSize, host_open_uri,
+    CARD_PADDING_DIP, DataWait, FlatUiNode, FrameContext, MaskedTelemetryBatch, SemanticColor,
+    UiNode, Widget, WidgetSize, host_open_uri,
 };
 
 use crate::shared::{
@@ -25,6 +25,7 @@ pub struct VolumeMixerMode {
     devices: Vec<MixerDevice>,
     /// 宿主明確回報目前沒有任何輸出裝置
     no_devices: bool,
+    wait: DataWait,
     selected_idx: usize,
     volume_step: u8,
 }
@@ -36,6 +37,7 @@ impl Default for VolumeMixerMode {
             muted: false,
             devices: Vec::new(),
             no_devices: false,
+            wait: DataWait::default(),
             selected_idx: 0,
             volume_step: 5,
         }
@@ -213,7 +215,8 @@ impl Widget for VolumeMixerMode {
             }
         }
         // 開機時間屬於系統資訊，不在音量卡面上顯示，因此不因它重繪
-        changed
+        let has_data = self.volume_pct.is_some() || self.no_devices || !self.devices.is_empty();
+        self.wait.observe(batch.timestamp_ms, has_data) || changed
     }
 
     fn on_action(&mut self, action_id: &str) -> bool {
@@ -327,7 +330,7 @@ impl VolumeMixerMode {
         let name = match self.volume_pct {
             Some(_) => "主輸出",
             None if self.no_devices => "沒有輸出裝置",
-            None => "等待資料",
+            None => self.wait.label(),
         };
         ActiveOutput {
             name: name.to_string(),
@@ -348,11 +351,20 @@ impl VolumeMixerMode {
     /// 「− / 靜音 / +」；`mute` 為 `None` 時只有加減鍵（靜音鍵在裝置列上）。
     /// 每顆等寬並佔滿所在橫列。
     fn volume_keys(mute: Option<&ActiveOutput>) -> Vec<UiNode> {
-        let mut keys = vec![icon_button("vol_down", "vol_down").with_flex_share(1.0)];
+        // 沒有可調的輸出：三顆鍵變淡且不能按
+        let enabled = mute.is_none_or(|out| out.volume_pct.is_some());
+        let key = |action: &str, icon: &str| {
+            if enabled {
+                icon_button(action, icon).with_flex_share(1.0)
+            } else {
+                icon_button(action, &format!("{icon}:disabled")).with_flex_share(1.0)
+            }
+        };
+        let mut keys = vec![key("vol_down", "vol_down")];
         if let Some(out) = mute {
-            keys.push(icon_button("toggle_mute", mute_state_icon(out.muted)).with_flex_share(1.0));
+            keys.push(key("toggle_mute", mute_state_icon(out.muted)));
         }
-        keys.push(icon_button("vol_up", "vol_up").with_flex_share(1.0));
+        keys.push(key("vol_up", "vol_up"));
         keys
     }
 

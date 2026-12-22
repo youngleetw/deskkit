@@ -1507,13 +1507,7 @@ fn button_visual_state(button_states: &[ButtonVisualState], action_id: &str) -> 
 
 /// 由卡片調色盤推導圖示繪製表面語境（高對比強制單色；淺色／高霧白卡自動切換深對比雲色）。
 fn icon_surface_for(palette: &ThemePalette) -> IconSurface {
-    let text_luma = palette.text_primary.r * 0.299
-        + palette.text_primary.g * 0.587
-        + palette.text_primary.b * 0.114;
-    IconSurface {
-        high_contrast: palette.high_contrast,
-        light_surface: !palette.high_contrast && text_luma < 0.45,
-    }
+    IconSurface::behind(palette.text_primary, palette.high_contrast)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2041,7 +2035,13 @@ unsafe fn draw_primitive(
                 icon,
                 ..
             } => {
-                let (hover, press) = button_visual_state(button_states, action_id);
+                let (icon_base, style) = button_style(icon.as_deref());
+                let disabled = style == ButtonStyle::Disabled;
+                let (hover, press) = if disabled {
+                    (0.0, 0.0)
+                } else {
+                    button_visual_state(button_states, action_id)
+                };
                 // 按壓時整顆按鈕等比縮到 0.96（Apple 觸控回饋），無描邊純填色
                 let shrink_x = press * primitive.width * 0.02;
                 let shrink_y = press * primitive.height * 0.02;
@@ -2052,8 +2052,8 @@ unsafe fn draw_primitive(
                     bottom: primitive.y + primitive.height - shrink_y,
                 };
                 // 圖示名稱的樣式後綴：`:primary` 強調色實心膠囊＋白色圖示與文字；`:plain` 只有圖示、
-                // 平時不畫底色（懸停／按下才淡淡浮現）。純文字按鈕以 `icon = ":primary"` 標示主要動作。
-                let (icon_base, style) = button_style(icon.as_deref());
+                // 平時不畫底色（懸停／按下才淡淡浮現）；`:disabled` 變淡且不回應。
+                // 純文字按鈕以 `icon = ":primary"` 標示主要動作。
                 let primary = style == ButtonStyle::Primary;
                 let plain = style == ButtonStyle::Plain;
                 let checkbox = label.is_empty() && matches!(icon_base, Some("check" | "circle"));
@@ -2079,6 +2079,11 @@ unsafe fn draw_primitive(
                         palette.button_pressed_bg,
                         press,
                     )
+                };
+                let bg_color = if disabled {
+                    ColorRgba::new(bg_color.r, bg_color.g, bg_color.b, bg_color.a * 0.5)
+                } else {
+                    bg_color
                 };
                 if checkbox {
                     // 勾選圈不畫膠囊；僅在懸停或按壓時以淡圓底提示可點
@@ -2132,7 +2137,12 @@ unsafe fn draw_primitive(
                         _ if primary => ColorRgba::new(1.0, 1.0, 1.0, 1.0),
                         "check" => palette.success,
                         "circle" => palette.text_secondary,
-                        "play" => palette.accent,
+                        _ if disabled => ColorRgba::new(
+                            palette.text_tertiary.r,
+                            palette.text_tertiary.g,
+                            palette.text_tertiary.b,
+                            palette.text_tertiary.a * 0.7,
+                        ),
                         _ => palette.text_primary,
                     };
                     if clean_label.is_empty() {

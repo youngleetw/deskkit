@@ -3,8 +3,8 @@
 //! 活動時間是磁碟忙碌的時間比例，不是容量使用率，因此一律寫明「活動時間」。
 
 use deskkit_sdk::{
-    CARD_GAP_COMPACT_DIP, CARD_PADDING_DIP, DiskIoDevice, FONT_SECONDARY_MIN_DIP, PerformanceBatch,
-    SemanticColor, UiNode, WidgetSize,
+    CARD_GAP_COMPACT_DIP, CARD_PADDING_DIP, DataWait, DiskIoDevice, FONT_SECONDARY_MIN_DIP,
+    PerformanceBatch, SemanticColor, UiNode, WidgetSize, known_pct,
 };
 
 use crate::shared::{
@@ -23,6 +23,11 @@ enum Style {
     Ring,
 }
 
+/// 活動時間文字；系統沒有回報時為「--」。
+fn activity_text(pct: f32) -> String {
+    known_pct(pct).map_or_else(|| "--".to_string(), |pct| format!("{pct:.0}%"))
+}
+
 /// 卡面上會隨批次改變的數值（速率、依忙碌程度排序的磁碟與整數百分比）。
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Shown {
@@ -36,6 +41,7 @@ pub struct DiskIo {
     style: Style,
     devices: Vec<DiskIoDevice>,
     has_data: bool,
+    wait: DataWait,
     /// 切換模式前的最後一筆資料：宿主重新採集前可能先送來同一筆，不當成現況
     left_behind: Vec<DiskIoDevice>,
     /// 卡面目前的數值；每次收到批次只計算一次，內容改變才重繪
@@ -50,6 +56,7 @@ impl Default for DiskIo {
             style: Style::default(),
             devices: Vec::new(),
             has_data: false,
+            wait: DataWait::default(),
             left_behind: Vec::new(),
             shown: Shown::default(),
             history: FlowHistory::default(),
@@ -100,8 +107,14 @@ impl DiskIo {
     pub fn reset_live(&mut self) {
         self.left_behind = std::mem::take(&mut self.devices);
         self.has_data = false;
+        self.wait.restart();
         self.shown = Shown::default();
         self.history.clear();
+    }
+
+    /// 每批遙測推進等待的計時；「更新中…」換成「無資料」時回傳 `true`。
+    pub fn tick(&mut self, timestamp_ms: u64) -> bool {
+        self.wait.observe(timestamp_ms, self.has_data)
     }
 
     /// 接收磁碟活動快照；卡面數值或走勢改變時回傳 `true`。
@@ -130,7 +143,7 @@ impl DiskIo {
             devices: self
                 .ranked()
                 .iter()
-                .map(|d| (d.name.clone(), format!("{:.0}%", d.active_pct)))
+                .map(|d| (d.name.clone(), activity_text(d.active_pct)))
                 .collect(),
         };
         let changed = self.shown != shown;
@@ -179,7 +192,7 @@ impl DiskIo {
         if self.has_data {
             "沒有實體磁碟"
         } else {
-            "等待資料"
+            self.wait.label()
         }
     }
 
@@ -202,9 +215,9 @@ impl DiskIo {
         };
         colored(
             format!(
-                "{} {ACTIVE_TIME} {:.0}%",
+                "{} {ACTIVE_TIME} {}",
                 display_name(&busiest.name),
-                busiest.active_pct
+                activity_text(busiest.active_pct)
             ),
             FONT_SECONDARY_MIN_DIP,
             match self.activity_color(busiest.active_pct) {
@@ -221,7 +234,7 @@ impl DiskIo {
             |d| {
                 (
                     d.active_pct,
-                    format!("{:.0}%", d.active_pct),
+                    activity_text(d.active_pct),
                     format!("{} {ACTIVE_TIME}", display_name(&d.name)),
                 )
             },
@@ -255,7 +268,7 @@ impl DiskIo {
                 } else {
                     (dev.active_pct / 100.0).clamp(MIN_VISIBLE_RATIO, 1.0)
                 },
-                value_text: format!("{:.0}%", dev.active_pct),
+                value_text: activity_text(dev.active_pct),
                 color: self.activity_color(dev.active_pct),
             })
             .collect();
@@ -416,6 +429,47 @@ mod tests {
     }
 
     #[test]
+    fn unknown_activity_is_a_dash_not_zero() {
+        for style in ["trend", "ring"] {
+            let mut mode = DiskIo::default();
+            mode.configure("disk_io_display_style", style);
+            let mut unknown = batch(37.0);
+            for dev in &mut unknown.disk_io.as_mut().expect("disks").devices {
+                dev.active_pct = deskkit_sdk::UNKNOWN_PCT;
+            }
+            assert!(mode.on_performance(&unknown, 1_000));
+            for size in SIZES {
+                let node = mode.render(size);
+                let mut shown = texts(&node);
+                shown.extend(rings(&node).into_iter().map(|(_, value)| value));
+                shown.extend(
+                    node.to_flat_nodes()
+                        .into_iter()
+                        .filter_map(|n| match n.kind {
+                            deskkit_sdk::FlatNodeKind::ProgressBar { value_text, .. } => {
+                                Some(value_text)
+                            }
+                            _ => None,
+                        }),
+                );
+                assert!(
+                    shown.iter().any(|t| t.ends_with("--")),
+                    "{size:?} {shown:?}"
+                );
+                assert!(!shown.iter().any(|t| t.contains('%')), "{size:?} {shown:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn waiting_for_too_long_becomes_no_data() {
+        let mut mode = DiskIo::default();
+        assert!(!mode.tick(1_000));
+        assert!(mode.tick(6_000));
+        assert!(texts(&mode.render(WidgetSize::Medium4x2)).contains(&"無資料".to_string()));
+    }
+
+    #[test]
     fn disk_names_stay_short() {
         assert_eq!(display_name("0 C:"), "C:");
         assert_eq!(display_name("1 D: E:"), "D: E:");
@@ -494,7 +548,7 @@ mod tests {
         let mode = DiskIo::default();
         for size in SIZES {
             let texts = texts(&mode.render(size));
-            assert!(texts.contains(&"等待資料".to_string()), "{size:?}");
+            assert!(texts.contains(&"更新中…".to_string()), "{size:?}");
             for text in texts {
                 assert!(
                     !text.contains(|c: char| c.is_ascii_digit() || c == '-'),
@@ -539,13 +593,13 @@ mod tests {
                     || rings(&node).iter().any(|(label, _)| label == text)
             };
             for size in SIZES {
-                assert!(has(&mode, size, "等待資料"), "{style} {size:?}");
+                assert!(has(&mode, size, "更新中…"), "{style} {size:?}");
             }
             assert!(mode.on_performance(&diskless, 1_000));
             assert!(!mode.on_performance(&diskless, 2_000));
             for size in SIZES {
                 assert!(has(&mode, size, "沒有實體磁碟"), "{style} {size:?}");
-                assert!(!has(&mode, size, "等待資料"), "{style} {size:?}");
+                assert!(!has(&mode, size, "更新中…"), "{style} {size:?}");
             }
         }
     }

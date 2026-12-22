@@ -780,11 +780,8 @@ impl StocksWidget {
         small_text(name, size, false)
     }
 
-    /// 現價；這一檔沒有報價時為「—」，整張卡片都沒有資料時留空。
-    fn price_text(&self, entry: &Entry) -> String {
-        if self.is_empty() {
-            return String::new();
-        }
+    /// 現價；這一檔沒有報價時為「—」。
+    fn price_text(entry: &Entry) -> String {
         entry
             .quote
             .as_ref()
@@ -798,12 +795,12 @@ impl StocksWidget {
         } else {
             SemanticColor::Primary
         };
-        text_node(self.price_text(entry), size, 500, color, true)
+        text_node(Self::price_text(entry), size, 500, color, true)
     }
 
     /// 焦點檔的大字價格：位數多時縮小字級。
     fn big_price_node(&self, entry: &Entry, base: f32, fit_chars: u8) -> UiNode {
-        let size = fit_size(&self.price_text(entry), base, fit_chars);
+        let size = fit_size(&Self::price_text(entry), base, fit_chars);
         self.price_node(entry, size)
     }
 
@@ -1128,11 +1125,11 @@ impl StocksWidget {
         ]
     }
 
-    /// 單一焦點的明細列（僅列出實際取得的欄位；完全沒有資料時保留標籤、數值留空）。
+    /// 單一焦點的明細列（僅列出實際取得的欄位；完全沒有資料時保留標籤、數值為「—」）。
     fn detail_rows(&self, entry: &Entry, now_ms: u64) -> Vec<UiNode> {
         if self.is_empty() {
             return ["昨收", "報價時間", "幣別"]
-                .map(|label| detail_row(label, String::new()))
+                .map(|label| detail_row(label, PLACEHOLDER.to_string()))
                 .into();
         }
         let Some(quote) = &entry.quote else {
@@ -2132,7 +2129,7 @@ stocks_live_state = {LIVE}"
         let mut fresh = widget_with("symbols = 2330,AAPL");
         let all = texts(&render(&fresh, WidgetSize::Large4x4));
         assert!(all.iter().any(|t| t == "更新中…"));
-        assert!(!all.iter().any(|t| t.contains('%') || t == PLACEHOLDER));
+        assert!(!all.iter().any(|t| t.contains('%')));
         fresh
             .on_config_changed("stocks_live_state = 1|1796904774|480;2330||||||;AAPL||||||")
             .expect("config");
@@ -2140,7 +2137,8 @@ stocks_live_state = {LIVE}"
         assert!(all.iter().any(|t| t == "無法取得報價"));
         assert!(all.iter().any(|t| t == "查無報價"));
 
-        // 宿主表示沒有資料：不等到逾時，也不說更新失敗；每個尺寸只說一次、沒有任何替代數值
+        // 宿主表示沒有資料：不等到逾時，也不說更新失敗；每個尺寸只說一次、沒有任何數字；
+        // 清單中每一檔的價格都是「—」
         for style in ["watchlist", "focus"] {
             let mut w = widget_with(&format!(
                 "symbols = AAPL,NVDA\ndisplay_style = {style}\nstocks_live_state = {LIVE}"
@@ -2154,9 +2152,11 @@ stocks_live_state = {LIVE}"
                 let said = all.iter().filter(|t| *t == "無資料").count();
                 assert_eq!(said, 1, "{style} {size:?} {all:?}");
                 assert!(all.iter().any(|t| t == "AAPL"), "{style} {size:?}");
+                if style == "watchlist" && size != WidgetSize::Small2x2 {
+                    assert!(all.iter().any(|t| t == PLACEHOLDER), "{size:?} {all:?}");
+                }
                 assert!(
-                    !all.iter()
-                        .any(|t| t == PLACEHOLDER || t.contains(|c: char| c.is_ascii_digit())),
+                    !all.iter().any(|t| t.contains(|c: char| c.is_ascii_digit())),
                     "{style} {size:?} {all:?}"
                 );
                 assert!(

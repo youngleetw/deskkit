@@ -141,14 +141,15 @@ impl NowPlayingMode {
                 Self::format_mm_ss(m.position_secs),
                 Self::format_mm_ss(m.duration_secs),
             ),
-            Some(m) if m.is_playing => ("LIVE".to_string(), String::new()),
-            _ => ("--:--".to_string(), "--:--".to_string()),
+            _ => (String::new(), String::new()),
         }
     }
 
-    /// 是否顯示播放進度：極簡曲目與沒有播放會話時不顯示。
+    /// 是否顯示播放進度：極簡曲目、沒有播放會話與總長未知（播放器沒有回報）時不顯示。
     fn timeline_visible(&self) -> bool {
-        self.show_timeline && self.style != PlayerStyle::Minimal && self.media.is_some()
+        self.show_timeline
+            && self.style != PlayerStyle::Minimal
+            && self.media.as_ref().is_some_and(|m| m.duration_secs > 0)
     }
 
     /// 封面佔位（目前沒有專輯圖片來源）：`@<邊長>` 指定顯示尺寸，圓角隨邊長放大；沒有曲目時為灰色。
@@ -234,7 +235,7 @@ impl NowPlayingMode {
         )
     }
 
-    /// 上一首／播放暫停／下一首：只有播放鍵有底色（強調色實心膠囊），副鍵為無底色圖示。
+    /// 上一首／播放暫停／下一首：只有播放鍵有底色（有曲目時為強調色實心膠囊），副鍵為無底色圖示。
     fn transport(&self, keys: TransportKeys) -> UiNode {
         let key = |action: &str, icon: &str, width: f32| {
             let button = icon_button(action, icon).with_width(width);
@@ -245,8 +246,11 @@ impl NowPlayingMode {
         };
         let play_icon = if self.is_playing() {
             "pause:primary"
-        } else {
+        } else if self.media.is_some() {
             "play:primary"
+        } else {
+            // 沒有可播放的曲目：一般灰底，不以強調色引導按下
+            "play"
         };
         row(
             keys.gap,

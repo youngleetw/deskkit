@@ -1,9 +1,9 @@
 //! 兩種模式的資料、字詞與版面測試；實際排版由宿主的版面稽核檢查。
 
 use deskkit_sdk::{
-    BatterySnapshot, FONT_CAPTION_MIN_DIP, FlatNodeKind, FlatUiNode, FrameContext,
-    MaskedTelemetryBatch, SemanticColor, ThemeMode, Widget, WidgetManifest, WidgetSize,
-    WirelessDeviceBattery, WirelessDeviceKind,
+    BatteryPrecision, BatterySnapshot, FONT_CAPTION_MIN_DIP, FlatNodeKind, FlatUiNode,
+    FrameContext, MaskedTelemetryBatch, SemanticColor, ThemeMode, Widget, WidgetManifest,
+    WidgetSize, WirelessDeviceBattery, WirelessDeviceKind,
 };
 
 use super::PowerWidget;
@@ -256,16 +256,51 @@ fn large_list_shows_the_fifth_device_percent() {
 fn loading_differs_from_a_desktop_without_devices() {
     for style in STYLES {
         let loading = PowerWidget::default();
-        assert!(has(&loading, WidgetSize::Small2x2, "等待資料"));
+        assert!(has(&loading, WidgetSize::Small2x2, "更新中…"));
         let desktop = widget(style, &batch(None, Vec::new()));
         for size in SIZES {
             assert!(has(&desktop, size, "沒有可顯示的裝置"), "{style} {size:?}");
-            assert!(!has(&desktop, size, "等待資料"));
+            assert!(!has(&desktop, size, "更新中…"));
         }
     }
     // 桌機接上無線裝置後正常顯示
     let desktop = widget("", &batch(None, vec![device("A", 40, false)]));
     assert!(has(&desktop, WidgetSize::Medium4x2, "40%"));
+}
+
+/// 來源只給刻度或字詞時不寫成實測百分比；低電量提醒仍照設定的門檻。
+#[test]
+fn coarse_levels_are_labelled_and_still_warn() {
+    let coarse = |percent, precision| {
+        let mut dev = device("手把", percent, false);
+        dev.set_source("XInput", precision);
+        dev
+    };
+    let steps = batch(None, vec![coarse(70, BatteryPrecision::Step)]);
+    let words = batch(None, vec![coarse(10, BatteryPrecision::Level)]);
+    for style in STYLES {
+        let (steps, words) = (widget(style, &steps), widget(style, &words));
+        for size in SIZES {
+            assert!(has(&steps, size, "約 70%"), "{style} {size:?}");
+            assert!(!has(&steps, size, "70%"), "{style} {size:?}");
+            assert!(has(&words, size, "低"), "{style} {size:?}");
+            assert!(!has(&words, size, "10%"), "{style} {size:?}");
+        }
+        assert!(has(&words, WidgetSize::Large4x4, "電量偏低"), "{style}");
+    }
+}
+
+#[test]
+fn waiting_for_too_long_becomes_no_data() {
+    let mut widget = PowerWidget::default();
+    let empty = |timestamp_ms| MaskedTelemetryBatch {
+        timestamp_ms,
+        ..MaskedTelemetryBatch::default()
+    };
+    assert!(!widget.on_telemetry(&empty(1_000)));
+    assert!(has(&widget, WidgetSize::Medium4x2, "更新中…"));
+    assert!(widget.on_telemetry(&empty(6_000)));
+    assert!(has(&widget, WidgetSize::Medium4x2, "無資料"));
 }
 
 #[test]

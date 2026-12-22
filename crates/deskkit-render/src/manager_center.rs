@@ -2313,7 +2313,12 @@ impl ManagerUiState {
             active |= menu.anim.step(dt, dropdown::OPEN_OMEGA);
         }
         active |= self.thumb_progress.step_fades(now);
-        active |= self.shelf_tilt.deck.advance(now).animating;
+        let tilting = self.shelf_tilt.deck.advance(now).animating;
+        active |= tilting;
+        if scrolling || tilting {
+            // 傾斜與捲動期間不更新資料，兩者停下來後再補
+            self.thumb_progress.hold_refresh(now);
+        }
         self.animating = active;
         active
     }
@@ -6140,7 +6145,8 @@ pub fn show_manager_center(
                             8
                         }
                         gallery_runtime::ThumbPump::Waiting => {
-                            runtime.ui.thumb_progress.poll_wait_ms(Instant::now())
+                            let poll = runtime.ui.thumb_progress.poll_wait_ms(Instant::now());
+                            poll.min(runtime.refresh_wait_ms())
                         }
                         // 閒置等待（`FP-11`）：只等到宿主的下一個期限、需要輪詢的狀態或下一次預覽更新
                         gallery_runtime::ThumbPump::Idle => {
@@ -12972,11 +12978,7 @@ unsafe fn draw_icon_badge(
                 bottom: rect.bottom - 3.5,
             },
             sidebar_glyph_color(colors, selected),
-            IconSurface {
-                high_contrast: colors.high_contrast,
-                // 淺色主題的底槽是白色：白雲要換成看得見的顏色（選中時底槽是強調色）
-                light_surface: !colors.high_contrast && !selected && colors.window_bg.r > 0.5,
-            },
+            IconSurface::behind(sidebar_glyph_color(colors, selected), colors.high_contrast),
         );
     }
     Ok(())

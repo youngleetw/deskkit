@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 
-use deskkit_common::{WirelessDeviceBattery, WirelessDeviceKind};
+use deskkit_common::{BatteryPrecision, WirelessDeviceBattery, WirelessDeviceKind};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     DIGCF_ALLCLASSES, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
     SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME,
@@ -93,6 +93,8 @@ pub struct HidBatteryReading {
     pub charging: bool,
     /// 協定識別名稱（如 `"HID++"` 或 `"HID"`）
     pub protocol: &'static str,
+    /// 電量是實測百分比、固定刻度或只有字詞等級
+    pub precision: BatteryPrecision,
 }
 
 /// 判斷無線週邊是否處於低電量警戒狀態（未充電且電量 `<= 15%`）。
@@ -252,13 +254,15 @@ pub fn map_xinput_battery(
         _ => return None,
     };
 
-    Some(WirelessDeviceBattery {
+    // XInput 只有「空／低／中／滿」四個字詞，百分比是代表值
+    let mut device = WirelessDeviceBattery {
         name: format!("Xbox 控制器 #{}", user_index.saturating_add(1)),
         kind: WirelessDeviceKind::Gamepad,
         percent,
-        charging: false,
-        protocol: "XInput".to_string(),
-    })
+        ..WirelessDeviceBattery::default()
+    };
+    device.set_source("XInput", BatteryPrecision::Level);
+    Some(device)
 }
 
 /// 解碼 Logitech `HID++` 2.0 Feature `0x1000`（Battery Status）回應封包。
@@ -287,6 +291,7 @@ pub fn parse_hidpp20_battery_status(frame: &[u8]) -> Option<HidBatteryReading> {
         percent: level,
         charging,
         protocol: "HID++",
+        precision: BatteryPrecision::Exact,
     })
 }
 
@@ -331,6 +336,11 @@ pub fn parse_hidpp20_unified_battery(frame: &[u8]) -> Option<HidBatteryReading> 
         percent,
         charging,
         protocol: "HID++",
+        precision: if soc > 0 {
+            BatteryPrecision::Exact
+        } else {
+            BatteryPrecision::Level
+        },
     })
 }
 
@@ -415,6 +425,7 @@ pub fn parse_hidpp10_battery(frame: &[u8]) -> Option<HidBatteryReading> {
                 percent,
                 charging,
                 protocol: "HID++ 1.0",
+                precision: BatteryPrecision::Level,
             })
         }
         0x0D => {
@@ -427,6 +438,7 @@ pub fn parse_hidpp10_battery(frame: &[u8]) -> Option<HidBatteryReading> {
                 percent: level,
                 charging,
                 protocol: "HID++ 1.0",
+                precision: BatteryPrecision::Exact,
             })
         }
         _ => None,
@@ -454,6 +466,7 @@ pub fn parse_razer_battery_report(frame: &[u8]) -> Option<HidBatteryReading> {
                 percent,
                 charging,
                 protocol: "Razer HID",
+                precision: BatteryPrecision::Exact,
             })
         }
         _ => None,
@@ -481,6 +494,12 @@ pub fn parse_sony_dualsense_battery(status_byte: u8) -> Option<HidBatteryReading
         percent,
         charging,
         protocol: "DualSense HID",
+        // 充飽是明確狀態，其餘每 10% 一格
+        precision: if charge_state == 0x02 {
+            BatteryPrecision::Exact
+        } else {
+            BatteryPrecision::Step
+        },
     })
 }
 
@@ -497,22 +516,33 @@ pub fn parse_steelseries_battery_report(frame: &[u8]) -> Option<HidBatteryReadin
     if raw > 100 {
         return None;
     }
-    let percent = if raw <= 4 && status <= 3 {
-        match raw {
+    let (percent, precision) = if raw <= 4 && status <= 3 {
+        let percent = match raw {
             0 => 5,
             1 => 25,
             2 => 50,
             3 => 75,
             _ => 100,
-        }
+        };
+        // 四段刻度；滿格且回報充飽時才是明確的 100%
+        let full = raw == 4 && status == 3;
+        (
+            percent,
+            if full {
+                BatteryPrecision::Exact
+            } else {
+                BatteryPrecision::Step
+            },
+        )
     } else {
-        raw
+        (raw, BatteryPrecision::Exact)
     };
     let charging = matches!(status, 1 | 3);
     Some(HidBatteryReading {
         percent,
         charging,
         protocol: "SteelSeries HID",
+        precision,
     })
 }
 
@@ -533,6 +563,7 @@ pub fn parse_corsair_battery_report(frame: &[u8]) -> Option<HidBatteryReading> {
         percent: level,
         charging,
         protocol: "Corsair HID",
+        precision: BatteryPrecision::Exact,
     })
 }
 
@@ -551,6 +582,7 @@ pub fn parse_hyperx_battery_report(frame: &[u8]) -> Option<HidBatteryReading> {
         percent: level,
         charging,
         protocol: "HyperX HID",
+        precision: BatteryPrecision::Exact,
     })
 }
 
@@ -572,6 +604,7 @@ pub fn parse_hid_standard_battery_report(report: &[u8]) -> Option<HidBatteryRead
         percent,
         charging,
         protocol: "HID",
+        precision: BatteryPrecision::Exact,
     })
 }
 
@@ -588,7 +621,7 @@ pub fn deduplicate_and_sort(devices: Vec<WirelessDeviceBattery>) -> Vec<Wireless
         let key = dev.name.to_ascii_lowercase();
         match by_key.get_mut(&key) {
             Some(existing) => {
-                // 優先保留較具語意分類、正在充電或較低（較保守）電量讀數
+                // 優先保留較具語意的分類與正在充電的狀態
                 if existing.kind == WirelessDeviceKind::Other
                     && dev.kind != WirelessDeviceKind::Other
                 {
@@ -597,12 +630,17 @@ pub fn deduplicate_and_sort(devices: Vec<WirelessDeviceBattery>) -> Vec<Wireless
                 if dev.charging && !existing.charging {
                     existing.charging = true;
                 }
-                if dev.percent < existing.percent {
+                // 較精確的讀數優先，精確程度相同時取較低（較保守）的電量
+                let (old, new) = (existing.precision(), dev.precision());
+                if new > old || (new == old && dev.percent < existing.percent) {
                     existing.percent = dev.percent;
                 }
-                if existing.protocol == "HID" && dev.protocol != "HID" {
-                    existing.protocol = dev.protocol;
-                }
+                let source = if existing.source() == "HID" {
+                    dev.source().to_string()
+                } else {
+                    existing.source().to_string()
+                };
+                existing.set_source(&source, old.max(new));
             }
             None => {
                 by_key.insert(key, dev);
@@ -1164,13 +1202,15 @@ fn collect_hid_battery_devices() -> Vec<WirelessDeviceBattery> {
         };
 
         let kind = classify_device_kind(&name);
-        out.push(WirelessDeviceBattery {
+        let mut device = WirelessDeviceBattery {
             name,
             kind,
             percent: reading.percent,
             charging: reading.charging,
-            protocol: reading.protocol.to_string(),
-        });
+            ..WirelessDeviceBattery::default()
+        };
+        device.set_source(reading.protocol, reading.precision);
+        out.push(device);
     }
     out
 }
@@ -1259,6 +1299,7 @@ mod tests {
                 percent: 78,
                 charging: false,
                 protocol: "HID++",
+                precision: BatteryPrecision::Exact,
             })
         );
 
@@ -1273,6 +1314,7 @@ mod tests {
                 percent: 42,
                 charging: true,
                 protocol: "HID++",
+                precision: BatteryPrecision::Exact,
             })
         );
 
@@ -1284,6 +1326,7 @@ mod tests {
                 percent: 100,
                 charging: true,
                 protocol: "HID++",
+                precision: BatteryPrecision::Exact,
             })
         );
 
@@ -1313,6 +1356,7 @@ mod tests {
                 percent: 85,
                 charging: false,
                 protocol: "HID++",
+                precision: BatteryPrecision::Exact,
             })
         );
 
@@ -1324,6 +1368,7 @@ mod tests {
                 percent: 20,
                 charging: true,
                 protocol: "HID++",
+                precision: BatteryPrecision::Level,
             })
         );
 
@@ -1335,6 +1380,7 @@ mod tests {
                 percent: 5,
                 charging: false,
                 protocol: "HID++",
+                precision: BatteryPrecision::Level,
             })
         );
 
@@ -1357,6 +1403,7 @@ mod tests {
                 percent: 66,
                 charging: true,
                 protocol: "HID",
+                precision: BatteryPrecision::Exact,
             })
         );
         assert_eq!(
@@ -1365,6 +1412,7 @@ mod tests {
                 percent: 95,
                 charging: false,
                 protocol: "HID",
+                precision: BatteryPrecision::Exact,
             })
         );
         assert_eq!(parse_hid_standard_battery_report(&[0x03, 120]), None);
@@ -1401,9 +1449,11 @@ mod tests {
             .expect("hidpp 1.0 status");
         assert_eq!(hidpp10_status.percent, 55);
         assert!(hidpp10_status.charging);
+        assert_eq!(hidpp10_status.precision, BatteryPrecision::Level);
         let hidpp10_mileage = parse_hidpp10_battery(&[0x10, 0x01, 0x81, 0x0D, 88, 0x00, 0x00])
             .expect("hidpp 1.0 mileage");
         assert_eq!(hidpp10_mileage.percent, 88);
+        assert_eq!(hidpp10_mileage.precision, BatteryPrecision::Exact);
         assert!(!hidpp10_mileage.charging);
 
         // Razer Wireless HID (192/255 ≈ 75%)
@@ -1420,11 +1470,23 @@ mod tests {
         let ds_res = parse_sony_dualsense_battery(0x16).expect("dualsense battery");
         assert_eq!(ds_res.percent, 70);
         assert!(ds_res.charging);
+        assert_eq!(ds_res.precision, BatteryPrecision::Step);
+        let ds_full = parse_sony_dualsense_battery(0x2A).expect("dualsense full");
+        assert_eq!(
+            (ds_full.percent, ds_full.precision),
+            (100, BatteryPrecision::Exact)
+        );
 
         // SteelSeries Arctis (level 3 -> 75%)
         let ss_res = parse_steelseries_battery_report(&[0x06, 0x18, 3, 0]).expect("steelseries");
         assert_eq!(ss_res.percent, 75);
         assert!(!ss_res.charging);
+        assert_eq!(ss_res.precision, BatteryPrecision::Step);
+        let ss_exact = parse_steelseries_battery_report(&[0x06, 0x18, 63, 0]).expect("steelseries");
+        assert_eq!(
+            (ss_exact.percent, ss_exact.precision),
+            (63, BatteryPrecision::Exact)
+        );
 
         // Corsair Slipstream (0x80 | 64 -> 64% charging)
         let cor_res = parse_corsair_battery_report(&[0x00, 0x02, 0x80 | 64]).expect("corsair");
@@ -1440,12 +1502,12 @@ mod tests {
     #[test]
     fn maps_xinput_battery_levels_and_skips_wired_or_disconnected() {
         let levels = [
-            (XINPUT_BATTERY_LEVEL_EMPTY, 10),
-            (XINPUT_BATTERY_LEVEL_LOW, 35),
-            (XINPUT_BATTERY_LEVEL_MEDIUM, 70),
-            (XINPUT_BATTERY_LEVEL_FULL, 100),
+            (XINPUT_BATTERY_LEVEL_EMPTY, 10, "低"),
+            (XINPUT_BATTERY_LEVEL_LOW, 35, "低"),
+            (XINPUT_BATTERY_LEVEL_MEDIUM, 70, "中"),
+            (XINPUT_BATTERY_LEVEL_FULL, 100, "高"),
         ];
-        for (idx, (level, expected_pct)) in levels.into_iter().enumerate() {
+        for (idx, (level, expected_pct, text)) in levels.into_iter().enumerate() {
             let dev = map_xinput_battery(
                 u32::try_from(idx).unwrap_or(0),
                 XInputBatteryInformation {
@@ -1456,7 +1518,8 @@ mod tests {
             .expect("wireless xinput gamepad");
             assert_eq!(dev.percent, expected_pct);
             assert_eq!(dev.kind, WirelessDeviceKind::Gamepad);
-            assert_eq!(dev.protocol, "XInput");
+            assert_eq!(dev.source(), "XInput");
+            assert_eq!(dev.level_text(), text);
             assert!(!dev.charging);
         }
 
@@ -1509,6 +1572,26 @@ mod tests {
             clean_bluetooth_device_name("WH-1000XM5 Stereo"),
             "WH-1000XM5"
         );
+    }
+
+    #[test]
+    fn merging_the_same_device_prefers_the_measured_percentage() {
+        let reading = |percent, source: &str, precision| {
+            let mut dev = WirelessDeviceBattery {
+                name: "MX Master 3S".to_string(),
+                percent,
+                ..WirelessDeviceBattery::default()
+            };
+            dev.set_source(source, precision);
+            dev
+        };
+        let word = || reading(20, "HID++", BatteryPrecision::Level);
+        let exact = || reading(34, "Bluetooth", BatteryPrecision::Exact);
+        for pair in [vec![word(), exact()], vec![exact(), word()]] {
+            let merged = deduplicate_and_sort(pair);
+            assert_eq!(merged.len(), 1);
+            assert_eq!(merged[0].level_text(), "34%");
+        }
     }
 
     #[test]

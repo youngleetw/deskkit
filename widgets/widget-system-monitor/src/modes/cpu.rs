@@ -6,8 +6,8 @@ use deskkit_sdk::{MaskedTelemetryBatch, PerformanceBatch, SemanticColor, UiNode,
 
 use crate::history::{History, Presence};
 use crate::shared::{
-    Blank, LABEL_SIZE, Levels, WAITING, bar, caption, card, celsius, chart, clock, display_mhz,
-    empty_card, fixed_column, flex_column, header, hero, meter, note, number, percent, read_bool,
+    Blank, LABEL_SIZE, Levels, bar, caption, card, celsius, chart, clock, display_mhz, empty_card,
+    fixed_column, flex_column, header, hero, meter, note, number, percent, read_bool,
     read_threshold, ring, row, split_card, spread, stack, stat_row, text, title, trend_block,
     whole_pct,
 };
@@ -105,6 +105,12 @@ impl Cpu {
         } else {
             Some(self.average_pct)
         }
+    }
+
+    /// 是否已有可顯示的讀數。
+    #[must_use]
+    pub const fn has_data(&self) -> bool {
+        self.reported_pct.is_some()
     }
 
     /// 收下一筆遙測；回傳看得見的內容是否改變。
@@ -214,7 +220,7 @@ impl Cpu {
 
     /// 產生版面。
     #[must_use]
-    pub fn render(&self, size: WidgetSize) -> UiNode {
+    pub fn render(&self, size: WidgetSize, waiting: &str) -> UiNode {
         self.history.begin_frame();
         let Some(pct) = self.total_pct() else {
             let names = &["時脈", "溫度", "最忙"];
@@ -223,7 +229,7 @@ impl Cpu {
             } else {
                 Blank::Chart(names)
             };
-            return empty_card(size, HEADING, WAITING, blank);
+            return empty_card(size, HEADING, waiting, blank);
         };
         // 讀不到逐核心資料時，逐核心風格改以走勢呈現，不留空白清單
         let style = if self.style == Style::Cores && self.cores.is_empty() {

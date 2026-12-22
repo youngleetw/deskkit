@@ -1,7 +1,7 @@
 //! 網路狀態：目前連線的下載與上傳速度、延遲與區域網路 IP。
 
 use deskkit_sdk::{
-    CARD_GAP_COMPACT_DIP, CARD_PADDING_DIP, FONT_CAPTION_MIN_DIP, FONT_SECONDARY_MIN_DIP,
+    CARD_GAP_COMPACT_DIP, CARD_PADDING_DIP, DataWait, FONT_CAPTION_MIN_DIP, FONT_SECONDARY_MIN_DIP,
     MaskedTelemetryBatch, NetworkSnapshot, SemanticColor, UiNode, WidgetSize,
     host_clipboard_write_text,
 };
@@ -44,6 +44,8 @@ struct Shown {
 pub struct Network {
     /// 最近一筆遙測；`None` 表示尚未收到（與「已斷線」不同）
     net: Option<NetworkSnapshot>,
+    /// 等待首筆資料的計時
+    wait: DataWait,
     /// 切換模式前的最後一筆資料：宿主重新採集前可能先送來同一筆，不當成現況
     left_behind: Option<NetworkSnapshot>,
     /// 卡面目前的數值；每次收到批次只計算一次，內容改變才重繪
@@ -87,6 +89,7 @@ impl Network {
     /// 切換到這個模式：清空即時資料，等待宿主重新採集。
     pub fn reset_live(&mut self) {
         self.left_behind = self.net.take();
+        self.wait.restart();
         self.shown = None;
         self.peak_rx = 0;
         self.peak_tx = 0;
@@ -96,7 +99,7 @@ impl Network {
     /// 接收網路遙測；卡面數值或走勢改變時回傳 `true`。
     pub fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
         let Some(net) = &batch.network else {
-            return false;
+            return self.wait.observe(batch.timestamp_ms, self.net.is_some());
         };
         let (rx, tx) = (net.rx_bytes_per_sec, net.tx_bytes_per_sec);
         let left_behind = self.left_behind.take();
@@ -230,8 +233,13 @@ impl Network {
 
     /// 標題列右側：等待中／已斷線的狀態，連線時為走勢圖的峰值刻度。
     fn header(&self) -> UiNode {
+        self.header_with(None)
+    }
+
+    /// 標題列；`extra` 排在右側標註之前。
+    fn header_with(&self, extra: Option<UiNode>) -> UiNode {
         let trailing = match &self.net {
-            None => Some(note("等待資料")),
+            None => Some(note(self.wait.label())),
             Some(net) if !net.is_connected => Some(colored(
                 "已斷線",
                 FONT_CAPTION_MIN_DIP,
@@ -239,7 +247,10 @@ impl Network {
             )),
             Some(_) => self.history.peak().map(|peak| peak_note(&self.rate(peak))),
         };
-        header(title(self.name()), trailing)
+        let mut children = vec![title(self.name()), UiNode::Spacer];
+        children.extend(extra);
+        children.extend(trailing);
+        row(12.0, children)
     }
 
     fn latency(&self) -> Option<String> {
@@ -289,7 +300,7 @@ impl Network {
     /// 小卡片最後一行：延遲，沒有時為 IP；隱私模式只說明已連線。
     fn status_line(&self) -> UiNode {
         let text = match &self.net {
-            None => "等待資料".to_string(),
+            None => self.wait.label().to_string(),
             Some(net) if !net.is_connected => {
                 return colored("已斷線", FONT_SECONDARY_MIN_DIP, SemanticColor::Danger);
             }
@@ -337,18 +348,25 @@ impl Network {
         rows
     }
 
-    /// 6×4 底部的等寬統計格。
+    /// 6×4 底部固定三格、各占三分之一：每格都放得下最長的 IP 與複製鍵（延遲改列在標題列）。
     fn stat_cells(&self) -> UiNode {
-        let mut cells = vec![
-            stat_cell("最高下載", self.best_rate(self.peak_rx).text(), None),
-            stat_cell("最高上傳", self.best_rate(self.peak_tx).text(), None),
-        ];
-        cells.extend(self.latency().map(|ms| stat_cell("延遲", ms, None)));
-        cells.extend(
-            self.ip()
-                .map(|ip| stat_cell("區域網路 IP", ip, Some(copy_key())).with_flex_share(1.8)),
-        );
-        row(12.0, cells)
+        // 15 位數的 IP 加上複製鍵不超過一格
+        let size = 14.0;
+        let ip = self.ip();
+        let missing = if self.connected().is_some() { "--" } else { "" };
+        row(
+            12.0,
+            vec![
+                stat_cell("最高下載", self.best_rate(self.peak_rx).text(), size, None),
+                stat_cell("最高上傳", self.best_rate(self.peak_tx).text(), size, None),
+                stat_cell(
+                    "區域網路 IP",
+                    ip.unwrap_or(missing),
+                    size,
+                    ip.map(|_| copy_key()),
+                ),
+            ],
+        )
     }
 
     /// 上下兩條通道：左為速率（固定寬度），右為共用刻度的走勢圖。
@@ -462,7 +480,8 @@ impl Network {
     }
 
     fn render_xlarge(&self) -> Vec<UiNode> {
-        let mut children = vec![self.header()];
+        let latency = self.latency_note().filter(|_| self.style == Style::Stats);
+        let mut children = vec![self.header_with(latency)];
         if self.style == Style::Lanes {
             children.extend(self.lanes(WIDE_SIDE_WIDTH, 20.0, 40.0));
             children.extend(self.footer());
@@ -537,7 +556,7 @@ mod tests {
             let mut mode = Network::default();
             mode.configure("network_display_style", style);
             for size in SIZES {
-                assert!(has(&mode, size, "等待資料"), "{style} {size:?}");
+                assert!(has(&mode, size, "更新中…"), "{style} {size:?}");
                 assert_no_values(&mode, size);
                 assert!(!has(&mode, size, "已斷線"));
             }
@@ -589,6 +608,32 @@ mod tests {
                 assert!(texts.iter().any(|t| t.contains("Mbps")), "{texts:?}");
                 assert!(texts.iter().all(|t| !t.contains("B/s")), "{texts:?}");
             }
+        }
+    }
+
+    /// 6×4 統計格：未連線、最短與最長的數值都是三欄，份數相同。
+    #[test]
+    fn stat_columns_share_the_width_equally() {
+        let mut fastest = batch(true, 12_400_000_000, 11_100_000_000);
+        let mut no_address = batch(true, 1, 0);
+        if let (Some(fast), Some(none)) = (&mut fastest.network, &mut no_address.network) {
+            fast.local_ipv4 = Some("192.168.100.200".to_string());
+            none.local_ipv4 = None;
+        }
+        for sample in [batch(false, 0, 0), no_address, fastest] {
+            let mut mode = Network::default();
+            mode.on_telemetry(&sample);
+            let shares: Vec<Option<f32>> = match mode.stat_cells() {
+                UiNode::HStack { children, .. } => children
+                    .iter()
+                    .map(|cell| match cell {
+                        UiNode::Sized { width, .. } => width.flex_share,
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            assert_eq!(shares, [Some(1.0); 3]);
         }
     }
 

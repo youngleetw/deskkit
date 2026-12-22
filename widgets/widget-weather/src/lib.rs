@@ -365,11 +365,6 @@ impl WeatherWidget {
     /// 沒有即時資料時的卡片：與有資料時相同的骨架，圖示為三級灰、溫度區間為空的軌道，不出現任何數值。
     /// 城市是使用者的設定、星期是真實日期，因此照常顯示。
     fn render_empty(&self, size: WidgetSize, now_ms: u64) -> UiNode {
-        let column = |gap: f32, children: Vec<UiNode>| UiNode::VStack {
-            gap,
-            padding: 0.0,
-            children,
-        };
         let card = |gap: f32, children: Vec<UiNode>| UiNode::VStack {
             gap,
             padding: CARD_PADDING_DIP,
@@ -607,17 +602,14 @@ impl WeatherWidget {
             metric("thermometer", SemanticColor::Warning, "體感", &|d| {
                 d.feels_like_c.map(|c| self.format_temp(c))
             }),
-            metric("drop", SemanticColor::Accent, "濕度", &|d| {
+            metric("drop", SemanticColor::Water, "濕度", &|d| {
                 d.humidity_pct.map(|v| format!("{v}%"))
             }),
         ];
         if with_rain {
-            out.push(metric(
-                "umbrella",
-                SemanticColor::Accent,
-                RAIN_LABEL,
-                &|d| Some(percent_text(d.rain_today())),
-            ));
+            out.push(metric("umbrella", SemanticColor::Water, RAIN_LABEL, &|d| {
+                Some(percent_text(d.rain_today()))
+            }));
         }
         out.push(metric("breeze", SemanticColor::Secondary, "風速", &|d| {
             d.wind_kmh.map(|v| format!("{v} km/h"))
@@ -628,7 +620,7 @@ impl WeatherWidget {
     /// 極簡樣式的今日降雨機率：雨傘圖示與「降雨機率 30%」。
     fn rain_note(data: &WeatherData) -> [UiNode; 2] {
         [
-            icon_text("umbrella", SemanticColor::Accent, METRIC_ICON_SIZE),
+            icon_text("umbrella", SemanticColor::Water, METRIC_ICON_SIZE),
             note_text(
                 format!("{RAIN_LABEL} {}", percent_text(data.rain_today())),
                 FONT_SECONDARY_MIN_DIP,
@@ -738,33 +730,34 @@ impl WeatherWidget {
             .collect()
     }
 
-    /// 4×4 的四欄指標列（圖示與標籤在上、數值在下）；欄寬依 [`STRIP_SHARES`]，與數值長短無關。
+    /// 4×4 的指標列：各欄等寬並填滿內容寬度，與標籤和數值的長短、欄數都無關。
+    /// 圖示、標籤、數值在欄內置中疊放：標籤獨佔一行，放大文字時最長的「降雨機率」仍放得下。
     fn metrics_strip(&self, data: Option<&WeatherData>, value_size: f32) -> UiNode {
+        let metrics = self.metrics(data, true);
+        // 三位數加單位時整列一起略小：放大文字 1.5 倍仍在欄寬以內，四欄字級與基線也保持一致
+        let long = metrics
+            .iter()
+            .any(|m| m.value.split_once(' ').is_some_and(|(n, _)| n.len() > 2));
+        let value_size = if long {
+            STRIP_LONG_VALUE_SIZE
+        } else {
+            value_size
+        };
         UiNode::HStack {
-            gap: 8.0,
+            gap: 0.0,
             padding: 0.0,
-            children: self
-                .metrics(data, true)
+            children: metrics
                 .into_iter()
-                .zip(STRIP_SHARES)
-                .map(|(metric, share)| {
-                    UiNode::VStack {
-                        gap: 2.0,
-                        padding: 0.0,
-                        children: vec![
-                            UiNode::HStack {
-                                gap: 4.0,
-                                padding: 0.0,
-                                children: vec![
-                                    icon_text(metric.icon, metric.color, METRIC_ICON_SIZE),
-                                    note_text(metric.label, FONT_SECONDARY_MIN_DIP, false),
-                                    UiNode::Spacer,
-                                ],
-                            },
-                            body_text(metric.value, value_size),
+                .map(|metric| {
+                    column(
+                        2.0,
+                        vec![
+                            centered(vec![icon_text(metric.icon, metric.color, STRIP_ICON_SIZE)]),
+                            centered(vec![note_text(metric.label, FONT_SECONDARY_MIN_DIP, false)]),
+                            centered(value_with_unit(&metric.value, value_size)),
                         ],
-                    }
-                    .with_flex_share(share)
+                    )
+                    .with_flex_share(1.0)
                 })
                 .collect(),
         }
@@ -828,10 +821,18 @@ impl WeatherWidget {
         );
         condition.push(Self::desc_text(data));
         condition.push(UiNode::Spacer);
-        let left_children = vec![
+        let mut left_children = vec![
             // 天氣描述列已有圖示與四個字，過期標記放在城市旁才放得下
             self.with_stale_marker(self.city_title()),
-            self.hero_temp(data, 40.0),
+            // 標準樣式多一行降雨機率，氣溫縮小一級才不會吃進下方內距
+            self.hero_temp(
+                data,
+                if self.style == WeatherStyle::Standard {
+                    LARGE_HERO_TEMP
+                } else {
+                    40.0
+                },
+            ),
             UiNode::Spacer,
             UiNode::HStack {
                 gap: 6.0,
@@ -840,6 +841,16 @@ impl WeatherWidget {
             },
             note_text(self.high_low_text(data), FONT_SECONDARY_MIN_DIP, true),
         ];
+        // 氣象指標樣式的右欄已列出今天的降雨機率
+        if self.style == WeatherStyle::Standard {
+            let mut rain = Vec::from(Self::rain_note(data));
+            rain.push(UiNode::Spacer);
+            left_children.push(UiNode::HStack {
+                gap: 4.0,
+                padding: 0.0,
+                children: rain,
+            });
+        }
         let left = UiNode::VStack {
             gap: 1.0,
             padding: 0.0,
@@ -962,7 +973,7 @@ impl WeatherWidget {
             children.push(UiNode::divider());
             // 溫度區下方一整列四欄；氣象指標樣式以較大的數值作為重點
             let value_size = if self.style == WeatherStyle::Metrics {
-                18.0
+                15.0
             } else {
                 FONT_BODY_MIN_DIP
             };
@@ -1127,8 +1138,10 @@ const RAIN_LABEL: &str = "降雨機率";
 const EMPTY_MESSAGE_SIZE: f32 = 15.0;
 /// 明細圖示的字級：行內圖示方框邊長為字級 1.12 倍，12.5 即 14 DIP。
 const METRIC_ICON_SIZE: f32 = 12.5;
-/// 4×4 明細列各欄（體感、濕度、降雨機率、風速）的寬度比例：後兩欄的標籤或數值較長。
-const STRIP_SHARES: [f32; 4] = [1.0, 1.0, 1.4, 1.45];
+/// 4×4 指標列圖示的字級：自成一行，比列在文字旁的圖示稍大（約 16 DIP）。
+const STRIP_ICON_SIZE: f32 = 14.5;
+/// 4×4 指標列含三位數風速時的數值字級。
+const STRIP_LONG_VALUE_SIZE: f32 = 12.5;
 /// 預報列降雨機率欄的寬度 (DIP)：放得下 12 DIP 的 `100%`。
 const RAIN_COLUMN_WIDTH: f32 = 32.0;
 /// 2×2 標題列右側主天氣圖示的邊長 (DIP)。
@@ -1161,7 +1174,8 @@ const fn color_tone(color: SemanticColor) -> &'static str {
         SemanticColor::Accent
         | SemanticColor::Purple
         | SemanticColor::Teal
-        | SemanticColor::Hue(_) => "accent",
+        | SemanticColor::Hue(_)
+        | SemanticColor::Water => "accent",
         SemanticColor::Success => "success",
         SemanticColor::Warning | SemanticColor::Coral => "warning",
         SemanticColor::Danger => "danger",
@@ -1238,6 +1252,37 @@ fn icon_text(icon: &str, color: SemanticColor, size: f32) -> UiNode {
     }
 }
 
+/// 沒有內距的直欄。
+fn column(gap: f32, children: Vec<UiNode>) -> UiNode {
+    UiNode::VStack {
+        gap,
+        padding: 0.0,
+        children,
+    }
+}
+
+/// 在欄內水平置中的一列。
+fn centered(mut children: Vec<UiNode>) -> UiNode {
+    children.insert(0, UiNode::Spacer);
+    children.push(UiNode::Spacer);
+    UiNode::HStack {
+        gap: 0.0,
+        padding: 0.0,
+        children,
+    }
+}
+
+/// 數值與單位（`14 km/h`）：單位用次要色小字，窄欄才放得下三位數；沒有單位時只有數值。
+fn value_with_unit(value: &str, size: f32) -> Vec<UiNode> {
+    match value.split_once(' ') {
+        Some((number, unit)) => vec![
+            body_text(number, size),
+            note_text(format!("\u{200A}{unit}"), FONT_SECONDARY_MIN_DIP, false),
+        ],
+        None => vec![body_text(value, size)],
+    }
+}
+
 /// 沒有資料時的空軌道。
 fn empty_bar() -> UiNode {
     UiNode::ProgressBar {
@@ -1253,15 +1298,23 @@ fn percent_text(value: Option<u8>) -> String {
     value.map_or_else(|| MISSING.to_string(), |v| format!("{v}%"))
 }
 
-/// 預報列的降雨機率：固定寬度、靠右對齊的雨藍色小字；未知時為次要色的「--」。
+/// 從這個機率起，預報列的降雨機率才以水藍色粗體強調；更低時只是背景資訊。
+const LIKELY_RAIN_PCT: u8 = 30;
+
+/// 預報列的降雨機率：固定寬度、靠右對齊的小字；可能下雨時強調，未知時為次要色的「--」。
+/// 水藍色當文字在深淺主題的卡面上都有 4.5:1 以上的對比（強調藍只有約 4:1）。
 fn rain_cell(value: Option<u8>) -> UiNode {
     let size = FONT_SECONDARY_MIN_DIP;
     let text = match value {
         Some(pct) => UiNode::Text {
             content: format!("{pct}%"),
             size,
-            weight: 600,
-            color: SemanticColor::Accent,
+            weight: if pct >= LIKELY_RAIN_PCT { 600 } else { 500 },
+            color: if pct >= LIKELY_RAIN_PCT {
+                SemanticColor::Water
+            } else {
+                SemanticColor::Secondary
+            },
             tabular_nums: true,
             ellipsis: false,
         },
@@ -2159,6 +2212,81 @@ mod tests {
             let shown = texts(&w, size);
             assert_eq!(count(&shown, "降雨機率 35%"), 1, "{size:?}");
             assert_eq!(count(&shown, "100%"), 0, "{size:?}");
+        }
+    }
+
+    /// 2×2 以外每個尺寸與樣式都看得到今天的降雨機率；低機率用次要色，不強調。
+    #[test]
+    fn every_larger_size_shows_todays_rain_chance() {
+        let sizes = [
+            WidgetSize::Medium4x2,
+            WidgetSize::Large4x4,
+            WidgetSize::XLarge6x4,
+        ];
+        for style in ["standard", "minimal", "metrics"] {
+            let mut w = live_widget();
+            assert!(
+                w.on_config_changed(&format!("display_style = {style}"))
+                    .is_ok()
+            );
+            for size in sizes {
+                let ctx = FrameContext::for_size(size, ThemeMode::Light, 1.0);
+                let shown = flat_texts(&w.on_render_flat(&ctx));
+                assert!(
+                    shown.iter().any(|t| t.contains(RAIN_LABEL)),
+                    "{style} {size:?} {shown:?}"
+                );
+            }
+        }
+        let tone = |pct| match rain_cell(pct) {
+            UiNode::Sized { node, .. } => match *node {
+                UiNode::HStack { children, .. } => match children.last() {
+                    Some(UiNode::Text { color, weight, .. }) => Some((*color, *weight)),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        assert_eq!(tone(Some(29)), Some((SemanticColor::Secondary, 500)));
+        assert_eq!(tone(Some(30)), Some((SemanticColor::Water, 600)));
+    }
+
+    /// 4×4 的指標列：四欄份數相同且不看內容，短數值、最長數值、未知與沒有資料時完全一樣
+    /// （相同份數排出相同寬度由 `deskkit-render` 的排版測試把關）。
+    #[test]
+    fn large_metric_columns_share_the_width_equally() {
+        let columns = |config: &str| -> Vec<(f32, bool)> {
+            let mut w = WeatherWidget::default();
+            assert!(w.on_init(config).is_ok());
+            let ctx = FrameContext::for_size(WidgetSize::Large4x4, ThemeMode::Dark, 1.0);
+            let nodes = w.on_render_flat(&ctx);
+            // 含有濕度圖示的那一列，往上兩層就是整列
+            let parent = |id: u32| nodes.iter().find(|n| n.id == id).and_then(|n| n.parent);
+            let icon = nodes
+                .iter()
+                .find(|n| {
+                    matches!(&n.kind, FlatNodeKind::Text { content, .. } if content == "[drop]")
+                })
+                .expect("濕度");
+            let row = icon.parent.and_then(parent).and_then(parent);
+            nodes
+                .iter()
+                .filter(|n| n.parent == row)
+                .map(|n| (n.style.flex_grow, n.style.flex_basis_zero))
+                .collect()
+        };
+        for style in ["standard", "metrics"] {
+            for wire in [
+                "",
+                "none",
+                "台北|5|5|7|3|0|9|1|今天,0,9,1,0",
+                "台北|-28|-41|100|128|95|-19|-34|今天,95,-19,-34,100",
+                "台北|26|||||||",
+            ] {
+                let config = format!("display_style = {style}\nweather_live_state = {wire}");
+                assert_eq!(columns(&config), [(1.0, true); 4], "{style} {wire}");
+            }
         }
     }
 

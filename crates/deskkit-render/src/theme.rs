@@ -117,6 +117,8 @@ pub(crate) struct ThemePalette {
     pub teal: ColorRgba,
     /// 分類用的具名色相（順序與 [`Hue::ALL`] 相同）
     pub hues: HueSet,
+    /// 水藍（降雨與濕度）；圖示與小字共用同一色，不受強調色影響
+    pub water: ColorRgba,
     /// 是否為系統高對比模式（進度條改以實線外框軌道取代雙飽和實心色）
     pub high_contrast: bool,
     /// 動態全玻璃（低不透明度）模式下的文字輕量對比微陰影強度（`0.0` = 停用，高對比恆為 `0.0`）
@@ -163,6 +165,7 @@ impl ThemePalette {
                 coral: ColorRgba::new(0.82, 0.42, 0.29, 1.0),
                 teal: ColorRgba::new(0.06, 0.56, 0.46, 1.0),
                 hues: HUES_LIGHT,
+                water: ColorRgba::new(0.0, 0.40, 0.80, 1.0),
                 high_contrast: false,
                 text_shadow_alpha: 0.0,
             },
@@ -195,6 +198,7 @@ impl ThemePalette {
                 coral: ColorRgba::new(0.851, 0.467, 0.341, 1.0),
                 teal: ColorRgba::new(0.29, 0.64, 0.53, 1.0),
                 hues: HUES_DARK,
+                water: ColorRgba::new(0.36, 0.69, 1.0, 1.0),
                 high_contrast: false,
                 text_shadow_alpha: 0.0,
             },
@@ -227,6 +231,7 @@ impl ThemePalette {
                     coral: ColorRgba::new(0.99, 0.82, 0.74, 0.94),
                     teal: ColorRgba::new(0.76, 0.95, 0.90, 0.94),
                     hues: HUES_TINTED,
+                    water: ColorRgba::new(0.74, 0.88, 1.0, 0.94),
                     high_contrast: false,
                     text_shadow_alpha: 0.0,
                 }
@@ -274,6 +279,7 @@ impl ThemePalette {
             coral: sys.highlight,
             teal: sys.highlight,
             hues: [sys.highlight; Hue::ALL.len()],
+            water: sys.highlight,
             high_contrast: true,
             text_shadow_alpha: 0.0,
         }
@@ -294,6 +300,7 @@ impl ThemePalette {
             SemanticColor::Coral => self.coral,
             SemanticColor::Teal => self.teal,
             SemanticColor::Hue(hue) => self.hues[hue as usize],
+            SemanticColor::Water => self.water,
         }
     }
 
@@ -640,6 +647,7 @@ impl ThemePalette {
                     self.coral = ColorRgba::new(0.74, 0.34, 0.21, 1.0);
                     self.teal = ColorRgba::new(0.04, 0.48, 0.40, 1.0);
                     self.hues = HUES_DARK_INK;
+                    self.water = ColorRgba::new(0.0, 0.38, 0.76, 1.0);
                     self.text_shadow_alpha = 0.0;
                 } else {
                     self.text_primary = white_ink;
@@ -717,6 +725,7 @@ impl ThemePalette {
             coral: desat(self.coral, 0.72),
             teal: desat(self.teal, 0.72),
             hues: self.hues.map(|c| desat(c, 0.72)),
+            water: desat(self.water, 0.72),
             ..self
         }
     }
@@ -1008,6 +1017,24 @@ mod tests {
             dark.resolve_text_semantic(SemanticColor::Warning),
             dark.resolve_semantic(SemanticColor::Warning)
         );
+    }
+
+    /// 水藍的圖示與文字是同一色：深淺與著色卡面都至少 4.5:1，仍是藍色，高對比用系統選取色。
+    #[test]
+    fn water_is_a_legible_blue_in_every_theme() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Tinted] {
+            let pal = ThemePalette::for_mode(mode);
+            let water = pal.resolve_text_semantic(SemanticColor::Water);
+            assert_eq!(water, pal.resolve_semantic(SemanticColor::Water));
+            assert!(water.b > water.g && water.g > water.r, "{mode:?}");
+            for card in [pal.surface_bg_fallback, pal.surface_bg] {
+                let ratio = wcag_contrast_ratio(water, card);
+                assert!(ratio >= 4.5, "{mode:?}: {ratio}");
+            }
+        }
+        let sys = HighContrastPalette::high_contrast_black();
+        let pal = ThemePalette::high_contrast_from(&sys);
+        assert_eq!(pal.resolve_semantic(SemanticColor::Water), sys.highlight);
     }
 
     /// 珊瑚與藍綠：圖形對卡面至少 3:1，淺色卡面的文字至少 4.5:1，高對比直接用系統選取色。

@@ -146,7 +146,7 @@ fn only_the_active_mode_ingests_data_and_reacts_to_actions() {
     }
     // 切換後先等待新資料，不顯示隱藏期間收到的內容
     widget.on_config_changed("mode = network").expect("config");
-    assert!(texts(&render(&widget, WidgetSize::Medium4x2)).contains(&"等待資料".to_string()));
+    assert!(texts(&render(&widget, WidgetSize::Medium4x2)).contains(&"更新中…".to_string()));
     assert!(widget.on_telemetry(&telemetry(6_000_000, 0)));
     assert!(!widget.on_performance(&performance(9 << 20, 0, 9.0)));
     assert!(!widget.on_action("toggle_metric"));
@@ -177,14 +177,14 @@ fn returning_to_a_mode_recovers_on_the_first_fresh_sample() {
     widget.on_config_changed("mode = network").expect("config");
     // 宿主重新採集前重送的舊快照不算數
     assert!(!widget.on_telemetry(&telemetry_at(5_100, 9 << 20, 0)));
-    assert!(has(&widget, "等待資料"));
+    assert!(has(&widget, "更新中…"));
     assert!(widget.on_telemetry(&telemetry_at(5_250, 2 << 20, 0)));
     assert!(has(&widget, "2.00") && has(&widget, "60 秒峰值 2.00 MB/s"));
 
     widget.on_config_changed("mode = disk-io").expect("config");
     widget.on_telemetry(&telemetry_at(9_000, 0, 0));
     assert!(!widget.on_performance(&performance(7 << 20, 0, 5.0)));
-    assert!(has(&widget, "等待資料"));
+    assert!(has(&widget, "更新中…"));
     widget.on_telemetry(&telemetry_at(9_250, 0, 0));
     assert!(widget.on_performance(&performance(3 << 20, 0, 5.0)));
     assert!(has(&widget, "3.00") && has(&widget, "60 秒峰值 3.00 MB/s"));

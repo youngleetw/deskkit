@@ -14,8 +14,6 @@ use crate::history::History;
 pub const TITLE_SIZE: f32 = 13.0;
 /// 標籤與數值列的字級 (DIP)。
 pub const LABEL_SIZE: f32 = 12.0;
-/// 尚未收到資料時的說明。
-pub const WAITING: &str = "等待資料";
 
 /// 警示門檻：達 `danger` 為紅色、達 `warning` 為橘色，其餘為強調色。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -527,17 +525,19 @@ pub fn trend_block(
     color: SemanticColor,
     grid_lines: u8,
 ) -> UiNode {
+    // 還沒有任何讀數時沒有涵蓋時間與峰值可寫，只保留說明列的高度
+    let (span, peak) = if history.points().is_empty() {
+        (" ".to_string(), " ".to_string())
+    } else {
+        (
+            format!("{prefix}{}", history.span()),
+            format!("峰值 {}", percent(history.peak())),
+        )
+    };
     stack(
         4.0,
         vec![
-            row(
-                8.0,
-                vec![
-                    caption(format!("{prefix}{}", history.span())),
-                    UiNode::Spacer,
-                    caption(format!("峰值 {}", percent(history.peak()))),
-                ],
-            ),
+            row(8.0, vec![caption(span), UiNode::Spacer, caption(peak)]),
             chart(history, color, grid_lines),
         ],
     )

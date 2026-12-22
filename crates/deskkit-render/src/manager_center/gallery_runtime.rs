@@ -15,7 +15,10 @@
 //! - 看得見的卡片每秒向宿主確認一次（遙測對齊整秒，在其後 [`REFRESH_OFFSET_MS`] 開始），附上已有的內容版次；
 //!   內容沒變時不更新位圖也不重畫。同樣受每格時間預算限制，一輪結束後只重畫一次。
 //! - 外觀或設定改變時，看得見的卡片在同一輪內全部重畫（上限 [`RESTYLE_BUDGET`]），不逐張跳動。
-//! - 視窗失去焦點、最小化、被遮蔽，桌面暫停，或在其他分頁時不更新，也不喚醒訊息迴圈。
+//! - 卡片傾斜或捲動期間不更新，停下 [`MOTION_QUIET`] 後再補；每張有改變的卡片之間空出 [`SPREAD_GAP`]，
+//!   最久沒更新的先，不連續佔住 UI 執行緒。
+//! - 視窗失去焦點、最小化、被遮蔽，桌面暫停，或在其他分頁時不更新，也不喚醒訊息迴圈。還在等讀數的縮圖也不
+//!   再詢問（[`WindowRuntime::pump_missing`]）。
 
 #![forbid(unsafe_code)]
 
@@ -53,6 +56,12 @@ const THUMB_POLL_PATIENCE: Duration = Duration::from_secs(2);
 const REFRESH_OFFSET_MS: u64 = 80;
 /// 更新時宿主回覆「處理中」：多久後再問。
 const REFRESH_RETRY: Duration = Duration::from_millis(250);
+/// 每秒更新時，畫完一張有改變的卡片後空出的時間（至少讓一個畫格與輸入先處理）。
+const SPREAD_GAP: Duration = Duration::from_millis(16);
+/// 傾斜或捲動停下後多久才繼續更新資料。
+const MOTION_QUIET: Duration = Duration::from_millis(150);
+/// 更新過的卡片最久多久一定要重畫到視窗上（卡片很多、一輪超過這個時間時分批顯示）。
+const REFRESH_REDRAW_MAX: Duration = Duration::from_millis(500);
 /// 外觀或設定改變後，一輪內重畫看得見的卡片的時間上限。
 const RESTYLE_BUDGET: Duration = Duration::from_millis(100);
 /// 新縮圖在骨架佔位框上淡入的時間。
@@ -118,8 +127,10 @@ struct RefreshEntry {
 pub struct RefreshSchedule {
     cards: std::collections::HashMap<super::ThumbKey, RefreshEntry>,
     budget: ThumbBudget,
-    /// 這一輪有卡片換了內容，結束時要重畫
-    dirty: bool,
+    /// 第一張換了內容、還沒重畫到視窗上的時間
+    dirty_since: Option<Instant>,
+    /// 這個時間以前不更新（傾斜或捲動中，或剛畫完一張）
+    hold_until: Option<Instant>,
     /// 正在每秒更新（決定訊息迴圈要不要在下一格醒來）
     active: bool,
 }
@@ -129,7 +140,8 @@ impl Default for RefreshSchedule {
         Self {
             cards: std::collections::HashMap::new(),
             budget: ThumbBudget::new(THUMB_FRAME_BUDGET),
-            dirty: false,
+            dirty_since: None,
+            hold_until: None,
             active: false,
         }
     }
@@ -178,10 +190,38 @@ impl RefreshSchedule {
         self.cards.retain(|key, _| visible.contains(key));
     }
 
+    /// 到 `until` 以前不更新。
+    fn hold(&mut self, until: Instant) {
+        self.hold_until = Some(self.hold_until.map_or(until, |at| at.max(until)));
+    }
+
+    /// 還要停多久才能更新；時間到了為 `None`。
+    fn held(&self, now: Instant) -> Option<Duration> {
+        self.hold_until
+            .map(|until| until.saturating_duration_since(now))
+            .filter(|left| !left.is_zero())
+    }
+
+    /// 最近一次更新的格（還沒更新過的最先）。
+    fn last_slot(&self, key: &super::ThumbKey) -> u64 {
+        self.cards.get(key).map_or(0, |entry| entry.slot)
+    }
+
+    /// 換了內容的卡片現在該不該重畫到視窗上：這一輪沒有剩下的，或已經等太久。
+    fn should_redraw(&self, left: usize, now: Instant) -> bool {
+        self.dirty_since.is_some_and(|since| {
+            left == 0 || now.saturating_duration_since(since) >= REFRESH_REDRAW_MAX
+        })
+    }
+
     /// 下一次該醒來的等待時間；沒有在更新時為 `None`。
     fn wait_ms(&self, unix_ms: u64, now: Instant) -> Option<u32> {
         if !self.active {
             return None;
+        }
+        if let Some(left) = self.held(now) {
+            let ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX);
+            return Some(ms.saturating_add(1));
         }
         let retry = self
             .cards
@@ -198,7 +238,8 @@ impl RefreshSchedule {
     /// 停止更新並放掉紀錄（管理中心關閉）。
     fn clear(&mut self) {
         self.cards.clear();
-        self.dirty = false;
+        self.dirty_since = None;
+        self.hold_until = None;
         self.active = false;
     }
 }
@@ -206,6 +247,15 @@ impl RefreshSchedule {
 /// 可不可以每秒更新：視窗在前景、看得到，而且桌面沒有暫停。
 const fn may_refresh(window_active: bool, shown: bool, desktop_paused: bool) -> bool {
     window_active && shown && !desktop_paused
+}
+
+/// 還有縮圖沒完成時的下一步：有能做的就繼續，只剩等讀數的在 `live` 時短暫等待，否則不再詢問。
+const fn after_missing(runnable: bool, live: bool) -> ThumbPump {
+    match (runnable, live) {
+        (true, _) => ThumbPump::Busy,
+        (false, true) => ThumbPump::Waiting,
+        (false, false) => ThumbPump::Idle,
+    }
 }
 
 /// 縮圖的執行期進度：宿主回覆「處理中」的鍵、淡入中的縮圖與時間預算（管理中心關閉時一併釋放）。
@@ -253,6 +303,11 @@ impl ThumbProgress {
             // easeOutCubic
             1.0 - (1.0 - t).powi(3)
         })
+    }
+
+    /// 卡片正在傾斜或捲動：暫緩每秒更新。
+    pub fn hold_refresh(&mut self, now: Instant) {
+        self.refresh.hold(now + MOTION_QUIET);
     }
 
     /// 開始淡入 `key`。
@@ -841,12 +896,13 @@ impl WindowRuntime<'_, '_> {
         }
         let missing = if !self.ui.thumbnails_outstanding() {
             ThumbPump::Idle
-        } else if window_visibility(hwnd) == WindowVisibility::Hidden {
-            // 最小化：還原時再做
+        } else if window_visibility(hwnd) != WindowVisibility::Shown {
+            // 最小化或在其他虛擬桌面：回來時再做
             self.ui.thumb_progress.refresh.active = false;
             return ThumbPump::Idle;
         } else {
-            self.pump_missing(hwnd)
+            let live = may_refresh(self.ui.window_active, true, self.desktop_paused());
+            self.pump_missing(hwnd, live)
         };
         if missing != ThumbPump::Waiting {
             self.ui.thumb_progress.waiting_since = None;
@@ -898,10 +954,11 @@ impl WindowRuntime<'_, '_> {
         let visible = cards.iter().map(|(want, _)| want.key.clone()).collect();
         let refresh = &mut self.ui.thumb_progress.refresh;
         refresh.retain(&visible);
-        let due: Vec<(ThumbWant, u64)> = cards
+        let mut due: Vec<(ThumbWant, u64)> = cards
             .into_iter()
             .filter(|(want, _)| refresh.is_due(&want.key, slot, start))
             .collect();
+        due.sort_by_key(|(want, _)| refresh.last_slot(&want.key));
         if !due.is_empty() {
             let shown = window_visibility(hwnd) == WindowVisibility::Shown;
             if !may_refresh(self.ui.window_active, shown, self.desktop_paused()) {
@@ -909,7 +966,12 @@ impl WindowRuntime<'_, '_> {
                 return ThumbPump::Idle;
             }
         }
-        self.ui.thumb_progress.refresh.active = !visible.is_empty();
+        let refresh = &mut self.ui.thumb_progress.refresh;
+        refresh.active = !visible.is_empty();
+        if refresh.held(start).is_some() {
+            return ThumbPump::Idle;
+        }
+        let total = due.len();
         for (asked, (want, revision)) in due.into_iter().enumerate() {
             let budget = &self.ui.thumb_progress.refresh.budget;
             if !budget.may_start(start.elapsed(), asked)
@@ -929,20 +991,38 @@ impl WindowRuntime<'_, '_> {
                 }
                 ThumbReply::New(state) => {
                     refresh.done(want.key.clone(), slot);
-                    refresh.dirty = true;
+                    refresh.dirty_since.get_or_insert(began);
                     self.ui.store_thumbnail(want.key, state);
+                    let left = total - asked - 1;
+                    if left > 0 {
+                        // 下一張等一下再做，中間讓出畫格
+                        self.redraw_refreshed(hwnd, left);
+                        let resume = Instant::now() + SPREAD_GAP;
+                        self.ui.thumb_progress.refresh.hold(resume);
+                        return ThumbPump::Idle;
+                    }
                 }
             }
         }
-        if std::mem::take(&mut self.ui.thumb_progress.refresh.dirty) {
-            self.ui.last_frame = Instant::now();
-            self.redraw(hwnd);
-        }
+        self.redraw_refreshed(hwnd, 0);
         ThumbPump::Idle
     }
 
+    /// 把換了內容的卡片重畫到視窗上；這一輪還剩 `left` 張時先累積，一次重畫。
+    fn redraw_refreshed(&mut self, hwnd: HWND, left: usize) {
+        let now = Instant::now();
+        if self.ui.thumb_progress.refresh.should_redraw(left, now) {
+            self.ui.thumb_progress.refresh.dirty_since = None;
+            self.ui.last_frame = now;
+            self.redraw(hwnd);
+        }
+    }
+
     /// 產生還沒有的縮圖，以及外觀或設定改變後要換掉的縮圖。
-    fn pump_missing(&mut self, hwnd: HWND) -> ThumbPump {
+    ///
+    /// `live` 為 `false`（視窗不在前景，或桌面暫停）時每張只問一次：畫得出來的照樣換成新的外觀，還在等讀數的
+    /// 不再詢問，也不喚醒訊息迴圈；回到前景或恢復後繼續。
+    fn pump_missing(&mut self, hwnd: HWND, live: bool) -> ThumbPump {
         let start = Instant::now();
         self.thumb_clock.round_started(start);
         let flags: Vec<(gallery::ThumbPriority, bool)> = self
@@ -959,7 +1039,9 @@ impl WindowRuntime<'_, '_> {
                 continue;
             };
             // 同一張縮圖可能在這一格稍早已完成（設定頁與清單重複要求）
-            if self.ui.thumbs.contains(&want.key) {
+            if self.ui.thumbs.contains(&want.key)
+                || (!live && self.ui.thumb_progress.is_pending(&want.key))
+            {
                 continue;
             }
             let spent = start.elapsed();
@@ -1007,11 +1089,7 @@ impl WindowRuntime<'_, '_> {
             self.settle_thumbnails();
             return ThumbPump::Idle;
         }
-        if runnable_left || produced > 0 {
-            ThumbPump::Busy
-        } else {
-            ThumbPump::Waiting
-        }
+        after_missing(runnable_left || produced > 0, live)
     }
 
     /// 放入剛產生的縮圖：原本只顯示骨架（沒有舊縮圖暫代）時淡入。
@@ -1401,6 +1479,41 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         assert!(progress.refresh.cards.is_empty());
         progress.clear();
         assert_eq!(progress.refresh.wait_ms(5_580, now), None);
+    }
+
+    #[test]
+    fn waiting_cards_are_not_polled_while_unfocused_or_paused() {
+        for live in [true, false] {
+            assert_eq!(after_missing(true, live), ThumbPump::Busy);
+        }
+        assert_eq!(after_missing(false, true), ThumbPump::Waiting);
+        assert_eq!(after_missing(false, false), ThumbPump::Idle);
+    }
+
+    #[test]
+    fn data_refreshes_wait_for_tilt_and_scroll_and_are_spread_out() {
+        let now = Instant::now();
+        let mut progress = ThumbProgress::default();
+        progress.refresh.active = true;
+        progress.hold_refresh(now);
+        let almost = now + MOTION_QUIET / 2;
+        assert!(progress.refresh.held(almost).is_some());
+        assert_eq!(progress.refresh.held(now + MOTION_QUIET), None);
+        // 較短的間隔不會提早結束傾斜或捲動的等待；停著時只在時間到了醒來
+        progress.refresh.hold(now + SPREAD_GAP);
+        assert_eq!(progress.refresh.held(now), Some(MOTION_QUIET));
+        assert_eq!(progress.refresh.wait_ms(5_079, now), Some(151));
+        // 一輪做完才重畫，太久時先重畫一次
+        assert!(!progress.refresh.should_redraw(0, now), "沒有改變");
+        progress.refresh.dirty_since = Some(now);
+        assert!(!progress.refresh.should_redraw(3, now));
+        assert!(progress.refresh.should_redraw(0, now));
+        assert!(progress.refresh.should_redraw(3, now + REFRESH_REDRAW_MAX));
+        // 上一輪沒輪到的先更新
+        progress.refresh.done(mode_key("cpu"), 7);
+        progress.refresh.done(mode_key("memory"), 6);
+        let last = |mode: &str| progress.refresh.last_slot(&mode_key(mode));
+        assert!(last("gpu") < last("memory") && last("memory") < last("cpu"));
     }
 
     #[test]

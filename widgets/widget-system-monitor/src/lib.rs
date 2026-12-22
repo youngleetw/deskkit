@@ -7,8 +7,8 @@
 
 use deskkit_sdk::time::config_pairs;
 use deskkit_sdk::{
-    ConfigMemory, FlatUiNode, FrameContext, MaskedTelemetryBatch, PerformanceBatch, UiNode, Widget,
-    host_open_uri,
+    ConfigMemory, DataWait, FlatUiNode, FrameContext, MaskedTelemetryBatch, PerformanceBatch,
+    UiNode, Widget, host_open_uri,
 };
 
 mod history;
@@ -55,6 +55,8 @@ pub struct SystemMonitorWidget {
     memory: Memory,
     gpu: Gpu,
     processes: Processes,
+    /// 目前模式等待首筆資料的計時
+    wait: DataWait,
 }
 
 impl SystemMonitorWidget {
@@ -88,6 +90,18 @@ impl SystemMonitorWidget {
             Mode::Processes => self.processes.suspend(),
         }
         self.mode = mode;
+        self.wait.restart();
+    }
+
+    /// 目前的模式是否已有可顯示的資料。
+    fn has_data(&self) -> bool {
+        match self.mode {
+            Mode::Overview => self.overview.has_data(),
+            Mode::Cpu => self.cpu.has_data(),
+            Mode::Memory => self.memory.has_data(),
+            Mode::Gpu => self.gpu.has_data(),
+            Mode::Processes => self.processes.has_data(),
+        }
     }
 }
 
@@ -107,13 +121,15 @@ impl Widget for SystemMonitorWidget {
     }
 
     fn on_telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
-        match self.mode {
+        let changed = match self.mode {
             Mode::Overview => self.overview.telemetry(batch),
             Mode::Cpu => self.cpu.telemetry(batch),
             Mode::Memory => self.memory.telemetry(batch),
             Mode::Gpu => self.gpu.telemetry(batch),
             Mode::Processes => false,
-        }
+        };
+        // 進階資料稍後才送達：這裡判斷的是到上一批為止有沒有資料
+        self.wait.observe(batch.timestamp_ms, self.has_data()) || changed
     }
 
     /// 與同一批的 [`Self::on_telemetry`] 各自比較自己收下的數值，任一回傳 `true` 宿主就重繪。
@@ -142,12 +158,13 @@ impl Widget for SystemMonitorWidget {
     }
 
     fn on_render(&self, ctx: &FrameContext) -> UiNode {
+        let waiting = self.wait.label();
         match self.mode {
-            Mode::Overview => self.overview.render(ctx.size),
-            Mode::Cpu => self.cpu.render(ctx.size),
-            Mode::Memory => self.memory.render(ctx.size),
-            Mode::Gpu => self.gpu.render(ctx.size),
-            Mode::Processes => self.processes.render(ctx.size),
+            Mode::Overview => self.overview.render(ctx.size, waiting),
+            Mode::Cpu => self.cpu.render(ctx.size, waiting),
+            Mode::Memory => self.memory.render(ctx.size, waiting),
+            Mode::Gpu => self.gpu.render(ctx.size, waiting),
+            Mode::Processes => self.processes.render(ctx.size, waiting),
         }
     }
 

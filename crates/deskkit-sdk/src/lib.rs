@@ -6,6 +6,7 @@
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
 
 pub mod config_memory;
+mod data_wait;
 #[cfg(not(feature = "wasm-component"))]
 pub mod notify_stub;
 pub mod time;
@@ -14,6 +15,7 @@ pub mod time;
 pub mod wit_guest;
 
 pub use config_memory::ConfigMemory;
+pub use data_wait::{DataWait, NO_DATA_TEXT, UPDATING_TEXT};
 pub use deskkit_common::notify_policy::{ClickAction, Notification, NotifyError, Urgency};
 pub use deskkit_common::{
     AlignMode, AudioSnapshot, BatterySnapshot, CARD_CORNER_RADIUS_DIP, ColorRgba, CpuSnapshot,
@@ -23,6 +25,7 @@ pub use deskkit_common::{
     SystemSnapshot, ThemeMode, UiNode, WidgetManifest, WidgetSize, WirelessDeviceBattery,
     WirelessDeviceKind,
 };
+pub use deskkit_common::{BatteryPrecision, UNKNOWN_PCT, known_pct};
 /// 字級下限、卡片內距與間距常數（單位 DIP）。
 pub use deskkit_common::{
     CARD_GAP_COMPACT_DIP, CARD_GAP_DIP, CARD_GAP_TIGHT_DIP, CARD_PADDING_COMPACT_DIP,

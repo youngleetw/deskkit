@@ -295,6 +295,7 @@ fn to_wit_color(c: SemanticColor) -> wit_types::SemanticColor {
         SemanticColor::Hue(Hue::Lime) => wit_types::SemanticColor::HueLime,
         SemanticColor::Hue(Hue::Bronze) => wit_types::SemanticColor::HueBronze,
         SemanticColor::Hue(Hue::Graphite) => wit_types::SemanticColor::HueGraphite,
+        SemanticColor::Water => wit_types::SemanticColor::Water,
     }
 }
 

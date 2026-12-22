@@ -91,7 +91,7 @@ impl Settings {
     /// 找不到裝置時的說明。
     fn notice(&self, data: &PowerData) -> Notice {
         if data.is_loading() {
-            return Notice::loading();
+            return Notice::loading(data);
         }
         let missing = |name: &str| Notice {
             headline: format!("找不到 {name}"),
@@ -226,7 +226,7 @@ fn bar_card(data: &PowerData, dev: &Device, wide: bool) -> Card {
         .collect();
     card.fixed(small_title(dev, None))
         .space(1.0)
-        .fixed(hero_number(dev, number_size))
+        .fixed(hero_number(dev, dev.percent_size(number_size, 128.0)))
         .space(1.0)
         .fixed(column(0.0, status))
         .fixed(data.bar(dev))

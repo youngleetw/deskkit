@@ -2003,6 +2003,7 @@ fn from_wit_color(c: wit_types::SemanticColor) -> SemanticColor {
         wit_types::SemanticColor::HueLime => SemanticColor::Hue(Hue::Lime),
         wit_types::SemanticColor::HueBronze => SemanticColor::Hue(Hue::Bronze),
         wit_types::SemanticColor::HueGraphite => SemanticColor::Hue(Hue::Graphite),
+        wit_types::SemanticColor::Water => SemanticColor::Water,
     }
 }
 

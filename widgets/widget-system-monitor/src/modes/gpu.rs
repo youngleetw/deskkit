@@ -5,15 +5,15 @@
 
 use deskkit_sdk::{
     GpuDetailSnapshot, GpuEngineUsage, MaskedTelemetryBatch, PerformanceBatch, SemanticColor,
-    UiNode, WidgetSize,
+    UiNode, WidgetSize, known_pct,
 };
 
 use crate::history::{History, Presence};
 use crate::shared::{
-    Blank, LABEL_SIZE, Levels, WAITING, card, celsius, chart, display_bytes, empty_card,
-    fixed_column, flex_column, format_bytes, format_pair, header, hero, meter, note, percent,
-    ratio_of, read_bool, read_threshold, ring, short_adapter_name, split_card, stack, stat_row,
-    text, title, trend_block, whole_pct,
+    Blank, LABEL_SIZE, Levels, card, celsius, chart, display_bytes, empty_card, fixed_column,
+    flex_column, format_bytes, format_pair, header, hero, meter, note, percent, ratio_of,
+    read_bool, read_threshold, ring, short_adapter_name, split_card, stack, stat_row, text, title,
+    trend_block, whole_pct,
 };
 
 const HEADING: &str = "顯示卡";
@@ -75,11 +75,9 @@ fn engine_name(kind: &str) -> String {
     known.to_string()
 }
 
-/// 整體負載：最忙碌引擎的使用率（與工作管理員總覽一致）。
-fn overall_pct(d: &GpuDetailSnapshot) -> f32 {
-    d.engines
-        .first()
-        .map_or(0.0, |e| e.utilization_pct.clamp(0.0, 100.0))
+/// 整體負載：最忙碌引擎的使用率（與工作管理員總覽一致）；讀不到任何引擎時為 `None`。
+fn overall_pct(d: &GpuDetailSnapshot) -> Option<f32> {
+    d.engines.first().and_then(|e| known_pct(e.utilization_pct))
 }
 
 /// 焦點數字以外值得列出的引擎（至多兩類）：依序為 3D、視訊解碼，再依使用率補足。
@@ -122,6 +120,12 @@ impl Gpu {
         self.missing = false;
     }
 
+    /// 是否已有可顯示的讀數。
+    #[must_use]
+    pub const fn has_data(&self) -> bool {
+        self.detail.is_some()
+    }
+
     /// 每批資料先到這裡：顯示卡消失時宿主可能完全不送進階資料，只能由時間判斷。
     /// 回傳看得見的內容是否改變。
     pub fn telemetry(&mut self, batch: &MaskedTelemetryBatch) -> bool {
@@ -153,7 +157,7 @@ impl Gpu {
             .temperature_c
             .filter(|c| self.show_temperature && c.is_finite())
             .map(f32::round);
-        let scrolled = self.history.record(self.now_ms, overall_pct(&next));
+        let scrolled = overall_pct(&next).is_some_and(|pct| self.history.record(self.now_ms, pct));
         let changed = self.detail.as_ref() != Some(&next);
         self.detail = Some(next);
         changed || scrolled
@@ -236,13 +240,13 @@ impl Gpu {
 
     /// 產生版面。
     #[must_use]
-    pub fn render(&self, size: WidgetSize) -> UiNode {
+    pub fn render(&self, size: WidgetSize, waiting: &str) -> UiNode {
         self.history.begin_frame();
         let Some(d) = &self.detail else {
             let message = if self.missing {
                 "未偵測到顯示卡"
             } else {
-                WAITING
+                waiting
             };
             let names = &["專用記憶體", "共用記憶體"];
             let blank = match self.style {
@@ -251,13 +255,19 @@ impl Gpu {
             };
             return empty_card(size, HEADING, message, blank);
         };
-        let pct = overall_pct(d);
+        let load = overall_pct(d);
+        let pct = load.unwrap_or(0.0);
+        let load_text = load.map_or_else(|| "--".to_string(), percent);
         let color = self.levels().color(pct);
         let name = short_adapter_name(&d.adapter_name);
         let focus = |number_size: f32, ring_size: Option<f32>| match self.style {
-            Style::Trend => hero(percent(pct), number_size, self.levels().text_color(pct)),
+            Style::Trend => hero(
+                load_text.clone(),
+                number_size,
+                self.levels().text_color(pct),
+            ),
             Style::Ring => {
-                let ring = ring("", pct, percent(pct), color);
+                let ring = ring("", pct, load_text.clone(), color);
                 match ring_size {
                     Some(size) => ring.with_value_font_size(size),
                     None => ring,
@@ -383,6 +393,29 @@ mod tests {
             kind: kind.to_string(),
             utilization_pct: pct,
         }
+    }
+
+    /// 驅動沒有回報任何引擎：負載是「--」，走勢也不記成 0。
+    #[test]
+    fn unknown_load_is_a_dash_and_leaves_the_trend_empty() {
+        assert_eq!(overall_pct(&GpuDetailSnapshot::default()), None);
+        let mut gpu = Gpu::default();
+        gpu.performance(&PerformanceBatch {
+            gpu_detail: Some(GpuDetailSnapshot {
+                adapter_name: "RTX 4070".to_string(),
+                ..GpuDetailSnapshot::default()
+            }),
+            ..PerformanceBatch::default()
+        });
+        assert_eq!(gpu.history.points().len(), 0);
+        // 圓環的數值不是文字節點，直接看整個版面的內容
+        let shown = format!(
+            "{:?}",
+            gpu.render(WidgetSize::Medium4x2, "").to_flat_nodes()
+        );
+        assert!(shown.contains("--") && !shown.contains("\"0%"), "{shown}");
+        let large = format!("{:?}", gpu.render(WidgetSize::Large4x4, "").to_flat_nodes());
+        assert!(!large.contains("峰值"), "{large}");
     }
 
     #[test]

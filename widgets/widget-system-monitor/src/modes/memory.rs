@@ -9,7 +9,7 @@ use deskkit_sdk::{
 
 use crate::history::History;
 use crate::shared::{
-    Blank, LABEL_SIZE, Levels, WAITING, bar, card, chart, display_bytes, empty_card, fixed_column,
+    Blank, LABEL_SIZE, Levels, bar, card, chart, display_bytes, empty_card, fixed_column,
     flex_column, format_bytes, format_pair, header, hero, meter, note, number, percent, ratio_of,
     read_threshold, ring, row, split_card, stack, stat_row, text, title, trend_block, whole_pct,
 };
@@ -67,6 +67,12 @@ impl Memory {
     pub fn suspend(&mut self) {
         self.latest = None;
         self.detail = None;
+    }
+
+    /// 是否已有可顯示的讀數。
+    #[must_use]
+    pub const fn has_data(&self) -> bool {
+        self.latest.is_some()
     }
 
     /// 收下一筆遙測；回傳看得見的內容是否改變。
@@ -183,7 +189,7 @@ impl Memory {
 
     /// 產生版面。
     #[must_use]
-    pub fn render(&self, size: WidgetSize) -> UiNode {
+    pub fn render(&self, size: WidgetSize, waiting: &str) -> UiNode {
         self.history.begin_frame();
         let Some(m) = &self.latest else {
             let names = &["可用", COMMIT_LABEL, "快取"];
@@ -192,7 +198,7 @@ impl Memory {
                 Style::Trend => Blank::Chart(names),
                 Style::Bar => Blank::Tracks(&[""]),
             };
-            return empty_card(size, HEADING, WAITING, blank);
+            return empty_card(size, HEADING, waiting, blank);
         };
         match size {
             WidgetSize::Small2x2 => self.render_small(m),

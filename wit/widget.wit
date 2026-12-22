@@ -48,6 +48,8 @@ interface types {
         hue-bronze,
         /// 石墨（接近文字色的中性色）
         hue-graphite,
+        /// 水藍色（降雨機率與濕度；隨主題調整深淺，當文字也有足夠對比）
+        water,
     }
 
     enum align-mode {
@@ -295,8 +297,10 @@ interface telemetry {
     record wireless-device-battery {
         name: string,
         kind: wireless-device-kind,
+        /// 電量百分比；protocol 帶有等級標記時只是該等級的代表值
         percent: u8,
         charging: bool,
+        /// 協定來源；結尾 ";step" 表示固定刻度（顯示「約 N%」），";level" 表示只有低／中／高
         protocol: string,
     }
 
@@ -345,7 +349,7 @@ interface telemetry {
         name: string,
         /// 同名處理序數量
         instances: u16,
-        /// 佔全系統處理器容量之百分比 (0.0 ~ 100.0)
+        /// 佔全系統處理器容量之百分比 (0.0 ~ 100.0)；負值表示尚無法計算
         cpu-pct: f32,
         /// 私有工作集記憶體 (Bytes)
         memory-bytes: u64,
@@ -365,7 +369,7 @@ interface telemetry {
         name: string,
         read-bytes-per-sec: u64,
         write-bytes-per-sec: u64,
-        /// 活動時間百分比 (0.0 ~ 100.0)
+        /// 活動時間百分比 (0.0 ~ 100.0)；負值表示系統沒有回報
         active-pct: f32,
     }
 

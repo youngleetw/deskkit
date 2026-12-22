@@ -1936,7 +1936,11 @@ fn parse_job(action_path: &str, ctx: &ActionContext<'_>) -> Parsed {
     let job = match name {
         "ai/login" => known_provider(arg).map(Job::Login),
         "ai/logout" if arg == "all" => Some(Job::Logout("all")),
-        "ai/logout" => known_provider(arg).map(Job::Logout),
+        // 登出不看這個版本能不能登入：其他版本留下的憑證也要能刪除
+        "ai/logout" => crate::accounts::Account::from_service(arg).and_then(|a| match a {
+            crate::accounts::Account::Ai(id) => Some(Job::Logout(id)),
+            _ => None,
+        }),
         "ai/fetch" => {
             let enabled: Vec<&'static str> = provider_ids()
                 .filter(|p| is_on(ctx, &format!("show_{p}"), true))

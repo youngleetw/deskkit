@@ -465,6 +465,8 @@ pub enum SemanticColor {
     Teal,
     /// 其餘分類用色（沒有狀態含意）
     Hue(Hue),
+    /// 水藍色（降雨機率與濕度；隨主題調整深淺，當文字也有足夠對比）
+    Water,
 }
 
 /// 分類用的具名色相：同一張卡片上並列許多來源時各用一種（例：AI 服務）。
@@ -1919,7 +1921,7 @@ impl UiNode {
 pub struct CpuSnapshot {
     /// Windows `% Processor Utility` (`0.0..=100.0`)
     pub total_utility_pct: f32,
-    /// CPU 估算/即時頻率 (MHz)
+    /// CPU 估算/即時頻率 (MHz)；無法取得時為 `0`
     pub frequency_mhz: u32,
     /// CPU 邏輯核心數
     pub logical_cores: u16,
@@ -2047,12 +2049,101 @@ pub struct WirelessDeviceBattery {
     pub name: String,
     /// 裝置類型分類
     pub kind: WirelessDeviceKind,
-    /// 電量百分比 (`0..=100`)
+    /// 電量百分比 (`0..=100`)；來源只給刻度或字詞時為該等級的代表值，
+    /// 供排序與低電量判斷使用，顯示一律用 [`Self::level_text`]
     pub percent: u8,
     /// 是否處於充電狀態
     pub charging: bool,
-    /// 偵測協定來源（如 `"Bluetooth"`、`"XInput"`、`"HID++"`）
+    /// 偵測協定來源（如 `"Bluetooth"`、`"XInput"`、`"HID++"`），電量不是實測百分比時附有
+    /// `;step` 或 `;level`，見 [`Self::precision`] 與 [`Self::source`]
     pub protocol: String,
+}
+
+/// 無線裝置電量的精確程度。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BatteryPrecision {
+    /// 只有「低／中／高」這類字詞
+    Level,
+    /// 固定刻度（例如每 10% 一格）
+    Step,
+    /// 裝置回報的百分比
+    #[default]
+    Exact,
+}
+
+impl BatteryPrecision {
+    /// 附在 [`WirelessDeviceBattery::protocol`] 後面的標記；精確百分比沒有標記，
+    /// 舊資料因此一律視為精確。
+    const fn mark(self) -> &'static str {
+        match self {
+            Self::Exact => "",
+            Self::Step => ";step",
+            Self::Level => ";level",
+        }
+    }
+}
+
+impl WirelessDeviceBattery {
+    /// 電量的精確程度。
+    #[must_use]
+    pub fn precision(&self) -> BatteryPrecision {
+        [BatteryPrecision::Step, BatteryPrecision::Level]
+            .into_iter()
+            .find(|p| self.protocol.ends_with(p.mark()))
+            .unwrap_or_default()
+    }
+
+    /// 不含精確程度標記的協定來源。
+    #[must_use]
+    pub fn source(&self) -> &str {
+        self.protocol
+            .strip_suffix(self.precision().mark())
+            .unwrap_or(&self.protocol)
+    }
+
+    /// 寫入協定來源與電量的精確程度。
+    pub fn set_source(&mut self, source: &str, precision: BatteryPrecision) {
+        self.protocol = format!("{source}{}", precision.mark());
+    }
+
+    /// 給人看的電量：`85%`、`約 70%`，只有字詞等級時為 `低`、`中`、`高`。
+    #[must_use]
+    pub fn level_text(&self) -> String {
+        match self.precision() {
+            BatteryPrecision::Exact => format!("{}%", self.percent),
+            BatteryPrecision::Step => format!("約 {}%", self.percent),
+            BatteryPrecision::Level => match self.percent {
+                0..=49 => "低",
+                50..=79 => "中",
+                _ => "高",
+            }
+            .to_string(),
+        }
+    }
+
+    /// 圓環與電量條的填滿比例；字詞等級以三等分表示，不畫成看似實測的長度。
+    #[must_use]
+    pub fn level_ratio(&self) -> f32 {
+        match self.precision() {
+            BatteryPrecision::Exact | BatteryPrecision::Step => {
+                f32::from(self.percent.min(100)) / 100.0
+            }
+            BatteryPrecision::Level => match self.percent {
+                0..=49 => 1.0 / 3.0,
+                50..=79 => 2.0 / 3.0,
+                _ => 1.0,
+            },
+        }
+    }
+}
+
+/// 百分比欄位讀不到數值時的內容；讀取端以 [`known_pct`] 判斷，顯示為「--」。
+pub const UNKNOWN_PCT: f32 = -1.0;
+
+/// 百分比欄位的有效讀數；負值或非有限值代表讀不到。
+#[must_use]
+pub fn known_pct(value: f32) -> Option<f32> {
+    (value.is_finite() && value >= 0.0).then(|| value.min(100.0))
 }
 
 /// GPU 引擎使用率與視訊記憶體快照（對應 `wit/widget.wit` `gpu-snapshot`）。
@@ -2221,7 +2312,7 @@ pub struct ProcessSample {
     pub name: String,
     /// 同名處理序數量
     pub instances: u16,
-    /// 佔全系統處理器容量之百分比 (`0.0..=100.0`)
+    /// 佔全系統處理器容量之百分比 (`0.0..=100.0`)；尚無基線可計算時為 [`UNKNOWN_PCT`]
     pub cpu_pct: f32,
     /// 私有工作集記憶體 (Bytes)
     pub memory_bytes: u64,
@@ -2249,7 +2340,7 @@ pub struct DiskIoDevice {
     pub read_bytes_per_sec: u64,
     /// 寫入速率 (Bytes/s)
     pub write_bytes_per_sec: u64,
-    /// 活動時間百分比 (`0.0..=100.0`)
+    /// 活動時間百分比 (`0.0..=100.0`)；計數器沒有回報時為 [`UNKNOWN_PCT`]
     pub active_pct: f32,
 }
 
@@ -3411,6 +3502,37 @@ preferred_interval_ms = 1000
         assert!(masked.wireless_devices.is_none());
         assert!(masked.gpu.is_none());
         assert!(masked.media.is_none());
+    }
+
+    #[test]
+    fn coarse_battery_levels_are_not_shown_as_measured_percentages() {
+        let mut dev = WirelessDeviceBattery {
+            name: "手把".to_string(),
+            percent: 70,
+            protocol: "XInput".to_string(),
+            ..WirelessDeviceBattery::default()
+        };
+        // 沒有標記的舊資料一律是精確百分比
+        assert_eq!(dev.precision(), BatteryPrecision::Exact);
+        assert_eq!((dev.level_text().as_str(), dev.source()), ("70%", "XInput"));
+        dev.set_source("DualSense HID", BatteryPrecision::Step);
+        assert_eq!(dev.precision(), BatteryPrecision::Step);
+        assert_eq!(dev.level_text(), "約 70%");
+        assert_eq!(dev.source(), "DualSense HID");
+        for (percent, text, ratio) in [
+            (10, "低", 1.0 / 3.0),
+            (55, "中", 2.0 / 3.0),
+            (90, "高", 1.0),
+        ] {
+            dev.percent = percent;
+            dev.set_source("XInput", BatteryPrecision::Level);
+            assert_eq!(dev.level_text(), text);
+            assert!((dev.level_ratio() - ratio).abs() < 1e-6);
+            assert_eq!(dev.source(), "XInput");
+        }
+        assert_eq!(known_pct(UNKNOWN_PCT), None);
+        assert_eq!(known_pct(f32::NAN), None);
+        assert_eq!(known_pct(0.0), Some(0.0));
     }
 
     #[test]
