@@ -7,10 +7,11 @@ use std::fmt::Write as _;
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_FLAG_SECURE,
     WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
-    WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_RETRY_AFTER,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
+    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+    WinHttpSetTimeouts,
 };
 use windows::core::PCWSTR;
 
@@ -107,12 +108,17 @@ pub struct HttpBytesResponse {
     pub status: u32,
     /// 原始回應位元組（不經 UTF-8 轉碼）
     pub body: Vec<u8>,
+    /// `Retry-After` 標頭的原文（只有 429 與 5xx 才讀取）
+    pub retry_after: Option<String>,
 }
 
-/// 單次連線的結果：狀態碼與 `Location` 標頭（轉址時）；本文已逐段交給呼叫端。
+/// 單次連線的結果：狀態碼與需要的標頭；本文已逐段交給呼叫端。
 struct RawResponse {
     status: u32,
+    /// 轉址時的 `Location`
     location: Option<String>,
+    /// 429 與 5xx 的 `Retry-After`
+    retry_after: Option<String>,
 }
 
 /// 送出 HTTPS 請求並回傳狀態碼與本文（連線、傳送、接收逾時各 8 秒）。
@@ -149,21 +155,25 @@ pub fn send_bytes_allowlisted(
     allow_host: &dyn Fn(&str) -> bool,
 ) -> Result<HttpBytesResponse, String> {
     let mut body = Vec::new();
-    let status = send_streaming(req, allow_host, &mut |chunk| {
+    let last = send_streaming(req, allow_host, &mut |chunk| {
         body.extend_from_slice(chunk);
         Ok(())
     })?;
-    Ok(HttpBytesResponse { status, body })
+    Ok(HttpBytesResponse {
+        status: last.status,
+        body,
+        retry_after: last.retry_after,
+    })
 }
 
-/// 送出請求並把 2xx 以外也一樣的回應本文逐段交給 `sink`（不整份放進記憶體）；回傳最後一跳的狀態碼。
+/// 送出請求並把 2xx 以外也一樣的回應本文逐段交給 `sink`（不整份放進記憶體）；回傳最後一跳的結果。
 ///
 /// 轉址變更主機時會移除 `Authorization` 標頭，避免權杖跨來源外洩。
 fn send_streaming(
     req: &HttpRequest<'_>,
     allow_host: &dyn Fn(&str) -> bool,
     sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
-) -> Result<u32, String> {
+) -> Result<RawResponse, String> {
     if req
         .headers
         .iter()
@@ -194,14 +204,14 @@ fn send_streaming(
         let raw = send_once(&hop, &host, &path, sink)?;
         let follow = req.method.eq_ignore_ascii_case("GET")
             && matches!(raw.status, 301 | 302 | 303 | 307 | 308);
-        match (follow, raw.location) {
+        match (follow, &raw.location) {
             (true, Some(location)) => {
                 let current = if host.contains(':') {
                     format!("https://[{host}]{path}")
                 } else {
                     format!("https://{host}{path}")
                 };
-                let next = deskkit_common::net_guard::resolve_redirect(&current, &location)
+                let next = deskkit_common::net_guard::resolve_redirect(&current, location)
                     .map_err(|denied| format!("已拒絕轉址：{denied}"))?;
                 let target = deskkit_common::net_guard::parse_outbound_url(&next)
                     .map_err(|denied| format!("已拒絕轉址：{denied}"))?;
@@ -222,7 +232,7 @@ fn send_streaming(
                 host = target.host;
                 path = target.path_and_query;
             }
-            _ => return Ok(raw.status),
+            _ => return Ok(raw),
         }
     }
     Err("轉址次數過多".to_string())
@@ -251,13 +261,13 @@ pub fn download_https_to_writer(
     req.max_body_bytes = max_bytes;
     req.cancel = cancel;
     let mut written: u64 = 0;
-    let status = send_streaming(&req, allow_host, &mut |chunk| {
+    let last = send_streaming(&req, allow_host, &mut |chunk| {
         out.write_all(chunk)
             .map_err(|e| format!("寫入下載檔失敗: {e}"))?;
         written = written.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
         Ok(())
     })?;
-    Ok((status, written))
+    Ok((last.status, written))
 }
 
 /// 便利函式：以完整安全 `https://` 網址下載二進位資料（驗證公開位址、逐跳檢查轉址並嚴格限制大小上限）。
@@ -277,18 +287,18 @@ pub fn download_https_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, Stri
     }
 }
 
-/// 讀取 `Location` 標頭（沒有或過長時回傳 `None`）。
+/// 讀取一個回應標頭，例如 `WINHTTP_QUERY_LOCATION`（沒有或過長時回傳 `None`）。
 ///
 /// # Safety
 /// `request` 必須是已完成 `WinHttpReceiveResponse` 的有效請求控制代碼。
-unsafe fn query_location(request: *mut c_void) -> Option<String> {
+unsafe fn query_header(request: *mut c_void, header: u32) -> Option<String> {
     let mut buffer = vec![0u16; 4096];
     let mut len = u32::try_from(buffer.len() * 2).unwrap_or(0);
     // SAFETY: 緩衝區長度（位元組）與 `len` 一致；呼叫端保證 `request` 有效。
     let ok = unsafe {
         WinHttpQueryHeaders(
             request,
-            WINHTTP_QUERY_LOCATION,
+            header,
             PCWSTR::null(),
             Some(buffer.as_mut_ptr().cast::<c_void>()),
             &raw mut len,
@@ -299,6 +309,24 @@ unsafe fn query_location(request: *mut c_void) -> Option<String> {
     let chars = usize::try_from(len).unwrap_or(0) / 2;
     buffer.truncate(chars.min(buffer.len()));
     String::from_utf16(&buffer).ok()
+}
+
+/// 狀態碼與這個狀態需要的標頭。
+///
+/// # Safety
+/// 同 [`query_header`]。
+unsafe fn describe(request: *mut c_void, status: u32) -> RawResponse {
+    let header = |wanted: bool, name: u32| {
+        wanted
+            // SAFETY: 呼叫端保證 `request` 有效且已收到回應。
+            .then(|| unsafe { query_header(request, name) })
+            .flatten()
+    };
+    RawResponse {
+        status,
+        location: header((300..400).contains(&status), WINHTTP_QUERY_LOCATION),
+        retry_after: header(status == 429 || status >= 500, WINHTTP_QUERY_RETRY_AFTER),
+    }
 }
 
 /// 對已檢查過的主機送出一次請求（停用 `WinHTTP` 自動轉址）。
@@ -375,11 +403,9 @@ fn send_once(
             std::ptr::null_mut(),
         )
         .map_err(|e| format!("讀取狀態碼失敗: {e}"))?;
+        let response = describe(request.0, status);
         if (300..400).contains(&status) {
-            return Ok(RawResponse {
-                status,
-                location: query_location(request.0),
-            });
+            return Ok(response);
         }
 
         let mut total: usize = 0;
@@ -414,10 +440,7 @@ fn send_once(
             total += read_len;
             sink(&chunk[..read_len])?;
         }
-        Ok(RawResponse {
-            status,
-            location: None,
-        })
+        Ok(response)
     }
 }
 

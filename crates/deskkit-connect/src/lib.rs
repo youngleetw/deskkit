@@ -98,24 +98,36 @@ fn dispatch_ai(
     tx: &Sender<LiveUpdate>,
     notice_accepted: bool,
 ) -> bool {
+    run_ai(action_path, ctx, tx, notice_accepted) != ai_login::Handled::NotMine
+}
+
+/// 同 [`dispatch_ai`]，回傳實際的處理結果（例如因為忙碌而沒有開始）。
+fn run_ai(
+    action_path: &str,
+    ctx: &ActionContext<'_>,
+    tx: &Sender<LiveUpdate>,
+    notice_accepted: bool,
+) -> ai_login::Handled {
     accounts::before_ai_dispatch(action_path, ctx.data_dir);
-    match ai_login::handle(action_path, ctx, tx, notice_accepted) {
-        ai_login::Handled::NotMine => return false,
-        ai_login::Handled::Skipped => {}
-        ai_login::Handled::Started => {
-            accounts::after_ai_dispatch(action_path, ctx.widget_id, ctx.data_dir);
-        }
+    let handled = ai_login::handle(action_path, ctx, tx, notice_accepted);
+    if handled == ai_login::Handled::Started {
+        accounts::after_ai_dispatch(action_path, ctx.widget_id, ctx.data_dir);
     }
-    true
+    handled
 }
 
 /// 以具名背景執行緒執行連結工作；建立失敗時僅記錄，不影響宿主。
-#[allow(dead_code)] // 由各連結模組使用
 pub(crate) fn spawn_job(name: &str, job: impl FnOnce() + Send + 'static) {
-    if let Err(err) = std::thread::Builder::new()
+    let _ = try_spawn_job(name, job);
+}
+
+/// 同 [`spawn_job`]，另外回傳執行緒有沒有建立。
+pub(crate) fn try_spawn_job(name: &str, job: impl FnOnce() + Send + 'static) -> bool {
+    let started = std::thread::Builder::new()
         .name(format!("deskkit-connect-{name}"))
-        .spawn(job)
-    {
-        tracing::debug!(error = %err, "連結層背景執行緒建立失敗");
+        .spawn(job);
+    if let Err(err) = &started {
+        tracing::warn!(error = %err, "連結層背景執行緒建立失敗");
     }
+    started.is_ok()
 }

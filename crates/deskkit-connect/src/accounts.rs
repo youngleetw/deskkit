@@ -3,6 +3,7 @@
 //! 「已連結」只看憑證是否真的存在，健康狀態只看最近一次同步的結果；這裡不回傳權杖、信箱或網址。
 //! 連結與同步由各模組照常執行，只在開始、等待瀏覽器與結束時回報到這份登錄表；讀取端以
 //! [`revision`] 判斷有沒有變化，不必每次都讀檔。
+#![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -196,8 +197,6 @@ enum Phase {
     Waiting,
     /// 正在登出
     Leaving,
-    /// 等 AI 模組空出來才登出
-    QueuedLeave,
 }
 
 type Key = (Account, String);
@@ -215,6 +214,8 @@ struct AiLogin {
     had_credential: bool,
     /// 使用者取消了：不算失敗
     cancelled: bool,
+    /// 服務拒絕了這次登入：要顯示的原因
+    refused: Option<&'static str>,
     /// 要在瀏覽器輸入的裝置代碼
     code: Option<DeviceCode>,
 }
@@ -270,10 +271,6 @@ impl Registry {
         if busy {
             return;
         }
-        let before = self.phases.len();
-        self.phases
-            .retain(|(account, _), phase| !(account.is_ai() && *phase == Phase::Leaving));
-        self.revision += u64::from(self.phases.len() != before);
         if let Some(login) = self.ai_login.take() {
             self.revision += 1;
             if !login.cancelled
@@ -281,7 +278,8 @@ impl Registry {
                     .account
                     .has_credential(&login.package, &login.data_dir)
             {
-                self.note((login.account, login.package), "登入沒有完成，請再試一次");
+                let text = login.refused.unwrap_or("登入沒有完成，請再試一次");
+                self.note((login.account, login.package), text);
             }
         }
     }
@@ -306,7 +304,7 @@ pub fn state(account: Account, package: &str, data_dir: &Path) -> AccountState {
     match reg.phases.get(&key) {
         Some(Phase::Waiting) => return AccountState::WaitingBrowser,
         Some(Phase::Connecting) => return AccountState::Connecting,
-        Some(Phase::Leaving | Phase::QueuedLeave) => return AccountState::SigningOut,
+        Some(Phase::Leaving) => return AccountState::SigningOut,
         None => {}
     }
     let health = if let Account::Ai(provider) = account {
@@ -438,7 +436,10 @@ pub enum AiRequest {
     SignOut,
 }
 
-/// 執行 AI 帳號的登入或登出；用量抓取正在進行時先等它結束（直接派發會被略過）。
+/// 執行 AI 帳號的登入或登出。
+///
+/// 登出立即執行，不必等進行中的抓取或登入：它們之後不會把權杖寫回來。登入則要等 AI 模組空出來；
+/// 等不到時留下說明，不會無聲無息地消失。
 pub fn dispatch_ai_when_idle(
     account: Account,
     request: AiRequest,
@@ -452,29 +453,16 @@ pub fn dispatch_ai_when_idle(
     let Some(path) = path.filter(|p| accepted || notice_required(p).is_none()) else {
         return;
     };
-    if !ai_busy() {
-        let _ = crate::dispatch_ai(&path, ctx, tx, accepted);
+    if crate::run_ai(&path, ctx, tx, accepted) != ai_login::Handled::Busy {
         return;
     }
-    let queued = ConnectTrack::start(
-        account,
-        ctx.widget_id,
-        if request == AiRequest::SignOut {
-            Phase::QueuedLeave
-        } else {
-            Phase::Connecting
-        },
-    );
+    let queued = ConnectTrack::begin(account, ctx.widget_id);
     let (package, instance) = (ctx.widget_id.to_string(), ctx.instance_key.to_string());
     let (config, connection) = (ctx.config.clone(), ctx.connection_config.clone());
     let (data_dir, perms) = (ctx.data_dir.to_path_buf(), ctx.host_actions.to_vec());
     let tx = tx.clone();
     crate::spawn_job("ai-queued", move || {
         let deadline = Instant::now() + QUEUE_TIMEOUT;
-        while ai_busy() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        drop(queued);
         let ctx = crate::ActionContext {
             widget_id: &package,
             instance_key: &instance,
@@ -483,8 +471,73 @@ pub fn dispatch_ai_when_idle(
             data_dir: &data_dir,
             host_actions: &perms,
         };
-        let _ = crate::dispatch_ai(&path, &ctx, &tx, accepted);
+        // 空出來的那一刻可能又被別的工作搶先：繼續等，直到真的開始或逾時
+        while ai_busy() || crate::run_ai(&path, &ctx, &tx, accepted) == ai_login::Handled::Busy {
+            if Instant::now() >= deadline {
+                queued.finish(Err("正在更新用量，沒有開始登入，請稍後再試"));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     });
+}
+
+/// 登出或中斷連結沒有完成時的說明。
+pub(crate) const DISCONNECT_FAILED: &str = "登入資料刪不掉，沒有完成登出，請再試一次";
+
+/// 開始登出 AI 帳號（`target` 是服務識別碼或 `all`）；結束時交給 [`end_ai_sign_out`]。
+pub(crate) fn begin_ai_sign_out(target: &str, package: &str) -> Vec<ConnectTrack> {
+    Account::all()
+        .filter(|a| matches!(a, Account::Ai(id) if target == "all" || *id == target))
+        .map(|account| {
+            // 正在登入同一個帳號：一併取消
+            let _ = cancel(account, package);
+            ConnectTrack::leaving(account, package)
+        })
+        .collect()
+}
+
+/// AI 帳號登出結束。使用者自己登出的不算授權失效；沒有完成的留下說明。
+pub(crate) fn end_ai_sign_out(
+    tracks: Vec<ConnectTrack>,
+    result: &Result<(), String>,
+    data_dir: &Path,
+) {
+    // 只登出一個服務時，備份裡的副本刪不掉也算沒有完成
+    let failed = result.is_err() && tracks.len() == 1;
+    for track in tracks {
+        let (account, package) = track.0.clone();
+        if failed || account.has_credential(&package, data_dir) {
+            track.finish(Err(DISCONNECT_FAILED));
+        } else {
+            registry().ai_seen.remove(&account);
+        }
+    }
+}
+
+/// 進行中的 AI 登入被服務拒絕：結束時顯示這個原因。
+pub(crate) fn ai_sign_in_refused(reason: &'static str) {
+    if let Some(login) = registry().ai_login.as_mut() {
+        login.refused = Some(reason);
+    }
+}
+
+/// 一次用量更新是否被服務拒絕（`reason`）；同一個原因只提示一次。
+pub(crate) fn ai_fetch_refused(service: &str, reason: Option<&'static str>) {
+    let Some(account) = Account::from_service(service) else {
+        return;
+    };
+    let key = (account, ai_login::WIDGET_ID.to_string());
+    let mut reg = registry();
+    let shown = reg.notices.get(&key).map(|(_, text)| text.as_str());
+    match reason {
+        Some(reason) if shown != Some(reason) => reg.note(key, reason),
+        None if shown == Some(ai_login::FETCH_REFUSED) => {
+            reg.notices.remove(&key);
+            reg.revision += 1;
+        }
+        _ => {}
+    }
 }
 
 /// 取消等待中的瀏覽器登入；回傳是否真的有東西可以取消。
@@ -569,7 +622,7 @@ pub(crate) fn before_ai_dispatch(path: &str, data_dir: &Path) {
     reg.ai_seen.extend(linked);
 }
 
-/// AI 動作受理之後。
+/// 要排隊的 AI 動作（登入或更新）開始之後；登出見 [`begin_ai_sign_out`]。
 pub(crate) fn after_ai_dispatch(path: &str, package: &str, data_dir: &Path) {
     let path = path.trim();
     let mut reg = registry();
@@ -583,18 +636,9 @@ pub(crate) fn after_ai_dispatch(path: &str, package: &str, data_dir: &Path) {
             data_dir: data_dir.to_path_buf(),
             had_credential: account.has_credential(package, data_dir),
             cancelled: false,
+            refused: None,
             code: None,
         });
-    } else {
-        // 使用者自己登出：不是授權失效
-        for account in Account::all().filter(|a| a.is_ai()) {
-            if path == "ai/logout?all" || account.disconnect_action() == path {
-                reg.ai_seen.remove(&account);
-                reg.notices.remove(&(account, package.to_string()));
-                reg.phases
-                    .insert((account, package.to_string()), Phase::Leaving);
-            }
-        }
     }
     reg.ai_busy = true;
     reg.revision += 1;
@@ -659,13 +703,17 @@ impl Drop for ConnectTrack {
     }
 }
 
-/// 使用者中斷連結：清除健康狀態與舊訊息。
-pub(crate) fn record_disconnect(account: Account, package: &str) {
-    let key = (account, package.to_string());
+/// 使用者中斷連結結束：清除健康狀態與舊訊息；沒有完成時留下說明。
+pub(crate) fn end_disconnect(leaving: ConnectTrack, removed: &Result<(), String>) {
+    if removed.is_err() {
+        leaving.finish(Err(DISCONNECT_FAILED));
+        return;
+    }
     let mut reg = registry();
-    reg.health.remove(&key);
-    reg.notices.remove(&key);
-    reg.revision += 1;
+    reg.health.remove(&leaving.0);
+    reg.notices.remove(&leaving.0);
+    drop(reg);
+    drop(leaving);
 }
 
 /// 一個訂閱網址的下載結果（識別碼見 [`deskkit_common::ics_sources::fingerprint`]）。

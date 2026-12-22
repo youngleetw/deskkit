@@ -58,11 +58,8 @@ impl Connector for Kimi {
             ("grant_type", "refresh_token"),
             ("refresh_token", session.refresh.as_str()),
         ];
-        // 官方程式把更新時的 401 與 403 都視為要重新登入
-        let value = match link.token(&Call::form(LOGIN, TOKEN_PATH, &fields)) {
-            Err(Fault::Refused) => return Err(Fault::Expired),
-            other => other?,
-        };
+        // 官方程式把 403 也視為要重新登入；403 也可能是不接受 DeskKit，這裡保留登入
+        let value = link.token(&Call::form(LOGIN, TOKEN_PATH, &fields))?;
         read_tokens(&value, session, link.now())
     }
 

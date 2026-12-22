@@ -71,8 +71,8 @@ fn sync_results_and_disconnect_drive_the_state() {
     assert!(revision() > before);
     assert_eq!(sync_count(package), count + 3);
     record_sync(package, &[(account, Health::Failed)], &[]);
-    record_disconnect(account, package);
-    secret_store::delete(&dir, &name);
+    end_disconnect(ConnectTrack::leaving(account, package), &Ok(()));
+    secret_store::delete(&dir, &name).expect("delete");
     assert_eq!(state(account, package, &dir), AccountState::NotLinked);
     // 訂閱網址的失敗只以識別碼回報，成功後清除
     record_sync(package, &[], &[FeedSync::Failed { id: 987_654 }]);
@@ -147,19 +147,18 @@ fn ai_state_follows_the_credential_and_the_last_fetch() {
     std::fs::write(dir.join("ai-usage.json"), "{\"gemini_status\":\"ok\"}").expect("cache");
     assert_eq!(state(b, package, &dir), AccountState::NotLinked);
     // 憑證在同步時被伺服器作廢而刪除：需要重新登入；使用者登出則是沒有連結
-    secret_store::delete(&dir, "ai-openrouter");
+    secret_store::delete(&dir, "ai-openrouter").expect("delete");
     assert_eq!(state(a, package, &dir), AccountState::NeedsSignIn);
-    after_ai_dispatch("ai/logout?openrouter", package, &dir);
-    // 「登出中」等 AI 模組空出來才結束；其他測試可能正好在用
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let _ = revision();
-        if state(a, package, &dir) == AccountState::NotLinked || Instant::now() > deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    let leaving = begin_ai_sign_out("openrouter", package);
+    assert_eq!(state(a, package, &dir), AccountState::SigningOut);
+    end_ai_sign_out(leaving, &Ok(()), &dir);
     assert_eq!(state(a, package, &dir), AccountState::NotLinked);
+    // 憑證還在就是沒有登出：說明原因，不裝作完成
+    secret_store::save(&dir, "ai-openrouter", "{}").expect("save");
+    end_ai_sign_out(begin_ai_sign_out("openrouter", package), &Ok(()), &dir);
+    let (_, text) = notice(a, package).expect("notice");
+    assert_eq!(text, DISCONNECT_FAILED);
+    assert_eq!(state(a, package, &dir), AccountState::Linked);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -272,6 +271,7 @@ fn a_device_code_is_shown_only_during_its_own_sign_in() {
         package: "com.deskkit.ai-usage".to_string(),
         data_dir: temp("code"),
         had_credential: false,
+        refused: None,
         cancelled: false,
         code: None,
     };
