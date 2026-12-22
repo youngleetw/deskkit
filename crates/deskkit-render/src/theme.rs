@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use deskkit_common::design::{DARK_TEXT_SECONDARY_MIN_ALPHA, DARK_TEXT_TERTIARY_MIN_ALPHA};
 use deskkit_common::tone::{BorderStrength, MaterialStyle};
 use deskkit_common::{ColorRgba, SemanticColor, ThemeMode, WidgetToneConfig, hsl_to_rgba};
 
@@ -287,13 +288,18 @@ impl ThemePalette {
                 ((liquid_threshold - opacity) / (liquid_threshold - min_op)).clamp(0.0, 1.0);
             if glass_boost > 0.001 {
                 // 極通透時邊框略為加深以保住輪廓，仍是四周均勻的低對比髮絲線
-                out.surface_border.a = (out.surface_border.a + glass_boost * 0.04).min(0.14);
+                out.surface_border.a =
+                    (out.surface_border.a + glass_boost * 0.04).min(MAX_BORDER_ALPHA);
                 out.text_secondary.a = out.text_secondary.a.max(0.76 + 0.12 * glass_boost);
                 out.text_shadow_alpha = glass_boost * 0.24;
             }
         }
         if strength > 0.001 {
             out = out.apply_tint_hue(mode, tone, strength, backdrop_luma);
+        }
+        // 只在使用者把卡片調得比主題預設更通透時介入；單改邊框或強調色不會讓文字明暗翻轉
+        if let Some(luma) = backdrop_luma.filter(|_| out.surface_bg.a < self.surface_bg.a) {
+            out = out.with_legible_ink_over(luma);
         }
         if let Some(hue) = tone.accent_hue_deg {
             out = out.apply_accent_hue(hue);
@@ -321,6 +327,49 @@ impl ThemePalette {
             }
         }
         self
+    }
+
+    /// 卡片調得很通透、後方桌布又與主題明暗相反時（淺色卡片在暗桌布上，或深色卡片在亮桌布上），
+    /// 原本的文字會讀不清楚：改用另一種明暗的文字與控制項配色。
+    fn with_legible_ink_over(self, backdrop_luma: f32) -> Self {
+        let back = backdrop_luma.clamp(0.0, 1.0);
+        let card = mix_rgb(
+            ColorRgba::new(back, back, back, 1.0),
+            self.surface_bg,
+            self.surface_bg.a,
+        );
+        // 以半透明墨色實際疊在卡面上的結果計算
+        let contrast = |ink: ColorRgba| wcag_contrast_ratio(mix_rgb(card, ink, ink.a), card);
+        // 白字在中灰底上看起來仍清楚，門檻較低；預設的深色卡片因此不會因亮桌布而翻轉
+        let (alt, min_contrast) = if self.has_dark_ink() {
+            (Self::for_mode(ThemeMode::Dark), 4.5)
+        } else {
+            (Self::for_mode(ThemeMode::Light), 3.0)
+        };
+        let current = contrast(self.text_primary);
+        if current >= min_contrast || contrast(alt.text_primary) <= current {
+            return self;
+        }
+        Self {
+            text_primary: alt.text_primary,
+            text_secondary: ColorRgba {
+                a: alt.text_secondary.a.max(self.text_secondary.a),
+                ..alt.text_secondary
+            },
+            text_tertiary: alt.text_tertiary,
+            separator: alt.separator,
+            button_bg: alt.button_bg,
+            button_hover_bg: alt.button_hover_bg,
+            button_pressed_bg: alt.button_pressed_bg,
+            gauge_track: alt.gauge_track,
+            surface_border: alt.surface_border,
+            text_shadow_alpha: if alt.has_dark_ink() {
+                0.0
+            } else {
+                self.text_shadow_alpha
+            },
+            ..self
+        }
     }
 
     /// 以使用者指定色相覆寫強調色，並確保圖形對卡面至少 3:1。
@@ -529,16 +578,36 @@ impl ThemePalette {
         if self.high_contrast || t <= 0.001 {
             return self;
         }
-        let desat = |c: ColorRgba, alpha_mul: f32| -> ColorRgba {
+        let dark_ink = self.has_dark_ink();
+        // 淺色卡面的灰字需要略高的下限，才能維持 4.5:1
+        let secondary_floor = if dark_ink {
+            0.72
+        } else {
+            DARK_TEXT_SECONDARY_MIN_ALPHA
+        };
+        let fade_to = |c: ColorRgba, alpha_mul: f32, lift: bool| -> ColorRgba {
             let luma = (c.r * 0.299 + c.g * 0.587 + c.b * 0.114).clamp(0.0, 1.0);
-            // 溫潤中性灰白調（對齊 macOS Sonoma 桌布單色小工具質感）
-            let mono = (luma * 0.55 + 0.36).clamp(0.0, 1.0);
+            // 溫潤中性灰白調（對齊 macOS Sonoma 桌布單色小工具質感）；淺色卡面的深色字不往灰白提亮
+            let mono = if lift {
+                (luma * 0.55 + 0.36).clamp(0.0, 1.0)
+            } else {
+                luma
+            };
             ColorRgba::new(
                 c.r + (mono - c.r) * t * 0.85,
                 c.g + (mono - c.g) * t * 0.85,
                 c.b + (mono - c.b) * t * 0.85,
                 c.a * (1.0 - (1.0 - alpha_mul) * t),
             )
+        };
+        let desat = |c: ColorRgba, alpha_mul: f32| fade_to(c, alpha_mul, true);
+        // 淡化可以降低次要文字的存在感，但不得低於設計下限（原本就更淡的顏色則不調高）
+        let faded_text = |c: ColorRgba, alpha_mul: f32, floor: f32| -> ColorRgba {
+            let out = fade_to(c, alpha_mul, !dark_ink);
+            ColorRgba {
+                a: out.a.max(floor.min(c.a)),
+                ..out
+            }
         };
         Self {
             surface_bg: ColorRgba::new(
@@ -553,9 +622,9 @@ impl ThemePalette {
                 self.surface_bg_fallback.b,
                 self.surface_bg_fallback.a * (1.0 - 0.14 * t),
             ),
-            text_primary: desat(self.text_primary, 0.78),
-            text_secondary: desat(self.text_secondary, 0.72),
-            text_tertiary: desat(self.text_tertiary, 0.68),
+            text_primary: fade_to(self.text_primary, 0.78, !dark_ink),
+            text_secondary: faded_text(self.text_secondary, 0.72, secondary_floor),
+            text_tertiary: faded_text(self.text_tertiary, 0.68, DARK_TEXT_TERTIARY_MIN_ALPHA),
             accent: desat(self.accent, 0.72),
             success: desat(self.success, 0.72),
             warning: desat(self.warning, 0.72),
@@ -565,6 +634,9 @@ impl ThemePalette {
         }
     }
 }
+
+/// 一般主題髮絲邊框的不透明度上限（含動態全玻璃）。
+const MAX_BORDER_ALPHA: f32 = 0.10;
 
 /// 依比例線性混合兩個色彩的 RGB（保留基底的 Alpha）。
 fn mix_rgb(base: ColorRgba, target: ColorRgba, t: f32) -> ColorRgba {
@@ -889,7 +961,7 @@ mod tests {
                 for backdrop in [None, Some(0.1), Some(0.9)] {
                     let pal = base.apply_widget_tone_with_backdrop(mode, tone, backdrop);
                     let b = pal.surface_border;
-                    assert!(b.a <= 0.14 + 1e-6, "{mode:?} {tone:?}: {b:?}");
+                    assert!(b.a <= MAX_BORDER_ALPHA + 1e-6, "{mode:?} {tone:?}: {b:?}");
                     if tone.border == BorderStrength::None {
                         assert!(b.a.abs() < 1e-6 && pal.surface_edge_shadow.a.abs() < 1e-6);
                     }
@@ -967,8 +1039,54 @@ mod tests {
     }
 
     #[test]
+    fn glass_text_stays_legible_over_any_backdrop() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark, ThemeMode::Tinted] {
+            let base = ThemePalette::for_mode(mode);
+            for tone in all_tones().into_iter().filter(|t| !t.is_neutral()) {
+                for step in 0..=20_u8 {
+                    let back = f32::from(step) / 20.0;
+                    let pal = base.apply_widget_tone_with_backdrop(mode, tone, Some(back));
+                    if pal.surface_bg.a >= base.surface_bg.a {
+                        continue;
+                    }
+                    let card = mix_rgb(
+                        ColorRgba::new(back, back, back, 1.0),
+                        pal.surface_bg,
+                        pal.surface_bg.a,
+                    );
+                    let painted = mix_rgb(card, pal.text_primary, pal.text_primary.a);
+                    let ratio = wcag_contrast_ratio(painted, card);
+                    let min = if pal.has_dark_ink() { 4.0 } else { 3.0 };
+                    assert!(ratio >= min, "{mode:?} {tone:?} back={back}: {ratio}");
+                }
+            }
+            // 只改邊框不得讓文字明暗翻轉
+            let border_only = WidgetToneConfig {
+                border: BorderStrength::None,
+                ..WidgetToneConfig::default()
+            };
+            for back in [0.0, 1.0] {
+                let pal = base.apply_widget_tone_with_backdrop(mode, border_only, Some(back));
+                assert_eq!(pal.has_dark_ink(), base.has_dark_ink(), "{mode:?} {back}");
+            }
+        }
+    }
+
+    #[test]
+    fn faded_light_cards_keep_readable_text() {
+        let pal = ThemePalette::for_mode(ThemeMode::Light).apply_sonoma_fade(1.0);
+        let card = ColorRgba {
+            a: 1.0,
+            ..pal.surface_bg
+        };
+        for ink in [pal.text_primary, pal.text_secondary] {
+            let ratio = wcag_contrast_ratio(mix_rgb(card, ink, ink.a), card);
+            assert!(ratio >= 4.5, "{ink:?}: {ratio}");
+        }
+    }
+
+    #[test]
     fn dark_text_tiers_meet_the_design_floor() {
-        use deskkit_common::design::{DARK_TEXT_SECONDARY_MIN_ALPHA, DARK_TEXT_TERTIARY_MIN_ALPHA};
         for mode in [ThemeMode::Dark, ThemeMode::Tinted] {
             let base = ThemePalette::for_mode(mode);
             for pal in all_tones()
@@ -976,8 +1094,13 @@ mod tests {
                 .map(|t| base.apply_widget_tone(mode, t))
                 .chain([base])
             {
-                assert!(pal.text_secondary.a >= DARK_TEXT_SECONDARY_MIN_ALPHA);
-                assert!(pal.text_tertiary.a >= DARK_TEXT_TERTIARY_MIN_ALPHA);
+                for fade in [0.0, 0.5, 1.0] {
+                    let faded = pal.apply_sonoma_fade(fade);
+                    assert!(faded.text_secondary.a >= DARK_TEXT_SECONDARY_MIN_ALPHA);
+                    assert!(faded.text_tertiary.a >= DARK_TEXT_TERTIARY_MIN_ALPHA);
+                    // 主文字仍是最醒目的一級
+                    assert!(faded.text_primary.a > faded.text_secondary.a.min(0.74));
+                }
             }
         }
     }

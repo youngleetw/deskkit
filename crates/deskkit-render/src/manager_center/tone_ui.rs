@@ -24,8 +24,8 @@ use windows_numerics::Vector2;
 
 use super::font_ui;
 pub use super::tone_model::{
-    PREVIEW_ROW_H, SLIDER_ROW_H, SWATCH_DIAMETER, SWATCH_PITCH, SWATCH_ROW_H, ToneSliderKind,
-    ToneTarget, apply_slider_ratio, step_slider, tone_summary_text,
+    ACCENT_SOURCE_LABELS, PREVIEW_ROW_H, SLIDER_ROW_H, SWATCH_DIAMETER, SWATCH_PITCH, SWATCH_ROW_H,
+    ToneSliderKind, ToneTarget, apply_slider_ratio, step_slider, tone_summary_text,
 };
 use super::{
     ButtonKind, CARD_PAD, CONTROL_H, HitId, HitZone, ManagerUiState, PageCtx, ROW_H, ROW_H_CAPTION,
@@ -35,8 +35,15 @@ use crate::RenderError;
 use crate::theme::ThemePalette;
 use crate::typography::FontSystem;
 
-/// 完整色調控制區（色盤、三條著色滑桿、材質、邊框與強調色）的高度。
-const TONE_ROWS_H: f32 = SWATCH_ROW_H + SLIDER_ROW_H * 4.0 + ROW_H * 2.0;
+/// 完整色調控制區（色盤、三條著色滑桿、材質、邊框、強調色來源；自訂強調色時再加一條色相滑桿）的高度。
+fn tone_rows_height(tone: WidgetToneConfig) -> f32 {
+    let accent_slider = if tone.accent_hue_deg.is_some() {
+        SLIDER_ROW_H
+    } else {
+        0.0
+    };
+    SWATCH_ROW_H + SLIDER_ROW_H * 3.0 + ROW_H * 3.0 + accent_slider
+}
 
 /// 滑桿軌道寬度（DIP）：4 DIP 網格的 54 倍。
 const SLIDER_TRACK_W: f32 = 216.0;
@@ -92,10 +99,10 @@ pub unsafe fn paint_global_tone_group(
             return Ok(y + ROW_H_CAPTION);
         }
 
-        let card_h = TONE_ROWS_H + PREVIEW_ROW_H;
+        let tone = ui.widget_tone;
+        let card_h = tone_rows_height(tone) + PREVIEW_ROW_H;
         page.card(y, card_h)?;
 
-        let tone = ui.widget_tone;
         let cy = paint_tone_rows(page, ui, ToneTarget::Global, tone, y)?;
         page.divider(cy)?;
 
@@ -148,8 +155,22 @@ unsafe fn paint_tone_rows(
         )?;
         cy += ROW_H;
         page.divider(cy)?;
-        paint_slider_row(page, ui, target, ToneSliderKind::Accent, tone, cy)?;
-        Ok(cy + SLIDER_ROW_H)
+        paint_option_row(
+            page,
+            ui,
+            target,
+            ToneSliderKind::AccentSource,
+            &ACCENT_SOURCE_LABELS,
+            u8::from(tone.accent_hue_deg.is_some()),
+            cy,
+        )?;
+        cy += ROW_H;
+        if tone.accent_hue_deg.is_some() {
+            page.divider(cy)?;
+            paint_slider_row(page, ui, target, ToneSliderKind::Accent, tone, cy)?;
+            cy += SLIDER_ROW_H;
+        }
+        Ok(cy)
     }
 }
 
@@ -219,7 +240,7 @@ pub unsafe fn paint_widget_appearance_body(
     let tone_section_h = if ui.system_high_contrast {
         ROW_H_CAPTION
     } else if tone_custom {
-        ROW_H + TONE_ROWS_H
+        ROW_H + tone_rows_height(effective_tone)
     } else {
         ROW_H
     };
@@ -772,7 +793,8 @@ unsafe fn paint_slider_row(
     };
     // 填色條用系統強調色（`accent_ui`：經對比守門、對卡片至少 3:1，`FP-23`）；
     // 該列未作用時改用克制淡灰（與拇指 muted 同一套停用語彙）
-    let fill_col = if tone.enabled {
+    // 不透明度與著色與否無關，永遠有作用
+    let fill_col = if tone.enabled || matches!(kind, ToneSliderKind::Opacity) {
         colors.accent_ui
     } else if dark_ui {
         ColorRgba::new(0.58, 0.60, 0.66, 0.45)
@@ -785,12 +807,9 @@ unsafe fn paint_slider_row(
     let hue_idle = matches!(kind, ToneSliderKind::Hue)
         && !(tone.enabled && !tone.is_frost_white() && !tone.is_graphite())
         && !is_hovered;
-    let accent_idle =
-        matches!(kind, ToneSliderKind::Accent) && tone.accent_hue_deg.is_none() && !is_hovered;
     // 整列停用（色相無作用，或未著色時的著色強度）：標籤、圓鈕與讀數一起變淡
-    let row_muted = hue_idle
-        || accent_idle
-        || (matches!(kind, ToneSliderKind::Strength) && !tone.enabled && !is_hovered);
+    let row_muted =
+        hue_idle || (matches!(kind, ToneSliderKind::Strength) && !tone.enabled && !is_hovered);
 
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
@@ -833,21 +852,13 @@ unsafe fn paint_slider_row(
                     HueTrackState::Muted
                 },
             )?,
-            ToneSliderKind::Accent => draw_hue_spectrum_track(
-                ctx,
-                track_rect,
-                track_r,
-                dark_ui,
-                if tone.accent_hue_deg.is_some() {
-                    HueTrackState::Active
-                } else if accent_idle {
-                    HueTrackState::Idle
-                } else {
-                    HueTrackState::Muted
-                },
-            )?,
+            ToneSliderKind::Accent => {
+                draw_hue_spectrum_track(ctx, track_rect, track_r, dark_ui, HueTrackState::Active)?;
+            }
             // 離散選項由 `paint_option_row` 以分段控制繪製，不會走到滑桿列
-            ToneSliderKind::Material | ToneSliderKind::Border => return Ok(()),
+            ToneSliderKind::Material | ToneSliderKind::Border | ToneSliderKind::AccentSource => {
+                return Ok(());
+            }
             ToneSliderKind::Strength => {
                 let rr = D2D1_ROUNDED_RECT {
                     rect: track_rect,

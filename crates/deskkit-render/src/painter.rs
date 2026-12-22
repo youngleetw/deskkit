@@ -2399,9 +2399,10 @@ unsafe fn draw_radial_gauge(
     let radius = ((avail - stroke_w) * 0.5 - 1.0).max(14.0);
     // 圓環內可容納文字的寬度與基準字級（支援小工具指定，預設約直徑 22%，FP-162）
     let inner_width = (2.0 * (radius - stroke_w * 0.5) - 10.0).max(16.0);
-    let value_font = value_font_size
-        .filter(|s| s.is_finite())
-        .map_or_else(|| (avail * 0.22).clamp(13.0, 42.0), |s| s.clamp(11.0, 56.0));
+    let value_font = value_font_size.filter(|s| s.is_finite()).map_or_else(
+        || (avail * 0.22).clamp(13.0, 42.0),
+        |s| s.clamp(deskkit_common::design::FONT_CAPTION_MIN_DIP, 56.0),
+    );
     let cx = primitive.x + primitive.width * 0.5;
     let cy = primitive.y + (primitive.height - label_band) * 0.5;
 
@@ -2476,13 +2477,8 @@ unsafe fn draw_radial_gauge(
         if let Some(icon_name) = val_icon {
             if val_text.is_empty() {
                 // 圓環中央只放圖示時約佔環內徑 40%（Apple「電池」小工具的比例）：一眼認得出裝置，又不撐滿環內。
-                // Quiet Glass：環內裝置圖示為純白實心剪影 rgba(255,255,255,0.9)，不隨圓環語意色染；
-                // 高對比模式改用系統前景色維持對比。
-                let icon_color = if palette.high_contrast {
-                    palette.text_primary
-                } else {
-                    ColorRgba::new(1.0, 1.0, 1.0, 0.9)
-                };
+                // 環內裝置圖示與主文字同色，不隨圓環語意色染：深淺色卡面、高對比與淡化狀態都維持對比。
+                let icon_color = palette.text_primary;
                 let isz = (radius * 0.76).clamp(16.0, 36.0);
                 draw_vector_icon_on(
                     ctx,
@@ -3883,6 +3879,26 @@ fn text_width_with(
     }
 }
 
+/// 圓環數值的字級：超過可用寬度時等比縮小（取整數字級），但不低於輔助標註下限。
+fn gauge_value_font(
+    gpu: &SharedGpuDevice,
+    resources: &PaintResourceCache,
+    content: &str,
+    base_font: f32,
+    inner_width: f32,
+) -> f32 {
+    let w = text_width(gpu, resources, content, base_font, GAUGE_VALUE_WEIGHT, true);
+    let font = if w > inner_width {
+        (base_font * inner_width / w).floor()
+    } else {
+        base_font
+    };
+    font.max(deskkit_common::design::FONT_CAPTION_MIN_DIP)
+}
+
+/// 圓環數值字重：與卡片其他資料型主數字統一（FP-162）。
+const GAUGE_VALUE_WEIGHT: u16 = 540;
+
 /// 於圓環中心繪製數值：先量測再等比縮字；仍放不下且含單位時拆成「數值 / 單位」兩行，永不裁切。
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_gauge_value(
@@ -3896,18 +3912,7 @@ unsafe fn draw_gauge_value(
     base_font: f32,
     palette: &ThemePalette,
 ) -> Result<(), RenderError> {
-    const MIN_FONT: f32 = 11.0;
-    // 與卡片其他資料型主數字統一採 540 字重（FP-162）
-    let weight = 540_u16;
-    let fit = |content: &str, font: f32| {
-        let w = text_width(gpu, resources, content, font, weight, true);
-        if w > inner_width {
-            (font * inner_width / w).floor()
-        } else {
-            font
-        }
-    };
-    let single = fit(text, base_font);
+    let weight = GAUGE_VALUE_WEIGHT;
     // 「數值 單位」一律拆成大字數值（約直徑 22%、540 字重）+ 小字單位（11.5 DIP 次要色），同一排圓環版式一致
     let split = text
         .rsplit_once(' ')
@@ -3915,7 +3920,7 @@ unsafe fn draw_gauge_value(
     // SAFETY: 呼叫端確保位於有效 `BeginDraw`/`EndDraw` 區間。
     unsafe {
         if let Some((number, unit)) = split {
-            let number_font = fit(number, base_font).max(MIN_FONT);
+            let number_font = gauge_value_font(gpu, resources, number, base_font, inner_width);
             let unit_font = (number_font * 0.48).clamp(11.5, 13.0);
             let top = cy - f32::midpoint(number_font * 1.2, unit_font * 1.25);
             draw_text(
@@ -3955,7 +3960,7 @@ unsafe fn draw_gauge_value(
                 1,
             )
         } else {
-            let font = single.max(MIN_FONT);
+            let font = gauge_value_font(gpu, resources, text, base_font, inner_width);
             draw_text(
                 ctx,
                 gpu,
@@ -5065,6 +5070,38 @@ mod tests {
         assert!(bytes.len() > 100);
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn shrunken_gauge_values_stay_inside_the_ring() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP GPU device");
+        let renderer = OffscreenRenderer::new(&gpu);
+        // 版面引擎保證圓環至少 64 DIP；扣掉標籤列後最小可用直徑為 46 DIP
+        for avail in [46.0_f32, 56.0, 64.0, 90.0] {
+            let stroke_w = (avail * 0.092).clamp(5.0, 12.0);
+            let hole = 2.0 * ((avail - stroke_w) * 0.5 - 1.0 - stroke_w * 0.5);
+            let inner_width = hole - 10.0;
+            for base in [11.5, 13.0, 24.0] {
+                for text in ["7%", "42%", "100%", "25:00", "—"] {
+                    let font = gauge_value_font(&gpu, &renderer.resources, text, base, inner_width);
+                    assert!(font >= deskkit_common::design::FONT_CAPTION_MIN_DIP);
+                    let w = text_width(
+                        &gpu,
+                        &renderer.resources,
+                        text,
+                        font,
+                        GAUGE_VALUE_WEIGHT,
+                        true,
+                    );
+                    // 文字框的對角線必須落在圓環內圈，數字才不會碰到筆畫
+                    let diagonal = w.hypot(font * 0.72);
+                    assert!(
+                        diagonal <= hole,
+                        "{avail} {text} @{font}: {diagonal} > {hole}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

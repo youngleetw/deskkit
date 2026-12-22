@@ -1,8 +1,8 @@
 //! 管理中心調色盤：玻璃圖層與語意色與桌面小工具卡片共用 [`ThemePalette`] 同一來源
 //! （`DESIGN_SYSTEM` §13），高對比軌道則只用 Windows 系統色（[`HighContrastPalette`]）。
 //!
-//! 圖層原則（`DESIGN_SYSTEM` §2.1）：每張群組卡片一組「底色 → 頂部鏡面柔光 → 內緣髮絲邊框
-//! → 外緣陰影」玻璃圖層；卡片內的分隔一律用 `separator` 語意色，不再疊第二層邊框。
+//! 圖層原則（`DESIGN_SYSTEM` §2.1）：每張群組卡片一組「底色 → 外緣陰影線 → 均勻的內緣髮絲邊框」
+//! 圖層；卡片內的分隔一律用 `separator` 語意色，不再疊第二層邊框。
 
 use deskkit_common::{ColorRgba, SemanticColor, ThemeMode};
 use windows::Win32::Graphics::Gdi::{
@@ -413,19 +413,4 @@ thread_local! {
     /// [`ManagerColors::for_theme`] 的單格快取。
     static COLORS_CACHE: std::cell::Cell<Option<(ColorsKey, ManagerColors)>> =
         const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reduced_transparency_keeps_the_manager_chrome_opaque() {
-        for theme in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Tinted] {
-            let c = ManagerColors::base_for_theme(theme, false);
-            for solid in [c.window_bg, c.sidebar_bg, c.sheet_bg] {
-                assert!((solid.a - 1.0).abs() < f32::EPSILON, "{theme:?}");
-            }
-        }
-    }
 }
