@@ -508,10 +508,30 @@ pub struct StyleProps {
     pub flex_basis_zero: bool,
 }
 
-/// 節點寬度屬性的上限 (DIP)：遠大於最寬的卡片，只用來擋下會讓排版溢位的極端值。
+/// 節點寬度、間距與內距的上限 (DIP)：遠大於最寬的卡片，只用來擋下會讓排版溢位的極端值。
 pub const MAX_STYLE_WIDTH_DIP: f32 = 4096.0;
 
+/// `flex_grow` 的上限：官方小工具用到 1000（把留白全部推給 `Spacer`），只擋下極端值。
+pub const MAX_STYLE_FLEX_GROW: f32 = 1_000_000.0;
+
 impl StyleProps {
+    /// 清理全部數值欄位：`gap`、`padding`、`flex_grow` 的非有限值與負值歸零並夾到上限，
+    /// 寬度屬性同 [`Self::with_sanitized_widths`]。合法的樣式原樣回傳。
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        let clean = |v: f32, max: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, max)
+            } else {
+                0.0
+            }
+        };
+        self.gap = clean(self.gap, MAX_STYLE_WIDTH_DIP);
+        self.padding = clean(self.padding, MAX_STYLE_WIDTH_DIP);
+        self.flex_grow = clean(self.flex_grow, MAX_STYLE_FLEX_GROW);
+        self.with_sanitized_widths()
+    }
+
     /// 清理寬度屬性：非有限值或負值視為未指定、過大值夾到 [`MAX_STYLE_WIDTH_DIP`]；
     /// 最大值小於最小值時以最小值為準，固定寬度再夾入兩者之間。其他欄位不變。
     #[must_use]
@@ -993,6 +1013,28 @@ pub enum UiNode {
         #[serde(default = "default_accent_color")]
         color: SemanticColor,
     },
+    /// 帶寬度屬性的節點（由 [`UiNode::with_width`]、[`UiNode::with_width_range`] 或
+    /// [`UiNode::with_flex_share`] 建立）；扁平化後不會多出一層節點
+    Sized {
+        /// 被包住的節點
+        node: Box<UiNode>,
+        /// 寬度屬性
+        width: NodeWidth,
+    },
+}
+
+/// 樹狀節點的寬度屬性（未指定的欄位沿用節點種類的預設排版）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NodeWidth {
+    /// 固定寬度 (DIP)，對應 [`StyleProps::width_dip`]
+    pub fixed_dip: Option<f32>,
+    /// 最小寬度 (DIP)，對應 [`StyleProps::min_width_dip`]
+    pub min_dip: Option<f32>,
+    /// 最大寬度 (DIP)，對應 [`StyleProps::max_width_dip`]
+    pub max_dip: Option<f32>,
+    /// 橫列中只依此比例分配寬度，對應 `flex_grow` 加上 [`StyleProps::flex_basis_zero`]
+    pub flex_share: Option<f32>,
 }
 
 const fn default_warning_color() -> SemanticColor {
@@ -1038,12 +1080,12 @@ impl UiNode {
         }
     }
 
-    /// 建立第三層輔助標註文字節點（Quiet Glass `Tertiary` 語意色，字級 `11.0`、字重 `400`、超寬省略）。
+    /// 建立第三層輔助標註文字節點（Quiet Glass `Tertiary` 語意色，字級為輔助標註下限、字重 `400`、超寬省略）。
     #[must_use]
     pub fn tertiary_caption(content: impl Into<String>) -> Self {
         Self::Text {
             content: content.into(),
-            size: 11.0,
+            size: FONT_CAPTION_MIN_DIP,
             weight: 400,
             color: SemanticColor::Tertiary,
             tabular_nums: false,
@@ -1127,10 +1169,56 @@ impl UiNode {
         }
     }
 
+    /// 鎖定寬度 (DIP)：位於 `HStack` 時不伸展也不收縮，內容再長再短欄寬都不變。
+    ///
+    /// 對 `Spacer`、`Divider` 與最外層節點無效。
+    #[must_use]
+    pub fn with_width(self, width_dip: f32) -> Self {
+        self.map_width(|w| w.fixed_dip = Some(width_dip))
+    }
+
+    /// 限制寬度範圍 (DIP)；`None` 表示該側不限制。對 `Spacer`、`Divider` 與最外層節點無效。
+    #[must_use]
+    pub fn with_width_range(self, min_dip: Option<f32>, max_dip: Option<f32>) -> Self {
+        self.map_width(|w| {
+            w.min_dip = min_dip;
+            w.max_dip = max_dip;
+        })
+    }
+
+    /// 位於 `HStack` 時只依 `share` 的比例分配寬度，不看內容長度（`share` 須大於 0）。
+    ///
+    /// 對 `Spacer`、`Divider` 與最外層節點無效。
+    #[must_use]
+    pub fn with_flex_share(self, share: f32) -> Self {
+        self.map_width(|w| w.flex_share = Some(share))
+    }
+
+    /// 修改寬度屬性；已經包過一層時直接改那一層。
+    fn map_width(self, edit: impl FnOnce(&mut NodeWidth)) -> Self {
+        let (node, mut width) = match self {
+            Self::Sized { node, width } => (node, width),
+            other => (Box::new(other), NodeWidth::default()),
+        };
+        edit(&mut width);
+        Self::Sized { node, width }
+    }
+
+    /// 讓其他 `with_*` 建構子作用在被 [`UiNode::Sized`] 包住的節點上。
+    fn map_sized(node: Self, width: NodeWidth, edit: impl FnOnce(Self) -> Self) -> Self {
+        Self::Sized {
+            node: Box::new(edit(node)),
+            width,
+        }
+    }
+
     /// 指定圓環或弧形儀表中央主數字的字級 (DIP)。
     #[must_use]
     pub fn with_value_font_size(self, size: f32) -> Self {
         match self {
+            Self::Sized { node, width } => {
+                Self::map_sized(*node, width, |n| n.with_value_font_size(size))
+            }
             Self::RingGauge {
                 label,
                 ratio,
@@ -1195,6 +1283,9 @@ impl UiNode {
     #[must_use]
     pub fn with_stroke_width(self, width: f32) -> Self {
         match self {
+            Self::Sized { node, width: size } => {
+                Self::map_sized(*node, size, |n| n.with_stroke_width(width))
+            }
             Self::RingGauge {
                 label,
                 ratio,
@@ -1259,6 +1350,9 @@ impl UiNode {
     #[must_use]
     pub fn with_grid_lines(self, grid_lines: u8) -> Self {
         match self {
+            Self::Sized { node, width } => {
+                Self::map_sized(*node, width, |n| n.with_grid_lines(grid_lines))
+            }
             Self::Sparkline {
                 points,
                 secondary,
@@ -1286,6 +1380,9 @@ impl UiNode {
     #[must_use]
     pub fn with_size_hint(self, height_dip: f32) -> Self {
         match self {
+            Self::Sized { node, width } => {
+                Self::map_sized(*node, width, |n| n.with_size_hint(height_dip))
+            }
             Self::Button {
                 action_id,
                 label,
@@ -1318,6 +1415,21 @@ impl UiNode {
     fn flatten_into(&self, parent: Option<u32>, out: &mut Vec<FlatUiNode>) {
         let id = u32::try_from(out.len()).unwrap_or(u32::MAX);
         match self {
+            Self::Sized { node, width } => {
+                let index = out.len();
+                node.flatten_into(parent, out);
+                // 被包住的節點就是剛推入的第一個，子節點排在它後面
+                if let Some(flat) = out.get_mut(index) {
+                    let style = &mut flat.style;
+                    style.width_dip = width.fixed_dip;
+                    style.min_width_dip = width.min_dip;
+                    style.max_width_dip = width.max_dip;
+                    if let Some(share) = width.flex_share {
+                        style.flex_grow = share;
+                        style.flex_basis_zero = true;
+                    }
+                }
+            }
             Self::VStack {
                 gap,
                 padding,
@@ -3454,6 +3566,84 @@ preferred_interval_ms = 1000
     }
 
     #[test]
+    fn sanitized_style_keeps_valid_values_and_clears_bad_ones() {
+        let valid = StyleProps {
+            gap: 12.0,
+            padding: 18.0,
+            flex_grow: 1_000.0,
+            width_dip: Some(124.0),
+            ..StyleProps::default()
+        };
+        assert_eq!(valid.sanitized(), valid);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -3.0] {
+            let s = StyleProps {
+                gap: bad,
+                padding: bad,
+                flex_grow: bad,
+                width_dip: Some(bad),
+                ..StyleProps::default()
+            };
+            assert_eq!(s.sanitized(), StyleProps::default(), "{bad}");
+        }
+        let huge = StyleProps {
+            gap: f32::MAX,
+            padding: f32::MAX,
+            flex_grow: f32::MAX,
+            ..StyleProps::default()
+        }
+        .sanitized();
+        assert_eq!(
+            (huge.gap, huge.padding, huge.flex_grow),
+            (
+                MAX_STYLE_WIDTH_DIP,
+                MAX_STYLE_WIDTH_DIP,
+                MAX_STYLE_FLEX_GROW
+            )
+        );
+    }
+
+    #[test]
+    fn tree_nodes_carry_width_props_without_an_extra_flat_node() {
+        let tree = |speed: UiNode, chart: UiNode| UiNode::HStack {
+            gap: 12.0,
+            padding: 16.0,
+            children: vec![speed, chart],
+        };
+        let column = |text: &str| UiNode::VStack {
+            gap: 4.0,
+            padding: 0.0,
+            children: vec![UiNode::text(text, 28.0, true)],
+        };
+        let spark = UiNode::Sparkline {
+            points: vec![1.0, 2.0],
+            secondary: None,
+            auto_scale: true,
+            color: SemanticColor::Accent,
+        };
+        let plain = tree(column("0 KB/s"), spark.clone().with_grid_lines(2)).to_flat_nodes();
+        // 其他建構子套在寬度屬性之後也有效
+        let sized = tree(
+            column("0 KB/s")
+                .with_width(124.0)
+                .with_width_range(Some(80.0), None),
+            spark.with_flex_share(2.0).with_grid_lines(2),
+        );
+        let flat = sized.to_flat_nodes();
+        assert_eq!(flat.len(), plain.len());
+        assert_eq!(flat[1].style.width_dip, Some(124.0));
+        assert_eq!(flat[1].style.min_width_dip, Some(80.0));
+        assert!((flat[3].style.flex_grow - 2.0).abs() < f32::EPSILON);
+        assert!(flat[3].style.flex_basis_zero);
+        // 除了寬度屬性，其餘與未包裝時完全相同（id、父子關係、內容）
+        let mut stripped = flat;
+        stripped[1].style = plain[1].style;
+        stripped[3].style = plain[3].style;
+        assert_eq!(stripped, plain);
+        let json = sized.to_json().expect("json");
+        assert_eq!(UiNode::from_json(&json).expect("round trip"), sized);
+    }
+
+    #[test]
     fn style_props_saved_without_width_fields_still_deserialize() {
         let raw =
             r#"{"gap":4.0,"padding":0.0,"flex_grow":1.0,"align":"stretch","justify":"start"}"#;
@@ -3514,7 +3704,7 @@ preferred_interval_ms = 1000
             caption,
             UiNode::Text {
                 content: "已更新於 1 分鐘前".to_string(),
-                size: 11.0,
+                size: FONT_CAPTION_MIN_DIP,
                 weight: 400,
                 color: SemanticColor::Tertiary,
                 tabular_nums: false,
@@ -3527,7 +3717,7 @@ preferred_interval_ms = 1000
             flat_caption[0].kind,
             FlatNodeKind::Text {
                 content: "已更新於 1 分鐘前".to_string(),
-                size: 11.0,
+                size: FONT_CAPTION_MIN_DIP,
                 weight: 400,
                 color: SemanticColor::Tertiary,
                 tabular_nums: false,

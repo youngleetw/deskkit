@@ -1983,8 +1983,8 @@ fn from_wit_color(c: wit_types::SemanticColor) -> SemanticColor {
     }
 }
 
-/// 轉換小工具送來的排版樣式。小工具是不受信任的輸入：寬度屬性的 NaN、負值、無限大與
-/// 上下限顛倒在這裡就清掉。
+/// 轉換小工具送來的排版樣式。小工具是不受信任的輸入：NaN、負值、無限大、
+/// 極端大值與寬度上下限顛倒在這裡就清掉。
 fn from_wit_style(style: wit_types::StyleProps) -> StyleProps {
     StyleProps {
         gap: style.gap,
@@ -2007,7 +2007,7 @@ fn from_wit_style(style: wit_types::StyleProps) -> StyleProps {
         max_width_dip: style.max_width_dip,
         flex_basis_zero: style.flex_basis_zero,
     }
-    .with_sanitized_widths()
+    .sanitized()
 }
 
 fn from_wit_node(n: wit_types::UiNode) -> FlatUiNode {
@@ -2126,15 +2126,15 @@ mod tests {
 
     #[test]
     fn guest_style_widths_cross_the_bridge_and_are_sanitized() {
-        let bridge = |width, min, max| {
+        let bridge = |gap, width, min, max| {
             from_wit_node(wit_types::UiNode {
                 id: 1,
                 parent: Some(0),
                 kind: wit_types::NodeKind::Vstack,
                 style: wit_types::StyleProps {
-                    gap: 0.0,
-                    padding: 0.0,
-                    flex_grow: 1.0,
+                    gap,
+                    padding: gap,
+                    flex_grow: gap,
                     align: wit_types::AlignMode::Stretch,
                     justify: wit_types::JustifyMode::Start,
                     width_dip: width,
@@ -2146,19 +2146,23 @@ mod tests {
             })
             .style
         };
-        let ok = bridge(Some(124.0), Some(80.0), Some(200.0));
+        let ok = bridge(8.0, Some(124.0), Some(80.0), Some(200.0));
         assert_eq!(
             (ok.width_dip, ok.min_width_dip, ok.max_width_dip),
             (Some(124.0), Some(80.0), Some(200.0))
         );
         assert!(ok.flex_basis_zero);
-        let bad = bridge(Some(f32::NAN), Some(-4.0), Some(f32::INFINITY));
+        assert_eq!((ok.gap, ok.padding, ok.flex_grow), (8.0, 8.0, 8.0));
+        let bad = bridge(f32::NAN, Some(f32::NAN), Some(-4.0), Some(f32::INFINITY));
         assert_eq!(
             (bad.width_dip, bad.min_width_dip, bad.max_width_dip),
             (None, None, None)
         );
-        let crossed = bridge(None, Some(100.0), Some(50.0));
+        let crossed = bridge(-1.0, None, Some(100.0), Some(50.0));
         assert_eq!(crossed.max_width_dip, Some(100.0));
+        for s in [bad, crossed] {
+            assert_eq!((s.gap, s.padding, s.flex_grow), (0.0, 0.0, 0.0));
+        }
     }
 
     #[test]

@@ -9003,6 +9003,156 @@ fn audit_manager_text_scale(opts: &CliOptions, monitors: &[MonitorDescriptor]) {
     }
 }
 
+/// 字級過小（`TextTooSmall`）與走勢圖抖動（`WidthDrift`）是否讓 `--audit-layout` 失敗。
+///
+/// 舊版小工具還有這兩類問題，目前只列出與計數；小工具全部整併改版後改為 `true`。
+const AUDIT_FAILS_ON_SMALL_TEXT_AND_CHART_DRIFT: bool = false;
+
+/// 走勢圖抖動稽核用的遙測：`busy` 為 `false` 時所有即時數值都很短（例如 0 B/s），
+/// 為 `true` 時都很長（例如 1.85 GB/s、100%）。名稱、容量等不會即時變動的內容維持示意資料。
+fn drift_probe_telemetry(
+    batch: &MaskedTelemetryBatch,
+    perf: &deskkit_common::PerformanceBatch,
+    busy: bool,
+) -> (MaskedTelemetryBatch, deskkit_common::PerformanceBatch) {
+    let (mut batch, mut perf) = (batch.clone(), perf.clone());
+    let pct = if busy { 100.0 } else { 0.0 };
+    let (fast, slow) = if busy {
+        (1_986_422_374, 1_073_636_966)
+    } else {
+        (0, 0)
+    };
+    let part = |total: u64| if busy { total } else { total / 100 };
+    if let Some(c) = &mut batch.cpu {
+        c.total_utility_pct = pct;
+        c.frequency_mhz = if busy { 5_250 } else { 800 };
+    }
+    if let Some(m) = &mut batch.memory {
+        m.used_pct = pct;
+        m.used_bytes = part(m.total_bytes);
+        m.available_bytes = m.total_bytes - m.used_bytes;
+    }
+    if let Some(n) = &mut batch.network {
+        n.rx_bytes_per_sec = fast;
+        n.tx_bytes_per_sec = slow;
+        n.latency_ms = Some(if busy { 1_250.0 } else { 1.0 });
+    }
+    if let Some(g) = &mut batch.gpu {
+        g.utilization_pct = pct;
+        g.vram_used_bytes = part(g.vram_total_bytes);
+    }
+    if let Some(cores) = &mut perf.cpu_cores {
+        for core in &mut cores.cores {
+            core.utility_pct = pct;
+            core.frequency_mhz = if busy { 5_250 } else { 800 };
+        }
+    }
+    if let Some(io) = &mut perf.disk_io {
+        for dev in &mut io.devices {
+            dev.read_bytes_per_sec = fast;
+            dev.write_bytes_per_sec = slow;
+            dev.active_pct = pct;
+        }
+    }
+    if let Some(g) = &mut perf.gpu_detail {
+        for engine in &mut g.engines {
+            engine.utilization_pct = pct;
+        }
+        g.dedicated_used_bytes = part(g.dedicated_total_bytes);
+        g.shared_used_bytes = part(g.shared_total_bytes);
+        g.temperature_c = Some(if busy { 105.0 } else { 9.0 });
+    }
+    if let Some(m) = &mut perf.memory_detail {
+        m.committed_bytes = part(m.commit_limit_bytes);
+        m.cached_bytes = part(m.commit_limit_bytes);
+    }
+    for zone in perf.thermal_zones.iter_mut().flatten() {
+        zone.celsius = if busy { 105.0 } else { 9.0 };
+    }
+    (batch, perf)
+}
+
+/// 股票小工具的抖動稽核報價：代號與筆數相同，只有價格長短不同。
+const fn drift_probe_quotes(busy: bool) -> &'static str {
+    if busy {
+        "stocks_live_state = 1|1796901472|480;2330|台積電|TWD|12110.55|10115.25|1796884200|10115,11200,12110;0050|元大台灣50|TWD|10091.15|11090.45|1796884200|11090,10500,10091;AAPL|Apple Inc.|USD|13352.27|11354.05|1796850001|11354,12000,13352;NVDA|NVIDIA Corporation|USD|10132.82|12129.86|1796850001|12129,11000,10132;^TWII|加權指數|TWD|138880.12|118633.29|1796880780|118633,125000,138880"
+    } else {
+        "stocks_live_state = 1|1796901472|480;2330|台積電|TWD|2|2|1796884200|2,2,2;0050|元大台灣50|TWD|1|1|1796884200|1,1,1;AAPL|Apple Inc.|USD|3|3|1796850001|3,3,3;NVDA|NVIDIA Corporation|USD|4|4|1796850001|4,4,4;^TWII|加權指數|TWD|5|5|1796880780|5,5,5"
+    }
+}
+
+/// 稽核單一套件的走勢圖是否隨數值長短移動：同一樣式與尺寸分別以短數值、長數值各繪製一次再比較。
+/// 回傳（比較過的含走勢圖版面數，會抖動的版面數）。
+///
+/// 使用獨立的沙盒，極端數值不會混入主稽核的歷史曲線與 PNG。文字寬度以估算量測器計算。
+#[allow(clippy::too_many_arguments)]
+fn audit_chart_drift(
+    wasm_host: &WasmComponentHost,
+    pkg: &InstalledWidgetPackage,
+    configs_dir: &Path,
+    styles: &[(String, BTreeMap<String, String>)],
+    batch: &MaskedTelemetryBatch,
+    perf: &deskkit_common::PerformanceBatch,
+    now_ms: u64,
+) -> Result<(usize, usize)> {
+    let (mut sandbox, _) = load_package_sandbox(wasm_host, pkg, pkg.id(), configs_dir)?;
+    let (mut checked, mut drifting) = (0usize, 0usize);
+    for (style_name, style_config) in styles {
+        sandbox.on_config_changed(&serialize_config_kv(style_config))?;
+        feed_preview_samples(&mut sandbox, pkg, batch, perf, now_ms, false);
+        let mut frames: Vec<Vec<Vec<DrawPrimitive>>> =
+            vec![Vec::new(); pkg.manifest.widget.sizes.len()];
+        for busy in [false, true] {
+            let (probe, probe_perf) = drift_probe_telemetry(batch, perf, busy);
+            if pkg.id() == "com.deskkit.stocks" {
+                sandbox.on_config_changed(drift_probe_quotes(busy))?;
+            }
+            sandbox.on_telemetry_with_performance(&probe, &probe_perf)?;
+            sandbox.on_wakeup(now_ms)?;
+            for (size, frames) in pkg.manifest.widget.sizes.iter().zip(&mut frames) {
+                let (w_dip, h_dip) = size.dip_dimensions();
+                let (nodes, _) = sandbox.on_render(ComponentFrameContext {
+                    size: *size,
+                    width_dip: w_dip,
+                    height_dip: h_dip,
+                    dpi_scale: 1.0,
+                    theme: ThemeMode::Dark,
+                    accent_rgba: 0x0A84_FFFF,
+                    timestamp_ms: now_ms,
+                })?;
+                frames.push(compute_layout_flat(
+                    &nodes,
+                    w_dip,
+                    h_dip,
+                    &ApproxTextMeasurer,
+                )?);
+            }
+        }
+        for (size, frames) in pkg.manifest.widget.sizes.iter().zip(&frames) {
+            if !frames
+                .iter()
+                .flatten()
+                .any(|p| matches!(p.kind, PrimitiveKind::Sparkline { .. }))
+            {
+                continue;
+            }
+            checked += 1;
+            let issues = deskkit_render::layout::audit_sparkline_width_invariance(frames);
+            drifting += usize::from(!issues.is_empty());
+            let (cols, rows) = size.grid_span();
+            for issue in issues {
+                println!(
+                    "[AUDIT] 抖動 {} {cols}x{rows} [{style_name}] {:?}: {}",
+                    pkg.id(),
+                    issue.kind,
+                    issue.detail
+                );
+            }
+        }
+    }
+    Ok((checked, drifting))
+}
+
 /// `--audit-layout`：回報目前顯示器的適配結果，並以實際文字量測稽核所有小工具 × 尺寸 × 樣式。
 ///
 /// 小工具版面以 DIP 計算、與解析度無關；卡片像素尺寸 = DIP × 有效縮放比。因此「內容是否放得下」
@@ -9083,6 +9233,7 @@ fn run_layout_audit(
     }
 
     let (mut cases, mut broken, mut truncated, mut squeezed) = (0usize, 0usize, 0usize, 0usize);
+    let (mut small_text, mut charts, mut drifting) = (0usize, 0usize, 0usize);
     for pkg in registry.all() {
         let (mut sandbox, base_config) =
             load_package_sandbox(&wasm_host, pkg, pkg.id(), &configs_dir)?;
@@ -9147,7 +9298,14 @@ fn run_layout_audit(
                     cases += 1;
                     let font_tag = audit_font.map_or_else(String::new, |f| format!(" [字型 {f}]"));
                     for issue in offscreen.audit_layout(&gpu, &nodes, w_dip, h_dip, audit_font)? {
-                        let tag = if issue.kind.is_breakage() {
+                        let tag = if issue.kind == deskkit_render::LayoutIssueKind::TextTooSmall {
+                            // 字級與字型無關，只在預設字型計一次
+                            if audit_font.is_some() {
+                                continue;
+                            }
+                            small_text += 1;
+                            "字小"
+                        } else if issue.kind.is_breakage() {
                             broken += 1;
                             "跑版"
                         } else if matches!(
@@ -9213,10 +9371,30 @@ fn run_layout_audit(
                 }
             }
         }
+        let (pkg_charts, pkg_drifting) = audit_chart_drift(
+            &wasm_host,
+            pkg,
+            &configs_dir,
+            &styles,
+            &live_batch,
+            &preview_performance,
+            now_ms,
+        )?;
+        charts += pkg_charts;
+        drifting += pkg_drifting;
     }
     println!(
         "[AUDIT] 已稽核 {cases} 個版面（{} 個套件 × 支援尺寸 × 樣式，示意資料）：跑版 {broken} 處，內容偏緊 {squeezed} 處，省略號截斷 {truncated} 處",
         registry.len()
+    );
+    println!(
+        "[AUDIT] 字級低於 {:.1} DIP {small_text} 處；含走勢圖的版面 {charts} 個，其中 {drifting} 個的圖寬會隨數值長短改變{}",
+        deskkit_common::FONT_CAPTION_MIN_DIP,
+        if AUDIT_FAILS_ON_SMALL_TEXT_AND_CHART_DRIFT {
+            ""
+        } else {
+            "（僅提示，不影響結果）"
+        }
     );
     let hc_issues = deskkit_render::verify_high_contrast_palettes();
     if hc_issues.is_empty() {
@@ -9229,6 +9407,9 @@ fn run_layout_audit(
     }
     if broken > 0 {
         bail!("版面稽核發現 {broken} 處跑版");
+    }
+    if AUDIT_FAILS_ON_SMALL_TEXT_AND_CHART_DRIFT && small_text + drifting > 0 {
+        bail!("版面稽核發現 {small_text} 處字級過小、{drifting} 個版面的走勢圖會抖動");
     }
     Ok(())
 }

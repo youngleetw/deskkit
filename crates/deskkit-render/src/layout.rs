@@ -6,7 +6,8 @@ use std::collections::HashMap;
 
 use deskkit_common::tile_icon::TileIcon;
 use deskkit_common::{
-    AlignMode, FlatNodeKind, FlatUiNode, JustifyMode, SemanticColor, StyleProps, UiNode,
+    AlignMode, FONT_CAPTION_MIN_DIP, FlatNodeKind, FlatUiNode, JustifyMode, SemanticColor,
+    StyleProps, UiNode,
 };
 use taffy::prelude::*;
 
@@ -534,8 +535,10 @@ impl LayoutEngine {
         let root_index = root_idx
             .ok_or_else(|| RenderError::Layout("flat UI node list has no root node".into()))?;
 
+        let charts = chart_containers(nodes);
         let root_id = self.build_flat_subtree(
             nodes,
+            &charts,
             root_index,
             &children_by_parent,
             true,
@@ -567,6 +570,7 @@ impl LayoutEngine {
     fn build_flat_subtree(
         &mut self,
         nodes: &[FlatUiNode],
+        charts: &[bool],
         idx: usize,
         children_by_parent: &HashMap<u32, Vec<usize>>,
         is_root: bool,
@@ -592,6 +596,7 @@ impl LayoutEngine {
                 for &ci in child_indices {
                     child_ids.push(self.build_flat_subtree(
                         nodes,
+                        charts,
                         ci,
                         children_by_parent,
                         false,
@@ -604,7 +609,8 @@ impl LayoutEngine {
                     align_items: Some(map_align(node.style.align)),
                     justify_content: Some(map_justify(node.style.justify)),
                     flex_grow: if is_root { 0.0 } else { node.style.flex_grow },
-                    align_self: (slot == ParentSlot::EqualColumn).then_some(AlignSelf::Stretch),
+                    align_self: matches!(slot, ParentSlot::EqualColumn { .. })
+                        .then_some(AlignSelf::Stretch),
                     // 橫列中的欄位允許收縮至零寬，內容過寬時由文字省略吸收而非溢出卡片
                     min_size: Size {
                         width: if in_row { length(0.0_f32) } else { auto() },
@@ -642,7 +648,9 @@ impl LayoutEngine {
                             FlatNodeKind::VStack | FlatNodeKind::Divider { vertical: true }
                         )
                     }) {
-                    ParentSlot::EqualColumn
+                    ParentSlot::EqualColumn {
+                        has_chart: charts[idx],
+                    }
                 } else {
                     ParentSlot::Row
                 };
@@ -650,6 +658,7 @@ impl LayoutEngine {
                 for &ci in child_indices {
                     child_ids.push(self.build_flat_subtree(
                         nodes,
+                        charts,
                         ci,
                         children_by_parent,
                         false,
@@ -712,6 +721,7 @@ impl LayoutEngine {
                 for &ci in child_indices {
                     child_ids.push(self.build_flat_subtree(
                         nodes,
+                        charts,
                         ci,
                         children_by_parent,
                         false,
@@ -1336,8 +1346,10 @@ fn tile_button_style(tile: &TileIcon, in_row: bool) -> Style {
 
 /// 套用節點的寬度屬性（`width_dip`／`min_width_dip`／`max_width_dip`／`flex_basis_zero`）。
 ///
-/// 全部未指定時樣式不變，唯一例外是多欄橫列中會伸展的欄：基準寬度固定為 0，欄寬只由
-/// `flex_grow` 決定，欄內數值從「0 KB/s」變成「1,024 MB/s」時相鄰的走勢圖不會跟著變寬變窄。
+/// 全部未指定時樣式不變，唯一例外是「含走勢圖的多欄橫列」中會伸展的欄：基準寬度固定為 0，
+/// 欄寬只由 `flex_grow` 決定，數值從「0 KB/s」變成「1,024 MB/s」時走勢圖不會跟著變寬變窄。
+/// 沒有走勢圖的多欄橫列維持依內容分配（一律歸零會讓文字較長的欄被截斷），需要時以
+/// `flex_basis_zero` 指定。
 fn apply_width_props(mut style: Style, props: &StyleProps, slot: ParentSlot) -> Style {
     // 原生直連的小工具不經過沙盒邊界的清理，這裡再清一次
     let props = props.with_sanitized_widths();
@@ -1360,7 +1372,7 @@ fn apply_width_props(mut style: Style, props: &StyleProps, slot: ParentSlot) -> 
         return style;
     }
     // 直欄的主軸是高度，基準歸零只對橫列有意義
-    if in_row && (props.flex_basis_zero || slot == ParentSlot::EqualColumn) {
+    if in_row && (props.flex_basis_zero || slot == (ParentSlot::EqualColumn { has_chart: true })) {
         if props.flex_basis_zero && props.flex_grow.is_finite() && props.flex_grow > 0.0 {
             style.flex_grow = props.flex_grow;
         }
@@ -1378,8 +1390,27 @@ enum ParentSlot {
     Column,
     /// 位於一般橫列
     Row,
-    /// 位於子節點全為直欄的多欄橫列
-    EqualColumn,
+    /// 位於子節點全為直欄的多欄橫列；`has_chart` 表示這一列（含更深層）有走勢圖
+    EqualColumn { has_chart: bool },
+}
+
+/// 標出自己或任一層子孫是走勢圖的節點。
+fn chart_containers(nodes: &[FlatUiNode]) -> Vec<bool> {
+    let mut marked = vec![false; nodes.len()];
+    let is_chart = |n: &FlatUiNode| matches!(n.kind, FlatNodeKind::Sparkline { .. });
+    if !nodes.iter().any(is_chart) {
+        return marked;
+    }
+    let index: HashMap<u32, usize> = nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+    for start in (0..nodes.len()).filter(|&i| is_chart(&nodes[i])) {
+        let mut next = Some(start);
+        // 遇到已標記的節點就停：上層都標過了，節點清單不成樹時也不會無限迴圈
+        while let Some(i) = next.filter(|&i| !marked[i]) {
+            marked[i] = true;
+            next = nodes[i].parent.and_then(|pid| index.get(&pid).copied());
+        }
+    }
+    marked
 }
 
 const fn map_align(mode: AlignMode) -> AlignItems {
@@ -1471,15 +1502,17 @@ pub enum LayoutIssueKind {
     PaddingIntrusion,
     /// 同一版面換了數值長度後，走勢圖的水平位置或寬度跟著改變（即時更新時會抖動）
     WidthDrift,
+    /// 文字小於輔助標註的字級下限（[`FONT_CAPTION_MIN_DIP`]）
+    TextTooSmall,
 }
 
 impl LayoutIssueKind {
-    /// 是否屬於「跑版」：內容溢出、重疊或看不見。省略號截斷不算。
+    /// 是否屬於「跑版」：內容溢出、重疊、看不見或走勢圖抖動。省略號截斷與字級過小不算。
     #[must_use]
     pub const fn is_breakage(self) -> bool {
         !matches!(
             self,
-            Self::TextTruncated | Self::Squeezed | Self::PaddingIntrusion
+            Self::TextTruncated | Self::Squeezed | Self::PaddingIntrusion | Self::TextTooSmall
         )
     }
 }
@@ -1561,6 +1594,33 @@ pub(crate) fn audit_primitives_with_padding(
                     ),
                 });
             }
+        }
+        let font_size = match &prim.kind {
+            // `[bar]` 是行程的彩色直條，不是文字
+            PrimitiveKind::Text { content, size, .. }
+                if !content.trim().is_empty() && content != "[bar]" =>
+            {
+                Some(*size)
+            }
+            PrimitiveKind::RingGauge {
+                value_text,
+                value_font_size,
+                ..
+            }
+            | PrimitiveKind::ArcGauge {
+                value_text,
+                value_font_size,
+                ..
+            } if !value_text.is_empty() => *value_font_size,
+            _ => None,
+        };
+        if let Some(size) = font_size.filter(|s| *s < FONT_CAPTION_MIN_DIP) {
+            issues.push(LayoutIssue {
+                kind: LayoutIssueKind::TextTooSmall,
+                detail: format!(
+                    "{what} 字級 {size:.1} DIP，低於下限 {FONT_CAPTION_MIN_DIP:.1} DIP"
+                ),
+            });
         }
         // 檢查小工具是否在內容字串內自行塞入省略號截斷（對應 A6：應交由版面引擎依實際寬度省略）
         let label_text = match &prim.kind {
@@ -2316,6 +2376,49 @@ mod tests {
             assert!((w - inner * r / (l + r)).abs() <= 0.5, "{l}:{r} w={w}");
             assert!((x + w - 320.0).abs() < 0.01, "{l}:{r} x={x} w={w}");
         }
+    }
+
+    #[test]
+    fn columns_without_a_chart_still_follow_their_content() {
+        let row = |marked: bool| {
+            let style = StyleProps {
+                flex_basis_zero: marked,
+                ..grow(1.0)
+            };
+            let nodes = vec![
+                flat(0, None, FlatNodeKind::HStack, StyleProps::default()),
+                flat(1, Some(0), FlatNodeKind::VStack, style),
+                flat(
+                    2,
+                    Some(1),
+                    speed_text("3.80 GHz", 20.0),
+                    StyleProps::default(),
+                ),
+                flat(3, Some(0), FlatNodeKind::VStack, style),
+                flat(4, Some(3), speed_text("1", 20.0), StyleProps::default()),
+            ];
+            compute_layout_flat(&nodes, 336.0, 160.0, &ApproxTextMeasurer).expect("layout")
+        };
+        // 預設：文字較長的左欄拿到較寬的空間；明確指定後才平分
+        assert!(row(false)[1].x > 180.0, "x={}", row(false)[1].x);
+        assert!((row(true)[1].x - 168.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn audit_flags_text_below_the_caption_floor() {
+        let kinds = |size: f32| {
+            let mut prim = text_prim("說明", 16.0, 16.0, 60.0, false);
+            if let PrimitiveKind::Text { size: s, .. } = &mut prim.kind {
+                *s = size;
+            }
+            audit_primitives(&[prim], 160.0, 160.0, &ApproxTextMeasurer)
+                .into_iter()
+                .map(|i| i.kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(FONT_CAPTION_MIN_DIP), Vec::new());
+        assert_eq!(kinds(11.0), vec![LayoutIssueKind::TextTooSmall]);
+        assert!(!LayoutIssueKind::TextTooSmall.is_breakage());
     }
 
     #[test]

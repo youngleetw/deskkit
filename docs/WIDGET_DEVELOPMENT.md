@@ -108,6 +108,9 @@ deskkit-app --packages-dir C:\work\hello-widget\dist --audit-layout C:\work\png
 `--audit-layout` 會以實際文字量測檢查每個尺寸與樣式：內容超出卡片、文字重疊或被壓扁會回報「跑版」並以非零代碼結束；
 給目錄時另輸出 100%–300% 七種縮放比的 PNG。
 
+另外會列出「字小」（低於 11.5 DIP 的文字）與「抖動」（走勢圖的位置或寬度隨數值長短改變）。這兩類目前只提示、不影響結束代碼；
+寬度的鎖定方式見 [SDK_GUIDE.md](./SDK_GUIDE.md) 的「寬度」一節。
+
 ## 5. 分享、升級與移除
 
 - 分享：把 `dist\<widget-id>` 整個資料夾（可以壓成 zip）交給對方，對方以 `wgt install <資料夾>` 或管理中心「系統」的
