@@ -102,7 +102,8 @@
   (export $widget-size "widget-size" (type $widget-size'))
   (type $theme-mode' (enum "light" "dark" "tinted" "high-contrast"))
   (export $theme-mode "theme-mode" (type $theme-mode'))
-  (type $semantic-color' (enum "primary" "secondary" "accent" "success" "warning" "danger" "tertiary" "purple" "coral" "teal"))
+  (type $semantic-color' (enum "primary" "secondary" "accent" "success" "warning" "danger" "tertiary" "purple" "coral" "teal"
+    "hue-sky" "hue-cyan" "hue-indigo" "hue-violet" "hue-pink" "hue-leaf" "hue-lime" "hue-bronze" "hue-graphite"))
   (export $semantic-color "semantic-color" (type $semantic-color'))
   (type $align-mode' (enum "start" "center" "end" "stretch"))
   (export $align-mode "align-mode" (type $align-mode'))

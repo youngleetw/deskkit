@@ -29,6 +29,25 @@ interface types {
         coral,
         /// 藍綠色（分類用色，沒有狀態含意）
         teal,
+        /// 以下是並列多個來源時的分類用色，色值由主題決定，都沒有狀態含意
+        /// 天空藍
+        hue-sky,
+        /// 青色
+        hue-cyan,
+        /// 靛藍
+        hue-indigo,
+        /// 藍紫
+        hue-violet,
+        /// 桃紅
+        hue-pink,
+        /// 葉綠
+        hue-leaf,
+        /// 萊姆綠
+        hue-lime,
+        /// 古銅（低彩度）
+        hue-bronze,
+        /// 石墨（接近文字色的中性色）
+        hue-graphite,
     }
 
     enum align-mode {

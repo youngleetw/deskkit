@@ -51,8 +51,6 @@ use crate::{ActionContext, LiveUpdate, spawn_job};
 
 /// 小工具識別鍵。
 const WIDGET_ID: &str = "com.deskkit.ai-usage";
-/// 可同步的供應商。
-const PROVIDERS: [&str; 4] = ["codex", "claude", "gemini", "openrouter"];
 /// 推送給小工具的即時狀態鍵。
 const LIVE_KEY: &str = "ai_live_state";
 /// 同步快取檔（與即時推送同一份內容）。
@@ -167,8 +165,13 @@ impl Drop for BusyGuard {
 /// 上次用量抓取時間（節流用）。
 static LAST_FETCH: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// 可登入與同步的供應商（唯一來源是 [`deskkit_common::ai_providers`]）。
+fn provider_ids() -> impl Iterator<Item = &'static str> {
+    deskkit_common::ai_providers::offered_ai_providers().map(|p| p.id)
+}
+
 fn known_provider(id: &str) -> Option<&'static str> {
-    PROVIDERS.iter().copied().find(|p| *p == id)
+    provider_ids().find(|p| *p == id)
 }
 
 fn is_on(ctx: &ActionContext<'_>, key: &str, default: bool) -> bool {
@@ -1855,9 +1858,7 @@ fn parse_job(action_path: &str, ctx: &ActionContext<'_>) -> Parsed {
         "ai/logout" if arg == "all" => Some(Job::Logout("all")),
         "ai/logout" => known_provider(arg).map(Job::Logout),
         "ai/fetch" => {
-            let enabled: Vec<&'static str> = PROVIDERS
-                .iter()
-                .copied()
+            let enabled: Vec<&'static str> = provider_ids()
                 .filter(|p| is_on(ctx, &format!("show_{p}"), true))
                 .collect();
             (!enabled.is_empty()).then_some(Job::Fetch(enabled))
@@ -1901,7 +1902,7 @@ pub fn build_live_state(usage_json: &str, host_status: &str) -> String {
         "v2|{host_status}|{}",
         number_field(obj, "updated_at", u64::MAX)
     );
-    for provider in PROVIDERS {
+    for provider in provider_ids() {
         let text = |suffix: &str| {
             obj.and_then(|o| o.get(&format!("{provider}_{suffix}")))
                 .and_then(Value::as_str)
@@ -2149,7 +2150,7 @@ fn update_cache(data_dir: &Path, provider: &str, outcome: &FetchOutcome) {
 
 /// 登入成功後：同步抓取全部供應商並更新快取。
 fn record_fetch(data_dir: &Path) {
-    for provider in PROVIDERS {
+    for provider in provider_ids() {
         let Some(provider) = Provider::from_arg(provider) else {
             continue;
         };
@@ -2178,7 +2179,7 @@ fn run_job(job: &Job, data_dir: &Path) -> &'static str {
             if logout(target, data_dir).is_ok() {
                 // 立即把受影響供應商在快取中標記為已登出：
                 // 否則卡片會持續把上一次用量當成新鮮資料顯示到下一次抓取為止。
-                for name in PROVIDERS {
+                for name in provider_ids() {
                     if *target != "all" && name != *target {
                         continue;
                     }
@@ -2655,12 +2656,12 @@ mod tests {
         // 只隱藏 codex：其余三家仍會抓取
         assert_eq!(
             parse_job("ai/fetch", &c),
-            Parsed::Run(Job::Fetch(vec!["claude", "gemini", "openrouter"]))
+            Parsed::Run(Job::Fetch(vec!["gemini", "claude", "openrouter"]))
         );
         // 預設同步全部支援的供應商（登入是唯一的資料來源，沒有需要另外開啟的開關）
         assert_eq!(
             parse_job("ai/fetch", &ctx(WIDGET_ID, &defaults)),
-            Parsed::Run(Job::Fetch(vec!["codex", "claude", "gemini", "openrouter"]))
+            Parsed::Run(Job::Fetch(vec!["gemini", "claude", "codex", "openrouter"]))
         );
         // 只隱藏 codex／claude：仍抓取 gemini／openrouter
         assert_eq!(
@@ -2693,16 +2694,16 @@ mod tests {
         }"#;
         assert_eq!(
             build_live_state(raw, "ok"),
-            "v2|ok|1767000000|codex;ok;;,18000,17,1767322800;,604800,63,|claude;signed_out;\
-             |gemini;error;|openrouter;ok;;,credits,26,"
+            "v2|ok|1767000000|gemini;error;|claude;signed_out;\
+             |codex;ok;;,18000,17,1767322800;,604800,63,|openrouter;ok;;,credits,26,"
         );
         assert_eq!(
             build_live_state("", "helper_missing"),
-            "v2|helper_missing||codex;unknown;|claude;unknown;|gemini;unknown;|openrouter;unknown;"
+            "v2|helper_missing||gemini;unknown;|claude;unknown;|codex;unknown;|openrouter;unknown;"
         );
         assert_eq!(
             build_live_state(r#"{"claude_status": "weird|,\n"}"#, "failed"),
-            "v2|failed||codex;unknown;|claude;unknown;|gemini;unknown;|openrouter;unknown;"
+            "v2|failed||gemini;unknown;|claude;unknown;|codex;unknown;|openrouter;unknown;"
         );
     }
 
@@ -2812,7 +2813,7 @@ mod tests {
         assert_eq!(
             last_live_state(&dir).as_deref(),
             Some(
-                "v2|ok|5|codex;ok;;,18000,17,|claude;unknown;|gemini;unknown;|openrouter;unknown;"
+                "v2|ok|5|gemini;unknown;|claude;unknown;|codex;ok;;,18000,17,|openrouter;unknown;"
             )
         );
         let _ = std::fs::remove_dir_all(&dir);

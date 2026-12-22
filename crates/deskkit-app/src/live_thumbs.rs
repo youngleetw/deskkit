@@ -922,9 +922,8 @@ impl ThumbnailHost {
         self.samples.refresh(feed.now_ms);
         let secrets = self.data_dir.join("secrets");
         self.local.ai_state = deskkit_connect::last_live_state(&self.data_dir);
-        self.local.ai_credentials = ["ai-codex", "ai-claude", "ai-gemini", "ai-openrouter"]
-            .iter()
-            .any(|name| secrets.join(format!("{name}.bin")).is_file());
+        self.local.ai_credentials = deskkit_common::ai_providers::offered_ai_providers()
+            .any(|p| secrets.join(format!("ai-{}.bin", p.id)).is_file());
         self.feed = Some(feed);
     }
 

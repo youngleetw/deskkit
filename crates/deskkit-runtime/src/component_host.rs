@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 use deskkit_common::trust::{TrustedArtifacts, sha256_hex};
 use deskkit_common::{
-    AlignMode, FlatNodeKind, FlatUiNode, HOST_ACTION_SCHEME, JustifyMode, MaskedTelemetryBatch,
-    PerformanceBatch, ProcessSample, RefreshMode, SemanticColor, StyleProps, ThemeMode,
-    WidgetManifest, WidgetSize, WirelessDeviceKind,
+    AlignMode, FlatNodeKind, FlatUiNode, HOST_ACTION_SCHEME, Hue, JustifyMode,
+    MaskedTelemetryBatch, PerformanceBatch, ProcessSample, RefreshMode, SemanticColor, StyleProps,
+    ThemeMode, WidgetManifest, WidgetSize, WirelessDeviceKind,
 };
 use wasmtime::component::{Component, Linker};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, Trap};
@@ -1994,6 +1994,15 @@ fn from_wit_color(c: wit_types::SemanticColor) -> SemanticColor {
         wit_types::SemanticColor::Purple => SemanticColor::Purple,
         wit_types::SemanticColor::Coral => SemanticColor::Coral,
         wit_types::SemanticColor::Teal => SemanticColor::Teal,
+        wit_types::SemanticColor::HueSky => SemanticColor::Hue(Hue::Sky),
+        wit_types::SemanticColor::HueCyan => SemanticColor::Hue(Hue::Cyan),
+        wit_types::SemanticColor::HueIndigo => SemanticColor::Hue(Hue::Indigo),
+        wit_types::SemanticColor::HueViolet => SemanticColor::Hue(Hue::Violet),
+        wit_types::SemanticColor::HuePink => SemanticColor::Hue(Hue::Pink),
+        wit_types::SemanticColor::HueLeaf => SemanticColor::Hue(Hue::Leaf),
+        wit_types::SemanticColor::HueLime => SemanticColor::Hue(Hue::Lime),
+        wit_types::SemanticColor::HueBronze => SemanticColor::Hue(Hue::Bronze),
+        wit_types::SemanticColor::HueGraphite => SemanticColor::Hue(Hue::Graphite),
     }
 }
 
