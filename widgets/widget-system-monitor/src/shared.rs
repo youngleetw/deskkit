@@ -5,7 +5,7 @@
 
 use deskkit_sdk::{
     CARD_PADDING_DIP, FONT_CAPTION_MIN_DIP, FlatNodeKind, FlatUiNode, JustifyMode, SemanticColor,
-    UiNode,
+    UiNode, WidgetSize,
 };
 
 use crate::history::History;
@@ -287,23 +287,155 @@ pub fn split_card(gap: f32, children: Vec<UiNode>) -> UiNode {
     }
 }
 
-/// 沒有可顯示的資料時的卡片：標題加置中的一行說明。
-#[must_use]
-pub fn empty_card(heading: &str, message: &str) -> UiNode {
-    card(
-        4.0,
-        vec![
-            title(heading),
-            UiNode::Spacer,
-            text(
-                format!("[center]{message}"),
-                TITLE_SIZE,
-                400,
-                SemanticColor::Secondary,
-            ),
-            UiNode::Spacer,
-        ],
+/// 沒有資料時卡片保留的骨架；字串是照常顯示、但沒有數值的項目名稱。
+#[derive(Debug, Clone, Copy)]
+pub enum Blank<'a> {
+    /// 空的圓環
+    Ring(&'a [&'a str]),
+    /// 每個項目一個空的圓環
+    Rings(&'a [&'a str]),
+    /// 只有格線的走勢圖
+    Chart(&'a [&'a str]),
+    /// 每個項目一條空的軌道（名稱可為空字串）
+    Tracks(&'a [&'a str]),
+}
+
+/// 沒有資料時說明文字的字級 (DIP)。
+const MESSAGE_SIZE: f32 = 15.0;
+
+/// 走勢圖位置的空格線。
+fn blank_grid() -> UiNode {
+    UiNode::Sparkline {
+        points: Vec::new(),
+        secondary: None,
+        auto_scale: false,
+        color: SemanticColor::Tertiary,
+    }
+    .with_grid_lines(3)
+}
+
+fn blank_ring(label: &str) -> UiNode {
+    ring(label, 0.0, String::new(), SemanticColor::Tertiary)
+}
+
+/// 每個項目一個空的圓環，等寬並排。
+fn blank_rings(names: &[&str]) -> UiNode {
+    row(
+        16.0,
+        names
+            .iter()
+            .map(|name| flex_column(0.0, vec![blank_ring(name)]))
+            .collect(),
     )
+}
+
+/// 一條空的軌道；有名稱時在左側。
+fn blank_track(name: &str) -> UiNode {
+    let empty = flex_column(0.0, vec![bar(0.0, SemanticColor::Tertiary)]);
+    if name.is_empty() {
+        row(0.0, vec![empty])
+    } else {
+        row(
+            8.0,
+            vec![stack(0.0, vec![note(name)]).with_width(32.0), empty],
+        )
+    }
+}
+
+/// 只有名稱、沒有數值的項目列。
+fn blank_labels(names: &[&str]) -> Vec<UiNode> {
+    names
+        .iter()
+        .map(|name| stat_row(name, String::new(), LABEL_SIZE))
+        .collect()
+}
+
+/// 沒有可顯示的資料時的卡片：與有資料時相同的骨架（標題、空的圖形、項目名稱）加一行說明，沒有任何數值。
+#[must_use]
+pub fn empty_card(size: WidgetSize, heading: &str, message: &str, blank: Blank<'_>) -> UiNode {
+    let says = |prefix: &str, size| {
+        text(
+            format!("{prefix}{message}"),
+            size,
+            500,
+            SemanticColor::Secondary,
+        )
+    };
+    let track = |name: &&str| blank_track(name);
+    let (names, graphic) = match blank {
+        Blank::Ring(names) => (names, blank_ring("")),
+        Blank::Rings(names) => (&[][..], blank_rings(names)),
+        Blank::Chart(names) => (names, blank_grid()),
+        Blank::Tracks(names) => (
+            &[][..],
+            stack(4.0, spread(names.iter().map(track).collect())),
+        ),
+    };
+    match (size, blank) {
+        (WidgetSize::Small2x2, Blank::Ring(_)) => card(
+            4.0,
+            vec![title(heading), graphic, says("[center]", TITLE_SIZE)],
+        ),
+        (WidgetSize::Small2x2, Blank::Rings(names)) => {
+            empty_card(size, heading, message, Blank::Tracks(names))
+        }
+        (WidgetSize::Small2x2, Blank::Tracks(names)) => {
+            let mut children = vec![title(heading), says("", MESSAGE_SIZE), UiNode::Spacer];
+            children.extend(names.iter().take(3).map(track));
+            card(4.0, children)
+        }
+        (WidgetSize::Medium4x2, Blank::Ring(_)) => {
+            let mut right = vec![title(heading), says("", MESSAGE_SIZE), UiNode::Spacer];
+            right.extend(blank_labels(names));
+            split_card(
+                20.0,
+                vec![
+                    fixed_column(120.0, 0.0, vec![graphic]),
+                    flex_column(6.0, right),
+                ],
+            )
+        }
+        (WidgetSize::Medium4x2, Blank::Rings(_)) => card(
+            6.0,
+            vec![
+                row(
+                    8.0,
+                    vec![title(heading), UiNode::Spacer, says("", TITLE_SIZE)],
+                ),
+                stack(0.0, vec![graphic]),
+            ],
+        ),
+        (WidgetSize::Small2x2, Blank::Chart(_)) => {
+            card(4.0, vec![title(heading), says("", MESSAGE_SIZE), graphic])
+        }
+        (WidgetSize::Medium4x2, _) => split_card(
+            18.0,
+            vec![
+                fixed_column(122.0, 4.0, vec![title(heading), says("", MESSAGE_SIZE)]),
+                flex_column(0.0, vec![graphic]),
+            ],
+        ),
+        (WidgetSize::Large4x4, _) => {
+            let mut children = vec![title(heading), says("", MESSAGE_SIZE), graphic];
+            if !names.is_empty() {
+                children.push(UiNode::divider());
+                children.push(stack(7.0, blank_labels(names)));
+            }
+            card(10.0, children)
+        }
+        (WidgetSize::XLarge6x4, _) => {
+            let mut left = vec![title(heading), says("", MESSAGE_SIZE), UiNode::Spacer];
+            left.extend(blank_labels(names));
+            split_card(
+                18.0,
+                vec![
+                    fixed_column(186.0, 8.0, left),
+                    UiNode::v_divider(),
+                    flex_column(0.0, vec![graphic]),
+                ],
+            )
+        }
+    }
 }
 
 /// 標題在左、說明在右的標頭列；沒有說明時只有標題。

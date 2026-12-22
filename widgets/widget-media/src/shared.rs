@@ -325,7 +325,20 @@ pub fn icon_button(action_id: impl Into<String>, icon: &str) -> UiNode {
 
 /// 主音量滑桿（`volume_set`）：在整條滑桿上拖曳或點擊即設定音量，靜音時歸零並換成警示色。
 #[must_use]
-pub fn volume_slider(ratio: f32, muted: bool) -> UiNode {
+pub fn volume_slider(volume_pct: Option<u8>, muted: bool) -> UiNode {
+    // 沒有音量可調：只有空的軌道，不把滑桿停在 0
+    let Some(volume_pct) = volume_pct else {
+        return column(
+            0.0,
+            vec![UiNode::ProgressBar {
+                label: String::new(),
+                ratio: 0.0,
+                value_text: String::new(),
+                color: SemanticColor::Tertiary,
+            }],
+        );
+    };
+    let ratio = f32::from(volume_pct) / 100.0;
     UiNode::Slider {
         action_id: "volume_set".to_string(),
         label: "音量".to_string(),

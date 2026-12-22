@@ -23,6 +23,8 @@ pub struct VolumeMixerMode {
     volume_pct: Option<u8>,
     muted: bool,
     devices: Vec<MixerDevice>,
+    /// 宿主明確回報目前沒有任何輸出裝置
+    no_devices: bool,
     selected_idx: usize,
     volume_step: u8,
 }
@@ -33,6 +35,7 @@ impl Default for VolumeMixerMode {
             volume_pct: None,
             muted: false,
             devices: Vec::new(),
+            no_devices: false,
             selected_idx: 0,
             volume_step: 5,
         }
@@ -67,6 +70,7 @@ impl VolumeMixerMode {
     fn parse_devices_state(&mut self, raw: &str) {
         let mut live = self.volume_pct.map(|pct| (pct, self.muted));
         apply_device_push(&mut self.devices, raw, &mut live);
+        self.no_devices = raw.trim().is_empty();
         self.selected_idx = self.devices.iter().position(|d| d.is_default).unwrap_or(0);
         self.volume_pct = live.map(|(pct, _)| pct);
         if let Some((_, muted)) = live {
@@ -286,14 +290,28 @@ struct ActiveOutput {
 }
 
 impl ActiveOutput {
-    /// 大數字：百分比、「靜音」，或尚無資料時的「--」（不以 0 冒充）。
+    /// 大數字：百分比或「靜音」；沒有資料時留空，不以 0 或符號代替。
     fn value_text(&self) -> String {
         self.volume_pct
-            .map_or_else(|| "--".to_string(), |pct| volume_text(pct, self.muted))
+            .map_or_else(String::new, |pct| volume_text(pct, self.muted))
     }
 
     fn slider(&self) -> UiNode {
-        volume_slider(f32::from(self.volume_pct.unwrap_or(0)) / 100.0, self.muted)
+        volume_slider(self.volume_pct, self.muted)
+    }
+
+    /// 裝置名稱：主色；沒有資料時為次要色的說明。依寬度縮小字級，過長時由排版引擎省略。
+    fn name_node(&self, width: f32, sizes: &[f32]) -> UiNode {
+        label(
+            &self.name,
+            fit_font_size(&self.name, width, sizes),
+            500,
+            if self.volume_pct.is_some() {
+                SemanticColor::Primary
+            } else {
+                SemanticColor::Secondary
+            },
+        )
     }
 }
 
@@ -306,10 +324,10 @@ impl VolumeMixerMode {
                 muted: dev.muted,
             };
         }
-        let name = if self.volume_pct.is_none() {
-            "等待資料"
-        } else {
-            "主輸出"
+        let name = match self.volume_pct {
+            Some(_) => "主輸出",
+            None if self.no_devices => "沒有輸出裝置",
+            None => "等待資料",
         };
         ActiveOutput {
             name: name.to_string(),
@@ -320,16 +338,6 @@ impl VolumeMixerMode {
 
     fn title() -> UiNode {
         label("音量", 13.0, 600, SemanticColor::Secondary)
-    }
-
-    /// 裝置名稱：主色、依寬度縮小字級，過長時由排版引擎省略。
-    fn device_name(name: &str, width: f32, sizes: &[f32]) -> UiNode {
-        label(
-            name,
-            fit_font_size(name, width, sizes),
-            500,
-            SemanticColor::Primary,
-        )
     }
 
     /// 音量大數字（卡片焦點）。
@@ -354,7 +362,7 @@ impl VolumeMixerMode {
         card(
             0.0,
             vec![
-                Self::device_name(&out.name, width, &[13.0, 12.0]),
+                out.name_node(width, &[13.0, 12.0]),
                 UiNode::Spacer,
                 Self::hero(&out, 32.0),
                 out.slider(),
@@ -373,7 +381,7 @@ impl VolumeMixerMode {
             2.0,
             vec![
                 Self::title(),
-                Self::device_name(&out.name, width, &[13.0, 12.0]),
+                out.name_node(width, &[13.0, 12.0]),
                 UiNode::Spacer,
                 row(
                     0.0,
@@ -397,7 +405,7 @@ impl VolumeMixerMode {
                 8.0,
                 vec![
                     Self::title(),
-                    Self::device_name(&out.name, width, &[15.0, 13.0, 12.0]),
+                    out.name_node(width, &[15.0, 13.0, 12.0]),
                     UiNode::Spacer,
                     Self::hero(&out, 72.0),
                     out.slider(),
@@ -437,7 +445,7 @@ impl VolumeMixerMode {
                 8.0,
                 vec![
                     Self::title(),
-                    Self::device_name(&out.name, width, &[15.0, 13.0]),
+                    out.name_node(width, &[15.0, 13.0]),
                     UiNode::Spacer,
                     Self::hero(&out, 88.0),
                     out.slider(),

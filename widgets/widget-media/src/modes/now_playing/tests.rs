@@ -340,5 +340,5 @@ fn the_active_device_row_follows_the_live_volume() {
     assert!(w.on_config_changed(switched).is_ok());
     assert_eq!(label(&w, 1).as_deref(), Some("Headphones 55%"));
     assert!(has(&w, WidgetSize::Large4x4, "[speaker] 55%"));
-    assert!(has(&player(""), WidgetSize::Large4x4, "[speaker] --"));
+    assert!(has(&player(""), WidgetSize::Large4x4, "[speaker]"));
 }
