@@ -339,7 +339,7 @@ pub struct ManagerThumbnailRequest {
     pub unchanged: bool,
     /// 宿主填入的結果；失敗時為顯示給使用者的原因（不填且 `pending` 為 `false` 表示宿主不支援縮圖）
     pub result: Option<Result<ManagerThumbnail, String>>,
-    /// 宿主正在背景準備（讀取磁碟快取）：`result` 留空，管理中心稍後再問（`FP-15`）
+    /// 宿主還在等第一筆真實讀數：`result` 留空，管理中心稍後再問（`FP-15`）
     pub pending: bool,
 }
 
@@ -1885,7 +1885,7 @@ impl ManagerUiState {
         self.thumb_progress.clear();
     }
 
-    /// GPU 裝置遺失：舊裝置上的位圖全部作廢，已上傳的縮圖重新向宿主要（宿主從磁碟快取讀回）。
+    /// GPU 裝置遺失：舊裝置上的位圖全部作廢，已上傳的縮圖重新向宿主要。
     fn drop_gpu_thumbnails(&mut self) {
         self.thumb_bitmaps.clear();
         let _ = self.thumbs.forget_uploaded();
@@ -3566,6 +3566,7 @@ impl WindowRuntime<'_, '_> {
         let shelf_state = std::mem::take(&mut self.ui.shelf);
         let mut thumbs = std::mem::take(&mut self.ui.thumbs);
         let mut bitmaps = std::mem::take(&mut self.ui.thumb_bitmaps);
+        let thumb_progress = std::mem::take(&mut self.ui.thumb_progress);
         let (search_focused, search_hwnd, inline_hwnd, dpi_scale) = (
             self.ui.search_focused,
             self.ui.search_hwnd,
@@ -3621,6 +3622,7 @@ impl WindowRuntime<'_, '_> {
         self.ui.rebuild_sidebar();
         self.ui.thumbs = thumbs;
         self.ui.thumb_bitmaps = bitmaps;
+        self.ui.thumb_progress = thumb_progress;
         self.ui.search_focused = search_focused;
         self.ui.search_hwnd = search_hwnd;
         self.ui.inline_hwnd = inline_hwnd;
@@ -5869,9 +5871,13 @@ pub fn show_manager_center(
                     let wait = match thumbs {
                         gallery_runtime::ThumbPump::Busy => 0,
                         _ if desktop_busy || runtime.ui.animating => 8,
-                        gallery_runtime::ThumbPump::Waiting => gallery_runtime::THUMB_POLL_WAIT_MS,
-                        // 閒置等待（`FP-11`）：只等到宿主的下一個期限或需要輪詢的狀態
-                        gallery_runtime::ThumbPump::Idle => runtime.idle_wait_ms(),
+                        gallery_runtime::ThumbPump::Waiting => {
+                            runtime.ui.thumb_progress.poll_wait_ms(Instant::now())
+                        }
+                        // 閒置等待（`FP-11`）：只等到宿主的下一個期限、需要輪詢的狀態或下一次預覽更新
+                        gallery_runtime::ThumbPump::Idle => {
+                            runtime.idle_wait_ms().min(runtime.refresh_wait_ms())
+                        }
                     };
                     (false, wait)
                 }
