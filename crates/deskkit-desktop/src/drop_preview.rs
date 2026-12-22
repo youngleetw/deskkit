@@ -85,16 +85,81 @@ impl Spring {
     }
 }
 
-/// 預先繪製好的落點框位圖（選入記憶體 DC 供 `UpdateLayeredWindow` 重複使用）。
-struct PreviewBitmap {
+/// 分層視窗的預乘 BGRA 位圖（選入記憶體 DC 供 `UpdateLayeredWindow` 重複使用；落點框與拖移分身共用）。
+pub(crate) struct LayeredBitmap {
     dc: HDC,
     bitmap: HBITMAP,
     previous: HGDIOBJ,
-    width: i32,
-    height: i32,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
 }
 
-impl Drop for PreviewBitmap {
+impl LayeredBitmap {
+    /// 建立由上而下的 32bpp DIB，並以 `fill` 寫入 `width * height * 4` 位元組的預乘 BGRA 像素。
+    pub(crate) fn create(width: i32, height: i32, fill: impl FnOnce(&mut [u8])) -> Option<Self> {
+        if width < 4 || height < 4 {
+            return None;
+        }
+        // SAFETY: 建立由上而下的 32bpp DIB Section；`bits` 指向 `width * height * 4` 位元組、
+        // 與位圖同生命週期的像素緩衝區，僅於本函式內寫入一次。
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return None;
+            }
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: u32::try_from(std::mem::size_of::<BITMAPINFOHEADER>()).unwrap_or(0),
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let Ok(bitmap) = CreateDIBSection(
+                Some(dc),
+                &raw const info,
+                DIB_RGB_COLORS,
+                &raw mut bits,
+                None,
+                0,
+            ) else {
+                let _ = DeleteDC(dc);
+                return None;
+            };
+            if bits.is_null() {
+                let _ = DeleteObject(bitmap.into());
+                let _ = DeleteDC(dc);
+                return None;
+            }
+
+            let w = usize::try_from(width).unwrap_or(0);
+            let h = usize::try_from(height).unwrap_or(0);
+            let pixels = std::slice::from_raw_parts_mut(bits.cast::<u8>(), w * h * 4);
+            fill(pixels);
+
+            let previous = SelectObject(dc, bitmap.into());
+            Some(Self {
+                dc,
+                bitmap,
+                previous,
+                width,
+                height,
+            })
+        }
+    }
+
+    /// 供 `UpdateLayeredWindow` 使用的記憶體 DC（與 `self` 同生命週期）。
+    pub(crate) const fn dc(&self) -> HDC {
+        self.dc
+    }
+}
+
+impl Drop for LayeredBitmap {
     fn drop(&mut self) {
         // SAFETY: 先還原 DC 原選入物件，再依序釋放位圖與記憶體 DC，確保無 GDI 物件洩漏。
         unsafe {
@@ -114,7 +179,7 @@ pub(crate) const DROP_PREVIEW_EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(
 #[allow(clippy::struct_excessive_bools)]
 pub struct DropPreviewWindow {
     hwnd: HWND,
-    bitmap: Option<PreviewBitmap>,
+    bitmap: Option<LayeredBitmap>,
     shown: bool,
     wanted: bool,
     /// 目前固定插在其正下方的被拖移卡片視窗代碼（`None` 表示壓回 `HWND_BOTTOM`）
@@ -356,9 +421,10 @@ impl DropPreviewWindow {
         self.last_tick = now;
 
         if deskkit_common::system_prefs::reduce_motion() {
-            // 系統關閉動畫效果：落點框直接跳到新格子，只保留淡入淡出
+            // 系統關閉動畫效果：落點框直接跳到新格子，也不淡入淡出
             self.x.settle();
             self.y.settle();
+            self.alpha.settle();
         }
         let mut active = self.x.step(dt, MOVE_OMEGA, 0.3);
         active |= self.y.step(dt, MOVE_OMEGA, 0.3);
@@ -469,7 +535,7 @@ impl DropPreviewWindow {
 
 impl Drop for DropPreviewWindow {
     fn drop(&mut self) {
-        // SAFETY: 先銷毀視窗；位圖資源由 `PreviewBitmap::drop` 釋放。
+        // SAFETY: 先銷毀視窗；位圖資源由 `LayeredBitmap::drop` 釋放。
         unsafe {
             if !self.hwnd.0.is_null() {
                 let _ = DestroyWindow(self.hwnd);
@@ -637,67 +703,15 @@ pub fn stack_drop_preview_bgra(width: i32, height: i32, dpi_scale: f32) -> Vec<u
 }
 
 /// 建立並繪製落點框之預乘 32bpp DIB 位圖。
-#[allow(clippy::cast_precision_loss)]
 fn render_preview_bitmap(
     width: i32,
     height: i32,
     dpi_scale: f32,
     stack: bool,
-) -> Option<PreviewBitmap> {
-    if width < 4 || height < 4 {
-        return None;
-    }
-    // SAFETY: 建立由上而下的 32bpp DIB Section；`bits` 指向 `width * height * 4` 位元組、
-    // 與位圖同生命週期的像素緩衝區，僅於本函式內寫入一次。
-    unsafe {
-        let dc = CreateCompatibleDC(None);
-        if dc.is_invalid() {
-            return None;
-        }
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: u32::try_from(std::mem::size_of::<BITMAPINFOHEADER>()).unwrap_or(0),
-                biWidth: width,
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut c_void = std::ptr::null_mut();
-        let Ok(bitmap) = CreateDIBSection(
-            Some(dc),
-            &raw const info,
-            DIB_RGB_COLORS,
-            &raw mut bits,
-            None,
-            0,
-        ) else {
-            let _ = DeleteDC(dc);
-            return None;
-        };
-        if bits.is_null() {
-            let _ = DeleteObject(bitmap.into());
-            let _ = DeleteDC(dc);
-            return None;
-        }
-
-        let w = usize::try_from(width).unwrap_or(0);
-        let h = usize::try_from(height).unwrap_or(0);
-        let pixels = std::slice::from_raw_parts_mut(bits.cast::<u8>(), w * h * 4);
+) -> Option<LayeredBitmap> {
+    LayeredBitmap::create(width, height, |pixels| {
         fill_preview_pixels(pixels, width, height, dpi_scale, stack);
-
-        let previous = SelectObject(dc, bitmap.into());
-        Some(PreviewBitmap {
-            dc,
-            bitmap,
-            previous,
-            width,
-            height,
-        })
-    }
+    })
 }
 
 unsafe extern "system" fn drop_preview_wnd_proc(
