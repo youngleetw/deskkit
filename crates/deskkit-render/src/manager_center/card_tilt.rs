@@ -6,13 +6,15 @@
 //!   姿態為平放時就是一般的 `DrawBitmap`，完全不經過效果。
 //! - 「減少動態效果」與高對比：不旋轉也不縮放，改以靜態外框標示滑過的卡片，立即出現、立即消失。
 //! - 只有滑鼠會傾斜卡片，鍵盤焦點沒有對應的入口；命中測試一律使用平放的卡片範圍。
+//! - 檔尾的 [`ShelfTilt`] 把兩者接到小工具庫的展示架：以套件、模式與尺寸辨識卡片，縮圖每秒更新或
+//!   清單重新整理都不會讓傾斜重新開始。
 //! - 卡片材質維持緞面霧面：沒有高光，也沒有隨游標移動的光澤。
 
 #![allow(unsafe_code)]
 
 use std::time::{Duration, Instant};
 
-use deskkit_common::ColorRgba;
+use deskkit_common::{CARD_CORNER_RADIUS_DIP, ColorRgba, ThemeMode, WidgetSize};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_COLOR_F, D2D1_COMPOSITE_MODE_DESTINATION_OUT, D2D1_COMPOSITE_MODE_SOURCE_OVER,
 };
@@ -35,7 +37,8 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::core::{GUID, Interface};
 use windows_numerics::Matrix3x2;
 
-use super::stroke_inset_rounded;
+use super::gallery::THUMB_OUTSET_DIP;
+use super::{HitId, MANAGER_TAB_GALLERY, ManagerUiState, stroke_inset_rounded};
 use crate::RenderError;
 use crate::animator::reduce_motion;
 use crate::device::classify_dx_error;
@@ -542,6 +545,22 @@ impl<K: Clone + PartialEq> CardTiltDeck<K> {
         self.is_static() && self.hovered.as_ref().is_some_and(|(k, _)| k == key)
     }
 
+    /// 滑鼠目前停在哪一張卡片上。
+    #[must_use]
+    pub fn hovered(&self) -> Option<&K> {
+        self.hovered.as_ref().map(|(k, _)| k)
+    }
+
+    /// 繪製層次：平放的卡片先畫，正在放平的其次，滑過的最後（浮起投影才不會被鄰居蓋住）。
+    #[must_use]
+    pub fn paint_layer(&self, key: &K) -> u8 {
+        if self.hovered() == Some(key) {
+            2
+        } else {
+            u8::from(self.cards.iter().any(|c| c.key == *key))
+        }
+    }
+
     /// 是否還有卡片在移動。
     #[must_use]
     pub fn is_animating(&self) -> bool {
@@ -966,6 +985,129 @@ pub unsafe fn draw_static_emphasis(
 ) -> Result<(), RenderError> {
     // SAFETY: 呼叫端保證前提。
     unsafe { stroke_inset_rounded(ctx, place.card, place.radius, color, EMPHASIS_WIDTH_DIP) }
+}
+
+/// 展示架卡片的身分：套件 ID、模式與尺寸。與縮圖內容和清單索引無關。
+pub(super) type ShelfCardId = (String, Option<String>, WidgetSize);
+
+/// 小工具庫展示架的傾斜：動態、繪製器與最後的游標位置。
+#[derive(Default)]
+pub(super) struct ShelfTilt {
+    pub(super) deck: CardTiltDeck<ShelfCardId>,
+    pub(super) renderer: TiltRenderer,
+    pointer: (f32, f32),
+}
+
+impl ShelfTilt {
+    /// 立即放平並釋放效果：離開小工具庫、關閉視窗。
+    pub(super) fn release(&mut self) {
+        self.deck.reset();
+        self.renderer.release();
+    }
+}
+
+/// 展示架卡片在畫面上的平放位置；`outset` 與圓角依顯示比例由桌面卡片換算。
+pub(super) fn shelf_card_place(card: D2D_RECT_F, size: WidgetSize) -> CardPlace {
+    let scale = (card.right - card.left) / size.dip_dimensions().0.max(1.0);
+    CardPlace {
+        card,
+        outset: THUMB_OUTSET_DIP * scale,
+        radius: CARD_CORNER_RADIUS_DIP * scale,
+    }
+}
+
+impl ManagerUiState {
+    /// 第 `w` 個小工具在展示架上以 `mode`、`size` 顯示的那張卡片。
+    pub(super) fn shelf_card_id(
+        &self,
+        w: usize,
+        mode: Option<&str>,
+        size: WidgetSize,
+    ) -> Option<ShelfCardId> {
+        let package = self.widgets.get(w)?.manifest.widget.id.clone();
+        Some((package, mode.map(str::to_string), size))
+    }
+
+    /// `(x, y)` 命中 `hit` 時可以傾斜的卡片。視窗不在前景、開著面板或正按著滑鼠時沒有。
+    fn tiltable_card(&self, hit: Option<&HitId>) -> Option<(ShelfCardId, CardPlace)> {
+        let Some(HitId::ShelfCard(w, mode, size)) = hit else {
+            return None;
+        };
+        let ready = self.active_tab == MANAGER_TAB_GALLERY
+            && self.window_active
+            && self.consent.is_none()
+            && self.press.pressed.is_none();
+        if !ready {
+            return None;
+        }
+        let zone = self.hits.iter().rev().find(|z| Some(&z.id) == hit)?;
+        Some((
+            self.shelf_card_id(*w, mode.as_deref(), *size)?,
+            shelf_card_place(zone.rect, *size),
+        ))
+    }
+
+    /// 滑鼠移到 `(x, y)`（命中 `hit`）：更新展示架卡片的傾斜。
+    /// 回傳是否要立刻重畫一次（靜態外框出現或消失）；傾斜本身由動畫計時器重畫。
+    pub(super) fn point_shelf_card(
+        &mut self,
+        hit: Option<&HitId>,
+        (x, y): (f32, f32),
+        now: Instant,
+    ) -> bool {
+        self.shelf_tilt.pointer = (x, y);
+        let update = match self.tiltable_card(hit) {
+            Some((id, place)) => {
+                let high_contrast = self.theme == ThemeMode::HighContrast;
+                self.shelf_tilt
+                    .deck
+                    .pointer_moved(&id, place, (x, y), high_contrast, now)
+            }
+            None => self.shelf_tilt.deck.pointer_left(now),
+        };
+        self.request_tilt_frames(update, now);
+        !update.animating && update.dirty.is_some()
+    }
+
+    /// 結束展示架卡片的滑過狀態，卡片以彈簧放平。開始拖曳卡片、捲動或滑鼠離開視窗時呼叫；
+    /// 回傳是否要立刻重畫一次。重複呼叫無副作用。
+    pub(super) fn end_card_hover(&mut self, now: Instant) -> bool {
+        let update = self.shelf_tilt.deck.pointer_left(now);
+        self.request_tilt_frames(update, now);
+        !update.animating && update.dirty.is_some()
+    }
+
+    /// 每次重畫後確認滑過的卡片仍在游標底下。捲動、搜尋、換模式、開啟面板、按下滑鼠或視窗離開前景
+    /// 都會重畫，因此不必在各處分別結束滑過狀態。
+    pub(super) fn recheck_card_hover(&mut self, now: Instant) {
+        if self.active_tab != MANAGER_TAB_GALLERY {
+            self.shelf_tilt.release();
+            return;
+        }
+        let Some(hovered) = self.shelf_tilt.deck.hovered() else {
+            return;
+        };
+        let (x, y) = self.shelf_tilt.pointer;
+        let under = self.tiltable_card(self.hit_at(x, y).as_ref());
+        if under.is_none_or(|(id, _)| id != *hovered) && self.end_card_hover(now) {
+            // 靜態外框已經畫在這一格：再要一格把它擦掉
+            self.request_tilt_frame(now);
+        }
+    }
+
+    fn request_tilt_frames(&mut self, update: TiltUpdate, now: Instant) {
+        if update.animating {
+            self.request_tilt_frame(now);
+        }
+    }
+
+    fn request_tilt_frame(&mut self, now: Instant) {
+        if !self.animating {
+            // 其他彈簧也用 `last_frame` 計算間隔：閒置的時間不能算進第一格
+            self.last_frame = now;
+            self.animating = true;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1694,6 +1836,496 @@ mod tests {
                 }
             });
             let path = std::path::Path::new(&dir).join(format!("tilt_{name}.png"));
+            frame.save_png(&path).expect("save png");
+        }
+    }
+    // ---- 實機的合成表面 ----
+
+    /// 連續三格在同一個表面上繪製，回傳每一格的 `(Direct2D 裝置指標, 傾斜效果指標)`。
+    fn device_per_frame(
+        gpu: &SharedGpuDevice,
+        begin: &dyn Fn() -> windows::core::Result<ID2D1DeviceContext>,
+        end: &dyn Fn(),
+    ) -> Vec<(usize, usize)> {
+        let bitmap = red_card(gpu, 1.0, 1.0);
+        let mut renderer = TiltRenderer::new();
+        (0..3)
+            .map(|_| {
+                let ctx = begin().expect("begin draw");
+                // SAFETY: 位於表面的 `BeginDraw`/`EndDraw` 之間，位圖屬於同一個裝置。
+                let device = unsafe {
+                    renderer
+                        .draw(&ctx, &bitmap, &PLACE, CORNERS[0], 1.0)
+                        .expect("draw");
+                    ctx.GetDevice().expect("device").as_raw() as usize
+                };
+                drop(ctx);
+                end();
+                let fx = renderer.effects.as_ref().expect("effects");
+                (device, fx.card_tilt.as_raw() as usize)
+            })
+            .collect()
+    }
+
+    /// 管理中心的主要路徑（`Windows.UI.Composition`，見 `composition_host`）：不需要視窗也能建立表面。
+    #[test]
+    fn effects_survive_frames_on_a_composition_drawing_surface() {
+        use windows::Foundation::Size;
+        use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
+        use windows::UI::Composition::Compositor;
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::System::WinRT::Composition::{
+            ICompositionDrawingSurfaceInterop, ICompositorInterop,
+        };
+        use windows::Win32::System::WinRT::{
+            CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
+            DispatcherQueueOptions,
+        };
+        let gpu = SharedGpuDevice::new_warp().expect("warp");
+        let options = DispatcherQueueOptions {
+            dwSize: u32::try_from(std::mem::size_of::<DispatcherQueueOptions>()).expect("size"),
+            threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_NONE,
+        };
+        // SAFETY: `options` 完整初始化；圖形裝置持有 `d2d_device` 的參考。
+        let (_queue, graphics) = unsafe {
+            let queue = CreateDispatcherQueueController(options).ok();
+            let graphics = Compositor::new()
+                .and_then(|c| c.cast::<ICompositorInterop>())
+                .and_then(|c| c.CreateGraphicsDevice(&gpu.d2d_device));
+            (queue, graphics)
+        };
+        let Ok(graphics) = graphics else {
+            eprintln!("SKIPPED: system compositor unavailable");
+            return;
+        };
+        let surface: ICompositionDrawingSurfaceInterop = graphics
+            .CreateDrawingSurface(
+                Size {
+                    Width: 320.0,
+                    Height: 200.0,
+                },
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                DirectXAlphaMode::Premultiplied,
+            )
+            .and_then(|s| s.cast())
+            .expect("surface");
+        let mut offset = POINT::default();
+        let offset = std::cell::RefCell::new(&mut offset);
+        let frames = device_per_frame(
+            &gpu,
+            // SAFETY: 每次 `BeginDraw` 都由下面的 `EndDraw` 成對結束。
+            &|| unsafe { surface.BeginDraw(None, &raw mut **offset.borrow_mut()) },
+            // SAFETY: 同上。
+            &|| unsafe { surface.EndDraw() }.expect("end draw"),
+        );
+        eprintln!("composition surface frames: {frames:x?}");
+        assert!(frames.iter().all(|f| *f == frames[0]), "{frames:x?}");
+        assert_eq!(frames[0].0, gpu.d2d_device.as_raw() as usize);
+    }
+
+    /// 後備路徑（`DirectComposition` 表面，見 `WidgetSurface`）。
+    #[test]
+    fn effects_survive_frames_on_a_directcomposition_surface() {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED;
+        let Ok(gpu) = SharedGpuDevice::new() else {
+            eprintln!("SKIPPED: no interactive GPU device");
+            return;
+        };
+        // SAFETY: 表面只在這個測試內使用，沒有連到任何視窗。
+        let surface = unsafe {
+            gpu.dcomp_desktop()
+                .expect("dcomp")
+                .CreateSurface(
+                    320,
+                    200,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED,
+                )
+                .expect("surface")
+        };
+        let mut offset = POINT::default();
+        let offset = std::cell::RefCell::new(&mut offset);
+        let frames = device_per_frame(
+            &gpu,
+            // SAFETY: 每次 `BeginDraw` 都由下面的 `EndDraw` 成對結束。
+            &|| unsafe { surface.BeginDraw(None, &raw mut **offset.borrow_mut()) },
+            // SAFETY: 同上。
+            &|| unsafe { surface.EndDraw() }.expect("end draw"),
+        );
+        eprintln!("directcomposition frames: {frames:x?}");
+        assert!(frames.iter().all(|f| *f == frames[0]), "{frames:x?}");
+    }
+
+    // ---- 接到展示架 ----
+
+    const SHELF_MANIFEST: &str = r#"
+[widget]
+id = "com.example.monitor"
+name = "監測"
+version = "1.0.0"
+min_host_version = "0.1.0"
+sizes = ["small_2x2", "medium_4x2"]
+default_size = "small_2x2"
+description = "電腦狀態"
+
+[refresh]
+mode = "on_wakeup"
+preferred_interval_ms = 60000
+
+[[config]]
+key = "mode"
+label = "顯示內容"
+type = "choice"
+default = "cpu"
+options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "記憶體" }]
+"#;
+
+    fn shelf_thumbnail(gpu: &SharedGpuDevice, label: &str, scale: f32) -> crate::ManagerThumbnail {
+        let ui = UiNode::VStack {
+            gap: 10.0,
+            padding: 16.0,
+            children: vec![
+                UiNode::text(label, 13.0, false),
+                gauge("使用率", 0.42, "42%", SemanticColor::Accent),
+            ],
+        };
+        let (w, h) = WidgetSize::Medium4x2.dip_dimensions();
+        let mut packet = RenderPacket::from_tree(w, h, scale, ThemeMode::Dark, (0, 0), &ui);
+        packet.outset_dip = THUMB_OUTSET_DIP;
+        let frame = OffscreenRenderer::new(gpu)
+            .render_to_frame(gpu, &packet, None)
+            .expect("thumbnail");
+        crate::ManagerThumbnail {
+            width_px: frame.width_px,
+            height_px: frame.height_px,
+            bgra_pixels: frame.bgra_pixels,
+            outset_dip: THUMB_OUTSET_DIP,
+            revision: 1,
+            sample: false,
+        }
+    }
+
+    /// 兩個模式並排比較的展示架，縮圖都已就緒，進場動畫已結束。
+    fn shelf(gpu: &SharedGpuDevice, content_scroll: f32) -> ManagerUiState {
+        let manifest =
+            deskkit_common::WidgetManifest::from_toml_str(SHELF_MANIFEST).expect("manifest");
+        let mut input = super::super::tests::manager_input_stub();
+        input.widgets = vec![super::super::ManagerWidgetEntry {
+            instance_key: manifest.widget.id.clone(),
+            instance_index: 1,
+            manifest,
+            source: deskkit_common::package::PackageSource::Bundled,
+            enabled: true,
+            selected_size: WidgetSize::Small2x2,
+            config_values: std::collections::BTreeMap::default(),
+            status_note: None,
+            load_failed: false,
+            safe_mode_paused: false,
+            card_changed_settings: vec!["mode".to_string()],
+            content_tag: String::new(),
+            tone_override: None,
+            category_id: "system".to_string(),
+            font_override: None,
+        }];
+        let overlay = super::super::ManagerPreviewOverlay {
+            thumbnails: ["cpu", "memory"]
+                .into_iter()
+                .map(|mode| crate::ManagerPreviewThumbnail {
+                    widget_id: "com.example.monitor".to_string(),
+                    size: WidgetSize::Medium4x2,
+                    mode: Some(mode.to_string()),
+                    result: Ok(shelf_thumbnail(gpu, mode, 1.2)),
+                })
+                .collect(),
+            content_scroll,
+            ..Default::default()
+        };
+        let mut ui =
+            super::super::preview_ui_state(&input, &overlay, MANAGER_TAB_GALLERY, SHELF_SCALE);
+        let mut now = Instant::now();
+        while ui.step_animations(now) {
+            now += ms(16);
+        }
+        ui
+    }
+
+    const SHELF_SCALE: f32 = 1.5;
+
+    fn paint_shelf(gpu: &SharedGpuDevice, ui: &mut ManagerUiState) -> OffscreenFrame {
+        let size = (ui.window_width_dip, ui.window_height_dip);
+        capture(gpu, size, SHELF_SCALE, &mut |ctx| {
+            // SAFETY: 位於 `capture` 的繪製區間內。
+            unsafe { super::super::paint_manager_window(ctx, gpu, ui, false) }.expect("paint");
+        })
+    }
+
+    fn card_hit(mode: &str) -> HitId {
+        HitId::ShelfCard(0, Some(mode.to_string()), WidgetSize::Medium4x2)
+    }
+
+    fn card_id(mode: &str) -> ShelfCardId {
+        (
+            "com.example.monitor".to_string(),
+            Some(mode.to_string()),
+            WidgetSize::Medium4x2,
+        )
+    }
+
+    fn zone(ui: &ManagerUiState, id: &HitId) -> D2D_RECT_F {
+        ui.hits.iter().find(|z| z.id == *id).expect("hit zone").rect
+    }
+
+    /// 滑鼠移到卡片上 `(fx, fy)`（0–1）的位置，走與 `WM_MOUSEMOVE` 相同的命中與更新。
+    fn point(ui: &mut ManagerUiState, mode: &str, (fx, fy): (f32, f32), now: Instant) -> bool {
+        let r = zone(ui, &card_hit(mode));
+        let at = (
+            r.left + (r.right - r.left) * fx,
+            r.top + (r.bottom - r.top) * fy,
+        );
+        let hit = ui.hit_at(at.0, at.1);
+        assert_eq!(hit, Some(card_hit(mode)));
+        ui.point_shelf_card(hit.as_ref(), at, now)
+    }
+
+    /// 計時器迴圈：回傳要求了幾格與最後的時間。
+    fn run_timer(ui: &mut ManagerUiState, mut now: Instant) -> (u32, Instant) {
+        let mut frames = 0;
+        while ui.animating {
+            now += ms(8);
+            ui.step_animations(now);
+            ui.recheck_card_hover(now);
+            frames += 1;
+            assert!(frames < 200, "timer never stops");
+        }
+        (frames, now)
+    }
+
+    #[test]
+    fn shelf_requests_no_frames_once_the_tilt_has_settled() {
+        let gpu = SharedGpuDevice::new_warp().expect("warp");
+        let mut ui = shelf(&gpu, 0.0);
+        paint_shelf(&gpu, &mut ui);
+        assert!(!ui.animating, "at rest before the pointer arrives");
+        let start = Instant::now();
+        assert!(!point(&mut ui, "cpu", (0.9, 0.2), start));
+        assert!(ui.animating, "the timer is asked for");
+        let (frames, mut now) = run_timer(&mut ui, start);
+        assert!((10..=50).contains(&frames), "{frames} frames of 8 ms");
+        assert!(ui.shelf_tilt.deck.pose(&card_id("cpu")).nx > 0.7);
+
+        // 靜止後：同位置的滑鼠訊息、每秒更新的重畫與重複檢查都不再要求任何一格
+        let mut requests = 0;
+        for _ in 0..100 {
+            now += ms(50);
+            requests += u32::from(point(&mut ui, "cpu", (0.9, 0.2), now));
+            ui.recheck_card_hover(now);
+            requests += u32::from(ui.animating);
+        }
+        assert_eq!(requests, 0);
+
+        // 離開後放平，再次完全停止
+        assert!(!ui.end_card_hover(now));
+        let (frames, now) = run_timer(&mut ui, now);
+        assert!((10..=50).contains(&frames), "{frames}");
+        assert!(!ui.end_card_hover(now) && !ui.animating);
+        assert_eq!(ui.shelf_tilt.deck.active_cards(), 0);
+    }
+
+    #[test]
+    fn a_new_picture_during_hover_neither_restarts_nor_jerks_the_tilt() {
+        let gpu = SharedGpuDevice::new_warp().expect("warp");
+        let mut ui = shelf(&gpu, 0.0);
+        paint_shelf(&gpu, &mut ui);
+        let start = Instant::now();
+        point(&mut ui, "cpu", (1.0, 1.0), start);
+        ui.step_animations(start + ms(60));
+        let before = ui.shelf_tilt.deck.pose(&card_id("cpu"));
+        assert!(before.nx > 0.1 && before.nx < 0.9, "mid-flight: {before:?}");
+
+        let key =
+            super::super::gallery_paint::thumb_key(&ui, 0, WidgetSize::Medium4x2, Some("cpu"))
+                .expect("key");
+        let fresh = Ok(shelf_thumbnail(&gpu, "更新", 1.2));
+        ui.store_thumbnail(key, super::super::gallery_runtime::thumb_state_from(fresh));
+        paint_shelf(&gpu, &mut ui);
+        ui.recheck_card_hover(start + ms(60));
+        assert_eq!(ui.shelf_tilt.deck.pose(&card_id("cpu")), before);
+
+        // 與沒有更新時走同一條軌跡、在同一個時限內靜止
+        let mut reference = CardTiltDeck::new();
+        reference.pointer_moved(
+            &1,
+            PLACE,
+            (PLACE.card.right, PLACE.card.bottom),
+            false,
+            start,
+        );
+        reference.advance(start + ms(60));
+        for t in [100, 200, 300, 400] {
+            ui.step_animations(start + ms(t));
+            reference.advance(start + ms(t));
+            let (a, b) = (ui.shelf_tilt.deck.pose(&card_id("cpu")), reference.pose(&1));
+            assert!(near(a.nx, b.nx) && near(a.ny, b.ny) && near(a.lift, b.lift));
+        }
+        assert!(!ui.animating);
+    }
+
+    #[test]
+    fn labels_and_hit_zones_stay_flat_and_the_hovered_card_is_drawn_last() {
+        let gpu = SharedGpuDevice::new_warp().expect("warp");
+        let mut ui = shelf(&gpu, 0.0);
+        let flat_frame = paint_shelf(&gpu, &mut ui);
+        let flat_hits: Vec<(HitId, D2D_RECT_F)> =
+            ui.hits.iter().map(|z| (z.id.clone(), z.rect)).collect();
+        let start = Instant::now();
+        // 第一張卡片：依原順序會被後面的鄰居蓋住
+        point(&mut ui, "cpu", (1.0, 0.0), start);
+        run_timer(&mut ui, start);
+        let deck = &ui.shelf_tilt.deck;
+        assert!(deck.paint_layer(&card_id("cpu")) > deck.paint_layer(&card_id("memory")));
+        let tilted = paint_shelf(&gpu, &mut ui);
+        let hits: Vec<(HitId, D2D_RECT_F)> =
+            ui.hits.iter().map(|z| (z.id.clone(), z.rect)).collect();
+        assert_eq!(hits, flat_hits, "same zones in the same (keyboard) order");
+        assert_ne!(tilted.bgra_pixels, flat_frame.bgra_pixels);
+        // 「加入」畫在卡片與投影之上：半透明底色只容許透出少許投影
+        let add = zone(
+            &ui,
+            &HitId::ShelfAdd(0, Some("cpu".to_string()), WidgetSize::Medium4x2),
+        );
+        let (cx, cy) = (
+            px(f32::midpoint(add.left, add.right) * SHELF_SCALE),
+            px(f32::midpoint(add.top, add.bottom) * SHELF_SCALE),
+        );
+        for x in cx - 30..cx + 30 {
+            for y in cy - 10..cy + 10 {
+                let (a, b) = (
+                    tilted.pixel_bgra(x, y).expect("pixel"),
+                    flat_frame.pixel_bgra(x, y).expect("pixel"),
+                );
+                assert!(a.2.abs_diff(b.2) < 40, "{x},{y}: {a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tilted_card_is_clipped_at_the_shelf_viewport() {
+        let gpu = SharedGpuDevice::new_warp().expect("warp");
+        let mut ui = shelf(&gpu, 0.0);
+        paint_shelf(&gpu, &mut ui);
+        let card = zone(&ui, &card_hit("cpu"));
+        // 捲到卡片只露出下半部
+        let scroll = f32::midpoint(card.top, card.bottom) - ui.list_clip_top;
+        let mut ui = shelf(&gpu, scroll);
+        let flat = paint_shelf(&gpu, &mut ui);
+        let card = zone(&ui, &card_hit("cpu"));
+        assert!(card.top < ui.list_clip_top && card.bottom > ui.list_clip_top);
+        let start = Instant::now();
+        point(&mut ui, "cpu", (0.0, 0.95), start);
+        run_timer(&mut ui, start);
+        let tilted = paint_shelf(&gpu, &mut ui);
+        assert_ne!(tilted.bgra_pixels, flat.bgra_pixels);
+        let row = tilted.width_px as usize * 4;
+        let above = row * px((ui.list_clip_top - 1.0) * SHELF_SCALE) as usize;
+        assert!(tilted.bgra_pixels[..above] == flat.bgra_pixels[..above]);
+    }
+
+    #[test]
+    fn hover_ends_when_the_window_page_or_layout_moves_away() {
+        let gpu = SharedGpuDevice::new_warp().expect("warp");
+        let mut ui = shelf(&gpu, 0.0);
+        let mut now = Instant::now();
+        let mut hover = |ui: &mut ManagerUiState| {
+            paint_shelf(&gpu, ui);
+            now += Duration::from_secs(1);
+            point(ui, "cpu", (0.9, 0.9), now);
+            now = run_timer(ui, now).1;
+            assert!(!ui.shelf_tilt.deck.pose(&card_id("cpu")).is_flat());
+            now
+        };
+        // 視窗離開前景：放平；在背景時滑過也不再傾斜
+        let t = hover(&mut ui);
+        ui.window_active = false;
+        ui.recheck_card_hover(t);
+        assert!(ui.animating);
+        run_timer(&mut ui, t);
+        assert_eq!(ui.shelf_tilt.deck.active_cards(), 0);
+        assert!(!point(&mut ui, "cpu", (0.5, 0.5), t + ms(500)) && !ui.animating);
+        ui.window_active = true;
+
+        // 按下卡片：放平，按下的底色才會與卡片重合
+        let t = hover(&mut ui);
+        assert!(ui.press.press(Some(card_hit("cpu"))));
+        ui.recheck_card_hover(t);
+        run_timer(&mut ui, t);
+        assert_eq!(ui.shelf_tilt.deck.active_cards(), 0);
+        let _ = ui.press.cancel();
+
+        // 內容捲走：游標底下已經不是這張卡片
+        let t = hover(&mut ui);
+        for z in &mut ui.hits {
+            z.rect.top -= 400.0;
+            z.rect.bottom -= 400.0;
+        }
+        ui.recheck_card_hover(t);
+        run_timer(&mut ui, t);
+        assert_eq!(ui.shelf_tilt.deck.active_cards(), 0);
+
+        // 換分頁：立即清除並釋放效果
+        let t = hover(&mut ui);
+        paint_shelf(&gpu, &mut ui);
+        assert!(ui.shelf_tilt.renderer.holds_effects());
+        ui.active_tab = super::super::MANAGER_TAB_APPEARANCE;
+        ui.recheck_card_hover(t);
+        assert!(!ui.shelf_tilt.renderer.holds_effects() && !ui.animating);
+        assert_eq!(ui.shelf_tilt.deck.active_cards(), 0);
+    }
+
+    #[test]
+    fn high_contrast_border_on_the_shelf_needs_single_repaints_only() {
+        let gpu = SharedGpuDevice::new_warp().expect("warp");
+        let mut ui = shelf(&gpu, 0.0);
+        ui.theme = ThemeMode::HighContrast;
+        paint_shelf(&gpu, &mut ui);
+        let now = Instant::now();
+        assert!(point(&mut ui, "cpu", (0.9, 0.9), now), "one repaint");
+        assert!(!ui.animating);
+        assert!(
+            !point(&mut ui, "cpu", (0.2, 0.2), now),
+            "none within the card"
+        );
+        // 視窗離開前景時外框已經畫在畫面上：再要剛好一格把它擦掉
+        ui.window_active = false;
+        ui.recheck_card_hover(now);
+        assert_eq!(run_timer(&mut ui, now).0, 1);
+        assert!(!ui.shelf_tilt.deck.emphasized(&card_id("cpu")));
+    }
+
+    /// 人工檢視用（同 [`writes_pose_sheet_when_asked`]）：整個管理中心視窗。
+    #[test]
+    fn writes_shelf_when_asked() {
+        let Some(dir) = std::env::var_os("DESKKIT_TILT_PNG_DIR") else {
+            return;
+        };
+        let gpu = SharedGpuDevice::new_warp().expect("warp");
+        for (name, mode, at, high_contrast) in [
+            ("right", "cpu", (1.0, 0.0), false),
+            ("left", "memory", (0.0, 1.0), false),
+            ("contrast", "cpu", (1.0, 0.0), true),
+        ] {
+            let mut ui = shelf(&gpu, 0.0);
+            if high_contrast {
+                ui.theme = ThemeMode::HighContrast;
+            }
+            paint_shelf(&gpu, &mut ui);
+            let now = Instant::now();
+            point(&mut ui, mode, at, now);
+            ui.hovered = Some(card_hit(mode));
+            run_timer(&mut ui, now);
+            let frame = paint_shelf(&gpu, &mut ui);
+            let path = std::path::Path::new(&dir).join(format!("shelf_{name}.png"));
             frame.save_png(&path).expect("save png");
         }
     }

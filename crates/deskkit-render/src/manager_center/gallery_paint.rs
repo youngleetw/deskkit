@@ -19,13 +19,13 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1,
-    D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT, ID2D1Bitmap1,
-    ID2D1DeviceContext,
+    D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1Bitmap1, ID2D1DeviceContext,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::Vector2;
 
 use super::a11y::InfoZone;
+use super::card_tilt::{CardPlace, CardPose, ShelfCardId, draw_static_emphasis};
 use super::gallery::{
     self, ShelfBlock, ShelfCard, ShelfCell, ShelfChoice, ShelfItem, ShelfLayout, ShelfMatch,
     ShelfPackage, ShelfView, THUMB_LABEL_GAP, THUMB_LABEL_H, THUMB_SCALE, ThumbKey, ThumbLookup,
@@ -256,13 +256,15 @@ fn bitmap_for(
 /// 相對於桌面實際大小的比例。展示架與設定頁預覽的卡片都只由這裡繪製。
 ///
 /// 剛產生的縮圖在骨架佔位框上以約 150 ms 淡入（`FP-15`）；骨架的示意條同時以 `1 - 不透明度` 淡出，
-/// 不會從半透明的縮圖底下透出來。舊縮圖暫代時直接換上，不閃爍。
+/// 不會從半透明的縮圖底下透出來。舊縮圖暫代時直接換上，不閃爍。`tilt` 為展示架的卡片身分，滑過時依它
+/// 傾斜或加上靜態外框（`T2.3`）；設定頁預覽沒有。
 unsafe fn draw_thumbnail(
     page: &PageCtx<'_>,
     ui: &mut ManagerUiState,
     key: &ThumbKey,
     card: FocusRect,
     display_scale: f32,
+    tilt: Option<&ShelfCardId>,
 ) -> Result<(), RenderError> {
     let (image_key, outset, failed) = match ui.thumbs.lookup(key) {
         ThumbLookup::Exact(ThumbState::Ready(img)) => (Some(key.clone()), img.outset_dip, None),
@@ -287,15 +289,14 @@ unsafe fn draw_thumbnail(
         }
         if let Some(bmp) = bitmap {
             // 快取的陰影外擴以縮圖比例記錄；以其他比例顯示（設定頁預覽）時等比換算
-            let dest = rect(card.inflate(outset * display_scale / THUMB_SCALE));
-            page.ctx.DrawBitmap(
-                &bmp,
-                Some(&raw const dest),
-                opacity,
-                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                None,
-                None,
-            );
+            let place = CardPlace {
+                card: rect(card),
+                outset: outset * display_scale / THUMB_SCALE,
+                radius: CARD_CORNER_RADIUS_DIP * display_scale,
+            };
+            let pose = tilt.map_or(CardPose::FLAT, |id| ui.shelf_tilt.deck.pose(id));
+            let renderer = &mut ui.shelf_tilt.renderer;
+            renderer.draw(page.ctx, &bmp, &place, pose, opacity)?;
         } else if failed.is_some() {
             draw_ui_text(
                 page.ctx,
@@ -307,6 +308,19 @@ unsafe fn draw_thumbnail(
                 page.colors.text_secondary,
                 1,
             )?;
+        }
+        if tilt.is_some_and(|id| ui.shelf_tilt.deck.emphasized(id)) {
+            let place = CardPlace {
+                card: rect(card),
+                outset: 0.0,
+                radius: CARD_CORNER_RADIUS_DIP * display_scale,
+            };
+            let color = if page.colors.high_contrast {
+                page.colors.accent
+            } else {
+                page.colors.accent_ui
+            };
+            draw_static_emphasis(page.ctx, &place, color)?;
         }
     }
     Ok(())
@@ -1106,8 +1120,37 @@ unsafe fn paint_section(
             return paint_section_failure(page, ui, &entry, section.widget, body, visible);
         }
         paint_section_controls(page, ui, section, block, top, visible)?;
+        // 卡片的畫面先畫完、傾斜中的最後畫；名稱與「加入」再依原順序疊上，永遠平放且不被投影蓋住
+        let mut pictures = Vec::with_capacity(section.cards.len());
         for (card, cell) in section.cards.iter().zip(&block.cells) {
-            paint_shelf_cell(page, ui, &entry, section, card, cell, top, scale, list_clip)?;
+            let id = ui.shelf_card_id(section.widget, card.mode.as_deref(), card.size);
+            let layer = id
+                .as_ref()
+                .map_or(0, |id| ui.shelf_tilt.deck.paint_layer(id));
+            pictures.push((layer, id, card, cell));
+        }
+        pictures.sort_by_key(|(layer, ..)| *layer);
+        for (_, id, card, cell) in pictures {
+            let picture = FocusRect::new(
+                page.x0 + cell.card.left,
+                top + cell.card.top,
+                page.x0 + cell.card.right,
+                top + cell.card.bottom,
+            );
+            let priority = gallery::thumb_priority(
+                picture.top,
+                picture.bottom,
+                list_clip,
+                ui.window_height_dip,
+            );
+            if priority == gallery::ThumbPriority::Visible {
+                if let Some(key) = thumb_key(ui, section.widget, card.size, card.mode.as_deref()) {
+                    draw_thumbnail(page, ui, &key, picture, scale, id.as_ref())?;
+                }
+            }
+        }
+        for (card, cell) in section.cards.iter().zip(&block.cells) {
+            paint_shelf_cell(page, ui, &entry, section, card, cell, top, list_clip)?;
         }
     }
     Ok(())
@@ -1398,7 +1441,7 @@ unsafe fn draw_choice_pill(
     }
 }
 
-/// 展示架的一格：卡片（[`draw_thumbnail`]）、名稱列與「加入」列。命中區與待產生的縮圖全部登記，只畫看得見的。
+/// 展示架的一格：名稱列與「加入」列（卡片的畫面已由 [`paint_section`] 畫好）。命中區與待產生的縮圖全部登記，只畫看得見的。
 #[allow(clippy::too_many_arguments)]
 unsafe fn paint_shelf_cell(
     page: &PageCtx<'_>,
@@ -1408,7 +1451,6 @@ unsafe fn paint_shelf_cell(
     card: &ShelfCard,
     cell: &ShelfCell,
     top: f32,
-    scale: f32,
     list_clip: f32,
 ) -> Result<(), RenderError> {
     let w = section.widget;
@@ -1442,9 +1484,6 @@ unsafe fn paint_shelf_cell(
     let add = FocusRect::new(action.left, action.top, action.left + add_w, action.bottom);
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        if priority == gallery::ThumbPriority::Visible {
-            draw_thumbnail(page, ui, &key, picture, scale)?;
-        }
         if action.bottom >= list_clip && title.top <= ui.window_height_dip {
             let count = card_desktop_count(ui, w, card);
             let title_end = draw_cell_title(page, section, card, title)?;
@@ -1810,7 +1849,7 @@ pub unsafe fn paint_detail_preview(
                 mode: None,
                 priority: gallery::ThumbPriority::Visible,
             });
-            draw_thumbnail(page, ui, &key, card, scale)?;
+            draw_thumbnail(page, ui, &key, card, scale, None)?;
         }
         let caption = format!(
             "{}{}",
