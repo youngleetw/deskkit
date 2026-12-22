@@ -1,0 +1,364 @@
+use deskkit_sdk::{FlatNodeKind, ThemeMode};
+
+use super::*;
+
+#[test]
+fn adds_toggles_and_clears_notes_items() {
+    let mut w = TodoMode::default();
+    assert!(w.on_init("[ ] 買牛奶\n[x] 寄信").is_ok());
+    assert_eq!(w.len(), 2);
+
+    assert!(w.on_action_with_payload("add_item", Some("完成 DeskKit 壓測")));
+    assert_eq!(w.len(), 3);
+
+    assert!(w.on_action("toggle:0"));
+    assert!(w.on_action("clear_done"));
+    assert_eq!(w.len(), 1);
+    assert!(w.serialize_items().contains("買牛奶"));
+
+    let ctx = FrameContext::for_size(WidgetSize::Medium4x2, ThemeMode::Dark, 1.0);
+    assert!(matches!(w.on_render(&ctx), UiNode::VStack { .. }));
+}
+
+#[test]
+fn cloud_items_merge_after_local_and_toggle_writes_back() {
+    let mut w = TodoMode::default();
+    let config = concat!(
+        "[ ] 買牛奶\n",
+        "todo_account_state=v1;g=connected;m=pending;a=none\n",
+        "todo_state=v1;st=ok;at=1700000000;t=g~abc123~0~買蛋;t=m~xyz789~1~寄信",
+    );
+    assert!(w.on_init(config).is_ok());
+    // 本機項目在前、雲端項目在後；雲端項目的完成狀態以線路為準
+    assert_eq!(w.len(), 3);
+    assert_eq!(w.items[0].text, "買牛奶");
+    assert!(w.items[0].cloud.is_none());
+    assert_eq!(w.items[1].text, "買蛋");
+    assert_eq!(
+        w.items[1].cloud,
+        Some((TodoSource::Google, "abc123".to_string()))
+    );
+    assert!(!w.items[1].done);
+    assert!(w.items[2].done);
+    // 帳號連結狀態解析
+    assert_eq!(w.accounts.google, AccountLink::Connected);
+    assert_eq!(w.accounts.microsoft, AccountLink::Pending);
+    assert_eq!(w.accounts.apple, AccountLink::None);
+    // 雲端項目勾選：本地翻轉完成狀態（回寫由 host_open_uri 發出）
+    assert!(w.on_action("toggle:1"));
+    assert!(w.items[1].done);
+    // 雲端項目不寫入筆記持久化內容
+    assert!(w.serialize_items().contains("買牛奶"));
+    assert!(!w.serialize_items().contains("買蛋"));
+    // 其他 Manifest 設定行不影響清單內容
+    let mut w2 = TodoMode::default();
+    assert!(
+        w2.on_init("[ ] 買牛奶\ngoogle_client_id=abc.apps.googleusercontent.com\napple_id=someone@icloud.com\n")
+            .is_ok()
+    );
+    assert_eq!(w2.len(), 1);
+    assert_eq!(w2.items[0].text, "買牛奶");
+}
+
+#[test]
+fn cloud_caption_shows_message_or_connected_accounts() {
+    let render_large = |w: &TodoMode| {
+        w.on_render(&FrameContext::for_size(
+            WidgetSize::Large4x4,
+            ThemeMode::Dark,
+            1.0,
+        ))
+        .to_flat_nodes()
+    };
+    // 同步訊息優先顯示
+    let mut w = TodoMode::default();
+    assert!(
+        w.on_init("[ ] 買牛奶\ntodo_state=v1;st=err;msg=同步失敗，請稍後再試\n")
+            .is_ok()
+    );
+    assert!(
+        texts(&render_large(&w))
+            .iter()
+            .any(|(t, _)| t == "同步失敗，請稍後再試")
+    );
+    // 無訊息但有已連結帳號：顯示來源清單
+    let mut w2 = TodoMode::default();
+    assert!(
+        w2.on_init("[ ] 買牛奶\ntodo_account_state=v1;g=connected;m=none;a=connected\n")
+            .is_ok()
+    );
+    assert!(
+        texts(&render_large(&w2))
+            .iter()
+            .any(|(t, _)| t == "雲端同步：Google、iCloud")
+    );
+    // 無任何雲端狀態：不顯示狀態列
+    let mut w3 = TodoMode::default();
+    assert!(w3.on_init("[ ] 買牛奶").is_ok());
+    assert!(
+        !texts(&render_large(&w3))
+            .iter()
+            .any(|(t, _)| t.starts_with("雲端同步"))
+    );
+}
+
+#[test]
+fn account_message_rendered_until_ttl_expires() {
+    let render = |w: &TodoMode| {
+        w.on_render(&FrameContext::for_size(
+            WidgetSize::Large4x4,
+            ThemeMode::Dark,
+            1.0,
+        ))
+        .to_flat_nodes()
+    };
+    // 新的帳號訊息優先顯示（例如憑證保存失敗的原因）
+    let mut w = TodoMode::default();
+    assert!(w
+        .on_init(
+            "[ ] 買牛奶\ntodo_account_state=v1;g=connected;a=connected;at=1000;msg=iCloud 憑證保存失敗\n"
+        )
+        .is_ok());
+    w.last_timestamp_ms = 1_010_000; // 訊息後 10 秒
+    assert!(
+        texts(&render(&w))
+            .iter()
+            .any(|(t, _)| t == "iCloud 憑證保存失敗")
+    );
+    // 超過 TTL（150 秒）後退回已連結帳號清單
+    w.last_timestamp_ms = 1_200_000;
+    let shown = texts(&render(&w));
+    assert!(!shown.iter().any(|(t, _)| t == "iCloud 憑證保存失敗"));
+    assert!(shown.iter().any(|(t, _)| t == "雲端同步：Google、iCloud"));
+    // 下一次沒有附訊息的狀態推送：舊訊息失效
+    let mut w2 = TodoMode::default();
+    assert!(
+        w2.on_init("[ ] 買牛奶\ntodo_account_state=v1;g=connected;at=1000;msg=需要重新連結\n")
+            .is_ok()
+    );
+    w2.last_timestamp_ms = 1_000_000;
+    assert!(texts(&render(&w2)).iter().any(|(t, _)| t == "需要重新連結"));
+    assert!(
+        w2.on_config_changed("todo_account_state=v1;g=connected\n")
+            .is_ok()
+    );
+    assert!(!texts(&render(&w2)).iter().any(|(t, _)| t == "需要重新連結"));
+}
+
+#[test]
+fn todo_host_actions_forward_to_host() {
+    let mut w = TodoMode::default();
+    assert!(w.on_action("sync_todo"));
+    assert!(w.on_action("connect_google"));
+    assert!(w.on_action("disconnect_google"));
+    assert!(w.on_action("connect_microsoft"));
+    assert!(w.on_action("disconnect_microsoft"));
+    assert!(w.on_action("connect_apple"));
+    assert!(w.on_action("disconnect_apple"));
+    assert!(!w.on_action("unknown_action"));
+}
+
+#[test]
+fn empty_list_says_so_at_every_size() {
+    // 空清單：大尺寸顯示「沒有待辦事項」，小尺寸也有一行說明
+    let mut empty = TodoMode::default();
+    assert!(empty.on_config_changed("").is_ok());
+    for size in [
+        WidgetSize::Small2x2,
+        WidgetSize::Medium4x2,
+        WidgetSize::Large4x4,
+        WidgetSize::XLarge6x4,
+    ] {
+        let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+        let all = texts(&empty.on_render(&ctx).to_flat_nodes());
+        assert_eq!(all[0].0, TITLE);
+        assert!(all.iter().any(|(t, _)| t == "沒有待辦事項"), "{size:?}");
+    }
+}
+
+/// 清單有項目時（不論是否全部完成）各尺寸都照列，不以完成插圖取代清單。
+#[test]
+fn finished_items_stay_listed_and_can_be_unchecked() {
+    let mut w = TodoMode::default();
+    for (lines, count) in [
+        ("[x] 寄信\n[x] 買牛奶", 2),
+        ("[x] 一\n[x] 二\n[x] 三", 3),
+        ("[x] 寄信\n[ ] 買牛奶", 2),
+    ] {
+        assert!(w.on_init(lines).is_ok());
+        for size in SIZES {
+            assert_eq!(toggles(&w, size), count, "{lines:?} {size:?}");
+            let flat = w.on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.0));
+            assert!(
+                !flat
+                    .iter()
+                    .any(|n| matches!(&n.kind, FlatNodeKind::Image { .. })),
+                "{lines:?} {size:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn empty_state_illustration_only_when_nothing_is_listed() {
+    let mut w = TodoMode::default();
+    assert!(w.on_init("[x] 寄信\n[x] 買牛奶").is_ok());
+    // 「只看未完成」樣式下全部完成：清單沒有可列出的項目，卡片中央顯示「全部完成」
+    assert!(w.on_action("cycle_style"));
+    assert!(w.on_action("cycle_style"));
+    assert_eq!(w.style, NotesStyle::FocusTop);
+    for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+        let flat = w
+            .on_render(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+            .to_flat_nodes();
+        let all = texts(&flat);
+        assert!(all.iter().any(|(t, _)| t == "全部完成"), "{size:?}");
+        assert!(!all.iter().any(|(t, _)| t == "寄信"), "{size:?}");
+    }
+    // 清單為空：插圖與「沒有待辦事項」
+    let mut empty = TodoMode::default();
+    assert!(empty.on_config_changed("").is_ok());
+    let flat = empty
+        .on_render(&FrameContext::for_size(
+            WidgetSize::Large4x4,
+            ThemeMode::Dark,
+            1.0,
+        ))
+        .to_flat_nodes();
+    assert!(flat.iter().any(|n| matches!(
+        &n.kind,
+        FlatNodeKind::Image { asset_id, .. } if asset_id.starts_with("icon:check")
+    )));
+    assert!(texts(&flat).iter().any(|(t, _)| t == "沒有待辦事項"));
+}
+
+fn texts(flat: &[FlatUiNode]) -> Vec<(String, SemanticColor)> {
+    flat.iter()
+        .filter_map(|n| match &n.kind {
+            FlatNodeKind::Text { content, color, .. } => Some((content.clone(), *color)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn actions(flat: &[FlatUiNode]) -> Vec<String> {
+    flat.iter()
+        .filter_map(|n| match &n.kind {
+            FlatNodeKind::Button { action_id, .. } => Some(action_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+const SIZES: [WidgetSize; 4] = [
+    WidgetSize::Small2x2,
+    WidgetSize::Medium4x2,
+    WidgetSize::Large4x4,
+    WidgetSize::XLarge6x4,
+];
+
+fn with_items(count: usize) -> TodoMode {
+    let mut w = TodoMode::default();
+    let lines: Vec<String> = (1..=count).map(|i| format!("[ ] 項目 {i}")).collect();
+    assert!(w.on_config_changed(&lines.join("\n")).is_ok());
+    w
+}
+
+fn toggles(w: &TodoMode, size: WidgetSize) -> usize {
+    let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+    actions(&w.on_render_flat(&ctx))
+        .iter()
+        .filter(|a| a.starts_with("toggle:"))
+        .count()
+}
+
+/// 舊套件 KV `notes_v1` 的內容可讀，清空過的清單重新載入後仍是空的。
+#[test]
+fn legacy_kv_content_round_trips_and_an_emptied_list_stays_empty() {
+    let mut w = TodoMode::default();
+    w.restore_items("[ ] 買牛奶\n[x] 寄信\n[X] 繳電費");
+    assert_eq!(w.len(), 3);
+    assert_eq!(w.serialize_items(), "[ ] 買牛奶\n[x] 寄信\n[x] 繳電費");
+    w.restore_items("");
+    w.apply_config("mode=todo\ngoogle_client_id=\ndisplay_style=ring_focus");
+    assert!(w.is_empty());
+}
+
+#[test]
+fn every_item_is_listed_or_counted() {
+    for (size, cap) in SIZES.into_iter().zip([3, 6, 7, 12]) {
+        for count in 1..=12 {
+            let w = with_items(count);
+            let shown = toggles(&w, size);
+            let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
+            let hidden: usize = texts(&w.on_render_flat(&ctx))
+                .iter()
+                .find_map(|(t, _)| t.strip_prefix("還有 ")?.strip_suffix(" 項")?.parse().ok())
+                .unwrap_or(0);
+            assert_eq!(shown + hidden, count, "{size:?}");
+            assert_eq!(hidden == 0, count <= cap, "{size:?} {count}");
+        }
+    }
+}
+
+/// 列距固定：項目少時不被拉散，項目多時整份清單仍放得進可用高度。
+#[test]
+fn row_spacing_is_capped_and_always_fits() {
+    assert!((row_gap(3, TALL_LIST_HEIGHT) - MAX_ROW_GAP).abs() < f32::EPSILON);
+    // 雲端狀態佔用高度時，清單同時少一列（見 `tall_rows`）
+    for (rows, height) in [
+        (5_u8, TALL_LIST_HEIGHT - PROGRESS_HEIGHT),
+        (7, TALL_LIST_HEIGHT),
+        (6, TALL_LIST_HEIGHT - CLOUD_HEIGHT),
+        (4, TALL_LIST_HEIGHT - CLOUD_HEIGHT - PROGRESS_HEIGHT),
+    ] {
+        let breaks = f32::from(rows) - 1.0;
+        let gap = row_gap(usize::from(rows), height);
+        let used = f32::from(rows) * ROW_HEIGHT + breaks * (1.0 + 2.0 * gap);
+        assert!(used <= height + 0.1, "{rows} {height} {used}");
+    }
+    assert!(row_gap(1, 100.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn cloud_sync_is_requested_at_most_once_a_minute() {
+    let mut w = TodoMode::default();
+    assert!(!w.sync_due(0));
+    assert!(w.on_init("todo_account_state=v1;g=connected").is_ok());
+    assert!(w.sync_due(1_000));
+    assert!(!w.sync_due(2_000));
+    assert!(!w.sync_due(60_999));
+    assert!(w.sync_due(61_000));
+}
+
+/// 長文字原樣交給排版引擎省略，且字級不低於正文下限。
+#[test]
+fn long_items_are_not_cut_by_the_widget() {
+    let long = "整理季度資安稽核報告並寄給客戶窗口確認後續時程與出席名單";
+    let mut w = TodoMode::default();
+    assert!(w.on_config_changed(&format!("[ ] {long}")).is_ok());
+    for size in SIZES {
+        let flat = w.on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.0));
+        assert!(flat.iter().any(|n| matches!(
+            &n.kind,
+            FlatNodeKind::Text { content, size, ellipsis: true, .. }
+                if content == long && *size >= 13.0
+        )));
+    }
+}
+
+/// 小尺寸只在有訊息時才讓出一行；一般的已連結狀態不佔空間。
+#[test]
+fn small_sizes_only_give_up_a_row_for_messages() {
+    let mut w = with_items(3);
+    assert!(
+        w.on_config_changed("todo_account_state=v1;g=connected")
+            .is_ok()
+    );
+    assert_eq!(toggles(&w, WidgetSize::Small2x2), 3);
+    assert!(
+        w.on_config_changed("todo_state=v1;st=err;msg=同步失敗")
+            .is_ok()
+    );
+    assert_eq!(toggles(&w, WidgetSize::Small2x2), 1);
+}

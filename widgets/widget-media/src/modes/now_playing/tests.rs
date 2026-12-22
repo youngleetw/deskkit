@@ -1,0 +1,252 @@
+use deskkit_sdk::{AudioSnapshot, FlatNodeKind, ThemeMode};
+
+use super::*;
+
+const SIZES: [WidgetSize; 4] = [
+    WidgetSize::Small2x2,
+    WidgetSize::Medium4x2,
+    WidgetSize::Large4x4,
+    WidgetSize::XLarge6x4,
+];
+
+fn flat(w: &NowPlayingMode, size: WidgetSize) -> Vec<FlatUiNode> {
+    w.on_render_flat(&FrameContext::for_size(size, ThemeMode::Dark, 1.0))
+}
+
+fn texts(w: &NowPlayingMode, size: WidgetSize) -> Vec<String> {
+    flat(w, size)
+        .into_iter()
+        .filter_map(|n| match n.kind {
+            // 「[center]」是宿主的置中標記，不是文字內容
+            FlatNodeKind::Text { content, .. } => Some(content.replace("[center]", "")),
+            _ => None,
+        })
+        .collect()
+}
+
+fn has(w: &NowPlayingMode, size: WidgetSize, wanted: &str) -> bool {
+    texts(w, size).iter().any(|t| t == wanted)
+}
+
+/// (`action_id`, 標籤, 圖示)
+fn buttons(w: &NowPlayingMode, size: WidgetSize) -> Vec<(String, String, String)> {
+    flat(w, size)
+        .into_iter()
+        .filter_map(|n| match n.kind {
+            FlatNodeKind::Button {
+                action_id,
+                label,
+                icon,
+                ..
+            } => Some((action_id, label, icon.unwrap_or_default())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn sliders(w: &NowPlayingMode, size: WidgetSize) -> Vec<(String, f32, SemanticColor)> {
+    flat(w, size)
+        .into_iter()
+        .filter_map(|n| match n.kind {
+            FlatNodeKind::Slider {
+                action_id,
+                ratio,
+                color,
+                ..
+            } => Some((action_id, ratio, color)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn audio(volume_pct: u8, muted: bool) -> MaskedTelemetryBatch {
+    MaskedTelemetryBatch {
+        audio: Some(AudioSnapshot { volume_pct, muted }),
+        ..MaskedTelemetryBatch::default()
+    }
+}
+
+/// 字級下限：所有文字不小於 11.5 DIP。
+fn assert_readable(w: &NowPlayingMode) {
+    for size in SIZES {
+        assert!(flat(w, size).iter().all(|n| match &n.kind {
+            FlatNodeKind::Text { size, content, .. } => *size >= 11.5 && !content.ends_with('…'),
+            _ => true,
+        }));
+    }
+}
+
+fn track(title: &str, artist: &str, album: &str) -> MaskedTelemetryBatch {
+    MaskedTelemetryBatch {
+        media: Some(MediaSnapshot {
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album: album.to_string(),
+            source_app: "Spotify".to_string(),
+            is_playing: true,
+            position_secs: 98,
+            duration_secs: 243,
+        }),
+        ..audio(72, false)
+    }
+}
+
+fn player(config: &str) -> NowPlayingMode {
+    let mut w = NowPlayingMode::default();
+    assert!(w.on_init(config).is_ok());
+    w
+}
+
+const DEVICES: &str = "audio_devices_state = spk1|喇叭 (R)|80|0|1;bt2|Headphones|55|1|0";
+
+#[test]
+fn every_size_has_the_track_and_three_keys() {
+    for style in ["classic", "minimal", "studio"] {
+        let mut w = player(&format!("display_style = {style}"));
+        let batch = track("Midnight City", "M83", "Hurry Up, We're Dreaming");
+        assert!(w.on_telemetry(&batch));
+        assert!(!w.on_telemetry(&batch));
+        assert_readable(&w);
+        for size in SIZES {
+            assert!(has(&w, size, "Midnight City"), "{style} {size:?}");
+            let keys: Vec<_> = buttons(&w, size)
+                .into_iter()
+                .map(|(id, _, icon)| (id, icon))
+                .collect();
+            assert_eq!(
+                keys,
+                [
+                    ("prev".into(), "prev:plain".into()),
+                    ("play_pause".into(), "pause:primary".into()),
+                    ("next".into(), "next:plain".into())
+                ],
+                "{style} {size:?}"
+            );
+            // 進度與時間：2×2 與極簡曲目不顯示
+            let timeline = size != WidgetSize::Small2x2 && style != "minimal";
+            assert_eq!(has(&w, size, "01:38"), timeline, "{style} {size:?}");
+            assert_eq!(has(&w, size, "04:03"), timeline, "{style} {size:?}");
+        }
+        assert!(w.on_action("play_pause"));
+        assert!(
+            buttons(&w, WidgetSize::Medium4x2)
+                .iter()
+                .any(|b| b.2 == "play:primary")
+        );
+    }
+}
+
+/// 沒有播放會話：只說明狀態，不顯示空的進度條或「--:--」。
+#[test]
+fn idle_state_has_no_fake_progress() {
+    let mut w = player("display_style = classic");
+    assert!(!w.on_action("play_pause"));
+    for size in SIZES {
+        assert!(has(&w, size, "未在播放"), "{size:?}");
+        assert!(!has(&w, size, "--:--"), "{size:?}");
+        assert!(
+            !flat(&w, size)
+                .iter()
+                .any(|n| matches!(n.kind, FlatNodeKind::ProgressBar { .. }))
+        );
+    }
+}
+
+/// 工作室風格在 4×2 以上提供音量滑桿；其他風格為純顯示。
+#[test]
+fn studio_style_has_a_real_volume_slider() {
+    let mut studio = player("display_style = studio");
+    assert!(studio.on_telemetry(&audio(72, false)));
+    for size in &SIZES[1..] {
+        let s = sliders(&studio, *size);
+        assert_eq!(s.len(), 1, "{size:?}");
+        assert_eq!(s[0].0, "volume_set");
+        assert!((s[0].1 - 0.72).abs() < 0.001);
+        assert_eq!(s[0].2, SemanticColor::Accent);
+        assert!(has(&studio, *size, "72%"), "{size:?}");
+    }
+    assert!(studio.on_telemetry(&audio(72, true)));
+    assert!(sliders(&studio, WidgetSize::Large4x4)[0].1.abs() < f32::EPSILON);
+    assert!(has(&studio, WidgetSize::Large4x4, "靜音"));
+    for style in ["classic", "minimal"] {
+        let w = player(&format!("display_style = {style}"));
+        assert!(SIZES.iter().all(|size| sliders(&w, *size).is_empty()));
+    }
+}
+
+#[test]
+fn dragging_sets_volume_once_and_unmutes() {
+    let mut w = player("display_style = studio");
+    assert!(w.on_action_with_payload("volume_set", Some("pos:0.5:0.5")));
+    assert_eq!(w.volume_pct, 50);
+    assert!(!w.on_action_with_payload("volume_set", Some("pos:0.5:0.5")));
+    assert!(!w.on_action_with_payload("volume_set", None));
+    w.muted = true;
+    assert!(w.on_action_with_payload("volume_set", Some("pos:0.5:0.5")));
+    assert!(!w.muted);
+}
+
+#[test]
+fn device_rows_mark_the_default_and_switch_output() {
+    for style in ["classic", "minimal", "studio"] {
+        let mut w = player(&format!("display_style = {style}\n{DEVICES}"));
+        for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+            let rows: Vec<_> = buttons(&w, size)
+                .into_iter()
+                .filter(|b| b.0.starts_with("set_device:"))
+                .collect();
+            assert_eq!(
+                rows,
+                [
+                    ("set_device:0".into(), "喇叭 80%".into(), "check".into()),
+                    (
+                        "set_device:1".into(),
+                        "Headphones 靜音".into(),
+                        "speaker_mute".into()
+                    ),
+                ],
+                "{style} {size:?}"
+            );
+        }
+        assert!(w.on_action("set_device:1"));
+        for bad in ["set_device:9", "set_device:x", "set_device:"] {
+            assert!(!w.on_action(bad));
+        }
+    }
+}
+
+/// 長曲名、演出者與裝置名稱：完整交給排版引擎省略，裝置鍵寬度固定、不撐開卡片。
+#[test]
+fn long_names_never_push_the_layout() {
+    let long = "如果可以（電影《月老》主題曲）Extended Version feat. Somebody";
+    let config = "display_style = classic\naudio_devices_state = a|會議室專用藍牙喇叭 Jabra Speak2 75 UC Wireless Edition|100|0|1";
+    let mut w = player(config);
+    assert!(w.on_telemetry(&track(long, "韋禮安 WeiBird & Friends Orchestra", long)));
+    assert_readable(&w);
+    for size in SIZES {
+        assert!(flat(&w, size).iter().any(|n| matches!(
+            &n.kind,
+            FlatNodeKind::Text { content, ellipsis: true, .. } if content == long
+        )));
+        assert!(
+            flat(&w, size)
+                .iter()
+                .filter(|n| matches!(&n.kind, FlatNodeKind::Button { action_id, .. } if action_id.starts_with("set_device:")))
+                .all(|n| n.style.width_dip.is_some())
+        );
+    }
+}
+
+#[test]
+fn hidden_actions_and_options_still_work() {
+    let mut w = player("show_source_app = false\nshow_timeline = false");
+    assert!(w.on_telemetry(&track("Midnight City", "M83", "")));
+    for size in SIZES {
+        assert!(!texts(&w, size).iter().any(|t| t.contains("Spotify")));
+        assert!(!has(&w, size, "01:38"));
+    }
+    for action in ["cycle_style", "toggle_mute", "vol_down", "vol_up"] {
+        assert!(w.on_action(action));
+    }
+    assert_eq!(NowPlayingMode::format_mm_ss(243), "04:03");
+}
