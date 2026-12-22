@@ -6,6 +6,7 @@
 //!
 //! 圖示磚是中性的霜玻璃底與字母或字符；App、資料夾與文件的真實系統圖示由宿主依圖示磚的
 //! 動作識別碼（`open:N`）畫在同一個位置（沙盒碰不到檔案系統，也看不到圖示）。
+//! 項目少時網格的欄數跟著減少、圖示跟著放大並置中，不會縮在卡片一角留下大片空白。
 //! 項目比格子多時，最後一格是「其他 N 個」，點了在管理中心開啟這個啟動器的設定。
 //! 畫面只隨設定改變，不需要任何週期性重繪。
 
@@ -15,7 +16,11 @@ use deskkit_sdk::launcher::{
     self, INVALID_TINT, LauncherEntry, MAX_LAUNCHER_ITEMS, TargetError, TargetKind,
 };
 use deskkit_sdk::tile_icon::{TileFill, TileGlyph, TileIcon, side_for_cell_height};
-use deskkit_sdk::{FrameContext, SemanticColor, UiNode, Widget, WidgetSize, host_open_uri};
+use deskkit_sdk::{
+    CARD_GAP_COMPACT_DIP, CARD_GAP_DIP, CARD_GAP_TIGHT_DIP, CARD_PADDING_DIP, FONT_BODY_MIN_DIP,
+    FONT_SECONDARY_MIN_DIP, FlatNodeKind, FlatUiNode, FrameContext, SemanticColor, UiNode, Widget,
+    WidgetSize, host_open_uri,
+};
 
 /// 宿主動作 URI 前綴。
 const HOST_ACTION: &str = "deskkit-action://";
@@ -23,14 +28,14 @@ const HOST_ACTION: &str = "deskkit-action://";
 const ADD_ACTION_ID: &str = "add";
 /// 「其他 N 個」圖示磚的動作識別碼。
 const MORE_ACTION_ID: &str = "more";
-/// 卡片內距 (DIP)。
-const PADDING: f32 = 16.0;
-/// 圖示磚之間的距離 (DIP)。
-const GAP: f32 = 8.0;
 /// 文字在圖示兩側至少要有的空間 (DIP)：圖示不會比欄寬減去這個值更寬。
 const LABEL_SIDE_ROOM: f32 = 12.0;
-/// 圖示邊長上限 (DIP)。
+/// 圖示邊長上限 (DIP)：放滿的網格與單列網格。
 const MAX_SIDE: f32 = 56.0;
+/// 圖示邊長上限 (DIP)：4×4 卡片項目不多、改用三欄時。
+const ROOMY_SIDE: f32 = 64.0;
+/// 圖示邊長上限 (DIP)：4×4 卡片只有幾個項目、改用兩欄時，以及空白卡片的「新增」。
+const LARGEST_SIDE: f32 = 72.0;
 
 /// 卡片上一個項目：已通過驗證，或填了但不合規則。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,31 +62,56 @@ struct GridSpec {
     rows: u8,
     /// 圖示邊長 (DIP)
     side: u8,
+    /// 圖示磚之間的距離 (DIP)
+    gap: f32,
 }
 
 impl GridSpec {
-    /// 依卡片尺寸計算網格：2×2 為 2×2 格、4×2 為 4×2 格、4×4 為 4×4 格；
-    /// 圖示邊長取「格子高度放得下」與「欄寬留得下文字」兩者較小者。
-    fn for_frame(size: WidgetSize, width: f32, height: f32) -> Self {
-        let (columns, rows) = match size {
-            WidgetSize::Small2x2 => (2_u8, 2_u8),
+    /// 放滿時的欄數與列數：2×2 為 2×2 格、4×2 為 4×2 格、4×4 為 4×4 格。
+    const fn full_cells(size: WidgetSize) -> (u8, u8) {
+        match size {
+            WidgetSize::Small2x2 => (2, 2),
             WidgetSize::Medium4x2 => (4, 2),
             WidgetSize::Large4x4 => (4, 4),
             WidgetSize::XLarge6x4 => (6, 4),
+        }
+    }
+
+    /// 放滿時的網格。
+    fn full(size: WidgetSize, width: f32, height: f32) -> Self {
+        let (columns, rows) = Self::full_cells(size);
+        Self::fit(columns, rows, MAX_SIDE, CARD_GAP_COMPACT_DIP, width, height)
+    }
+
+    /// 依實際要放的圖示磚數量（含「新增」）挑選網格：數量少時用較少的欄列與較大的圖示。
+    fn for_tiles(size: WidgetSize, tiles: usize, width: f32, height: f32) -> Self {
+        let (columns, rows, max_side) = match (size, tiles) {
+            (WidgetSize::Small2x2 | WidgetSize::Medium4x2, 0..=2) => (2, 1, MAX_SIDE),
+            (WidgetSize::Medium4x2, 3) => (3, 1, MAX_SIDE),
+            (WidgetSize::Medium4x2, 4) => (4, 1, MAX_SIDE),
+            (WidgetSize::Large4x4, 0..=4) => (2, 2, LARGEST_SIDE),
+            (WidgetSize::Large4x4, 5..=9) => (3, 3, ROOMY_SIDE),
+            _ => return Self::full(size, width, height),
         };
+        Self::fit(columns, rows, max_side, CARD_GAP_DIP, width, height)
+    }
+
+    /// 圖示邊長取「格子高度放得下」、「欄寬留得下文字」與 `max_side` 三者最小者。
+    fn fit(columns: u8, rows: u8, max_side: f32, gap: f32, width: f32, height: f32) -> Self {
         let cell = |extent: f32, count: u8| {
             let count_f = f32::from(count);
-            ((extent - 2.0 * PADDING - (count_f - 1.0) * GAP) / count_f).max(0.0)
+            ((extent - 2.0 * CARD_PADDING_DIP - (count_f - 1.0) * gap) / count_f).max(0.0)
         };
         let cell_w = cell(width, columns);
         let cell_h = cell(height, rows);
-        let icon_dip = side_for_cell_height(cell_h, (cell_w - LABEL_SIDE_ROOM).min(MAX_SIDE));
+        let icon_dip = side_for_cell_height(cell_h, (cell_w - LABEL_SIDE_ROOM).min(max_side));
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let icon_dip = icon_dip.clamp(0.0, 255.0) as u8;
         Self {
             columns,
             rows,
             side: icon_dip,
+            gap,
         }
     }
 
@@ -179,59 +209,81 @@ impl LauncherWidget {
         Self::secondary_tile(ADD_ACTION_ID, "新增".to_string(), "plus", side)
     }
 
-    /// 尚未釘選任何項目：一個「新增」圖示磚，旁邊（2×2 為下方）說明怎麼加入。
-    fn render_empty(grid: GridSpec, size: WidgetSize) -> UiNode {
-        let add = Self::add_tile(grid.side);
-        if size == WidgetSize::Small2x2 {
-            return UiNode::VStack {
-                gap: 6.0,
-                padding: PADDING,
-                children: vec![
-                    UiNode::Spacer,
-                    add,
-                    UiNode::Spacer,
-                    // 與上方的「新增」同樣置中
-                    UiNode::HStack {
-                        gap: 0.0,
-                        padding: 0.0,
-                        children: vec![
-                            UiNode::Spacer,
-                            UiNode::caption("加入 App、資料夾或網址", 11.0, false),
-                            UiNode::Spacer,
-                        ],
-                    },
-                ],
-            };
-        }
-        let text = UiNode::VStack {
-            gap: 4.0,
+    /// 左右置中的一列。
+    fn centered(node: UiNode) -> UiNode {
+        UiNode::HStack {
+            gap: 0.0,
             padding: 0.0,
-            children: vec![
-                UiNode::Text {
-                    content: "釘選常用項目".to_string(),
-                    size: 15.0,
-                    weight: 600,
-                    color: SemanticColor::Primary,
-                    tabular_nums: false,
-                    ellipsis: true,
+            children: vec![UiNode::Spacer, node, UiNode::Spacer],
+        }
+    }
+
+    fn headline(size: f32) -> UiNode {
+        UiNode::Text {
+            content: "釘選常用項目".to_string(),
+            size,
+            weight: 600,
+            color: SemanticColor::Primary,
+            tabular_nums: false,
+            ellipsis: true,
+        }
+    }
+
+    /// 尚未釘選任何項目：一個「新增」圖示磚與說明。2×2 與 4×4 上下排列並置中，4×2 左右並列。
+    fn render_empty(size: WidgetSize, width: f32, height: f32) -> UiNode {
+        const HINT: &str = "加入網址、資料夾或 App";
+        const FORMAT_HINT: &str = "也可在設定填入「名稱 | 目標」";
+        let children = match size {
+            WidgetSize::Small2x2 => vec![
+                UiNode::Spacer,
+                Self::add_tile(GridSpec::for_tiles(size, 1, width, height).side),
+                Self::centered(UiNode::caption(
+                    "常用 App 與網址",
+                    FONT_SECONDARY_MIN_DIP,
+                    false,
+                )),
+                UiNode::Spacer,
+            ],
+            WidgetSize::Medium4x2 => vec![
+                UiNode::Spacer,
+                UiNode::HStack {
+                    gap: CARD_PADDING_DIP,
+                    padding: 0.0,
+                    children: vec![
+                        Self::add_tile(GridSpec::for_tiles(size, 1, width, height).side),
+                        UiNode::VStack {
+                            gap: CARD_GAP_TIGHT_DIP,
+                            padding: 0.0,
+                            children: vec![
+                                Self::headline(15.0),
+                                UiNode::caption(HINT, FONT_BODY_MIN_DIP, false),
+                                UiNode::caption(FORMAT_HINT, FONT_SECONDARY_MIN_DIP, false),
+                            ],
+                        },
+                    ],
                 },
-                UiNode::caption("按 + 加入網址、資料夾或 App", 12.0, false),
-                UiNode::caption("也可在設定填入「名稱 | 目標」", 12.0, false),
+                UiNode::Spacer,
+            ],
+            WidgetSize::Large4x4 | WidgetSize::XLarge6x4 => vec![
+                UiNode::Spacer,
+                Self::add_tile(GridSpec::for_tiles(WidgetSize::Large4x4, 1, width, height).side),
+                Self::centered(Self::headline(17.0)),
+                Self::centered(UiNode::caption(HINT, FONT_BODY_MIN_DIP, false)),
+                Self::centered(UiNode::caption(FORMAT_HINT, FONT_SECONDARY_MIN_DIP, false)),
+                UiNode::Spacer,
             ],
         };
         UiNode::VStack {
-            gap: 0.0,
-            padding: PADDING,
-            children: vec![
-                UiNode::Spacer,
-                UiNode::HStack {
-                    gap: 14.0,
-                    padding: 0.0,
-                    children: vec![add, text],
-                },
-                UiNode::Spacer,
-            ],
+            gap: CARD_GAP_COMPACT_DIP,
+            padding: CARD_PADDING_DIP,
+            children,
         }
+    }
+
+    /// 依項目數量挑選網格；放得下且未達上限時多算一格「新增」。
+    fn grid_for(&self, size: WidgetSize, width: f32, height: f32) -> GridSpec {
+        let add = usize::from(self.slots.len() < MAX_LAUNCHER_ITEMS);
+        GridSpec::for_tiles(size, self.slots.len() + add, width, height)
     }
 
     /// 這個尺寸要顯示的圖示磚：依序填滿網格。
@@ -319,16 +371,48 @@ impl Widget for LauncherWidget {
         false
     }
 
-    fn on_render(&self, ctx: &FrameContext) -> UiNode {
-        let grid = GridSpec::for_frame(ctx.size, ctx.width_dip, ctx.height_dip);
-        if self.slots.is_empty() {
-            return Self::render_empty(grid, ctx.size);
+    /// 空白卡片上下排列時，置中的文字列只取內容高度，剩餘高度全部留給上下兩端的間隔。
+    fn on_render_flat(&self, ctx: &FrameContext) -> Vec<FlatUiNode> {
+        let mut flat = self.on_render(ctx).to_flat_nodes();
+        if self.slots.is_empty() && ctx.size != WidgetSize::Medium4x2 {
+            for row in flat
+                .iter_mut()
+                .filter(|n| matches!(n.kind, FlatNodeKind::HStack))
+            {
+                row.style.flex_grow = 0.0;
+            }
         }
-        UiNode::Grid {
-            columns: grid.columns,
-            gap: GAP,
-            padding: PADDING,
-            children: self.tiles(grid),
+        flat
+    }
+
+    fn on_render(&self, ctx: &FrameContext) -> UiNode {
+        if self.slots.is_empty() {
+            return Self::render_empty(ctx.size, ctx.width_dip, ctx.height_dip);
+        }
+        let grid = self.grid_for(ctx.size, ctx.width_dip, ctx.height_dip);
+        let tiles = self.tiles(grid);
+        if grid == GridSpec::full(ctx.size, ctx.width_dip, ctx.height_dip) {
+            return UiNode::Grid {
+                columns: grid.columns,
+                gap: grid.gap,
+                padding: CARD_PADDING_DIP,
+                children: tiles,
+            };
+        }
+        // 上下置中：彈性間隔與網格平分剩餘高度，而網格的內容靠自己的頂端排列，
+        // 因此圖示上方與下方的留白相同
+        UiNode::VStack {
+            gap: 0.0,
+            padding: CARD_PADDING_DIP,
+            children: vec![
+                UiNode::Spacer,
+                UiNode::Grid {
+                    columns: grid.columns,
+                    gap: grid.gap,
+                    padding: 0.0,
+                    children: tiles,
+                },
+            ],
         }
     }
 }
@@ -337,7 +421,7 @@ deskkit_sdk::export_widget!(LauncherWidget);
 
 #[cfg(test)]
 mod tests {
-    use deskkit_sdk::{FlatNodeKind, ThemeMode};
+    use deskkit_sdk::ThemeMode;
 
     use super::*;
 
@@ -375,7 +459,7 @@ mod tests {
     fn grid_math_fits_every_size() {
         let spec = |size: WidgetSize| {
             let (w, h) = size.dip_dimensions();
-            GridSpec::for_frame(size, w, h)
+            GridSpec::full(size, w, h)
         };
         let small = spec(WidgetSize::Small2x2);
         assert_eq!((small.columns, small.rows, small.side), (2, 2, 40));
@@ -384,31 +468,35 @@ mod tests {
         let large = spec(WidgetSize::Large4x4);
         assert_eq!((large.columns, large.rows, large.side), (4, 4, 50));
         assert_eq!(large.capacity(), MAX_LAUNCHER_ITEMS);
-        // 每一列圖示磚的總高度放得進卡片
+        // 任何項目數量：格子夠用、每一列圖示磚的總高度與欄寬都放得進卡片，且項目變少時圖示不會變小
         for size in [
             WidgetSize::Small2x2,
             WidgetSize::Medium4x2,
             WidgetSize::Large4x4,
         ] {
             let (w, h) = size.dip_dimensions();
-            let g = GridSpec::for_frame(size, w, h);
-            let rows = f32::from(g.rows);
-            let used = 2.0 * PADDING
-                + rows * deskkit_sdk::tile_icon::tile_height_dip(f32::from(g.side))
-                + (rows - 1.0) * GAP;
-            assert!(used <= h + 0.5, "{size:?}: {used} > {h}");
-            let cols = f32::from(g.columns);
-            let cell_w = (w - 2.0 * PADDING - (cols - 1.0) * GAP) / cols;
-            assert!(
-                f32::from(g.side) + LABEL_SIDE_ROOM <= cell_w + 0.5,
-                "{size:?}"
-            );
+            let full = GridSpec::full(size, w, h);
+            let mut previous = u8::MAX;
+            for tiles in 1..=full.capacity() {
+                let g = GridSpec::for_tiles(size, tiles, w, h);
+                assert!(g.capacity() >= tiles, "{size:?} {tiles}");
+                assert!(g.side <= previous, "{size:?} {tiles}");
+                previous = g.side;
+                let rows = f32::from(g.rows);
+                let used = 2.0 * CARD_PADDING_DIP
+                    + rows * deskkit_sdk::tile_icon::tile_height_dip(f32::from(g.side))
+                    + (rows - 1.0) * g.gap;
+                assert!(used <= h + 0.5, "{size:?} {tiles}: {used} > {h}");
+                let cols = f32::from(g.columns);
+                let cell_w = (w - 2.0 * CARD_PADDING_DIP - (cols - 1.0) * g.gap) / cols;
+                assert!(
+                    f32::from(g.side) + LABEL_SIDE_ROOM <= cell_w + 0.5,
+                    "{size:?} {tiles}"
+                );
+            }
         }
         // 極小的格子不會算出負值
-        assert_eq!(
-            GridSpec::for_frame(WidgetSize::Small2x2, 10.0, 10.0).side,
-            20
-        );
+        assert_eq!(GridSpec::full(WidgetSize::Small2x2, 10.0, 10.0).side, 20);
     }
 
     #[test]
@@ -428,11 +516,11 @@ mod tests {
             vec!["open:1", "open:3", "open:10", "add"]
         );
         assert_eq!(all[0].1, "工作");
-        assert_eq!(all[0].2, "tile:40:~:sym:folder");
+        assert_eq!(all[0].2, "tile:55:~:sym:folder");
         assert_eq!(all[1].1, "Github");
-        assert_eq!(all[1].2, "tile:40:~:txt:G");
-        assert_eq!(all[2].2, "tile:40:8E8E93:txt:!");
-        assert_eq!(all[3].2, "tile:40:-:sym:plus");
+        assert_eq!(all[1].2, "tile:55:~:txt:G");
+        assert_eq!(all[2].2, "tile:55:8E8E93:txt:!");
+        assert_eq!(all[3].2, "tile:55:-:sym:plus");
     }
 
     #[test]
@@ -477,9 +565,9 @@ mod tests {
             .into_iter()
             .map(|b| b.2)
             .collect();
-        assert_eq!(icons[0], "tile:40:~:txt:Gi");
-        assert_eq!(icons[1], "tile:40:~:txt:Gm");
-        assert_eq!(icons[2], "tile:40:~:txt:N");
+        assert_eq!(icons[0], "tile:55:~:txt:Gi");
+        assert_eq!(icons[1], "tile:55:~:txt:Gm");
+        assert_eq!(icons[2], "tile:55:~:txt:N");
     }
 
     #[test]
@@ -532,5 +620,53 @@ mod tests {
         assert!(w.on_config_changed("item_2=https://b.com").is_ok());
         assert_eq!(w.slots.len(), 1);
         assert_eq!(w.slots[0].slot, 2);
+    }
+
+    /// 只有幾個項目時：4×4 用兩欄或三欄的大圖示，外層直欄把網格上下置中。
+    #[test]
+    fn few_items_use_a_larger_centered_grid() {
+        for (count, columns, side) in [(1, 2, 72), (3, 2, 72), (4, 3, 64), (8, 3, 64), (9, 4, 50)] {
+            let w = widget(&many(count));
+            let flat = w
+                .on_render(&FrameContext::for_size(
+                    WidgetSize::Large4x4,
+                    ThemeMode::Dark,
+                    1.0,
+                ))
+                .to_flat_nodes();
+            let grid = flat.iter().find_map(|n| match n.kind {
+                FlatNodeKind::Grid { columns } => Some((columns, n.parent)),
+                _ => None,
+            });
+            assert_eq!(grid.map(|g| g.0), Some(columns), "{count}");
+            assert_eq!(
+                grid.is_some_and(|g| g.1.is_some()),
+                columns < 4,
+                "{count}: 未放滿時才置中"
+            );
+            let icons = buttons(&w, WidgetSize::Large4x4);
+            assert_eq!(icons.len(), count + 1, "{count}");
+            assert!(
+                icons
+                    .iter()
+                    .all(|b| b.2.starts_with(&format!("tile:{side}:"))),
+                "{count}: {icons:?}"
+            );
+        }
+    }
+
+    /// 既有使用者的 16 個項目設定鍵、型別與預設值不變；第 9 項起收進進階設定。
+    #[test]
+    fn manifest_keeps_every_item_key() {
+        let manifest = include_str!("../manifest.toml").replace("\r\n", "\n");
+        let blocks: Vec<&str> = manifest.split("[[config]]\n").skip(1).collect();
+        assert_eq!(blocks.len(), MAX_LAUNCHER_ITEMS);
+        for (i, block) in blocks.iter().enumerate() {
+            let n = i + 1;
+            assert!(block.contains(&format!("key = \"item_{n}\"\n")), "{n}");
+            assert!(block.contains("type = \"text\"\n"), "{n}");
+            assert!(block.contains("default = \"\""), "{n}");
+            assert_eq!(block.contains("tier = \"advanced\""), n > 8, "{n}");
+        }
     }
 }
