@@ -33,6 +33,85 @@ impl FocusMode {
     }
 }
 
+/// Manifest 設定與宿主回寫狀態的鍵；其他行都是待辦內容。
+const CONFIG_KEYS: [&str; 11] = [
+    "mode",
+    "display_style",
+    "phase",
+    "work_minutes",
+    "google_client_id",
+    "google_client_secret",
+    "ms_client_id",
+    "apple_id",
+    "apple_app_password",
+    "todo_state",
+    "todo_account_state",
+];
+/// 待辦內容在宿主設定中的鍵。
+const NOTES_KEY: &str = "notes_raw";
+
+/// 分成設定與待辦內容的宿主設定字串。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitConfig<'a> {
+    /// 設定行，每個鍵最多一行
+    pub settings: String,
+    /// 待辦內容行；`None` 表示這次推送沒有待辦內容，應保留現有清單
+    pub notes: Option<Vec<&'a str>>,
+}
+
+/// 把宿主的設定字串分成設定與待辦內容，讓「phase=…」這類待辦文字不會被當成設定。
+///
+/// 宿主以兩種形式之一提供待辦：
+/// - 每行 `notes_raw=<內容>`：鍵名明確，沒有歧義；只有一行空值表示清單已清空。
+/// - 不帶鍵名：設定依鍵名排序、每個鍵一行，待辦夾在 `notes_raw` 的位置。同一個鍵出現多次時，
+///   排在它之前的鍵以第一行為設定，之後的鍵以最後一行為設定，其餘都是待辦。
+#[must_use]
+pub fn split_config(config: &str) -> SplitConfig<'_> {
+    let lines: Vec<&str> = config
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let key_of = |line: &str| {
+        let (key, _) = line.split_once('=')?;
+        CONFIG_KEYS.into_iter().find(|known| *known == key.trim())
+    };
+    let explicit_note = |line: &'_ str| -> Option<usize> {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == NOTES_KEY).then_some(line.len() - value.len())
+    };
+    let explicit = lines.iter().any(|line| explicit_note(line).is_some());
+    let mut settings = String::new();
+    let mut notes = Vec::new();
+    for (idx, line) in lines.iter().copied().enumerate() {
+        if let Some(start) = explicit_note(line) {
+            let note = line[start..].trim();
+            if !note.is_empty() {
+                notes.push(note);
+            }
+            continue;
+        }
+        let is_setting = key_of(line).is_some_and(|key| {
+            let repeated = |other: &&str| key_of(other) == Some(key);
+            if key < NOTES_KEY {
+                !lines[..idx].iter().any(repeated)
+            } else {
+                !lines[idx + 1..].iter().any(repeated)
+            }
+        });
+        if is_setting {
+            settings.push_str(line);
+            settings.push('\n');
+        } else if !explicit {
+            notes.push(line);
+        }
+    }
+    SplitConfig {
+        settings,
+        notes: (explicit || !notes.is_empty()).then_some(notes),
+    }
+}
+
 /// 卡片標題（13 / 600 次要色，過長時省略）。
 #[must_use]
 pub fn card_title(text: &str) -> UiNode {

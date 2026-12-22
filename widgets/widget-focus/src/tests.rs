@@ -156,3 +156,66 @@ fn each_mode_shows_only_its_own_content() {
         assert!(!texts(&w, size).iter().any(|t| t == "待辦事項"));
     }
 }
+
+/// 宿主的完整設定：設定依鍵名排序，待辦內容夾在 `notes_raw` 的位置。
+fn full_config(mode: &str, notes: &str) -> String {
+    format!(
+        "apple_id=\ndisplay_style=ring_focus\ngoogle_client_id=\nmode={mode}\nms_client_id=\n\
+         {notes}\nphase=work\ntodo_state=\nwork_minutes=25"
+    )
+}
+
+/// 開頭像設定的待辦（`phase=…`、`mode=…`）仍是待辦：不消失、不切換模式，也不停掉計時。
+#[test]
+fn notes_that_look_like_settings_stay_notes() {
+    let notes = "phase=2 上線檢查\nwork_minutes=50 是否太長\nmode=todo\ndisplay_style=bar\n買牛奶";
+    let explicit = notes
+        .lines()
+        .map(|line| format!("notes_raw={line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for form in [notes, explicit.as_str()] {
+        let mut w = FocusWidget::default();
+        assert!(w.on_init(&full_config("pomodoro", "")).is_ok());
+        assert!(w.on_action("start_pause"));
+        assert!(!w.on_wakeup(0));
+        let _ = take_notify_calls();
+        assert!(w.on_config_changed(&full_config("pomodoro", form)).is_ok());
+        assert_eq!(w.mode(), FocusMode::Pomodoro);
+        assert!(w.pomodoro.is_running());
+        assert_eq!(w.pomodoro.end_ms(), Some(25 * 60 * 1_000));
+        assert_eq!(take_notify_calls(), [] as [NotifyCall; 0]);
+        let saved = w.todo.serialize_items();
+        assert_eq!(saved.replace("[ ] ", ""), notes);
+        // 小工具存回的格式同樣不會被誤認
+        assert!(
+            w.on_config_changed(&full_config("pomodoro", &saved))
+                .is_ok()
+        );
+        assert_eq!(w.todo.serialize_items(), saved);
+    }
+}
+
+#[test]
+fn an_explicit_empty_list_clears_and_a_missing_one_keeps() {
+    let mut w = FocusWidget::default();
+    assert!(w.on_init(&full_config("todo", "[ ] 買牛奶")).is_ok());
+    assert!(w.on_config_changed(&full_config("todo", "")).is_ok());
+    assert_eq!(w.todo.serialize_items(), "[ ] 買牛奶");
+    assert!(
+        w.on_config_changed(&full_config("todo", "notes_raw="))
+            .is_ok()
+    );
+    assert!(w.todo.is_empty());
+}
+
+#[test]
+fn pasted_lines_become_one_item() {
+    let mut w = FocusWidget::default();
+    assert!(w.on_init(&full_config("todo", "[ ] 買牛奶")).is_ok());
+    assert!(w.on_action_with_payload("add_note", Some("寄信\r\nphase=long_break")));
+    assert_eq!(
+        w.todo.serialize_items(),
+        "[ ] 寄信 phase=long_break\n[ ] 買牛奶"
+    );
+}

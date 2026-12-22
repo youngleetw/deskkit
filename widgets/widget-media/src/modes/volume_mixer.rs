@@ -12,8 +12,9 @@ use deskkit_sdk::{
 };
 
 use crate::shared::{
-    MixerDevice, PACKAGE_ID, card, column, fit_font_size, flatten, icon_button, label,
-    parse_devices, row, trailing_value, value, volume_from_payload, volume_slider, volume_text,
+    MixerDevice, PACKAGE_ID, apply_device_push, card, column, fit_font_size, flatten, icon_button,
+    label, row, sync_default_device, trailing_value, value, volume_from_payload, volume_slider,
+    volume_text,
 };
 
 /// 音量與多輸出裝置混音器小工具。
@@ -64,9 +65,20 @@ impl VolumeMixerMode {
     /// 選取一律跟隨 Windows 預設裝置——卡面沒有獨立的選取 UI，
     /// 「選取≡預設」是唯一的不變量（見 `active_output`）。
     fn parse_devices_state(&mut self, raw: &str) {
-        if let Some(devices) = parse_devices(raw) {
-            self.selected_idx = devices.iter().position(|d| d.is_default).unwrap_or(0);
-            self.devices = devices;
+        let mut live = self.volume_pct.map(|pct| (pct, self.muted));
+        apply_device_push(&mut self.devices, raw, &mut live);
+        self.selected_idx = self.devices.iter().position(|d| d.is_default).unwrap_or(0);
+        self.volume_pct = live.map(|(pct, _)| pct);
+        if let Some((_, muted)) = live {
+            self.muted = muted;
+        }
+    }
+
+    /// 卡片上調整過的是預設裝置時，主音量跟著更新，之後重推的舊清單才不會把它改回去。
+    fn follow_default_device(&mut self) {
+        if let Some(dev) = self.devices.iter().find(|d| d.is_default) {
+            self.volume_pct = Some(dev.volume_pct);
+            self.muted = dev.muted;
         }
     }
 
@@ -89,6 +101,7 @@ impl VolumeMixerMode {
                 let id = dev.id.clone();
                 let uri = format!("deskkit-action://audio/device-adjust?{delta}|{id}");
                 let _ = host_open_uri(&uri);
+                self.follow_default_device();
                 return true;
             }
         }
@@ -114,6 +127,7 @@ impl VolumeMixerMode {
                 dev.muted = !dev.muted;
                 let id = dev.id.clone();
                 let _ = host_open_uri(&format!("deskkit-action://audio/device-mute?{id}"));
+                self.follow_default_device();
                 return true;
             }
         }
@@ -156,6 +170,7 @@ impl VolumeMixerMode {
             if pct > 0 {
                 dev.muted = false;
             }
+            self.follow_default_device();
         } else {
             self.volume_pct = Some(pct);
             if pct > 0 {
@@ -189,10 +204,7 @@ impl Widget for VolumeMixerMode {
                 self.volume_pct = Some(audio.volume_pct);
                 self.muted = audio.muted;
                 // 若目前清單中有預設裝置，同步更新其即時音量顯示
-                if let Some(def) = self.devices.iter_mut().find(|d| d.is_default) {
-                    def.volume_pct = audio.volume_pct;
-                    def.muted = audio.muted;
-                }
+                sync_default_device(&mut self.devices, audio.volume_pct, audio.muted);
                 changed = true;
             }
         }

@@ -45,7 +45,7 @@ fn unknown_or_missing_mode_falls_back_to_now_playing() {
     assert_eq!(w.mode(), MediaMode::NowPlaying);
 }
 
-/// 隱藏中的模式也接收資料，切換後立即有內容；隱藏內容的變化不觸發重繪。
+/// 兩種模式都接收宿主送來的資料；隱藏內容的變化不觸發重繪。
 #[test]
 fn both_modes_stay_current_but_only_the_visible_one_redraws() {
     let mut w = MediaWidget::default();

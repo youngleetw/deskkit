@@ -178,7 +178,7 @@ fn studio_style_has_a_real_volume_slider() {
 fn dragging_sets_volume_once_and_unmutes() {
     let mut w = player("display_style = studio");
     assert!(w.on_action_with_payload("volume_set", Some("pos:0.5:0.5")));
-    assert_eq!(w.volume_pct, 50);
+    assert_eq!(w.volume_pct, Some(50));
     assert!(!w.on_action_with_payload("volume_set", Some("pos:0.5:0.5")));
     assert!(!w.on_action_with_payload("volume_set", None));
     w.muted = true;
@@ -249,4 +249,53 @@ fn hidden_actions_and_options_still_work() {
         assert!(w.on_action(action));
     }
     assert_eq!(NowPlayingMode::format_mm_ss(243), "04:03");
+}
+
+/// 有輸出裝置時，4×4 與 6×4 仍顯示來源、播放狀態與主音量。
+#[test]
+fn source_state_and_volume_stay_visible_with_devices() {
+    for style in ["classic", "minimal", "studio"] {
+        let mut w = player(&format!("display_style = {style}\n{DEVICES}"));
+        assert!(w.on_telemetry(&track("Midnight City", "M83", "")));
+        for size in [WidgetSize::Large4x4, WidgetSize::XLarge6x4] {
+            let all = texts(&w, size);
+            assert!(
+                all.iter().any(|t| t == "Spotify · 正在播放"),
+                "{style} {size:?}"
+            );
+            assert_eq!(
+                all.iter().filter(|t| t.ends_with("72%")).count(),
+                1,
+                "{style} {size:?}"
+            );
+        }
+        assert!(w.on_action("play_pause"));
+        assert!(has(&w, WidgetSize::Large4x4, "Spotify · 已暫停"), "{style}");
+    }
+}
+
+/// 使用中的裝置列跟著即時主音量；重推的舊清單不會把它改回去，換了預設裝置才以清單為準。
+#[test]
+fn the_active_device_row_follows_the_live_volume() {
+    let label = |w: &NowPlayingMode, idx: usize| {
+        buttons(w, WidgetSize::Large4x4)
+            .into_iter()
+            .find(|b| b.0 == format!("set_device:{idx}"))
+            .map(|b| b.1)
+    };
+    let mut w = player(DEVICES);
+    // 尚無遙測：主音量取自清單，不用假的預設值
+    assert!(has(&w, WidgetSize::Large4x4, "[speaker] 80%"));
+    assert!(w.on_telemetry(&audio(40, false)));
+    assert_eq!(label(&w, 0).as_deref(), Some("喇叭 40%"));
+    assert_eq!(label(&w, 1).as_deref(), Some("Headphones 靜音"));
+    assert!(w.on_config_changed(DEVICES).is_ok());
+    assert_eq!(label(&w, 0).as_deref(), Some("喇叭 40%"));
+    assert!(w.on_action_with_payload("volume_set", Some("pos:0.3:0.5")));
+    assert_eq!(label(&w, 0).as_deref(), Some("喇叭 30%"));
+    let switched = "audio_devices_state = spk1|喇叭|30|0|0;bt2|Headphones|55|0|1";
+    assert!(w.on_config_changed(switched).is_ok());
+    assert_eq!(label(&w, 1).as_deref(), Some("Headphones 55%"));
+    assert!(has(&w, WidgetSize::Large4x4, "[speaker] 55%"));
+    assert!(has(&player(""), WidgetSize::Large4x4, "[speaker] --"));
 }

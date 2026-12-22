@@ -43,7 +43,7 @@ label = "專注番茄鐘"
 [[config]]
 key = "display_style"
 label = "顯示風格"
-description = "圓環焦點、極簡進度條或專注控制台"
+description = "以圓環或大字搭配進度條顯示剩餘時間"
 type = "choice"
 default = "ring_focus"
 presentation = "dropdown"
@@ -60,6 +60,7 @@ label = "極簡進度條"
 [[config.options]]
 value = "dashboard"
 label = "專注控制台"
+legacy = true
 
 [[config]]
 key = "phase"
@@ -151,18 +152,21 @@ description = "輸入一則新的待辦事項"
 prompt_text = true
 prompt_title = "新增待辦事項"
 primary = true
+visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]
 id = "clear_done"
 label = "清除已完成項目"
 button_label = "清除"
 description = "移除所有已打勾的項目"
+visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]
 id = "cycle_style"
 label = "切換版面（清單／雙欄／焦點）"
 button_label = "切換"
 description = "在清單、雙欄與焦點（只看未完成）之間切換"
+visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]
 id = "sync_todo"
@@ -170,42 +174,49 @@ label = "立即同步雲端待辦"
 button_label = "立即同步"
 description = "重新取得已連結帳號（Google 工作、Microsoft To Do、iCloud 提醒事項）的待辦項目"
 primary = true
+visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]
 id = "connect_google"
 label = "連結 Google 工作"
 button_label = "連結帳號"
 description = "用預設瀏覽器登入，允許 DeskKit 讀取與勾選你的 Google 工作（要先填入 Google 用戶端 ID 與密鑰）"
+visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]
 id = "disconnect_google"
 label = "中斷 Google 工作連結"
 button_label = "中斷連結"
 description = "刪除這台電腦上保存的 Google 登入授權"
+visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]
 id = "connect_microsoft"
 label = "連結 Microsoft To Do"
 button_label = "連結帳號"
 description = "用預設瀏覽器登入，允許 DeskKit 讀取與勾選你的 Microsoft To Do 清單（要先填入 Microsoft 應用程式 ID）"
+visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]
 id = "disconnect_microsoft"
 label = "中斷 Microsoft To Do 連結"
 button_label = "中斷連結"
 description = "刪除這台電腦上保存的 Microsoft 登入授權"
+visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]
 id = "connect_apple"
 label = "連結 iCloud 提醒事項"
 button_label = "連結帳號"
 description = "填入 Apple ID 與應用程式密碼後，通過 CalDAV 讀取與勾選 iCloud 提醒事項"
+visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]
 id = "disconnect_apple"
 label = "中斷 iCloud 提醒事項連結"
 button_label = "中斷連結"
 description = "刪除這台電腦上保存的 iCloud 帳密"
+visible_when = { key = "mode", equals = "todo" }
 
 [[actions]]
 id = "switch_phase"
@@ -213,9 +224,11 @@ mirrors_setting = "phase"
 label = "切換專注／休息階段"
 button_label = "切換"
 description = "在專注、短休息與長休息之間循環切換"
+visible_when = { key = "mode", equals = "pomodoro" }
 
 [[actions]]
 id = "reset"
 label = "重置番茄鐘計時"
 button_label = "重置"
 description = "停止計時，回到這個階段的完整時間"
+visible_when = { key = "mode", equals = "pomodoro" }

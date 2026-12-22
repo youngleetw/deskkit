@@ -109,6 +109,35 @@ pub fn parse_devices(raw: &str) -> Option<Vec<MixerDevice>> {
     (!parsed.is_empty()).then_some(parsed)
 }
 
+/// 以宿主推送的清單更新 `devices`，並讓主音量 `live`（音量、靜音）與預設裝置一致。
+///
+/// 清單中的音量是上次掃描的值：預設裝置沒有換過時沿用較新的即時主音量；換了或全部拔除時，
+/// 舊的主音量已不適用，改以清單為準。
+pub fn apply_device_push(devices: &mut Vec<MixerDevice>, raw: &str, live: &mut Option<(u8, bool)>) {
+    let Some(parsed) = parse_devices(raw) else {
+        return;
+    };
+    let previous = devices.iter().find(|d| d.is_default).map(|d| d.id.clone());
+    *devices = parsed;
+    let current = devices.iter().find(|d| d.is_default);
+    if previous.is_some() && previous.as_deref() != current.map(|d| d.id.as_str()) {
+        *live = None;
+    }
+    if let Some((volume_pct, muted)) = *live {
+        sync_default_device(devices, volume_pct, muted);
+    } else {
+        *live = current.map(|d| (d.volume_pct, d.muted));
+    }
+}
+
+/// 主音量就是 Windows 預設裝置的音量：讓裝置列與主音量一致。
+pub fn sync_default_device(devices: &mut [MixerDevice], volume_pct: u8, muted: bool) {
+    if let Some(device) = devices.iter_mut().find(|d| d.is_default) {
+        device.volume_pct = volume_pct;
+        device.muted = muted;
+    }
+}
+
 fn parse_device(entry: &str) -> Option<MixerDevice> {
     let mut parts = entry.split('|');
     let id = parts.next()?.trim().to_string();

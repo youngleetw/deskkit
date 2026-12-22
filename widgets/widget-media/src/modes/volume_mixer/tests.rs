@@ -206,3 +206,15 @@ fn volume_step_is_respected_and_bounded() {
     assert!(w.on_action("vol_up"));
     assert_eq!(w.devices[0].volume_pct, 100);
 }
+
+/// 宿主重推設定時附帶的舊清單，不會蓋掉即時音量或剛拖曳的值。
+#[test]
+fn a_stale_device_push_keeps_the_live_volume() {
+    let mut w = mixer(TWO);
+    assert!(w.on_telemetry(&audio(40, false)));
+    assert!(w.on_config_changed(TWO).is_ok());
+    assert!(has(&w, WidgetSize::Small2x2, "40%"));
+    assert!(w.on_action_with_payload("volume_set", Some("pos:0.3:0.5")));
+    assert!(w.on_config_changed(TWO).is_ok());
+    assert!(has(&w, WidgetSize::Small2x2, "30%"));
+}
