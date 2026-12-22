@@ -1310,6 +1310,39 @@ fn is_category_pill_hit(hit: &HitId, bounds: FocusRect) -> bool {
         && (bounds.height() - CAT_PILL_RADIUS * 2.0).abs() < 1.0)
 }
 
+/// 圖磚排成好幾列時，上下鍵移到相鄰一列最接近的圖磚；已在邊緣時停在原處。
+/// 分組只有一列（分段控制等）時為 `None`，由呼叫端改為前後移動。
+#[must_use]
+pub fn tile_in_adjacent_row(items: &[A11yItem], current: &str, down: bool) -> Option<String> {
+    let here = items.iter().find(|i| i.key == current)?;
+    let group = here.focus_group.as_ref()?;
+    let others = || {
+        items
+            .iter()
+            .filter(|i| i.focus_group.as_ref() == Some(group) && i.enabled && i.focusable)
+    };
+    if here.role != Role::Radio || others().all(|i| (i.bounds.top - here.bounds.top).abs() < 1.0) {
+        return None;
+    }
+    let center = f32::midpoint(here.bounds.left, here.bounds.right);
+    let distance = |i: &A11yItem| {
+        let rows = (i.bounds.top - here.bounds.top).abs();
+        let cols = (f32::midpoint(i.bounds.left, i.bounds.right) - center).abs();
+        (rows, cols)
+    };
+    others()
+        .filter(|i| {
+            let dy = i.bounds.top - here.bounds.top;
+            if down { dy > 1.0 } else { dy < -1.0 }
+        })
+        .min_by(|a, b| {
+            let (a, b) = (distance(a), distance(b));
+            a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+        })
+        .or(Some(here))
+        .map(|i| i.key.clone())
+}
+
 /// 控制項的視覺範圍與焦點環形狀（由命中區推算：開關列的命中區是整列、分段與增減器的命中區比圖形大）。
 #[allow(clippy::too_many_lines)]
 fn visual_and_ring(hit: &HitId, bounds: FocusRect, role: Role) -> (FocusRect, RingShape) {
@@ -1384,6 +1417,10 @@ fn visual_and_ring(hit: &HitId, bounds: FocusRect, role: Role) -> (FocusRect, Ri
                 radius: bounds.height() * 0.5,
             },
         ),
+        // 圖磚選項（圖片加標籤，比分段控制高得多）：焦點環圍住整個圖磚
+        (_, Role::Radio) if bounds.height() > super::CONTROL_H * 2.0 => {
+            (bounds, RingShape::CompactOutset { radius: 10.0 })
+        }
         (_, Role::Radio) => (
             FocusRect::new(
                 bounds.left + 2.0,
@@ -2501,6 +2538,8 @@ pub enum PreviewFocusTarget {
     FirstButton,
     /// 頁面上第一個下拉選單
     FirstDropdown,
+    /// 頁面上第 n 個圖磚選項
+    Tile(usize),
     /// 頁面上第一個分段控制的第 n 段
     Segment(usize),
     /// 同意面板的「取消」
@@ -2529,6 +2568,10 @@ pub fn resolve_preview_focus(items: &[A11yItem], target: PreviewFocusTarget) -> 
             .iter()
             .find(|i| i.role == Role::Button && i.focusable && i.region == Region::Content),
         PreviewFocusTarget::FirstDropdown => items.iter().find(|i| i.role == Role::ComboBox),
+        PreviewFocusTarget::Tile(n) => items
+            .iter()
+            .filter(|i| i.role == Role::Radio && i.bounds.height() > super::CONTROL_H * 2.0)
+            .nth(n),
         PreviewFocusTarget::Segment(n) => {
             let first_group = items
                 .iter()

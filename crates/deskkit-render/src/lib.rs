@@ -12,6 +12,7 @@ pub(crate) mod icons_actions;
 pub(crate) mod icons_weather;
 pub mod layout;
 pub mod manager_center;
+mod option_art;
 pub mod painter;
 pub mod stack_dots;
 pub mod theme;

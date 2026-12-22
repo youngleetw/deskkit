@@ -107,6 +107,7 @@ mod notify_ui;
 mod scene_ui;
 mod search_field;
 mod stack_ui;
+mod tiles;
 mod tone_model;
 mod tone_ui;
 mod uia;
@@ -6226,6 +6227,8 @@ pub enum ManagerPreviewFocus {
     ConsentCancel,
     /// 第一個下拉選單
     FirstDropdown,
+    /// 第 n 個圖磚選項
+    Tile(usize),
 }
 
 impl ManagerPreviewFocus {
@@ -6233,6 +6236,7 @@ impl ManagerPreviewFocus {
         match self {
             Self::Sidebar(n) => a11y::PreviewFocusTarget::Sidebar(n),
             Self::FirstDropdown => a11y::PreviewFocusTarget::FirstDropdown,
+            Self::Tile(n) => a11y::PreviewFocusTarget::Tile(n),
             Self::ShelfAdd(n) => a11y::PreviewFocusTarget::ShelfAdd(n),
             Self::ShelfPill(n) => a11y::PreviewFocusTarget::ShelfPill(n),
             Self::FirstToggle => a11y::PreviewFocusTarget::FirstToggle,
@@ -8613,6 +8617,7 @@ fn press_overlay_radius(id: &HitId, rect: D2D_RECT_F) -> f32 {
         // 圓形色樣：直徑即圓
         HitId::ToneSwatch(_, _) => (rect.right - rect.left).min(h) * 0.5,
         // 分段控制：膠囊（高度即直徑）
+        HitId::WidgetSizeSeg(..) | HitId::ConfigChoice(..) if h > CONTROL_H * 2.0 => tiles::RADIUS,
         HitId::WidgetSizeSeg(_, _)
         | HitId::WidgetToneMode(_, _)
         | HitId::WidgetFontMode(_, _)
@@ -11265,16 +11270,18 @@ unsafe fn paint_tab_widget_detail(
             None if !entry.is_primary_instance() => (copy_caption.as_str(), colors.text_secondary),
             None => (manifest.widget.description.as_str(), colors.text_secondary),
         };
-        let size_labels: Vec<&str> = manifest
-            .widget
-            .sizes
-            .iter()
-            .map(|&s| size_label_zh(s))
-            .collect();
-        let size_h = if size_labels.is_empty() {
+        let sizes = &manifest.widget.sizes;
+        // 至多四種尺寸，最窄的視窗也放得下一列
+        let (size_grid, _) = tiles::TileGrid::place(
+            sizes.len(),
+            true,
+            measure_ui_text(page.dwrite(), "尺寸", 13.0, 500),
+            page.x1 - page.x0 - CARD_PAD * 2.0,
+        );
+        let size_h = if sizes.is_empty() {
             0.0
         } else {
-            page.choice_layout("尺寸", &size_labels, 0.0).height
+            size_grid.height() + tiles::PAD_Y * 2.0
         };
         let enable_h = row_height(caption);
         let form = form_sections(manifest, &entry.config_values);
@@ -11333,22 +11340,24 @@ unsafe fn paint_tab_widget_detail(
             paint_config_row(page, ui, w_idx, &entry.config_values, row, y)?;
             y += row.height;
         }
-        if !size_labels.is_empty() {
+        if !sizes.is_empty() {
             page.divider(y)?;
-            let sel_idx = manifest
-                .widget
-                .sizes
-                .iter()
-                .position(|&s| s == entry.selected_size)
-                .unwrap_or(0);
-            #[allow(clippy::cast_precision_loss)]
-            let sz_anim = ui.spring_value(&format!("w_sz:{w_idx}"), sel_idx as f32);
-            let zones = page.choice_row(y, "尺寸", &size_labels, sz_anim, 0.0)?;
-            for (s_i, rect) in zones.into_iter().enumerate() {
-                ui.hits.push(HitZone {
-                    id: HitId::WidgetSizeSeg(w_idx, s_i),
-                    rect,
-                });
+            let left = page.x1 - CARD_PAD - size_grid.width();
+            page.row_label(y, size_h, left - 12.0, "尺寸", "", colors.text_secondary)?;
+            for (s_i, &size) in sizes.iter().enumerate() {
+                let id = HitId::WidgetSizeSeg(w_idx, s_i);
+                let rect = size_grid.tile((left, y + tiles::PAD_Y), s_i);
+                let (cols, rows) = size.grid_span();
+                #[allow(clippy::cast_precision_loss)]
+                let picture = crate::option_art::size_picture(cols as f32, rows as f32);
+                let tile = tiles::Tile {
+                    label: &format!("{cols}×{rows}"),
+                    picture: Some(&picture),
+                    selected: size == entry.selected_size,
+                    hovered: ui.hovered.as_ref() == Some(&id),
+                };
+                tiles::paint_tile(page, rect, &tile)?;
+                ui.hits.push(HitZone { id, rect });
             }
             y += size_h;
         }
@@ -11374,15 +11383,25 @@ unsafe fn paint_tab_widget_detail(
         // 小工具自己的設定：常用的依 `group` 分卡（宣告順序），較少用的收在下方「進階設定」。
         // `visible_when` 未成立的欄位不繪製，但值保留在 `config_values`（隱藏 ≠ 刪除，規格 C），
         // 條件再次成立時原選擇會回來
-        for section in &form.basic {
-            let title = if section.title.is_empty() {
-                "選項"
-            } else {
-                section.title
-            };
-            y = page.group_header(title, y)?;
-            y = paint_field_card(page, ui, w_idx, &entry.config_values, &section.fields, y)?
-                + GROUP_GAP;
+        //
+        // 只有一個動作時不另開一張卡片：接在最後一組設定的最後一列
+        let shown_actions = if has_account_group {
+            Vec::new()
+        } else {
+            visible_actions(manifest, &entry.config_values)
+        };
+        let lone_action = match shown_actions.as_slice() {
+            [only] if !form.basic.is_empty() => Some(*only),
+            _ => None,
+        };
+        for (i, section) in form.basic.iter().enumerate() {
+            // 標題只用來區分多組設定；只有一組或沒有宣告分組時不需要
+            if form.basic.len() > 1 && !section.title.is_empty() {
+                y = page.group_header(section.title, y)?;
+            }
+            let action = lone_action.filter(|_| i + 1 == form.basic.len());
+            let rows = (section.fields.as_slice(), action);
+            y = paint_field_card(page, ui, w_idx, &entry.config_values, rows, y)? + GROUP_GAP;
         }
         // 卡片上的快速切換只改變執行期狀態、不寫回設定：在設定卡片下方說明兩者可能不同
         let changed_labels: Vec<&str> = manifest
@@ -11417,39 +11436,17 @@ unsafe fn paint_tab_widget_detail(
 
         // 卡片 C：小工具自己的動作（依 `[[actions]]` 生成；一列一個，名稱在左、按鈕在右）。
         // 只是快速切換某個設定的動作（`mirrors_setting`）不重複列出：上方已經有那個設定
-        let shown_actions = visible_actions(manifest, &entry.config_values);
         // 有帳號分組的小工具：動作重新分配到帳號卡片（登入 → 供應商列；其餘 → 捷徑按鈕），
         // 不再顯示獨立「動作」卡片（規格 D）；其他小工具維持原來的動作卡片
-        if !has_account_group && !shown_actions.is_empty() {
-            y = page.group_header("動作", y)?;
+        if lone_action.is_none() && !shown_actions.is_empty() {
+            if shown_actions.len() > 1 {
+                y = page.group_header("動作", y)?;
+            }
             #[allow(clippy::cast_precision_loss)]
             let card_h = ROW_H * (shown_actions.len() as f32);
             page.card(y, card_h)?;
-            for (row, &(a_idx, act)) in shown_actions.iter().enumerate() {
-                let rect = page.button_right(
-                    page.x1 - CARD_PAD,
-                    y,
-                    ROW_H,
-                    act.effective_button_label(),
-                    if act.primary {
-                        ButtonKind::Primary
-                    } else {
-                        ButtonKind::Normal
-                    },
-                    ui.hovered == Some(HitId::WidgetAction(w_idx, a_idx)),
-                )?;
-                page.row_label(
-                    y,
-                    ROW_H,
-                    rect.left - 12.0,
-                    act.label.trim_end_matches(['…', '.']),
-                    "",
-                    colors.text_secondary,
-                )?;
-                ui.hits.push(HitZone {
-                    id: HitId::WidgetAction(w_idx, a_idx),
-                    rect,
-                });
+            for (row, &action) in shown_actions.iter().enumerate() {
+                paint_action_row(page, ui, w_idx, action, y)?;
                 y += ROW_H;
                 if row + 1 < shown_actions.len() {
                     page.divider(y)?;
@@ -11504,14 +11501,9 @@ unsafe fn paint_tab_widget_detail(
                 y += GROUP_GAP;
                 for section in grouped {
                     y = page.group_header(section.title, y)?;
-                    y = paint_field_card(
-                        page,
-                        ui,
-                        w_idx,
-                        &entry.config_values,
-                        &section.fields,
-                        y,
-                    )? + GROUP_GAP;
+                    let rows = (section.fields.as_slice(), None);
+                    y = paint_field_card(page, ui, w_idx, &entry.config_values, rows, y)?
+                        + GROUP_GAP;
                 }
                 page.card(y, ROW_H)?;
             } else {
@@ -11627,7 +11619,10 @@ fn form_sections<'a>(
         advanced: Vec::new(),
     };
     for field in &manifest.config {
-        if field.group == ACCOUNT_GROUP || !field_visible_when(manifest, values, field) {
+        if field.group == ACCOUNT_GROUP
+            || field.tier == ConfigTier::Internal
+            || !field_visible_when(manifest, values, field)
+        {
             continue;
         }
         let is_choice = field.field_type == ConfigFieldType::Choice;
@@ -11688,6 +11683,28 @@ fn choice_segment(field: &WidgetConfigField, current: &str) -> f32 {
         .iter()
         .position(|&i| i == selected)
         .unwrap_or(0) as f32
+}
+
+/// 以圖磚呈現：宣告為 `tiles`，而且列出的選項至少有一個認得的圖片（全部不認得時改用一般選項控制）。
+fn uses_tiles(field: &WidgetConfigField, current: &str) -> bool {
+    field.presentation == Some(ConfigPresentation::Tiles)
+        && option_pictures(field, &listed_options(field, current))
+            .iter()
+            .any(Option::is_some)
+}
+
+/// 列出的各選項的示意圖。
+fn option_pictures(
+    field: &WidgetConfigField,
+    listed: &[usize],
+) -> Vec<Option<crate::option_art::Picture>> {
+    listed
+        .iter()
+        .map(|&i| {
+            let option = field.options.get(i)?;
+            crate::option_art::picture(option.picture.trim())
+        })
+        .collect()
 }
 
 /// 選項適合用分段控制：2～3 項、沒有指定下拉選單，且 `segment_width` 不超過可用寬度的六成
@@ -11881,6 +11898,12 @@ enum FieldControl {
         listed: Vec<usize>,
         width: f32,
     },
+    /// 圖磚；`stacked` 時標題獨立在上方一行
+    Tiles {
+        listed: Vec<usize>,
+        grid: tiles::TileGrid,
+        stacked: bool,
+    },
     /// 下拉按鈕的寬度
     Dropdown {
         width: f32,
@@ -11975,6 +11998,23 @@ impl PageCtx<'_> {
         let value = field_value(field, values);
         let (control, control_w) = match field.field_type {
             ConfigFieldType::Bool => (FieldControl::Toggle, TOGGLE_W),
+            ConfigFieldType::Choice if uses_tiles(field, value) => {
+                let listed = listed_options(field, value);
+                let title_w = measure_ui_text(self.dwrite(), &field.label, 13.0, 500);
+                let compact = option_pictures(field, &listed)
+                    .iter()
+                    .flatten()
+                    .all(|p| p.compact);
+                let (grid, stacked) =
+                    tiles::TileGrid::place(listed.len(), compact, title_w, right - left);
+                let width = if stacked { 0.0 } else { grid.width() };
+                let control = FieldControl::Tiles {
+                    listed,
+                    grid,
+                    stacked,
+                };
+                (control, width)
+            }
             ConfigFieldType::Choice => {
                 let listed = listed_options(field, value);
                 let labels: Vec<&str> = listed
@@ -12036,11 +12076,18 @@ impl PageCtx<'_> {
         let width = (row.label_right - self.x0 - CARD_PAD).max(80.0);
         row.caption_lines =
             measure_paragraph_lines(self.dwrite(), row.field.description.trim(), 12.0, width);
-        row.height = if row.control == (FieldControl::Text { editing: true }) {
+        let described = described_row_height(row.caption_lines);
+        let captions = row.caption_lines as f32 * CAPTION_LINE_H;
+        row.height = match &row.control {
             // 標題與提示、輸入欄，說明在輸入欄下方（輸入時最需要看到格式說明）
-            78.0 + row.caption_lines as f32 * CAPTION_LINE_H
-        } else {
-            described_row_height(row.caption_lines)
+            FieldControl::Text { editing: true } => 78.0 + captions,
+            FieldControl::Tiles {
+                grid,
+                stacked: true,
+                ..
+            } => tiles::PAD_Y * 2.0 + tiles::TITLE_H + captions + grid.height(),
+            FieldControl::Tiles { grid, .. } => (tiles::PAD_Y * 2.0 + grid.height()).max(described),
+            _ => described,
         };
     }
 
@@ -12101,7 +12148,47 @@ fn number_value_text(field: &WidgetConfigField, value: &str) -> String {
     }
 }
 
-/// 畫一張設定卡片（底、每一列與分隔線）；回傳卡片底端的 Y 座標。
+/// 畫一列動作（名稱在左、按鈕在右，高 [`ROW_H`]）並登記命中區。
+///
+/// # Safety
+/// 呼叫端確保位於有效 Direct2D `BeginDraw`/`EndDraw` 期間。
+unsafe fn paint_action_row(
+    page: &PageCtx<'_>,
+    ui: &mut ManagerUiState,
+    w_idx: usize,
+    (a_idx, act): (usize, &WidgetActionDecl),
+    y: f32,
+) -> Result<(), RenderError> {
+    let id = HitId::WidgetAction(w_idx, a_idx);
+    let kind = if act.primary {
+        ButtonKind::Primary
+    } else {
+        ButtonKind::Normal
+    };
+    // SAFETY: 呼叫端確保位於有效繪製階段。
+    unsafe {
+        let rect = page.button_right(
+            page.x1 - CARD_PAD,
+            y,
+            ROW_H,
+            act.effective_button_label(),
+            kind,
+            ui.hovered.as_ref() == Some(&id),
+        )?;
+        page.row_label(
+            y,
+            ROW_H,
+            rect.left - 12.0,
+            act.label.trim_end_matches(['…', '.']),
+            "",
+            page.colors.text_secondary,
+        )?;
+        ui.hits.push(HitZone { id, rect });
+    }
+    Ok(())
+}
+
+/// 畫一張設定卡片（底、每一列與分隔線；第二項為接在最後一列的動作）；回傳卡片底端的 Y 座標。
 ///
 /// # Safety
 /// 呼叫端確保位於有效 Direct2D `BeginDraw`/`EndDraw` 期間。
@@ -12110,19 +12197,25 @@ unsafe fn paint_field_card(
     ui: &mut ManagerUiState,
     w_idx: usize,
     values: &BTreeMap<String, String>,
-    fields: &[&WidgetConfigField],
+    (fields, action): (&[&WidgetConfigField], Option<(usize, &WidgetActionDecl)>),
     mut y: f32,
 ) -> Result<f32, RenderError> {
     let rows = page.field_rows(ui, w_idx, values, fields);
+    let action_h = if action.is_some() { ROW_H } else { 0.0 };
     // SAFETY: 呼叫端確保位於有效繪製階段。
     unsafe {
-        page.card(y, rows.iter().map(|r| r.height).sum())?;
+        page.card(y, rows.iter().map(|r| r.height).sum::<f32>() + action_h)?;
         for (i, row) in rows.iter().enumerate() {
             if i > 0 {
                 page.divider(y)?;
             }
             paint_config_row(page, ui, w_idx, values, row, y)?;
             y += row.height;
+        }
+        if let Some(action) = action {
+            page.divider(y)?;
+            paint_action_row(page, ui, w_idx, action, y)?;
+            y += ROW_H;
         }
     }
     Ok(y)
@@ -12208,6 +12301,54 @@ unsafe fn paint_config_row(
                         },
                     });
                     left += seg_w;
+                }
+            }
+            FieldControl::Tiles {
+                listed,
+                grid,
+                stacked,
+            } => {
+                let origin = if *stacked {
+                    let label_left = page.x0 + CARD_PAD;
+                    page.row_label(
+                        y + tiles::PAD_Y - 3.0,
+                        tiles::TITLE_H,
+                        right,
+                        &field.label,
+                        "",
+                        colors.text_secondary,
+                    )?;
+                    draw_ui_paragraph_top(
+                        page.ctx,
+                        page.dwrite(),
+                        field.description.trim(),
+                        12.0,
+                        D2D_RECT_F {
+                            left: label_left,
+                            top: y + tiles::PAD_Y + tiles::TITLE_H - 5.0,
+                            right,
+                            bottom: y + rh,
+                        },
+                        colors.text_secondary,
+                    )?;
+                    (label_left, y + rh - tiles::PAD_Y - grid.height())
+                } else {
+                    page.field_label(y, row, &field.label)?;
+                    (right - grid.width(), y + (rh - grid.height()) * 0.5)
+                };
+                let selected = current_option(field, cur_val);
+                let pictures = option_pictures(field, listed);
+                for (i, (&option, picture)) in listed.iter().zip(&pictures).enumerate() {
+                    let id = HitId::ConfigChoice(w_idx, field.key.clone(), option);
+                    let rect = grid.tile(origin, i);
+                    let tile = tiles::Tile {
+                        label: field.options.get(option).map_or("", |o| o.label.as_str()),
+                        picture: picture.as_ref(),
+                        selected: option == selected,
+                        hovered: ui.hovered.as_ref() == Some(&id),
+                    };
+                    tiles::paint_tile(page, rect, &tile)?;
+                    ui.hits.push(HitZone { id, rect });
                 }
             }
             FieldControl::Dropdown { width } => {
@@ -17221,6 +17362,216 @@ label = "重新整理"
         assert!(form_ui(&[]).advanced_open.is_empty());
     }
 
+    /// 把 `key` 的各選項依序改用 `pictures`，並宣告為圖磚。
+    fn use_tiles(ui: &mut ManagerUiState, key: &str, pictures: &[&str]) {
+        let field = ui.widgets[0]
+            .manifest
+            .config
+            .iter_mut()
+            .find(|f| f.key == key)
+            .expect("field");
+        field.presentation = Some(ConfigPresentation::Tiles);
+        for (option, picture) in field.options.iter_mut().zip(pictures) {
+            option.picture = (*picture).to_string();
+        }
+    }
+
+    #[test]
+    fn tiles_are_radio_buttons_with_labels_and_wrap_inside_the_card() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+        let mut ui = form_ui(&[]);
+        // 沒有圖片的選項也有圖磚（以文字顯示）；不認得的圖片名稱不影響其他選項
+        use_tiles(&mut ui, "mode", &["dial", "month_grid", "no_such_picture"]);
+        paint_offscreen(&gpu, &mut ui);
+        let tile = |i| hit_rect(&ui, &HitId::ConfigChoice(0, "mode".to_string(), i)).expect("tile");
+        for i in 0..4 {
+            assert!(tile(i).bottom - tile(i).top > CONTROL_H * 2.0);
+            for j in 0..i {
+                let (a, b) = (tile(i), tile(j));
+                assert!(a.left >= b.right || a.top >= b.bottom);
+            }
+        }
+        assert!(hit_rect(&ui, &HitId::ConfigDropdown(0, "mode".to_string())).is_none());
+        let item = |i: usize| {
+            ui.a11y_items
+                .iter()
+                .find(|a| a.key == format!("w0:cfg:mode:{i}"))
+                .expect("a11y item")
+        };
+        assert_eq!(
+            (item(0).role, item(0).selected),
+            (a11y::Role::Radio, Some(true))
+        );
+        assert_eq!(
+            (item(1).name.as_str(), item(1).selected),
+            ("世界時間", Some(false))
+        );
+        // 尺寸也是圖磚，朗讀的名稱仍是完整的尺寸名稱
+        let size = hit_rect(&ui, &HitId::WidgetSizeSeg(0, 1)).expect("size");
+        assert!(size.bottom - size.top > CONTROL_H * 2.0);
+        // 高度與內容一致
+        let last = hit_rect(&ui, &HitId::WidgetUninstall(0)).expect("uninstall");
+        assert!(ui.content_extent >= last.bottom && ui.content_extent - last.bottom <= 40.0);
+    }
+
+    #[test]
+    fn tiles_without_any_known_picture_use_the_plain_control() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+        let mut ui = form_ui(&[]);
+        use_tiles(&mut ui, "mode", &["future_art", "", "", ""]);
+        use_tiles(&mut ui, "style", &["", "future_art"]);
+        paint_offscreen(&gpu, &mut ui);
+        assert!(hit_rect(&ui, &HitId::ConfigDropdown(0, "mode".to_string())).is_some());
+        let seg = hit_rect(&ui, &HitId::ConfigChoice(0, "style".to_string(), 0)).expect("segment");
+        assert!(seg.bottom - seg.top < CONTROL_H * 2.0);
+    }
+
+    #[test]
+    fn arrows_move_between_wrapped_tile_rows_and_enter_selects() {
+        let gpu = SharedGpuDevice::new_warp().expect("WARP device");
+        let mut ui = form_ui(&[]);
+        // 7 個選項排成 4 + 3
+        let options = &mut ui.widgets[0].manifest.config[0].options;
+        for n in 0..3 {
+            options.push(deskkit_common::ConfigChoiceOption {
+                value: format!("v{n}"),
+                label: format!("選項 {n}"),
+                legacy: false,
+                picture: "dial".to_string(),
+            });
+        }
+        use_tiles(
+            &mut ui,
+            "mode",
+            &["dial", "digits", "clock_split", "clock_large"],
+        );
+        paint_offscreen(&gpu, &mut ui);
+        let hwnd = HWND::default();
+        with_form_runtime(ui, |rt| {
+            let key = |i: usize| format!("w0:cfg:mode:{i}");
+            let focused = |rt: &WindowRuntime| rt.ui.focus.current.clone().expect("focus");
+            rt.ui.focus.set(Some(key(0)));
+            rt.handle_nav_key(hwnd, NavKey::Next, false);
+            assert_eq!(focused(rt), key(1));
+            rt.handle_nav_key(hwnd, NavKey::Down, false);
+            assert_eq!(focused(rt), key(5));
+            // 最後一列再往下：停在原處
+            rt.handle_nav_key(hwnd, NavKey::Down, false);
+            assert_eq!(focused(rt), key(5));
+            rt.handle_nav_key(hwnd, NavKey::Up, false);
+            assert_eq!(focused(rt), key(1));
+            rt.handle_nav_key(hwnd, NavKey::End, false);
+            assert_eq!(focused(rt), key(6));
+            rt.handle_nav_key(hwnd, NavKey::Enter, false);
+            assert_eq!(
+                rt.ui.widgets[0]
+                    .config_values
+                    .get("mode")
+                    .map(String::as_str),
+                Some("v2")
+            );
+        });
+    }
+
+    #[test]
+    fn a_single_action_joins_the_settings_card_and_internal_state_is_hidden() {
+        let mut ui = form_ui(&[]);
+        let manifest = &mut ui.widgets[0].manifest;
+        manifest
+            .config
+            .iter_mut()
+            .find(|f| f.key == "warn")
+            .expect("warn")
+            .tier = ConfigTier::Internal;
+        let entry = &ui.widgets[0];
+        let form = form_sections(&entry.manifest, &entry.config_values);
+        assert!(
+            form.basic
+                .iter()
+                .chain(&form.advanced)
+                .all(|s| s.fields.iter().all(|f| f.key != "warn"))
+        );
+        // `card_only` 的動作只在卡片上使用
+        let mut manifest = entry.manifest.clone();
+        assert_eq!(visible_actions(&manifest, &entry.config_values).len(), 1);
+        for action in &mut manifest.actions {
+            action.card_only = true;
+        }
+        assert_eq!(visible_actions(&manifest, &entry.config_values).len(), 0);
+    }
+
+    #[test]
+    fn official_manifests_use_known_pictures_and_one_line_descriptions() {
+        for (name, text) in [
+            (
+                "focus",
+                include_str!("../../../widgets/widget-focus/manifest.toml"),
+            ),
+            (
+                "io-network",
+                include_str!("../../../widgets/widget-io-network/manifest.toml"),
+            ),
+            (
+                "media",
+                include_str!("../../../widgets/widget-media/manifest.toml"),
+            ),
+            (
+                "power",
+                include_str!("../../../widgets/widget-power/manifest.toml"),
+            ),
+            (
+                "stocks",
+                include_str!("../../../widgets/widget-stocks/manifest.toml"),
+            ),
+            (
+                "system-monitor",
+                include_str!("../../../widgets/widget-system-monitor/manifest.toml"),
+            ),
+            (
+                "time",
+                include_str!("../../../widgets/widget-time/manifest.toml"),
+            ),
+            (
+                "weather",
+                include_str!("../../../widgets/widget-weather/manifest.toml"),
+            ),
+        ] {
+            let manifest = WidgetManifest::from_toml_str(text).expect(name);
+            // 模式的名稱在側邊欄、小工具庫與設定頁都相同
+            if let Some(modes) = manifest.config.iter().find(|f| f.key == "mode") {
+                assert_eq!(modes.label, "顯示內容", "{name}");
+                for option in &modes.options {
+                    let variant = deskkit_common::family::registry::variant_by_id(&option.value);
+                    assert_eq!(variant.map(|v| v.name), Some(option.label.as_str()));
+                }
+            }
+            for field in &manifest.config {
+                let tiles = field.presentation == Some(ConfigPresentation::Tiles);
+                for option in &field.options {
+                    let known = crate::option_art::picture(&option.picture).is_some();
+                    assert_eq!(
+                        known,
+                        tiles && !option.legacy,
+                        "{name}.{} {}",
+                        field.key,
+                        option.value
+                    );
+                }
+                if tiles {
+                    assert!(
+                        field.description.chars().count() <= 20,
+                        "{name}.{}",
+                        field.key
+                    );
+                }
+            }
+            assert!(
+                manifest.config.iter().filter(|f| f.key == "mode").count() <= 1,
+                "{name}: mode appears once"
+            );
+        }
+    }
+
     #[test]
     fn row_heights_match_what_is_painted() {
         let gpu = SharedGpuDevice::new_warp().expect("WARP device");
@@ -17359,6 +17710,7 @@ label = "重新整理"
                 value: format!("v{n}"),
                 label: format!("選項 {n}"),
                 legacy: false,
+                picture: String::new(),
             });
         }
         let mut menu = config_choice_menu(&ui, 0, "mode").expect("menu");
@@ -17432,11 +17784,13 @@ label = "重新整理"
                 value: "older".to_string(),
                 label: "更舊的".to_string(),
                 legacy: true,
+                picture: String::new(),
             });
             f.options.push(deskkit_common::ConfigChoiceOption {
                 value: "third".to_string(),
                 label: "點陣".to_string(),
                 legacy: false,
+                picture: String::new(),
             });
         }
         ui.widgets[0]
