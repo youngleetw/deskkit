@@ -32,7 +32,9 @@ pub enum ToneSliderKind {
     Material,
     /// 邊框強度（離散選項）
     Border,
-    /// 強調色色相覆寫（0 = 跟隨主題）
+    /// 強調色來源：跟隨主題或自訂（離散選項）
+    AccentSource,
+    /// 自訂強調色的色相（1°..=360°；只在來源為自訂時顯示）
     Accent,
 }
 
@@ -58,11 +60,21 @@ fn option_at<T: Copy>(all: &[T], value: f64, fallback: T) -> T {
     all.get(idx).copied().unwrap_or(fallback)
 }
 
-/// 0 度代表取消覆寫。
+/// 強調色來源的分段標籤。
+pub const ACCENT_SOURCE_LABELS: [&str; 2] = ["跟隨主題", "自訂"];
+
+/// 自訂強調色的色相；最小為 1°，拖到最左端也不會離開自訂狀態。
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn accent_from_degrees(deg: f64) -> Option<u16> {
-    let deg = deg.clamp(0.0, 360.0).round() as u16;
-    (deg > 0).then_some(deg)
+fn accent_from_degrees(deg: f64) -> u16 {
+    deg.clamp(1.0, 360.0).round() as u16
+}
+
+/// 切換強調色來源：改為自訂時以目前的著色色相為起點，已是自訂則保留原色相。
+fn with_accent_source(tone: WidgetToneConfig, custom: bool) -> WidgetToneConfig {
+    WidgetToneConfig {
+        accent_hue_deg: custom.then(|| tone.accent_hue_deg.unwrap_or(tone.hue_deg.max(1))),
+        ..tone
+    }
 }
 
 impl ToneSliderKind {
@@ -75,7 +87,8 @@ impl ToneSliderKind {
             Self::Opacity => "玻璃不透明度",
             Self::Material => "材質",
             Self::Border => "邊框",
-            Self::Accent => "強調色",
+            Self::AccentSource => "卡片強調色",
+            Self::Accent => "自訂強調色",
         }
     }
 
@@ -88,6 +101,7 @@ impl ToneSliderKind {
             Self::Opacity => "opacity",
             Self::Material => "material",
             Self::Border => "border",
+            Self::AccentSource => "accent-source",
             Self::Accent => "accent",
         }
     }
@@ -110,6 +124,13 @@ impl ToneSliderKind {
             }
             #[allow(clippy::cast_precision_loss)]
             Self::Border => (f32::from(s.border.index()) + 0.5) / BorderStrength::ALL.len() as f32,
+            Self::AccentSource => {
+                if s.accent_hue_deg.is_some() {
+                    0.75
+                } else {
+                    0.25
+                }
+            }
             Self::Accent => f32::from(s.accent_hue_deg.unwrap_or(0)) / 360.0,
         }
     }
@@ -130,9 +151,12 @@ impl ToneSliderKind {
             Self::Opacity => format!("{}%", s.opacity_pct),
             Self::Material => s.material.label().to_string(),
             Self::Border => s.border.label().to_string(),
+            Self::AccentSource => {
+                ACCENT_SOURCE_LABELS[usize::from(s.accent_hue_deg.is_some())].to_string()
+            }
             Self::Accent => s
                 .accent_hue_deg
-                .map_or_else(|| "跟隨".to_string(), |h| format!("{h}°")),
+                .map_or_else(String::new, |h| format!("{h}°")),
         }
     }
 
@@ -152,9 +176,16 @@ impl ToneSliderKind {
             ),
             Self::Material => (f64::from(s.material.index()), 0.0, 3.0, 1.0, 1.0),
             Self::Border => (f64::from(s.border.index()), 0.0, 2.0, 1.0, 1.0),
-            Self::Accent => (
-                f64::from(s.accent_hue_deg.unwrap_or(0)),
+            Self::AccentSource => (
+                f64::from(u8::from(s.accent_hue_deg.is_some())),
                 0.0,
+                1.0,
+                1.0,
+                1.0,
+            ),
+            Self::Accent => (
+                f64::from(s.accent_hue_deg.unwrap_or(1)),
+                1.0,
                 360.0,
                 5.0,
                 15.0,
@@ -191,7 +222,8 @@ impl ToneSliderKind {
                 next.material = option_at(&MaterialStyle::ALL, value, next.material);
             }
             Self::Border => next.border = option_at(&BorderStrength::ALL, value, next.border),
-            Self::Accent => next.accent_hue_deg = accent_from_degrees(value),
+            Self::AccentSource => next = with_accent_source(next, value >= 0.5),
+            Self::Accent => next.accent_hue_deg = Some(accent_from_degrees(value)),
         }
         next.sanitized()
     }
@@ -247,8 +279,9 @@ pub fn apply_slider_ratio(
         ToneSliderKind::Border => {
             next.border = BorderStrength::ALL[index_from_ratio(r, BorderStrength::ALL.len())];
         }
+        ToneSliderKind::AccentSource => next = with_accent_source(next, r >= 0.5),
         ToneSliderKind::Accent => {
-            next.accent_hue_deg = accent_from_degrees(f64::from(r) * 360.0);
+            next.accent_hue_deg = Some(accent_from_degrees(f64::from(r) * 360.0));
         }
     }
     next.sanitized()
@@ -289,9 +322,10 @@ pub fn step_slider(tone: WidgetToneConfig, kind: ToneSliderKind, delta: i32) -> 
             let v = i32::from(next.border.index()) + delta.signum();
             next.border = option_at(&BorderStrength::ALL, f64::from(v), next.border);
         }
+        ToneSliderKind::AccentSource => next = with_accent_source(next, delta > 0),
         ToneSliderKind::Accent => {
             let v = i32::from(next.accent_hue_deg.unwrap_or(0)) + delta;
-            next.accent_hue_deg = accent_from_degrees(f64::from(v));
+            next.accent_hue_deg = Some(accent_from_degrees(f64::from(v)));
         }
     }
     next.sanitized()
@@ -439,14 +473,23 @@ mod tests {
         assert_eq!(step_slider(one, ToneSliderKind::Material, -15), base);
         assert_eq!(step_slider(base, ToneSliderKind::Material, -5), base);
         assert_eq!(step_slider(base, ToneSliderKind::Border, 5), base);
-        // 強調色：最左端為跟隨主題，且不會開啟卡面著色
-        let accent = apply_slider_ratio(base, ToneSliderKind::Accent, 0.5);
-        assert_eq!(accent.accent_hue_deg, Some(180));
-        assert!(!accent.enabled);
-        assert_eq!(
-            apply_slider_ratio(accent, ToneSliderKind::Accent, 0.0),
-            base
-        );
+        // 強調色來源：滑鼠、方向鍵與 UIA 都能在「跟隨主題」與「自訂」之間來回
+        let source = ToneSliderKind::AccentSource;
+        for custom in [
+            apply_slider_ratio(base, source, 0.75),
+            step_slider(base, source, 5),
+            source.apply_numeric_value(base, 1.0),
+        ] {
+            assert_eq!(custom.accent_hue_deg, Some(base.hue_deg));
+            assert!(!custom.enabled, "不會順帶開啟卡面著色");
+            assert_eq!(apply_slider_ratio(custom, source, 0.25), base);
+            assert_eq!(step_slider(custom, source, -5), base);
+            assert_eq!(source.apply_numeric_value(custom, 0.0), base);
+            // 色相拖到最左端仍是自訂；重複點「自訂」不改色相
+            let red = apply_slider_ratio(custom, ToneSliderKind::Accent, 0.0);
+            assert_eq!(red.accent_hue_deg, Some(1));
+            assert_eq!(apply_slider_ratio(red, source, 0.9), red);
+        }
         assert_eq!(
             tone_summary_text(WidgetToneConfig {
                 border: BorderStrength::None,

@@ -7831,14 +7831,8 @@ unsafe fn paint_manager_window(
         // 4.5 右上角 Windows 原生感視窗控制鈕（繪於捲動內容與命中區之後，永遠置頂可點且不被捲動卡片遮擋，對應 B12）
         paint_window_caption_controls(ctx, round_stroke.as_ref(), ui, colors, w, slide_y)?;
 
-        // 5. 視窗邊緣的內側細線：深色主題是一圈微亮的高光，淺色主題是一圈極淡的描邊
-        let edge_color = if colors.high_contrast {
-            colors.card_border
-        } else if matches!(ui.theme, ThemeMode::Light) {
-            ColorRgba::new(1.0, 1.0, 1.0, 0.55)
-        } else {
-            ColorRgba::new(1.0, 1.0, 1.0, 0.14)
-        };
+        // 5. 視窗邊緣的內側細線：與群組卡片同一條低對比髮絲邊框
+        let edge_color = colors.card_border;
         let edge_brush = solid(ctx, scale_alpha(edge_color, ui.entrance.current))?;
         let edge_rr = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
@@ -12484,7 +12478,13 @@ unsafe fn paint_row_hover_capsule(
     }
 }
 
-/// 繪製 macOS Sequoia 系統設定風格垂直漸層圓角方塊（Squircle App Badge + 頂部鏡面高光）。
+/// 徽章底色：純色，必要時壓深到白色圖示至少 3:1（橘、綠等亮色）。
+fn badge_fill(base: ColorRgba) -> ColorRgba {
+    use deskkit_common::system_prefs::{MIN_UI_CONTRAST, ensure_contrast};
+    ensure_contrast(base, ColorRgba::new(1.0, 1.0, 1.0, 1.0), MIN_UI_CONTRAST)
+}
+
+/// 繪製單一純色的圓角徽章底（沒有漸層與亮邊）。
 unsafe fn draw_squircle_badge(
     ctx: &ID2D1DeviceContext,
     rect: D2D_RECT_F,
@@ -12498,7 +12498,7 @@ unsafe fn draw_squircle_badge(
         radiusY: radius,
     };
     if colors.high_contrast {
-        // 高對比：不用彩色漸層，改為底色方塊加 1 DIP 實線框
+        // 高對比：不用彩色底，改為底色方塊加 1 DIP 實線框
         // SAFETY: 呼叫端保證位於有效繪製階段。
         unsafe {
             ctx.FillRoundedRectangle(&raw const rr, &solid(ctx, colors.window_bg)?);
@@ -12506,58 +12506,9 @@ unsafe fn draw_squircle_badge(
         }
         return Ok(());
     }
-    let top_col = ColorRgba::new(
-        (base_col.r + 0.14).min(1.0),
-        (base_col.g + 0.14).min(1.0),
-        (base_col.b + 0.14).min(1.0),
-        base_col.a,
-    );
-    let bot_col = ColorRgba::new(
-        base_col.r * 0.84,
-        base_col.g * 0.84,
-        base_col.b * 0.84,
-        base_col.a,
-    );
-    let stops = [
-        D2D1_GRADIENT_STOP {
-            position: 0.0,
-            color: to_d2d(top_col),
-        },
-        D2D1_GRADIENT_STOP {
-            position: 1.0,
-            color: to_d2d(bot_col),
-        },
-    ];
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
-        if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
-            ctx,
-            &stops,
-            D2D1_GAMMA_2_2,
-            D2D1_EXTEND_MODE_CLAMP,
-        ) {
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: Vector2 {
-                    X: rect.left,
-                    Y: rect.top,
-                },
-                endPoint: Vector2 {
-                    X: rect.left,
-                    Y: rect.bottom,
-                },
-            };
-            if let Ok(gb) = ctx.CreateLinearGradientBrush(&raw const props, None, &sc) {
-                ctx.FillRoundedRectangle(&raw const rr, &gb);
-            } else {
-                let b = solid(ctx, base_col)?;
-                ctx.FillRoundedRectangle(&raw const rr, &b);
-            }
-        } else {
-            let b = solid(ctx, base_col)?;
-            ctx.FillRoundedRectangle(&raw const rr, &b);
-        }
-        let rim = solid(ctx, ColorRgba::new(1.0, 1.0, 1.0, 0.22))?;
-        ctx.DrawRoundedRectangle(&raw const rr, &rim, 0.7, None);
+        ctx.FillRoundedRectangle(&raw const rr, &solid(ctx, badge_fill(base_col))?);
         Ok(())
     }
 }
@@ -16130,6 +16081,24 @@ default = "true"
         // 三層文字階梯：primary > secondary > muted
         assert!(colors.text_primary.a > colors.text_secondary.a);
         assert!(colors.text_secondary.a > colors.text_muted.a);
+    }
+
+    #[test]
+    fn badge_fill_keeps_white_glyphs_legible() {
+        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+            let colors = ManagerColors::base_for_theme(theme, false);
+            for base in [
+                recovery_badge_color(&colors),
+                recovery_done_badge_color(&colors),
+                colors.accent,
+            ] {
+                let ratio = crate::theme::wcag_contrast_ratio(
+                    ColorRgba::new(1.0, 1.0, 1.0, 1.0),
+                    badge_fill(base),
+                );
+                assert!(ratio >= 3.0, "{theme:?} {base:?}: {ratio}");
+            }
+        }
     }
 
     #[test]
