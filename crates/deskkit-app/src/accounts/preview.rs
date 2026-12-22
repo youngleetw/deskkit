@@ -162,6 +162,14 @@ fn shots() -> Vec<AccountShot> {
         "Microsoft To Do：等待授權逾時，請重新連結",
     ));
     out.push(shot(AI, "ai_failed", ai_failed.clone()));
+    // 服務拒絕連線：帳號仍連結，最近一次更新失敗
+    let mut ai_refused = view(AI, &[("codex", Linked), ("claude", Failed)]);
+    ai_refused.notice = Some(notice(
+        AI,
+        "claude",
+        "Claude：服務拒絕了 DeskKit 的連線，無法更新",
+    ));
+    out.push(shot(AI, "ai_refused", ai_refused));
     out.push(AccountShot {
         config: FEEDS,
         ..shot(TIME, "time_failed", time_failed)

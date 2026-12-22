@@ -21,7 +21,7 @@ pub struct AccountService {
     pub sign_out: &'static str,
     /// 可以用瀏覽器登入；`false` 為只保留給已經連結的使用者，不能新增或重新登入
     pub sign_in: bool,
-    /// 每次登入前都要先讓使用者看過的說明；宿主沒有收到確認就不會開始登入
+    /// 每次登入前都要先讓使用者看過的說明（一行一個重點）；宿主沒有收到確認就不會開始登入
     /// （替其他服務加上說明只要填這一欄）
     pub notice: Option<&'static str>,
     /// 中斷連結時一併清空的設定（舊版存在設定裡的帳號與密碼），複製出來的每一份都清空。
@@ -53,21 +53,30 @@ pub struct DeviceCode {
 
 /// 登入前說明的標題。
 pub const NOTICE_TITLE: &str = "登入前請先了解";
-const CODEX_NOTICE: &str = "OpenAI 允許開放原始碼程式使用 ChatGPT 登入，但沒有公開查詢剩餘用量的方式。DeskKit 讀取的是未公開的資料來源，之後可能失效，或被 OpenAI 停用。\n\
+// 每則說明是三個重點，一行一點：風險、權限或限制、DeskKit 會做什麼。
+const CODEX_NOTICE: &str = "OpenAI 允許開放原始碼程式使用 ChatGPT 登入，但沒有公開查詢剩餘用量的方式。\n\
+     DeskKit 讀取的是未公開的資料來源，之後可能失效，或被 OpenAI 停用。\n\
      登入後會定期在背景更新，只讀取用量與方案名稱，不會送出任何對話。登入資料加密保存在這台電腦。";
-const CLAUDE_NOTICE: &str = "Anthropic 不允許第三方程式使用 Claude 帳號登入，而 DeskKit 會使用官方程式 Claude Code 的登入身分（用戶端 ID）。登入後帳號可能受到限制，由你自行決定是否繼續。\n\
-     登入的權限包含用你的帳號使用 Claude，但 DeskKit 只讀取用量，不會送出任何對話。Anthropic 也可能拒絕 DeskKit 的連線，這時用量無法更新。登入資料加密保存在這台電腦。";
-const ANTIGRAVITY_NOTICE: &str = "Google 表示不允許第三方程式使用個人 Antigravity 帳號登入，而 DeskKit 會使用官方程式 Antigravity 的登入身分（用戶端 ID）。登入後帳號可能受到限制，由你自行決定是否繼續。\n\
-     Google 沒有只能讀取用量的權限：登入後的權限可以查看、編輯、設定和刪除你的 Google Cloud 資料，並查看你的電子郵件地址。DeskKit 只用它讀取用量與方案名稱；帳號還沒開通 Antigravity 時，會先以預設方案替你開通。Google 也可能拒絕 DeskKit 的連線，這時用量無法更新。登入資料加密保存在這台電腦。";
-const KIMI_NOTICE: &str = "Kimi 的使用守則要求不要冒用用戶端身分，而 DeskKit 會使用 Kimi Code 的登入身分。登入後帳號可能受到限制，由你自行決定是否繼續。\n\
+const CLAUDE_NOTICE: &str = "Anthropic 不允許第三方程式用 Claude 帳號登入，而 DeskKit 會使用官方程式 Claude Code 的登入身分（用戶端 ID）。帳號可能受到限制，由你自行決定是否繼續。\n\
+     登入的權限包含用你的帳號使用 Claude。\n\
+     DeskKit 只讀取用量，不會送出任何對話，登入資料加密保存在這台電腦。Anthropic 也可能拒絕連線，這時用量無法更新。";
+const ANTIGRAVITY_NOTICE: &str = "Google 表示不允許第三方程式用個人 Antigravity 帳號登入，而 DeskKit 會使用官方程式 Antigravity 的登入身分（用戶端 ID）。帳號可能受到限制，由你自行決定是否繼續。\n\
+     Google 沒有只能讀取用量的權限：這項權限可以查看、編輯、設定和刪除你的 Google Cloud 資料，並查看你的電子郵件地址。\n\
+     DeskKit 只讀取用量與方案名稱，登入資料加密保存在這台電腦；帳號還沒開通 Antigravity 時，會先以預設方案替你開通。Google 也可能拒絕連線，這時用量無法更新。";
+const KIMI_NOTICE: &str = "Kimi 的使用守則要求不要冒用用戶端身分，而 DeskKit 會使用 Kimi Code 的登入身分。\n\
+     登入後帳號可能受到限制，由你自行決定是否繼續。\n\
      DeskKit 只讀取用量，登入資料加密保存在這台電腦。";
-const OPENCODE_NOTICE: &str = "DeskKit 會使用 OpenCode 的登入身分，OpenCode 沒有明確允許這種做法。登入後帳號可能受到限制，由你自行決定是否繼續。\n\
+const OPENCODE_NOTICE: &str = "DeskKit 會使用 OpenCode 的登入身分，OpenCode 沒有明確允許這種做法。\n\
+     登入後帳號可能受到限制，由你自行決定是否繼續。\n\
      DeskKit 只讀取用量，登入資料加密保存在這台電腦。";
-const MISTRAL_NOTICE: &str = "DeskKit 會使用 Mistral Vibe 的登入身分，Mistral 沒有明確允許這種做法。登入後帳號可能受到限制，由你自行決定是否繼續。\n\
+const MISTRAL_NOTICE: &str = "DeskKit 會使用 Mistral Vibe 的登入身分，Mistral 沒有明確允許這種做法。\n\
+     登入後帳號可能受到限制，由你自行決定是否繼續。\n\
      DeskKit 只讀取用量，登入資料加密保存在這台電腦。";
-const MINIMAX_NOTICE: &str = "DeskKit 會使用 MiniMax CLI 的登入身分，MiniMax 沒有明確允許這種做法。登入後帳號可能受到限制，由你自行決定是否繼續。\n\
+const MINIMAX_NOTICE: &str = "DeskKit 會使用 MiniMax CLI 的登入身分，MiniMax 沒有明確允許這種做法。\n\
+     登入後帳號可能受到限制，由你自行決定是否繼續。\n\
      DeskKit 只讀取用量，登入資料加密保存在這台電腦。";
-const POE_NOTICE: &str = "Poe 只提供可以使用點數的 API 金鑰，沒有只能讀取餘額的登入方式。DeskKit 只用這把金鑰讀取餘額，不會使用點數。\n\
+const POE_NOTICE: &str = "Poe 只提供可以使用點數的 API 金鑰，沒有只能讀取餘額的登入方式。\n\
+     DeskKit 只用這把金鑰讀取餘額，不會使用點數。\n\
      金鑰加密保存在這台電腦；登出後請到 Poe 網站刪除金鑰。";
 
 const fn ai(
@@ -401,6 +410,11 @@ mod tests {
         ] {
             let text = notice_for(id).unwrap_or_default();
             assert!(words.iter().all(|w| text.contains(w)), "{id}");
+        }
+        // 每則三個重點，一行一點
+        for service in GROUPS.iter().flat_map(|g| g.services) {
+            let points = service.notice.map_or(3, |text| text.lines().count());
+            assert_eq!(points, 3, "{}", service.id);
         }
         assert_eq!(notice_for("openrouter"), None);
         assert_eq!(notice_for("unknown"), None);

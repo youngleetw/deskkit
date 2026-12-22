@@ -21,9 +21,9 @@ const SYNC_INTERVAL_MS: u64 = 60_000;
 const ADD_ACTION: &str = "prompt_add";
 /// 小尺寸（高兩格）單欄最多列數。
 const SHORT_ROWS: usize = 3;
-/// 4×4 單欄最多列數。
+/// 4×4 與 6×4 單欄最多列數。
 const TALL_ROWS: usize = 7;
-/// 6×4 單欄最多列數；超過時改為左右兩欄。
+/// 6×4 摘要欄旁與左右兩欄時，每欄最多列數。
 const WIDE_COLUMN_ROWS: usize = 6;
 /// 項目不超過此數時採寬鬆字級，4×4 並在底部顯示完成進度。
 const ROOMY_ROWS: usize = 5;
@@ -62,8 +62,10 @@ const MEDIUM_SUMMARY_WIDTH: f32 = 84.0;
 const WIDE_SUMMARY_WIDTH: f32 = 156.0;
 /// 4×4 清單寬 (DIP)。
 const LARGE_LIST_WIDTH: f32 = 304.0;
-/// 6×4 摘要欄右側的清單寬 (DIP)：內容寬 480 扣除摘要欄、兩個 20 DIP 欄距與分隔線。
-const WIDE_LIST_WIDTH: f32 = 480.0 - WIDE_SUMMARY_WIDTH - 41.0;
+/// 6×4 單欄清單寬 (DIP)。
+const XLARGE_LIST_WIDTH: f32 = 480.0;
+/// 「焦點」在 2×2、4×2 與 4×4 的待完成數字級 (DIP)。
+const FOCUS_COUNT_SIZES: [f32; 3] = [20.0, 40.0, 32.0];
 /// 6×4 左右兩欄清單的欄寬 (DIP)：內容寬 480 扣除兩個 16 DIP 欄距與分隔線後均分。
 const WIDE_COLUMN_WIDTH: f32 = 223.5;
 /// 卡片標題：清單名稱（狀態改由標題列右側的完成數與清單下方的完成提示表達）。
@@ -205,8 +207,11 @@ struct TodoItem {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NotesStyle {
+    /// 清單：每個尺寸都是一欄
     Checklist,
+    /// 雙欄：4×2 以上左右兩欄；2×2 放不下，與清單相同
     CompactGrid,
+    /// 焦點：待完成的數量與較大的未完成項目，不列已完成的項目
     FocusTop,
 }
 
@@ -571,9 +576,9 @@ impl TodoMode {
         })
     }
 
-    /// 4×4 單欄清單：項目不多時於底部放完成進度，收束版面。
-    fn tall_list(&self, entries: &[(usize, &TodoItem)]) -> UiNode {
-        let size = tall_text_size(entries, entries.len(), LARGE_LIST_WIDTH);
+    /// 4×4 與 6×4 的單欄清單：項目不多時於底部放完成進度，收束版面。
+    fn tall_list(&self, entries: &[(usize, &TodoItem)], width_dip: f32) -> UiNode {
+        let size = tall_text_size(entries, entries.len(), width_dip);
         let height = self.tall_list_height();
         let progress = (entries.len() <= self.tall_rows(ROOMY_ROWS))
             .then(|| self.progress_bar())
@@ -593,7 +598,7 @@ impl TodoMode {
         .with_flex_share(1.0)
     }
 
-    /// 待完成數的大數字與說明（4×2 與 6×4 左側摘要欄的焦點）。
+    /// 待完成數的大數字與說明（「焦點」樣式）。
     fn summary(pending_count: usize, size: f32) -> [UiNode; 2] {
         let (color, label) = if pending_count == 0 {
             (SemanticColor::Success, "全部完成")
@@ -622,9 +627,6 @@ impl TodoMode {
 
     /// 6×4：左欄為待完成數與完成進度，右欄為互動清單，中間以細線區隔。
     fn wide_summary_body(&self, entries: &[(usize, &TodoItem)], pending_count: usize) -> UiNode {
-        if self.items.is_empty() {
-            return Self::empty_list();
-        }
         let mut left: Vec<UiNode> = Self::summary(pending_count, 56.0).into();
         left.push(UiNode::Spacer);
         left.extend(self.progress_bar());
@@ -634,7 +636,7 @@ impl TodoMode {
             Self::divided_list(
                 entries,
                 self.tall_rows(WIDE_COLUMN_ROWS),
-                tall_text_size(entries, entries.len(), WIDE_LIST_WIDTH),
+                ROOMY_TEXT_SIZE,
                 self.tall_list_height(),
             )
             .with_flex_share(1.0)
@@ -765,15 +767,23 @@ impl TodoMode {
         row(0.0, children)
     }
 
-    /// 左右等寬兩欄：左欄先排滿再接右欄，右欄放不下時顯示「還有 N 項」。
+    /// 待完成的數量與說明排成一行（「焦點」樣式的 2×2 與 4×4）。
+    fn summary_line(pending_count: usize, size: f32) -> UiNode {
+        let mut children: Vec<UiNode> = Self::summary(pending_count, size).into();
+        children.push(UiNode::Spacer);
+        row(6.0, children)
+    }
+
+    /// 左右等寬兩欄，數量盡量相等（奇數時左欄多一項）；每欄最多 `cap` 列，
+    /// 右欄放不下時顯示「還有 N 項」。
     fn two_columns(
         entries: &[(usize, &TodoItem)],
-        rows: usize,
+        cap: usize,
         size: f32,
         list: impl Fn(&[(usize, &TodoItem)], f32) -> UiNode,
         divided: bool,
     ) -> UiNode {
-        let (left, right) = entries.split_at(entries.len().min(rows));
+        let (left, right) = entries.split_at(entries.len().div_ceil(2).min(cap));
         let mut children = vec![list(left, size).with_flex_share(1.0)];
         if divided {
             children.push(UiNode::v_divider());
@@ -943,9 +953,8 @@ impl Widget for TodoMode {
         };
 
         let tall = matches!(ctx.size, WidgetSize::Large4x4 | WidgetSize::XLarge6x4);
-        // 4×4 與雙欄長清單在標題列顯示完成數；有摘要欄的版面已用大數字與進度條表達
-        let summary =
-            ctx.size == WidgetSize::XLarge6x4 && ordered.len() <= self.tall_rows(WIDE_COLUMN_ROWS);
+        // 大尺寸在標題列顯示完成數；6×4「焦點」的摘要欄已有進度條
+        let summary = ctx.size == WidgetSize::XLarge6x4 && self.style == NotesStyle::FocusTop;
         let done_count = (tall && !summary && !done.is_empty()).then_some(done.len());
 
         // 根直欄內距比卡片內距少 `HEADER_LIFT`；清單主體再包一層同量內距補回
@@ -985,15 +994,6 @@ impl TodoMode {
         ordered: &[(usize, &TodoItem)],
         pending_count: usize,
     ) -> UiNode {
-        let grid_style = self.style == NotesStyle::CompactGrid;
-        let short_rows = self.short_rows();
-        let short_list = |entries: &[(usize, &TodoItem)], text_size: f32| {
-            column(
-                SHORT_ROW_GAP,
-                Self::column_rows(entries, short_rows, text_size),
-            )
-        };
-        let height = self.tall_list_height();
         match size {
             WidgetSize::Small2x2 | WidgetSize::Medium4x2 if ordered.is_empty() => {
                 let text = if self.items.is_empty() {
@@ -1010,42 +1010,99 @@ impl TodoMode {
                     ellipsis: true,
                 }
             }
-            WidgetSize::Small2x2 => short_list(ordered, COMPACT_TEXT_SIZE),
-            WidgetSize::Medium4x2 if grid_style || ordered.len() > short_rows => {
-                Self::two_columns(ordered, short_rows, COMPACT_TEXT_SIZE, short_list, false)
+            WidgetSize::Large4x4 | WidgetSize::XLarge6x4 if self.items.is_empty() => {
+                Self::empty_list()
             }
-            // 項目少：左側待完成數為焦點，右側清單
+            _ => match self.style {
+                NotesStyle::Checklist => self.list_body(size, ordered),
+                NotesStyle::CompactGrid => self.grid_body(size, ordered),
+                NotesStyle::FocusTop => self.focus_body(size, ordered, pending_count),
+            },
+        }
+    }
+
+    /// 高兩格的卡片的一欄清單。
+    fn short_list(&self, entries: &[(usize, &TodoItem)], text_size: f32) -> UiNode {
+        column(
+            SHORT_ROW_GAP,
+            Self::column_rows(entries, self.short_rows(), text_size),
+        )
+    }
+
+    /// 清單：每個尺寸都是一欄。
+    fn list_body(&self, size: WidgetSize, ordered: &[(usize, &TodoItem)]) -> UiNode {
+        match size {
+            WidgetSize::Small2x2 | WidgetSize::Medium4x2 => {
+                self.short_list(ordered, COMPACT_TEXT_SIZE)
+            }
+            WidgetSize::Large4x4 => self.tall_list(ordered, LARGE_LIST_WIDTH),
+            WidgetSize::XLarge6x4 => self.tall_list(ordered, XLARGE_LIST_WIDTH),
+        }
+    }
+
+    /// 雙欄：左右兩欄；2×2 的寬度放不下兩欄，與清單相同。
+    fn grid_body(&self, size: WidgetSize, ordered: &[(usize, &TodoItem)]) -> UiNode {
+        let (cap, text_size) = match size {
+            WidgetSize::Small2x2 => return self.list_body(size, ordered),
+            WidgetSize::Medium4x2 => {
+                let list = |entries: &[(usize, &TodoItem)], text_size: f32| {
+                    self.short_list(entries, text_size)
+                };
+                let rows = self.short_rows();
+                return Self::two_columns(ordered, rows, COMPACT_TEXT_SIZE, list, false);
+            }
+            WidgetSize::Large4x4 => (self.tall_rows(TALL_ROWS), COMPACT_TEXT_SIZE),
+            WidgetSize::XLarge6x4 => (
+                self.tall_rows(WIDE_COLUMN_ROWS),
+                tall_text_size(ordered, ordered.len().div_ceil(2), WIDE_COLUMN_WIDTH),
+            ),
+        };
+        let height = self.tall_list_height();
+        let list = |entries: &[(usize, &TodoItem)], text_size: f32| {
+            Self::divided_list(entries, cap, text_size, height)
+        };
+        Self::two_columns(ordered, cap, text_size, list, true)
+    }
+
+    /// 焦點：待完成的數量，加上字級較大的未完成項目。
+    fn focus_body(
+        &self,
+        size: WidgetSize,
+        ordered: &[(usize, &TodoItem)],
+        pending_count: usize,
+    ) -> UiNode {
+        let [small, medium, large] = FOCUS_COUNT_SIZES;
+        match size {
+            // 數量已寫在上面，放不下的項目不必再占一列說明
+            WidgetSize::Small2x2 => {
+                let rows = ordered.len().min(self.short_rows() - 1);
+                let mut children = vec![Self::summary_line(pending_count, small)];
+                children.extend(Self::column_rows(&ordered[..rows], rows, ROOMY_TEXT_SIZE));
+                column(SHORT_ROW_GAP, children)
+            }
             WidgetSize::Medium4x2 => row(
                 16.0,
                 vec![
-                    column(0.0, Self::summary(pending_count, 40.0).into())
+                    column(0.0, Self::summary(pending_count, medium).into())
                         .with_width(MEDIUM_SUMMARY_WIDTH),
-                    short_list(ordered, COMPACT_TEXT_SIZE).with_flex_share(1.0),
+                    self.short_list(ordered, ROOMY_TEXT_SIZE)
+                        .with_flex_share(1.0),
                 ],
             ),
-            WidgetSize::Large4x4 if self.items.is_empty() => Self::empty_list(),
             WidgetSize::Large4x4 if ordered.is_empty() => Self::finished_hint(),
-            WidgetSize::Large4x4 if grid_style => {
-                let rows = self.tall_rows(TALL_ROWS);
-                let list = |entries: &[(usize, &TodoItem)], text_size: f32| {
-                    Self::divided_list(entries, rows, text_size, height)
-                };
-                Self::two_columns(ordered, rows, COMPACT_TEXT_SIZE, list, true)
-            }
-            WidgetSize::Large4x4 => self.tall_list(ordered),
-            WidgetSize::XLarge6x4 if ordered.len() <= self.tall_rows(WIDE_COLUMN_ROWS) => {
-                self.wide_summary_body(ordered, pending_count)
-            }
-            // 項目多：全寬雙欄，兩欄數量盡量相等
-            WidgetSize::XLarge6x4 => {
-                let cap = self.tall_rows(WIDE_COLUMN_ROWS);
-                let rows = ordered.len().div_ceil(2).min(cap);
-                let list = |entries: &[(usize, &TodoItem)], text_size: f32| {
-                    Self::divided_list(entries, cap, text_size, height)
-                };
-                let text_size = tall_text_size(ordered, rows, WIDE_COLUMN_WIDTH);
-                Self::two_columns(ordered, rows, text_size, list, true)
-            }
+            WidgetSize::Large4x4 => column(
+                8.0,
+                vec![
+                    Self::summary_line(pending_count, large),
+                    Self::divided_list(
+                        ordered,
+                        self.tall_rows(ROOMY_ROWS),
+                        ROOMY_TEXT_SIZE,
+                        self.tall_list_height() - PROGRESS_HEIGHT,
+                    ),
+                ],
+            ),
+            WidgetSize::XLarge6x4 => self.wide_summary_body(ordered, pending_count),
         }
     }
 }

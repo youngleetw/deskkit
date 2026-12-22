@@ -8062,11 +8062,16 @@ fn render_manager_previews(
             }
         }
         let path = out_dir.join(format!("{name}.png"));
-        render_manager_preview_png_with(gpu, &input, &overlay, tab_idx, 1.5, &path)?;
+        // 文字大小 150%：與實機相同，以 DPI 倍率 × 文字倍率整體放大
+        let scale = if name.ends_with("_text150") {
+            2.25
+        } else {
+            1.5
+        };
+        render_manager_preview_png_with(gpu, &input, &overlay, tab_idx, scale, &path)?;
         println!(
-            "[PREVIEW] 已輸出 {} (分頁 {} @ 150% DPI)",
-            path.display(),
-            tab_idx
+            "[PREVIEW] 已輸出 {} (分頁 {tab_idx}，倍率 {scale})",
+            path.display()
         );
     }
     accounts::render_previews(gpu, registry, &base, &mut thumbs, out_dir)?;
@@ -8697,6 +8702,7 @@ fn list_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
     let typed =
         |name: &str, text: &str| ManagerPreviewList::Add(name.to_string(), text.to_string());
     let page = (820.0, 760.0);
+    let tall = (820.0, 1280.0);
     let min = (740.0, 480.0);
     let (dark, light, hc) = (ThemeMode::Dark, ThemeMode::Light, ThemeMode::HighContrast);
     // (套件, 有釘選項目, 清單狀態, 視窗大小, 捲動, 主題, 檔名)
@@ -8715,6 +8721,17 @@ fn list_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
         (STOCKS, false, Some(typed("", "2330")), page, 0.0, dark, "stocks_error_dark"),
         (STOCKS, false, Some(ManagerPreviewList::Menu(1)), page, 0.0, dark, "stocks_menu_dark"),
         (STOCKS, false, None, min, 120.0, light, "stocks_min_window"),
+        (LAUNCHER, true, Some(ManagerPreviewList::Removed(1)), page, 0.0, light, "launcher_undo_light"),
+        (LAUNCHER, true, Some(ManagerPreviewList::Removed(1)), min, 0.0, dark, "launcher_undo_min_window"),
+        (LAUNCHER, true, Some(ManagerPreviewList::Removed(1)), page, 0.0, hc, "launcher_undo_hc"),
+        (STOCKS, false, Some(ManagerPreviewList::Removed(1)), page, 0.0, dark, "stocks_undo_dark"),
+        (LAUNCHER, true, None, tall, 0.0, light, "launcher_full_light"),
+        (LAUNCHER, true, None, min, 480.0, dark, "launcher_full_min_window"),
+        (STOCKS, false, None, page, 0.0, dark, "stocks_full_dark"),
+        (STOCKS, false, None, min, 120.0, light, "stocks_full_min_window"),
+        (LAUNCHER, true, None, min, 200.0, light, "launcher_items_text150"),
+        (LAUNCHER, true, Some(ManagerPreviewList::Edit(1)), min, 260.0, dark, "launcher_edit_text150"),
+        (STOCKS, false, None, min, 160.0, light, "stocks_full_text150"),
     ];
     let mut shots: Vec<PreviewShot> = Vec::new();
     for (id, pinned, list, window, scroll, theme, name) in rows {
@@ -8727,7 +8744,21 @@ fn list_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             input.system_high_contrast = true;
             input.high_contrast_palette = Some(HighContrastPalette::high_contrast_black());
         }
-        if pinned {
+        // 放滿的清單：啟動器 16 項、股市 12 個代號
+        let full = name.contains("_full_");
+        if full && pinned {
+            for n in 1..=16 {
+                input.widgets[idx].config_values.insert(
+                    format!("item_{n}"),
+                    format!("專案 {n} | https://example.com/projects/{n}"),
+                );
+            }
+        } else if full {
+            input.widgets[idx].config_values.insert(
+                "symbols".to_string(),
+                "^TWII,^TWOII,2330,2317,2454,0050,AAPL,NVDA,^GSPC,^IXIC,^SOX,^N225".to_string(),
+            );
+        } else if pinned {
             for (key, value) in [
                 ("item_1", "工作 | https://calendar.google.com"),
                 ("item_2", "https://github.com"),

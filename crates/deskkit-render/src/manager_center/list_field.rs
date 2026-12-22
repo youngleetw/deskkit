@@ -171,8 +171,8 @@ pub(super) fn edit_input(edit: &InlineEditState) -> Option<ListInput> {
 /// 輸入欄下方還要看得到的高度（其餘欄位與按鈕），開始輸入時一併捲入畫面。
 pub(super) fn room_below(edit: &InlineEditState) -> f32 {
     match edit_input(edit) {
-        Some(ListInput::Name) => FIELD_H * 2.0 + 10.0,
-        Some(ListInput::Text) => FIELD_H + 6.0,
+        Some(ListInput::Text) => FIELD_H * 2.0 + 10.0,
+        Some(ListInput::Name) => FIELD_H + 6.0,
         None => 0.0,
     }
 }
@@ -218,6 +218,11 @@ pub(super) fn edit_hidden(ui: &ManagerUiState) -> bool {
 /// 項目顯示的名稱與第二行；第二項為「第二行是錯誤說明」。
 fn item_text(kind: ListItemKind, raw: &str) -> (String, String, bool) {
     let error = config_list::stored_item_error(kind, raw);
+    if kind == ListItemKind::Symbol {
+        if let Some(name) = config_list::index_name(raw) {
+            return (name.to_string(), raw.to_string(), false);
+        }
+    }
     if kind != ListItemKind::Link {
         return (
             raw.to_string(),
@@ -361,38 +366,10 @@ impl WindowRuntime<'_, '_> {
         self.store_list(w_idx, key, &items);
         self.focus_list(w_idx, key, focus);
         if let Some(item) = removed {
-            self.arm_list_undo(w_idx, key, index, kind, item);
+            self.clear_all_undos();
+            arm_undo(&mut self.ui, w_idx, key, index, kind, item);
         }
         true
-    }
-
-    /// 移除之後提供與其他移除相同的浮動「復原」。
-    fn arm_list_undo(
-        &mut self,
-        w_idx: usize,
-        key: &str,
-        index: usize,
-        kind: ListItemKind,
-        item: String,
-    ) {
-        let Some(entry) = self.ui.widgets.get(w_idx) else {
-            return;
-        };
-        let instance_key = entry.instance_key.clone();
-        let name = item_text(kind, &item).0;
-        self.clear_all_undos();
-        self.ui.status_banner = Some(format!("已移除「{name}」"));
-        self.ui.undo_banner = self.ui.status_banner.clone();
-        self.ui.undo_list = Some(PendingListUndo {
-            instance_key,
-            field: key.to_string(),
-            index,
-            item,
-            name,
-            origin_tab: self.ui.active_tab,
-            left_origin: false,
-            until: Instant::now() + UNDO_REMOVAL_WINDOW,
-        });
     }
 
     /// 把剛移除的一項放回原來的位置；內容改變時回傳 `true`。
@@ -453,9 +430,9 @@ impl WindowRuntime<'_, '_> {
         let Some(edit) = new_edit(&self.ui, w_idx, key, index) else {
             return;
         };
-        let first = first_input(&self.ui, w_idx, key);
         self.ui.list_edit = Some(edit);
-        self.open_list_input(hwnd, first);
+        // 必填的目標在前，先輸入它
+        self.open_list_input(hwnd, ListInput::Text);
     }
 
     /// 進行中的輸入屬於第幾個小工具、哪個欄位。
@@ -482,12 +459,11 @@ impl WindowRuntime<'_, '_> {
             return;
         };
         let edit = inline_edit(w_idx, input, draft);
-        self.begin_inline_edit(
-            hwnd,
-            edit,
-            input_label(kind, input),
-            placeholder(kind, input),
-        );
+        let hint = match (input, &self.ui.list_edit) {
+            (ListInput::Name, Some(form)) => name_hint(form),
+            _ => placeholder(kind, input).to_string(),
+        };
+        self.begin_inline_edit(hwnd, edit, input_label(kind, input), &hint);
     }
 
     /// 把輸入中的內容收回（換欄位、送出與失去輸入欄之前）。
@@ -516,10 +492,11 @@ impl WindowRuntime<'_, '_> {
         let Some((w_idx, key)) = self.list_target() else {
             return;
         };
-        let two_inputs = first_input(&self.ui, w_idx, &key) == ListInput::Name;
+        let two_inputs =
+            items_of(&self.ui, w_idx, &key).is_some_and(|(kind, _)| kind == ListItemKind::Link);
         match (input, backward) {
-            (ListInput::Name, false) => self.open_list_input(hwnd, ListInput::Text),
-            (ListInput::Text, true) if two_inputs => self.open_list_input(hwnd, ListInput::Name),
+            (ListInput::Text, false) if two_inputs => self.open_list_input(hwnd, ListInput::Name),
+            (ListInput::Name, true) => self.open_list_input(hwnd, ListInput::Text),
             _ => {
                 search_field::focus_window(hwnd);
                 self.focus_list(w_idx, &key, ListHit::Input(input));
@@ -597,6 +574,34 @@ impl WindowRuntime<'_, '_> {
     }
 }
 
+/// 移除之後提供與其他移除相同的浮動「復原」。
+fn arm_undo(
+    ui: &mut ManagerUiState,
+    w_idx: usize,
+    key: &str,
+    index: usize,
+    kind: ListItemKind,
+    item: String,
+) {
+    let Some(entry) = ui.widgets.get(w_idx) else {
+        return;
+    };
+    let instance_key = entry.instance_key.clone();
+    let name = item_text(kind, &item).0;
+    ui.status_banner = Some(format!("已移除「{name}」"));
+    ui.undo_banner = ui.status_banner.clone();
+    ui.undo_list = Some(PendingListUndo {
+        instance_key,
+        field: key.to_string(),
+        index,
+        item,
+        name,
+        origin_tab: ui.active_tab,
+        left_origin: false,
+        until: Instant::now() + UNDO_REMOVAL_WINDOW,
+    });
+}
+
 /// 開啟表單時的內容：編輯時帶入現有的名稱與目標。
 fn new_edit(
     ui: &ManagerUiState,
@@ -621,12 +626,16 @@ fn new_edit(
     })
 }
 
-/// 開啟表單時先輸入哪一欄。
-fn first_input(ui: &ManagerUiState, w_idx: usize, key: &str) -> ListInput {
-    match items_of(ui, w_idx, key) {
-        Some((ListItemKind::Link, _)) => ListInput::Name,
-        _ => ListInput::Text,
-    }
+/// 名稱欄空著時的提示：目標已經填好就寫出會用的名稱，看得出只是提示、不是填好的內容。
+fn name_hint(edit: &ListEdit) -> String {
+    let target = edit.text.trim();
+    launcher::parse_entry(target)
+        .and_then(Result::ok)
+        .filter(|_| !target.contains(launcher::LABEL_SEPARATOR))
+        .map_or_else(
+            || "可留空，會自動命名".to_string(),
+            |entry| format!("自動：{}", entry.label),
+        )
 }
 
 fn inline_edit(w_idx: usize, input: ListInput, draft: String) -> InlineEditState {
@@ -652,7 +661,8 @@ const fn input_label(kind: ListItemKind, input: ListInput) -> &'static str {
 
 const fn placeholder(kind: ListItemKind, input: ListInput) -> &'static str {
     match (kind, input) {
-        (_, ListInput::Name) => "可留空，會自動命名",
+        // 由 `name_hint` 依目標決定
+        (_, ListInput::Name) => "",
         (ListItemKind::Link, ListInput::Text) => "網址、App、資料夾或檔案",
         (ListItemKind::Symbol, ListInput::Text) => "輸入一個代號",
         (ListItemKind::Tag, ListInput::Text) => "輸入一個項目",
@@ -691,7 +701,8 @@ pub(super) fn layout(
     } else if !items.is_empty() {
         let mut x = 0.0;
         for (i, item) in items.iter().enumerate() {
-            let text_w = measure_ui_text(page.dwrite(), item, 13.0, 400).ceil() + 1.0;
+            let name = item_text(spec.item, item).0;
+            let text_w = measure_ui_text(page.dwrite(), &name, 13.0, 400).ceil() + 1.0;
             let w = (CHIP_PAD + text_w + CHIP_X_W).min(inner);
             if x > 0.0 && x + w > inner {
                 x = 0.0;
@@ -1079,7 +1090,7 @@ unsafe fn paint_chip(
         draw_ui_text(
             page.ctx,
             page.dwrite(),
-            item,
+            &item_text(kind, item).0,
             13.0,
             400,
             D2D_RECT_F {
@@ -1173,8 +1184,18 @@ unsafe fn paint_input(
             .FillRoundedRectangle(&raw const rr, &solid(page.ctx, fill)?);
         stroke_inset_rounded(page.ctx, rect, 7.0, stroke, width)?;
         if !(editing && ui.inline_visible && ui.inline_hwnd != 0) {
+            let hint = match (input, edit_of(ui, w_idx, key)) {
+                (ListInput::Name, Some(form)) => name_hint(form),
+                _ => placeholder(kind, input).to_string(),
+            };
             let (text, color) = if value.is_empty() {
-                (placeholder(kind, input), colors.text_muted)
+                // 高對比的次要文字與內文同色：提示改用系統的灰色文字
+                let hint_color = if colors.high_contrast {
+                    colors.disabled_text
+                } else {
+                    colors.text_muted
+                };
+                (hint.as_str(), hint_color)
             } else {
                 (value.as_str(), colors.text_primary)
             };
@@ -1238,7 +1259,7 @@ unsafe fn paint_form(
     // SAFETY: 呼叫端保證位於有效繪製階段。
     unsafe {
         if link {
-            for input in [ListInput::Name, ListInput::Text] {
+            for input in [ListInput::Text, ListInput::Name] {
                 let rect = D2D_RECT_F {
                     left: left + FIELD_LABEL_W,
                     top: y + 4.0,
@@ -1376,12 +1397,17 @@ pub(super) fn describe(
         }
         ListHit::Remove(i) => button(format!("移除 {}", item(*i)?.0), ""),
         ListHit::Input(input) => {
-            let draft = edit_of(ui, w_idx, key)?.draft(*input);
+            let form = edit_of(ui, w_idx, key)?;
+            let (draft, auto_name) = (form.draft(*input), name_hint(form));
             let empty = draft.trim().is_empty();
             let label = input_label(kind, *input);
             button(
                 format!("{label}：編輯"),
-                if empty { "未填" } else { draft.trim() },
+                match (empty, input) {
+                    (false, _) => draft.trim(),
+                    (true, ListInput::Name) => &auto_name,
+                    (true, ListInput::Text) => "未填",
+                },
             )
         }
         ListHit::BrowseFile => button(ui_copy::LAUNCHER_BROWSE_LABEL.to_string(), ""),
@@ -1405,6 +1431,8 @@ pub enum ManagerPreviewList {
     Edit(usize),
     /// 開啟第 n 項的選單
     Menu(usize),
+    /// 剛移除第 n 項，畫面下方可以復原
+    Removed(usize),
 }
 
 fn preview_list(ui: &ManagerUiState) -> Option<(usize, String)> {
@@ -1418,6 +1446,25 @@ fn preview_list(ui: &ManagerUiState) -> Option<(usize, String)> {
     Some((w_idx, field.key.clone()))
 }
 
+/// 預覽：移除第 n 項並顯示「復原」。
+fn remove_for_preview(ui: &mut ManagerUiState, w_idx: usize, key: &str, index: usize) {
+    let Some((kind, mut items)) = items_of(ui, w_idx, key) else {
+        return;
+    };
+    if index >= items.len() {
+        return;
+    }
+    let item = items.remove(index);
+    if let Some(entry) = ui.widgets.get_mut(w_idx) {
+        let Some((field, spec)) = list_field(entry, key) else {
+            return;
+        };
+        let written = config_list::write_items(field, &spec, &items);
+        entry.config_values.extend(written);
+    }
+    arm_undo(ui, w_idx, key, index, kind, item);
+}
+
 /// 套用預覽的輸入欄位。
 pub(super) fn apply_preview(ui: &mut ManagerUiState, preview: &ManagerPreviewList) {
     let Some((w_idx, key)) = preview_list(ui) else {
@@ -1427,19 +1474,22 @@ pub(super) fn apply_preview(ui: &mut ManagerUiState, preview: &ManagerPreviewLis
         ManagerPreviewList::Add(..) => None,
         ManagerPreviewList::Edit(i) => Some(*i),
         ManagerPreviewList::Menu(_) => return,
+        ManagerPreviewList::Removed(i) => {
+            remove_for_preview(ui, w_idx, &key, *i);
+            return;
+        }
     };
     let Some(mut edit) = new_edit(ui, w_idx, &key, index) else {
         return;
     };
-    let mut input = first_input(ui, w_idx, &key);
     if let ManagerPreviewList::Add(name, text) = preview {
         edit.name.clone_from(name);
         edit.text.clone_from(text);
         if let Some((kind, items)) = items_of(ui, w_idx, &key).filter(|_| !text.is_empty()) {
             edit.message = config_list::check_item(kind, &items, name, text).err();
-            input = ListInput::Text;
         }
     }
+    let input = ListInput::Text;
     ui.inline_edit = Some(inline_edit(w_idx, input, edit.draft(input).clone()));
     ui.list_edit = Some(edit);
 }
@@ -1674,5 +1724,46 @@ mod tests {
                 assert!(apart, "{a:?} {b:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_required_target_comes_first_and_an_empty_name_shows_the_automatic_one() {
+        let hwnd = HWND::default();
+        run(page("widget-launcher", &[]), |rt| {
+            rt.handle_list_click(hwnd, 0, "item_1", &ListHit::Add);
+            let input =
+                |rt: &WindowRuntime<'_, '_>| rt.ui.inline_edit.as_ref().and_then(edit_input);
+            assert_eq!(input(rt), Some(ListInput::Text));
+            let gpu = SharedGpuDevice::new_warp().expect("WARP");
+            paint_offscreen(&gpu, &mut rt.ui);
+            let rows: Vec<ListInput> = (rt.ui.hits.iter())
+                .filter_map(|z| match &z.id {
+                    HitId::List(_, _, ListHit::Input(input)) => Some(*input),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(rows, [ListInput::Text, ListInput::Name]);
+            // Tab 由目標到名稱，Shift+Tab 回來
+            rt.tab_list_input(hwnd, ListInput::Text, false);
+            assert_eq!(input(rt), Some(ListInput::Name));
+            rt.tab_list_input(hwnd, ListInput::Name, true);
+            assert_eq!(input(rt), Some(ListInput::Text));
+            fill(rt, None, "", "https://github.com");
+            let form = rt.ui.list_edit.as_ref().expect("form");
+            assert_eq!(name_hint(form), "自動：Github");
+            fill(rt, None, "", "");
+            let form = rt.ui.list_edit.as_ref().expect("form");
+            assert_eq!(name_hint(form), "可留空，會自動命名");
+        });
+    }
+
+    #[test]
+    fn index_tags_show_their_name_and_keep_the_stored_symbol() {
+        run(page("widget-stocks", &[("symbols", "2330,^TWII")]), |rt| {
+            let names = controls(&rt.ui);
+            assert!(names.iter().any(|n| n == "加權指數"), "{names:?}");
+            assert!(rt.edit_list(HWND::default(), (0, "symbols", 1), "up"));
+            assert_eq!(value(rt, "symbols"), "^TWII,2330");
+        });
     }
 }

@@ -35,6 +35,7 @@ fn affects_layout(key: &str) -> bool {
                 | "target_mode"
                 | "focus_scope"
                 | "phase"
+                | "todo_layout"
                 | "unit"
         )
 }

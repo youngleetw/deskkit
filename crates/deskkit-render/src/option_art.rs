@@ -613,9 +613,19 @@ fn art(name: &str) -> Option<Vec<Shape>> {
             }
         }
         "todo_focus" => {
-            for (y, w) in [(21.0, 52.0), (43.0, 40.0)] {
-                s.push(Shape::Ring(19.0, y, 6.0, 2.0, 1.0, Accent));
-                s.push(block(33.0, y - 3.0, w, 6.0, Strong));
+            // 左側是待完成的數量，右側是較大的未完成項目
+            s.push(Shape::Text {
+                rect: (12.0, 14.0, 20.0, 30.0),
+                text: "2",
+                size: 23.0,
+                weight: 500,
+                center: false,
+                ink: Accent,
+            });
+            s.push(block(12.0, 45.0, 14.0, 3.0, Soft));
+            for (y, w) in [(21.0, 32.0), (43.0, 24.0)] {
+                s.push(Shape::Ring(41.0, y, 5.0, 1.8, 1.0, Soft));
+                s.push(block(52.0, y - 2.5, w, 5.0, Strong));
             }
         }
         // ---- 番茄鐘 ----
