@@ -293,6 +293,30 @@ pub struct ManagerWidgetEntry {
     pub font_override: Option<String>,
 }
 
+/// 縮圖的內容是不是示意樣本。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ThumbnailSample {
+    /// 真實內容
+    #[default]
+    None,
+    /// 尚未登入或連結：顯示登入後的樣子
+    SignedOut,
+    /// 還沒有取得資料：顯示有資料時的樣子
+    NoData,
+}
+
+impl ThumbnailSample {
+    /// 展示架在卡片外的標示（也由螢幕閱讀器讀出）；真實內容沒有標示。
+    #[must_use]
+    pub const fn label(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::SignedOut => Some("登入後預覽"),
+            Self::NoData => Some("示意資料"),
+        }
+    }
+}
+
 /// 宿主為小工具庫與設定頁預覽產生的縮圖（以獨立的沙盒實例離屏渲染，不影響桌面上的實例）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ManagerThumbnail {
@@ -306,8 +330,8 @@ pub struct ManagerThumbnail {
     pub outset_dip: f32,
     /// 畫面內容的版次（同一張縮圖內容改變時不同；`0` 表示宿主不提供，一律視為已改變）
     pub revision: u64,
-    /// 內容是登入前的示意樣本：展示架在卡片外標示「登入後預覽」
-    pub sample: bool,
+    /// 內容是不是示意樣本：展示架在卡片外標示原因
+    pub sample: ThumbnailSample,
 }
 
 /// 管理中心要求宿主產生一張縮圖（[`ManagerHostEvent::RenderThumbnail`]）。

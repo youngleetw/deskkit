@@ -34,9 +34,9 @@ use super::gallery::{
 use super::ia;
 use super::{
     ButtonKind, CARD_PAD, GROUP_GAP, HitId, HitZone, MANAGER_TAB_GALLERY, ManagerColors,
-    ManagerUiState, ManagerWidgetEntry, PageCtx, SYS_NAV_LABELS, button_width, draw_ui_paragraph,
-    draw_ui_text, draw_widget_badge, measure_ui_text, no_widget_enabled, paint_empty_state_card,
-    paint_recovery_card, paint_welcome_card, solid, stroke_inset_rounded,
+    ManagerUiState, ManagerWidgetEntry, PageCtx, SYS_NAV_LABELS, ThumbnailSample, button_width,
+    draw_ui_paragraph, draw_ui_text, draw_widget_badge, measure_ui_text, no_widget_enabled,
+    paint_empty_state_card, paint_recovery_card, paint_welcome_card, solid, stroke_inset_rounded,
 };
 use crate::RenderError;
 use crate::focus::FocusRect;
@@ -518,15 +518,15 @@ pub fn card_desktop_count(ui: &ManagerUiState, w: usize, card: &ShelfCard) -> us
     )
 }
 
-/// 目前顯示的縮圖是不是登入前的示意樣本。
-pub fn card_is_sample(ui: &ManagerUiState, w: usize, card: &ShelfCard) -> bool {
-    thumb_key(ui, w, card.size, card.mode.as_deref()).is_some_and(|key| {
-        matches!(
-            ui.thumbs.lookup(&key),
-            ThumbLookup::Exact(ThumbState::Ready(img)) | ThumbLookup::Stale(_, ThumbState::Ready(img))
-                if img.sample
-        )
-    })
+/// 目前顯示的縮圖是不是示意樣本，以及原因。
+pub fn card_sample(ui: &ManagerUiState, w: usize, card: &ShelfCard) -> ThumbnailSample {
+    thumb_key(ui, w, card.size, card.mode.as_deref())
+        .and_then(|key| match ui.thumbs.lookup(&key) {
+            ThumbLookup::Exact(ThumbState::Ready(img))
+            | ThumbLookup::Stale(_, ThumbState::Ready(img)) => Some(img.sample),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// 膠囊與切換鈕的文字大小。
@@ -1457,8 +1457,8 @@ unsafe fn paint_shelf_cell(
             if count > 0 {
                 draw_count_badge(page, count, add.right + 10.0, action)?;
             }
-            if card_is_sample(ui, w, card) {
-                let tag_w = measure_ui_text(page.dwrite(), SAMPLE_LABEL, 10.5, 400).ceil() + 12.0;
+            if let Some(label) = card_sample(ui, w, card).label() {
+                let tag_w = measure_ui_text(page.dwrite(), label, 10.5, 400).ceil() + 12.0;
                 // 名稱後面放得下就放那裡；小型卡片名稱太長時改放在「加入」右邊
                 let slot = if title_end + 8.0 + tag_w <= title.right {
                     Some((title_end + 8.0, title))
@@ -1466,7 +1466,7 @@ unsafe fn paint_shelf_cell(
                     (count == 0).then_some((add.right + 8.0, action))
                 };
                 if let Some((left, row)) = slot {
-                    draw_sample_tag(page, left, tag_w, row)?;
+                    draw_sample_tag(page, label, left, tag_w, row)?;
                 }
             }
         }
@@ -1489,8 +1489,6 @@ unsafe fn paint_shelf_cell(
 
 /// 卡片下方按鈕的文字。
 const ADD_LABEL: &str = "+ 加入";
-/// 登入前示意樣本的標示（畫在卡片外，不蓋住小工具的畫面）。
-pub const SAMPLE_LABEL: &str = "登入後預覽";
 /// 名稱列寬於這個值時，並排比較的模式名稱後面再寫尺寸（小型卡片放不下，上方膠囊已標明）。
 const TITLE_WITH_SIZE_MIN_W: f32 = 200.0;
 
@@ -1622,9 +1620,10 @@ unsafe fn draw_count_badge(
     }
 }
 
-/// 「登入後預覽」標示。
+/// 示意樣本的標示（畫在卡片外，不蓋住小工具的畫面）。
 unsafe fn draw_sample_tag(
     page: &PageCtx<'_>,
+    label: &str,
     left: f32,
     width: f32,
     row: FocusRect,
@@ -1642,7 +1641,7 @@ unsafe fn draw_sample_tag(
         draw_ui_text(
             page.ctx,
             page.dwrite(),
-            SAMPLE_LABEL,
+            label,
             10.5,
             400,
             rect(bounds),

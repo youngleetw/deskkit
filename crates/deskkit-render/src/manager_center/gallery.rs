@@ -572,7 +572,7 @@ pub fn desktop_count<'a>(
 pub struct ShelfCell {
     /// 縮圖卡片（不含陰影）
     pub card: FocusRect,
-    /// 卡片下方的名稱列（尺寸或模式名稱、「登入後預覽」）
+    /// 卡片下方的名稱列（尺寸或模式名稱、示意樣本的標示）
     pub title: FocusRect,
     /// 名稱下方的「加入」與「桌面 N 個」
     pub action: FocusRect,
@@ -799,8 +799,8 @@ pub struct ThumbImage {
     pub outset_dip: f32,
     /// 宿主給的內容版次（見 [`super::ManagerThumbnail::revision`]）
     pub revision: u64,
-    /// 登入前的示意樣本：卡片外標示「登入後預覽」
-    pub sample: bool,
+    /// 內容是不是示意樣本：卡片外標示原因
+    pub sample: super::ThumbnailSample,
 }
 
 /// 縮圖的狀態。
@@ -1506,7 +1506,7 @@ mod tests {
             pixels: Some(vec![0; 400]),
             outset_dip: 7.2,
             revision: 0,
-            sample: false,
+            sample: super::super::ThumbnailSample::None,
         })
     }
 

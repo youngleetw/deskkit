@@ -23,8 +23,8 @@ use deskkit_common::package::PackageRegistry;
 use deskkit_common::{ThemeMode, WidgetToneConfig};
 use deskkit_desktop::health_monitor::sample_process_health;
 use deskkit_render::{
-    ManagerThumbnail, ManagerThumbnailRequest, SharedGpuDevice, WallpaperBlurCache,
-    manager_thumbnail_requests,
+    ManagerThumbnail, ManagerThumbnailRequest, SharedGpuDevice, ThumbnailSample,
+    WallpaperBlurCache, manager_thumbnail_requests,
 };
 use deskkit_runtime::{SandboxedComponentWidget, WasmComponentHost};
 use deskkit_telemetry::{TelemetryWorker, TelemetryWorkerConfig};
@@ -216,6 +216,10 @@ impl Bench<'_> {
         let first_pass = self.first_images(&mut host, &worker, &mut cards);
         let (changed, unchanged, max_age_ms) = self.refresh_rounds(&mut host, &worker, &mut cards);
         let peak = private_mib();
+        // 停一秒後不改外觀重畫一次：與換主題比較，分出「閒置後第一次繪製」的時間
+        std::thread::sleep(Duration::from_secs(1));
+        let same_ms = self.restyle(&mut host, &worker, &mut cards, |_| {});
+        std::thread::sleep(Duration::from_secs(1));
         // 第一次換主題含首次使用的資源；來回幾次看穩定後的時間
         let themes: Vec<String> = (0..4)
             .map(|_| {
@@ -262,7 +266,8 @@ impl Bench<'_> {
         println!("[BENCH-THUMBS]   每秒更新・沒改變：{}", unchanged.line());
         println!("[BENCH-THUMBS]   遙測資料最舊 {max_age_ms} ms");
         println!(
-            "[BENCH-THUMBS]   全部卡片換主題 {} ms、換色調 {:.1} ms",
+            "[BENCH-THUMBS]   全部卡片：閒置後原樣重畫 {:.1} ms；換主題 {} ms、換色調 {:.1} ms",
+            same_ms.as_secs_f64() * 1_000.0,
             themes.join("、"),
             tone_ms.as_secs_f64() * 1_000.0
         );
@@ -416,7 +421,11 @@ fn save_images(cards: &[Card], out_dir: &Path) {
             .get(MODE_CONFIG_KEY)
             .map_or("", String::as_str);
         let (cols, rows) = card.request.size.grid_span();
-        let sample = if image.sample { "_sample" } else { "" };
+        let sample = match image.sample {
+            ThumbnailSample::None => "",
+            ThumbnailSample::SignedOut => "_signed-out",
+            ThumbnailSample::NoData => "_no-data",
+        };
         let name = format!(
             "{}_{mode}_{cols}x{rows}{sample}.png",
             card.request.widget_id

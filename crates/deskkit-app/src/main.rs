@@ -102,8 +102,8 @@ use deskkit_render::{
     ManagerActionTrigger, ManagerCenterInput, ManagerConsentView, ManagerHostCallbacks,
     ManagerHostEvent, ManagerPreviewFocus, ManagerPreviewOverlay, ManagerTaskStatus,
     ManagerWidgetEntry, ManagerWidgetUpdate, OffscreenRenderer, PaintResourceCache, RenderError,
-    RenderPacket, SharedGpuDevice, WallpaperBlurCache, WidgetAnimator, WidgetSurface,
-    compute_layout_flat, render_manager_preview_png_with, show_manager_center,
+    RenderPacket, SharedGpuDevice, ThumbnailSample, WallpaperBlurCache, WidgetAnimator,
+    WidgetSurface, compute_layout_flat, render_manager_preview_png_with, show_manager_center,
 };
 use deskkit_runtime::{
     ComponentFrameContext, HostActionRequest, QueuedHostAction, RuntimeError, SandboxLimits,
@@ -2290,11 +2290,7 @@ fn load_package_sandbox_as(
     }
     let config_values = loaded.values;
     let init_kv = serialize_config_kv(&config_values);
-    let mut manifest = pkg.manifest.clone();
-    if preview {
-        // 預覽與桌面小工具共用套件 ID：不擋下的話，預覽會改寫或取消使用者真正的提醒
-        manifest.permissions.notifications = false;
-    }
+    let manifest = pkg.manifest.clone();
     let cwasm_path = pkg.cwasm_path.clone();
     let read_cwasm = move || {
         fs::read(&cwasm_path)
@@ -7684,11 +7680,15 @@ fn render_manager_previews(
                 overlay.thumbnails.truncate(PREVIEW_PARTIAL_THUMBNAILS);
             }
         }
-        // 「登入後預覽」標示：假設 AI 使用量還沒登入
+        // 示意樣本的標示：假設 AI 使用量還沒登入、天氣與股票還沒有資料
         if name.contains("sample") {
             for thumb in &mut overlay.thumbnails {
                 if let Ok(image) = &mut thumb.result {
-                    image.sample = thumb.widget_id == "com.deskkit.ai-usage";
+                    image.sample = match thumb.widget_id.as_str() {
+                        "com.deskkit.ai-usage" => ThumbnailSample::SignedOut,
+                        "com.deskkit.weather" | "com.deskkit.stocks" => ThumbnailSample::NoData,
+                        _ => ThumbnailSample::None,
+                    };
                 }
             }
         }
@@ -9027,6 +9027,10 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             category("ai-tools", in_window(1000.0, 1000.0)),
         ),
         ("sample_820", category("ai-tools", in_window(820.0, 1000.0))),
+        (
+            "sample_life_820",
+            category("life-finance", in_window(820.0, 1000.0)),
+        ),
         ("focus_1000", category("focus", in_window(1000.0, 720.0))),
         ("media_1000", category("media", in_window(1000.0, 720.0))),
         (

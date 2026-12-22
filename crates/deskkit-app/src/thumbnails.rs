@@ -19,8 +19,8 @@ use deskkit_common::{
 };
 use deskkit_render::{
     ManagerCenterInput, ManagerPreviewThumbnail, ManagerThumbnail, ManagerThumbnailRequest,
-    OffscreenRenderer, RenderError, RenderPacket, SharedGpuDevice, TileImages, WallpaperBlurCache,
-    manager_thumbnail_requests,
+    OffscreenRenderer, RenderError, RenderPacket, SharedGpuDevice, ThumbnailSample, TileImages,
+    WallpaperBlurCache, manager_thumbnail_requests,
 };
 use deskkit_runtime::{ComponentFrameContext, SandboxedComponentWidget, WasmComponentHost};
 
@@ -284,7 +284,7 @@ pub fn rasterize(
         bgra_pixels: frame.bgra_pixels,
         outset_dip: req.outset_dip,
         revision: 0,
-        sample: false,
+        sample: ThumbnailSample::None,
     })
 }
 
@@ -464,6 +464,14 @@ fn feed_demo(
         &instance.config,
         false,
     );
+    // 一般示意資料（與版面稽核共用）刻意混入尚未登入的服務；展示架上要是全部登入後的完整樣子
+    if pkg.id() == crate::live_thumbs::AI_USAGE_ID {
+        let wire = crate::live_thumbs::ai_sample(DEMO_NOW_MS, "ok");
+        let _ = instance
+            .sandbox
+            .on_config_changed(&format!("{} = {wire}", crate::live_thumbs::AI_STATE_KEY));
+        let _ = instance.sandbox.on_wakeup(DEMO_NOW_MS);
+    }
 }
 
 #[cfg(test)]
