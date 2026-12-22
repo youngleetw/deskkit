@@ -895,6 +895,13 @@ impl WindowRuntime<'_, '_> {
             return;
         };
         entry.enabled = false;
+        if matches!(hit, HitId::SidebarRemove(_)) {
+            // 在「桌面中」逐列移除：移到目前頁面的那一個時清單留在原處，不在游標底下換成類別
+            let key = entry.instance_key.clone();
+            if self.ui.sidebar_page.as_ref().is_some_and(|p| p.0 == key) {
+                self.ui.sidebar_page = Some((key, false));
+            }
+        }
         // 鍵盤在列上的按鈕按下移除：那一列會消失，焦點移到接替它位置的列
         let next_row = matches!(hit, HitId::SidebarRemove(_))
             .then(|| self.neighbour_row(w))
@@ -1063,6 +1070,44 @@ options = [{ value = "cpu", label = "處理器" }, { value = "memory", label = "
         });
         a11y::refresh(&mut ui);
         ui
+    }
+
+    #[test]
+    fn page_of_a_widget_not_on_the_desktop_highlights_its_category() {
+        use super::super::gallery_paint::highlighted_category;
+        let input = desktop_input();
+        // 第 4 個不在桌面上：側邊欄改列「小工具庫」並標出它的類別
+        let mut ui = ManagerUiState::from_input(&input, false, MANAGER_FIRST_WIDGET_TAB + 3);
+        a11y::refresh(&mut ui);
+        assert_eq!(ui.sidebar_view, SidebarView::Library);
+        let category = highlighted_category(&ui).expect("category");
+        assert_ne!(category, crate::manager_center::ia::SHELF_CATEGORY_ALL);
+        let selected = |ui: &ManagerUiState| {
+            ui.a11y_items
+                .iter()
+                .filter(|i| i.region == a11y::Region::SidebarList && i.selected == Some(true))
+                .map(|i| i.hit.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(selected(&ui).len(), 1);
+        // 使用者自己切回「桌面中」：不會又被切走
+        ui.sidebar_view = SidebarView::OnDesktop;
+        ui.rebuild_sidebar();
+        assert_eq!(ui.sidebar_view, SidebarView::OnDesktop);
+        ui.sidebar_view = SidebarView::Library;
+        // 從頁面加入桌面：回到「桌面中」並選中它自己的列
+        ui.widgets[3].enabled = true;
+        ui.rebuild_sidebar();
+        a11y::refresh(&mut ui);
+        assert_eq!(ui.sidebar_view, SidebarView::OnDesktop);
+        assert_eq!(
+            selected(&ui),
+            [Some(HitId::NavTab(MANAGER_FIRST_WIDGET_TAB + 3))]
+        );
+        assert_eq!(highlighted_category(&ui), None);
+        // 一開始就在桌面上的：維持「桌面中」
+        let ui = ManagerUiState::from_input(&input, false, MANAGER_FIRST_WIDGET_TAB);
+        assert_eq!(ui.sidebar_view, SidebarView::OnDesktop);
     }
 
     /// 設定頁上方的大預覽用這一個實例自己的模式，不是同一小工具的另一個（或套件預設）。

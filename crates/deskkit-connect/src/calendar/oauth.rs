@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use super::pkce::{base64url, code_challenge};
 use crate::calendar_sys as winapi;
 use crate::http::{self, HttpRequest, percent_encode};
-use crate::secret_store::{self, Claim, CommitError};
+use crate::secret_store::{self, Claim, CommitError, Missing};
 
 /// 等待使用者在瀏覽器完成授權的時間上限。
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
@@ -599,8 +599,13 @@ pub(crate) fn adopt_legacy_token(widget_id: &str, provider: Provider, data_dir: 
     let Some(legacy) = secret_store::load(data_dir, provider.legacy_secret_name()) else {
         return;
     };
-    if secret_store::load(data_dir, &name).is_none() && claim.commit(Some(&legacy), || {}).is_err()
-    {
+    let adopted = match Claim::open(data_dir, &name) {
+        Ok(_) => true,
+        // 自己的權杖還在，只是現在讀不到：不能用舊的蓋掉，下次再處理
+        Err(Missing::Unreadable) => false,
+        Err(Missing::Absent | Missing::Damaged) => claim.commit(Some(&legacy), || {}).is_ok(),
+    };
+    if !adopted {
         return;
     }
     if let Err(err) = secret_store::delete(data_dir, provider.legacy_secret_name()) {
@@ -654,7 +659,10 @@ fn access_token_with(
     let name = provider
         .secret_name(widget_id)
         .ok_or(AuthError::NotConnected)?;
-    let (refresh, mut claim) = Claim::open(data_dir, &name).ok_or(AuthError::NotConnected)?;
+    let (refresh, mut claim) = Claim::open(data_dir, &name).map_err(|err| match err {
+        Missing::Unreadable => AuthError::Unavailable,
+        Missing::Absent | Missing::Damaged => AuthError::NotConnected,
+    })?;
     let (host, path) = provider.token_endpoint();
     let form = build_refresh_form(provider, client, &refresh);
     let (status, body) = post(host, path, &form)?;

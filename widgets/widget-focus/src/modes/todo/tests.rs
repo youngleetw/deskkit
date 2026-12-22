@@ -218,6 +218,33 @@ fn finished_items_stay_listed_and_can_be_unchecked() {
 }
 
 #[test]
+fn layout_follows_the_setting_and_the_card_switch_survives_other_changes() {
+    let mut w = TodoMode::default();
+    assert!(w.on_init("mode=todo\ntodo_layout=grid\n[ ] 買牛奶").is_ok());
+    assert_eq!(w.style, NotesStyle::CompactGrid);
+    assert_eq!(w.items.len(), 1, "設定行不是待辦內容");
+    // 卡片上切換過的樣式：其他設定更新時保留
+    assert!(w.on_action("cycle_style"));
+    assert_eq!(w.style, NotesStyle::FocusTop);
+    assert!(w.on_config_changed("mode=todo\ntodo_layout=grid").is_ok());
+    assert_eq!(w.style, NotesStyle::FocusTop);
+    // 在設定頁選了別的樣式：以設定為準
+    for (value, style) in [
+        ("checklist", NotesStyle::Checklist),
+        ("focus", NotesStyle::FocusTop),
+        ("unknown", NotesStyle::Checklist),
+    ] {
+        let config = format!("todo_layout={value}");
+        assert!(w.on_config_changed(&config).is_ok());
+        assert_eq!(w.style, style, "{value}");
+    }
+    // 舊設定沒有這個鍵：維持預設的清單
+    let mut old = TodoMode::default();
+    assert!(old.on_init("mode=todo").is_ok());
+    assert_eq!(old.style, NotesStyle::Checklist);
+}
+
+#[test]
 fn empty_state_illustration_only_when_nothing_is_listed() {
     let mut w = TodoMode::default();
     assert!(w.on_init("[x] 寄信\n[x] 買牛奶").is_ok());

@@ -1881,6 +1881,18 @@ fn pick_launch_file_dialog(owner: HWND) -> Option<std::path::PathBuf> {
     }
 }
 
+/// 管理中心的啟動器清單挑選目標：`folder` 為 `true` 時選資料夾，否則選 App、捷徑或檔案
+/// （捷徑保留本身）；取消時回傳 `None`。
+#[must_use]
+pub fn pick_launch_target_dialog(owner_hwnd: isize, folder: bool) -> Option<std::path::PathBuf> {
+    if folder {
+        let title = deskkit_common::ui_copy::LAUNCHER_PICK_FOLDER_TITLE;
+        pick_folder_dialog_owned(title, owner_hwnd)
+    } else {
+        pick_launch_file_dialog(HWND(owner_hwnd as *mut c_void))
+    }
+}
+
 /// 單一副檔名的檔案類型篩選（`IFileSaveDialog`／`IFileOpenDialog` 用）。
 #[derive(Debug, Clone, Copy)]
 pub struct FileTypeFilter<'a> {

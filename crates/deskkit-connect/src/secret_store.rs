@@ -29,12 +29,15 @@ fn secret_path(data_dir: &Path, name: &str) -> Option<PathBuf> {
 struct Ledger {
     /// 每個憑證檔被刪除過幾次
     deletions: BTreeMap<PathBuf, u64>,
+    /// 每個憑證檔換過幾次內容
+    writes: BTreeMap<PathBuf, u64>,
     /// 寫不進磁碟的新權杖：先留在記憶體，下次讀取時再寫一次
     unsaved: BTreeMap<PathBuf, String>,
 }
 
 static LEDGER: Mutex<Ledger> = Mutex::new(Ledger {
     deletions: BTreeMap::new(),
+    writes: BTreeMap::new(),
     unsaved: BTreeMap::new(),
 });
 
@@ -44,20 +47,43 @@ fn ledger() -> MutexGuard<'static, Ledger> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// 沒有讀到憑證的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Missing {
+    /// 沒有這個憑證檔
+    Absent,
+    /// 檔案還在，但現在打不開（例如被掃毒或備份程式鎖住）：不代表已登出
+    Unreadable,
+    /// 打得開但無法解密
+    Damaged,
+}
+
 impl Ledger {
-    fn read(&mut self, path: &Path) -> Option<String> {
+    fn read(&mut self, path: &Path) -> Result<String, Missing> {
         if let Some(text) = self.unsaved.get(path).cloned() {
             if write(path, &text).is_ok() {
                 self.unsaved.remove(path);
             }
-            return Some(text);
+            return Ok(text);
         }
-        let plain = transform(&fs::read(path).ok()?, false).ok()?;
-        String::from_utf8(plain).ok()
+        let cipher = fs::read(path).map_err(|err| match err.kind() {
+            ErrorKind::NotFound => Missing::Absent,
+            _ => Missing::Unreadable,
+        })?;
+        let plain = transform(&cipher, false).map_err(|_| Missing::Damaged)?;
+        String::from_utf8(plain).map_err(|_| Missing::Damaged)
     }
 
     fn deletions(&self, path: &Path) -> u64 {
         self.deletions.get(path).copied().unwrap_or(0)
+    }
+
+    fn writes(&self, path: &Path) -> u64 {
+        self.writes.get(path).copied().unwrap_or(0)
+    }
+
+    fn count_write(&mut self, path: &Path) {
+        *self.writes.entry(path.to_path_buf()).or_default() += 1;
     }
 }
 
@@ -84,29 +110,36 @@ pub(crate) enum CommitError {
 pub(crate) struct Claim {
     path: PathBuf,
     deletions: u64,
+    writes: u64,
     /// 開始時的內容；登入時不比對內容，為 `None`
     seen: Option<String>,
 }
 
 impl Claim {
     /// 讀取現有的憑證，準備換成新的。
-    pub(crate) fn open(data_dir: &Path, name: &str) -> Option<(String, Self)> {
-        let path = secret_path(data_dir, name)?;
+    ///
+    /// # Errors
+    /// 沒有憑證，或現在讀不到。
+    pub(crate) fn open(data_dir: &Path, name: &str) -> Result<(String, Self), Missing> {
+        let path = secret_path(data_dir, name).ok_or(Missing::Absent)?;
         let mut ledger = ledger();
         let text = ledger.read(&path)?;
         let claim = Self {
             deletions: ledger.deletions(&path),
+            writes: ledger.writes(&path),
             seen: Some(text.clone()),
             path,
         };
-        Some((text, claim))
+        Ok((text, claim))
     }
 
     /// 開始一次登入：可以取代現有的憑證，但登入途中登出就不再寫入。
     pub(crate) fn begin(data_dir: &Path, name: &str) -> Option<Self> {
         let path = secret_path(data_dir, name)?;
+        let ledger = ledger();
         Some(Self {
-            deletions: ledger().deletions(&path),
+            deletions: ledger.deletions(&path),
+            writes: ledger.writes(&path),
             seen: None,
             path,
         })
@@ -127,8 +160,18 @@ impl Claim {
         if ledger.deletions(&self.path) != self.deletions {
             return Err(CommitError::Gone);
         }
-        if self.seen.is_some() && ledger.read(&self.path) != self.seen {
-            return Err(CommitError::Gone);
+        if let Some(seen) = &self.seen {
+            let same = match ledger.read(&self.path) {
+                Ok(text) => text == *seen,
+                Err(Missing::Absent) => false,
+                // 檔案還在但一時讀不到，不等於換了登入：以異動次數判斷
+                Err(Missing::Unreadable | Missing::Damaged) => {
+                    ledger.writes(&self.path) == self.writes
+                }
+            };
+            if !same {
+                return Err(CommitError::Gone);
+            }
         }
         if let Some(text) = plaintext {
             match write(&self.path, text) {
@@ -141,6 +184,8 @@ impl Claim {
                 }
                 Err(err) => return Err(CommitError::Io(err)),
             }
+            ledger.count_write(&self.path);
+            self.writes = ledger.writes(&self.path);
             self.seen = Some(text.to_string());
         }
         then();
@@ -161,6 +206,7 @@ pub fn save(data_dir: &Path, name: &str, plaintext: &str) -> Result<(), String> 
     let path = secret_path(data_dir, name).ok_or_else(|| "憑證名稱無效".to_string())?;
     let mut ledger = ledger();
     write(&path, plaintext)?;
+    ledger.count_write(&path);
     ledger.unsaved.remove(&path);
     Ok(())
 }
@@ -168,7 +214,7 @@ pub fn save(data_dir: &Path, name: &str, plaintext: &str) -> Result<(), String> 
 /// 讀取並解密一筆憑證；不存在或無法解密時回傳 `None`。
 #[must_use]
 pub fn load(data_dir: &Path, name: &str) -> Option<String> {
-    ledger().read(&secret_path(data_dir, name)?)
+    ledger().read(&secret_path(data_dir, name)?).ok()
 }
 
 /// 刪除一筆憑證（不存在視為成功）；進行中的更新之後不會再寫回。
@@ -242,7 +288,7 @@ fn transform(input: &[u8], protect: bool) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -258,6 +304,16 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// 以不共用的方式開啟檔案：放開之前別人讀不到、也換不掉。
+    pub(crate) fn lock(file: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(file)
+            .expect("lock")
+    }
+
     fn temp(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("deskkit-secret-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -269,7 +325,7 @@ mod tests {
     fn an_older_update_never_replaces_a_newer_change() {
         let dir = temp("claim");
         let mut ran = false;
-        assert!(Claim::open(&dir, "a").is_none());
+        assert_eq!(Claim::open(&dir, "a").err(), Some(Missing::Absent));
         save(&dir, "a", "old").expect("save");
 
         let (text, mut claim) = Claim::open(&dir, "a").expect("open");
@@ -301,6 +357,33 @@ mod tests {
         let mut sign_in = Claim::begin(&dir, "a").expect("begin");
         assert_eq!(sign_in.commit(Some("other account"), || {}), Ok(()));
         assert_eq!(refresh.commit(Some("stale"), || {}), Err(CommitError::Gone));
+        assert_eq!(load(&dir, "a").as_deref(), Some("other account"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 檔案還在但被別的程式鎖住：不當成已登出，更新後的權杖先留在記憶體；
+    /// 這時若換了另一次登入，舊的更新仍不能蓋過它。
+    #[test]
+    fn a_locked_file_is_neither_gone_nor_replaced() {
+        let dir = temp("locked");
+        save(&dir, "a", "old").expect("save");
+        let file = dir.join("secrets").join("a.bin");
+        let (_, mut refresh) = Claim::open(&dir, "a").expect("open");
+        let (_, mut older) = Claim::open(&dir, "a").expect("open");
+        let lock = lock(&file);
+        assert_eq!(Claim::open(&dir, "a").err(), Some(Missing::Unreadable));
+        assert!(refresh.holds());
+        assert_eq!(refresh.commit(Some("rotated"), || {}), Ok(()));
+        assert_eq!(older.commit(Some("stale"), || {}), Err(CommitError::Gone));
+        assert_eq!(load(&dir, "a").as_deref(), Some("rotated"));
+        drop(lock);
+        assert!(refresh.holds(), "解除鎖定後補寫");
+        assert!(!ledger().unsaved.contains_key(&file));
+
+        save(&dir, "a", "other account").expect("save");
+        let relock = self::lock(&file);
+        assert_eq!(refresh.commit(Some("stale"), || {}), Err(CommitError::Gone));
+        drop(relock);
         assert_eq!(load(&dir, "a").as_deref(), Some("other account"));
         let _ = fs::remove_dir_all(&dir);
     }

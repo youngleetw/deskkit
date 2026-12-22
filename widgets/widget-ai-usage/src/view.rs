@@ -742,18 +742,11 @@ const STALE_NOTE: &str = "上次結果";
 /// 服務不接受 `DeskKit` 的連線；完整說明在設定的帳號清單。
 const REFUSED_NOTE: &str = "服務拒絕連線";
 
-/// 更新失敗時的標示：被服務拒絕時寫明原因；`room` 放不下兩者時只寫原因。
-fn stale_note(refused: bool, room: f32) -> String {
-    if !refused {
-        return STALE_NOTE.to_string();
-    }
-    let full = format!("{STALE_NOTE}\u{200a}·\u{200a}{REFUSED_NOTE}");
-    if text_ems(&full) * FONT_CAPTION_MIN_DIP * 1.05 <= room {
-        full
-    } else {
-        REFUSED_NOTE.to_string()
-    }
+/// 更新失敗時的標示：被服務拒絕時寫明原因。
+const fn stale_note(refused: bool) -> &'static str {
+    if refused { REFUSED_NOTE } else { STALE_NOTE }
 }
+
 /// 沒有上限的餘額的名稱。
 const BALANCE_LABEL: &str = "餘額";
 /// 沒有啟用任何服務時的標題。
@@ -975,10 +968,8 @@ impl<'a> View<'a> {
         if let Some(line) = &balance {
             room -= text_ems(line) * scale.label * 1.05 + GAP;
         }
-        let mark = section
-            .stale
-            .then(|| stale_note(section.refused, room - GAP));
-        if let Some(line) = &mark {
+        let mark = section.stale.then(|| stale_note(section.refused));
+        if let Some(line) = mark {
             room -= text_ems(line) * FONT_CAPTION_MIN_DIP + GAP;
         }
         // 連幾個字都放不下時省略方案名稱，不留下只有一兩個字的殘段
@@ -1546,10 +1537,12 @@ impl<'a> View<'a> {
                 }
                 let mut notes = Vec::new();
                 if stale {
-                    // 同一行還有其他說明時只寫原因
+                    // 2×2 沒有更新時間：放得下時同時寫明是上次的結果
                     let alone = hidden == 0 && (usage.balance.is_none() || usage.quotas.is_empty());
-                    let room = if alone { 160.0 - 2.0 * PADDING } else { 0.0 };
-                    notes.push(stale_note(refused, room));
+                    if refused && alone {
+                        notes.push(STALE_NOTE.to_string());
+                    }
+                    notes.push(stale_note(refused).to_string());
                 }
                 match balance {
                     // 只有餘額：與單一額度相同的大字

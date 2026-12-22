@@ -197,7 +197,7 @@ impl WindowRuntime<'_, '_> {
                     // 匯入工作表：Esc = 取消
                     self.close_import_sheet(super::ManagerImportChoice::Cancel);
                     self.after_input(hwnd);
-                } else if self.escape_accounts(hwnd) {
+                } else if self.escape_accounts(hwnd) || self.escape_list(hwnd) {
                     self.after_input(hwnd);
                 } else {
                     self.request_close(hwnd, true);
@@ -330,16 +330,17 @@ impl WindowRuntime<'_, '_> {
             .ui
             .list_clip_top
             .max(super::gallery_paint::GALLERY_LIST_TOP);
-        let delta = scroll_delta_into_view(
-            rect,
-            region_viewport(
-                region,
-                gallery_top,
-                self.ui.window_width_dip,
-                self.ui.window_height_dip,
-            ),
-            SCROLL_MARGIN_DIP,
+        let mut viewport = region_viewport(
+            region,
+            gallery_top,
+            self.ui.window_width_dip,
+            self.ui.window_height_dip,
         );
+        if region == Region::Content && self.ui.active_tab != super::MANAGER_TAB_GALLERY {
+            // 捲動後上緣是標題列
+            viewport.top = super::TITLE_BAR_H;
+        }
+        let delta = scroll_delta_into_view(rect, viewport, SCROLL_MARGIN_DIP);
         if delta.abs() < 0.5 {
             return;
         }
