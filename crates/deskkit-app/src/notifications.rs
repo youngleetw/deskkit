@@ -373,15 +373,7 @@ impl Notifier {
         let outgoing = {
             let mut center = self.center.lock();
             if !center.schedule.is_empty() {
-                center.retain(
-                    |key| {
-                        persisted.enabled_widgets.iter().any(|k| k == key)
-                            && registry
-                                .get(deskkit_common::package_of(key))
-                                .is_some_and(|p| p.manifest.permissions.notifications)
-                    },
-                    now_ms,
-                );
+                center.retain(|key| keeps_schedule(key, persisted, registry), now_ms);
             }
             center.poll(now_ms);
             if let Some(store) = center.take_save(now_ms) {
@@ -841,9 +833,33 @@ pub(super) fn preview_states(
     .collect()
 }
 
+/// 這個實例的提醒是否還要保留：小工具在桌面上，且套件仍有通知權限。停用中（含整併後保留資料）的
+/// 小工具不提醒。
+fn keeps_schedule(key: &str, persisted: &PersistedLayout, registry: &PackageRegistry) -> bool {
+    persisted.enabled_widgets.iter().any(|k| k == key)
+        && registry.get(deskkit_common::package_of(key)).map_or_else(
+            // 舊套件還沒整併成功（下次啟動會再試）：提醒要跟著搬，不可先刪
+            || deskkit_common::family::migration::renamed_legacy(key).is_some(),
+            |p| p.manifest.permissions.notifications,
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedules_of_widgets_waiting_for_migration_are_kept() {
+        let registry = PackageRegistry::default();
+        let persisted = PersistedLayout {
+            enabled_widgets: vec!["com.deskkit.pomodoro#2".into(), "com.example.gone".into()],
+            ..PersistedLayout::default()
+        };
+        let keeps = |key: &str| keeps_schedule(key, &persisted, &registry);
+        assert!(keeps("com.deskkit.pomodoro#2"));
+        assert!(!keeps("com.deskkit.pomodoro"), "不在桌面上");
+        assert!(!keeps("com.example.gone"), "套件已移除");
+    }
 
     fn note(title: &str) -> Notification {
         Notification {
