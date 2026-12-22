@@ -1209,6 +1209,7 @@ mod tests {
                 flex_grow: 1.0,
                 align: AlignMode::Stretch,
                 justify: JustifyMode::Start,
+                ..StyleProps::default()
             },
             accessible_label: None,
         }
