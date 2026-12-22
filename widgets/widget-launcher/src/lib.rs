@@ -232,7 +232,7 @@ impl LauncherWidget {
     /// 尚未釘選任何項目：一個「新增」圖示磚與說明。2×2 與 4×4 上下排列並置中，4×2 左右並列。
     fn render_empty(size: WidgetSize, width: f32, height: f32) -> UiNode {
         const HINT: &str = "加入網址、資料夾或 App";
-        const FORMAT_HINT: &str = "也可在設定填入「名稱 | 目標」";
+        const FORMAT_HINT: &str = "也可以在設定裡新增";
         let children = match size {
             WidgetSize::Small2x2 => vec![
                 UiNode::Spacer,
@@ -655,7 +655,7 @@ mod tests {
         }
     }
 
-    /// 既有使用者的 16 個項目設定鍵、型別與預設值不變；第 9 項起收進進階設定。
+    /// 既有使用者的 16 個項目設定鍵、型別與預設值不變；設定頁只列一份清單，其餘位置是內部欄位。
     #[test]
     fn manifest_keeps_every_item_key() {
         let manifest = include_str!("../manifest.toml").replace("\r\n", "\n");
@@ -666,7 +666,8 @@ mod tests {
             assert!(block.contains(&format!("key = \"item_{n}\"\n")), "{n}");
             assert!(block.contains("type = \"text\"\n"), "{n}");
             assert!(block.contains("default = \"\""), "{n}");
-            assert_eq!(block.contains("tier = \"advanced\""), n > 8, "{n}");
+            assert_eq!(block.contains("tier = \"internal\""), n > 1, "{n}");
+            assert_eq!(block.contains("presentation = \"list\""), n == 1, "{n}");
         }
     }
 }

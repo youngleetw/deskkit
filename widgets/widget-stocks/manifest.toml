@@ -26,9 +26,11 @@ preferred_interval_ms = 60000
 [[config]]
 key = "symbols"
 label = "股票代號"
-description = "以逗號分隔，最多 12 檔"
+description = "台股輸入代號，美股輸入英文代碼；最多 12 檔"
 type = "text"
 default = "2330,0050,AAPL,NVDA,^TWII"
+presentation = "list"
+list = { item = "symbol", max_items = 12, empty = "還沒有股票" }
 
 [[config]]
 key = "color_scheme"

@@ -104,12 +104,16 @@ pub unsafe fn paint_focus_ring(
         return Ok(());
     }
     let gallery_top = ui.list_clip_top.max(super::gallery_paint::GALLERY_LIST_TOP);
-    let viewport = region_viewport(
+    let mut viewport = region_viewport(
         item.region,
         gallery_top,
         ui.window_width_dip,
         ui.window_height_dip,
     );
+    if let Some(bar) = ui.title_bar_rect.filter(|_| item.region == Region::Content) {
+        // 捲到標題列底下的部分不畫
+        viewport.top = bar.bottom;
+    }
     if item.rect.intersect(&viewport).is_none() {
         return Ok(());
     }

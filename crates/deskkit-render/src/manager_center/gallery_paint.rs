@@ -416,6 +416,22 @@ pub fn active_shelf_category(ui: &ManagerUiState) -> ia::ShelfCategoryRow {
         })
 }
 
+/// 側邊欄要標出的類別：小工具庫目前的類別，或開啟中頁面的小工具所屬的類別（清單上沒有它自己的列時）。
+pub fn highlighted_category(ui: &ManagerUiState) -> Option<String> {
+    if ui.active_tab == super::MANAGER_TAB_GALLERY {
+        return Some(active_shelf_category(ui).id);
+    }
+    let w = ui
+        .active_tab
+        .checked_sub(super::MANAGER_FIRST_WIDGET_TAB)
+        .filter(|w| ui.sidebar.widget_y(*w).is_none())?;
+    let entry = ui.widgets.get(w)?;
+    Some(ia::shelf_category_of(
+        &entry.category_id,
+        &ui.custom_categories,
+    ))
+}
+
 /// 側邊欄列出的類別（有未分類的套件時才有「未分類」）。
 pub fn shelf_category_rows(ui: &ManagerUiState) -> Vec<ia::ShelfCategoryRow> {
     let has_other = ui.gallery_order.iter().any(|&w| {

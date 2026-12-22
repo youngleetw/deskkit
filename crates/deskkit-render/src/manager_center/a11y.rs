@@ -341,6 +341,7 @@ pub(super) fn hit_key(hit: &HitId) -> String {
         HitId::InlineEditCancel => "inline:cancel".to_string(),
         HitId::WidgetAction(w, a) => format!("w{w}:action:{a}"),
         HitId::Account(w, hit) => super::accounts::hit_key(*w, hit),
+        HitId::List(w, key, hit) => super::list_field::hit_key(*w, key, hit),
         HitId::WidgetUninstall(w) => format!("w{w}:uninstall"),
         HitId::WelcomeDismiss => "welcome".to_string(),
         HitId::RecoveryDismiss => "recovery:dismiss".to_string(),
@@ -440,12 +441,13 @@ fn scene_sheet_key(choice: ManagerImportChoice) -> String {
     .to_string()
 }
 
-/// 「帳號」清單的控制項：開啟選單的按鈕帶展開狀態。
+/// 「帳號」清單與清單設定的控制項：開啟選單的按鈕帶展開狀態。
 fn describe_account_control(ui: &ManagerUiState, hit: &HitId) -> Option<Description> {
-    let HitId::Account(w, account) = hit else {
-        return None;
+    let (name, help, menu) = match hit {
+        HitId::Account(w, account) => super::accounts::describe(ui, *w, account)?,
+        HitId::List(w, key, part) => super::list_field::describe(ui, *w, key, part)?,
+        _ => return None,
     };
-    let (name, help, menu) = super::accounts::describe(ui, *w, account)?;
     Some(if menu {
         let open = ui.menu.as_ref().is_some_and(|m| m.anchor == *hit);
         Description::disclosure(name, help, open)
@@ -1693,7 +1695,7 @@ fn sidebar_items(ui: &ManagerUiState) -> (Vec<A11yItem>, Vec<A11yItem>) {
     let mut list_items = Vec::new();
     let list_top = SIDEBAR_LIST_TOP + slide - ui.sidebar_scroll.current;
     let categories = gallery_paint::shelf_category_rows(ui);
-    let active = gallery_paint::active_shelf_category(ui).id;
+    let highlighted = gallery_paint::highlighted_category(ui);
     for (row, local_y) in &ui.sidebar.rows {
         let top = list_top + *local_y;
         match row {
@@ -1712,7 +1714,7 @@ fn sidebar_items(ui: &ManagerUiState) -> (Vec<A11yItem>, Vec<A11yItem>) {
                 };
                 let rect = FocusRect::new(10.0, top, SIDEBAR_WIDTH_DIP - 10.0, top + SIDEBAR_ROW_H);
                 let hit = HitId::ShelfCategory(id.clone());
-                let selected = ui.active_tab == MANAGER_TAB_GALLERY && active == *id;
+                let selected = highlighted.as_ref() == Some(id);
                 list_items.push(A11yItem {
                     key: hit_key(&hit),
                     hit: Some(hit),
@@ -2477,6 +2479,8 @@ impl A11yTree {
             let mut node = TreeNode::from_item(item, gallery_top, win_w, win_h);
             if item.region == Region::Menu {
                 node.viewport = context.menu_viewport;
+            } else if item.region == Region::Content {
+                node.viewport.top = node.viewport.top.max(context.content_top);
             }
             if item.key == SEARCH_KEY {
                 node.hosted_hwnd = context.search_hwnd;
@@ -2550,6 +2554,8 @@ pub struct TreeContext {
     pub dialog: Option<DialogInfo>,
     /// 內容捲動狀態
     pub content_scroll: ScrollInfo,
+    /// 內容可見範圍的上緣（捲動後為標題列下緣）
+    pub content_top: f32,
     /// 側邊欄捲動狀態
     pub sidebar_scroll: ScrollInfo,
     /// 鍵盤焦點
@@ -2627,6 +2633,7 @@ pub fn tree_context(ui: &ManagerUiState, scale: f32) -> TreeContext {
             max: compute_max_content_scroll(ui),
             view: ui.window_height_dip,
         },
+        content_top: ui.title_bar_rect.map_or(0.0, |bar| bar.bottom),
         sidebar_scroll: ScrollInfo {
             offset: ui.sidebar_scroll.current,
             max: compute_max_sidebar_scroll(ui),
