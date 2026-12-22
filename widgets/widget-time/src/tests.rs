@@ -139,15 +139,44 @@ fn credentials_are_advanced_and_no_action_row_is_left_in_the_manager() {
     // 目前的管理中心把 `account` 分組畫成不看 `visible_when` 的帳號卡：不能用這個名稱
     assert!(manifest.config.iter().all(|f| f.group != "account"));
     assert!(manifest.actions.iter().all(|a| !a.shown_in_manager()));
-    // 每個帳號動作都掛在行事曆的來源設定上，且小工具認得它
-    let mut w = widget("");
-    for action in &manifest.actions {
-        assert_eq!(
-            w.on_action(&action.id),
-            action.id != "toggle_24h",
-            "{}",
-            action.id
-        );
+}
+
+/// 每個動作只屬於一種模式：對應的設定在該模式才顯示，小工具也只在該模式回應。
+#[test]
+fn every_action_belongs_to_the_mode_of_the_setting_it_mirrors() {
+    let manifest = manifest();
+    for (index, action) in manifest.actions.iter().enumerate() {
+        // 宿主取第一個 id 相符的動作：id 不可重複
+        assert!(manifest.actions[..index].iter().all(|a| a.id != action.id));
+        let condition = action.visible_when.as_ref().expect("visible_when");
+        assert_eq!(condition.key, "mode", "{}", action.id);
+        for mode in MODES {
+            let own = condition.equals == mode;
+            let what = format!("{mode} {}", action.id);
+            let visible = visible_keys(&manifest, mode).contains(&action.mirrors_setting);
+            assert_eq!(visible, own, "{what}");
+            let handled = widget(&format!("mode = {mode}")).on_action(&action.id);
+            assert_eq!(handled, own, "{what}");
+        }
+    }
+    for mode in MODES {
+        let style = format!("{mode}_display_style");
+        assert!(manifest.actions.iter().any(|a| a.mirrors_setting == style));
+    }
+}
+
+/// 時間進度與倒數日對同一天說同樣的天數，不論當天幾點。
+#[test]
+fn progress_and_countdown_agree_on_the_days_left() {
+    for hours in [0, 6, 14] {
+        let shown = |config: &str| {
+            let mut w = widget(config);
+            let _ = w.on_wakeup(TS + hours * 3_600_000);
+            texts(&w, WidgetSize::Small2x2)
+        };
+        // 2026-12-09：距離 2027-01-01 有 23 天
+        assert!(has(&shown("mode = countdown"), "23"), "+{hours}h");
+        assert!(has(&shown("mode = progress"), "還剩 23 天"), "+{hours}h");
     }
 }
 
@@ -280,7 +309,7 @@ fn calendar_actions_are_ignored_outside_calendar_mode() {
         for action in ["sync_calendar", "connect_google", "disconnect_microsoft"] {
             assert!(!w.on_action(action), "{mode} {action}");
         }
-        assert!(w.on_action("cycle_style"), "{mode}");
+        assert!(w.on_action(&format!("cycle_{mode}_style")), "{mode}");
     }
     assert!(!widget("").on_action("connect_yahoo"));
 }
@@ -533,7 +562,7 @@ fn long_titles_are_cut_to_the_layout_budget() {
         assert!(!has(&all, &long));
     }
     // 切換卡片風格不影響行程資料
-    assert!(w.on_action("cycle_style"));
+    assert!(w.on_action("cycle_calendar_style"));
     assert!(w.on_wakeup(TS + 86_400_000));
 }
 

@@ -149,7 +149,7 @@ impl Clock {
     pub(crate) fn action(&mut self, action_id: &str) -> bool {
         match action_id {
             "toggle_24h" => self.use_24h = !self.use_24h,
-            "cycle_style" => {
+            "cycle_clock_style" => {
                 let index = STYLES
                     .iter()
                     .position(|(_, style)| *style == self.style)
@@ -189,27 +189,25 @@ impl Clock {
             Style::WorldClock => face.world(),
             Style::MinimalGiant => face.giant(),
             Style::EditorialLunar => face.editorial(),
-            Style::AnalogFull => analog(env, false),
-            Style::AnalogHands => analog(env, true),
+            Style::AnalogFull => face.analog(),
+            // 「指針」刻意只有表盤：任何尺寸都不加文字
+            Style::AnalogHands => card(0.0, vec![dial(env, true)]),
             Style::Digits => face.digits(),
         }
     }
 }
 
 /// 類比表盤：環、刻度與指針由宿主繪製，小工具只提供本地時間分量。
-fn analog(env: Env, minimal_face: bool) -> UiNode {
+fn dial(env: Env, minimal_face: bool) -> UiNode {
     let now = LocalDateTime::from_unix_ms(env.now_ms, env.offset_minutes);
     let part = |value: u32| u8::try_from(value).unwrap_or(0);
-    card(
-        0.0,
-        vec![UiNode::AnalogClock {
-            hour: part(now.hour),
-            minute: part(now.minute),
-            second: part(now.second),
-            show_seconds: true,
-            minimal_face,
-        }],
-    )
+    UiNode::AnalogClock {
+        hour: part(now.hour),
+        minute: part(now.minute),
+        second: part(now.second),
+        show_seconds: true,
+        minimal_face,
+    }
 }
 
 /// 一次渲染所需的文字與時間。
@@ -607,6 +605,42 @@ impl<'a> Face<'a> {
         card(0.0, children)
     }
 
+    /// 圓形時鐘：正方形尺寸由表盤填滿；橫式尺寸左為表盤，右為日期、農曆與其他城市。
+    fn analog(&self) -> UiNode {
+        let (dial_width, gap, date_size, cities, time_size) = match self.size {
+            WidgetSize::Small2x2 | WidgetSize::Large4x4 => {
+                return card(0.0, vec![dial(self.env, false)]);
+            }
+            WidgetSize::Medium4x2 => (128.0, 20.0, 17.0, 2, 18.0),
+            WidgetSize::XLarge6x4 => (276.0, 28.0, 20.0, 4, 22.0),
+        };
+        // 右欄較窄：12 小時制的時間多了 AM/PM，字級略縮
+        let time_size = if self.clock.use_24h {
+            time_size
+        } else {
+            time_size - 2.0
+        };
+        let mut right = vec![flexible_text(
+            &*self.short_date,
+            date_size,
+            600,
+            SemanticColor::Primary,
+        )];
+        right.extend(self.shown_lunar_full().map(caption));
+        for city in self.remote_cities().take(cities) {
+            right.push(UiNode::Spacer);
+            right.push(self.city_row(city, time_size));
+        }
+        card_row(
+            gap,
+            vec![
+                // 兩欄都是直欄時才會撐滿卡高，右欄上下緣與表盤對齊
+                vstack(0.0, vec![dial(self.env, false)]).with_width(dial_width),
+                vstack(0.0, right).with_flex_share(1.0),
+            ],
+        )
+    }
+
     /// 純數字：只有時間，整組在卡片正中央（12 小時制的 AM/PM 接在數字後）。
     fn digits(&self) -> UiNode {
         let size = self.giant_size();
@@ -791,25 +825,60 @@ mod tests {
     }
 
     #[test]
-    fn analog_styles_render_one_clock_node_with_local_time() {
+    fn analog_styles_render_one_dial_with_local_time() {
         for (style, minimal) in [("analog_full", false), ("analog_hands", true)] {
-            let flat = clock(&format!("clock_display_style = {style}"))
-                .render(WidgetSize::Medium4x2, env(NOW_MS, 480))
-                .to_flat_nodes();
-            assert_eq!(flat.len(), 2, "{style}");
-            assert!(matches!(
-                flat[1].kind,
-                FlatNodeKind::AnalogClock { hour: 19, minute: 56, second: 0, show_seconds: true, minimal_face }
-                    if minimal_face == minimal
-            ));
+            for size in ALL_SIZES {
+                let node =
+                    clock(&format!("clock_display_style = {style}")).render(size, env(NOW_MS, 480));
+                let dials = node
+                    .to_flat_nodes()
+                    .into_iter()
+                    .filter(|n| {
+                        matches!(
+                            n.kind,
+                            FlatNodeKind::AnalogClock { hour: 19, minute: 56, second: 0, show_seconds: true, minimal_face }
+                                if minimal_face == minimal
+                        )
+                    })
+                    .count();
+                assert_eq!(dials, 1, "{style} {size:?}");
+                // 指針風格與正方形尺寸只有表盤；橫式的圓形時鐘旁有日期、農曆與城市
+                let wide = matches!(size, WidgetSize::Medium4x2 | WidgetSize::XLarge6x4);
+                assert_eq!(
+                    visible_texts(&node).is_empty(),
+                    minimal || !wide,
+                    "{style} {size:?}"
+                );
+            }
         }
+        let side = |extra: &str| {
+            texts(
+                &format!("clock_display_style = analog_full\n{extra}"),
+                WidgetSize::Medium4x2,
+                env(NOW_MS, 480),
+            )
+        };
+        assert_eq!(
+            side(""),
+            [
+                "12/10 週四",
+                "丙午馬年 冬月初二",
+                "東京",
+                "+1 小時",
+                "20:56",
+                "倫敦",
+                "−8 小時",
+                "11:56"
+            ]
+        );
+        assert!(!side("clock_show_lunar = false").join("|").contains("冬月"));
     }
 
     #[test]
     fn cycle_style_visits_every_option_and_unknown_values_fall_back() {
         let mut c = Clock::default();
         for (_, expected) in STYLES.iter().skip(1).chain(&STYLES[..1]) {
-            assert!(c.action("cycle_style"));
+            assert!(c.action("cycle_clock_style"));
             assert_eq!(c.style, *expected);
         }
         assert_eq!(clock("clock_display_style = nope").style, Style::Classic);

@@ -99,11 +99,14 @@ impl Scope {
         }
     }
 
-    /// 剩餘時間：今天以小時計，其餘以天計；不足一個單位時改用下一級單位。
+    /// 剩餘時間：今天以小時計，其餘以天計；最後一天改用小時，最後一小時改用分鐘。
+    ///
+    /// 天數與倒數日同一規則：今天到範圍結束日（下一個起點）的日期差，不足一天算一天。
+    /// 12 月 10 日不論幾點，今年都「還剩 22 天」，與倒數元旦的「22 天後」一致。
     fn remaining(self, progress: ScopeProgress) -> (u64, &'static str) {
         let secs = progress.remaining_secs();
         if self != Self::Day && secs >= DAY_SECS {
-            (secs / DAY_SECS, "天")
+            (secs.div_ceil(DAY_SECS), "天")
         } else if secs >= 3_600 {
             (secs / 3_600, "小時")
         } else {
@@ -495,7 +498,7 @@ mod tests {
         let at = now(NOW_MS);
         assert_eq!(
             ALL_SCOPES.map(|s| s.remaining_text(w.of(s, &at))),
-            ["還剩 6 小時", "還剩 2 天", "還剩 21 天", "還剩 21 天"]
+            ["還剩 6 小時", "還剩 3 天", "還剩 22 天", "還剩 22 天"]
         );
         let last = ScopeProgress {
             elapsed_secs: 365 * DAY_SECS - 90,
@@ -513,7 +516,7 @@ mod tests {
             let small = visible_texts(&w.render(WidgetSize::Small2x2, env(NOW_MS)));
             assert_eq!(small[0], "本月");
             assert_eq!(small[1], "31%");
-            assert!(small[2].ends_with("還剩 21 天"));
+            assert!(small[2].ends_with("還剩 22 天"));
             for size in [
                 WidgetSize::Medium4x2,
                 WidgetSize::Large4x4,

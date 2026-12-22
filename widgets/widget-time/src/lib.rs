@@ -226,7 +226,7 @@ impl Widget for TimeWidget {
     fn on_action(&mut self, action_id: &str) -> bool {
         match &mut self.active {
             Active::Calendar(calendar) => {
-                if action_id == "cycle_style" {
+                if action_id == "cycle_calendar_style" {
                     calendar.cycle_style();
                     return true;
                 }
@@ -248,8 +248,12 @@ impl Widget for TimeWidget {
                 }
                 handled
             }
-            Active::Countdown(countdown) => action_id == "cycle_style" && countdown.cycle_style(),
-            Active::Progress(progress) => action_id == "cycle_style" && progress.cycle_style(),
+            Active::Countdown(countdown) => {
+                action_id == "cycle_countdown_style" && countdown.cycle_style()
+            }
+            Active::Progress(progress) => {
+                action_id == "cycle_progress_style" && progress.cycle_style()
+            }
         }
     }
 
