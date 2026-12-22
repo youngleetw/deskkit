@@ -56,10 +56,8 @@ pub struct View<'a> {
 
 /// 卡片外距 (DIP)：比一般小工具少一階，四個服務與名稱較長的兩欄額度才放得下。
 const PADDING: f32 = 12.0;
-/// 同一服務的兩欄額度之間 (DIP)。
-const CELL_GAP: f32 = 12.0;
-/// 差幾 DIP 才放得下兩欄時改用的間距。
-const CELL_GAP_TIGHT: f32 = 8.0;
+/// 同一服務的兩欄額度之間 (DIP)：再寬就放不下「Claude/GPT · 5 小時」與「剩 100%」。
+const CELL_GAP: f32 = 8.0;
 /// 6×4 左右兩欄之間 (DIP)，中間有一條垂直分隔線。
 const COLUMN_GAP: f32 = 16.0;
 /// 進度條佔用的高度 (DIP)：由 `RangeBar` 節點決定。
@@ -83,7 +81,8 @@ fn text_ems(text: &str) -> f32 {
     text.chars()
         .map(|c| match c {
             c if c >= '\u{2e80}' => 1.0,
-            '\u{200a}' | '·' => 0.2,
+            '\u{200a}' => 0.1,
+            '·' => 0.28,
             ' ' => 0.26,
             '/' => 0.36,
             '%' => 0.85,
@@ -198,24 +197,18 @@ struct Block<'a> {
     width: f32,
     /// 每列幾項
     per_row: usize,
-    /// 兩欄之間的距離
-    cell_gap: f32,
     rows: Vec<Row<'a>>,
 }
 
 impl<'a> Block<'a> {
     fn new(section: Section<'a>, width: f32, scale: Scale) -> Self {
-        let needed =
-            section.label_ems * scale.label + CARD_GAP_TIGHT_DIP + section.value_ems * scale.value;
+        let needed = section.label_ems * scale.label + 2.0 + section.value_ems * scale.value;
         // 有一項放不進半寬，整個服務就改為一列一項，各列對齊
-        let cell_gap = [CELL_GAP, CELL_GAP_TIGHT]
-            .into_iter()
-            .find(|gap| needed <= (width - gap) / 2.0);
+        let fits = needed <= (width - CELL_GAP) / 2.0;
         let mut block = Self {
             section,
             width,
-            per_row: if cell_gap.is_some() { 2 } else { 1 },
-            cell_gap: cell_gap.unwrap_or(CELL_GAP),
+            per_row: if fits { 2 } else { 1 },
             rows: Vec::new(),
         };
         block.arrange(section.usage.quotas.iter().collect());
@@ -437,10 +430,10 @@ fn vstack(gap: f32, children: Vec<UiNode>) -> UiNode {
     }
 }
 
-fn card(padding: f32, gap: f32, children: Vec<UiNode>) -> UiNode {
+fn card(gap: f32, children: Vec<UiNode>) -> UiNode {
     UiNode::VStack {
         gap,
-        padding,
+        padding: PADDING,
         children,
     }
 }
@@ -566,8 +559,9 @@ impl<'a> View<'a> {
     ) -> UiNode {
         let (pct, color) = self.mode.metric(quota.used_pct, provider.color);
         let mut children = vec![
+            // 中間的彈性間隔兩側各一段：名稱與數值至少相距 2 DIP
             hstack(
-                CARD_GAP_TIGHT_DIP / 2.0,
+                1.0,
                 vec![
                     note(label, scale.label),
                     UiNode::Spacer,
@@ -634,7 +628,7 @@ impl<'a> View<'a> {
                 vstack(0.0, cells)
             } else {
                 let shared = cells.into_iter().map(|c| c.with_flex_share(1.0)).collect();
-                hstack(block.cell_gap, shared)
+                hstack(CELL_GAP, shared)
             });
         }
         // 每個彈性間隔都多一段間距：減半後總高度與沒有間隔時相同
@@ -760,7 +754,7 @@ impl<'a> View<'a> {
         let mut children = self.column(&column, rest, true, false);
         children.push(UiNode::Spacer);
         children.push(self.footer(column.hidden));
-        card(PADDING, STACK_GAP, children)
+        card(STACK_GAP, children)
     }
 
     /// 6×4：服務分成高度相近的左右兩欄，沒有資料的服務排在右欄最後；只有一個服務時不分欄。
@@ -776,7 +770,7 @@ impl<'a> View<'a> {
             let mut children = self.column(&column, rest, true, false);
             children.push(UiNode::Spacer);
             children.push(self.footer(column.hidden));
-            return card(PADDING, STACK_GAP, children);
+            return card(STACK_GAP, children);
         }
         let split = (1..sections.len())
             .min_by(|&a, &b| {
@@ -841,7 +835,7 @@ impl<'a> View<'a> {
             if column.hidden > 0 {
                 children.push(note(hidden_text(column.hidden), FONT_CAPTION_MIN_DIP));
             }
-            return card(PADDING, STACK_GAP, children);
+            return card(STACK_GAP, children);
         }
         let sections = self.sections(data);
         let mut rows: Vec<UiNode> = sections.iter().map(|s| self.compact_row(s)).collect();
@@ -877,7 +871,7 @@ impl<'a> View<'a> {
         if let Some(line) = stale_note {
             children.extend([UiNode::Spacer, note(line, FONT_CAPTION_MIN_DIP)]);
         }
-        card(PADDING, 0.0, children)
+        card(0.0, children)
     }
 
     /// 4×2 精簡列：圖示與短名稱，右側是最多兩項額度；額度更多時只列剩餘最少的一項與收起的項數。
@@ -1019,7 +1013,7 @@ impl<'a> View<'a> {
                 });
             }
         }
-        card(PADDING, 0.0, children)
+        card(0.0, children)
     }
 
     /// 4×2 以上沒有任何服務有資料：標題寫明狀態，下方是同一套版面的灰色骨架，沒有任何數字。
@@ -1097,7 +1091,7 @@ impl<'a> View<'a> {
         if !compact {
             children.push(UiNode::Spacer);
         }
-        card(PADDING, 0.0, children)
+        card(0.0, children)
     }
 }
 
