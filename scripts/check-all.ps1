@@ -46,31 +46,13 @@ if (-not $LayoutAuditOnly) {
         cargo test --workspace
     }
 
-    Invoke-Checked "[4/5] 檢查 SDK 與全部 28 個官方小工具之 WASM 目標相容性..." {
+    Invoke-Checked "[4/5] 檢查 SDK 與全部 10 個官方小工具之 WASM 目標相容性..." {
         cargo check `
             -p deskkit-common `
             -p deskkit-sdk `
-            -p widget-system-usage `
-            -p widget-network-status `
-            -p widget-clock `
-            -p widget-storage `
-            -p widget-battery `
-            -p widget-pomodoro `
-            -p widget-notes `
-            -p widget-quick-actions `
-            -p widget-calendar `
-            -p widget-device-battery `
             -p widget-ai-usage `
             -p widget-weather `
-            -p widget-media-player `
-            -p widget-cpu-cores `
-            -p widget-top-processes `
-            -p widget-disk-activity `
-            -p widget-gpu-monitor `
             -p widget-stocks `
-            -p widget-memory `
-            -p widget-countdown `
-            -p widget-time-progress `
             -p widget-launcher `
             -p widget-system-monitor `
             -p widget-io-network `
@@ -87,7 +69,7 @@ if ($SkipLayoutAudit) {
     exit 0
 }
 
-# 嚴格版面稽核只涵蓋以新版面規範製作的套件；舊套件的字級依設計不符合，之後會整個移除
+# 嚴格版面稽核涵蓋全部官方套件
 $auditIds = @(
     "com.deskkit.system-monitor", "com.deskkit.io-network", "com.deskkit.power", "com.deskkit.time",
     "com.deskkit.focus", "com.deskkit.media", "com.deskkit.weather", "com.deskkit.stocks",

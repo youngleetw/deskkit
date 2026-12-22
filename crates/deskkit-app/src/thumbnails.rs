@@ -155,7 +155,7 @@ pub fn demo_performance_batch() -> PerformanceBatch {
     ];
     let mut top_memory = top_cpu.clone();
     top_memory.sort_by_key(|p| std::cmp::Reverse(p.memory_bytes));
-    // 12 個邏輯處理器（6 核 12 緒）。16 核心以上的版面由 widget-cpu-cores 的單元測試涵蓋
+    // 12 個邏輯處理器（6 核 12 緒）。16 核心以上的版面由 widget-system-monitor 的單元測試涵蓋
     let cores = (0..12u16)
         .map(|i| CpuCoreSample {
             utility_pct: f32::from((i * 37 + 11) % 83) + 4.0,

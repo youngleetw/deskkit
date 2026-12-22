@@ -7741,11 +7741,11 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                         .join("variants")
                         .join("com_deskkit_weather_hc_white.png"),
                 )?;
-            } else if pkg.id() == "com.deskkit.clock"
+            } else if pkg.id() == "com.deskkit.time"
                 && !glass
                 && size == pkg.manifest.widget.default_size
             {
-                // 額外輸出時鐘卡片套用自訂等寬字型（Consolas）的 150% DPI 視覺驗證快照（FP-29b）
+                // 額外輸出時間小工具套用自訂等寬字型（Consolas）的 150% DPI 視覺驗證快照（FP-29b）
                 let mut font_pkt = packet;
                 font_pkt.font_family = Some("Consolas".to_string());
                 let font_frame =
@@ -7753,7 +7753,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
                 font_frame.save_png(
                     &out_dir
                         .join("variants")
-                        .join("com_deskkit_clock_custom_font.png"),
+                        .join("com_deskkit_time_custom_font.png"),
                 )?;
             }
             println!(
@@ -7767,7 +7767,7 @@ fn run_render_preview(opts: &CliOptions, registry: &PackageRegistry, out_dir: &P
         }
 
         // 番茄鐘專注結束後的卡片（`FP-34`）
-        if matches!(pkg.id(), "com.deskkit.pomodoro" | "com.deskkit.focus") {
+        if pkg.id() == "com.deskkit.focus" {
             notifications::render_pomodoro_finished_preview(
                 &gpu,
                 &mut offscreen,
@@ -10393,13 +10393,11 @@ fn feed_preview_samples(
     live_devices: bool,
 ) {
     let mut sample_batch = live_batch.clone();
-    if matches!(
-        pkg.id(),
-        "com.deskkit.battery" | "com.deskkit.device-battery" | "com.deskkit.power"
-    ) && sample_batch
-        .wireless_devices
-        .as_ref()
-        .is_none_or(Vec::is_empty)
+    if pkg.id() == "com.deskkit.power"
+        && sample_batch
+            .wireless_devices
+            .as_ref()
+            .is_none_or(Vec::is_empty)
     {
         sample_batch.wireless_devices = Some(vec![
             WirelessDeviceBattery {
@@ -10425,9 +10423,7 @@ fn feed_preview_samples(
             },
         ]);
     }
-    if matches!(pkg.id(), "com.deskkit.media-player" | "com.deskkit.media")
-        && sample_batch.media.is_none()
-    {
+    if pkg.id() == "com.deskkit.media" && sample_batch.media.is_none() {
         sample_batch.media = Some(MediaSnapshot {
             title: "Midnight City".to_string(),
             artist: "M83".to_string(),
@@ -10476,17 +10472,14 @@ fn push_demo_states(
     }
 }
 
-/// 只顯示記憶體的卡片（舊的記憶體套件，或整合套件的記憶體模式）：走勢每 30 秒才取一點。
+/// 只顯示記憶體的卡片（系統監測的記憶體模式）：走勢每 30 秒才取一點。
 ///
 /// 其他模式不餵較長的記憶體歷史：它們以每秒一點標示涵蓋時間，多出來的點會讓說明文字失真。
 fn wants_long_memory_series(manifest: &WidgetManifest, config: &BTreeMap<String, String>) -> bool {
     manifest.has_telemetry_permission("memory.detail")
         && config
             .get(deskkit_common::family::registry::MODE_CONFIG_KEY)
-            .map_or_else(
-                || manifest.widget.id == "com.deskkit.memory",
-                |mode| mode == "memory",
-            )
+            .is_some_and(|mode| mode == "memory")
 }
 
 /// 餵入一段走勢：時間戳每筆前進 1 秒並結束於 `now_ms`；只顯示記憶體的卡片先補上數分鐘、

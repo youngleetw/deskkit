@@ -5297,10 +5297,10 @@ mod tests {
         sy / n - f64::from(h) / 2.0
     }
 
-    /// 純數字風格的墨水重心應緊貼卡片中央：結構與 widget-clock 的 Digits 分支相同——
+    /// 純數字風格的墨水重心應緊貼卡片中央：結構與時鐘的純數字風格相同——
     /// 「彈性間距、置中橫列、（大字級時的光學補償空白行）、彈性間距」。
     /// 文字節點的行高下限為 14 DIP，補償空白行恆定把數字組抬高約 7 DIP
-    /// （見 widget-clock 的 `DIGITS_PAD_MIN_HERO_SIZE`）：小字級（hero < 55）不補償，
+    /// （見時鐘模式的 `OPTICAL_PAD_MIN_HERO_DIP`）：小字級（hero < 55）不補償，
     /// 殘留偏移即行距偏移本身（中線下方 ≤ 2.7 DIP）；大字級補償後殘留 ≤ 3.0 DIP。
     #[test]
     fn digits_ink_centroid_stays_near_card_center() {

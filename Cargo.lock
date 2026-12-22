@@ -1932,63 +1932,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "widget-battery"
-version = "0.10.0"
-dependencies = [
- "deskkit-sdk",
-]
-
-[[package]]
-name = "widget-calendar"
-version = "0.10.0"
-dependencies = [
- "deskkit-sdk",
-]
-
-[[package]]
-name = "widget-clock"
-version = "0.10.0"
-dependencies = [
- "deskkit-sdk",
-]
-
-[[package]]
-name = "widget-countdown"
-version = "0.10.0"
-dependencies = [
- "deskkit-sdk",
-]
-
-[[package]]
-name = "widget-cpu-cores"
-version = "0.10.0"
-dependencies = [
- "deskkit-sdk",
-]
-
-[[package]]
-name = "widget-device-battery"
-version = "0.10.0"
-dependencies = [
- "deskkit-sdk",
-]
-
-[[package]]
-name = "widget-disk-activity"
-version = "0.10.0"
-dependencies = [
- "deskkit-sdk",
-]
-
-[[package]]
 name = "widget-focus"
-version = "0.10.0"
-dependencies = [
- "deskkit-sdk",
-]
-
-[[package]]
-name = "widget-gpu-monitor"
 version = "0.10.0"
 dependencies = [
  "deskkit-sdk",
@@ -2016,49 +1960,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "widget-media-player"
-version = "0.10.0"
-dependencies = [
- "deskkit-sdk",
-]
-
-[[package]]
-name = "widget-memory"
-version = "0.10.0"
-dependencies = [
- "deskkit-sdk",
-]
-
-[[package]]
-name = "widget-network-status"
-version = "0.10.0"
-dependencies = [
- "deskkit-sdk",
-]
-
-[[package]]
-name = "widget-notes"
-version = "0.10.0"
-dependencies = [
- "deskkit-sdk",
-]
-
-[[package]]
-name = "widget-pomodoro"
-version = "0.10.0"
-dependencies = [
- "deskkit-sdk",
-]
-
-[[package]]
 name = "widget-power"
-version = "0.10.0"
-dependencies = [
- "deskkit-sdk",
-]
-
-[[package]]
-name = "widget-quick-actions"
 version = "0.10.0"
 dependencies = [
  "deskkit-sdk",
@@ -2072,13 +1974,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "widget-storage"
-version = "0.10.0"
-dependencies = [
- "deskkit-sdk",
-]
-
-[[package]]
 name = "widget-system-monitor"
 version = "0.10.0"
 dependencies = [
@@ -2086,28 +1981,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "widget-system-usage"
-version = "0.10.0"
-dependencies = [
- "deskkit-sdk",
-]
-
-[[package]]
 name = "widget-time"
-version = "0.10.0"
-dependencies = [
- "deskkit-sdk",
-]
-
-[[package]]
-name = "widget-time-progress"
-version = "0.10.0"
-dependencies = [
- "deskkit-sdk",
-]
-
-[[package]]
-name = "widget-top-processes"
 version = "0.10.0"
 dependencies = [
  "deskkit-sdk",

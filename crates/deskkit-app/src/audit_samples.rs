@@ -239,7 +239,7 @@ pub fn demo_state_wires(package_id: &str, now_ms: u64) -> Vec<String> {
                 (1, 29, 22, Some(10)),
             ],
         )],
-        "com.deskkit.calendar" | "com.deskkit.time" => vec![format!(
+        "com.deskkit.time" => vec![format!(
             "calendar_events_state = {}",
             deskkit_connect::calendar::preview_events_state(
                 i64::try_from(now_ms / 1_000).unwrap_or(0)
