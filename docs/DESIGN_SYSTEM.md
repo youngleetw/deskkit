@@ -314,6 +314,7 @@ AI 代理在產出或修改任何程式碼時，**絕對不可出現以下特徵
 | 堆疊目標卡 | `STACK_FEEDBACK_OMEGA` | 20.0 | 下沉＋變淡（sink 0.05 / fade 0.25） |
 | 內容轉場 | `CONTENT_OUT` / `CONTENT_IN` / `CONTENT_SHIFT_DIP` | 90 ms / 210 ms / 14 DIP | 堆疊換頁：舊收起→新進入，垂直滑動 |
 | 到底回彈 | `CONTENT_BOUNCE` / `BOUNCE_SHIFT_DIP` | 180 ms / 4 DIP | |
+| 小工具庫卡片傾斜 | `card_tilt.rs`：`TILT_OMEGA` / `MAX_ROTATE_X_DEG` / `MAX_ROTATE_Y_DEG` / `LIFT_SCALE_DELTA` / `SETTLE_LIMIT` | 24.0 / 5.5° / 6.5° / +0.022 / 360 ms | 滑鼠停在卡片上時朝游標傾斜並浮起，投影反向位移 6 DIP、下移 8 DIP；減少動態效果與高對比改為 2 DIP 靜態外框；鍵盤焦點不傾斜 |
 | 頁碼圓點 | `INDICATOR_POSITION_SPAN` | 9.0 | 最多 10 成員 |
 
 **設計規則**：
