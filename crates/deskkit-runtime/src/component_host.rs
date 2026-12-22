@@ -1114,7 +1114,13 @@ impl WasmComponentHost {
             },
             manifest: manifest.clone(),
             storage_key: storage_key.to_string(),
-            notify_sink: self.notify_sink.lock().ok().and_then(|guard| guard.clone()),
+            // 暫時性實例沒有通知處理：它與桌面實例同一個 ID，接上會改寫或取消使用者真正的提醒
+            notify_sink: match mode {
+                InstanceMode::Resident => {
+                    self.notify_sink.lock().ok().and_then(|guard| guard.clone())
+                }
+                InstanceMode::Ephemeral => None,
+            },
         };
         let mut store = factory.new_store()?;
         let bindings = {
@@ -1154,7 +1160,7 @@ impl WasmComponentHost {
 enum InstanceMode {
     /// 依宿主的資料根目錄存放 KV；反序列化的元件放進共用快取
     Resident,
-    /// KV 只在記憶體；快取未命中時元件不放進共用快取
+    /// KV 只在記憶體、通知一律丟棄；快取未命中時元件不放進共用快取
     Ephemeral,
 }
 
@@ -1275,6 +1281,12 @@ fn next_config_generation() -> u64 {
 }
 
 impl SandboxedComponentWidget {
+    /// 是否接上宿主的通知處理（目前的 `Store` 與陷阱後重建用的工廠都算）。
+    #[cfg(test)]
+    pub(crate) fn has_notify_sink(&self) -> bool {
+        self.store.data().notify_sink.is_some() || self.factory.notify_sink.is_some()
+    }
+
     /// 設定世代：建立實例與每次送出設定（`on-init`、`on-config-changed`）時改變，且在整個行程內
     /// 不重複。值相同代表小工具看到的設定沒有變。
     #[must_use]
