@@ -195,6 +195,15 @@ fn is_tw_symbol(symbol: &str) -> bool {
             && code.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
+/// 這個代號的市場是否開盤中：台股 09:00–13:35（UTC+8）；美股以 UTC 13:30–21:05 涵蓋夏令與冬令時間。
+fn market_open(symbol: &str, now_ms: u64) -> bool {
+    if is_tw_symbol(symbol) {
+        in_session(now_ms, 8 * 3600, 9 * 60, 13 * 60 + 35)
+    } else {
+        in_session(now_ms, 0, 13 * 60 + 30, 21 * 60 + 5)
+    }
+}
+
 /// 週一至週五且落在 `[open_min, close_min]`（當日分鐘）內；`offset_s` 為市場相對 UTC 的秒數。
 const fn in_session(now_ms: u64, offset_s: u64, open_min: u64, close_min: u64) -> bool {
     let secs = now_ms / 1000 + offset_s;
@@ -596,11 +605,7 @@ impl StocksWidget {
 
     /// 同步間隔：追蹤的市場開盤中為 60 秒，其餘時段 15 分鐘；上次失敗時最多 5 分鐘後重試。
     fn sync_interval_ms(&self, now_ms: u64) -> u64 {
-        let has_tw = self.entries.iter().any(|e| is_tw_symbol(&e.symbol));
-        let has_other = self.entries.iter().any(|e| !is_tw_symbol(&e.symbol));
-        // 台股 09:00–13:35（UTC+8）；美股以 UTC 13:30–21:05 涵蓋夏令與冬令時間
-        let open = (has_tw && in_session(now_ms, 8 * 3600, 9 * 60, 13 * 60 + 35))
-            || (has_other && in_session(now_ms, 0, 13 * 60 + 30, 21 * 60 + 5));
+        let open = self.entries.iter().any(|e| market_open(&e.symbol, now_ms));
         let base = if open {
             OPEN_INTERVAL_MS
         } else {
@@ -1104,20 +1109,41 @@ impl StocksWidget {
         Some(format!("{month}/{day}"))
     }
 
-    /// 2×2 漲跌列：報價過期時在漲跌末尾接 12 DIP 警示色的報價日期（2×2 唯一的過期提示）；
-    /// 漲跌字串太長、同列放不下時日期改放下一行。
+    /// 最近一次更新失敗，而且從上次取得報價到現在，這一檔的市場開過盤：卡面上的價格可能已經不對。
+    /// 收盤後才斷線時價格仍是最後的收盤價，不算。
+    fn offline_and_outdated(&self, entry: &Entry, now_ms: u64) -> bool {
+        // 比開盤時段短很多的取樣間隔；超過一天由 [`Self::is_stale`] 處理，因此次數有上限
+        const STEP_S: u64 = 15 * 60;
+        let steps = usize::try_from(STALE_AFTER_S / STEP_S).unwrap_or(0) + 1;
+        let since = entry.ok_s.unwrap_or(now_ms / 1000);
+        self.last_failed
+            && (since..now_ms / 1000)
+                .step_by(usize::try_from(STEP_S).unwrap_or(1))
+                .take(steps)
+                .map(|at| at * 1000)
+                .chain(std::iter::once(now_ms))
+                .any(|at_ms| market_open(&entry.symbol, at_ms))
+    }
+
+    /// 2×2 漲跌列末尾的提示：報價過期時為警示色的報價日期；離線且價格可能已經變動時為次要色的
+    /// 「離線」（與較大尺寸狀態列的用詞、顏色相同）。一切正常時為 `None`。
+    fn small_mark(&self, first: &Entry, now_ms: u64) -> Option<(String, SemanticColor)> {
+        self.stale_date(now_ms)
+            .map(|date| (date, SemanticColor::Warning))
+            .or_else(|| {
+                self.offline_and_outdated(first, now_ms)
+                    .then(|| ("離線".to_string(), SemanticColor::Secondary))
+            })
+    }
+
+    /// 2×2 漲跌列：需要時在漲跌末尾接 12 DIP 的提示（見 [`Self::small_mark`]，2×2 唯一的過期與
+    /// 離線提示）；漲跌字串太長、同列放不下時提示改放下一行。
     fn small_change_rows(&self, first: &Entry, now_ms: u64) -> Vec<UiNode> {
         let change = self.change_node(first, FONT_SECONDARY_MIN_DIP);
-        let Some(date) = self.stale_date(now_ms) else {
+        let Some((mark, color)) = self.small_mark(first, now_ms) else {
             return vec![change];
         };
-        let date_node = text_node(
-            date,
-            FONT_SECONDARY_MIN_DIP,
-            500,
-            SemanticColor::Warning,
-            true,
-        );
+        let mark_node = text_node(mark, FONT_SECONDARY_MIN_DIP, 500, color, true);
         let change_chars = match &change {
             UiNode::Text { content, .. } => content.chars().count(),
             _ => 0,
@@ -1126,16 +1152,16 @@ impl StocksWidget {
             vec![UiNode::HStack {
                 gap: 6.0,
                 padding: 0.0,
-                children: vec![change, UiNode::Spacer, date_node],
+                children: vec![change, UiNode::Spacer, mark_node],
             }]
         } else {
-            vec![change, date_node]
+            vec![change, mark_node]
         }
     }
 
     /// 2×2：只顯示焦點檔（清單第一檔）——代號與名稱、走勢線、價格與漲跌；
     /// 不論樣式都不塞多檔清單，也不放更新時間（尚無報價時才以狀態文字說明原因）。
-    /// 報價超過一天沒有更新時，漲跌列末尾加警示色報價日期（見 [`Self::small_change_rows`]）。
+    /// 報價過期或離線時，漲跌列末尾加一個小提示（見 [`Self::small_mark`]）。
     fn render_small(&self, first: &Entry, now_ms: u64) -> UiNode {
         let mut children = vec![self.symbol_name_row(first, 10, now_ms)];
         if Self::has_spark(first) {
@@ -1622,6 +1648,38 @@ stocks_live_state = {LIVE}"
         let fresh = render_at(NOW_MS);
         assert_eq!(style_of(&fresh, "12/10"), None);
         assert!(change.is_some() && style_of(&fresh, "\u{25BC} 5.00 (0.24%)").is_some());
+    }
+
+    /// 2×2 離線：價格可能已經變動時才標「離線」；收盤後斷線（價格仍是收盤價）不標，
+    /// 超過一天改為報價日期。
+    #[test]
+    fn small_card_marks_offline_only_when_the_price_may_have_moved() {
+        const HOUR_MS: u64 = 3_600_000;
+        let all_failed = "stocks_live_state = 1|1796904774|480;2330||||||;AAPL||||||";
+        // 報價取得於週四 19:12（UTC+8）
+        let mark_at = |symbols: &str, failed: bool, now_ms: u64| {
+            let mut w = widget_with(&format!("symbols = {symbols}\nstocks_live_state = {LIVE}"));
+            if failed {
+                w.on_config_changed(all_failed).expect("config");
+            }
+            let mut ctx = FrameContext::for_size(WidgetSize::Small2x2, ThemeMode::Dark, 1.0);
+            ctx.timestamp_ms = now_ms;
+            let nodes = w.on_render_flat(&ctx);
+            let has_date = texts(&nodes).iter().any(|t| t == "12/10");
+            (color_of(&nodes, "離線"), has_date)
+        };
+        let quiet = (None, false);
+        let offline = (Some(SemanticColor::Secondary), false);
+        // 台股已收盤：當晚離線不標；隔天 09:18 開盤後才標，收盤後仍標
+        assert_eq!(mark_at("2330", true, NOW_MS), quiet);
+        assert_eq!(mark_at("2330", true, NOW_MS + 14 * HOUR_MS), offline);
+        assert_eq!(mark_at("2330", true, NOW_MS + 20 * HOUR_MS), offline);
+        // 美股 21:30 開盤：同一晚就標
+        assert_eq!(mark_at("AAPL", true, NOW_MS + HOUR_MS), quiet);
+        assert_eq!(mark_at("AAPL", true, NOW_MS + 4 * HOUR_MS), offline);
+        // 更新正常時不標；超過一天只寫日期
+        assert_eq!(mark_at("2330", false, NOW_MS + 14 * HOUR_MS), quiet);
+        assert_eq!(mark_at("2330", true, NOW_MS + 30 * HOUR_MS), (None, true));
     }
 
     #[test]

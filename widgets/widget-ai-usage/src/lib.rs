@@ -924,8 +924,8 @@ impl AiUsageWidget {
         }
     }
 
-    /// 4×2 四格版面的一格：名稱與重置倒數（或「上次結果」）、同一個指標的短時段與每週額度、
-    /// 短時段的進度條。沒有資料的服務是名稱與狀態。
+    /// 4×2 四格版面的一格：名稱與重置倒數（或「上次結果」），其下每個額度一列
+    /// （見 [`Self::quota_row`]）。沒有資料的服務是名稱與狀態。
     fn medium_cell(&self, idx: usize, ts: u64) -> UiNode {
         let provider = PROVIDERS[idx];
         let Shown::Data { quota, stale } = self.shown(idx) else {
@@ -935,25 +935,6 @@ impl AiUsageWidget {
                 children: vec![Self::quiet_block(idx, self.shown(idx))],
             };
         };
-        let sess = self.metric(quota.session_used_pct);
-        let (value, color) = Self::value_text(sess);
-        // 指標名稱寫在行首，同時說明右側的每週額度
-        let mut figures = vec![
-            Self::info(
-                format!("{} {value}", self.metric_word()),
-                FONT_BODY_MIN_DIP,
-                color,
-            ),
-            UiNode::Spacer,
-        ];
-        if Self::shows_windows(provider, &quota) {
-            let (value, color) = Self::value_text(self.metric(quota.weekly_used_pct));
-            figures.push(Self::info(
-                format!("每週 {value}"),
-                FONT_SECONDARY_MIN_DIP,
-                color,
-            ));
-        }
         let mut children = vec![
             Self::spread_row(
                 Self::title_node(provider.name),
@@ -963,17 +944,43 @@ impl AiUsageWidget {
                     true,
                 ),
             ),
-            UiNode::HStack {
-                gap: CARD_GAP_COMPACT_DIP,
-                padding: 0.0,
-                children: figures,
-            },
+            self.quota_row(provider.session_window, self.metric(quota.session_used_pct)),
         ];
-        children.extend(Self::plain_bar(sess));
+        if Self::shows_windows(provider, &quota) {
+            children.push(self.quota_row("每週", self.metric(quota.weekly_used_pct)));
+        }
         UiNode::VStack {
             gap: 1.0,
             padding: 0.0,
             children,
+        }
+    }
+
+    /// 四格版面的一列額度：時段名稱、進度條、指標與數值（例：`5 小時 ▬▬▬ 剩餘 58%`）。
+    /// 名稱與數值欄寬固定，各列的進度條等長對齊；沒有數值時不畫進度條。
+    fn quota_row(&self, window: &str, metric: Option<(u8, SemanticColor)>) -> UiNode {
+        let (value, color) = Self::value_text(metric);
+        let bar = Self::plain_bar(metric).map_or(UiNode::Spacer, |bar| bar.with_flex_share(1.0));
+        UiNode::HStack {
+            gap: CARD_GAP_TIGHT_DIP,
+            padding: 0.0,
+            children: vec![
+                note_text(window, FONT_SECONDARY_MIN_DIP, false).with_width(CELL_WINDOW_WIDTH),
+                bar,
+                UiNode::HStack {
+                    gap: 0.0,
+                    padding: 0.0,
+                    children: vec![
+                        UiNode::Spacer,
+                        Self::info(
+                            format!("{} {value}", self.metric_word()),
+                            FONT_SECONDARY_MIN_DIP,
+                            color,
+                        ),
+                    ],
+                }
+                .with_width(CELL_VALUE_WIDTH),
+            ],
         }
     }
 
@@ -1272,6 +1279,10 @@ fn intersperse(nodes: Vec<UiNode>, separator: impl Fn() -> UiNode) -> Vec<UiNode
 
 /// 並列兩欄之間的距離 (DIP)。
 const COLUMN_GAP: f32 = 20.0;
+/// 四格版面時段名稱欄的寬度 (DIP)：放得下「5 小時」。
+const CELL_WINDOW_WIDTH: f32 = 36.0;
+/// 四格版面數值欄的寬度 (DIP)：放得下「剩餘 100%」。
+const CELL_VALUE_WIDTH: f32 = 60.0;
 /// 清單列與標題列圖示鈕的高度 (DIP)。
 const ROW_BUTTON_DIP: f32 = 24.0;
 /// 直欄下半每週額度的字級 (DIP)。
@@ -2163,7 +2174,7 @@ mod tests {
         w.apply_live_state(&format!("v1|ok|{NOW_S}|openrouter,signed_out,,,,"));
         assert!(w.on_config_changed("show_openrouter = true").is_ok());
         let flat = flat_for(&w, WidgetSize::Medium4x2);
-        assert_eq!(bars(&flat).len(), 3);
+        assert_eq!(bars(&flat).len(), 6);
         assert!(has_text(&flat, "OpenRouter"));
         assert!(
             buttons(&flat)
@@ -2173,20 +2184,26 @@ mod tests {
         w.apply_live_state(&format!("v1|ok|{NOW_S}|openrouter,ok,26,,,"));
         let flat = flat_for(&w, WidgetSize::Medium4x2);
         assert!(matches!(flat[0].kind, FlatNodeKind::VStack));
-        assert_eq!(bars(&flat).len(), 4);
+        assert_eq!(bars(&flat).len(), 7);
         for name in ["Codex", "Claude", "Gemini", "OpenRouter"] {
             assert!(has_text(&flat, name), "{name}");
         }
-        // 每一格都寫明指標、每週額度與重置倒數
+        // 每一列額度都寫明時段與指標
         for wanted in [
             "剩餘 58%",
             "剩餘 74%",
-            "每週 71%",
+            "剩餘 71%",
+            "5 小時",
+            "每週",
+            "點數",
             "2 小時後重置",
             "帳戶點數",
         ] {
             assert!(has_text(&flat, wanted), "{wanted}");
         }
+        // 沒有每週額度的服務不留每週一列
+        let count = |wanted: &str| texts(&flat).iter().filter(|t| *t == wanted).count();
+        assert_eq!((count("5 小時"), count("每週"), count("點數")), (3, 3, 1));
         // 更新失敗的服務保留數值並標示為上次結果，其他服務不受影響
         w.apply_live_state(&format!("v1|ok|{NOW_S}|codex,error,,,,"));
         let flat = flat_for(&w, WidgetSize::Medium4x2);

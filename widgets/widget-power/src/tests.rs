@@ -7,7 +7,7 @@ use deskkit_sdk::{
 };
 
 use super::PowerWidget;
-use crate::shared::wrap_name;
+use crate::shared::{wrap_name, wrap_name_anywhere};
 
 const SIZES: [WidgetSize; 4] = [
     WidgetSize::Small2x2,
@@ -408,4 +408,38 @@ fn long_names_wrap_at_spaces() {
     );
     // 沒有空白可斷時維持一行，由引擎省略
     assert_eq!(wrap_name("超級長的藍牙裝置名稱測試", 13.0, 100.0).len(), 1);
+}
+
+#[test]
+fn names_beside_the_ring_wrap_between_cjk_characters() {
+    let wrap = |name: &str| wrap_name_anywhere(name, 22.0, 220.0);
+    assert_eq!(wrap("設計部滑鼠"), ["設計部滑鼠"]);
+    assert_eq!(
+        wrap("會議室共用無線降噪耳機（三樓東側）"),
+        ["會議室共用無線降噪耳", "機（三樓東側）"]
+    );
+    // 括號整組移到第二行；第二行不只剩一兩個字
+    assert_eq!(
+        wrap("會議室無線耳機（三樓東側）"),
+        ["會議室無線耳機", "（三樓東側）"]
+    );
+    assert_eq!(
+        wrap("備用旅行折疊式藍牙鍵盤"),
+        ["備用旅行折疊式藍", "牙鍵盤"]
+    );
+    // 空白可斷且放得下時仍在空白處換行；沒有可斷之處時維持一行，由引擎省略
+    assert_eq!(
+        wrap("Logitech MX Keys Wireless"),
+        ["Logitech MX Keys", "Wireless"]
+    );
+    assert_eq!(wrap("SuperlongUnbreakableDeviceName2026").len(), 1);
+    for name in [
+        "會議室（三樓東側走廊盡頭）耳機",
+        "Sony 無線降噪立體聲耳機第五代限定紀念版本",
+    ] {
+        let lines = wrap(name);
+        assert_eq!(lines.len(), 2, "{name}");
+        assert_eq!(lines.concat().replace(' ', ""), name.replace(' ', ""));
+        assert!(!lines[0].ends_with('（') && !lines[1].starts_with('）'));
+    }
 }

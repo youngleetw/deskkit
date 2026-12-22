@@ -377,6 +377,39 @@ pub fn wrap_name(name: &str, size: f32, width_dip: f32) -> Vec<String> {
         )
 }
 
+/// 同 [`wrap_name`]，但沒有合適的空白時也在中日韓文字之間換行。用在兩行名稱放得下的版面。
+pub fn wrap_name_anywhere(name: &str, size: f32, width_dip: f32) -> Vec<String> {
+    let fits = |text: &str| text_width(text, size) <= width_dip;
+    let lines = wrap_name(name, size, width_dip);
+    if lines.iter().all(|line| fits(line)) {
+        return lines;
+    }
+    let wide = |c: char| u32::from(c) >= 0x2E80;
+    // 左括號不留在行尾，右括號與句讀不放到行首
+    let closing = |c: char| "）」』】〉》、，。：；！？)]".contains(c);
+    let opening = |c: char| "（「『【〈《([".contains(c);
+    let mut before = ' ';
+    let mut breaks = Vec::new();
+    for (at, c) in name.char_indices() {
+        let boundary = at > 0 && (before == ' ' || c == ' ' || wide(before) || wide(c));
+        if boundary && !closing(c) && !opening(before) && fits(name[..at].trim_end()) {
+            breaks.push((at, c));
+        }
+        before = c;
+    }
+    let rest = |at: usize| name[at..].trim_start();
+    // 依序選：括號之前（第二行放得下）、第二行至少三個字、第一行盡量排滿
+    let at = breaks
+        .iter()
+        .rfind(|(at, c)| opening(*c) && fits(rest(*at)))
+        .or_else(|| breaks.iter().rfind(|(at, _)| rest(*at).chars().count() > 2))
+        .or_else(|| breaks.last())
+        .map(|(at, _)| *at);
+    at.map_or(lines, |at| {
+        vec![name[..at].trim_end().to_string(), rest(at).to_string()]
+    })
+}
+
 /// 卡片標題列：左為標題，右側選配補充（同字級，基線一致）。
 pub fn header(title: impl Into<String>, trailing: Option<UiNode>) -> UiNode {
     let mut children =
