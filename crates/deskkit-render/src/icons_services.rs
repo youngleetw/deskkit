@@ -1,8 +1,9 @@
-//! AI 服務圖示（Claude、`OpenAI`、Gemini、Google Antigravity、`OpenRouter`）。
+//! AI 服務圖示（清單見 [`deskkit_common::ai_providers`]，另有 Gemini）。
 //!
-//! 全部是自行繪製的向量近似圖形，不含任何外部圖檔；16–20 DIP 時以輪廓與配色辨識。
-//! 品牌本身是多色或有固定色的圖示使用自己的顏色；`OpenAI` 與 `OpenRouter` 的標誌是單色，
-//! 沿用呼叫端的文字色。名稱加上 `-mono`（例：`claude-mono`）時以呼叫端的顏色單色繪製，用於
+//! 全部是自行繪製的向量近似圖形，不含任何外部圖檔；14–20 DIP 時以輪廓與配色辨識。
+//! 品牌本身是多色或有固定色的圖示使用自己的顏色；標誌是黑白的（`OpenAI`、`OpenRouter`、Grok、
+//! GitHub Copilot、Kilo Code）沿用呼叫端的文字色。Mistral 與 `OpenCode` 要求不得改色：除了沒有資料的
+//! 狀態與高對比，一律使用原本的顏色。Poe 不使用其標誌，只畫字母 P。名稱加上 `-mono`（例：`claude-mono`）時以呼叫端的顏色單色繪製，用於
 //! 沒有資料的狀態；高對比模式一律以呼叫端的系統色單色繪製。
 
 #![allow(unsafe_code)]
@@ -12,7 +13,10 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
     D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
 };
-use windows::Win32::Graphics::Direct2D::{D2D1_QUADRATIC_BEZIER_SEGMENT, ID2D1PathGeometry};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_QUADRATIC_BEZIER_SEGMENT, ID2D1Brush, ID2D1PathGeometry,
+};
+use windows::core::Interface;
 use windows_numerics::Vector2;
 
 use crate::RenderError;
@@ -34,7 +38,7 @@ pub(crate) fn is_service_icon(name: &str) -> bool {
     matches!(
         name.strip_suffix("-mono").unwrap_or(name),
         "claude" | "openai" | "gemini" | "antigravity" | "openrouter"
-    )
+    ) || shapes_of(name.strip_suffix("-mono").unwrap_or(name), false).is_some()
 }
 
 /// 繪製服務圖示；名稱不屬於本模組時回傳 `false`。
@@ -63,10 +67,564 @@ pub(crate) unsafe fn draw_service_icon(
             "gemini" => draw_gemini(pen, color, surface)?,
             "antigravity" => draw_antigravity(pen, color, surface)?,
             "openrouter" => draw_openrouter(pen)?,
-            _ => return Ok(false),
+            _ => match shapes_of(name, surface.high_contrast) {
+                Some(shapes) => draw_shapes(pen, shapes, color, surface)?,
+                None => return Ok(false),
+            },
         }
     }
     Ok(true)
+}
+
+/// 路徑的一步；座標以 24×24 的格子表示。
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    /// 開始一段新的輪廓
+    M(f32, f32),
+    L(f32, f32),
+    /// 三次貝茲曲線：兩個控制點與終點
+    C(f32, f32, f32, f32, f32, f32),
+    /// 封閉輪廓
+    Z,
+}
+
+/// 圖形的顏色。
+#[derive(Debug, Clone, Copy)]
+enum Tint {
+    /// 呼叫端的文字色（黑白的標誌）
+    Ink,
+    /// 品牌固定色
+    Solid(ColorRgba),
+    /// 標誌分別提供深色與淺色背景的顏色
+    Paired {
+        on_dark: ColorRgba,
+        on_light: ColorRgba,
+    },
+    /// 由左到右的雙色漸層
+    Across(ColorRgba, ColorRgba),
+}
+
+/// 圖示的一個圖形。
+#[derive(Debug, Clone, Copy)]
+struct Shape {
+    tint: Tint,
+    /// 線寬（格）；0 為填滿（重疊的輪廓互相挖空）
+    width: f32,
+    steps: &'static [Step],
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> ColorRgba {
+    ColorRgba::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0)
+}
+
+const fn fill(tint: Tint, steps: &'static [Step]) -> Shape {
+    Shape {
+        tint,
+        width: 0.0,
+        steps,
+    }
+}
+
+const fn stroke(tint: Tint, width: f32, steps: &'static [Step]) -> Shape {
+    Shape { tint, width, steps }
+}
+
+/// 以圖形資料描述的圖示；`mono` 為單色版（色塊互相重疊的標誌另外畫線稿）。
+fn shapes_of(name: &str, mono: bool) -> Option<&'static [Shape]> {
+    Some(match name {
+        "grok" => GROK,
+        "copilot" => COPILOT,
+        "opencode" if mono => OPENCODE_MONO,
+        "opencode" => OPENCODE,
+        "kimi" => KIMI,
+        "minimax" => MINIMAX,
+        "mistral" => MISTRAL,
+        "huggingface" if mono => HUGGINGFACE_MONO,
+        "huggingface" => HUGGINGFACE,
+        "kilo" => KILO,
+        "poe" => POE,
+        _ => return None,
+    })
+}
+
+use Step::{C, L, M, Z};
+
+/// 被斜線劃開的圓環：左上弧連到左下的尾巴，右下弧往右上收尖。
+const GROK: &[Shape] = &[
+    fill(
+        Tint::Ink,
+        &[
+            M(17.6, 4.6),
+            C(13.6, 1.9, 8.8, 2.6, 5.7, 5.9),
+            C(3.1, 8.7, 2.6, 12.4, 3.9, 15.6),
+            C(5.0, 18.4, 3.0, 20.6, 0.0, 23.8),
+            L(7.9, 16.8),
+            C(4.9, 13.8, 5.4, 9.8, 7.7, 7.4),
+            C(9.6, 5.5, 12.4, 4.9, 14.9, 5.9),
+            Z,
+        ],
+    ),
+    fill(
+        Tint::Ink,
+        &[
+            M(9.2, 15.4),
+            L(24.0, 0.2),
+            C(20.6, 4.8, 20.8, 7.4, 21.3, 10.4),
+            C(22.0, 14.6, 20.6, 17.6, 18.6, 19.6),
+            C(15.6, 22.5, 11.0, 23.1, 7.1, 20.5),
+            L(9.9, 19.2),
+            C(12.4, 20.1, 15.0, 19.7, 17.0, 17.7),
+            C(18.9, 15.8, 19.4, 12.8, 18.4, 9.0),
+            Z,
+        ],
+    ),
+];
+
+/// 戴護目鏡的頭盔：上方兩片鏡片，下方臉上兩道直眼。
+const COPILOT: &[Shape] = &[
+    stroke(
+        Tint::Ink,
+        2.2,
+        &[
+            M(11.2, 9.4),
+            C(10.6, 11.0, 9.2, 11.6, 7.2, 11.6),
+            C(5.0, 11.6, 4.2, 10.4, 4.2, 8.0),
+            C(4.2, 5.2, 5.4, 4.0, 8.2, 4.0),
+            C(10.8, 4.0, 11.6, 5.2, 11.4, 7.6),
+            Z,
+            M(12.8, 9.4),
+            C(13.4, 11.0, 14.8, 11.6, 16.8, 11.6),
+            C(19.0, 11.6, 19.8, 10.4, 19.8, 8.0),
+            C(19.8, 5.2, 18.6, 4.0, 15.8, 4.0),
+            C(13.2, 4.0, 12.4, 5.2, 12.6, 7.6),
+            Z,
+        ],
+    ),
+    stroke(
+        Tint::Ink,
+        2.2,
+        &[
+            M(4.0, 11.2),
+            C(2.0, 12.0, 1.4, 13.0, 1.4, 14.4),
+            C(1.4, 15.8, 1.6, 16.6, 2.6, 17.2),
+            C(5.4, 19.2, 8.6, 20.4, 12.0, 20.4),
+            C(15.4, 20.4, 18.6, 19.2, 21.4, 17.2),
+            C(22.4, 16.6, 22.6, 15.8, 22.6, 14.4),
+            C(22.6, 13.0, 22.0, 12.0, 20.0, 11.2),
+        ],
+    ),
+    stroke(
+        Tint::Ink,
+        2.2,
+        &[M(9.3, 14.6), L(9.3, 16.4), M(14.7, 14.6), L(14.7, 16.4)],
+    ),
+];
+
+/// 直立的方框，內側下半是灰色方塊（官方標誌的兩種背景配色）。
+const OPENCODE: &[Shape] = &[
+    fill(
+        Tint::Paired {
+            on_dark: rgb(90, 88, 88),
+            on_light: rgb(230, 229, 230),
+        },
+        &[M(7.9, 10.4), L(16.1, 10.4), L(16.1, 18.1), L(7.9, 18.1), Z],
+    ),
+    fill(
+        Tint::Paired {
+            on_dark: rgb(255, 255, 255),
+            on_light: rgb(23, 24, 28),
+        },
+        &[
+            M(4.0, 2.0),
+            L(20.0, 2.0),
+            L(20.0, 22.0),
+            L(4.0, 22.0),
+            Z,
+            M(8.0, 6.0),
+            L(8.0, 18.0),
+            L(16.0, 18.0),
+            L(16.0, 6.0),
+            Z,
+        ],
+    ),
+];
+
+/// `OpenCode` 單色版：只有方框（內側方塊同色時會填滿方框）。
+const OPENCODE_MONO: &[Shape] = &[OPENCODE[1]];
+
+const HUGGING_YELLOW: Tint = Tint::Solid(rgb(255, 210, 30));
+const HUGGING_ORANGE: Tint = Tint::Solid(rgb(255, 157, 0));
+const HUGGING_GRAY: Tint = Tint::Solid(rgb(58, 59, 69));
+
+const HUGGING_EYES: &[Step] = &[
+    M(8.6, 8.6),
+    C(9.6, 8.6, 9.6, 11.0, 8.6, 11.0),
+    C(7.6, 11.0, 7.6, 8.6, 8.6, 8.6),
+    Z,
+    M(15.4, 8.6),
+    C(16.4, 8.6, 16.4, 11.0, 15.4, 11.0),
+    C(14.4, 11.0, 14.4, 8.6, 15.4, 8.6),
+    Z,
+];
+
+/// 笑開的嘴
+const HUGGING_MOUTH: &[Step] = &[
+    M(8.4, 12.6),
+    C(10.6, 13.8, 13.4, 13.8, 15.6, 12.6),
+    C(15.4, 17.0, 8.6, 17.0, 8.4, 12.6),
+    Z,
+];
+
+/// 下方張開的兩隻手
+const HUGGING_HANDS: &[Step] = &[
+    M(1.2, 16.0),
+    C(2.6, 14.0, 4.0, 15.0, 5.4, 16.8),
+    C(5.4, 14.8, 7.4, 14.8, 7.8, 16.6),
+    C(10.6, 19.2, 9.8, 22.6, 6.6, 22.6),
+    C(3.6, 22.6, 0.0, 20.6, 1.2, 16.0),
+    Z,
+    M(22.8, 16.0),
+    C(21.4, 14.0, 20.0, 15.0, 18.6, 16.8),
+    C(18.6, 14.8, 16.6, 14.8, 16.2, 16.6),
+    C(13.4, 19.2, 14.2, 22.6, 17.4, 22.6),
+    C(20.4, 22.6, 24.0, 20.6, 22.8, 16.0),
+    Z,
+];
+
+/// 圓臉的外框
+const HUGGING_FACE: &[Step] = &[
+    M(12.0, 2.2),
+    C(17.2, 2.2, 21.2, 6.2, 21.2, 11.4),
+    C(21.2, 16.6, 17.2, 20.6, 12.0, 20.6),
+    C(6.8, 20.6, 2.8, 16.6, 2.8, 11.4),
+    C(2.8, 6.2, 6.8, 2.2, 12.0, 2.2),
+    Z,
+];
+
+/// 張開雙手的笑臉。
+const HUGGINGFACE: &[Shape] = &[
+    fill(HUGGING_YELLOW, HUGGING_FACE),
+    stroke(HUGGING_ORANGE, 1.4, HUGGING_FACE),
+    fill(HUGGING_GRAY, HUGGING_EYES),
+    fill(HUGGING_GRAY, HUGGING_MOUTH),
+    fill(HUGGING_YELLOW, HUGGING_HANDS),
+    stroke(HUGGING_ORANGE, 1.4, HUGGING_HANDS),
+];
+
+/// 單色版：雙手上方的開口圓臉，五官為實心。
+const HUGGINGFACE_MONO: &[Shape] = &[
+    stroke(
+        Tint::Ink,
+        1.8,
+        &[
+            M(3.2, 12.6),
+            C(2.4, 6.8, 6.6, 2.2, 12.0, 2.2),
+            C(17.4, 2.2, 21.6, 6.8, 20.8, 12.6),
+        ],
+    ),
+    fill(Tint::Ink, HUGGING_EYES),
+    fill(Tint::Ink, HUGGING_MOUTH),
+    fill(Tint::Ink, HUGGING_HANDS),
+];
+
+/// 方框裡由四個像素字組成的 KILO。
+const KILO: &[Shape] = &[
+    fill(
+        Tint::Ink,
+        &[
+            M(0.6, 0.6),
+            L(23.4, 0.6),
+            L(23.4, 23.4),
+            L(0.6, 23.4),
+            Z,
+            M(2.5, 2.5),
+            L(2.5, 21.5),
+            L(21.5, 21.5),
+            L(21.5, 2.5),
+            Z,
+        ],
+    ),
+    stroke(
+        Tint::Ink,
+        1.7,
+        &[
+            // K
+            M(6.2, 5.6),
+            L(6.2, 10.6),
+            M(10.4, 5.6),
+            L(8.0, 8.0),
+            L(10.4, 10.6),
+            // I
+            M(13.8, 6.1),
+            L(15.9, 6.1),
+            L(15.9, 10.4),
+            M(13.6, 10.4),
+            L(18.4, 10.4),
+            // L
+            M(6.2, 13.4),
+            L(6.2, 18.0),
+            L(10.6, 18.0),
+            // O
+            M(14.0, 13.8),
+            L(17.8, 13.8),
+            L(17.8, 18.0),
+            L(14.0, 18.0),
+            Z,
+        ],
+    ),
+];
+
+/// 圓角方塊挖出字母 P：一般的字母標記，不是 Poe 的標誌（其授權只限宣傳自己的機器人）。
+const POE: &[Shape] = &[fill(
+    Tint::Ink,
+    &[
+        M(6.4, 1.4),
+        L(17.6, 1.4),
+        C(20.8, 1.4, 22.6, 3.2, 22.6, 6.4),
+        L(22.6, 17.6),
+        C(22.6, 20.8, 20.8, 22.6, 17.6, 22.6),
+        L(6.4, 22.6),
+        C(3.2, 22.6, 1.4, 20.8, 1.4, 17.6),
+        L(1.4, 6.4),
+        C(1.4, 3.2, 3.2, 1.4, 6.4, 1.4),
+        Z,
+        // 字母外緣
+        M(7.8, 5.8),
+        L(12.8, 5.8),
+        C(15.8, 5.8, 17.4, 7.4, 17.4, 9.9),
+        C(17.4, 12.4, 15.8, 14.0, 12.8, 14.0),
+        L(10.3, 14.0),
+        L(10.3, 18.4),
+        L(7.8, 18.4),
+        Z,
+        // 字母的字腔
+        M(10.3, 8.0),
+        L(12.6, 8.0),
+        C(14.2, 8.0, 14.9, 8.7, 14.9, 9.9),
+        C(14.9, 11.1, 14.2, 11.8, 12.6, 11.8),
+        L(10.3, 11.8),
+        Z,
+    ],
+)];
+
+/// 字母 K，右上角一點藍。
+const KIMI: &[Shape] = &[
+    fill(
+        Tint::Ink,
+        &[
+            M(2.6, 4.2),
+            L(5.9, 4.2),
+            L(5.9, 12.4),
+            L(14.0, 4.2),
+            L(18.6, 4.2),
+            L(11.0, 11.9),
+            L(17.0, 16.4),
+            C(18.0, 17.2, 19.0, 17.5, 20.2, 17.6),
+            L(20.2, 21.0),
+            C(18.2, 20.9, 16.6, 20.3, 15.0, 19.2),
+            L(8.6, 14.4),
+            L(5.9, 17.0),
+            L(5.9, 20.8),
+            L(2.6, 20.8),
+            Z,
+        ],
+    ),
+    fill(
+        Tint::Solid(rgb(23, 131, 255)),
+        &[
+            M(19.6, 4.6),
+            L(19.6, 2.6),
+            C(19.6, 1.2, 20.5, 0.4, 21.7, 0.4),
+            C(23.0, 0.4, 23.9, 1.3, 23.9, 2.5),
+            C(23.9, 3.7, 23.0, 4.6, 21.7, 4.6),
+            Z,
+        ],
+    ),
+];
+
+const MINIMAX_TINT: Tint = Tint::Across(rgb(226, 22, 126), rgb(254, 96, 60));
+
+/// 高低起伏的聲波：一筆連續的圓角線條。
+const MINIMAX: &[Shape] = &[stroke(
+    MINIMAX_TINT,
+    1.9,
+    &[
+        M(1.2, 11.6),
+        L(1.2, 13.2),
+        C(1.2, 15.6, 4.8, 15.6, 4.8, 13.2),
+        L(4.8, 9.6),
+        C(4.8, 7.2, 8.4, 7.2, 8.4, 9.6),
+        L(8.4, 17.6),
+        C(8.4, 20.0, 12.0, 20.0, 12.0, 17.6),
+        L(12.0, 5.0),
+        C(12.0, 2.4, 15.6, 2.4, 15.6, 5.0),
+        L(15.6, 17.6),
+        C(15.6, 20.0, 19.2, 20.0, 19.2, 17.6),
+        L(19.2, 9.6),
+        C(19.2, 7.2, 22.8, 7.2, 22.8, 9.6),
+        L(22.8, 14.4),
+    ],
+)];
+
+/// 方塊拼成的 M：由上而下黃、橘、紅五列。
+const MISTRAL: &[Shape] = &[
+    fill(
+        Tint::Solid(rgb(255, 215, 0)),
+        &[
+            M(3.4, 3.2),
+            L(6.9, 3.2),
+            L(6.9, 6.8),
+            L(3.4, 6.8),
+            Z,
+            M(17.1, 3.2),
+            L(20.6, 3.2),
+            L(20.6, 6.8),
+            L(17.1, 6.8),
+            Z,
+        ],
+    ),
+    fill(
+        Tint::Solid(rgb(255, 175, 0)),
+        &[
+            M(3.4, 6.7),
+            L(10.3, 6.7),
+            L(10.3, 10.3),
+            L(3.4, 10.3),
+            Z,
+            M(13.7, 6.7),
+            L(20.6, 6.7),
+            L(20.6, 10.3),
+            L(13.7, 10.3),
+            Z,
+        ],
+    ),
+    fill(
+        Tint::Solid(rgb(255, 130, 5)),
+        &[M(3.4, 10.2), L(20.6, 10.2), L(20.6, 13.8), L(3.4, 13.8), Z],
+    ),
+    fill(
+        Tint::Solid(rgb(250, 80, 15)),
+        &[
+            M(3.4, 13.7),
+            L(6.9, 13.7),
+            L(6.9, 17.3),
+            L(3.4, 17.3),
+            Z,
+            M(10.3, 13.7),
+            L(13.7, 13.7),
+            L(13.7, 17.3),
+            L(10.3, 17.3),
+            Z,
+            M(17.1, 13.7),
+            L(20.6, 13.7),
+            L(20.6, 17.3),
+            L(17.1, 17.3),
+            Z,
+        ],
+    ),
+    fill(
+        Tint::Solid(rgb(225, 5, 0)),
+        &[
+            M(0.0, 17.2),
+            L(10.3, 17.2),
+            L(10.3, 20.8),
+            L(0.0, 20.8),
+            Z,
+            M(13.7, 17.2),
+            L(24.0, 17.2),
+            L(24.0, 20.8),
+            L(13.7, 20.8),
+            Z,
+        ],
+    ),
+];
+
+/// 依圖形資料繪製；高對比與單色版一律使用呼叫端的筆刷。
+unsafe fn draw_shapes(
+    pen: &IconPen<'_>,
+    shapes: &[Shape],
+    color: ColorRgba,
+    surface: IconSurface,
+) -> Result<(), RenderError> {
+    let grid = |x: f32, y: f32| at(pen, ((x - 12.0) / 11.4, (y - 12.0) / 11.4));
+    for shape in shapes {
+        let filled = shape.width <= 0.0;
+        // SAFETY: 路徑與筆刷於本區塊建立並立即使用。
+        unsafe {
+            let path = pen
+                .gpu
+                .d2d_factory
+                .CreatePathGeometry()
+                .map_err(|e| classify_dx_error("service icon", &e))?;
+            let sink = path
+                .Open()
+                .map_err(|e| classify_dx_error("service icon open", &e))?;
+            let mut open = false;
+            for step in shape.steps {
+                match *step {
+                    M(x, y) => {
+                        if open {
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        }
+                        let begin = if filled {
+                            D2D1_FIGURE_BEGIN_FILLED
+                        } else {
+                            D2D1_FIGURE_BEGIN_HOLLOW
+                        };
+                        sink.BeginFigure(grid(x, y), begin);
+                        open = true;
+                    }
+                    L(x, y) => sink.AddLine(grid(x, y)),
+                    C(x1, y1, x2, y2, x3, y3) => sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: grid(x1, y1),
+                        point2: grid(x2, y2),
+                        point3: grid(x3, y3),
+                    }),
+                    Z => {
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        open = false;
+                    }
+                }
+            }
+            if open {
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            }
+            sink.Close()
+                .map_err(|e| classify_dx_error("service icon close", &e))?;
+            let brush: ID2D1Brush = match shape.tint {
+                Tint::Ink => pen.brush.cast(),
+                _ if surface.high_contrast => pen.brush.cast(),
+                Tint::Solid(solid) | Tint::Paired { on_dark: solid, .. } => {
+                    let solid = match shape.tint {
+                        Tint::Paired { on_light, .. } if surface.light_surface => on_light,
+                        _ => solid,
+                    };
+                    let solid = ColorRgba {
+                        a: color.a,
+                        ..solid
+                    };
+                    crate::icons::make_brush(pen.ctx, solid)?.cast()
+                }
+                Tint::Across(from, to) => {
+                    let stops = [stop(0.0, from, color.a), stop(1.0, to, color.a)];
+                    let (left, right) = (grid(0.0, 12.0), grid(24.0, 12.0));
+                    let ends = ((left.X, left.Y), (right.X, right.Y));
+                    match linear_gradient_brush(pen.ctx, &stops, ends.0, ends.1) {
+                        Some(brush) => brush.cast(),
+                        None => pen.brush.cast(),
+                    }
+                }
+            }
+            .map_err(|e| classify_dx_error("service icon brush", &e))?;
+            if filled {
+                pen.ctx.FillGeometry(&path, &brush, None);
+            } else {
+                let width = (pen.r * shape.width / 11.4).max(0.9);
+                pen.ctx.DrawGeometry(&path, &brush, width, pen.stroke);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 半徑倍率座標換成裝置座標。
@@ -345,9 +903,11 @@ mod tests {
 
     #[test]
     fn service_icons_are_reachable_by_name() {
-        for name in ["claude", "openai", "gemini", "antigravity", "openrouter"] {
-            assert!(is_service_icon(name));
+        let providers = deskkit_common::ai_providers::AI_PROVIDERS;
+        for name in providers.iter().map(|p| p.icon).chain(["gemini"]) {
+            assert!(is_service_icon(name), "{name}");
             assert!(crate::icons::is_supported_icon(name));
+            assert!(crate::icons::is_supported_icon(&format!("{name}-mono")));
         }
         assert!(!is_service_icon("cpu"));
     }
