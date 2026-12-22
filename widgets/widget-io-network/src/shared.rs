@@ -55,19 +55,24 @@ const fn outbound(label: &'static str) -> Flow {
 /// 拆成數值與單位的速率。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rate {
-    /// 三位有效數字的數值（至多四個字元）；尚無資料時為 `--`
+    /// 三位有效數字的數值（至多四個字元）；沒有資料時為空字串
     pub number: String,
-    /// 單位；尚無資料時為空字串
+    /// 單位；沒有資料時為空字串
     pub unit: &'static str,
 }
 
 impl Rate {
-    /// 尚無資料：不以 0 冒充。
-    pub fn waiting() -> Self {
+    /// 沒有資料：數值留空，不以 0 或符號代替。
+    pub const fn none() -> Self {
         Self {
-            number: "--".to_string(),
+            number: String::new(),
             unit: "",
         }
+    }
+
+    /// 沒有資料。
+    pub fn is_none(&self) -> bool {
+        self.number.is_empty()
     }
 
     /// 位元組速率：以 1024 進位，沿用 Windows 的 `KB/s`／`MB/s`／`GB/s` 標示。
@@ -202,15 +207,19 @@ impl FlowHistory {
     pub fn lane_charts(&self) -> [UiNode; 2] {
         // 頂端保留 15% 留白，與引擎自動縮放一致
         let top = (self.max() * 1.15).max(0.001);
-        let lane = |pick: fn(&(f32, f32)) -> f32, color| UiNode::Sparkline {
-            points: self
-                .slots
-                .iter()
-                .map(|slot| (pick(slot) / top).clamp(0.0, 1.0))
-                .collect(),
-            secondary: None,
-            auto_scale: false,
-            color,
+        let lane = |pick: fn(&(f32, f32)) -> f32, color| {
+            UiNode::Sparkline {
+                points: self
+                    .slots
+                    .iter()
+                    .map(|slot| (pick(slot) / top).clamp(0.0, 1.0))
+                    .collect(),
+                secondary: None,
+                auto_scale: false,
+                color,
+            }
+            // 還沒有任何讀數時以格線保留圖的位置
+            .with_grid_lines(if self.slots.is_empty() { 3 } else { 0 })
         };
         [
             lane(|slot| slot.0, SemanticColor::Accent),
@@ -346,12 +355,7 @@ pub fn big_number(number: &str, unit: &str, size: f32) -> UiNode {
         tabular_nums: true,
         ellipsis: false,
     };
-    let mut children = vec![if number == "--" {
-        // 等寬字型的連字號比預設字型寬：保留足夠寬度，換字型時才不會被切掉
-        number_node.with_width_range(Some((size * 1.15).ceil()), None)
-    } else {
-        number_node
-    }];
+    let mut children = vec![number_node];
     if !unit.is_empty() {
         children.push(unit_slot);
     }
@@ -359,13 +363,17 @@ pub fn big_number(number: &str, unit: &str, size: f32) -> UiNode {
     row((size * 0.14).max(4.0), children)
 }
 
-/// 方向箭頭。
-fn arrow(flow: Flow, size: f32) -> UiNode {
+/// 方向箭頭；沒有資料時為三級灰。
+fn arrow(flow: Flow, rate: &Rate) -> UiNode {
     UiNode::Text {
         content: flow.icon.to_string(),
-        size,
+        size: FONT_SECONDARY_MIN_DIP,
         weight: 600,
-        color: flow.color,
+        color: if rate.is_none() {
+            SemanticColor::Tertiary
+        } else {
+            flow.color
+        },
         tabular_nums: false,
         ellipsis: false,
     }
@@ -376,11 +384,7 @@ pub fn flow_hero(flow: Flow, rate: &Rate, size: f32) -> Vec<UiNode> {
     vec![
         row(
             4.0,
-            vec![
-                arrow(flow, FONT_SECONDARY_MIN_DIP),
-                secondary(flow.label),
-                UiNode::Spacer,
-            ],
+            vec![arrow(flow, rate), secondary(flow.label), UiNode::Spacer],
         ),
         big_number(&rate.number, rate.unit, size),
     ]
@@ -391,8 +395,8 @@ pub fn flow_line(flow: Flow, rate: &Rate) -> UiNode {
     row(
         4.0,
         vec![
-            arrow(flow, FONT_SECONDARY_MIN_DIP),
-            secondary(format!("{} {}", flow.label, rate.text())),
+            arrow(flow, rate),
+            secondary(format!("{} {}", flow.label, rate.text()).trim_end()),
             UiNode::Spacer,
         ],
     )

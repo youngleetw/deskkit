@@ -102,8 +102,8 @@ use deskkit_render::{
     ManagerActionTrigger, ManagerCenterInput, ManagerConsentView, ManagerHostCallbacks,
     ManagerHostEvent, ManagerPreviewFocus, ManagerPreviewOverlay, ManagerTaskStatus,
     ManagerWidgetEntry, ManagerWidgetUpdate, OffscreenRenderer, PaintResourceCache, RenderError,
-    RenderPacket, SharedGpuDevice, ThumbnailSample, WallpaperBlurCache, WidgetAnimator,
-    WidgetSurface, compute_layout_flat, render_manager_preview_png_with, show_manager_center,
+    RenderPacket, SharedGpuDevice, WallpaperBlurCache, WidgetAnimator, WidgetSurface,
+    compute_layout_flat, render_manager_preview_png_with, show_manager_center,
 };
 use deskkit_runtime::{
     ComponentFrameContext, HostActionRequest, QueuedHostAction, RuntimeError, SandboxLimits,
@@ -7674,22 +7674,11 @@ fn render_manager_previews(
             || tab_idx >= MANAGER_FIRST_WIDGET_TAB)
             && !name.contains("loading");
         if wants_thumbnails && overlay.thumbnails.is_empty() {
-            overlay.thumbnails = thumbs.for_input(gpu, registry, &input);
+            // 「沒有資料」：未登入、尚未更新時各小工具自己畫的空狀態
+            overlay.thumbnails = thumbs.for_input(gpu, registry, &input, name.contains("empty"));
             // 「部分完成」：看得見的前幾張已經好了，其餘仍是骨架佔位框（`FP-15`）
             if name.contains("partial") {
                 overlay.thumbnails.truncate(PREVIEW_PARTIAL_THUMBNAILS);
-            }
-        }
-        // 示意樣本的標示：假設 AI 使用量還沒登入、天氣與股票還沒有資料
-        if name.contains("sample") {
-            for thumb in &mut overlay.thumbnails {
-                if let Ok(image) = &mut thumb.result {
-                    image.sample = match thumb.widget_id.as_str() {
-                        "com.deskkit.ai-usage" => ThumbnailSample::SignedOut,
-                        "com.deskkit.weather" | "com.deskkit.stocks" => ThumbnailSample::NoData,
-                        _ => ThumbnailSample::None,
-                    };
-                }
             }
         }
         let path = out_dir.join(format!("{name}.png"));
@@ -7922,7 +7911,7 @@ fn render_system_prefs_shots(
             thumbnails: if tab_idx == MANAGER_TAB_APPEARANCE {
                 Vec::new()
             } else {
-                thumbs.for_input(gpu, registry, &input)
+                thumbs.for_input(gpu, registry, &input, false)
             },
             content_scroll: if toggles_on {
                 PREVIEW_TOGGLES_SCROLL_DIP
@@ -9026,11 +9015,13 @@ fn shelf_preview_shots(base: &ManagerCenterInput) -> Vec<PreviewShot> {
             "tools_1000",
             category("ai-tools", in_window(1000.0, 1000.0)),
         ),
-        ("sample_820", category("ai-tools", in_window(820.0, 1000.0))),
+        ("empty_820", category("ai-tools", in_window(820.0, 1000.0))),
         (
-            "sample_life_820",
+            "empty_life_820",
             category("life-finance", in_window(820.0, 1000.0)),
         ),
+        ("empty_time_820", category("time", in_window(820.0, 1000.0))),
+        ("empty_all_1600", category("all", in_window(1600.0, 1000.0))),
         ("focus_1000", category("focus", in_window(1000.0, 720.0))),
         ("media_1000", category("media", in_window(1000.0, 720.0))),
         (
@@ -9486,6 +9477,8 @@ struct LayoutAuditor<'a> {
     gpu: &'a SharedGpuDevice,
     offscreen: OffscreenRenderer,
     png_dir: Option<&'a Path>,
+    /// PNG 的主題（`--theme`；未指定時為深色）。版面與主題無關
+    theme: ThemeMode,
     tally: AuditTally,
 }
 
@@ -9591,7 +9584,7 @@ impl LayoutAuditor<'_> {
                 width_dip: w_dip,
                 height_dip: h_dip,
                 dpi_scale: scale,
-                theme: ThemeMode::Dark,
+                theme: self.theme,
                 screen_origin_px: (0, 0),
                 nodes: nodes.to_vec().into(),
                 opacity: 1.0,
@@ -9728,6 +9721,7 @@ fn run_layout_audit(
         gpu: &gpu,
         offscreen: OffscreenRenderer::new(&gpu),
         png_dir,
+        theme: opts.theme_explicit.unwrap_or(ThemeMode::Dark),
         tally: AuditTally::default(),
     };
     let wasm_host = new_wasm_host(opts, None)?;

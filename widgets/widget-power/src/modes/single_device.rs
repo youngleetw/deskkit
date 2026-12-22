@@ -94,7 +94,6 @@ impl Settings {
             return Notice::loading();
         }
         let missing = |name: &str| Notice {
-            icon: "battery",
             headline: format!("找不到 {name}"),
             details: &["確認裝置已開機並連線"],
         };
@@ -104,7 +103,6 @@ impl Settings {
         match self.target {
             Target::AutoLowest => Notice::no_devices(),
             Target::Host => Notice {
-                icon: "laptop",
                 headline: "未偵測到電池".to_string(),
                 details: &["這台電腦沒有內建電池"],
             },

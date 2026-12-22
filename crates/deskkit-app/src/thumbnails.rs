@@ -19,8 +19,8 @@ use deskkit_common::{
 };
 use deskkit_render::{
     ManagerCenterInput, ManagerPreviewThumbnail, ManagerThumbnail, ManagerThumbnailRequest,
-    OffscreenRenderer, RenderError, RenderPacket, SharedGpuDevice, ThumbnailSample, TileImages,
-    WallpaperBlurCache, manager_thumbnail_requests,
+    OffscreenRenderer, RenderError, RenderPacket, SharedGpuDevice, TileImages, WallpaperBlurCache,
+    manager_thumbnail_requests,
 };
 use deskkit_runtime::{ComponentFrameContext, SandboxedComponentWidget, WasmComponentHost};
 
@@ -284,18 +284,20 @@ pub fn rasterize(
         bgra_pixels: frame.bgra_pixels,
         outset_dip: req.outset_dip,
         revision: 0,
-        sample: ThumbnailSample::None,
     })
 }
 
 /// 餵入示意資料的沙盒與它目前的設定。
 struct DemoInstance {
     package: String,
+    /// 不餵示意資料，只有「沒有資料／未登入」的真實狀態
+    empty: bool,
     sandbox: SandboxedComponentWidget,
     config: BTreeMap<String, String>,
 }
 
 /// `--render-preview` 的縮圖：與實機相同的參數與繪製方式、固定的示意資料，同一組參數只產生一次。
+/// 示意資料只供開發時的預覽圖使用，不會出現在使用者看到的展示架。
 pub struct PreviewThumbnails {
     wasm_host: WasmComponentHost,
     offscreen: OffscreenRenderer,
@@ -326,12 +328,13 @@ impl PreviewThumbnails {
     }
 
     /// `input` 在小工具庫與設定頁會用到的全部縮圖。載入失敗的套件（`load_failed`）以其說明作為失敗原因，
-    /// 與實機上無法載入的套件相同。
+    /// 與實機上無法載入的套件相同。`empty` 為真時畫各小工具沒有資料的樣子。
     pub fn for_input(
         &mut self,
         gpu: &SharedGpuDevice,
         registry: &PackageRegistry,
         input: &ManagerCenterInput,
+        empty: bool,
     ) -> Vec<ManagerPreviewThumbnail> {
         manager_thumbnail_requests(input, PREVIEW_DPI_SCALE)
             .into_iter()
@@ -345,7 +348,7 @@ impl PreviewThumbnails {
                     Err(reason)
                 } else {
                     let key = format!(
-                        "{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
+                        "{empty}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}",
                         req.widget_id,
                         req.size,
                         req.theme,
@@ -358,7 +361,7 @@ impl PreviewThumbnails {
                     if let Some(cached) = self.cache.get(&key) {
                         cached.clone()
                     } else {
-                        let result = self.render(gpu, registry, &req);
+                        let result = self.render(gpu, registry, &req, empty);
                         self.cache.insert(key, result.clone());
                         result
                     }
@@ -378,6 +381,7 @@ impl PreviewThumbnails {
         gpu: &SharedGpuDevice,
         registry: &PackageRegistry,
         req: &ManagerThumbnailRequest,
+        empty: bool,
     ) -> Result<ManagerThumbnail, String> {
         let pkg = registry
             .get(&req.widget_id)
@@ -385,7 +389,7 @@ impl PreviewThumbnails {
         if !pkg.manifest.widget.sizes.contains(&req.size) {
             return Err(ui_copy::THUMB_SIZE_UNSUPPORTED.to_string());
         }
-        let nodes = self.nodes(pkg, req)?;
+        let nodes = self.nodes(pkg, req, empty)?;
         rasterize(&mut self.offscreen, gpu, req, &nodes, &Backdrop::default()).map_err(|failure| {
             match failure {
                 RenderFailure::DeviceLost => ui_copy::THUMB_RENDER_FAILED.to_string(),
@@ -399,8 +403,13 @@ impl PreviewThumbnails {
         &mut self,
         pkg: &InstalledWidgetPackage,
         req: &ManagerThumbnailRequest,
+        empty: bool,
     ) -> Result<Vec<FlatUiNode>, String> {
-        if let Some(pos) = self.live.iter().position(|i| i.package == pkg.id()) {
+        if let Some(pos) = self
+            .live
+            .iter()
+            .position(|i| i.package == pkg.id() && i.empty == empty)
+        {
             let instance = self.live.remove(pos);
             self.live.insert(0, instance);
         } else {
@@ -413,6 +422,7 @@ impl PreviewThumbnails {
                 )?;
             let mut instance = DemoInstance {
                 package: pkg.id().to_string(),
+                empty,
                 sandbox,
                 config,
             };
@@ -455,6 +465,18 @@ fn feed_demo(
     telemetry: &MaskedTelemetryBatch,
     performance: &PerformanceBatch,
 ) {
+    if instance.empty {
+        let wires = crate::audit_samples::empty_state_wires(pkg.id());
+        for wire in &wires {
+            let _ = instance.sandbox.on_config_changed(wire);
+        }
+        let _ = instance.sandbox.on_wakeup(DEMO_NOW_MS);
+        // 喚醒時要求的同步以同樣的狀態回覆
+        for wire in &wires {
+            let _ = instance.sandbox.on_config_changed(wire);
+        }
+        return;
+    }
     crate::feed_preview_samples(
         &mut instance.sandbox,
         pkg,
@@ -466,10 +488,9 @@ fn feed_demo(
     );
     // 一般示意資料（與版面稽核共用）刻意混入尚未登入的服務；展示架上要是全部登入後的完整樣子
     if pkg.id() == crate::live_thumbs::AI_USAGE_ID {
-        let wire = crate::live_thumbs::ai_sample(DEMO_NOW_MS, "ok");
         let _ = instance
             .sandbox
-            .on_config_changed(&format!("{} = {wire}", crate::live_thumbs::AI_STATE_KEY));
+            .on_config_changed(&crate::audit_samples::ai_all_signed_in(DEMO_NOW_MS));
         let _ = instance.sandbox.on_wakeup(DEMO_NOW_MS);
     }
 }

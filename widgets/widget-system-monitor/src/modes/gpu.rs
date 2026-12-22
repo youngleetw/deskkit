@@ -10,10 +10,10 @@ use deskkit_sdk::{
 
 use crate::history::{History, Presence};
 use crate::shared::{
-    LABEL_SIZE, Levels, WAITING, card, celsius, chart, display_bytes, empty_card, fixed_column,
-    flex_column, format_bytes, format_pair, header, hero, meter, note, percent, ratio_of,
-    read_bool, read_threshold, ring, short_adapter_name, split_card, stack, stat_row, text, title,
-    trend_block, whole_pct,
+    Blank, LABEL_SIZE, Levels, WAITING, card, celsius, chart, display_bytes, empty_card,
+    fixed_column, flex_column, format_bytes, format_pair, header, hero, meter, note, percent,
+    ratio_of, read_bool, read_threshold, ring, short_adapter_name, split_card, stack, stat_row,
+    text, title, trend_block, whole_pct,
 };
 
 const HEADING: &str = "顯示卡";
@@ -244,7 +244,12 @@ impl Gpu {
             } else {
                 WAITING
             };
-            return empty_card(HEADING, message);
+            let names = &["專用記憶體", "共用記憶體"];
+            let blank = match self.style {
+                Style::Trend => Blank::Chart(names),
+                Style::Ring => Blank::Ring(names),
+            };
+            return empty_card(size, HEADING, message, blank);
         };
         let pct = overall_pct(d);
         let color = self.levels().color(pct);

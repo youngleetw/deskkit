@@ -71,7 +71,6 @@ pub fn render(data: &PowerData, settings: &Settings, size: WidgetSize) -> Card {
     match devices.as_slice() {
         [] if data.is_loading() => Notice::loading().card(size),
         [] if !settings.include_host && !settings.show_wireless => Notice {
-            icon: "battery",
             headline: "沒有選擇裝置".to_string(),
             details: &["請在設定中開啟", "要顯示的裝置"],
         }

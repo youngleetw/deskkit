@@ -1,8 +1,6 @@
 //! 行事曆模式：今日焦點、月曆、農曆與近期行程。
 //!
-//! 未連結任何來源時不顯示登入提示：卡面就是一張完整的月曆，也不請宿主同步。
-//! 宿主可在 `calendar_events_state` 加上 `preview=1` 送入示範行程，此時行程區標明「行程範例」；
-//! 使用者一設定來源，示範行程就會被移除，也不會再被採用。
+//! 未連結任何來源時日期與月曆照常顯示，只有行程區說明「請登入帳號」，也不請宿主同步。
 
 use deskkit_sdk::time::{LocalDateTime, config_pairs, days_from_civil, days_in_month};
 use deskkit_sdk::{
@@ -45,8 +43,8 @@ const MONTH_NAMES: [&str; 12] = [
     "十二月",
 ];
 
-/// 示範行程上方的標示。
-const PREVIEW_LABEL: &str = "行程範例";
+/// 尚未連結任何來源時，行程區的說明。
+const SIGN_IN_LABEL: &str = "請登入帳號";
 
 /// 4×2 與 4×4 左側日期欄寬度 (DIP)。
 const DATE_COLUMN_DIP: f32 = 84.0;
@@ -56,6 +54,8 @@ const FOCUS_COLUMN_DIP: f32 = 164.0;
 const XLARGE_MONTH_WEEKS: usize = 6;
 /// 行程色條字級 (DIP)：色條高約為字級 1.25 倍，跨滿兩行。
 const EVENT_BAR_DIP: f32 = 24.0;
+/// 「請登入帳號」前的空色條字級 (DIP)：一行高。
+const SIGN_IN_BAR_DIP: f32 = 12.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Style {
@@ -215,7 +215,7 @@ impl Calendar {
             self.source_fingerprint = Some(fingerprint);
             self.has_source = linked;
             if was_linked != linked {
-                // 剛連結：示範行程退場；剛移除來源：舊行程不留在卡面上
+                // 剛移除來源：舊行程不留在卡面上
                 self.events = EventsState::default();
             }
         }
@@ -234,13 +234,8 @@ impl Calendar {
         let Some(parsed) = EventsState::parse(wire) else {
             return;
         };
-        if parsed.preview && self.has_source {
-            return;
-        }
         match parsed.status {
             SyncStatus::Failed => self.events.merge_failed(&parsed),
-            // 「沒有來源」的同步結果不清掉示範行程
-            SyncStatus::NoSource if self.events.preview && !parsed.preview => {}
             _ => self.events = parsed,
         }
     }
@@ -322,22 +317,34 @@ impl Calendar {
         if rows.is_empty() {
             return None;
         }
-        let mut nodes = Vec::with_capacity(spec.max_rows + 1);
-        let mut max_rows = spec.max_rows;
-        if self.events.preview {
-            nodes.push(caption(PREVIEW_LABEL));
-            // 標示佔一行：少列一筆行程，整欄高度不變
-            max_rows = max_rows.saturating_sub(1);
-        }
-        nodes.extend(
+        Some(
             rows.into_iter()
-                .take(max_rows)
-                .map(|row| event_row(row, today.date.epoch_day, spec)),
-        );
-        Some(nodes)
+                .take(spec.max_rows)
+                .map(|row| event_row(row, today.date.epoch_day, spec))
+                .collect(),
+        )
     }
 
-    /// 沒有行程可列時的簡短狀態；未連結來源時沒有任何提示。
+    /// 尚未連結任何來源、也沒有行程可列時的說明：灰色的空色條與「請登入帳號」。
+    fn sign_in_hint(&self, today: &Today) -> Option<UiNode> {
+        (self.show_events && !self.has_source && self.upcoming(today).is_empty()).then(|| {
+            hstack(
+                6.0,
+                vec![
+                    text("[bar]", SIGN_IN_BAR_DIP, 400, SemanticColor::Tertiary),
+                    flexible_text(
+                        SIGN_IN_LABEL,
+                        FONT_SECONDARY_MIN_DIP,
+                        500,
+                        SemanticColor::Secondary,
+                    ),
+                    UiNode::Spacer,
+                ],
+            )
+        })
+    }
+
+    /// 已連結來源、沒有行程可列時的簡短狀態。
     fn quiet_status(&self) -> Option<&'static str> {
         if !self.show_events || !self.has_source {
             None
@@ -531,7 +538,9 @@ impl Calendar {
                 card(0.0, children)
             }
             Style::AppleSplit => {
-                let next = self.small_next_event(today);
+                let next = self
+                    .small_next_event(today)
+                    .or_else(|| self.sign_in_hint(today));
                 let mut children = vec![
                     weekday_node(today),
                     day_node(today, if next.is_some() { 40.0 } else { 48.0 }),
@@ -551,11 +560,6 @@ impl Calendar {
         }
         let row = *self.upcoming(today).first()?;
         let when = row.start_label(today.date.epoch_day);
-        let when = if self.events.preview {
-            format!("範例 · {when}")
-        } else {
-            when
-        };
         Some(event_node(row, fit(&row.title, SMALL_TITLE_UNITS), when))
     }
 
@@ -587,12 +591,10 @@ impl Calendar {
                 )
             }
             Style::AppleSplit => {
-                let mut left = vec![
-                    weekday_node(today),
-                    day_node(today, 44.0),
-                    UiNode::Spacer,
-                    caption(month_name(today.date.month)),
-                ];
+                let mut left = vec![weekday_node(today), day_node(today, 44.0)];
+                left.extend(self.sign_in_hint(today));
+                left.push(UiNode::Spacer);
+                left.push(caption(month_name(today.date.month)));
                 left.extend(self.lunar_short(today).map(caption));
                 // 右欄優先放今明兩天的行程；沒有時放整個月的月曆
                 let near = self.account.fresh_message(today.unix_secs).is_some()
@@ -617,14 +619,16 @@ impl Calendar {
 
     // ---- 4×4 ----
 
-    /// 沒有行程時日期旁的資訊：年月、干支農曆與（已連結來源時的）狀態。
+    /// 沒有行程時日期旁的資訊：年月、干支農曆與行程的狀態（未連結來源時為「請登入帳號」）。
     fn date_details(&self, today: &Today) -> Vec<UiNode> {
         let mut nodes = vec![text(year_month(today), 15.0, 600, SemanticColor::Primary)];
         nodes.extend(self.lunar_full(today).map(caption));
-        nodes.push(caption(
-            self.quiet_status()
-                .map_or_else(|| day_of_year(today), str::to_string),
-        ));
+        nodes.push(self.sign_in_hint(today).unwrap_or_else(|| {
+            caption(
+                self.quiet_status()
+                    .map_or_else(|| day_of_year(today), str::to_string),
+            )
+        }));
         nodes
     }
 

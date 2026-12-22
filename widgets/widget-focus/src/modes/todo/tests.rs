@@ -160,9 +160,10 @@ fn todo_host_actions_forward_to_host() {
 
 #[test]
 fn empty_list_says_so_at_every_size() {
-    // 空清單：大尺寸顯示「沒有待辦事項」，小尺寸也有一行說明
+    // 從沒存過的新清單是空的：標題、「+」與一行「沒有待辦事項」
     let mut empty = TodoMode::default();
-    assert!(empty.on_config_changed("").is_ok());
+    assert!(empty.on_init("mode=todo").is_ok());
+    assert!(empty.is_empty());
     for size in [
         WidgetSize::Small2x2,
         WidgetSize::Medium4x2,
@@ -170,9 +171,27 @@ fn empty_list_says_so_at_every_size() {
         WidgetSize::XLarge6x4,
     ] {
         let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
-        let all = texts(&empty.on_render(&ctx).to_flat_nodes());
+        let flat = empty.on_render(&ctx).to_flat_nodes();
+        assert!(flat.iter().any(
+            |n| matches!(&n.kind, FlatNodeKind::Button { action_id, .. } if action_id == ADD_ACTION)
+        ));
+        assert!(
+            !flat
+                .iter()
+                .any(|n| matches!(n.kind, FlatNodeKind::ProgressBar { .. })),
+            "{size:?}"
+        );
+        let all = texts(&flat);
         assert_eq!(all[0].0, TITLE);
-        assert!(all.iter().any(|(t, _)| t == "沒有待辦事項"), "{size:?}");
+        let said = all.iter().filter(|(t, _)| t == "沒有待辦事項").count();
+        assert_eq!(said, 1, "{size:?}");
+        // 沒有項目就沒有數字，也不畫代表完成的綠色勾勾
+        assert!(
+            all.iter()
+                .all(|(t, _)| !t.contains(|c: char| c.is_ascii_digit())),
+            "{size:?} {all:?}"
+        );
+        assert!(all.iter().all(|(_, c)| *c != SemanticColor::Success));
     }
 }
 
@@ -215,7 +234,7 @@ fn empty_state_illustration_only_when_nothing_is_listed() {
         assert!(all.iter().any(|(t, _)| t == "全部完成"), "{size:?}");
         assert!(!all.iter().any(|(t, _)| t == "寄信"), "{size:?}");
     }
-    // 清單為空：插圖與「沒有待辦事項」
+    // 清單為空：灰色圖示與「沒有待辦事項」，不是完成插圖
     let mut empty = TodoMode::default();
     assert!(empty.on_config_changed("").is_ok());
     let flat = empty
@@ -225,10 +244,11 @@ fn empty_state_illustration_only_when_nothing_is_listed() {
             1.0,
         ))
         .to_flat_nodes();
-    assert!(flat.iter().any(|n| matches!(
-        &n.kind,
-        FlatNodeKind::Image { asset_id, .. } if asset_id.starts_with("icon:check")
-    )));
+    assert!(
+        !flat
+            .iter()
+            .any(|n| matches!(&n.kind, FlatNodeKind::Image { asset_id, .. } if asset_id.starts_with("icon:check:")))
+    );
     assert!(texts(&flat).iter().any(|(t, _)| t == "沒有待辦事項"));
 }
 
@@ -279,7 +299,14 @@ fn legacy_kv_content_round_trips_and_an_emptied_list_stays_empty() {
     w.restore_items("[ ] 買牛奶\n[x] 寄信\n[X] 繳電費");
     assert_eq!(w.len(), 3);
     assert_eq!(w.serialize_items(), "[ ] 買牛奶\n[x] 寄信\n[x] 繳電費");
-    w.restore_items("");
+    // 逐項刪到空、重新啟動：存下的是空字串，不是「沒有存過」
+    w.items.clear();
+    let saved = w.serialize_items();
+    assert_eq!(saved, "");
+    let mut w = TodoMode::default();
+    w.restore_items(&saved);
+    // 主程式存進設定檔的也是空的 notes_raw
+    w.apply_config("mode=todo\nnotes_raw=");
     w.apply_config("mode=todo\ngoogle_client_id=\ndisplay_style=ring_focus");
     assert!(w.is_empty());
 }

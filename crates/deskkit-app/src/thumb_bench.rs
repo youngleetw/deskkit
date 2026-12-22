@@ -23,8 +23,8 @@ use deskkit_common::package::PackageRegistry;
 use deskkit_common::{ThemeMode, WidgetToneConfig};
 use deskkit_desktop::health_monitor::sample_process_health;
 use deskkit_render::{
-    ManagerThumbnail, ManagerThumbnailRequest, SharedGpuDevice, ThumbnailSample,
-    WallpaperBlurCache, manager_thumbnail_requests,
+    ManagerThumbnail, ManagerThumbnailRequest, SharedGpuDevice, WallpaperBlurCache,
+    manager_thumbnail_requests,
 };
 use deskkit_runtime::{SandboxedComponentWidget, WasmComponentHost};
 use deskkit_telemetry::{TelemetryWorker, TelemetryWorkerConfig};
@@ -421,15 +421,7 @@ fn save_images(cards: &[Card], out_dir: &Path) {
             .get(MODE_CONFIG_KEY)
             .map_or("", String::as_str);
         let (cols, rows) = card.request.size.grid_span();
-        let sample = match image.sample {
-            ThumbnailSample::None => "",
-            ThumbnailSample::SignedOut => "_signed-out",
-            ThumbnailSample::NoData => "_no-data",
-        };
-        let name = format!(
-            "{}_{mode}_{cols}x{rows}{sample}.png",
-            card.request.widget_id
-        );
+        let name = format!("{}_{mode}_{cols}x{rows}.png", card.request.widget_id);
         let frame = deskkit_render::painter::OffscreenFrame {
             width_px: image.width_px,
             height_px: image.height_px,

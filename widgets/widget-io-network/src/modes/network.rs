@@ -154,7 +154,7 @@ impl Network {
 
     fn rate(&self, bytes_per_sec: u64) -> Rate {
         if self.net.is_none() {
-            Rate::waiting()
+            Rate::none()
         } else if self.use_bits {
             Rate::bits(bytes_per_sec)
         } else {
@@ -162,12 +162,45 @@ impl Network {
         }
     }
 
+    /// 目前的下載速率；沒有連線時沒有速率可言，不寫成 0。
     fn download(&self) -> Rate {
-        self.rate(self.net.as_ref().map_or(0, |n| n.rx_bytes_per_sec))
+        self.connected()
+            .map_or_else(Rate::none, |n| self.rate(n.rx_bytes_per_sec))
     }
 
     fn upload(&self) -> Rate {
-        self.rate(self.net.as_ref().map_or(0, |n| n.tx_bytes_per_sec))
+        self.connected()
+            .map_or_else(Rate::none, |n| self.rate(n.tx_bytes_per_sec))
+    }
+
+    /// 自開始顯示以來的最高速率；從未連線時沒有。
+    fn best_rate(&self, peak: u64) -> Rate {
+        if peak == 0 && self.connected().is_none() {
+            Rate::none()
+        } else {
+            self.rate(peak)
+        }
+    }
+
+    /// 沒有連線、最近也沒有任何流量：走勢圖留白，不畫一條代表 0 的線。
+    fn blank_chart(&self) -> bool {
+        self.connected().is_none() && self.history.peak().is_none_or(|peak| peak == 0)
+    }
+
+    fn chart(&self) -> UiNode {
+        if self.blank_chart() {
+            FlowHistory::default().chart()
+        } else {
+            self.history.chart()
+        }
+    }
+
+    fn lane_charts(&self) -> [UiNode; 2] {
+        if self.blank_chart() {
+            FlowHistory::default().lane_charts()
+        } else {
+            self.history.lane_charts()
+        }
     }
 
     /// 連線名稱：Wi-Fi 名稱或連線類型；隱私模式只顯示類型。
@@ -275,7 +308,7 @@ impl Network {
 
     /// 自開始顯示以來的最高速率。
     fn best(&self, peak: u64) -> UiNode {
-        note(format!("最高 {}", self.rate(peak).text()))
+        note(format!("最高 {}", self.best_rate(peak).text()).trim_end())
     }
 
     /// 兩個方向並列，各附最高速率。
@@ -297,8 +330,8 @@ impl Network {
     /// 統計列：兩個方向的最高速率與延遲。
     fn stats(&self) -> Vec<UiNode> {
         let mut rows = vec![
-            detail_row("最高下載", self.rate(self.peak_rx).text()),
-            detail_row("最高上傳", self.rate(self.peak_tx).text()),
+            detail_row("最高下載", self.best_rate(self.peak_rx).text()),
+            detail_row("最高上傳", self.best_rate(self.peak_tx).text()),
         ];
         rows.extend(self.latency().map(|ms| detail_row("延遲", ms)));
         rows
@@ -307,8 +340,8 @@ impl Network {
     /// 6×4 底部的等寬統計格。
     fn stat_cells(&self) -> UiNode {
         let mut cells = vec![
-            stat_cell("最高下載", self.rate(self.peak_rx).text(), None),
-            stat_cell("最高上傳", self.rate(self.peak_tx).text(), None),
+            stat_cell("最高下載", self.best_rate(self.peak_rx).text(), None),
+            stat_cell("最高上傳", self.best_rate(self.peak_tx).text(), None),
         ];
         cells.extend(self.latency().map(|ms| stat_cell("延遲", ms, None)));
         cells.extend(
@@ -326,7 +359,7 @@ impl Network {
         ];
         sides
             .into_iter()
-            .zip(self.history.lane_charts())
+            .zip(self.lane_charts())
             .map(|((flow, rate, peak), chart)| {
                 let mut side = vec![UiNode::Spacer];
                 side.extend(flow_hero(flow, &rate, number));
@@ -383,18 +416,13 @@ impl Network {
                 if self.connected().is_some() {
                     side.push(self.status_line());
                 }
-                children.push(side_and_main(
-                    SIDE_WIDTH,
-                    16.0,
-                    side,
-                    vec![self.history.chart()],
-                ));
+                children.push(side_and_main(SIDE_WIDTH, 16.0, side, vec![self.chart()]));
             }
             Style::Lanes => {
                 let rates = [(DOWNLOAD, self.download()), (UPLOAD, self.upload())];
                 let lanes = rates
                     .iter()
-                    .zip(self.history.lane_charts())
+                    .zip(self.lane_charts())
                     .map(|((flow, rate), chart)| {
                         let mut lane = flow_hero(*flow, rate, 28.0);
                         lane.push(chart);
@@ -423,7 +451,7 @@ impl Network {
             &[(DOWNLOAD, self.download()), (UPLOAD, self.upload())],
             36.0,
         ));
-        children.push(self.history.chart());
+        children.push(self.chart());
         if self.style == Style::Stats {
             children.extend(self.stats());
             children.extend(self.ip_row(Some(secondary("區域網路 IP"))));
@@ -445,7 +473,7 @@ impl Network {
                 &[(DOWNLOAD, self.download()), (UPLOAD, self.upload())],
                 52.0,
             ));
-            children.push(self.history.chart());
+            children.push(self.chart());
             children.push(self.stat_cells());
             return children;
         }
@@ -461,7 +489,7 @@ impl Network {
             WIDE_SIDE_WIDTH,
             20.0,
             side,
-            vec![self.history.chart()],
+            vec![self.chart()],
         ));
         children
     }
@@ -491,27 +519,38 @@ mod tests {
 
     const STYLES: [&str; 3] = ["sparkline", "speed_gauges", "compact_cards"];
 
+    fn assert_no_values(mode: &Network, size: WidgetSize) {
+        for text in texts(&mode.render(size)) {
+            assert!(
+                !text.contains(|c: char| c.is_ascii_digit() || c == '-'),
+                "{size:?} {text}"
+            );
+        }
+    }
+
     #[test]
     fn waiting_disconnected_and_connected_look_different() {
-        let mut mode = Network::default();
         let has = |mode: &Network, size, wanted: &str| {
             texts(&mode.render(size)).iter().any(|t| t == wanted)
         };
         for style in STYLES {
-            mode.net = None;
+            let mut mode = Network::default();
             mode.configure("network_display_style", style);
             for size in SIZES {
                 assert!(has(&mode, size, "等待資料"), "{style} {size:?}");
-                assert!(has(&mode, size, "--"), "{style} {size:?}");
+                assert_no_values(&mode, size);
                 assert!(!has(&mode, size, "已斷線"));
             }
             mode.on_telemetry(&batch(false, 0, 0));
+            assert!(mode.blank_chart(), "斷線時不畫代表 0 的線");
             for size in SIZES {
                 assert!(has(&mode, size, "已斷線"), "{style} {size:?}");
                 assert!(has(&mode, size, "未連線"));
+                assert_no_values(&mode, size);
                 assert_eq!(buttons(&mode.render(size)).len(), 0);
             }
             mode.on_telemetry(&batch(true, 2_000_000, 1_000));
+            assert!(!mode.blank_chart());
             for size in SIZES {
                 assert!(has(&mode, size, "辦公室-5G"), "{style} {size:?}");
                 assert!(!has(&mode, size, "已斷線"));

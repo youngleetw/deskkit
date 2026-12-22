@@ -151,10 +151,15 @@ impl NowPlayingMode {
         self.show_timeline && self.style != PlayerStyle::Minimal && self.media.is_some()
     }
 
-    /// 封面佔位（目前沒有專輯圖片來源）：`@<邊長>` 指定顯示尺寸，圓角隨邊長放大。
-    fn cover(side: u16) -> UiNode {
+    /// 封面佔位（目前沒有專輯圖片來源）：`@<邊長>` 指定顯示尺寸，圓角隨邊長放大；沒有曲目時為灰色。
+    fn cover(&self, side: u16) -> UiNode {
+        let tone = if self.media.is_some() {
+            ""
+        } else {
+            ":secondary"
+        };
         UiNode::Image {
-            asset_id: format!("icon:music@{side}"),
+            asset_id: format!("icon:music{tone}@{side}"),
             corner_radius: (f32::from(side) * 0.21).clamp(10.0, 20.0),
         }
     }
@@ -176,6 +181,15 @@ impl NowPlayingMode {
         }
     }
 
+    /// 曲名為主色；「未在播放」是說明，用次要色。
+    const fn title_color(&self) -> SemanticColor {
+        if self.media.is_some() {
+            SemanticColor::Primary
+        } else {
+            SemanticColor::Secondary
+        }
+    }
+
     /// 曲名：依可用寬度縮小字級，仍放不下時由排版引擎省略。
     fn title_node(&self, width_dip: f32, sizes: &[f32]) -> UiNode {
         let title = self.track_title();
@@ -183,7 +197,7 @@ impl NowPlayingMode {
             title,
             fit_font_size(title, width_dip, sizes),
             600,
-            SemanticColor::Primary,
+            self.title_color(),
         )
     }
 
@@ -255,8 +269,7 @@ impl NowPlayingMode {
             8.0,
             vec![
                 value(icon, 13.0, 500, SemanticColor::Secondary),
-                volume_slider(f32::from(self.volume_pct.unwrap_or(0)) / 100.0, self.muted)
-                    .with_flex_share(1.0),
+                volume_slider(self.volume_pct, self.muted).with_flex_share(1.0),
                 trailing_value(
                     value(self.volume_text(), 13.0, 600, SemanticColor::Primary),
                     VOLUME_TEXT_WIDTH,
@@ -273,7 +286,7 @@ impl NowPlayingMode {
             "[speaker]"
         };
         value(
-            format!("{icon} {}", self.volume_text()),
+            format!("{icon} {}", self.volume_text()).trim_end(),
             FONT_SECONDARY_MIN_DIP,
             500,
             SemanticColor::Secondary,
@@ -282,7 +295,7 @@ impl NowPlayingMode {
 
     fn volume_text(&self) -> String {
         self.volume_pct
-            .map_or_else(|| "--".to_string(), |pct| volume_text(pct, self.muted))
+            .map_or_else(String::new, |pct| volume_text(pct, self.muted))
     }
 
     /// 輸出裝置列：每列一個 `set_device:{idx}` 按鈕，點擊設為系統預設輸出。
@@ -347,7 +360,7 @@ impl NowPlayingMode {
     /// 2×2：封面、曲名、演出者，傳輸控制貼底。
     fn render_small(&self, width: f32) -> UiNode {
         let mut items = vec![
-            row(0.0, vec![Self::cover(SMALL_COVER_DIP), UiNode::Spacer]),
+            row(0.0, vec![self.cover(SMALL_COVER_DIP), UiNode::Spacer]),
             UiNode::Spacer,
             self.title_node(width, &[15.0, 14.0, 13.0]),
         ];
@@ -420,7 +433,7 @@ impl NowPlayingMode {
         row(
             HEADER_GAP_DIP,
             vec![
-                Self::cover(cover),
+                self.cover(cover),
                 self.track_column(text_width, title_sizes, max_lines, source),
             ],
         )
@@ -480,7 +493,7 @@ impl NowPlayingMode {
             gap: 16.0,
             padding: CARD_PADDING_DIP,
             children: vec![
-                Self::cover(FULL_COVER_DIP),
+                self.cover(FULL_COVER_DIP),
                 column(
                     10.0,
                     vec![
@@ -548,14 +561,14 @@ impl NowPlayingMode {
             } else {
                 HERO_COVER_DIP
             };
-            items.push(centered(Self::cover(cover)));
+            items.push(centered(self.cover(cover)));
             items.push(UiNode::Spacer);
             let title = self.track_title();
             items.push(label(
                 format!("[center]{title}"),
                 fit_font_size(title, width, &[20.0, 17.0, 15.0]),
                 600,
-                SemanticColor::Primary,
+                self.title_color(),
             ));
             let artist = self.artist_album();
             if !artist.is_empty() {
@@ -603,7 +616,7 @@ impl NowPlayingMode {
         let left = column(
             0.0,
             vec![
-                Self::cover(WIDE_COVER_DIP),
+                self.cover(WIDE_COVER_DIP),
                 UiNode::Spacer,
                 label(self.source_line(), 13.0, 500, SemanticColor::Secondary),
             ],

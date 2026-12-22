@@ -6,7 +6,7 @@ use deskkit_sdk::{MaskedTelemetryBatch, PerformanceBatch, SemanticColor, UiNode,
 
 use crate::history::{History, Presence};
 use crate::shared::{
-    LABEL_SIZE, Levels, WAITING, bar, caption, card, celsius, chart, clock, display_mhz,
+    Blank, LABEL_SIZE, Levels, WAITING, bar, caption, card, celsius, chart, clock, display_mhz,
     empty_card, fixed_column, flex_column, header, hero, meter, note, number, percent, read_bool,
     read_threshold, ring, row, split_card, spread, stack, stat_row, text, title, trend_block,
     whole_pct,
@@ -217,7 +217,13 @@ impl Cpu {
     pub fn render(&self, size: WidgetSize) -> UiNode {
         self.history.begin_frame();
         let Some(pct) = self.total_pct() else {
-            return empty_card(HEADING, WAITING);
+            let names = &["時脈", "溫度", "最忙"];
+            let blank = if self.style == Style::Ring {
+                Blank::Ring(names)
+            } else {
+                Blank::Chart(names)
+            };
+            return empty_card(size, HEADING, WAITING, blank);
         };
         // 讀不到逐核心資料時，逐核心風格改以走勢呈現，不留空白清單
         let style = if self.style == Style::Cores && self.cores.is_empty() {

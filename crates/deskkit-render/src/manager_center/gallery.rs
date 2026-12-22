@@ -799,8 +799,6 @@ pub struct ThumbImage {
     pub outset_dip: f32,
     /// 宿主給的內容版次（見 [`super::ManagerThumbnail::revision`]）
     pub revision: u64,
-    /// 內容是不是示意樣本：卡片外標示原因
-    pub sample: super::ThumbnailSample,
 }
 
 /// 縮圖的狀態。
@@ -1506,7 +1504,6 @@ mod tests {
             pixels: Some(vec![0; 400]),
             outset_dip: 7.2,
             revision: 0,
-            sample: super::super::ThumbnailSample::None,
         })
     }
 

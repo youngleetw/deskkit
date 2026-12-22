@@ -144,11 +144,11 @@ fn a_single_device_uses_the_whole_card() {
 }
 
 #[test]
-fn waiting_state_shows_a_placeholder_not_zero() {
+fn waiting_state_shows_no_value_at_all() {
     let mut w = VolumeMixerMode::default();
     for size in SIZES {
         assert!(has(&w, size, "等待資料"), "{size:?}");
-        assert!(has(&w, size, "--"), "{size:?}");
+        assert!(!has(&w, size, "--") && !has(&w, size, "0%"), "{size:?}");
     }
     // 沒有狀態時調整音量不需重繪
     assert!(!w.on_action("vol_up"));
@@ -174,7 +174,7 @@ fn device_pushes_follow_the_windows_default() {
     assert!(!has(&w, small, "Realtek Audio"));
     // 空推送：全部拔除
     assert!(w.on_config_changed("audio_devices_state = ").is_ok());
-    assert!(has(&w, small, "等待資料"));
+    assert!(has(&w, small, "沒有輸出裝置"));
 }
 
 #[test]
