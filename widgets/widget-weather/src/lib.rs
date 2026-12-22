@@ -4,7 +4,7 @@
 //! 在背景執行緒以原生 `WinHTTP` 取得 Open-Meteo 即時氣象並透過 `weather_live_state` 回傳渲染。
 //!
 //! 五狀態（`DESIGN_SYSTEM` §11）：沒有資料時維持卡片的骨架（標題、灰色圖示、空的軌道），不出現任何數值；
-//! 正在向宿主要求時顯示「更新中…」、同步失敗時顯示「無法取得天氣資料」並自動重試、兩者皆非時顯示
+//! 正在向宿主要求時顯示「更新中…」、同步失敗時顯示「無法取得天氣」並自動重試、兩者皆非時顯示
 //! 「無資料」。已有資料但最近一次同步失敗時保留舊資料並標記「已過期」。
 
 #![cfg_attr(not(feature = "wasm-component"), forbid(unsafe_code))]
@@ -344,7 +344,7 @@ impl WeatherWidget {
     /// 沒有即時資料時的一行說明；同步失敗時第二行說明會自動重試。
     fn empty_message(&self) -> Vec<UiNode> {
         let text = match self.sync_state() {
-            SyncState::Failed => "無法取得天氣資料",
+            SyncState::Failed => "無法取得天氣",
             SyncState::Updating => "更新中…",
             _ => "無資料",
         };
@@ -2103,7 +2103,7 @@ mod tests {
         let cases = [
             (WeatherWidget::default(), "無資料"),
             (updating, "更新中…"),
-            (failed, "無法取得天氣資料"),
+            (failed, "無法取得天氣"),
         ];
         for (mut w, message) in cases {
             for style in ["standard", "minimal", "metrics"] {
@@ -2332,7 +2332,7 @@ mod tests {
         }
     }
 
-    /// 同步逾時未獲回應：標記失敗；無即時資料時所有尺寸顯示「無法取得天氣資料」；
+    /// 同步逾時未獲回應：標記失敗；無即時資料時所有尺寸顯示「無法取得天氣」；
     /// 已失敗後不重複 dirty，並依失敗間隔自動重試。
     #[test]
     fn sync_timeout_without_data_shows_error_state() {
@@ -2357,7 +2357,7 @@ mod tests {
             let ctx = FrameContext::for_size(size, ThemeMode::Dark, 1.0);
             let flat = w.on_render_flat(&ctx);
             let texts = flat_texts(&flat);
-            assert!(texts.contains(&"無法取得天氣資料".to_string()), "{size:?}");
+            assert!(texts.contains(&"無法取得天氣".to_string()), "{size:?}");
             assert!(texts.contains(&"稍後會自動重試".to_string()), "{size:?}");
             assert!(!texts.iter().any(|t| t.contains("26°")), "{texts:?}");
         }
