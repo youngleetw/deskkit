@@ -185,7 +185,44 @@ fn apply_config(&mut self, config: &str) {
 | `Grid` | `columns`, `gap`, `padding`, `children` | 固定欄數的格狀排列 |
 | `Spacer` | — | 吃掉剩餘空間（把後面的內容推到底部或右側） |
 
-最外層容器的 `padding` 建議用 `16.0`，巢狀容器用 `0.0`。
+最外層容器的 `padding` 建議用 `CARD_PADDING_DIP`（16）到 `CARD_PADDING_RELAXED_DIP`（18），巢狀容器用 `0.0`。
+
+### 寬度（WIT 0.6.0 起）
+
+`HStack` 預設依內容分配寬度，所以數值從「0 KB/s」變成「1,024 MB/s」時，旁邊的欄位會跟著變窄。需要固定的欄位請鎖定寬度：
+
+| 方法 | 對應的 `style-props` | 作用 |
+| :--- | :--- | :--- |
+| `.with_width(124.0)` | `width-dip` | 固定寬度；在 `HStack` 中不伸展也不收縮 |
+| `.with_width_range(Some(80.0), Some(160.0))` | `min-width-dip`, `max-width-dip` | 限制寬度範圍；上限小於下限時以下限為準 |
+| `.with_flex_share(2.0)` | `flex-grow` + `flex-basis-zero` | 在 `HStack` 中只依比例分配寬度，不看內容長度；數值須大於 0 |
+
+```rust
+UiNode::HStack {
+    gap: CARD_GAP_DIP,
+    padding: CARD_PADDING_DIP,
+    children: vec![
+        UiNode::VStack {
+            gap: CARD_GAP_TIGHT_DIP,
+            padding: 0.0,
+            children: vec![UiNode::text(speed, 28.0, true)],
+        }
+        .with_width(124.0),
+        UiNode::Sparkline {
+            points: self.history.clone(),
+            secondary: None,
+            auto_scale: true,
+            color: SemanticColor::Accent,
+        },
+    ],
+}
+```
+
+- 最外層節點、`Spacer` 與 `Divider` 會忽略這些設定。
+- 同時指定固定寬度與比例時，以固定寬度為準。固定寬度的總和超過卡片時內容會溢出，不會自動縮小。
+- 子節點全是 `VStack` 的 `HStack` 若含有 `Sparkline`，會伸展的欄位自動只依 `flex-grow` 比例分配；`flex-grow` 為 0 的欄位仍跟著內容變寬，請用 `.with_width(...)`。
+- NaN、負值與無限大的寬度視為未指定；`gap`、`padding`、`flex-grow` 的這類數值視為 0。
+- 自行產生 `FlatUiNode` 時，直接設定 `style.width_dip`、`style.min_width_dip`、`style.max_width_dip` 與 `style.flex_basis_zero`。
 
 ### 內容
 
@@ -246,8 +283,9 @@ UiNode::VStack {
 ### 版面要點
 
 - 單位一律是 DIP。內容總高度超過卡片時，排版引擎會壓縮各列，超出的部分會被裁掉。
-- 常用字級：標題 13、說明 11–12、主要數字 40–52。
+- 常用字級：標題與正文至少 `FONT_BODY_MIN_DIP`（13）、次要資訊至少 `FONT_SECONDARY_MIN_DIP`（12）、輔助標註至少 `FONT_CAPTION_MIN_DIP`（11.5）、主要數字 40–52。
 - 每個尺寸都用 `deskkit-app --packages-dir <dist> --audit-layout <輸出目錄>` 檢查一次。
+  結果中的「字小」是低於 11.5 DIP 的文字，「抖動」是走勢圖的位置或寬度會隨數值長短改變。
 
 ### 螢幕閱讀器（`accessible-label`）
 
@@ -420,7 +458,7 @@ id = "com.example.hello"              # 反向網域格式，只能用小寫英�
 name = "Hello 小工具"                  # 顯示名稱，最多 64 字元
 version = "0.1.0"                     # SemVer；升級時必須提高
 min_host_version = "0.1.0"            # 需要的最低 DeskKit 版本；比目前主程式新時，安裝與載入都會被拒絕
-wit_version = "0.6.0"                 # 編譯時使用的 deskkit:widget 介面版本（wit/widget.wit）；省略時視為 0.2.0（舊套件相容路徑），宿主現行版本為 0.5.0
+wit_version = "0.6.0"                 # 編譯時使用的 deskkit:widget 介面版本（wit/widget.wit）；省略時視為 0.2.0（舊套件相容路徑），宿主現行版本為 0.6.0
 sizes = ["small_2x2", "medium_4x2"]   # small_2x2 / medium_4x2 / large_4x4 / xlarge_6x4
 default_size = "small_2x2"            # 必須在 sizes 內
 description = "一句話說明"             # 顯示在管理中心，最多 200 字元

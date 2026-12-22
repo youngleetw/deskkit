@@ -19,8 +19,14 @@ pub use deskkit_common::{
     AlignMode, AudioSnapshot, BatterySnapshot, CARD_CORNER_RADIUS_DIP, ColorRgba, CpuSnapshot,
     DiskSnapshot, DiskVolumeSnapshot, FlatNodeKind, FlatUiNode, GRID_CELL_DIP, GRID_GAP_DIP,
     GRID_MARGIN_DIP, GpuSnapshot, JustifyMode, MaskedTelemetryBatch, MediaSnapshot, MemorySnapshot,
-    NetworkSnapshot, RingBuffer, SemanticColor, StyleProps, SystemSnapshot, ThemeMode, UiNode,
-    WidgetManifest, WidgetSize, WirelessDeviceBattery, WirelessDeviceKind,
+    NetworkSnapshot, NodeWidth, RingBuffer, SemanticColor, StyleProps, SystemSnapshot, ThemeMode,
+    UiNode, WidgetManifest, WidgetSize, WirelessDeviceBattery, WirelessDeviceKind,
+};
+/// 字級下限、卡片內距與間距常數（單位 DIP）。
+pub use deskkit_common::{
+    CARD_GAP_COMPACT_DIP, CARD_GAP_DIP, CARD_GAP_TIGHT_DIP, CARD_PADDING_COMPACT_DIP,
+    CARD_PADDING_DIP, CARD_PADDING_RELAXED_DIP, FONT_BODY_MIN_DIP, FONT_CAPTION_MIN_DIP,
+    FONT_SECONDARY_MIN_DIP, SPACING_UNIT_DIP,
 };
 pub use deskkit_common::{
     CpuCoreSample, CpuCoresSnapshot, DiskIoDevice, DiskIoSnapshot, GpuDetailSnapshot,
