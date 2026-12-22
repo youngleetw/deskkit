@@ -252,6 +252,8 @@ pub fn demo_state_wires(package_id: &str, now_ms: u64) -> Vec<String> {
             &[
                 &ai_entry("codex", "ok", "ChatGPT Plus", &ai_windows(42, 29), now_ms),
                 &ai_entry("claude", "ok", "", &ai_windows(18, 36), now_ms),
+                "gemini;signed_out;",
+                "openrouter;signed_out;",
             ],
         )],
         "com.deskkit.stocks" => vec![DEMO_QUOTES.to_string()],
