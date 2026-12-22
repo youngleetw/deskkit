@@ -17,6 +17,7 @@
 //! 沒有第八欄的就是這一次取得的報價。
 #![forbid(unsafe_code)]
 
+use deskkit_common::config_list::index_name;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Mutex;
@@ -354,22 +355,6 @@ fn spark_points(series: &[(i64, f64)], quote_day: i64, price: f64) -> Vec<f64> {
     }
     let skip = points.len().saturating_sub(MAX_SPARK_POINTS);
     points.split_off(skip)
-}
-
-/// 常見指數的中文顯示名稱（來源名稱多為截斷的英文全名）。
-fn index_name(symbol: &str) -> Option<&'static str> {
-    Some(match symbol {
-        "^TWII" => "加權指數",
-        "^TWOII" => "櫃買指數",
-        "^GSPC" => "S&P 500",
-        "^IXIC" => "那斯達克",
-        "^DJI" => "道瓊工業",
-        "^SOX" => "費城半導體",
-        "^VIX" => "VIX 波動率",
-        "^N225" => "日經 225",
-        "^HSI" => "恆生指數",
-        _ => return None,
-    })
 }
 
 /// 連線狀態守門：連續兩次請求失敗即視為離線，略過其餘請求以免逐一等待逾時。
