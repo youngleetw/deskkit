@@ -3125,7 +3125,8 @@ mod tests {
             }
             checked += 1;
         }
-        assert_eq!(checked, 22);
+        // 22 個舊套件＋6 個整合套件（舊套件移除後只剩 10 個）
+        assert_eq!(checked, 28);
     }
 
     #[test]

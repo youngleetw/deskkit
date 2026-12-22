@@ -742,7 +742,9 @@ mod tests {
             for legacy in members {
                 for old in legacy_manifest_fields(legacy.legacy_id) {
                     let key = legacy.new_config_key(&old.key);
-                    let new = find(key).unwrap_or_else(|| panic!("{id} 缺少設定 {key}"));
+                    let new = find(key);
+                    assert!(new.is_some(), "{id} 缺少設定 {key}");
+                    let Some(new) = new else { continue };
                     assert_eq!(new.field_type, old.field_type, "{id} {key}");
                     for option in &old.options {
                         assert!(

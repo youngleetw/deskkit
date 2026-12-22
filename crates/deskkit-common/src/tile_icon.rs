@@ -21,7 +21,7 @@ pub const MIN_TILE_SIDE_DIP: u8 = 20;
 /// 圖示邊長上限 (DIP)。
 pub const MAX_TILE_SIDE_DIP: u8 = 72;
 /// 圖示與文字之間的距離 (DIP)。
-pub const TILE_LABEL_GAP_DIP: f32 = 4.0;
+pub const TILE_LABEL_GAP_DIP: f32 = 3.0;
 /// 文字行高 (DIP)。
 pub const TILE_LABEL_LINE_DIP: f32 = 15.0;
 /// 文字字級 (DIP)：輔助標註的下限（版面稽核看不到按鈕文字，由常數保證）。
@@ -208,8 +208,8 @@ mod tests {
 
     #[test]
     fn heights_follow_the_side() {
-        assert!((tile_height_dip(40.0) - 61.0).abs() < f32::EPSILON);
-        assert!((side_for_cell_height(61.0, 56.0) - 40.0).abs() < f32::EPSILON);
+        assert!((tile_height_dip(40.0) - 60.0).abs() < f32::EPSILON);
+        assert!((side_for_cell_height(60.0, 56.0) - 40.0).abs() < f32::EPSILON);
         assert!((side_for_cell_height(200.0, 56.0) - 56.0).abs() < f32::EPSILON);
         assert!((side_for_cell_height(10.0, 56.0) - 20.0).abs() < f32::EPSILON);
     }
