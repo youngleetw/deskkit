@@ -940,8 +940,9 @@ mod tests {
             )
             .is_ok()
         );
-        // 還在 2 秒合併期間：一般的寫檔時機不會寫
-        assert!(h.lock().take_save(t0 + 1).is_none());
+        // 還在 2 秒合併期間：一般的寫檔時機不會寫。排程以真實時鐘記錄變更時間，
+        // 這裡也要取當下時間；用 `t0` 推算可能早於變更時間，會被當成時鐘往回調而立即寫檔
+        assert!(h.lock().take_save(crate::current_unix_ms()).is_none());
         let dir =
             std::env::temp_dir().join(format!("deskkit-notify-flush-{}-{t0}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
