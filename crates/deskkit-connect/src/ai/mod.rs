@@ -28,7 +28,7 @@ use super::{
     random_base64url, wait_for_callback,
 };
 use crate::http::{self, HttpRequest};
-use crate::secret_store::{Claim, CommitError};
+use crate::secret_store::{Claim, CommitError, Missing};
 
 pub(super) mod antigravity;
 pub(super) mod claude;
@@ -104,10 +104,7 @@ pub(super) enum Fault {
     /// 其他失敗；文字不含回應內容
     Failed(String),
     /// 請求可能已經處理，但沒有收到可用的回應
-    Lost {
-        text: String,
-        wait: Option<Duration>,
-    },
+    Lost(String),
 }
 
 impl Fault {
@@ -116,23 +113,20 @@ impl Fault {
             Self::Expired => "登入已失效".to_string(),
             Self::Gone => "登入途中已登出，請重新登入".to_string(),
             Self::Refused => REFUSED.to_string(),
-            Self::Failed(text) | Self::Later { text, .. } | Self::Lost { text, .. } => text,
+            Self::Failed(text) | Self::Later { text, .. } | Self::Lost(text) => text,
         }
     }
 
     /// 要不要拉長下一次嘗試的間隔。
     fn backs_off(&self) -> bool {
-        matches!(
-            self,
-            Self::Refused | Self::Later { .. } | Self::Lost { wait: Some(_), .. }
-        )
+        matches!(self, Self::Refused | Self::Later { .. })
     }
 
     /// 服務要求的等待時間。
     fn asked_wait(&self) -> Option<Duration> {
         match self {
-            Self::Later { wait, .. } | Self::Lost { wait, .. } => *wait,
-            Self::Expired | Self::Gone | Self::Refused | Self::Failed(_) => None,
+            Self::Later { wait, .. } => *wait,
+            _ => None,
         }
     }
 }
@@ -277,6 +271,8 @@ impl Reply {
 
     /// 權杖端點的回應：只有更新權杖作廢才算登出，用戶端被拒絕等其他代碼都保留登入。
     fn into_token(self) -> Result<Value, Fault> {
+        // 服務明說暫時不處理，更新權杖就沒有用掉；其他 5xx 無法確定有沒有處理
+        let turned_away = self.status == 503 || self.wait.is_some();
         match self.oauth_error() {
             Some(
                 "invalid_grant"
@@ -292,7 +288,7 @@ impl Reply {
             }
             Some(code) if self.status != 429 => {
                 let text = format!("登入伺服器回報 {code}");
-                if self.status < 500 || self.wait.is_some() {
+                if self.status < 500 || turned_away {
                     return Err(Fault::Later {
                         text,
                         wait: self.wait,
@@ -300,10 +296,11 @@ impl Reply {
                 }
                 Err(Fault::Failed(text))
             }
-            _ if self.status >= 500 => Err(Fault::Lost {
+            _ if self.status >= 500 && turned_away => Err(Fault::Later {
                 text: format!("HTTP {}", self.status),
                 wait: self.wait,
             }),
+            _ if self.status >= 500 => Err(Fault::Lost(format!("HTTP {}", self.status))),
             _ => self.into_json(),
         }
     }
@@ -485,10 +482,7 @@ impl<'a> Link<'a> {
         match self.send(call) {
             Ok(reply) => reply.into_token(),
             Err(lost) if lost.unsent => Err(Fault::Failed(lost.text)),
-            Err(lost) => Err(Fault::Lost {
-                text: lost.text,
-                wait: None,
-            }),
+            Err(lost) => Err(Fault::Lost(lost.text)),
         }
     }
 
@@ -719,7 +713,7 @@ impl Service for dyn Connector + '_ {
 
     fn refresh(&self, link: &Link<'_>, saved: &Session) -> Result<Session, Fault> {
         match self.renew(link, saved) {
-            Err(Fault::Lost { .. }) if self.renew_only_once() => Err(Fault::Expired),
+            Err(Fault::Lost(_)) if self.renew_only_once() => Err(Fault::Expired),
             Ok(fresh) if fresh.access.is_empty() => Err(unreadable()),
             other => other,
         }
@@ -799,9 +793,14 @@ fn fetch_with<S: Service + ?Sized>(
 ) -> FetchOutcome {
     let id = service.key();
     let name = secret_name(id);
-    let opened = Claim::open(data_dir, &name)
-        .and_then(|(text, claim)| Some((serde_json::from_str(&text).ok()?, claim)));
-    let Some((saved, mut claim)) = opened else {
+    let (text, mut claim) = match Claim::open(data_dir, &name) {
+        Ok(opened) => opened,
+        Err(Missing::Unreadable) => {
+            return FetchOutcome::Err("登入資料暫時讀不到，稍後再試".to_string());
+        }
+        Err(Missing::Absent | Missing::Damaged) => return FetchOutcome::SignedOut,
+    };
+    let Ok(saved) = serde_json::from_str(&text) else {
         return FetchOutcome::SignedOut;
     };
     if backoff.holds(id, at) {
@@ -812,8 +811,8 @@ fn fetch_with<S: Service + ?Sized>(
     // 途中登出：不回報剛才的結果。換成另一次登入時，等下一次用新的登入取得
     if !claim.holds() {
         return match Claim::open(data_dir, &name) {
-            Some(_) => FetchOutcome::Later,
-            None => FetchOutcome::SignedOut,
+            Ok(_) | Err(Missing::Unreadable) => FetchOutcome::Later,
+            Err(Missing::Absent | Missing::Damaged) => FetchOutcome::SignedOut,
         };
     }
     match result {
@@ -821,8 +820,10 @@ fn fetch_with<S: Service + ?Sized>(
             backoff.clear(id);
             FetchOutcome::Ok(snapshot)
         }
+        // 現有的憑證屬於另一次登入：不能刪，下次再用它取得
+        Err(Fault::Gone) => FetchOutcome::Later,
         // 需要重新登入：不留下沒有用的權杖
-        Err(Fault::Expired | Fault::Gone) => {
+        Err(Fault::Expired) => {
             if let Err(err) = delete_credential(data_dir, &name) {
                 tracing::warn!(service = id, error = %err, "失效的登入資料沒有刪除");
             }
@@ -906,7 +907,9 @@ fn sign_out_with<S: Service + ?Sized>(
     backoff: &Backoff,
 ) -> Result<(), String> {
     let name = secret_name(service.key());
-    let saved = Claim::open(data_dir, &name).and_then(|(text, _)| serde_json::from_str(&text).ok());
+    let saved = Claim::open(data_dir, &name)
+        .ok()
+        .and_then(|(text, _)| serde_json::from_str(&text).ok());
     let deleted = delete_credential(data_dir, &name);
     backoff.clear(service.key());
     if let Some(saved) = saved {

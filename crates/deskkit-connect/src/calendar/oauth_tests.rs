@@ -397,6 +397,23 @@ fn a_refresh_never_brings_back_a_disconnected_account() {
         assert_eq!(refresh(&|| {}), Ok("at-late".to_string()));
         assert_eq!(load().as_deref(), Some("rt-late"));
         assert!(cached_token(&widget, provider, &ms_client()).is_some());
+        // 換發途中憑證檔被別的程式鎖住：輪替後的權杖不能遺失，解除後補寫
+        clear_cached_token(&widget, provider);
+        let file = dir.join("secrets").join(format!("{name}.bin"));
+        let held = std::cell::RefCell::new(None);
+        let lock = || *held.borrow_mut() = Some(secret_store::tests::lock(&file));
+        assert_eq!(refresh(&lock), Ok("at-late".to_string()));
+        assert_eq!(load().as_deref(), Some("rt-late"));
+        held.borrow_mut().take();
+        assert_eq!(load().as_deref(), Some("rt-late"));
+        // 一開始就讀不到：暫時無法更新，不是未連結
+        clear_cached_token(&widget, provider);
+        lock();
+        let offline = access_token_with(&widget, provider, &ms_client(), &dir, &|_, _, _| {
+            unreachable!("沒有權杖時不連網")
+        });
+        assert_eq!(offline.err(), Some(AuthError::Unavailable));
+        held.borrow_mut().take();
 
         // 登入途中中斷連結：登入取得的權杖也不保存
         let tokens = parse_token_response(200, answer).unwrap();
